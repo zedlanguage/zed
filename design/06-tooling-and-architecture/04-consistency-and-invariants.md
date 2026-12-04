@@ -2,11 +2,11 @@
 
 # 4. Consistency, Invariants, and Design Trade-Offs
 
-A language with set-theoretic refinement types, exact floating-point determinism, single-assignment generations, incremental DBSP streams, algebraic fusion, and compile-time partial evaluation must resolve deep cross-cutting tensions coherently. This chapter specifies the normative resolution of the twelve central architectural tensions, maps every surface operation to the single kernel calculus, records the settled corner-case invariants, and summarizes the major design alternatives considered and rejected.
+A language with set-theoretic refinement types, exact floating-point determinism, single-assignment generations, incremental DBSP streams, algebraic fusion, and compile-time partial evaluation must resolve deep cross-cutting tensions coherently. This chapter specifies the normative resolution of the thirteen central architectural tensions, maps every surface operation to the single kernel calculus, records the settled corner-case invariants, and summarizes the major design alternatives considered and rejected.
 
 ---
 
-## 4.1 Twelve Reconciled Architectural Tensions
+## 4.1 Thirteen Reconciled Architectural Tensions
 
 Every tension below is resolved in the specification itself rather than deferred to heuristics or implementation conventions:
 
@@ -58,6 +58,10 @@ Every tension below is resolved in the specification itself rather than deferred
     - *Tension:* Treating arrays, maps, sequences, sets, and streams uniformly risks losing ordering, rank, or boundedness guarantees.
     - *Normative resolution:* All collections share one morphism calculus; rank, relative order, boundedness, and self-map properties are carried uniformly as **domain facets** checked by the same type and facet rules.
 
+13. **Dynamic indexing and unfolding expressiveness vs. compile-time DDG acyclicity.**
+    - *Tension:* General-purpose programs need conditional branching, runtime-computed collection indexing (`a[i]`, `m[k]`, `.patch`, `.splice`, scatter/gather), iterative loops, recursion, and nested reactive streams — yet static race-freedom, deadlock-freedom, and exact reference counting require every reachable runtime execution trace to be a strictly acyclic DAG with exact version binding.
+    - *Normative resolution:* Zed enforces the **Three-Tier Algebraic DDG Stratification** ([Design Philosophy](../01-philosophy-and-overview/01-design-philosophy.md), [Kernel Calculus §1.7](../03-core-calculus-and-semantics/01-kernel-calculus.md)): Tier 1 static value graphs are checked directly for acyclicity; Tier 2 dynamic graphs inherit branch acyclicity from their enclosing static DAG while data-dependent reads and batch updates bind every dependency to a strictly earlier immutable version/wave (or a statically verified disjoint write partition / algebraic injectivity witness); Tier 3 unfolding graphs prove well-founded acyclicity via positive generation lag / `d`-dimensional hyperplane wavefronts (`n · d_k >= 1`), ZIR-bound `TerminationCert` / `@fuel(n)` unfolding, and strictly positive Naiad cycle summaries (`Δ(C) > 0` across balanced `EnterScope`/`LeaveScope` boundaries). Any construct outside what can be certified at compile time fails closed with a structured repair menu.
+
 ---
 
 ## 4.2 Operations-to-Kernel Compendium
@@ -83,8 +87,9 @@ Every surface operation in Zed elaborates into the small 7-generator kernel calc
 | `m' = m.patch(delta)` | Outer join + per-key ranked fold | In-map atoms deleted statically wherever domain bounds exclude them. | [Generations and Recursion](../03-core-calculus-and-semantics/04-generations-and-recursion.md) |
 | `xs' = xs.splice(delta)` | Range check, keyed `patch` on `(pos, tag, ord)`, rank pass | Rank level of `n + I - D` entries, or `#outOfBounds` before any edit runs (erased if proved in range). | [Generations and Recursion](../03-core-calculus-and-semantics/04-generations-and-recursion.md) |
 | `.first` / `.last` / `.maxBy` / `.minBy` | Selection | Includes `#none` unless `L != ∅` (at every traversed level for `.first`/`.last`). | [Set-Theoretic Types](../04-type-system-and-verification/01-set-theoretic-types.md) |
-| Indexed recurrences · piecewise `⊎` | `fam` over disjoint regions | Static pairwise disjointness obligation; overlap is a collision error. | [Generations and Recursion](../03-core-calculus-and-semantics/04-generations-and-recursion.md) |
-| `loop` (guarded / `until`) | `gen(sentinels, step, guard)` or `fix` | History `::frames` on demand; guards typed by the guard-timing rule. | [Generations and Recursion](../03-core-calculus-and-semantics/04-generations-and-recursion.md) |
+| Indexed recurrences · piecewise `⊎` · keyed `*.` | `fam` / wavefront `gen` over disjoint regions | Static pairwise disjointness (`#assertEmpty` fail-closed), algebraic injectivity for keyed `*.`, and hyperplane wavefront acyclicity (`n · d_k >= 1`); unprovable overlap or cycle is a compile error. | [Generations and Recursion](../03-core-calculus-and-semantics/04-generations-and-recursion.md) |
+| `loop` (guarded / `until` / bounded lookback) | `gen(sentinels, step, guard)` or `fix` | History `::frames` on demand; guards typed by the guard-timing rule; lookbacks require proved lag `>= 1` (constant `t - d` or bounded `t - k` with `k : int[1..=W]`). | [Generations and Recursion](../03-core-calculus-and-semantics/04-generations-and-recursion.md) |
+| `Stream` · `z^{-k}` delay · nested incremental `fix` | `gen` / `fix` lifted over `ZBatch` with `EnterScope`/`LeaveScope` | Hierarchical `WaveStamp` (`<=p` / `<=lex`), scope-aligned joins, and mandatory `Δ(C) > 0` cycle acyclicity. | [Streams, Waves, and DBSP](../03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md) |
 | `x.fold(alg)` on recursive union | Definedness `fix` (one entry per distinct subterm) | Algebra result type `R`; neither `#empty` nor `#none` arises. | [Set-Theoretic Types](../04-type-system-and-verification/01-set-theoretic-types.md) |
 | `m with store(...)` | `port` | `L = ∅` always — every stored collection is partial (`K ->? V`). | [Ports, Capabilities, and Units](../03-core-calculus-and-semantics/06-ports-capabilities-and-units.md) |
 
@@ -146,6 +151,11 @@ total(positional xs: [int]) -> int {
 20. **Semantic truncation pruning:** `(... -> _)` semantically eliminates computation of discarded subtrees unless demanded by another live path.
 21. **Wave completion vs. stragglers:** Wave outputs emit once the statically derived frontier proves no in-flight work carries that wave stamp; externally late arrivals form a new wave merged by declared window policy, never mutating a closed wave.
 22. **Assertions vs. requests:** `@fused`, `@noalloc`, `@preallocated`, and `@cost` are **compile-time assertions** that reject the build when violated. `@stack`, `@memoized`, and `@memoizationArena` are **plan requests** that constrain representation and fail only when a semantic precondition (such as referential transparency of a `@memoized` key or a proven depth exceeding an explicit `@stack` bound) is violated.
+23. **Cyclic value bindings are always compile errors (DDG Tier 1):** Top-level and block-local non-function value definitions (`a = b + 1; b = a + 1;`) form a Tier-1 static DDG and **MUST** be strictly acyclic. Value-binding cycles are unconditional compile errors — never silently widened via fixpoint iteration or deferred to run time.
+24. **Algebraic injectivity required for keyed concurrent writes (DDG Tier 2):** Inside a `for` loop or indexed family over a domain of size `> 1`, syntactic mention of the loop key in a `*.` target index is insufficient. The index expression **MUST** carry a statically verified algebraic injectivity witness (proving distinct iterations write distinct keys) or be arbitrated by a declared associative/commutative reducer; non-injective or unverified dynamic targets (`grid[i mod 2]*.relax()`, `grid[i * 0]*.relax()`, `grid[idx[i]]*.relax()`) fail closed at compile time.
+25. **Zero-offset, forward, and unversioned dynamic self-reads are compile errors (DDG Tier 2/3):** Within any indexed recurrence or `loop` step, reading the current index/step (`a[i]`, `walk::frames[t]`), a forward index/step (`a[i + 1]`, `walk::frames[t + 1]`), or an unversioned/unbounded dynamic offset (`a[k]`, `walk::frames[t - k]` without `k : int[1..=W]`) is an unconditional compile-time error. Dynamic lookbacks are valid exclusively when statically proved strictly positive and bounded (`k : int[1..=W]`) with complete boundary coverage for `-W..-1`.
+26. **Joint verification of recursive unfolding and embedded loops (DDG Tier 3):** Structural or measure-based recursion descent alone does NOT certify termination when a recursive function contains an unverified `gen` loop or non-monotone `fix`. Every `TerminationCert` **MUST** bind directly to the ZIR graph and jointly certify both recursive call-edge descent and every embedded loop/fixpoint region inside its body.
+27. **Version-pinned snapshot isolation for `store` and `.latest` (DDG Tier 2/3):** Every read inside a `StoreTxn` or reactive `.latest` wave binds to one immutable snapshot pinned at transaction/wave start (`base_gen` / wave stamp `t`). Concurrent commits MUST NOT leak into an active transaction (zero read-skew), and generation counters MUST fail closed on overflow rather than saturating.
 
 ---
 

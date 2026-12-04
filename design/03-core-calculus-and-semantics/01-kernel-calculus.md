@@ -40,12 +40,12 @@ demands the full domain.
 
 ### Causality Tiers: Tier 0 vs Tier 1
 
-The seven generators partition into two causal tiers:
+The seven generators partition into two causal tiers (orthogonal to the **Three-Tier Algebraic DDG Stratification** in [I.1 §2](../01-philosophy-and-overview/01-design-philosophy.md#2-the-fundamental-principle) and §1.7 below, which classifies how static, dynamic-index/branch, and unfolding runtime execution traces are proved acyclic):
 
-| Tier | Generators | Meaning | Scheduling Freedom |
+| Causality Tier | Generators | Meaning | Scheduling Freedom |
 |---|---|---|---|
-| **Tier 0 (Pure)** | `fam`, `reindex`, `discard`, `fold`, `fix` | Referentially transparent values and least fixed points | Arbitrary parallelism, fusion, deduplication, and demand-driven evaluation subject to Laws 1–28 and demand-honesty |
-| **Tier 1 (Causal)** | `gen`, `port` | Explicit discrete time (`Gen -> T`) and external boundary interactions | Generation ordering (`t - 1` before `t`) and declared port commutation (`#all`, `#interchangeable`, `#keypath`, `#distinctKeys`, `#none`) |
+| **Causality Tier 0 (Pure)** | `fam`, `reindex`, `discard`, `fold`, `fix` | Referentially transparent values and least fixed points | Arbitrary parallelism, fusion, deduplication, and demand-driven evaluation subject to Laws 1–28 and demand-honesty |
+| **Causality Tier 1 (Causal)** | `gen`, `port` | Explicit discrete time (`Gen -> T`) and external boundary interactions | Generation ordering (`t - 1` before `t`) and declared port commutation (`#all`, `#interchangeable`, `#keypath`, `#distinctKeys`, `#none`) |
 
 **Rationale.** Keeping the trusted core at seven generators makes every compiler
 pass — type checking, partial evaluation, algebraic optimization (`zed-opt`),
@@ -320,9 +320,7 @@ monotone_definedness(step)    pure_or_log_only(E_s)
 Γ ⊢ fix(∅, step, Definedness { k, D }) : (K ->? V) | E_s
 ```
 
-*Premise:* Under `total` compiler mode, `T-Fix-Def` additionally requires
-descent evidence (`@measure` or inferred structural measure) or explicit
-`@fuel(n)` (adding `| #fuelExhausted` to the result).
+*Premise:* For `T-Fix-Lat`, `step` **MUST** be total on carrier `L` (no loose failure atoms in any step output), every expression governing a lattice update — including `if`/`match` branch conditions, absence-guard payloads, and helper calls — **MUST** preserve monotonicity with respect to `join`, and `(L, join)` **MUST** carry a static ACC / finite-height witness. Under `total` compiler mode, `T-Fix-Def` additionally requires ZIR-bound descent evidence (`@measure`, structural subterm descent, or lexicographic rank, jointly covering any embedded `gen` loops) or explicit `@fuel(n)` (adding `| #fuelExhausted` to the result).
 
 ### `T-Gen`
 
@@ -330,14 +328,12 @@ descent evidence (`@measure` or inferred structural measure) or explicit
 Γ ⊢ init : S | E_0
 Γ, t : int[0..], x : S ⊢ step : (S, F_frame) | E_s
 Γ, t : int[0..], x_g : S ⊢ guard : (bool | F_g) | E_g
-boundaries_covered(step, init)
+strict_positive_lag(step)    boundaries_covered(step, init)
 -----------------------------------------------------------------  (T-Gen)
 Γ ⊢ gen(init, step, guard, pos) : (LoopResult(S, F_frame) | F_g) | (E_0 ∪ E_s ∪ E_g)
 ```
 
-*Premise:* Every negative boundary distance `t - k` reachable in `step` must be
-covered statically by `init` boundary declarations. `x_g` is frame `t - 1` when
-`pos = Before` (`while`) and frame `t` when `pos = After` (`until`).
+*Premise:* Every self-read in `step` (whether constant `t - d` with `d >= 1` or bounded dynamic `t - k` with `k : int[1..=W]`) **MUST** be statically proved to have strictly positive lag (`>= 1`) and be covered statically by `init` boundary declarations (`-W..-1`); zero-offset (`t`), forward (`t + d`), and unbounded or unversioned dynamic self-reads are compile-time errors. `x_g` is frame `t - 1` when `pos = Before` (`while`) and frame `t` when `pos = After` (`until`).
 
 ### `T-Port`
 
@@ -429,19 +425,23 @@ in `zed-kernel` and checked as explicit proof certificates in `zed-verify`.
 
 ## 1.7 Metatheory
 
-**Normative.** The kernel satisfies three foundational theorems that license
-parallelism, incremental evaluation, and deadlock-free memory management across
-the compiler.
+**Normative.** The kernel satisfies foundational acyclicity, confluence, and
+parallelism theorems across all three tiers of the **Three-Tier Algebraic DDG
+Stratification** ([I.1 §2](../01-philosophy-and-overview/01-design-philosophy.md#2-the-fundamental-principle))
+that license race-free parallelism, incremental evaluation, and exact
+reference-counted memory management across the compiler.
 
-### Theorem 1 (Dependency Acyclicity)
+### Theorem 1 (Static Dependency Acyclicity)
 
-Let `G = (V, E)` be the value-dependency graph of a well-typed kernel program
-with each `gen` loop's history collapsed to its generation region node and each
-`fix` collapsed to its fixpoint region node. Then:
+Let `G = (V, E)` be the static value-dependency graph of a well-typed kernel
+program with each `gen` loop's history collapsed to its generation region node
+and each `fix` collapsed to its fixpoint region node. Then:
 
 1. Every strongly connected component of `G` with at least one edge lies
    strictly inside a `fix` region or crosses a positive generation step
-   (`t - 1 -> t`) of a `gen` region.
+   (`t - d -> t`, `d >= 1`) of a `gen` region. Top-level and block-local
+   non-function value bindings (`let` / `Decl::Bind`) NEVER participate in any
+   strongly connected component.
 2. Within any single step of `gen`, any `fam`, any `reindex`, any `discard`,
    and any `fold`, the intra-step dependency graph is strictly acyclic (a DAG).
 
@@ -449,30 +449,106 @@ with each `gen` loop's history collapsed to its generation region node and each
 and derived internal queue capacities ([Chapter 6](./06-ports-capabilities-and-units.md))
 always terminate in linear time and cannot form internal deadlock cycles.
 
+### Theorem 1a (Compile-Time Algebraic Trace-Acyclicity & Exact-Version-Binding)
+
+Let `P` be a Zed program elaborated to kernel / ZIR form, and let `Traces(P)`
+be the family of all runtime execution traces `T = (V_T, E_T)` reachable under
+all well-typed inputs and external port schedules. Each vertex
+`v = (site, keypath, ver) ∈ V_T` denotes one immutable computed value or
+collection element at static program site `site`, structural keypath `keypath`,
+and immutable version/wave stamp `ver`; each directed edge `(u, v) ∈ E_T`
+denotes a runtime data dependency (`v` reads `u`) or causal port/barrier
+ordering.
+
+Define the well-founded algebraic trace-rank space `(R, <_R)` as the product /
+lexicographic order over the three DDG stratification tiers:
+
+```text
+rank(v) = (unit_rank, wave_stamp, gen_or_hyperplane, term_rank, branch_subdag_topo, elem_ver)
+```
+
+where each component is statically certified according to its DDG tier:
+
+1. **DDG Tier 1 (Static DDGs):** Every module import, top-level value binding,
+   block binding, and intra-region expression is ordered by `(unit_rank,
+   branch_subdag_topo)` with strict static DAG edges `topo(u) < topo(v)`.
+2. **DDG Tier 2 (Dynamic DDGs — Branch-Selected & Versioned Data-Dependent Indexing):**
+   - *Branch-selected (`if`, `match`, `else`):* Any runtime branch path selects
+     a subset of vertices and edges of the enclosing static DAG, strictly
+     preserving `branch_subdag_topo(u) < branch_subdag_topo(v)`.
+   - *Data-dependent indexing & atomic batch updates (`a[i]`, `m[k]`, `.patch`,
+     `.splice`, keyed `*.`, scatter/gather):* Every dynamic lookup targets a
+     specific immutable collection or element version `elem_ver` that is
+     strictly committed before the dependent write (`ver(read) < ver(write)` —
+     prior generation, prior wave, or pinned snapshot), OR concurrent intra-wave
+     writes target provably pairwise-disjoint keys (certified by an algebraic
+     injectivity witness, interval/congruence disjointness, `#assertEmpty`, or a
+     declared associative/commutative reducer).
+3. **DDG Tier 3 (Higher-Order Dynamic DDGs — Unfolding & Self-Similar):**
+   - *Loop, generation, and wavefront unrolling:* Every loop back-edge crosses a
+     strictly positive generation lag `d >= 1` (`t - d < t`, including bounded
+     dynamic lookbacks `t - k` with `k : int[1..=W]`), and every multi-dimensional
+     indexed recurrence `dp[p]` satisfies a static hyperplane wavefront vector
+     `n ∈ Z^d` such that `n · d_k >= 1` for every dependence vector
+     `d_k = p - p_src` (`w(p_src) < w(p)` where `w(p) = n · p`).
+   - *Recursive unfolding:* Every dynamic recursive call edge strictly decreases
+     a well-founded termination rank `term_rank` certified by a ZIR-bound
+     `TerminationCert` (structural subterm descent, Farkas/linear ranking
+     measure, lexicographic tuple rank, or explicit `@fuel(n)` countdown) —
+     jointly certifying every `gen` loop nested inside the recursive body —
+     guaranteeing that the unfolded call DAG is finite and well-founded (or,
+     outside `total` mode, strictly acyclic along every finite prefix of the
+     definedness partial order `⊑` with cycle rejection `CyclicFix`).
+   - *Nested reactive & DBSP waves:* Every reactive dataflow edge carries a
+     static Naiad progress summary `Δ(u, v)` over hierarchical
+     `WaveStamp = (a, c_1, ..., c_k)` with balanced `EnterScope`/`LeaveScope`
+     transitions, and every directed cycle `C` in the static reactive graph
+     satisfies `Δ(C) > 0` (`wave_stamp(u) <_p wave_stamp(v)`).
+
+**Theorem 1a.** If `P` passes static checking and its ZIR representation carries
+valid algebraic ordering evidence (`TraceOrderCert` / kernel typing derivations),
+then for **every** trace `T = (V_T, E_T) ∈ Traces(P)`:
+
+1. **Exact Version Binding:** Every edge `(u, v) ∈ E_T` resolves to a unique,
+   immutable version/wave `(site, keypath, ver)` of a value or element; no
+   read ever observes an uninitialized or concurrently mutating storage cell.
+2. **Well-Founded Trace Acyclicity:** `∀ (u, v) ∈ E_T, rank(u) <_R rank(v)` in
+   the well-founded partial order `(R, <_R)`. Consequently `T` is strictly
+   acyclic: data races, internal deadlocks, and runtime heap reference cycles
+   are mathematically impossible across all three DDG tiers.
+3. **Fail-Closed Compilation:** Whenever the compiler cannot construct a valid
+   static rank and version-binding witness within its deterministic polynomial
+   checking fragment, `P` **MUST** be rejected at compile time with a structured
+   diagnostic and closed repair menu.
+
 ### Theorem 2 (Contraction & Schedule Confluence)
 
-Let `e` be a well-typed kernel term whose `reindex` nodes satisfy keypath
-injectivity, whose `fix` nodes satisfy `T-Fix` (monotone over an ACC/stable
-join-semilattice or definedness lattice), whose `fold` nodes do not use
-`Unordered`, and whose `port` operations respect `T-Port` commutation rules.
-Then:
+Let `e` be a well-typed kernel term satisfying Theorem 1a whose `reindex` nodes
+satisfy keypath injectivity, whose `fix` nodes satisfy `T-Fix` (monotone and
+total over an ACC/stable join-semilattice or definedness lattice), whose `fold`
+nodes do not use `Unordered`, and whose `port` operations respect `T-Port`
+commutation rules. Then:
 
-1. Every fair evaluation schedule (`Pull`, `Rounds`, `Chaotic`, or parallel
-   work-stealing) either diverges in all schedules (for non-total `fix`) or
-   converges to the **unique** least fixed point and produces **bit-identical**
-   values and ordered port traces.
+1. Every fair evaluation schedule (`Pull`, `Rounds`, `Chaotic`, hyperplane
+   wavefront, or parallel work-stealing) either diverges in all schedules (for
+   non-total `fix`) or converges to the **unique** least fixed point and
+   produces **bit-identical** values and ordered port traces.
 2. **Contraction Lemma:** Any finite reduction sequence `e ->* v` under
-   equational rewrites from Laws 1–28 preserves denotational meaning and
-   termination (preserving demand-honesty for non-total subterms).
+   equational rewrites from Laws 1–28 preserves denotational meaning,
+   exact version binding, and termination (preserving demand-honesty for
+   non-total subterms).
 
 ### Corollary 3 (Parallelism Bound)
 
 For any `fam(D, f)`, `reindex(m, f, w)`, `discard(m, p, S)`, key-only slice of
-a counted `gen`, or `CanonicalTree` `fold`:
+a counted `gen`, hyperplane wavefront slice `{ p ∈ D | n · p = w }` of a
+Tier-3 multi-dimensional recurrence, or `CanonicalTree` `fold`:
 
-- All `|D|` element computations are mutually independent and safely executable
-  in parallel with `O(1)` span (for `fam`/`reindex`/`discard`) or
-  `O(log |D|)` span (for `CanonicalTree` `fold` and parallel prefix scans).
+- All mutually incomparable vertices under `rank` (all `|D|` family entries, or
+  all `|front(w)|` cells on one wavefront hyperplane `w`) have zero dependency
+  path between them and are safely executable in parallel with `O(1)` span
+  (for `fam`/`reindex`/`discard`/wavefront front) or `O(log |D|)` span (for
+  `CanonicalTree` `fold` and parallel prefix scans).
 - Result values — including IEEE floating-point sums and seeded random draws
   keyed by keypath — are **invariant** to worker count `P ∈ [1, ∞)`.
 

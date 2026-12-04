@@ -83,23 +83,62 @@ sim = loop {
      as **carried**: on any path of a step that does not update `x`, the
      compiler inserts `x' = x;`.
    - Inside an indexed definition or `for` body over a domain of size `> 1`,
-     a `*.` call whose target does not depend on the loop key (`d[i in 0..<2] = c*.a()`)
-     writes `c'` multiple times in one step and is rejected as a collision (even
-     with `carryForward`), whereas `old[i in cells] = grid[i]*.relax()` writes
-     distinct entries `grid'[i]` and updates `grid` on every path.
+     a `*.` call whose receiver index does not carry a statically verified
+     **algebraic injectivity witness** in the loop key (from the witness
+     catalog in [Section 3.2](./03-collections-and-remapping.md#32-grouping-and-the-injectivity-witness-catalog))
+     **MUST** be rejected as a write collision (even with `carryForward`).
+     Mere syntactic mention of the loop key in the index expression is **NOT**
+     sufficient: `d[i in 0..<2] = c*.a()`, `grid[i mod 2]*.relax()`,
+     `grid[i * 0]*.relax()`, and unverified data-dependent scatter
+     `grid[idx[i]]*.relax()` are all rejected unless arbitrated by a declared
+     associative/commutative reducer, whereas `old[i in cells] = grid[i]*.relax()`
+     (identity witness) or `grid[2 * i + 1]*.relax()` (affine witness) writes
+     provably distinct entries `grid'[idx(i)]` and updates `grid` on every path.
 
 ---
 
-## 4.2 Static Boundary Coverage and Zero-Check Storage
+## 4.2 Static Boundary Coverage, Dynamic Lookbacks, and Wavefront Acyclicity
 
-**Normative.** Every self-read below a loop's or indexed family's domain must
-land statically on a declared boundary entry.
+**Normative.** Every self-read in a loop or indexed family **MUST** satisfy
+both **exact version binding** and **strict well-founded acyclicity** under
+[Theorem 1a](./01-kernel-calculus.md#17-metatheory) (DDG Tiers 2 and 3), and
+every self-read below the domain **MUST** land statically on a declared
+boundary entry.
 
-- **Missing boundaries are compile-time errors:** A self-read at negative
-  distance not proved covered by declared boundaries — or a forward read such
-  as `walk::frames[t + 1].x`, or an unbounded data-dependent lookback
-  `x[i - k[i]]` — is rejected at compile time (never turning into `#notFound`
-  or `#outOfBounds` at run time).
+- **Fail-closed rejection of cyclic, forward, and unversioned self-reads:**
+  Every zero-offset self-read (`a[i]`, `walk::frames[t].x`), every forward
+  self-read (`a[i + 1]`, `walk::frames[t + 1].x`), every constant self-read
+  landing inside or above the defining domain (`a[5]` when `5` is not strictly
+  below every reading index), and every unversioned dynamic self-read (`a[k]`
+  where `a` is the family currently being defined) is an **unconditional
+  compile-time error** (never turning into `#notFound` or `#outOfBounds` at run
+  time, and never silently skipped when domain bounds are symbolic).
+- **Bounded dynamic lookbacks (DDG Tier 2 / Tier 3 versioned indexing):**
+  Reading `walk::frames[t - k].x` or `a[i - k]` with a runtime-computed offset
+  `k` is accepted **if and only if** the domain checker statically proves
+  `k : int[1..=W]` for a finite compile-time upper bound `W >= 1` (ensuring
+  strictly positive lag `t - k < t` for every runtime value of `k`, binding
+  each dynamic read to a strictly earlier committed version) AND all boundary
+  frames `-W..-1` are statically covered by `initial` / `with` declarations.
+  Any dynamic offset that may be `<= 0` or lacks a static upper bound `W` is
+  rejected fail-closed.
+- **General `d`-dimensional hyperplane wavefront acyclicity (DDG Tier 3):**
+  For any `d`-dimensional indexed recurrence `dp[p]` (`p ∈ D ⊆ Z^d`, `d >= 1`)
+  with self-read dependence vectors `d_1, ..., d_m ∈ Z^d` (where each read
+  accesses `p - d_k`, so `d_k = p - p_src`), the compiler **MUST** certify an
+  integer **hyperplane schedule vector** `n ∈ Z^d` such that
+  `n · d_k >= 1` for every `k ∈ 1..=m` (and `n · p` is lower-bounded on `D`).
+  This generalizes simple row-major positive-cone schedules (`n = (1, 1)`) to
+  arbitrary acyclic multi-dimensional stencils and interval/CYK dynamic
+  programming (such as `dp[i][j]` reading `dp[i + 1][j]` and `dp[i][j - 1]`
+  with hyperplane `w(i, j) = j - i`, i.e., `n = (-1, 1)`). Every cell on a
+  hyperplane level `{ p ∈ D | n · p = w }` depends strictly on earlier levels
+  `< w` and executes in parallel with zero synchronization races. If no such
+  hyperplane `n` exists (for example, `d_k = (0, ..., 0)` or conflicting
+  directions `(+1, 0)` and `(-1, 0)`), compilation **MUST** fail closed.
+- **Missing boundaries are compile-time errors:** Every self-read below `D`
+  not statically proved covered by declared boundaries is rejected at compile
+  time.
 - **Implicit distance-1 sentinel reads:** Three constructs implicitly require
   the frame `-1` sentinel `initial x = e;`: (1) a `while` guard, (2) a `while`
   loop that may execute zero steps (whose exported final value is the
@@ -109,11 +148,14 @@ land statically on a declared boundary entry.
   range entry counting as one) are checked in `O((R + B) log B)` by sorting and
   merging covered runs. In multiple dimensions, each self-read emits one
   `#assertEmpty` obligation `φ(D) \ (D ∪ B) == ∅` discharged by the polynomial
-  domain constraint solver.
+  domain constraint solver (failing closed whenever an axis interval cannot be
+  extracted symbolically).
 - **No read below storage:** Compiled code never performs runtime bounds checks
-  on static-distance self-reads. Lowering either preloads the boundary window
-  into the initial ring buffer, stores negative frames directly below index `0`
-  of a demanded `::frames` allocation, or peels the first `k` iterations.
+  on statically proved constant-distance self-reads. Lowering either preloads
+  the boundary window into the initial ring buffer, stores negative frames
+  directly below index `0` of a demanded `::frames` allocation, or peels the
+  first `k` iterations. Bounded dynamic lookbacks `t - k` (`k : int[1..=W]`)
+  index the `W + 1`-slot ring buffer with zero out-of-bounds possibility.
 
 ---
 
@@ -181,7 +223,11 @@ intra-step execution without relying on statement line order:
      `until` guards execute and commit frame `t`.
 
 Computing checkpoint levels takes two linear `O(b + e)` topological passes and
-is immune to deadlocks and core-count races.
+is immune to deadlocks and core-count races. Checkpoint DAG acyclicity is a
+**mandatory fail-closed compile-time check**: if any cycle is detected in the
+checkpoint dependency graph (or if any primed update enters a break decision
+closure), compilation **MUST** reject the loop rather than falling back to
+source statement order.
 
 #### Worked Checkpoint Examples
 
@@ -338,6 +384,26 @@ type Edit(V) = #set(V) | #insert(V) | #delete | #update(V -> V);
   index). On a `Seq`, `patch` with `#insert` is rejected in favor of `splice`,
   while `#set`/`#update`/`#delete` preserve existing entry order.
 
+### DDG Tier-2 Versioned Wave Semantics for Dynamic `patch` and `splice`
+
+**Normative.** Both `m.patch(delta)` and `xs.splice(delta)` accept fully
+**runtime-computed dynamic keys, ranks, and edit values** (`delta : K ->?
+EditRank ->? Edit(V)`) while preserving compile-time DDG acyclicity under
+[Theorem 1a](./01-kernel-calculus.md#17-metatheory):
+
+- **Strict version separation:** Every lookup or value expression computed while
+  constructing `delta` reads exclusively from the immutable pre-wave collection
+  snapshot `m` / `xs` (version `v`). The batch edit produces a distinct
+  immutable post-wave value `m'` / `xs'` (version `v + 1`) — no edit in `delta`
+  ever observes the in-flight effect of another key's edit in the same wave.
+- **Deterministic intra-key arbitration:** Multiple edits targeting the same
+  dynamic key `k` within one wave are totally ordered by `EditRank` (or rejected
+  statically as a collision when unordered without an associative/commutative
+  reducer). Consequently, arbitrary runtime-keyed scatter/gather updates compile
+  to race-free, deadlock-free Tier-2 DAGs with `O(|delta| log |m|)` persistent
+  structural sharing (or zero-copy Perceus in-place reuse when `m` is at its last
+  use).
+
 ---
 
 ## 4.6 Two Iteration Orders, Push-Mode State, Retention Windows, and Termination
@@ -352,9 +418,23 @@ type Edit(V) = #set(V) | #insert(V) | #delete | #update(V -> V);
 | **Information** | `fix` (`Lattice` or `Definedness`) | Monotone inflationary steps on join-semilattice with ACC / `p`-stability, or partial-map definedness lattice | Chaotic / asynchronous / wavefront / coordination-free parallelism; unique least fixed point |
 | **Time** | `gen` | Arbitrary step function over explicit clock `Gen -> T` with guards and checkpoints | Sequential across dependent steps; key-only work parallel across counted steps |
 
-A `loop` elaborates to `fix` when its step satisfies the `T-Fix` monotonicity
-and chain premises with no semantically active guard (or a convergence guard);
-any active `while`/`until`/`break;` forces `gen`.
+A `loop` elaborates to `fix` when its step satisfies the `T-Fix` monotonicity,
+totality, and chain premises with no semantically active guard (or a
+convergence guard); any active `while`/`until`/`break;` forces `gen`.
+Monotonicity checking for `fix(Lattice)` is **fail-closed across the entire
+update cone**:
+
+- Every branch condition (`if` / `match` scrutinee) governing a lattice update,
+  every payload inserted under an absence guard, and every user function called
+  along the update path **MUST** be statically proved monotone with respect to
+  the lattice order (non-monotone tests such as `!s.contains(k)` guarding a
+  lattice union, or unverified calls `s.union(f(s))`, are rejected from
+  `fix(Lattice)` and MUST elaborate to `gen` instead).
+- Lattice carriers **MUST** carry a static ACC / finite-height witness (for
+  example, finite-domain sets or bounded integer intervals; unbounded `int`
+  under `max`/`min` lacks ACC and MUST NOT classify as terminating
+  `fix(Lattice)` without explicit finite bounds) and **MUST** be total on the
+  carrier (zero loose failure atoms).
 
 ### Push-Mode State and One-Writer Disjointness
 
@@ -369,11 +449,15 @@ x[i in warm..<n] = anneal(x[i - 1]);
 
 Inside a `loop`, `x[i + 1] <- e` is rejected (repair: `x'[i + 1] <- e`,
 writing entry `i + 1` of the frame being built). Across all writers targeting a
-family, target domains must be **provably pairwise disjoint** (checked in
+family, target domains **MUST** be **provably pairwise disjoint** — checked in
 `O(w log w)` for sorted intervals, residue classes of a common modulus,
-distinct waves, and exclusive `if`/`match` arms, falling back to `#assertEmpty`
-otherwise) OR arbitrated by an explicit reducer (`with reducer((+))`). Gaps
-between pieces are absences (`#notFound`), never collisions.
+distinct waves, and full ancestor branch-path exclusivity across nested
+`if`/`match` arms — OR arbitrated by an explicit reducer (`with reducer((+))`).
+Disjointness checking is **fail-closed**: whenever two writers are neither
+proved disjoint nor provably colliding, the checker **MUST** emit a mandatory
+`#assertEmpty` proof obligation (or reject compilation if undischarged) and
+**SHALL NEVER** silently accept an unverified overlap. Gaps between pieces are
+absences (`#notFound`), never collisions.
 
 ### Inferred Retention Windows and Zero-Copy Reuse
 
@@ -381,8 +465,11 @@ between pieces are absences (`#notFound`), never collisions.
 Physically, the compiler computes the maximum **dependence distance** across
 all readers of each variable independently:
 
-- `x[i - 1]` → window `1`; `x[i - 2]` → window `2`; `::frames with bound(n)` →
-  window `n`; full scan compressed to running accumulator → window `1`.
+- `x[i - 1]` → window `1`; `x[i - 2]` → window `2`; bounded dynamic
+  `walk::frames[t - k].x` (`k : int[1..=W]`) → window `W`;
+  `::frames with bound(n)` → window `n`; full scan compressed to running
+  accumulator → window `1`. Unbounded, zero-offset, or forward lookbacks are
+  compile-time errors and NEVER collapse to window `0`.
 - **Floor = 0 (static in-place overwrite):** Whenever every read of old `x`
   precedes the write `x'` in the dependency partial order, the required window
   is **`0`**: the update overwrites storage in place with zero copy and zero
@@ -397,9 +484,21 @@ all readers of each variable independently:
 
 - **Possible divergence is a static facet, never a value:** No expression
   returns `#diverges`.
-- **Descent evidence:** Loops and recursions with a strictly decreasing,
-  lower-bounded measure (either inferred from guards/structural recursion or
-  declared via `@measure(e)`) are proven terminating.
+- **Descent evidence & ZIR-bound `TerminationCert` (DDG Tier 3):** Loops and
+  recursions with a strictly decreasing, lower-bounded measure (either inferred
+  from guards/structural recursion or declared via `@measure(e)`, including
+  multi-variable linear variants such as `hi - lo` and conditional step updates)
+  are proven terminating and emit a ZIR-bound **`TerminationCert`** checked
+  independently by `zed-verify`. Every `TerminationCert` **MUST** bind directly
+  to the ZIR graph:
+  - A `BoundedLoop` certificate **MUST** verify the actual ZIR `Theta` loop
+    guard, step updates, and finite domain / Farkas variant constraints (never
+    merely counting `Theta` regions).
+  - A recursive-function certificate (`StructuralDescent`, `NumericDescent`,
+    `LexicographicRank`, `ExplicitMeasure`, or `FiniteCombinator`) **MUST**
+    jointly verify both recursive call-edge descent AND every embedded `gen` /
+    `Theta` or `fix` loop inside the recursive body (a structurally descending
+    function containing an unverified infinite inner loop is NOT terminating).
 - **`total` compiler mode and `@fuel(n)`:** Under `total` mode, any loop or
   recursion lacking descent evidence is rejected unless bounded explicitly with
   `@fuel(n)` (`n : int[1..]` compile-time constant; no implicit default). Each

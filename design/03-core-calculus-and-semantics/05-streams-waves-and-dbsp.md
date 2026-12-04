@@ -22,10 +22,14 @@ or derived from streams via pure and incremental operators.
   `take`, `find`) are demand-driven and incremental; an unbounded stream is
   never materialized whole.
 
-### Hierarchical Wave Stamps
+### Hierarchical Wave Stamps (DDG Tier 3 — Nested Reactive Wave DDGs)
 
-Every entry arriving on a push port initiates a **wave** tagged with a
-**hierarchical wave stamp**:
+Under Zed's **Three-Tier Algebraic DDG Stratification**
+([I.1 §2](../01-philosophy-and-overview/01-design-philosophy.md#2-the-fundamental-principle),
+[III.1 §1.7](./01-kernel-calculus.md#17-metatheory)), reactive stream networks
+and nested incremental fixpoints constitute **DDG Tier 3 (Higher-Order Dynamic
+DDGs)**. Every entry arriving on a push port initiates a **wave** tagged with
+an immutable **hierarchical wave stamp**:
 
 ```text
 WaveStamp ::= (a, c1, c2, ..., ck)
@@ -58,22 +62,48 @@ soon as computed; listed in the determinism contract).
 
 ## 5.2 Compile-Time Progress Tracking, Watermarks, and Stream Combinators
 
-### Naiad Compile-Time Path Summaries and Frontiers
+### Naiad Compile-Time Path Summaries, Cycle Acyclicity, and Scope Alignment
 
 **Normative.** Following the Timely/Naiad progress-tracking model, the compiler
 attaches a static **path summary** to every edge in the reactive dataflow
-graph:
+graph and enforces three fail-closed compile-time DDG Tier-3 invariants:
 
-- Each directed edge `(u, v)` records its minimum coordinate increment vector
-  `Δ(u, v)` (zero along acyclic pure stages, `+1` along a delay `z^{-1}` or
-  loop feedback edge, nested push/pop at scope boundaries).
-- All-pairs minimal path summaries `P(u, v)` are precomputed at compile time
-  over the static dataflow graph.
-- At run time, the scheduler maintains the **frontier antichain** of active
-  in-flight stamps. A stateful operator, reduction, or `#keypath` output port
-  at stamp `t` knows that stamp `t` is **complete** — no further input with
-  stamp `t' <=p t` (or `t' <=lex t` for total-order output) can ever arrive —
-  as soon as no in-flight message `(u, t_u)` satisfies `t_u + P(u, v) <= t`.
+- **Typed edge summaries (including explicit `EnterScope` / `LeaveScope`):**
+  Each directed edge `(u, v)` records its coordinate transformation `Δ(u, v)`:
+  - Zero (`0`) along acyclic pure intra-wave stages;
+  - Positive delay (`+k`, `k >= 1`) along a `z^{-k}` delay or feedback edge at
+    the active scope coordinate;
+  - Explicit **`EnterScope`** (pushing a fresh inner coordinate `0` onto the
+    stamp vector `(a, ..., c_j) -> (a, ..., c_j, 0)`) when entering a nested
+    stream or incremental `fix` scope, and **`LeaveScope`** (popping the inner
+    coordinate `(a, ..., c_j, c_{j+1}) -> (a, ..., c_j)`) upon exiting.
+  Path summaries **MUST** compose explicitly across balanced
+  `EnterScope`/`LeaveScope` transitions rather than assuming a single global
+  coordinate depth, so inner feedback progress never forges false advancement
+  on an outer wave coordinate.
+- **Strict positive-delay cycle law (`Δ(C) > 0`):** Syntactic feedback cycles
+  in a reactive dataflow graph (for `z^{-k}` delays and nested incremental
+  `fix` loops) are permitted **if and only if** the composed path summary
+  `Δ(C)` around **every** directed cycle `C` in the static graph is **strictly
+  positive** in the stamp order (every cycle crosses at least one `z^{-k}` with
+  `k >= 1` or positive inner iteration step at its governing scope). Any
+  zero-delay feedback cycle (`Δ(C) = 0`) is an **unconditional compile-time
+  error** (fail-closed — excluding reactive deadlocks and unguarded
+  combinatorial loops).
+- **Scope-aligned binary operators:** Every binary stream operator
+  (`StreamJoin`, `StreamSemijoin`, `AltNeu` multi-way delta join) **MUST**
+  statically verify that all input streams reside at the same nested scope
+  depth (`scope(left) == scope(right) == scope(op)`). Joining an outer stream
+  with an inner-scope stream requires an explicit `EnterScope` lift so wave
+  stamps compare unambiguously.
+- **Compile-time all-pairs summaries and runtime frontiers:** All-pairs minimal
+  path summaries `P(u, v)` are precomputed at compile time over the static
+  dataflow graph and checked independently by `zed-verify`. At run time, the
+  scheduler maintains the **frontier antichain** of active in-flight stamps. A
+  stateful operator, reduction, or `#keypath` output port at stamp `t` knows
+  that stamp `t` is **complete** — no further input with stamp `t' <=p t` (or
+  `t' <=lex t` for total-order output) can ever arrive — as soon as no
+  in-flight message `(u, t_u)` satisfies `t_u + P(u, v) <= t`.
 
 ### Event-Time Watermarks and Window Closure
 
@@ -95,10 +125,16 @@ an explicit event-time timestamp field:
 - **`s1.merge(s2)`:** Combines two streams into a single stream tagged with
   entry provenance (preserving arrival order, which the replay harness records
   so `zedc replay` reproduces the exact merge interleaving).
-- **`s.latest`:** Exposes the most recent committed value of stream `s` as a
-  slowly changing state signal. Joining a high-rate stream `events` against
-  `config.latest` looks up the latest committed `config` at each wave without
-  accumulating unbounded history of prior configurations.
+- **`s.latest` and version-pinned snapshot boundaries:** `s.latest` exposes the
+  most recent committed value of stream `s` as a slowly changing state signal.
+  Joining a high-rate stream `events` against `config.latest` binds every read
+  within wave `t` to one **immutable snapshot version** of `config` committed
+  strictly before wave `t` — never observing mid-wave updates or accumulating
+  unbounded history of prior configurations. Likewise, every `store`
+  transaction (`StoreTxn`) pins an immutable pre-transaction snapshot version
+  (`base_gen`) on open so concurrent commits **MUST NOT** cause read-skew
+  within the transaction, and generation counters **MUST** fail closed on
+  overflow rather than saturating.
 
 ---
 
@@ -213,9 +249,14 @@ When a monotone recursive query (`fix`, such as graph reachability, transitive
 closure, or Datalog-style rules) runs over changing input streams:
 
 - DBSP lifts the inner `fix` into a **nested stream** `Stream(Stream(ZBatch))`
-  carrying inner wave coordinates `(a, c1, ...)`, incrementally propagating
-  both insertions and retractions through recursive cycles without recomputing
-  unaffected graph components.
+  carrying inner wave coordinates `(a, c1, ...)` bounded by explicit
+  `EnterScope`/`LeaveScope` transitions, incrementally propagating both
+  insertions and retractions through recursive cycles without recomputing
+  unaffected graph components. Every nested `fix` **MUST** satisfy `T-Fix`
+  monotonicity, carrier totality, and static convergence/ACC (or explicit
+  `@fuel(n)`) obligations at compile time — runtime step caps are defensive
+  resource limits, never a substitute for static monotonicity and acyclicity
+  verification.
 - All Z-set weights use **64-bit signed integers (`i64`)** (with explicit
   overflow checks), preventing silent 32-bit counter wraparound on dense
   high-fan-in transitive derivations.
@@ -287,13 +328,14 @@ excluded structurally in Zed:
 ## 5.6 Ring `R5` Architectural Crate Blueprint
 
 **Note.** In the workspace architecture ([`docs/plan_dag.md`](../../docs/plan_dag.md)),
-incremental reactive execution spans four crates cleanly:
+incremental reactive execution spans five crates cleanly:
 
 | Crate | Ring `R5` Responsibility |
 |---|---|
-| `zed-zir` | First-class `Arrangement`, `Diff`, `Integrate`, `Delay(k)`, `StreamJoin`, `StreamSemijoin`, and `AltNeu` multi-way delta join nodes |
+| `zed-zir` | First-class `Arrangement`, `Diff`, `Integrate`, `Delay(k)`, `EnterScope`, `LeaveScope`, `StreamJoin`, `StreamSemijoin`, and `AltNeu` multi-way delta join nodes with scope-alignment and positive-delay cycle validation |
 | `zed-opt` | Static `distinct` elision via injectivity witnesses, `Arrangement` CSE sharing, `Q -> Q^Δ` incremental circuit lifting, and builder fusion |
-| `zed-rt` | Persistent PAM-tree `ZBatch<K, V>`, `i64` weights, augmented canonical-tree float accumulators, Naiad frontier/watermark tracker, and `@memoized` fact-address dirty-cone cache |
+| `zed-verify` | Independent tiny-TCB verification of `StreamFuseCert` and `TraceOrderCert` (Naiad `Δ(C) > 0` cycle acyclicity and balanced `EnterScope`/`LeaveScope` path summaries) |
+| `zed-rt` | Persistent PAM-tree `ZBatch<K, V>`, `i64` weights, augmented canonical-tree float accumulators, Naiad frontier/watermark tracker with scoped path summaries, version-pinned `StoreTxn` snapshots, and `@memoized` fact-address dirty-cone cache |
 | `zed-driver` | Wave-stamped event recording, `zedc replay`, and permanent differential verification (`incremental == batch == kernel`) |
 
 ---

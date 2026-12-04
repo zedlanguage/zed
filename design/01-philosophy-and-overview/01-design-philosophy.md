@@ -2,7 +2,7 @@
 
 [Specification Index](../README.md) › [Part I](README.md) › Design Philosophy, Goals & Pillars
 
-Zed is a general-purpose programming language designed from one foundational premise: **a program's source text directly expresses its acyclic data-dependency graph**. This chapter specifies the design goals (`G1`–`G10`), the Fundamental Principle and its structural consequences, the query-iteration duality, the architectural pillars (`P1`–`P13`), the core-versus-optional layering discipline (`R0`–`R9`), and Zed's intentional non-goals.
+Zed is a general-purpose programming language designed from one foundational premise: **every program's runtime execution trace is statically determinable at compile time to be an acyclic data-dependency graph (DDG)**. This chapter specifies the design goals (`G1`–`G10`), the Fundamental Principle, the Three-Tier Algebraic DDG Stratification and its structural consequences, the query-iteration duality, the architectural pillars (`P1`–`P13`), the core-versus-optional layering discipline (`R0`–`R9`), and Zed's intentional non-goals.
 
 ---
 
@@ -63,6 +63,27 @@ From the Fundamental Principle follow three structural acyclicity guarantees enf
 2. **Heap-pointer acyclicity:** Because a newly allocated heap object can reference only objects that already exist, runtime heap pointers form a strict DAG. Heap reference cycles cannot occur, making exact reference counting complete without a tracing garbage collector or cycle detector.
 3. **Evaluation-order independence:** Within a block, source lines enforce human-readable top-down scoping (a name is written above its use), yet line order **SHALL NOT** constrain evaluation order. Any valid topological schedule of the pure dependency DAG produces the exact same value.
 
+### Three-Tier Algebraic DDG Stratification (Normative)
+
+Not every useful program has a single fixed dataflow topology known literally at every node before input arrives: real programs branch on runtime values, index collections dynamically, iterate over evolving state, unfold recursive trees, and react to unbounded event streams. Zed unifies all of these under one compile-time discipline — **Three-Tier Algebraic DDG Stratification** — guaranteeing that **every** reachable runtime execution trace is a strictly acyclic Data Dependency Graph (zero data races, zero deadlocks) in which every data dependency binds to a specific, immutable version or wave of a value or element:
+
+| DDG Tier | Graph Class | Runtime Trace Structure | Compile-Time Algebraic Proof Mechanism |
+|---|---|---|---|
+| **DDG Tier 1** | **Static DDGs** | Exact origin and version of every value dependency is fixed in source (even when runtime scalar payloads are unknown). | Direct static DAG acyclicity over module imports, top-level bindings, block statements, and intra-step expressions (`topo(u) < topo(v)`). Any cycle is an unconditional compile error. |
+| **DDG Tier 2** | **Dynamic DDGs** *(branch-selected & versioned data-dependent indexing)* | (a) Conditionals (`if`, `match`, `else`) activate one static subgraph or another induced directly by the source DDG. (b) Data-dependent indexing and associative access (`a[i]`, `m[k]`, `.patch`, `.splice`, keyed `*.` / scatter / gather) select elements dynamically at run time. | (a) Every branch-selected trace is a subgraph of a statically verified acyclic DDG. (b) Every dynamic read binds to a specific, immutable collection or element version strictly earlier than any write (`ver(read) < ver(write)` — e.g., prior wave, prior generation, or pinned snapshot), OR intra-wave writes carry a static disjoint-partition / algebraic injectivity witness (`O(w log w)` intervals/congruences, witness catalog, `#assertEmpty`, or declared associative/commutative reducer). |
+| **DDG Tier 3** | **Higher-Order Dynamic DDGs** *(unfolding & self-similar)* | (a) **Loop & generation unrolling:** sequential or wavefront copies of a step DAG connected strictly to earlier copies. (b) **Recursive unfolding:** acyclic DAGs unfolding inside DAGs down to base cases. (c) **Nested reactive / DBSP wave DDGs:** hierarchical `(outer_wave, inner_coord_1, ..., inner_coord_k)` epoch DAGs. | (a) Positive generation lag (`t - d` with `d >= 1`, bounded dynamic `t - k` with `k : int[1..=W]`) or `d`-dimensional hyperplane wavefront (`n · d_k >= 1`) plus acyclic `U_k` break checkpoints. (b) ZIR-bound `TerminationCert` (structural subterm descent, linear/lexicographic ranking measure, or explicit `@fuel(n)`), jointly covering embedded loops. (c) Strict positive Naiad path-summary cycles (`Δ(C) > 0`) across `z^{-k}` delays and balanced `EnterScope`/`LeaveScope` boundaries. |
+
+### Fail-Closed Compile-Time Algebraic Guarantee (Normative)
+
+> **Unifying DDG Acyclicity Mandate (Normative):**
+> Across all three DDG tiers — whether a runtime trace's dependency structure is encoded directly in source (Tier 1), selected or indexed dynamically (Tier 2), or unfolded recursively, iteratively, or reactively (Tier 3) — the compiler **MUST** prove **algebraically at compile time** over the full family of reachable runtime traces that:
+> 1. **Exact Version Binding:** Every data dependency targets a specific, immutable version or wave of a value, collection, or element (never a mutable memory cell or an uncommitted concurrent write in the same wave).
+> 2. **Well-Founded Trace Acyclicity:** There exists a statically certified, well-founded algebraic partial order (`rank(u) < rank(v)`) strictly increasing along every feasible runtime dependency edge.
+>
+> **Fail-Closed Rule:** Any construct whose exact version binding or trace acyclicity cannot be proved within Zed's deterministic polynomial verification fragment **MUST** fail compilation cleanly with a structured diagnostic and verified closed repair menu (`P10`). The compiler **SHALL NEVER** silently fall back to unchecked runtime ordering, speculative racy mutation, or unverified self-cycles.
+
+Formal metatheory for this guarantee appears in [III.1 §1.7](../03-core-calculus-and-semantics/01-kernel-calculus.md#17-metatheory), with tier-specific rules in [III.4](../03-core-calculus-and-semantics/04-generations-and-recursion.md) (generations, dynamic indexing, wavefronts, `patch`/`splice`, `fix`, recursion), [III.5](../03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md) (nested reactive waves and DBSP), and [VI.4](../06-tooling-and-architecture/04-consistency-and-invariants.md) (reconciled invariants and corner cases).
+
 ---
 
 ## 3. Structural Consequences
@@ -114,7 +135,7 @@ Thirteen normative pillars bind the specification together. No language feature 
 | ID | Pillar | Normative Requirement |
 |---|---|---|
 | **P1** | **Everything is a morphism** | Scalars (`() -> T`), arrays (`int[0..<n] -> T`), maps (`K ->? V`), sets (`T ->? T`), records, blocks, functions, loops, generations, and streams all share one semantic model `K -> V`. Calling and indexing are one operation. |
-| **P2** | **Seven-generator core** | Every surface construct **MUST** elaborate to core pure value forms plus seven kernel generators partitioned into Tier 0 pure (`fam`, `reindex`, `discard`, `fold`, `fix`) and Tier 1 causal (`gen`, `port`). |
+| **P2** | **Seven-generator core** | Every surface construct **MUST** elaborate to core pure value forms plus seven kernel generators partitioned into Causality Tier 0 pure (`fam`, `reindex`, `discard`, `fold`, `fix`) and Causality Tier 1 causal (`gen`, `port`). |
 | **P3** | **Explicit collision handling** | Keyspace remapping (`as ... into ...`) **MUST NOT** silently overwrite colliding keys. Collisions are resolved statically via injectivity witnesses, preserved inner keys, an explicit reducer `><`, or an explicit `#collision` failure union. |
 | **P4** | **Set-theoretic types & exact domains** | Types denote sets of values with true unions (`\|`), intersections (`&`), complements (`!`), differences (`\`), structural records, and domain refinements (`int[lo..=hi]`, `f64[finite]`, `Utf8String[len 1..=80]`). |
 | **P5** | **Failure as data** | Partial operations return ordinary union types containing loose failure atoms (`#notFound`, `#outOfBounds`, `#divByZero`, `#ioError`, `#syntaxError`). There are no unchecked exceptions and no implicit `null`. Every `else` fallback **MUST** explicitly name the atom(s) it handles (`else #atom -> d` or `else (#a \| #b) -> d`). |
