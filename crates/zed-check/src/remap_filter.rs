@@ -323,10 +323,10 @@ pub(crate) fn check_discard_op(
     let val_with_pred =
         apply_boundary_atom_typing(env, narrowed_val, shape.permission, pred_atom_ty);
 
-    let out_ty = if shape.is_set {
-        env.arena.set(val_with_pred)
-    } else if top_down {
+    let out_ty = if top_down {
         type_top_down_discard(env, pure_r, pred_atom_ty)
+    } else if shape.is_set {
+        env.arena.set(val_with_pred)
     } else {
         env.arena.bounded_morphism(
             env.arena.never,

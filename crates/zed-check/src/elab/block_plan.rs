@@ -3,7 +3,6 @@
 
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, BindTarget, Decl, Expr, ExprId, Stmt, StmtId};
-use zed_types::{TypeArena, TypeId, TypeNode};
 
 use crate::elab::unwrap_annotated;
 use crate::env::TypedUnit;
@@ -174,32 +173,7 @@ pub(crate) fn expr_has_loose_atoms(typed: &TypedUnit, eid: ExprId) -> bool {
         .is_some_and(|ty| has_explicit_loose_atoms(&typed.arena, ty))
 }
 
-/// Returns `true` when tuple slot `slot_idx` of `ty` (across any union of
-/// `arity`-tuples) may contain explicit loose failure atoms.
-#[must_use]
-pub(crate) fn tuple_slot_has_loose_atoms(
-    arena: &TypeArena,
-    ty: TypeId,
-    arity: usize,
-    slot_idx: usize,
-) -> bool {
-    let mut stack = vec![ty];
-    while let Some(cur) = stack.pop() {
-        let Some(node) = arena.get(cur) else {
-            continue;
-        };
-        match node {
-            TypeNode::Tuple(items) if items.len() == arity => {
-                if has_explicit_loose_atoms(arena, items[slot_idx]) {
-                    return true;
-                }
-            }
-            TypeNode::Union(items) => stack.extend(items.iter().copied()),
-            _ => {}
-        }
-    }
-    false
-}
+pub(crate) use crate::infer_ctrl::wild::tuple_slot_has_loose_atoms;
 
 /// Returns the left-to-right indices of `BindTarget::Wild` tuple slots in
 /// `targets` whose projected types may carry explicit loose failure atoms.

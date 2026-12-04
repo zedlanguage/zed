@@ -10,7 +10,7 @@
 //!   propagated atoms, any discarded loose atom is diagnosed immediately via
 //!   `E_UNHANDLED_FAILURE`.
 
-use zed_hash::FastHashSet;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_span::Span;
 use zed_syntax::ast::{BindTarget, Decl, Expr, ExprId, Stmt};
 use zed_types::{
@@ -67,6 +67,131 @@ pub(crate) fn loose_atoms_of(arena: &mut TypeArena, ty: TypeId) -> TypeId {
         return arena.never;
     }
     extract_atoms(arena, ty)
+}
+
+enum SlotAtomStep {
+    Enter(TypeId),
+    FinishUnion { id: TypeId, count: usize },
+    FinishInter { id: TypeId, count: usize },
+    FinishPass { id: TypeId },
+}
+
+struct SlotAtomState {
+    memo: FastHashMap<TypeId, bool>,
+    visiting: FastHashSet<TypeId>,
+    work: Vec<SlotAtomStep>,
+    vals: Vec<bool>,
+}
+
+impl SlotAtomState {
+    fn finish(&mut self, id: TypeId, res: bool) {
+        self.visiting.remove(&id);
+        self.memo.insert(id, res);
+        self.vals.push(res);
+    }
+}
+
+/// Returns `true` when tuple slot `slot_idx` of `ty` (across `Tuple`, `Union`,
+/// `Inter`, `Diff`, `Mu`, `Any`, and `Neg`, mirroring `project_tuple_elem`) may
+/// carry explicit loose failure atoms.
+#[must_use]
+pub(crate) fn tuple_slot_has_loose_atoms(
+    arena: &TypeArena,
+    ty: TypeId,
+    arity: usize,
+    slot_idx: usize,
+) -> bool {
+    let mut st = SlotAtomState {
+        memo: FastHashMap::default(),
+        visiting: FastHashSet::default(),
+        work: vec![SlotAtomStep::Enter(ty)],
+        vals: Vec::new(),
+    };
+    while let Some(step) = st.work.pop() {
+        match step {
+            SlotAtomStep::Enter(id) => enter_slot_atom(arena, id, arity, slot_idx, &mut st),
+            SlotAtomStep::FinishUnion { id, count } => {
+                let start = st.vals.len() - count;
+                let r = st.vals.drain(start..).any(|b| b);
+                st.finish(id, r);
+            }
+            SlotAtomStep::FinishInter { id, count } => {
+                let start = st.vals.len() - count;
+                let r = st.vals.drain(start..).all(|b| b);
+                st.finish(id, r);
+            }
+            SlotAtomStep::FinishPass { id } => {
+                let r = st.vals.last().copied().unwrap_or(false);
+                st.visiting.remove(&id);
+                st.memo.insert(id, r);
+            }
+        }
+    }
+    st.vals.pop().unwrap_or(false)
+}
+
+fn enter_slot_atom(
+    arena: &TypeArena,
+    id: TypeId,
+    arity: usize,
+    slot_idx: usize,
+    st: &mut SlotAtomState,
+) {
+    if let Some(&res) = st.memo.get(&id) {
+        st.vals.push(res);
+        return;
+    }
+    if !st.visiting.insert(id) {
+        st.vals.push(false);
+        return;
+    }
+    match arena.get(id) {
+        Some(TypeNode::Tuple(elems)) if elems.len() == arity => {
+            st.finish(id, has_explicit_loose_atoms(arena, elems[slot_idx]));
+        }
+        Some(TypeNode::Union(arms)) => {
+            st.work.push(SlotAtomStep::FinishUnion {
+                id,
+                count: arms.len(),
+            });
+            for &a in arms.iter().rev() {
+                st.work.push(SlotAtomStep::Enter(a));
+            }
+        }
+        Some(TypeNode::Inter(arms)) => {
+            let pos: Vec<TypeId> = arms
+                .iter()
+                .copied()
+                .filter(|&a| !matches!(arena.get(a), Some(TypeNode::Neg(_))))
+                .collect();
+            if pos.is_empty() {
+                st.finish(id, arena.carriers(id).contains(Carrier::Tuple));
+            } else {
+                st.work.push(SlotAtomStep::FinishInter {
+                    id,
+                    count: pos.len(),
+                });
+                for a in pos.into_iter().rev() {
+                    st.work.push(SlotAtomStep::Enter(a));
+                }
+            }
+        }
+        Some(TypeNode::Diff(lhs, _)) => {
+            st.work.push(SlotAtomStep::FinishPass { id });
+            st.work.push(SlotAtomStep::Enter(*lhs));
+        }
+        Some(TypeNode::Mu { .. }) => {
+            if let Some(unfolded) = arena.unfolded_mu(id) {
+                st.work.push(SlotAtomStep::FinishPass { id });
+                st.work.push(SlotAtomStep::Enter(unfolded));
+            } else {
+                st.finish(id, false);
+            }
+        }
+        Some(TypeNode::Neg(_)) => st.finish(id, arena.carriers(id).contains(Carrier::Tuple)),
+        Some(TypeNode::Any) => st.finish(id, true),
+        _ => st.finish(id, false),
+    }
 }
 
 /// Collects all loose failure atoms discarded by direct statements of `block_id`
@@ -287,5 +412,38 @@ pub(crate) fn reject_top_level_wildcard_atoms(
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tuple_slot_loose_atoms_covers_any_neg_all_neg_inter_and_dag_memo() {
+        let mut a = TypeArena::new();
+        let boom = a.atom(zed_intern::SymId(9001));
+        let int_or_boom = a.union([a.int_ty, boom]);
+        let tup_pure = a.tuple([a.int_ty, a.int_ty]);
+        let tup_boom = a.tuple([a.int_ty, int_or_boom]);
+        let not_int = a.neg(a.int_ty);
+        let not_bool = a.neg(a.bool_ty);
+        let all_neg_inter = a.inter([not_int, not_bool]);
+
+        assert!(tuple_slot_has_loose_atoms(&a, a.any, 2, 1));
+        assert!(tuple_slot_has_loose_atoms(&a, not_int, 2, 1));
+        assert!(tuple_slot_has_loose_atoms(&a, all_neg_inter, 2, 1));
+        assert!(!tuple_slot_has_loose_atoms(&a, a.int_ty, 2, 1));
+
+        // Shared DAG node (`tup_pure`) visited twice across sibling union/inter arms hits memo.
+        let left = a.union([tup_pure, a.bool_ty]);
+        let right = a.union([tup_pure, a.str_ty]);
+        let dag_pure = a.inter([left, right]);
+        assert!(!tuple_slot_has_loose_atoms(&a, dag_pure, 2, 1));
+
+        let left_b = a.union([tup_boom, a.bool_ty]);
+        let right_b = a.union([tup_boom, a.str_ty]);
+        let dag_boom = a.inter([left_b, right_b]);
+        assert!(tuple_slot_has_loose_atoms(&a, dag_boom, 2, 1));
     }
 }

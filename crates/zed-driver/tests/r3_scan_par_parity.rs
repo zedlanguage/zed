@@ -118,6 +118,69 @@ main() -> int = {
 }
 
 #[test]
+fn parallel_coupled_int_matrix_scans_flags_and_large_4way_parity() -> TestRes {
+    // 1. Coupled 2..=4 integer tuple recurrences emit `PAR_SUMMARY_TUPLE_AFFINE` (6)
+    //    with `dim` encoded at bits 15..=17 (`(6 << 11) | (dim << 15)`).
+    for (dim, init, step, expected) in [
+        (
+            2i64,
+            "(0, 0)",
+            "(s[0] + x, s[1] + s[0])",
+            "array:[tuple:(int:1,int:0),tuple:(int:3,int:1)]",
+        ),
+        (
+            3i64,
+            "(0, 0, 0)",
+            "(s[0] + x, s[1] + s[0], s[2] + s[1])",
+            "array:[tuple:(int:1,int:0,int:0),tuple:(int:3,int:1,int:0)]",
+        ),
+        (
+            4i64,
+            "(0, 0, 0, 0)",
+            "(s[0] + x, s[1] + s[0], s[2] + s[1], s[3] + s[2])",
+            "array:[tuple:(int:1,int:0,int:0,int:0),tuple:(int:3,int:1,int:0,int:0)]",
+        ),
+    ] {
+        let src = format!("main() = [1, 2].scan({init}, (s, x) -> {step}, #parallel);\n");
+        let flags = collect_prefix_scan_flags(&src)?;
+        assert_eq!(flags, [24 | (6 << 11) | (dim << 15)]);
+        assert_4way(&format!("coupled_int_{dim}"), &src, Some(expected))?;
+    }
+
+    // 2. End-to-end > 65-element (`n = 96`) parallel Blelloch tuple-matrix execution
+    //    across dims 2, 3, and 4 (both inclusive and exclusive) vs `#sequential` and kernel.
+    let elems: String = (0..96i64)
+        .map(|i| ((i % 5) - 2).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let large_src = format!(
+        r#"
+main() -> (bool, bool, bool, (int, int), (int, int, int), (int, int, int, int)) = {{
+    xs = [{elems}];
+    p2 = xs.scan((1, 2), (s, x) -> (s[0] + x, s[1] + s[0]), #parallel);
+    q2 = xs.scan((1, 2), (s, x) -> (s[0] + x, s[1] + s[0]), #sequential);
+    p2e = xs.scanExclusive((1, 2), (s, x) -> (s[0] + x, s[1] + s[0]), #parallel);
+    p3 = xs.scan((1, 0, 2), (s, x) -> (s[0] + x, s[1] + s[0], s[2] + s[1]), #parallel);
+    q3 = xs.scan((1, 0, 2), (s, x) -> (s[0] + x, s[1] + s[0], s[2] + s[1]), #sequential);
+    p4 = xs.scan((1, 0, 0, 0), (s, x) -> (s[0] + x, s[1] + s[0], s[2] + s[1], s[3] + s[2]), #parallel);
+    q4 = xs.scan((1, 0, 0, 0), (s, x) -> (s[0] + x, s[1] + s[0], s[2] + s[1], s[3] + s[2]), #sequential);
+    ok2 = p2 == q2 && p2e[0] == (1, 2) && p2e[95] == p2[94];
+    (ok2, p3 == q3, p4 == q4, p2[95], p3[95], p4[95])
+}};
+"#
+    );
+    let large_flags = collect_prefix_scan_flags(&large_src)?;
+    let par_dims: Vec<(i64, i64)> = large_flags
+        .iter()
+        .filter(|&&fl| ((fl >> 11) & 0xF) == 6)
+        .map(|&fl| ((fl >> 11) & 0xF, (fl >> 15) & 7))
+        .collect();
+    assert_eq!(par_dims, [(6, 2), (6, 2), (6, 3), (6, 4)]);
+    assert_4way("coupled_int_matrix_96_4way", &large_src, None)?;
+    Ok(())
+}
+
+#[test]
 fn parallel_blelloch_affine_recurrences_4way_parity() -> TestRes {
     // Multi-worker (> 65 elements) AddMul, MaxAdd, MinAdd, and OrAnd scans across
     // both Inclusive and Exclusive modes, plus BigInt overflow and large-magnitude

@@ -143,10 +143,11 @@ main() -> (f64 | #na, int | #na, rat | #na, Any) = (
 fn map_sort_by_chunk_by_and_slice_by_key_4way_parity() -> TestRes {
     // 1. `Map.sortBy`, `Map.sortByDesc`, and `Map.chunkBy` pass actual map keys `k` (100, 200, 300).
     let map_kv_src = r#"
+sort_key(k: int, v: int) -> int = k + v * 10;
 main() -> ([int], [int], [[int]]) = {
     m = Map((100, 3), (200, 1), (300, 2));
-    up_seq = m.sortBy((k, v) -> k + v * 1000);
-    down_seq = m.sortByDesc((k, v) -> k + v * 1000);
+    up_seq = m.sortBy(sort_key);
+    down_seq = m.sortByDesc(sort_key);
     chunks = m.chunkBy((k, _v) -> if k < 250 { 0 } else { 1 });
     (up_seq, down_seq, chunks)
 };
@@ -154,7 +155,7 @@ main() -> ([int], [int], [[int]]) = {
     assert_4way(
         "map_sort_chunk_by_actual_keys_4way",
         map_kv_src,
-        "tuple:(array:[int:1,int:2,int:3],array:[int:3,int:2,int:1],array:[array:[int:3,int:1],array:[int:2]])",
+        "tuple:(array:[int:3,int:1,int:2],array:[int:2,int:1,int:3],array:[array:[int:3,int:1],array:[int:2]])",
     )?;
 
     // 2. `sliceByKey` across fallible `key_fn` (linear scan 4-way parity!), `PVec`, `Range`,
@@ -342,5 +343,187 @@ main() -> Any = (f(1), Set(10, 20, 30), Set(), Map((5, 5)), "q\"e\\s array:[1] s
         &zed_codegen::InspectConfig::default(),
     )?;
     assert!(!info.clif.is_empty());
+    Ok(())
+}
+
+#[test]
+fn set_equals_identity_map_4way_parity() -> TestRes {
+    // `Set(K)` is the partial self-map `K ->? K`, so a set equals the identity map on
+    // the same keys under `==` (`rt_cmp.rs`), nested equality, key dedup, lookup, sort,
+    // `diff`, and widened `Map` operations (`.keys`, `.values`, `.set`, `.remove`).
+    let cases = [
+        (
+            "set_map_eq",
+            "Set(1, 2) == Map((1, 1), (2, 2))",
+            "bool:true",
+        ),
+        (
+            "set_map_ne",
+            "Set(1, 2) == Map((1, 2), (2, 1))",
+            "bool:false",
+        ),
+        (
+            "nested_set_map_eq",
+            "Set(Set(1, 2)) == Map((Map((1, 1), (2, 2)), Map((1, 1), (2, 2))))",
+            "bool:true",
+        ),
+        (
+            "set_dedup",
+            "Set(Set(1, 2), Map((1, 1), (2, 2))).len",
+            "int:1",
+        ),
+        (
+            "map_key_dedup",
+            "Map((Set(1, 2), 10), (Map((1, 1), (2, 2)), 20)).len",
+            "int:1",
+        ),
+        (
+            "map_key_lookup",
+            "Map((Set(1, 2), 10))[Map((1, 1), (2, 2))] else #notFound -> 0",
+            "int:10",
+        ),
+        (
+            "sort_order",
+            "Seq(Map((2, 2)), Set(1)).sortBy(x -> x)",
+            "array:[set:{int:1},map:{int:2=>int:2}]",
+        ),
+        (
+            "nested_diff_eq",
+            "Map((9, Set(1, 2))).diff(Map((9, Map((1, 1), (2, 2)))))",
+            "map:{}",
+        ),
+        (
+            "nested_diff_ne",
+            "Map((9, Set(1, 2))).diff(Map((9, Map((1, 99), (2, 2))))).len",
+            "int:1",
+        ),
+    ];
+    for (tag, expr, want) in cases {
+        assert_4way(tag, &format!("main() -> Any = {expr};\n"), want)?;
+    }
+
+    // Heap-allocated `Utf8String` keys in `Set` vs identity `Map` equality, lookup, and `diff`
+    // verifying `live_objects() == 0` across all 4 tiers.
+    let heap_set_map_src = r#"
+main() -> (bool, int, Map(int, Any)) = {
+    s = Set("a", "b");
+    m = Map(("a", "a"), ("b", "b"));
+    eq = s == m;
+    v = Map((s, 7))[m] else #notFound -> 0;
+    d = Map((9, s)).diff(Map((9, m)));
+    (eq, v, d)
+};
+"#;
+    assert_4way(
+        "heap_set_map_eq_lookup_diff_4way",
+        heap_set_map_src,
+        "tuple:(bool:true,int:7,map:{})",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn discard_top_down_set_and_heterogeneous_union_4way_parity() -> TestRes {
+    // 1. Mixed scalar-or-map child `Map(int, int | Map(int, int))`:
+    //    tuple keypath `(1, 2)` is reachable and matches `k != (1, 2)` and `k == 1 || k == 2`
+    //    identically across all 4 tiers.
+    let mixed_src = r#"
+by_not_tuple(m: Map(int, int | Map(int, int))) -> Map(int, int | Map(int, int)) =
+    discardTopDown(m, (k, _v) -> k != (1, 2));
+by_keys(m: Map(int, int | Map(int, int))) -> Map(int, int | Map(int, int)) =
+    discardTopDown(m, (k, _v) -> k == 1 || k == 2);
+main() -> (bool, Map(int, int | Map(int, int))) = {
+    m: Map(int, int | Map(int, int)) = Map((1, Map((2, 3))), (2, 9));
+    a = by_not_tuple(m);
+    b = by_keys(m);
+    (a == b, a)
+};
+"#;
+    assert_4way(
+        "discard_top_down_mixed_union_4way",
+        mixed_src,
+        "tuple:(bool:true,map:{int:1=>map:{},int:2=>int:9})",
+    )?;
+
+    // 2. `Set` receiver under `discardTopDown` descends into nested maps/sets identically
+    //    to `zed-kernel`, producing a `Map` when child entries change.
+    let set_td_src = r#"
+main() -> (Map(Map(int, int), Map(int, int)), Map(int, int)) = {
+    s = Set(Map((1, 10), (2, 20)));
+    a = s.discardTopDown((_k, v) -> v != 20);
+    b = Set(1, 2, 3).discardTopDown(x -> x > 1);
+    (a, b)
+};
+"#;
+    assert_4way(
+        "discard_top_down_set_4way",
+        set_td_src,
+        "tuple:(map:{map:{int:1=>int:10,int:2=>int:20}=>map:{int:1=>int:10}},map:{int:2=>int:2,int:3=>int:3})",
+    )?;
+
+    // 3. `Range(int) | #err` child union descends into `Range` while preserving `#err` leaf.
+    let rng_union_src = r#"
+run(m: Map(int, Range(int) | #err)) -> Map(int, (int ->? int) | #err) =
+    discardTopDown(m, (k, _v) -> k != (1, 1));
+main() -> Map(int, (int ->? int) | #err) = {
+    m: Map(int, Range(int) | #err) = Map((1, 1..=3), (2, #err));
+    run(m)
+};
+"#;
+    let rep_rng = verify_differential(
+        "discard_top_down_range_err_union_4way",
+        rng_union_src,
+        &OracleConfig::default(),
+    )?;
+    assert_eq!(rep_rng.jit_pre_pe_canonical, rep_rng.jit_post_pe_canonical);
+    assert_eq!(rep_rng.jit_post_pe_canonical, rep_rng.aot_canonical);
+    assert!(rep_rng.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
+    assert!(
+        rep_rng
+            .aot_canonical
+            .contains("int:1=>map:{int:2=>int:2,int:3=>int:3}")
+    );
+    Ok(())
+}
+
+#[test]
+fn wildcard_tuple_inter_diff_mu_any_neg_4way_parity() -> TestRes {
+    let cases = [
+        (
+            "wild_tuple_inter",
+            "f(x: ((int, int | #boom) & (int, Any))) -> int | #boom = { a, _ = x; a };\nmain() -> int | #boom = f((42, #boom));\n",
+        ),
+        (
+            "wild_tuple_diff",
+            "f(x: ((int, int | #boom) \\ (bool, bool))) -> int | #boom = { a, _ = x; a };\nmain() -> int | #boom = f((42, #boom));\n",
+        ),
+        (
+            "wild_tuple_mu",
+            "type RecPair = (int, int | #boom) | (int, RecPair);\nf(x: RecPair) -> int | #boom = { a, _ = x; a };\nmain() -> int | #boom = f((42, #boom));\n",
+        ),
+        (
+            "wild_tuple_neg_inter",
+            "f(x: ((int, int | #boom) & !(bool, bool))) -> int | #boom = { a, _ = x; a };\nmain() -> int | #boom = f((42, #boom));\n",
+        ),
+        (
+            "wild_tuple_any_slot",
+            "f(x: (int, Any)) -> int | #_ = { a, _ = x; a };\nmain() -> int | #_ = f((42, #boom));\n",
+        ),
+        (
+            "wild_tuple_neg_slot",
+            "f(x: (int, !int)) -> int | #_ = { a, _ = x; a };\nmain() -> int | #_ = f((42, #boom));\n",
+        ),
+    ];
+    for (tag, src) in cases {
+        let rep = verify_differential(tag, src, &OracleConfig::default())?;
+        assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
+        assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
+        assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
+        assert!(
+            rep.aot_canonical.starts_with("atom:"),
+            "{tag}: expected #boom atom propagation, got {}",
+            rep.aot_canonical
+        );
+    }
     Ok(())
 }

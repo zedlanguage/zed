@@ -112,19 +112,41 @@ pub(crate) unsafe extern "C" fn zed_jit_pmap_set_owned(
             let _ = c.heap.dec_rc(val);
             return map;
         }
-        match c.heap.pmap_insert(map, key, val) {
-            Ok(out) => {
-                let _ = c.heap.dec_rc(key);
-                let _ = c.heap.dec_rc(val);
-                out
-            }
-            Err(ref err) => {
-                let _ = c.heap.dec_rc(map);
-                let _ = c.heap.dec_rc(key);
-                let _ = c.heap.dec_rc(val);
-                rt_err_atom(tbl, err)
-            }
+        let res = match promote_pset_to_pmap(c, map) {
+            Ok(pmap) => match c.heap.pmap_insert(pmap, key, val) {
+                Ok(out) => Ok(out),
+                Err(err) => {
+                    let _ = c.heap.dec_rc(pmap);
+                    Err(err)
+                }
+            },
+            Err(err) => Err(err),
+        };
+        let _ = c.heap.dec_rc(key);
+        let _ = c.heap.dec_rc(val);
+        match res {
+            Ok(out) => out,
+            Err(ref err) => rt_err_atom(tbl, err),
         }
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "promoting owned PSet to identity PMap on RtHeap"
+)]
+unsafe fn promote_pset_to_pmap(c: &mut RtContext, map: Word) -> Result<Word, zed_rt::RtError> {
+    // SAFETY: Caller passes a live owned `map` in `c.heap`.
+    unsafe {
+        if !matches!(c.heap.header(map), Ok(h) if h.tag == ObjTag::PSet) {
+            return Ok(map);
+        }
+        let out = c.heap.pset_to_vec(map).and_then(|ks| {
+            let pairs: Vec<(Word, Word)> = ks.into_iter().map(|k| (k, k)).collect();
+            c.heap.alloc_pmap(&pairs)
+        });
+        let _ = c.heap.dec_rc(map);
+        out
     }
 }
 
@@ -149,7 +171,14 @@ pub(crate) unsafe extern "C" fn zed_jit_pmap_remove_owned(
         if user_atom_id_of(c, map).is_some() {
             return map;
         }
-        match c.heap.pmap_remove(map, key) {
+        let res = if matches!(c.heap.header(map), Ok(h) if h.tag == ObjTag::PSet) {
+            c.heap
+                .pset_remove(map, key)
+                .map(|(new_set, _)| (new_set, None))
+        } else {
+            c.heap.pmap_remove(map, key)
+        };
+        match res {
             Ok((new_map, removed)) => {
                 if let Some(rv) = removed {
                     let _ = c.heap.dec_rc(rv);
@@ -220,14 +249,20 @@ pub(crate) unsafe extern "C" fn zed_jit_pmap_extract_owned(
             let _ = c.heap.inc_rc(map);
             return map;
         }
-        let entries = match c.heap.pmap_entries(map) {
-            Ok(e) => e,
-            Err(ref err) => return rt_err_atom(tbl, err),
-        };
-        let items: Vec<Word> = if values == 0 {
-            entries.into_iter().map(|(k, _)| k).collect()
+        let items_res = if matches!(c.heap.header(map), Ok(h) if h.tag == ObjTag::PSet) {
+            c.heap.pset_to_vec(map)
         } else {
-            entries.into_iter().map(|(_, v)| v).collect()
+            c.heap.pmap_entries(map).map(|entries| {
+                if values == 0 {
+                    entries.into_iter().map(|(k, _)| k).collect()
+                } else {
+                    entries.into_iter().map(|(_, v)| v).collect()
+                }
+            })
+        };
+        let items = match items_res {
+            Ok(xs) => xs,
+            Err(ref err) => return rt_err_atom(tbl, err),
         };
         or_rt_err(tbl, c.heap.alloc_pvec(&items))
     }

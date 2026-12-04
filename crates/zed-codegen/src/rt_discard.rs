@@ -78,15 +78,15 @@ pub(crate) unsafe extern "C" fn zed_jit_discard_owned(
             return Word::atom(at.type_mismatch);
         };
         let two_arg = ar == 2;
-        if hdr.tag == ObjTag::PSet {
+        let top_down = (flags & DISCARD_FLAG_TOP_DOWN) != 0;
+        let drop_empty = (flags & DISCARD_FLAG_DROP_EMPTY) != 0;
+        if hdr.tag == ObjTag::PSet && !top_down {
             return discard_pset(c, at, coll, pred, two_arg);
         }
         let entries = match extract_sorted_kv_res(c, coll) {
             Ok(es) => es,
             Err(err) => return conv_err_word(at, err),
         };
-        let top_down = (flags & DISCARD_FLAG_TOP_DOWN) != 0;
-        let drop_empty = (flags & DISCARD_FLAG_DROP_EMPTY) != 0;
         discard_map_iterative(c, at, entries, pred, two_arg, top_down, drop_empty)
     }
 }

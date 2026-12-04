@@ -211,6 +211,7 @@ pub(crate) const PAR_SUMMARY_AFFINE_MAX_ADD: i64 = 2;
 pub(crate) const PAR_SUMMARY_AFFINE_MIN_ADD: i64 = 3;
 pub(crate) const PAR_SUMMARY_AFFINE_OR_AND: i64 = 4;
 pub(crate) const PAR_SUMMARY_FSM_TABLE: i64 = 5;
+pub(crate) const PAR_SUMMARY_TUPLE_AFFINE: i64 = 6;
 
 /// Computes `PrefixScan` flags and whether `step_expr` can use a direct `fast_op`.
 pub(crate) fn compute_scan_lower_info(
@@ -270,6 +271,11 @@ fn detect_par_summary_flags(checked: &CheckedScanPlan) -> i64 {
             };
             kind << 11
         }
+        AssociativeCombiner::Single(AtomicCombiner::MatrixAffine {
+            semiring: ScanSemiring::AddMul,
+            carrier: ScanScalarCarrier::Int,
+            dim: dim @ 2..=4,
+        }) => (PAR_SUMMARY_TUPLE_AFFINE << 11) | (i64::from(dim) << 15),
         AssociativeCombiner::Single(AtomicCombiner::FiniteStateMap { states })
             if (1..=64).contains(&states) =>
         {

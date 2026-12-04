@@ -72,7 +72,7 @@ unsafe fn word_compound_eq_step(
         if let (Ok(ba), Ok(bb)) = (ctx.heap.bytes_as_slice(a), ctx.heap.bytes_as_slice(b)) {
             return ba == bb;
         }
-        if let (Ok(ea), Ok(eb)) = (ctx.heap.pmap_entries(a), ctx.heap.pmap_entries(b)) {
+        if let (Some(ea), Some(eb)) = (self_map_entries(ctx, a), self_map_entries(ctx, b)) {
             if ea.len() != eb.len() {
                 return false;
             }
@@ -81,9 +81,6 @@ unsafe fn word_compound_eq_step(
                 stack.push((va, vb));
             }
             return true;
-        }
-        if let (Ok(sa), Ok(sb)) = (ctx.heap.pset_to_vec(a), ctx.heap.pset_to_vec(b)) {
-            return push_slice_pairs(&sa, &sb, stack);
         }
         if let (Ok(ra), Ok(rb)) = (ctx.heap.range_body(a), ctx.heap.range_body(b)) {
             return ra == rb;
@@ -111,6 +108,18 @@ unsafe fn word_compound_eq_step(
             return true;
         }
         false
+    }
+}
+
+#[expect(unsafe_code, reason = "reading PMap/PSet entries from raw Word")]
+unsafe fn self_map_entries(ctx: &RtContext, w: Word) -> Option<Vec<(Word, Word)>> {
+    // SAFETY: Caller guarantees `w` is a live word belonging to `ctx.heap`.
+    unsafe {
+        if let Ok(entries) = ctx.heap.pmap_entries(w) {
+            return Some(entries);
+        }
+        let keys = ctx.heap.pset_to_vec(w).ok()?;
+        Some(keys.into_iter().map(|k| (k, k)).collect())
     }
 }
 
