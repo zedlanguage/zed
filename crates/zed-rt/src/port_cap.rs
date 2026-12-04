@@ -7,6 +7,11 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+mod grants;
+mod narrow;
+
+pub use grants::{HostPattern, NetGrant, PortRange, ProcGrant};
+
 use crate::word::{Word, builtin_atom};
 
 /// Error returned by runtime port operations and replay verification.
@@ -155,6 +160,16 @@ pub struct PortCaps {
     pub read_paths: BTreeSet<String>,
     /// Normalized file or directory prefixes granted for writing.
     pub write_paths: BTreeSet<String>,
+    /// Outbound TCP/UDP connect/send allowlist (default-deny).
+    pub net_connect: BTreeSet<NetGrant>,
+    /// Local TCP listen / UDP bind allowlist (default-deny).
+    pub net_listen: BTreeSet<NetGrant>,
+    /// Child process spawn allowlist (default-deny).
+    pub proc_spawn: BTreeSet<ProcGrant>,
+    /// Environment variable read allowlist (default-deny).
+    pub env_vars: BTreeSet<String>,
+    /// Grants structured `log` writes (default-deny).
+    pub log: bool,
 }
 
 impl PortCaps {
@@ -171,9 +186,7 @@ impl PortCaps {
             stdin: true,
             stdout: true,
             stderr: true,
-            clock: false,
-            read_paths: BTreeSet::new(),
-            write_paths: BTreeSet::new(),
+            ..Self::default()
         }
     }
 
@@ -413,6 +426,8 @@ pub(crate) fn write_durable_to_dyn(
 }
 
 #[cfg(target_os = "linux")]
+const CLOCK_MONOTONIC: std::ffi::c_int = 1;
+#[cfg(target_os = "linux")]
 const CLOCK_BOOTTIME: std::ffi::c_int = 7;
 
 #[cfg(target_os = "linux")]
@@ -425,7 +440,7 @@ struct LinuxTimespec {
 #[cfg(target_os = "linux")]
 #[expect(
     unsafe_code,
-    reason = "declaring standard POSIX clock_gettime(CLOCK_BOOTTIME) symbol on Linux"
+    reason = "declaring standard POSIX clock_gettime symbol on Linux"
 )]
 unsafe extern "C" {
     fn clock_gettime(clk_id: std::ffi::c_int, tp: *mut LinuxTimespec) -> std::ffi::c_int;
@@ -442,18 +457,29 @@ pub(crate) fn parse_boottime_ns(rc: i32, tv_sec: i64, tv_nsec: i64) -> Option<u6
         .checked_add(tv_nsec as u64)
 }
 
-/// Reads Linux `CLOCK_BOOTTIME` (monotonic across suspend per `design/06-04`/`06-07`).
 #[cfg(target_os = "linux")]
-pub(crate) fn read_linux_boottime_ns() -> Option<u64> {
+fn read_linux_clock_ns(clk_id: std::ffi::c_int) -> Option<u64> {
     let mut ts = LinuxTimespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     #[expect(
         unsafe_code,
-        reason = "querying Linux CLOCK_BOOTTIME into initialized stack timespec"
+        reason = "querying Linux clock_gettime into initialized stack timespec"
     )]
     // SAFETY: `ts` is a valid, aligned `LinuxTimespec` written exclusively by Linux `clock_gettime`.
-    let rc = unsafe { clock_gettime(CLOCK_BOOTTIME, &raw mut ts) };
+    let rc = unsafe { clock_gettime(clk_id, &raw mut ts) };
     parse_boottime_ns(rc, ts.tv_sec, ts.tv_nsec)
+}
+
+/// Reads Linux `CLOCK_BOOTTIME` (monotonic across suspend per `design/03-06 §§6.4, 6.7`).
+#[cfg(target_os = "linux")]
+pub(crate) fn read_linux_boottime_ns() -> Option<u64> {
+    read_linux_clock_ns(CLOCK_BOOTTIME)
+}
+
+/// Reads Linux `CLOCK_MONOTONIC` (running-time timer per `design/03-06 §6.5`).
+#[cfg(target_os = "linux")]
+pub(crate) fn read_linux_monotonic_ns() -> Option<u64> {
+    read_linux_clock_ns(CLOCK_MONOTONIC)
 }

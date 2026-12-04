@@ -306,11 +306,12 @@ fn kernel_map_sort_chunk_by_pvec_slice_and_top_down_tuple_keypath() -> TestRes {
     let mv = arena.alloc(Term::Var(ms));
     let kv = arena.alloc(Term::Var(ks));
     let vv = arena.alloc(Term::Var(vs));
-    // sortByDesc `(k, v) -> k + v * 1000`: keys are `3100, 1200, 2300` -> values `[3, 2, 1]`.
-    let c1000 = arena.alloc(Term::Lit(iv(1000)));
+    // sortByDesc `(k, v) -> k + v * 10`: real keys give `130, 210, 320` -> desc `[2, 1, 3]`,
+    // asc `[3, 1, 2]` (whereas buggy ordinals `0, 1, 2` would give `30, 11, 22` -> `[3, 2, 1]` / `[1, 2, 3]`).
+    let c10 = arena.alloc(Term::Lit(iv(10)));
     let vm = arena.alloc(Term::Prim {
         prim: Prim::Mul,
-        args: vec![vv, c1000],
+        args: vec![vv, c10],
     });
     let sum = arena.alloc(Term::Prim {
         prim: Prim::Add,
@@ -329,7 +330,16 @@ fn kernel_map_sort_chunk_by_pvec_slice_and_top_down_tuple_keypath() -> TestRes {
     env.insert(ms, Value::Family(map_entries.clone()));
     assert_eq!(
         eval(&arena, sort_root, &mut env, atoms)?,
-        Value::Tuple(vec![iv(3), iv(2), iv(1)])
+        Value::Tuple(vec![iv(2), iv(1), iv(3)])
+    );
+    let flags_sort_asc = arena.alloc(Term::Lit(iv(4))); // HAS_KEY_FN
+    let sort_asc_root = arena.alloc(Term::Prim {
+        prim: Prim::SeqSort,
+        args: vec![mv, flags_sort_asc, lam],
+    });
+    assert_eq!(
+        eval(&arena, sort_asc_root, &mut env, atoms)?,
+        Value::Tuple(vec![iv(3), iv(1), iv(2)])
     );
 
     // chunkBy `(k, _v) -> k div 250`: `100->0, 200->0, 300->1` -> `[[3, 1], [2]]`.
@@ -480,6 +490,152 @@ fn kernel_map_sort_chunk_by_pvec_slice_and_top_down_tuple_keypath() -> TestRes {
         eval(&arena, rng_kf, &mut env, atoms)?,
         Value::Tuple(ref xs) if xs.len() == 21
     ));
+
+    // Large finite IntRange cardinality (`2^63` for `0..=i64::MAX`, `2^64` for `i64::MIN..=i64::MAX`)
+    // MUST succeed in O(log n) without `to_i64()` truncation across asc, desc, open-hi, 2-arg, empty.
+    let rng_2p63 = arena.alloc(Term::Lit(Value::Range(IntRange::closed(
+        Int::zero(),
+        Int::from(i64::MAX),
+    ))));
+    let bnd_4_6 = arena.alloc(Term::Lit(Value::Range(IntRange::closed(
+        Int::from(4),
+        Int::from(6),
+    ))));
+    let rng_2p63_sl = arena.alloc(Term::Prim {
+        prim: Prim::SeqSliceByKey,
+        args: vec![rng_2p63, f_has_kf_rng, bnd_4_6, v_id_lam],
+    });
+    assert_eq!(
+        eval(&arena, rng_2p63_sl, &mut env, atoms)?,
+        Value::Tuple(vec![iv(4), iv(5), iv(6)])
+    );
+    let rng_2p64 = arena.alloc(Term::Lit(Value::Range(IntRange::closed(
+        Int::from(i64::MIN),
+        Int::from(i64::MAX),
+    ))));
+    let rng_2p64_sl = arena.alloc(Term::Prim {
+        prim: Prim::SeqSliceByKey,
+        args: vec![rng_2p64, f_has_kf_rng, bnd_4_6, v_id_lam],
+    });
+    assert_eq!(
+        eval(&arena, rng_2p64_sl, &mut env, atoms)?,
+        Value::Tuple(vec![iv(4), iv(5), iv(6)])
+    );
+    // Open upper bound near `i64::MAX` (`(0..=i64::MAX).sliceByKey(x -> x, (i64::MAX - 2)..)`):
+    let bnd_tail_open = arena.alloc(Term::Lit(Value::Range(IntRange::open(Int::from(
+        i64::MAX - 2,
+    )))));
+    let rng_2p63_tail = arena.alloc(Term::Prim {
+        prim: Prim::SeqSliceByKey,
+        args: vec![rng_2p63, f_has_kf_rng, bnd_tail_open, v_id_lam],
+    });
+    assert_eq!(
+        eval(&arena, rng_2p63_tail, &mut env, atoms)?,
+        Value::Tuple(vec![iv(i64::MAX - 2), iv(i64::MAX - 1), iv(i64::MAX)])
+    );
+    // 2-arg descending key_fn `(k, v) -> -v` on `0..=i64::MAX` (closed & open upper bound + empty):
+    let c0 = arena.alloc(Term::Lit(iv(0)));
+    let neg_v = arena.alloc(Term::Prim {
+        prim: Prim::Sub,
+        args: vec![c0, vv],
+    });
+    let neg_2arg_lam = arena.alloc(Term::Lambda {
+        params: vec![ks, vs],
+        body: neg_v,
+    });
+    let f_desc_kf_rng = arena.alloc(Term::Lit(iv(1 | 2 | 4)));
+    let bnd_neg6_neg4 = arena.alloc(Term::Lit(Value::Range(IntRange::closed(
+        Int::from(-6),
+        Int::from(-4),
+    ))));
+    let rng_2p63_desc = arena.alloc(Term::Prim {
+        prim: Prim::SeqSliceByKey,
+        args: vec![rng_2p63, f_desc_kf_rng, bnd_neg6_neg4, neg_2arg_lam],
+    });
+    assert_eq!(
+        eval(&arena, rng_2p63_desc, &mut env, atoms)?,
+        Value::Tuple(vec![iv(4), iv(5), iv(6)])
+    );
+    let bnd_neg2_open = arena.alloc(Term::Lit(Value::Range(IntRange::open(Int::from(-2)))));
+    let rng_2p63_desc_open = arena.alloc(Term::Prim {
+        prim: Prim::SeqSliceByKey,
+        args: vec![rng_2p63, f_desc_kf_rng, bnd_neg2_open, neg_2arg_lam],
+    });
+    assert_eq!(
+        eval(&arena, rng_2p63_desc_open, &mut env, atoms)?,
+        Value::Tuple(vec![iv(0), iv(1), iv(2)])
+    );
+    let bnd_empty_inv = arena.alloc(Term::Lit(Value::Range(IntRange::closed(
+        Int::from(10),
+        Int::from(5),
+    ))));
+    let rng_2p63_empty = arena.alloc(Term::Prim {
+        prim: Prim::SeqSliceByKey,
+        args: vec![rng_2p63, f_has_kf_rng, bnd_empty_inv, v_id_lam],
+    });
+    assert_eq!(
+        eval(&arena, rng_2p63_empty, &mut env, atoms)?,
+        Value::Tuple(Vec::new())
+    );
+    // `key_fn = None` descending path on finite range (exercises `None => elem` in `bsearch_range_part`):
+    let rng_0_5 = arena.alloc(Term::Lit(Value::Range(IntRange::closed(
+        Int::zero(),
+        Int::from(5),
+    ))));
+    let rng_desc_none = arena.alloc(Term::Prim {
+        prim: Prim::SeqSliceByKey,
+        args: vec![rng_0_5, f_desc, bnd_4_6],
+    });
+    assert_eq!(
+        eval(&arena, rng_desc_none, &mut env, atoms)?,
+        Value::Tuple(Vec::new())
+    );
+    // Half-open bounds (`inclusive_hi = false`) + fallible `key_fn` on `AscHi`, `DescHi`, `DescLo`:
+    let bnd_4_6_ho = arena.alloc(Term::Lit(Value::Range(IntRange::half_open(
+        Int::from(4),
+        Int::from(6),
+    ))));
+    let rng_ho_asc = arena.alloc(Term::Prim {
+        prim: Prim::SeqSliceByKey,
+        args: vec![rng_2p63, f_has_kf_rng, bnd_4_6_ho, v_id_lam],
+    });
+    assert_eq!(
+        eval(&arena, rng_ho_asc, &mut env, atoms)?,
+        Value::Tuple(vec![iv(4), iv(5)])
+    );
+    let bnd_neg6_neg4_ho = arena.alloc(Term::Lit(Value::Range(IntRange::half_open(
+        Int::from(-6),
+        Int::from(-4),
+    ))));
+    let rng_ho_desc = arena.alloc(Term::Prim {
+        prim: Prim::SeqSliceByKey,
+        args: vec![rng_2p63, f_desc_kf_rng, bnd_neg6_neg4_ho, neg_2arg_lam],
+    });
+    assert_eq!(
+        eval(&arena, rng_ho_desc, &mut env, atoms)?,
+        Value::Tuple(vec![iv(5), iv(6)])
+    );
+    let boom_lit_r = arena.alloc(Term::Lit(Value::atom(err_sym)));
+    let boom_lam_r = arena.alloc(Term::Lambda {
+        params: vec![vs],
+        body: boom_lit_r,
+    });
+    let rng_desc_err = arena.alloc(Term::Prim {
+        prim: Prim::SeqSliceByKey,
+        args: vec![rng_0_5, f_desc_kf_rng, bnd_neg6_neg4, boom_lam_r],
+    });
+    assert_eq!(
+        eval(&arena, rng_desc_err, &mut env, atoms)?,
+        Value::atom(err_sym)
+    );
+    let rng_desc_open_err = arena.alloc(Term::Prim {
+        prim: Prim::SeqSliceByKey,
+        args: vec![rng_0_5, f_desc_kf_rng, bnd_neg2_open, boom_lam_r],
+    });
+    assert_eq!(
+        eval(&arena, rng_desc_open_err, &mut env, atoms)?,
+        Value::atom(err_sym)
+    );
     let non_fn_lit = arena.alloc(Term::Lit(iv(99)));
     let pvec_bad_kf = arena.alloc(Term::Prim {
         prim: Prim::SeqSliceByKey,

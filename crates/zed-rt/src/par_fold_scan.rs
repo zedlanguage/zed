@@ -16,6 +16,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
 use crate::heartbeat::{HeartbeatScheduler, WorkerCtx, canonical_tree_split};
 
 /// Prefix-scan inclusion mode.
@@ -114,32 +117,34 @@ where
     let n = slice.len();
     let mut left_totals: Vec<R> = (0..n.saturating_sub(1)).map(|_| identity()).collect();
     let mut out: Vec<R> = (0..n).map(|_| identity()).collect();
-    let total = sched.scope(|ctx| {
-        match try_blelloch_upsweep(ctx, slice, &mut left_totals, map, combine) {
-            UpRes::Ok(tot) => {
-                if let Some((_, err)) =
-                    try_blelloch_downsweep(ctx, &left_totals, &mut out, None, n, identity, combine)
-                {
-                    return Err(err);
-                }
-                Ok(tot)
-            }
-            UpRes::Err { idx, err } => {
-                if let Some((_, earlier)) = try_blelloch_downsweep(
-                    ctx,
-                    &left_totals,
-                    &mut out,
-                    None,
-                    idx.saturating_add(1).min(n),
-                    identity,
-                    combine,
-                ) {
-                    return Err(earlier);
-                }
-                Err(err)
-            }
+    let outcome = sched.scope(|ctx| {
+        let up = try_blelloch_upsweep(ctx, slice, &mut left_totals, map, combine);
+        let valid_len = match &up {
+            UpRes::Ok(_) => n,
+            UpRes::Err { idx, .. } | UpRes::Panic { idx, .. } => idx.saturating_add(1).min(n),
+        };
+        if let Some((_, earlier)) = try_blelloch_downsweep(
+            ctx,
+            &left_totals,
+            &mut out,
+            None,
+            valid_len,
+            identity,
+            combine,
+        ) {
+            return ScanOutcome::Err(earlier);
         }
-    })?;
+        match up {
+            UpRes::Ok(tot) => ScanOutcome::Ok(tot),
+            UpRes::Err { err, .. } => ScanOutcome::Err(err),
+            UpRes::Panic { payload, .. } => ScanOutcome::Panic(payload),
+        }
+    });
+    let total = match outcome {
+        ScanOutcome::Ok(tot) => tot,
+        ScanOutcome::Err(err) => return Err(err),
+        ScanOutcome::Panic(payload) => resume_unwind(payload),
+    };
     if kind == ScanKind::Inclusive {
         out.rotate_left(1);
         out[n - 1] = total.clone();
@@ -147,9 +152,22 @@ where
     Ok((out, total))
 }
 
+enum ScanOutcome<R, E> {
+    Ok(R),
+    Err(E),
+    Panic(Box<dyn Any + Send>),
+}
+
 enum UpRes<R, E> {
     Ok(R),
-    Err { idx: usize, err: E },
+    Err {
+        idx: usize,
+        err: E,
+    },
+    Panic {
+        idx: usize,
+        payload: Box<dyn Any + Send>,
+    },
 }
 
 /// Up-sweep phase (`n - 1` combines): computes canonical subtree totals and
@@ -238,9 +256,10 @@ where
     C: Fn(R, R) -> Result<R, E> + Sync,
 {
     if slice.len() <= 1 {
-        return match map(&slice[0]) {
-            Ok(v) => UpRes::Ok(v),
-            Err(err) => UpRes::Err { idx: 0, err },
+        return match catch_unwind(AssertUnwindSafe(|| map(&slice[0]))) {
+            Ok(Ok(v)) => UpRes::Ok(v),
+            Ok(Err(err)) => UpRes::Err { idx: 0, err },
+            Err(payload) => UpRes::Panic { idx: 0, payload },
         };
     }
     let p = canonical_tree_split(slice.len());
@@ -250,22 +269,31 @@ where
     let (l_res, r_res_opt) = ctx.join_fallible_scoped(
         |c| try_blelloch_upsweep(c, sl, nl, map, combine),
         |c| try_blelloch_upsweep(c, sr, nr, map, combine),
-        |r| matches!(r, UpRes::Err { .. }),
+        |r| !matches!(r, UpRes::Ok(_)),
     );
     let lt = match l_res {
         UpRes::Ok(v) => v,
         UpRes::Err { idx, err } => return UpRes::Err { idx, err },
+        UpRes::Panic { idx, payload } => return UpRes::Panic { idx, payload },
     };
     root_slot[0] = lt.clone();
     match r_res_opt {
-        Some(UpRes::Ok(rt)) => match combine(lt, rt) {
-            Ok(total) => UpRes::Ok(total),
-            Err(err) => UpRes::Err {
+        Some(UpRes::Ok(rt)) => match catch_unwind(AssertUnwindSafe(|| combine(lt, rt))) {
+            Ok(Ok(total)) => UpRes::Ok(total),
+            Ok(Err(err)) => UpRes::Err {
                 idx: slice.len() - 1,
                 err,
             },
+            Err(payload) => UpRes::Panic {
+                idx: slice.len() - 1,
+                payload,
+            },
         },
         Some(UpRes::Err { idx, err }) => UpRes::Err { idx: p + idx, err },
+        Some(UpRes::Panic { idx, payload }) => UpRes::Panic {
+            idx: p + idx,
+            payload,
+        },
         None => UpRes::Ok(lt),
     }
 }

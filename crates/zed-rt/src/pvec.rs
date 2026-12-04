@@ -440,8 +440,9 @@ impl RtHeap {
     /// Slices `vec[start..end]` into a persistent vector retaining sliced items.
     ///
     /// Full-range slices (`0..len`) return a retained handle to `word` in `O(1)`
-    /// with zero allocations; partial slices pack 32-wide leaf chunks
-    /// bottom-up in `O(k)`.
+    /// with zero allocations; wide partial slices (`> 2 * PVEC_BRANCH`) promote
+    /// to a chunk-tree root in `O(1)` and slice structurally in `O(log n)` with
+    /// zero interior leaf copies; narrow slices pack compact leaves directly.
     pub(crate) fn pvec_slice_inner(
         &mut self,
         word: Word,
@@ -464,6 +465,22 @@ impl RtHeap {
         }
         if body.pad == PVEC_MODE_CHUNK_TREE {
             return self.pvec_slice_chunk_tree(body, start, end);
+        }
+        if end - start > (2 * PVEC_BRANCH) as u64 {
+            let tree = self.pvec_to_chunk_tree_root(body)?;
+            let res = self.pvec_slice_chunk_tree(
+                PVecRootBody {
+                    len: body.len,
+                    root: tree,
+                    tail: Word::unit(),
+                    shift: 0,
+                    pad: PVEC_MODE_CHUNK_TREE,
+                },
+                start,
+                end,
+            );
+            self.release_live(tree);
+            return res;
         }
         self.build_pvec_from_range(body, start, end)
     }

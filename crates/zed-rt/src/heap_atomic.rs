@@ -161,28 +161,33 @@ impl RtHeap {
 
     /// Atomically increments the refcount of a validated live heap header pointer.
     ///
-    /// Preserves [`RC_FRAME_IMMORTAL`] (`u64::MAX`) as a no-op returning `Ok(())`.
+    /// Uses a lock-free CAS loop so concurrent retains near `RC_COUNT_MASK - 1`
+    /// can never cross into [`RC_FRAME_IMMORTAL`] (`u64::MAX`) or wrap to zero.
+    /// Preserves [`RC_FRAME_IMMORTAL`] as a no-op returning `Ok(())`.
     pub(crate) fn inc_rc_atomic_ptr(&self, ptr: NonNull<RcHeader>) -> Result<(), RtError> {
-        let cur = Self::rc_load_raw(ptr);
-        if cur == RC_FRAME_IMMORTAL {
-            return Ok(());
-        }
-        let count = rc_count_of(cur);
-        check_rc_live(count, "incremented object with zero refcount")?;
-        if count >= RC_COUNT_MASK - 1 {
-            return Err(RtError::RefCount {
-                reason: "atomic reference count overflowed limit",
-            });
-        }
         #[expect(
             unsafe_code,
-            reason = "lock-free Relaxed atomic increment on live RcHeader::refcount"
+            reason = "lock-free Relaxed atomic CAS increment on live RcHeader::refcount"
         )]
-        // SAFETY: Caller holds a live reference so `ptr` remains live for this `fetch_add`.
-        unsafe {
-            AtomicU64::from_ptr(&raw mut (*ptr.as_ptr()).refcount).fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Caller holds a live reference so `ptr` remains live for this atomic CAS.
+        let atomic = unsafe { AtomicU64::from_ptr(&raw mut (*ptr.as_ptr()).refcount) };
+        let mut cur = atomic.load(Ordering::Relaxed);
+        loop {
+            if cur == RC_FRAME_IMMORTAL {
+                return Ok(());
+            }
+            let count = rc_count_of(cur);
+            check_rc_live(count, "incremented object with zero refcount")?;
+            if count >= RC_COUNT_MASK - 1 {
+                return Err(RtError::RefCount {
+                    reason: "atomic reference count overflowed limit",
+                });
+            }
+            match atomic.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Ok(()),
+                Err(next) => cur = next,
+            }
         }
-        Ok(())
     }
 
     /// Atomically increments the refcount of `word` (no-op for scalars).
@@ -217,6 +222,16 @@ impl RtHeap {
     /// Taking `&mut self` statically excludes owner-side `&RtHeap` header reads
     /// (`header`, `refcount`, `is_unique`) while any worker holds a copy of the
     /// returned `Copy + Send + Sync` [`SharedHeapView`].
+    ///
+    /// ```compile_fail,E0502
+    /// // Safety: `word` must be a live heap word owned by `heap`.
+    /// unsafe fn overlapping_observations(heap: &mut zed_rt::RtHeap, word: zed_rt::Word) {
+    ///     let workers = heap.shared_view();
+    ///     // SAFETY: The caller guarantees that `word` is live.
+    ///     let _ = unsafe { heap.header(word) };
+    ///     std::hint::black_box(workers);
+    /// }
+    /// ```
     #[must_use]
     pub const fn shared_view(&mut self) -> SharedHeapView<'_> {
         SharedHeapView(&*self)

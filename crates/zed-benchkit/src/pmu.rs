@@ -130,9 +130,10 @@ pub(crate) struct PmuSession {
 
 impl PmuSession {
     /// Opens PMU counters for the calling thread and, when
-    /// `include_process_threads` is `true`, every live sibling thread currently
-    /// running in this process (`/proc/self/task`), failing closed to disabled
-    /// counters if thread discovery encounters any I/O, parse, or entry error.
+    /// `include_process_threads` is `true`, every live numeric sibling thread
+    /// entry in `/proc/self/task` (skipping non-numeric entry names), failing
+    /// closed to disabled counters if thread discovery encounters any stat
+    /// parse error or directory/entry I/O error.
     #[cfg(target_os = "linux")]
     pub(crate) fn open(include_process_threads: bool) -> Self {
         Self::open_with_paths(

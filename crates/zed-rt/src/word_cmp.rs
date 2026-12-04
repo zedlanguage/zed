@@ -36,7 +36,8 @@ enum CmpTask {
     Tree {
         stack_a: Vec<NonNull<RcHeader>>,
         stack_b: Vec<NonNull<RcHeader>>,
-        compare_vals: bool,
+        /// Marks which sides are `PSet` (interpreted as the partial self-map `k -> k`).
+        sets: (bool, bool),
     },
 }
 
@@ -129,8 +130,8 @@ impl RtHeap {
                 CmpTask::Tree {
                     mut stack_a,
                     mut stack_b,
-                    compare_vals,
-                } => self.step_cmp_tree(&mut stack_a, &mut stack_b, compare_vals, &mut work),
+                    sets,
+                } => self.step_cmp_tree(&mut stack_a, &mut stack_b, sets, &mut work),
             };
             if ord != Ordering::Equal {
                 return Ok(ord);
@@ -223,12 +224,11 @@ impl RtHeap {
             (10, Some(xa), Some(xb)) => {
                 let (px, py) = norm_ptr_pair(xa, xb);
                 work.push(CmpTask::MarkEqual(px, py));
-                Ok(self.enqueue_tree(xa, xb, true, work))
-            }
-            (11, Some(xa), Some(xb)) => {
-                let (px, py) = norm_ptr_pair(xa, xb);
-                work.push(CmpTask::MarkEqual(px, py));
-                Ok(self.enqueue_tree(xa, xb, false, work))
+                let sets = (
+                    matches!(ha, Some((_, ObjTag::PSet))),
+                    matches!(hb, Some((_, ObjTag::PSet))),
+                );
+                Ok(self.enqueue_tree(xa, xb, sets, work))
             }
             (12, Some(xa), Some(xb)) => Ok(self.cmp_ranges(xa, xb)),
             _ => Ok(a.payload.cmp(&b.payload)),
@@ -432,7 +432,7 @@ impl RtHeap {
         &self,
         a: NonNull<RcHeader>,
         b: NonNull<RcHeader>,
-        compare_vals: bool,
+        sets: (bool, bool),
         work: &mut Vec<CmpTask>,
     ) -> Ordering {
         let ra = self.words_slice_raw(a, 1)[0];
@@ -444,7 +444,7 @@ impl RtHeap {
         work.push(CmpTask::Tree {
             stack_a,
             stack_b,
-            compare_vals,
+            sets,
         });
         Ordering::Equal
     }
@@ -453,7 +453,7 @@ impl RtHeap {
         &self,
         stack_a: &mut Vec<NonNull<RcHeader>>,
         stack_b: &mut Vec<NonNull<RcHeader>>,
-        compare_vals: bool,
+        sets: (bool, bool),
         work: &mut Vec<CmpTask>,
     ) -> Ordering {
         match (stack_a.pop(), stack_b.pop()) {
@@ -468,10 +468,12 @@ impl RtHeap {
                 work.push(CmpTask::Tree {
                     stack_a: std::mem::take(stack_a),
                     stack_b: std::mem::take(stack_b),
-                    compare_vals,
+                    sets,
                 });
-                if compare_vals {
-                    work.push(CmpTask::Words(ba.val, bb.val));
+                if !(sets.0 && sets.1) {
+                    let va = if sets.0 { ba.key } else { ba.val };
+                    let vb = if sets.1 { bb.key } else { bb.val };
+                    work.push(CmpTask::Words(va, vb));
                 }
                 work.push(CmpTask::Words(ba.key, bb.key));
                 Ordering::Equal

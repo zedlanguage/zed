@@ -45,8 +45,8 @@ pub(crate) fn tag_rank(word: Word, heap_tag: Option<ObjTag>) -> u8 {
             Some(ObjTag::Tuple) => 7,
             Some(ObjTag::Array | ObjTag::PVecRoot | ObjTag::PamSeq) => 8,
             Some(ObjTag::Record) => 9,
-            Some(ObjTag::PMap) => 10,
-            Some(ObjTag::PSet) => 11,
+            // `Set(K)` denotes the partial self-map `K ->? K` (`design/03-02`, `design/04-01`).
+            Some(ObjTag::PMap | ObjTag::PSet) => 10,
             _ => 12,
         },
         _ => 13,

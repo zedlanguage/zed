@@ -186,9 +186,10 @@ fn zed_rt_extra_scaling_suite() -> Result<(), Box<dyn Error>> {
             1.0,
         )?;
 
-        // 2. Partial chunked `pvec_slice(17..17+k)` scales linearly O(k) (2_048 -> 16_384).
+        // 2. Wide partial `pvec_slice(17..17+k)` promotes to chunk-tree and scales in O(log n)
+        //    (<= 2.0x work and <= 2.0x bytes across k = 2_048 -> 16_384).
         let r_partial_slice = check_scaling_fresh(
-            "rt_pvec_slice_partial_chunked_linear",
+            "rt_pvec_slice_partial_wide_log_n",
             2_048,
             3,
             |k| setup_pvec_fixture(20_000, k, 1).expect("setup_pvec_fixture"),
@@ -216,10 +217,10 @@ fn zed_rt_extra_scaling_suite() -> Result<(), Box<dyn Error>> {
         )?;
         assert_report(
             &r_partial_slice,
-            WorkExpectation::Linear { min_ratio: 5.0 },
+            WorkExpectation::Sublinear { max_ratio: 2.0 },
             BytesExpectation::MustAllocate,
-            PREFERRED_RATIO,
-            PREFERRED_RATIO,
+            2.0,
+            2.0,
         )?;
 
         // 3. Bulk bottom-up `alloc_pvec(&items)` scales linearly O(n) (2_048 -> 16_384).

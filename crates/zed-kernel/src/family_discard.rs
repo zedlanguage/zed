@@ -1,6 +1,7 @@
 //! Shallow and iterative top-down `discard` filtering, cached `Drop` offset
 //! lookups, and zero-clone entry-body evaluation.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use zed_intern::SymId;
@@ -20,6 +21,33 @@ struct DiscardSubFrame {
     iter: std::collections::btree_map::IntoIter<Value, Value>,
     prefix: Vec<Value>,
     out: BTreeMap<Value, Value>,
+}
+
+#[derive(Clone, Copy)]
+enum RangeBoundPred<'a> {
+    AscLo(&'a Value),
+    AscHi(&'a Value, bool),
+    DescHi(&'a Value, bool),
+    DescLo(&'a Value),
+}
+
+impl RangeBoundPred<'_> {
+    fn test(self, session: &EvalSession<'_, '_>, key: &Value) -> bool {
+        match self {
+            Self::AscLo(lo) => session.cmp_keys(key, lo) == Ordering::Less,
+            Self::AscHi(hi, inc) => match session.cmp_keys(key, hi) {
+                Ordering::Less => true,
+                Ordering::Equal => inc,
+                Ordering::Greater => false,
+            },
+            Self::DescHi(hi, inc) => match session.cmp_keys(key, hi) {
+                Ordering::Less => false,
+                Ordering::Equal => !inc,
+                Ordering::Greater => true,
+            },
+            Self::DescLo(lo) => session.cmp_keys(key, lo) != Ordering::Less,
+        }
+    }
 }
 
 impl EvalSession<'_, '_> {
@@ -348,30 +376,107 @@ impl EvalSession<'_, '_> {
             };
             return Ok(EvalOutcome::Value(self.make_int_range_pvec(lo, hi)));
         }
-        let n = r_end_excl
-            .sub(&rng.start)
-            .to_i64()
-            .and_then(|v| usize::try_from(v).ok())
-            .ok_or(KernelError::UnboundedFamily("sliceByKey"))?;
-        let start_val = rng.start.clone();
-        let res = self.bsearch_seq_bounds(n, bounds, key_fn, |_s, idx| {
-            let off = Int::from(i64::try_from(idx).unwrap_or(i64::MAX));
-            let v = Value::Int(start_val.add(&off));
-            (v.clone(), v)
-        });
-        match res {
-            Ok((s, e)) => {
-                let lo = rng
-                    .start
-                    .add(&Int::from(i64::try_from(s).unwrap_or(i64::MAX)));
-                let hi = rng
-                    .start
-                    .add(&Int::from(i64::try_from(e).unwrap_or(i64::MAX)));
-                Ok(EvalOutcome::Value(self.make_int_range_pvec(lo, hi)))
-            }
+        match self.bsearch_range_bounds(&rng.start, &r_end_excl, bounds, key_fn) {
+            Ok((lo, hi)) => Ok(EvalOutcome::Value(self.make_int_range_pvec(lo, hi))),
             Err(SliceStop::Early(o)) => Ok(o),
             Err(SliceStop::Break(b)) => Err(b),
         }
+    }
+
+    fn bsearch_range_bounds(
+        &mut self,
+        start: &Int,
+        end_excl: &Int,
+        bounds: &KeySliceBounds,
+        key_fn: Option<&Value>,
+    ) -> Result<(Int, Int), SliceStop> {
+        let two_arg = matches!(key_fn, Some(Value::Closure(c)) if c.params.len() == 2);
+        let (s, e) = if !bounds.desc {
+            let s = self.bsearch_range_part(
+                start,
+                end_excl,
+                key_fn,
+                two_arg,
+                RangeBoundPred::AscLo(&bounds.lo),
+            )?;
+            let e = match &bounds.hi {
+                None => end_excl.clone(),
+                Some(hi) => self.bsearch_range_part(
+                    start,
+                    end_excl,
+                    key_fn,
+                    two_arg,
+                    RangeBoundPred::AscHi(hi, bounds.inclusive_hi),
+                )?,
+            };
+            (s, e)
+        } else {
+            let s = match &bounds.hi {
+                None => start.clone(),
+                Some(hi) => self.bsearch_range_part(
+                    start,
+                    end_excl,
+                    key_fn,
+                    two_arg,
+                    RangeBoundPred::DescHi(hi, bounds.inclusive_hi),
+                )?,
+            };
+            let e = self.bsearch_range_part(
+                start,
+                end_excl,
+                key_fn,
+                two_arg,
+                RangeBoundPred::DescLo(&bounds.lo),
+            )?;
+            (s, e)
+        };
+        let e = if e < s { s.clone() } else { e };
+        Ok((s, e))
+    }
+
+    fn bsearch_range_part(
+        &mut self,
+        start: &Int,
+        end_excl: &Int,
+        key_fn: Option<&Value>,
+        two_arg: bool,
+        pred: RangeBoundPred<'_>,
+    ) -> Result<Int, SliceStop> {
+        let one = Int::one();
+        let two = Int::from(2i64);
+        let (mut lo, mut hi) = (start.clone(), end_excl.clone());
+        while lo < hi {
+            let Ok(half) = hi.sub(&lo).div_floor(&two) else {
+                break;
+            };
+            let mid = lo.add(&half);
+            let elem = Value::Int(mid.clone());
+            let key = match key_fn {
+                Some(kf) => {
+                    let args = if two_arg {
+                        vec![elem.clone(), elem]
+                    } else {
+                        vec![elem]
+                    };
+                    match self.apply_value_call(kf.clone(), args)? {
+                        EvalOutcome::Value(v) if v.is_atom() => {
+                            return Err(SliceStop::Early(EvalOutcome::Value(v)));
+                        }
+                        EvalOutcome::Value(v) => self.normalize_key_if_lazy(v)?,
+                        dep @ EvalOutcome::UndefinedDep { .. } => {
+                            return Err(SliceStop::Early(dep));
+                        }
+                    }
+                }
+                None => elem,
+            };
+            if pred.test(self, &key) {
+                lo = mid.add(&one);
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(lo)
     }
 
     fn make_int_range_pvec(&mut self, mut cur: Int, hi_excl: Int) -> Value {
