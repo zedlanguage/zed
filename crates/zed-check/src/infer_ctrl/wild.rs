@@ -78,6 +78,7 @@ enum SlotAtomStep {
 
 struct SlotAtomState {
     memo: FastHashMap<TypeId, bool>,
+    elem_memo: FastHashMap<TypeId, bool>,
     visiting: FastHashSet<TypeId>,
     work: Vec<SlotAtomStep>,
     vals: Vec<bool>,
@@ -95,7 +96,7 @@ impl SlotAtomState {
 /// `Inter`, `Diff`, `Mu`, `Any`, and `Neg`, mirroring `project_tuple_elem`) may
 /// carry explicit loose failure atoms.
 #[must_use]
-pub(crate) fn tuple_slot_has_loose_atoms(
+pub fn tuple_slot_has_loose_atoms(
     arena: &TypeArena,
     ty: TypeId,
     arity: usize,
@@ -103,6 +104,7 @@ pub(crate) fn tuple_slot_has_loose_atoms(
 ) -> bool {
     let mut st = SlotAtomState {
         memo: FastHashMap::default(),
+        elem_memo: FastHashMap::default(),
         visiting: FastHashSet::default(),
         work: vec![SlotAtomStep::Enter(ty)],
         vals: Vec::new(),
@@ -147,7 +149,9 @@ fn enter_slot_atom(
     }
     match arena.get(id) {
         Some(TypeNode::Tuple(elems)) if elems.len() == arity => {
-            st.finish(id, has_explicit_loose_atoms(arena, elems[slot_idx]));
+            let elem = elems[slot_idx];
+            let res = has_explicit_loose_atoms_memo(arena, elem, &mut st.elem_memo);
+            st.finish(id, res);
         }
         Some(TypeNode::Union(arms)) => {
             st.work.push(SlotAtomStep::FinishUnion {
@@ -192,6 +196,47 @@ fn enter_slot_atom(
         Some(TypeNode::Any) => st.finish(id, true),
         _ => st.finish(id, false),
     }
+}
+
+fn has_explicit_loose_atoms_memo(
+    arena: &TypeArena,
+    ty: TypeId,
+    memo: &mut FastHashMap<TypeId, bool>,
+) -> bool {
+    if let Some(&cached) = memo.get(&ty) {
+        return cached;
+    }
+    let mut stack = vec![ty];
+    let mut found = false;
+    while let Some(cur) = stack.pop() {
+        if let Some(&cached) = memo.get(&cur) {
+            if cached {
+                found = true;
+                break;
+            }
+            continue;
+        }
+        let hit = if !has_atoms(arena, cur) {
+            false
+        } else if matches!(
+            arena.get(cur),
+            Some(TypeNode::Atom(_) | TypeNode::AnyAtom | TypeNode::Any)
+        ) {
+            true
+        } else if let Some(TypeNode::Union(sub)) = arena.get(cur) {
+            stack.extend(sub.iter().copied().rev());
+            continue;
+        } else {
+            has_explicit_loose_atoms(arena, cur)
+        };
+        memo.insert(cur, hit);
+        if hit {
+            found = true;
+            break;
+        }
+    }
+    memo.insert(ty, found);
+    found
 }
 
 /// Collects all loose failure atoms discarded by direct statements of `block_id`
@@ -424,26 +469,29 @@ mod tests {
         let mut a = TypeArena::new();
         let boom = a.atom(zed_intern::SymId(9001));
         let int_or_boom = a.union([a.int_ty, boom]);
-        let tup_pure = a.tuple([a.int_ty, a.int_ty]);
-        let tup_boom = a.tuple([a.int_ty, int_or_boom]);
-        let not_int = a.neg(a.int_ty);
-        let not_bool = a.neg(a.bool_ty);
+        let (tup_pure, t_b, tup_boom) = (
+            a.tuple([a.int_ty, a.int_ty]),
+            a.tuple([a.int_ty, boom]),
+            a.tuple([a.int_ty, int_or_boom]),
+        );
+        let (not_int, not_bool) = (a.neg(a.int_ty), a.neg(a.bool_ty));
         let all_neg_inter = a.inter([not_int, not_bool]);
-
         assert!(tuple_slot_has_loose_atoms(&a, a.any, 2, 1));
         assert!(tuple_slot_has_loose_atoms(&a, not_int, 2, 1));
         assert!(tuple_slot_has_loose_atoms(&a, all_neg_inter, 2, 1));
         assert!(!tuple_slot_has_loose_atoms(&a, a.int_ty, 2, 1));
-
-        // Shared DAG node (`tup_pure`) visited twice across sibling union/inter arms hits memo.
-        let left = a.union([tup_pure, a.bool_ty]);
-        let right = a.union([tup_pure, a.str_ty]);
-        let dag_pure = a.inter([left, right]);
-        assert!(!tuple_slot_has_loose_atoms(&a, dag_pure, 2, 1));
-
-        let left_b = a.union([tup_boom, a.bool_ty]);
-        let right_b = a.union([tup_boom, a.str_ty]);
-        let dag_boom = a.inter([left_b, right_b]);
-        assert!(tuple_slot_has_loose_atoms(&a, dag_boom, 2, 1));
+        let (p1, p2) = (
+            a.union([tup_pure, a.bool_ty]),
+            a.union([tup_pure, a.str_ty]),
+        );
+        let (b1, b2) = (
+            a.union([tup_boom, a.bool_ty]),
+            a.union([tup_boom, a.str_ty]),
+        );
+        let (dp, db) = (a.inter([p1, p2]), a.inter([b1, b2]));
+        assert!(!tuple_slot_has_loose_atoms(&a, dp, 2, 1));
+        assert!(tuple_slot_has_loose_atoms(&a, db, 2, 1));
+        let u_b = a.union([tup_pure, t_b, tup_boom]);
+        assert!(tuple_slot_has_loose_atoms(&a, u_b, 2, 1));
     }
 }

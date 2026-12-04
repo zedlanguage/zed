@@ -61,10 +61,8 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_slice_by_key_owned(
         let kf_may_fail = (flags & SLICE_KEY_FLAG_KEY_FN_MAY_FAIL) != 0;
         let kf_id_proj = (flags & SLICE_KEY_FLAG_KEY_PROJ_IDENTITY) != 0;
         let (kf_opt, bound_slice) = if has_kf {
-            let Some((&kf, bs)) = rest.split_last() else {
-                return Word::atom(at.arity_mismatch);
-            };
-            (Some(kf), bs)
+            let last = rest.len() - 1;
+            (Some(rest[last]), &rest[..last])
         } else {
             (None, rest)
         };
@@ -171,11 +169,18 @@ unsafe fn slice_pam_seq_by_key(
             return or_rt_err(at, c.heap.alloc_pam_seq_empty());
         }
         let two_arg = spec.kf_opt.and_then(|kf| closure_arity(c, kf)) == Some(2);
-        let bounds = eval_order_bounds(c, n, spec, |ctx, pred| {
-            descend_pam_partition(ctx, at, seq, spec.kf_opt, two_arg, pred)
+        let bounds = eval_order_bounds(c, u128::from(n), spec, |ctx, pred| {
+            descend_pam_partition(ctx, at, seq, spec.kf_opt, two_arg, pred).map(u128::from)
         });
         match bounds {
-            Ok((start, end)) => or_rt_err(at, c.heap.pam_seq_slice(seq, start, end)),
+            Ok((start, end)) => or_rt_err(
+                at,
+                c.heap.pam_seq_slice(
+                    seq,
+                    u64::try_from(start).unwrap_or(n),
+                    u64::try_from(end).unwrap_or(n),
+                ),
+            ),
             Err(atom) => atom,
         }
     }
@@ -241,23 +246,36 @@ unsafe fn slice_pvec_by_key(
 ) -> Word {
     // SAFETY: Caller verified `vec_w` is `ObjTag::PVecRoot` in `c.heap`.
     unsafe {
-        let n = match c.heap.pvec_len(vec_w) {
-            Ok(len) => len,
-            Err(err) => return or_rt_err(at, Err(err)),
-        };
+        let n = c.heap.pvec_len(vec_w).unwrap_or(0);
         if n == 0 {
             return or_rt_err(at, c.heap.alloc_pvec_empty());
         }
         let two_arg = spec.kf_opt.and_then(|kf| closure_arity(c, kf)) == Some(2);
-        let get_pair = |ctx: &RtContext, idx: u64| {
-            let v = ctx.heap.pvec_get(vec_w, idx).unwrap_or(Word::unit());
-            (Word::int(i64::try_from(idx).unwrap_or(i64::MAX)), v)
+        let get_pair = |ctx: &RtContext, idx: u128| {
+            let i64_idx = u64::try_from(idx).unwrap_or(u64::MAX);
+            let v = ctx.heap.pvec_get(vec_w, i64_idx).unwrap_or(Word::unit());
+            (Word::int(i64::try_from(i64_idx).unwrap_or(i64::MAX)), v)
         };
-        let bounds = eval_order_bounds(c, n, spec, |ctx, pred| {
-            bsearch_partition(ctx, at, n, spec.kf_opt, two_arg, &get_pair, pred)
+        let bounds = eval_order_bounds(c, u128::from(n), spec, |ctx, pred| {
+            bsearch_partition(
+                ctx,
+                at,
+                u128::from(n),
+                spec.kf_opt,
+                two_arg,
+                &get_pair,
+                pred,
+            )
         });
         match bounds {
-            Ok((start, end)) => or_rt_err(at, c.heap.pvec_slice(vec_w, start, end)),
+            Ok((start, end)) => or_rt_err(
+                at,
+                c.heap.pvec_slice(
+                    vec_w,
+                    u64::try_from(start).unwrap_or(n),
+                    u64::try_from(end).unwrap_or(n),
+                ),
+            ),
             Err(atom) => atom,
         }
     }
@@ -298,12 +316,11 @@ unsafe fn slice_range_by_key(
             };
             return alloc_clamped_int_seq(c, at, clamped_lo, clamped_hi);
         }
-        let Ok(n) = u64::try_from(r_end_excl - r_start) else {
-            return Word::atom(at.alloc_failed);
-        };
+        let n = (r_end_excl - r_start).unsigned_abs();
         let two_arg = spec.kf_opt.and_then(|kf| closure_arity(c, kf)) == Some(2);
-        let get_pair = |_ctx: &RtContext, idx: u64| {
-            let v = Word::int((r_start + i128::from(idx)) as i64);
+        let get_pair = |_ctx: &RtContext, idx: u128| {
+            let offset = i128::try_from(idx).unwrap_or(0);
+            let v = Word::int(i64::try_from(r_start + offset).unwrap_or(i64::MAX));
             (v, v)
         };
         let bounds = eval_order_bounds(c, n, spec, |ctx, pred| {
@@ -313,8 +330,8 @@ unsafe fn slice_range_by_key(
             Ok((start, end)) => alloc_clamped_int_seq(
                 c,
                 at,
-                r_start + i128::from(start),
-                r_start + i128::from(end),
+                r_start + i128::try_from(start).unwrap_or(0),
+                r_start + i128::try_from(end).unwrap_or(0),
             ),
             Err(atom) => atom,
         }
@@ -327,13 +344,13 @@ unsafe fn slice_range_by_key(
 )]
 unsafe fn eval_order_bounds(
     c: &mut RtContext,
-    n: u64,
+    n: u128,
     spec: SliceSpec,
     mut partition: impl FnMut(
         &mut RtContext,
         &mut dyn FnMut(&RtContext, Word) -> bool,
-    ) -> Result<u64, Word>,
-) -> Result<(u64, u64), Word> {
+    ) -> Result<u128, Word>,
+) -> Result<(u128, u128), Word> {
     // SAFETY: Caller guarantees `spec` words live in `c.heap`.
     unsafe {
         let below_hi = |ctx: &RtContext, k: Word, hi: Word| match cmp_words_canon(ctx, k, hi) {
@@ -371,15 +388,15 @@ unsafe fn eval_order_bounds(
 unsafe fn bsearch_partition(
     c: &mut RtContext,
     at: &AtomTable,
-    n: u64,
+    n: u128,
     kf_opt: Option<Word>,
     two_arg: bool,
-    get_pair: &impl Fn(&RtContext, u64) -> (Word, Word),
+    get_pair: &impl Fn(&RtContext, u128) -> (Word, Word),
     pred_left: &mut dyn FnMut(&RtContext, Word) -> bool,
-) -> Result<u64, Word> {
+) -> Result<u128, Word> {
     // SAFETY: Caller guarantees `kf_opt` and words yielded by `get_pair` live in `c.heap`.
     unsafe {
-        let (mut lo, mut hi) = (0u64, n);
+        let (mut lo, mut hi) = (0u128, n);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let (k_w, val) = get_pair(c, mid);
@@ -424,7 +441,6 @@ unsafe fn scan_entries_by_key(
             Err(err) => return conv_err_word(at, err),
         };
         let two_arg = spec.kf_opt.and_then(|kf| closure_arity(c, kf)) == Some(2);
-        let is_map_or_set = matches!(out_tag, ObjTag::PMap | ObjTag::PSet);
         let mut kept: Vec<(Word, Word)> = Vec::new();
         for &(k_w, elem) in &entries {
             let (key, owned) = if let Some(kf) = spec.kf_opt {
@@ -434,7 +450,7 @@ unsafe fn scan_entries_by_key(
                 }
                 (k, true)
             } else {
-                (if is_map_or_set { k_w } else { elem }, false)
+                (elem, false)
             };
             if key_in_bounds(c, key, spec) {
                 kept.push((k_w, elem));

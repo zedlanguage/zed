@@ -876,10 +876,45 @@ fn r3r2_06_tcb_parity_unique_entry_params_return_and_borrowed_reads() -> Res {
     }
 
     // 4. Multi-function Tier-2 fallback to Tier-3 when Law 9 duplicates a single-use
-    //    `Unique` step closure across two `PrefixScan`s in `f0` while `f1` is untouched:
-    //    compaction downgrades `step` to `Shared`, matching `after_ok`!
+    //    `Unique` init across two canonical `Gamma+Theta` folds in `f0` while `f1` is untouched:
+    //    compaction downgrades `z` to `Shared`, matching `after_ok`!
     {
         let f1 = interner.intern("other_fn");
+        let emit_gt = |b: &mut ModuleBuilder,
+                       rid: RegionId,
+                       arr: ValueId,
+                       z_v: ValueId|
+         -> Result<(zed_zir::NodeId, ValueId), Box<dyn Error>> {
+            let f_bool = EdgeFact::typed(ZirType::Bool);
+            let (_, lv) = b.emit_prim(rid, PrimOp::ArrayLen, &[arr], f_int(), sp())?;
+            let (_, c0) = b.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+            let (_, cond) = b.emit_prim(rid, PrimOp::Lt, &[c0, lv], f_bool.clone(), sp())?;
+            let (be, pe) = b.create_region(
+                RegionKind::GammaBranch,
+                &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_int())],
+            )?;
+            b.set_region_results(be, &[pe[1]])?;
+            let (bl, pl) = b.create_region(
+                RegionKind::GammaBranch,
+                &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_int())],
+            )?;
+            let (_, ll) = b.emit_prim(bl, PrimOp::ArrayLen, &[pl[0]], f_int(), sp())?;
+            let (_, l0) = b.emit_const(bl, ConstVal::Int(Int::zero()), f_int(), sp())?;
+            let (tb, tp) = b.create_region(
+                RegionKind::ThetaBody,
+                &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+            )?;
+            let (_, el) = b.emit_prim(tb, PrimOp::ArrayGet, &[pl[0], tp[0]], f_int(), sp())?;
+            let (_, ac) = b.emit_prim(tb, PrimOp::Add, &[tp[1], el], f_int(), sp())?;
+            let (_, o1) = b.emit_const(tb, ConstVal::Int(Int::one()), f_int(), sp())?;
+            let (_, i1) = b.emit_prim(tb, PrimOp::Add, &[tp[0], o1], f_int(), sp())?;
+            let (_, tc) = b.emit_prim(tb, PrimOp::Lt, &[i1, ll], f_bool, sp())?;
+            b.set_region_results(tb, &[tc, i1, ac])?;
+            let (_, to) = b.emit_theta(bl, tb, &[l0, pl[1]], &[f_int(), f_int()], sp())?;
+            b.set_region_results(bl, &[to[1]])?;
+            let (gn, go) = b.emit_gamma(rid, cond, &[arr, z_v], &[be, bl], &[f_int()], sp())?;
+            Ok((gn, go[0]))
+        };
         let build_split = |split: bool,
                            downgraded: bool|
          -> Result<(ZirModule, Vec<u32>), Box<dyn Error>> {
@@ -891,54 +926,39 @@ fn r3r2_06_tcb_parity_unique_entry_params_return_and_borrowed_reads() -> Res {
                 sp(),
             )?;
             b.set_entry(fid0);
-            let (_, fl) = b.emit_const(rid0, ConstVal::Int(Int::from(16)), f_int(), sp())?;
-            let (lr, lp) = b.create_region(
-                RegionKind::Lambda,
-                &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
-            )?;
-            let (_, rv) = b.emit_prim(lr, PrimOp::Add, &[lp[0], lp[1]], f_int(), sp())?;
-            b.set_region_results(lr, &[rv])?;
-            let mut lam_f = EdgeFact::typed(ZirType::Function {
-                params: vec![ZirType::Int, ZirType::Int],
-                results: vec![ZirType::Int],
-            });
-            lam_f.alias = if downgraded {
+            let mut z_f = f_int();
+            z_f.alias = if downgraded {
                 AliasClass::Shared
             } else {
                 AliasClass::Unique
             };
-            let (_, step) = b.emit_lambda(rid0, lr, 2, 1, &[], lam_f, sp())?;
-            let (_, z) = b.emit_const(rid0, ConstVal::Int(Int::zero()), f_int(), sp())?;
+            let (_, z) = b.emit_const(rid0, ConstVal::Int(Int::zero()), z_f, sp())?;
+            let (un, uv) = b.emit_prim(
+                rid0,
+                PrimOp::ArrayConcat,
+                &[ps0[0], ps0[1]],
+                f_arr_int(),
+                sp(),
+            )?;
             let (matched, res_v) = if split {
-                let (_, fa) = b.emit_prim(
+                let (_, alv) = b.emit_prim(rid0, PrimOp::ArrayLen, &[uv], f_int(), sp())?;
+                let (_, ac0) = b.emit_const(rid0, ConstVal::Int(Int::zero()), f_int(), sp())?;
+                let _ = b.emit_prim(
                     rid0,
-                    PrimOp::PrefixScan,
-                    &[ps0[0], fl, step, z],
-                    f_int(),
+                    PrimOp::Lt,
+                    &[ac0, alv],
+                    EdgeFact::typed(ZirType::Bool),
                     sp(),
                 )?;
-                let (_, fb) = b.emit_prim(
-                    rid0,
-                    PrimOp::PrefixScan,
-                    &[ps0[1], fl, step, z],
-                    f_int(),
-                    sp(),
-                )?;
+                let (_, fa) = emit_gt(&mut b, rid0, ps0[0], z)?;
+                let (_, fb) = emit_gt(&mut b, rid0, ps0[1], z)?;
                 let (_, comb) = b.emit_prim(rid0, PrimOp::Add, &[fa, fb], f_int(), sp())?;
                 (Vec::new(), comb)
             } else {
-                let (un, uv) = b.emit_prim(
-                    rid0,
-                    PrimOp::ArrayConcat,
-                    &[ps0[0], ps0[1]],
-                    f_arr_int(),
-                    sp(),
-                )?;
-                let (pn, pv) =
-                    b.emit_prim(rid0, PrimOp::PrefixScan, &[uv, fl, step, z], f_int(), sp())?;
-                let mut m = vec![un.0, pn.0];
+                let (gn, gv) = emit_gt(&mut b, rid0, uv, z)?;
+                let mut m = vec![un.0, gn.0];
                 m.sort_unstable();
-                (m, pv)
+                (m, gv)
             };
             b.set_region_results(rid0, &[res_v])?;
             let (_, rid1, ps1) = b.begin_function(f1, &[ParamSpec::new(f_int())], false, sp())?;

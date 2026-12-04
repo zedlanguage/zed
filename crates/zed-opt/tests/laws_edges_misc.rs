@@ -300,7 +300,7 @@ fn out_of_order_two_hop_subst_and_remaining_guard_paths() -> TestResult {
         r2,
         PrimOp::PrefixScan,
         &[empty_a, fl16, id_l, z0],
-        f_int(),
+        f_arr_int(),
         sp(),
     )?;
     // Law 13 FixFusion with two distinct Const(0) nodes!

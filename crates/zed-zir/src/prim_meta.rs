@@ -365,11 +365,15 @@ pub(crate) fn box_alloc_zeroed_layout(
 ///
 /// Includes scalar ops, length/membership/tag predicates, non-retained index/key
 /// lookup slots, and acyclic element projections (`TupleGet`, `ArrayGet`,
-/// `RecordGet`, `MapGet`, `AtomPayload`, which project a strict sub-value without
-/// retaining the parent container or key). Explicitly excludes retaining borrows
-/// (`SeqMake`, `SeqSort`, `SeqConcat`, `SeqSlice*`, `ArraySlice`, `SetUnion`/
-/// `SetInter`/`SetDiff`, `BytesSlice`/`BytesConcat`, `Reindex`, `Group`, `Discard`,
-/// `MapInverse`, `MapImage`, `Classes`, `Join*`, `PrefixScan`).
+/// `RecordGet`, `MapGet` container slot `0`, `AtomPayload`, which project a
+/// strict sub-value without retaining the parent container). Excludes `MapGet`
+/// key slot `1` (`PSet` self-map lookup retains and returns the probe key) and
+/// retaining borrows (`SeqMake`, `SeqSort`, `SeqConcat`, `SeqSlice*`,
+/// `ArraySlice`, `SetUnion`/`SetInter`/`SetDiff`, `BytesSlice`/`BytesConcat`,
+/// `Reindex`, `Group`, `Discard`, `MapInverse`, `MapImage`, `Classes`, `Join*`,
+/// `PrefixScan`). The allowlist holds for non-atom operands only: most of these
+/// shims return a user failure atom operand itself, retained (see
+/// `mark_atom_passthrough_reads`).
 #[inline]
 #[must_use]
 pub const fn prim_is_non_retaining_read(op: PrimOp, slot: usize) -> bool {
@@ -411,11 +415,11 @@ pub const fn prim_is_non_retaining_read(op: PrimOp, slot: usize) -> bool {
         | PrimOp::TupleGet(_)
         | PrimOp::ArrayGet
         | PrimOp::RecordGet(_)
-        | PrimOp::MapGet
         | PrimOp::AtomPayload
         | PrimOp::AtomTag
         | PrimOp::AtomIs(_)
         | PrimOp::IsAnyAtom => true,
+        PrimOp::MapGet => slot == 0,
         PrimOp::ArraySet | PrimOp::MapRemove | PrimOp::SetRemove => slot == 1,
         _ => false,
     }
@@ -436,5 +440,6 @@ pub(crate) const fn prim_produces_unique(op: PrimOp) -> bool {
             | PrimOp::RangeGet
             | PrimOp::BytesGet
             | PrimOp::SeqSort
+            | PrimOp::SeqOrderedValues
     )
 }

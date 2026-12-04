@@ -315,7 +315,13 @@ fn replay_law14_and_law15_gen_peel_and_key_only_split() -> TestResult {
     let (_, fl) = b14.emit_const(r14, ConstVal::Int(Int::from(16)), f_int(), sp())?;
     let add = emit_add_lambda(&mut b14, r14)?;
     let (_, z) = b14.emit_const(r14, ConstVal::Int(Int::zero()), f_int(), sp())?;
-    let (sn14, sv14) = b14.emit_prim(r14, PrimOp::PrefixScan, &[rng, fl, add, z], f_int(), sp())?;
+    let (sn14, sv14) = b14.emit_prim(
+        r14,
+        PrimOp::PrefixScan,
+        &[rng, fl, add, z],
+        f_arr_int(),
+        sp(),
+    )?;
     b14.set_region_results(r14, &[sv14])?;
 
     let mut a14 = ModuleBuilder::new();
@@ -348,14 +354,16 @@ fn replay_law14_and_law15_gen_peel_and_key_only_split() -> TestResult {
         &[f_int()],
         sp(),
     )?;
+    let (_, head) = a14.emit_prim(ar14, PrimOp::SeqMake, &[init1[0]], f_arr_int(), sp())?;
     let (_, fl2) = a14.emit_const(ar14, ConstVal::Int(Int::from(16)), f_int(), sp())?;
-    let (_, asv) = a14.emit_prim(
+    let (_, tail) = a14.emit_prim(
         ar14,
         PrimOp::PrefixScan,
         &[rest, fl2, aadd, init1[0]],
-        f_int(),
+        f_arr_int(),
         sp(),
     )?;
+    let (_, asv) = a14.emit_prim(ar14, PrimOp::SeqConcat, &[head, tail], f_arr_int(), sp())?;
     a14.set_region_results(ar14, &[asv])?;
     check_law(
         &b14.finish(),
@@ -381,7 +389,7 @@ fn replay_law14_and_law15_gen_peel_and_key_only_split() -> TestResult {
         r14b,
         PrimOp::PrefixScan,
         &[arr, flb, addb, zb],
-        f_int(),
+        f_arr_int(),
         sp(),
     )?;
     b14b.set_region_results(r14b, &[sv14b])?;
@@ -403,12 +411,20 @@ fn replay_law14_and_law15_gen_peel_and_key_only_split() -> TestResult {
         &[f_int()],
         sp(),
     )?;
+    let (_, head_b) = a14b.emit_prim(ar14b, PrimOp::SeqMake, &[init1b[0]], f_arr_int(), sp())?;
     let (_, fl2b) = a14b.emit_const(ar14b, ConstVal::Int(Int::from(16)), f_int(), sp())?;
-    let (_, asvb) = a14b.emit_prim(
+    let (_, tail_b) = a14b.emit_prim(
         ar14b,
         PrimOp::PrefixScan,
         &[rest_a, fl2b, aaddb, init1b[0]],
-        f_int(),
+        f_arr_int(),
+        sp(),
+    )?;
+    let (_, asvb) = a14b.emit_prim(
+        ar14b,
+        PrimOp::SeqConcat,
+        &[head_b, tail_b],
+        f_arr_int(),
         sp(),
     )?;
     a14b.set_region_results(ar14b, &[asvb])?;

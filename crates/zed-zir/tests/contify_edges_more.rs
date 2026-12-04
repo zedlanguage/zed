@@ -30,9 +30,11 @@ fn heterogeneous_mutual_slots_sentinels_and_all_entry_loop_with_no_direct_exit()
     let unit_f = EdgeFact::typed(ZirType::Unit);
     let unk_f = EdgeFact::typed(ZirType::Unknown);
     let port_sym = interner.intern("p");
+    let port2_sym = interner.intern("p2");
     let state_f = EdgeFact::typed(ZirType::State(port_sym));
+    let state2_f = EdgeFact::typed(ZirType::State(port2_sym));
 
-    // Exercises sentinel emission across all scalar/heap/heterogeneous types AND
+    // Exercises sentinel emission across scalar/heap/heterogeneous types AND
     // multi-entry ThetaLoop with `!has_direct_exit` (both branches enter loop!).
     let mut b = ModuleBuilder::new();
     let (fid, r0, ps) = b.begin_function(
@@ -45,14 +47,13 @@ fn heterogeneous_mutual_slots_sentinels_and_all_entry_loop_with_no_direct_exit()
             ParamSpec::new(f32_f.clone()),
             ParamSpec::new(rat_f.clone()),
             ParamSpec::new(unit_f.clone()),
-            ParamSpec::new(state_f.clone()),
         ],
         true,
         syn,
     )?;
     b.set_entry(fid);
 
-    // L_a takes (a_fn, b_fn, n: Int, f64, f32, rat, unit, state) -> Str
+    // L_a takes (a_fn, b_fn, n: Int, f64, f32, rat, unit) -> Str
     // L_b takes (a_fn, b_fn, s: Str) -> Str  (fewer & heterogeneous slots!)
     let (la_r, lap) = b.create_region(
         RegionKind::Lambda,
@@ -60,11 +61,10 @@ fn heterogeneous_mutual_slots_sentinels_and_all_entry_loop_with_no_direct_exit()
             ParamSpec::new(unk_f.clone()),
             ParamSpec::new(unk_f.clone()),
             ParamSpec::new(int_f.clone()),
-            ParamSpec::new(f64_f),
+            ParamSpec::new(f64_f.clone()),
             ParamSpec::new(f32_f),
             ParamSpec::new(rat_f),
             ParamSpec::new(unit_f),
-            ParamSpec::new(state_f.clone()),
         ],
     )?;
     let (_, z) = b.emit_const(la_r, ConstVal::Int(Int::from(0)), int_f.clone(), syn)?;
@@ -79,7 +79,7 @@ fn heterogeneous_mutual_slots_sentinels_and_all_entry_loop_with_no_direct_exit()
     let (_, la_call) = b.emit_apply(
         la_rec,
         ApplyTarget::Indirect,
-        &[lap[1], lap[0], lap[1], s_lit, lap[7]],
+        &[lap[1], lap[0], lap[1], s_lit],
         std::slice::from_ref(&str_f),
         syn,
     )?;
@@ -101,7 +101,7 @@ fn heterogeneous_mutual_slots_sentinels_and_all_entry_loop_with_no_direct_exit()
         syn,
     )?;
     b.set_region_results(la_r, &la_g)?;
-    let (_, la_v) = b.emit_lambda(r0, la_r, 8, 1, &[], unk_f.clone(), syn)?;
+    let (_, la_v) = b.emit_lambda(r0, la_r, 7, 1, &[], unk_f.clone(), syn)?;
 
     let (lb_r, lbp) = b.create_region(
         RegionKind::Lambda,
@@ -109,10 +109,9 @@ fn heterogeneous_mutual_slots_sentinels_and_all_entry_loop_with_no_direct_exit()
             ParamSpec::new(unk_f.clone()),
             ParamSpec::new(unk_f.clone()),
             ParamSpec::new(str_f.clone()),
-            ParamSpec::new(state_f),
         ],
     )?;
-    let (_, lb_done) = b.emit_const(lb_r, ConstVal::Bool(true), bool_f, syn)?;
+    let (_, lb_done) = b.emit_const(lb_r, ConstVal::Bool(true), bool_f.clone(), syn)?;
     let (lb_rec, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (_, z0) = b.emit_const(lb_rec, ConstVal::Int(Int::from(0)), int_f.clone(), syn)?;
     let (_, cf64) = b.emit_const(
@@ -137,7 +136,7 @@ fn heterogeneous_mutual_slots_sentinels_and_all_entry_loop_with_no_direct_exit()
     let (_, lb_call) = b.emit_apply(
         lb_rec,
         ApplyTarget::Indirect,
-        &[lbp[0], lbp[0], lbp[1], z0, cf64, cf32, crat, cu, lbp[3]],
+        &[lbp[0], lbp[0], lbp[1], z0, cf64, cf32, crat, cu],
         std::slice::from_ref(&str_f),
         syn,
     )?;
@@ -153,14 +152,14 @@ fn heterogeneous_mutual_slots_sentinels_and_all_entry_loop_with_no_direct_exit()
         syn,
     )?;
     b.set_region_results(lb_r, &lb_g)?;
-    let (_, lb_v) = b.emit_lambda(r0, lb_r, 4, 1, &[], unk_f, syn)?;
+    let (_, lb_v) = b.emit_lambda(r0, lb_r, 3, 1, &[], unk_f, syn)?;
 
     // Both branches of Gamma enter the loop (`!has_direct_exit`)!
     let (br0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (_, c0) = b.emit_apply(
         br0,
         ApplyTarget::Indirect,
-        &[la_v, la_v, lb_v, ps[1], ps[3], ps[4], ps[5], ps[6], ps[7]],
+        &[la_v, la_v, lb_v, ps[1], ps[3], ps[4], ps[5], ps[6]],
         std::slice::from_ref(&str_f),
         syn,
     )?;
@@ -170,13 +169,20 @@ fn heterogeneous_mutual_slots_sentinels_and_all_entry_loop_with_no_direct_exit()
     let (_, c1) = b.emit_apply(
         br1,
         ApplyTarget::Indirect,
-        &[lb_v, la_v, lb_v, ps[2], ps[7]],
+        &[lb_v, la_v, lb_v, ps[2]],
         std::slice::from_ref(&str_f),
         syn,
     )?;
     b.set_region_results(br1, &c1)?;
 
-    let (_, gam) = b.emit_gamma(r0, ps[0], &[], &[br0, br1], &[str_f], syn)?;
+    let (_, gam) = b.emit_gamma(
+        r0,
+        ps[0],
+        &[],
+        &[br0, br1],
+        std::slice::from_ref(&str_f),
+        syn,
+    )?;
     b.set_region_results(r0, &gam)?;
     let module = b.finish();
 
@@ -190,6 +196,115 @@ fn heterogeneous_mutual_slots_sentinels_and_all_entry_loop_with_no_direct_exit()
     validate_module(&after)?;
     let rc_plan = plan_module_rc(&after)?;
     verify_rc_balance(&after, &rc_plan)?;
+
+    // Also exercise `ZirType::State` sentinel widening/emission and union hashing on a
+    // non-escaping known-lambda `GammaJoin` (compliant with explicit Function State typing).
+    let mut b2 = ModuleBuilder::new();
+    let (fid2, r2, p2) = b2.begin_function(
+        interner.intern("state_sentinel_join"),
+        &[
+            ParamSpec::new(bool_f.clone()),
+            ParamSpec::new(bool_f),
+            ParamSpec::new(f64_f.clone()),
+            ParamSpec::new(state_f.clone()),
+            ParamSpec::new(state2_f.clone()),
+        ],
+        true,
+        syn,
+    )?;
+    b2.set_entry(fid2);
+    let l_state_fn = EdgeFact::typed(ZirType::Function {
+        params: vec![ZirType::State(port_sym), ZirType::State(port2_sym)],
+        results: vec![ZirType::Str],
+    });
+    let l_plain_fn = EdgeFact::typed(ZirType::Function {
+        params: vec![ZirType::F64],
+        results: vec![ZirType::Str],
+    });
+    let (ls_r, _) = b2.create_region(
+        RegionKind::Lambda,
+        &[ParamSpec::new(state_f), ParamSpec::new(state2_f)],
+    )?;
+    let (_, ls_s) = b2.emit_const(ls_r, ConstVal::Str("st".to_string()), str_f.clone(), syn)?;
+    b2.set_region_results(ls_r, &[ls_s])?;
+    let (_, ls_v) = b2.emit_lambda(r2, ls_r, 2, 1, &[], l_state_fn, syn)?;
+
+    let (lp_r, _) = b2.create_region(RegionKind::Lambda, &[ParamSpec::new(f64_f)])?;
+    let (_, lp_s) = b2.emit_const(lp_r, ConstVal::Str("ok".to_string()), str_f.clone(), syn)?;
+    b2.set_region_results(lp_r, &[lp_s])?;
+    let (_, lp_v) = b2.emit_lambda(r2, lp_r, 1, 1, &[], l_plain_fn, syn)?;
+
+    let (ba, _) = b2.create_region(RegionKind::GammaBranch, &[])?;
+    let (ba0, _) = b2.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, ca0) = b2.emit_apply(
+        ba0,
+        ApplyTarget::Indirect,
+        &[ls_v, p2[3], p2[4]],
+        std::slice::from_ref(&str_f),
+        syn,
+    )?;
+    b2.set_region_results(ba0, &ca0)?;
+    let (ba1, _) = b2.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, ca1) = b2.emit_apply(
+        ba1,
+        ApplyTarget::Indirect,
+        &[lp_v, p2[2]],
+        std::slice::from_ref(&str_f),
+        syn,
+    )?;
+    b2.set_region_results(ba1, &ca1)?;
+    let (_, ga) = b2.emit_gamma(
+        ba,
+        p2[1],
+        &[],
+        &[ba0, ba1],
+        std::slice::from_ref(&str_f),
+        syn,
+    )?;
+    b2.set_region_results(ba, &ga)?;
+
+    let (bb, _) = b2.create_region(RegionKind::GammaBranch, &[])?;
+    let (bb0, _) = b2.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, cb0) = b2.emit_apply(
+        bb0,
+        ApplyTarget::Indirect,
+        &[lp_v, p2[2]],
+        std::slice::from_ref(&str_f),
+        syn,
+    )?;
+    b2.set_region_results(bb0, &cb0)?;
+    let (bb1, _) = b2.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, cb1) = b2.emit_apply(
+        bb1,
+        ApplyTarget::Indirect,
+        &[ls_v, p2[3], p2[4]],
+        std::slice::from_ref(&str_f),
+        syn,
+    )?;
+    b2.set_region_results(bb1, &cb1)?;
+    let (_, gb) = b2.emit_gamma(
+        bb,
+        p2[1],
+        &[],
+        &[bb0, bb1],
+        std::slice::from_ref(&str_f),
+        syn,
+    )?;
+    b2.set_region_results(bb, &gb)?;
+
+    let (_, g_top) = b2.emit_gamma(r2, p2[0], &[], &[ba, bb], &[str_f], syn)?;
+    b2.set_region_results(r2, &g_top)?;
+    let mod2 = b2.finish();
+    let (after2, stats2) = contify_module(&mod2)?;
+    assert_eq!(stats2.join_points_lowered, 2);
+    assert_eq!(stats2.lambdas_contified, 2);
+    assert_eq!(
+        count_kind(&after2, |k| matches!(k, NodeKind::Lambda { .. })),
+        0
+    );
+    validate_module(&after2)?;
+    let rc_plan2 = plan_module_rc(&after2)?;
+    verify_rc_balance(&after2, &rc_plan2)?;
     let _ = int_f;
     Ok(())
 }

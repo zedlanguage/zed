@@ -255,7 +255,13 @@ fn law14_gen_unfolding_peel_range_with_farkas_and_seq() -> TestResult {
     let (_, fl) = b.emit_const(root, ConstVal::Int(Int::from(16)), f_int(), sp())?;
     let step = emit_bin_lambda(&mut b, root, PrimOp::Add, ZirType::Int)?;
     let (_, z) = b.emit_const(root, ConstVal::Int(Int::zero()), f_int(), sp())?;
-    let (_, out) = b.emit_prim(root, PrimOp::PrefixScan, &[rng, fl, step, z], f_int(), sp())?;
+    let (_, out) = b.emit_prim(
+        root,
+        PrimOp::PrefixScan,
+        &[rng, fl, step, z],
+        f_arr_int(),
+        sp(),
+    )?;
     b.set_region_results(root, &[out])?;
     let res = verify_fired(
         &b.finish(),
@@ -281,7 +287,13 @@ fn law14_gen_unfolding_peel_range_with_farkas_and_seq() -> TestResult {
     let (_, fl2) = b2.emit_const(r2, ConstVal::Int(Int::from(16)), f_int(), sp())?;
     let st2 = emit_bin_lambda(&mut b2, r2, PrimOp::Add, ZirType::Int)?;
     let (_, z2) = b2.emit_const(r2, ConstVal::Int(Int::zero()), f_int(), sp())?;
-    let (_, out2) = b2.emit_prim(r2, PrimOp::PrefixScan, &[arr, fl2, st2, z2], f_int(), sp())?;
+    let (_, out2) = b2.emit_prim(
+        r2,
+        PrimOp::PrefixScan,
+        &[arr, fl2, st2, z2],
+        f_arr_int(),
+        sp(),
+    )?;
     b2.set_region_results(r2, &[out2])?;
     let _ = verify_fired(
         &b2.finish(),
@@ -700,7 +712,7 @@ fn law14_elaborated_scan_collection_and_union_types_refused() -> TestResult {
     let mut interner = Interner::new();
     let err_sym = interner.intern("stepErr");
     let scan_types = [
-        ZirType::Array(Box::new(ZirType::Int)),
+        ZirType::Int,
         ZirType::Union(vec![
             ZirType::Array(Box::new(ZirType::Int)),
             ZirType::Atom(Some(err_sym)),

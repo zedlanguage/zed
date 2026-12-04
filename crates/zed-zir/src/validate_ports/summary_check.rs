@@ -4,8 +4,12 @@
 use zed_ds::Id;
 
 use super::state_graph::{is_concrete_non_state, is_mixed_union_bridge, is_state_value_ty};
-use super::summary::{ParametricSolver, PolySlotAssign, PortViolation, SlotClass};
-use super::{MSG_BAD_IN, MSG_BAD_OUT, MSG_LAM_CAP, is_root_unit_const, port_err};
+use super::summary::{ParametricSolver, SlotClass};
+use super::{
+    MSG_BAD_IN, MSG_BAD_OUT, MSG_ESC_LAM_SIG, MSG_GAMMA_PRED, MSG_OPAQUE_FN_STATE,
+    fn_state_types_compatible, fn_type_has_state, is_root_unit_const, port_err,
+    state_slot_type_mismatch,
+};
 use crate::error::ZirError;
 use crate::facts::ZirType;
 use crate::ir::{ApplyTarget, NodeId, NodeKind, RegionId, ValueId};
@@ -88,17 +92,42 @@ impl ParametricSolver<'_> {
         let lam_reg = self.m.nodes.as_slice()[lam_nid.index()].region;
         let breg = &self.m.regions.as_slice()[info.body.index()];
         for (&pv, pty) in breg.params.iter().take(info.call_param_count).zip(params) {
-            if self.state[pv.index()]
-                && (self.is_bad_concrete_val(pv) || is_concrete_non_state(pty))
-            {
+            self.check_fn_sig_slot(lam_reg, lam_nid, pv, Some(pty), false, MSG_BAD_IN)?;
+            if self.state[pv.index()] && !is_state_value_ty(pty) {
                 return Err(port_err(lam_reg, lam_nid, pv, MSG_BAD_IN));
             }
         }
         for (&rv, rty) in breg.results.iter().take(info.result_count).zip(results) {
-            if self.state[rv.index()]
-                && (self.is_bad_concrete_val(rv) || is_concrete_non_state(rty))
-            {
+            self.check_fn_sig_slot(lam_reg, lam_nid, rv, Some(rty), false, MSG_BAD_OUT)?;
+            if self.state[rv.index()] && !is_state_value_ty(rty) {
                 return Err(port_err(lam_reg, lam_nid, rv, MSG_BAD_OUT));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_slot_ty_mismatch(&self, val: ValueId, slot: ValueId) -> bool {
+        let vt = self.m.edge_fact(val).map(|f| &f.ty);
+        self.m
+            .edge_fact(slot)
+            .is_some_and(|sf| state_slot_type_mismatch(vt, &sf.ty))
+    }
+
+    fn check_fn_state_transfer(
+        &self,
+        rid: RegionId,
+        nid: NodeId,
+        src: ValueId,
+        dst: ValueId,
+    ) -> Result<(), ZirError> {
+        let sa = self.m.edge_fact(src).map(|f| &f.ty);
+        let sb = self.m.edge_fact(dst).map(|f| &f.ty);
+        if sa.is_some_and(fn_type_has_state) || sb.is_some_and(fn_type_has_state) {
+            let ok = sa
+                .zip(sb)
+                .is_some_and(|(ta, tb)| fn_state_types_compatible(ta, tb));
+            if !ok {
+                return Err(port_err(rid, nid, src, MSG_ESC_LAM_SIG));
             }
         }
         Ok(())
@@ -126,19 +155,21 @@ impl ParametricSolver<'_> {
             let outs = self.m.node_outputs(nid).unwrap_or(&[]);
             match self.m.nodes.as_slice()[nid.index()].kind {
                 NodeKind::LoadParam { index } => {
-                    if let (Some(&pv), Some(&ov)) = (reg.params.get(index as usize), outs.first())
-                        && (self.state[pv.index()] || self.state[ov.index()])
-                        && (self.is_bad_concrete_val(pv) || self.is_bad_concrete_val(ov))
-                        && !self.is_mixed_bridge_vals(pv, ov)
-                    {
-                        return Err(port_err(rid, nid, ov, MSG_BAD_OUT));
+                    if let (Some(&pv), Some(&ov)) = (reg.params.get(index as usize), outs.first()) {
+                        if (self.state[pv.index()] || self.state[ov.index()])
+                            && (self.is_bad_concrete_val(pv) || self.is_bad_concrete_val(ov))
+                            && !self.is_mixed_bridge_vals(pv, ov)
+                        {
+                            return Err(port_err(rid, nid, ov, MSG_BAD_OUT));
+                        }
+                        self.check_fn_state_transfer(rid, nid, pv, ov)?;
                     }
                 }
                 NodeKind::Gamma { branches } => {
                     if let Some(&pred) = ins.first()
                         && self.state[pred.index()]
                     {
-                        return Err(port_err(rid, nid, pred, MSG_BAD_IN));
+                        return Err(port_err(rid, nid, pred, MSG_GAMMA_PRED));
                     }
                     for &br in self.m.gamma_branches(branches).unwrap_or(&[]) {
                         self.check_child_state_types(rid, nid, br, &ins[1..], outs, (0, 0, false))?;
@@ -164,6 +195,28 @@ impl ParametricSolver<'_> {
                         self.check_child_state_types(rid, nid, hr, ins, outs, (1, 0, false))?;
                     }
                 }
+                NodeKind::Lambda {
+                    body, param_count, ..
+                } => {
+                    let breg = &self.m.regions.as_slice()[body.index()];
+                    for (&cap, &pv) in ins
+                        .iter()
+                        .zip(breg.params.iter().skip(param_count as usize))
+                    {
+                        self.check_fn_state_transfer(rid, nid, cap, pv)?;
+                    }
+                }
+                NodeKind::Prim(_) | NodeKind::PortCall { .. } | NodeKind::Const(_) => {
+                    for &v in ins.iter().chain(outs) {
+                        if self
+                            .m
+                            .edge_fact(v)
+                            .is_some_and(|f| fn_type_has_state(&f.ty))
+                        {
+                            return Err(port_err(rid, nid, v, MSG_ESC_LAM_SIG));
+                        }
+                    }
+                }
                 NodeKind::Apply { target } => {
                     self.check_apply_state_types(scc_idx, rid, nid, target, ins, outs)?;
                 }
@@ -185,39 +238,44 @@ impl ParametricSolver<'_> {
         let (p_off, r_off, back) = cfg;
         let creg = &self.m.regions.as_slice()[child.index()];
         for (i, &fv) in fwd.iter().enumerate() {
-            if let Some(&pv) = creg.params.get(p_off + i)
-                && (self.state[fv.index()] || self.state[pv.index()])
-                && (self.is_bad_concrete_val(fv) || self.is_bad_concrete_val(pv))
-                && !self.is_mixed_bridge_vals(fv, pv)
-            {
-                if back
-                    && is_root_unit_const(self.m, fv)
-                    && self
-                        .m
-                        .edge_fact(pv)
-                        .is_some_and(|f| f.ty == ZirType::Unknown)
+            if let Some(&pv) = creg.params.get(p_off + i) {
+                self.check_fn_state_transfer(rid, nid, fv, pv)?;
+                if (self.state[fv.index()] || self.state[pv.index()])
+                    && (self.is_bad_concrete_val(fv) || self.is_bad_concrete_val(pv))
+                    && !self.is_mixed_bridge_vals(fv, pv)
                 {
-                    continue;
+                    if back
+                        && is_root_unit_const(self.m, fv)
+                        && self
+                            .m
+                            .edge_fact(pv)
+                            .is_some_and(|f| f.ty == ZirType::Unknown)
+                    {
+                        continue;
+                    }
+                    return Err(port_err(rid, nid, fv, MSG_BAD_IN));
                 }
-                return Err(port_err(rid, nid, fv, MSG_BAD_IN));
             }
         }
         for (j, &rv) in creg.results.get(r_off..).unwrap_or(&[]).iter().enumerate() {
-            if let Some(&ov) = outs.get(j)
-                && (self.state[rv.index()] || self.state[ov.index()])
-                && (self.is_bad_concrete_val(rv) || self.is_bad_concrete_val(ov))
-                && !self.is_mixed_bridge_vals(rv, ov)
-            {
-                let bad = if self.is_bad_concrete_val(ov) { ov } else { rv };
-                return Err(port_err(rid, nid, bad, MSG_BAD_OUT));
+            if let Some(&ov) = outs.get(j) {
+                self.check_fn_state_transfer(rid, nid, rv, ov)?;
+                if (self.state[rv.index()] || self.state[ov.index()])
+                    && (self.is_bad_concrete_val(rv) || self.is_bad_concrete_val(ov))
+                    && !self.is_mixed_bridge_vals(rv, ov)
+                {
+                    let bad = if self.is_bad_concrete_val(ov) { ov } else { rv };
+                    return Err(port_err(rid, nid, bad, MSG_BAD_OUT));
+                }
             }
-            if back
-                && let Some(&pv) = creg.params.get(j)
-                && (self.state[rv.index()] || self.state[pv.index()])
-                && (self.is_bad_concrete_val(rv) || self.is_bad_concrete_val(pv))
-                && !self.is_mixed_bridge_vals(rv, pv)
-            {
-                return Err(port_err(rid, nid, rv, MSG_BAD_OUT));
+            if back && let Some(&pv) = creg.params.get(j) {
+                self.check_fn_state_transfer(rid, nid, rv, pv)?;
+                if (self.state[rv.index()] || self.state[pv.index()])
+                    && (self.is_bad_concrete_val(rv) || self.is_bad_concrete_val(pv))
+                    && !self.is_mixed_bridge_vals(rv, pv)
+                {
+                    return Err(port_err(rid, nid, rv, MSG_BAD_OUT));
+                }
             }
         }
         Ok(())
@@ -243,13 +301,26 @@ impl ParametricSolver<'_> {
             } else {
                 self.check_apply_summary(rid, nid, callee_cid, args, outs)?;
             }
-        }
-        if matches!(target, ApplyTarget::Indirect)
-            && let Some(&callee_val) = ins.first()
-            && let Some(ZirType::Function { params, results }) =
-                self.m.edge_fact(callee_val).map(|f| &f.ty)
-        {
-            self.check_apply_fn_sig(rid, nid, args, outs, params, results)?;
+            if matches!(target, ApplyTarget::Indirect)
+                && let Some(&callee_val) = ins.first()
+                && let Some(ZirType::Function { params, results }) =
+                    self.m.edge_fact(callee_val).map(|f| &f.ty)
+            {
+                self.check_apply_fn_sig(rid, nid, args, outs, params, results, false)?;
+            }
+        } else if matches!(target, ApplyTarget::Indirect) {
+            let mut fn_sig = None;
+            if let Some(&cv) = ins.first()
+                && let Some(f) = self.m.edge_fact(cv)
+            {
+                if let ZirType::Function { params, results } = &f.ty {
+                    fn_sig = Some((params.as_slice(), results.as_slice()));
+                } else if fn_type_has_state(&f.ty) {
+                    return Err(port_err(rid, nid, cv, MSG_OPAQUE_FN_STATE));
+                }
+            }
+            let (params, results) = fn_sig.unwrap_or((&[], &[]));
+            self.check_apply_fn_sig(rid, nid, args, outs, params, results, true)?;
         }
         Ok(())
     }
@@ -268,15 +339,19 @@ impl ParametricSolver<'_> {
             .iter()
             .zip(creg.params.iter().take(cinfo.call_param_count))
         {
-            if (self.state[arg.index()] || self.state[pv.index()])
-                && (self.is_bad_concrete_val(arg) || self.is_bad_concrete_val(pv))
+            self.check_fn_state_transfer(rid, nid, arg, pv)?;
+            if ((self.state[arg.index()] || self.state[pv.index()])
+                && (self.is_bad_concrete_val(arg) || self.is_bad_concrete_val(pv)))
+                || self.is_slot_ty_mismatch(arg, pv)
             {
                 return Err(port_err(rid, nid, arg, MSG_BAD_IN));
             }
         }
         for (&rv, &ov) in creg.results.iter().take(cinfo.result_count).zip(outs) {
-            if (self.state[rv.index()] || self.state[ov.index()])
-                && (self.is_bad_concrete_val(rv) || self.is_bad_concrete_val(ov))
+            self.check_fn_state_transfer(rid, nid, rv, ov)?;
+            if ((self.state[rv.index()] || self.state[ov.index()])
+                && (self.is_bad_concrete_val(rv) || self.is_bad_concrete_val(ov)))
+                || self.is_slot_ty_mismatch(rv, ov)
             {
                 let bad = if self.is_bad_concrete_val(ov) { ov } else { rv };
                 return Err(port_err(rid, nid, bad, MSG_BAD_OUT));
@@ -293,12 +368,20 @@ impl ParametricSolver<'_> {
         args: &[ValueId],
         outs: &[ValueId],
     ) -> Result<(), ZirError> {
+        let cinfo = self.idx.callables[callee_cid];
+        let creg = &self.m.regions.as_slice()[cinfo.body.index()];
         let sum = &self.summaries[callee_cid];
         let poly_viols = &self.scc_poly_violations[self.idx.sccs.component_of[callee_cid] as usize];
-        for (&arg, &slot) in args.iter().zip(&sum.param_slots) {
+        for ((&arg, &pv), &slot) in args
+            .iter()
+            .zip(creg.params.iter().take(cinfo.call_param_count))
+            .zip(&sum.param_slots)
+        {
+            self.check_fn_state_transfer(rid, nid, arg, pv)?;
             if (self.state[arg.index()] && slot == SlotClass::ConcreteNonState)
                 || (slot == SlotClass::FixedState && self.is_bad_concrete_val(arg))
                 || (self.state[arg.index()] && self.is_bad_concrete_val(arg))
+                || self.is_slot_ty_mismatch(arg, pv)
             {
                 return Err(port_err(rid, nid, arg, MSG_BAD_IN));
             }
@@ -309,10 +392,18 @@ impl ParametricSolver<'_> {
                 return Err(viol.into_err());
             }
         }
-        for (&ov, &slot) in outs.iter().zip(&sum.result_slots) {
+        for ((&rv, &ov), &slot) in creg
+            .results
+            .iter()
+            .take(cinfo.result_count)
+            .zip(outs)
+            .zip(&sum.result_slots)
+        {
+            self.check_fn_state_transfer(rid, nid, rv, ov)?;
             if (self.state[ov.index()] && slot == SlotClass::ConcreteNonState)
                 || (slot == SlotClass::FixedState && self.is_bad_concrete_val(ov))
                 || (self.state[ov.index()] && self.is_bad_concrete_val(ov))
+                || self.is_slot_ty_mismatch(rv, ov)
             {
                 return Err(port_err(rid, nid, ov, MSG_BAD_OUT));
             }
@@ -326,6 +417,10 @@ impl ParametricSolver<'_> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "checks indirect Apply arg/out state positions against callee Function signature"
+    )]
     fn check_apply_fn_sig(
         &self,
         rid: RegionId,
@@ -334,117 +429,47 @@ impl ParametricSolver<'_> {
         outs: &[ValueId],
         params: &[ZirType],
         results: &[ZirType],
+        opaque: bool,
     ) -> Result<(), ZirError> {
-        for (&arg, pty) in args.iter().zip(params) {
-            if (self.state[arg.index()] || is_state_value_ty(pty))
-                && (self.is_bad_concrete_val(arg) || is_concrete_non_state(pty))
-            {
-                return Err(port_err(rid, nid, arg, MSG_BAD_IN));
-            }
+        for (i, &arg) in args.iter().enumerate() {
+            self.check_fn_sig_slot(rid, nid, arg, params.get(i), opaque, MSG_BAD_IN)?;
         }
-        for (&ov, rty) in outs.iter().zip(results) {
-            if (self.state[ov.index()] || is_state_value_ty(rty))
-                && (self.is_bad_concrete_val(ov) || is_concrete_non_state(rty))
-            {
-                return Err(port_err(rid, nid, ov, MSG_BAD_OUT));
-            }
+        for (j, &ov) in outs.iter().enumerate() {
+            self.check_fn_sig_slot(rid, nid, ov, results.get(j), opaque, MSG_BAD_OUT)?;
         }
         Ok(())
     }
 
-    pub(super) fn assign_poly_slots(&mut self, comp: &[usize]) -> PolySlotAssign {
-        self.stamp += 1;
-        let cur_stamp = self.stamp;
-        let mut poly_violations: Vec<Option<PortViolation>> = Vec::new();
-        let mut slot_maps = Vec::with_capacity(comp.len());
-        for &cid in comp {
-            let info = self.idx.callables[cid];
-            let reg = &self.m.regions.as_slice()[info.body.index()];
-            let p_slots: Vec<SlotClass> = reg
-                .params
-                .iter()
-                .take(info.call_param_count)
-                .map(|&v| self.classify_interface_val(v, cur_stamp, &mut poly_violations))
-                .collect();
-            let r_slots: Vec<SlotClass> = reg
-                .results
-                .iter()
-                .take(info.result_count)
-                .map(|&v| self.classify_interface_val(v, cur_stamp, &mut poly_violations))
-                .collect();
-            slot_maps.push((p_slots, r_slots));
+    fn check_fn_sig_slot(
+        &self,
+        rid: RegionId,
+        nid: NodeId,
+        val: ValueId,
+        slot_ty: Option<&ZirType>,
+        opaque: bool,
+        bad_msg: &'static str,
+    ) -> Result<(), ZirError> {
+        let decl_state = slot_ty.is_some_and(is_state_value_ty);
+        if opaque && self.state[val.index()] && !decl_state {
+            return Err(port_err(rid, nid, val, MSG_OPAQUE_FN_STATE));
         }
-        self.mark_scc_poly_values(comp, cur_stamp, &mut poly_violations);
-        PolySlotAssign {
-            violations: poly_violations,
-            slots: slot_maps,
+        let val_ty = self.m.edge_fact(val).map(|f| &f.ty);
+        if (self.state[val.index()] || decl_state)
+            && (self.is_bad_concrete_val(val)
+                || slot_ty.is_some_and(is_concrete_non_state)
+                || slot_ty.is_some_and(|st| state_slot_type_mismatch(val_ty, st)))
+        {
+            return Err(port_err(rid, nid, val, bad_msg));
         }
-    }
-
-    fn mark_scc_poly_values(
-        &mut self,
-        comp: &[usize],
-        cur_stamp: u64,
-        poly_violations: &mut [Option<PortViolation>],
-    ) {
-        for &cid in comp {
-            let reg_len = self.idx.callable_regions[cid].len();
-            for ri in 0..reg_len {
-                let rid = self.idx.callable_regions[cid][ri];
-                let reg = &self.m.regions.as_slice()[rid.index()];
-                for &pv in &reg.params {
-                    let r = self.find(pv);
-                    if self.root_poly[r].0 == cur_stamp {
-                        self.val_poly_slot[pv.index()] = self.root_poly[r].1;
-                    }
-                }
-                for &nid in &reg.nodes {
-                    for &ov in self.m.node_outputs(nid).unwrap_or(&[]) {
-                        let r = self.find(ov);
-                        if self.root_poly[r].0 == cur_stamp {
-                            self.val_poly_slot[ov.index()] = self.root_poly[r].1;
-                        }
-                    }
-                }
+        if let Some(st) = slot_ty {
+            if (fn_type_has_state(st) || val_ty.is_some_and(fn_type_has_state))
+                && !val_ty.is_some_and(|vt| fn_state_types_compatible(vt, st))
+            {
+                return Err(port_err(rid, nid, val, MSG_ESC_LAM_SIG));
             }
-            let info = self.idx.callables[cid];
-            if let Some(lam_nid) = info.owner_lambda {
-                let lam_reg = self.m.nodes.as_slice()[lam_nid.index()].region;
-                let breg = &self.m.regions.as_slice()[info.body.index()];
-                for &cap_pv in breg.params.get(info.call_param_count..).unwrap_or(&[]) {
-                    let pk = self.val_poly_slot[cap_pv.index()];
-                    if pk != u32::MAX && poly_violations[pk as usize].is_none() {
-                        poly_violations[pk as usize] = Some(PortViolation {
-                            region: lam_reg,
-                            node: lam_nid,
-                            value: cap_pv,
-                            reason: MSG_LAM_CAP,
-                        });
-                    }
-                }
-            }
+        } else if val_ty.is_some_and(fn_type_has_state) {
+            return Err(port_err(rid, nid, val, MSG_ESC_LAM_SIG));
         }
-    }
-
-    fn classify_interface_val(
-        &mut self,
-        v: ValueId,
-        cur_stamp: u64,
-        poly_violations: &mut Vec<Option<PortViolation>>,
-    ) -> SlotClass {
-        let r = self.find(v);
-        if self.cls_fixed_state[r] {
-            return SlotClass::FixedState;
-        }
-        if self.cls_concrete_non_state[r] {
-            return SlotClass::ConcreteNonState;
-        }
-        if self.root_poly[r].0 == cur_stamp {
-            return SlotClass::Poly(self.root_poly[r].1);
-        }
-        let k = u32::try_from(poly_violations.len()).unwrap_or(u32::MAX);
-        self.root_poly[r] = (cur_stamp, k);
-        poly_violations.push(self.cls_violation[r]);
-        SlotClass::Poly(k)
+        Ok(())
     }
 }

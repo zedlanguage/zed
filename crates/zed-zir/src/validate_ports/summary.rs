@@ -12,7 +12,7 @@ use super::linearity::summarize_region;
 use super::state_graph::{
     CallableIndex, is_concrete_non_state, is_mixed_union_bridge, is_state_value_ty,
 };
-use super::{RegionStateSummary, is_root_unit_const, port_err};
+use super::{MSG_LAM_OUTER, RegionStateSummary, is_root_unit_const, port_err};
 use crate::error::ZirError;
 use crate::facts::ZirType;
 use crate::ir::{ApplyTarget, NodeId, NodeKind, RegionId, ValueId, ZirModule};
@@ -55,6 +55,7 @@ pub(super) struct ParametricSolver<'a> {
     pub(super) m: &'a ZirModule,
     pub(super) idx: CallableIndex,
     uf_parent: Vec<u32>,
+    uf_rank: Vec<u8>,
     pub(super) cls_fixed_state: Vec<bool>,
     pub(super) cls_concrete_non_state: Vec<bool>,
     pub(super) cls_violation: Vec<Option<PortViolation>>,
@@ -69,8 +70,8 @@ pub(super) struct ParametricSolver<'a> {
 }
 
 impl<'a> ParametricSolver<'a> {
-    pub(super) fn new(m: &'a ZirModule, roots: &[RegionId]) -> Self {
-        let idx = CallableIndex::build(m, roots);
+    pub(super) fn new(m: &'a ZirModule) -> Self {
+        let idx = CallableIndex::build(m);
         let v_len = m.values.len();
         let uf_parent = (0..v_len)
             .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
@@ -95,6 +96,7 @@ impl<'a> ParametricSolver<'a> {
             m,
             idx,
             uf_parent,
+            uf_rank: vec![0u8; v_len],
             cls_fixed_state,
             cls_concrete_non_state,
             cls_violation: vec![None; v_len],
@@ -113,6 +115,9 @@ impl<'a> ParametricSolver<'a> {
         let scc_count = self.idx.sccs.components.len();
         for scc_idx in 0..scc_count {
             self.solve_scc(scc_idx)?;
+        }
+        for cid in 0..self.idx.callables.len() {
+            self.check_escaping_lambda_state(cid)?;
         }
         Ok(())
     }
@@ -134,12 +139,18 @@ impl<'a> ParametricSolver<'a> {
     }
 
     fn union(&mut self, a: ValueId, b: ValueId) {
-        let ra = self.find(a);
-        let rb = self.find(b);
+        let mut ra = self.find(a);
+        let mut rb = self.find(b);
         if ra == rb {
             return;
         }
+        if self.uf_rank[ra] < self.uf_rank[rb] {
+            std::mem::swap(&mut ra, &mut rb);
+        }
         self.uf_parent[rb] = u32::try_from(ra).unwrap_or(u32::MAX);
+        if self.uf_rank[ra] == self.uf_rank[rb] {
+            self.uf_rank[ra] = self.uf_rank[ra].saturating_add(1);
+        }
         self.cls_fixed_state[ra] |= self.cls_fixed_state[rb];
         self.cls_concrete_non_state[ra] |= self.cls_concrete_non_state[rb];
         if self.cls_violation[ra].is_none() {
@@ -173,6 +184,22 @@ impl<'a> ParametricSolver<'a> {
         self.materialize_and_check_scc(scc_idx, &comp)?;
         let mut poly_assign = self.assign_poly_slots(&comp);
         for &cid in &comp {
+            for &(lam_reg, lam_nid, v) in &self.idx.callable_outer_lam_refs[cid] {
+                if self.state[v.index()] {
+                    return Err(port_err(lam_reg, lam_nid, v, MSG_LAM_OUTER));
+                }
+                let pk = self.val_poly_slot[v.index()];
+                if pk != u32::MAX && poly_assign.violations[pk as usize].is_none() {
+                    poly_assign.violations[pk as usize] = Some(PortViolation {
+                        region: lam_reg,
+                        node: lam_nid,
+                        value: v,
+                        reason: MSG_LAM_OUTER,
+                    });
+                }
+            }
+        }
+        for &cid in &comp {
             let reg_len = self.idx.callable_regions[cid].len();
             for ri in 0..reg_len {
                 let rid = self.idx.callable_regions[cid][ri];
@@ -181,7 +208,7 @@ impl<'a> ParametricSolver<'a> {
                     rid,
                     &self.state,
                     &self.val_poly_slot,
-                    &self.region_sums,
+                    &mut self.region_sums,
                     &mut poly_assign.violations,
                 )?;
                 self.region_sums[rid.index()] = sum;
@@ -344,17 +371,46 @@ impl<'a> ParametricSolver<'a> {
             } else {
                 self.instantiate_summary(callee_cid, args, outs);
             }
-        }
-        if matches!(target, ApplyTarget::Indirect)
-            && let Some(&callee_val) = ins.first()
-            && let Some(ZirType::Function { params, results }) =
-                self.m.edge_fact(callee_val).map(|f| &f.ty)
-        {
-            for (&arg, pty) in args.iter().zip(params) {
-                self.apply_ty_hint(arg, pty);
+            if matches!(target, ApplyTarget::Indirect)
+                && let Some(&callee_val) = ins.first()
+                && let Some(ZirType::Function { params, results }) =
+                    self.m.edge_fact(callee_val).map(|f| &f.ty)
+            {
+                for (&arg, pty) in args.iter().zip(params) {
+                    self.apply_ty_hint(arg, pty);
+                }
+                for (&out, rty) in outs.iter().zip(results) {
+                    self.apply_ty_hint(out, rty);
+                }
             }
-            for (&out, rty) in outs.iter().zip(results) {
-                self.apply_ty_hint(out, rty);
+        } else if matches!(target, ApplyTarget::Indirect) {
+            let fn_sig = ins
+                .first()
+                .and_then(|&cv| match self.m.edge_fact(cv).map(|f| &f.ty) {
+                    Some(ZirType::Function { params, results }) => {
+                        Some((params.as_slice(), results.as_slice()))
+                    }
+                    _ => None,
+                });
+            for (i, &arg) in args.iter().enumerate() {
+                if fn_sig
+                    .and_then(|(ps, _)| ps.get(i))
+                    .is_some_and(is_state_value_ty)
+                {
+                    self.mark_fixed_state(arg);
+                } else {
+                    self.mark_concrete_non_state(arg);
+                }
+            }
+            for (j, &out) in outs.iter().enumerate() {
+                if fn_sig
+                    .and_then(|(_, rs)| rs.get(j))
+                    .is_some_and(is_state_value_ty)
+                {
+                    self.mark_fixed_state(out);
+                } else {
+                    self.mark_concrete_non_state(out);
+                }
             }
         }
     }

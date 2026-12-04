@@ -172,7 +172,7 @@ fn nested_state_types_and_caller_order_rejections() -> TestRes {
             map_sym,
             &[
                 ParamSpec::new(f_unk()),
-                ParamSpec::new(EdgeFact::typed(st_ty)),
+                ParamSpec::new(EdgeFact::typed(st_ty.clone())),
             ],
             false,
             sp(),
@@ -184,8 +184,8 @@ fn nested_state_types_and_caller_order_rejections() -> TestRes {
             main_sym,
             &[
                 ParamSpec::new(f_unk()),
-                ParamSpec::new(f_unk()),
-                ParamSpec::new(f_unk()),
+                ParamSpec::new(EdgeFact::typed(st_ty.clone())),
+                ParamSpec::new(EdgeFact::typed(st_ty)),
             ],
             true,
             sp(),

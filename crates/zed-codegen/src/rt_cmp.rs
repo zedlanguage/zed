@@ -72,6 +72,9 @@ unsafe fn word_compound_eq_step(
         if let (Ok(ba), Ok(bb)) = (ctx.heap.bytes_as_slice(a), ctx.heap.bytes_as_slice(b)) {
             return ba == bb;
         }
+        if let (Ok(ka), Ok(kb)) = (ctx.heap.pset_to_vec(a), ctx.heap.pset_to_vec(b)) {
+            return push_slice_pairs(&ka, &kb, stack);
+        }
         if let (Some(ea), Some(eb)) = (self_map_entries(ctx, a), self_map_entries(ctx, b)) {
             if ea.len() != eb.len() {
                 return false;
@@ -143,9 +146,7 @@ fn push_slice_pairs(xs: &[Word], ys: &[Word], stack: &mut Vec<(Word, Word)>) -> 
     if xs.len() != ys.len() {
         return false;
     }
-    for (&x, &y) in xs.iter().zip(ys.iter()) {
-        stack.push((x, y));
-    }
+    stack.extend(xs.iter().copied().zip(ys.iter().copied()));
     true
 }
 

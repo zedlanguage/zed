@@ -374,3 +374,69 @@ fn validate_ports_r7_mutual_scc_ring_128_to_1024() -> BenchRes {
     assert_linear(&report, BytesExpectation::MustAllocate)?;
     Ok(())
 }
+
+fn build_nested_gamma_root_consts_module(d: usize, t: usize) -> Result<ZirModule, Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let p_io = interner.intern("io");
+    let st_io = EdgeFact::typed(ZirType::State(p_io));
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let mut b = ModuleBuilder::new();
+    let (mf, mr, mp) = b.begin_function(
+        interner.intern("main_nest"),
+        &[ParamSpec::new(st_io), ParamSpec::new(bool_f)],
+        true,
+        sp(),
+    )?;
+    b.set_entry(mf);
+    let mut cs = Vec::with_capacity(t);
+    for k in 0..t {
+        let (_, c) = b.emit_const(mr, ConstVal::Int(Int::from(k as i64)), int_f.clone(), sp())?;
+        cs.push(c);
+    }
+    let (inner, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let mut last = cs[0];
+    for &c in &cs {
+        let (_, s) = b.emit_prim(inner, PrimOp::Add, &[c, c], int_f.clone(), sp())?;
+        last = s;
+    }
+    b.set_region_results(inner, &[last])?;
+    let mut cur = inner;
+    for lvl in 0..d {
+        let host = if lvl + 1 == d {
+            mr
+        } else {
+            b.create_region(RegionKind::GammaBranch, &[])?.0
+        };
+        let (_, go) = b.emit_gamma(host, mp[1], &[], &[cur], std::slice::from_ref(&int_f), sp())?;
+        if host != mr {
+            b.set_region_results(host, &[go[0]])?;
+            cur = host;
+        } else {
+            b.set_region_results(mr, &[mp[0], go[0]])?;
+        }
+    }
+    Ok(b.finish())
+}
+
+#[test]
+fn validate_ports_r8_nested_gamma_root_consts_128_to_1024() -> BenchRes {
+    let small = build_nested_gamma_root_consts_module(128, 128)?;
+    let large = build_nested_gamma_root_consts_module(1024, 1024)?;
+    validate_module(&small)?;
+    validate_module(&large)?;
+    let report = check_scaling(
+        "validate_ports_r8_nested_gamma_root_consts",
+        128,
+        3,
+        |n| n == 128,
+        |&is_small| {
+            let m = if is_small { &small } else { &large };
+            let res = validate_module(black_box(m));
+            assert!(res.is_ok(), "validate_module failed: {res:?}");
+            black_box(res)
+        },
+    )?;
+    assert_linear(&report, BytesExpectation::MustAllocate)?;
+    Ok(())
+}

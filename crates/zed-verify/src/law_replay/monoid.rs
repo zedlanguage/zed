@@ -93,10 +93,10 @@ pub(crate) fn static_empty_collection(
     vid: ValueId,
 ) -> Option<PrimOp> {
     let prod = idx.producer(vid)?;
-    let NodeKind::Prim(op) = module.nodes.get(prod)?.kind else {
+    let Some(NodeKind::Prim(op)) = module.nodes.get(prod).map(|n| n.kind) else {
         return None;
     };
-    let inputs = module.node_inputs(prod)?;
+    let inputs = module.node_inputs(prod).unwrap_or(&[]);
     match op {
         PrimOp::ArrayMake | PrimOp::SeqMake | PrimOp::MapMake | PrimOp::SetMake
             if inputs.is_empty() =>
@@ -123,12 +123,17 @@ pub(crate) fn static_singleton_collection(
     vid: ValueId,
 ) -> Option<(PrimOp, ValueId)> {
     let prod = idx.producer(vid)?;
-    let NodeKind::Prim(op @ (PrimOp::ArrayMake | PrimOp::SeqMake)) = module.nodes.get(prod)?.kind
+    let Some(NodeKind::Prim(op @ (PrimOp::ArrayMake | PrimOp::SeqMake))) =
+        module.nodes.get(prod).map(|n| n.kind)
     else {
         return None;
     };
-    let inputs = module.node_inputs(prod)?;
+    let inputs = module.node_inputs(prod).unwrap_or(&[]);
     (inputs.len() == 1).then(|| (op, inputs[0]))
+}
+
+pub(crate) fn classify_prim_monoid(op: PrimOp, out_ty: &ZirType) -> Option<(ScanMonoid, PrimOp)> {
+    classify_monoid(monoid_kind_of(op)?, carrier_of(out_ty)?)
 }
 
 pub(crate) fn classify_scan_monoid(
@@ -147,16 +152,15 @@ pub(crate) fn classify_scan_monoid(
         7 => (MonoidKind::BitXor, Carrier::Int),
         8 => (MonoidKind::And, Carrier::Bool),
         9 => (MonoidKind::Or, Carrier::Bool),
-        _ => {
-            let prim = binary_lambda_prim(module, idx, step_fn)?;
-            (monoid_kind_of(prim)?, out_carrier)
-        }
+        _ => (
+            monoid_kind_of(binary_lambda_prim(module, idx, step_fn)?)?,
+            out_carrier,
+        ),
     };
     if carrier != out_carrier {
         return None;
     }
-    let spec = classify_monoid(op, carrier)?;
-    Some((spec, prim_op_of(op, carrier)?))
+    classify_monoid(op, carrier)
 }
 
 const fn carrier_of(ty: &ZirType) -> Option<Carrier> {
@@ -186,40 +190,23 @@ const fn monoid_kind_of(op: PrimOp) -> Option<MonoidKind> {
     }
 }
 
-const fn prim_op_of(op: MonoidKind, carrier: Carrier) -> Option<PrimOp> {
-    match (op, carrier) {
-        (MonoidKind::Add, Carrier::Int | Carrier::Rat | Carrier::F64 | Carrier::F32) => {
-            Some(PrimOp::Add)
-        }
-        (MonoidKind::Mul, Carrier::Int | Carrier::Rat | Carrier::F64 | Carrier::F32) => {
-            Some(PrimOp::Mul)
-        }
-        (MonoidKind::And, Carrier::Bool) => Some(PrimOp::And),
-        (MonoidKind::Or, Carrier::Bool) => Some(PrimOp::Or),
-        (MonoidKind::BitAnd, Carrier::Int) => Some(PrimOp::BitAnd),
-        (MonoidKind::BitOr, Carrier::Int) => Some(PrimOp::BitOr),
-        (MonoidKind::BitXor, Carrier::Int) => Some(PrimOp::BitXor),
-        (MonoidKind::Concat, Carrier::Array) => Some(PrimOp::ArrayConcat),
-        (MonoidKind::Concat, Carrier::Bytes) => Some(PrimOp::BytesConcat),
-        _ => None,
-    }
-}
-
-fn classify_monoid(op: MonoidKind, carrier: Carrier) -> Option<ScanMonoid> {
+fn classify_monoid(op: MonoidKind, carrier: Carrier) -> Option<(ScanMonoid, PrimOp)> {
     use Carrier as C;
     use IdentityKind as I;
-    let identity = match (op, carrier) {
-        (MonoidKind::Add, C::Int) | (MonoidKind::BitOr | MonoidKind::BitXor, C::Int) => I::IntZero,
-        (MonoidKind::Add, C::Rat) => I::RatZero,
-        (MonoidKind::Add, C::F64 | C::F32) => I::FloatNegZero,
-        (MonoidKind::Mul, C::Int) => I::IntOne,
-        (MonoidKind::Mul, C::Rat) => I::RatOne,
-        (MonoidKind::Mul, C::F64 | C::F32) => I::FloatOne,
-        (MonoidKind::BitAnd, C::Int) => I::IntMinusOne,
-        (MonoidKind::And, C::Bool) => I::BoolTrue,
-        (MonoidKind::Or, C::Bool) => I::BoolFalse,
-        (MonoidKind::Concat, C::Bytes) => I::EmptyBytes,
-        (MonoidKind::Concat, C::Array) => I::EmptyArray,
+    let (identity, prim) = match (op, carrier) {
+        (MonoidKind::Add, C::Int) => (I::IntZero, PrimOp::Add),
+        (MonoidKind::BitOr, C::Int) => (I::IntZero, PrimOp::BitOr),
+        (MonoidKind::BitXor, C::Int) => (I::IntZero, PrimOp::BitXor),
+        (MonoidKind::Add, C::Rat) => (I::RatZero, PrimOp::Add),
+        (MonoidKind::Add, C::F64 | C::F32) => (I::FloatNegZero, PrimOp::Add),
+        (MonoidKind::Mul, C::Int) => (I::IntOne, PrimOp::Mul),
+        (MonoidKind::Mul, C::Rat) => (I::RatOne, PrimOp::Mul),
+        (MonoidKind::Mul, C::F64 | C::F32) => (I::FloatOne, PrimOp::Mul),
+        (MonoidKind::BitAnd, C::Int) => (I::IntMinusOne, PrimOp::BitAnd),
+        (MonoidKind::And, C::Bool) => (I::BoolTrue, PrimOp::And),
+        (MonoidKind::Or, C::Bool) => (I::BoolFalse, PrimOp::Or),
+        (MonoidKind::Concat, C::Bytes) => (I::EmptyBytes, PrimOp::BytesConcat),
+        (MonoidKind::Concat, C::Array) => (I::EmptyArray, PrimOp::ArrayConcat),
         _ => return None,
     };
     let exact = !matches!(carrier, C::F64 | C::F32);
@@ -249,24 +236,33 @@ fn classify_monoid(op: MonoidKind, carrier: Carrier) -> Option<ScanMonoid> {
             exact: true,
         },
     };
-    Some(ScanMonoid {
-        op,
-        carrier,
-        identity,
-        props,
-    })
+    Some((
+        ScanMonoid {
+            op,
+            carrier,
+            identity,
+            props,
+        },
+        prim,
+    ))
 }
 
 fn binary_lambda_prim(module: &ZirModule, idx: &ReplayIndex, val: ValueId) -> Option<PrimOp> {
-    let NodeKind::Lambda { body, .. } = module.nodes.get(idx.producer(val)?)?.kind else {
+    let Some(NodeKind::Lambda { body, .. }) = idx
+        .producer(val)
+        .and_then(|n| module.nodes.get(n))
+        .map(|n| n.kind)
+    else {
         return None;
     };
     let reg = module.regions.get(body)?;
     let res_prod = (reg.params.len() == 2 && reg.results.len() == 1)
         .then(|| idx.producer(reg.results[0]))
         .flatten()?;
-    match module.nodes.get(res_prod)?.kind {
-        NodeKind::Prim(op) if module.node_inputs(res_prod)? == [reg.params[0], reg.params[1]] => {
+    match module.nodes.get(res_prod).map(|n| n.kind) {
+        Some(NodeKind::Prim(op))
+            if module.node_inputs(res_prod) == Some(&[reg.params[0], reg.params[1]]) =>
+        {
             Some(op)
         }
         _ => None,
@@ -433,24 +429,16 @@ pub(crate) fn check_port_commutation(
     }
 }
 
-pub(crate) fn port_const_int_key(
-    module: &ZirModule,
-    idx: &ReplayIndex,
-    nid: NodeId,
-) -> Option<Int> {
-    let payload = *module.node_inputs(nid)?.get(1)?;
-    if let Some(ConstVal::Int(n)) = idx.const_of(module, payload) {
+pub(crate) fn port_const_int_key(m: &ZirModule, idx: &ReplayIndex, nid: NodeId) -> Option<Int> {
+    let payload = *m.node_inputs(nid)?.get(1)?;
+    if let Some(ConstVal::Int(n)) = idx.const_of(m, payload) {
         return Some(n.clone());
     }
     let prod = idx.producer(payload)?;
-    if matches!(
-        module.nodes.get(prod)?.kind,
-        NodeKind::Prim(PrimOp::TupleMake)
-    ) {
-        let first = *module.node_inputs(prod)?.first()?;
-        if let Some(ConstVal::Int(n)) = idx.const_of(module, first) {
-            return Some(n.clone());
-        }
+    if matches!(m.nodes.get(prod)?.kind, NodeKind::Prim(PrimOp::TupleMake))
+        && let Some(ConstVal::Int(n)) = idx.const_of(m, *m.node_inputs(prod)?.first()?)
+    {
+        return Some(n.clone());
     }
     None
 }
@@ -479,15 +467,14 @@ fn port_keypaths_disjoint(module: &ZirModule, idx: &ReplayIndex, n1: NodeId, n2:
             (KeyStep::Rank(a), KeyStep::Rank(b)) if a != b => return true,
             (KeyStep::Field(_), KeyStep::Field(_))
             | (KeyStep::ConstKey(_), KeyStep::ConstKey(_))
-            | (KeyStep::Rank(_), KeyStep::Rank(_)) => continue,
+            | (KeyStep::Rank(_), KeyStep::Rank(_)) => {}
             (KeyStep::DynamicKey(v1), KeyStep::DynamicKey(v2)) => {
-                if v1 == v2 {
-                    continue;
-                }
-                match (idx.const_of(module, *v1), idx.const_of(module, *v2)) {
-                    (Some(a), Some(b)) if a == b => continue,
-                    (Some(_), Some(_)) => return true,
-                    _ => return false,
+                if v1 != v2 {
+                    match (idx.const_of(module, *v1), idx.const_of(module, *v2)) {
+                        (Some(a), Some(b)) if a == b => {}
+                        (Some(_), Some(_)) => return true,
+                        _ => return false,
+                    }
                 }
             }
             _ => return false,

@@ -210,7 +210,7 @@ fn verify_reuse_sites(
     layouts: &zed_ds::DenseMap<ValueId, Option<ReuseLayout>>,
     plan: &ReuseLoopPlan,
 ) -> Result<(), ReuseLoopError> {
-    let static_unique = prove_static_uniqueness(module, rc_plan, &plan.closure_sites);
+    let static_unique = prove_static_uniqueness(module, rc_plan, layouts, &plan.closure_sites);
     let region_scopes = compute_region_scopes(module);
     let dismantled = collect_dismantled_values(rc_plan);
     let region_restituted = compute_region_restituted_mask(module, rc_plan);

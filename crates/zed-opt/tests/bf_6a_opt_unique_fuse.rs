@@ -79,25 +79,6 @@ fn affine_cert(interner: &Interner, slope: i64, offset: i64) -> ZirInjectivityCe
     cert
 }
 
-fn emit_add_lambda(
-    b: &mut ModuleBuilder,
-    rid: RegionId,
-    unique: bool,
-) -> Result<ValueId, Box<dyn Error>> {
-    let (lr, lp) = b.create_region(
-        RegionKind::Lambda,
-        &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
-    )?;
-    let (_, s) = b.emit_prim(lr, PrimOp::Add, &[lp[0], lp[1]], f_int(), sp())?;
-    b.set_region_results(lr, &[s])?;
-    let fact = EdgeFact::typed(ZirType::Function {
-        params: vec![ZirType::Int, ZirType::Int],
-        results: vec![ZirType::Int],
-    });
-    let fact = if unique { f_unique(fact) } else { fact };
-    Ok(b.emit_lambda(rid, lr, 2, 1, &[], fact, sp())?.1)
-}
-
 fn emit_affine_lambda(
     b: &mut ModuleBuilder,
     rid: RegionId,
@@ -179,7 +160,7 @@ fn r3_21_laws_6_9_12_22_unique_downgrade_and_vec_merger_escape() -> TestRes {
         }
     }
 
-    // (b) Law 9 (`FoldDisjointUnion`): Unique step_fn/flags/init AND shared-concat Unique inputs downgraded to Shared.
+    // (b) Law 9 (`FoldDisjointUnion`): Unique init AND shared-concat Unique inputs downgraded to Shared.
     {
         let mut b = ModuleBuilder::new();
         let (fid, rid, ps) = b.begin_function(
@@ -194,17 +175,33 @@ fn r3_21_laws_6_9_12_22_unique_downgrade_and_vec_merger_escape() -> TestRes {
         b.set_entry(fid);
         let (_, u) = b.emit_prim(rid, PrimOp::ArrayConcat, &[ps[0], ps[1]], f_arr_int(), sp())?;
         let (_, extra_len) = b.emit_prim(rid, PrimOp::ArrayLen, &[u], f_int(), sp())?;
-        let (_, fl) = b.emit_const(rid, ConstVal::Int(Int::from(16)), f_unique(f_int()), sp())?;
         let (_, c0) = b.emit_const(rid, ConstVal::Int(Int::zero()), f_unique(f_int()), sp())?;
-        let add_lam = emit_add_lambda(&mut b, rid, true)?;
-        let (_, folded) = b.emit_prim(
-            rid,
-            PrimOp::PrefixScan,
-            &[u, fl, add_lam, c0],
-            f_int(),
-            sp(),
+        let (_, cond) = b.emit_prim(rid, PrimOp::Lt, &[c0, extra_len], f_bool(), sp())?;
+        let (br_e, pe) = b.create_region(
+            RegionKind::GammaBranch,
+            &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_int())],
         )?;
-        let (_, sum) = b.emit_prim(rid, PrimOp::Add, &[extra_len, folded], f_int(), sp())?;
+        b.set_region_results(br_e, &[pe[1]])?;
+        let (br_l, pl) = b.create_region(
+            RegionKind::GammaBranch,
+            &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_int())],
+        )?;
+        let (_, ll) = b.emit_prim(br_l, PrimOp::ArrayLen, &[pl[0]], f_int(), sp())?;
+        let (_, l0) = b.emit_const(br_l, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (tb, tp) = b.create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+        )?;
+        let (_, el) = b.emit_prim(tb, PrimOp::ArrayGet, &[pl[0], tp[0]], f_int(), sp())?;
+        let (_, ac) = b.emit_prim(tb, PrimOp::Add, &[tp[1], el], f_int(), sp())?;
+        let (_, o1) = b.emit_const(tb, ConstVal::Int(Int::one()), f_int(), sp())?;
+        let (_, i1) = b.emit_prim(tb, PrimOp::Add, &[tp[0], o1], f_int(), sp())?;
+        let (_, tc) = b.emit_prim(tb, PrimOp::Lt, &[i1, ll], f_bool(), sp())?;
+        b.set_region_results(tb, &[tc, i1, ac])?;
+        let (_, to) = b.emit_theta(br_l, tb, &[l0, pl[1]], &[f_int(), f_int()], sp())?;
+        b.set_region_results(br_l, &[to[1]])?;
+        let (_, folded) = b.emit_gamma(rid, cond, &[u, c0], &[br_e, br_l], &[f_int()], sp())?;
+        let (_, sum) = b.emit_prim(rid, PrimOp::Add, &[extra_len, folded[0]], f_int(), sp())?;
         b.set_region_results(rid, &[sum])?;
         let m = b.finish();
         let res = apply_law(&m, &interner, AlgebraLawId::FoldDisjointUnion, &cfg)?;

@@ -340,7 +340,7 @@ impl RewriteBatch {
         span: Span,
     ) -> (NodeId, ValueId) {
         let cid = module.consts.push(val);
-        let (nid, outs) = self.emit_node(
+        let (_, outs) = self.emit_node(
             module,
             region,
             anchor,
@@ -349,7 +349,11 @@ impl RewriteBatch {
             &[fact],
             span,
         );
-        (nid, outs[0])
+        (self.last_nid(module), outs[0])
+    }
+
+    fn last_nid(&self, module: &ZirModule) -> NodeId {
+        NodeId(u32::try_from(module.nodes.len().saturating_sub(1)).unwrap_or(0))
     }
 
     #[expect(
@@ -469,5 +473,28 @@ impl RewriteBatch {
             span,
         );
         (nid, outs[0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_intern::Interner;
+    use zed_zir::{ModuleBuilder, ParamSpec};
+
+    #[test]
+    fn load_param_increments_param_use_count() -> Result<(), zed_zir::ZirError> {
+        let (mut i, mut b) = (Interner::new(), ModuleBuilder::new());
+        let (sp, f) = (Span::synthetic(), EdgeFact::typed(ZirType::Int));
+        let (fid, r, ps) =
+            b.begin_function(i.intern("lp"), &[ParamSpec::new(f.clone())], true, sp)?;
+        b.set_entry(fid);
+        let (_, lp) = b.emit_load_param(r, 0, f.clone(), sp)?;
+        let (_, s) = b.emit_prim(r, PrimOp::Add, &[ps[0], lp], f, sp)?;
+        b.set_region_results(r, &[s])?;
+        let idx = ModuleIndex::build(&b.finish());
+        assert_eq!(idx.use_counts[ps[0].index()], 2);
+        assert!(!idx.is_single_use(ps[0]));
+        Ok(())
     }
 }

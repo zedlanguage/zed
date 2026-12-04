@@ -409,6 +409,15 @@ pub(crate) fn collect_theta_nodes(module: &ZirModule) -> Vec<(RegionId, NodeId, 
     out
 }
 
+fn finish_monoid(mop: MonoidOp, carrier: FoldCarrier) -> Option<(MonoidSpec, PrimOp)> {
+    let spec = classify_monoid(mop, carrier).ok()?;
+    prim_op_of(mop, carrier).map(|prim| (spec, prim))
+}
+
+pub(crate) fn classify_prim_monoid(op: PrimOp, out_ty: &ZirType) -> Option<(MonoidSpec, PrimOp)> {
+    finish_monoid(monoid_op_of(op)?, carrier_of(out_ty)?)
+}
+
 pub(crate) fn classify_scan_monoid(
     module: &ZirModule,
     idx: &ModuleIndex,
@@ -425,16 +434,15 @@ pub(crate) fn classify_scan_monoid(
         7 => (MonoidOp::BitXor, FoldCarrier::Int),
         8 => (MonoidOp::And, FoldCarrier::Bool),
         9 => (MonoidOp::Or, FoldCarrier::Bool),
-        _ => {
-            let op = binary_lambda_prim(module, idx, step_fn)?;
-            (monoid_op_of(op)?, out_carrier)
-        }
+        _ => (
+            monoid_op_of(binary_lambda_prim(module, idx, step_fn)?)?,
+            out_carrier,
+        ),
     };
     if carrier != out_carrier {
         return None;
     }
-    let spec = classify_monoid(mop, carrier).ok()?;
-    Some((spec, prim_op_of(mop, carrier)?))
+    finish_monoid(mop, carrier)
 }
 
 fn binary_lambda_prim(module: &ZirModule, idx: &ModuleIndex, val: ValueId) -> Option<PrimOp> {
@@ -451,4 +459,29 @@ fn binary_lambda_prim(module: &ZirModule, idx: &ModuleIndex, val: ValueId) -> Op
         }
         _ => None,
     }
+}
+
+pub(crate) fn prim_inputs(m: &ZirModule, nid: NodeId, op: PrimOp) -> Option<&[ValueId]> {
+    (m.nodes.get(nid)?.kind == NodeKind::Prim(op))
+        .then(|| m.node_inputs(nid))
+        .flatten()
+}
+
+pub(crate) fn is_nonempty_array_cond(
+    m: &ZirModule,
+    idx: &ModuleIndex,
+    cond: ValueId,
+    src: ValueId,
+) -> bool {
+    let Some([c0, len_v]) = idx
+        .producer(cond)
+        .and_then(|n| prim_inputs(m, n, PrimOp::Lt))
+        .and_then(|s| <[ValueId; 2]>::try_from(s).ok())
+    else {
+        return false;
+    };
+    const_i64(m, idx, c0) == Some(0)
+        && idx
+            .producer(len_v)
+            .is_some_and(|ln| prim_inputs(m, ln, PrimOp::ArrayLen) == Some(&[src]))
 }

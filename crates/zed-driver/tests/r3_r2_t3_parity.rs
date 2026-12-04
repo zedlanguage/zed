@@ -527,3 +527,70 @@ fn wildcard_tuple_inter_diff_mu_any_neg_4way_parity() -> TestRes {
     }
     Ok(())
 }
+
+#[test]
+fn r4_03_full_signed_i64_range_slice_by_key_4way_parity() -> TestRes {
+    // Full 2^64 signed inclusive range `i64::MIN..=i64::MAX` must NOT overflow u64 cardinality
+    // into `#allocFailed` on native JIT/AOT; all 4 tiers return `[4, 5, 6]` with zero leaks!
+    let cases = [
+        (
+            "full_i64_min_max_range_slice_by_key_4way",
+            "main() -> [int] = ((-9223372036854775807 - 1)..=9223372036854775807).sliceByKey(x -> x, 4..=6);\n",
+            "array:[int:4,int:5,int:6]",
+        ),
+        (
+            "empty_array_slice_by_key_4way",
+            "main() -> [int] = { xs: [int] = []; xs.sliceByKey(x -> x, 1..=3) };\n",
+            "array:[]",
+        ),
+        (
+            "array_key_fn_slice_4way",
+            "main() -> [int] = [10, 20, 30].sliceByKey(x -> x, 20..=30);\n",
+            "array:[int:20,int:30]",
+        ),
+        (
+            "empty_range_slice_by_key_4way",
+            "f(a: int, b: int) -> [int] = (a..<b).sliceByKey(1..=3);\nmain() -> [int] = f(5, 3);\n",
+            "array:[]",
+        ),
+        (
+            "open_upper_range_slice_by_key_4way",
+            "main() -> [int] = (1..=5).sliceByKey(3..);\n",
+            "array:[int:3,int:4,int:5]",
+        ),
+        (
+            "pset_fallible_slice_by_key_4way",
+            "main() -> Set(int) | #divByZero = Set(2).sliceByKey(x -> 100 div x, 15..=60);\n",
+            "set:{int:2}",
+        ),
+        (
+            "pset_bare_open_slice_by_key_4way",
+            "main() -> Set(int) = Set(1, 2, 3, 4).sliceByKey(2..);\n",
+            "set:{int:2,int:3,int:4}",
+        ),
+        (
+            "pvec_open_upper_slice_by_key_4way",
+            "main() -> [int] = [10, 20, 30].sliceByKey(x -> x, 20..);\n",
+            "array:[int:20,int:30]",
+        ),
+        (
+            "pvec_desc_open_and_bounded_slice_4way",
+            "main() -> ([int], [int]) = { xs = [30, 20, 10].sortByDesc(x -> x); (xs.sliceByKey(20..), xs.sliceByKey(15..=25)) };\n",
+            "tuple:(array:[int:30,int:20],array:[int:20])",
+        ),
+        (
+            "range_key_fn_open_upper_slice_4way",
+            "main() -> [int] = (1..=5).sliceByKey(x -> x, 3..);\n",
+            "array:[int:3,int:4,int:5]",
+        ),
+    ];
+    for (tag, src, want) in cases {
+        let rep = verify_differential(tag, src, &OracleConfig::default())?;
+        assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical, "{tag}");
+        assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical, "{tag}");
+        assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES, "{tag}");
+        assert_eq!(rep.kernel_canonical, want, "{tag}");
+        assert_eq!(rep.aot_canonical, want, "{tag}");
+    }
+    Ok(())
+}

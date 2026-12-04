@@ -20,11 +20,11 @@ use zed_verify::{
     replay_law_trace, verify_combined_cert, verify_combined_trace,
 };
 use zed_zir::{
-    AliasClass, ConstVal, EdgeFact, EmptyLevelPolicy, LineageTransform, ModuleBuilder,
-    NodeRemapInfo, ParamSpec, PrimOp, RegionId, RegionKind, RemapMoveKind, ValueId,
-    ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert,
-    ZirModule, ZirRemapOp, ZirType, ZirWitnessDetail, alpha_hash_cert, apply_alias_facts,
-    plan_module_rc, validate_module,
+    AliasClass, ConstVal, CostHint, DomainSummary, EdgeFact, EmptyLevelPolicy, IntInterval,
+    LineageTransform, ModuleBuilder, NodeKind, NodeRemapInfo, ParamSpec, PrimOp, RegionId,
+    RegionKind, RemapMoveKind, ValueId, ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry,
+    ZirEdgeInvertibility, ZirInjectivityCert, ZirModule, ZirRemapOp, ZirType, ZirWitnessDetail,
+    alpha_hash_cert, apply_alias_facts, plan_module_rc, validate_module,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -393,7 +393,13 @@ fn law14_rc_planned_unique_downgrade_passes_all_tcb_verifiers() -> TestResult {
     let (_, fl) = b.emit_const(rid, ConstVal::Int(Int::from(16)), f_int(), sp())?;
     let step = emit_bin_lambda(&mut b, rid, PrimOp::Add, ZirType::Int)?;
     let (_, z) = b.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
-    let (_, out) = b.emit_prim(rid, PrimOp::PrefixScan, &[rng, fl, step, z], f_int(), sp())?;
+    let (_, out) = b.emit_prim(
+        rid,
+        PrimOp::PrefixScan,
+        &[rng, fl, step, z],
+        f_arr_int(),
+        sp(),
+    )?;
     b.set_region_results(rid, &[out])?;
     let mut before = b.finish();
     let rc_plan = plan_module_rc(&before)?;
@@ -411,6 +417,15 @@ fn law14_rc_planned_unique_downgrade_passes_all_tcb_verifiers() -> TestResult {
         &LawConfig::release(),
     )?;
     assert_eq!(res.cert.steps.len(), 1);
+    let atoms = AtomTable::from_interner(&mut interner);
+    assert_eq!(
+        eval_jit(&before, atoms, false, &[])?,
+        "array:[int:0,int:1,int:3,int:6,int:10]"
+    );
+    assert_eq!(
+        eval_jit(&res.module, atoms, true, &[])?,
+        "array:[int:0,int:1,int:3,int:6,int:10]"
+    );
     let lctx = LawReplayContext::strict();
     let cctx = CombinedReplayContext::strict();
 
@@ -530,8 +545,8 @@ fn r3_r3_b5_opt_refuses_unknown_union_atom_and_fast_op_mismatch_laws_7_9_14() ->
     let f = interner.intern("main");
     let union_int_atom = ZirType::Union(vec![ZirType::Int, ZirType::Atom(Some(err_sym))]);
 
-    // Law 7 (`EmptyFold`) & Law 14 (`GenUnfoldingPeel`) must refuse Unknown and Union([Int, Atom]).
-    for bad_ty in [ZirType::Unknown, union_int_atom.clone()] {
+    // Law 7 (`EmptyFold`) & Law 14 (`GenUnfoldingPeel`) must refuse scalar Int, Unknown, and Union([Int, Atom]).
+    for bad_ty in [ZirType::Int, ZirType::Unknown, union_int_atom.clone()] {
         let mut b7 = ModuleBuilder::new();
         let (fid, rid, _) = b7.begin_function(f, &[], true, sp())?;
         b7.set_entry(fid);
@@ -594,9 +609,9 @@ fn r3_r3_b5_opt_refuses_unknown_union_atom_and_fast_op_mismatch_laws_7_9_14() ->
         );
     }
 
-    // Law 9 (`FoldDisjointUnion`) with fast-op Add (`(1 << 5) | 16 = 48`):
-    // must refuse Unknown, Union([Int, Atom]), Bool (carrier mismatch), and Str (non-carrier)!
+    // Law 9 (`FoldDisjointUnion`) unconditionally rejects PrefixScan even with concrete Int output!
     for bad_ty in [
+        ZirType::Int,
         ZirType::Unknown,
         union_int_atom,
         ZirType::Bool,
@@ -677,5 +692,283 @@ fn r3_r3_b4_opt_dead_pruning_tracks_load_param_uses() -> TestResult {
         .grade,
         Grade::Proved
     );
+    Ok(())
+}
+
+#[test]
+fn r4_02_scalar_singleton_scan_refused_and_theta_fold_disjoint_union_jit_parity() -> TestResult {
+    let mut interner = Interner::new();
+    let atoms = AtomTable::from_interner(&mut interner);
+    let f = interner.intern("main");
+
+    // 1. Singleton PrefixScan annotated ZirType::Int MUST be refused by SingletonFold (JIT returns array:[7]).
+    let mut bs = ModuleBuilder::new();
+    let (fid, rid, _) = bs.begin_function(f, &[], true, sp())?;
+    bs.set_entry(fid);
+    let (_, c7) = bs.emit_const(rid, ConstVal::Int(Int::from(7)), f_int(), sp())?;
+    let (_, arr) = bs.emit_prim(rid, PrimOp::ArrayMake, &[c7], f_arr_int(), sp())?;
+    let (_, fl) = bs.emit_const(rid, ConstVal::Int(Int::from(16)), f_int(), sp())?;
+    let step = emit_bin_lambda(&mut bs, rid, PrimOp::Add, ZirType::Int)?;
+    let (_, z) = bs.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (_, out) = bs.emit_prim(rid, PrimOp::PrefixScan, &[arr, fl, step, z], f_int(), sp())?;
+    bs.set_region_results(rid, &[out])?;
+    let ms = bs.finish();
+    let rs = apply_law(
+        &ms,
+        &interner,
+        AlgebraLawId::SingletonFold,
+        &LawConfig::release(),
+    )?;
+    assert!(
+        rs.cert.steps.is_empty(),
+        "Law 8 must refuse scalar ZirType::Int PrefixScan"
+    );
+    assert_eq!(eval_jit(&ms, atoms, false, &[])?, "array:[int:7]");
+
+    // 2. Genuine Gamma+Theta array fold over ArrayConcat([1, 2], [3, 4]) fires Law 9 with exact JIT parity!
+    let mut bf = ModuleBuilder::new();
+    let (fid, rid, _) = bf.begin_function(f, &[], true, sp())?;
+    bf.set_entry(fid);
+    let (_, c1) = bf.emit_const(rid, ConstVal::Int(Int::from(1)), f_int(), sp())?;
+    let (_, c2) = bf.emit_const(rid, ConstVal::Int(Int::from(2)), f_int(), sp())?;
+    let (_, c3) = bf.emit_const(rid, ConstVal::Int(Int::from(3)), f_int(), sp())?;
+    let (_, c4) = bf.emit_const(rid, ConstVal::Int(Int::from(4)), f_int(), sp())?;
+    let (_, a) = bf.emit_prim(rid, PrimOp::ArrayMake, &[c1, c2], f_arr_int(), sp())?;
+    let (_, b_arr) = bf.emit_prim(rid, PrimOp::ArrayMake, &[c3, c4], f_arr_int(), sp())?;
+    let (_, cat) = bf.emit_prim(rid, PrimOp::ArrayConcat, &[a, b_arr], f_arr_int(), sp())?;
+    let (_, z) = bf.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (_, len_v) = bf.emit_prim(rid, PrimOp::ArrayLen, &[cat], f_int(), sp())?;
+    let (_, c0) = bf.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (_, cond) = bf.emit_prim(
+        rid,
+        PrimOp::Lt,
+        &[c0, len_v],
+        EdgeFact::typed(ZirType::Bool),
+        sp(),
+    )?;
+    let (br_e, pe) = bf.create_region(
+        RegionKind::GammaBranch,
+        &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_int())],
+    )?;
+    bf.set_region_results(br_e, &[pe[1]])?;
+    let (br_l, pl) = bf.create_region(
+        RegionKind::GammaBranch,
+        &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_int())],
+    )?;
+    let (_, l_len) = bf.emit_prim(br_l, PrimOp::ArrayLen, &[pl[0]], f_int(), sp())?;
+    let (_, l_0) = bf.emit_const(br_l, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (tb, tp) = bf.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+    )?;
+    let (_, elem) = bf.emit_prim(tb, PrimOp::ArrayGet, &[pl[0], tp[0]], f_int(), sp())?;
+    let (_, acc1) = bf.emit_prim(tb, PrimOp::Add, &[tp[1], elem], f_int(), sp())?;
+    let (_, one) = bf.emit_const(tb, ConstVal::Int(Int::one()), f_int(), sp())?;
+    let (_, i1) = bf.emit_prim(tb, PrimOp::Add, &[tp[0], one], f_int(), sp())?;
+    let (_, cont) = bf.emit_prim(
+        tb,
+        PrimOp::Lt,
+        &[i1, l_len],
+        EdgeFact::typed(ZirType::Bool),
+        sp(),
+    )?;
+    bf.set_region_results(tb, &[cont, i1, acc1])?;
+    let (_, th) = bf.emit_theta(br_l, tb, &[l_0, pl[1]], &[f_int(), f_int()], sp())?;
+    bf.set_region_results(br_l, &[th[1]])?;
+    let (_, g_out) = bf.emit_gamma(rid, cond, &[cat, z], &[br_e, br_l], &[f_int()], sp())?;
+    bf.set_region_results(rid, &[g_out[0]])?;
+    let m_fold = bf.finish();
+
+    let res = apply_law(
+        &m_fold,
+        &interner,
+        AlgebraLawId::FoldDisjointUnion,
+        &LawConfig::release(),
+    )?;
+    assert_eq!(res.cert.steps.len(), 1);
+    assert_eq!(
+        replay_law_cert(
+            &m_fold,
+            &res.module,
+            &res.cert,
+            &interner,
+            &LawReplayContext::strict()
+        )?,
+        Grade::Proved
+    );
+    assert_eq!(
+        verify_combined_cert(
+            &m_fold,
+            &res.module,
+            &res.cert,
+            &interner,
+            &CombinedReplayContext::strict()
+        )?
+        .grade,
+        Grade::Proved
+    );
+    for proof_opts in [false, true] {
+        assert_eq!(eval_jit(&m_fold, atoms, proof_opts, &[])?, "int:10");
+        assert_eq!(eval_jit(&res.module, atoms, proof_opts, &[])?, "int:10");
+    }
+    Ok(())
+}
+
+/// `#1077` regression for `F4` (Law 9 `FoldDisjointUnion` opt/replay `EdgeFact` parity):
+/// When the outer combined fold carries a non-default `DomainSummary`, `AliasClass`, and
+/// `CostHint`, `zed-opt` must stamp clean `EdgeFact::typed(ty)` on both split `Gamma+Theta`
+/// sub-folds and their inner `ArrayGet`/`Add`/`Theta` nodes (preventing false domain/alias
+/// leakage to partial sums and elements) and preserve `out_fact` ONLY on the final combining
+/// `PrimOp::Add`, achieving exact `alpha_hash_module` agreement with `zed-verify::replay_law_cert`.
+#[test]
+fn r4_02_law9_non_default_out_fact_domain_does_not_leak_to_split_folds() -> TestResult {
+    let mut interner = Interner::new();
+    let atoms = AtomTable::from_interner(&mut interner);
+    let mut bf = ModuleBuilder::new();
+    let (fid, rid, _) = bf.begin_function(interner.intern("f_dom"), &[], true, sp())?;
+    bf.set_entry(fid);
+    let mut mk_arr = |vals: &[i64]| -> Result<ValueId, Box<dyn Error>> {
+        let mut es = Vec::with_capacity(vals.len());
+        for &v in vals {
+            es.push(
+                bf.emit_const(rid, ConstVal::Int(Int::from(v)), f_int(), sp())?
+                    .1,
+            );
+        }
+        Ok(bf
+            .emit_prim(rid, PrimOp::ArrayMake, &es, f_arr_int(), sp())?
+            .1)
+    };
+    let a1 = mk_arr(&[1, 2])?;
+    let a2 = mk_arr(&[3, 4])?;
+    let (_, cat) = bf.emit_prim(rid, PrimOp::ArrayConcat, &[a1, a2], f_arr_int(), sp())?;
+    let (_, z) = bf.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (_, len_v) = bf.emit_prim(rid, PrimOp::ArrayLen, &[cat], f_int(), sp())?;
+    let (_, c0) = bf.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (_, cond) = bf.emit_prim(
+        rid,
+        PrimOp::Lt,
+        &[c0, len_v],
+        EdgeFact::typed(ZirType::Bool),
+        sp(),
+    )?;
+    let (br_e, pe) = bf.create_region(
+        RegionKind::GammaBranch,
+        &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_int())],
+    )?;
+    bf.set_region_results(br_e, &[pe[1]])?;
+    let (br_l, pl) = bf.create_region(
+        RegionKind::GammaBranch,
+        &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_int())],
+    )?;
+    let (_, l_len) = bf.emit_prim(br_l, PrimOp::ArrayLen, &[pl[0]], f_int(), sp())?;
+    let (_, l_0) = bf.emit_const(br_l, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (tb, tp) = bf.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+    )?;
+    let (_, elem) = bf.emit_prim(tb, PrimOp::ArrayGet, &[pl[0], tp[0]], f_int(), sp())?;
+    let (_, acc1) = bf.emit_prim(tb, PrimOp::Add, &[tp[1], elem], f_int(), sp())?;
+    let (_, one) = bf.emit_const(tb, ConstVal::Int(Int::one()), f_int(), sp())?;
+    let (_, i1) = bf.emit_prim(tb, PrimOp::Add, &[tp[0], one], f_int(), sp())?;
+    let (_, cont) = bf.emit_prim(
+        tb,
+        PrimOp::Lt,
+        &[i1, l_len],
+        EdgeFact::typed(ZirType::Bool),
+        sp(),
+    )?;
+    bf.set_region_results(tb, &[cont, i1, acc1])?;
+    let (_, th) = bf.emit_theta(br_l, tb, &[l_0, pl[1]], &[f_int(), f_int()], sp())?;
+    bf.set_region_results(br_l, &[th[1]])?;
+
+    let mut rich_out = f_int();
+    rich_out.domain = Some(DomainSummary::from_interval(IntInterval::closed(
+        Int::from(10),
+        Int::from(100),
+    )));
+    rich_out.alias = AliasClass::Unique;
+    rich_out.cost = CostHint::Linear;
+
+    let (_, g_out) = bf.emit_gamma(
+        rid,
+        cond,
+        &[cat, z],
+        &[br_e, br_l],
+        &[rich_out.clone()],
+        sp(),
+    )?;
+    bf.set_region_results(rid, &[g_out[0]])?;
+    let m_fold = bf.finish();
+    validate_module(&m_fold)?;
+
+    let res = apply_law(
+        &m_fold,
+        &interner,
+        AlgebraLawId::FoldDisjointUnion,
+        &LawConfig::release(),
+    )?;
+    assert_eq!(res.cert.steps.len(), 1);
+    assert_eq!(
+        replay_law_cert(
+            &m_fold,
+            &res.module,
+            &res.cert,
+            &interner,
+            &LawReplayContext::strict()
+        )?,
+        Grade::Proved
+    );
+    assert_eq!(
+        verify_combined_cert(
+            &m_fold,
+            &res.module,
+            &res.cert,
+            &interner,
+            &CombinedReplayContext::strict()
+        )?
+        .grade,
+        Grade::Proved
+    );
+
+    // Final combining Add preserves `rich_out`, while BOTH split folds & every inner
+    // GammaBranch / ThetaBody value carry clean `EdgeFact::typed(Int)` (zero false domain).
+    let entry_reg = &res.module.regions.as_slice()[res.module.funcs.as_slice()[0].body.0 as usize];
+    let final_val = entry_reg.results[0];
+    assert_eq!(res.module.edge_fact(final_val), Some(&rich_out));
+    let mut split_gammas = 0usize;
+    for &nid in &entry_reg.nodes {
+        if matches!(
+            res.module.nodes.as_slice()[nid.0 as usize].kind,
+            NodeKind::Gamma { .. }
+        ) {
+            split_gammas += 1;
+            let gout = res.module.node_outputs(nid).ok_or("missing gamma out")?[0];
+            assert_eq!(res.module.edge_fact(gout), Some(&f_int()));
+        }
+    }
+    assert_eq!(split_gammas, 2);
+    for reg in res.module.regions.as_slice() {
+        if matches!(reg.kind, RegionKind::GammaBranch | RegionKind::ThetaBody) {
+            for &pv in &reg.params {
+                if let Some(f) = res.module.edge_fact(pv) {
+                    assert!(f.domain.is_none(), "domain leaked onto region param {pv:?}");
+                    assert_eq!(f.alias, AliasClass::Unknown);
+                }
+            }
+            for &nid in &reg.nodes {
+                for &ov in res.module.node_outputs(nid).unwrap_or(&[]) {
+                    if let Some(f) = res.module.edge_fact(ov) {
+                        assert!(f.domain.is_none(), "domain leaked onto inner node {nid:?}");
+                        assert_eq!(f.alias, AliasClass::Unknown);
+                    }
+                }
+            }
+        }
+    }
+    for proof_opts in [false, true] {
+        assert_eq!(eval_jit(&m_fold, atoms, proof_opts, &[])?, "int:10");
+        assert_eq!(eval_jit(&res.module, atoms, proof_opts, &[])?, "int:10");
+    }
     Ok(())
 }

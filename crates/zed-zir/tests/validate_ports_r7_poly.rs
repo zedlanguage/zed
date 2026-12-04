@@ -124,7 +124,7 @@ fn r7_polymorphic_gamma_theta_else_lambda_return_sound_for_int_and_rejected_for_
         )?;
         b.set_region_results(r, &[o[0]])?;
         if use_state {
-            assert_port_reason(b, "input 0");
+            assert_port_reason(b, "gamma predicate");
         } else {
             validate_module(&b.finish())?;
         }
@@ -848,24 +848,32 @@ fn r7_round1_theta_poly_unit_forging_and_nested_lambda_outer_refs() -> TestRes {
         std::slice::from_ref(&unk),
         sp(),
     )?;
+    let fn_st = EdgeFact::typed(ZirType::Function {
+        params: Vec::new(),
+        results: vec![ZirType::State(p_io)],
+    });
+    let fn_fn_st = EdgeFact::typed(ZirType::Function {
+        params: Vec::new(),
+        results: vec![fn_st.ty.clone()],
+    });
     let (l1b, _) = b.create_region(RegionKind::Lambda, &[])?;
     let (l2b, _) = b.create_region(RegionKind::Lambda, &[])?;
     b.set_region_results(l2b, &[s_unk[0]])?;
-    let (_, l2) = b.emit_lambda(l1b, l2b, 0, 1, &[], unk.clone(), sp())?;
+    let (_, l2) = b.emit_lambda(l1b, l2b, 0, 1, &[], fn_st.clone(), sp())?;
     b.set_region_results(l1b, &[l2])?;
-    let (_, l1) = b.emit_lambda(mr, l1b, 0, 1, &[], unk.clone(), sp())?;
+    let (_, l1) = b.emit_lambda(mr, l1b, 0, 1, &[], fn_fn_st, sp())?;
     let (_, l2a) = b.emit_apply(
         mr,
         ApplyTarget::Indirect,
         &[l1],
-        std::slice::from_ref(&unk),
+        std::slice::from_ref(&fn_st),
         sp(),
     )?;
     let (_, l2b_v) = b.emit_apply(
         mr,
         ApplyTarget::Indirect,
         &[l1],
-        std::slice::from_ref(&unk),
+        std::slice::from_ref(&fn_st),
         sp(),
     )?;
     let (_, s1) = b.emit_apply(

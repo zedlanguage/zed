@@ -234,7 +234,7 @@ fn check_single_step(
 fn replay_laws_07_08_09_empty_singleton_and_disjoint_fold() -> TestResult {
     let mut interner = Interner::new();
     let ctx = LawReplayContext::strict();
-    // Law 7: EmptyFold on scalar ArrayMake
+    // Law 7: EmptyFold on collection ArrayMake
     let mut b7 = ModuleBuilder::new();
     let (f7, r7, _) = b7.begin_function(interner.intern("l07"), &[], true, sp())?;
     b7.set_entry(f7);
@@ -242,7 +242,13 @@ fn replay_laws_07_08_09_empty_singleton_and_disjoint_fold() -> TestResult {
     let (_, fl) = b7.emit_const(r7, ConstVal::Int(Int::from(16)), f_int(), sp())?;
     let step = emit_bin_lambda(&mut b7, r7, PrimOp::Add, ZirType::Int)?;
     let (_, z) = b7.emit_const(r7, ConstVal::Int(Int::from(42)), f_int(), sp())?;
-    let (sn7, sv7) = b7.emit_prim(r7, PrimOp::PrefixScan, &[emp, fl, step, z], f_int(), sp())?;
+    let (sn7, sv7) = b7.emit_prim(
+        r7,
+        PrimOp::PrefixScan,
+        &[emp, fl, step, z],
+        f_arr_int(),
+        sp(),
+    )?;
     b7.set_region_results(r7, &[sv7])?;
 
     let mut a7 = ModuleBuilder::new();
@@ -251,8 +257,9 @@ fn replay_laws_07_08_09_empty_singleton_and_disjoint_fold() -> TestResult {
     let _ = a7.emit_prim(ar7, PrimOp::ArrayMake, &[], f_arr_int(), sp())?;
     let _ = a7.emit_const(ar7, ConstVal::Int(Int::from(16)), f_int(), sp())?;
     let _ = emit_bin_lambda(&mut a7, ar7, PrimOp::Add, ZirType::Int)?;
-    let (_, az) = a7.emit_const(ar7, ConstVal::Int(Int::from(42)), f_int(), sp())?;
-    a7.set_region_results(ar7, &[az])?;
+    let _ = a7.emit_const(ar7, ConstVal::Int(Int::from(42)), f_int(), sp())?;
+    let (_, a_emp) = a7.emit_prim(ar7, PrimOp::ArrayMake, &[], f_arr_int(), sp())?;
+    a7.set_region_results(ar7, &[a_emp])?;
     check_single_step(
         &b7.finish(),
         &a7.finish(),
@@ -263,7 +270,7 @@ fn replay_laws_07_08_09_empty_singleton_and_disjoint_fold() -> TestResult {
         &ctx,
     )?;
 
-    // Law 8a + 8b: SingletonFold exact identity simplification + single-trip Theta
+    // Law 8a + 8b: SingletonFold collection-scan exact identity + single-trip Theta
     let mut b8 = ModuleBuilder::new();
     let (f8, r8, ps8) = b8.begin_function(
         interner.intern("l08"),
@@ -280,14 +287,13 @@ fn replay_laws_07_08_09_empty_singleton_and_disjoint_fold() -> TestResult {
         r8,
         PrimOp::PrefixScan,
         &[s_arr, fl8, add8, z0],
-        f_int(),
+        f_arr_int(),
         sp(),
     )?;
-    let (tb, tps) = b8.create_region(RegionKind::ThetaBody, &[ParamSpec::new(f_int())])?;
+    let (tb, tps) = b8.create_region(RegionKind::ThetaBody, &[ParamSpec::new(f_arr_int())])?;
     let (_, ffalse) = b8.emit_const(tb, ConstVal::Bool(false), f_bool(), sp())?;
-    let (_, one) = b8.emit_const(tb, ConstVal::Int(Int::one()), f_int(), sp())?;
-    let (_, inc) = b8.emit_prim(tb, PrimOp::Add, &[tps[0], one], f_int(), sp())?;
-    b8.set_region_results(tb, &[ffalse, inc])?;
+    let (_, len_t) = b8.emit_prim(tb, PrimOp::ArrayLen, &[tps[0]], f_int(), sp())?;
+    b8.set_region_results(tb, &[ffalse, len_t])?;
     let (tn8, tout) = b8.emit_theta(r8, tb, &[sv8], &[f_int()], sp())?;
     b8.set_region_results(r8, &[tout[0]])?;
 
@@ -303,10 +309,10 @@ fn replay_laws_07_08_09_empty_singleton_and_disjoint_fold() -> TestResult {
     let _ = a8.emit_const(ar8, ConstVal::Int(Int::from(16)), f_int(), sp())?;
     let _ = emit_bin_lambda(&mut a8, ar8, PrimOp::Add, ZirType::Int)?;
     let _ = a8.emit_const(ar8, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (_, a_sing) = a8.emit_prim(ar8, PrimOp::ArrayMake, &[aps8[0]], f_arr_int(), sp())?;
     let _ = a8.emit_const(ar8, ConstVal::Bool(false), f_bool(), sp())?;
-    let (_, aone) = a8.emit_const(ar8, ConstVal::Int(Int::one()), f_int(), sp())?;
-    let (_, ainc) = a8.emit_prim(ar8, PrimOp::Add, &[aps8[0], aone], f_int(), sp())?;
-    a8.set_region_results(ar8, &[ainc])?;
+    let (_, alen) = a8.emit_prim(ar8, PrimOp::ArrayLen, &[a_sing], f_int(), sp())?;
+    a8.set_region_results(ar8, &[alen])?;
     check_single_step(
         &b8.finish(),
         &a8.finish(),
@@ -317,7 +323,46 @@ fn replay_laws_07_08_09_empty_singleton_and_disjoint_fold() -> TestResult {
         &ctx,
     )?;
 
-    // Law 9: FoldDisjointUnion (Int Add over ArrayConcat + relaxed f64 Add + disjoint/idempotent SetUnion)
+    let emit_gt = |b: &mut ModuleBuilder,
+                   rid: RegionId,
+                   arr: ValueId,
+                   z_v: ValueId,
+                   op: PrimOp,
+                   ty: ZirType|
+     -> Result<(NodeId, ValueId), zed_zir::ZirError> {
+        let af = EdgeFact::typed(ZirType::Array(Box::new(ty.clone())));
+        let tf = EdgeFact::typed(ty);
+        let (_, lv) = b.emit_prim(rid, PrimOp::ArrayLen, &[arr], f_int(), sp())?;
+        let (_, c0) = b.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (_, cond) = b.emit_prim(rid, PrimOp::Lt, &[c0, lv], f_bool(), sp())?;
+        let (be, pe) = b.create_region(
+            RegionKind::GammaBranch,
+            &[ParamSpec::new(af.clone()), ParamSpec::new(tf.clone())],
+        )?;
+        b.set_region_results(be, &[pe[1]])?;
+        let (bl, pl) = b.create_region(
+            RegionKind::GammaBranch,
+            &[ParamSpec::new(af), ParamSpec::new(tf.clone())],
+        )?;
+        let (_, ll) = b.emit_prim(bl, PrimOp::ArrayLen, &[pl[0]], f_int(), sp())?;
+        let (_, l0) = b.emit_const(bl, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (tb, tp) = b.create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(f_int()), ParamSpec::new(tf.clone())],
+        )?;
+        let (_, el) = b.emit_prim(tb, PrimOp::ArrayGet, &[pl[0], tp[0]], tf.clone(), sp())?;
+        let (_, ac) = b.emit_prim(tb, op, &[tp[1], el], tf.clone(), sp())?;
+        let (_, o1) = b.emit_const(tb, ConstVal::Int(Int::one()), f_int(), sp())?;
+        let (_, i1) = b.emit_prim(tb, PrimOp::Add, &[tp[0], o1], f_int(), sp())?;
+        let (_, tc) = b.emit_prim(tb, PrimOp::Lt, &[i1, ll], f_bool(), sp())?;
+        b.set_region_results(tb, &[tc, i1, ac])?;
+        let (_, to) = b.emit_theta(bl, tb, &[l0, pl[1]], &[f_int(), tf.clone()], sp())?;
+        b.set_region_results(bl, &[to[1]])?;
+        let (gn, go) = b.emit_gamma(rid, cond, &[arr, z_v], &[be, bl], &[tf], sp())?;
+        Ok((gn, go[0]))
+    };
+
+    // Law 9: FoldDisjointUnion (canonical Gamma+Theta Int Add over ArrayConcat + relaxed f64 Add)
     let mut b9 = ModuleBuilder::new();
     let (f9, r9, ps9) = b9.begin_function(
         interner.intern("l09"),
@@ -333,17 +378,9 @@ fn replay_laws_07_08_09_empty_singleton_and_disjoint_fold() -> TestResult {
         f_arr_int(),
         sp(),
     )?;
-    let (_, fl9) = b9.emit_const(r9, ConstVal::Int(Int::from(16)), f_int(), sp())?;
-    let add9 = emit_bin_lambda(&mut b9, r9, PrimOp::Add, ZirType::Int)?;
     let (_, z9) = b9.emit_const(r9, ConstVal::Int(Int::zero()), f_int(), sp())?;
-    let (sn9, sv9) = b9.emit_prim(
-        r9,
-        PrimOp::PrefixScan,
-        &[cat9, fl9, add9, z9],
-        f_int(),
-        sp(),
-    )?;
-    b9.set_region_results(r9, &[sv9])?;
+    let (gn9, gv9) = emit_gt(&mut b9, r9, cat9, z9, PrimOp::Add, ZirType::Int)?;
+    b9.set_region_results(r9, &[gv9])?;
 
     let mut a9 = ModuleBuilder::new();
     let (af9, ar9, aps9) = a9.begin_function(
@@ -353,30 +390,26 @@ fn replay_laws_07_08_09_empty_singleton_and_disjoint_fold() -> TestResult {
         sp(),
     )?;
     a9.set_entry(af9);
-    let (_, afl9) = a9.emit_const(ar9, ConstVal::Int(Int::from(16)), f_int(), sp())?;
-    let aadd9 = emit_bin_lambda(&mut a9, ar9, PrimOp::Add, ZirType::Int)?;
+    let (_, acat9) = a9.emit_prim(
+        ar9,
+        PrimOp::ArrayConcat,
+        &[aps9[0], aps9[1]],
+        f_arr_int(),
+        sp(),
+    )?;
     let (_, az9) = a9.emit_const(ar9, ConstVal::Int(Int::zero()), f_int(), sp())?;
-    let (_, fa) = a9.emit_prim(
-        ar9,
-        PrimOp::PrefixScan,
-        &[aps9[0], afl9, aadd9, az9],
-        f_int(),
-        sp(),
-    )?;
-    let (_, fb) = a9.emit_prim(
-        ar9,
-        PrimOp::PrefixScan,
-        &[aps9[1], afl9, aadd9, az9],
-        f_int(),
-        sp(),
-    )?;
+    let (_, alv9) = a9.emit_prim(ar9, PrimOp::ArrayLen, &[acat9], f_int(), sp())?;
+    let (_, ac09) = a9.emit_const(ar9, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let _ = a9.emit_prim(ar9, PrimOp::Lt, &[ac09, alv9], f_bool(), sp())?;
+    let (_, fa) = emit_gt(&mut a9, ar9, aps9[0], az9, PrimOp::Add, ZirType::Int)?;
+    let (_, fb) = emit_gt(&mut a9, ar9, aps9[1], az9, PrimOp::Add, ZirType::Int)?;
     let (_, comb) = a9.emit_prim(ar9, PrimOp::Add, &[fa, fb], f_int(), sp())?;
     a9.set_region_results(ar9, &[comb])?;
     check_single_step(
         &b9.finish(),
         &a9.finish(),
         AlgebraLawId::FoldDisjointUnion,
-        vec![un9.0, sn9.0],
+        vec![un9.0, gn9.0],
         None,
         &interner,
         &ctx,
@@ -398,17 +431,9 @@ fn replay_laws_07_08_09_empty_singleton_and_disjoint_fold() -> TestResult {
         f_arr_f64(),
         sp(),
     )?;
-    let (_, flf) = bf.emit_const(rf, ConstVal::Int(Int::from(16)), f_int(), sp())?;
-    let addf = emit_bin_lambda(&mut bf, rf, PrimOp::Add, ZirType::F64)?;
     let (_, zf) = bf.emit_const(rf, ConstVal::F64(CanonF64::new(-0.0)), f_f64(), sp())?;
-    let (snf, svf) = bf.emit_prim(
-        rf,
-        PrimOp::PrefixScan,
-        &[catf, flf, addf, zf],
-        f_f64(),
-        sp(),
-    )?;
-    bf.set_region_results(rf, &[svf])?;
+    let (gnf, gvf) = emit_gt(&mut bf, rf, catf, zf, PrimOp::Add, ZirType::F64)?;
+    bf.set_region_results(rf, &[gvf])?;
 
     let mut af_b = ModuleBuilder::new();
     let (aff, arf, apsf) = af_b.begin_function(
@@ -418,147 +443,30 @@ fn replay_laws_07_08_09_empty_singleton_and_disjoint_fold() -> TestResult {
         sp(),
     )?;
     af_b.set_entry(aff);
-    let (_, aflf) = af_b.emit_const(arf, ConstVal::Int(Int::from(16)), f_int(), sp())?;
-    let aaddf = emit_bin_lambda(&mut af_b, arf, PrimOp::Add, ZirType::F64)?;
+    let (_, acatf) = af_b.emit_prim(
+        arf,
+        PrimOp::ArrayConcat,
+        &[apsf[0], apsf[1]],
+        f_arr_f64(),
+        sp(),
+    )?;
     let (_, azf) = af_b.emit_const(arf, ConstVal::F64(CanonF64::new(-0.0)), f_f64(), sp())?;
-    let (_, ffa) = af_b.emit_prim(
-        arf,
-        PrimOp::PrefixScan,
-        &[apsf[0], aflf, aaddf, azf],
-        f_f64(),
-        sp(),
-    )?;
-    let (_, ffb) = af_b.emit_prim(
-        arf,
-        PrimOp::PrefixScan,
-        &[apsf[1], aflf, aaddf, azf],
-        f_f64(),
-        sp(),
-    )?;
+    let (_, alvf) = af_b.emit_prim(arf, PrimOp::ArrayLen, &[acatf], f_int(), sp())?;
+    let (_, ac0f) = af_b.emit_const(arf, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let _ = af_b.emit_prim(arf, PrimOp::Lt, &[ac0f, alvf], f_bool(), sp())?;
+    let (_, ffa) = emit_gt(&mut af_b, arf, apsf[0], azf, PrimOp::Add, ZirType::F64)?;
+    let (_, ffb) = emit_gt(&mut af_b, arf, apsf[1], azf, PrimOp::Add, ZirType::F64)?;
     let (_, combf) = af_b.emit_prim(arf, PrimOp::Add, &[ffa, ffb], f_f64(), sp())?;
     af_b.set_region_results(arf, &[combf])?;
+    let _ = (f_set_int(), f_set_bool());
     check_single_step(
         &bf.finish(),
         &af_b.finish(),
         AlgebraLawId::FoldDisjointUnion,
-        vec![unf.0, snf.0],
+        vec![unf.0, gnf.0],
         None,
         &interner,
         &LawReplayContext::strict().with_determinism_relaxed(true),
-    )?;
-
-    // Disjoint SetMake SetUnion + idempotent Bool And SetUnion
-    let mut bs = ModuleBuilder::new();
-    let (fs, rs, ps_s) = bs.begin_function(
-        interner.intern("l09_s"),
-        &[ParamSpec::new(f_set_bool()), ParamSpec::new(f_set_bool())],
-        true,
-        sp(),
-    )?;
-    bs.set_entry(fs);
-    let (_, c1) = bs.emit_const(rs, ConstVal::Int(Int::from(1)), f_int(), sp())?;
-    let (_, c2) = bs.emit_const(rs, ConstVal::Int(Int::from(2)), f_int(), sp())?;
-    let (_, s1) = bs.emit_prim(rs, PrimOp::SetMake, &[c1], f_set_int(), sp())?;
-    let (_, s2) = bs.emit_prim(rs, PrimOp::SetMake, &[c2], f_set_int(), sp())?;
-    let (su_i, su_v) = bs.emit_prim(rs, PrimOp::SetUnion, &[s1, s2], f_set_int(), sp())?;
-    let (_, fls) = bs.emit_const(rs, ConstVal::Int(Int::from(16)), f_int(), sp())?;
-    let adds = emit_bin_lambda(&mut bs, rs, PrimOp::Add, ZirType::Int)?;
-    let (_, zs) = bs.emit_const(rs, ConstVal::Int(Int::zero()), f_int(), sp())?;
-    let (sn_i, sv_i) = bs.emit_prim(
-        rs,
-        PrimOp::PrefixScan,
-        &[su_v, fls, adds, zs],
-        f_int(),
-        sp(),
-    )?;
-    let (su_b, su_bv) = bs.emit_prim(
-        rs,
-        PrimOp::SetUnion,
-        &[ps_s[0], ps_s[1]],
-        f_set_bool(),
-        sp(),
-    )?;
-    let ands = emit_bin_lambda(&mut bs, rs, PrimOp::And, ZirType::Bool)?;
-    let (_, bt) = bs.emit_const(rs, ConstVal::Bool(true), f_bool(), sp())?;
-    let (sn_b, sv_b) = bs.emit_prim(
-        rs,
-        PrimOp::PrefixScan,
-        &[su_bv, fls, ands, bt],
-        f_bool(),
-        sp(),
-    )?;
-    let (_, tup_s) = bs.emit_prim(
-        rs,
-        PrimOp::TupleMake,
-        &[sv_i, sv_b],
-        EdgeFact::default(),
-        sp(),
-    )?;
-    bs.set_region_results(rs, &[tup_s])?;
-
-    let mut as_b = ModuleBuilder::new();
-    let (afs, ars, aps_s) = as_b.begin_function(
-        interner.intern("l09_s"),
-        &[ParamSpec::new(f_set_bool()), ParamSpec::new(f_set_bool())],
-        true,
-        sp(),
-    )?;
-    as_b.set_entry(afs);
-    let (_, ac1) = as_b.emit_const(ars, ConstVal::Int(Int::from(1)), f_int(), sp())?;
-    let (_, ac2) = as_b.emit_const(ars, ConstVal::Int(Int::from(2)), f_int(), sp())?;
-    let (_, as1) = as_b.emit_prim(ars, PrimOp::SetMake, &[ac1], f_set_int(), sp())?;
-    let (_, as2) = as_b.emit_prim(ars, PrimOp::SetMake, &[ac2], f_set_int(), sp())?;
-    let (_, afls) = as_b.emit_const(ars, ConstVal::Int(Int::from(16)), f_int(), sp())?;
-    let aadds = emit_bin_lambda(&mut as_b, ars, PrimOp::Add, ZirType::Int)?;
-    let (_, azs) = as_b.emit_const(ars, ConstVal::Int(Int::zero()), f_int(), sp())?;
-    let (_, fsa) = as_b.emit_prim(
-        ars,
-        PrimOp::PrefixScan,
-        &[as1, afls, aadds, azs],
-        f_int(),
-        sp(),
-    )?;
-    let (_, fsb) = as_b.emit_prim(
-        ars,
-        PrimOp::PrefixScan,
-        &[as2, afls, aadds, azs],
-        f_int(),
-        sp(),
-    )?;
-    let (_, c_i) = as_b.emit_prim(ars, PrimOp::Add, &[fsa, fsb], f_int(), sp())?;
-    let aands = emit_bin_lambda(&mut as_b, ars, PrimOp::And, ZirType::Bool)?;
-    let (_, abt) = as_b.emit_const(ars, ConstVal::Bool(true), f_bool(), sp())?;
-    let (_, fba) = as_b.emit_prim(
-        ars,
-        PrimOp::PrefixScan,
-        &[aps_s[0], afls, aands, abt],
-        f_bool(),
-        sp(),
-    )?;
-    let (_, fbb) = as_b.emit_prim(
-        ars,
-        PrimOp::PrefixScan,
-        &[aps_s[1], afls, aands, abt],
-        f_bool(),
-        sp(),
-    )?;
-    let (_, c_b) = as_b.emit_prim(ars, PrimOp::And, &[fba, fbb], f_bool(), sp())?;
-    let (_, atup_s) = as_b.emit_prim(
-        ars,
-        PrimOp::TupleMake,
-        &[c_i, c_b],
-        EdgeFact::default(),
-        sp(),
-    )?;
-    as_b.set_region_results(ars, &[atup_s])?;
-    check_single_step(
-        &bs.finish(),
-        &as_b.finish(),
-        AlgebraLawId::FoldDisjointUnion,
-        vec![su_i.0, sn_i.0, su_b.0, sn_b.0],
-        None,
-        &interner,
-        &ctx,
     )
 }
 

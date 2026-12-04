@@ -223,7 +223,10 @@ fn straight_line_consume_drop_on_abort_boundary_and_unauthorized_consumers() -> 
             &[
                 ParamSpec::new(kit.txn_fact()),
                 ParamSpec::new(kit.txn_fact()),
-                ParamSpec::new(EdgeFact::unknown()),
+                ParamSpec::new(EdgeFact::typed(ZirType::Function {
+                    params: vec![ZirType::State(kit.txn_tag)],
+                    results: vec![ZirType::Int],
+                })),
             ],
             true,
             sp,

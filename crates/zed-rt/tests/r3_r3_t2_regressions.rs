@@ -17,6 +17,8 @@ use zed_rt::{
 type TestRes = Result<(), Box<dyn std::error::Error>>;
 
 const IMMORTAL_SENTINEL: u64 = u64::MAX;
+/// Repetitions of the contended CAS section (detection probability `1 - 0.87^200`).
+const CAS_REPS: usize = 200;
 
 fn make_sched(workers: usize) -> Result<HeartbeatScheduler, HeartbeatError> {
     HeartbeatScheduler::new(HeartbeatConfig::deterministic(workers, 1))
@@ -350,41 +352,45 @@ fn r3r3_inc_rc_atomic_cas_boundary_never_reaches_immortal() -> TestRes {
         assert_eq!(raw_race, at_max);
         assert_ne!(raw_race, IMMORTAL_SENTINEL);
 
-        // 3. Contended multi-step CAS retries: 4 threads x 32 attempts with only 64 slots left.
-        let cap_minus_64 = RC_ATOMIC_BIT | (RC_COUNT_MASK - 65);
-        AtomicU64::from_ptr(rc_slot).store(cap_minus_64, AtomOrd::Release);
-        let ok_64 = AtomicUsize::new(0);
-        let err_64 = AtomicUsize::new(0);
-        let barrier2 = Barrier::new(4);
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                let b = &barrier2;
-                let ok_c = &ok_64;
-                let err_c = &err_64;
-                scope.spawn(move || {
-                    b.wait();
-                    for _ in 0..32 {
-                        match view.inc_rc_atomic(tup) {
-                            Ok(()) => {
-                                ok_c.fetch_add(1, AtomOrd::Relaxed);
-                            }
-                            Err(RtError::RefCount { .. }) => {
-                                err_c.fetch_add(1, AtomOrd::Relaxed);
-                            }
-                            Err(other) => {
-                                assert!(
-                                    matches!(other, RtError::RefCount { .. }),
-                                    "unexpected atomic retain error: {other:?}"
-                                );
+        // 3. Contended multi-step CAS retries: 4 threads x 32 attempts with only 64 slots left,
+        // repeated `CAS_REPS` times: one unguarded check-then-add race overshoots in only
+        // ~13% of single runs, so one repetition alone does not detect a reverted CAS loop.
+        for _ in 0..CAS_REPS {
+            let cap_minus_64 = RC_ATOMIC_BIT | (RC_COUNT_MASK - 65);
+            AtomicU64::from_ptr(rc_slot).store(cap_minus_64, AtomOrd::Release);
+            let ok_64 = AtomicUsize::new(0);
+            let err_64 = AtomicUsize::new(0);
+            let barrier2 = Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    let b = &barrier2;
+                    let ok_c = &ok_64;
+                    let err_c = &err_64;
+                    scope.spawn(move || {
+                        b.wait();
+                        for _ in 0..32 {
+                            match view.inc_rc_atomic(tup) {
+                                Ok(()) => {
+                                    ok_c.fetch_add(1, AtomOrd::Relaxed);
+                                }
+                                Err(RtError::RefCount { .. }) => {
+                                    err_c.fetch_add(1, AtomOrd::Relaxed);
+                                }
+                                Err(other) => {
+                                    assert!(
+                                        matches!(other, RtError::RefCount { .. }),
+                                        "unexpected atomic retain error: {other:?}"
+                                    );
+                                }
                             }
                         }
-                    }
-                });
-            }
-        });
-        assert_eq!(ok_64.load(AtomOrd::Acquire), 64);
-        assert_eq!(err_64.load(AtomOrd::Acquire), 64);
-        assert_eq!(AtomicU64::from_ptr(rc_slot).load(AtomOrd::Acquire), at_max);
+                    });
+                }
+            });
+            assert_eq!(ok_64.load(AtomOrd::Acquire), 64);
+            assert_eq!(err_64.load(AtomOrd::Acquire), 64);
+            assert_eq!(AtomicU64::from_ptr(rc_slot).load(AtomOrd::Acquire), at_max);
+        }
 
         // Restore live refcount to 1 and drop cleanly with zero leaks.
         AtomicU64::from_ptr(rc_slot).store(RC_ATOMIC_BIT | 1, AtomOrd::Release);

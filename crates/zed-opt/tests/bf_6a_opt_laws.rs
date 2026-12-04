@@ -237,13 +237,14 @@ fn r3_12_law7_empty_fold_atom_step_fn_and_atom_init_refused() -> TestRes {
     let cfg = LawConfig::release();
     let ctx = LawReplayContext::strict();
 
-    // (a) Atom step_fn (collection output: PrefixScan([], flags=8, #myErr) -> []) refused.
+    // (a) Atom step_fn / atom init / scalar output all refused; pure collection scan fires.
     for (flags, coll_out, atom_step, atom_init, expect_fire) in [
         (8i64, true, true, false, false),
         (16i64, false, true, false, false),
         (24i64, true, false, true, false),
         (16i64, false, false, true, false),
-        (16i64, false, false, false, true),
+        (16i64, false, false, false, false),
+        (16i64, true, false, false, true),
     ] {
         let mut b = ModuleBuilder::new();
         let (fid, rid, _) = b.begin_function(f, &[], true, sp())?;

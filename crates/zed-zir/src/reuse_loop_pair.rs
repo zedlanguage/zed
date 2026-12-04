@@ -12,7 +12,7 @@ use crate::rc_plan::OwnershipMode;
 use crate::rc_reuse::{RcOp, ReuseLayout, alloc_layout};
 
 pub(crate) use super::pair_wire::compute_region_scopes;
-use super::pair_wire::{mark_not_unique, wire_uniqueness_edges};
+use super::pair_wire::{mark_atom_passthrough_reads, mark_not_unique, wire_uniqueness_edges};
 use super::{ClosureAllocMode, FrameCallableSite, ReuseDispatchKind, ReuseScope, ReuseSitePlan};
 
 /// Scrubs any [`RcOp::TryReuse`] whose `from` source is a stack-allocated
@@ -57,7 +57,7 @@ pub(crate) fn classify_reuse_sites(
     layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
     closure_sites: &[FrameCallableSite],
 ) -> Vec<ReuseSitePlan> {
-    let static_unique = prove_static_uniqueness(module, rc_plan, closure_sites);
+    let static_unique = prove_static_uniqueness(module, rc_plan, layouts, closure_sites);
     let region_scopes = compute_region_scopes(module);
     let dismantled = collect_dismantled_values(rc_plan);
     let region_restituted = compute_region_restituted_mask(module, rc_plan);
@@ -114,6 +114,7 @@ pub(crate) fn classify_reuse_sites(
 pub(crate) fn prove_static_uniqueness(
     module: &ZirModule,
     rc_plan: &ModuleRcPlan,
+    layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
     closure_sites: &[FrameCallableSite],
 ) -> Vec<bool> {
     let v_len = module.values.len();
@@ -123,6 +124,7 @@ pub(crate) fn prove_static_uniqueness(
 
     seed_non_unique_base(module, rc_plan, closure_sites, &mut not_unique, &mut queue);
     wire_uniqueness_edges(module, rc_plan, &mut not_unique, &mut fwd_edges, &mut queue);
+    mark_atom_passthrough_reads(module, layouts, &mut not_unique, &mut queue);
 
     while let Some(v) = queue.pop() {
         for &dst in &fwd_edges[v.index()] {

@@ -465,7 +465,6 @@ fn cov_guards_purity_and_monoid_edges() -> TestResult {
         f_arr(ZirType::Array(Box::new(ZirType::Int))),
         sp(),
     )?;
-    let f64_mul = emit_bin_lam(&mut bm, rm, PrimOp::Mul, ZirType::F64)?;
     let (u_f64, uf_v) = bm.emit_prim(
         rm,
         PrimOp::ArrayConcat,
@@ -473,13 +472,34 @@ fn cov_guards_purity_and_monoid_edges() -> TestResult {
         f_arr(ZirType::F64),
         sp(),
     )?;
-    let (s_f64, vf_v) = bm.emit_prim(
-        rm,
-        PrimOp::PrefixScan,
-        &[uf_v, fl16, f64_mul, f64_1],
-        f_f64(),
-        sp(),
+    let (_, lv_f) = bm.emit_prim(rm, PrimOp::ArrayLen, &[uf_v], f_int(), sp())?;
+    let (_, cond_f) = bm.emit_prim(rm, PrimOp::Lt, &[c0, lv_f], f_bool(), sp())?;
+    let (be_f, pe_f) = bm.create_region(
+        RegionKind::GammaBranch,
+        &[ParamSpec::new(f_arr(ZirType::F64)), ParamSpec::new(f_f64())],
     )?;
+    bm.set_region_results(be_f, &[pe_f[1]])?;
+    let (bl_f, pl_f) = bm.create_region(
+        RegionKind::GammaBranch,
+        &[ParamSpec::new(f_arr(ZirType::F64)), ParamSpec::new(f_f64())],
+    )?;
+    let (_, ll_f) = bm.emit_prim(bl_f, PrimOp::ArrayLen, &[pl_f[0]], f_int(), sp())?;
+    let (_, l0_f) = bm.emit_const(bl_f, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (tb_f, tp_f) = bm.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec::new(f_int()), ParamSpec::new(f_f64())],
+    )?;
+    let (_, el_f) = bm.emit_prim(tb_f, PrimOp::ArrayGet, &[pl_f[0], tp_f[0]], f_f64(), sp())?;
+    let (_, ac_f) = bm.emit_prim(tb_f, PrimOp::Mul, &[tp_f[1], el_f], f_f64(), sp())?;
+    let (_, o1_f) = bm.emit_const(tb_f, ConstVal::Int(Int::one()), f_int(), sp())?;
+    let (_, i1_f) = bm.emit_prim(tb_f, PrimOp::Add, &[tp_f[0], o1_f], f_int(), sp())?;
+    let (_, tc_f) = bm.emit_prim(tb_f, PrimOp::Lt, &[i1_f, ll_f], f_bool(), sp())?;
+    bm.set_region_results(tb_f, &[tc_f, i1_f, ac_f])?;
+    let (_, to_f) = bm.emit_theta(bl_f, tb_f, &[l0_f, pl_f[1]], &[f_int(), f_f64()], sp())?;
+    bm.set_region_results(bl_f, &[to_f[1]])?;
+    let (s_f64, vf_out) =
+        bm.emit_gamma(rm, cond_f, &[uf_v, f64_1], &[be_f, bl_f], &[f_f64()], sp())?;
+    let vf_v = vf_out[0];
     let sub_l = emit_bin_lam(&mut bm, rm, PrimOp::Sub, ZirType::Int)?;
     let add_l = emit_bin_lam(&mut bm, rm, PrimOp::Add, ZirType::Int)?;
     let id1 = emit_id_lam(&mut bm, rm)?;
@@ -537,34 +557,40 @@ fn cov_guards_purity_and_monoid_edges() -> TestResult {
         EdgeFact::default(),
         sp(),
     )?;
+    let (_, s1_int) = bm.emit_prim(rm, PrimOp::ArrayMake, &[psm[2]], f_arr(ZirType::Int), sp())?;
     let (r_sub, v1) = bm.emit_prim(
         rm,
         PrimOp::PrefixScan,
-        &[ui_v, fl16, sub_l, c0],
-        f_int(),
+        &[s1_int, fl16, sub_l, c0],
+        f_arr(ZirType::Int),
         sp(),
     )?;
-    let (r_nlam, v2) =
-        bm.emit_prim(rm, PrimOp::PrefixScan, &[ui_v, fl16, c0, c0], f_int(), sp())?;
+    let (r_nlam, v2) = bm.emit_prim(
+        rm,
+        PrimOp::PrefixScan,
+        &[s1_int, fl16, c0, c0],
+        f_arr(ZirType::Int),
+        sp(),
+    )?;
     let (r_plam, v2p) = bm.emit_prim(
         rm,
         PrimOp::PrefixScan,
-        &[ui_v, fl16, psm[2], c0],
-        f_int(),
+        &[s1_int, fl16, psm[2], c0],
+        f_arr(ZirType::Int),
         sp(),
     )?;
     let (r_cc_i, v2c) = bm.emit_prim(
         rm,
         PrimOp::PrefixScan,
-        &[ui_v, fl16, arr_concat_l, c0],
-        f_int(),
+        &[s1_int, fl16, arr_concat_l, c0],
+        f_arr(ZirType::Int),
         sp(),
     )?;
     let (r_1arg, v3) = bm.emit_prim(
         rm,
         PrimOp::PrefixScan,
-        &[ui_v, fl16, id1, c0],
-        f_int(),
+        &[s1_int, fl16, id1, c0],
+        f_arr(ZirType::Int),
         sp(),
     )?;
     // 2-arg lambda whose result is a param (no prim producer) -> binary_lambda_prim L256
@@ -588,8 +614,8 @@ fn cov_guards_purity_and_monoid_edges() -> TestResult {
     let (r_p2, v_p2) = bm.emit_prim(
         rm,
         PrimOp::PrefixScan,
-        &[ui_v, fl16, p2_l, c0],
-        f_int(),
+        &[s1_int, fl16, p2_l, c0],
+        f_arr(ZirType::Int),
         sp(),
     )?;
     // Law 8 SingletonFold refusals on param & const & 2-elem array (monoid.rs L116/119)
@@ -597,14 +623,14 @@ fn cov_guards_purity_and_monoid_edges() -> TestResult {
         rm,
         PrimOp::PrefixScan,
         &[psm[0], fl16, add_l, c0],
-        f_int(),
+        f_arr(ZirType::Int),
         sp(),
     )?;
     let (s8_c, v_s8c) = bm.emit_prim(
         rm,
         PrimOp::PrefixScan,
         &[c0, fl16, add_l, c0],
-        f_int(),
+        f_arr(ZirType::Int),
         sp(),
     )?;
     // Law 7 EmptyFold refusals on const, Bool-bound RangeMake, param-hi RangeMake, 1-elem ArrayMake
@@ -626,35 +652,35 @@ fn cov_guards_purity_and_monoid_edges() -> TestResult {
         rm,
         PrimOp::PrefixScan,
         &[c0, fl16, add_l, c0],
-        f_int(),
+        f_arr(ZirType::Int),
         sp(),
     )?;
     let (s7_rb, v_s7rb) = bm.emit_prim(
         rm,
         PrimOp::PrefixScan,
         &[rng_b, fl16, add_l, c0],
-        f_int(),
+        f_arr(ZirType::Int),
         sp(),
     )?;
     let (s7_rp, v_s7rp) = bm.emit_prim(
         rm,
         PrimOp::PrefixScan,
         &[rng_p2, fl16, add_l, c0],
-        f_int(),
+        f_arr(ZirType::Int),
         sp(),
     )?;
     let (s7_a1, v_s7a1) = bm.emit_prim(
         rm,
         PrimOp::PrefixScan,
         &[sing_arr, fl16, add_l, c0],
-        f_int(),
+        f_arr(ZirType::Int),
         sp(),
     )?;
     let (r_rev, v4) = bm.emit_prim(
         rm,
         PrimOp::PrefixScan,
-        &[ui_v, fl16, rev_l, c0],
-        f_int(),
+        &[s1_int, fl16, rev_l, c0],
+        f_arr(ZirType::Int),
         sp(),
     )?;
     let (r_pinit, v5) = bm.emit_prim(
@@ -735,6 +761,25 @@ fn cov_guards_purity_and_monoid_edges() -> TestResult {
     )?;
     for n in [s8_p.0, s8_c.0] {
         assert_refused(&mm, AlgebraLawId::SingletonFold, vec![n], &interner, &ctx)?;
+    }
+    for n in [
+        r_sub.0, r_nlam.0, r_plam.0, r_cc_i.0, r_1arg.0, r_p2.0, r_rev.0,
+    ] {
+        let _ = replay_law_step(
+            &mm,
+            &mm,
+            &RewriteStep {
+                before: alpha_hash_module(&mm, &interner)?,
+                after: alpha_hash_module(&mm, &interner)?,
+                matched: vec![n],
+                justification: StepJustification::Law {
+                    law: AlgebraLawId::SingletonFold,
+                    side: None,
+                },
+            },
+            &interner,
+            &ctx,
+        );
     }
     for n in [s7_c.0, s7_rb.0, s7_rp.0, s7_a1.0] {
         assert_refused(&mm, AlgebraLawId::EmptyFold, vec![n], &interner, &ctx)?;

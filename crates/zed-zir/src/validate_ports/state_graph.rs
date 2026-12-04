@@ -119,19 +119,23 @@ pub(super) struct CallableInfo {
     pub(super) owner_lambda: Option<NodeId>,
 }
 
-/// Module-wide `O(V + E)` callable index and Tarjan SCC call-graph order.
+/// Module-wide `O(V + E)` callable index, Tarjan SCC call-graph order,
+/// escaping-lambda flags, and DFS-interval outer-lambda references.
 pub(super) struct CallableIndex {
     pub(super) callables: Vec<CallableInfo>,
     pub(super) lambda_callable: Vec<u32>,
     pub(super) region_lambda_cap_off: Vec<Option<usize>>,
     pub(super) callable_regions: Vec<Vec<RegionId>>,
+    pub(super) lambda_escapes: Vec<bool>,
+    pub(super) callable_outer_lam_refs: Vec<Vec<(RegionId, NodeId, ValueId)>>,
     pub(super) sccs: SccResult,
 }
 
 impl CallableIndex {
-    /// Builds the callable index, per-callable post-order region lists, and
+    /// Builds the callable index, per-callable post-order region lists,
+    /// DFS-interval outer-lambda references, escaping-lambda flags, and
     /// reverse-topological Tarjan SCCs in strictly `O(V + E)` time.
-    pub(super) fn build(m: &ZirModule, roots: &[RegionId]) -> Self {
+    pub(super) fn build(m: &ZirModule) -> Self {
         let mut callables = Vec::with_capacity(m.funcs.len());
         for f in m.funcs.as_slice() {
             let reg = &m.regions.as_slice()[f.body.index()];
@@ -166,13 +170,16 @@ impl CallableIndex {
         for info in &callables {
             callable_regions.push(collect_callable_regions(m, info.body));
         }
-        let _ = roots;
+        let (lambda_escapes, callable_outer_lam_refs) =
+            collect_escape_and_outer_lam_refs(m, callables.len(), &lambda_callable);
         let sccs = build_callable_sccs(m, &callables, &callable_regions, &lambda_callable);
         Self {
             callables,
             lambda_callable,
             region_lambda_cap_off,
             callable_regions,
+            lambda_escapes,
+            callable_outer_lam_refs,
             sccs,
         }
     }
@@ -208,6 +215,128 @@ impl CallableIndex {
                 let cid = *self.lambda_callable.get(lam_nid.index())?;
                 (cid != u32::MAX).then_some(cid as usize)
             }
+        }
+    }
+}
+
+type RegionIntervals = (
+    Vec<u32>,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<Option<(NodeId, RegionId)>>,
+);
+type IntervalStep = (RegionId, u32, Option<(NodeId, RegionId)>, bool);
+type OuterLamRefs = Vec<Vec<(RegionId, NodeId, ValueId)>>;
+
+fn compute_region_intervals(m: &ZirModule, lambda_callable: &[u32]) -> RegionIntervals {
+    let r_len = m.regions.len();
+    let (mut tin, mut tout, mut reg_callable) =
+        (vec![0u32; r_len], vec![0u32; r_len], vec![u32::MAX; r_len]);
+    let mut encl_lam: Vec<Option<(NodeId, RegionId)>> = vec![None; r_len];
+    let mut timer = 0u32;
+    let mut stack: Vec<IntervalStep> = Vec::new();
+    for (fid, f) in m.funcs.iter_enumerated() {
+        stack.push((f.body, fid.0, None, false));
+    }
+    while let Some((rid, cid, lam, expanded)) = stack.pop() {
+        if expanded {
+            tout[rid.index()] = timer;
+            continue;
+        }
+        timer += 1;
+        tin[rid.index()] = timer;
+        reg_callable[rid.index()] = cid;
+        encl_lam[rid.index()] = lam;
+        stack.push((rid, cid, lam, true));
+        let start = stack.len();
+        for &nid in &m.regions.as_slice()[rid.index()].nodes {
+            let kind = m.nodes.as_slice()[nid.index()].kind;
+            if let NodeKind::Lambda { body, .. } = kind {
+                stack.push((body, lambda_callable[nid.index()], Some((nid, body)), false));
+            } else {
+                let _ = for_each_child_region(m, kind, |child, _| {
+                    stack.push((child, cid, lam, false));
+                    Ok(())
+                });
+            }
+        }
+        stack[start..].reverse();
+    }
+    (tin, tout, reg_callable, encl_lam)
+}
+
+fn collect_escape_and_outer_lam_refs(
+    m: &ZirModule,
+    callable_count: usize,
+    lambda_callable: &[u32],
+) -> (Vec<bool>, OuterLamRefs) {
+    let (tin, tout, reg_callable, encl_lam) = compute_region_intervals(m, lambda_callable);
+    let mut lambda_escapes = vec![false; m.nodes.len()];
+    let mut outer_refs = vec![Vec::new(); callable_count];
+    for (rid, reg) in m.regions.iter_enumerated() {
+        let lam_opt = encl_lam[rid.index()];
+        for &nid in &reg.nodes {
+            let is_indirect_apply = matches!(
+                m.nodes.as_slice()[nid.index()].kind,
+                NodeKind::Apply {
+                    target: ApplyTarget::Indirect
+                }
+            );
+            for (slot, &raw_v) in m.node_inputs(nid).unwrap_or(&[]).iter().enumerate() {
+                if !(slot == 0 && is_indirect_apply)
+                    && let Some((lnid, ..)) = resolve_known_lambda(m, raw_v)
+                {
+                    lambda_escapes[lnid.index()] = true;
+                }
+                record_outer_lam_ref(
+                    m,
+                    raw_v,
+                    lam_opt,
+                    &tin,
+                    &tout,
+                    &reg_callable,
+                    &mut outer_refs,
+                );
+            }
+        }
+        for &raw_v in &reg.results {
+            if let Some((lnid, ..)) = resolve_known_lambda(m, raw_v) {
+                lambda_escapes[lnid.index()] = true;
+            }
+            record_outer_lam_ref(
+                m,
+                raw_v,
+                lam_opt,
+                &tin,
+                &tout,
+                &reg_callable,
+                &mut outer_refs,
+            );
+        }
+    }
+    (lambda_escapes, outer_refs)
+}
+
+fn record_outer_lam_ref(
+    m: &ZirModule,
+    raw_v: ValueId,
+    lam_opt: Option<(NodeId, RegionId)>,
+    tin: &[u32],
+    tout: &[u32],
+    reg_callable: &[u32],
+    outer_refs: &mut [Vec<(RegionId, NodeId, ValueId)>],
+) {
+    let Some((lam_nid, lam_body)) = lam_opt else {
+        return;
+    };
+    let v = canon_val(m, raw_v);
+    let def_r = m.values.as_slice()[v.index()].region;
+    let (bi, di) = (lam_body.index(), def_r.index());
+    if tin[di] < tin[bi] || tout[di] > tout[bi] {
+        let def_cid = reg_callable[di];
+        if def_cid != u32::MAX {
+            let lam_reg = m.nodes.as_slice()[lam_nid.index()].region;
+            outer_refs[def_cid as usize].push((lam_reg, lam_nid, v));
         }
     }
 }

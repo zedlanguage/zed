@@ -1,13 +1,16 @@
 //! Uniqueness edge wiring and enclosing `ReuseScope` classification helpers
 //! for [`super::pair`].
 
-use zed_ds::{DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
+use zed_ds::{DenseMap, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
 
-use crate::ir::{ApplyTarget, FuncId, NodeKind, PortOp, RegionId, RegionKind, ValueId, ZirModule};
+use crate::ir::{
+    ApplyTarget, FuncId, NodeKind, PortOp, PrimOp, RegionId, RegionKind, ValueId, ZirModule,
+};
 use crate::prim_meta::{prim_consumes_slot, prim_is_non_retaining_read, prim_produces_unique};
 use crate::rc_liveness::collect_child_regions;
 use crate::rc_model::ModuleRcPlan;
 use crate::rc_plan::OwnershipMode;
+use crate::rc_reuse::ReuseLayout;
 
 use super::ReuseScope;
 
@@ -156,6 +159,35 @@ fn wire_node_uniqueness(
             fwd_edges,
             queue,
         ),
+    }
+}
+
+/// Marks every `AtomPayload`-layout input of a [`prim_is_non_retaining_read`] op
+/// as not unique, except for the atom-inspection ops: the runtime shims of the
+/// other allowlisted ops return a user failure atom input itself, retained.
+pub(crate) fn mark_atom_passthrough_reads(
+    module: &ZirModule,
+    layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
+    not_unique: &mut [bool],
+    queue: &mut Vec<ValueId>,
+) {
+    for (nid, node) in module.nodes.iter_enumerated() {
+        let NodeKind::Prim(op) = node.kind else {
+            continue;
+        };
+        if matches!(
+            op,
+            PrimOp::AtomTag | PrimOp::AtomIs(_) | PrimOp::IsAnyAtom | PrimOp::AtomPayload
+        ) {
+            continue;
+        }
+        for (slot, &inp) in module.node_inputs(nid).unwrap_or(&[]).iter().enumerate() {
+            if prim_is_non_retaining_read(op, slot)
+                && layouts.get(inp).copied().flatten() == Some(ReuseLayout::AtomPayload)
+            {
+                mark_not_unique(inp, not_unique, queue);
+            }
+        }
     }
 }
 

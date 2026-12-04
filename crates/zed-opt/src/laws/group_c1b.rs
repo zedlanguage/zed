@@ -4,19 +4,20 @@ use zed_num::Int;
 use zed_span::Span;
 use zed_verify::{AlgebraLawId, LinearWitness};
 use zed_zir::{
-    ConstVal, EdgeFact, NodeId, NodeKind, NodeRemapInfo, PrimOp, RegionId, ValueId, ZirModule,
-    ZirRemapOp, ZirType,
+    ConstVal, EdgeFact, NodeId, NodeKind, NodeRemapInfo, PrimOp, RegionId, RegionKind, ValueId,
+    ZirModule, ZirRemapOp, ZirType,
 };
 
-use super::clone::node_span;
+use super::clone::{node_span, set_region_results};
 use super::group_a1::collect_prim_nodes;
-use super::group_b2::{const_i64, is_collection_type, is_concrete_non_atom_type};
-use super::guards::{debug_filter_allows, is_pure_total_lambda_val};
+use super::group_b2::{const_i64, is_concrete_non_atom_type, prim_inputs};
+use super::guards::{debug_filter_allows, is_pure_total_lambda_val, value_non_atom_pure};
 use super::index::{ModuleIndex, RewriteBatch};
 use super::linear::prove_in_half_open_range;
 use super::{LawConfig, LawWitnessDetail};
 
 const SCAN_FLAG_HAS_INIT: i64 = 16;
+const SCAN_DIR_STRATEGY_MASK: i64 = 0x0F;
 const SCAN_FAST_OP_MASK: i64 = 0x1F << 5;
 
 /// Law 14 (`GenUnfoldingPeel`): Peels the first element from `RangeMake` / literal seq in `PrefixScan`.
@@ -50,16 +51,20 @@ fn try_peel_gen_one(
         .and_then(|&v| module.edge_fact(v))
         .cloned()
         .unwrap_or_default();
+    let ZirType::Array(ref inner_ty) = out_fact.ty else {
+        return;
+    };
     let flags = inputs
         .get(1)
         .and_then(|&v| const_i64(module, idx, v))
         .unwrap_or(0);
     let Some(coll_nid) = (inputs.len() == 4
         && outputs.len() == 1
-        && is_concrete_non_atom_type(&out_fact.ty)
-        && !is_collection_type(&out_fact.ty)
+        && is_concrete_non_atom_type(inner_ty)
+        && (flags & SCAN_DIR_STRATEGY_MASK) == 0
         && (flags & SCAN_FLAG_HAS_INIT) != 0
         && idx.const_of(module, inputs[3]).is_some()
+        && value_non_atom_pure(module, idx, inputs[3])
         && is_pure_total_lambda_val(module, idx, inputs[2]))
     .then(|| idx.producer(inputs[0]))
     .flatten()
@@ -73,26 +78,27 @@ fn try_peel_gen_one(
     }) else {
         return;
     };
+    let elem_fact = EdgeFact::typed((**inner_ty).clone());
     let peeled = match module.nodes.get(coll_nid).map(|n| n.kind) {
         Some(NodeKind::Prim(PrimOp::RangeMake { inclusive })) => {
             peel_range_make(module, idx, batch, rid, nid, coll_nid, inclusive, sp)
         }
         Some(NodeKind::Prim(op @ (PrimOp::ArrayMake | PrimOp::SeqMake))) => {
-            peel_literal_seq(module, batch, rid, nid, coll_nid, op, sp)
+            peel_literal_seq(module, idx, batch, rid, nid, coll_nid, op, sp)
         }
         _ => None,
     };
     if let Some((first_elem, rest_coll, linear)) = peeled {
         emit_peeled_scan(
             module, batch, rid, nid, coll_nid, &inputs, outputs[0], flags, first_elem, rest_coll,
-            out_fact, linear, sp,
+            elem_fact, out_fact, linear, sp,
         );
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "peeled scan emission links Apply(step, init, x0) into residual PrefixScan"
+    reason = "peeled inclusive scan emission prepends SeqMake([step(init, x0)]) before residual PrefixScan"
 )]
 fn emit_peeled_scan(
     module: &mut ZirModule,
@@ -105,19 +111,27 @@ fn emit_peeled_scan(
     flags: i64,
     first_elem: ValueId,
     rest_coll: ValueId,
+    elem_fact: EdgeFact,
     out_fact: EdgeFact,
     linear: Option<LinearWitness>,
     sp: Span,
 ) {
+    let step_v = batch.resolve(inputs[2]);
+    batch.downgrade_unique(module, step_v);
     let (_, init1) = batch.emit_apply_indirect(
         module,
         rid,
         Some(nid),
-        &[
-            batch.resolve(inputs[2]),
-            batch.resolve(inputs[3]),
-            first_elem,
-        ],
+        &[step_v, batch.resolve(inputs[3]), first_elem],
+        elem_fact,
+        sp,
+    );
+    let (_, head) = batch.emit_prim(
+        module,
+        rid,
+        Some(nid),
+        PrimOp::SeqMake,
+        &[init1],
         out_fact.clone(),
         sp,
     );
@@ -129,16 +143,25 @@ fn emit_peeled_scan(
         EdgeFact::typed(ZirType::Int),
         sp,
     );
-    let (_, new_scan) = batch.emit_prim(
+    let (_, tail) = batch.emit_prim(
         module,
         rid,
         Some(nid),
         PrimOp::PrefixScan,
-        &[rest_coll, flags_v, batch.resolve(inputs[2]), init1],
+        &[rest_coll, flags_v, step_v, init1],
+        out_fact.clone(),
+        sp,
+    );
+    let (_, joined) = batch.emit_prim(
+        module,
+        rid,
+        Some(nid),
+        PrimOp::SeqConcat,
+        &[head, tail],
         out_fact,
         sp,
     );
-    batch.substitute(out_v, new_scan);
+    batch.substitute(out_v, joined);
     batch.mark_dead(nid);
     batch.add_matched(coll_nid);
     batch.record_fire(
@@ -307,8 +330,13 @@ fn peel_range_make(
     Some((batch.resolve(r_in[0]), rest, Some(linear)))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "literal sequence peel verifies non-atom head and rebuilds residual tail"
+)]
 fn peel_literal_seq(
     module: &mut ZirModule,
+    idx: &ModuleIndex,
     batch: &mut RewriteBatch,
     rid: RegionId,
     anchor: NodeId,
@@ -317,7 +345,7 @@ fn peel_literal_seq(
     span: Span,
 ) -> Option<(ValueId, ValueId, Option<LinearWitness>)> {
     let elems = module.node_inputs(coll_nid)?.to_vec();
-    if elems.len() < 2 {
+    if elems.len() < 2 || !value_non_atom_pure(module, idx, elems[0]) {
         return None;
     }
     let rest: Vec<ValueId> = elems[1..].iter().map(|&v| batch.resolve(v)).collect();
@@ -329,4 +357,144 @@ fn peel_literal_seq(
         .unwrap_or_default();
     let (_, rest_coll) = batch.emit_prim(module, rid, Some(anchor), op, &rest, coll_fact, span);
     Some((batch.resolve(elems[0]), rest_coll, None))
+}
+
+fn out0(m: &ZirModule, nid: NodeId) -> ValueId {
+    m.node_outputs(nid)
+        .and_then(|o| o.first())
+        .copied()
+        .unwrap_or(ValueId(u32::MAX))
+}
+
+pub(crate) fn match_fold_branches(
+    m: &ZirModule,
+    idx: &ModuleIndex,
+    br_empty: RegionId,
+    br_loop: RegionId,
+) -> Option<PrimOp> {
+    let (Some(r0), Some(r1)) = (m.regions.get(br_empty), m.regions.get(br_loop)) else {
+        return None;
+    };
+    if r0.params.len() != 2
+        || !r0.nodes.is_empty()
+        || r0.results != [r0.params[1]]
+        || r1.params.len() != 2
+        || r1.nodes.len() != 3
+        || r1.results.len() != 1
+    {
+        return None;
+    }
+    let ((pl_s, pl_z), (n_len, n_zero, n_th)) = (
+        (r1.params[0], r1.params[1]),
+        (r1.nodes[0], r1.nodes[1], r1.nodes[2]),
+    );
+    if prim_inputs(m, n_len, PrimOp::ArrayLen) != Some(&[pl_s]) {
+        return None;
+    }
+    let (l_len, l_0) = (out0(m, n_len), out0(m, n_zero));
+    let Some(NodeKind::Theta { body }) = m.nodes.get(n_th).map(|n| n.kind) else {
+        return None;
+    };
+    if const_i64(m, idx, l_0) != Some(0)
+        || m.node_inputs(n_th) != Some(&[l_0, pl_z])
+        || m.node_outputs(n_th).and_then(|o| o.get(1)).copied() != Some(r1.results[0])
+    {
+        return None;
+    }
+    let tb = m.regions.get(body)?;
+    if tb.params.len() != 2 || tb.nodes.len() != 5 || tb.results.len() != 3 {
+        return None;
+    }
+    let ((ti, tacc), ns) = ((tb.params[0], tb.params[1]), tb.nodes.as_slice());
+    if prim_inputs(m, ns[0], PrimOp::ArrayGet) != Some(&[pl_s, ti]) {
+        return None;
+    }
+    let Some(NodeKind::Prim(comb_prim)) = m.nodes.get(ns[1]).map(|n| n.kind) else {
+        return None;
+    };
+    let (elem, acc1, one, i1, cont) = (
+        out0(m, ns[0]),
+        out0(m, ns[1]),
+        out0(m, ns[2]),
+        out0(m, ns[3]),
+        out0(m, ns[4]),
+    );
+    let ok = m.node_inputs(ns[1]) == Some(&[tacc, elem])
+        && const_i64(m, idx, one) == Some(1)
+        && prim_inputs(m, ns[3], PrimOp::Add) == Some(&[ti, one])
+        && prim_inputs(m, ns[4], PrimOp::Lt) == Some(&[i1, l_len])
+        && tb.results == [cont, i1, acc1];
+    ok.then_some(comb_prim)
+}
+
+pub(crate) fn emit_fold_loop_branch(
+    m: &mut ZirModule,
+    b: &mut RewriteBatch,
+    ctx: &super::group_b1::FoldEmitCtx<'_>,
+    int_f: &EdgeFact,
+    bool_f: &EdgeFact,
+) -> RegionId {
+    let sp = ctx.sp;
+    let (br_loop, pl) = b.create_region(
+        m,
+        RegionKind::GammaBranch,
+        &[ctx.arr_fact.clone(), ctx.res_fact.clone()],
+    );
+    let (_, l_len) = b.emit_prim(
+        m,
+        br_loop,
+        None,
+        PrimOp::ArrayLen,
+        &[pl[0]],
+        int_f.clone(),
+        sp,
+    );
+    let (_, l_0) = b.emit_const(
+        m,
+        br_loop,
+        None,
+        ConstVal::Int(Int::zero()),
+        int_f.clone(),
+        sp,
+    );
+    let (tbody, tp) = b.create_region(
+        m,
+        RegionKind::ThetaBody,
+        &[int_f.clone(), ctx.res_fact.clone()],
+    );
+    let (_, elem) = b.emit_prim(
+        m,
+        tbody,
+        None,
+        PrimOp::ArrayGet,
+        &[pl[0], tp[0]],
+        ctx.res_fact.clone(),
+        sp,
+    );
+    let (_, acc1) = b.emit_prim(
+        m,
+        tbody,
+        None,
+        ctx.comb_prim,
+        &[tp[1], elem],
+        ctx.res_fact.clone(),
+        sp,
+    );
+    let (_, c1) = b.emit_const(m, tbody, None, ConstVal::Int(Int::one()), int_f.clone(), sp);
+    let (_, i1) = b.emit_prim(m, tbody, None, PrimOp::Add, &[tp[0], c1], int_f.clone(), sp);
+    let (_, tcont) = b.emit_prim(m, tbody, None, PrimOp::Lt, &[i1, l_len], bool_f.clone(), sp);
+    set_region_results(m, tbody, vec![tcont, i1, acc1]);
+    let outs = b
+        .emit_node(
+            m,
+            br_loop,
+            None,
+            NodeKind::Theta { body: tbody },
+            &[l_0, pl[1]],
+            &[int_f.clone(), ctx.res_fact.clone()],
+            sp,
+        )
+        .1;
+    set_region_results(m, br_loop, vec![outs[1]]);
+    br_loop
 }

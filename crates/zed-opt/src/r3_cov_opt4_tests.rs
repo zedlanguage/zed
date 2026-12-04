@@ -33,14 +33,8 @@ fn f_int() -> EdgeFact {
 fn f_bool() -> EdgeFact {
     EdgeFact::typed(ZirType::Bool)
 }
-fn f_unit() -> EdgeFact {
-    EdgeFact::typed(ZirType::Unit)
-}
 fn f_arr_int() -> EdgeFact {
     EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)))
-}
-fn f_set_int() -> EdgeFact {
-    EdgeFact::typed(ZirType::Set(Box::new(ZirType::Int)))
 }
 fn f_map_int() -> EdgeFact {
     EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)))
@@ -300,24 +294,47 @@ fn cov_opt_guards_linear_b1_d1_d2_d3_final_regions() -> Res {
         let _ = pc1;
     }
 
-    // 2. Law 9 with multi-use SetUnion (`SetLen(u)` -> group_b1.rs:398-399!).
+    // 2. Law 9 with multi-use ArrayConcat (`ArrayLen(u)` + canonical `Gamma+Theta` fold).
     {
-        let mut uset = f_set_int();
-        uset.alias = AliasClass::Unique;
+        let mut uarr = f_arr_int();
+        uarr.alias = AliasClass::Unique;
         let mut b = ModuleBuilder::new();
         let (fid, rid, _) = b.begin_function(f, &[], true, sp())?;
         b.set_entry(fid);
         let (_, c1) = b.emit_const(rid, ConstVal::Int(Int::one()), f_int(), sp())?;
         let (_, c2) = b.emit_const(rid, ConstVal::Int(Int::from(2)), f_int(), sp())?;
         let (_, c0) = b.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
-        let (_, sent) = b.emit_const(rid, ConstVal::Unit, f_unit(), sp())?;
-        let (_, fl) = b.emit_const(rid, ConstVal::Int(Int::from((1 << 5) | 16)), f_int(), sp())?;
-        let (_, s1) = b.emit_prim(rid, PrimOp::SetMake, &[c1], uset.clone(), sp())?;
-        let (_, s2) = b.emit_prim(rid, PrimOp::SetMake, &[c2], uset, sp())?;
-        let (_, u) = b.emit_prim(rid, PrimOp::SetUnion, &[s1, s2], f_set_int(), sp())?;
-        let (_, _) = b.emit_prim(rid, PrimOp::SetLen, &[u], f_int(), sp())?;
-        let (_, p) = b.emit_prim(rid, PrimOp::PrefixScan, &[u, fl, sent, c0], f_int(), sp())?;
-        b.set_region_results(rid, &[p])?;
+        let (_, a1) = b.emit_prim(rid, PrimOp::ArrayMake, &[c1], uarr.clone(), sp())?;
+        let (_, a2) = b.emit_prim(rid, PrimOp::ArrayMake, &[c2], uarr, sp())?;
+        let (_, u) = b.emit_prim(rid, PrimOp::ArrayConcat, &[a1, a2], f_arr_int(), sp())?;
+        let (_, len_u) = b.emit_prim(rid, PrimOp::ArrayLen, &[u], f_int(), sp())?;
+        let (_, cond) = b.emit_prim(rid, PrimOp::Lt, &[c0, len_u], f_bool(), sp())?;
+        let (br_e, pe) = b.create_region(
+            RegionKind::GammaBranch,
+            &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_int())],
+        )?;
+        b.set_region_results(br_e, &[pe[1]])?;
+        let (br_l, pl) = b.create_region(
+            RegionKind::GammaBranch,
+            &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_int())],
+        )?;
+        let (_, ll) = b.emit_prim(br_l, PrimOp::ArrayLen, &[pl[0]], f_int(), sp())?;
+        let (_, l0) = b.emit_const(br_l, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (tb, tp) = b.create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+        )?;
+        let (_, el) = b.emit_prim(tb, PrimOp::ArrayGet, &[pl[0], tp[0]], f_int(), sp())?;
+        let (_, ac) = b.emit_prim(tb, PrimOp::Add, &[tp[1], el], f_int(), sp())?;
+        let (_, o1) = b.emit_const(tb, ConstVal::Int(Int::one()), f_int(), sp())?;
+        let (_, i1) = b.emit_prim(tb, PrimOp::Add, &[tp[0], o1], f_int(), sp())?;
+        let (_, tc) = b.emit_prim(tb, PrimOp::Lt, &[i1, ll], f_bool(), sp())?;
+        b.set_region_results(tb, &[tc, i1, ac])?;
+        let (_, to) = b.emit_theta(br_l, tb, &[l0, pl[1]], &[f_int(), f_int()], sp())?;
+        b.set_region_results(br_l, &[to[1]])?;
+        let (_, g) = b.emit_gamma(rid, cond, &[u, c0], &[br_e, br_l], &[f_int()], sp())?;
+        let (_, sum) = b.emit_prim(rid, PrimOp::Add, &[len_u, g[0]], f_int(), sp())?;
+        b.set_region_results(rid, &[sum])?;
         assert_eq!(
             apply_law(
                 &b.finish(),

@@ -9,11 +9,12 @@ use zed_zir::{
 use crate::LinearProblem;
 
 use super::group_b1::is_concrete_non_atom_type;
-use super::guards::is_pure_total_lambda_val;
+use super::guards::{is_pure_total_lambda_val, value_non_atom_pure};
 use super::index::{EmitSite, ReplayBatch, ReplayIndex, collect_prim_nodes, node_span};
-use super::monoid::{const_i64, in_half_open_range_problem, is_collection_type};
+use super::monoid::{const_i64, in_half_open_range_problem};
 
 const SCAN_FLAG_HAS_INIT: i64 = 16;
+const SCAN_DIR_STRATEGY_MASK: i64 = 0x0F;
 const SCAN_FAST_OP_MASK: i64 = 0x1F << 5;
 
 /// Law 14 (`GenUnfoldingPeel`): Peels the first element from `RangeMake` / literal seq in `PrefixScan`.
@@ -44,59 +45,64 @@ fn try_peel_gen_one(
         .and_then(|&v| module.edge_fact(v))
         .cloned()
         .unwrap_or_default();
+    let ZirType::Array(ref inner_ty) = out_fact.ty else {
+        return;
+    };
     let flags = inputs
         .get(1)
         .and_then(|&v| const_i64(module, idx, v))
         .unwrap_or(0);
     let Some(coll_nid) = (inputs.len() == 4
         && outputs.len() == 1
-        && is_concrete_non_atom_type(&out_fact.ty)
-        && !is_collection_type(&out_fact.ty)
+        && is_concrete_non_atom_type(inner_ty)
+        && (flags & SCAN_DIR_STRATEGY_MASK) == 0
         && (flags & SCAN_FLAG_HAS_INIT) != 0
         && idx.const_of(module, inputs[3]).is_some()
+        && value_non_atom_pure(module, idx, inputs[3])
         && is_pure_total_lambda_val(module, idx, inputs[2]))
     .then(|| idx.producer(inputs[0]))
     .flatten()
     .filter(|&cid| batch.can_fire_pair(nid, cid)) else {
         return;
     };
+    let elem_fact = EdgeFact::typed((**inner_ty).clone());
     let site = EmitSite::before(rid, nid, node_span(module, nid));
     let peeled = match module.nodes.get(coll_nid).map(|n| n.kind) {
         Some(NodeKind::Prim(PrimOp::RangeMake { inclusive })) => {
             peel_range_make(module, idx, batch, site, coll_nid, inclusive)
         }
         Some(NodeKind::Prim(op @ (PrimOp::ArrayMake | PrimOp::SeqMake))) => {
-            peel_literal_seq(module, batch, site, coll_nid, op)
+            peel_literal_seq(module, idx, batch, site, coll_nid, op)
         }
         _ => None,
     };
     let Some((first_elem, rest_coll, req_prob)) = peeled else {
         return;
     };
+    let step_v = batch.resolve(inputs[2]);
+    batch.downgrade_unique(module, step_v);
     let (_, init1) = batch.emit_apply_indirect(
         module,
         site,
-        &[
-            batch.resolve(inputs[2]),
-            batch.resolve(inputs[3]),
-            first_elem,
-        ],
-        out_fact.clone(),
+        &[step_v, batch.resolve(inputs[3]), first_elem],
+        elem_fact,
     );
+    let (_, head) = batch.emit_prim(module, site, PrimOp::SeqMake, &[init1], out_fact.clone());
     let (_, flags_v) = batch.emit_const(
         module,
         site,
         ConstVal::Int(Int::from(flags & !SCAN_FAST_OP_MASK)),
         EdgeFact::typed(ZirType::Int),
     );
-    let (_, new_scan) = batch.emit_prim(
+    let (_, tail) = batch.emit_prim(
         module,
         site,
         PrimOp::PrefixScan,
-        &[rest_coll, flags_v, batch.resolve(inputs[2]), init1],
-        out_fact,
+        &[rest_coll, flags_v, step_v, init1],
+        out_fact.clone(),
     );
-    batch.substitute(outputs[0], new_scan);
+    let (_, joined) = batch.emit_prim(module, site, PrimOp::SeqConcat, &[head, tail], out_fact);
+    batch.substitute(outputs[0], joined);
     batch.mark_dead(nid);
     if let Some(prob) = req_prob {
         batch.require_linear(prob);
@@ -112,7 +118,7 @@ fn peel_range_make(
     coll_nid: NodeId,
     inclusive: bool,
 ) -> Option<(ValueId, ValueId, Option<LinearProblem>)> {
-    let r_in = module.node_inputs(coll_nid)?.to_vec();
+    let r_in = module.node_inputs(coll_nid).unwrap_or(&[]).to_vec();
     if r_in.len() != 2 {
         return None;
     }
@@ -148,13 +154,14 @@ fn peel_range_make(
 
 fn peel_literal_seq(
     module: &mut ZirModule,
+    idx: &ReplayIndex,
     batch: &mut ReplayBatch,
     site: EmitSite,
     coll_nid: NodeId,
     op: PrimOp,
 ) -> Option<(ValueId, ValueId, Option<LinearProblem>)> {
     let elems = module.node_inputs(coll_nid)?.to_vec();
-    if elems.len() < 2 {
+    if elems.len() < 2 || !value_non_atom_pure(module, idx, elems[0]) {
         return None;
     }
     let rest: Vec<ValueId> = elems[1..].iter().map(|&v| batch.resolve(v)).collect();

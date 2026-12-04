@@ -15,8 +15,9 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_verify::{
-    CombinedReplayContext, CombinedReplayError, FuseCheckError, Grade, VerifyCert,
-    find_multi_use_unique_values, verify_combined_cert,
+    AlgebraLawId, CombinedReplayContext, CombinedReplayError, FuseCheckError, Grade,
+    LawReplayContext, LawReplayError, RewriteStep, StepJustification, VerifyCert,
+    find_multi_use_unique_values, replay_law_cert, replay_law_step, verify_combined_cert,
 };
 use zed_zir::reuse_loop::prim_is_non_retaining_read;
 use zed_zir::{
@@ -110,6 +111,7 @@ fn canonical_prim_is_non_retaining_read_allowlist_and_exclusions() {
         (PrimOp::ArraySet, 2),
         (PrimOp::MapRemove, 0),
         (PrimOp::SetRemove, 0),
+        (PrimOp::MapGet, 1),
     ];
     for (op, slot) in excluded {
         assert!(
@@ -475,5 +477,241 @@ fn r3r3_b2_borrowed_direct_callee_and_gamma_retaining_borrows_demote_static_uniq
         verify_reuse_loop_plan(&m_gseq, &rc_gseq, &p_gseq, &interner),
         Err(ReuseLoopError::ForgedUniqueReuse { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn r3r3_b2_elide_noop_seq_sort_result_is_never_classified_unique() -> TestRes {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (fid, r, ps) = b.begin_function(
+        interner.intern("seq_sort_result_not_unique"),
+        &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+        true,
+        sp(),
+    )?;
+    b.set_entry(fid);
+    let (_, v) = b.emit_prim(r, PrimOp::ArrayMake, &[ps[0], ps[1]], f_arr_int(), sp())?;
+    let (_, flags) = b.emit_const(r, ConstVal::Int(Int::from(8)), f_int(), sp())?;
+    let (_, s) = b.emit_prim(r, PrimOp::SeqSort, &[v, flags], f_arr_int(), sp())?;
+    let (_, out) = b.emit_prim(r, PrimOp::TupleMake, &[v, s], f_unk(), sp())?;
+    b.set_region_results(r, &[out])?;
+    let m = b.finish();
+    let (_, rc_plan) = plan_reuse_loop(&m, &interner)?;
+    assert_ne!(rc_plan.alias(s), AliasClass::Unique);
+    Ok(())
+}
+
+#[test]
+fn r4_01_map_get_slot1_probe_retains_on_pset_and_is_never_unique_or_static_reuse() -> TestRes {
+    assert!(prim_is_non_retaining_read(PrimOp::MapGet, 0));
+    assert!(!prim_is_non_retaining_read(PrimOp::MapGet, 1));
+
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (fid, r, ps) = b.begin_function(
+        interner.intern("map_get_pset_probe"),
+        &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+        true,
+        sp(),
+    )?;
+    b.set_entry(fid);
+    let (_, elem) = b.emit_prim(r, PrimOp::TupleMake, &[ps[0], ps[1]], f_tup2(), sp())?;
+    let (_, pset) = b.emit_prim(
+        r,
+        PrimOp::SetMake,
+        &[elem],
+        EdgeFact::typed(ZirType::Set(Box::new(f_tup2().ty))),
+        sp(),
+    )?;
+    let (_, probe) = b.emit_prim(r, PrimOp::TupleMake, &[ps[0], ps[1]], f_tup2(), sp())?;
+    let (_, hit) = b.emit_prim(r, PrimOp::MapGet, &[pset, probe], f_unk(), sp())?;
+    let (_, c9) = b.emit_const(r, ConstVal::Int(Int::from(9)), f_int(), sp())?;
+    let (_, c10) = b.emit_const(r, ConstVal::Int(Int::from(10)), f_int(), sp())?;
+    let (_, reuse_dst) = b.emit_prim(r, PrimOp::TupleMake, &[c9, c10], f_tup2(), sp())?;
+    let (_, out) = b.emit_prim(r, PrimOp::TupleMake, &[hit, reuse_dst], f_unk(), sp())?;
+    b.set_region_results(r, &[out])?;
+    let m = b.finish();
+    let (mut plan, rc_plan) = plan_reuse_loop(&m, &interner)?;
+    let mut probe_sites = 0usize;
+    for site in &mut plan.reuse_sites {
+        if site.from == probe {
+            probe_sites += 1;
+            assert_eq!(site.dispatch, ReuseDispatchKind::DynamicCheckRcOne);
+            site.dispatch = ReuseDispatchKind::StaticUnconditionalInPlace;
+        }
+    }
+    assert!(probe_sites > 0, "expected a reuse site sourced from probe");
+    assert!(matches!(
+        verify_reuse_loop_plan(&m, &rc_plan, &plan, &interner),
+        Err(ReuseLoopError::ForgedUniqueReuse { .. })
+    ));
+
+    // TCB unique_alias verifier also rejects `AliasClass::Unique` on `probe` after MapGet(pset, probe).
+    let mut b2 = ModuleBuilder::new();
+    let (f2, r2, ps2) = b2.begin_function(
+        interner.intern("tcb_map_get_probe_unique"),
+        &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+        true,
+        sp(),
+    )?;
+    b2.set_entry(f2);
+    let (_, elem2) = b2.emit_prim(r2, PrimOp::TupleMake, &[ps2[0], ps2[1]], f_tup2(), sp())?;
+    let (_, pset2) = b2.emit_prim(
+        r2,
+        PrimOp::SetMake,
+        &[elem2],
+        EdgeFact::typed(ZirType::Set(Box::new(f_tup2().ty))),
+        sp(),
+    )?;
+    let f_tup_u = EdgeFact {
+        alias: AliasClass::Unique,
+        ..f_tup2()
+    };
+    let (_, probe2) = b2.emit_prim(r2, PrimOp::TupleMake, &[ps2[0], ps2[1]], f_tup_u, sp())?;
+    let (_, hit2) = b2.emit_prim(r2, PrimOp::MapGet, &[pset2, probe2], f_unk(), sp())?;
+    let (_, out2) = b2.emit_prim(r2, PrimOp::TupleMake, &[hit2, probe2], f_unk(), sp())?;
+    b2.set_region_results(r2, &[out2])?;
+    let m2 = b2.finish();
+    assert_eq!(find_multi_use_unique_values(&m2), vec![probe2]);
+    Ok(())
+}
+
+#[test]
+fn r4_02_strict_replay_rejects_forged_scalar_int_prefix_scan_laws_7_8_9_14() -> TestRes {
+    let mut interner = Interner::new();
+    let lctx = LawReplayContext::strict();
+    let f = interner.intern("forged_scalar_scan");
+
+    // Forged EmptyFold certificate: empty PrefixScan annotated ZirType::Int -> int:0 MUST fail replay!
+    let mut bb = ModuleBuilder::new();
+    let (fid, rid, _) = bb.begin_function(f, &[], true, sp())?;
+    bb.set_entry(fid);
+    let (_, emp) = bb.emit_prim(rid, PrimOp::ArrayMake, &[], f_arr_int(), sp())?;
+    let (_, fl) = bb.emit_const(rid, ConstVal::Int(Int::from(16)), f_int(), sp())?;
+    let (lr, lp) = bb.create_region(
+        RegionKind::Lambda,
+        &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+    )?;
+    let (_, s) = bb.emit_prim(lr, PrimOp::Add, &[lp[0], lp[1]], f_int(), sp())?;
+    bb.set_region_results(lr, &[s])?;
+    let (_, step) = bb.emit_lambda(
+        rid,
+        lr,
+        2,
+        1,
+        &[],
+        EdgeFact::typed(ZirType::Function {
+            params: vec![ZirType::Int, ZirType::Int],
+            results: vec![ZirType::Int],
+        }),
+        sp(),
+    )?;
+    let (_, z) = bb.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (pn, pv) = bb.emit_prim(rid, PrimOp::PrefixScan, &[emp, fl, step, z], f_int(), sp())?;
+    bb.set_region_results(rid, &[pv])?;
+    let before = bb.finish();
+
+    let mut ab = ModuleBuilder::new();
+    let (af, ar, _) = ab.begin_function(f, &[], true, sp())?;
+    ab.set_entry(af);
+    let (_, az) = ab.emit_const(ar, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    ab.set_region_results(ar, &[az])?;
+    let after = ab.finish();
+
+    let cert = VerifyCert {
+        initial: alpha_hash_module(&before, &interner)?,
+        final_addr: alpha_hash_module(&after, &interner)?,
+        steps: vec![RewriteStep {
+            before: alpha_hash_module(&before, &interner)?,
+            after: alpha_hash_module(&after, &interner)?,
+            matched: vec![pn.0],
+            justification: StepJustification::Law {
+                law: AlgebraLawId::EmptyFold,
+                side: None,
+            },
+        }],
+    };
+    assert!(matches!(
+        replay_law_cert(&before, &after, &cert, &interner, &lctx),
+        Err(LawReplayError::SideConditionFailed {
+            law: AlgebraLawId::EmptyFold,
+            ..
+        })
+    ));
+
+    // Forged SingletonFold, FoldDisjointUnion, and GenUnfoldingPeel on scalar ZirType::Int PrefixScan.
+    for (law, elems) in [
+        (AlgebraLawId::SingletonFold, 1usize),
+        (AlgebraLawId::FoldDisjointUnion, 2usize),
+        (AlgebraLawId::GenUnfoldingPeel, 2usize),
+    ] {
+        let mut b = ModuleBuilder::new();
+        let (fid, rid, ps) = b.begin_function(
+            f,
+            &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_arr_int())],
+            true,
+            sp(),
+        )?;
+        b.set_entry(fid);
+        let (coll_n, coll_v) = if law == AlgebraLawId::FoldDisjointUnion {
+            b.emit_prim(rid, PrimOp::ArrayConcat, &[ps[0], ps[1]], f_arr_int(), sp())?
+        } else {
+            let mut cs = Vec::new();
+            for k in 0..elems {
+                cs.push(
+                    b.emit_const(rid, ConstVal::Int(Int::from(k as i64 + 1)), f_int(), sp())?
+                        .1,
+                );
+            }
+            b.emit_prim(rid, PrimOp::ArrayMake, &cs, f_arr_int(), sp())?
+        };
+        let (_, fl) = b.emit_const(rid, ConstVal::Int(Int::from(16 | (1 << 5))), f_int(), sp())?;
+        let (lr, lp) = b.create_region(
+            RegionKind::Lambda,
+            &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+        )?;
+        let (_, s) = b.emit_prim(lr, PrimOp::Add, &[lp[0], lp[1]], f_int(), sp())?;
+        b.set_region_results(lr, &[s])?;
+        let (_, step) = b.emit_lambda(
+            rid,
+            lr,
+            2,
+            1,
+            &[],
+            EdgeFact::typed(ZirType::Function {
+                params: vec![ZirType::Int, ZirType::Int],
+                results: vec![ZirType::Int],
+            }),
+            sp(),
+        )?;
+        let (_, z) = b.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (pn, pv) = b.emit_prim(
+            rid,
+            PrimOp::PrefixScan,
+            &[coll_v, fl, step, z],
+            f_int(),
+            sp(),
+        )?;
+        b.set_region_results(rid, &[pv])?;
+        let m = b.finish();
+        let hm = alpha_hash_module(&m, &interner)?;
+        let mut matched = if law == AlgebraLawId::SingletonFold {
+            vec![pn.0]
+        } else {
+            vec![coll_n.0, pn.0]
+        };
+        matched.sort_unstable();
+        let step_rec = RewriteStep {
+            before: hm,
+            after: hm,
+            matched,
+            justification: StepJustification::Law { law, side: None },
+        };
+        assert!(matches!(
+            replay_law_step(&m, &m, &step_rec, &interner, &lctx),
+            Err(LawReplayError::SideConditionFailed { law: got, .. }) if got == law
+        ));
+    }
     Ok(())
 }

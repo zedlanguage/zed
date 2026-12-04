@@ -118,27 +118,6 @@ fn emit_affine_lambda(
     )
 }
 
-fn emit_add_lambda(
-    b: &mut ModuleBuilder,
-    rid: RegionId,
-    unique: bool,
-) -> Result<ValueId, Box<dyn Error>> {
-    let (lr, lp) = b.create_region(
-        RegionKind::Lambda,
-        &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
-    )?;
-    let (_, res) = b.emit_prim(lr, PrimOp::Add, &[lp[0], lp[1]], f_int(), sp())?;
-    b.set_region_results(lr, &[res])?;
-    let fact = EdgeFact::typed(ZirType::Function {
-        params: vec![ZirType::Int, ZirType::Int],
-        results: vec![ZirType::Int],
-    });
-    Ok(
-        b.emit_lambda(rid, lr, 2, 1, &[], f_alias(fact, unique), sp())?
-            .1,
-    )
-}
-
 #[test]
 fn r3_21_verify_laws_6_9_12_22_unique_downgrade_honest_ok_and_forged_unique_err() -> TestRes {
     let mut interner = Interner::new();
@@ -254,8 +233,42 @@ fn r3_21_verify_laws_6_9_12_22_unique_downgrade_honest_ok_and_forged_unique_err(
         );
     }
 
-    // (b) Law 9 (`FoldDisjointUnion`): duplicated Unique flags/init/step_fn/inputs downgraded to Shared.
+    // (b) Law 9 (`FoldDisjointUnion`): canonical Gamma+Theta array fold downgrades Unique init/inputs to Shared.
     {
+        let emit_gt = |b: &mut ModuleBuilder,
+                       rid: RegionId,
+                       arr: ValueId,
+                       z_v: ValueId|
+         -> Result<(zed_zir::NodeId, ValueId), Box<dyn Error>> {
+            let (_, lv) = b.emit_prim(rid, PrimOp::ArrayLen, &[arr], f_int(), sp())?;
+            let (_, c0) = b.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+            let (_, cond) = b.emit_prim(rid, PrimOp::Lt, &[c0, lv], f_bool(), sp())?;
+            let (be, pe) = b.create_region(
+                RegionKind::GammaBranch,
+                &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_int())],
+            )?;
+            b.set_region_results(be, &[pe[1]])?;
+            let (bl, pl) = b.create_region(
+                RegionKind::GammaBranch,
+                &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_int())],
+            )?;
+            let (_, ll) = b.emit_prim(bl, PrimOp::ArrayLen, &[pl[0]], f_int(), sp())?;
+            let (_, l0) = b.emit_const(bl, ConstVal::Int(Int::zero()), f_int(), sp())?;
+            let (tb, tp) = b.create_region(
+                RegionKind::ThetaBody,
+                &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+            )?;
+            let (_, el) = b.emit_prim(tb, PrimOp::ArrayGet, &[pl[0], tp[0]], f_int(), sp())?;
+            let (_, ac) = b.emit_prim(tb, PrimOp::Add, &[tp[1], el], f_int(), sp())?;
+            let (_, o1) = b.emit_const(tb, ConstVal::Int(Int::one()), f_int(), sp())?;
+            let (_, i1) = b.emit_prim(tb, PrimOp::Add, &[tp[0], o1], f_int(), sp())?;
+            let (_, tc) = b.emit_prim(tb, PrimOp::Lt, &[i1, ll], f_bool(), sp())?;
+            b.set_region_results(tb, &[tc, i1, ac])?;
+            let (_, to) = b.emit_theta(bl, tb, &[l0, pl[1]], &[f_int(), f_int()], sp())?;
+            b.set_region_results(bl, &[to[1]])?;
+            let (gn, go) = b.emit_gamma(rid, cond, &[arr, z_v], &[be, bl], &[f_int()], sp())?;
+            Ok((gn, go[0]))
+        };
         let mut bb = ModuleBuilder::new();
         let (bf, br, bps) = bb.begin_function(
             f,
@@ -275,11 +288,8 @@ fn r3_21_verify_laws_6_9_12_22_unique_downgrade_honest_ok_and_forged_unique_err(
             sp(),
         )?;
         let (_, el) = bb.emit_prim(br, PrimOp::ArrayLen, &[u], f_int(), sp())?;
-        let (_, fl) = bb.emit_const(br, ConstVal::Int(Int::from(16)), f_unique(f_int()), sp())?;
         let (_, c0) = bb.emit_const(br, ConstVal::Int(Int::zero()), f_unique(f_int()), sp())?;
-        let add_lam = emit_add_lambda(&mut bb, br, true)?;
-        let (ps_n, folded) =
-            bb.emit_prim(br, PrimOp::PrefixScan, &[u, fl, add_lam, c0], f_int(), sp())?;
+        let (gn, folded) = emit_gt(&mut bb, br, u, c0)?;
         let (_, sum) = bb.emit_prim(br, PrimOp::Add, &[el, folded], f_int(), sp())?;
         bb.set_region_results(br, &[sum])?;
         let before = bb.finish();
@@ -304,33 +314,17 @@ fn r3_21_verify_laws_6_9_12_22_unique_downgrade_honest_ok_and_forged_unique_err(
                 sp(),
             )?;
             let (_, ael) = ab.emit_prim(ar, PrimOp::ArrayLen, &[au], f_int(), sp())?;
-            let (_, afl) = ab.emit_const(
-                ar,
-                ConstVal::Int(Int::from(16)),
-                f_alias(f_int(), keep_unique),
-                sp(),
-            )?;
             let (_, ac0) = ab.emit_const(
                 ar,
                 ConstVal::Int(Int::zero()),
                 f_alias(f_int(), keep_unique),
                 sp(),
             )?;
-            let alam = emit_add_lambda(&mut ab, ar, keep_unique)?;
-            let (_, fa) = ab.emit_prim(
-                ar,
-                PrimOp::PrefixScan,
-                &[aps[0], afl, alam, ac0],
-                f_int(),
-                sp(),
-            )?;
-            let (_, fb) = ab.emit_prim(
-                ar,
-                PrimOp::PrefixScan,
-                &[aps[1], afl, alam, ac0],
-                f_int(),
-                sp(),
-            )?;
+            let (_, _alv) = ab.emit_prim(ar, PrimOp::ArrayLen, &[au], f_int(), sp())?;
+            let (_, _ac0b) = ab.emit_const(ar, ConstVal::Int(Int::zero()), f_int(), sp())?;
+            let (_, _acond) = ab.emit_prim(ar, PrimOp::Lt, &[_ac0b, _alv], f_bool(), sp())?;
+            let (_, fa) = emit_gt(&mut ab, ar, aps[0], ac0)?;
+            let (_, fb) = emit_gt(&mut ab, ar, aps[1], ac0)?;
             let (_, comb) = ab.emit_prim(ar, PrimOp::Add, &[fa, fb], f_int(), sp())?;
             let (_, asum) = ab.emit_prim(ar, PrimOp::Add, &[ael, comb], f_int(), sp())?;
             ab.set_region_results(ar, &[asum])?;
@@ -341,7 +335,7 @@ fn r3_21_verify_laws_6_9_12_22_unique_downgrade_honest_ok_and_forged_unique_err(
             &before,
             &after_ok,
             &interner,
-            vec![un.0, ps_n.0],
+            vec![un.0, gn.0],
             AlgebraLawId::FoldDisjointUnion,
         )?;
         replay_law_cert(&before, &after_ok, &cert_ok, &interner, &ctx)?;
@@ -351,7 +345,7 @@ fn r3_21_verify_laws_6_9_12_22_unique_downgrade_honest_ok_and_forged_unique_err(
             &before,
             &after_forged,
             &interner,
-            vec![un.0, ps_n.0],
+            vec![un.0, gn.0],
             AlgebraLawId::FoldDisjointUnion,
         )?;
         assert!(

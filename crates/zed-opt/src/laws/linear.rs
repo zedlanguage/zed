@@ -225,10 +225,12 @@ pub(crate) const fn law_may_apply(law: AlgebraLawId, idx: &ModuleIndex) -> bool 
         | AlgebraLawId::PredicatePushdown => (mask & m::DISCARD) != 0,
         AlgebraLawId::DisjointUnionDistribution => (mask & (m::REINDEX | m::DISCARD)) != 0,
         AlgebraLawId::EmptyFold
-        | AlgebraLawId::FoldDisjointUnion
         | AlgebraLawId::MapReduceFusion
         | AlgebraLawId::GenUnfoldingPeel
         | AlgebraLawId::OrderReversalDualFold => (mask & m::PREFIX_SCAN) != 0,
+        AlgebraLawId::FoldDisjointUnion => {
+            (mask & m::GAMMA) != 0 && (mask & m::THETA) != 0 && (mask & m::UNION) != 0
+        }
         AlgebraLawId::SingletonFold => (mask & (m::PREFIX_SCAN | m::THETA)) != 0,
         AlgebraLawId::FixUnfolding | AlgebraLawId::FixFusion => (mask & m::THETA) != 0,
         AlgebraLawId::ElseRecovery => (mask & m::ELSE_HANDLE) != 0,

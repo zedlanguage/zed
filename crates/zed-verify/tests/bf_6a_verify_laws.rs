@@ -231,12 +231,12 @@ fn r3_12_verify_law7_empty_fold_forged_atom_init_and_step_fn_rejected() -> TestR
     // 1: PrefixScan([], flags=8, #myErr, Unit) -> [] (atom step_fn, coll out)
     // 2: PrefixScan([], flags=16, #myErr, 0) -> 0 (atom step_fn, scalar out)
     // 3: PrefixScan([], flags=16, add_lam, #myErr) -> #myErr (atom init, scalar out)
-    // 4: Positive control: PrefixScan([], flags=16, add_lam, 0) -> 0
+    // 4: Positive control: PrefixScan([], flags=16, add_lam, 0) -> [] (collection out)
     for case_idx in 0u8..5 {
-        let coll_out = case_idx <= 1;
-        let flags = if coll_out { 8i64 } else { 16i64 };
+        let coll_out = case_idx <= 1 || case_idx == 4;
+        let flags = if case_idx <= 1 { 8i64 } else { 16i64 };
         let out_fact = match case_idx {
-            0 | 1 => f_arr_int(),
+            0 | 1 | 4 => f_arr_int(),
             3 => f_atom(err),
             _ => f_int(),
         };

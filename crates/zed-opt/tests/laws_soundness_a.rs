@@ -633,7 +633,7 @@ fn item4_set_union_disjointness_and_singleton_scan_float_guard() -> TestResult {
         )?;
     }
 
-    // Positive 1: statically disjoint SetMake({1,2}, {3,4}) with Add -> fires!
+    // Negative: scalar PrefixScan on SetUnion (even statically disjoint or BitOr) MUST refuse!
     {
         let mut b = ModuleBuilder::new();
         let (fid, rid, _) = b.begin_function(f, &[], true, sp())?;
@@ -651,15 +651,13 @@ fn item4_set_union_disjointness_and_singleton_scan_float_guard() -> TestResult {
         let (_, fold) =
             b.emit_prim(rid, PrimOp::PrefixScan, &[u, fl, step, zero], f_int(), sp())?;
         b.set_region_results(rid, &[fold])?;
-        assert_fired(
+        assert_refused(
             &b.finish(),
             &interner,
             AlgebraLawId::FoldDisjointUnion,
             &cfg,
         )?;
     }
-
-    // Positive 2: dynamic SetUnion(s1, s2) with idempotent BitOr -> fires!
     {
         let mut b = ModuleBuilder::new();
         let (fid, rid, ps) = b.begin_function(
@@ -676,7 +674,7 @@ fn item4_set_union_disjointness_and_singleton_scan_float_guard() -> TestResult {
         let (_, fold) =
             b.emit_prim(rid, PrimOp::PrefixScan, &[u, fl, step, zero], f_int(), sp())?;
         b.set_region_results(rid, &[fold])?;
-        assert_fired(
+        assert_refused(
             &b.finish(),
             &interner,
             AlgebraLawId::FoldDisjointUnion,
@@ -753,8 +751,13 @@ fn item4_set_union_disjointness_and_singleton_scan_float_guard() -> TestResult {
             sp(),
         )?;
         let (_, single) = b.emit_prim(rid, PrimOp::ArrayMake, &[ps[0]], f_arr_int(), sp())?;
-        let (_, s_no_init) =
-            b.emit_prim(rid, PrimOp::PrefixScan, &[single, fl0, step], f_int(), sp())?;
+        let (_, s_no_init) = b.emit_prim(
+            rid,
+            PrimOp::PrefixScan,
+            &[single, fl0, step],
+            f_arr_int(),
+            sp(),
+        )?;
         let (_, fl_ex) = b.emit_const(rid, ConstVal::Int(Int::one()), f_int(), sp())?;
         let (_, s_ex_no_init) = b.emit_prim(
             rid,

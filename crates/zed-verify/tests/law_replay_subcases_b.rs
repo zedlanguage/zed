@@ -5,7 +5,7 @@
 use std::error::Error;
 
 use zed_intern::Interner;
-use zed_num::{CanonF32, CanonF64, Int, Rat};
+use zed_num::{CanonF32, Int, Rat};
 use zed_span::Span;
 use zed_verify::{
     AlgebraLawId, LawReplayContext, LawReplayError, RewriteStep, StepJustification, replay_law_step,
@@ -284,14 +284,14 @@ fn subcases_group_a2_b1_c3_and_monoid_carriers() -> TestResult {
         r8,
         PrimOp::PrefixScan,
         &[sing, fl_init, add8, c9],
-        f_int(),
+        f_arr_int(),
         sp(),
     )?;
     let (s8c, v8c) = b8.emit_prim(
         r8,
         PrimOp::PrefixScan,
         &[sing, fl_noinit, add8],
-        f_int(),
+        f_arr_int(),
         sp(),
     )?;
     let (_, tup8) = b8.emit_prim(
@@ -311,8 +311,7 @@ fn subcases_group_a2_b1_c3_and_monoid_carriers() -> TestResult {
         &ctx,
     )?;
 
-    // 3. Monoid carriers & identities: Int(Mul/BitAnd/BitOr/BitXor), Rat(Add/Mul), Bool(Or),
-    //    F32(Add -0.0 / Mul 1.0), Bytes(BytesConcat), Array(ArrayConcat), Str, ConstKey all variants
+    // 3. Monoid carriers & identities via canonical Gamma+Theta Law 9 array folds
     let _ = (ps7, f_str());
     let mut bm = ModuleBuilder::new();
     let (fm, rm, psm) = bm.begin_function(
@@ -331,7 +330,6 @@ fn subcases_group_a2_b1_c3_and_monoid_carriers() -> TestResult {
         sp(),
     )?;
     bm.set_entry(fm);
-    let (_, fl16) = bm.emit_const(rm, ConstVal::Int(Int::from(16)), f_int(), sp())?;
     let (_, c1) = bm.emit_const(rm, ConstVal::Int(Int::one()), f_int(), sp())?;
     let (_, cm1) = bm.emit_const(rm, ConstVal::Int(Int::from(-1)), f_int(), sp())?;
     let (_, c0) = bm.emit_const(rm, ConstVal::Int(Int::zero()), f_int(), sp())?;
@@ -342,6 +340,7 @@ fn subcases_group_a2_b1_c3_and_monoid_carriers() -> TestResult {
     let (_, f32o) = bm.emit_const(rm, ConstVal::F32(CanonF32::new(1.0)), f_f32(), sp())?;
     let (_, eb) = bm.emit_const(rm, ConstVal::Bytes(Vec::new()), f_bytes(), sp())?;
     let (_, ea) = bm.emit_prim(rm, PrimOp::ArrayMake, &[], f_arr_int(), sp())?;
+    let _ = (ea, psm[5], f_f64());
 
     let mut matched = Vec::new();
     let mut outs = Vec::new();
@@ -358,57 +357,39 @@ fn subcases_group_a2_b1_c3_and_monoid_carriers() -> TestResult {
         (psm[4], PrimOp::BytesConcat, ZirType::Bytes, eb, f_bytes()),
     ];
     for (arr, op, ty, id_v, out_f) in cases {
-        let lam = emit_bin_lam(&mut bm, rm, op, ty.clone())?;
         let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ty)));
-        let (un, uv) = bm.emit_prim(rm, PrimOp::ArrayConcat, &[arr, arr], arr_f, sp())?;
-        let (sn, sv) = bm.emit_prim(rm, PrimOp::PrefixScan, &[uv, fl16, lam, id_v], out_f, sp())?;
+        let (un, uv) = bm.emit_prim(rm, PrimOp::ArrayConcat, &[arr, arr], arr_f.clone(), sp())?;
+        let (_, lv) = bm.emit_prim(rm, PrimOp::ArrayLen, &[uv], f_int(), sp())?;
+        let (_, z0) = bm.emit_const(rm, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (_, cond) = bm.emit_prim(rm, PrimOp::Lt, &[z0, lv], f_bool(), sp())?;
+        let (be, pe) = bm.create_region(
+            RegionKind::GammaBranch,
+            &[ParamSpec::new(arr_f.clone()), ParamSpec::new(out_f.clone())],
+        )?;
+        bm.set_region_results(be, &[pe[1]])?;
+        let (bl, pl) = bm.create_region(
+            RegionKind::GammaBranch,
+            &[ParamSpec::new(arr_f), ParamSpec::new(out_f.clone())],
+        )?;
+        let (_, ll) = bm.emit_prim(bl, PrimOp::ArrayLen, &[pl[0]], f_int(), sp())?;
+        let (_, l0) = bm.emit_const(bl, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (tb, tp) = bm.create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(f_int()), ParamSpec::new(out_f.clone())],
+        )?;
+        let (_, el) = bm.emit_prim(tb, PrimOp::ArrayGet, &[pl[0], tp[0]], out_f.clone(), sp())?;
+        let (_, ac) = bm.emit_prim(tb, op, &[tp[1], el], out_f.clone(), sp())?;
+        let (_, o1) = bm.emit_const(tb, ConstVal::Int(Int::one()), f_int(), sp())?;
+        let (_, i1) = bm.emit_prim(tb, PrimOp::Add, &[tp[0], o1], f_int(), sp())?;
+        let (_, tc) = bm.emit_prim(tb, PrimOp::Lt, &[i1, ll], f_bool(), sp())?;
+        bm.set_region_results(tb, &[tc, i1, ac])?;
+        let (_, to) = bm.emit_theta(bl, tb, &[l0, pl[1]], &[f_int(), out_f.clone()], sp())?;
+        bm.set_region_results(bl, &[to[1]])?;
+        let (gn, go) = bm.emit_gamma(rm, cond, &[uv, id_v], &[be, bl], &[out_f], sp())?;
         matched.push(un.0);
-        matched.push(sn.0);
-        outs.push(sv);
+        matched.push(gn.0);
+        outs.push(go[0]);
     }
-    // ConstKey hash across Unit/Bool/Rat/F64/F32/Str/Bytes/Atom
-    let _ = (ea, psm[5], f_f64());
-    let (_, u_c) = bm.emit_const(rm, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp())?;
-    let (_, s_c) = bm.emit_const(rm, ConstVal::Str("a".to_owned()), f_str(), sp())?;
-    let (_, f64_c) = bm.emit_const(rm, ConstVal::F64(CanonF64::new(1.5)), f_f64(), sp())?;
-    let (_, at_c) = bm.emit_const(
-        rm,
-        ConstVal::Atom(interner.intern("x")),
-        EdgeFact::typed(ZirType::Atom(None)),
-        sp(),
-    )?;
-    let (_, set_a) = bm.emit_prim(
-        rm,
-        PrimOp::SetMake,
-        &[u_c, bf, r0, f64_c, f32o, s_c, eb, at_c],
-        EdgeFact::typed(ZirType::Set(Box::new(ZirType::Unknown))),
-        sp(),
-    )?;
-    let (_, set_b) = bm.emit_prim(
-        rm,
-        PrimOp::SetMake,
-        &[c1],
-        EdgeFact::typed(ZirType::Set(Box::new(ZirType::Unknown))),
-        sp(),
-    )?;
-    let (su, suv) = bm.emit_prim(
-        rm,
-        PrimOp::SetUnion,
-        &[set_a, set_b],
-        EdgeFact::typed(ZirType::Set(Box::new(ZirType::Unknown))),
-        sp(),
-    )?;
-    let add_i = emit_bin_lam(&mut bm, rm, PrimOp::Add, ZirType::Int)?;
-    let (sn_su, sv_su) = bm.emit_prim(
-        rm,
-        PrimOp::PrefixScan,
-        &[suv, fl16, add_i, c0],
-        f_int(),
-        sp(),
-    )?;
-    matched.push(su.0);
-    matched.push(sn_su.0);
-    outs.push(sv_su);
 
     let (_, tup_m) = bm.emit_prim(rm, PrimOp::TupleMake, &outs, EdgeFact::default(), sp())?;
     bm.set_region_results(rm, &[tup_m])?;

@@ -1,23 +1,27 @@
 //! Group B1 laws (Laws 7–9): `EmptyFold`, `SingletonFold`, and `FoldDisjointUnion`
-//! (strictly guarded against IEEE-754 float reassociation).
+//! (strictly guarded against IEEE-754 float reassociation and never treating
+//! `PrimOp::PrefixScan` as a scalar fold).
 
 use std::hash::{Hash, Hasher};
 
-use zed_hash::FxHashSet;
-use zed_span::Span;
+use zed_num::Int;
 use zed_verify::AlgebraLawId;
-use zed_zir::{ConstVal, EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
+use zed_zir::{
+    ConstVal, EdgeFact, IdSpan, NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId, ZirModule,
+    ZirType,
+};
 
 use crate::fold_plan::{Determinism, FoldCarrier};
 use crate::fold_plan_zir_map::init_is_identity;
 
-use super::clone::{inline_region_into, node_span};
+use super::clone::{inline_region_into, node_span, set_region_results};
 use super::group_a1::collect_prim_nodes;
 use super::group_b1_scan::{simplify_singleton_step, singleton_step_fact};
 use super::group_b2::{
-    classify_scan_monoid, collect_theta_nodes, const_i64, is_collection_type,
-    is_concrete_non_atom_type, static_empty_collection,
+    classify_prim_monoid, collect_theta_nodes, const_i64, is_collection_type,
+    is_concrete_non_atom_type, is_nonempty_array_cond, prim_inputs, static_empty_collection,
 };
+use super::group_c1b::{emit_fold_loop_branch, match_fold_branches};
 use super::guards::{
     debug_filter_allows, is_float_type, is_pure_total_node, static_failure_atom, type_admits_atom,
     value_non_atom_pure,
@@ -54,24 +58,17 @@ pub(crate) fn apply_empty_fold(
             continue;
         };
         let out_fact = module.edge_fact(outputs[0]).cloned().unwrap_or_default();
-        let Some(repl) = (if is_collection_type(&out_fact.ty) {
-            let make_op = if empty_op == PrimOp::SeqMake {
-                PrimOp::SeqMake
-            } else {
-                PrimOp::ArrayMake
-            };
-            Some(
-                batch
-                    .emit_prim(module, rid, Some(nid), make_op, &[], out_fact, sp)
-                    .1,
-            )
-        } else if is_concrete_non_atom_type(&out_fact.ty) {
-            inputs.get(3).map(|&init_val| batch.resolve(init_val))
-        } else {
-            None
-        }) else {
+        if !is_collection_type(&out_fact.ty) {
             continue;
+        }
+        let make_op = if empty_op == PrimOp::SeqMake {
+            PrimOp::SeqMake
+        } else {
+            PrimOp::ArrayMake
         };
+        let repl = batch
+            .emit_prim(module, rid, Some(nid), make_op, &[], out_fact, sp)
+            .1;
         batch.substitute(outputs[0], repl);
         batch.mark_dead(nid);
         batch.record_fire(
@@ -129,15 +126,14 @@ fn try_singleton_scan_one(
         return;
     }
     let out_fact = module.edge_fact(outputs[0]).cloned().unwrap_or_default();
-    let is_coll = is_collection_type(&out_fact.ty);
-    if exclusive && !is_coll {
+    if !is_collection_type(&out_fact.ty) {
         return;
     }
     let elem_fact = module.edge_fact(elem).cloned().unwrap_or_default();
     if !singleton_inputs_non_atom(module, idx, elem, &elem_fact, &inputs, exclusive) {
         return;
     }
-    let Some(step_fact) = singleton_step_fact(&out_fact, &elem_fact, is_coll) else {
+    let Some(step_fact) = singleton_step_fact(&out_fact, &elem_fact, true) else {
         return;
     };
     let x = batch.resolve(elem);
@@ -157,13 +153,9 @@ fn try_singleton_scan_one(
     ) else {
         return;
     };
-    let repl = if is_coll {
-        batch
-            .emit_prim(module, rid, Some(nid), make_op, &[val], out_fact, sp)
-            .1
-    } else {
-        val
-    };
+    let repl = batch
+        .emit_prim(module, rid, Some(nid), make_op, &[val], out_fact, sp)
+        .1;
     batch.substitute(outputs[0], repl);
     batch.mark_dead(nid);
     batch.record_fire(
@@ -242,18 +234,27 @@ fn apply_singleton_theta(
 }
 
 /// Law 9 (`FoldDisjointUnion`): `fold(A ⊔ B, ⊕, z) ≡ fold(A, ⊕, z) ⊕ fold(B, ⊕, z)`
-/// for exact associative monoids ONLY (NEVER reassociates IEEE `f64`/`f32`).
+/// over genuine `Gamma`+`Theta` array folds for exact associative monoids ONLY
+/// (NEVER reassociates IEEE `f64`/`f32` and NEVER matches `PrimOp::PrefixScan`).
 pub(crate) fn apply_fold_disjoint_union(
     module: &mut ZirModule,
     idx: &ModuleIndex,
     config: &LawConfig,
     batch: &mut RewriteBatch,
 ) {
-    for (rid, nid) in collect_prim_nodes(module, PrimOp::PrefixScan) {
+    let mut gammas = Vec::new();
+    for (rid, reg) in module.regions.iter_enumerated() {
+        for &nid in &reg.nodes {
+            if let Some(NodeKind::Gamma { branches }) = module.nodes.get(nid).map(|n| n.kind) {
+                gammas.push((rid, nid, branches));
+            }
+        }
+    }
+    for (rid, nid, branches) in gammas {
         if !batch.can_visit(nid) {
             continue;
         }
-        try_fold_disjoint_one(module, idx, config, batch, rid, nid);
+        try_fold_disjoint_one(module, idx, config, batch, rid, nid, branches);
     }
 }
 
@@ -264,21 +265,17 @@ fn try_fold_disjoint_one(
     batch: &mut RewriteBatch,
     rid: RegionId,
     nid: NodeId,
+    branches: IdSpan,
 ) {
     let inputs = module.node_inputs(nid).unwrap_or(&[]).to_vec();
     let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
-    let Some((out_fact, comb_prim, idempotent, u_nid)) =
-        match_fold_disjoint(module, idx, config, &inputs, &outputs)
+    let Some((out_fact, comb_prim, u_nid)) =
+        match_gamma_theta_fold(module, idx, config, branches, &inputs, &outputs)
     else {
         return;
     };
     let u_in = module.node_inputs(u_nid).unwrap_or(&[]).to_vec();
     let sp_n = node_span(module, nid);
-    let Some(NodeKind::Prim(u_op @ (PrimOp::ArrayConcat | PrimOp::SeqConcat | PrimOp::SetUnion))) =
-        module.nodes.get(u_nid).map(|n| n.kind)
-    else {
-        return;
-    };
     if batch.is_dead(u_nid)
         || u_in.len() != 2
         || !is_pure_total_node(module, idx, u_nid)
@@ -290,45 +287,143 @@ fn try_fold_disjoint_one(
     {
         return;
     }
-    let set_safe = u_op != PrimOp::SetUnion
-        || idempotent
-        || static_disjoint_sets(module, idx, u_in[0], u_in[1]);
-    if !set_safe {
-        return;
-    }
+    let arr_ty = EdgeFact::typed(ZirType::Array(Box::new(out_fact.ty.clone())));
+    let res_ty = EdgeFact::typed(out_fact.ty.clone());
+    let ctx = FoldEmitCtx {
+        rid,
+        anchor: nid,
+        comb_prim,
+        arr_fact: &arr_ty,
+        res_fact: &res_ty,
+        sp: sp_n,
+    };
     emit_split_fold(
-        module, idx, batch, rid, nid, u_nid, &inputs, &u_in, outputs[0], out_fact, comb_prim, sp_n,
+        module,
+        batch,
+        &ctx,
+        u_nid,
+        &out_fact,
+        (inputs[2], u_in[0], u_in[1], outputs[0]),
     );
 }
 
-fn match_fold_disjoint(
-    module: &ZirModule,
+fn match_gamma_theta_fold(
+    m: &ZirModule,
     idx: &ModuleIndex,
     config: &LawConfig,
+    branches: IdSpan,
     inputs: &[ValueId],
     outputs: &[ValueId],
-) -> Option<(EdgeFact, PrimOp, bool, NodeId)> {
-    if inputs.len() != 4 || outputs.len() != 1 {
+) -> Option<(EdgeFact, PrimOp, NodeId)> {
+    if inputs.len() != 3 || outputs.len() != 1 {
         return None;
     }
-    let out_fact = module.edge_fact(outputs[0]).cloned().unwrap_or_default();
-    let flags = const_i64(module, idx, inputs[1]).unwrap_or(0);
-    if !is_concrete_non_atom_type(&out_fact.ty)
-        || is_collection_type(&out_fact.ty)
-        || is_float_type(&out_fact.ty)
-        || (flags & SCAN_FLAG_HAS_INIT) == 0
+    let (cond, src, z) = (inputs[0], inputs[1], inputs[2]);
+    let brs = m.gamma_branches(branches)?;
+    let out_fact = m.edge_fact(outputs[0]).cloned().unwrap_or_default();
+    if brs.len() != 2 || !is_concrete_non_atom_type(&out_fact.ty) || is_float_type(&out_fact.ty) {
+        return None;
+    }
+    if !matches!(m.edge_fact(src).map(|f| &f.ty), Some(ZirType::Array(inner)) if **inner == out_fact.ty)
     {
         return None;
     }
-    let (spec, comb_prim) = classify_scan_monoid(module, idx, inputs[2], flags, &out_fact.ty)?;
+    let u_nid = idx.producer(src)?;
+    if prim_inputs(m, u_nid, PrimOp::ArrayConcat).is_none()
+        || !is_nonempty_array_cond(m, idx, cond, src)
+    {
+        return None;
+    }
+    let comb_prim = match_fold_branches(m, idx, brs[0], brs[1])?;
+    let (spec, prim) = classify_prim_monoid(comb_prim, &out_fact.ty)?;
     let ok = spec.props.associative
         && spec.props.exact
         && !(matches!(config.determinism, Determinism::BitIdentical)
             && matches!(spec.carrier, FoldCarrier::F64 | FoldCarrier::F32))
-        && init_is_identity(module, inputs[3], spec.identity);
-    ok.then(|| idx.producer(inputs[0]))
-        .flatten()
-        .map(|u_nid| (out_fact, comb_prim, spec.props.idempotent, u_nid))
+        && init_is_identity(m, z, spec.identity);
+    ok.then_some((out_fact, prim, u_nid))
+}
+
+pub(crate) struct FoldEmitCtx<'a> {
+    pub(crate) rid: RegionId,
+    pub(crate) anchor: NodeId,
+    pub(crate) comb_prim: PrimOp,
+    pub(crate) arr_fact: &'a EdgeFact,
+    pub(crate) res_fact: &'a EdgeFact,
+    pub(crate) sp: zed_span::Span,
+}
+
+fn emit_split_fold(
+    m: &mut ZirModule,
+    b: &mut RewriteBatch,
+    ctx: &FoldEmitCtx<'_>,
+    u_nid: NodeId,
+    out_fact: &EdgeFact,
+    vals: (ValueId, ValueId, ValueId, ValueId),
+) {
+    let (z_raw, u0, u1, out_v) = vals;
+    let (z_v, ua, ub) = (b.resolve(z_raw), b.resolve(u0), b.resolve(u1));
+    b.downgrade_unique(m, z_v);
+    b.downgrade_unique(m, ua);
+    b.downgrade_unique(m, ub);
+    let fa = emit_gamma_theta_fold(m, b, ctx, ua, z_v);
+    let fb = emit_gamma_theta_fold(m, b, ctx, ub, z_v);
+    let (_, comb) = b.emit_prim(
+        m,
+        ctx.rid,
+        Some(ctx.anchor),
+        ctx.comb_prim,
+        &[fa, fb],
+        out_fact.clone(),
+        ctx.sp,
+    );
+    b.substitute(out_v, comb);
+    b.mark_dead(ctx.anchor);
+    b.add_matched(u_nid);
+    let detail = LawWitnessDetail::Distribute {
+        root: ctx.anchor.0,
+        child: u_nid.0,
+    };
+    b.record_fire(ctx.anchor, AlgebraLawId::FoldDisjointUnion, detail, None);
+}
+
+fn emit_gamma_theta_fold(
+    m: &mut ZirModule,
+    b: &mut RewriteBatch,
+    ctx: &FoldEmitCtx<'_>,
+    arr: ValueId,
+    z_v: ValueId,
+) -> ValueId {
+    let (int_f, bool_f) = (
+        EdgeFact::typed(ZirType::Int),
+        EdgeFact::typed(ZirType::Bool),
+    );
+    let (r, a, sp) = (ctx.rid, Some(ctx.anchor), ctx.sp);
+    let (_, len_v) = b.emit_prim(m, r, a, PrimOp::ArrayLen, &[arr], int_f.clone(), sp);
+    let (_, c0) = b.emit_const(m, r, a, ConstVal::Int(Int::zero()), int_f.clone(), sp);
+    let (_, cond) = b.emit_prim(m, r, a, PrimOp::Lt, &[c0, len_v], bool_f.clone(), sp);
+    let (br_empty, pe) = b.create_region(
+        m,
+        RegionKind::GammaBranch,
+        &[ctx.arr_fact.clone(), ctx.res_fact.clone()],
+    );
+    set_region_results(m, br_empty, vec![pe[1]]);
+    let br_loop = emit_fold_loop_branch(m, b, ctx, &int_f, &bool_f);
+    let br_start = u32::try_from(m.region_pool.len()).unwrap_or(u32::MAX);
+    m.region_pool.extend([br_empty, br_loop]);
+    let kind = NodeKind::Gamma {
+        branches: IdSpan::new(br_start, 2),
+    };
+    b.emit_node(
+        m,
+        r,
+        a,
+        kind,
+        &[cond, arr, z_v],
+        std::slice::from_ref(ctx.res_fact),
+        sp,
+    )
+    .1[0]
 }
 
 #[derive(PartialEq, Eq)]
@@ -351,92 +446,6 @@ impl Hash for ConstKey<'_> {
     }
 }
 
-fn static_disjoint_sets(module: &ZirModule, idx: &ModuleIndex, a: ValueId, b: ValueId) -> bool {
-    let const_elems = |vid: ValueId| -> Option<Vec<&ConstVal>> {
-        let p = idx.producer(vid)?;
-        let NodeKind::Prim(PrimOp::SetMake) = module.nodes.get(p)?.kind else {
-            return None;
-        };
-        let mut vals = Vec::new();
-        for &e in module.node_inputs(p)? {
-            vals.push(idx.const_of(module, e)?);
-        }
-        Some(vals)
-    };
-    let (Some(sa), Some(sb)) = (const_elems(a), const_elems(b)) else {
-        return false;
-    };
-    let sb_set: FxHashSet<ConstKey<'_>> = sb.into_iter().map(ConstKey).collect();
-    sa.into_iter().all(|ca| !sb_set.contains(&ConstKey(ca)))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "emits split PrefixScan pair and exact monoid combiner for Law 9"
-)]
-fn emit_split_fold(
-    module: &mut ZirModule,
-    idx: &ModuleIndex,
-    batch: &mut RewriteBatch,
-    rid: RegionId,
-    nid: NodeId,
-    u_nid: NodeId,
-    inputs: &[ValueId],
-    u_in: &[ValueId],
-    out_v: ValueId,
-    out_fact: EdgeFact,
-    comb_prim: PrimOp,
-    sp_n: Span,
-) {
-    let (fv, sv, iv) = (
-        batch.resolve(inputs[1]),
-        batch.resolve(inputs[2]),
-        batch.resolve(inputs[3]),
-    );
-    let (ua, ub) = (batch.resolve(u_in[0]), batch.resolve(u_in[1]));
-    for v in [fv, sv, iv] {
-        batch.downgrade_unique(module, v);
-    }
-    if !idx.is_single_use(inputs[0]) {
-        batch.downgrade_unique(module, ua);
-        batch.downgrade_unique(module, ub);
-    }
-    let (_, fa) = batch.emit_prim(
-        module,
-        rid,
-        Some(nid),
-        PrimOp::PrefixScan,
-        &[ua, fv, sv, iv],
-        out_fact.clone(),
-        sp_n,
-    );
-    let (_, fb) = batch.emit_prim(
-        module,
-        rid,
-        Some(nid),
-        PrimOp::PrefixScan,
-        &[ub, fv, sv, iv],
-        out_fact.clone(),
-        sp_n,
-    );
-    let (_, comb) = batch.emit_prim(module, rid, Some(nid), comb_prim, &[fa, fb], out_fact, sp_n);
-    batch.substitute(out_v, comb);
-    batch.mark_dead(nid);
-    batch.add_matched(u_nid);
-    if idx.is_single_use(inputs[0]) {
-        batch.mark_dead(u_nid);
-    }
-    batch.record_fire(
-        nid,
-        AlgebraLawId::FoldDisjointUnion,
-        LawWitnessDetail::Distribute {
-            root: nid.0,
-            child: u_nid.0,
-        },
-        None,
-    );
-}
-
 fn static_singleton_collection(
     module: &ZirModule,
     idx: &ModuleIndex,
@@ -449,28 +458,4 @@ fn static_singleton_collection(
     };
     let inputs = module.node_inputs(prod)?;
     (inputs.len() == 1).then(|| (op, inputs[0]))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zed_intern::SymId;
-    use zed_num::{CanonF32, CanonF64, Int, Rat};
-
-    #[test]
-    fn const_key_hashes_all_const_val_variants() {
-        let vals = [
-            ConstVal::Unit,
-            ConstVal::Bool(true),
-            ConstVal::Int(Int::from(7)),
-            ConstVal::Rat(Rat::from_int(Int::from(3))),
-            ConstVal::F64(CanonF64::new(1.5)),
-            ConstVal::F32(CanonF32::new(2.5)),
-            ConstVal::Str("hi".to_owned()),
-            ConstVal::Bytes(vec![1, 2]),
-            ConstVal::Atom(SymId(4)),
-        ];
-        let set: FxHashSet<ConstKey<'_>> = vals.iter().map(ConstKey).collect();
-        assert_eq!(set.len(), vals.len());
-    }
 }

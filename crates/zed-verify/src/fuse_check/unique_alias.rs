@@ -5,8 +5,8 @@ use zed_ds::Id;
 use zed_hash::FxHashMap;
 use zed_zir::reuse_loop::prim_is_non_retaining_read;
 use zed_zir::{
-    AliasClass, ApplyTarget, NodeId, NodeKind, RegionId, RegionKind, ValueId, ValueOrigin,
-    ZirModule,
+    AliasClass, ApplyTarget, NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId, ValueOrigin,
+    ZirModule, ZirType,
 };
 
 use super::index::{collect_child_regions, node_ins};
@@ -87,7 +87,7 @@ fn collect_use_sites(module: &ZirModule, sites: &mut FxHashMap<ValueId, Vec<UseS
             }
             for (slot, &iv) in node_ins(module, nid).iter().enumerate() {
                 if let Some(list) = sites.get_mut(&iv) {
-                    let site = if is_borrowed_read_slot(kind, slot) {
+                    let site = if is_borrowed_read_slot(module, iv, kind, slot) {
                         UseSite::Borrowed(rid, pos)
                     } else {
                         UseSite::Consuming(Some(rid), pos)
@@ -196,9 +196,47 @@ fn build_region_owners(module: &ZirModule) -> RegionOwners {
     }
 }
 
-fn is_borrowed_read_slot(kind: Option<NodeKind>, slot: usize) -> bool {
+fn is_atom_inspection_op(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::AtomTag | PrimOp::AtomIs(_) | PrimOp::IsAnyAtom | PrimOp::AtomPayload
+    )
+}
+
+fn value_may_be_atom(module: &ZirModule, vid: ValueId) -> bool {
+    if let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(vid).map(|v| v.origin)
+        && matches!(
+            module.nodes.get(node).map(|n| n.kind),
+            Some(NodeKind::Prim(PrimOp::AtomWrap(_)))
+        )
+    {
+        return true;
+    }
+    let Some(fact) = module.edge_fact(vid) else {
+        return true;
+    };
+    let mut stack = vec![&fact.ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            ZirType::Atom(_) | ZirType::Unknown => return true,
+            ZirType::Union(elems) => stack.extend(elems.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_borrowed_read_slot(
+    module: &ZirModule,
+    vid: ValueId,
+    kind: Option<NodeKind>,
+    slot: usize,
+) -> bool {
     match kind {
-        Some(NodeKind::Prim(op)) => prim_is_non_retaining_read(op, slot),
+        Some(NodeKind::Prim(op)) => {
+            prim_is_non_retaining_read(op, slot)
+                && (is_atom_inspection_op(op) || !value_may_be_atom(module, vid))
+        }
         Some(NodeKind::Apply {
             target: ApplyTarget::Indirect,
         }) => slot == 0,

@@ -180,16 +180,8 @@ fn fn_type(params: Vec<ZirType>, results: Vec<ZirType>) -> EdgeFact {
 fn emit_id_fn(b: &mut ModuleBuilder, rid: RegionId) -> Result<ValueId, Box<dyn Error>> {
     let (lr, lp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(f_int())])?;
     b.set_region_results(lr, &[lp[0]])?;
-    Ok(b.emit_lambda(
-        rid,
-        lr,
-        1,
-        1,
-        &[],
-        fn_type(vec![ZirType::Int], vec![ZirType::Int]),
-        sp(),
-    )?
-    .1)
+    let ty = fn_type(vec![ZirType::Int], vec![ZirType::Int]);
+    Ok(b.emit_lambda(rid, lr, 1, 1, &[], ty, sp())?.1)
 }
 
 fn emit_affine_fn(
@@ -203,16 +195,8 @@ fn emit_affine_fn(
     let (_, m) = b.emit_prim(lr, PrimOp::Mul, &[lp[0], s], f_int(), sp())?;
     let (_, a) = b.emit_prim(lr, PrimOp::Add, &[m, o], f_int(), sp())?;
     b.set_region_results(lr, &[a])?;
-    Ok(b.emit_lambda(
-        rid,
-        lr,
-        1,
-        1,
-        &[],
-        fn_type(vec![ZirType::Int], vec![ZirType::Int]),
-        sp(),
-    )?
-    .1)
+    let ty = fn_type(vec![ZirType::Int], vec![ZirType::Int]);
+    Ok(b.emit_lambda(rid, lr, 1, 1, &[], ty, sp())?.1)
 }
 
 fn emit_pred_gt(
@@ -227,10 +211,8 @@ fn emit_pred_gt(
     let (_, cmp) = b.emit_prim(lr, PrimOp::Gt, &[lp[arg_idx], ck], f_bool(), sp())?;
     b.set_region_results(lr, &[cmp])?;
     let ty = fn_type(vec![ZirType::Int; arity], vec![ZirType::Bool]);
-    Ok(
-        b.emit_lambda(rid, lr, u32::try_from(arity)?, 1, &[], ty, sp())?
-            .1,
-    )
+    let ar = u32::try_from(arity)?;
+    Ok(b.emit_lambda(rid, lr, ar, 1, &[], ty, sp())?.1)
 }
 
 fn emit_binop_fn(
@@ -257,13 +239,54 @@ fn emit_int_fold(
     flags: i64,
     op: PrimOp,
     init: i64,
+    out_fact: EdgeFact,
 ) -> Result<ValueId, Box<dyn Error>> {
-    let fl = c_int(b, rid, flags)?;
-    let step = emit_binop_fn(b, rid, op, ZirType::Int)?;
-    let z = c_int(b, rid, init)?;
+    let (fl, step, z) = (
+        c_int(b, rid, flags)?,
+        emit_binop_fn(b, rid, op, ZirType::Int)?,
+        c_int(b, rid, init)?,
+    );
+    Ok(b.emit_prim(
+        rid,
+        PrimOp::PrefixScan,
+        &[coll, fl, step, z],
+        out_fact,
+        sp(),
+    )?
+    .1)
+}
+
+fn emit_gamma_theta_int_fold(
+    b: &mut ModuleBuilder,
+    rid: RegionId,
+    arr: ValueId,
+    op: PrimOp,
+    init: i64,
+) -> Result<ValueId, Box<dyn Error>> {
+    let (_, len_v) = b.emit_prim(rid, PrimOp::ArrayLen, &[arr], f_int(), sp())?;
+    let (c0, z) = (c_int(b, rid, 0)?, c_int(b, rid, init)?);
+    let (_, cond) = b.emit_prim(rid, PrimOp::Lt, &[c0, len_v], f_bool(), sp())?;
+    let ps = [ParamSpec::new(f_arr_int()), ParamSpec::new(f_int())];
+    let (br_e, pe) = b.create_region(RegionKind::GammaBranch, &ps)?;
+    b.set_region_results(br_e, &[pe[1]])?;
+    let (br_l, pl) = b.create_region(RegionKind::GammaBranch, &ps)?;
+    let (_, ll) = b.emit_prim(br_l, PrimOp::ArrayLen, &[pl[0]], f_int(), sp())?;
+    let l0 = c_int(b, br_l, 0)?;
+    let (tb, tp) = b.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+    )?;
+    let (_, el) = b.emit_prim(tb, PrimOp::ArrayGet, &[pl[0], tp[0]], f_int(), sp())?;
+    let (_, ac) = b.emit_prim(tb, op, &[tp[1], el], f_int(), sp())?;
+    let o1 = c_int(b, tb, 1)?;
+    let (_, i1) = b.emit_prim(tb, PrimOp::Add, &[tp[0], o1], f_int(), sp())?;
+    let (_, tc) = b.emit_prim(tb, PrimOp::Lt, &[i1, ll], f_bool(), sp())?;
+    b.set_region_results(tb, &[tc, i1, ac])?;
+    let (_, to) = b.emit_theta(br_l, tb, &[l0, pl[1]], &[f_int(), f_int()], sp())?;
+    b.set_region_results(br_l, &[to[1]])?;
     Ok(
-        b.emit_prim(rid, PrimOp::PrefixScan, &[coll, fl, step, z], f_int(), sp())?
-            .1,
+        b.emit_gamma(rid, cond, &[arr, z], &[br_e, br_l], &[f_int()], sp())?
+            .1[0],
     )
 }
 
@@ -384,35 +407,27 @@ fn roundtrip_group_b(
     // Law 7: EmptyFold
     {
         let mut b = ModuleBuilder::new();
-        let (fid, rid, _) = b.begin_function(f, &[], true, sp())?;
-        b.set_entry(fid);
+        let (rid, _) = begin_entry(&mut b, f, &[])?;
         let (_, emp) = b.emit_prim(rid, PrimOp::ArrayMake, &[], f_arr_int(), sp())?;
-        let out = emit_int_fold(&mut b, rid, emp, 16, PrimOp::Add, 0)?;
+        let out = emit_int_fold(&mut b, rid, emp, 16, PrimOp::Add, 0, f_arr_int())?;
         b.set_region_results(rid, &[out])?;
         check_roundtrip_law(&b.finish(), interner, AlgebraLawId::EmptyFold, cfg, cov)?;
     }
     // Law 8: SingletonFold
     {
         let mut b = ModuleBuilder::new();
-        let (fid, rid, ps) = b.begin_function(f, &[ParamSpec::new(f_int())], true, sp())?;
-        b.set_entry(fid);
+        let (rid, ps) = begin_entry(&mut b, f, &[f_int()])?;
         let (_, sng) = b.emit_prim(rid, PrimOp::ArrayMake, &[ps[0]], f_arr_int(), sp())?;
-        let out = emit_int_fold(&mut b, rid, sng, 16, PrimOp::Add, 0)?;
+        let out = emit_int_fold(&mut b, rid, sng, 16, PrimOp::Add, 0, f_arr_int())?;
         b.set_region_results(rid, &[out])?;
         check_roundtrip_law(&b.finish(), interner, AlgebraLawId::SingletonFold, cfg, cov)?;
     }
-    // Law 9: FoldDisjointUnion
+    // Law 9: FoldDisjointUnion (canonical Gamma+Theta array fold over ArrayConcat)
     {
         let mut b = ModuleBuilder::new();
-        let (fid, rid, ps) = b.begin_function(
-            f,
-            &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_arr_int())],
-            true,
-            sp(),
-        )?;
-        b.set_entry(fid);
+        let (rid, ps) = begin_entry(&mut b, f, &[f_arr_int(), f_arr_int()])?;
         let (_, cat) = b.emit_prim(rid, PrimOp::ArrayConcat, &[ps[0], ps[1]], f_arr_int(), sp())?;
-        let out = emit_int_fold(&mut b, rid, cat, 16 | (1 << 5), PrimOp::Add, 0)?;
+        let out = emit_gamma_theta_int_fold(&mut b, rid, cat, PrimOp::Add, 0)?;
         b.set_region_results(rid, &[out])?;
         check_roundtrip_law(
             &b.finish(),
@@ -425,11 +440,10 @@ fn roundtrip_group_b(
     // Law 10: MapReduceFusion
     {
         let mut b = ModuleBuilder::new();
-        let (fid, rid, ps) = b.begin_function(f, &[ParamSpec::new(f_arr_int())], true, sp())?;
-        b.set_entry(fid);
+        let (rid, ps) = begin_entry(&mut b, f, &[f_arr_int()])?;
         let (id, vf) = (emit_id_fn(&mut b, rid)?, emit_affine_fn(&mut b, rid, 2, 0)?);
         let (rn, rv) = b.emit_prim(rid, PrimOp::Reindex, &[ps[0], id, vf], f_arr_int(), sp())?;
-        let out = emit_int_fold(&mut b, rid, rv, 16, PrimOp::Add, 0)?;
+        let out = emit_int_fold(&mut b, rid, rv, 16, PrimOp::Add, 0, f_arr_int())?;
         b.set_region_results(rid, &[out])?;
         let mut m = b.finish();
         m.remaps.push(reindex_meta(rn, interner, 1, 0, true));
@@ -438,8 +452,7 @@ fn roundtrip_group_b(
     // Law 11: DeadPruning
     {
         let mut b = ModuleBuilder::new();
-        let (fid, rid, ps) = b.begin_function(f, &[ParamSpec::new(f_int())], true, sp())?;
-        b.set_entry(fid);
+        let (rid, ps) = begin_entry(&mut b, f, &[f_int()])?;
         let c1 = c_int(&mut b, rid, 1)?;
         let _dead = b.emit_prim(rid, PrimOp::Add, &[ps[0], c1], f_int(), sp())?;
         b.set_region_results(rid, &[ps[0]])?;
@@ -506,7 +519,7 @@ fn roundtrip_group_c(
             EdgeFact::typed(ZirType::Range(Box::new(ZirType::Int))),
             sp(),
         )?;
-        let out = emit_int_fold(&mut b, rid, rng, 16, PrimOp::Add, 0)?;
+        let out = emit_int_fold(&mut b, rid, rng, 16, PrimOp::Add, 0, f_arr_int())?;
         b.set_region_results(rid, &[out])?;
         check_roundtrip_law(
             &b.finish(),
@@ -552,8 +565,7 @@ fn roundtrip_group_c(
     // Law 17: ElseRecovery
     {
         let mut b = ModuleBuilder::new();
-        let (fid, rid, ps) = b.begin_function(f, &[ParamSpec::new(f_int())], true, sp())?;
-        b.set_entry(fid);
+        let (rid, ps) = begin_entry(&mut b, f, &[f_int()])?;
         let (eb, _) = b.create_region(RegionKind::ElseBody, &[ParamSpec::new(f_int())])?;
         let (_, a) = b.emit_const(eb, ConstVal::Atom(err), f_err.clone(), sp())?;
         b.set_region_results(eb, &[a])?;
@@ -564,26 +576,18 @@ fn roundtrip_group_c(
         let c1 = c_int(&mut b, eh, 1)?;
         let (_, s) = b.emit_prim(eh, PrimOp::Add, &[hp[1], c1], f_int(), sp())?;
         b.set_region_results(eh, &[s])?;
-        let (_, out) = b.emit_else_handle(
-            rid,
-            eb,
-            &[ElseArm {
-                atom: err,
-                handler: eh,
-            }],
-            None,
-            &[ps[0]],
-            &[f_int()],
-            sp(),
-        )?;
+        let arm = [ElseArm {
+            atom: err,
+            handler: eh,
+        }];
+        let (_, out) = b.emit_else_handle(rid, eb, &arm, None, &[ps[0]], &[f_int()], sp())?;
         b.set_region_results(rid, &[out[0]])?;
         check_roundtrip_law(&b.finish(), interner, AlgebraLawId::ElseRecovery, cfg, cov)?;
     }
     // Law 18: ConditionalCommuting
     {
         let mut b = ModuleBuilder::new();
-        let (fid, rid, ps) = b.begin_function(f, &[ParamSpec::new(f_bool())], true, sp())?;
-        b.set_entry(fid);
+        let (rid, ps) = begin_entry(&mut b, f, &[f_bool()])?;
         let (bf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
         let c1 = c_int(&mut b, bf, 1)?;
         b.set_region_results(bf, &[c1])?;
@@ -610,13 +614,11 @@ fn roundtrip_group_d(
     cfg: &LawConfig,
     cov: &mut BTreeSet<AlgebraLawId>,
 ) -> TestRes {
-    let f = interner.intern("f");
-    let port = interner.intern("io");
+    let (f, port) = (interner.intern("f"), interner.intern("io"));
     // Law 19: EmptySingletonFam
     {
         let mut b = ModuleBuilder::new();
-        let (fid, rid, ps) = b.begin_function(f, &[ParamSpec::new(f_arr_int())], true, sp())?;
-        b.set_entry(fid);
+        let (rid, ps) = begin_entry(&mut b, f, &[f_arr_int()])?;
         let (_, emp) = b.emit_prim(rid, PrimOp::ArrayMake, &[], f_arr_int(), sp())?;
         let (_, out) = b.emit_prim(rid, PrimOp::ArrayConcat, &[emp, ps[0]], f_arr_int(), sp())?;
         b.set_region_results(rid, &[out])?;
@@ -631,8 +633,7 @@ fn roundtrip_group_d(
     // Law 20: DiscardFamFusion
     {
         let mut b = ModuleBuilder::new();
-        let (fid, rid, _) = b.begin_function(f, &[], true, sp())?;
-        b.set_entry(fid);
+        let (rid, _) = begin_entry(&mut b, f, &[])?;
         let (k1, v1) = (c_int(&mut b, rid, 1)?, c_int(&mut b, rid, 100)?);
         let (k2, v2) = (c_int(&mut b, rid, 2)?, c_int(&mut b, rid, 5)?);
         let (_, mm) = b.emit_prim(rid, PrimOp::MapMake, &[k1, v1, k2, v2], f_map_int(), sp())?;
@@ -646,8 +647,7 @@ fn roundtrip_group_d(
     // Law 21: JoinEquivalence
     {
         let mut b = ModuleBuilder::new();
-        let (fid, rid, ps) = b.begin_function(f, &[ParamSpec::new(f_map_int())], true, sp())?;
-        b.set_entry(fid);
+        let (rid, ps) = begin_entry(&mut b, f, &[f_map_int()])?;
         let (_, emp) = b.emit_prim(rid, PrimOp::MapMake, &[], f_map_int(), sp())?;
         let fl = c_int(&mut b, rid, 16)?;
         let (_, out) = b.emit_prim(rid, PrimOp::Join3, &[emp, ps[0], fl], f_map_int(), sp())?;
@@ -763,8 +763,7 @@ fn roundtrip_group_d(
         (AlgebraLawId::RankPassBijection, 2),
     ] {
         let mut b = ModuleBuilder::new();
-        let (fid, rid, ps) = b.begin_function(f, &[ParamSpec::new(f_arr_int())], true, sp())?;
-        b.set_entry(fid);
+        let (rid, ps) = begin_entry(&mut b, f, &[f_arr_int()])?;
         let fl = c_int(&mut b, rid, sort_flag)?;
         let (_, s1) = b.emit_prim(rid, PrimOp::SeqSort, &[ps[0], fl], f_arr_int(), sp())?;
         let (_, s2) = b.emit_prim(rid, PrimOp::SeqSort, &[s1, fl], f_arr_int(), sp())?;
@@ -774,11 +773,10 @@ fn roundtrip_group_d(
     // Law 28: OrderReversalDualFold
     {
         let mut b = ModuleBuilder::new();
-        let (fid, rid, ps) = b.begin_function(f, &[ParamSpec::new(f_arr_int())], true, sp())?;
-        b.set_entry(fid);
+        let (rid, ps) = begin_entry(&mut b, f, &[f_arr_int()])?;
         let rfl = c_int(&mut b, rid, 2)?;
         let (_, rev) = b.emit_prim(rid, PrimOp::SeqSort, &[ps[0], rfl], f_arr_int(), sp())?;
-        let out = emit_int_fold(&mut b, rid, rev, 16 | (1 << 5), PrimOp::Add, 0)?;
+        let out = emit_int_fold(&mut b, rid, rev, 16 | (1 << 5), PrimOp::Add, 0, f_int())?;
         b.set_region_results(rid, &[out])?;
         check_roundtrip_law(
             &b.finish(),
@@ -983,7 +981,7 @@ fn tcb_tightened_negative_controls_for_laws_19_20_23_28() -> TestRes {
         let (rid, ps) = begin_entry(&mut b, f, std::slice::from_ref(&f_arr_u))?;
         let rfl = c_int(&mut b, rid, 2)?;
         let (_, rev) = b.emit_prim(rid, PrimOp::SeqSort, &[ps[0], rfl], f_arr_u, sp())?;
-        let out = emit_int_fold(&mut b, rid, rev, 16, op, init_val)?;
+        let out = emit_int_fold(&mut b, rid, rev, 16, op, init_val, f_int())?;
         b.set_region_results(rid, &[out])?;
         assert_both_refuse(
             &b.finish(),

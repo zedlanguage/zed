@@ -302,7 +302,7 @@ fn remaining_law_subcases_scans_joins_lookups_ports_and_sorts() -> TestResult {
         rs,
         PrimOp::PrefixScan,
         &[empty_inc, fl_incl, step_add, z0],
-        f_int(),
+        f_arr_int(),
         sp(),
     )?;
     let (_, s1) = bs.emit_prim(rs, PrimOp::ArrayMake, &[ps_s[0]], f_arr_int(), sp())?;
@@ -351,49 +351,34 @@ fn remaining_law_subcases_scans_joins_lookups_ports_and_sorts() -> TestResult {
         AlgebraLawId::SingletonFold,
         &LawConfig::release(),
     )?;
-    assert_eq!(r_sg.stats.rewrites_applied, 4);
+    // Scalar `sc_scalar_noinit` is refused; the 3 collection scans rewrite cleanly.
+    assert_eq!(r_sg.stats.rewrites_applied, 3);
 
-    // Test fast_op variants in FoldDisjointUnion (Mul=2, BitAnd=5, BitOr=6, BitXor=7, BoolAnd=8, BoolOr=9, closure=0, F64Mul=12 refused)
-    for (fast_op, ty, init_val, prim, expect_fire) in [
+    // Test monoid variants in canonical Gamma+Theta FoldDisjointUnion (F64 Mul refused)
+    for (ty, init_val, prim, expect_fire) in [
+        (ZirType::Int, ConstVal::Int(Int::one()), PrimOp::Mul, true),
         (
-            2i64,
-            ZirType::Int,
-            ConstVal::Int(Int::one()),
-            PrimOp::Mul,
-            true,
-        ),
-        (
-            5,
             ZirType::Int,
             ConstVal::Int(Int::from(-1)),
             PrimOp::BitAnd,
             true,
         ),
         (
-            6,
             ZirType::Int,
             ConstVal::Int(Int::zero()),
             PrimOp::BitOr,
             true,
         ),
         (
-            7,
             ZirType::Int,
             ConstVal::Int(Int::zero()),
             PrimOp::BitXor,
             true,
         ),
-        (8, ZirType::Bool, ConstVal::Bool(true), PrimOp::And, true),
-        (9, ZirType::Bool, ConstVal::Bool(false), PrimOp::Or, true),
+        (ZirType::Bool, ConstVal::Bool(true), PrimOp::And, true),
+        (ZirType::Bool, ConstVal::Bool(false), PrimOp::Or, true),
+        (ZirType::Int, ConstVal::Int(Int::zero()), PrimOp::Add, true),
         (
-            0,
-            ZirType::Int,
-            ConstVal::Int(Int::zero()),
-            PrimOp::Add,
-            true,
-        ),
-        (
-            12,
             ZirType::F64,
             ConstVal::F64(CanonF64::new(1.0)),
             PrimOp::Mul,
@@ -402,7 +387,7 @@ fn remaining_law_subcases_scans_joins_lookups_ports_and_sorts() -> TestResult {
     ] {
         let mut bm = ModuleBuilder::new();
         let af = EdgeFact::typed(ZirType::Array(Box::new(ty.clone())));
-        let tf = EdgeFact::typed(ty.clone());
+        let tf = EdgeFact::typed(ty);
         let (fm, rm, pm) = bm.begin_function(
             interner.intern("fop"),
             &[ParamSpec::new(af.clone()), ParamSpec::new(af.clone())],
@@ -410,17 +395,36 @@ fn remaining_law_subcases_scans_joins_lookups_ports_and_sorts() -> TestResult {
             sp(),
         )?;
         bm.set_entry(fm);
-        let (_, cat) = bm.emit_prim(rm, PrimOp::ArrayConcat, &[pm[0], pm[1]], af, sp())?;
-        let (_, fl) = bm.emit_const(
-            rm,
-            ConstVal::Int(Int::from(16 | (fast_op << 5))),
-            f_int(),
-            sp(),
-        )?;
-        let st = emit_bin_lam(&mut bm, rm, prim, ty)?;
+        let (_, cat) = bm.emit_prim(rm, PrimOp::ArrayConcat, &[pm[0], pm[1]], af.clone(), sp())?;
+        let (_, len_v) = bm.emit_prim(rm, PrimOp::ArrayLen, &[cat], f_int(), sp())?;
+        let (_, z_i) = bm.emit_const(rm, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (_, cond) = bm.emit_prim(rm, PrimOp::Lt, &[z_i, len_v], f_bool(), sp())?;
         let (_, iv) = bm.emit_const(rm, init_val, tf.clone(), sp())?;
-        let (_, out) = bm.emit_prim(rm, PrimOp::PrefixScan, &[cat, fl, st, iv], tf, sp())?;
-        bm.set_region_results(rm, &[out])?;
+        let (be, pe) = bm.create_region(
+            RegionKind::GammaBranch,
+            &[ParamSpec::new(af.clone()), ParamSpec::new(tf.clone())],
+        )?;
+        bm.set_region_results(be, &[pe[1]])?;
+        let (bl, pl) = bm.create_region(
+            RegionKind::GammaBranch,
+            &[ParamSpec::new(af), ParamSpec::new(tf.clone())],
+        )?;
+        let (_, ll) = bm.emit_prim(bl, PrimOp::ArrayLen, &[pl[0]], f_int(), sp())?;
+        let (_, l0) = bm.emit_const(bl, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (tb, tp) = bm.create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(f_int()), ParamSpec::new(tf.clone())],
+        )?;
+        let (_, el) = bm.emit_prim(tb, PrimOp::ArrayGet, &[pl[0], tp[0]], tf.clone(), sp())?;
+        let (_, ac) = bm.emit_prim(tb, prim, &[tp[1], el], tf.clone(), sp())?;
+        let (_, o1) = bm.emit_const(tb, ConstVal::Int(Int::one()), f_int(), sp())?;
+        let (_, i1) = bm.emit_prim(tb, PrimOp::Add, &[tp[0], o1], f_int(), sp())?;
+        let (_, tc) = bm.emit_prim(tb, PrimOp::Lt, &[i1, ll], f_bool(), sp())?;
+        bm.set_region_results(tb, &[tc, i1, ac])?;
+        let (_, to) = bm.emit_theta(bl, tb, &[l0, pl[1]], &[f_int(), tf.clone()], sp())?;
+        bm.set_region_results(bl, &[to[1]])?;
+        let (_, g) = bm.emit_gamma(rm, cond, &[cat, iv], &[be, bl], &[tf], sp())?;
+        bm.set_region_results(rm, &[g[0]])?;
         let r = apply_law(
             &bm.finish(),
             &interner,
