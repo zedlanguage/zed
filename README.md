@@ -2,7 +2,7 @@
   <img src="docs/assets/banner.svg" alt="Zed programming language" width="420">
 </p>
 
-# Zed Compiler & Runtime (`zed`)
+# Zed Compiler & Runtime
 
 **Zed** is a dataflow programming language built from a single core premise:
 removing the ability to read the "current" value of a mutable place turns every
@@ -20,28 +20,20 @@ partial-evaluation staging, and reactive incrementality over a 7-generator core
 > JIT == standalone stripped AOT ELF) and `O(n log n)` scaling verification.
 > Live milestone progress is tracked in [`docs/plan_dag.md`](docs/plan_dag.md)
 > (viewable interactively via [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mistakes)).
-> The complete, self-contained language specification and compiler architecture
-> lives in [`design/README.md`](design/README.md).
+> The complete, self-contained language specification lives in
+> [`design/README.md`](design/README.md), and the workspace architecture,
+> build order (`R0`–`R9`), verification discipline, and engineering standards
+> are documented in the **[Engineering Zed](https://github.com/zedlanguage/zed/wiki/Engineering-Zed)**
+> wiki page (with full coding rules in [`RUST_STANDARDS.md`](RUST_STANDARDS.md)).
 
 ---
 
-## Workspace Architecture (5-Layer Strictly Acyclic DAG)
+## Repository Layout
 
-Every crate dependency flows strictly downward, verified mechanically by
-`cargo run -p xtask -- check-dag`:
-
-| Layer | Crates | Role |
-|---|---|---|
-| **Layer 0** | `zed-span`, `zed-intern`, `zed-hash`, `zed-num`, `zed-diag`, `zed-ds` | Zero/minimal-dep foundation: `Copy` spans & `SymId` interner, framed BLAKE3 content addressing, exact `Int`/`Rat`/`CanonF64`, structured diagnostics, shared arenas & graph algorithms. |
-| **Layer 1** | `zed-syntax`, `zed-kernel`, `zed-domains`, `zed-zir` | Lexer & arena AST; small trusted 7-generator kernel evaluator; exact unbounded integer intervals, congruences & reduced products; canonical RVSDG ZIR, dominator contification & RC memory planner. |
-| **Layer 2** | `zed-types`, `zed-resolve`, `zed-check` | Hash-consed set-theoretic type arena; lexical & acyclic multi-unit resolution with capability grants & `@hash` pinning; local bidirectional checker & AST-to-ZIR elaborator. |
-| **Layer 3** | `zed-stage`, `zed-opt`, `zed-verify` | Interleaved partial evaluation (`mix`); certificate-emitting optimizer; independent zero-shared-code verifier. |
-| **Layer 4** | `zed-rt`, `zed-codegen`, `zed-driver`, `zedc` | Standalone minimal RC runtime (zero compiler dependencies); SSA Cranelift JIT/AOT + LLD backend; incremental compiler driver & prelude linker; thin `zedc` CLI. |
-| **Tooling** | `zed-benchkit`, `xtask` | Strict `O(n log n)` 1x-vs-8x scaling harness (`<= 9.0x` goal / `< 10.5x` hard ceiling); typed Rust workspace verification CLI. |
-
-Repository layout outside `crates/`:
+- [`crates/`](crates/) — 22 modular Rust crates in a strictly acyclic 5-layer DAG (see [Engineering Zed](https://github.com/zedlanguage/zed/wiki/Engineering-Zed) for the full layer map)
 - [`design/`](design/README.md) — complete 7-part language specification and compiler architecture
 - [`docs/`](docs/) — live milestone DAG ([`docs/plan_dag.md`](docs/plan_dag.md)) and project artwork
+- [`verify/lean/`](verify/lean/) — machine-checked Lean 4 (`--trust=0`) soundness proofs for certificate verification
 - [`zed/grammar/`](zed/grammar/) — PEG lexical, surface syntax, and notation grammars
 - [`zed/prelude/`](zed/prelude/) — standard Zed prelude library (`core.zed`, `math.zed`), embedded at compile time
 - [`zed/corpus/`](zed/corpus/) — 31 end-to-end reference Zed programs, input/output fixtures, and standalone Rust reference oracle (`zed/corpus/ref/`)
@@ -68,14 +60,6 @@ node ../make-no-mistakes/src/server.ts --repo . --plan docs/plan_dag.md --port 4
 ```
 
 ---
-
-## Engineering Standards
-
-All code follows [`RUST_STANDARDS.md`](RUST_STANDARDS.md):
-- Zero borrow-checker `.clone()` / `Rc` / `RefCell` / `unsafe` dodges; flat owning arenas with `Copy` `u32` IDs.
-- Pure value-to-value data-flow passes ready for future self-hosting.
-- Strict workspace Clippy & rustc lints (`unsafe_code = "forbid"` by default, `unwrap_used = "deny"`, `allow_attributes = "deny"`, zero `ignore-interior-mutability` exemptions).
-- Fast incremental builds via `opt-level = 0` in `dev`, LLD linking, and zero `dylib` workarounds.
 
 ## License
 
