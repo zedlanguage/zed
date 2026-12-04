@@ -1,5 +1,5 @@
-//! Strictly iterative RVSDG ZIR fact extractor for
-//! [`super::verify_termination_cert_against_zir`].
+//! Strictly iterative RVSDG ZIR fact extractor for ZIR-bound termination
+//! verification (`design/05-02 §4.1–§4.4`).
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_num::Int;
@@ -8,86 +8,142 @@ use zed_zir::{
     ValueOrigin, ZirModule,
 };
 
-use super::ineq::{
-    ValModel, affine_ge, affine_le, collect_edge_fact_bounds, eval_prim_model, sub_affine,
-    to_affine,
+use crate::linear::LinearIneq;
+use crate::termination_zir_arith::{
+    I64Bound, eval_exact_i64_arith, is_exact_arith_op, is_non_alloc_scalar_arith,
+    param_edge_fact_i64_bound, prim_allocates_heap,
 };
-use crate::linear::{LinearIneq, LinearTerm};
+use crate::termination_zir_bounds::extract_edge_fact_interval;
+use crate::termination_zir_ineq::{
+    AffineArena, FlatArg, ValModel, affine_ge, affine_le, eval_prim_model,
+    extract_single_var_target, sub_affine,
+};
+use crate::termination_zir_theta::{ZirThetaInfo, extract_theta_info};
 
-pub(super) struct ZirCallSite {
-    pub(super) callee: u32,
-    pub(super) is_tail_call: bool,
-    pub(super) guards: Vec<LinearIneq>,
-    pub(super) args: Vec<Option<ValModel>>,
+pub(crate) struct ZirCallSite {
+    pub(crate) callee: u32,
+    pub(crate) is_tail_call: bool,
+    pub(crate) explicit_guards: Vec<LinearIneq>,
+    pub(crate) raw_neq_guards: Vec<(u32, Int)>,
+    pub(crate) guards: Vec<LinearIneq>,
+    pub(crate) args: Vec<Option<FlatArg>>,
 }
 
-pub(super) struct ZirMemberFacts {
-    pub(super) intra_calls: Vec<ZirCallSite>,
-    pub(super) ext_callees: FastHashSet<FuncId>,
-    pub(super) has_indirect_call: bool,
-    pub(super) has_heap_alloc: bool,
-    pub(super) has_combinator_op: bool,
-    pub(super) has_open_range: bool,
-    pub(super) theta_count: usize,
+pub(crate) enum ReturnVal {
+    IntraCall(u32),
+    Expr {
+        arg: FlatArg,
+        explicit_guards: Vec<LinearIneq>,
+        raw_neq_guards: Vec<(u32, Int)>,
+    },
+    Unknown,
 }
+
+pub(crate) struct ZirMemberFacts {
+    pub(crate) intra_calls: Vec<ZirCallSite>,
+    pub(crate) ext_callees: FastHashSet<FuncId>,
+    pub(crate) has_indirect_call: bool,
+    pub(crate) has_heap_alloc: bool,
+    pub(crate) has_bigint_arith_alloc: bool,
+    pub(crate) i64_arith_param_deps: FastHashSet<u32>,
+    pub(crate) has_combinator_op: bool,
+    pub(crate) has_open_range: bool,
+    pub(crate) thetas: Vec<ZirThetaInfo>,
+    pub(crate) param_cand_lo: FastHashMap<u32, Int>,
+    pub(crate) param_cand_hi: FastHashMap<u32, Int>,
+    pub(crate) ret_cand_lo: Option<Int>,
+    pub(crate) return_vals: Vec<ReturnVal>,
+}
+
+type BranchGuards = (
+    Option<LinearIneq>,
+    Option<LinearIneq>,
+    Option<(u32, Int)>,
+    Option<(u32, Int)>,
+);
 
 struct RegionFrame {
     region: RegionId,
     in_tail: bool,
     guards: Vec<LinearIneq>,
+    neq_guards: Vec<(u32, Int)>,
 }
 
 struct ZirWalkState<'a> {
     module: &'a ZirModule,
-    param_count: u32,
     func_to_member: &'a FastHashMap<FuncId, u32>,
-    param_lbs: FastHashMap<u32, Int>,
+    arena: AffineArena,
     models: FastHashMap<ValueId, ValModel>,
+    int_bounds: FastHashMap<ValueId, I64Bound>,
+    gamma_outputs: FastHashSet<ValueId>,
     facts: ZirMemberFacts,
     work: Vec<RegionFrame>,
 }
 
-pub(super) fn extract_member_facts(
+pub(crate) fn extract_member_facts(
     module: &ZirModule,
     body: RegionId,
     func_to_member: &FastHashMap<FuncId, u32>,
-    param_count: u32,
 ) -> ZirMemberFacts {
     let mut state = ZirWalkState {
         module,
-        param_count,
         func_to_member,
-        param_lbs: FastHashMap::default(),
+        arena: AffineArena::default(),
         models: FastHashMap::default(),
+        int_bounds: FastHashMap::default(),
+        gamma_outputs: FastHashSet::default(),
         facts: ZirMemberFacts {
             intra_calls: Vec::new(),
             ext_callees: FastHashSet::default(),
             has_indirect_call: false,
             has_heap_alloc: false,
+            has_bigint_arith_alloc: false,
+            i64_arith_param_deps: FastHashSet::default(),
             has_combinator_op: false,
             has_open_range: false,
-            theta_count: 0,
+            thetas: Vec::new(),
+            param_cand_lo: FastHashMap::default(),
+            param_cand_hi: FastHashMap::default(),
+            ret_cand_lo: None,
+            return_vals: Vec::new(),
         },
         work: Vec::new(),
     };
-    let mut param_bounds = Vec::new();
     if let Some(root) = module.regions.get(body) {
         for (idx, &vid) in root.params.iter().enumerate() {
             let p = idx as u32;
             state.models.insert(vid, ValModel::Param(p));
-            collect_edge_fact_bounds(module, vid, p, &mut param_bounds, &mut state.param_lbs);
+            let (lo, hi) = extract_edge_fact_interval(module, vid);
+            if let Some(l) = lo {
+                state.facts.param_cand_lo.insert(p, l);
+            }
+            if let Some(h) = hi {
+                state.facts.param_cand_hi.insert(p, h);
+            }
+            if let Some(ib) = param_edge_fact_i64_bound(module, vid, p) {
+                state.int_bounds.insert(vid, ib);
+            }
+        }
+        if let Some(&res_vid) = root.results.first() {
+            state.facts.ret_cand_lo = extract_edge_fact_interval(module, res_vid).0;
         }
     }
     state.work.push(RegionFrame {
         region: body,
         in_tail: true,
-        guards: param_bounds,
+        guards: Vec::new(),
+        neq_guards: Vec::new(),
     });
     while let Some(frame) = state.work.pop() {
         if let Some(reg) = module.regions.get(frame.region) {
             let tail_val = (frame.in_tail && reg.results.len() == 1).then(|| reg.results[0]);
             for &nid in &reg.nodes {
-                state.visit_node(nid, tail_val, &frame.guards);
+                state.visit_node(nid, tail_val, &frame.guards, &frame.neq_guards);
+            }
+            if let Some(tv) = tail_val
+                && !state.gamma_outputs.contains(&tv)
+            {
+                state.record_tail_return(tv, &frame.guards, &frame.neq_guards);
             }
         }
     }
@@ -95,48 +151,92 @@ pub(super) fn extract_member_facts(
 }
 
 impl ZirWalkState<'_> {
-    fn visit_node(&mut self, nid: NodeId, tail_val: Option<ValueId>, guards: &[LinearIneq]) {
+    fn visit_node(
+        &mut self,
+        nid: NodeId,
+        tail_val: Option<ValueId>,
+        guards: &[LinearIneq],
+        neq_guards: &[(u32, Int)],
+    ) {
         let Some(node) = self.module.nodes.get(nid) else {
             return;
         };
         let inputs = self.module.node_inputs(nid).unwrap_or(&[]);
         let outputs = self.module.node_outputs(nid).unwrap_or(&[]);
         match node.kind {
-            NodeKind::LoadParam { index } if index < self.param_count => {
-                if let Some(&out) = outputs.first() {
-                    self.models.insert(out, ValModel::Param(index));
+            NodeKind::LoadParam { index } => {
+                if let Some(param_vid) = self
+                    .module
+                    .regions
+                    .get(node.region)
+                    .and_then(|r| r.params.get(index as usize))
+                    .copied()
+                    && let Some(&out) = outputs.first()
+                {
+                    if let Some(&m) = self.models.get(&param_vid) {
+                        self.models.insert(out, m);
+                    }
+                    if let Some(ib) = self.int_bounds.get(&param_vid).cloned() {
+                        self.int_bounds.insert(out, ib);
+                    }
                 }
             }
             NodeKind::Const(cid) => self.visit_const(cid, outputs),
             NodeKind::Prim(op) => self.record_prim(op, inputs, outputs),
             NodeKind::Lambda { body, .. } => {
                 self.facts.has_heap_alloc = true;
-                self.push_region(body, false, guards);
+                self.push_region(body, false, guards, neq_guards);
             }
             NodeKind::Apply { target } => {
-                self.record_apply(target, inputs, outputs, tail_val, guards);
+                self.record_apply(target, inputs, outputs, tail_val, guards, neq_guards);
             }
             NodeKind::Gamma { branches } => {
-                self.schedule_gamma(branches, inputs, outputs, tail_val, guards);
+                for &out in outputs {
+                    self.gamma_outputs.insert(out);
+                }
+                self.schedule_gamma(branches, inputs, outputs, tail_val, guards, neq_guards);
             }
             NodeKind::Theta { body } => {
-                self.facts.theta_count += 1;
-                self.push_region(body, false, guards);
+                self.facts
+                    .thetas
+                    .push(extract_theta_info(self.module, body));
+                self.push_region(body, false, guards, neq_guards);
             }
             NodeKind::ElseHandle {
                 body,
                 arms,
                 default_arm,
             } => {
-                self.push_region(body, false, guards);
+                self.push_region(body, false, guards, neq_guards);
                 for arm in self.module.else_arms(arms).unwrap_or(&[]) {
-                    self.push_region(arm.handler, false, guards);
+                    self.push_region(arm.handler, false, guards, neq_guards);
                 }
                 if let Some(def_r) = default_arm {
-                    self.push_region(def_r, false, guards);
+                    self.push_region(def_r, false, guards, neq_guards);
                 }
             }
-            NodeKind::PortCall { .. } | NodeKind::Return | NodeKind::LoadParam { .. } => {}
+            NodeKind::PortCall { .. } | NodeKind::Return => {}
+        }
+    }
+
+    fn record_tail_return(
+        &mut self,
+        tv: ValueId,
+        guards: &[LinearIneq],
+        neq_guards: &[(u32, Int)],
+    ) {
+        match self.models.get(&tv).copied() {
+            Some(ValModel::CallResult(callee)) => {
+                self.facts.return_vals.push(ReturnVal::IntraCall(callee));
+            }
+            Some(m) => {
+                self.facts.return_vals.push(ReturnVal::Expr {
+                    arg: self.arena.materialize_arg(m),
+                    explicit_guards: guards.to_vec(),
+                    raw_neq_guards: neq_guards.to_vec(),
+                });
+            }
+            None => self.facts.return_vals.push(ReturnVal::Unknown),
         }
     }
 
@@ -146,27 +246,62 @@ impl ZirWalkState<'_> {
         };
         match cv {
             ConstVal::Int(n) => {
+                if let Some(small) = n.as_small() {
+                    if let Some(&out) = outputs.first() {
+                        self.int_bounds.insert(
+                            out,
+                            I64Bound {
+                                lo: small,
+                                hi: small,
+                                param_deps: Vec::new(),
+                            },
+                        );
+                    }
+                } else {
+                    self.facts.has_heap_alloc = true;
+                }
                 if let Some(&out) = outputs.first() {
-                    self.models
-                        .insert(out, ValModel::Affine(FastHashMap::default(), n.clone()));
+                    let id = self.arena.push_const(n.clone());
+                    self.models.insert(out, ValModel::Affine(id));
                 }
             }
-            ConstVal::Str(_) | ConstVal::Bytes(_) => self.facts.has_heap_alloc = true,
+            ConstVal::Str(_) | ConstVal::Bytes(_) | ConstVal::Rat(_) => {
+                self.facts.has_heap_alloc = true;
+            }
             _ => {}
         }
     }
 
-    fn push_region(&mut self, region: RegionId, in_tail: bool, guards: &[LinearIneq]) {
+    fn push_region(
+        &mut self,
+        region: RegionId,
+        in_tail: bool,
+        guards: &[LinearIneq],
+        neq_guards: &[(u32, Int)],
+    ) {
         self.work.push(RegionFrame {
             region,
             in_tail,
             guards: guards.to_vec(),
+            neq_guards: neq_guards.to_vec(),
         });
     }
 
     fn record_prim(&mut self, op: PrimOp, inputs: &[ValueId], outputs: &[ValueId]) {
         if prim_allocates_heap(op, inputs.len()) {
             self.facts.has_heap_alloc = true;
+        }
+        if is_exact_arith_op(op) && !is_non_alloc_scalar_arith(self.module, op, inputs) {
+            if let Some(ib) = eval_exact_i64_arith(op, inputs, &self.int_bounds) {
+                for &p in &ib.param_deps {
+                    self.facts.i64_arith_param_deps.insert(p);
+                }
+                if let Some(&out) = outputs.first() {
+                    self.int_bounds.insert(out, ib);
+                }
+            } else {
+                self.facts.has_bigint_arith_alloc = true;
+            }
         }
         if matches!(
             op,
@@ -184,7 +319,7 @@ impl ZirWalkState<'_> {
             self.facts.has_open_range = true;
         }
         if let Some(&out) = outputs.first()
-            && let Some(m) = eval_prim_model(op, inputs, &self.models)
+            && let Some(m) = eval_prim_model(op, inputs, &self.models, &mut self.arena)
         {
             self.models.insert(out, m);
         }
@@ -197,17 +332,26 @@ impl ZirWalkState<'_> {
         outputs: &[ValueId],
         tail_val: Option<ValueId>,
         guards: &[LinearIneq],
+        neq_guards: &[(u32, Int)],
     ) {
         match target {
             ApplyTarget::Indirect => self.facts.has_indirect_call = true,
             ApplyTarget::Direct(callee_fid) => {
                 if let Some(&callee) = self.func_to_member.get(&callee_fid) {
                     let is_tail_call = tail_val.is_some_and(|tv| outputs.first() == Some(&tv));
-                    let args = inputs.iter().map(|v| self.models.get(v).cloned()).collect();
+                    let args = inputs
+                        .iter()
+                        .map(|v| self.models.get(v).map(|&m| self.arena.materialize_arg(m)))
+                        .collect();
+                    if let Some(&out) = outputs.first() {
+                        self.models.insert(out, ValModel::CallResult(callee));
+                    }
                     self.facts.intra_calls.push(ZirCallSite {
                         callee,
                         is_tail_call,
-                        guards: guards.to_vec(),
+                        explicit_guards: guards.to_vec(),
+                        raw_neq_guards: neq_guards.to_vec(),
+                        guards: Vec::new(),
                         args,
                     });
                 } else {
@@ -224,168 +368,108 @@ impl ZirWalkState<'_> {
         outputs: &[ValueId],
         tail_val: Option<ValueId>,
         guards: &[LinearIneq],
+        neq_guards: &[(u32, Int)],
     ) {
         let brs = self.module.gamma_branches(branches).unwrap_or(&[]);
         let br_tail = tail_val.is_some_and(|tv| outputs.first() == Some(&tv));
-        let (true_g, false_g) = inputs
-            .first()
-            .map_or((None, None), |&sel| self.extract_branch_guards(sel));
+        let (true_g, false_g, true_neq, false_neq) = if brs.len() == 2 {
+            inputs.first().map_or((None, None, None, None), |&sel| {
+                self.extract_branch_guards(sel)
+            })
+        } else {
+            (None, None, None, None)
+        };
         for (idx, &br) in brs.iter().enumerate() {
             if let Some(br_reg) = self.module.regions.get(br) {
                 for (p_idx, &p_vid) in br_reg.params.iter().enumerate() {
-                    if let Some(fwd) = inputs.get(1 + p_idx)
-                        && let Some(m) = self.models.get(fwd).cloned()
-                    {
-                        self.models.insert(p_vid, m);
+                    if let Some(fwd) = inputs.get(1 + p_idx) {
+                        if let Some(&m) = self.models.get(fwd) {
+                            self.models.insert(p_vid, m);
+                        }
+                        if let Some(ib) = self.int_bounds.get(fwd).cloned() {
+                            self.int_bounds.insert(p_vid, ib);
+                        }
                     }
                 }
             }
             let mut g = guards.to_vec();
-            // RVSDG Gamma dispatches `brs[usize::from(pred)]`: 0 = false/else, 1 = true/then.
-            if idx == 0
-                && let Some(fg) = &false_g
-            {
-                g.push(fg.clone());
-            } else if idx == 1
-                && let Some(tg) = &true_g
-            {
-                g.push(tg.clone());
+            let mut ng = neq_guards.to_vec();
+            if idx == 0 {
+                if let Some(fg) = &false_g {
+                    g.push(fg.clone());
+                }
+                if let Some(fnq) = &false_neq {
+                    ng.push(fnq.clone());
+                }
+            } else if idx == 1 {
+                if let Some(tg) = &true_g {
+                    g.push(tg.clone());
+                }
+                if let Some(tnq) = &true_neq {
+                    ng.push(tnq.clone());
+                }
             }
             self.work.push(RegionFrame {
                 region: br,
                 in_tail: br_tail,
                 guards: g,
+                neq_guards: ng,
             });
         }
     }
 
-    fn extract_branch_guards(&self, sel: ValueId) -> (Option<LinearIneq>, Option<LinearIneq>) {
+    fn extract_branch_guards(&self, sel: ValueId) -> BranchGuards {
         let Some(ValueOrigin::NodeOutput { node, .. }) =
             self.module.values.get(sel).map(|v| v.origin)
         else {
-            return (None, None);
+            return (None, None, None, None);
         };
         let Some(NodeKind::Prim(op)) = self.module.nodes.get(node).map(|n| n.kind) else {
-            return (None, None);
+            return (None, None, None, None);
         };
         let ins = self.module.node_inputs(node).unwrap_or(&[]);
         if ins.len() != 2 {
-            return (None, None);
+            return (None, None, None, None);
         }
         let (Some((lm, lc)), Some((rm, rc))) = (
-            self.models.get(&ins[0]).and_then(to_affine),
-            self.models.get(&ins[1]).and_then(to_affine),
+            self.models
+                .get(&ins[0])
+                .and_then(|&m| self.arena.materialize(m)),
+            self.models
+                .get(&ins[1])
+                .and_then(|&m| self.arena.materialize(m)),
         ) else {
-            return (None, None);
+            return (None, None, None, None);
         };
-        let diff = sub_affine(lm, lc, rm, rc);
+        let (dm, dc) = sub_affine(lm, lc, rm, rc);
         match op {
             PrimOp::Lt => (
-                Some(affine_le(&diff.0, diff.1.neg().sub(&Int::one()))),
-                Some(affine_ge(&diff.0, diff.1.neg())),
+                Some(affine_le(&dm, dc.neg().sub(&Int::one()))),
+                Some(affine_ge(&dm, dc.neg())),
+                None,
+                None,
             ),
             PrimOp::Le => (
-                Some(affine_le(&diff.0, diff.1.neg())),
-                Some(affine_ge(&diff.0, diff.1.neg().add(&Int::one()))),
+                Some(affine_le(&dm, dc.neg())),
+                Some(affine_ge(&dm, dc.neg().add(&Int::one()))),
+                None,
+                None,
             ),
             PrimOp::Gt => (
-                Some(affine_ge(&diff.0, diff.1.neg().add(&Int::one()))),
-                Some(affine_le(&diff.0, diff.1.neg())),
+                Some(affine_ge(&dm, dc.neg().add(&Int::one()))),
+                Some(affine_le(&dm, dc.neg())),
+                None,
+                None,
             ),
             PrimOp::Ge => (
-                Some(affine_ge(&diff.0, diff.1.neg())),
-                Some(affine_le(&diff.0, diff.1.neg().sub(&Int::one()))),
+                Some(affine_ge(&dm, dc.neg())),
+                Some(affine_le(&dm, dc.neg().sub(&Int::one()))),
+                None,
+                None,
             ),
-            PrimOp::Eq => self.extract_eq_guard(true, &diff.0, &diff.1),
-            PrimOp::Ne => self.extract_eq_guard(false, &diff.0, &diff.1),
-            _ => (None, None),
+            PrimOp::Eq => (None, None, None, extract_single_var_target(&dm, &dc)),
+            PrimOp::Ne => (None, None, extract_single_var_target(&dm, &dc), None),
+            _ => (None, None, None, None),
         }
-    }
-
-    fn extract_eq_guard(
-        &self,
-        is_eq: bool,
-        map: &FastHashMap<u32, Int>,
-        c: &Int,
-    ) -> (Option<LinearIneq>, Option<LinearIneq>) {
-        if map.len() != 1 {
-            return (None, None);
-        }
-        let Some((&var, coeff)) = map.iter().next() else {
-            return (None, None);
-        };
-        let target = if coeff == &Int::one() {
-            c.neg()
-        } else if coeff == &Int::from(-1) {
-            c.clone()
-        } else {
-            return (None, None);
-        };
-        let neq_ge = self
-            .param_lbs
-            .get(&var)
-            .filter(|lb| **lb == target)
-            .map(|lb| LinearIneq {
-                terms: vec![LinearTerm {
-                    var,
-                    coeff: Int::from(-1),
-                }],
-                bound: lb.add(&Int::one()).neg(),
-            });
-        if is_eq {
-            (None, neq_ge)
-        } else {
-            (neq_ge, None)
-        }
-    }
-}
-
-fn prim_allocates_heap(op: PrimOp, arity: usize) -> bool {
-    match op {
-        PrimOp::TupleMake => arity > 0,
-        PrimOp::ArrayMake
-        | PrimOp::ArrayPush
-        | PrimOp::ArrayPop
-        | PrimOp::ArraySet
-        | PrimOp::ArraySlice
-        | PrimOp::ArrayConcat
-        | PrimOp::RecordMake
-        | PrimOp::RecordWith(_)
-        | PrimOp::AtomWrap(_)
-        | PrimOp::MapMake
-        | PrimOp::MapSet
-        | PrimOp::MapRemove
-        | PrimOp::MapKeys
-        | PrimOp::MapValues
-        | PrimOp::MapInverse
-        | PrimOp::MapImage
-        | PrimOp::SetMake
-        | PrimOp::SetInsert
-        | PrimOp::SetRemove
-        | PrimOp::SetUnion
-        | PrimOp::SetInter
-        | PrimOp::SetDiff
-        | PrimOp::BytesMake
-        | PrimOp::BytesSlice
-        | PrimOp::BytesConcat
-        | PrimOp::RangeMake { .. }
-        | PrimOp::RangeMakeOpen
-        | PrimOp::RangeSlice
-        | PrimOp::Reindex
-        | PrimOp::Group
-        | PrimOp::Discard
-        | PrimOp::Classes
-        | PrimOp::SeqMake
-        | PrimOp::SeqConcat
-        | PrimOp::SeqSlice
-        | PrimOp::SeqSliceByKey
-        | PrimOp::SeqSort
-        | PrimOp::SeqChunkBy
-        | PrimOp::SeqOrderedValues
-        | PrimOp::PrefixScan
-        | PrimOp::Join3
-        | PrimOp::JoinDiff
-        | PrimOp::JoinNWay => true,
-        _ => false,
     }
 }

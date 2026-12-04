@@ -31,6 +31,15 @@ mod termination_decode;
 mod termination_error;
 mod termination_lex;
 mod termination_linear;
+mod termination_zir_arith;
+mod termination_zir_bounds;
+mod termination_zir_ctx;
+mod termination_zir_edges;
+mod termination_zir_euler;
+mod termination_zir_ineq;
+mod termination_zir_theta;
+mod termination_zir_theta_check;
+mod termination_zir_walk;
 
 pub use cert::{
     AlgebraLawId, BuilderKind, CERT_FORMAT_VERSION, DomainFactKind, FusionCert, LinearWitness,
@@ -86,6 +95,11 @@ pub use termination::{
     build_constant_halving_witness, build_constant_halving_witness_with_floor,
     build_linear_decrease_witness, build_measure_decrease_witness, build_measure_floor_witness,
     decode_termination_cert, encode_termination_cert, term_cert_digest, verify_termination_cert,
+    verify_termination_cert_against_zir,
+};
+pub use termination_zir_ctx::{
+    VerifiedCalleeContext, VerifiedCalleeInfo, ZirTerminationContext,
+    verify_termination_certs_against_zir,
 };
 
 use thiserror::Error;

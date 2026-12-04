@@ -20,7 +20,7 @@ use zed_verify::{
     LinearObligationWitness, LinearProblem, MeasureCallWitness, TermCallEdge, TermEdgeOrigin,
     TermSizeEdge, TermSizeRel, TerminationCert, TerminationMemberSpec, TerminationProofWitness,
     TerminationSccCert, VarDomain, decode_termination_cert, encode_termination_cert,
-    verify_termination_cert,
+    verify_termination_cert, verify_termination_certs_against_zir,
 };
 use zed_zir::{ApplyTarget, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, ZirModule, ZirType};
 
@@ -193,6 +193,81 @@ fn build_zir_ring_fixture(n: usize) -> (TerminationCert, ZirModule, Interner) {
     (cert, b.finish(), interner)
 }
 
+fn build_singleton_scc_batch_fixture(n: usize) -> (Vec<TerminationCert>, ZirModule, Interner) {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let mut certs = Vec::with_capacity(n);
+    for i in 0..n {
+        let name = format!("id_scc_{i}");
+        let sym = interner.intern(&name);
+        let res = b.begin_function(sym, &[ParamSpec::new(int_f.clone())], true, sp);
+        assert!(res.is_ok());
+        if let Ok((_, body, ps)) = res {
+            assert!(b.set_region_results(body, &ps).is_ok());
+        }
+        certs.push(TerminationCert::new(TerminationSccCert {
+            scc_id: i as u32,
+            members: vec![TerminationMemberSpec {
+                name,
+                param_count: 1,
+                own_frame_bytes: 32,
+                has_heap_alloc: false,
+                has_combinator_alloc: false,
+                has_negative_mu_call: false,
+                has_indirect_call: false,
+                external_callees: Vec::new(),
+            }],
+            call_edges: Vec::new(),
+            proof: TerminationProofWitness::Acyclic,
+            claim_preallocated: true,
+            claimed_static_bytes: Some(32),
+        }));
+    }
+    (certs, b.finish(), interner)
+}
+
+fn build_wide_affine_sum_fixture(n: usize) -> (TerminationCert, ZirModule, Interner) {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let specs = vec![ParamSpec::new(int_f.clone()); n];
+    let sym = interner.intern("wide_sum");
+    let res = b.begin_function(sym, &specs, true, sp);
+    assert!(res.is_ok());
+    if let Ok((_, body, ps)) = res {
+        let mut acc = ps[0];
+        for &p in &ps[1..] {
+            let add_res = b.emit_prim(body, PrimOp::Add, &[acc, p], int_f.clone(), sp);
+            assert!(add_res.is_ok());
+            if let Ok((_, next_acc)) = add_res {
+                acc = next_acc;
+            }
+        }
+        assert!(b.set_region_results(body, &[acc]).is_ok());
+    }
+    let cert = TerminationCert::new(TerminationSccCert {
+        scc_id: 99,
+        members: vec![TerminationMemberSpec {
+            name: "wide_sum".to_owned(),
+            param_count: n as u32,
+            own_frame_bytes: 64,
+            has_heap_alloc: false,
+            has_combinator_alloc: false,
+            has_negative_mu_call: false,
+            has_indirect_call: false,
+            external_callees: Vec::new(),
+        }],
+        call_edges: Vec::new(),
+        proof: TerminationProofWitness::Acyclic,
+        claim_preallocated: false,
+        claimed_static_bytes: None,
+    });
+    (cert, b.finish(), interner)
+}
+
 fn assert_linear_scaling(report: &ScalingReport) {
     eprintln!(
         "{}: work={:.2}x ({} -> {}) bytes={:?} ({:?} -> {:?}) metric={:?}",
@@ -283,6 +358,32 @@ fn termination_verify_linear_scaling_and_negative_control() -> Result<(), Box<dy
         },
     )?;
     assert_linear_scaling(&zir_bound_rep);
+
+    let batch_sccs_rep = check_scaling(
+        "term_verify_zir_batch_singleton_sccs_64_to_512",
+        64,
+        3,
+        build_singleton_scc_batch_fixture,
+        |(certs, module, interner)| {
+            let reps = verify_termination_certs_against_zir(certs, module, interner);
+            assert!(reps.as_ref().is_ok_and(|r| r.len() == certs.len()));
+            black_box(reps)
+        },
+    )?;
+    assert_linear_scaling(&batch_sccs_rep);
+
+    let wide_sum_rep = check_scaling(
+        "term_verify_zir_wide_affine_sum_128_to_1024",
+        128,
+        3,
+        build_wide_affine_sum_fixture,
+        |(cert, module, interner)| {
+            let rep = verify_termination_cert_against_zir(cert, module, interner);
+            assert!(rep.is_ok());
+            black_box(rep)
+        },
+    )?;
+    assert_linear_scaling(&wide_sum_rep);
 
     // Explicit ExpectZero negative control: allocating report MUST fail ExpectZero,
     // while a genuine zero-alloc linear scan MUST pass ExpectZero!

@@ -4,7 +4,7 @@
 //! mismatches, `FuelBounded` prerequisites, `(false, Some(bytes))` rejection,
 //! `u32::MAX` measure overflow, and ZIR-bound `TerminationCert` verification.
 
-use zed_intern::Interner;
+use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_span::Span;
 use zed_verify::termination::{
@@ -16,9 +16,11 @@ use zed_verify::{
     LexLevelSpec, LinearIneq, LinearObligationWitness, LinearProblem, LoopWitnessKind,
     MeasureCallWitness, NumericEdgeWitness, SlotNumericWitness, TermCallEdge, TermEdgeOrigin,
     TermSizeEdge, TermSizeRel, TerminationCert, TerminationMemberSpec, TerminationProofWitness,
-    TerminationSccCert, TerminationVerifyError, VarDomain, build_constant_halving_witness,
+    TerminationSccCert, TerminationVerifyError, VarDomain, VerifiedCalleeContext,
+    VerifiedCalleeInfo, ZirTerminationContext, build_constant_halving_witness,
     build_constant_halving_witness_with_floor, build_linear_decrease_witness,
     build_measure_decrease_witness, build_measure_floor_witness, verify_termination_cert,
+    verify_termination_certs_against_zir,
 };
 use zed_zir::{
     ApplyTarget, ConstVal, DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ParamSpec, PrimOp,
@@ -269,9 +271,9 @@ fn vacuous_padding_contradiction_empty_premises_and_weak_strict_mismatch_rejecte
             terms: vec![(0, Int::one())],
             constant: Int::zero(),
         },
-        u32::MAX,
+        1,
         &AffineMeasure {
-            terms: vec![(1, Int::one())],
+            terms: vec![(u32::MAX, Int::one())],
             constant: Int::zero(),
         },
         2,
@@ -582,14 +584,18 @@ fn build_countdown_zir(
     guarded: bool,
     step_delta: i64,
     alloc_tuple: bool,
+    bounded_above: bool,
 ) -> Result<ZirModule, Box<dyn std::error::Error>> {
     let mut b = ModuleBuilder::new();
     let f_sym = interner.intern("countdown");
+    let iv = if bounded_above {
+        IntInterval::closed(Int::zero(), Int::from(1_000_000))
+    } else {
+        IntInterval::at_least(Int::zero())
+    };
     let x_fact = EdgeFact {
         ty: ZirType::Int,
-        domain: Some(DomainSummary::from_interval(IntInterval::at_least(
-            Int::zero(),
-        ))),
+        domain: Some(DomainSummary::from_interval(iv)),
         ..EdgeFact::default()
     };
     let (fid, body, params) = b.begin_function(
@@ -698,10 +704,11 @@ fn build_countdown_zir(
 fn zir_bound_verifier_accepts_grounded_and_rejects_forged_guards_allocs_and_edges()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut interner = Interner::new();
-    let good_zir = build_countdown_zir(&mut interner, true, 1, false)?;
-    let unguarded_zir = build_countdown_zir(&mut interner, false, 1, false)?;
-    let wrong_step_zir = build_countdown_zir(&mut interner, true, -1, false)?;
-    let alloc_zir = build_countdown_zir(&mut interner, true, 1, true)?;
+    let good_zir = build_countdown_zir(&mut interner, true, 1, false, true)?;
+    let unbounded_zir = build_countdown_zir(&mut interner, true, 1, false, false)?;
+    let unguarded_zir = build_countdown_zir(&mut interner, false, 1, false, true)?;
+    let wrong_step_zir = build_countdown_zir(&mut interner, true, -1, false, true)?;
+    let alloc_zir = build_countdown_zir(&mut interner, true, 1, true, true)?;
 
     let good_cert = TerminationCert::new(TerminationSccCert {
         scc_id: 1,
@@ -731,9 +738,15 @@ fn zir_bound_verifier_accepts_grounded_and_rejects_forged_guards_allocs_and_edge
         claimed_static_bytes: Some(32),
     });
 
-    // 1. Genuine guarded countdown ZIR verifies cleanly!
+    // 1. Genuine guarded i64-bounded countdown ZIR verifies cleanly!
     let rep = verify_termination_cert_against_zir(&good_cert, &good_zir, &interner)?;
     assert!(rep.verified_always_ends && rep.verified_preallocated);
+
+    // 1b. Unbounded int[0..] countdown REJECTED under @preallocated (BigInt Sub risk)!
+    assert!(matches!(
+        verify_termination_cert_against_zir(&good_cert, &unbounded_zir, &interner),
+        Err(TerminationVerifyError::ZirBindingMismatch { .. })
+    ));
 
     // 2. Unguarded ZIR (no guard proving x >= 1) REJECTED even with syntactically valid cert!
     assert!(matches!(
@@ -840,5 +853,147 @@ fn zir_bound_verifier_accepts_grounded_and_rejects_forged_guards_allocs_and_edge
         verify_termination_cert_against_zir(&forged_comb, &open_zir, &interner),
         Err(TerminationVerifyError::ZirBindingMismatch { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn duplicate_names_unresolved_symbols_and_verified_callee_context()
+-> Result<(), Box<dyn std::error::Error>> {
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let mut interner = Interner::new();
+    let dup_sym = interner.intern("dup_fn");
+    let acyclic = |id, members, prealloc| {
+        TerminationCert::new(TerminationSccCert {
+            scc_id: id,
+            members,
+            call_edges: Vec::new(),
+            proof: TerminationProofWitness::Acyclic,
+            claim_preallocated: prealloc,
+            claimed_static_bytes: prealloc.then_some(32),
+        })
+    };
+
+    // 1. Duplicate function names rejected in BOTH declaration orders.
+    let dup_cert = acyclic(40, vec![member("dup_fn", 1)], false);
+    for benign_first in [true, false] {
+        let mut b = ModuleBuilder::new();
+        for is_benign in [benign_first, !benign_first] {
+            let (fid, body, ps) =
+                b.begin_function(dup_sym, &[ParamSpec::new(int_f.clone())], true, sp)?;
+            let res = if is_benign {
+                ps
+            } else {
+                b.emit_apply(
+                    body,
+                    ApplyTarget::Direct(fid),
+                    &[ps[0]],
+                    std::slice::from_ref(&int_f),
+                    sp,
+                )?
+                .1
+            };
+            b.set_region_results(body, &res)?;
+        }
+        assert!(verify_termination_cert_against_zir(&dup_cert, &b.finish(), &interner).is_err());
+    }
+
+    // 2. Unresolved SymId on external callee rejected even if cert lists `name: ""`.
+    let mut b_unres = ModuleBuilder::new();
+    let (gfid, gbody, gps) =
+        b_unres.begin_function(SymId(999_999), &[ParamSpec::new(int_f.clone())], true, sp)?;
+    b_unres.set_region_results(gbody, &gps)?;
+    let (_, cbody, cps) = b_unres.begin_function(
+        interner.intern("calls_ghost"),
+        &[ParamSpec::new(int_f.clone())],
+        true,
+        sp,
+    )?;
+    let (_, cres) = b_unres.emit_apply(
+        cbody,
+        ApplyTarget::Direct(gfid),
+        &[cps[0]],
+        std::slice::from_ref(&int_f),
+        sp,
+    )?;
+    b_unres.set_region_results(cbody, &cres)?;
+    let mut ghost_m = member("calls_ghost", 1);
+    ghost_m.external_callees.push(ExternalCalleeObligation {
+        name: String::new(),
+        is_proved_total: true,
+        static_bytes: Some(32),
+    });
+    assert!(
+        verify_termination_cert_against_zir(
+            &acyclic(41, vec![ghost_m], false),
+            &b_unres.finish(),
+            &interner
+        )
+        .is_err()
+    );
+
+    // 3. Cross-SCC VerifiedCalleeContext & batch `verify_termination_certs_against_zir`.
+    let mut bc = ModuleBuilder::new();
+    let (hfid, hbody, hps) = bc.begin_function(
+        interner.intern("helper_fn"),
+        &[ParamSpec::new(int_f.clone())],
+        true,
+        sp,
+    )?;
+    bc.set_region_results(hbody, &hps)?;
+    let (_, tbody, tps) = bc.begin_function(
+        interner.intern("caller_fn"),
+        &[ParamSpec::new(int_f.clone())],
+        true,
+        sp,
+    )?;
+    let (_, tres) = bc.emit_apply(
+        tbody,
+        ApplyTarget::Direct(hfid),
+        &[tps[0]],
+        std::slice::from_ref(&int_f),
+        sp,
+    )?;
+    bc.set_region_results(tbody, &tres)?;
+    let mod_chain = bc.finish();
+    let helper_cert = acyclic(42, vec![member("helper_fn", 1)], true);
+    let mut cm = member("caller_fn", 1);
+    cm.external_callees.push(ExternalCalleeObligation {
+        name: "helper_fn".to_owned(),
+        is_proved_total: true,
+        static_bytes: Some(32),
+    });
+    let caller_cert = TerminationCert::new(TerminationSccCert {
+        scc_id: 43,
+        members: vec![cm],
+        call_edges: Vec::new(),
+        proof: TerminationProofWitness::Acyclic,
+        claim_preallocated: true,
+        claimed_static_bytes: Some(64),
+    });
+    let reps = verify_termination_certs_against_zir(
+        &[helper_cert, caller_cert.clone()],
+        &mod_chain,
+        &interner,
+    )?;
+    assert!(reps.len() == 2 && reps[0].verified_preallocated && reps[1].verified_preallocated);
+    let ctx = ZirTerminationContext::new(&mod_chain, &interner)?;
+    for info_opt in [
+        None,
+        Some(VerifiedCalleeInfo {
+            is_proved_total: false,
+            static_bytes: Some(32),
+        }),
+        Some(VerifiedCalleeInfo {
+            is_proved_total: true,
+            static_bytes: Some(128),
+        }),
+    ] {
+        let mut c = VerifiedCalleeContext::new();
+        if let Some(info) = info_opt {
+            c.insert_name("helper_fn", info);
+        }
+        assert!(ctx.verify_cert_with_callees(&caller_cert, &c).is_err());
+    }
     Ok(())
 }

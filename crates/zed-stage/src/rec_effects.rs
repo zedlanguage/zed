@@ -18,6 +18,7 @@ use zed_check::{
     check_unit, standard_prelude_with_collections,
 };
 use zed_diag::DiagDoc;
+use zed_ds::DenseMap;
 use zed_hash::{Digest, FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, ResolvedUnit, resolve_unit};
@@ -25,6 +26,7 @@ use zed_span::{FileId, Span};
 use zed_syntax::ast::{AstArena, DeclId, ExprId};
 use zed_syntax::{ParseOutput, parse_module};
 use zed_verify::{TerminationCert, TerminationVerifyError, VerifiedTerminationReport};
+use zed_zir::{FuncId, ZirModule};
 
 use crate::dag::{CompileDag, CompileNodeId};
 use crate::dag_build::build_unit_compile_dag;
@@ -32,6 +34,7 @@ use crate::rec_effects_ast::scan_callable_decls;
 use crate::rec_effects_cert::{CertBuildCtx, build_scc_termination_cert, group_verdicts_into_sccs};
 use crate::rec_effects_pub::{
     PublishState, ensure_scc_effects_node, map_defs_to_existing_effects_nodes, publish_euler_ops,
+    reverify_sccs_against_zir_module,
 };
 
 /// Fail-closed termination verdict published after independent `zed-verify` replay.
@@ -327,7 +330,16 @@ pub(crate) fn enforce_verified_rec_effects(
     effects: &RecEffectsTable,
     interner: &Interner,
 ) {
-    for &def_id in &effects.def_order {
+    enforce_verified_rec_effects_for_defs(typed, effects, interner, &effects.def_order);
+}
+
+fn enforce_verified_rec_effects_for_defs(
+    typed: &mut TypedUnit,
+    effects: &RecEffectsTable,
+    interner: &Interner,
+    defs: &[DefId],
+) {
+    for &def_id in defs {
         if let (Some(eff), Some(verdict)) = (effects.get(def_id), typed.termination_verdict(def_id))
         {
             let (name, span, is_total, is_prealloc, checker_proved, had_static_mem) = (
@@ -402,13 +414,7 @@ pub fn publish_external_scc_cert(
     verdicts: &[&DefTerminationVerdict],
     cert: TerminationCert,
 ) {
-    let span = verdicts.first().map_or_else(Span::synthetic, |v| v.span);
-    let existing = map_defs_to_existing_effects_nodes(dag);
-    let dag_node = ensure_scc_effects_node(dag, scc_id, &members, &existing, span);
-    let mut state = PublishState::new();
-    std::mem::swap(&mut state.table, table);
-    state.publish_scc(scc_id, dag_node, members, verdicts, Some(cert), None);
-    std::mem::swap(&mut state.table, table);
+    publish_external_scc_impl(table, dag, scc_id, members, verdicts, cert, None);
 }
 
 /// Fail-closed entry point for publishing an externally supplied [`TerminationCert`]
@@ -422,18 +428,65 @@ pub fn publish_external_scc_cert_checked(
     cert: TerminationCert,
     interner: &Interner,
 ) {
+    publish_external_scc_impl(table, dag, scc_id, members, verdicts, cert, Some(interner));
+}
+
+fn publish_external_scc_impl(
+    table: &mut RecEffectsTable,
+    dag: &mut CompileDag,
+    scc_id: u32,
+    members: Vec<DefId>,
+    verdicts: &[&DefTerminationVerdict],
+    cert: TerminationCert,
+    interner: Option<&Interner>,
+) {
     let span = verdicts.first().map_or_else(Span::synthetic, |v| v.span);
     let existing = map_defs_to_existing_effects_nodes(dag);
     let dag_node = ensure_scc_effects_node(dag, scc_id, &members, &existing, span);
     let mut state = PublishState::new();
     std::mem::swap(&mut state.table, table);
-    state.publish_scc(
-        scc_id,
-        dag_node,
-        members,
-        verdicts,
-        Some(cert),
-        Some(interner),
-    );
+    state.publish_scc(scc_id, dag_node, members, verdicts, Some(cert), interner);
     std::mem::swap(&mut state.table, table);
+}
+
+/// Re-verifies every published SCC certificate directly against the elaborated
+/// `ZirModule` using a single `O(V + E)` [`zed_verify::ZirTerminationContext`] and
+/// callee-first [`zed_verify::VerifiedCalleeContext`], failing closed on any discrepancy.
+///
+/// Returns the number of SCCs downgraded during ZIR-bound verification.
+pub fn reverify_rec_effects_against_zir(
+    effects: &mut RecEffectsTable,
+    module: &ZirModule,
+    func_ids: &DenseMap<DefId, FuncId>,
+    typed: &mut TypedUnit,
+    interner: &Interner,
+) -> usize {
+    let (down_sccs, down_defs) =
+        reverify_sccs_against_zir_module(effects, module, func_ids, interner);
+    if !down_defs.is_empty() {
+        enforce_verified_rec_effects_for_defs(typed, effects, interner, &down_defs);
+    }
+    down_sccs
+}
+
+pub(crate) fn downgrade_scc_for_zir_failure(
+    defs: &mut FastHashMap<DefId, CompiledRecEffect>,
+    scc: &mut VerifiedSccEffects,
+    err: TerminationVerifyError,
+) {
+    scc.encoded_cert = None;
+    scc.report = None;
+    scc.verify_error = Some(err.clone());
+    for &def_id in &scc.members {
+        if let Some(eff) = defs.get_mut(&def_id) {
+            eff.ending = PublishedEndingVerdict::Unproved {
+                reason: None,
+                verify_error: Some(err.clone()),
+            };
+            eff.call_bound = CallBound::Unbounded;
+            eff.memory = MemoryVerdict::Unbounded;
+            eff.cert_digest = None;
+            eff.verified_report = None;
+        }
+    }
 }

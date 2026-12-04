@@ -23,6 +23,7 @@ use crate::eval_r1::{PeCache, PeEvalOutcome, PureFnTable};
 use crate::pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome};
 use crate::rec_effects::{
     RecEffectsTable, enforce_verified_rec_effects, publish_rec_effects_from_typed,
+    reverify_rec_effects_against_zir,
 };
 use crate::stage_guard::{check_stage_limit_errors, emit_blocked_check_diag};
 use crate::unit_env::{
@@ -67,7 +68,6 @@ pub fn compile_parsed_unit_interleaved(
         source,
     };
     seed_unit_headers(&mut env, &inputs, &parsed.top_decls);
-
     let mut active_pure_fns = PureFnTable {
         purity: built.pure_fns.purity.clone(),
         ..PureFnTable::default()
@@ -82,7 +82,7 @@ pub fn compile_parsed_unit_interleaved(
         limits,
     )?;
     let mut typed = env.into_typed_unit();
-    let rec_effects = finalize_unit_effects(
+    let mut rec_effects = finalize_unit_effects(
         &parsed,
         &mut resolved,
         source,
@@ -91,26 +91,25 @@ pub fn compile_parsed_unit_interleaved(
         &mut built.dag,
         &mut typed,
     );
-
     let can_elab = parsed.errors.is_empty()
         && resolved.errors.is_empty()
         && !typed.has_errors()
         && dag_out.metrics.refused_cycles.is_empty();
-    let folded = if can_elab {
-        let zargs = &active_pure_fns.settled_zero_arg;
+    let mut folded = if can_elab {
         elaborate_and_fold(
             &parsed,
             &resolved,
             &typed,
             &dag_out.known,
             &dag_out.pruned_if_arms,
-            zargs,
+            &active_pure_fns.settled_zero_arg,
             limits,
             interner,
         )?
     } else {
         ElabFoldOut::default()
     };
+    reverify_folded_effects(&mut rec_effects, &mut folded, &mut typed, interner);
 
     Ok(StagedUnit {
         parsed,
@@ -125,6 +124,22 @@ pub fn compile_parsed_unit_interleaved(
         pe_cache_misses: dag_out.pe_cache_misses,
         rec_effects,
     })
+}
+
+fn reverify_folded_effects(
+    fx: &mut RecEffectsTable,
+    folded: &mut ElabFoldOut,
+    typed: &mut TypedUnit,
+    interner: &Interner,
+) {
+    let Some(elab) = folded.elaborated.as_ref() else {
+        return;
+    };
+    if reverify_rec_effects_against_zir(fx, &elab.module, &elab.func_ids, typed, interner) > 0
+        && typed.has_errors()
+    {
+        *folded = ElabFoldOut::default();
+    }
 }
 
 fn finalize_unit_effects(

@@ -5,16 +5,18 @@
 use zed_check::{
     CallBound, DefTerminationVerdict, EndingVerdict, MemoryVerdict, TerminationProofKind, TypedUnit,
 };
-use zed_hash::FastHashMap;
+use zed_ds::DenseMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::ExprId;
 use zed_verify::{
-    Grade, TerminationCert, TerminationProofWitness, TerminationVerifyError,
-    VerifiedTerminationReport, decode_termination_cert, encode_termination_cert,
-    verify_termination_cert,
+    Grade, TerminationCert, TerminationProofWitness, TerminationVerifyError, VerifiedCalleeContext,
+    VerifiedCalleeInfo, VerifiedTerminationReport, ZirTerminationContext, decode_termination_cert,
+    encode_termination_cert, verify_termination_cert,
 };
+use zed_zir::{FuncId, ZirModule};
 
 use crate::dag::{CompileDag, CompileNodeId, CompileNodeKind, EdgeKind};
 use crate::rec_effects::{
@@ -293,40 +295,36 @@ fn proof_kind_matches_witness(
     witness: &TerminationProofWitness,
     member_count: usize,
 ) -> bool {
+    use TerminationProofKind as K;
+    use TerminationProofWitness as W;
     match (kind, witness) {
-        (TerminationProofKind::Acyclic, TerminationProofWitness::Acyclic) => true,
+        (K::Acyclic, W::Acyclic) => true,
+        (K::StructuralDescent { param_index, .. }, W::StructuralDescent { member_param }) => {
+            *param_index as u32 == *member_param
+        }
         (
-            TerminationProofKind::StructuralDescent { param_index, .. },
-            TerminationProofWitness::StructuralDescent { member_param },
-        ) => *param_index as u32 == *member_param,
-        (
-            TerminationProofKind::NumericDescent {
+            K::NumericDescent {
                 param_index,
                 lower_bound,
                 ..
             },
-            TerminationProofWitness::NumericDescent {
+            W::NumericDescent {
                 member_param,
                 lower_bound: cert_lb,
             },
         ) => *param_index as u32 == *member_param && cert_lb <= lower_bound,
+        (K::FiniteCombinator { combinator_count }, W::FiniteCombinator { sites }) => {
+            sites.len() == (*combinator_count).max(1)
+        }
+        (K::BoundedLoop { loop_count, .. }, W::BoundedLoop { loops }) => {
+            !loops.is_empty() && loops.len() >= *loop_count
+        }
+        (K::Lexicographic { levels }, W::LexicographicRank { levels: cl }) => {
+            cl.len() == levels.len()
+        }
         (
-            TerminationProofKind::FiniteCombinator { combinator_count },
-            TerminationProofWitness::FiniteCombinator { sites },
-        ) => sites.len() == (*combinator_count).max(1),
-        (
-            TerminationProofKind::BoundedLoop { loop_count, .. },
-            TerminationProofWitness::BoundedLoop { loops },
-        ) => !loops.is_empty() && loops.len() >= *loop_count,
-        (
-            TerminationProofKind::Lexicographic { levels },
-            TerminationProofWitness::LexicographicRank {
-                levels: cert_levels,
-            },
-        ) => cert_levels.len() == levels.len(),
-        (
-            TerminationProofKind::ExplicitMeasure { .. },
-            TerminationProofWitness::ExplicitMeasure {
+            K::ExplicitMeasure { .. },
+            W::ExplicitMeasure {
                 member_measures, ..
             },
         ) => member_measures.len() == member_count,
@@ -447,4 +445,51 @@ pub(crate) fn publish_euler_ops(
     }
     ops.sort_unstable_by_key(|op| op.expr.0);
     table.euler_ops = ops;
+}
+
+/// Fail-closed ZIR-bound re-verification pass over every published SCC.
+pub(crate) fn reverify_sccs_against_zir_module(
+    effects: &mut RecEffectsTable,
+    module: &ZirModule,
+    func_ids: &DenseMap<DefId, FuncId>,
+    interner: &Interner,
+) -> (usize, Vec<DefId>) {
+    let (mut down_sccs, mut down_defs) = (0usize, Vec::new());
+    let ctx_res = ZirTerminationContext::new(module, interner);
+    let user_fids: FastHashSet<FuncId> = func_ids.iter().map(|(_, &fid)| fid).collect();
+    let mut callees = VerifiedCalleeContext::new();
+    for scc in &mut effects.sccs {
+        let Some(bytes) = scc.encoded_cert.as_deref() else {
+            continue;
+        };
+        let res = ctx_res.as_ref().map_err(Clone::clone).and_then(|ctx| {
+            let fs = scc
+                .members
+                .iter()
+                .map(|&d| func_ids.get(d).copied())
+                .collect::<Option<Vec<_>>>()
+                .ok_or(TerminationVerifyError::ZirBindingMismatch {
+                    detail: "SCC member DefId not lowered in ZIR module",
+                })?;
+            let cert = decode_termination_cert(bytes)?;
+            let rep = ctx.verify_cert_for_funcs(&cert, &fs, &callees, &user_fids)?;
+            Ok((fs, rep))
+        });
+        match res {
+            Ok((fs, rep)) => {
+                let info = VerifiedCalleeInfo {
+                    is_proved_total: rep.verified_always_ends,
+                    static_bytes: rep.verified_static_bytes,
+                };
+                fs.into_iter()
+                    .for_each(|fid| callees.insert_func(fid, info));
+            }
+            Err(err) => {
+                down_defs.extend(scc.members.iter().copied());
+                crate::rec_effects::downgrade_scc_for_zir_failure(&mut effects.defs, scc, err);
+                down_sccs += 1;
+            }
+        }
+    }
+    (down_sccs, down_defs)
 }

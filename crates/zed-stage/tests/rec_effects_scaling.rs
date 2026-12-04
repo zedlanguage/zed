@@ -41,8 +41,8 @@ fn generate_rec_module_source(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "@total @preallocated tail_rec_{i}(n: int[0..], acc: int) -> int = \
-             if n == 0 {{ acc }} else {{ tail_rec_{i}(n - 1, acc + 1) }};"
+            "@total @preallocated tail_rec_{i}(n: int[0..=1000]) -> int[0..=1000] = \
+             if n == 0 {{ 0 }} else {{ tail_rec_{i}(n - 1) }};"
         );
         let _ = writeln!(
             src,
