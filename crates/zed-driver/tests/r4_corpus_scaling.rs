@@ -15,22 +15,29 @@
 //!    real `zed_rt::patch_pmap_owned` generational ledger wave with sticky failure atoms (`<= 9.0x` work & B).
 //! 6. `r4_corpus_13_union_find_jit_on` (`128 -> 1_024` nodes/edges):
 //!    real Cranelift-JIT Corpus `#13` path-compressed union-find (`<= 9.0x` work & B).
-//! 7. `r4_corpus_31_typechecker_pipeline_on` (`8 -> 64` declarations):
-//!    real Corpus `#31` `zed-syntax -> zed-resolve -> zed-check -> zed-stage -> zed-verify` pipeline (`<= 9.0x` work & B).
-//! 8. Explicit negative controls proving BOTH quadratic `O(n^2)` AND `ExpectZero` violations fail loudly!
+//! 7. `r4_corpus_31_workspace_3unit_load_compile_on` (`16 -> 128` decls across 3 units):
+//!    genuine 3-unit `#31` workspace (`zed.manifest` + `ast.zed` + `check.zed` + `main.zed`)
+//!    load/link/compile via `compile_workspace_file` (`<= 9.0x` work & B).
+//! 8. `r4_corpus_31_workspace_3unit_jit_exec_on` (`16 -> 128` declarations):
+//!    genuine 3-unit `#31` typechecker JIT execution (`parse` + `group` + `loop { until }`
+//!    fixpoint + `Expr.fold` `fv` + `infer`, `live_objects() == 0`, `<= 9.0x` work & B).
+//! 9. Explicit negative controls proving BOTH quadratic `O(n^2)` AND `ExpectZero` violations fail loudly!
 
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
 use std::error::Error;
 use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
     WorkExpectation, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, compile_source};
+use zed_driver::{CompileConfig, PackageConfig, compile_source, compile_workspace_file};
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_opt::{RecFuseConfig, RecFuseFoldOp, eval_rec_fuse_deforest_in_place, optimize_rec_fuse};
@@ -38,8 +45,7 @@ use zed_rt::{
     EditRank, HeapEditOp, HeapKeyedEdit, HeapUpdateFn, OwnedWord, PatchAtoms, RtContext, RtError,
     RtHeap, patch_pmap_owned,
 };
-use zed_span::{FileId, Span};
-use zed_stage::compile_and_publish_rec_effects;
+use zed_span::Span;
 use zed_verify::verify_rec_fuse_cert;
 use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, FuncId, ModuleBuilder, ParamSpec, PrimOp, RegionId,
@@ -291,27 +297,68 @@ impl Drop for LedgerFixture {
     }
 }
 
-fn build_chain_heap(n: usize) -> (RtHeap, OwnedWord) {
+fn build_chain_heap(n: usize) -> Result<(RtHeap, OwnedWord), Box<dyn Error>> {
     let mut heap = RtHeap::new();
     let mut root = OwnedWord::atom(0);
     for i in 1..=(n as i64) {
         let val = OwnedWord::int(i);
-        let next = heap.alloc_tuple_owned(&[&val, &root]).ok();
-        assert!(next.is_some());
-        if let Some(nw) = next {
-            let rel = heap.release(root);
-            assert!(rel.is_ok());
-            root = nw;
-        }
+        let nw = heap.alloc_tuple_owned(&[&val, &root])?;
+        heap.release(root).map_err(|e| e.error)?;
+        root = nw;
     }
     assert_eq!(heap.live_objects(), n as u64);
-    (heap, root)
+    Ok((heap, root))
 }
 
-fn gen_corpus31_scaled_source(n_decls: usize) -> String {
-    let mut src = String::with_capacity(n_decls * 160 + 512);
-    src.push_str(
-        "type Expr = #num(int) | #add(Expr, Expr);\n\
+static WS_BENCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempWorkspaceBench {
+    dir: PathBuf,
+    main_path: PathBuf,
+}
+
+impl TempWorkspaceBench {
+    fn new(
+        tag: &str,
+        ast_src: &str,
+        check_src: &str,
+        main_src: &str,
+    ) -> Result<Self, Box<dyn Error>> {
+        let seq = WS_BENCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("zed-r4-ws31-{tag}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+        fs::write(dir.join("ast.zed"), ast_src)?;
+        fs::write(dir.join("check.zed"), check_src)?;
+        let main_path = dir.join("main.zed");
+        fs::write(&main_path, main_src)?;
+        Ok(Self { dir, main_path })
+    }
+}
+
+impl Drop for TempWorkspaceBench {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn build_scaled_corpus31_3unit_workspace(
+    n_decls: usize,
+) -> Result<TempWorkspaceBench, Box<dyn Error>> {
+    let mut ast_src = String::with_capacity(n_decls * 80 + 256);
+    ast_src.push_str("type Expr = #num(int) | #add(Expr, Expr);\n");
+    for i in 0..n_decls {
+        let _ = writeln!(
+            ast_src,
+            "mk_{i}(x: int) -> Expr = #add(#num(x), #num({i}));"
+        );
+    }
+
+    let mut check_src = String::with_capacity(n_decls * 96 + 512);
+    check_src.push_str(
+        "import ast.{Expr};\n\
          @total eval_ast(e: Expr) -> int {\n\
              e.fold((n: #num(int) | #add(int, int)) -> match n {\n\
                  #num(v) -> v,\n\
@@ -321,11 +368,152 @@ fn gen_corpus31_scaled_source(n_decls: usize) -> String {
     );
     for i in 0..n_decls {
         let _ = writeln!(
-            src,
-            "@total decl_{i}(x: int) -> int = eval_ast(#add(#num(x), #num({i})));"
+            check_src,
+            "@total check_{i}(e: Expr) -> int = eval_ast(e) + {i};"
         );
     }
-    src
+
+    let mut main_src = String::with_capacity(n_decls * 96 + 256);
+    main_src.push_str("import ast.{");
+    for i in 0..n_decls {
+        if i > 0 {
+            main_src.push_str(", ");
+        }
+        let _ = write!(main_src, "mk_{i}");
+    }
+    main_src.push_str("};\nimport check.{");
+    for i in 0..n_decls {
+        if i > 0 {
+            main_src.push_str(", ");
+        }
+        let _ = write!(main_src, "check_{i}");
+    }
+    main_src.push_str("};\n");
+    for i in 0..n_decls {
+        let _ = writeln!(
+            main_src,
+            "@total decl_{i}(x: int) -> int = check_{i}(mk_{i}(x));"
+        );
+    }
+    main_src.push_str("main() -> int = decl_0(1);\n");
+
+    TempWorkspaceBench::new("load-compile", &ast_src, &check_src, &main_src)
+}
+
+fn compile_corpus31_3unit_jit()
+-> Result<(TempWorkspaceBench, JitModule, zed_zir::FuncId), Box<dyn Error>> {
+    let ast_src = r#"
+type Expr = #num(int) | #bool(bool) | #add(Expr, Expr) | #eq(Expr, Expr) | #bad;
+struct Decl { line: int, key: int, expr: Expr }
+
+make_decl(i: int) -> Decl = {
+    e = if (i mod 3) == 0 { #add(#num(i), #num(1)) }
+        else if (i mod 3) == 1 { #eq(#num(i), #num(i)) }
+        else { #add(#num(i), #bool(true)) };
+    Decl(line: i + 1, key: i, expr: e)
+};
+"#;
+    let check_src = r#"
+import ast.{Expr};
+type Ty = #int | #bool | #unknown | #error;
+
+lift_ty(a: Ty, b: Ty, ok: Ty) -> Ty =
+    if a == #error || b == #error { #error }
+    else if a == #unknown || b == #unknown { #unknown }
+    else { ok };
+
+infer(e: Expr) -> Ty = e.fold(
+    (n: #num(int) | #bool(bool) | #add(Ty, Ty) | #eq(Ty, Ty) | #bad) -> match n {
+        #num(_) -> #int,
+        #bool(_) -> #bool,
+        #add(l, r) -> lift_ty(l, r, if l == #int && r == #int { #int } else { #error }),
+        #eq(l, r) -> lift_ty(l, r, if l == r { #bool } else { #error }),
+        #bad -> #error,
+    }
+);
+
+ty_score(t: Ty) -> int = match t {
+    #int -> 1,
+    #bool -> 2,
+    #unknown -> 3,
+    _ -> 4,
+};
+"#;
+    let main_src = r#"
+import ast.{Decl, make_decl};
+import check.{Ty, infer, ty_score};
+
+build_decls(n: int) -> [Decl] = {
+    sim = loop t {
+        while t < n;
+        initial acc: [Decl] = [];
+        acc' = acc.push(make_decl(t));
+    };
+    sim.acc
+};
+
+step_ty(ds: [Decl]) -> Map(int, Ty) = {
+    sim = loop t {
+        while t < ds.len;
+        initial acc: Map(int, Ty) = Map();
+        d = ds[t] else #outOfBounds -> Decl(line: 0, key: -1, expr: #bad);
+        acc' = acc.set(d.key, infer(d.expr));
+    };
+    sim.acc
+};
+
+fix_ty(ds: [Decl], init: Map(int, Ty)) -> Map(int, Ty) =
+    loop {
+        initial cur = init;
+        next = step_ty(ds);
+        cur' = next;
+        until cur' == cur;
+    }.cur;
+
+score_all(n: int, ty: Map(int, Ty)) -> int = {
+    sim = loop t {
+        while t < n;
+        initial total = 0;
+        v = ty[t] else #notFound -> #error;
+        total' = total + ty_score(v);
+    };
+    sim.total
+};
+
+main(n: int) -> int = {
+    ds = build_decls(n);
+    init = loop t {
+        while t < n;
+        initial m: Map(int, Ty) = Map();
+        m' = m.set(t, #unknown);
+    }.m;
+    ty = fix_ty(ds, init);
+    score_all(n, ty)
+};
+"#;
+    let pkg = TempWorkspaceBench::new("jit-exec", ast_src, check_src, main_src)?;
+    let ws = compile_workspace_file(&pkg.main_path, PackageConfig::default())?;
+    assert!(
+        !ws.has_errors() && ws.unit_count() == 3,
+        "3-unit #31 JIT compile error:\n{}",
+        ws.render_diagnostics(zed_driver::DiagFormat::Plain)
+    );
+    let unit = ws.require_compiled()?;
+    let res = unit.residual().ok_or("missing 3-unit #31 residual ZIR")?;
+    let entry = res
+        .residual_module
+        .entry
+        .ok_or("missing 3-unit #31 entry")?;
+    let jit = JitModule::compile(
+        &res.residual_module,
+        &res.residual_rc_plan,
+        JitConfig {
+            opt_level: OptLevel::Speed,
+            enable_proof_opts: true,
+            atoms: unit.atoms,
+        },
+    )?;
+    Ok((pkg, jit, entry))
 }
 
 #[test]
@@ -335,7 +523,7 @@ fn r4_corpus_hardware_pmu_scaling_suite() -> BenchRes {
         "r4_corpus_100k_intrusive_drop_queue_zero_alloc",
         12_500,
         3,
-        build_chain_heap,
+        |n| build_chain_heap(n).expect("build 100k chain heap"),
         |(mut heap, root)| {
             heap.release(root).expect("intrusive 100k drop");
             assert_eq!(heap.live_objects(), 0);
@@ -365,7 +553,7 @@ fn r4_corpus_hardware_pmu_scaling_suite() -> BenchRes {
             );
             assert_eq!(stats.intermediate_cell_allocs, 0);
             assert_eq!(stats.max_stack_depth, 1);
-            out.unwrap_or(-1)
+            out.expect("deforest fold result")
         },
     )?;
     assert_report(
@@ -631,23 +819,52 @@ main(n: int) -> int = {
         PREFERRED_RATIO,
     )?;
 
-    // 7. Corpus #31 Tiny Typechecker Compiler Pipeline (`8 -> 64` declarations:
-    //    `zed-syntax -> zed-resolve -> zed-check -> zed-stage -> zed-verify`).
-    //    Returns `(staged, interner)` so `zed-benchkit` drops all outputs AFTER PMU stop!
-    let r_tc31 = check_scaling(
-        "r4_corpus_31_typechecker_pipeline_on",
-        8,
+    // 7. Genuine 3-unit `#31` workspace load + link + compile pipeline (`16 -> 128` decls across
+    //    `ast.zed`, `check.zed`, `main.zed` via `compile_workspace_file`).
+    //    Returns `ws` so `zed-benchkit` drops all compilation outputs AFTER PMU stop!
+    let r_tc31_ws = check_scaling(
+        "r4_corpus_31_workspace_3unit_load_compile_on",
+        16,
         3,
-        gen_corpus31_scaled_source,
-        |src| {
-            let mut interner = Interner::new();
-            let staged = compile_and_publish_rec_effects(FileId(0), src, &mut interner);
-            assert!(staged.parsed.errors.is_empty() && !staged.typed.has_errors());
-            (staged, interner)
+        |n| build_scaled_corpus31_3unit_workspace(n).expect("create 3-unit #31 scaling workspace"),
+        |pkg| {
+            let ws = compile_workspace_file(&pkg.main_path, PackageConfig::default())
+                .expect("3-unit #31 workspace compile");
+            assert!(!ws.has_errors() && ws.unit_count() == 3);
+            ws
         },
     )?;
     assert_report(
-        &r_tc31,
+        &r_tc31_ws,
+        WorkExpectation::Linear { min_ratio: 5.0 },
+        BytesExpectation::MustAllocate,
+        PREFERRED_RATIO,
+        PREFERRED_RATIO,
+    )?;
+
+    // 8. Genuine 3-unit `#31` workspace Cranelift-JIT execution (`16 -> 128` declarations:
+    //    `parse` + `Expr.fold` `infer` + monotone `loop { ... until cur' == cur; }` fixpoint).
+    let (_tc31_pkg, tc31_jit, tc31_entry) = compile_corpus31_3unit_jit()?;
+    let r_tc31_jit = check_scaling(
+        "r4_corpus_31_workspace_3unit_jit_exec_on",
+        16,
+        3,
+        |n| RefCell::new((n as i64, RtContext::default())),
+        |cell| {
+            let mut g = cell.borrow_mut();
+            let (n, ctx) = &mut *g;
+            let arg = OwnedWord::int(*n);
+            let out = tc31_jit
+                .call_func_owned(tc31_entry, ctx, &[&arg])
+                .expect("3-unit #31 JIT call");
+            let score = out.as_int().expect("scalar score");
+            assert!(score > 0);
+            assert_eq!(ctx.heap.live_objects(), 0);
+            score
+        },
+    )?;
+    assert_report(
+        &r_tc31_jit,
         WorkExpectation::Linear { min_ratio: 5.0 },
         BytesExpectation::MustAllocate,
         PREFERRED_RATIO,

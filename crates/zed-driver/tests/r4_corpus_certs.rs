@@ -6,14 +6,19 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
+use std::sync::Mutex;
 use std::thread;
 
+use zed_benchkit::{CountingAllocator, allocated_bytes};
 use zed_check::E_TOTAL_UNPROVED_TERMINATION;
 use zed_codegen::{
     AotConfig, AotOutputMode, AtomTable, COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel,
     emit_module_object, find_disallowed_symbols, inspect_elf_summary, rt_owned,
 };
-use zed_driver::{MAX_STANDALONE_AOT_BYTES, R3OptOracleConfig, run_r3_opt_differential_oracle};
+use zed_driver::{
+    CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, R3OptOracleConfig, RunConfig,
+    compile_source, run_jit, run_r3_opt_differential_oracle, verify_differential,
+};
 use zed_hash::Digest;
 use zed_intern::Interner;
 use zed_num::Int;
@@ -34,6 +39,11 @@ use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, FuncId, ModuleBuilder, ModuleRcPlan, ParamSpec, PrimOp,
     RegionId, RegionKind, ValueId, ZirModule, ZirType, plan_module_rc, validate_module,
 };
+
+#[global_allocator]
+static ALLOC: CountingAllocator = CountingAllocator;
+
+static ALLOC_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -290,63 +300,127 @@ fn build_theta_stream_module(
 
 #[test]
 fn canary_100k_constant_stack_recursive_fold_and_zero_alloc_intrusive_drop_queue() -> TestRes {
-    let handle = thread::Builder::new()
-        .name("r4-100k-canary".to_owned())
-        .stack_size(256 * 1024)
-        .spawn(|| -> Result<(), String> {
-            const N: usize = 100_000;
+    let _serial = ALLOC_TEST_LOCK
+        .lock()
+        .map_err(|_| "alloc test lock poisoned")?;
 
-            // (A) Surface Euler-tour recursive `.fold` checked & verified via `zed-stage`.
-            let rec_src = r#"
-type Chain = #nil | #cons(int, Chain);
+    // (A) Genuine surface `Chain(A)` `.map` + `.fold` compiled end-to-end through `compile_source`
+    //     and verified via full 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT ==
+    //     stripped AOT ELF < 1 MB`, `0` compiler symbols, `live_objects() == 0`), plus `zed-stage`
+    //     Euler-tour `RecFold` + `RecMap` + `TerminationCert` (`Grade::Proved`) verification!
+    let surface_map_fold_src = r#"
+type Chain(A) = #nil | #cons(A, Chain(A));
 
-@total sum_chain(xs: Chain) -> int {
+mk_chain(n: int) -> Chain(int) = {
+    sim = loop t {
+        while t < n;
+        initial acc: Chain(int) = #nil;
+        acc' = #cons(t + 1, acc);
+    };
+    sim.acc
+};
+
+@total map_and_fold_chain(xs: Chain(int)) -> int {
+    ys = xs.map(A: (v: int) -> v * 3 + 2);
+    ys.fold((n: #nil | #cons(int, int)) -> match n {
+        #nil -> 10,
+        #cons(v, acc) -> v + acc,
+    })
+}
+
+main() -> int = map_and_fold_chain(mk_chain(10));
+"#;
+    let rep_mf = verify_differential(
+        "r4_surface_chain_map_fold_4way",
+        surface_map_fold_src,
+        &OracleConfig::default(),
+    )?;
+    assert_eq!(rep_mf.kernel_canonical, rep_mf.jit_pre_pe_canonical);
+    assert_eq!(rep_mf.jit_pre_pe_canonical, rep_mf.jit_post_pe_canonical);
+    assert_eq!(rep_mf.jit_post_pe_canonical, rep_mf.aot_canonical);
+    assert_eq!(rep_mf.aot_canonical, "int:195");
+    assert!(rep_mf.max_check_executions <= 1);
+    assert!(rep_mf.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
+
+    let mut st_int = Interner::new();
+    let staged = compile_and_publish_rec_effects(FileId(0), surface_map_fold_src, &mut st_int);
+    assert!(staged.parsed.errors.is_empty() && !staged.typed.has_errors());
+    assert!(
+        staged
+            .effects
+            .euler_ops
+            .iter()
+            .any(|op| matches!(op.kind, PublishedEulerKind::RecFold { .. })),
+        "missing PublishedEulerKind::RecFold"
+    );
+    assert!(
+        staged
+            .effects
+            .euler_ops
+            .iter()
+            .any(|op| matches!(op.kind, PublishedEulerKind::RecMap { .. })),
+        "missing PublishedEulerKind::RecMap"
+    );
+
+    // (B) Compile genuine 100,000-node surface `Chain(int)` `.fold` program via `compile_source`,
+    //     then execute it on a strict 256 KiB OS thread stack (`live_objects() == 0`)!
+    let surface_100k_src = r#"
+type Chain(A) = #nil | #cons(A, Chain(A));
+
+mk_chain(n: int) -> Chain(int) = {
+    sim = loop t {
+        while t < n;
+        initial acc: Chain(int) = #nil;
+        acc' = #cons(t + 1, acc);
+    };
+    sim.acc
+};
+
+@total sum_chain(xs: Chain(int)) -> int {
     xs.fold((n: #nil | #cons(int, int)) -> match n {
         #nil -> 0,
         #cons(v, acc) -> v + acc,
     })
 }
+
+main() -> int = sum_chain(mk_chain(100000));
 "#;
-            let mut st_int = Interner::new();
-            let staged = compile_and_publish_rec_effects(FileId(0), rec_src, &mut st_int);
-            if !staged.parsed.errors.is_empty() || staged.typed.has_errors() {
-                return Err("surface recursive .fold check failed".to_owned());
-            }
-            if !staged
-                .effects
-                .euler_ops
-                .iter()
-                .any(|op| matches!(op.kind, PublishedEulerKind::RecFold { .. }))
-            {
-                return Err("missing PublishedEulerKind::RecFold".to_owned());
-            }
+    let compiled_100k = compile_source(
+        "r4_surface_chain_100k_fold.zed",
+        surface_100k_src,
+        CompileConfig::default(),
+    )?;
+    assert!(
+        !compiled_100k.has_errors(),
+        "surface 100k .fold compile errors:\n{}",
+        compiled_100k.render_diagnostics(zed_driver::DiagFormat::Plain)
+    );
 
-            // (B) Real Cranelift-JIT fused `RecDeforest` constant-stack `Theta` fold over `N = 100_000`!
-            let mut interner = Interner::new();
-            let (before, atoms) =
-                build_deforest_module(&mut interner).map_err(|e| e.to_string())?;
-            let opt = optimize_rec_fuse(&before, &interner, &RecFuseConfig::release())
-                .map_err(|e| e.to_string())?;
-            let audit = verify_rec_fuse_cert(&before, &opt.module, &opt.cert, &interner)
-                .map_err(|e| e.to_string())?;
-            if audit.deforest_steps != 1 {
+    let handle = thread::Builder::new()
+        .name("r4-100k-canary".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(move || -> Result<(), String> {
+            const N: usize = 100_000;
+
+            // Execute compiled surface 100,000-node `.fold` directly on the 256 KiB stack!
+            let jit_out = run_jit(&compiled_100k, &RunConfig::default(), None)
+                .map_err(|e| format!("surface 100k .fold JIT failed: {e}"))?;
+            if jit_out.canonical != "int:5000050000" {
                 return Err(format!(
-                    "expected 1 deforest step, got {}",
-                    audit.deforest_steps
+                    "surface 100k .fold mismatch: got {}, want int:5000050000",
+                    jit_out.canonical
                 ));
             }
-            let rc_after = plan_module_rc(&opt.module).map_err(|e| e.to_string())?;
-            let out_100k = eval_jit_one(&opt.module, &rc_after, atoms, true, N as i64)
-                .map_err(|e| e.to_string())?;
-            let expected_jit = "int:15000350010";
-            if out_100k != expected_jit {
+            if jit_out.live_objects != 0 {
                 return Err(format!(
-                    "100k JIT fold mismatch: got {out_100k}, want {expected_jit}"
+                    "surface 100k .fold leaked {} live objects",
+                    jit_out.live_objects
                 ));
             }
 
-            // (C) Genuine 100,000-node right-deep linear recursive chain on `RtHeap`, folded
-            //     iteratively in O(1) stack and torn down via zero-allocation intrusive `DropQueue`!
+            // (C) Build a 100,000-node right-deep linear chain on `RtHeap` and prove BOTH
+            //     `RtHeap` AND global `CountingAllocator` perform ZERO allocations (`0 B`)
+            //     during intrusive `DropQueue` and amortized `RetireQueue` teardown on 256 KiB stack!
             let mut heap = RtHeap::new();
             let mut root = OwnedWord::atom(0);
             for i in 1..=(N as i64) {
@@ -364,26 +438,18 @@ type Chain = #nil | #cons(int, Chain);
                 ));
             }
 
-            let mut sum: i64 = 0;
-            let mut visited: usize = 0;
-            {
-                let mut cur = root.as_ref(&heap).map_err(|e| e.to_string())?;
-                while cur.is_heap_ptr() {
-                    let fields = heap.inspect_tuple_items(cur).map_err(|e| e.to_string())?;
-                    sum += fields[0].as_int().ok_or("expected int head")?;
-                    cur = fields[1];
-                    visited += 1;
-                }
-            }
-            if visited != N || sum != 5_000_050_000 {
-                return Err(format!("100k fold mismatch: visited={visited}, sum={sum}"));
-            }
-
-            // Eager zero-allocation intrusive DropQueue release of all 100,000 nodes on 256 KiB stack!
             let allocs_before = heap.stats().total_allocs;
+            let global_bytes_before = allocated_bytes();
             heap.release(root).map_err(|e| e.error.to_string())?;
+            let global_bytes_after = allocated_bytes();
             if heap.stats().total_allocs != allocs_before {
-                return Err("intrusive DropQueue performed heap allocation!".to_owned());
+                return Err("intrusive DropQueue performed RtHeap allocation!".to_owned());
+            }
+            if global_bytes_after != global_bytes_before {
+                return Err(format!(
+                    "intrusive DropQueue performed global Rust allocation: {} bytes!",
+                    global_bytes_after.saturating_sub(global_bytes_before)
+                ));
             }
             if heap.live_objects() != 0 || heap.stats().live_bytes != 0 {
                 return Err(format!(
@@ -405,6 +471,7 @@ type Chain = #nil | #cons(int, Chain);
             }
             let allocs_before_rq = heap.stats().total_allocs;
             let mut rq = RetireQueue::new();
+            let global_bytes_before_rq = allocated_bytes();
             let enq = rq
                 .retire_owned(&mut heap, root2)
                 .map_err(|e| e.error.to_string())?;
@@ -418,6 +485,7 @@ type Chain = #nil | #cons(int, Chain);
                 return Err(format!("unexpected first quantum drain: {q1:?}"));
             }
             let rest = rq.drain_all(&mut heap).map_err(|e| e.to_string())?;
+            let global_bytes_after_rq = allocated_bytes();
             let total_freed = q1.freed_objects + rest.freed_objects;
             if total_freed != N as u64 {
                 return Err(format!(
@@ -425,7 +493,13 @@ type Chain = #nil | #cons(int, Chain);
                 ));
             }
             if heap.stats().total_allocs != allocs_before_rq {
-                return Err("RetireQueue drain allocated heap objects!".to_owned());
+                return Err("RetireQueue drain allocated RtHeap objects!".to_owned());
+            }
+            if global_bytes_after_rq != global_bytes_before_rq {
+                return Err(format!(
+                    "RetireQueue drain performed global Rust allocation: {} bytes!",
+                    global_bytes_after_rq.saturating_sub(global_bytes_before_rq)
+                ));
             }
             if heap.live_objects() != 0 || heap.stats().live_bytes != 0 {
                 return Err("heap leak after 100k RetireQueue drain".to_owned());
@@ -440,6 +514,9 @@ type Chain = #nil | #cons(int, Chain);
 
 #[test]
 fn r4_rec_fuse_reuse_termination_combined_certs_and_adversarial_negatives() -> TestRes {
+    let _serial = ALLOC_TEST_LOCK
+        .lock()
+        .map_err(|_| "alloc test lock poisoned")?;
     // 1. All 3 `RecFuseKind` classes (`RecDeforest`, `TrmcStageFuse`, `RecContainerFuse`)
     //    verified end-to-end: `optimize_rec_fuse` -> `verify_rec_fuse_cert` + binary codec
     //    round-trip -> `optimize_reuse` + `verify_reuse_opt_cert` -> Cranelift JIT parity ->

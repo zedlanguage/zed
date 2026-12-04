@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, OptLevel, check_standalone_elf};
 use zed_driver::{
     BuildConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig, RunConfig,
-    build_workspace_aot, compile_workspace_file, run_workspace_jit, verify_differential,
+    build_workspace_aot, compile_workspace_file, format_source, load_workspace_from_file,
+    run_workspace_jit, verify_differential,
 };
 use zed_intern::Interner;
 use zed_span::FileId;
@@ -96,6 +97,51 @@ Utf8String(n: int) -> Utf8String =
 "#;
 
 #[test]
+fn checked_in_corpus31_package_loads_parses_formats_and_verifies_unit_graph() -> TestRes {
+    // Load the actual checked-in 3-unit `zed/corpus/31-typechecker/` package (`zed.manifest`,
+    // `ast.zed`, `check.zed`, `main.zed`). Note: `main.zed` is a `// layer L6` Ring-`R5`+
+    // program (`MainArgs`, `m.stdin`, `m.stdout <-` port streams, unannotated polymorphic
+    // params, and `R5+` collection methods), so here we verify real package discovery,
+    // 3-unit loading, zero-error parsing, fixed-point formatting, and import graph edges
+    // while `corpus31_tiny_typechecker_self_hosting_canary_multi_unit_and_4way_parity`
+    // executes the R4-typed 3-unit package over checked-in `31-typechecker.{in,out}` across
+    // all 4 backends.
+    let main_disk = corpus_dir().join("31-typechecker/main.zed");
+    let ws = load_workspace_from_file(&main_disk, &PackageConfig::default())?;
+    assert!(
+        ws.package_root.is_some(),
+        "expected zed/corpus/31-typechecker/zed.manifest package root"
+    );
+    assert_eq!(ws.units.len(), 3, "expected 3 checked-in units in #31");
+    let mut unit_names: Vec<&str> = ws.units.iter().map(|u| u.dotted.as_str()).collect();
+    unit_names.sort_unstable();
+    assert_eq!(unit_names, vec!["ast", "check", "main"]);
+    for u in &ws.units {
+        assert!(
+            u.parsed.errors.is_empty(),
+            "parse errors in checked-in `{}`: {:?}",
+            u.dotted,
+            u.parsed.errors
+        );
+        let fmt1 = format_source(&u.dotted, &u.source)?;
+        let fmt2 = format_source(&u.dotted, &fmt1.formatted)?;
+        assert_eq!(
+            fmt1.formatted, fmt2.formatted,
+            "formatter not idempotent on checked-in `{}`",
+            u.dotted
+        );
+    }
+    assert_eq!(
+        ws.compile_order.len(),
+        3,
+        "expected acyclic 3-unit compile order for checked-in #31"
+    );
+    let last = *ws.compile_order.last().ok_or("empty compile order")?;
+    assert_eq!(ws.units[last.index()].dotted, "main");
+    Ok(())
+}
+
+#[test]
 fn corpus31_tiny_typechecker_self_hosting_canary_multi_unit_and_4way_parity() -> TestRes {
     let in31 = read_fixture("31-typechecker.in")?;
     let out31 = read_fixture("31-typechecker.out")?;
@@ -146,9 +192,9 @@ type Tok = #tnum(int) | #tbool(bool) | #tvar(Utf8String) | #tadd | #teq | #tcond
 type Expr = #num(int)
           | #bool(bool)
           | #var(Utf8String)
-          | #add((Expr, Expr))
-          | #eq((Expr, Expr))
-          | #cond((Expr, Expr, Expr))
+          | #add(Expr, Expr)
+          | #eq(Expr, Expr)
+          | #cond(Expr, Expr, Expr)
           | #bad;
 
 struct Decl { line: int, name: Utf8String, expr: Expr }
@@ -159,14 +205,14 @@ push_tok(st: [Expr], tok: Tok) -> [Expr] = match tok {
         a = st[n - 2] else #outOfBounds -> #bad;
         b = st[n - 1] else #outOfBounds -> #bad;
         keep = max(0, n - 2);
-        st.take(keep).push(#add((a, b)))
+        st.take(keep).push(#add(a, b))
     },
     #teq -> {
         n = st.len;
         a = st[n - 2] else #outOfBounds -> #bad;
         b = st[n - 1] else #outOfBounds -> #bad;
         keep = max(0, n - 2);
-        st.take(keep).push(#eq((a, b)))
+        st.take(keep).push(#eq(a, b))
     },
     #tcond -> {
         n = st.len;
@@ -174,7 +220,7 @@ push_tok(st: [Expr], tok: Tok) -> [Expr] = match tok {
         t = st[n - 2] else #outOfBounds -> #bad;
         e = st[n - 1] else #outOfBounds -> #bad;
         keep = max(0, n - 3);
-        st.take(keep).push(#cond((c, t, e)))
+        st.take(keep).push(#cond(c, t, e))
     },
     #tbool(b) -> st.push(#bool(b)),
     #tnum(n) -> st.push(#num(n)),
@@ -207,13 +253,15 @@ import ast.{Expr};
 
 type Ty = #int | #bool | #unknown | #error;
 
-fv(e: Expr) -> [Utf8String] = match e {
-    #var(name) -> [name],
-    #add(p) -> fv(p[0]) ++ fv(p[1]),
-    #eq(p) -> fv(p[0]) ++ fv(p[1]),
-    #cond(t) -> fv(t[0]) ++ fv(t[1]) ++ fv(t[2]),
-    _ -> [],
-};
+fv(e: Expr) -> [Utf8String] = e.fold(
+    (n: #num(int) | #bool(bool) | #var(Utf8String) | #add([Utf8String], [Utf8String]) | #eq([Utf8String], [Utf8String]) | #cond([Utf8String], [Utf8String], [Utf8String]) | #bad) -> match n {
+        #var(name) -> [name],
+        #add(l, r) -> l ++ r,
+        #eq(l, r) -> l ++ r,
+        #cond(c, t, f) -> c ++ t ++ f,
+        _ -> [],
+    }
+);
 
 lift_ty(a: Ty, b: Ty, ok: Ty) -> Ty =
     if a == #error || b == #error { #error }
@@ -233,9 +281,9 @@ infer(e: Expr, ty: Map(Utf8String, Ty)) -> Ty = match e {
     #num(_) -> #int,
     #bool(_) -> #bool,
     #var(name) -> ty[name] else #notFound -> #error,
-    #add(p) -> arith_ty(infer(p[0], ty), infer(p[1], ty)),
-    #eq(p) -> same_ty(infer(p[0], ty), infer(p[1], ty)),
-    #cond(t) -> cond_ty(infer(t[0], ty), infer(t[1], ty), infer(t[2], ty)),
+    #add(l, r) -> arith_ty(infer(l, ty), infer(r, ty)),
+    #eq(l, r) -> same_ty(infer(l, ty), infer(r, ty)),
+    #cond(c, t, f) -> cond_ty(infer(c, ty), infer(t, ty), infer(f, ty)),
     #bad -> #error,
 };
 
@@ -313,10 +361,13 @@ step_ty(syms: Map(Utf8String, SymEntry), ks: [Utf8String], ty: Map(Utf8String, T
         step_ty(syms, ks, ty, i + 1, next.set(k, t))
     }};
 
-fix_ty(syms: Map(Utf8String, SymEntry), ks: [Utf8String], ty: Map(Utf8String, Ty)) -> Map(Utf8String, Ty) = {{
-    next = step_ty(syms, ks, ty, 0, Map());
-    if next == ty {{ ty }} else {{ fix_ty(syms, ks, next) }}
-}};
+fix_ty(syms: Map(Utf8String, SymEntry), ks: [Utf8String], init: Map(Utf8String, Ty)) -> Map(Utf8String, Ty) =
+    loop {{
+        initial cur = init;
+        next = step_ty(syms, ks, cur, 0, Map());
+        cur' = next;
+        until cur' == cur;
+    }}.cur;
 
 is_bound(syms: Map(Utf8String, SymEntry), x: Utf8String) -> bool =
     if x in syms {{

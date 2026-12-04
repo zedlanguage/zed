@@ -230,21 +230,20 @@ fn make_chain_forest(n: usize) -> Vec<i64> {
         .collect()
 }
 
-fn make_pointer_jump_fixture(n: usize) -> RefCell<PointerJumpFixture> {
+fn make_pointer_jump_fixture(n: usize) -> Result<RefCell<PointerJumpFixture>, Box<dyn Error>> {
     let init_parents = make_chain_forest(n);
     let mut heap = RtHeap::new();
     let init_words: Vec<OwnedWord> = init_parents.iter().copied().map(OwnedWord::int).collect();
     let init_refs: Vec<&OwnedWord> = init_words.iter().collect();
-    let base = heap.alloc_pvec_owned(&init_refs).ok();
-    assert!(base.is_some(), "alloc pointer-jump base pvec");
-    RefCell::new(PointerJumpFixture {
+    let base = heap.alloc_pvec_owned(&init_refs)?;
+    Ok(RefCell::new(PointerJumpFixture {
         heap,
-        base,
+        base: Some(base),
         indices: (0..n as i64).collect(),
         init_parents,
         cur_buf: vec![0i64; n],
         produced: Vec::with_capacity(16),
-    })
+    }))
 }
 
 #[test]
@@ -290,8 +289,8 @@ fn r4_generations_hardware_pmu_scaling_suite() -> TestResult {
                 .collect::<Vec<u8>>()
         },
         |b| {
-            let d =
-                exec_edit_distance_jit(&edit_kernel, Some(&edit_sched), &a_fixed, b).unwrap_or(-1);
+            let d = exec_edit_distance_jit(&edit_kernel, Some(&edit_sched), &a_fixed, b)
+                .expect("edit distance JIT");
             assert!(d >= 0);
             d
         },
@@ -396,7 +395,7 @@ fn r4_generations_hardware_pmu_scaling_suite() -> TestResult {
         "r4_gen_parent_chain_pointer_jump_on",
         256,
         3,
-        make_pointer_jump_fixture,
+        |n| make_pointer_jump_fixture(n).expect("build pointer-jump fixture"),
         |cell| {
             let mut g = cell.borrow_mut();
             let PointerJumpFixture {
