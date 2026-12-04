@@ -47,6 +47,7 @@ mod trmc_purity;
 #[path = "reuse_loop_verify.rs"]
 mod verify;
 
+pub use crate::prim_meta::prim_is_non_retaining_read;
 pub use codec::{
     REUSE_LOOP_CODEC_MAGIC, REUSE_LOOP_CODEC_VERSION, REUSE_LOOP_HASH_TAG,
     compute_reuse_loop_digest, decode_reuse_loop_plan, encode_reuse_loop_plan,

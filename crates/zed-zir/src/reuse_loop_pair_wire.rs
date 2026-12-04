@@ -4,7 +4,7 @@
 use zed_ds::{DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
 
 use crate::ir::{ApplyTarget, FuncId, NodeKind, PortOp, RegionId, RegionKind, ValueId, ZirModule};
-use crate::prim_meta::prim_produces_unique;
+use crate::prim_meta::{prim_consumes_slot, prim_is_non_retaining_read, prim_produces_unique};
 use crate::rc_liveness::collect_child_regions;
 use crate::rc_model::ModuleRcPlan;
 use crate::rc_plan::OwnershipMode;
@@ -101,16 +101,20 @@ fn wire_node_uniqueness(
         | NodeKind::Apply {
             target: ApplyTarget::Indirect,
         } => mark_all_not_unique(outs, not_unique, queue),
-        NodeKind::Prim(op) if !prim_produces_unique(op) => {
-            mark_all_not_unique(outs, not_unique, queue);
+        NodeKind::Prim(op) => {
+            if !prim_produces_unique(op) {
+                mark_all_not_unique(outs, not_unique, queue);
+            }
+            for (slot, &inp) in ins.iter().enumerate() {
+                if !prim_consumes_slot(op, slot) && !prim_is_non_retaining_read(op, slot) {
+                    mark_not_unique(inp, not_unique, queue);
+                }
+            }
         }
         NodeKind::PortCall { op, .. } if !matches!(op, PortOp::Read | PortOp::Sync) => {
             mark_all_not_unique(outs, not_unique, queue);
         }
-        NodeKind::Prim(_)
-        | NodeKind::Lambda { .. }
-        | NodeKind::PortCall { .. }
-        | NodeKind::Return => {}
+        NodeKind::Lambda { .. } | NodeKind::PortCall { .. } | NodeKind::Return => {}
         NodeKind::LoadParam { index } => {
             if let Some(&pv) = module
                 .regions
@@ -173,6 +177,7 @@ fn wire_region_inputs(
         if in_modes.get(slot).copied() == Some(OwnershipMode::Owned) {
             add_fwd(arg, pv, fwd_edges);
         } else {
+            mark_not_unique(arg, not_unique, queue);
             mark_not_unique(pv, not_unique, queue);
         }
     }

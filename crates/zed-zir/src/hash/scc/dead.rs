@@ -364,33 +364,23 @@ impl<'b> DeadCollector<'_, 'b> {
 
     fn nth_child(&self, kind: NodeKind, idx: usize) -> Option<(RegionId, ChildRole<'b>)> {
         let m = self.ctx.module;
-        match kind {
-            NodeKind::Lambda { body, .. } => (idx == 0).then_some((body, ChildRole::Lambda)),
-            NodeKind::Theta { body } => (idx == 0).then_some((body, ChildRole::Theta)),
-            NodeKind::Gamma { branches } => m
-                .gamma_branches(branches)?
-                .get(idx)
-                .map(|&br| (br, ChildRole::Gamma(u32::try_from(idx).unwrap_or(u32::MAX)))),
-            NodeKind::ElseHandle {
-                body,
-                arms,
-                default_arm,
-            } => {
+        let child = nth_child_region(m, kind, idx)?;
+        let role = match kind {
+            NodeKind::Lambda { .. } => ChildRole::Lambda,
+            NodeKind::Theta { .. } => ChildRole::Theta,
+            NodeKind::Gamma { .. } => ChildRole::Gamma(u32::try_from(idx).unwrap_or(u32::MAX)),
+            NodeKind::ElseHandle { arms, .. } => {
                 if idx == 0 {
-                    return Some((body, ChildRole::ElseBody));
-                }
-                let slice = m.else_arms(arms).unwrap_or(&[]);
-                if let Some(arm) = slice.get(idx - 1) {
-                    let atom = self.ctx.interner.resolve_or_empty(arm.atom);
-                    Some((arm.handler, ChildRole::ElseArm(atom)))
-                } else if idx == slice.len() + 1 {
-                    default_arm.map(|d| (d, ChildRole::ElseDefault))
+                    ChildRole::ElseBody
+                } else if let Some(arm) = m.else_arms(arms).and_then(|s| s.get(idx - 1)) {
+                    ChildRole::ElseArm(self.ctx.interner.resolve_or_empty(arm.atom))
                 } else {
-                    None
+                    ChildRole::ElseDefault
                 }
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some((child, role))
     }
 
     fn process_node(&mut self, nid: NodeId, meta: FrameMeta) -> Result<(), ZirError> {

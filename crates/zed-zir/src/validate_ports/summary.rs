@@ -1,0 +1,419 @@
+//! Strictly `O(V + E)` parametric per-callable / per-known-lambda state-ness
+//! summary solver for [`super::validate_port_linearity`].
+//!
+//! Uses one module-wide Union-Find over disjoint SCC slices, instantiating each
+//! callee's parametric summary freshly at every call site in `O(arity)` time so
+//! polymorphic helpers (`id_unk(State)` vs `id_unk(Int)`) never contaminate
+//! unrelated call sites.
+
+use zed_ds::Id;
+
+use super::linearity::summarize_region;
+use super::state_graph::{
+    CallableIndex, is_concrete_non_state, is_mixed_union_bridge, is_state_value_ty,
+};
+use super::{RegionStateSummary, is_root_unit_const, port_err};
+use crate::error::ZirError;
+use crate::facts::ZirType;
+use crate::ir::{ApplyTarget, NodeId, NodeKind, RegionId, ValueId, ZirModule};
+
+#[derive(Clone, Copy)]
+pub(super) struct PortViolation {
+    pub(super) region: RegionId,
+    pub(super) node: NodeId,
+    pub(super) value: ValueId,
+    pub(super) reason: &'static str,
+}
+
+impl PortViolation {
+    pub(super) const fn into_err(self) -> ZirError {
+        port_err(self.region, self.node, self.value, self.reason)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SlotClass {
+    FixedState,
+    ConcreteNonState,
+    Poly(u32),
+}
+
+pub(super) type SlotPair = (Vec<SlotClass>, Vec<SlotClass>);
+
+pub(super) struct PolySlotAssign {
+    pub(super) violations: Vec<Option<PortViolation>>,
+    pub(super) slots: Vec<SlotPair>,
+}
+
+#[derive(Default)]
+pub(super) struct CallableSummary {
+    pub(super) param_slots: Vec<SlotClass>,
+    pub(super) result_slots: Vec<SlotClass>,
+}
+
+pub(super) struct ParametricSolver<'a> {
+    pub(super) m: &'a ZirModule,
+    pub(super) idx: CallableIndex,
+    uf_parent: Vec<u32>,
+    pub(super) cls_fixed_state: Vec<bool>,
+    pub(super) cls_concrete_non_state: Vec<bool>,
+    pub(super) cls_violation: Vec<Option<PortViolation>>,
+    pub(super) state: Vec<bool>,
+    pub(super) val_poly_slot: Vec<u32>,
+    pub(super) summaries: Vec<CallableSummary>,
+    pub(super) scc_poly_violations: Vec<Vec<Option<PortViolation>>>,
+    region_sums: Vec<RegionStateSummary>,
+    poly_rep: Vec<(u64, ValueId)>,
+    pub(super) root_poly: Vec<(u64, u32)>,
+    pub(super) stamp: u64,
+}
+
+impl<'a> ParametricSolver<'a> {
+    pub(super) fn new(m: &'a ZirModule, roots: &[RegionId]) -> Self {
+        let idx = CallableIndex::build(m, roots);
+        let v_len = m.values.len();
+        let uf_parent = (0..v_len)
+            .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+            .collect();
+        let mut cls_fixed_state = vec![false; v_len];
+        let mut cls_concrete_non_state = vec![false; v_len];
+        for (i, fact) in m.edge_facts.iter().enumerate() {
+            let vid = ValueId(u32::try_from(i).unwrap_or(u32::MAX));
+            if is_state_value_ty(&fact.ty) {
+                cls_fixed_state[i] = true;
+            } else if is_concrete_non_state(&fact.ty) && !idx.is_lambda_capture_val(m, vid) {
+                cls_concrete_non_state[i] = true;
+            }
+        }
+        let state = cls_fixed_state.to_vec();
+        let mut summaries = Vec::new();
+        summaries.resize_with(idx.callables.len(), CallableSummary::default);
+        let scc_poly_violations = vec![Vec::new(); idx.sccs.components.len()];
+        let mut region_sums = Vec::new();
+        region_sums.resize_with(m.regions.len(), RegionStateSummary::default);
+        Self {
+            m,
+            idx,
+            uf_parent,
+            cls_fixed_state,
+            cls_concrete_non_state,
+            cls_violation: vec![None; v_len],
+            state,
+            val_poly_slot: vec![u32::MAX; v_len],
+            summaries,
+            scc_poly_violations,
+            region_sums,
+            poly_rep: Vec::new(),
+            root_poly: vec![(0, u32::MAX); v_len],
+            stamp: 0,
+        }
+    }
+
+    pub(super) fn solve_all(&mut self) -> Result<(), ZirError> {
+        let scc_count = self.idx.sccs.components.len();
+        for scc_idx in 0..scc_count {
+            self.solve_scc(scc_idx)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn find(&mut self, v: ValueId) -> usize {
+        let mut cur = v.index();
+        while self.uf_parent[cur] as usize != cur {
+            cur = self.uf_parent[cur] as usize;
+        }
+        let root = cur;
+        let root_u32 = u32::try_from(root).unwrap_or(u32::MAX);
+        cur = v.index();
+        while self.uf_parent[cur] as usize != root {
+            let next = self.uf_parent[cur] as usize;
+            self.uf_parent[cur] = root_u32;
+            cur = next;
+        }
+        root
+    }
+
+    fn union(&mut self, a: ValueId, b: ValueId) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return;
+        }
+        self.uf_parent[rb] = u32::try_from(ra).unwrap_or(u32::MAX);
+        self.cls_fixed_state[ra] |= self.cls_fixed_state[rb];
+        self.cls_concrete_non_state[ra] |= self.cls_concrete_non_state[rb];
+        if self.cls_violation[ra].is_none() {
+            self.cls_violation[ra] = self.cls_violation[rb];
+        }
+    }
+
+    fn mark_fixed_state(&mut self, v: ValueId) {
+        let r = self.find(v);
+        self.cls_fixed_state[r] = true;
+    }
+
+    fn mark_concrete_non_state(&mut self, v: ValueId) {
+        let r = self.find(v);
+        self.cls_concrete_non_state[r] = true;
+    }
+
+    fn attach_violation(&mut self, v: ValueId, viol: PortViolation) {
+        let r = self.find(v);
+        if self.cls_violation[r].is_none() {
+            self.cls_violation[r] = Some(viol);
+        }
+    }
+
+    fn solve_scc(&mut self, scc_idx: usize) -> Result<(), ZirError> {
+        let comp: Vec<usize> = self.idx.sccs.components[scc_idx]
+            .iter()
+            .map(|n| n.index())
+            .collect();
+        self.wire_scc_edges(scc_idx, &comp);
+        self.materialize_and_check_scc(scc_idx, &comp)?;
+        let mut poly_assign = self.assign_poly_slots(&comp);
+        for &cid in &comp {
+            let reg_len = self.idx.callable_regions[cid].len();
+            for ri in 0..reg_len {
+                let rid = self.idx.callable_regions[cid][ri];
+                let sum = summarize_region(
+                    self.m,
+                    rid,
+                    &self.state,
+                    &self.val_poly_slot,
+                    &self.region_sums,
+                    &mut poly_assign.violations,
+                )?;
+                self.region_sums[rid.index()] = sum;
+            }
+        }
+        self.store_scc_summaries(scc_idx, &comp, poly_assign);
+        Ok(())
+    }
+
+    fn wire_scc_edges(&mut self, scc_idx: usize, comp: &[usize]) {
+        for &cid in comp {
+            let info = self.idx.callables[cid];
+            if let Some(lam_nid) = info.owner_lambda
+                && let Some(&lam_val) = self.m.node_outputs(lam_nid).and_then(|o| o.first())
+                && let Some(ZirType::Function { params, results }) =
+                    self.m.edge_fact(lam_val).map(|f| &f.ty)
+            {
+                let breg = &self.m.regions.as_slice()[info.body.index()];
+                for (&pv, pty) in breg.params.iter().take(info.call_param_count).zip(params) {
+                    self.apply_ty_hint(pv, pty);
+                }
+                for (&rv, rty) in breg.results.iter().take(info.result_count).zip(results) {
+                    self.apply_ty_hint(rv, rty);
+                }
+            }
+            let reg_len = self.idx.callable_regions[cid].len();
+            for ri in 0..reg_len {
+                let rid = self.idx.callable_regions[cid][ri];
+                self.wire_region_nodes(scc_idx, rid);
+            }
+        }
+    }
+
+    fn apply_ty_hint(&mut self, v: ValueId, ty: &ZirType) {
+        if is_state_value_ty(ty) {
+            self.mark_fixed_state(v);
+        } else if is_concrete_non_state(ty) {
+            self.mark_concrete_non_state(v);
+        }
+    }
+
+    fn wire_region_nodes(&mut self, scc_idx: usize, rid: RegionId) {
+        let reg = &self.m.regions.as_slice()[rid.index()];
+        for &nid in &reg.nodes {
+            let ins = self.m.node_inputs(nid).unwrap_or(&[]);
+            let outs = self.m.node_outputs(nid).unwrap_or(&[]);
+            match self.m.nodes.as_slice()[nid.index()].kind {
+                NodeKind::LoadParam { index } => {
+                    if let (Some(&pv), Some(&ov)) = (reg.params.get(index as usize), outs.first()) {
+                        self.union_vals(pv, ov);
+                    }
+                }
+                NodeKind::Gamma { branches } => {
+                    for &br in self.m.gamma_branches(branches).unwrap_or(&[]) {
+                        self.union_child_io(br, &ins[1..], outs, (0, 0, false));
+                    }
+                }
+                NodeKind::Theta { body } => self.union_child_io(body, ins, outs, (0, 1, true)),
+                NodeKind::ElseHandle {
+                    body,
+                    arms,
+                    default_arm,
+                } => {
+                    self.union_child_io(body, ins, outs, (0, 0, false));
+                    let arms = self.m.else_arms(arms).unwrap_or(&[]);
+                    for hr in arms.iter().map(|a| a.handler).chain(default_arm) {
+                        self.union_child_io(hr, ins, outs, (1, 0, false));
+                    }
+                }
+                NodeKind::Lambda {
+                    body, param_count, ..
+                } => {
+                    let breg = &self.m.regions.as_slice()[body.index()];
+                    let off = param_count as usize;
+                    for (i, &cap) in ins.iter().enumerate() {
+                        if let Some(&pv) = breg.params.get(off + i)
+                            && self.state[pv.index()]
+                            && self
+                                .m
+                                .edge_fact(cap)
+                                .is_some_and(|f| f.ty == ZirType::Unknown)
+                        {
+                            self.mark_fixed_state(cap);
+                        }
+                    }
+                }
+                NodeKind::Apply { target } => self.wire_apply(scc_idx, target, ins, outs),
+                _ => {}
+            }
+        }
+    }
+
+    fn union_vals(&mut self, a: ValueId, b: ValueId) {
+        if let (Some(fa), Some(fb)) = (self.m.edge_fact(a), self.m.edge_fact(b))
+            && is_mixed_union_bridge(&fa.ty, &fb.ty)
+        {
+            return;
+        }
+        self.union(a, b);
+    }
+
+    fn union_child_io(
+        &mut self,
+        child: RegionId,
+        fwd: &[ValueId],
+        outs: &[ValueId],
+        cfg: (usize, usize, bool),
+    ) {
+        let (p_off, r_off, back) = cfg;
+        let creg = &self.m.regions.as_slice()[child.index()];
+        for (i, &fv) in fwd.iter().enumerate() {
+            if let Some(&pv) = creg.params.get(p_off + i) {
+                if back
+                    && is_root_unit_const(self.m, fv)
+                    && self
+                        .m
+                        .edge_fact(pv)
+                        .is_some_and(|f| f.ty == ZirType::Unknown)
+                {
+                    continue;
+                }
+                self.union_vals(fv, pv);
+            }
+        }
+        for (j, &rv) in creg.results.get(r_off..).unwrap_or(&[]).iter().enumerate() {
+            if let Some(&ov) = outs.get(j) {
+                self.union_vals(rv, ov);
+            }
+            if back && let Some(&pv) = creg.params.get(j) {
+                self.union_vals(rv, pv);
+            }
+        }
+    }
+
+    fn wire_apply(
+        &mut self,
+        scc_idx: usize,
+        target: ApplyTarget,
+        ins: &[ValueId],
+        outs: &[ValueId],
+    ) {
+        let args = if matches!(target, ApplyTarget::Indirect) {
+            ins.get(1..).unwrap_or(&[])
+        } else {
+            ins
+        };
+        if let Some(callee_cid) = self.idx.resolve_apply_callable(self.m, target, ins) {
+            if self.idx.sccs.component_of[callee_cid] as usize == scc_idx {
+                let cinfo = self.idx.callables[callee_cid];
+                let creg = &self.m.regions.as_slice()[cinfo.body.index()];
+                for (&arg, &pv) in args
+                    .iter()
+                    .zip(creg.params.iter().take(cinfo.call_param_count))
+                {
+                    self.union(arg, pv);
+                }
+                for (&rv, &ov) in creg.results.iter().take(cinfo.result_count).zip(outs) {
+                    self.union(rv, ov);
+                }
+            } else {
+                self.instantiate_summary(callee_cid, args, outs);
+            }
+        }
+        if matches!(target, ApplyTarget::Indirect)
+            && let Some(&callee_val) = ins.first()
+            && let Some(ZirType::Function { params, results }) =
+                self.m.edge_fact(callee_val).map(|f| &f.ty)
+        {
+            for (&arg, pty) in args.iter().zip(params) {
+                self.apply_ty_hint(arg, pty);
+            }
+            for (&out, rty) in outs.iter().zip(results) {
+                self.apply_ty_hint(out, rty);
+            }
+        }
+    }
+
+    fn instantiate_summary(&mut self, callee_cid: usize, args: &[ValueId], outs: &[ValueId]) {
+        let callee_scc = self.idx.sccs.component_of[callee_cid] as usize;
+        let poly_len = self.scc_poly_violations[callee_scc].len();
+        if self.poly_rep.len() < poly_len {
+            self.poly_rep.resize(poly_len, (0, ValueId(0)));
+        }
+        self.stamp += 1;
+        let cur_stamp = self.stamp;
+        let p_len = self.summaries[callee_cid].param_slots.len().min(args.len());
+        for i in 0..p_len {
+            let slot = self.summaries[callee_cid].param_slots[i];
+            self.bind_summary_slot(callee_scc, args[i], slot, cur_stamp);
+        }
+        let r_len = self.summaries[callee_cid]
+            .result_slots
+            .len()
+            .min(outs.len());
+        for j in 0..r_len {
+            let slot = self.summaries[callee_cid].result_slots[j];
+            self.bind_summary_slot(callee_scc, outs[j], slot, cur_stamp);
+        }
+    }
+
+    fn bind_summary_slot(
+        &mut self,
+        callee_scc: usize,
+        v: ValueId,
+        slot: SlotClass,
+        cur_stamp: u64,
+    ) {
+        match slot {
+            SlotClass::FixedState => self.mark_fixed_state(v),
+            SlotClass::ConcreteNonState => self.mark_concrete_non_state(v),
+            SlotClass::Poly(k) => {
+                let ki = k as usize;
+                if self.poly_rep[ki].0 == cur_stamp {
+                    let rep = self.poly_rep[ki].1;
+                    self.union(rep, v);
+                } else {
+                    self.poly_rep[ki] = (cur_stamp, v);
+                }
+                if let Some(viol) = self.scc_poly_violations[callee_scc][ki] {
+                    self.attach_violation(v, viol);
+                }
+            }
+        }
+    }
+
+    fn store_scc_summaries(&mut self, scc_idx: usize, comp: &[usize], assign: PolySlotAssign) {
+        self.scc_poly_violations[scc_idx] = assign.violations;
+        for (&cid, (param_slots, result_slots)) in comp.iter().zip(assign.slots) {
+            self.summaries[cid] = CallableSummary {
+                param_slots,
+                result_slots,
+            };
+        }
+    }
+}

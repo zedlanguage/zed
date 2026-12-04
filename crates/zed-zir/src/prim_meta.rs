@@ -360,8 +360,69 @@ pub(crate) fn box_alloc_zeroed_layout(
     }
 }
 
+/// Strict allowlist of `(op, slot)` pairs whose runtime execution never retains a
+/// heap reference to operand `slot` in its result (`rc(slot)` is unchanged on return).
+///
+/// Includes scalar ops, length/membership/tag predicates, non-retained index/key
+/// lookup slots, and acyclic element projections (`TupleGet`, `ArrayGet`,
+/// `RecordGet`, `MapGet`, `AtomPayload`, which project a strict sub-value without
+/// retaining the parent container or key). Explicitly excludes retaining borrows
+/// (`SeqMake`, `SeqSort`, `SeqConcat`, `SeqSlice*`, `ArraySlice`, `SetUnion`/
+/// `SetInter`/`SetDiff`, `BytesSlice`/`BytesConcat`, `Reindex`, `Group`, `Discard`,
+/// `MapInverse`, `MapImage`, `Classes`, `Join*`, `PrefixScan`).
+#[inline]
+#[must_use]
+pub const fn prim_is_non_retaining_read(op: PrimOp, slot: usize) -> bool {
+    match op {
+        PrimOp::Add
+        | PrimOp::Sub
+        | PrimOp::Mul
+        | PrimOp::Div
+        | PrimOp::Mod
+        | PrimOp::Neg
+        | PrimOp::Abs
+        | PrimOp::Pow
+        | PrimOp::Eq
+        | PrimOp::Ne
+        | PrimOp::Lt
+        | PrimOp::Le
+        | PrimOp::Gt
+        | PrimOp::Ge
+        | PrimOp::And
+        | PrimOp::Or
+        | PrimOp::Not
+        | PrimOp::Xor
+        | PrimOp::BitAnd
+        | PrimOp::BitOr
+        | PrimOp::BitXor
+        | PrimOp::BitNot
+        | PrimOp::Shl
+        | PrimOp::Shr
+        | PrimOp::ArrayLen
+        | PrimOp::MapLen
+        | PrimOp::SetLen
+        | PrimOp::BytesLen
+        | PrimOp::RangeLen
+        | PrimOp::MapContains
+        | PrimOp::SetContains
+        | PrimOp::RangeContains
+        | PrimOp::BytesGet
+        | PrimOp::RangeGet
+        | PrimOp::TupleGet(_)
+        | PrimOp::ArrayGet
+        | PrimOp::RecordGet(_)
+        | PrimOp::MapGet
+        | PrimOp::AtomPayload
+        | PrimOp::AtomTag
+        | PrimOp::AtomIs(_)
+        | PrimOp::IsAnyAtom => true,
+        PrimOp::ArraySet | PrimOp::MapRemove | PrimOp::SetRemove => slot == 1,
+        _ => false,
+    }
+}
+
 /// Returns `true` when `op` produces a freshly allocated value (never aliasing
-/// an existing container element).
+/// an existing container element or returning a retained input collection).
 #[inline]
 #[must_use]
 pub(crate) const fn prim_produces_unique(op: PrimOp) -> bool {
@@ -374,5 +435,6 @@ pub(crate) const fn prim_produces_unique(op: PrimOp) -> bool {
             | PrimOp::MapGet
             | PrimOp::RangeGet
             | PrimOp::BytesGet
+            | PrimOp::SeqSort
     )
 }

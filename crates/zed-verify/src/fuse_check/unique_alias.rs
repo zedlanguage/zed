@@ -3,8 +3,9 @@
 
 use zed_ds::Id;
 use zed_hash::FxHashMap;
+use zed_zir::reuse_loop::prim_is_non_retaining_read;
 use zed_zir::{
-    AliasClass, ApplyTarget, NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId, ValueOrigin,
+    AliasClass, ApplyTarget, NodeId, NodeKind, RegionId, RegionKind, ValueId, ValueOrigin,
     ZirModule,
 };
 
@@ -202,65 +203,6 @@ fn is_borrowed_read_slot(kind: Option<NodeKind>, slot: usize) -> bool {
             target: ApplyTarget::Indirect,
         }) => slot == 0,
         Some(NodeKind::Gamma { .. }) => slot == 0,
-        _ => false,
-    }
-}
-
-/// Strict allowlist of `(op, slot)` pairs whose runtime execution never retains a
-/// heap reference to operand `slot` in its result (`rc(slot)` is unchanged on return).
-///
-/// Includes scalar ops, length/membership/tag predicates, non-retained index/key
-/// lookup slots, and acyclic element projections (`TupleGet`, `ArrayGet`,
-/// `RecordGet`, `MapGet`, `AtomPayload`, which project a strict sub-value without
-/// retaining the parent container or key). Explicitly excludes retaining borrows
-/// (`SeqMake`, `SeqSort`, `SeqConcat`, `SeqSlice*`, `ArraySlice`, `SetUnion`/
-/// `SetInter`/`SetDiff`, `BytesSlice`/`BytesConcat`, `Reindex`, `Group`, `Discard`,
-/// `MapInverse`, `MapImage`, `Classes`, `Join*`, `PrefixScan`).
-const fn prim_is_non_retaining_read(op: PrimOp, slot: usize) -> bool {
-    match op {
-        PrimOp::Add
-        | PrimOp::Sub
-        | PrimOp::Mul
-        | PrimOp::Div
-        | PrimOp::Mod
-        | PrimOp::Neg
-        | PrimOp::Abs
-        | PrimOp::Pow
-        | PrimOp::Eq
-        | PrimOp::Ne
-        | PrimOp::Lt
-        | PrimOp::Le
-        | PrimOp::Gt
-        | PrimOp::Ge
-        | PrimOp::And
-        | PrimOp::Or
-        | PrimOp::Not
-        | PrimOp::Xor
-        | PrimOp::BitAnd
-        | PrimOp::BitOr
-        | PrimOp::BitXor
-        | PrimOp::BitNot
-        | PrimOp::Shl
-        | PrimOp::Shr
-        | PrimOp::ArrayLen
-        | PrimOp::MapLen
-        | PrimOp::SetLen
-        | PrimOp::BytesLen
-        | PrimOp::RangeLen
-        | PrimOp::MapContains
-        | PrimOp::SetContains
-        | PrimOp::RangeContains
-        | PrimOp::BytesGet
-        | PrimOp::RangeGet
-        | PrimOp::TupleGet(_)
-        | PrimOp::ArrayGet
-        | PrimOp::RecordGet(_)
-        | PrimOp::MapGet
-        | PrimOp::AtomPayload
-        | PrimOp::AtomTag
-        | PrimOp::AtomIs(_)
-        | PrimOp::IsAnyAtom => true,
-        PrimOp::ArraySet | PrimOp::MapRemove | PrimOp::SetRemove => slot == 1,
         _ => false,
     }
 }
