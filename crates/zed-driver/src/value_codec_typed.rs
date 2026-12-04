@@ -44,55 +44,116 @@ fn convert_val(
     }
 }
 
-enum SeqKind {
+pub(crate) enum SeqKind {
     Array(Option<TypeId>),
     Tuple(Vec<Option<TypeId>>),
     Ambiguous,
 }
 
-fn classify_seq_type(ty: Option<TypeId>, len: usize, arena: &TypeArena) -> SeqKind {
+/// Classifies a static type for sequence conversion and canonical wire
+/// normalization, optionally filtering tuple union branches to `exact_len`.
+pub(crate) fn classify_seq_type(
+    ty: Option<TypeId>,
+    exact_len: Option<usize>,
+    arena: &TypeArena,
+) -> SeqKind {
     let Some(tid) = ty else {
         return SeqKind::Ambiguous;
     };
-    let mut has_arr = false;
-    let mut arr_elem: Option<TypeId> = None;
-    let mut has_tup = false;
-    let mut tup_elems: Option<Vec<Option<TypeId>>> = None;
+    let (mut has_arr, mut arr_elem) = (false, None);
+    let (mut has_tup, mut slots): (bool, Vec<Option<Option<TypeId>>>) = (false, Vec::new());
     let mut saw_any = false;
-    let mut stack = vec![tid];
-    while let Some(cur) = stack.pop() {
-        match arena.get(cur) {
-            Some(TypeNode::Array { elem, .. }) => {
+    visit_type_nodes(arena, tid, |node| {
+        match node {
+            TypeNode::Array { elem, .. } => {
                 has_arr = true;
-                arr_elem = match arr_elem {
-                    None => Some(*elem),
-                    Some(prev) if prev == *elem => Some(prev),
-                    Some(_) => None,
-                };
+                merge_slot_ty(&mut arr_elem, *elem);
             }
-            Some(TypeNode::Tuple(elems)) if elems.len() == len => {
+            TypeNode::Tuple(elems) if exact_len.is_none_or(|n| elems.len() == n) => {
                 has_tup = true;
-                let mapped: Vec<Option<TypeId>> = elems.iter().copied().map(Some).collect();
-                tup_elems = match tup_elems {
-                    None => Some(mapped),
-                    Some(prev) if prev == mapped => Some(prev),
-                    Some(_) => Some(vec![None; len]),
-                };
+                if slots.len() < elems.len() {
+                    slots.resize(elems.len(), None);
+                }
+                for (idx, &et) in elems.iter().enumerate() {
+                    merge_slot_ty(&mut slots[idx], et);
+                }
             }
-            Some(TypeNode::Union(members)) => stack.extend(members.iter().copied()),
-            Some(TypeNode::Any) => saw_any = true,
+            _ if is_wildcard_or_bool(node) => saw_any = true,
             _ => {}
         }
-    }
+        true
+    });
     if saw_any || (has_arr && has_tup) || (!has_arr && !has_tup) {
         SeqKind::Ambiguous
     } else if has_arr {
-        SeqKind::Array(arr_elem)
-    } else if let Some(elems) = tup_elems {
-        SeqKind::Tuple(elems)
+        SeqKind::Array(arr_elem.flatten())
     } else {
-        SeqKind::Ambiguous
+        SeqKind::Tuple(slots.into_iter().map(Option::flatten).collect())
     }
+}
+
+fn is_wildcard_or_bool(node: &TypeNode) -> bool {
+    matches!(
+        node,
+        TypeNode::Any
+            | TypeNode::Neg(_)
+            | TypeNode::Inter(_)
+            | TypeNode::Diff(_, _)
+            | TypeNode::MuVar(_)
+    )
+}
+
+fn merge_slot_ty(slot: &mut Option<Option<TypeId>>, ty: TypeId) {
+    *slot = match *slot {
+        None => Some(Some(ty)),
+        Some(Some(prev)) if prev == ty => Some(Some(prev)),
+        Some(_) => Some(None),
+    };
+}
+
+fn merge_unique(found: &mut Option<TypeId>, conflict: &mut bool, ty: TypeId) -> bool {
+    match *found {
+        None => *found = Some(ty),
+        Some(prev) if prev == ty => {}
+        Some(_) => {
+            *conflict = true;
+            return false;
+        }
+    }
+    true
+}
+
+fn visit_type_nodes(arena: &TypeArena, root: TypeId, mut visit: impl FnMut(&TypeNode) -> bool) {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        match arena.get(cur) {
+            Some(TypeNode::Union(members)) => stack.extend(members.iter().copied()),
+            Some(TypeNode::Mu { body, .. }) => stack.push(*body),
+            Some(node) => {
+                if !visit(node) {
+                    return;
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+/// Returns `true` when `ty` contains `Any` or an unexpanded boolean connective
+/// (`Neg`/`Inter`/`Diff`) across unions/`Mu`.
+pub(crate) fn type_contains_any(ty: Option<TypeId>, arena: &TypeArena) -> bool {
+    let Some(tid) = ty else {
+        return true;
+    };
+    let mut found = false;
+    visit_type_nodes(arena, tid, |node| {
+        if is_wildcard_or_bool(node) {
+            found = true;
+            return false;
+        }
+        true
+    });
+    found
 }
 
 fn convert_seq(
@@ -102,7 +163,7 @@ fn convert_seq(
     arena: &TypeArena,
     exact: &mut bool,
 ) -> Result<OwnedWord, DriverError> {
-    let kind = classify_seq_type(ty, xs.len(), arena);
+    let kind = classify_seq_type(ty, Some(xs.len()), arena);
     let (is_array, elem_tys) = match kind {
         SeqKind::Array(elem_ty) => (true, vec![elem_ty; xs.len()]),
         SeqKind::Tuple(elems) => (false, elems),
@@ -131,55 +192,43 @@ fn convert_seq(
     out.map_err(rt_err)
 }
 
-enum FamilyKind {
+pub(crate) enum FamilyKind {
     Set(Option<TypeId>),
     Map(Option<TypeId>, Option<TypeId>),
     Ambiguous,
 }
 
-fn classify_family_type(ty: Option<TypeId>, arena: &TypeArena) -> FamilyKind {
+pub(crate) fn classify_family_type(ty: Option<TypeId>, arena: &TypeArena) -> FamilyKind {
     let Some(tid) = ty else {
         return FamilyKind::Ambiguous;
     };
-    let mut has_set = false;
-    let mut set_elem: Option<TypeId> = None;
-    let mut has_map = false;
-    let mut map_kv: Option<(Option<TypeId>, Option<TypeId>)> = None;
+    let (mut has_set, mut set_elem) = (false, None);
+    let (mut has_map, mut map_k, mut map_v) = (false, None, None);
     let mut saw_any = false;
-    let mut stack = vec![tid];
-    while let Some(cur) = stack.pop() {
-        match arena.get(cur) {
-            Some(TypeNode::Set(elem)) => {
+    visit_type_nodes(arena, tid, |node| {
+        match node {
+            TypeNode::Set(elem) => {
                 has_set = true;
-                set_elem = match set_elem {
-                    None => Some(*elem),
-                    Some(prev) if prev == *elem => Some(prev),
-                    Some(_) => None,
-                };
+                merge_slot_ty(&mut set_elem, *elem);
             }
-            Some(TypeNode::Morphism {
+            TypeNode::Morphism {
                 permission, val, ..
-            }) => {
+            } => {
                 has_map = true;
-                let pair = (Some(*permission), Some(*val));
-                map_kv = match map_kv {
-                    None => Some(pair),
-                    Some(prev) if prev == pair => Some(prev),
-                    Some(_) => Some((None, None)),
-                };
+                merge_slot_ty(&mut map_k, *permission);
+                merge_slot_ty(&mut map_v, *val);
             }
-            Some(TypeNode::Union(members)) => stack.extend(members.iter().copied()),
-            Some(TypeNode::Any) => saw_any = true,
+            _ if is_wildcard_or_bool(node) => saw_any = true,
             _ => {}
         }
-    }
+        true
+    });
     if saw_any || (has_set && has_map) || (!has_set && !has_map) {
         FamilyKind::Ambiguous
     } else if has_set {
-        FamilyKind::Set(set_elem)
+        FamilyKind::Set(set_elem.flatten())
     } else {
-        let (k, v) = map_kv.unwrap_or((None, None));
-        FamilyKind::Map(k, v)
+        FamilyKind::Map(map_k.flatten(), map_v.flatten())
     }
 }
 
@@ -251,44 +300,57 @@ fn convert_map_entries(
     out.map_err(rt_err)
 }
 
-fn lookup_record_field_ty(arena: &TypeArena, root: TypeId, field: SymId) -> Option<TypeId> {
-    let mut found: Option<TypeId> = None;
-    let mut stack = vec![root];
-    while let Some(cur) = stack.pop() {
-        match arena.get(cur) {
-            Some(TypeNode::Record(rec)) => {
-                if let Some(f) = rec.fields.iter().find(|f| f.name == field) {
-                    found = match found {
-                        None => Some(f.ty),
-                        Some(prev) if prev == f.ty => Some(prev),
-                        Some(_) => return None,
-                    };
+pub(crate) fn lookup_record_field_ty(
+    arena: &TypeArena,
+    root: TypeId,
+    field: SymId,
+) -> Option<TypeId> {
+    let (mut found, mut conflict) = (None, false);
+    visit_type_nodes(arena, root, |node| {
+        match node {
+            TypeNode::Record(rec) => match rec.field(field) {
+                Some(fty) => return merge_unique(&mut found, &mut conflict, fty),
+                None if rec.open => {
+                    conflict = true;
+                    return false;
                 }
+                None => {}
+            },
+            _ if is_wildcard_or_bool(node) => {
+                conflict = true;
+                return false;
             }
-            Some(TypeNode::Union(members)) => stack.extend(members.iter().copied()),
             _ => {}
         }
-    }
-    found
+        true
+    });
+    (!conflict).then_some(found).flatten()
 }
 
-fn lookup_atom_payload_ty(arena: &TypeArena, root: TypeId, tag: SymId) -> Option<TypeId> {
-    let mut found: Option<TypeId> = None;
-    let mut stack = vec![root];
-    while let Some(cur) = stack.pop() {
-        match arena.get(cur) {
-            Some(TypeNode::AtomPayload { tag: t, payload }) if *t == tag => {
-                found = match found {
-                    None => Some(*payload),
-                    Some(prev) if prev == *payload => Some(prev),
-                    Some(_) => return None,
-                };
+pub(crate) fn lookup_atom_payload_ty(
+    arena: &TypeArena,
+    root: TypeId,
+    tag: SymId,
+) -> Option<TypeId> {
+    let (mut found, mut conflict) = (None, false);
+    visit_type_nodes(arena, root, |node| {
+        match node {
+            TypeNode::AtomPayload { tag: t, payload } if *t == tag => {
+                return merge_unique(&mut found, &mut conflict, *payload);
             }
-            Some(TypeNode::Union(members)) => stack.extend(members.iter().copied()),
+            TypeNode::AnyAtom => {
+                conflict = true;
+                return false;
+            }
+            _ if is_wildcard_or_bool(node) => {
+                conflict = true;
+                return false;
+            }
             _ => {}
         }
-    }
-    found
+        true
+    });
+    (!conflict).then_some(found).flatten()
 }
 
 fn convert_record(
@@ -335,7 +397,7 @@ fn convert_atom(
     let elem_tys: Vec<Option<TypeId>> = if payload.len() == 1 {
         vec![pty]
     } else {
-        match classify_seq_type(pty, payload.len(), arena) {
+        match classify_seq_type(pty, Some(payload.len()), arena) {
             SeqKind::Tuple(elems) => elems,
             _ => vec![None; payload.len()],
         }

@@ -576,28 +576,31 @@ fn unreadable_sibling_file_and_non_searchable_subdir_abort_edit_cleanly()
     symlink(pkg.join("does_not_exist.zed"), pkg.join("dangling.zed"))?;
 
     // 1. `0o000` unreadable sibling `.zed` file must propagate `DriverError::Io` and leave `base.zed` untouched.
+    //    Check OS enforcement BEFORE running `edit_file` so root/`CAP_DAC_OVERRIDE` never mutates `base.zed`.
     fs::set_permissions(&caller_p, fs::Permissions::from_mode(0o000))?;
     let file_enforced = fs::read_to_string(&caller_p).is_err();
-    let res_file = edit_file(
-        &base_p,
-        &EditOptions {
-            expect_hash: hash_source_hex(base_src),
-            op: EditOp::Rename {
-                old: "helper".to_owned(),
-                new: "inc_one".to_owned(),
-            },
-            dry_run: false,
-            force: false,
-        },
-    );
-    fs::set_permissions(&caller_p, fs::Permissions::from_mode(0o644))?;
     if file_enforced {
+        let res_file = edit_file(
+            &base_p,
+            &EditOptions {
+                expect_hash: hash_source_hex(base_src),
+                op: EditOp::Rename {
+                    old: "helper".to_owned(),
+                    new: "inc_one".to_owned(),
+                },
+                dry_run: false,
+                force: false,
+            },
+        );
+        fs::set_permissions(&caller_p, fs::Permissions::from_mode(0o644))?;
         assert!(
             matches!(res_file, Err(DriverError::Io(_))),
             "expected DriverError::Io on 0o000 sibling file, got {res_file:?}"
         );
         assert_eq!(fs::read_to_string(&base_p)?, base_src);
         assert_eq!(fs::read_to_string(&caller_p)?, caller_src);
+    } else {
+        fs::set_permissions(&caller_p, fs::Permissions::from_mode(0o644))?;
     }
 
     // 2. `0o400` (`+r, -x`) readable but non-searchable subdir causes `read_dir` to succeed
@@ -612,7 +615,38 @@ fn unreadable_sibling_file_and_non_searchable_subdir_abort_edit_cleanly()
     let base_before = fs::read_to_string(&base_p)?;
     fs::set_permissions(&noexec, fs::Permissions::from_mode(0o400))?;
     let dir_enforced = fs::canonicalize(&hidden_p).is_err();
-    let res_dir = edit_file(
+    if dir_enforced {
+        let res_dir = edit_file(
+            &base_p,
+            &EditOptions {
+                expect_hash: hash_source_hex(&base_before),
+                op: EditOp::Rename {
+                    old: "helper".to_owned(),
+                    new: "inc_one".to_owned(),
+                },
+                dry_run: false,
+                force: false,
+            },
+        );
+        fs::set_permissions(&noexec, fs::Permissions::from_mode(0o755))?;
+        assert!(
+            matches!(res_dir, Err(DriverError::Io(_))),
+            "expected DriverError::Io on 0o400 non-searchable subdir, got {res_dir:?}"
+        );
+        assert_eq!(fs::read_to_string(&base_p)?, base_before);
+    } else {
+        fs::set_permissions(&noexec, fs::Permissions::from_mode(0o755))?;
+    }
+
+    // 3. Root-independent I/O abort controls (always enforced even under `uid == 0`):
+    //    (a) symlink loop `ELOOP` during package discovery,
+    //    (b) non-UTF-8 sibling file during sibling import scan,
+    //    (c) `ENOTDIR` non-`NotFound` canonicalization error on a sibling import path (`C-NB6`).
+    let loop_a = pkg.join("loop_a.zed");
+    let loop_b = pkg.join("loop_b.zed");
+    symlink(&loop_b, &loop_a)?;
+    symlink(&loop_a, &loop_b)?;
+    let res_loop = edit_file(
         &base_p,
         &EditOptions {
             expect_hash: hash_source_hex(&base_before),
@@ -624,16 +658,61 @@ fn unreadable_sibling_file_and_non_searchable_subdir_abort_edit_cleanly()
             force: false,
         },
     );
-    fs::set_permissions(&noexec, fs::Permissions::from_mode(0o755))?;
-    if dir_enforced {
-        assert!(
-            matches!(res_dir, Err(DriverError::Io(_))),
-            "expected DriverError::Io on 0o400 non-searchable subdir, got {res_dir:?}"
-        );
-        assert_eq!(fs::read_to_string(&base_p)?, base_before);
-    }
+    fs::remove_file(&loop_a)?;
+    fs::remove_file(&loop_b)?;
+    assert!(
+        matches!(res_loop, Err(DriverError::Io(_))),
+        "symlink loop ELOOP must abort edit with DriverError::Io even as root, got {res_loop:?}"
+    );
+    assert_eq!(fs::read_to_string(&base_p)?, base_before);
+    assert_eq!(fs::read_to_string(&caller_p)?, caller_src);
 
-    // 3. After restoring permissions, the dangling symlink still does not block a valid edit.
+    let bad_utf8 = pkg.join("bad_utf8.zed");
+    fs::write(&bad_utf8, [0xFFu8, 0xFEu8])?;
+    let res_utf8 = edit_file(
+        &base_p,
+        &EditOptions {
+            expect_hash: hash_source_hex(&base_before),
+            op: EditOp::Rename {
+                old: "helper".to_owned(),
+                new: "inc_one".to_owned(),
+            },
+            dry_run: false,
+            force: false,
+        },
+    );
+    fs::remove_file(&bad_utf8)?;
+    assert!(
+        matches!(res_utf8, Err(DriverError::Io(_))),
+        "unreadable non-UTF-8 sibling must abort edit with DriverError::Io, got {res_utf8:?}"
+    );
+    assert_eq!(fs::read_to_string(&base_p)?, base_before);
+
+    let not_a_dir = pkg.join("not_a_dir");
+    fs::write(&not_a_dir, "plain file")?;
+    let bad_imp = pkg.join("bad_imp.zed");
+    fs::write(&bad_imp, "import not_a_dir.child.{x};\nf() -> int = 0;\n")?;
+    let res_enotdir = edit_file(
+        &base_p,
+        &EditOptions {
+            expect_hash: hash_source_hex(&base_before),
+            op: EditOp::Rename {
+                old: "helper".to_owned(),
+                new: "inc_one".to_owned(),
+            },
+            dry_run: false,
+            force: false,
+        },
+    );
+    fs::remove_file(&bad_imp)?;
+    fs::remove_file(&not_a_dir)?;
+    assert!(
+        matches!(res_enotdir, Err(DriverError::Io(_))),
+        "non-NotFound import canonicalization ENOTDIR must abort with DriverError::Io, got {res_enotdir:?}"
+    );
+    assert_eq!(fs::read_to_string(&base_p)?, base_before);
+
+    // 4. After restoring permissions and removing faults, the dangling symlink still does not block a valid edit.
     let ok_out = edit_file(
         &base_p,
         &EditOptions {

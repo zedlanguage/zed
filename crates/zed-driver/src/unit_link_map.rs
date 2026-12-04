@@ -2,8 +2,6 @@
 //! synthetic linked offsets back to original unit files for diagnostics,
 //! `--fix-plan`, and DWARF5 line tables.
 
-use std::collections::BTreeSet;
-
 use zed_diag::{DiagBag, DiagDoc, RepairOption};
 use zed_resolve::{Resolution, UnitResolution};
 use zed_span::{BytePos, FileId, SourceMap, Span};
@@ -11,10 +9,10 @@ use zed_syntax::ast::{AstArena, Expr, ExprId, Pat, PatId, Type, TypeId};
 use zed_zir::ZirModule;
 
 use crate::pipeline::CompiledUnit;
-use crate::unit_link_shims::OverloadShimRegistry;
+use crate::unit_link::LinkAccum;
 use crate::unit_link_ufcs::{
     FieldUfcsCandidate, LinkCtx, find_member_ident_span, resolution_has_unary_def,
-    resolve_mangled_or_shim, resolve_mangled_target,
+    resolve_mangled_or_shim_cached, resolve_mangled_target,
 };
 use crate::workspace_fs::push_valid_edit;
 use crate::workspace_loader::LoadedWorkspace;
@@ -343,18 +341,13 @@ pub(crate) fn record_unit_segments(
 
 /// Expands punned record fields (`{ x: }`) and punned call arguments (`f(x:)`)
 /// when the punned variable resolves to a mangled cross-unit target.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "punned field/call expansion shares expression context and overload registry"
-)]
 pub(crate) fn collect_pun_edits(
     eid: ExprId,
     source: &str,
     arena: &AstArena,
     unit_res: &UnitResolution,
     ctx: &LinkCtx<'_>,
-    shims: &mut OverloadShimRegistry,
-    used_names: &mut BTreeSet<String>,
+    accum: &mut LinkAccum,
     edits: &mut Vec<(usize, usize, String)>,
 ) {
     match arena.expr(eid) {
@@ -362,7 +355,13 @@ pub(crate) fn collect_pun_edits(
             for (idx, field) in fields.iter().enumerate() {
                 if field.value.is_none()
                     && let Some(res) = unit_res.record_field_pun_resolution(eid, idx)
-                    && let Some(target) = resolve_mangled_or_shim(res, ctx, shims, used_names)
+                    && let Some(target) = resolve_mangled_or_shim_cached(
+                        res,
+                        ctx,
+                        &mut accum.shims,
+                        &mut accum.used_names,
+                        &mut accum.chain_cache,
+                    )
                 {
                     let name = ctx.interner.resolve_or_empty(field.name);
                     push_valid_edit(
@@ -380,7 +379,13 @@ pub(crate) fn collect_pun_edits(
                 if arg.value.is_none()
                     && let Some(lbl) = arg.label
                     && let Some(res) = unit_res.call_arg_pun_resolution(eid, idx)
-                    && let Some(target) = resolve_mangled_or_shim(res, ctx, shims, used_names)
+                    && let Some(target) = resolve_mangled_or_shim_cached(
+                        res,
+                        ctx,
+                        &mut accum.shims,
+                        &mut accum.used_names,
+                        &mut accum.chain_cache,
+                    )
                 {
                     let name = ctx.interner.resolve_or_empty(lbl);
                     push_valid_edit(

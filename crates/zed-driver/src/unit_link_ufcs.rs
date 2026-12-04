@@ -315,16 +315,6 @@ impl ChainResolveCache {
     }
 }
 
-pub(crate) fn resolve_mangled_or_shim(
-    res: &Resolution,
-    ctx: &LinkCtx<'_>,
-    shims: &mut OverloadShimRegistry,
-    used_names: &mut BTreeSet<String>,
-) -> Option<String> {
-    let mut cache = ChainResolveCache::default();
-    resolve_mangled_or_shim_cached(res, ctx, shims, used_names, &mut cache)
-}
-
 pub(crate) fn resolve_mangled_or_shim_cached(
     res: &Resolution,
     ctx: &LinkCtx<'_>,

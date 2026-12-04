@@ -11,7 +11,8 @@ use zed_resolve::{Resolution, UnitResolution};
 use zed_rt::RtPortHost;
 use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId};
 
-use self::interp::{LinkAccum, collect_import_erasure_edits, collect_unit_string_interp_edits};
+pub(crate) use self::interp::LinkAccum;
+use self::interp::{collect_import_erasure_edits, collect_unit_string_interp_edits};
 
 use crate::diag_bridge::{DiagFormat, render_diagnostics};
 use crate::pipeline::{
@@ -327,48 +328,41 @@ fn collect_expr_edits_cached(
         let Some(span) = arena.expr_span(eid) else {
             continue;
         };
-        let (sh, un) = (&mut accum.shims, &mut accum.used_names);
-        collect_pun_edits(eid, source, arena, unit_res, ctx, sh, un, edits);
+        collect_pun_edits(eid, source, arena, unit_res, ctx, accum, edits);
         let Some(res) = unit_res.expr_resolution(eid) else {
             continue;
         };
         if matches!(arena.expr(eid), Some(Expr::StringInterp { .. })) {
             continue;
         }
-        let cc = &mut accum.chain_cache;
-        let Some(target) = resolve_mangled_or_shim_cached(res, ctx, sh, un, cc) else {
+        let Some(target) = resolve_mangled_or_shim_cached(
+            res,
+            ctx,
+            &mut accum.shims,
+            &mut accum.used_names,
+            &mut accum.chain_cache,
+        ) else {
             continue;
         };
         let (s, e) = (span.start.as_usize(), span.end.as_usize());
         match arena.expr(eid) {
             Some(Expr::Name(_)) => push_valid_edit(source, s, e, target, edits),
-            Some(Expr::Field { receiver, field }) => {
-                let (rc, fc) = (*receiver, &mut accum.field_cands);
-                collect_field_link_edit(
-                    source,
-                    arena,
-                    unit_res,
-                    ctx,
-                    draft_idx,
-                    rc,
-                    *field,
-                    (s, e),
-                    res,
-                    target,
-                    edits,
-                    fc,
-                );
-            }
+            Some(Expr::Field { receiver, field }) => collect_field_link_edit(
+                source,
+                arena,
+                unit_res,
+                ctx,
+                draft_idx,
+                *receiver,
+                *field,
+                (s, e),
+                res,
+                target,
+                edits,
+                &mut accum.field_cands,
+            ),
             Some(Expr::MethodCall { .. } | Expr::InfixCall { .. }) => {
-                collect_call_or_infix_edit(
-                    source,
-                    arena,
-                    unit_res,
-                    ctx,
-                    (eid, s, e),
-                    target,
-                    edits,
-                );
+                collect_call_or_infix_edit(source, arena, unit_res, ctx, (eid, s, e), target, edits)
             }
             _ => {}
         }

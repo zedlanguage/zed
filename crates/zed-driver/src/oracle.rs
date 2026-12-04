@@ -3,6 +3,9 @@
 //! zero duplicated checks, zero RC leaks, and `< 1 MB` standalone AOT binaries.
 
 mod errs_norm;
+mod wire_norm;
+
+pub use self::errs_norm::{normalize_any_canon, normalize_errs_set_canonical};
 
 use std::fs;
 use std::io::ErrorKind;
@@ -201,7 +204,14 @@ fn verify_unit(
                 &unit.staged.typed.arena,
                 config.stack_limit,
             )?;
-            verify_kernel_wire_parity(unit.atoms.errs, &raw_k, &native.post_pe, exact)?
+            verify_kernel_wire_parity_typed(
+                unit.atoms.errs,
+                &raw_k,
+                &native.post_pe,
+                exact,
+                main_ret,
+                &unit.staged.typed.arena,
+            )?
         }
         None => native.post_pe.clone(),
     };
@@ -220,6 +230,28 @@ fn verify_unit(
     })
 }
 
+/// Verifies kernel vs JIT canonical wire parity with per-path type exactness:
+/// only sub-values at ambiguous positions (`Any` or mixed `Array|Tuple`/`Set|Map`)
+/// normalize container tags, while exact sibling subtrees must match verbatim.
+pub fn verify_kernel_wire_parity_typed(
+    errs_id: u32,
+    kernel_canonical: &str,
+    post_pe: &str,
+    exact_wire_tags: bool,
+    ret_ty: Option<TypeId>,
+    arena: &TypeArena,
+) -> Result<String, DriverError> {
+    if exact_wire_tags || kernel_canonical == post_pe {
+        assert_parity("kernel vs JIT canonical", kernel_canonical, post_pe)?;
+        return Ok(kernel_canonical.to_owned());
+    }
+    let norm_k = wire_norm::normalize_canonical_typed(kernel_canonical, ret_ty, arena, errs_id);
+    let norm_p = wire_norm::normalize_canonical_typed(post_pe, ret_ty, arena, errs_id);
+    assert_parity("kernel vs JIT canonical", &norm_k, &norm_p)?;
+    Ok(post_pe.to_owned())
+}
+
+#[cfg(test)]
 pub(crate) fn verify_kernel_wire_parity(
     errs_id: u32,
     kernel_canonical: &str,
@@ -401,65 +433,6 @@ pub(crate) fn assert_parity(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum AnyFrame {
-    Plain,
-    Arr,
-    Set(usize),
-}
-
-fn normalize_any_canon(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let (mut out, mut stack) = (String::with_capacity(s.len() + 16), Vec::new());
-    let (mut i, mut in_str, mut esc) = (0usize, false, false);
-    while i < bytes.len() {
-        let (b, mut step) = (bytes[i], 1usize);
-        if in_str {
-            out.push(b as char);
-            in_str = esc || b != b'"';
-            esc = !esc && b == b'\\';
-        } else if b == b'"' {
-            out.push('"');
-            in_str = true;
-        } else if bytes[i..].starts_with(b"array:[") {
-            out.push_str("tuple:(");
-            stack.push(AnyFrame::Arr);
-            step = 7;
-        } else if bytes[i..].starts_with(b"set:{}") {
-            out.push_str("map:{}");
-            step = 6;
-        } else if bytes[i..].starts_with(b"set:{") {
-            out.push_str("map:{");
-            stack.push(AnyFrame::Set(out.len()));
-            step = 5;
-        } else if matches!(b, b'(' | b'[' | b'{') {
-            out.push(b as char);
-            stack.push(AnyFrame::Plain);
-        } else if let (b',', Some(AnyFrame::Set(st))) = (b, stack.last_mut()) {
-            let item = out[*st..].to_owned();
-            out.push_str("=>");
-            out.push_str(&item);
-            out.push(',');
-            *st = out.len();
-        } else if matches!(b, b')' | b']' | b'}') {
-            match stack.pop() {
-                Some(AnyFrame::Arr) => out.push(')'),
-                Some(AnyFrame::Set(st)) => {
-                    let item = out[st..].to_owned();
-                    out.push_str("=>");
-                    out.push_str(&item);
-                    out.push('}');
-                }
-                _ => out.push(b as char),
-            }
-        } else {
-            out.push(b as char);
-        }
-        i += step;
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -481,6 +454,24 @@ mod tests {
             normalize_any_canon("set:{int:1,int:2}"),
             "map:{int:1=>int:1,int:2=>int:2}"
         );
+        assert_eq!(
+            verify_kernel_wire_parity(
+                9,
+                "atom:9(map:{atom:1=>atom:1})",
+                "atom:9(set:{atom:1})",
+                false
+            )
+            .ok()
+            .as_deref(),
+            Some("atom:9(set:{atom:1})")
+        );
+        assert_eq!(
+            verify_kernel_wire_parity(9, "tuple:(int:1)", "array:[int:1]", false)
+                .ok()
+                .as_deref(),
+            Some("array:[int:1]")
+        );
+        assert!(verify_kernel_wire_parity(9, "tuple:(int:1)", "array:[int:1]", true).is_err());
         assert_eq!(decode_utf8_trimmed(b"ok\n".to_vec()), Ok("ok".to_owned()));
         assert!(decode_utf8_trimmed(vec![0xFF]).is_err());
         assert!(exec_aot_stdout(Path::new("/nonexistent/zed_bin")).is_err());

@@ -57,11 +57,14 @@ pub(crate) fn edit_package_file(
 
     let name = path.display().to_string();
     let (decls, op_tag, edits) = plan_package_local_edits(&canon_path, &name, &source, &opts.op)?;
-    let mut total_edits = edits.len();
-    let formatted = format_source(&name, &apply_non_overlapping_edits(&source, edits))?.formatted;
+    let (mut total_edits, formatted) = (
+        edits.len(),
+        format_source(&name, &apply_non_overlapping_edits(&source, edits))?.formatted,
+    );
     let mut overlays = BTreeMap::from([(canon_path.clone(), formatted.clone())]);
-    let is_zed = path.extension().is_some_and(|e| e == "zed")
-        || canon_path.extension().is_some_and(|e| e == "zed");
+    let is_zed = [path, canon_path.as_path()]
+        .into_iter()
+        .any(|p| p.extension().is_some_and(|e| e == "zed"));
     let importers = if is_zed {
         ensure_valid_unit_path(path, &canon_path, &canon_root)?;
         let by_sib = find_importing_siblings_by_canon(&pkg_files, &canon_root, &canon_path)?;
@@ -184,9 +187,9 @@ fn plan_unit_edits_inner(
         callee_call_spans,
     };
     let (op_tag, edits) = match op {
-        EditOp::ReplaceDecl { name: sel, body } => (
+        EditOp::ReplaceDecl { name, body } => (
             "replace-decl",
-            plan_replace_decl(&decls, sel, body, source.len())?,
+            plan_replace_decl(&decls, name, body, source.len())?,
         ),
         EditOp::Rename { old, new } => ("rename", plan_rename(&ctx, old, new)?),
         EditOp::AddParam {
@@ -314,8 +317,7 @@ fn stage_multi_alias_add_param(
         .then_some((entry.span.start.as_usize(), entry.span.end.as_usize()));
     let mut added = 0usize;
     for (sib, dotteds) in by_sib {
-        let mut all_edits = Vec::new();
-        let mut seen = BTreeSet::new();
+        let (mut all_edits, mut seen) = (Vec::new(), BTreeSet::new());
         for td in dotteds {
             let eds = plan_sibling_add_param(sib, td, &entry.name, decl_span, default_expr)?;
             all_edits.extend(eds.into_iter().filter(|e| seen.insert((e.0, e.1))));
@@ -344,45 +346,36 @@ pub(crate) fn format_and_stage_sibling(
     Ok(())
 }
 
+fn discover_is_dangling(p: &Path, e: &std::io::Error) -> bool {
+    e.kind() == ErrorKind::NotFound
+        && p.symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+}
+
 pub(crate) fn discover_own_package_zed_files_checked(
     pkg_root: &Path,
 ) -> Result<Vec<PathBuf>, DriverError> {
     let canon_root = fs::canonicalize(pkg_root).map_err(io_err)?;
-    let mut visited_dirs = BTreeSet::from([canon_root.clone()]);
-    let mut stack = vec![canon_root.clone()];
-    let mut files = Vec::new();
+    let (mut visited_dirs, mut stack, mut files) = (
+        BTreeSet::from([canon_root.clone()]),
+        vec![canon_root.clone()],
+        Vec::new(),
+    );
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(&dir).map_err(io_err)? {
             let p = entry.map_err(io_err)?.path();
             let canon_p = match fs::canonicalize(&p) {
                 Ok(c) => c,
-                Err(e)
-                    if e.kind() == ErrorKind::NotFound
-                        && p.symlink_metadata()
-                            .is_ok_and(|m| m.file_type().is_symlink()) =>
-                {
-                    continue;
-                }
+                Err(e) if discover_is_dangling(&p, &e) => continue,
                 Err(e) => return Err(io_err(e)),
             };
-            if !canon_p.starts_with(&canon_root) {
-                continue;
-            }
             let is_dir = canon_p.is_dir();
-            let mut cur = if is_dir {
+            let dir_check = if is_dir {
                 Some(canon_p.as_path())
             } else {
                 canon_p.parent()
             };
-            let mut nested = false;
-            while let Some(d) = cur.filter(|&d| d != canon_root) {
-                if d.join("zed.manifest").is_file() {
-                    nested = true;
-                    break;
-                }
-                cur = d.parent();
-            }
-            if nested {
+            if !canon_p.starts_with(&canon_root) || is_nested_package_path(dir_check, &canon_root) {
                 continue;
             }
             if is_dir {
@@ -409,7 +402,7 @@ fn ensure_valid_unit_path(
     canon_path: &Path,
     canon_root: &Path,
 ) -> Result<(), DriverError> {
-    if let (Some(p), Some(n)) = (path.parent(), path.file_name())
+    if let Some((p, n)) = path.parent().zip(path.file_name())
         && let Ok(cp) = fs::canonicalize(p)
         && unit_path_from_file(canon_root, &cp.join(n)).is_ok()
     {
@@ -423,21 +416,29 @@ fn ensure_valid_unit_path(
 fn sibling_import_paths(sib: &Path) -> Result<Vec<Vec<String>>, DriverError> {
     let src = fs::read_to_string(sib).map_err(io_err)?;
     let mut interner = Interner::new();
-    let parsed = zed_syntax::parse_module(FileId(0), &src, &mut interner);
-    Ok(
-        extract_all_imports_from_ast(&parsed.arena, &parsed.top_decls)
-            .into_iter()
-            .map(|s| {
-                s.path
-                    .iter()
-                    .map(|&p| interner.resolve_or_empty(p).to_owned())
-                    .collect()
-            })
-            .collect(),
-    )
+    let p = zed_syntax::parse_module(FileId(0), &src, &mut interner);
+    let specs = extract_all_imports_from_ast(&p.arena, &p.top_decls);
+    let resolve = |s: &zed_resolve::ImportSpec| -> Vec<String> {
+        s.path
+            .iter()
+            .map(|&id| interner.resolve_or_empty(id).to_owned())
+            .collect()
+    };
+    Ok(specs.iter().map(resolve).collect())
 }
 
-/// Matches siblings' dotted imports to `canon_target` by canonical path.
+fn is_nested_package_path(mut cur: Option<&Path>, canon_root: &Path) -> bool {
+    while let Some(d) = cur.filter(|&d| d != canon_root) {
+        if d.join("zed.manifest").is_file() {
+            return true;
+        }
+        cur = d.parent();
+    }
+    false
+}
+
+/// Matches siblings' dotted imports to `canon_target` by canonical path,
+/// skipping only `NotFound` targets and propagating other I/O errors.
 fn find_importing_siblings_by_canon(
     pkg_files: &[PathBuf],
     canon_root: &Path,
@@ -447,12 +448,11 @@ fn find_importing_siblings_by_canon(
     for sib in pkg_files.iter().filter(|s| s.as_path() != canon_target) {
         let mut matched = BTreeSet::new();
         for segs in sibling_import_paths(sib)? {
-            if fs::canonicalize(resolve_unit_file(canon_root, &segs))
-                .ok()
-                .as_deref()
-                == Some(canon_target)
-            {
-                matched.insert(segs.join("."));
+            match fs::canonicalize(resolve_unit_file(canon_root, &segs)) {
+                Ok(c) if c == canon_target => _ = matched.insert(segs.join(".")),
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err(e)),
             }
         }
         if !matched.is_empty() {
@@ -468,15 +468,12 @@ pub(crate) fn find_importing_siblings(
     canon_target: &Path,
     target_dotted: &str,
 ) -> Vec<PathBuf> {
-    pkg_files
-        .iter()
-        .filter(|s| {
-            s.as_path() != canon_target
-                && sibling_import_paths(s)
-                    .is_ok_and(|ps| ps.iter().any(|p| p.join(".") == target_dotted))
-        })
-        .cloned()
-        .collect()
+    let matches = |s: &PathBuf| {
+        s.as_path() != canon_target
+            && sibling_import_paths(s)
+                .is_ok_and(|ps| ps.iter().any(|p| p.join(".") == target_dotted))
+    };
+    pkg_files.iter().filter(|s| matches(s)).cloned().collect()
 }
 
 #[cfg(test)]
