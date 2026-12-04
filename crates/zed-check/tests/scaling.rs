@@ -3,10 +3,15 @@
 //! `RetiredInstructions` and `CountingAllocator` heap bytes across all 4 core
 //! type-checker workloads).
 
+#![forbid(unsafe_code)]
+
 use std::fmt::Write as _;
 use std::hint::black_box;
 
-use zed_benchkit::{CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling};
+use zed_benchkit::{
+    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, WorkExpectation,
+    check_scaling, check_scaling_fresh,
+};
 use zed_check::check_unit;
 use zed_intern::Interner;
 use zed_resolve::{PreludeConfig, ResolvedUnit, resolve_unit};
@@ -74,16 +79,24 @@ fn assert_scaling(report: &ScalingReport) {
         report.metric,
     );
     assert!(
+        report
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_ok(),
+        "{} work ratio {:.2}x failed Linear(min=4.0)",
+        report.name,
+        report.work_ratio
+    );
+    assert!(
+        report.assert_bytes(BytesExpectation::MustAllocate).is_ok(),
+        "{} CountingAllocator must observe heap allocations",
+        report.name
+    );
+    assert!(
         report.work_ratio <= PREFERRED_RATIO,
         "{} work ratio {:.2}x exceeded preferred {:.1}x",
         report.name,
         report.work_ratio,
         PREFERRED_RATIO
-    );
-    assert!(
-        report.bytes_ratio.is_some(),
-        "{} CountingAllocator must observe heap allocations",
-        report.name
     );
     if let Some(br) = report.bytes_ratio {
         assert!(
@@ -361,4 +374,68 @@ fn zed_check_o_n_log_n_scaling_suite() {
         Ok(rep) => assert_scaling(&rep),
         Err(err) => assert!(err.to_string().is_empty(), "scaling failed: {err}"),
     }
+
+    // 10. `S4-20` + `S4-18`: `n` overloads sharing parameter 0 (`x: int`) and diverging on param 1
+    //     plus overlapping param-0 intervals (`int[0..=10]` vs `int`) diverging on param 1.
+    let run_fresh = |mut prep: PreparedUnit| {
+        let typed = check_unit(
+            &prep.parsed.arena,
+            &prep.parsed.top_decls,
+            &prep.resolved,
+            &mut prep.interner,
+            Some(&prep.source),
+        );
+        assert!(
+            !typed.has_errors(),
+            "fresh scaling workload produced unexpected errors: {:?}",
+            typed
+                .diags
+                .as_slice()
+                .iter()
+                .map(|d| &d.headline)
+                .collect::<Vec<_>>()
+        );
+        black_box((prep, typed))
+    };
+
+    let shared_p0_rep = check_scaling_fresh(
+        "s4_20_shared_first_param_overloads_64_to_512",
+        64,
+        3,
+        |n| {
+            let mut src = String::with_capacity(n * 120);
+            for i in 0..n {
+                let _ = writeln!(src, "ov_sh(x: int, t: #t{i}) -> int = x + {i};");
+                let _ = writeln!(src, "ov_iv(x: int[0..=10], t: #a{i}) -> int = x + {i};");
+                let _ = writeln!(src, "ov_iv(x: int, t: #b{i}) -> int = x + {i};");
+            }
+            prepare(src)
+        },
+        run_fresh,
+    )
+    .unwrap();
+    assert_scaling(&shared_p0_rep);
+
+    // 11. `S4-18`: Nested depth-`n` `if` narrowing chain (`32 -> 256` nested scopes).
+    let nested_if_rep = check_scaling_fresh(
+        "s4_18_nested_depth_if_narrowing_32_to_256",
+        32,
+        3,
+        |depth| {
+            let mut src = String::with_capacity(depth * 36 + 64);
+            src.push_str("nested_narrow(x: int) -> int = ");
+            for i in 0..depth {
+                let _ = write!(src, "if x > {i} {{ ");
+            }
+            src.push('x');
+            for _ in 0..depth {
+                src.push_str(" } else { 0 }");
+            }
+            src.push_str(";\n");
+            prepare(src)
+        },
+        run_fresh,
+    )
+    .unwrap();
+    assert_scaling(&nested_if_rep);
 }

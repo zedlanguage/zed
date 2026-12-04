@@ -3,6 +3,7 @@
 //! surface repairs.
 
 use zed_diag::{DiagDoc, RepairSafety};
+use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
 use zed_resolve::{Resolution, ResolvedUnit};
 use zed_span::Span;
@@ -57,6 +58,7 @@ pub fn classify_else_pat(ast: &AstArena, pat: Option<PatId>) -> ElsePatKind {
         return ElsePatKind::CatchAll { binder: None };
     };
     let mut tags = Vec::new();
+    let mut seen_tags: FastHashSet<SymId> = FastHashSet::default();
     let mut payload_binders = Vec::new();
     let mut saw_or = false;
     let mut stack = vec![root];
@@ -77,7 +79,7 @@ pub fn classify_else_pat(ast: &AstArena, pat: Option<PatId>) -> ElsePatKind {
                 positional,
                 fields,
             } => {
-                if !fields.is_empty() || tags.contains(name) {
+                if !fields.is_empty() || !seen_tags.insert(*name) {
                     return ElsePatKind::Invalid { span };
                 }
                 tags.push(*name);

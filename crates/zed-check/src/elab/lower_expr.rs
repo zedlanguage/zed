@@ -194,7 +194,8 @@ fn finish_binary(
 ) -> Result<(), ElabError> {
     let rhs = pop_val(vals);
     let lhs = pop_val(vals);
-    let v = ctx.emit_prim(ctx.cur_region, binop_to_prim(op), &[lhs, rhs], fact, span);
+    let prim = binop_to_prim(op, span)?;
+    let v = ctx.emit_prim(ctx.cur_region, prim, &[lhs, rhs], fact, span);
     vals.push(v);
     Ok(())
 }
@@ -266,21 +267,26 @@ fn finish_block(
     vals.push(res);
 }
 
-const fn binop_to_prim(op: BinOp) -> PrimOp {
+pub(crate) fn binop_to_prim(op: BinOp, span: Span) -> Result<PrimOp, ElabError> {
     match op {
-        BinOp::Add | BinOp::Concat => PrimOp::Add,
-        BinOp::Sub => PrimOp::Sub,
-        BinOp::Mul => PrimOp::Mul,
-        BinOp::Div | BinOp::IntDiv => PrimOp::Div,
-        BinOp::Mod => PrimOp::Mod,
-        BinOp::Pow => PrimOp::Pow,
-        BinOp::Eq => PrimOp::Eq,
-        BinOp::Ne => PrimOp::Ne,
-        BinOp::Lt => PrimOp::Lt,
-        BinOp::Le => PrimOp::Le,
-        BinOp::Gt => PrimOp::Gt,
-        BinOp::Ge => PrimOp::Ge,
-        _ => PrimOp::Eq,
+        BinOp::Add | BinOp::Concat => Ok(PrimOp::Add),
+        BinOp::Sub => Ok(PrimOp::Sub),
+        BinOp::Mul => Ok(PrimOp::Mul),
+        BinOp::Div | BinOp::IntDiv => Ok(PrimOp::Div),
+        BinOp::Mod => Ok(PrimOp::Mod),
+        BinOp::Pow => Ok(PrimOp::Pow),
+        BinOp::Eq => Ok(PrimOp::Eq),
+        BinOp::Ne => Ok(PrimOp::Ne),
+        BinOp::Lt => Ok(PrimOp::Lt),
+        BinOp::Le => Ok(PrimOp::Le),
+        BinOp::Gt => Ok(PrimOp::Gt),
+        BinOp::Ge => Ok(PrimOp::Ge),
+        BinOp::Or | BinOp::And | BinOp::In | BinOp::NotIn | BinOp::Reduce => {
+            Err(ElabError::UnsupportedExpr {
+                kind: op.as_str(),
+                span,
+            })
+        }
     }
 }
 
@@ -453,5 +459,38 @@ impl ZirLowerer<'_> {
             .first()
             .copied()
             .unwrap_or(ValueId(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elab::kernel_bridge_step::binop_to_kprim;
+    use zed_kernel::Prim;
+
+    #[test]
+    fn binop_prim_helpers_reject_non_primitive_ops_exhaustively() {
+        let sp = Span::synthetic();
+        for op in [
+            BinOp::Or,
+            BinOp::And,
+            BinOp::In,
+            BinOp::NotIn,
+            BinOp::Reduce,
+        ] {
+            assert!(matches!(
+                binop_to_prim(op, sp),
+                Err(ElabError::UnsupportedExpr { kind, .. }) if kind == op.as_str()
+            ));
+            assert!(matches!(
+                binop_to_kprim(op, false, sp),
+                Err(ElabError::UnsupportedExpr { kind, .. }) if kind == op.as_str()
+            ));
+        }
+        assert_eq!(binop_to_prim(BinOp::Concat, sp), Ok(PrimOp::Add));
+        assert_eq!(binop_to_kprim(BinOp::Div, true, sp), Ok(Prim::FDiv));
+        assert_eq!(binop_to_kprim(BinOp::Div, false, sp), Ok(Prim::Div));
+        assert_eq!(binop_to_kprim(BinOp::IntDiv, true, sp), Ok(Prim::Div));
+        assert_eq!(binop_to_kprim(BinOp::Concat, false, sp), Ok(Prim::Concat));
     }
 }

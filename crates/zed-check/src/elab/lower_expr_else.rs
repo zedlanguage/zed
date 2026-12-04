@@ -6,12 +6,17 @@ use zed_intern::SymId;
 use zed_resolve::Resolution;
 use zed_span::Span;
 use zed_syntax::ast::{ElseArm as AstElseArm, ExprId, MatchArm as AstMatchArm, PatId};
-use zed_types::{TypeArena, TypeId, TypeNode};
 use zed_zir::{
     ConstVal, EdgeFact, ElseArm as ZirElseArm, ParamSpec, PrimOp, RegionId, RegionKind, ValueId,
     ZirType,
 };
 
+mod shared;
+
+use self::shared::{
+    expr_contains_return, extract_shared_payload_params, finish_shared_tag_thunk,
+    launch_shared_tag_thunk, tag_is_statically_payloadless,
+};
 use crate::elab::ElabError;
 use crate::elab::lower_expr_call::collect_pat_atoms;
 use crate::elab::lower_expr_pat::emit_pat_predicate;
@@ -111,6 +116,14 @@ fn step_else(
                 payload_binders,
             } => {
                 let fresh = collect_pat_atoms(&mut st.seen_atoms, &tags);
+                if fresh.len() >= 2
+                    && !expr_contains_return(ctx.ast, arm.body)
+                    && let Some(shared_params) =
+                        extract_shared_payload_params(ctx, &fresh, &payload_binders)
+                {
+                    launch_shared_tag_thunk(ctx, st, fresh, &shared_params, arm.body, work);
+                    return Ok(());
+                }
                 for tag in fresh.into_iter().rev() {
                     st.pending_tags.push(PendingElseTag {
                         tag,
@@ -158,6 +171,10 @@ fn finish_active_else_part(
 ) {
     if let Some((h_rid, tag_opt, mark)) = st.active_handler.take() {
         let h_val = pop_val(vals);
+        if h_rid == st.parent {
+            finish_shared_tag_thunk(ctx, st, mark.def_undo_len, h_val);
+            return;
+        }
         ctx.set_region_results(h_rid, &[h_val]);
         ctx.rollback_scope(mark);
         match tag_opt {
@@ -203,24 +220,6 @@ fn launch_tag_handler(
     st.active_handler = Some((h_rid, Some(tag), mark));
     work.push(LowerStep::StepElse(st));
     work.push(LowerStep::EnterExpr(body_expr));
-}
-
-fn tag_is_statically_payloadless(arena: &TypeArena, root: TypeId, target: SymId) -> bool {
-    let mut stack = vec![root];
-    let mut seen_bare = false;
-    while let Some(id) = stack.pop() {
-        match arena.get(id) {
-            Some(TypeNode::Atom(tag)) if *tag == target => seen_bare = true,
-            Some(TypeNode::AtomPayload { tag, .. }) if *tag == target => return false,
-            Some(TypeNode::AnyAtom | TypeNode::Any | TypeNode::Neg(_)) => return false,
-            Some(TypeNode::Union(items) | TypeNode::Inter(items)) => {
-                stack.extend(items.iter().copied());
-            }
-            Some(TypeNode::Diff(lhs, _)) => stack.push(*lhs),
-            _ => {}
-        }
-    }
-    seen_bare
 }
 
 fn launch_default_handler(
@@ -455,28 +454,4 @@ fn launch_match_arm_branch(
     work.push(LowerStep::StepMatch(st));
     work.push(LowerStep::EnterExpr(arm.body));
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zed_intern::Interner;
-
-    #[test]
-    fn tag_is_statically_payloadless_handles_neg_and_inter_conservatively() {
-        let mut interner = Interner::new();
-        let mut arena = TypeArena::new();
-        let err = interner.intern("err");
-        let bare = arena.atom(err);
-        let pay = arena.atom_payload(err, arena.str_ty);
-        let int_ty = arena.int_ty;
-        let pure_u = arena.union([int_ty, bare]);
-        assert!(tag_is_statically_payloadless(&arena, pure_u, err));
-        let neg_int = arena.neg(int_ty);
-        let neg_u = arena.union([bare, neg_int]);
-        assert!(!tag_is_statically_payloadless(&arena, neg_u, err));
-        let inter_p = arena.inter([pay, arena.any_atom]);
-        let inter_u = arena.union([bare, inter_p]);
-        assert!(!tag_is_statically_payloadless(&arena, inter_u, err));
-    }
 }

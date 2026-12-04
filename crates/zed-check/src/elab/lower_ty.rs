@@ -3,6 +3,7 @@
 //! decoders shared across ZIR and kernel lowering.
 
 use zed_domains::{Bound, IntDomain, Interval};
+use zed_hash::FastHashSet;
 use zed_intern::SymId;
 use zed_num::Int;
 use zed_types::{FloatDomain, TypeArena, TypeId, TypeNode};
@@ -165,12 +166,7 @@ fn finish_type_frame(frame: TyFrame, vals: &mut Vec<ZirType>) {
         TyFrame::Union(n) => {
             let start = vals.len().saturating_sub(n);
             let raw: Vec<ZirType> = vals.drain(start..).collect();
-            let mut dedup: Vec<ZirType> = Vec::with_capacity(raw.len());
-            for item in raw {
-                if !dedup.contains(&item) {
-                    dedup.push(item);
-                }
-            }
+            let mut dedup = dedup_zir_union(raw);
             match dedup.len() {
                 0 => vals.push(ZirType::Unit),
                 1 => {
@@ -191,6 +187,38 @@ fn finish_type_frame(frame: TyFrame, vals: &mut Vec<ZirType>) {
             });
         }
     }
+}
+
+fn dedup_zir_union(raw: Vec<ZirType>) -> Vec<ZirType> {
+    let mut dedup = Vec::with_capacity(raw.len());
+    let mut seen_unit = FastHashSet::default();
+    let mut seen_atoms: FastHashSet<Option<SymId>> = FastHashSet::default();
+    let mut compound_idxs: Vec<usize> = Vec::new();
+    for item in raw {
+        let is_new = match item {
+            ZirType::Unit
+            | ZirType::Bool
+            | ZirType::Int
+            | ZirType::Rat
+            | ZirType::F32
+            | ZirType::F64
+            | ZirType::Str
+            | ZirType::Bytes
+            | ZirType::Unknown => seen_unit.insert(std::mem::discriminant(&item)),
+            ZirType::Atom(sym) => seen_atoms.insert(sym),
+            _ => {
+                let dup = compound_idxs.iter().any(|&idx| dedup[idx] == item);
+                if !dup {
+                    compound_idxs.push(dedup.len());
+                }
+                !dup
+            }
+        };
+        if is_new {
+            dedup.push(item);
+        }
+    }
+    dedup
 }
 
 fn pick_inter_representative(arena: &TypeArena, arms: &[TypeId]) -> TypeId {

@@ -12,8 +12,7 @@ use zed_intern::{Interner, SymId};
 use crate::error::{BuiltinAtoms, KernelError};
 pub(crate) use crate::eval_frames::{EvalBreak, break_to_frame_result, break_to_outcome};
 use crate::eval_frames::{
-    Frame, apply_match_arms, apply_range_end, apply_range_start, seq_term_len_and_item,
-    start_seq_term,
+    Frame, apply_match_arms, apply_range_start, range_end, seq_term_len_and_item, start_seq_term,
 };
 use crate::family::FamilyArena;
 use crate::fix::FixSchedule;
@@ -392,7 +391,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             },
             Frame::VarIndex { prim, var } => self.apply_var_index_fast(prim, var, val),
             Frame::RangeStart { end, inclusive } => apply_range_start(val, end, inclusive, frames),
-            Frame::RangeEnd { start, inclusive } => apply_range_end(start, val, inclusive),
+            Frame::RangeEnd { start, inclusive } => range_end(start, val, inclusive, self.atoms),
             Frame::SeqEval {
                 tid,
                 callee,

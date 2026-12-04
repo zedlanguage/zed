@@ -5,18 +5,22 @@
 //! cross-arity default-parameter overlap detection, reordered named-parameter
 //! overlap detection, and strict-subtype codomain coherence (`ret(sub) <: ret(sup)`).
 
+mod multi_bucket;
+
 use zed_diag::{DiagDoc, Label};
-use zed_domains::Bound;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
-use zed_types::{Carrier, SubtypeChecker, TypeArena, TypeId, TypeNode, format_type};
+use zed_types::{SubtypeChecker, TypeArena, TypeId, format_type};
 
+use self::multi_bucket::{
+    collect_aligned_candidate_pairs, collect_positional_candidate_pairs,
+    collect_same_arity_candidate_pairs, ordered_pair,
+};
 use crate::calls_match::format_sig;
 use crate::diag::E_OVERLOAD_OVERLAP;
 use crate::env::{FnSig, TypeEnv};
 use crate::infer::CheckInputs;
 use crate::ufcs::{MatchedCandidate, build_disambiguation_repairs};
-use crate::ufcs_buckets::{ParamBucket, classify_param_bucket};
 
 /// Checks declaration-site overload coherence per lexical scope using
 /// `O(N log N)` singleton/carrier bucketing and `Int` interval sweep-lines.
@@ -48,101 +52,11 @@ pub fn check_unit_overload_coherence(env: &mut TypeEnv, inputs: &CheckInputs<'_>
 
 fn check_overload_group(env: &mut TypeEnv, inputs: &CheckInputs<'_>, sigs: &[FnSig]) {
     let mut reported: FastHashSet<(usize, usize)> = FastHashSet::default();
-    let first_tys: Vec<Option<TypeId>> = sigs
-        .iter()
-        .map(|s| s.params.first().filter(|p| !p.has_default).map(|p| p.ty))
-        .collect();
-    let pos_pairs = collect_candidate_pairs(&env.arena, &first_tys);
+    let pos_pairs = collect_positional_candidate_pairs(&env.arena, sigs);
     for (i, j) in pos_pairs {
         check_positional_pair(env, inputs, sigs, i, j, &mut reported);
     }
     check_reordered_named_overloads(env, inputs, sigs, &mut reported);
-}
-
-fn collect_candidate_pairs(arena: &TypeArena, key_tys: &[Option<TypeId>]) -> Vec<(usize, usize)> {
-    let mut buckets: FastHashMap<ParamBucket, Vec<usize>> = FastHashMap::default();
-    let mut int_entries: Vec<(usize, Bound, Bound)> = Vec::new();
-    let mut wide_indices: Vec<usize> = Vec::new();
-
-    for (idx, &opt_ty) in key_tys.iter().enumerate() {
-        let Some(ty) = opt_ty else {
-            wide_indices.push(idx);
-            continue;
-        };
-        let key = classify_param_bucket(arena, ty);
-        match key {
-            ParamBucket::Wide => wide_indices.push(idx),
-            ParamBucket::IntLit(_) | ParamBucket::SingleCarrier(Carrier::Int) => {
-                let (lo, hi) = int_interval_bounds(arena, ty);
-                int_entries.push((idx, lo, hi));
-            }
-            other => buckets.entry(other).or_default().push(idx),
-        }
-    }
-
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
-    sweep_int_pairs(&mut int_entries, &wide_indices, &mut pairs);
-    for (key, idxs) in &buckets {
-        for a in 0..idxs.len() {
-            for b in (a + 1)..idxs.len() {
-                pairs.push(ordered_pair(idxs[a], idxs[b]));
-            }
-        }
-        if let Some(carrier) = key.parent_carrier()
-            && let Some(carrier_idxs) = buckets.get(&ParamBucket::SingleCarrier(carrier))
-        {
-            for &i in idxs {
-                for &c in carrier_idxs {
-                    pairs.push(ordered_pair(i, c));
-                }
-            }
-        }
-        for &i in idxs {
-            for &w in &wide_indices {
-                pairs.push(ordered_pair(i, w));
-            }
-        }
-    }
-    for a in 0..wide_indices.len() {
-        for b in (a + 1)..wide_indices.len() {
-            pairs.push(ordered_pair(wide_indices[a], wide_indices[b]));
-        }
-    }
-    pairs.sort_unstable();
-    pairs.dedup();
-    pairs
-}
-
-fn int_interval_bounds(arena: &TypeArena, ty: TypeId) -> (Bound, Bound) {
-    if let Some(TypeNode::Int(dom)) = arena.get(ty)
-        && let zed_domains::Interval::Range { lo, hi } = dom.interval()
-    {
-        return (lo.clone(), hi.clone());
-    }
-    (Bound::NegInf, Bound::PosInf)
-}
-
-fn sweep_int_pairs(
-    entries: &mut [(usize, Bound, Bound)],
-    wide_indices: &[usize],
-    pairs: &mut Vec<(usize, usize)>,
-) {
-    entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
-    let mut active: Vec<(usize, Bound)> = Vec::new();
-    for (idx, lo, hi) in entries.iter() {
-        active.retain(|(_, prev_hi)| *prev_hi >= *lo);
-        for &(prev_idx, _) in &active {
-            pairs.push(ordered_pair(prev_idx, *idx));
-        }
-        for &w in wide_indices {
-            pairs.push(ordered_pair(*idx, w));
-        }
-        active.push((*idx, hi.clone()));
-    }
-}
-
-const fn ordered_pair(a: usize, b: usize) -> (usize, usize) {
-    if a < b { (a, b) } else { (b, a) }
 }
 
 fn min_arity(sig: &FnSig) -> usize {
@@ -288,8 +202,7 @@ fn check_named_set_group(
                 .collect()
         })
         .collect();
-    let first_tys: Vec<Option<TypeId>> = aligned.iter().map(|v| v.first().copied()).collect();
-    for (a, b) in collect_candidate_pairs(&env.arena, &first_tys) {
+    for (a, b) in collect_aligned_candidate_pairs(&env.arena, &aligned, sorted_names.len()) {
         let (i, j) = (entries[a].0, entries[b].0);
         if i == j || entries[a].1 == entries[b].1 || reported.contains(&ordered_pair(i, j)) {
             continue;
@@ -378,10 +291,6 @@ fn collect_overload_narrowings(
     arena: &mut TypeArena,
     sigs: &[FnSig],
 ) -> (Vec<Vec<TypeId>>, Vec<Vec<TypeId>>) {
-    let first_tys: Vec<Option<TypeId>> = sigs
-        .iter()
-        .map(|s| s.params.first().filter(|p| !p.has_default).map(|p| p.ty))
-        .collect();
     let dom_tys: Vec<TypeId> = sigs
         .iter()
         .map(|s| {
@@ -391,7 +300,7 @@ fn collect_overload_narrowings(
         .collect();
     let mut sub_param0: Vec<Vec<TypeId>> = vec![Vec::new(); sigs.len()];
     let mut extra_rets: Vec<Vec<TypeId>> = vec![Vec::new(); sigs.len()];
-    let pairs = collect_candidate_pairs(arena, &first_tys);
+    let pairs = collect_same_arity_candidate_pairs(arena, sigs);
     let mut checker = SubtypeChecker::new(arena);
     for (i, j) in pairs {
         if sigs[i].params.len() != sigs[j].params.len() {

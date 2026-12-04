@@ -244,7 +244,7 @@ pub(crate) fn finish_kbinary(
 ) -> Result<(), ElabError> {
     let rhs = pop_term(vals);
     let lhs = pop_term(vals);
-    let prim = binop_to_kprim(op, use_fdiv);
+    let prim = binop_to_kprim(op, use_fdiv, span)?;
     vals.push(ctx.arena.alloc_spanned(
         Term::Prim {
             prim,
@@ -314,29 +314,28 @@ pub(crate) fn finish_kis(
     Ok(())
 }
 
-const fn binop_to_kprim(op: BinOp, use_fdiv: bool) -> Prim {
+pub(crate) fn binop_to_kprim(op: BinOp, use_fdiv: bool, span: Span) -> Result<Prim, ElabError> {
     match op {
-        BinOp::Add => Prim::Add,
-        BinOp::Sub => Prim::Sub,
-        BinOp::Mul => Prim::Mul,
-        BinOp::Div => {
-            if use_fdiv {
-                Prim::FDiv
-            } else {
-                Prim::Div
-            }
+        BinOp::Add => Ok(Prim::Add),
+        BinOp::Sub => Ok(Prim::Sub),
+        BinOp::Mul => Ok(Prim::Mul),
+        BinOp::Div => Ok(if use_fdiv { Prim::FDiv } else { Prim::Div }),
+        BinOp::IntDiv => Ok(Prim::Div),
+        BinOp::Mod => Ok(Prim::Mod),
+        BinOp::Pow => Ok(Prim::Pow),
+        BinOp::Eq => Ok(Prim::Eq),
+        BinOp::Ne => Ok(Prim::Ne),
+        BinOp::Lt => Ok(Prim::Lt),
+        BinOp::Le => Ok(Prim::Le),
+        BinOp::Gt => Ok(Prim::Gt),
+        BinOp::Ge => Ok(Prim::Ge),
+        BinOp::Concat => Ok(Prim::Concat),
+        BinOp::Or | BinOp::And | BinOp::In | BinOp::NotIn | BinOp::Reduce => {
+            Err(ElabError::UnsupportedExpr {
+                kind: op.as_str(),
+                span,
+            })
         }
-        BinOp::IntDiv => Prim::Div,
-        BinOp::Mod => Prim::Mod,
-        BinOp::Pow => Prim::Pow,
-        BinOp::Eq => Prim::Eq,
-        BinOp::Ne => Prim::Ne,
-        BinOp::Lt => Prim::Lt,
-        BinOp::Le => Prim::Le,
-        BinOp::Gt => Prim::Gt,
-        BinOp::Ge => Prim::Ge,
-        BinOp::Concat => Prim::Concat,
-        _ => Prim::Add,
     }
 }
 

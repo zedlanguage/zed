@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use zed_intern::SymId;
 
-use crate::error::KernelError;
+use crate::error::{BuiltinAtoms, KernelError};
 use crate::eval::{EvalOutcome, EvalSession, FoldOpEval, FrameResult, StepTarget};
 use crate::eval_fold_trampoline::{FoldFlatState, FoldNestedState};
 use crate::eval_trampoline::{CursorPredState, GroupStepState, LatticeFixState};
@@ -13,7 +13,7 @@ use crate::term::{
     DiscardMode, FixKind, FoldOp, FoldPolicy, GuardPos, MatchArm, Pattern, Prim, ReindexWitness,
     Term, TermArena, TermId,
 };
-use crate::value::{FamilyId, IntRange, Value, surface_eq};
+use crate::value::{FamilyId, IntRange, Value, merge_failure_atoms, surface_eq};
 
 /// Internal control-flow break propagated via `?` through family demand,
 /// cursors, materialization, folds, `gen`, and `fix`.
@@ -263,33 +263,34 @@ pub(crate) fn apply_range_start(
     inclusive: bool,
     frames: &mut Vec<Frame>,
 ) -> Result<FrameResult, KernelError> {
+    if let Some(end_term) = end {
+        frames.push(Frame::RangeEnd {
+            start: val,
+            inclusive,
+        });
+        return Ok(FrameResult::Next(StepTarget::Eval(end_term)));
+    }
     if val.is_atom() {
         return Ok(FrameResult::Next(StepTarget::Apply(val)));
     }
     let Ok(start) = val.into_int() else {
         return Err(KernelError::TypeMismatch { prim: Prim::Lt });
     };
-    match end {
-        None => Ok(FrameResult::Next(StepTarget::Apply(Value::Range(
-            IntRange::open(start),
-        )))),
-        Some(end_term) => {
-            frames.push(Frame::RangeEnd {
-                start: Value::Int(start),
-                inclusive,
-            });
-            Ok(FrameResult::Next(StepTarget::Eval(end_term)))
-        }
-    }
+    Ok(FrameResult::Next(StepTarget::Apply(Value::Range(
+        IntRange::open(start),
+    ))))
 }
 
-pub(crate) fn apply_range_end(
+pub(crate) fn range_end(
     start: Value,
     val: Value,
     inclusive: bool,
+    atoms: BuiltinAtoms,
 ) -> Result<FrameResult, KernelError> {
-    if val.is_atom() {
-        return Ok(FrameResult::Next(StepTarget::Apply(val)));
+    if start.is_atom() || val.is_atom() {
+        let found: Vec<Value> = [start, val].into_iter().filter(Value::is_atom).collect();
+        let merged = merge_failure_atoms(found, atoms);
+        return Ok(FrameResult::Next(StepTarget::Apply(merged)));
     }
     let (Ok(lo), Ok(hi)) = (start.into_int(), val.into_int()) else {
         return Err(KernelError::TypeMismatch { prim: Prim::Lt });
