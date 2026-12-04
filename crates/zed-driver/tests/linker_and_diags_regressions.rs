@@ -182,6 +182,18 @@ main() -> int = Pt(x: 4).hidden();
     Ok(())
 }
 
+fn build_nested_record_literal(depth: usize, leaf: i64) -> String {
+    let mut out = String::with_capacity(depth * 9 + 16);
+    for _ in 0..depth {
+        out.push_str("{ p: ");
+    }
+    out.push_str(&leaf.to_string());
+    for _ in 0..depth {
+        out.push_str(" }");
+    }
+    out
+}
+
 #[test]
 fn deep_chained_ufcs_disambiguation_exceeding_eight_rounds_converges() -> TestRes {
     let pkg = TempPkg::new("deep_ufcs")?;
@@ -205,6 +217,46 @@ main() -> int = 1.step0.step1.step2.step3.step4.step5.step6.step7.step8.step9;
         None,
     )?;
     assert_eq!(out.canonical, "int:11");
+
+    // Non-vacuous monotone UFCS-vs-field disambiguation across 10 and 34 nested record
+    // layers shadowed by an imported unary function `p(x: int) -> int = x + 1000`.
+    // Because `is_ufcs` starts at `[true; depth + 1]`, each round flips strictly ONE
+    // inner `.p` site from UFCS (`true`) to record field projection (`false`), while
+    // keeping the final `(depth + 1)`-th `.p` on `42: int` as UFCS (`true`), requiring
+    // `depth + 1` rounds (`11 > 8` and `34 > 32`) to converge.
+    for depth in [10usize, 34usize] {
+        let rec_pkg = TempPkg::new(&format!("nested_field_ufcs_{depth}"))?;
+        rec_pkg.write("zed.manifest", "version = \"0.1.0\";\n")?;
+        rec_pkg.write("shadow.zed", "p(x: int) -> int = x + 1000;\n")?;
+        let rec_lit = build_nested_record_literal(depth, 42);
+        let chain = format!("r{}", ".p".repeat(depth + 1));
+        let entry_p = rec_pkg.write(
+            "main.zed",
+            &format!(
+                "import shadow.{{p}};\nmain() -> int = {{\n    r = {rec_lit};\n    {chain}\n}};\n"
+            ),
+        )?;
+        let loaded = load_workspace_from_file(&entry_p, &PackageConfig::default())?;
+        assert!(
+            !loaded.has_errors(),
+            "depth={depth} load errors: {:?}",
+            loaded.diagnostics
+        );
+        let linked = link_workspace_to_source(&loaded);
+        let expected_expr = format!("r{}.__zed_u1_pub_p", ".p".repeat(depth));
+        assert!(
+            linked.contains(&expected_expr),
+            "depth={depth}: expected {depth} unmangled field accesses followed by 1 mangled UFCS call `{expected_expr}`, got:\n{linked}"
+        );
+        let jit_out = run_workspace_jit(
+            &entry_p,
+            PackageConfig::default(),
+            &RunConfig::default(),
+            None,
+        )?;
+        assert_eq!(jit_out.canonical, "int:1042");
+        assert_eq!(jit_out.live_objects, 0);
+    }
     Ok(())
 }
 

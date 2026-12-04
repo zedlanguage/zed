@@ -10,12 +10,14 @@
 
 use std::error::Error;
 
-use zed_codegen::AtomTable;
+use zed_codegen::{AtomTable, CodegenError};
 use zed_driver::{
-    MAX_STANDALONE_AOT_BYTES, OptLevel, OracleConfig, PortCaps, ReplayLog, RunConfig, replay_zir,
-    run_zir_recorded, verify_differential, verify_native_parity, verify_port_replay_parity,
+    DriverError, MAX_STANDALONE_AOT_BYTES, OptLevel, OracleConfig, PortCaps, ReplayLog, RunConfig,
+    replay_zir, run_zir_recorded, verify_differential, verify_native_parity,
+    verify_port_replay_parity,
 };
 use zed_intern::Interner;
+use zed_kernel::KernelError;
 use zed_rt::MemoryPortHost;
 use zed_span::Span;
 use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, PortOp, ZirType, plan_module_rc};
@@ -200,13 +202,27 @@ main() -> int | #stackOverflow = burn(100);
         ..OracleConfig::default()
     };
     let r_caught = verify_native_parity("oracle_so_caught", caught, &cfg)?;
-    assert_eq!(r_caught.aot_canonical, "int:777");
+    assert_eq!(r_caught.jit_pre_pe_canonical, "int:777");
     assert_eq!(r_caught.jit_post_pe_canonical, "int:777");
+    assert_eq!(r_caught.aot_canonical, "int:777");
     assert!(r_caught.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
 
-    let r_uncaught = verify_native_parity("oracle_so_uncaught", uncaught, &cfg)?;
-    assert!(r_uncaught.aot_canonical.starts_with("atom:"));
-    assert_eq!(r_uncaught.aot_canonical, r_uncaught.jit_post_pe_canonical);
+    let cfg_no_po = OracleConfig {
+        enable_proof_opts: false,
+        ..cfg.clone()
+    };
+    let r_uncaught = verify_native_parity("oracle_so_uncaught", uncaught, &cfg_no_po)?;
+    let mut probe_interner = Interner::new();
+    let probe_atoms = AtomTable::from_interner(&mut probe_interner);
+    assert_eq!(
+        probe_interner.resolve(zed_intern::SymId(probe_atoms.stack_overflow)),
+        Some("stackOverflow")
+    );
+    let want_so = format!("atom:{}", probe_atoms.stack_overflow);
+    assert_eq!(want_so, "atom:4");
+    assert_eq!(r_uncaught.jit_pre_pe_canonical, want_so);
+    assert_eq!(r_uncaught.jit_post_pe_canonical, want_so);
+    assert_eq!(r_uncaught.aot_canonical, want_so);
     Ok(())
 }
 
@@ -302,28 +318,60 @@ fn oracle_ports_recording_zedrlog1_replay_and_aot_parity() -> TestRes {
     )?;
     let truncated = ReplayLog::from_events(log.events()[..1].to_vec());
     let mismatch = replay_zir(&module, &rc_plan, atoms, &interner, truncated, &run_cfg);
-    assert!(mismatch.is_err(), "truncated replay log must fail");
+    assert!(
+        matches!(mismatch, Err(DriverError::Port(_))),
+        "truncated replay log must fail with DriverError::Port, got {mismatch:?}"
+    );
 
     // Verify public oracle error paths across differential, native, and port tiers.
     let cfg = OracleConfig::default();
-    assert!(verify_differential("no_main", "x = 1;\n", &cfg).is_err());
-    assert!(verify_differential("arity", "main(x: int) -> int = x;\n", &cfg).is_err());
-    assert!(
-        verify_differential(
-            "closure_ret",
-            "main() -> (int -> int) = (x: int) -> x;\n",
-            &cfg
-        )
-        .is_err()
+    assert_eq!(
+        verify_differential("no_main", "x = 1;\n", &cfg),
+        Err(DriverError::MissingEntry)
     );
-    assert!(verify_native_parity("no_main", "x = 1;\n", &cfg).is_err());
-    assert!(verify_native_parity("bad\0tag", "main() -> int = 1;\n", &cfg).is_err());
+    assert!(
+        matches!(
+            verify_differential("arity", "main(x: int) -> int = x;\n", &cfg),
+            Err(DriverError::Kernel(KernelError::ArityMismatch {
+                expected: 1,
+                got: 0,
+                ..
+            }))
+        ),
+        "wrong-arity main must fail with KernelError::ArityMismatch"
+    );
+    let clos_err = verify_differential(
+        "closure_ret",
+        "main() -> (int -> int) = (x: int) -> x;\n",
+        &cfg,
+    )
+    .expect_err("closure return must fail value conversion");
+    assert!(
+        matches!(
+            &clos_err,
+            DriverError::Codegen(CodegenError::Runtime(msg))
+                if msg.contains("closure value cannot escape")
+        ),
+        "expected CodegenError::Runtime escaping closure rejection, got {clos_err:?}"
+    );
+    assert_eq!(
+        verify_native_parity("no_main", "x = 1;\n", &cfg),
+        Err(DriverError::Codegen(CodegenError::MissingEntry))
+    );
+    let nul_nat = verify_native_parity("bad\0tag", "main() -> int = 1;\n", &cfg)
+        .expect_err("NUL byte in tag must fail");
+    assert!(
+        matches!(&nul_nat, DriverError::Io(msg) if msg.contains("NUL")),
+        "expected DriverError::Io NUL tag error, got {nul_nat:?}"
+    );
     let native_ok = verify_native_parity("native_ok", "main() -> int = 40 + 2;\n", &cfg)?;
     assert_eq!(native_ok.max_check_executions, 1);
+    assert_eq!(native_ok.jit_pre_pe_canonical, "int:42");
+    assert_eq!(native_ok.jit_post_pe_canonical, "int:42");
     assert_eq!(native_ok.aot_canonical, "int:42");
     let empty_m = zed_zir::ZirModule::new();
     let empty_rc = plan_module_rc(&empty_m)?;
-    assert!(
+    assert_eq!(
         verify_port_replay_parity(
             "empty",
             &empty_m,
@@ -331,19 +379,21 @@ fn oracle_ports_recording_zedrlog1_replay_and_aot_parity() -> TestRes {
             atoms,
             &interner,
             PortCaps::default(),
-        )
-        .is_err()
+        ),
+        Err(DriverError::Codegen(CodegenError::MissingEntry))
     );
+    let nul_port = verify_port_replay_parity(
+        "bad\0tag",
+        &module,
+        &rc_plan,
+        atoms,
+        &interner,
+        run_cfg.port_caps,
+    )
+    .expect_err("NUL byte in port oracle tag must fail");
     assert!(
-        verify_port_replay_parity(
-            "bad\0tag",
-            &module,
-            &rc_plan,
-            atoms,
-            &interner,
-            run_cfg.port_caps
-        )
-        .is_err()
+        matches!(&nul_port, DriverError::Io(msg) if msg.contains("NUL")),
+        "expected DriverError::Io NUL tag error, got {nul_port:?}"
     );
     Ok(())
 }

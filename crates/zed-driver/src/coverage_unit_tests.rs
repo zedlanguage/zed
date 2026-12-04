@@ -375,13 +375,12 @@ fn link_map_oracle_size_elf_fs_and_pipeline_edges() {
     // Patch a defined symbol in the object's `.strtab` to a forbidden compiler prefix so LLD links
     // cleanly and `verify_standalone_aot_hygiene` triggers `link_aot_object` removal & error.
     let needle = b"zed_entry_";
-    if let Some(pos) = bad_obj
+    let pos = bad_obj
         .bytes
         .windows(needle.len())
         .position(|w| w == needle)
-    {
-        bad_obj.bytes[pos..pos + needle.len()].copy_from_slice(b"zed_kernel");
-    }
+        .expect("expected zed_entry_ symbol in emitted AOT object");
+    bad_obj.bytes[pos..pos + needle.len()].copy_from_slice(b"zed_kernel");
     let mut bcfg = BuildConfig::new(tmp.dir.join("hyg_bin"));
     bcfg.strip = false;
     let fake_obj = AotObject {
@@ -390,7 +389,60 @@ fn link_map_oracle_size_elf_fs_and_pipeline_edges() {
         debug_summary: DwarfSummary::default(),
         share_stats: Default::default(),
     };
-    let _ = link_aot_object(&fake_obj, &bcfg);
+    let hyg_err = link_aot_object(&fake_obj, &bcfg).expect_err("must reject zed_kernel symbol");
+    let hyg_msg = hyg_err.to_string();
+    assert!(
+        hyg_msg.contains("disallowed symbols linked into standalone ELF")
+            && hyg_msg.contains("zed_kernel"),
+        "expected compiler-symbol hygiene rejection, got: {hyg_msg}"
+    );
+    assert!(
+        !bcfg.output_path.exists(),
+        "failed hygiene check must remove linked binary at {:?}",
+        bcfg.output_path
+    );
+
+    // Verify `oracle::verify_kernel_wire_parity` positive & negative controls for exact `#errs` maps vs `Any` strings.
+    assert_eq!(
+        crate::oracle::verify_kernel_wire_parity(
+            8,
+            "atom:8(map:{atom:35=>atom:35})",
+            "atom:8(map:{atom:35=>atom:35})",
+            true,
+        )
+        .unwrap(),
+        "atom:8(map:{atom:35=>atom:35})"
+    );
+    assert!(
+        crate::oracle::verify_kernel_wire_parity(
+            8,
+            "atom:8(map:{atom:35=>atom:35})",
+            "atom:8(set:{atom:35})",
+            true,
+        )
+        .is_err(),
+        "exact_wire_tags must reject rewriting `#errs(Map(#a, #a))` to a set"
+    );
+    assert!(
+        crate::oracle::verify_kernel_wire_parity(
+            8,
+            "tuple:(tuple:(int:1),str:\"atom:8(map:{atom:1=>atom:1})\")",
+            "tuple:(array:[int:1],str:\"atom:8(set:{atom:1})\")",
+            false,
+        )
+        .is_err(),
+        "string literal differences must never be masked by `#errs` or `Any` normalization"
+    );
+    assert!(
+        crate::oracle::verify_kernel_wire_parity(
+            8,
+            "tuple:(atom:8(map:{atom:35=>atom:35}),str:\"map:{\")",
+            "tuple:(atom:8(set:{atom:36}),str:\"map:{\")",
+            false,
+        )
+        .is_err(),
+        "mismatched `#errs` atom elements alongside `map:{{` text must be rejected"
+    );
 
     // 7. Extra internal edges: ELF shoff overflow, unit_link_shims prelude/collision/empty,
     // agent_size unknown zed_fn, agent_edit_verify map_orig_span, workspace_fs error, oracle_port err.
@@ -548,4 +600,57 @@ fn value_codec_owned_helpers_cross_heap_surface_and_temp_dir_sanitization() {
     rt_b.heap.release(sb).unwrap();
     assert_eq!(rt_a.heap.live_objects(), 0);
     assert_eq!(rt_b.heap.live_objects(), 0);
+}
+
+#[test]
+fn oracle_internal_helpers_diagnose_mismatch_and_bad_binary() {
+    use std::path::Path;
+
+    use crate::agent_elf::verify_standalone_aot_hygiene;
+    use crate::oracle::{
+        decode_utf8_trimmed, eval_kernel_value, exec_aot_raw, exec_aot_stdout,
+        verify_oracle_invariants,
+    };
+    use crate::oracle_port::verify_port_replay_outputs;
+
+    let v1 = zed_kernel::Value::Int(1.into());
+    let v2 = zed_kernel::Value::Int(2.into());
+    assert!(verify_oracle_invariants(1, Some(&v1), Some(&v1), "1", "1", "1").is_ok());
+    assert!(verify_oracle_invariants(1, None, None, "1", "1", "1").is_ok());
+    assert!(verify_oracle_invariants(2, None, None, "1", "1", "1").is_err());
+    assert!(verify_oracle_invariants(1, None, None, "1", "2", "1").is_err());
+    assert!(verify_oracle_invariants(1, None, None, "1", "1", "2").is_err());
+    assert!(verify_oracle_invariants(1, Some(&v1), Some(&v2), "1", "1", "1").is_err());
+    assert!(verify_oracle_invariants(1, Some(&v1), None, "1", "1", "1").is_err());
+    assert!(verify_port_replay_outputs("1", "1", b"a", b"a", b"b", b"b").is_ok());
+    assert!(verify_port_replay_outputs("1", "2", b"a", b"a", b"b", b"b").is_err());
+    assert!(verify_port_replay_outputs("1", "1", b"a", b"x", b"b", b"b").is_err());
+    assert!(verify_port_replay_outputs("1", "1", b"a", b"a", b"b", b"y").is_err());
+    assert_eq!(decode_utf8_trimmed(b"ok\n".to_vec()).unwrap(), "ok");
+    assert!(decode_utf8_trimmed(vec![0xFF]).is_err());
+    assert!(exec_aot_stdout(Path::new("/nonexistent/zed_bin")).is_err());
+    assert!(exec_aot_raw(Path::new("/bin/false")).is_err());
+    let cfg = CompileConfig::default();
+    let mut ok_u = compile_source("a.zed", "main() -> int = 1;\n", cfg).unwrap();
+    assert!(eval_kernel_value(&mut ok_u).is_ok());
+    for s in [
+        "x = 1;\n",
+        "main(x: int) -> int = x;\n",
+        "main() -> bool = 1;\n",
+    ] {
+        assert!(eval_kernel_value(&mut compile_source("e.zed", s, cfg).unwrap()).is_err());
+    }
+    let obj =
+        crate::pipeline::emit_aot_object(&ok_u, &BuildConfig::new("/tmp/unused_aot")).unwrap();
+    let tmp = TempDirGuard::new("elf_check").unwrap();
+    let bogus = tmp.dir.join("bogus.bin");
+    fs::write(&bogus, b"not-an-elf").unwrap();
+    for (bytes, path) in [
+        (&b"not-an-elf"[..], &bogus),
+        (&obj.bytes, &tmp.dir.join("missing")),
+        (&obj.bytes, &bogus),
+    ] {
+        assert!(verify_standalone_aot_hygiene(bytes, path, true).is_err());
+    }
+    assert!(TempDirGuard::new("bad\0tag").is_err());
 }

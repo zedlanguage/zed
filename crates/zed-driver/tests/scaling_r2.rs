@@ -402,6 +402,84 @@ fn bench_wide_top_methods_x_sibling_blocks() -> Result<(), BenchError> {
     Ok(())
 }
 
+fn build_same_name_overloaded_exports(n: usize) -> Option<LoadedWorkspace> {
+    let seq = SCALING_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "zed-r2-scale-same-name-ov-{n}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    assert!(fs::create_dir_all(&root).is_ok());
+    assert!(fs::write(root.join("zed.manifest"), "version = \"0.1.0\";\n").is_ok());
+
+    let u0_src = "\
+ov(tag: #a0, x: int) -> int = x + 1;
+ov(tag: #b0, x: int) -> int = x * 2;
+local ov(flag: bool) -> int = if flag { 1 } else { 0 };
+use_ov0(x: int) -> int = ov(#a0, x) + ov(#b0, x) + ov(true);
+";
+    assert!(fs::write(root.join("u0.zed"), u0_src).is_ok());
+
+    let mut main_src = String::with_capacity(n * 80 + 128);
+    let _ = writeln!(main_src, "import u0;\nimport u0.{{ov}};");
+    for i in 1..n {
+        let ui_src = format!(
+            "\
+import u0.{{ov}};
+ov(tag: #a{i}, x: int) -> int = x + {i};
+ov(tag: #b{i}, x: int) -> int = x * 2 + {i};
+local ov(flag: bool) -> int = if flag {{ {i} }} else {{ 0 }};
+use_ov{i}(x: int) -> int = ov(#a0, x) + ov(#a{i}, x) + ov(#b{i}, x) + ov(true);
+"
+        );
+        assert!(fs::write(root.join(format!("u{i}.zed")), ui_src).is_ok());
+        let _ = writeln!(main_src, "import u{i};");
+    }
+    let _ = writeln!(main_src, "ov(tag: #entry, x: int) -> int = x + 99;");
+    let _ = writeln!(main_src, "main() -> int = {{");
+    let _ = writeln!(
+        main_src,
+        "    acc0 = ov(#a0, 1) + ov(#entry, 2) + u0.use_ov0(3);"
+    );
+    for i in 1..n {
+        let _ = writeln!(
+            main_src,
+            "    _acc{i} = u{i}.use_ov{i}({i}) + u{i}.ov(#a{i}, {i});"
+        );
+    }
+    let _ = writeln!(main_src, "    acc0\n}};");
+    let main_path = root.join("main.zed");
+    assert!(fs::write(&main_path, main_src).is_ok());
+
+    let loaded = load_workspace_from_file(&main_path, &PackageConfig::default()).ok();
+    let _ = fs::remove_dir_all(&root);
+    assert!(loaded.as_ref().is_some_and(|w| !w.has_errors()));
+    loaded
+}
+
+fn bench_same_name_overloaded_exports() -> Result<(), BenchError> {
+    let pre = build_same_name_overloaded_exports(4)
+        .as_ref()
+        .map(link_workspace_to_source)
+        .unwrap_or_default();
+    assert!(
+        pre.contains("_pub_ov") && pre.contains("_loc_ov") && pre.contains("__zed_ov0_ov"),
+        "expected mangled pub/loc overloads and cross-unit shim in linked source:\n{pre}"
+    );
+    let pre_compiled = compile_source("same_name_ov_pre.zed", &pre, CompileConfig::default());
+    assert!(pre_compiled.is_ok_and(|u| !u.has_errors()));
+
+    let report = check_scaling_allocating(
+        "zed_driver_r2_same_name_overloaded_exports",
+        48,
+        3,
+        build_same_name_overloaded_exports,
+        |ws| ws.as_ref().map(link_workspace_to_source),
+    )?;
+    assert_scaling(&report);
+    Ok(())
+}
+
 #[test]
 fn zed_driver_r2_scaling_suite() -> Result<(), BenchError> {
     bench_splice_inline_hash_pins()?;
@@ -410,6 +488,7 @@ fn zed_driver_r2_scaling_suite() -> Result<(), BenchError> {
     bench_prelude_link_and_compile()?;
     bench_multi_unit_zero_arg_ufcs_linking()?;
     bench_wide_top_methods_x_sibling_blocks()?;
+    bench_same_name_overloaded_exports()?;
 
     let neg = check_scaling_allocating(
         "zed_driver_r2_quadratic_negative_control",
