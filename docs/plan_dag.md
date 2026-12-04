@@ -5,7 +5,7 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 12d (5/10 Rings Complete: R0–R4 100% Done! 43/64 Macro Goals, 194/292 Tasks; Ring R5 active [R5-02a & R5-01a 100% Done! R5-01b/codec-trait active; R5-03/ddg-rt-wave Done, ddg-zir-ir & ddg-static-gen unlocked!] while pipelining off-DAG R0–R3-02h R7 [DRV+CHK sealed, ZIR+XTASK unlocked], R3 R3 [T2+T1a+T3 sealed, T1b final track unlocked], R4 R1 [T1–T6a sealed, T6b final track unlocked]; Historical #1077 Audit Backfills 12/12 100% Sealed!)
+Current wave: Wave 12d (5/10 Rings Complete: R0–R4 100% Done! 43/66 Macro Goals, 194/302 Tasks; Ring R5 active [R5-02a & R5-01a 100% Done! R5-01b/codec-trait active; R5-03/ddg-rt-wave Done, ddg-zir-ir active!] while pipelining off-DAG R0–R3-02h R7 [DRV+CHK sealed, ZIR+XTASK active], R3 R3 [T2+T1a+T3 sealed, T1b active], R4 R1 [T1–T6a sealed, T6b final track active]; Historical #1077 Audit Backfills 12/12 100% Sealed!)
 
 ## Status
 
@@ -122,13 +122,15 @@ Current wave: Wave 12d (5/10 Rings Complete: R0–R4 100% Done! 43/64 Macro Goal
 | 31 | R7-02a | R7 zed-opt congruence-closure equality-saturation e-graph emitting zed-verify certificates | L | yes | R7-00 | `crates/zed-opt`, `crates/zed-verify` |
 | 32 | R7-02b | R7 Dual-Strategy Lowering, CPU SIMD vectorization, opt-in quantization/fast-approx lowering, and cost-driven multicore/GPU placement solver | L | yes | R7-02a | `crates/zed-opt`, `crates/zed-codegen` |
 | 33 | R7-03b | R7 embedded PEG user grammars, persistent stores, and algebraic theories (all 31 corpus programs passing) | L | yes | R7-01, R7-02b, R7-03a | `crates/zed-syntax`, `crates/zed-stage`, `zed/corpus/` |
-| 34 | R8-01 | R8 core modular compiler crates reimplemented in Zed (direct 1-to-1 port from Zed-esque Rust) | L | yes | R7-03b | `zed/` |
-| 35 | R8-02 | R8 self-hosting bootstrap milestone: hermetic stage1 -> stage2 -> stage3 fixpoint, TCB reports, and post-link TCB machine-code verification | L | yes | R8-01 | `crates/zedc`, `zed/` |
-| 36 | R9-01a | R9 incremental LSP server, Patchable UnitImages + Prelinked-Host Fast Dev Link, Agent JSON API, and zed-evals corpus harness | M | no | R8-02 | `zed/` |
-| 36 | R9-02a | R9 WebAssembly (WasmGC/WASI, SIMD128 i4/t1_58 LUTs) and FPU-less MCU/HDL Fixed(m, n) auto-integerization/CORDIC compilation backend | M | no | R8-02 | `zed/` |
-| 36 | R9-02b | R9 MLIR/LLVM optimizing backend and GPU/distributed execution targets | L | yes | R8-02 | `zed/` |
-| 37 | R9-01b | R9 interactive REPL/script runner, zedc doc, and live sketchbook/debugger | M | no | R9-01a | `zed/` |
-| 37 | R9-02c | R9 Ring-2 ecosystem libraries, pure-Zed native lowering, and flagship real-world applications | L | yes | R9-02b | `zed/` |
+| 34 | R8-00 | R8 libzed bootstrap standard-library core: study all Rust zedc crates to inventory required non-prelude stdlib modules and author core libzed (data structures, graphs, exact math, hashing, UTF-8/span/intern, diag, codecs, CLI, capability I/O) needed to bootstrap zedc | L | yes | R7-03b | `libzed/` |
+| 35 | R8-01 | R8 core modular compiler crates reimplemented in Zed atop libzed bootstrap core (direct 1-to-1 port from Zed-esque Rust) | L | yes | R8-00 | `zed/`, `libzed/` |
+| 36 | R8-02 | R8 self-hosting bootstrap milestone: hermetic stage1 -> stage2 -> stage3 fixpoint, exact Rust-zedc vs self-compiled-zedc equivalence proof, 1-to-16 core compilation-time scaling benchmark, TCB reports, and post-link TCB machine-code verification | L | yes | R8-01 | `crates/zedc`, `zed/` |
+| 37 | R9-00 | R9 post-bootstrap libzed push-down: audit self-hosted zedc for generally useful reusable subsystems, extract them down into libzed atop the bootstrap core to shrink zedc and enrich the standard library, and re-verify bootstrap equivalence and 1-to-16 core scaling | L | yes | R8-02 | `libzed/`, `zed/compiler/` |
+| 38 | R9-01a | R9 incremental LSP server, Patchable UnitImages + Prelinked-Host Fast Dev Link, Agent JSON API, and zed-evals corpus harness | M | no | R9-00 | `zed/` |
+| 38 | R9-02a | R9 WebAssembly (WasmGC/WASI, SIMD128 i4/t1_58 LUTs) and FPU-less MCU/HDL Fixed(m, n) auto-integerization/CORDIC compilation backend | M | no | R9-00 | `zed/` |
+| 38 | R9-02b | R9 MLIR/LLVM optimizing backend and GPU/distributed execution targets | L | yes | R9-00 | `zed/` |
+| 39 | R9-01b | R9 interactive REPL/script runner, zedc doc, and live sketchbook/debugger | M | no | R9-01a | `zed/` |
+| 39 | R9-02c | R9 Ring-2 ecosystem libraries, pure-Zed native lowering, and flagship real-world applications | L | yes | R9-02b | `zed/`, `libzed/` |
 
 ## Module sub-DAGs
 
@@ -393,7 +395,12 @@ Current wave: Wave 12d (5/10 Rings Complete: R0–R4 100% Done! 43/64 Macro Goal
 | R7-03b | theories | Algebraic theory/model declarations, #chain equational derivations, and staged @decides normalizers | none | `crates/zed-check/src/theories.rs`, `crates/zed-stage/src/decides.rs` |
 | R7-03b | rpc-split | Auto-split client/server RPC codegen over grammar-serialized keypath cuts for Corpus #30 | user-grammar, persist-store | `crates/zed-driver/src/rpc_split.rs` |
 | R7-03b | corpus-31 | Full 31/31 falsification corpus native verification, convergence, and scaling suite | theories, rpc-split | `crates/zed-driver/tests/corpus_all_31.rs` |
-| R8-01 | zed-l0 | Self-hosted Layer-0 span, diag, intern, hash, num, and shared data structures in Zed | none | `zed/compiler/span.zed`, `zed/compiler/ds.zed`, `zed/compiler/num.zed` |
+| R8-00 | libzed-audit | Study all 22 Rust zedc crates to inventory every reusable data structure, graph/math algorithm, codec, interning/text, diagnostic, CLI, and capability I/O primitive needed in libzed beyond zed/prelude/ to bootstrap zedc | none | `libzed/docs/bootstrap_manifest.md` |
+| R8-00 | libzed-ds-math | Author pure libzed data structures and algorithms (flat arenas, dense maps/sets, bitsets, union-find, Tarjan SCC, Bourdoncle WTO, dominators, radix sort), exact unbounded math, and BLAKE3 framed hashing modules in Zed | libzed-audit | `libzed/src/ds.zed`, `libzed/src/graph.zed`, `libzed/src/num.zed`, `libzed/src/hash.zed` |
+| R8-00 | libzed-text-diag | Author libzed UTF-8/span/line-index, arena string interner and SymSpell index, structured diagnostics/repair-menu renderers, binary/text codecs, and CLI parsing modules in Zed | libzed-audit | `libzed/src/text.zed`, `libzed/src/intern.zed`, `libzed/src/diag.zed`, `libzed/src/codec.zed`, `libzed/src/cli.zed` |
+| R8-00 | libzed-io-sys | Author capability-safe libzed filesystem, path, process, structured logging, atomic workspace staging, and deterministic parallel worklist utilities needed by zedc | libzed-audit | `libzed/src/fs.zed`, `libzed/src/proc.zed`, `libzed/src/log.zed`, `libzed/src/parallel.zed` |
+| R8-00 | libzed-verify | Verify the complete libzed bootstrap core under Rust zedc (4-way differential parity, >= 95% coverage, live_objects() == 0, pinned 1x-vs-8x PMU scaling) and tag the libzed bootstrap-core baseline | libzed-ds-math, libzed-text-diag, libzed-io-sys | `libzed/tests/` |
+| R8-01 | zed-l0 | Self-hosted Layer-0 compiler-specific span, diag, intern, hash, num, and shared data structure bindings built atop libzed bootstrap core | none | `zed/compiler/span.zed`, `zed/compiler/ds.zed`, `zed/compiler/num.zed` |
 | R8-01 | zed-l1 | Self-hosted Layer-1 lexer/parser/formatter, 7-generator kernel, domains, and canonical ZIR | zed-l0 | `zed/compiler/syntax.zed`, `zed/compiler/domains.zed`, `zed/compiler/zir.zed` |
 | R8-01 | zed-l2 | Self-hosted Layer-2 set-theoretic types, unit resolver, and bidirectional checker/elaborator | zed-l1 | `zed/compiler/types.zed`, `zed/compiler/resolve.zed`, `zed/compiler/check.zed` |
 | R8-01 | zed-l3 | Self-hosted Layer-3 interleaved CompileDag/mix stager, e-graph optimizer, and sealed verifier (including 1-to-1 fail-closed TraceOrderCert verifier) | zed-l2 | `zed/compiler/stage.zed`, `zed/compiler/opt.zed`, `zed/compiler/verify.zed` |
@@ -402,7 +409,12 @@ Current wave: Wave 12d (5/10 Rings Complete: R0–R4 100% Done! 43/64 Macro Goal
 | R8-02 | stage1-build | Compile self-hosted Zed compiler sources with Rust host zedc to produce stage1 binary | none | `zed/bootstrap/stage1.zed` |
 | R8-02 | stage2-3-fix | Build stage2 with stage1 and stage3 with stage2 under hermetic PATH=/nonexistent invariance, proving bit-for-bit stage2 == stage3 fixpoint | stage1-build | `zed/bootstrap/fixpoint.zed` |
 | R8-02 | ddc-audit | Diverse double-compiling verification, structured scope/premises TCB reports (including TraceOrderCert self-verification of the compiled compiler), post-link native machine-code verification of TCB-critical zed-verify/zed-rt routines, and 31/31 corpus parity | stage2-3-fix | `zed/bootstrap/ddc.zed` |
-| R8-02 | rust-retire | Tag reproducible rust-bootstrap release chain, author BOOTSTRAP.md, and seal Zed0 | ddc-audit | `BOOTSTRAP.md`, `zed/bootstrap/manifest.zed` |
+| R8-02 | equiv-scale-bench | Prove exact functional and output equivalence between Rust-compiled zedc and self-compiled zedc across full self-compilation and all 31 corpus programs, and benchmark total compilation time scaling from 1 to 16 cores for both compilers as the pre-extraction apples-to-apples baseline | stage2-3-fix | `zed/bootstrap/equiv_scale_bench.zed` |
+| R8-02 | rust-retire | Tag reproducible rust-bootstrap release chain, author BOOTSTRAP.md, and seal Zed0 | ddc-audit, equiv-scale-bench | `BOOTSTRAP.md`, `zed/bootstrap/manifest.zed` |
+| R9-00 | stdlib-extract-audit | Post-bootstrap audit of self-hosted zedc to catalog every generally useful reusable component missing from libzed (incremental CompileDag/dirty-cone engine, PEG grammar runtime, graph/WTO/fixpoint/domain/e-graph libraries, content-addressed caches, diff/patch engines) | none | `libzed/docs/extract_plan.md` |
+| R9-00 | libzed-pushdown | Extract and generalize all cataloged reusable components into modular, zero-compiler-dependency libzed packages atop the R8-00 bootstrap core with unit tests, >= 95% coverage, and pinned 1x-vs-8x PMU scaling suites | stdlib-extract-audit | `libzed/src/`, `libzed/tests/` |
+| R9-00 | zedc-rebind | Refactor self-hosted zedc to import the pushed-down libzed libraries, deleting duplicated compiler-internal code and verifying measured compiler footprint reduction | libzed-pushdown | `zed/compiler/` |
+| R9-00 | post-extract-reverify | Re-run hermetic stage2 == stage3 fixpoint bootstrap, re-prove exact equivalence against the R8-02 Rust-zedc baseline across all 31 corpus programs, and re-benchmark 1-to-16 core compilation-time scaling to verify zero regression after push-down | zedc-rebind | `zed/bootstrap/post_extract_verify.zed` |
 | R9-01a | lsp-core | Dirty-cone incremental workspace analysis server over CompileDag with Patchable UnitImages, Prelinked-Host Fast Dev Link (zero LLD), and sub-millisecond edits | none | `zed/tooling/lsp_core.zed` |
 | R9-01a | lsp-features | Hover types/domains/units, go-to-definition, semantic tokens, inlay facts, and live diagnostics | lsp-core | `zed/tooling/lsp_handlers.zed` |
 | R9-01a | agent-api | Structured JSON diagnostics, verified closed repair menus, automated patch-apply RPC, and zero-shot zed-evals learnability harness over the 31-program corpus | lsp-core | `zed/tooling/agent_api.zed` |
