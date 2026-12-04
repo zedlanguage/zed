@@ -5,11 +5,11 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 12c (5/10 Rings Complete: R0–R4 100% Done! 41/63 Macro Goals, 188/287 Tasks; Ring R5 active [R5-02a/zset, R5-02a/delay-op, R5-01a/port-types Done; R5-02a/stream-fuse, R5-01a/net-proc, R5-01a/resilience active] while pipelining off-DAG R0–R3-02h R7, R3 R3, R4 R1 [5/7 sealed], and Audit Backfills [11/12 sealed])
+Current wave: Wave 12c (5/10 Rings Complete: R0–R4 100% Done! 41/63 Macro Goals, 189/287 Tasks; Ring R5 active [R5-02a/zset, R5-02a/delay-op, R5-01a/port-types, R5-01a/resilience Done; R5-02a/stream-fuse verifying, R5-01a/net-proc active] while pipelining off-DAG R0–R3-02h R7, R3 R3, R4 R1 [5/7 sealed], and Audit Backfills [11/12 sealed])
 
 ## Status
 
-### Wave 12c Active — `5/10` Rings (`R0`–`R4` 100% Complete), `41/63` Macro Goals, `188/287` Tasks Done Across All `63/63` Sub-DAGs
+### Wave 12c Active — `5/10` Rings (`R0`–`R4` 100% Complete), `41/63` Macro Goals, `189/287` Tasks Done Across All `63/63` Sub-DAGs
 
 - **Rings `R0`–`R3` (`37/63` macro goals) + Ring-`R4` foundations (`R4-01a/gen-ast`, `R4-02a/mu-types`) sealed and pushed (`f483117a2`, `b9cd12ec4` — full 22-crate workspace + `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
   - **`R3-03a1` (`fold-rt`, `2d3c1e281`) Done:** canonical balanced-tree and compensated float fold planner/runtime in `crates/zed-opt`.
@@ -22,7 +22,7 @@ Current wave: Wave 12c (5/10 Rings Complete: R0–R4 100% Done! 41/63 Macro Goal
   - **Retroactive sealed enhancements (`adf271b1c`, `f76bc43af`, `246b03ab4`, `1cfa07225`) Done:** Witness Catalog Entry 10 GF(2) bit-swizzle + `is_affine` guard, `zed-benchkit` `black_box`/`keep` + `ThroughputReport`, opt-in `Severity::Remark` (`--remarks`/`--deny-warnings`), per-function CLIF/`vcode` inspection (`zedc inspect`), and finite `BilinearCert` / Ozaki II / complexity-floor design updates.
 - **Active code-creation frontier (on-DAG, Ring `R5` Wave 12c):**
   - **Ring `R4` 100% COMPLETE (`R4-01a` `22046a2a6`, `R4-02a` `492e32d4c`, `R4-01b` `8264ce536`, `R4-02b` sealed — `5/10` Rings `R0`–`R4`, `41/63` macro goals, `185/287` tasks Done!):** generations, loops, `::frames` windows, `.patch`/`.splice`, wavefront skewing, `mu`-types, structural termination + tiny-TCB `TerminationCert`, whole-loop/TRMC/`REFCOUNT_FRAME` Perceus reuse, zero-alloc intrusive `DropQueue`, recursive deforestation/TRMC/stream fusion + tiny-TCB `RecFuseCert`, and the full `R4` corpus + 100k-node constant-stack `.fold` + `#31` tiny typechecker self-hosting canary are all sealed!
-  - **Ring `R5` active (`188/287` tasks Done: `R5-02a/zset`, `R5-02a/delay-op` [`714823a96`], `R5-01a/port-types` [`53002740a`] Done; `R5-02a/stream-fuse`, `R5-01a/net-proc`, `R5-01a/resilience` active):** signed integer-weight Z-set deltas, DBSP `Z^-1` delay & wave epoch scheduler, push-pull stream fusion, capability ports, and deterministic test doubles.
+  - **Ring `R5` active (`189/287` tasks Done: `R5-02a/zset`, `R5-02a/delay-op` [`714823a96`], `R5-01a/port-types` [`53002740a`], `R5-01a/resilience` Done; `R5-02a/stream-fuse` verifying, `R5-01a/net-proc` active):** signed integer-weight Z-set deltas, DBSP `Z^-1` delay & wave epoch scheduler, push-pull stream fusion, capability ports, store/resilience combinators, and deterministic test doubles.
 - **Active background cross-review & regression backfills (off-DAG, never blocking forward code creation):**
   - **`R0–R3-02h` Round-6 `3/3` sealed (`R6-CONV-ZIR` `30b66c17a`, `R6-CONV-DRV` `91cafdb37`, `R6-CONV-CHK` `de0f95fe6`); Round-7 4-reviewer convergence audit running at `de0f95fe6`.**
   - **`R3` Round-2 `3/3` + `R3R2-20` sealed (`3cf3a5238`, `d8e0ef4a3`, `087dc5d87`, `de0f95fe6`); Round-3 4-reviewer convergence audit running at `de0f95fe6`.**
@@ -320,7 +320,7 @@ Current wave: Wave 12c (5/10 Rings Complete: R0–R4 100% Done! 41/63 Macro Goal
 | R4-02b | r4-corpus | Done: End-to-end R4 corpus suite including 100k-node constant-stack fold and tiny typechecker canary | iter-drop, rec-fuse | `crates/zed-driver/tests/r4_corpus.rs` |
 | R5-01a | port-types | Done: Capability port types, InStream/OutStream descriptors, purity-region effect tags, and linear mustConsume(by:, else:) + optional onAbort resource token checking (E_UNCONSUMED_RESOURCE) | none | `crates/zed-rt/src/port_types.rs`, `crates/zed-check/src/ports.rs`, `crates/zed-zir/src/validate_ports.rs` |
 | R5-01a | net-proc | Active [spec-architect]: Sandboxed filesystem, process spawn, TCP/UDP socket, clock, and structured log hosts | port-types | `crates/zed-rt/src/port_net.rs`, `crates/zed-rt/src/port_proc.rs` |
-| R5-01a | resilience | Active [strategy-auditor]: Declarative store schemas (with mustConsume(by: [commit, rollback]) StoreTxn), and port retry, hedge, breaker, rate, bound, and timeout policies | port-types | `crates/zed-rt/src/port_policy.rs`, `crates/zed-rt/src/store.rs` |
+| R5-01a | resilience | Done: Declarative store schemas (with mustConsume(by: [commit, rollback]) StoreTxn), and port retry, hedge, breaker, rate, bound, and timeout policies | port-types | `crates/zed-rt/src/port_policy.rs`, `crates/zed-rt/src/store.rs` |
 | R5-01a | test-doubles | Deterministic in-memory port test doubles and bit-exact wave-boundary event recorder | net-proc, resilience | `crates/zed-rt/src/port_mock.rs`, `crates/zed-driver/src/port_replay.rs` |
 | R5-01a | port-audit | Capability isolation, replay determinism, and nonblocking verification suite | test-doubles | `crates/zed-driver/tests/r5_ports.rs` |
 | R5-01b | codec-trait | Lossless Codec(W, V, E) protocol and via/then port composition combinators | none | `zed/prelude/codec.zed`, `crates/zed-check/src/codec.rs` |

@@ -93,6 +93,10 @@ mod pmap_ops;
 mod pmap_remove;
 mod port_cap;
 mod port_io_reason;
+pub mod port_policy;
+mod port_policy_retry;
+mod port_policy_ring;
+mod port_policy_route;
 pub mod port_types;
 pub mod ports;
 pub mod pset;
@@ -118,6 +122,10 @@ mod seq_rev;
 mod seq_slice;
 mod seq_sort;
 pub mod stack;
+pub mod store;
+mod store_handshake;
+mod store_schema;
+mod store_txn;
 pub mod wavefront;
 mod wavefront_grid;
 mod wavefront_stencil;
@@ -190,6 +198,12 @@ pub use patch::{
     patch_pam_tree, patch_pam_tree_budgeted, patch_pam_tree_by_budgeted, patch_pmap_owned,
     patch_pvec_owned, splice_pvec_owned,
 };
+pub use port_policy::{
+    BackoffSchedule, BoundedPortQueue, BreakerState, CircuitBreaker, CoalesceJoin,
+    ConcurrencyBound, ConcurrencyOutcome, Deadline, HedgeLegResult, HedgeOutcome, HedgePolicy,
+    HedgeWinner, InFlightCoalescer, ManualClock, PeerAssignMode, PeerRouter, PolicyClock,
+    PolicyError, QueuePushOutcome, RateLimiter, RetryOutcome, RetryPolicy, TimeoutPolicy,
+};
 pub use port_types::{
     CommitStrength, CommutesClass, FailureAction, IoReason, IoReasonFault, OverflowPolicy, PortAck,
     PortDescriptor, PortDescriptorError, PortDirection, PortKind, PurityRegionTag,
@@ -206,6 +220,11 @@ pub use seq::{
     OrderTag, Seq, SeqChunk, SeqError, SeqIter, SeqRevIter, SortStrategy, decide_sort_strategy,
 };
 pub use stack::{DEFAULT_STACK_LIMIT, RtContext, StackGuard};
+pub use store::{
+    CatalogHandshakeReport, Store, StoreAccessMode, StoreColType, StoreColumn, StoreError,
+    StoreKind, StoreRow, StoreSchema, StoreTxn, StoreValue, TxnLifecycleState, TxnWrite,
+    UnconsumedTxnViolation, verify_catalog_handshake,
+};
 pub use wavefront::{
     CellOutcome, DpDep2D, PAR_CELL_THRESHOLD, SkewSchedule2D, Stencil2DConfig, StencilDep1D,
     StencilHalo1D, StencilRing1D, UnswitchedRegions1D, UnswitchedRegions2D, WavefrontError,
