@@ -54,6 +54,8 @@ mod narrow_float;
 pub mod ops;
 mod ops_num;
 pub mod order;
+pub mod ports;
+mod ports_consume;
 pub mod rec;
 pub mod rec_fold;
 pub mod record;
@@ -150,6 +152,12 @@ pub use order::{
     check_slice_by_key_requirement, classify_key_expr_monotonicity,
     classify_piecewise_monotonicity, classify_witness_monotonicity, discharge_sort_pruning,
     propagate_monotone_order, synthesize_chunk_by_cert,
+};
+pub use ports::{
+    Commutes, E_PORT_CONTRACT, E_UNCONSUMED_RESOURCE, MustConsumeDecl, PortCommitStrength,
+    PortDirection, PortFailureAction, PortKind, PortOverflowPolicy, PortSpec, PureRegionKind,
+    PushAckCheck, check_port_descriptor, check_port_purity, check_push_ack_bubbling,
+    check_retry_or_hedge_allowed, check_zir_must_consume, parse_must_consume_facet,
 };
 pub use rec::{
     E_REC_BUDGET_EXCEEDED, E_REC_NON_CONTRACTIVE, E_REC_NON_MONOTONE, E_REC_NON_REGULAR, FnSccInfo,

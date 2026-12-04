@@ -18,6 +18,9 @@ use crate::ir::{
 use crate::keypath_hash::validate_keypath_entry;
 use crate::remap_emit::validate_remap_entry;
 use crate::validate_arity::validate_all_arities;
+pub use crate::validate_ports::consume::{
+    ConsumeViolation, ConsumeViolationKind, MustConsumeSpec, validate_must_consume,
+};
 use crate::validate_ports::validate_port_linearity;
 use crate::validate_scope::{
     build_region_dominators, check_dominance_and_scoping, check_intra_region_acyclicity,

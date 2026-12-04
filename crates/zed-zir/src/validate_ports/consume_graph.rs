@@ -1,0 +1,356 @@
+//! Iterative `O(V + E)` resource-tag propagation and callees-first function
+//! ordering for [`super::consume::validate_must_consume`].
+
+#![forbid(unsafe_code)]
+
+use zed_ds::Id;
+use zed_hash::{FastHashMap, FastHashSet};
+use zed_intern::SymId;
+
+use super::consume::{ConsumeViolation, ConsumeViolationKind, ReadCtx};
+use super::consume_ctrl::Site;
+use crate::facts::ZirType;
+use crate::ir::{ApplyTarget, NodeId, NodeKind, Region, RegionId, ValueId, ZirModule};
+use crate::validate::for_each_child_region;
+
+struct HubLayout {
+    base: Vec<usize>,
+    len: Vec<usize>,
+    total_nodes: usize,
+}
+
+impl HubLayout {
+    fn build(m: &ZirModule) -> Self {
+        let mut base = Vec::with_capacity(m.regions.len());
+        let mut len = Vec::with_capacity(m.regions.len());
+        let mut next = m.values.len();
+        for (_, reg) in m.regions.iter_enumerated() {
+            let mut arity = reg.results.len();
+            for &nid in &reg.nodes {
+                if matches!(m.nodes.as_slice()[nid.index()].kind, NodeKind::Return) {
+                    arity = arity.max(m.node_inputs(nid).unwrap_or(&[]).len());
+                }
+            }
+            base.push(next);
+            len.push(arity);
+            next += arity;
+        }
+        Self {
+            base,
+            len,
+            total_nodes: next,
+        }
+    }
+
+    fn slot(&self, rid: RegionId, idx: usize) -> Option<usize> {
+        let r = rid.index();
+        (idx < self.len[r]).then_some(self.base[r] + idx)
+    }
+}
+
+/// Propagates `mustConsume` spec indices across every RVSDG value-forwarding
+/// edge (`LoadParam`, `Apply::Direct`, `Gamma`, `Theta`, `ElseHandle`, `Lambda`,
+/// and `Return`) in `O(V + E)` without native recursion or reverse result smearing.
+pub(super) fn propagate_must_consume_tags(
+    m: &ZirModule,
+    spec_by_tag: &FastHashMap<SymId, usize>,
+) -> Vec<Option<usize>> {
+    let hubs = HubLayout::build(m);
+    let val_count = m.values.len();
+    let mut node_spec = vec![None; hubs.total_nodes];
+    for (i, fact) in m.edge_facts.iter().enumerate() {
+        if let ZirType::State(tag) = fact.ty {
+            node_spec[i] = spec_by_tag.get(&tag).copied();
+        }
+    }
+    let mut adj = vec![Vec::new(); hubs.total_nodes];
+    for (rid, reg) in m.regions.iter_enumerated() {
+        for (j, &rv) in reg.results.iter().enumerate() {
+            if let Some(h) = hubs.slot(rid, j) {
+                adj[rv.index()].push(h);
+            }
+        }
+        for &nid in &reg.nodes {
+            collect_node_tag_edges(m, rid, reg, nid, &hubs, &mut adj);
+        }
+    }
+    let mut work: Vec<usize> = node_spec
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.map(|_| i))
+        .collect();
+    while let Some(u) = work.pop() {
+        let tag = node_spec[u];
+        for &v in &adj[u] {
+            if node_spec[v].is_none() {
+                node_spec[v] = tag;
+                work.push(v);
+            }
+        }
+    }
+    node_spec.truncate(val_count);
+    node_spec
+}
+
+fn collect_node_tag_edges(
+    m: &ZirModule,
+    rid: RegionId,
+    reg: &Region,
+    nid: NodeId,
+    hubs: &HubLayout,
+    adj: &mut [Vec<usize>],
+) {
+    let ins = m.node_inputs(nid).unwrap_or(&[]);
+    let outs = m.node_outputs(nid).unwrap_or(&[]);
+    match m.nodes.as_slice()[nid.index()].kind {
+        NodeKind::LoadParam { index } => {
+            if let (Some(&pv), Some(&out)) = (reg.params.get(index as usize), outs.first()) {
+                adj[pv.index()].push(out.index());
+                adj[out.index()].push(pv.index());
+            }
+        }
+        NodeKind::Return => {
+            for (j, &rv) in ins.iter().enumerate() {
+                if let Some(h) = hubs.slot(rid, j) {
+                    adj[rv.index()].push(h);
+                }
+            }
+        }
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(callee),
+        } => {
+            let body = m.funcs.as_slice()[callee.index()].body;
+            add_tag_edges(m, body, ins, outs, (0, 0, false), hubs, adj);
+        }
+        NodeKind::Gamma { branches } => {
+            let fwd = ins.get(1..).unwrap_or(&[]);
+            for &br in m.gamma_branches(branches).unwrap_or(&[]) {
+                add_tag_edges(m, br, fwd, outs, (0, 0, false), hubs, adj);
+            }
+        }
+        NodeKind::Theta { body } => add_tag_edges(m, body, ins, outs, (0, 1, true), hubs, adj),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            add_tag_edges(m, body, ins, outs, (0, 0, false), hubs, adj);
+            let arms = m.else_arms(arms).unwrap_or(&[]);
+            for hr in arms.iter().map(|a| a.handler).chain(default_arm) {
+                add_tag_edges(m, hr, ins, outs, (1, 0, false), hubs, adj);
+            }
+        }
+        NodeKind::Lambda {
+            body, param_count, ..
+        } => add_tag_edges(
+            m,
+            body,
+            ins,
+            &[],
+            (param_count as usize, 0, false),
+            hubs,
+            adj,
+        ),
+        _ => {}
+    }
+}
+
+fn add_tag_edges(
+    m: &ZirModule,
+    child: RegionId,
+    fwd: &[ValueId],
+    outs: &[ValueId],
+    cfg: (usize, usize, bool),
+    hubs: &HubLayout,
+    adj: &mut [Vec<usize>],
+) {
+    let (p_off, r_off, back) = cfg;
+    let creg = &m.regions.as_slice()[child.index()];
+    for (i, &fv) in fwd.iter().enumerate() {
+        if let Some(&pv) = creg.params.get(p_off + i) {
+            adj[fv.index()].push(pv.index());
+            if m.edge_fact(fv).is_some_and(|f| f.ty == ZirType::Unknown) {
+                adj[pv.index()].push(fv.index());
+            }
+        }
+    }
+    let slot_count = hubs.len[child.index()].saturating_sub(r_off);
+    for j in 0..slot_count {
+        let Some(hub) = hubs.slot(child, r_off + j) else {
+            continue;
+        };
+        if let Some(&ov) = outs.get(j) {
+            adj[hub].push(ov.index());
+        }
+        if back && let Some(&pv) = creg.params.get(j) {
+            adj[hub].push(pv.index());
+        }
+    }
+}
+
+/// Orders top-level function root regions in iterative DFS post-order over the
+/// direct call graph so helper callees are summarized before their callers.
+pub(super) fn order_func_roots_callees_first(m: &ZirModule) -> Vec<RegionId> {
+    let fcount = m.funcs.len();
+    let mut reg_owner = vec![usize::MAX; m.regions.len()];
+    let mut callees: Vec<Vec<usize>> = vec![Vec::new(); fcount];
+    for (fidx, fdef) in m.funcs.as_slice().iter().enumerate() {
+        let mut stack = vec![fdef.body];
+        while let Some(rid) = stack.pop() {
+            if reg_owner[rid.index()] != usize::MAX {
+                continue;
+            }
+            reg_owner[rid.index()] = fidx;
+            for &nid in &m.regions.as_slice()[rid.index()].nodes {
+                let kind = m.nodes.as_slice()[nid.index()].kind;
+                if let NodeKind::Apply {
+                    target: ApplyTarget::Direct(target),
+                } = kind
+                {
+                    callees[fidx].push(target.index());
+                }
+                let _ = for_each_child_region(m, kind, |child, _| {
+                    stack.push(child);
+                    Ok(())
+                });
+            }
+        }
+    }
+    let mut visited = vec![0u8; fcount];
+    let mut order = Vec::with_capacity(fcount);
+    for start in 0..fcount {
+        if visited[start] != 0 {
+            continue;
+        }
+        let mut stack = vec![(start, false)];
+        while let Some((fidx, expanded)) = stack.pop() {
+            if expanded {
+                order.push(m.funcs.as_slice()[fidx].body);
+                continue;
+            }
+            if visited[fidx] != 0 {
+                continue;
+            }
+            visited[fidx] = 1;
+            stack.push((fidx, true));
+            for &callee in &callees[fidx] {
+                if visited[callee] == 0 {
+                    stack.push((callee, false));
+                }
+            }
+        }
+    }
+    order
+}
+
+pub(super) fn partition_region_vals(
+    m: &ZirModule,
+    rid: RegionId,
+    params: &[ValueId],
+    vals: FastHashSet<ValueId>,
+) -> (FastHashSet<usize>, FastHashSet<ValueId>) {
+    let param_indices = params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &pv)| vals.contains(&pv).then_some(i))
+        .collect();
+    let outer = vals
+        .into_iter()
+        .filter(|&v| m.values.as_slice()[v.index()].region != rid)
+        .collect();
+    (param_indices, outer)
+}
+
+pub(super) fn check_exposed_outputs(
+    ctx: &ReadCtx<'_>,
+    site: Site,
+    expected_slots: &[Option<usize>],
+    outs: &[ValueId],
+    fallback_val: ValueId,
+    violations: &mut Vec<ConsumeViolation>,
+) {
+    for (j, &slot_spec) in expected_slots.iter().enumerate() {
+        let Some(spec_idx) = slot_spec else {
+            continue;
+        };
+        if outs.get(j).and_then(|&ov| ctx.spec_of(ov)) != Some(spec_idx) {
+            let v = outs.get(j).copied().unwrap_or(fallback_val);
+            ctx.record(
+                violations,
+                spec_idx,
+                ConsumeViolationKind::UnconsumedAtExit,
+                site.rid,
+                site.nid,
+                v,
+            );
+        }
+    }
+}
+
+fn record_slot_mismatch(
+    ctx: &ReadCtx<'_>,
+    site: Site,
+    sa: Option<usize>,
+    sb: Option<usize>,
+    av: Option<ValueId>,
+    bv: Option<ValueId>,
+    violations: &mut Vec<ConsumeViolation>,
+) {
+    if sa != sb
+        && let Some(spec_idx) = sa.or(sb)
+    {
+        let v = if sa.is_some() { av } else { bv }.unwrap_or(ValueId(0));
+        ctx.record(
+            violations,
+            spec_idx,
+            ConsumeViolationKind::BranchConsumptionMismatch,
+            site.rid,
+            site.nid,
+            v,
+        );
+    }
+}
+
+pub(super) fn check_val_slice_agreement(
+    ctx: &ReadCtx<'_>,
+    site: Site,
+    a_vals: &[ValueId],
+    b_vals: &[ValueId],
+    violations: &mut Vec<ConsumeViolation>,
+) {
+    for j in 0..a_vals.len().max(b_vals.len()) {
+        let av = a_vals.get(j).copied();
+        let bv = b_vals.get(j).copied();
+        record_slot_mismatch(
+            ctx,
+            site,
+            av.and_then(|v| ctx.spec_of(v)),
+            bv.and_then(|v| ctx.spec_of(v)),
+            av,
+            bv,
+            violations,
+        );
+    }
+}
+
+pub(super) fn check_slot_agreement(
+    ctx: &ReadCtx<'_>,
+    site: Site,
+    a_specs: &[Option<usize>],
+    b_specs: &[Option<usize>],
+    a_vals: &[ValueId],
+    b_vals: &[ValueId],
+    violations: &mut Vec<ConsumeViolation>,
+) {
+    for j in 0..a_specs.len().max(b_specs.len()) {
+        record_slot_mismatch(
+            ctx,
+            site,
+            a_specs.get(j).copied().flatten(),
+            b_specs.get(j).copied().flatten(),
+            a_vals.get(j).copied(),
+            b_vals.get(j).copied(),
+            violations,
+        );
+    }
+}

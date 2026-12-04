@@ -1,6 +1,8 @@
 //! Parameter-list (including nested tuple-destructuring `TupleParam`) and
 //! call-argument (including `SortArg` `asc`/`desc`) parsing (`syntax.peg:74-79,190-195`).
 
+use zed_intern::SymId;
+
 use crate::ast::{CallArg, DeclId, ExprId, Param, Pat, PatId, SortDir};
 use crate::parser::Parser;
 use crate::token::{Keyword, Token, TokenKind};
@@ -148,17 +150,14 @@ impl Parser<'_> {
         while !self.at(TokenKind::RParen) && !self.at_eof() {
             let err_before = self.errors.len();
             let arg_start = self.current().span;
-            let (label, value, dir) = if matches!(self.peek(), TokenKind::Ident(_))
-                && self.peek_at(1) == TokenKind::Colon
-            {
-                let sym = self.expect_ident("argument name").map(|(s, _)| s);
+            let (label, value, dir) = if let Some(sym) = self.take_call_arg_label() {
                 self.bump(); // `:`
                 let val = if matches!(self.peek(), TokenKind::Comma | TokenKind::RParen) {
                     None
                 } else {
                     Some(self.parse_expr())
                 };
-                (sym, val, None)
+                (Some(sym), val, None)
             } else if let Some(dir) = match self.peek() {
                 TokenKind::Kw(Keyword::Asc) => Some(SortDir::Asc),
                 TokenKind::Kw(Keyword::Desc) => Some(SortDir::Desc),
@@ -186,6 +185,23 @@ impl Parser<'_> {
         }
         self.expect_close("(", open_span, TokenKind::RParen);
         (args, sort_dirs)
+    }
+
+    fn take_call_arg_label(&mut self) -> Option<SymId> {
+        if self.peek_at(1) != TokenKind::Colon {
+            return None;
+        }
+        match self.peek() {
+            TokenKind::Ident(sym) => {
+                self.bump();
+                Some(sym)
+            }
+            TokenKind::Kw(Keyword::Else) => {
+                self.bump();
+                Some(self.interner.intern(Keyword::Else.as_str()))
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn attach_call_sort_dirs(&mut self, expr: ExprId, dirs: &[(u32, SortDir)]) {

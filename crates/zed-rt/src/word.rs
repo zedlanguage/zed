@@ -57,6 +57,48 @@ pub mod builtin_atom {
     pub const INVALID_LIMIT: u32 = 14;
     /// Canonical success status atom (`#ok`).
     pub const OK: u32 = 15;
+    /// Bounded port buffer rejected a push under `#full` overflow policy (`#full`).
+    pub const FULL: u32 = 16;
+    /// Circuit breaker is open and fast-failed the port operation (`#breakerOpen`).
+    pub const BREAKER_OPEN: u32 = 17;
+    /// Port resilience policy or store catalog violated its declared contract (`#contractMismatch`).
+    pub const CONTRACT_MISMATCH: u32 = 18;
+    /// Transactional store write violated a uniqueness constraint (`#collision`).
+    pub const COLLISION: u32 = 19;
+    /// Canonical `IoReason` atom alias for `#notFound` (reuses [`NOT_FOUND`]).
+    pub const IO_NOT_FOUND: u32 = NOT_FOUND;
+    /// Target path is not a regular file (`#notAFile`, `design/03-06 §6.2`).
+    pub const IO_NOT_A_FILE: u32 = 20;
+    /// Target path component is not a directory (`#notADirectory`).
+    pub const IO_NOT_A_DIRECTORY: u32 = 21;
+    /// Operating system denied the requested file or port operation (`#denied`).
+    pub const IO_DENIED: u32 = 22;
+    /// Target file or directory already exists (`#exists`).
+    pub const IO_EXISTS: u32 = 23;
+    /// Resource or device is transiently busy (`#busy`, retryable).
+    pub const IO_BUSY: u32 = 24;
+    /// Underlying filesystem or quota has no remaining space (`#noSpace`).
+    pub const IO_NO_SPACE: u32 = 25;
+    /// Operating-system descriptor or resource limit reached (`#limit`, retryable).
+    pub const IO_LIMIT: u32 = 26;
+    /// File, message, or payload exceeds OS size limits (`#tooLarge`).
+    pub const IO_TOO_LARGE: u32 = 27;
+    /// Malformed or illegal OS path or filename (`#badName`).
+    pub const IO_BAD_NAME: u32 = 28;
+    /// Target binary cannot be executed (`#notExecutable`).
+    pub const IO_NOT_EXECUTABLE: u32 = 29;
+    /// Remote peer actively refused the connection (`#refused`, retryable).
+    pub const IO_REFUSED: u32 = 30;
+    /// Network or host destination is unreachable (`#unreachable`, retryable).
+    pub const IO_UNREACHABLE: u32 = 31;
+    /// Established connection or pipe was lost mid-transfer (`#lost`, retryable).
+    pub const IO_LOST: u32 = 32;
+    /// Hardware or underlying I/O device error (`#deviceError`).
+    pub const IO_DEVICE_ERROR: u32 = 33;
+    /// Requested OS operation is unsupported on this host or filesystem (`#unsupported`).
+    pub const IO_UNSUPPORTED: u32 = 34;
+    /// Unclassified OS error carrying its numeric platform code (`#other(code: int)`).
+    pub const IO_OTHER: u32 = 35;
 }
 
 /// C-ABI 16-byte tagged value word passed between generated native code and `zed-rt`.

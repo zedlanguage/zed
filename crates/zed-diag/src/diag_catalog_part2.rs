@@ -12,7 +12,7 @@ const LOCAL: RepairSafety = RepairSafety::LocalControlOrFallback;
 const API: RepairSafety = RepairSafety::ApiChanging;
 const CAP: RepairSafety = RepairSafety::CapabilityOrTargetChanging;
 
-pub(crate) const RULES_PART2: [RuleExplain; 43] = [
+pub(crate) const RULES_PART2: [RuleExplain; 44] = [
     RuleExplain {
         code: "E_OVERLOAD_OVERLAP",
         title: "Incomparable overlapping overloads",
@@ -372,6 +372,16 @@ pub(crate) const RULES_PART2: [RuleExplain; 43] = [
         bad_example: "f() -> int = nope;",
         good_example: "Declare `nope` or fix the identifier spelling.",
         typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_UNCONSUMED_RESOURCE",
+        title: "Unconsumed or aliased linear `mustConsume` resource",
+        severity: ERR,
+        summary: "A value carrying `with mustConsume(by:, else:)` was dropped without calling one of its declared consumers, or was consumed more than once; `with onAbort(fn)` runs only during abnormal stop-release and never satisfies normal exit.",
+        spec_ref: "design/05-compilation-and-runtime/06-ffi-and-interoperability.md §4.1",
+        bad_example: "tx = beginTxn(db); 42",
+        good_example: "tx = beginTxn(db); commit(tx)",
+        typical_safety: LOCAL,
     },
     RuleExplain {
         code: "E_UNDISCRIMINATED_PAT",

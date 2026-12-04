@@ -3,6 +3,9 @@
 //! aliasing, packing, or replaying across `Gamma`, `ElseHandle`, `Theta`, `Lambda`,
 //! direct `Apply`, `LoadParam`, `Prim`, `Return`, and root `ConstVal::Unit` minting.
 
+pub(crate) mod consume;
+mod consume_ctrl;
+mod consume_graph;
 mod state_graph;
 
 use zed_ds::Id;

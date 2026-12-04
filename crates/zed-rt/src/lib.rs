@@ -92,6 +92,8 @@ mod pmap_balance;
 mod pmap_ops;
 mod pmap_remove;
 mod port_cap;
+mod port_io_reason;
+pub mod port_types;
 pub mod ports;
 pub mod pset;
 pub mod pvec;
@@ -187,6 +189,11 @@ pub use patch::{
     SplicePosSummary, SpliceShiftEntry, UpdateFn, compute_splice_shifts, fold_ranked_edits,
     patch_pam_tree, patch_pam_tree_budgeted, patch_pam_tree_by_budgeted, patch_pmap_owned,
     patch_pvec_owned, splice_pvec_owned,
+};
+pub use port_types::{
+    CommitStrength, CommutesClass, FailureAction, IoReason, IoReasonFault, OverflowPolicy, PortAck,
+    PortDescriptor, PortDescriptorError, PortDirection, PortKind, PurityRegionTag,
+    ResourceConsumeContract, ResourceContractError, StreamDescriptor, retry_on_eintr,
 };
 pub use ports::{
     ClockReading, DurableWrite, MemoryPortHost, PortCaps, PortError, RtPortHost, StdPortHost,
