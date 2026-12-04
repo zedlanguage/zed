@@ -5,7 +5,7 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 12d (5/10 Rings Complete: R0–R4 100% Done! 43/66 Macro Goals, 194/302 Tasks; Ring R5 active [R5-02a & R5-01a 100% Done! R5-01b/codec-trait active; R5-03/ddg-rt-wave Done, ddg-zir-ir active!] while pipelining off-DAG R0–R3-02h R7 [DRV+CHK sealed, ZIR+XTASK active], R3 R3 [T2+T1a+T3 sealed, T1b active], R4 R1 [T1–T6a sealed, T6b final track active]; Historical #1077 Audit Backfills 12/12 100% Sealed!)
+Current wave: Wave 12d (5/10 Rings Complete: R0–R4 100% Done! 43/67 Macro Goals, 194/307 Tasks; Ring R5 active [R5-02a & R5-01a 100% Done! R5-01b/codec-trait active; R5-03/ddg-rt-wave Done, ddg-zir-ir active!] while pipelining off-DAG R0–R3-02h R7 [DRV+CHK sealed, ZIR+XTASK active], R3 R3 [T2+T1a+T3 sealed, T1b active], R4 R1 [T1–T6a sealed, T6b final track active]; Historical #1077 Audit Backfills 12/12 100% Sealed!)
 
 ## Status
 
@@ -131,6 +131,7 @@ Current wave: Wave 12d (5/10 Rings Complete: R0–R4 100% Done! 43/66 Macro Goal
 | 38 | R9-02b | R9 MLIR/LLVM optimizing backend and GPU/distributed execution targets | L | yes | R9-00 | `zed/` |
 | 39 | R9-01b | R9 interactive REPL/script runner, zedc doc, and live sketchbook/debugger | M | no | R9-01a | `zed/` |
 | 39 | R9-02c | R9 Ring-2 ecosystem libraries, pure-Zed native lowering, and flagship real-world applications | L | yes | R9-02b | `zed/`, `libzed/` |
+| 40 | R9-01c | R9 interactive breadth-first user documentation site: showcase overview, topic/sub-topic treeview, live in-place editable Wasm examples with real-time outputs and guided experiments, multi-level Map colspan table visualizers, and graphical visualizers | L | no | R9-01b, R9-02a | `docs/site/`, `zed/tooling/docs_site.zed` |
 
 ## Module sub-DAGs
 
@@ -433,6 +434,11 @@ Current wave: Wave 12d (5/10 Rings Complete: R0–R4 100% Done! 43/66 Macro Goal
 | R9-01b | live-debug | Time-travel Replay/Continue live edit debugger and visual keypath provenance inspector (surfacing debug-only --debug-nan-origin numerical stage provenance) | repl-script | `zed/tooling/live_debug.zed` |
 | R9-01b | sketch-ide | VS Code extension, visual DAG margin, live documents, and interactive sketchbook notebooks | live-debug | `zed/tooling/sketchbook.zed` |
 | R9-01b | tooling-suite | End-to-end REPL, Replay/Continue edit-reuse, doc, and coverage regression tests | doc-cover, sketch-ide | `zed/tooling/tooling_tests.zed` |
+| R9-01c | docs-curriculum | Design breadth-first-search (BFS) user documentation curriculum and collapsible topic/sub-topic treeview opening with a showcase of Zed's unique strengths and advantages over other languages, prioritizing rapid-productivity essentials first and placing the deepest esoteric internals last | none | `docs/site/toc.json`, `zed/tooling/docs_site.zed` |
+| R9-01c | docs-live-runner | Build live real-time client-side browser execution harness over the R9-02a Wasm Zed0 compiler and R9-01b live evaluator so every code example is editable in-place with instant output updates, type/domain/unit inlays, closed repair menus, and reset controls | none | `docs/site/runtime/` |
+| R9-01c | docs-visualizers | Build interactive visualizers including a hierarchical multi-level Map/family HTML table renderer using colspan to group items higher in the keypath plus graphical visualizers for DAGs, wavefronts, frame rings, DBSP waves, persistent trees, type/domain lattices, tensors, and units | docs-live-runner | `docs/site/visualizers/` |
+| R9-01c | docs-content | Author thorough BFS user documentation covering all Zed features from showcase overview and quickstart fundamentals through advanced internals with editable live examples and explicit guided in-place experimentation prompts illustrating syntax, semantics, and interesting behavior | docs-curriculum, docs-visualizers | `docs/site/pages/` |
+| R9-01c | docs-verify | Automated doc-site verification suite (zedc doc --test and Wasm-vs-kernel oracle parity) checking all interactive examples, colspan multi-level map tables, graphical visualizers, treeview/anchor integrity, and responsive real-time edit latency | docs-content | `docs/site/tests/` |
 | R9-02c | pure-zed-be | Pure-Zed x86-64 and ARM64 instruction selection, register allocation, Patchable UnitImages, and ELF/Mach-O emission removing Cranelift | none | `zed/backend/native_x64.zed`, `zed/backend/native_arm64.zed` |
 | R9-02c | ring2-crypto | Ring-2 standard libraries including @cryptosafe constant-time primitives, HTTP/TLS, JSON/Protobuf, and math | none | `zed/lib/crypto.zed`, `zed/lib/net.zed` |
 | R9-02c | self-proofs | Machine-checked checker self-proofs (including self-hosted TraceOrderCert against Lean 4 --trust=0 sound_trace_order_cert), static single-binary release packaging, and LLVM differential oracle | pure-zed-be | `zed/verify/self_proofs.zed` |
