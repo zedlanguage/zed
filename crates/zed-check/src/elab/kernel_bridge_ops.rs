@@ -6,13 +6,11 @@ use zed_syntax::ast::{BinOp, BindTarget, CallArg, Expr, ExprId, RangeKind, Type 
 use zed_types::{TypeNode, is_subtype};
 
 use crate::coll_ops::CollectionOp;
-use crate::elab::ElabError;
 use crate::elab::block_plan::BlockStmtSlice;
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_coll::{KCollStep, enter_kcoll_op, run_kcoll_step};
 use crate::elab::kernel_bridge_flow::{
-    enter_kblock, enter_kcall, enter_klambda, enter_kselected_call, eval_karg, finish_kblock,
-    finish_kcall,
+    enter_kcall, enter_klambda, enter_kselected_call, eval_karg, finish_kblock, finish_kcall,
 };
 use crate::elab::kernel_bridge_pat::{
     bind_else_pat_syms, bind_kpat_syms, finish_kelse, finish_kmatch,
@@ -29,6 +27,8 @@ use crate::elab::kernel_bridge_step::{
     KStep, drain_terms, finish_kbinary, finish_kis, finish_kshort, finish_kunary, pop_term,
 };
 use crate::elab::lower_local_decl::enter_klambda_impl;
+use crate::elab::lower_local_decl::order::{enter_kblock_ordered, eval_kpun_arg};
+use crate::elab::{ArgSource, ElabError};
 
 pub(crate) fn lower_compound_kexpr(
     ctx: &mut KernelLowerer<'_>,
@@ -185,7 +185,7 @@ fn lower_kctrl_expr(
             Ok(())
         }
         Expr::Lambda { params, body } => enter_klambda(ctx, &params, body, span, work),
-        Expr::Block { tail, .. } => enter_kblock(
+        Expr::Block { tail, .. } => enter_kblock_ordered(
             ctx,
             BlockStmtSlice::full(ctx.ast, eid),
             tail,
@@ -324,26 +324,9 @@ pub(crate) fn run_k_ctrl_step(
             tail,
             prefix_discard,
             span,
-        } => enter_kblock(ctx, stmts, tail, prefix_discard, span, work),
+        } => enter_kblock_ordered(ctx, stmts, tail, prefix_discard, span, work),
+        KStep::EvalArg(ArgSource::Pun { sym, span }) => eval_kpun_arg(ctx, sym, span, work, vals),
         KStep::EvalArg(src) => eval_karg(ctx, src, work, vals),
-        KStep::PushNonTail => {
-            ctx.non_tail_depth += 1;
-            Ok(())
-        }
-        KStep::PopNonTail => {
-            ctx.non_tail_depth = ctx.non_tail_depth.saturating_sub(1);
-            Ok(())
-        }
-        KStep::PushScopeMark => {
-            ctx.scope_marks.push(ctx.sym_undo.len());
-            Ok(())
-        }
-        KStep::PopScopeMark => {
-            if let Some(mark) = ctx.scope_marks.pop() {
-                ctx.rollback_scope(mark);
-            }
-            Ok(())
-        }
         KStep::BindKStmt { targets, span } => bind_k_stmt(ctx, &targets, span),
         KStep::BindLocalSym { name, synth } => {
             ctx.bind_scope(name, synth);
@@ -413,6 +396,24 @@ fn finish_kterm_step(
     vals: &mut Vec<TermId>,
 ) -> Result<(), ElabError> {
     match step {
+        KStep::PushNonTail => {
+            ctx.non_tail_depth += 1;
+            Ok(())
+        }
+        KStep::PopNonTail => {
+            ctx.non_tail_depth = ctx.non_tail_depth.saturating_sub(1);
+            Ok(())
+        }
+        KStep::PushScopeMark => {
+            ctx.scope_marks.push(ctx.sym_undo.len());
+            Ok(())
+        }
+        KStep::PopScopeMark => {
+            if let Some(mark) = ctx.scope_marks.pop() {
+                ctx.rollback_scope(mark);
+            }
+            Ok(())
+        }
         KStep::FinishUnary { op, span } => finish_kunary(ctx, op, span, vals),
         KStep::FinishBinary { op, use_fdiv, span } => finish_kbinary(ctx, op, use_fdiv, span, vals),
         KStep::FinishShortCircuit { is_and, span } => finish_kshort(ctx, is_and, span, vals),
@@ -465,19 +466,29 @@ fn finish_kterm_step(
             prev_non_tail,
             self_rec_sym,
             span,
-        } => {
-            let body = pop_term(vals);
-            ctx.rollback_scope(mark);
-            ctx.non_tail_depth = prev_non_tail;
-            let arity = params.len();
-            let raw = ctx.arena.alloc_spanned(Term::Lambda { params, body }, span);
-            let lam = match self_rec_sym {
-                Some(sym) => wrap_z_combinator(ctx, sym, raw, arity, span),
-                None => raw,
-            };
-            vals.push(lam);
-            Ok(())
-        }
+        } => finish_klambda(ctx, params, mark, prev_non_tail, self_rec_sym, span, vals),
         _ => Ok(()),
     }
+}
+
+fn finish_klambda(
+    ctx: &mut KernelLowerer<'_>,
+    params: Vec<zed_intern::SymId>,
+    mark: usize,
+    prev_non_tail: u32,
+    self_rec_sym: Option<zed_intern::SymId>,
+    span: Span,
+    vals: &mut Vec<TermId>,
+) -> Result<(), ElabError> {
+    let body = pop_term(vals);
+    ctx.rollback_scope(mark);
+    ctx.non_tail_depth = prev_non_tail;
+    let arity = params.len();
+    let raw = ctx.arena.alloc_spanned(Term::Lambda { params, body }, span);
+    let lam = match self_rec_sym {
+        Some(sym) => wrap_z_combinator(ctx, sym, raw, arity, span),
+        None => raw,
+    };
+    vals.push(lam);
+    Ok(())
 }

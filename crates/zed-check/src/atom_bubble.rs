@@ -38,6 +38,32 @@ impl AtomBubblePolicy {
             Self::AllExcept(allowed) => !allowed.contains(&tag),
         }
     }
+
+    /// Returns the pointwise union of two bubbling policies (`self || other`).
+    #[must_use]
+    pub(crate) fn union_with(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::None, p) | (p, Self::None) => p.clone(),
+            (Self::OnlyTags(a), Self::OnlyTags(b)) => {
+                let mut tags = a.clone();
+                tags.extend_from_slice(b);
+                tags.sort_unstable();
+                tags.dedup();
+                Self::OnlyTags(tags)
+            }
+            (Self::AllExcept(a), Self::AllExcept(b)) => {
+                Self::AllExcept(a.iter().copied().filter(|t| b.contains(t)).collect())
+            }
+            (Self::AllExcept(allowed), Self::OnlyTags(extra))
+            | (Self::OnlyTags(extra), Self::AllExcept(allowed)) => Self::AllExcept(
+                allowed
+                    .iter()
+                    .copied()
+                    .filter(|t| !extra.contains(t))
+                    .collect(),
+            ),
+        }
+    }
 }
 
 /// Computes `(arg_is_str, identity_ok)` for prelude call lowering after
@@ -214,7 +240,10 @@ fn split_tagged_atom_arg(
 
 /// Extracts all atom member types that `merge_failure_atoms` may flatten out of
 /// `#errs(payload)` (flattening occurs strictly iff `payload` is a non-empty
-/// `Set` whose elements are all atoms).
+/// `Set` or identity `Map` `k -> k` whose elements/keys are all atoms).
+///
+/// Soundly over-approximates intersections by traversing each operand and
+/// unfolds recursive `TypeNode::Mu` binders via the arena's one-step cache.
 fn collect_errs_set_atoms(arena: &mut TypeArena, payload: TypeId, out: &mut Vec<TypeId>) {
     let mut seen = FastHashSet::default();
     let mut stack = vec![payload];
@@ -222,16 +251,38 @@ fn collect_errs_set_atoms(arena: &mut TypeArena, payload: TypeId, out: &mut Vec<
         if !seen.insert(cur) || !arena.carriers(cur).contains(Carrier::Set) {
             continue;
         }
-        match arena.get(cur).cloned() {
+        match arena.get(cur) {
             Some(TypeNode::Set(inner)) => {
-                let inner_atoms = extract_atoms(arena, inner);
+                let inner_atoms = extract_atoms(arena, *inner);
                 if inner_atoms != arena.never {
                     out.push(inner_atoms);
                 }
             }
+            // `Set(T)` denotes partial self-maps `T ->? T` (`design/04-01 §4.3`),
+            // so identity-capable morphisms and unary functions flatten keys in
+            // `domain & codomain`.
+            Some(TypeNode::Morphism {
+                permission, val, ..
+            }) => {
+                let keys = arena.inter([*permission, *val]);
+                let key_atoms = extract_atoms(arena, keys);
+                if key_atoms != arena.never {
+                    out.push(key_atoms);
+                }
+            }
+            Some(TypeNode::Fn { params, ret }) if params.len() == 1 => {
+                let keys = arena.inter([params[0], *ret]);
+                let key_atoms = extract_atoms(arena, keys);
+                if key_atoms != arena.never {
+                    out.push(key_atoms);
+                }
+            }
             Some(TypeNode::Union(ms) | TypeNode::Inter(ms)) => stack.extend(ms.iter().copied()),
-            Some(TypeNode::Diff(lhs, _)) => stack.push(lhs),
-            Some(TypeNode::Any | TypeNode::Neg(_)) => out.push(arena.any_atom),
+            Some(TypeNode::Diff(lhs, _)) => stack.push(*lhs),
+            Some(TypeNode::Mu { .. }) => {
+                stack.push(arena.unfolded_mu(cur).unwrap_or(arena.any));
+            }
+            Some(TypeNode::Any | TypeNode::Neg(_) | TypeNode::MuVar(_)) => out.push(arena.any_atom),
             _ => {}
         }
     }
@@ -274,13 +325,17 @@ pub fn merge_operand_atoms(
         if !seen.insert(cur) {
             continue;
         }
-        match arena.get(cur).cloned() {
+        match arena.get(cur) {
             Some(TypeNode::Union(ms) | TypeNode::Inter(ms)) => stack.extend(ms.iter().copied()),
-            Some(TypeNode::Diff(lhs, _)) => stack.push(lhs),
-            Some(TypeNode::AtomPayload { tag, payload }) if tag == errs_sym => {
+            Some(TypeNode::Diff(lhs, _)) => stack.push(*lhs),
+            Some(TypeNode::Mu { body, .. }) => {
+                stack.push(arena.unfolded_mu(cur).unwrap_or(*body));
+            }
+            Some(TypeNode::AtomPayload { tag, payload }) if *tag == errs_sym => {
+                let pay = *payload;
                 elem_parts.push(cur);
                 let mut unwrapped = Vec::new();
-                collect_errs_set_atoms(arena, payload, &mut unwrapped);
+                collect_errs_set_atoms(arena, pay, &mut unwrapped);
                 for inner in unwrapped {
                     with_bare.push(inner);
                     stack.push(inner);
@@ -305,127 +360,135 @@ mod tests {
 
     #[test]
     fn prelude_flags_and_split_edge_cases_cover_all_branches() {
-        let mut arena = TypeArena::new();
-        let (int_ty, str_ty, f64_ty, f32_ty) =
-            (arena.int_ty, arena.str_ty, arena.f64_ty, arena.f32_ty);
+        let mut a = TypeArena::new();
+        let (int_ty, str_ty, f64_ty, f32_ty) = (a.int_ty, a.str_ty, a.f64_ty, a.f32_ty);
         let (ok, bad) = (SymId(1), SymId(2));
-        let ok_ty = arena.atom(ok);
-        let bad_ty = arena.atom(bad);
-
-        assert_eq!(prelude_arg_flags(&arena, "int", None), (false, false));
-        assert_eq!(
-            prelude_arg_flags(&arena, "int", Some(int_ty)),
-            (false, true)
-        );
-        assert_eq!(
-            prelude_arg_flags(&arena, "f64", Some(f64_ty)),
-            (false, true)
-        );
-        assert_eq!(
-            prelude_arg_flags(&arena, "f32", Some(f32_ty)),
-            (false, true)
-        );
-        assert_eq!(
-            prelude_arg_flags(&arena, "len", Some(str_ty)),
-            (true, false)
-        );
-
-        // Pure non-atom and mismatched pure carrier return None.
-        assert!(split_arg_atoms(&mut arena, int_ty, int_ty).is_none());
-        let str_or_bad = arena.union([str_ty, bad_ty]);
-        assert!(split_arg_atoms(&mut arena, str_or_bad, int_ty).is_none());
-
-        // All tagged atoms already accepted -> None.
-        let int_or_ok = arena.union([int_ty, ok_ty]);
-        assert!(split_arg_atoms(&mut arena, int_or_ok, int_or_ok).is_none());
-
-        // Diff over AnyAtom exercises TypeNode::Diff and non-atom skip in has_any_atom_carrier.
-        let any_atom = arena.any_atom;
-        let diff_atoms = arena.diff(any_atom, bad_ty);
-        assert!(has_any_atom_carrier(&arena, diff_atoms));
-        let int_or_diff = arena.union([int_ty, diff_atoms]);
-        assert!(has_any_atom_carrier(&arena, int_or_diff));
-        let split = split_arg_atoms(&mut arena, int_or_diff, int_ty);
-        assert!(matches!(split, Some((_, _, AtomBubblePolicy::AllExcept(v))) if v.is_empty()));
-
-        // Inter of AnyAtom with a single tag universe accepted by expected_ty -> disallowed empty -> None.
-        let ok_all = atom_tag_universe(&mut arena, ok);
-        let only_ok_via_any = arena.inter([any_atom, ok_all]);
-        let arg_inter = arena.union([int_ty, only_ok_via_any]);
-        let exp_ok_all = arena.union([int_ty, ok_all]);
-        assert!(split_arg_atoms(&mut arena, arg_inter, exp_ok_all).is_none());
+        let (ok_ty, bad_ty, any_atom) = (a.atom(ok), a.atom(bad), a.any_atom);
+        for (name, ty, exp) in [
+            ("int", None, (false, false)),
+            ("int", Some(int_ty), (false, true)),
+            ("f64", Some(f64_ty), (false, true)),
+            ("f32", Some(f32_ty), (false, true)),
+            ("len", Some(str_ty), (true, false)),
+        ] {
+            assert_eq!(prelude_arg_flags(&a, name, ty), exp);
+        }
+        assert!(split_arg_atoms(&mut a, int_ty, int_ty).is_none());
+        let str_or_bad = a.union([str_ty, bad_ty]);
+        assert!(split_arg_atoms(&mut a, str_or_bad, int_ty).is_none());
+        let int_or_ok = a.union([int_ty, ok_ty]);
+        assert!(split_arg_atoms(&mut a, int_or_ok, int_or_ok).is_none());
+        let diff_atoms = a.diff(any_atom, bad_ty);
+        let int_or_diff = a.union([int_ty, diff_atoms]);
+        assert!(has_any_atom_carrier(&a, diff_atoms) && has_any_atom_carrier(&a, int_or_diff));
+        let sp = split_arg_atoms(&mut a, int_or_diff, int_ty);
+        assert!(matches!(sp, Some((_, _, AtomBubblePolicy::AllExcept(v))) if v.is_empty()));
+        let ok_all = atom_tag_universe(&mut a, ok);
+        let only_ok = a.inter([any_atom, ok_all]);
+        let arg_i = a.union([int_ty, only_ok]);
+        let exp_i = a.union([int_ty, ok_all]);
+        assert!(split_arg_atoms(&mut a, arg_i, exp_i).is_none());
     }
 
     #[test]
     fn merge_operand_atoms_covers_all_collapse_and_errs_branches() {
-        let mut arena = TypeArena::new();
-        let (int_ty, any_atom) = (arena.int_ty, arena.any_atom);
+        let mut a = TypeArena::new();
+        let (int_ty, any_atom) = (a.int_ty, a.any_atom);
         let (ok, bad, errs) = (SymId(1), SymId(2), SymId(99));
-        let ok_ty = arena.atom(ok);
-        let bad_ty = arena.atom(bad);
-        assert_eq!(merge_operand_atoms(&mut arena, errs, &[]), arena.never);
-        assert_eq!(merge_operand_atoms(&mut arena, errs, &[ok_ty]), ok_ty);
+        let (ok_ty, bad_ty) = (a.atom(ok), a.atom(bad));
+        let sub = |ar: &TypeArena, l, r| is_subtype(ar, l, r).unwrap_or(false);
+        assert_eq!(merge_operand_atoms(&mut a, errs, &[]), a.never);
+        assert_eq!(merge_operand_atoms(&mut a, errs, &[ok_ty]), ok_ty);
+        assert_eq!(merge_operand_atoms(&mut a, errs, &[ok_ty, ok_ty]), ok_ty);
+        let u_ob = a.union([ok_ty, bad_ty]);
+        let set_ob = a.set(u_ob);
+        let errs_ob = a.atom_payload(errs, set_ob);
         assert_eq!(
-            merge_operand_atoms(&mut arena, errs, &[ok_ty, ok_ty]),
-            ok_ty
+            merge_operand_atoms(&mut a, errs, &[ok_ty, bad_ty]),
+            a.union([ok_ty, bad_ty, errs_ob])
         );
-        let merged = merge_operand_atoms(&mut arena, errs, &[ok_ty, bad_ty]);
-        let u_ob = arena.union([ok_ty, bad_ty]);
-        let set_ob = arena.set(u_ob);
-        let errs_ob = arena.atom_payload(errs, set_ob);
-        let exp_merged = arena.union([ok_ty, bad_ty, errs_ob]);
-        assert_eq!(merged, exp_merged);
-        let set_ok = arena.set(ok_ty);
-        let errs_ok_only = arena.atom_payload(errs, set_ok);
+        let (set_ok, set_bad) = (a.set(ok_ty), a.set(bad_ty));
+        let errs_ok = a.atom_payload(errs, set_ok);
+        assert_eq!(merge_operand_atoms(&mut a, errs, &[errs_ok]), errs_ok);
+        let u_eo = a.union([errs_ok, ok_ty]);
+        let set_eo = a.set(u_eo);
+        let errs_eo = a.atom_payload(errs, set_eo);
+        let exp_eo = a.union([errs_ok, ok_ty, errs_eo]);
+        assert_eq!(merge_operand_atoms(&mut a, errs, &[errs_ok, ok_ty]), exp_eo);
         assert_eq!(
-            merge_operand_atoms(&mut arena, errs, &[errs_ok_only]),
-            errs_ok_only
-        );
-        // `#errs(Set(#ok)) + #ok` may unwrap `{#ok}` -> `#ok` OR keep empty `{}` opaque
-        // as `#errs({#errs({}), #ok})`.
-        let u_eo = arena.union([errs_ok_only, ok_ty]);
-        let set_eo = arena.set(u_eo);
-        let errs_eo = arena.atom_payload(errs, set_eo);
-        let exp_eo = arena.union([errs_ok_only, ok_ty, errs_eo]);
-        assert_eq!(
-            merge_operand_atoms(&mut arena, errs, &[errs_ok_only, ok_ty]),
+            merge_operand_atoms(&mut a, errs, &[errs_ok, errs_ok]),
             exp_eo
         );
+        let errs_ns = a.atom_payload(errs, int_ty);
+        let u_ns = a.union([errs_ns, bad_ty]);
+        let set_ns = a.set(u_ns);
+        let wrap_ns = a.atom_payload(errs, set_ns);
         assert_eq!(
-            merge_operand_atoms(&mut arena, errs, &[errs_ok_only, errs_ok_only]),
-            exp_eo
+            merge_operand_atoms(&mut a, errs, &[errs_ns, bad_ty]),
+            a.union([errs_ns, bad_ty, wrap_ns])
         );
-        // Non-set `#errs(int)` never unwraps to bare atoms; stays opaque in `#errs(Set(...))`.
-        let errs_non_set = arena.atom_payload(errs, int_ty);
-        let merged_non_set = merge_operand_atoms(&mut arena, errs, &[errs_non_set, bad_ty]);
-        let u_ns = arena.union([errs_non_set, bad_ty]);
-        let set_ns = arena.set(u_ns);
-        let errs_ns = arena.atom_payload(errs, set_ns);
-        assert_eq!(merged_non_set, arena.union([errs_non_set, bad_ty, errs_ns]));
-        // `#errs(Set(#ok) | Set(#bad))` and `#errs(Any)` unwrap bare atoms into `with_bare`.
-        let set_bad = arena.set(bad_ty);
-        let union_sets = arena.union([set_ok, set_bad]);
-        let errs_union_sets = arena.atom_payload(errs, union_sets);
-        let merged_us = merge_operand_atoms(&mut arena, errs, &[errs_union_sets, errs_union_sets]);
-        assert!(is_subtype(&arena, ok_ty, merged_us).unwrap_or(false));
-        assert!(is_subtype(&arena, bad_ty, merged_us).unwrap_or(false));
-        let any_ty = arena.any;
-        let errs_any_pay = arena.atom_payload(errs, any_ty);
-        let merged_any = merge_operand_atoms(&mut arena, errs, &[errs_any_pay, errs_any_pay]);
-        assert!(is_subtype(&arena, any_atom, merged_any).unwrap_or(false));
-        // `Diff` and `Inter` on `#errs` payload and operand unwrap cleanly too.
-        let diff_set = arena.diff(union_sets, set_bad);
-        let errs_diff = arena.atom_payload(errs, diff_set);
-        let merged_diff = merge_operand_atoms(&mut arena, errs, &[errs_diff, errs_diff]);
-        assert!(is_subtype(&arena, ok_ty, merged_diff).unwrap_or(false));
-        let inter_op = arena.inter([errs_union_sets, any_atom]);
-        let diff_op = arena.diff(errs_ok_only, bad_ty);
-        let merged_id = merge_operand_atoms(&mut arena, errs, &[inter_op, diff_op]);
-        assert!(is_subtype(&arena, ok_ty, merged_id).unwrap_or(false));
-        // `#errs(Set(int))` contains no atoms and must never unwrap `int`.
-        let set_int = arena.set(int_ty);
-        let errs_set_int = arena.atom_payload(errs, set_int);
-        let merged_si = merge_operand_atoms(&mut arena, errs, &[errs_set_int, errs_set_int]);
-        assert!(!is_subtype(&arena, int_ty, merged_si).unwrap_or(true));
+        let union_sets = a.union([set_ok, set_bad]);
+        let errs_us = a.atom_payload(errs, union_sets);
+        let m_us = merge_operand_atoms(&mut a, errs, &[errs_us, errs_us]);
+        assert!(sub(&a, ok_ty, m_us) && sub(&a, bad_ty, m_us));
+        let errs_any = a.atom_payload(errs, a.any);
+        let m_any = merge_operand_atoms(&mut a, errs, &[errs_any, errs_any]);
+        assert!(sub(&a, any_atom, m_any));
+        let diff_set = a.diff(union_sets, set_bad);
+        let errs_diff = a.atom_payload(errs, diff_set);
+        let m_diff = merge_operand_atoms(&mut a, errs, &[errs_diff, errs_diff]);
+        assert!(sub(&a, ok_ty, m_diff));
+        let inter_op = a.inter([errs_us, any_atom]);
+        let diff_op = a.diff(errs_ok, bad_ty);
+        let m_id = merge_operand_atoms(&mut a, errs, &[inter_op, diff_op]);
+        assert!(sub(&a, ok_ty, m_id));
+        let set_int = a.set(int_ty);
+        let errs_si = a.atom_payload(errs, set_int);
+        let m_si = merge_operand_atoms(&mut a, errs, &[errs_si, errs_si]);
+        assert!(!sub(&a, int_ty, m_si));
+    }
+
+    #[test]
+    fn errs_mu_self_map_and_policy_union_cover_all_branches() {
+        let mut a = TypeArena::new();
+        let (ok, bad, errs) = (SymId(1), SymId(2), SymId(99));
+        let (ok_ty, any_atom) = (a.atom(ok), a.any_atom);
+        let sub = |ar: &TypeArena, l, r| is_subtype(ar, l, r).unwrap_or(false);
+        let set_ok = a.set(ok_ty);
+        let mv = a.mu_var(0);
+        let more = a.atom_payload(bad, mv);
+        let body = a.union([set_ok, more]);
+        let mu_ty = a.mu(None, body).expect("productive mu");
+        let e_mu = a.atom_payload(errs, mu_ty);
+        let m_mu = merge_operand_atoms(&mut a, errs, &[e_mu, e_mu]);
+        assert!(sub(&a, ok_ty, m_mu));
+        let e_mv = a.atom_payload(errs, mv);
+        let m_mv = merge_operand_atoms(&mut a, errs, &[e_mv, e_mv]);
+        assert!(sub(&a, any_atom, m_mv));
+        let map_ty = a.map(ok_ty, ok_ty);
+        let e_map = a.atom_payload(errs, map_ty);
+        let m_map = merge_operand_atoms(&mut a, errs, &[e_map, e_map]);
+        assert!(sub(&a, ok_ty, m_map));
+        let fn_ty = a.func(vec![ok_ty], ok_ty);
+        let e_fn = a.atom_payload(errs, fn_ty);
+        let m_fn = merge_operand_atoms(&mut a, errs, &[e_fn, e_fn]);
+        assert!(sub(&a, ok_ty, m_fn));
+        let (p0, pa, pb) = (
+            AtomBubblePolicy::None,
+            AtomBubblePolicy::OnlyTags(vec![ok]),
+            AtomBubblePolicy::OnlyTags(vec![bad]),
+        );
+        let (ae_ab, ae_b) = (
+            AtomBubblePolicy::AllExcept(vec![ok, bad]),
+            AtomBubblePolicy::AllExcept(vec![bad]),
+        );
+        assert_eq!(p0.union_with(&pa), pa);
+        assert_eq!(
+            pa.union_with(&pb),
+            AtomBubblePolicy::OnlyTags(vec![ok, bad])
+        );
+        assert_eq!(ae_ab.union_with(&ae_b), ae_b);
+        assert_eq!(ae_ab.union_with(&pa), ae_b);
+        assert_eq!(pa.union_with(&ae_ab), ae_b);
     }
 }

@@ -15,6 +15,7 @@ use zed_types::{
 use crate::diag::{E_DUPLICATE_FIELD, E_UNKNOWN_FIELD};
 use crate::env::TypeEnv;
 use crate::infer::{CheckInputs, CheckMode, Step, record};
+use crate::infer_step::PunSite;
 use crate::record::WithNode;
 use crate::record_ctor::{
     build_with_tree, field_ident_span, suggest_field_typo_repairs, with_path_segment_span,
@@ -122,7 +123,7 @@ fn enter_record_lit(
         field_meta,
         span,
     });
-    for f in fields.iter().rev() {
+    for (idx, f) in fields.iter().enumerate().rev() {
         let fmode = expected_pure
             .and_then(|exp| record_field_type(&mut env.arena, exp, f.name))
             .map_or(CheckMode::Synth, CheckMode::Check);
@@ -132,9 +133,12 @@ fn enter_record_lit(
                 mode: fmode,
             });
         } else {
+            let fidx = u32::try_from(idx).unwrap_or(u32::MAX);
             work.push(Step::EvalPunArg {
                 name: f.name,
                 span: f.span,
+                site: PunSite::RecordField(id, fidx),
+                mode: fmode,
             });
         }
     }

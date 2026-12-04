@@ -161,42 +161,55 @@ pub(crate) fn eval_arg_source(
             work.push(LowerStep::EnterExpr(e));
             Ok(())
         }
-        ArgSource::Pun { sym, span } => {
-            if let Some(&def_id) = ctx.scope_syms.get(&sym) {
-                if let Some(&val) = ctx.def_values.get(&def_id) {
-                    vals.push(val);
-                    return Ok(());
-                }
-                if let Some(&fid) = ctx.func_ids.get(def_id) {
-                    let lam = eta_wrap_func(ctx, def_id, fid, span)?;
-                    vals.push(lam);
-                    return Ok(());
-                }
-            }
-            if let Some(&def_id) = ctx.top_syms.get(&sym) {
-                if let Some(&val) = ctx.def_values.get(&def_id) {
-                    vals.push(val);
-                    return Ok(());
-                }
-                if let Some(tb) = ctx.top_binds.get(&def_id).cloned() {
-                    work.push(LowerStep::FinishTopBind {
-                        def_id,
-                        tuple_slot: tb.tuple_slot,
-                        fact: tb.fact,
-                        span: tb.span,
-                    });
-                    work.push(LowerStep::EnterExpr(tb.value_expr));
-                    return Ok(());
-                }
-                if let Some(&fid) = ctx.func_ids.get(def_id) {
-                    let lam = eta_wrap_func(ctx, def_id, fid, span)?;
-                    vals.push(lam);
-                    return Ok(());
-                }
-            }
-            Err(ElabError::UnresolvedBinding { name: sym, span })
+        ArgSource::Pun { sym, span } => eval_pun_source(ctx, sym, span, work, vals),
+    }
+}
+
+fn eval_pun_source(
+    ctx: &mut ZirLowerer<'_>,
+    sym: SymId,
+    span: Span,
+    work: &mut Vec<LowerStep>,
+    vals: &mut Vec<ValueId>,
+) -> Result<(), ElabError> {
+    let sel = ctx.typed.selected_pun_entry(span);
+    let target = match sel {
+        Some(Some(d)) => Some(d),
+        Some(None) => None,
+        None => ctx
+            .scope_syms
+            .get(&sym)
+            .or_else(|| ctx.top_syms.get(&sym))
+            .copied(),
+    };
+    if sel == Some(None) || target.is_some_and(|d| ctx.overload_alias_defs.contains(&d)) {
+        return Err(ElabError::UnsupportedExpr {
+            kind: "multi-arm overload value",
+            span,
+        });
+    }
+    if let Some(def_id) = target {
+        if let Some(&val) = ctx.def_values.get(&def_id) {
+            vals.push(val);
+            return Ok(());
+        }
+        if let Some(tb) = ctx.top_binds.get(&def_id).cloned() {
+            work.push(LowerStep::FinishTopBind {
+                def_id,
+                tuple_slot: tb.tuple_slot,
+                fact: tb.fact,
+                span: tb.span,
+            });
+            work.push(LowerStep::EnterExpr(tb.value_expr));
+            return Ok(());
+        }
+        if let Some(&fid) = ctx.func_ids.get(def_id) {
+            let lam = eta_wrap_func(ctx, def_id, fid, span)?;
+            vals.push(lam);
+            return Ok(());
         }
     }
+    Err(ElabError::UnresolvedBinding { name: sym, span })
 }
 
 pub(crate) fn finish_call(

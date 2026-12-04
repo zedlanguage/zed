@@ -703,3 +703,79 @@ main() -> int {
         "expected both forward `f(true)` and tail `f(1)` calls to resolve to the full overload set"
     );
 }
+
+#[test]
+fn annotated_local_fn_forward_call_unused_neg_control_and_overloads() {
+    // Forward call to `@inline local f` must resolve cleanly to the pre-pass DefId
+    // with zero duplicate defs and zero spurious `UnusedBinding` errors.
+    let (i_fwd, res_fwd) = resolve_src(
+        r#"
+main() -> int {
+    local caller(x: int) -> int = f(x) + 1;
+    @inline local f(x: int) -> int = x * 2;
+    caller(5)
+}
+"#,
+    );
+    assert!(
+        res_fwd.errors.is_empty(),
+        "forward call to `@inline local f` must produce no errors: {:?}",
+        res_fwd.errors
+    );
+    let f_sym = i_fwd.get("f").expect("interned f");
+    let f_defs: Vec<DefId> = res_fwd
+        .defs
+        .iter_enumerated()
+        .filter(|(_, info)| !info.is_top && info.kind == DefKind::Func && info.name == f_sym)
+        .map(|(d, _)| d)
+        .collect();
+    assert_eq!(
+        f_defs.len(),
+        1,
+        "must reuse pre-pass DefId for `@inline local f`"
+    );
+
+    // Negative control: self-recursive unused `@inline local dead` MUST still emit `UnusedBinding`.
+    let (i_dead, res_dead) = resolve_src(
+        r#"
+main() -> int {
+    @inline local dead(n: int) -> int = if n <= 0 { 0 } else { dead(n - 1) };
+    42
+}
+"#,
+    );
+    assert_eq!(
+        unused_names(&i_dead, &res_dead.errors),
+        vec!["dead"],
+        "unused self-recursive `@inline local dead` must still emit UnusedBinding: {:?}",
+        res_dead.errors
+    );
+
+    // Overloaded `@inline local f` forward-called from an earlier local function resolves to both arms.
+    let src_ov = r#"
+main() -> int {
+    local caller() -> int = f(1) + f("hi");
+    @inline local f(x: int) -> int = x + 1;
+    @inline local f(s: Utf8String) -> int = s.len;
+    caller()
+}
+"#;
+    let mut i_ov = StringInterner::new();
+    let parsed_ov = parse_module(FileId(0), src_ov, &mut i_ov);
+    assert!(parsed_ov.errors.is_empty(), "{:?}", parsed_ov.errors);
+    let prelude = PreludeConfig::standard(&mut i_ov);
+    let res_ov = resolve_unit(&parsed_ov.arena, &parsed_ov.top_decls, &i_ov, &prelude);
+    assert!(
+        res_ov.errors.is_empty(),
+        "overloaded `@inline local f` must resolve cleanly: {:?}",
+        res_ov.errors
+    );
+    let f_ov_sym = i_ov.get("f").expect("interned f");
+    let ov_defs: Vec<DefId> = res_ov
+        .defs
+        .iter_enumerated()
+        .filter(|(_, info)| !info.is_top && info.kind == DefKind::Func && info.name == f_ov_sym)
+        .map(|(d, _)| d)
+        .collect();
+    assert_eq!(ov_defs.len(), 2, "expected 2 `@inline local f` defs");
+}

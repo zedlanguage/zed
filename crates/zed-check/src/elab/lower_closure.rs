@@ -232,13 +232,41 @@ fn record_typed_call_captures(
         queue_omitted_default_captures(inputs, eid, def_id, scratch);
     }
     if let Some(holes) = typed.interp_holes(eid) {
-        for hole in holes {
-            if let Some(def_id) = hole.callee
-                && inputs.outer_locals.contains_key(&def_id)
-            {
+        for def_id in holes.iter().filter_map(|h| h.callee) {
+            if inputs.outer_locals.contains_key(&def_id) {
                 scratch.record_free(def_id, &mut captures.free_defs);
             }
+            if let Some(did) = scratch.local_fn_decl(inputs.ast, inputs.resolved, def_id)
+                && let Some(Decl::Function { params, .. }) = inputs.ast.decl(did)
+            {
+                for de in params.iter().skip(1).filter_map(|p| p.default) {
+                    if scratch.seen_defaults.insert(de) {
+                        scratch.work.push(CapWork::Expr(de));
+                    }
+                }
+            }
         }
+    }
+    let mut check_pun = |span: Span| {
+        if let Some(d) = typed.selected_pun_entry(span).flatten()
+            && inputs.outer_locals.contains_key(&d)
+        {
+            scratch.record_free(d, &mut captures.free_defs);
+        }
+    };
+    match inputs.ast.expr(eid) {
+        Some(Expr::Call { args, .. } | Expr::MethodCall { args, .. }) => {
+            args.iter()
+                .filter(|a| a.value.is_none())
+                .for_each(|a| check_pun(a.span));
+        }
+        Some(Expr::Record(fields)) => {
+            fields
+                .iter()
+                .filter(|f| f.value.is_none())
+                .for_each(|f| check_pun(f.span));
+        }
+        _ => {}
     }
 }
 
@@ -393,49 +421,33 @@ mod tests {
         assert!(crate::elaborate_module_source(FileId(0), src, &mut i2).is_ok());
     }
 
+    fn collect_param_env(
+        r: &ResolvedUnit,
+    ) -> (FastHashMap<DefId, ValueId>, FastHashMap<SymId, DefId>) {
+        let (mut locals, mut syms) = (FastHashMap::default(), FastHashMap::default());
+        for (did, def) in r.defs.iter_enumerated() {
+            if matches!(def.kind, zed_resolve::DefKind::Param) {
+                locals.insert(did, ValueId(0));
+                syms.insert(def.name, did);
+            }
+        }
+        (locals, syms)
+    }
+
     #[test]
     fn closure_walk_handles_missing_ids_and_captures_generation_constructs() {
         let mut interner = Interner::new();
-        let src = "\
-type Unused = int;
-f(xs: [int], r: { a: int }, c1: int, c2: int, c3: int, c4: int, c5: int, c6: int) -> int = {
-    g = () -> {
-        ;
-        @checked
-        k_annot = c1;
-        local k = 1;
-        h(z: int) -> int = k + z;
-        _ = match r { { a } -> a };
-        _ = match xs { [x, y] -> x + y, [hd, ...tl] -> hd + tl.len(), _ -> 0 };
-        w = loop t {
-            initial x: int = c1;
-            initial w::frames[c2].x = 0;
-            initial a[c3] = 0;
-            x' = x + t;
-            a[c4] <- x;
-            x*.bump(c5);
-            local loc_arr[j in 0..<c6] = loc_arr[j - 1] + j with loc_arr[-1] = c1;
-            until x' > 10;
-        };
-        _ = w::frames with bound(c5);
-        h(1)
-    };
-    g()
-};
-";
+        let src = "type Unused = int;\n\
+f(xs: [int], r: { a: int }, c1: int, c2: int, c3: int, c4: int, c5: int, c6: int) -> int = {\n\
+    g = () -> { ; @checked k_annot = c1; local k = 1; h(z: int) -> int = k + z;\n\
+        _ = match r { { a } -> a }; _ = match xs { [x, y] -> x + y, [hd, ...tl] -> hd + tl.len(), _ -> 0 };\n\
+        w = loop t { initial x: int = c1; initial w::frames[c2].x = 0; initial a[c3] = 0;\n\
+            x' = x + t; a[c4] <- x; x*.bump(c5);\n\
+            local loc_arr[j in 0..<c6] = loc_arr[j - 1] + j with loc_arr[-1] = c1; until x' > 10; };\n\
+        _ = w::frames with bound(c5); h(1) }; g() };\n";
         let (p, r, _t) = check_module_source(FileId(0), src, &mut interner);
         let binder_defs = build_binder_index(&r);
-        let mut outer_locals = FastHashMap::default();
-        let mut outer_scope_syms = FastHashMap::default();
-        for def_idx in 0..r.defs.len() {
-            let did = DefId(u32::try_from(def_idx).unwrap_or(u32::MAX));
-            if let Some(def) = r.def(did)
-                && matches!(def.kind, zed_resolve::DefKind::Param)
-            {
-                outer_locals.insert(did, ValueId(0));
-                outer_scope_syms.insert(def.name, did);
-            }
-        }
+        let (outer_locals, outer_scope_syms) = collect_param_env(&r);
         let inputs = CaptureInputs {
             ast: &p.arena,
             resolved: &r,
@@ -453,27 +465,22 @@ f(xs: [int], r: { a: int }, c1: int, c2: int, c3: int, c4: int, c5: int, c6: int
         visit_stmt(&inputs, StmtId(999_999), &mut bound, &mut scratch);
         visit_pat(&inputs, PatId(999_999), &mut bound, &mut scratch);
         assert!(bound.is_empty());
-
-        let mut lambda_body = None;
-        for idx in 0..p.arena.expr_count() {
-            let eid = ExprId(u32::try_from(idx).unwrap_or(u32::MAX));
-            if let Some(Expr::Lambda { body, .. }) = p.arena.expr(eid) {
-                lambda_body = Some(*body);
-                break;
-            }
-        }
-        let body = lambda_body.unwrap_or(ExprId(0));
-        assert!(lambda_body.is_some());
+        let body = (0..p.arena.expr_count())
+            .find_map(|i| match p.arena.expr(ExprId(i as u32)) {
+                Some(Expr::Lambda { body, .. }) => Some(*body),
+                _ => None,
+            })
+            .expect("lambda body");
         let cap = compute_lambda_captures(&inputs, &[], body, &mut scratch);
-        let captured_names: Vec<&str> = cap
+        let captured: Vec<&str> = cap
             .free_defs
             .iter()
             .filter_map(|d| r.def(*d).and_then(|info| interner.resolve(info.name)))
             .collect();
         for expected in ["c1", "c2", "c3", "c4", "c5", "c6"] {
             assert!(
-                captured_names.contains(&expected),
-                "lambda must capture outer `{expected}` inside gen construct; got {captured_names:?}"
+                captured.contains(&expected),
+                "missing `{expected}` in {captured:?}"
             );
         }
     }

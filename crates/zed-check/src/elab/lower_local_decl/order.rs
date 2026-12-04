@@ -1,22 +1,24 @@
 //! Block-local function zero-capture lifting, intra-block sibling dependency
 //! analysis, and callee-first topological ordering for [`ZirLowerer`] and
-//! [`KernelLowerer`] (`R5-05a`, `R5-05c`).
+//! [`KernelLowerer`].
+
+mod kernel_order;
+
+pub(super) use self::kernel_order::reorder_kernel_local_fns;
+pub(crate) use self::kernel_order::{enter_kblock_ordered, eval_kpun_arg};
 
 use std::collections::VecDeque;
 
-use zed_ds::{DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
-use zed_resolve::{DefId, Resolution};
+use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{BindTarget, Decl, DeclId, ExprId, Param, Stmt};
+use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, ExprId, Param, Stmt, StmtId};
 use zed_zir::ValueId;
 
+use self::kernel_order::{build_sibling_sccs, collect_expr_def_refs};
 use super::{allocate_lifted_zir_fn, expr_refs_def};
-use crate::cone_walk::walk_expr_preorder;
 use crate::elab::ElabError;
-use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
-use crate::elab::kernel_bridge_step::{KBlockItem, KStep};
 use crate::elab::lower_closure::{CaptureInputs, compute_lambda_captures_typed};
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer};
 use crate::elab::unwrap_annotated;
@@ -27,17 +29,24 @@ struct BlockLocalFn {
     params: Vec<Param>,
     body: ExprId,
     span: Span,
-    cluster_id: u32,
-    work_idx: Option<usize>,
+    item_idx: usize,
 }
 
-/// Scans same-block `Decl::Function`s once when the first local function is
-/// reached: lifts all provably zero-capture local functions into `ctx.func_meta`,
-/// rejects mutual-recursion cycles cleanly, and reorders every forward-dependent
-/// contiguous capturing cluster into callee-first topological order.
-///
-/// Returns `Ok(true)` when `first_decl_id` was eagerly scheduled as part of its
-/// reordered capturing cluster.
+enum ZirBlockItem {
+    LocalFn {
+        fn_idx: usize,
+        stmt_id: Option<StmtId>,
+    },
+    Stmt {
+        stmt_id: StmtId,
+        bind_defs: Vec<DefId>,
+    },
+}
+
+/// Scans same-block statements once when the first local function is reached:
+/// lifts all provably zero-capture local functions into `ctx.func_meta`,
+/// rejects mutual-recursion cycles cleanly, and topologically orders capturing
+/// forward declarations across any unrelated intervening statements in `O(V + E)`.
 pub(super) fn pre_register_zir_block_local_fns(
     ctx: &mut ZirLowerer<'_>,
     first_decl_id: DeclId,
@@ -48,18 +57,17 @@ pub(super) fn pre_register_zir_block_local_fns(
     {
         return Ok(false);
     }
-    let (fns, pending_binds) = collect_zir_block_fns(ctx, first_decl_id, work);
+    let (base, items, fns, pending_binds) = collect_zir_block_items(ctx, first_decl_id, work);
     if fns.is_empty() {
         return Ok(false);
     }
-    let (capturing, edges) = analyze_zir_block_captures(ctx, &fns, &pending_binds);
-    let sccs = build_sibling_sccs(fns.len(), &edges);
+    let (capturing, fn_edges, fn_bind_deps) = analyze_zir_block_captures(ctx, &fns, &pending_binds);
+    let sccs = build_sibling_sccs(fns.len(), &fn_edges);
     for comp in &sccs.components {
         if comp.len() >= 2 {
-            let span = fns[comp[0].0 as usize].span;
             return Err(ElabError::UnsupportedExpr {
                 kind: "mutually recursive local function",
-                span,
+                span: fns[comp[0].0 as usize].span,
             });
         }
     }
@@ -70,91 +78,129 @@ pub(super) fn pre_register_zir_block_local_fns(
             allocate_lifted_zir_fn(ctx, f.def_id, f.name, &f.params, f.body, f.span);
         }
     }
-    reorder_zir_capturing_clusters(ctx, &fns, &capturing, &edges, &sccs.components, work)
+    let has_fwd =
+        (0..fns.len()).any(|i| capturing[i] && fn_edges[i].iter().any(|&j| j > i && capturing[j]));
+    if !has_fwd {
+        return Ok(false);
+    }
+    reorder_zir_block_items(
+        ctx,
+        base,
+        &items,
+        &fns,
+        &capturing,
+        &fn_edges,
+        &fn_bind_deps,
+        work,
+    )
 }
 
-fn collect_zir_block_fns(
+type ZirBlockItems = (
+    usize,
+    Vec<ZirBlockItem>,
+    Vec<BlockLocalFn>,
+    Vec<(SymId, DefId)>,
+);
+
+fn collect_zir_block_items(
     ctx: &ZirLowerer<'_>,
     first_decl_id: DeclId,
     work: &[LowerStep],
-) -> (Vec<BlockLocalFn>, Vec<DefId>) {
-    let mut fns = Vec::new();
-    let mut pending_binds = Vec::new();
-    let mut cluster_id = 0u32;
-    push_decl_item(
+) -> ZirBlockItems {
+    let (mut items, mut fns, mut pending_binds) = (Vec::new(), Vec::new(), Vec::new());
+    push_zir_decl(
         ctx,
         first_decl_id,
         None,
+        &mut items,
         &mut fns,
         &mut pending_binds,
-        &mut cluster_id,
     );
+    let mut base = work.len();
     for (pos, step) in work.iter().enumerate().rev() {
         let LowerStep::ExecStmt(sid) = *step else {
             break;
         };
+        base = pos;
         let sspan = ctx.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
         match ctx.ast.stmt(sid) {
             Some(Stmt::Decl(raw)) => {
                 let did = unwrap_annotated(ctx.ast, *raw);
-                push_decl_item(
+                push_zir_decl(
                     ctx,
                     did,
-                    Some(pos),
+                    Some(sid),
+                    &mut items,
                     &mut fns,
                     &mut pending_binds,
-                    &mut cluster_id,
                 );
             }
             Some(Stmt::Bind { targets, .. }) => {
-                cluster_id += 1;
-                collect_bind_defs(ctx, targets, sspan, &mut pending_binds);
+                let mut bdefs = Vec::new();
+                collect_bind_defs(ctx, targets, sspan, &mut bdefs, &mut pending_binds);
+                items.push(ZirBlockItem::Stmt {
+                    stmt_id: sid,
+                    bind_defs: bdefs,
+                });
             }
-            _ => cluster_id += 1,
+            _ => items.push(ZirBlockItem::Stmt {
+                stmt_id: sid,
+                bind_defs: Vec::new(),
+            }),
         }
     }
-    (fns, pending_binds)
+    (base, items, fns, pending_binds)
 }
 
-fn push_decl_item(
+fn push_zir_decl(
     ctx: &ZirLowerer<'_>,
     decl_id: DeclId,
-    work_idx: Option<usize>,
+    stmt_id: Option<StmtId>,
+    items: &mut Vec<ZirBlockItem>,
     fns: &mut Vec<BlockLocalFn>,
-    pending_binds: &mut Vec<DefId>,
-    cluster_id: &mut u32,
+    pending_binds: &mut Vec<(SymId, DefId)>,
 ) {
     let span = ctx.ast.decl_span(decl_id).unwrap_or_else(Span::synthetic);
     match ctx.ast.decl(decl_id) {
         Some(Decl::Function {
             name, params, body, ..
-        }) => {
-            if let Some(def_id) = ctx.resolved.decl_def(decl_id)
-                && !ctx.func_meta.contains_key(&def_id)
-            {
+        }) if ctx
+            .resolved
+            .decl_def(decl_id)
+            .is_some_and(|d| !ctx.func_meta.contains_key(&d)) =>
+        {
+            if let Some(def_id) = ctx.resolved.decl_def(decl_id) {
+                let item_idx = items.len();
+                let fn_idx = fns.len();
                 fns.push(BlockLocalFn {
                     def_id,
                     name: *name,
                     params: params.clone(),
                     body: *body,
                     span,
-                    cluster_id: *cluster_id,
-                    work_idx,
+                    item_idx,
                 });
+                items.push(ZirBlockItem::LocalFn { fn_idx, stmt_id });
             }
         }
         Some(Decl::Bind { targets, .. }) => {
-            *cluster_id += 1;
-            collect_bind_defs(ctx, targets, span, pending_binds);
+            let mut bdefs = Vec::new();
+            collect_bind_defs(ctx, targets, span, &mut bdefs, pending_binds);
+            if let Some(sid) = stmt_id {
+                items.push(ZirBlockItem::Stmt {
+                    stmt_id: sid,
+                    bind_defs: bdefs,
+                });
+            }
         }
-        Some(
-            Decl::TypeAlias { .. }
-            | Decl::Struct { .. }
-            | Decl::Signature { .. }
-            | Decl::Import { .. }
-            | Decl::UnitAnnot(_),
-        ) => {}
-        _ => *cluster_id += 1,
+        _ => {
+            if let Some(sid) = stmt_id {
+                items.push(ZirBlockItem::Stmt {
+                    stmt_id: sid,
+                    bind_defs: Vec::new(),
+                });
+            }
+        }
     }
 }
 
@@ -162,13 +208,15 @@ fn collect_bind_defs(
     ctx: &ZirLowerer<'_>,
     targets: &[BindTarget],
     span: Span,
-    out: &mut Vec<DefId>,
+    out_defs: &mut Vec<DefId>,
+    pending: &mut Vec<(SymId, DefId)>,
 ) {
     for target in targets {
         if let BindTarget::Name(sym) = *target
             && let Some(&d) = ctx.binder_defs.get(&(sym, span))
         {
-            out.push(d);
+            out_defs.push(d);
+            pending.push((sym, d));
         }
     }
 }
@@ -176,20 +224,55 @@ fn collect_bind_defs(
 fn analyze_zir_block_captures(
     ctx: &mut ZirLowerer<'_>,
     fns: &[BlockLocalFn],
-    pending_binds: &[DefId],
-) -> (Vec<bool>, Vec<Vec<usize>>) {
+    pending_binds: &[(SymId, DefId)],
+) -> (Vec<bool>, Vec<Vec<usize>>, Vec<Vec<DefId>>) {
     let fn_index: FastHashMap<DefId, usize> =
         fns.iter().enumerate().map(|(i, f)| (f.def_id, i)).collect();
+    let bind_set: FastHashSet<DefId> = pending_binds.iter().map(|&(_, d)| d).collect();
     let mut temp_keys = Vec::with_capacity(fns.len() + pending_binds.len());
-    for &d in pending_binds.iter().chain(fn_index.keys()) {
+    for &d in bind_set.iter().chain(fn_index.keys()) {
         if let std::collections::hash_map::Entry::Vacant(slot) = ctx.def_values.entry(d) {
             slot.insert(ValueId(u32::MAX));
             temp_keys.push(d);
         }
     }
+    let saved_syms: Vec<_> = pending_binds
+        .iter()
+        .copied()
+        .chain(fns.iter().map(|f| (f.name, f.def_id)))
+        .map(|(sym, d)| (sym, ctx.scope_syms.insert(sym, d)))
+        .collect();
+    let (mut capturing, edges, rev_edges, bind_deps) =
+        collect_zir_fn_captures(ctx, fns, &fn_index, &bind_set);
+    for (sym, prev) in saved_syms.into_iter().rev() {
+        match prev {
+            Some(old) => {
+                ctx.scope_syms.insert(sym, old);
+            }
+            None => {
+                ctx.scope_syms.remove(&sym);
+            }
+        }
+    }
+    for d in temp_keys {
+        ctx.def_values.remove(&d);
+    }
+    propagate_capturing_flags(&mut capturing, &rev_edges);
+    (capturing, edges, bind_deps)
+}
+
+type ZirFnCaptures = (Vec<bool>, Vec<Vec<usize>>, Vec<Vec<usize>>, Vec<Vec<DefId>>);
+
+fn collect_zir_fn_captures(
+    ctx: &mut ZirLowerer<'_>,
+    fns: &[BlockLocalFn],
+    fn_index: &FastHashMap<DefId, usize>,
+    bind_set: &FastHashSet<DefId>,
+) -> ZirFnCaptures {
     let mut capturing = vec![false; fns.len()];
     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); fns.len()];
     let mut rev_edges: Vec<Vec<usize>> = vec![Vec::new(); fns.len()];
+    let mut bind_deps: Vec<Vec<DefId>> = vec![Vec::new(); fns.len()];
     for (i, f) in fns.iter().enumerate() {
         let cap_inputs = CaptureInputs {
             ast: ctx.ast,
@@ -217,12 +300,16 @@ fn analyze_zir_block_captures(
                 }
             } else {
                 capturing[i] = true;
+                if bind_set.contains(&d) {
+                    bind_deps[i].push(d);
+                }
             }
         }
     }
-    for d in temp_keys {
-        ctx.def_values.remove(&d);
-    }
+    (capturing, edges, rev_edges, bind_deps)
+}
+
+fn propagate_capturing_flags(capturing: &mut [bool], rev_edges: &[Vec<usize>]) {
     let mut queue: VecDeque<usize> = capturing
         .iter()
         .enumerate()
@@ -236,250 +323,165 @@ fn analyze_zir_block_captures(
             }
         }
     }
-    (capturing, edges)
 }
 
-fn build_sibling_sccs(count: usize, edges: &[Vec<usize>]) -> zed_ds::SccResult {
-    let mut gb = DiGraphBuilder::with_nodes(count);
-    for (src, dsts) in edges.iter().enumerate() {
-        let s = DsNodeId(u32::try_from(src).unwrap_or(u32::MAX));
-        for &dst in dsts {
-            gb.add_edge(s, DsNodeId(u32::try_from(dst).unwrap_or(u32::MAX)));
-        }
-    }
-    tarjan_scc(&gb.build())
-}
-
-fn reorder_zir_capturing_clusters(
-    ctx: &mut ZirLowerer<'_>,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "block-wide ZIR reordering combines collected items, local fns, capture flags, edges, bind deps, and work stack"
+)]
+fn reorder_zir_block_items(
+    ctx: &ZirLowerer<'_>,
+    base: usize,
+    items: &[ZirBlockItem],
     fns: &[BlockLocalFn],
     capturing: &[bool],
-    edges: &[Vec<usize>],
-    components: &[Vec<DsNodeId>],
+    fn_edges: &[Vec<usize>],
+    fn_bind_deps: &[Vec<DefId>],
     work: &mut Vec<LowerStep>,
 ) -> Result<bool, ElabError> {
-    let mut first_cluster_ordered: Option<Vec<usize>> = None;
-    let mut lo = 0usize;
-    while lo < fns.len() {
-        let cid = fns[lo].cluster_id;
-        let mut hi = lo + 1;
-        while hi < fns.len() && fns[hi].cluster_id == cid {
-            hi += 1;
-        }
-        let has_fwd = (lo..hi)
-            .any(|i| capturing[i] && edges[i].iter().any(|&j| j > i && j < hi && capturing[j]));
-        if has_fwd {
-            let mut ordered = Vec::new();
-            for comp in components {
-                let idx = comp[0].0 as usize;
-                if idx >= lo && idx < hi && capturing[idx] {
-                    if expr_refs_def(
-                        ctx.ast,
-                        ctx.resolved,
-                        ctx.typed,
-                        fns[idx].body,
-                        fns[idx].def_id,
-                    ) {
-                        return Err(ElabError::UnsupportedExpr {
-                            kind: "capturing recursive local function",
-                            span: fns[idx].span,
-                        });
-                    }
-                    ordered.push(idx);
+    let mut by_def: FastHashMap<DefId, usize> = FastHashMap::default();
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            ZirBlockItem::LocalFn { fn_idx, .. } if capturing[*fn_idx] => {
+                by_def.insert(fns[*fn_idx].def_id, idx);
+            }
+            ZirBlockItem::Stmt { bind_defs, .. } => {
+                for &d in bind_defs {
+                    by_def.insert(d, idx);
                 }
             }
-            if ordered.contains(&0) {
-                first_cluster_ordered = Some(ordered);
-            } else {
-                let positions: Vec<usize> = (lo..hi)
-                    .filter(|&i| capturing[i])
-                    .filter_map(|i| fns[i].work_idx)
-                    .collect();
-                let mut reordered_steps: Vec<LowerStep> = Vec::with_capacity(ordered.len());
-                for &idx in &ordered {
-                    if let Some(pos) = fns[idx].work_idx {
-                        let dummy = LowerStep::PopDiscard;
-                        reordered_steps.push(std::mem::replace(&mut work[pos], dummy));
-                    }
-                }
-                for (pos, step) in positions.into_iter().zip(reordered_steps) {
-                    work[pos] = step;
-                }
-            }
+            ZirBlockItem::LocalFn { .. } => {}
         }
-        lo = hi;
     }
-    if let Some(ordered) = first_cluster_ordered {
-        for idx in ordered.into_iter().rev() {
-            let f = &fns[idx];
-            let fn_fact = ctx.def_fact(f.def_id);
-            work.push(LowerStep::BindLocalDef {
-                def_id: f.def_id,
-                name: f.name,
-            });
-            work.push(LowerStep::EnterLambda {
-                params: f.params.clone(),
-                body: f.body,
-                fn_fact,
-                span: f.span,
-            });
-        }
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-/// Tracks forward local sibling calls in `O(|body|)` per function and, when a
-/// forward-referenced sibling arrives, reorders all current-block items into
-/// exact dependency-first topological order (across intervening `Stmt::Bind`s
-/// for lifted zero-capture siblings) and rejects mutual local cycles.
-pub(super) fn reorder_kernel_local_fns(
-    ctx: &mut KernelLowerer<'_>,
-    def_id: DefId,
-    params: &[Param],
-    body: ExprId,
-    span: Span,
-    items: &mut [KBlockItem],
-    stmt_chunks: &mut [Vec<KStep>],
-) -> Result<(), ElabError> {
-    record_kernel_forward_refs(ctx, def_id, params, body);
-    if !ctx.local_fwd_targets.remove(&def_id) || items.len() < 2 {
-        return Ok(());
-    }
-    let n = items.len();
-    let by_def = index_kernel_block_defs(ctx, items);
-    let edges = build_kernel_block_edges(ctx, items, stmt_chunks, &by_def);
-    let sccs = build_sibling_sccs(n, &edges);
+    let edges = build_zir_block_edges(ctx, items, fns, capturing, fn_edges, fn_bind_deps, &by_def);
+    let sccs = build_sibling_sccs(items.len(), &edges);
     for comp in &sccs.components {
         if comp.len() >= 2 {
             return Err(ElabError::UnsupportedExpr {
                 kind: "mutually recursive local function",
-                span,
+                span: fns[0].span,
+            });
+        }
+        let item_idx = comp[0].0 as usize;
+        if let ZirBlockItem::LocalFn { fn_idx, .. } = items[item_idx]
+            && capturing[fn_idx]
+            && expr_refs_def(
+                ctx.ast,
+                ctx.resolved,
+                ctx.typed,
+                fns[fn_idx].body,
+                fns[fn_idx].def_id,
+            )
+        {
+            return Err(ElabError::UnsupportedExpr {
+                kind: "capturing recursive local function",
+                span: fns[fn_idx].span,
             });
         }
     }
-    let mut old_items: Vec<Option<KBlockItem>> = items
-        .iter_mut()
-        .map(|it| Some(std::mem::replace(it, KBlockItem::Discard)))
-        .collect();
-    let mut old_chunks: Vec<Vec<KStep>> = stmt_chunks.iter_mut().map(std::mem::take).collect();
-    for (dst, comp) in sccs.components.iter().enumerate() {
-        let src = comp[0].0 as usize;
-        if let Some(it) = old_items[src].take() {
-            items[dst] = it;
-        }
-        stmt_chunks[dst] = std::mem::take(&mut old_chunks[src]);
-    }
-    let _ = def_sym(def_id);
-    Ok(())
+    work.truncate(base);
+    Ok(push_reordered_zir_steps(
+        ctx, items, fns, capturing, &sccs, work,
+    ))
 }
 
-fn index_kernel_block_defs(
-    ctx: &KernelLowerer<'_>,
-    items: &[KBlockItem],
-) -> FastHashMap<DefId, usize> {
-    let mut by_def: FastHashMap<DefId, usize> = FastHashMap::default();
-    for (idx, item) in items.iter().enumerate() {
-        match item {
-            KBlockItem::BindDef { sym, .. } => {
-                by_def.insert(DefId(sym.0 & 0x7FFF_FFFF), idx);
+fn push_reordered_zir_steps(
+    ctx: &ZirLowerer<'_>,
+    items: &[ZirBlockItem],
+    fns: &[BlockLocalFn],
+    capturing: &[bool],
+    sccs: &zed_ds::SccResult,
+    work: &mut Vec<LowerStep>,
+) -> bool {
+    let mut first_scheduled = false;
+    for comp in sccs.components.iter().rev() {
+        let item_idx = comp[0].0 as usize;
+        match &items[item_idx] {
+            ZirBlockItem::LocalFn {
+                fn_idx,
+                stmt_id: None,
+            } if capturing[*fn_idx] => {
+                let f = &fns[*fn_idx];
+                work.push(LowerStep::BindLocalDef {
+                    def_id: f.def_id,
+                    name: f.name,
+                });
+                work.push(LowerStep::EnterLambda {
+                    params: f.params.clone(),
+                    body: f.body,
+                    fn_fact: ctx.def_fact(f.def_id),
+                    span: f.span,
+                });
+                first_scheduled = true;
             }
-            KBlockItem::Bind { targets, span } | KBlockItem::BindGuard { targets, span, .. } => {
-                for target in targets {
-                    if let BindTarget::Name(sym) = *target
-                        && let Some(&d) = ctx.binder_defs.get(&(sym, *span))
-                    {
-                        by_def.insert(d, idx);
-                    }
-                }
+            ZirBlockItem::LocalFn {
+                stmt_id: Some(sid), ..
             }
-            _ => {}
+            | ZirBlockItem::Stmt { stmt_id: sid, .. } => work.push(LowerStep::ExecStmt(*sid)),
+            ZirBlockItem::LocalFn { stmt_id: None, .. } => {}
         }
     }
-    by_def
+    first_scheduled
 }
 
-fn build_kernel_block_edges(
-    ctx: &KernelLowerer<'_>,
-    items: &[KBlockItem],
-    stmt_chunks: &[Vec<KStep>],
+fn build_zir_block_edges(
+    ctx: &ZirLowerer<'_>,
+    items: &[ZirBlockItem],
+    fns: &[BlockLocalFn],
+    capturing: &[bool],
+    fn_edges: &[Vec<usize>],
+    fn_bind_deps: &[Vec<DefId>],
     by_def: &FastHashMap<DefId, usize>,
 ) -> Vec<Vec<usize>> {
     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
     let mut refs = FastHashSet::default();
     let mut prev_stmt: Option<usize> = None;
-    for (i, item) in items.iter().enumerate() {
-        refs.clear();
-        if let KBlockItem::BindDef { sym, .. } = *item {
-            let d = DefId(sym.0 & 0x7FFF_FFFF);
-            if let Some(info) = ctx.func_infos.get(&d) {
-                collect_expr_def_refs(ctx, info.body, &mut refs);
-                for p in &info.params {
-                    if let Some(de) = p.default {
-                        collect_expr_def_refs(ctx, de, &mut refs);
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            ZirBlockItem::LocalFn { fn_idx, .. } if capturing[*fn_idx] => {
+                for &j in &fn_edges[*fn_idx] {
+                    if capturing[j] {
+                        edges[idx].push(fns[j].item_idx);
+                    }
+                }
+                for &bd in &fn_bind_deps[*fn_idx] {
+                    if let Some(&b_item) = by_def.get(&bd)
+                        && b_item != idx
+                    {
+                        edges[idx].push(b_item);
                     }
                 }
             }
-        } else {
-            if let Some(prev) = prev_stmt {
-                edges[i].push(prev);
-            }
-            prev_stmt = Some(i);
-            for step in &stmt_chunks[i] {
-                if let KStep::EnterExpr(eid) = *step {
-                    collect_expr_def_refs(ctx, eid, &mut refs);
+            ZirBlockItem::LocalFn { .. } => {}
+            ZirBlockItem::Stmt { stmt_id, .. } => {
+                if let Some(prev) = prev_stmt {
+                    edges[idx].push(prev);
                 }
-            }
-        }
-        for &target in &refs {
-            if let Some(&j) = by_def.get(&target)
-                && j != i
-            {
-                edges[i].push(j);
+                prev_stmt = Some(idx);
+                if let Some(rhs) = stmt_rhs_expr(ctx.ast, *stmt_id) {
+                    refs.clear();
+                    collect_expr_def_refs(ctx.ast, ctx.resolved, ctx.typed, rhs, &mut refs);
+                    for &target in &refs {
+                        if let Some(&j) = by_def.get(&target)
+                            && j != idx
+                        {
+                            edges[idx].push(j);
+                        }
+                    }
+                }
             }
         }
     }
     edges
 }
 
-fn record_kernel_forward_refs(
-    ctx: &mut KernelLowerer<'_>,
-    def_id: DefId,
-    params: &[Param],
-    body: ExprId,
-) {
-    let mut refs = FastHashSet::default();
-    collect_expr_def_refs(ctx, body, &mut refs);
-    for p in params {
-        if let Some(de) = p.default {
-            collect_expr_def_refs(ctx, de, &mut refs);
-        }
+fn stmt_rhs_expr(ast: &AstArena, sid: StmtId) -> Option<ExprId> {
+    match ast.stmt(sid)? {
+        Stmt::Bind { value, .. } | Stmt::Expr(value) | Stmt::Push { value, .. } => Some(*value),
+        Stmt::Decl(raw) => match ast.decl(unwrap_annotated(ast, *raw))? {
+            Decl::Bind { value, .. } | Decl::Expr(value) | Decl::Push { value, .. } => Some(*value),
+            _ => None,
+        },
+        _ => None,
     }
-    for target in refs {
-        if target != def_id
-            && !ctx.func_infos.contains_key(&target)
-            && ctx.resolved.def(target).is_some_and(|i| !i.is_top)
-        {
-            ctx.local_fwd_targets.insert(target);
-        }
-    }
-}
-
-fn collect_expr_def_refs(ctx: &KernelLowerer<'_>, root: ExprId, out: &mut FastHashSet<DefId>) {
-    walk_expr_preorder(ctx.ast, root, |eid| {
-        if let Some(Resolution::Single(d)) = ctx.resolved.expr_resolution(eid) {
-            out.insert(*d);
-        }
-        if let Some(d) = ctx.typed.selected_call(eid) {
-            out.insert(d);
-        }
-        if let Some(hs) = ctx.typed.interp_holes(eid) {
-            for h in hs {
-                if let Some(d) = h.callee {
-                    out.insert(d);
-                }
-            }
-        }
-        true
-    });
 }

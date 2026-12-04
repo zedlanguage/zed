@@ -10,15 +10,16 @@ use zed_span::Span;
 use zed_syntax::ast::{DeclId, ExprId, PatId, TypeId as AstTypeId};
 use zed_types::{TypeArena, TypeId};
 
-pub use crate::atom_bubble::AtomBubblePolicy;
-pub use crate::ops_num::type_to_scalar_domain;
-use crate::remap::{RemapPlan, RemapTable};
-use crate::tx::{TrialTx, TxMark, TxTables, UndoEntry};
 use crate::ufcs_buckets::{BucketCacheKey, OverloadBuckets};
+pub use crate::{atom_bubble::AtomBubblePolicy, ops_num::type_to_scalar_domain};
+use crate::{coll_ops::CollectionOp, descent::TerminationTable, gen_check::GenTable};
+use crate::{diag_constraints::is_refined_domain_type, interp::InterpHolePlan, join::JoinTable};
+use crate::{match_sound::PatGuardPlan, order::OrderTable, rec::RecUnitSummary};
+use crate::{rec_fold::RecFoldTable, record::StructInfo, remap::RemapPlan, remap::RemapTable};
 use crate::{
-    coll_ops::CollectionOp, descent::TerminationTable, gen_check::GenTable, join::JoinTable,
-    match_sound::PatGuardPlan, order::OrderTable, rec::RecUnitSummary, rec_fold::RecFoldTable,
-    record::StructInfo, repairs::DivZeroOrigin, scan::ScanTable,
+    repairs::DivZeroOrigin,
+    scan::ScanTable,
+    tx::{TrialTx, TxMark, TxTables, UndoEntry},
 };
 
 /// Single parameter signature metadata stored on a callable definition.
@@ -68,11 +69,12 @@ pub struct TypedUnit {
     pub def_types: DenseMap<DefId, TypeId>,
     /// Selected overload/UFCS callee handles keyed by `ExprId.0`.
     pub selected_calls: DenseMap<u32, DefId>,
+    pub(crate) selected_puns: FastHashMap<Span, Option<DefId>>,
     /// Lowered `struct` definitions keyed by their [`DefId`].
     pub structs: FastHashMap<DefId, StructInfo>,
     pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), AtomBubblePolicy>,
     pub(crate) call_arg_bubbles: FastHashMap<ExprId, Vec<AtomBubblePolicy>>,
-    pub(crate) interp_holes: FastHashMap<ExprId, Vec<crate::interp::InterpHolePlan>>,
+    pub(crate) interp_holes: FastHashMap<ExprId, Vec<InterpHolePlan>>,
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
     pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
     pub(crate) remaps: FastHashMap<ExprId, RemapPlan>,
@@ -110,9 +112,11 @@ impl TypedUnit {
     }
 
     pub(crate) fn ctor_arg_bubble(&self, call_id: ExprId, field: SymId) -> AtomBubblePolicy {
+        let key = (call_id, field);
         self.ctor_arg_bubbles
-            .get(&(call_id, field))
-            .map_or(AtomBubblePolicy::None, Clone::clone)
+            .get(&key)
+            .cloned()
+            .unwrap_or(AtomBubblePolicy::None)
     }
 
     /// Returns per-parameter-slot runtime atom-bubbling policies for call `call_id`, if any.
@@ -139,6 +143,10 @@ impl TypedUnit {
         self.selected_calls.get(expr.0).copied()
     }
 
+    pub(crate) fn selected_pun_entry(&self, span: Span) -> Option<Option<DefId>> {
+        self.selected_puns.get(&span).copied()
+    }
+
     /// Returns `true` when checking emitted at least one error-severity diagnostic.
     #[must_use]
     pub fn has_errors(&self) -> bool {
@@ -160,6 +168,7 @@ pub struct TypeEnv {
     pub expr_types: DenseMap<u32, TypeId>,
     /// Selected overload/UFCS targets keyed by `ExprId.0`.
     pub selected_calls: DenseMap<u32, DefId>,
+    pub(crate) selected_puns: FastHashMap<Span, Option<DefId>>,
     /// Lowered callable signatures keyed by [`DefId`].
     pub fn_sigs: FastHashMap<DefId, FnSig>,
     /// `O(1)` lookup from method/function name to all visible UFCS/overload candidates.
@@ -174,7 +183,7 @@ pub struct TypeEnv {
     pub struct_defs: FastHashMap<DefId, StructInfo>,
     pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), AtomBubblePolicy>,
     pub(crate) call_arg_bubbles: FastHashMap<ExprId, Vec<AtomBubblePolicy>>,
-    pub(crate) interp_holes: FastHashMap<ExprId, Vec<crate::interp::InterpHolePlan>>,
+    pub(crate) interp_holes: FastHashMap<ExprId, Vec<InterpHolePlan>>,
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
     pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
     pub(crate) remaps: RemapTable,
@@ -236,8 +245,11 @@ impl TypeEnv {
         let mut arena = TypeArena::new();
         let (div_by_zero_sym, out_of_bounds_sym) =
             (interner.intern("divByZero"), interner.intern("outOfBounds"));
-        let not_found_sym = interner.intern("notFound");
-        let (empty_sym, errs_sym) = (interner.intern("empty"), interner.intern("errs"));
+        let (not_found_sym, empty_sym, errs_sym) = (
+            interner.intern("notFound"),
+            interner.intern("empty"),
+            interner.intern("errs"),
+        );
         let (div_by_zero_ty, out_of_bounds_ty) =
             (arena.atom(div_by_zero_sym), arena.atom(out_of_bounds_sym));
         let (not_found_ty, empty_ty) = (arena.atom(not_found_sym), arena.atom(empty_sym));
@@ -250,6 +262,7 @@ impl TypeEnv {
             domains: DenseMap::new(),
             expr_types: DenseMap::new(),
             selected_calls: DenseMap::new(),
+            selected_puns: FastHashMap::default(),
             fn_sigs: FastHashMap::default(),
             ufcs_by_name: FastHashMap::default(),
             overload_set_tys: FastHashMap::default(),
@@ -299,18 +312,14 @@ impl TypeEnv {
     }
 
     fn index_resolved_defs(&mut self, resolved: &ResolvedUnit, interner: &Interner) {
-        for (def_id, info) in resolved.defs.iter_enumerated() {
-            let _ = self.def_names.insert(def_id, info.name);
-            match info.kind {
-                DefKind::Param | DefKind::Local | DefKind::Value => {
-                    self.binder_defs.insert((info.name, info.span), def_id);
-                }
-                DefKind::Prelude { is_func: true } => {
-                    if let Some(name) = interner.resolve(info.name) {
-                        crate::seed_prelude_func(self, def_id, info.name, name, info.span);
-                    }
-                }
-                _ => {}
+        for (id, info) in resolved.defs.iter_enumerated() {
+            let _ = self.def_names.insert(id, info.name);
+            if matches!(info.kind, DefKind::Param | DefKind::Local | DefKind::Value) {
+                self.binder_defs.insert((info.name, info.span), id);
+            } else if matches!(info.kind, DefKind::Prelude { is_func: true })
+                && let Some(n) = interner.resolve(info.name)
+            {
+                crate::seed_prelude_func(self, id, info.name, n, info.span);
             }
         }
     }
@@ -325,12 +334,8 @@ impl TypeEnv {
     pub fn bind_scope_sym(&mut self, sym: SymId, def: DefId) {
         let prev = self.scope_syms.insert(sym, def);
         self.tx.record(UndoEntry::ScopeSym { sym, prev });
-        if self.tx.is_active()
-            && self
-                .def_types
-                .get(def)
-                .is_some_and(|&ty| crate::diag_constraints::is_refined_domain_type(&self.arena, ty))
-        {
+        let is_ref = |&ty| is_refined_domain_type(&self.arena, ty);
+        if self.tx.is_active() && self.def_types.get(def).is_some_and(is_ref) {
             self.refined_local_stack.push((sym, def));
         }
     }
@@ -353,20 +358,18 @@ impl TypeEnv {
     /// Returns the active [`ScalarDomain`] for `def`, derived from its type when absent.
     #[must_use]
     pub fn scalar_domain(&self, def: DefId) -> ScalarDomain {
-        if let Some(dom) = self.domains.get(def) {
-            return dom.clone();
-        }
-        self.effective_type(def).map_or(ScalarDomain::Top, |ty| {
-            type_to_scalar_domain(&self.arena, ty)
+        self.domains.get(def).cloned().unwrap_or_else(|| {
+            self.effective_type(def).map_or(ScalarDomain::Top, |ty| {
+                type_to_scalar_domain(&self.arena, ty)
+            })
         })
     }
 
     /// Begins a nested undo-log transaction covering all mutable tables and diagnostics.
     #[must_use]
     pub fn begin_tx(&mut self) -> TxMark {
-        self.tx
-            .begin(self.diags.len())
-            .with_stack_lens(self.narrowed_stack.len(), self.refined_local_stack.len())
+        let (n, r) = (self.narrowed_stack.len(), self.refined_local_stack.len());
+        self.tx.begin(self.diags.len()).with_stack_lens(n, r)
     }
 
     /// Commits changes made since `mark`.
@@ -379,8 +382,7 @@ impl TypeEnv {
         self.run_tx_rollback(mark, true);
     }
 
-    /// Reverts only branch-local narrowings since `mark` in `O(branch_edits)`,
-    /// keeping `expr_types`, `selected_calls`, and `diags` produced in the branch.
+    /// Reverts branch-local narrowings since `mark` while keeping `expr_types`, `selected_calls`, and `diags`.
     pub fn rollback_branch_narrowings(&mut self, mark: TxMark) {
         self.run_tx_rollback(mark, false);
     }
@@ -396,8 +398,7 @@ impl TypeEnv {
             unreachable: &mut self.unreachable,
         };
         if full {
-            let diag_len = self.tx.rollback(mark, &mut tables);
-            self.diags.truncate(diag_len);
+            self.diags.truncate(self.tx.rollback(mark, &mut tables));
         } else {
             self.tx.rollback_narrowings(mark, &mut tables);
         }
@@ -459,7 +460,6 @@ impl TypeEnv {
         self.diags.push(diag);
     }
 
-    /// Records per-parameter-slot runtime atom-bubbling policies for `call_id`.
     pub(crate) fn set_call_arg_bubbles(&mut self, call_id: ExprId, bubbles: Vec<AtomBubblePolicy>) {
         if bubbles.iter().any(|b| !b.is_none()) {
             self.call_arg_bubbles.insert(call_id, bubbles);
@@ -478,6 +478,7 @@ impl TypeEnv {
             expr_types: self.expr_types,
             def_types: self.def_types,
             selected_calls: self.selected_calls,
+            selected_puns: self.selected_puns,
             structs: self.struct_defs,
             ctor_arg_bubbles: self.ctor_arg_bubbles,
             call_arg_bubbles: self.call_arg_bubbles,

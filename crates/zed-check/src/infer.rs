@@ -20,7 +20,7 @@ use crate::interp::enter_string_interp;
 use crate::lit::{parse_float_singleton, parse_int_lexeme};
 use crate::ops::{BinOpInput, synth_binary, synth_range, synth_unary};
 use crate::record_expr::{step_record_expr, try_enter_record_or_with};
-use crate::ufcs_buckets::{enter_name_expr, try_finish_alias_call};
+use crate::ufcs_buckets::{enter_name_expr, eval_pun_arg, try_finish_alias_call};
 
 /// Bidirectional checking mode (`Synth` infers bottom-up; `Check(expected)`
 /// pushes an expected type downward into lambdas, blocks, `if`, and `else`).
@@ -139,14 +139,19 @@ fn step_engine(
         | Step::EnterWith { .. }
         | Step::FinishWith { .. } => step_record_expr(env, inputs, step, work, vals),
         Step::FinishCall { .. } if try_finish_alias_call(env, inputs, aliases, &step, vals) => {}
+        Step::EvalPunArg {
+            name,
+            span,
+            site,
+            mode,
+        } => eval_pun_arg(env, inputs, aliases, name, span, site, mode, vals),
         Step::EnterLambda { .. }
         | Step::FinishLambda { .. }
         | Step::EnterCall { .. }
         | Step::AfterCallCallee { .. }
         | Step::EnterMethodCall { .. }
         | Step::AfterMethodRecv { .. }
-        | Step::FinishCall { .. }
-        | Step::EvalPunArg { .. } => {
+        | Step::FinishCall { .. } => {
             step_lambda_and_calls(env, inputs, callables, step, work, vals);
         }
         other => step_else_and_match(env, inputs, other, work, vals),

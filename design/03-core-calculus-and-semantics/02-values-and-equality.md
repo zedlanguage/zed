@@ -27,7 +27,7 @@ of a single mathematical abstraction: a **morphism** (partial or total function)
 | Record / Struct `{ x: a, y: b }` | Labelled product | Finite field set `{#x, #y}` | Unboxed flat struct |
 | Array `[v0, v1, ...]` | Dense rank family | Integer interval `int[0..<n]` | Contiguous vector / persistent tree |
 | Map `{ k -> v }` | Sparse keyed family | Arbitrary key type `K` (`K ->? V`) | Hash / ordered B-tree / PAM tree |
-| Set `Set(K)` | Indicator family | `K ->? ()` | Key-only set / bitset |
+| Set `Set(K)` | Partial self-map | `K ->? K` | Key-only set / bitset |
 | Function `K -> V` | Intensional morphism | Parameter domain `K` | Compiled closure / lookup table |
 | Stream `Stream(V)` | Append-only sequence | Unbounded `Seq` / wave keys | Demand-driven incremental pipeline |
 | Mutable variable (in `loop`) | Generation history | `Gen -> V` (`int[0..<len]`) | Inferred retention ring / in-place reuse |

@@ -30,6 +30,14 @@ impl CallableFrame {
     }
 }
 
+/// Identifies the originating call argument or record literal field of a
+/// punned value reference (`f(g:)` / `{ g: }`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PunSite {
+    CallArg(ExprId, u32),
+    RecordField(ExprId, u32),
+}
+
 pub(crate) struct LocalFnBodySpec {
     pub(crate) def_id: Option<DefId>,
     pub(crate) params: Vec<Param>,
@@ -176,6 +184,8 @@ pub(crate) enum Step {
     EvalPunArg {
         name: SymId,
         span: Span,
+        site: PunSite,
+        mode: CheckMode,
     },
     FinishBlock {
         id: ExprId,

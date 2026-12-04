@@ -76,14 +76,15 @@ fn hole_zir_defaults(ctx: &ZirLowerer<'_>, callee: Option<zed_resolve::DefId>) -
     let Some(def_id) = callee else {
         return Vec::new();
     };
-    let Some(meta) = ctx.func_meta.get(&def_id) else {
+    let params = ctx
+        .func_meta
+        .get(&def_id)
+        .map(|m| m.ast_params.as_slice())
+        .or_else(|| ctx.local_fn_params.get(&def_id).map(Vec::as_slice));
+    let Some(params) = params else {
         return Vec::new();
     };
-    meta.ast_params
-        .iter()
-        .skip(1)
-        .filter_map(|p| p.default)
-        .collect()
+    params.iter().skip(1).filter_map(|p| p.default).collect()
 }
 
 /// Finishes ZIR lowering of `Expr::StringInterp` by applying per-hole
@@ -189,15 +190,21 @@ fn lower_zir_hole_conv(
     if let Some(def_id) = callee
         && let Some(&callee_val) = ctx.def_values.get(&def_id)
     {
-        let arg = raw_vals.get(*cursor).copied().unwrap_or(ValueId(0));
-        *cursor += 1;
-        let args = [arg];
+        let argc = 1 + ctx.local_fn_params.get(&def_id).map_or(0, |ps| {
+            ps.iter().skip(1).filter(|p| p.default.is_some()).count()
+        });
+        let end = (*cursor + argc).min(raw_vals.len());
+        let args = &raw_vals[*cursor..end];
+        *cursor = end;
         let bubbles = [bubble];
-        return emit_guarded_call(ctx, &args, Some(&bubbles), &guard_fact, hole_span, |c| {
+        return emit_guarded_call(ctx, args, Some(&bubbles), &guard_fact, hole_span, |c| {
+            let mut inputs = Vec::with_capacity(args.len() + 1);
+            inputs.push(callee_val);
+            inputs.extend_from_slice(args);
             Ok(c.emit_apply(
                 c.cur_region,
                 ApplyTarget::Indirect,
-                &[callee_val, arg],
+                &inputs,
                 &guard_fact,
                 hole_span,
             ))

@@ -2,9 +2,11 @@
 //! value-position overload selection, and infix precedence guard
 //! (`E_INFIX_PRECEDENCE`) with verified closed repairs for [`crate::ufcs`].
 
+mod alias_call;
 mod value_sel;
 
-pub(crate) use self::value_sel::{enter_name_expr, try_finish_alias_call};
+pub(crate) use self::alias_call::try_finish_alias_call;
+pub(crate) use self::value_sel::{enter_name_expr, eval_pun_arg, expected_call_arg_types_labeled};
 
 use zed_diag::{DiagDoc, RepairOption, TextEdit};
 use zed_hash::FastHashMap;
@@ -224,11 +226,24 @@ pub(crate) fn narrow_chain_for_arg0(
     arg0_ty: TypeId,
     out: &mut Vec<DefId>,
 ) -> bool {
+    // Equivalence proof for the `<= 4` fast path (`RUST_STANDARDS.md §4`):
+    // Let `S` be the candidate slice and `M(X)` the set of candidates in `X`
+    // that pass full argument matching in `collect_matching_candidates`
+    // (`crates/zed-check/src/ufcs.rs`). Bucket narrowing computes a sound
+    // superset `B(S, arg0_ty)` satisfying `M(S) ⊆ B(S, arg0_ty) ⊆ S`, and the
+    // caller (`narrow_two_chains` / `resolve_overload_set`) immediately filters
+    // the returned slice through `collect_matching_candidates` + `dedup`. Hence
+    // `M(B(S, arg0_ty)) == M(S)` for every `S` and `arg0_ty`, so appending `S`
+    // unfiltered when `|S| <= 4` yields the exact same matched candidate set
+    // and selected overload as bucketing `S`, avoiding hash-map build overhead
+    // on tiny block-local chains.
     if slice.len() <= 4 {
         out.extend_from_slice(slice);
         return true;
     }
-    let len = u32::try_from(slice.len()).unwrap_or(u32::MAX);
+    let Ok(len) = u32::try_from(slice.len()) else {
+        return false;
+    };
     let key = BucketCacheKey::Chain(chain_id, len);
     let needs_build = env
         .overload_buckets

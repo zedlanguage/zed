@@ -2,7 +2,7 @@
 //! zero-capture local functions lift to private ZIR functions, capturing local
 //! functions lower to closures, and local binds mirror `Stmt::Bind`.
 
-mod order;
+pub(crate) mod order;
 
 use zed_hash::FastHashMap;
 use zed_intern::SymId;

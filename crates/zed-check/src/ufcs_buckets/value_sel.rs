@@ -1,31 +1,30 @@
-//! Value-position overload disambiguation (`R5-05e`): preserves
+//! Value-position overload disambiguation: preserves
 //! intersection-arrow checking, records a unique matching arm in
-//! `env.selected_calls` when an expected function type or alias call uniquely
-//! selects one overload, and rejects escaping unannotated overload values with
+//! `env.selected_calls` / `env.selected_puns` when an expected function type
+//! uniquely selects one overload, and rejects escaping unannotated overload
+//! values (including punned arguments and record fields) with
 //! [`E_AMBIGUOUS_CALL`].
 
 use zed_diag::DiagDoc;
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
-use zed_resolve::{DefId, OverloadSetId, Resolution};
+use zed_resolve::{DefId, OverloadSetId, Resolution, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{BindTarget, Decl, DeclId, Expr, ExprId};
-use zed_types::{TypeId, TypeNode, is_disjoint, is_subtype, without_atoms};
+use zed_syntax::ast::{BindTarget, CallArg, Decl, DeclId, Expr, ExprId};
+use zed_types::{TypeId, TypeNode, is_disjoint, is_subtype};
 
-use crate::calls::{CallSite, ResolvedCallArg, assign_arg_slots, resolve_overload_set_by_id};
-use crate::diag::{
-    E_AMBIGUOUS_CALL, E_ARITY_MISMATCH, E_TYPE_MISMATCH, E_UNBOUND, MismatchDiag,
-    type_mismatch_diag,
-};
+use crate::calls::expected_call_param_types;
+
+use crate::diag::{E_AMBIGUOUS_CALL, E_UNBOUND};
 use crate::diag_constraints::push_constrained_diag;
 use crate::env::{FnSig, TypeEnv};
 use crate::infer::{CheckInputs, CheckMode, record};
-use crate::infer_step::Step;
+use crate::infer_step::{PunSite, Step};
 use crate::rec::peel_mu_head;
 use crate::ufcs_buckets::{BucketCacheKey, OverloadBuckets, TopOverloadAliases};
 use crate::ufcs_coherence::compute_overload_set_type;
 
-fn lookup_top_alias(env: &TypeEnv, def_id: DefId) -> Option<OverloadSetId> {
+pub(super) fn lookup_top_alias(env: &TypeEnv, def_id: DefId) -> Option<OverloadSetId> {
     env.overload_buckets
         .get(&BucketCacheKey::TopAliasTable)?
         .top_aliases
@@ -35,7 +34,7 @@ fn lookup_top_alias(env: &TypeEnv, def_id: DefId) -> Option<OverloadSetId> {
         .copied()
 }
 
-fn has_top_aliases(env: &TypeEnv) -> bool {
+pub(super) fn has_top_aliases(env: &TypeEnv) -> bool {
     env.overload_buckets
         .get(&BucketCacheKey::TopAliasTable)
         .and_then(|b| b.top_aliases.as_deref())
@@ -85,6 +84,31 @@ fn try_bind_top_overload_alias(
     false
 }
 
+fn overload_set_inter_type(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    set_id: OverloadSetId,
+) -> TypeId {
+    if let Some(&cached) = env.overload_set_tys.get(&set_id.0) {
+        return cached;
+    }
+    let Some(s) = inputs.resolved.overload_set(set_id) else {
+        return env.arena.any;
+    };
+    let computed = s
+        .candidates
+        .with_slice(|cands| compute_overload_set_type(env, cands));
+    let unsettled = s.candidates.iter().any(|d| {
+        env.fn_sigs
+            .get(d)
+            .is_some_and(|sig| sig.ret_span.is_none() && sig.ret_ty == env.arena.any)
+    });
+    if !unsettled {
+        env.overload_set_tys.insert(set_id.0, computed);
+    }
+    computed
+}
+
 /// Synthesizes or checks an `Expr::Name` expression, caching overload
 /// intersection types and applying value-position overload disambiguation.
 pub(crate) fn enter_name_expr(
@@ -114,24 +138,7 @@ pub(crate) fn enter_name_expr(
             }
         }
         Some(Resolution::Overload(set_id)) => {
-            let inter = if let Some(&cached) = env.overload_set_tys.get(&set_id.0) {
-                cached
-            } else if let Some(s) = inputs.resolved.overload_set(*set_id) {
-                let computed = s
-                    .candidates
-                    .with_slice(|cands| compute_overload_set_type(env, cands));
-                let unsettled = s.candidates.iter().any(|d| {
-                    env.fn_sigs
-                        .get(d)
-                        .is_some_and(|sig| sig.ret_span.is_none() && sig.ret_ty == env.arena.any)
-                });
-                if !unsettled {
-                    env.overload_set_tys.insert(set_id.0, computed);
-                }
-                computed
-            } else {
-                env.arena.any
-            };
+            let inter = overload_set_inter_type(env, inputs, *set_id);
             if is_callee {
                 inter
             } else {
@@ -152,6 +159,148 @@ pub(crate) fn enter_name_expr(
         Some(_) => env.arena.any,
     };
     record(env, id, ty, vals);
+}
+
+/// Evaluates a punned call argument (`take(g:)`, `Wrap(g:)`) or record literal
+/// field (`{ g: }`), consulting `zed-resolve`'s pun resolution tables and
+/// enforcing overload/alias arm selection identically to [`enter_name_expr`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pun evaluation shares env, inputs, aliases, name, span, site, mode, and value stack"
+)]
+pub(crate) fn eval_pun_arg(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    aliases: &FastHashMap<DefId, OverloadSetId>,
+    name: SymId,
+    span: Span,
+    site: PunSite,
+    mode: CheckMode,
+    vals: &mut Vec<TypeId>,
+) {
+    let pun_res = match site {
+        PunSite::CallArg(expr, idx) => inputs.resolved.call_arg_pun_resolution(expr, idx as usize),
+        PunSite::RecordField(expr, idx) => inputs
+            .resolved
+            .record_field_pun_resolution(expr, idx as usize),
+    };
+    let ty = match pun_res {
+        Some(Resolution::Single(def_id)) => {
+            let base = env.effective_type(*def_id).unwrap_or(env.arena.any);
+            let alias_set = aliases
+                .get(def_id)
+                .copied()
+                .or_else(|| lookup_top_alias(env, *def_id));
+            if let Some(set_id) = alias_set {
+                resolve_overload_pun(env, inputs, span, name, set_id, mode, base)
+            } else {
+                env.selected_puns.remove(&span);
+                base
+            }
+        }
+        Some(Resolution::Overload(set_id)) => {
+            let inter = overload_set_inter_type(env, inputs, *set_id);
+            resolve_overload_pun(env, inputs, span, name, *set_id, mode, inter)
+        }
+        None => {
+            if let Some(def_id) = env.lookup_scope_sym(name) {
+                env.effective_type(def_id).unwrap_or(env.arena.any)
+            } else {
+                emit_unbound_pun(env, inputs.interner, name, span)
+            }
+        }
+        Some(Resolution::Error) => emit_unbound_pun(env, inputs.interner, name, span),
+        Some(_) => env.arena.any,
+    };
+    vals.push(ty);
+}
+
+fn emit_unbound_pun(env: &mut TypeEnv, interner: &Interner, name: SymId, span: Span) -> TypeId {
+    let text = interner.resolve(name).unwrap_or("?");
+    env.push_diag(DiagDoc::error(
+        E_UNBOUND,
+        span,
+        format!("unbound punned argument `{text}`"),
+    ));
+    env.arena.never
+}
+
+fn resolve_overload_pun(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    span: Span,
+    sym: SymId,
+    set_id: OverloadSetId,
+    mode: CheckMode,
+    inter: TypeId,
+) -> TypeId {
+    let CheckMode::Check(exp_ty) = mode else {
+        env.selected_puns.insert(span, None);
+        emit_ambiguous_overload_value(env, inputs.interner, sym, span);
+        return env.arena.never;
+    };
+    let exp_node = env.arena.get(peel_mu_head(&env.arena, exp_ty)).cloned();
+    let Some(TypeNode::Fn {
+        params: exp_params,
+        ret: exp_ret,
+    }) = exp_node
+    else {
+        env.selected_puns.insert(span, None);
+        if is_subtype(&env.arena, inter, exp_ty).unwrap_or(false) {
+            emit_ambiguous_overload_value(env, inputs.interner, sym, span);
+            return env.arena.never;
+        }
+        return inter;
+    };
+    if !is_subtype(&env.arena, inter, exp_ty).unwrap_or(false) {
+        env.selected_puns.insert(span, None);
+        return inter;
+    }
+    if let Some(chosen) = select_unique_overload_arm(env, inputs, set_id, &exp_params, exp_ret) {
+        env.selected_puns.insert(span, Some(chosen));
+        return inter;
+    }
+    env.selected_puns.insert(span, None);
+    emit_ambiguous_overload_value(env, inputs.interner, sym, span);
+    env.arena.never
+}
+
+/// Computes expected parameter types for call arguments, matching labeled/punned
+/// arguments by parameter name when a single callee signature is known.
+pub(crate) fn expected_call_arg_types_labeled(
+    env: &TypeEnv,
+    resolved: &ResolvedUnit,
+    call_id: ExprId,
+    callee_ty: Option<TypeId>,
+    args: &[CallArg],
+    is_method: bool,
+) -> Option<Vec<TypeId>> {
+    if args.iter().any(|a| a.label.is_some()) {
+        let sig = match resolved.expr_resolution(call_id) {
+            Some(Resolution::Single(d)) => env.fn_sigs.get(d),
+            Some(Resolution::Ufcs { candidates, .. }) => resolved
+                .overload_candidates(*candidates)
+                .single()
+                .and_then(|d| env.fn_sigs.get(&d)),
+            _ => None,
+        };
+        if let Some(sig) = sig {
+            let params = sig.params.get(usize::from(is_method)..)?;
+            let out = args
+                .iter()
+                .enumerate()
+                .map(|(idx, arg)| match arg.label {
+                    Some(lbl) => params
+                        .iter()
+                        .find(|p| p.name == lbl)
+                        .map_or(env.arena.any, |p| p.ty),
+                    None => params.get(idx).map_or(env.arena.any, |p| p.ty),
+                })
+                .collect();
+            return Some(out);
+        }
+    }
+    expected_call_param_types(env, resolved, call_id, callee_ty, args.len())
 }
 
 /// Resolves an overloaded identifier (or overload-alias binding) in value position.
@@ -234,199 +383,6 @@ fn try_bind_overload_alias(
         return try_bind_top_overload_alias(env, inputs, id, set_id, require_unannotated);
     }
     false
-}
-
-/// Resolves a `Step::FinishCall` whose callee is a tracked local or top-level
-/// overload alias directly through [`resolve_overload_set_by_id`], enforcing
-/// any declared `Fn` type annotation on the alias before and after dispatch.
-pub(crate) fn try_finish_alias_call(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    aliases: &FastHashMap<DefId, OverloadSetId>,
-    step: &Step,
-    vals: &mut Vec<TypeId>,
-) -> bool {
-    if aliases.is_empty() && !has_top_aliases(env) {
-        return false;
-    }
-    let Step::FinishCall {
-        id,
-        callee: Some(callee_eid),
-        callee_name,
-        arg_meta,
-        has_callee_ty: true,
-        span,
-    } = step
-    else {
-        return false;
-    };
-    let Some(Resolution::Single(alias_def)) = inputs.resolved.expr_resolution(*callee_eid) else {
-        return false;
-    };
-    let Some(set_id) = aliases
-        .get(alias_def)
-        .copied()
-        .or_else(|| lookup_top_alias(env, *alias_def))
-    else {
-        return false;
-    };
-    let start = vals.len().saturating_sub(arg_meta.len());
-    let arg_tys: Vec<TypeId> = vals.drain(start..).collect();
-    let callee_ty = vals.pop();
-    let resolved_args: Vec<ResolvedCallArg> = arg_meta
-        .iter()
-        .copied()
-        .zip(arg_tys)
-        .map(|((label, sp), ty)| ResolvedCallArg {
-            label,
-            ty,
-            span: sp,
-        })
-        .collect();
-    let site = CallSite {
-        call_id: *id,
-        callee_expr: Some(*callee_eid),
-        callee_ty,
-        callee_name: *callee_name,
-        span: *span,
-    };
-    let final_ty = dispatch_alias_call(env, inputs, site, set_id, &resolved_args);
-    record(env, *id, final_ty, vals);
-    true
-}
-
-fn dispatch_alias_call(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    site: CallSite,
-    set_id: OverloadSetId,
-    args: &[ResolvedCallArg],
-) -> TypeId {
-    let exp_params = alias_expected_params(env, site.callee_ty);
-    if let Some(ep) = &exp_params
-        && !validate_alias_pre_dispatch(env, inputs.interner, site, args, ep)
-    {
-        return env.arena.never;
-    }
-    let res = resolve_overload_set_by_id(env, inputs, site, set_id, args);
-    let post_ok = exp_params
-        .as_deref()
-        .is_none_or(|ep| validate_alias_selected_arm(env, inputs.interner, site, args, ep));
-    if post_ok { res } else { env.arena.never }
-}
-
-fn alias_expected_params(env: &mut TypeEnv, callee_ty: Option<TypeId>) -> Option<Vec<TypeId>> {
-    let pure = without_atoms(&mut env.arena, callee_ty?);
-    match env.arena.get(peel_mu_head(&env.arena, pure)) {
-        Some(TypeNode::Fn { params, .. }) => Some(params.to_vec()),
-        _ => None,
-    }
-}
-
-fn emit_alias_arg_mismatch(
-    env: &mut TypeEnv,
-    interner: &Interner,
-    span: Span,
-    expected: TypeId,
-    found: TypeId,
-) {
-    let d = type_mismatch_diag(
-        &env.arena,
-        interner,
-        MismatchDiag {
-            code: E_TYPE_MISMATCH,
-            span,
-            expected,
-            found,
-            context: "function argument type mismatch",
-            expected_span: None,
-            repairs: Vec::new(),
-        },
-    );
-    push_constrained_diag(env, interner, d);
-}
-
-fn validate_alias_pre_dispatch(
-    env: &mut TypeEnv,
-    interner: &Interner,
-    site: CallSite,
-    args: &[ResolvedCallArg],
-    exp_params: &[TypeId],
-) -> bool {
-    if args.len() != exp_params.len() {
-        let name = interner.resolve(site.callee_name).unwrap_or("?");
-        let msg = format!(
-            "`{name}` expects {} argument(s), found {}",
-            exp_params.len(),
-            args.len()
-        );
-        push_constrained_diag(
-            env,
-            interner,
-            DiagDoc::error(E_ARITY_MISMATCH, site.span, msg),
-        );
-        return false;
-    }
-    if args.iter().any(|a| a.label.is_some()) {
-        return true;
-    }
-    for (arg, &exp_param) in args.iter().zip(exp_params) {
-        let pure = without_atoms(&mut env.arena, arg.ty);
-        if pure != env.arena.never && !is_subtype(&env.arena, pure, exp_param).unwrap_or(false) {
-            emit_alias_arg_mismatch(env, interner, arg.span, exp_param, pure);
-            return false;
-        }
-    }
-    true
-}
-
-fn validate_alias_selected_arm(
-    env: &mut TypeEnv,
-    interner: &Interner,
-    site: CallSite,
-    args: &[ResolvedCallArg],
-    exp_params: &[TypeId],
-) -> bool {
-    if let Some(chosen) = env.selected_calls.get(site.call_id.0).copied()
-        && let Some(sig) = env.fn_sigs.get(&chosen).cloned()
-        && let Ok(slots) = assign_arg_slots(interner, &sig, args)
-    {
-        for (slot_idx, opt_arg_idx) in slots.into_iter().enumerate() {
-            let Some(arg_idx) = opt_arg_idx else {
-                continue;
-            };
-            let arg = &args[arg_idx];
-            let Some(&exp_param) = exp_params.get(slot_idx) else {
-                let name = interner.resolve(site.callee_name).unwrap_or("?");
-                let msg = format!(
-                    "`{name}` expects {} argument(s), found parameter slot #{}",
-                    exp_params.len(),
-                    slot_idx + 1
-                );
-                push_constrained_diag(
-                    env,
-                    interner,
-                    DiagDoc::error(E_ARITY_MISMATCH, site.span, msg),
-                );
-                env.selected_calls.remove(site.call_id.0);
-                return false;
-            };
-            let pure = without_atoms(&mut env.arena, arg.ty);
-            let bad_pure = pure != env.arena.never
-                && !is_subtype(&env.arena, pure, exp_param).unwrap_or(false);
-            let disjoint_arm = sig
-                .params
-                .get(slot_idx)
-                .is_some_and(|p| is_disjoint(&env.arena, p.ty, exp_param).unwrap_or(false));
-            if bad_pure || disjoint_arm {
-                let found = if bad_pure { pure } else { arg.ty };
-                emit_alias_arg_mismatch(env, interner, arg.span, exp_param, found);
-                env.selected_calls.remove(site.call_id.0);
-                return false;
-            }
-        }
-    }
-    true
 }
 
 fn select_unique_overload_arm(

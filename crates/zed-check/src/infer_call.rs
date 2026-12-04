@@ -1,20 +1,18 @@
 //! Iterative lambda, direct call, UFCS method call, and payload atom constructor
 //! steps for [`crate::infer::check_expr_iter`].
 
-use zed_diag::DiagDoc;
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId, Param};
 use zed_types::{TypeId, TypeNode};
 
-use crate::calls::{
-    CallSite, ResolvedCallArg, expected_call_param_types, resolve_call_with_source,
-    resolve_struct_ctor_def,
-};
-use crate::diag::E_UNBOUND;
+use crate::calls::{CallSite, ResolvedCallArg, resolve_call_with_source, resolve_struct_ctor_def};
 use crate::env::TypeEnv;
 use crate::infer::{CallableFrame, CheckInputs, CheckMode, FnContext, Step, record};
-use crate::{rec::peel_mu_head, ty_lower::lower_type, ufcs_buckets::check_infix_precedence};
+use crate::infer_step::PunSite;
+use crate::rec::peel_mu_head;
+use crate::ty_lower::lower_type;
+use crate::ufcs_buckets::{check_infix_precedence, expected_call_arg_types_labeled};
 
 pub(crate) fn enter_infix_call(
     env: &mut TypeEnv,
@@ -118,7 +116,6 @@ pub(crate) fn step_lambda_and_calls(
             };
             finish_call(env, inputs, state, vals);
         }
-        Step::EvalPunArg { name, span } => eval_pun_arg(env, inputs, name, span, vals),
         _ => {}
     }
 }
@@ -142,27 +139,6 @@ fn finish_lambda(
     env.rollback_branch_narrowings(mark);
     let fn_ty = env.arena.func(param_tys, actual_ret);
     record(env, id, fn_ty, vals);
-}
-
-fn eval_pun_arg(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    name: SymId,
-    span: Span,
-    vals: &mut Vec<TypeId>,
-) {
-    let ty = if let Some(def_id) = env.lookup_scope_sym(name) {
-        env.effective_type(def_id).unwrap_or(env.arena.any)
-    } else {
-        let text = inputs.interner.resolve(name).unwrap_or("?");
-        env.push_diag(DiagDoc::error(
-            E_UNBOUND,
-            span,
-            format!("unbound punned argument `{text}`"),
-        ));
-        env.arena.never
-    };
-    vals.push(ty);
 }
 
 #[expect(
@@ -299,7 +275,7 @@ fn push_direct_call_steps(
         has_callee_ty: false,
         span,
     });
-    push_call_arg_steps(args, expected, work);
+    push_call_arg_steps(id, args, 0, expected, work);
 }
 
 fn resolve_builtin_coll_ctor(inputs: &CheckInputs<'_>, callee: ExprId) -> Option<SymId> {
@@ -369,7 +345,7 @@ fn after_call_callee(
         _ => SymId(0),
     };
     let expected_params =
-        expected_call_param_types(env, inputs.resolved, id, callee_ty, args.len());
+        expected_call_arg_types_labeled(env, inputs.resolved, id, callee_ty, args, false);
     let arg_meta = collect_arg_meta(args);
     work.push(Step::FinishCall {
         id,
@@ -379,7 +355,7 @@ fn after_call_callee(
         has_callee_ty: true,
         span,
     });
-    push_call_arg_steps(args, expected_params.as_deref(), work);
+    push_call_arg_steps(id, args, 0, expected_params.as_deref(), work);
 }
 
 struct FinishCallState {
@@ -457,8 +433,8 @@ fn after_method_recv(
     work: &mut Vec<Step>,
 ) {
     let (id, method, recv_span, span) = call;
-    let expected_params = expected_call_param_types(env, inputs.resolved, id, None, args.len())
-        .or_else(|| {
+    let expected_params =
+        expected_call_arg_types_labeled(env, inputs.resolved, id, None, args, true).or_else(|| {
             crate::order::expected_builtin_method_param_types(env, inputs, method, recv_ty, args)
         });
     let mut arg_meta = Vec::with_capacity(args.len() + 1);
@@ -472,7 +448,8 @@ fn after_method_recv(
         has_callee_ty: false,
         span,
     });
-    push_call_arg_steps(args, expected_params.as_deref(), work);
+    let arg_offset = usize::from(matches!(inputs.ast.expr(id), Some(Expr::Call { .. })));
+    push_call_arg_steps(id, args, arg_offset, expected_params.as_deref(), work);
 }
 
 fn collect_arg_meta(args: &[CallArg]) -> Vec<(Option<SymId>, Span)> {
@@ -482,7 +459,13 @@ fn collect_arg_meta(args: &[CallArg]) -> Vec<(Option<SymId>, Span)> {
         .collect()
 }
 
-fn push_call_arg_steps(args: &[CallArg], expected: Option<&[TypeId]>, work: &mut Vec<Step>) {
+fn push_call_arg_steps(
+    call_id: ExprId,
+    args: &[CallArg],
+    arg_offset: usize,
+    expected: Option<&[TypeId]>,
+    work: &mut Vec<Step>,
+) {
     for (idx, arg) in args.iter().enumerate().rev() {
         let mode = expected
             .and_then(|v| v.get(idx).copied())
@@ -490,9 +473,12 @@ fn push_call_arg_steps(args: &[CallArg], expected: Option<&[TypeId]>, work: &mut
         if let Some(e) = arg.value {
             work.push(Step::EnterExpr { id: e, mode });
         } else if let Some(name) = arg.label {
+            let pun_idx = u32::try_from(idx + arg_offset).unwrap_or(u32::MAX);
             work.push(Step::EvalPunArg {
                 name,
                 span: arg.span,
+                site: PunSite::CallArg(call_id, pun_idx),
+                mode,
             });
         }
     }

@@ -669,3 +669,130 @@ main() -> (int, int, Utf8String, int) = {
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn local_alias_pun_errs_and_annotated_local_fn_4way_parity() -> TestRes {
+    // Identity-map `#errs` family unwraps to bare `#e` across all 4 backends, while
+    // non-identity map `{ #e -> 99 }` stays wrapped as `#errs(...)`.
+    let errs_self_map = r#"
+main() -> (int, int, Any) = (
+    ((#errs({ #e -> #e }) + #errs({ #e -> #e })) else #e -> 77) else #errs(_) -> 5,
+    ((#errs({ #e -> 99 }) + #errs({ #e -> 99 })) else #e -> 77) else #errs(_) -> 5,
+    #errs({ #e -> #e }) + #errs({ #e -> #e }),
+);
+"#;
+    let rep_map = verify_differential(
+        "errs_self_map_4way_parity",
+        errs_self_map,
+        &OracleConfig::default(),
+    )?;
+    assert_eq!(rep_map.kernel_canonical, rep_map.jit_pre_pe_canonical);
+    assert_eq!(rep_map.jit_pre_pe_canonical, rep_map.jit_post_pe_canonical);
+    assert_eq!(rep_map.jit_post_pe_canonical, rep_map.aot_canonical);
+    assert!(
+        rep_map
+            .aot_canonical
+            .starts_with("tuple:(int:77,int:5,atom:")
+            && !rep_map.aot_canonical.contains("(map:"),
+        "expected bare `#e` third tuple slot, got {}",
+        rep_map.aot_canonical
+    );
+    assert!(rep_map.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
+
+    // Forward capturing local functions across `Stmt::Bind`, local `Utf8String`
+    // default-parameter interpolation inside a lambda, annotated overload alias
+    // atom bubbling, forward-called `@inline local f`, and punned overload/alias
+    // arguments & checked record literals — all 4-way differential parity.
+    let combined = r#"
+struct Wrap { g: (int) -> int }
+struct Tag { id: int }
+f(x: 0) -> int = 100;
+f(x: int | #err) -> int = 1;
+f(s: Utf8String) -> int = s.len;
+f_pun(x: int) -> int = x + 1;
+f_pun(s: Utf8String) -> int = s.len;
+g = f_pun;
+take(g: (int) -> int) -> int = g(10);
+take_cb(cb: (int) -> int) -> int = cb(5);
+run_alias(c: bool) -> (int, int, int, int) = {
+    g_ann: (int | Utf8String) -> int = f;
+    g_allow: (int | #err | Utf8String) -> int = f;
+    (
+        g_ann(x: #err) else #err -> 77,
+        g_ann(if c { 0 } else { #err }) else #err -> 77,
+        g_ann(if !c { 0 } else { #err }) else #err -> 77,
+        g_allow(#err),
+    )
+};
+main() -> (int, int, Utf8String, (int, int, int, int), int, int) = {
+    fwd_bind = {
+        k = 4;
+        local a(n: int) -> int = b(n);
+        z = 3;
+        local b(n: int) -> int = k + n;
+        a(z)
+    };
+    fwd_later_cap = {
+        local a(n: int) -> int = b(n);
+        z = 10;
+        local b(n: int) -> int = z + n;
+        a(5)
+    };
+    interp_def = {
+        want_id = 7;
+        suffix_v = "tag7!";
+        local Utf8String(t: Tag, suf: Utf8String = suffix_v) -> Utf8String =
+            if t.id == want_id { suf } else { "other" };
+        mk = (t: Tag) -> "v=${t}";
+        mk(Tag(id: 7))
+    };
+    annot_fwd = {
+        local call_both() -> int = af(2) + af("abc");
+        @inline local af(x: int) -> int = x * 10;
+        @inline local af(s: Utf8String) -> int = s.len;
+        call_both()
+    };
+    pun_all = {
+        w = Wrap(g:);
+        r: { g: (int) -> int } = { g: };
+        k = 20;
+        local cb(x: int) -> int = x + k;
+        local cb(s: Utf8String) -> int = s.len;
+        lam = () -> take_cb(cb:);
+        take(g:) + (w.g)(0) + (r.g)(3) + lam()
+    };
+    (fwd_bind, fwd_later_cap, interp_def, run_alias(true), annot_fwd, pun_all)
+};
+"#;
+    assert_4way(
+        "local_alias_pun_and_annotated_local_fn_4way",
+        combined,
+        Some(
+            "tuple:(int:7,int:15,str:\"v=tag7!\",tuple:(int:77,int:100,int:77,int:1),int:23,int:41)",
+        ),
+    )?;
+
+    // Compile-rejection checks for recursive Mu `#errs`, self-map `#errs`,
+    // annotated alias disallowed `#err`, and ambiguous punned overload value.
+    assert_compile_rejected(
+        "reject_mu_errs_unhandled",
+        "type P = Set(#e) | #more(P);\nf(a: int | #errs(P), b: int | #errs(P)) -> int = (a + b) else #errs(_) -> 0;\n",
+        "E_UNHANDLED_FAILURE",
+    )?;
+    assert_compile_rejected(
+        "reject_self_map_errs_unhandled",
+        "f() -> int = (#errs({ #e -> #e }) + #errs({ #e -> #e })) else #errs(_) -> 0;\n",
+        "E_UNHANDLED_FAILURE",
+    )?;
+    assert_compile_rejected(
+        "reject_annotated_alias_disallowed_atom",
+        "f(x: int | #err) -> int = 1;\nf(s: Utf8String) -> int = s.len;\nmain() -> int = { g: (int | Utf8String) -> int = f; g(#err) };\n",
+        "E_UNHANDLED_FAILURE",
+    )?;
+    assert_compile_rejected(
+        "reject_ambiguous_pun_overload_value",
+        "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\ntake_any(g: Any) -> int = 0;\nmain() -> int = { g = f; take_any(g:) };\n",
+        "E_AMBIGUOUS_CALL",
+    )?;
+    Ok(())
+}

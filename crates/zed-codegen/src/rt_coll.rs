@@ -74,7 +74,7 @@ pub(crate) unsafe fn merge_failure_words(
         while let Some(a) = work.pop() {
             if let Ok((id, pay)) = ctx.heap.atom_payload_parts(a)
                 && id == at.errs
-                && let Ok(members) = ctx.heap.pset_to_vec(pay)
+                && let Some(members) = errs_family_atoms(ctx, pay)
                 && !members.is_empty()
                 && members.iter().all(|&w| user_atom_id_of(ctx, w).is_some())
             {
@@ -96,6 +96,27 @@ pub(crate) unsafe fn merge_failure_words(
         let out = or_rt_err(at, ctx.heap.alloc_atom_payload(at.errs, set));
         let _ = ctx.heap.dec_rc(set);
         out
+    }
+}
+
+/// Borrowed members of an `#errs` family payload that `zed_kernel::merge_failure_atoms`
+/// treats as a set: every `PSet` element, or every key of a `PMap` whose entries
+/// are all identity pairs (`k -> k`). Returns `None` for any other payload.
+#[expect(
+    unsafe_code,
+    reason = "reading borrowed PSet/PMap members from raw Words"
+)]
+unsafe fn errs_family_atoms(ctx: &RtContext, pay: Word) -> Option<Vec<Word>> {
+    // SAFETY: Caller guarantees `pay` is a live heap word in `ctx.heap`.
+    unsafe {
+        if let Ok(members) = ctx.heap.pset_to_vec(pay) {
+            return Some(members);
+        }
+        let entries = ctx.heap.pmap_entries(pay).ok()?;
+        entries
+            .iter()
+            .all(|&(k, v)| ctx.heap.words_eq(k, v).ok() == Some(true))
+            .then(|| entries.iter().map(|&(k, _)| k).collect())
     }
 }
 
