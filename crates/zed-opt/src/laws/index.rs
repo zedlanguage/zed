@@ -54,6 +54,11 @@ impl ModuleIndex {
                     if matches!(node.kind, NodeKind::Return) {
                         continue;
                     }
+                    if let NodeKind::LoadParam { index } = node.kind
+                        && let Some(&param_vid) = reg.params.get(index as usize)
+                    {
+                        inc_use(&mut use_counts, param_vid);
+                    }
                 }
                 for &inp in module.node_inputs(nid).unwrap_or(&[]) {
                     inc_use(&mut use_counts, inp);

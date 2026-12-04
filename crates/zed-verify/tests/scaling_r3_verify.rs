@@ -27,7 +27,7 @@ use zed_verify::{
     LawReplayContext, PortCommutePolicy, RewriteStep, StepJustification, VerifyCert,
     replay_law_cert, verify_combined_cert, verify_fusion_cert,
 };
-use zed_zir::hash::{FuncDigestTrie, combine_module_digest_with_trie};
+use zed_zir::hash::{FuncDigestTrie, alpha_hash_funcs, combine_module_digest_with_trie};
 use zed_zir::{
     ConstVal, EdgeFact, EmptyLevelPolicy, FuncId, KeyPath, KeyStep, LineageTransform,
     ModuleBuilder, NodeId, NodeRemapInfo, OriginDescriptor, ParamSpec, PortOp, PrimOp, Purity,
@@ -254,11 +254,12 @@ fn build_multifunc_tier1_fixture(s: usize) -> Result<VerifyFixture, Box<dyn Erro
 
     let mut trie_entries = Vec::with_capacity(extra_funcs + 1);
     let mut rem = rem_before;
-    let mut cur_f0_d = alpha_hash_func(&before, FuncId(0), &interner)?;
+    let digests = alpha_hash_funcs(&before, &interner)?;
+    let mut cur_f0_d = *digests.get(FuncId(0)).ok_or("missing f0 digest")?;
     trie_entries.push((true, cur_f0_d));
     for idx in 0..extra_funcs {
         let fid = FuncId((idx + 1) as u32);
-        trie_entries.push((false, alpha_hash_func(&before, fid, &interner)?));
+        trie_entries.push((false, *digests.get(fid).ok_or("missing helper digest")?));
     }
     let mut trie = FuncDigestTrie::from_entries(trie_entries);
     let init_h = combine_module_digest_with_trie(Some(cur_f0_d), trie.root_digest());

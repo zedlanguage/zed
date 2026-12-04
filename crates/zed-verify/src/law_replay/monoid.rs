@@ -138,6 +138,7 @@ pub(crate) fn classify_scan_monoid(
     flags: i64,
     out_ty: &ZirType,
 ) -> Option<(ScanMonoid, PrimOp)> {
+    let out_carrier = carrier_of(out_ty)?;
     let (op, carrier) = match (flags >> 5) & 0x1F {
         1 => (MonoidKind::Add, Carrier::Int),
         2 => (MonoidKind::Mul, Carrier::Int),
@@ -147,11 +148,13 @@ pub(crate) fn classify_scan_monoid(
         8 => (MonoidKind::And, Carrier::Bool),
         9 => (MonoidKind::Or, Carrier::Bool),
         _ => {
-            let carrier = carrier_of(out_ty)?;
             let prim = binary_lambda_prim(module, idx, step_fn)?;
-            (monoid_kind_of(prim)?, carrier)
+            (monoid_kind_of(prim)?, out_carrier)
         }
     };
+    if carrier != out_carrier {
+        return None;
+    }
     let spec = classify_monoid(op, carrier)?;
     Some((spec, prim_op_of(op, carrier)?))
 }

@@ -4,7 +4,8 @@
 use zed_ds::Id;
 use zed_hash::FxHashMap;
 use zed_zir::{
-    AliasClass, ApplyTarget, NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId, ZirModule,
+    AliasClass, ApplyTarget, NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId, ValueOrigin,
+    ZirModule,
 };
 
 use super::index::{collect_child_regions, node_ins};
@@ -77,6 +78,12 @@ fn collect_use_sites(module: &ZirModule, sites: &mut FxHashMap<ValueId, Vec<UseS
             if matches!(kind, Some(NodeKind::Return)) {
                 continue;
             }
+            if let Some(NodeKind::LoadParam { index }) = kind
+                && let Some(&param_vid) = reg.params.get(index as usize)
+                && let Some(list) = sites.get_mut(&param_vid)
+            {
+                list.push(UseSite::Consuming(Some(rid), pos));
+            }
             for (slot, &iv) in node_ins(module, nid).iter().enumerate() {
                 if let Some(list) = sites.get_mut(&iv) {
                     let site = if is_borrowed_read_slot(kind, slot) {
@@ -96,6 +103,7 @@ fn collect_use_sites(module: &ZirModule, sites: &mut FxHashMap<ValueId, Vec<UseS
     }
     for kp in &module.keypaths {
         if let Some(src) = kp.source
+            && !keypath_source_is_producer_input(module, kp.value, src)
             && let Some(list) = sites.get_mut(&src)
         {
             list.push(UseSite::Consuming(None, usize::MAX));
@@ -108,6 +116,16 @@ fn collect_use_sites(module: &ZirModule, sites: &mut FxHashMap<ValueId, Vec<UseS
             }
         }
     }
+}
+
+/// Returns `true` when `kp_val`'s producing node already takes `src` as a direct
+/// operand (so `kp.source` describes that same edge rather than a second use).
+fn keypath_source_is_producer_input(module: &ZirModule, kp_val: ValueId, src: ValueId) -> bool {
+    let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(kp_val).map(|v| v.origin)
+    else {
+        return false;
+    };
+    node_ins(module, node).contains(&src)
 }
 
 fn build_region_owners(module: &ZirModule) -> RegionOwners {
@@ -179,32 +197,70 @@ fn build_region_owners(module: &ZirModule) -> RegionOwners {
 
 fn is_borrowed_read_slot(kind: Option<NodeKind>, slot: usize) -> bool {
     match kind {
-        Some(NodeKind::Prim(op)) => !prim_consumes_slot(op, slot),
+        Some(NodeKind::Prim(op)) => prim_is_non_retaining_read(op, slot),
         Some(NodeKind::Apply {
             target: ApplyTarget::Indirect,
         }) => slot == 0,
         Some(NodeKind::Gamma { .. }) => slot == 0,
-        Some(NodeKind::ElseHandle { .. }) => true,
         _ => false,
     }
 }
 
-const fn prim_consumes_slot(op: PrimOp, slot: usize) -> bool {
+/// Strict allowlist of `(op, slot)` pairs whose runtime execution never retains a
+/// heap reference to operand `slot` in its result (`rc(slot)` is unchanged on return).
+///
+/// Includes scalar ops, length/membership/tag predicates, non-retained index/key
+/// lookup slots, and acyclic element projections (`TupleGet`, `ArrayGet`,
+/// `RecordGet`, `MapGet`, `AtomPayload`, which project a strict sub-value without
+/// retaining the parent container or key). Explicitly excludes retaining borrows
+/// (`SeqMake`, `SeqSort`, `SeqConcat`, `SeqSlice*`, `ArraySlice`, `SetUnion`/
+/// `SetInter`/`SetDiff`, `BytesSlice`/`BytesConcat`, `Reindex`, `Group`, `Discard`,
+/// `MapInverse`, `MapImage`, `Classes`, `Join*`, `PrefixScan`).
+const fn prim_is_non_retaining_read(op: PrimOp, slot: usize) -> bool {
     match op {
-        PrimOp::TupleMake
-        | PrimOp::ArrayMake
-        | PrimOp::AtomWrap(_)
-        | PrimOp::RecordMake
-        | PrimOp::RecordWith(_)
-        | PrimOp::ArrayPush
-        | PrimOp::ArrayPop
-        | PrimOp::ArrayConcat
-        | PrimOp::MapMake
-        | PrimOp::MapSet
-        | PrimOp::SetMake
-        | PrimOp::SetInsert => true,
-        PrimOp::ArraySet => slot == 0 || slot == 2,
-        PrimOp::MapRemove | PrimOp::SetRemove => slot == 0,
+        PrimOp::Add
+        | PrimOp::Sub
+        | PrimOp::Mul
+        | PrimOp::Div
+        | PrimOp::Mod
+        | PrimOp::Neg
+        | PrimOp::Abs
+        | PrimOp::Pow
+        | PrimOp::Eq
+        | PrimOp::Ne
+        | PrimOp::Lt
+        | PrimOp::Le
+        | PrimOp::Gt
+        | PrimOp::Ge
+        | PrimOp::And
+        | PrimOp::Or
+        | PrimOp::Not
+        | PrimOp::Xor
+        | PrimOp::BitAnd
+        | PrimOp::BitOr
+        | PrimOp::BitXor
+        | PrimOp::BitNot
+        | PrimOp::Shl
+        | PrimOp::Shr
+        | PrimOp::ArrayLen
+        | PrimOp::MapLen
+        | PrimOp::SetLen
+        | PrimOp::BytesLen
+        | PrimOp::RangeLen
+        | PrimOp::MapContains
+        | PrimOp::SetContains
+        | PrimOp::RangeContains
+        | PrimOp::BytesGet
+        | PrimOp::RangeGet
+        | PrimOp::TupleGet(_)
+        | PrimOp::ArrayGet
+        | PrimOp::RecordGet(_)
+        | PrimOp::MapGet
+        | PrimOp::AtomPayload
+        | PrimOp::AtomTag
+        | PrimOp::AtomIs(_)
+        | PrimOp::IsAnyAtom => true,
+        PrimOp::ArraySet | PrimOp::MapRemove | PrimOp::SetRemove => slot == 1,
         _ => false,
     }
 }

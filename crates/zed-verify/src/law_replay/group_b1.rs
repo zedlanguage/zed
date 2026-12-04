@@ -4,7 +4,9 @@
 use std::hash::{Hash, Hasher};
 
 use zed_hash::FxHashSet;
-use zed_zir::{ConstVal, EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
+use zed_zir::{
+    ConstVal, EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule, ZirType,
+};
 
 use super::LawReplayContext;
 use super::clone::inline_region_into;
@@ -21,6 +23,28 @@ use super::monoid::{
 };
 
 const SCAN_FLAG_HAS_INIT: i64 = 16;
+
+/// Returns `true` iff `ty` is a concrete non-atom type (cannot carry a failure atom or `Unknown`).
+pub(crate) const fn is_concrete_non_atom_type(ty: &ZirType) -> bool {
+    matches!(
+        ty,
+        ZirType::Unit
+            | ZirType::Bool
+            | ZirType::Int
+            | ZirType::Rat
+            | ZirType::F64
+            | ZirType::F32
+            | ZirType::Str
+            | ZirType::Bytes
+            | ZirType::Array(_)
+            | ZirType::Map(_, _)
+            | ZirType::Set(_)
+            | ZirType::Range(_)
+            | ZirType::Tuple(_)
+            | ZirType::Record(_)
+            | ZirType::Function { .. }
+    )
+}
 
 /// Law 7 (`EmptyFold`): `fold(∅, ⊕, z) ≡ z` (and empty `PrefixScan` -> empty seq).
 pub(crate) fn replay_empty_fold(
@@ -53,8 +77,10 @@ pub(crate) fn replay_empty_fold(
                 PrimOp::ArrayMake
             };
             Some(batch.emit_prim(module, site, make_op, &[], out_fact).1)
-        } else {
+        } else if is_concrete_non_atom_type(&out_fact.ty) {
             inputs.get(3).map(|&init_val| batch.resolve(init_val))
+        } else {
+            None
         }) else {
             continue;
         };
@@ -279,7 +305,10 @@ fn match_fold_disjoint(
     }
     let out_fact = module.edge_fact(outputs[0]).cloned().unwrap_or_default();
     let flags = const_i64(module, idx, inputs[1]).unwrap_or(0);
-    if is_collection_type(&out_fact.ty) || (flags & SCAN_FLAG_HAS_INIT) == 0 {
+    if !is_concrete_non_atom_type(&out_fact.ty)
+        || is_collection_type(&out_fact.ty)
+        || (flags & SCAN_FLAG_HAS_INIT) == 0
+    {
         return None;
     }
     let (spec, comb_prim) = classify_scan_monoid(module, idx, inputs[2], flags, &out_fact.ty)?;

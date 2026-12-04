@@ -25,10 +25,9 @@ use zed_verify::{
 };
 use zed_zir::{
     AliasClass, ConstVal, DomainSummary, EdgeFact, EmptyLevelPolicy, IntInterval, LineageTransform,
-    ModuleBuilder, NodeId, NodeRemapInfo, ParamSpec, PrimOp, RegionId, RegionKind, RemapMoveKind,
-    ValueId, ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirEdgeInvertibility,
-    ZirInjectivityCert, ZirModule, ZirRemapOp, ZirType, ZirWitnessDetail, alpha_hash_cert,
-    alpha_hash_module,
+    ModuleBuilder, NodeRemapInfo, ParamSpec, PrimOp, RegionId, RegionKind, RemapMoveKind, ValueId,
+    ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert,
+    ZirModule, ZirRemapOp, ZirType, ZirWitnessDetail, alpha_hash_cert, alpha_hash_module,
 };
 
 type Res = Result<(), Box<dyn Error>>;
@@ -174,10 +173,15 @@ fn r3r2_01_union_collection_scan_replay_rejects_scalar_fold_replacement() -> Res
     b.set_region_results(rid, &[ps_v])?;
     let before = b.finish();
 
-    // Forged after replacing empty Union([int] | #stepErr) scan with scalar `0`.
+    // Forged after replacing empty Union([int] | #stepErr) scan with scalar `0`. The other
+    // nodes stay, so this module is exactly what replay builds if it treats the union as a
+    // scalar; a hash mismatch can then come only from the `ZirType::Union` recursion.
     let mut ba = ModuleBuilder::new();
     let (fa, ra, _) = ba.begin_function(f, &[], true, sp())?;
     ba.set_entry(fa);
+    let _ = ba.emit_prim(ra, PrimOp::ArrayMake, &[], f_arr_int(), sp())?;
+    let _ = ba.emit_const(ra, ConstVal::Int(Int::from(16)), f_int(), sp())?;
+    let _ = emit_bin_lam(&mut ba, ra, PrimOp::Add, ZirType::Int)?;
     let (_, init_a) = ba.emit_const(ra, ConstVal::Int(Int::zero()), f_int(), sp())?;
     ba.set_region_results(ra, &[init_a])?;
     let after_forged = ba.finish();
@@ -871,73 +875,78 @@ fn r3r2_06_tcb_parity_unique_entry_params_return_and_borrowed_reads() -> Res {
         ));
     }
 
-    // 4. Multi-function Tier-2 fallback to Tier-3 when a batch duplicates a Unique value:
-    //    `IdentityReindex` duplicates `src` across two `ArrayPush`es in func 0 while func 1
-    //    is untouched -> compaction downgrades `src` to `Shared`, matching `after` hash!
+    // 4. Multi-function Tier-2 fallback to Tier-3 when Law 9 duplicates a single-use
+    //    `Unique` step closure across two `PrefixScan`s in `f0` while `f1` is untouched:
+    //    compaction downgrades `step` to `Shared`, matching `after_ok`!
     {
         let f1 = interner.intern("other_fn");
-        let id_c = affine_cert(&interner, 1, 0);
-        let build = |with_reidx: bool,
-                     downgraded: bool|
-         -> Result<(ZirModule, Option<NodeId>), Box<dyn Error>> {
+        let build_split = |split: bool,
+                           downgraded: bool|
+         -> Result<(ZirModule, Vec<u32>), Box<dyn Error>> {
             let mut b = ModuleBuilder::new();
-            let (fid0, rid0, _) = b.begin_function(f, &[], true, sp())?;
+            let (fid0, rid0, ps0) = b.begin_function(
+                f,
+                &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_arr_int())],
+                true,
+                sp(),
+            )?;
             b.set_entry(fid0);
-            let (_, z) = b.emit_const(rid0, ConstVal::Int(Int::zero()), f_int(), sp())?;
-            let mut src_f = f_arr_int();
-            src_f.alias = if downgraded {
+            let (_, fl) = b.emit_const(rid0, ConstVal::Int(Int::from(16)), f_int(), sp())?;
+            let (lr, lp) = b.create_region(
+                RegionKind::Lambda,
+                &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+            )?;
+            let (_, rv) = b.emit_prim(lr, PrimOp::Add, &[lp[0], lp[1]], f_int(), sp())?;
+            b.set_region_results(lr, &[rv])?;
+            let mut lam_f = EdgeFact::typed(ZirType::Function {
+                params: vec![ZirType::Int, ZirType::Int],
+                results: vec![ZirType::Int],
+            });
+            lam_f.alias = if downgraded {
                 AliasClass::Shared
             } else {
                 AliasClass::Unique
             };
-            let (_, src) = b.emit_prim(rid0, PrimOp::ArrayMake, &[z], src_f, sp())?;
-            let (kr, kp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(f_int())])?;
-            b.set_region_results(kr, &[kp[0]])?;
-            let (_, id_l) = b.emit_lambda(
-                rid0,
-                kr,
-                1,
-                1,
-                &[],
-                EdgeFact::typed(ZirType::Function {
-                    params: vec![ZirType::Int],
-                    results: vec![ZirType::Int],
-                }),
-                sp(),
-            )?;
-            let (rn, v0) = if with_reidx {
-                let (rn, rv) =
-                    b.emit_prim(rid0, PrimOp::Reindex, &[src, id_l], f_arr_int(), sp())?;
-                (Some(rn), rv)
+            let (_, step) = b.emit_lambda(rid0, lr, 2, 1, &[], lam_f, sp())?;
+            let (_, z) = b.emit_const(rid0, ConstVal::Int(Int::zero()), f_int(), sp())?;
+            let (matched, res_v) = if split {
+                let (_, fa) = b.emit_prim(
+                    rid0,
+                    PrimOp::PrefixScan,
+                    &[ps0[0], fl, step, z],
+                    f_int(),
+                    sp(),
+                )?;
+                let (_, fb) = b.emit_prim(
+                    rid0,
+                    PrimOp::PrefixScan,
+                    &[ps0[1], fl, step, z],
+                    f_int(),
+                    sp(),
+                )?;
+                let (_, comb) = b.emit_prim(rid0, PrimOp::Add, &[fa, fb], f_int(), sp())?;
+                (Vec::new(), comb)
             } else {
-                (None, src)
+                let (un, uv) = b.emit_prim(
+                    rid0,
+                    PrimOp::ArrayConcat,
+                    &[ps0[0], ps0[1]],
+                    f_arr_int(),
+                    sp(),
+                )?;
+                let (pn, pv) =
+                    b.emit_prim(rid0, PrimOp::PrefixScan, &[uv, fl, step, z], f_int(), sp())?;
+                let mut m = vec![un.0, pn.0];
+                m.sort_unstable();
+                (m, pv)
             };
-            let (_, p1) = b.emit_prim(rid0, PrimOp::ArrayPush, &[src, z], f_arr_int(), sp())?;
-            let (_, p2) = b.emit_prim(rid0, PrimOp::ArrayPush, &[v0, z], f_arr_int(), sp())?;
-            let (_, l1) = b.emit_prim(rid0, PrimOp::ArrayLen, &[p1], f_int(), sp())?;
-            let (_, l2) = b.emit_prim(rid0, PrimOp::ArrayLen, &[p2], f_int(), sp())?;
-            let (_, sum) = b.emit_prim(rid0, PrimOp::Add, &[l1, l2], f_int(), sp())?;
-            b.set_region_results(rid0, &[sum])?;
+            b.set_region_results(rid0, &[res_v])?;
             let (_, rid1, ps1) = b.begin_function(f1, &[ParamSpec::new(f_int())], false, sp())?;
             b.set_region_results(rid1, &[ps1[0]])?;
-            let mut m = b.finish();
-            if let Some(rn_id) = rn {
-                m.remaps.push(NodeRemapInfo {
-                    node: rn_id,
-                    op: ZirRemapOp::Reindex {
-                        move_kind: RemapMoveKind::Repack,
-                        has_val_fn: false,
-                    },
-                    cert: Some(id_c.clone()),
-                    lineage: LineageTransform::Preserve,
-                    empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
-                    may_collide: false,
-                });
-            }
-            Ok((m, rn))
+            Ok((b.finish(), matched))
         };
-        let (before, rn) = build(true, false)?;
-        let (after_ok, _) = build(false, true)?;
+        let (before, matched) = build_split(false, false)?;
+        let (after_ok, _) = build_split(true, true)?;
         let hb = alpha_hash_module(&before, &interner)?;
         let ha = alpha_hash_module(&after_ok, &interner)?;
         let cert = VerifyCert {
@@ -946,9 +955,9 @@ fn r3r2_06_tcb_parity_unique_entry_params_return_and_borrowed_reads() -> Res {
             steps: vec![RewriteStep {
                 before: hb,
                 after: ha,
-                matched: vec![rn.ok_or("missing reindex")?.0],
+                matched,
                 justification: StepJustification::Law {
-                    law: AlgebraLawId::IdentityReindex,
+                    law: AlgebraLawId::FoldDisjointUnion,
                     side: None,
                 },
             }],

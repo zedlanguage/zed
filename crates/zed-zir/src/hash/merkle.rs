@@ -158,12 +158,19 @@ impl FuncDigestTrie {
         true
     }
 
-    /// Atomically replaces one `(exported, old_digest)` entry with `(exported, new_digest)`.
-    pub fn update(&mut self, exported: bool, old_digest: Digest, new_digest: Digest) {
-        if old_digest != new_digest {
-            let _ = self.remove(exported, old_digest);
-            self.insert(exported, new_digest);
+    /// Replaces one `(exported, old_digest)` occurrence with `(exported, new_digest)`
+    /// in `O(log F)`, inserting `(exported, new_digest)` even if `(exported, old_digest)`
+    /// was absent (upsert semantics).
+    ///
+    /// When `old_digest == new_digest`, performs an `O(1)` no-op and returns `true`.
+    /// Otherwise returns `true` iff an existing `(exported, old_digest)` entry was removed.
+    pub fn update(&mut self, exported: bool, old_digest: Digest, new_digest: Digest) -> bool {
+        if old_digest == new_digest {
+            return true;
         }
+        let existed = self.remove(exported, old_digest);
+        self.insert(exported, new_digest);
+        existed
     }
 
     fn insert_inner(&mut self, key: [u8; 33], rehash: bool) {
@@ -440,12 +447,8 @@ mod tests {
         let items: Vec<(bool, Digest)> = (0..64u64).map(|i| (i % 3 == 0, mk(i % 29))).collect();
         let bulk = FuncDigestTrie::from_entries(items.iter().copied());
         let (mut fwd, mut rev) = (FuncDigestTrie::new(), FuncDigestTrie::new());
-        for &(e, d) in &items {
-            fwd.insert(e, d);
-        }
-        for &(e, d) in items.iter().rev() {
-            rev.insert(e, d);
-        }
+        items.iter().for_each(|&(e, d)| fwd.insert(e, d));
+        items.iter().rev().for_each(|&(e, d)| rev.insert(e, d));
         assert_eq!(bulk.root_digest(), fwd.root_digest());
         assert_eq!(fwd.root_digest(), rev.root_digest());
         assert!(!fwd.remove(true, mk(9999)));
@@ -455,18 +458,18 @@ mod tests {
         assert!(with_extra.remove(items[0].0, items[0].1));
         assert_eq!(with_extra.root_digest(), fwd.root_digest());
         let mut updated = fwd.clone();
-        updated.update(items[5].0, items[5].1, items[5].1);
+        assert!(updated.update(items[5].0, items[5].1, items[5].1));
         assert_eq!(updated.root_digest(), fwd.root_digest());
-        updated.update(items[5].0, items[5].1, mk(77777));
+        assert!(updated.update(items[5].0, items[5].1, mk(77777)));
         let mut expected = items.clone();
         expected[5].1 = mk(77777);
-        assert_eq!(
-            updated.root_digest(),
-            FuncDigestTrie::from_entries(expected).root_digest()
-        );
-        for &(e, d) in &items {
-            assert!(fwd.remove(e, d));
-        }
+        let want1 = FuncDigestTrie::from_entries(expected.iter().copied()).root_digest();
+        assert_eq!(updated.root_digest(), want1);
+        assert!(!updated.update(true, mk(88888), mk(99999)));
+        expected.push((true, mk(99999)));
+        let want2 = FuncDigestTrie::from_entries(expected).root_digest();
+        assert_eq!(updated.root_digest(), want2);
+        assert!(items.iter().all(|&(e, d)| fwd.remove(e, d)));
         assert_eq!(fwd.root_digest(), empty.root_digest());
     }
 
@@ -483,17 +486,13 @@ mod tests {
         ];
         let bulk = FuncDigestTrie::from_entries(all);
         let mut inc = FuncDigestTrie::new();
-        for &(exp, d) in all.iter().rev() {
-            inc.insert(exp, d);
-        }
+        all.iter().rev().for_each(|&(exp, d)| inc.insert(exp, d));
         assert_eq!(inc.root_digest(), bulk.root_digest());
         assert!(!inc.remove(false, d_patch(31, 0x1f)));
-        for i in 0..all.len() {
-            assert!(inc.remove(all[i].0, all[i].1));
-            assert_eq!(
-                inc.root_digest(),
-                FuncDigestTrie::from_entries(all[i + 1..].iter().copied()).root_digest()
-            );
+        for (i, &(exp, d)) in all.iter().enumerate() {
+            assert!(inc.remove(exp, d));
+            let want = FuncDigestTrie::from_entries(all[i + 1..].iter().copied()).root_digest();
+            assert_eq!(inc.root_digest(), want);
         }
     }
 }

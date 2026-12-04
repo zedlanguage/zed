@@ -254,6 +254,15 @@ pub(crate) fn apply_dead_pruning(
             {
                 continue;
             }
+            if let NodeKind::LoadParam { index } = node.kind
+                && let Some(&param_vid) = module
+                    .regions
+                    .get(rid)
+                    .and_then(|r| r.params.get(index as usize))
+                && let Some(slot) = live_uses.get_mut(param_vid.index())
+            {
+                *slot = slot.saturating_sub(1);
+            }
             for &inp in module.node_inputs(nid).unwrap_or(&[]) {
                 if let Some(slot) = live_uses.get_mut(inp.index()) {
                     *slot = slot.saturating_sub(1);
@@ -407,6 +416,7 @@ pub(crate) fn classify_scan_monoid(
     flags: i64,
     out_ty: &ZirType,
 ) -> Option<(MonoidSpec, PrimOp)> {
+    let out_carrier = carrier_of(out_ty)?;
     let (mop, carrier) = match (flags >> 5) & 0x1F {
         1 => (MonoidOp::Add, FoldCarrier::Int),
         2 => (MonoidOp::Mul, FoldCarrier::Int),
@@ -416,11 +426,13 @@ pub(crate) fn classify_scan_monoid(
         8 => (MonoidOp::And, FoldCarrier::Bool),
         9 => (MonoidOp::Or, FoldCarrier::Bool),
         _ => {
-            let carrier = carrier_of(out_ty)?;
             let op = binary_lambda_prim(module, idx, step_fn)?;
-            (monoid_op_of(op)?, carrier)
+            (monoid_op_of(op)?, out_carrier)
         }
     };
+    if carrier != out_carrier {
+        return None;
+    }
     let spec = classify_monoid(mop, carrier).ok()?;
     Some((spec, prim_op_of(mop, carrier)?))
 }

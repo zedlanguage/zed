@@ -8,6 +8,7 @@ use zed_zir::{
 
 use crate::LinearProblem;
 
+use super::group_b1::is_concrete_non_atom_type;
 use super::guards::is_pure_total_lambda_val;
 use super::index::{EmitSite, ReplayBatch, ReplayIndex, collect_prim_nodes, node_span};
 use super::monoid::{const_i64, in_half_open_range_problem, is_collection_type};
@@ -49,6 +50,7 @@ fn try_peel_gen_one(
         .unwrap_or(0);
     let Some(coll_nid) = (inputs.len() == 4
         && outputs.len() == 1
+        && is_concrete_non_atom_type(&out_fact.ty)
         && !is_collection_type(&out_fact.ty)
         && (flags & SCAN_FLAG_HAS_INIT) != 0
         && idx.const_of(module, inputs[3]).is_some()

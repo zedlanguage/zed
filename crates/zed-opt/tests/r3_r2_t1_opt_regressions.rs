@@ -521,3 +521,161 @@ fn two_func_sibling_unique_conflict_opt_and_all_5_tcb_verifiers_agree() -> TestR
     assert_eq!(rep_c.grade, Grade::Proved);
     Ok(())
 }
+
+#[test]
+fn r3_r3_b5_opt_refuses_unknown_union_atom_and_fast_op_mismatch_laws_7_9_14() -> TestResult {
+    let mut interner = Interner::new();
+    let atoms = AtomTable::from_interner(&mut interner);
+    let err_sym = interner.intern("stepErr");
+    let f = interner.intern("main");
+    let union_int_atom = ZirType::Union(vec![ZirType::Int, ZirType::Atom(Some(err_sym))]);
+
+    // Law 7 (`EmptyFold`) & Law 14 (`GenUnfoldingPeel`) must refuse Unknown and Union([Int, Atom]).
+    for bad_ty in [ZirType::Unknown, union_int_atom.clone()] {
+        let mut b7 = ModuleBuilder::new();
+        let (fid, rid, _) = b7.begin_function(f, &[], true, sp())?;
+        b7.set_entry(fid);
+        let (_, arr) = b7.emit_prim(rid, PrimOp::ArrayMake, &[], f_arr_int(), sp())?;
+        let (_, fl) = b7.emit_const(rid, ConstVal::Int(Int::from(16)), f_int(), sp())?;
+        let step = emit_bin_lambda(&mut b7, rid, PrimOp::Add, ZirType::Int)?;
+        let (_, z) = b7.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (_, out) = b7.emit_prim(
+            rid,
+            PrimOp::PrefixScan,
+            &[arr, fl, step, z],
+            EdgeFact::typed(bad_ty.clone()),
+            sp(),
+        )?;
+        b7.set_region_results(rid, &[out])?;
+        let m7 = b7.finish();
+        let r7 = apply_law(
+            &m7,
+            &interner,
+            AlgebraLawId::EmptyFold,
+            &LawConfig::release(),
+        )?;
+        assert!(
+            r7.cert.steps.is_empty(),
+            "Law 7 must refuse Unknown/Union([Int, Atom]) scalar fold"
+        );
+        // Runtime parity check: empty PrefixScan evaluates to `array:[]`, NOT `int:0`!
+        let pre = eval_jit(&m7, atoms, false, &[])?;
+        let post = eval_jit(&r7.module, atoms, true, &[])?;
+        assert_eq!(pre, "array:[]");
+        assert_eq!(post, "array:[]");
+
+        let mut b14 = ModuleBuilder::new();
+        let (fid, rid, _) = b14.begin_function(f, &[], true, sp())?;
+        b14.set_entry(fid);
+        let (_, c10) = b14.emit_const(rid, ConstVal::Int(Int::from(10)), f_int(), sp())?;
+        let (_, c20) = b14.emit_const(rid, ConstVal::Int(Int::from(20)), f_int(), sp())?;
+        let (_, arr) = b14.emit_prim(rid, PrimOp::ArrayMake, &[c10, c20], f_arr_int(), sp())?;
+        let (_, fl) = b14.emit_const(rid, ConstVal::Int(Int::from(16)), f_int(), sp())?;
+        let step = emit_bin_lambda(&mut b14, rid, PrimOp::Add, ZirType::Int)?;
+        let (_, z) = b14.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (_, out) = b14.emit_prim(
+            rid,
+            PrimOp::PrefixScan,
+            &[arr, fl, step, z],
+            EdgeFact::typed(bad_ty.clone()),
+            sp(),
+        )?;
+        b14.set_region_results(rid, &[out])?;
+        let m14 = b14.finish();
+        let r14 = apply_law(
+            &m14,
+            &interner,
+            AlgebraLawId::GenUnfoldingPeel,
+            &LawConfig::release(),
+        )?;
+        assert!(
+            r14.cert.steps.is_empty(),
+            "Law 14 must refuse Unknown/Union([Int, Atom]) peel"
+        );
+    }
+
+    // Law 9 (`FoldDisjointUnion`) with fast-op Add (`(1 << 5) | 16 = 48`):
+    // must refuse Unknown, Union([Int, Atom]), Bool (carrier mismatch), and Str (non-carrier)!
+    for bad_ty in [
+        ZirType::Unknown,
+        union_int_atom,
+        ZirType::Bool,
+        ZirType::Str,
+    ] {
+        let mut b9 = ModuleBuilder::new();
+        let (fid, rid, ps) = b9.begin_function(
+            f,
+            &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_arr_int())],
+            true,
+            sp(),
+        )?;
+        b9.set_entry(fid);
+        let (_, uv) = b9.emit_prim(rid, PrimOp::ArrayConcat, &[ps[0], ps[1]], f_arr_int(), sp())?;
+        let (_, fl) = b9.emit_const(rid, ConstVal::Int(Int::from((1 << 5) | 16)), f_int(), sp())?;
+        let step = emit_bin_lambda(&mut b9, rid, PrimOp::Add, ZirType::Int)?;
+        let (_, z) = b9.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (_, out) = b9.emit_prim(
+            rid,
+            PrimOp::PrefixScan,
+            &[uv, fl, step, z],
+            EdgeFact::typed(bad_ty),
+            sp(),
+        )?;
+        b9.set_region_results(rid, &[out])?;
+        let m9 = b9.finish();
+        let r9 = apply_law(
+            &m9,
+            &interner,
+            AlgebraLawId::FoldDisjointUnion,
+            &LawConfig::release(),
+        )?;
+        assert!(
+            r9.cert.steps.is_empty(),
+            "Law 9 must refuse Unknown/Union/mismatched fast-op carrier"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn r3_r3_b4_opt_dead_pruning_tracks_load_param_uses() -> TestResult {
+    let mut interner = Interner::new();
+    let f = interner.intern("opt_lp");
+    let mut b = ModuleBuilder::new();
+    let (fid, rid, _) = b.begin_function(f, &[ParamSpec::new(f_int())], true, sp())?;
+    b.set_entry(fid);
+    let (_, _dead_lp) = b.emit_load_param(rid, 0, f_int(), sp())?;
+    let (_, live_lp) = b.emit_load_param(rid, 0, f_int(), sp())?;
+    b.set_region_results(rid, &[live_lp])?;
+    let before = b.finish();
+
+    let res = apply_law(
+        &before,
+        &interner,
+        AlgebraLawId::DeadPruning,
+        &LawConfig::release(),
+    )?;
+    assert_eq!(res.cert.steps.len(), 1);
+    assert_eq!(
+        replay_law_cert(
+            &before,
+            &res.module,
+            &res.cert,
+            &interner,
+            &LawReplayContext::strict()
+        )?,
+        Grade::Proved
+    );
+    assert_eq!(
+        verify_combined_cert(
+            &before,
+            &res.module,
+            &res.cert,
+            &interner,
+            &CombinedReplayContext::strict()
+        )?
+        .grade,
+        Grade::Proved
+    );
+    Ok(())
+}

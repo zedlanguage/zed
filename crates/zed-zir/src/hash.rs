@@ -85,6 +85,9 @@ pub fn alpha_hash_module(module: &ZirModule, interner: &Interner) -> Result<Dige
 }
 
 /// Computes the α-invariant BLAKE3-256 content address of a single [`FuncId`].
+///
+/// Costs `O(V + E)` of the whole module per call; to hash many functions of one
+/// module use [`alpha_hash_funcs`] once.
 pub fn alpha_hash_func(
     module: &ZirModule,
     func: FuncId,
@@ -98,6 +101,15 @@ pub fn alpha_hash_func(
             func,
             count: module.funcs.len(),
         })
+}
+
+/// Computes the α-invariant BLAKE3-256 content address of every function of
+/// `module` in one `O(V + E)` pass, indexed by [`FuncId`].
+pub fn alpha_hash_funcs(
+    module: &ZirModule,
+    interner: &Interner,
+) -> Result<DenseMap<FuncId, Digest>, ZirError> {
+    compute_all_func_digests(module, interner)
 }
 
 /// Computes the α-invariant BLAKE3-256 content address of a [`RegionId`].

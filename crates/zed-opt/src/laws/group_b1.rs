@@ -16,7 +16,7 @@ use super::group_a1::collect_prim_nodes;
 use super::group_b1_scan::{simplify_singleton_step, singleton_step_fact};
 use super::group_b2::{
     classify_scan_monoid, collect_theta_nodes, const_i64, is_collection_type,
-    static_empty_collection,
+    is_concrete_non_atom_type, static_empty_collection,
 };
 use super::guards::{
     debug_filter_allows, is_float_type, is_pure_total_node, static_failure_atom, type_admits_atom,
@@ -65,8 +65,10 @@ pub(crate) fn apply_empty_fold(
                     .emit_prim(module, rid, Some(nid), make_op, &[], out_fact, sp)
                     .1,
             )
-        } else {
+        } else if is_concrete_non_atom_type(&out_fact.ty) {
             inputs.get(3).map(|&init_val| batch.resolve(init_val))
+        } else {
+            None
         }) else {
             continue;
         };
@@ -311,7 +313,8 @@ fn match_fold_disjoint(
     }
     let out_fact = module.edge_fact(outputs[0]).cloned().unwrap_or_default();
     let flags = const_i64(module, idx, inputs[1]).unwrap_or(0);
-    if is_collection_type(&out_fact.ty)
+    if !is_concrete_non_atom_type(&out_fact.ty)
+        || is_collection_type(&out_fact.ty)
         || is_float_type(&out_fact.ty)
         || (flags & SCAN_FLAG_HAS_INIT) == 0
     {

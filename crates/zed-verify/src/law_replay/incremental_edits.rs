@@ -21,14 +21,14 @@ impl IncrementalReplayState {
         track_reach: bool,
     ) -> Result<Vec<NodeId>, ZirError> {
         self.grow_tables_for_emitted();
-        let mut dirty_nodes: Vec<NodeId> = Vec::new();
-        let mut touched_child_regions: Vec<RegionId> = Vec::new();
+        let (mut dirty_nodes, mut touched_child_regions) = (Vec::new(), Vec::new());
 
         for &(rid, anchor, new_nid) in &batch.insert_before {
             if !self.node_tree.insert_before(rid, anchor, new_nid) {
+                let count = self.module.nodes.len();
                 return Err(ZirError::NodeOutOfBounds {
                     node: anchor,
-                    count: self.module.nodes.len(),
+                    count,
                 });
             }
             if let Some(bfs_pos) = self.region_bfs_pos[rid.index()] {
@@ -42,9 +42,7 @@ impl IncrementalReplayState {
         }
         for r_idx in batch.orig_remaps_len..self.module.remaps.len() {
             let nid = self.module.remaps[r_idx].node;
-            if let Some(slot) = self.idx.remap_by_node.get_mut(nid.index()) {
-                *slot = Some(r_idx);
-            }
+            self.idx.remap_by_node[nid.index()] = Some(r_idx);
         }
         self.apply_substitutions(batch, track_reach, &mut dirty_nodes);
         self.remove_dead_nodes(batch, track_reach, &mut touched_child_regions)?;
@@ -59,8 +57,7 @@ impl IncrementalReplayState {
     }
 
     fn grow_tables_for_emitted(&mut self) {
-        let n_len = self.module.nodes.len();
-        let v_len = self.module.values.len();
+        let (n_len, v_len) = (self.module.nodes.len(), self.module.values.len());
         if self.idx.remap_by_node.len() < n_len {
             self.idx.remap_by_node.resize(n_len, None);
             self.idx.purity.node_pure.resize(n_len, true);
@@ -79,18 +76,18 @@ impl IncrementalReplayState {
 
     fn register_emitted_node(&mut self, nid: NodeId, batch: &ReplayBatch) {
         if let Some(node) = self.module.nodes.get(nid).copied() {
-            let cid = match node.kind {
-                NodeKind::Const(c) => Some(c),
-                _ => None,
+            let cid = if let NodeKind::Const(c) = node.kind {
+                Some(c)
+            } else {
+                None
             };
             for &ov in self.module.node_outputs(nid).unwrap_or(&[]) {
                 self.idx.value_producer[ov.index()] = Some(nid);
                 self.idx.value_const[ov.index()] = cid;
             }
-            let in_start = node.inputs.start as usize;
-            let in_end = in_start + node.inputs.len as usize;
+            let s = node.inputs.start as usize;
             let count_uses = !matches!(node.kind, NodeKind::Return);
-            for pos in in_start..in_end {
+            for pos in s..s + node.inputs.len as usize {
                 let raw = self.module.value_pool[pos];
                 let resolved = batch.subst.get(&raw).copied().unwrap_or(raw);
                 self.module.value_pool[pos] = resolved;
@@ -103,19 +100,14 @@ impl IncrementalReplayState {
         }
     }
 
-    fn apply_substitutions(
-        &mut self,
-        batch: &ReplayBatch,
-        track_reach: bool,
-        dirty_nodes: &mut Vec<NodeId>,
-    ) {
+    fn apply_substitutions(&mut self, batch: &ReplayBatch, reach: bool, dirty: &mut Vec<NodeId>) {
         for &(old_v, _) in &batch.subst_order {
             let new_v = batch.subst.get(&old_v).copied().unwrap_or(old_v);
             if old_v == new_v {
                 continue;
             }
-            self.rewrite_node_users(old_v, new_v, batch, track_reach, dirty_nodes);
-            self.rewrite_region_results(old_v, new_v, track_reach);
+            self.rewrite_node_users(old_v, new_v, batch, reach, dirty);
+            self.rewrite_region_results(old_v, new_v, reach);
         }
     }
 
@@ -135,10 +127,9 @@ impl IncrementalReplayState {
             let Some(node) = self.module.nodes.get(c).copied() else {
                 continue;
             };
-            let start = node.inputs.start as usize;
-            let end = start + node.inputs.len as usize;
+            let s = node.inputs.start as usize;
             let mut rewrote = 0u32;
-            for slot in &mut self.module.value_pool[start..end] {
+            for slot in &mut self.module.value_pool[s..s + node.inputs.len as usize] {
                 if *slot == old_v {
                     *slot = new_v;
                     rewrote += 1;
@@ -148,13 +139,10 @@ impl IncrementalReplayState {
                 if !matches!(node.kind, NodeKind::Return) {
                     self.idx.use_counts[old_v.index()] =
                         self.idx.use_counts[old_v.index()].saturating_sub(rewrote);
-                    if let Some(cnt) = self.idx.use_counts.get_mut(new_v.index()) {
-                        *cnt = cnt.saturating_add(rewrote);
-                    }
+                    self.idx.use_counts[new_v.index()] =
+                        self.idx.use_counts[new_v.index()].saturating_add(rewrote);
                 }
-                if let Some(users) = self.value_users.get_mut(new_v.index()) {
-                    users.push(c);
-                }
+                self.value_users[new_v.index()].push(c);
                 dirty_nodes.push(c);
                 if track_reach && self.reach_count[c.index()] > 0 {
                     for _ in 0..rewrote {
@@ -219,6 +207,15 @@ impl IncrementalReplayState {
                 remove_unreached(&mut self.region_unreached[node.region.index()], old_nd);
             }
             if !matches!(node.kind, NodeKind::Return) {
+                let r = &self.module.regions;
+                if let NodeKind::LoadParam { index } = node.kind
+                    && let Some(&pv) = r
+                        .get(node.region)
+                        .and_then(|x| x.params.get(index as usize))
+                {
+                    let slot = &mut self.idx.use_counts[pv.index()];
+                    *slot = slot.saturating_sub(1);
+                }
                 for &inp in self.module.node_inputs(nid).unwrap_or(&[]) {
                     self.idx.use_counts[inp.index()] =
                         self.idx.use_counts[inp.index()].saturating_sub(1);
@@ -233,13 +230,13 @@ impl IncrementalReplayState {
             }
             self.mark_region_nodes_mutated(node.region, touched_child_regions);
         }
-        for (nid, region) in removed {
+        for (nid, r) in removed {
             for &ov in self.module.node_outputs(nid).unwrap_or(&[]) {
                 if self.idx.use_count(ov) > 0 {
                     return Err(ZirError::ScopeViolation {
                         value: ov,
-                        def_region: region,
-                        use_region: region,
+                        def_region: r,
+                        use_region: r,
                         use_node: None,
                     });
                 }
@@ -250,13 +247,12 @@ impl IncrementalReplayState {
 
     fn mark_region_nodes_mutated(&mut self, rid: RegionId, touched_child: &mut Vec<RegionId>) {
         self.region_nodes_dirty[rid.index()] = true;
-        if self
+        let is_child = self
             .module
             .regions
             .get(rid)
-            .is_some_and(|r| r.kind != RegionKind::Function)
-            && !touched_child.contains(&rid)
-        {
+            .is_some_and(|r| r.kind != RegionKind::Function);
+        if is_child && !touched_child.contains(&rid) {
             touched_child.push(rid);
         }
     }
@@ -314,12 +310,8 @@ impl IncrementalReplayState {
                 continue;
             }
             if let Some(node) = self.module.nodes.get(nid) {
-                let ok = node_pure_total_with_table(
-                    &self.module,
-                    &self.idx,
-                    nid,
-                    &purity.region_pure_total,
-                );
+                let rt = &purity.region_pure_total;
+                let ok = node_pure_total_with_table(&self.module, &self.idx, nid, rt);
                 purity.update_node_purity(node.region, nid, ok);
             }
         }
@@ -343,9 +335,8 @@ pub(super) fn build_bfs_regions(
     module: &ZirModule,
 ) -> (Vec<RegionId>, Vec<Option<usize>>, Vec<Option<FuncId>>) {
     let r_len = module.regions.len();
-    let mut bfs = Vec::with_capacity(r_len);
-    let mut pos = vec![None; r_len];
-    let mut owner = vec![None; r_len];
+    let (mut bfs, mut head) = (Vec::with_capacity(r_len), 0usize);
+    let (mut pos, mut owner) = (vec![None; r_len], vec![None; r_len]);
     for (fid, func) in module.funcs.iter_enumerated() {
         let ri = func.body.index();
         if ri < r_len && pos[ri].is_none() {
@@ -354,7 +345,6 @@ pub(super) fn build_bfs_regions(
             bfs.push(func.body);
         }
     }
-    let mut head = 0usize;
     while head < bfs.len() {
         let rid = bfs[head];
         head += 1;
@@ -395,21 +385,26 @@ pub(super) fn build_use_and_call_tables(
         };
         let caller = region_owner_func[rid.index()];
         for &nid in &reg.nodes {
-            if let Some(NodeKind::Apply {
-                target: ApplyTarget::Direct(callee),
-            }) = module.nodes.get(nid).map(|n| n.kind)
-            {
-                if let Some(c) = caller {
-                    func_has_calls[c.index()] = true;
+            match module.nodes.get(nid).map(|n| n.kind) {
+                Some(NodeKind::Apply {
+                    target: ApplyTarget::Direct(callee),
+                }) => {
+                    if let Some(c) = caller {
+                        func_has_calls[c.index()] = true;
+                    }
+                    if callee.index() < func_has_calls.len() {
+                        func_has_calls[callee.index()] = true;
+                    }
                 }
-                if callee.index() < func_has_calls.len() {
-                    func_has_calls[callee.index()] = true;
+                Some(NodeKind::LoadParam { index }) => {
+                    if let Some(&pv) = reg.params.get(index as usize) {
+                        value_users[pv.index()].push(nid);
+                    }
                 }
+                _ => {}
             }
             for &iv in module.node_inputs(nid).unwrap_or(&[]) {
-                if let Some(slot) = value_users.get_mut(iv.index()) {
-                    slot.push(nid);
-                }
+                value_users[iv.index()].push(nid);
             }
         }
         for &rv in &reg.results {
@@ -429,18 +424,11 @@ pub(super) fn remove_unreached(map: &mut BTreeMap<Digest, u32>, d: Digest) {
     }
 }
 
-pub(super) fn in_region_producer(
-    module: &ZirModule,
-    rid: RegionId,
-    vid: ValueId,
-) -> Option<NodeId> {
-    let def = module.values.get(vid)?;
-    if def.region != rid {
-        return None;
-    }
-    match def.origin {
-        ValueOrigin::NodeOutput { node, .. } => Some(node),
-        ValueOrigin::RegionParam { .. } => None,
+pub(super) fn in_region_producer(m: &ZirModule, rid: RegionId, vid: ValueId) -> Option<NodeId> {
+    let def = m.values.get(vid)?;
+    match (def.region == rid, def.origin) {
+        (true, ValueOrigin::NodeOutput { node, .. }) => Some(node),
+        _ => None,
     }
 }
 
@@ -454,4 +442,58 @@ pub(super) fn has_child_regions(module: &ZirModule, nid: NodeId) -> bool {
                 | NodeKind::ElseHandle { .. }
         )
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::law_replay::{LawReplayContext, replay_law_step};
+    use crate::{AlgebraLawId::DeadPruning, RewriteStep, StepJustification::Law};
+    use zed_intern::Interner;
+    use zed_span::{BytePos, FileId, Span};
+    use zed_zir::{EdgeFact, ModuleBuilder, ParamSpec, ZirType, alpha_hash_module};
+
+    #[test]
+    fn load_param_replay_and_cross_region_producer() {
+        let mut it = Interner::new();
+        let f = it.intern("lp_inc");
+        let sp = Span::new(FileId(0), BytePos(0), BytePos(0));
+        let fi = EdgeFact::typed(ZirType::Int);
+        let mk = |idx: Option<u32>| {
+            let mut b = ModuleBuilder::new();
+            b.begin_function(f, &[ParamSpec::new(fi.clone())], true, sp)
+                .and_then(|(fid, r, ps)| {
+                    b.set_entry(fid);
+                    let dn = idx.and_then(|i| b.emit_load_param(r, i, fi.clone(), sp).ok());
+                    b.set_region_results(r, &[ps[0]])
+                        .map(|()| (b.finish(), ps[0], dn.map(|x| x.0)))
+                })
+                .ok()
+        };
+        let ok = mk(Some(0)).zip(mk(None)).zip(mk(Some(99))).is_some_and(
+            |(((b, p0, dn), (a, _, _)), (mo, po, _))| {
+                assert!(in_region_producer(&b, RegionId(99), p0).is_none());
+                let (bfs, _, ow) = build_bfs_regions(&mo);
+                assert!(build_use_and_call_tables(&mo, &bfs, &ow).0[po.index()].is_empty());
+                let justification = Law {
+                    law: DeadPruning,
+                    side: None,
+                };
+                let matched = dn.into_iter().map(|n| n.0).collect();
+                alpha_hash_module(&b, &it)
+                    .ok()
+                    .zip(alpha_hash_module(&a, &it).ok())
+                    .is_some_and(|(before, after)| {
+                        let s = RewriteStep {
+                            before,
+                            after,
+                            matched,
+                            justification,
+                        };
+                        replay_law_step(&b, &a, &s, &it, &LawReplayContext::strict()).is_ok()
+                    })
+            },
+        );
+        assert!(ok);
+    }
 }

@@ -275,9 +275,9 @@ fn unique_alias_gamma_ordering_cross_scope_and_keypath_matrix() -> TestResult {
     let m_ok2 = b.finish();
     assert!(find_multi_use_unique_values(&m_ok2).is_empty());
 
-    // 3. Cross-scope borrowed-only read in Lambda, KeyPath + runtime consume,
-    //    2-Gamma/3-Gamma consume conflict, and ElseBody consume + outer read -> ALL CONFLICT,
-    //    while single compile-time KeyPath + same-scope borrowed read (as on Group/MapGet) is SAFE!
+    // 3. Cross-scope borrowed-only read in Lambda, 2-Gamma/3-Gamma consume conflict,
+    //    and ElseBody consume + outer read -> ALL CONFLICT,
+    //    while compile-time provenance KeyPath + single runtime consume or borrowed read is SAFE!
     let mut b = ModuleBuilder::new();
     let (fid, r0, p) = b.begin_function(
         f,
@@ -288,7 +288,8 @@ fn unique_alias_gamma_ordering_cross_scope_and_keypath_matrix() -> TestResult {
     b.set_entry(fid);
     let (_, u_lam) = b.emit_prim(r0, PrimOp::ArrayMake, &[p[1]], f_arr_u(), sp())?;
     let (_, u_kp_ok) = b.emit_prim(r0, PrimOp::ArrayMake, &[p[1]], f_arr_u(), sp())?;
-    let (_, u_kp_bad) = b.emit_prim(r0, PrimOp::ArrayMake, &[p[1]], f_arr_u(), sp())?;
+    let (_, u_kp_single) = b.emit_prim(r0, PrimOp::ArrayMake, &[p[1]], f_arr_u(), sp())?;
+    let (_, u_kp_double) = b.emit_prim(r0, PrimOp::ArrayMake, &[p[1]], f_arr_u(), sp())?;
     let (_, u_eb) = b.emit_prim(r0, PrimOp::ArrayMake, &[p[1]], f_arr_u(), sp())?;
     let (_, u_g3) = b.emit_prim(r0, PrimOp::ArrayMake, &[p[1]], f_arr_u(), sp())?;
     let (lr, _) = b.create_region(RegionKind::Lambda, &[])?;
@@ -307,7 +308,27 @@ fn unique_alias_gamma_ordering_cross_scope_and_keypath_matrix() -> TestResult {
         sp(),
     )?;
     let (_, kp_len) = b.emit_prim(r0, PrimOp::ArrayLen, &[u_kp_ok], f_int(), sp())?;
-    let (_, kp_push) = b.emit_prim(r0, PrimOp::ArrayPush, &[u_kp_bad, p[1]], f_arr_int(), sp())?;
+    let (_, kp_push_ok) = b.emit_prim(
+        r0,
+        PrimOp::ArrayPush,
+        &[u_kp_single, p[1]],
+        f_arr_int(),
+        sp(),
+    )?;
+    let (_, kp_push1) = b.emit_prim(
+        r0,
+        PrimOp::ArrayPush,
+        &[u_kp_double, p[1]],
+        f_arr_int(),
+        sp(),
+    )?;
+    let (_, _) = b.emit_prim(
+        r0,
+        PrimOp::ArrayPush,
+        &[u_kp_double, p[1]],
+        f_arr_int(),
+        sp(),
+    )?;
     let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
     let (_, eb_p) = b.emit_prim(eb, PrimOp::ArrayPush, &[u_eb, p[1]], f_arr_int(), sp())?;
     b.set_region_results(eb, &[eb_p])?;
@@ -335,8 +356,23 @@ fn unique_alias_gamma_ordering_cross_scope_and_keypath_matrix() -> TestResult {
         origin: OriginDescriptor::new(None, sp()),
     });
     m_bad.keypaths.push(ValueKeyPath {
-        value: kp_push,
-        source: Some(u_kp_bad),
+        value: kp_push_ok,
+        source: Some(u_kp_single),
+        transform: LineageTransform::Root,
+        keypath: KeyPath::root(),
+        origin: OriginDescriptor::new(None, sp()),
+    });
+    m_bad.keypaths.push(ValueKeyPath {
+        value: kp_push1,
+        source: Some(u_kp_double),
+        transform: LineageTransform::Root,
+        keypath: KeyPath::root(),
+        origin: OriginDescriptor::new(None, sp()),
+    });
+    // Unrelated RegionParam keypath referencing `u_kp_double` exercises the non-NodeOutput branch.
+    m_bad.keypaths.push(ValueKeyPath {
+        value: p[0],
+        source: Some(u_kp_double),
         transform: LineageTransform::Root,
         keypath: KeyPath::root(),
         origin: OriginDescriptor::new(None, sp()),
@@ -344,7 +380,8 @@ fn unique_alias_gamma_ordering_cross_scope_and_keypath_matrix() -> TestResult {
     let conflicts = find_multi_use_unique_values(&m_bad);
     assert!(conflicts.contains(&u_lam));
     assert!(!conflicts.contains(&u_kp_ok));
-    assert!(conflicts.contains(&u_kp_bad));
+    assert!(!conflicts.contains(&u_kp_single));
+    assert!(conflicts.contains(&u_kp_double));
     assert!(conflicts.contains(&u_eb));
     assert!(conflicts.contains(&u_g3));
     Ok(())
@@ -443,5 +480,406 @@ fn finding_2a_forged_intermediate_omitting_sibling_downgrade_rejected() -> TestR
         verify_combined_cert(&before, &honest_after, &honest_cert, &interner, &cctx)?.grade,
         Grade::Proved
     );
+    Ok(())
+}
+
+#[test]
+fn r3_r3_b2_retaining_borrows_and_else_handle_rejected_by_all_tcb_verifiers() -> TestResult {
+    let mut interner = Interner::new();
+    let f = interner.intern("b2_retaining");
+    let f_pair = EdgeFact::typed(ZirType::Tuple(vec![
+        ZirType::Array(Box::new(ZirType::Int)),
+        ZirType::Array(Box::new(ZirType::Int)),
+    ]));
+
+    // Probe 2A: `SeqMake(v)` retains `v` (`rc == 2`) before `ArrayPush(v, p0)` -> REJECT!
+    {
+        let mut b = ModuleBuilder::new();
+        let (fid, r0, p) = b.begin_function(f, &[ParamSpec::new(f_int())], true, sp())?;
+        b.set_entry(fid);
+        let (_, v) = b.emit_prim(r0, PrimOp::ArrayMake, &[p[0]], f_arr_u(), sp())?;
+        let (_, s) = b.emit_prim(r0, PrimOp::SeqMake, &[v], f_arr_int(), sp())?;
+        let (_, w) = b.emit_prim(r0, PrimOp::ArrayPush, &[v, p[0]], f_arr_int(), sp())?;
+        let (_, out) = b.emit_prim(r0, PrimOp::TupleMake, &[s, w], f_pair.clone(), sp())?;
+        b.set_region_results(r0, &[out])?;
+        let m = b.finish();
+        assert_eq!(find_multi_use_unique_values(&m), vec![v]);
+        assert_all_tcb_verifiers_reject_forged_unique(&m, &interner, v)?;
+    }
+
+    // Probe 2B: `ElseHandle(v) { body(bp0) -> bp0 }` escapes `v` before `ArrayPush(v, p0)` -> REJECT!
+    {
+        let mut b = ModuleBuilder::new();
+        let (fid, r0, p) = b.begin_function(f, &[ParamSpec::new(f_int())], true, sp())?;
+        b.set_entry(fid);
+        let (_, v) = b.emit_prim(r0, PrimOp::ArrayMake, &[p[0]], f_arr_u(), sp())?;
+        let (eb, ep) = b.create_region(RegionKind::ElseBody, &[ParamSpec::new(f_arr_int())])?;
+        b.set_region_results(eb, &[ep[0]])?;
+        let (_, eh) = b.emit_else_handle(r0, eb, &[], None, &[v], &[f_arr_int()], sp())?;
+        let (_, w) = b.emit_prim(r0, PrimOp::ArrayPush, &[v, p[0]], f_arr_int(), sp())?;
+        let (_, out) = b.emit_prim(r0, PrimOp::TupleMake, &[eh[0], w], f_pair.clone(), sp())?;
+        b.set_region_results(r0, &[out])?;
+        let m = b.finish();
+        assert_eq!(find_multi_use_unique_values(&m), vec![v]);
+        assert_all_tcb_verifiers_reject_forged_unique(&m, &interner, v)?;
+    }
+
+    // Probe 2C: `SeqSort(v, 8)` (`SORT_FLAG_ELIDE_NOOP`) returns `v` (`rc == 2`) -> REJECT!
+    {
+        let mut b = ModuleBuilder::new();
+        let (fid, r0, p) = b.begin_function(f, &[ParamSpec::new(f_int())], true, sp())?;
+        b.set_entry(fid);
+        let (_, v) = b.emit_prim(r0, PrimOp::ArrayMake, &[p[0]], f_arr_u(), sp())?;
+        let (_, fl8) = b.emit_const(r0, ConstVal::Int(Int::from(8)), f_int(), sp())?;
+        let (_, s) = b.emit_prim(r0, PrimOp::SeqSort, &[v, fl8], f_arr_int(), sp())?;
+        let (_, w) = b.emit_prim(r0, PrimOp::ArrayPush, &[v, p[0]], f_arr_int(), sp())?;
+        let (_, out) = b.emit_prim(r0, PrimOp::TupleMake, &[s, w], f_pair.clone(), sp())?;
+        b.set_region_results(r0, &[out])?;
+        let m = b.finish();
+        assert_eq!(find_multi_use_unique_values(&m), vec![v]);
+        assert_all_tcb_verifiers_reject_forged_unique(&m, &interner, v)?;
+    }
+
+    // Additional retaining borrows (`ArraySlice`) before `ArrayPush` -> REJECT!
+    {
+        let mut b = ModuleBuilder::new();
+        let (fid, r0, p) = b.begin_function(f, &[ParamSpec::new(f_int())], true, sp())?;
+        b.set_entry(fid);
+        let (_, c0) = b.emit_const(r0, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (_, c1) = b.emit_const(r0, ConstVal::Int(Int::one()), f_int(), sp())?;
+        let (_, v) = b.emit_prim(r0, PrimOp::ArrayMake, &[p[0]], f_arr_u(), sp())?;
+        let (_, sl) = b.emit_prim(r0, PrimOp::ArraySlice, &[v, c0, c1], f_arr_int(), sp())?;
+        let (_, w) = b.emit_prim(r0, PrimOp::ArrayPush, &[v, p[0]], f_arr_int(), sp())?;
+        let (_, out) = b.emit_prim(r0, PrimOp::TupleMake, &[sl, w], f_pair, sp())?;
+        b.set_region_results(r0, &[out])?;
+        let m = b.finish();
+        assert_eq!(find_multi_use_unique_values(&m), vec![v]);
+        assert_all_tcb_verifiers_reject_forged_unique(&m, &interner, v)?;
+    }
+
+    // Positive control: non-retaining scalar read (`Eq`) + `MapRemove` key slot 1 BEFORE
+    // `ArrayPush(v, p0)` -> SAFE (`Grade::Proved`)!
+    {
+        let f_map = EdgeFact::typed(ZirType::Map(
+            Box::new(ZirType::Array(Box::new(ZirType::Int))),
+            Box::new(ZirType::Int),
+        ));
+        let mut b = ModuleBuilder::new();
+        let (fid, r0, p) = b.begin_function(
+            f,
+            &[ParamSpec::new(f_int()), ParamSpec::new(f_map.clone())],
+            true,
+            sp(),
+        )?;
+        b.set_entry(fid);
+        let (_, v) = b.emit_prim(r0, PrimOp::ArrayMake, &[p[0]], f_arr_u(), sp())?;
+        let (_, _eq) = b.emit_prim(r0, PrimOp::Eq, &[v, v], f_bool(), sp())?;
+        let (_, _rm) = b.emit_prim(r0, PrimOp::MapRemove, &[p[1], v], f_map, sp())?;
+        let (_, w) = b.emit_prim(r0, PrimOp::ArrayPush, &[v, p[0]], f_arr_int(), sp())?;
+        b.set_region_results(r0, &[w])?;
+        let m = b.finish();
+        assert!(find_multi_use_unique_values(&m).is_empty());
+        let h = alpha_hash_module(&m, &interner)?;
+        let cert = VerifyCert {
+            initial: h,
+            final_addr: h,
+            steps: Vec::new(),
+        };
+        assert_eq!(
+            verify_combined_cert(&m, &m, &cert, &interner, &CombinedReplayContext::strict())?.grade,
+            Grade::Proved
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn r3_r3_b4_load_param_multi_use_unique_rejected_by_all_tcb_verifiers() -> TestResult {
+    let mut interner = Interner::new();
+    let f = interner.intern("b4_load_param");
+    let f_pair = EdgeFact::typed(ZirType::Tuple(vec![
+        ZirType::Array(Box::new(ZirType::Int)),
+        ZirType::Array(Box::new(ZirType::Int)),
+    ]));
+
+    // 1. Two `LoadParam { index: 0 }` on a `Unique` param -> REJECT!
+    {
+        let mut b = ModuleBuilder::new();
+        let (fid, r0, p) = b.begin_function(f, &[ParamSpec::new(f_arr_u())], true, sp())?;
+        b.set_entry(fid);
+        let (_, lp1) = b.emit_load_param(r0, 0, f_arr_int(), sp())?;
+        let (_, lp2) = b.emit_load_param(r0, 0, f_arr_int(), sp())?;
+        let (_, out) = b.emit_prim(r0, PrimOp::TupleMake, &[lp1, lp2], f_pair.clone(), sp())?;
+        b.set_region_results(r0, &[out])?;
+        let m = b.finish();
+        assert_eq!(find_multi_use_unique_values(&m), vec![p[0]]);
+        assert_all_tcb_verifiers_reject_forged_unique(&m, &interner, p[0])?;
+    }
+
+    // 2. `LoadParam { index: 0 }` + `ArrayPush(p0, x)` -> REJECT!
+    {
+        let mut b = ModuleBuilder::new();
+        let (fid, r0, p) = b.begin_function(
+            f,
+            &[ParamSpec::new(f_arr_u()), ParamSpec::new(f_int())],
+            true,
+            sp(),
+        )?;
+        b.set_entry(fid);
+        let (_, lp1) = b.emit_load_param(r0, 0, f_arr_int(), sp())?;
+        let (_, pushed) = b.emit_prim(r0, PrimOp::ArrayPush, &[p[0], p[1]], f_arr_int(), sp())?;
+        let (_, out) = b.emit_prim(r0, PrimOp::TupleMake, &[lp1, pushed], f_pair, sp())?;
+        b.set_region_results(r0, &[out])?;
+        let m = b.finish();
+        assert_eq!(find_multi_use_unique_values(&m), vec![p[0]]);
+        assert_all_tcb_verifiers_reject_forged_unique(&m, &interner, p[0])?;
+    }
+
+    // 3. `LoadParam { index: 0 }` BEFORE `ArrayLen(p0)` (read-after-consume!) -> REJECT!
+    {
+        let mut b = ModuleBuilder::new();
+        let (fid, r0, p) = b.begin_function(f, &[ParamSpec::new(f_arr_u())], true, sp())?;
+        b.set_entry(fid);
+        let (_, lp1) = b.emit_load_param(r0, 0, f_arr_int(), sp())?;
+        let (_, len) = b.emit_prim(r0, PrimOp::ArrayLen, &[p[0]], f_int(), sp())?;
+        let (_, out) = b.emit_prim(r0, PrimOp::TupleMake, &[lp1, len], f_pair_arr_int(), sp())?;
+        b.set_region_results(r0, &[out])?;
+        let m = b.finish();
+        assert_eq!(find_multi_use_unique_values(&m), vec![p[0]]);
+        assert_all_tcb_verifiers_reject_forged_unique(&m, &interner, p[0])?;
+    }
+
+    // 4. Positive control: `ArrayLen(p0)` BEFORE single `LoadParam { index: 0 }` -> SAFE!
+    {
+        let mut b = ModuleBuilder::new();
+        let (fid, r0, p) = b.begin_function(f, &[ParamSpec::new(f_arr_u())], true, sp())?;
+        b.set_entry(fid);
+        let (_, len) = b.emit_prim(r0, PrimOp::ArrayLen, &[p[0]], f_int(), sp())?;
+        let (_, lp1) = b.emit_load_param(r0, 0, f_arr_int(), sp())?;
+        let (_, out) = b.emit_prim(r0, PrimOp::TupleMake, &[lp1, len], f_pair_arr_int(), sp())?;
+        b.set_region_results(r0, &[out])?;
+        let m = b.finish();
+        assert!(find_multi_use_unique_values(&m).is_empty());
+        let h = alpha_hash_module(&m, &interner)?;
+        let cert = VerifyCert {
+            initial: h,
+            final_addr: h,
+            steps: Vec::new(),
+        };
+        assert_eq!(
+            verify_combined_cert(&m, &m, &cert, &interner, &CombinedReplayContext::strict())?.grade,
+            Grade::Proved
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn r3_r3_b4_incremental_replay_tracks_load_param_emits_and_prunes() -> TestResult {
+    let mut interner = Interner::new();
+    let f = interner.intern("b4_inc_lp");
+    let lctx = LawReplayContext::strict();
+
+    // 1. Law 11 (`DeadPruning`) removes an unused `LoadParam { index: 0 }` inside
+    //    `IncrementalReplayState` (`ReplayIndex::build`, `build_use_and_call_tables`,
+    //    `remove_dead_nodes`) while preserving the live `LoadParam { index: 0 }`.
+    let mut bb = ModuleBuilder::new();
+    let (bf, br, _) = bb.begin_function(f, &[ParamSpec::new(f_int())], true, sp())?;
+    bb.set_entry(bf);
+    let (dead_lp, _) = bb.emit_load_param(br, 0, f_int(), sp())?;
+    let (live_lp_n, live_lp) = bb.emit_load_param(br, 0, f_int(), sp())?;
+    bb.set_region_results(br, &[live_lp])?;
+    let before = bb.finish();
+
+    let mut ba = ModuleBuilder::new();
+    let (af, ar, _) = ba.begin_function(f, &[ParamSpec::new(f_int())], true, sp())?;
+    ba.set_entry(af);
+    let (_, live_a) = ba.emit_load_param(ar, 0, f_int(), sp())?;
+    ba.set_region_results(ar, &[live_a])?;
+    let after = ba.finish();
+
+    let (hb, ha) = (
+        alpha_hash_module(&before, &interner)?,
+        alpha_hash_module(&after, &interner)?,
+    );
+    let cert = VerifyCert {
+        initial: hb,
+        final_addr: ha,
+        steps: vec![RewriteStep {
+            before: hb,
+            after: ha,
+            matched: vec![dead_lp.0],
+            justification: StepJustification::Law {
+                law: AlgebraLawId::DeadPruning,
+                side: None,
+            },
+        }],
+    };
+    assert_eq!(
+        replay_law_cert(&before, &after, &cert, &interner, &lctx)?,
+        Grade::Proved
+    );
+
+    // 2. Attempting to prune the LIVE `LoadParam { index: 0 }` must fail side conditions.
+    let bad_step = RewriteStep {
+        before: hb,
+        after: hb,
+        matched: vec![live_lp_n.0],
+        justification: StepJustification::Law {
+            law: AlgebraLawId::DeadPruning,
+            side: None,
+        },
+    };
+    assert!(matches!(
+        replay_law_step(&before, &before, &bad_step, &interner, &lctx),
+        Err(LawReplayError::SideConditionFailed { .. })
+    ));
+    Ok(())
+}
+
+fn emit_add_lam(b: &mut ModuleBuilder, rid: zed_zir::RegionId) -> Result<ValueId, Box<dyn Error>> {
+    let (lr, lp) = b.create_region(
+        RegionKind::Lambda,
+        &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+    )?;
+    let (_, rv) = b.emit_prim(lr, PrimOp::Add, &[lp[0], lp[1]], f_int(), sp())?;
+    b.set_region_results(lr, &[rv])?;
+    Ok(b.emit_lambda(
+        rid,
+        lr,
+        2,
+        1,
+        &[],
+        EdgeFact::typed(ZirType::Function {
+            params: vec![ZirType::Int, ZirType::Int],
+            results: vec![ZirType::Int],
+        }),
+        sp(),
+    )?
+    .1)
+}
+
+#[test]
+fn r3_r3_b5_prefix_scan_unknown_union_atom_and_fast_op_carrier_rejected() -> TestResult {
+    let mut interner = Interner::new();
+    let f = interner.intern("scan_b5");
+    let err = interner.intern("stepErr");
+    let union_int_atom = ZirType::Union(vec![ZirType::Int, ZirType::Atom(Some(err))]);
+    let lctx = LawReplayContext::strict();
+
+    for bad_ty in [ZirType::Unknown, union_int_atom.clone()] {
+        let mut b = ModuleBuilder::new();
+        let (fid, rid, _) = b.begin_function(f, &[], true, sp())?;
+        b.set_entry(fid);
+        let (_, arr) = b.emit_prim(rid, PrimOp::ArrayMake, &[], f_arr_int(), sp())?;
+        let (_, fl) = b.emit_const(rid, ConstVal::Int(Int::from(16)), f_int(), sp())?;
+        let step = emit_add_lam(&mut b, rid)?;
+        let (_, z) = b.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (pn, pv) = b.emit_prim(
+            rid,
+            PrimOp::PrefixScan,
+            &[arr, fl, step, z],
+            EdgeFact::typed(bad_ty.clone()),
+            sp(),
+        )?;
+        b.set_region_results(rid, &[pv])?;
+        let m = b.finish();
+        let hm = alpha_hash_module(&m, &interner)?;
+        let s7 = RewriteStep {
+            before: hm,
+            after: hm,
+            matched: vec![pn.0],
+            justification: StepJustification::Law {
+                law: AlgebraLawId::EmptyFold,
+                side: None,
+            },
+        };
+        assert!(matches!(
+            replay_law_step(&m, &m, &s7, &interner, &lctx),
+            Err(LawReplayError::SideConditionFailed { .. })
+        ));
+
+        let mut b14 = ModuleBuilder::new();
+        let (fid, rid, _) = b14.begin_function(f, &[], true, sp())?;
+        b14.set_entry(fid);
+        let (_, c10) = b14.emit_const(rid, ConstVal::Int(Int::from(10)), f_int(), sp())?;
+        let (_, c20) = b14.emit_const(rid, ConstVal::Int(Int::from(20)), f_int(), sp())?;
+        let (an, arr) = b14.emit_prim(rid, PrimOp::ArrayMake, &[c10, c20], f_arr_int(), sp())?;
+        let (_, fl) = b14.emit_const(rid, ConstVal::Int(Int::from(16)), f_int(), sp())?;
+        let step = emit_add_lam(&mut b14, rid)?;
+        let (_, z) = b14.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (pn, pv) = b14.emit_prim(
+            rid,
+            PrimOp::PrefixScan,
+            &[arr, fl, step, z],
+            EdgeFact::typed(bad_ty),
+            sp(),
+        )?;
+        b14.set_region_results(rid, &[pv])?;
+        let m14 = b14.finish();
+        let hm14 = alpha_hash_module(&m14, &interner)?;
+        let mut matched14 = vec![an.0, pn.0];
+        matched14.sort_unstable();
+        let s14 = RewriteStep {
+            before: hm14,
+            after: hm14,
+            matched: matched14,
+            justification: StepJustification::Law {
+                law: AlgebraLawId::GenUnfoldingPeel,
+                side: None,
+            },
+        };
+        assert!(matches!(
+            replay_law_step(&m14, &m14, &s14, &interner, &lctx),
+            Err(LawReplayError::SideConditionFailed { .. })
+        ));
+    }
+
+    // Law 9 (`FoldDisjointUnion`) with fast-op Add (`(1 << 5) | 16 = 48`):
+    // must reject Unknown, Union([Int, Atom]), Bool (carrier mismatch!), and Str (non-carrier)!
+    for bad_ty in [
+        ZirType::Unknown,
+        union_int_atom,
+        ZirType::Bool,
+        ZirType::Str,
+    ] {
+        let mut b = ModuleBuilder::new();
+        let (fid, rid, ps) = b.begin_function(
+            f,
+            &[ParamSpec::new(f_arr_int()), ParamSpec::new(f_arr_int())],
+            true,
+            sp(),
+        )?;
+        b.set_entry(fid);
+        let (un, uv) = b.emit_prim(rid, PrimOp::ArrayConcat, &[ps[0], ps[1]], f_arr_int(), sp())?;
+        let (_, fl) = b.emit_const(rid, ConstVal::Int(Int::from((1 << 5) | 16)), f_int(), sp())?;
+        let step = emit_add_lam(&mut b, rid)?;
+        let (_, z) = b.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (pn, pv) = b.emit_prim(
+            rid,
+            PrimOp::PrefixScan,
+            &[uv, fl, step, z],
+            EdgeFact::typed(bad_ty),
+            sp(),
+        )?;
+        b.set_region_results(rid, &[pv])?;
+        let m = b.finish();
+        let hm = alpha_hash_module(&m, &interner)?;
+        let mut matched9 = vec![un.0, pn.0];
+        matched9.sort_unstable();
+        let s9 = RewriteStep {
+            before: hm,
+            after: hm,
+            matched: matched9,
+            justification: StepJustification::Law {
+                law: AlgebraLawId::FoldDisjointUnion,
+                side: None,
+            },
+        };
+        assert!(matches!(
+            replay_law_step(&m, &m, &s9, &interner, &lctx),
+            Err(LawReplayError::SideConditionFailed { .. })
+        ));
+    }
     Ok(())
 }

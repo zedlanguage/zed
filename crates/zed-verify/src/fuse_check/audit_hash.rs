@@ -10,7 +10,8 @@
 use zed_ds::Id;
 use zed_hash::Digest;
 use zed_intern::Interner;
-use zed_zir::{FuncId, NodeId, NodeKind, RegionId, ZirModule, alpha_hash_func, alpha_hash_region};
+use zed_zir::hash::alpha_hash_funcs;
+use zed_zir::{FuncId, NodeId, NodeKind, RegionId, ZirModule, alpha_hash_region};
 
 use super::FuseCheckError;
 use super::audit_iso::regions_isomorphic;
@@ -29,6 +30,9 @@ pub(crate) fn check_uninvolved_funcs_linear(
     let a_remaps = index_remaps(after);
     let b_kps = index_keypaths(before);
     let a_kps = index_keypaths(after);
+    // All function digests of both modules, computed at most once: one
+    // `alpha_hash_func` call per non-isomorphic function would cost `O(F (V + E))`.
+    let mut digests = None;
     for (fid, bf) in before.funcs.iter_enumerated() {
         if touched[fid.index()] {
             continue;
@@ -39,9 +43,17 @@ pub(crate) fn check_uninvolved_funcs_linear(
                     before, after, bf.body, af.body, &b_remaps, &a_remaps, &b_kps, &a_kps, false,
                 )
         });
-        if !same
-            && alpha_hash_func(before, fid, interner)? != alpha_hash_func(after, fid, interner)?
-        {
+        if same {
+            continue;
+        }
+        let (bd, ad) = match digests {
+            Some(ref d) => d,
+            None => digests.insert((
+                alpha_hash_funcs(before, interner)?,
+                alpha_hash_funcs(after, interner)?,
+            )),
+        };
+        if bd.get(fid) != ad.get(fid) {
             return Err(FuseCheckError::UninvolvedTampering { func: fid });
         }
     }
