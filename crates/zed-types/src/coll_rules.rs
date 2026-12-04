@@ -67,25 +67,20 @@ pub fn is_valid_key_type_declared_fields(arena: &TypeArena, key_ty: TypeId) -> K
     check_key_type_impl(arena, key_ty, true)
 }
 
-fn check_key_type_impl(
-    arena: &TypeArena,
-    key_ty: TypeId,
-    allow_open_declared: bool,
-) -> KeyValidity {
-    let mut stack = vec![key_ty];
-    let mut visited = FastHashSet::default();
+fn check_key_type_impl(arena: &TypeArena, key_ty: TypeId, allow_open: bool) -> KeyValidity {
+    let (mut stack, mut visited) = (vec![key_ty], FastHashSet::default());
     while let Some(cur) = stack.pop() {
-        if cur == arena.never || !visited.insert(cur) {
-            continue;
-        }
-        let Some(node) = arena.get(cur) else {
+        let Some(node) = (cur != arena.never && visited.insert(cur))
+            .then(|| arena.get(cur))
+            .flatten()
+        else {
             continue;
         };
         match node {
             TypeNode::Fn { .. } | TypeNode::Any | TypeNode::AnyAtom => {
                 return KeyValidity::ContainsFunction;
             }
-            TypeNode::Record(rec) if (!allow_open_declared && rec.open) || rec.is_any_struct() => {
+            TypeNode::Record(rec) if (!allow_open && rec.open) || rec.is_any_struct() => {
                 return KeyValidity::ContainsFunction;
             }
             TypeNode::Float(dom) if dom.may_nan() => return KeyValidity::MayContainNan(dom.kind()),
@@ -103,20 +98,16 @@ fn check_key_type_impl(
                     return bad;
                 }
             }
-            _ => push_key_children(node, &mut stack),
+            _ => push_key_children(arena, cur, node, &mut stack),
         }
     }
     KeyValidity::Valid
 }
 
 fn fallback_refusal_key_validity(arena: &TypeArena, ty: TypeId) -> KeyValidity {
-    let mut stack = vec![ty];
-    let mut visited = FastHashSet::default();
+    let (mut stack, mut visited) = (vec![ty], FastHashSet::default());
     while let Some(cur) = stack.pop() {
-        if !visited.insert(cur) {
-            continue;
-        }
-        let Some(node) = arena.get(cur) else {
+        let Some(node) = visited.insert(cur).then(|| arena.get(cur)).flatten() else {
             continue;
         };
         match node {
@@ -124,7 +115,7 @@ fn fallback_refusal_key_validity(arena: &TypeArena, ty: TypeId) -> KeyValidity {
             TypeNode::Inter(items) => stack.extend(items.iter().copied()),
             TypeNode::Diff(lhs, _) => stack.push(*lhs),
             TypeNode::Neg(inner) => stack.push(*inner),
-            _ => push_key_children(node, &mut stack),
+            _ => push_key_children(arena, cur, node, &mut stack),
         }
     }
     KeyValidity::ContainsFunction
@@ -138,7 +129,7 @@ fn first_nan_kind(dnf: &Dnf) -> Option<FloatKind> {
         (dnf.bf16.may_nan, FloatKind::Bf16),
     ]
     .into_iter()
-    .find_map(|(may_nan, kind)| may_nan.then_some(kind))
+    .find_map(|(m, k)| m.then_some(k))
 }
 
 fn is_fn_node(arena: &TypeArena, ty: TypeId) -> bool {
@@ -178,37 +169,33 @@ fn push_dnf_compound_children(
     stack: &mut Vec<TypeId>,
 ) -> Option<KeyValidity> {
     for (c, allow_fn_bridge) in dnf_carriers(dnf) {
-        match c {
-            CompoundDnf::Empty => {}
-            CompoundDnf::UniverseMinus(_) => return Some(KeyValidity::ContainsFunction),
-            CompoundDnf::Clauses(clauses) => {
-                for cl in clauses {
-                    if cl.pos_conj.is_empty() && cl.pos_disj.is_empty() {
-                        return Some(KeyValidity::ContainsFunction);
-                    }
-                    let skip_fn =
-                        allow_fn_bridge && cl.pos_conj.iter().any(|&p| !is_fn_node(arena, p));
-                    stack.extend(
-                        cl.pos_conj
-                            .iter()
-                            .copied()
-                            .filter(|&p| !(skip_fn && is_fn_node(arena, p))),
-                    );
-                    stack.extend(cl.pos_disj.iter().copied());
-                }
+        let CompoundDnf::Clauses(clauses) = c else {
+            if matches!(c, CompoundDnf::UniverseMinus(_)) {
+                return Some(KeyValidity::ContainsFunction);
             }
+            continue;
+        };
+        for cl in clauses {
+            if cl.pos_conj.is_empty() && cl.pos_disj.is_empty() {
+                return Some(KeyValidity::ContainsFunction);
+            }
+            let skip_fn = allow_fn_bridge && cl.pos_conj.iter().any(|&p| !is_fn_node(arena, p));
+            stack.extend(
+                cl.pos_conj
+                    .iter()
+                    .copied()
+                    .filter(|&p| !(skip_fn && is_fn_node(arena, p))),
+            );
+            stack.extend(cl.pos_disj.iter().copied());
         }
     }
-    if !push_dnf_atom_payloads(dnf, stack) {
-        return Some(KeyValidity::ContainsFunction);
-    }
-    None
+    (!push_dnf_atom_payloads(dnf, stack)).then_some(KeyValidity::ContainsFunction)
 }
 
-fn push_key_children(node: &TypeNode, stack: &mut Vec<TypeId>) {
+fn push_key_children(arena: &TypeArena, cur: TypeId, node: &TypeNode, stack: &mut Vec<TypeId>) {
     match node {
+        TypeNode::Mu { body, .. } => stack.push(arena.unfolded_mu(cur).unwrap_or(*body)),
         TypeNode::AtomPayload { payload: child, .. }
-        | TypeNode::Mu { body: child, .. }
         | TypeNode::Array { elem: child, .. }
         | TypeNode::Set(child)
         | TypeNode::Range { elem: child, .. } => stack.push(*child),
@@ -227,58 +214,103 @@ enum DagStep {
     Any(Vec<TypeId>),
 }
 
-enum DagFrame {
-    Enter(TypeId),
-    Finish(TypeId, bool, Vec<TypeId>),
-}
+struct GfpNode(TypeId, bool, usize, bool, Vec<usize>);
 
-fn eval_dag_bool(
+/// Evaluates a monotone boolean system (`Leaf`, `All`, `Any`) to its exact
+/// greatest fixed point in `O(V + E)`, safely handling cyclic `Mu` unfoldings.
+fn eval_gfp_bool(
     root: TypeId,
     memo: &mut FastHashMap<TypeId, bool>,
     mut expand: impl FnMut(TypeId) -> DagStep,
 ) -> bool {
-    let mut stack = vec![DagFrame::Enter(root)];
-    while let Some(frame) = stack.pop() {
-        match frame {
-            DagFrame::Enter(cur) => {
-                if memo.contains_key(&cur) {
-                    continue;
-                }
-                let (all, kids) = match expand(cur) {
-                    DagStep::Leaf(b) => {
-                        memo.insert(cur, b);
-                        continue;
-                    }
-                    DagStep::All(k) => (true, k),
-                    DagStep::Any(k) => (false, k),
-                };
-                let to_push: Vec<TypeId> = kids
-                    .iter()
-                    .copied()
-                    .filter(|k| !memo.contains_key(k))
-                    .collect();
-                stack.push(DagFrame::Finish(cur, all, kids));
-                stack.extend(to_push.into_iter().map(DagFrame::Enter));
+    if let Some(&cached) = memo.get(&root) {
+        return cached;
+    }
+    let mut id_of = FastHashMap::default();
+    id_of.insert(root, 0usize);
+    let mut nodes = vec![GfpNode(root, true, 0, true, Vec::new())];
+    let (mut stack, mut false_q) = (vec![0usize], Vec::new());
+    while let Some(u) = stack.pop() {
+        let (all, kids) = match expand(nodes[u].0) {
+            DagStep::Leaf(true) => continue,
+            DagStep::Leaf(false) => {
+                nodes[u].3 = false;
+                false_q.push(u);
+                continue;
             }
-            DagFrame::Finish(cur, all, kids) => {
-                let res = if all {
-                    kids.iter().all(|k| memo.get(k).copied().unwrap_or(false))
-                } else {
-                    kids.iter().any(|k| memo.get(k).copied().unwrap_or(false))
-                };
-                memo.insert(cur, res);
+            DagStep::All(k) => (true, k),
+            DagStep::Any(k) => (false, k),
+        };
+        nodes[u].1 = all;
+        if !all && kids.iter().any(|k| memo.get(k) == Some(&true)) {
+            continue;
+        }
+        for k in kids {
+            match memo.get(&k).copied() {
+                Some(true) => {}
+                Some(false) if all && nodes[u].3 => {
+                    nodes[u].3 = false;
+                    false_q.push(u);
+                }
+                Some(false) => {}
+                None => {
+                    let c = *id_of.entry(k).or_insert_with(|| {
+                        let i = nodes.len();
+                        nodes.push(GfpNode(k, true, 0, true, Vec::new()));
+                        stack.push(i);
+                        i
+                    });
+                    nodes[u].2 += usize::from(!all);
+                    nodes[c].4.push(u);
+                }
+            }
+        }
+        if !all && nodes[u].2 == 0 {
+            nodes[u].3 = false;
+            false_q.push(u);
+        }
+    }
+    propagate_gfp_false(&mut nodes, &mut false_q);
+    let ans = nodes[0].3;
+    for GfpNode(ty, _, _, val, _) in nodes {
+        memo.insert(ty, val);
+    }
+    ans
+}
+
+fn propagate_gfp_false(nodes: &mut [GfpNode], false_q: &mut Vec<usize>) {
+    while let Some(u) = false_q.pop() {
+        for p in std::mem::take(&mut nodes[u].4) {
+            if !nodes[p].3 {
+                continue;
+            }
+            nodes[p].2 = nodes[p].2.saturating_sub(usize::from(!nodes[p].1));
+            if nodes[p].1 || nodes[p].2 == 0 {
+                nodes[p].3 = false;
+                false_q.push(p);
             }
         }
     }
-    memo.get(&root).copied().unwrap_or(false)
+}
+
+fn expand_structural_step(node: &TypeNode) -> DagStep {
+    match node {
+        TypeNode::AtomPayload { payload, .. } => DagStep::All(vec![*payload]),
+        TypeNode::Tuple(items) | TypeNode::Union(items) => DagStep::All(items.to_vec()),
+        TypeNode::Record(rec) if !rec.open => {
+            DagStep::All(rec.fields.iter().map(|f| f.ty).collect())
+        }
+        TypeNode::Diff(lhs, _) => DagStep::All(vec![*lhs]),
+        TypeNode::Inter(items) => DagStep::Any(items.to_vec()),
+        _ => DagStep::Leaf(false),
+    }
 }
 
 /// Returns `true` when `ty` is statically known to have finitely many inhabitants
 /// (bounded integers, booleans, unit, bare atoms, finite tuples/closed records).
 #[must_use]
 pub fn is_finite_type(arena: &TypeArena, ty: TypeId) -> bool {
-    let mut memo = FastHashMap::default();
-    is_finite_type_memo(arena, ty, &mut memo)
+    is_finite_type_memo(arena, ty, &mut FastHashMap::default())
 }
 
 fn is_bounded_int(dom: &IntDomain) -> bool {
@@ -288,7 +320,7 @@ fn is_bounded_int(dom: &IntDomain) -> bool {
             Interval::Empty
                 | Interval::Range {
                     lo: Bound::Finite(_),
-                    hi: Bound::Finite(_),
+                    hi: Bound::Finite(_)
                 }
         )
 }
@@ -298,7 +330,7 @@ fn is_finite_type_memo(
     ty: TypeId,
     memo: &mut FastHashMap<TypeId, bool>,
 ) -> bool {
-    eval_dag_bool(ty, memo, |cur| match arena.get(cur) {
+    eval_gfp_bool(ty, memo, |cur| match arena.get(cur) {
         Some(
             TypeNode::Never
             | TypeNode::Unit
@@ -307,14 +339,8 @@ fn is_finite_type_memo(
             | TypeNode::Atom(_),
         ) => DagStep::Leaf(true),
         Some(TypeNode::Int(dom)) => DagStep::Leaf(is_bounded_int(dom)),
-        Some(TypeNode::AtomPayload { payload, .. }) => DagStep::All(vec![*payload]),
-        Some(TypeNode::Tuple(items) | TypeNode::Union(items)) => DagStep::All(items.to_vec()),
-        Some(TypeNode::Record(rec)) if !rec.open => {
-            DagStep::All(rec.fields.iter().map(|f| f.ty).collect())
-        }
-        Some(TypeNode::Diff(lhs, _)) => DagStep::All(vec![*lhs]),
-        Some(TypeNode::Inter(items)) => DagStep::Any(items.to_vec()),
-        _ => DagStep::Leaf(false),
+        Some(node) => expand_structural_step(node),
+        None => DagStep::Leaf(false),
     })
 }
 
@@ -322,13 +348,9 @@ fn is_finite_type_memo(
 /// infinite (unbounded integers, strings, bytes, rationals, `any`, `#_`).
 #[must_use]
 pub fn is_provably_infinite_domain(arena: &TypeArena, ty: TypeId) -> bool {
-    let mut stack = vec![ty];
-    let mut visited = FastHashSet::default();
+    let (mut stack, mut visited) = (vec![ty], FastHashSet::default());
     while let Some(cur) = stack.pop() {
-        if !visited.insert(cur) {
-            continue;
-        }
-        let Some(node) = arena.get(cur) else {
+        let Some(node) = visited.insert(cur).then(|| arena.get(cur)).flatten() else {
             continue;
         };
         match node {
@@ -364,9 +386,8 @@ pub fn is_finite_iterable(arena: &TypeArena, ty: TypeId) -> bool {
 }
 
 fn check_finite_coll(arena: &TypeArena, ty: TypeId, shallow: bool) -> bool {
-    let mut fin_memo = FastHashMap::default();
-    let mut coll_memo = FastHashMap::default();
-    is_finite_coll_memo(arena, ty, shallow, &mut fin_memo, &mut coll_memo)
+    let (mut fin, mut coll) = (FastHashMap::default(), FastHashMap::default());
+    is_finite_coll_memo(arena, ty, shallow, &mut fin, &mut coll)
 }
 
 fn expand_finite_coll_node(
@@ -393,33 +414,23 @@ fn expand_finite_coll_node(
             DagStep::Leaf(*finite || is_finite_type_memo(arena, *elem, fin_memo))
         }
         Some(TypeNode::Morphism {
-            permission,
-            val,
-            finite,
-            ..
-        }) => {
-            if !*finite && !is_finite_type_memo(arena, *permission, fin_memo) {
-                DagStep::Leaf(false)
-            } else if shallow {
-                DagStep::Leaf(true)
-            } else {
-                DagStep::All(vec![*val])
-            }
+            permission, finite, ..
+        }) if !*finite && !is_finite_type_memo(arena, *permission, fin_memo) => {
+            DagStep::Leaf(false)
         }
-        Some(TypeNode::Array { .. } | TypeNode::Set(_)) if shallow => DagStep::Leaf(true),
+        Some(TypeNode::Morphism { .. } | TypeNode::Array { .. } | TypeNode::Set(_)) if shallow => {
+            DagStep::Leaf(true)
+        }
+        Some(TypeNode::Mu { body, .. }) => {
+            DagStep::All(vec![arena.unfolded_mu(cur).unwrap_or(*body)])
+        }
         Some(
             TypeNode::Array { elem, .. }
             | TypeNode::Set(elem)
-            | TypeNode::AtomPayload { payload: elem, .. }
-            | TypeNode::Mu { body: elem, .. },
+            | TypeNode::Morphism { val: elem, .. },
         ) => DagStep::All(vec![*elem]),
-        Some(TypeNode::Tuple(items) | TypeNode::Union(items)) => DagStep::All(items.to_vec()),
-        Some(TypeNode::Record(rec)) if !rec.open => {
-            DagStep::All(rec.fields.iter().map(|f| f.ty).collect())
-        }
-        Some(TypeNode::Diff(lhs, _)) => DagStep::All(vec![*lhs]),
-        Some(TypeNode::Inter(items)) => DagStep::Any(items.to_vec()),
-        _ => DagStep::Leaf(false),
+        Some(node) => expand_structural_step(node),
+        None => DagStep::Leaf(false),
     }
 }
 
@@ -430,7 +441,7 @@ fn is_finite_coll_memo(
     fin_memo: &mut FastHashMap<TypeId, bool>,
     coll_memo: &mut FastHashMap<TypeId, bool>,
 ) -> bool {
-    if eval_dag_bool(ty, coll_memo, |cur| {
+    if eval_gfp_bool(ty, coll_memo, |cur| {
         expand_finite_coll_node(arena, cur, shallow, fin_memo)
     }) {
         return true;
@@ -459,18 +470,16 @@ fn is_dnf_finite_collection(
         return false;
     }
     for (cdnf, allow_fn_bridge) in dnf_carriers(dnf) {
-        match cdnf {
-            CompoundDnf::Empty => {}
-            CompoundDnf::UniverseMinus(_) => return false,
-            CompoundDnf::Clauses(clauses) => {
-                for cl in clauses {
-                    if cl.pos_conj.is_empty() && cl.pos_disj.is_empty() {
-                        return false;
-                    }
-                    if cl.pos_conj.iter().any(|p| cl.neg.contains(p)) {
-                        continue;
-                    }
-                    let ok = if !cl.pos_conj.is_empty() {
+        let CompoundDnf::Clauses(clauses) = cdnf else {
+            if matches!(cdnf, CompoundDnf::UniverseMinus(_)) {
+                return false;
+            }
+            continue;
+        };
+        for cl in clauses {
+            if (cl.pos_conj.is_empty() && cl.pos_disj.is_empty())
+                || (!cl.pos_conj.iter().any(|p| cl.neg.contains(p))
+                    && !if !cl.pos_conj.is_empty() {
                         cl.pos_conj.iter().any(|&p| {
                             !(allow_fn_bridge && is_fn_node(arena, p))
                                 && is_finite_coll_memo(arena, p, shallow, fin_memo, coll_memo)
@@ -480,11 +489,9 @@ fn is_dnf_finite_collection(
                             .iter()
                             .filter(|p| !cl.neg.contains(p))
                             .all(|&p| is_finite_coll_memo(arena, p, shallow, fin_memo, coll_memo))
-                    };
-                    if !ok {
-                        return false;
-                    }
-                }
+                    })
+            {
+                return false;
             }
         }
     }

@@ -86,9 +86,10 @@ pub struct QuantumDropOutcome {
 ///
 /// Deferred dead nodes remain counted in [`RtHeap::live_objects`] and
 /// [`crate::RtStats::live_bytes`] until actually freed by a drain call so budget
-/// backpressure and leak verification remain exact. Call [`Self::drain_all`]
-/// before dropping a non-empty queue (checked via `debug_assert!` in debug builds
-/// and non-panicking in release).
+/// backpressure and leak verification remain exact. Dropping an undrained queue
+/// is strictly non-panicking (safe during unwinding); callers that want to
+/// enforce zero pending dead nodes should call [`Self::drain_all`] and/or
+/// consume the queue via [`Self::into_empty`].
 #[derive(Debug, Default)]
 pub struct RetireQueue {
     queue: IntrusiveDropQueue,
@@ -97,16 +98,6 @@ pub struct RetireQueue {
     total_enqueued: u64,
     total_drained_objects: u64,
     total_drained_bytes: u64,
-}
-
-impl Drop for RetireQueue {
-    fn drop(&mut self) {
-        debug_assert!(
-            self.is_empty(),
-            "RetireQueue dropped with {} pending dead node(s); call drain_all before dropping",
-            self.pending_queued()
-        );
-    }
 }
 
 impl RetireQueue {
@@ -121,6 +112,13 @@ impl RetireQueue {
             total_drained_objects: 0,
             total_drained_bytes: 0,
         }
+    }
+
+    /// Consumes this retire queue, returning `Ok(())` when fully drained or
+    /// `Err(pending)` when `pending > 0` dead nodes remain undrained.
+    pub const fn into_empty(self) -> Result<(), usize> {
+        let pending = self.pending_queued();
+        if pending == 0 { Ok(()) } else { Err(pending) }
     }
 
     /// Validates that any pending nodes in this retire queue belong to `heap`.

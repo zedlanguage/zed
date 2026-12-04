@@ -192,14 +192,88 @@ fn mint_one_between(heap: &mut RtHeap, lo: Word, hi: Word) -> Result<Word, RtErr
             return Ok(Word::int(((ba as i128 + bb as i128) / 2) as i64));
         }
         if diff == 1 {
-            let mut buf = fa.to_vec();
-            buf.push(0x80);
-            (ba, buf)
+            (ba, next_above(fa))
         } else {
             (ba, midpoint_bytes(fa, fb))
         }
     };
     alloc_frac_order_key(heap, base, &bytes)
+}
+
+/// Returns a non-empty byte string strictly greater than `s` with `O(log k)`
+/// prefix-free tiered counter length under repeated same-gap splices.
+fn next_above(s: &[u8]) -> Vec<u8> {
+    let esc = s.iter().take_while(|&&b| b == 0xFF).count();
+    let rest = &s[esc..];
+    if rest.is_empty() || rest[0] < 0x80 {
+        let mut out = Vec::with_capacity(esc + 1);
+        out.resize(esc, 0xFF);
+        out.push(0x80);
+        return out;
+    }
+    let len = (!rest[0]).leading_zeros() as usize;
+    let prefix_mask = 0xFFu8 << (8 - len);
+    let max_first = prefix_mask | ((1u8 << (7 - len)) - 1);
+    let mut val = 0u64;
+    let mut max_val = u64::from(max_first);
+    for i in 0..len {
+        val = (val << 8) | u64::from(rest.get(i).copied().unwrap_or(0));
+        if i > 0 {
+            max_val = (max_val << 8) | 0xFF;
+        }
+    }
+    if val < max_val {
+        let next = val + 1;
+        let mut out = Vec::with_capacity(esc + len);
+        out.resize(esc, 0xFF);
+        for i in (0..len).rev() {
+            out.push(((next >> (8 * i)) & 0xFF) as u8);
+        }
+        return out;
+    }
+    if len < 7 {
+        let mut out = Vec::with_capacity(esc + len + 1);
+        out.resize(esc, 0xFF);
+        out.push(0xFFu8 << (7 - len));
+        out.resize(esc + len + 1, 0);
+        return out;
+    }
+    let mut out = Vec::with_capacity(esc + 2);
+    out.resize(esc + 1, 0xFF);
+    out.push(0x80);
+    out
+}
+
+/// Returns a non-empty byte string strictly in `([] , tail)` when `tail[0] >= 2`,
+/// using the dual `O(log k)` descending tiered counter so repeated inserts
+/// immediately after a fixed left neighbor also stay logarithmic in key length.
+fn prev_below(tail: &[u8]) -> Vec<u8> {
+    let b0 = tail[0];
+    if b0 > 0x7F {
+        return vec![0x7F];
+    }
+    let len = b0.leading_zeros() as usize;
+    let min_first = 1u8 << (7 - len);
+    let mut val = 0u64;
+    let min_val = u64::from(min_first) << (8 * (len - 1));
+    for i in 0..len {
+        val = (val << 8) | u64::from(tail.get(i).copied().unwrap_or(0));
+    }
+    if val > min_val {
+        let prev = val - 1;
+        let mut out = Vec::with_capacity(len);
+        for i in (0..len).rev() {
+            out.push(((prev >> (8 * i)) & 0xFF) as u8);
+        }
+        return out;
+    }
+    if len < 6 {
+        let mut out = Vec::with_capacity(len + 1);
+        out.push(min_first - 1);
+        out.resize(len + 1, 0xFF);
+        return out;
+    }
+    vec![0x01, 0x80]
 }
 
 fn midpoint_bytes(fa: &[u8], fb: &[u8]) -> Vec<u8> {
@@ -209,18 +283,32 @@ fn midpoint_bytes(fa: &[u8], fb: &[u8]) -> Vec<u8> {
         let b_i = fb.get(idx).copied().unwrap_or(0);
         if a_i < b_i {
             if b_i - a_i >= 2 {
-                let mut out = Vec::with_capacity(idx + 1);
-                for k in 0..idx {
-                    out.push(fa.get(k).copied().unwrap_or(0));
+                if idx >= fa.len() {
+                    let tail = prev_below(&fb[idx..]);
+                    let mut out = Vec::with_capacity(idx + tail.len());
+                    out.extend_from_slice(fa);
+                    out.resize(idx, 0);
+                    out.extend_from_slice(&tail);
+                    return out;
                 }
+                let mut out = Vec::with_capacity(idx + 1);
+                out.extend_from_slice(&fa[..idx]);
                 out.push(a_i + (b_i - a_i) / 2);
                 return out;
             }
-            let mut out = fa.to_vec();
-            if idx >= fa.len() {
+            let suffix = if idx + 1 < fa.len() {
+                next_above(&fa[idx + 1..])
+            } else {
+                vec![0x80]
+            };
+            let mut out = Vec::with_capacity(idx + 1 + suffix.len());
+            if idx < fa.len() {
+                out.extend_from_slice(&fa[..=idx]);
+            } else {
+                out.extend_from_slice(fa);
                 out.resize(idx + 1, 0);
             }
-            out.push(0x80);
+            out.extend_from_slice(&suffix);
             return out;
         }
     }
@@ -287,6 +375,29 @@ mod tests {
         assert_eq!(midpoint_bytes(&[0x10], &[0x11]), vec![0x10, 0x80]);
         assert_eq!(midpoint_bytes(&[], &[0x01]), vec![0x00, 0x80]);
         assert_eq!(midpoint_bytes(&[0x10], &[0x10]), vec![0x10, 0x80]);
+
+        // Tier transitions and logarithmic length bounds for `next_above` and `prev_below`.
+        let mut asc = Vec::new();
+        for _ in 0..9_000 {
+            let nxt = next_above(&asc);
+            assert!(asc < nxt);
+            assert!(nxt.len() <= 3);
+            asc = nxt;
+        }
+        assert_eq!(
+            next_above(&[0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]),
+            vec![0xFF, 0x80]
+        );
+        assert_eq!(next_above(&[0x10]), vec![0x80]);
+        let mut desc = vec![0x80];
+        for _ in 0..9_000 {
+            let prv = midpoint_bytes(&[], &desc);
+            assert!(prv < desc);
+            assert!(prv.len() <= 3);
+            desc = prv;
+        }
+        assert_eq!(prev_below(&[0x02, 0, 0, 0, 0, 0]), vec![0x01, 0x80]);
+        assert_eq!(midpoint_bytes(&[0x10, 0x80], &[0x11]), vec![0x10, 0x81]);
 
         let mid_int = mint_one_between(&mut heap, after[0], Word::int(i64::MAX)).unwrap();
         assert_eq!(

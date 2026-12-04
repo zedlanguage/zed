@@ -290,9 +290,10 @@ fn recoverable_wrong_heap_release_and_rejected_updater_output() -> TestResult {
             self.foreign.borrow_mut().alloc_rope_str_owned("foreign")
         }
 
-        fn on_rejected_output(&self, rejected: OwnedWord) {
+        fn on_rejected_output(&self, rejected: OwnedWord) -> Option<OwnedWord> {
             *self.rejected_count.borrow_mut() += 1;
             let _ = self.foreign.borrow_mut().release(rejected);
+            None
         }
     }
 

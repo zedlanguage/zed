@@ -508,6 +508,104 @@ fn rt_patch_splice_hardware_pmu_scaling_suite() -> TestResult {
         1.0,
     )?;
 
+    // 6f. `512 -> 4096` repeated single-insert splices strictly inside the SAME gap immediately
+    //     before the same right-hand origin key (pre-narrowed to `diff == 1` in setup on an
+    //     8,192-entry base seq so 100% of measured splices exercise dense fractional keys and
+    //     `O(log N)` tree height stays ~constant): tiered prefix-free fractional order keys stay
+    //     `O(log k)` bytes long so total work & heap bytes remain strictly `<= 9.0x` (NOT `O(k^2)`)!
+    let rep_same_gap = check_scaling_fresh(
+        "pam_seq_same_gap_repeated_splices_512_to_4096",
+        512,
+        3,
+        |k| {
+            let mut heap = RtHeap::new();
+            const BASE_N: usize = 8_192;
+            let keys: Vec<OwnedWord> = (0..BASE_N as i64).map(OwnedWord::int).collect();
+            let vals: Vec<OwnedWord> = (0..BASE_N as i64).map(|i| OwnedWord::int(i * 2)).collect();
+            let pairs: Vec<_> = keys.iter().zip(vals.iter()).collect();
+            let mut seq = HeapOriginSeq::from_entries(&mut heap, &pairs).unwrap();
+            let k_right = OwnedWord::int((BASE_N / 2) as i64);
+            let ins_val = OwnedWord::int(77);
+            // Exhaust the 30-bit integer runway before `k_right` outside measurement so every
+            // measured splice hits the dense fractional key path directly.
+            for w in 0..31i64 {
+                let wk = OwnedWord::int(100_000 + w);
+                let edit = [HeapSeqSpliceEdit {
+                    target: HeapSpliceKey::Origin(&k_right),
+                    rank: EditRank(0),
+                    op: HeapEditOp::Insert::<AddOne>(&ins_val),
+                    insert_origin_key: Some(&wk),
+                }];
+                let SpliceOutcome::Applied(next) = seq.splice(&mut heap, &edit, atoms).unwrap()
+                else {
+                    unreachable!("setup splice always applies");
+                };
+                seq.release(&mut heap).unwrap();
+                seq = next;
+            }
+            let expected_len = (BASE_N + 31 + k) as u64;
+            let ins_keys: Vec<OwnedWord> =
+                (0..k as i64).map(|i| OwnedWord::int(200_000 + i)).collect();
+            (heap, seq, k_right, ins_keys, ins_val, expected_len)
+        },
+        |(mut heap, mut seq, k_right, ins_keys, ins_val, expected_len)| {
+            let mut history = Vec::with_capacity(ins_keys.len());
+            for nk in &ins_keys {
+                let edit = [HeapSeqSpliceEdit {
+                    target: HeapSpliceKey::Origin(&k_right),
+                    rank: EditRank(0),
+                    op: HeapEditOp::Insert::<AddOne>(&ins_val),
+                    insert_origin_key: Some(nk),
+                }];
+                let SpliceOutcome::Applied(next) = seq.splice(&mut heap, &edit, atoms).unwrap()
+                else {
+                    unreachable!("right-hand origin is always present");
+                };
+                history.push(seq);
+                seq = next;
+            }
+            assert_eq!(seq.len(&heap).unwrap(), expected_len);
+            black_box((seq, history, k_right, ins_keys, ins_val, heap))
+        },
+    )?;
+    assert_report(
+        &rep_same_gap,
+        BytesExpectation::MustAllocate,
+        WorkExpectation::Linear { min_ratio: 4.0 },
+        PREFERRED_RATIO,
+        PREFERRED_RATIO,
+    )?;
+
+    // Verify zero leaks after releasing a full 4,096-step same-gap splice chain.
+    {
+        let mut heap = RtHeap::new();
+        let k_left = OwnedWord::int(0);
+        let k_right = OwnedWord::int(1);
+        let v0 = OwnedWord::int(10);
+        let v1 = OwnedWord::int(20);
+        let mut seq = HeapOriginSeq::from_entries(&mut heap, &[(&k_left, &v0), (&k_right, &v1)])?;
+        let ins_val = OwnedWord::int(77);
+        for i in 0..4_096i64 {
+            let nk = OwnedWord::int(1_000 + i);
+            let edit = [HeapSeqSpliceEdit {
+                target: HeapSpliceKey::Origin(&k_right),
+                rank: EditRank(0),
+                op: HeapEditOp::Insert::<AddOne>(&ins_val),
+                insert_origin_key: Some(&nk),
+            }];
+            let SpliceOutcome::Applied(next) = seq.splice(&mut heap, &edit, atoms)? else {
+                return Err("unexpected non-applied same-gap splice".into());
+            };
+            seq.release(&mut heap)?;
+            seq = next;
+        }
+        assert_eq!(seq.len(&heap)?, 4_098);
+        assert_eq!(seq.rank_of_origin(&heap, &k_right)?, Some(4_097));
+        seq.release(&mut heap)?;
+        assert_eq!(heap.live_objects(), 0);
+        assert_eq!(heap.stats().live_bytes, 0);
+    }
+
     // 7. Quadratic negative control: MUST fail with WorkLimitExceeded!
     let neg = check_scaling(
         "rt_patch_quadratic_negative_control",

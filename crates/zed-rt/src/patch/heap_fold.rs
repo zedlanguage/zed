@@ -45,11 +45,16 @@ pub trait HeapUpdateFn {
         Ok(HeapUpdateOutcome::Value(next))
     }
 
-    /// Invoked when an update returns an [`OwnedWord`] belonging to a different [`RtHeap`]
-    /// so the caller/updater can recover ownership and release it on its true owning heap
-    /// without leaking (`live_objects() == 0`).
+    /// Invoked when an update returns an [`OwnedWord`] belonging to a different [`RtHeap`].
+    ///
+    /// The default implementation returns `Some(rejected)` so `fold_heap_edits` surfaces
+    /// [`PatchError::ForeignOutput`] to the caller (enabling leak-free recovery even for plain
+    /// closure updaters). Custom updaters that immediately release `rejected` on its true
+    /// owning heap may override this to return `None`.
     #[inline]
-    fn on_rejected_output(&self, _rejected: OwnedWord) {}
+    fn on_rejected_output(&self, rejected: OwnedWord) -> Option<OwnedWord> {
+        Some(rejected)
+    }
 }
 
 impl<F> HeapUpdateFn for F
@@ -127,9 +132,13 @@ pub(crate) fn fold_heap_edits<U: HeapUpdateFn>(
                         HeapUpdateOutcome::Value(next_owned) => {
                             let next_w = match heap.check_owned(&next_owned) {
                                 Ok(w) => w,
-                                Err(err) => {
-                                    u.on_rejected_output(next_owned);
-                                    return Err(PatchError::Rt(err));
+                                Err(error) => {
+                                    return Err(match u.on_rejected_output(next_owned) {
+                                        Some(rejected) => {
+                                            PatchError::ForeignOutput { error, rejected }
+                                        }
+                                        None => PatchError::Rt(error),
+                                    });
                                 }
                             };
                             let _ = next_owned.into_raw_word();

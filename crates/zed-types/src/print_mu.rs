@@ -1,7 +1,7 @@
 //! Canonical `O(|G|)` binder selection and mutual-SCC `where { ... }` formatting
 //! helpers for [`crate::print`].
 
-use zed_hash::FastHashSet;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 
 use crate::arena::{TypeArena, TypeId};
@@ -12,6 +12,8 @@ use crate::print_doc::{PREC_MU, TyDoc};
 pub(crate) struct MuPrintCtx {
     pub binders: Vec<String>,
     pub active_binders: FastHashSet<String>,
+    next_suffix: FastHashMap<String, usize>,
+    suffix_undo: Vec<Vec<(String, Option<usize>)>>,
 }
 
 /// Chooses a deterministic, non-shadowing binder name from an optional symbol hint.
@@ -37,6 +39,34 @@ pub(crate) fn choose_mu_binder_name(
     }
 }
 
+/// Amortized `O(1)` variant of [`choose_mu_binder_name`] for mutual-SCC groups:
+/// tracks the next free suffix per repeated base name in `ctx.next_suffix` and
+/// records undo entries so `finish_mu_group` restores sibling scope state exactly.
+fn choose_mu_binder_name_indexed(
+    interner: &Interner,
+    hint: Option<SymId>,
+    depth: usize,
+    ctx: &mut MuPrintCtx,
+    undo: &mut Vec<(String, Option<usize>)>,
+) -> String {
+    let base = hint
+        .and_then(|sym| interner.resolve(sym))
+        .map_or_else(|| format!("X{depth}"), str::to_owned);
+    if !ctx.active_binders.contains(&base) {
+        return base;
+    }
+    let mut suffix = ctx.next_suffix.get(&base).copied().unwrap_or(1);
+    loop {
+        let cand = format!("{base}_{suffix}");
+        suffix += 1;
+        if !ctx.active_binders.contains(&cand) {
+            let prev = ctx.next_suffix.insert(base.clone(), suffix);
+            undo.push((base, prev));
+            return cand;
+        }
+    }
+}
+
 /// Prepares `O(|G|)` iterative printing for a graph-backed mutual SCC member.
 ///
 /// Because each SCC equation references peer members strictly through local
@@ -54,11 +84,13 @@ pub(crate) fn enter_mu_group(
     let m = group.eqs.len();
     let base_depth = ctx.binders.len();
     let mut names = Vec::with_capacity(m);
+    let mut undo = Vec::new();
     for (i, &(hint, _)) in group.eqs.iter().enumerate() {
-        let chosen = choose_mu_binder_name(interner, hint, base_depth + i, &ctx.active_binders);
+        let chosen = choose_mu_binder_name_indexed(interner, hint, base_depth + i, ctx, &mut undo);
         ctx.active_binders.insert(chosen.clone());
         names.push(chosen);
     }
+    ctx.suffix_undo.push(undo);
     // Push in reverse so `MuVar(0)` resolves to `names[0]` at the top of `binders`,
     // `MuVar(j)` resolves to `names[j]`, and nested `Mu`s shift cleanly above them.
     for name in names.iter().rev() {
@@ -90,6 +122,18 @@ pub(crate) fn finish_mu_group(
     for _ in 0..m {
         if let Some(popped) = ctx.binders.pop() {
             ctx.active_binders.remove(&popped);
+        }
+    }
+    if let Some(frame) = ctx.suffix_undo.pop() {
+        for (base, prev) in frame.into_iter().rev() {
+            match prev {
+                Some(v) => {
+                    ctx.next_suffix.insert(base, v);
+                }
+                None => {
+                    ctx.next_suffix.remove(&base);
+                }
+            }
         }
     }
     let start = out.len().saturating_sub(m);

@@ -201,7 +201,7 @@ pub struct HeapIndexEdit<'a, U> {
 }
 
 /// Errors returned by checked `patch` and `splice` operations.
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[derive(Debug, Error)]
 pub enum PatchError {
     /// Calling `patch` with `#insert` or `#delete` on a rank level (`PVec`) is forbidden.
     #[error("rank-level patch rejects #insert and #delete; use splice instead")]
@@ -224,7 +224,74 @@ pub enum PatchError {
     /// Underlying `RtHeap` allocation, tag, ownership, or comparator failure.
     #[error("runtime heap patch error: {0}")]
     Rt(#[from] RtError),
+    /// An `#update` callback returned an [`OwnedWord`] belonging to a different [`RtHeap`].
+    ///
+    /// Carries the rejected [`OwnedWord`] back to the caller so it can be released on its true
+    /// owning heap without leaking (`live_objects() == 0`), including for plain closure updaters.
+    #[error("runtime heap patch error: {error}")]
+    ForeignOutput {
+        /// Underlying cross-heap ownership error from `RtHeap::check_owned`.
+        #[source]
+        error: RtError,
+        /// Rejected output word returned by the `#update` callback for caller-side recovery.
+        rejected: OwnedWord,
+    },
 }
+
+impl PatchError {
+    /// Extracts `(RtError, OwnedWord)` when an `#update` callback returned a foreign-heap
+    /// output, or returns `Err(self)` for any other patch error.
+    pub fn into_foreign_output(self) -> Result<(RtError, OwnedWord), Self> {
+        match self {
+            Self::ForeignOutput { error, rejected } => Ok((error, rejected)),
+            other => Err(other),
+        }
+    }
+}
+
+impl Clone for PatchError {
+    fn clone(&self) -> Self {
+        match self {
+            Self::RankLevelInsertDelete => Self::RankLevelInsertDelete,
+            Self::SeqPatchInsertRejected => Self::SeqPatchInsertRejected,
+            Self::DuplicateEditRank => Self::DuplicateEditRank,
+            Self::DuplicateOriginKey => Self::DuplicateOriginKey,
+            Self::MissingInsertOriginKey => Self::MissingInsertOriginKey,
+            Self::Pam(e) => Self::Pam(e.clone()),
+            Self::Rt(e) => Self::Rt(e.clone()),
+            // Linear `OwnedWord` ownership belongs to a foreign `RtHeap` and cannot be
+            // duplicated without `&mut RtHeap`; clones preserve the underlying `RtError`.
+            Self::ForeignOutput { error, .. } => Self::Rt(error.clone()),
+        }
+    }
+}
+
+impl PartialEq for PatchError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::RankLevelInsertDelete, Self::RankLevelInsertDelete)
+            | (Self::SeqPatchInsertRejected, Self::SeqPatchInsertRejected)
+            | (Self::DuplicateEditRank, Self::DuplicateEditRank)
+            | (Self::DuplicateOriginKey, Self::DuplicateOriginKey)
+            | (Self::MissingInsertOriginKey, Self::MissingInsertOriginKey) => true,
+            (Self::Pam(a), Self::Pam(b)) => a == b,
+            (Self::Rt(a), Self::Rt(b)) => a == b,
+            (
+                Self::ForeignOutput {
+                    error: e1,
+                    rejected: r1,
+                },
+                Self::ForeignOutput {
+                    error: e2,
+                    rejected: r2,
+                },
+            ) => e1 == e2 && r1.as_raw_word() == r2.as_raw_word(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PatchError {}
 
 /// Result of a rank-level (`PVec`) `patch`: either the updated vector or `#outOfBounds`.
 #[derive(Debug, PartialEq, Eq)]

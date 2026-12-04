@@ -96,26 +96,12 @@ impl WaveGeom {
             let cand = self.b * ((c_max + 1) as u128);
             best = Some(best.map_or(cand, |cur| cur.min(cand)));
         }
-        if r_max - r_min <= c_max - c_min {
-            for r in r_min..=r_max {
-                let rem = w_cand - self.a * (r as u128);
-                let c_next = rem.div_ceil(self.b);
-                if c_next < self.cols as u128 {
-                    let cand = self.a * (r as u128) + self.b * c_next;
-                    best = Some(best.map_or(cand, |cur| cur.min(cand)));
-                }
-            }
-        } else {
-            for c in c_min..=c_max {
-                let rem = w_cand - self.b * (c as u128);
-                let r_next = rem.div_ceil(self.a);
-                if r_next < self.rows as u128 {
-                    let cand = self.a * r_next + self.b * (c as u128);
-                    best = Some(best.map_or(cand, |cur| cur.min(cand)));
-                }
-            }
-        }
-        best
+        let n = (r_max - r_min) as u128;
+        let a_mod = self.a % self.b;
+        let c0 =
+            ((a_mod * ((r_min as u128) % self.b)) % self.b + self.b - (w_cand % self.b)) % self.b;
+        let cand = w_cand + min_mod_residue(n, a_mod, c0, self.b);
+        Some(best.map_or(cand, |cur| cur.min(cand)))
     }
 
     pub(crate) fn collect_wave_coords(self, w_prime: u128, out: &mut Vec<(usize, usize)>) {
@@ -134,6 +120,55 @@ impl WaveGeom {
             }
         }
     }
+}
+
+/// Computes `min_{0 <= x <= n} ((a * x + c) mod m)` in exact `O(log min(a, m - a))`
+/// time and `O(1)` stack space via iterative Euclidean residue descent.
+///
+/// Precondition: `m >= 1`, `a < m`, `c < m`, and `m <= (1 << 63)` so intermediate
+/// products stay strictly below `u128::MAX`.
+fn min_mod_residue(mut n: u128, mut a: u128, mut c: u128, mut m: u128) -> u128 {
+    let mut best = c;
+    while n > 0 && a > 0 && best > 0 {
+        if 2 * a <= m {
+            let x1 = (m - c).div_ceil(a);
+            if n < x1 {
+                break;
+            }
+            let k = (n / m) * a + ((n % m) * a + c) / m;
+            let a_next = (a - (m % a)) % a;
+            let c_next = (c + a_next) % a;
+            best = best.min(c_next);
+            n = k - 1;
+            m = a;
+            a = a_next;
+            c = c_next;
+        } else {
+            let d = m - a;
+            if n <= c / d {
+                best = best.min(c - n * d);
+                break;
+            }
+            let v_end = ((a * (n % m)) % m + c) % m;
+            best = best.min(v_end);
+            let n1 = n + 1;
+            let q = n1 / m;
+            let r = n1 % m;
+            let rd = r * d;
+            let j = if rd > c {
+                q * d + (rd - 1 - c) / m
+            } else {
+                (q - 1) * d + (m * d + rd - 1 - c) / m
+            };
+            let c_next = c % d;
+            best = best.min(c_next);
+            n = j;
+            a = m % d;
+            c = c_next;
+            m = d;
+        }
+    }
+    best
 }
 
 fn gcd_u128(mut x: u128, mut y: u128) -> u128 {
@@ -302,5 +337,52 @@ mod tests {
         assert_eq!(g2.next_occupied_wave(3 * 9 + 5 * 2 + 1), None);
         assert_eq!(g2.next_occupied_wave(3 * 9 + 5 * 2), Some(37));
         assert!(g2.next_occupied_wave(3 * 8 + 5 * 2 + 1).is_some());
+    }
+
+    #[test]
+    fn min_mod_residue_matches_brute_force_and_coprime_wave_jumps() {
+        for m in 2u128..=29 {
+            for a in 0..m {
+                for c in 0..m {
+                    for n in [0u128, 1, 2, 3, 5, 11, 23, 47] {
+                        let expected = (0..=n).map(|x| (a * x + c) % m).min().unwrap();
+                        assert_eq!(
+                            min_mod_residue(n, a, c, m),
+                            expected,
+                            "mismatch for n={n}, a={a}, c={c}, m={m}"
+                        );
+                    }
+                }
+            }
+        }
+        // Verify exact `next_occupied_wave` parity with brute force on coprime `(a, b)` grids.
+        for (rows, cols, a, b) in [
+            (17usize, 13usize, 11i64, 7i64),
+            (19, 23, 1_000_003, 1_000_507),
+        ] {
+            let sched = SkewSchedule2D {
+                a,
+                b,
+                min_wave_step: 1,
+                tile_rows: 1,
+                tile_cols: 1,
+            };
+            let geom = WaveGeom::new(rows, cols, sched);
+            let mut waves: Vec<u128> = Vec::with_capacity(rows * cols);
+            for r in 0..rows {
+                for c in 0..cols {
+                    waves.push(geom.a * (r as u128) + geom.b * (c as u128));
+                }
+            }
+            waves.sort_unstable();
+            waves.dedup();
+            let mut got = Vec::new();
+            let mut w = 0u128;
+            while let Some(next_w) = geom.next_occupied_wave(w) {
+                got.push(next_w);
+                w = next_w + 1;
+            }
+            assert_eq!(got, waves);
+        }
     }
 }

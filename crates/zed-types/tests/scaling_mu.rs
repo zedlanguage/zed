@@ -297,6 +297,42 @@ fn r4_02a_mu_types_pmu_scaling_suite() {
     .unwrap();
     assert_linear_scaling(&analysis_rep, 4.0);
 
+    // 6b. Sparse `128 -> 1_024`-member mutual `mu_group` where EVERY member carries the
+    //     identical display hint `Some(sym_a)`: `print_mu` must format in `O(N)` work & bytes
+    //     (`<= 9.0x`, NOT `O(N^2)` linear suffix probing).
+    let repeated_hint_rep = check_scaling(
+        "mu_group_repeated_hint_print_128_to_1024",
+        128,
+        5,
+        |m| {
+            let mut interner = Interner::new();
+            let mut arena = TypeArena::new();
+            let sym_a = interner.intern("A");
+            let nil_ty = arena.atom(interner.intern("nil"));
+            let mut defs = Vec::with_capacity(m);
+            for i in 0..m {
+                let tag = interner.intern(&format!("t{i}"));
+                let next_var = arena.mu_var(((i + 1) % m) as u32);
+                let step = arena.atom_payload(tag, next_var);
+                let body = if i == 0 {
+                    arena.union([nil_ty, step])
+                } else {
+                    step
+                };
+                defs.push((Some(sym_a), body));
+            }
+            let out = arena.mu_group(&defs).unwrap();
+            (interner, arena, out[0])
+        },
+        |(interner, arena, root)| {
+            let formatted = format_type(arena, interner, *root);
+            assert!(formatted.starts_with("mu A. "));
+            black_box(formatted)
+        },
+    )
+    .unwrap();
+    assert_linear_scaling(&repeated_hint_rep, 4.0);
+
     // 7. Explicit quadratic negative control proving `zed-benchkit` catches superlinear blowup.
     let neg_res = check_scaling(
         "mu_negative_control_quadratic",

@@ -21,9 +21,9 @@ use zed_benchkit::{
     WorkExpectation, black_box, check_scaling, check_scaling_fresh, check_scaling_with_threads,
 };
 use zed_rt::{
-    CellOutcome, DpDep2D, HeartbeatConfig, HeartbeatScheduler, RtHeap, StencilDep1D, StencilRing1D,
-    Word, par_seq_update, plan_wavefront_skew_2d, tile_middle_unswitch_boundaries,
-    validate_stencil_deps_1d, wavefront_grid_step,
+    CellOutcome, DpDep2D, HeartbeatConfig, HeartbeatScheduler, RtHeap, SkewSchedule2D,
+    StencilDep1D, StencilRing1D, Word, par_seq_update, plan_wavefront_skew_2d,
+    tile_middle_unswitch_boundaries, validate_stencil_deps_1d, wavefront_grid_step,
 };
 
 #[global_allocator]
@@ -263,6 +263,47 @@ fn wavefront_hardware_pmu_scaling_suite() -> TestResult {
     )?;
     assert_linear(
         &r_thin,
+        BytesExpectation::MustAllocate,
+        PREFERRED_RATIO,
+        PREFERRED_RATIO,
+    )?;
+
+    // 4c. Large coprime weights `(a = 1_000_003, b = 1_000_507)` on `64x64 -> 128x256` (`8x` cells):
+    //     Euclidean `O(log min(a, b))` `next_occupied_wave` keeps work strictly `<= 9.0x` (NOT `~16x`)!
+    let coprime_sched = SkewSchedule2D {
+        a: 1_000_003,
+        b: 1_000_507,
+        min_wave_step: 1,
+        tile_rows: 1,
+        tile_cols: 1,
+    };
+    let r_coprime = check_scaling_fresh(
+        "wavefront_2d_coprime_weights_64x64_to_128x256",
+        64,
+        3,
+        |n| {
+            // `n = 64` -> `64 x 64 = 4_096` cells; `n = 512` (`8x`) -> `128 x 256 = 32_768` cells (`8x`)!
+            let (rows, cols) = if n == 64 {
+                (64usize, 64usize)
+            } else {
+                (128usize, 256usize)
+            };
+            (rows, cols, vec![0i64; rows * cols])
+        },
+        |(rows, cols, mut grid)| {
+            wavefront_grid_step(None, rows, cols, coprime_sched, &mut grid, &|r, c, g| {
+                let up = if r > 0 { g[(r - 1) * cols + c] } else { 0 };
+                let left = if c > 0 { g[r * cols + (c - 1)] } else { 0 };
+                CellOutcome::Ok(up.wrapping_add(left).wrapping_add(1))
+            })
+            .unwrap();
+            let corner = grid[(rows - 1) * cols + (cols - 1)];
+            assert_ne!(corner, 0);
+            black_box((corner, grid))
+        },
+    )?;
+    assert_linear(
+        &r_coprime,
         BytesExpectation::MustAllocate,
         PREFERRED_RATIO,
         PREFERRED_RATIO,

@@ -327,7 +327,18 @@ pub(crate) fn run_task(root: &Path, task: Task) -> Result<()> {
     run_task_with(root, task, &SystemExecutor, &mut run_cov)
 }
 
+pub(crate) fn run_cli(root: &Path, cli: Cli) -> Result<()> {
+    run_task(root, cli.command)
+}
+
+#[cfg(not(test))]
 fn main() -> Result<()> {
-    let cli = Cli::parse();
-    run_task(&workspace_root(), cli.command)
+    run_cli(&workspace_root(), Cli::parse())
+}
+
+#[cfg(test)]
+#[test]
+fn run_cli_dispatches_parsed_subcommand() {
+    let parsed = Cli::try_parse_from(["xtask", "check-dag"]).unwrap();
+    assert!(run_cli(&workspace_root(), parsed).is_ok());
 }

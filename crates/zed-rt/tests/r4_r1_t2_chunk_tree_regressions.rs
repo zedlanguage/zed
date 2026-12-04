@@ -30,13 +30,8 @@ impl HeapUpdateFn for FlexUpdater {
     }
 }
 
+#[derive(Clone, Copy)]
 struct DefaultRejectEmitter<'a>(&'a RefCell<RtHeap>);
-impl Copy for DefaultRejectEmitter<'_> {}
-impl Clone for DefaultRejectEmitter<'_> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
 impl HeapUpdateFn for DefaultRejectEmitter<'_> {
     fn apply_heap_update(
         &self,
@@ -145,7 +140,10 @@ fn chunk_tree_rotations_bulk_inserts_and_default_trait_paths() -> TestResult {
         }],
         atoms,
     );
-    assert!(matches!(rej, Err(PatchError::Rt(RtError::RefCount { .. }))));
+    let (err, rejected) = rej.unwrap_err().into_foreign_output()?;
+    assert!(matches!(err, RtError::RefCount { .. }));
+    foreign_cell.borrow_mut().release(rejected)?;
+    assert_eq!(foreign_cell.borrow().live_objects(), 0);
     // Also exercise closure `impl<F> HeapUpdateFn for F`!
     let add5 = |_h: &mut RtHeap, cur: &OwnedWord| Ok(OwnedWord::int(cur.as_int().unwrap_or(0) + 5));
     let map2 = patch_pmap_owned(
