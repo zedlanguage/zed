@@ -3,10 +3,13 @@
 
 use std::collections::BTreeMap;
 
+pub use crate::port_mock::replay_v3::StoreReplayResult;
 use crate::ports::{ClockReading, PortCaps, PortError, RtPortHost, normalize_port_path};
 pub use crate::replay_codec::{
-    PORT_ERR_BUDGET_EXCEEDED, PORT_ERR_INVALID_PATH, PORT_ERR_IO, PORT_ERR_NOT_FOUND,
-    PORT_ERR_PERMISSION_DENIED, PORT_ERR_REPLAY_MISMATCH, ReplayEvent, ReplayLog,
+    FsDirEvent, LogEvent, NetEvent, PORT_ERR_BUDGET_EXCEEDED, PORT_ERR_INVALID_PATH, PORT_ERR_IO,
+    PORT_ERR_NOT_FOUND, PORT_ERR_PERMISSION_DENIED, PORT_ERR_REPLAY_MISMATCH, PolicyEvent,
+    ProcEvent, RandomEvent, ReplayEvent, ReplayFormatVersion, ReplayFsDirOp, ReplayLog,
+    ReplayNetOp, ReplayPolicyKind, ReplayPolicyOutcome, ReplayStoreOp, ReplayWaveStamp, StoreEvent,
 };
 use crate::replay_err::{decode_port_error_event, static_capability};
 pub use crate::replay_record::RecordingHost;
@@ -19,6 +22,7 @@ pub struct ReplayHost {
     log: ReplayLog,
     cursor: usize,
     diverged: Option<usize>,
+    current_wave: Option<ReplayWaveStamp>,
     last_monotonic_ns: u64,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
@@ -48,6 +52,7 @@ impl ReplayHost {
             log,
             cursor: 0,
             diverged: None,
+            current_wave: None,
             last_monotonic_ns: initial_monotonic_ns,
             stdout: Vec::new(),
             stderr: Vec::new(),
@@ -59,6 +64,39 @@ impl ReplayHost {
     #[must_use]
     pub const fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// Number of unconsumed recorded events remaining in the log.
+    #[must_use]
+    pub fn remaining_events(&self) -> usize {
+        self.log.events.len().saturating_sub(self.cursor)
+    }
+
+    /// Returns `true` iff replay has permanently latched a divergence error.
+    #[must_use]
+    pub const fn is_diverged(&self) -> bool {
+        self.diverged.is_some()
+    }
+
+    /// Returns the first event index where divergence was latched, if any.
+    #[must_use]
+    pub const fn diverged_at(&self) -> Option<usize> {
+        self.diverged
+    }
+
+    /// Returns the most recently verified wave-boundary stamp, if any.
+    #[must_use]
+    pub const fn current_wave(&self) -> Option<ReplayWaveStamp> {
+        self.current_wave
+    }
+
+    /// Peeks at the next event's wave stamp if the cursor sits directly on a `WaveBoundary`.
+    #[must_use]
+    pub fn next_wave_boundary(&self) -> Option<ReplayWaveStamp> {
+        match self.log.events.get(self.cursor) {
+            Some(ReplayEvent::WaveBoundary { stamp, .. }) => Some(*stamp),
+            _ => None,
+        }
     }
 
     /// Verified `stdout` bytes reproduced during replay.
@@ -102,12 +140,69 @@ impl ReplayHost {
         }
     }
 
-    fn latch_mismatch(&mut self, index: usize, detail: String) -> PortError {
+    /// Verifies that replay did not diverge and stopped at an explicit `Continue`
+    /// handoff boundary `expected_cursor`.
+    pub fn finish_at_boundary(&self, expected_cursor: usize) -> Result<(), PortError> {
+        if let Some(index) = self.diverged {
+            return Err(PortError::ReplayMismatch {
+                index,
+                detail: format!("replay diverged at event {index}"),
+            });
+        }
+        if self.cursor == expected_cursor {
+            Ok(())
+        } else {
+            Err(PortError::ReplayMismatch {
+                index: self.cursor,
+                detail: format!(
+                    "replay boundary mismatch: cursor at {}, expected {expected_cursor}",
+                    self.cursor
+                ),
+            })
+        }
+    }
+
+    pub(crate) const fn caps_ref(&self) -> &PortCaps {
+        &self.caps
+    }
+
+    pub(crate) const fn monotonic_ns_snapshot(&self) -> u64 {
+        self.last_monotonic_ns
+    }
+
+    pub(crate) const fn advance_monotonic_ns(&mut self, delta_ns: u64) {
+        self.last_monotonic_ns = self.last_monotonic_ns.saturating_add(delta_ns);
+    }
+
+    pub(crate) const fn sync_monotonic_ns(&mut self, clock_ns: u64) {
+        if clock_ns > self.last_monotonic_ns {
+            self.last_monotonic_ns = clock_ns;
+        }
+    }
+
+    pub(crate) const fn set_current_wave(&mut self, stamp: ReplayWaveStamp) {
+        self.current_wave = Some(stamp);
+    }
+
+    pub(crate) const fn advance_cursor(&mut self) {
+        self.cursor += 1;
+    }
+
+    pub(crate) fn latch_mismatch(&mut self, index: usize, detail: String) -> PortError {
         let _ = self.diverged.get_or_insert(index);
         PortError::ReplayMismatch { index, detail }
     }
 
-    fn peek_event(&mut self, expected: &'static str) -> Result<(usize, &ReplayEvent), PortError> {
+    pub(crate) fn peek_event(
+        &mut self,
+        expected: &'static str,
+    ) -> Result<(usize, &ReplayEvent), PortError> {
+        if let Some(first) = self.diverged {
+            return Err(PortError::ReplayMismatch {
+                index: first,
+                detail: format!("replay already diverged at event {first}; refusing {expected}"),
+            });
+        }
         let idx = self.cursor;
         if idx >= self.log.events.len() {
             return Err(

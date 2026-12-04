@@ -1,7 +1,11 @@
 //! Deterministic [`RecordingHost`] wrapper capturing granted port interactions into a [`ReplayLog`].
 
+use crate::port_policy::PolicyClock;
 use crate::ports::{ClockReading, PortCaps, PortError, RtPortHost};
-use crate::replay_codec::{ReplayEvent, ReplayLog};
+use crate::replay_codec::{
+    FsDirEvent, LogEvent, NetEvent, PolicyEvent, ProcEvent, RandomEvent, ReplayEvent, ReplayLog,
+    ReplayWaveStamp, StoreEvent,
+};
 use crate::replay_err::{encode_port_error_event, encode_write_error_event};
 
 /// Port host wrapper that forwards calls to `inner` while recording every granted
@@ -29,16 +33,74 @@ impl<H: RtPortHost> RecordingHost<H> {
         &self.inner
     }
 
+    /// Mutable reference to the inner host (e.g. for advancing virtual clocks or scripting faults).
+    pub fn inner_mut(&mut self) -> &mut H {
+        &mut self.inner
+    }
+
     /// Borrowed view of the accumulated replay log.
     #[must_use]
     pub const fn log(&self) -> &ReplayLog {
         &self.log
     }
 
+    /// Appends a wave-boundary marker `(stamp, input_digest)` into the `ZEDRLOG3` log.
+    pub fn begin_wave(&mut self, stamp: ReplayWaveStamp, input_digest: u64) {
+        self.log.push(ReplayEvent::WaveBoundary {
+            stamp,
+            input_digest,
+        });
+    }
+
+    /// Records a directory listing/edit or file-deletion event (`ZEDRLOG3`).
+    pub fn record_fs_dir(&mut self, ev: FsDirEvent) {
+        self.log.push(ReplayEvent::FsDir(ev));
+    }
+
+    /// Records a network connect/listen/send/recv event (`ZEDRLOG3`).
+    pub fn record_net(&mut self, ev: NetEvent) {
+        self.log.push(ReplayEvent::Net(ev));
+    }
+
+    /// Records a child process execution event (`ZEDRLOG3`).
+    pub fn record_proc(&mut self, ev: ProcEvent) {
+        self.log.push(ReplayEvent::Proc(ev));
+    }
+
+    /// Records a transactional store interaction (`ZEDRLOG3`).
+    pub fn record_store(&mut self, ev: StoreEvent) {
+        self.log.push(ReplayEvent::Store(ev));
+    }
+
+    /// Records a structured log emission or speculative discard line (`ZEDRLOG3`).
+    pub fn record_log(&mut self, ev: LogEvent) {
+        self.log.push(ReplayEvent::Log(ev));
+    }
+
+    /// Records a deterministic `seededRandom` Threefish-256 draw (`ZEDRLOG3`).
+    pub fn record_random(&mut self, ev: RandomEvent) {
+        self.log.push(ReplayEvent::Random(ev));
+    }
+
+    /// Records a resilience policy decision (`ZEDRLOG3`).
+    pub fn record_policy(&mut self, ev: PolicyEvent) {
+        self.log.push(ReplayEvent::Policy(ev));
+    }
+
     /// Consumes the wrapper and returns `(inner, log)`.
     #[must_use]
     pub fn into_parts(self) -> (H, ReplayLog) {
         (self.inner, self.log)
+    }
+}
+
+impl<H: RtPortHost + PolicyClock> PolicyClock for RecordingHost<H> {
+    fn now_monotonic_ns(&self) -> u64 {
+        self.inner.now_monotonic_ns()
+    }
+
+    fn advance_ns(&mut self, delta_ns: u64) {
+        self.inner.advance_ns(delta_ns);
     }
 }
 

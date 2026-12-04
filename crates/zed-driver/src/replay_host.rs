@@ -52,6 +52,13 @@ impl<H: RtPortHost> RtPortHost for DroppingRecorder<H> {
         self.inner.stdin_read_line()
     }
 
+    fn stdin_read_line_bounded(
+        &mut self,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<String>, PortError> {
+        self.inner.stdin_read_line_bounded(max_bytes)
+    }
+
     fn stdout_write(&mut self, bytes: &[u8]) -> Result<(), PortError> {
         self.inner.stdout_write(bytes)
     }
@@ -62,6 +69,14 @@ impl<H: RtPortHost> RtPortHost for DroppingRecorder<H> {
 
     fn file_read(&mut self, path: &str) -> Result<Vec<u8>, PortError> {
         self.inner.file_read(path)
+    }
+
+    fn file_read_bounded(
+        &mut self,
+        path: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>, PortError> {
+        self.inner.file_read_bounded(path, max_bytes)
     }
 
     fn file_write(&mut self, path: &str, bytes: &[u8]) -> Result<(), PortError> {
@@ -133,6 +148,14 @@ impl RtPortHost for DroppingReplayer {
         self.record_err(res)
     }
 
+    fn stdin_read_line_bounded(
+        &mut self,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<String>, PortError> {
+        let res = self.inner.stdin_read_line_bounded(max_bytes);
+        self.record_err(res)
+    }
+
     fn stdout_write(&mut self, bytes: &[u8]) -> Result<(), PortError> {
         let res = self.inner.stdout_write(bytes);
         self.record_err(res)
@@ -145,6 +168,15 @@ impl RtPortHost for DroppingReplayer {
 
     fn file_read(&mut self, path: &str) -> Result<Vec<u8>, PortError> {
         let res = self.inner.file_read(path);
+        self.record_err(res)
+    }
+
+    fn file_read_bounded(
+        &mut self,
+        path: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>, PortError> {
+        let res = self.inner.file_read_bounded(path, max_bytes);
         self.record_err(res)
     }
 
@@ -184,7 +216,7 @@ mod tests {
         .unwrap();
 
         let mem = MemoryPortHost::new(caps.clone())
-            .with_stdin(b"line1\n".to_vec())
+            .with_stdin(b"line1\nline2\n".to_vec())
             .with_file("a.txt", b"hello".to_vec())
             .unwrap()
             .with_clock(10, 20, 5);
@@ -192,24 +224,34 @@ mod tests {
         assert!(rec.caps().stdout);
         assert_eq!(rec.monotonic_ns_unchecked(), 20);
         assert_eq!(rec.stdin_read_line().unwrap(), Some("line1".to_owned()));
+        assert_eq!(
+            rec.stdin_read_line_bounded(Some(16)).unwrap(),
+            Some("line2".to_owned())
+        );
         rec.stdout_write(b"out").unwrap();
         rec.stderr_write(b"err").unwrap();
         assert_eq!(rec.file_read("a.txt").unwrap(), b"hello");
+        assert_eq!(rec.file_read_bounded("a.txt", Some(16)).unwrap(), b"hello");
         rec.file_write("b.txt", b"written").unwrap();
         let clk = rec.clock_now().unwrap();
         assert_eq!(clk.monotonic_ns, 20);
         drop(rec);
         let log = rx_log.recv().unwrap();
-        assert_eq!(log.len(), 6);
+        assert_eq!(log.len(), 8);
 
-        // Full matching replay across all 6 events.
+        // Full matching replay across all 8 events (including bounded reads).
         let (mut rep, rx_v) = DroppingReplayer::new(caps.clone(), log.clone());
         assert!(rep.caps().stdin);
         assert_eq!(rep.monotonic_ns_unchecked(), 20);
         assert_eq!(rep.stdin_read_line().unwrap(), Some("line1".to_owned()));
+        assert_eq!(
+            rep.stdin_read_line_bounded(Some(16)).unwrap(),
+            Some("line2".to_owned())
+        );
         rep.stdout_write(b"out").unwrap();
         rep.stderr_write(b"err").unwrap();
         assert_eq!(rep.file_read("a.txt").unwrap(), b"hello");
+        assert_eq!(rep.file_read_bounded("a.txt", Some(16)).unwrap(), b"hello");
         rep.file_write("b.txt", b"written").unwrap();
         assert_eq!(rep.clock_now().unwrap().wall_ns, 10);
         drop(rep);
@@ -217,7 +259,7 @@ mod tests {
         assert_eq!(verdict.error, None);
         assert_eq!(verdict.stdout, b"out");
         assert_eq!(verdict.stderr, b"err");
-        assert_eq!(verdict.events_consumed, 6);
+        assert_eq!(verdict.events_consumed, 8);
 
         // Mid-run mismatch is captured as `first_error`, and early stop triggers `finish()`.
         let (mut bad_rep, rx_bad) = DroppingReplayer::new(caps.clone(), log.clone());

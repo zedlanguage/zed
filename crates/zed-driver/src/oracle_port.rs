@@ -1,12 +1,12 @@
 //! Port-replay differential parity verification (`JIT + RecordingHost ->
-//! ZEDRLOG2 -> JIT + ReplayHost == standalone AOT ELF`, verifying both exact
-//! port `stdout`/`stderr` and exact AOT canonical return value).
+//! ZEDRLOG2/ZEDRLOG3 -> JIT + ReplayHost == standalone AOT ELF`, verifying both
+//! exact port `stdout`/`stderr` and exact AOT canonical return value).
 
 use zed_codegen::{
     AotConfig, AotOutputMode, AtomTable, LinkConfig, OptLevel, emit_module_object, link_executable,
 };
 use zed_intern::Interner;
-use zed_rt::{MemoryPortHost, PortCaps, ReplayLog};
+use zed_rt::{MemoryPortHost, PortCaps, ReplayLog, RtPortHost};
 use zed_zir::{ModuleRcPlan, ZirModule};
 
 use crate::DriverError;
@@ -14,11 +14,11 @@ use crate::agent_elf::verify_standalone_aot_hygiene;
 use crate::oracle::{TempDirGuard, assert_parity, decode_utf8_trimmed, exec_aot_raw};
 use crate::pipeline::{RunConfig, replay_zir, run_zir_recorded};
 
-/// Verified parity report for port execution, `ZEDRLOG2` replay (decodes legacy
-/// `ZEDRLOG1`), and AOT output.
+/// Verified parity report for port execution, `ZEDRLOG2`/`ZEDRLOG3` replay
+/// (decoding legacy `ZEDRLOG1` as well), and AOT output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PortReplayReport {
-    /// Recorded `ZEDRLOG2` binary byte length (decodes legacy `ZEDRLOG1`).
+    /// Recorded binary replay log byte length.
     pub encoded_log_bytes: usize,
     /// Number of recorded and verified port events.
     pub events_verified: usize,
@@ -30,9 +30,8 @@ pub struct PortReplayReport {
     pub aot_size_bytes: u64,
 }
 
-/// Proves port-execution parity across `JIT + RecordingHost -> ZEDRLOG2 ->
-/// JIT + ReplayHost == standalone AOT ELF` on a verified [`ZirModule`],
-/// checking both exact port streams and exact AOT canonical return value.
+/// Proves port-execution parity across `JIT + RecordingHost -> ZEDRLOG2/ZEDRLOG3 ->
+/// JIT + ReplayHost == standalone AOT ELF` on a verified [`ZirModule`].
 pub fn verify_port_replay_parity(
     tag: &str,
     module: &ZirModule,
@@ -41,12 +40,27 @@ pub fn verify_port_replay_parity(
     interner: &Interner,
     caps: PortCaps,
 ) -> Result<PortReplayReport, DriverError> {
+    let host = MemoryPortHost::new(caps.clone()).with_clock(1_000, 42_000, 500);
+    verify_port_replay_with_host(tag, module, rc_plan, atoms, interner, caps, host)
+}
+
+/// Proves port-execution parity using a caller-supplied [`RtPortHost`] (such as
+/// [`zed_rt::MockPortHost`]) recorded into `ZEDRLOG2`/`ZEDRLOG3` and verified
+/// against both offline `ReplayHost` and a standalone AOT ELF executable.
+pub fn verify_port_replay_with_host<H: RtPortHost + 'static>(
+    tag: &str,
+    module: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    atoms: AtomTable,
+    interner: &Interner,
+    caps: PortCaps,
+    host: H,
+) -> Result<PortReplayReport, DriverError> {
     let run_cfg = RunConfig {
         port_caps: caps.clone(),
         opt_level: OptLevel::Speed,
         ..RunConfig::default()
     };
-    let host = MemoryPortHost::new(caps.clone()).with_clock(1_000, 42_000, 500);
     let (rec_out, log) = run_zir_recorded(module, rc_plan, atoms, interner, &run_cfg, host)?;
 
     let encoded = log.encode();

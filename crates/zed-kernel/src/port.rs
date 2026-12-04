@@ -1,7 +1,6 @@
-//! Port boundary trait, commutation enforcement, and deterministic in-memory
-//! test double ([`MemoryPorts`]) with transactional rollback for `fix`.
+//! Port boundary trait, commutation rules, and deterministic [`MemoryPorts`] test double.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use zed_intern::{Interner, SymId};
 
@@ -114,8 +113,7 @@ pub trait PortHost {
     /// Discards every push recorded since `mark` (invoked on `Stop::Undefined`).
     fn rollback_tx(&mut self, mark: PortTxMark);
 
-    /// Pops and returns all pushes recorded since `mark` so `fix` can commit
-    /// them in canonical key order once the entry is defined.
+    /// Pops buffered pushes since `mark` so `fix` can commit them in canonical key order.
     fn take_tx(&mut self, mark: PortTxMark) -> Vec<BufferedPush>;
 
     /// Replays a list of committed pushes into the active transaction or live log.
@@ -130,8 +128,7 @@ pub trait PortHost {
         None
     }
 
-    /// Reads an input port with optional interner for interner-independent
-    /// `#interchangeable` keypath hashing.
+    /// Reads an input port with optional interner for `#interchangeable` keypath hashing.
     fn read_with_interner(
         &mut self,
         port: SymId,
@@ -141,8 +138,7 @@ pub trait PortHost {
         self.read(port, keypath)
     }
 
-    /// Looks up `key` in a lookup port with optional interner for
-    /// interner-independent `#interchangeable` keypath hashing.
+    /// Looks up `key` with optional interner for `#interchangeable` keypath hashing.
     fn lookup_with_interner(
         &mut self,
         port: SymId,
@@ -164,18 +160,16 @@ struct OutputPortState {
     written_keys: BTreeSet<Value>,
 }
 
-/// Deterministic in-memory port host for reference evaluation and tests.
-///
-/// Supports input ports, lookup ports, `#interchangeable` keypath-derived
-/// sources, `#all`/`#keypath`/`#distinctKeys`/`#none` output ports, the `log`
-/// port, capacity bounds (`#full`), and nested rollback transactions for `fix`.
+/// Deterministic in-memory port host for reference evaluation, scripting, and `fix` rollback.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryPorts {
     commutes_map: BTreeMap<SymId, Commutes>,
     inputs: BTreeMap<SymId, Value>,
+    scripted_reads: BTreeMap<SymId, VecDeque<Value>>,
     lookups: BTreeMap<SymId, BTreeMap<Value, Value>>,
     interchangeable_seeds: BTreeMap<SymId, u64>,
     outputs: BTreeMap<SymId, OutputPortState>,
+    scripted_acks: BTreeMap<SymId, VecDeque<Value>>,
     tx_stack: Vec<Vec<BufferedPush>>,
     pending_counts: BTreeMap<SymId, usize>,
 }
@@ -187,9 +181,11 @@ impl MemoryPorts {
         Self {
             commutes_map: BTreeMap::new(),
             inputs: BTreeMap::new(),
+            scripted_reads: BTreeMap::new(),
             lookups: BTreeMap::new(),
             interchangeable_seeds: BTreeMap::new(),
             outputs: BTreeMap::new(),
+            scripted_acks: BTreeMap::new(),
             tx_stack: Vec::new(),
             pending_counts: BTreeMap::new(),
         }
@@ -199,6 +195,17 @@ impl MemoryPorts {
     pub fn add_input(&mut self, port: SymId, value: Value, commutes: Commutes) {
         self.commutes_map.insert(port, commutes);
         self.inputs.insert(port, value);
+    }
+
+    /// Enqueues a scripted FIFO read value for `port` (consumed ahead of static `inputs`).
+    pub fn enqueue_read(&mut self, port: SymId, value: Value) {
+        let queue = self.scripted_reads.entry(port).or_default();
+        queue.push_back(value);
+    }
+
+    /// Enqueues a scripted FIFO ack value (e.g. `#timeout`/`#ioError`) for `port` pushes.
+    pub fn enqueue_ack(&mut self, port: SymId, ack: Value) {
+        self.scripted_acks.entry(port).or_default().push_back(ack);
     }
 
     /// Registers a keyed lookup port (`#distinctKeys` by default).
@@ -215,32 +222,30 @@ impl MemoryPorts {
 
     /// Registers an output port with `commutes` and optional `capacity`.
     pub fn add_output(&mut self, port: SymId, commutes: Commutes, capacity: Option<usize>) {
-        self.commutes_map.insert(port, commutes);
-        self.outputs.insert(
-            port,
-            OutputPortState {
-                commutes,
-                is_log: false,
-                capacity,
-                entries: Vec::new(),
-                written_keys: BTreeSet::new(),
-            },
-        );
+        self.insert_output(port, commutes, false, capacity);
     }
 
     /// Registers the diagnostic `log` output port (allowed in `fold` and `fix`).
     pub fn add_log(&mut self, log_sym: SymId) {
-        self.commutes_map.insert(log_sym, Commutes::Keypath);
-        self.outputs.insert(
-            log_sym,
-            OutputPortState {
-                commutes: Commutes::Keypath,
-                is_log: true,
-                capacity: None,
-                entries: Vec::new(),
-                written_keys: BTreeSet::new(),
-            },
-        );
+        self.insert_output(log_sym, Commutes::Keypath, true, None);
+    }
+
+    fn insert_output(
+        &mut self,
+        port: SymId,
+        commutes: Commutes,
+        is_log: bool,
+        capacity: Option<usize>,
+    ) {
+        self.commutes_map.insert(port, commutes);
+        let state = OutputPortState {
+            commutes,
+            is_log,
+            capacity,
+            entries: Vec::new(),
+            written_keys: BTreeSet::new(),
+        };
+        self.outputs.insert(port, state);
     }
 
     /// Returns the committed entries written to `port` in recording order.
@@ -248,11 +253,10 @@ impl MemoryPorts {
     pub fn output_entries(&self, port: SymId) -> &[PortEntry] {
         self.outputs
             .get(&port)
-            .map_or(&[], |state| state.entries.as_slice())
+            .map_or(&[], |s| s.entries.as_slice())
     }
 
-    /// Returns committed values written to `port` ordered canonically by
-    /// `(keypath, key, value)` for `#keypath` / `#all` trace comparison.
+    /// Returns committed values written to `port` in canonical `(keypath, key, value)` order.
     #[must_use]
     pub fn canonical_values(&self, port: SymId) -> Vec<Value> {
         let Some(state) = self.outputs.get(&port) else {
@@ -265,9 +269,7 @@ impl MemoryPorts {
         sorted.into_iter().map(|entry| entry.value).collect()
     }
 
-    /// Returns committed values written to `port` ordered canonically by
-    /// `(keypath, key, value)` using `interner` for interning-order-independent
-    /// symbol comparison.
+    /// Returns committed values for `port` canonically ordered via `interner`.
     #[must_use]
     pub fn canonical_values_with_interner(&self, port: SymId, interner: &Interner) -> Vec<Value> {
         let Some(state) = self.outputs.get(&port) else {
@@ -306,12 +308,25 @@ impl MemoryPorts {
         }
         if state.commutes == Commutes::DistinctKeys
             && let Some(ref key) = push.key
-            && !state.written_keys.insert(key.clone())
+            && state.written_keys.contains(key)
         {
             return Err(KernelError::DistinctKeysCollision {
                 port: push.port,
                 key: key.clone(),
             });
+        }
+        if let Some(ack) = self
+            .scripted_acks
+            .get_mut(&push.port)
+            .and_then(VecDeque::pop_front)
+            && ack != Value::atom(atoms.ok)
+        {
+            return Ok(ack);
+        }
+        if state.commutes == Commutes::DistinctKeys
+            && let Some(ref key) = push.key
+        {
+            state.written_keys.insert(key.clone());
         }
         state.entries.push(PortEntry {
             keypath: push.keypath,
@@ -342,9 +357,15 @@ impl PortHost for MemoryPorts {
         interner: Option<&Interner>,
     ) -> Result<Value, KernelError> {
         if let Some(&seed) = self.interchangeable_seeds.get(&port) {
-            return Ok(Value::Int(derive_interchangeable_int(
-                seed, keypath, interner,
-            )));
+            let val = derive_interchangeable_int(seed, keypath, interner);
+            return Ok(Value::Int(val));
+        }
+        let scripted = self
+            .scripted_reads
+            .get_mut(&port)
+            .and_then(VecDeque::pop_front);
+        if let Some(val) = scripted {
+            return Ok(val);
         }
         self.inputs
             .get(&port)

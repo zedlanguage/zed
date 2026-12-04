@@ -1,9 +1,19 @@
 //! Lossless versioned binary encoding and bounds-checked decoding for [`ReplayLog`].
 
 use crate::port_cap::{ClockReading, PortError};
+use crate::port_mock::codec_v3::{
+    decode_v3_event, encode_v3_event, is_v3_event, is_v3_tag, zedrlog3_checksum,
+};
+use crate::port_mock::wire::{Decoder, push_bytes, push_opt_bytes, push_tag_pair};
+pub use crate::port_mock::wire::{
+    FsDirEvent, LogEvent, NetEvent, PolicyEvent, ProcEvent, RandomEvent, ReplayFormatVersion,
+    ReplayFsDirOp, ReplayNetOp, ReplayPolicyKind, ReplayPolicyOutcome, ReplayStoreOp,
+    ReplayWaveStamp, StoreEvent,
+};
 
 const REPLAY_MAGIC_V1: [u8; 8] = *b"ZEDRLOG1";
 const REPLAY_MAGIC_V2: [u8; 8] = *b"ZEDRLOG2";
+const REPLAY_HEADER_V3: [u8; 8] = *b"ZEDRLOG3";
 
 const TAG_STDIN_READ: u8 = 1;
 const TAG_FILE_READ: u8 = 2;
@@ -109,6 +119,27 @@ pub enum ReplayEvent {
         /// Denied target path or port name.
         target: String,
     },
+    /// Wave-boundary marker `(wave_epoch, arrival_seq)` plus input batch digest (`ZEDRLOG3`).
+    WaveBoundary {
+        /// Deterministic wave boundary stamp.
+        stamp: ReplayWaveStamp,
+        /// Digest of wave inputs observed at the boundary.
+        input_digest: u64,
+    },
+    /// Recorded R5 directory listing/edit or file deletion event (`ZEDRLOG3`).
+    FsDir(FsDirEvent),
+    /// Recorded R5 network connect/listen/send/recv interaction (`ZEDRLOG3`).
+    Net(NetEvent),
+    /// Recorded R5 child process execution record (`ZEDRLOG3`).
+    Proc(ProcEvent),
+    /// Recorded R5 transactional store operation (`ZEDRLOG3`).
+    Store(StoreEvent),
+    /// Recorded R5 structured log emission or speculative discard marker (`ZEDRLOG3`).
+    Log(LogEvent),
+    /// Recorded deterministic `seededRandom` Threefish-256 draw (`ZEDRLOG3`).
+    Random(RandomEvent),
+    /// Recorded R5 port resilience policy decision (`ZEDRLOG3`).
+    Policy(PolicyEvent),
 }
 
 /// Ordered sequence of [`ReplayEvent`]s with lossless versioned binary encoding.
@@ -173,11 +204,35 @@ impl ReplayLog {
         self.events.is_empty()
     }
 
-    /// Serializes the replay log into a self-describing lossless `ZEDRLOG2` binary frame.
+    /// Returns `true` iff this log contains wave-boundary or R5 events requiring `ZEDRLOG3`.
+    #[must_use]
+    pub fn requires_v3(&self) -> bool {
+        self.events.iter().any(is_v3_event)
+    }
+
+    /// Serializes the replay log into a self-describing lossless binary frame.
+    ///
+    /// Uses `ZEDRLOG3` automatically whenever wave-boundary or R5 events are present,
+    /// and preserves `ZEDRLOG2` framing for pure R1 logs.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(25 + self.events.len().saturating_mul(20));
-        out.extend_from_slice(&REPLAY_MAGIC_V2);
+        if self.requires_v3() {
+            self.encode_v3()
+        } else {
+            self.encode_with_header(&REPLAY_MAGIC_V2)
+        }
+    }
+
+    /// Serializes the replay log unconditionally using `ZEDRLOG3` framing.
+    #[must_use]
+    pub fn encode_v3(&self) -> Vec<u8> {
+        self.encode_with_header(&REPLAY_HEADER_V3)
+    }
+
+    fn encode_with_header(&self, header: &[u8; 8]) -> Vec<u8> {
+        let est_per_event = if header == &REPLAY_HEADER_V3 { 96 } else { 24 };
+        let mut out = Vec::with_capacity(33 + self.events.len().saturating_mul(est_per_event));
+        out.extend_from_slice(header);
         match self.initial_monotonic_ns {
             Some(ns) => {
                 out.push(1);
@@ -189,22 +244,38 @@ impl ReplayLog {
         for ev in &self.events {
             encode_event(&mut out, ev);
         }
+        if header == &REPLAY_HEADER_V3 {
+            out.extend_from_slice(&zedrlog3_checksum(&out).to_le_bytes());
+        }
         out
     }
 
-    /// Deserializes a `ZEDRLOG1` or `ZEDRLOG2` binary replay log with full bounds,
-    /// discriminant, and UTF-8 validation.
+    /// Deserializes a `ZEDRLOG1`, `ZEDRLOG2`, or `ZEDRLOG3` binary replay log with full
+    /// bounds, discriminant, anti-OOM, and UTF-8 validation.
     pub fn decode(bytes: &[u8]) -> Result<Self, PortError> {
+        Self::decode_with_version(bytes).map(|(log, _)| log)
+    }
+
+    /// Deserializes a replay log and reports its detected [`ReplayFormatVersion`].
+    pub fn decode_with_version(bytes: &[u8]) -> Result<(Self, ReplayFormatVersion), PortError> {
         let mut dec = Decoder::new(bytes);
-        let magic = dec.read_fixed::<8>("missing replay magic header")?;
-        let initial_monotonic_ns = if magic == REPLAY_MAGIC_V2 {
-            if dec.read_flag("missing initial_monotonic_ns presence flag")? {
+        let header = dec.read_fixed::<8>("missing replay magic header")?;
+        let (version, initial_monotonic_ns) = if header == REPLAY_HEADER_V3 {
+            let init = if dec.read_flag("missing initial_monotonic_ns presence flag")? {
                 Some(dec.read_u64("truncated initial_monotonic_ns")?)
             } else {
                 None
-            }
-        } else if magic == REPLAY_MAGIC_V1 {
-            None
+            };
+            (ReplayFormatVersion::V3, init)
+        } else if header == REPLAY_MAGIC_V2 {
+            let init = if dec.read_flag("missing initial_monotonic_ns presence flag")? {
+                Some(dec.read_u64("truncated initial_monotonic_ns")?)
+            } else {
+                None
+            };
+            (ReplayFormatVersion::V2, init)
+        } else if header == REPLAY_MAGIC_V1 {
+            (ReplayFormatVersion::V1, None)
         } else {
             return Err(PortError::CorruptReplayLog {
                 offset: 0,
@@ -219,9 +290,20 @@ impl ReplayLog {
                 offset: dec.pos,
                 detail: "declared event count exceeds remaining input",
             })?;
-        let mut events = Vec::with_capacity(count.min(4096));
+        let allow_v3 = version == ReplayFormatVersion::V3;
+        let mut events = Vec::with_capacity(count.min(dec.remaining() / 2));
         for _ in 0..count {
-            events.push(decode_event(&mut dec)?);
+            events.push(decode_event(&mut dec, allow_v3)?);
+        }
+        if allow_v3 {
+            let digest_pos = dec.pos;
+            let stored = dec.read_u64("truncated ZEDRLOG3 integrity checksum")?;
+            if stored != zedrlog3_checksum(&bytes[..digest_pos]) {
+                return Err(PortError::CorruptReplayLog {
+                    offset: digest_pos,
+                    detail: "ZEDRLOG3 integrity checksum mismatch",
+                });
+            }
         }
         if dec.remaining() != 0 {
             return Err(PortError::CorruptReplayLog {
@@ -229,32 +311,14 @@ impl ReplayLog {
                 detail: "unexpected trailing bytes in replay log",
             });
         }
-        Ok(Self {
-            initial_monotonic_ns,
-            events,
-        })
+        Ok((
+            Self {
+                initial_monotonic_ns,
+                events,
+            },
+            version,
+        ))
     }
-}
-
-fn push_bytes(out: &mut Vec<u8>, data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-    out.extend_from_slice(data);
-}
-
-fn push_opt_bytes(out: &mut Vec<u8>, opt: Option<&[u8]>) {
-    match opt {
-        Some(data) => {
-            out.push(1);
-            push_bytes(out, data);
-        }
-        None => out.push(0),
-    }
-}
-
-fn push_tag_pair(out: &mut Vec<u8>, tag: u8, a: &[u8], b: &[u8]) {
-    out.push(tag);
-    push_bytes(out, a);
-    push_bytes(out, b);
 }
 
 fn encode_event(out: &mut Vec<u8>, ev: &ReplayEvent) {
@@ -331,96 +395,14 @@ fn encode_event(out: &mut Vec<u8>, ev: &ReplayEvent) {
             );
             push_bytes(out, target.as_bytes());
         }
+        other => encode_v3_event(out, other),
     }
 }
 
-struct Decoder<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Decoder<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    const fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.pos)
-    }
-
-    fn read_slice(&mut self, len: usize, detail: &'static str) -> Result<&'a [u8], PortError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .filter(|&e| e <= self.bytes.len())
-            .ok_or(PortError::CorruptReplayLog {
-                offset: self.pos,
-                detail,
-            })?;
-        let slice = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn read_fixed<const N: usize>(&mut self, detail: &'static str) -> Result<[u8; N], PortError> {
-        let slice = self.read_slice(N, detail)?;
-        let mut buf = [0u8; N];
-        buf.copy_from_slice(slice);
-        Ok(buf)
-    }
-
-    fn read_u8(&mut self, detail: &'static str) -> Result<u8, PortError> {
-        Ok(self.read_fixed::<1>(detail)?[0])
-    }
-
-    fn read_u64(&mut self, detail: &'static str) -> Result<u64, PortError> {
-        Ok(u64::from_le_bytes(self.read_fixed::<8>(detail)?))
-    }
-
-    fn read_vec(&mut self, detail: &'static str) -> Result<Vec<u8>, PortError> {
-        let len_u64 = self.read_u64(detail)?;
-        let len = usize::try_from(len_u64).unwrap_or(usize::MAX);
-        Ok(self.read_slice(len, detail)?.to_vec())
-    }
-
-    fn read_string(&mut self, detail: &'static str) -> Result<String, PortError> {
-        let start = self.pos;
-        let raw = self.read_vec(detail)?;
-        String::from_utf8(raw).map_err(|_| PortError::CorruptReplayLog {
-            offset: start,
-            detail: "invalid UTF-8 string in replay log",
-        })
-    }
-
-    fn read_flag(&mut self, detail: &'static str) -> Result<bool, PortError> {
-        let start = self.pos;
-        match self.read_u8(detail)? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(PortError::CorruptReplayLog {
-                offset: start,
-                detail: "invalid boolean flag in replay log",
-            }),
-        }
-    }
-
-    fn read_err_kind(&mut self) -> Result<u8, PortError> {
-        let start = self.pos;
-        let kind = self.read_u8("missing port_error kind")?;
-        if (PORT_ERR_IO..=PORT_ERR_REPLAY_MISMATCH).contains(&kind) {
-            Ok(kind)
-        } else {
-            Err(PortError::CorruptReplayLog {
-                offset: start,
-                detail: "unknown port_error kind",
-            })
-        }
-    }
-}
-
-fn decode_event(dec: &mut Decoder<'_>) -> Result<ReplayEvent, PortError> {
+fn decode_event(dec: &mut Decoder<'_>, allow_v3: bool) -> Result<ReplayEvent, PortError> {
     let tag_pos = dec.pos;
-    match dec.read_u8("missing event tag")? {
+    let tag = dec.read_u8("missing event tag")?;
+    match tag {
         TAG_STDIN_READ => {
             let line = if dec.read_flag("missing stdin presence flag")? {
                 Some(dec.read_string("truncated stdin line")?)
@@ -477,6 +459,15 @@ fn decode_event(dec: &mut Decoder<'_>) -> Result<ReplayEvent, PortError> {
             capability: dec.read_string("truncated permission_error capability")?,
             target: dec.read_string("truncated permission_error target")?,
         }),
+        other if is_v3_tag(other) => {
+            if !allow_v3 {
+                return Err(PortError::CorruptReplayLog {
+                    offset: tag_pos,
+                    detail: "v3 replay event tag requires ZEDRLOG3 header",
+                });
+            }
+            decode_v3_event(other, tag_pos, dec)
+        }
         _ => Err(PortError::CorruptReplayLog {
             offset: tag_pos,
             detail: "unknown replay event tag",

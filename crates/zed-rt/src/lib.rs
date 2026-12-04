@@ -95,6 +95,7 @@ mod port_cap;
 pub mod port_fs;
 mod port_io_reason;
 pub mod port_log;
+pub mod port_mock;
 pub mod port_net;
 pub mod port_policy;
 mod port_policy_retry;
@@ -201,6 +202,12 @@ pub use patch::{
     SplicePosSummary, SpliceShiftEntry, UpdateFn, compute_splice_shifts, fold_ranked_edits,
     patch_pam_tree, patch_pam_tree_budgeted, patch_pam_tree_by_budgeted, patch_pmap_owned,
     patch_pvec_owned, splice_pvec_owned,
+};
+pub use port_mock::{
+    FaultScript, FaultTarget, FsDirEvent, LogEvent, MockFault, MockFs, MockFsNode, MockNet,
+    MockPortHost, MockProc, MockStore, NetEvent, PolicyEvent, ProcEvent, RandomEvent,
+    ReplayFormatVersion, ReplayFsDirOp, ReplayNetOp, ReplayPolicyKind, ReplayPolicyOutcome,
+    ReplayStoreOp, ReplayWaveStamp, StoreEvent, StoreReplayResult,
 };
 pub use port_policy::{
     BackoffSchedule, BoundedPortQueue, BreakerState, CircuitBreaker, CoalesceJoin,

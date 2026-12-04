@@ -35,6 +35,7 @@ mod oracle_port;
 pub mod pin_ops;
 pub mod pin_workflow;
 pub mod pipeline;
+pub mod port_replay;
 pub mod prelude;
 mod prelude_scan;
 pub mod remarks;
@@ -108,6 +109,7 @@ pub use oracle::{
     R3OptOracleReport, inspect_compiled_function, run_r3_opt_differential_oracle,
     verify_differential, verify_native_parity, verify_port_replay_parity,
 };
+pub use oracle_port::verify_port_replay_with_host;
 pub use pin_ops::{
     PinReport, collect_package_byte_entries, compute_package_bytes_digest, splice_inline_hash_pins,
 };
@@ -116,6 +118,11 @@ pub use pipeline::{
     BuildConfig, BuildOutput, CompileConfig, CompiledUnit, FormatOutput, ReplayOutput, RunConfig,
     RunOutput, build_aot, compile_source, emit_aot_object, format_source, link_aot_object,
     replay_jit, replay_zir, run_jit, run_jit_recorded, run_zir_jit, run_zir_recorded,
+};
+pub use port_replay::{
+    ContinueTier, MockParityReport, ReplayBoundaryMode, WaveBatch, WaveOutcome, WaveReplayReport,
+    WaveScriptStep, classify_continue_tier, record_waves, replay_waves,
+    verify_mock_four_way_parity, verify_mock_port_zir_parity,
 };
 pub use prelude::{
     PRELUDE_MANGLE_PREFIX, PreparedPreludeSource, embedded_prelude_exports, embedded_prelude_hash,

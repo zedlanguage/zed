@@ -6,13 +6,21 @@ use crate::replay_codec::{
     PORT_ERR_PERMISSION_DENIED, PORT_ERR_REPLAY_MISMATCH, ReplayEvent,
 };
 
-const KNOWN_CAPABILITIES: [&str; 10] = [
+const KNOWN_CAPABILITIES: [&str; 18] = [
     "stdin",
     "stdout",
     "stderr",
     "clock",
     "fs.read",
     "fs.write",
+    "fs.dir",
+    "net.connect",
+    "net.listen",
+    "proc.spawn",
+    "proc.env",
+    "env",
+    "log",
+    "store",
     "stdin.read_line",
     "stdout.write",
     "stderr.write",
