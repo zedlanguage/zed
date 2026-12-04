@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use crate::iter_drop::{ResourceFinalizerRegistry, ResourceId};
 use crate::port_types::ResourceConsumeContract;
-use crate::store::Store;
+use crate::store::{SnapshotRoot, Store};
 use crate::store_schema::{StoreError, StoreRow};
 
 /// Lifecycle state of one transaction allocated by [`Store`].
@@ -57,6 +57,7 @@ pub enum TxnWrite {
 pub struct StoreTxn {
     txn_id: u64,
     base_gen: u64,
+    snapshot_root: SnapshotRoot,
     resource_id: ResourceId,
     writes: BTreeMap<String, TxnWrite>,
     consumed: bool,
@@ -94,7 +95,8 @@ impl StoreTxn {
         deps: &[ResourceId],
     ) -> Result<Self, StoreError> {
         let base_gen = store.generation();
-        let txn_id = store.alloc_txn_slot();
+        let snapshot_root = store.current_snapshot_root();
+        let txn_id = store.alloc_txn_slot(snapshot_root);
         let resource_id =
             match registry.register("StoreTxn::onAbort(rollback)", deps, move |s: &mut Store| {
                 s.on_abort_finalize(txn_id);
@@ -109,6 +111,7 @@ impl StoreTxn {
         Ok(Self {
             txn_id,
             base_gen,
+            snapshot_root,
             resource_id,
             writes: BTreeMap::new(),
             consumed: false,
@@ -149,8 +152,14 @@ impl StoreTxn {
         self.writes.insert(key.into(), TxnWrite::Delete);
     }
 
-    /// Reads `key` with read-your-own-writes isolation over `store`.
+    /// Reads `key` strictly from this transaction's staged writes overlaid on the
+    /// immutable persistent snapshot pinned at [`Self::base_gen`] (zero read-skew).
     pub fn get<'a>(&'a self, store: &'a Store, key: &str) -> Result<&'a StoreRow, StoreError> {
+        if !store.is_active_snapshot(self.txn_id, self.snapshot_root) {
+            return Err(StoreError::TxnAlreadyConsumed {
+                txn_id: self.txn_id,
+            });
+        }
         if let Some(op) = self.writes.get(key) {
             return match op {
                 TxnWrite::Put(row) => Ok(row),
@@ -159,7 +168,7 @@ impl StoreTxn {
                 }),
             };
         }
-        store.get(key)
+        store.get_in_snapshot(self.snapshot_root, key)
     }
 
     /// Explicitly consumes this transaction via `commit`, applying all staged

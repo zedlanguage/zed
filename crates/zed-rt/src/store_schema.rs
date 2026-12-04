@@ -303,6 +303,9 @@ pub enum StoreError {
         /// Consumed or aborted transaction identifier.
         txn_id: u64,
     },
+    /// Commit generation counter reached `u64::MAX` and cannot advance safely (`#intOverflow`).
+    #[error("store commit generation overflowed u64::MAX")]
+    GenerationOverflow,
     /// Underlying explicit-resource finalizer registry error.
     #[error("resource finalizer error: {0}")]
     ResourceRegistry(#[from] ResourceError),
@@ -320,6 +323,7 @@ impl StoreError {
             Self::Collision { .. } => Word::atom(builtin_atom::COLLISION),
             Self::NotFound { .. } => Word::atom(builtin_atom::NOT_FOUND),
             Self::InvalidRow { .. } => Word::atom(builtin_atom::TYPE_MISMATCH),
+            Self::GenerationOverflow => Word::atom(builtin_atom::INT_OVERFLOW),
         }
     }
 }
