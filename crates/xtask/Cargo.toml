@@ -16,6 +16,7 @@ anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
 toml.workspace = true
+unicode-ident = "1"
 
 [lints]
 workspace = true

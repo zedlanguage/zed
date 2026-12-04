@@ -36,11 +36,12 @@ recursive boundaries.
 
 ## 2. Well-Nested Acyclic DAG & Small Cohesive Units
 
-- **Strict 5-layer crate DAG:** Dependencies flow strictly downward from
-  Layer 4 -> Layer 3 -> Layer 2 -> Layer 1 -> Layer 0. `cargo run -p xtask -- check-dag`
-  enforces acyclicity, layer ordering, runtime isolation (`zed-rt` has zero
-  compiler dependencies), and verifier isolation (`zed-verify` never depends on
-  `zed-opt` or `zed-check`).
+- **Strict 6-layer crate DAG (Layers 0–5):** Dependencies flow strictly downward from
+  Layer 5 (workspace tooling: `zed-benchkit`, `xtask`) -> Layer 4 -> Layer 3 ->
+  Layer 2 -> Layer 1 -> Layer 0. `cargo run -p xtask -- check-dag` enforces
+  acyclicity, layer ordering, runtime isolation (`zed-rt` has zero compiler
+  dependencies), and verifier isolation (`zed-verify` never depends on `zed-opt`
+  or `zed-check`).
 - **Keep high-fan-in crates tiny:** Layer 0 crates (`zed-span`, `zed-intern`,
   `zed-hash`, `zed-num`, `zed-diag`) and `zed-kernel` hold only minimal stable
   data representations and core operations—never giant solvers or formatters.
@@ -219,14 +220,15 @@ cargo run -p xtask -- check
 which runs:
 1. `cargo run -p xtask -- check-dag` (crate DAG layers, acyclicity, lint hygiene, `docs/plan_dag.md` verification)
 2. `cargo fmt --all -- --check`
-3. `cargo clippy --workspace --all-targets -- -D warnings`
-4. `cargo test --workspace`
-5. `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+3. `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+4. `cargo test --workspace --all-targets --all-features -- --test-threads=1` and `cargo test --workspace --doc --all-features`
+5. `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`
 
 Performance-sensitive passes must additionally pass `zed-benchkit` `n` vs `8n`
 scaling checks (`< 10.5x` hard ceiling, `<= 9.0x` preferred, using
 `zed_benchkit::black_box`/`keep` barriers and optional `ThroughputReport`
-metadata) under `cargo run -p xtask -- bench`.
+metadata) under `cargo run -p xtask -- bench` (which runs
+`ZED_BENCH_REQUIRE_PMU=1 cargo test --workspace --all-features --profile bench-test -- --test-threads=1`).
 
 ### Mandatory Audit Regression Tests & Benchmarks
 

@@ -18,7 +18,9 @@ use crate::{
     verify_acyclic, workspace_root,
 };
 
-struct RecordingExec(RefCell<Vec<Vec<String>>>);
+type RecordedCall = (Vec<String>, Vec<(String, String)>);
+
+struct RecordingExec(RefCell<Vec<RecordedCall>>);
 
 impl CovExecutor for RecordingExec {
     fn run_output(
@@ -26,9 +28,13 @@ impl CovExecutor for RecordingExec {
         _root: &Path,
         _program: &Path,
         args: &[String],
-        _envs: &[(&str, &str)],
+        envs: &[(&str, &str)],
     ) -> Result<Vec<u8>> {
-        self.0.borrow_mut().push(args.to_vec());
+        let env_pairs = envs
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        self.0.borrow_mut().push((args.to_vec(), env_pairs));
         Ok(Vec::new())
     }
 
@@ -37,9 +43,13 @@ impl CovExecutor for RecordingExec {
         _root: &Path,
         _program: &Path,
         args: &[String],
-        _envs: &[(&str, &str)],
+        envs: &[(&str, &str)],
     ) -> Result<()> {
-        self.0.borrow_mut().push(args.to_vec());
+        let env_pairs = envs
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        self.0.borrow_mut().push((args.to_vec(), env_pairs));
         Ok(())
     }
 }
@@ -147,17 +157,64 @@ fn validates_workspace_plan_layers_and_tools() {
         .is_err()
     );
 
+    type ExpectedCmd = (
+        &'static [&'static str],
+        &'static [(&'static str, &'static str)],
+    );
     let recorded = rec.0.borrow();
-    assert!(
-        recorded
+    let expected_cmds: &[ExpectedCmd] = &[
+        (&["fmt", "--all", "--", "--check"], &[]),
+        (
+            &[
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--all-features",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            &[],
+        ),
+        (
+            &[
+                "test",
+                "--workspace",
+                "--all-targets",
+                "--all-features",
+                "--",
+                "--test-threads=1",
+            ],
+            &[],
+        ),
+        (&["test", "--workspace", "--doc", "--all-features"], &[]),
+        (
+            &["doc", "--workspace", "--no-deps", "--all-features"],
+            &[("RUSTDOCFLAGS", "-D warnings")],
+        ),
+        (
+            &[
+                "test",
+                "--workspace",
+                "--all-features",
+                "--profile",
+                "bench-test",
+                "--",
+                "--test-threads=1",
+            ],
+            &[("ZED_BENCH_REQUIRE_PMU", "1")],
+        ),
+    ];
+    assert_eq!(recorded.len(), expected_cmds.len());
+    for ((got_args, got_envs), &(exp_args, exp_envs)) in recorded.iter().zip(expected_cmds) {
+        let exp_a: Vec<String> = exp_args.iter().map(|s| (*s).to_owned()).collect();
+        let exp_e: Vec<(String, String)> = exp_envs
             .iter()
-            .any(|a| a.contains(&"--all-features".to_owned()))
-    );
-    assert!(
-        recorded
-            .iter()
-            .any(|a| a.contains(&"bench-test".to_owned()))
-    );
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        assert_eq!(got_args, &exp_a);
+        assert_eq!(got_envs, &exp_e);
+    }
     for sub in ["check-dag", "check", "bench", "cov"] {
         let parsed = Cli::try_parse_from(["xtask", sub]).unwrap();
         assert!(!format!("{parsed:?}").is_empty());
@@ -796,4 +853,39 @@ fn check_interior_mutability_unicode_xid_continue_and_pattern_whitespace() {
     // Pattern_White_Space inside `#[cfg(test)]` attributes is also recognized cleanly.
     let cfg_pws = "#[cfg\u{000B}(\u{200E}test\u{000C})]\nuse std::sync::Mutex;\npub fn ok() {}\n";
     assert_eq!(find_forbidden_interior_mutability(cfg_pws), None);
+
+    // Katakana middle dots (`U+30FB`, `U+FF65`, `Other_ID_Continue`) are valid Rust
+    // `XID_Continue` characters (no false positive on `Mutex\u{30FB}` / `Mutex\u{FF65}`),
+    // while `U+00B2` (`²`, `No`, NOT `XID_Continue`) MUST NOT extend `Mutex`.
+    let xid_middle_dots = concat!(
+        "pub struct Mutex\u{30FB};\n",
+        "pub struct Mutex\u{FF65};\n",
+        "pub fn ok() -> (Mutex\u{30FB}, Mutex\u{FF65}) { (Mutex\u{30FB}, Mutex\u{FF65}) }\n",
+    );
+    assert_eq!(find_forbidden_interior_mutability(xid_middle_dots), None);
+    assert_eq!(
+        find_forbidden_interior_mutability("fn bad() { let _ = Mutex\u{00B2}; }\n"),
+        Some((1, "Mutex"))
+    );
+
+    // Raw-identifier imports (`r#Rc`, `r#Arc`) in direct and grouped `use` paths MUST be caught,
+    // while benign raw-identifier imports (`r#Weak`, `r#MyArc`) MUST NOT trigger false positives.
+    for (src, expected_tok) in [
+        ("use std::rc::r#Rc as MyPtr;\n", "std::rc::Rc"),
+        ("use std::sync::r#Arc as MyArc;\n", "std::sync::Arc"),
+        ("use std::rc::{Weak, r#Rc as MyPtr};\n", "std::rc::Rc"),
+        ("use std::sync::{r#self, r#Arc};\n", "std::sync::Arc"),
+    ] {
+        assert_eq!(
+            find_forbidden_interior_mutability(src),
+            Some((1, expected_tok)),
+            "raw-ident import must be caught in `{src}`"
+        );
+    }
+    assert_eq!(
+        find_forbidden_interior_mutability(
+            "use std::rc::{r#Weak, r#};\nuse std::sync::{r#MyArc};\n"
+        ),
+        None
+    );
 }

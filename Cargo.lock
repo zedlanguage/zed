@@ -930,6 +930,7 @@ dependencies = [
  "clap",
  "serde",
  "toml",
+ "unicode-ident",
 ]
 
 [[package]]

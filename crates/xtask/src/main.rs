@@ -235,6 +235,55 @@ pub(crate) fn run_cmd_with(
     exec.run_status(root, Path::new(program), &owned, envs)
 }
 
+type CmdSpec = (
+    &'static [&'static str],
+    &'static [(&'static str, &'static str)],
+);
+
+const CHECK_COMMANDS: &[CmdSpec] = &[
+    (&["fmt", "--all", "--", "--check"], &[]),
+    (
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--all-features",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        &[],
+    ),
+    (
+        &[
+            "test",
+            "--workspace",
+            "--all-targets",
+            "--all-features",
+            "--",
+            "--test-threads=1",
+        ],
+        &[],
+    ),
+    (&["test", "--workspace", "--doc", "--all-features"], &[]),
+    (
+        &["doc", "--workspace", "--no-deps", "--all-features"],
+        &[("RUSTDOCFLAGS", "-D warnings")],
+    ),
+];
+
+const BENCH_ARGS: &[&str] = &[
+    "test",
+    "--workspace",
+    "--all-features",
+    "--profile",
+    "bench-test",
+    "--",
+    "--test-threads=1",
+];
+
+const BENCH_ENVS: &[(&str, &str)] = &[("ZED_BENCH_REQUIRE_PMU", "1")];
+
 pub(crate) fn run_task_with(
     root: &Path,
     task: Task,
@@ -261,53 +310,13 @@ pub(crate) fn run_task_with(
         Task::Check => {
             check_workspace_dag(root)?;
             check_plan_dag(root)?;
-            run_cmd_with(exec, root, "cargo", &["fmt", "--all", "--", "--check"], &[])?;
-            run_cmd_with(
-                exec,
-                root,
-                "cargo",
-                &[
-                    "clippy",
-                    "--workspace",
-                    "--all-targets",
-                    "--all-features",
-                    "--",
-                    "-D",
-                    "warnings",
-                ],
-                &[],
-            )?;
-            run_cmd_with(
-                exec,
-                root,
-                "cargo",
-                &["test", "--workspace", "--all-targets", "--all-features"],
-                &[],
-            )?;
-            run_cmd_with(
-                exec,
-                root,
-                "cargo",
-                &["test", "--workspace", "--doc", "--all-features"],
-                &[],
-            )?;
-            run_cmd_with(
-                exec,
-                root,
-                "cargo",
-                &["doc", "--workspace", "--no-deps", "--all-features"],
-                &[("RUSTDOCFLAGS", "-D warnings")],
-            )?;
+            for &(args, envs) in CHECK_COMMANDS {
+                run_cmd_with(exec, root, "cargo", args, envs)?;
+            }
             println!("xtask check OK");
         }
         Task::Bench => {
-            run_cmd_with(
-                exec,
-                root,
-                "cargo",
-                &["test", "--workspace", "--profile", "bench-test"],
-                &[],
-            )?;
+            run_cmd_with(exec, root, "cargo", BENCH_ARGS, BENCH_ENVS)?;
         }
         Task::Cov => cov_fn(root)?,
     }

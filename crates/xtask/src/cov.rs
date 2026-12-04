@@ -22,11 +22,11 @@ static COV_RUN_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// RAII guard removing a per-invocation coverage staging directory on both
 /// normal completion and early error/panic unwinding.
-struct CovRunDirGuard(PathBuf);
+struct CovRunDirGuard<'a>(&'a Path);
 
-impl Drop for CovRunDirGuard {
+impl Drop for CovRunDirGuard<'_> {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(self.0);
     }
 }
 
@@ -398,7 +398,7 @@ pub(crate) fn run_cov_with(
     let nonce = COV_RUN_NONCE.fetch_add(1, Ordering::Relaxed);
     let run_dir = target_dir.join(format!("profraw-xtask-{}-{nonce}", std::process::id()));
     let prof_dir = run_dir.join("raw");
-    let _run_guard = CovRunDirGuard(run_dir.clone());
+    let _run_guard = CovRunDirGuard(&run_dir);
     clear_profraw_dir(&prof_dir)?;
 
     let target_s = target_dir.to_string_lossy().into_owned();
