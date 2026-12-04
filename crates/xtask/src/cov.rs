@@ -261,7 +261,7 @@ pub(crate) fn enforce_coverage_report(
     }
     if !failures.is_empty() {
         bail!(
-            "coverage gate failed ({} file(s) below 95.0% R/F/L or absent):\n  {}",
+            "coverage threshold failed ({} file(s) below 95.0% R/F/L or absent):\n  {}",
             failures.len(),
             failures.join("\n  ")
         );

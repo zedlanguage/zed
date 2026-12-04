@@ -268,16 +268,16 @@ mod tests {
         h_sim32_zero_ext.write_u64(u64::from((-1i32) as u32));
         let mut h_u64_max = DetHasher::new();
         h_u64_max.write_u64(u64::MAX);
-        // Pinned fixed-width 64-bit golden digests for `DetHasher::new()`.
-        const GOLDEN_ISIZE_NEG1: u64 = 0xfb26_fe0a_5a27_ba85;
-        const GOLDEN_ISIZE_I32_MIN: u64 = 0x3be9_61f2_d2a2_0947;
-        const GOLDEN_ISIZE_POS42: u64 = 0x753f_4c21_2513_7c06;
-        const GOLDEN_ZEXT32_NEG1: u64 = 0xb38d_4ef4_cd31_2a41;
-        assert_eq!(h_isize.finish(), GOLDEN_ISIZE_NEG1);
+        // Pinned fixed-width 64-bit reference digests for `DetHasher::new()`.
+        const PINNED_ISIZE_NEG1: u64 = 0xfb26_fe0a_5a27_ba85;
+        const PINNED_ISIZE_I32_MIN: u64 = 0x3be9_61f2_d2a2_0947;
+        const PINNED_ISIZE_POS42: u64 = 0x753f_4c21_2513_7c06;
+        const PINNED_ZEXT32_NEG1: u64 = 0xb38d_4ef4_cd31_2a41;
+        assert_eq!(h_isize.finish(), PINNED_ISIZE_NEG1);
         assert_eq!(h_isize.finish(), h_i64.finish());
         assert_eq!(h_isize.finish(), h_sim32_sign_ext.finish());
         assert_eq!(h_isize.finish(), h_u64_max.finish());
-        assert_eq!(h_sim32_zero_ext.finish(), GOLDEN_ZEXT32_NEG1);
+        assert_eq!(h_sim32_zero_ext.finish(), PINNED_ZEXT32_NEG1);
         assert_ne!(h_isize.finish(), h_sim32_zero_ext.finish());
 
         // Also pin `i32::MIN` sign-extension vs 32-bit unsigned zero-extension.
@@ -287,7 +287,7 @@ mod tests {
         h_i32min_i64.write_i64(i64::from(i32::MIN));
         let mut h_i32min_zext = DetHasher::new();
         h_i32min_zext.write_u64(u64::from(i32::MIN as u32));
-        assert_eq!(h_i32min_isize.finish(), GOLDEN_ISIZE_I32_MIN);
+        assert_eq!(h_i32min_isize.finish(), PINNED_ISIZE_I32_MIN);
         assert_eq!(h_i32min_isize.finish(), h_i32min_i64.finish());
         assert_ne!(h_i32min_isize.finish(), h_i32min_zext.finish());
 
@@ -295,7 +295,7 @@ mod tests {
         h_pos_isize.write_isize(42);
         let mut h_pos_i64 = DetHasher::new();
         h_pos_i64.write_i64(42);
-        assert_eq!(h_pos_isize.finish(), GOLDEN_ISIZE_POS42);
+        assert_eq!(h_pos_isize.finish(), PINNED_ISIZE_POS42);
         assert_eq!(h_pos_isize.finish(), h_pos_i64.finish());
 
         let mut h_same = DetHasher::new();

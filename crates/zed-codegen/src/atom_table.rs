@@ -74,6 +74,8 @@ pub struct AtomTable {
     pub collision: u32,
     /// Interned ID for `#boundary`.
     pub boundary: u32,
+    /// Interned ID for `#fuelExhausted`.
+    pub fuel_exhausted: u32,
 }
 
 impl Default for AtomTable {
@@ -110,6 +112,7 @@ impl Default for AtomTable {
             added: 29,
             collision: 30,
             boundary: 31,
+            fuel_exhausted: 32,
         }
     }
 }
@@ -151,13 +154,14 @@ impl AtomTable {
             added: interner.intern("added").0,
             collision: interner.intern("collision").0,
             boundary: interner.intern("boundary").0,
+            fuel_exhausted: interner.intern("fuelExhausted").0,
         }
     }
 
-    /// Serializes this `#[repr(C)]` table into its exact 124-byte little-endian layout
+    /// Serializes this `#[repr(C)]` table into its exact 128-byte little-endian layout
     /// for embedding inside AOT `.rodata` sections.
     #[must_use]
-    pub fn to_le_bytes(&self) -> [u8; 124] {
+    pub fn to_le_bytes(&self) -> [u8; 128] {
         let fields = [
             self.div_by_zero,
             self.int_overflow,
@@ -190,8 +194,9 @@ impl AtomTable {
             self.added,
             self.collision,
             self.boundary,
+            self.fuel_exhausted,
         ];
-        let mut out = [0u8; 124];
+        let mut out = [0u8; 128];
         for (idx, f) in fields.iter().enumerate() {
             let off = idx * 4;
             out[off..off + 4].copy_from_slice(&f.to_le_bytes());

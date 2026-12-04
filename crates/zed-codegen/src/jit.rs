@@ -17,6 +17,7 @@ use crate::proof_fold::domain_i128_bounds;
 use crate::proof_opts::{OptStats, analyze_module_opts};
 use crate::rt_owned::contains_closure;
 use crate::ssa_lower::{LowerOpts, lower_module_inner};
+use crate::ssa_lower_fuel::{FuelLimits, widen_zir_for_fuel};
 use crate::tail_call::prepare_module_for_codegen;
 use crate::{CodegenError, OptLevel, host_isa};
 
@@ -24,6 +25,29 @@ use crate::{CodegenError, OptLevel, host_isa};
 struct ParamExpectation {
     repr: ValRepr,
     bounds: Option<(i128, i128)>,
+}
+
+fn build_param_expectations(
+    zir: &ZirModule,
+    opt_plan: &crate::proof_opts::ModuleOptPlan,
+    body: zed_zir::RegionId,
+) -> Vec<ParamExpectation> {
+    zir.regions
+        .get(body)
+        .map_or(&[][..], |r| &r.params)
+        .iter()
+        .map(|&pvid| {
+            let repr = opt_plan.repr(pvid);
+            let bounds = if repr == ValRepr::UnboxedI64 {
+                zir.edge_fact(pvid)
+                    .and_then(|f| f.domain.as_ref())
+                    .and_then(domain_i128_bounds)
+            } else {
+                None
+            };
+            ParamExpectation { repr, bounds }
+        })
+        .collect()
 }
 
 /// Configuration for [`JitModule::compile`].
@@ -60,6 +84,7 @@ pub struct JitModule {
     names: FastHashMap<SymId, Option<FuncId>>,
     has_lambdas: bool,
     has_indirect_apply: bool,
+    frame_callables_lowered: usize,
     stats: OptStats,
     share_plan: SharePlan,
     share_stats: ShareStats,
@@ -75,7 +100,7 @@ impl JitModule {
         rc_plan: &ModuleRcPlan,
         config: JitConfig,
     ) -> Result<Self, CodegenError> {
-        Self::compile_inner(module, rc_plan, config, None)
+        Self::compile_inner(module, rc_plan, config, None, None)
     }
 
     /// Compiles `module` with explicit [`ShareRoots`] overriding auto-derived parallel roots.
@@ -85,7 +110,18 @@ impl JitModule {
         config: JitConfig,
         share_roots: &ShareRoots,
     ) -> Result<Self, CodegenError> {
-        Self::compile_inner(module, rc_plan, config, Some(share_roots))
+        Self::compile_inner(module, rc_plan, config, Some(share_roots), None)
+    }
+
+    /// Compiles `module` with per-function runtime `@fuel(n)` budgets lowered into
+    /// zero-allocation stack counters (`#fuelExhausted` on exhaustion).
+    pub fn compile_with_fuel(
+        module: &ZirModule,
+        rc_plan: &ModuleRcPlan,
+        config: JitConfig,
+        fuel_limits: &FuelLimits,
+    ) -> Result<Self, CodegenError> {
+        Self::compile_inner(module, rc_plan, config, None, Some(fuel_limits))
     }
 
     fn compile_inner(
@@ -93,9 +129,13 @@ impl JitModule {
         rc_plan: &ModuleRcPlan,
         config: JitConfig,
         share_roots: Option<&ShareRoots>,
+        fuel_limits: Option<&FuelLimits>,
     ) -> Result<Self, CodegenError> {
         let prepared = prepare_module_for_codegen(module, rc_plan)?;
-        let zir = prepared.zir();
+        let widened_zir = fuel_limits
+            .filter(|f| !f.is_empty())
+            .map(|f| widen_zir_for_fuel(prepared.zir(), f, config.atoms.fuel_exhausted));
+        let zir = widened_zir.as_ref().unwrap_or_else(|| prepared.zir());
         let rc = prepared.rc();
         let mut opt_plan = analyze_module_opts(zir, rc, config.enable_proof_opts);
 
@@ -111,6 +151,7 @@ impl JitModule {
             atoms_ptr,
             share_roots,
             strict_share: true,
+            fuel_limits,
             ..LowerOpts::default()
         };
         let (lowered, _, _) =
@@ -126,24 +167,7 @@ impl JitModule {
         for (fid, &meta) in lowered.funcs.iter() {
             wrappers.insert(fid, jit.get_finalized_function(meta.wrapper_id));
             param_modes.insert(fid, rc.func_params(fid).to_vec());
-            let specs = zir
-                .regions
-                .get(meta.body)
-                .map_or(&[][..], |r| &r.params)
-                .iter()
-                .map(|&pvid| {
-                    let repr = opt_plan.repr(pvid);
-                    let bounds = if repr == ValRepr::UnboxedI64 {
-                        zir.edge_fact(pvid)
-                            .and_then(|f| f.domain.as_ref())
-                            .and_then(domain_i128_bounds)
-                    } else {
-                        None
-                    };
-                    ParamExpectation { repr, bounds }
-                })
-                .collect();
-            param_specs.insert(fid, specs);
+            param_specs.insert(fid, build_param_expectations(zir, &opt_plan, meta.body));
             names
                 .entry(meta.name)
                 .and_modify(|slot| *slot = None)
@@ -159,6 +183,7 @@ impl JitModule {
             names,
             has_lambdas: lowered.has_lambdas,
             has_indirect_apply: lowered.has_indirect_apply,
+            frame_callables_lowered: lowered.frame_callables_lowered,
             stats: opt_plan.stats,
             share_plan: lowered.share_plan,
             share_stats: lowered.share_stats,
@@ -171,6 +196,12 @@ impl JitModule {
     #[must_use]
     pub const fn opt_stats(&self) -> OptStats {
         self.stats
+    }
+
+    /// Returns the count of non-escaping lambdas lowered as zero-alloc stack `FrameCallable`s.
+    #[must_use]
+    pub const fn frame_callables_lowered(&self) -> usize {
+        self.frame_callables_lowered
     }
 
     /// Returns the verified [`SharePlan`] lowered during compilation.

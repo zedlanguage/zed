@@ -377,8 +377,8 @@ fn rejects_forged_unique_reuse_invalid_sites_bad_trmc_rc_leak_and_bad_codec() ->
             theta_node: NodeId(0),
             constructor_layout: ReuseLayout::Tuple(2),
             hole_field_index: 1,
-            zero_init_op: TrmcHoleOp::FrameStackCapture,
-            write_hole_op: TrmcHoleOp::ReverseReconstruct,
+            zero_init_op: TrmcHoleOp::BoxAllocZeroed,
+            write_hole_op: TrmcHoleOp::WriteHoleSlot,
             abort_drop_safe: true,
         },
         TrmcLoweredFunc {
@@ -386,8 +386,8 @@ fn rejects_forged_unique_reuse_invalid_sites_bad_trmc_rc_leak_and_bad_codec() ->
             theta_node: NodeId(999),
             constructor_layout: ReuseLayout::Tuple(2),
             hole_field_index: 1,
-            zero_init_op: TrmcHoleOp::FrameStackCapture,
-            write_hole_op: TrmcHoleOp::ReverseReconstruct,
+            zero_init_op: TrmcHoleOp::BoxAllocZeroed,
+            write_hole_op: TrmcHoleOp::WriteHoleSlot,
             abort_drop_safe: true,
         },
         TrmcLoweredFunc {
@@ -395,8 +395,8 @@ fn rejects_forged_unique_reuse_invalid_sites_bad_trmc_rc_leak_and_bad_codec() ->
             theta_node: NodeId(0), // not a Theta!
             constructor_layout: ReuseLayout::Tuple(2),
             hole_field_index: 1,
-            zero_init_op: TrmcHoleOp::FrameStackCapture,
-            write_hole_op: TrmcHoleOp::ReverseReconstruct,
+            zero_init_op: TrmcHoleOp::BoxAllocZeroed,
+            write_hole_op: TrmcHoleOp::WriteHoleSlot,
             abort_drop_safe: true,
         },
     ];
@@ -435,8 +435,8 @@ fn rejects_forged_unique_reuse_invalid_sites_bad_trmc_rc_leak_and_bad_codec() ->
         match mut_kind {
             0 => bad.trmc_funcs[0].hole_field_index = 2,
             1 => bad.trmc_funcs[0].abort_drop_safe = false,
-            2 => bad.trmc_funcs[0].zero_init_op = TrmcHoleOp::BoxAllocZeroed,
-            3 => bad.trmc_funcs[0].write_hole_op = TrmcHoleOp::WriteHoleSlot,
+            2 => bad.trmc_funcs[0].zero_init_op = TrmcHoleOp::FrameStackCapture,
+            3 => bad.trmc_funcs[0].write_hole_op = TrmcHoleOp::ReverseReconstruct,
             4 => bad.trmc_funcs[0].constructor_layout = ReuseLayout::AtomPayload,
             _ => {
                 let dup = bad.trmc_funcs[0];
@@ -806,8 +806,8 @@ fn rejects_frame_reuse_restitute_alias_nonalloc_and_unlowered_trmc() -> TestRes 
         theta_node: th_n,
         constructor_layout: ReuseLayout::Tuple(2),
         hole_field_index: 1,
-        zero_init_op: TrmcHoleOp::FrameStackCapture,
-        write_hole_op: TrmcHoleOp::ReverseReconstruct,
+        zero_init_op: TrmcHoleOp::BoxAllocZeroed,
+        write_hole_op: TrmcHoleOp::WriteHoleSlot,
         abort_drop_safe: true,
     });
     assert!(matches!(

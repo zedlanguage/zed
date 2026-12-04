@@ -19,6 +19,7 @@ use crate::dwarf5::{DwarfSummary, emit_dwarf5_sections};
 use crate::proof_opts::{OptStats, analyze_module_opts};
 use crate::ssa_entry::extract_compiled_debug;
 use crate::ssa_lower::{FuncDebugInfo, LowerOpts, lower_module_inner};
+use crate::ssa_lower_fuel::{FuelLimits, widen_zir_for_fuel};
 use crate::tail_call::prepare_module_for_codegen;
 use crate::{CodegenError, OptLevel, backend_err, host_isa_pic};
 
@@ -270,7 +271,7 @@ pub fn emit_module_object(
     names: Option<&Interner>,
     config: &AotConfig,
 ) -> Result<AotObject, CodegenError> {
-    emit_module_object_inner(module, rc_plan, sources, names, config, None)
+    emit_module_object_inner(module, rc_plan, sources, names, config, None, None)
 }
 
 /// Emits a relocatable ELF `.o` object with explicit [`ShareRoots`].
@@ -282,7 +283,36 @@ pub fn emit_module_object_with_share_roots(
     config: &AotConfig,
     share_roots: &ShareRoots,
 ) -> Result<AotObject, CodegenError> {
-    emit_module_object_inner(module, rc_plan, sources, names, config, Some(share_roots))
+    emit_module_object_inner(
+        module,
+        rc_plan,
+        sources,
+        names,
+        config,
+        Some(share_roots),
+        None,
+    )
+}
+
+/// Emits a relocatable ELF `.o` object with per-function runtime `@fuel(n)` budgets
+/// lowered into zero-allocation native stack counters (`#fuelExhausted` on exhaustion).
+pub fn emit_module_object_with_fuel(
+    module: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    sources: Option<&SourceMap>,
+    names: Option<&Interner>,
+    config: &AotConfig,
+    fuel_limits: &FuelLimits,
+) -> Result<AotObject, CodegenError> {
+    emit_module_object_inner(
+        module,
+        rc_plan,
+        sources,
+        names,
+        config,
+        None,
+        Some(fuel_limits),
+    )
 }
 
 fn emit_module_object_inner(
@@ -292,9 +322,13 @@ fn emit_module_object_inner(
     names: Option<&Interner>,
     config: &AotConfig,
     share_roots: Option<&ShareRoots>,
+    fuel_limits: Option<&FuelLimits>,
 ) -> Result<AotObject, CodegenError> {
     let prepared = prepare_module_for_codegen(module, rc_plan)?;
-    let zir = prepared.zir();
+    let widened_zir = fuel_limits
+        .filter(|f| !f.is_empty())
+        .map(|f| widen_zir_for_fuel(prepared.zir(), f, config.atoms.fuel_exhausted));
+    let zir = widened_zir.as_ref().unwrap_or_else(|| prepared.zir());
     let rc = prepared.rc();
     let mut opt_plan = analyze_module_opts(zir, rc, config.enable_proof_opts);
 
@@ -304,11 +338,7 @@ fn emit_module_object_inner(
     let mut obj_mod = ObjectModule::new(builder);
     let rt = declare_rt_symbols(&mut obj_mod)?;
 
-    let atoms_did = obj_mod.declare_data("zed_atoms_table", Linkage::Local, false, false)?;
-    let mut atoms_desc = DataDescription::new();
-    atoms_desc.set_align(std::mem::align_of::<AtomTable>() as u64);
-    atoms_desc.define(config.atoms.to_le_bytes().to_vec().into_boxed_slice());
-    obj_mod.define_data(atoms_did, &atoms_desc)?;
+    let atoms_did = define_atoms_rodata(&mut obj_mod, config.atoms)?;
 
     let lower_opts = LowerOpts {
         atoms_data: Some(atoms_did),
@@ -316,6 +346,7 @@ fn emit_module_object_inner(
         record_debug: config.emit_dwarf,
         share_roots,
         strict_share: true,
+        fuel_limits,
         ..LowerOpts::default()
     };
     let (mut lowered, _, _) = lower_module_inner(
@@ -362,6 +393,18 @@ fn emit_module_object_inner(
         debug_summary,
         share_stats: lowered.share_stats,
     })
+}
+
+fn define_atoms_rodata(
+    obj_mod: &mut ObjectModule,
+    atoms: AtomTable,
+) -> Result<cranelift_module::DataId, CodegenError> {
+    let atoms_did = obj_mod.declare_data("zed_atoms_table", Linkage::Local, false, false)?;
+    let mut atoms_desc = DataDescription::new();
+    atoms_desc.set_align(std::mem::align_of::<AtomTable>() as u64);
+    atoms_desc.define(atoms.to_le_bytes().to_vec().into_boxed_slice());
+    obj_mod.define_data(atoms_did, &atoms_desc)?;
+    Ok(atoms_did)
 }
 
 fn emit_main_shim(

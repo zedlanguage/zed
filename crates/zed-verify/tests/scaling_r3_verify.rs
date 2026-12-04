@@ -8,7 +8,7 @@
 //!    candidate pairs (`depth = 16 -> 128`, exercising `replay_horiz.rs`).
 //! 3. Nested-`Gamma` depth `64 -> 512` purity caching in BOTH `replay_law_cert`
 //!    and `verify_fusion_cert` (`O(V + E)`, eliminating `O(d^2)` rescanning).
-//! 4. Quadratic negative control proving the PMU gate fails on `O(n^2)`.
+//! 4. Quadratic negative control proving the PMU scaling check fails on `O(n^2)`.
 
 #![forbid(unsafe_code)]
 
@@ -975,7 +975,7 @@ fn zed_verify_r3_hardware_pmu_scaling_1x_to_8x() -> BenchRes {
         build_nested_gamma_fuse_fixture,
     )?;
 
-    // 3. Explicit quadratic negative control proving the PMU gate rejects O(n^2).
+    // 3. Explicit quadratic negative control proving the PMU scaling check rejects O(n^2).
     let neg_res = check_scaling(
         "verify_r3_quadratic_negative_control",
         128,
@@ -993,7 +993,7 @@ fn zed_verify_r3_hardware_pmu_scaling_1x_to_8x() -> BenchRes {
     );
     assert!(
         matches!(neg_res, Err(BenchError::WorkLimitExceeded { .. })),
-        "quadratic negative control must be rejected by PMU scaling gate (got {neg_res:?})"
+        "quadratic negative control must be rejected by PMU scaling check (got {neg_res:?})"
     );
     Ok(())
 }

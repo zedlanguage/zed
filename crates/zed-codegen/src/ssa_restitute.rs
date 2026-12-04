@@ -19,6 +19,7 @@ use crate::ssa_entry::{
     FuncMeta, emit_stack_guard_prologue, finish_top_func_body, func_specialized_sig,
 };
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
+use crate::ssa_lower_fuel::{ActiveFuelCtx, define_fuel_trampoline_sig};
 pub(crate) use crate::ssa_restitute_ops::{
     emit_else_unhandled_drops, emit_extra_callee_tag_drops, emit_region_refills,
     has_dismantle_take, try_emit_pvec_pop_restitute, try_emit_pvec_set_restitute,
@@ -174,19 +175,19 @@ pub(crate) fn define_restitute_funcs<M: Module>(
     Ok(())
 }
 
-/// Computes the bitmask of formal parameters proven untouched on `#stackOverflow`.
-fn stack_overflow_untouched_mask<M: Module>(
-    mctx: &LowerModuleCtx<'_, M>,
+/// Computes the bitmask of formal parameters proven untouched on failure `atom`.
+pub(crate) fn atom_untouched_mask(
+    rc: &ModuleRcPlan,
     fid: FuncId,
     param_count: usize,
+    atom: SymId,
 ) -> u64 {
-    let Some(summary) = mctx.rc.outcomes().func_summary(fid) else {
+    let Some(summary) = rc.outcomes().func_summary(fid) else {
         return 0;
     };
-    let ovf_sym = SymId(mctx.atoms.stack_overflow);
     let mut mask = 0u64;
     for p in 0..param_count.min(64) {
-        if summary.is_param_untouched(p, ovf_sym) {
+        if summary.is_param_untouched(p, atom) {
             mask |= 1u64 << p;
         }
     }
@@ -194,7 +195,7 @@ fn stack_overflow_untouched_mask<M: Module>(
 }
 
 /// Defines a companion `zed_fn_{fid}_rest(..., restitute_mask: I64)` function
-/// that skips guarded parameter drops and propagates restitute bits to callees.
+/// that skips guarded parameter drops, lowers `FrameCallable` scopes, and honors `@fuel(n)`.
 fn define_restitute_function<M: Module>(
     mctx: &mut LowerModuleCtx<'_, M>,
     meta: FuncMeta,
@@ -214,7 +215,13 @@ fn define_restitute_function<M: Module>(
             "stack-guarded restitute companion must return a single boxed word".to_owned(),
         ));
     }
-    let ovf_untouched = stack_overflow_untouched_mask(mctx, meta.zir_id, param_vids.len());
+    let ovf_untouched = atom_untouched_mask(
+        mctx.rc,
+        meta.zir_id,
+        param_vids.len(),
+        SymId(mctx.atoms.stack_overflow),
+    );
+    let fuel_worker = mctx.ext.fueled_rest_workers.get(&meta.zir_id).copied();
     let target_cfg = mctx.clif.target_config();
     let init_loc = if mctx.record_debug {
         mctx.alloc_srcloc(meta.span)
@@ -225,52 +232,122 @@ fn define_restitute_function<M: Module>(
     let mut ctx = mctx.clif.make_context();
     let mut sig = func_specialized_sig(mctx.zir, mctx.opt, mctx.clif, meta.body);
     sig.params.push(AbiParam::new(types::I64));
-    ctx.func.signature = sig;
-    {
-        let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
-        builder.set_srcloc(init_loc);
-        let entry = builder.create_block();
-        builder.append_block_params_for_function_params(entry);
-        builder.switch_to_block(entry);
-        builder.seal_block(entry);
-        let raw_params = builder.block_params(entry).to_vec();
-        let ctx_val = raw_params[0];
-        let rest_mask = *crate::need(raw_params.last(), "missing restitute_mask param")?;
-        let mut val_map = mctx.take_val_map();
-        let mut pos = 1usize;
-        for &pvid in &param_vids {
-            val_map.insert(
-                pvid,
-                SsaVal::from_slice(mctx.opt.repr(pvid), &raw_params, &mut pos)?,
-            );
-        }
-        if needs_stack_guard {
-            emit_stack_guard_prologue(
-                mctx,
-                &mut builder,
-                ctx_val,
-                meta.body,
-                &param_vids,
-                &val_map,
-                Some((rest_mask, ovf_untouched)),
-            );
-        }
-        let fl = FuncLowerCtx {
-            mctx,
-            builder,
-            ctx_val,
-            val_map,
-            tail_loop: None,
-            restitute_mask: Some(rest_mask),
-        };
-        finish_top_func_body(fl, meta.body, &result_reprs, needs_stack_guard, target_cfg)?;
+    if fuel_worker.is_some() {
+        sig.params.push(AbiParam::new(types::I64));
     }
+    ctx.func.signature = sig;
+    let body_res = build_restitute_body(
+        mctx,
+        meta,
+        &param_vids,
+        &result_reprs,
+        needs_stack_guard,
+        ovf_untouched,
+        fuel_worker.is_some(),
+        init_loc,
+        target_cfg,
+        &mut ctx,
+        fb_ctx,
+    );
+    mctx.ext.clear_func();
+    body_res?;
+    finish_restitute_define(mctx, meta, rest_clif_id, fuel_worker, &mut ctx, fb_ctx)
+}
 
-    mctx.clif.define_function(rest_clif_id, &mut ctx)?;
-    let dbg_name = format!("{}_rest", mctx.func_debug_name(meta));
-    mctx.record_compiled_debug(rest_clif_id, dbg_name, meta.span, &ctx);
-    mctx.clif.clear_context(&mut ctx);
-    Ok(())
+#[expect(
+    clippy::too_many_arguments,
+    reason = "restitute body builder threads module context, metadata, reprs, stack-guard flags, and builder"
+)]
+fn build_restitute_body<M: Module>(
+    mctx: &mut LowerModuleCtx<'_, M>,
+    meta: FuncMeta,
+    param_vids: &[ValueId],
+    result_reprs: &[ValRepr],
+    needs_stack_guard: bool,
+    ovf_untouched: u64,
+    has_fuel_ptr: bool,
+    init_loc: SourceLoc,
+    target_cfg: cranelift_codegen::isa::TargetFrontendConfig,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+) -> Result<(), CodegenError> {
+    let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+    builder.set_srcloc(init_loc);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    builder.seal_block(entry);
+    let raw_params = builder.block_params(entry).to_vec();
+    let ctx_val = raw_params[0];
+    let mut val_map = mctx.take_val_map();
+    let mut pos = 1usize;
+    for &pvid in param_vids {
+        val_map.insert(
+            pvid,
+            SsaVal::from_slice(mctx.opt.repr(pvid), &raw_params, &mut pos)?,
+        );
+    }
+    let rest_mask = *crate::need(raw_params.get(pos), "missing restitute_mask param")?;
+    mctx.ext.active_fuel = has_fuel_ptr.then(|| ActiveFuelCtx {
+        func_id: meta.zir_id,
+        fuel_ptr: raw_params[pos + 1],
+        needs_stack_guard,
+    });
+    mctx.ext.active_frame_slots.prepare_for_root(
+        mctx.zir,
+        &mctx.ext.frame_index,
+        meta.body,
+        &mut builder,
+    );
+    if needs_stack_guard {
+        emit_stack_guard_prologue(
+            mctx,
+            &mut builder,
+            ctx_val,
+            meta.body,
+            param_vids,
+            &val_map,
+            Some((rest_mask, ovf_untouched)),
+        );
+    }
+    mctx.ext
+        .active_frame_slots
+        .init_scope_slots(&mut builder, meta.body);
+    let fl = FuncLowerCtx {
+        mctx,
+        builder,
+        ctx_val,
+        val_map,
+        tail_loop: None,
+        restitute_mask: Some(rest_mask),
+    };
+    finish_top_func_body(fl, meta.body, result_reprs, needs_stack_guard, target_cfg)
+}
+
+fn finish_restitute_define<M: Module>(
+    mctx: &mut LowerModuleCtx<'_, M>,
+    meta: FuncMeta,
+    rest_clif_id: ClifFuncId,
+    fuel_worker: Option<ClifFuncId>,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+) -> Result<(), CodegenError> {
+    if let Some(worker_id) = fuel_worker {
+        mctx.clif.define_function(worker_id, ctx)?;
+        let dbg_name = format!("{}_rest_fueled", mctx.func_debug_name(meta));
+        mctx.record_compiled_debug(worker_id, dbg_name, meta.span, ctx);
+        mctx.clif.clear_context(ctx);
+        let mut tramp_sig = func_specialized_sig(mctx.zir, mctx.opt, mctx.clif, meta.body);
+        tramp_sig.params.push(AbiParam::new(types::I64));
+        let limit = mctx.ext.fuel_limits.limit_of(meta.zir_id).unwrap_or(0);
+        define_fuel_trampoline_sig(mctx, rest_clif_id, tramp_sig, worker_id, limit, fb_ctx)
+    } else {
+        mctx.clif.define_function(rest_clif_id, ctx)?;
+        let dbg_name = format!("{}_rest", mctx.func_debug_name(meta));
+        mctx.record_compiled_debug(rest_clif_id, dbg_name, meta.span, ctx);
+        mctx.clif.clear_context(ctx);
+        Ok(())
+    }
 }
 
 /// Computes the active `I64` restitution bitmask for call/primitive node `nid`,
@@ -362,7 +439,7 @@ pub(crate) fn emit_guarded_unhandled_drop<M: Module>(
     emit_maybe_masked_dec_rc(fl, guard, vid);
 }
 
-fn emit_maybe_masked_dec_rc<M: Module>(
+pub(crate) fn emit_maybe_masked_dec_rc<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     guard: Option<(Value, u32)>,
     vid: ValueId,

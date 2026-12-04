@@ -1,20 +1,63 @@
-//! Safe multi-worker Cranelift JIT execution drivers binding
-//! [`CompiledLoopKernel`] to [`HeartbeatScheduler`], [`FrameRing`],
-//! [`StencilRing1D`], [`wavefront_grid_step`], [`wavefront_stencil_2d_step`],
-//! and [`par_patch_pvec_owned`] (`0` `unsafe`, `R4-01b/par-seq-upd`).
+//! Cranelift JIT execution drivers for `DirectRingBuffer` and 1D stencil
+//! kernels (`R4-01b/par-seq-upd`).
+//!
+//! Every `unsafe extern "C" fn` call into finalized Cranelift machine code is
+//! guarded by explicit slice-bounds, non-aliasing, and lifetime proofs.
 
 use zed_rt::{
-    CellOutcome, FrameRetention, FrameRing, HeartbeatScheduler, OwnedWord, RankPatchOutcome,
-    RtHeap, Stencil2DConfig, StencilRing1D, UnswitchedRegions1D, WavefrontError, Word,
-    par_patch_pvec_owned, par_stencil_1d_step_unswitched, tile_middle_unswitch_boundaries,
-    wavefront_grid_step, wavefront_stencil_2d_step,
+    CellOutcome, FrameRetention, FrameRing, HeartbeatScheduler, RtHeap, StencilRing1D,
+    UnswitchedRegions1D, WavefrontError, Word, par_stencil_1d_step_unswitched,
+    tile_middle_unswitch_boundaries,
 };
 
 use crate::loop_gen::{LoopExecPlan, LoopGenError};
 use crate::loop_gen_emit::{
     CompiledEntry, CompiledLoopKernel, DirectRingFn, StencilBoundaryFn, StencilInteriorFn,
 };
-use crate::loop_gen_ref::{check_stencil_threshold, combine_stencil_2d_vertical};
+
+#[inline]
+pub(crate) fn word_to_i64(word: Word, wave: usize, cell_idx: usize) -> Result<i64, LoopGenError> {
+    if let Some(n) = word.as_int() {
+        return Ok(n);
+    }
+    if let Some(atom_id) = word.as_atom() {
+        return Err(LoopGenError::Wavefront(WavefrontError::FailureAtom {
+            wave,
+            cell_idx,
+            atom_id,
+        }));
+    }
+    Err(LoopGenError::InvalidSpec {
+        reason: "expected scalar int word in loop_gen kernel buffer",
+    })
+}
+
+pub(crate) fn eval_boundary_cell(
+    boundary: StencilBoundaryFn,
+    prev_ro: &[i64],
+    idx: usize,
+) -> CellOutcome<i64> {
+    let mut fail_atom: i64 = -1;
+    #[expect(
+        unsafe_code,
+        reason = "invoking finalized Cranelift StencilBoundaryFn on bounds-checked slice"
+    )]
+    // SAFETY: `boundary` is owned by the live `&CompiledLoopKernel`; `prev_ro` is readable for
+    // `prev_ro.len()` `i64` elements with `idx < prev_ro.len()`; `fail_atom` is a valid stack `i64`.
+    let val = unsafe {
+        boundary(
+            prev_ro.as_ptr(),
+            prev_ro.len() as i64,
+            idx as i64,
+            &raw mut fail_atom,
+        )
+    };
+    if fail_atom >= 0 {
+        CellOutcome::FailAtom(fail_atom as u32)
+    } else {
+        CellOutcome::Ok(val)
+    }
+}
 
 fn run_direct_ring_steps(
     ring: &mut FrameRing,
@@ -24,35 +67,49 @@ fn run_direct_ring_steps(
     max_lookback: u32,
     var_count: usize,
     n_steps: usize,
-) -> Result<Vec<i64>, WavefrontError> {
+) -> Result<Vec<i64>, LoopGenError> {
     let mut word_buf = vec![Word::int(0); var_count];
     for row in sentinels {
         for (dst, &v) in word_buf.iter_mut().zip(row.iter()) {
             *dst = Word::int(v);
         }
-        ring.push_sentinel_scalars(heap, &word_buf)?;
+        ring.push_sentinel_scalars(heap, &word_buf)
+            .map_err(WavefrontError::from)?;
     }
     let mut p1_buf = vec![0i64; var_count];
     let mut pk_buf = vec![0i64; var_count];
     let mut out_buf = vec![0i64; var_count];
     for step in 0..n_steps {
-        let p1_words = ring.get_lookback_with_sentinels(1)?;
-        let pk_words = ring.get_lookback_with_sentinels(u64::from(max_lookback))?;
+        let p1_words = ring
+            .get_lookback_with_sentinels(1)
+            .map_err(WavefrontError::from)?;
+        let pk_words = ring
+            .get_lookback_with_sentinels(u64::from(max_lookback))
+            .map_err(WavefrontError::from)?;
         for v in 0..var_count {
-            p1_buf[v] = p1_words[v].as_int().unwrap_or(0);
-            pk_buf[v] = pk_words[v].as_int().unwrap_or(0);
+            p1_buf[v] = word_to_i64(p1_words[v], step, v)?;
+            pk_buf[v] = word_to_i64(pk_words[v], step, v)?;
         }
-        let _ = jit_fn(
-            p1_buf.as_ptr(),
-            pk_buf.as_ptr(),
-            out_buf.as_mut_ptr(),
-            step as i64,
-            var_count as i64,
-        );
+        #[expect(
+            unsafe_code,
+            reason = "invoking finalized Cranelift DirectRingFn on distinct bounds-checked buffers"
+        )]
+        // SAFETY: `jit_fn` is owned by the live `&CompiledLoopKernel`; `p1_buf`, `pk_buf`, and
+        // `out_buf` are distinct allocations each of length `var_count` `i64` elements.
+        let _ = unsafe {
+            jit_fn(
+                p1_buf.as_ptr(),
+                pk_buf.as_ptr(),
+                out_buf.as_mut_ptr(),
+                step as i64,
+                var_count as i64,
+            )
+        };
         for v in 0..var_count {
             word_buf[v] = Word::int(out_buf[v]);
         }
-        ring.push_scalars(heap, &word_buf)?;
+        ring.push_scalars(heap, &word_buf)
+            .map_err(WavefrontError::from)?;
     }
     Ok(if n_steps == 0 {
         sentinels[sentinels.len() - 1].clone()
@@ -62,9 +119,8 @@ fn run_direct_ring_steps(
 }
 
 /// Executes a compiled `DirectRingBuffer` Cranelift JIT kernel backed by
-/// [`FrameRing`] (`FixedRing(k)`) and preloaded negative boundary sentinels
-/// (`frames[-1]`, `frames[-2]`, ...), guaranteeing `heap.live_objects() == 0`
-/// on both normal completion and error paths.
+/// [`FrameRing`] (`FixedRing(k)`) and preloaded negative boundary sentinels,
+/// guaranteeing `heap.live_objects() == 0` on both normal completion and error paths.
 pub fn exec_direct_ring_jit(
     kernel: &CompiledLoopKernel,
     heap: &mut RtHeap,
@@ -111,14 +167,11 @@ fn eval_boundary_range_serial(
     boundary: StencilBoundaryFn,
     range: std::ops::Range<usize>,
     wave: usize,
-    fail_threshold: Option<(i64, u32)>,
     prev_ro: &[i64],
     next_i64: &mut [i64],
 ) -> Result<(), LoopGenError> {
-    let width = prev_ro.len() as i64;
     for i in range {
-        let val = boundary(prev_ro.as_ptr(), width, i as i64);
-        match check_stencil_threshold(val, fail_threshold) {
+        match eval_boundary_cell(boundary, prev_ro, i) {
             CellOutcome::Ok(v) => next_i64[i] = v,
             CellOutcome::FailAtom(atom_id) => {
                 return Err(LoopGenError::Wavefront(WavefrontError::FailureAtom {
@@ -137,27 +190,28 @@ fn run_stencil_1d_serial_step(
     boundary: StencilBoundaryFn,
     regs: &UnswitchedRegions1D,
     wave: usize,
-    fail_threshold: Option<(i64, u32)>,
     prev_ro: &[i64],
     next_i64: &mut [i64],
 ) -> Result<(), LoopGenError> {
-    eval_boundary_range_serial(
-        boundary,
-        regs.left.clone(),
-        wave,
-        fail_threshold,
-        prev_ro,
-        next_i64,
-    )?;
+    eval_boundary_range_serial(boundary, regs.left.clone(), wave, prev_ro, next_i64)?;
     if !regs.middle.is_empty() {
         let mut fail_idx: i64 = -1;
-        let atom = interior(
-            prev_ro.as_ptr(),
-            next_i64.as_mut_ptr(),
-            regs.middle.start as i64,
-            regs.middle.end as i64,
-            &raw mut fail_idx,
-        );
+        #[expect(
+            unsafe_code,
+            reason = "invoking finalized Cranelift StencilInteriorFn on non-aliasing bounds-checked slices"
+        )]
+        // SAFETY: `interior` is owned by the live `&CompiledLoopKernel`; `prev_ro` and `next_i64`
+        // are distinct slices of equal length `width`; `regs.middle` satisfies `1 <= start <= end <= width - 1`,
+        // so `idx - 1`, `idx`, `idx + 1` stay strictly in `0..width`; `fail_idx` is a valid stack `i64`.
+        let atom = unsafe {
+            interior(
+                prev_ro.as_ptr(),
+                next_i64.as_mut_ptr(),
+                regs.middle.start as i64,
+                regs.middle.end as i64,
+                &raw mut fail_idx,
+            )
+        };
         if atom >= 0 {
             return Err(LoopGenError::Wavefront(WavefrontError::FailureAtom {
                 wave,
@@ -166,19 +220,12 @@ fn run_stencil_1d_serial_step(
             }));
         }
     }
-    eval_boundary_range_serial(
-        boundary,
-        regs.right.clone(),
-        wave,
-        fail_threshold,
-        prev_ro,
-        next_i64,
-    )
+    eval_boundary_range_serial(boundary, regs.right.clone(), wave, prev_ro, next_i64)
 }
 
 /// Executes ONE steady-state generation of a compiled `Unswitched1DStencil`
 /// Cranelift JIT kernel directly into `ring` + pre-allocated `prev_i64`/`next_i64`
-/// buffers with **zero heap allocations (`0 -> 0` B `ExpectZero`)**!
+/// buffers with **zero heap allocations (`0 -> 0` B `ExpectZero`)**.
 pub fn exec_stencil_1d_step_in_ring(
     kernel: &CompiledLoopKernel,
     ring: &mut StencilRing1D,
@@ -189,12 +236,7 @@ pub fn exec_stencil_1d_step_in_ring(
 ) -> Result<(), LoopGenError> {
     let (
         CompiledEntry::Stencil1D { interior, boundary },
-        LoopExecPlan::Unswitched1DStencil {
-            width,
-            halo,
-            fail_threshold,
-            ..
-        },
+        LoopExecPlan::Unswitched1DStencil { width, halo, .. },
     ) = (kernel.entry(), kernel.plan().exec_plan)
     else {
         return Err(LoopGenError::InvalidSpec {
@@ -206,12 +248,12 @@ pub fn exec_stencil_1d_step_in_ring(
             reason: "1D stencil buffer width mismatch",
         });
     }
+    let wave = ring.ring().total_committed().saturating_sub(1) as usize;
     let latest = ring.ring().latest_frame().map_err(WavefrontError::from)?;
-    for (dst, &w) in prev_i64.iter_mut().zip(latest.iter()) {
-        *dst = w.as_int().unwrap_or(0);
+    for (idx, (dst, &w)) in prev_i64.iter_mut().zip(latest.iter()).enumerate() {
+        *dst = word_to_i64(w, wave, idx)?;
     }
     let prev_ro: &[i64] = prev_i64;
-    let wave = ring.ring().total_committed().saturating_sub(1) as usize;
     let eff_left = halo.left_halo.max(1);
     let eff_right = halo.right_halo.max(1);
     let eff_halo = zed_rt::StencilHalo1D {
@@ -222,25 +264,14 @@ pub fn exec_stencil_1d_step_in_ring(
     let regs = tile_middle_unswitch_boundaries(width, eff_left, eff_right);
 
     if sched.is_none() || regs.middle.len() < zed_rt::PAR_CELL_THRESHOLD {
-        run_stencil_1d_serial_step(
-            interior,
-            boundary,
-            &regs,
-            wave,
-            fail_threshold,
-            prev_ro,
-            next_i64,
-        )?;
+        run_stencil_1d_serial_step(interior, boundary, &regs, wave, prev_ro, next_i64)?;
     } else {
         par_stencil_1d_step_unswitched(
             sched,
             next_i64,
             eff_halo,
             wave,
-            &|i| {
-                let val = boundary(prev_ro.as_ptr(), width as i64, i as i64);
-                check_stencil_threshold(val, fail_threshold)
-            },
+            &|i| eval_boundary_cell(boundary, prev_ro, i),
             &|i| eval_interior_cell_via_jit(interior, prev_ro, i),
         )?;
     }
@@ -255,7 +286,7 @@ pub fn exec_stencil_1d_step_in_ring(
     Ok(())
 }
 
-fn eval_interior_cell_via_jit(
+pub(crate) fn eval_interior_cell_via_jit(
     interior: StencilInteriorFn,
     prev_ro: &[i64],
     i: usize,
@@ -263,13 +294,21 @@ fn eval_interior_cell_via_jit(
     let win_in = [prev_ro[i - 1], prev_ro[i], prev_ro[i + 1]];
     let mut win_out = [0i64; 3];
     let mut fail_idx = -1i64;
-    let atom = interior(
-        win_in.as_ptr(),
-        win_out.as_mut_ptr(),
-        1,
-        2,
-        &raw mut fail_idx,
-    );
+    #[expect(
+        unsafe_code,
+        reason = "invoking finalized Cranelift StencilInteriorFn on local 3-element stack windows"
+    )]
+    // SAFETY: `interior` is owned by the live `&CompiledLoopKernel`; `win_in` and `win_out` are
+    // distinct 3-element stack arrays; range `1..2` accesses `win_in[0..=2]` and `win_out[1]`.
+    let atom = unsafe {
+        interior(
+            win_in.as_ptr(),
+            win_out.as_mut_ptr(),
+            1,
+            2,
+            &raw mut fail_idx,
+        )
+    };
     if atom >= 0 {
         CellOutcome::FailAtom(atom as u32)
     } else {
@@ -277,8 +316,8 @@ fn eval_interior_cell_via_jit(
     }
 }
 
-/// Executes `steps` generations of Corpus `#26` 1D heat-diffusion stencil using
-/// a compiled Cranelift JIT kernel + [`StencilRing1D`] over `sched` (`1, 2, 4, 8` workers),
+/// Executes `steps` generations of Corpus `#26` 1D stencil using a compiled
+/// Cranelift JIT kernel + [`StencilRing1D`] over `sched` (`1, 2, 4, 8` workers),
 /// guaranteeing `heap.live_objects() == 0` on both normal completion and failure abort.
 pub fn exec_stencil_1d_jit(
     kernel: &CompiledLoopKernel,
@@ -318,172 +357,4 @@ pub fn exec_stencil_1d_jit(
     let out = if steps == 0 { init.to_vec() } else { next_i64 };
     ring.release_into(heap)?;
     Ok(out)
-}
-
-/// Executes Corpus `#26` 2D heat-diffusion 5-point stencil using boundary-unswitched
-/// [`wavefront_stencil_2d_step`] + compiled Cranelift horizontal 3-point JIT kernel
-/// (`weights = [1, 2, 1], divisor = 1` combined with vertical neighbors) over `sched`.
-pub fn exec_stencil_2d_jit(
-    kernel: &CompiledLoopKernel,
-    sched: Option<&HeartbeatScheduler>,
-    rows: usize,
-    cols: usize,
-    init: &[i64],
-    steps: usize,
-) -> Result<Vec<i64>, LoopGenError> {
-    let (
-        CompiledEntry::Stencil1D { interior, boundary },
-        LoopExecPlan::Unswitched1DStencil {
-            weights,
-            divisor,
-            fail_threshold,
-            ..
-        },
-    ) = (kernel.entry(), kernel.plan().exec_plan)
-    else {
-        return Err(LoopGenError::InvalidSpec {
-            reason: "exec_stencil_2d_jit requires Unswitched1DStencil kernel",
-        });
-    };
-    if weights != [1, 2, 1] || divisor != 1 {
-        return Err(LoopGenError::InvalidSpec {
-            reason: "exec_stencil_2d_jit requires horizontal kernel weights=[1, 2, 1] and divisor=1",
-        });
-    }
-    let Some(total) = rows.checked_mul(cols) else {
-        return Err(LoopGenError::InvalidSpec {
-            reason: "2D stencil dimensions overflow usize",
-        });
-    };
-    if rows == 0 || cols == 0 || init.len() != total {
-        return Err(LoopGenError::InvalidSpec {
-            reason: "2D stencil dimensions do not match init buffer",
-        });
-    }
-    let cfg = Stencil2DConfig {
-        rows,
-        cols,
-        top_halo: 1,
-        bottom_halo: 1,
-        left_halo: 1,
-        right_halo: 1,
-    };
-    let mut cur = init.to_vec();
-    let mut next = vec![0i64; total];
-    for wave in 0..steps {
-        wavefront_stencil_2d_step(
-            sched,
-            cfg,
-            wave,
-            &cur,
-            &mut next,
-            &|r, c, g| {
-                let row_slice = &g[r * cols..(r + 1) * cols];
-                let raw = boundary(row_slice.as_ptr(), cols as i64, c as i64);
-                match check_stencil_threshold(raw, fail_threshold) {
-                    CellOutcome::Ok(h) => {
-                        CellOutcome::Ok(combine_stencil_2d_vertical(h, g, rows, cols, r, c))
-                    }
-                    CellOutcome::FailAtom(a) => CellOutcome::FailAtom(a),
-                }
-            },
-            &|r, c, g| {
-                let row_slice = &g[r * cols..(r + 1) * cols];
-                match eval_interior_cell_via_jit(interior, row_slice, c) {
-                    CellOutcome::Ok(h) => {
-                        CellOutcome::Ok(combine_stencil_2d_vertical(h, g, rows, cols, r, c))
-                    }
-                    CellOutcome::FailAtom(a) => CellOutcome::FailAtom(a),
-                }
-            },
-        )?;
-        std::mem::swap(&mut cur, &mut next);
-    }
-    Ok(cur)
-}
-
-/// Executes Corpus `#3` Levenshtein edit distance via skewed anti-diagonal
-/// [`wavefront_grid_step`] invoking the compiled native Cranelift `edit2d_cell`
-/// kernel across `sched` (`1, 2, 4, 8` workers).
-pub fn exec_edit_distance_jit(
-    kernel: &CompiledLoopKernel,
-    sched: Option<&HeartbeatScheduler>,
-    a: &[u8],
-    b: &[u8],
-) -> Result<i64, LoopGenError> {
-    let (CompiledEntry::Wavefront2DEdit(cell_fn), LoopExecPlan::Skewed2DWavefront { schedule, .. }) =
-        (kernel.entry(), kernel.plan().exec_plan)
-    else {
-        return Err(LoopGenError::InvalidSpec {
-            reason: "kernel is not Skewed2DWavefront",
-        });
-    };
-    let rows = a.len() + 1;
-    let cols = b.len() + 1;
-    let mut grid = vec![0i64; rows * cols];
-    wavefront_grid_step(sched, rows, cols, schedule, &mut grid, &|r, c, g| {
-        let v = cell_fn(
-            a.as_ptr(),
-            b.as_ptr(),
-            g.as_ptr(),
-            cols as i64,
-            r as i64,
-            c as i64,
-        );
-        CellOutcome::Ok(v)
-    })?;
-    Ok(grid[a.len() * cols + b.len()])
-}
-
-/// Executes a compiled `ParallelPatchUpdate` Cranelift JIT kernel in parallel
-/// over `sched` and commits the resulting values atomically into an [`RtHeap`]-backed
-/// `PVec` via [`par_patch_pvec_owned`], guaranteeing `heap.live_objects() == 0`
-/// on both normal completion and mid-wave failure-atom abort.
-pub fn exec_parallel_patch_jit(
-    kernel: &CompiledLoopKernel,
-    heap: &mut RtHeap,
-    sched: Option<&HeartbeatScheduler>,
-    input: &[i64],
-) -> Result<Vec<i64>, LoopGenError> {
-    let CompiledEntry::ParallelPatch(patch_fn) = kernel.entry() else {
-        return Err(LoopGenError::InvalidSpec {
-            reason: "kernel is not ParallelPatchUpdate",
-        });
-    };
-    let owned_in: Vec<OwnedWord> = input.iter().copied().map(OwnedWord::int).collect();
-    let refs: Vec<&OwnedWord> = owned_in.iter().collect();
-    let base_vec = heap.alloc_pvec_owned(&refs).map_err(WavefrontError::from)?;
-    let indices: Vec<i64> = (0..input.len()).map(|i| i as i64).collect();
-
-    let patched_res = par_patch_pvec_owned(heap, sched, &base_vec, &indices, 0, &|pos, _| {
-        let one_in = [input[pos]];
-        let mut one_out = [0i64];
-        let mut fail_idx = -1i64;
-        let atom = patch_fn(
-            one_in.as_ptr(),
-            one_out.as_mut_ptr(),
-            0,
-            1,
-            &raw mut fail_idx,
-        );
-        if atom >= 0 {
-            CellOutcome::FailAtom(atom as u32)
-        } else {
-            CellOutcome::Ok(one_out[0])
-        }
-    });
-    let _ = heap.release(base_vec);
-
-    let RankPatchOutcome::Applied(patched_vec) = patched_res? else {
-        return Err(LoopGenError::InvalidSpec {
-            reason: "parallel patch returned out-of-bounds outcome",
-        });
-    };
-    let out_res: Result<Vec<i64>, WavefrontError> = (|| {
-        let vref = patched_vec.as_ref(heap)?;
-        let items = heap.inspect_pvec_items(vref)?;
-        Ok(items.into_iter().map(|w| w.as_int().unwrap_or(0)).collect())
-    })();
-    let _ = heap.release(patched_vec);
-    Ok(out_res?)
 }

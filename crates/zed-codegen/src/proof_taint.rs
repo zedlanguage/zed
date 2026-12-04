@@ -199,6 +199,12 @@ fn seed_tainted_values(
         if let Some(reg) = module.regions.get(fdef.body) {
             if func_guarded[fid.index()] {
                 mark_slice(&reg.results, boxed, work);
+            } else {
+                for &rvid in &reg.results {
+                    if is_atom_union(module, rvid) {
+                        mark(rvid, boxed, work);
+                    }
+                }
             }
             for &pvid in &reg.params {
                 if is_untyped_any(module, pvid) {
@@ -267,6 +273,15 @@ fn is_untyped_any(module: &ZirModule, vid: ValueId) -> bool {
     module
         .edge_fact(vid)
         .is_none_or(|f| matches!(f.ty, ZirType::Unknown))
+}
+
+fn is_atom_union(module: &ZirModule, vid: ValueId) -> bool {
+    module.edge_fact(vid).is_some_and(|f| {
+        matches!(
+            &f.ty,
+            ZirType::Union(arms) if arms.iter().any(|t| matches!(t, ZirType::Atom(_)))
+        )
+    })
 }
 
 fn is_static_bool(module: &ZirModule, vid: ValueId) -> bool {

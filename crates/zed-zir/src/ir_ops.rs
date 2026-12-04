@@ -236,6 +236,14 @@ pub enum PrimOp {
     JoinDiff,
     /// N-way leapfrog join, interval overlap join, or range-algebra join `(flags, c0, c1, ...)` (`R3-02b2`).
     JoinNWay,
+    /// Single-pass Value-Hole TRMC constructor allocation with zeroed/`Unit` hole slot
+    /// `(desc_const, field_0, ...) -> cell`, where `desc_const` is `0` (`Tuple`), `1` (`Array`),
+    /// or `#atom` (`AtomPayload`) (`design/05-01 §2.4.3`).
+    BoxAllocZeroed,
+    /// Single-pass Value-Hole TRMC write-once hole fill `(hole_cell, slot_idx, child_val) -> ()`,
+    /// borrowing `hole_cell` and transferring one owned reference of `child_val` into the unfilled
+    /// `Unit` slot (`design/05-01 §2.4.3`).
+    WriteHoleSlot,
 }
 
 impl PrimOp {
@@ -276,7 +284,8 @@ impl PrimOp {
             | Self::RangeSlice
             | Self::SeqSlice
             | Self::SeqRangeSummary
-            | Self::JoinDiff => PrimArity::Exact(3),
+            | Self::JoinDiff
+            | Self::WriteHoleSlot => PrimArity::Exact(3),
             Self::TupleMake
             | Self::ArrayMake
             | Self::RecordMake
@@ -285,7 +294,7 @@ impl PrimOp {
             | Self::BytesMake
             | Self::SeqMake => PrimArity::AtLeast(0),
             Self::AtomWrap(_) => PrimArity::AtLeast(1),
-            Self::Reindex | Self::SeqSort => PrimArity::AtLeast(2),
+            Self::Reindex | Self::SeqSort | Self::BoxAllocZeroed => PrimArity::AtLeast(2),
             Self::SeqSliceByKey | Self::PrefixScan | Self::Join3 | Self::JoinNWay => {
                 PrimArity::AtLeast(3)
             }

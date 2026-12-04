@@ -160,16 +160,42 @@ fn fill_verified_if_unknown(
 
 fn indep_alloc_layout(module: &ZirModule, nid: NodeId) -> Option<ReuseLayout> {
     let node = module.nodes.get(nid)?;
-    let in_len =
-        u32::try_from(module.node_inputs(nid).map_or(0, <[ValueId]>::len)).unwrap_or(u32::MAX);
+    let inputs = module.node_inputs(nid).unwrap_or(&[]);
+    let in_len = u32::try_from(inputs.len()).unwrap_or(u32::MAX);
     match node.kind {
         NodeKind::Prim(PrimOp::TupleMake) => Some(ReuseLayout::Tuple(in_len)),
         NodeKind::Prim(PrimOp::ArrayMake) => Some(ReuseLayout::Array(in_len)),
         NodeKind::Prim(PrimOp::AtomWrap(_)) if in_len == 1 => Some(ReuseLayout::AtomPayload),
+        NodeKind::Prim(PrimOp::BoxAllocZeroed) => indep_box_alloc_layout(module, inputs),
         NodeKind::Prim(PrimOp::RangeMake { .. } | PrimOp::RangeMakeOpen | PrimOp::RangeSlice) => {
             Some(ReuseLayout::Range)
         }
         NodeKind::Lambda { .. } => Some(ReuseLayout::Closure(in_len)),
+        _ => None,
+    }
+}
+
+fn indep_box_alloc_layout(module: &ZirModule, inputs: &[ValueId]) -> Option<ReuseLayout> {
+    let &[desc_val, ref fields @ ..] = inputs else {
+        return None;
+    };
+    let field_count = u32::try_from(fields.len()).unwrap_or(u32::MAX);
+    let ValueOrigin::NodeOutput {
+        node: desc_nid,
+        index: 0,
+    } = module.values.get(desc_val)?.origin
+    else {
+        return None;
+    };
+    let NodeKind::Const(cid) = module.nodes.get(desc_nid)?.kind else {
+        return None;
+    };
+    match module.const_val(cid)? {
+        crate::ir::ConstVal::Int(n) if n.is_zero() => Some(ReuseLayout::Tuple(field_count)),
+        crate::ir::ConstVal::Int(n) if n.to_i64() == Some(1) => {
+            Some(ReuseLayout::Array(field_count))
+        }
+        crate::ir::ConstVal::Atom(_) if field_count == 1 => Some(ReuseLayout::AtomPayload),
         _ => None,
     }
 }

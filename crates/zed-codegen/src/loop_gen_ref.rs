@@ -1,9 +1,11 @@
 //! Pure sequential reference evaluators for all four [`crate::loop_gen::LoopExecPlan`]
-//! strategies (`0` `unsafe`, `R4-01b/par-seq-upd`).
+//! strategies and body-bound [`LoopBodyProgram`] loops (`0` `unsafe`).
 
 use zed_rt::{CellOutcome, WavefrontError, edit_distance_memo_pull};
 
 use crate::loop_gen::LoopGenError;
+use crate::loop_gen_body::{LoopBodyKind, LoopBodyProgram};
+use crate::loop_gen_body_ssa::eval_loop_body_ref;
 
 #[inline]
 pub(crate) fn check_stencil_threshold(
@@ -74,6 +76,53 @@ pub fn eval_direct_ring_ref(
     Ok(history[history.len() - 1].clone())
 }
 
+/// Pure reference evaluator for a body-bound ZIR `DirectRing` loop.
+pub fn eval_direct_ring_body_ref(
+    body: &LoopBodyProgram,
+    sentinels: &[Vec<i64>],
+    lookback: u32,
+    n_steps: usize,
+) -> Result<Vec<i64>, LoopGenError> {
+    if body.kind != LoopBodyKind::DirectRing {
+        return Err(LoopGenError::InvalidSpec {
+            reason: "expected DirectRing LoopBodyProgram",
+        });
+    }
+    let k = lookback as usize;
+    if k == 0 || sentinels.len() < k || sentinels[0].is_empty() {
+        return Err(LoopGenError::InvalidSpec {
+            reason: "DirectRing requires >= lookback non-empty sentinel frames",
+        });
+    }
+    let vars = sentinels[0].len();
+    if sentinels.iter().any(|r| r.len() != vars) {
+        return Err(LoopGenError::InvalidSpec {
+            reason: "DirectRing sentinel rows must have uniform width",
+        });
+    }
+    let mut history: Vec<Vec<i64>> = sentinels.to_vec();
+    for step in 0..n_steps {
+        let len = history.len();
+        let p1 = &history[len - 1];
+        let pk = &history[len - k];
+        let mut next = vec![0i64; vars];
+        for v in 0..vars {
+            match eval_loop_body_ref(body, &[p1[v], pk[v], step as i64, v as i64])? {
+                CellOutcome::Ok(val) => next[v] = val,
+                CellOutcome::FailAtom(atom_id) => {
+                    return Err(LoopGenError::Wavefront(WavefrontError::FailureAtom {
+                        wave: step,
+                        cell_idx: v,
+                        atom_id,
+                    }));
+                }
+            }
+        }
+        history.push(next);
+    }
+    Ok(history[history.len() - 1].clone())
+}
+
 /// Pure sequential reference evaluator for Corpus `#26` 1D heat-diffusion stencil
 /// across `steps` generations with deterministic leftmost failure-atom reporting.
 pub fn eval_stencil_1d_ref(
@@ -101,6 +150,40 @@ pub fn eval_stencil_1d_ref(
                 .wrapping_add(cur[hi].wrapping_mul(weights[2]));
             let val = num / divisor;
             match check_stencil_threshold(val, fail_threshold) {
+                CellOutcome::Ok(v) => next[i] = v,
+                CellOutcome::FailAtom(atom_id) => {
+                    return Err(LoopGenError::Wavefront(WavefrontError::FailureAtom {
+                        wave,
+                        cell_idx: i,
+                        atom_id,
+                    }));
+                }
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    Ok(cur)
+}
+
+/// Pure reference evaluator for a body-bound ZIR 1D stencil loop.
+pub fn eval_stencil_1d_body_ref(
+    body: &LoopBodyProgram,
+    init: &[i64],
+    steps: usize,
+) -> Result<Vec<i64>, LoopGenError> {
+    if body.kind != LoopBodyKind::Stencil1D || init.is_empty() {
+        return Err(LoopGenError::InvalidSpec {
+            reason: "expected non-empty Stencil1D LoopBodyProgram",
+        });
+    }
+    let len = init.len();
+    let mut cur = init.to_vec();
+    let mut next = vec![0i64; len];
+    for wave in 0..steps {
+        for i in 0..len {
+            let lo = i.saturating_sub(1);
+            let hi = (i + 1).min(len - 1);
+            match eval_loop_body_ref(body, &[cur[lo], cur[i], cur[hi]])? {
                 CellOutcome::Ok(v) => next[i] = v,
                 CellOutcome::FailAtom(atom_id) => {
                     return Err(LoopGenError::Wavefront(WavefrontError::FailureAtom {
@@ -162,6 +245,57 @@ pub fn eval_edit_distance_ref(a: &[u8], b: &[u8]) -> i64 {
     edit_distance_memo_pull(a, b)
 }
 
+/// Pure reference evaluator for a body-bound ZIR 2D wavefront DP loop.
+pub fn eval_wavefront_2d_body_ref(
+    body: &LoopBodyProgram,
+    a: &[u8],
+    b: &[u8],
+) -> Result<i64, LoopGenError> {
+    if body.kind != LoopBodyKind::Wavefront2D {
+        return Err(LoopGenError::InvalidSpec {
+            reason: "expected Wavefront2D LoopBodyProgram",
+        });
+    }
+    let rows = a.len() + 1;
+    let cols = b.len() + 1;
+    let mut grid = vec![0i64; rows * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            grid[r * cols + c] = if r == 0 {
+                c as i64
+            } else if c == 0 {
+                r as i64
+            } else {
+                let up = grid[(r - 1) * cols + c];
+                let left = grid[r * cols + (c - 1)];
+                let diag = grid[(r - 1) * cols + (c - 1)];
+                match eval_loop_body_ref(
+                    body,
+                    &[
+                        i64::from(a[r - 1]),
+                        i64::from(b[c - 1]),
+                        up,
+                        left,
+                        diag,
+                        r as i64,
+                        c as i64,
+                    ],
+                )? {
+                    CellOutcome::Ok(v) => v,
+                    CellOutcome::FailAtom(atom_id) => {
+                        return Err(LoopGenError::Wavefront(WavefrontError::FailureAtom {
+                            wave: r + c,
+                            cell_idx: r * cols + c,
+                            atom_id,
+                        }));
+                    }
+                }
+            };
+        }
+    }
+    Ok(grid[a.len() * cols + b.len()])
+}
+
 /// Pure sequential reference evaluator for `ParallelPatchUpdate` with deterministic
 /// leftmost failure-atom reporting.
 pub fn eval_parallel_patch_ref(
@@ -182,6 +316,32 @@ pub fn eval_parallel_patch_ref(
             }));
         }
         out.push(v.wrapping_mul(scale).wrapping_add(bias));
+    }
+    Ok(out)
+}
+
+/// Pure sequential reference evaluator for a body-bound ZIR `ParallelPatch` loop.
+pub fn eval_parallel_patch_body_ref(
+    body: &LoopBodyProgram,
+    input: &[i64],
+) -> Result<Vec<i64>, LoopGenError> {
+    if body.kind != LoopBodyKind::ParallelPatch {
+        return Err(LoopGenError::InvalidSpec {
+            reason: "expected ParallelPatch LoopBodyProgram",
+        });
+    }
+    let mut out = Vec::with_capacity(input.len());
+    for (idx, &v) in input.iter().enumerate() {
+        match eval_loop_body_ref(body, &[v, idx as i64])? {
+            CellOutcome::Ok(nv) => out.push(nv),
+            CellOutcome::FailAtom(atom_id) => {
+                return Err(LoopGenError::Wavefront(WavefrontError::FailureAtom {
+                    wave: 0,
+                    cell_idx: idx,
+                    atom_id,
+                }));
+            }
+        }
     }
     Ok(out)
 }

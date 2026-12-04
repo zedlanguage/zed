@@ -9,6 +9,7 @@ use std::path::Path;
 pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_shims",
     "rt_atoms",
+    "rt_atoms_hole",
     "rt_arith",
     "rt_cmp",
     "rt_coll",
@@ -120,6 +121,7 @@ pub mod abi_map {
         pub added: u32,
         pub collision: u32,
         pub boundary: u32,
+        pub fuel_exhausted: u32,
     }
 }
 "#;
@@ -182,6 +184,7 @@ export_shim!(zed_jit_atom_payload_owned => rt_atoms::zed_jit_atom_payload_owned 
 export_shim!(zed_jit_atom_is => rt_atoms::zed_jit_atom_is : (c: *mut RtContext, wt: u64, wp: u64, id: u32) -> u8);
 export_shim!(zed_jit_user_atom_id => rt_atoms::zed_jit_user_atom_id : (c: *mut RtContext, wt: u64, wp: u64) -> i64);
 export_shim!(zed_jit_translate_port_word => rt_atoms::zed_jit_translate_port_word : (a: *const AtomTable, wt: u64, wp: u64) -> Word);
+export_shim!(zed_jit_write_hole_slot_owned => rt_atoms_hole::zed_jit_write_hole_slot_owned : (c: *mut RtContext, a: *const AtomTable, ht: u64, hp: u64, it: u64, ip: u64, vt: u64, vp: u64) -> Word);
 export_shim!(zed_jit_record_make_owned => rt_atoms::zed_jit_record_make_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
 export_shim!(zed_jit_record_make_reuse_owned => rt_atoms::zed_jit_record_make_reuse_owned : (c: *mut RtContext, a: *const AtomTable, ot: u64, op: u64, p: *const Word, l: usize) -> Word);
 export_shim!(zed_jit_record_get_owned => rt_atoms::zed_jit_record_get_owned : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64, f: u32) -> Word);

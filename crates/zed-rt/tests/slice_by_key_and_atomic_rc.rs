@@ -592,7 +592,7 @@ fn rt_slice_and_atomic_rc_pmu_scaling_benchmarks() -> TestRes {
             OLOGN_MAX_RATIO,
         );
 
-        // 3. Negative control: O(n) entry scan over PMap MUST exceed O(log n) 2.0x gate!
+        // 3. Negative control: O(n) entry scan over PMap MUST exceed O(log n) 2.0x limit!
         let r_neg_scan = check_scaling_allocating(
             "rt_pmap_linear_scan_negative_control",
             2_048,

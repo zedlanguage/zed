@@ -31,7 +31,7 @@ use super::pair::{
     prove_static_uniqueness,
 };
 use super::trmc::region_has_self_call;
-use super::trmc_purity::verify_trmc_two_phase_structure;
+use super::trmc_purity::verify_trmc_single_pass_structure;
 use super::{
     ClosureAllocMode, FrameCallableSite, MAX_NONESCAPING_PARAM_BITS, REFCOUNT_FRAME,
     ReuseDispatchKind, ReuseLoopError, ReuseLoopPlan, ReuseSitePlan, TrmcHoleOp, TrmcLoweredFunc,
@@ -424,17 +424,23 @@ fn verify_trmc_funcs(
         if tf.hole_field_index >= layout_arity(tf.constructor_layout) {
             return Err(bad("hole_field_index out of range for constructor_layout"));
         }
-        if tf.zero_init_op != TrmcHoleOp::FrameStackCapture
-            || tf.write_hole_op != TrmcHoleOp::ReverseReconstruct
+        if tf.zero_init_op != TrmcHoleOp::BoxAllocZeroed
+            || tf.write_hole_op != TrmcHoleOp::WriteHoleSlot
             || !tf.abort_drop_safe
         {
             return Err(bad(
-                "pure-SSA ZIR TRMC must record FrameStackCapture, ReverseReconstruct, and abort_drop_safe",
+                "single-pass Value-Hole TRMC must record BoxAllocZeroed, WriteHoleSlot, and abort_drop_safe",
             ));
         }
-        if !verify_trmc_two_phase_structure(module, func.body, tb1, tf.constructor_layout) {
+        if !verify_trmc_single_pass_structure(
+            module,
+            func.body,
+            tf.theta_node,
+            tb1,
+            tf.constructor_layout,
+        ) {
             return Err(bad(
-                "TRMC lowered body does not match Phase-1 frame capture and Phase-2 reconstruction layout",
+                "TRMC lowered body does not match single-pass BoxAllocZeroed and WriteHoleSlot layout",
             ));
         }
         if region_has_self_call(module, tf.func, func.body) {

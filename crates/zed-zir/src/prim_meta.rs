@@ -1,7 +1,8 @@
 //! Centralized metadata, codec tags, S-expression names, Perceus slot
 //! ownership rules, and allocation uniqueness flags for [`PrimOp`].
 
-use crate::ir::PrimOp;
+use crate::ir::{ConstVal, NodeId, NodeKind, PrimOp, ValueOrigin, ZirModule};
+use crate::rc_reuse::ReuseLayout;
 
 /// Returns the `(binary_tag, text_name)` pair for every payload-free [`PrimOp`],
 /// or `None` for the five payload-carrying primitives (`TupleGet`, `AtomWrap`,
@@ -98,6 +99,8 @@ const fn prim_ext_simple_meta(op: PrimOp) -> Option<(u8, &'static str)> {
         PrimOp::Join3 => Some((85, "join3")),
         PrimOp::JoinDiff => Some((86, "join-diff")),
         PrimOp::JoinNWay => Some((87, "join-nway")),
+        PrimOp::BoxAllocZeroed => Some((88, "box-alloc-zeroed")),
+        PrimOp::WriteHoleSlot => Some((89, "write-hole-slot")),
         _ => None,
     }
 }
@@ -195,6 +198,8 @@ const fn prim_from_ext_tag(tag: u8) -> Option<PrimOp> {
         85 => Some(PrimOp::Join3),
         86 => Some(PrimOp::JoinDiff),
         87 => Some(PrimOp::JoinNWay),
+        88 => Some(PrimOp::BoxAllocZeroed),
+        89 => Some(PrimOp::WriteHoleSlot),
         _ => None,
     }
 }
@@ -292,6 +297,8 @@ fn prim_from_ext_text(name: &str) -> Option<PrimOp> {
         "join3" => Some(PrimOp::Join3),
         "join-diff" => Some(PrimOp::JoinDiff),
         "join-nway" => Some(PrimOp::JoinNWay),
+        "box-alloc-zeroed" => Some(PrimOp::BoxAllocZeroed),
+        "write-hole-slot" => Some(PrimOp::WriteHoleSlot),
         _ => None,
     }
 }
@@ -315,8 +322,41 @@ pub(crate) const fn prim_consumes_slot(op: PrimOp, slot: usize) -> bool {
         | PrimOp::SetMake
         | PrimOp::SetInsert => true,
         PrimOp::ArraySet => slot == 0 || slot == 2,
+        PrimOp::BoxAllocZeroed => slot >= 1,
+        PrimOp::WriteHoleSlot => slot == 2,
         PrimOp::MapRemove | PrimOp::SetRemove => slot == 0,
         _ => false,
+    }
+}
+
+/// Derives the static [`ReuseLayout`] of a [`PrimOp::BoxAllocZeroed`] node from
+/// its descriptor constant (`0` -> `Tuple`, `1` -> `Array`, `#atom` -> `AtomPayload`).
+#[must_use]
+pub(crate) fn box_alloc_zeroed_layout(
+    module: &ZirModule,
+    nid: NodeId,
+    in_len: u32,
+) -> Option<ReuseLayout> {
+    if in_len < 2 {
+        return None;
+    }
+    let field_count = in_len - 1;
+    let desc_val = *module.node_inputs(nid)?.first()?;
+    let ValueOrigin::NodeOutput {
+        node: desc_nid,
+        index: 0,
+    } = module.values.get(desc_val)?.origin
+    else {
+        return None;
+    };
+    let NodeKind::Const(cid) = module.nodes.get(desc_nid)?.kind else {
+        return None;
+    };
+    match module.const_val(cid)? {
+        ConstVal::Int(n) if n.is_zero() => Some(ReuseLayout::Tuple(field_count)),
+        ConstVal::Int(n) if n.to_i64() == Some(1) => Some(ReuseLayout::Array(field_count)),
+        ConstVal::Atom(_) if field_count == 1 => Some(ReuseLayout::AtomPayload),
+        _ => None,
     }
 }
 

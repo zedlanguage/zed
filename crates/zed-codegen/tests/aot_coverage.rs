@@ -217,6 +217,7 @@ fn dwarf5_left_edge_and_no_lp_units_port_caps_roundtrip_and_failed_archive_build
     for f in [
         "rt_shims.rs",
         "rt_atoms.rs",
+        "rt_atoms_hole.rs",
         "rt_arith.rs",
         "rt_cmp.rs",
         "rt_coll.rs",

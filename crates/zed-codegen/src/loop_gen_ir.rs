@@ -1,6 +1,7 @@
 //! Pure Cranelift SSA IR builders (`0` `unsafe`) for all four [`LoopExecPlan`]
 //! lowering strategies (`DirectRingBuffer`, `Unswitched1DStencil`,
-//! `Skewed2DWavefront`, `ParallelPatchUpdate`).
+//! `Skewed2DWavefront`, `ParallelPatchUpdate`), compiling bound ZIR
+//! [`LoopBodyProgram`] regions directly to native SSA when attached.
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
@@ -8,6 +9,9 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+
+use crate::loop_gen_body::LoopBodyProgram;
+use crate::loop_gen_body_ssa::{FailSink, emit_body_ssa};
 
 pub(crate) fn init_i64_sig(sig: &mut Signature, param_count: usize) {
     for _ in 0..param_count {
@@ -28,9 +32,13 @@ fn store_i64_elem(b: &mut FunctionBuilder<'_>, base: Value, idx: Value, val: Val
     b.ins().store(MachMemFlags::trusted(), val, addr, 0);
 }
 
-/// Emits `(prev1_ptr, prev_k_ptr, out_ptr, step, n_vars) -> 0` implementing a
-/// guarded `k`-frame ring recurrence (`out[v] = prev1[v] + prev_k[v] + step + v + 1`).
-pub(crate) fn build_direct_ring_ir(func: &mut Function, target_cfg: TargetFrontendConfig) {
+/// Emits `(prev1_ptr, prev_k_ptr, out_ptr, step, n_vars) -> 0` implementing either
+/// the bound ZIR `DirectRing` body or the canonical guarded `k`-frame ring recurrence.
+pub(crate) fn build_direct_ring_ir(
+    func: &mut Function,
+    target_cfg: TargetFrontendConfig,
+    body_prog: Option<&LoopBodyProgram>,
+) {
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(func, &mut fb_ctx);
     let entry = b.create_block();
@@ -57,10 +65,14 @@ pub(crate) fn build_direct_ring_ir(func: &mut Function, target_cfg: TargetFronte
     b.seal_block(body);
     let v1 = load_i64_elem(&mut b, prev1, idx);
     let vk = load_i64_elem(&mut b, prevk, idx);
-    let sum1 = b.ins().iadd(v1, vk);
-    let sum2 = b.ins().iadd(sum1, step);
     let v_plus1 = b.ins().iadd_imm_s(idx, 1);
-    let next_val = b.ins().iadd(sum2, v_plus1);
+    let next_val = if let Some(prog) = body_prog {
+        emit_body_ssa(&mut b, prog, &[v1, vk, step, idx], FailSink::None)
+    } else {
+        let sum1 = b.ins().iadd(v1, vk);
+        let sum2 = b.ins().iadd(sum1, step);
+        b.ins().iadd(sum2, v_plus1)
+    };
     store_i64_elem(&mut b, out_ptr, idx, next_val);
     b.ins().jump(header, &[BlockArg::Value(v_plus1)]);
     b.seal_block(header);
@@ -74,14 +86,13 @@ pub(crate) fn build_direct_ring_ir(func: &mut Function, target_cfg: TargetFronte
 /// Emits `(prev_ptr, out_ptr, start, end, fail_idx_out) -> atom_or_neg1` for the
 /// **100% branchless interior** of a three-region boundary-unswitched 1D stencil
 /// (`design/05-03 §6.4(2)`): zero bounds checks occur inside `start..end`.
-/// Returns `-1` on success or `i64::from(atom_id)` (`>= 0`, lossless for all `u32`
-/// including `0`) on failure.
 pub(crate) fn build_stencil_1d_interior_ir(
     func: &mut Function,
     target_cfg: TargetFrontendConfig,
     weights: [i64; 3],
     divisor: i64,
     fail_threshold: Option<(i64, u32)>,
+    body_prog: Option<&LoopBodyProgram>,
 ) {
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(func, &mut fb_ctx);
@@ -92,7 +103,6 @@ pub(crate) fn build_stencil_1d_interior_ir(
 
     let ps = b.block_params(entry);
     let (prev_ptr, out_ptr, start, end, fail_idx_out) = (ps[0], ps[1], ps[2], ps[3], ps[4]);
-    let div_v = b.ins().iconst(types::I64, divisor);
     let ok_sentinel = b.ins().iconst(types::I64, -1);
 
     let header = b.create_block();
@@ -115,8 +125,42 @@ pub(crate) fn build_stencil_1d_interior_ir(
     let vl = load_i64_elem(&mut b, prev_ptr, idx_m1);
     let vc = load_i64_elem(&mut b, prev_ptr, idx);
     let vr = load_i64_elem(&mut b, prev_ptr, idx_p1);
-    let val = emit_weighted_3pt(&mut b, vl, vc, vr, weights, div_v);
+    let val = if let Some(prog) = body_prog {
+        emit_body_ssa(
+            &mut b,
+            prog,
+            &[vl, vc, vr],
+            FailSink::LoopExit {
+                exit_blk: exit,
+                fail_idx_out,
+                idx_val: idx,
+            },
+        )
+    } else {
+        let div_v = b.ins().iconst(types::I64, divisor);
+        let raw = emit_weighted_3pt(&mut b, vl, vc, vr, weights, div_v);
+        emit_stencil_threshold_check(&mut b, raw, fail_threshold, exit, fail_idx_out, idx);
+        raw
+    };
+    store_i64_elem(&mut b, out_ptr, idx, val);
+    b.ins().jump(header, &[BlockArg::Value(idx_p1)]);
+    b.seal_block(header);
 
+    b.switch_to_block(exit);
+    b.seal_block(exit);
+    let ret = b.block_params(exit)[0];
+    b.ins().return_(&[ret]);
+    b.finalize(target_cfg);
+}
+
+fn emit_stencil_threshold_check(
+    b: &mut FunctionBuilder<'_>,
+    val: Value,
+    fail_threshold: Option<(i64, u32)>,
+    exit: cranelift_codegen::ir::Block,
+    fail_idx_out: Value,
+    idx: Value,
+) {
     if let Some((limit, atom_id)) = fail_threshold {
         let fail_blk = b.create_block();
         let store_blk = b.create_block();
@@ -132,24 +176,18 @@ pub(crate) fn build_stencil_1d_interior_ir(
         b.switch_to_block(store_blk);
         b.seal_block(store_blk);
     }
-    store_i64_elem(&mut b, out_ptr, idx, val);
-    b.ins().jump(header, &[BlockArg::Value(idx_p1)]);
-    b.seal_block(header);
-
-    b.switch_to_block(exit);
-    b.seal_block(exit);
-    let ret = b.block_params(exit)[0];
-    b.ins().return_(&[ret]);
-    b.finalize(target_cfg);
 }
 
-/// Emits `(prev_ptr, len, idx) -> new_val` computing clamped boundary cells
-/// (`lo = max(0, idx - 1)`, `hi = min(len - 1, idx + 1)`).
+/// Emits `(prev_ptr, len, idx, fail_atom_out) -> new_val` computing clamped boundary cells
+/// (`lo = max(0, idx - 1)`, `hi = min(len - 1, idx + 1)`), writing `-1` or `atom_id` to
+/// `*fail_atom_out`.
 pub(crate) fn build_stencil_1d_boundary_ir(
     func: &mut Function,
     target_cfg: TargetFrontendConfig,
     weights: [i64; 3],
     divisor: i64,
+    fail_threshold: Option<(i64, u32)>,
+    body_prog: Option<&LoopBodyProgram>,
 ) {
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(func, &mut fb_ctx);
@@ -159,7 +197,11 @@ pub(crate) fn build_stencil_1d_boundary_ir(
     b.seal_block(entry);
 
     let ps = b.block_params(entry);
-    let (prev_ptr, len, idx) = (ps[0], ps[1], ps[2]);
+    let (prev_ptr, len, idx, fail_atom_out) = (ps[0], ps[1], ps[2], ps[3]);
+    let neg1 = b.ins().iconst(types::I64, -1);
+    b.ins()
+        .store(MachMemFlags::trusted(), neg1, fail_atom_out, 0);
+
     let zero = b.ins().iconst(types::I64, 0);
     let last = b.ins().iadd_imm_s(len, -1);
     let lo_raw = b.ins().iadd_imm_s(idx, -1);
@@ -172,8 +214,25 @@ pub(crate) fn build_stencil_1d_boundary_ir(
     let vl = load_i64_elem(&mut b, prev_ptr, lo);
     let vc = load_i64_elem(&mut b, prev_ptr, idx);
     let vr = load_i64_elem(&mut b, prev_ptr, hi);
-    let div_v = b.ins().iconst(types::I64, divisor);
-    let val = emit_weighted_3pt(&mut b, vl, vc, vr, weights, div_v);
+    let val = if let Some(prog) = body_prog {
+        emit_body_ssa(
+            &mut b,
+            prog,
+            &[vl, vc, vr],
+            FailSink::BoundaryOut { fail_atom_out },
+        )
+    } else {
+        let div_v = b.ins().iconst(types::I64, divisor);
+        let raw = emit_weighted_3pt(&mut b, vl, vc, vr, weights, div_v);
+        if let Some((limit, atom_id)) = fail_threshold {
+            let over = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, raw, limit);
+            let atom_v = b.ins().iconst(types::I64, i64::from(atom_id));
+            let fail_out = b.ins().select(over, atom_v, neg1);
+            b.ins()
+                .store(MachMemFlags::trusted(), fail_out, fail_atom_out, 0);
+        }
+        raw
+    };
     b.ins().return_(&[val]);
     b.finalize(target_cfg);
 }
@@ -194,9 +253,13 @@ fn emit_weighted_3pt(
     b.ins().sdiv(sum1, div_v)
 }
 
-/// Emits `(a_ptr, b_ptr, grid_ptr, cols, r, c) -> dp[r, c]` implementing the
-/// Corpus `#3` Levenshtein edit-distance recurrence directly in native Cranelift SSA.
-pub(crate) fn build_edit_2d_cell_ir(func: &mut Function, target_cfg: TargetFrontendConfig) {
+/// Emits `(a_ptr, b_ptr, grid_ptr, cols, r, c) -> dp[r, c]` implementing either
+/// the bound ZIR `Wavefront2D` cell body or the Corpus `#3` Levenshtein recurrence.
+pub(crate) fn build_edit_2d_cell_ir(
+    func: &mut Function,
+    target_cfg: TargetFrontendConfig,
+    body_prog: Option<&LoopBodyProgram>,
+) {
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(func, &mut fb_ctx);
     let entry = b.create_block();
@@ -250,29 +313,38 @@ pub(crate) fn build_edit_2d_cell_ir(func: &mut Function, target_cfg: TargetFront
     let cb = b
         .ins()
         .uload8(types::I64, MachMemFlags::trusted(), b_addr, 0);
-    let neq = b.ins().icmp(IntCC::NotEqual, ca, cb);
-    let one = b.ins().iconst(types::I64, 1);
-    let zero = b.ins().iconst(types::I64, 0);
-    let cost = b.ins().select(neq, one, zero);
-
-    let del = b.ins().iadd_imm_s(up_v, 1);
-    let ins = b.ins().iadd_imm_s(left_v, 1);
-    let sub = b.ins().iadd(diag_v, cost);
-    let m1 = b.ins().smin(del, ins);
-    let best = b.ins().smin(m1, sub);
+    let best = if let Some(prog) = body_prog {
+        emit_body_ssa(
+            &mut b,
+            prog,
+            &[ca, cb, up_v, left_v, diag_v, r, c],
+            FailSink::None,
+        )
+    } else {
+        let neq = b.ins().icmp(IntCC::NotEqual, ca, cb);
+        let one = b.ins().iconst(types::I64, 1);
+        let zero = b.ins().iconst(types::I64, 0);
+        let cost = b.ins().select(neq, one, zero);
+        let del = b.ins().iadd_imm_s(up_v, 1);
+        let ins = b.ins().iadd_imm_s(left_v, 1);
+        let sub = b.ins().iadd(diag_v, cost);
+        let m1 = b.ins().smin(del, ins);
+        b.ins().smin(m1, sub)
+    };
     b.ins().return_(&[best]);
     b.finalize(target_cfg);
 }
 
-/// Emits `(in_ptr, out_ptr, start, end, fail_idx_out) -> atom_or_neg1` applying
-/// `out[i] = in[i] * scale + bias` over `start..end` with deterministic leftmost
-/// failure check on `fail_on_val` (`-1` on success, `i64::from(atom_id) >= 0` on failure).
+/// Emits `(in_ptr, out_ptr, start, end, fail_idx_out) -> atom_or_neg1` reading
+/// `in_ptr[idx]` for `idx in start..end` and writing `out_ptr[idx - start]`
+/// using either the bound ZIR `ParallelPatch` body or `in[idx] * scale + bias`.
 pub(crate) fn build_patch_range_ir(
     func: &mut Function,
     target_cfg: TargetFrontendConfig,
     scale: i64,
     bias: i64,
     fail_on_val: Option<(i64, u32)>,
+    body_prog: Option<&LoopBodyProgram>,
 ) {
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(func, &mut fb_ctx);
@@ -301,24 +373,38 @@ pub(crate) fn build_patch_range_ir(
     b.switch_to_block(body);
     b.seal_block(body);
     let cur = load_i64_elem(&mut b, in_ptr, idx);
-    if let Some((bad_in, atom_id)) = fail_on_val {
-        let fail_blk = b.create_block();
-        let ok_blk = b.create_block();
-        let is_bad = b.ins().icmp_imm_s(IntCC::Equal, cur, bad_in);
-        b.ins().brif(is_bad, fail_blk, &[], ok_blk, &[]);
+    let next = if let Some(prog) = body_prog {
+        emit_body_ssa(
+            &mut b,
+            prog,
+            &[cur, idx],
+            FailSink::LoopExit {
+                exit_blk: exit,
+                fail_idx_out,
+                idx_val: idx,
+            },
+        )
+    } else {
+        if let Some((bad_in, atom_id)) = fail_on_val {
+            let fail_blk = b.create_block();
+            let ok_blk = b.create_block();
+            let is_bad = b.ins().icmp_imm_s(IntCC::Equal, cur, bad_in);
+            b.ins().brif(is_bad, fail_blk, &[], ok_blk, &[]);
 
-        b.switch_to_block(fail_blk);
-        b.seal_block(fail_blk);
-        b.ins().store(MachMemFlags::trusted(), idx, fail_idx_out, 0);
-        let atom_v = b.ins().iconst(types::I64, i64::from(atom_id));
-        b.ins().jump(exit, &[BlockArg::Value(atom_v)]);
+            b.switch_to_block(fail_blk);
+            b.seal_block(fail_blk);
+            b.ins().store(MachMemFlags::trusted(), idx, fail_idx_out, 0);
+            let atom_v = b.ins().iconst(types::I64, i64::from(atom_id));
+            b.ins().jump(exit, &[BlockArg::Value(atom_v)]);
 
-        b.switch_to_block(ok_blk);
-        b.seal_block(ok_blk);
-    }
-    let scaled = b.ins().imul_imm_s(cur, scale);
-    let next = b.ins().iadd_imm_s(scaled, bias);
-    store_i64_elem(&mut b, out_ptr, idx, next);
+            b.switch_to_block(ok_blk);
+            b.seal_block(ok_blk);
+        }
+        let scaled = b.ins().imul_imm_s(cur, scale);
+        b.ins().iadd_imm_s(scaled, bias)
+    };
+    let out_idx = b.ins().isub(idx, start);
+    store_i64_elem(&mut b, out_ptr, out_idx, next);
     let next_i = b.ins().iadd_imm_s(idx, 1);
     b.ins().jump(header, &[BlockArg::Value(next_i)]);
     b.seal_block(header);

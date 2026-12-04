@@ -14,7 +14,7 @@ use super::clone::{
     CloneScratch, clone_region_iterative, region_topo_nodes, remap_module_metadata,
 };
 use super::emit::TrmcEmitter;
-use super::trmc_emit::emit_trmc_lowered_func;
+use super::trmc_emit::{TrmcFuncTarget, emit_trmc_lowered_func};
 use super::trmc_purity::{
     compute_func_impure_mask, node_subtree_is_total_pure, type_contains_state,
 };
@@ -352,10 +352,12 @@ pub fn lower_trmc_module(
                 &liveness,
                 &mut e,
                 cand,
-                func.body,
-                orig_reg,
-                new_body,
-                &new_params,
+                TrmcFuncTarget {
+                    orig_body: func.body,
+                    orig_reg,
+                    new_body,
+                    new_params: &new_params,
+                },
                 &mut scratch,
             );
             lowered.push(TrmcLoweredFunc {
@@ -363,8 +365,8 @@ pub fn lower_trmc_module(
                 theta_node,
                 constructor_layout: cand.constructor_layout,
                 hole_field_index: cand.hole_field_index,
-                zero_init_op: TrmcHoleOp::FrameStackCapture,
-                write_hole_op: TrmcHoleOp::ReverseReconstruct,
+                zero_init_op: TrmcHoleOp::BoxAllocZeroed,
+                write_hole_op: TrmcHoleOp::WriteHoleSlot,
                 abort_drop_safe: true,
             });
         } else {

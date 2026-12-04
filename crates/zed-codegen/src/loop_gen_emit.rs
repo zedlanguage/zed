@@ -2,8 +2,8 @@
 //! validated [`LoopGenPlan`] descriptors (`R4-01b/par-seq-upd`).
 //!
 //! Isolates `unsafe` strictly to transmuting finalized Cranelift JIT machine-code
-//! entrypoints to typed `extern "C" fn` pointers and calling them on bounds-checked
-//! Rust slices.
+//! entrypoints to `unsafe extern "C" fn` pointers invoked under explicit bounds
+//! and lifetime proofs in [`crate::loop_gen_exec`].
 
 use cranelift_codegen::ir::Function;
 use cranelift_codegen::isa::{OwnedTargetIsa, TargetFrontendConfig};
@@ -12,18 +12,22 @@ use cranelift_module::{FuncId as ClifFuncId, Linkage, Module, default_libcall_na
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use crate::loop_gen::{LoopExecPlan, LoopGenError, LoopGenPlan};
+use crate::loop_gen_body::LoopBodyProgram;
 use crate::loop_gen_ir::{
     build_direct_ring_ir, build_edit_2d_cell_ir, build_patch_range_ir,
     build_stencil_1d_boundary_ir, build_stencil_1d_interior_ir, init_i64_sig,
 };
 use crate::{OptLevel, backend_err, host_isa, host_isa_pic};
 
-pub(crate) type DirectRingFn = extern "C" fn(*const i64, *const i64, *mut i64, i64, i64) -> i64;
-pub(crate) type StencilInteriorFn = extern "C" fn(*const i64, *mut i64, i64, i64, *mut i64) -> i64;
-pub(crate) type StencilBoundaryFn = extern "C" fn(*const i64, i64, i64) -> i64;
+pub(crate) type DirectRingFn =
+    unsafe extern "C" fn(*const i64, *const i64, *mut i64, i64, i64) -> i64;
+pub(crate) type StencilInteriorFn =
+    unsafe extern "C" fn(*const i64, *mut i64, i64, i64, *mut i64) -> i64;
+pub(crate) type StencilBoundaryFn = unsafe extern "C" fn(*const i64, i64, i64, *mut i64) -> i64;
 pub(crate) type Edit2dCellFn =
-    extern "C" fn(*const u8, *const u8, *const i64, i64, i64, i64) -> i64;
-pub(crate) type PatchRangeFn = extern "C" fn(*const i64, *mut i64, i64, i64, *mut i64) -> i64;
+    unsafe extern "C" fn(*const u8, *const u8, *const i64, i64, i64, i64) -> i64;
+pub(crate) type PatchRangeFn =
+    unsafe extern "C" fn(*const i64, *mut i64, i64, i64, *mut i64) -> i64;
 
 #[derive(Clone, Copy)]
 pub(crate) enum CompiledEntry {
@@ -66,6 +70,7 @@ pub(crate) enum KernelIrKind {
     Stencil1DBoundary {
         weights: [i64; 3],
         divisor: i64,
+        fail_threshold: Option<(i64, u32)>,
     },
     Edit2dCell,
     PatchRange {
@@ -76,19 +81,24 @@ pub(crate) enum KernelIrKind {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct KernelSpec {
+pub(crate) struct KernelSpec<'a> {
     pub(crate) name: &'static str,
     pub(crate) param_count: usize,
     pub(crate) kind: KernelIrKind,
+    pub(crate) body: Option<&'a LoopBodyProgram>,
 }
 
-fn plan_kernel_specs(exec_plan: LoopExecPlan) -> (KernelSpec, Option<KernelSpec>) {
+fn plan_kernel_specs<'a>(
+    exec_plan: LoopExecPlan,
+    body: Option<&'a LoopBodyProgram>,
+) -> (KernelSpec<'a>, Option<KernelSpec<'a>>) {
     match exec_plan {
         LoopExecPlan::DirectRingBuffer { .. } => (
             KernelSpec {
                 name: "zed_loop_direct_ring",
                 param_count: 5,
                 kind: KernelIrKind::DirectRing,
+                body,
             },
             None,
         ),
@@ -106,11 +116,17 @@ fn plan_kernel_specs(exec_plan: LoopExecPlan) -> (KernelSpec, Option<KernelSpec>
                     divisor,
                     fail_threshold,
                 },
+                body,
             },
             Some(KernelSpec {
                 name: "zed_loop_stencil1d_boundary",
-                param_count: 3,
-                kind: KernelIrKind::Stencil1DBoundary { weights, divisor },
+                param_count: 4,
+                kind: KernelIrKind::Stencil1DBoundary {
+                    weights,
+                    divisor,
+                    fail_threshold,
+                },
+                body,
             }),
         ),
         LoopExecPlan::Skewed2DWavefront { .. } => (
@@ -118,6 +134,7 @@ fn plan_kernel_specs(exec_plan: LoopExecPlan) -> (KernelSpec, Option<KernelSpec>
                 name: "zed_loop_edit2d_cell",
                 param_count: 6,
                 kind: KernelIrKind::Edit2dCell,
+                body,
             },
             None,
         ),
@@ -135,35 +152,54 @@ fn plan_kernel_specs(exec_plan: LoopExecPlan) -> (KernelSpec, Option<KernelSpec>
                     bias,
                     fail_on_val,
                 },
+                body,
             },
             None,
         ),
     }
 }
 
-fn build_spec_ir(func: &mut Function, target_cfg: TargetFrontendConfig, spec: KernelSpec) {
+fn build_spec_ir(func: &mut Function, target_cfg: TargetFrontendConfig, spec: KernelSpec<'_>) {
     match spec.kind {
-        KernelIrKind::DirectRing => build_direct_ring_ir(func, target_cfg),
+        KernelIrKind::DirectRing => build_direct_ring_ir(func, target_cfg, spec.body),
         KernelIrKind::Stencil1DInterior {
             weights,
             divisor,
             fail_threshold,
-        } => build_stencil_1d_interior_ir(func, target_cfg, weights, divisor, fail_threshold),
-        KernelIrKind::Stencil1DBoundary { weights, divisor } => {
-            build_stencil_1d_boundary_ir(func, target_cfg, weights, divisor);
+        } => build_stencil_1d_interior_ir(
+            func,
+            target_cfg,
+            weights,
+            divisor,
+            fail_threshold,
+            spec.body,
+        ),
+        KernelIrKind::Stencil1DBoundary {
+            weights,
+            divisor,
+            fail_threshold,
+        } => {
+            build_stencil_1d_boundary_ir(
+                func,
+                target_cfg,
+                weights,
+                divisor,
+                fail_threshold,
+                spec.body,
+            );
         }
-        KernelIrKind::Edit2dCell => build_edit_2d_cell_ir(func, target_cfg),
+        KernelIrKind::Edit2dCell => build_edit_2d_cell_ir(func, target_cfg, spec.body),
         KernelIrKind::PatchRange {
             scale,
             bias,
             fail_on_val,
-        } => build_patch_range_ir(func, target_cfg, scale, bias, fail_on_val),
+        } => build_patch_range_ir(func, target_cfg, scale, bias, fail_on_val, spec.body),
     }
 }
 
 pub(crate) fn declare_and_define<M: Module>(
     module: &mut M,
-    spec: KernelSpec,
+    spec: KernelSpec<'_>,
 ) -> Result<ClifFuncId, crate::CodegenError> {
     let mut sig = module.make_signature();
     init_i64_sig(&mut sig, spec.param_count);
@@ -179,8 +215,9 @@ pub(crate) fn declare_and_define<M: Module>(
 pub(crate) fn lower_plan_into_module<M: Module>(
     module: &mut M,
     exec_plan: LoopExecPlan,
+    body: Option<&LoopBodyProgram>,
 ) -> Result<(ClifFuncId, Option<ClifFuncId>), crate::CodegenError> {
-    let (spec_a, spec_b) = plan_kernel_specs(exec_plan);
+    let (spec_a, spec_b) = plan_kernel_specs(exec_plan, body);
     let fid_a = declare_and_define(module, spec_a)?;
     let fid_b = match spec_b {
         Some(spec) => Some(declare_and_define(module, spec)?),
@@ -251,6 +288,9 @@ fn verified_host_isa(
         return Err(LoopGenError::DigestMismatch);
     }
     validate_exec_plan(plan.exec_plan)?;
+    if let Some(ref body) = plan.body {
+        body.validate_for_plan(plan.exec_plan)?;
+    }
     let res = if pic {
         host_isa_pic(opt)
     } else {
@@ -268,7 +308,7 @@ pub fn compile_loop_kernel_jit(
     let isa = verified_host_isa(plan, opt, false)?;
     let builder = JITBuilder::with_isa(isa, default_libcall_names());
     let mut jit = JITModule::new(builder);
-    let (fid_a, fid_b) = lower_plan_into_module(&mut jit, plan.exec_plan)?;
+    let (fid_a, fid_b) = lower_plan_into_module(&mut jit, plan.exec_plan, plan.body.as_ref())?;
     jit.finalize_definitions()
         .map_err(crate::CodegenError::from)?;
 
@@ -284,7 +324,12 @@ pub fn compile_loop_kernel_jit(
             CompiledEntry::DirectRing(f)
         }
         LoopExecPlan::Unswitched1DStencil { .. } => {
-            let ptr_b = jit.get_finalized_function(fid_b.unwrap_or(fid_a));
+            let Some(fb) = fid_b else {
+                return Err(LoopGenError::Codegen(crate::CodegenError::Backend(
+                    "Unswitched1DStencil missing finalized boundary kernel function id".to_owned(),
+                )));
+            };
+            let ptr_b = jit.get_finalized_function(fb);
             #[expect(
                 unsafe_code,
                 reason = "Cranelift JIT returns finalized entrypoints matching StencilInteriorFn and StencilBoundaryFn C-ABI signatures"
@@ -331,7 +376,7 @@ pub fn emit_loop_kernel_object(plan: &LoopGenPlan, opt: OptLevel) -> Result<Vec<
     let builder = ObjectBuilder::new(isa, "zed_loop_kernel", default_libcall_names())
         .map_err(crate::CodegenError::from)?;
     let mut obj = ObjectModule::new(builder);
-    let _ = lower_plan_into_module(&mut obj, plan.exec_plan)?;
+    let _ = lower_plan_into_module(&mut obj, plan.exec_plan, plan.body.as_ref())?;
     obj.finish()
         .emit()
         .map_err(backend_err)
@@ -343,7 +388,7 @@ pub fn emit_loop_kernel_object(plan: &LoopGenPlan, opt: OptLevel) -> Result<Vec<
 pub fn dump_loop_kernel_clif(plan: &LoopGenPlan) -> Result<String, LoopGenError> {
     let isa = verified_host_isa(plan, OptLevel::Speed, false)?;
     let target_cfg = isa.frontend_config();
-    let (spec_a, spec_b) = plan_kernel_specs(plan.exec_plan);
+    let (spec_a, spec_b) = plan_kernel_specs(plan.exec_plan, plan.body.as_ref());
     let mut out = String::new();
     for spec in [Some(spec_a), spec_b].into_iter().flatten() {
         let mut func = Function::new();

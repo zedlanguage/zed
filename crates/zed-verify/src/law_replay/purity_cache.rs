@@ -276,6 +276,7 @@ fn prim_pure_total_with_table(
         P::MapGet | P::MapInverse | P::RangeGet | P::RangeSlice => false,
         P::SeqSlice | P::SeqSliceByKey | P::SeqChunkBy | P::SeqRangeSummary => false,
         P::PrefixScan | P::JoinDiff | P::JoinNWay => false,
+        P::BoxAllocZeroed | P::WriteHoleSlot => false,
     }
 }
 

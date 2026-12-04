@@ -14,7 +14,8 @@ pub(crate) const fn prim_aliases_slot(op: PrimOp, slot: usize) -> bool {
         return false;
     }
     match op {
-        PrimOp::ArraySet => slot == 0 || slot == 2,
+        PrimOp::ArraySet | PrimOp::WriteHoleSlot => slot == 0 || slot == 2,
+        PrimOp::BoxAllocZeroed => slot >= 1,
         PrimOp::JoinDiff => slot == 0 || slot == 1,
         PrimOp::SeqSort => slot == 0 || slot >= 2,
         PrimOp::SeqSliceByKey => slot == 0 || slot >= 4,

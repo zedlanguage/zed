@@ -4,7 +4,7 @@
 //! `R4-01b/par-seq-upd`).
 
 use thiserror::Error;
-use zed_hash::{Digest, Domain, Hasher};
+use zed_hash::Digest;
 use zed_intern::Interner;
 use zed_rt::{
     DpDep2D, SkewSchedule2D, StencilDep1D, StencilHalo1D, WavefrontError, plan_wavefront_skew_2d,
@@ -18,16 +18,26 @@ use zed_zir::{
 
 use crate::CodegenError;
 
+pub use crate::loop_gen_body::{
+    BodyBinOp, BodyInst, BodyUnOp, LOOP_BODY_HASH_TAG, LoopBodyKind, LoopBodyProgram,
+    ZirLoopBodyRef, compute_loop_body_digest, compute_loop_gen_digest,
+    compute_loop_gen_digest_with_body,
+};
+pub use crate::loop_gen_body_extract::{classify_loop_body_exec_plan, extract_loop_body};
+pub use crate::loop_gen_body_ssa::eval_loop_body_ref;
 pub use crate::loop_gen_emit::{
     CompiledLoopKernel, compile_loop_kernel_jit, dump_loop_kernel_clif, emit_loop_kernel_object,
 };
 pub use crate::loop_gen_exec::{
-    exec_direct_ring_jit, exec_edit_distance_jit, exec_parallel_patch_jit, exec_stencil_1d_jit,
-    exec_stencil_1d_step_in_ring, exec_stencil_2d_jit,
+    exec_direct_ring_jit, exec_stencil_1d_jit, exec_stencil_1d_step_in_ring,
+};
+pub use crate::loop_gen_exec_par::{
+    exec_edit_distance_jit, exec_parallel_patch_jit, exec_stencil_2d_jit,
 };
 pub use crate::loop_gen_ref::{
-    eval_direct_ring_ref, eval_edit_distance_ref, eval_parallel_patch_ref, eval_stencil_1d_ref,
-    eval_stencil_2d_ref,
+    eval_direct_ring_body_ref, eval_direct_ring_ref, eval_edit_distance_ref,
+    eval_parallel_patch_body_ref, eval_parallel_patch_ref, eval_stencil_1d_body_ref,
+    eval_stencil_1d_ref, eval_stencil_2d_ref, eval_wavefront_2d_body_ref,
 };
 
 /// Domain-separation version tag for [`LoopGenPlan`] α-invariant BLAKE3 digests.
@@ -177,21 +187,29 @@ pub struct LoopGenPlan {
     pub frame_digest: Digest,
     /// Optional verified α-invariant digest of the source [`PatchPlan`] or [`SplicePlan`].
     pub patch_digest: Option<Digest>,
+    /// Optional validated ZIR scalar loop body bound directly into native codegen.
+    pub body: Option<LoopBodyProgram>,
     /// Framed `Domain::Zir` BLAKE3-256 digest of this plan.
     pub digest: Digest,
 }
 
 impl LoopGenPlan {
-    /// Returns `true` iff `self.digest` matches [`compute_loop_gen_digest`].
+    /// Returns `true` iff `self.digest` (and any attached body digest) verifies cleanly.
     #[must_use]
     pub fn verify_digest(&self) -> bool {
-        self.digest
-            == compute_loop_gen_digest(
-                self.exec_plan,
-                self.theta_digest,
-                self.frame_digest,
-                self.patch_digest,
-            )
+        let body_ok = self
+            .body
+            .as_ref()
+            .is_none_or(LoopBodyProgram::verify_digest);
+        body_ok
+            && self.digest
+                == compute_loop_gen_digest_with_body(
+                    self.exec_plan,
+                    self.theta_digest,
+                    self.frame_digest,
+                    self.patch_digest,
+                    self.body.as_ref().map(|b| b.digest),
+                )
     }
 }
 
@@ -220,6 +238,7 @@ pub fn classify_loop_exec_plan(
         theta_digest: theta.digest,
         frame_digest: frames.digest,
         patch_digest,
+        body: None,
         digest,
     })
 }
@@ -385,95 +404,4 @@ fn classify_parallel_patch(
         bias,
         fail_on_val,
     })
-}
-
-/// Computes the deterministic framed `Domain::Zir` BLAKE3-256 digest of a [`LoopGenPlan`].
-#[must_use]
-pub fn compute_loop_gen_digest(
-    exec_plan: LoopExecPlan,
-    theta_digest: Digest,
-    frame_digest: Digest,
-    patch_digest: Option<Digest>,
-) -> Digest {
-    let mut h = Hasher::new(Domain::Zir);
-    h.write_str(LOOP_GEN_HASH_TAG);
-    h.write_bytes(theta_digest.as_bytes());
-    h.write_bytes(frame_digest.as_bytes());
-    h.write_option(patch_digest.as_ref(), |h, d| h.write_bytes(d.as_bytes()));
-    match exec_plan {
-        LoopExecPlan::DirectRingBuffer {
-            var_count,
-            max_lookback,
-            sentinel_depth,
-            peeled_steps,
-        } => {
-            h.write_u8(1);
-            h.write_u64(var_count as u64);
-            h.write_u32(max_lookback);
-            h.write_u32(sentinel_depth);
-            h.write_u32(peeled_steps);
-        }
-        LoopExecPlan::Unswitched1DStencil {
-            width,
-            halo,
-            weights,
-            divisor,
-            fail_threshold,
-        } => {
-            h.write_u8(2);
-            h.write_u64(width as u64);
-            h.write_u32(halo.max_lookback);
-            h.write_u64(halo.left_halo as u64);
-            h.write_u64(halo.right_halo as u64);
-            for w in weights {
-                h.write_u64(w as u64);
-            }
-            h.write_u64(divisor as u64);
-            h.write_option(fail_threshold.as_ref(), |h, &(lim, atom)| {
-                h.write_u64(lim as u64);
-                h.write_u32(atom);
-            });
-        }
-        LoopExecPlan::Skewed2DWavefront {
-            rows,
-            cols,
-            schedule,
-        } => {
-            h.write_u8(3);
-            h.write_u64(rows as u64);
-            h.write_u64(cols as u64);
-            h.write_u64(schedule.a as u64);
-            h.write_u64(schedule.b as u64);
-            h.write_u64(schedule.min_wave_step as u64);
-            h.write_u64(schedule.tile_rows as u64);
-            h.write_u64(schedule.tile_cols as u64);
-        }
-        LoopExecPlan::ParallelPatchUpdate {
-            len,
-            target,
-            scale,
-            bias,
-            fail_on_val,
-        } => {
-            h.write_u8(4);
-            h.write_u64(len as u64);
-            h.write_u8(target_tag(target));
-            h.write_u64(scale as u64);
-            h.write_u64(bias as u64);
-            h.write_option(fail_on_val.as_ref(), |h, &(bad, atom)| {
-                h.write_u64(bad as u64);
-                h.write_u32(atom);
-            });
-        }
-    }
-    h.finish()
-}
-
-const fn target_tag(target: PatchTargetKind) -> u8 {
-    match target {
-        PatchTargetKind::Map => 1,
-        PatchTargetKind::RankArray => 2,
-        PatchTargetKind::Seq => 3,
-        PatchTargetKind::FunctionOverride => 4,
-    }
 }

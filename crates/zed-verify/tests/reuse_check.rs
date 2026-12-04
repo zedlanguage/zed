@@ -183,8 +183,8 @@ fn reuse_check_accepts_noop_alias_writeback_and_trmc_transitions() -> TestRes {
     let trmc_before = build_trmc_map_module(&mut interner, 7)?;
     let (trmc_after, trmc_funcs) = lower_trmc_module(&trmc_before)?;
     assert_eq!(trmc_funcs.len(), 1);
-    assert_eq!(trmc_funcs[0].zero_init_op, TrmcHoleOp::FrameStackCapture);
-    assert_eq!(trmc_funcs[0].write_hole_op, TrmcHoleOp::ReverseReconstruct);
+    assert_eq!(trmc_funcs[0].zero_init_op, TrmcHoleOp::BoxAllocZeroed);
+    assert_eq!(trmc_funcs[0].write_hole_op, TrmcHoleOp::WriteHoleSlot);
     let (plan_t, rc_t) = plan_reuse_loop_with_trmc(&trmc_after, trmc_funcs, &interner)?;
     let cert_t = sign_cert(&trmc_before, &trmc_after, &plan_t, &interner, false)?;
     let rep_t = verify_reuse_opt_cert(
@@ -302,9 +302,9 @@ fn reuse_check_rejects_forged_hole_ops_cert_tampers_and_invalid_zir() -> TestRes
     let (plan, rc) = plan_reuse_loop_with_trmc(&trmc_after, trmc_funcs.clone(), &interner)?;
     let cert = sign_cert(&trmc_before, &trmc_after, &plan, &interner, true)?;
 
-    // 1. Forged `BoxAllocZeroed` / `WriteHoleSlot` on pure-SSA TRMC loop -> ReuseLoop error.
-    trmc_funcs[0].zero_init_op = TrmcHoleOp::BoxAllocZeroed;
-    trmc_funcs[0].write_hole_op = TrmcHoleOp::WriteHoleSlot;
+    // 1. Forged `FrameStackCapture` / `ReverseReconstruct` on single-pass Value-Hole TRMC loop -> ReuseLoop error.
+    trmc_funcs[0].zero_init_op = TrmcHoleOp::FrameStackCapture;
+    trmc_funcs[0].write_hole_op = TrmcHoleOp::ReverseReconstruct;
     let mut forged_hole_plan = plan.clone();
     forged_hole_plan.trmc_funcs = trmc_funcs;
     forged_hole_plan.digest = compute_reuse_loop_digest(&forged_hole_plan, &trmc_after, &interner)?;

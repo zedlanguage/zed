@@ -16,11 +16,14 @@ use serde::Deserialize;
 mod cov;
 mod cov_json;
 mod hygiene;
+mod hygiene_prose;
 mod plan_dag;
 mod plan_dag_validate;
 
 #[cfg(test)]
 mod cov_tests;
+#[cfg(test)]
+mod hygiene_prose_tests;
 #[cfg(test)]
 mod main_tests;
 #[cfg(test)]
@@ -184,6 +187,7 @@ pub(crate) fn check_workspace_dag(root: &Path) -> Result<usize> {
         bail!("clippy.toml must not configure `ignore-interior-mutability` exemptions");
     }
     hygiene::check_interior_mutability(&member_dirs)?;
+    hygiene_prose::check_banned_prose(&member_dirs)?;
     Ok(manifests.len())
 }
 

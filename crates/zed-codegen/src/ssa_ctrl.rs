@@ -9,12 +9,11 @@ use zed_zir::{FuncId, IdSpan, NodeId, RegionId, ValueId};
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::proof_opts::NodeOptInfo;
-use crate::ssa_ctrl_branch::{emit_theta_cond_branch, find_gamma_node, lower_gamma_selector};
+use crate::ssa_ctrl_branch::{find_gamma_node, lower_gamma_selector};
 use crate::ssa_lower::{FuncLowerCtx, lower_region, lower_region_outcome};
+use crate::ssa_lower_ext::{emit_direct_call_or_fueled, emit_theta_branch_with_fuel};
 pub use crate::ssa_ports::emit_port_call;
-use crate::ssa_restitute::{
-    compute_call_restitute_mask, emit_else_unhandled_drops, emit_extra_callee_tag_drops,
-};
+use crate::ssa_restitute::{emit_else_unhandled_drops, emit_extra_callee_tag_drops};
 use crate::tail_lower::{
     RegionOutcome, append_merge_params, finish_lazy_merge, jump_to_lazy_merge, jump_with_results,
     unpack_block_results,
@@ -159,6 +158,10 @@ pub fn emit_theta<M: Module>(
     for (&pvid, val) in body_params.iter().zip(carried) {
         fl.set_val(pvid, val);
     }
+    fl.mctx
+        .ext
+        .active_frame_slots
+        .init_scope_slots(&mut fl.builder, body);
 
     let body_res = lower_region(fl, body)?;
     let (&cond_val, next_carried) =
@@ -166,16 +169,17 @@ pub fn emit_theta<M: Module>(
 
     let exit_blk = fl.builder.create_block();
     append_merge_params(&mut fl.builder, exit_blk, &out_reprs);
-    emit_theta_cond_branch(
+    emit_theta_branch_with_fuel(
         fl,
         body,
         cond_val,
         next_carried,
+        &body_params,
         &param_reprs,
         &out_reprs,
         header_blk,
         exit_blk,
-    );
+    )?;
     fl.builder.seal_block(header_blk);
 
     fl.builder.switch_to_block(exit_blk);
@@ -462,20 +466,7 @@ pub fn emit_direct_apply<M: Module>(
         convert_repr(&mut fl.builder, v, prepr).push_values(&mut call_args);
     }
 
-    let target_clif_id = if let Some(mask_val) = compute_call_restitute_mask(fl, nid)
-        && let Some(&rest_id) = fl.mctx.rest_funcs.get(&fid)
-    {
-        call_args.push(mask_val);
-        rest_id
-    } else {
-        fmeta.clif_id
-    };
-    let callee_ref = fl
-        .mctx
-        .clif
-        .declare_func_in_func(target_clif_id, fl.builder.func);
-    let call = fl.builder.ins().call(callee_ref, &call_args);
-    let raw_res = fl.builder.inst_results(call).to_vec();
+    let raw_res = emit_direct_call_or_fueled(fl, nid, fid, fmeta, inputs, call_args, &ret_reprs)?;
 
     let mut pos = 0;
     let mut out = Vec::with_capacity(outputs.len());

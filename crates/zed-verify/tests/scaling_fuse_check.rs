@@ -2,7 +2,7 @@
 //! Hardware-PMU `1x -> 8x` scaling benchmarks for `zed-verify::fuse_check`:
 //! 1. Vertical multi-pipeline fusion audit (`O(V + E)`).
 //! 2. Horizontal multi-consumer cluster fusion audit (`O(V + E)`).
-//! 3. Explicit quadratic negative control proving the PMU scaling gate fails on `O(n^2)`.
+//! 3. Explicit quadratic negative control proving the PMU scaling check fails on `O(n^2)`.
 
 use std::hint::black_box;
 
@@ -620,7 +620,7 @@ fn fuse_check_pmu_linear_scaling_and_quadratic_negative_control()
     )?;
     assert_linear(&uninv_kp);
 
-    // Explicit quadratic negative control proving the PMU scaling gate catches O(n^2) blowups!
+    // Explicit quadratic negative control proving the PMU scaling check catches O(n^2) blowups!
     let quad = check_scaling(
         "fuse_check_quadratic_negative_control",
         200,
@@ -638,7 +638,7 @@ fn fuse_check_pmu_linear_scaling_and_quadratic_negative_control()
     );
     assert!(
         quad.is_err(),
-        "quadratic negative control must be rejected by PMU scaling gate"
+        "quadratic negative control must be rejected by PMU scaling check"
     );
     Ok(())
 }

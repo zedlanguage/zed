@@ -85,6 +85,9 @@ pub fn alloc_layout(module: &ZirModule, nid: NodeId) -> Option<ReuseLayout> {
         NodeKind::Prim(PrimOp::TupleMake) => Some(ReuseLayout::Tuple(in_len)),
         NodeKind::Prim(PrimOp::ArrayMake) => Some(ReuseLayout::Array(in_len)),
         NodeKind::Prim(PrimOp::AtomWrap(_)) if in_len == 1 => Some(ReuseLayout::AtomPayload),
+        NodeKind::Prim(PrimOp::BoxAllocZeroed) => {
+            crate::prim_meta::box_alloc_zeroed_layout(module, nid, in_len)
+        }
         NodeKind::Prim(PrimOp::RangeMake { .. } | PrimOp::RangeMakeOpen | PrimOp::RangeSlice) => {
             Some(ReuseLayout::Range)
         }
@@ -458,7 +461,6 @@ fn remove_indices(ops: &mut Vec<RcOp>, indices: &mut [usize]) {
         !drop_this
     });
 }
-
 /// Runs Perceus in-place reuse pairing across all regions in postorder.
 #[expect(
     clippy::too_many_arguments,

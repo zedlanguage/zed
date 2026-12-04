@@ -10,7 +10,7 @@ use crate::CodegenError;
 use crate::abi_map::make_sig;
 use crate::coll_ops::{CollRtSymbols, declare_coll_rt_symbols, register_coll_rt_symbols};
 use crate::join_ops::{JoinRtSymbols, declare_join_rt_symbols, register_join_rt_symbols};
-use crate::{rt_arith, rt_atoms, rt_restitute, rt_shims};
+use crate::{rt_arith, rt_atoms, rt_atoms_hole, rt_restitute, rt_shims};
 
 /// Declared Cranelift `FuncId` handles for `zed_rt_*` and `zed_jit_*` runtime calls.
 #[derive(Clone, Copy, Debug)]
@@ -119,6 +119,8 @@ pub struct RtSymbols {
     pub pvec_pop_restitute: ClifFuncId,
     /// `zed_jit_translate_port_word(atoms, w) -> Word`
     pub translate_port_word: ClifFuncId,
+    /// `zed_jit_write_hole_slot_owned(ctx, atoms, cell, idx, child) -> Word` (§2.4.3)
+    pub write_hole_slot: ClifFuncId,
     /// `R3-01` persistent collection, `Bytes`, and `Range` runtime symbols.
     pub coll: CollRtSymbols,
     /// `R3-02b2` ordered `PamSeq`, prefix-scan, and join runtime symbols.
@@ -248,6 +250,11 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
         WORD,
     ),
     ("zed_jit_translate_port_word", &[I64, I64, I64], WORD),
+    (
+        "zed_jit_write_hole_slot_owned",
+        &[I64, I64, I64, I64, I64, I64, I64, I64],
+        WORD,
+    ),
 ];
 
 /// Registers every `zed_rt_*` and `zed_jit_*` symbol into `builder` for Cranelift JIT.
@@ -332,6 +339,7 @@ fn register_jit_atom_arith_symbols(builder: &mut JITBuilder) {
         zed_jit_const_str,
         zed_jit_translate_port_word,
     ]);
+    reg_syms!(builder, rt_atoms_hole => [zed_jit_write_hole_slot_owned]);
     reg_syms!(builder, rt_arith => [
         zed_jit_const_bigint,
         zed_jit_const_rat,
@@ -402,6 +410,7 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         pvec_set_restitute: ids[49],
         pvec_pop_restitute: ids[50],
         translate_port_word: ids[51],
+        write_hole_slot: ids[52],
         coll: declare_coll_rt_symbols(module)?,
         join: declare_join_rt_symbols(module)?,
     })

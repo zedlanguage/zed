@@ -282,15 +282,10 @@ pub(crate) unsafe extern "C" fn zed_jit_closure_reuse_owned(
 ) -> Word {
     // SAFETY: JIT caller provides valid `ctx`, `atoms`, live `old`, and `(ptr, len)` capture slice.
     unsafe {
-        let at = atoms_ref(atoms);
-        let old = Word::from_raw_parts(old_tag, old_payload);
-        let (Some(c), Some(caps)) = (ctx_mut(ctx), slice_from_raw(ptr, len)) else {
-            return Word::atom(at.type_mismatch);
-        };
-        let out = or_atom(c.heap.alloc_closure(fn_ptr, arity, caps), at.alloc_failed);
-        let _ = c.heap.dec_rc(old);
-        release_items(c, caps);
-        out
+        if let Some(c) = ctx_mut(ctx) {
+            let _ = c.heap.dec_rc(Word::from_raw_parts(old_tag, old_payload));
+        }
+        zed_jit_closure_new_owned(ctx, atoms, fn_ptr, arity, ptr, len)
     }
 }
 

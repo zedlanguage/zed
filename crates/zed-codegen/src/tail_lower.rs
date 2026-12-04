@@ -12,10 +12,11 @@ use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_ctrl::{emit_else_handle_outcome, emit_gamma_outcome};
-use crate::ssa_entry::{
-    FuncMeta, emit_rc_ops, emit_stack_guard_prologue, finish_top_func_body, func_specialized_sig,
-};
+use crate::ssa_entry::{FuncMeta, emit_rc_ops};
 use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx};
+use crate::ssa_lower_ext::{
+    build_top_func_ir, emit_tail_jump_frame_and_fuel, finish_top_func_define, top_func_signature,
+};
 use crate::ssa_share::{emit_node_promotions, emit_region_exit_promotions};
 use crate::tail_call::{
     FuncTailPlan, analyze_func_tail_calls, region_has_non_tail_calls, value_needs_rc,
@@ -52,6 +53,7 @@ pub(crate) struct BorrowedLoopSlot {
 /// Active loop-header state threaded through [`FuncLowerCtx`] while lowering
 /// a top-level function with at least one self-tail-call.
 pub(crate) struct TailLoopState {
+    pub(crate) body_rid: RegionId,
     pub(crate) header_blk: Block,
     pub(crate) param_reprs: Vec<ValRepr>,
     pub(crate) borrowed_slots: Vec<BorrowedLoopSlot>,
@@ -110,6 +112,7 @@ pub(crate) fn unpack_block_results(
 pub(crate) fn enter_tail_loop_header(
     builder: &mut FunctionBuilder<'_>,
     opt: &ModuleOptPlan,
+    body_rid: RegionId,
     param_vids: &[ValueId],
     val_map: &mut FuncValMap,
     tail_plan: FuncTailPlan,
@@ -150,6 +153,7 @@ pub(crate) fn enter_tail_loop_header(
         }
     }
     Ok(Some(TailLoopState {
+        body_rid,
         header_blk,
         param_reprs,
         borrowed_slots,
@@ -267,7 +271,7 @@ fn emit_self_tail_jump<M: Module>(
     emit_node_promotions(fl, nid);
     emit_region_exit_promotions(fl, rid);
     let next_args = fl.vals(inputs);
-    let (header_blk, mut jump_reprs, borrowed_slots, mut cleanups) = {
+    let (body_rid, header_blk, mut jump_reprs, borrowed_slots, mut cleanups) = {
         let tl = crate::need(fl.tail_loop.as_ref(), "missing tail loop state")?;
         let ops: Vec<RcOp> = tl
             .cleanup_stack
@@ -276,6 +280,7 @@ fn emit_self_tail_jump<M: Module>(
             .flat_map(|frame| frame.iter().copied())
             .collect();
         (
+            tl.body_rid,
             tl.header_blk,
             tl.param_reprs.clone(),
             tl.borrowed_slots.clone(),
@@ -312,6 +317,8 @@ fn emit_self_tail_jump<M: Module>(
             emit_conditional_drop(fl, slot.owned_flag, slot.param_vid);
         }
     }
+    let param_count = jump_reprs.len() - borrowed_slots.len();
+    emit_tail_jump_frame_and_fuel(fl, body_rid, param_count, &jump_vals, &borrowed_slots);
     jump_with_results(&mut fl.builder, header_blk, &jump_vals, &jump_reprs);
     Ok(RegionOutcome::TailJumped)
 }
@@ -407,10 +414,13 @@ pub(crate) fn define_top_function<M: Module>(
     let tail_plan = analyze_func_tail_calls(mctx.zir, mctx.rc, mctx.opt, meta.zir_id, meta.body);
     let tail_count = tail_plan.tail_call_count();
     mctx.tail_calls_lowered += tail_count;
+    let (sig, fuel_worker) = top_func_signature(mctx, meta);
     let needs_stack_guard = region_has_non_tail_calls(mctx.zir, mctx.opt, meta.body, &tail_plan);
-    if needs_stack_guard && (result_reprs.len() != 1 || result_reprs[0] != ValRepr::BoxedWord) {
+    if (needs_stack_guard || fuel_worker.is_some())
+        && (result_reprs.len() != 1 || result_reprs[0] != ValRepr::BoxedWord)
+    {
         return Err(CodegenError::Backend(
-            "stack-guarded function must return a single boxed word".to_owned(),
+            "stack-guarded or fueled function must return a single boxed word".to_owned(),
         ));
     }
     let target_cfg = mctx.clif.target_config();
@@ -420,55 +430,19 @@ pub(crate) fn define_top_function<M: Module>(
         SourceLoc::default()
     };
     let mut ctx = mctx.clif.make_context();
-    ctx.func.signature = func_specialized_sig(mctx.zir, mctx.opt, mctx.clif, meta.body);
-    {
-        let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
-        builder.set_srcloc(init_loc);
-        let entry = builder.create_block();
-        builder.append_block_params_for_function_params(entry);
-        builder.switch_to_block(entry);
-        builder.seal_block(entry);
-        let raw_params = builder.block_params(entry).to_vec();
-        let ctx_val = raw_params[0];
-        let mut val_map = mctx.take_val_map();
-        let mut pos = 1usize;
-        for &pvid in &param_vids {
-            val_map.insert(
-                pvid,
-                SsaVal::from_slice(mctx.opt.repr(pvid), &raw_params, &mut pos)?,
-            );
-        }
-        if needs_stack_guard {
-            emit_stack_guard_prologue(
-                mctx,
-                &mut builder,
-                ctx_val,
-                meta.body,
-                &param_vids,
-                &val_map,
-                None,
-            );
-        }
-        let tail_loop =
-            enter_tail_loop_header(&mut builder, mctx.opt, &param_vids, &mut val_map, tail_plan)?;
-        let fl = FuncLowerCtx {
-            mctx,
-            builder,
-            ctx_val,
-            val_map,
-            tail_loop,
-            restitute_mask: None,
-        };
-        finish_top_func_body(fl, meta.body, &result_reprs, needs_stack_guard, target_cfg)?;
-    }
-    finalize_top_function(mctx, meta, tail_count, &mut ctx)
-}
-
-fn finalize_top_function<M: Module>(
-    mctx: &mut LowerModuleCtx<'_, M>,
-    meta: FuncMeta,
-    tail_count: usize,
-    ctx: &mut cranelift_codegen::Context,
-) -> Result<(), CodegenError> {
-    crate::code_inspect::define_and_capture_top(mctx, meta, tail_count, ctx)
+    ctx.func.signature = sig;
+    build_top_func_ir(
+        mctx,
+        meta,
+        &param_vids,
+        &result_reprs,
+        tail_plan,
+        fuel_worker,
+        needs_stack_guard,
+        init_loc,
+        target_cfg,
+        &mut ctx,
+        fb_ctx,
+    )?;
+    finish_top_func_define(mctx, meta, fuel_worker, tail_count, &mut ctx, fb_ctx)
 }

@@ -21,6 +21,7 @@ use crate::ssa_coll::{
     emit_word_seq_alloc,
 };
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot};
 use crate::ssa_restitute::has_dismantle_take;
 
 /// Encodes a scalar/boxed [`PrimOp`] into its compact C-ABI `u32` opcode for
@@ -65,8 +66,14 @@ pub fn prim_opcode(op: PrimOp) -> Result<u32, CodegenError> {
         P::RangeGet | P::RangeContains | P::RangeSlice | P::Reindex | P::Group => None,
         P::Discard | P::MapInverse | P::MapImage | P::Classes | P::SeqMake => None,
         P::SeqConcat | P::SeqSlice | P::SeqSliceByKey | P::SeqSort | P::SeqChunkBy => None,
-        P::SeqRangeSummary | P::SeqOrderedValues | P::PrefixScan | P::Join3 => None,
-        P::JoinDiff | P::JoinNWay => None,
+        P::SeqRangeSummary
+        | P::SeqOrderedValues
+        | P::PrefixScan
+        | P::Join3
+        | P::JoinDiff
+        | P::JoinNWay
+        | P::BoxAllocZeroed
+        | P::WriteHoleSlot => None,
     };
     code.ok_or_else(|| {
         CodegenError::Backend(format!(
@@ -199,6 +206,8 @@ pub fn emit_prim<M: Module>(
             emit_record_get(fl, inputs, sym.0, out_repr, has_dismantle_take(fl, nid))
         }
         PrimOp::RecordWith(sym) => emit_record_with(fl, inputs, sym.0, out_repr),
+        PrimOp::BoxAllocZeroed => emit_box_alloc_zeroed(fl, inputs, opt.reuse_from)?,
+        PrimOp::WriteHoleSlot => emit_write_hole_slot(fl, inputs, out_repr)?,
         _ => {
             if let Some(res) = try_emit_r3_coll_prim(fl, nid, op, inputs, out_repr, opt.reuse_from)
             {
@@ -472,28 +481,17 @@ fn try_fast_bool_binop<M: Module>(
     b: Value,
 ) -> Option<SsaVal> {
     let bdr = &mut fl.builder;
-    match op {
-        PrimOp::And => Some(SsaVal::Bool(bdr.ins().band(a, b))),
-        PrimOp::Or => Some(SsaVal::Bool(bdr.ins().bor(a, b))),
-        PrimOp::Xor => Some(SsaVal::Bool(bdr.ins().bxor(a, b))),
-        PrimOp::Eq => Some(SsaVal::Bool(bdr.ins().icmp(IntCC::Equal, a, b))),
-        PrimOp::Ne => Some(SsaVal::Bool(bdr.ins().icmp(IntCC::NotEqual, a, b))),
-        PrimOp::Lt => Some(SsaVal::Bool(bdr.ins().icmp(IntCC::UnsignedLessThan, a, b))),
-        PrimOp::Le => Some(SsaVal::Bool(bdr.ins().icmp(
-            IntCC::UnsignedLessThanOrEqual,
-            a,
-            b,
-        ))),
-        PrimOp::Gt => Some(SsaVal::Bool(bdr.ins().icmp(
-            IntCC::UnsignedGreaterThan,
-            a,
-            b,
-        ))),
-        PrimOp::Ge => Some(SsaVal::Bool(bdr.ins().icmp(
-            IntCC::UnsignedGreaterThanOrEqual,
-            a,
-            b,
-        ))),
-        _ => None,
-    }
+    let cc = match op {
+        PrimOp::And => return Some(SsaVal::Bool(bdr.ins().band(a, b))),
+        PrimOp::Or => return Some(SsaVal::Bool(bdr.ins().bor(a, b))),
+        PrimOp::Xor => return Some(SsaVal::Bool(bdr.ins().bxor(a, b))),
+        PrimOp::Eq => IntCC::Equal,
+        PrimOp::Ne => IntCC::NotEqual,
+        PrimOp::Lt => IntCC::UnsignedLessThan,
+        PrimOp::Le => IntCC::UnsignedLessThanOrEqual,
+        PrimOp::Gt => IntCC::UnsignedGreaterThan,
+        PrimOp::Ge => IntCC::UnsignedGreaterThanOrEqual,
+        _ => return None,
+    };
+    Some(SsaVal::Bool(bdr.ins().icmp(cc, a, b)))
 }

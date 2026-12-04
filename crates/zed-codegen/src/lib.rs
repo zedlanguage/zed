@@ -16,10 +16,14 @@ pub mod join_ops;
 mod lib_tests;
 pub mod lld_link;
 pub mod loop_gen;
+mod loop_gen_body;
+mod loop_gen_body_extract;
+mod loop_gen_body_ssa;
 mod loop_gen_emit;
 #[cfg(test)]
 mod loop_gen_emit_tests;
 mod loop_gen_exec;
+mod loop_gen_exec_par;
 mod loop_gen_ir;
 mod loop_gen_ref;
 pub mod match_gen;
@@ -33,6 +37,7 @@ pub mod rt_archive;
 mod rt_archive_src;
 pub mod rt_arith;
 pub mod rt_atoms;
+mod rt_atoms_hole;
 pub mod rt_cmp;
 pub mod rt_coll;
 pub mod rt_coll_map;
@@ -79,6 +84,9 @@ pub mod ssa_ctrl;
 mod ssa_ctrl_branch;
 mod ssa_entry;
 pub mod ssa_lower;
+mod ssa_lower_ext;
+mod ssa_lower_frame;
+mod ssa_lower_fuel;
 mod ssa_ports;
 pub mod ssa_prim;
 mod ssa_restitute;
@@ -109,12 +117,16 @@ pub use dwarf5::{DecodedLineEntry, DwarfSummary, inspect_dwarf5_lines};
 pub use jit::{JitConfig, JitModule};
 pub use lld_link::{LinkConfig, LinkedBinary, link_executable, link_executable_with_cache};
 pub use loop_gen::{
-    CompiledLoopKernel, LOOP_GEN_HASH_TAG, LoopDependenceSpec, LoopExecPlan, LoopGenError,
-    LoopGenPlan, classify_loop_exec_plan, compile_loop_kernel_jit, compute_loop_gen_digest,
-    dump_loop_kernel_clif, emit_loop_kernel_object, eval_direct_ring_ref, eval_edit_distance_ref,
-    eval_parallel_patch_ref, eval_stencil_1d_ref, eval_stencil_2d_ref, exec_direct_ring_jit,
-    exec_edit_distance_jit, exec_parallel_patch_jit, exec_stencil_1d_jit,
-    exec_stencil_1d_step_in_ring, exec_stencil_2d_jit,
+    BodyBinOp, BodyInst, BodyUnOp, CompiledLoopKernel, LOOP_BODY_HASH_TAG, LOOP_GEN_HASH_TAG,
+    LoopBodyKind, LoopBodyProgram, LoopDependenceSpec, LoopExecPlan, LoopGenError, LoopGenPlan,
+    ZirLoopBodyRef, classify_loop_body_exec_plan, classify_loop_exec_plan, compile_loop_kernel_jit,
+    compute_loop_body_digest, compute_loop_gen_digest, compute_loop_gen_digest_with_body,
+    dump_loop_kernel_clif, emit_loop_kernel_object, eval_direct_ring_body_ref,
+    eval_direct_ring_ref, eval_edit_distance_ref, eval_loop_body_ref, eval_parallel_patch_body_ref,
+    eval_parallel_patch_ref, eval_stencil_1d_body_ref, eval_stencil_1d_ref, eval_stencil_2d_ref,
+    eval_wavefront_2d_body_ref, exec_direct_ring_jit, exec_edit_distance_jit,
+    exec_parallel_patch_jit, exec_stencil_1d_jit, exec_stencil_1d_step_in_ring,
+    exec_stencil_2d_jit, extract_loop_body,
 };
 pub use match_gen::{
     SwitchPlanSummary, analyze_module_switch_plans, dump_module_clif,
@@ -122,7 +134,7 @@ pub use match_gen::{
 };
 pub use obj_emit::{
     AotConfig, AotObject, AotOutputMode, COMPILER_SYMBOL_DENYLIST, ElfSectionSummary,
-    check_standalone_elf, decode_port_caps, emit_module_object,
+    check_standalone_elf, decode_port_caps, emit_module_object, emit_module_object_with_fuel,
     emit_module_object_with_share_roots, encode_port_caps, find_disallowed_symbols,
     inspect_elf_summary, list_elf_symbols,
 };
@@ -133,6 +145,7 @@ pub use rt_archive::{
     ensure_runtime_archive,
 };
 pub use rt_archive_src::ARCHIVE_RT_MODULES;
+pub use ssa_lower_fuel::FuelLimits;
 pub use ssa_share::{analyze_and_verify_share_plan, derive_share_roots};
 pub use tail_call::{FuncTailPlan, analyze_func_tail_calls};
 

@@ -8,14 +8,14 @@ use zed_hash::FastHashMap;
 use zed_intern::Interner;
 use zed_span::Span;
 use zed_zir::{
-    ApplyTarget, FuncId, ModuleRcPlan, NodeId, NodeKind, RegionId, SharePlan, ShareRoots,
+    ApplyTarget, FuncId, ModuleRcPlan, NodeId, NodeKind, PrimOp, RegionId, SharePlan, ShareRoots,
     ShareStats, ValueId, ZirModule,
 };
 
 use crate::CodegenError;
 use crate::abi_map::{AtomTable, ConstBlobPool, RtSymbols, SsaVal, ValRepr, convert_repr};
 use crate::closure_gen::{
-    LambdaMeta, declare_lambdas, define_lambda_function, emit_indirect_apply, emit_lambda_alloc,
+    LambdaMeta, declare_lambdas, define_lambda_function, emit_indirect_apply,
 };
 use crate::proof_opts::{ModuleOptPlan, NodeOptInfo};
 use crate::ssa_ctrl::{
@@ -24,6 +24,9 @@ use crate::ssa_ctrl::{
 pub use crate::ssa_ctrl_branch::FuncValMap;
 pub use crate::ssa_entry::{FuncDebugInfo, FuncMeta};
 use crate::ssa_entry::{declare_top_funcs, define_entry_wrapper, emit_rc_ops, intern_blob_in_func};
+use crate::ssa_lower_ext::{LowerExtState, enter_lambda_frame_scope, lower_lambda_node};
+use crate::ssa_lower_frame::drop_frame_scope_slots;
+use crate::ssa_lower_fuel::FuelLimits;
 use crate::ssa_prim::{emit_const, emit_const_scalar, emit_prim};
 use crate::ssa_restitute::{declare_restitute_funcs, define_restitute_funcs, emit_region_refills};
 use crate::ssa_share::{ShareLowerIndex, emit_node_promotions, emit_region_exit_promotions};
@@ -40,6 +43,8 @@ pub struct LoweredModule {
     pub debug_funcs: Vec<FuncDebugInfo>,
     /// Count of self-recursive tail calls lowered to zero-frame loop jumps.
     pub tail_calls_lowered: usize,
+    /// Count of non-escaping lambdas lowered as zero-alloc stack `FrameCallable`s.
+    pub frame_callables_lowered: usize,
     /// `true` when the module compiled at least one `NodeKind::Lambda` trampoline.
     pub has_lambdas: bool,
     /// `true` when the module contains at least one `ApplyTarget::Indirect` site.
@@ -96,6 +101,8 @@ pub struct LowerModuleCtx<'a, M: Module> {
     pub tail_calls_lowered: usize,
     /// Reusable per-function SSA value binding scratch table.
     pub(crate) val_map_scratch: FuncValMap,
+    /// Per-module `FrameCallable` stack-slot and `@fuel(n)` lowering state.
+    pub(crate) ext: LowerExtState,
 }
 
 impl<M: Module> LowerModuleCtx<'_, M> {
@@ -170,6 +177,7 @@ pub(crate) struct LowerOpts<'a> {
     pub(crate) share_roots: Option<&'a ShareRoots>,
     pub(crate) strict_share: bool,
     pub(crate) inspect: Option<crate::code_inspect::InspectCapture>,
+    pub(crate) fuel_limits: Option<&'a FuelLimits>,
 }
 
 type LowerInnerOut = (
@@ -263,15 +271,14 @@ pub(crate) fn lower_module_inner<M: Module>(
     let share = ShareLowerIndex::build(zir, opts.share_roots, opts.strict_share)?;
     let funcs = declare_top_funcs(zir, opt, clif)?;
     let rest_funcs = declare_restitute_funcs(zir, rc, opt, clif)?;
+    let ext = LowerExtState::build(zir, rc, opt, &rest_funcs, opts.fuel_limits, atoms, clif)?;
     let (lambda_list, lambdas) = declare_lambdas(zir, clif)?;
     let has_lambdas = !lambda_list.is_empty();
     let has_indirect_apply = zir.nodes.iter_enumerated().any(|(_, n)| {
-        matches!(
-            n.kind,
-            NodeKind::Apply {
-                target: ApplyTarget::Indirect
+        n.kind
+            == NodeKind::Apply {
+                target: ApplyTarget::Indirect,
             }
-        )
     });
     let mut mctx = LowerModuleCtx {
         zir,
@@ -296,6 +303,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         inspect_capture: opts.inspect,
         tail_calls_lowered: 0,
         val_map_scratch: FuncValMap::with_len(zir.values.len()),
+        ext,
     };
     let mut fb_ctx = FunctionBuilderContext::new();
     let func_metas: Vec<FuncMeta> = mctx.funcs.iter().map(|(_, &m)| m).collect();
@@ -303,8 +311,10 @@ pub(crate) fn lower_module_inner<M: Module>(
         define_top_function(&mut mctx, *meta, &mut fb_ctx)?;
         define_entry_wrapper(&mut mctx, *meta, &mut fb_ctx)?;
     }
+    mctx.ext.clear_func();
     define_restitute_funcs(&mut mctx, &func_metas, &mut fb_ctx)?;
     for lmeta in lambda_list {
+        mctx.ext.clear_func();
         define_lambda_function(&mut mctx, lmeta, &mut fb_ctx)?;
     }
     let (dump, inspect) = (mctx.clif_dump.unwrap_or_default(), mctx.inspect_capture);
@@ -314,6 +324,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         blobs: mctx.blobs,
         debug_funcs: mctx.debug_funcs,
         tail_calls_lowered: mctx.tail_calls_lowered,
+        frame_callables_lowered: mctx.ext.frame_index.lowered_count,
         has_lambdas,
         has_indirect_apply,
         share_plan,
@@ -336,24 +347,14 @@ pub(crate) fn lower_region_outcome<M: Module>(
     rid: RegionId,
     in_tail: bool,
 ) -> Result<RegionOutcome, CodegenError> {
-    let entry_ops = fl
-        .mctx
-        .rc
-        .region(rid)
-        .map_or(&[][..], |r| &r.entry_ops)
-        .to_vec();
-    let node_order = fl
-        .mctx
-        .rc
-        .region(rid)
-        .map_or(&[][..], |r| &r.node_order)
-        .to_vec();
-    let exit_ops = fl
-        .mctx
-        .rc
-        .region(rid)
-        .map_or(&[][..], |r| &r.exit_ops)
-        .to_vec();
+    let (entry_ops, node_order, exit_ops) =
+        fl.mctx.rc.region(rid).map_or_else(Default::default, |r| {
+            (
+                r.entry_ops.clone(),
+                r.node_order.clone(),
+                r.exit_ops.clone(),
+            )
+        });
     let region_results = fl
         .mctx
         .zir
@@ -368,6 +369,8 @@ pub(crate) fn lower_region_outcome<M: Module>(
     } else {
         None
     };
+
+    let is_lambda_root = enter_lambda_frame_scope(fl, rid);
 
     emit_rc_ops(fl, rid, &entry_ops, None);
     emit_region_refills(fl, rid);
@@ -385,6 +388,9 @@ pub(crate) fn lower_region_outcome<M: Module>(
     }
     emit_region_exit_promotions(fl, rid);
     emit_rc_ops(fl, rid, &exit_ops, None);
+    if is_lambda_root {
+        drop_frame_scope_slots(fl, rid);
+    }
     Ok(RegionOutcome::Value(fl.vals(&region_results)))
 }
 
@@ -393,8 +399,14 @@ fn lower_node<M: Module>(
     rid: RegionId,
     nid: NodeId,
 ) -> Result<(), CodegenError> {
+    let kind = fl
+        .mctx
+        .zir
+        .nodes
+        .get(nid)
+        .map_or(NodeKind::Return, |n| n.kind);
     let opt = fl.mctx.opt.node(nid);
-    if opt.is_dead {
+    if opt.is_dead && !matches!(kind, NodeKind::Prim(PrimOp::WriteHoleSlot)) {
         return Ok(());
     }
     if fl.mctx.record_debug
@@ -404,12 +416,6 @@ fn lower_node<M: Module>(
         let loc = fl.mctx.alloc_srcloc(sp);
         fl.builder.set_srcloc(loc);
     }
-    let kind = fl
-        .mctx
-        .zir
-        .nodes
-        .get(nid)
-        .map_or(NodeKind::Return, |n| n.kind);
     let inputs = fl.mctx.zir.node_inputs(nid).unwrap_or(&[]).to_vec();
     let outputs = fl.mctx.zir.node_outputs(nid).unwrap_or(&[]).to_vec();
     let nops = fl.mctx.rc.node(nid).cloned().unwrap_or_default();
@@ -457,9 +463,7 @@ fn lower_node_kind<M: Module>(
     match kind {
         NodeKind::Const(cid) => emit_const(fl, cid, first_repr).map(|v| vec![v]),
         NodeKind::Prim(op) => emit_prim(fl, nid, op, inputs, first_repr, opt).map(|v| vec![v]),
-        NodeKind::Lambda { .. } => {
-            emit_lambda_alloc(fl, nid, inputs, opt.reuse_from).map(|v| vec![v])
-        }
+        NodeKind::Lambda { .. } => lower_lambda_node(fl, nid, inputs, opt.reuse_from),
         NodeKind::Apply {
             target: ApplyTarget::Direct(fid),
         } => emit_direct_apply(fl, nid, fid, inputs, outputs),

@@ -192,36 +192,45 @@ const fn prim_is_total_pure(op: PrimOp) -> bool {
     )
 }
 
-/// Verifies that a pure-SSA lowered TRMC function actually contains a Phase-1
-/// `ArrayPush` frame capture inside `phase1_body` and a terminal Phase-2 `Gamma`
-/// reconstructing `expected_layout`.
-pub(crate) fn verify_trmc_two_phase_structure(
+/// Verifies that a single-pass Value-Hole TRMC lowered function returns directly
+/// from its single `theta_node` (no second Phase-2 reconstruction `Theta`) and
+/// emits both a layout-matching [`PrimOp::BoxAllocZeroed`] and [`PrimOp::WriteHoleSlot`]
+/// inside `theta_body`.
+pub(crate) fn verify_trmc_single_pass_structure(
     module: &ZirModule,
     func_body: RegionId,
-    phase1_body: RegionId,
+    theta_node: NodeId,
+    theta_body: RegionId,
     expected_layout: ReuseLayout,
 ) -> bool {
-    if !region_contains_prim(module, phase1_body, |op| op == PrimOp::ArrayPush) {
+    let Some(freg) = module.regions.get(func_body) else {
+        return false;
+    };
+    let Some(&ret_val) = freg.results.first() else {
+        return false;
+    };
+    let ret_from_theta = matches!(
+        module.values.get(ret_val).map(|v| v.origin),
+        Some(ValueOrigin::NodeOutput { node, .. }) if node == theta_node
+    );
+    if !ret_from_theta {
         return false;
     }
-    let Some(&ret_val) = module
-        .regions
-        .get(func_body)
-        .and_then(|r| r.results.first())
-    else {
+    let theta_count = freg
+        .nodes
+        .iter()
+        .filter(|&&nid| {
+            matches!(
+                module.nodes.get(nid).map(|n| n.kind),
+                Some(NodeKind::Theta { .. })
+            )
+        })
+        .count();
+    if theta_count != 1 {
         return false;
-    };
-    let Some(ValueOrigin::NodeOutput {
-        node: ret_gamma, ..
-    }) = module.values.get(ret_val).map(|v| v.origin)
-    else {
-        return false;
-    };
-    let Some(NodeKind::Gamma { branches }) = module.nodes.get(ret_gamma).map(|n| n.kind) else {
-        return false;
-    };
-    let brs = module.gamma_branches(branches).unwrap_or(&[]);
-    brs.len() == 2 && region_contains_ctor_layout(module, brs[1], expected_layout)
+    }
+    region_contains_box_alloc_layout(module, theta_body, expected_layout)
+        && region_contains_prim(module, theta_body, |op| op == PrimOp::WriteHoleSlot)
 }
 
 fn region_contains_prim(module: &ZirModule, root: RegionId, pred: impl Fn(PrimOp) -> bool) -> bool {
@@ -243,7 +252,7 @@ fn region_contains_prim(module: &ZirModule, root: RegionId, pred: impl Fn(PrimOp
     false
 }
 
-fn region_contains_ctor_layout(
+fn region_contains_box_alloc_layout(
     module: &ZirModule,
     root: RegionId,
     expected_layout: ReuseLayout,
@@ -252,15 +261,14 @@ fn region_contains_ctor_layout(
     let mut child_buf = Vec::new();
     while let Some(rid) = stack.pop() {
         for &nid in &module.regions.as_slice()[rid.index()].nodes {
-            if alloc_layout(module, nid) == Some(expected_layout) {
+            let kind = module.nodes.as_slice()[nid.index()].kind;
+            if kind == NodeKind::Prim(PrimOp::BoxAllocZeroed)
+                && alloc_layout(module, nid) == Some(expected_layout)
+            {
                 return true;
             }
             child_buf.clear();
-            let _ = collect_child_regions(
-                module,
-                module.nodes.as_slice()[nid.index()].kind,
-                &mut child_buf,
-            );
+            let _ = collect_child_regions(module, kind, &mut child_buf);
             stack.extend_from_slice(&child_buf);
         }
     }

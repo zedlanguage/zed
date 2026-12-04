@@ -16,11 +16,13 @@ fn exercise_module_errors<M: Module>(module: &mut M) {
         name: "zed_loop_direct_ring",
         param_count: 5,
         kind: KernelIrKind::DirectRing,
+        body: None,
     };
     let bad_sig = KernelSpec {
         name: "zed_loop_direct_ring",
         param_count: 3,
         kind: KernelIrKind::DirectRing,
+        body: None,
     };
     assert!(declare_and_define(module, spec_a).is_ok());
     assert!(declare_and_define(module, spec_a).is_err());
@@ -44,7 +46,7 @@ fn exercise_module_errors<M: Module>(module: &mut M) {
             .declare_function("zed_loop_stencil1d_boundary", Linkage::Export, &wrong_bnd)
             .is_ok()
     );
-    assert!(lower_plan_into_module(module, stencil_plan).is_err());
+    assert!(lower_plan_into_module(module, stencil_plan, None).is_err());
 
     let ring_plan = LoopExecPlan::DirectRingBuffer {
         var_count: 2,
@@ -52,7 +54,7 @@ fn exercise_module_errors<M: Module>(module: &mut M) {
         sentinel_depth: 0,
         peeled_steps: 0,
     };
-    assert!(lower_plan_into_module(module, ring_plan).is_err());
+    assert!(lower_plan_into_module(module, ring_plan, None).is_err());
 }
 
 #[test]

@@ -92,6 +92,7 @@ fn forged_plan(exec_plan: LoopExecPlan) -> LoopGenPlan {
         theta_digest: z,
         frame_digest: z,
         patch_digest: None,
+        body: None,
         digest,
     }
 }
@@ -512,5 +513,46 @@ fn forged_plans_wrong_2d_kernel_and_ragged_sentinels_fail_closed() -> TestResult
         eval_direct_ring_ref(&[vec![1, 2], vec![3]], 2, 1),
         Err(LoopGenError::InvalidSpec { .. })
     ));
+
+    // 4. Dimension mismatches and empty-width guards fail closed in 2D stencil, wavefront, and DirectRing JIT.
+    assert!(matches!(
+        exec_stencil_2d_jit(&ok2d_kernel, None, 4, 4, &[1, 2, 3], 1),
+        Err(LoopGenError::InvalidSpec { .. })
+    ));
+    let wf_plan = classify_loop_exec_plan(
+        &theta1,
+        &frames1,
+        None,
+        None,
+        &LoopDependenceSpec::Wavefront2D {
+            rows: 2,
+            cols: 2,
+            deps: vec![
+                zed_rt::DpDep2D { di: 1, dj: 0 },
+                zed_rt::DpDep2D { di: 0, dj: 1 },
+            ],
+            tile_rows: 2,
+            tile_cols: 2,
+        },
+        &interner,
+    )?;
+    let wf_kern = compile_loop_kernel_jit(&wf_plan, OptLevel::Fast)?;
+    assert!(matches!(
+        zed_codegen::exec_edit_distance_jit(&wf_kern, None, &[], &[1]),
+        Ok(1)
+    ));
+    let mut heap = zed_rt::RtHeap::new();
+    let dr_plan = classify_loop_exec_plan(
+        &theta1,
+        &frames1,
+        None,
+        None,
+        &LoopDependenceSpec::DirectRing { lookback: 1 },
+        &interner,
+    )?;
+    let dr_kern = compile_loop_kernel_jit(&dr_plan, OptLevel::Fast)?;
+    assert!(zed_codegen::exec_direct_ring_jit(&dr_kern, &mut heap, &[], 1).is_err());
+    assert!(zed_codegen::exec_stencil_1d_jit(&ok2d_kernel, &mut heap, None, &[], 1).is_err());
+    assert_eq!(heap.live_objects(), 0);
     Ok(())
 }

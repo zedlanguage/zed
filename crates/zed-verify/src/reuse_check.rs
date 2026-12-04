@@ -258,8 +258,8 @@ mod tests {
             theta_node: NodeId(0),
             constructor_layout: ReuseLayout::Tuple(2),
             hole_field_index: 1,
-            zero_init_op: TrmcHoleOp::FrameStackCapture,
-            write_hole_op: TrmcHoleOp::ReverseReconstruct,
+            zero_init_op: TrmcHoleOp::BoxAllocZeroed,
+            write_hole_op: TrmcHoleOp::WriteHoleSlot,
             abort_drop_safe: true,
         });
         assert!(matches!(

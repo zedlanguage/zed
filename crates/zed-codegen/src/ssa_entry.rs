@@ -19,6 +19,7 @@ use crate::abi_map::{
 };
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx, lower_region_outcome};
+use crate::ssa_lower_ext::finish_top_frame_and_fuel;
 use crate::ssa_restitute::{emit_guarded_drop, emit_unconditional_dec_rc};
 use crate::tail_lower::{RegionOutcome, emit_tail_borrowed_exit_drops, seal_tail_loop_header};
 
@@ -84,6 +85,7 @@ pub(crate) fn finish_top_func_body<M: Module>(
     seal_tail_loop_header(&mut fl);
     if let RegionOutcome::Value(results) = outcome {
         emit_tail_borrowed_exit_drops(&mut fl);
+        finish_top_frame_and_fuel(&mut fl, body, &results, result_reprs, needs_stack_guard);
         if needs_stack_guard {
             let leave = fl
                 .mctx
