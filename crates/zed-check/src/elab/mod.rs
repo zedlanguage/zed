@@ -255,13 +255,19 @@ pub struct ElaboratedUnit {
     pub func_ids: DenseMap<DefId, FuncId>,
 }
 
+use crate::infer_step::PunSite;
+
 /// Resolved source for one formal parameter slot at a call site.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArgSource {
     /// Explicit expression argument.
     Expr(ExprId),
     /// Punned `name:` argument referencing lexical variable `sym`.
-    Pun { sym: SymId, span: Span },
+    Pun {
+        sym: SymId,
+        span: Span,
+        site: Option<PunSite>,
+    },
     /// Omitted parameter supplied by its declaration default expression.
     Default(ExprId),
 }
@@ -327,6 +333,19 @@ pub(crate) fn match_call_args(
     receiver: Option<ExprId>,
     args: &[CallArg],
 ) -> Vec<ArgSource> {
+    match_call_args_at(None, 0, params, is_method, receiver, args)
+}
+
+/// Matches call arguments into formal parameter slot order, tagging punned
+/// arguments with their exact [`PunSite::CallArg`] when `call_id` is supplied.
+pub(crate) fn match_call_args_at(
+    call_id: Option<ExprId>,
+    arg_offset: usize,
+    params: &[Param],
+    is_method: bool,
+    receiver: Option<ExprId>,
+    args: &[CallArg],
+) -> Vec<ArgSource> {
     let total_slots = params.len() + usize::from(is_method);
     let mut slots: Vec<Option<ArgSource>> = vec![None; total_slots];
     let mut next_pos = 0usize;
@@ -339,13 +358,17 @@ pub(crate) fn match_call_args(
     }
 
     let param_offset = usize::from(is_method);
-    for arg in args {
+    for (idx, arg) in args.iter().enumerate() {
         let src = if let Some(val) = arg.value {
             ArgSource::Expr(val)
         } else if let Some(sym) = arg.label {
+            let site = call_id.map(|cid| {
+                PunSite::CallArg(cid, u32::try_from(idx + arg_offset).unwrap_or(u32::MAX))
+            });
             ArgSource::Pun {
                 sym,
                 span: arg.span,
+                site,
             }
         } else {
             continue;

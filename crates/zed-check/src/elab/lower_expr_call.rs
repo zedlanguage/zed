@@ -14,7 +14,8 @@ use zed_zir::{
 use crate::atom_bubble::{AtomBubblePolicy, prelude_arg_flags};
 use crate::elab::lower_expr_record::{emit_atom_bubble_pred, enter_struct_ctor};
 use crate::elab::lower_expr_step::{CallFinishKind, LowerStep, ZirLowerer, drain_vals, pop_val};
-use crate::elab::{ArgSource, ElabError, match_call_args};
+use crate::elab::{ArgSource, ElabError, match_call_args_at};
+use crate::infer_step::PunSite;
 
 pub(crate) fn enter_call(
     ctx: &mut ZirLowerer<'_>,
@@ -26,7 +27,7 @@ pub(crate) fn enter_call(
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
     if let Some(Expr::Atom(tag)) = ctx.ast.expr(callee) {
-        let sources = raw_arg_sources(args);
+        let sources = raw_arg_sources(call_id, 0, args);
         work.push(LowerStep::FinishCall {
             call_id,
             kind: CallFinishKind::AtomWrap(*tag),
@@ -44,7 +45,7 @@ pub(crate) fn enter_call(
     if ctx.typed.selected_call(call_id).is_some() {
         return enter_selected_call(ctx, call_id, None, args, ret_fact, span, work);
     }
-    let sources = raw_arg_sources(args);
+    let sources = raw_arg_sources(call_id, 0, args);
     work.push(LowerStep::FinishCall {
         call_id,
         kind: CallFinishKind::Indirect,
@@ -80,16 +81,27 @@ pub(crate) fn enter_selected_call(
     if ctx.typed.struct_info(def_id).is_some() {
         return enter_struct_ctor(ctx, call_id, def_id, args, ret_fact, span, work);
     }
+    let arg_offset =
+        usize::from(receiver.is_some() && matches!(ctx.ast.expr(call_id), Some(Expr::Call { .. })));
     if let Some(meta) = ctx.func_meta.get(&def_id) {
-        let ordered = match_call_args(&meta.ast_params, meta.is_method, receiver, args);
+        let ordered = match_call_args_at(
+            Some(call_id),
+            arg_offset,
+            &meta.ast_params,
+            meta.is_method,
+            receiver,
+            args,
+        );
         let kind = CallFinishKind::Direct(meta.func_id);
         push_selected_call(ctx, call_id, kind, ordered, ret_fact, span, work);
         return Ok(());
     }
     if let Some(&callee_val) = ctx.def_values.get(&def_id) {
         let ordered = match ctx.local_fn_params.get(&def_id) {
-            Some(params) => match_call_args(params, false, receiver, args),
-            None => raw_arg_sources(args),
+            Some(params) => {
+                match_call_args_at(Some(call_id), arg_offset, params, false, receiver, args)
+            }
+            None => raw_arg_sources(call_id, arg_offset, args),
         };
         let kind = CallFinishKind::LocalClosure(callee_val);
         push_selected_call(ctx, call_id, kind, ordered, ret_fact, span, work);
@@ -102,7 +114,7 @@ pub(crate) fn enter_selected_call(
         if let Some(recv) = receiver {
             sources.push(ArgSource::Expr(recv));
         }
-        sources.extend(raw_arg_sources(args));
+        sources.extend(raw_arg_sources(call_id, arg_offset, args));
         let first_ty = sources.first().and_then(|s| arg_source_type(ctx, s));
         let name_text = ctx.interner.resolve(info.name).unwrap_or("");
         let (arg_is_str, identity_ok) = prelude_arg_flags(&ctx.typed.arena, name_text, first_ty);
@@ -161,7 +173,7 @@ pub(crate) fn eval_arg_source(
             work.push(LowerStep::EnterExpr(e));
             Ok(())
         }
-        ArgSource::Pun { sym, span } => eval_pun_source(ctx, sym, span, work, vals),
+        ArgSource::Pun { sym, span, site } => eval_pun_source(ctx, sym, span, site, work, vals),
     }
 }
 
@@ -169,10 +181,11 @@ fn eval_pun_source(
     ctx: &mut ZirLowerer<'_>,
     sym: SymId,
     span: Span,
+    site: Option<PunSite>,
     work: &mut Vec<LowerStep>,
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
-    let sel = ctx.typed.selected_pun_entry(span);
+    let sel = site.and_then(|st| ctx.typed.selected_pun_entry(st));
     let target = match sel {
         Some(Some(d)) => Some(d),
         Some(None) => None,
@@ -449,13 +462,21 @@ pub(crate) fn collect_pat_atoms(seen: &mut BTreeSet<SymId>, tags: &[SymId]) -> V
     out
 }
 
-fn raw_arg_sources(args: &[CallArg]) -> Vec<ArgSource> {
+fn raw_arg_sources(call_id: ExprId, arg_offset: usize, args: &[CallArg]) -> Vec<ArgSource> {
     args.iter()
-        .filter_map(|a| {
+        .enumerate()
+        .filter_map(|(idx, a)| {
             if let Some(e) = a.value {
                 Some(ArgSource::Expr(e))
             } else {
-                a.label.map(|sym| ArgSource::Pun { sym, span: a.span })
+                a.label.map(|sym| ArgSource::Pun {
+                    sym,
+                    span: a.span,
+                    site: Some(PunSite::CallArg(
+                        call_id,
+                        u32::try_from(idx + arg_offset).unwrap_or(u32::MAX),
+                    )),
+                })
             }
         })
         .collect()

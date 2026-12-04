@@ -452,7 +452,7 @@ pub(crate) fn eval_karg(
             work.push(KStep::EnterExpr(e));
             Ok(())
         }
-        ArgSource::Pun { sym, span } => {
+        ArgSource::Pun { sym, span, .. } => {
             let synth = ctx
                 .scope_syms
                 .get(&sym)

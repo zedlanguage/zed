@@ -236,7 +236,11 @@ fn enter_kmap_make(
             }
         } else if let Some(sym) = a.label {
             entries.push(false);
-            sources.push(ArgSource::Pun { sym, span: a.span });
+            sources.push(ArgSource::Pun {
+                sym,
+                span: a.span,
+                site: None,
+            });
         }
     }
     work.push(KStep::Coll(KCollStep::Map { entries, span }));

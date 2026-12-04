@@ -257,7 +257,11 @@ fn args_to_sources(args: &[CallArg]) -> Vec<ArgSource> {
             if let Some(e) = a.value {
                 Some(ArgSource::Expr(e))
             } else {
-                a.label.map(|sym| ArgSource::Pun { sym, span: a.span })
+                a.label.map(|sym| ArgSource::Pun {
+                    sym,
+                    span: a.span,
+                    site: None,
+                })
             }
         })
         .collect()

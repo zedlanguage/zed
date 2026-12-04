@@ -32,7 +32,7 @@ impl CallableFrame {
 
 /// Identifies the originating call argument or record literal field of a
 /// punned value reference (`f(g:)` / `{ g: }`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PunSite {
     CallArg(ExprId, u32),
     RecordField(ExprId, u32),

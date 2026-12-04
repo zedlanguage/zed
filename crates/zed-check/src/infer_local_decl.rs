@@ -10,7 +10,8 @@ use zed_span::Span;
 use zed_syntax::ast::{Annot, Decl, DeclId, ExprId, Param, TestCase};
 use zed_types::{TypeId, extract_atoms, is_subtype, without_atoms};
 
-use self::prepass::{lower_local_callable_sig, prepass_block_local_fns};
+use self::prepass::lower_local_callable_sig;
+pub(crate) use self::prepass::prepass_block_local_fns_at_entry;
 use crate::diag::{E_CONTRACT_NOT_BOOL, E_TYPE_MISMATCH, MismatchDiag, type_mismatch_diag};
 use crate::diag_constraints::push_constrained_diag;
 use crate::env::TypeEnv;
@@ -45,14 +46,6 @@ pub(crate) fn exec_local_decl(
             targets, ty, value, ..
         } => exec_local_bind(env, inputs, targets, *ty, *value, dspan, work),
         Decl::Function { .. } | Decl::Method { .. } => {
-            if matches!(decl, Decl::Function { .. })
-                && inputs
-                    .resolved
-                    .decl_def(decl_id)
-                    .is_some_and(|d| !env.def_types.contains_key(d))
-            {
-                prepass_block_local_fns(env, inputs, decl_id, work);
-            }
             let this_ty = callables.last().and_then(|f| f.ctx.this_ty);
             exec_local_callable_decl(env, inputs, (decl_id, decl, dspan), (annots, this_ty), work);
         }

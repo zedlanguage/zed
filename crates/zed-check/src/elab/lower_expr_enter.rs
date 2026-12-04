@@ -215,7 +215,7 @@ fn enter_coll_or_is_expr(
             }
             Ok(())
         }
-        Expr::Record(fields) => enter_record_lit(ctx, &fields, fact, span, work),
+        Expr::Record(fields) => enter_record_lit(ctx, eid, &fields, fact, span, work),
         Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
             enter_field_access(ctx, eid, receiver, field, fact, span, work)
         }

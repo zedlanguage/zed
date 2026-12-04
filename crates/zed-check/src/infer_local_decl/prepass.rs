@@ -4,12 +4,11 @@
 use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{Decl, DeclId, Param, Stmt};
+use zed_syntax::ast::{Decl, DeclId, Param, Stmt, StmtId};
 use zed_types::TypeId;
 
 use crate::env::{FnSig, ParamSig, TypeEnv};
 use crate::infer::CheckInputs;
-use crate::infer_step::Step;
 use crate::record::register_struct_decl;
 use crate::ty_lower::{lower_struct_by_def, lower_type};
 
@@ -46,16 +45,29 @@ pub(super) fn lower_local_callable_sig(
     (sigs, tys, ret)
 }
 
-/// Scans same-block local `Decl::Function`s in one `O(k)` pass when the first
-/// function in a block is reached, registering `FnSig`s for every block-local
-/// function (`counts >= 1`) so both single-function UFCS (`5.f()`) and forward
-/// sibling overload calls resolve cleanly before any local body is checked.
-pub(super) fn prepass_block_local_fns(
+/// Scans block statements at block entry when at least one local function is
+/// present, registering every block-local `FnSig` before any earlier statement
+/// (such as `y = g(2); local g(...)`) executes.
+pub(crate) fn prepass_block_local_fns_at_entry(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    first_decl_id: DeclId,
-    work: &[Step],
+    stmts: &[StmtId],
 ) {
+    let has_fn = stmts.iter().any(|&sid| {
+        let Some(&Stmt::Decl(mut did)) = inputs.ast.stmt(sid) else {
+            return false;
+        };
+        while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(did) {
+            did = *decl;
+        }
+        matches!(inputs.ast.decl(did), Some(Decl::Function { .. }))
+    });
+    if has_fn {
+        prepass_block_decls(env, inputs, stmts);
+    }
+}
+
+fn prepass_block_decls(env: &mut TypeEnv, inputs: &CheckInputs<'_>, stmts: &[StmtId]) {
     let mut fn_decls: Vec<(DeclId, DefId, SymId)> = Vec::new();
     let mut struct_decls: Vec<DefId> = Vec::new();
     let mut scan = |mut did: DeclId| {
@@ -75,18 +87,16 @@ pub(super) fn prepass_block_local_fns(
                 }
             }
             Some(Decl::Function { name, .. }) => {
-                if let Some(d) = inputs.resolved.decl_def(did) {
+                if let Some(d) = inputs.resolved.decl_def(did)
+                    && !env.fn_sigs.contains_key(&d)
+                {
                     fn_decls.push((did, d, *name));
                 }
             }
             _ => {}
         }
     };
-    scan(first_decl_id);
-    for step in work.iter().rev() {
-        let Step::ExecStmt(sid) = *step else {
-            break;
-        };
+    for &sid in stmts {
         if let Some(Stmt::Decl(did)) = inputs.ast.stmt(sid) {
             scan(*did);
         }

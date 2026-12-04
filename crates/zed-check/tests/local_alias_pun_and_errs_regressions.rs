@@ -61,9 +61,11 @@ f(a: int | #errs(P), b: int | #errs(P)) -> int = (a + b) else #errs(_) -> 0;
         .iter()
         .find(|d| d.code == E_UNHANDLED_FAILURE)
         .expect("expected E_UNHANDLED_FAILURE for recursive Mu #errs payload");
-    assert!(
-        !mu_err.labels.is_empty() && mu_err.labels[0].span.start.0 < mu_err.labels[0].span.end.0,
-        "diagnostic span must be non-empty: {:?}",
+    let span = mu_err.labels[0].span;
+    assert_eq!(
+        &mu_reject[span.start.0 as usize..span.end.0 as usize],
+        "(a + b) else #errs(_) -> 0",
+        "diagnostic span must pin the unhandled expression: {:?}",
         mu_err.labels
     );
 
@@ -484,15 +486,40 @@ main() -> int = {
     assert!(matches!(
         lower_unit_to_zir(&p_c.arena, &p_c.top_decls, &r_c, &t_c, &i_c),
         Err(ElabError::UnsupportedExpr {
-            kind: "mutually recursive local function",
+            kind: "local function used before its captured binding is defined",
             ..
         })
     ));
     assert!(matches!(
         lower_unit_to_kernel(&p_c.arena, &p_c.top_decls, &r_c, &t_c, &i_c),
         Err(ElabError::UnsupportedExpr {
-            kind: "mutually recursive local function",
+            kind: "local function used before its captured binding is defined",
             ..
         })
     ));
+}
+
+#[test]
+fn callable_errs_payload_can_contain_keys_outside_its_required_domain() {
+    let body = "f(a: int | #errs((Never) -> #x), b: int | #errs((Never) -> #x)) -> int = (a+b) else #errs(_) -> 0;";
+    let (_, _, _, typed) = check_src(body);
+    let diagnostic = typed
+        .diags
+        .as_slice()
+        .iter()
+        .find(|d| d.code == E_UNHANDLED_FAILURE)
+        .expect("an open-permission callable may contain #x");
+    let span = diagnostic.labels[0].span;
+    assert_eq!(
+        &body[span.start.0 as usize..span.end.0 as usize],
+        "(a+b) else #errs(_) -> 0"
+    );
+
+    let handled = "f(a: int | #errs((Never) -> #x), b: int | #errs((Never) -> #x)) -> int = ((a+b) else #errs(_) -> 0) else #x -> 7;\nmain() -> int = f(#errs({ #x -> #x }), #errs({ #x -> #x }));";
+    assert_eq!(eval_checked(handled), Ok(Value::Int(zed_num::Int::from(7))));
+
+    for excluded in ["int", "true", "#y"] {
+        let impossible = body.replace("(Never)", &format!("({excluded})"));
+        assert!(!check_src(&impossible).3.has_errors(), "{impossible}");
+    }
 }

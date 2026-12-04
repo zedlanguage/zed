@@ -10,17 +10,16 @@ use zed_span::Span;
 use zed_syntax::ast::{DeclId, ExprId, PatId, TypeId as AstTypeId};
 use zed_types::{TypeArena, TypeId};
 
+use crate::tx::{TrialTx, TxMark, TxTables, UndoEntry};
 use crate::ufcs_buckets::{BucketCacheKey, OverloadBuckets};
 pub use crate::{atom_bubble::AtomBubblePolicy, ops_num::type_to_scalar_domain};
 use crate::{coll_ops::CollectionOp, descent::TerminationTable, gen_check::GenTable};
 use crate::{diag_constraints::is_refined_domain_type, interp::InterpHolePlan, join::JoinTable};
-use crate::{match_sound::PatGuardPlan, order::OrderTable, rec::RecUnitSummary};
-use crate::{rec_fold::RecFoldTable, record::StructInfo, remap::RemapPlan, remap::RemapTable};
 use crate::{
-    repairs::DivZeroOrigin,
-    scan::ScanTable,
-    tx::{TrialTx, TxMark, TxTables, UndoEntry},
+    infer_step::PunSite, match_sound::PatGuardPlan, order::OrderTable, rec::RecUnitSummary,
 };
+use crate::{rec_fold::RecFoldTable, record::StructInfo, remap::RemapPlan, remap::RemapTable};
+use crate::{repairs::DivZeroOrigin, scan::ScanTable};
 
 /// Single parameter signature metadata stored on a callable definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +68,7 @@ pub struct TypedUnit {
     pub def_types: DenseMap<DefId, TypeId>,
     /// Selected overload/UFCS callee handles keyed by `ExprId.0`.
     pub selected_calls: DenseMap<u32, DefId>,
-    pub(crate) selected_puns: FastHashMap<Span, Option<DefId>>,
+    pub(crate) selected_puns: FastHashMap<PunSite, Option<DefId>>,
     /// Lowered `struct` definitions keyed by their [`DefId`].
     pub structs: FastHashMap<DefId, StructInfo>,
     pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), AtomBubblePolicy>,
@@ -112,9 +111,8 @@ impl TypedUnit {
     }
 
     pub(crate) fn ctor_arg_bubble(&self, call_id: ExprId, field: SymId) -> AtomBubblePolicy {
-        let key = (call_id, field);
         self.ctor_arg_bubbles
-            .get(&key)
+            .get(&(call_id, field))
             .cloned()
             .unwrap_or(AtomBubblePolicy::None)
     }
@@ -143,8 +141,8 @@ impl TypedUnit {
         self.selected_calls.get(expr.0).copied()
     }
 
-    pub(crate) fn selected_pun_entry(&self, span: Span) -> Option<Option<DefId>> {
-        self.selected_puns.get(&span).copied()
+    pub(crate) fn selected_pun_entry(&self, site: PunSite) -> Option<Option<DefId>> {
+        self.selected_puns.get(&site).copied()
     }
 
     /// Returns `true` when checking emitted at least one error-severity diagnostic.
@@ -168,7 +166,7 @@ pub struct TypeEnv {
     pub expr_types: DenseMap<u32, TypeId>,
     /// Selected overload/UFCS targets keyed by `ExprId.0`.
     pub selected_calls: DenseMap<u32, DefId>,
-    pub(crate) selected_puns: FastHashMap<Span, Option<DefId>>,
+    pub(crate) selected_puns: FastHashMap<PunSite, Option<DefId>>,
     /// Lowered callable signatures keyed by [`DefId`].
     pub fn_sigs: FastHashMap<DefId, FnSig>,
     /// `O(1)` lookup from method/function name to all visible UFCS/overload candidates.

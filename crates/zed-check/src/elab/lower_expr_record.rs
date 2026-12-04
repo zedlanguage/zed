@@ -14,6 +14,7 @@ use crate::elab::lower_expr_call::enter_selected_call;
 use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, drain_vals, pop_val};
 use crate::elab::lower_expr_with::finish_with;
 use crate::elab::{ArgSource, ElabError};
+use crate::infer_step::PunSite;
 use crate::record::StructFieldInfo;
 
 /// Record/struct lowering worklist frames owned by this module.
@@ -111,6 +112,7 @@ pub(crate) fn run_record_step(
 /// Enqueues ZIR lowering for a record literal `{ f: e, p: }`.
 pub(crate) fn enter_record_lit(
     ctx: &mut ZirLowerer<'_>,
+    expr_id: ExprId,
     fields: &[AstRecordField],
     fact: EdgeFact,
     span: Span,
@@ -124,12 +126,16 @@ pub(crate) fn enter_record_lit(
     }));
     work.push(LowerStep::PopNonTail);
     ctx.non_tail_depth += 1;
-    for f in fields.iter().rev() {
+    for (idx, f) in fields.iter().enumerate().rev() {
         let src = match f.value {
             Some(eid) => ArgSource::Expr(eid),
             None => ArgSource::Pun {
                 sym: f.name,
                 span: f.span,
+                site: Some(PunSite::RecordField(
+                    expr_id,
+                    u32::try_from(idx).unwrap_or(u32::MAX),
+                )),
             },
         };
         work.push(LowerStep::EvalArg(src));
@@ -199,7 +205,7 @@ pub(crate) fn enter_struct_ctor(
 ) -> Result<(), ElabError> {
     let mut arg_names = Vec::with_capacity(args.len());
     let mut sources = Vec::with_capacity(args.len());
-    for a in args {
+    for (idx, a) in args.iter().enumerate() {
         if let Some(lbl) = a.label {
             arg_names.push(lbl);
             sources.push(match a.value {
@@ -207,6 +213,10 @@ pub(crate) fn enter_struct_ctor(
                 None => ArgSource::Pun {
                     sym: lbl,
                     span: a.span,
+                    site: Some(PunSite::CallArg(
+                        call_id,
+                        u32::try_from(idx).unwrap_or(u32::MAX),
+                    )),
                 },
             });
         }

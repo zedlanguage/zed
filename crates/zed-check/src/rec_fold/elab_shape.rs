@@ -86,6 +86,7 @@ pub(crate) fn ordered_rec_call_sources(
             ArgSource::Pun {
                 sym: a.label.unwrap_or(SymId(0)),
                 span: a.span,
+                site: None,
             }
         }
     };

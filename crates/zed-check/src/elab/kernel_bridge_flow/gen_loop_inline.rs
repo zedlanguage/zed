@@ -58,7 +58,7 @@ fn eval_inlined_call_args(
     for src in sources {
         let t = match src {
             ArgSource::Expr(e) | ArgSource::Default(e) => ctx.lower_expr_iter(e)?,
-            ArgSource::Pun { sym, span } => {
+            ArgSource::Pun { sym, span, .. } => {
                 let s = ctx
                     .scope_syms
                     .get(&sym)

@@ -10,7 +10,8 @@ use crate::elab::block_plan::BlockStmtSlice;
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_coll::{KCollStep, enter_kcoll_op, run_kcoll_step};
 use crate::elab::kernel_bridge_flow::{
-    enter_kcall, enter_klambda, enter_kselected_call, eval_karg, finish_kblock, finish_kcall,
+    enter_kblock, enter_kcall, enter_klambda, enter_kselected_call, eval_karg, finish_kblock,
+    finish_kcall,
 };
 use crate::elab::kernel_bridge_pat::{
     bind_else_pat_syms, bind_kpat_syms, finish_kelse, finish_kmatch,
@@ -27,7 +28,7 @@ use crate::elab::kernel_bridge_step::{
     KStep, drain_terms, finish_kbinary, finish_kis, finish_kshort, finish_kunary, pop_term,
 };
 use crate::elab::lower_local_decl::enter_klambda_impl;
-use crate::elab::lower_local_decl::order::{enter_kblock_ordered, eval_kpun_arg};
+use crate::elab::lower_local_decl::order::eval_kpun_arg;
 use crate::elab::{ArgSource, ElabError};
 
 pub(crate) fn lower_compound_kexpr(
@@ -156,7 +157,7 @@ fn lower_kctrl_expr(
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
     match expr {
-        Expr::Record(fields) => enter_krecord(&fields, span, work),
+        Expr::Record(fields) => enter_krecord(eid, &fields, span, work),
         Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
             enter_kfield(ctx, eid, receiver, field, span, work)
         }
@@ -185,7 +186,7 @@ fn lower_kctrl_expr(
             Ok(())
         }
         Expr::Lambda { params, body } => enter_klambda(ctx, &params, body, span, work),
-        Expr::Block { tail, .. } => enter_kblock_ordered(
+        Expr::Block { tail, .. } => enter_kblock(
             ctx,
             BlockStmtSlice::full(ctx.ast, eid),
             tail,
@@ -324,8 +325,10 @@ pub(crate) fn run_k_ctrl_step(
             tail,
             prefix_discard,
             span,
-        } => enter_kblock_ordered(ctx, stmts, tail, prefix_discard, span, work),
-        KStep::EvalArg(ArgSource::Pun { sym, span }) => eval_kpun_arg(ctx, sym, span, work, vals),
+        } => enter_kblock(ctx, stmts, tail, prefix_discard, span, work),
+        KStep::EvalArg(ArgSource::Pun { sym, span, site }) => {
+            eval_kpun_arg(ctx, sym, span, site, work, vals)
+        }
         KStep::EvalArg(src) => eval_karg(ctx, src, work, vals),
         KStep::BindKStmt { targets, span } => bind_k_stmt(ctx, &targets, span),
         KStep::BindLocalSym { name, synth } => {

@@ -192,15 +192,23 @@ pub(crate) fn eval_pun_arg(
                 .copied()
                 .or_else(|| lookup_top_alias(env, *def_id));
             if let Some(set_id) = alias_set {
-                resolve_overload_pun(env, inputs, span, name, set_id, mode, base)
+                resolve_overload_pun(env, inputs, span, site, name, set_id, mode, base)
             } else {
-                env.selected_puns.remove(&span);
+                if inputs
+                    .resolved
+                    .def(*def_id)
+                    .is_some_and(|i| !matches!(i.kind, zed_resolve::DefKind::Prelude { .. }))
+                {
+                    env.selected_puns.insert(site, Some(*def_id));
+                } else {
+                    env.selected_puns.remove(&site);
+                }
                 base
             }
         }
         Some(Resolution::Overload(set_id)) => {
             let inter = overload_set_inter_type(env, inputs, *set_id);
-            resolve_overload_pun(env, inputs, span, name, *set_id, mode, inter)
+            resolve_overload_pun(env, inputs, span, site, name, *set_id, mode, inter)
         }
         None => {
             if let Some(def_id) = env.lookup_scope_sym(name) {
@@ -225,27 +233,31 @@ fn emit_unbound_pun(env: &mut TypeEnv, interner: &Interner, name: SymId, span: S
     env.arena.never
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "overload pun disambiguation needs env, inputs, span, pun site, name, set id, mode, and intersection type"
+)]
 fn resolve_overload_pun(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     span: Span,
+    site: PunSite,
     sym: SymId,
     set_id: OverloadSetId,
     mode: CheckMode,
     inter: TypeId,
 ) -> TypeId {
     let CheckMode::Check(exp_ty) = mode else {
-        env.selected_puns.insert(span, None);
+        env.selected_puns.insert(site, None);
         emit_ambiguous_overload_value(env, inputs.interner, sym, span);
         return env.arena.never;
     };
-    let exp_node = env.arena.get(peel_mu_head(&env.arena, exp_ty)).cloned();
-    let Some(TypeNode::Fn {
-        params: exp_params,
+    let Some(&TypeNode::Fn {
+        params: ref exp_params,
         ret: exp_ret,
-    }) = exp_node
+    }) = env.arena.get(peel_mu_head(&env.arena, exp_ty))
     else {
-        env.selected_puns.insert(span, None);
+        env.selected_puns.insert(site, None);
         if is_subtype(&env.arena, inter, exp_ty).unwrap_or(false) {
             emit_ambiguous_overload_value(env, inputs.interner, sym, span);
             return env.arena.never;
@@ -253,14 +265,14 @@ fn resolve_overload_pun(
         return inter;
     };
     if !is_subtype(&env.arena, inter, exp_ty).unwrap_or(false) {
-        env.selected_puns.insert(span, None);
+        env.selected_puns.insert(site, None);
         return inter;
     }
-    if let Some(chosen) = select_unique_overload_arm(env, inputs, set_id, &exp_params, exp_ret) {
-        env.selected_puns.insert(span, Some(chosen));
+    if let Some(chosen) = select_unique_overload_arm(env, inputs, set_id, exp_params, exp_ret) {
+        env.selected_puns.insert(site, Some(chosen));
         return inter;
     }
-    env.selected_puns.insert(span, None);
+    env.selected_puns.insert(site, None);
     emit_ambiguous_overload_value(env, inputs.interner, sym, span);
     env.arena.never
 }
@@ -286,15 +298,31 @@ pub(crate) fn expected_call_arg_types_labeled(
         };
         if let Some(sig) = sig {
             let params = sig.params.get(usize::from(is_method)..)?;
+            let mut assigned = vec![false; params.len()];
+            let mut next_pos = 0usize;
             let out = args
                 .iter()
-                .enumerate()
-                .map(|(idx, arg)| match arg.label {
-                    Some(lbl) => params
-                        .iter()
-                        .find(|p| p.name == lbl)
-                        .map_or(env.arena.any, |p| p.ty),
-                    None => params.get(idx).map_or(env.arena.any, |p| p.ty),
+                .map(|arg| match arg.label {
+                    Some(lbl) => match params.iter().position(|p| p.name == lbl) {
+                        Some(slot) => {
+                            assigned[slot] = true;
+                            params[slot].ty
+                        }
+                        None => env.arena.any,
+                    },
+                    None => {
+                        while next_pos < assigned.len() && assigned[next_pos] {
+                            next_pos += 1;
+                        }
+                        if next_pos < params.len() {
+                            assigned[next_pos] = true;
+                            let ty = params[next_pos].ty;
+                            next_pos += 1;
+                            ty
+                        } else {
+                            env.arena.any
+                        }
+                    }
                 })
                 .collect();
             return Some(out);
@@ -330,11 +358,10 @@ pub(crate) fn resolve_overload_value_expr(
         }
         CheckMode::Check(exp_ty) => exp_ty,
     };
-    let exp_node = env.arena.get(peel_mu_head(&env.arena, exp_ty)).cloned();
-    let Some(TypeNode::Fn {
-        params: exp_params,
+    let Some(&TypeNode::Fn {
+        params: ref exp_params,
         ret: exp_ret,
-    }) = exp_node
+    }) = env.arena.get(peel_mu_head(&env.arena, exp_ty))
     else {
         if is_subtype(&env.arena, inter, exp_ty).unwrap_or(false) {
             emit_ambiguous_overload_value(env, inputs.interner, sym, span);
@@ -345,7 +372,7 @@ pub(crate) fn resolve_overload_value_expr(
     if !is_subtype(&env.arena, inter, exp_ty).unwrap_or(false) {
         return inter;
     }
-    if let Some(chosen) = select_unique_overload_arm(env, inputs, set_id, &exp_params, exp_ret) {
+    if let Some(chosen) = select_unique_overload_arm(env, inputs, set_id, exp_params, exp_ret) {
         env.set_selected_call(id, chosen);
         return inter;
     }

@@ -22,6 +22,7 @@ use crate::elab::kernel_bridge_step::KBlockItem;
 use crate::elab::kernel_bridge_with::wrap_atom_passthrough;
 use crate::elab::lower_expr_call::bind_targets;
 use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, pop_val};
+use crate::elab::lower_local_decl::order::pre_register_zir_block_at_entry;
 
 /// Plans and schedules a block's statements and ending (including guard-clause
 /// `if`s and fallible discard guards) for [`ZirLowerer`].
@@ -33,7 +34,7 @@ pub(crate) fn enter_zir_block(
     fact: EdgeFact,
     span: Span,
     work: &mut Vec<LowerStep>,
-) {
+) -> Result<(), ElabError> {
     let (prefix_discard, plan) =
         plan_block_with_types(ctx.ast, ctx.typed, stmts, tail, prefix_discard, span);
     let mark = ctx.mark_scope();
@@ -94,12 +95,14 @@ pub(crate) fn enter_zir_block(
     for &sid in plan.prefix_stmts.resolve(ctx.ast).iter().rev() {
         work.push(LowerStep::ExecStmt(sid));
     }
+    pre_register_zir_block_at_entry(ctx, work)?;
     if let Some(pe) = prefix_discard {
         work.push(LowerStep::PopDiscard);
         work.push(LowerStep::PopNonTail);
         ctx.non_tail_depth += 1;
         work.push(LowerStep::EnterExpr(pe));
     }
+    Ok(())
 }
 
 /// Worklist step frames owned by discard-guard ZIR lowering.

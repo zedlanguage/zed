@@ -15,7 +15,7 @@ use zed_num::Int;
 use zed_resolve::DefId;
 use zed_span::{BytePos, Span};
 use zed_syntax::ast::{AstArena, BinOp, Expr, ExprId, UnaryOp};
-use zed_types::{Carrier, TypeArena, TypeId, TypeNode};
+use zed_types::{Carrier, TypeArena, TypeId, TypeNode, is_empty};
 
 use crate::diag::E_INFIX_PRECEDENCE;
 use crate::env::TypeEnv;
@@ -195,23 +195,27 @@ impl OverloadBuckets {
 
 fn bucket_key_for_arg0(arena: &TypeArena, arg0_ty: TypeId) -> Option<ParamBucket> {
     match arena.get(arg0_ty)? {
-        TypeNode::Int(dom) if !is_empty_int_dom(dom) => Some(classify_param_bucket(arena, arg0_ty)),
-        TypeNode::Float(_)
-        | TypeNode::Atom(_)
-        | TypeNode::AtomPayload { .. }
-        | TypeNode::BoolLit(_)
+        TypeNode::BoolLit(_)
         | TypeNode::Bool
         | TypeNode::Rat
         | TypeNode::Utf8String
         | TypeNode::Bytes
         | TypeNode::Unit
+        | TypeNode::Atom(_)
+        | TypeNode::Set(_) => Some(classify_param_bucket(arena, arg0_ty)),
+        TypeNode::Int(dom) if !is_empty_int_dom(dom) => Some(classify_param_bucket(arena, arg0_ty)),
+        TypeNode::Float(_)
+        | TypeNode::AtomPayload { .. }
         | TypeNode::Record(_)
         | TypeNode::Tuple(_)
         | TypeNode::Array { .. }
-        | TypeNode::Set(_)
         | TypeNode::Morphism { .. }
         | TypeNode::Range { .. }
-        | TypeNode::Fn { .. } => Some(classify_param_bucket(arena, arg0_ty)),
+        | TypeNode::Fn { .. }
+            if is_empty(arena, arg0_ty) == Ok(false) =>
+        {
+            Some(classify_param_bucket(arena, arg0_ty))
+        }
         _ => None,
     }
 }
@@ -226,17 +230,12 @@ pub(crate) fn narrow_chain_for_arg0(
     arg0_ty: TypeId,
     out: &mut Vec<DefId>,
 ) -> bool {
-    // Equivalence proof for the `<= 4` fast path (`RUST_STANDARDS.md §4`):
-    // Let `S` be the candidate slice and `M(X)` the set of candidates in `X`
-    // that pass full argument matching in `collect_matching_candidates`
-    // (`crates/zed-check/src/ufcs.rs`). Bucket narrowing computes a sound
-    // superset `B(S, arg0_ty)` satisfying `M(S) ⊆ B(S, arg0_ty) ⊆ S`, and the
-    // caller (`narrow_two_chains` / `resolve_overload_set`) immediately filters
-    // the returned slice through `collect_matching_candidates` + `dedup`. Hence
-    // `M(B(S, arg0_ty)) == M(S)` for every `S` and `arg0_ty`, so appending `S`
-    // unfiltered when `|S| <= 4` yields the exact same matched candidate set
-    // and selected overload as bucketing `S`, avoiding hash-map build overhead
-    // on tiny block-local chains.
+    // Equivalence proof (`RUST_STANDARDS.md §4`): `bucket_key_for_arg0` returns
+    // `Some(k)` strictly when `arg0_ty` is provably non-empty (`is_empty == Ok(false)`)
+    // and single-carrier, so `M(S) ⊆ B(S, arg0_ty) ⊆ S`; on `None` (`false`),
+    // callers fall back to scanning `S` directly. On `|S| <= 4`, appending all of
+    // `S` and returning `true` yields `B' = S`, so `M(B') == M(S)` identically
+    // regardless of whether `bucket_key_for_arg0` returns `Some` or `None`.
     if slice.len() <= 4 {
         out.extend_from_slice(slice);
         return true;

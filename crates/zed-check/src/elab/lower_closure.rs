@@ -19,6 +19,7 @@ use crate::elab::lower_closure_walk::{
 };
 use crate::elab::{ArgSource, match_call_args, unwrap_annotated};
 use crate::env::TypedUnit;
+use crate::infer_step::PunSite;
 
 /// Exact minimal free-variable capture list computed for one `Expr::Lambda`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -120,7 +121,7 @@ pub(crate) enum CapWork {
     BindDeclParams(DeclId),
     BindName(SymId, Span),
     Pat(PatId),
-    PunArg(SymId),
+    PunArg(SymId, Option<PunSite>),
     PushBoundScope,
     PopBoundScope,
 }
@@ -198,8 +199,16 @@ pub(crate) fn compute_lambda_captures_typed(
                 }
             }
             CapWork::Pat(pid) => visit_pat(inputs, pid, &mut bound_names, scratch),
-            CapWork::PunArg(sym) => {
-                if !bound_names.contains(&sym)
+            CapWork::PunArg(sym, opt_site) => {
+                if let Some(opt_d) =
+                    opt_site.and_then(|st| typed.and_then(|t| t.selected_pun_entry(st)))
+                {
+                    if let Some(d) = opt_d
+                        && inputs.outer_locals.contains_key(&d)
+                    {
+                        scratch.record_free(d, &mut captures.free_defs);
+                    }
+                } else if !bound_names.contains(&sym)
                     && let Some(&def_id) = inputs.outer_scope_syms.get(&sym)
                     && inputs.outer_locals.contains_key(&def_id)
                 {
@@ -247,27 +256,6 @@ fn record_typed_call_captures(
             }
         }
     }
-    let mut check_pun = |span: Span| {
-        if let Some(d) = typed.selected_pun_entry(span).flatten()
-            && inputs.outer_locals.contains_key(&d)
-        {
-            scratch.record_free(d, &mut captures.free_defs);
-        }
-    };
-    match inputs.ast.expr(eid) {
-        Some(Expr::Call { args, .. } | Expr::MethodCall { args, .. }) => {
-            args.iter()
-                .filter(|a| a.value.is_none())
-                .for_each(|a| check_pun(a.span));
-        }
-        Some(Expr::Record(fields)) => {
-            fields
-                .iter()
-                .filter(|f| f.value.is_none())
-                .for_each(|f| check_pun(f.span));
-        }
-        _ => {}
-    }
 }
 
 fn queue_omitted_default_captures(
@@ -283,6 +271,14 @@ fn queue_omitted_default_captures(
         return;
     };
     if !params.iter().any(|p| p.default.is_some()) {
+        return;
+    }
+    if matches!(inputs.ast.expr(call_eid), Some(Expr::InfixCall { .. })) {
+        for de in params.iter().skip(2).filter_map(|p| p.default) {
+            if scratch.seen_defaults.insert(de) {
+                scratch.work.push(CapWork::Expr(de));
+            }
+        }
         return;
     }
     let (receiver, args): (Option<ExprId>, &[zed_syntax::ast::CallArg]) =

@@ -440,6 +440,7 @@ pub(super) fn call_arg_source(
         Ok(ArgSource::Pun {
             sym,
             span: arg.span,
+            site: None,
         })
     } else {
         Err(ElabError::UnsupportedExpr {

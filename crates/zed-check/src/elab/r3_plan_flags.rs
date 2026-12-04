@@ -66,7 +66,11 @@ fn append_call_args(out: &mut Vec<ArgSource>, args: &[CallArg]) {
         if let Some(e) = a.value {
             out.push(ArgSource::Expr(e));
         } else if let Some(sym) = a.label {
-            out.push(ArgSource::Pun { sym, span: a.span });
+            out.push(ArgSource::Pun {
+                sym,
+                span: a.span,
+                site: None,
+            });
         }
     }
 }

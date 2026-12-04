@@ -259,8 +259,7 @@ fn collect_errs_set_atoms(arena: &mut TypeArena, payload: TypeId, out: &mut Vec<
                 }
             }
             // `Set(T)` denotes partial self-maps `T ->? T` (`design/04-01 §4.3`),
-            // so identity-capable morphisms and unary functions flatten keys in
-            // `domain & codomain`.
+            // so bounded identity maps flatten keys in their permission and codomain.
             Some(TypeNode::Morphism {
                 permission, val, ..
             }) => {
@@ -271,9 +270,11 @@ fn collect_errs_set_atoms(arena: &mut TypeArena, payload: TypeId, out: &mut Vec<
                 }
             }
             Some(TypeNode::Fn { params, ret }) if params.len() == 1 => {
-                let keys = arena.inter([params[0], *ret]);
-                let key_atoms = extract_atoms(arena, keys);
-                if key_atoms != arena.never {
+                // Callables carry open permission; atom-only self-map keys lie in `ret`.
+                let key_atoms = extract_atoms(arena, *ret);
+                let family = arena.set(key_atoms);
+                let possible = arena.inter([cur, family]);
+                if key_atoms != arena.never && is_empty(arena, possible) != Ok(true) {
                     out.push(key_atoms);
                 }
             }
@@ -288,8 +289,9 @@ fn collect_errs_set_atoms(arena: &mut TypeArena, payload: TypeId, out: &mut Vec<
     }
 }
 
-/// Computes the exact failure-atom union produced when strict multi-operand
-/// primitives merge simultaneously failing operands via `merge_failure_atoms`.
+/// Computes a sound failure-atom union (exact on `Set`/self-map/`Union` payloads,
+/// conservative on intersections and open recursive types) produced when strict
+/// multi-operand primitives merge simultaneously failing operands via `merge_failure_atoms`.
 ///
 /// Precondition: each entry of `operand_atoms` represents one runtime operand
 /// that may fail independently. Callers folding a multi-element collection

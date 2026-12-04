@@ -16,6 +16,7 @@ use crate::elab::kernel_bridge_flow::enter_kselected_call;
 use crate::elab::kernel_bridge_step::{KStep, drain_terms, pop_term};
 use crate::elab::kernel_bridge_with::{finish_kwith, wrap_atom_passthrough};
 use crate::elab::{ArgSource, ElabError};
+use crate::infer_step::PunSite;
 use crate::record::StructFieldInfo;
 
 /// Record/struct kernel-lowering worklist frames owned by this module.
@@ -89,6 +90,7 @@ pub(crate) fn run_krecord_step(
 
 /// Enqueues kernel lowering for a record literal `{ f: e, p: }`.
 pub(crate) fn enter_krecord(
+    expr_id: ExprId,
     fields: &[AstRecordField],
     span: Span,
     work: &mut Vec<KStep>,
@@ -96,12 +98,16 @@ pub(crate) fn enter_krecord(
     let names: Vec<SymId> = fields.iter().map(|f| f.name).collect();
     work.push(KStep::Record(KRecordStep::FinishRecord { names, span }));
     work.push(KStep::PopNonTail);
-    for f in fields.iter().rev() {
+    for (idx, f) in fields.iter().enumerate().rev() {
         let src = match f.value {
             Some(eid) => ArgSource::Expr(eid),
             None => ArgSource::Pun {
                 sym: f.name,
                 span: f.span,
+                site: Some(PunSite::RecordField(
+                    expr_id,
+                    u32::try_from(idx).unwrap_or(u32::MAX),
+                )),
             },
         };
         work.push(KStep::EvalArg(src));
@@ -162,7 +168,7 @@ pub(crate) fn enter_kstruct_ctor(
 ) -> Result<(), ElabError> {
     let mut arg_names = Vec::with_capacity(args.len());
     let mut sources = Vec::with_capacity(args.len());
-    for a in args {
+    for (idx, a) in args.iter().enumerate() {
         if let Some(lbl) = a.label {
             arg_names.push(lbl);
             sources.push(match a.value {
@@ -170,6 +176,10 @@ pub(crate) fn enter_kstruct_ctor(
                 None => ArgSource::Pun {
                     sym: lbl,
                     span: a.span,
+                    site: Some(PunSite::CallArg(
+                        call_id,
+                        u32::try_from(idx).unwrap_or(u32::MAX),
+                    )),
                 },
             });
         }

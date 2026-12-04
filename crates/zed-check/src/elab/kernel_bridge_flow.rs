@@ -33,8 +33,9 @@ use crate::elab::kernel_bridge_step::{
 };
 use crate::elab::kernel_bridge_with::wrap_atom_passthrough;
 use crate::elab::lower_discard::{classify_kbind_item, classify_kdiscard_item, wrap_kbind_targets};
+use crate::elab::lower_local_decl::order::{order_kblock_chunks, raw_karg_sources};
 use crate::elab::lower_local_decl::{enter_kernel_local_decl, enter_klambda_impl, wrap_kdef_let};
-use crate::elab::{ArgSource, ElabError, match_call_args};
+use crate::elab::{ArgSource, ElabError, match_call_args_at};
 
 pub(crate) fn enter_klambda(
     ctx: &mut KernelLowerer<'_>,
@@ -58,8 +59,10 @@ pub(crate) fn enter_kblock(
     let plan = plan_block(ctx.ast, stmts, tail, span);
     let mut items = Vec::with_capacity(plan.prefix_stmts.len() + 2);
     let mut stmt_chunks: Vec<Vec<KStep>> = Vec::new();
+    let mut item_ranges: Vec<(usize, usize)> = Vec::new();
 
     if let Some(pe) = prefix_discard {
+        let start = items.len();
         let pspan = ctx.ast.expr_span(pe).unwrap_or(span);
         items.push(classify_kdiscard_item(ctx, pe, pspan));
         stmt_chunks.push(vec![
@@ -67,11 +70,19 @@ pub(crate) fn enter_kblock(
             KStep::EnterExpr(pe),
             KStep::PushNonTail,
         ]);
+        item_ranges.push((start, items.len()));
     }
     let ast = ctx.ast;
     for &sid in plan.prefix_stmts.resolve(ast) {
+        let item_start = items.len();
+        let chunk_start = stmt_chunks.len();
         push_kprefix_stmt(ctx, sid, span, &mut items, &mut stmt_chunks)?;
+        if stmt_chunks.len() > chunk_start {
+            item_ranges.push((item_start, items.len()));
+        }
     }
+
+    order_kblock_chunks(ctx, &mut items, &mut stmt_chunks, &item_ranges, span)?;
 
     let mut ending_steps: Vec<KStep> = Vec::new();
     let has_result = plan_kblock_ending(ctx, plan.ending, span, &mut items, &mut ending_steps)?;
@@ -314,7 +325,7 @@ pub(crate) fn enter_kcall(
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
     if let Some(Expr::Atom(tag)) = ctx.ast.expr(callee) {
-        let sources = raw_karg_sources(args);
+        let sources = raw_karg_sources(call_id, 0, args);
         work.push(KStep::FinishCall {
             call_id,
             kind: KCallKind::Atom(*tag),
@@ -331,7 +342,7 @@ pub(crate) fn enter_kcall(
     if ctx.typed.selected_call(call_id).is_some() {
         return enter_kselected_call(ctx, call_id, None, args, span, work);
     }
-    let sources = raw_karg_sources(args);
+    let sources = raw_karg_sources(call_id, 0, args);
     work.push(KStep::FinishCall {
         call_id,
         kind: KCallKind::Indirect,
@@ -365,8 +376,17 @@ pub(crate) fn enter_kselected_call(
     if ctx.typed.struct_info(def_id).is_some() {
         return enter_kstruct_ctor(call_id, def_id, args, span, work);
     }
+    let arg_offset =
+        usize::from(receiver.is_some() && matches!(ctx.ast.expr(call_id), Some(Expr::Call { .. })));
     if let Some(info) = ctx.func_infos.get(&def_id) {
-        let ordered = match_call_args(&info.params, info.is_method, receiver, args);
+        let ordered = match_call_args_at(
+            Some(call_id),
+            arg_offset,
+            &info.params,
+            info.is_method,
+            receiver,
+            args,
+        );
         work.push(KStep::FinishCall {
             call_id,
             kind: KCallKind::Direct(def_sym(def_id)),
@@ -387,7 +407,7 @@ pub(crate) fn enter_kselected_call(
         if let Some(recv) = receiver {
             sources.push(ArgSource::Expr(recv));
         }
-        sources.extend(raw_karg_sources(args));
+        sources.extend(raw_karg_sources(call_id, arg_offset, args));
         let first_ty = sources.first().and_then(|s| match *s {
             ArgSource::Expr(eid) | ArgSource::Default(eid) => ctx.typed.expr_type(eid),
             ArgSource::Pun { .. } => None,
@@ -470,16 +490,4 @@ pub(crate) fn finish_kcall(
     };
     vals.push(term);
     Ok(())
-}
-
-fn raw_karg_sources(args: &[CallArg]) -> Vec<ArgSource> {
-    args.iter()
-        .filter_map(|a| {
-            if let Some(e) = a.value {
-                Some(ArgSource::Expr(e))
-            } else {
-                a.label.map(|sym| ArgSource::Pun { sym, span: a.span })
-            }
-        })
-        .collect()
 }

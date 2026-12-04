@@ -7,14 +7,13 @@ pub(crate) mod order;
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_kernel::{Term, TermId};
-use zed_resolve::{DefId, Resolution, ResolvedUnit};
+use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, ExprId, Param};
 use zed_types::TypeNode;
 use zed_zir::{FuncId, ParamSpec, RegionId, RegionKind, ValueId};
 
-use self::order::{pre_register_zir_block_local_fns, reorder_kernel_local_fns};
-use crate::cone_walk::walk_expr_preorder;
+use self::order::visit_expr_def_refs;
 use crate::elab::kernel_bridge::{KFuncInfo, KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_step::{KBlockItem, KStep};
 use crate::elab::lower_discard::{classify_kbind_item, classify_kdiscard_item};
@@ -44,25 +43,9 @@ pub(crate) fn expr_refs_def(
     target: DefId,
 ) -> bool {
     let mut found = false;
-    walk_expr_preorder(ast, root, |eid| {
-        if found {
-            return false;
-        }
-        let mut hits = matches!(resolved.expr_resolution(eid), Some(Resolution::Single(d)) if *d == target)
-            || typed.selected_call(eid) == Some(target);
-        if !hits && let Some(hs) = typed.interp_holes(eid) {
-            for h in hs {
-                if h.callee == Some(target) {
-                    hits = true;
-                    break;
-                }
-            }
-        }
-        if hits {
-            found = true;
-            return false;
-        }
-        true
+    visit_expr_def_refs(ast, resolved, typed, root, &mut |d| {
+        found = d == target;
+        !found
     });
     found
 }
@@ -132,9 +115,6 @@ fn enter_zir_local_fn(
         .decl_def(decl_id)
         .ok_or(ElabError::UnresolvedBinding { name, span })?;
     if ctx.def_values.contains_key(&def_id) {
-        return Ok(());
-    }
-    if pre_register_zir_block_local_fns(ctx, decl_id, def_id, work)? {
         return Ok(());
     }
     if ctx.func_meta.contains_key(&def_id) {
@@ -355,7 +335,7 @@ fn enter_kernel_local_fn(
         KStep::PushNonTail,
     ]);
     items.push(KBlockItem::BindDef { sym: fn_sym, span });
-    reorder_kernel_local_fns(ctx, def_id, &params, body, span, items, stmt_chunks)
+    Ok(())
 }
 
 /// Enters a lambda (or block-local function with optional self-recursion) in

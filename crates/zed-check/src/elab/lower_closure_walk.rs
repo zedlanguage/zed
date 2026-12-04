@@ -11,6 +11,7 @@ use zed_syntax::ast::{
 
 use crate::elab::lower_closure::{CapWork, CaptureInputs, CaptureScratch};
 use crate::elab::unwrap_annotated;
+use crate::infer_step::PunSite;
 
 pub(crate) fn visit_compound_expr(
     eid: ExprId,
@@ -20,7 +21,7 @@ pub(crate) fn visit_compound_expr(
 ) {
     match expr {
         Expr::Call { callee, args } => {
-            push_call_args(args, scratch);
+            push_call_args(eid, args, scratch);
             scratch.push_work(CapWork::Expr(*callee));
         }
         Expr::MethodCall { receiver, args, .. }
@@ -30,7 +31,7 @@ pub(crate) fn visit_compound_expr(
             args,
             ..
         } => {
-            push_call_args(args, scratch);
+            push_call_args(eid, args, scratch);
             scratch.push_work(CapWork::Expr(*receiver));
         }
         Expr::Tuple(items)
@@ -48,11 +49,12 @@ pub(crate) fn visit_compound_expr(
         }
         Expr::Display(zed_syntax::ast::DisplayExpr::Empty) => {}
         Expr::Record(fields) => {
-            for f in fields.iter().rev() {
+            for (idx, f) in fields.iter().enumerate().rev() {
                 if let Some(v) = f.value {
                     scratch.push_work(CapWork::Expr(v));
                 } else {
-                    scratch.push_work(CapWork::PunArg(f.name));
+                    let site = PunSite::RecordField(eid, u32::try_from(idx).unwrap_or(u32::MAX));
+                    scratch.push_work(CapWork::PunArg(f.name, Some(site)));
                 }
             }
         }
@@ -129,22 +131,7 @@ fn visit_match_or_gen_expr(span: Span, expr: &Expr, scratch: &mut CaptureScratch
             }
             scratch.push_work(CapWork::Expr(*scrutinee));
         }
-        Expr::For { gens, guard, body } => {
-            scratch.push_work(CapWork::PopBoundScope);
-            scratch.push_work(CapWork::Expr(*body));
-            if let Some(g) = guard {
-                scratch.push_work(CapWork::Expr(*g));
-            }
-            for g in gens.iter().rev() {
-                for b in g.binders.iter().rev() {
-                    if let BindTarget::Name(sym) = *b {
-                        scratch.push_work(CapWork::BindName(sym, g.span));
-                    }
-                }
-                scratch.push_work(CapWork::Expr(g.iter));
-            }
-            scratch.push_work(CapWork::PushBoundScope);
-        }
+        Expr::For { gens, guard, body } => push_for_work(gens, *guard, *body, scratch),
         Expr::Loop { step_var, body } => {
             scratch.push_work(CapWork::PopBoundScope);
             scratch.push_work(CapWork::Expr(*body));
@@ -157,12 +144,35 @@ fn visit_match_or_gen_expr(span: Span, expr: &Expr, scratch: &mut CaptureScratch
     }
 }
 
-fn push_call_args(args: &[CallArg], scratch: &mut CaptureScratch) {
-    for arg in args.iter().rev() {
+fn push_for_work(
+    gens: &[zed_syntax::ast::ForGen],
+    guard: Option<ExprId>,
+    body: ExprId,
+    scratch: &mut CaptureScratch,
+) {
+    scratch.push_work(CapWork::PopBoundScope);
+    scratch.push_work(CapWork::Expr(body));
+    if let Some(g) = guard {
+        scratch.push_work(CapWork::Expr(g));
+    }
+    for g in gens.iter().rev() {
+        for b in g.binders.iter().rev() {
+            if let BindTarget::Name(sym) = *b {
+                scratch.push_work(CapWork::BindName(sym, g.span));
+            }
+        }
+        scratch.push_work(CapWork::Expr(g.iter));
+    }
+    scratch.push_work(CapWork::PushBoundScope);
+}
+
+fn push_call_args(eid: ExprId, args: &[CallArg], scratch: &mut CaptureScratch) {
+    for (idx, arg) in args.iter().enumerate().rev() {
         if let Some(val) = arg.value {
             scratch.push_work(CapWork::Expr(val));
         } else if let Some(sym) = arg.label {
-            scratch.push_work(CapWork::PunArg(sym));
+            let site = PunSite::CallArg(eid, u32::try_from(idx).unwrap_or(u32::MAX));
+            scratch.push_work(CapWork::PunArg(sym, Some(site)));
         }
     }
 }
@@ -249,7 +259,7 @@ fn push_push_work(target: &PushTarget, value: ExprId, scratch: &mut CaptureScrat
         scratch.push_work(CapWork::Expr(key));
     }
     if let Some(&first) = target.path.first() {
-        scratch.push_work(CapWork::PunArg(first));
+        scratch.push_work(CapWork::PunArg(first, None));
     }
 }
 
@@ -269,11 +279,11 @@ fn push_initial_work(target: &InitTarget, value: ExprId, span: Span, scratch: &m
             loop_name, keys, ..
         } => {
             push_scoped_index_work(keys, value, scratch);
-            scratch.push_work(CapWork::PunArg(*loop_name));
+            scratch.push_work(CapWork::PunArg(*loop_name, None));
         }
         InitTarget::Indexed { name, keys } => {
             push_scoped_index_work(keys, value, scratch);
-            scratch.push_work(CapWork::PunArg(*name));
+            scratch.push_work(CapWork::PunArg(*name, None));
         }
     }
 }

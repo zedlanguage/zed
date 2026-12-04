@@ -13,7 +13,7 @@ use crate::elab::block_plan::expr_always_returns;
 use crate::env::TypeEnv;
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
 use crate::infer::{CallableFrame, CheckInputs, CheckMode, FnContext, Step, record};
-use crate::infer_local_decl::exec_local_decl;
+use crate::infer_local_decl::{exec_local_decl, prepass_block_local_fns_at_entry};
 use crate::narrow::narrow_condition;
 use crate::tx::TxMark;
 use crate::ty_lower::lower_type;
@@ -66,6 +66,7 @@ fn step_block_stmt(
             if let Some(t) = tail {
                 work.push(Step::EnterExpr { id: t, mode });
             }
+            prepass_block_local_fns_at_entry(env, inputs, &stmts);
             for &s in stmts.iter().rev() {
                 work.push(Step::ExecStmt(s));
             }

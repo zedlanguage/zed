@@ -272,7 +272,11 @@ fn enter_map_make(
             }
         } else if let Some(sym) = a.label {
             entries.push(false);
-            sources.push(ArgSource::Pun { sym, span: a.span });
+            sources.push(ArgSource::Pun {
+                sym,
+                span: a.span,
+                site: None,
+            });
         }
     }
     work.push(LowerStep::Coll(CollStep::Map {
@@ -334,7 +338,11 @@ fn args_to_sources(args: &[CallArg]) -> Vec<ArgSource> {
             if let Some(e) = a.value {
                 Some(ArgSource::Expr(e))
             } else {
-                a.label.map(|sym| ArgSource::Pun { sym, span: a.span })
+                a.label.map(|sym| ArgSource::Pun {
+                    sym,
+                    span: a.span,
+                    site: None,
+                })
             }
         })
         .collect()
