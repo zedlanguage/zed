@@ -6,7 +6,7 @@ use crate::frames_eval_vm::{ZVal, eval_err, run_zir_func};
 use crate::frames_lower::FrameLoweredIr;
 use crate::frames_validate::FramePlanError;
 use crate::ir::ZirModule;
-use crate::theta::ThetaRetentionSpec;
+use crate::theta::{ThetaRetentionSpec, ThetaStepCountSpec};
 
 /// Execution input shared by [`eval_frame_plan_ref`] and [`eval_lowered_frame_zir`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +88,12 @@ fn validate_eval_step_bound(
 ) -> Result<(), FramePlanError> {
     if !plan.has_break_checkpoints && input.n_steps < plan.step_count.min_steps() {
         return Err(eval_err("n_steps is below plan guaranteed minimum steps"));
+    }
+    if !plan.has_break_checkpoints
+        && let ThetaStepCountSpec::ExactConst(exact) = plan.step_count
+        && input.n_steps > exact
+    {
+        return Err(eval_err("n_steps exceeds plan exact constant step count"));
     }
     Ok(())
 }
@@ -246,6 +252,7 @@ pub fn eval_lowered_frame_zir(
     input: &FrameEvalInput,
 ) -> Result<FrameEvalResult, FramePlanError> {
     validate_eval_sentinels(plan, input)?;
+    validate_eval_step_bound(plan, input)?;
     let brk_arg = input
         .break_at
         .map_or(-1i64, |b| i64::try_from(b).unwrap_or(i64::MAX));
@@ -257,6 +264,7 @@ pub fn eval_lowered_frame_zir(
             ZVal::Int(input.init_seed),
             ZVal::Int(brk_arg),
         ],
+        input.n_steps,
     )?;
     let (total_i64, frames_len_i64, latest, ring_vals) = unpack_step_tuple(step_out)?;
     let mut retained_histories = Vec::with_capacity(ring_vals.len());
@@ -277,7 +285,6 @@ pub fn eval_lowered_frame_zir(
         )?;
         access_results.push(val);
     }
-    validate_eval_step_bound(plan, input)?;
 
     let mut snapshot_slices = Vec::with_capacity(ring_vals.len());
     for rv in &ring_vals {
@@ -285,6 +292,7 @@ pub fn eval_lowered_frame_zir(
             module,
             lowered.snapshot_fn,
             &[rv.clone(), ZVal::Int(i64::from(input.slice_k))],
+            0,
         )?;
         snapshot_slices.push(sliced.as_int_vec()?);
     }
@@ -335,6 +343,7 @@ fn eval_lowered_access_site(
         module,
         lowered.access_fns[idx],
         &[ZVal::Int(total_i64), ring_val.clone(), sent_arr],
+        0,
     )?;
     match raw {
         ZVal::Int(n) => Ok(FrameEvalVal::Int(n)),

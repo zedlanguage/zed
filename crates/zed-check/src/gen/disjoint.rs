@@ -239,13 +239,15 @@ fn partition_writers<'a>(
                 let norm_rem = rem.rem_euclid(modulus);
                 let eff_lo = lo.unwrap_or(i64::MIN);
                 let eff_hi = hi.unwrap_or(i64::MAX);
-                if ceil_congruent_i128(eff_lo, norm_rem, modulus)
-                    .is_some_and(|first| first <= i128::from(eff_hi))
+                let first = ceil_congruent_i128(eff_lo, norm_rem, modulus);
+                let last = floor_congruent_i128(eff_hi, norm_rem, modulus);
+                if first <= last
+                    && let (Ok(snap_lo), Ok(snap_hi)) = (i64::try_from(first), i64::try_from(last))
                 {
                     residues.entry(modulus).or_default().push(ResidueEntry {
                         rem: norm_rem,
-                        lo: eff_lo,
-                        hi: eff_hi,
+                        lo: snap_lo,
+                        hi: snap_hi,
                         span,
                         path,
                     });
@@ -337,21 +339,16 @@ fn sweep_residues(
             if cur.rem != cur_rem {
                 cur_rem = cur.rem;
                 horizon = ArmHorizon::default();
-            } else if let Some((prev_idx, first_span)) =
+            } else if let Some((_, first_span)) =
                 horizon.find_conflict(i128::from(cur.lo), cur.path)
             {
-                let a = entries[prev_idx];
-                let ilo = a.lo.max(cur.lo);
-                let ihi = a.hi.min(cur.hi);
-                if let Some(first) = ceil_congruent_i128(ilo, cur.rem, m)
-                    && first <= i128::from(ihi)
-                {
-                    collisions.push(PiecewiseCollision {
-                        first_span,
-                        second_span: cur.span,
-                        witness: i64::try_from(first).ok(),
-                    });
-                }
+                // Endpoints are snapped to congruent residues (`lo ≡ hi ≡ cur.rem (mod m)`),
+                // so `a.lo <= cur.lo <= a.hi` guarantees `cur.lo` is a concrete witness.
+                collisions.push(PiecewiseCollision {
+                    first_span,
+                    second_span: cur.span,
+                    witness: Some(cur.lo),
+                });
             }
             horizon.insert(cur.path, i128::from(cur.hi), idx, cur.span);
         }
@@ -363,15 +360,20 @@ const fn bias_i64(v: i64) -> u64 {
     v.cast_unsigned() ^ (1u64 << 63)
 }
 
-fn ceil_congruent_i128(lo: i64, rem: i64, modulus: i64) -> Option<i128> {
-    if modulus <= 0 {
-        return None;
-    }
+fn ceil_congruent_i128(lo: i64, rem: i64, modulus: i64) -> i128 {
     let lo128 = i128::from(lo);
     let m128 = i128::from(modulus);
     let r128 = i128::from(rem).rem_euclid(m128);
     let delta = (r128 - lo128.rem_euclid(m128)).rem_euclid(m128);
-    Some(lo128 + delta)
+    lo128 + delta
+}
+
+fn floor_congruent_i128(hi: i64, rem: i64, modulus: i64) -> i128 {
+    let hi128 = i128::from(hi);
+    let m128 = i128::from(modulus);
+    let r128 = i128::from(rem).rem_euclid(m128);
+    let delta = (hi128.rem_euclid(m128) - r128).rem_euclid(m128);
+    hi128 - delta
 }
 
 fn collect_arbitrary_obligations(
@@ -380,30 +382,45 @@ fn collect_arbitrary_obligations(
     residues: &FastHashMap<i64, Vec<ResidueEntry<'_>>>,
     symbolics: &[SymEntry<'_>],
 ) -> Vec<(Span, Span)> {
+    if arbitraries.is_empty() {
+        return Vec::new();
+    }
+    let mut iv_h = ArmHorizon::default();
+    for (i, &(_, _, sb, pb)) in intervals.iter().enumerate() {
+        iv_h.insert(pb, 1, i, sb);
+    }
+    let mut res_h = ArmHorizon::default();
+    let mut mods: Vec<i64> = residues.keys().copied().collect();
+    mods.sort_unstable();
+    let mut ridx = 0usize;
+    for m in mods {
+        if let Some(entries) = residues.get(&m) {
+            for e in entries {
+                res_h.insert(e.path, 1, ridx, e.span);
+                ridx += 1;
+            }
+        }
+    }
+    let mut sym_h = ArmHorizon::default();
+    for (i, e) in symbolics.iter().enumerate() {
+        sym_h.insert(e.path, 1, i, e.span);
+    }
+    let mut arb_h = ArmHorizon::default();
     let mut out = Vec::new();
     for (i, &(sa, pa)) in arbitraries.iter().enumerate() {
-        for &(sb, pb) in arbitraries.iter().skip(i + 1) {
-            if !branch_paths_exclusive(pa, pb) {
-                out.push((sa, sb));
-            }
+        if let Some((_, sb)) = arb_h.find_conflict(0, pa) {
+            out.push((sb, sa));
         }
-        for &(_, _, sb, pb) in intervals {
-            if !branch_paths_exclusive(pa, pb) {
-                out.push((sa, sb));
-            }
+        if let Some((_, sb)) = iv_h.find_conflict(0, pa) {
+            out.push((sa, sb));
         }
-        for entries in residues.values() {
-            for e in entries {
-                if !branch_paths_exclusive(pa, e.path) {
-                    out.push((sa, e.span));
-                }
-            }
+        if let Some((_, sb)) = res_h.find_conflict(0, pa) {
+            out.push((sa, sb));
         }
-        for e in symbolics {
-            if !branch_paths_exclusive(pa, e.path) {
-                out.push((sa, e.span));
-            }
+        if let Some((_, sb)) = sym_h.find_conflict(0, pa) {
+            out.push((sa, sb));
         }
+        arb_h.insert(pa, 1, i, sa);
     }
     out
 }

@@ -566,3 +566,53 @@ fix_bad_arity(c: int) {
     );
     Ok(())
 }
+
+#[test]
+fn wto_nested_inner_component_ever_changed_propagates_to_outer_head() -> TestRes {
+    // 2-level nested Bourdoncle WTO `(f0 (f1 f2))`:
+    // - `f0` calls `f2` (`2 -> 0` in callee->caller dataflow graph), initially `never` (`ch = false`).
+    // - `f1` calls `f0` and `f2` (`0 -> 1`, `2 -> 1`), starting at `1` then growing to `1 | bool`.
+    // - `f2` calls `f1` (`1 -> 2`), growing to `1 | bool`.
+    // Inner component `(f1 f2)` converges with `ever_changed == true, changed_in_round == false`.
+    // Propagating `ever_changed` re-runs outer head `f0` inside `run_wto_fixpoint` so the SCC
+    // converges cleanly WITHOUT triggering fallback widening in `run_final_narrowing_pass`!
+    // Reverting `wto.rs:267` from `frame.ever_changed` to `frame.changed_in_round` causes
+    // `run_wto_fixpoint` to exit prematurely with `f0 = never`, forcing `scc.widened == true`.
+    let src = r#"
+f0(n: int) = f2(n);
+f1(n: int) = if n <= 0 { 1 } else if n == 1 { f2(0) } else { f0(0) };
+f2(n: int) = if n <= 0 { n == 0 } else { f1(0) };
+"#;
+    let (interner, resolved, mut typed) = check_ok(src);
+    let f0_def = find_def(&resolved, &interner, "f0")?;
+    let scc = typed
+        .rec_summary()
+        .fn_scc_of(f0_def)
+        .ok_or("missing nested WTO SCC")?;
+    assert_eq!(
+        scc.wto_heads.len(),
+        2,
+        "expected 2-level nested WTO `(f0 (f1 f2))`, got heads {:?}",
+        scc.wto_heads
+    );
+    assert!(
+        !scc.widened,
+        "nested WTO must propagate inner `ever_changed` to outer head without fallback widening (iters={})",
+        scc.wto_iterations
+    );
+    let i1 = typed.arena.int_singleton(Int::from(1i64));
+    let bool_ty = typed.arena.bool_ty;
+    let expected_union = typed.arena.union([i1, bool_ty]);
+    for name in ["f0", "f1", "f2"] {
+        let d = find_def(&resolved, &interner, name)?;
+        let Some(TypeNode::Fn { ret, .. }) = typed.def_type(d).and_then(|t| typed.arena.get(t))
+        else {
+            return Err(format!("missing {name} fn type").into());
+        };
+        let ret = *ret;
+        assert!(is_subtype(&typed.arena, i1, ret)?);
+        assert!(is_subtype(&typed.arena, bool_ty, ret)?);
+        assert!(is_subtype(&typed.arena, ret, expected_union)?);
+    }
+    Ok(())
+}

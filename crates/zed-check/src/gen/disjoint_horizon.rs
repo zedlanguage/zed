@@ -1,12 +1,12 @@
-//! `O(depth)`-query ancestor branch-path trie horizon and inclusion-exclusion
-//! counter trackers backing threshold-free `O(w log w)` piecewise and symbolic
+//! `O(depth)`-query ancestor branch-path trie horizon and Pigeonhole witness
+//! cover trackers backing threshold-free `O(w log w)` piecewise and symbolic
 //! split disjointness in [`super`].
 
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_span::Span;
 
-use crate::gen_check::disjoint::ExclusiveArm;
+use crate::gen_check::disjoint::{ExclusiveArm, PiecewiseCollision, ResidueEntry};
 
 /// Returns `true` iff ancestor branch paths `a` and `b` share ANY enclosing
 /// `branch_id` with differing `arm_idx` (`design/03-04 §4.6`).
@@ -123,118 +123,288 @@ impl ArmHorizon {
     }
 }
 
-/// Two-top-key wrapper around [`ArmHorizon`] supporting `O(depth)` conflict
-/// queries that additionally exclude one forbidden `Option<SymId>` tag.
-#[derive(Default)]
-pub(super) struct KeyedArmHorizon {
-    by_sym: FastHashMap<Option<SymId>, ArmHorizon>,
-    top1_sym: Option<Option<SymId>>,
-    top2_sym: Option<Option<SymId>>,
+/// Per-node Pigeonhole cover backing [`WitnessTrie`].
+pub(super) trait WitnessNode: Default {
+    type Key: Copy;
+    type Query: Copy;
+    fn insert_leaf(&mut self, key: Self::Key, idx: usize, span: Span);
+    fn insert_branch(&mut self, branch_id: u32, key: Self::Key, idx: usize, span: Span);
+    fn find_leaf(&self, q: Self::Query) -> Option<(usize, Span)>;
+    fn find_branch(&self, excl_branch: Option<u32>, q: Self::Query) -> Option<(usize, Span)>;
 }
 
-impl KeyedArmHorizon {
-    pub(super) fn insert(
-        &mut self,
-        sym_tag: Option<SymId>,
-        path: &[ExclusiveArm],
-        val: i128,
-        idx: usize,
-        span: Span,
-    ) {
-        self.by_sym
-            .entry(sym_tag)
-            .or_default()
-            .insert(path, val, idx, span);
-        if self.top1_sym.is_none() {
-            self.top1_sym = Some(sym_tag);
-        } else if self.top1_sym != Some(sym_tag) && self.top2_sym.is_none() {
-            self.top2_sym = Some(sym_tag);
+/// `O(path.len())` branch-path witness trie parameterized by a bounded-size
+/// Pigeonhole node cover [`WitnessNode`].
+#[derive(Default)]
+pub(super) struct WitnessTrie<N: WitnessNode> {
+    node: N,
+    by_branch: FastHashMap<u32, FastHashMap<u32, Box<WitnessTrie<N>>>>,
+}
+
+impl<N: WitnessNode> WitnessTrie<N> {
+    pub(super) fn insert(&mut self, key: N::Key, path: &[ExclusiveArm], idx: usize, span: Span) {
+        let mut cur = self;
+        for &ea in path {
+            cur.node.insert_branch(ea.branch_id, key, idx, span);
+            cur = cur
+                .by_branch
+                .entry(ea.branch_id)
+                .or_default()
+                .entry(ea.arm_idx)
+                .or_default();
         }
+        cur.node.insert_leaf(key, idx, span);
     }
 
-    pub(super) fn find_conflict_excluding(
+    pub(super) fn find_excluding(
         &self,
-        excluded_sym: Option<SymId>,
-        min_val: i128,
+        q: N::Query,
         path: &[ExclusiveArm],
     ) -> Option<(usize, Span)> {
-        if self.by_sym.len() <= 2 {
-            let mut best: Option<(usize, Span)> = None;
-            for (&k, h) in &self.by_sym {
-                if k == excluded_sym {
-                    continue;
-                }
-                if let Some(hit) = h.find_conflict(min_val, path)
-                    && best.is_none_or(|(bi, _)| hit.0 < bi)
-                {
-                    best = Some(hit);
-                }
-            }
-            return best;
-        }
-        for cand_opt in [self.top1_sym, self.top2_sym] {
-            if let Some(k) = cand_opt
-                && k != excluded_sym
-                && let Some(h) = self.by_sym.get(&k)
-                && let Some(hit) = h.find_conflict(min_val, path)
-            {
-                return Some(hit);
-            }
-        }
         let mut best: Option<(usize, Span)> = None;
-        for (&k, h) in &self.by_sym {
-            if k == excluded_sym || Some(k) == self.top1_sym || Some(k) == self.top2_sym {
-                continue;
-            }
-            if let Some(hit) = h.find_conflict(min_val, path)
-                && best.is_none_or(|(bi, _)| hit.0 < bi)
+        let mut consider = |hit: Option<(usize, Span)>| {
+            if let Some(cand) = hit
+                && best.is_none_or(|(bi, _)| cand.0 < bi)
             {
-                best = Some(hit);
+                best = Some(cand);
             }
+        };
+        let mut cur = self;
+        for &ea in path {
+            consider(cur.node.find_leaf(q));
+            consider(cur.node.find_branch(Some(ea.branch_id), q));
+            let Some(next) = cur
+                .by_branch
+                .get(&ea.branch_id)
+                .and_then(|arms| arms.get(&ea.arm_idx))
+            else {
+                return best;
+            };
+            cur = next;
         }
+        consider(cur.node.find_leaf(q));
+        consider(cur.node.find_branch(None, q));
         best
     }
 }
 
-/// `O(path.len())` ancestor branch-trie counter of entries NOT mutually
-/// exclusive with a query branch path.
+/// Bounded `<= 3` leaf / `<= 8` `(branch_id, sym)` Pigeonhole cover (`<= 3`
+/// distinct `sym` per branch, `<= 2` branches per `sym`, `3 + 2 + 2 = 7 < 8`).
 #[derive(Default)]
-pub(super) struct ArmCounter {
-    total: usize,
-    by_branch: FastHashMap<u32, (usize, FastHashMap<u32, Box<ArmCounter>>)>,
+pub(super) struct DiagNode {
+    leaf: Vec<(Option<SymId>, usize, Span)>,
+    branches: Vec<(u32, Option<SymId>, usize, Span)>,
 }
 
-impl ArmCounter {
-    pub(super) fn insert(&mut self, path: &[ExclusiveArm]) {
-        let mut cur = self;
-        for &ea in path {
-            cur.total += 1;
-            let entry = cur
-                .by_branch
-                .entry(ea.branch_id)
-                .or_insert_with(|| (0, FastHashMap::default()));
-            entry.0 += 1;
-            cur = entry.1.entry(ea.arm_idx).or_default();
+pub(super) type DiagWitnessTrie = WitnessTrie<DiagNode>;
+
+impl WitnessNode for DiagNode {
+    type Key = Option<SymId>;
+    type Query = (Option<SymId>, Option<SymId>);
+
+    fn insert_leaf(&mut self, sym: Option<SymId>, idx: usize, span: Span) {
+        if self.leaf.len() < 3 && !self.leaf.iter().any(|e| e.0 == sym) {
+            self.leaf.push((sym, idx, span));
         }
-        cur.total += 1;
     }
 
-    pub(super) fn count_non_exclusive(&self, path: &[ExclusiveArm]) -> usize {
-        let mut cur = self;
-        let mut acc = cur.total;
-        for &ea in path {
-            let Some((br_total, arm_map)) = cur.by_branch.get(&ea.branch_id) else {
-                return acc;
-            };
-            acc -= *br_total;
-            let Some(next) = arm_map.get(&ea.arm_idx) else {
-                return acc;
-            };
-            acc += next.total;
-            cur = next;
+    fn insert_branch(&mut self, branch_id: u32, sym: Option<SymId>, idx: usize, span: Span) {
+        if self.branches.len() >= 8 {
+            return;
         }
-        acc
+        let (mut rc, mut cc) = (0usize, 0usize);
+        for &(b, s, _, _) in &self.branches {
+            if b == branch_id && s == sym {
+                return;
+            }
+            rc += usize::from(b == branch_id);
+            cc += usize::from(s == sym);
+        }
+        if rc < 3 && cc < 2 {
+            self.branches.push((branch_id, sym, idx, span));
+        }
     }
+
+    fn find_leaf(&self, (e1, e2): Self::Query) -> Option<(usize, Span)> {
+        self.leaf
+            .iter()
+            .filter(|&&(s, _, _)| s != e1 && s != e2)
+            .min_by_key(|&&(_, i, _)| i)
+            .map(|&(_, i, sp)| (i, sp))
+    }
+
+    fn find_branch(&self, excl_b: Option<u32>, (e1, e2): Self::Query) -> Option<(usize, Span)> {
+        self.branches
+            .iter()
+            .filter(|&&(b, s, _, _)| excl_b != Some(b) && s != e1 && s != e2)
+            .min_by_key(|&&(_, _, i, _)| i)
+            .map(|&(_, _, i, sp)| (i, sp))
+    }
+}
+
+/// Bounded `<= 5` 2D `(lo, hi)` leaf cover and `<= 16` 3D `(branch_id, lo, hi)`
+/// Pigeonhole cover (`<= 2` per 2D pair, `<= 5` per 1D coord, `5*3 = 15 < 16`).
+#[derive(Clone, Copy)]
+struct BranchPairEntry {
+    branch: u32,
+    lo: Option<SymId>,
+    hi: Option<SymId>,
+    idx: usize,
+    span: Span,
+}
+
+#[derive(Default)]
+pub(super) struct BridgeNode {
+    leaf: Vec<(Option<SymId>, Option<SymId>, usize, Span)>,
+    branches: Vec<BranchPairEntry>,
+}
+
+pub(super) type BridgeWitnessTrie = WitnessTrie<BridgeNode>;
+
+impl WitnessNode for BridgeNode {
+    type Key = (Option<SymId>, Option<SymId>);
+    type Query = (Option<SymId>, Option<SymId>);
+
+    fn insert_leaf(&mut self, (lo, hi): Self::Key, idx: usize, span: Span) {
+        if self.leaf.len() >= 5 {
+            return;
+        }
+        let (mut lc, mut hc) = (0usize, 0usize);
+        for &(l, h, _, _) in &self.leaf {
+            if l == lo && h == hi {
+                return;
+            }
+            lc += usize::from(l == lo);
+            hc += usize::from(h == hi);
+        }
+        if lc < 2 && hc < 2 {
+            self.leaf.push((lo, hi, idx, span));
+        }
+    }
+
+    fn insert_branch(&mut self, branch_id: u32, (lo, hi): Self::Key, idx: usize, span: Span) {
+        if self.branches.len() >= 16 {
+            return;
+        }
+        let (mut bl, mut bh, mut lh, mut bc, mut lc, mut hc) = (0, 0, 0, 0, 0, 0);
+        for e in &self.branches {
+            if e.branch == branch_id && e.lo == lo && e.hi == hi {
+                return;
+            }
+            bl += usize::from(e.branch == branch_id && e.lo == lo);
+            bh += usize::from(e.branch == branch_id && e.hi == hi);
+            lh += usize::from(e.lo == lo && e.hi == hi);
+            bc += usize::from(e.branch == branch_id);
+            lc += usize::from(e.lo == lo);
+            hc += usize::from(e.hi == hi);
+        }
+        if bl < 2 && bh < 2 && lh < 2 && bc < 5 && lc < 5 && hc < 5 {
+            self.branches.push(BranchPairEntry {
+                branch: branch_id,
+                lo,
+                hi,
+                idx,
+                span,
+            });
+        }
+    }
+
+    fn find_leaf(&self, (el, eh): Self::Query) -> Option<(usize, Span)> {
+        self.leaf
+            .iter()
+            .filter(|&&(l, h, _, _)| l != el && h != eh)
+            .min_by_key(|&&(_, _, i, _)| i)
+            .map(|&(_, _, i, sp)| (i, sp))
+    }
+
+    fn find_branch(&self, excl_b: Option<u32>, (el, eh): Self::Query) -> Option<(usize, Span)> {
+        self.branches
+            .iter()
+            .filter(|e| excl_b != Some(e.branch) && e.lo != el && e.hi != eh)
+            .min_by_key(|e| e.idx)
+            .map(|e| (e.idx, e.span))
+    }
+}
+
+pub(super) fn sweep_crt_sorted(
+    m_left: i64,
+    left: &[ResidueEntry<'_>],
+    m_right: i64,
+    right: &[ResidueEntry<'_>],
+    swapped: bool,
+    hit_e2: &mut [bool],
+    collisions: &mut Vec<PiecewiseCollision>,
+) {
+    let mut horizon = ArmHorizon::default();
+    let mut prefix_max: Option<Vec<i64>> = None;
+    let mut li = 0usize;
+    for (ri, &er) in right.iter().enumerate() {
+        while li < left.len() && (left[li].lo < er.lo || (!swapped && left[li].lo == er.lo)) {
+            if !swapped || !hit_e2[li] {
+                horizon.insert(left[li].path, i128::from(left[li].hi), li, left[li].span);
+            }
+            li += 1;
+        }
+        let Some((cand_i, _)) = horizon.find_conflict(i128::from(er.lo), er.path) else {
+            continue;
+        };
+        if let Some((el_idx, witness)) =
+            find_crt_match(m_left, left, m_right, er, cand_i, li, &mut prefix_max)
+        {
+            let el = left[el_idx];
+            let (first_span, second_span) = if swapped {
+                hit_e2[el_idx] = true;
+                (er.span, el.span)
+            } else {
+                hit_e2[ri] = true;
+                (el.span, er.span)
+            };
+            collisions.push(PiecewiseCollision {
+                first_span,
+                second_span,
+                witness,
+            });
+        }
+    }
+}
+
+fn find_crt_match(
+    m_left: i64,
+    left: &[ResidueEntry<'_>],
+    m_right: i64,
+    er: ResidueEntry<'_>,
+    cand_i: usize,
+    limit: usize,
+    prefix_max: &mut Option<Vec<i64>>,
+) -> Option<(usize, Option<i64>)> {
+    let cand = left[cand_i];
+    let lo = cand.lo.max(er.lo);
+    let hi = cand.hi.min(er.hi);
+    if let Some(w) = crt_witness_in_range(m_left, cand.rem, m_right, er.rem, lo, hi) {
+        return Some((cand_i, w));
+    }
+    let pmax = prefix_max.get_or_insert_with(|| {
+        let mut run = i64::MIN;
+        left.iter()
+            .map(|e| {
+                run = run.max(e.hi);
+                run
+            })
+            .collect()
+    });
+    let start = pmax[..limit].partition_point(|&mhi| mhi < er.lo);
+    for (off, &el) in left[start..limit].iter().enumerate() {
+        let abs_idx = start + off;
+        if abs_idx == cand_i || el.hi < er.lo || branch_paths_exclusive(el.path, er.path) {
+            continue;
+        }
+        let ilo = el.lo.max(er.lo);
+        let ihi = el.hi.min(er.hi);
+        if let Some(w) = crt_witness_in_range(m_left, el.rem, m_right, er.rem, ilo, ihi) {
+            return Some((abs_idx, w));
+        }
+    }
+    None
 }
 
 pub(super) fn first_congruent_in_range(lo: i64, hi: i64, modulus: i64, rem: i64) -> Option<i64> {

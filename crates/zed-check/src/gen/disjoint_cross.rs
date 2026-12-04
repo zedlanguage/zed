@@ -13,7 +13,7 @@ use crate::gen_check::disjoint::{ExclusiveArm, PiecewiseCollision, ResidueEntry,
 pub(crate) use self::disjoint_horizon::ArmHorizon;
 pub use self::disjoint_horizon::branch_paths_exclusive;
 use self::disjoint_horizon::{
-    ArmCounter, KeyedArmHorizon, crt_witness_in_range, first_congruent_in_range, gcd_i64,
+    BridgeWitnessTrie, DiagWitnessTrie, first_congruent_in_range, gcd_i64, sweep_crt_sorted,
 };
 
 #[derive(Clone, Copy)]
@@ -53,32 +53,28 @@ fn check_modulus_pair(
     collisions: &mut Vec<PiecewiseCollision>,
 ) {
     let g = gcd_i64(m1, m2);
-    let mut by_g: FastHashMap<i64, Vec<ResidueEntry<'_>>> = FastHashMap::default();
+    let mut by_g1: FastHashMap<i64, Vec<ResidueEntry<'_>>> = FastHashMap::default();
+    let mut by_g2: FastHashMap<i64, Vec<ResidueEntry<'_>>> = FastHashMap::default();
     for &e1 in e1s {
-        by_g.entry(e1.rem.rem_euclid(g)).or_default().push(e1);
+        by_g1.entry(e1.rem.rem_euclid(g)).or_default().push(e1);
     }
     for &e2 in e2s {
-        let Some(matches) = by_g.get(&e2.rem.rem_euclid(g)) else {
+        let k = e2.rem.rem_euclid(g);
+        if by_g1.contains_key(&k) {
+            by_g2.entry(k).or_default().push(e2);
+        }
+    }
+    let mut g_keys: Vec<i64> = by_g2.keys().copied().collect();
+    g_keys.sort_unstable();
+    for gk in g_keys {
+        let (Some(mut b1), Some(mut b2)) = (by_g1.remove(&gk), by_g2.remove(&gk)) else {
             continue;
         };
-        for &e1 in matches {
-            if branch_paths_exclusive(e1.path, e2.path) {
-                continue;
-            }
-            let ilo = e1.lo.max(e2.lo);
-            let ihi = e1.hi.min(e2.hi);
-            if ilo > ihi {
-                continue;
-            }
-            if let Some(witness) = crt_witness_in_range(m1, e1.rem, m2, e2.rem, ilo, ihi) {
-                collisions.push(PiecewiseCollision {
-                    first_span: e1.span,
-                    second_span: e2.span,
-                    witness,
-                });
-                break;
-            }
-        }
+        b1.sort_unstable_by_key(|e| (e.lo, e.hi));
+        b2.sort_unstable_by_key(|e| (e.lo, e.hi));
+        let mut hit_e2 = vec![false; b2.len()];
+        sweep_crt_sorted(m1, &b1, m2, &b2, false, &mut hit_e2, collisions);
+        sweep_crt_sorted(m2, &b2, m1, &b1, true, &mut hit_e2, collisions);
     }
 }
 
@@ -92,9 +88,11 @@ pub(crate) fn check_interval_vs_residue(
     }
     let mut prefix_max_hi = Vec::with_capacity(intervals.len());
     let mut run_max = i64::MIN;
-    for &(_, hi, _, _) in intervals {
+    let mut all_iv_h = ArmHorizon::default();
+    for (idx, &(_, hi, ispan, ipath)) in intervals.iter().enumerate() {
         run_max = run_max.max(hi);
         prefix_max_hi.push(run_max);
+        all_iv_h.insert(ipath, i128::from(hi), idx, ispan);
     }
     let mut mods: Vec<i64> = by_mod.keys().copied().collect();
     mods.sort_unstable();
@@ -103,11 +101,11 @@ pub(crate) fn check_interval_vs_residue(
             continue;
         };
         for &re in entries {
-            let start = prefix_max_hi.partition_point(|&mhi| mhi < re.lo);
-            let end = intervals.partition_point(|&(lo, _, _, _)| lo <= re.hi);
-            if start >= end {
+            if all_iv_h.find_conflict(i128::from(re.lo), re.path).is_none() {
                 continue;
             }
+            let start = prefix_max_hi.partition_point(|&mhi| mhi < re.lo);
+            let end = intervals.partition_point(|&(lo, _, _, _)| lo <= re.hi);
             for &(lo, hi, ispan, ipath) in &intervals[start..end] {
                 if hi < re.lo || branch_paths_exclusive(ipath, re.path) {
                     continue;
@@ -263,41 +261,22 @@ fn sweep_bridge_vs_diagonal<'a>(
     if diags.is_empty() {
         return;
     }
-    let mut total_diag = ArmCounter::default();
-    let mut diag_by_sym: FastHashMap<Option<SymId>, ArmCounter> = FastHashMap::default();
-    let mut all_diags: Vec<IndexedSym<'a>> = Vec::new();
     let mut keys: Vec<Option<SymId>> = diags.keys().copied().collect();
     keys.sort_unstable_by_key(|&k| sym_opt_key(k));
+    let mut diag_trie = DiagWitnessTrie::default();
     for k in &keys {
         if let Some(group) = diags.get(k) {
-            let cnt = diag_by_sym.entry(*k).or_default();
             for &d in group {
-                total_diag.insert(d.e.path);
-                cnt.insert(d.e.path);
-                all_diags.push(d);
+                diag_trie.insert(d.e.lo_sym, d.e.path, d.idx, d.e.span);
             }
         }
     }
-    all_diags.sort_unstable_by_key(|d| d.idx);
 
     let mut by_hi_sym: FastHashMap<Option<SymId>, Vec<IndexedSym<'a>>> = FastHashMap::default();
     let mut by_lo_sym: FastHashMap<Option<SymId>, Vec<IndexedSym<'a>>> = FastHashMap::default();
     for &b in bridges {
-        let tot = total_diag.count_non_exclusive(b.e.path);
-        let cu = diag_by_sym
-            .get(&b.e.lo_sym)
-            .map_or(0, |c| c.count_non_exclusive(b.e.path));
-        let cv = diag_by_sym
-            .get(&b.e.hi_sym)
-            .map_or(0, |c| c.count_non_exclusive(b.e.path));
-        if tot > cu + cv
-            && let Some(d) = all_diags.iter().find(|d| {
-                d.e.lo_sym != b.e.lo_sym
-                    && d.e.lo_sym != b.e.hi_sym
-                    && !branch_paths_exclusive(d.e.path, b.e.path)
-            })
-        {
-            push_ordered_collision(d.idx, d.e.span, b.idx, b.e.span, collisions);
+        if let Some((di, ds)) = diag_trie.find_excluding((b.e.lo_sym, b.e.hi_sym), b.e.path) {
+            push_ordered_collision(di, ds, b.idx, b.e.span, collisions);
         }
         by_hi_sym.entry(b.e.hi_sym).or_default().push(b);
         by_lo_sym.entry(b.e.lo_sym).or_default().push(b);
@@ -355,41 +334,13 @@ fn sweep_bridge_vs_bridge(bridges: &[IndexedSym<'_>], collisions: &mut Vec<Piece
     if bridges.len() < 2 {
         return;
     }
-    let mut total_br = ArmCounter::default();
-    let mut br_by_hi: FastHashMap<Option<SymId>, ArmCounter> = FastHashMap::default();
-    let mut br_by_lo: FastHashMap<Option<SymId>, ArmCounter> = FastHashMap::default();
-    let mut br_by_pair: FastHashMap<(Option<SymId>, Option<SymId>), ArmCounter> =
-        FastHashMap::default();
-
-    for (pos, &b) in bridges.iter().enumerate() {
-        let tot = total_br.count_non_exclusive(b.e.path);
-        let c_hi = br_by_hi
-            .get(&b.e.lo_sym)
-            .map_or(0, |c| c.count_non_exclusive(b.e.path));
-        let c_lo = br_by_lo
-            .get(&b.e.hi_sym)
-            .map_or(0, |c| c.count_non_exclusive(b.e.path));
-        let c_both = br_by_pair
-            .get(&(b.e.hi_sym, b.e.lo_sym))
-            .map_or(0, |c| c.count_non_exclusive(b.e.path));
-        if tot + c_both > c_hi + c_lo
-            && let Some(a) = bridges[..pos].iter().find(|a| {
-                a.e.hi_sym != b.e.lo_sym
-                    && b.e.hi_sym != a.e.lo_sym
-                    && !branch_paths_exclusive(a.e.path, b.e.path)
-            })
-        {
-            push_ordered_collision(a.idx, a.e.span, b.idx, b.e.span, collisions);
+    let mut trie = BridgeWitnessTrie::default();
+    for &b in bridges {
+        if let Some((ai, aspan)) = trie.find_excluding((b.e.hi_sym, b.e.lo_sym), b.e.path) {
+            push_ordered_collision(ai, aspan, b.idx, b.e.span, collisions);
         }
-        total_br.insert(b.e.path);
-        br_by_hi.entry(b.e.hi_sym).or_default().insert(b.e.path);
-        br_by_lo.entry(b.e.lo_sym).or_default().insert(b.e.path);
-        br_by_pair
-            .entry((b.e.lo_sym, b.e.hi_sym))
-            .or_default()
-            .insert(b.e.path);
+        trie.insert((b.e.lo_sym, b.e.hi_sym), b.e.path, b.idx, b.e.span);
     }
-
     sweep_non_opposing_bridge_cuts(bridges, collisions);
     sweep_opposing_bridge_pairs(bridges, collisions);
 }
@@ -416,15 +367,15 @@ fn sweep_non_opposing_bridge_cuts<'a>(
         };
         ls.sort_by_key(|a| (std::cmp::Reverse(a.e.hi_off), a.idx));
         rs.sort_by_key(|b| (std::cmp::Reverse(b.e.lo_off), b.idx));
-        let mut h = KeyedArmHorizon::default();
+        let mut trie = DiagWitnessTrie::default();
         let mut li = 0usize;
         for b in rs {
             while li < ls.len() && ls[li].e.hi_off >= b.e.lo_off {
                 let a = ls[li];
-                h.insert(a.e.lo_sym, a.e.path, 1, a.idx, a.e.span);
+                trie.insert(a.e.lo_sym, a.e.path, a.idx, a.e.span);
                 li += 1;
             }
-            if let Some((pi, ps)) = h.find_conflict_excluding(b.e.hi_sym, 0, b.e.path) {
+            if let Some((pi, ps)) = trie.find_excluding((b.e.hi_sym, b.e.hi_sym), b.e.path) {
                 push_ordered_collision(pi, ps, b.idx, b.e.span, collisions);
             }
         }
@@ -479,16 +430,24 @@ pub(crate) fn check_symbolic_vs_residue(
     if symbolics.is_empty() || by_mod.is_empty() {
         return;
     }
+    let mut mods: Vec<i64> = by_mod.keys().copied().collect();
+    mods.sort_unstable();
+    let mut res_horizon = ArmHorizon::default();
+    let mut ridx = 0usize;
+    for m in mods {
+        if let Some(entries) = by_mod.get(&m) {
+            for &re in entries {
+                res_horizon.insert(re.path, 1, ridx, re.span);
+                ridx += 1;
+            }
+        }
+    }
     for &s in symbolics {
         if s.lo_sym == s.hi_sym && s.lo_off > s.hi_off {
             continue;
         }
-        for entries in by_mod.values() {
-            for &re in entries {
-                if !branch_paths_exclusive(s.path, re.path) {
-                    obligations.push((s.span, re.span));
-                }
-            }
+        if let Some((_, rspan)) = res_horizon.find_conflict(0, s.path) {
+            obligations.push((s.span, rspan));
         }
     }
 }

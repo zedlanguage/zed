@@ -290,3 +290,254 @@ fn t4_scaling_negative_control_quadratic_box_pairs() {
         "expected BenchError::WorkLimitExceeded on quadratic negative control, got {neg:?}"
     );
 }
+
+#[test]
+fn t4_disjoint_identical_intervals_exclusive_arms_scaling() -> TestRes {
+    let rep = check_scaling(
+        "t4_disjoint_identical_intervals_exclusive_arms_1024_to_8192",
+        1_024,
+        3,
+        |n| {
+            (0..n)
+                .map(|i| PiecewiseDomain::Interval {
+                    lo: 0,
+                    hi: 10,
+                    span: sp(i),
+                    arm: Some(ExclusiveArm {
+                        branch_id: 77,
+                        arm_idx: u32::try_from(i).unwrap_or(0),
+                    }),
+                })
+                .collect::<Vec<_>>()
+        },
+        |pieces| {
+            let proof = check_piecewise_disjointness(pieces, false);
+            assert_eq!(proof, DisjointnessProof::Disjoint);
+            black_box(proof)
+        },
+    )?;
+    assert_preferred_scaling(
+        &rep,
+        BytesExpectation::MustAllocate,
+        WorkExpectation::Linear { min_ratio: 4.0 },
+    )
+}
+
+#[test]
+fn t4_disjoint_cross_modulus_coprime_disjoint_intervals_scaling() -> TestRes {
+    let rep = check_scaling(
+        "t4_disjoint_cross_modulus_coprime_1024_to_8192",
+        1_024,
+        3,
+        |n| {
+            let half = n / 2;
+            let mut out = Vec::with_capacity(n);
+            for i in 0..half {
+                let x = (i as i64) * 4;
+                out.push(PiecewiseDomain::Residue {
+                    modulus: 2,
+                    rem: 0,
+                    lo: Some(x),
+                    hi: Some(x),
+                    span: sp(i),
+                    arm: None,
+                });
+            }
+            for i in 0..half {
+                let x = (i as i64) * 4 + 2;
+                out.push(PiecewiseDomain::Residue {
+                    modulus: 3,
+                    rem: x.rem_euclid(3),
+                    lo: Some(x),
+                    hi: Some(x),
+                    span: sp(half + i),
+                    arm: None,
+                });
+            }
+            out
+        },
+        |pieces| {
+            let proof = check_piecewise_disjointness(pieces, false);
+            assert_eq!(proof, DisjointnessProof::Disjoint);
+            black_box(proof)
+        },
+    )?;
+    assert_preferred_scaling(
+        &rep,
+        BytesExpectation::MustAllocate,
+        WorkExpectation::Linear { min_ratio: 4.0 },
+    )
+}
+
+#[test]
+fn t4_disjoint_bridge_vs_diagonal_and_bridge_late_witness_scaling() -> TestRes {
+    // 1. `N/2` same-base diagonals on `s1` + 1 late diagonal witness on `s3` + `N/2` `(s1, s2)` bridges.
+    let r_bd = check_scaling(
+        "t4_disjoint_bridge_vs_diagonal_late_witness_1024_to_8192",
+        1_024,
+        3,
+        |n| {
+            let half = n / 2;
+            let s1 = Some(SymId(10));
+            let s2 = Some(SymId(20));
+            let s3 = Some(SymId(30));
+            let mut out = Vec::with_capacity(n + 1);
+            for i in 0..half {
+                let base = (i as i64) * 4;
+                out.push(PiecewiseDomain::SymbolicSplit {
+                    lo_sym: s1,
+                    lo_off: base,
+                    hi_sym: s1,
+                    hi_off: base + 1,
+                    span: sp(i),
+                    arm: None,
+                });
+            }
+            out.push(PiecewiseDomain::SymbolicSplit {
+                lo_sym: s3,
+                lo_off: 0,
+                hi_sym: s3,
+                hi_off: 1,
+                span: sp(half),
+                arm: None,
+            });
+            for i in 0..half {
+                let arm_idx = u32::try_from(i).unwrap_or(0);
+                out.push(PiecewiseDomain::SymbolicSplit {
+                    lo_sym: s1,
+                    lo_off: (half as i64) * 4,
+                    hi_sym: s2,
+                    hi_off: -1,
+                    span: sp(half + 1 + i),
+                    arm: Some(ExclusiveArm {
+                        branch_id: 88,
+                        arm_idx,
+                    }),
+                });
+            }
+            out
+        },
+        |pieces| {
+            let proof = check_piecewise_disjointness(pieces, false);
+            assert!(matches!(proof, DisjointnessProof::Collision(ref c) if !c.is_empty()));
+            black_box(proof)
+        },
+    )?;
+    assert_preferred_scaling(
+        &r_bd,
+        BytesExpectation::MustAllocate,
+        WorkExpectation::Linear { min_ratio: 4.0 },
+    )?;
+
+    // 2. `N/2` `(s1, s2)` bridges + 1 late `(s3, s4)` witness + `N/2` `(s2, s1)` bridges on exclusive arms.
+    let r_bb = check_scaling(
+        "t4_disjoint_bridge_vs_bridge_late_witness_1024_to_8192",
+        1_024,
+        3,
+        |n| {
+            let half = n / 2;
+            let s1 = Some(SymId(10));
+            let s2 = Some(SymId(20));
+            let s3 = Some(SymId(30));
+            let s4 = Some(SymId(40));
+            let mut out = Vec::with_capacity(n + 1);
+            for i in 0..half {
+                out.push(PiecewiseDomain::SymbolicSplit {
+                    lo_sym: s1,
+                    lo_off: 0,
+                    hi_sym: s2,
+                    hi_off: -1,
+                    span: sp(i),
+                    arm: Some(ExclusiveArm {
+                        branch_id: 91,
+                        arm_idx: u32::try_from(i).unwrap_or(0),
+                    }),
+                });
+            }
+            out.push(PiecewiseDomain::SymbolicSplit {
+                lo_sym: s3,
+                lo_off: 0,
+                hi_sym: s4,
+                hi_off: 0,
+                span: sp(half),
+                arm: None,
+            });
+            for i in 0..half {
+                out.push(PiecewiseDomain::SymbolicSplit {
+                    lo_sym: s2,
+                    lo_off: 0,
+                    hi_sym: s1,
+                    hi_off: -1,
+                    span: sp(half + 1 + i),
+                    arm: Some(ExclusiveArm {
+                        branch_id: 91,
+                        arm_idx: u32::try_from(half + i).unwrap_or(0),
+                    }),
+                });
+            }
+            out
+        },
+        |pieces| {
+            let proof = check_piecewise_disjointness(pieces, false);
+            assert!(matches!(proof, DisjointnessProof::Collision(ref c) if !c.is_empty()));
+            black_box(proof)
+        },
+    )?;
+    assert_preferred_scaling(
+        &r_bb,
+        BytesExpectation::MustAllocate,
+        WorkExpectation::Linear { min_ratio: 4.0 },
+    )
+}
+
+#[test]
+fn t4_disjoint_symbolic_vs_residue_exclusive_arms_scaling() -> TestRes {
+    let rep = check_scaling(
+        "t4_disjoint_symbolic_vs_residue_exclusive_arms_1024_to_8192",
+        1_024,
+        3,
+        |n| {
+            let half = n / 2;
+            let s1 = Some(SymId(10));
+            let s2 = Some(SymId(20));
+            let mut out = Vec::with_capacity(n);
+            for i in 0..half {
+                out.push(PiecewiseDomain::SymbolicSplit {
+                    lo_sym: s1,
+                    lo_off: 0,
+                    hi_sym: s2,
+                    hi_off: -1,
+                    span: sp(i),
+                    arm: Some(ExclusiveArm {
+                        branch_id: 95,
+                        arm_idx: u32::try_from(i).unwrap_or(0),
+                    }),
+                });
+            }
+            for i in 0..half {
+                out.push(PiecewiseDomain::Residue {
+                    modulus: 2,
+                    rem: 0,
+                    lo: Some(0),
+                    hi: Some(100),
+                    span: sp(half + i),
+                    arm: Some(ExclusiveArm {
+                        branch_id: 95,
+                        arm_idx: u32::try_from(half + i).unwrap_or(0),
+                    }),
+                });
+            }
+            out
+        },
+        |pieces| {
+            let proof = check_piecewise_disjointness(pieces, false);
+            assert_eq!(proof, DisjointnessProof::Disjoint);
+            black_box(proof)
+        },
+    )?;
+    assert_preferred_scaling(
+        &rep,
+        BytesExpectation::MustAllocate,
+        WorkExpectation::Linear { min_ratio: 4.0 },
+    )
+}

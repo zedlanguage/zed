@@ -8,8 +8,6 @@ use crate::ir::{
     ConstId, ConstVal, FuncId, IdSpan, NodeKind, PrimOp, Region, RegionId, ValueId, ZirModule,
 };
 
-const MAX_THETA_STEPS: usize = 16_384;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ZVal {
     Bool(bool),
@@ -68,7 +66,7 @@ enum Frame {
     ThetaStep {
         body: RegionId,
         out_vids: Vec<ValueId>,
-        steps_left: usize,
+        steps_left: u64,
     },
 }
 
@@ -76,6 +74,7 @@ pub(crate) fn run_zir_func(
     module: &ZirModule,
     fid: FuncId,
     args: &[ZVal],
+    max_theta_steps: u64,
 ) -> Result<ZVal, FramePlanError> {
     let func = module.funcs.get(fid).ok_or(eval_err("missing FuncId"))?;
     let body_reg = get_region(module, func.body)?;
@@ -90,7 +89,14 @@ pub(crate) fn run_zir_func(
     while let Some(frame) = stack.pop() {
         match frame {
             Frame::Region { rid, next_node } => {
-                step_region_node(module, rid, next_node, &mut env, &mut stack)?;
+                step_region_node(
+                    module,
+                    rid,
+                    next_node,
+                    max_theta_steps,
+                    &mut env,
+                    &mut stack,
+                )?;
             }
             Frame::GammaOut { branch, out_vids } => {
                 let reg = get_region(module, branch)?;
@@ -118,6 +124,7 @@ fn step_region_node(
     module: &ZirModule,
     rid: RegionId,
     next_node: usize,
+    max_theta_steps: u64,
     env: &mut [Option<ZVal>],
     stack: &mut Vec<Frame>,
 ) -> Result<(), FramePlanError> {
@@ -147,7 +154,7 @@ fn step_region_node(
             step_gamma_node(module, branches, &inputs, outputs, env, stack)?;
         }
         NodeKind::Theta { body } => {
-            step_theta_node(module, body, &inputs, outputs, env, stack)?;
+            step_theta_node(module, body, &inputs, outputs, max_theta_steps, env, stack)?;
         }
         _ => return Err(eval_err("unsupported node kind in frame ZIR")),
     }
@@ -197,6 +204,7 @@ fn step_theta_node(
     body: RegionId,
     inputs: &[ZVal],
     outputs: Vec<ValueId>,
+    max_theta_steps: u64,
     env: &mut [Option<ZVal>],
     stack: &mut Vec<Frame>,
 ) -> Result<(), FramePlanError> {
@@ -207,7 +215,7 @@ fn step_theta_node(
     stack.push(Frame::ThetaStep {
         body,
         out_vids: outputs,
-        steps_left: MAX_THETA_STEPS,
+        steps_left: max_theta_steps,
     });
     stack.push(Frame::Region {
         rid: body,
@@ -220,7 +228,7 @@ fn step_theta_out(
     module: &ZirModule,
     body: RegionId,
     out_vids: Vec<ValueId>,
-    steps_left: usize,
+    steps_left: u64,
     env: &mut [Option<ZVal>],
     stack: &mut Vec<Frame>,
 ) -> Result<(), FramePlanError> {

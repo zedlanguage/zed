@@ -251,11 +251,42 @@ fn evaluator_vm_defensive_error_paths_fail_closed() -> TestResult {
         Err(FramePlanError::Eval { .. })
     ));
 
-    // 2. Step-budget exceeded in Theta VM (`n_steps > 16_384`).
-    let mut huge_in = base_in.clone();
-    huge_in.n_steps = 16_500;
+    // 2. Non-terminating synthetic Theta exceeding input-derived step budget fails closed.
+    let (m_inf, f_inf) = make_single_fn(|b, int| {
+        let bf = EdgeFact::typed(ZirType::Bool);
+        let inf_f = EdgeFact::typed(ZirType::Int);
+        let (r, _) = b
+            .create_region(RegionKind::Function, &[])
+            .ok()
+            .unwrap_or_default();
+        let c0 = b
+            .emit_const(r, ConstVal::Int(zed_num::Int::from(0)), inf_f.clone(), sp)
+            .ok()
+            .map(|x| x.1)
+            .unwrap_or_default();
+        let (tb, tp) = b
+            .create_region(RegionKind::ThetaBody, &[ParamSpec::new(inf_f.clone())])
+            .ok()
+            .unwrap_or_default();
+        let ct = b
+            .emit_const(tb, ConstVal::Bool(true), bf, sp)
+            .ok()
+            .map(|x| x.1)
+            .unwrap_or_default();
+        let _ = b.set_region_results(tb, &[ct, tp[0]]);
+        let tout = b
+            .emit_theta(r, tb, &[c0], std::slice::from_ref(&inf_f), sp)
+            .ok()
+            .map(|x| x.1[0])
+            .unwrap_or_default();
+        let _ = b.set_region_results(r, &[tout]);
+        let name = int.intern("inf_theta");
+        b.add_function(name, r, true, sp).ok().unwrap_or_default()
+    });
+    let mut low_inf = lowered.clone();
+    low_inf.step_fn = f_inf;
     assert!(matches!(
-        eval_lowered_frame_zir(&module, &lowered, &plan, &huge_in),
+        eval_lowered_frame_zir(&m_inf, &low_inf, &plan, &base_in),
         Err(FramePlanError::Eval { .. })
     ));
 

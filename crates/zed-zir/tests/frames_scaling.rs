@@ -15,7 +15,8 @@ use zed_intern::Interner;
 use zed_span::Span;
 use zed_zir::{
     FrameAccessKind, FrameAccessSite, FrameBoundsProof, FrameEvalInput, FrameVarWindowSpec,
-    FrameWindowPlan, ThetaRetentionSpec, ThetaStepCountSpec, ZirType, compute_frame_window_digest,
+    FrameWindowPlan, ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan,
+    ThetaRetentionSpec, ThetaStepCountSpec, ZirType, compute_frame_window_digest,
     decode_frame_window_plan, encode_frame_window_plan, eval_frame_plan_ref,
     eval_lowered_frame_zir, infer_bounds_proof, lower_frame_window_to_zir,
     validate_frame_window_plan,
@@ -279,7 +280,59 @@ fn zir_frames_hardware_pmu_scaling_suite() -> TestResult {
         WorkExpectation::Linear { min_ratio: 5.0 },
     )?;
 
-    // 5. Zero-allocation static guard-elision inference (`4_096 -> 32_768`, strictly 0 B!).
+    // 5. `FrameWindowPlan::from_theta_plan` (`1_024 -> 8_192` vars, 1 relative site per var).
+    let rep_from_theta = check_scaling(
+        "theta_to_frame_plan_one_relative_site_per_var_1024_to_8192",
+        1_024,
+        3,
+        |n| {
+            let interner = Interner::new();
+            let sp = Span::synthetic();
+            let mut gen_vars = Vec::with_capacity(n);
+            let mut sites = Vec::with_capacity(n);
+            for i in 0..n {
+                let slot = u32::try_from(i).unwrap_or(u32::MAX);
+                gen_vars.push(ThetaGenVarSpec {
+                    slot,
+                    ty: ZirType::Int,
+                    local: false,
+                    carry_forward: false,
+                    max_lookback: 2,
+                    retention: ThetaRetentionSpec::FixedRing(2),
+                    may_carry_skipped_sentinel: false,
+                    debug_name: None,
+                });
+                sites.push((slot, FrameAccessKind::RelativeLookback { dist: 2 }, 0, sp));
+            }
+            let theta = ThetaLoopPlan::new(
+                ThetaLoopKind::GenLoop,
+                gen_vars,
+                vec![],
+                vec![],
+                vec![],
+                ThetaStepCountSpec::ExactConst(16),
+                None,
+                ThetaKeyOnlySplit::default(),
+                false,
+                None,
+                sp,
+                &interner,
+            );
+            (theta, sites, interner)
+        },
+        |(theta, sites, interner)| {
+            let res = FrameWindowPlan::from_theta_plan(theta, sites, interner);
+            assert!(res.is_ok());
+            black_box(res)
+        },
+    )?;
+    assert_report(
+        &rep_from_theta,
+        BytesExpectation::MustAllocate,
+        WorkExpectation::Linear { min_ratio: 5.0 },
+    )?;
+
+    // 6. Zero-allocation static guard-elision inference (`4_096 -> 32_768`, strictly 0 B!).
     let rep_zero = check_scaling(
         "frames_zero_alloc_bounds_queries_4096_to_32768",
         4_096,

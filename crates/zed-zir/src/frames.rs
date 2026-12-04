@@ -181,24 +181,7 @@ impl FrameWindowPlan {
         } else {
             theta.step_count.min_steps()
         };
-        let vars: Vec<FrameVarWindowSpec> = theta
-            .gen_vars
-            .iter()
-            .map(|gv| {
-                let sentinel_depth =
-                    infer_var_sentinel_depth(gv.slot, gv.max_lookback, requested_sites);
-                FrameVarWindowSpec {
-                    slot: gv.slot,
-                    ty: gv.ty.clone(),
-                    local: gv.local,
-                    max_lookback: gv.max_lookback,
-                    retention: gv.retention,
-                    sentinel_depth,
-                    may_carry_skipped_sentinel: gv.may_carry_skipped_sentinel,
-                    debug_name: gv.debug_name,
-                }
-            })
-            .collect();
+        let vars = frame_vars_with_sentinels(theta, requested_sites);
         let mut access_sites = Vec::with_capacity(requested_sites.len());
         for &(var_slot, kind, min_step_at_site, span) in requested_sites {
             let Some(var) = vars.get(var_slot as usize) else {
@@ -243,36 +226,48 @@ impl FrameWindowPlan {
     }
 }
 
-fn infer_var_sentinel_depth(
-    slot: u32,
-    max_lookback: u32,
+fn frame_vars_with_sentinels(
+    theta: &ThetaLoopPlan,
     requested_sites: &[(u32, FrameAccessKind, u64, Span)],
-) -> u32 {
-    if max_lookback == 0 {
-        return 0;
-    }
-    if requested_sites.is_empty() {
-        return max_lookback;
-    }
-    let mut needed = 0u64;
+) -> Vec<FrameVarWindowSpec> {
+    let mut needed = vec![0u64; theta.gen_vars.len()];
     for &(site_slot, kind, min_step, _) in requested_sites {
-        if site_slot == slot {
-            match kind {
-                FrameAccessKind::RelativeLookback { dist } => {
-                    needed = needed.max(u64::from(dist).saturating_sub(min_step));
-                }
-                FrameAccessKind::SliceLastK { k } => {
-                    needed = needed.max(u64::from(k).saturating_sub(min_step));
-                }
-                FrameAccessKind::DynamicLookback { max_window } => {
-                    needed = needed.max(max_window.saturating_sub(min_step));
-                }
-                FrameAccessKind::AbsoluteIndex { .. } => {}
-            }
-        }
+        let Some(slot_need) = needed.get_mut(site_slot as usize) else {
+            continue;
+        };
+        let req = match kind {
+            FrameAccessKind::RelativeLookback { dist } => u64::from(dist).saturating_sub(min_step),
+            FrameAccessKind::SliceLastK { k } => u64::from(k).saturating_sub(min_step),
+            FrameAccessKind::DynamicLookback { max_window } => max_window.saturating_sub(min_step),
+            FrameAccessKind::AbsoluteIndex { .. } => 0,
+        };
+        *slot_need = (*slot_need).max(req);
     }
-    let clamped = needed.min(u64::from(max_lookback));
-    u32::try_from(clamped).unwrap_or(max_lookback)
+    let default_to_max = requested_sites.is_empty();
+    theta
+        .gen_vars
+        .iter()
+        .map(|gv| {
+            let sentinel_depth = if gv.max_lookback == 0 {
+                0
+            } else if default_to_max {
+                gv.max_lookback
+            } else {
+                let raw = needed.get(gv.slot as usize).copied().unwrap_or(0);
+                u32::try_from(raw.min(u64::from(gv.max_lookback))).unwrap_or(gv.max_lookback)
+            };
+            FrameVarWindowSpec {
+                slot: gv.slot,
+                ty: gv.ty.clone(),
+                local: gv.local,
+                max_lookback: gv.max_lookback,
+                retention: gv.retention,
+                sentinel_depth,
+                may_carry_skipped_sentinel: gv.may_carry_skipped_sentinel,
+                debug_name: gv.debug_name,
+            }
+        })
+        .collect()
 }
 
 const fn infer_bounds_proof_with_breaks(

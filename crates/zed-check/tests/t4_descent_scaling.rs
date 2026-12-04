@@ -2,7 +2,7 @@
 //! Dedicated `zed-benchkit` `1x -> 8x` hardware-PMU scaling benchmark for
 //! generation-loop variant scanning (`crates/zed-check/src/descent/loops.rs`):
 //! verifies linear `O(n)` scaling of `check_gen_loop_variant` on a single
-//! generation `loop` containing `n = 64 -> 512` distinct initialized
+//! generation `loop` containing `n = 512 -> 4096` distinct initialized
 //! non-affine state updates, with zero setup or teardown inside measured
 //! closures and negative controls proving `WorkLimitExceeded` and
 //! `UnexpectedAllocation`.
@@ -118,11 +118,11 @@ fn assert_linear_pmu(report: &ScalingReport) -> TestRes {
 
 #[test]
 fn loop_gen_updates_variant_scan_scales_linearly_1x_to_8x() -> TestRes {
-    // 1. Single loop with `n = 64 -> 512` initialized non-affine updates followed by
+    // 1. Single loop with `n = 512 -> 4096` initialized non-affine updates followed by
     //    one valid countdown variant `k' = k - 1` (scans all `n` updates before proving).
     let proved_rep = check_scaling_fresh(
-        "descent_loop_non_affine_updates_proved_64_to_512",
-        64,
+        "descent_loop_non_affine_updates_proved_512_to_4096",
+        512,
         3,
         |n| prepare_loop_unit(n, true),
         |mut prep| {
@@ -140,11 +140,11 @@ fn loop_gen_updates_variant_scan_scales_linearly_1x_to_8x() -> TestRes {
     )?;
     assert_linear_pmu(&proved_rep)?;
 
-    // 2. Single unproved loop with `n = 64 -> 512` initialized non-affine updates and
+    // 2. Single unproved loop with `n = 512 -> 4096` initialized non-affine updates and
     //    zero qualifying variant (exhausts the entire `gen_updates` loop).
     let unproved_rep = check_scaling_fresh(
-        "descent_loop_non_affine_updates_unproved_64_to_512",
-        64,
+        "descent_loop_non_affine_updates_unproved_512_to_4096",
+        512,
         3,
         |n| prepare_loop_unit(n, false),
         |mut prep| {
@@ -171,7 +171,7 @@ fn loop_gen_updates_variant_scan_scales_linearly_1x_to_8x() -> TestRes {
     // 4. Negative control B: quadratic `O(n^2)` work must fail `check_scaling`.
     let quad_err = check_scaling(
         "descent_loop_quadratic_negative_control",
-        64,
+        512,
         2,
         |n| (0..n).collect::<Vec<usize>>(),
         |xs| {

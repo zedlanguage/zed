@@ -201,10 +201,10 @@ fn bind_all_loop_initials(
     out
 }
 
-/// Phase 3 of `Expr::Loop`: checks carrier post-fixpoint convergence via
-/// speculative `TrialTx` widening (`<= 3` rounds), then validates guards,
-/// flow violations, must-assign, `U_k` checkpoints, static boundary coverage,
-/// Presburger `::len`, retention windows, and final types.
+/// Phase 3 of `Expr::Loop`: iterates speculative `TrialTx` carrier widening to
+/// full post-fixpoint convergence, then validates guards, flow violations,
+/// must-assign, `U_k` checkpoints, static boundaries, Presburger `::len`,
+/// retention windows, and final types.
 pub(crate) fn finish_loop_body(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
@@ -218,12 +218,10 @@ pub(crate) fn finish_loop_body(
     let while_start = vals.len().saturating_sub(state.while_stops.len());
     let while_tys: Vec<TypeId> = vals.drain(while_start..).collect();
 
-    if state.round < 3 {
-        let updates = compute_widened_loop_carriers(env, inputs, &state);
-        if !updates.is_empty() {
-            retry_loop_body_with_widened_carriers(env, state, updates, work);
-            return;
-        }
+    let updates = compute_widened_loop_carriers(env, inputs, &state);
+    if !updates.is_empty() {
+        retry_loop_body_with_widened_carriers(env, state, updates, work);
+        return;
     }
 
     env.commit_tx(state.trial_mark);
@@ -251,22 +249,30 @@ fn compute_widened_loop_carriers(
     state: &LoopBodyState,
 ) -> Vec<(SymId, TypeId)> {
     let next_tys = collect_all_gen_var_types(env, inputs, state);
+    let max_precise = state.summary.gen_vars.len().saturating_mul(2);
+    let never = env.arena.never;
     let mut updates = Vec::new();
     for &gv in &state.summary.gen_vars {
         if state.declared_var_tys.contains_key(&gv) {
             continue;
         }
         let raw_next = next_tys.get(&gv).copied().unwrap_or(env.arena.any);
-        let cur = state
-            .cur_carriers
-            .get(&gv)
-            .copied()
-            .unwrap_or(env.arena.never);
-        if !is_subtype(&env.arena, raw_next, cur).unwrap_or(false) {
-            let widened = widen_gen_carrier(&mut env.arena, cur, raw_next, state.round);
-            if widened != cur {
-                updates.push((gv, widened));
-            }
+        let cur = state.cur_carriers.get(&gv).copied().unwrap_or(never);
+        if is_subtype(&env.arena, raw_next, cur).unwrap_or(false) {
+            continue;
+        }
+        let init_ty = state.init_var_tys.get(&gv).copied().unwrap_or(never);
+        let var_round = if cur == init_ty {
+            0
+        } else {
+            1 + usize::from(state.round > max_precise)
+        };
+        let mut widened = widen_gen_carrier(&mut env.arena, cur, raw_next, var_round);
+        if widened == cur || !is_subtype(&env.arena, raw_next, widened).unwrap_or(false) {
+            widened = env.arena.any;
+        }
+        if widened != cur {
+            updates.push((gv, widened));
         }
     }
     updates
@@ -385,29 +391,32 @@ pub(crate) fn check_loop_guards(
 ) -> (Vec<GuardPlan>, TypeId) {
     let mut guards = Vec::with_capacity(while_stops.len() + until_stops.len());
     let mut all_atoms = Vec::new();
-    for (&(stmt, cond, span), &ty) in while_stops.iter().zip(while_tys) {
-        let atoms = validate_guard_bool(env, ty, span, "`while` guard must be `bool`");
-        if atoms != env.arena.never {
-            all_atoms.push(atoms);
+    let w = (
+        while_stops,
+        while_tys,
+        GuardPos::Before,
+        "`while` guard must be `bool`",
+    );
+    let u = (
+        until_stops,
+        until_tys,
+        GuardPos::After,
+        "`until` guard must be `bool`",
+    );
+    for (stops, tys, pos, msg) in [w, u] {
+        for (&(stmt, cond, span), &ty) in stops.iter().zip(tys) {
+            let atoms = validate_guard_bool(env, ty, span, msg);
+            if atoms != env.arena.never {
+                all_atoms.push(atoms);
+            }
+            let bubbled_atoms = atoms;
+            guards.push(GuardPlan {
+                pos,
+                stmt,
+                cond,
+                bubbled_atoms,
+            });
         }
-        guards.push(GuardPlan {
-            pos: GuardPos::Before,
-            stmt,
-            cond,
-            bubbled_atoms: atoms,
-        });
-    }
-    for (&(stmt, cond, span), &ty) in until_stops.iter().zip(until_tys) {
-        let atoms = validate_guard_bool(env, ty, span, "`until` guard must be `bool`");
-        if atoms != env.arena.never {
-            all_atoms.push(atoms);
-        }
-        guards.push(GuardPlan {
-            pos: GuardPos::After,
-            stmt,
-            cond,
-            bubbled_atoms: atoms,
-        });
     }
     (guards, env.arena.union(all_atoms))
 }
@@ -421,14 +430,10 @@ pub(crate) fn validate_guard_bool(env: &mut TypeEnv, ty: TypeId, span: Span, msg
 }
 
 fn emit_flow_diagnostics(env: &mut TypeEnv, interner: &Interner, flow: &LoopFlowAnalysis) {
+    let self_msg =
+        "cannot read the enclosing loop's own binding inside its body; use `<loop>::frames[...]`";
     for &span in &flow.self_loop_reads {
-        emit_gen_error(
-            env,
-            E_GEN_SELF_LOOP_FIELD,
-            span,
-            "cannot read the enclosing loop's own binding inside its body; use `<loop>::frames[...]`"
-                .to_owned(),
-        );
+        emit_gen_error(env, E_GEN_SELF_LOOP_FIELD, span, self_msg.to_owned());
     }
     for &(sym, span) in &flow.illegal_primed_reads {
         let name = interner.resolve(sym).unwrap_or("?");
@@ -463,8 +468,7 @@ fn check_must_assign_and_carry(
             } else {
                 let name = interner.resolve(gv).unwrap_or("?");
                 let spans = update_spans.get_or_insert_with(|| first_update_spans(summary));
-                let span = spans.get(&gv).copied().unwrap_or(loop_span);
-                emit_unupdated_var_diag(env, name, span);
+                emit_unupdated_var_diag(env, name, spans.get(&gv).copied().unwrap_or(loop_span));
             }
         }
     }
@@ -482,13 +486,9 @@ fn check_must_assign_and_carry(
 }
 
 fn emit_unupdated_var_diag(env: &mut TypeEnv, name: &str, span: Span) {
-    emit_gen_error_with_note(
-        env,
-        E_GEN_UNUPDATED_RECURRENCE,
-        span,
-        format!("generation variable `{name}` is not updated on all non-breaking paths"),
-        format!(
-            "add `with carryForward` on `initial {name} = ...;` or update `{name}'` on every path"
-        ),
+    let msg = format!("generation variable `{name}` is not updated on all non-breaking paths");
+    let note = format!(
+        "add `with carryForward` on `initial {name} = ...;` or update `{name}'` on every path"
     );
+    emit_gen_error_with_note(env, E_GEN_UNUPDATED_RECURRENCE, span, msg, note);
 }
