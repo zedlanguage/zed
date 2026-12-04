@@ -3,7 +3,7 @@
 //! function signature checks for `zed-verify::rec_fuse_check`.
 
 use zed_ds::Id;
-use zed_hash::FxHashMap;
+use zed_hash::{FxHashMap, FxHashSet};
 use zed_span::Span;
 use zed_zir::{
     AliasClass, ConstVal, EdgeFact, ElseArm, FuncId, KeyPath, KeyStep, NodeId, NodeKind, ParamSpec,
@@ -60,9 +60,9 @@ pub(crate) fn clone_region_iterative(
     dst_root: RegionId,
     scratch: &mut VerifyCloneScratch,
 ) {
-    let mut stack: Vec<(RegionId, RegionId, usize)> = vec![(src_root, dst_root, 0)];
+    let mut stack: Vec<(RegionId, RegionId, usize, usize)> = vec![(src_root, dst_root, 0, 0)];
     let mut child_buf: Vec<RegionId> = Vec::new();
-    while let Some((src_r, dst_r, cursor)) = stack.last_mut() {
+    while let Some((src_r, dst_r, cursor, child_idx)) = stack.last_mut() {
         let (src_r, dst_r) = (*src_r, *dst_r);
         let nodes = topo_nodes(region_orders, src_r);
         if *cursor < nodes.len() {
@@ -73,18 +73,17 @@ pub(crate) fn clone_region_iterative(
                 module.nodes.as_slice()[nid.index()].kind,
                 &mut child_buf,
             );
-            if let Some(c_src) = child_buf
-                .iter()
-                .copied()
-                .find(|c| !scratch.rmap.contains_key(c))
-            {
+            if *child_idx < child_buf.len() {
+                let c_src = child_buf[*child_idx];
+                *child_idx += 1;
                 let c_dst = alloc_child_region(module, e, c_src, &mut scratch.vmap);
                 scratch.rmap.insert(c_src, c_dst);
-                stack.push((c_src, c_dst, 0));
+                stack.push((c_src, c_dst, 0, 0));
                 continue;
             }
             emit_cloned_node(module, e, dst_r, nid, scratch);
             *cursor += 1;
+            *child_idx = 0;
         } else {
             stack.pop();
             let res: Vec<ValueId> = module.regions.as_slice()[src_r.index()]
@@ -271,16 +270,16 @@ pub(crate) fn finalize_func_patch(
     scratch: &VerifyCloneScratch,
     remap_index: &[Option<usize>],
     keypath_index: &[Option<usize>],
-    dropped_remap: Option<NodeId>,
+    dropped_remaps: &[NodeId],
 ) -> Result<ZirModule, ZirError> {
-    attach_func_metadata(
+    attach_func_metadata_many(
         orig,
         old_body,
         &mut e,
         scratch,
         remap_index,
         keypath_index,
-        dropped_remap,
+        dropped_remaps,
     );
     let mut out = finish_remapped_aliases(e, scratch)?;
     for bad_val in find_multi_use_unique_values(&out) {
@@ -300,6 +299,27 @@ pub(crate) fn attach_func_metadata(
     keypath_index: &[Option<usize>],
     dropped_remap: Option<NodeId>,
 ) {
+    attach_func_metadata_many(
+        orig,
+        old_body,
+        e,
+        scratch,
+        remap_index,
+        keypath_index,
+        dropped_remap.as_slice(),
+    );
+}
+
+fn attach_func_metadata_many(
+    orig: &ZirModule,
+    old_body: RegionId,
+    e: &mut VerifyEmitter,
+    scratch: &VerifyCloneScratch,
+    remap_index: &[Option<usize>],
+    keypath_index: &[Option<usize>],
+    dropped_remaps: &[NodeId],
+) {
+    let dropped_set: FxHashSet<NodeId> = dropped_remaps.iter().copied().collect();
     let mut stack = vec![old_body];
     let mut child_buf = Vec::new();
     while let Some(rid) = stack.pop() {
@@ -312,7 +332,7 @@ pub(crate) fn attach_func_metadata(
             }
         }
         for &nid in &reg.nodes {
-            if dropped_remap != Some(nid)
+            if !dropped_set.contains(&nid)
                 && let Some(r_idx) = remap_index.get(nid.index()).copied().flatten()
                 && let Some(&new_nid) = scratch.nmap.get(&nid)
             {

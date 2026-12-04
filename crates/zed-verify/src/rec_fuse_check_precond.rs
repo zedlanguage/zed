@@ -3,7 +3,7 @@
 //! totality checks for `zed-verify::rec_fuse_check`.
 
 use zed_ds::Id;
-use zed_hash::FastHashSet;
+use zed_hash::{FastHashSet, FxHashMap};
 use zed_intern::{Interner, SymId};
 use zed_zir::{
     ApplyTarget, ConstVal, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin,
@@ -11,6 +11,13 @@ use zed_zir::{
 };
 
 use super::emit::collect_kind_children;
+
+/// Precomputed `O(1)` caller-region order and non-`TotalPure` prefix-sum index for batches.
+#[derive(Clone, Copy)]
+pub(crate) struct CallerOrder<'a> {
+    pub(crate) pos: &'a FxHashMap<NodeId, usize>,
+    pub(crate) non_total_prefix: &'a [u32],
+}
 
 /// Shared immutable analysis context for independent precondition verification.
 #[derive(Clone, Copy)]
@@ -22,6 +29,7 @@ pub(crate) struct PrecondCtx<'a> {
     pub(crate) keypath_regions: &'a [bool],
     pub(crate) func_impure: &'a [bool],
     pub(crate) interner: &'a Interner,
+    pub(crate) caller_order: Option<CallerOrder<'a>>,
 }
 
 /// Observable effect classification of an RVSDG region subtree.
@@ -99,31 +107,18 @@ pub(crate) struct TrmcStagePlan {
     pub(crate) stage2: TrmcStage2Info,
 }
 
+pub(crate) use super::replay::type_contains_state;
 pub(crate) use super::splice::{compute_metadata_indices, compute_value_use_counts};
 
-/// Iteratively checks whether `root` contains any `ZirType::State(_)` at any depth.
-pub(crate) fn type_contains_state(root: &ZirType) -> bool {
-    let mut stack = vec![root];
-    while let Some(ty) = stack.pop() {
-        match ty {
-            ZirType::State(_) => return true,
-            ZirType::Tuple(ts) | ZirType::Union(ts) => stack.extend(ts.iter()),
-            ZirType::Record(fs) => stack.extend(fs.iter().map(|(_, t)| t)),
-            ZirType::Array(inner) | ZirType::Set(inner) | ZirType::Range(inner) => {
-                stack.push(inner);
-            }
-            ZirType::Map(k, v) => {
-                stack.push(k);
-                stack.push(v);
-            }
-            ZirType::Function { params, results } => {
-                stack.extend(params.iter());
-                stack.extend(results.iter());
-            }
-            _ => {}
-        }
-    }
-    false
+fn reg_has_state_param(module: &ZirModule, rid: RegionId) -> bool {
+    module.regions.as_slice()[rid.index()]
+        .params
+        .iter()
+        .any(|&pv| {
+            module
+                .edge_fact(pv)
+                .is_some_and(|ef| type_contains_state(&ef.ty))
+        })
 }
 
 /// Precomputes in strictly `O(V + E)` time whether each function directly or
@@ -140,14 +135,10 @@ pub(crate) fn compute_func_impure_mask(module: &ZirModule) -> Vec<bool> {
         stack.clear();
         stack.push(func.body);
         while let Some(rid) = stack.pop() {
-            let reg = &module.regions.as_slice()[rid.index()];
-            if reg.params.iter().any(|&pv| {
-                module
-                    .edge_fact(pv)
-                    .is_some_and(|ef| type_contains_state(&ef.ty))
-            }) {
+            if reg_has_state_param(module, rid) {
                 impure[fi] = true;
             }
+            let reg = &module.regions.as_slice()[rid.index()];
             for &nid in &reg.nodes {
                 let kind = module.nodes.as_slice()[nid.index()].kind;
                 match kind {
@@ -158,7 +149,9 @@ pub(crate) fn compute_func_impure_mask(module: &ZirModule) -> Vec<bool> {
                     } => impure[fi] = true,
                     NodeKind::Apply {
                         target: ApplyTarget::Direct(c),
-                    } if c != fid => rev_callers[c.index()].push(fi),
+                    } if c != fid => {
+                        rev_callers[c.index()].push(fi);
+                    }
                     _ => {}
                 }
                 child_buf.clear();
@@ -195,13 +188,8 @@ pub(crate) fn classify_node_effect(
             ConstVal::Atom(_) if !exempt_total.contains(&nid) => EffectKind::MayFailPure,
             _ => EffectKind::TotalPure,
         },
-        NodeKind::Theta { .. } => {
-            if exempt_total.contains(&nid) {
-                EffectKind::TotalPure
-            } else {
-                EffectKind::MayFailPure
-            }
-        }
+        NodeKind::Theta { .. } if exempt_total.contains(&nid) => EffectKind::TotalPure,
+        NodeKind::Theta { .. } => EffectKind::MayFailPure,
         NodeKind::LoadParam { .. }
         | NodeKind::Lambda { .. }
         | NodeKind::Gamma { .. }
@@ -213,41 +201,35 @@ pub(crate) fn classify_node_effect(
         } => EffectKind::Impure,
         NodeKind::Apply {
             target: ApplyTarget::Direct(c),
-        } => {
-            if allowed_self == Some(c) {
-                EffectKind::TotalPure
-            } else if func_impure.get(c.index()).copied().unwrap_or(true) {
-                EffectKind::Impure
-            } else {
-                EffectKind::MayFailPure
-            }
+        } if allowed_self == Some(c) => EffectKind::TotalPure,
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(c),
+        } if func_impure.get(c.index()).copied().unwrap_or(true) => EffectKind::Impure,
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(_),
+        } => EffectKind::MayFailPure,
+        NodeKind::Prim(PrimOp::ArrayGet | PrimOp::TupleGet(0 | 1))
+            if exempt_total.contains(&nid) =>
+        {
+            EffectKind::TotalPure
         }
-        NodeKind::Prim(PrimOp::ArrayGet) => {
-            if exempt_total.contains(&nid) {
-                EffectKind::TotalPure
-            } else {
-                EffectKind::MayFailPure
-            }
+        NodeKind::Prim(PrimOp::Shr | PrimOp::Shl) if shift_amount_is_safe_const(module, nid) => {
+            EffectKind::TotalPure
         }
-        NodeKind::Prim(PrimOp::Shr | PrimOp::Shl) => {
-            if shift_amount_is_safe_const(module, nid) {
-                EffectKind::TotalPure
-            } else {
-                EffectKind::MayFailPure
-            }
-        }
-        NodeKind::Prim(op) => classify_prim_effect(op),
+        NodeKind::Prim(PrimOp::Shr | PrimOp::Shl) => EffectKind::MayFailPure,
+        NodeKind::Prim(op) => classify_prim_effect(module, nid, op),
     }
 }
 
 fn shift_amount_is_safe_const(module: &ZirModule, nid: NodeId) -> bool {
-    let Some(&sh_val) = module.node_inputs(nid).and_then(|ins| ins.get(1)) else {
+    let ins = module.node_inputs(nid).unwrap_or(&[]);
+    if ins.len() != 2 || !matches!(module.edge_fact(ins[0]).map(|f| &f.ty), Some(ZirType::Int)) {
         return false;
-    };
+    }
     let ValueOrigin::NodeOutput {
         node: c_nid,
         index: 0,
-    } = module.values.as_slice()[sh_val.index()].origin
+    } = module.values.as_slice()[ins[1].index()].origin
     else {
         return false;
     };
@@ -260,45 +242,107 @@ fn shift_amount_is_safe_const(module: &ZirModule, nid: NodeId) -> bool {
     )
 }
 
-const fn classify_prim_effect(op: PrimOp) -> EffectKind {
-    match op {
-        PrimOp::Add
-        | PrimOp::Sub
-        | PrimOp::Mul
-        | PrimOp::Neg
-        | PrimOp::Abs
-        | PrimOp::Eq
-        | PrimOp::Ne
-        | PrimOp::Lt
-        | PrimOp::Le
-        | PrimOp::Gt
-        | PrimOp::Ge
-        | PrimOp::And
-        | PrimOp::Or
-        | PrimOp::Not
-        | PrimOp::Xor
-        | PrimOp::BitAnd
-        | PrimOp::BitOr
-        | PrimOp::BitXor
-        | PrimOp::BitNot
-        | PrimOp::TupleMake
-        | PrimOp::TupleGet(_)
-        | PrimOp::ArrayMake
-        | PrimOp::ArrayLen
-        | PrimOp::ArrayPush
-        | PrimOp::AtomTag
-        | PrimOp::AtomPayload
-        | PrimOp::AtomIs(_)
-        | PrimOp::IsAnyAtom
-        | PrimOp::RecordMake
-        | PrimOp::MapMake
-        | PrimOp::MapLen
-        | PrimOp::MapContains
-        | PrimOp::MapKeys
-        | PrimOp::MapValues
-        | PrimOp::SetMake
-        | PrimOp::SetLen => EffectKind::TotalPure,
-        _ => EffectKind::MayFailPure,
+fn val_is_const_atom(module: &ZirModule, v: ValueId) -> bool {
+    matches!(
+        module.values.as_slice()[v.index()].origin,
+        ValueOrigin::NodeOutput { node, index: 0 }
+            if matches!(
+                module.nodes.as_slice()[node.index()].kind,
+                NodeKind::Const(cid) if matches!(module.consts.as_slice()[cid.index()], ConstVal::Atom(_))
+            )
+    )
+}
+
+fn val_is_const_or_atom(module: &ZirModule, v: ValueId) -> bool {
+    matches!(module.edge_fact(v).map(|f| &f.ty), Some(ZirType::Atom(_)))
+        || val_is_const_atom(module, v)
+}
+
+const fn orderable_scalar_tag(ty: &ZirType) -> Option<u8> {
+    match ty {
+        ZirType::Int => Some(1),
+        ZirType::Bool => Some(2),
+        ZirType::Str => Some(3),
+        _ => None,
+    }
+}
+
+fn keys_uniform_orderable(module: &ZirModule, ins: &[ValueId], step: usize) -> bool {
+    let mut it = ins.iter().step_by(step);
+    let Some(&first) = it.next() else {
+        return true;
+    };
+    let tag = |v: ValueId| {
+        module
+            .edge_fact(v)
+            .and_then(|f| orderable_scalar_tag(&f.ty))
+    };
+    let Some(k0) = tag(first) else {
+        return false;
+    };
+    it.all(|&v| tag(v) == Some(k0))
+}
+
+fn classify_prim_effect(module: &ZirModule, nid: NodeId, op: PrimOp) -> EffectKind {
+    let ins = module.node_inputs(nid).unwrap_or(&[]);
+    let ty = |i: usize| ins.get(i).and_then(|&v| module.edge_fact(v)).map(|f| &f.ty);
+    let total = match op {
+        PrimOp::TupleMake | PrimOp::ArrayMake | PrimOp::AtomIs(_) | PrimOp::IsAnyAtom => true,
+        PrimOp::RecordMake => {
+            ins.len().is_multiple_of(2)
+                && ins.iter().step_by(2).all(|&v| val_is_const_atom(module, v))
+        }
+        PrimOp::MapMake => ins.len().is_multiple_of(2) && keys_uniform_orderable(module, ins, 2),
+        PrimOp::SetMake => keys_uniform_orderable(module, ins, 1),
+        PrimOp::Add | PrimOp::Sub | PrimOp::Mul => {
+            ins.len() == 2
+                && matches!(ty(0), Some(t @ (ZirType::Int | ZirType::F32 | ZirType::F64)) if ty(1) == Some(t))
+        }
+        PrimOp::Neg | PrimOp::Abs => {
+            ins.len() == 1 && matches!(ty(0), Some(ZirType::Int | ZirType::F32 | ZirType::F64))
+        }
+        PrimOp::Eq | PrimOp::Ne => {
+            ins.len() == 2
+                && (val_is_const_or_atom(module, ins[0])
+                    || val_is_const_or_atom(module, ins[1])
+                    || matches!(ty(0), Some(t @ (ZirType::Int | ZirType::Bool | ZirType::F32 | ZirType::F64 | ZirType::Str | ZirType::Unit)) if ty(1) == Some(t)))
+        }
+        PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => {
+            ins.len() == 2
+                && matches!(ty(0), Some(t @ (ZirType::Int | ZirType::F32 | ZirType::F64 | ZirType::Str)) if ty(1) == Some(t))
+        }
+        PrimOp::And | PrimOp::Or | PrimOp::Xor => {
+            ins.len() == 2 && matches!((ty(0), ty(1)), (Some(ZirType::Bool), Some(ZirType::Bool)))
+        }
+        PrimOp::Not => ins.len() == 1 && matches!(ty(0), Some(ZirType::Bool)),
+        PrimOp::BitAnd | PrimOp::BitOr | PrimOp::BitXor => {
+            ins.len() == 2 && matches!((ty(0), ty(1)), (Some(ZirType::Int), Some(ZirType::Int)))
+        }
+        PrimOp::BitNot => ins.len() == 1 && matches!(ty(0), Some(ZirType::Int)),
+        PrimOp::TupleGet(i) => {
+            ins.len() == 1 && matches!(ty(0), Some(ZirType::Tuple(es)) if (i as usize) < es.len())
+        }
+        PrimOp::ArrayLen => ins.len() == 1 && matches!(ty(0), Some(ZirType::Array(_))),
+        PrimOp::ArrayPush => ins.len() == 2 && matches!(ty(0), Some(ZirType::Array(_))),
+        PrimOp::AtomTag => ins.len() == 1 && matches!(ty(0), Some(ZirType::Atom(_))),
+        PrimOp::MapLen | PrimOp::MapKeys | PrimOp::MapValues => {
+            ins.len() == 1 && matches!(ty(0), Some(ZirType::Map(_, _)))
+        }
+        PrimOp::MapContains => {
+            ins.len() == 2
+                && matches!(
+                    ty(0),
+                    Some(ZirType::Map(k, _))
+                        if orderable_scalar_tag(k).is_some() && ty(1) == Some(k.as_ref())
+                )
+        }
+        PrimOp::SetLen => ins.len() == 1 && matches!(ty(0), Some(ZirType::Set(_))),
+        _ => false,
+    };
+    if total {
+        EffectKind::TotalPure
+    } else {
+        EffectKind::MayFailPure
     }
 }
 
@@ -320,6 +364,10 @@ pub(crate) fn classify_region_effect(
     )
 }
 
+fn push_children(module: &ZirModule, nid: NodeId, out: &mut Vec<RegionId>) {
+    collect_kind_children(module, module.nodes.as_slice()[nid.index()].kind, out);
+}
+
 /// Iteratively classifies the worst-case effect of `nid` and all its descendant regions.
 pub(crate) fn classify_node_subtree_effect(
     module: &ZirModule,
@@ -333,11 +381,7 @@ pub(crate) fn classify_node_subtree_effect(
         return Err(nid);
     }
     let mut stack = Vec::new();
-    collect_kind_children(
-        module,
-        module.nodes.as_slice()[nid.index()].kind,
-        &mut stack,
-    );
+    push_children(module, nid, &mut stack);
     classify_regions_stack(module, func_impure, stack, allowed_self, exempt_total, eff)
 }
 
@@ -351,14 +395,10 @@ fn classify_regions_stack(
 ) -> Result<EffectKind, NodeId> {
     let mut child_buf = Vec::new();
     while let Some(rid) = stack.pop() {
-        let reg = &module.regions.as_slice()[rid.index()];
-        if reg.params.iter().any(|&pv| {
-            module
-                .edge_fact(pv)
-                .is_some_and(|ef| type_contains_state(&ef.ty))
-        }) {
+        if reg_has_state_param(module, rid) {
             return Err(NodeId(0));
         }
+        let reg = &module.regions.as_slice()[rid.index()];
         for &nid in &reg.nodes {
             let eff = classify_node_effect(module, func_impure, nid, allowed_self, exempt_total);
             if eff == EffectKind::Impure {
@@ -366,11 +406,7 @@ fn classify_regions_stack(
             }
             worst = worst.max(eff);
             child_buf.clear();
-            collect_kind_children(
-                module,
-                module.nodes.as_slice()[nid.index()].kind,
-                &mut child_buf,
-            );
+            push_children(module, nid, &mut child_buf);
             stack.extend_from_slice(&child_buf);
         }
     }
@@ -385,6 +421,7 @@ pub(crate) fn backward_slice_is_total_pure(
     region: RegionId,
     roots: &[ValueId],
     allowed_self: Option<FuncId>,
+    exempt_total: &[NodeId],
 ) -> bool {
     let mut seen_nodes = FastHashSet::default();
     let mut work: Vec<ValueId> = roots.to_vec();
@@ -396,7 +433,7 @@ pub(crate) fn backward_slice_is_total_pure(
         if let ValueOrigin::NodeOutput { node: nid, .. } = def.origin
             && seen_nodes.insert(nid)
         {
-            if classify_node_subtree_effect(module, func_impure, nid, allowed_self, &[])
+            if classify_node_subtree_effect(module, func_impure, nid, allowed_self, exempt_total)
                 != Ok(EffectKind::TotalPure)
             {
                 return false;
@@ -425,11 +462,7 @@ pub(crate) fn region_has_metadata(
                 return true;
             }
             child_buf.clear();
-            collect_kind_children(
-                module,
-                module.nodes.as_slice()[nid.index()].kind,
-                &mut child_buf,
-            );
+            push_children(module, nid, &mut child_buf);
             stack.extend_from_slice(&child_buf);
         }
     }
@@ -456,11 +489,7 @@ pub(crate) fn region_uses_val_except(
                 return true;
             }
             child_buf.clear();
-            collect_kind_children(
-                module,
-                module.nodes.as_slice()[nid.index()].kind,
-                &mut child_buf,
-            );
+            push_children(module, nid, &mut child_buf);
             stack.extend_from_slice(&child_buf);
         }
     }

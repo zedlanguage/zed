@@ -122,12 +122,10 @@ pub(crate) fn node_effect(
                 OptEffect::MayFailPure
             }
         }
-        NodeKind::Prim(PrimOp::ArrayGet) => {
-            if exempt_total.contains(&nid) {
-                OptEffect::TotalPure
-            } else {
-                OptEffect::MayFailPure
-            }
+        NodeKind::Prim(PrimOp::ArrayGet | PrimOp::TupleGet(0 | 1))
+            if exempt_total.contains(&nid) =>
+        {
+            OptEffect::TotalPure
         }
         NodeKind::Prim(PrimOp::Shr | PrimOp::Shl) => {
             if shift_amount_is_safe_const(module, nid) {
@@ -136,7 +134,7 @@ pub(crate) fn node_effect(
                 OptEffect::MayFailPure
             }
         }
-        NodeKind::Prim(op) => prim_effect(op),
+        NodeKind::Prim(op) => prim_effect(module, nid, op),
         NodeKind::Return
         | NodeKind::PortCall { .. }
         | NodeKind::Apply {
@@ -146,13 +144,14 @@ pub(crate) fn node_effect(
 }
 
 fn shift_amount_is_safe_const(module: &ZirModule, nid: NodeId) -> bool {
-    let Some(&sh_val) = module.node_inputs(nid).and_then(|ins| ins.get(1)) else {
+    let ins = module.node_inputs(nid).unwrap_or(&[]);
+    if ins.len() != 2 || !matches!(module.edge_fact(ins[0]).map(|f| &f.ty), Some(ZirType::Int)) {
         return false;
-    };
+    }
     let ValueOrigin::NodeOutput {
         node: c_nid,
         index: 0,
-    } = module.values.as_slice()[sh_val.index()].origin
+    } = module.values.as_slice()[ins[1].index()].origin
     else {
         return false;
     };
@@ -165,45 +164,107 @@ fn shift_amount_is_safe_const(module: &ZirModule, nid: NodeId) -> bool {
     )
 }
 
-const fn prim_effect(op: PrimOp) -> OptEffect {
-    match op {
-        PrimOp::Add
-        | PrimOp::Sub
-        | PrimOp::Mul
-        | PrimOp::Neg
-        | PrimOp::Abs
-        | PrimOp::Eq
-        | PrimOp::Ne
-        | PrimOp::Lt
-        | PrimOp::Le
-        | PrimOp::Gt
-        | PrimOp::Ge
-        | PrimOp::And
-        | PrimOp::Or
-        | PrimOp::Not
-        | PrimOp::Xor
-        | PrimOp::BitAnd
-        | PrimOp::BitOr
-        | PrimOp::BitXor
-        | PrimOp::BitNot
-        | PrimOp::TupleMake
-        | PrimOp::TupleGet(_)
-        | PrimOp::ArrayMake
-        | PrimOp::ArrayLen
-        | PrimOp::ArrayPush
-        | PrimOp::AtomTag
-        | PrimOp::AtomPayload
-        | PrimOp::AtomIs(_)
-        | PrimOp::IsAnyAtom
-        | PrimOp::RecordMake
-        | PrimOp::MapMake
-        | PrimOp::MapLen
-        | PrimOp::MapContains
-        | PrimOp::MapKeys
-        | PrimOp::MapValues
-        | PrimOp::SetMake
-        | PrimOp::SetLen => OptEffect::TotalPure,
-        _ => OptEffect::MayFailPure,
+fn val_is_const_atom(module: &ZirModule, v: ValueId) -> bool {
+    matches!(
+        module.values.as_slice()[v.index()].origin,
+        ValueOrigin::NodeOutput { node, index: 0 }
+            if matches!(
+                module.nodes.as_slice()[node.index()].kind,
+                NodeKind::Const(cid) if matches!(module.consts.as_slice()[cid.index()], ConstVal::Atom(_))
+            )
+    )
+}
+
+fn val_is_const_or_atom(module: &ZirModule, v: ValueId) -> bool {
+    matches!(module.edge_fact(v).map(|f| &f.ty), Some(ZirType::Atom(_)))
+        || val_is_const_atom(module, v)
+}
+
+const fn orderable_scalar_tag(ty: &ZirType) -> Option<u8> {
+    match ty {
+        ZirType::Int => Some(1),
+        ZirType::Bool => Some(2),
+        ZirType::Str => Some(3),
+        _ => None,
+    }
+}
+
+fn keys_uniform_orderable(module: &ZirModule, ins: &[ValueId], step: usize) -> bool {
+    let mut it = ins.iter().step_by(step);
+    let Some(&first) = it.next() else {
+        return true;
+    };
+    let tag = |v: ValueId| {
+        module
+            .edge_fact(v)
+            .and_then(|f| orderable_scalar_tag(&f.ty))
+    };
+    let Some(k0) = tag(first) else {
+        return false;
+    };
+    it.all(|&v| tag(v) == Some(k0))
+}
+
+fn prim_effect(module: &ZirModule, nid: NodeId, op: PrimOp) -> OptEffect {
+    let ins = module.node_inputs(nid).unwrap_or(&[]);
+    let ty = |i: usize| ins.get(i).and_then(|&v| module.edge_fact(v)).map(|f| &f.ty);
+    let total = match op {
+        PrimOp::TupleMake | PrimOp::ArrayMake | PrimOp::AtomIs(_) | PrimOp::IsAnyAtom => true,
+        PrimOp::RecordMake => {
+            ins.len().is_multiple_of(2)
+                && ins.iter().step_by(2).all(|&v| val_is_const_atom(module, v))
+        }
+        PrimOp::MapMake => ins.len().is_multiple_of(2) && keys_uniform_orderable(module, ins, 2),
+        PrimOp::SetMake => keys_uniform_orderable(module, ins, 1),
+        PrimOp::Add | PrimOp::Sub | PrimOp::Mul => {
+            ins.len() == 2
+                && matches!(ty(0), Some(t @ (ZirType::Int | ZirType::F32 | ZirType::F64)) if ty(1) == Some(t))
+        }
+        PrimOp::Neg | PrimOp::Abs => {
+            ins.len() == 1 && matches!(ty(0), Some(ZirType::Int | ZirType::F32 | ZirType::F64))
+        }
+        PrimOp::Eq | PrimOp::Ne => {
+            ins.len() == 2
+                && (val_is_const_or_atom(module, ins[0])
+                    || val_is_const_or_atom(module, ins[1])
+                    || matches!(ty(0), Some(t @ (ZirType::Int | ZirType::Bool | ZirType::F32 | ZirType::F64 | ZirType::Str | ZirType::Unit)) if ty(1) == Some(t)))
+        }
+        PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => {
+            ins.len() == 2
+                && matches!(ty(0), Some(t @ (ZirType::Int | ZirType::F32 | ZirType::F64 | ZirType::Str)) if ty(1) == Some(t))
+        }
+        PrimOp::And | PrimOp::Or | PrimOp::Xor => {
+            ins.len() == 2 && matches!((ty(0), ty(1)), (Some(ZirType::Bool), Some(ZirType::Bool)))
+        }
+        PrimOp::Not => ins.len() == 1 && matches!(ty(0), Some(ZirType::Bool)),
+        PrimOp::BitAnd | PrimOp::BitOr | PrimOp::BitXor => {
+            ins.len() == 2 && matches!((ty(0), ty(1)), (Some(ZirType::Int), Some(ZirType::Int)))
+        }
+        PrimOp::BitNot => ins.len() == 1 && matches!(ty(0), Some(ZirType::Int)),
+        PrimOp::TupleGet(i) => {
+            ins.len() == 1 && matches!(ty(0), Some(ZirType::Tuple(es)) if (i as usize) < es.len())
+        }
+        PrimOp::ArrayLen => ins.len() == 1 && matches!(ty(0), Some(ZirType::Array(_))),
+        PrimOp::ArrayPush => ins.len() == 2 && matches!(ty(0), Some(ZirType::Array(_))),
+        PrimOp::AtomTag => ins.len() == 1 && matches!(ty(0), Some(ZirType::Atom(_))),
+        PrimOp::MapLen | PrimOp::MapKeys | PrimOp::MapValues => {
+            ins.len() == 1 && matches!(ty(0), Some(ZirType::Map(_, _)))
+        }
+        PrimOp::MapContains => {
+            ins.len() == 2
+                && matches!(
+                    ty(0),
+                    Some(ZirType::Map(k, _))
+                        if orderable_scalar_tag(k).is_some() && ty(1) == Some(k.as_ref())
+                )
+        }
+        PrimOp::SetLen => ins.len() == 1 && matches!(ty(0), Some(ZirType::Set(_))),
+        _ => false,
+    };
+    if total {
+        OptEffect::TotalPure
+    } else {
+        OptEffect::MayFailPure
     }
 }
 
@@ -288,6 +349,7 @@ pub(crate) fn backward_slice_is_total_pure(
     region: RegionId,
     roots: &[ValueId],
     allowed_self: Option<FuncId>,
+    exempt_total: &[NodeId],
 ) -> bool {
     let mut seen_nodes = FastHashSet::default();
     let mut work: Vec<ValueId> = roots.to_vec();
@@ -299,7 +361,7 @@ pub(crate) fn backward_slice_is_total_pure(
         if let ValueOrigin::NodeOutput { node: nid, .. } = def.origin
             && seen_nodes.insert(nid)
         {
-            if node_subtree_effect(module, func_impure, nid, allowed_self, &[])
+            if node_subtree_effect(module, func_impure, nid, allowed_self, exempt_total)
                 != OptEffect::TotalPure
             {
                 return false;
@@ -388,6 +450,7 @@ pub(crate) fn trmc_control_paths_total_pure(
     call_node: NodeId,
     call_pos: usize,
     pred_nil: Option<NodeId>,
+    cons_tl: Option<NodeId>,
 ) -> bool {
     let hdr_exempt: &[NodeId] = match &pred_nil {
         Some(pn) => std::slice::from_ref(pn),
@@ -401,33 +464,15 @@ pub(crate) fn trmc_control_paths_total_pure(
                 == OptEffect::TotalPure
         });
     let call_ins = module.node_inputs(call_node).unwrap_or(&[]);
-    let args_ok = backward_slice_is_total_pure(module, func_impure, rec_br, call_ins, Some(fid));
+    let tl_exempt: &[NodeId] = match &cons_tl {
+        Some(tn) => std::slice::from_ref(tn),
+        None => &[],
+    };
+    let args_ok =
+        backward_slice_is_total_pure(module, func_impure, rec_br, call_ins, Some(fid), tl_exempt);
     let rec_order = topo_nodes(region_orders, rec_br);
     let post_ok = rec_order[call_pos + 1..].iter().all(|&n| {
         node_subtree_effect(module, func_impure, n, Some(fid), &[]) == OptEffect::TotalPure
     });
     hdr_ok && args_ok && post_ok
-}
-
-pub(crate) fn intervening_order_ok(
-    module: &ZirModule,
-    func_impure: &[bool],
-    order: &[NodeId],
-    first: NodeId,
-    second: NodeId,
-    first_eff: OptEffect,
-) -> bool {
-    let (i1, i2) = (
-        order.iter().position(|&n| n == first),
-        order.iter().position(|&n| n == second),
-    );
-    match (i1, i2) {
-        (Some(a), Some(b)) if a < b => {
-            first_eff == OptEffect::TotalPure
-                || order[a + 1..b].iter().all(|&n| {
-                    node_subtree_effect(module, func_impure, n, None, &[]) == OptEffect::TotalPure
-                })
-        }
-        _ => false,
-    }
 }

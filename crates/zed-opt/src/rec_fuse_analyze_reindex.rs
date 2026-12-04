@@ -13,9 +13,7 @@ use zed_zir::{
     ZirType,
 };
 
-use super::analyze::{
-    AnalyzeIdx, OptEffect, region_effect, region_has_meta, region_uses_except, topo_nodes,
-};
+use super::analyze::{AnalyzeIdx, OptEffect, region_effect, region_has_meta, region_uses_except};
 use super::analyze_stream::{extract_fold_theta, match_gt_zero};
 
 /// Matched `ReindexMapFold` candidate.
@@ -32,30 +30,8 @@ pub(crate) struct ReindexMapCand {
     pub(crate) is_affine_layout: bool,
 }
 
-/// Scans `caller_region` for the first sound `ReindexMapFold` candidate.
-pub(crate) fn find_reindex_map_in_region(
-    module: &ZirModule,
-    idx: &AnalyzeIdx,
-    interner: &Interner,
-    caller_func: FuncId,
-    caller_region: RegionId,
-) -> Option<ReindexMapCand> {
-    for &fold_gamma in topo_nodes(&idx.region_orders, caller_region) {
-        if let Some(c) = match_reindex_map_at(
-            module,
-            idx,
-            interner,
-            caller_func,
-            caller_region,
-            fold_gamma,
-        ) {
-            return Some(c);
-        }
-    }
-    None
-}
-
-fn match_reindex_map_at(
+/// Attempts to match a sound `ReindexMapFold` candidate rooted at `fold_gamma`.
+pub(crate) fn match_reindex_map_at(
     module: &ZirModule,
     idx: &AnalyzeIdx,
     interner: &Interner,

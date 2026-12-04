@@ -45,6 +45,8 @@ pub struct LoweredModule {
     pub tail_calls_lowered: usize,
     /// Count of non-escaping lambdas lowered as zero-alloc stack `FrameCallable`s.
     pub frame_callables_lowered: usize,
+    /// Count of scalar `Theta` loop bodies lowered via `loop_gen` fast path.
+    pub loop_gen_thetas_lowered: usize,
     /// `true` when the module compiled at least one `NodeKind::Lambda` trampoline.
     pub has_lambdas: bool,
     /// `true` when the module contains at least one `ApplyTarget::Indirect` site.
@@ -99,6 +101,8 @@ pub struct LowerModuleCtx<'a, M: Module> {
     pub(crate) inspect_capture: Option<crate::code_inspect::InspectCapture>,
     /// Running count of self-tail-calls lowered across top-level functions.
     pub tail_calls_lowered: usize,
+    /// Running count of scalar `Theta` loop bodies lowered via `loop_gen` fast path.
+    pub loop_gen_thetas_lowered: usize,
     /// Reusable per-function SSA value binding scratch table.
     pub(crate) val_map_scratch: FuncValMap,
     /// Per-module `FrameCallable` stack-slot and `@fuel(n)` lowering state.
@@ -186,17 +190,9 @@ type LowerInnerOut = (
     Option<crate::code_inspect::InspectCapture>,
 );
 
-/// Lowers every top-level function, closure trampoline, and uniform C-ABI
-/// entrypoint wrapper in `zir` into JIT module `clif`.
-///
-/// Validates and verifies [`SharePlan`] for every valid ZIR module and fails
-/// closed on every genuine [`zed_zir::ShareError`] as well as any malformed ZIR
-/// that carries parallel/shared roots or `PortCall` nodes. Only strictly
-/// single-threaded, port-free, parallel-root-free malformed ZIR (such as
-/// low-level Cranelift deduplication unit tests) falls back to
-/// `ShareMode::Local`; all production entrypoints (`JitModule::compile`,
-/// `emit_module_object`, `lower_module_aot`, `dump_module_clif`) enforce
-/// `strict_share: true` unconditionally.
+/// Lowers every top-level function, closure trampoline, and C-ABI wrapper into `clif`.
+/// Production entrypoints (`JitModule::compile`, `emit_module_object`, `lower_module_aot`,
+/// `dump_module_clif`) enforce `strict_share: true` unconditionally.
 pub fn lower_module<M: Module>(
     zir: &ZirModule,
     rc: &ModuleRcPlan,
@@ -231,12 +227,10 @@ pub(crate) fn lower_module_with_clif_dump<M: Module>(
     lower_module_inner(zir, rc, opt, clif, rt, atoms, opts).map(|r| (r.0, r.1))
 }
 
-/// Lowers every top-level function, closure trampoline, and uniform C-ABI
-/// entrypoint wrapper in `zir` into an AOT object module with `.rodata` blobs
-/// and optional Cranelift `SourceLoc` tracking for DWARF5 emission.
+/// Lowers every top-level function, closure trampoline, and C-ABI wrapper into an AOT object.
 #[expect(
     clippy::too_many_arguments,
-    reason = "AOT lowering threads validated ZIR, RC/opt plans, object module, symbols, .rodata atoms, names, and debug toggle"
+    reason = "AOT lowering threads ZIR, RC/opt, module, symbols, debug"
 )]
 pub fn lower_module_aot<M: Module>(
     zir: &ZirModule,
@@ -280,7 +274,7 @@ pub(crate) fn lower_module_inner<M: Module>(
                 target: ApplyTarget::Indirect,
             }
     });
-    let mut mctx = LowerModuleCtx {
+    let mut mctx = Box::new(LowerModuleCtx {
         zir,
         rc,
         opt,
@@ -302,10 +296,11 @@ pub(crate) fn lower_module_inner<M: Module>(
         clif_dump: opts.capture_clif.then(String::new),
         inspect_capture: opts.inspect,
         tail_calls_lowered: 0,
+        loop_gen_thetas_lowered: 0,
         val_map_scratch: FuncValMap::with_len(zir.values.len()),
         ext,
-    };
-    let mut fb_ctx = FunctionBuilderContext::new();
+    });
+    let mut fb_ctx = Box::new(FunctionBuilderContext::new());
     let func_metas: Vec<FuncMeta> = mctx.funcs.iter().map(|(_, &m)| m).collect();
     for meta in &func_metas {
         define_top_function(&mut mctx, *meta, &mut fb_ctx)?;
@@ -325,6 +320,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         debug_funcs: mctx.debug_funcs,
         tail_calls_lowered: mctx.tail_calls_lowered,
         frame_callables_lowered: mctx.ext.frame_index.lowered_count,
+        loop_gen_thetas_lowered: mctx.loop_gen_thetas_lowered,
         has_lambdas,
         has_indirect_apply,
         share_plan,
@@ -362,13 +358,13 @@ pub(crate) fn lower_region_outcome<M: Module>(
         .get(rid)
         .map_or(&[][..], |r| &r.results)
         .to_vec();
-    let tail_nid = if in_tail {
-        fl.tail_loop
-            .as_ref()
-            .and_then(|tl| tl.plan.tail_node_of(rid))
-    } else {
-        None
-    };
+    let tail_nid = in_tail
+        .then(|| {
+            fl.tail_loop
+                .as_ref()
+                .and_then(|tl| tl.plan.tail_node_of(rid))
+        })
+        .flatten();
 
     let is_lambda_root = enter_lambda_frame_scope(fl, rid);
 

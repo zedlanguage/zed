@@ -2,7 +2,7 @@
 //! remapper, and `AliasClass::Unique` conservation pass for `zed-opt::rec_fuse`.
 
 use zed_ds::Id;
-use zed_hash::FxHashMap;
+use zed_hash::{FxHashMap, FxHashSet};
 use zed_span::Span;
 use zed_zir::{
     AliasClass, ConstVal, EdgeFact, ElseArm, FuncId, KeyPath, KeyStep, NodeId, NodeKind, ParamSpec,
@@ -18,17 +18,17 @@ pub(crate) use super::builder::{OptCloneScratch, OptEmitter};
     clippy::too_many_arguments,
     reason = "rebuilds single caller function into isolated O(|func|) patch"
 )]
-pub(crate) fn rewrite_single_func_opt<F>(
+pub(crate) fn rewrite_single_func_opt<R, F>(
     module: &ZirModule,
     region_orders: &[Vec<NodeId>],
     remap_index: &[Option<usize>],
     keypath_index: &[Option<usize>],
     target_func: FuncId,
     target_region: RegionId,
-    dropped_remap: Option<NodeId>,
+    dropped_remaps: &[NodeId],
     scratch: &mut OptCloneScratch,
     mut rewrite_body: F,
-) -> Result<(ZirModule, NodeId), ZirError>
+) -> Result<(ZirModule, R), ZirError>
 where
     F: FnMut(
         &ZirModule,
@@ -37,7 +37,7 @@ where
         RegionId,
         RegionId,
         &mut OptCloneScratch,
-    ) -> NodeId,
+    ) -> R,
 {
     scratch.clear();
     let mut e = OptEmitter::new();
@@ -67,7 +67,7 @@ where
         scratch,
         remap_index,
         keypath_index,
-        dropped_remap,
+        dropped_remaps,
     )?;
     Ok((out, emitted))
 }
@@ -80,9 +80,9 @@ pub(crate) fn clone_region_opt(
     dst_root: RegionId,
     scratch: &mut OptCloneScratch,
 ) {
-    let mut stack: Vec<(RegionId, RegionId, usize)> = vec![(src_root, dst_root, 0)];
+    let mut stack: Vec<(RegionId, RegionId, usize, usize)> = vec![(src_root, dst_root, 0, 0)];
     let mut child_buf = Vec::new();
-    while let Some((src_r, dst_r, cursor)) = stack.last_mut() {
+    while let Some((src_r, dst_r, cursor, child_idx)) = stack.last_mut() {
         let (src_r, dst_r) = (*src_r, *dst_r);
         let nodes = topo_nodes(region_orders, src_r);
         if *cursor < nodes.len() {
@@ -93,18 +93,17 @@ pub(crate) fn clone_region_opt(
                 module.nodes.as_slice()[nid.index()].kind,
                 &mut child_buf,
             );
-            if let Some(c_src) = child_buf
-                .iter()
-                .copied()
-                .find(|c| !scratch.rmap.contains_key(c))
-            {
+            if *child_idx < child_buf.len() {
+                let c_src = child_buf[*child_idx];
+                *child_idx += 1;
                 let c_dst = alloc_child_opt(module, e, c_src, &mut scratch.vmap);
                 scratch.rmap.insert(c_src, c_dst);
-                stack.push((c_src, c_dst, 0));
+                stack.push((c_src, c_dst, 0, 0));
                 continue;
             }
             emit_cloned_node_opt(module, e, dst_r, nid, scratch);
             *cursor += 1;
+            *child_idx = 0;
         } else {
             stack.pop();
             let res: Vec<_> = module.regions.as_slice()[src_r.index()]
@@ -287,8 +286,9 @@ fn finalize_opt_patch(
     scratch: &OptCloneScratch,
     remap_index: &[Option<usize>],
     keypath_index: &[Option<usize>],
-    dropped_remap: Option<NodeId>,
+    dropped_remaps: &[NodeId],
 ) -> Result<ZirModule, ZirError> {
+    let dropped_set: FxHashSet<NodeId> = dropped_remaps.iter().copied().collect();
     let mut stack = vec![old_body];
     let mut child_buf = Vec::new();
     while let Some(rid) = stack.pop() {
@@ -301,7 +301,7 @@ fn finalize_opt_patch(
             }
         }
         for &nid in &reg.nodes {
-            if dropped_remap != Some(nid)
+            if !dropped_set.contains(&nid)
                 && let Some(r_idx) = remap_index.get(nid.index()).copied().flatten()
                 && let Some(&nn) = scratch.nmap.get(&nid)
             {

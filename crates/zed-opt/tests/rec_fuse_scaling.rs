@@ -215,14 +215,83 @@ fn build_zero_fusion_workers_module(n: usize) -> Result<RecFuseFixture, Box<dyn 
     })
 }
 
+/// Builds ONE caller function containing `k` live independent `map1(xs) |> sum_list`
+/// pairs summed together so both `optimize_rec_fuse` and `verify_rec_fuse_cert` must
+/// batch all `k` sites in a single `O(|caller|)` pass (`#1077` Fix 3).
+fn build_same_caller_k_pairs_module(k: usize) -> Result<RecFuseFixture, Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let nil = interner.intern("nil");
+    let mut b = ModuleBuilder::new();
+    let map1 = add_trmc_map(&mut b, &mut interner, "map1", nil, 3)?;
+    let sum_f = add_tail_sum(&mut b, &mut interner, nil)?;
+    let sym = interner.intern("same_caller_batch");
+    let (fid, rid, ps) = b.begin_function(sym, &[ParamSpec::new(f_unk())], true, sp())?;
+    b.set_entry(fid);
+    let mut acc: Option<zed_zir::ValueId> = None;
+    for _ in 0..k {
+        let (_, m1) = b.emit_apply(rid, ApplyTarget::Direct(map1), &[ps[0]], &[f_unk()], sp())?;
+        let (_, z0) = b.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
+        let (_, s) = b.emit_apply(
+            rid,
+            ApplyTarget::Direct(sum_f),
+            &[m1[0], z0],
+            &[f_int()],
+            sp(),
+        )?;
+        acc = Some(match acc {
+            None => s[0],
+            Some(prev) => {
+                b.emit_prim(rid, PrimOp::Add, &[prev, s[0]], f_int(), sp())?
+                    .1
+            }
+        });
+    }
+    let out = acc.ok_or("k must be >= 1")?;
+    b.set_region_results(rid, &[out])?;
+    Ok(RecFuseFixture {
+        module: b.finish(),
+        interner,
+        expected_steps: k,
+    })
+}
+
 #[test]
 fn rec_fuse_scaling_suite() -> BenchRes {
     rec_fuse_k_sites_pipeline_1x_to_8x()?;
+    rec_fuse_same_caller_16_to_128_pairs_1x_to_8x()?;
     rec_fuse_zero_fusion_lazy_clone_1x_to_8x()?;
     rec_fuse_deforest_zero_alloc_stream_1x_to_8x()?;
     rec_fuse_trmc_unique_inplace_zero_alloc_1x_to_8x()?;
     rec_fuse_quadratic_negative_control()?;
     rec_fuse_expect_zero_negative_control()?;
+    Ok(())
+}
+
+fn rec_fuse_same_caller_16_to_128_pairs_1x_to_8x() -> BenchRes {
+    let cfg = RecFuseConfig {
+        verify_after: false,
+        ..RecFuseConfig::release()
+    };
+    let report = check_scaling(
+        "rec_fuse_same_caller_16_to_128_pairs_1x_to_8x",
+        16,
+        5,
+        |k| build_same_caller_k_pairs_module(k).ok(),
+        |fx_opt| {
+            assert!(fx_opt.is_some(), "same-caller k-pairs fixture build failed");
+            let fx = fx_opt.as_ref()?;
+            let res_r = optimize_rec_fuse(&fx.module, &fx.interner, &cfg);
+            assert!(res_r.is_ok(), "optimize_rec_fuse failed: {res_r:?}");
+            let res = res_r.ok()?;
+            let rep_r = verify_rec_fuse_cert(&fx.module, &res.module, &res.cert, &fx.interner);
+            assert!(rep_r.is_ok(), "verify_rec_fuse_cert failed: {rep_r:?}");
+            let rep = rep_r.ok()?;
+            assert_eq!(res.stats.steps_applied, fx.expected_steps);
+            assert_eq!(rep.steps_verified, fx.expected_steps);
+            Some(black_box((res, rep)))
+        },
+    )?;
+    assert_linear(&report, BytesExpectation::MustAllocate)?;
     Ok(())
 }
 

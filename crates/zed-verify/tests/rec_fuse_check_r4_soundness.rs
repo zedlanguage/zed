@@ -168,7 +168,11 @@ where
     let mut b = ModuleBuilder::new();
     let (efid, erid, eps) = b.begin_function(fmain, &[ParamSpec::new(f_map_int())], true, sp())?;
     b.set_entry(efid);
-    let mut kp_fact = f_int();
+    let mut kp_fact = if cert_entry == ZirCatalogEntry::TuplePermute {
+        EdgeFact::typed(ZirType::Tuple(vec![ZirType::Int, ZirType::Int]))
+    } else {
+        f_int()
+    };
     kp_fact.domain = kp_domain;
     let (kfr, kfp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(kp_fact)])?;
     let res_k = build_key_body(&mut b, kfr, kfp[0])?;

@@ -38,13 +38,10 @@ fn build_param_expectations(
         .iter()
         .map(|&pvid| {
             let repr = opt_plan.repr(pvid);
-            let bounds = if repr == ValRepr::UnboxedI64 {
-                zir.edge_fact(pvid)
-                    .and_then(|f| f.domain.as_ref())
-                    .and_then(domain_i128_bounds)
-            } else {
-                None
-            };
+            let dom = zir.edge_fact(pvid).and_then(|f| f.domain.as_ref());
+            let bounds = (repr == ValRepr::UnboxedI64)
+                .then(|| dom.and_then(domain_i128_bounds))
+                .flatten();
             ParamExpectation { repr, bounds }
         })
         .collect()
@@ -76,7 +73,7 @@ impl Default for JitConfig {
 /// Field drop order is significant: `jit` is dropped before `_atoms` and `_blobs`
 /// so all pointers embedded in JIT machine code stay valid throughout its lifetime.
 pub struct JitModule {
-    jit: JITModule,
+    jit: Box<JITModule>,
     entry: Option<FuncId>,
     wrappers: DenseMap<FuncId, *const u8>,
     param_modes: DenseMap<FuncId, Vec<OwnershipMode>>,
@@ -85,6 +82,7 @@ pub struct JitModule {
     has_lambdas: bool,
     has_indirect_apply: bool,
     frame_callables_lowered: usize,
+    loop_gen_thetas_lowered: usize,
     stats: OptStats,
     share_plan: SharePlan,
     share_stats: ShareStats,
@@ -131,65 +129,32 @@ impl JitModule {
         share_roots: Option<&ShareRoots>,
         fuel_limits: Option<&FuelLimits>,
     ) -> Result<Self, CodegenError> {
-        let prepared = prepare_module_for_codegen(module, rc_plan)?;
-        let widened_zir = fuel_limits
-            .filter(|f| !f.is_empty())
-            .map(|f| widen_zir_for_fuel(prepared.zir(), f, config.atoms.fuel_exhausted));
-        let zir = widened_zir.as_ref().unwrap_or_else(|| prepared.zir());
-        let rc = prepared.rc();
-        let mut opt_plan = analyze_module_opts(zir, rc, config.enable_proof_opts);
-
-        let isa = host_isa(config.opt_level)?;
-        let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
-        register_rt_symbols(&mut builder);
-        let mut jit = JITModule::new(builder);
-        let rt = declare_rt_symbols(&mut jit)?;
-
-        let boxed_atoms = Box::new(config.atoms);
-        let atoms_ptr = (&raw const *boxed_atoms) as usize as i64;
-        let lower_opts = LowerOpts {
-            atoms_ptr,
+        let mut prep = prepare_jit_inputs(module, rc_plan, config, fuel_limits)?;
+        let opts = LowerOpts {
+            atoms_ptr: (&raw const *prep.boxed_atoms) as usize as i64,
             share_roots,
             strict_share: true,
             fuel_limits,
             ..LowerOpts::default()
         };
-        let (lowered, _, _) =
-            lower_module_inner(zir, rc, &opt_plan, &mut jit, rt, config.atoms, lower_opts)?;
-        opt_plan.stats.contified_lambdas = prepared.contify_stats().lambdas_contified;
-        opt_plan.stats.tail_calls_lowered = lowered.tail_calls_lowered;
-        jit.finalize_definitions()?;
-
-        let mut wrappers = DenseMap::with_capacity(zir.funcs.len());
-        let mut param_modes = DenseMap::with_capacity(zir.funcs.len());
-        let mut param_specs = DenseMap::with_capacity(zir.funcs.len());
-        let mut names: FastHashMap<SymId, Option<FuncId>> = FastHashMap::default();
-        for (fid, &meta) in lowered.funcs.iter() {
-            wrappers.insert(fid, jit.get_finalized_function(meta.wrapper_id));
-            param_modes.insert(fid, rc.func_params(fid).to_vec());
-            param_specs.insert(fid, build_param_expectations(zir, &opt_plan, meta.body));
-            names
-                .entry(meta.name)
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(fid));
-        }
-
-        Ok(Self {
-            jit,
-            entry: zir.entry,
-            wrappers,
-            param_modes,
-            param_specs,
-            names,
-            has_lambdas: lowered.has_lambdas,
-            has_indirect_apply: lowered.has_indirect_apply,
-            frame_callables_lowered: lowered.frame_callables_lowered,
-            stats: opt_plan.stats,
-            share_plan: lowered.share_plan,
-            share_stats: lowered.share_stats,
-            _atoms: boxed_atoms,
-            _blobs: lowered.blobs,
-        })
+        let zir = prep
+            .widened_zir
+            .as_ref()
+            .unwrap_or_else(|| prep.prepared.zir());
+        let rc = prep.prepared.rc();
+        let (lowered, _, _) = lower_module_inner(
+            zir,
+            rc,
+            &prep.opt_plan,
+            &mut *prep.jit,
+            prep.rt,
+            config.atoms,
+            opts,
+        )?;
+        prep.opt_plan.stats.contified_lambdas = prep.prepared.contify_stats().lambdas_contified;
+        prep.opt_plan.stats.tail_calls_lowered = lowered.tail_calls_lowered;
+        prep.jit.finalize_definitions()?;
+        Ok(finalize_jit_module(prep, lowered))
     }
 
     /// Returns the optimization statistics collected while compiling this module.
@@ -202,6 +167,12 @@ impl JitModule {
     #[must_use]
     pub const fn frame_callables_lowered(&self) -> usize {
         self.frame_callables_lowered
+    }
+
+    /// Returns the count of scalar `Theta` loop bodies lowered via `loop_gen` fast path.
+    #[must_use]
+    pub const fn loop_gen_thetas_lowered(&self) -> usize {
+        self.loop_gen_thetas_lowered
     }
 
     /// Returns the verified [`SharePlan`] lowered during compilation.
@@ -413,20 +384,15 @@ unsafe fn validate_arg_word(
     arg: Word,
     spec: ParamExpectation,
 ) -> Result<(), CodegenError> {
+    let bad = |w| CodegenError::Runtime(format!("expected {w} argument, got tag {}", arg.tag()));
     match spec.repr {
-        ValRepr::UnboxedUnit if !arg.is_unit() => Err(CodegenError::Runtime(format!(
-            "expected unit argument, got tag {}",
-            arg.tag()
-        ))),
-        ValRepr::UnboxedBool if arg.tag() != tag::BOOL || arg.payload_bits() > 1 => Err(
-            CodegenError::Runtime(format!("expected bool argument, got tag {}", arg.tag())),
-        ),
+        ValRepr::UnboxedUnit if !arg.is_unit() => Err(bad("unit")),
+        ValRepr::UnboxedBool if arg.tag() != tag::BOOL || arg.payload_bits() > 1 => {
+            Err(bad("bool"))
+        }
         ValRepr::UnboxedI64 => {
             if arg.tag() != tag::INT {
-                return Err(CodegenError::Runtime(format!(
-                    "expected int argument, got tag {}",
-                    arg.tag()
-                )));
+                return Err(bad("int"));
             }
             if let Some((lo, hi)) = spec.bounds {
                 let v = i128::from(arg.payload_bits() as i64);
@@ -438,13 +404,8 @@ unsafe fn validate_arg_word(
             }
             Ok(())
         }
-        ValRepr::UnboxedF32 | ValRepr::UnboxedF64 if arg.tag() != tag::F64 => Err(
-            CodegenError::Runtime(format!("expected float argument, got tag {}", arg.tag())),
-        ),
-        ValRepr::UnboxedAtom if arg.tag() != tag::ATOM => Err(CodegenError::Runtime(format!(
-            "expected bare atom argument, got tag {}",
-            arg.tag()
-        ))),
+        ValRepr::UnboxedF32 | ValRepr::UnboxedF64 if arg.tag() != tag::F64 => Err(bad("float")),
+        ValRepr::UnboxedAtom if arg.tag() != tag::ATOM => Err(bad("bare atom")),
         ValRepr::BoxedWord if arg.tag() == tag::HEAP_PTR => {
             // SAFETY: Caller guarantees `arg` belongs to `ctx.heap`.
             unsafe { ctx.heap.header(arg) }
@@ -452,5 +413,85 @@ unsafe fn validate_arg_word(
                 .map_err(|e| CodegenError::Runtime(e.to_string()))
         }
         _ => Ok(()),
+    }
+}
+
+struct JitPrep<'a> {
+    prepared: crate::tail_call::PreparedModule<'a>,
+    widened_zir: Option<ZirModule>,
+    opt_plan: crate::proof_opts::ModuleOptPlan,
+    jit: Box<JITModule>,
+    rt: crate::abi_map::RtSymbols,
+    boxed_atoms: Box<AtomTable>,
+}
+
+#[inline(never)]
+fn prepare_jit_inputs<'a>(
+    module: &'a ZirModule,
+    rc_plan: &'a ModuleRcPlan,
+    config: JitConfig,
+    fuel_limits: Option<&FuelLimits>,
+) -> Result<Box<JitPrep<'a>>, CodegenError> {
+    let prepared = prepare_module_for_codegen(module, rc_plan)?;
+    let widened_zir = fuel_limits
+        .filter(|f| !f.is_empty())
+        .map(|f| widen_zir_for_fuel(prepared.zir(), f, config.atoms.fuel_exhausted));
+    let zir = widened_zir.as_ref().unwrap_or_else(|| prepared.zir());
+    let opt_plan = analyze_module_opts(zir, prepared.rc(), config.enable_proof_opts);
+    let mut builder = JITBuilder::with_isa(host_isa(config.opt_level)?, default_libcall_names());
+    register_rt_symbols(&mut builder);
+    let mut jit = Box::new(JITModule::new(builder));
+    let rt = declare_rt_symbols(&mut *jit)?;
+    Ok(Box::new(JitPrep {
+        prepared,
+        widened_zir,
+        opt_plan,
+        jit,
+        rt,
+        boxed_atoms: Box::new(config.atoms),
+    }))
+}
+
+#[inline(never)]
+fn finalize_jit_module(
+    prep: Box<JitPrep<'_>>,
+    lowered: crate::ssa_lower::LoweredModule,
+) -> JitModule {
+    let zir = prep
+        .widened_zir
+        .as_ref()
+        .unwrap_or_else(|| prep.prepared.zir());
+    let (rc, entry) = (prep.prepared.rc(), zir.entry);
+    let n = zir.funcs.len();
+    let mut wrappers = DenseMap::with_capacity(n);
+    let mut param_modes = DenseMap::with_capacity(n);
+    let mut param_specs = DenseMap::with_capacity(n);
+    let mut names: FastHashMap<SymId, Option<FuncId>> = FastHashMap::default();
+    for (fid, &meta) in lowered.funcs.iter() {
+        wrappers.insert(fid, prep.jit.get_finalized_function(meta.wrapper_id));
+        param_modes.insert(fid, rc.func_params(fid).to_vec());
+        let p = build_param_expectations(zir, &prep.opt_plan, meta.body);
+        param_specs.insert(fid, p);
+        names
+            .entry(meta.name)
+            .and_modify(|s| *s = None)
+            .or_insert(Some(fid));
+    }
+    JitModule {
+        jit: prep.jit,
+        entry,
+        wrappers,
+        param_modes,
+        param_specs,
+        names,
+        has_lambdas: lowered.has_lambdas,
+        has_indirect_apply: lowered.has_indirect_apply,
+        frame_callables_lowered: lowered.frame_callables_lowered,
+        loop_gen_thetas_lowered: lowered.loop_gen_thetas_lowered,
+        stats: prep.opt_plan.stats,
+        share_plan: lowered.share_plan,
+        share_stats: lowered.share_stats,
+        _atoms: prep.boxed_atoms,
+        _blobs: lowered.blobs,
     }
 }

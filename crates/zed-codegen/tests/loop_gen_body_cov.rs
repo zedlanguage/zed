@@ -7,21 +7,23 @@
 use std::error::Error;
 
 use zed_codegen::{
-    BodyBinOp, BodyInst, LoopBodyKind, LoopDependenceSpec, LoopExecPlan, OptLevel, ZirLoopBodyRef,
-    classify_loop_body_exec_plan, compile_loop_kernel_jit, compute_loop_body_digest,
-    compute_loop_gen_digest_with_body, eval_direct_ring_body_ref, eval_loop_body_ref,
-    eval_parallel_patch_body_ref, eval_stencil_1d_body_ref, eval_wavefront_2d_body_ref,
-    exec_edit_distance_jit, exec_parallel_patch_jit, exec_stencil_1d_jit, extract_loop_body,
+    AtomTable, BodyBinOp, BodyInst, JitConfig, JitModule, LoopBodyKind, LoopDependenceSpec,
+    LoopExecPlan, OptLevel, ZirLoopBodyRef, classify_loop_body_exec_plan, compile_loop_kernel_jit,
+    compute_loop_body_digest, compute_loop_gen_digest_with_body, eval_direct_ring_body_ref,
+    eval_loop_body_ref, eval_parallel_patch_body_ref, eval_stencil_1d_body_ref,
+    eval_wavefront_2d_body_ref, exec_edit_distance_jit, exec_parallel_patch_jit,
+    exec_stencil_1d_jit, extract_loop_body,
 };
 use zed_intern::Interner;
 use zed_num::Int;
-use zed_rt::{DpDep2D, RtHeap, StencilDep1D};
+use zed_rt::{DpDep2D, OwnedWord, RtContext, RtHeap, StencilDep1D};
 use zed_span::Span;
 use zed_zir::{
-    ApplyTarget, ConstVal, EdgeFact, FrameWindowPlan, ModuleBuilder, ParamSpec, PatchDomainPrune,
-    PatchEditSpec, PatchKeyPresence, PatchOpKind, PatchPlan, PatchTargetKind, PrimOp, RegionId,
-    RegionKind, SplicePlan, ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan,
-    ThetaRetentionSpec, ThetaStepCountSpec, ThetaStopKind, ThetaStopSpec, ZirType,
+    ApplyTarget, ConstVal, DomainSummary, EdgeFact, FrameWindowPlan, IntInterval, ModuleBuilder,
+    ParamSpec, PatchDomainPrune, PatchEditSpec, PatchKeyPresence, PatchOpKind, PatchPlan,
+    PatchTargetKind, PrimOp, RegionId, RegionKind, SplicePlan, ThetaGenVarSpec, ThetaKeyOnlySplit,
+    ThetaLoopKind, ThetaLoopPlan, ThetaRetentionSpec, ThetaStepCountSpec, ThetaStopKind,
+    ThetaStopSpec, ZirType, plan_module_rc,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -30,7 +32,10 @@ fn sp() -> Span {
     Span::synthetic()
 }
 fn f_int() -> EdgeFact {
-    EdgeFact::typed(ZirType::Int)
+    EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(IntInterval::closed(
+        Int::from(-1_000_000),
+        Int::from(1_000_000),
+    )))
 }
 fn f_bool() -> EdgeFact {
     EdgeFact::typed(ZirType::Bool)
@@ -162,7 +167,14 @@ fn body_all_scalar_ops_fail_on_false_and_extraction_error_coverage() -> TestRes 
     let (_, bnot_c) = b.emit_prim(br_ok, PrimOp::BitNot, &[bp[1]], f_int(), sp())?;
     let (_, rem7) = b.emit_prim(br_ok, PrimOp::Mod, &[abs_l, bp[4]], f_int(), sp())?;
     let (_, sum) = b.emit_prim(br_ok, PrimOp::Add, &[rem7, bnot_c], f_int(), sp())?;
-    let (_, sel) = b.emit_prim(br_ok, PrimOp::Add, &[sum, xor_b], f_int(), sp())?;
+    let (br_z, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, z_val) = b.emit_const(br_z, ConstVal::Int(Int::from(0)), f_int(), sp())?;
+    b.set_region_results(br_z, &[z_val])?;
+    let (br_o, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, o_val) = b.emit_const(br_o, ConstVal::Int(Int::from(1)), f_int(), sp())?;
+    b.set_region_results(br_o, &[o_val])?;
+    let (_, bit_int) = b.emit_gamma(br_ok, xor_b, &[], &[br_z, br_o], &[f_int()], sp())?;
+    let (_, sel) = b.emit_prim(br_ok, PrimOp::Add, &[sum, bit_int[0]], f_int(), sp())?;
     b.set_region_results(br_ok, &[sel])?;
 
     let (_, g_out) = b.emit_gamma(
@@ -693,5 +705,188 @@ fn body_all_scalar_ops_fail_on_false_and_extraction_error_coverage() -> TestRes 
     );
     emod.entry = Some(zed_zir::FuncId(999));
     assert!(extract_loop_body(&emod, er_ov, LoopBodyKind::ParallelPatch, &interner).is_err());
+    Ok(())
+}
+
+fn f_range(lo: i64, hi: i64) -> EdgeFact {
+    EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(IntInterval::closed(
+        Int::from(lo),
+        Int::from(hi),
+    )))
+}
+
+#[test]
+fn loop_gen_gamma_select_ignores_branch_local_div_mod_and_shl_bounds_are_sound() -> TestRes {
+    let mut interner = Interner::new();
+    let atoms = AtomTable::from_interner(&mut interner);
+    let cfg_on = JitConfig {
+        opt_level: OptLevel::Speed,
+        enable_proof_opts: true,
+        atoms,
+    };
+    let cfg_off = JitConfig {
+        opt_level: OptLevel::Speed,
+        enable_proof_opts: false,
+        atoms,
+    };
+
+    // 1. Speculative Gamma flattening MUST ignore branch-local `elide_div_zero` / `elide_overflow`
+    //    so `if d > 0 { 10 div p_t } else { 0 }` (with branch-refined `p_t: int[1..=10]`) never
+    //    hoists an unguarded `sdiv(10, 0)` (SIGFPE) for either `Div` or `Mod`.
+    for (op, expect_d2) in [(PrimOp::Div, 5i64), (PrimOp::Mod, 0i64)] {
+        let mut b = ModuleBuilder::new();
+        let (fid, body, ps) = b.begin_function(
+            interner.intern("theta_gamma_div_mod"),
+            &[ParamSpec::new(f_range(-10, 10))],
+            true,
+            sp(),
+        )?;
+        let (_, z0) = b.emit_const(body, ConstVal::Int(Int::zero()), f_range(0, 0), sp())?;
+        let (tb, tp) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(f_range(0, 10))])?;
+        let (_, zero) = b.emit_const(tb, ConstVal::Int(Int::zero()), f_range(0, 0), sp())?;
+        let (_, gt0) = b.emit_prim(tb, PrimOp::Gt, &[ps[0], zero], f_bool(), sp())?;
+        let (bf, _) =
+            b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(f_range(-10, 0))])?;
+        let (_, bf0) = b.emit_const(bf, ConstVal::Int(Int::zero()), f_range(0, 0), sp())?;
+        b.set_region_results(bf, &[bf0])?;
+        let (bt, btp) =
+            b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(f_range(1, 10))])?;
+        let (_, c10) = b.emit_const(bt, ConstVal::Int(Int::from(10)), f_range(10, 10), sp())?;
+        let (_, q) = b.emit_prim(bt, op, &[c10, btp[0]], f_range(0, 10), sp())?;
+        b.set_region_results(bt, &[q])?;
+        let (_, g) = b.emit_gamma(tb, gt0, &[ps[0]], &[bf, bt], &[f_range(0, 10)], sp())?;
+        let (_, cf) = b.emit_const(tb, ConstVal::Bool(false), f_bool(), sp())?;
+        let _ = tp[0];
+        b.set_region_results(tb, &[cf, g[0]])?;
+        let (_, tout) = b.emit_theta(body, tb, &[z0], &[f_range(0, 10)], sp())?;
+        b.set_region_results(body, &[tout[0]])?;
+        b.set_entry(fid);
+        let m = b.finish();
+        let rc = plan_module_rc(&m)?;
+        let jit_on = JitModule::compile(&m, &rc, cfg_on)?;
+        let jit_off = JitModule::compile(&m, &rc, cfg_off)?;
+        assert_eq!(jit_on.loop_gen_thetas_lowered(), 0);
+        for jit in [&jit_on, &jit_off] {
+            let mut ctx = RtContext::default();
+            for (d, want) in [(0, 0), (2, expect_d2)] {
+                let arg = OwnedWord::int(d);
+                let out = jit.call_func_owned(fid, &mut ctx, &[&arg])?;
+                assert_eq!(out.as_int(), Some(want));
+                ctx.heap.release(out)?;
+            }
+            assert_eq!(ctx.heap.live_objects(), 0);
+        }
+
+        // Same branch-refined Gamma in `extract_loop_body(ParallelPatch)` MUST also be rejected.
+        let mut eb = ModuleBuilder::new();
+        let (_, er, ep) = eb.begin_function(
+            interner.intern("patch_gamma_div"),
+            &[
+                ParamSpec::new(f_range(-10, 10)),
+                ParamSpec::new(f_range(0, 10)),
+            ],
+            true,
+            sp(),
+        )?;
+        let (_, ez) = eb.emit_const(er, ConstVal::Int(Int::zero()), f_range(0, 0), sp())?;
+        let (_, egt) = eb.emit_prim(er, PrimOp::Gt, &[ep[0], ez], f_bool(), sp())?;
+        let (ebf, _) =
+            eb.create_region(RegionKind::GammaBranch, &[ParamSpec::new(f_range(-10, 0))])?;
+        let (_, ebf0) = eb.emit_const(ebf, ConstVal::Int(Int::zero()), f_range(0, 0), sp())?;
+        eb.set_region_results(ebf, &[ebf0])?;
+        let (ebt, ebtp) =
+            eb.create_region(RegionKind::GammaBranch, &[ParamSpec::new(f_range(1, 10))])?;
+        let (_, e10) = eb.emit_const(ebt, ConstVal::Int(Int::from(10)), f_range(10, 10), sp())?;
+        let (_, eqv) = eb.emit_prim(ebt, op, &[e10, ebtp[0]], f_range(0, 10), sp())?;
+        eb.set_region_results(ebt, &[eqv])?;
+        let (_, eg) = eb.emit_gamma(er, egt, &[ep[0]], &[ebf, ebt], &[f_range(0, 10)], sp())?;
+        eb.set_region_results(er, &[eg[0]])?;
+        assert!(
+            extract_loop_body(&eb.finish(), er, LoopBodyKind::ParallelPatch, &interner).is_err()
+        );
+    }
+
+    // 2. Sound `Shl` bounds: `1 << b - 1` (for `b in [0..=1]`) and `-1 << b + 1` BOTH include `0`,
+    //    so `10 div d` MUST reject `loop_gen` and return `#divByZero` on `b = 0` without SIGFPE.
+    for (lhs_val, adj_op, adj_val) in [(1i64, PrimOp::Sub, 1i64), (-1i64, PrimOp::Add, 1i64)] {
+        let mut b = ModuleBuilder::new();
+        let (fid, body, ps) = b.begin_function(
+            interner.intern("theta_shl_zero_div"),
+            &[ParamSpec::new(f_range(0, 1))],
+            true,
+            sp(),
+        )?;
+        let (_, z0) = b.emit_const(body, ConstVal::Int(Int::zero()), f_range(0, 0), sp())?;
+        let (tb, tp) =
+            b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(f_range(-20, 20))])?;
+        let (_, cl) = b.emit_const(
+            tb,
+            ConstVal::Int(Int::from(lhs_val)),
+            f_range(lhs_val, lhs_val),
+            sp(),
+        )?;
+        let (_, y) = b.emit_prim(tb, PrimOp::Shl, &[cl, ps[0]], f_range(-4, 4), sp())?;
+        let (_, ca) = b.emit_const(
+            tb,
+            ConstVal::Int(Int::from(adj_val)),
+            f_range(adj_val, adj_val),
+            sp(),
+        )?;
+        let (_, d) = b.emit_prim(tb, adj_op, &[y, ca], f_range(-4, 4), sp())?;
+        let (_, c10) = b.emit_const(tb, ConstVal::Int(Int::from(10)), f_range(10, 10), sp())?;
+        let (_, q) = b.emit_prim(tb, PrimOp::Div, &[c10, d], f_unk(), sp())?;
+        let (_, cf) = b.emit_const(tb, ConstVal::Bool(false), f_bool(), sp())?;
+        let _ = tp[0];
+        b.set_region_results(tb, &[cf, q])?;
+        let (_, tout) = b.emit_theta(body, tb, &[z0], &[f_unk()], sp())?;
+        b.set_region_results(body, &[tout[0]])?;
+        b.set_entry(fid);
+        let m = b.finish();
+        let rc = plan_module_rc(&m)?;
+        let jit_on = JitModule::compile(&m, &rc, cfg_on)?;
+        let jit_off = JitModule::compile(&m, &rc, cfg_off)?;
+        assert_eq!(jit_on.loop_gen_thetas_lowered(), 0);
+        for jit in [&jit_on, &jit_off] {
+            let mut ctx = RtContext::default();
+            let b0 = OwnedWord::int(0);
+            let out = jit.call_func_owned(fid, &mut ctx, &[&b0])?;
+            assert_eq!(out.as_atom(), Some(atoms.div_by_zero));
+            ctx.heap.release(out)?;
+            assert_eq!(ctx.heap.live_objects(), 0);
+        }
+    }
+
+    // 3. Positive control: `2 << b` for `b in [0..=1]` has exact sound interval `[2, 4]` (> 0),
+    //    so `12 div (2 << b)` DOES lower through `loop_gen` and returns `6` (b=0) and `3` (b=1).
+    let mut bp = ModuleBuilder::new();
+    let (pfid, pbody, pps) = bp.begin_function(
+        interner.intern("theta_shl_nonzero_ok"),
+        &[ParamSpec::new(f_range(0, 1))],
+        true,
+        sp(),
+    )?;
+    let (_, pz0) = bp.emit_const(pbody, ConstVal::Int(Int::zero()), f_range(0, 0), sp())?;
+    let (ptb, ptp) = bp.create_region(RegionKind::ThetaBody, &[ParamSpec::new(f_range(0, 20))])?;
+    let (_, c2) = bp.emit_const(ptb, ConstVal::Int(Int::from(2)), f_range(2, 2), sp())?;
+    let (_, py) = bp.emit_prim(ptb, PrimOp::Shl, &[c2, pps[0]], f_range(2, 4), sp())?;
+    let (_, c12) = bp.emit_const(ptb, ConstVal::Int(Int::from(12)), f_range(12, 12), sp())?;
+    let (_, pq) = bp.emit_prim(ptb, PrimOp::Div, &[c12, py], f_range(0, 12), sp())?;
+    let (_, pcf) = bp.emit_const(ptb, ConstVal::Bool(false), f_bool(), sp())?;
+    let _ = ptp[0];
+    bp.set_region_results(ptb, &[pcf, pq])?;
+    let (_, ptout) = bp.emit_theta(pbody, ptb, &[pz0], &[f_range(0, 12)], sp())?;
+    bp.set_region_results(pbody, &[ptout[0]])?;
+    bp.set_entry(pfid);
+    let pm = bp.finish();
+    let pjit = JitModule::compile(&pm, &plan_module_rc(&pm)?, cfg_on)?;
+    assert_eq!(pjit.loop_gen_thetas_lowered(), 1);
+    let mut pctx = RtContext::default();
+    for (bv, want) in [(0, 6), (1, 3)] {
+        let a = OwnedWord::int(bv);
+        let out = pjit.call_func_owned(pfid, &mut pctx, &[&a])?;
+        assert_eq!(out.as_int(), Some(want));
+        pctx.heap.release(out)?;
+    }
+    assert_eq!(pctx.heap.live_objects(), 0);
     Ok(())
 }

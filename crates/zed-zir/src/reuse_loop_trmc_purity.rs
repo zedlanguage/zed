@@ -140,7 +140,7 @@ fn node_is_total_pure(module: &ZirModule, self_fid: FuncId, nid: NodeId) -> bool
         NodeKind::Apply {
             target: ApplyTarget::Direct(c),
         } => c == self_fid,
-        NodeKind::Prim(op) => prim_is_total_pure(op),
+        NodeKind::Prim(op) => prim_is_total_pure(module, nid, op),
         NodeKind::Theta { .. }
         | NodeKind::Return
         | NodeKind::PortCall { .. }
@@ -150,46 +150,103 @@ fn node_is_total_pure(module: &ZirModule, self_fid: FuncId, nid: NodeId) -> bool
     }
 }
 
-const fn prim_is_total_pure(op: PrimOp) -> bool {
+fn val_is_const_atom(module: &ZirModule, v: crate::ir::ValueId) -> bool {
     matches!(
-        op,
-        PrimOp::Add
-            | PrimOp::Sub
-            | PrimOp::Mul
-            | PrimOp::Neg
-            | PrimOp::Abs
-            | PrimOp::Eq
-            | PrimOp::Ne
-            | PrimOp::Lt
-            | PrimOp::Le
-            | PrimOp::Gt
-            | PrimOp::Ge
-            | PrimOp::And
-            | PrimOp::Or
-            | PrimOp::Not
-            | PrimOp::Xor
-            | PrimOp::BitAnd
-            | PrimOp::BitOr
-            | PrimOp::BitXor
-            | PrimOp::BitNot
-            | PrimOp::TupleMake
-            | PrimOp::TupleGet(_)
-            | PrimOp::ArrayMake
-            | PrimOp::ArrayLen
-            | PrimOp::ArrayPush
-            | PrimOp::AtomTag
-            | PrimOp::AtomPayload
-            | PrimOp::AtomIs(_)
-            | PrimOp::IsAnyAtom
-            | PrimOp::RecordMake
-            | PrimOp::MapMake
-            | PrimOp::MapLen
-            | PrimOp::MapContains
-            | PrimOp::MapKeys
-            | PrimOp::MapValues
-            | PrimOp::SetMake
-            | PrimOp::SetLen
+        module.values.as_slice()[v.index()].origin,
+        ValueOrigin::NodeOutput { node, index: 0 }
+            if matches!(
+                module.nodes.as_slice()[node.index()].kind,
+                NodeKind::Const(cid) if matches!(module.consts.as_slice()[cid.index()], ConstVal::Atom(_))
+            )
     )
+}
+
+const fn orderable_scalar_tag(ty: &ZirType) -> Option<u8> {
+    match ty {
+        ZirType::Int => Some(1),
+        ZirType::Bool => Some(2),
+        ZirType::Str => Some(3),
+        _ => None,
+    }
+}
+
+fn keys_uniform_orderable(module: &ZirModule, ins: &[crate::ir::ValueId], step: usize) -> bool {
+    let mut it = ins.iter().step_by(step);
+    let Some(&first) = it.next() else {
+        return true;
+    };
+    let tag = |v: crate::ir::ValueId| {
+        module
+            .edge_fact(v)
+            .and_then(|f| orderable_scalar_tag(&f.ty))
+    };
+    let Some(k0) = tag(first) else {
+        return false;
+    };
+    it.all(|&v| tag(v) == Some(k0))
+}
+
+fn prim_is_total_pure(module: &ZirModule, nid: NodeId, op: PrimOp) -> bool {
+    let ins = module.node_inputs(nid).unwrap_or(&[]);
+    let ty = |i: usize| {
+        ins.get(i)
+            .and_then(|&v| module.edge_fact(v))
+            .map(|ef| &ef.ty)
+    };
+    match op {
+        PrimOp::TupleMake | PrimOp::ArrayMake | PrimOp::AtomIs(_) | PrimOp::IsAnyAtom => true,
+        PrimOp::RecordMake => {
+            ins.len().is_multiple_of(2)
+                && ins.iter().step_by(2).all(|&v| val_is_const_atom(module, v))
+        }
+        PrimOp::MapMake => ins.len().is_multiple_of(2) && keys_uniform_orderable(module, ins, 2),
+        PrimOp::SetMake => keys_uniform_orderable(module, ins, 1),
+        PrimOp::Add | PrimOp::Sub | PrimOp::Mul => {
+            ins.len() == 2
+                && matches!(ty(0), Some(t @ (ZirType::Int | ZirType::F32 | ZirType::F64)) if ty(1) == Some(t))
+        }
+        PrimOp::Neg | PrimOp::Abs => {
+            ins.len() == 1 && matches!(ty(0), Some(ZirType::Int | ZirType::F32 | ZirType::F64))
+        }
+        PrimOp::Eq | PrimOp::Ne => {
+            ins.len() == 2
+                && (matches!(ty(0), Some(ZirType::Atom(_)))
+                    || matches!(ty(1), Some(ZirType::Atom(_)))
+                    || matches!(ty(0), Some(t @ (ZirType::Int | ZirType::Bool | ZirType::F32 | ZirType::F64 | ZirType::Str | ZirType::Unit)) if ty(1) == Some(t)))
+        }
+        PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => {
+            ins.len() == 2
+                && matches!(ty(0), Some(t @ (ZirType::Int | ZirType::F32 | ZirType::F64 | ZirType::Str)) if ty(1) == Some(t))
+        }
+        PrimOp::And | PrimOp::Or | PrimOp::Xor => {
+            ins.len() == 2 && matches!((ty(0), ty(1)), (Some(ZirType::Bool), Some(ZirType::Bool)))
+        }
+        PrimOp::Not => ins.len() == 1 && matches!(ty(0), Some(ZirType::Bool)),
+        PrimOp::BitAnd | PrimOp::BitOr | PrimOp::BitXor => {
+            ins.len() == 2 && matches!((ty(0), ty(1)), (Some(ZirType::Int), Some(ZirType::Int)))
+        }
+        PrimOp::BitNot => ins.len() == 1 && matches!(ty(0), Some(ZirType::Int)),
+        PrimOp::TupleGet(idx) => {
+            ins.len() == 1
+                && matches!(ty(0), Some(ZirType::Tuple(elems)) if (idx as usize) < elems.len())
+        }
+        PrimOp::ArrayLen => ins.len() == 1 && matches!(ty(0), Some(ZirType::Array(_))),
+        PrimOp::ArrayPush => ins.len() == 2 && matches!(ty(0), Some(ZirType::Array(_))),
+        PrimOp::AtomTag => ins.len() == 1 && matches!(ty(0), Some(ZirType::Atom(_))),
+        PrimOp::MapLen | PrimOp::MapKeys | PrimOp::MapValues => {
+            ins.len() == 1 && matches!(ty(0), Some(ZirType::Map(_, _)))
+        }
+        PrimOp::MapContains => {
+            ins.len() == 2
+                && matches!(
+                    ty(0),
+                    Some(ZirType::Map(k, _))
+                        if orderable_scalar_tag(k).is_some() && ty(1) == Some(k.as_ref())
+                )
+        }
+        PrimOp::SetLen => ins.len() == 1 && matches!(ty(0), Some(ZirType::Set(_))),
+        _ => false,
+    }
 }
 
 /// Verifies that a single-pass Value-Hole TRMC lowered function returns directly
@@ -231,6 +288,7 @@ pub(crate) fn verify_trmc_single_pass_structure(
     }
     region_contains_box_alloc_layout(module, theta_body, expected_layout)
         && region_contains_prim(module, theta_body, |op| op == PrimOp::WriteHoleSlot)
+        && region_contains_prim(module, theta_body, |op| op == PrimOp::IsAnyAtom)
 }
 
 fn region_contains_prim(module: &ZirModule, root: RegionId, pred: impl Fn(PrimOp) -> bool) -> bool {

@@ -15,8 +15,8 @@ use super::precond::{
     region_has_metadata, region_uses_val_except,
 };
 use super::precond_rec::{
-    check_caller_pair_order, check_trmc_stage_failure_safety, err_witness, region_has_self_call,
-    verify_direct_call_pair,
+    check_caller_pair_order_pos, check_trmc_stage_failure_safety, err_witness,
+    region_has_self_call, verify_direct_call_pair,
 };
 use super::{RecFuseCheckError, RecFuseWitness};
 
@@ -24,7 +24,10 @@ const fn err_trmc(step_index: usize, reason: &'static str) -> RecFuseCheckError 
     RecFuseCheckError::InvalidTrmcLinearity { step_index, reason }
 }
 
-/// Verifies that `fid` is a valid TRMC list-builder `(head, rec)` returning `ConstVal::Atom(nil_tag)` on base.
+const fn err_fail(step_index: usize, reason: &'static str) -> RecFuseCheckError {
+    RecFuseCheckError::FailureOrderViolation { step_index, reason }
+}
+
 pub(crate) fn verify_trmc_list_func(
     ctx: PrecondCtx<'_>,
     fid: FuncId,
@@ -34,12 +37,15 @@ pub(crate) fn verify_trmc_list_func(
     let raw_eff = classify_region_effect(ctx.module, ctx.func_impure, body, Some(fid), &[])
         .map_err(|node| RecFuseCheckError::ImpureReorderForbidden { step_index, node })?;
     let (mut info, base_nil_node, call_pos) = match_trmc_list_struct(ctx, fid, body, raw_eff)
-        .ok_or(RecFuseCheckError::InvalidTrmcLinearity {
-            step_index,
-            reason: "invalid Value-Hole TRMC list-builder linearity or base nil atom",
+        .ok_or_else(|| {
+            err_trmc(
+                step_index,
+                "invalid Value-Hole TRMC list-builder linearity or base nil atom",
+            )
         })?;
     let pred_nil = find_structural_pred_nil(ctx, body, info.gamma_node, info.nil_tag);
-    check_trmc_producer_control_totality(ctx, fid, info, call_pos, pred_nil, step_index)?;
+    let cons_tl = find_structural_cons_tail(ctx, body, info);
+    check_trmc_producer_control_totality(ctx, fid, info, call_pos, pred_nil, cons_tl, step_index)?;
     if raw_eff == EffectKind::MayFailPure {
         let exempt: &[NodeId] = match pred_nil {
             Some(pn) => &[base_nil_node, pn],
@@ -54,20 +60,42 @@ pub(crate) fn verify_trmc_list_func(
 fn find_structural_pred_nil(
     ctx: PrecondCtx<'_>,
     body: RegionId,
-    gamma_node: NodeId,
-    nil_tag: SymId,
+    g: NodeId,
+    nil: SymId,
 ) -> Option<NodeId> {
-    let breg = &ctx.module.regions.as_slice()[body.index()];
-    match_nil_gamma_dispatch(ctx.module, gamma_node, breg.params[0], nil_tag)
-        .and_then(|(_, pn, opt)| {
-            (ctx.module.nodes.as_slice()[pn.index()].region == body).then_some(opt)
-        })
-        .flatten()
-        .filter(|&(nc, nv)| {
-            ctx.module.nodes.as_slice()[nc.index()].region == body
-                && ctx.use_counts[nv.index()] == 1
-        })
-        .map(|(nc, _)| nc)
+    let p0 = ctx.module.regions.as_slice()[body.index()].params[0];
+    let (_, pn, opt) = match_nil_gamma_dispatch(ctx.module, g, p0, nil)?;
+    let (nc, nv) = (ctx.module.nodes.as_slice()[pn.index()].region == body).then_some(opt)??;
+    (ctx.module.nodes.as_slice()[nc.index()].region == body && ctx.use_counts[nv.index()] == 1)
+        .then_some(nc)
+}
+
+fn find_structural_cons_tail(
+    ctx: PrecondCtx<'_>,
+    body: RegionId,
+    info: TrmcListFuncInfo,
+) -> Option<NodeId> {
+    let p0 = ctx.module.regions.as_slice()[body.index()].params[0];
+    let (is_eq, _, _) = match_nil_gamma_dispatch(ctx.module, info.gamma_node, p0, info.nil_tag)?;
+    if usize::from(is_eq) != info.base_bi {
+        return None;
+    }
+    let lp = ctx.module.node_inputs(info.gamma_node).unwrap_or(&[])[1..]
+        .iter()
+        .position(|&v| v == p0)?;
+    let xs = ctx.module.regions.as_slice()[info.rec_br.index()].params[lp];
+    let (_, _, tl_n, tl_v) = extract_cons_unpack(
+        ctx.module,
+        ctx.region_orders,
+        info.rec_br,
+        xs,
+        info.call_node,
+    )?;
+    (ctx.module
+        .node_inputs(info.call_node)
+        .and_then(|ins| ins.first())
+        == Some(&tl_v))
+    .then_some(tl_n)
 }
 
 /// Enforces that producer pre-`Gamma` header, recursive-call arguments
@@ -78,46 +106,37 @@ fn check_trmc_producer_control_totality(
     info: TrmcListFuncInfo,
     call_pos: usize,
     pred_nil: Option<NodeId>,
+    cons_tl: Option<NodeId>,
     step_index: usize,
 ) -> Result<(), RecFuseCheckError> {
-    let hdr_exempt: &[NodeId] = match &pred_nil {
-        Some(pn) => std::slice::from_ref(pn),
-        None => &[],
+    let (m, fi) = (ctx.module, ctx.func_impure);
+    let hdr_ex = pred_nil.as_slice();
+    let bo = topo_nodes(ctx.region_orders, info.body);
+    let is_tot = |n, ex: &[NodeId]| {
+        classify_node_subtree_effect(m, fi, n, Some(fid), ex) == Ok(EffectKind::TotalPure)
     };
-    let body_order = topo_nodes(ctx.region_orders, info.body);
-    for &hdr_nid in &body_order[..body_order.len().saturating_sub(1)] {
-        if classify_node_subtree_effect(ctx.module, ctx.func_impure, hdr_nid, Some(fid), hdr_exempt)
-            != Ok(EffectKind::TotalPure)
-        {
-            return Err(RecFuseCheckError::FailureOrderViolation {
-                step_index,
-                reason: "may-fail op in TRMC producer pre-Gamma header could alter failure semantics",
-            });
-        }
+    if bo[..bo.len().saturating_sub(1)]
+        .iter()
+        .any(|&n| !is_tot(n, hdr_ex))
+    {
+        return Err(err_fail(step_index, "may-fail op in TRMC pre-Gamma header"));
     }
-    let call_ins = ctx.module.node_inputs(info.call_node).unwrap_or(&[]);
-    if !backward_slice_is_total_pure(
-        ctx.module,
-        ctx.func_impure,
-        info.rec_br,
-        call_ins,
-        Some(fid),
-    ) {
-        return Err(RecFuseCheckError::FailureOrderViolation {
+    let call_ins = m.node_inputs(info.call_node).unwrap_or(&[]);
+    let tl_ex = cons_tl.as_slice();
+    if !backward_slice_is_total_pure(m, fi, info.rec_br, call_ins, Some(fid), tl_ex) {
+        return Err(err_fail(
             step_index,
-            reason: "may-fail op in TRMC producer recursive-call arguments alters failure semantics",
-        });
+            "may-fail op in TRMC recursive-call args",
+        ));
     }
-    let rec_order = topo_nodes(ctx.region_orders, info.rec_br);
-    for &post_nid in &rec_order[call_pos + 1..] {
-        if classify_node_subtree_effect(ctx.module, ctx.func_impure, post_nid, Some(fid), &[])
-            != Ok(EffectKind::TotalPure)
-        {
-            return Err(RecFuseCheckError::FailureOrderViolation {
-                step_index,
-                reason: "may-fail op after recursive call in TRMC branch reverses failure order",
-            });
-        }
+    if topo_nodes(ctx.region_orders, info.rec_br)[call_pos + 1..]
+        .iter()
+        .any(|&n| !is_tot(n, &[]))
+    {
+        return Err(err_fail(
+            step_index,
+            "may-fail op after recursive call in TRMC branch",
+        ));
     }
     Ok(())
 }
@@ -128,49 +147,41 @@ fn match_trmc_list_struct(
     body: RegionId,
     effect: EffectKind,
 ) -> Option<(TrmcListFuncInfo, NodeId, usize)> {
-    let (module, region_orders, remap_index, keypath_regions) = (
-        ctx.module,
-        ctx.region_orders,
-        ctx.remap_index,
-        ctx.keypath_regions,
-    );
-    let reg = &module.regions.as_slice()[body.index()];
-    let order = topo_nodes(region_orders, body);
+    let m = ctx.module;
+    let reg = &m.regions.as_slice()[body.index()];
+    let order = topo_nodes(ctx.region_orders, body);
     let &gamma_node = order.last()?;
-    let NodeKind::Gamma { branches } = module.nodes.as_slice()[gamma_node.index()].kind else {
+    let NodeKind::Gamma { branches } = m.nodes.as_slice()[gamma_node.index()].kind else {
         return None;
     };
-    let brs = module.gamma_branches(branches).unwrap_or(&[]);
+    let brs = m.gamma_branches(branches).unwrap_or(&[]);
     let header_ok = !reg.params.is_empty()
         && reg.results.len() == 1
-        && !region_has_metadata(module, body, remap_index, keypath_regions)
+        && !region_has_metadata(m, body, ctx.remap_index, ctx.keypath_regions)
         && brs.len() == 2
-        && module.node_outputs(gamma_node) == Some(&[reg.results[0]])
+        && m.node_outputs(gamma_node) == Some(&[reg.results[0]])
         && !order[..order.len() - 1].iter().any(|&nid| {
             matches!(
-                module.nodes.as_slice()[nid.index()].kind,
+                m.nodes.as_slice()[nid.index()].kind,
                 NodeKind::Apply { target: ApplyTarget::Direct(c) } if c == fid
             )
         });
-    let (rec0, rec1) = (
-        header_ok && region_has_self_call(module, fid, brs[0]),
-        header_ok && region_has_self_call(module, fid, brs[1]),
+    let (r0, r1) = (
+        header_ok && region_has_self_call(m, fid, brs[0]),
+        header_ok && region_has_self_call(m, fid, brs[1]),
     );
-    if !header_ok || rec0 == rec1 {
+    if !header_ok || r0 == r1 {
         return None;
     }
-    let (rec_bi, base_bi) = (usize::from(rec1), 1 - usize::from(rec1));
+    let (rec_bi, base_bi) = (usize::from(r1), 1 - usize::from(r1));
     let (call_node, ctor_node, call_pos) =
-        match_trmc_rec_branch(module, region_orders, fid, brs[rec_bi])?;
-    let base_reg = &module.regions.as_slice()[brs[base_bi].index()];
+        match_trmc_rec_branch(m, ctx.region_orders, fid, brs[rec_bi])?;
+    let base_reg = &m.regions.as_slice()[brs[base_bi].index()];
     if base_reg.results.len() != 1 || base_reg.nodes.len() != 1 {
         return None;
     }
-    let (base_nil_node, nil_tag) = const_atom_node(module, base_reg.results[0])?;
-    if module.nodes.as_slice()[base_nil_node.index()].region != brs[base_bi] {
-        return None;
-    }
-    Some((
+    let (base_nil_node, nil_tag) = const_atom_node(m, base_reg.results[0])?;
+    (m.nodes.as_slice()[base_nil_node.index()].region == brs[base_bi]).then_some((
         TrmcListFuncInfo {
             body,
             gamma_node,
@@ -225,27 +236,23 @@ fn match_trmc_rec_branch(
     ok.then_some((call_node, ctor_node, call_pos))
 }
 
-/// Returns `Some((node, sym))` iff `v` is produced by `NodeKind::Const(ConstVal::Atom(sym))`.
 pub(crate) fn const_atom_node(module: &ZirModule, v: ValueId) -> Option<(NodeId, SymId)> {
-    match module.values.as_slice()[v.index()].origin {
-        ValueOrigin::NodeOutput { node, index: 0 } => {
-            match module.nodes.as_slice()[node.index()].kind {
-                NodeKind::Const(cid) => match module.consts.as_slice()[cid.index()] {
-                    ConstVal::Atom(sym) => Some((node, sym)),
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
+    let ValueOrigin::NodeOutput { node, index: 0 } = module.values.as_slice()[v.index()].origin
+    else {
+        return None;
+    };
+    let NodeKind::Const(cid) = module.nodes.as_slice()[node.index()].kind else {
+        return None;
+    };
+    match module.consts.as_slice()[cid.index()] {
+        ConstVal::Atom(sym) => Some((node, sym)),
         _ => None,
     }
 }
 
-/// Matches `AtomIs(nil_tag)(target_val)` or `Eq`/`Ne` with `Atom(nil_tag)`, returning
-/// `(is_eq, pred_node, optional (nil_const_node, nil_const_val))`.
 #[expect(
     clippy::type_complexity,
-    reason = "returns nil-dispatch polarity, predicate node, and optional nil constant node/value"
+    reason = "returns nil polarity, pred node, optional nil const"
 )]
 pub(crate) fn match_nil_gamma_dispatch(
     module: &ZirModule,
@@ -278,8 +285,6 @@ pub(crate) fn match_nil_gamma_dispatch(
     (sym == nil_tag).then_some((is_eq, node, Some((nil_node, nil_val))))
 }
 
-/// Verifies `body` contains ONLY the nil-dispatch predicate (+ optional `Const(Atom)`),
-/// terminal `Gamma`, and no outer-region captures of predicate or nil constant.
 pub(crate) fn nil_dispatch_body_ok(
     module: &ZirModule,
     use_counts: &[u32],
@@ -358,7 +363,7 @@ pub(crate) fn verify_trmc_stage_precond(
     if deforested_allocs != 1 {
         return Err(err_witness(
             step_index,
-            "TrmcStageFuse deforested_allocs must equal derived eliminated count 1",
+            "TrmcStageFuse deforested_allocs must equal 1",
         ));
     }
     verify_direct_call_pair(
@@ -377,10 +382,11 @@ pub(crate) fn verify_trmc_stage_precond(
     let stage1 = verify_trmc_list_func(ctx, stage1_func, step_index)?;
     let stage2 = verify_trmc_stage2_func(ctx, stage2_func, stage1.nil_tag, step_index)?;
     check_trmc_stage_failure_safety(ctx, stage1, &stage2, step_index)?;
-    check_caller_pair_order(
+    check_caller_pair_order_pos(
         ctx.module,
         ctx.region_orders,
         ctx.func_impure,
+        ctx.caller_order,
         caller_region,
         stage1_call,
         stage2_call,
@@ -411,15 +417,17 @@ fn verify_trmc_stage2_func(
         body_reg.params[0],
         expected_nil,
     )
-    .ok_or(RecFuseCheckError::FailureOrderViolation {
-        step_index,
-        reason: "stage2 nil sentinel does not match stage1 base atom",
+    .ok_or_else(|| {
+        err_fail(
+            step_index,
+            "stage2 nil sentinel does not match stage1 base atom",
+        )
     })?;
     if usize::from(is_eq) != trmc.base_bi {
-        return Err(RecFuseCheckError::FailureOrderViolation {
+        return Err(err_fail(
             step_index,
-            reason: "stage2 nil branch polarity disagrees with TRMC base branch",
-        });
+            "stage2 nil branch polarity disagrees with TRMC base branch",
+        ));
     }
     if !nil_dispatch_body_ok(ctx.module, ctx.use_counts, trmc.body, pred_node, opt_nil) {
         return Err(err_trmc(
@@ -427,34 +435,44 @@ fn verify_trmc_stage2_func(
             "stage2 body contains dropped pre-Gamma nodes or captured predicate",
         ));
     }
-    match_trmc_stage2_struct(
-        ctx.module,
-        ctx.region_orders,
-        ctx.use_counts,
-        trmc,
-        body_reg,
-    )
-    .ok_or(RecFuseCheckError::InvalidTrmcLinearity {
-        step_index,
-        reason: "invalid stage2 Gamma forwarding, cons unpack, or recursive args",
-    })
+    let mut s2 = match_trmc_stage2_struct(ctx, trmc, body_reg).ok_or_else(|| {
+        err_trmc(
+            step_index,
+            "invalid stage2 Gamma forwarding, cons unpack, or recursive args",
+        )
+    })?;
+    if s2.trmc.effect == EffectKind::MayFailPure {
+        let base_nil = ctx.module.regions.as_slice()[s2.trmc.base_br.index()].nodes[0];
+        let ex: &[NodeId] = match opt_nil {
+            Some((nc, _)) => &[base_nil, nc, s2.hd_node, s2.tl_node],
+            None => &[base_nil, s2.hd_node, s2.tl_node],
+        };
+        s2.trmc.effect =
+            classify_region_effect(ctx.module, ctx.func_impure, s2.trmc.body, Some(fid), ex)
+                .unwrap_or(s2.trmc.effect);
+    }
+    Ok(s2)
 }
 
 fn match_trmc_stage2_struct(
-    module: &ZirModule,
-    region_orders: &[Vec<NodeId>],
-    use_counts: &[u32],
+    ctx: PrecondCtx<'_>,
     trmc: TrmcListFuncInfo,
     body_reg: &zed_zir::Region,
 ) -> Option<TrmcStage2Info> {
+    let (module, use_counts) = (ctx.module, ctx.use_counts);
     let g_fwds = &module.node_inputs(trmc.gamma_node).unwrap_or(&[])[1..];
     let (base_reg, rec_reg) = (
         &module.regions.as_slice()[trmc.base_br.index()],
         &module.regions.as_slice()[trmc.rec_br.index()],
     );
     let xs_fwd = rec_reg.params[0];
-    let (hd_node, hd_val, tl_node, tl_val) =
-        extract_cons_unpack(module, region_orders, trmc.rec_br, xs_fwd, trmc.call_node)?;
+    let (hd_node, hd_val, tl_node, tl_val) = extract_cons_unpack(
+        module,
+        ctx.region_orders,
+        trmc.rec_br,
+        xs_fwd,
+        trmc.call_node,
+    )?;
     let call_ins = module.node_inputs(trmc.call_node).unwrap_or(&[]);
     let ok = g_fwds == body_reg.params.as_slice()
         && use_counts[body_reg.params[0].index()] == 2

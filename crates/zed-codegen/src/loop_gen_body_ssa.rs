@@ -4,10 +4,36 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_frontend::FunctionBuilder;
+use cranelift_module::Module;
 use zed_rt::{CellOutcome, builtin_atom};
+use zed_zir::{PrimOp, RegionId, ValueId};
 
+use crate::abi_map::SsaVal;
 use crate::loop_gen::LoopGenError;
 use crate::loop_gen_body::{BodyBinOp, BodyInst, BodyUnOp, LoopBodyProgram, is_safe_const_divisor};
+use crate::ssa_lower::FuncLowerCtx;
+
+/// Exact scalar value type verified during `loop_gen` body extraction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BodyValType {
+    /// Proved signed 64-bit integer scalar (`ZirType::Int` with `i64` bounds).
+    Int,
+    /// Exact boolean scalar (`ZirType::Bool`).
+    Bool,
+}
+
+/// Verified overflow-free, exact-typed scalar `Theta` body lowered into native SSA.
+#[derive(Clone, Debug)]
+pub(crate) struct ThetaScalarBody {
+    /// Flat topological instruction stream over `[body_params..., captures...]`.
+    pub(crate) insts: Vec<BodyInst>,
+    /// Outer scalar values captured from enclosing regions.
+    pub(crate) captures: Vec<ValueId>,
+    /// Output slot index for each `Theta` body result `[cont_pred, next_carried...]`.
+    pub(crate) result_slots: Vec<u32>,
+    /// Exact scalar type for each `Theta` body result.
+    pub(crate) result_types: Vec<BodyValType>,
+}
 
 /// Evaluates `body` in pure safe Rust on `args`, matching the compiled Cranelift SSA bit-for-bit.
 pub fn eval_loop_body_ref(
@@ -121,14 +147,43 @@ pub(crate) fn emit_body_ssa(
     params: &[Value],
     sink: FailSink,
 ) -> Value {
-    let mut vals: Vec<Value> = Vec::with_capacity(body.insts.len());
-    for &inst in &body.insts {
+    let vals = emit_inst_stream(b, &body.insts, params, sink);
+    vals[body.result_slot as usize]
+}
+
+/// Emits native Cranelift SSA for a verified scalar [`ThetaScalarBody`] inside `emit_theta`.
+pub(crate) fn emit_theta_body_ssa(
+    b: &mut FunctionBuilder<'_>,
+    body: &ThetaScalarBody,
+    params: &[Value],
+) -> Vec<SsaVal> {
+    let vals = emit_inst_stream(b, &body.insts, params, FailSink::None);
+    body.result_slots
+        .iter()
+        .zip(body.result_types.iter())
+        .map(|(&slot, &ty)| match ty {
+            BodyValType::Int => SsaVal::I64(vals[slot as usize]),
+            BodyValType::Bool => {
+                SsaVal::Bool(b.ins().icmp_imm_s(IntCC::NotEqual, vals[slot as usize], 0))
+            }
+        })
+        .collect()
+}
+
+fn emit_inst_stream(
+    b: &mut FunctionBuilder<'_>,
+    insts: &[BodyInst],
+    params: &[Value],
+    sink: FailSink,
+) -> Vec<Value> {
+    let mut vals: Vec<Value> = Vec::with_capacity(insts.len());
+    for &inst in insts {
         let v = match inst {
             BodyInst::Param(p) => params[p as usize],
             BodyInst::ConstInt(k) => b.ins().iconst(types::I64, k),
             BodyInst::ConstBool(flag) => b.ins().iconst(types::I64, i64::from(flag)),
             BodyInst::Un(op, a) => emit_un_ssa(b, op, vals[a as usize]),
-            BodyInst::Bin(op, a, c) => emit_bin_ssa(b, body, op, a, c, &vals, sink),
+            BodyInst::Bin(op, a, c) => emit_bin_ssa(b, insts, op, a, c, &vals, sink),
             BodyInst::Select {
                 cond,
                 then_val,
@@ -155,7 +210,7 @@ pub(crate) fn emit_body_ssa(
         };
         vals.push(v);
     }
-    vals[body.result_slot as usize]
+    vals
 }
 
 fn emit_un_ssa(b: &mut FunctionBuilder<'_>, op: BodyUnOp, a: Value) -> Value {
@@ -172,7 +227,7 @@ fn emit_un_ssa(b: &mut FunctionBuilder<'_>, op: BodyUnOp, a: Value) -> Value {
 
 fn emit_bin_ssa(
     b: &mut FunctionBuilder<'_>,
-    body: &LoopBodyProgram,
+    insts: &[BodyInst],
     op: BodyBinOp,
     a_slot: u32,
     b_slot: u32,
@@ -185,7 +240,7 @@ fn emit_bin_ssa(
         BodyBinOp::Sub => b.ins().isub(a, rhs),
         BodyBinOp::Mul => b.ins().imul(a, rhs),
         BodyBinOp::Div | BodyBinOp::Mod => {
-            emit_div_mod_ssa(b, body, op == BodyBinOp::Mod, a, b_slot, rhs, sink)
+            emit_div_mod_ssa(b, insts, op == BodyBinOp::Mod, a, b_slot, rhs, sink)
         }
         BodyBinOp::Eq => emit_cmp_i64(b, IntCC::Equal, a, rhs),
         BodyBinOp::Ne => emit_cmp_i64(b, IntCC::NotEqual, a, rhs),
@@ -226,7 +281,7 @@ fn emit_cmp_i64(b: &mut FunctionBuilder<'_>, cc: IntCC, a: Value, rhs: Value) ->
 
 fn emit_div_mod_ssa(
     b: &mut FunctionBuilder<'_>,
-    body: &LoopBodyProgram,
+    insts: &[BodyInst],
     is_mod: bool,
     a: Value,
     b_slot: u32,
@@ -238,7 +293,7 @@ fn emit_div_mod_ssa(
     } else {
         BodyBinOp::Div
     };
-    let safe_const = is_safe_const_divisor(&body.insts, op, b_slot);
+    let safe_const = is_safe_const_divisor(insts, op, b_slot);
     if is_mod {
         if !safe_const {
             let non_pos = b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, rhs, 0);
@@ -310,4 +365,136 @@ fn emit_conditional_fail(
     }
     b.switch_to_block(cont_blk);
     b.seal_block(cont_blk);
+}
+
+/// Attempts to lower an eligible bounded, exact-typed scalar `Theta` body directly
+/// through `loop_gen`'s unboxed Cranelift SSA emitter inside `ssa_ctrl::emit_theta`.
+pub(crate) fn try_lower_theta_loop_gen<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    body: RegionId,
+    body_params: &[ValueId],
+) -> Option<Vec<SsaVal>> {
+    if !fl.mctx.ext.active_frame_slots.scope_slots(body).is_empty() {
+        return None;
+    }
+    let tprog = crate::loop_gen_body_extract::try_extract_theta_scalar_body(
+        fl.mctx.zir,
+        fl.mctx.opt,
+        fl.mctx.rc,
+        body,
+    )?;
+    let mut params = Vec::with_capacity(body_params.len() + tprog.captures.len());
+    for &vid in body_params.iter().chain(tprog.captures.iter()) {
+        let v = match fl.val(vid) {
+            SsaVal::I64(v) => v,
+            SsaVal::Bool(b) => fl.builder.ins().uextend(types::I64, b),
+            _ => return None,
+        };
+        params.push(v);
+    }
+    fl.mctx.loop_gen_thetas_lowered += 1;
+    Some(emit_theta_body_ssa(&mut fl.builder, &tprog, &params))
+}
+
+pub(crate) fn bin_bounds(
+    op: BodyBinOp,
+    alo: i128,
+    ahi: i128,
+    blo: i128,
+    bhi: i128,
+) -> Option<(i128, i128)> {
+    match op {
+        BodyBinOp::Add => alo.checked_add(blo).zip(ahi.checked_add(bhi)),
+        BodyBinOp::Sub => alo.checked_sub(bhi).zip(ahi.checked_sub(blo)),
+        _ => {
+            let (mut lo, mut hi) = (i128::MAX, i128::MIN);
+            for (x, y) in [(alo, blo), (alo, bhi), (ahi, blo), (ahi, bhi)] {
+                let p = x.checked_mul(y)?;
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            Some((lo, hi))
+        }
+    }
+}
+
+pub(crate) fn bitwise_bounds(
+    op: BodyBinOp,
+    ba: Option<(i128, i128)>,
+    bb: Option<(i128, i128)>,
+) -> Option<(i128, i128)> {
+    if op == BodyBinOp::BitAnd {
+        if let Some((blo, bhi)) = bb
+            && blo >= 0
+        {
+            return Some((0, bhi));
+        }
+        if let Some((alo, ahi)) = ba
+            && alo >= 0
+        {
+            return Some((0, ahi));
+        }
+    }
+    Some((i128::from(i64::MIN), i128::from(i64::MAX)))
+}
+
+pub(crate) fn div_bounds(
+    ba: Option<(i128, i128)>,
+    bb: Option<(i128, i128)>,
+) -> Option<(i128, i128)> {
+    let (alo, ahi) = ba?;
+    if let Some((blo, bhi)) = bb
+        && blo >= 1
+    {
+        let lo = alo.div_euclid(if alo >= 0 { bhi } else { blo });
+        let hi = ahi.div_euclid(if ahi >= 0 { blo } else { bhi });
+        return Some((lo, hi));
+    }
+    let cap = alo
+        .unsigned_abs()
+        .max(ahi.unsigned_abs())
+        .min(i64::MAX as u128) as i128;
+    Some((
+        if alo == i128::from(i64::MIN) {
+            i128::from(i64::MIN)
+        } else {
+            -cap
+        },
+        cap,
+    ))
+}
+
+pub(crate) const fn map_un_op(op: PrimOp) -> Option<BodyUnOp> {
+    match op {
+        PrimOp::Neg => Some(BodyUnOp::Neg),
+        PrimOp::Abs => Some(BodyUnOp::Abs),
+        PrimOp::Not => Some(BodyUnOp::Not),
+        PrimOp::BitNot => Some(BodyUnOp::BitNot),
+        _ => None,
+    }
+}
+
+pub(crate) const fn map_bin_op(op: PrimOp) -> Option<BodyBinOp> {
+    match op {
+        PrimOp::Add => Some(BodyBinOp::Add),
+        PrimOp::Sub => Some(BodyBinOp::Sub),
+        PrimOp::Mul => Some(BodyBinOp::Mul),
+        PrimOp::Div => Some(BodyBinOp::Div),
+        PrimOp::Mod => Some(BodyBinOp::Mod),
+        PrimOp::Eq => Some(BodyBinOp::Eq),
+        PrimOp::Ne => Some(BodyBinOp::Ne),
+        PrimOp::Lt => Some(BodyBinOp::Lt),
+        PrimOp::Le => Some(BodyBinOp::Le),
+        PrimOp::Gt => Some(BodyBinOp::Gt),
+        PrimOp::Ge => Some(BodyBinOp::Ge),
+        PrimOp::And => Some(BodyBinOp::And),
+        PrimOp::Or => Some(BodyBinOp::Or),
+        PrimOp::Xor => Some(BodyBinOp::Xor),
+        PrimOp::BitAnd => Some(BodyBinOp::BitAnd),
+        PrimOp::BitOr => Some(BodyBinOp::BitOr),
+        PrimOp::BitXor => Some(BodyBinOp::BitXor),
+        PrimOp::Shl => Some(BodyBinOp::Shl),
+        PrimOp::Shr => Some(BodyBinOp::Shr),
+        _ => None,
+    }
 }

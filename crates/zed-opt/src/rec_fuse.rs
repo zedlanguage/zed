@@ -13,6 +13,8 @@ mod analyze_rec;
 mod analyze_reindex;
 #[path = "rec_fuse_analyze_stream.rs"]
 mod analyze_stream;
+#[path = "rec_fuse_batch.rs"]
+mod batch;
 #[path = "rec_fuse_builder.rs"]
 mod builder;
 #[path = "rec_fuse_eval.rs"]
@@ -50,9 +52,10 @@ use zed_zir::{FuncId, ZirError, ZirModule, alpha_hash_module, validate_module};
 
 use crate::laws::OptLevel;
 
-use self::analyze::{AnalyzeIdx, FusionCandidate, find_candidate_in_func};
+use self::analyze::{AnalyzeIdx, FusionCandidate};
+use self::batch::collect_caller_batch;
 use self::lower::OptCloneScratch;
-use self::lower_dispatch::build_candidate_patch;
+use self::lower_dispatch::build_batch_patch;
 
 /// Configuration for [`optimize_rec_fuse`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,8 +231,8 @@ fn run_incremental_fusion(
 ) -> Result<ZirModule, RecFuseError> {
     let mut idx = AnalyzeIdx::build(module)?;
     let fcount = module.funcs.len();
-    let Some((first_fi, first_cand)) =
-        find_first_candidate_borrowed(module, &idx, interner, config, 0..fcount)
+    let Some((first_fi, first_batch)) =
+        find_first_batch_borrowed(module, &idx, interner, config, 0..fcount)
     else {
         return Ok(module.clone());
     };
@@ -245,29 +248,37 @@ fn run_incremental_fusion(
         interner,
     )?;
     let mut scratch = OptCloneScratch::new();
-    let mut next_cand = Some(first_cand);
+    let mut next_batch = Some(first_batch);
     let mut fi = first_fi;
 
     while fi < fcount {
-        let cand = match next_cand.take() {
-            Some(c) => Some(c),
-            None => find_candidate_in_func(&current, &idx, interner, config, FuncId(fi as u32)),
+        let budget_left = config.max_fusions.saturating_sub(steps.len());
+        let batch = match next_batch.take() {
+            Some(b) => b,
+            None => collect_caller_batch(
+                &current,
+                &idx,
+                interner,
+                config,
+                FuncId(fi as u32),
+                budget_left.max(1),
+            ),
         };
-        let Some(cand) = cand else {
+        if batch.is_empty() {
             fi += 1;
             continue;
-        };
-        if steps.len() >= config.max_fusions {
+        }
+        if budget_left == 0 {
             stats.budget_exhausted = true;
             break;
         }
-        apply_one_step(
+        apply_caller_batch(
             &mut current,
             &mut idx,
             &mut fenwick,
             &mut hasher,
             &mut scratch,
-            cand,
+            &batch,
             config.allow_affine_stride,
             interner,
             cursor,
@@ -283,16 +294,24 @@ fn run_incremental_fusion(
     )?)
 }
 
-fn find_first_candidate_borrowed(
+fn find_first_batch_borrowed(
     module: &ZirModule,
     idx: &AnalyzeIdx,
     interner: &Interner,
     config: &RecFuseConfig,
     range: std::ops::Range<usize>,
-) -> Option<(usize, FusionCandidate)> {
+) -> Option<(usize, Vec<FusionCandidate>)> {
     for fi in range {
-        if let Some(c) = find_candidate_in_func(module, idx, interner, config, FuncId(fi as u32)) {
-            return Some((fi, c));
+        let b = collect_caller_batch(
+            module,
+            idx,
+            interner,
+            config,
+            FuncId(fi as u32),
+            config.max_fusions,
+        );
+        if !b.is_empty() {
+            return Some((fi, b));
         }
     }
     None
@@ -300,23 +319,22 @@ fn find_first_candidate_borrowed(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "applies one O(|patch| + log F) fusion step and updates incremental indices/hasher"
+    reason = "applies one O(|caller| + log F) batched caller rewrite and updates indices/hasher"
 )]
-fn apply_one_step(
+fn apply_caller_batch(
     current: &mut ZirModule,
     idx: &mut AnalyzeIdx,
     fenwick: &mut FuncNodeFenwick,
     hasher: &mut RecFuseModuleHasher,
     scratch: &mut OptCloneScratch,
-    cand: FusionCandidate,
+    batch: &[FusionCandidate],
     allow_affine_stride: bool,
     interner: &Interner,
     cursor: &mut Digest,
     steps: &mut Vec<RecFuseStep>,
     stats: &mut RecFuseStats,
 ) -> Result<(), RecFuseError> {
-    let kind = cand.kind();
-    let built = build_candidate_patch(current, idx, fenwick, cand, allow_affine_stride, scratch)?;
+    let built = build_batch_patch(current, idx, fenwick, batch, allow_affine_stride, scratch)?;
     let mut sidx = SpliceIndexState {
         region_orders: &mut idx.region_orders,
         use_counts: &mut idx.use_counts,
@@ -341,19 +359,22 @@ fn apply_one_step(
         built.caller_func,
         interner,
     )?;
-    stats.steps_applied += 1;
-    stats.deforested_allocs += u64::from(built.witness.deforested_allocs());
-    match kind {
-        RecFuseKind::RecDeforest => stats.deforest_fusions += 1,
-        RecFuseKind::TrmcStageFuse => stats.trmc_stage_fusions += 1,
-        RecFuseKind::RecContainerFuse => stats.container_stage_fusions += 1,
+    let last_j = built.witnesses.len() - 1;
+    for (j, (kind, witness)) in built.witnesses.into_iter().enumerate() {
+        stats.steps_applied += 1;
+        stats.deforested_allocs += u64::from(witness.deforested_allocs());
+        match kind {
+            RecFuseKind::RecDeforest => stats.deforest_fusions += 1,
+            RecFuseKind::TrmcStageFuse => stats.trmc_stage_fusions += 1,
+            RecFuseKind::RecContainerFuse => stats.container_stage_fusions += 1,
+        }
+        steps.push(RecFuseStep {
+            kind,
+            witness,
+            before_step_digest: *cursor,
+            after_step_digest: if j == last_j { next_digest } else { *cursor },
+        });
     }
-    steps.push(RecFuseStep {
-        kind,
-        witness: built.witness,
-        before_step_digest: *cursor,
-        after_step_digest: next_digest,
-    });
     *cursor = next_digest;
     Ok(())
 }

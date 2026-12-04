@@ -235,12 +235,73 @@ fn build_fuel_countdown_jit(atoms: AtomTable) -> Result<(JitModule, FuncId), Box
     Ok((jit, fid))
 }
 
+fn build_frame_callable_65_cap_jit(
+    atoms: AtomTable,
+) -> Result<(JitModule, FuncId), Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (fid, fbody, fps) = b.begin_function(
+        interner.intern("frame_bench_65cap"),
+        &[ParamSpec::new(f_int())],
+        true,
+        sp(),
+    )?;
+    let z0 = emit_i64(&mut b, fbody, 0)?;
+    let mut caps = Vec::with_capacity(65);
+    for i in 1..=65i64 {
+        caps.push(emit_i64(&mut b, fbody, i)?);
+    }
+    let (tbody, tp) = b.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+    )?;
+    let (k, acc) = (tp[0], tp[1]);
+    let mut lspecs = Vec::with_capacity(66);
+    for _ in 0..66 {
+        lspecs.push(ParamSpec::new(f_int()));
+    }
+    let (lbody, lp) = b.create_region(RegionKind::Lambda, &lspecs)?;
+    let s1 = b
+        .emit_prim(lbody, PrimOp::Add, &[lp[0], lp[64]], f_int(), sp())?
+        .1;
+    let s2 = b
+        .emit_prim(lbody, PrimOp::Add, &[s1, lp[65]], f_int(), sp())?
+        .1;
+    b.set_region_results(lbody, &[s2])?;
+    let lam = b.emit_lambda(tbody, lbody, 1, 1, &caps, f_fn1(), sp())?.1;
+    let (_, called) = b.emit_apply(tbody, ApplyTarget::Indirect, &[lam, acc], &[f_int()], sp())?;
+    let one = emit_i64(&mut b, tbody, 1)?;
+    let next_k = b.emit_prim(tbody, PrimOp::Sub, &[k, one], f_int(), sp())?.1;
+    let zero = emit_i64(&mut b, tbody, 0)?;
+    let cont = b
+        .emit_prim(tbody, PrimOp::Gt, &[next_k, zero], f_bool(), sp())?
+        .1;
+    b.set_region_results(tbody, &[cont, next_k, called[0]])?;
+    let (_, tout) = b.emit_theta(fbody, tbody, &[fps[0], z0], &[f_int(), f_int()], sp())?;
+    b.set_region_results(fbody, &[tout[1]])?;
+    b.set_entry(fid);
+    let m = b.finish();
+    let rc = plan_module_rc(&m)?;
+    let jit = JitModule::compile(
+        &m,
+        &rc,
+        JitConfig {
+            opt_level: OptLevel::Speed,
+            enable_proof_opts: true,
+            atoms,
+        },
+    )?;
+    assert_eq!(jit.frame_callables_lowered(), 1);
+    Ok((jit, fid))
+}
+
 #[test]
 fn trmc_frame_callable_and_fuel_pmu_1x_to_8x_scaling_and_negative_controls() -> TestRes {
     let mut interner = Interner::new();
     let atoms = AtomTable::from_interner(&mut interner);
     let (trmc_jit, trmc_fid) = build_trmc_list_jit(atoms)?;
     let (frame_jit, frame_fid) = build_frame_callable_jit(atoms)?;
+    let (frame65_jit, frame65_fid) = build_frame_callable_65_cap_jit(atoms)?;
     let (fuel_jit, fuel_fid) = build_fuel_countdown_jit(atoms)?;
 
     // 1. Single-pass Value-Hole TRMC native JIT (`512 -> 4_096`, `MustAllocate`, 0 leaks).
@@ -280,6 +341,27 @@ fn trmc_frame_callable_and_fuel_pmu_1x_to_8x_scaling_and_negative_controls() -> 
         },
     )?;
     assert_report_ok(&r_frame, BytesExpectation::ExpectZero)?;
+
+    // 2b. Unbounded 65-capture stack `FrameCallable` loop (`1_024 -> 8_192`, `0 -> 0` B `ExpectZero`!).
+    let frame65_ctx = RefCell::new(RtContext::default());
+    let r_frame65 = check_scaling(
+        "jit_frame_callable_65cap_zero_alloc_1024_to_8192",
+        1_024,
+        3,
+        |n| OwnedWord::int(n as i64),
+        |arg| {
+            let mut ctx = frame65_ctx.borrow_mut();
+            let out = frame65_jit
+                .call_func_owned(frame65_fid, &mut ctx, &[arg])
+                .expect("65-capture FrameCallable JIT call must succeed");
+            let v = out
+                .as_int()
+                .expect("65-capture FrameCallable must return int");
+            assert_eq!(ctx.heap.live_objects(), 0);
+            black_box(v)
+        },
+    )?;
+    assert_report_ok(&r_frame65, BytesExpectation::ExpectZero)?;
 
     // 3. Runtime `@fuel(n)` countdown loop (`1_024 -> 8_192`, `0 -> 0` B `ExpectZero`!).
     let fuel_ctx = RefCell::new(RtContext::default());

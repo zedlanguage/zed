@@ -2,23 +2,19 @@
 //! per-function fusion candidate discovery for `zed-opt::rec_fuse`.
 
 use zed_ds::Id;
-use zed_intern::{Interner, SymId};
+use zed_intern::SymId;
 use zed_verify::rec_fuse_check::compute_module_region_orders;
 use zed_zir::{
     ApplyTarget, ConstVal, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin,
     ZirError, ZirModule,
 };
 
-use super::RecFuseConfig;
 pub(crate) use super::analyze_effects::{
-    compute_func_impure_mask, intervening_order_ok, is_strictly_forced_in_region, region_effect,
+    compute_func_impure_mask, is_strictly_forced_in_region, node_subtree_effect, region_effect,
 };
-use super::analyze_rec::{
-    detect_fold_consumer, detect_trmc_list, detect_trmc_stage2, find_deforest_in_region,
-    find_trmc_stage_in_region,
-};
-use super::analyze_reindex::{ReindexMapCand, find_reindex_map_in_region};
-use super::analyze_stream::{ThetaStreamCand, find_theta_stream_in_region};
+use super::analyze_rec::{detect_fold_consumer, detect_trmc_list, detect_trmc_stage2};
+use super::analyze_reindex::ReindexMapCand;
+use super::analyze_stream::ThetaStreamCand;
 
 /// Worst-case observable effect of an RVSDG region subtree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -205,36 +201,6 @@ fn detect_stage2_opt(
     trmc: Option<OptTrmcFunc>,
 ) -> Option<OptTrmcStage2> {
     trmc.and_then(|tr| detect_trmc_stage2(module, idx, tr))
-}
-
-/// Scans ONLY function `fid` for the first sound fusion candidate in `O(|fid|)` time.
-pub(crate) fn find_candidate_in_func(
-    module: &ZirModule,
-    idx: &AnalyzeIdx,
-    interner: &Interner,
-    config: &RecFuseConfig,
-    fid: FuncId,
-) -> Option<FusionCandidate> {
-    let rid = module.funcs.as_slice()[fid.index()].body;
-    if config.enable_deforest
-        && let Some(c) = find_deforest_in_region(module, idx, &idx.trmcs, &idx.folds, fid, rid)
-    {
-        return Some(FusionCandidate::Deforest(c));
-    }
-    if config.enable_trmc_stage_fuse
-        && let Some(c) = find_trmc_stage_in_region(module, idx, &idx.trmcs, &idx.stage2s, fid, rid)
-    {
-        return Some(FusionCandidate::TrmcStage(c));
-    }
-    if config.enable_container_fuse {
-        if let Some(c) = find_theta_stream_in_region(module, idx, fid, rid) {
-            return Some(FusionCandidate::ThetaStream(c));
-        }
-        if let Some(c) = find_reindex_map_in_region(module, idx, interner, fid, rid) {
-            return Some(FusionCandidate::ReindexMap(c));
-        }
-    }
-    None
 }
 
 pub(crate) fn topo_nodes(region_orders: &[Vec<NodeId>], rid: RegionId) -> &[NodeId] {

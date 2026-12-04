@@ -10,10 +10,9 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_verify::{
-    CERT_FORMAT_VERSION, CERT_MAGIC, ContainerFuseSubKind, KIND_REC_FUSE_CERT, MAX_REC_FUSE_STEPS,
-    RecFuseCert, RecFuseCheckError, RecFuseKind, RecFuseStep, RecFuseWitness,
-    compute_rec_fuse_cert_digest, decode_rec_fuse_cert, encode_rec_fuse_cert, verify_rec_fuse_cert,
-    verify_rec_fuse_step,
+    CERT_FORMAT_VERSION, CERT_MAGIC, ContainerFuseSubKind, KIND_REC_FUSE_CERT, RecFuseCert,
+    RecFuseCheckError, RecFuseKind, RecFuseStep, RecFuseWitness, compute_rec_fuse_cert_digest,
+    decode_rec_fuse_cert, encode_rec_fuse_cert, verify_rec_fuse_cert, verify_rec_fuse_step,
 };
 use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, EmptyLevelPolicy, FuncId, LineageTransform, ModuleBuilder,
@@ -643,8 +642,9 @@ fn codec_per_witness_prefix_truncation_and_max_steps_limit() -> TestRes {
         }
     }
 
-    // Trigger `step_count > MAX_REC_FUSE_STEPS` directly (pad buffer past `MIN_STEP_ENCODED_BYTES`).
-    let mut big = Vec::with_capacity(78 + (MAX_REC_FUSE_STEPS + 1) * 74);
+    // Reject wire step_count whose minimum encoded bytes (`76 * 65_537`) exceed buffer length.
+    let claimed_steps = 65_537usize;
+    let mut big = Vec::with_capacity(78 + claimed_steps * 74);
     big.extend_from_slice(&CERT_MAGIC);
     big.extend_from_slice(&CERT_FORMAT_VERSION.to_le_bytes());
     big.push(KIND_REC_FUSE_CERT);
@@ -652,7 +652,7 @@ fn codec_per_witness_prefix_truncation_and_max_steps_limit() -> TestRes {
     big.extend_from_slice(d1.as_bytes());
     // 65537 in LEB128: [0x81, 0x80, 0x04]
     big.extend_from_slice(&[0x81, 0x80, 0x04]);
-    big.resize(78 + (MAX_REC_FUSE_STEPS + 1) * 74, 0u8);
+    big.resize(78 + claimed_steps * 74, 0u8);
     assert!(decode_rec_fuse_cert(&big).is_err());
     Ok(())
 }

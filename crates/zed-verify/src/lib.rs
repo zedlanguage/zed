@@ -70,8 +70,8 @@ pub use linear::{
     VarDomain,
 };
 pub use rec_fuse_check::{
-    ContainerFuseSubKind, KIND_REC_FUSE_CERT, MAX_REC_FUSE_STEPS, REC_FUSE_CERT_HASH_TAG,
-    RecFuseAuditReport, RecFuseCert, RecFuseCheckError, RecFuseKind, RecFuseStep, RecFuseWitness,
+    ContainerFuseSubKind, KIND_REC_FUSE_CERT, REC_FUSE_CERT_HASH_TAG, RecFuseAuditReport,
+    RecFuseCert, RecFuseCheckError, RecFuseKind, RecFuseStep, RecFuseWitness,
     compute_rec_fuse_cert_digest, decode_rec_fuse_cert, encode_rec_fuse_cert, verify_rec_fuse_cert,
     verify_rec_fuse_step,
 };

@@ -64,7 +64,8 @@ fn build_map_list_trmc(interner: &mut Interner, name: &str) -> Result<ZirModule,
     let (_, is_nil) = b.emit_prim(rid, PrimOp::Eq, &[ps[0], nil_c], f_bool(), sp())?;
 
     // Branch 0: recursive cons case `(head + 1, map_list(tail))`.
-    let (rec_br, rps) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(f_unk())])?;
+    let f_cons = EdgeFact::typed(ZirType::Tuple(vec![ZirType::Int, ZirType::Unknown]));
+    let (rec_br, rps) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(f_cons)])?;
     let (_, hd) = b.emit_prim(rec_br, PrimOp::TupleGet(0), &[rps[0]], f_int(), sp())?;
     let (_, tl) = b.emit_prim(rec_br, PrimOp::TupleGet(1), &[rps[0]], f_unk(), sp())?;
     let (_, one) = b.emit_const(rec_br, ConstVal::Int(Int::one()), f_int(), sp())?;

@@ -53,8 +53,8 @@ mod replay;
 mod splice;
 
 pub use self::codec::{
-    KIND_REC_FUSE_CERT, MAX_REC_FUSE_STEPS, REC_FUSE_CERT_HASH_TAG, compute_rec_fuse_cert_digest,
-    decode_rec_fuse_cert, encode_rec_fuse_cert,
+    KIND_REC_FUSE_CERT, REC_FUSE_CERT_HASH_TAG, compute_rec_fuse_cert_digest, decode_rec_fuse_cert,
+    encode_rec_fuse_cert,
 };
 pub use self::hash::RecFuseModuleHasher;
 pub use self::reindex_bind::verify_reindex_cert_and_key_fn;
@@ -175,10 +175,32 @@ impl RecFuseWitness {
         }
     }
 
+    /// Returns the enclosing `(caller_func, caller_region)` targeted by this witness.
+    #[must_use]
+    pub(crate) const fn caller(&self) -> (FuncId, RegionId) {
+        match *self {
+            Self::RecDeforest {
+                caller_func,
+                caller_region,
+                ..
+            }
+            | Self::TrmcStageFuse {
+                caller_func,
+                caller_region,
+                ..
+            }
+            | Self::RecContainerFuse {
+                caller_func,
+                caller_region,
+                ..
+            } => (caller_func, caller_region),
+        }
+    }
+
     /// Returns the claimed eliminated allocation count for this step.
     #[must_use]
     pub const fn deforested_allocs(&self) -> u32 {
-        match self {
+        match *self {
             Self::RecDeforest {
                 deforested_allocs, ..
             }
@@ -187,7 +209,7 @@ impl RecFuseWitness {
             }
             | Self::RecContainerFuse {
                 deforested_allocs, ..
-            } => *deforested_allocs,
+            } => deforested_allocs,
         }
     }
 }
@@ -381,16 +403,31 @@ pub fn verify_rec_fuse_cert(
         grade: Grade::Proved,
     };
 
-    for (idx, step) in cert.steps.iter().enumerate() {
-        if step.before_step_digest != cursor {
+    let mut idx = 0;
+    while idx < cert.steps.len() {
+        let first = &cert.steps[idx];
+        if first.before_step_digest != cursor {
             return Err(RecFuseCheckError::StepChainBroken { step_index: idx });
         }
-        let next_digest = state.replay_step(step, idx, interner)?;
-        if next_digest != step.after_step_digest {
-            return Err(RecFuseCheckError::ReplayDigestMismatch { step_index: idx });
+        let caller = first.witness.caller();
+        let mut end = idx;
+        while cert.steps[end].after_step_digest == cursor
+            && end + 1 < cert.steps.len()
+            && cert.steps[end + 1].before_step_digest == cursor
+            && cert.steps[end + 1].witness.caller() == caller
+        {
+            end += 1;
         }
-        tally_step(&mut report, step);
+        let batch = &cert.steps[idx..=end];
+        let next_digest = state.replay_batch(batch, idx, interner)?;
+        if next_digest != cert.steps[end].after_step_digest {
+            return Err(RecFuseCheckError::ReplayDigestMismatch { step_index: end });
+        }
+        for step in batch {
+            tally_step(&mut report, step);
+        }
         cursor = next_digest;
+        idx = end + 1;
     }
 
     if cursor != actual_after {

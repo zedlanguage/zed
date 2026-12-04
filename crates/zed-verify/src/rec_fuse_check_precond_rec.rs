@@ -7,8 +7,8 @@ use zed_zir::{ApplyTarget, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, 
 
 use super::emit::{collect_kind_children, topo_nodes};
 use super::precond::{
-    DeforestPlan, EffectKind, FoldConsumerInfo, PrecondCtx, classify_node_subtree_effect,
-    classify_region_effect, region_has_metadata,
+    CallerOrder, DeforestPlan, EffectKind, FoldConsumerInfo, PrecondCtx,
+    classify_node_subtree_effect, classify_region_effect, region_has_metadata,
 };
 use super::precond_trmc::{
     extract_cons_unpack, match_nil_gamma_dispatch, nil_dispatch_body_ok, verify_trmc_list_func,
@@ -19,11 +19,9 @@ pub(crate) const fn err_witness(step_index: usize, reason: &'static str) -> RecF
     RecFuseCheckError::InvalidStepWitness { step_index, reason }
 }
 
-/// Verifies `caller_region` contains `first_call` before `second_call` and that moving
-/// `first_call` across intervening nodes preserves effect/failure order.
 #[expect(
     clippy::too_many_arguments,
-    reason = "verifies topological order and deep subtree effect safety of intervening caller nodes"
+    reason = "delegates to O(1)-indexed caller pair order check"
 )]
 pub(crate) fn check_caller_pair_order(
     module: &ZirModule,
@@ -35,31 +33,71 @@ pub(crate) fn check_caller_pair_order(
     first_effect: EffectKind,
     step_index: usize,
 ) -> Result<(), RecFuseCheckError> {
+    check_caller_pair_order_pos(
+        module,
+        region_orders,
+        func_impure,
+        None,
+        caller_region,
+        first_call,
+        second_call,
+        first_effect,
+        step_index,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "O(1) order/prefix check or linear fallback"
+)]
+pub(crate) fn check_caller_pair_order_pos(
+    module: &ZirModule,
+    region_orders: &[Vec<NodeId>],
+    func_impure: &[bool],
+    caller_order: Option<CallerOrder<'_>>,
+    caller_region: RegionId,
+    first_call: NodeId,
+    second_call: NodeId,
+    first_effect: EffectKind,
+    step_index: usize,
+) -> Result<(), RecFuseCheckError> {
     let order = topo_nodes(region_orders, caller_region);
-    let Some((i1, i2)) = order
-        .iter()
-        .position(|&n| n == first_call)
-        .zip(order.iter().position(|&n| n == second_call))
-        .filter(|&(a, b)| a < b)
-    else {
+    let pair = match caller_order {
+        Some(co) => co
+            .pos
+            .get(&first_call)
+            .copied()
+            .zip(co.pos.get(&second_call).copied()),
+        None => order
+            .iter()
+            .position(|&n| n == first_call)
+            .zip(order.iter().position(|&n| n == second_call)),
+    };
+    let Some((i1, i2)) = pair.filter(|&(a, b)| a < b) else {
         return Err(err_witness(
             step_index,
             "producer and consumer nodes must appear in topological order in caller_region",
         ));
     };
-    if first_effect != EffectKind::TotalPure {
-        for &mid_nid in &order[i1 + 1..i2] {
-            match classify_node_subtree_effect(module, func_impure, mid_nid, None, &[]) {
-                Err(node) => {
-                    return Err(RecFuseCheckError::ImpureReorderForbidden { step_index, node });
-                }
-                Ok(EffectKind::TotalPure) => {}
-                Ok(_) => {
-                    return Err(RecFuseCheckError::FailureOrderViolation {
-                        step_index,
-                        reason: "may-fail node between producer and consumer forbids reordering",
-                    });
-                }
+    if first_effect == EffectKind::TotalPure || i1 + 1 == i2 {
+        return Ok(());
+    }
+    if let Some(co) = caller_order
+        && co.non_total_prefix[i2] == co.non_total_prefix[i1 + 1]
+    {
+        return Ok(());
+    }
+    for &mid_nid in &order[i1 + 1..i2] {
+        match classify_node_subtree_effect(module, func_impure, mid_nid, None, &[]) {
+            Err(node) => {
+                return Err(RecFuseCheckError::ImpureReorderForbidden { step_index, node });
+            }
+            Ok(EffectKind::TotalPure) => {}
+            Ok(_) => {
+                return Err(RecFuseCheckError::FailureOrderViolation {
+                    step_index,
+                    reason: "may-fail node between producer and consumer forbids reordering",
+                });
             }
         }
     }
@@ -121,38 +159,33 @@ pub(crate) fn is_strictly_forced_in_region(
     forced.contains(&target_val)
 }
 
-/// Operand-specific failure-atom bubbling relation.
-///
-/// Excludes `Eq`/`Ne` (which return `Bool` on atoms rather than bubbling) and
-/// restricts `ArrayPush(arr, val)` to `input_idx == 0` (`arr` only; `val` is stored).
 const fn prim_strictly_bubbles_operand(op: PrimOp, input_idx: usize) -> bool {
-    match op {
+    matches!(
+        op,
         PrimOp::Add
-        | PrimOp::Sub
-        | PrimOp::Mul
-        | PrimOp::Div
-        | PrimOp::Mod
-        | PrimOp::Neg
-        | PrimOp::Abs
-        | PrimOp::Lt
-        | PrimOp::Le
-        | PrimOp::Gt
-        | PrimOp::Ge
-        | PrimOp::Not
-        | PrimOp::Xor
-        | PrimOp::BitAnd
-        | PrimOp::BitOr
-        | PrimOp::BitXor
-        | PrimOp::BitNot
-        | PrimOp::Shl
-        | PrimOp::Shr
-        | PrimOp::Pow
-        | PrimOp::TupleGet(_)
-        | PrimOp::ArrayGet
-        | PrimOp::ArrayLen => true,
-        PrimOp::ArrayPush => input_idx == 0,
-        _ => false,
-    }
+            | PrimOp::Sub
+            | PrimOp::Mul
+            | PrimOp::Div
+            | PrimOp::Mod
+            | PrimOp::Neg
+            | PrimOp::Abs
+            | PrimOp::Lt
+            | PrimOp::Le
+            | PrimOp::Gt
+            | PrimOp::Ge
+            | PrimOp::Not
+            | PrimOp::Xor
+            | PrimOp::BitAnd
+            | PrimOp::BitOr
+            | PrimOp::BitXor
+            | PrimOp::BitNot
+            | PrimOp::Shl
+            | PrimOp::Shr
+            | PrimOp::Pow
+            | PrimOp::TupleGet(_)
+            | PrimOp::ArrayGet
+            | PrimOp::ArrayLen
+    ) || (matches!(op, PrimOp::ArrayPush) && input_idx == 0)
 }
 
 /// Verifies direct call pair handles, single-use intermediate value, and caller ownership.
@@ -252,10 +285,11 @@ pub(crate) fn verify_deforest_precond(
         step_index,
     )?;
     check_deforest_failure_safety(ctx, prod, cons, step_index)?;
-    check_caller_pair_order(
+    check_caller_pair_order_pos(
         ctx.module,
         ctx.region_orders,
         ctx.func_impure,
+        ctx.caller_order,
         caller_region,
         producer_call,
         consumer_call,
@@ -339,97 +373,74 @@ fn verify_fold_consumer_func(
     expected_nil: zed_intern::SymId,
     step_index: usize,
 ) -> Result<FoldConsumerInfo, RecFuseCheckError> {
-    let (module, region_orders, use_counts, remap_index, keypath_regions) = (
-        ctx.module,
-        ctx.region_orders,
-        ctx.use_counts,
-        ctx.remap_index,
-        ctx.keypath_regions,
-    );
-    let body = module.funcs.as_slice()[fid.index()].body;
-    let raw_eff = classify_region_effect(module, ctx.func_impure, body, Some(fid), &[])
+    let m = ctx.module;
+    let body = m.funcs.as_slice()[fid.index()].body;
+    let raw_eff = classify_region_effect(m, ctx.func_impure, body, Some(fid), &[])
         .map_err(|node| RecFuseCheckError::ImpureReorderForbidden { step_index, node })?;
-    let (gamma_node, brs, reg_list_param) = match_fold_header(
-        module,
-        region_orders,
-        body,
-        list_slot,
-        remap_index,
-        keypath_regions,
-    )
-    .ok_or(RecFuseCheckError::InvalidStepWitness {
-        step_index,
-        reason: "invalid fold consumer signature, metadata, or terminal Gamma",
-    })?;
+    let (gamma_node, brs, reg_list_param) =
+        match_fold_header(ctx, body, list_slot).ok_or_else(|| {
+            err_witness(
+                step_index,
+                "invalid fold consumer signature, metadata, or terminal Gamma",
+            )
+        })?;
     let (is_eq, pred_node, opt_nil) =
-        match_nil_gamma_dispatch(module, gamma_node, reg_list_param, expected_nil).ok_or(
+        match_nil_gamma_dispatch(m, gamma_node, reg_list_param, expected_nil).ok_or(
             RecFuseCheckError::FailureOrderViolation {
                 step_index,
                 reason: "consumer nil sentinel does not match producer base atom",
             },
         )?;
-    if !nil_dispatch_body_ok(module, use_counts, body, pred_node, opt_nil) {
+    if !nil_dispatch_body_ok(m, ctx.use_counts, body, pred_node, opt_nil) {
         return Err(err_witness(
             step_index,
             "fold consumer body contains dropped pre-Gamma nodes or captured predicate",
         ));
     }
-    let effect = if raw_eff == EffectKind::MayFailPure
-        && let Some((nil_n, _)) = opt_nil
-    {
-        classify_region_effect(module, ctx.func_impure, body, Some(fid), &[nil_n])
-            .unwrap_or(raw_eff)
-    } else {
-        raw_eff
-    };
-    match_fold_branches(
-        module,
-        region_orders,
-        use_counts,
-        fid,
-        body,
-        gamma_node,
-        brs,
-        is_eq,
-        list_slot,
-        effect,
-    )
-    .ok_or(RecFuseCheckError::InvalidStepWitness {
-        step_index,
-        reason: "invalid fold consumer Gamma branches or tail self-call",
-    })
+    let mut info = match_fold_branches(ctx, fid, body, gamma_node, brs, is_eq, list_slot, raw_eff)
+        .ok_or_else(|| {
+            err_witness(
+                step_index,
+                "invalid fold consumer Gamma branches or tail self-call",
+            )
+        })?;
+    if raw_eff == EffectKind::MayFailPure {
+        let exempt: &[NodeId] = match opt_nil {
+            Some((nil_n, _)) => &[nil_n, info.hd_node, info.tl_node],
+            None => &[info.hd_node, info.tl_node],
+        };
+        info.effect =
+            classify_region_effect(m, ctx.func_impure, body, Some(fid), exempt).unwrap_or(raw_eff);
+    }
+    Ok(info)
 }
 
 fn match_fold_header(
-    module: &ZirModule,
-    region_orders: &[Vec<NodeId>],
+    ctx: PrecondCtx<'_>,
     body: RegionId,
     list_slot: usize,
-    remap_index: &[Option<usize>],
-    keypath_regions: &[bool],
 ) -> Option<(NodeId, [RegionId; 2], ValueId)> {
-    let reg = &module.regions.as_slice()[body.index()];
-    let &gamma_node = topo_nodes(region_orders, body).last()?;
-    let NodeKind::Gamma { branches } = module.nodes.as_slice()[gamma_node.index()].kind else {
+    let m = ctx.module;
+    let reg = &m.regions.as_slice()[body.index()];
+    let &gamma_node = topo_nodes(ctx.region_orders, body).last()?;
+    let NodeKind::Gamma { branches } = m.nodes.as_slice()[gamma_node.index()].kind else {
         return None;
     };
-    let brs = module.gamma_branches(branches).unwrap_or(&[]);
+    let brs = m.gamma_branches(branches).unwrap_or(&[]);
     let ok = reg.params.len() == 2
         && reg.results.len() == 1
-        && !region_has_metadata(module, body, remap_index, keypath_regions)
+        && !region_has_metadata(m, body, ctx.remap_index, ctx.keypath_regions)
         && brs.len() == 2
-        && module.node_outputs(gamma_node) == Some(&[reg.results[0]]);
+        && m.node_outputs(gamma_node) == Some(&[reg.results[0]]);
     ok.then(|| (gamma_node, [brs[0], brs[1]], reg.params[list_slot]))
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "verifies base and recursive branches of tail-recursive list-folding consumer"
+    reason = "verifies fold consumer base/rec branches"
 )]
 fn match_fold_branches(
-    module: &ZirModule,
-    region_orders: &[Vec<NodeId>],
-    use_counts: &[u32],
+    ctx: PrecondCtx<'_>,
     fid: FuncId,
     body: RegionId,
     gamma_node: NodeId,
@@ -438,11 +449,12 @@ fn match_fold_branches(
     list_slot: usize,
     effect: EffectKind,
 ) -> Option<FoldConsumerInfo> {
+    let (m, use_counts) = (ctx.module, ctx.use_counts);
     let (base_bi, rec_bi) = (usize::from(is_eq), 1 - usize::from(is_eq));
     let (base_br, rec_br) = (brs[base_bi], brs[rec_bi]);
-    let reg = &module.regions.as_slice()[body.index()];
+    let reg = &m.regions.as_slice()[body.index()];
     let acc_slot = 1 - list_slot;
-    let g_fwds = &module.node_inputs(gamma_node).unwrap_or(&[])[1..];
+    let g_fwds = &m.node_inputs(gamma_node).unwrap_or(&[])[1..];
     if g_fwds.len() != 2
         || use_counts[reg.params[list_slot].index()] != 2
         || use_counts[reg.params[acc_slot].index()] != 1
@@ -452,22 +464,22 @@ fn match_fold_branches(
     let lp = g_fwds.iter().position(|&v| v == reg.params[list_slot])?;
     let ap = g_fwds.iter().position(|&v| v == reg.params[acc_slot])?;
     let (base_reg, rec_reg) = (
-        &module.regions.as_slice()[base_br.index()],
-        &module.regions.as_slice()[rec_br.index()],
+        &m.regions.as_slice()[base_br.index()],
+        &m.regions.as_slice()[rec_br.index()],
     );
     let xs_fwd = rec_reg.params[lp];
-    let &tail_call = topo_nodes(region_orders, rec_br).last()?;
+    let &tail_call = topo_nodes(ctx.region_orders, rec_br).last()?;
     let (hd_node, hd_val, tl_node, tl_val) =
-        extract_cons_unpack(module, region_orders, rec_br, xs_fwd, tail_call)?;
-    let tc_ins = module.node_inputs(tail_call).unwrap_or(&[]);
-    let ok = !region_has_self_call(module, fid, base_br)
+        extract_cons_unpack(m, ctx.region_orders, rec_br, xs_fwd, tail_call)?;
+    let tc_ins = m.node_inputs(tail_call).unwrap_or(&[]);
+    let ok = !region_has_self_call(m, fid, base_br)
         && base_reg.results.len() == 1
         && use_counts[base_reg.params[lp].index()] == 0
         && matches!(
-            module.nodes.as_slice()[tail_call.index()].kind,
+            m.nodes.as_slice()[tail_call.index()].kind,
             NodeKind::Apply { target: ApplyTarget::Direct(c) } if c == fid
         )
-        && module.node_outputs(tail_call) == Some(&[rec_reg.results[0]])
+        && m.node_outputs(tail_call) == Some(&[rec_reg.results[0]])
         && tc_ins.len() == 2
         && tc_ins[list_slot] == tl_val
         && use_counts[xs_fwd.index()] == 2

@@ -38,9 +38,9 @@ pub(crate) fn eval_prim(op: PrimOp, args: &[RtVal]) -> Result<RtVal, ThetaError>
         )),
         PrimOp::Mod => {
             let rhs = as_int(&args[1])?;
-            if rhs == 0 {
+            if rhs <= 0 {
                 return Err(ThetaError::Eval {
-                    reason: "modulo by zero",
+                    reason: "modulo by non-positive divisor",
                 });
             }
             Ok(RtVal::Int(as_int(&args[0])?.rem_euclid(rhs)))
@@ -449,5 +449,20 @@ mod tests {
         assert!(enter_gamma(&m, n_p, IdSpan::new(0, 0), &v0, &mut vals, &mut stack).is_err());
         assert!(enter_theta(&m, n_p, RegionId(99), &v0, &mut vals, &mut stack).is_err());
         assert!(enter_theta(&m, n_p, r_empty, &[ValueId(1)], &mut vals, &mut stack).is_err());
+    }
+
+    #[test]
+    fn theta_interp_mod_rejects_non_positive_divisors_without_panic() {
+        for (lhs, rhs) in [(7i64, 0i64), (7, -1), (-7, -3), (i64::MIN, -1)] {
+            let res = eval_prim(PrimOp::Mod, &[RtVal::Int(lhs), RtVal::Int(rhs)]);
+            assert!(
+                matches!(res, Err(ThetaError::Eval { .. })),
+                "expected ThetaError::Eval for {lhs} mod {rhs}, got {res:?}"
+            );
+        }
+        assert_eq!(
+            eval_prim(PrimOp::Mod, &[RtVal::Int(-7), RtVal::Int(4)]),
+            Ok(RtVal::Int(1))
+        );
     }
 }

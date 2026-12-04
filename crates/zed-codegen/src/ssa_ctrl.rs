@@ -163,7 +163,13 @@ pub fn emit_theta<M: Module>(
         .active_frame_slots
         .init_scope_slots(&mut fl.builder, body);
 
-    let body_res = lower_region(fl, body)?;
+    let body_res = if let Some(res) =
+        crate::loop_gen_body_ssa::try_lower_theta_loop_gen(fl, body, &body_params)
+    {
+        res
+    } else {
+        lower_region(fl, body)?
+    };
     let (&cond_val, next_carried) =
         crate::need(body_res.split_first(), "theta missing continue pred")?;
 

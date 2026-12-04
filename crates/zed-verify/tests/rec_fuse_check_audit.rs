@@ -21,10 +21,9 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_verify::{
-    CERT_FORMAT_VERSION, CERT_MAGIC, ContainerFuseSubKind, KIND_REC_FUSE_CERT, MAX_REC_FUSE_STEPS,
-    RecFuseCert, RecFuseCheckError, RecFuseKind, RecFuseStep, RecFuseWitness,
-    compute_rec_fuse_cert_digest, decode_rec_fuse_cert, encode_rec_fuse_cert, verify_rec_fuse_cert,
-    verify_rec_fuse_step,
+    CERT_FORMAT_VERSION, CERT_MAGIC, ContainerFuseSubKind, KIND_REC_FUSE_CERT, RecFuseCert,
+    RecFuseCheckError, RecFuseKind, RecFuseStep, RecFuseWitness, compute_rec_fuse_cert_digest,
+    decode_rec_fuse_cert, encode_rec_fuse_cert, verify_rec_fuse_cert, verify_rec_fuse_step,
 };
 use zed_zir::{
     AliasClass, ApplyTarget, ConstVal, EdgeFact, EmptyLevelPolicy, FuncId, KeyPath, KeyStep,
@@ -815,10 +814,9 @@ fn canonical_codec_roundtrip_truncation_and_anti_oom_fuzz() -> TestRes {
     oom.extend_from_slice(&[0x90, 0x4E]);
     assert!(decode_rec_fuse_cert(&oom).is_err());
 
-    // 6. Step count > MAX_REC_FUSE_STEPS (65537 -> LEB128 `[0x81, 0x80, 0x04]`) rejected cleanly.
+    // 6. Oversized wire step count (65537 -> LEB128 `[0x81, 0x80, 0x04]`) rejected via remaining-byte bound.
     let mut over_max = Vec::from(&oom[..75]);
     over_max.extend_from_slice(&[0x81, 0x80, 0x04]);
-    let _ = MAX_REC_FUSE_STEPS;
     assert!(decode_rec_fuse_cert(&over_max).is_err());
 
     // 7. Corrupt invalid enum tags inside step[0] (`kind` at 76, `witness` tag at 77).

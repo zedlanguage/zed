@@ -41,9 +41,9 @@ use zed_rt::{
 };
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, EdgeFact, FrameWindowPlan, ModuleBuilder, ParamSpec, PrimOp, RegionId,
-    ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan, ThetaRetentionSpec,
-    ThetaStepCountSpec, ThetaStopKind, ThetaStopSpec, ZirModule, ZirType,
+    ConstVal, DomainSummary, EdgeFact, FrameWindowPlan, IntInterval, ModuleBuilder, ParamSpec,
+    PrimOp, RegionId, ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan,
+    ThetaRetentionSpec, ThetaStepCountSpec, ThetaStopKind, ThetaStopSpec, ZirModule, ZirType,
 };
 
 #[global_allocator]
@@ -97,7 +97,9 @@ fn build_zir_stencil_body(
     interner: &mut Interner,
 ) -> Result<(ZirModule, RegionId), Box<dyn Error>> {
     let sp = Span::synthetic();
-    let f_int = EdgeFact::typed(ZirType::Int);
+    let f_int = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+        IntInterval::closed(Int::from(-1_000_000), Int::from(1_000_000)),
+    ));
     let mut b = ModuleBuilder::new();
     let fname = interner.intern("stencil_body_161_div8");
     let (fid, rid, ps) = b.begin_function(

@@ -27,8 +27,6 @@ use crate::ssa_lower_ext::disable_self_tail_arg_lambdas;
 use crate::ssa_lower_fuel::FuelLimits;
 use crate::ssa_restitute::{atom_untouched_mask, emit_unconditional_dec_rc};
 
-const MAX_STACK_FRAME_CAPTURES: usize = 64;
-
 const _: () = {
     assert!(std::mem::size_of::<RcHeader>() == 24);
     assert!(std::mem::offset_of!(RcHeader, refcount) == 0);
@@ -66,9 +64,12 @@ impl FrameLowerIndex {
                         n.kind,
                         NodeKind::Lambda { param_count, .. } if param_count <= u32::from(u16::MAX)
                     )
-                }) && zir
-                    .node_inputs(site.lambda_node)
-                    .is_some_and(|ins| ins.len() <= MAX_STACK_FRAME_CAPTURES);
+                }) && zir.node_inputs(site.lambda_node).is_some_and(|ins| {
+                    ins.len()
+                        .checked_mul(16)
+                        .and_then(|b| b.checked_add(40))
+                        .is_some_and(|b| i32::try_from(b).is_ok())
+                });
                 if ok_shape && let Some(slot) = is_frame.get_mut(site.lambda_node.index()) {
                     *slot = true;
                 }

@@ -19,9 +19,6 @@ use super::{ContainerFuseSubKind, RecFuseCert, RecFuseKind, RecFuseStep, RecFuse
 pub const KIND_REC_FUSE_CERT: u8 = 4;
 /// Framed `Domain::Zir` BLAKE3 domain-separation tag for [`RecFuseCert`].
 pub const REC_FUSE_CERT_HASH_TAG: &str = "zed.verify.rec_fuse.cert.v1";
-/// Legacy reference constant (no arbitrary step-count limit is enforced;
-/// wire decoding guards allocations strictly against remaining input length).
-pub const MAX_REC_FUSE_STEPS: usize = 65_536;
 
 /// Exact minimum encoded byte size of one [`RecFuseStep`] (`1` kind + `1` witness tag +
 /// `10` single-byte varints + `64` digest bytes = `76` bytes).

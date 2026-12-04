@@ -7,9 +7,9 @@ use zed_zir::{
 };
 
 use super::analyze::{
-    AnalyzeIdx, OptEffect, intervening_order_ok, is_strictly_forced_in_region, region_effect,
-    region_has_meta, topo_nodes,
+    AnalyzeIdx, OptEffect, is_strictly_forced_in_region, region_effect, region_has_meta, topo_nodes,
 };
+use super::batch::OptCallerOrder;
 
 /// Matched `ThetaStreamToFold` candidate.
 #[derive(Clone, Copy, Debug)]
@@ -46,28 +46,12 @@ pub(crate) struct ExtractedOptFold {
     pub(crate) step_skip: [NodeId; 3],
 }
 
-/// Scans `caller_region` for the first sound `ThetaStreamToFold` candidate.
-pub(crate) fn find_theta_stream_in_region(
-    module: &ZirModule,
-    idx: &AnalyzeIdx,
-    caller_func: FuncId,
-    caller_region: RegionId,
-) -> Option<ThetaStreamCand> {
-    let order = topo_nodes(&idx.region_orders, caller_region);
-    for &cons_gamma in order {
-        if let Some(c) =
-            match_theta_stream_at(module, idx, order, caller_func, caller_region, cons_gamma)
-        {
-            return Some(c);
-        }
-    }
-    None
-}
-
-fn match_theta_stream_at(
+/// Attempts to match a sound `ThetaStreamToFold` candidate rooted at `cons_gamma`.
+pub(crate) fn match_theta_stream_at(
     module: &ZirModule,
     idx: &AnalyzeIdx,
     order: &[NodeId],
+    co: &mut OptCallerOrder,
     caller_func: FuncId,
     caller_region: RegionId,
     cons_gamma: NodeId,
@@ -87,7 +71,7 @@ fn match_theta_stream_at(
         match_stream_producer(module, idx, caller_region, mid_arr)?;
     let empty_reg = &module.regions.as_slice()[brs[0].index()];
     if region_has_meta(module, idx, brs[1])
-        || !intervening_order_ok(
+        || !co.intervening_order_ok(
             module,
             &idx.func_impure,
             order,

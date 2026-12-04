@@ -64,8 +64,9 @@ fn add_eq_or_ne_trmc(
     with_extra: bool,
 ) -> Result<FuncId, Box<dyn Error>> {
     let sym = interner.intern(name);
+    let f_pair = EdgeFact::typed(ZirType::Tuple(vec![ZirType::Int, ZirType::Int]));
     let specs = if with_extra {
-        vec![ParamSpec::new(f_unk()), ParamSpec::new(f_unk())]
+        vec![ParamSpec::new(f_unk()), ParamSpec::new(f_pair)]
     } else {
         vec![ParamSpec::new(f_unk())]
     };
@@ -201,7 +202,7 @@ fn cloner_full_ir_unique_downgrade_and_eq_ne_polarities() -> TestRes {
     b.set_entry(efid);
     let f_uniq = EdgeFact {
         alias: AliasClass::Unique,
-        ..f_unk()
+        ..EdgeFact::typed(ZirType::Tuple(vec![ZirType::Int, ZirType::Int]))
     };
     let (_, extra_u) = b.emit_prim(erid, PrimOp::TupleMake, &[eps[1], eps[1]], f_uniq, sp())?;
     let (_, m1) = b.emit_apply(erid, ApplyTarget::Direct(f1), &[eps[0]], &[f_unk()], sp())?;

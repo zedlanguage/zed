@@ -23,11 +23,11 @@ use zed_rt::{
 };
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, EdgeFact, FrameWindowPlan, ModuleBuilder, ParamSpec, PatchDomainPrune, PatchEditSpec,
-    PatchKeyPresence, PatchOpKind, PatchPlan, PatchTargetKind, PrimOp, RegionId, RegionKind,
-    SplicePlan, ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan,
-    ThetaRetentionSpec, ThetaStepCountSpec, ThetaStopKind, ThetaStopSpec, ValueId, ZirModule,
-    ZirType,
+    ConstVal, DomainSummary, EdgeFact, FrameWindowPlan, IntInterval, ModuleBuilder, ParamSpec,
+    PatchDomainPrune, PatchEditSpec, PatchKeyPresence, PatchOpKind, PatchPlan, PatchTargetKind,
+    PrimOp, RegionId, RegionKind, SplicePlan, ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind,
+    ThetaLoopPlan, ThetaRetentionSpec, ThetaStepCountSpec, ThetaStopKind, ThetaStopSpec, ValueId,
+    ZirModule, ZirType,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -36,7 +36,10 @@ fn sp() -> Span {
     Span::synthetic()
 }
 fn f_int() -> EdgeFact {
-    EdgeFact::typed(ZirType::Int)
+    EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(IntInterval::closed(
+        Int::from(-1_000_000),
+        Int::from(1_000_000),
+    )))
 }
 fn f_bool() -> EdgeFact {
     EdgeFact::typed(ZirType::Bool)
@@ -829,16 +832,29 @@ fn body_bound_euclidean_div_and_positive_mod_match_full_jit_and_reject_neg_const
             exp
         );
     }
-    // `i64::MIN div -1` wraps without trapping in i64 loop kernels (matching `wrapping_div_euclid`).
-    let ovf_row = vec![i64::MIN, 1, -1, 1, 1];
-    assert_eq!(
-        eval_loop_body_ref(b_div, &[i64::MIN, 1, -1])?,
-        zed_rt::CellOutcome::Ok(i64::MIN),
-    );
-    assert_eq!(
-        exec_stencil_1d_jit(&k_div, &mut heap, None, &ovf_row, 1)?[1],
-        i64::MIN,
-    );
+    // Unbounded `Div` (where `i64::MIN div -1` can overflow signed i64) MUST be rejected fail-closed!
+    let mut ub = ModuleBuilder::new();
+    let f_full_i64 = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+        IntInterval::closed(Int::from(i64::MIN), Int::from(i64::MAX)),
+    ));
+    let (ufid, ur, ups) = ub.begin_function(
+        interner.intern("st_unbounded_div"),
+        &[
+            ParamSpec::new(f_full_i64.clone()),
+            ParamSpec::new(f_full_i64.clone()),
+            ParamSpec::new(f_full_i64),
+        ],
+        true,
+        sp(),
+    )?;
+    ub.set_entry(ufid);
+    let (_, ud) = ub.emit_prim(ur, PrimOp::Div, &[ups[0], ups[2]], f_unk(), sp())?;
+    ub.set_region_results(ur, &[ud])?;
+    let u_mod = ub.finish();
+    assert!(matches!(
+        extract_loop_body(&u_mod, ur, LoopBodyKind::Stencil1D, &interner),
+        Err(LoopGenError::InvalidSpec { .. })
+    ));
 
     let (m_mod, r_mod) = build_body_module(&mut interner, "st_pos_mod", 3, |b, r, p| {
         emit_p(b, r, PrimOp::Mod, &[p[0], p[2]], f_unk())

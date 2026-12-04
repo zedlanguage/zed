@@ -17,10 +17,16 @@ enum HoleErr {
 /// Write-once Value-Hole TRMC slot fill (`WriteHoleSlot(cell, idx, child) -> ()`):
 /// borrows non-atomic `cell` (`Tuple`/`Array`/`PVecRoot`/`AtomPayload`) whose
 /// target slot currently holds `Word::unit()`, transferring one owned reference
-/// of `child`.
+/// of `child`. Rejects self-referential writes (`cell == child` or `leaf == child`)
+/// with `#typeMismatch` to preserve acyclic RC deallocation.
+///
+/// # Safety
+/// The JIT/AOT C-ABI caller must supply a valid exclusively-borrowed `ctx: *mut RtContext`,
+/// an aligned `atoms: *const AtomTable` (or null), a live borrowed `cell` word belonging to
+/// `ctx.heap`, a valid index word, and one owned live `child` word belonging to `ctx.heap`.
 #[expect(
     unsafe_code,
-    reason = "C-ABI JIT/AOT shim for write-once Value-Hole TRMC slot fill"
+    reason = "C-ABI JIT/AOT unsafe extern fn entry point for write-once Value-Hole TRMC slot fill"
 )]
 pub(crate) unsafe extern "C" fn zed_jit_write_hole_slot_owned(
     ctx: *mut RtContext,
@@ -32,33 +38,36 @@ pub(crate) unsafe extern "C" fn zed_jit_write_hole_slot_owned(
     v_tag: u64,
     v_payload: u64,
 ) -> Word {
-    // SAFETY: Caller provides valid `ctx`, `atoms`, live borrowed `cell`, index word, and owned `child`.
-    unsafe {
-        let cell = Word::from_raw_parts(h_tag, h_payload);
-        let idx_w = Word::from_raw_parts(i_tag, i_payload);
-        let child = Word::from_raw_parts(v_tag, v_payload);
-        let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        match write_hole_slot_inner(c, cell, idx_w, child) {
-            Ok(()) => Word::unit(),
-            Err(HoleErr::TypeMismatch) => {
-                let _ = c.heap.dec_rc(child);
-                Word::atom(at.type_mismatch)
-            }
-            Err(HoleErr::OutOfBounds) => {
-                let _ = c.heap.dec_rc(child);
-                Word::atom(at.out_of_bounds)
-            }
+    // SAFETY: Per the C-ABI caller contract above, `(h_tag, h_payload)`, `(i_tag, i_payload)`,
+    // and `(v_tag, v_payload)` encode valid `Word` values from Cranelift SSA registers.
+    let (cell, idx_w, child) = unsafe {
+        (
+            Word::from_raw_parts(h_tag, h_payload),
+            Word::from_raw_parts(i_tag, i_payload),
+            Word::from_raw_parts(v_tag, v_payload),
+        )
+    };
+    // SAFETY: Per the C-ABI caller contract above, `ctx` is an exclusively-borrowed live
+    // `RtContext` (or null, handled fail-closed) and `atoms` is a valid aligned `AtomTable` (or null).
+    let (Some(c), at) = (unsafe { ctx_mut(ctx) }, unsafe { atoms_ref(atoms) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match write_hole_slot_inner(c, cell, idx_w, child) {
+        Ok(()) => Word::unit(),
+        Err(HoleErr::TypeMismatch) => {
+            // SAFETY: Per the C-ABI caller contract above, `child` carries one owned reference in `c.heap`.
+            let _ = unsafe { c.heap.dec_rc(child) };
+            Word::atom(at.type_mismatch)
+        }
+        Err(HoleErr::OutOfBounds) => {
+            // SAFETY: Per the C-ABI caller contract above, `child` carries one owned reference in `c.heap`.
+            let _ = unsafe { c.heap.dec_rc(child) };
+            Word::atom(at.out_of_bounds)
         }
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "validated write-once pointer store into a live non-atomic RtHeap hole slot"
-)]
-unsafe fn write_hole_slot_inner(
+fn write_hole_slot_inner(
     c: &mut RtContext,
     cell: Word,
     idx_w: Word,
@@ -70,12 +79,22 @@ unsafe fn write_hole_slot_inner(
     let Ok(idx) = usize::try_from(raw_idx) else {
         return Err(HoleErr::OutOfBounds);
     };
-    // SAFETY: Checking live `RcHeader` proves `cell` is a valid heap allocation in `c.heap`.
+    #[expect(
+        unsafe_code,
+        reason = "inspecting live RcHeader metadata on borrowed RtHeap Word"
+    )]
+    // SAFETY: `zed_jit_write_hole_slot_owned`'s C-ABI caller guarantees any heap-pointer `cell`
+    // belongs to `c.heap`; `c.heap.header` validates non-null heap tag before reading metadata.
     let Ok(hdr) = (unsafe { c.heap.header(cell) }) else {
         return Err(HoleErr::TypeMismatch);
     };
-    // SAFETY: `cell` was validated live above.
-    if unsafe { c.heap.is_atomic_rc(cell) } != Ok(false) {
+    #[expect(
+        unsafe_code,
+        reason = "checking atomic-RC flag on validated live RtHeap Word"
+    )]
+    // SAFETY: `cell` passed `c.heap.header` above as a live heap object in `c.heap`.
+    let is_atomic = unsafe { c.heap.is_atomic_rc(cell) };
+    if is_atomic != Ok(false) {
         return Err(HoleErr::TypeMismatch);
     }
     let (target_word, target_slot) = match hdr.tag {
@@ -91,15 +110,23 @@ unsafe fn write_hole_slot_inner(
             }
             (cell, 0)
         }
-        ObjTag::PVecRoot => {
-            // SAFETY: `cell` is a live `ObjTag::PVecRoot` containing `PVecRootBody` at offset 24.
-            unsafe { resolve_pvec_hole_slot(c, cell, idx)? }
-        }
+        ObjTag::PVecRoot => resolve_pvec_hole_slot(c, cell, idx)?,
         _ => return Err(HoleErr::TypeMismatch),
     };
+    if child.is_heap_ptr()
+        && (cell.payload_bits() == child.payload_bits()
+            || target_word.payload_bits() == child.payload_bits())
+    {
+        return Err(HoleErr::TypeMismatch);
+    }
+    #[expect(
+        unsafe_code,
+        reason = "write-once Word store into bounds-checked live non-atomic RtHeap hole slot"
+    )]
     // SAFETY: `target_word.payload_bits()` points to a live non-atomic `RcHeader` followed by
     // aligned `Word` slots (`size_of::<RcHeader>() == 24`, `size_of::<Word>() == 16`), with
-    // `target_slot` bounds-checked above. Write-once requires `*slot_ptr == Word::unit()`.
+    // `target_slot` bounds-checked above. Write-once requires `*slot_ptr == Word::unit()`, and
+    // the C-ABI caller transfers one owned reference of `child` with self-cycles rejected above.
     unsafe {
         let base = target_word.payload_bits() as *mut u8;
         let slot_ptr = base
@@ -114,16 +141,17 @@ unsafe fn write_hole_slot_inner(
     Ok(())
 }
 
-#[expect(
-    unsafe_code,
-    reason = "reading validated PVecRootBody and radix-32 PVecNode leaf pointers for write-once hole fill"
-)]
-unsafe fn resolve_pvec_hole_slot(
+fn resolve_pvec_hole_slot(
     c: &RtContext,
     root_word: Word,
     idx: usize,
 ) -> Result<(Word, usize), HoleErr> {
-    // SAFETY: Caller verified `root_word` is a live non-atomic `ObjTag::PVecRoot`.
+    #[expect(
+        unsafe_code,
+        reason = "reading validated PVecRootBody following live RcHeader"
+    )]
+    // SAFETY: `write_hole_slot_inner` verified `root_word` is a live non-atomic `ObjTag::PVecRoot`
+    // in `c.heap`, whose payload at byte offset `size_of::<RcHeader>()` is an initialized `PVecRootBody`.
     let body = unsafe {
         *(root_word.payload_bits() as *const u8)
             .add(std::mem::size_of::<RcHeader>())
@@ -148,34 +176,43 @@ unsafe fn resolve_pvec_hole_slot(
         let mut shift = body.shift;
         while shift > 0 {
             let branch = ((idx_u64 >> shift) & 31) as usize;
-            // SAFETY: Validating live unique non-atomic `PVecNode` before child pointer load.
-            unsafe { check_unique_pvec_node(c, cur, branch)? };
-            // SAFETY: `branch < nh.len` within live `ObjTag::PVecNode` word array at offset 24.
-            cur = unsafe {
+            check_unique_pvec_node(c, cur, branch)?;
+            #[expect(
+                unsafe_code,
+                reason = "loading bounds-checked child Word from validated unique PVecNode"
+            )]
+            // SAFETY: `check_unique_pvec_node` validated `cur` is a live unique non-atomic
+            // `ObjTag::PVecNode` in `c.heap` with `branch < hdr.len` initialized `Word`s at offset 24.
+            let next = unsafe {
                 *(cur.payload_bits() as *const u8)
                     .add(std::mem::size_of::<RcHeader>())
                     .cast::<Word>()
                     .add(branch)
             };
+            cur = next;
             shift -= 5;
         }
         (cur, (idx_u64 & 31) as usize)
     };
-    // SAFETY: Validating live unique non-atomic `PVecNode` leaf before returning for mutation.
-    unsafe { check_unique_pvec_node(c, leaf, leaf_slot)? };
+    check_unique_pvec_node(c, leaf, leaf_slot)?;
     Ok((leaf, leaf_slot))
 }
 
-#[expect(
-    unsafe_code,
-    reason = "validating live unique non-atomic PVecNode header and bounds before hole fill"
-)]
-unsafe fn check_unique_pvec_node(c: &RtContext, node: Word, slot: usize) -> Result<(), HoleErr> {
-    // SAFETY: `c.heap.header` validates `node` is a live heap object before inspecting metadata.
+fn check_unique_pvec_node(c: &RtContext, node: Word, slot: usize) -> Result<(), HoleErr> {
+    #[expect(
+        unsafe_code,
+        reason = "reading RcHeader metadata of PVecNode owned by validated PVecRoot"
+    )]
+    // SAFETY: `node` was loaded from a live `ObjTag::PVecRoot`/`PVecNode` in `c.heap`;
+    // `c.heap.header` validates its heap tag before reading metadata.
     let Ok(hdr) = (unsafe { c.heap.header(node) }) else {
         return Err(HoleErr::TypeMismatch);
     };
-    // SAFETY: `node` passed `c.heap.header` above as a live heap object.
+    #[expect(
+        unsafe_code,
+        reason = "checking atomic-RC flag on validated live PVecNode"
+    )]
+    // SAFETY: `node` passed `c.heap.header` above as a live heap object in `c.heap`.
     let is_atomic = unsafe { c.heap.is_atomic_rc(node) };
     if hdr.tag != ObjTag::PVecNode || hdr.refcount != 1 || is_atomic != Ok(false) {
         return Err(HoleErr::TypeMismatch);

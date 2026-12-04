@@ -11,9 +11,12 @@ use zed_rt::{
 };
 
 use crate::loop_gen::{LoopExecPlan, LoopGenError};
+use crate::loop_gen_body::{BodyBinOp, BodyInst, BodyUnOp, is_safe_const_divisor};
+use crate::loop_gen_body_ssa::{BodyValType, bin_bounds, bitwise_bounds, div_bounds};
 use crate::loop_gen_emit::{
     CompiledEntry, CompiledLoopKernel, DirectRingFn, StencilBoundaryFn, StencilInteriorFn,
 };
+use crate::proof_opts::NodeOptInfo;
 
 #[inline]
 pub(crate) fn word_to_i64(word: Word, wave: usize, cell_idx: usize) -> Result<i64, LoopGenError> {
@@ -136,15 +139,10 @@ pub fn exec_direct_ring_jit(
         },
     ) = (kernel.entry(), kernel.plan().exec_plan)
     else {
-        return Err(LoopGenError::InvalidSpec {
-            reason: "kernel is not DirectRingBuffer",
-        });
+        return Err(bad_scalar("kernel is not DirectRingBuffer"));
     };
-    let k = max_lookback as usize;
-    if sentinels.len() < k || sentinels.iter().any(|r| r.len() != var_count) {
-        return Err(LoopGenError::InvalidSpec {
-            reason: "sentinel rows do not match DirectRingBuffer lookback/var_count",
-        });
+    if sentinels.len() < max_lookback as usize || sentinels.iter().any(|r| r.len() != var_count) {
+        return Err(bad_scalar("sentinel rows mismatch DirectRingBuffer"));
     }
     let mut ring = FrameRing::new(FrameRetention::FixedRing(max_lookback), var_count)
         .map_err(WavefrontError::from)?;
@@ -327,14 +325,10 @@ pub fn exec_stencil_1d_jit(
     steps: usize,
 ) -> Result<Vec<i64>, LoopGenError> {
     let LoopExecPlan::Unswitched1DStencil { width, halo, .. } = kernel.plan().exec_plan else {
-        return Err(LoopGenError::InvalidSpec {
-            reason: "kernel is not Unswitched1DStencil",
-        });
+        return Err(bad_scalar("kernel is not Unswitched1DStencil"));
     };
     if init.len() != width {
-        return Err(LoopGenError::InvalidSpec {
-            reason: "init row length does not match Unswitched1DStencil width",
-        });
+        return Err(bad_scalar("init row length mismatch"));
     }
     let mut ring = StencilRing1D::new(width, halo.max_lookback.max(2), halo)?;
     let init_words: Vec<Word> = init.iter().copied().map(Word::int).collect();
@@ -357,4 +351,147 @@ pub fn exec_stencil_1d_jit(
     let out = if steps == 0 { init.to_vec() } else { next_i64 };
     ring.release_into(heap)?;
     Ok(out)
+}
+
+const MIN64: i128 = i64::MIN as i128;
+const MAX64: i128 = i64::MAX as i128;
+
+pub(crate) const fn fits_i64_bounds(lo: i128, hi: i128) -> bool {
+    lo >= MIN64 && hi <= MAX64 && lo <= hi
+}
+
+const fn bad_scalar(reason: &'static str) -> LoopGenError {
+    LoopGenError::InvalidSpec { reason }
+}
+
+pub(crate) fn check_scalar_un_op(
+    uop: BodyUnOp,
+    ta: BodyValType,
+    ba: Option<(i128, i128)>,
+    elide_ovf: bool,
+) -> Result<(BodyValType, Option<(i128, i128)>), LoopGenError> {
+    match uop {
+        BodyUnOp::Not if ta == BodyValType::Bool => Ok((BodyValType::Bool, None)),
+        BodyUnOp::Not => Err(bad_scalar("Not requires Bool")),
+        BodyUnOp::BitNot if ta == BodyValType::Int => ba
+            .map(|(l, h)| (-h - 1, -l - 1))
+            .filter(|&(l, h)| fits_i64_bounds(l, h))
+            .map(|b| (BodyValType::Int, Some(b)))
+            .ok_or(bad_scalar("BitNot lacks i64 bounds")),
+        BodyUnOp::Neg if ta == BodyValType::Int => {
+            let nb = ba
+                .and_then(|(l, h)| h.checked_neg().zip(l.checked_neg()))
+                .filter(|&(l, h)| fits_i64_bounds(l, h));
+            (nb.is_some() || elide_ovf)
+                .then_some((BodyValType::Int, nb))
+                .ok_or(bad_scalar("Neg may overflow i64"))
+        }
+        BodyUnOp::Abs if ta == BodyValType::Int => {
+            let nb = ba
+                .filter(|&(l, h)| l > MIN64 && h <= MAX64)
+                .map(|(l, h)| (0, l.abs().max(h.abs())));
+            (nb.is_some() || elide_ovf)
+                .then_some((BodyValType::Int, nb))
+                .ok_or(bad_scalar("Abs may overflow i64"))
+        }
+        _ => Err(bad_scalar("unary op requires Int")),
+    }
+}
+
+pub(crate) type ScalarOpOut = (BodyValType, Option<(i128, i128)>, bool);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "validates binary op types, bounds, and fail guards"
+)]
+pub(crate) fn check_scalar_bin_op(
+    insts: &[BodyInst],
+    bop: BodyBinOp,
+    b_slot: u32,
+    ta: BodyValType,
+    tb: BodyValType,
+    ba: Option<(i128, i128)>,
+    bb: Option<(i128, i128)>,
+    nopt: NodeOptInfo,
+    can_fail: bool,
+) -> Result<ScalarOpOut, LoopGenError> {
+    let both_int = ta == BodyValType::Int && tb == BodyValType::Int;
+    match bop {
+        BodyBinOp::Add | BodyBinOp::Sub | BodyBinOp::Mul if both_int => {
+            let nb = ba
+                .zip(bb)
+                .and_then(|((al, ah), (bl, bh))| bin_bounds(bop, al, ah, bl, bh))
+                .filter(|&(l, h)| fits_i64_bounds(l, h));
+            (nb.is_some() || nopt.elide_overflow)
+                .then_some((BodyValType::Int, nb, false))
+                .ok_or(bad_scalar("i64 overflow unproved"))
+        }
+        BodyBinOp::Div if both_int => {
+            let sc = is_safe_const_divisor(insts, BodyBinOp::Div, b_slot);
+            let nz = sc || nopt.elide_div_zero || bb.is_some_and(|(l, h)| l > 0 || h < 0);
+            if !nz && !can_fail {
+                return Err(bad_scalar("non-fallible div requires safe const"));
+            }
+            let ok = nopt.elide_overflow
+                || sc
+                || ba.is_some_and(|(al, _)| al > MIN64)
+                || bb.is_some_and(|(bl, bh)| bl > -1 || bh < -1);
+            ok.then(|| (BodyValType::Int, div_bounds(ba, bb), !nz))
+                .ok_or(bad_scalar("Div i64::MIN/-1 unproved"))
+        }
+        BodyBinOp::Mod if both_int => {
+            let safe = is_safe_const_divisor(insts, BodyBinOp::Mod, b_slot)
+                || nopt.elide_div_zero
+                || bb.is_some_and(|(bl, _)| bl >= 1);
+            if !safe && !can_fail {
+                return Err(bad_scalar("non-fallible mod requires safe const"));
+            }
+            let hi = bb.map_or(MAX64 - 1, |(_, bh)| (bh - 1).clamp(0, MAX64 - 1));
+            Ok((BodyValType::Int, Some((0, hi)), !safe))
+        }
+        BodyBinOp::BitAnd | BodyBinOp::BitOr | BodyBinOp::BitXor if both_int => {
+            Ok((BodyValType::Int, bitwise_bounds(bop, ba, bb), false))
+        }
+        BodyBinOp::Shl | BodyBinOp::Shr if both_int => check_scalar_shift(bop, ba, bb),
+        BodyBinOp::Eq | BodyBinOp::Ne => (ta == tb)
+            .then_some((BodyValType::Bool, None, false))
+            .ok_or(bad_scalar("Eq/Ne type mismatch")),
+        BodyBinOp::Lt | BodyBinOp::Le | BodyBinOp::Gt | BodyBinOp::Ge if both_int => {
+            Ok((BodyValType::Bool, None, false))
+        }
+        BodyBinOp::And | BodyBinOp::Or | BodyBinOp::Xor => (ta == BodyValType::Bool
+            && tb == BodyValType::Bool)
+            .then_some((BodyValType::Bool, None, false))
+            .ok_or(bad_scalar("logical op requires Bool")),
+        _ => Err(bad_scalar("binary op requires Int")),
+    }
+}
+
+fn check_scalar_shift(
+    bop: BodyBinOp,
+    ba: Option<(i128, i128)>,
+    bb: Option<(i128, i128)>,
+) -> Result<ScalarOpOut, LoopGenError> {
+    let (Some((alo, ahi)), Some((blo, bhi))) = (ba, bb) else {
+        return Err(bad_scalar("shift lacks i64 bounds"));
+    };
+    if bop == BodyBinOp::Shl {
+        if !(0..=62).contains(&blo) || !(0..=62).contains(&bhi) {
+            return Err(bad_scalar("Shl shift outside [0, 62]"));
+        }
+        let (s_lo, s_hi) = (1i128 << (blo as u32), 1i128 << (bhi as u32));
+        let lo = alo.checked_mul(if alo < 0 { s_hi } else { s_lo });
+        let hi = ahi.checked_mul(if ahi >= 0 { s_hi } else { s_lo });
+        lo.zip(hi)
+            .filter(|&(l, h)| fits_i64_bounds(l, h))
+            .map(|b| (BodyValType::Int, Some(b), false))
+            .ok_or(bad_scalar("Shl may overflow i64"))
+    } else {
+        if !(0..=63).contains(&blo) || !(0..=63).contains(&bhi) {
+            return Err(bad_scalar("Shr shift outside [0, 63]"));
+        }
+        let rlo = alo >> if alo < 0 { blo as u32 } else { bhi as u32 };
+        let rhi = ahi >> if ahi >= 0 { blo as u32 } else { bhi as u32 };
+        Ok((BodyValType::Int, Some((rlo, rhi)), false))
+    }
 }
