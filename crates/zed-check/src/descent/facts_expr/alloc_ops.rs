@@ -90,5 +90,21 @@ pub(super) const fn is_heap_allocating_coll_op(op: CollectionOp) -> bool {
             | CollectionOp::RangeSlice
             | CollectionOp::SeqMake
             | CollectionOp::SeqConcat
+            | CollectionOp::MapPatch { .. }
+            | CollectionOp::ArrayPatch { .. }
+            | CollectionOp::ArraySplice { .. }
+            | CollectionOp::FnPatch { .. }
     )
+}
+
+pub(super) fn collect_bind_names(
+    targets: &[zed_syntax::ast::BindTarget],
+) -> Vec<zed_intern::SymId> {
+    targets
+        .iter()
+        .filter_map(|t| match t {
+            zed_syntax::ast::BindTarget::Name(s) => Some(*s),
+            zed_syntax::ast::BindTarget::Wild => None,
+        })
+        .collect()
 }

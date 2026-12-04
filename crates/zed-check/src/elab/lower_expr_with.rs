@@ -1,14 +1,19 @@
 //! Iterative ZIR lowering for grouped functional `with` record updates (`R2-01`).
 
-use zed_intern::SymId;
+use zed_ds::DenseMap;
+use zed_intern::{Interner, SymId};
+use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{ExprId, FieldUpdate};
+use zed_syntax::ast::{AstArena, DeclId, ExprId, FieldUpdate};
 use zed_types::TypeId;
-use zed_zir::{EdgeFact, PrimOp, ValueId};
+use zed_zir::{EdgeFact, FuncId, PrimOp, ValueId, ZirModule, ZirType};
 
 use crate::elab::ElabError;
-use crate::elab::lower_expr_step::{ZirLowerer, drain_vals, pop_val};
+use crate::elab::lower_expr_decl::{lower_registered_decls, register_top_decls};
+use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, drain_vals, pop_val};
 use crate::elab::lower_ty::{lower_type_to_edge_fact, readonly_record_field_type};
+use crate::env::TypedUnit;
+use crate::ports_consume::{must_consume_site_tag, parse_must_consume_facet, unwrap_facet_chain};
 use crate::record::WithNode;
 use crate::record_ctor::build_with_tree;
 
@@ -138,4 +143,89 @@ fn step_with_node<'a>(
             })
         }
     }
+}
+
+/// Lowered ZIR module, function map, and per-site `mustConsume` value seeds.
+pub(crate) type LoweredZirWithSeeds = (ZirModule, DenseMap<DefId, FuncId>, Vec<(ValueId, SymId)>);
+
+/// Lowers a typechecked compilation unit into a canonical RVSDG [`ZirModule`],
+/// returning `(module, def_id_to_func_id, must_consume_seeds)` where each seed
+/// pairs a linear resource [`ValueId`] with its per-site synthetic tag (`F-11`).
+pub(crate) fn lower_unit_to_zir_with_seeds(
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    resolved: &ResolvedUnit,
+    typed: &TypedUnit,
+    interner: &Interner,
+) -> Result<LoweredZirWithSeeds, ElabError> {
+    let mut ctx = ZirLowerer::new(ast, resolved, typed, interner);
+    register_top_decls(&mut ctx, top_decls)?;
+    lower_registered_decls(&mut ctx, top_decls)?;
+    ctx.take_err()?;
+    let seeds = std::mem::take(&mut ctx.must_consume_seeds);
+    let (module, func_ids) = ctx.finish();
+    Ok((module, func_ids, seeds))
+}
+
+fn unwrap_must_consume_facet(
+    ast: &AstArena,
+    eid: ExprId,
+    interner: &Interner,
+) -> Option<(SymId, ExprId)> {
+    let tag = must_consume_site_tag(eid);
+    let Ok(Some(decl)) = parse_must_consume_facet(ast, eid, tag, interner) else {
+        return None;
+    };
+    let mut ignored = Vec::new();
+    let base = unwrap_facet_chain(ast, eid, &mut ignored);
+    Some((decl.resource_tag, base))
+}
+
+pub(crate) fn enter_must_consume_expr(
+    ctx: &ZirLowerer<'_>,
+    eid: ExprId,
+    span: Span,
+    work: &mut Vec<LowerStep>,
+) -> Result<(), ElabError> {
+    let Some((tag, base)) = unwrap_must_consume_facet(ctx.ast, eid, ctx.interner) else {
+        return Err(ElabError::UnsupportedExpr {
+            kind: "non-R1 expression",
+            span,
+        });
+    };
+    work.push(LowerStep::FinishMustConsume(tag, span));
+    work.push(LowerStep::EnterExpr(base));
+    Ok(())
+}
+
+pub(crate) fn finish_must_consume(
+    ctx: &mut ZirLowerer<'_>,
+    tag: SymId,
+    span: Span,
+    vals: &mut Vec<ValueId>,
+) -> Result<(), ElabError> {
+    let inner = pop_val(vals);
+    let inner_fact = ctx
+        .builder
+        .module()
+        .edge_fact(inner)
+        .cloned()
+        .unwrap_or_else(EdgeFact::unknown);
+    let tup = ctx.emit_prim(
+        ctx.cur_region,
+        PrimOp::TupleMake,
+        &[inner],
+        EdgeFact::typed(ZirType::Tuple(vec![inner_fact.ty.clone()])),
+        span,
+    );
+    let tagged = ctx.emit_prim(
+        ctx.cur_region,
+        PrimOp::TupleGet(0),
+        &[tup],
+        inner_fact,
+        span,
+    );
+    ctx.must_consume_seeds.push((tagged, tag));
+    vals.push(tagged);
+    Ok(())
 }

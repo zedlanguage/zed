@@ -238,11 +238,29 @@ impl PortSpec {
 }
 
 /// Validates static port admission inside enclosing pure regions (`T-Port`,
-/// `design/03-01 §1.5`, `design/03-06 §6.6`), matching `zed-kernel::port_policy`.
+/// `design/03-01 §1.5`, `design/03-06 §6.6`) without an explicit key-injectivity
+/// witness (fail-closed for `Commutes::DistinctKeys` inside `Fam`/`Reindex`/`Discard`).
 pub fn check_port_purity(
     port: &PortSpec,
     enclosing_regions: &[PureRegionKind],
     is_push: bool,
+    op_span: Span,
+    interner: &Interner,
+) -> Result<(), Box<DiagDoc>> {
+    check_port_purity_with_key_witness(port, enclosing_regions, is_push, false, op_span, interner)
+}
+
+/// Validates static port admission inside enclosing pure regions (`T-Port`,
+/// `Law 23`, `T-Fold`, `T-Fix-Def`, `R5-03/ddg-static-gen-b` `F-11`):
+/// - `Fam` / `Reindex` / `Discard`: requires `has_injective_key_witness == true`
+///   for `Commutes::DistinctKeys`.
+/// - `Fold` / `Fix`: restricts reads and writes strictly to `Commutes::All`
+///   (plus `log` pushes).
+pub fn check_port_purity_with_key_witness(
+    port: &PortSpec,
+    enclosing_regions: &[PureRegionKind],
+    is_push: bool,
+    has_injective_key_witness: bool,
     op_span: Span,
     interner: &Interner,
 ) -> Result<(), Box<DiagDoc>> {
@@ -253,25 +271,25 @@ pub fn check_port_purity(
                 (is_push && port.is_log)
                     || matches!(
                         port.commutes,
-                        Commutes::All
-                            | Commutes::Keypath
-                            | Commutes::Interchangeable
-                            | Commutes::DistinctKeys
+                        Commutes::All | Commutes::Keypath | Commutes::Interchangeable
                     )
+                    || (port.commutes == Commutes::DistinctKeys && has_injective_key_witness)
             }
             PureRegionKind::Fold | PureRegionKind::Fix => {
-                if is_push {
-                    port.is_log || matches!(port.commutes, Commutes::All)
-                } else {
-                    matches!(
-                        port.commutes,
-                        Commutes::All | Commutes::DistinctKeys | Commutes::Keypath
-                    )
-                }
+                (is_push && port.is_log) || matches!(port.commutes, Commutes::All)
             }
         };
         if !allowed {
             let op_kind = if is_push { "push" } else { "read" };
+            let note = if port.commutes == Commutes::DistinctKeys
+                && matches!(
+                    region,
+                    PureRegionKind::Fam | PureRegionKind::Reindex | PureRegionKind::Discard
+                ) {
+                "supply a verified injective key expression witness for `commutes(#distinctKeys)` inside `fam`/`reindex`/`discard` (Law 23)"
+            } else {
+                "move non-commuting port I/O outside pure `fam`/`reindex`/`discard`/`fold`/`fix` regions or use a `commutes(#all)` port"
+            };
             let doc = DiagDoc::error(
                 E_PORT_CONTRACT,
                 op_span,
@@ -281,7 +299,7 @@ pub fn check_port_purity(
                 ),
             )
             .with_secondary_label(port.span, format!("port `{pname}` declared here"))
-            .with_note("move non-commuting port I/O outside pure `fam`/`reindex`/`discard`/`fold`/`fix` regions or use a commuting port");
+            .with_note(note);
             return Err(Box::new(doc));
         }
     }

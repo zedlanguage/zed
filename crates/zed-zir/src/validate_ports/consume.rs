@@ -175,7 +175,7 @@ pub fn validate_must_consume(
         return Err(violations);
     }
 
-    let val_spec = propagate_must_consume_tags(module, &spec_by_tag);
+    let val_spec = propagate_must_consume_tags(module, &spec_by_tag, specs, &consumer_sets);
     if !val_spec.iter().any(Option::is_some) {
         return if violations.is_empty() {
             Ok(())

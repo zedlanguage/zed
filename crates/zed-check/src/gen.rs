@@ -299,7 +299,10 @@ pub(crate) fn try_enter_gen_expr(
             true
         }
         Expr::WithFacet { base, facet, args }
-            if inputs.interner.resolve(*facet) == Some("bound") =>
+            if matches!(
+                inputs.interner.resolve(*facet),
+                Some("bound" | "mustConsume" | "onAbort")
+            ) =>
         {
             facet_check::enter_with_facet(env, inputs, id, *base, *facet, args, span, work);
             true

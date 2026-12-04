@@ -1,6 +1,10 @@
 //! Iterative ZIR lowering for built-in collection constructors, indexing,
 //! membership (`in` / `not in`), concatenation, methods, properties, and ranges.
 
+mod patch;
+mod patch_fn;
+mod patch_splice;
+
 use zed_span::Span;
 use zed_syntax::ast::{BinOp, CallArg, Expr, ExprId};
 use zed_zir::{EdgeFact, PrimOp, RegionKind, ValueId, ZirType};
@@ -348,6 +352,68 @@ fn args_to_sources(args: &[CallArg]) -> Vec<ArgSource> {
         .collect()
 }
 
+enum CollPrimPlan {
+    Simple(PrimOp, bool),
+    SeqRangeSummary,
+    MapPatch(bool),
+    ArrayPatch(bool, bool),
+    ArraySplice(bool, bool, bool),
+    FnPatch(bool),
+}
+
+const fn plan_coll_prim(op: CollectionOp) -> CollPrimPlan {
+    match op {
+        CollectionOp::ArrayGet => CollPrimPlan::Simple(PrimOp::ArrayGet, false),
+        CollectionOp::ArrayLen => CollPrimPlan::Simple(PrimOp::ArrayLen, false),
+        CollectionOp::ArrayPush => CollPrimPlan::Simple(PrimOp::ArrayPush, false),
+        CollectionOp::ArrayPop => CollPrimPlan::Simple(PrimOp::ArrayPop, false),
+        CollectionOp::ArraySet => CollPrimPlan::Simple(PrimOp::ArraySet, false),
+        CollectionOp::ArraySlice => CollPrimPlan::Simple(PrimOp::ArraySlice, false),
+        CollectionOp::ArrayConcat => CollPrimPlan::Simple(PrimOp::ArrayConcat, false),
+        CollectionOp::MapMake => CollPrimPlan::Simple(PrimOp::MapMake, false),
+        CollectionOp::MapGet | CollectionOp::SetGet => CollPrimPlan::Simple(PrimOp::MapGet, false),
+        CollectionOp::MapSet => CollPrimPlan::Simple(PrimOp::MapSet, false),
+        CollectionOp::MapRemove => CollPrimPlan::Simple(PrimOp::MapRemove, false),
+        CollectionOp::MapLen => CollPrimPlan::Simple(PrimOp::MapLen, false),
+        CollectionOp::MapContains => CollPrimPlan::Simple(PrimOp::MapContains, false),
+        CollectionOp::MapNotContains => CollPrimPlan::Simple(PrimOp::MapContains, true),
+        CollectionOp::MapKeys => CollPrimPlan::Simple(PrimOp::MapKeys, false),
+        CollectionOp::MapValues => CollPrimPlan::Simple(PrimOp::MapValues, false),
+        CollectionOp::SetMake => CollPrimPlan::Simple(PrimOp::SetMake, false),
+        CollectionOp::SetInsert => CollPrimPlan::Simple(PrimOp::SetInsert, false),
+        CollectionOp::SetRemove => CollPrimPlan::Simple(PrimOp::SetRemove, false),
+        CollectionOp::SetLen => CollPrimPlan::Simple(PrimOp::SetLen, false),
+        CollectionOp::SetContains => CollPrimPlan::Simple(PrimOp::SetContains, false),
+        CollectionOp::SetNotContains => CollPrimPlan::Simple(PrimOp::SetContains, true),
+        CollectionOp::SetUnion => CollPrimPlan::Simple(PrimOp::SetUnion, false),
+        CollectionOp::SetInter => CollPrimPlan::Simple(PrimOp::SetInter, false),
+        CollectionOp::SetDiff => CollPrimPlan::Simple(PrimOp::SetDiff, false),
+        CollectionOp::BytesMake => CollPrimPlan::Simple(PrimOp::BytesMake, false),
+        CollectionOp::BytesGet => CollPrimPlan::Simple(PrimOp::BytesGet, false),
+        CollectionOp::BytesLen => CollPrimPlan::Simple(PrimOp::BytesLen, false),
+        CollectionOp::BytesSlice => CollPrimPlan::Simple(PrimOp::BytesSlice, false),
+        CollectionOp::BytesConcat => CollPrimPlan::Simple(PrimOp::BytesConcat, false),
+        CollectionOp::RangeGet => CollPrimPlan::Simple(PrimOp::RangeGet, false),
+        CollectionOp::RangeLen => CollPrimPlan::Simple(PrimOp::RangeLen, false),
+        CollectionOp::RangeContains => CollPrimPlan::Simple(PrimOp::RangeContains, false),
+        CollectionOp::RangeNotContains => CollPrimPlan::Simple(PrimOp::RangeContains, true),
+        CollectionOp::RangeSlice => CollPrimPlan::Simple(PrimOp::RangeSlice, false),
+        CollectionOp::SeqMake => CollPrimPlan::Simple(PrimOp::SeqMake, false),
+        CollectionOp::SeqConcat => CollPrimPlan::Simple(PrimOp::SeqConcat, false),
+        CollectionOp::SeqRangeSummary => CollPrimPlan::SeqRangeSummary,
+        CollectionOp::MapPatch { ranked } => CollPrimPlan::MapPatch(ranked),
+        CollectionOp::ArrayPatch { ranked, check_oob } => {
+            CollPrimPlan::ArrayPatch(ranked, check_oob)
+        }
+        CollectionOp::ArraySplice {
+            ranked,
+            array_edits,
+            check_oob,
+        } => CollPrimPlan::ArraySplice(ranked, array_edits, check_oob),
+        CollectionOp::FnPatch { ranked } => CollPrimPlan::FnPatch(ranked),
+    }
+}
+
 fn emit_coll_prim(
     ctx: &mut ZirLowerer<'_>,
     op: CollectionOp,
@@ -355,45 +421,19 @@ fn emit_coll_prim(
     fact: EdgeFact,
     span: Span,
 ) -> ValueId {
-    let (prim, negated) = match op {
-        CollectionOp::ArrayGet => (PrimOp::ArrayGet, false),
-        CollectionOp::ArrayLen => (PrimOp::ArrayLen, false),
-        CollectionOp::ArrayPush => (PrimOp::ArrayPush, false),
-        CollectionOp::ArrayPop => (PrimOp::ArrayPop, false),
-        CollectionOp::ArraySet => (PrimOp::ArraySet, false),
-        CollectionOp::ArraySlice => (PrimOp::ArraySlice, false),
-        CollectionOp::ArrayConcat => (PrimOp::ArrayConcat, false),
-        CollectionOp::MapMake => (PrimOp::MapMake, false),
-        CollectionOp::MapGet | CollectionOp::SetGet => (PrimOp::MapGet, false),
-        CollectionOp::MapSet => (PrimOp::MapSet, false),
-        CollectionOp::MapRemove => (PrimOp::MapRemove, false),
-        CollectionOp::MapLen => (PrimOp::MapLen, false),
-        CollectionOp::MapContains => (PrimOp::MapContains, false),
-        CollectionOp::MapNotContains => (PrimOp::MapContains, true),
-        CollectionOp::MapKeys => (PrimOp::MapKeys, false),
-        CollectionOp::MapValues => (PrimOp::MapValues, false),
-        CollectionOp::SetMake => (PrimOp::SetMake, false),
-        CollectionOp::SetInsert => (PrimOp::SetInsert, false),
-        CollectionOp::SetRemove => (PrimOp::SetRemove, false),
-        CollectionOp::SetLen => (PrimOp::SetLen, false),
-        CollectionOp::SetContains => (PrimOp::SetContains, false),
-        CollectionOp::SetNotContains => (PrimOp::SetContains, true),
-        CollectionOp::SetUnion => (PrimOp::SetUnion, false),
-        CollectionOp::SetInter => (PrimOp::SetInter, false),
-        CollectionOp::SetDiff => (PrimOp::SetDiff, false),
-        CollectionOp::BytesMake => (PrimOp::BytesMake, false),
-        CollectionOp::BytesGet => (PrimOp::BytesGet, false),
-        CollectionOp::BytesLen => (PrimOp::BytesLen, false),
-        CollectionOp::BytesSlice => (PrimOp::BytesSlice, false),
-        CollectionOp::BytesConcat => (PrimOp::BytesConcat, false),
-        CollectionOp::RangeGet => (PrimOp::RangeGet, false),
-        CollectionOp::RangeLen => (PrimOp::RangeLen, false),
-        CollectionOp::RangeContains => (PrimOp::RangeContains, false),
-        CollectionOp::RangeNotContains => (PrimOp::RangeContains, true),
-        CollectionOp::RangeSlice => (PrimOp::RangeSlice, false),
-        CollectionOp::SeqMake => (PrimOp::SeqMake, false),
-        CollectionOp::SeqConcat => (PrimOp::SeqConcat, false),
-        CollectionOp::SeqRangeSummary => {
+    match plan_coll_prim(op) {
+        CollPrimPlan::Simple(prim, false) => ctx.emit_prim(ctx.cur_region, prim, args, fact, span),
+        CollPrimPlan::Simple(prim, true) => {
+            let b = ctx.emit_prim(
+                ctx.cur_region,
+                prim,
+                args,
+                EdgeFact::typed(ZirType::Bool),
+                span,
+            );
+            ctx.emit_prim(ctx.cur_region, PrimOp::Not, &[b], fact, span)
+        }
+        CollPrimPlan::SeqRangeSummary => {
             let mut op_args = args.to_vec();
             if op_args.len() == 2 {
                 let u = ctx.emit_const(
@@ -404,25 +444,34 @@ fn emit_coll_prim(
                 );
                 op_args.push(u);
             }
-            return ctx.emit_prim(
+            ctx.emit_prim(
                 ctx.cur_region,
                 PrimOp::SeqRangeSummary,
                 &op_args,
                 fact,
                 span,
-            );
+            )
         }
-    };
-    if negated {
-        let b = ctx.emit_prim(
-            ctx.cur_region,
-            prim,
-            args,
-            EdgeFact::typed(ZirType::Bool),
-            span,
-        );
-        ctx.emit_prim(ctx.cur_region, PrimOp::Not, &[b], fact, span)
-    } else {
-        ctx.emit_prim(ctx.cur_region, prim, args, fact, span)
+        CollPrimPlan::MapPatch(ranked) => {
+            patch::emit_map_patch(ctx, args[0], args[1], ranked, fact, span)
+        }
+        CollPrimPlan::ArrayPatch(ranked, check_oob) => {
+            patch_fn::emit_array_patch(ctx, args[0], args[1], ranked, check_oob, fact, span)
+        }
+        CollPrimPlan::ArraySplice(ranked, array_edits, check_oob) => {
+            patch_splice::emit_array_splice(
+                ctx,
+                args[0],
+                args[1],
+                ranked,
+                array_edits,
+                check_oob,
+                fact,
+                span,
+            )
+        }
+        CollPrimPlan::FnPatch(ranked) => {
+            patch_fn::emit_fn_patch(ctx, args[0], args[1], ranked, fact, span)
+        }
     }
 }

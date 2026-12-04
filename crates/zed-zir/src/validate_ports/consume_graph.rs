@@ -7,7 +7,7 @@ use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 
-use super::consume::{ConsumeViolation, ConsumeViolationKind, ReadCtx};
+use super::consume::{ConsumeViolation, ConsumeViolationKind, MustConsumeSpec, ReadCtx};
 use super::consume_ctrl::Site;
 use crate::facts::ZirType;
 use crate::ir::{ApplyTarget, NodeId, NodeKind, Region, RegionId, ValueId, ZirModule};
@@ -50,10 +50,13 @@ impl HubLayout {
 
 /// Propagates `mustConsume` spec indices across every RVSDG value-forwarding
 /// edge (`LoadParam`, `Apply::Direct`, `Gamma`, `Theta`, `ElseHandle`, `Lambda`,
-/// and `Return`) in `O(V + E)` without native recursion or reverse result smearing.
+/// and `Return`) in `O(V + E)` without native recursion, reverse result smearing,
+/// or leaking resource tags into an authorized consumer's / `onAbort` handler's body.
 pub(super) fn propagate_must_consume_tags(
     m: &ZirModule,
     spec_by_tag: &FastHashMap<SymId, usize>,
+    specs: &[MustConsumeSpec],
+    consumer_sets: &[FastHashSet<SymId>],
 ) -> Vec<Option<usize>> {
     let hubs = HubLayout::build(m);
     let val_count = m.values.len();
@@ -63,11 +66,11 @@ pub(super) fn propagate_must_consume_tags(
             node_spec[i] = spec_by_tag.get(&tag).copied();
         }
     }
-    let mut adj = vec![Vec::new(); hubs.total_nodes];
+    let mut adj: Vec<Vec<(usize, Option<SymId>)>> = vec![Vec::new(); hubs.total_nodes];
     for (rid, reg) in m.regions.iter_enumerated() {
         for (j, &rv) in reg.results.iter().enumerate() {
             if let Some(h) = hubs.slot(rid, j) {
-                adj[rv.index()].push(h);
+                adj[rv.index()].push((h, None));
             }
         }
         for &nid in &reg.nodes {
@@ -80,10 +83,18 @@ pub(super) fn propagate_must_consume_tags(
         .filter_map(|(i, s)| s.map(|_| i))
         .collect();
     while let Some(u) = work.pop() {
-        let tag = node_spec[u];
-        for &v in &adj[u] {
+        let Some(spec_idx) = node_spec[u] else {
+            continue;
+        };
+        for &(v, gate) in &adj[u] {
+            if let Some(cname) = gate
+                && (consumer_sets[spec_idx].contains(&cname)
+                    || specs[spec_idx].on_abort == Some(cname))
+            {
+                continue;
+            }
             if node_spec[v].is_none() {
-                node_spec[v] = tag;
+                node_spec[v] = Some(spec_idx);
                 work.push(v);
             }
         }
@@ -98,46 +109,56 @@ fn collect_node_tag_edges(
     reg: &Region,
     nid: NodeId,
     hubs: &HubLayout,
-    adj: &mut [Vec<usize>],
+    adj: &mut [Vec<(usize, Option<SymId>)>],
 ) {
     let ins = m.node_inputs(nid).unwrap_or(&[]);
     let outs = m.node_outputs(nid).unwrap_or(&[]);
     match m.nodes.as_slice()[nid.index()].kind {
         NodeKind::LoadParam { index } => {
             if let (Some(&pv), Some(&out)) = (reg.params.get(index as usize), outs.first()) {
-                adj[pv.index()].push(out.index());
-                adj[out.index()].push(pv.index());
+                adj[pv.index()].push((out.index(), None));
+                adj[out.index()].push((pv.index(), None));
             }
         }
         NodeKind::Return => {
             for (j, &rv) in ins.iter().enumerate() {
                 if let Some(h) = hubs.slot(rid, j) {
-                    adj[rv.index()].push(h);
+                    adj[rv.index()].push((h, None));
                 }
             }
         }
         NodeKind::Apply {
             target: ApplyTarget::Direct(callee),
         } => {
-            let body = m.funcs.as_slice()[callee.index()].body;
-            add_tag_edges(m, body, ins, outs, (0, 0, false), hubs, adj);
+            let fdef = &m.funcs.as_slice()[callee.index()];
+            add_tag_edges(
+                m,
+                fdef.body,
+                ins,
+                outs,
+                (0, 0, false, Some(fdef.name)),
+                hubs,
+                adj,
+            );
         }
         NodeKind::Gamma { branches } => {
             let fwd = ins.get(1..).unwrap_or(&[]);
             for &br in m.gamma_branches(branches).unwrap_or(&[]) {
-                add_tag_edges(m, br, fwd, outs, (0, 0, false), hubs, adj);
+                add_tag_edges(m, br, fwd, outs, (0, 0, false, None), hubs, adj);
             }
         }
-        NodeKind::Theta { body } => add_tag_edges(m, body, ins, outs, (0, 1, true), hubs, adj),
+        NodeKind::Theta { body } => {
+            add_tag_edges(m, body, ins, outs, (0, 1, true, None), hubs, adj);
+        }
         NodeKind::ElseHandle {
             body,
             arms,
             default_arm,
         } => {
-            add_tag_edges(m, body, ins, outs, (0, 0, false), hubs, adj);
+            add_tag_edges(m, body, ins, outs, (0, 0, false, None), hubs, adj);
             let arms = m.else_arms(arms).unwrap_or(&[]);
             for hr in arms.iter().map(|a| a.handler).chain(default_arm) {
-                add_tag_edges(m, hr, ins, outs, (1, 0, false), hubs, adj);
+                add_tag_edges(m, hr, ins, outs, (1, 0, false, None), hubs, adj);
             }
         }
         NodeKind::Lambda {
@@ -147,7 +168,7 @@ fn collect_node_tag_edges(
             body,
             ins,
             &[],
-            (param_count as usize, 0, false),
+            (param_count as usize, 0, false, None),
             hubs,
             adj,
         ),
@@ -160,17 +181,17 @@ fn add_tag_edges(
     child: RegionId,
     fwd: &[ValueId],
     outs: &[ValueId],
-    cfg: (usize, usize, bool),
+    cfg: (usize, usize, bool, Option<SymId>),
     hubs: &HubLayout,
-    adj: &mut [Vec<usize>],
+    adj: &mut [Vec<(usize, Option<SymId>)>],
 ) {
-    let (p_off, r_off, back) = cfg;
+    let (p_off, r_off, back, gate) = cfg;
     let creg = &m.regions.as_slice()[child.index()];
     for (i, &fv) in fwd.iter().enumerate() {
         if let Some(&pv) = creg.params.get(p_off + i) {
-            adj[fv.index()].push(pv.index());
+            adj[fv.index()].push((pv.index(), gate));
             if m.edge_fact(fv).is_some_and(|f| f.ty == ZirType::Unknown) {
-                adj[pv.index()].push(fv.index());
+                adj[pv.index()].push((fv.index(), None));
             }
         }
     }
@@ -180,10 +201,10 @@ fn add_tag_edges(
             continue;
         };
         if let Some(&ov) = outs.get(j) {
-            adj[hub].push(ov.index());
+            adj[hub].push((ov.index(), None));
         }
         if back && let Some(&pv) = creg.params.get(j) {
-            adj[hub].push(pv.index());
+            adj[hub].push((pv.index(), None));
         }
     }
 }

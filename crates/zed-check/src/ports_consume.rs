@@ -1,17 +1,25 @@
 //! Linear `mustConsume(by:, else:)` and `onAbort` static checking, AST facet
 //! extraction, and `E_UNCONSUMED_RESOURCE` diagnostic + closed repair synthesis
-//! (`design/04-04 §4`, `design/05-06 §4.1`, `R5-01a/port-types`).
+//! (`design/04-04 §4`, `design/05-06 §4.1`, `R5-01a/port-types`, `F-11`).
 
 #![forbid(unsafe_code)]
+
+mod facets;
+mod unit_check;
+mod unit_visit;
+mod walk;
 
 use zed_diag::{DiagDoc, RepairOption, RepairSafety};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, Expr, ExprId};
+use zed_syntax::ast::{AstArena, CallArg, Expr, ExprId};
 use zed_zir::validate::{
     ConsumeViolation, ConsumeViolationKind, MustConsumeSpec, validate_must_consume,
 };
 use zed_zir::{ValueId, ZirModule};
+
+pub(crate) use self::unit_check::{check_unit_ports, collect_unit_must_consume_decls};
+pub(crate) use self::walk::{collect_pat_binders, must_consume_site_tag, unwrap_facet_chain};
 
 /// Permanent diagnostic code for unconsumed, aliased, or improperly consumed
 /// linear `mustConsume` resources (`design/05-06 §4.1`).
@@ -46,13 +54,8 @@ impl MustConsumeDecl {
     }
 }
 
-/// Iteratively extracts `with mustConsume(by: [...], else: "...")` and optional
+/// Iteratively extracts `with mustConsume(by:, else:)` and optional
 /// `with onAbort(fn)` facets from a parsed `Expr::WithFacet` chain.
-///
-/// Returns `Ok(None)` when the expression carries no `mustConsume` facet,
-/// `Ok(Some(decl))` when valid, or `Err(Box<DiagDoc>)` when a `mustConsume` or
-/// `onAbort` facet is malformed (e.g. empty `by: []`, missing `else:`, or
-/// `onAbort` without `mustConsume`).
 pub fn parse_must_consume_facet(
     arena: &AstArena,
     root: ExprId,
@@ -74,9 +77,7 @@ pub fn parse_must_consume_facet(
                 consumers = Some(by_list);
                 else_msg = Some(msg);
             }
-            "onAbort" => {
-                on_abort = Some((extract_on_abort_arg(arena, args, span)?, span));
-            }
+            "onAbort" => on_abort = Some((extract_on_abort_arg(arena, args, span)?, span)),
             _ => {}
         }
         cur = *base;
@@ -106,9 +107,13 @@ pub fn parse_must_consume_facet(
     }
 }
 
+fn mc_err(span: Span, msg: &'static str) -> Box<DiagDoc> {
+    Box::new(DiagDoc::error(E_UNCONSUMED_RESOURCE, span, msg))
+}
+
 fn extract_must_consume_args(
     arena: &AstArena,
-    args: &[zed_syntax::ast::CallArg],
+    args: &[CallArg],
     span: Span,
     interner: &Interner,
 ) -> Result<(Vec<SymId>, String), Box<DiagDoc>> {
@@ -116,13 +121,12 @@ fn extract_must_consume_args(
     let mut else_msg: Option<String> = None;
     for arg in args {
         let label = arg.label.and_then(|s| interner.resolve(s)).unwrap_or("");
-        let Some(val_id) = arg.value else {
-            return Err(Box::new(DiagDoc::error(
-                E_UNCONSUMED_RESOURCE,
+        let val_id = arg.value.ok_or_else(|| {
+            mc_err(
                 arg.span,
                 "`mustConsume` facet argument requires an explicit value",
-            )));
-        };
+            )
+        })?;
         match label {
             "by" => by_list = Some(parse_by_list(arena, val_id, arg.span, span)?),
             "else" => else_msg = Some(parse_else_msg(arena, val_id, arg.span, interner)?),
@@ -131,16 +135,14 @@ fn extract_must_consume_args(
     }
     match (by_list, else_msg) {
         (Some(by), Some(msg)) => Ok((by, msg)),
-        (None, _) => Err(Box::new(DiagDoc::error(
-            E_UNCONSUMED_RESOURCE,
+        (None, _) => Err(mc_err(
             span,
             "`mustConsume` requires `by: [f1, ..., fk]` consumer list",
-        ))),
-        (_, None) => Err(Box::new(DiagDoc::error(
-            E_UNCONSUMED_RESOURCE,
+        )),
+        (_, None) => Err(mc_err(
             span,
             "`mustConsume` requires `else: \"...\"` remediation message",
-        ))),
+        )),
     }
 }
 
@@ -151,29 +153,26 @@ fn parse_by_list(
     facet_span: Span,
 ) -> Result<Vec<SymId>, Box<DiagDoc>> {
     let Some(Expr::Array(elems)) = arena.expr(val_id) else {
-        return Err(Box::new(DiagDoc::error(
-            E_UNCONSUMED_RESOURCE,
+        return Err(mc_err(
             arg_span,
             "`mustConsume(by: ...)` requires a closed consumer list `[f1, ..., fk]`",
-        )));
+        ));
     };
     let mut list = Vec::with_capacity(elems.len());
     for &elem in elems {
         let Some(Expr::Name(sym)) = arena.expr(elem) else {
-            return Err(Box::new(DiagDoc::error(
-                E_UNCONSUMED_RESOURCE,
+            return Err(mc_err(
                 arena.expr_span(elem).unwrap_or(facet_span),
                 "`mustConsume(by: [...])` entries must be consumer function names",
-            )));
+            ));
         };
         list.push(*sym);
     }
     if list.is_empty() {
-        return Err(Box::new(DiagDoc::error(
-            E_UNCONSUMED_RESOURCE,
+        return Err(mc_err(
             arg_span,
             "`mustConsume(by: [])` must list at least one consumer function",
-        )));
+        ));
     }
     Ok(list)
 }
@@ -185,11 +184,10 @@ fn parse_else_msg(
     interner: &Interner,
 ) -> Result<String, Box<DiagDoc>> {
     let Some(Expr::String(raw_sym)) = arena.expr(val_id) else {
-        return Err(Box::new(DiagDoc::error(
-            E_UNCONSUMED_RESOURCE,
+        return Err(mc_err(
             arg_span,
             "`mustConsume(..., else: ...)` requires a string literal message",
-        )));
+        ));
     };
     let raw = interner.resolve(*raw_sym).unwrap_or("");
     let unquoted = raw
@@ -198,40 +196,36 @@ fn parse_else_msg(
         .unwrap_or(raw)
         .to_owned();
     if unquoted.trim().is_empty() {
-        return Err(Box::new(DiagDoc::error(
-            E_UNCONSUMED_RESOURCE,
+        return Err(mc_err(
             arg_span,
             "`mustConsume(..., else: \"\")` message must not be empty",
-        )));
+        ));
     }
     Ok(unquoted)
 }
 
 fn extract_on_abort_arg(
     arena: &AstArena,
-    args: &[zed_syntax::ast::CallArg],
+    args: &[CallArg],
     span: Span,
 ) -> Result<SymId, Box<DiagDoc>> {
     if args.len() != 1 {
-        return Err(Box::new(DiagDoc::error(
-            E_UNCONSUMED_RESOURCE,
+        return Err(mc_err(
             span,
             "`with onAbort(fn)` expects exactly one abort-handler function name",
-        )));
+        ));
     }
-    let Some(val_id) = args[0].value else {
-        return Err(Box::new(DiagDoc::error(
-            E_UNCONSUMED_RESOURCE,
+    let val_id = args[0].value.ok_or_else(|| {
+        mc_err(
             args[0].span,
             "`with onAbort(fn)` requires an explicit function identifier",
-        )));
-    };
+        )
+    })?;
     let Some(Expr::Name(sym)) = arena.expr(val_id) else {
-        return Err(Box::new(DiagDoc::error(
-            E_UNCONSUMED_RESOURCE,
+        return Err(mc_err(
             arena.expr_span(val_id).unwrap_or(span),
             "`with onAbort(fn)` argument must be a function name",
-        )));
+        ));
     };
     Ok(*sym)
 }
@@ -334,11 +328,16 @@ where
     F: Fn(ValueId) -> Option<&'static str>,
 {
     let tag_name = interner.resolve(v.resource_tag).unwrap_or("resource");
-    let span = module
-        .node_span(v.node)
-        .unwrap_or_else(|| decl_span_for(decls, v.resource_tag));
-    let headline = violation_headline(tag_name, v, interner);
-    let mut doc = DiagDoc::error(E_UNCONSUMED_RESOURCE, span, headline);
+    let decl_span = decls
+        .iter()
+        .find(|d| d.resource_tag == v.resource_tag)
+        .map_or_else(Span::synthetic, |d| d.decl_span);
+    let span = module.node_span(v.node).unwrap_or(decl_span);
+    let mut doc = DiagDoc::error(
+        E_UNCONSUMED_RESOURCE,
+        span,
+        violation_headline(tag_name, v, interner),
+    );
     if !v.else_msg.is_empty() {
         doc = doc.with_note(v.else_msg.clone());
     }
@@ -347,38 +346,23 @@ where
             "`with onAbort(fn)` runs strictly during abnormal Step-2 stop-release unwinding and never satisfies normal exit",
         );
     }
-    let decl_span = decl_span_for(decls, v.resource_tag);
     doc = doc.with_secondary_label(
         decl_span,
         format!("`{tag_name}` declared `mustConsume` here"),
     );
-
-    // Closed repair menu: offer one verified `RepairOption` per listed consumer `f1..fk`.
     let bind = binding_name(v.value).unwrap_or("resource");
     let insert_span = Span::new(span.file, span.end, span.end);
     for &consumer_sym in &v.consumers {
         let cname = interner.resolve(consumer_sym).unwrap_or("consume");
-        let call_text = format!("; {cname}({bind})");
         let opt = RepairOption::single(
             insert_span,
-            call_text,
+            format!("; {cname}({bind})"),
             format!("consume `{bind}` with `{cname}({bind})`"),
         )
         .with_safety(RepairSafety::LocalControlOrFallback);
-        if let Some(src) = source {
-            if opt.apply(src, span.file).is_ok() {
-                doc = doc.with_repair(opt);
-            }
-        } else {
+        if source.is_none_or(|src| opt.apply(src, span.file).is_ok()) {
             doc = doc.with_repair(opt);
         }
     }
     doc
-}
-
-fn decl_span_for(decls: &[MustConsumeDecl], tag: SymId) -> Span {
-    decls
-        .iter()
-        .find(|d| d.resource_tag == tag)
-        .map_or_else(Span::synthetic, |d| d.decl_span)
 }

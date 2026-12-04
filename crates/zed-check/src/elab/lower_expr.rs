@@ -14,10 +14,10 @@ use crate::elab::ElabError;
 use crate::elab::lower_discard::{enter_zir_block, run_discard_guard_step};
 use crate::elab::lower_expr_call::{bind_targets, eval_arg_source, finish_call};
 use crate::elab::lower_expr_ctrl::step_control_flow;
-use crate::elab::lower_expr_decl::{lower_registered_decls, register_top_decls};
 use crate::elab::lower_expr_enter::{enter_expr, exec_stmt, finish_is};
 use crate::elab::lower_expr_record::run_record_step;
 use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, drain_vals, pop_val};
+use crate::elab::lower_expr_with::lower_unit_to_zir_with_seeds;
 use crate::elab::lower_gen::{GenLowerState, drain_gen_frames, try_enter_gen_expr};
 use crate::elab::lower_gen_break::expr_frames_demand_mode;
 use crate::env::TypedUnit;
@@ -31,11 +31,9 @@ pub fn lower_unit_to_zir(
     typed: &TypedUnit,
     interner: &Interner,
 ) -> Result<(ZirModule, DenseMap<DefId, FuncId>), ElabError> {
-    let mut ctx = ZirLowerer::new(ast, resolved, typed, interner);
-    register_top_decls(&mut ctx, top_decls)?;
-    lower_registered_decls(&mut ctx, top_decls)?;
-    ctx.take_err()?;
-    Ok(ctx.finish())
+    let (module, func_ids, _) =
+        lower_unit_to_zir_with_seeds(ast, top_decls, resolved, typed, interner)?;
+    Ok((module, func_ids))
 }
 
 pub(crate) fn lower_expr_iter(
@@ -132,6 +130,9 @@ fn run_step(
             crate::elab::lower_interp::finish_zir_string_interp(ctx, st, vals)
         }
         LowerStep::DiscardGuard(dg) => run_discard_guard_step(ctx, *dg, work, vals),
+        LowerStep::FinishMustConsume(tag, span) => {
+            crate::elab::lower_expr_with::finish_must_consume(ctx, tag, span, vals)
+        }
         other => step_control_flow(ctx, other, work, vals),
     }
 }

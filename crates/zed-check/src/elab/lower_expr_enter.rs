@@ -15,6 +15,7 @@ use crate::elab::lower_expr_record::{enter_field_access, enter_record_lit, enter
 use crate::elab::lower_expr_step::{
     LowerStep, ZirLowerer, emit_float_lit, emit_int_lit, emit_rat_lit, emit_str_lit, pop_val,
 };
+use crate::elab::lower_expr_with::enter_must_consume_expr;
 use crate::elab::lower_r3_ops::{enter_r3_join, enter_r3_order, enter_r3_scan};
 use crate::elab::lower_remap::enter_remap_op;
 
@@ -362,6 +363,7 @@ fn enter_ctrl_or_call_expr(
             });
             Ok(())
         }
+        Expr::WithFacet { .. } => enter_must_consume_expr(ctx, eid, span, work),
         _ => Err(ElabError::UnsupportedExpr {
             kind: "non-R1 expression",
             span,

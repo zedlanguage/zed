@@ -8,13 +8,18 @@
 
 #![forbid(unsafe_code)]
 
+mod t4_zir_vm;
+
 use std::error::Error;
 
+use t4_zir_vm::{V, assert_zir_kernel_parity};
+use zed_check::elab::{ElabError, elaborate_module_source};
 use zed_check::{
     Commutes, E_PORT_CONTRACT, E_UNCONSUMED_RESOURCE, MustConsumeDecl, PortCommitStrength,
     PortDirection, PortFailureAction, PortKind, PortOverflowPolicy, PortSpec, PureRegionKind,
-    PushAckCheck, check_port_descriptor, check_port_purity, check_push_ack_bubbling,
-    check_retry_or_hedge_allowed, check_zir_must_consume, parse_must_consume_facet,
+    PushAckCheck, check_module_source, check_port_descriptor, check_port_purity,
+    check_push_ack_bubbling, check_retry_or_hedge_allowed, check_zir_must_consume,
+    parse_must_consume_facet,
 };
 use zed_diag::{RepairSafety, lookup_rule};
 use zed_intern::Interner;
@@ -23,7 +28,10 @@ use zed_num::Int;
 use zed_span::{BytePos, FileId, Span};
 use zed_syntax::ast::{Decl, Stmt};
 use zed_syntax::parse_module;
-use zed_zir::{ApplyTarget, ConstVal, EdgeFact, ModuleBuilder, ParamSpec, ZirType};
+use zed_zir::{
+    ApplyTarget, ConstVal, EdgeFact, ModuleBuilder, NodeKind, ParamSpec, PrimOp, ZirError, ZirType,
+    verify_rc_balance,
+};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -107,19 +115,37 @@ fn port_purity_matches_kernel_policy_across_full_matrix() {
                     keypath: Vec::new(),
                 }];
                 for is_push in [false, true] {
-                    // Kernel `register_log_port` always sets `Commutes::Keypath`, so compare
-                    // non-log ports across all 5 classes and log ports at `Commutes::Keypath`.
-                    let check_res =
+                    // Tightened `F-11` (`Law 23` / `T-Fold` / `T-Fix`):
+                    // - `Fam`/`Reindex`/`Discard`: `All`/`Interchangeable`/`Keypath` + `is_log`;
+                    //   `DistinctKeys` requires an injective key witness (`has_injective_key_witness`).
+                    // - `Fold`/`Fix`: strictly `All` (reads & writes) and `is_log` pushes only.
+                    let check_no_witness =
                         check_port_purity(&spec, &[region], is_push, Span::synthetic(), &interner);
-                    if !is_log || commutes == Commutes::Keypath {
+                    let expected_no_witness = match region {
+                        PureRegionKind::Fam | PureRegionKind::Reindex | PureRegionKind::Discard => {
+                            (is_log && is_push)
+                                || matches!(
+                                    commutes,
+                                    Commutes::All | Commutes::Interchangeable | Commutes::Keypath
+                                )
+                        }
+                        PureRegionKind::Fold | PureRegionKind::Fix => {
+                            (is_log && is_push) || commutes == Commutes::All
+                        }
+                    };
+                    assert_eq!(
+                        check_no_witness.is_ok(),
+                        expected_no_witness,
+                        "mismatch (no witness) commutes={commutes:?} region={region:?} is_push={is_push} is_log={is_log}"
+                    );
+                    if !is_log
+                        && commutes != Commutes::DistinctKeys
+                        && !matches!(region, PureRegionKind::Fold | PureRegionKind::Fix)
+                    {
                         let kern_res = check_port_in_pure_regions(&kstack, pname, is_push, &kports);
-                        assert_eq!(
-                            check_res.is_ok(),
-                            kern_res.is_ok(),
-                            "mismatch commutes={commutes:?} region={region:?} is_push={is_push} is_log={is_log}"
-                        );
+                        assert_eq!(check_no_witness.is_ok(), kern_res.is_ok());
                     }
-                    if let Err(doc) = check_res {
+                    if let Err(doc) = check_no_witness {
                         assert_eq!(doc.code, E_PORT_CONTRACT);
                         assert!(!doc.notes.is_empty());
                     }
@@ -720,5 +746,166 @@ f(tx: int) -> int = {
             .iter()
             .any(|h| h.contains("non-consumer primitive"))
     );
+    Ok(())
+}
+
+#[test]
+fn r3_f11_distinct_keys_loop_shadow_outer_param_and_must_consume_parity() -> TestRes {
+    // 2a: `loop t` step_var and `initial i` shadow enclosing `for` binders (parallel write races).
+    for race_src in [
+        r#"f(raw: int) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for t in 0..<4 { _ = loop t { while t < 2; p[t] <- 1; }; 0 }; 0 }"#,
+        r#"f(raw: int) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { _ = loop { initial i = 0; while i < 2; p[i] <- 1; i' = i + 1; }; 0 }; 0 }"#,
+    ] {
+        let mut i = Interner::new();
+        let (parsed, _, typed) = check_module_source(FileId(0), race_src, &mut i);
+        assert!(
+            parsed.errors.is_empty(),
+            "parse failed: {:?}",
+            parsed.errors
+        );
+        let has_law23_err = typed.diags.as_slice().iter().any(|d| {
+            d.headline.contains("commutes(DistinctKeys)") && d.headline.contains("is not permitted")
+        });
+        assert!(
+            has_law23_err,
+            "loop shadowing outer for-binder must fail DistinctKeys:\n{race_src}\ngot: {:?}",
+            typed.diags
+        );
+    }
+
+    // 2a rollback + 2b: outer param/local `i` and post-loop `for` push must succeed cleanly.
+    for ok_src in [
+        r#"f(raw: int, i: int) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { p[i] <- 1; 0 }; i }"#,
+        r#"f(raw: int) -> int | #ioError { i = 7; p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { p[i] <- 1; 0 }; i }"#,
+        r#"f(raw: int) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { _ = loop { initial i = 0; while i < 2; i' = i + 1; }; p[i] <- 1; 0 }; 0 }"#,
+    ] {
+        let mut i = Interner::new();
+        let (parsed, _, typed) = check_module_source(FileId(0), ok_src, &mut i);
+        assert!(
+            parsed.errors.is_empty(),
+            "parse failed: {:?}",
+            parsed.errors
+        );
+        assert!(
+            !typed.has_errors(),
+            "valid DistinctKeys with outer param/rollback must pass:\n{ok_src}\ngot: {:?}",
+            typed.diags
+        );
+    }
+
+    // 3a: finalized ZirModule retains real EdgeFacts (0 leaked ZirType::State), Perceus RC, and parity.
+    let scalar_src = r#"
+release_h(x: int) -> int = x + 1;
+main() -> int {
+    h = 42 with mustConsume(by: [release_h], else: "close");
+    release_h(h)
+}
+"#;
+    let mut isc = Interner::new();
+    let (_, _, _, elab_sc) = elaborate_module_source(FileId(0), scalar_src, &mut isc)?;
+    assert!(
+        elab_sc
+            .module
+            .edge_facts
+            .iter()
+            .all(|f| !matches!(f.ty, ZirType::State(_))),
+        "finalized scalar mustConsume ZirModule must have 0 leaked State(_) facts"
+    );
+    verify_rc_balance(&elab_sc.module, &elab_sc.rc_plan)?;
+    assert_eq!(assert_zir_kernel_parity(scalar_src)?.0, V::Int(43));
+
+    let heap_src = r#"
+release_arr(xs: [int]) -> int = xs.len();
+main() -> int {
+    h = [1, 2, 3] with mustConsume(by: [release_arr], else: "close");
+    release_arr(h)
+}
+"#;
+    let mut iheap = Interner::new();
+    let (_, _, _, elab_heap) = elaborate_module_source(FileId(0), heap_src, &mut iheap)?;
+    assert!(
+        elab_heap
+            .module
+            .edge_facts
+            .iter()
+            .all(|f| !matches!(f.ty, ZirType::State(_))),
+        "finalized heap mustConsume ZirModule must have 0 leaked State(_) facts"
+    );
+    let mut saw_rc_array_out = false;
+    for (nid, node) in elab_heap.module.nodes.iter_enumerated() {
+        if matches!(node.kind, NodeKind::Prim(PrimOp::TupleGet(0)))
+            && let Some(&out_vid) = elab_heap.module.node_outputs(nid).and_then(|o| o.first())
+            && let Some(fact) = elab_heap.module.edge_fact(out_vid)
+            && matches!(fact.ty, ZirType::Array(_))
+            && fact.needs_rc()
+        {
+            saw_rc_array_out = true;
+        }
+    }
+    assert!(
+        saw_rc_array_out,
+        "heap mustConsume TupleGet(0) must preserve RC-tracked Array EdgeFact"
+    );
+    verify_rc_balance(&elab_heap.module, &elab_heap.rc_plan)?;
+    assert_eq!(assert_zir_kernel_parity(heap_src)?.0, V::Int(3));
+
+    // 3b: multi-site same-name `h` with disjoint consumers + annotated local `Decl::Bind` leak.
+    let multi_ok = r#"
+close_a(x: int) -> int = x + 1;
+close_b(x: int) -> int = x + 2;
+f1() -> int { h = 40 with mustConsume(by: [close_a], else: "a"); close_a(h) }
+f2() -> int { h = 98 with mustConsume(by: [close_b], else: "b"); close_b(h) }
+main() -> int = f1() + f2();
+"#;
+    assert_eq!(assert_zir_kernel_parity(multi_ok)?.0, V::Int(141));
+
+    let multi_bad = r#"
+close_a(x: int) -> int = x + 1;
+close_b(x: int) -> int = x + 2;
+f1() -> int { h = 40 with mustConsume(by: [close_a], else: "a"); close_a(h) }
+f2() -> int { h = 98 with mustConsume(by: [close_b], else: "b"); close_a(h) }
+main() -> int = f1() + f2();
+"#;
+    let mut imb = Interner::new();
+    match elaborate_module_source(FileId(0), multi_bad, &mut imb) {
+        Err(ElabError::Zir(ZirError::PortStateViolation { reason, .. })) => {
+            assert!(reason.contains("unauthorized"), "got: {reason}");
+        }
+        other => {
+            return Err(format!("expected multi-site unauthorized error, got {other:?}").into());
+        }
+    }
+
+    let annot_local_leak = r#"
+release_h(x: int) -> int = x;
+main() -> int {
+    @inline h = 42 with mustConsume(by: [release_h], else: "close");
+    _ = h;
+    0
+}
+"#;
+    let mut ial = Interner::new();
+    match elaborate_module_source(FileId(0), annot_local_leak, &mut ial) {
+        Err(ElabError::Zir(ZirError::PortStateViolation { reason, .. })) => {
+            assert!(reason.contains("unconsumed"), "got: {reason}");
+        }
+        other => return Err(format!("expected annotated local leak error, got {other:?}").into()),
+    }
+    let mut inon = Interner::new();
+    let (p_non, r_non, t_non) = check_module_source(
+        FileId(0),
+        "main() -> int { _ = 1 with commutes(#none); 0 }\n",
+        &mut inon,
+    );
+    assert!(matches!(
+        zed_check::elab::lower_expr::lower_unit_to_zir(
+            &p_non.arena,
+            &p_non.top_decls,
+            &r_non,
+            &t_non,
+            &inon,
+        ),
+        Err(ElabError::UnsupportedExpr { .. })
+    ));
     Ok(())
 }

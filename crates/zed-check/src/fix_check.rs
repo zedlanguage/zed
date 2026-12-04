@@ -13,7 +13,10 @@
 //!   `while`/`until`/`break;` stop, explicit step-clock / `k >= 2` history
 //!   lookback, or non-monotone state update.
 
+mod acc;
 mod guards;
+mod orders;
+mod polarity;
 mod updates;
 
 use zed_hash::{FastHashMap, FastHashSet};
@@ -29,7 +32,8 @@ use crate::env::{TypeEnv, TypedUnit};
 use crate::infer::CheckInputs;
 use crate::rec::{push_decl_exprs, push_expr_children_with_owner};
 
-use self::updates::{VarDomainClass, classify_all_updates};
+use self::orders::{VarDomainClass, collect_monotone_fn_names};
+use self::updates::classify_all_updates;
 
 /// Stable diagnostic code reserved for explicit `fix`-order violations in
 /// downstream verification passes.
@@ -126,6 +130,17 @@ pub fn classify_loop_iteration_order(
     interner: &Interner,
     loop_expr: ExprId,
 ) -> FixClassification {
+    let monotone_fns = collect_monotone_fn_names(ast, interner);
+    classify_loop_with_monotone_fns(env, ast, interner, loop_expr, &monotone_fns)
+}
+
+fn classify_loop_with_monotone_fns(
+    env: &TypeEnv,
+    ast: &AstArena,
+    interner: &Interner,
+    loop_expr: ExprId,
+    monotone_fns: &FastHashSet<SymId>,
+) -> FixClassification {
     let span = ast.expr_span(loop_expr).unwrap_or_else(Span::synthetic);
     let summary = analyze_loop_syntax(ast, interner, loop_expr);
     let mut reasons = Vec::new();
@@ -136,7 +151,15 @@ pub fn classify_loop_iteration_order(
 
     let convergence_only_until = check_stops(ast, interner, &summary, &mut reasons);
     check_clock_and_history(ast, interner, loop_expr, &summary, &mut reasons);
-    let domain_class = classify_all_updates(env, ast, interner, &summary, &mut reasons);
+    let domain_class = classify_all_updates(
+        env,
+        ast,
+        interner,
+        loop_expr,
+        &summary,
+        monotone_fns,
+        &mut reasons,
+    );
 
     if !reasons.is_empty() {
         return FixClassification {
@@ -170,6 +193,7 @@ pub(crate) fn classify_unit_loops(
     inputs: &CheckInputs<'_>,
     top_decls: &[DeclId],
 ) {
+    let monotone_fns = collect_monotone_fn_names(inputs.ast, inputs.interner);
     let mut work: Vec<(ExprId, Option<zed_resolve::DefId>)> = Vec::new();
     for &decl_id in top_decls {
         push_decl_exprs(inputs.ast, decl_id, None, &mut work);
@@ -182,12 +206,12 @@ pub(crate) fn classify_unit_loops(
         push_expr_children_with_owner(inputs.ast, eid, owner, &mut work);
     }
     for loop_expr in loops {
-        let info = classify_loop_iteration_order(
+        let info = classify_loop_with_monotone_fns(
             env,
             inputs.ast,
-            inputs.resolved,
             inputs.interner,
             loop_expr,
+            &monotone_fns,
         );
         env.rec.fix_classifications.insert(loop_expr, info);
     }

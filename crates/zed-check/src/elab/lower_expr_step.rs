@@ -266,6 +266,7 @@ pub(crate) enum LowerStep {
     R3(Box<R3Step>),
     FinishStringInterp(crate::elab::lower_interp::ZirInterpStep),
     DiscardGuard(Box<crate::elab::lower_discard::DiscardGuardStep>),
+    FinishMustConsume(SymId, Span),
 }
 
 pub(crate) struct ZirLowerer<'a> {
@@ -290,6 +291,7 @@ pub(crate) struct ZirLowerer<'a> {
     pub(crate) block_returns: Vec<Option<ValueId>>,
     pub(crate) non_tail_depth: u32,
     pub(crate) overload_alias_defs: FastHashSet<DefId>,
+    pub(crate) must_consume_seeds: Vec<(ValueId, SymId)>,
     pub(crate) first_err: Option<ElabError>,
 }
 
@@ -322,6 +324,7 @@ impl<'a> ZirLowerer<'a> {
             block_returns: Vec::new(),
             non_tail_depth: 0,
             overload_alias_defs: FastHashSet::default(),
+            must_consume_seeds: Vec::new(),
             first_err: None,
         }
     }

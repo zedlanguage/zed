@@ -2,6 +2,10 @@
 //! indexing, membership (`in` / `not in`), concatenation, methods, and
 //! properties (`R3-01` Track B).
 
+mod patch;
+mod patch_fn;
+mod patch_splice;
+
 use zed_kernel::{MatchArm, Pattern, Prim, Term, TermId, Value};
 use zed_num::Int;
 use zed_span::Span;
@@ -252,67 +256,116 @@ fn enter_kmap_make(
     Ok(())
 }
 
+enum KCollPrimPlan {
+    Simple(Prim, bool, bool),
+    MapPatch(bool),
+    ArrayPatch(bool, bool),
+    ArraySplice(bool, bool, bool),
+    FnPatch(bool),
+}
+
+const fn plan_kcoll_prim(op: CollectionOp) -> KCollPrimPlan {
+    match op {
+        CollectionOp::ArrayGet => KCollPrimPlan::Simple(Prim::TupleGet, false, false),
+        CollectionOp::ArrayLen => KCollPrimPlan::Simple(Prim::ArrayLen, false, false),
+        CollectionOp::ArrayPush => KCollPrimPlan::Simple(Prim::ArrayPush, false, false),
+        CollectionOp::ArrayPop => KCollPrimPlan::Simple(Prim::ArrayPop, false, false),
+        CollectionOp::ArraySet => KCollPrimPlan::Simple(Prim::ArraySet, false, false),
+        CollectionOp::ArraySlice => KCollPrimPlan::Simple(Prim::ArraySlice, false, false),
+        CollectionOp::ArrayConcat => KCollPrimPlan::Simple(Prim::ArrayConcat, false, false),
+        CollectionOp::MapMake => KCollPrimPlan::Simple(Prim::MapMake, false, false),
+        CollectionOp::MapGet | CollectionOp::SetGet => {
+            KCollPrimPlan::Simple(Prim::MapGet, false, false)
+        }
+        CollectionOp::RangeGet => KCollPrimPlan::Simple(Prim::RangeGet, false, false),
+        CollectionOp::MapSet => KCollPrimPlan::Simple(Prim::MapSet, false, false),
+        CollectionOp::MapRemove => KCollPrimPlan::Simple(Prim::MapRemove, false, false),
+        CollectionOp::MapLen | CollectionOp::SetLen | CollectionOp::RangeLen => {
+            KCollPrimPlan::Simple(Prim::Count, false, false)
+        }
+        CollectionOp::MapContains | CollectionOp::SetContains => {
+            KCollPrimPlan::Simple(Prim::ContainsKey, true, false)
+        }
+        CollectionOp::MapNotContains | CollectionOp::SetNotContains => {
+            KCollPrimPlan::Simple(Prim::ContainsKey, true, true)
+        }
+        CollectionOp::RangeContains => KCollPrimPlan::Simple(Prim::RangeContains, false, false),
+        CollectionOp::RangeNotContains => KCollPrimPlan::Simple(Prim::RangeContains, false, true),
+        CollectionOp::MapKeys => KCollPrimPlan::Simple(Prim::MapKeys, false, false),
+        CollectionOp::MapValues => KCollPrimPlan::Simple(Prim::MapValues, false, false),
+        CollectionOp::SetMake => KCollPrimPlan::Simple(Prim::SetMake, false, false),
+        CollectionOp::SetInsert => KCollPrimPlan::Simple(Prim::SetInsert, false, false),
+        CollectionOp::SetRemove => KCollPrimPlan::Simple(Prim::SetRemove, false, false),
+        CollectionOp::SetUnion => KCollPrimPlan::Simple(Prim::SetUnion, false, false),
+        CollectionOp::SetInter => KCollPrimPlan::Simple(Prim::SetInter, false, false),
+        CollectionOp::SetDiff => KCollPrimPlan::Simple(Prim::SetDiff, false, false),
+        CollectionOp::BytesMake => KCollPrimPlan::Simple(Prim::BytesMake, false, false),
+        CollectionOp::BytesGet => KCollPrimPlan::Simple(Prim::BytesGet, false, false),
+        CollectionOp::BytesLen => KCollPrimPlan::Simple(Prim::BytesLen, false, false),
+        CollectionOp::BytesSlice => KCollPrimPlan::Simple(Prim::BytesSlice, false, false),
+        CollectionOp::BytesConcat => KCollPrimPlan::Simple(Prim::BytesConcat, false, false),
+        CollectionOp::RangeSlice => KCollPrimPlan::Simple(Prim::RangeSlice, false, false),
+        CollectionOp::SeqMake => KCollPrimPlan::Simple(Prim::SeqMake, false, false),
+        CollectionOp::SeqConcat => KCollPrimPlan::Simple(Prim::SeqConcat, false, false),
+        CollectionOp::SeqRangeSummary => KCollPrimPlan::Simple(Prim::SeqRangeSummary, false, false),
+        CollectionOp::MapPatch { ranked } => KCollPrimPlan::MapPatch(ranked),
+        CollectionOp::ArrayPatch { ranked, check_oob } => {
+            KCollPrimPlan::ArrayPatch(ranked, check_oob)
+        }
+        CollectionOp::ArraySplice {
+            ranked,
+            array_edits,
+            check_oob,
+        } => KCollPrimPlan::ArraySplice(ranked, array_edits, check_oob),
+        CollectionOp::FnPatch { ranked } => KCollPrimPlan::FnPatch(ranked),
+    }
+}
+
 fn emit_kcoll_prim(
     ctx: &mut KernelLowerer<'_>,
     op: CollectionOp,
     mut args: Vec<TermId>,
     span: Span,
 ) -> TermId {
-    let (prim, swap_contains, negated) = match op {
-        CollectionOp::ArrayGet => (Prim::TupleGet, false, false),
-        CollectionOp::ArrayLen => (Prim::ArrayLen, false, false),
-        CollectionOp::ArrayPush => (Prim::ArrayPush, false, false),
-        CollectionOp::ArrayPop => (Prim::ArrayPop, false, false),
-        CollectionOp::ArraySet => (Prim::ArraySet, false, false),
-        CollectionOp::ArraySlice => (Prim::ArraySlice, false, false),
-        CollectionOp::ArrayConcat => (Prim::ArrayConcat, false, false),
-        CollectionOp::MapMake => (Prim::MapMake, false, false),
-        CollectionOp::MapGet | CollectionOp::SetGet => (Prim::MapGet, false, false),
-        CollectionOp::RangeGet => (Prim::RangeGet, false, false),
-        CollectionOp::MapSet => (Prim::MapSet, false, false),
-        CollectionOp::MapRemove => (Prim::MapRemove, false, false),
-        CollectionOp::MapLen | CollectionOp::SetLen | CollectionOp::RangeLen => {
-            (Prim::Count, false, false)
+    match plan_kcoll_prim(op) {
+        KCollPrimPlan::Simple(prim, swap_contains, negated) => {
+            // Kernel `Prim::ContainsKey` takes `(key, collection)` whereas internal order is `(collection, key)`.
+            if swap_contains && args.len() == 2 {
+                args.swap(0, 1);
+            }
+            let inner = ctx.arena.alloc_spanned(Term::Prim { prim, args }, span);
+            if negated {
+                ctx.arena.alloc_spanned(
+                    Term::Prim {
+                        prim: Prim::Not,
+                        args: vec![inner],
+                    },
+                    span,
+                )
+            } else {
+                inner
+            }
         }
-        CollectionOp::MapContains | CollectionOp::SetContains => (Prim::ContainsKey, true, false),
-        CollectionOp::MapNotContains | CollectionOp::SetNotContains => {
-            (Prim::ContainsKey, true, true)
+        KCollPrimPlan::MapPatch(ranked) => {
+            patch::emit_kmap_patch(ctx, args[0], args[1], ranked, span)
         }
-        CollectionOp::RangeContains => (Prim::RangeContains, false, false),
-        CollectionOp::RangeNotContains => (Prim::RangeContains, false, true),
-        CollectionOp::MapKeys => (Prim::MapKeys, false, false),
-        CollectionOp::MapValues => (Prim::MapValues, false, false),
-        CollectionOp::SetMake => (Prim::SetMake, false, false),
-        CollectionOp::SetInsert => (Prim::SetInsert, false, false),
-        CollectionOp::SetRemove => (Prim::SetRemove, false, false),
-        CollectionOp::SetUnion => (Prim::SetUnion, false, false),
-        CollectionOp::SetInter => (Prim::SetInter, false, false),
-        CollectionOp::SetDiff => (Prim::SetDiff, false, false),
-        CollectionOp::BytesMake => (Prim::BytesMake, false, false),
-        CollectionOp::BytesGet => (Prim::BytesGet, false, false),
-        CollectionOp::BytesLen => (Prim::BytesLen, false, false),
-        CollectionOp::BytesSlice => (Prim::BytesSlice, false, false),
-        CollectionOp::BytesConcat => (Prim::BytesConcat, false, false),
-        CollectionOp::RangeSlice => (Prim::RangeSlice, false, false),
-        CollectionOp::SeqMake => (Prim::SeqMake, false, false),
-        CollectionOp::SeqConcat => (Prim::SeqConcat, false, false),
-        CollectionOp::SeqRangeSummary => (Prim::SeqRangeSummary, false, false),
-    };
-    // Kernel `Prim::ContainsKey` takes `(key, collection)` whereas internal order is `(collection, key)`.
-    if swap_contains && args.len() == 2 {
-        args.swap(0, 1);
-    }
-    let inner = ctx.arena.alloc_spanned(Term::Prim { prim, args }, span);
-    if negated {
-        ctx.arena.alloc_spanned(
-            Term::Prim {
-                prim: Prim::Not,
-                args: vec![inner],
-            },
-            span,
-        )
-    } else {
-        inner
+        KCollPrimPlan::ArrayPatch(ranked, check_oob) => {
+            patch::emit_karray_patch(ctx, args[0], args[1], ranked, check_oob, span)
+        }
+        KCollPrimPlan::ArraySplice(ranked, array_edits, check_oob) => {
+            patch_splice::emit_karray_splice(
+                ctx,
+                args[0],
+                args[1],
+                ranked,
+                array_edits,
+                check_oob,
+                span,
+            )
+        }
+        KCollPrimPlan::FnPatch(ranked) => {
+            patch::emit_kfn_patch(ctx, args[0], args[1], ranked, span)
+        }
     }
 }
 

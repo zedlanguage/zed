@@ -6,7 +6,7 @@
 //! BKN07 rank synthesis, `zed-domains` UTVPI refutation proving — zero native
 //! AST recursion, zero exponential closure, `#![forbid(unsafe_code)]`).
 
-mod annots;
+pub(crate) mod annots;
 mod bkn07;
 mod catalog;
 pub(crate) mod facts;
@@ -15,8 +15,9 @@ mod facts_expr;
 mod facts_pat;
 pub(crate) mod loops;
 mod numeric;
-mod numeric_expr;
+pub(crate) mod numeric_expr;
 mod numeric_measure;
+mod scopes;
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
@@ -323,33 +324,57 @@ pub(crate) fn analyze_unit_termination(
             non_total_by_def.entry(owner).or_default().push(*site);
         }
     }
+    let all_callables = scopes::collect_all_callable_decls(inputs.ast, top_decls);
+    let mut pending_locals: Vec<DeclId> = Vec::new();
+    analyze_callable_sccs(
+        env,
+        inputs,
+        &all_callables,
+        unit_flags,
+        fuel_exhaust_sym,
+        &mut non_total_by_def,
+        &mut pending_locals,
+    );
+    scopes::analyze_non_fn_top_decls(
+        env,
+        inputs,
+        top_decls,
+        unit_flags,
+        fuel_exhaust_sym,
+        &mut non_total_by_def,
+        &mut pending_locals,
+    );
+    scopes::analyze_annotated_local_decls(
+        env,
+        inputs,
+        pending_locals,
+        unit_flags,
+        fuel_exhaust_sym,
+        &mut non_total_by_def,
+    );
+}
 
-    let sccs = order_top_decls_sccs(inputs.ast, top_decls, inputs.resolved);
+/// Decomposes `decls` into callee-first Tarjan SCCs and runs the closed 6-entry
+/// termination catalog across every callable SCC (`top-level` and `block-local`).
+pub(super) fn analyze_callable_sccs(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    decls: &[DeclId],
+    unit_flags: annots::UnitTermFlags,
+    fuel_exhaust_sym: SymId,
+    non_total_by_def: &mut FastHashMap<DefId, Vec<NonTotalCallSite>>,
+    pending_locals: &mut Vec<DeclId>,
+) {
+    let sccs = order_top_decls_sccs(inputs.ast, decls, inputs.resolved);
     for scc in &sccs {
-        let mut scc_set: FastHashSet<DefId> = FastHashSet::default();
-        let mut extracted = Vec::new();
-        for &decl_idx in &scc.decl_indices {
-            let raw_decl = top_decls[decl_idx];
-            let (inner_decl, annots) = extract_decl_annots(
-                env,
-                inputs.ast,
-                inputs.interner,
-                raw_decl,
-                unit_flags,
-                fuel_exhaust_sym,
-            );
-            let Some(body) = callable_body(inputs.ast, inner_decl) else {
-                continue;
-            };
-            let Some(def_id) = inputs.resolved.decl_def(inner_decl) else {
-                continue;
-            };
-            if !env.fn_sigs.contains_key(&def_id) {
-                continue;
-            }
-            scc_set.insert(def_id);
-            extracted.push((def_id, body, annots));
-        }
+        let (scc_set, extracted) = extract_scc_callables(
+            env,
+            inputs,
+            decls,
+            &scc.decl_indices,
+            unit_flags,
+            fuel_exhaust_sym,
+        );
         if extracted.is_empty() {
             continue;
         }
@@ -377,6 +402,7 @@ pub(crate) fn analyze_unit_termination(
                 scc_measures: &scc_measures,
             };
             let analysis = analyze_fn_body(env, inputs, &spec);
+            pending_locals.extend(analysis.annotated_local_decls.iter().copied());
             let neg_rec_calls = non_total_by_def.remove(&def_id).unwrap_or_default();
             members.push(SccMemberData {
                 def_id,
@@ -388,6 +414,44 @@ pub(crate) fn analyze_unit_termination(
         }
         classify_scc(env, inputs, scc.is_recursive, members);
     }
+}
+
+fn extract_scc_callables(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    decls: &[DeclId],
+    indices: &[usize],
+    unit_flags: annots::UnitTermFlags,
+    fuel_exhaust_sym: SymId,
+) -> (
+    FastHashSet<DefId>,
+    Vec<(DefId, ExprId, annots::DeclTermAnnots)>,
+) {
+    let mut scc_set: FastHashSet<DefId> = FastHashSet::default();
+    let mut extracted = Vec::new();
+    for &decl_idx in indices {
+        let raw_decl = decls[decl_idx];
+        let (inner_decl, annots) = extract_decl_annots(
+            env,
+            inputs.ast,
+            inputs.interner,
+            raw_decl,
+            unit_flags,
+            fuel_exhaust_sym,
+        );
+        let Some(body) = callable_body(inputs.ast, inner_decl) else {
+            continue;
+        };
+        let Some(def_id) = inputs.resolved.decl_def(inner_decl) else {
+            continue;
+        };
+        if !env.fn_sigs.contains_key(&def_id) || env.termination.verdicts.contains_key(&def_id) {
+            continue;
+        }
+        scc_set.insert(def_id);
+        extracted.push((def_id, body, annots));
+    }
+    (scc_set, extracted)
 }
 
 fn callable_body(ast: &zed_syntax::ast::AstArena, decl_id: DeclId) -> Option<ExprId> {

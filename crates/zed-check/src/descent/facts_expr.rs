@@ -11,7 +11,7 @@ use zed_syntax::ast::{
 };
 
 use self::alloc_ops::{
-    is_builtin_combinator_fn, is_fold_eligible_ty, is_heap_allocating_coll_op,
+    collect_bind_names, is_builtin_combinator_fn, is_fold_eligible_ty, is_heap_allocating_coll_op,
     is_heap_allocating_method_name,
 };
 use crate::descent::facts::{BodyWalker, WalkOp, push_args, push_non_tail};
@@ -309,9 +309,17 @@ impl BodyWalker<'_> {
             }
             Expr::WithFacet {
                 base: receiver,
+                facet,
                 args,
-                ..
             } => {
+                if matches!(
+                    self.inputs.interner.resolve(*facet),
+                    Some("measure" | "decreases")
+                ) && args.len() == 1
+                    && let Some(m_expr) = args[0].value
+                {
+                    self.record_loop_measure(*receiver, m_expr);
+                }
                 push_args(args, stack);
                 push_non_tail(*receiver, stack);
             }
@@ -338,9 +346,15 @@ impl BodyWalker<'_> {
         }
     }
 
-    pub(crate) fn visit_local_decl(&mut self, mut did: DeclId, stack: &mut Vec<WalkOp>) {
-        while let Some(Decl::Annotated { decl, .. }) = self.inputs.ast.decl(did) {
-            did = *decl;
+    pub(crate) fn visit_local_decl(&mut self, raw_did: DeclId, stack: &mut Vec<WalkOp>) {
+        let (did, has_term_annot, measure_expr) = self.unwrap_local_decl_annots(raw_did);
+        if has_term_annot
+            || matches!(
+                self.inputs.ast.decl(did),
+                Some(Decl::Function { .. } | Decl::Method { .. })
+            )
+        {
+            self.out.annotated_local_decls.push(raw_did);
         }
         match self.inputs.ast.decl(did) {
             Some(Decl::Function { params, body, .. } | Decl::Method { params, body, .. }) => {
@@ -364,6 +378,9 @@ impl BodyWalker<'_> {
                 }
             }
             Some(Decl::Bind { targets, value, .. }) => {
+                if let Some(m_expr) = measure_expr {
+                    self.record_loop_measure(*value, m_expr);
+                }
                 self.push_bind_targets(targets, *value, stack);
             }
             Some(Decl::IndexedDef {
@@ -375,6 +392,35 @@ impl BodyWalker<'_> {
             }) => self.push_indexed_def(*name, keys, *value, boundaries, stack),
             Some(Decl::Expr(value) | Decl::Push { value, .. }) => push_non_tail(*value, stack),
             _ => {}
+        }
+    }
+
+    fn unwrap_local_decl_annots(&self, mut did: DeclId) -> (DeclId, bool, Option<ExprId>) {
+        let (mut has_term, mut measure) = (false, None);
+        while let Some(Decl::Annotated { annots, decl }) = self.inputs.ast.decl(did) {
+            for a in annots {
+                match self.inputs.interner.resolve(a.name) {
+                    Some("total" | "preallocated" | "fuel") => has_term = true,
+                    Some("measure" | "decreases") => {
+                        has_term = true;
+                        if a.args.len() == 1 {
+                            measure = a.args[0].value;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            did = *decl;
+        }
+        (did, has_term, measure)
+    }
+
+    fn record_loop_measure(&mut self, mut cur: ExprId, m_expr: ExprId) {
+        while let Some(Expr::WithFacet { base, .. }) = self.inputs.ast.expr(cur) {
+            cur = *base;
+        }
+        if matches!(self.inputs.ast.expr(cur), Some(Expr::Loop { .. })) {
+            self.out.loop_measures.insert(cur, m_expr);
         }
     }
 
@@ -413,14 +459,7 @@ impl BodyWalker<'_> {
             push_non_tail(g, stack);
         }
         for g in gens.iter().rev() {
-            let names: Vec<SymId> = g
-                .binders
-                .iter()
-                .filter_map(|b| match b {
-                    BindTarget::Name(s) => Some(*s),
-                    BindTarget::Wild => None,
-                })
-                .collect();
+            let names = collect_bind_names(&g.binders);
             if !names.is_empty() {
                 self.count_distinct_binders(&names);
                 stack.push(WalkOp::ShadowSyms(names));
@@ -439,13 +478,7 @@ impl BodyWalker<'_> {
         if let [BindTarget::Name(sym)] = targets {
             stack.push(WalkOp::BindLocal { sym: *sym, value });
         } else {
-            let names: Vec<SymId> = targets
-                .iter()
-                .filter_map(|t| match t {
-                    BindTarget::Name(s) => Some(*s),
-                    BindTarget::Wild => None,
-                })
-                .collect();
+            let names = collect_bind_names(targets);
             if !names.is_empty() {
                 self.count_distinct_binders(&names);
                 stack.push(WalkOp::ShadowSyms(names));

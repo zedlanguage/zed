@@ -10,9 +10,31 @@ use zed_types::has_atoms;
 
 use crate::elab::ElabError;
 use crate::elab::kernel_bridge::KernelLowerer;
-use crate::elab::kernel_bridge_step::{drain_terms, pop_term};
+use crate::elab::kernel_bridge_step::{KStep, drain_terms, pop_term};
+use crate::ports_consume::{parse_must_consume_facet, unwrap_facet_chain};
 use crate::record::WithNode;
 use crate::record_ctor::build_with_tree;
+
+pub(crate) fn enter_kmust_consume(
+    ctx: &KernelLowerer<'_>,
+    eid: ExprId,
+    span: Span,
+    work: &mut Vec<KStep>,
+) -> Result<(), ElabError> {
+    if !matches!(
+        parse_must_consume_facet(ctx.ast, eid, SymId(0), ctx.interner),
+        Ok(Some(_))
+    ) {
+        return Err(ElabError::UnsupportedExpr {
+            kind: "non-R1 kernel expression",
+            span,
+        });
+    }
+    let mut ignored = Vec::new();
+    let base = unwrap_facet_chain(ctx.ast, eid, &mut ignored);
+    work.push(KStep::EnterExpr(base));
+    Ok(())
+}
 
 pub(crate) fn finish_kwith(
     ctx: &mut KernelLowerer<'_>,

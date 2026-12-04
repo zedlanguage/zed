@@ -11,7 +11,7 @@ use zed_intern::SymId;
 use zed_num::Int;
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{CallArg, Expr, ExprId, Stmt};
+use zed_syntax::ast::{CallArg, DeclId, Expr, ExprId, Stmt};
 
 use crate::descent::facts_call::detect_local_fn_cycle;
 use crate::descent::facts_pat::{SubtermFact, extract_param_interval, is_structural_descent_type};
@@ -40,6 +40,8 @@ pub(crate) struct FnBodyAnalysis {
     pub(crate) param_lower_bounds: FastHashMap<usize, Int>,
     pub(crate) measure_verified: Option<bool>,
     pub(crate) measure_origins: Vec<DescentOrigin>,
+    pub(crate) loop_measures: FastHashMap<ExprId, ExprId>,
+    pub(crate) annotated_local_decls: Vec<DeclId>,
 }
 
 /// Inputs describing the callable currently being analyzed.

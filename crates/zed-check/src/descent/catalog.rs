@@ -6,7 +6,7 @@ mod diag;
 use zed_diag::DiagDoc;
 use zed_intern::Interner;
 use zed_num::Int;
-use zed_resolve::DefId;
+use zed_resolve::{DefId, DefKind, ResolvedUnit};
 
 use self::diag::{check_fuel_return_type, emit_verdict_diagnostics};
 use crate::call_bound::{MemoryVerdict, static_frame_bytes, synthesize_call_and_memory_bounds};
@@ -69,9 +69,11 @@ pub(crate) fn classify_scc(
     let mut staged: Vec<(SccMemberData<'_>, LoopBoundSummary, EndingVerdict)> =
         Vec::with_capacity(scc_len);
     for member in members {
-        let loop_sum = verify_member_loops(env, inputs, &member.analysis);
+        let decl_measure = member.annots.measure.map(|(e, _)| e);
+        let loop_sum = verify_member_loops(env, inputs, &member.analysis, decl_measure);
         let ending = decide_ending_verdict(
             env,
+            inputs.resolved,
             &member,
             is_recursive,
             scc_len,
@@ -198,8 +200,13 @@ fn callee_static_bytes(table: &crate::descent::TerminationTable, callees: &[DefI
     Some(max_bytes)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verdict decision threads env, resolved unit, member data, SCC metadata, BKN07 ranking, and loop summary"
+)]
 fn decide_ending_verdict(
     env: &mut TypeEnv,
+    resolved: &ResolvedUnit,
     member: &SccMemberData<'_>,
     is_recursive_scc: bool,
     scc_len: usize,
@@ -213,7 +220,7 @@ fn decide_ending_verdict(
             || !member.analysis.loop_exprs.is_empty()
             || !member.analysis.for_exprs.is_empty();
         check_fuel_return_type(env, member, atom, consumes_fuel);
-        if let Some(early) = check_non_total_prerequisites(env, member, loop_sum, true) {
+        if let Some(early) = check_non_total_prerequisites(env, resolved, member, loop_sum, true) {
             return early;
         }
         return EndingVerdict::FuelBounded {
@@ -221,7 +228,7 @@ fn decide_ending_verdict(
             exhaust_atom: atom,
         };
     }
-    if let Some(early) = check_non_total_prerequisites(env, member, loop_sum, false) {
+    if let Some(early) = check_non_total_prerequisites(env, resolved, member, loop_sum, false) {
         return early;
     }
     if !is_recursive_scc || scc_graphs.is_empty() {
@@ -239,6 +246,7 @@ fn decide_ending_verdict(
 
 fn check_non_total_prerequisites(
     env: &TypeEnv,
+    resolved: &ResolvedUnit,
     member: &SccMemberData<'_>,
     loop_sum: LoopBoundSummary,
     has_fuel: bool,
@@ -266,7 +274,13 @@ fn check_non_total_prerequisites(
             reason: CycleWitnessReason::IndirectCall { call_expr, span },
         }));
     }
-    if let Some(callee) = member.analysis.local_rec_cycle {
+    if let Some(callee) = member.analysis.local_rec_cycle
+        && !env
+            .termination
+            .verdicts
+            .get(&callee)
+            .is_some_and(|cv| matches!(cv.ending, EndingVerdict::AlwaysEnds(_)))
+    {
         return Some(EndingVerdict::Unproved(CycleWitness {
             cycle_defs: vec![member.def_id, callee],
             call_sites: member.analysis.intra_scc_calls.clone(),
@@ -288,9 +302,17 @@ fn check_non_total_prerequisites(
         }));
     }
     for &callee in &member.analysis.external_callees {
-        if let Some(cv) = env.termination.verdicts.get(&callee)
-            && matches!(cv.ending, EndingVerdict::Unproved(_))
-        {
+        let missing_verdict = !env.termination.verdicts.contains_key(&callee)
+            && env.fn_sigs.get(&callee).is_some_and(|s| !s.is_prelude)
+            && resolved
+                .def(callee)
+                .is_some_and(|d| matches!(d.kind, DefKind::Func | DefKind::Method { .. }));
+        let unproved = env
+            .termination
+            .verdicts
+            .get(&callee)
+            .is_some_and(|cv| matches!(cv.ending, EndingVerdict::Unproved(_)));
+        if unproved || missing_verdict {
             return Some(EndingVerdict::Unproved(CycleWitness {
                 cycle_defs: vec![member.def_id, callee],
                 call_sites: member.analysis.intra_scc_calls.clone(),

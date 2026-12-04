@@ -3,21 +3,23 @@
 //! decreasing numeric variant / step-clock bound) and `Expr::For` (finite domain).
 
 mod fix_height;
+mod variant;
+mod variant_extract;
+mod variant_fp;
+mod variant_linear;
 
-use zed_hash::{FastHashMap, FastHashSet};
+use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
-use zed_num::Int;
 use zed_span::Span;
 use zed_syntax::ast::{
     AstArena, BinOp, DisplayExpr, Expr, ExprId, InitTarget, LoopSyntaxSummary, RangeKind, Stmt,
-    StmtId, analyze_loop_syntax, is_primed_name,
+    analyze_loop_syntax, is_primed_name,
 };
 
 use self::fix_height::is_finite_height_fix_loop;
-use crate::descent::annots::const_eval_int;
+use self::variant::verify_multi_var_loop_variant;
 use crate::descent::facts::FnBodyAnalysis;
 use crate::descent::facts_pat::is_finite_collection_ty;
-use crate::descent::numeric_expr::{AffineExpr, extract_affine_expr};
 use crate::env::TypeEnv;
 use crate::fix_check::IterationOrder;
 use crate::infer::CheckInputs;
@@ -43,15 +45,25 @@ pub(crate) fn verify_member_loops(
     env: &TypeEnv,
     inputs: &CheckInputs<'_>,
     analysis: &FnBodyAnalysis,
+    decl_measure: Option<ExprId>,
 ) -> LoopBoundSummary {
     let mut out = LoopBoundSummary::default();
+    let single_loop_fallback = (analysis.loop_exprs.len() == 1)
+        .then_some(decl_measure)
+        .flatten();
     for &loop_eid in &analysis.loop_exprs {
         let span = inputs
             .ast
             .expr_span(loop_eid)
             .unwrap_or_else(Span::synthetic);
         let meta = collect_loop_meta(inputs.ast, inputs.interner, loop_eid);
-        if let Some(cls) = env.rec.fix_classifications.get(&loop_eid)
+        let explicit_measure = analysis
+            .loop_measures
+            .get(&loop_eid)
+            .copied()
+            .or(single_loop_fallback);
+        if explicit_measure.is_none()
+            && let Some(cls) = env.rec.fix_classifications.get(&loop_eid)
             && let IterationOrder::Fix(domain) = cls.order
             && is_finite_height_fix_loop(env, inputs.ast, inputs.interner, &meta, domain)
         {
@@ -59,7 +71,13 @@ pub(crate) fn verify_member_loops(
             out.fix_loops += 1;
             continue;
         }
-        match check_gen_loop_variant(inputs.ast, inputs.interner, loop_eid, &meta) {
+        match check_gen_loop_variant(
+            inputs.ast,
+            inputs.interner,
+            loop_eid,
+            &meta,
+            explicit_measure,
+        ) {
             Some(is_log) => {
                 out.bounded_loops += 1;
                 out.has_log_loop |= is_log;
@@ -148,6 +166,7 @@ fn check_gen_loop_variant(
     interner: &Interner,
     loop_eid: ExprId,
     meta: &LoopMeta,
+    explicit_measure: Option<ExprId>,
 ) -> Option<bool> {
     let Expr::Loop { step_var, body } = ast.expr(loop_eid)? else {
         return None;
@@ -158,7 +177,8 @@ fn check_gen_loop_variant(
     };
     let top_stops = collect_top_stops(ast, top_stmts);
 
-    if let Some(t_sym) = *step_var
+    if explicit_measure.is_none()
+        && let Some(t_sym) = *step_var
         && !meta.step_locals.contains(&t_sym)
         && top_stops.iter().any(|&(kind, cond)| {
             stop_bounds_dir(ast, interner, cond, kind, t_sym, &meta.variant_syms, true)
@@ -167,77 +187,7 @@ fn check_gen_loop_variant(
         return Some(false);
     }
 
-    let top_stmt_set: FastHashSet<StmtId> = top_stmts.iter().copied().collect();
-    let mut update_counts: FastHashMap<SymId, usize> = FastHashMap::default();
-    for u in &meta.summary.gen_updates {
-        if let Some(sym) = u.base_sym {
-            *update_counts.entry(sym).or_insert(0) += 1;
-        }
-    }
-    for upd in &meta.summary.gen_updates {
-        let (Some(base_sym), Some(sid)) = (upd.base_sym, upd.stmt) else {
-            continue;
-        };
-        if !meta.initialized.contains(&base_sym) || meta.step_locals.contains(&base_sym) {
-            continue;
-        }
-        if !top_stmt_set.contains(&sid) || update_counts.get(&base_sym) != Some(&1) {
-            continue;
-        }
-        let Some(Stmt::Bind { value, .. }) = ast.stmt(sid) else {
-            continue;
-        };
-        if let Some(is_log) = classify_update_variant(
-            ast,
-            interner,
-            *value,
-            base_sym,
-            &top_stops,
-            &meta.variant_syms,
-        ) {
-            return Some(is_log);
-        }
-    }
-    None
-}
-
-fn classify_update_variant(
-    ast: &AstArena,
-    interner: &Interner,
-    rhs: ExprId,
-    base_sym: SymId,
-    top_stops: &[(TopStopKind, ExprId)],
-    variant_syms: &FastHashSet<SymId>,
-) -> Option<bool> {
-    match extract_affine_expr(ast, interner, rhs)? {
-        AffineExpr::VarOffset { var, offset }
-            if var == base_sym
-                && offset != Int::zero()
-                && top_stops.iter().any(|&(kind, cond)| {
-                    stop_bounds_dir(
-                        ast,
-                        interner,
-                        cond,
-                        kind,
-                        base_sym,
-                        variant_syms,
-                        offset > Int::zero(),
-                    )
-                }) =>
-        {
-            Some(false)
-        }
-        AffineExpr::IntDiv { var, divisor }
-            if var == base_sym
-                && divisor >= 2
-                && top_stops.iter().any(|&(kind, cond)| {
-                    stop_bounds_positive_floor(ast, interner, cond, kind, base_sym)
-                }) =>
-        {
-            Some(true)
-        }
-        _ => None,
-    }
+    verify_multi_var_loop_variant(ast, interner, top_stmts, &top_stops, meta, explicit_measure)
 }
 
 fn collect_top_stops(
@@ -285,48 +235,6 @@ fn stop_bounds_dir(
     }
 }
 
-/// Halving `k' = k div d` (`d >= 2`) only strictly decreases when the loop stop
-/// enforces a strictly positive floor (`while k > c` with `c >= 0`,
-/// `while k >= c` with `c >= 1`, `until k <= c` with `c >= 0`, or `until k < c`
-/// with `c >= 1`).
-fn stop_bounds_positive_floor(
-    ast: &AstArena,
-    interner: &Interner,
-    cond: ExprId,
-    kind: TopStopKind,
-    var: SymId,
-) -> bool {
-    let Some(Expr::Binary { op, lhs, rhs }) = ast.expr(cond) else {
-        return false;
-    };
-    let (var_on_lhs, other) = if expr_is_var_or_primed(ast, interner, *lhs, var) {
-        (true, *rhs)
-    } else if expr_is_var_or_primed(ast, interner, *rhs, var) {
-        (false, *lhs)
-    } else {
-        return false;
-    };
-    let Some(bound) = const_eval_int(ast, interner, other) else {
-        return false;
-    };
-    let strict_op = match (kind, var_on_lhs, op) {
-        (TopStopKind::While, true, BinOp::Gt)
-        | (TopStopKind::While, false, BinOp::Lt)
-        | (TopStopKind::Until, true, BinOp::Le)
-        | (TopStopKind::Until, false, BinOp::Ge) => Some(true),
-        (TopStopKind::While, true, BinOp::Ge)
-        | (TopStopKind::While, false, BinOp::Le)
-        | (TopStopKind::Until, true, BinOp::Lt)
-        | (TopStopKind::Until, false, BinOp::Gt) => Some(false),
-        _ => None,
-    };
-    match strict_op {
-        Some(true) => bound >= Int::zero(),
-        Some(false) => bound >= Int::one(),
-        None => false,
-    }
-}
-
 fn expr_is_var_or_primed(ast: &AstArena, interner: &Interner, eid: ExprId, base: SymId) -> bool {
     match ast.expr(eid) {
         Some(Expr::Name(s)) => *s == base || is_primed_name(interner, *s) == Some(base),
@@ -371,6 +279,12 @@ pub(super) fn expr_is_loop_invariant(
             } => {
                 stack.push(*lhs);
                 stack.push(*rhs);
+            }
+            Expr::Else { expr, arms } => {
+                stack.push(*expr);
+                for arm in arms {
+                    stack.push(arm.body);
+                }
             }
             _ => return false,
         }

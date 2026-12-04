@@ -12,6 +12,9 @@ use zed_types::{
 
 use crate::atom_bubble::merge_operand_atoms;
 use crate::calls::ResolvedCallArg;
+use crate::coll_ops::patch_splice::{
+    check_array_patch, check_array_splice, check_fn_patch, check_map_patch,
+};
 use crate::coll_ops::{CollectionOp, check_key_type, miss_atom_ty};
 use crate::coll_seq::{
     check_bytes_method, check_range_method, check_slice_args, classify_homogeneous_coll_union,
@@ -46,17 +49,23 @@ pub(crate) fn try_check_coll_method(
             check_array_method(env, interner, call_id, mname, elem, len, rest, span)?
         }
         TypeNode::Morphism {
-            permission, val, ..
+            guarantee,
+            permission,
+            val,
+            ..
         } => check_map_method(
             env,
             interner,
             call_id,
             mname,
             pure_r,
-            (permission, val),
+            (guarantee, permission, val),
             rest,
             span,
         )?,
+        TypeNode::Fn { params, ret } if mname == "patch" && params.len() == 1 => {
+            check_fn_patch(env, interner, call_id, params[0], ret, rest, span)
+        }
         TypeNode::Set(elem) => check_set_method(env, interner, call_id, mname, elem, rest, span)?,
         TypeNode::Bytes => check_bytes_method(env, interner, call_id, mname, rest, span)?,
         TypeNode::Range { elem, .. } => {
@@ -145,6 +154,12 @@ fn check_array_method(
             env.coll_ops.insert(call_id, CollectionOp::ArraySlice);
             Some((atoms, env.arena.array(elem)))
         }
+        "patch" => Some(check_array_patch(
+            env, interner, call_id, elem, len, args, span,
+        )),
+        "splice" => Some(check_array_splice(
+            env, interner, call_id, elem, len, args, span,
+        )),
         "concat" | "rangeSummary" => Some(check_array_seq_method(
             env, interner, call_id, name, elem, args, span,
         )),
@@ -278,12 +293,21 @@ fn check_map_method(
     call_id: ExprId,
     name: &str,
     recv_ty: TypeId,
-    parts: (TypeId, TypeId),
+    parts: (TypeId, TypeId, TypeId),
     args: &[ResolvedCallArg],
     span: Span,
 ) -> Option<(Vec<TypeId>, TypeId)> {
-    let (perm, val) = parts;
+    let (guarantee, perm, val) = parts;
     match name {
+        "patch" => Some(check_map_patch(
+            env,
+            interner,
+            call_id,
+            recv_ty,
+            (guarantee, perm, val),
+            args,
+            span,
+        )),
         "get" => Some(check_map_get(env, call_id, recv_ty, val, args, span)),
         "set" => {
             if !expect_arity(env, name, 2, args.len(), span) {

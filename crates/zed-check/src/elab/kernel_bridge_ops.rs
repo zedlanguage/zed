@@ -214,6 +214,9 @@ fn lower_kctrl_expr(
             enter_kselected_call(ctx, eid, None, &args, span, work)
         }
         Expr::Else { .. } | Expr::Match { .. } => lower_kelse_or_match(ctx, expr, span, work),
+        Expr::WithFacet { .. } => {
+            crate::elab::kernel_bridge_with::enter_kmust_consume(ctx, eid, span, work)
+        }
         _ => Err(ElabError::UnsupportedExpr {
             kind: "non-R1 kernel expression",
             span,
