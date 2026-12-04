@@ -17,22 +17,170 @@ use crate::dbsp::DbspError;
 use crate::dbsp_wave::WaveStamp;
 use crate::zset::{ZArrangement, ZBatch};
 
-/// Configuration controlling bounded convergence of [`NestedFixRunner`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FixConfig {
-    /// Maximum number of inner fixpoint iterations permitted per outer wave (`>= 1`).
-    pub max_steps: usize,
+/// Static compile-time termination and monotonicity witness descriptor bound to a
+/// [`NestedFixRunner`] (`design/03-04 §4.6`, `design/03-05 §5.3`).
+///
+/// Verified fail-closed before every wave execution so runtime iteration limits
+/// backstop — rather than replace — compile-time monotonicity and convergence proofs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FixTerminationWitness {
+    /// Missing compile-time witness: always rejected fail-closed before execution.
+    Unverified,
+    /// Monotone inflationary operator on a finite-height ascending-chain-condition
+    /// (ACC) lattice whose convergence depth is bounded by `max_height >= 1`.
+    FiniteLattice {
+        /// Proven finite convergence iteration bound (`>= 1`).
+        max_height: usize,
+        /// `true` iff every update expression and branch guard was statically proved
+        /// monotone and total on the lattice carrier.
+        monotone_proved: bool,
+        /// Non-zero BLAKE3 digest binding this witness to its verified ZIR certificate.
+        cert_digest: [u8; 32],
+    },
+    /// Well-founded ranking measure decreasing strictly by at least `min_decrease`
+    /// per productive step from at most `max_rank` down to `0`.
+    WellFoundedRank {
+        /// Proven initial rank upper bound (`>= 1`).
+        max_rank: usize,
+        /// Proven minimum strict decrease per productive iteration (`>= 1`).
+        min_decrease: usize,
+        /// `true` iff step monotonicity/totality was statically proved.
+        monotone_proved: bool,
+        /// Non-zero BLAKE3 digest binding this witness to its verified ZIR certificate.
+        cert_digest: [u8; 32],
+    },
+    /// Strict contraction witness on a finite discrete diameter space converging
+    /// in at most `ceil(initial_diameter / min_step)` inner iterations.
+    StrictContraction {
+        /// Proven positive initial diameter (`>= 1`).
+        initial_diameter: usize,
+        /// Proven positive contraction per iteration (`>= 1`).
+        min_step: usize,
+        /// Non-zero BLAKE3 digest binding this witness to its verified ZIR certificate.
+        cert_digest: [u8; 32],
+    },
+    /// Explicit user-declared `@fuel(n)` finite unfolding bound (`n >= 1`).
+    ExplicitFuel {
+        /// Compile-time positive fuel limit (`>= 1`).
+        fuel: usize,
+    },
 }
 
-impl FixConfig {
-    /// Creates a validated [`FixConfig`] (`max_steps >= 1`).
-    pub fn new(max_steps: usize) -> Result<Self, DbspError> {
+impl FixTerminationWitness {
+    /// Returns the statically certified iteration upper bound, or `None` if invalid.
+    #[must_use]
+    pub const fn step_bound(self) -> Option<usize> {
+        match self {
+            Self::Unverified => None,
+            Self::FiniteLattice {
+                max_height,
+                monotone_proved,
+                cert_digest,
+            } => {
+                if max_height == 0 || !monotone_proved || is_zero_digest(&cert_digest) {
+                    None
+                } else {
+                    Some(max_height)
+                }
+            }
+            Self::WellFoundedRank {
+                max_rank,
+                min_decrease,
+                monotone_proved,
+                cert_digest,
+            } => {
+                if max_rank == 0
+                    || min_decrease == 0
+                    || !monotone_proved
+                    || is_zero_digest(&cert_digest)
+                {
+                    None
+                } else {
+                    Some(max_rank.div_ceil(min_decrease))
+                }
+            }
+            Self::StrictContraction {
+                initial_diameter,
+                min_step,
+                cert_digest,
+            } => {
+                if initial_diameter == 0 || min_step == 0 || is_zero_digest(&cert_digest) {
+                    None
+                } else {
+                    Some(initial_diameter.div_ceil(min_step))
+                }
+            }
+            Self::ExplicitFuel { fuel } => {
+                if fuel == 0 {
+                    None
+                } else {
+                    Some(fuel)
+                }
+            }
+        }
+    }
+
+    /// Validates this witness against runtime cap `max_steps` fail-closed, returning
+    /// the effective enforced iteration bound `min(max_steps, witness_bound)`.
+    pub fn validate(self, max_steps: usize) -> Result<usize, DbspError> {
         if max_steps == 0 {
             return Err(DbspError::InvalidWaveOrder {
                 reason: "nested fix max_steps must be >= 1",
             });
         }
-        Ok(Self { max_steps })
+        let Some(bound) = self.step_bound() else {
+            return Err(DbspError::InvalidWaveOrder {
+                reason: "nested fix requires a valid verified static termination witness",
+            });
+        };
+        Ok(if max_steps < bound { max_steps } else { bound })
+    }
+}
+
+const fn is_zero_digest(digest: &[u8; 32]) -> bool {
+    let mut i = 0usize;
+    while i < 32 {
+        if digest[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Configuration controlling statically witnessed convergence of [`NestedFixRunner`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixConfig {
+    /// Maximum number of inner fixpoint iterations permitted per outer wave (`>= 1`).
+    pub max_steps: usize,
+    /// Static compile-time termination/monotonicity witness verified before execution.
+    pub witness: FixTerminationWitness,
+}
+
+impl FixConfig {
+    /// Creates a validated [`FixConfig`] (`max_steps >= 1`) backed by an explicit
+    /// `@fuel(max_steps)` termination witness.
+    pub fn new(max_steps: usize) -> Result<Self, DbspError> {
+        Self::with_witness(
+            max_steps,
+            FixTerminationWitness::ExplicitFuel { fuel: max_steps },
+        )
+    }
+
+    /// Creates a validated [`FixConfig`] binding `max_steps` to an explicit static
+    /// [`FixTerminationWitness`], failing closed on any invalid or unverified witness.
+    pub fn with_witness(
+        max_steps: usize,
+        witness: FixTerminationWitness,
+    ) -> Result<Self, DbspError> {
+        let _ = witness.validate(max_steps)?;
+        Ok(Self { max_steps, witness })
+    }
+
+    /// Re-validates `self.witness` against `self.max_steps`, returning the effective
+    /// enforced step cap (`min(max_steps, witness_bound)`).
+    pub fn validate_witness(self) -> Result<usize, DbspError> {
+        self.witness.validate(self.max_steps)
     }
 }
 
@@ -84,11 +232,25 @@ impl<K, V> NestedFixRunner<K, V> {
         }
     }
 
+    /// Creates a fresh incremental `fix` runner after eagerly validating `config`
+    /// and its static [`FixTerminationWitness`] fail-closed.
+    pub fn new_verified(config: FixConfig) -> Result<Self, DbspError> {
+        let _ = config.validate_witness()?;
+        Ok(Self::new(config))
+    }
+
     /// Returns the configured [`FixConfig`].
     #[inline]
     #[must_use]
     pub const fn config(&self) -> FixConfig {
         self.config
+    }
+
+    /// Returns the statically bound [`FixTerminationWitness`].
+    #[inline]
+    #[must_use]
+    pub const fn witness(&self) -> FixTerminationWitness {
+        self.config.witness
     }
 
     /// Returns the number of retained per-iteration inner traces (`0` when empty).
@@ -209,6 +371,7 @@ impl<K: Clone + Ord, V: Clone + Ord> NestedFixRunner<K, V> {
         seed_delta: &ZBatch<K, V>,
         step_fn: FixStepFn<'_, K, V>,
     ) -> Result<FixOutcome<K, V>, DbspError> {
+        let effective_limit = self.config.validate_witness()?;
         self.check_outer_stamp(&outer_stamp)?;
         if seed_delta.is_empty() {
             return Ok(self.finish_empty_wave(outer_stamp));
@@ -228,9 +391,9 @@ impl<K: Clone + Ord, V: Clone + Ord> NestedFixRunner<K, V> {
         let mut final_stamp;
 
         loop {
-            if iterations >= self.config.max_steps {
+            if iterations >= effective_limit {
                 return Err(DbspError::FixFuelExhausted {
-                    max_steps: self.config.max_steps,
+                    max_steps: effective_limit,
                 });
             }
             final_stamp = outer_stamp.enter_scope(iterations as u64);

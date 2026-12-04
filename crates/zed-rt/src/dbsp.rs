@@ -15,11 +15,14 @@ use crate::zset::ZSetError;
 pub use crate::dbsp_delay::{
     DbspDistinctPipeline, DbspKWayJoinCircuit, ZDelay, ZDifferentiator, ZIntegrator,
 };
-pub use crate::dbsp_fix::{FixConfig, FixOutcome, NestedFixRunner};
+pub use crate::dbsp_fix::{FixConfig, FixOutcome, FixTerminationWitness, NestedFixRunner};
 pub use crate::dbsp_sched::{
     LatestSignal, MergeStream, MergeTag, OrderMode, TaggedEvent, WaveScheduler,
 };
-pub use crate::dbsp_wave::{FrontierAntichain, PathGraph, PathSummary, WaveStamp};
+pub use crate::dbsp_wave::{
+    FrontierAntichain, PathGraph, PathSummary, ScopedEdgeSummary, ScopedPathGraph,
+    ScopedPathSummary, WaveStamp,
+};
 pub use crate::dbsp_window::{
     ClosedWindow, FirstArrivalDedupWindow, KeyedCoalescer, LatePolicy, TumblingWindow,
     WindowEventOutcome,

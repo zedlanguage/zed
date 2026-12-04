@@ -6,8 +6,9 @@ pub(crate) mod geom;
 
 use crate::heartbeat::HeartbeatScheduler;
 use crate::wavefront::{
-    CellOutcome, DpDep2D, SkewSchedule2D, WavefrontError, merge_first_fail, par_indexed_slice_mut,
-    plan_wavefront_skew_2d, tile_middle_unswitch_boundaries_2d,
+    CellOutcome, DpDep2D, HyperplanePlan, HyperplaneSchedule, HyperplaneWorkspace, SkewSchedule2D,
+    WavefrontError, merge_first_fail, par_indexed_slice_mut, plan_wavefront_skew_2d,
+    tile_middle_unswitch_boundaries_2d,
 };
 use geom::WaveGeom;
 
@@ -75,6 +76,66 @@ where
         w_prime = occ_prime + 1;
     }
     Ok(())
+}
+
+/// Executes a 2D `rows x cols` DP grid along any validated 2D [`HyperplaneSchedule`]
+/// `w(r, c) = n[0] * r + n[1] * c` (supporting negative normal weights such as
+/// interval/CYK DP `n = [-1, 1]` and skewed Gauss-Seidel cones), jumping strictly
+/// over occupied hyperplanes with deterministic failure precedence.
+pub fn wavefront_grid_step_general<T, F>(
+    sched: Option<&HeartbeatScheduler>,
+    rows: usize,
+    cols: usize,
+    schedule: &HyperplaneSchedule,
+    grid: &mut [T],
+    eval_cell: &F,
+) -> Result<(), WavefrontError>
+where
+    T: Copy + Default + Send + Sync,
+    F: Fn(usize, usize, &[T]) -> CellOutcome<T> + Sync,
+{
+    wavefront_grid_step_general_dyn(sched, rows, cols, schedule, grid, eval_cell)
+}
+
+type Grid2DEvalFn<'a, T> = &'a (dyn Fn(usize, usize, &[T]) -> CellOutcome<T> + Sync);
+
+fn wavefront_grid_step_general_dyn<T>(
+    sched: Option<&HeartbeatScheduler>,
+    rows: usize,
+    cols: usize,
+    schedule: &HyperplaneSchedule,
+    grid: &mut [T],
+    eval_cell: Grid2DEvalFn<'_, T>,
+) -> Result<(), WavefrontError>
+where
+    T: Copy + Default + Send + Sync,
+{
+    let plan = build_general_2d_plan(rows, cols, grid.len(), schedule)?;
+    let mut ws = HyperplaneWorkspace::for_plan(&plan);
+    plan.execute_with_workspace(sched, grid, &mut ws, &|flat_idx, g| {
+        eval_cell(flat_idx / cols, flat_idx % cols, g)
+    })
+}
+
+fn build_general_2d_plan(
+    rows: usize,
+    cols: usize,
+    grid_len: usize,
+    schedule: &HyperplaneSchedule,
+) -> Result<HyperplanePlan, WavefrontError> {
+    if schedule.dims() != 2 {
+        return Err(WavefrontError::DimensionMismatch {
+            expected: 2,
+            got: schedule.dims(),
+        });
+    }
+    let Some(expected) = rows.checked_mul(cols) else {
+        return Err(WavefrontError::InvalidGridDims { rows, cols });
+    };
+    if rows == 0 || cols == 0 || grid_len != expected {
+        return Err(WavefrontError::InvalidGridDims { rows, cols });
+    }
+    HyperplanePlan::build(&[rows, cols], schedule)
 }
 
 fn partition_wave_tiles(

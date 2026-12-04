@@ -4,10 +4,14 @@
 
 #![forbid(unsafe_code)]
 
+mod scoped;
+mod scoped_cycles;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use crate::dbsp::DbspError;
+pub use scoped::{ScopedEdgeSummary, ScopedPathGraph, ScopedPathSummary};
 
 /// Hierarchical reactive wave stamp `(epoch, c_1, ..., c_k)` matching
 /// `zed-zir`'s `KeyStep::Wave { epoch, coords }` (`design/03-05 §5.1`).
@@ -318,6 +322,17 @@ impl PathGraph {
         }
         self.edges[from].push((to, summary));
         Ok(())
+    }
+
+    /// Validates in `O(V + E)` time that every directed cycle has strictly positive
+    /// progress (`Delta(C) > 0`), without allocating an `O(V^2)` all-pairs table.
+    pub fn validate_cycles(&self) -> Result<(), DbspError> {
+        self.to_scoped()?.validate_cycles()
+    }
+
+    /// Converts this fixed-depth [`PathGraph`] into a [`ScopedPathGraph`].
+    pub fn to_scoped(&self) -> Result<ScopedPathGraph, DbspError> {
+        scoped::from_fixed_depth(self.node_count, self.inner_depth, &self.edges)
     }
 
     /// Computes minimal incomparable path summaries `P(u, v)` for all reachable pairs.

@@ -15,13 +15,20 @@ use crate::frame_ring::{FrameRingError, FrameRingReleaseError};
 use crate::heap::RtError;
 use crate::patch::PatchError;
 
+mod hyperplane;
+mod hyperplane_sort;
+
 pub(crate) use crate::wavefront_grid::geom::{merge_first_fail, par_indexed_slice_mut};
 pub use crate::wavefront_grid::{
     Stencil2DConfig, edit_distance_memo_pull, edit_distance_wavefront, wavefront_grid_step,
-    wavefront_stencil_2d_step,
+    wavefront_grid_step_general, wavefront_stencil_2d_step,
 };
 pub use crate::wavefront_stencil::{
     StencilRing1D, par_patch_pvec_owned, par_seq_update, par_stencil_1d_step_unswitched,
+};
+pub use hyperplane::{
+    HyperplanePlan, HyperplaneSchedule, HyperplaneWorkspace, plan_wavefront_hyperplane,
+    wavefront_hyperplane_step,
 };
 
 /// Internal crossover below which an independent wave runs sequentially inline
@@ -109,6 +116,31 @@ pub enum WavefrontError {
         /// Bare failure atom ID.
         atom_id: u32,
     },
+    /// Generalized `d`-D hyperplane configuration or box extent was invalid.
+    #[error("invalid hyperplane schedule or box: {reason}")]
+    InvalidHyperplane {
+        /// Human-readable reason for rejection.
+        reason: &'static str,
+    },
+    /// Dependence vector or coordinate dimension did not match hyperplane normal dimension.
+    #[error("hyperplane dimension mismatch: expected {expected}, got {got}")]
+    DimensionMismatch {
+        /// Expected lattice dimension `d`.
+        expected: usize,
+        /// Supplied vector length.
+        got: usize,
+    },
+    /// Hyperplane dot product `n . d_k <= 0` violated strict wavefront acyclicity (`>= 1`).
+    #[error("non-positive hyperplane step {dot} on dependence #{dep_index}: requires n . d >= 1")]
+    NonPositiveHyperplaneStep {
+        /// Zero-based index of the violating dependence vector.
+        dep_index: usize,
+        /// Computed exact inner product `n . d_k <= 0`.
+        dot: i128,
+    },
+    /// Exact `i128` hyperplane dot product, wave bound, or box volume overflowed.
+    #[error("hyperplane wave or volume arithmetic overflowed")]
+    HyperplaneOverflow,
     /// Underlying [`crate::FrameRing`] error.
     #[error("frame ring error: {0}")]
     FrameRing(#[from] FrameRingError),
@@ -259,6 +291,15 @@ impl SkewSchedule2D {
         }
         Ok((w_max + 1) as usize)
     }
+
+    /// Lifts a validated 2D skew schedule into a general [`HyperplaneSchedule`].
+    pub fn to_hyperplane(self) -> Result<HyperplaneSchedule, WavefrontError> {
+        self.validate()?;
+        Ok(HyperplaneSchedule::from_verified_parts(
+            vec![self.a, self.b],
+            self.min_wave_step,
+        ))
+    }
 }
 
 /// Three disjoint intervals partitioning `0..len` for boundary-unswitched tiling
@@ -351,9 +392,10 @@ pub fn plan_wavefront_skew_2d(
             a = a.max(min_a);
         }
     }
+    let normal = [a as i64, b as i64];
     let mut min_wave_step = i128::MAX;
     for &dep in deps {
-        let step = a * i128::from(dep.di) + b * i128::from(dep.dj);
+        let step = hyperplane::checked_hyperplane_dot(&normal, &[dep.di, dep.dj])?;
         min_wave_step = min_wave_step.min(step);
     }
     // For all `i32` inputs, `1 <= a <= 2^31 + 1` and `1 <= min_wave_step <= 2^62 + 2^31 - 2 < i64::MAX`.
