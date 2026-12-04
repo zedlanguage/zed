@@ -12,6 +12,7 @@ pub mod call_bound;
 pub mod calls;
 mod calls_builtin;
 mod calls_match;
+pub mod codec;
 mod coll_methods;
 mod coll_ops;
 mod coll_seq;
@@ -85,6 +86,13 @@ use zed_types::TypeId;
 
 pub use atom_bubble::AtomBubblePolicy;
 pub use call_bound::{CallBound, MemoryVerdict};
+pub use codec::{
+    CheckedViaPort, CodecClass, CodecCountUnit, CodecDiagnosticPos, CodecErrorMask,
+    CodecFailureTypes, CodecProofRoute, CodecSpec, E_CODEC_CONTRACT, InvertibilityTier,
+    LayerOffsetMap, OffsetMapError, OffsetSegment, OffsetStack, OpenRuleFrame, PortStreamType,
+    ViaViewCheck, build_codec_failure_types, check_codec_class_requirement, check_port_via_codec,
+    check_via_out_push, compose_codec_chain, compose_codec_then, is_standard_codec_failure_atom,
+};
 pub use compat::{CheckError, CheckSession, CheckedExpr};
 pub use cone::{
     CheckStepOutput, DiscoveredPe, DynamicDemand, GuardDecision, KnownFacts, PePromotionKind,

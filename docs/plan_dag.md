@@ -5,7 +5,7 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 12d (5/10 Rings Complete: R0–R4 100% Done! 43/67 Macro Goals, 194/307 Tasks; Ring R5 active [R5-02a & R5-01a 100% Done! R5-01b/codec-trait R2 verifying; R5-03/ddg-rt-wave Done, ddg-zir-ir active!] while pipelining off-DAG R0–R3-02h R7 [DRV+CHK+XTASK sealed, ZIR final track active], R3 R3 [T2+T1a+T3+XTASK sealed, T1b final track active], R4 R1 100% SEALED [Round-2 cross-review unlocked!]; Historical #1077 Audit Backfills 12/12 100% Sealed!)
+Current wave: Wave 12d (5/10 Rings Complete: R0–R4 100% Done! 43/67 Macro Goals, 195/307 Tasks; Ring R5 active [R5-02a & R5-01a 100% Done! R5-01b/codec-trait Done, bin-codecs & text-codecs unlocked! R5-03/ddg-rt-wave Done, ddg-zir-ir active, ddg-static-gen unlocked!] while pipelining off-DAG R0–R3-02h R7 [DRV+CHK+XTASK sealed, ZIR final track active], R3 R3 [T2+T1a+T3+XTASK sealed, T1b final track active], R4 R1 100% SEALED [Round-2 4-seat cross-review active!]; Historical #1077 Audit Backfills 12/12 100% Sealed!)
 
 ## Status
 
@@ -108,7 +108,7 @@ Current wave: Wave 12d (5/10 Rings Complete: R0–R4 100% Done! 43/67 Macro Goal
 | 22 | R4-02b | Done: R4 Perceus in-place reuse specialization, Value-Hole TRMC, Frame Callables, intrusive DropQueue, and recursive container fusion | L | yes | R4-01a, R4-02a | `crates/zed-zir`, `crates/zed-opt`, `crates/zed-rt` |
 | 23 | R5-01a | Done: R5 capability-based Ports (stdio, fs, clock, process, net, structured logging) and deterministic test doubles | M | no | R4-01b, R4-02b | `crates/zed-rt`, `crates/zed-driver` |
 | 23 | R5-02a | Done: R5 ordered streams, waves, push-pull fusion, and DBSP incremental delta operators | L | yes | R4-01b, R4-02b | `crates/zed-zir`, `crates/zed-opt`, `crates/zed-rt` |
-| 24 | R5-01b | R5 lossless binary and text codecs with verified round-trip decoders | M | no | R5-01a | `zed/prelude/`, `crates/zed-rt` |
+| 24 | R5-01b | Active: R5 lossless binary and text codecs with verified round-trip decoders | M | no | R5-01a | `zed/prelude/`, `crates/zed-rt` |
 | 24 | R5-03 | Active: R5 Three-Tier Algebraic DDG Stratification Generalization (R0-R5 Tier 1-3 fail-closed soundness, dynamic patch/splice, d-D hyperplane wavefronts, scoped Naiad cycles, ZIR VersionRank, tiny-TCB TraceOrderCert, and Lean 4 --trust=0 proof) | L | yes | R5-02a | `crates/zed-check`, `crates/zed-zir`, `crates/zed-verify`, `crates/zed-rt`, `verify/lean/ZedVerify.lean`, `crates/zed-driver` |
 | 25 | R5-02b | R5 @memoized fact-address cache, dirty-cone recomputation, and all 27 core corpus + 20 Power Gallery programs passing (verified under TraceOrderCert) | L | yes | R5-01b, R5-03 | `crates/zed-rt`, `crates/zed-driver`, `zed/corpus/` |
 | 26 | R6-01a | R6 physical units of measure with lossless rescaling, affine/log, and user facets | M | no | R5-02b | `crates/zed-domains`, `crates/zed-types`, `crates/zed-check` |
@@ -327,7 +327,7 @@ Current wave: Wave 12d (5/10 Rings Complete: R0–R4 100% Done! 43/67 Macro Goal
 | R5-01a | resilience | Done: Declarative store schemas (with mustConsume(by: [commit, rollback]) StoreTxn), and port retry, hedge, breaker, rate, bound, and timeout policies | port-types | `crates/zed-rt/src/port_policy.rs`, `crates/zed-rt/src/store.rs` |
 | R5-01a | test-doubles | Done: Deterministic in-memory port test doubles and bit-exact wave-boundary event recorder | net-proc, resilience | `crates/zed-rt/src/port_mock.rs`, `crates/zed-driver/src/port_replay.rs` |
 | R5-01a | port-audit | Done: Capability isolation, replay determinism, nonblocking verification, and persistent-snapshot base_gen StoreTxn::get isolation with checked_add generation overflow | test-doubles | `crates/zed-driver/tests/r5_ports.rs`, `crates/zed-rt/src/store.rs`, `crates/zed-rt/src/store_txn.rs` |
-| R5-01b | codec-trait | Lossless Codec(W, V, E) protocol and via/then port composition combinators | none | `zed/prelude/codec.zed`, `crates/zed-check/src/codec.rs` |
+| R5-01b | codec-trait | Done: Lossless Codec(W, V, E) protocol and via/then port composition combinators | none | `zed/prelude/codec.zed`, `crates/zed-check/src/codec.rs` |
 | R5-01b | bin-codecs | Endian-pinned integer, float, varint, length-prefixed, and framed binary codecs | codec-trait | `zed/prelude/codec_bin.zed`, `crates/zed-rt/src/codec_bin.rs` |
 | R5-01b | text-codecs | UTF-8 line, CSV, delimited, and escaped text codecs with exact failure positions | codec-trait | `zed/prelude/codec_text.zed`, `crates/zed-rt/src/codec_text.rs` |
 | R5-01b | codec-verify | Property-tested round-trip decode(encode(v)) == v and malformed-input fuzz harness | bin-codecs, text-codecs | `crates/zed-driver/tests/r5_codecs.rs` |

@@ -115,19 +115,40 @@ pub const STANDARD_PRELUDE_FUNCS: &[&str] = &[
 /// Verified against the parsed embedded units by unit tests so this fast-path
 /// lookup slice can never drift from `zed/prelude/*.zed`.
 pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
+    "BadEncoding",
     "BoolOption",
+    "CanonicalCodec",
+    "Codec",
+    "CodecClass",
+    "CodecError",
+    "CodecLayer",
+    "CodecOpenRule",
     "IntOption",
     "IntResult",
+    "InvertibilityTier",
+    "LossyCodec",
     "Ordering",
     "Pair",
+    "ParseError",
     "StrOption",
     "StrResult",
+    "SyntaxError",
     "abs_diff",
     "always",
     "and_then_option",
     "bool_not",
     "checked_div",
     "clamp",
+    "codec_bad_encoding",
+    "codec_class_meet",
+    "codec_class_rank",
+    "codec_class_tier",
+    "codec_compose_offset",
+    "codec_error_pos",
+    "codec_is_canonical",
+    "codec_is_lossless",
+    "codec_rebase_bad_encoding",
+    "codec_then_layer",
     "compare",
     "cube",
     "div_or",
@@ -137,6 +158,8 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "gcd",
     "identity",
     "in_range",
+    "invertibility_meet",
+    "invertibility_rank",
     "is_eq",
     "is_err",
     "is_even",
@@ -163,7 +186,7 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
 ];
 
 /// Sorted canonical list of public struct names exposed by the embedded standard prelude.
-pub const EMBEDDED_PRELUDE_STRUCT_NAMES: &[&str] = &["Pair"];
+pub const EMBEDDED_PRELUDE_STRUCT_NAMES: &[&str] = &["CodecLayer", "Pair"];
 
 /// Configuration specifying which prelude types and functions seed a [`crate::LexicalEnv`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

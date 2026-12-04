@@ -9,7 +9,9 @@ use zed_diag::{DiagDoc, RepairOption, RepairSafety};
 use zed_intern::{Interner, SymId};
 pub use zed_kernel::port::{Commutes, PureRegionKind};
 use zed_span::Span;
+use zed_types::{TypeArena, TypeId};
 
+use crate::codec::{CheckedViaPort, CodecClass, CodecSpec, PortStreamType, ViaViewCheck};
 pub use crate::ports_consume::{
     E_UNCONSUMED_RESOURCE, MustConsumeDecl, check_zir_must_consume, parse_must_consume_facet,
 };
@@ -199,6 +201,39 @@ impl PortSpec {
             Some(p) => Some(p),
             None => self.kind.default_overflow(),
         }
+    }
+
+    /// Pairs this port descriptor with its wire element type `wire_ty` for `via` checking.
+    #[must_use]
+    pub const fn with_wire_type(self, wire_ty: TypeId) -> PortStreamType {
+        PortStreamType {
+            port: self,
+            wire_ty,
+        }
+    }
+
+    /// Attaches `codec` to this port via directional `port via codec` checking
+    /// outside pure regions (`design/03-03 §3.8`).
+    pub fn via_codec(
+        self,
+        wire_ty: TypeId,
+        codec: &CodecSpec,
+        required_class: Option<CodecClass>,
+        arena: &mut TypeArena,
+        interner: &mut Interner,
+        via_span: Span,
+    ) -> Result<CheckedViaPort, Vec<DiagDoc>> {
+        let check = ViaViewCheck {
+            port_stream: self.with_wire_type(wire_ty),
+            codec,
+            required_class,
+            enclosing_pure_regions: &[],
+            in_nonblocking_fn: self.nonblocking,
+            handled_decode_atoms: &[],
+            must_handle_decode_errors: false,
+            via_span,
+        };
+        crate::codec::check_port_via_codec(&check, arena, interner)
     }
 }
 

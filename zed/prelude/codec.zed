@@ -1,0 +1,126 @@
+// Standard Zed codec protocol hierarchy, push-pull invertibility tiers,
+// fixed decode failure atom shapes, and base-byte offset combinators
+// (`design/03-core-calculus-and-semantics/03-collections-and-remapping.md §§3.7-3.8`).
+
+// Fixed decode failure atom shapes where `at`/`pos` are ALWAYS base byte offsets in `B`.
+type CodecOpenRule = #open(rule: Utf8String, pos: int);
+type BadEncoding = #badEncoding(at: int, layer: Utf8String, why: Utf8String);
+type SyntaxError = #syntaxError(pos: int, expected: [Utf8String], open: [CodecOpenRule]);
+type ParseError = #parseError(
+    pos: int,
+    expected: [Utf8String],
+    open: [CodecOpenRule],
+    msg: Utf8String
+);
+type CodecError = BadEncoding | SyntaxError | ParseError;
+
+// Push-pull invertibility lattice (`Bijective > Injective > FinitelyInvertible > Backlinked`).
+type InvertibilityTier = #bijective | #injective | #finitelyInvertible | #backlinked;
+
+// Codec class lattice (`CanonicalCodec > Codec > LossyCodec`).
+type CodecClass = #canonicalCodec | #codec | #lossyCodec;
+
+// Lossy, lossless (`roundTrip: decode(encode(v)) == v`), and canonical
+// (`roundTrip` + `canonical: encode(decode(w)) == w`) codec protocol shapes.
+type LossyCodec(positional W, positional V) = {
+    name: Utf8String,
+    decode: ([W | CodecError]) -> [V | CodecError],
+    encode: ([V]) -> [W]
+};
+
+type Codec(positional W, positional V) = {
+    name: Utf8String,
+    decode: ([W | CodecError]) -> [V | CodecError],
+    encode: ([V]) -> [W]
+};
+
+type CanonicalCodec(positional W, positional V) = {
+    name: Utf8String,
+    decode: ([W | CodecError]) -> [V | CodecError],
+    encode: ([V]) -> [W]
+};
+
+// Runtime metadata descriptor for a codec layer or composed `then` stack.
+struct CodecLayer {
+    name: Utf8String,
+    class: CodecClass,
+    tier: InvertibilityTier,
+    base_offset: int,
+}
+
+local codec_rank_min(a: int, b: int) -> int = if a <= b { a } else { b };
+
+codec_class_rank(c: CodecClass) -> int = match c {
+    #canonicalCodec -> 2,
+    #codec -> 1,
+    #lossyCodec -> 0,
+};
+
+codec_class_meet(a: CodecClass, b: CodecClass) -> CodecClass = {
+    r = codec_rank_min(codec_class_rank(a), codec_class_rank(b));
+    if r == 2 {
+        #canonicalCodec
+    } else if r == 1 {
+        #codec
+    } else {
+        #lossyCodec
+    }
+};
+
+codec_class_tier(c: CodecClass) -> InvertibilityTier = match c {
+    #canonicalCodec -> #bijective,
+    #codec -> #injective,
+    #lossyCodec -> #backlinked,
+};
+
+codec_is_lossless(c: CodecClass) -> bool = match c {
+    #lossyCodec -> false,
+    _ -> true,
+};
+
+codec_is_canonical(c: CodecClass) -> bool = match c {
+    #canonicalCodec -> true,
+    _ -> false,
+};
+
+invertibility_rank(t: InvertibilityTier) -> int = match t {
+    #bijective -> 3,
+    #injective -> 2,
+    #finitelyInvertible -> 1,
+    #backlinked -> 0,
+};
+
+invertibility_meet(a: InvertibilityTier, b: InvertibilityTier) -> InvertibilityTier = {
+    r = codec_rank_min(invertibility_rank(a), invertibility_rank(b));
+    if r == 3 {
+        #bijective
+    } else if r == 2 {
+        #injective
+    } else if r == 1 {
+        #finitelyInvertible
+    } else {
+        #backlinked
+    }
+};
+
+codec_compose_offset(base_byte: int, local_byte: int) -> int = base_byte + local_byte;
+
+codec_then_layer(first: CodecLayer, second: CodecLayer) -> CodecLayer = CodecLayer(
+    name: first.name ++ "." ++ second.name,
+    class: codec_class_meet(first.class, second.class),
+    tier: invertibility_meet(first.tier, second.tier),
+    base_offset: codec_compose_offset(first.base_offset, second.base_offset)
+);
+
+codec_bad_encoding(at: int, layer: Utf8String, why: Utf8String) -> BadEncoding =
+    #badEncoding(at, layer, why);
+
+codec_error_pos(err: CodecError) -> int = match err {
+    #badEncoding(at, _, _) -> at,
+    #syntaxError(pos, _, _) -> pos,
+    #parseError(pos, _, _, _) -> pos,
+};
+
+codec_rebase_bad_encoding(err: BadEncoding, base_byte: int) -> BadEncoding = match err {
+    #badEncoding(at, layer, why) -> #badEncoding(base_byte + at, layer, why),
+};

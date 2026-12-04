@@ -1,6 +1,7 @@
 //! Compile-time embedded standard Zed prelude (`zed/prelude/core.zed`,
-//! `zed/prelude/math.zed`), deterministic framed BLAKE3 content hashing,
-//! and pure prelude export loading (`R2-04` `prelude-load`).
+//! `zed/prelude/math.zed`, `zed/prelude/codec.zed`), deterministic framed
+//! BLAKE3 content hashing, and pure prelude export loading (`R2-04`
+//! `prelude-load`, `R5-01b/codec-trait`).
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -22,6 +23,9 @@ pub const EMBEDDED_PRELUDE_CORE_SOURCE: &str = include_str!("../../../zed/prelud
 
 /// Embedded source of `zed/prelude/math.zed`.
 pub const EMBEDDED_PRELUDE_MATH_SOURCE: &str = include_str!("../../../zed/prelude/math.zed");
+
+/// Embedded source of `zed/prelude/codec.zed`.
+pub const EMBEDDED_PRELUDE_CODEC_SOURCE: &str = include_str!("../../../zed/prelude/codec.zed");
 
 /// One compile-time embedded prelude unit descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +49,11 @@ pub const EMBEDDED_PRELUDE_UNITS: &[EmbeddedPreludeUnit] = &[
         path: &["prelude", "math"],
         dotted: "prelude.math",
         source: EMBEDDED_PRELUDE_MATH_SOURCE,
+    },
+    EmbeddedPreludeUnit {
+        path: &["prelude", "codec"],
+        dotted: "prelude.codec",
+        source: EMBEDDED_PRELUDE_CODEC_SOURCE,
     },
 ];
 
