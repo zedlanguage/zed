@@ -1,0 +1,52 @@
+// Binary codec descriptors and lossless scalar/varint/framing helpers (`design/03-03 §§3.7-3.8`).
+
+type Endian = #big | #little;
+type BinWidth = #w1 | #w2 | #w4 | #w8;
+
+local bin_width_bytes(w: BinWidth) -> int = match w {
+    #w1 -> 1,
+    #w2 -> 2,
+    #w4 -> 4,
+    #w8 -> 8,
+};
+
+local bin_endian_label(e: Endian) -> Utf8String = match e {
+    #big -> "be",
+    #little -> "le",
+};
+
+local bin_uleb128_steps(u: int, acc: int) -> int =
+    if u < 128 { acc } else { bin_uleb128_steps(u div 128, acc + 1) };
+
+local bin_canon(n: Utf8String, off: int) -> CodecLayer =
+    CodecLayer(name: n, class: #canonicalCodec, tier: #bijective, base_offset: off);
+
+local bin_int(p: Utf8String, e: Endian) -> CodecLayer = bin_canon(p ++ bin_endian_label(e), 0);
+
+local bin_flt(p: Utf8String, e: Endian) -> CodecLayer =
+    CodecLayer(name: p ++ bin_endian_label(e), class: #codec, tier: #injective, base_offset: 0);
+
+bin_is_big_endian(e: Endian) -> bool = match e { #big -> true, #little -> false };
+bin_length_prefix_width(w: BinWidth) -> int = bin_width_bytes(w);
+bin_zigzag_encode(v: int) -> int = if v >= 0 { v * 2 } else { -(v * 2) - 1 };
+bin_zigzag_decode(u: int) -> int = if (u mod 2) == 0 { u div 2 } else { -((u + 1) div 2) };
+bin_uleb128_size(u: int) -> int = if u <= 0 { 1 } else { bin_uleb128_steps(u, 1) };
+
+bin_u8() -> CodecLayer = bin_canon("u8", 0);
+bin_i8() -> CodecLayer = bin_canon("i8", 0);
+bin_u16(endian: Endian) -> CodecLayer = bin_int("u16", endian);
+bin_i16(endian: Endian) -> CodecLayer = bin_int("i16", endian);
+bin_u32(endian: Endian) -> CodecLayer = bin_int("u32", endian);
+bin_i32(endian: Endian) -> CodecLayer = bin_int("i32", endian);
+bin_u64(endian: Endian) -> CodecLayer = bin_int("u64", endian);
+bin_i64(endian: Endian) -> CodecLayer = bin_int("i64", endian);
+bin_f32(endian: Endian) -> CodecLayer = bin_flt("f32", endian);
+bin_f64(endian: Endian) -> CodecLayer = bin_flt("f64", endian);
+bin_uleb128() -> CodecLayer = bin_canon("uleb128", 0);
+bin_sleb128() -> CodecLayer = bin_canon("sleb128", 0);
+bin_fixed_size(n: int) -> CodecLayer = bin_canon("fixedSize", if n < 0 { 0 } else { 0 });
+bin_length_prefixed(width: BinWidth, endian: Endian) -> CodecLayer =
+    bin_canon("lengthPrefixed_" ++ bin_endian_label(endian), bin_width_bytes(width));
+bin_delimited(byte: int) -> CodecLayer = bin_canon("delimited", if byte < 0 { 0 } else { 0 });
+bin_hex() -> CodecLayer = bin_canon("hex", 0);
+bin_base64() -> CodecLayer = bin_canon("base64", 0);

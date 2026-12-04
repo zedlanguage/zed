@@ -13,7 +13,7 @@ use zed_resolve::{
     GrantPolicy, PackageManifest, PinMismatch, PreludeConfig, ResolvedWorkspace, UnitGrantInput,
     UnitGraph, UnitId, WorkspaceUnitInput, canonical_import_cycles, check_package_grants,
     compute_unit_export_address, extract_all_imports_from_ast, extract_imports_from_ast,
-    load_embedded_prelude, resolve_workspace_with_prelude,
+    resolve_workspace_with_prelude,
 };
 use zed_span::{FileId, SourceMap, Span};
 use zed_stage::StageLimits;
@@ -346,7 +346,7 @@ fn select_workspace_prelude(
     if let Some(pid) = manifest_prelude_uid {
         (cfg, vec![pid])
     } else {
-        let emb = load_embedded_prelude(&mut st.interner, 0).to_prelude_config(&mut st.interner);
+        let emb = PreludeConfig::embedded_standard(&mut st.interner);
         cfg.unit_types = emb.unit_types;
         cfg.unit_structs = emb.unit_structs;
         cfg.unit_values = emb.unit_values;

@@ -16,8 +16,9 @@ use zed_syntax::parse_module;
 fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     let mut interner = StringInterner::new();
     let loaded = load_embedded_prelude(&mut interner, 100);
-    assert_eq!(loaded.units.len(), 3);
+    assert_eq!(loaded.units.len(), 4);
     assert_eq!(loaded.units[2].dotted, "prelude.codec");
+    assert_eq!(loaded.units[3].dotted, "prelude.codec_bin");
     for u in &loaded.units {
         assert!(
             u.parsed.errors.is_empty(),
@@ -35,10 +36,11 @@ fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
         .collect();
     assert_eq!(actual_exports, expected_exports);
 
-    // Local helpers in `math.zed` and `codec.zed` must remain strictly private.
+    // Local helpers in `math.zed`, `codec.zed`, and `codec_bin.zed` remain strictly private.
     let abs_nonneg = interner.intern("abs_nonneg");
     let gcd_pos = interner.intern("gcd_pos");
     let codec_rank_min = interner.intern("codec_rank_min");
+    let bin_width_bytes = interner.intern("bin_width_bytes");
     let clamp = interner.intern("clamp");
     let ordering = interner.intern("Ordering");
     let pair = interner.intern("Pair");
@@ -47,22 +49,42 @@ fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     let lossy_codec = interner.intern("LossyCodec");
     let codec_layer = interner.intern("CodecLayer");
     let codec_meet = interner.intern("codec_class_meet");
+    let endian = interner.intern("Endian");
+    let bin_width = interner.intern("BinWidth");
+    let bin_u32 = interner.intern("bin_u32");
+    let bin_uleb128 = interner.intern("bin_uleb128");
+    let bin_base64 = interner.intern("bin_base64");
     assert!(!loaded.contains_public_value(abs_nonneg));
     assert!(!loaded.contains_public_value(gcd_pos));
     assert!(!loaded.contains_public_value(codec_rank_min));
+    assert!(!loaded.contains_public_value(bin_width_bytes));
     assert!(loaded.contains_public_value(clamp));
     assert!(loaded.contains_public_value(codec_meet));
+    assert!(loaded.contains_public_value(bin_u32));
+    assert!(loaded.contains_public_value(bin_uleb128));
+    assert!(loaded.contains_public_value(bin_base64));
     assert!(loaded.contains_public_type(ordering));
     assert!(loaded.contains_public_type(pair));
     assert!(loaded.contains_public_type(codec));
     assert!(loaded.contains_public_type(canonical_codec));
     assert!(loaded.contains_public_type(lossy_codec));
     assert!(loaded.contains_public_type(codec_layer));
+    assert!(loaded.contains_public_type(endian));
+    assert!(loaded.contains_public_type(bin_width));
     assert!(loaded.contains_public_struct(pair));
     assert!(loaded.contains_public_struct(codec_layer));
     assert!(!loaded.contains_public_value(pair));
     assert!(!loaded.contains_public_value(codec_layer));
     assert_eq!(EMBEDDED_PRELUDE_STRUCT_NAMES, &["CodecLayer", "Pair"]);
+    assert!(
+        zed_resolve::EMBEDDED_PRELUDE_TYPE_NAMES
+            .windows(2)
+            .all(|w| w[0] < w[1]),
+        "EMBEDDED_PRELUDE_TYPE_NAMES must stay strictly sorted"
+    );
+    let parsed_cfg = loaded.to_prelude_config(&mut interner);
+    let fast_cfg = PreludeConfig::embedded_standard(&mut interner);
+    assert_eq!(fast_cfg, parsed_cfg);
 
     // Framed BLAKE3 hash is deterministic and sensitive to any change.
     let h1 = compute_embedded_prelude_hash();

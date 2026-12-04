@@ -27,6 +27,10 @@ pub const EMBEDDED_PRELUDE_MATH_SOURCE: &str = include_str!("../../../zed/prelud
 /// Embedded source of `zed/prelude/codec.zed`.
 pub const EMBEDDED_PRELUDE_CODEC_SOURCE: &str = include_str!("../../../zed/prelude/codec.zed");
 
+/// Embedded source of `zed/prelude/codec_bin.zed`.
+pub const EMBEDDED_PRELUDE_CODEC_BIN_SOURCE: &str =
+    include_str!("../../../zed/prelude/codec_bin.zed");
+
 /// One compile-time embedded prelude unit descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EmbeddedPreludeUnit {
@@ -54,6 +58,11 @@ pub const EMBEDDED_PRELUDE_UNITS: &[EmbeddedPreludeUnit] = &[
         path: &["prelude", "codec"],
         dotted: "prelude.codec",
         source: EMBEDDED_PRELUDE_CODEC_SOURCE,
+    },
+    EmbeddedPreludeUnit {
+        path: &["prelude", "codec_bin"],
+        dotted: "prelude.codec_bin",
+        source: EMBEDDED_PRELUDE_CODEC_BIN_SOURCE,
     },
 ];
 

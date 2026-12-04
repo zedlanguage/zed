@@ -116,6 +116,7 @@ pub const STANDARD_PRELUDE_FUNCS: &[&str] = &[
 /// lookup slice can never drift from `zed/prelude/*.zed`.
 pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "BadEncoding",
+    "BinWidth",
     "BoolOption",
     "CanonicalCodec",
     "Codec",
@@ -123,6 +124,7 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "CodecError",
     "CodecLayer",
     "CodecOpenRule",
+    "Endian",
     "IntOption",
     "IntResult",
     "InvertibilityTier",
@@ -136,6 +138,28 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "abs_diff",
     "always",
     "and_then_option",
+    "bin_base64",
+    "bin_delimited",
+    "bin_f32",
+    "bin_f64",
+    "bin_fixed_size",
+    "bin_hex",
+    "bin_i16",
+    "bin_i32",
+    "bin_i64",
+    "bin_i8",
+    "bin_is_big_endian",
+    "bin_length_prefix_width",
+    "bin_length_prefixed",
+    "bin_sleb128",
+    "bin_u16",
+    "bin_u32",
+    "bin_u64",
+    "bin_u8",
+    "bin_uleb128",
+    "bin_uleb128_size",
+    "bin_zigzag_decode",
+    "bin_zigzag_encode",
     "bool_not",
     "checked_div",
     "clamp",
@@ -185,6 +209,28 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "unwrap_or",
 ];
 
+/// Sorted canonical list of public non-struct type alias names exposed by the embedded prelude.
+pub const EMBEDDED_PRELUDE_TYPE_NAMES: &[&str] = &[
+    "BadEncoding",
+    "BinWidth",
+    "BoolOption",
+    "CanonicalCodec",
+    "Codec",
+    "CodecClass",
+    "CodecError",
+    "CodecOpenRule",
+    "Endian",
+    "IntOption",
+    "IntResult",
+    "InvertibilityTier",
+    "LossyCodec",
+    "Ordering",
+    "ParseError",
+    "StrOption",
+    "StrResult",
+    "SyntaxError",
+];
+
 /// Sorted canonical list of public struct names exposed by the embedded standard prelude.
 pub const EMBEDDED_PRELUDE_STRUCT_NAMES: &[&str] = &["CodecLayer", "Pair"];
 
@@ -228,6 +274,33 @@ impl PreludeConfig {
             unit_structs: Vec::new(),
             unit_values: Vec::new(),
         }
+    }
+
+    /// Creates the standard prelude populated with all embedded `zed/prelude/*.zed`
+    /// public exports directly from compile-time tables without reparsing or hashing.
+    #[must_use]
+    pub fn embedded_standard(interner: &mut StringInterner) -> Self {
+        let mut cfg = Self::standard(interner);
+        for &name in EMBEDDED_PRELUDE_TYPE_NAMES {
+            cfg.add_unit_type(interner.intern(name));
+        }
+        for &name in EMBEDDED_PRELUDE_STRUCT_NAMES {
+            cfg.add_unit_struct(interner.intern(name));
+        }
+        for &name in EMBEDDED_PRELUDE_EXPORT_NAMES {
+            if EMBEDDED_PRELUDE_TYPE_NAMES.binary_search(&name).is_err()
+                && EMBEDDED_PRELUDE_STRUCT_NAMES.binary_search(&name).is_err()
+            {
+                cfg.add_unit_value(interner.intern(name));
+            }
+        }
+        cfg.unit_types.sort_unstable();
+        cfg.unit_types.dedup();
+        cfg.unit_structs.sort_unstable();
+        cfg.unit_structs.dedup();
+        cfg.unit_values.sort_unstable();
+        cfg.unit_values.dedup();
+        cfg
     }
 
     /// Adds a custom prelude type symbol.

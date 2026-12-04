@@ -26,6 +26,7 @@ pub mod abi_maps;
 pub mod abi_objects;
 pub mod abi_ports;
 pub mod bytes;
+pub mod codec_bin;
 pub mod dbsp;
 mod dbsp_delay;
 mod dbsp_fix;
@@ -144,6 +145,19 @@ mod zset_float_forest;
 mod zset_ops;
 mod zset_trace;
 
+pub use codec_bin::{
+    Base64Decoder, BinCodecError, BinCursor, CANON_F32_NAN_BITS, DelimitedDecoder, Endian,
+    FixedSizeDecoder, FrameSlice, HeapFrameSlice, HexDecoder, LengthPrefixedDecoder, LengthWidth,
+    MAX_VARINT_BYTES, OwnedFrame, VarintDecoder, canonicalize_f32, canonicalize_f64, decode_base64,
+    decode_base64_into, decode_delimited_slice, decode_f32, decode_f32_canonical, decode_f64,
+    decode_f64_canonical, decode_f64_word, decode_fixed_size_heap, decode_fixed_size_slice,
+    decode_hex, decode_hex_into, decode_i8, decode_i16, decode_i32, decode_i64,
+    decode_length_prefixed_heap, decode_length_prefixed_slice, decode_sleb128, decode_u8,
+    decode_u16, decode_u32, decode_u64, decode_uleb128, encode_base64, encode_delimited,
+    encode_f32, encode_f64, encode_fixed_size, encode_hex, encode_i8, encode_i16, encode_i32,
+    encode_i64, encode_length_prefixed, encode_sleb128, encode_u8, encode_u16, encode_u32,
+    encode_u64, encode_uleb128, encode_uleb128_buf, zigzag_decode, zigzag_encode,
+};
 pub use dbsp::{
     ClosedWindow, DbspDistinctPipeline, DbspError, DbspKWayJoinCircuit, FirstArrivalDedupWindow,
     FixConfig, FixOutcome, FrontierAntichain, KeyedCoalescer, LatePolicy, LatestSignal,
