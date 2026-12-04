@@ -13,10 +13,15 @@ use zed_ds::{Arena, Id};
 use zed_intern::SymId;
 use zed_span::Span;
 
+use crate::ddg_rank::ValueDdgRank;
 use crate::error::ZirError;
 use crate::facts::EdgeFact;
+use crate::frames::FrameWindowPlan;
 use crate::keypath::ValueKeyPath;
+use crate::patch::{PatchPlan, SplicePlan};
 use crate::remap::NodeRemapInfo;
+use crate::stream_ir::StreamPlan;
+use crate::theta::ThetaLoopPlan;
 
 pub use crate::ir_ops::{ApplyTarget, ConstVal, ElseArm, NodeKind, PortOp, PrimArity, PrimOp};
 
@@ -247,6 +252,18 @@ pub struct ZirModule {
     pub keypaths: Vec<ValueKeyPath>,
     /// Optional remap conservation & injectivity certificate attachments (`R3-02a`).
     pub remaps: Vec<NodeRemapInfo>,
+    /// Optional three-tier DDG stratification and version-rank annotations (`R5-03/ddg-zir-ir`).
+    pub ddg_ranks: Vec<ValueDdgRank>,
+    /// Optional attached `Theta` loop plans validated by [`crate::validate_module`].
+    pub theta_plans: Vec<ThetaLoopPlan>,
+    /// Optional attached frame-window plans validated by [`crate::validate_module`].
+    pub frame_plans: Vec<FrameWindowPlan>,
+    /// Optional attached `patch` plans validated by [`crate::validate_module`].
+    pub patch_plans: Vec<PatchPlan>,
+    /// Optional attached `splice` plans validated by [`crate::validate_module`].
+    pub splice_plans: Vec<SplicePlan>,
+    /// Optional attached DBSP streaming dataflow plans validated by [`crate::validate_module`].
+    pub stream_plans: Vec<StreamPlan>,
 }
 
 impl ZirModule {
@@ -267,6 +284,12 @@ impl ZirModule {
             else_arm_pool: Vec::new(),
             keypaths: Vec::new(),
             remaps: Vec::new(),
+            ddg_ranks: Vec::new(),
+            theta_plans: Vec::new(),
+            frame_plans: Vec::new(),
+            patch_plans: Vec::new(),
+            splice_plans: Vec::new(),
+            stream_plans: Vec::new(),
         }
     }
 
@@ -334,5 +357,21 @@ impl ZirModule {
     #[must_use]
     pub fn remap_of(&self, node: NodeId) -> Option<&NodeRemapInfo> {
         self.remaps.iter().find(|r| r.node == node)
+    }
+
+    /// Returns the optional [`ValueDdgRank`] attached to `value`, if present.
+    #[must_use]
+    pub fn ddg_rank_of(&self, value: ValueId) -> Option<&ValueDdgRank> {
+        self.ddg_ranks.iter().find(|r| r.value == value)
+    }
+
+    /// Returns `true` iff any specialized ZIR plan table attached to this module is non-empty.
+    #[must_use]
+    pub const fn has_attached_plans(&self) -> bool {
+        !self.theta_plans.is_empty()
+            || !self.frame_plans.is_empty()
+            || !self.patch_plans.is_empty()
+            || !self.splice_plans.is_empty()
+            || !self.stream_plans.is_empty()
     }
 }

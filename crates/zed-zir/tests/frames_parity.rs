@@ -254,8 +254,8 @@ fn sentinel_fallback_and_break_checkpoints_parity() -> TestResult {
         (1, FrameAccessKind::RelativeLookback { dist: 3 }, 0, sp),
         // Runtime guarded absolute index on PresburgerSymbolic finite ring.
         (1, FrameAccessKind::AbsoluteIndex { gen_index: 0 }, 1, sp),
-        // SliceLastK with k = 0 -> empty slice.
-        (2, FrameAccessKind::SliceLastK { k: 0 }, 0, sp),
+        // SliceLastK with k = 1 -> empty slice when 0 frames committed, else last 1 frame.
+        (2, FrameAccessKind::SliceLastK { k: 1 }, 0, sp),
     ];
     let plan = FrameWindowPlan::from_theta_plan(&theta, &sites, &interner)?;
     assert_eq!(plan.vars[1].sentinel_depth, 2);
@@ -404,7 +404,7 @@ fn alpha_invariant_hashing_and_codec_roundtrip_and_adversarial() -> TestResult {
                 FrameAccessSite {
                     var_slot: 3,
                     kind: FrameAccessKind::SliceLastK { k: 2 },
-                    bounds: FrameBoundsProof::StaticallyProved,
+                    bounds: FrameBoundsProof::RuntimeGuarded,
                     min_step_at_site: 0,
                     span,
                 },

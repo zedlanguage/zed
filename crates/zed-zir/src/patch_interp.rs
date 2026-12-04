@@ -13,6 +13,7 @@ use zed_intern::SymId;
 
 use crate::ir::{ApplyTarget, ConstVal, FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule};
 use crate::patch::PatchTargetKind;
+use crate::patch_dynamic::DynamicDeltaEntry;
 use crate::patch_eval::{PatchEvalAtoms, PatchEvalInput, PatchEvalResult};
 use crate::patch_lower::PatchLoweredIr;
 use crate::patch_validate::PatchPlanError;
@@ -24,6 +25,7 @@ use self::fn_vm::{
 use self::prims::eval_prim;
 
 const MAX_THETA_ITERS: u64 = 50_000;
+const MAX_CALL_DEPTH: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum VmVal {
@@ -67,6 +69,42 @@ pub fn eval_lowered_patch_zir(
     let mut atom_map = InterpAtomMap::new(module, lowered, atoms);
     let arg = encode_eval_input(lowered, input, &mut atom_map)?;
     let out = run_driver(module, lowered.driver_fn, arg, &atom_map)?;
+    decode_eval_output(module, &out, lowered, input, atom_map, atoms)
+}
+
+/// Executes a lowered dynamic `PatchPlan` / `SplicePlan` RVSDG driver taking
+/// `(target, delta_batch)` and decodes the output back into [`PatchEvalResult`].
+pub fn eval_lowered_dynamic_patch_zir(
+    module: &ZirModule,
+    lowered: &PatchLoweredIr,
+    input: &PatchEvalInput,
+    delta: &[DynamicDeltaEntry],
+    atoms: PatchEvalAtoms,
+) -> Result<PatchEvalResult, PatchPlanError> {
+    if lowered.plan.dynamic_delta.is_none() {
+        return Err(PatchPlanError::InvalidDynamicPatch {
+            reason: "eval_lowered_dynamic_patch_zir requires a dynamic patch plan",
+        });
+    }
+    let mut atom_map = InterpAtomMap::new(module, lowered, atoms);
+    let arg = encode_eval_input(lowered, input, &mut atom_map)?;
+    let delta_vm = VmVal::Array(
+        delta
+            .iter()
+            .map(|e| {
+                VmVal::Tuple(vec![
+                    VmVal::Int(e.key),
+                    VmVal::Int(i64::from(e.kind.tag()) - 1),
+                    VmVal::Int(e.value),
+                ])
+            })
+            .collect(),
+    );
+    let func = module
+        .funcs
+        .get(lowered.driver_fn)
+        .ok_or(eval_err("invalid driver FuncId"))?;
+    let out = run_region(module, func.body, &[arg, delta_vm], &atom_map)?;
     decode_eval_output(module, &out, lowered, input, atom_map, atoms)
 }
 
@@ -213,6 +251,9 @@ pub(super) fn run_region(
             let nid = reg.nodes[cur.cursor];
             cur.cursor += 1;
             if let Some(child) = step_node(module, nid, &mut vals, atom_map)? {
+                if stack.len() >= MAX_CALL_DEPTH {
+                    return Err(eval_err("VM frame depth budget exceeded"));
+                }
                 stack.push((cur, nid));
                 cur = child;
             }
@@ -295,6 +336,21 @@ fn step_node(
             };
             bind_node_outputs(module, nid, &[clo], vals)?;
             Ok(None)
+        }
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(fid),
+        } => {
+            let func = module
+                .funcs
+                .get(fid)
+                .ok_or(eval_err("Direct Apply FuncId out of bounds"))?;
+            let call_args = read_vals(vals, inputs)?;
+            bind_region_params(module, func.body, &call_args, vals)?;
+            Ok(Some(Frame {
+                region: func.body,
+                cursor: 0,
+                theta_loop: None,
+            }))
         }
         NodeKind::Apply {
             target: ApplyTarget::Indirect,

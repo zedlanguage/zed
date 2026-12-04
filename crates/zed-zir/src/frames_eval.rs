@@ -58,19 +58,24 @@ fn validate_eval_sentinels(
     input: &FrameEvalInput,
 ) -> Result<(), FramePlanError> {
     for site in &plan.access_sites {
-        if site.bounds == crate::frames::FrameBoundsProof::StaticallyProved
-            && let FrameAccessKind::RelativeLookback { dist } = site.kind
-        {
-            let need = usize::try_from(u64::from(dist).saturating_sub(site.min_step_at_site))
-                .unwrap_or(usize::MAX);
-            let provided = input
-                .sentinels
-                .get(site.var_slot as usize)
-                .map_or(0, Vec::len);
-            if provided < need {
-                return Err(eval_err(
-                    "insufficient preloaded boundary sentinels for elided lookback",
-                ));
+        if site.bounds == crate::frames::FrameBoundsProof::StaticallyProved {
+            let required_dist = match site.kind {
+                FrameAccessKind::RelativeLookback { dist } => Some(u64::from(dist)),
+                FrameAccessKind::DynamicLookback { max_window } => Some(max_window),
+                FrameAccessKind::AbsoluteIndex { .. } | FrameAccessKind::SliceLastK { .. } => None,
+            };
+            if let Some(dist) = required_dist {
+                let need = usize::try_from(dist.saturating_sub(site.min_step_at_site))
+                    .unwrap_or(usize::MAX);
+                let provided = input
+                    .sentinels
+                    .get(site.var_slot as usize)
+                    .map_or(0, Vec::len);
+                if provided < need {
+                    return Err(eval_err(
+                        "insufficient preloaded boundary sentinels for elided lookback",
+                    ));
+                }
             }
         }
     }
@@ -205,6 +210,29 @@ fn eval_ref_access_site(
         FrameAccessKind::SliceLastK { k } => {
             let take = (k as usize).min(ring.len());
             FrameEvalVal::Slice(ring[ring.len() - take..].to_vec())
+        }
+        FrameAccessKind::DynamicLookback { max_window } => {
+            let dyn_k = 1 + (total_committed % max_window);
+            let d_u = usize::try_from(dyn_k).unwrap_or(usize::MAX);
+            let covers = match plan.vars[v].retention {
+                ThetaRetentionSpec::InPlaceZero => false,
+                ThetaRetentionSpec::FullHistory => true,
+                ThetaRetentionSpec::FixedRing(cap) | ThetaRetentionSpec::BoundedHistory(cap) => {
+                    dyn_k <= u64::from(cap)
+                }
+            };
+            if covers && ring.len() >= d_u {
+                FrameEvalVal::Int(ring[ring.len() - d_u])
+            } else if total_committed < dyn_k {
+                let neg = usize::try_from(dyn_k - total_committed).unwrap_or(usize::MAX);
+                if neg > 0 && neg <= sents.len() {
+                    FrameEvalVal::Int(sents[sents.len() - neg])
+                } else {
+                    FrameEvalVal::OutOfBounds
+                }
+            } else {
+                FrameEvalVal::OutOfBounds
+            }
         }
     }
 }

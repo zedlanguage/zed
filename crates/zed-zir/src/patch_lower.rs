@@ -28,6 +28,7 @@ use crate::patch::{
     PatchEditKind, PatchEditSpec, PatchOpKind, PatchPlan, PatchTargetKind, PatchUpdateOp,
     SplicePlan,
 };
+use crate::patch_dynamic_lower::emit_dynamic_patch_driver;
 use crate::patch_hash::compute_patch_lowered_digest;
 use crate::patch_lower_map::lower_map_patch;
 use crate::patch_lower_rank::{lower_rank_patch, lower_rank_splice};
@@ -105,7 +106,34 @@ pub fn lower_patch_plan_to_zir(
         oob: interner.intern("outOfBounds"),
         custom: BTreeMap::new(),
     };
-    let driver_fn = if plan.target_kind == PatchTargetKind::FunctionOverride {
+    let driver_fn = if let Some(spec) = plan.dynamic_delta {
+        if plan.target_kind == PatchTargetKind::FunctionOverride {
+            return Err(PatchPlanError::InvalidDynamicPatch {
+                reason: "FunctionOverride dynamic delta lowering is not supported",
+            });
+        }
+        if let Some(fid) = spec.update_lambda {
+            let Some(fdef) = module.funcs.get(fid) else {
+                return Err(PatchPlanError::InvalidDynamicPatch {
+                    reason: "dynamic patch update_lambda FuncId out of bounds in module",
+                });
+            };
+            let Some(body) = module.regions.get(fdef.body) else {
+                return Err(PatchPlanError::InvalidDynamicPatch {
+                    reason: "dynamic patch update_lambda body region out of bounds",
+                });
+            };
+            if body.params.len() != 2 || body.results.len() != 1 {
+                return Err(PatchPlanError::InvalidDynamicPatch {
+                    reason: "dynamic patch update_lambda must have signature (old, payload) -> new",
+                });
+            }
+        }
+        let mut app = ZirAppender::new(module);
+        let fid = emit_dynamic_patch_driver(&mut app, plan, spec, &atoms, interner);
+        app.take_err()?;
+        fid
+    } else if plan.target_kind == PatchTargetKind::FunctionOverride {
         fn_overlay::build_fn_patch_driver(module, plan, &mut atoms, interner)?
     } else {
         let mut app = ZirAppender::new(module);

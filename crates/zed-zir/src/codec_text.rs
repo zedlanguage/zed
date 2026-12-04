@@ -12,6 +12,7 @@ use zed_span::Span;
 
 use crate::codec_text_ops::{write_const_val, write_escaped_str, write_node_kind, write_zir_type};
 use crate::codec_text_parse::decode_text_impl;
+use crate::ddg_text::{write_attached_plans_section, write_ddg_ranks_section};
 use crate::error::{CodecError, ZirError};
 use crate::facts::{AliasClass, CostHint, DomainSummary, EdgeFact, Purity};
 use crate::ir::{RegionKind, ValueDef, ValueOrigin, ZirModule};
@@ -54,6 +55,8 @@ pub fn encode_text(module: &ZirModule, interner: &Interner) -> Result<String, Co
     write_funcs_section(&mut out, module, interner);
     write_keypaths_section(&mut out, module, interner);
     write_remaps_section(&mut out, module, interner);
+    write_ddg_ranks_section(&mut out, module);
+    write_attached_plans_section(&mut out, module, interner);
     out.push_str(")\n");
     Ok(out)
 }

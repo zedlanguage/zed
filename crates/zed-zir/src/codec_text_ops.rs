@@ -340,7 +340,7 @@ pub(crate) fn write_escaped_str(out: &mut String, text: &str) {
     out.push('"');
 }
 
-fn write_hex_bytes(out: &mut String, bytes: &[u8]) {
+pub(crate) fn write_hex_bytes(out: &mut String, bytes: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for &b in bytes {
         out.push(HEX[usize::from(b >> 4)] as char);

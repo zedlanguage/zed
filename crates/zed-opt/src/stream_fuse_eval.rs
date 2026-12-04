@@ -183,9 +183,13 @@ pub fn eval_fused_push_pull_fold_zero_alloc(
     }
 }
 
+pub(super) fn empty_batch_outcome() -> StreamEvalOutcome {
+    StreamEvalOutcome::Value(StreamValue::Batch(Vec::new()))
+}
+
 enum StageState {
     Stateless,
-    Delay(VecDeque<Vec<StreamRow>>),
+    Delay(VecDeque<StreamEvalOutcome>),
     Distinct(BTreeMap<(i64, i64), i64>),
     Integrate(BTreeMap<(i64, i64), i64>),
     Diff(Vec<StreamRow>),
@@ -211,9 +215,18 @@ impl StreamPlanExecutor {
             .iter()
             .map(|s| match s.kind {
                 StreamStageKind::Delay { depth, .. } => {
-                    let mut ring = VecDeque::with_capacity(depth as usize);
-                    for _ in 0..depth {
-                        ring.push_back(Vec::new());
+                    let count = (depth as usize).max(1);
+                    let mut ring = VecDeque::with_capacity(count);
+                    for _ in 0..count {
+                        ring.push_back(empty_batch_outcome());
+                    }
+                    StageState::Delay(ring)
+                }
+                StreamStageKind::NestedFixFeedback { step_inc, .. } => {
+                    let count = (step_inc as usize).max(1);
+                    let mut ring = VecDeque::with_capacity(count);
+                    for _ in 0..count {
+                        ring.push_back(empty_batch_outcome());
                     }
                     StageState::Delay(ring)
                 }
@@ -248,9 +261,16 @@ impl StreamPlanExecutor {
         sources: &BTreeMap<u32, Vec<StreamRow>>,
     ) -> Result<Vec<StreamEvalOutcome>, StreamEvalError> {
         let mut values: Vec<StreamEvalOutcome> = Vec::with_capacity(self.plan.stages.len());
+        let mut deferred_feedback: Vec<(usize, usize, u32)> = Vec::new();
         for idx in 0..self.plan.stages.len() {
-            let outcome = self.eval_stage(idx, sources, &values)?;
+            let outcome = self.eval_stage(idx, sources, &values, &mut deferred_feedback)?;
             values.push(outcome);
+        }
+        for (stage_idx, inp_idx, sid) in deferred_feedback {
+            let _ = expect_batch(&values, inp_idx, sid)?;
+            if let StageState::Delay(ring) = &mut self.states[stage_idx] {
+                ring.push_back(values[inp_idx].clone());
+            }
         }
         Ok(self
             .plan
@@ -265,6 +285,7 @@ impl StreamPlanExecutor {
         idx: usize,
         sources: &BTreeMap<u32, Vec<StreamRow>>,
         values: &[StreamEvalOutcome],
+        deferred_feedback: &mut Vec<(usize, usize, u32)>,
     ) -> Result<StreamEvalOutcome, StreamEvalError> {
         let stage = &self.plan.stages[idx];
         let effect = stage.effect;
@@ -278,7 +299,16 @@ impl StreamPlanExecutor {
                 self.stats.intermediate_batches_allocated += 1;
                 Ok(eval_distinct_trace(trace, rows, effect))
             }
-            (StageState::Delay(ring), StreamStageKind::Delay { input, .. }) => {
+            (
+                StageState::Delay(ring),
+                StreamStageKind::Delay { input, .. }
+                | StreamStageKind::NestedFixFeedback { input, .. },
+            ) => {
+                if input.index() >= idx {
+                    let popped = ring.pop_front().unwrap_or_else(empty_batch_outcome);
+                    deferred_feedback.push((idx, input.index(), sid));
+                    return Ok(popped);
+                }
                 let Some(rows) = expect_batch(values, input.index(), sid)? else {
                     return Ok(values[input.index()].clone());
                 };
@@ -412,6 +442,9 @@ fn eval_stateless_stage(
                 return Ok(values[input.index()].clone());
             };
             eval_fused_stage(rows, steps, *terminal_fold, effect, stats)
+        }
+        StreamStageKind::EnterScope { input, .. } | StreamStageKind::LeaveScope { input } => {
+            Ok(values[input.index()].clone())
         }
         _ => Ok(StreamEvalOutcome::Value(StreamValue::Batch(Vec::new()))),
     }

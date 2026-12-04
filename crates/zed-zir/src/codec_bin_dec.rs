@@ -4,9 +4,13 @@ use zed_hash::Digest;
 use zed_intern::{Interner, SymId};
 use zed_num::{CanonF32, CanonF64, Rat};
 
-use crate::codec_bin::{BINARY_FLAGS_KEYPATHS, BINARY_FLAGS_REMAPS, BINARY_MAGIC, BINARY_VERSION};
+use crate::codec_bin::{
+    BINARY_FLAGS_DDG_RANKS, BINARY_FLAGS_KEYPATHS, BINARY_FLAGS_PLANS, BINARY_FLAGS_REMAPS,
+    BINARY_MAGIC, BINARY_VERSION,
+};
 use crate::codec_bin_dec_nodes::{read_funcs, read_nodes, read_regions};
 use crate::codec_bin_dec_reader::{BinReader, read_type};
+use crate::ddg_codec::{read_attached_plans, read_ddg_ranks};
 use crate::error::CodecError;
 use crate::facts::{
     AliasClass, Congruence, CostHint, DomainSummary, EdgeFact, FactAddress, IntInterval, Purity,
@@ -30,7 +34,8 @@ pub(crate) fn decode_binary_impl(
         return Err(CodecError::UnsupportedVersion { version });
     }
     let flags = r.read_u16()?;
-    let known_flags = BINARY_FLAGS_KEYPATHS | BINARY_FLAGS_REMAPS;
+    let known_flags =
+        BINARY_FLAGS_KEYPATHS | BINARY_FLAGS_REMAPS | BINARY_FLAGS_DDG_RANKS | BINARY_FLAGS_PLANS;
     if (flags & !known_flags) != 0 {
         return Err(CodecError::UnsupportedFlags { flags });
     }
@@ -49,6 +54,12 @@ pub(crate) fn decode_binary_impl(
     }
     if (flags & BINARY_FLAGS_REMAPS) != 0 {
         read_remaps(&mut r, &syms, &mut module)?;
+    }
+    if (flags & BINARY_FLAGS_DDG_RANKS) != 0 {
+        read_ddg_ranks(&mut r, &mut module)?;
+    }
+    if (flags & BINARY_FLAGS_PLANS) != 0 {
+        read_attached_plans(&mut r, interner, &mut module)?;
     }
 
     if r.remaining() != 0 {

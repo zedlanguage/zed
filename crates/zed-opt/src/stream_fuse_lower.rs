@@ -22,6 +22,9 @@ fn is_stateful_stage_kind(kind: &StreamStageKind) -> bool {
         StreamStageKind::Arrangement { .. }
             | StreamStageKind::Integrate { .. }
             | StreamStageKind::Delay { .. }
+            | StreamStageKind::EnterScope { .. }
+            | StreamStageKind::LeaveScope { .. }
+            | StreamStageKind::NestedFixFeedback { .. }
     )
 }
 
@@ -150,7 +153,7 @@ pub(super) fn run_distinct_elision(
                 distinct[idx] = *initially_distinct;
             }
             StreamStageKind::Where { input, .. } | StreamStageKind::Delay { input, .. } => {
-                if !stage.effect.is_impure() {
+                if !stage.effect.is_impure() && input.index() < idx {
                     distinct[idx] = distinct[input.index()];
                     last_witness[idx] = last_witness[input.index()];
                 }
@@ -433,8 +436,10 @@ fn compact_eliminated_plan(plan: &StreamPlan, eliminated: &[bool]) -> StreamPlan
         new_id[idx] = assigned;
         let mut cloned = stage.clone();
         cloned.id = assigned;
-        remap_stage_inputs(&mut cloned.kind, &new_id);
         kept.push(cloned);
+    }
+    for stage in &mut kept {
+        remap_stage_inputs(&mut stage.kind, &new_id);
     }
     let outputs = plan.outputs.iter().map(|o| new_id[o.index()]).collect();
     StreamPlan {

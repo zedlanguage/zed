@@ -171,8 +171,10 @@ pub(super) fn compact_redirected_plan(
         new_id[idx] = assigned;
         let mut cloned = stage.clone();
         cloned.id = assigned;
-        remap_stage_inputs(&mut cloned.kind, &new_id);
         kept.push(cloned);
+    }
+    for stage in &mut kept {
+        remap_stage_inputs(&mut stage.kind, &new_id);
     }
     let outputs = plan.outputs.iter().map(|o| new_id[o.index()]).collect();
     StreamPlan {

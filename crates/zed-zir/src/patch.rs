@@ -13,6 +13,8 @@ pub use crate::patch_codec::{
     PATCH_CODEC_MAGIC, PATCH_CODEC_VERSION, decode_patch_plan, decode_splice_plan,
     encode_patch_plan, encode_splice_plan,
 };
+pub use crate::patch_dynamic::{DynamicDeltaEntry, DynamicPatchSpec};
+pub use crate::patch_dynamic_eval::eval_dynamic_patch_plan;
 pub use crate::patch_eval::{
     EvalFunctionOverlay, EvalFunctionSlot, PATCH_EVAL_ATOM_EXISTS, PATCH_EVAL_ATOM_MISSING,
     PATCH_EVAL_ATOM_OOB, PatchEvalAtoms, PatchEvalInput, PatchEvalResult, PatchEvalVal,
@@ -22,7 +24,7 @@ pub use crate::patch_hash::{
     PATCH_LOWER_HASH_TAG, PATCH_PLAN_HASH_TAG, compute_patch_lowered_digest,
     compute_patch_plan_digest, compute_splice_plan_digest,
 };
-pub use crate::patch_interp::eval_lowered_patch_zir;
+pub use crate::patch_interp::{eval_lowered_dynamic_patch_zir, eval_lowered_patch_zir};
 pub use crate::patch_lower::{PatchLoweredIr, lower_patch_plan_to_zir, lower_splice_plan_to_zir};
 pub use crate::patch_validate::{PatchPlanError, validate_patch_plan, validate_splice_plan};
 
@@ -369,6 +371,8 @@ pub struct PatchPlan {
     pub domain_prune: PatchDomainPrune,
     /// Strictly ascending canonical edit list ordered by `(is_seq_end, key, rank)`.
     pub edits: Vec<PatchEditSpec>,
+    /// Optional dynamic RVSDG-keyed batch specification (`F-15`; `None` for static literal plans).
+    pub dynamic_delta: Option<DynamicPatchSpec>,
     /// Optional debug plan name (ignored by α-invariant BLAKE3 hashing).
     pub debug_name: Option<SymId>,
     /// Source span (ignored by α-invariant BLAKE3 hashing).
@@ -404,6 +408,7 @@ impl PatchPlan {
             static_target_len,
             domain_prune,
             edits,
+            dynamic_delta: None,
             debug_name,
             span,
             digest: Digest::from_bytes([0; 32]),

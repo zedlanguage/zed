@@ -6,11 +6,14 @@ use crate::stream_ir::{
     FusedChainStep, FusedTerminalFold, KeyExtractorOp, StreamEffect, StreamIrError, StreamMapOp,
     StreamPlan, StreamStage, StreamStageKind, stage_inputs,
 };
+use crate::stream_ir_cycles::{is_positive_delay_stage, validate_stream_cycles};
 
-/// Validates structural acyclicity, dense topological numbering, operator parameter
-/// invariants, effect barrier legality, and one-sided join arrangement preconditions
-/// in a single `O(V + E)` pass.
+/// Validates structural well-formedness, dense stage numbering, `EnterScope`/`LeaveScope`
+/// wave-scope stack alignment, join/semijoin scope matching, operator parameter invariants,
+/// effect barrier legality, and `O(V + E)` directed cycle positivity (`Δ(C) > 0`).
 pub fn validate_stream_plan(plan: &StreamPlan) -> Result<(), StreamIrError> {
+    let n = plan.stages.len();
+    let mut has_back_edge = false;
     for (idx, stage) in plan.stages.iter().enumerate() {
         if stage.id.index() != idx {
             return Err(StreamIrError::StageIdMismatch {
@@ -18,19 +21,92 @@ pub fn validate_stream_plan(plan: &StreamPlan) -> Result<(), StreamIrError> {
                 found: stage.id.0,
             });
         }
+        let allows_back_edge = is_positive_delay_stage(&stage.kind);
         for inp in stage_inputs(&stage.kind).into_iter().flatten() {
-            if inp.index() >= idx {
+            if inp.index() >= n {
                 return Err(StreamIrError::InvalidStageInput {
                     stage: stage.id.0,
                     input: inp.0,
                 });
             }
+            if inp.index() >= idx {
+                if !allows_back_edge {
+                    return Err(StreamIrError::InvalidStageInput {
+                        stage: stage.id.0,
+                        input: inp.0,
+                    });
+                }
+                has_back_edge = true;
+            }
         }
+    }
+    for stage in &plan.stages {
         validate_stage_kind(stage, &plan.stages)?;
+        validate_stage_scope(stage, &plan.stages)?;
     }
     for out in &plan.outputs {
-        if out.index() >= plan.stages.len() {
+        if out.index() >= n {
             return Err(StreamIrError::InvalidOutput { stage: out.0 });
+        }
+    }
+    validate_stream_cycles(plan, has_back_edge)
+}
+
+fn validate_stage_scope(stage: &StreamStage, stages: &[StreamStage]) -> Result<(), StreamIrError> {
+    let sid = stage.id.0;
+    match &stage.kind {
+        StreamStageKind::EnterScope { input, .. } => {
+            let in_scope = stages[input.index()].scope.0;
+            if in_scope.checked_add(1) != Some(stage.scope.0) {
+                return Err(StreamIrError::InvalidStageConfig {
+                    stage: sid,
+                    reason: "EnterScope must increment wave scope depth by exactly 1",
+                });
+            }
+        }
+        StreamStageKind::LeaveScope { input } => {
+            let in_scope = stages[input.index()].scope.0;
+            if in_scope == 0 || in_scope - 1 != stage.scope.0 {
+                return Err(StreamIrError::InvalidStageConfig {
+                    stage: sid,
+                    reason: "LeaveScope must decrement non-zero wave scope depth by exactly 1",
+                });
+            }
+        }
+        StreamStageKind::StreamJoin { left, right, .. }
+        | StreamStageKind::StreamSemijoin { left, right, .. } => {
+            let ls = stages[left.index()].scope;
+            let rs = stages[right.index()].scope;
+            if ls != stage.scope || rs != stage.scope {
+                return Err(StreamIrError::InvalidStageConfig {
+                    stage: sid,
+                    reason: "stream join/semijoin inputs must match stage wave scope depth",
+                });
+            }
+        }
+        StreamStageKind::Delay { input, .. } if stages[input.index()].scope != stage.scope => {
+            return Err(StreamIrError::InvalidStageConfig {
+                stage: sid,
+                reason: "Delay input wave scope depth must match Delay stage scope",
+            });
+        }
+        StreamStageKind::NestedFixFeedback { input, .. }
+            if stage.scope.0 == 0 || stages[input.index()].scope != stage.scope =>
+        {
+            return Err(StreamIrError::InvalidStageConfig {
+                stage: sid,
+                reason: "NestedFixFeedback requires nested wave scope >= 1 matching input scope",
+            });
+        }
+        _ => {
+            for inp in stage_inputs(&stage.kind).into_iter().flatten() {
+                if stage.scope < stages[inp.index()].scope {
+                    return Err(StreamIrError::InvalidStageConfig {
+                        stage: sid,
+                        reason: "wave scope depth cannot decrease without LeaveScope",
+                    });
+                }
+            }
         }
     }
     Ok(())
@@ -48,26 +124,19 @@ fn validate_stage_kind(stage: &StreamStage, stages: &[StreamStage]) -> Result<()
                 reason: "delay depth must be >= 1",
             });
         }
+        StreamStageKind::NestedFixFeedback { step_inc, .. } if *step_inc == 0 => {
+            return Err(StreamIrError::InvalidStageConfig {
+                stage: sid,
+                reason: "nested fix feedback step_inc must be >= 1",
+            });
+        }
         StreamStageKind::Arrangement {
             key_extractor,
             order,
             scope,
             ..
         } => {
-            if *order != stage.order || *scope != stage.scope {
-                return Err(StreamIrError::InvalidStageConfig {
-                    stage: sid,
-                    reason: "arrangement order/scope metadata must match enclosing stage",
-                });
-            }
-            if let KeyExtractorOp::ModBucket { modulus } = key_extractor
-                && *modulus <= 0
-            {
-                return Err(StreamIrError::InvalidStageConfig {
-                    stage: sid,
-                    reason: "arrangement ModBucket modulus must be >= 1",
-                });
-            }
+            validate_arrangement_stage(stage, *key_extractor, *order, *scope)?;
         }
         StreamStageKind::StreamJoin {
             right,
@@ -109,6 +178,30 @@ fn validate_stage_kind(stage: &StreamStage, stages: &[StreamStage]) -> Result<()
             validate_fused_stage(stage, steps, *terminal_fold)?;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn validate_arrangement_stage(
+    stage: &StreamStage,
+    key_extractor: KeyExtractorOp,
+    order: crate::stream_ir::OrderTag,
+    scope: crate::stream_ir::WaveScopeDepth,
+) -> Result<(), StreamIrError> {
+    let sid = stage.id.0;
+    if order != stage.order || scope != stage.scope {
+        return Err(StreamIrError::InvalidStageConfig {
+            stage: sid,
+            reason: "arrangement order/scope metadata must match enclosing stage",
+        });
+    }
+    if let KeyExtractorOp::ModBucket { modulus } = key_extractor
+        && modulus <= 0
+    {
+        return Err(StreamIrError::InvalidStageConfig {
+            stage: sid,
+            reason: "arrangement ModBucket modulus must be >= 1",
+        });
     }
     Ok(())
 }

@@ -29,6 +29,12 @@ mod contify_meta;
 mod contify_plan;
 mod contify_region_ops;
 mod contify_rewrite;
+mod ddg_codec;
+mod ddg_hash;
+/// Three-tier algebraic DDG stratification and exact version-rank metadata (`R5-03/ddg-zir-ir`).
+pub mod ddg_rank;
+mod ddg_text;
+mod ddg_validate;
 /// Typed structural validation and codec error enums.
 pub mod error;
 /// Explicit edge facts ([`EdgeFact`], [`ZirType`], [`DomainSummary`], [`AliasClass`], [`Purity`], [`CostHint`]).
@@ -59,6 +65,11 @@ mod keypath_text;
 /// Canonical RVSDG `patch` & `splice` plans, domain pruning, validation, α-hashing, codec, lowering, and parity evaluation (`R4-01b/patch-splice`).
 pub mod patch;
 mod patch_codec;
+mod patch_dynamic;
+mod patch_dynamic_eval;
+mod patch_dynamic_lower;
+mod patch_dynamic_lower_rank;
+mod patch_dynamic_lower_seq;
 mod patch_eval;
 mod patch_hash;
 mod patch_interp;
@@ -135,7 +146,11 @@ mod share_verify;
 mod share_verify_nodes;
 /// First-class ZIR streaming pipeline and `Arrangement` metadata (`R5-02a/stream-fuse`).
 pub mod stream_ir;
+mod stream_ir_codec;
+mod stream_ir_codec_ops;
+mod stream_ir_cycles;
 mod stream_ir_hash;
+mod stream_ir_hash_scc;
 mod stream_ir_ops;
 mod stream_ir_validate;
 /// Canonical RVSDG `Theta`-loop plans, validation, α-invariant hashing, binary codec, lowering, and parity evaluation (`R4-01a/gen-zir`).
@@ -158,14 +173,15 @@ mod validate_scope;
 
 pub use builder::{ModuleBuilder, ParamSpec};
 pub use codec_bin::{
-    BINARY_FLAGS_FULL, BINARY_FLAGS_KEYPATHS, BINARY_FLAGS_REMAPS, BINARY_MAGIC, BINARY_VERSION,
-    decode_binary, encode_binary,
+    BINARY_FLAGS_DDG_RANKS, BINARY_FLAGS_FULL, BINARY_FLAGS_KEYPATHS, BINARY_FLAGS_PLANS,
+    BINARY_FLAGS_REMAPS, BINARY_MAGIC, BINARY_VERSION, decode_binary, encode_binary,
 };
 pub use codec_text::{TEXT_FORMAT_VERSION, decode_text, encode_text};
 pub use contify::{
     ContifyDecision, ContifyPlan, ContifySkipReason, ContifyStats, analyze_contification,
     contify_module, contify_module_in_place,
 };
+pub use ddg_rank::{DdgEdgeRank, DdgTier, ValueDdgRank, VersionRank};
 pub use error::{CodecError, ZirError};
 pub use facts::{
     AliasClass, Congruence, CostHint, DomainSummary, EdgeFact, FactAddress, IntInterval, Purity,
@@ -190,13 +206,14 @@ pub use keypath_lineage::{
     ZirLineageEntry, ZirLineageMap, ZirOrigin, build_zir_lineage, value_fact_addr,
 };
 pub use patch::{
-    EvalFunctionOverlay, EvalFunctionSlot, PATCH_CODEC_MAGIC, PATCH_CODEC_VERSION,
-    PATCH_EVAL_ATOM_EXISTS, PATCH_EVAL_ATOM_MISSING, PATCH_EVAL_ATOM_OOB, PATCH_LOWER_HASH_TAG,
-    PATCH_PLAN_HASH_TAG, PatchDomainPrune, PatchEditKind, PatchEditSpec, PatchEvalAtoms,
-    PatchEvalInput, PatchEvalResult, PatchEvalVal, PatchKeyPresence, PatchLoweredIr, PatchOpKind,
-    PatchPlan, PatchPlanError, PatchTargetKind, PatchUpdateOp, SplicePlan,
-    compute_patch_lowered_digest, compute_patch_plan_digest, compute_splice_plan_digest,
-    decode_patch_plan, decode_splice_plan, encode_patch_plan, encode_splice_plan,
+    DynamicDeltaEntry, DynamicPatchSpec, EvalFunctionOverlay, EvalFunctionSlot, PATCH_CODEC_MAGIC,
+    PATCH_CODEC_VERSION, PATCH_EVAL_ATOM_EXISTS, PATCH_EVAL_ATOM_MISSING, PATCH_EVAL_ATOM_OOB,
+    PATCH_LOWER_HASH_TAG, PATCH_PLAN_HASH_TAG, PatchDomainPrune, PatchEditKind, PatchEditSpec,
+    PatchEvalAtoms, PatchEvalInput, PatchEvalResult, PatchEvalVal, PatchKeyPresence,
+    PatchLoweredIr, PatchOpKind, PatchPlan, PatchPlanError, PatchTargetKind, PatchUpdateOp,
+    SplicePlan, compute_patch_lowered_digest, compute_patch_plan_digest,
+    compute_splice_plan_digest, decode_patch_plan, decode_splice_plan, encode_patch_plan,
+    encode_splice_plan, eval_dynamic_patch_plan, eval_lowered_dynamic_patch_zir,
     eval_lowered_patch_zir, eval_patch_plan, eval_splice_plan, lower_patch_plan_to_zir,
     lower_splice_plan_to_zir, validate_patch_plan, validate_splice_plan,
 };
@@ -258,10 +275,11 @@ pub use share::{
 };
 pub use stream_ir::{
     ARRANGEMENT_KEY_HASH_TAG, ArrangementKey, FusedChainStep, FusedTerminalFold, KeyExtractorOp,
-    OrderTag, STREAM_DEFAULT_OVERFLOW_ATOM, STREAM_IR_HASH_TAG, StreamEffect, StreamFoldOp,
-    StreamInjectivityWitness, StreamIrError, StreamMapOp, StreamPlan, StreamPredOp, StreamStage,
-    StreamStageId, StreamStageKind, WaveScopeDepth, compute_arrangement_key,
-    compute_stage_alpha_digests, compute_stream_plan_digest, invertibility_meet,
+    OrderTag, STREAM_CODEC_MAGIC, STREAM_CODEC_VERSION, STREAM_DEFAULT_OVERFLOW_ATOM,
+    STREAM_IR_HASH_TAG, StreamEffect, StreamFoldOp, StreamInjectivityWitness, StreamIrError,
+    StreamMapOp, StreamPlan, StreamPredOp, StreamStage, StreamStageId, StreamStageKind,
+    WaveScopeDepth, compute_arrangement_key, compute_stage_alpha_digests,
+    compute_stream_plan_digest, decode_stream_plan, encode_stream_plan, invertibility_meet,
     preserves_key_uniqueness, remap_stage_inputs, stage_inputs, stage_use_counts,
     validate_stream_plan,
 };

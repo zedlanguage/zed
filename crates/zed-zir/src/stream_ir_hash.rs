@@ -49,15 +49,31 @@ pub fn compute_arrangement_key(
 /// always hash identically.
 #[must_use]
 pub fn compute_stage_alpha_digests(plan: &StreamPlan) -> Vec<Digest> {
+    let mut has_back_edge = false;
     let mut digests = Vec::with_capacity(plan.stages.len());
-    for stage in &plan.stages {
-        let mut h = Hasher::new(Domain::Zir);
-        h.write_str(STAGE_ALPHA_HASH_TAG);
-        write_stage_header(&mut h, stage);
-        write_stage_kind_alpha(&mut h, &stage.kind, &digests);
-        digests.push(h.finish());
+    for (idx, stage) in plan.stages.iter().enumerate() {
+        if crate::stream_ir::stage_inputs(&stage.kind)
+            .into_iter()
+            .flatten()
+            .any(|inp| inp.index() >= idx)
+        {
+            has_back_edge = true;
+            break;
+        }
+        digests.push(hash_acyclic_stage(stage, &digests));
+    }
+    if has_back_edge {
+        return crate::stream_ir_hash_scc::compute_cyclic_stage_alpha_digests(plan);
     }
     digests
+}
+
+pub(crate) fn hash_acyclic_stage(stage: &StreamStage, prev_digests: &[Digest]) -> Digest {
+    let mut h = Hasher::new(Domain::Zir);
+    h.write_str(STAGE_ALPHA_HASH_TAG);
+    write_stage_header(&mut h, stage);
+    write_stage_kind_alpha(&mut h, &stage.kind, prev_digests);
+    h.finish()
 }
 
 /// Computes the canonical structural BLAKE3 digest of `plan` in `O(V + E)`.
@@ -78,7 +94,7 @@ pub fn compute_stream_plan_digest(plan: &StreamPlan) -> Digest {
     h.finish()
 }
 
-fn write_stage_header(h: &mut Hasher, stage: &StreamStage) {
+pub(crate) fn write_stage_header(h: &mut Hasher, stage: &StreamStage) {
     h.write_u32(stage.region_id);
     h.write_u32(u32::from(stage.scope.0));
     write_order_tag(h, stage.order);
@@ -267,7 +283,7 @@ fn write_fused_steps(
     }
 }
 
-fn write_kind_payload(h: &mut Hasher, kind: &StreamStageKind) {
+pub(crate) fn write_kind_payload(h: &mut Hasher, kind: &StreamStageKind) {
     match kind {
         StreamStageKind::Source {
             source_id,
@@ -363,6 +379,15 @@ fn write_stateful_kind_payload(h: &mut Hasher, kind: &StreamStageKind) {
         } => {
             h.write_tag(13);
             write_fused_steps(h, steps, *terminal_fold);
+        }
+        StreamStageKind::EnterScope { inner_scope, .. } => {
+            h.write_tag(14);
+            h.write_u32(u32::from(*inner_scope));
+        }
+        StreamStageKind::LeaveScope { .. } => h.write_tag(15),
+        StreamStageKind::NestedFixFeedback { step_inc, .. } => {
+            h.write_tag(16);
+            h.write_u32(*step_inc);
         }
         _ => {}
     }

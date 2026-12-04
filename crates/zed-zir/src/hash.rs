@@ -23,6 +23,7 @@ use zed_ds::{DenseMap, DiGraph, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_s
 use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
 
+use crate::ddg_hash::mix_ddg_and_attached_plans_digest;
 use crate::error::ZirError;
 use crate::facts::{EdgeFact, Purity};
 use crate::hash::captures::find_detached_root_region;
@@ -52,7 +53,7 @@ pub fn combine_module_digest_with_trie(entry_digest: Option<Digest>, trie_root: 
 /// Independent of binder names, `SymId` integers, arena ID numbering, and the
 /// order of independent pure nodes or top-level functions.
 pub fn alpha_hash_module(module: &ZirModule, interner: &Interner) -> Result<Digest, ZirError> {
-    let func_digests = compute_all_func_digests(module, interner)?;
+    let (func_digests, hasher) = compute_all_func_digests_with_hasher(module, interner)?;
     let entry_digest = match module.entry {
         Some(fid) => {
             let d = func_digests
@@ -78,9 +79,14 @@ pub fn alpha_hash_module(module: &ZirModule, interner: &Interner) -> Result<Dige
         entries.push((func.exported, d));
     }
     let trie = FuncDigestTrie::from_entries(entries);
-    Ok(combine_module_digest_with_trie(
-        entry_digest,
-        trie.root_digest(),
+    let base = combine_module_digest_with_trie(entry_digest, trie.root_digest());
+    let value_digests = hasher.into_value_digests();
+    Ok(mix_ddg_and_attached_plans_digest(
+        base,
+        module,
+        interner,
+        &value_digests,
+        &func_digests,
     ))
 }
 

@@ -12,6 +12,7 @@ use crate::patch::{
     PatchEditKind, PatchEditSpec, PatchKeyPresence, PatchOpKind, PatchPlan, PatchTargetKind,
     SplicePlan,
 };
+use crate::patch_dynamic::validate_dynamic_patch_plan;
 use crate::rc_model::RcPlanError;
 
 use self::sim::{RequiredAtoms, simulate_all_key_groups};
@@ -136,6 +137,18 @@ pub enum PatchPlanError {
         /// Diagnostic detail.
         reason: &'static str,
     },
+    /// Dynamic RVSDG `PatchPlan` / `SplicePlan` violated structural or target-kind invariants.
+    #[error("invalid dynamic patch specification: {reason}")]
+    InvalidDynamicPatch {
+        /// Diagnostic detail.
+        reason: &'static str,
+    },
+    /// Dynamic `PatchPlan` version edges aliased each other or `delta_src`.
+    #[error("dynamic patch version edge aliasing violation: {reason}")]
+    VersionEdgeAliasing {
+        /// Diagnostic detail.
+        reason: &'static str,
+    },
     /// Plan BLAKE3 digest did not match recomputed α-invariant digest.
     #[error("PatchPlan digest mismatch")]
     DigestMismatch,
@@ -171,6 +184,9 @@ pub fn validate_patch_plan(plan: &PatchPlan) -> Result<(), PatchPlanError> {
         return Err(PatchPlanError::SpliceUnsupportedTarget {
             target: plan.target_kind,
         });
+    }
+    if let Some(spec) = &plan.dynamic_delta {
+        return validate_dynamic_patch_plan(plan, spec);
     }
     let mut seen_origins: FastHashSet<i64> = FastHashSet::default();
     validate_edit_shapes_and_order(plan, &mut seen_origins)?;

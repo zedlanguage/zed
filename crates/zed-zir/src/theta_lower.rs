@@ -362,6 +362,29 @@ impl<'a> ZirAppender<'a> {
         self.emit_node(region, NodeKind::Theta { body }, carried, out_facts, span)
     }
 
+    pub(crate) fn emit_apply_direct(
+        &mut self,
+        region: RegionId,
+        func: FuncId,
+        args: &[ValueId],
+        out_fact: EdgeFact,
+        span: Span,
+    ) -> ValueId {
+        self.emit_node(
+            region,
+            NodeKind::Apply {
+                target: crate::ir::ApplyTarget::Direct(func),
+            },
+            args,
+            &[out_fact],
+            span,
+        )
+        .1
+        .first()
+        .copied()
+        .unwrap_or(ValueId(0))
+    }
+
     fn emit_node(
         &mut self,
         region: RegionId,

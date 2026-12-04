@@ -20,9 +20,12 @@ pub(super) fn eval_prim(
         (PrimOp::Mul, [VmVal::Int(a), VmVal::Int(b)]) => Ok(a
             .checked_mul(*b)
             .map_or(VmVal::Atom(atom_map.overflow_sym), VmVal::Int)),
+        (PrimOp::Eq, [VmVal::Int(a), VmVal::Int(b)]) => Ok(VmVal::Bool(a == b)),
         (PrimOp::Lt, [VmVal::Int(a), VmVal::Int(b)]) => Ok(VmVal::Bool(a < b)),
         (PrimOp::Le, [VmVal::Int(a), VmVal::Int(b)]) => Ok(VmVal::Bool(a <= b)),
         (PrimOp::And, [VmVal::Bool(a), VmVal::Bool(b)]) => Ok(VmVal::Bool(*a && *b)),
+        (PrimOp::Or, [VmVal::Bool(a), VmVal::Bool(b)]) => Ok(VmVal::Bool(*a || *b)),
+        (PrimOp::Not, [VmVal::Bool(a)]) => Ok(VmVal::Bool(!*a)),
         (PrimOp::IsAnyAtom, [v]) => Ok(VmVal::Bool(matches!(v, VmVal::Atom(_)))),
         (PrimOp::AtomIs(sym), [v]) => Ok(VmVal::Bool(matches!(v, VmVal::Atom(s) if *s == sym))),
         (PrimOp::TupleMake, _) => Ok(VmVal::Tuple(args.to_vec())),

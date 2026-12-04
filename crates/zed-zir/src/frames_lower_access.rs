@@ -65,6 +65,9 @@ pub(crate) fn emit_access_fn(
             let kv = a.emit_int(fn_reg, i64::from(k), ctx.sp);
             emit_slice_last_k_zir(a, fn_reg, params.ring, kv, &af, ctx.sp)
         }
+        FrameAccessKind::DynamicLookback { max_window } => {
+            emit_dynamic_lookback_access(a, fn_reg, var, max_window, params, &ctx)
+        }
     };
     a.set_region_results(fn_reg, &[out]);
     fid
@@ -123,6 +126,57 @@ fn emit_relative_access(
     )[0]
 }
 
+fn emit_dynamic_lookback_access(
+    a: &mut ZirAppender<'_>,
+    reg: RegionId,
+    var: &FrameVarWindowSpec,
+    max_window: u64,
+    params: AccessParams,
+    ctx: &AccessCtx,
+) -> ValueId {
+    let sp = ctx.sp;
+    let max_w_v = a.emit_int(reg, i64::try_from(max_window).unwrap_or(i64::MAX), sp);
+    let one_v = a.emit_int(reg, 1, sp);
+    let rem = a.emit_prim(reg, PrimOp::Mod, &[params.total, max_w_v], int_fact(), sp);
+    let dyn_k = a.emit_prim(reg, PrimOp::Add, &[rem, one_v], int_fact(), sp);
+    let rlen = a.emit_prim(reg, PrimOp::ArrayLen, &[params.ring], int_fact(), sp);
+    if ctx.bounds == FrameBoundsProof::StaticallyProved && var.sentinel_depth == 0 {
+        let idx = a.emit_prim(reg, PrimOp::Sub, &[rlen, dyn_k], int_fact(), sp);
+        return a.emit_prim(reg, PrimOp::ArrayGet, &[params.ring, idx], int_fact(), sp);
+    }
+    let in_ring = a.emit_prim(reg, PrimOp::Ge, &[rlen, dyn_k], bool_fact(), sp);
+    let af = arr_int_fact();
+    let specs = [
+        ParamSpec::new(af.clone()),
+        ParamSpec::new(af),
+        ParamSpec::new(int_fact()),
+        ParamSpec::new(int_fact()),
+    ];
+    let (br_hit, ph) = a.create_region(RegionKind::GammaBranch, &specs);
+    let len_h = a.emit_prim(br_hit, PrimOp::ArrayLen, &[ph[0]], int_fact(), sp);
+    let idx_h = a.emit_prim(br_hit, PrimOp::Sub, &[len_h, ph[3]], int_fact(), sp);
+    let hit_v = a.emit_prim(br_hit, PrimOp::ArrayGet, &[ph[0], idx_h], int_fact(), sp);
+    a.set_region_results(br_hit, &[hit_v]);
+
+    let (br_miss, pm) = a.create_region(RegionKind::GammaBranch, &specs);
+    let miss_v = emit_sentinel_or_oob_val(a, br_miss, pm[3], pm[1], pm[2], ctx);
+    a.set_region_results(br_miss, &[miss_v]);
+
+    let out_f = if ctx.bounds == FrameBoundsProof::StaticallyProved {
+        int_fact()
+    } else {
+        ctx.res_fact.clone()
+    };
+    a.emit_gamma(
+        reg,
+        in_ring,
+        &[params.ring, params.sent, params.total, dyn_k],
+        &[br_miss, br_hit],
+        &[out_f],
+        sp,
+    )[0]
+}
+
 fn emit_sentinel_or_oob(
     a: &mut ZirAppender<'_>,
     reg: RegionId,
@@ -131,8 +185,19 @@ fn emit_sentinel_or_oob(
     total_v: ValueId,
     ctx: &AccessCtx,
 ) -> ValueId {
+    let d_v = a.emit_int(reg, i64::from(dist), ctx.sp);
+    emit_sentinel_or_oob_val(a, reg, d_v, sent_v, total_v, ctx)
+}
+
+fn emit_sentinel_or_oob_val(
+    a: &mut ZirAppender<'_>,
+    reg: RegionId,
+    d_v: ValueId,
+    sent_v: ValueId,
+    total_v: ValueId,
+    ctx: &AccessCtx,
+) -> ValueId {
     let sp = ctx.sp;
-    let d_v = a.emit_int(reg, i64::from(dist), sp);
     let neg_d = a.emit_prim(reg, PrimOp::Sub, &[d_v, total_v], int_fact(), sp);
     let slen = a.emit_prim(reg, PrimOp::ArrayLen, &[sent_v], int_fact(), sp);
     if ctx.bounds == FrameBoundsProof::StaticallyProved {

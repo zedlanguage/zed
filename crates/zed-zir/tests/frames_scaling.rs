@@ -36,7 +36,7 @@ fn build_scaled_frame_plan(n: usize) -> (FrameWindowPlan, Interner) {
         let slot = u32::try_from(i).unwrap_or(u32::MAX);
         let (retention, max_lb, kind) = match i % 3 {
             0 => (
-                ThetaRetentionSpec::InPlaceZero,
+                ThetaRetentionSpec::FixedRing(2),
                 0,
                 FrameAccessKind::SliceLastK { k: 2 },
             ),

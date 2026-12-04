@@ -6,12 +6,14 @@
 //! renaming binders or interning in a different order yields bit-identical
 //! digests.
 
+use zed_ds::DenseMap;
 use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
 
 use crate::hash_facts::hash_type;
-use crate::ir::FuncId;
+use crate::ir::{FuncId, ValueId};
 use crate::patch::{PatchEditSpec, PatchPlan, PatchUpdateOp, SplicePlan};
+use crate::patch_dynamic::{write_dynamic_patch_alpha_hash, write_dynamic_patch_hash};
 
 /// Domain-separation version tag for [`PatchPlan`] / [`SplicePlan`] BLAKE3 digests.
 pub const PATCH_PLAN_HASH_TAG: &str = "zed.zir.patch_plan.v1";
@@ -23,20 +25,56 @@ pub const PATCH_LOWER_HASH_TAG: &str = "zed.zir.patch_lower.v1";
 #[must_use]
 pub fn compute_patch_plan_digest(plan: &PatchPlan, interner: &Interner) -> Digest {
     let mut h = Hasher::new(Domain::Zir);
+    write_patch_plan_core(&mut h, plan, interner);
+    if let Some(spec) = &plan.dynamic_delta {
+        write_dynamic_patch_hash(&mut h, spec);
+    }
+    h.finish()
+}
+
+/// Computes a module-scoped α-invariant BLAKE3-256 digest of `plan` committing
+/// any attached [`crate::patch_dynamic::DynamicPatchSpec`] handles via their
+/// α-invariant `value_digests` and `func_digests`.
+#[must_use]
+pub(crate) fn compute_patch_plan_alpha_digest(
+    plan: &PatchPlan,
+    interner: &Interner,
+    value_digests: &DenseMap<ValueId, Digest>,
+    func_digests: &DenseMap<FuncId, Digest>,
+) -> Digest {
+    let mut h = Hasher::new(Domain::Zir);
+    write_patch_plan_core(&mut h, plan, interner);
+    if let Some(spec) = &plan.dynamic_delta {
+        write_dynamic_patch_alpha_hash(&mut h, spec, value_digests, func_digests);
+    }
+    h.finish()
+}
+
+/// Computes a module-scoped α-invariant BLAKE3-256 digest of a [`SplicePlan`].
+#[must_use]
+pub(crate) fn compute_splice_plan_alpha_digest(
+    plan: &SplicePlan,
+    interner: &Interner,
+    value_digests: &DenseMap<ValueId, Digest>,
+    func_digests: &DenseMap<FuncId, Digest>,
+) -> Digest {
+    compute_patch_plan_alpha_digest(&plan.inner, interner, value_digests, func_digests)
+}
+
+fn write_patch_plan_core(h: &mut Hasher, plan: &PatchPlan, interner: &Interner) {
     h.write_str(PATCH_PLAN_HASH_TAG);
     h.write_u8(plan.op_kind.tag());
     h.write_u8(plan.target_kind.tag());
-    hash_type(&mut h, &plan.key_ty, interner);
-    hash_type(&mut h, &plan.val_ty, interner);
+    hash_type(h, &plan.key_ty, interner);
+    hash_type(h, &plan.val_ty, interner);
     h.write_option(plan.static_target_len.as_ref(), |h, &len| h.write_u64(len));
     h.write_u8(u8::from(plan.domain_prune.may_emit_exists));
     h.write_u8(u8::from(plan.domain_prune.may_emit_missing));
     h.write_u8(u8::from(plan.domain_prune.may_emit_oob));
     h.write_u64(plan.edits.len() as u64);
     for edit in &plan.edits {
-        write_edit_spec(&mut h, edit);
+        write_edit_spec(h, edit);
     }
-    h.finish()
 }
 
 /// Computes the α-invariant framed BLAKE3-256 digest of a [`SplicePlan`].

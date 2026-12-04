@@ -37,8 +37,13 @@ pub enum FrameAccessKind {
     },
     /// Bounded trailing history slice `::frames with bound(k)`.
     SliceLastK {
-        /// Maximum number of trailing frames retained by this read site.
+        /// Maximum number of trailing frames retained by this read site (`>= 1`).
         k: u32,
+    },
+    /// Tier-2/3 bounded dynamic lookback `frames[t - k]` where runtime `k` lies in `1..=max_window`.
+    DynamicLookback {
+        /// Maximum dynamic lookback offset (`1 <= max_window <= retention`).
+        max_window: u64,
     },
 }
 
@@ -48,6 +53,7 @@ impl FrameAccessKind {
             Self::RelativeLookback { .. } => 1,
             Self::AbsoluteIndex { .. } => 2,
             Self::SliceLastK { .. } => 3,
+            Self::DynamicLookback { .. } => 4,
         }
     }
 }
@@ -250,10 +256,19 @@ fn infer_var_sentinel_depth(
     }
     let mut needed = 0u64;
     for &(site_slot, kind, min_step, _) in requested_sites {
-        if site_slot == slot
-            && let FrameAccessKind::RelativeLookback { dist } = kind
-        {
-            needed = needed.max(u64::from(dist).saturating_sub(min_step));
+        if site_slot == slot {
+            match kind {
+                FrameAccessKind::RelativeLookback { dist } => {
+                    needed = needed.max(u64::from(dist).saturating_sub(min_step));
+                }
+                FrameAccessKind::SliceLastK { k } => {
+                    needed = needed.max(u64::from(k).saturating_sub(min_step));
+                }
+                FrameAccessKind::DynamicLookback { max_window } => {
+                    needed = needed.max(max_window.saturating_sub(min_step));
+                }
+                FrameAccessKind::AbsoluteIndex { .. } => {}
+            }
         }
     }
     let clamped = needed.min(u64::from(max_lookback));
@@ -324,6 +339,27 @@ pub const fn infer_bounds_proof(
                 }
             }
         }
-        FrameAccessKind::SliceLastK { .. } => FrameBoundsProof::StaticallyProved,
+        FrameAccessKind::SliceLastK { k } => {
+            if k >= 1 && retention.covers_lookback(k) && min_step_at_site >= k as u64 {
+                FrameBoundsProof::StaticallyProved
+            } else {
+                FrameBoundsProof::RuntimeGuarded
+            }
+        }
+        FrameAccessKind::DynamicLookback { max_window } => {
+            let valid_w = max_window >= 1 && max_window <= i64::MAX as u64;
+            let covered = match retention {
+                ThetaRetentionSpec::InPlaceZero => false,
+                ThetaRetentionSpec::FullHistory => valid_w,
+                ThetaRetentionSpec::FixedRing(cap) | ThetaRetentionSpec::BoundedHistory(cap) => {
+                    valid_w && max_window <= cap as u64
+                }
+            };
+            if covered && min_step_at_site.saturating_add(sentinel_depth as u64) >= max_window {
+                FrameBoundsProof::StaticallyProved
+            } else {
+                FrameBoundsProof::RuntimeGuarded
+            }
+        }
     }
 }

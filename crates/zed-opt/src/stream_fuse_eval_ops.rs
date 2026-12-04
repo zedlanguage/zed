@@ -220,12 +220,14 @@ pub(super) fn eval_distinct_trace(
 }
 
 pub(super) fn eval_delay_ring(
-    ring: &mut VecDeque<Vec<StreamRow>>,
+    ring: &mut VecDeque<StreamEvalOutcome>,
     rows: &[StreamRow],
 ) -> StreamEvalOutcome {
-    let emitted = ring.pop_front().unwrap_or_default();
-    ring.push_back(rows.to_vec());
-    StreamEvalOutcome::Value(StreamValue::Batch(emitted))
+    let emitted = ring
+        .pop_front()
+        .unwrap_or_else(super::eval::empty_batch_outcome);
+    ring.push_back(StreamEvalOutcome::Value(StreamValue::Batch(rows.to_vec())));
+    emitted
 }
 
 pub(super) fn eval_integrate_trace(

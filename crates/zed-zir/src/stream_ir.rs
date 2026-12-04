@@ -15,6 +15,9 @@ use crate::remap::{
     ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert, ZirProofGrade, ZirWitnessDetail,
 };
 
+pub use crate::stream_ir_codec::{
+    STREAM_CODEC_MAGIC, STREAM_CODEC_VERSION, decode_stream_plan, encode_stream_plan,
+};
 pub use crate::stream_ir_hash::{
     ARRANGEMENT_KEY_HASH_TAG, STREAM_IR_HASH_TAG, compute_arrangement_key,
     compute_stage_alpha_digests, compute_stream_plan_digest,
@@ -298,6 +301,25 @@ pub enum StreamStageKind {
         /// Optional fused terminal fold eliminating all intermediate batch allocations.
         terminal_fold: Option<FusedTerminalFold>,
     },
+    /// Enters a nested wave / incremental `fix` scope (`scope_out = scope_in + 1`).
+    EnterScope {
+        /// Upstream outer-scope stream stage.
+        input: StreamStageId,
+        /// Logical inner scope identifier.
+        inner_scope: u16,
+    },
+    /// Exits the innermost nested wave scope (`scope_out = scope_in - 1`).
+    LeaveScope {
+        /// Upstream inner-scope stream stage.
+        input: StreamStageId,
+    },
+    /// Nested incremental `fix` feedback back-edge advancing the inner fix coordinate (`step_inc >= 1`).
+    NestedFixFeedback {
+        /// Upstream stage feeding back into the next inner fix step.
+        input: StreamStageId,
+        /// Strictly positive inner fix-step increment (`>= 1`).
+        step_inc: u32,
+    },
 }
 
 /// One node in a topologically ordered [`StreamPlan`].
@@ -359,6 +381,12 @@ pub enum StreamIrError {
         /// Static invariant failure description.
         reason: &'static str,
     },
+    /// Directed cycle in the stream plan violates strict `Δ(C) > 0` delay positivity.
+    #[error("stream plan contains a zero-delay directed cycle through stage {stage}")]
+    ZeroDelayCycle {
+        /// Representative stage participating in the forbidden zero-delay cycle.
+        stage: u32,
+    },
 }
 
 /// Returns up to two upstream input [`StreamStageId`]s of `kind` in deterministic order.
@@ -376,7 +404,10 @@ pub const fn stage_inputs(kind: &StreamStageKind) -> [Option<StreamStageId>; 2] 
         | StreamStageKind::Arrangement { input, .. }
         | StreamStageKind::TumblingWindow { input, .. }
         | StreamStageKind::Fold { input, .. }
-        | StreamStageKind::FusedPushPull { input, .. } => [Some(input), None],
+        | StreamStageKind::FusedPushPull { input, .. }
+        | StreamStageKind::EnterScope { input, .. }
+        | StreamStageKind::LeaveScope { input }
+        | StreamStageKind::NestedFixFeedback { input, .. } => [Some(input), None],
         StreamStageKind::StreamJoin { left, right, .. }
         | StreamStageKind::StreamSemijoin { left, right, .. } => [Some(left), Some(right)],
     }
@@ -401,7 +432,10 @@ pub fn remap_stage_inputs(kind: &mut StreamStageKind, remap: &[StreamStageId]) {
         | StreamStageKind::Arrangement { input, .. }
         | StreamStageKind::TumblingWindow { input, .. }
         | StreamStageKind::Fold { input, .. }
-        | StreamStageKind::FusedPushPull { input, .. } => map_id(input),
+        | StreamStageKind::FusedPushPull { input, .. }
+        | StreamStageKind::EnterScope { input, .. }
+        | StreamStageKind::LeaveScope { input }
+        | StreamStageKind::NestedFixFeedback { input, .. } => map_id(input),
         StreamStageKind::StreamJoin { left, right, .. }
         | StreamStageKind::StreamSemijoin { left, right, .. } => {
             map_id(left);

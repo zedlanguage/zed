@@ -57,6 +57,7 @@ pub fn encode_frame_window_plan(plan: &FrameWindowPlan, interner: &Interner) -> 
             FrameAccessKind::RelativeLookback { dist } => push_u32(&mut buf, dist),
             FrameAccessKind::AbsoluteIndex { gen_index } => push_u64(&mut buf, gen_index),
             FrameAccessKind::SliceLastK { k } => push_u32(&mut buf, k),
+            FrameAccessKind::DynamicLookback { max_window } => push_u64(&mut buf, max_window),
         }
         buf.push(site.bounds.tag());
         push_u64(&mut buf, site.min_step_at_site);
@@ -233,6 +234,9 @@ fn decode_access_kind(r: &mut Reader<'_>) -> Result<FrameAccessKind, FramePlanEr
             gen_index: r.read_u64()?,
         }),
         3 => Ok(FrameAccessKind::SliceLastK { k: r.read_u32()? }),
+        4 => Ok(FrameAccessKind::DynamicLookback {
+            max_window: r.read_u64()?,
+        }),
         _ => Err(FramePlanError::Codec {
             reason: "invalid access kind tag",
         }),

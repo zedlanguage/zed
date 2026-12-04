@@ -14,6 +14,7 @@ use crate::codec_bin_nodes::{
     write_bytes_prefixed, write_funcs, write_int, write_len, write_nodes, write_opt_int,
     write_opt_u32, write_regions, write_u16, write_u32, write_u64,
 };
+use crate::ddg_codec::{write_attached_plans, write_ddg_ranks};
 use crate::error::{CodecError, ZirError};
 use crate::facts::{AliasClass, CostHint, DomainSummary, EdgeFact, Purity, ZirType};
 use crate::ir::{ConstVal, NodeKind, PrimOp, ValueOrigin, ZirModule};
@@ -34,6 +35,12 @@ pub const BINARY_FLAGS_KEYPATHS: u16 = 0x0002;
 
 /// Flags bit indicating full ZIR with an appended remap & injectivity certificate section.
 pub const BINARY_FLAGS_REMAPS: u16 = 0x0004;
+
+/// Flags bit indicating full ZIR with an appended DDG rank metadata section.
+pub const BINARY_FLAGS_DDG_RANKS: u16 = 0x0020;
+
+/// Flags bit indicating full ZIR with an appended specialized ZIR plans section.
+pub const BINARY_FLAGS_PLANS: u16 = 0x0040;
 
 /// Encodes `module` into a self-contained versioned binary byte stream.
 pub fn encode_binary(module: &ZirModule, interner: &Interner) -> Result<Vec<u8>, CodecError> {
@@ -60,12 +67,19 @@ pub fn encode_binary(module: &ZirModule, interner: &Interner) -> Result<Vec<u8>,
     if !module.remaps.is_empty() {
         flags |= BINARY_FLAGS_REMAPS;
     }
+    if !module.ddg_ranks.is_empty() {
+        flags |= BINARY_FLAGS_DDG_RANKS;
+    }
+    if module.has_attached_plans() {
+        flags |= BINARY_FLAGS_PLANS;
+    }
     let est = 64
         + module.nodes.len() * 24
         + module.values.len() * 20
         + module.consts.len() * 12
         + module.keypaths.len() * 24
-        + module.remaps.len() * 64;
+        + module.remaps.len() * 64
+        + module.ddg_ranks.len() * 32;
     let mut out = Vec::with_capacity(est);
     out.extend_from_slice(&BINARY_MAGIC);
     write_u16(&mut out, BINARY_VERSION);
@@ -83,6 +97,12 @@ pub fn encode_binary(module: &ZirModule, interner: &Interner) -> Result<Vec<u8>,
     }
     if !module.remaps.is_empty() {
         write_remaps(&mut out, module, &syms);
+    }
+    if !module.ddg_ranks.is_empty() {
+        write_ddg_ranks(&mut out, module);
+    }
+    if module.has_attached_plans() {
+        write_attached_plans(&mut out, module, interner);
     }
     Ok(out)
 }

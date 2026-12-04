@@ -8,6 +8,7 @@ use crate::codec_text_lex::{TextLexer, parse_int_str};
 use crate::codec_text_parse_nodes::{
     parse_const_val, parse_funcs_section, parse_nodes_section, parse_regions_section,
 };
+use crate::ddg_text::{parse_attached_plans_body, parse_ddg_ranks_body};
 use crate::error::CodecError;
 use crate::facts::{
     AliasClass, Congruence, CostHint, DomainSummary, EdgeFact, FactAddress, IntInterval, Purity,
@@ -53,18 +54,25 @@ pub(crate) fn decode_text_impl(
     parse_nodes_section(&mut lex, &mut module, interner)?;
     parse_regions_section(&mut lex, &mut module)?;
     parse_funcs_section(&mut lex, &mut module, interner)?;
-    let mut saw_keypaths = false;
-    let mut saw_remaps = false;
+    let mut seen_sections = 0u8;
     while lex.peek_lparen() {
         lex.expect_lparen()?;
         match lex.next_atom()? {
-            "keypaths" if !saw_keypaths => {
-                saw_keypaths = true;
+            "keypaths" if (seen_sections & 1) == 0 => {
+                seen_sections |= 1;
                 parse_keypaths_body(&mut lex, &mut module, interner)?;
             }
-            "remaps" if !saw_remaps => {
-                saw_remaps = true;
+            "remaps" if (seen_sections & 2) == 0 => {
+                seen_sections |= 2;
                 parse_remaps_body(&mut lex, &mut module, interner)?;
+            }
+            "ddg-ranks" if (seen_sections & 4) == 0 => {
+                seen_sections |= 4;
+                parse_ddg_ranks_body(&mut lex, &mut module)?;
+            }
+            "attached-plans" if (seen_sections & 8) == 0 => {
+                seen_sections |= 8;
+                parse_attached_plans_body(&mut lex, &mut module, interner)?;
             }
             other => return Err(lex.err(format!("unexpected trailing section `{other}`"))),
         }

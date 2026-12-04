@@ -369,6 +369,9 @@ fn is_stateful_stage_kind(kind: &StreamStageKind) -> bool {
         StreamStageKind::Arrangement { .. }
             | StreamStageKind::Integrate { .. }
             | StreamStageKind::Delay { .. }
+            | StreamStageKind::EnterScope { .. }
+            | StreamStageKind::LeaveScope { .. }
+            | StreamStageKind::NestedFixFeedback { .. }
     )
 }
 
@@ -456,8 +459,10 @@ pub(super) fn compact_with_redirects(
         new_id[idx] = assigned;
         let mut cloned = stage.clone();
         cloned.id = assigned;
-        remap_stage_inputs(&mut cloned.kind, &new_id);
         kept.push(cloned);
+    }
+    for stage in &mut kept {
+        remap_stage_inputs(&mut stage.kind, &new_id);
     }
     let outputs = plan.outputs.iter().map(|o| new_id[o.index()]).collect();
     StreamPlan {

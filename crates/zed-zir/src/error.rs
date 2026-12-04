@@ -145,6 +145,24 @@ pub enum ZirError {
         /// Description of the violated invariant.
         reason: &'static str,
     },
+    /// A [`crate::ValueDdgRank`] attachment violates DDG rank or version-order invariants.
+    #[error("invalid DDG rank on {value:?}: {reason}")]
+    InvalidDdgRank {
+        /// Value carrying the malformed DDG rank attachment.
+        value: ValueId,
+        /// Description of the violated invariant.
+        reason: &'static str,
+    },
+    /// An attached specialized ZIR plan failed its domain validator.
+    #[error("invalid attached {kind} at index {index}: {detail}")]
+    InvalidAttachedPlan {
+        /// Plan table kind (`theta_plan`, `frame_plan`, `patch_plan`, `splice_plan`, `stream_plan`).
+        kind: &'static str,
+        /// Zero-based index inside the module's plan vector.
+        index: usize,
+        /// Underlying plan validator error message.
+        detail: String,
+    },
     /// A region is owned by more than one function or structural node.
     #[error("region {region:?} is owned by multiple parents")]
     DuplicateRegionOwnership {

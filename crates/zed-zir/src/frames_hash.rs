@@ -80,6 +80,7 @@ fn write_access_site(h: &mut Hasher, site: FrameAccessSite) {
         FrameAccessKind::RelativeLookback { dist } => h.write_u32(dist),
         FrameAccessKind::AbsoluteIndex { gen_index } => h.write_u64(gen_index),
         FrameAccessKind::SliceLastK { k } => h.write_u32(k),
+        FrameAccessKind::DynamicLookback { max_window } => h.write_u64(max_window),
     }
     h.write_u8(site.bounds.tag());
     h.write_u64(site.min_step_at_site);

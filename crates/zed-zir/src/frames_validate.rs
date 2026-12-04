@@ -75,6 +75,48 @@ pub enum FramePlanError {
         /// Access site index.
         site_idx: usize,
     },
+    /// `SliceLastK` width `k == 0` is invalid (`k >= 1` required).
+    #[error("access site {site_idx} has zero SliceLastK width")]
+    ZeroSliceWidth {
+        /// Access site index.
+        site_idx: usize,
+    },
+    /// `SliceLastK` width `k` exceeds the variable's configured retention capacity.
+    #[error("access site {site_idx} SliceLastK width {k} exceeds retention capacity {retained}")]
+    SliceExceedsRetention {
+        /// Access site index.
+        site_idx: usize,
+        /// Requested trailing slice width.
+        k: u32,
+        /// Configured finite retention capacity (`0` for `InPlaceZero`).
+        retained: u32,
+    },
+    /// `DynamicLookback` window `max_window == 0` is invalid (`max_window >= 1` required).
+    #[error("access site {site_idx} has zero DynamicLookback max_window")]
+    ZeroDynamicLookbackWindow {
+        /// Access site index.
+        site_idx: usize,
+    },
+    /// `DynamicLookback` `max_window` exceeds the variable's configured retention capacity.
+    #[error(
+        "access site {site_idx} DynamicLookback max_window {max_window} exceeds retention capacity {retained}"
+    )]
+    DynamicLookbackExceedsRetention {
+        /// Access site index.
+        site_idx: usize,
+        /// Requested maximum dynamic lookback offset.
+        max_window: u64,
+        /// Configured finite retention capacity (`0` for `InPlaceZero`).
+        retained: u32,
+    },
+    /// `DynamicLookback` `max_window` exceeds the signed 64-bit lowering bound (`i64::MAX`).
+    #[error("access site {site_idx} DynamicLookback max_window {max_window} exceeds i64::MAX")]
+    DynamicLookbackWindowOverflow {
+        /// Access site index.
+        site_idx: usize,
+        /// Requested maximum dynamic lookback offset.
+        max_window: u64,
+    },
     /// `FrameBoundsProof::StaticallyProved` claim is not justified by retention/step bounds.
     #[error("access site {site_idx} makes unsound static guard-elision claim ({reason})")]
     UnsoundGuardElision {
@@ -123,7 +165,21 @@ pub fn validate_frame_window_plan(
     plan: &FrameWindowPlan,
     interner: &Interner,
 ) -> Result<(), FramePlanError> {
-    let skipped_sym = interner.get("skippedByBreak");
+    validate_frame_window_plan_with_sym(plan, interner.get("skippedByBreak"))
+}
+
+/// Fail-closed structural validator invoked by [`crate::validate_module`] without
+/// requiring an [`Interner`].
+pub(crate) fn validate_frame_window_plan_structural(
+    plan: &FrameWindowPlan,
+) -> Result<(), FramePlanError> {
+    validate_frame_window_plan_with_sym(plan, None)
+}
+
+fn validate_frame_window_plan_with_sym(
+    plan: &FrameWindowPlan,
+    skipped_sym: Option<zed_intern::SymId>,
+) -> Result<(), FramePlanError> {
     for (idx, var) in plan.vars.iter().enumerate() {
         let expected = u32::try_from(idx).unwrap_or(u32::MAX);
         if var.slot != expected {
@@ -209,12 +265,57 @@ fn validate_access_site(
             var_count: vars.len(),
         });
     };
-    if let FrameAccessKind::RelativeLookback { dist: 0 } = site.kind {
-        return Err(FramePlanError::ZeroRelativeLookback { site_idx });
+    match site.kind {
+        FrameAccessKind::RelativeLookback { dist: 0 } => {
+            return Err(FramePlanError::ZeroRelativeLookback { site_idx });
+        }
+        FrameAccessKind::SliceLastK { k: 0 } => {
+            return Err(FramePlanError::ZeroSliceWidth { site_idx });
+        }
+        FrameAccessKind::SliceLastK { k } => {
+            if !var.retention.covers_lookback(k) {
+                return Err(FramePlanError::SliceExceedsRetention {
+                    site_idx,
+                    k,
+                    retained: var.retention.retained_frames().unwrap_or(0),
+                });
+            }
+        }
+        FrameAccessKind::DynamicLookback { max_window: 0 } => {
+            return Err(FramePlanError::ZeroDynamicLookbackWindow { site_idx });
+        }
+        FrameAccessKind::DynamicLookback { max_window } => {
+            if max_window > i64::MAX as u64 {
+                return Err(FramePlanError::DynamicLookbackWindowOverflow {
+                    site_idx,
+                    max_window,
+                });
+            }
+            if let Some(cap) = var.retention.retained_frames()
+                && max_window > u64::from(cap)
+            {
+                return Err(FramePlanError::DynamicLookbackExceedsRetention {
+                    site_idx,
+                    max_window,
+                    retained: cap,
+                });
+            }
+        }
+        _ => {}
     }
     if site.bounds != FrameBoundsProof::StaticallyProved {
         return Ok(());
     }
+    validate_static_guard_elision(site_idx, site, var, step_count, has_break_checkpoints)
+}
+
+fn validate_static_guard_elision(
+    site_idx: usize,
+    site: &FrameAccessSite,
+    var: &FrameVarWindowSpec,
+    step_count: ThetaStepCountSpec,
+    has_break_checkpoints: bool,
+) -> Result<(), FramePlanError> {
     let guaranteed_min_steps = if has_break_checkpoints {
         0
     } else {
@@ -228,6 +329,9 @@ fn validate_access_site(
         };
         return Err(FramePlanError::UnsoundGuardElision { site_idx, reason });
     }
+    let avail = site
+        .min_step_at_site
+        .saturating_add(u64::from(var.sentinel_depth));
     match site.kind {
         FrameAccessKind::RelativeLookback { dist } => {
             if !var.retention.covers_lookback(dist) {
@@ -236,11 +340,7 @@ fn validate_access_site(
                     reason: "relative lookback exceeds retention window capacity",
                 });
             }
-            if site
-                .min_step_at_site
-                .saturating_add(u64::from(var.sentinel_depth))
-                < u64::from(dist)
-            {
+            if avail < u64::from(dist) {
                 return Err(FramePlanError::UnsoundGuardElision {
                     site_idx,
                     reason: "min_step_at_site + sentinel_depth < lookback distance",
@@ -262,7 +362,22 @@ fn validate_access_site(
                 step_count,
             )?;
         }
-        FrameAccessKind::SliceLastK { .. } => {}
+        FrameAccessKind::SliceLastK { k } => {
+            if site.min_step_at_site < u64::from(k) {
+                return Err(FramePlanError::UnsoundGuardElision {
+                    site_idx,
+                    reason: "min_step_at_site < SliceLastK width (sentinels do not pad slices)",
+                });
+            }
+        }
+        FrameAccessKind::DynamicLookback { max_window } => {
+            if avail < max_window {
+                return Err(FramePlanError::UnsoundGuardElision {
+                    site_idx,
+                    reason: "min_step_at_site + sentinel_depth < DynamicLookback max_window",
+                });
+            }
+        }
     }
     Ok(())
 }

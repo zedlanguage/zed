@@ -13,6 +13,7 @@ use crate::patch::{
     PatchDomainPrune, PatchEditKind, PatchEditSpec, PatchKeyPresence, PatchOpKind, PatchPlan,
     PatchTargetKind, PatchUpdateOp, SplicePlan,
 };
+use crate::patch_dynamic::{decode_dynamic_patch_spec, encode_dynamic_patch_spec};
 use crate::patch_hash::compute_patch_plan_digest;
 use crate::patch_validate::{PatchPlanError, validate_patch_plan, validate_splice_plan};
 use crate::theta_codec_ty::{
@@ -49,6 +50,13 @@ pub fn encode_patch_plan(plan: &PatchPlan, interner: &Interner) -> Vec<u8> {
     );
     for edit in &plan.edits {
         encode_edit_spec(&mut buf, edit);
+    }
+    match &plan.dynamic_delta {
+        None => buf.push(0),
+        Some(spec) => {
+            buf.push(1);
+            encode_dynamic_patch_spec(&mut buf, spec);
+        }
     }
     buf.extend_from_slice(plan.digest.as_bytes());
     buf
@@ -92,6 +100,15 @@ pub fn decode_patch_plan(
         may_emit_oob: map_reader(r.read_bool())?,
     };
     let edits = decode_edits(&mut r, bytes.len())?;
+    let dynamic_delta = match map_reader(r.read_u8())? {
+        0 => None,
+        1 => Some(decode_dynamic_patch_spec(&mut r)?),
+        _ => {
+            return Err(PatchPlanError::Codec {
+                reason: "invalid dynamic_delta option tag",
+            });
+        }
+    };
     let digest_slice = map_reader(r.read_bytes(32))?;
     let mut digest_bytes = [0u8; 32];
     digest_bytes.copy_from_slice(digest_slice);
@@ -108,6 +125,7 @@ pub fn decode_patch_plan(
         static_target_len,
         domain_prune,
         edits,
+        dynamic_delta,
         debug_name: None,
         span: Span::synthetic(),
         digest: Digest::from_bytes(digest_bytes),

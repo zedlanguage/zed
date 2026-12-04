@@ -9,6 +9,7 @@
 use zed_ds::{BitSet, Id};
 use zed_hash::FastHashSet;
 
+use crate::ddg_validate::{check_attached_plans, check_ddg_ranks};
 use crate::error::ZirError;
 use crate::facts::{AliasClass, ZirType};
 use crate::ir::{
@@ -106,7 +107,9 @@ fn check_tables_and_facts(module: &ZirModule) -> Result<(), ZirError> {
         check_type_well_formed(vid, &fact.ty)?;
     }
     check_keypath_table(module)?;
-    check_remap_table(module)
+    check_remap_table(module)?;
+    let rank_by_val = check_ddg_ranks(module)?;
+    check_attached_plans(module, &rank_by_val)
 }
 
 fn check_type_well_formed(vid: ValueId, root: &ZirType) -> Result<(), ZirError> {

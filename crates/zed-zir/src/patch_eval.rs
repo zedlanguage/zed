@@ -133,6 +133,11 @@ pub fn eval_patch_plan(
     atoms: PatchEvalAtoms,
 ) -> Result<PatchEvalResult, PatchPlanError> {
     validate_patch_plan(plan)?;
+    if plan.dynamic_delta.is_some() {
+        return Err(PatchPlanError::InvalidDynamicPatch {
+            reason: "static eval_patch_plan cannot execute dynamic delta plans; use eval_dynamic_patch_plan",
+        });
+    }
     match (plan.op_kind, plan.target_kind, input) {
         (PatchOpKind::Patch, PatchTargetKind::Map, PatchEvalInput::Map(m)) => {
             Ok(PatchEvalResult::Map(eval_map_patch(m, &plan.edits, atoms)))

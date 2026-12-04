@@ -256,7 +256,13 @@ fn step_theta_out(
 
 fn eval_prim(op: PrimOp, inputs: &[ZVal]) -> Result<ZVal, FramePlanError> {
     match op {
-        PrimOp::Add | PrimOp::Sub | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => {
+        PrimOp::Add
+        | PrimOp::Sub
+        | PrimOp::Mod
+        | PrimOp::Lt
+        | PrimOp::Le
+        | PrimOp::Gt
+        | PrimOp::Ge => {
             let (a, b) = (inputs[0].as_int()?, inputs[1].as_int()?);
             Ok(eval_int_bin(op, a, b))
         }
@@ -272,6 +278,7 @@ fn eval_int_bin(op: PrimOp, a: i64, b: i64) -> ZVal {
     match op {
         PrimOp::Add => ZVal::Int(a.wrapping_add(b)),
         PrimOp::Sub => ZVal::Int(a.wrapping_sub(b)),
+        PrimOp::Mod => ZVal::Int(if b == 0 { 0 } else { a.wrapping_rem(b) }),
         PrimOp::Lt => ZVal::Bool(a < b),
         PrimOp::Le => ZVal::Bool(a <= b),
         PrimOp::Gt => ZVal::Bool(a > b),
