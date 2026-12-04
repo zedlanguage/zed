@@ -1,0 +1,59 @@
+// Text codec descriptors and pure UTF/line/CSV/escape helpers (`design/03-03 §§455-497`).
+
+type InvalidMode = #strict | #replace;
+type NewlineMode = #lf | #crlf;
+type CsvQuote = #rfc4180 | #strict;
+
+local text_endian_tag(e: Endian) -> Utf8String = match e { #big -> "be", #little -> "le" };
+
+local text_invalid_class(m: InvalidMode) -> CodecClass = match m {
+    #strict -> #canonicalCodec,
+    #replace -> #codec,
+};
+
+local text_invalid_tier(m: InvalidMode) -> InvertibilityTier = match m {
+    #strict -> #bijective,
+    #replace -> #injective,
+};
+
+local text_layer(n: Utf8String, c: CodecClass, t: InvertibilityTier) -> CodecLayer =
+    CodecLayer(name: n, class: c, tier: t, base_offset: 0);
+
+text_newline_bytes(m: NewlineMode) -> int = match m { #lf -> 1, #crlf -> 2 };
+text_is_strict_invalid(m: InvalidMode) -> bool = match m { #strict -> true, #replace -> false };
+
+text_escape_needed(cp: int) -> bool =
+    if cp < 0 {
+        false
+    } else {
+        cp == 92
+            || cp < 32
+            || cp == 127
+            || (cp >= 128 && cp <= 159)
+            || (cp >= 8234 && cp <= 8238)
+            || (cp >= 8294 && cp <= 8297)
+            || (cp >= 64976 && cp <= 65007)
+            || ((cp mod 65536) >= 65534)
+    };
+
+text_csv_needs_quote(cp: int, sep: int, quote: int) -> bool =
+    cp == sep || cp == quote || cp == 10 || cp == 13;
+
+utf8Text() -> CodecLayer = text_layer("utf8Text", #canonicalCodec, #bijective);
+utf8TextReplace() -> CodecLayer = text_layer("utf8TextReplace", #codec, #injective);
+utf16Text(endian: Endian, mode: InvalidMode) -> CodecLayer =
+    text_layer("utf16Text_" ++ text_endian_tag(endian), text_invalid_class(mode), text_invalid_tier(mode));
+utf32Text(endian: Endian, mode: InvalidMode) -> CodecLayer =
+    text_layer("utf32Text_" ++ text_endian_tag(endian), text_invalid_class(mode), text_invalid_tier(mode));
+utf16Units() -> CodecLayer = text_layer("utf16Units", #canonicalCodec, #bijective);
+lines() -> CodecLayer = text_layer("lines", #codec, #injective);
+linesCrlf() -> CodecLayer = text_layer("linesCrlf", #codec, #injective);
+rawLines() -> CodecLayer = text_layer("rawLines", #codec, #injective);
+textLines() -> CodecLayer = codec_then_layer(utf8Text(), lines());
+csv(quote: CsvQuote) -> CodecLayer = match quote {
+    #rfc4180 -> text_layer("csv_rfc4180", #codec, #injective),
+    #strict -> text_layer("csv_strict", #canonicalCodec, #bijective),
+};
+textDelimited(delim: int) -> CodecLayer =
+    CodecLayer(name: "textDelimited", class: #canonicalCodec, tier: #bijective, base_offset: if delim < 0 { 0 } else { 0 });
+escaped() -> CodecLayer = text_layer("escaped", #canonicalCodec, #bijective);

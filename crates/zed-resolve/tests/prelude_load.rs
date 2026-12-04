@@ -16,9 +16,10 @@ use zed_syntax::parse_module;
 fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     let mut interner = StringInterner::new();
     let loaded = load_embedded_prelude(&mut interner, 100);
-    assert_eq!(loaded.units.len(), 4);
+    assert_eq!(loaded.units.len(), 5);
     assert_eq!(loaded.units[2].dotted, "prelude.codec");
     assert_eq!(loaded.units[3].dotted, "prelude.codec_bin");
+    assert_eq!(loaded.units[4].dotted, "prelude.codec_text");
     for u in &loaded.units {
         assert!(
             u.parsed.errors.is_empty(),
@@ -41,6 +42,7 @@ fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     let gcd_pos = interner.intern("gcd_pos");
     let codec_rank_min = interner.intern("codec_rank_min");
     let bin_width_bytes = interner.intern("bin_width_bytes");
+    let text_endian_tag = interner.intern("text_endian_tag");
     let clamp = interner.intern("clamp");
     let ordering = interner.intern("Ordering");
     let pair = interner.intern("Pair");
@@ -54,15 +56,25 @@ fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     let bin_u32 = interner.intern("bin_u32");
     let bin_uleb128 = interner.intern("bin_uleb128");
     let bin_base64 = interner.intern("bin_base64");
+    let invalid_mode = interner.intern("InvalidMode");
+    let newline_mode = interner.intern("NewlineMode");
+    let csv_quote = interner.intern("CsvQuote");
+    let utf8_text = interner.intern("utf8Text");
+    let text_lines = interner.intern("textLines");
+    let escaped_fn = interner.intern("escaped");
     assert!(!loaded.contains_public_value(abs_nonneg));
     assert!(!loaded.contains_public_value(gcd_pos));
     assert!(!loaded.contains_public_value(codec_rank_min));
     assert!(!loaded.contains_public_value(bin_width_bytes));
+    assert!(!loaded.contains_public_value(text_endian_tag));
     assert!(loaded.contains_public_value(clamp));
     assert!(loaded.contains_public_value(codec_meet));
     assert!(loaded.contains_public_value(bin_u32));
     assert!(loaded.contains_public_value(bin_uleb128));
     assert!(loaded.contains_public_value(bin_base64));
+    assert!(loaded.contains_public_value(utf8_text));
+    assert!(loaded.contains_public_value(text_lines));
+    assert!(loaded.contains_public_value(escaped_fn));
     assert!(loaded.contains_public_type(ordering));
     assert!(loaded.contains_public_type(pair));
     assert!(loaded.contains_public_type(codec));
@@ -71,6 +83,9 @@ fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     assert!(loaded.contains_public_type(codec_layer));
     assert!(loaded.contains_public_type(endian));
     assert!(loaded.contains_public_type(bin_width));
+    assert!(loaded.contains_public_type(invalid_mode));
+    assert!(loaded.contains_public_type(newline_mode));
+    assert!(loaded.contains_public_type(csv_quote));
     assert!(loaded.contains_public_struct(pair));
     assert!(loaded.contains_public_struct(codec_layer));
     assert!(!loaded.contains_public_value(pair));

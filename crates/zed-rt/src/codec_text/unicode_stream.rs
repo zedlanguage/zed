@@ -1,0 +1,478 @@
+//! Chunk-invariant, bounded-window streaming UTF-8, UTF-16, and UTF-32 decoders.
+//!
+//! Each decoder holds at most `3` unfinished bytes across chunk boundaries (`design/03-03 §485`),
+//! enforces exact WHATWG maximal-subpart `U+FFFD` replacement under [`InvalidMode::Replace`],
+//! and reports exact base-byte/line/col positions on failure under [`InvalidMode::Strict`].
+
+#![forbid(unsafe_code)]
+
+use crate::codec_bin::Endian;
+use crate::codec_text::{
+    InvalidMode, PosTracker, TextCodecError, TextPosition, check_text_reserve,
+};
+use crate::heap::RtHeap;
+
+/// Bounded-window (`<= 3` unfinished bytes) streaming UTF-8 decoder.
+#[derive(Clone, Debug)]
+pub struct Utf8StreamDecoder {
+    mode: InvalidMode,
+    pos: PosTracker,
+    lead_pos: TextPosition,
+    lead_byte: u8,
+    pending_cp: u32,
+    needed: u8,
+    seen: u8,
+    lower: u8,
+    upper: u8,
+    failed: bool,
+}
+
+impl Utf8StreamDecoder {
+    /// Creates a UTF-8 streaming decoder starting at `base_offset`.
+    #[must_use]
+    pub const fn new(mode: InvalidMode, base_offset: u64) -> Self {
+        Self {
+            mode,
+            pos: PosTracker::new(base_offset),
+            lead_pos: TextPosition::start(base_offset),
+            lead_byte: 0,
+            pending_cp: 0,
+            needed: 0,
+            seen: 0,
+            lower: 0x80,
+            upper: 0xBF,
+            failed: false,
+        }
+    }
+
+    /// Returns the number of buffered unfinished bytes (always `<= 3`).
+    #[must_use]
+    pub const fn pending_bytes(&self) -> usize {
+        self.seen as usize
+    }
+
+    /// Feeds one byte chunk, appending decoded Unicode scalars to `out`.
+    pub fn push_chunk(
+        &mut self,
+        chunk: &[u8],
+        heap: Option<&RtHeap>,
+        out: &mut String,
+    ) -> Result<usize, TextCodecError> {
+        if self.failed {
+            return Err(TextCodecError::BadEncoding {
+                pos: self.pos.current(),
+                layer: "utf8Text",
+                why: "UTF-8 decoder already latched an error",
+            });
+        }
+        check_text_reserve(heap, out, chunk.len(), self.pos.current(), "utf8Text")?;
+        let start = out.len();
+        let mut idx = 0usize;
+        while idx < chunk.len() {
+            let b = chunk[idx];
+            if self.seen == 0 {
+                self.step_lead(b, out)?;
+                idx += 1;
+            } else if b >= self.lower && b <= self.upper {
+                self.pending_cp = (self.pending_cp << 6) | u32::from(b & 0x3F);
+                self.seen += 1;
+                self.needed -= 1;
+                self.lower = 0x80;
+                self.upper = 0xBF;
+                if self.needed == 0 {
+                    if let Some(ch) = char::from_u32(self.pending_cp) {
+                        out.push(ch);
+                        self.pos.advance_char(ch, u64::from(self.seen));
+                    }
+                    self.seen = 0;
+                }
+                idx += 1;
+            } else {
+                self.handle_bad_continuation(b, out)?;
+                // Re-process `b` as a fresh lead byte under `InvalidMode::Replace`.
+            }
+        }
+        Ok(out.len() - start)
+    }
+
+    /// Finalizes the stream, rejecting or replacing any truncated trailing UTF-8 sequence.
+    pub fn finish(
+        &mut self,
+        heap: Option<&RtHeap>,
+        out: &mut String,
+    ) -> Result<usize, TextCodecError> {
+        if self.failed {
+            return Err(TextCodecError::BadEncoding {
+                pos: self.pos.current(),
+                layer: "utf8Text",
+                why: "UTF-8 decoder already latched an error",
+            });
+        }
+        if self.seen == 0 {
+            return Ok(0);
+        }
+        if self.mode == InvalidMode::Strict {
+            self.failed = true;
+            return Err(TextCodecError::BadEncoding {
+                pos: self.lead_pos,
+                layer: "utf8Text",
+                why: "the input ended inside an incomplete UTF-8 sequence",
+            });
+        }
+        check_text_reserve(heap, out, 3, self.lead_pos, "utf8Text")?;
+        out.push('\u{FFFD}');
+        self.pos.advance_char('\u{FFFD}', u64::from(self.seen));
+        self.seen = 0;
+        self.needed = 0;
+        Ok(3)
+    }
+
+    fn step_lead(&mut self, b: u8, out: &mut String) -> Result<(), TextCodecError> {
+        if b < 0x80 {
+            let ch = b as char;
+            out.push(ch);
+            self.pos.advance_char(ch, 1);
+            return Ok(());
+        }
+        let (needed, lower, upper, cp) = match b {
+            0xC2..=0xDF => (1u8, 0x80u8, 0xBFu8, u32::from(b & 0x1F)),
+            0xE0 => (2, 0xA0, 0xBF, u32::from(b & 0x0F)),
+            0xE1..=0xEC | 0xEE..=0xEF => (2, 0x80, 0xBF, u32::from(b & 0x0F)),
+            0xED => (2, 0x80, 0x9F, u32::from(b & 0x0F)),
+            0xF0 => (3, 0x90, 0xBF, u32::from(b & 0x07)),
+            0xF1..=0xF3 => (3, 0x80, 0xBF, u32::from(b & 0x07)),
+            0xF4 => (3, 0x80, 0x8F, u32::from(b & 0x07)),
+            _ => {
+                if self.mode == InvalidMode::Strict {
+                    self.failed = true;
+                    let why = if b <= 0xBF {
+                        "stray UTF-8 continuation byte"
+                    } else if b <= 0xC1 {
+                        "overlong UTF-8 2-byte sequence"
+                    } else {
+                        "UTF-8 lead byte out of range"
+                    };
+                    return Err(TextCodecError::BadEncoding {
+                        pos: self.pos.current(),
+                        layer: "utf8Text",
+                        why,
+                    });
+                }
+                out.push('\u{FFFD}');
+                self.pos.advance_char('\u{FFFD}', 1);
+                return Ok(());
+            }
+        };
+        self.lead_pos = self.pos.current();
+        self.lead_byte = b;
+        self.pending_cp = cp;
+        self.needed = needed;
+        self.seen = 1;
+        self.lower = lower;
+        self.upper = upper;
+        Ok(())
+    }
+
+    fn handle_bad_continuation(&mut self, b: u8, out: &mut String) -> Result<(), TextCodecError> {
+        if self.mode == InvalidMode::Strict {
+            self.failed = true;
+            let why = classify_utf8_cont_error(self.lead_byte, self.seen, b);
+            return Err(TextCodecError::BadEncoding {
+                pos: self.lead_pos,
+                layer: "utf8Text",
+                why,
+            });
+        }
+        out.push('\u{FFFD}');
+        self.pos.advance_char('\u{FFFD}', u64::from(self.seen));
+        self.seen = 0;
+        self.needed = 0;
+        self.lower = 0x80;
+        self.upper = 0xBF;
+        Ok(())
+    }
+}
+
+fn classify_utf8_cont_error(lead: u8, seen: u8, next: u8) -> &'static str {
+    if seen == 1 && (0x80..=0xBF).contains(&next) {
+        if lead == 0xE0 && next < 0xA0 {
+            return "overlong UTF-8 3-byte sequence";
+        }
+        if lead == 0xED && next > 0x9F {
+            return "UTF-8 surrogate code point";
+        }
+        if lead == 0xF0 && next < 0x90 {
+            return "overlong UTF-8 4-byte sequence";
+        }
+        if lead == 0xF4 && next > 0x8F {
+            return "UTF-8 code point out of range (> U+10FFFF)";
+        }
+    }
+    "truncated or invalid UTF-8 continuation sequence"
+}
+
+/// Bounded-window (`<= 3` unfinished bytes) endian-explicit streaming UTF-16 decoder.
+#[derive(Clone, Debug)]
+pub struct Utf16StreamDecoder {
+    endian: Endian,
+    mode: InvalidMode,
+    pos: PosTracker,
+    half_byte: Option<u8>,
+    pending_high: Option<(u16, TextPosition)>,
+    failed: bool,
+}
+
+impl Utf16StreamDecoder {
+    /// Creates an endian-explicit UTF-16 streaming decoder starting at `base_offset`.
+    #[must_use]
+    pub const fn new(endian: Endian, mode: InvalidMode, base_offset: u64) -> Self {
+        Self {
+            endian,
+            mode,
+            pos: PosTracker::new(base_offset),
+            half_byte: None,
+            pending_high: None,
+            failed: false,
+        }
+    }
+
+    /// Returns the number of buffered unfinished bytes (always `<= 3`).
+    #[must_use]
+    pub const fn pending_bytes(&self) -> usize {
+        let half = if self.half_byte.is_some() { 1 } else { 0 };
+        let high = if self.pending_high.is_some() { 2 } else { 0 };
+        half + high
+    }
+
+    /// Feeds one byte chunk, appending decoded Unicode scalars to `out`.
+    pub fn push_chunk(
+        &mut self,
+        chunk: &[u8],
+        heap: Option<&RtHeap>,
+        out: &mut String,
+    ) -> Result<usize, TextCodecError> {
+        if self.failed {
+            return Err(TextCodecError::BadEncoding {
+                pos: self.pos.current(),
+                layer: "utf16Text",
+                why: "UTF-16 decoder already latched an error",
+            });
+        }
+        check_text_reserve(heap, out, chunk.len(), self.pos.current(), "utf16Text")?;
+        let start = out.len();
+        for &b in chunk {
+            let Some(prev) = self.half_byte.take() else {
+                self.half_byte = Some(b);
+                continue;
+            };
+            let unit = match self.endian {
+                Endian::Big => u16::from_be_bytes([prev, b]),
+                Endian::Little => u16::from_le_bytes([prev, b]),
+            };
+            self.step_unit(unit, out)?;
+        }
+        Ok(out.len() - start)
+    }
+
+    /// Finalizes the stream, rejecting or replacing any unpaired high surrogate or trailing odd byte.
+    pub fn finish(
+        &mut self,
+        heap: Option<&RtHeap>,
+        out: &mut String,
+    ) -> Result<usize, TextCodecError> {
+        if self.failed {
+            return Err(TextCodecError::BadEncoding {
+                pos: self.pos.current(),
+                layer: "utf16Text",
+                why: "UTF-16 decoder already latched an error",
+            });
+        }
+        let start = out.len();
+        if let Some((_, high_pos)) = self.pending_high.take() {
+            if self.mode == InvalidMode::Strict {
+                self.failed = true;
+                return Err(TextCodecError::BadEncoding {
+                    pos: high_pos,
+                    layer: "utf16Text",
+                    why: "the input ended inside an incomplete UTF-16 surrogate pair",
+                });
+            }
+            check_text_reserve(heap, out, 3, high_pos, "utf16Text")?;
+            out.push('\u{FFFD}');
+            self.pos.advance_char('\u{FFFD}', 2);
+        }
+        if self.half_byte.take().is_some() {
+            if self.mode == InvalidMode::Strict {
+                self.failed = true;
+                return Err(TextCodecError::BadEncoding {
+                    pos: self.pos.current(),
+                    layer: "utf16Text",
+                    why: "the input ended inside an incomplete UTF-16 code unit",
+                });
+            }
+            check_text_reserve(heap, out, 3, self.pos.current(), "utf16Text")?;
+            out.push('\u{FFFD}');
+            self.pos.advance_char('\u{FFFD}', 1);
+        }
+        Ok(out.len() - start)
+    }
+
+    fn step_unit(&mut self, unit: u16, out: &mut String) -> Result<(), TextCodecError> {
+        if let Some((hi, high_pos)) = self.pending_high.take() {
+            if (0xDC00..=0xDFFF).contains(&unit) {
+                let cp = 0x10000 + ((u32::from(hi - 0xD800) << 10) | u32::from(unit - 0xDC00));
+                if let Some(ch) = char::from_u32(cp) {
+                    out.push(ch);
+                    self.pos.advance_char(ch, 4);
+                }
+                return Ok(());
+            }
+            if self.mode == InvalidMode::Strict {
+                self.failed = true;
+                return Err(TextCodecError::BadEncoding {
+                    pos: high_pos,
+                    layer: "utf16Text",
+                    why: "unpaired UTF-16 high surrogate",
+                });
+            }
+            out.push('\u{FFFD}');
+            self.pos.advance_char('\u{FFFD}', 2);
+            // Fall through to process `unit` normally.
+        }
+        if (0xD800..=0xDBFF).contains(&unit) {
+            self.pending_high = Some((unit, self.pos.current()));
+            Ok(())
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            if self.mode == InvalidMode::Strict {
+                self.failed = true;
+                return Err(TextCodecError::BadEncoding {
+                    pos: self.pos.current(),
+                    layer: "utf16Text",
+                    why: "unpaired UTF-16 low surrogate",
+                });
+            }
+            out.push('\u{FFFD}');
+            self.pos.advance_char('\u{FFFD}', 2);
+            Ok(())
+        } else {
+            if let Some(ch) = char::from_u32(u32::from(unit)) {
+                out.push(ch);
+                self.pos.advance_char(ch, 2);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Bounded-window (`<= 3` unfinished bytes) endian-explicit streaming UTF-32 decoder.
+#[derive(Clone, Debug)]
+pub struct Utf32StreamDecoder {
+    endian: Endian,
+    mode: InvalidMode,
+    pos: PosTracker,
+    buf: [u8; 4],
+    buf_len: u8,
+    failed: bool,
+}
+
+impl Utf32StreamDecoder {
+    /// Creates an endian-explicit UTF-32 streaming decoder starting at `base_offset`.
+    #[must_use]
+    pub const fn new(endian: Endian, mode: InvalidMode, base_offset: u64) -> Self {
+        Self {
+            endian,
+            mode,
+            pos: PosTracker::new(base_offset),
+            buf: [0; 4],
+            buf_len: 0,
+            failed: false,
+        }
+    }
+
+    /// Returns the number of buffered unfinished bytes (always `<= 3`).
+    #[must_use]
+    pub const fn pending_bytes(&self) -> usize {
+        self.buf_len as usize
+    }
+
+    /// Feeds one byte chunk, appending decoded Unicode scalars to `out`.
+    pub fn push_chunk(
+        &mut self,
+        chunk: &[u8],
+        heap: Option<&RtHeap>,
+        out: &mut String,
+    ) -> Result<usize, TextCodecError> {
+        if self.failed {
+            return Err(TextCodecError::BadEncoding {
+                pos: self.pos.current(),
+                layer: "utf32Text",
+                why: "UTF-32 decoder already latched an error",
+            });
+        }
+        check_text_reserve(heap, out, chunk.len(), self.pos.current(), "utf32Text")?;
+        let start = out.len();
+        for &b in chunk {
+            self.buf[self.buf_len as usize] = b;
+            self.buf_len += 1;
+            if self.buf_len == 4 {
+                self.buf_len = 0;
+                let cp = match self.endian {
+                    Endian::Big => u32::from_be_bytes(self.buf),
+                    Endian::Little => u32::from_le_bytes(self.buf),
+                };
+                if let Some(ch) = char::from_u32(cp) {
+                    out.push(ch);
+                    self.pos.advance_char(ch, 4);
+                } else if self.mode == InvalidMode::Strict {
+                    self.failed = true;
+                    let why = if (0xD800..=0xDFFF).contains(&cp) {
+                        "UTF-32 surrogate code point"
+                    } else {
+                        "UTF-32 code point out of range (> U+10FFFF)"
+                    };
+                    return Err(TextCodecError::BadEncoding {
+                        pos: self.pos.current(),
+                        layer: "utf32Text",
+                        why,
+                    });
+                } else {
+                    out.push('\u{FFFD}');
+                    self.pos.advance_char('\u{FFFD}', 4);
+                }
+            }
+        }
+        Ok(out.len() - start)
+    }
+
+    /// Finalizes the stream, rejecting or replacing any truncated trailing `< 4` byte unit.
+    pub fn finish(
+        &mut self,
+        heap: Option<&RtHeap>,
+        out: &mut String,
+    ) -> Result<usize, TextCodecError> {
+        if self.failed {
+            return Err(TextCodecError::BadEncoding {
+                pos: self.pos.current(),
+                layer: "utf32Text",
+                why: "UTF-32 decoder already latched an error",
+            });
+        }
+        if self.buf_len == 0 {
+            return Ok(0);
+        }
+        if self.mode == InvalidMode::Strict {
+            self.failed = true;
+            return Err(TextCodecError::BadEncoding {
+                pos: self.pos.current(),
+                layer: "utf32Text",
+                why: "the input ended inside an incomplete UTF-32 code unit",
+            });
+        }
+        check_text_reserve(heap, out, 3, self.pos.current(), "utf32Text")?;
+        let rem = u64::from(self.buf_len);
+        self.buf_len = 0;
+        out.push('\u{FFFD}');
+        self.pos.advance_char('\u{FFFD}', rem);
+        Ok(3)
+    }
+}

@@ -27,6 +27,7 @@ pub mod abi_objects;
 pub mod abi_ports;
 pub mod bytes;
 pub mod codec_bin;
+pub mod codec_text;
 pub mod dbsp;
 mod dbsp_delay;
 mod dbsp_fix;
@@ -157,6 +158,17 @@ pub use codec_bin::{
     encode_f32, encode_f64, encode_fixed_size, encode_hex, encode_i8, encode_i16, encode_i32,
     encode_i64, encode_length_prefixed, encode_sleb128, encode_u8, encode_u16, encode_u32,
     encode_u64, encode_uleb128, encode_uleb128_buf, zigzag_decode, zigzag_encode,
+};
+pub use codec_text::{
+    CsvConfig, CsvHeaderSchema, CsvRow, CsvStreamDecoder, DelimitedTextDecoder,
+    DelimitedTextSliceIter, EscapedStreamDecoder, InvalidMode, LinesSliceIter, LinesStreamDecoder,
+    NewlineMode, OwnedLine, RawLinesSliceIter, RawLinesStreamDecoder, TextCodecError, TextPosition,
+    TextSlice, Utf8StreamDecoder, Utf16StreamDecoder, Utf32StreamDecoder, decode_csv,
+    decode_csv_heap, decode_csv_with_headers, decode_escaped, decode_lines_heap,
+    decode_lines_slice, decode_raw_lines_slice, decode_text_delimited_slice, decode_utf8,
+    decode_utf16, decode_utf16_units, decode_utf32, encode_csv, encode_csv_row,
+    encode_csv_with_header, encode_escaped, encode_lines, encode_raw_lines, encode_text_delimited,
+    encode_utf8, encode_utf16, encode_utf16_units, encode_utf32, needs_escape, utf8_resync_index,
 };
 pub use dbsp::{
     ClosedWindow, DbspDistinctPipeline, DbspError, DbspKWayJoinCircuit, FirstArrivalDedupWindow,
