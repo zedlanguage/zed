@@ -1,15 +1,28 @@
-//! Cross-category, cross-modulus, and symbolic pairwise disjointness helpers
-//! backing [`super::disjoint::check_piecewise_disjointness`].
+//! Cross-category, cross-modulus, and threshold-free `O(w log w)` symbolic
+//! pairwise disjointness helpers backing [`super::disjoint::check_piecewise_disjointness`].
 
-use zed_domains::{UtvpiConstraint, UtvpiSolution, UtvpiSolver, VarId};
+#[path = "disjoint_horizon.rs"]
+mod disjoint_horizon;
+
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
-use zed_num::Int;
 use zed_span::Span;
 
 use crate::gen_check::disjoint::{
     ExclusiveArm, PiecewiseCollision, ResidueEntry, SymEntry, arms_exclusive,
 };
+
+use self::disjoint_horizon::{
+    ArmCounter, ArmHorizon, KeyedArmHorizon, crt_witness_in_range, first_congruent_in_range,
+    gcd_i64,
+};
+
+#[derive(Clone, Copy)]
+struct IndexedSym {
+    e: SymEntry,
+    is_iv: bool,
+    idx: usize,
+}
 
 pub(crate) fn check_cross_modulus_residues(
     by_mod: &FastHashMap<i64, Vec<ResidueEntry>>,
@@ -115,6 +128,13 @@ pub(crate) fn check_interval_vs_residue(
     }
 }
 
+/// Threshold-free `O(w log w)` symbolic split pairwise disjointness check.
+///
+/// By Fourier–Motzkin elimination over `{None} ∪ Syms`, two non-empty symbolic
+/// split intervals `a` and `b` are disjoint iff `(a.hi_sym == b.lo_sym && a.hi_off < b.lo_off)`
+/// or `(b.hi_sym == a.lo_sym && b.hi_off < a.lo_off)`. All unordered pairs are
+/// partitioned into diagonal (`lo_sym == hi_sym`) and bridge (`lo_sym != hi_sym`)
+/// classes and swept in `O(w log w)` with `O(1)` exclusive-arm horizon queries.
 pub(crate) fn check_symbolic_splits(
     symbolics: &[SymEntry],
     intervals: &[(i64, i64, Span, Option<ExclusiveArm>)],
@@ -123,10 +143,32 @@ pub(crate) fn check_symbolic_splits(
     if symbolics.is_empty() {
         return;
     }
-    let mut all: Vec<(SymEntry, bool)> = symbolics.iter().map(|&s| (s, false)).collect();
+    let mut diags: FastHashMap<Option<SymId>, Vec<IndexedSym>> = FastHashMap::default();
+    let mut bridges: Vec<IndexedSym> = Vec::new();
+    let mut next_idx = 0usize;
+
+    for &s in symbolics {
+        if s.lo_sym == s.hi_sym && s.lo_off > s.hi_off {
+            continue;
+        }
+        let item = IndexedSym {
+            e: s,
+            is_iv: false,
+            idx: next_idx,
+        };
+        next_idx += 1;
+        if s.lo_sym == s.hi_sym {
+            diags.entry(s.lo_sym).or_default().push(item);
+        } else {
+            bridges.push(item);
+        }
+    }
     for &(lo, hi, span, arm) in intervals {
-        all.push((
-            SymEntry {
+        if lo > hi {
+            continue;
+        }
+        diags.entry(None).or_default().push(IndexedSym {
+            e: SymEntry {
                 lo_sym: None,
                 lo_off: lo,
                 hi_sym: None,
@@ -134,60 +176,297 @@ pub(crate) fn check_symbolic_splits(
                 span,
                 arm,
             },
-            true,
-        ));
+            is_iv: true,
+            idx: next_idx,
+        });
+        next_idx += 1;
     }
-    if all.len() <= 64 {
-        for (i, &(a, a_iv)) in all.iter().enumerate() {
-            for &(b, b_iv) in all.iter().skip(i + 1) {
-                if (a_iv && b_iv) || arms_exclusive(a.arm, b.arm) {
-                    continue;
-                }
-                if symbolic_pair_may_overlap(a, b) {
-                    collisions.push(PiecewiseCollision {
-                        first_span: a.span,
-                        second_span: b.span,
-                        witness: None,
-                    });
-                }
-            }
-        }
-        return;
+
+    sweep_diagonal_groups(&mut diags, collisions);
+    if !bridges.is_empty() {
+        sweep_bridge_vs_diagonal(&bridges, &diags, collisions);
+        sweep_bridge_vs_bridge(&bridges, collisions);
     }
-    check_symbolic_splits_large(&all, collisions);
 }
 
-fn check_symbolic_splits_large(all: &[(SymEntry, bool)], collisions: &mut Vec<PiecewiseCollision>) {
-    let mut by_lo: FastHashMap<Option<SymId>, Vec<SymEntry>> = FastHashMap::default();
-    for &(entry, _) in all {
-        by_lo.entry(entry.lo_sym).or_default().push(entry);
+fn push_ordered_collision(
+    a_idx: usize,
+    a_span: Span,
+    b_idx: usize,
+    b_span: Span,
+    collisions: &mut Vec<PiecewiseCollision>,
+) {
+    let (first_span, second_span) = if a_idx <= b_idx {
+        (a_span, b_span)
+    } else {
+        (b_span, a_span)
+    };
+    collisions.push(PiecewiseCollision {
+        first_span,
+        second_span,
+        witness: None,
+    });
+}
+
+fn sym_opt_key(s: Option<SymId>) -> (u8, u32) {
+    match s {
+        None => (0, 0),
+        Some(id) => (1, id.0),
     }
-    let mut reps: Vec<SymEntry> = Vec::with_capacity(by_lo.len());
-    for group in by_lo.values_mut() {
-        group.sort_unstable_by_key(|e| (e.lo_off, e.hi_sym, e.hi_off));
-        if let Some(&first) = group.first() {
-            reps.push(first);
-        }
-        for pair in group.windows(2) {
-            if !arms_exclusive(pair[0].arm, pair[1].arm)
-                && symbolic_pair_may_overlap(pair[0], pair[1])
+}
+
+fn sweep_diagonal_groups(
+    diags: &mut FastHashMap<Option<SymId>, Vec<IndexedSym>>,
+    collisions: &mut Vec<PiecewiseCollision>,
+) {
+    let mut keys: Vec<Option<SymId>> = diags.keys().copied().collect();
+    keys.sort_unstable_by_key(|&k| sym_opt_key(k));
+
+    let mut cross_diag = ArmHorizon::default();
+    for key in keys {
+        let Some(group) = diags.get_mut(&key) else {
+            continue;
+        };
+        group.sort_by_key(|x| (x.e.lo_off, x.e.hi_off, x.idx));
+
+        let mut sym_h = ArmHorizon::default();
+        let mut iv_h = ArmHorizon::default();
+        for &cur in group.iter() {
+            if let Some((pi, ps)) = cross_diag.find_conflict(0, cur.e.arm) {
+                push_ordered_collision(pi, ps, cur.idx, cur.e.span, collisions);
+            }
+            let min_hi = i128::from(cur.e.lo_off);
+            if let Some((pi, ps)) = sym_h.find_conflict(min_hi, cur.e.arm) {
+                push_ordered_collision(pi, ps, cur.idx, cur.e.span, collisions);
+            } else if !cur.is_iv
+                && let Some((pi, ps)) = iv_h.find_conflict(min_hi, cur.e.arm)
             {
-                collisions.push(PiecewiseCollision {
-                    first_span: pair[0].span,
-                    second_span: pair[1].span,
-                    witness: None,
-                });
+                push_ordered_collision(pi, ps, cur.idx, cur.e.span, collisions);
+            }
+            let hi128 = i128::from(cur.e.hi_off);
+            if cur.is_iv {
+                iv_h.insert(cur.e.arm, hi128, cur.idx, cur.e.span);
+            } else {
+                sym_h.insert(cur.e.arm, hi128, cur.idx, cur.e.span);
+            }
+        }
+        for &cur in group.iter() {
+            cross_diag.insert(cur.e.arm, 1, cur.idx, cur.e.span);
+        }
+    }
+}
+
+fn sweep_bridge_vs_diagonal(
+    bridges: &[IndexedSym],
+    diags: &FastHashMap<Option<SymId>, Vec<IndexedSym>>,
+    collisions: &mut Vec<PiecewiseCollision>,
+) {
+    if diags.is_empty() {
+        return;
+    }
+    let mut total_diag = ArmCounter::default();
+    let mut diag_by_sym: FastHashMap<Option<SymId>, ArmCounter> = FastHashMap::default();
+    let mut all_diags: Vec<IndexedSym> = Vec::new();
+    let mut keys: Vec<Option<SymId>> = diags.keys().copied().collect();
+    keys.sort_unstable_by_key(|&k| sym_opt_key(k));
+    for k in &keys {
+        if let Some(group) = diags.get(k) {
+            let cnt = diag_by_sym.entry(*k).or_default();
+            for &d in group {
+                total_diag.insert(d.e.arm);
+                cnt.insert(d.e.arm);
+                all_diags.push(d);
             }
         }
     }
-    for (i, &a) in reps.iter().enumerate() {
-        for &b in reps.iter().skip(i + 1) {
-            if !arms_exclusive(a.arm, b.arm) && symbolic_pair_may_overlap(a, b) {
-                collisions.push(PiecewiseCollision {
-                    first_span: a.span,
-                    second_span: b.span,
-                    witness: None,
-                });
+    all_diags.sort_unstable_by_key(|d| d.idx);
+
+    let mut by_hi_sym: FastHashMap<Option<SymId>, Vec<IndexedSym>> = FastHashMap::default();
+    let mut by_lo_sym: FastHashMap<Option<SymId>, Vec<IndexedSym>> = FastHashMap::default();
+    for &b in bridges {
+        let tot = total_diag.count_non_exclusive(b.e.arm);
+        let cu = diag_by_sym
+            .get(&b.e.lo_sym)
+            .map_or(0, |c| c.count_non_exclusive(b.e.arm));
+        let cv = diag_by_sym
+            .get(&b.e.hi_sym)
+            .map_or(0, |c| c.count_non_exclusive(b.e.arm));
+        if tot > cu + cv
+            && let Some(d) = all_diags.iter().find(|d| {
+                d.e.lo_sym != b.e.lo_sym
+                    && d.e.lo_sym != b.e.hi_sym
+                    && !arms_exclusive(d.e.arm, b.e.arm)
+            })
+        {
+            push_ordered_collision(d.idx, d.e.span, b.idx, b.e.span, collisions);
+        }
+        by_hi_sym.entry(b.e.hi_sym).or_default().push(b);
+        by_lo_sym.entry(b.e.lo_sym).or_default().push(b);
+    }
+    sweep_bridge_diagonal_cuts(&keys, diags, &mut by_hi_sym, &mut by_lo_sym, collisions);
+}
+
+fn sweep_bridge_diagonal_cuts(
+    keys: &[Option<SymId>],
+    diags: &FastHashMap<Option<SymId>, Vec<IndexedSym>>,
+    by_hi_sym: &mut FastHashMap<Option<SymId>, Vec<IndexedSym>>,
+    by_lo_sym: &mut FastHashMap<Option<SymId>, Vec<IndexedSym>>,
+    collisions: &mut Vec<PiecewiseCollision>,
+) {
+    for &k in keys {
+        let Some(d_group) = diags.get(&k) else {
+            continue;
+        };
+        if let Some(mut bs) = by_hi_sym.remove(&k) {
+            bs.sort_by_key(|b| (b.e.hi_off, b.idx));
+            let mut h = ArmHorizon::default();
+            let mut di = 0usize;
+            for b in bs {
+                while di < d_group.len() && d_group[di].e.lo_off <= b.e.hi_off {
+                    let d = d_group[di];
+                    h.insert(d.e.arm, 1, d.idx, d.e.span);
+                    di += 1;
+                }
+                if let Some((pi, ps)) = h.find_conflict(0, b.e.arm) {
+                    push_ordered_collision(pi, ps, b.idx, b.e.span, collisions);
+                }
+            }
+        }
+        if let Some(mut bs) = by_lo_sym.remove(&k) {
+            let mut ds: Vec<IndexedSym> = d_group.to_vec();
+            ds.sort_by_key(|d| (std::cmp::Reverse(d.e.hi_off), d.idx));
+            bs.sort_by_key(|b| (std::cmp::Reverse(b.e.lo_off), b.idx));
+            let mut h = ArmHorizon::default();
+            let mut di = 0usize;
+            for b in bs {
+                while di < ds.len() && ds[di].e.hi_off >= b.e.lo_off {
+                    let d = ds[di];
+                    h.insert(d.e.arm, 1, d.idx, d.e.span);
+                    di += 1;
+                }
+                if let Some((pi, ps)) = h.find_conflict(0, b.e.arm) {
+                    push_ordered_collision(pi, ps, b.idx, b.e.span, collisions);
+                }
+            }
+        }
+    }
+}
+
+fn sweep_bridge_vs_bridge(bridges: &[IndexedSym], collisions: &mut Vec<PiecewiseCollision>) {
+    if bridges.len() < 2 {
+        return;
+    }
+    // 4a: Unshared cut (`a.hi != b.lo && b.hi != a.lo`) via O(1) inclusion-exclusion.
+    let mut total_br = ArmCounter::default();
+    let mut br_by_hi: FastHashMap<Option<SymId>, ArmCounter> = FastHashMap::default();
+    let mut br_by_lo: FastHashMap<Option<SymId>, ArmCounter> = FastHashMap::default();
+    let mut br_by_pair: FastHashMap<(Option<SymId>, Option<SymId>), ArmCounter> =
+        FastHashMap::default();
+
+    for (pos, &b) in bridges.iter().enumerate() {
+        let tot = total_br.count_non_exclusive(b.e.arm);
+        let c_hi = br_by_hi
+            .get(&b.e.lo_sym)
+            .map_or(0, |c| c.count_non_exclusive(b.e.arm));
+        let c_lo = br_by_lo
+            .get(&b.e.hi_sym)
+            .map_or(0, |c| c.count_non_exclusive(b.e.arm));
+        let c_both = br_by_pair
+            .get(&(b.e.hi_sym, b.e.lo_sym))
+            .map_or(0, |c| c.count_non_exclusive(b.e.arm));
+        if tot + c_both > c_hi + c_lo
+            && let Some(a) = bridges[..pos].iter().find(|a| {
+                a.e.hi_sym != b.e.lo_sym
+                    && b.e.hi_sym != a.e.lo_sym
+                    && !arms_exclusive(a.e.arm, b.e.arm)
+            })
+        {
+            push_ordered_collision(a.idx, a.e.span, b.idx, b.e.span, collisions);
+        }
+        total_br.insert(b.e.arm);
+        br_by_hi.entry(b.e.hi_sym).or_default().insert(b.e.arm);
+        br_by_lo.entry(b.e.lo_sym).or_default().insert(b.e.arm);
+        br_by_pair
+            .entry((b.e.lo_sym, b.e.hi_sym))
+            .or_default()
+            .insert(b.e.arm);
+    }
+
+    // 4b: Non-opposing shared cut (`a.hi == b.lo == s` with `a.lo != b.hi`).
+    sweep_non_opposing_bridge_cuts(bridges, collisions);
+    // 4c: Opposing pairs `(u -> v)` vs `(v -> u)`.
+    sweep_opposing_bridge_pairs(bridges, collisions);
+}
+
+fn sweep_non_opposing_bridge_cuts(
+    bridges: &[IndexedSym],
+    collisions: &mut Vec<PiecewiseCollision>,
+) {
+    let mut left_by_s: FastHashMap<Option<SymId>, Vec<IndexedSym>> = FastHashMap::default();
+    let mut right_by_s: FastHashMap<Option<SymId>, Vec<IndexedSym>> = FastHashMap::default();
+    for &b in bridges {
+        left_by_s.entry(b.e.hi_sym).or_default().push(b);
+        right_by_s.entry(b.e.lo_sym).or_default().push(b);
+    }
+    let mut cut_syms: Vec<Option<SymId>> = left_by_s
+        .keys()
+        .copied()
+        .filter(|s| right_by_s.contains_key(s))
+        .collect();
+    cut_syms.sort_unstable_by_key(|&k| sym_opt_key(k));
+    for s in cut_syms {
+        let (Some(mut ls), Some(mut rs)) = (left_by_s.remove(&s), right_by_s.remove(&s)) else {
+            continue;
+        };
+        ls.sort_by_key(|a| (std::cmp::Reverse(a.e.hi_off), a.idx));
+        rs.sort_by_key(|b| (std::cmp::Reverse(b.e.lo_off), b.idx));
+        let mut h = KeyedArmHorizon::default();
+        let mut li = 0usize;
+        for b in rs {
+            while li < ls.len() && ls[li].e.hi_off >= b.e.lo_off {
+                let a = ls[li];
+                h.insert(a.e.lo_sym, a.e.arm, 1, a.idx, a.e.span);
+                li += 1;
+            }
+            if let Some((pi, ps)) = h.find_conflict_excluding(b.e.hi_sym, 0, b.e.arm) {
+                push_ordered_collision(pi, ps, b.idx, b.e.span, collisions);
+            }
+        }
+    }
+}
+
+fn sweep_opposing_bridge_pairs(bridges: &[IndexedSym], collisions: &mut Vec<PiecewiseCollision>) {
+    let mut dir_groups: FastHashMap<(Option<SymId>, Option<SymId>), Vec<IndexedSym>> =
+        FastHashMap::default();
+    for &b in bridges {
+        dir_groups
+            .entry((b.e.lo_sym, b.e.hi_sym))
+            .or_default()
+            .push(b);
+    }
+    let mut canon_pairs: Vec<(Option<SymId>, Option<SymId>)> = dir_groups
+        .keys()
+        .copied()
+        .filter(|&(u, v)| sym_opt_key(u) < sym_opt_key(v) && dir_groups.contains_key(&(v, u)))
+        .collect();
+    canon_pairs.sort_unstable_by_key(|&(u, v)| (sym_opt_key(u), sym_opt_key(v)));
+    for (u, v) in canon_pairs {
+        let (Some(mut ls), Some(mut rs)) = (dir_groups.remove(&(u, v)), dir_groups.remove(&(v, u)))
+        else {
+            continue;
+        };
+        ls.sort_by_key(|a| (std::cmp::Reverse(a.e.hi_off), a.idx));
+        rs.sort_by_key(|b| (std::cmp::Reverse(b.e.lo_off), b.idx));
+        let mut h = ArmHorizon::default();
+        let mut li = 0usize;
+        for b in rs {
+            while li < ls.len() && ls[li].e.hi_off >= b.e.lo_off {
+                let a = ls[li];
+                h.insert(a.e.arm, -i128::from(a.e.lo_off), a.idx, a.e.span);
+                li += 1;
+            }
+            if let Some((pi, ps)) = h.find_conflict(-i128::from(b.e.hi_off), b.e.arm) {
+                push_ordered_collision(pi, ps, b.idx, b.e.span, collisions);
             }
         }
     }
@@ -202,6 +481,9 @@ pub(crate) fn check_symbolic_vs_residue(
         return;
     }
     for &s in symbolics {
+        if s.lo_sym == s.hi_sym && s.lo_off > s.hi_off {
+            continue;
+        }
         for entries in by_mod.values() {
             for &re in entries {
                 if !arms_exclusive(s.arm, re.arm) {
@@ -210,143 +492,4 @@ pub(crate) fn check_symbolic_vs_residue(
             }
         }
     }
-}
-
-fn first_congruent_in_range(lo: i64, hi: i64, modulus: i64, rem: i64) -> Option<i64> {
-    if lo > hi || modulus <= 0 {
-        return None;
-    }
-    let lo_rem = lo.rem_euclid(modulus);
-    let delta = (rem.rem_euclid(modulus) - lo_rem).rem_euclid(modulus);
-    let cand = i128::from(lo) + i128::from(delta);
-    (cand <= i128::from(hi)).then(|| i64::try_from(cand).unwrap_or(hi))
-}
-
-fn gcd_i64(mut a: i64, mut b: i64) -> i64 {
-    a = a.abs();
-    b = b.abs();
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a.max(1)
-}
-
-fn extended_gcd(a: i128, b: i128) -> (i128, i128, i128) {
-    let (mut old_r, mut r) = (a, b);
-    let (mut old_s, mut s) = (1i128, 0i128);
-    let (mut old_t, mut t) = (0i128, 1i128);
-    while r != 0 {
-        let q = old_r / r;
-        let nr = old_r - q * r;
-        old_r = r;
-        r = nr;
-        let ns = old_s - q * s;
-        old_s = s;
-        s = ns;
-        let nt = old_t - q * t;
-        old_t = t;
-        t = nt;
-    }
-    (old_r, old_s, old_t)
-}
-
-fn crt_witness_in_range(
-    m1: i64,
-    r1: i64,
-    m2: i64,
-    r2: i64,
-    lo: i64,
-    hi: i64,
-) -> Option<Option<i64>> {
-    let (m1w, r1w, m2w, r2w) = (
-        i128::from(m1),
-        i128::from(r1),
-        i128::from(m2),
-        i128::from(r2),
-    );
-    let (g, s, _) = extended_gcd(m1w, m2w);
-    let diff = r2w - r1w;
-    if diff % g != 0 {
-        return None;
-    }
-    let m2_red = m2w / g;
-    let lcm = m1w.saturating_mul(m2_red);
-    if lcm <= 0 {
-        return Some(None);
-    }
-    let k = ((diff / g) * s).rem_euclid(m2_red);
-    let x0 = (r1w + m1w * k).rem_euclid(lcm);
-    let lo_w = i128::from(lo);
-    let hi_w = i128::from(hi);
-    let delta = (x0 - lo_w.rem_euclid(lcm)).rem_euclid(lcm);
-    let cand = lo_w + delta;
-    if cand <= hi_w {
-        Some(i64::try_from(cand).ok())
-    } else {
-        None
-    }
-}
-
-fn symbolic_pair_may_overlap(a: SymEntry, b: SymEntry) -> bool {
-    if a.hi_sym == b.lo_sym && a.hi_off < b.lo_off {
-        return false;
-    }
-    if b.hi_sym == a.lo_sym && b.hi_off < a.lo_off {
-        return false;
-    }
-    let mut vars: FastHashMap<SymId, VarId> = FastHashMap::default();
-    let mut next_id = 1u32;
-    let mut get_var = |s: SymId| -> VarId {
-        *vars.entry(s).or_insert_with(|| {
-            let id = VarId(next_id);
-            next_id = next_id.saturating_add(1);
-            id
-        })
-    };
-    let a_lo = a.lo_sym.map(&mut get_var);
-    let a_hi = a.hi_sym.map(&mut get_var);
-    let b_lo = b.lo_sym.map(&mut get_var);
-    let b_hi = b.hi_sym.map(&mut get_var);
-    let mut solver = UtvpiSolver::new(next_id as usize);
-    let k = VarId(0);
-    let ok = add_sym_bound(&mut solver, k, a_lo, a.lo_off, true)
-        && add_sym_bound(&mut solver, k, a_hi, a.hi_off, false)
-        && add_sym_bound(&mut solver, k, b_lo, b.lo_off, true)
-        && add_sym_bound(&mut solver, k, b_hi, b.hi_off, false);
-    if !ok {
-        return true;
-    }
-    !matches!(solver.solve(), Ok(UtvpiSolution::Unsat))
-}
-
-fn add_sym_bound(
-    solver: &mut UtvpiSolver,
-    k: VarId,
-    sym: Option<VarId>,
-    off: i64,
-    is_lower: bool,
-) -> bool {
-    let c = match (sym, is_lower) {
-        (Some(s), true) => UtvpiConstraint::Diff {
-            x: s,
-            y: k,
-            bound: Int::from(off.saturating_neg()),
-        },
-        (Some(s), false) => UtvpiConstraint::Diff {
-            x: k,
-            y: s,
-            bound: Int::from(off),
-        },
-        (None, true) => UtvpiConstraint::Lower {
-            var: k,
-            bound: Int::from(off),
-        },
-        (None, false) => UtvpiConstraint::Upper {
-            var: k,
-            bound: Int::from(off),
-        },
-    };
-    solver.add(c).is_ok()
 }

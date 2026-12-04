@@ -2,9 +2,10 @@
 //! (fast-path break `if`s, pattern predicates, pattern bindings, and lazy `where`
 //! guard `Gamma`s) together with loop state-fact and local-slot helpers.
 
-use zed_intern::SymId;
+use zed_hash::FastHashMap;
+use zed_intern::{Interner, SymId};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, ExprId, MatchArm};
+use zed_syntax::ast::{AstArena, ExprId, MatchArm, StmtId};
 use zed_types::TypeId;
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
@@ -13,7 +14,7 @@ use crate::elab::lower_expr_pat_bind::bind_pat_value;
 use crate::elab::lower_expr_step::{ScopeMark, ZirLowerer, pop_val};
 use crate::elab::lower_gen_body::LoopLowerState;
 use crate::elab::lower_gen_branch::{GenTreeState, TreeFrame, TreeMode, TreeStep, enter_tree_node};
-use crate::elab::lower_gen_break::{is_direct_break_block, subtree_has_break};
+use crate::elab::lower_gen_break::is_direct_break_block;
 use crate::elab::lower_gen_loop_ops::emit_array_set;
 use crate::elab::lower_gen_parse::dedup_array_fact;
 use crate::elab::lower_ty::lower_type_to_edge_fact;
@@ -47,25 +48,22 @@ pub(crate) struct IfFrame {
 
 pub(crate) fn classify_if_fast(
     ast: &AstArena,
-    mode: &TreeMode,
+    interner: &Interner,
+    st: &mut GenTreeState,
+    break_levels: &FastHashMap<StmtId, u32>,
     then_branch: ExprId,
     else_branch: Option<ExprId>,
 ) -> IfFast {
-    let TreeMode::Break {
-        target_level,
-        break_levels,
-    } = mode
-    else {
+    let TreeMode::Break { target_level } = st.mode else {
         return IfFast::Full;
     };
-    let else_has =
-        else_branch.is_some_and(|eb| subtree_has_break(ast, eb, *target_level, break_levels));
-    if is_direct_break_block(ast, then_branch, *target_level, break_levels) && !else_has {
+    let else_has = else_branch.is_some_and(|eb| st.subtree_active(ast, interner, break_levels, eb));
+    if is_direct_break_block(ast, then_branch, target_level, break_levels) && !else_has {
         return IfFast::DirectThen;
     }
-    let then_has = subtree_has_break(ast, then_branch, *target_level, break_levels);
+    let then_has = st.subtree_active(ast, interner, break_levels, then_branch);
     if !then_has
-        && else_branch.is_some_and(|eb| is_direct_break_block(ast, eb, *target_level, break_levels))
+        && else_branch.is_some_and(|eb| is_direct_break_block(ast, eb, target_level, break_levels))
     {
         return IfFast::DirectElse;
     }
@@ -76,6 +74,7 @@ pub(crate) fn handle_if_cond_val(
     ctx: &mut ZirLowerer<'_>,
     st: &mut GenTreeState,
     cond_val: ValueId,
+    break_levels: &FastHashMap<StmtId, u32>,
 ) -> Option<TreeStep> {
     let Some(TreeFrame::If(mut iff)) = st.frames.pop() else {
         return None;
@@ -102,28 +101,29 @@ pub(crate) fn handle_if_cond_val(
     iff.cond_val = cond_val;
     iff.br_false = br_false;
     iff.br_true = br_true;
-    if st.subtree_active(ctx.ast, iff.then_branch) {
+    if st.subtree_active(ctx.ast, ctx.interner, break_levels, iff.then_branch) {
         let then_e = iff.then_branch;
         ctx.cur_region = br_true;
         st.cur_val = iff.entry_val;
         iff.phase = IfPhase::Then;
         st.frames.push(TreeFrame::If(iff));
-        return enter_tree_node(ctx, st, then_e);
+        return enter_tree_node(ctx, st, then_e, break_levels);
     }
     let dv = st.default_val(ctx, br_true, iff.entry_val);
     ctx.set_region_results(br_true, &[dv]);
-    enter_if_else(ctx, st, iff)
+    enter_if_else(ctx, st, iff, break_levels)
 }
 
 pub(crate) fn step_if_frame(
     ctx: &mut ZirLowerer<'_>,
     st: &mut GenTreeState,
     iff: IfFrame,
+    break_levels: &FastHashMap<StmtId, u32>,
 ) -> Option<TreeStep> {
     match iff.phase {
         IfPhase::Then => {
             ctx.set_region_results(iff.br_true, &[st.cur_val]);
-            enter_if_else(ctx, st, iff)
+            enter_if_else(ctx, st, iff, break_levels)
         }
         IfPhase::Else => {
             ctx.set_region_results(iff.br_false, &[st.cur_val]);
@@ -138,15 +138,16 @@ fn enter_if_else(
     ctx: &mut ZirLowerer<'_>,
     st: &mut GenTreeState,
     mut iff: IfFrame,
+    break_levels: &FastHashMap<StmtId, u32>,
 ) -> Option<TreeStep> {
     if let Some(eb) = iff.else_branch
-        && st.subtree_active(ctx.ast, eb)
+        && st.subtree_active(ctx.ast, ctx.interner, break_levels, eb)
     {
         ctx.cur_region = iff.br_false;
         st.cur_val = iff.entry_val;
         iff.phase = IfPhase::Else;
         st.frames.push(TreeFrame::If(iff));
-        return enter_tree_node(ctx, st, eb);
+        return enter_tree_node(ctx, st, eb, break_levels);
     }
     let dv = st.default_val(ctx, iff.br_false, iff.entry_val);
     ctx.set_region_results(iff.br_false, &[dv]);
@@ -203,6 +204,7 @@ pub(crate) fn step_match_frame(
     ctx: &mut ZirLowerer<'_>,
     st: &mut GenTreeState,
     mf: Box<MatchFrame>,
+    break_levels: &FastHashMap<StmtId, u32>,
 ) -> MatchStepOut {
     if mf.phase == MatchPhase::ArmBody {
         ctx.rollback_scope(mf.cur_mark);
@@ -211,7 +213,7 @@ pub(crate) fn step_match_frame(
             ctx.cur_region = else_rid;
         }
     }
-    advance_match_arms(ctx, st, mf)
+    advance_match_arms(ctx, st, mf, break_levels)
 }
 
 pub(crate) fn step_match_guard(
@@ -219,6 +221,7 @@ pub(crate) fn step_match_guard(
     st: &mut GenTreeState,
     mf: Box<MatchFrame>,
     guard_val: ValueId,
+    break_levels: &FastHashMap<StmtId, u32>,
 ) -> MatchStepOut {
     let arm = mf.arms[mf.idx];
     ctx.set_region_results(mf.cur_guard_rid, &[guard_val]);
@@ -236,13 +239,14 @@ pub(crate) fn step_match_guard(
         &bool_f,
         arm.span,
     );
-    launch_match_arm(ctx, st, mf, eff_pred, arm)
+    launch_match_arm(ctx, st, mf, eff_pred, arm, break_levels)
 }
 
 fn advance_match_arms(
     ctx: &mut ZirLowerer<'_>,
     st: &mut GenTreeState,
     mut mf: Box<MatchFrame>,
+    break_levels: &FastHashMap<StmtId, u32>,
 ) -> MatchStepOut {
     while mf.idx < mf.arms.len() {
         let arm = mf.arms[mf.idx];
@@ -269,7 +273,7 @@ fn advance_match_arms(
             return MatchStepOut::Yield(TreeStep::EvalExpr(guard_expr));
         }
         mf.cur_owner = owner;
-        match launch_match_arm_step(ctx, st, &mut mf, pat_pred, arm) {
+        match launch_match_arm_step(ctx, st, &mut mf, pat_pred, arm, break_levels) {
             Some(child) => {
                 st.frames.push(TreeFrame::Match(mf));
                 return MatchStepOut::EnterChild(child);
@@ -287,12 +291,13 @@ fn launch_match_arm(
     mut mf: Box<MatchFrame>,
     pred: ValueId,
     arm: MatchArm,
+    break_levels: &FastHashMap<StmtId, u32>,
 ) -> MatchStepOut {
-    if let Some(child) = launch_match_arm_step(ctx, st, &mut mf, pred, arm) {
+    if let Some(child) = launch_match_arm_step(ctx, st, &mut mf, pred, arm, break_levels) {
         st.frames.push(TreeFrame::Match(mf));
         return MatchStepOut::EnterChild(child);
     }
-    advance_match_arms(ctx, st, mf)
+    advance_match_arms(ctx, st, mf, break_levels)
 }
 
 fn launch_match_arm_step(
@@ -301,13 +306,14 @@ fn launch_match_arm_step(
     mf: &mut MatchFrame,
     pred: ValueId,
     arm: MatchArm,
+    break_levels: &FastHashMap<StmtId, u32>,
 ) -> Option<ExprId> {
     let (then_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
     let (else_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
     mf.pending_gammas
         .push((mf.cur_owner, pred, else_rid, then_rid));
     mf.idx += 1;
-    if !st.subtree_active(ctx.ast, arm.body) {
+    if !st.subtree_active(ctx.ast, ctx.interner, break_levels, arm.body) {
         let dv = st.default_val(ctx, then_rid, mf.entry_val);
         ctx.set_region_results(then_rid, &[dv]);
         ctx.cur_region = else_rid;
@@ -388,7 +394,8 @@ pub(crate) fn build_loop_carried_facts(
     gen_state_fact: &EdgeFact,
     locals_state_fact: &EdgeFact,
     frames_state_fact: &EdgeFact,
-) -> ([EdgeFact; 6], [EdgeFact; 7]) {
+    hist_state_fact: &EdgeFact,
+) -> ([EdgeFact; 8], [EdgeFact; 9]) {
     let int_f = EdgeFact::typed(ZirType::Int);
     let bool_f = EdgeFact::typed(ZirType::Bool);
     let carried = [
@@ -397,7 +404,9 @@ pub(crate) fn build_loop_carried_facts(
         gen_state_fact.clone(),
         locals_state_fact.clone(),
         frames_state_fact.clone(),
+        hist_state_fact.clone(),
         bool_f.clone(),
+        EdgeFact::unknown(),
     ];
     let theta_res = [
         bool_f,
@@ -407,6 +416,8 @@ pub(crate) fn build_loop_carried_facts(
         carried[3].clone(),
         carried[4].clone(),
         carried[5].clone(),
+        carried[6].clone(),
+        carried[7].clone(),
     ];
     (carried, theta_res)
 }

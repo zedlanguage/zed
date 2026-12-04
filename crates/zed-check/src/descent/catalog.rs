@@ -1,11 +1,14 @@
 //! Closed 6-entry termination catalog dispatcher (`design/05-02 §4.2`) and
 //! `@total`/`@preallocated` diagnostic synthesis (`R4-02a/descent-table`).
 
-use zed_diag::{DerivationStep, DiagDoc, Label};
+mod diag;
+
+use zed_diag::DiagDoc;
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_resolve::DefId;
 
+use self::diag::{check_fuel_return_type, emit_verdict_diagnostics};
 use crate::call_bound::{MemoryVerdict, static_frame_bytes, synthesize_call_and_memory_bounds};
 use crate::descent::annots::DeclTermAnnots;
 use crate::descent::bkn07::{BknRankResult, SccFnParams, infer_bkn07_ranking};
@@ -13,8 +16,7 @@ use crate::descent::facts::FnBodyAnalysis;
 use crate::descent::loops::{LoopBoundSummary, verify_member_loops};
 use crate::descent::{
     CycleWitness, CycleWitnessReason, DefTerminationVerdict, DescentOrigin, E_INVALID_MEASURE,
-    E_PREALLOCATED_UNBOUNDED, E_TOTAL_UNPROVED_TERMINATION, EndingVerdict, SizeChangeGraph,
-    SizeRel, TerminationProofKind,
+    EndingVerdict, SizeChangeGraph, SizeRel, TerminationProofKind,
 };
 use crate::env::{FnSig, TypeEnv};
 use crate::infer::CheckInputs;
@@ -206,12 +208,20 @@ fn decide_ending_verdict(
     loop_sum: LoopBoundSummary,
 ) -> EndingVerdict {
     if let (Some(fuel), Some(atom)) = (member.annots.fuel, member.annots.fuel_exhaust_atom) {
+        let consumes_fuel = is_recursive_scc
+            || !scc_graphs.is_empty()
+            || !member.analysis.loop_exprs.is_empty()
+            || !member.analysis.for_exprs.is_empty();
+        check_fuel_return_type(env, member, atom, consumes_fuel);
+        if let Some(early) = check_non_total_prerequisites(env, member, loop_sum, true) {
+            return early;
+        }
         return EndingVerdict::FuelBounded {
             fuel,
             exhaust_atom: atom,
         };
     }
-    if let Some(early) = check_non_total_prerequisites(env, member, loop_sum) {
+    if let Some(early) = check_non_total_prerequisites(env, member, loop_sum, false) {
         return early;
     }
     if !is_recursive_scc || scc_graphs.is_empty() {
@@ -231,8 +241,9 @@ fn check_non_total_prerequisites(
     env: &TypeEnv,
     member: &SccMemberData<'_>,
     loop_sum: LoopBoundSummary,
+    has_fuel: bool,
 ) -> Option<EndingVerdict> {
-    if let Some(site) = member.neg_rec_calls.first() {
+    if !has_fuel && let Some(site) = member.neg_rec_calls.first() {
         return Some(EndingVerdict::Unproved(CycleWitness {
             cycle_defs: vec![member.def_id],
             call_sites: member.analysis.intra_scc_calls.clone(),
@@ -242,7 +253,13 @@ fn check_non_total_prerequisites(
             },
         }));
     }
-    if let Some((call_expr, span)) = member.analysis.indirect_call {
+    let bad_indirect = member
+        .analysis
+        .indirect_calls
+        .iter()
+        .copied()
+        .find(|&(eid, _)| !has_fuel || !member.neg_rec_calls.iter().any(|s| s.call_expr == eid));
+    if let Some((call_expr, span)) = bad_indirect {
         return Some(EndingVerdict::Unproved(CycleWitness {
             cycle_defs: vec![member.def_id],
             call_sites: member.analysis.intra_scc_calls.clone(),
@@ -389,99 +406,4 @@ fn classify_bkn_proof(
     EndingVerdict::AlwaysEnds(TerminationProofKind::Lexicographic {
         levels: rank.levels.clone(),
     })
-}
-
-fn emit_verdict_diagnostics(
-    env: &mut TypeEnv,
-    interner: &Interner,
-    member: &SccMemberData<'_>,
-    ending: &EndingVerdict,
-    memory: &MemoryVerdict,
-) {
-    let fn_name = interner.resolve(member.sig.name).unwrap_or("?");
-    if member.annots.is_total
-        && let EndingVerdict::Unproved(witness) = ending
-    {
-        let span = member.annots.total_span.unwrap_or(member.sig.span);
-        let detail = describe_witness_reason(witness);
-        let mut doc = DiagDoc::error(
-            E_TOTAL_UNPROVED_TERMINATION,
-            span,
-            format!("`@total` function `{fn_name}` could not be proved terminating: {detail}"),
-        );
-        for g in &witness.call_sites {
-            let rel_summary = format_graph_edges(g);
-            doc.labels.push(Label::secondary(
-                g.span,
-                format!("unranked recursive call ({rel_summary})"),
-            ));
-            doc.derivation
-                .push(DerivationStep::new(Some(g.span), rel_summary));
-        }
-        if let CycleWitnessReason::NegativeRecursiveCall { span: cspan, .. }
-        | CycleWitnessReason::UnboundedLoop { span: cspan, .. }
-        | CycleWitnessReason::IndirectCall { span: cspan, .. } = witness.reason
-        {
-            doc.labels.push(Label::secondary(cspan, detail.to_owned()));
-        }
-        doc.notes.push(
-            "supply a verified `@measure(expr)`, bound recursion with `@fuel(n)`, or rewrite recursion into the 6-entry termination catalog"
-                .to_owned(),
-        );
-        env.push_diag(doc);
-    }
-
-    if member.annots.is_preallocated && !matches!(memory, MemoryVerdict::StaticBytes(_)) {
-        let span = member.annots.preallocated_span.unwrap_or(member.sig.span);
-        env.push_diag(
-            DiagDoc::error(
-                E_PREALLOCATED_UNBOUNDED,
-                span,
-                format!(
-                    "`@preallocated` function `{fn_name}` does not have a static constant memory bound ({memory:?})"
-                ),
-            )
-            .with_note("rewrite non-tail recursion into tail recursion and avoid heap allocations inside `@preallocated` functions"),
-        );
-    }
-}
-
-fn describe_witness_reason(witness: &CycleWitness) -> &'static str {
-    match witness.reason {
-        CycleWitnessReason::NoLexicographicRank => {
-            "no polynomial BKN07 lexicographic ranking tuple decreases across all cycle call sites"
-        }
-        CycleWitnessReason::NegativeRecursiveCall { .. } => {
-            "body calls through a negative recursive type (`Mu` with contravariant self-reference)"
-        }
-        CycleWitnessReason::UnboundedLoop { .. } => {
-            "loop lacks a proven finite domain, decreasing numeric variant, or finite-height `fix` order"
-        }
-        CycleWitnessReason::InvalidMeasure => {
-            "explicit `@measure` failed non-negativity or descent check"
-        }
-        CycleWitnessReason::UnprovedCallee { .. } => {
-            "body invokes a callee whose termination is unproved"
-        }
-        CycleWitnessReason::NonFiniteCombinator => {
-            "collection combinator operates on a non-finite domain"
-        }
-        CycleWitnessReason::IndirectCall { .. } => {
-            "body invokes an unproved function value or indirect callback"
-        }
-    }
-}
-
-fn format_graph_edges(g: &SizeChangeGraph) -> String {
-    if g.edges.is_empty() {
-        return "no parameter descent edges".to_owned();
-    }
-    g.edges
-        .iter()
-        .map(|e| {
-            let op = if e.rel == SizeRel::Strict { "<" } else { "<=" };
-            format!("p{} {op} p{}", e.dst_param, e.src_param)
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }

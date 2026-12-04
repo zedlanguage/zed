@@ -32,7 +32,7 @@ pub(crate) struct FnBodyAnalysis {
     pub(crate) finite_combinators: usize,
     pub(crate) has_non_finite_combinator: bool,
     pub(crate) has_heap_alloc: bool,
-    pub(crate) indirect_call: Option<(ExprId, Span)>,
+    pub(crate) indirect_calls: Vec<(ExprId, Span)>,
     pub(crate) local_rec_cycle: Option<DefId>,
     pub(crate) local_binding_count: usize,
     pub(crate) max_branch_rec_calls: usize,
@@ -218,6 +218,14 @@ impl BodyWalker<'_> {
         });
     }
 
+    pub(crate) fn count_distinct_binders(&mut self, syms: &[SymId]) {
+        for (i, &sym) in syms.iter().enumerate() {
+            if !syms[..i].contains(&sym) {
+                self.out.local_binding_count += 1;
+            }
+        }
+    }
+
     fn push_subterms(&mut self, subs: Vec<(SymId, SubtermFact)>) {
         for (sym, fact) in subs {
             let prev = self.subterms.insert(sym, fact);
@@ -387,7 +395,7 @@ impl BodyWalker<'_> {
             };
             match stmt {
                 Stmt::Bind { targets, value, .. } => {
-                    crate::descent::facts_expr::push_bind_targets(targets, *value, stack);
+                    self.push_bind_targets(targets, *value, stack);
                 }
                 Stmt::Return(vals) => {
                     let tail_ret = vals.len() == 1 && in_tail;

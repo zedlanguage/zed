@@ -1,6 +1,21 @@
 //! Strictly iterative `zed-check` -> `zed-zir` RVSDG `NodeKind::Theta`
-//! lowering bridge for checked generation `loop`s and `for`-with-stops
-//! (`R4-01a/gen-zir`).
+//! lowering bridge for checked generation `loop`s, `for` comprehensions,
+//! in-place lookback rings, and out-of-band `::len`/`::frames` facets.
+
+#![forbid(unsafe_code)]
+
+pub(crate) mod finish_ops;
+pub(crate) mod for_theta;
+pub(crate) mod frames_demand;
+mod lookback;
+mod lookback_inline;
+pub(crate) mod loop_guards;
+mod rec_zir;
+mod rec_zir_euler;
+mod rec_zir_work;
+mod rec_zir_work_enter;
+mod rec_zir_work_ops;
+mod resume;
 
 use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
@@ -9,21 +24,21 @@ use zed_resolve::{DefId, ResolveError, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, CallArg, DeclId, Expr, ExprId};
 use zed_zir::{
-    EdgeFact, FuncId, ModuleRcPlan, PrimOp, ThetaLoopPlan, ValueId, ZirModule, ZirType,
-    apply_alias_facts, plan_module_rc, validate_module, verify_rc_balance,
+    EdgeFact, FuncId, ModuleRcPlan, RegionId, ThetaLoopPlan, ValueId, ZirModule, apply_alias_facts,
+    plan_module_rc, validate_module, verify_rc_balance,
 };
 
+use self::lookback::{ActiveLoopCtx, try_enter_lookback_or_inline_call};
+use self::resume::resume_gen_frame;
 use crate::elab::lower_expr::lower_unit_to_zir;
-use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, pop_val};
-use crate::elab::lower_gen_body::{LoopLowerState, advance_loop_theta};
-use crate::elab::lower_gen_break::{FramesDemandMode, emit_slice_last_k};
-use crate::elab::lower_gen_for::{ForLowerState, advance_for_theta, enter_for_zir};
-use crate::elab::lower_gen_loop_ops::{
-    after_loop_initials, after_loop_pre_while, new_loop_lower_state,
+use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer};
+use crate::elab::lower_gen_body::LoopLowerState;
+use crate::elab::lower_gen_break::{
+    ExternalFramesDemand, FramesDemandMode, UnitFramesDemand, analyze_unit_frames_demand,
 };
-use crate::elab::lower_gen_parse::{
-    collect_exported_loop_binders, facet_bundle_sym, parse_loop_body,
-};
+use crate::elab::lower_gen_for::{ForLowerState, enter_for_zir};
+use crate::elab::lower_gen_loop_ops::{new_loop_lower_state, step_loop_init_eval};
+use crate::elab::lower_gen_parse::parse_loop_body;
 use crate::elab::lower_gen_plan::extract_unit_theta_plans;
 use crate::elab::{ElabError, collect_top_decls};
 use crate::env::TypedUnit;
@@ -56,28 +71,15 @@ pub fn lower_gen_unit_to_zir(
     interner: &Interner,
 ) -> Result<LoweredGenUnit, ElabError> {
     let type_errors = typed.diags.error_count();
-    let exported_loop_binders = resolved
-        .errors
-        .iter()
-        .any(|err| matches!(err, ResolveError::UnusedBinding { .. }))
-        .then(|| collect_exported_loop_binders(ast, typed, interner));
     let resolve_errors = resolved
         .errors
         .iter()
-        .filter(|err| match err {
-            ResolveError::UnresolvedName { span, .. }
-                if typed.resolved_builtin_spans.contains(span) =>
-            {
-                false
-            }
-            ResolveError::UnusedBinding { name, span }
-                if exported_loop_binders
-                    .as_ref()
-                    .is_some_and(|set| set.contains(&(*name, *span))) =>
-            {
-                false
-            }
-            _ => true,
+        .filter(|err| {
+            !matches!(
+                err,
+                ResolveError::UnresolvedName { span, .. }
+                    if typed.resolved_builtin_spans.contains(span)
+            )
         })
         .count();
     if type_errors > 0 || resolve_errors > 0 {
@@ -116,9 +118,12 @@ pub fn lower_gen_checked(
 pub(crate) struct GenLowerState {
     pub(crate) frames: Vec<GenLowerFrame>,
     pub(crate) frames_mode: FramesDemandMode,
-    /// Fallback `(steps, frames_buf)` table used only if a user loop exports a
-    /// field colliding with the internal facet-bundle symbol.
+    pub(crate) demand_ready: bool,
+    pub(crate) demand: UnitFramesDemand,
+    /// Out-of-band `(steps, frames_map)` table keyed by loop result `ValueId`
+    /// so public `RecordMake` values carry zero internal metadata fields.
     pub(crate) facet_slots: FastHashMap<ValueId, (ValueId, ValueId)>,
+    pub(crate) active_loops: Vec<ActiveLoopCtx>,
 }
 
 impl GenLowerState {
@@ -126,20 +131,62 @@ impl GenLowerState {
         Self {
             frames: Vec::new(),
             frames_mode,
+            demand_ready: false,
+            demand: UnitFramesDemand::default(),
             facet_slots: FastHashMap::default(),
+            active_loops: Vec::new(),
+        }
+    }
+
+    pub(crate) fn ensure_demand(&mut self, ctx: &ZirLowerer<'_>) {
+        if !self.demand_ready {
+            self.demand_ready = true;
+            self.demand = analyze_unit_frames_demand(ctx, self.frames_mode.root);
+        }
+    }
+
+    pub(crate) fn push_active_loop(&mut self, st: &LoopLowerState) {
+        if let Some(loop_name) = st.plan.loop_name {
+            self.active_loops
+                .push(ActiveLoopCtx::from_loop_state(loop_name, st));
+        }
+    }
+
+    pub(crate) fn sync_active_loop(&mut self, st: &LoopLowerState) {
+        if let Some(loop_name) = st.plan.loop_name
+            && let Some(top) = self
+                .active_loops
+                .iter_mut()
+                .rev()
+                .find(|a| a.loop_name == loop_name)
+        {
+            top.cur_t = st.cur_t;
+            top.cur_frames_map = st.cur_frames_map;
+            top.cur_hist_state = st.cur_hist_state;
+        }
+    }
+
+    pub(crate) fn pop_active_loop(&mut self, st: &LoopLowerState) {
+        if let Some(loop_name) = st.plan.loop_name
+            && self
+                .active_loops
+                .last()
+                .is_some_and(|a| a.loop_name == loop_name)
+        {
+            let _ = self.active_loops.pop();
         }
     }
 }
 
 /// Strictly iterative worklist continuation frame for lowering `Expr::Loop`,
-/// `Expr::For`, and loop facet reads (`::len`, `::frames`, `with bound(n)`).
+/// `Expr::For`, lookback rings, `.fold`/`.map`, and loop facet reads.
 pub(crate) struct GenLowerFrame {
     pub(crate) resume_at: usize,
     pub(crate) kind: GenFrameKind,
 }
 
 pub(crate) enum GenFrameKind {
-    AfterLoopInitials(Box<LoopLowerState>),
+    StepLoopInit(Box<LoopLowerState>),
     AfterLoopPreWhile(Box<LoopLowerState>),
     AdvanceLoopTheta(Box<LoopLowerState>),
     AdvanceFor(Box<ForLowerState>),
@@ -149,7 +196,46 @@ pub(crate) enum GenFrameKind {
         span: Span,
     },
     FinishWithBound {
+        span: Span,
+    },
+    FinishSelfLookbackField {
+        loop_name: SymId,
+        gv_idx: usize,
+        field: SymId,
         fact: Box<EdgeFact>,
+        span: Span,
+    },
+    FinishSelfLookbackFrame {
+        loop_name: SymId,
+        fact: Box<EdgeFact>,
+        span: Span,
+    },
+    FinishOobMapIndex {
+        fact: Box<EdgeFact>,
+        span: Span,
+    },
+    AfterInlineLoopCallArgs {
+        call_id: ExprId,
+        callee_def: DefId,
+        loop_eid: ExprId,
+        arg_count: usize,
+        ret_fact: Box<EdgeFact>,
+        span: Span,
+    },
+    FinishInlineLoopCall {
+        parent_reg: RegionId,
+        ok_br: Option<RegionId>,
+        guard_frames: Vec<(RegionId, ValueId, RegionId, RegionId)>,
+        mark: ScopeMark,
+        saved_this: Option<ValueId>,
+        ret_fact: Box<EdgeFact>,
+        span: Span,
+    },
+    FinishRecFoldOrMap {
+        call_id: ExprId,
+        method: SymId,
+        arg_count: usize,
+        ret_fact: Box<EdgeFact>,
         span: Span,
     },
 }
@@ -172,8 +258,9 @@ pub(crate) fn drain_gen_frames(
     }
 }
 
-/// Intercepts generation expressions (`Expr::Loop`, `Expr::For`, `Expr::ReadFacet`,
-/// `Expr::WithFacet`) inside [`crate::elab::lower_expr::lower_expr_iter`].
+/// Intercepts generation expressions, active self-lookbacks, `#outOfBounds`
+/// frame-map indexing, cross-fn faceted loop calls, and recursive `.fold`/`.map`
+/// inside [`crate::elab::lower_expr::lower_expr_iter`].
 pub(crate) fn try_enter_gen_expr(
     ctx: &mut ZirLowerer<'_>,
     eid: ExprId,
@@ -183,17 +270,32 @@ pub(crate) fn try_enter_gen_expr(
     if ctx.typed.has_errors() {
         return false;
     }
+    gen_state.ensure_demand(ctx);
     let Some(expr) = ctx.ast.expr(eid).cloned() else {
         return false;
     };
     let span = ctx.ast.expr_span(eid).unwrap_or_else(Span::synthetic);
     let fact = ctx.expr_fact(eid);
+    if self::rec_zir::try_enter_zir_rec_fold_or_map(
+        ctx,
+        eid,
+        &expr,
+        &fact,
+        span,
+        work,
+        &mut gen_state.frames,
+    ) {
+        return true;
+    }
+    if try_enter_lookback_or_inline_call(ctx, eid, &expr, &fact, span, work, gen_state) {
+        return true;
+    }
     match expr {
         Expr::Loop { body, .. } => {
             let Some(plan) = ctx.typed.gen_loop_plan(eid).cloned() else {
                 return false;
             };
-            enter_loop_zir(ctx, plan, body, fact, span, work, gen_state);
+            enter_loop_zir(ctx, eid, plan, body, fact, span, work, gen_state);
             true
         }
         Expr::For { gens, guard, body } => {
@@ -213,7 +315,10 @@ pub(crate) fn try_enter_gen_expr(
             );
             true
         }
-        Expr::ReadFacet { receiver, facet } => {
+        Expr::ReadFacet { receiver, facet }
+            if matches!(ctx.interner.resolve(facet), Some("len" | "frames"))
+                || is_known_loop_receiver(ctx, receiver) =>
+        {
             let resume_at = work.len();
             gen_state.frames.push(GenLowerFrame {
                 resume_at,
@@ -228,7 +333,7 @@ pub(crate) fn try_enter_gen_expr(
             work.push(LowerStep::EnterExpr(receiver));
             true
         }
-        Expr::WithFacet { base, facet, args } => {
+        Expr::WithFacet { base, facet, args } if ctx.interner.resolve(facet) == Some("bound") => {
             enter_with_facet(ctx, base, facet, &args, fact, span, work, gen_state);
             true
         }
@@ -256,11 +361,9 @@ fn enter_with_facet(
         let resume_at = work.len();
         gen_state.frames.push(GenLowerFrame {
             resume_at,
-            kind: GenFrameKind::FinishWithBound {
-                fact: Box::new(fact),
-                span,
-            },
+            kind: GenFrameKind::FinishWithBound { span },
         });
+        let _ = fact;
         work.push(LowerStep::PopNonTail);
         ctx.non_tail_depth += 1;
         work.push(LowerStep::EnterExpr(k_expr));
@@ -272,83 +375,13 @@ fn enter_with_facet(
     }
 }
 
-fn resume_gen_frame(
-    ctx: &mut ZirLowerer<'_>,
-    frame: GenLowerFrame,
-    work: &mut Vec<LowerStep>,
-    vals: &mut Vec<ValueId>,
-    gen_state: &mut GenLowerState,
-) {
-    match frame.kind {
-        GenFrameKind::AfterLoopInitials(st) => {
-            after_loop_initials(ctx, *st, work, vals, gen_state);
-        }
-        GenFrameKind::AfterLoopPreWhile(st) => {
-            after_loop_pre_while(ctx, *st, work, vals, gen_state);
-        }
-        GenFrameKind::AdvanceLoopTheta(st) => {
-            advance_loop_theta(ctx, *st, work, vals, gen_state);
-        }
-        GenFrameKind::AdvanceFor(st) => {
-            advance_for_theta(ctx, *st, work, vals, &mut gen_state.frames);
-        }
-        GenFrameKind::FinishReadFacet { facet, fact, span } => {
-            let recv = pop_val(vals);
-            let out = emit_read_facet(ctx, recv, facet, *fact, span, &gen_state.facet_slots);
-            vals.push(out);
-        }
-        GenFrameKind::FinishWithBound { fact, span } => {
-            let k_val = pop_val(vals);
-            let base_val = pop_val(vals);
-            let out = emit_slice_last_k(ctx, ctx.cur_region, base_val, k_val, &fact, span);
-            vals.push(out);
-        }
-    }
-}
-
-fn emit_read_facet(
-    ctx: &mut ZirLowerer<'_>,
-    recv: ValueId,
-    facet: SymId,
-    fact: EdgeFact,
-    span: Span,
-    facet_slots: &FastHashMap<ValueId, (ValueId, ValueId)>,
-) -> ValueId {
-    let facet_name = ctx.interner.resolve(facet).unwrap_or("");
-    let bundle_slot = match facet_name {
-        "len" => Some(0u32),
-        "frames" => Some(1u32),
-        _ => None,
-    };
-    let Some(idx) = bundle_slot else {
-        return ctx.emit_prim(
-            ctx.cur_region,
-            PrimOp::RecordGet(facet),
-            &[recv],
-            fact,
-            span,
-        );
-    };
-    if let Some(&(steps_v, frames_v)) = facet_slots.get(&recv) {
-        return if idx == 0 { steps_v } else { frames_v };
-    }
-    let bundle_sym = facet_bundle_sym(ctx.interner);
-    let bundle_fact = EdgeFact::typed(ZirType::Tuple(vec![
-        ZirType::Int,
-        ZirType::Array(Box::new(ZirType::Unknown)),
-    ]));
-    let bundle = ctx.emit_prim(
-        ctx.cur_region,
-        PrimOp::RecordGet(bundle_sym),
-        &[recv],
-        bundle_fact,
-        span,
-    );
-    ctx.emit_prim(ctx.cur_region, PrimOp::TupleGet(idx), &[bundle], fact, span)
-}
-
+#[expect(
+    clippy::too_many_arguments,
+    reason = "loop entry resolves per-loop external demand and schedules sequential initializers"
+)]
 fn enter_loop_zir(
     ctx: &mut ZirLowerer<'_>,
+    eid: ExprId,
     plan: GenLoopPlan,
     body: ExprId,
     out_fact: EdgeFact,
@@ -357,16 +390,20 @@ fn enter_loop_zir(
     gen_state: &mut GenLowerState,
 ) {
     let parsed = parse_loop_body(ctx, &plan, body);
-    let init_exprs: Vec<ExprId> = parsed.init_stmts.iter().map(|i| i.value).collect();
-    let st = new_loop_lower_state(ctx, plan, parsed, gen_state.frames_mode, out_fact, span);
-    let resume_at = work.len();
-    gen_state.frames.push(GenLowerFrame {
-        resume_at,
-        kind: GenFrameKind::AfterLoopInitials(Box::new(st)),
-    });
-    for rhs in init_exprs.into_iter().rev() {
-        work.push(LowerStep::PopNonTail);
-        ctx.non_tail_depth += 1;
-        work.push(LowerStep::EnterExpr(rhs));
-    }
+    let ext_demand = gen_state
+        .demand
+        .per_loop
+        .get(&eid)
+        .copied()
+        .unwrap_or(ExternalFramesDemand::None);
+    let st = new_loop_lower_state(ctx, plan, parsed, ext_demand, out_fact, span);
+    step_loop_init_eval(ctx, st, work, &mut Vec::new(), gen_state);
+}
+
+fn is_known_loop_receiver(ctx: &ZirLowerer<'_>, receiver: ExprId) -> bool {
+    ctx.typed.gen_table().loops.contains_key(&receiver)
+        || matches!(
+            ctx.resolved.expr_resolution(receiver),
+            Some(zed_resolve::Resolution::Single(d)) if ctx.typed.gen_table().loop_def_plans.contains_key(d)
+        )
 }

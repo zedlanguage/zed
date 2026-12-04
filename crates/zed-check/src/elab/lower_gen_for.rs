@@ -1,30 +1,32 @@
 //! Strictly iterative, by-value RVSDG `NodeKind::Theta` lowering for checked
-//! `Expr::For` loops (supporting multi-generator comprehensions with inner
-//! `while`/`break`/`until` stop propagation, key-value `i -> v` binders,
-//! `where` guards, `while` pre-stops, source-ordered statements around
-//! bare/conditional/nested/match `break;` stops with branch-local bindings,
-//! and `until` post-stops).
+//! `Expr::For` loops across `Range`, `Array`, `Set`, and `Map` generators,
+//! supporting multi-generator comprehensions with inner `while`/`break`/`until`
+//! stop propagation, key-value `k -> v` binders, `where` guards, lazy
+//! `while`/`until` stops with failure-atom bubbling, and source-ordered
+//! statements around conditional/match `break;` checkpoints.
+
+#![forbid(unsafe_code)]
 
 use zed_hash::FastHashMap;
 use zed_span::Span;
 use zed_syntax::ast::{ExprId, ForGen, StmtId};
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, ValueId, ZirType};
 
-use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, drain_vals, pop_val};
+use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, pop_val};
 use crate::elab::lower_gen::{GenFrameKind, GenLowerFrame};
 use crate::elab::lower_gen_branch::{
     GenTreeState, TreeStep, resume_gen_tree_stmt, resume_gen_tree_val, start_gen_tree,
 };
-use crate::elab::lower_gen_break::{conjoin_bools, disjoin_bools};
 use crate::elab::lower_gen_for_ops::{
-    ForBodyItem, emit_for_step_lt, finish_for_theta, handle_after_nested_gen, open_for_gamma,
+    ForBodyItem, ForIterKind, classify_for_iter_fact, close_for_iter_atom_guard, emit_for_step_lt,
+    finish_for_theta, handle_after_nested_gen, open_for_gamma, open_for_guard_step,
     setup_for_theta_entry, split_for_body,
 };
 
 pub(crate) struct ForGuardGamma {
     pub(crate) parent: RegionId,
     pub(crate) pred: ValueId,
-    pub(crate) fwd: [ValueId; 5],
+    pub(crate) fwd: [ValueId; 6],
     pub(crate) false_br: RegionId,
     pub(crate) true_br: RegionId,
 }
@@ -44,19 +46,24 @@ pub(crate) enum ForStage {
 
 pub(crate) struct ForLowerState {
     pub(crate) parent: RegionId,
+    pub(crate) iter_guard: Option<(RegionId, ValueId, RegionId, RegionId)>,
     pub(crate) gen_clause: ForGen,
     pub(crate) remaining_gens: Vec<ForGen>,
     pub(crate) guard: Option<ExprId>,
     pub(crate) body_expr: ExprId,
     pub(crate) inherited_acc: Option<ValueId>,
     pub(crate) while_conds: Vec<ExprId>,
+    pub(crate) guard_idx: usize,
     pub(crate) body_items: Vec<ForBodyItem>,
     pub(crate) item_idx: usize,
     pub(crate) until_conds: Vec<ExprId>,
     pub(crate) body_tail: Option<ExprId>,
-    pub(crate) is_range: bool,
+    pub(crate) iter_kind: ForIterKind,
+    pub(crate) iter_can_atom: bool,
+    pub(crate) any_guard_fallible: bool,
+    pub(crate) key_fact: EdgeFact,
     pub(crate) elem_fact: EdgeFact,
-    pub(crate) iter_fact: EdgeFact,
+    pub(crate) iter_src_fact: EdgeFact,
     pub(crate) out_fact: EdgeFact,
     pub(crate) span: Span,
     pub(crate) br_zero: RegionId,
@@ -64,10 +71,11 @@ pub(crate) struct ForLowerState {
     pub(crate) enter_pred: ValueId,
     pub(crate) theta_body: RegionId,
     pub(crate) cur_reg: RegionId,
-    pub(crate) cur_params: [ValueId; 5],
-    pub(crate) outer_fwd: [ValueId; 5],
+    pub(crate) cur_params: [ValueId; 6],
+    pub(crate) outer_fwd: [ValueId; 6],
     pub(crate) next_acc: ValueId,
     pub(crate) next_stopped: ValueId,
+    pub(crate) next_err: ValueId,
     pub(crate) scope_mark: ScopeMark,
     pub(crate) active_tree: Option<GenTreeState>,
     pub(crate) gammas: Vec<ForGuardGamma>,
@@ -91,12 +99,9 @@ pub(crate) fn enter_for_zir(
 ) {
     let gen_clause = gens.remove(0);
     let iter_expr = gen_clause.iter;
-    let iter_fact = ctx.expr_fact(iter_expr);
-    let is_range = matches!(iter_fact.ty, ZirType::Range(_));
-    let elem_ty = match &iter_fact.ty {
-        ZirType::Range(inner) | ZirType::Array(inner) => inner.as_ref().clone(),
-        _ => ZirType::Int,
-    };
+    let raw_iter_fact = ctx.expr_fact(iter_expr);
+    let (iter_kind, key_fact, elem_fact, iter_src_fact, iter_can_atom) =
+        classify_for_iter_fact(&raw_iter_fact);
     let (while_conds, body_items, until_conds, body_tail) = if gens.is_empty() {
         let parts = split_for_body(ctx, body);
         (
@@ -108,21 +113,32 @@ pub(crate) fn enter_for_zir(
     } else {
         (Vec::new(), Vec::new(), Vec::new(), None)
     };
+    let any_guard_fallible = !gens.is_empty()
+        || guard
+            .iter()
+            .chain(while_conds.iter())
+            .chain(until_conds.iter())
+            .any(|&c| ctx.expr_fact(c).ty != ZirType::Bool);
     let st = ForLowerState {
         parent: ctx.cur_region,
+        iter_guard: None,
         gen_clause,
         remaining_gens: gens,
         guard,
         body_expr: body,
         inherited_acc,
         while_conds,
+        guard_idx: 0,
         body_items,
         item_idx: 0,
         until_conds,
         body_tail,
-        is_range,
-        elem_fact: EdgeFact::typed(elem_ty),
-        iter_fact,
+        iter_kind,
+        iter_can_atom,
+        any_guard_fallible,
+        key_fact,
+        elem_fact,
+        iter_src_fact,
         out_fact,
         span,
         br_zero: RegionId(0),
@@ -130,10 +146,11 @@ pub(crate) fn enter_for_zir(
         enter_pred: ValueId(0),
         theta_body: RegionId(0),
         cur_reg: RegionId(0),
-        cur_params: [ValueId(0); 5],
-        outer_fwd: [ValueId(0); 5],
+        cur_params: [ValueId(0); 6],
+        outer_fwd: [ValueId(0); 6],
         next_acc: ValueId(0),
         next_stopped: ValueId(0),
+        next_err: ValueId(0),
         scope_mark: ctx.mark_scope(),
         active_tree: None,
         gammas: Vec::new(),
@@ -178,7 +195,7 @@ pub(crate) fn advance_for_theta(
                 return;
             }
             ForStage::Until => {
-                handle_after_for_until(ctx, st, vals);
+                handle_after_for_until(ctx, st, work, vals, gen_frames);
                 return;
             }
             ForStage::AfterNestedGen => {
@@ -240,16 +257,20 @@ fn step_for_stage(
     match st.stage {
         ForStage::Iter => step_for_iter(ctx, st, vals),
         ForStage::Where => {
-            if st.guard.is_some() {
+            if let Some(g_expr) = st.guard {
                 let pred = pop_val(vals);
-                open_for_gamma(ctx, st, pred, true, false);
+                open_for_guard_step(ctx, st, g_expr, pred, true, false);
             }
             schedule_for_while_or_items(st)
         }
         ForStage::While => {
-            let ws = drain_vals(vals, st.while_conds.len());
-            let w_ok = conjoin_bools(ctx, st.cur_reg, &ws, st.span);
-            open_for_gamma(ctx, st, w_ok, false, false);
+            let cond_expr = st.while_conds[st.guard_idx];
+            let w_val = pop_val(vals);
+            open_for_guard_step(ctx, st, cond_expr, w_val, false, false);
+            st.guard_idx += 1;
+            if let Some(&next_w) = st.while_conds.get(st.guard_idx) {
+                return ForAdvance::PushExprs(vec![next_w]);
+            }
             st.stage = ForStage::BodyItems;
             ForAdvance::Continue
         }
@@ -268,7 +289,11 @@ fn step_for_iter(
     st: &mut ForLowerState,
     vals: &mut Vec<ValueId>,
 ) -> ForAdvance {
-    setup_for_theta_entry(ctx, st, pop_val(vals));
+    let raw_iter = pop_val(vals);
+    if !setup_for_theta_entry(ctx, st, raw_iter) {
+        close_for_iter_atom_guard(ctx, st, vals);
+        return ForAdvance::Return;
+    }
     if !st.remaining_gens.is_empty() {
         let rem = std::mem::take(&mut st.remaining_gens);
         let guard = st.guard;
@@ -294,10 +319,10 @@ fn step_for_iter(
 }
 
 fn schedule_for_while_or_items(st: &mut ForLowerState) -> ForAdvance {
-    if !st.while_conds.is_empty() {
-        let conds = st.while_conds.clone();
+    if let Some(&first_w) = st.while_conds.first() {
+        st.guard_idx = 0;
         st.stage = ForStage::While;
-        return ForAdvance::PushExprs(conds);
+        return ForAdvance::PushExprs(vec![first_w]);
     }
     st.stage = ForStage::BodyItems;
     ForAdvance::Continue
@@ -315,12 +340,13 @@ fn step_for_body_items(ctx: &mut ZirLowerer<'_>, st: &mut ForLowerState) -> ForA
                     EdgeFact::typed(ZirType::Bool),
                     st.span,
                 );
-                open_for_gamma(ctx, st, tv, false, true);
+                open_for_gamma(ctx, st, tv, false, true, None);
                 ForAdvance::Continue
             }
             ForBodyItem::BreakExpr(root) => {
-                let mut tree = GenTreeState::new_break(None, FastHashMap::default(), st.span);
-                let step = start_gen_tree(ctx, &mut tree, root);
+                let empty_levels: FastHashMap<StmtId, u32> = FastHashMap::default();
+                let mut tree = GenTreeState::new_break(None, st.span);
+                let step = start_gen_tree(ctx, &mut tree, root, &empty_levels);
                 dispatch_for_break_step(ctx, st, tree, step)
             }
         }
@@ -337,9 +363,10 @@ fn step_for_break_tree(
     val: Option<ValueId>,
 ) -> ForAdvance {
     if let Some(mut tree) = st.active_tree.take() {
+        let empty_levels: FastHashMap<StmtId, u32> = FastHashMap::default();
         let step = match val {
-            Some(v) => resume_gen_tree_val(ctx, &mut tree, v),
-            None => resume_gen_tree_stmt(ctx, &mut tree),
+            Some(v) => resume_gen_tree_val(ctx, &mut tree, v, &empty_levels),
+            None => resume_gen_tree_stmt(ctx, &mut tree, &empty_levels),
         };
         return dispatch_for_break_step(ctx, st, tree, step);
     }
@@ -365,7 +392,7 @@ fn dispatch_for_break_step(
             ForAdvance::ExecStmt(sid)
         }
         TreeStep::Done(brk_hit) => {
-            open_for_gamma(ctx, st, brk_hit, false, true);
+            open_for_gamma(ctx, st, brk_hit, false, true, None);
             st.stage = ForStage::BodyItems;
             ForAdvance::Continue
         }
@@ -389,17 +416,19 @@ fn handle_after_for_body(
             st.span,
         )
     };
+    let acc_arr_f = EdgeFact::typed(ZirType::Array(Box::new(ctx.expr_fact(st.body_expr).ty)));
     st.next_acc = ctx.emit_prim(
         st.cur_reg,
         PrimOp::ArrayPush,
         &[st.cur_params[3], body_val],
-        st.out_fact.clone(),
+        acc_arr_f,
         st.span,
     );
-    if !st.until_conds.is_empty() {
-        let conds = st.until_conds.clone();
+    st.next_err = ctx.emit_const(st.cur_reg, ConstVal::Unit, EdgeFact::unknown(), st.span);
+    if let Some(&first_u) = st.until_conds.first() {
+        st.guard_idx = 0;
         st.stage = ForStage::Until;
-        schedule_for_exprs(ctx, st, &conds, work, gen_frames);
+        schedule_for_exprs(ctx, st, &[first_u], work, gen_frames);
         return;
     }
     st.next_stopped = ctx.emit_const(
@@ -415,26 +444,28 @@ fn handle_after_for_body(
 fn handle_after_for_until(
     ctx: &mut ZirLowerer<'_>,
     mut st: ForLowerState,
+    work: &mut Vec<LowerStep>,
     vals: &mut Vec<ValueId>,
+    gen_frames: &mut Vec<GenLowerFrame>,
 ) {
-    let us = drain_vals(vals, st.until_conds.len());
-    let any_u = disjoin_bools(ctx, st.cur_reg, &us, st.span);
-    st.next_stopped = any_u;
-    let not_u = ctx.emit_prim(
+    let cond_expr = st.until_conds[st.guard_idx];
+    let u_val = pop_val(vals);
+    st.cur_params[3] = st.next_acc;
+    open_for_guard_step(ctx, &mut st, cond_expr, u_val, false, true);
+    st.guard_idx += 1;
+    if let Some(&next_u) = st.until_conds.get(st.guard_idx) {
+        schedule_for_exprs(ctx, st, &[next_u], work, gen_frames);
+        return;
+    }
+    st.next_acc = st.cur_params[3];
+    st.next_stopped = ctx.emit_const(
         st.cur_reg,
-        PrimOp::Not,
-        &[any_u],
+        ConstVal::Bool(false),
         EdgeFact::typed(ZirType::Bool),
         st.span,
     );
-    let in_len = emit_for_step_lt(ctx, st.cur_reg, st.cur_params[0], st.cur_params[1], st.span);
-    let cont = ctx.emit_prim(
-        st.cur_reg,
-        PrimOp::And,
-        &[not_u, in_len],
-        EdgeFact::typed(ZirType::Bool),
-        st.span,
-    );
+    st.next_err = ctx.emit_const(st.cur_reg, ConstVal::Unit, EdgeFact::unknown(), st.span);
+    let cont = emit_for_step_lt(ctx, st.cur_reg, st.cur_params[0], st.cur_params[1], st.span);
     finish_for_theta(ctx, st, cont, vals);
 }
 

@@ -1,13 +1,18 @@
 //! Presburger closed-form `::len` step-count synthesis (`design/03-04 §4.4`).
 
+#[path = "presburger_break.rs"]
+mod presburger_break;
+
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::{
     AstArena, BinOp, BindTarget, Decl, Expr, ExprId, InitTarget, LoopSyntaxSummary, Stmt, StopKind,
-    is_primed_name, primed_base_name,
+    is_primed_name,
 };
 
 use crate::gen_check::boundary_expr::extract_const_i64;
+
+use self::presburger_break::{body_has_return, collect_break_step_forms, match_cmp_var_bound};
 
 /// Closed-form Presburger piecewise-linear expression for `sim::len` (`§4.4`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,8 +26,8 @@ pub enum ClosedFormLen {
         /// Additive adjustment (`0` for `t < n`, `+1` for `t <= n`).
         delta: i64,
     },
-    /// `max(min_steps, (bound - start + |step| - 1) div |step|)` for an affine
-    /// induction variable (`k' = k + c` with constant `c != 0`).
+    /// `max(min_steps, (bound - start + inclusive_adj + |step| - 1) div |step|)`
+    /// for an affine induction variable (`k' = k + c` with constant `c != 0`).
     AffineCeilDiv {
         /// Initial value expression `a` (or `None` when starting at `0`).
         start: Option<ExprId>,
@@ -34,9 +39,9 @@ pub enum ClosedFormLen {
         bound_const: Option<i64>,
         /// Constant non-zero step `c` (`c > 0` ascending, `c < 0` descending).
         step: i64,
-        /// Extra inclusive adjustment (`0` for `<`/`>`, `1` for `<=`/`>=`).
-        inclusive_adj: i64,
-        /// Minimum step count (`0` for `while`, `1` for `until`).
+        /// Inclusive/unprimed adjustment in `i128` (`0` or `1`, plus `|step|` on unprimed `until`/`break`).
+        inclusive_adj: i128,
+        /// Minimum step count (`0` for `while`, `1` for `until` and `break`).
         min_steps: u64,
     },
     /// Exact length of a stop-free, guard-free `for` generator domain expression.
@@ -46,7 +51,8 @@ pub enum ClosedFormLen {
 }
 
 impl ClosedFormLen {
-    /// Returns the exact compile-time constant length if statically evaluable.
+    /// Returns the exact compile-time constant length if statically evaluable
+    /// and representable in `u64` (`None` if symbolic or `> u64::MAX`).
     #[must_use]
     pub fn exact_const(&self) -> Option<u64> {
         match self {
@@ -62,17 +68,16 @@ impl ClosedFormLen {
             } if *step != 0 => {
                 let a128 = i128::from(*a);
                 let b128 = i128::from(*b);
-                let adj128 = i128::from(*inclusive_adj);
                 let diff = if *step > 0 {
-                    b128 - a128 + adj128
+                    b128 - a128 + *inclusive_adj
                 } else {
-                    a128 - b128 + adj128
+                    a128 - b128 + *inclusive_adj
                 };
                 let abs_step = i128::from(*step).abs();
                 let raw = if diff <= 0 {
                     0u64
                 } else {
-                    u64::try_from((diff + abs_step - 1) / abs_step).unwrap_or(u64::MAX)
+                    u64::try_from((diff + abs_step - 1) / abs_step).ok()?
                 };
                 Some(raw.max(*min_steps))
             }
@@ -125,14 +130,15 @@ impl StepCountPlan {
 
 /// Affine induction variable tracked by Presburger synthesis: `initial var = a; var' = var + step`.
 #[derive(Clone, Copy, Debug)]
-struct InductionVar {
-    start: Option<ExprId>,
-    start_const: Option<i64>,
-    step: i64,
+pub(super) struct InductionVar {
+    pub(super) start: Option<ExprId>,
+    pub(super) start_const: Option<i64>,
+    pub(super) step: i64,
 }
 
 /// Synthesizes the Presburger closed-form `::len` (or `RuntimeTested`) for a
-/// `loop` expression from its `initial`, primed updates, and `while`/`until` stops.
+/// `loop` expression from its `initial`, primed updates, unconditional
+/// `while`/`until` stops, and affine `break;` reach conditions.
 #[must_use]
 pub fn synthesize_loop_step_count(
     arena: &AstArena,
@@ -141,29 +147,70 @@ pub fn synthesize_loop_step_count(
     step_var: Option<SymId>,
     body: ExprId,
 ) -> StepCountPlan {
-    let has_while = summary.while_stops().next().is_some();
-    let has_until = summary.until_stops().next().is_some();
-    let has_break = summary.break_stops().next().is_some();
+    let has_any_while = summary.while_stops().next().is_some();
+    let has_uncond_until = summary.until_stops().any(|s| s.unconditional);
+    let has_any_break = summary.break_stops().next().is_some();
 
     let inductions = collect_affine_inductions(arena, interner, summary, step_var, body);
     let non_invariant = collect_loop_bound_names(arena, summary, step_var);
+    let (break_forms, has_return) = if has_any_break {
+        collect_break_step_forms(arena, interner, body, &inductions, &non_invariant)
+    } else {
+        (FastHashMap::default(), body_has_return(arena, body))
+    };
+
     let mut forms: Vec<ClosedFormLen> = Vec::new();
-    let mut all_stops_presburger = !summary.stops.is_empty() && !has_break;
+    let mut all_stops_presburger = !summary.stops.is_empty() && !has_return;
 
     for stop in &summary.stops {
-        let Some(cond) = stop.cond else {
-            continue;
-        };
-        let is_until = stop.kind == StopKind::Until;
-        if let Some(cf) =
-            match_presburger_guard(arena, interner, cond, is_until, &inductions, &non_invariant)
-        {
-            forms.push(cf);
-        } else {
-            all_stops_presburger = false;
+        match stop.kind {
+            StopKind::While | StopKind::Until => {
+                if !stop.unconditional {
+                    all_stops_presburger = false;
+                    continue;
+                }
+                let is_until = stop.kind == StopKind::Until;
+                if let Some(cond) = stop.cond
+                    && let Some(cf) = match_presburger_guard(
+                        arena,
+                        interner,
+                        cond,
+                        is_until,
+                        &inductions,
+                        &non_invariant,
+                    )
+                {
+                    forms.push(cf);
+                } else {
+                    all_stops_presburger = false;
+                }
+            }
+            StopKind::Break => {
+                if let Some(Some(cf)) = break_forms.get(&stop.stmt).cloned() {
+                    forms.push(cf);
+                } else {
+                    all_stops_presburger = false;
+                }
+            }
         }
     }
 
+    finalize_step_count_plan(
+        forms,
+        all_stops_presburger,
+        has_any_while,
+        has_uncond_until,
+        has_any_break,
+    )
+}
+
+fn finalize_step_count_plan(
+    mut forms: Vec<ClosedFormLen>,
+    all_stops_presburger: bool,
+    has_any_while: bool,
+    has_uncond_until: bool,
+    has_any_break: bool,
+) -> StepCountPlan {
     let closed = match forms.len() {
         0 => None,
         1 => forms.pop(),
@@ -178,7 +225,7 @@ pub fn synthesize_loop_step_count(
     let may_be_zero = match exact_const {
         Some(0) => true,
         Some(_) => false,
-        None => has_while || (!has_until && !has_break),
+        None => has_any_while || (!has_uncond_until && !has_any_break),
     };
     let kind = match closed {
         Some(cf) if all_stops_presburger => StepCountKind::Presburger(cf),
@@ -343,52 +390,71 @@ fn match_presburger_guard(
     };
     let (var_sym, is_primed_lhs, bound_expr, norm_op) =
         match_cmp_var_bound(arena, interner, *op, *lhs, *rhs, inductions, non_invariant)?;
-    let ind = inductions.get(&var_sym)?;
+    let ind = *inductions.get(&var_sym)?;
     let bound_const = extract_const_i64(arena, interner, bound_expr);
+    match_presburger_stop_cmp(
+        ind,
+        is_primed_lhs,
+        bound_expr,
+        bound_const,
+        norm_op,
+        is_until,
+    )
+}
 
-    if is_until && norm_op == BinOp::Eq {
-        return match_exact_eq_until(*ind, is_primed_lhs, bound_const);
+pub(super) fn match_presburger_stop_cmp(
+    ind: InductionVar,
+    is_primed_lhs: bool,
+    bound_expr: ExprId,
+    bound_const: Option<i64>,
+    norm_op: BinOp,
+    stop_when_true: bool,
+) -> Option<ClosedFormLen> {
+    if stop_when_true && norm_op == BinOp::Eq {
+        return match_exact_eq_stop(ind, is_primed_lhs, bound_const);
     }
 
-    // `while`: continues while condition holds; stops when negated.
-    // `until`: stops as soon as condition holds (runs at least 1 step).
-    let (valid_dir, inclusive_adj) = if !is_until {
+    // `while` (`!stop_when_true`): continues while condition holds; stops before step `t`.
+    // `until` / `break` (`stop_when_true`): stops on first step `t` where condition holds (`::len >= 1`).
+    let (valid_dir, inclusive_adj) = if !stop_when_true {
         match norm_op {
-            BinOp::Lt if ind.step > 0 => (true, 0i64),
-            BinOp::Le if ind.step > 0 => (true, 1i64),
-            BinOp::Gt if ind.step < 0 => (true, 0i64),
-            BinOp::Ge if ind.step < 0 => (true, 1i64),
+            BinOp::Lt if ind.step > 0 => (true, 0i128),
+            BinOp::Le if ind.step > 0 => (true, 1i128),
+            BinOp::Gt if ind.step < 0 => (true, 0i128),
+            BinOp::Ge if ind.step < 0 => (true, 1i128),
             _ => (false, 0),
         }
     } else {
         match norm_op {
-            BinOp::Ge if ind.step > 0 => (true, 0i64),
-            BinOp::Gt if ind.step > 0 => (true, 1i64),
-            BinOp::Le if ind.step < 0 => (true, 0i64),
-            BinOp::Lt if ind.step < 0 => (true, 1i64),
+            BinOp::Ge if ind.step > 0 => (true, 0i128),
+            BinOp::Gt if ind.step > 0 => (true, 1i128),
+            BinOp::Le if ind.step < 0 => (true, 0i128),
+            BinOp::Lt if ind.step < 0 => (true, 1i128),
             _ => (false, 0),
         }
     };
     if !valid_dir {
         return None;
     }
-    let min_steps = u64::from(is_until);
-    // For `until x >= n` on unprimed `x` (pre-step value), one extra step occurs vs `x' >= n`.
-    let adj = if is_until && !is_primed_lhs {
-        inclusive_adj.saturating_add(ind.step.abs())
+    let min_steps = u64::from(stop_when_true);
+    let adj = if stop_when_true && !is_primed_lhs {
+        inclusive_adj + i128::from(ind.step).abs()
     } else {
         inclusive_adj
     };
 
-    if !is_until && ind.start.is_none() && ind.start_const == Some(0) && ind.step == 1 {
+    if !stop_when_true && ind.start.is_none() && ind.start_const == Some(0) && ind.step == 1 {
         if let Some(bc) = bound_const {
-            let total = bc.saturating_add(adj).max(0);
-            return Some(ClosedFormLen::ExactConst(u64::try_from(total).unwrap_or(0)));
+            let total = (i128::from(bc) + adj).max(0);
+            if let Ok(exact) = u64::try_from(total) {
+                return Some(ClosedFormLen::ExactConst(exact));
+            }
+        } else if let Ok(delta64) = i64::try_from(adj) {
+            return Some(ClosedFormLen::MaxZero {
+                bound: bound_expr,
+                delta: delta64,
+            });
         }
-        return Some(ClosedFormLen::MaxZero {
-            bound: bound_expr,
-            delta: adj,
-        });
     }
     let form = ClosedFormLen::AffineCeilDiv {
         start: ind.start,
@@ -405,7 +471,7 @@ fn match_presburger_guard(
     Some(form)
 }
 
-fn match_exact_eq_until(
+fn match_exact_eq_stop(
     ind: InductionVar,
     is_primed_lhs: bool,
     bound_const: Option<i64>,
@@ -423,65 +489,4 @@ fn match_exact_eq_until(
     }
     let steps = (diff / step) + i128::from(!is_primed_lhs);
     Some(ClosedFormLen::ExactConst(u64::try_from(steps).ok()?))
-}
-
-fn match_cmp_var_bound(
-    arena: &AstArena,
-    interner: &Interner,
-    op: BinOp,
-    lhs: ExprId,
-    rhs: ExprId,
-    inductions: &FastHashMap<SymId, InductionVar>,
-    non_invariant: &FastHashSet<SymId>,
-) -> Option<(SymId, bool, ExprId, BinOp)> {
-    if let Some((sym, primed)) = match_induction_expr(arena, interner, lhs, inductions)
-        && is_loop_invariant_bound(arena, interner, rhs, non_invariant)
-    {
-        return Some((sym, primed, rhs, op));
-    }
-    let flipped = match op {
-        BinOp::Lt => BinOp::Gt,
-        BinOp::Le => BinOp::Ge,
-        BinOp::Gt => BinOp::Lt,
-        BinOp::Ge => BinOp::Le,
-        BinOp::Eq => BinOp::Eq,
-        _ => return None,
-    };
-    if let Some((sym, primed)) = match_induction_expr(arena, interner, rhs, inductions)
-        && is_loop_invariant_bound(arena, interner, lhs, non_invariant)
-    {
-        return Some((sym, primed, lhs, flipped));
-    }
-    None
-}
-
-fn match_induction_expr(
-    arena: &AstArena,
-    interner: &Interner,
-    eid: ExprId,
-    inductions: &FastHashMap<SymId, InductionVar>,
-) -> Option<(SymId, bool)> {
-    let Expr::Name(sym) = arena.expr(eid)? else {
-        return None;
-    };
-    if inductions.contains_key(sym) {
-        return Some((*sym, false));
-    }
-    let base = is_primed_name(interner, *sym)?;
-    inductions.contains_key(&base).then_some((base, true))
-}
-
-fn is_loop_invariant_bound(
-    arena: &AstArena,
-    interner: &Interner,
-    eid: ExprId,
-    non_invariant: &FastHashSet<SymId>,
-) -> bool {
-    if extract_const_i64(arena, interner, eid).is_some() {
-        return true;
-    }
-    matches!(
-        arena.expr(eid),
-        Some(Expr::Name(s)) if !non_invariant.contains(s) && primed_base_name(interner, *s).is_none()
-    )
 }

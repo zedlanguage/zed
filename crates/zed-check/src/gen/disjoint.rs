@@ -2,6 +2,7 @@
 //! across sorted intervals, common-modulus residues, symbolic split domains,
 //! exclusive `if`/`match` arms, and `#assertEmpty` UTVPI fallback (`design/03-04 §4.6`).
 
+use zed_ds::radix_sort_by_u64;
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_span::Span;
@@ -187,13 +188,20 @@ fn partition_pieces(
                 span,
                 arm,
             } if modulus > 0 => {
-                residues.entry(modulus).or_default().push(ResidueEntry {
-                    rem: rem.rem_euclid(modulus),
-                    lo: lo.unwrap_or(i64::MIN),
-                    hi: hi.unwrap_or(i64::MAX),
-                    span,
-                    arm,
-                });
+                let norm_rem = rem.rem_euclid(modulus);
+                let eff_lo = lo.unwrap_or(i64::MIN);
+                let eff_hi = hi.unwrap_or(i64::MAX);
+                if ceil_congruent_i128(eff_lo, norm_rem, modulus)
+                    .is_some_and(|first| first <= i128::from(eff_hi))
+                {
+                    residues.entry(modulus).or_default().push(ResidueEntry {
+                        rem: norm_rem,
+                        lo: eff_lo,
+                        hi: eff_hi,
+                        span,
+                        arm,
+                    });
+                }
             }
             PiecewiseDomain::Residue { span, arm, .. }
             | PiecewiseDomain::Arbitrary { span, arm } => arbitraries.push((span, arm)),
@@ -221,16 +229,21 @@ pub(crate) fn arms_exclusive(a: Option<ExclusiveArm>, b: Option<ExclusiveArm>) -
 }
 
 fn sweep_intervals(
-    intervals: &mut Vec<(i64, i64, Span, Option<ExclusiveArm>)>,
+    intervals: &mut [(i64, i64, Span, Option<ExclusiveArm>)],
     collisions: &mut Vec<PiecewiseCollision>,
 ) {
     if intervals.len() < 2 {
         return;
     }
+    // Exact tie-breaking equivalence (`A(x) == B(x)`, `RUST_STANDARDS.md` Rule 15):
+    // `bias_i64(v) = (v as u64) ^ (1 << 63)` is a strictly monotone bijection
+    // `i64 -> u64`. Two passes of stable `zed_ds::radix_sort_by_u64` on `hi` then
+    // `lo` produce the exact same permutation as stable `sort_by_key` on `(lo, hi)`.
     if intervals.len() >= 256 {
-        radix_sort_by_i64(intervals, |x| x.0);
+        radix_sort_by_u64(intervals, |x| bias_i64(x.1));
+        radix_sort_by_u64(intervals, |x| bias_i64(x.0));
     } else {
-        intervals.sort_unstable_by_key(|&(lo, hi, _, _)| (lo, hi));
+        intervals.sort_by_key(|&(lo, hi, _, _)| (lo, hi));
     }
     let mut active: Vec<(i64, i64, Span, Option<ExclusiveArm>)> = vec![intervals[0]];
     for &(lo, hi, span, arm) in intervals.iter().skip(1) {
@@ -267,21 +280,32 @@ fn sweep_residues(
         if entries.len() < 2 {
             continue;
         }
+        // Exact tie-breaking equivalence (`A(x) == B(x)`): three passes of stable
+        // `radix_sort_by_u64` on `hi`, `lo`, then `rem` match stable `sort_by_key`
+        // on `(rem, lo, hi)` identically across all inputs.
         if entries.len() >= 256 {
-            radix_sort_by_i64(entries, |e| e.lo);
-            radix_sort_by_i64(entries, |e| e.rem);
+            radix_sort_by_u64(entries, |e| bias_i64(e.hi));
+            radix_sort_by_u64(entries, |e| bias_i64(e.lo));
+            radix_sort_by_u64(entries, |e| bias_i64(e.rem));
         } else {
-            entries.sort_unstable_by_key(|e| (e.rem, e.lo, e.hi));
+            entries.sort_by_key(|e| (e.rem, e.lo, e.hi));
         }
         let mut active: Vec<ResidueEntry> = vec![entries[0]];
         for &cur in entries.iter().skip(1) {
             active.retain(|a| a.rem == cur.rem && a.hi >= cur.lo);
             for &a in &active {
-                if !arms_exclusive(a.arm, cur.arm) {
+                if arms_exclusive(a.arm, cur.arm) {
+                    continue;
+                }
+                let ilo = a.lo.max(cur.lo);
+                let ihi = a.hi.min(cur.hi);
+                if let Some(first) = ceil_congruent_i128(ilo, cur.rem, m)
+                    && first <= i128::from(ihi)
+                {
                     collisions.push(PiecewiseCollision {
                         first_span: a.span,
                         second_span: cur.span,
-                        witness: Some(cur.lo.max(cur.rem)),
+                        witness: i64::try_from(first).ok(),
                     });
                 }
             }
@@ -296,34 +320,20 @@ fn sweep_residues(
     }
 }
 
-/// Stable `O(w)` 8-bit LSB radix sort on a signed `i64` key, skipping constant
-/// byte lanes for linear CPU work and heap scaling.
-fn radix_sort_by_i64<T: Copy>(items: &mut Vec<T>, key_fn: impl Fn(&T) -> i64) {
-    let n = items.len();
-    let mut scratch = vec![items[0]; n];
-    for shift in (0..64u32).step_by(8) {
-        let mut counts = [0usize; 256];
-        for item in items.iter() {
-            let key = key_fn(item).cast_unsigned() ^ (1u64 << 63);
-            counts[((key >> shift) & 0xFF) as usize] += 1;
-        }
-        if counts.contains(&n) {
-            continue;
-        }
-        let mut offset = 0usize;
-        for c in &mut counts {
-            let old = *c;
-            *c = offset;
-            offset += old;
-        }
-        for &item in items.iter() {
-            let key = key_fn(&item).cast_unsigned() ^ (1u64 << 63);
-            let bucket = ((key >> shift) & 0xFF) as usize;
-            scratch[counts[bucket]] = item;
-            counts[bucket] += 1;
-        }
-        std::mem::swap(items, &mut scratch);
+#[inline]
+const fn bias_i64(v: i64) -> u64 {
+    v.cast_unsigned() ^ (1u64 << 63)
+}
+
+fn ceil_congruent_i128(lo: i64, rem: i64, modulus: i64) -> Option<i128> {
+    if modulus <= 0 {
+        return None;
     }
+    let lo128 = i128::from(lo);
+    let m128 = i128::from(modulus);
+    let r128 = i128::from(rem).rem_euclid(m128);
+    let delta = (r128 - lo128.rem_euclid(m128)).rem_euclid(m128);
+    Some(lo128 + delta)
 }
 
 fn collect_arbitrary_obligations(

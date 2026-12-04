@@ -96,6 +96,7 @@ pub(crate) struct LoopInitState {
     pub(crate) init_stmts: Vec<StmtId>,
     pub(crate) boundaries_by_var: FastHashMap<SymId, Vec<Boundary1D>>,
     pub(crate) carry_forward_vars: FastHashSet<SymId>,
+    pub(crate) init_scope_mark: TxMark,
 }
 
 #[derive(Clone, Debug)]
@@ -109,9 +110,15 @@ pub(crate) struct LoopBodyState {
     pub(crate) boundaries_by_var: FastHashMap<SymId, Vec<Boundary1D>>,
     pub(crate) carry_forward_vars: FastHashSet<SymId>,
     pub(crate) init_var_tys: FastHashMap<SymId, TypeId>,
+    pub(crate) declared_var_tys: FastHashMap<SymId, (TypeId, Option<Span>)>,
+    pub(crate) var_defs: FastHashMap<SymId, Vec<DefId>>,
+    pub(crate) cur_carriers: FastHashMap<SymId, TypeId>,
     pub(crate) while_stops: Vec<(StmtId, ExprId, Span)>,
     pub(crate) until_stops: Vec<(StmtId, ExprId, Span)>,
     pub(crate) loop_mark: TxMark,
+    pub(crate) trial_mark: TxMark,
+    pub(crate) gen_log_mark: usize,
+    pub(crate) round: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +157,30 @@ pub(crate) struct IndexedDefState {
     pub(crate) def_id: Option<DefId>,
     pub(crate) scope_mark: TxMark,
     pub(crate) boundary_val_count: usize,
+    pub(crate) self_recursive: bool,
+    pub(crate) base_val_ty: TypeId,
+    pub(crate) cur_val_ty: TypeId,
+    pub(crate) trial_mark: TxMark,
+    pub(crate) gen_log_mark: usize,
+    pub(crate) round: usize,
+}
+
+pub(crate) type FamilyScopeKey = (Option<ExprId>, SymId);
+
+#[derive(Clone, Debug)]
+pub(crate) struct FamilyTypeInfo {
+    pub(crate) defs: Vec<DefId>,
+    pub(crate) morph_ty: TypeId,
+    pub(crate) val_ty: TypeId,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum GenUndo {
+    PopFamilyPiece(FamilyScopeKey),
+    RestoreFamilyType {
+        key: FamilyScopeKey,
+        prev: Option<FamilyTypeInfo>,
+    },
 }
 
 /// Per-unit storage of checked generation loop plans, indexed-definition plans,
@@ -170,7 +201,11 @@ pub struct GenTable {
     /// Active `with bound(n)` facet expressions suppressing `E_GEN_UNBOUNDED_FRAMES` on inner `::frames`.
     pub(crate) bounded_frames_exprs: FastHashMap<ExprId, u64>,
     /// Active piecewise domains (per dimension axis) collected per lexical block (`None` = top-level) and family name.
-    pub(crate) family_pieces: FastHashMap<(Option<ExprId>, SymId), Vec<Vec<PiecewiseDomain>>>,
+    pub(crate) family_pieces: FastHashMap<FamilyScopeKey, Vec<Vec<PiecewiseDomain>>>,
+    /// Published piecewise family `(defs, morph_ty, val_ty)` per `(scope, family_name)`.
+    pub(crate) family_types: FastHashMap<FamilyScopeKey, FamilyTypeInfo>,
+    /// Undo log for `family_pieces` / `family_types` across speculative carrier-widening trials.
+    pub(crate) trial_log: Vec<GenUndo>,
     /// Active lexical `Expr::Block` stack (`O(1)` push/pop) isolating block-local piecewise families.
     pub(crate) block_stack: Vec<ExprId>,
     /// Lazily populated flag indicating top-level `Decl::Bind` loop names were indexed.
@@ -195,6 +230,8 @@ impl GenTable {
             loop_def_plans: FastHashMap::default(),
             bounded_frames_exprs: FastHashMap::default(),
             family_pieces: FastHashMap::default(),
+            family_types: FastHashMap::default(),
+            trial_log: Vec::new(),
             block_stack: Vec::new(),
             decl_loops_indexed: false,
             active_loops: Vec::new(),
@@ -204,5 +241,28 @@ impl GenTable {
 
     pub(crate) fn current_block(&self) -> Option<ExprId> {
         self.block_stack.last().copied()
+    }
+
+    pub(crate) fn rollback_trial_log(&mut self, mark: usize) {
+        for entry in self.trial_log.drain(mark..).rev() {
+            match entry {
+                GenUndo::PopFamilyPiece(key) => {
+                    if let Some(list) = self.family_pieces.get_mut(&key) {
+                        let _ = list.pop();
+                        if list.is_empty() {
+                            self.family_pieces.remove(&key);
+                        }
+                    }
+                }
+                GenUndo::RestoreFamilyType { key, prev } => match prev {
+                    Some(val) => {
+                        self.family_types.insert(key, val);
+                    }
+                    None => {
+                        self.family_types.remove(&key);
+                    }
+                },
+            }
+        }
     }
 }

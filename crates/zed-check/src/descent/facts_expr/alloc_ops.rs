@@ -1,0 +1,94 @@
+//! Built-in combinator, collection-primitive, and method heap-allocation
+//! classifiers backing [`super`] (`R4-02a/descent-table`).
+
+use zed_types::{TypeArena, TypeId, TypeNode, is_finite_type, is_fold_eligible};
+
+use crate::coll_ops::CollectionOp;
+
+pub(super) fn is_builtin_combinator_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "join3"
+            | "joinN"
+            | "zipN"
+            | "intervalJoin"
+            | "rangeUnion"
+            | "rangeIntersect"
+            | "rangeDiff"
+            | "diff"
+            | "classes"
+            | "reindex"
+            | "discard"
+            | "discardTopDown"
+    )
+}
+
+pub(super) fn is_fold_eligible_ty(arena: &TypeArena, ty: TypeId) -> bool {
+    if is_fold_eligible(arena, ty) {
+        return true;
+    }
+    matches!(
+        arena.get(ty),
+        Some(TypeNode::Union(items))
+            if !items.is_empty()
+                && items
+                    .iter()
+                    .all(|&m| is_fold_eligible(arena, m) || is_finite_type(arena, m))
+    )
+}
+
+pub(super) fn is_heap_allocating_method_name(name: &str) -> bool {
+    matches!(
+        name,
+        "map"
+            | "filter"
+            | "scan"
+            | "join"
+            | "push"
+            | "pop"
+            | "patch"
+            | "splice"
+            | "insert"
+            | "set"
+            | "put"
+            | "remove"
+            | "delete"
+            | "concat"
+            | "append"
+            | "slice"
+            | "union"
+            | "intersect"
+            | "diff"
+            | "keys"
+            | "values"
+            | "entries"
+    )
+}
+
+pub(super) const fn is_heap_allocating_coll_op(op: CollectionOp) -> bool {
+    matches!(
+        op,
+        CollectionOp::ArrayPush
+            | CollectionOp::ArrayPop
+            | CollectionOp::ArraySet
+            | CollectionOp::ArraySlice
+            | CollectionOp::ArrayConcat
+            | CollectionOp::MapMake
+            | CollectionOp::MapSet
+            | CollectionOp::MapRemove
+            | CollectionOp::MapKeys
+            | CollectionOp::MapValues
+            | CollectionOp::SetMake
+            | CollectionOp::SetInsert
+            | CollectionOp::SetRemove
+            | CollectionOp::SetUnion
+            | CollectionOp::SetInter
+            | CollectionOp::SetDiff
+            | CollectionOp::BytesMake
+            | CollectionOp::BytesSlice
+            | CollectionOp::BytesConcat
+            | CollectionOp::RangeSlice
+            | CollectionOp::SeqMake
+            | CollectionOp::SeqConcat
+    )
+}

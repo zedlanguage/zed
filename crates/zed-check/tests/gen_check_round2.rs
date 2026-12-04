@@ -895,29 +895,67 @@ f(n: int, m: int) = {
         E_GEN_MISSING_BOUNDARY
     ));
 
-    // Positive 1: exact matching symbolic bounds (`0..<m` and `0..=m`) discharge cleanly.
-    let exact_ok = check_src(
-        r#"
-f(n: int, m: int) = {
-  dp[i in 0..<n][j in 0..<m] = dp[i - 1][j] + dp[i][j - 1]
-    with dp[-1][j in 0..<m] = 0, dp[i in 0..<n][-1] = 0;
-  dp2[i in 0..=n][j in 0..=m] = dp2[i - 1][j]
-    with dp2[-1][j in 0..=m] = 0;
-  dp
-};
-"#,
-    );
-    assert!(!exact_ok.typed.has_errors(), "{:#?}", exact_ok.typed.diags);
-
-    // Positive 2: piecewise split `0..<25` + `25..<m` discharges symbolic `0..<m` with zero collision.
-    let split_ok = check_src(
-        r#"
-f(n: int, m: int) = {
-  dp[i in 0..<n][j in 0..<m] = dp[i - 1][j]
-    with dp[-1][j in 0..<25] = 0, dp[-1][j in 25..<m] = 1;
-  dp
-};
-"#,
-    );
-    assert!(!split_ok.typed.has_errors(), "{:#?}", split_ok.typed.diags);
+    // Positive: exact matching symbolic bounds, piecewise split, range-key initial, and fixed lookbacks.
+    for ok_src in [
+        "f(n: int, m: int) = { dp[i in 0..<n][j in 0..<m] = dp[i - 1][j] + dp[i][j - 1] with dp[-1][j in 0..<m] = 0, dp[i in 0..<n][-1] = 0; dp2[i in 0..=n][j in 0..=m] = dp2[i - 1][j] with dp2[-1][j in 0..=m] = 0; dp };",
+        "f(n: int, m: int) = { dp[i in 0..<n][j in 0..<m] = dp[i - 1][j] with dp[-1][j in 0..<25] = 0, dp[-1][j in 25..<m] = 1; dp };",
+        "f(n: int) -> int = { walk = loop t { initial p = 1; initial walk::frames[i in -3..<-1].p = -i * 100; while t < n; prev3 = walk::frames[t - 3].p; p' = p + prev3; }; walk.p };",
+        "f(m: int, n: int, k: int) = { dp[i in 0..<m][j in 0..<n] = dp[-1][j] with dp[-1][j in 0..<n] = 0; empty_d[i in 0..<4][j in k..<k] = empty_d[i - 1][j]; brk_ne = loop t { initial x = 0; if !(3 != t) { break; }; x' = x + 1; }; brk_dm = loop t { initial x = 0; if !(t < 2 || t < 5) { break; }; x' = x + 1; }; brk_mix = loop t { initial x = 0; if t >= 3 { break; }; if t >= n && t >= 4 { break; }; x' = x + 1; }; (dp, empty_d, brk_ne, brk_dm, brk_mix) };",
+    ] {
+        let res = check_src(ok_src);
+        assert!(!res.typed.has_errors(), "{:#?}", res.typed.diags);
+    }
+    for (src, code) in [
+        (
+            "f() = { w = loop t { initial p = 0; initial w::frames[-2].p = 0; while t < 3; a = 1; local d = w::frames[t - 2]; p' = p + a + d.p; }; w };",
+            E_GEN_MISSING_BOUNDARY,
+        ),
+        (
+            "f() = loop t { initial x: int = 0; initial y = 0; while t < 2; x', y' = (\"bad\", 1); };",
+            "E_TYPE_MISMATCH",
+        ),
+        (
+            "f(n: int, xs: [int]) = { s[i in 0..<n] = s[xs[0]]; s };",
+            E_GEN_UNBOUNDED_LOOKBACK,
+        ),
+        ("f() = { s[i in 0..] = s[-1]; s };", E_GEN_MISSING_BOUNDARY),
+        (
+            "f(n: int) = { s[i in 0..<n] = s[-2] with s[-1] = 0; s };",
+            E_GEN_MISSING_BOUNDARY,
+        ),
+        (
+            "f(n: int) = { s[i in 0..<4] = s[i - 1] with s[-n] = 0, s[0 - n] = 0; s };",
+            E_GEN_MISSING_BOUNDARY,
+        ),
+        (
+            "f(m: int, n: int, k: int) = { dp[i in 0..<m][j in 0..<n] = dp[i - 1][k]; dp };",
+            E_GEN_UNBOUNDED_LOOKBACK,
+        ),
+        (
+            "f(m: int, n: int, xs: [int]) = { dp[i in 0..<m][j in 0..<n] = dp[xs[0]][j]; dp };",
+            E_GEN_UNBOUNDED_LOOKBACK,
+        ),
+        (
+            "f() = { dp[i in 0..<4][j in 0..<4] = dp[0][j]; dp };",
+            E_GEN_FORWARD_READ,
+        ),
+        (
+            "f(m: int, n: int) = { dp[i in 0..<m][j in 0..<n] = dp[i - 1][j] with dp[-1] = 0; dp };",
+            E_GEN_MISSING_BOUNDARY,
+        ),
+        (
+            "f(m: int) = { dp[i in 0..<4][j in 0..<m] = dp[i - 1][j] with dp[-1][0] = 0, dp[-1][1] = 0, dp[-1] = 0, dp[-1][j in 0..<m] = 0; dp };",
+            E_GEN_BOUNDARY_COLLISION,
+        ),
+        (
+            "f(a: int) = { s[i in a..] = s[i - 1]; s };",
+            E_GEN_MISSING_BOUNDARY,
+        ),
+        (
+            "f(n: int, m: int, p: int, q: int) = { d4[t in 0..<n][x in 0..<m][y in 0..<p][z in 0..<q] = d4[t - 1][x][y][z] with d4[-1][1][1][1] = 0, d4[-1][3][3][3] = 0, d4[-1][5][5][5] = 0, d4[-1][7][7][7] = 0, d4[-1][9][9][9] = 0, d4[-1][i in 5..<2][0][0] = 0; d4 };",
+            E_GEN_MISSING_BOUNDARY,
+        ),
+    ] {
+        assert!(has_code(&check_src(src), code), "src={src}");
+    }
 }

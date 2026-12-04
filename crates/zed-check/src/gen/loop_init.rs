@@ -3,10 +3,10 @@
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
-use zed_resolve::Resolution;
+use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
 use zed_syntax::ast::{
-    AstArena, Expr, ExprId, InitTarget, LoopSyntaxSummary, Stmt, StmtId, primed_base_name,
+    AstArena, Expr, ExprId, IndexKey, InitTarget, LoopSyntaxSummary, Stmt, StmtId, primed_base_name,
 };
 use zed_types::{FloatKind, TypeArena, TypeId, TypeNode, project_tuple_elem, without_atoms};
 
@@ -35,6 +35,7 @@ pub(crate) fn validate_loop_initials(
     FastHashSet<SymId>,
 ) {
     let forbidden = build_init_forbidden_names(inputs.ast, summary, step_var, loop_name);
+    let gen_var_set: FastHashSet<SymId> = summary.gen_vars.iter().copied().collect();
     let mut init_stmts = Vec::with_capacity(summary.initials.len());
     let mut boundaries_by_var: FastHashMap<SymId, Vec<Boundary1D>> = FastHashMap::default();
     let mut carry_forward_vars = FastHashSet::default();
@@ -57,11 +58,12 @@ pub(crate) fn validate_loop_initials(
                 "`with carryForward` is forbidden on keyed `initial` statements".to_owned(),
             );
         }
-        check_init_rhs_outer_only(env, inputs, *value, &forbidden, loop_span);
+        let bound_keys = collect_init_target_bound_keys(target);
+        check_init_rhs_outer_only(env, inputs, *value, &forbidden, &bound_keys, loop_span);
         collect_initial_target_boundaries(
             env,
             inputs,
-            summary,
+            &gen_var_set,
             target,
             *carry_forward,
             info.span,
@@ -116,6 +118,19 @@ fn build_init_forbidden_names(
     forbidden
 }
 
+fn collect_init_target_bound_keys(target: &InitTarget) -> Vec<SymId> {
+    match target {
+        InitTarget::FrameBoundary { keys, .. } | InitTarget::Indexed { keys, .. } => keys
+            .iter()
+            .filter_map(|k| match *k {
+                IndexKey::Bound { name, .. } => Some(name),
+                IndexKey::Expr { .. } => None,
+            })
+            .collect(),
+        InitTarget::Typed { .. } | InitTarget::Names(_) => Vec::new(),
+    }
+}
+
 enum InitWalk {
     Expr(ExprId),
     PushShadow(Vec<SymId>),
@@ -127,10 +142,15 @@ fn check_init_rhs_outer_only(
     inputs: &CheckInputs<'_>,
     root: ExprId,
     forbidden: &FastHashSet<SymId>,
+    bound_keys: &[SymId],
     loop_span: Span,
 ) {
+    let rhs_span = inputs.ast.expr_span(root);
     let mut stack = vec![InitWalk::Expr(root)];
     let mut shadowed: FastHashMap<SymId, u32> = FastHashMap::default();
+    for &sym in bound_keys {
+        *shadowed.entry(sym).or_insert(0) += 1;
+    }
     while let Some(item) = stack.pop() {
         let eid = match item {
             InitWalk::PushShadow(names) => {
@@ -156,7 +176,14 @@ fn check_init_rhs_outer_only(
         match expr {
             Expr::Name(sym) => {
                 if shadowed.get(sym).copied().unwrap_or(0) == 0 {
-                    check_init_name_ref(env, inputs, eid, *sym, forbidden, loop_span, espan);
+                    check_init_name_ref(
+                        env,
+                        inputs,
+                        eid,
+                        *sym,
+                        forbidden,
+                        (loop_span, rhs_span, espan),
+                    );
                 }
             }
             Expr::Lambda { params, body } => {
@@ -222,14 +249,18 @@ fn check_init_name_ref(
     eid: ExprId,
     sym: SymId,
     forbidden: &FastHashSet<SymId>,
-    loop_span: Span,
-    espan: Span,
+    spans: (Span, Option<Span>, Span),
 ) {
+    let (loop_span, rhs_span, espan) = spans;
     let in_loop_def = match inputs.resolved.expr_resolution(eid) {
         Some(Resolution::Single(def_id)) => inputs.resolved.def(*def_id).is_some_and(|info| {
-            info.span.file == loop_span.file
+            let in_loop = info.span.file == loop_span.file
                 && info.span.start >= loop_span.start
-                && info.span.end <= loop_span.end
+                && info.span.end <= loop_span.end;
+            let in_rhs = rhs_span.is_some_and(|rs| {
+                info.span.file == rs.file && info.span.start >= rs.start && info.span.end <= rs.end
+            });
+            in_loop && !in_rhs
         }),
         Some(Resolution::Error) | None => forbidden.contains(&sym),
         _ => false,
@@ -254,7 +285,7 @@ fn check_init_name_ref(
 fn collect_initial_target_boundaries(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    summary: &LoopSyntaxSummary,
+    gen_var_set: &FastHashSet<SymId>,
     target: &InitTarget,
     carry_forward: bool,
     span: Span,
@@ -262,7 +293,7 @@ fn collect_initial_target_boundaries(
     carry_forward_vars: &mut FastHashSet<SymId>,
 ) {
     let check_updated = |env: &mut TypeEnv, sym: SymId| {
-        if !summary.has_gen_var(sym) {
+        if !gen_var_set.contains(&sym) {
             let name = inputs.interner.resolve(sym).unwrap_or("?");
             emit_gen_error(
                 env,
@@ -322,6 +353,19 @@ fn collect_initial_target_boundaries(
     }
 }
 
+pub(crate) struct InitBindTables<'a> {
+    pub(crate) init_var_tys: &'a mut FastHashMap<SymId, TypeId>,
+    pub(crate) declared_var_tys: &'a mut FastHashMap<SymId, (TypeId, Option<Span>)>,
+    pub(crate) var_defs: &'a mut FastHashMap<SymId, Vec<DefId>>,
+}
+
+fn push_var_def(var_defs: &mut FastHashMap<SymId, Vec<DefId>>, sym: SymId, def_id: DefId) {
+    let list = var_defs.entry(sym).or_default();
+    if !list.contains(&def_id) {
+        list.push(def_id);
+    }
+}
+
 /// Binds initial generation-variable types from evaluated `initial` RHS types.
 pub(crate) fn bind_initial_target_types(
     env: &mut TypeEnv,
@@ -330,12 +374,13 @@ pub(crate) fn bind_initial_target_types(
     rhs_ty: TypeId,
     val_expr: ExprId,
     sspan: Span,
-    init_var_tys: &mut FastHashMap<SymId, TypeId>,
+    tables: &mut InitBindTables<'_>,
 ) {
     match target {
         InitTarget::Typed { name, ty } => {
             let exp = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
             let vspan = inputs.ast.expr_span(val_expr).unwrap_or(sspan);
+            let annot_span = inputs.ast.type_span(*ty);
             let _ = check_subtype_with_repairs(
                 env,
                 inputs.interner,
@@ -345,7 +390,7 @@ pub(crate) fn bind_initial_target_types(
                     expected: exp,
                     expr_id: Some(val_expr),
                     span: vspan,
-                    annot_span: inputs.ast.type_span(*ty),
+                    annot_span,
                     context: "`initial` type mismatch",
                     is_return: false,
                 },
@@ -353,8 +398,10 @@ pub(crate) fn bind_initial_target_types(
             if let Some(def_id) = env.binder_def(*name, sspan) {
                 env.set_def_type(def_id, exp);
                 env.bind_scope_sym(*name, def_id);
+                push_var_def(tables.var_defs, *name, def_id);
             }
-            init_var_tys.insert(*name, exp);
+            tables.init_var_tys.insert(*name, exp);
+            tables.declared_var_tys.insert(*name, (exp, annot_span));
         }
         InitTarget::Names(names) if names.len() == 1 => {
             let name = names[0];
@@ -362,8 +409,9 @@ pub(crate) fn bind_initial_target_types(
             if let Some(def_id) = env.binder_def(name, sspan) {
                 env.set_def_type(def_id, widened);
                 env.bind_scope_sym(name, def_id);
+                push_var_def(tables.var_defs, name, def_id);
             }
-            init_var_tys.insert(name, widened);
+            tables.init_var_tys.insert(name, widened);
         }
         InitTarget::Names(names) => {
             let pure = without_atoms(&mut env.arena, rhs_ty);
@@ -373,18 +421,27 @@ pub(crate) fn bind_initial_target_types(
                 if let Some(def_id) = env.binder_def(name, sspan) {
                     env.set_def_type(def_id, sub);
                     env.bind_scope_sym(name, def_id);
+                    push_var_def(tables.var_defs, name, def_id);
                 }
-                init_var_tys.insert(name, sub);
+                tables.init_var_tys.insert(name, sub);
             }
         }
         InitTarget::FrameBoundary { field, .. } => {
             let widened = widen_carrier_type(&mut env.arena, rhs_ty);
-            init_var_tys
+            if let Some(def_id) = env.binder_def(*field, sspan) {
+                push_var_def(tables.var_defs, *field, def_id);
+            }
+            tables
+                .init_var_tys
                 .entry(*field)
                 .and_modify(|cur| *cur = env.arena.union([*cur, widened]))
                 .or_insert(widened);
         }
-        InitTarget::Indexed { .. } => {}
+        InitTarget::Indexed { name, .. } => {
+            if let Some(def_id) = env.binder_def(*name, sspan) {
+                push_var_def(tables.var_defs, *name, def_id);
+            }
+        }
     }
 }
 
@@ -419,13 +476,18 @@ fn widen_scalar_leaf(arena: &TypeArena, ty: TypeId) -> TypeId {
 /// Builds a preliminary frame record type for intra-loop `walk::frames[...]` reads.
 pub(crate) fn build_prelim_frame_ty(
     env: &mut TypeEnv,
+    loop_name: Option<SymId>,
     summary: &LoopSyntaxSummary,
     init_var_tys: &FastHashMap<SymId, TypeId>,
 ) -> TypeId {
+    if loop_name.is_none() {
+        return env.arena.any_struct;
+    }
+    let hidden: FastHashSet<SymId> = summary.local_hidden.iter().copied().collect();
     let fields: Vec<(SymId, TypeId)> = summary
         .gen_vars
         .iter()
-        .filter(|sym| !summary.is_local_hidden(**sym))
+        .filter(|sym| !hidden.contains(sym))
         .map(|&sym| {
             (
                 sym,
@@ -433,5 +495,5 @@ pub(crate) fn build_prelim_frame_ty(
             )
         })
         .collect();
-    env.arena.record(fields)
+    env.arena.closed_record(fields)
 }

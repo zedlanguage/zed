@@ -57,13 +57,8 @@ pub(crate) fn extract_affine_expr(
 ) -> Option<AffineExpr> {
     let mut stack = vec![AffineStep::Eval(root)];
     let mut vals: Vec<AffineExpr> = Vec::new();
-    let mut budget = 128usize;
 
     while let Some(step) = stack.pop() {
-        if budget == 0 {
-            return None;
-        }
-        budget -= 1;
         match step {
             AffineStep::Eval(eid) => {
                 step_eval_affine(ast, interner, eid, &mut stack, &mut vals)?;
@@ -98,11 +93,11 @@ fn step_eval_affine(
     stack: &mut Vec<AffineStep>,
     vals: &mut Vec<AffineExpr>,
 ) -> Option<()> {
-    if let Some(c) = const_eval_int(ast, interner, eid) {
-        vals.push(AffineExpr::Const(c));
-        return Some(());
-    }
     match ast.expr(eid)? {
+        Expr::Int(sym) => {
+            let c = crate::descent::annots::parse_int_lexeme(interner.resolve(*sym)?)?;
+            vals.push(AffineExpr::Const(c));
+        }
         Expr::Name(sym) => vals.push(AffineExpr::VarOffset {
             var: *sym,
             offset: Int::zero(),
@@ -132,22 +127,28 @@ fn step_eval_affine(
             stack.push(AffineStep::Eval(*rhs));
             stack.push(AffineStep::Eval(*lhs));
         }
+        Expr::Binary { op: BinOp::Mul, .. } => {
+            vals.push(AffineExpr::Const(const_eval_int(ast, interner, eid)?));
+        }
         Expr::Binary {
             op: BinOp::IntDiv,
             lhs,
             rhs,
         } => {
-            let d = const_eval_int(ast, interner, *rhs)?.to_i64()?;
-            let Expr::Name(var) = ast.expr(*lhs)? else {
-                return None;
-            };
-            if d < 2 {
-                return None;
+            let d_int = const_eval_int(ast, interner, *rhs)?;
+            if let Some(Expr::Name(var)) = ast.expr(*lhs) {
+                let d = d_int.to_i64()?;
+                if d < 2 {
+                    return None;
+                }
+                vals.push(AffineExpr::IntDiv {
+                    var: *var,
+                    divisor: d,
+                });
+            } else {
+                let l_int = const_eval_int(ast, interner, *lhs)?;
+                vals.push(AffineExpr::Const(l_int.div_floor(&d_int).ok()?));
             }
-            vals.push(AffineExpr::IntDiv {
-                var: *var,
-                divisor: d,
-            });
         }
         _ => return None,
     }

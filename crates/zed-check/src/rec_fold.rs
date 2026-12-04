@@ -13,6 +13,8 @@
 //!   (`E_REC_MAP_INELIGIBLE`), and canonical transformed `Mu` result synthesis
 //!   with functor identity/composition/fusion law flags.
 
+pub(crate) mod elab_shape;
+mod elab_shape_ast;
 mod fold;
 mod index;
 mod layer;

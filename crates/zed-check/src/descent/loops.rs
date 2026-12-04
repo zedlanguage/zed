@@ -2,22 +2,24 @@
 //! classifies `Expr::Loop` (via finite-height `IterationOrder::Fix` or
 //! decreasing numeric variant / step-clock bound) and `Expr::For` (finite domain).
 
-use zed_hash::FastHashSet;
+mod fix_height;
+
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_span::Span;
 use zed_syntax::ast::{
     AstArena, BinOp, DisplayExpr, Expr, ExprId, InitTarget, LoopSyntaxSummary, RangeKind, Stmt,
-    analyze_loop_syntax, is_primed_name,
+    StmtId, analyze_loop_syntax, is_primed_name,
 };
-use zed_types::{TypeArena, TypeId, TypeNode, is_finite_type};
 
+use self::fix_height::is_finite_height_fix_loop;
 use crate::descent::annots::const_eval_int;
 use crate::descent::facts::FnBodyAnalysis;
 use crate::descent::facts_pat::is_finite_collection_ty;
 use crate::descent::numeric_expr::{AffineExpr, extract_affine_expr};
 use crate::env::TypeEnv;
-use crate::fix_check::{FixDomainKind, IterationOrder};
+use crate::fix_check::IterationOrder;
 use crate::infer::CheckInputs;
 
 /// Loop verification summary for one callable (Entry 5).
@@ -115,111 +117,6 @@ fn collect_loop_meta(ast: &AstArena, interner: &Interner, loop_eid: ExprId) -> L
     }
 }
 
-/// Verifies that an `IterationOrder::Fix` loop ascends a provably finite-height
-/// lattice (finite carrier/element/key type or idempotent join with loop-invariant
-/// operands) and has no step-local shadowing of its generation variables.
-fn is_finite_height_fix_loop(
-    env: &TypeEnv,
-    ast: &AstArena,
-    interner: &Interner,
-    meta: &LoopMeta,
-    domain: FixDomainKind,
-) -> bool {
-    !meta.summary.gen_updates.is_empty()
-        && meta.summary.gen_updates.iter().all(|upd| {
-            let Some(base_sym) = upd.base_sym else {
-                return false;
-            };
-            if !meta.initialized.contains(&base_sym) || meta.step_locals.contains(&base_sym) {
-                return false;
-            }
-            let Some(Stmt::Bind { value, .. }) = upd.stmt.and_then(|s| ast.stmt(s)) else {
-                return false;
-            };
-            if env
-                .expr_types
-                .get(value.0)
-                .is_some_and(|&ty| is_finite_lattice_ty(&env.arena, ty, domain))
-            {
-                return true;
-            }
-            fix_rhs_is_invariant_join(ast, interner, *value, base_sym, &meta.variant_syms)
-        })
-}
-
-fn is_finite_lattice_ty(arena: &TypeArena, ty: TypeId, domain: FixDomainKind) -> bool {
-    match arena.get(ty) {
-        Some(TypeNode::Union(items)) if !items.is_empty() => items
-            .iter()
-            .all(|&m| is_finite_lattice_atom(arena, m, domain)),
-        _ => is_finite_lattice_atom(arena, ty, domain),
-    }
-}
-
-fn is_finite_lattice_atom(arena: &TypeArena, ty: TypeId, domain: FixDomainKind) -> bool {
-    if is_finite_type(arena, ty) {
-        return true;
-    }
-    match arena.get(ty) {
-        Some(TypeNode::Set(elem)) => is_finite_type(arena, *elem),
-        Some(TypeNode::Morphism {
-            permission, val, ..
-        }) => {
-            is_finite_type(arena, *permission)
-                && (domain == FixDomainKind::Definedness || is_finite_type(arena, *val))
-        }
-        _ => false,
-    }
-}
-
-fn fix_rhs_is_invariant_join(
-    ast: &AstArena,
-    interner: &Interner,
-    rhs: ExprId,
-    base_sym: SymId,
-    variant_syms: &FastHashSet<SymId>,
-) -> bool {
-    match ast.expr(rhs) {
-        Some(Expr::MethodCall {
-            receiver,
-            method,
-            args,
-        }) => {
-            matches!(ast.expr(*receiver), Some(Expr::Name(s)) if *s == base_sym)
-                && matches!(
-                    interner.resolve(*method),
-                    Some("union" | "insert" | "max" | "min")
-                )
-                && !args.is_empty()
-                && args.iter().all(|a| {
-                    a.value
-                        .is_some_and(|e| expr_is_loop_invariant(ast, interner, e, variant_syms))
-                })
-        }
-        Some(Expr::Call { callee, args }) => {
-            let (Some(Expr::Name(fn_sym)), [a0, a1]) = (ast.expr(*callee), args.as_slice()) else {
-                return false;
-            };
-            let (Some(fname), Some(e0), Some(e1)) = (interner.resolve(*fn_sym), a0.value, a1.value)
-            else {
-                return false;
-            };
-            if !matches!(fname, "max" | "min" | "bitOr" | "bitAnd") {
-                return false;
-            }
-            let other = if matches!(ast.expr(e0), Some(Expr::Name(s)) if *s == base_sym) {
-                e1
-            } else if matches!(ast.expr(e1), Some(Expr::Name(s)) if *s == base_sym) {
-                e0
-            } else {
-                return false;
-            };
-            expr_is_loop_invariant(ast, interner, other, variant_syms)
-        }
-        _ => false,
-    }
-}
-
 fn is_finite_for_loop(env: &TypeEnv, ast: &AstArena, for_eid: ExprId) -> bool {
     let Some(Expr::For { gens, .. }) = ast.expr(for_eid) else {
         return false;
@@ -270,6 +167,13 @@ fn check_gen_loop_variant(
         return Some(false);
     }
 
+    let top_stmt_set: FastHashSet<StmtId> = top_stmts.iter().copied().collect();
+    let mut update_counts: FastHashMap<SymId, usize> = FastHashMap::default();
+    for u in &meta.summary.gen_updates {
+        if let Some(sym) = u.base_sym {
+            *update_counts.entry(sym).or_insert(0) += 1;
+        }
+    }
     for upd in &meta.summary.gen_updates {
         let (Some(base_sym), Some(sid)) = (upd.base_sym, upd.stmt) else {
             continue;
@@ -277,54 +181,63 @@ fn check_gen_loop_variant(
         if !meta.initialized.contains(&base_sym) || meta.step_locals.contains(&base_sym) {
             continue;
         }
-        let unique_top = top_stmts.contains(&sid)
-            && meta
-                .summary
-                .gen_updates
-                .iter()
-                .filter(|u| u.base_sym == Some(base_sym))
-                .count()
-                == 1;
-        if !unique_top {
+        if !top_stmt_set.contains(&sid) || update_counts.get(&base_sym) != Some(&1) {
             continue;
         }
         let Some(Stmt::Bind { value, .. }) = ast.stmt(sid) else {
             continue;
         };
-        let Some(aff) = extract_affine_expr(ast, interner, *value) else {
-            continue;
-        };
-        match aff {
-            AffineExpr::VarOffset { var, offset }
-                if var == base_sym
-                    && offset != Int::zero()
-                    && top_stops.iter().any(|&(kind, cond)| {
-                        stop_bounds_dir(
-                            ast,
-                            interner,
-                            cond,
-                            kind,
-                            base_sym,
-                            &meta.variant_syms,
-                            offset > Int::zero(),
-                        )
-                    }) =>
-            {
-                return Some(false);
-            }
-            AffineExpr::IntDiv { var, divisor }
-                if var == base_sym
-                    && divisor >= 2
-                    && top_stops.iter().any(|&(kind, cond)| {
-                        stop_bounds_positive_floor(ast, interner, cond, kind, base_sym)
-                    }) =>
-            {
-                return Some(true);
-            }
-            _ => {}
+        if let Some(is_log) = classify_update_variant(
+            ast,
+            interner,
+            *value,
+            base_sym,
+            &top_stops,
+            &meta.variant_syms,
+        ) {
+            return Some(is_log);
         }
     }
     None
+}
+
+fn classify_update_variant(
+    ast: &AstArena,
+    interner: &Interner,
+    rhs: ExprId,
+    base_sym: SymId,
+    top_stops: &[(TopStopKind, ExprId)],
+    variant_syms: &FastHashSet<SymId>,
+) -> Option<bool> {
+    match extract_affine_expr(ast, interner, rhs)? {
+        AffineExpr::VarOffset { var, offset }
+            if var == base_sym
+                && offset != Int::zero()
+                && top_stops.iter().any(|&(kind, cond)| {
+                    stop_bounds_dir(
+                        ast,
+                        interner,
+                        cond,
+                        kind,
+                        base_sym,
+                        variant_syms,
+                        offset > Int::zero(),
+                    )
+                }) =>
+        {
+            Some(false)
+        }
+        AffineExpr::IntDiv { var, divisor }
+            if var == base_sym
+                && divisor >= 2
+                && top_stops.iter().any(|&(kind, cond)| {
+                    stop_bounds_positive_floor(ast, interner, cond, kind, base_sym)
+                }) =>
+        {
+            Some(true)
+        }
+        _ => None,
+    }
 }
 
 fn collect_top_stops(
@@ -423,7 +336,7 @@ fn expr_is_var_or_primed(ast: &AstArena, interner: &Interner, eid: ExprId, base:
 
 /// Iteratively checks whether `root` is loop-invariant (contains no reference to
 /// loop-variant symbols or primed state names).
-fn expr_is_loop_invariant(
+pub(super) fn expr_is_loop_invariant(
     ast: &AstArena,
     interner: &Interner,
     root: ExprId,
@@ -463,28 +376,4 @@ fn expr_is_loop_invariant(
         }
     }
     true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finite_lattice_ty_requires_finite_codomain_under_lattice_but_not_definedness() {
-        let mut a = TypeArena::new();
-        let (b, i) = (a.bool_ty, a.int_ty);
-        let (mbi, mbb, mib) = (a.map(b, i), a.map(b, b), a.map(i, b));
-        let (sb, si) = (a.set(b), a.set(i));
-        assert!(is_finite_lattice_ty(&a, mbi, FixDomainKind::Definedness));
-        assert!(!is_finite_lattice_ty(&a, mbi, FixDomainKind::Lattice));
-        assert!(is_finite_lattice_ty(&a, mbb, FixDomainKind::Lattice));
-        assert!(!is_finite_lattice_ty(&a, mib, FixDomainKind::Definedness));
-        assert!(is_finite_lattice_ty(&a, sb, FixDomainKind::Lattice));
-        assert!(!is_finite_lattice_ty(&a, si, FixDomainKind::Lattice));
-        assert!(is_finite_lattice_ty(&a, b, FixDomainKind::Lattice));
-        let (u_ok, u_bad) = (a.union([mbi, mbb]), a.union([mbi, mib]));
-        assert!(is_finite_lattice_ty(&a, u_ok, FixDomainKind::Definedness));
-        assert!(!is_finite_lattice_ty(&a, u_ok, FixDomainKind::Lattice));
-        assert!(!is_finite_lattice_ty(&a, u_bad, FixDomainKind::Definedness));
-    }
 }

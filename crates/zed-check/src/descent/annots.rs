@@ -197,13 +197,8 @@ pub(crate) fn const_eval_int(ast: &AstArena, interner: &Interner, root: ExprId) 
     }
     let mut stack = vec![Step::Eval(root)];
     let mut vals: Vec<Int> = Vec::new();
-    let mut fuel = 128usize;
 
     while let Some(step) = stack.pop() {
-        if fuel == 0 {
-            return None;
-        }
-        fuel -= 1;
         match step {
             Step::Eval(eid) => match ast.expr(eid)? {
                 Expr::Int(sym) => vals.push(parse_int_lexeme(interner.resolve(*sym)?)?),

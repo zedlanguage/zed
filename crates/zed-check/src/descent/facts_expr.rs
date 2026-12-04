@@ -1,14 +1,19 @@
 //! Compound expression traversal and call/method-call dispatch factored from
 //! [`super::facts`] to keep every module cleanly under 500 LOC.
 
+mod alloc_ops;
+
 use zed_intern::SymId;
 use zed_resolve::{DefKind, Resolution};
 use zed_syntax::ast::{
     BinOp, BindTarget, CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, ForGen, Stmt, StmtId,
     StringPart,
 };
-use zed_types::{TypeArena, TypeId, TypeNode, is_finite_type, is_fold_eligible};
 
+use self::alloc_ops::{
+    is_builtin_combinator_fn, is_fold_eligible_ty, is_heap_allocating_coll_op,
+    is_heap_allocating_method_name,
+};
 use crate::descent::facts::{BodyWalker, WalkOp, push_args, push_non_tail};
 use crate::descent::facts_pat::is_finite_collection_ty;
 
@@ -59,6 +64,7 @@ impl BodyWalker<'_> {
                 if let Some(&caller_local) = self.local_fn_stack.last() {
                     self.local_fn_edges.push((caller_local, *def_id));
                 }
+                self.check_callback_args(call_eid, args);
                 return;
             }
             if self.env.fn_sigs.contains_key(def_id) {
@@ -66,25 +72,35 @@ impl BodyWalker<'_> {
                 return;
             }
             let kind = self.inputs.resolved.def(*def_id).map(|info| info.kind);
-            if matches!(kind, Some(DefKind::Struct | DefKind::Type))
-                || self.env.struct_by_name.contains_key(&sym)
-            {
+            if matches!(kind, Some(DefKind::Struct | DefKind::Type)) {
                 self.out.has_heap_alloc = true;
                 return;
             }
             if matches!(kind, Some(DefKind::Prelude { .. })) {
-                self.classify_builtin_callee_name(sym, args);
+                self.classify_builtin_callee_name(call_eid, sym, args);
                 return;
             }
             self.record_indirect_call(call_eid);
             return;
         }
-        if !self.classify_builtin_callee_name(sym, args) {
+        if self.inputs.resolved.expr_resolution(callee).is_none()
+            && !self.shadowed_syms.contains(&sym)
+            && self.env.struct_by_name.contains_key(&sym)
+        {
+            self.out.has_heap_alloc = true;
+            return;
+        }
+        if !self.classify_builtin_callee_name(call_eid, sym, args) {
             self.record_indirect_call(call_eid);
         }
     }
 
-    fn classify_builtin_callee_name(&mut self, sym: SymId, args: &[CallArg]) -> bool {
+    fn classify_builtin_callee_name(
+        &mut self,
+        call_eid: ExprId,
+        sym: SymId,
+        args: &[CallArg],
+    ) -> bool {
         let cname = self.inputs.interner.resolve(sym).unwrap_or("");
         if crate::coll_ops::is_builtin_coll_ctor_name(cname) {
             self.out.has_heap_alloc = true;
@@ -92,10 +108,10 @@ impl BodyWalker<'_> {
         } else if is_builtin_combinator_fn(cname) {
             self.out.finite_combinators += 1;
             self.out.has_heap_alloc = true;
-            self.check_callback_args(args);
+            self.check_callback_args(call_eid, args);
             true
         } else {
-            self.check_callback_args(args);
+            self.check_callback_args(call_eid, args);
             false
         }
     }
@@ -116,29 +132,39 @@ impl BodyWalker<'_> {
             self.record_resolved_call(call_eid, target_def, Some(receiver), args, in_tail);
         }
         if !is_user_method {
-            if let Some(mname) = self.inputs.interner.resolve(method)
-                && matches!(mname, "fold" | "map" | "filter" | "scan" | "join")
-            {
-                let has_rec_plan = (mname == "fold"
-                    && self.env.rec_fold.fold_plans.contains_key(&call_eid))
-                    || (mname == "map" && self.env.rec_fold.map_plans.contains_key(&call_eid));
-                let recv_ty = self.env.expr_types.get(receiver.0).copied();
-                let is_finite = has_rec_plan
-                    || recv_ty.is_some_and(|t| {
-                        is_finite_collection_ty(&self.env.arena, t)
-                            || (matches!(mname, "fold" | "map")
-                                && is_fold_eligible_ty(&self.env.arena, t))
-                    });
-                if is_finite {
-                    self.out.finite_combinators += 1;
-                } else {
-                    self.out.has_non_finite_combinator = true;
+            if let Some(mname) = self.inputs.interner.resolve(method) {
+                if matches!(mname, "fold" | "map" | "filter" | "scan" | "join") {
+                    let has_rec_plan = (mname == "fold"
+                        && self.env.rec_fold.fold_plans.contains_key(&call_eid))
+                        || (mname == "map" && self.env.rec_fold.map_plans.contains_key(&call_eid));
+                    let recv_ty = self.env.expr_types.get(receiver.0).copied();
+                    let is_finite = has_rec_plan
+                        || recv_ty.is_some_and(|t| {
+                            is_finite_collection_ty(&self.env.arena, t)
+                                || (matches!(mname, "fold" | "map")
+                                    && is_fold_eligible_ty(&self.env.arena, t))
+                        });
+                    if is_finite {
+                        self.out.finite_combinators += 1;
+                    } else {
+                        self.out.has_non_finite_combinator = true;
+                    }
                 }
-                if matches!(mname, "map" | "filter" | "scan" | "join") {
+                if is_heap_allocating_method_name(mname) {
                     self.out.has_heap_alloc = true;
                 }
             }
-            self.check_callback_args(args);
+            if self
+                .env
+                .coll_ops
+                .get(&call_eid)
+                .is_some_and(|op| is_heap_allocating_coll_op(*op))
+            {
+                self.out.has_heap_alloc = true;
+            }
+            if selected.is_none() {
+                self.check_callback_args(call_eid, args);
+            }
         }
         push_args(args, stack);
         push_non_tail(receiver, stack);
@@ -230,12 +256,16 @@ impl BodyWalker<'_> {
                 push_non_tail(*receiver, stack);
             }
             Expr::Lambda { params, body } => {
+                self.out.has_heap_alloc = true;
                 self.push_scope_mark(stack);
                 push_non_tail(*body, stack);
                 let names: Vec<SymId> = params.iter().map(|p| p.name).collect();
                 if !names.is_empty() {
                     stack.push(WalkOp::ShadowSyms(names));
                 }
+            }
+            Expr::String(_) => {
+                self.out.has_heap_alloc = true;
             }
             Expr::Unary { operand, .. }
             | Expr::Is { expr: operand, .. }
@@ -248,15 +278,36 @@ impl BodyWalker<'_> {
             | Expr::ReadFacet {
                 receiver: operand, ..
             } => push_non_tail(*operand, stack),
-            Expr::Tuple(xs) => push_exprs_rev(xs, stack),
+            Expr::Tuple(xs) => {
+                if !xs.is_empty() {
+                    self.out.has_heap_alloc = true;
+                }
+                push_exprs_rev(xs, stack);
+            }
             Expr::Range { start, end, .. } => {
+                self.out.has_heap_alloc = true;
                 if let Some(e) = end {
                     push_non_tail(*e, stack);
                 }
                 push_non_tail(*start, stack);
             }
-            Expr::MutMethodCall { receiver, args, .. }
-            | Expr::WithFacet {
+            Expr::MutMethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                if self
+                    .inputs
+                    .interner
+                    .resolve(*method)
+                    .is_some_and(is_heap_allocating_method_name)
+                {
+                    self.out.has_heap_alloc = true;
+                }
+                push_args(args, stack);
+                push_non_tail(*receiver, stack);
+            }
+            Expr::WithFacet {
                 base: receiver,
                 args,
                 ..
@@ -312,7 +363,9 @@ impl BodyWalker<'_> {
                     stack.push(WalkOp::EnterLocalFn(def_id));
                 }
             }
-            Some(Decl::Bind { targets, value, .. }) => push_bind_targets(targets, *value, stack),
+            Some(Decl::Bind { targets, value, .. }) => {
+                self.push_bind_targets(targets, *value, stack);
+            }
             Some(Decl::IndexedDef {
                 name,
                 keys,
@@ -337,6 +390,7 @@ impl BodyWalker<'_> {
         stack.push(WalkOp::ExitLoop);
         push_non_tail(body, stack);
         if let Some(t) = step_var {
+            self.out.local_binding_count += 1;
             stack.push(WalkOp::ShadowSyms(vec![t]));
         }
         stack.push(WalkOp::EnterLoop);
@@ -368,62 +422,37 @@ impl BodyWalker<'_> {
                 })
                 .collect();
             if !names.is_empty() {
+                self.count_distinct_binders(&names);
                 stack.push(WalkOp::ShadowSyms(names));
             }
             push_non_tail(g.iter, stack);
         }
         stack.push(WalkOp::EnterLoop);
     }
-}
 
-pub(crate) fn push_bind_targets(targets: &[BindTarget], value: ExprId, stack: &mut Vec<WalkOp>) {
-    if let [BindTarget::Name(sym)] = targets {
-        stack.push(WalkOp::BindLocal { sym: *sym, value });
-    } else {
-        let names: Vec<SymId> = targets
-            .iter()
-            .filter_map(|t| match t {
-                BindTarget::Name(s) => Some(*s),
-                BindTarget::Wild => None,
-            })
-            .collect();
-        if !names.is_empty() {
-            stack.push(WalkOp::ShadowSyms(names));
+    pub(crate) fn push_bind_targets(
+        &mut self,
+        targets: &[BindTarget],
+        value: ExprId,
+        stack: &mut Vec<WalkOp>,
+    ) {
+        if let [BindTarget::Name(sym)] = targets {
+            stack.push(WalkOp::BindLocal { sym: *sym, value });
+        } else {
+            let names: Vec<SymId> = targets
+                .iter()
+                .filter_map(|t| match t {
+                    BindTarget::Name(s) => Some(*s),
+                    BindTarget::Wild => None,
+                })
+                .collect();
+            if !names.is_empty() {
+                self.count_distinct_binders(&names);
+                stack.push(WalkOp::ShadowSyms(names));
+            }
         }
+        push_non_tail(value, stack);
     }
-    push_non_tail(value, stack);
-}
-
-fn is_builtin_combinator_fn(name: &str) -> bool {
-    matches!(
-        name,
-        "join3"
-            | "joinN"
-            | "zipN"
-            | "intervalJoin"
-            | "rangeUnion"
-            | "rangeIntersect"
-            | "rangeDiff"
-            | "diff"
-            | "classes"
-            | "reindex"
-            | "discard"
-            | "discardTopDown"
-    )
-}
-
-fn is_fold_eligible_ty(arena: &TypeArena, ty: TypeId) -> bool {
-    if is_fold_eligible(arena, ty) {
-        return true;
-    }
-    matches!(
-        arena.get(ty),
-        Some(TypeNode::Union(items))
-            if !items.is_empty()
-                && items
-                    .iter()
-                    .all(|&m| is_fold_eligible(arena, m) || is_finite_type(arena, m))
-    )
 }
 
 fn push_exprs_rev(xs: &[ExprId], stack: &mut Vec<WalkOp>) {

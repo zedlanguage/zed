@@ -1,20 +1,24 @@
 //! Static loop boundary coverage verification and final `GenLoopPlan` + record
 //! type synthesis backing [`super::loop_check`].
 
+use zed_domains::Interval;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_span::Span;
-use zed_syntax::ast::{Decl, Stmt, StmtId, primed_base_name};
-use zed_types::TypeId;
+use zed_syntax::ast::{ExprId, IndexKey, InitTarget, LoopSyntaxSummary, StmtId, primed_base_name};
+use zed_types::{TypeArena, TypeId, is_subtype};
 
 use crate::env::TypeEnv;
 use crate::gen_check::boundary::{BoundaryReadReason, SelfRead1D, check_1d_boundary_coverage};
-use crate::gen_check::boundary_expr::{RelativeOffset, classify_relative_offset};
+use crate::gen_check::boundary_expr::{
+    RelativeOffset, classify_relative_offset, extract_index_key_const_interval,
+};
 use crate::gen_check::checkpoint::BreakCheckpointPlan;
 use crate::gen_check::flow::LoopFlowAnalysis;
 use crate::gen_check::presburger::StepCountPlan;
 use crate::gen_check::retention::RetentionWindow;
 use crate::gen_check::state::LoopBodyState;
+use crate::gen_check::widen::resolve_gen_update_type;
 use crate::gen_check::{
     E_GEN_FORWARD_READ, E_GEN_MISSING_BOUNDARY, E_GEN_UNBOUNDED_LOOKBACK, GenLoopPlan, GenVarPlan,
     GuardPlan, StepLocalPlan, emit_gen_error,
@@ -28,6 +32,7 @@ pub(crate) fn check_loop_static_boundaries(
     inputs: &CheckInputs<'_>,
     state: &LoopBodyState,
     flow: &LoopFlowAnalysis,
+    checkpoints: &BreakCheckpointPlan,
     step_count: &StepCountPlan,
     carry_fallback_vars: &FastHashSet<SymId>,
 ) {
@@ -40,16 +45,22 @@ pub(crate) fn check_loop_static_boundaries(
             reason: BoundaryReadReason::ExplicitRead,
         });
     }
+    let local_hidden: FastHashSet<SymId> = state.summary.local_hidden.iter().copied().collect();
+    let may_exit_step_zero = step_count.may_be_zero
+        || (!checkpoints.break_levels.is_empty() && step_count.exact_const.is_none_or(|c| c <= 1));
     collect_lookback_reads(env, inputs, state, flow, &mut reads_by_var);
     collect_implicit_sentinel_reads(
         state,
         flow,
-        step_count,
+        &local_hidden,
+        may_exit_step_zero,
         carry_fallback_vars,
         &mut reads_by_var,
     );
 
-    for &var in &state.summary.gen_vars {
+    let mut read_vars: Vec<SymId> = reads_by_var.keys().copied().collect();
+    read_vars.sort_unstable_by_key(|s| s.0);
+    for var in read_vars {
         let Some(reads) = reads_by_var.get(&var) else {
             continue;
         };
@@ -72,12 +83,12 @@ pub(crate) fn check_loop_static_boundaries(
             );
         }
     }
-    if step_count.may_be_zero {
+    if may_exit_step_zero {
         let mut seen = FastHashSet::default();
         for upd in &state.summary.gen_updates {
             if upd.base_sym.is_none()
                 && !upd.local
-                && !state.summary.is_local_hidden(upd.sym)
+                && !local_hidden.contains(&upd.sym)
                 && seen.insert(upd.sym)
             {
                 let name = primed_base_name(inputs.interner, upd.sym).unwrap_or("?");
@@ -105,52 +116,75 @@ fn collect_lookback_reads(
         if state.loop_name.is_some() && lb.loop_name != state.loop_name {
             continue;
         }
-        let Some(idx_expr) = lb.index else { continue };
+        let Some(idx_expr) = lb.index else {
+            emit_gen_error(
+                env,
+                E_GEN_UNBOUNDED_LOOKBACK,
+                lb.span,
+                "intra-loop `::frames` access must directly index a static negative offset"
+                    .to_owned(),
+            );
+            continue;
+        };
         match classify_relative_offset(inputs.ast, inputs.interner, idx_expr, state.step_var) {
             RelativeOffset::NegativeLookback(k) => {
-                let targets: Vec<SymId> = match flow.lookback_fields.get(&lb.expr).copied() {
-                    Some(f) => vec![f],
-                    None => state.summary.gen_vars.clone(),
-                };
-                for var in targets {
-                    reads_by_var.entry(var).or_default().push(SelfRead1D {
-                        lo: -k,
-                        hi: -1,
-                        span: lb.span,
-                        reason: BoundaryReadReason::ExplicitRead,
-                    });
-                }
+                push_lookback_targets(state, flow, lb.expr, (-k, -1), lb.span, reads_by_var);
             }
-            RelativeOffset::ForwardRead(_) => emit_gen_error(
+            RelativeOffset::Constant(c) if c < 0 => {
+                push_lookback_targets(state, flow, lb.expr, (c, c), lb.span, reads_by_var);
+            }
+            RelativeOffset::ZeroOffset
+            | RelativeOffset::ForwardRead(_)
+            | RelativeOffset::Constant(_) => emit_gen_error(
                 env,
                 E_GEN_FORWARD_READ,
                 lb.span,
-                "forward frame lookback beyond current step `t` is forbidden".to_owned(),
+                "intra-loop frame lookback must target a strictly prior step (`< t`)".to_owned(),
             ),
-            RelativeOffset::UnboundedLookback => emit_gen_error(
+            RelativeOffset::UnboundedLookback | RelativeOffset::Unrelated => emit_gen_error(
                 env,
                 E_GEN_UNBOUNDED_LOOKBACK,
                 lb.span,
                 "unbounded data-dependent frame lookback requires a static constant offset"
                     .to_owned(),
             ),
-            RelativeOffset::Constant(c) if c < 0 => {
-                let targets: Vec<SymId> = match flow.lookback_fields.get(&lb.expr).copied() {
-                    Some(f) => vec![f],
-                    None => state.summary.gen_vars.clone(),
-                };
-                for var in targets {
-                    reads_by_var.entry(var).or_default().push(SelfRead1D {
-                        lo: c,
-                        hi: c,
-                        span: lb.span,
-                        reason: BoundaryReadReason::ExplicitRead,
-                    });
-                }
-            }
-            RelativeOffset::ZeroOffset
-            | RelativeOffset::Constant(_)
-            | RelativeOffset::Unrelated => {}
+        }
+    }
+}
+
+fn push_lookback_targets(
+    state: &LoopBodyState,
+    flow: &LoopFlowAnalysis,
+    lb_expr: ExprId,
+    range: (i64, i64),
+    span: Span,
+    reads_by_var: &mut FastHashMap<SymId, Vec<SelfRead1D>>,
+) {
+    if let Some(&field) = flow.lookback_fields.get(&lb_expr) {
+        reads_by_var.entry(field).or_default().push(SelfRead1D {
+            lo: range.0,
+            hi: range.1,
+            span,
+            reason: BoundaryReadReason::ExplicitRead,
+        });
+        return;
+    }
+    for &var in &state.summary.gen_vars {
+        reads_by_var.entry(var).or_default().push(SelfRead1D {
+            lo: range.0,
+            hi: range.1,
+            span,
+            reason: BoundaryReadReason::ExplicitRead,
+        });
+    }
+    for sl in &state.summary.step_locals {
+        if !sl.local {
+            reads_by_var.entry(sl.name).or_default().push(SelfRead1D {
+                lo: range.0,
+                hi: range.1,
+                span,
+                reason: BoundaryReadReason::ExplicitRead,
+            });
         }
     }
 }
@@ -158,7 +192,8 @@ fn collect_lookback_reads(
 fn collect_implicit_sentinel_reads(
     state: &LoopBodyState,
     flow: &LoopFlowAnalysis,
-    step_count: &StepCountPlan,
+    local_hidden: &FastHashSet<SymId>,
+    may_exit_step_zero: bool,
     carry_fallback_vars: &FastHashSet<SymId>,
     reads_by_var: &mut FastHashMap<SymId, Vec<SelfRead1D>>,
 ) {
@@ -170,9 +205,9 @@ fn collect_implicit_sentinel_reads(
             reason: BoundaryReadReason::WhileGuardSentinel,
         });
     }
-    if step_count.may_be_zero {
+    if may_exit_step_zero {
         for &var in &state.summary.gen_vars {
-            if !state.summary.is_local_hidden(var) {
+            if !local_hidden.contains(&var) {
                 reads_by_var.entry(var).or_default().push(SelfRead1D {
                     lo: -1,
                     hi: -1,
@@ -231,8 +266,8 @@ pub(crate) fn synthesize_loop_plan(
         &mut result_fields,
     );
 
-    let frame_ty = env.arena.record(frame_fields);
-    let base_result = env.arena.record(result_fields);
+    let frame_ty = env.arena.closed_record(frame_fields);
+    let base_result = env.arena.closed_record(result_fields);
     let result_ty = if guard_atoms != env.arena.never {
         env.arena.union([base_result, guard_atoms])
     } else {
@@ -265,10 +300,12 @@ fn build_gen_var_plans(
     frame_fields: &mut Vec<(SymId, TypeId)>,
     result_fields: &mut Vec<(SymId, TypeId)>,
 ) -> Vec<GenVarPlan> {
+    let var_tys = collect_all_gen_var_types(env, inputs, state);
+    let local_hidden: FastHashSet<SymId> = state.summary.local_hidden.iter().copied().collect();
     let mut out = Vec::with_capacity(state.summary.gen_vars.len());
     for &gv in &state.summary.gen_vars {
-        let ty = collect_gen_var_type(env, inputs, state, gv);
-        let local = state.summary.is_local_hidden(gv);
+        let ty = var_tys.get(&gv).copied().unwrap_or(env.arena.any);
+        let local = local_hidden.contains(&gv);
         out.push(GenVarPlan {
             name: gv,
             ty,
@@ -338,67 +375,104 @@ fn build_step_local_plans(
     out
 }
 
-fn collect_gen_var_type(
+/// Collects post-step semantic types for all generation variables in `O(G + U)` time.
+pub(crate) fn collect_all_gen_var_types(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     state: &LoopBodyState,
-    gv: SymId,
-) -> TypeId {
-    let mut parts = Vec::new();
-    if let Some(&init_ty) = state.init_var_tys.get(&gv) {
-        parts.push(init_ty);
+) -> FastHashMap<SymId, TypeId> {
+    let mut out: FastHashMap<SymId, TypeId> =
+        FastHashMap::with_capacity_and_hasher(state.summary.gen_vars.len(), Default::default());
+    let mut parts_by_var: FastHashMap<SymId, Vec<TypeId>> = FastHashMap::default();
+    for &gv in &state.summary.gen_vars {
+        if let Some(&(decl_ty, _)) = state.declared_var_tys.get(&gv) {
+            out.insert(gv, decl_ty);
+        } else if let Some(&init_ty) = state.init_var_tys.get(&gv) {
+            parts_by_var.insert(gv, vec![init_ty]);
+        }
     }
     for upd in &state.summary.gen_updates {
-        if upd.base_sym != Some(gv) {
+        let Some(gv) = upd.base_sym else {
+            continue;
+        };
+        if state.declared_var_tys.contains_key(&gv) {
             continue;
         }
-        if let Some(sid) = upd.stmt
-            && let Some(val_ty) = lookup_stmt_rhs_type(env, inputs, sid)
-        {
-            parts.push(val_ty);
-        } else if let Some(eid) = upd.expr
-            && let Some(&ety) = env.expr_types.get(eid.0)
-        {
-            parts.push(ety);
+        if let Some(uty) = resolve_gen_update_type(env, inputs, upd) {
+            parts_by_var.entry(gv).or_default().push(uty);
         }
     }
-    if parts.is_empty() {
-        env.arena.any
-    } else {
-        env.arena.union(parts)
+    for &gv in &state.summary.gen_vars {
+        if out.contains_key(&gv) {
+            continue;
+        }
+        let ty = parts_by_var.get(&gv).map_or(env.arena.any, |parts| {
+            fold_gen_var_parts(&mut env.arena, parts)
+        });
+        out.insert(gv, ty);
     }
+    out
 }
 
-fn lookup_stmt_rhs_type(env: &TypeEnv, inputs: &CheckInputs<'_>, sid: StmtId) -> Option<TypeId> {
-    match inputs.ast.stmt(sid)? {
-        Stmt::Bind { value, .. } | Stmt::Push { value, .. } => env.expr_types.get(value.0).copied(),
-        Stmt::Decl(did) => {
-            let mut cur = *did;
-            while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(cur) {
-                cur = *decl;
-            }
-            match inputs.ast.decl(cur)? {
-                Decl::Bind { value, .. } | Decl::Push { value, .. } => {
-                    env.expr_types.get(value.0).copied()
-                }
-                _ => None,
-            }
+fn fold_gen_var_parts(arena: &mut TypeArena, parts: &[TypeId]) -> TypeId {
+    let Some(&first) = parts.first() else {
+        return arena.any;
+    };
+    let mut acc = first;
+    for &p in &parts[1..] {
+        if is_subtype(arena, p, acc).unwrap_or(false) {
+            continue;
         }
-        _ => None,
+        if is_subtype(arena, acc, p).unwrap_or(false) {
+            acc = p;
+            continue;
+        }
+        acc = arena.union([acc, p]);
     }
+    acc
+}
+
+pub(crate) fn first_update_spans(summary: &LoopSyntaxSummary) -> FastHashMap<SymId, Span> {
+    let mut spans = FastHashMap::default();
+    for upd in &summary.gen_updates {
+        if let Some(gv) = upd.base_sym {
+            spans.entry(gv).or_insert(upd.span);
+        }
+    }
+    spans
 }
 
 fn lookup_step_local_type(
     env: &TypeEnv,
-    inputs: &CheckInputs<'_>,
+    _inputs: &CheckInputs<'_>,
     name: SymId,
-    stmt: StmtId,
+    _stmt: StmtId,
     span: Span,
 ) -> TypeId {
-    if let Some(def_id) = env.binder_def(name, span)
-        && let Some(ty) = env.def_types.get(def_id).copied()
-    {
-        return ty;
+    env.binder_def(name, span)
+        .and_then(|def_id| env.def_types.get(def_id).copied())
+        .unwrap_or(env.arena.any)
+}
+
+pub(crate) fn bind_initial_target_key_binders(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    target: &InitTarget,
+) {
+    let (InitTarget::FrameBoundary { keys, .. } | InitTarget::Indexed { keys, .. }) = target else {
+        return;
+    };
+    for &key in keys {
+        if let IndexKey::Bound { name, span, .. } = key
+            && let Some(def_id) = env.binder_def(name, span)
+        {
+            let k_ty = match extract_index_key_const_interval(inputs.ast, inputs.interner, key) {
+                Some((lo, hi)) if lo <= hi => env.arena.int_interval(Interval::from_i64(lo, hi)),
+                Some(_) => env.arena.never,
+                None => env.arena.int_ty,
+            };
+            env.set_def_type(def_id, k_ty);
+            env.bind_scope_sym(name, def_id);
+        }
     }
-    lookup_stmt_rhs_type(env, inputs, stmt).unwrap_or(env.arena.any)
 }

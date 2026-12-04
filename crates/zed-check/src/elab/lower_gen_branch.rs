@@ -3,16 +3,18 @@
 //! primed-variable updates (`x' = ...` inside arbitrary nested `if`/`else`,
 //! `match`, and `block` statements with branch-local `local` bindings).
 
+pub(crate) mod deps;
+
 use zed_hash::FastHashMap;
-use zed_intern::SymId;
+use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
     AstArena, BindTarget, Expr, ExprId, MatchArm, Stmt, StmtId, primed_base_name,
 };
 use zed_zir::{ConstVal, EdgeFact, RegionId, RegionKind, ValueId, ZirType};
 
+use self::deps::{BlockDepPlan, TreeDepCache, matches_break_stmt};
 use crate::elab::lower_expr_step::{ScopeMark, ZirLowerer};
-use crate::elab::lower_gen_break::{subtree_has_break, subtree_updates_gv};
 use crate::elab::lower_gen_tree::{
     IfFrame, IfPhase, MatchFrame, MatchPhase, MatchStepOut, classify_if_fast, handle_if_cond_val,
     step_if_frame, step_match_frame, step_match_guard, step_match_scrutinee,
@@ -21,11 +23,10 @@ use crate::elab::lower_gen_tree::{
 pub(crate) enum TreeMode {
     Break {
         target_level: Option<u32>,
-        break_levels: FastHashMap<StmtId, u32>,
     },
     Primed {
         primed_sym: SymId,
-        fact: EdgeFact,
+        fact: Box<EdgeFact>,
     },
 }
 
@@ -39,12 +40,13 @@ pub(crate) enum TreeStep {
 enum BlockPhase {
     NextStmt,
     AfterPrimedVal,
-    AfterSubExpr,
+    AfterSubExpr(usize),
 }
 
 pub(crate) struct BlockFrame {
     stmts: Vec<StmtId>,
     tail: Option<ExprId>,
+    plan: BlockDepPlan,
     idx: usize,
     mark: ScopeMark,
     short_circuits: Vec<(RegionId, ValueId, RegionId, RegionId)>,
@@ -62,22 +64,17 @@ pub(crate) struct GenTreeState {
     pub(crate) span: Span,
     pub(crate) cur_val: ValueId,
     pub(crate) frames: Vec<TreeFrame>,
+    pub(crate) deps: TreeDepCache,
 }
 
 impl GenTreeState {
-    pub(crate) fn new_break(
-        target_level: Option<u32>,
-        break_levels: FastHashMap<StmtId, u32>,
-        span: Span,
-    ) -> Self {
+    pub(crate) fn new_break(target_level: Option<u32>, span: Span) -> Self {
         Self {
-            mode: TreeMode::Break {
-                target_level,
-                break_levels,
-            },
+            mode: TreeMode::Break { target_level },
             span,
             cur_val: ValueId(0),
             frames: Vec::new(),
+            deps: TreeDepCache::default(),
         }
     }
 
@@ -88,17 +85,21 @@ impl GenTreeState {
         span: Span,
     ) -> Self {
         Self {
-            mode: TreeMode::Primed { primed_sym, fact },
+            mode: TreeMode::Primed {
+                primed_sym,
+                fact: Box::new(fact),
+            },
             span,
             cur_val: carry_in,
             frames: Vec::new(),
+            deps: TreeDepCache::default(),
         }
     }
 
     pub(crate) fn res_fact(&self) -> EdgeFact {
         match &self.mode {
             TreeMode::Break { .. } => EdgeFact::typed(ZirType::Bool),
-            TreeMode::Primed { fact, .. } => fact.clone(),
+            TreeMode::Primed { fact, .. } => (**fact).clone(),
         }
     }
 
@@ -119,14 +120,15 @@ impl GenTreeState {
         }
     }
 
-    pub(crate) fn subtree_active(&self, ast: &AstArena, eid: ExprId) -> bool {
-        match &self.mode {
-            TreeMode::Break {
-                target_level,
-                break_levels,
-            } => subtree_has_break(ast, eid, *target_level, break_levels),
-            TreeMode::Primed { primed_sym, .. } => subtree_updates_gv(ast, eid, *primed_sym),
-        }
+    pub(crate) fn subtree_active(
+        &mut self,
+        ast: &AstArena,
+        interner: &Interner,
+        break_levels: &FastHashMap<StmtId, u32>,
+        eid: ExprId,
+    ) -> bool {
+        self.deps
+            .is_active(ast, interner, &self.mode, break_levels, eid)
     }
 }
 
@@ -134,21 +136,27 @@ pub(crate) fn start_gen_tree(
     ctx: &mut ZirLowerer<'_>,
     st: &mut GenTreeState,
     root: ExprId,
+    break_levels: &FastHashMap<StmtId, u32>,
 ) -> TreeStep {
-    if let Some(step) = enter_tree_node(ctx, st, root) {
+    if let Some(step) = enter_tree_node(ctx, st, root, break_levels) {
         return step;
     }
-    advance_gen_tree(ctx, st)
+    advance_gen_tree(ctx, st, break_levels)
 }
 
-pub(crate) fn resume_gen_tree_stmt(ctx: &mut ZirLowerer<'_>, st: &mut GenTreeState) -> TreeStep {
-    advance_gen_tree(ctx, st)
+pub(crate) fn resume_gen_tree_stmt(
+    ctx: &mut ZirLowerer<'_>,
+    st: &mut GenTreeState,
+    break_levels: &FastHashMap<StmtId, u32>,
+) -> TreeStep {
+    advance_gen_tree(ctx, st, break_levels)
 }
 
 pub(crate) fn resume_gen_tree_val(
     ctx: &mut ZirLowerer<'_>,
     st: &mut GenTreeState,
     val: ValueId,
+    break_levels: &FastHashMap<StmtId, u32>,
 ) -> TreeStep {
     match st.frames.last_mut() {
         Some(TreeFrame::Block(bf)) if bf.phase == BlockPhase::AfterPrimedVal => {
@@ -156,7 +164,7 @@ pub(crate) fn resume_gen_tree_val(
             bf.phase = BlockPhase::NextStmt;
         }
         Some(TreeFrame::If(_)) => {
-            if let Some(step) = handle_if_cond_val(ctx, st, val) {
+            if let Some(step) = handle_if_cond_val(ctx, st, val, break_levels) {
                 return step;
             }
         }
@@ -164,33 +172,37 @@ pub(crate) fn resume_gen_tree_val(
             step_match_scrutinee(mf, val);
         }
         Some(TreeFrame::Match(_)) => {
-            if let Some(step) = handle_match_guard_val(ctx, st, val) {
+            if let Some(step) = handle_match_guard_val(ctx, st, val, break_levels) {
                 return step;
             }
         }
         _ => {}
     }
-    advance_gen_tree(ctx, st)
+    advance_gen_tree(ctx, st, break_levels)
 }
 
-fn advance_gen_tree(ctx: &mut ZirLowerer<'_>, st: &mut GenTreeState) -> TreeStep {
+fn advance_gen_tree(
+    ctx: &mut ZirLowerer<'_>,
+    st: &mut GenTreeState,
+    break_levels: &FastHashMap<StmtId, u32>,
+) -> TreeStep {
     while let Some(top) = st.frames.pop() {
         match top {
             TreeFrame::Block(bf) => {
-                if let Some(step) = step_block_frame(ctx, st, bf) {
+                if let Some(step) = step_block_frame(ctx, st, bf, break_levels) {
                     return step;
                 }
             }
             TreeFrame::If(iff) => {
-                if let Some(step) = step_if_frame(ctx, st, iff) {
+                if let Some(step) = step_if_frame(ctx, st, iff, break_levels) {
                     return step;
                 }
             }
-            TreeFrame::Match(mf) => match step_match_frame(ctx, st, mf) {
+            TreeFrame::Match(mf) => match step_match_frame(ctx, st, mf, break_levels) {
                 MatchStepOut::Popped => {}
                 MatchStepOut::Yield(step) => return step,
                 MatchStepOut::EnterChild(child) => {
-                    if let Some(step) = enter_tree_node(ctx, st, child) {
+                    if let Some(step) = enter_tree_node(ctx, st, child, break_levels) {
                         return step;
                     }
                 }
@@ -204,13 +216,18 @@ pub(crate) fn enter_tree_node(
     ctx: &mut ZirLowerer<'_>,
     st: &mut GenTreeState,
     eid: ExprId,
+    break_levels: &FastHashMap<StmtId, u32>,
 ) -> Option<TreeStep> {
     let expr = ctx.ast.expr(eid)?.clone();
     match expr {
         Expr::Block { stmts, tail } => {
+            let plan = st
+                .deps
+                .block_plan(ctx.ast, ctx.interner, &st.mode, break_levels, eid);
             st.frames.push(TreeFrame::Block(BlockFrame {
                 stmts,
                 tail,
+                plan,
                 idx: 0,
                 mark: ctx.mark_scope(),
                 short_circuits: Vec::new(),
@@ -223,7 +240,14 @@ pub(crate) fn enter_tree_node(
             then_branch,
             else_branch,
         } => {
-            let fast = classify_if_fast(ctx.ast, &st.mode, then_branch, else_branch);
+            let fast = classify_if_fast(
+                ctx.ast,
+                ctx.interner,
+                st,
+                break_levels,
+                then_branch,
+                else_branch,
+            );
             st.frames.push(TreeFrame::If(IfFrame {
                 parent: ctx.cur_region,
                 entry_val: st.cur_val,
@@ -278,11 +302,13 @@ fn step_block_frame(
     ctx: &mut ZirLowerer<'_>,
     st: &mut GenTreeState,
     mut bf: BlockFrame,
+    break_levels: &FastHashMap<StmtId, u32>,
 ) -> Option<TreeStep> {
-    if bf.phase == BlockPhase::AfterSubExpr {
+    if let BlockPhase::AfterSubExpr(sub_idx) = bf.phase {
         bf.phase = BlockPhase::NextStmt;
         if matches!(st.mode, TreeMode::Break { .. }) {
-            if !block_tail_active(ctx.ast, &st.mode, &bf.stmts[bf.idx..], bf.tail) {
+            let more_active = bf.plan.suffix_active.get(sub_idx).copied().unwrap_or(false);
+            if !more_active {
                 st.cur_val = finish_block_frame(ctx, bf, st.cur_val, st.span);
                 return None;
             }
@@ -290,10 +316,14 @@ fn step_block_frame(
         }
     }
     while bf.idx < bf.stmts.len() {
-        let sid = bf.stmts[bf.idx];
+        let cur_idx = bf.idx;
+        let sid = bf.stmts[cur_idx];
         bf.idx += 1;
+        if !bf.plan.needed_stmt.get(cur_idx).copied().unwrap_or(false) {
+            continue;
+        }
         match ctx.ast.stmt(sid) {
-            Some(Stmt::Break) if matches_break_mode(&st.mode, sid) => {
+            Some(Stmt::Break) if matches_break_stmt(&st.mode, break_levels, sid) => {
                 let tv = ctx.emit_const(
                     ctx.cur_region,
                     ConstVal::Bool(true),
@@ -308,43 +338,33 @@ fn step_block_frame(
                 if let [BindTarget::Name(sym)] = targets.as_slice()
                     && primed_base_name(ctx.interner, *sym).is_some()
                 {
-                    if let TreeMode::Primed { primed_sym, .. } = st.mode
-                        && *sym == primed_sym
-                    {
-                        bf.phase = BlockPhase::AfterPrimedVal;
-                        st.frames.push(TreeFrame::Block(bf));
-                        return Some(TreeStep::EvalExpr(val_expr));
-                    }
-                    continue;
-                }
-                if block_tail_active(ctx.ast, &st.mode, &bf.stmts[bf.idx..], bf.tail) {
+                    bf.phase = BlockPhase::AfterPrimedVal;
                     st.frames.push(TreeFrame::Block(bf));
-                    return Some(TreeStep::ExecStmt(sid));
+                    return Some(TreeStep::EvalExpr(val_expr));
                 }
+                st.frames.push(TreeFrame::Block(bf));
+                return Some(TreeStep::ExecStmt(sid));
             }
             Some(Stmt::Decl(_)) => {
-                if block_tail_active(ctx.ast, &st.mode, &bf.stmts[bf.idx..], bf.tail) {
-                    st.frames.push(TreeFrame::Block(bf));
-                    return Some(TreeStep::ExecStmt(sid));
-                }
+                st.frames.push(TreeFrame::Block(bf));
+                return Some(TreeStep::ExecStmt(sid));
             }
             Some(Stmt::Expr(e)) => {
                 let expr_id = *e;
-                if st.subtree_active(ctx.ast, expr_id) {
-                    bf.phase = BlockPhase::AfterSubExpr;
-                    st.frames.push(TreeFrame::Block(bf));
-                    return enter_tree_node(ctx, st, expr_id);
-                }
+                bf.phase = BlockPhase::AfterSubExpr(cur_idx);
+                st.frames.push(TreeFrame::Block(bf));
+                return enter_tree_node(ctx, st, expr_id, break_levels);
             }
             _ => {}
         }
     }
     if let Some(t) = bf.tail.take()
-        && st.subtree_active(ctx.ast, t)
+        && bf.plan.tail_active
     {
-        bf.phase = BlockPhase::AfterSubExpr;
+        let end_idx = bf.stmts.len();
+        bf.phase = BlockPhase::AfterSubExpr(end_idx);
         st.frames.push(TreeFrame::Block(bf));
-        return enter_tree_node(ctx, st, t);
+        return enter_tree_node(ctx, st, t, break_levels);
     }
     let final_v = st.default_val(ctx, ctx.cur_region, st.cur_val);
     st.cur_val = finish_block_frame(ctx, bf, final_v, st.span);
@@ -383,66 +403,18 @@ fn finish_block_frame(
     cur
 }
 
-fn matches_break_mode(mode: &TreeMode, sid: StmtId) -> bool {
-    let TreeMode::Break {
-        target_level,
-        break_levels,
-    } = mode
-    else {
-        return false;
-    };
-    target_level.is_none_or(|l| break_levels.get(&sid) == Some(&l))
-}
-
-fn mode_subtree_active(ast: &AstArena, mode: &TreeMode, eid: ExprId) -> bool {
-    match mode {
-        TreeMode::Break {
-            target_level,
-            break_levels,
-        } => subtree_has_break(ast, eid, *target_level, break_levels),
-        TreeMode::Primed { primed_sym, .. } => subtree_updates_gv(ast, eid, *primed_sym),
-    }
-}
-
-fn block_tail_active(
-    ast: &AstArena,
-    mode: &TreeMode,
-    rem: &[StmtId],
-    tail: Option<ExprId>,
-) -> bool {
-    for &sid in rem {
-        match ast.stmt(sid) {
-            Some(Stmt::Break) if matches_break_mode(mode, sid) => return true,
-            Some(Stmt::Bind { targets, .. })
-                if matches!(
-                    (mode, targets.as_slice()),
-                    (TreeMode::Primed { primed_sym, .. }, [BindTarget::Name(s)])
-                        if s == primed_sym
-                ) =>
-            {
-                return true;
-            }
-            Some(Stmt::Expr(e)) if mode_subtree_active(ast, mode, *e) => return true,
-            _ => {}
-        }
-    }
-    match tail {
-        Some(t) => mode_subtree_active(ast, mode, t),
-        None => false,
-    }
-}
-
 fn handle_match_guard_val(
     ctx: &mut ZirLowerer<'_>,
     st: &mut GenTreeState,
     guard_val: ValueId,
+    break_levels: &FastHashMap<StmtId, u32>,
 ) -> Option<TreeStep> {
     let Some(TreeFrame::Match(mf)) = st.frames.pop() else {
         return None;
     };
-    match step_match_guard(ctx, st, mf, guard_val) {
+    match step_match_guard(ctx, st, mf, guard_val, break_levels) {
         MatchStepOut::Popped => None,
         MatchStepOut::Yield(step) => Some(step),
-        MatchStepOut::EnterChild(child) => enter_tree_node(ctx, st, child),
+        MatchStepOut::EnterChild(child) => enter_tree_node(ctx, st, child, break_levels),
     }
 }

@@ -274,13 +274,10 @@ pub(crate) fn push_expr_children(arena: &AstArena, expr: &Expr, stack: &mut Vec<
                 push_stmt_exprs(arena, sid, stack);
             }
         }
-        Expr::StringInterp { parts, .. } => {
-            for part in parts {
-                if let zed_syntax::ast::StringPart::Hole(h) = *part {
-                    stack.push(h);
-                }
-            }
-        }
+        Expr::StringInterp { parts, .. } => stack.extend(parts.iter().filter_map(|p| match *p {
+            zed_syntax::ast::StringPart::Hole(h) => Some(h),
+            _ => None,
+        })),
         _ => {}
     }
 }
@@ -349,6 +346,55 @@ fn push_key_exprs(keys: &[IndexKey], stack: &mut Vec<ExprId>) {
         }
     }
 }
+
+/// Symbolic or constant integer endpoint `sym + off` (`sym == None` denotes
+/// exact constant `off`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SymEndpoint {
+    /// Optional base symbol `n` (`None` for a pure integer constant).
+    pub sym: Option<SymId>,
+    /// Exact signed additive offset in `i128`.
+    pub off: i128,
+}
+
+impl SymEndpoint {
+    /// Creates a pure constant endpoint.
+    #[must_use]
+    pub const fn constant(off: i128) -> Self {
+        Self { sym: None, off }
+    }
+
+    /// Shifts this endpoint by `delta`.
+    #[must_use]
+    pub const fn shifted(self, delta: i128) -> Self {
+        Self {
+            sym: self.sym,
+            off: self.off.saturating_add(delta),
+        }
+    }
+}
+
+/// Inclusive 1D symbolic or constant interval `[lo, hi]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SymAxisInterval {
+    /// Inclusive lower endpoint.
+    pub lo: SymEndpoint,
+    /// Inclusive upper endpoint.
+    pub hi: SymEndpoint,
+}
+
+impl SymAxisInterval {
+    /// Returns `true` when `lo` and `hi` share the same symbol (or both `None`)
+    /// and `lo.off > hi.off` (statically empty for all symbol assignments).
+    #[must_use]
+    pub fn is_statically_empty(self) -> bool {
+        self.lo.sym == self.hi.sym && self.lo.off > self.hi.off
+    }
+}
+
+pub use crate::gen_check::boundary::boundary_sym::{
+    extract_index_key_sym_interval, extract_sym_endpoint,
+};
 
 /// Iteratively checks whether `expr` mentions identifier `target` anywhere inside it.
 #[must_use]

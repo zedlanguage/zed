@@ -111,6 +111,12 @@ fn visit_control_expr(eid: ExprId, span: Span, expr: &Expr, scratch: &mut Captur
             }
             scratch.push_work(CapWork::Expr(*base));
         }
+        other => visit_match_or_gen_expr(span, other, scratch),
+    }
+}
+
+fn visit_match_or_gen_expr(span: Span, expr: &Expr, scratch: &mut CaptureScratch) {
+    match expr {
         Expr::Match { scrutinee, arms } => {
             for arm in arms.iter().rev() {
                 scratch.push_work(CapWork::PopBoundScope);

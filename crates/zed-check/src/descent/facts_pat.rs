@@ -365,6 +365,7 @@ impl BodyWalker<'_> {
                 stack.push(WalkOp::PushSubterms(subs));
             }
             if !binders.is_empty() {
+                self.count_distinct_binders(&binders);
                 stack.push(WalkOp::ShadowSyms(binders));
             }
             if !pat_g.is_empty() {
@@ -392,6 +393,7 @@ impl BodyWalker<'_> {
                 in_tail,
             });
             if !binders.is_empty() {
+                self.count_distinct_binders(&binders);
                 stack.push(WalkOp::ShadowSyms(binders));
             }
         }
@@ -399,23 +401,26 @@ impl BodyWalker<'_> {
     }
 
     pub(crate) fn push_initial_stmt(
-        &self,
+        &mut self,
         target: &InitTarget,
         value: ExprId,
         stack: &mut Vec<WalkOp>,
     ) {
         match target {
             InitTarget::Typed { name, .. } => {
+                self.out.local_binding_count += 1;
                 stack.push(WalkOp::ShadowSyms(vec![*name]));
                 push_non_tail(value, stack);
             }
             InitTarget::Names(names) => {
                 if !names.is_empty() {
+                    self.count_distinct_binders(names);
                     stack.push(WalkOp::ShadowSyms(names.clone()));
                 }
                 push_non_tail(value, stack);
             }
             InitTarget::Indexed { name, keys } => {
+                self.out.local_binding_count += 1;
                 stack.push(WalkOp::ShadowSyms(vec![*name]));
                 self.push_keyed_value(keys, value, stack);
             }
@@ -424,13 +429,14 @@ impl BodyWalker<'_> {
     }
 
     pub(crate) fn push_indexed_def(
-        &self,
+        &mut self,
         name: SymId,
         keys: &[IndexKey],
         value: ExprId,
         boundaries: &[BoundaryItem],
         stack: &mut Vec<WalkOp>,
     ) {
+        self.out.local_binding_count += 1;
         stack.push(WalkOp::ShadowSyms(vec![name]));
         for b in boundaries.iter().rev() {
             push_non_tail(b.value, stack);
@@ -438,12 +444,13 @@ impl BodyWalker<'_> {
         self.push_keyed_value(keys, value, stack);
     }
 
-    fn push_keyed_value(&self, keys: &[IndexKey], value: ExprId, stack: &mut Vec<WalkOp>) {
+    fn push_keyed_value(&mut self, keys: &[IndexKey], value: ExprId, stack: &mut Vec<WalkOp>) {
         self.push_scope_mark(stack);
         push_non_tail(value, stack);
         for k in keys.iter().rev() {
             match k {
                 IndexKey::Bound { name, iter, .. } => {
+                    self.out.local_binding_count += 1;
                     stack.push(WalkOp::ShadowSyms(vec![*name]));
                     push_non_tail(*iter, stack);
                 }

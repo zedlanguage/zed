@@ -1,7 +1,12 @@
 //! Translation from checked `R4-01a/gen-check` [`GenLoopPlan`] descriptors into
-//! validated, content-addressed `zed-zir` [`ThetaLoopPlan`] descriptors.
+//! validated, content-addressed `zed-zir` [`ThetaLoopPlan`] descriptors, plus
+//! `O(V + E)` intra-level step-local topological ordering.
 
-use zed_intern::Interner;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+use zed_hash::{FastHashMap, FastHashSet};
+use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, ExprId};
 use zed_zir::{
@@ -10,6 +15,8 @@ use zed_zir::{
     ThetaStopSpec, validate_theta_plan,
 };
 
+use crate::elab::lower_gen_break::collect_expr_ident_syms;
+use crate::elab::lower_gen_parse::ParsedLoopBody;
 use crate::elab::lower_ty::lower_type_to_edge_fact;
 use crate::env::TypedUnit;
 use crate::gen_check::{ClosedFormLen, GenLoopPlan, GuardPos, StepCountKind};
@@ -73,6 +80,78 @@ pub fn extract_unit_theta_plans(
         }
     }
     Ok(out)
+}
+
+/// Topologically orders `slots` in `O(|slots| log |slots| + |AST_edges|)` time
+/// so intra-level data dependencies (`y` referencing `x` declared later in the
+/// same `U_k \ U_{k-1}` or post-checkpoint batch) evaluate before consumers,
+/// breaking ties deterministically by ascending slot index.
+pub(crate) fn topo_sort_step_local_slots(
+    ast: &AstArena,
+    step_local_idx: &FastHashMap<SymId, usize>,
+    parsed: &ParsedLoopBody,
+    slots: &mut Vec<usize>,
+) {
+    slots.sort_unstable();
+    slots.dedup();
+    let n = slots.len();
+    if n <= 1 {
+        return;
+    }
+    let pos_by_slot: FastHashMap<usize, usize> =
+        slots.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indeg: Vec<u32> = vec![0; n];
+    let mut syms = Vec::new();
+    let mut seen = FastHashSet::default();
+    for (idx, &slot) in slots.iter().enumerate() {
+        let Some(stmt_pos) = parsed.step_local_by_slot.get(slot).copied().flatten() else {
+            continue;
+        };
+        syms.clear();
+        seen.clear();
+        collect_expr_ident_syms(
+            ast,
+            &[parsed.step_local_stmts[stmt_pos].value],
+            &mut syms,
+            &mut seen,
+        );
+        for &sym in &syms {
+            if let Some(&dep_slot) = step_local_idx.get(&sym)
+                && let Some(&dep_idx) = pos_by_slot.get(&dep_slot)
+                && dep_idx != idx
+            {
+                adj[dep_idx].push(idx);
+                indeg[idx] += 1;
+            }
+        }
+    }
+    let mut ready: BinaryHeap<Reverse<usize>> = BinaryHeap::with_capacity(n);
+    for (idx, &deg) in indeg.iter().enumerate() {
+        if deg == 0 {
+            ready.push(Reverse(idx));
+        }
+    }
+    let mut ordered = Vec::with_capacity(n);
+    let mut emitted = vec![false; n];
+    while let Some(Reverse(u)) = ready.pop() {
+        emitted[u] = true;
+        ordered.push(slots[u]);
+        for &v in &adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                ready.push(Reverse(v));
+            }
+        }
+    }
+    if ordered.len() < n {
+        for (idx, &slot) in slots.iter().enumerate() {
+            if !emitted[idx] {
+                ordered.push(slot);
+            }
+        }
+    }
+    *slots = ordered;
 }
 
 fn classify_loop_kind(plan: &GenLoopPlan) -> ThetaLoopKind {

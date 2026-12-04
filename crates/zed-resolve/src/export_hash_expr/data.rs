@@ -1,0 +1,159 @@
+//! Data-constructor and control-flow expression alpha-hashing helpers
+//! factored from [`super`] so every module and function stays compact.
+
+use zed_hash::Hasher;
+use zed_intern::StringInterner;
+use zed_syntax::ast::{DisplayExpr, Expr};
+
+use crate::export_hash::HashWork;
+use crate::export_hash_gen::{hash_step_expr_match_for, hash_with_facet_expr};
+use crate::export_hash_ty::hash_sym_slice;
+
+pub(super) fn hash_step_expr_data(
+    expr: &Expr,
+    interner: &StringInterner,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    match expr {
+        Expr::Tuple(items) => {
+            h.write_tag(0x55);
+            h.write_u64(u64::try_from(items.len()).unwrap_or(u64::MAX));
+            for &e in items.iter().rev() {
+                work.push(HashWork::Expr(e));
+            }
+        }
+        Expr::Array(items) => {
+            h.write_tag(0x56);
+            h.write_u64(u64::try_from(items.len()).unwrap_or(u64::MAX));
+            for &e in items.iter().rev() {
+                work.push(HashWork::Expr(e));
+            }
+        }
+        Expr::Record(fields) => {
+            h.write_tag(0x57);
+            h.write_u64(u64::try_from(fields.len()).unwrap_or(u64::MAX));
+            for f in fields.iter().rev() {
+                h.write_str(interner.resolve_or_empty(f.name));
+                if let Some(v) = f.value {
+                    work.push(HashWork::Expr(v));
+                } else {
+                    work.push(HashWork::NameRef(f.name));
+                }
+            }
+        }
+        Expr::Display(display) => hash_display_expr(display, h, work),
+        other => hash_step_expr_range_with(other, interner, h, work),
+    }
+}
+
+fn hash_display_expr(display: &DisplayExpr, h: &mut Hasher, work: &mut Vec<HashWork>) {
+    match display {
+        DisplayExpr::Empty => h.write_tag(0x5A),
+        DisplayExpr::Set(items) => {
+            h.write_tag(0x5B);
+            h.write_u64(u64::try_from(items.len()).unwrap_or(u64::MAX));
+            for &e in items.iter().rev() {
+                work.push(HashWork::Expr(e));
+            }
+        }
+        DisplayExpr::Map(entries) => {
+            h.write_tag(0x5C);
+            h.write_u64(u64::try_from(entries.len()).unwrap_or(u64::MAX));
+            for &(k, v) in entries.iter().rev() {
+                work.push(HashWork::Expr(v));
+                work.push(HashWork::Expr(k));
+            }
+        }
+    }
+}
+
+fn hash_step_expr_range_with(
+    expr: &Expr,
+    interner: &StringInterner,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    match expr {
+        Expr::Is { expr, negated, ty } => {
+            h.write_tag(0x58);
+            h.write_bool(*negated);
+            work.push(HashWork::Type(*ty));
+            work.push(HashWork::Expr(*expr));
+        }
+        Expr::Range { start, kind, end } => {
+            h.write_tag(0x59);
+            h.write_u8(*kind as u8);
+            h.write_bool(end.is_some());
+            if let Some(e) = end {
+                work.push(HashWork::Expr(*e));
+            }
+            work.push(HashWork::Expr(*start));
+        }
+        Expr::With { base, updates } => {
+            // Distinct unused tag 0x66 (disjoint from DisplayExpr::Empty = 0x5A).
+            h.write_tag(0x66);
+            h.write_u64(u64::try_from(updates.len()).unwrap_or(u64::MAX));
+            for u in updates.iter().rev() {
+                hash_sym_slice(&u.path, interner, h);
+                work.push(HashWork::Expr(u.value));
+            }
+            work.push(HashWork::Expr(*base));
+        }
+        Expr::WithFacet { base, facet, args } => {
+            hash_with_facet_expr(*base, *facet, args, interner, h, work);
+        }
+        other => hash_step_expr_ctrl(other, h, work),
+    }
+}
+
+fn hash_step_expr_ctrl(expr: &Expr, h: &mut Hasher, work: &mut Vec<HashWork>) {
+    match expr {
+        Expr::Block { stmts, tail } => {
+            h.write_tag(0x5B);
+            h.write_u64(u64::try_from(stmts.len()).unwrap_or(u64::MAX));
+            h.write_bool(tail.is_some());
+            work.push(HashWork::PopScope);
+            if let Some(t) = tail {
+                work.push(HashWork::Expr(*t));
+            }
+            for &s in stmts.iter().rev() {
+                work.push(HashWork::Stmt(s));
+            }
+            work.push(HashWork::PushScope);
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            h.write_tag(0x5C);
+            h.write_bool(else_branch.is_some());
+            if let Some(e) = else_branch {
+                work.push(HashWork::Expr(*e));
+            }
+            work.push(HashWork::Expr(*then_branch));
+            work.push(HashWork::Expr(*cond));
+        }
+        Expr::Lambda { params, body } => {
+            h.write_tag(0x5D);
+            h.write_u64(u64::try_from(params.len()).unwrap_or(u64::MAX));
+            work.push(HashWork::PopScope);
+            work.push(HashWork::Expr(*body));
+            for p in params.iter().rev() {
+                h.write_bool(p.positional);
+                h.write_bool(p.ty.is_some());
+                h.write_bool(p.default.is_some());
+                work.push(HashWork::BindLocal(p.name));
+                if let Some(d) = p.default {
+                    work.push(HashWork::Expr(d));
+                }
+                if let Some(t) = p.ty {
+                    work.push(HashWork::Type(t));
+                }
+            }
+            work.push(HashWork::PushScope);
+        }
+        other => hash_step_expr_match_for(other, h, work),
+    }
+}

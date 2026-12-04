@@ -9,6 +9,7 @@
 
 use std::fmt::Write as _;
 
+use zed_check::gen_check::boundary::{MultiDimBoundary, check_multi_dim_boundary_collisions};
 use zed_check::gen_check::presburger::{ClosedFormLen, StepCountKind};
 use zed_check::gen_check::retention::RetentionWindow;
 use zed_check::{
@@ -798,7 +799,7 @@ must_paths(c: bool, n: int, grid: [int]) = {
         );
     }
 
-    // Lookback edge cases (`frames[-1]`, `frames[t]`, `frames[0]`, bare `frames[t - 2]`, `while x < 5`,
+    // Lookback edge cases (`frames[-1]`, bare `frames[t - 2]`, `while p < 5`, forward/uncovered lookbacks,
     // `initial x: int = "bad"`, uninterned-base unupdated recurrence, 1D boundary collision, `until` outside loop,
     // sibling functions defining identically-named `loc` without false piecewise collision).
     assert_ok(
@@ -808,11 +809,9 @@ lb_edges(n: int) = {
     initial p = 0 with carryForward;
     initial walk::frames[-2].p = 0;
     while p < 5;
-    a = walk::frames[-1].p;
-    b = walk::frames[t].p;
-    c = walk::frames[0].p;
-    d = walk::frames[t - 2];
-    if t > 0 { p' = p + a + b + c; };
+    local a = walk::frames[-1].p;
+    local d = walk::frames[t - 2];
+    if t > 0 { p' = p + a + d.p; };
   };
   walk
 };
@@ -820,40 +819,163 @@ sib_a() = { loc[k in 0..<4] = k; loc };
 sib_b() = { loc[k in 0..<4] = k; loc };
 "#,
     );
-    let _ = assert_has_code("f() = { until false; 1 };", E_GEN_BREAK_INVALID);
-    let _ = assert_has_code(
-        "f(flag: bool) = loop t { while t < 3; if flag { uninit_z' = 1; }; };",
-        E_GEN_UNUPDATED_RECURRENCE,
-    );
-    let _ = assert_has_code(
-        "dup_b[i in 0..<4] = dup_b[i - 1] with dup_b[-1] = 0, dup_b[-1] = 1;",
-        E_GEN_BOUNDARY_COLLISION,
-    );
-    let _ = assert_has_code(
-        "f() = loop { initial x: int = \"bad\"; x' = 1; until x' > 0; };",
-        "E_TYPE_MISMATCH",
-    );
-    let _ = assert_has_code(
-        "f() = { sim = loop t { initial s = 0; while t * t < 9; s' = s + 1; }; sim::frames with bound() };",
-        E_GEN_INVALID_BOUND_FACET,
-    );
+    for (src, code) in [
+        (
+            "f() = { w = loop t { initial p = 0; while t < 3; b = w::frames[t].p; p' = p + b; }; w };",
+            E_GEN_FORWARD_READ,
+        ),
+        (
+            "f() = { w = loop t { initial p = 0; while t < 3; c = w::frames[0].p; p' = p + c; }; w };",
+            E_GEN_FORWARD_READ,
+        ),
+        ("f() = { until false; 1 };", E_GEN_BREAK_INVALID),
+        (
+            "f(flag: bool) = loop t { while t < 3; if flag { uninit_z' = 1; }; };",
+            E_GEN_UNUPDATED_RECURRENCE,
+        ),
+        (
+            "dup_b[i in 0..<4] = dup_b[i - 1] with dup_b[-1] = 0, dup_b[-1] = 1;",
+            E_GEN_BOUNDARY_COLLISION,
+        ),
+        (
+            "f() = loop { initial x: int = \"bad\"; x' = 1; until x' > 0; };",
+            "E_TYPE_MISMATCH",
+        ),
+        (
+            "f() = { sim = loop t { initial s = 0; while t * t < 9; s' = s + 1; }; sim::frames with bound() };",
+            E_GEN_INVALID_BOUND_FACET,
+        ),
+    ] {
+        let _ = assert_has_code(src, code);
+    }
 }
 
 #[test]
 fn deeply_nested_loops_stay_strictly_iterative_without_stack_overflow() {
     let depth = 64;
-    let mut src = String::with_capacity(depth * 80);
-    src.push_str("deep_loops() = {\n");
+    let mut src = String::from("deep_loops() = {\n");
     for d in 0..depth {
         let _ = writeln!(
             src,
-            "  l{d} = loop t{d} {{\n    initial x{d} = 0;\n    while t{d} < 2;\n    x{d}' = x{d} + 1;"
+            "  l{d} = loop t{d} {{ initial x{d} = 0; while t{d} < 2; x{d}' = x{d} + 1;"
         );
     }
-    for _ in 0..depth {
-        src.push_str("  };\n");
-    }
+    src.push_str(&"  };\n".repeat(depth));
     src.push_str("  l0\n};\n");
-    let c = assert_ok(&src);
-    assert_eq!(c.loop_exprs.len(), depth);
+    assert_eq!(assert_ok(&src).loop_exprs.len(), depth);
+}
+
+#[test]
+fn t4_multidim_box_3d_widening_and_break_coverage_edges() {
+    let sp = |lo: u32| Span::new(FileId(0), BytePos(lo), BytePos(lo + 1));
+    let bnd = |b: Vec<(i64, i64)>, lo: u32| MultiDimBoundary {
+        box_bounds: b,
+        span: sp(lo),
+    };
+    let mut boxes3d = vec![bnd(vec![], 0), bnd(vec![(0, 0)], 1)];
+    for i in 0..10i64 {
+        let u = i as u32;
+        boxes3d.push(bnd(vec![(-5, 25), (i * 2, i * 2 + 1), (0, 2)], 10 + u));
+        boxes3d.push(bnd(vec![(i * 2, i * 2), (-5, 25), (1, 3)], 30 + u));
+        boxes3d.push(bnd(vec![(i * 2, i * 2), (i * 2, i * 2), (2, 2)], 50 + u));
+    }
+    assert!(!check_multi_dim_boundary_collisions(&boxes3d).is_empty());
+
+    let boxes_bip: Vec<_> = (0..9i64)
+        .map(|i| {
+            let b = if i == 0 {
+                vec![(0, 20), (4, 6)]
+            } else {
+                vec![(i * 2, i * 2), (i, i)]
+            };
+            bnd(b, i as u32)
+        })
+        .collect();
+    assert!(!check_multi_dim_boundary_collisions(&boxes_bip).is_empty());
+
+    let mut stag: Vec<_> = (0..10i64)
+        .map(|i| bnd(vec![(i, i + 2), (i, i)], i as u32))
+        .collect();
+    stag.extend([
+        bnd(vec![(0, 5), (20, 20)], 20),
+        bnd(vec![(0, 5), (20, 20)], 21),
+        bnd(vec![(0, 9), (20, 20)], 22),
+        bnd(vec![(0, 9), (20, 20)], 23),
+    ]);
+    assert!(!check_multi_dim_boundary_collisions(&stag).is_empty());
+
+    let boxes260: Vec<_> = (0..260i64)
+        .map(|i| bnd(vec![(-1, -1), (i, i + 1)], i as u32))
+        .collect();
+    assert_eq!(check_multi_dim_boundary_collisions(&boxes260).len(), 259);
+
+    for (src, exp) in [
+        (
+            "f() = loop t { initial x = 0; if !(t <= 3) { break; }; x' = x + 1; };",
+            5,
+        ),
+        (
+            "f() = loop { initial k = 5; if !(k > 2) { break; }; k' = k - 1; };",
+            4,
+        ),
+        (
+            "f() = loop { initial k = 5; if !(k >= 2) { break; }; k' = k - 1; };",
+            5,
+        ),
+        (
+            "f() = loop t { initial x = 0; if !(t != 3) { break; }; x' = x + 1; };",
+            4,
+        ),
+        (
+            "f() = loop t { initial x = 0; @note d = 1; x' = x + d; if t >= 2 { break; } else { 0 } };",
+            3,
+        ),
+    ] {
+        assert_eq!(
+            first_loop_plan(&assert_ok(src)).and_then(|p| p.step_count.exact_const),
+            Some(exp)
+        );
+    }
+
+    let _ = assert_has_code(
+        "f(n: int, a: int) = { s[i in 0..<n] = s[i - 1] with s[-2] = 0, s[-1] = 1, s[k in 5..<2] = 2, s[k in a..=(a + 2)] = 3, s[k in (a + 1)..=(a + 3)] = 4, s[k in 5..<2] = 5; s };",
+        E_GEN_BOUNDARY_COLLISION,
+    );
+    assert_ok(
+        r#"
+struct Pt { x: int }
+nested_init_and_wide(bs: Bytes, rt: rat, v16: f16, vb: bf16, v32: f32, a: int, b: int) = {
+  outer = loop t {
+    initial seed = {
+      inner = loop u { initial k: int = 0; initial inner::frames[-2].k = 0; while u < 2; k' = k + inner::frames[u - 2].k + 1; };
+      inner.k
+    };
+    while t < 3;
+    seed' = seed + 1;
+  };
+  wide = loop t {
+    initial u = (); initial a0 = #tag(1); initial s = Set(); initial xs = []; initial rng = 0..<1;
+    while t < 4;
+    u' = if u is () { rt } else if u is rat { bs } else { Pt(x: 1) };
+    a0' = if a0 is #tag(int) { #other("x") } else { #plain };
+    s' = s.union({ t }); xs' = if t == 0 { [1] } else { xs }; rng' = 0..<(t + 2);
+  };
+  wide2 = loop t {
+    initial x = v16; initial c1 = 0; initial c2 = 0; initial c3 = 0; initial c4 = 0;
+    initial xs2 = [1]; initial s2 = { 1 }; initial a2 = #tag(1);
+    initial m = { 0 -> 0 } with carryForward; initial m2 = { 0 -> 0 } with carryForward;
+    initial d = [] with carryForward; initial k = { 0 -> 0 } with carryForward;
+    while t < 4;
+    x' = if x is f16 { vb } else { v32 };
+    c1' = if c1 is int { 1.5 } else { Pt(x: 1) }; c2' = if c2 is int { [1] } else { {1} };
+    c3' = if c3 is int { { 1 -> 2 } } else { 0..<2 }; c4' = if c4 is int { true } else { (1, 2) };
+    xs2' = ["s"]; s2' = Set(); a2' = if a2 is #tag(int) { 0 } else { true };
+    @note m'[i in 0..<2] = i; m2'[i in 0..<2] = i; @note d' <- 1; @note k'[0] <- 1;
+  };
+  empty_idx[i in 5..<2] = i;
+  non_aff[i in 0..<4] = non_aff[i - 1] with non_aff[-1] = 0, non_aff[a * 2] = 1, non_aff[-a] = 2, non_aff[a + b] = 3, non_aff[10 - a] = 4, non_aff[k in 5..] = 5, non_aff[k in 0..<(a * 2)] = 6;
+  (outer, wide, wide2, empty_idx, non_aff)
+};
+"#,
+    );
 }

@@ -1,35 +1,34 @@
-//! Loop body statement classification, exact source pre-order `break_idx`
-//! level mapping, `O(1)` lookup indexing, exported binder collection, and
-//! valid interned facet-bundle symbol selection backing
+//! Loop body statement classification, negative-boundary `initial` expansion,
+//! per-variable internal lookback depth analysis, exact source pre-order
+//! `break_idx` level mapping, and `O(1)` lookup indexing backing
 //! [`crate::elab::lower_gen`].
+
+#![forbid(unsafe_code)]
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    AstArena, BindTarget, Expr, ExprId, InitTarget, Stmt, StmtId, primed_base_name,
+    BindTarget, Expr, ExprId, IndexKey, InitTarget, Stmt, StmtId, primed_base_name,
 };
 use zed_zir::{EdgeFact, ValueId, ZirType};
 
 use crate::elab::lower_expr_step::ZirLowerer;
+use crate::elab::lower_gen::frames_demand::analyze_self_lookbacks;
 use crate::elab::lower_gen_body::LoopLowerState;
-use crate::env::TypedUnit;
 use crate::gen_check::GenLoopPlan;
+use crate::gen_check::boundary_expr::extract_index_key_const_interval;
 
-/// Returns the valid, pre-interned [`SymId`] used as the internal record field
-/// slot carrying the loop facet bundle `(steps_executed: Int, retained_frames: Array(Frame))`.
-///
-/// Using an interned non-`len`/non-`frames` symbol pre-populated by `TypeEnv::new`
-/// guarantees `encode_binary` / `decode_binary` / `encode_text` / `decode_text`
-/// and `alpha_hash_module` round-trip with small dense symbol indices and zero
-/// collision with user fields named `len` or `frames`.
-#[must_use]
-pub(crate) fn facet_bundle_sym(interner: &Interner) -> SymId {
-    interner.get("emptyLevelDropped").unwrap_or(SymId(0))
+#[derive(Clone, Debug)]
+pub(crate) enum InitTargetKind {
+    UnkeyedNames(Vec<SymId>),
+    NegPoint { gv_idx: usize, neg_step: i64 },
 }
 
-pub(crate) struct InitStmtSpec {
-    pub(crate) target: InitTarget,
+#[derive(Clone, Debug)]
+pub(crate) struct InitEvalSpec {
+    pub(crate) kind: InitTargetKind,
+    pub(crate) bound_var: Option<(SymId, Span, i64)>,
     pub(crate) value: ExprId,
 }
 
@@ -62,7 +61,7 @@ pub(crate) enum BreakEntry {
 }
 
 pub(crate) struct ParsedLoopBody {
-    pub(crate) init_stmts: Vec<InitStmtSpec>,
+    pub(crate) init_specs: Vec<InitEvalSpec>,
     pub(crate) while_conds: Vec<ExprId>,
     pub(crate) until_conds: Vec<ExprId>,
     pub(crate) step_local_stmts: Vec<StepLocalStmt>,
@@ -71,10 +70,22 @@ pub(crate) struct ParsedLoopBody {
     pub(crate) primed_updates: Vec<PrimedUpdateStmt>,
     pub(crate) breaks_by_level: Vec<Vec<BreakEntry>>,
     pub(crate) break_stmt_levels: FastHashMap<StmtId, u32>,
+    pub(crate) neg_depths: Vec<u32>,
+    pub(crate) ring_depths: Vec<u32>,
+    pub(crate) unbounded_self_frames: bool,
 }
 
 pub(crate) fn parse_loop_body(
     ctx: &ZirLowerer<'_>,
+    plan: &GenLoopPlan,
+    body: ExprId,
+) -> ParsedLoopBody {
+    parse_loop_body_ast(ctx.ast, ctx.interner, plan, body)
+}
+
+pub(crate) fn parse_loop_body_ast(
+    ast: &zed_syntax::ast::AstArena,
+    interner: &Interner,
     plan: &GenLoopPlan,
     body: ExprId,
 ) -> ParsedLoopBody {
@@ -90,57 +101,178 @@ pub(crate) fn parse_loop_body(
         .enumerate()
         .map(|(i, s)| (s.name, i))
         .collect();
+    let gv_len = plan.gen_vars.len();
     let mut out = ParsedLoopBody {
-        init_stmts: Vec::new(),
+        init_specs: Vec::new(),
         while_conds: Vec::new(),
         until_conds: Vec::new(),
         step_local_stmts: Vec::new(),
         step_local_by_slot: vec![None; plan.step_locals.len()],
-        init_span_by_gv: vec![None; plan.gen_vars.len()],
+        init_span_by_gv: vec![None; gv_len],
         primed_updates: Vec::new(),
         breaks_by_level: vec![Vec::new(); plan.checkpoints.checkpoints.len()],
         break_stmt_levels: FastHashMap::default(),
+        neg_depths: vec![0; gv_len],
+        ring_depths: vec![0; gv_len],
+        unbounded_self_frames: false,
     };
-    let Some(Expr::Block { stmts, .. }) = ctx.ast.expr(body) else {
+    let Some(Expr::Block { stmts, .. }) = ast.expr(body) else {
         return out;
     };
     let mut break_idx = 0usize;
     for &sid in stmts {
-        let Some(stmt) = ctx.ast.stmt(sid) else {
-            continue;
-        };
-        let sspan = ctx.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
-        match stmt {
-            Stmt::Initial { target, value, .. } => {
-                record_init_spans(target, sspan, &gv_idx_map, &mut out.init_span_by_gv);
-                out.init_stmts.push(InitStmtSpec {
-                    target: target.clone(),
-                    value: *value,
-                });
+        step_parse_loop_stmt(
+            ast,
+            interner,
+            plan,
+            sid,
+            &gv_idx_map,
+            &sl_idx_map,
+            &mut break_idx,
+            &mut out,
+        );
+    }
+    analyze_self_lookbacks(ast, interner, plan, &gv_idx_map, &mut out);
+    out
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "loop statement parser classifies initial, guard, break, bind, decl, and conditional expression statements"
+)]
+fn step_parse_loop_stmt(
+    ast: &zed_syntax::ast::AstArena,
+    interner: &Interner,
+    plan: &GenLoopPlan,
+    sid: StmtId,
+    gv_idx_map: &FastHashMap<SymId, usize>,
+    sl_idx_map: &FastHashMap<SymId, usize>,
+    break_idx: &mut usize,
+    out: &mut ParsedLoopBody,
+) {
+    let Some(stmt) = ast.stmt(sid) else {
+        return;
+    };
+    let sspan = ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
+    match stmt {
+        Stmt::Initial { target, value, .. } => {
+            expand_initial_stmt(ast, interner, target, *value, sspan, gv_idx_map, out);
+        }
+        Stmt::While(c) => out.while_conds.push(*c),
+        Stmt::Until(c) => out.until_conds.push(*c),
+        Stmt::Break => {
+            let level = next_break_level(plan, break_idx);
+            out.break_stmt_levels.insert(sid, level);
+            push_break_entry(&mut out.breaks_by_level, level, BreakEntry::Bare);
+        }
+        Stmt::Bind { targets, value, .. } => classify_loop_bind(
+            interner, gv_idx_map, sl_idx_map, targets, *value, sspan, out,
+        ),
+        Stmt::Expr(e) => {
+            scan_expr_breaks_and_updates(ast, interner, plan, gv_idx_map, *e, break_idx, out)
+        }
+        Stmt::Decl(raw_did) => {
+            let did = crate::elab::unwrap_annotated(ast, *raw_did);
+            if let Some(zed_syntax::ast::Decl::Bind { targets, value, .. }) = ast.decl(did) {
+                let dspan = ast.decl_span(did).unwrap_or(sspan);
+                classify_loop_bind(
+                    interner, gv_idx_map, sl_idx_map, targets, *value, dspan, out,
+                );
             }
-            Stmt::While(c) => out.while_conds.push(*c),
-            Stmt::Until(c) => out.until_conds.push(*c),
-            Stmt::Break => {
-                let level = next_break_level(plan, &mut break_idx);
-                out.break_stmt_levels.insert(sid, level);
-                push_break_entry(&mut out.breaks_by_level, level, BreakEntry::Bare);
+        }
+        _ => {}
+    }
+}
+
+fn expand_initial_stmt(
+    ast: &zed_syntax::ast::AstArena,
+    interner: &Interner,
+    target: &InitTarget,
+    value: ExprId,
+    span: Span,
+    gv_idx_map: &FastHashMap<SymId, usize>,
+    out: &mut ParsedLoopBody,
+) {
+    match target {
+        InitTarget::Typed { name, .. } => {
+            if let Some(&idx) = gv_idx_map.get(name) {
+                out.init_span_by_gv[idx] = Some(span);
             }
-            Stmt::Bind { targets, value, .. } => classify_loop_bind(
-                ctx,
-                &gv_idx_map,
-                &sl_idx_map,
-                targets,
-                *value,
-                sspan,
-                &mut out,
-            ),
-            Stmt::Expr(e) => {
-                scan_expr_breaks_and_updates(ctx, plan, &gv_idx_map, *e, &mut break_idx, &mut out)
+            out.init_specs.push(InitEvalSpec {
+                kind: InitTargetKind::UnkeyedNames(vec![*name]),
+                bound_var: None,
+                value,
+            });
+        }
+        InitTarget::Names(names) => {
+            for sym in names {
+                if let Some(&idx) = gv_idx_map.get(sym) {
+                    out.init_span_by_gv[idx] = Some(span);
+                }
             }
-            _ => {}
+            out.init_specs.push(InitEvalSpec {
+                kind: InitTargetKind::UnkeyedNames(names.clone()),
+                bound_var: None,
+                value,
+            });
+        }
+        InitTarget::FrameBoundary { keys, field, .. } => {
+            if let Some(&idx) = gv_idx_map.get(field) {
+                out.init_span_by_gv[idx].get_or_insert(span);
+            }
+            expand_neg_boundary(ast, interner, *field, keys, value, gv_idx_map, out);
+        }
+        InitTarget::Indexed { name, keys } => {
+            if let Some(&idx) = gv_idx_map.get(name) {
+                out.init_span_by_gv[idx].get_or_insert(span);
+            }
+            expand_neg_boundary(ast, interner, *name, keys, value, gv_idx_map, out);
         }
     }
-    out
+}
+
+fn expand_neg_boundary(
+    ast: &zed_syntax::ast::AstArena,
+    interner: &Interner,
+    var_sym: SymId,
+    keys: &[IndexKey],
+    value: ExprId,
+    gv_idx_map: &FastHashMap<SymId, usize>,
+    out: &mut ParsedLoopBody,
+) {
+    let (Some(&gv_idx), [key]) = (gv_idx_map.get(&var_sym), keys) else {
+        return;
+    };
+    let Some((lo, hi)) = extract_index_key_const_interval(ast, interner, *key)
+        .filter(|&(lo, hi)| lo <= hi && hi < 0)
+    else {
+        return;
+    };
+    let need = u32::try_from(lo.unsigned_abs()).unwrap_or(u32::MAX);
+    out.neg_depths[gv_idx] = out.neg_depths[gv_idx].max(need);
+    match *key {
+        IndexKey::Expr { .. } => {
+            out.init_specs.push(InitEvalSpec {
+                kind: InitTargetKind::NegPoint {
+                    gv_idx,
+                    neg_step: lo,
+                },
+                bound_var: None,
+                value,
+            });
+        }
+        IndexKey::Bound {
+            name, span: bspan, ..
+        } => {
+            for neg_step in lo..=hi {
+                out.init_specs.push(InitEvalSpec {
+                    kind: InitTargetKind::NegPoint { gv_idx, neg_step },
+                    bound_var: Some((name, bspan, neg_step)),
+                    value,
+                });
+            }
+        }
+    }
 }
 
 fn next_break_level(plan: &GenLoopPlan, break_idx: &mut usize) -> u32 {
@@ -163,92 +295,8 @@ fn push_break_entry(buckets: &mut [Vec<BreakEntry>], level: u32, entry: BreakEnt
     }
 }
 
-fn record_init_spans(
-    target: &InitTarget,
-    span: Span,
-    gv_idx_map: &FastHashMap<SymId, usize>,
-    init_span_by_gv: &mut [Option<Span>],
-) {
-    match target {
-        InitTarget::Typed { name, .. } => {
-            if let Some(&idx) = gv_idx_map.get(name) {
-                init_span_by_gv[idx] = Some(span);
-            }
-        }
-        InitTarget::Names(names) => {
-            for sym in names {
-                if let Some(&idx) = gv_idx_map.get(sym) {
-                    init_span_by_gv[idx] = Some(span);
-                }
-            }
-        }
-        InitTarget::Indexed { .. } | InitTarget::FrameBoundary { .. } => {}
-    }
-}
-
-/// Iteratively collects `(name, span)` for top-level exported loop bindings and
-/// primed generation-variable updates inside checked `Expr::Loop` bodies (`O(N)`).
-pub(crate) fn collect_exported_loop_binders(
-    ast: &AstArena,
-    typed: &TypedUnit,
-    interner: &Interner,
-) -> FastHashSet<(SymId, Span)> {
-    let mut exported = FastHashSet::default();
-    let mut work: Vec<(ExprId, bool)> = Vec::new();
-    for (eid, plan) in &typed.gen_table().loops {
-        if plan.is_loop
-            && let Some(Expr::Loop { body, .. }) = ast.expr(*eid)
-        {
-            work.push((*body, true));
-        }
-    }
-    while let Some((cur, is_top)) = work.pop() {
-        match ast.expr(cur) {
-            Some(Expr::Block { stmts, tail }) => {
-                for &sid in stmts {
-                    let sspan = ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
-                    match ast.stmt(sid) {
-                        Some(Stmt::Bind { targets, local, .. }) => {
-                            for target in targets {
-                                if let BindTarget::Name(sym) = *target
-                                    && ((is_top && !*local)
-                                        || primed_base_name(interner, sym).is_some())
-                                {
-                                    let _ = exported.insert((sym, sspan));
-                                }
-                            }
-                        }
-                        Some(Stmt::Expr(e)) => work.push((*e, false)),
-                        _ => {}
-                    }
-                }
-                if let Some(t) = tail {
-                    work.push((*t, false));
-                }
-            }
-            Some(Expr::If {
-                then_branch,
-                else_branch,
-                ..
-            }) => {
-                work.push((*then_branch, false));
-                if let Some(eb) = else_branch {
-                    work.push((*eb, false));
-                }
-            }
-            Some(Expr::Match { arms, .. }) => {
-                for arm in arms {
-                    work.push((arm.body, false));
-                }
-            }
-            _ => {}
-        }
-    }
-    exported
-}
-
 fn classify_loop_bind(
-    ctx: &ZirLowerer<'_>,
+    interner: &Interner,
     gv_idx_map: &FastHashMap<SymId, usize>,
     sl_idx_map: &FastHashMap<SymId, usize>,
     targets: &[BindTarget],
@@ -259,8 +307,8 @@ fn classify_loop_bind(
     let [BindTarget::Name(sym)] = targets else {
         return;
     };
-    if let Some(base_str) = primed_base_name(ctx.interner, *sym)
-        && let Some(base_sym) = ctx.interner.get(base_str)
+    if let Some(base_str) = primed_base_name(interner, *sym)
+        && let Some(base_sym) = interner.get(base_str)
         && let Some(&gv_idx) = gv_idx_map.get(&base_sym)
     {
         out.primed_updates.push(PrimedUpdateStmt {
@@ -293,7 +341,8 @@ enum PreOrderItem {
 /// `Stmt::Break` receives its exact `break_levels[break_idx]` and every primed
 /// update inside nested `if`/`else`/`block`/`match` arms is recorded once.
 fn scan_expr_breaks_and_updates(
-    ctx: &ZirLowerer<'_>,
+    ast: &zed_syntax::ast::AstArena,
+    interner: &Interner,
     plan: &GenLoopPlan,
     gv_idx_map: &FastHashMap<SymId, usize>,
     root: ExprId,
@@ -306,8 +355,8 @@ fn scan_expr_breaks_and_updates(
     while let Some(item) = stack.pop() {
         match item {
             PreOrderItem::Stmt(sid) => {
-                let sspan = ctx.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
-                match ctx.ast.stmt(sid) {
+                let sspan = ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
+                match ast.stmt(sid) {
                     Some(Stmt::Break) => {
                         let level = next_break_level(plan, break_idx);
                         out.break_stmt_levels.insert(sid, level);
@@ -322,8 +371,8 @@ fn scan_expr_breaks_and_updates(
                     Some(Stmt::Bind { targets, .. })
                         if let [BindTarget::Name(sym)] = targets.as_slice() =>
                     {
-                        if let Some(base_str) = primed_base_name(ctx.interner, *sym)
-                            && let Some(base_sym) = ctx.interner.get(base_str)
+                        if let Some(base_str) = primed_base_name(interner, *sym)
+                            && let Some(base_sym) = interner.get(base_str)
                             && let Some(&gv_idx) = gv_idx_map.get(&base_sym)
                             && gvs_seen.insert(gv_idx)
                         {
@@ -339,7 +388,7 @@ fn scan_expr_breaks_and_updates(
                     _ => {}
                 }
             }
-            PreOrderItem::Expr(cur) => match ctx.ast.expr(cur) {
+            PreOrderItem::Expr(cur) => match ast.expr(cur) {
                 Some(Expr::Block { stmts, tail }) => {
                     if let Some(t) = tail {
                         stack.push(PreOrderItem::Expr(*t));

@@ -1,4 +1,22 @@
-//! Block, lambda, and call translation helpers for [`KernelLowerer`].
+//! Block, lambda, call, and generation-loop translation helpers for [`KernelLowerer`].
+
+#![forbid(unsafe_code)]
+
+pub(crate) mod gen_loop;
+mod gen_loop_facets;
+mod gen_loop_init;
+mod gen_loop_inline;
+pub(crate) mod gen_loop_step;
+mod gen_loop_step_ops;
+pub(crate) mod gen_loop_tree;
+mod rec_kernel;
+mod rec_kernel_enter;
+mod rec_kernel_ops;
+
+pub(crate) use self::gen_loop::{
+    drain_kgen_frames, eval_karg, order_gen_callees_first, try_emit_top_faceted_bind,
+    try_enter_kgen_or_rec,
+};
 
 use zed_intern::SymId;
 use zed_kernel::{Term, TermId, Value};
@@ -84,6 +102,16 @@ fn push_kprefix_stmt(
     let sspan = ctx.ast.stmt_span(sid).unwrap_or(span);
     match stmt {
         Stmt::Bind { targets, value, .. } => {
+            if gen_loop::try_push_local_faceted_bind(
+                ctx,
+                &targets,
+                value,
+                sspan,
+                items,
+                stmt_chunks,
+            ) {
+                return Ok(());
+            }
             stmt_chunks.push(vec![
                 KStep::BindKStmt {
                     targets: targets.clone(),
@@ -401,8 +429,8 @@ pub(crate) fn finish_kcall(
     let bubbles = ctx.typed.call_arg_bubbles(call_id);
     let term = match kind {
         KCallKind::Direct(sym) => {
+            let callee = ctx.arena.alloc_spanned(Term::Var(sym), span);
             wrap_kcall_atom_bubbles(ctx, args, bubbles, span, |c, call_args| {
-                let callee = c.arena.alloc_spanned(Term::Var(sym), span);
                 Ok(c.arena.alloc_spanned(
                     Term::App {
                         callee,
@@ -454,27 +482,4 @@ fn raw_karg_sources(args: &[CallArg]) -> Vec<ArgSource> {
             }
         })
         .collect()
-}
-
-pub(crate) fn eval_karg(
-    ctx: &mut KernelLowerer<'_>,
-    src: ArgSource,
-    work: &mut Vec<KStep>,
-    vals: &mut Vec<TermId>,
-) -> Result<(), ElabError> {
-    match src {
-        ArgSource::Expr(e) | ArgSource::Default(e) => {
-            work.push(KStep::EnterExpr(e));
-            Ok(())
-        }
-        ArgSource::Pun { sym, span } => {
-            let synth = ctx
-                .scope_syms
-                .get(&sym)
-                .copied()
-                .ok_or(ElabError::UnresolvedBinding { name: sym, span })?;
-            vals.push(ctx.arena.alloc_spanned(Term::Var(synth), span));
-            Ok(())
-        }
-    }
 }

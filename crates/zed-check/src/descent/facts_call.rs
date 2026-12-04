@@ -38,6 +38,7 @@ impl BodyWalker<'_> {
             if let Some(&caller_local) = self.local_fn_stack.last() {
                 self.local_fn_edges.push((caller_local, target_def));
             }
+            self.check_callback_args(call_eid, args);
             return;
         }
         if self.spec.scc_members.contains(&target_def) {
@@ -48,6 +49,10 @@ impl BodyWalker<'_> {
         } else {
             self.out.external_callees.push(target_def);
         }
+        if let Some(recv_eid) = receiver {
+            self.check_callback_expr(recv_eid);
+        }
+        self.check_callback_args(call_eid, args);
     }
 
     pub(crate) fn record_indirect_call(&mut self, call_eid: ExprId) {
@@ -56,33 +61,84 @@ impl BodyWalker<'_> {
             .ast
             .expr_span(call_eid)
             .unwrap_or_else(Span::synthetic);
-        self.out.indirect_call.get_or_insert((call_eid, span));
+        if !self.out.indirect_calls.iter().any(|&(e, _)| e == call_eid) {
+            self.out.indirect_calls.push((call_eid, span));
+        }
         self.out.has_heap_alloc = true;
     }
 
-    pub(crate) fn check_callback_args(&mut self, args: &[CallArg]) {
-        for arg_eid in args.iter().filter_map(|a| a.value) {
-            if matches!(self.inputs.ast.expr(arg_eid), Some(Expr::Lambda { .. })) {
-                continue;
-            }
-            match self.inputs.resolved.expr_resolution(arg_eid) {
-                Some(Resolution::Single(d)) => self.record_callback_def(arg_eid, *d),
-                Some(Resolution::Overload(set_id)) => {
-                    if let Some(set) = self.inputs.resolved.overload_set(*set_id) {
-                        for &d in &set.candidates {
-                            self.record_callback_def(arg_eid, d);
-                        }
-                    }
-                }
-                _ if self.expr_may_be_fn(arg_eid) => self.record_indirect_call(arg_eid),
-                _ => {}
+    pub(crate) fn check_callback_args(&mut self, call_eid: ExprId, args: &[CallArg]) {
+        for (idx, arg) in args.iter().enumerate() {
+            if let Some(arg_eid) = arg.value {
+                self.check_callback_expr(arg_eid);
+            } else if let Some(label) = arg.label
+                && let Some(res) = self.inputs.resolved.call_arg_pun_resolution(call_eid, idx)
+            {
+                self.record_callback_res(call_eid, Some(label), res, None);
             }
         }
     }
 
-    fn record_callback_def(&mut self, arg_eid: ExprId, def_id: DefId) {
-        if self.spec.scc_members.contains(&def_id) {
+    fn check_callback_expr(&mut self, arg_eid: ExprId) {
+        let Some(expr) = self.inputs.ast.expr(arg_eid) else {
+            return;
+        };
+        if matches!(expr, Expr::Lambda { .. }) {
+            return;
+        }
+        let may_be_fn = self.expr_may_be_fn(arg_eid);
+        let name_sym = match expr {
+            Expr::Name(sym) => Some(*sym),
+            Expr::Field { .. } => None,
+            _ => {
+                if may_be_fn {
+                    self.record_indirect_call(arg_eid);
+                }
+                return;
+            }
+        };
+        if let Some(res) = self.inputs.resolved.expr_resolution(arg_eid) {
+            self.record_callback_res(arg_eid, name_sym, res, Some(may_be_fn));
+        } else if may_be_fn {
             self.record_indirect_call(arg_eid);
+        }
+    }
+
+    fn record_callback_res(
+        &mut self,
+        site_eid: ExprId,
+        sym: Option<SymId>,
+        res: &Resolution,
+        may_be_fn_override: Option<bool>,
+    ) {
+        match res {
+            Resolution::Single(d) => {
+                self.record_callback_def(site_eid, sym, *d, may_be_fn_override);
+            }
+            Resolution::Overload(set_id) => {
+                if let Some(set) = self.inputs.resolved.overload_set(*set_id) {
+                    for &d in &set.candidates {
+                        self.record_callback_def(site_eid, sym, d, may_be_fn_override);
+                    }
+                }
+            }
+            _ => {
+                if may_be_fn_override.unwrap_or(false) {
+                    self.record_indirect_call(site_eid);
+                }
+            }
+        }
+    }
+
+    fn record_callback_def(
+        &mut self,
+        site_eid: ExprId,
+        sym: Option<SymId>,
+        def_id: DefId,
+        may_be_fn_override: Option<bool>,
+    ) {
+        if self.spec.scc_members.contains(&def_id) {
+            self.record_indirect_call(site_eid);
         } else if self.local_fn_defs.contains(&def_id) {
             if let Some(&caller_local) = self.local_fn_stack.last() {
                 self.local_fn_edges.push((caller_local, def_id));
@@ -91,10 +147,17 @@ impl BodyWalker<'_> {
             if !sig.is_prelude {
                 self.out.external_callees.push(def_id);
             }
-        } else if matches!(self.inputs.ast.expr(arg_eid), Some(Expr::Name(s)) if self.lambda_syms.contains(s))
-        {
-        } else if self.expr_may_be_fn(arg_eid) {
-            self.record_indirect_call(arg_eid);
+        } else if sym.is_some_and(|s| self.lambda_syms.contains(&s)) {
+        } else {
+            let may_be_fn = may_be_fn_override.unwrap_or_else(|| {
+                self.env
+                    .def_types
+                    .get(def_id)
+                    .is_some_and(|&ty| self.env.arena.carriers(ty).contains(Carrier::Fn))
+            });
+            if may_be_fn {
+                self.record_indirect_call(site_eid);
+            }
         }
     }
 

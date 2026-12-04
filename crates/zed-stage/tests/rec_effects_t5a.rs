@@ -91,13 +91,13 @@ bad_div(n: int) -> int = bad_div(n + 1);
         })
     ));
 
-    // 4. @fuel(n) calling unproved diverging external callee fails closed!
+    // 4. @fuel(n) calling unproved diverging external callee fails closed upstream in zed-check!
     let d_inf = find_def(&staged.resolved, &interner, "fueled_calls_inf")?;
     assert!(matches!(
         staged.effects.get(d_inf).map(|e| &e.ending),
         Some(PublishedEndingVerdict::Unproved {
-            verify_error: Some(TerminationVerifyError::UnprovedExternalCallee { .. }),
-            ..
+            reason: Some(zed_check::CycleWitnessReason::UnprovedCallee { .. }),
+            verify_error: None,
         })
     ));
     Ok(())

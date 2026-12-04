@@ -335,6 +335,12 @@ fn enter_ctrl_or_call_expr(
         }
         Expr::Call { callee, args } => enter_call(ctx, eid, callee, &args, fact, span, work),
         Expr::MethodCall { receiver, args, .. } => {
+            if ctx.typed.rec_fold_plan(eid).is_some() || ctx.typed.rec_map_plan(eid).is_some() {
+                return Err(ElabError::UnsupportedExpr {
+                    kind: "recursive .fold/.map outside generation-aware lowering",
+                    span,
+                });
+            }
             enter_selected_call(ctx, eid, Some(receiver), &args, fact, span, work)
         }
         Expr::InfixCall { lhs, rhs, .. } => enter_infix_call(ctx, eid, lhs, rhs, fact, span, work),

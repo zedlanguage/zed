@@ -588,3 +588,66 @@ add_pt(p: Pt) -> AliasInt = p.x + p.y;
     let _ = SymId(0);
     Ok(())
 }
+
+#[test]
+fn wto_nested_inner_component_ever_changed_and_deep_chain_convergence() -> TestRes {
+    // (a) 2-function nested WTO `(a, (b))` where `b` has a self-loop and base case `42`:
+    //     `a()` MUST infer `int[42..=42]` (`<: int`), NEVER `never`!
+    let nested_src = r#"
+a() = b(1);
+b(n: int) = if n == 0 { 42 } else if n == 1 { b(0) } else { a() };
+use_a() -> int = a();
+"#;
+    let (interner, _parsed, resolved, mut typed) = check_ok(nested_src);
+    let a_def = find_def(&resolved, &interner, "a")?;
+    let b_def = find_def(&resolved, &interner, "b")?;
+    let a_ret = fn_ret_ty(&typed, a_def)?;
+    let b_ret = fn_ret_ty(&typed, b_def)?;
+    let i42 = typed.arena.int_singleton(Int::from(42i64));
+    assert_ne!(a_ret, typed.arena.never, "a() unsoundly typed as never");
+    assert_ne!(b_ret, typed.arena.never, "b() unsoundly typed as never");
+    assert!(is_subtype(&typed.arena, i42, a_ret)?);
+    assert!(is_subtype(&typed.arena, a_ret, typed.arena.int_ty)?);
+    assert!(is_subtype(&typed.arena, b_ret, typed.arena.int_ty)?);
+
+    // (b) 10-function bidirectional chain `c0 <-> c1 <-> ... <-> c9` with base case
+    //     only at `c9`, forming 9 nested Bourdoncle WTO components `(c0, (c1, ... (c8, c9)))`
+    //     requiring `> 8` WTO iterations and multi-level `ever_changed` propagation.
+    let deep_src = r#"
+c0(n: int) = c1(n);
+c1(n: int) = if n < 0 { c0(0) } else { c2(n) };
+c2(n: int) = if n < 0 { c1(0) } else { c3(n) };
+c3(n: int) = if n < 0 { c2(0) } else { c4(n) };
+c4(n: int) = if n < 0 { c3(0) } else { c5(n) };
+c5(n: int) = if n < 0 { c4(0) } else { c6(n) };
+c6(n: int) = if n < 0 { c5(0) } else { c7(n) };
+c7(n: int) = if n < 0 { c6(0) } else { c8(n) };
+c8(n: int) = if n < 0 { c7(0) } else { c9(n) };
+c9(n: int) = if n <= 0 { 42 } else { c8(n - 1) + 1 };
+use_c0(n: int) -> int = c0(n);
+"#;
+    let (di, _dp, dr, mut dt) = check_ok(deep_src);
+    let i42_dt = dt.arena.int_singleton(Int::from(42i64));
+    let ge42 = dt.arena.int_interval(Interval::at_least(Int::from(42i64)));
+    for idx in 0..=9 {
+        let name = format!("c{idx}");
+        let d = find_def(&dr, &di, &name)?;
+        let ret = fn_ret_ty(&dt, d)?;
+        assert_ne!(ret, dt.arena.never, "{name} truncated to never");
+        assert!(
+            is_subtype(&dt.arena, i42_dt, ret)?,
+            "{name} must contain base case 42"
+        );
+        assert!(is_subtype(&dt.arena, ret, ge42)?);
+    }
+    let c0_scc = dt
+        .rec_summary()
+        .fn_scc_of(find_def(&dr, &di, "c0")?)
+        .ok_or("missing c0 SCC")?;
+    assert!(
+        c0_scc.wto_iterations > 8,
+        "expected > 8 WTO iterations, got {}",
+        c0_scc.wto_iterations
+    );
+    Ok(())
+}

@@ -1,14 +1,15 @@
 //! Iterative alpha-normalized expression and statement hashing helpers
 //! backing [`crate::export_hash`].
 
+mod data;
+
 use zed_hash::Hasher;
 use zed_intern::{StringInterner, SymId};
-use zed_syntax::ast::{AstArena, BindTarget, CallArg, Expr, ExprId, Stmt, StmtId};
+use zed_syntax::ast::{AstArena, BindTarget, CallArg, Expr, ExprId, Stmt, StmtId, TypeId};
 
+use self::data::hash_step_expr_data;
 use crate::export_hash::{HashWork, LocalHashEnv};
-use crate::export_hash_gen::{
-    hash_indexed_def, hash_push, hash_step_expr_match_for, hash_stmt_initial, hash_with_facet_expr,
-};
+use crate::export_hash_gen::{hash_indexed_def, hash_push, hash_stmt_initial};
 use crate::export_hash_ty::{AlphaScope, hash_call_args, hash_lit, hash_sym_slice};
 
 pub(crate) fn hash_ident_ref(
@@ -88,27 +89,7 @@ pub(crate) fn hash_step_stmt(
             targets,
             ty,
             value,
-        } => {
-            h.write_tag(0x30);
-            if *local {
-                h.write_tag(0x37);
-            }
-            h.write_u64(u64::try_from(targets.len()).unwrap_or(u64::MAX));
-            h.write_bool(ty.is_some());
-            for t in targets.iter().rev() {
-                match t {
-                    BindTarget::Name(sym) => {
-                        h.write_tag(0x35);
-                        work.push(HashWork::BindLocal(*sym));
-                    }
-                    BindTarget::Wild => h.write_tag(0x36),
-                }
-            }
-            work.push(HashWork::Expr(*value));
-            if let Some(t) = ty {
-                work.push(HashWork::Type(*t));
-            }
-        }
+        } => hash_stmt_bind(*local, targets, *ty, *value, h, work),
         Stmt::Initial {
             target,
             value,
@@ -123,14 +104,6 @@ pub(crate) fn hash_step_stmt(
             h,
             work,
         ),
-        Stmt::While(e) => {
-            h.write_tag(0x39);
-            work.push(HashWork::Expr(*e));
-        }
-        Stmt::Until(e) => {
-            h.write_tag(0x3A);
-            work.push(HashWork::Expr(*e));
-        }
         Stmt::IndexedDef {
             name,
             keys,
@@ -139,6 +112,52 @@ pub(crate) fn hash_step_stmt(
         } => hash_indexed_def(
             0x3C, false, *name, keys, *value, boundaries, false, true, interner, h, work,
         ),
+        Stmt::Push { target, value } => {
+            hash_push(0x32, target, *value, interner, local_env, alpha, h, work);
+        }
+        other => hash_step_stmt_simple(other, h, work),
+    }
+}
+
+fn hash_stmt_bind(
+    local: bool,
+    targets: &[BindTarget],
+    ty: Option<TypeId>,
+    value: ExprId,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    h.write_tag(0x30);
+    if local {
+        h.write_tag(0x37);
+    }
+    h.write_u64(u64::try_from(targets.len()).unwrap_or(u64::MAX));
+    h.write_bool(ty.is_some());
+    for t in targets.iter().rev() {
+        match t {
+            BindTarget::Name(sym) => {
+                h.write_tag(0x35);
+                work.push(HashWork::BindLocal(*sym));
+            }
+            BindTarget::Wild => h.write_tag(0x36),
+        }
+    }
+    work.push(HashWork::Expr(value));
+    if let Some(t) = ty {
+        work.push(HashWork::Type(t));
+    }
+}
+
+fn hash_step_stmt_simple(stmt: &Stmt, h: &mut Hasher, work: &mut Vec<HashWork>) {
+    match stmt {
+        Stmt::While(e) => {
+            h.write_tag(0x39);
+            work.push(HashWork::Expr(*e));
+        }
+        Stmt::Until(e) => {
+            h.write_tag(0x3A);
+            work.push(HashWork::Expr(*e));
+        }
         Stmt::Break => h.write_tag(0x3B),
         Stmt::Return(exprs) => {
             h.write_tag(0x31);
@@ -146,9 +165,6 @@ pub(crate) fn hash_step_stmt(
             for &e in exprs.iter().rev() {
                 work.push(HashWork::Expr(e));
             }
-        }
-        Stmt::Push { target, value } => {
-            hash_push(0x32, target, *value, interner, local_env, alpha, h, work);
         }
         Stmt::Expr(e) => {
             h.write_tag(0x33);
@@ -158,7 +174,11 @@ pub(crate) fn hash_step_stmt(
             h.write_tag(0x34);
             work.push(HashWork::Decl(*d));
         }
-        Stmt::Error => h.write_tag(0x3F),
+        Stmt::Error
+        | Stmt::Bind { .. }
+        | Stmt::Initial { .. }
+        | Stmt::IndexedDef { .. }
+        | Stmt::Push { .. } => h.write_tag(0x3F),
     }
 }
 
@@ -289,6 +309,46 @@ fn hash_step_expr_ops(
             hash_call_args(args, interner, h, work);
             work.push(HashWork::Expr(*callee));
         }
+        Expr::MethodCall { .. }
+        | Expr::MutMethodCall { .. }
+        | Expr::Field { .. }
+        | Expr::SafeField { .. } => {
+            hash_step_expr_member_ops(arena, expr, interner, local_env, alpha, h, work);
+        }
+        Expr::Index { receiver, index } => {
+            h.write_tag(0x51);
+            work.push(HashWork::Expr(*index));
+            work.push(HashWork::Expr(*receiver));
+        }
+        Expr::InfixCall { op, lhs, rhs } => {
+            h.write_tag(0x52);
+            hash_ident_ref(*op, interner, local_env, alpha, h);
+            work.push(HashWork::Expr(*rhs));
+            work.push(HashWork::Expr(*lhs));
+        }
+        Expr::ReadFacet { receiver, facet } => {
+            h.write_tag(0x53);
+            h.write_str(interner.resolve_or_empty(*facet));
+            work.push(HashWork::Expr(*receiver));
+        }
+        Expr::OpFunc(op) => {
+            h.write_tag(0x54);
+            h.write_u8(*op as u8);
+        }
+        other => hash_step_expr_data(other, interner, h, work),
+    }
+}
+
+fn hash_step_expr_member_ops(
+    arena: &AstArena,
+    expr: &Expr,
+    interner: &StringInterner,
+    local_env: &LocalHashEnv<'_>,
+    alpha: &AlphaScope,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    match expr {
         Expr::MethodCall {
             receiver,
             method,
@@ -324,159 +384,6 @@ fn hash_step_expr_ops(
         Expr::SafeField { receiver, field } => hash_member_access(
             arena, 0x6E, 0x50, *receiver, *field, None, interner, local_env, alpha, h, work,
         ),
-        Expr::Index { receiver, index } => {
-            h.write_tag(0x51);
-            work.push(HashWork::Expr(*index));
-            work.push(HashWork::Expr(*receiver));
-        }
-        Expr::InfixCall { op, lhs, rhs } => {
-            h.write_tag(0x52);
-            hash_ident_ref(*op, interner, local_env, alpha, h);
-            work.push(HashWork::Expr(*rhs));
-            work.push(HashWork::Expr(*lhs));
-        }
-        Expr::ReadFacet { receiver, facet } => {
-            h.write_tag(0x53);
-            h.write_str(interner.resolve_or_empty(*facet));
-            work.push(HashWork::Expr(*receiver));
-        }
-        Expr::OpFunc(op) => {
-            h.write_tag(0x54);
-            h.write_u8(*op as u8);
-        }
-        other => hash_step_expr_data(other, interner, h, work),
-    }
-}
-
-fn hash_step_expr_data(
-    expr: &Expr,
-    interner: &StringInterner,
-    h: &mut Hasher,
-    work: &mut Vec<HashWork>,
-) {
-    match expr {
-        Expr::Tuple(items) => {
-            h.write_tag(0x55);
-            h.write_u64(u64::try_from(items.len()).unwrap_or(u64::MAX));
-            for &e in items.iter().rev() {
-                work.push(HashWork::Expr(e));
-            }
-        }
-        Expr::Array(items) => {
-            h.write_tag(0x56);
-            h.write_u64(u64::try_from(items.len()).unwrap_or(u64::MAX));
-            for &e in items.iter().rev() {
-                work.push(HashWork::Expr(e));
-            }
-        }
-        Expr::Record(fields) => {
-            h.write_tag(0x57);
-            h.write_u64(u64::try_from(fields.len()).unwrap_or(u64::MAX));
-            for f in fields.iter().rev() {
-                h.write_str(interner.resolve_or_empty(f.name));
-                if let Some(v) = f.value {
-                    work.push(HashWork::Expr(v));
-                } else {
-                    work.push(HashWork::NameRef(f.name));
-                }
-            }
-        }
-        Expr::Display(display) => match display {
-            zed_syntax::ast::DisplayExpr::Empty => h.write_tag(0x5A),
-            zed_syntax::ast::DisplayExpr::Set(items) => {
-                h.write_tag(0x5B);
-                h.write_u64(u64::try_from(items.len()).unwrap_or(u64::MAX));
-                for &e in items.iter().rev() {
-                    work.push(HashWork::Expr(e));
-                }
-            }
-            zed_syntax::ast::DisplayExpr::Map(entries) => {
-                h.write_tag(0x5C);
-                h.write_u64(u64::try_from(entries.len()).unwrap_or(u64::MAX));
-                for &(k, v) in entries.iter().rev() {
-                    work.push(HashWork::Expr(v));
-                    work.push(HashWork::Expr(k));
-                }
-            }
-        },
-        Expr::Is { expr, negated, ty } => {
-            h.write_tag(0x58);
-            h.write_bool(*negated);
-            work.push(HashWork::Type(*ty));
-            work.push(HashWork::Expr(*expr));
-        }
-        Expr::Range { start, kind, end } => {
-            h.write_tag(0x59);
-            h.write_u8(*kind as u8);
-            h.write_bool(end.is_some());
-            if let Some(e) = end {
-                work.push(HashWork::Expr(*e));
-            }
-            work.push(HashWork::Expr(*start));
-        }
-        Expr::With { base, updates } => {
-            h.write_tag(0x5A);
-            h.write_u64(u64::try_from(updates.len()).unwrap_or(u64::MAX));
-            for u in updates.iter().rev() {
-                hash_sym_slice(&u.path, interner, h);
-                work.push(HashWork::Expr(u.value));
-            }
-            work.push(HashWork::Expr(*base));
-        }
-        Expr::WithFacet { base, facet, args } => {
-            hash_with_facet_expr(*base, *facet, args, interner, h, work);
-        }
-        other => hash_step_expr_ctrl(other, h, work),
-    }
-}
-
-fn hash_step_expr_ctrl(expr: &Expr, h: &mut Hasher, work: &mut Vec<HashWork>) {
-    match expr {
-        Expr::Block { stmts, tail } => {
-            h.write_tag(0x5B);
-            h.write_u64(u64::try_from(stmts.len()).unwrap_or(u64::MAX));
-            h.write_bool(tail.is_some());
-            work.push(HashWork::PopScope);
-            if let Some(t) = tail {
-                work.push(HashWork::Expr(*t));
-            }
-            for &s in stmts.iter().rev() {
-                work.push(HashWork::Stmt(s));
-            }
-            work.push(HashWork::PushScope);
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            h.write_tag(0x5C);
-            h.write_bool(else_branch.is_some());
-            if let Some(e) = else_branch {
-                work.push(HashWork::Expr(*e));
-            }
-            work.push(HashWork::Expr(*then_branch));
-            work.push(HashWork::Expr(*cond));
-        }
-        Expr::Lambda { params, body } => {
-            h.write_tag(0x5D);
-            h.write_u64(u64::try_from(params.len()).unwrap_or(u64::MAX));
-            work.push(HashWork::PopScope);
-            work.push(HashWork::Expr(*body));
-            for p in params.iter().rev() {
-                h.write_bool(p.positional);
-                h.write_bool(p.ty.is_some());
-                h.write_bool(p.default.is_some());
-                work.push(HashWork::BindLocal(p.name));
-                if let Some(d) = p.default {
-                    work.push(HashWork::Expr(d));
-                }
-                if let Some(t) = p.ty {
-                    work.push(HashWork::Type(t));
-                }
-            }
-            work.push(HashWork::PushScope);
-        }
-        other => hash_step_expr_match_for(other, h, work),
+        _ => {}
     }
 }

@@ -246,12 +246,20 @@ impl LoopWalker<'_> {
         }
     }
 
-    fn record_stop(&mut self, kind: StopKind, stmt: StmtId, cond: Option<ExprId>, span: Span) {
+    fn record_stop(
+        &mut self,
+        kind: StopKind,
+        stmt: StmtId,
+        cond: Option<ExprId>,
+        span: Span,
+        unconditional: bool,
+    ) {
         self.summary.stops.push(StopSite {
             kind,
             stmt,
             cond,
             span,
+            unconditional,
         });
     }
 
@@ -277,19 +285,19 @@ impl LoopWalker<'_> {
             } => self.visit_initial(id, target, *value, *carry_forward, span, in_nested_for),
             Stmt::While(cond) => {
                 if !in_nested_for {
-                    self.record_stop(StopKind::While, id, Some(*cond), span);
+                    self.record_stop(StopKind::While, id, Some(*cond), span, top_level);
                 }
                 self.push_expr(*cond, in_nested_for);
             }
             Stmt::Until(cond) => {
                 if !in_nested_for {
-                    self.record_stop(StopKind::Until, id, Some(*cond), span);
+                    self.record_stop(StopKind::Until, id, Some(*cond), span, top_level);
                 }
                 self.push_expr(*cond, in_nested_for);
             }
             Stmt::Break => {
                 if !in_nested_for {
-                    self.record_stop(StopKind::Break, id, None, span);
+                    self.record_stop(StopKind::Break, id, None, span, top_level);
                 }
             }
             Stmt::IndexedDef {

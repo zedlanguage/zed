@@ -23,8 +23,6 @@ use super::widen::widen_type;
 
 /// Exact unrolling steps before deterministic widening engages at WTO heads.
 const UNROLL_STEPS: usize = 2;
-/// Hard safety cap on WTO head iterations (carrier lattice height <= 4).
-const MAX_WTO_HEAD_ITERS: usize = 8;
 
 /// Checks all top-level declarations in callee-first Tarjan SCC order.
 pub(crate) fn check_ordered_decl_sccs(
@@ -71,8 +69,13 @@ fn check_recursive_decl_scc(
     };
 
     run_wto_fixpoint(env, inputs, &wto, &members_meta, &mut state);
-
-    run_final_narrowing_pass(env, inputs, &members_meta, &state.cur_tys);
+    run_final_narrowing_pass(
+        env,
+        inputs,
+        &members_meta,
+        &state.cur_tys,
+        &mut state.widened,
+    );
     record_fn_scc_info(
         env,
         &members_meta,
@@ -95,29 +98,29 @@ fn collect_scc_members(
     top_decls: &[DeclId],
     decl_indices: &[usize],
 ) -> Vec<SccMember> {
-    let mut out = Vec::with_capacity(decl_indices.len());
-    for &idx in decl_indices {
-        let raw_id = top_decls[idx];
-        let mut inner = raw_id;
-        while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(inner) {
-            inner = *decl;
-        }
-        let def_id = inputs.resolved.decl_def(inner);
-        let (is_callable, is_unannotated) = match inputs.ast.decl(inner) {
-            Some(Decl::Function { ret_ty, .. } | Decl::Method { ret_ty, .. }) => {
-                (true, ret_ty.is_none())
+    decl_indices
+        .iter()
+        .map(|&idx| {
+            let raw_id = top_decls[idx];
+            let mut inner = raw_id;
+            while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(inner) {
+                inner = *decl;
             }
-            Some(Decl::Bind { ty, .. }) => (false, ty.is_none()),
-            _ => (false, false),
-        };
-        out.push(SccMember {
-            decl_id: raw_id,
-            def_id,
-            is_callable,
-            is_unannotated,
-        });
-    }
-    out
+            let (is_callable, is_unannotated) = match inputs.ast.decl(inner) {
+                Some(Decl::Function { ret_ty, .. } | Decl::Method { ret_ty, .. }) => {
+                    (true, ret_ty.is_none())
+                }
+                Some(Decl::Bind { ty, .. }) => (false, ty.is_none()),
+                _ => (false, false),
+            };
+            SccMember {
+                decl_id: raw_id,
+                def_id: inputs.resolved.decl_def(inner),
+                is_callable,
+                is_unannotated,
+            }
+        })
+        .collect()
 }
 
 /// Builds the intra-SCC dataflow graph (`callee -> caller` so updated callee
@@ -153,14 +156,11 @@ fn init_unannotated_bottoms(
     inputs: &CheckInputs<'_>,
     members: &[SccMember],
 ) -> Vec<TypeId> {
-    let never = env.arena.never;
     let mut cur = vec![env.arena.any; members.len()];
-    for (i, m) in members.iter().enumerate() {
-        if m.is_unannotated
-            && let Some(def_id) = m.def_id
-        {
-            cur[i] = never;
-            install_member_type(env, inputs, *m, def_id, never);
+    for (i, &m) in members.iter().enumerate() {
+        if let Some(def_id) = m.def_id.filter(|_| m.is_unannotated) {
+            cur[i] = env.arena.never;
+            install_member_type(env, inputs, m, def_id, env.arena.never);
         }
     }
     cur
@@ -194,7 +194,7 @@ struct CompFrame<'a> {
     body: &'a [WtoElem],
     next_child: usize,
     changed_in_round: bool,
-    rounds: usize,
+    ever_changed: bool,
 }
 
 struct WtoState {
@@ -242,6 +242,7 @@ fn run_wto_fixpoint(
                     let ch = eval_and_update_member(env, inputs, members, v.index(), false, state);
                     if ch && let Some(parent) = stack.last_mut() {
                         parent.changed_in_round = true;
+                        parent.ever_changed = true;
                     }
                 }
                 WtoElem::Component { head, body } => {
@@ -253,7 +254,7 @@ fn run_wto_fixpoint(
                         body,
                         next_child: 0,
                         changed_in_round: ch,
-                        rounds: 1,
+                        ever_changed: ch,
                     });
                 }
             }
@@ -270,19 +271,28 @@ fn step_comp_end(
 ) {
     if let Some(frame) = stack.last_mut() {
         let h = frame.head;
-        if frame.changed_in_round && frame.rounds < MAX_WTO_HEAD_ITERS {
+        if frame.changed_in_round {
             state.total_iters += 1;
-            frame.rounds += 1;
             let ch = eval_and_update_member(env, inputs, members, h, true, state);
             frame.next_child = 0;
             frame.changed_in_round = ch;
+            frame.ever_changed |= ch;
         } else {
-            let any_ch = frame.changed_in_round;
+            let any_ch = frame.ever_changed;
             stack.pop();
             if any_ch && let Some(parent) = stack.last_mut() {
                 parent.changed_in_round = true;
+                parent.ever_changed = true;
             }
         }
+    }
+}
+
+fn read_member_ty(env: &TypeEnv, member: SccMember, def_id: DefId) -> Option<TypeId> {
+    if member.is_callable {
+        env.fn_sigs.get(&def_id).map(|s| s.ret_ty)
+    } else {
+        env.def_types.get(def_id).copied()
     }
 }
 
@@ -297,28 +307,14 @@ fn eval_and_update_member(
     let Some(&member) = members.get(idx) else {
         return false;
     };
-    if !member.is_unannotated {
-        return false;
-    }
-    let Some(def_id) = member.def_id else {
+    let Some(def_id) = member.def_id.filter(|_| member.is_unannotated) else {
         return false;
     };
-
     let prev = state.cur_tys[idx];
     let saved_ret = env.fn_sigs.get(&def_id).map(|s| s.ret_ty);
     let mark = env.begin_tx();
     check_top_decl(env, inputs, member.decl_id);
-    let computed = if member.is_callable {
-        env.fn_sigs
-            .get(&def_id)
-            .map(|s| s.ret_ty)
-            .unwrap_or(env.arena.never)
-    } else {
-        env.def_types
-            .get(def_id)
-            .copied()
-            .unwrap_or(env.arena.never)
-    };
+    let computed = read_member_ty(env, member, def_id).unwrap_or(env.arena.never);
     env.rollback_tx(mark);
     if let Some(orig) = saved_ret
         && let Some(sig) = env.fn_sigs.get_mut(&def_id)
@@ -348,43 +344,95 @@ fn eval_and_update_member(
     true
 }
 
-/// Runs one clean checking pass at the converged post-fixpoint so diagnostics,
-/// `expr_types`, `selected_calls`, and narrowed types are emitted exactly once
-/// with zero order-dependent drift across mutual callers.
+/// Runs one clean checking pass at a verified post-fixpoint so diagnostics,
+/// `expr_types`, `selected_calls`, and narrowed types are emitted once with
+/// zero order-dependent drift, widening monotonically if any rechecked body
+/// exceeds its candidate type (`rechecked_ty <: candidate`).
 fn run_final_narrowing_pass(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     members: &[SccMember],
     stabilized: &[TypeId],
+    widened: &mut bool,
 ) {
+    let mut candidate: Vec<TypeId> = stabilized.to_vec();
+    let mut step = 0usize;
+    loop {
+        let mark = env.begin_tx();
+        let (narrowed_out, all_sound) = check_against_candidate(env, inputs, members, &candidate);
+        if all_sound {
+            env.commit_tx(mark);
+            for (i, &m) in members.iter().enumerate() {
+                if m.is_unannotated
+                    && let Some(def_id) = m.def_id
+                {
+                    let publish_ty = if step == 0 {
+                        narrowed_out[i].unwrap_or(candidate[i])
+                    } else {
+                        candidate[i]
+                    };
+                    install_member_type(env, inputs, m, def_id, publish_ty);
+                }
+            }
+            return;
+        }
+        env.rollback_tx(mark);
+        *widened = true;
+        widen_unsound_candidates(env, inputs, members, &narrowed_out, &mut candidate, step);
+        step += 1;
+    }
+}
+
+fn check_against_candidate(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    members: &[SccMember],
+    candidate: &[TypeId],
+) -> (Vec<Option<TypeId>>, bool) {
     let mut narrowed_out: Vec<Option<TypeId>> = vec![None; members.len()];
+    let mut all_sound = true;
     for (i, &m) in members.iter().enumerate() {
         check_top_decl(env, inputs, m.decl_id);
         if m.is_unannotated
             && let Some(def_id) = m.def_id
         {
-            let got = if m.is_callable {
-                env.fn_sigs.get(&def_id).map(|s| s.ret_ty)
-            } else {
-                env.def_types.get(def_id).copied()
-            };
+            let got = read_member_ty(env, m, def_id);
+            if let Some(final_ty) = got
+                && !is_subtype(&env.arena, final_ty, candidate[i]).unwrap_or(false)
+            {
+                all_sound = false;
+            }
             narrowed_out[i] = got;
-            // Keep stabilized post-fixpoint visible while checking remaining SCC siblings.
-            install_member_type(env, inputs, m, def_id, stabilized[i]);
+            install_member_type(env, inputs, m, def_id, candidate[i]);
         }
     }
+    (narrowed_out, all_sound)
+}
+
+fn widen_unsound_candidates(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    members: &[SccMember],
+    narrowed_out: &[Option<TypeId>],
+    candidate: &mut [TypeId],
+    step: usize,
+) {
+    let widen_round = step.saturating_sub(1);
     for (i, &m) in members.iter().enumerate() {
-        if m.is_unannotated
-            && let Some(def_id) = m.def_id
-            && let Some(final_ty) = narrowed_out[i]
+        let Some(def_id) = m.def_id.filter(|_| m.is_unannotated) else {
+            continue;
+        };
+        if let Some(final_ty) = narrowed_out[i]
+            && !is_subtype(&env.arena, final_ty, candidate[i]).unwrap_or(false)
         {
-            let chosen = if is_subtype(&env.arena, final_ty, stabilized[i]).unwrap_or(false) {
-                final_ty
+            let joined = env.arena.union([candidate[i], final_ty]);
+            candidate[i] = if step == 0 {
+                joined
             } else {
-                stabilized[i]
+                widen_type(&mut env.arena, candidate[i], joined, widen_round)
             };
-            install_member_type(env, inputs, m, def_id, chosen);
         }
+        install_member_type(env, inputs, m, def_id, candidate[i]);
     }
 }
 
@@ -405,4 +453,47 @@ fn record_fn_scc_info(
         wto_iterations,
         widened,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_intern::Interner;
+    use zed_num::Int;
+    use zed_resolve::{DefId, resolve_unit};
+    use zed_span::FileId;
+    use zed_syntax::parse_module;
+    use zed_types::is_subtype;
+
+    use super::{collect_scc_members, init_unannotated_bottoms, run_final_narrowing_pass};
+    use crate::{env::TypeEnv, infer::CheckInputs, standard_prelude_with_collections};
+
+    #[test]
+    fn final_narrowing_pass_widens_underapproximated_candidate() {
+        let src = "cond: bool;\ngrow = if cond { 42 } else { grow + 1 };";
+        let mut interner = Interner::new();
+        let parsed = parse_module(FileId(0), src, &mut interner);
+        let prelude = standard_prelude_with_collections(&mut interner);
+        let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+        let mut env = TypeEnv::new(&resolved, &mut interner);
+        if let Some(c_def) = resolved.decl_def(parsed.top_decls[0]) {
+            env.set_def_type(c_def, env.arena.bool_ty);
+        }
+        let inputs = CheckInputs {
+            ast: &parsed.arena,
+            resolved: &resolved,
+            interner: &interner,
+            source: Some(src),
+        };
+        let members = collect_scc_members(&inputs, &parsed.top_decls, &[1]);
+        let bottoms = init_unannotated_bottoms(&mut env, &inputs, &members);
+        let mut widened = false;
+        run_final_narrowing_pass(&mut env, &inputs, &members, &bottoms, &mut widened);
+        assert!(widened);
+        let got = env
+            .def_types
+            .get(members[0].def_id.unwrap_or(DefId(0)))
+            .copied();
+        let i42 = env.arena.int_singleton(Int::from(42i64));
+        assert!(is_subtype(&env.arena, i42, got.unwrap_or(env.arena.never)).unwrap_or(false));
+    }
 }

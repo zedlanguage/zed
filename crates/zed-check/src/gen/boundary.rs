@@ -2,9 +2,17 @@
 //! multi-dimensional `#assertEmpty` UTVPI checks for `loop` generations and
 //! `IndexedDef` families (`design/03-04 §4.1–§4.2`).
 
+#[path = "boundary_boxes.rs"]
+mod boundary_boxes;
+#[path = "boundary_sym.rs"]
+pub(crate) mod boundary_sym;
+
 use zed_domains::{UtvpiConstraint, UtvpiSolution, UtvpiSolver, VarId};
+use zed_ds::radix_sort_by_u64;
 use zed_num::Int;
 use zed_span::Span;
+
+pub use self::boundary_boxes::{MultiDimBoxCollision, check_multi_dim_boundary_collisions};
 
 /// Inclusive 1D integer boundary interval `[lo, hi]` declared by an `initial`
 /// statement or `IndexedDef` `with` clause.
@@ -159,10 +167,17 @@ fn merge_1d_boundaries(boundaries: &[Boundary1D]) -> Vec<(i64, i64)> {
     if spans.is_empty() {
         return spans;
     }
+    // Exact tie-breaking equivalence (`A(x) == B(x)`, `RUST_STANDARDS.md` Rule 15):
+    // `bias_i64(v) = (v as u64) ^ (1 << 63)` is a strictly increasing bijection
+    // from `i64` onto `u64`. `zed_ds::radix_sort_by_u64` is a stable LSD sort, so
+    // sorting stably by `bias_i64(hi)` then `bias_i64(lo)` yields the exact same
+    // total order (preserving input order on equal `(lo, hi)`) as stable
+    // `spans.sort_by_key(|&(lo, hi)| (lo, hi))`.
     if spans.len() >= 256 {
-        radix_sort_spans_by_lo(&mut spans);
+        radix_sort_by_u64(&mut spans, |&(_, hi)| bias_i64(hi));
+        radix_sort_by_u64(&mut spans, |&(lo, _)| bias_i64(lo));
     } else {
-        spans.sort_unstable();
+        spans.sort_by_key(|&(lo, hi)| (lo, hi));
     }
     let mut merged = Vec::with_capacity(spans.len());
     let mut cur = spans[0];
@@ -180,34 +195,9 @@ fn merge_1d_boundaries(boundaries: &[Boundary1D]) -> Vec<(i64, i64)> {
     merged
 }
 
-/// Strictly `O(B)` 8-bit LSB radix sort on `(lo, hi)` by signed `lo` key,
-/// skipping constant byte lanes for optimal cache and PMU scaling.
-fn radix_sort_spans_by_lo(spans: &mut Vec<(i64, i64)>) {
-    let n = spans.len();
-    let mut scratch = vec![(0i64, 0i64); n];
-    for shift in (0..64u32).step_by(8) {
-        let mut counts = [0usize; 256];
-        for &(lo, _) in spans.iter() {
-            let key = lo.cast_unsigned() ^ (1u64 << 63);
-            counts[((key >> shift) & 0xFF) as usize] += 1;
-        }
-        if counts.contains(&n) {
-            continue;
-        }
-        let mut offset = 0usize;
-        for c in &mut counts {
-            let old = *c;
-            *c = offset;
-            offset += old;
-        }
-        for &item in spans.iter() {
-            let key = item.0.cast_unsigned() ^ (1u64 << 63);
-            let bucket = ((key >> shift) & 0xFF) as usize;
-            scratch[counts[bucket]] = item;
-            counts[bucket] += 1;
-        }
-        std::mem::swap(spans, &mut scratch);
-    }
+#[inline]
+const fn bias_i64(v: i64) -> u64 {
+    v.cast_unsigned() ^ (1u64 << 63)
 }
 
 fn first_uncovered_index(merged: &[(i64, i64)], lo: i64, hi: i64) -> Option<i64> {
@@ -279,7 +269,7 @@ fn check_single_multi_dim_read(
     if dims == 0 || dims != read.offsets.len() {
         return MultiDimObligation {
             span: read.span,
-            discharged: true,
+            discharged: false,
             counterexample: None,
         };
     }

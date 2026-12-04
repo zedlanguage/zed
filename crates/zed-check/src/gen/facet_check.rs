@@ -93,13 +93,20 @@ pub(crate) fn finish_read_facet(
         return;
     }
 
-    let facet_name = inputs.interner.resolve(facet).unwrap_or("");
     let loop_expr = resolve_loop_plan_expr(env, inputs, receiver);
-    match facet_name {
+    match inputs.interner.resolve(facet).unwrap_or("") {
         "len" => finish_len_facet(env, id, loop_expr, vals),
         "frames" => finish_frames_facet(env, id, loop_expr, span, vals),
         _ => record(env, id, env.arena.any, vals),
     }
+}
+
+pub(crate) fn is_loop_facet_receiver(
+    env: &TypeEnv,
+    inputs: &CheckInputs<'_>,
+    receiver: ExprId,
+) -> bool {
+    resolve_loop_plan_expr(env, inputs, receiver).is_some()
 }
 
 fn finish_len_facet(
@@ -144,6 +151,7 @@ fn finish_frames_facet(
         }
         let frame_ty = plan.frame_ty;
         let exact_const = plan.step_count.exact_const;
+        let finite = plan.step_count.has_upper_bound || explicit_bound.is_some();
         if need_err {
             emit_gen_error(
                 env,
@@ -152,32 +160,32 @@ fn finish_frames_facet(
                 "runtime `::frames` read on a loop with no proven upper step bound requires `with bound(n)`".to_owned(),
             );
         }
-        let key_ty = frames_domain_type(env, exact_const, explicit_bound);
-        env.arena.morphism(key_ty, frame_ty, false)
+        if let Some(n) = exact_const {
+            let dom = frames_exact_domain(env, n, explicit_bound);
+            env.arena.bounded_morphism(dom, dom, frame_ty, true)
+        } else {
+            let perm = env.arena.int_interval(Interval::at_least(Int::zero()));
+            env.arena
+                .bounded_morphism(env.arena.never, perm, frame_ty, finite)
+        }
     } else {
-        let key_ty = env.arena.int_interval(Interval::at_least(Int::zero()));
-        env.arena.morphism(key_ty, env.arena.any_struct, false)
+        let perm = env.arena.int_interval(Interval::at_least(Int::zero()));
+        env.arena
+            .bounded_morphism(env.arena.never, perm, env.arena.any_struct, false)
     };
     record(env, id, ty, vals);
 }
 
-fn frames_domain_type(
-    env: &mut TypeEnv,
-    exact_len: Option<u64>,
-    explicit_bound: Option<u64>,
-) -> TypeId {
-    if let Some(n) = exact_len {
-        let lo = explicit_bound.map_or(0u64, |b| n.saturating_sub(b));
-        if n == 0 || lo >= n {
-            return env.arena.never;
-        }
-        let hi = n.saturating_sub(1);
-        return env.arena.int_interval(Interval::closed(
-            Bound::Finite(Int::from(lo)),
-            Bound::Finite(Int::from(hi)),
-        ));
+fn frames_exact_domain(env: &mut TypeEnv, exact_len: u64, explicit_bound: Option<u64>) -> TypeId {
+    let lo = explicit_bound.map_or(0u64, |b| exact_len.saturating_sub(b));
+    if exact_len == 0 || lo >= exact_len {
+        return env.arena.never;
     }
-    env.arena.int_interval(Interval::at_least(Int::zero()))
+    let hi = exact_len.saturating_sub(1);
+    env.arena.int_interval(Interval::closed(
+        Bound::Finite(Int::from(lo)),
+        Bound::Finite(Int::from(hi)),
+    ))
 }
 
 fn resolve_loop_plan_expr(

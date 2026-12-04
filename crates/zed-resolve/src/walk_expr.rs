@@ -3,13 +3,14 @@
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, BindTarget, CallArg, ElseArm, Expr, ExprId, FieldUpdate, MatchArm, Param, RecordField,
-    Stmt, StmtId, TypeId,
+    Annot, BindTarget, CallArg, Expr, ExprId, FieldUpdate, RecordField, Stmt, StmtId, TypeId,
 };
 
 use crate::model::{Resolution, ResolveError, ScopeKind, UnitId};
 use crate::walk::{PunSite, WalkCtx, Work};
-use crate::walk_gen::{push_for, push_indexed_def, push_initial, push_loop};
+use crate::walk_gen::{
+    push_display_expr, push_else, push_for, push_indexed_def, push_initial, push_lambda, push_match,
+};
 
 impl WalkCtx<'_> {
     pub(crate) fn step_stmt(&mut self, id: StmtId, work: &mut Vec<Work>) {
@@ -19,19 +20,16 @@ impl WalkCtx<'_> {
         let span = self.arena.stmt_span(id).unwrap_or_else(Span::synthetic);
         match stmt {
             Stmt::Bind {
-                targets, ty, value, ..
+                local,
+                targets,
+                ty,
+                value,
             } => {
-                for target in targets.iter().rev() {
-                    work.push(Work::BindLocal {
-                        target: *target,
-                        span,
-                        must_read: true,
-                    });
-                }
-                work.push(Work::Expr(*value));
-                if let Some(ty_id) = ty {
-                    work.push(Work::Type(*ty_id));
-                }
+                let local_flag = *local;
+                let targets_vec = targets.clone();
+                let ty_opt = *ty;
+                let val_expr = *value;
+                self.push_scoped_bind(local_flag, &targets_vec, ty_opt, val_expr, true, span, work);
             }
             Stmt::Initial { target, value, .. } => push_initial(target, *value, span, work),
             Stmt::While(cond) | Stmt::Until(cond) => work.push(Work::Expr(*cond)),
@@ -49,10 +47,35 @@ impl WalkCtx<'_> {
                 self.check_push_target_root(&target.path, span);
             }
             Stmt::Expr(expr) => work.push(Work::Expr(*expr)),
-            Stmt::Decl(decl) => work.push(Work::Decl {
-                id: *decl,
-                is_top: false,
-            }),
+            Stmt::Decl(decl) => {
+                if let Some(zed_syntax::ast::Decl::Bind {
+                    local,
+                    targets,
+                    ty,
+                    value,
+                }) = self.arena.decl(*decl)
+                {
+                    let dspan = self.arena.decl_span(*decl).unwrap_or(span);
+                    let local_flag = *local;
+                    let targets_vec = targets.clone();
+                    let ty_opt = *ty;
+                    let val_expr = *value;
+                    self.push_scoped_bind(
+                        local_flag,
+                        &targets_vec,
+                        ty_opt,
+                        val_expr,
+                        true,
+                        dspan,
+                        work,
+                    );
+                } else {
+                    work.push(Work::Decl {
+                        id: *decl,
+                        is_top: false,
+                    });
+                }
+            }
         }
     }
 
@@ -132,7 +155,7 @@ impl WalkCtx<'_> {
             Expr::Else { expr, arms } => push_else(*expr, arms, work),
             Expr::Match { scrutinee, arms } => push_match(*scrutinee, arms, work),
             Expr::For { gens, guard, body } => push_for(gens, *guard, *body, span, work),
-            Expr::Loop { step_var, body } => push_loop(*step_var, *body, span, work),
+            Expr::Loop { step_var, body } => self.step_loop_expr(*step_var, *body, span, work),
         }
     }
 
@@ -140,18 +163,6 @@ impl WalkCtx<'_> {
         if !self.env.in_method() {
             self.errors.push(ResolveError::InvalidThis { span });
             let _ = self.expr_res.insert(id.0, Resolution::Error);
-        }
-    }
-}
-
-fn push_display_expr(display: &zed_syntax::ast::DisplayExpr, work: &mut Vec<Work>) {
-    match display {
-        zed_syntax::ast::DisplayExpr::Empty => {}
-        zed_syntax::ast::DisplayExpr::Set(items) => push_exprs_rev(items, work),
-        zed_syntax::ast::DisplayExpr::Map(entries) => {
-            for &(k, v) in entries.iter().rev() {
-                push_pair(k, v, work);
-            }
         }
     }
 }
@@ -255,18 +266,6 @@ fn push_block(stmts: &[StmtId], tail: Option<ExprId>, work: &mut Vec<Work>) {
     }
 }
 
-fn push_lambda(params: &[Param], body: ExprId, span: Span, work: &mut Vec<Work>) {
-    work.push(Work::ExitScope);
-    work.push(Work::Expr(body));
-    for p in params.iter().rev() {
-        work.push(Work::BindParam(*p));
-    }
-    work.push(Work::EnterScope {
-        kind: ScopeKind::Lambda,
-        span,
-    });
-}
-
 fn push_if(cond: ExprId, then_branch: ExprId, else_branch: Option<ExprId>, work: &mut Vec<Work>) {
     if let Some(eb) = else_branch {
         work.push(Work::Expr(eb));
@@ -280,43 +279,6 @@ fn push_with(base: ExprId, updates: &[FieldUpdate], work: &mut Vec<Work>) {
         work.push(Work::Expr(upd.value));
     }
     work.push(Work::Expr(base));
-}
-
-fn push_else(expr: ExprId, arms: &[ElseArm], work: &mut Vec<Work>) {
-    for arm in arms.iter().rev() {
-        work.push(Work::ExitScope);
-        work.push(Work::Expr(arm.body));
-        if let Some(pat) = arm.pat {
-            work.push(Work::Pat {
-                id: pat,
-                allow_or_rebind: false,
-            });
-        }
-        work.push(Work::EnterScope {
-            kind: ScopeKind::MatchArm,
-            span: arm.span,
-        });
-    }
-    work.push(Work::Expr(expr));
-}
-
-fn push_match(scrutinee: ExprId, arms: &[MatchArm], work: &mut Vec<Work>) {
-    for arm in arms.iter().rev() {
-        work.push(Work::ExitScope);
-        work.push(Work::Expr(arm.body));
-        if let Some(guard) = arm.guard {
-            work.push(Work::Expr(guard));
-        }
-        work.push(Work::Pat {
-            id: arm.pat,
-            allow_or_rebind: false,
-        });
-        work.push(Work::EnterScope {
-            kind: ScopeKind::MatchArm,
-            span: arm.span,
-        });
-    }
-    work.push(Work::Expr(scrutinee));
 }
 
 impl crate::walk::WalkCtx<'_> {

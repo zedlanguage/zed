@@ -40,6 +40,8 @@ pub mod presburger;
 pub mod retention;
 #[path = "gen/state.rs"]
 mod state;
+#[path = "gen/widen.rs"]
+mod widen;
 
 use zed_diag::DiagDoc;
 use zed_intern::{Interner, SymId};
@@ -53,8 +55,9 @@ use crate::infer::{CallableFrame, CheckInputs, CheckMode, Step};
 
 pub use boundary::{
     Boundary1D, BoundaryCollision, BoundaryCoverageResult, BoundaryReadReason, MultiDimBoundary,
-    MultiDimObligation, MultiDimRead, SelfRead1D, UncoveredRead1D, check_1d_boundary_collisions,
-    check_1d_boundary_coverage, check_multi_dim_boundaries,
+    MultiDimBoxCollision, MultiDimObligation, MultiDimRead, SelfRead1D, UncoveredRead1D,
+    check_1d_boundary_collisions, check_1d_boundary_coverage, check_multi_dim_boundaries,
+    check_multi_dim_boundary_collisions,
 };
 pub use boundary_expr::RelativeOffset;
 pub use checkpoint::{
@@ -288,11 +291,16 @@ pub(crate) fn try_enter_gen_expr(
             for_check::enter_for_expr(env, inputs, id, gens, *guard, *body, span, work);
             true
         }
-        Expr::ReadFacet { receiver, facet } => {
+        Expr::ReadFacet { receiver, facet }
+            if matches!(inputs.interner.resolve(*facet), Some("len" | "frames"))
+                || facet_check::is_loop_facet_receiver(env, inputs, *receiver) =>
+        {
             facet_check::enter_read_facet(env, inputs, id, *receiver, *facet, span, work);
             true
         }
-        Expr::WithFacet { base, facet, args } => {
+        Expr::WithFacet { base, facet, args }
+            if inputs.interner.resolve(*facet) == Some("bound") =>
+        {
             facet_check::enter_with_facet(env, inputs, id, *base, *facet, args, span, work);
             true
         }
@@ -330,7 +338,7 @@ pub(crate) fn drain_ready_gen_frames(
                 loop_check::finish_loop_initials(env, inputs, callables, *state, work, vals);
             }
             GenFrame::AfterLoopBody { state, .. } => {
-                loop_check::finish_loop_body(env, inputs, *state, vals);
+                loop_check::finish_loop_body(env, inputs, *state, work, vals);
             }
             GenFrame::AfterForIters { state, .. } => {
                 for_check::finish_for_iters(env, inputs, callables, *state, work, vals);
@@ -369,14 +377,14 @@ pub(crate) fn drain_ready_gen_frames(
                 facet_check::finish_mut_method_call(env, id, method, arg_count, vals);
             }
             GenFrame::AfterIndexedBoundaries { state, .. } => {
-                indexed_check::finish_indexed_boundaries(env, *state, work, vals);
+                indexed_check::finish_indexed_boundaries(env, inputs, *state, work, vals);
             }
             GenFrame::FinishIndexedDef {
                 state,
                 boundary_tys,
                 ..
             } => {
-                indexed_check::finish_indexed_def(env, inputs, *state, boundary_tys, vals);
+                indexed_check::finish_indexed_def(env, inputs, *state, boundary_tys, work, vals);
             }
         }
     }

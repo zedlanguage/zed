@@ -1,5 +1,7 @@
 //! Direct iterative typed-AST to [`zed_kernel::TermArena`] oracle translator (`R1-07b`).
 
+#![forbid(unsafe_code)]
+
 use zed_ds::DenseMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
@@ -10,6 +12,9 @@ use zed_span::Span;
 use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Param};
 use zed_types::TypeNode;
 
+use crate::elab::kernel_bridge_flow::{
+    drain_kgen_frames, order_gen_callees_first, try_enter_kgen_or_rec,
+};
 use crate::elab::kernel_bridge_ops::{lower_compound_kexpr, run_k_ctrl_step};
 use crate::elab::kernel_bridge_rec::{emit_items_in_scc_order, wrap_z_combinator};
 use crate::elab::kernel_bridge_step::{KStep, emit_kfloat, emit_kint, emit_krat, emit_kstr};
@@ -33,6 +38,7 @@ pub fn lower_unit_to_kernel(
 ) -> Result<KernelOracle, ElabError> {
     let mut ctx = KernelLowerer::new(ast, resolved, typed, interner);
     ctx.collect_decls(top_decls);
+    order_gen_callees_first(&mut ctx);
     emit_items_in_scc_order(&mut ctx)?;
     let entry = ctx.build_entry(top_decls)?;
     Ok(KernelOracle {
@@ -60,6 +66,8 @@ pub(crate) struct KTopBind {
     pub(crate) span: Span,
 }
 
+pub(crate) use crate::elab::kernel_bridge_flow::gen_loop::{KGenFrame, KGenFrameKind, KGenState};
+
 pub(crate) struct KernelLowerer<'a> {
     pub(crate) ast: &'a AstArena,
     pub(crate) resolved: &'a ResolvedUnit,
@@ -79,6 +87,7 @@ pub(crate) struct KernelLowerer<'a> {
     pub(crate) non_tail_depth: u32,
     pub(crate) local_fwd_targets: FastHashSet<DefId>,
     pub(crate) overload_alias_defs: FastHashSet<DefId>,
+    pub(crate) gen_state: KGenState,
     next_fresh: u32,
 }
 
@@ -108,6 +117,7 @@ impl<'a> KernelLowerer<'a> {
             non_tail_depth: 0,
             local_fwd_targets: FastHashSet::default(),
             overload_alias_defs: FastHashSet::default(),
+            gen_state: KGenState::default(),
             next_fresh: 0xC000_0000,
         }
     }
@@ -165,33 +175,22 @@ impl<'a> KernelLowerer<'a> {
             match decl {
                 Decl::Function {
                     name, params, body, ..
-                } => {
-                    if let Some(def_id) = self.resolved.decl_def(decl_id) {
-                        self.scope_syms.insert(*name, def_sym(def_id));
-                        self.func_order.push(def_id);
-                        self.func_infos.insert(
-                            def_id,
-                            KFuncInfo {
-                                name: *name,
-                                params: params.clone(),
-                                is_method: false,
-                                body: *body,
-                                span,
-                            },
-                        );
-                    }
                 }
-                Decl::Method {
+                | Decl::Method {
                     name, params, body, ..
                 } => {
+                    let is_method = matches!(decl, Decl::Method { .. });
                     if let Some(def_id) = self.resolved.decl_def(decl_id) {
+                        if !is_method {
+                            self.scope_syms.insert(*name, def_sym(def_id));
+                        }
                         self.func_order.push(def_id);
                         self.func_infos.insert(
                             def_id,
                             KFuncInfo {
                                 name: *name,
                                 params: params.clone(),
-                                is_method: true,
+                                is_method,
                                 body: *body,
                                 span,
                             },
@@ -229,6 +228,9 @@ impl<'a> KernelLowerer<'a> {
             self.resolved.expr_resolution(b.value),
             Some(Resolution::Single(rd)) if self.overload_alias_defs.contains(rd)
         );
+        if crate::elab::kernel_bridge_flow::try_emit_top_faceted_bind(self, &b)? {
+            return Ok(());
+        }
         let val_term = if alias_rhs
             && matches!(b.targets.as_slice(), [BindTarget::Name(_)])
             && self.typed.selected_call(b.value).is_none()
@@ -385,6 +387,7 @@ impl<'a> KernelLowerer<'a> {
     }
 
     pub(crate) fn lower_expr_iter(&mut self, root: ExprId) -> Result<TermId, ElabError> {
+        let frame_base = self.gen_state.frames.len();
         let mut work = vec![KStep::EnterExpr(root)];
         let mut vals: Vec<TermId> = Vec::new();
         while let Some(step) = work.pop() {
@@ -392,6 +395,7 @@ impl<'a> KernelLowerer<'a> {
                 KStep::EnterExpr(eid) => self.enter_kexpr(eid, &mut work, &mut vals)?,
                 other => run_k_ctrl_step(self, other, &mut work, &mut vals)?,
             }
+            drain_kgen_frames(self, frame_base, &work, &mut vals)?;
         }
         vals.pop().ok_or(ElabError::MissingAstNode {
             kind: "expr",
@@ -460,40 +464,21 @@ impl<'a> KernelLowerer<'a> {
                         _ => return Err(ElabError::UnresolvedBinding { name: sym, span }),
                     },
                 };
-                vals.push(self.arena.alloc_spanned(Term::Var(def_sym(def_id)), span));
+                let sym_out = self
+                    .gen_state
+                    .def_rebinds
+                    .get(&def_id)
+                    .copied()
+                    .unwrap_or_else(|| def_sym(def_id));
+                vals.push(self.arena.alloc_spanned(Term::Var(sym_out), span));
                 Ok(())
             }
-            other => lower_compound_kexpr(self, eid, other, span, work, vals),
+            other => {
+                if try_enter_kgen_or_rec(self, eid, &other, span, work, vals)? {
+                    return Ok(());
+                }
+                lower_compound_kexpr(self, eid, other, span, work, vals)
+            }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::check_module_source;
-    use zed_span::FileId;
-
-    #[test]
-    fn kernel_bridge_rejects_unsupported_for_expr() {
-        for bad in [
-            "f() -> int = for x in 0..3 { x };\n",
-            "f(x: int) -> int = 1 + (if x < 0 { return -1; } else { x });\n",
-            "f(x: int) -> Utf8String = show(x);\n",
-            "f(x: [int]) -> int = match x { [a] -> a, _ -> 0, };\n",
-            "f(x: int | Utf8String) -> bool = x is int;\n",
-        ] {
-            let mut i = Interner::new();
-            let (p2, r2, t2) = check_module_source(FileId(0), bad, &mut i);
-            let k_err = lower_unit_to_kernel(&p2.arena, &p2.top_decls, &r2, &t2, &i);
-            assert!(matches!(k_err, Err(ElabError::UnsupportedExpr { .. })));
-        }
-        let mut i3 = Interner::new();
-        let (p3, r3, t3) = check_module_source(
-            FileId(0),
-            "f(x: any) -> int = match x { #a -> 1, #b(0) -> 2, #c(0, 1) -> 3, () -> 4, _ -> 5, };\n",
-            &mut i3,
-        );
-        assert!(lower_unit_to_kernel(&p3.arena, &p3.top_decls, &r3, &t3, &i3).is_ok());
     }
 }

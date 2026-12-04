@@ -10,7 +10,7 @@ use zed_check::gen_check::boundary::{
 };
 use zed_check::gen_check::boundary_expr::{
     RelativeOffset, classify_relative_offset, expr_mentions_sym, extract_const_i64,
-    extract_const_range_interval,
+    extract_const_range_interval, extract_index_key_start_const,
 };
 use zed_check::gen_check::checkpoint::{
     BindingNodeInput, BreakDagInput, BreakNodeInput, compute_break_checkpoints,
@@ -136,11 +136,13 @@ fn boundary_1d_multidim_and_expr_edges() {
         ],
         &[
             md_r(vec![], vec![], 0),
-            md_r(vec![(0, 2), (0, 2)], vec![0, 0], 1),
-            md_r(vec![(0, 2), (0, 2), (0, 2)], vec![-1, -1, -1], 2),
+            md_r(vec![(0, 2), (0, 2)], vec![0], 1),
+            md_r(vec![(0, 2), (0, 2)], vec![0, 0], 2),
+            md_r(vec![(0, 2), (0, 2), (0, 2)], vec![-1, -1, -1], 3),
         ],
     );
-    assert!(md.len() == 3 && md.iter().all(|o| o.discharged));
+    assert_eq!(md.len(), 4);
+    assert!(!md[0].discharged && !md[1].discharged && md[2].discharged && md[3].discharged);
     let md_sub = check_multi_dim_boundaries(
         &[md_b(vec![(-1, -1), (1, 2)], 0)],
         &[md_r(vec![(0, 2), (0, 2)], vec![-1, 0], 1)],
@@ -668,8 +670,8 @@ edge_loops(c: bool, n: int, grid: [int]) = {
   l5 = loop t { initial k = 0; while t < k; k' = k + 1; };
   l6 = loop t { initial k = 0; while k < 5; k' = 1 - k; };
   l7 = loop { initial k: int = 0; while k < 6; local k' = k + 2; };
-  // 3. 1D IndexedDef with ZeroOffset / in-domain const / unrelated index.
-  id1[i in 0..<4] = id1[i] + id1[0] + grid[n];
+  // 3. 1D IndexedDef with covered negative constant lookback + outer array read.
+  id1[i in 0..<4] = id1[i - 1] + id1[-1] + (grid[n] else #outOfBounds -> 0) with id1[-1] = 0;
   // 4. Nested loop referencing outer `walk::frames[t - 1].p`.
   walk = loop t {
     initial p = 0;
@@ -693,7 +695,7 @@ edge_loops(c: bool, n: int, grid: [int]) = {
     );
 
     let t_id2 = check_module(
-        "f(n: int) = { id2[i in 0..<2][j in 0..<2] = id2[i + 1][j] + id2[n][j] with id2[-1][j in 0..<n] = 0; id2 };",
+        "f(n: int) = { id2[i in 0..<n][j in 0..<2] = id2[i - 1][j] + id2[i][j - 1] with id2[-1][j in 0..<2] = 0; id2 };",
     );
     assert!(
         t_id2
@@ -701,6 +703,21 @@ edge_loops(c: bool, n: int, grid: [int]) = {
             .as_slice()
             .iter()
             .any(|d| d.code == zed_check::E_GEN_MISSING_BOUNDARY)
+    );
+    let t_id2_fwd = check_module(
+        "f(n: int) = { id2[i in 0..<2][j in 0..<2] = id2[i + 1][j] + id2[n][j]; id2 };",
+    );
+    assert!(
+        t_id2_fwd
+            .diags
+            .as_slice()
+            .iter()
+            .any(|d| d.code == zed_check::E_GEN_FORWARD_READ)
+            && t_id2_fwd
+                .diags
+                .as_slice()
+                .iter()
+                .any(|d| d.code == E_GEN_UNBOUNDED_LOOKBACK)
     );
 
     // Flow negative controls: bare `walk` self-read, primed read inside `if` break condition,
@@ -895,36 +912,19 @@ f(cell: int) = { out[i in 0..<2] = cell*.bump(i); out };
         );
     }
 
-    // Defensive missing-ExprId and synthetic `RangeKind::Open` with `end: Some(...)` edges.
     let mut interner = Interner::new();
     let mut ast = zed_syntax::ast::AstArena::new();
     let k_sym = interner.intern("k");
     let bad_id = ExprId(999);
-    assert!(matches!(
-        extract_piecewise_domain(
-            &ast,
-            &interner,
-            IndexKey::Expr {
-                expr: bad_id,
-                span: sp(0, 1)
-            },
-            None,
-        ),
-        PiecewiseDomain::Arbitrary { .. }
-    ));
-    assert!(matches!(
-        extract_piecewise_domain(
-            &ast,
-            &interner,
-            IndexKey::Bound {
-                name: k_sym,
-                iter: bad_id,
-                span: sp(0, 1)
-            },
-            None,
-        ),
-        PiecewiseDomain::Arbitrary { .. }
-    ));
+    let ik_e = |expr| IndexKey::Expr {
+        expr,
+        span: sp(0, 1),
+    };
+    let ik_b = |iter| IndexKey::Bound {
+        name: k_sym,
+        iter,
+        span: sp(0, 2),
+    };
     let k_expr = ast.alloc_expr(Expr::Name(k_sym), sp(0, 1));
     let syn_open = ast.alloc_expr(
         Expr::Range {
@@ -934,18 +934,28 @@ f(cell: int) = { out[i in 0..<2] = cell*.bump(i); out };
         },
         sp(0, 3),
     );
-    assert!(matches!(
-        extract_piecewise_domain(
-            &ast,
-            &interner,
-            IndexKey::Bound {
-                name: k_sym,
-                iter: syn_open,
-                span: sp(0, 3)
-            },
-            None,
-        ),
-        PiecewiseDomain::Arbitrary { .. }
-    ));
+    for key in [ik_e(bad_id), ik_b(bad_id), ik_b(syn_open)] {
+        assert!(matches!(
+            extract_piecewise_domain(&ast, &interner, key, None),
+            PiecewiseDomain::Arbitrary { .. }
+        ));
+    }
     assert!(find_non_key_mut_calls(&ast, bad_id, &[k_sym]).is_empty());
+    let zero_sym = interner.intern("0");
+    let zero_e = ast.alloc_expr(Expr::Int(zero_sym), sp(0, 1));
+    let rng_e = ast.alloc_expr(
+        Expr::Range {
+            start: zero_e,
+            kind: zed_syntax::ast::RangeKind::Below,
+            end: Some(zero_e),
+        },
+        sp(0, 2),
+    );
+    for (k, exp) in [
+        (ik_e(zero_e), Some(0)),
+        (ik_b(rng_e), Some(0)),
+        (ik_b(k_expr), None),
+    ] {
+        assert_eq!(extract_index_key_start_const(&ast, &interner, k), exp);
+    }
 }

@@ -230,6 +230,9 @@ pub struct StopSite {
     pub cond: Option<ExprId>,
     /// Source span of the stop statement.
     pub span: Span,
+    /// True iff this stop statement sits directly at the top level of the
+    /// loop/`for` body block outside any `if`, `match`, `else`, or nested branch.
+    pub unconditional: bool,
 }
 
 /// Reference to a `::frames` history read (`sim::frames`, `sim::frames[idx]`,

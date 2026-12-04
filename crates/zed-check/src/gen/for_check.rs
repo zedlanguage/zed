@@ -1,10 +1,12 @@
 //! Iterative zero-recursion `Expr::For`-with-stops checking, non-key-dependent
 //! `*.` mutation rejection, and `U_k` checkpoint computation (`design/03-04 §4.1, §4.4`).
 
+use zed_domains::Interval;
 use zed_intern::Interner;
+use zed_num::Int;
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, BindTarget, Expr, ExprId, ForGen, StmtId, analyze_loop_syntax};
-use zed_types::{TypeId, without_atoms};
+use zed_types::{TypeId, TypeNode, unfold_head, without_atoms};
 
 use crate::env::TypeEnv;
 use crate::gen_check::boundary_expr::extract_const_range_interval;
@@ -118,12 +120,12 @@ fn bind_for_gen_vars(
         if domain_expr_may_exceed_one(inputs.ast, inputs.interner, g.iter) {
             domain_may_exceed_one = true;
         }
-        let elem_ty = iter_element_type(env, ity);
-        for b in &g.binders {
+        let slot_tys = for_binder_types(env, ity, g.binders.len());
+        for (b, &bty) in g.binders.iter().zip(&slot_tys) {
             if let BindTarget::Name(sym) = *b {
                 bound_keys.push(sym);
                 if let Some(def_id) = env.binder_def(sym, g.span) {
-                    env.set_def_type(def_id, elem_ty);
+                    env.set_def_type(def_id, bty);
                     env.bind_scope_sym(sym, def_id);
                 }
             }
@@ -283,16 +285,27 @@ fn build_for_step_count(inputs: &CheckInputs<'_>, state: &ForBodyState) -> StepC
         && let Some(iter) = state.single_gen_iter
     {
         if let Some((lo, hi)) = extract_const_range_interval(inputs.ast, inputs.interner, iter) {
-            let len = if hi >= lo {
-                u64::try_from(i128::from(hi) - i128::from(lo) + 1).unwrap_or(u64::MAX)
-            } else {
-                0
-            };
+            if hi < lo {
+                return StepCountPlan {
+                    kind: StepCountKind::Presburger(ClosedFormLen::ExactConst(0)),
+                    has_upper_bound: true,
+                    may_be_zero: true,
+                    exact_const: Some(0),
+                };
+            }
+            if let Ok(len) = u64::try_from(i128::from(hi) - i128::from(lo) + 1) {
+                return StepCountPlan {
+                    kind: StepCountKind::Presburger(ClosedFormLen::ExactConst(len)),
+                    has_upper_bound: true,
+                    may_be_zero: len == 0,
+                    exact_const: Some(len),
+                };
+            }
             return StepCountPlan {
-                kind: StepCountKind::Presburger(ClosedFormLen::ExactConst(len)),
+                kind: StepCountKind::Presburger(ClosedFormLen::DomainLen(iter)),
                 has_upper_bound: true,
-                may_be_zero: len == 0,
-                exact_const: Some(len),
+                may_be_zero: false,
+                exact_const: None,
             };
         }
         if let Some(Expr::Array(items)) = inputs.ast.expr(iter) {
@@ -329,12 +342,98 @@ fn domain_expr_may_exceed_one(arena: &AstArena, interner: &Interner, iter: ExprI
     true
 }
 
-fn iter_element_type(env: &mut TypeEnv, iter_ty: TypeId) -> TypeId {
-    let pure = without_atoms(&mut env.arena, iter_ty);
-    match env.arena.get(pure).cloned() {
-        Some(zed_types::TypeNode::Array { elem, .. } | zed_types::TypeNode::Set(elem)) => elem,
-        Some(zed_types::TypeNode::Range { elem, .. }) => elem,
-        Some(zed_types::TypeNode::Morphism { val, .. }) => val,
-        _ => env.arena.int_ty,
+fn for_binder_types(env: &mut TypeEnv, iter_ty: TypeId, binder_count: usize) -> Vec<TypeId> {
+    if binder_count == 0 {
+        return Vec::new();
     }
+    let raw_pure = without_atoms(&mut env.arena, iter_ty);
+    if binder_count == 1 {
+        return vec![iter_value_type(env, raw_pure)];
+    }
+    let mut out = Vec::with_capacity(binder_count);
+    let mut cur = raw_pure;
+    for _ in 0..(binder_count - 1) {
+        let (k_ty, next_ty) = peel_iter_key_value(env, cur);
+        out.push(k_ty);
+        cur = next_ty;
+    }
+    out.push(cur);
+    out
+}
+
+fn normalize_iter_head(env: &mut TypeEnv, ty: TypeId) -> TypeId {
+    let unfolded = unfold_head(&mut env.arena, ty).unwrap_or(ty);
+    crate::remap::join_morphism_union(&mut env.arena, unfolded).unwrap_or(unfolded)
+}
+
+fn iter_value_type(env: &mut TypeEnv, raw_ty: TypeId) -> TypeId {
+    let mut stack = vec![normalize_iter_head(env, raw_ty)];
+    let mut parts = Vec::new();
+    while let Some(cur) = stack.pop() {
+        let norm = normalize_iter_head(env, cur);
+        match env.arena.get(norm).cloned() {
+            Some(
+                TypeNode::Array { elem, .. } | TypeNode::Set(elem) | TypeNode::Range { elem, .. },
+            ) => parts.push(elem),
+            Some(TypeNode::Morphism { val, .. }) => parts.push(val),
+            Some(TypeNode::Bytes) => parts.push(env.arena.int_interval(Interval::from_i64(0, 255))),
+            Some(TypeNode::Union(members)) => stack.extend(members.iter().copied()),
+            Some(TypeNode::Any) => return env.arena.any,
+            Some(TypeNode::Never) => {}
+            _ => parts.push(env.arena.int_ty),
+        }
+    }
+    if parts.is_empty() {
+        env.arena.never
+    } else {
+        env.arena.union(parts)
+    }
+}
+
+fn peel_iter_key_value(env: &mut TypeEnv, raw_ty: TypeId) -> (TypeId, TypeId) {
+    let non_neg = env.arena.int_interval(Interval::at_least(Int::zero()));
+    let mut stack = vec![normalize_iter_head(env, raw_ty)];
+    let mut keys = Vec::new();
+    let mut vals = Vec::new();
+    while let Some(cur) = stack.pop() {
+        let norm = normalize_iter_head(env, cur);
+        match env.arena.get(norm).cloned() {
+            Some(TypeNode::Morphism {
+                permission, val, ..
+            }) => {
+                keys.push(permission);
+                vals.push(val);
+            }
+            Some(TypeNode::Array { elem, .. } | TypeNode::Range { elem, .. }) => {
+                keys.push(non_neg);
+                vals.push(elem);
+            }
+            Some(TypeNode::Set(elem)) => {
+                keys.push(elem);
+                vals.push(elem);
+            }
+            Some(TypeNode::Bytes) => {
+                keys.push(non_neg);
+                vals.push(env.arena.int_interval(Interval::from_i64(0, 255)));
+            }
+            Some(TypeNode::Union(members)) => stack.extend(members.iter().copied()),
+            Some(TypeNode::Any) => return (env.arena.any, env.arena.any),
+            Some(TypeNode::Never) => {}
+            _ => {
+                keys.push(env.arena.int_ty);
+                vals.push(env.arena.int_ty);
+            }
+        }
+    }
+    let key_ty = if keys.is_empty() {
+        env.arena.never
+    } else {
+        env.arena.union(keys)
+    };
+    let val_ty = if vals.is_empty() {
+        env.arena.never
+    } else {
+        env.arena.union(vals)
+    };
+    (key_ty, val_ty)
 }
