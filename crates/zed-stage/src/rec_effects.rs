@@ -13,9 +13,11 @@
 pub(crate) mod guards;
 
 use zed_check::{
-    CallBound, CycleWitnessReason, DefTerminationVerdict, MemoryVerdict, TerminationProofKind,
-    TypedUnit, check_unit, standard_prelude_with_collections,
+    CallBound, CycleWitnessReason, DefTerminationVerdict, E_PREALLOCATED_UNBOUNDED,
+    E_TOTAL_UNPROVED_TERMINATION, EndingVerdict, MemoryVerdict, TerminationProofKind, TypedUnit,
+    check_unit, standard_prelude_with_collections,
 };
+use zed_diag::DiagDoc;
 use zed_hash::{Digest, FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, ResolvedUnit, resolve_unit};
@@ -315,6 +317,74 @@ pub fn publish_rec_effects_from_typed(
 
     publish_euler_ops(typed, &decl_info, &state.def_to_scc, &mut state.table);
     state.table
+}
+
+/// Enforces fail-closed `zed-verify` termination and `@preallocated` results on
+/// `typed.diags` for every annotated callable whose certificate was rejected or
+/// downgraded during independent verification.
+pub(crate) fn enforce_verified_rec_effects(
+    typed: &mut TypedUnit,
+    effects: &RecEffectsTable,
+    interner: &Interner,
+) {
+    for &def_id in &effects.def_order {
+        if let (Some(eff), Some(verdict)) = (effects.get(def_id), typed.termination_verdict(def_id))
+        {
+            let (name, span, is_total, is_prealloc, checker_proved, had_static_mem) = (
+                verdict.name,
+                verdict.span,
+                verdict.is_total_annotated,
+                verdict.is_preallocated,
+                !matches!(verdict.ending, EndingVerdict::Unproved(_)),
+                matches!(verdict.memory, MemoryVerdict::StaticBytes(_)),
+            );
+            let fn_name = interner.resolve(name).unwrap_or("?");
+            if is_total
+                && checker_proved
+                && let PublishedEndingVerdict::Unproved {
+                    ref verify_error, ..
+                } = eff.ending
+            {
+                let reason = match verify_error {
+                    Some(err) => format!(": {err}"),
+                    None => ": no verifiable termination certificate could be synthesized".into(),
+                };
+                typed.diags.push(
+                    DiagDoc::error(
+                        E_TOTAL_UNPROVED_TERMINATION,
+                        span,
+                        format!(
+                            "`@total` function `{fn_name}` failed independent termination verification{reason}"
+                        ),
+                    )
+                    .with_note(
+                        "ensure every callee is proved `@total` (not merely `@fuel`-bounded) and avoid uninstrumented indirect/negative-recursive calls",
+                    ),
+                );
+            }
+            if is_prealloc && had_static_mem && effects.verified_static_bytes(def_id).is_none() {
+                let reason = match &eff.ending {
+                    PublishedEndingVerdict::Unproved {
+                        verify_error: Some(err),
+                        ..
+                    } => format!(": {err}"),
+                    _ => String::new(),
+                };
+                typed.diags.push(
+                    DiagDoc::error(
+                        E_PREALLOCATED_UNBOUNDED,
+                        span,
+                        format!(
+                            "`@preallocated` function `{fn_name}` failed independent static-memory verification{reason}"
+                        ),
+                    )
+                    .with_note(
+                        "avoid heap allocations (tuples, closures, strings, ranges, collections) and non-tail recursion inside `@preallocated` functions",
+                    ),
+                );
+            }
+        }
+    }
 }
 
 /// Fail-closed entry point for publishing an externally supplied (or tampered)

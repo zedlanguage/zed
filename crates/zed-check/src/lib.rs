@@ -145,6 +145,35 @@ pub fn check_unit(
     gen_check::check_top_level_indexed_defs(&mut typed, ast, top_decls, resolved, interner, source);
     typed
 }
+
+/// Runs all unit-wide post-body static analyses on `env` after declaration
+/// checking finishes: negative-recursive call collection, `loop`/`fix` order
+/// classification, `@total`/`@fuel`/`@measure`/`@preallocated` termination and
+/// static-memory checking, and overload coherence.
+pub fn run_unit_post_checks(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    top_decls: &[zed_syntax::ast::DeclId],
+    fuel_exhaust_sym: SymId,
+) {
+    rec::collect_negative_rec_call_sites(env, inputs, top_decls);
+    fix_check::classify_unit_loops(env, inputs, top_decls);
+    descent::analyze_unit_termination(env, inputs, top_decls, fuel_exhaust_sym);
+    check_unit_overload_coherence(env, inputs);
+}
+
+/// Checks top-level indexed definitions (`arr[i in ...] = ...`) and refreshes
+/// dependent top-level declarations on an already-built [`TypedUnit`].
+pub fn check_top_level_indexed_defs_unit(
+    typed: &mut TypedUnit,
+    ast: &zed_syntax::ast::AstArena,
+    top_decls: &[zed_syntax::ast::DeclId],
+    resolved: &ResolvedUnit,
+    interner: &mut Interner,
+    source: Option<&str>,
+) {
+    gen_check::check_top_level_indexed_defs(typed, ast, top_decls, resolved, interner, source);
+}
 pub use order::{
     ChunkByCertificate, ChunkByGrouping, E_UNPROVED_KEY_ORDER, Monotonicity, OrderDir, OrderKeyId,
     OrderRelation, RangeSliceKind, RangeSlicePlan, SeqOrderFact, SeqOrderPlan, SliceByKeyCheck,

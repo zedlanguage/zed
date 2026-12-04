@@ -200,7 +200,8 @@ pub(crate) fn hash_step_expr(
         Expr::Float(s) => hash_lit(0x42, *s, interner, h),
         Expr::String(s) => hash_lit(0x43, *s, interner, h),
         Expr::StringInterp { parts, .. } => {
-            h.write_tag(0x4B);
+            // Distinct unused tag 0x67 (disjoint from Expr::Unary = 0x4B).
+            h.write_tag(0x67);
             h.write_u64(u64::try_from(parts.len()).unwrap_or(u64::MAX));
             if let Some(utf8_sym) = interner.get("Utf8String") {
                 hash_ident_ref(utf8_sym, interner, local_env, alpha, h);
@@ -385,5 +386,61 @@ fn hash_step_expr_member_ops(
             arena, 0x6E, 0x50, *receiver, *field, None, interner, local_env, alpha, h, work,
         ),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use zed_intern::StringInterner;
+    use zed_span::FileId;
+    use zed_syntax::ast::{Decl, DisplayExpr, Expr};
+    use zed_syntax::parse_module;
+
+    use crate::compute_unit_export_address;
+
+    #[test]
+    fn expr_and_display_tags_are_collision_free_across_0x4b_0x5b_0x5c() {
+        let snippets = [
+            "f(x: int) = -x;",
+            "f(x: int) = \"v=${x}\";",
+            "f(x: int) = { x };",
+            "f(x: int) = { x; };",
+            "f(x: int) = { x -> x };",
+            "f(x: bool) = if x { 1 } else { 2 };",
+            "f() = {};",
+            "f(x: { a: int }) = x with { a = 1 };",
+        ];
+        let mut seen = BTreeSet::new();
+        let (mut saw_unary, mut saw_interp, mut saw_set, mut saw_block, mut saw_map, mut saw_if) =
+            (false, false, false, false, false, false);
+        for src in snippets {
+            let mut interner = StringInterner::new();
+            let parsed = parse_module(FileId(0), src, &mut interner);
+            assert!(
+                parsed.errors.is_empty(),
+                "parse failed for `{src}`: {:?}",
+                parsed.errors
+            );
+            if let Some(Decl::Function { body, .. }) = parsed.arena.decl(parsed.top_decls[0]) {
+                match parsed.arena.expr(*body) {
+                    Some(Expr::Unary { .. }) => saw_unary = true,
+                    Some(Expr::StringInterp { .. }) => saw_interp = true,
+                    Some(Expr::Display(DisplayExpr::Set(_))) => saw_set = true,
+                    Some(Expr::Block { .. }) => saw_block = true,
+                    Some(Expr::Display(DisplayExpr::Map(_))) => saw_map = true,
+                    Some(Expr::If { .. }) => saw_if = true,
+                    _ => {}
+                }
+            }
+            let digest = compute_unit_export_address(&parsed.arena, &parsed.top_decls, &interner);
+            assert!(
+                seen.insert(digest),
+                "unexpected export-hash collision on `{src}`"
+            );
+        }
+        assert!(saw_unary && saw_interp && saw_set && saw_block && saw_map && saw_if);
+        assert_eq!(seen.len(), snippets.len());
     }
 }

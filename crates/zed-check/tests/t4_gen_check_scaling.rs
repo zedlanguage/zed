@@ -232,7 +232,7 @@ fn t4_e2e_multidim_indexed_def_scaling() -> TestRes {
                 Some(&fx.src),
             );
             assert!(!typed.has_errors(), "{:?}", typed.diags);
-            typed
+            (fx, typed)
         },
     )?;
     assert_preferred_scaling(

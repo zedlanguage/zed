@@ -88,6 +88,8 @@ pub struct StagedUnit {
     pub pe_cache_hits: usize,
     /// Content-addressed PE cache misses.
     pub pe_cache_misses: usize,
+    /// Independently `zed-verify`-checked termination, `@preallocated`, and Euler-tour effects.
+    pub rec_effects: RecEffectsTable,
 }
 
 /// Default work limit `W = 10^8` steps for partial evaluation.

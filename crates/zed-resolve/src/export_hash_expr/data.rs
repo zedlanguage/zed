@@ -51,14 +51,16 @@ fn hash_display_expr(display: &DisplayExpr, h: &mut Hasher, work: &mut Vec<HashW
     match display {
         DisplayExpr::Empty => h.write_tag(0x5A),
         DisplayExpr::Set(items) => {
-            h.write_tag(0x5B);
+            // Distinct unused tag 0x68 (disjoint from Expr::Block = 0x5B).
+            h.write_tag(0x68);
             h.write_u64(u64::try_from(items.len()).unwrap_or(u64::MAX));
             for &e in items.iter().rev() {
                 work.push(HashWork::Expr(e));
             }
         }
         DisplayExpr::Map(entries) => {
-            h.write_tag(0x5C);
+            // Distinct unused tag 0x85 (disjoint from Expr::If = 0x5C).
+            h.write_tag(0x85);
             h.write_u64(u64::try_from(entries.len()).unwrap_or(u64::MAX));
             for &(k, v) in entries.iter().rev() {
                 work.push(HashWork::Expr(v));

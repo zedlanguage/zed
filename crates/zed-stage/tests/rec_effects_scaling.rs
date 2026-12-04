@@ -18,7 +18,10 @@ use zed_check::{TypedUnit, check_unit, standard_prelude_with_collections};
 use zed_intern::Interner;
 use zed_resolve::{ResolvedUnit, resolve_unit};
 use zed_span::FileId;
-use zed_stage::{CompileDag, compile_and_publish_rec_effects, publish_rec_effects_from_typed};
+use zed_stage::{
+    CompileDag, StageLimits, compile_and_publish_rec_effects, compile_unit_interleaved,
+    publish_rec_effects_from_typed,
+};
 use zed_syntax::{ParseOutput, parse_module};
 
 #[global_allocator]
@@ -200,6 +203,27 @@ fn rec_effects_publish_linear_scaling_and_negative_control()
         },
     )?;
     assert_linear_scaling(&e2e_rep);
+
+    let interleaved_rep = check_scaling(
+        "compile_unit_interleaved_rec_effects_16_to_128",
+        16,
+        3,
+        generate_rec_module_source,
+        |src| {
+            let mut interner = Interner::new();
+            let staged =
+                compile_unit_interleaved(FileId(0), src, &mut interner, StageLimits::default())
+                    .expect("valid rec module compiles interleaved");
+            assert!(staged.metrics.max_check_executions <= 1);
+            assert!(!staged.typed.has_errors(), "{:?}", staged.typed.diags);
+            assert_eq!(
+                staged.rec_effects.len(),
+                staged.typed.termination_table().len()
+            );
+            black_box((staged, interner))
+        },
+    )?;
+    assert_linear_scaling(&interleaved_rep);
 
     // Explicit ExpectZero negative control: allocating reports MUST fail ExpectZero.
     assert!(

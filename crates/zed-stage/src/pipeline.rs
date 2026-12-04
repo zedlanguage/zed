@@ -4,12 +4,12 @@
 
 use zed_check::cone::{KnownFacts, PendingPeBarrier, check_expr_frontier};
 use zed_check::{
-    CheckInputs, CheckMode, FnContext, TypeEnv, check_struct_defaults,
-    check_unit_overload_coherence, standard_prelude_with_collections,
+    CheckInputs, CheckMode, FnContext, TypeEnv, TypedUnit, check_struct_defaults,
+    check_top_level_indexed_defs_unit, run_unit_post_checks, standard_prelude_with_collections,
 };
 use zed_diag::Severity;
 use zed_hash::{FastHashMap, FastHashSet};
-use zed_intern::Interner;
+use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, ResolvedUnit, resolve_unit};
 use zed_span::FileId;
 use zed_syntax::ast::{Decl, DeclId, ExprId};
@@ -21,6 +21,9 @@ use crate::dag::{CompileDag, CompileNodeId, CompileNodeKind};
 use crate::dag_build::{BuiltUnitDag, IfJoinInfo, build_unit_compile_dag};
 use crate::eval_r1::{PeCache, PeEvalOutcome, PureFnTable};
 use crate::pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome};
+use crate::rec_effects::{
+    RecEffectsTable, enforce_verified_rec_effects, publish_rec_effects_from_typed,
+};
 use crate::stage_guard::{check_stage_limit_errors, emit_blocked_check_diag};
 use crate::unit_env::{
     ElabFoldOut, bind_fn_params, check_top_bind_decl, elaborate_and_fold, fn_return_ctx,
@@ -53,9 +56,10 @@ pub fn compile_parsed_unit_interleaved(
     interner: &mut Interner,
     limits: StageLimits,
 ) -> Result<StagedUnit, StageError> {
-    let built = build_unit_compile_dag(&parsed.arena, &parsed.top_decls, &resolved, interner);
+    let mut built = build_unit_compile_dag(&parsed.arena, &parsed.top_decls, &resolved, interner);
 
     let mut env = TypeEnv::new(&resolved, interner);
+    let fuel_exhaust_sym = interner.intern("fuelExhausted");
     let inputs = CheckInputs {
         ast: &parsed.arena,
         resolved: &resolved,
@@ -68,14 +72,24 @@ pub fn compile_parsed_unit_interleaved(
         purity: built.pure_fns.purity.clone(),
         ..PureFnTable::default()
     };
-    let dag_out = run_interleaved_dag(&built, inputs, &mut env, &mut active_pure_fns, limits)?;
-    let typed = env.into_typed_unit();
-    prune_resolved_builtin_method_errors(
-        &parsed.arena,
-        &typed,
+    let dag_out = run_interleaved_dag(
+        &built,
+        inputs,
+        &parsed.top_decls,
+        fuel_exhaust_sym,
+        &mut env,
+        &mut active_pure_fns,
+        limits,
+    )?;
+    let mut typed = env.into_typed_unit();
+    let rec_effects = finalize_unit_effects(
+        &parsed,
+        &mut resolved,
+        source,
         interner,
         &dag_out.pruned_dead_exprs,
-        &mut resolved,
+        &mut built.dag,
+        &mut typed,
     );
 
     let can_elab = parsed.errors.is_empty()
@@ -109,7 +123,44 @@ pub fn compile_parsed_unit_interleaved(
         pre_spec_hash: folded.pre_spec_hash,
         pe_cache_hits: dag_out.pe_cache_hits,
         pe_cache_misses: dag_out.pe_cache_misses,
+        rec_effects,
     })
+}
+
+fn finalize_unit_effects(
+    parsed: &ParseOutput,
+    resolved: &mut ResolvedUnit,
+    source: Option<&str>,
+    interner: &mut Interner,
+    pruned_dead_exprs: &[ExprId],
+    dag: &mut CompileDag,
+    typed: &mut TypedUnit,
+) -> RecEffectsTable {
+    check_top_level_indexed_defs_unit(
+        typed,
+        &parsed.arena,
+        &parsed.top_decls,
+        resolved,
+        interner,
+        source,
+    );
+    prune_resolved_builtin_method_errors(
+        &parsed.arena,
+        typed,
+        interner,
+        pruned_dead_exprs,
+        resolved,
+    );
+    let rec_effects = publish_rec_effects_from_typed(
+        &parsed.arena,
+        &parsed.top_decls,
+        resolved,
+        typed,
+        interner,
+        dag,
+    );
+    enforce_verified_rec_effects(typed, &rec_effects, interner);
+    rec_effects
 }
 
 struct InterleavedDagOut {
@@ -124,6 +175,8 @@ struct InterleavedDagOut {
 fn run_interleaved_dag(
     built: &BuiltUnitDag,
     inputs: CheckInputs<'_>,
+    top_decls: &[DeclId],
+    fuel_exhaust_sym: SymId,
     env: &mut TypeEnv,
     active_pure_fns: &mut PureFnTable,
     limits: StageLimits,
@@ -163,7 +216,7 @@ fn run_interleaved_dag(
         exec.deferred_limit_errors,
         &exec.errored_nodes,
     )?;
-    check_unit_overload_coherence(exec.env, &exec.inputs);
+    run_unit_post_checks(exec.env, &exec.inputs, top_decls, fuel_exhaust_sym);
     Ok(InterleavedDagOut {
         metrics,
         known: exec.known,
