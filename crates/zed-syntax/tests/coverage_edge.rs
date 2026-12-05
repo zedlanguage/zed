@@ -30,7 +30,7 @@ fn parser_recovers_on_malformed_decls_stmts_types_and_pats() {
         "x = 1\nnext = 2;",
         "f() { return 1 }",
         "f() { m <- 1 }",
-        "f() { a = 1 }",
+        "f() { a = 1; b = 2 }",
         "f() { 1 2 }",
         "f() { ; }",
         "f() { a: (int, bool) = (1, true); a }",

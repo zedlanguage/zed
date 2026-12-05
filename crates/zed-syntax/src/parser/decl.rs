@@ -437,7 +437,7 @@ impl Parser<'_> {
     }
 
     fn parse_binding_decl(&mut self, start: Span, local: bool) -> DeclId {
-        let (targets, ty, value) = self.parse_binding_parts(true);
+        let (targets, ty, value) = self.parse_binding_parts(true, false);
         let span = start.merge(self.prev_span());
         self.arena.alloc_decl(
             Decl::Bind {

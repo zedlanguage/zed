@@ -541,3 +541,31 @@ f(positional xs: [int] with bound(16)) -> int with taint(#clean) {
         }
     }
 }
+
+#[test]
+fn roundtrip_r6_single_binding_and_exposed_record_blocks() {
+    let block_mod = r#"
+single_expr = { a = 1 };
+single_local = { local a = 1 };
+single_typed = { a: int = 1 };
+single_destr = { a, b = (1, 2) };
+single_wild = { _ = side() };
+multi_rec = { a = 1; b = 2; };
+masked_expr = { local tmp = 1; tmp + 2 };
+masked_rec = { local tmp = 1; a = tmp; b = tmp + 1; };
+branch_single = if (c) { a = 1 } else { a = 2 };
+branch_multi = if (c) { a = 1; b = 2; } else { a = 2; b = 10; };
+branch_nested = if (c1) { if (c2) { a = 1 } else { a = 2 } } else if (c3) { a = 3 } else { a = 4 };
+head_single = if ({ a = 1 }.a == 1) { b = 2 } else { b = 3 };
+match_blocks = match v { 0 -> { a = 1 }, 1 -> { local a = 2 }, _ -> { a = 3; b = 4; } };
+loop_single = loop { a = 1 };
+for_single = for x in xs { a = x };
+lam_single = x -> { a = x };
+lam_field = x -> ({ a = x }.a);
+else_single = e else #err -> { a = 0 };
+f() { a = 1 }
+g() { local a = 1 }
+({ a = 1 });
+"#;
+    assert_module_roundtrip(block_mod);
+}

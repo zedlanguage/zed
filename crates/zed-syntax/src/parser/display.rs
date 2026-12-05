@@ -80,8 +80,8 @@ impl Parser<'_> {
         });
     }
 
-    /// Returns `true` when `{ ... }` at `self.pos` starts with a statement or
-    /// declaration item (`&('{' Item)`).
+    /// Returns `true` when `{ ... }` at `self.pos` starts with a statement,
+    /// declaration item, or single value binding (`&('{' (Item | SingleBind))`).
     ///
     /// Uses `O(1)` delimiter jumps so every token in the file is inspected at
     /// most once by its immediately enclosing `{ ... }` (`O(N)` total).
@@ -361,7 +361,7 @@ impl Parser<'_> {
         let mut tail = None;
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             let before = self.pos;
-            match self.parse_block_item() {
+            match self.parse_block_item(stmts.is_empty()) {
                 BlockItem::Stmt(stmt) => stmts.push(stmt),
                 BlockItem::Tail(expr) => {
                     tail = Some(expr);

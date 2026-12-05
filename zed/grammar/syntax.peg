@@ -104,6 +104,10 @@ Binding       = ~TypedBinding                                                   
               | ~PlainBinding                                                      L1
 TypedBinding  = Name ':' Type '=' Expr ';'                                         L1
 PlainBinding  = Target % ',' '=' Expr ';'                                          L1
+SingleBind    = 'local' ~BareBind                                                  L2
+              | ~BareBind                                                          L1
+BareBind      = Name ':' Type '=' Expr                                             L1
+              | Target % ',' '=' Expr                                              L1
 Target        = Name | WILD                                                        L1
 Boundary      = 'with' BoundaryItem % ','                                          L6
 BoundaryItem  = Name ('[' nest(IndexKey) ']')+ '=' Expr                            L6
@@ -207,7 +211,7 @@ Primary       = ~Literal                                                        
               | ~Loop                                                              L6
               | ~ArrayExpr                                                         L1
               | ~Display                                                           L1
-              | !HEAD &('{' Item) ~Block                                           L1
+              | !HEAD &('{' (Item | SingleBind)) ~Block                            L1
               | ~HoleExpr                                                          L15
 AtomExpr      = ATOM                                                               L1
 This          = 'this'                                                             L2
@@ -220,7 +224,8 @@ HoleExpr      = '?'                                                             
 Literal       = INT | FLOAT | RAT | STRING | 'true' | 'false'                      L1
 BinOp         = '+' | '-' | '*' | '/' | '^' | '++' | 'div' | 'mod' | '&&' | '||' | '==' | '!=' | '<=' | '<' | '>=' | '>'   L3
 
-Block         = '{' nest(Item* Expr?) '}'                                          L1
+Block         = '{' nest(SingleBind) '}'                                           L1
+              | '{' nest(Item* Expr?) '}'                                          L1
               | Display                                                            L1
 Display       = '{' nest((Name ':' (Lambda | Expr12)?) % ',' ','?) '}'               L2
               | '{' '}'                                                            L1

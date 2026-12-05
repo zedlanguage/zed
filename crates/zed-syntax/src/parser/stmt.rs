@@ -7,9 +7,13 @@ use crate::token::{Keyword, TokenKind};
 
 impl Parser<'_> {
     /// Parses one statement or trailing expression inside a `{ ... }` block.
-    pub(crate) fn parse_block_item(&mut self) -> BlockItem {
+    ///
+    /// `allow_omit_semi` is `true` only for the first item of a block, allowing
+    /// a sole value binding (`{ a = 1 }`, `{ local a = 1 }`) directly before `}`
+    /// without a trailing `;` (`design/02-02 §2.3`).
+    pub(crate) fn parse_block_item(&mut self, allow_omit_semi: bool) -> BlockItem {
         let start = self.current().span;
-        if let Some(stmt) = self.try_parse_leading_stmt(start) {
+        if let Some(stmt) = self.try_parse_leading_stmt(start, allow_omit_semi) {
             return BlockItem::Stmt(stmt);
         }
         if matches!(
@@ -32,7 +36,7 @@ impl Parser<'_> {
             return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Push { target, value }, span));
         }
         if self.looks_like_binding() {
-            let (targets, ty, value) = self.parse_binding_parts(false);
+            let (targets, ty, value) = self.parse_binding_parts(false, allow_omit_semi);
             let span = start.merge(self.prev_span());
             return BlockItem::Stmt(self.arena.alloc_stmt(
                 Stmt::Bind {
@@ -64,7 +68,11 @@ impl Parser<'_> {
         }
     }
 
-    fn try_parse_leading_stmt(&mut self, start: zed_span::Span) -> Option<crate::ast::StmtId> {
+    fn try_parse_leading_stmt(
+        &mut self,
+        start: zed_span::Span,
+        allow_omit_semi: bool,
+    ) -> Option<crate::ast::StmtId> {
         match self.peek() {
             TokenKind::Kw(Keyword::Return) => {
                 self.bump();
@@ -85,12 +93,16 @@ impl Parser<'_> {
             TokenKind::Kw(Keyword::While) => Some(self.parse_while_stmt()),
             TokenKind::Kw(Keyword::Until) => Some(self.parse_until_stmt()),
             TokenKind::Kw(Keyword::Break) => Some(self.parse_break_stmt()),
-            TokenKind::Kw(Keyword::Local) => Some(self.parse_local_stmt(start)),
+            TokenKind::Kw(Keyword::Local) => Some(self.parse_local_stmt(start, allow_omit_semi)),
             _ => None,
         }
     }
 
-    fn parse_local_stmt(&mut self, start: zed_span::Span) -> crate::ast::StmtId {
+    fn parse_local_stmt(
+        &mut self,
+        start: zed_span::Span,
+        allow_omit_semi: bool,
+    ) -> crate::ast::StmtId {
         if self.peek_at(1) == TokenKind::Kw(Keyword::Initial) {
             let local_span = self.bump().span;
             self.emit_local_initial_error(local_span);
@@ -98,7 +110,7 @@ impl Parser<'_> {
         }
         if self.looks_like_binding_at(self.pos + 1) {
             self.bump(); // `local`
-            let (targets, ty, value) = self.parse_binding_parts(false);
+            let (targets, ty, value) = self.parse_binding_parts(false, allow_omit_semi);
             let span = start.merge(self.prev_span());
             return self.arena.alloc_stmt(
                 Stmt::Bind {
@@ -143,6 +155,7 @@ impl Parser<'_> {
     pub(crate) fn parse_binding_parts(
         &mut self,
         top_level: bool,
+        allow_omit_semi: bool,
     ) -> (Vec<BindTarget>, Option<TypeId>, ExprId) {
         // Optional contextual `let` prefix when followed by a binder (`let x = ...;`).
         if let TokenKind::Ident(sym) = self.peek()
@@ -175,7 +188,9 @@ impl Parser<'_> {
         };
         self.expect(TokenKind::Eq);
         let value = self.parse_expr();
-        if self.expect(TokenKind::Semi).is_none() {
+        if self.eat(TokenKind::Semi).is_none() && !(allow_omit_semi && self.at(TokenKind::RBrace)) {
+            let found = self.current();
+            self.error_unexpected(TokenKind::Semi.describe(), found);
             if top_level {
                 self.sync_to_decl();
             } else {

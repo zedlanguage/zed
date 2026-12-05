@@ -298,8 +298,45 @@ fn differential_syntax_peg_vs_parser_on_expressions_patterns_and_modules() {
         ("({ a: 1 } ~f~ k)", true),
         ("x else #a -> 1", true),
         ("x else (#a | #b) -> 1", true),
+        // R6-00 single-binding no-semicolon blocks & multi-binding blocks (`design/02-02 §2.3, §3.1`).
+        ("{ a = 1 }", true),
+        ("{ a = 1; }", true),
+        ("{ local a = 1 }", true),
+        ("{ local a = 1; }", true),
+        ("{ a: int = 1 }", true),
+        ("{ local a: int = 1 }", true),
+        ("{ a, b = p }", true),
+        ("{ local a, b = p }", true),
+        ("{ _ = f() }", true),
+        ("{ a = 1; b = 2; }", true),
+        ("{ local tmp = 1; tmp + 2 }", true),
+        ("{ a == 1 }", true),
+        ("{ a: 1 }", true),
+        ("{ a -> 1 }", true),
+        ("{ a: { b = 1 } }", true),
+        ("{ { a = 1 } -> 2 }", true),
+        ("if (c) { a = 1 } else { a = 2 }", true),
+        ("if (c) { a = 1; b = 2; } else { a = 2; b = 10; }", true),
+        ("if ({ a = 1 }) { b = 2 } else { b = 3 }", true),
+        ("match x { 0 -> { a = 1 }, _ -> { a = 2 } }", true),
+        ("loop { a = 1 }", true),
+        ("for x in xs { a = x }", true),
+        ("x -> { a = x }", true),
+        ("e else #a -> { a = 0 }", true),
         // Negative cases — both syntax.peg (L1..L7) and parse_expr MUST reject!
         ("if { x = 1; x } { 1 } else { 2 }", false),
+        ("if { a = 1 } { 2 } else { 3 }", false),
+        ("if { local a = 1 } { 2 } else { 3 }", false),
+        ("{ a = 1; b = 2 }", false),
+        ("{ local a = 1; b = 2 }", false),
+        ("{ a = 1 b = 2 }", false),
+        ("{ a = 1, b = 2 }", false),
+        ("{ f(); a = 1 }", false),
+        ("{ return 1 }", false),
+        ("{ break }", false),
+        ("{ p <- 1 }", false),
+        ("{ initial a = 0 }", false),
+        ("{ a[i] = 1 }", false),
         ("a == b == c", false),
         ("a == b != c", false),
         ("0 < x < 10", false),
@@ -481,11 +518,13 @@ g(p: Pt(int)) -> int {
         );
     }
 
-    // ALL 21/31 R3 + R4 corpus programs MUST be accepted by BOTH `syntax.peg` (`Unit`) and `parse_module`!
-    let r3_r4_nums: &[u8] = &[
-        1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 13, 19, 21, 22, 23, 24, 25, 26, 27, 28, 31,
+    // ALL 28/31 R3–R5 corpus programs MUST be accepted by BOTH `syntax.peg` (`Unit`) and `parse_module`,
+    // and ALL 31/31 corpus programs (39 files) MUST be accepted by `syntax.peg` (`L22`)!
+    let r3_r5_nums: &[u8] = &[
+        1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+        28, 29, 31,
     ];
-    for &num in r3_r4_nums {
+    for &num in r3_r5_nums {
         let entry = manifest
             .entries
             .iter()
@@ -505,6 +544,22 @@ g(p: Pt(int)) -> int {
             );
         }
     }
+
+    let peg_all = load_syntax_peg(22).expect("load syntax.peg L22");
+    let mut all_corpus_files = 0usize;
+    for entry in &manifest.entries {
+        for path in entry.layout.all_source_files() {
+            let src = fs::read_to_string(path).expect("read corpus file");
+            let toks = lex(FileId(0), &src, &mut interner).expect("lex corpus");
+            assert!(
+                peg_all.matches_full("Unit", &src, &toks),
+                "syntax.peg (L22) rejected corpus file {}",
+                path.display()
+            );
+            all_corpus_files += 1;
+        }
+    }
+    assert_eq!(all_corpus_files, 39);
 }
 
 #[test]
