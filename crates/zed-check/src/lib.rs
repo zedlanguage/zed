@@ -41,6 +41,7 @@ mod infer_else;
 mod infer_local_decl;
 mod infer_step;
 pub mod interp;
+pub mod introspect;
 pub mod join;
 pub mod lit;
 mod match_bind;
@@ -75,6 +76,7 @@ pub mod ty_lower;
 pub mod ufcs;
 mod ufcs_buckets;
 mod ufcs_coherence;
+pub mod where_refine;
 pub mod witness;
 
 use zed_domains::Interval;
@@ -149,6 +151,28 @@ pub use group::{
 };
 pub use infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
 pub use infer_ctrl::wild::{has_explicit_loose_atoms, tuple_slot_has_loose_atoms};
+pub use introspect::{
+    ArmCheckResult, CallableOperand, ConstraintsCell, DeclRefMeta, DoubleColonCategory,
+    E_INTROSPECT_CYCLIC_CELL, E_INTROSPECT_DECL_REQUIRED, E_INTROSPECT_GENERIC_ARM_ERROR,
+    E_INTROSPECT_GENERIC_SIGNATURE, E_INTROSPECT_NON_SUBTERM_REC, E_INTROSPECT_STAGE_VIOLATION,
+    E_INTROSPECT_UNENUMERABLE, EntailmentVerdict, EnumValue, EvalStage, FieldDesc, IntrospectMeta,
+    IntrospectShape, IntrospectStage, IntrospectiveGenericDef, IntrospectiveInstantiation,
+    MemberAccessKind, NotReadableReason, ParamDesc, ParamKind, ZirNodeKindView, ZirRef,
+    ZirRefReadability, ZirView, check_introspective_generic, classify_double_colon_read,
+    collect_regular_subterms, extract_constraints_cell, read_callable_residual, read_callable_zir,
+    read_constraints_checked, read_decl_name, read_level_names, read_type_fields,
+    read_type_members, read_type_shape, read_type_values, validate_callable_introspect_operand,
+};
+pub use where_refine::{
+    E_INTERFACE_CONTRACT_VIOLATION, E_WHERE_ALWAYS_FAILING, E_WHERE_FORWARD_REF,
+    E_WHERE_INVALID_PREDICATE, E_WHERE_REFINEMENT_UNPROVED, ImplicationStore, InterfaceContract,
+    InterfaceFieldContract, OpaqueAtom, OpaqueAtomId, OpaqueFormula, ProviderField, ProviderModel,
+    RefineCoercionOutcome, RefinedType, RefinementFailure, RefinementScope, RepairKind,
+    RepairOption, WhereBinOp, WhereExpr, WhereUnaryOp, are_refined_disjoint,
+    check_provider_conformance, check_refine_coercion, check_refined_subtype,
+    compute_opaque_atom_id, derive_outer_bound, normalize_where_refinement, refined_cover_base,
+    validate_interface_defaults, validate_refinement_scope,
+};
 /// Checks a complete parsed and resolved compilation unit, returning an
 /// immutable [`TypedUnit`] including checked generation loops and top-level
 /// indexed definitions.
