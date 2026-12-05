@@ -36,6 +36,39 @@ pub(crate) fn seed_unit_headers(env: &mut TypeEnv, inputs: &CheckInputs<'_>, top
         seed_single_decl_header(env, inputs, unwrap_decl_id(inputs.ast, raw_id));
     }
     index_ufcs_candidates(env);
+    zed_check::block_check::seed_staged_empty_callables(env, inputs, top_decls);
+}
+
+/// Validates uniform four-form branch rules on a DAG-split `Expr::If` join node,
+/// assigns `joined` onto `if_expr` + `wrapper_blocks`, and propagates [`zed_check::BlockForm`]
+/// + diverging status to enclosing wrapper blocks.
+pub(crate) fn finalize_staged_if_join_blocks(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    info: &crate::dag_build::IfJoinInfo,
+    joined: TypeId,
+    pruned_if_arms: &FastHashMap<ExprId, bool>,
+) {
+    env.set_expr_type(info.if_expr, joined);
+    for &blk in &info.wrapper_blocks {
+        env.set_expr_type(blk, joined);
+    }
+    if let Some(zed_syntax::ast::Expr::If {
+        then_branch,
+        else_branch,
+        ..
+    }) = inputs.ast.expr(info.if_expr)
+    {
+        zed_check::block_check::finalize_staged_if_uniform(
+            env,
+            inputs,
+            info.if_expr,
+            *then_branch,
+            *else_branch,
+            &info.wrapper_blocks,
+            pruned_if_arms.get(&info.if_expr).copied(),
+        );
+    }
 }
 
 fn seed_single_decl_header(env: &mut TypeEnv, inputs: &CheckInputs<'_>, id: DeclId) {

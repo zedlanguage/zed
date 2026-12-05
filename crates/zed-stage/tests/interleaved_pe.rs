@@ -319,12 +319,12 @@ e4 = even(4);
     assert!(st_cyc.residual.is_none());
 
     // 2c: BothLive narrowings (`x != 0` in else eliminates `#divByZero`),
-    // multi-arm union, 1-arm pruned `if` -> `unit`, 1-arm dynamic `if` -> `1 | unit`.
+    // multi-arm union, 1-arm pruned `if` -> `unit`, 1-arm dynamic Form 0 `if` -> `unit`.
     let narrow_src = "\
 safe_div(x: int) -> int = if x == 0 { 1 } else { 10 / x };
 pick_union(b: bool) = if b { 1 } else { true };
 skip_arm() = if false { 1 / 0 };
-maybe_one(b: bool) = if b { 1 };
+maybe_one(b: bool) = if b { print(1); };
 ";
     let mut st_nar = compile_unit_interleaved(
         FileId(14),

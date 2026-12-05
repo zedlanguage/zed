@@ -30,6 +30,72 @@ pub(crate) use self::branches::{
 pub(crate) use self::post::verify_unit_uniform_blocks;
 pub(crate) use self::prepass::precollect_empty_callables;
 
+/// Pre-registers Form 0 (effect-only) callables during staged header seeding.
+pub fn seed_staged_empty_callables(
+    env: &mut crate::env::TypeEnv,
+    inputs: &crate::CheckInputs<'_>,
+    top_decls: &[zed_syntax::ast::DeclId],
+) {
+    precollect_empty_callables(env, inputs.ast, top_decls, inputs.resolved, inputs.interner);
+}
+
+/// Validates uniform four-form branch rules on a DAG-split `Expr::If` join node
+/// and propagates its classified [`BlockForm`] and diverging status onto every
+/// enclosing trivial wrapper block.
+pub fn finalize_staged_if_uniform(
+    env: &mut crate::env::TypeEnv,
+    inputs: &crate::CheckInputs<'_>,
+    if_expr: ExprId,
+    then_branch: ExprId,
+    else_branch: Option<ExprId>,
+    wrapper_blocks: &[ExprId],
+    pruned: Option<bool>,
+) {
+    check_if_uniform_branches(
+        env,
+        inputs,
+        if_expr,
+        then_branch,
+        else_branch,
+        matches!(pruned, Some(false)),
+        matches!(pruned, Some(true)),
+    );
+    let form = env.blocks.expr_branch_form(if_expr);
+    for &blk in wrapper_blocks {
+        env.blocks.block_forms.insert(blk, form.clone());
+    }
+    if env.blocks.diverging_exprs.contains(&if_expr) {
+        for &blk in wrapper_blocks {
+            env.blocks.diverging_exprs.insert(blk);
+        }
+    }
+}
+
+/// Runs unit-wide external effect inference and post-effect Form 0 validation
+/// (`E_DEAD_EFFECTLESS_BLOCK`, `E_EMPTY_BLOCK_VALUE`, `main()` exit-0) for
+/// staged compilation passes.
+pub fn finalize_staged_unit_uniform_blocks(
+    env: &mut crate::env::TypeEnv,
+    inputs: &crate::CheckInputs<'_>,
+    top_decls: &[zed_syntax::ast::DeclId],
+) {
+    crate::effects::infer_unit_effects(
+        env,
+        inputs.ast,
+        top_decls,
+        inputs.resolved,
+        inputs.interner,
+    );
+    verify_unit_uniform_blocks(
+        env,
+        inputs.ast,
+        top_decls,
+        inputs.resolved,
+        inputs.interner,
+        inputs.source,
+    );
+}
+
 /// Form 0 block or Form 0 conditional/call used in a value-requiring position.
 pub const E_EMPTY_BLOCK_VALUE: &str = "E_EMPTY_BLOCK_VALUE";
 /// Explicit Form 0 block lacks `writesExternal` or enclosing loop/stream effect.

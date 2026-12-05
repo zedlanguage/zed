@@ -27,8 +27,8 @@ use crate::rec_effects::{
 };
 use crate::stage_guard::{check_stage_limit_errors, emit_blocked_check_diag};
 use crate::unit_env::{
-    ElabFoldOut, bind_fn_params, check_top_bind_decl, elaborate_and_fold, fn_return_ctx,
-    seed_unit_headers, verify_fn_return,
+    ElabFoldOut, bind_fn_params, check_top_bind_decl, elaborate_and_fold,
+    finalize_staged_if_join_blocks, fn_return_ctx, seed_unit_headers, verify_fn_return,
 };
 use crate::unit_env_prune::prune_resolved_builtin_method_errors;
 use crate::{StageError, StageLimits};
@@ -232,6 +232,7 @@ fn run_interleaved_dag(
         &exec.errored_nodes,
     )?;
     run_unit_post_checks(exec.env, &exec.inputs, top_decls, fuel_exhaust_sym);
+    zed_check::block_check::finalize_staged_unit_uniform_blocks(exec.env, &exec.inputs, top_decls);
     Ok(InterleavedDagOut {
         metrics,
         known: exec.known,
@@ -463,10 +464,7 @@ impl InterleavedExecutor<'_> {
         } else {
             self.env.arena.union(tys)
         };
-        self.env.set_expr_type(info.if_expr, joined);
-        for &blk in &info.wrapper_blocks {
-            self.env.set_expr_type(blk, joined);
-        }
+        finalize_staged_if_join_blocks(self.env, &self.inputs, info, joined, &self.pruned_if_arms);
         if !info.is_root {
             if let Some(&parent_if) = self.arm_parent_if.get(&node_id) {
                 self.arm_results.entry(parent_if).or_default().push(joined);
