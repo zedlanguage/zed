@@ -211,6 +211,8 @@ Each facet's `transfer` defines its propagation across operations; its wildcard 
 4. **Evidence and hint facts** (algebraic laws, `cost`, user evidence/hint facets): default to `lattice.top` unless `transfer` names the operation and (for evidence facets) its soundness law is proved; compiler-derived hints such as `f::cost` are re-derived for compound expressions.
 5. **Level facts** (`names`, `order`): follow collection levels through `as`, `into`, joins, and reductions without being altered by element-wise operations.
 
+**Normative — Dead-Branch Exclusion & Call-Site Quiescent Propagation:** Every facet in all five transfer classes — alongside implicit external effects (`readsExternal`/`writesExternal`), `mustConsume` obligations, and structural capability grants — obeys the path-sensitive dead-branch exclusion and call-site polyvariant specialization rules of [Interleaved Check–PE DAG §2.5 & §2.10](../05-compilation-and-runtime/02-interleaved-check-pe-dag.md#210-call-site-polyvariant-specialization-canonical-post-fold-deduplication-and-quiescent-fact-wave-propagation). No fact, taint, precision downgrade, capability requirement, or user facet originating strictly inside a statically unreachable (`GuardSelect`-pruned or `Bottom`-narrowed) branch propagates into the enclosing scope or caller; facet and taint summary edges in `CompileDag` settle only after upstream specialization and pruning waves reach quiescence, and distinct call-site specializations folding to identical residual control flow and code share one deduplicated `CanonicalSpecId`. (Inside `@cryptosafe`, branches conditioned on secret values evaluate branch-free via `ctselect` and remain live unless the condition is a non-secret compile-time constant.)
+
 ---
 
 ## 3. Reading Facts (`::`) vs Calling Functions (`.`)
@@ -528,7 +530,7 @@ Zed enforces **noninterference up to declared sanitizers and resource channels**
    - the lookup key of an indexing or membership operation;
    - the **domain taint** of every collection operand (recording the taint of predicates in `where`, key functions in `rekey`/`group`, and lengths/bounds — so `::card`, `::len`, `::domain`, and `k in m::domain` inherit the taint of a `where` over tainted values even when surviving entries are `#clean`);
    - failure atoms in union results (so `parse(s) is #syntaxError` carries the taint of `s`).
-   No user facet may replace or weaken this transfer rule.
+   No user facet may replace or weaken this transfer rule. **Dead-branch exclusion:** Taint joins range strictly over live (non-pruned) branches after compile-time `GuardSelect` pruning and call-site specialization reach quiescence in `CompileDag` (so a statically excluded branch that touches `#untrusted` data does not taint the specialized callee or caller; secret-conditioned `@cryptosafe` branches stay live via `ctselect`).
 3. **Sinks and `@sanitizer`:** Standard-library sinks interpreting text as code (SQL query text, markup templates, compiled regex patterns, child process executable paths) demand `Utf8String with taint(#clean)`, while structured parameter slots (bound SQL parameters, escaping template slots) accept any taint. Only a function annotated `@sanitizer` may return a value with lower taint than its input; every `@sanitizer` is indexed and counted as an auditable trust point in the compiler's obligations report.
 4. **Zero-overhead erasure:** Taint has no runtime representation; clean programs compile to identical ZIR. Outside `@cryptosafe` functions, timing and termination channels are outside the noninterference guarantee.
 
@@ -536,7 +538,7 @@ Zed enforces **noninterference up to declared sanitizers and resource channels**
 
 Ports are the **only** ambient authority in Zed ([Ports, Capabilities, and Code Units](../03-core-calculus-and-semantics/06-ports-capabilities-and-units.md)). No port is accessible by bare name:
 - `main` receives CLI arguments, standard streams, and environment through its argument; elsewhere `main::args` requires `port(MainArgs)` and `main::files` requires `port(Files)`.
-- All other ports (`now()`, `randomBytes(n)`, `spawn`, `connect`, etc.) are checked statically across the call graph against the build's permitted port set and explicit importer `grants`. A dependency cannot reach any foreign library, store, or port not granted by its importer.
+- All other ports (`now()`, `randomBytes(n)`, `spawn`, `connect`, etc.) are checked statically across the **live (post-pruning, post-specialization)** call graph against the build's permitted port set and explicit importer `grants`. A dependency cannot reach any foreign library, store, or port not granted by its importer, and statically pruned dead branches do not require grants for ports they can never execute.
 - Child process execution (`spawn`) never invokes a shell, eliminating shell command injection by construction.
 - Content-addressed declarations and cryptographic dependency pins (`zed.pins`) form the build trust boundary.
 
