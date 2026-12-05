@@ -126,29 +126,47 @@ fn build_linear_must_consume_zir(
     let txn_f = EdgeFact::typed(ZirType::State(tag));
     let int_f = EdgeFact::typed(ZirType::Int);
 
+    let gen_fn_f = EdgeFact::typed(ZirType::Function {
+        params: vec![ZirType::Int],
+        results: vec![ZirType::State(tag)],
+    });
     let mut b = ModuleBuilder::new();
     let (f_begin, r_begin, pb) = b.begin_function(
         interner.intern("beginTxn"),
-        &[ParamSpec::new(int_f.clone())],
+        &[
+            ParamSpec::new(gen_fn_f.clone()),
+            ParamSpec::new(int_f.clone()),
+        ],
         false,
         sp,
     )?;
-    let (_, raw_tx) = b.emit_prim(r_begin, PrimOp::Add, &[pb[0], pb[0]], txn_f.clone(), sp)?;
-    b.set_region_results(r_begin, &[raw_tx])?;
+    let (_, raw_tx) = b.emit_apply(
+        r_begin,
+        ApplyTarget::Indirect,
+        &[pb[0], pb[1]],
+        std::slice::from_ref(&txn_f),
+        sp,
+    )?;
+    b.set_region_results(r_begin, &[raw_tx[0]])?;
 
     let (f_commit, r_commit, _) =
         b.begin_function(commit_sym, &[ParamSpec::new(txn_f.clone())], false, sp)?;
     let (_, one) = b.emit_const(r_commit, ConstVal::Int(Int::from(1)), int_f.clone(), sp)?;
     b.set_region_results(r_commit, &[one])?;
 
-    let (f_main, r_main, _) = b.begin_function(interner.intern("main"), &[], true, sp)?;
+    let (f_main, r_main, pm) = b.begin_function(
+        interner.intern("main"),
+        &[ParamSpec::new(gen_fn_f)],
+        true,
+        sp,
+    )?;
     b.set_entry(f_main);
     let (_, mut acc) = b.emit_const(r_main, ConstVal::Int(Int::from(0)), int_f.clone(), sp)?;
     for _ in 0..n {
         let (_, tx_v) = b.emit_apply(
             r_main,
             ApplyTarget::Direct(f_begin),
-            &[acc],
+            &[pm[0], acc],
             std::slice::from_ref(&txn_f),
             sp,
         )?;

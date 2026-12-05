@@ -7,12 +7,13 @@
 //! unrelated call sites.
 
 use zed_ds::Id;
+use zed_intern::SymId;
 
 use super::linearity::summarize_region;
 use super::state_graph::{
-    CallableIndex, is_concrete_non_state, is_mixed_union_bridge, is_state_value_ty,
+    CallableIndex, is_concrete_non_state, is_non_token_output, is_state_value_ty,
 };
-use super::{MSG_LAM_OUTER, RegionStateSummary, is_root_unit_const, port_err};
+use super::{LinearToken, MSG_LAM_OUTER, RegionStateSummary, is_root_unit_const, port_err};
 use crate::error::ZirError;
 use crate::facts::ZirType;
 use crate::ir::{ApplyTarget, NodeId, NodeKind, RegionId, ValueId, ZirModule};
@@ -32,23 +33,24 @@ impl PortViolation {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SlotClass {
-    FixedState,
+pub(super) enum SlotClass<'a> {
+    FixedState(Option<&'a ZirType>),
     ConcreteNonState,
     Poly(u32),
 }
 
-pub(super) type SlotPair = (Vec<SlotClass>, Vec<SlotClass>);
+pub(super) type SlotPair<'a> = (Vec<SlotClass<'a>>, Vec<SlotClass<'a>>);
 
-pub(super) struct PolySlotAssign {
+pub(super) struct PolySlotAssign<'a> {
     pub(super) violations: Vec<Option<PortViolation>>,
-    pub(super) slots: Vec<SlotPair>,
+    pub(super) slots: Vec<SlotPair<'a>>,
 }
 
 #[derive(Default)]
-pub(super) struct CallableSummary {
-    pub(super) param_slots: Vec<SlotClass>,
-    pub(super) result_slots: Vec<SlotClass>,
+pub(super) struct CallableSummary<'a> {
+    pub(super) param_slots: Vec<SlotClass<'a>>,
+    pub(super) result_slots: Vec<SlotClass<'a>>,
+    pub(super) root_minted_ports: Vec<SymId>,
 }
 
 pub(super) struct ParametricSolver<'a> {
@@ -57,11 +59,12 @@ pub(super) struct ParametricSolver<'a> {
     uf_parent: Vec<u32>,
     uf_rank: Vec<u8>,
     pub(super) cls_fixed_state: Vec<bool>,
+    pub(super) cls_state_ty: Vec<Option<&'a ZirType>>,
     pub(super) cls_concrete_non_state: Vec<bool>,
     pub(super) cls_violation: Vec<Option<PortViolation>>,
     pub(super) state: Vec<bool>,
     pub(super) val_poly_slot: Vec<u32>,
-    pub(super) summaries: Vec<CallableSummary>,
+    pub(super) summaries: Vec<CallableSummary<'a>>,
     pub(super) scc_poly_violations: Vec<Vec<Option<PortViolation>>>,
     region_sums: Vec<RegionStateSummary>,
     poly_rep: Vec<(u64, ValueId)>,
@@ -77,13 +80,22 @@ impl<'a> ParametricSolver<'a> {
             .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
             .collect();
         let mut cls_fixed_state = vec![false; v_len];
+        let mut cls_state_ty = vec![None; v_len];
         let mut cls_concrete_non_state = vec![false; v_len];
         for (i, fact) in m.edge_facts.iter().enumerate() {
             let vid = ValueId(u32::try_from(i).unwrap_or(u32::MAX));
             if is_state_value_ty(&fact.ty) {
                 cls_fixed_state[i] = true;
+                cls_state_ty[i] = Some(&fact.ty);
             } else if is_concrete_non_state(&fact.ty) && !idx.is_lambda_capture_val(m, vid) {
                 cls_concrete_non_state[i] = true;
+            }
+        }
+        for (nid, _) in m.nodes.iter_enumerated() {
+            for (slot, &ov) in m.node_outputs(nid).unwrap_or(&[]).iter().enumerate() {
+                if !cls_fixed_state[ov.index()] && is_non_token_output(m, nid, slot) {
+                    cls_concrete_non_state[ov.index()] = true;
+                }
             }
         }
         let state = cls_fixed_state.to_vec();
@@ -98,6 +110,7 @@ impl<'a> ParametricSolver<'a> {
             uf_parent,
             uf_rank: vec![0u8; v_len],
             cls_fixed_state,
+            cls_state_ty,
             cls_concrete_non_state,
             cls_violation: vec![None; v_len],
             state,
@@ -119,7 +132,7 @@ impl<'a> ParametricSolver<'a> {
         for cid in 0..self.idx.callables.len() {
             self.check_escaping_lambda_state(cid)?;
         }
-        Ok(())
+        self.check_non_token_origins()
     }
 
     pub(super) fn find(&mut self, v: ValueId) -> usize {
@@ -156,23 +169,7 @@ impl<'a> ParametricSolver<'a> {
         if self.cls_violation[ra].is_none() {
             self.cls_violation[ra] = self.cls_violation[rb];
         }
-    }
-
-    fn mark_fixed_state(&mut self, v: ValueId) {
-        let r = self.find(v);
-        self.cls_fixed_state[r] = true;
-    }
-
-    fn mark_concrete_non_state(&mut self, v: ValueId) {
-        let r = self.find(v);
-        self.cls_concrete_non_state[r] = true;
-    }
-
-    fn attach_violation(&mut self, v: ValueId, viol: PortViolation) {
-        let r = self.find(v);
-        if self.cls_violation[r].is_none() {
-            self.cls_violation[r] = Some(viol);
-        }
+        self.merge_state_ty(ra, self.cls_state_ty[rb], b);
     }
 
     fn solve_scc(&mut self, scc_idx: usize) -> Result<(), ZirError> {
@@ -199,22 +196,51 @@ impl<'a> ParametricSolver<'a> {
                 }
             }
         }
+        self.summarize_scc_regions(&comp, &mut poly_assign.violations)?;
+        let mut scc_minted: Vec<SymId> = Vec::new();
         for &cid in &comp {
+            let body = self.idx.callables[cid].body;
+            for &tok in &self.region_sums[body.index()].fixed.consumed_outer {
+                if let LinearToken::RootPort(port) = tok {
+                    scc_minted.push(port);
+                }
+            }
+        }
+        scc_minted.sort_unstable();
+        scc_minted.dedup();
+        let recheck = !scc_minted.is_empty() && self.scc_has_internal_call(scc_idx, &comp);
+        self.store_scc_summaries(scc_idx, &comp, poly_assign, scc_minted);
+        if recheck {
+            let mut viols = std::mem::take(&mut self.scc_poly_violations[scc_idx]);
+            let res = self.summarize_scc_regions(&comp, &mut viols);
+            self.scc_poly_violations[scc_idx] = viols;
+            res?;
+        }
+        Ok(())
+    }
+
+    fn summarize_scc_regions(
+        &mut self,
+        comp: &[usize],
+        poly_viols: &mut [Option<PortViolation>],
+    ) -> Result<(), ZirError> {
+        for &cid in comp {
             let reg_len = self.idx.callable_regions[cid].len();
             for ri in 0..reg_len {
                 let rid = self.idx.callable_regions[cid][ri];
                 let sum = summarize_region(
                     self.m,
+                    &self.idx,
+                    &self.summaries,
                     rid,
                     &self.state,
                     &self.val_poly_slot,
                     &mut self.region_sums,
-                    &mut poly_assign.violations,
+                    poly_viols,
                 )?;
                 self.region_sums[rid.index()] = sum;
             }
         }
-        self.store_scc_summaries(scc_idx, &comp, poly_assign);
         Ok(())
     }
 
@@ -242,9 +268,9 @@ impl<'a> ParametricSolver<'a> {
         }
     }
 
-    fn apply_ty_hint(&mut self, v: ValueId, ty: &ZirType) {
+    fn apply_ty_hint(&mut self, v: ValueId, ty: &'a ZirType) {
         if is_state_value_ty(ty) {
-            self.mark_fixed_state(v);
+            self.mark_fixed_state(v, Some(ty));
         } else if is_concrete_non_state(ty) {
             self.mark_concrete_non_state(v);
         }
@@ -291,7 +317,7 @@ impl<'a> ParametricSolver<'a> {
                                 .edge_fact(cap)
                                 .is_some_and(|f| f.ty == ZirType::Unknown)
                         {
-                            self.mark_fixed_state(cap);
+                            self.mark_fixed_state(cap, None);
                         }
                     }
                 }
@@ -302,11 +328,6 @@ impl<'a> ParametricSolver<'a> {
     }
 
     fn union_vals(&mut self, a: ValueId, b: ValueId) {
-        if let (Some(fa), Some(fb)) = (self.m.edge_fact(a), self.m.edge_fact(b))
-            && is_mixed_union_bridge(&fa.ty, &fb.ty)
-        {
-            return;
-        }
         self.union(a, b);
     }
 
@@ -393,21 +414,19 @@ impl<'a> ParametricSolver<'a> {
                     _ => None,
                 });
             for (i, &arg) in args.iter().enumerate() {
-                if fn_sig
-                    .and_then(|(ps, _)| ps.get(i))
-                    .is_some_and(is_state_value_ty)
+                if let Some(pty) = fn_sig.and_then(|(ps, _)| ps.get(i))
+                    && is_state_value_ty(pty)
                 {
-                    self.mark_fixed_state(arg);
+                    self.mark_fixed_state(arg, Some(pty));
                 } else {
                     self.mark_concrete_non_state(arg);
                 }
             }
             for (j, &out) in outs.iter().enumerate() {
-                if fn_sig
-                    .and_then(|(_, rs)| rs.get(j))
-                    .is_some_and(is_state_value_ty)
+                if let Some(rty) = fn_sig.and_then(|(_, rs)| rs.get(j))
+                    && is_state_value_ty(rty)
                 {
-                    self.mark_fixed_state(out);
+                    self.mark_fixed_state(out, Some(rty));
                 } else {
                     self.mark_concrete_non_state(out);
                 }
@@ -442,11 +461,11 @@ impl<'a> ParametricSolver<'a> {
         &mut self,
         callee_scc: usize,
         v: ValueId,
-        slot: SlotClass,
+        slot: SlotClass<'a>,
         cur_stamp: u64,
     ) {
         match slot {
-            SlotClass::FixedState => self.mark_fixed_state(v),
+            SlotClass::FixedState(ty) => self.mark_fixed_state(v, ty),
             SlotClass::ConcreteNonState => self.mark_concrete_non_state(v),
             SlotClass::Poly(k) => {
                 let ki = k as usize;
@@ -460,16 +479,6 @@ impl<'a> ParametricSolver<'a> {
                     self.attach_violation(v, viol);
                 }
             }
-        }
-    }
-
-    fn store_scc_summaries(&mut self, scc_idx: usize, comp: &[usize], assign: PolySlotAssign) {
-        self.scc_poly_violations[scc_idx] = assign.violations;
-        for (&cid, (param_slots, result_slots)) in comp.iter().zip(assign.slots) {
-            self.summaries[cid] = CallableSummary {
-                param_slots,
-                result_slots,
-            };
         }
     }
 }

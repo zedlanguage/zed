@@ -4,8 +4,8 @@
 use zed_ds::Id;
 use zed_hash::FastHashSet;
 
-use super::state_graph::canon_val;
-use super::summary::PortViolation;
+use super::state_graph::{CallableIndex, canon_val};
+use super::summary::{CallableSummary, PortViolation};
 use super::{
     LinCtx, LinearToken, MSG_ALIAS_CHILD, MSG_BAD_IN, MSG_BAD_OUT, MSG_ELSE_BOTH, MSG_FORK,
     MSG_GAMMA_PRED, MSG_LAM_CAP, MSG_LAM_OUTER, MSG_PRIM_PACK, MSG_RET_DUP, MSG_RET_USED,
@@ -23,8 +23,14 @@ struct RegionAccum {
     returned_poly: FastHashSet<LinearToken>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "summarizes fixed and polymorphic token linearity with callable root-mint summaries"
+)]
 pub(super) fn summarize_region(
     module: &ZirModule,
+    idx: &CallableIndex,
+    callable_sums: &[CallableSummary<'_>],
     rid: RegionId,
     state: &[bool],
     val_poly: &[u32],
@@ -36,6 +42,8 @@ pub(super) fn summarize_region(
     let first_nid = region.nodes.first().copied().unwrap_or(NodeId(0));
     let mut c = LinCtx {
         m: module,
+        idx,
+        summaries: callable_sums,
         state,
         val_poly,
         rid,
@@ -215,6 +223,17 @@ fn check_node_linearity(
                     )?;
                 } else if c.val_poly[v.index()] != u32::MAX {
                     c.consume_poly(&mut acc.consumed_poly, poly_viols, v, MSG_FORK);
+                }
+            }
+            if let Some(callee_cid) = c.idx.resolve_apply_callable(m, target, ins) {
+                let err_v = ins.first().copied().unwrap_or(ValueId(u32::MAX));
+                for &port in &c.summaries[callee_cid].root_minted_ports {
+                    c.consume(
+                        &mut acc.consumed_fixed,
+                        LinearToken::RootPort(port),
+                        err_v,
+                        MSG_ROOT_DUP,
+                    )?;
                 }
             }
         }

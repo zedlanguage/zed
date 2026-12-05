@@ -399,7 +399,7 @@ fn aot_output_modes_exit_codes_and_real_os_ports_stdout_stderr_clock() -> TestRe
     let st_out_f = EdgeFact::typed(ZirType::State(stdout_sym));
     let st_err_f = EdgeFact::typed(ZirType::State(stderr_sym));
     let st_clk_f = EdgeFact::typed(ZirType::State(clock_sym));
-    let (_, s1) = b.emit_port_call(
+    let (_, _s1) = b.emit_port_call(
         rid,
         stdout_sym,
         PortOp::Push,
@@ -407,11 +407,11 @@ fn aot_output_modes_exit_codes_and_real_os_ports_stdout_stderr_clock() -> TestRe
         &[st_out_f],
         sp,
     )?;
-    let (_, s2) = b.emit_port_call(
+    let (_, _s2) = b.emit_port_call(
         rid,
         stderr_sym,
         PortOp::Push,
-        &[s1[0], err_msg],
+        &[st_tok, err_msg],
         &[st_err_f],
         sp,
     )?;
@@ -419,7 +419,7 @@ fn aot_output_modes_exit_codes_and_real_os_ports_stdout_stderr_clock() -> TestRe
         rid,
         clock_sym,
         PortOp::Sync,
-        &[s2[0]],
+        &[st_tok],
         &[st_clk_f, EdgeFact::typed(ZirType::Int)],
         sp,
     )?;

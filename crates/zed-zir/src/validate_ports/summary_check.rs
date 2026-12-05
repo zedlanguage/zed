@@ -3,12 +3,12 @@
 
 use zed_ds::Id;
 
-use super::state_graph::{is_concrete_non_state, is_mixed_union_bridge, is_state_value_ty};
+use super::state_graph::{is_concrete_non_state, is_state_value_ty};
 use super::summary::{ParametricSolver, SlotClass};
+use super::type_check::{fn_state_types_compatible, fn_type_has_state, state_slot_type_mismatch};
 use super::{
     MSG_BAD_IN, MSG_BAD_OUT, MSG_ESC_LAM_SIG, MSG_GAMMA_PRED, MSG_OPAQUE_FN_STATE,
-    fn_state_types_compatible, fn_type_has_state, is_root_unit_const, port_err,
-    state_slot_type_mismatch,
+    is_root_unit_const, port_err,
 };
 use crate::error::ZirError;
 use crate::facts::ZirType;
@@ -107,6 +107,9 @@ impl ParametricSolver<'_> {
     }
 
     fn is_slot_ty_mismatch(&self, val: ValueId, slot: ValueId) -> bool {
+        if self.idx.is_lambda_capture_val(self.m, val) && self.state[val.index()] {
+            return false;
+        }
         let vt = self.m.edge_fact(val).map(|f| &f.ty);
         self.m
             .edge_fact(slot)
@@ -141,13 +144,6 @@ impl ParametricSolver<'_> {
                 .is_some_and(|f| is_concrete_non_state(&f.ty))
     }
 
-    fn is_mixed_bridge_vals(&self, a: ValueId, b: ValueId) -> bool {
-        self.m
-            .edge_fact(a)
-            .zip(self.m.edge_fact(b))
-            .is_some_and(|(fa, fb)| is_mixed_union_bridge(&fa.ty, &fb.ty))
-    }
-
     fn check_region_state_types(&self, scc_idx: usize, rid: RegionId) -> Result<(), ZirError> {
         let reg = &self.m.regions.as_slice()[rid.index()];
         for &nid in &reg.nodes {
@@ -156,9 +152,10 @@ impl ParametricSolver<'_> {
             match self.m.nodes.as_slice()[nid.index()].kind {
                 NodeKind::LoadParam { index } => {
                     if let (Some(&pv), Some(&ov)) = (reg.params.get(index as usize), outs.first()) {
-                        if (self.state[pv.index()] || self.state[ov.index()])
-                            && (self.is_bad_concrete_val(pv) || self.is_bad_concrete_val(ov))
-                            && !self.is_mixed_bridge_vals(pv, ov)
+                        if ((self.state[pv.index()] || self.state[ov.index()])
+                            && (self.is_bad_concrete_val(pv) || self.is_bad_concrete_val(ov)))
+                            || self.is_slot_ty_mismatch(pv, ov)
+                            || self.is_slot_ty_mismatch(ov, pv)
                         {
                             return Err(port_err(rid, nid, ov, MSG_BAD_OUT));
                         }
@@ -240,19 +237,17 @@ impl ParametricSolver<'_> {
         for (i, &fv) in fwd.iter().enumerate() {
             if let Some(&pv) = creg.params.get(p_off + i) {
                 self.check_fn_state_transfer(rid, nid, fv, pv)?;
-                if (self.state[fv.index()] || self.state[pv.index()])
-                    && (self.is_bad_concrete_val(fv) || self.is_bad_concrete_val(pv))
-                    && !self.is_mixed_bridge_vals(fv, pv)
+                let skip_theta_unit = back
+                    && is_root_unit_const(self.m, fv)
+                    && self
+                        .m
+                        .edge_fact(pv)
+                        .is_some_and(|f| f.ty == ZirType::Unknown);
+                if !skip_theta_unit
+                    && (((self.state[fv.index()] || self.state[pv.index()])
+                        && (self.is_bad_concrete_val(fv) || self.is_bad_concrete_val(pv)))
+                        || self.is_slot_ty_mismatch(fv, pv))
                 {
-                    if back
-                        && is_root_unit_const(self.m, fv)
-                        && self
-                            .m
-                            .edge_fact(pv)
-                            .is_some_and(|f| f.ty == ZirType::Unknown)
-                    {
-                        continue;
-                    }
                     return Err(port_err(rid, nid, fv, MSG_BAD_IN));
                 }
             }
@@ -260,9 +255,9 @@ impl ParametricSolver<'_> {
         for (j, &rv) in creg.results.get(r_off..).unwrap_or(&[]).iter().enumerate() {
             if let Some(&ov) = outs.get(j) {
                 self.check_fn_state_transfer(rid, nid, rv, ov)?;
-                if (self.state[rv.index()] || self.state[ov.index()])
-                    && (self.is_bad_concrete_val(rv) || self.is_bad_concrete_val(ov))
-                    && !self.is_mixed_bridge_vals(rv, ov)
+                if ((self.state[rv.index()] || self.state[ov.index()])
+                    && (self.is_bad_concrete_val(rv) || self.is_bad_concrete_val(ov)))
+                    || self.is_slot_ty_mismatch(rv, ov)
                 {
                     let bad = if self.is_bad_concrete_val(ov) { ov } else { rv };
                     return Err(port_err(rid, nid, bad, MSG_BAD_OUT));
@@ -270,9 +265,9 @@ impl ParametricSolver<'_> {
             }
             if back && let Some(&pv) = creg.params.get(j) {
                 self.check_fn_state_transfer(rid, nid, rv, pv)?;
-                if (self.state[rv.index()] || self.state[pv.index()])
-                    && (self.is_bad_concrete_val(rv) || self.is_bad_concrete_val(pv))
-                    && !self.is_mixed_bridge_vals(rv, pv)
+                if ((self.state[rv.index()] || self.state[pv.index()])
+                    && (self.is_bad_concrete_val(rv) || self.is_bad_concrete_val(pv)))
+                    || self.is_slot_ty_mismatch(rv, pv)
                 {
                     return Err(port_err(rid, nid, rv, MSG_BAD_OUT));
                 }
@@ -379,7 +374,7 @@ impl ParametricSolver<'_> {
         {
             self.check_fn_state_transfer(rid, nid, arg, pv)?;
             if (self.state[arg.index()] && slot == SlotClass::ConcreteNonState)
-                || (slot == SlotClass::FixedState && self.is_bad_concrete_val(arg))
+                || (matches!(slot, SlotClass::FixedState(_)) && self.is_bad_concrete_val(arg))
                 || (self.state[arg.index()] && self.is_bad_concrete_val(arg))
                 || self.is_slot_ty_mismatch(arg, pv)
             {
@@ -401,7 +396,7 @@ impl ParametricSolver<'_> {
         {
             self.check_fn_state_transfer(rid, nid, rv, ov)?;
             if (self.state[ov.index()] && slot == SlotClass::ConcreteNonState)
-                || (slot == SlotClass::FixedState && self.is_bad_concrete_val(ov))
+                || (matches!(slot, SlotClass::FixedState(_)) && self.is_bad_concrete_val(ov))
                 || (self.state[ov.index()] && self.is_bad_concrete_val(ov))
                 || self.is_slot_ty_mismatch(rv, ov)
             {

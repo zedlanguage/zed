@@ -457,12 +457,7 @@ fn build_port_escape_module() -> Result<(ZirModule, ModuleRcPlan, AtomTable), Bo
     let sp = Span::synthetic();
     let (fid, root, _) = b.begin_function(interner.intern("port_escape"), &[], true, sp)?;
     b.set_entry(fid);
-    let (_, st0) = b.emit_const(
-        root,
-        ConstVal::Unit,
-        EdgeFact::typed(ZirType::State(stdout_sym)),
-        sp,
-    )?;
+    let (_, st0) = b.emit_const(root, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
     let (_, msg) = b.emit_const(
         root,
         ConstVal::Str("hi".into()),

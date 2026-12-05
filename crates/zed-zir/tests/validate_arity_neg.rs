@@ -946,26 +946,19 @@ fn rejects_unknown_typed_forwarded_child_formals_and_outputs() -> TestRes {
     }
 
     // 9. Theta loop-carried `Unknown` back-edge: rejects packing `p0`, keeps `ConstVal::Unit` init unpoisoned.
+    let fn_gen_st = EdgeFact::typed(ZirType::Function {
+        params: Vec::new(),
+        results: vec![ZirType::State(p_io)],
+    });
     for bad_pack in [true, false] {
-        let (mut b, mr, _) = mk_fn(&mut interner, "mk_st", &[])?;
-        let (_, mu) = b.emit_const(mr, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
-        let (_, mpc) = b.emit_port_call(
-            mr,
-            p_io,
-            PortOp::Read,
-            &[mu],
-            &[int_f.clone(), st_io.clone()],
-            sp,
-        )?;
-        b.set_region_results(mr, &[mpc[1]])?;
-        let (_, r, _) = b.begin_function(interner.intern("th_back"), &[], true, sp)?;
+        let (mut b, r, ps) = mk_fn(&mut interner, "th_back", std::slice::from_ref(&fn_gen_st))?;
         let (_, u_init) = b.emit_const(r, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
         let (tb, tp) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(unk.clone())])?;
         let (_, cf) = b.emit_const(tb, ConstVal::Bool(false), bool_f.clone(), sp)?;
         let (_, st_next) = b.emit_apply(
             tb,
-            ApplyTarget::Direct(zed_zir::FuncId(0)),
-            &[],
+            ApplyTarget::Indirect,
+            &[ps[0]],
             std::slice::from_ref(&st_io),
             sp,
         )?;

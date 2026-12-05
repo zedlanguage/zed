@@ -238,6 +238,20 @@ fn r7_polymorphic_gamma_theta_else_lambda_return_sound_for_int_and_rejected_for_
 
     for use_state in [false, true] {
         let (mut b, r, arg, _) = mk_poly_caller(&mut interner, "p_th_cond", use_state, p_io)?;
+        let (bf, br, bp) = b.begin_function(
+            interner.intern("bot_poly"),
+            &[ParamSpec::new(bool_f.clone())],
+            false,
+            sp(),
+        )?;
+        let (_, bo) = b.emit_apply(
+            br,
+            ApplyTarget::Direct(bf),
+            &[bp[0]],
+            std::slice::from_ref(&unk),
+            sp(),
+        )?;
+        b.set_region_results(br, &[bo[0]])?;
         let (hf, hr, hp) = b.begin_function(
             interner.intern("h_th_cond"),
             &[ParamSpec::new(unk.clone())],
@@ -245,8 +259,15 @@ fn r7_polymorphic_gamma_theta_else_lambda_return_sound_for_int_and_rejected_for_
             sp(),
         )?;
         let (tb, tp) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(unk.clone())])?;
-        let (_, c0) = b.emit_const(tb, ConstVal::Int(Int::from(0)), unk.clone(), sp())?;
-        b.set_region_results(tb, &[tp[0], c0])?;
+        let (_, cf) = b.emit_const(tb, ConstVal::Bool(false), bool_f.clone(), sp())?;
+        let (_, next) = b.emit_apply(
+            tb,
+            ApplyTarget::Direct(bf),
+            &[cf],
+            std::slice::from_ref(&unk),
+            sp(),
+        )?;
+        b.set_region_results(tb, &[tp[0], next[0]])?;
         let (_, to) = b.emit_theta(hr, tb, &[hp[0]], std::slice::from_ref(&unk), sp())?;
         b.set_region_results(hr, &[to[0]])?;
         let (_, o) = b.emit_apply(
@@ -749,10 +770,12 @@ fn r7_round1_theta_poly_unit_forging_and_nested_lambda_outer_refs() -> TestRes {
         }
     }
 
-    // 1b. Polymorphic `leak_unit(x: Unknown) -> Unknown` consuming iter-0 `Unit` inside `Theta`:
-    // rejected with MSG_BAD_IN for State(io), allowed for Int; unused `Unit` overwritten by `x` allowed.
-    for (consume_p0, use_state) in [(true, false), (true, true), (false, true)] {
-        let (mut b, mr, arg, _) = mk_poly_caller(&mut interner, "main_leak", use_state, p_io)?;
+    // 1b. Polymorphic `leak_unit() -> Unknown` consuming iter-0 `Unit` inside `Theta`:
+    // rejected with MSG_BAD_IN for State(io), allowed for Int; unused `Unit` overwritten
+    // by a fresh `State(io)` from a non-minting source allowed without feeding `Const(Int 0)`
+    // into a `State` slot.
+    for use_state in [false, true] {
+        let mut b = ModuleBuilder::new();
         let (id_f, id_r, id_p) = b.begin_function(
             interner.intern("id_u"),
             &[ParamSpec::new(unk.clone())],
@@ -760,66 +783,60 @@ fn r7_round1_theta_poly_unit_forging_and_nested_lambda_outer_refs() -> TestRes {
             sp(),
         )?;
         b.set_region_results(id_r, &[id_p[0]])?;
-        let (lf, lr, lp) = b.begin_function(
-            interner.intern("leak_unit"),
-            &[ParamSpec::new(unk.clone())],
-            false,
-            sp(),
-        )?;
+        let (lf, lr, _) = b.begin_function(interner.intern("leak_unit"), &[], false, sp())?;
         let (_, u) = b.emit_const(lr, ConstVal::Unit, unit_f.clone(), sp())?;
-        let (tb, tp) = b.create_region(
-            RegionKind::ThetaBody,
-            &[ParamSpec::new(unk.clone()), ParamSpec::new(unk.clone())],
-        )?;
+        let (tb, tp) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(unk.clone())])?;
         let (_, cf) = b.emit_const(tb, ConstVal::Bool(false), bool_f.clone(), sp())?;
-        if consume_p0 {
-            let _ = b.emit_apply(
-                tb,
-                ApplyTarget::Direct(id_f),
-                &[tp[0]],
-                std::slice::from_ref(&unk),
-                sp(),
-            )?;
-        }
-        let (_, c0_unk) = b.emit_const(tb, ConstVal::Int(Int::from(0)), unk.clone(), sp())?;
-        b.set_region_results(tb, &[cf, tp[1], c0_unk])?;
-        let (_, th) = b.emit_theta(lr, tb, &[u, lp[0]], &[unk.clone(), unk.clone()], sp())?;
-        b.set_region_results(lr, &[th[0]])?;
-        let (_, o) = b.emit_apply(
-            mr,
-            ApplyTarget::Direct(lf),
-            &[arg],
+        let (_, id_o) = b.emit_apply(
+            tb,
+            ApplyTarget::Direct(id_f),
+            &[tp[0]],
             std::slice::from_ref(&unk),
             sp(),
         )?;
+        b.set_region_results(tb, &[cf, id_o[0]])?;
+        let (_, th) = b.emit_theta(lr, tb, &[u], std::slice::from_ref(&unk), sp())?;
+        b.set_region_results(lr, &[th[0]])?;
+        let (mf, mr, _) = b.begin_function(interner.intern("main_leak"), &[], true, sp())?;
+        b.set_entry(mf);
+        let out_ty = if use_state {
+            st_io.clone()
+        } else {
+            int_f.clone()
+        };
+        let (_, o) = b.emit_apply(
+            mr,
+            ApplyTarget::Direct(lf),
+            &[],
+            std::slice::from_ref(&out_ty),
+            sp(),
+        )?;
         b.set_region_results(mr, &[o[0]])?;
-        if consume_p0 && use_state {
+        if use_state {
             assert_port_reason(b, "input 0");
         } else {
             validate_module(&b.finish())?;
         }
     }
 
-    // 1c. Positive control: unused `Unit` init overwritten by fresh `State(io)` from callee -> Ok.
-    let (mut b, _, mr, _) = mk_fn_params(&mut interner, "main_overwrite_ok", &[])?;
-    let (mkf, mkr, _) = b.begin_function(interner.intern("mk_st_ok"), &[], false, sp())?;
-    let (_, mu) = b.emit_const(mkr, ConstVal::Unit, unit_f.clone(), sp())?;
-    let (_, mrd) = b.emit_port_call(
-        mkr,
-        p_io,
-        PortOp::Read,
-        &[mu],
-        &[int_f.clone(), st_io.clone()],
-        sp(),
+    // 1c. Positive control: unused `Unit` init overwritten by fresh `State(io)` from
+    // an opaque producer (zero RootPort double-minting in a loop, zero Int-0 forging) -> Ok.
+    let fn_gen_st = EdgeFact::typed(ZirType::Function {
+        params: Vec::new(),
+        results: vec![ZirType::State(p_io)],
+    });
+    let (mut b, _, mr, mp) = mk_fn_params(
+        &mut interner,
+        "main_overwrite_ok",
+        std::slice::from_ref(&fn_gen_st),
     )?;
-    b.set_region_results(mkr, &[mrd[1]])?;
     let (_, u_init) = b.emit_const(mr, ConstVal::Unit, unit_f, sp())?;
     let (tb, _) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(unk.clone())])?;
-    let (_, cf) = b.emit_const(tb, ConstVal::Bool(false), bool_f, sp())?;
+    let (_, cf) = b.emit_const(tb, ConstVal::Bool(false), bool_f.clone(), sp())?;
     let (_, fresh) = b.emit_apply(
         tb,
-        ApplyTarget::Direct(mkf),
-        &[],
+        ApplyTarget::Indirect,
+        &[mp[0]],
         std::slice::from_ref(&st_io),
         sp(),
     )?;

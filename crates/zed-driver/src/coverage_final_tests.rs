@@ -162,7 +162,7 @@ fn cov_final_oracle_port_oracle_and_pipeline_edges() {
             rid,
             stdout_sym,
             PortOp::Push,
-            &[clk[0], chosen[0]],
+            &[st0, chosen[0]],
             &[EdgeFact::typed(ZirType::State(stdout_sym))],
             sp,
         )

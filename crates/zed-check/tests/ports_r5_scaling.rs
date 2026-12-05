@@ -57,15 +57,28 @@ fn build_linear_must_consume_module(
     let int_f = EdgeFact::typed(ZirType::Int);
     let bool_f = EdgeFact::typed(ZirType::Bool);
 
+    let gen_fn_f = EdgeFact::typed(ZirType::Function {
+        params: vec![ZirType::Int],
+        results: vec![ZirType::State(tag)],
+    });
     let mut b = ModuleBuilder::new();
-    let (f_begin, r_begin, _) = b.begin_function(
+    let (f_begin, r_begin, p_begin) = b.begin_function(
         interner.intern("beginTxn"),
-        &[ParamSpec::new(int_f.clone())],
+        &[
+            ParamSpec::new(gen_fn_f.clone()),
+            ParamSpec::new(int_f.clone()),
+        ],
         false,
         sp,
     )?;
-    let (_, dummy) = b.emit_const(r_begin, ConstVal::Unit, txn_f.clone(), sp)?;
-    b.set_region_results(r_begin, &[dummy])?;
+    let (_, dummy) = b.emit_apply(
+        r_begin,
+        ApplyTarget::Indirect,
+        &[p_begin[0], p_begin[1]],
+        std::slice::from_ref(&txn_f),
+        sp,
+    )?;
+    b.set_region_results(r_begin, &[dummy[0]])?;
 
     let (f_commit, r_commit, _) =
         b.begin_function(commit_sym, &[ParamSpec::new(txn_f.clone())], false, sp)?;
@@ -77,8 +90,12 @@ fn build_linear_must_consume_module(
     let (_, c0) = b.emit_const(r_rb, ConstVal::Int(Int::from(0)), int_f.clone(), sp)?;
     b.set_region_results(r_rb, &[c0])?;
 
-    let (f_main, r_main, pm) =
-        b.begin_function(interner.intern("main"), &[ParamSpec::new(bool_f)], true, sp)?;
+    let (f_main, r_main, pm) = b.begin_function(
+        interner.intern("main"),
+        &[ParamSpec::new(bool_f), ParamSpec::new(gen_fn_f)],
+        true,
+        sp,
+    )?;
     b.set_entry(f_main);
     let (_, mut acc) = b.emit_const(r_main, ConstVal::Int(Int::from(0)), int_f.clone(), sp)?;
     for idx in 0..stages {
@@ -91,7 +108,7 @@ fn build_linear_must_consume_module(
         let (_, tx) = b.emit_apply(
             r_main,
             ApplyTarget::Direct(f_begin),
-            &[k],
+            &[pm[1], k],
             std::slice::from_ref(&txn_f),
             sp,
         )?;

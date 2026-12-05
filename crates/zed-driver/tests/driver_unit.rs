@@ -429,7 +429,7 @@ fn replay_host_records_and_replays_stdin_and_clock_zir_ports() -> TestRes {
         rid,
         stdout_sym,
         PortOp::Push,
-        &[r1[1], r1[0]],
+        &[tok, r1[0]],
         &[EdgeFact::typed(ZirType::State(stdout_sym))],
         sp,
     )?;

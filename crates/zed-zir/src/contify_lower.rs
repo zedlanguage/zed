@@ -191,7 +191,6 @@ impl Rewriter<'_> {
                 ConstVal::F32(CanonF32::new(0.0)),
                 EdgeFact::typed(ZirType::F32),
             ),
-            ZirType::State(s) => (ConstVal::Unit, EdgeFact::typed(ZirType::State(*s))),
             _ => (ConstVal::Unit, EdgeFact::typed(ZirType::Unit)),
         };
         self.emit_const(dst_region, val, c_fact, span)
@@ -434,4 +433,58 @@ impl Rewriter<'_> {
 #[inline]
 pub(crate) fn vid_idx(v: ValueId) -> usize {
     v.index()
+}
+
+/// Returns `true` when any result of `host_region`, member bodies, or group
+/// tail calls has a `State`-bearing or `Unknown` type (unsafe for sentinels).
+pub(crate) fn group_results_risky(
+    module: &crate::ir::ZirModule,
+    lambdas: &[crate::contify::LambdaInfo],
+    host_region: RegionId,
+    members: &[u32],
+    calls: &[crate::contify::TailCallSite],
+) -> bool {
+    use crate::validate_ports::state_graph::type_has_state;
+
+    let risky = |v: ValueId| {
+        module
+            .edge_fact(v)
+            .is_none_or(|f| f.ty == ZirType::Unknown || type_has_state(&f.ty))
+    };
+    let host_risky = module
+        .regions
+        .get(host_region)
+        .is_some_and(|r| r.results.iter().copied().any(risky));
+    let body_risky = members.iter().any(|&m| {
+        module
+            .regions
+            .get(lambdas[m as usize].body)
+            .is_some_and(|r| r.results.iter().copied().any(risky))
+    });
+    let call_risky = calls.iter().any(|c| {
+        module
+            .node_outputs(c.apply_node)
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .any(risky)
+    });
+    host_risky || body_risky || call_risky
+}
+
+/// Records one formal or call-site argument type into `(any_state, any_unk, all_eq)`.
+pub(crate) fn record_slot_ty<'a>(
+    ty: &'a ZirType,
+    first_ty: &mut Option<&'a ZirType>,
+    flags: &mut (bool, bool, bool),
+) {
+    use crate::validate_ports::state_graph::type_has_state;
+
+    flags.0 |= type_has_state(ty);
+    flags.1 |= *ty == ZirType::Unknown;
+    match *first_ty {
+        None => *first_ty = Some(ty),
+        Some(prev) if prev != ty => flags.2 = false,
+        Some(_) => {}
+    }
 }

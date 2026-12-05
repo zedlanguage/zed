@@ -4,12 +4,17 @@
 use zed_ds::{DenseMap, DiGraphBuilder, Dominators, Id, NodeId as DsNodeId, tarjan_scc};
 
 use crate::contify::{
-    CallableId, ContifyPlan, ContifySkipReason, ContifyStats, PlannedContify, idx_u32, rid_idx,
+    CallableId, ContifyPlan, ContifySkipReason, ContifyStats, HostGroupKind, PlannedContify,
+    TailCallSite, check_group_state_slots, idx_u32, rid_idx,
 };
 use crate::contify_flow::{FlowAnalysis, ValFlow};
-use crate::contify_plan::build_planned_contify;
+use crate::contify_plan::{
+    bucket_group_edges, build_planned_contify, collect_host_entries, compute_real_param_slots,
+    compute_single_call_sites, group_control_shape,
+};
 use crate::error::ZirError;
 use crate::ir::{ApplyTarget, NodeKind, RegionId, ValueOrigin, ZirModule};
+use crate::validate_ports::state_graph::type_has_state;
 
 /// Tarjan SCC decomposition summary over the contified tail-call graph.
 pub(crate) struct SccSummary {
@@ -37,7 +42,12 @@ pub(crate) fn plan_contification(
         let (scc_info, place_regions) = compute_sccs_and_places(&flow, &mut skip_reason)?;
         let scope_rejected =
             validate_group_scopes(module, &flow, &scc_info, &place_regions, &mut skip_reason);
-        if !scope_rejected && skip_reason.iter().filter(|r| r.is_some()).count() == after_dom {
+        let state_rejected =
+            reject_unsafe_state_groups(module, &flow, &scc_info, &place_regions, &mut skip_reason);
+        if !scope_rejected
+            && !state_rejected
+            && skip_reason.iter().filter(|r| r.is_some()).count() == after_dom
+        {
             return build_planned_contify(module, flow, &skip_reason, &scc_info, &place_regions);
         }
     }
@@ -377,4 +387,99 @@ fn captures_dominate_place(
         }
     }
     true
+}
+
+fn reject_unsafe_state_groups(
+    module: &ZirModule,
+    flow: &FlowAnalysis,
+    scc: &SccSummary,
+    place_regions: &[Option<RegionId>],
+    skip_reason: &mut [Option<ContifySkipReason>],
+) -> bool {
+    let mod_has_state = module
+        .nodes
+        .as_slice()
+        .iter()
+        .any(|n| matches!(n.kind, NodeKind::PortCall { .. }))
+        || module.edge_facts.iter().any(|f| type_has_state(&f.ty));
+    if !mod_has_state {
+        return false;
+    }
+    let real_slots = compute_real_param_slots(module, flow, skip_reason);
+    let single_site = compute_single_call_sites(flow, scc, skip_reason);
+    let collected =
+        collect_host_entries(module.regions.len(), flow.lambdas.len(), scc, place_regions);
+    let (host_entries, member_group, region_host) = (
+        collected.entries,
+        collected.member_group,
+        collected.region_host,
+    );
+    let (has_internal, ext_calls) =
+        bucket_group_edges(&flow.tail_calls, &member_group, host_entries.len());
+    let mut group_calls: Vec<Vec<TailCallSite>> = vec![Vec::new(); host_entries.len()];
+    for &call in &flow.tail_calls {
+        if let Some((t_gid, _)) = member_group[call.target as usize] {
+            group_calls[t_gid as usize].push(call);
+        }
+    }
+    let mut needs_sent = vec![false; host_entries.len()];
+    let mut carries_state = vec![false; host_entries.len()];
+    let mut bad = vec![false; host_entries.len()];
+    for (g_idx, &(host_region, ref members)) in host_entries.iter().enumerate() {
+        let gid = u32::try_from(g_idx).unwrap_or(u32::MAX);
+        let (kind, _, has_direct) = group_control_shape(
+            module,
+            flow,
+            scc,
+            &single_site,
+            &member_group,
+            has_internal[g_idx],
+            &ext_calls[g_idx],
+            gid,
+            host_region,
+            members,
+        );
+        needs_sent[g_idx] = kind == HostGroupKind::ThetaLoop || has_direct;
+        let (conflict, has_st) = check_group_state_slots(
+            module,
+            &flow.lambdas,
+            &real_slots,
+            host_region,
+            members,
+            &group_calls[g_idx],
+            needs_sent[g_idx],
+        );
+        bad[g_idx] = conflict;
+        carries_state[g_idx] = !conflict && has_st;
+    }
+    let mut rejected_any = false;
+    for (g_idx, &(host_region, ref members)) in host_entries.iter().enumerate() {
+        let anc_bad = needs_sent[g_idx]
+            && ancestor_carries_state(flow, host_region, &region_host, &carries_state);
+        if bad[g_idx] || anc_bad {
+            for &m in members {
+                skip_reason[m as usize] = Some(ContifySkipReason::ScopeConflict);
+            }
+            rejected_any = true;
+        }
+    }
+    rejected_any
+}
+
+fn ancestor_carries_state(
+    flow: &FlowAnalysis,
+    host_region: RegionId,
+    region_host: &DenseMap<RegionId, u32>,
+    carries_state: &[bool],
+) -> bool {
+    let mut cur = flow.hierarchy.parent_region[rid_idx(host_region)];
+    while let Some(r) = cur {
+        if let Some(&gid) = region_host.get(r)
+            && carries_state[gid as usize]
+        {
+            return true;
+        }
+        cur = flow.hierarchy.parent_region[rid_idx(r)];
+    }
+    false
 }

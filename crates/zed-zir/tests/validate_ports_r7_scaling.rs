@@ -1,13 +1,21 @@
-//! Hardware-PMU `1x -> 8x` scaling benchmarks for `R7-CONV-ZIR` parametric
-//! `validate_ports` (`O(V + E)`) and `prim_is_non_retaining_read` (`O(1)` /
-//! `ExpectZero`) under `ZED_BENCH_REQUIRE_PMU=1`:
+//! Hardware-PMU `1x -> 8x` scaling benchmarks for `R7`/`R8`/`R9-CONV-ZIR`
+//! parametric `validate_ports` (`O(V + E)`) and `prim_is_non_retaining_read`
+//! (`O(1)` / `ExpectZero`) under `ZED_BENCH_REQUIRE_PMU=1`:
 //! 1. `validate_ports_r7_polymorphic_direct_and_lambda_128_to_1024`:
 //!    `128 -> 1,024` polymorphic `Direct` + known-`Lambda` `Indirect` + higher-order
 //!    `ZirType::Function` calls alternating `State(io)` and `Int` (`WorkExpectation::Linear`,
 //!    `BytesExpectation::MustAllocate`, `<= 9.0x` preferred / `< 10.5x` hard cap).
 //! 2. `prim_is_non_retaining_read_zero_alloc_1024_to_8192`:
 //!    `1,024 -> 8,192` table probes (`WorkExpectation::Linear`, `BytesExpectation::ExpectZero`).
-//! 3. Explicit quadratic and `ExpectZero` negative controls proving every check can fail.
+//! 3. `validate_ports_r7_mutual_scc_ring_128_to_1024`:
+//!    `128 -> 1,024` mutually recursive polymorphic SCC ring (`O(V + E)`).
+//! 4. `validate_ports_r8_nested_gamma_root_consts_128_to_1024`:
+//!    `D = T = 128 -> 1,024` nested Gamma branches with `T` outer root constants.
+//! 5. `validate_ports_r9_nested_gamma_state_params_128_to_1024` &
+//!    `validate_ports_r9_nested_gamma_root_unit_tokens_128_to_1024`:
+//!    `D = T = 128 -> 1,024` nested Gamma branches consuming `T` outer `State`
+//!    params or `T` distinct `RootPort` tokens (closing `R9-U5` `O(D * T)`).
+//! 6. Explicit quadratic and `ExpectZero` negative controls proving every check can fail.
 
 #![forbid(unsafe_code)]
 
@@ -439,4 +447,107 @@ fn validate_ports_r8_nested_gamma_root_consts_128_to_1024() -> BenchRes {
     )?;
     assert_linear(&report, BytesExpectation::MustAllocate)?;
     Ok(())
+}
+
+fn build_nested_gamma_state_tokens_module(
+    d: usize,
+    t: usize,
+    use_root_unit_tokens: bool,
+) -> Result<ZirModule, Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let p_io = interner.intern("io");
+    let st_io = EdgeFact::typed(ZirType::State(p_io));
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let unit_f = EdgeFact::typed(ZirType::Unit);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let mut b = ModuleBuilder::new();
+
+    let (drain_fid, drain_r, _) = b.begin_function(
+        interner.intern("drain_state"),
+        &[ParamSpec::new(st_io.clone())],
+        false,
+        sp(),
+    )?;
+    let (_, dz) = b.emit_const(drain_r, ConstVal::Int(Int::from(0)), int_f.clone(), sp())?;
+    b.set_region_results(drain_r, &[dz])?;
+
+    let mut main_params = vec![ParamSpec::new(bool_f)];
+    if !use_root_unit_tokens {
+        main_params.resize_with(1 + t, || ParamSpec::new(st_io.clone()));
+    }
+    let (mf, mr, mp) =
+        b.begin_function(interner.intern("main_r9_nest"), &main_params, true, sp())?;
+    b.set_entry(mf);
+    let (_, cu) = b.emit_const(mr, ConstVal::Unit, unit_f, sp())?;
+    let (_, c0) = b.emit_const(mr, ConstVal::Int(Int::from(0)), int_f.clone(), sp())?;
+
+    let (inner, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let mut last = c0;
+    if use_root_unit_tokens {
+        for k in 0..t {
+            let pk = interner.intern(&format!("p_{k}"));
+            let st_k = EdgeFact::typed(ZirType::State(pk));
+            let _ = b.emit_port_call(inner, pk, PortOp::Push, &[cu, c0], &[st_k], sp())?;
+        }
+    } else {
+        for &sv in &mp[1..] {
+            let (_, out) = b.emit_apply(
+                inner,
+                ApplyTarget::Direct(drain_fid),
+                &[sv],
+                std::slice::from_ref(&int_f),
+                sp(),
+            )?;
+            last = out[0];
+        }
+    }
+    b.set_region_results(inner, &[last])?;
+
+    let mut cur = inner;
+    for lvl in 0..d {
+        let host = if lvl + 1 == d {
+            mr
+        } else {
+            b.create_region(RegionKind::GammaBranch, &[])?.0
+        };
+        let (_, go) = b.emit_gamma(host, mp[0], &[], &[cur], std::slice::from_ref(&int_f), sp())?;
+        if host != mr {
+            b.set_region_results(host, &[go[0]])?;
+            cur = host;
+        } else {
+            b.set_region_results(mr, &[go[0]])?;
+        }
+    }
+    Ok(b.finish())
+}
+
+fn check_nested_state_tokens(name: &str, use_root_unit_tokens: bool) -> BenchRes {
+    let small = build_nested_gamma_state_tokens_module(128, 128, use_root_unit_tokens)?;
+    let large = build_nested_gamma_state_tokens_module(1024, 1024, use_root_unit_tokens)?;
+    validate_module(&small)?;
+    validate_module(&large)?;
+    let report = check_scaling(
+        name,
+        128,
+        3,
+        |n| n == 128,
+        |&is_small| {
+            let m = if is_small { &small } else { &large };
+            let res = validate_module(black_box(m));
+            assert!(res.is_ok(), "validate_module failed: {res:?}");
+            black_box(res)
+        },
+    )?;
+    assert_linear(&report, BytesExpectation::MustAllocate)?;
+    Ok(())
+}
+
+#[test]
+fn validate_ports_r9_nested_gamma_state_params_128_to_1024() -> BenchRes {
+    check_nested_state_tokens("validate_ports_r9_nested_gamma_state_params", false)
+}
+
+#[test]
+fn validate_ports_r9_nested_gamma_root_unit_tokens_128_to_1024() -> BenchRes {
+    check_nested_state_tokens("validate_ports_r9_nested_gamma_root_unit_tokens", true)
 }

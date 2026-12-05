@@ -65,12 +65,7 @@ fn build_malformed_dup_else_module(
     }
     if with_port_call {
         let port_sym = interner.intern("stdout");
-        let (_, st_in) = b.emit_const(
-            root,
-            ConstVal::Unit,
-            EdgeFact::typed(ZirType::State(port_sym)),
-            sp,
-        )?;
+        let (_, st_in) = b.emit_const(root, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
         let _ = b.emit_port_call(
             root,
             port_sym,

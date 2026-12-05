@@ -295,15 +295,10 @@ pub fn join_zir_types(a: &ZirType, b: &ZirType) -> ZirType {
 }
 
 /// Widens `ty` to carry a `Unit` sentinel alongside heap/mixed values while keeping
-/// unboxed scalar types (`Unit`, `Bool`, `Int`, `F64`, `F32`, `State`) unboxed.
+/// unboxed scalar types (`Unit`, `Bool`, `Int`, `F64`, `F32`) unboxed.
 pub(crate) fn widen_with_sentinel(ty: &ZirType) -> ZirType {
     match ty {
-        ZirType::Unit
-        | ZirType::Bool
-        | ZirType::Int
-        | ZirType::F64
-        | ZirType::F32
-        | ZirType::State(_) => ty.clone(),
+        ZirType::Unit | ZirType::Bool | ZirType::Int | ZirType::F64 | ZirType::F32 => ty.clone(),
         _ => join_zir_types(&ZirType::Unit, ty),
     }
 }
@@ -428,4 +423,62 @@ pub(crate) fn lookup_lambda(by_node: &DenseMap<NodeId, u32>, node: NodeId) -> Op
 #[inline]
 pub(crate) fn rid_idx(r: RegionId) -> usize {
     r.index()
+}
+
+/// Checks whether a candidate multi-call/loop host group can safely lower
+/// `State`-bearing slots/results without synthesizing sentinels or widening.
+/// Returns `(has_conflict, carries_pure_state_slot)`.
+pub(crate) fn check_group_state_slots(
+    module: &ZirModule,
+    lambdas: &[LambdaInfo],
+    real_slots: &[Vec<usize>],
+    host_region: RegionId,
+    members: &[u32],
+    calls: &[TailCallSite],
+    needs_sentinels: bool,
+) -> (bool, bool) {
+    use crate::contify_lower::{group_results_risky, record_slot_ty};
+
+    if needs_sentinels && group_results_risky(module, lambdas, host_region, members, calls) {
+        return (true, false);
+    }
+    let max_slots = members
+        .iter()
+        .map(|&m| real_slots[m as usize].len())
+        .max()
+        .unwrap_or(0);
+    let mut carries_state = false;
+    for slot in 0..max_slots {
+        let (mut first_ty, mut all_present, mut flags) = (None, true, (false, false, true));
+        for &m in members {
+            let Some(&orig_p) = real_slots[m as usize].get(slot) else {
+                all_present = false;
+                continue;
+            };
+            let ty = module
+                .regions
+                .get(lambdas[m as usize].body)
+                .and_then(|r| r.params.get(orig_p))
+                .and_then(|&v| module.edge_fact(v))
+                .map_or(&ZirType::Unknown, |f| &f.ty);
+            record_slot_ty(ty, &mut first_ty, &mut flags);
+        }
+        for call in calls {
+            let Some(&orig_p) = real_slots[call.target as usize].get(slot) else {
+                continue;
+            };
+            let ty = module
+                .node_inputs(call.apply_node)
+                .and_then(|ins| ins.get(1 + orig_p))
+                .and_then(|&v| module.edge_fact(v))
+                .map_or(&ZirType::Unknown, |f| &f.ty);
+            record_slot_ty(ty, &mut first_ty, &mut flags);
+        }
+        let (any_state, any_unk, all_eq) = flags;
+        if any_unk || (any_state && (needs_sentinels || !all_present || !all_eq)) {
+            return (true, false);
+        }
+        carries_state |= any_state;
+    }
+    (false, carries_state)
 }

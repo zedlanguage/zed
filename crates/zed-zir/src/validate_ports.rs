@@ -8,16 +8,17 @@ pub(crate) mod consume;
 mod consume_ctrl;
 mod consume_graph;
 mod linearity;
-mod state_graph;
+pub(crate) mod state_graph;
 mod summary;
 mod summary_check;
+mod type_check;
 
 use zed_ds::Id;
 use zed_hash::FastHashSet;
 use zed_intern::SymId;
 
-use self::state_graph::{canon_val, is_state_value_ty, type_has_state};
-use self::summary::{ParametricSolver, PortViolation};
+use self::state_graph::{CallableIndex, canon_val, type_has_state};
+use self::summary::{CallableSummary, ParametricSolver, PortViolation};
 use crate::error::ZirError;
 use crate::facts::ZirType;
 use crate::ir::{ConstVal, NodeId, NodeKind, PortOp, RegionId, ValueId, ValueOrigin, ZirModule};
@@ -30,6 +31,8 @@ pub(super) const MSG_OPAQUE_FN_STATE: &str =
 pub(super) const MSG_ESC_LAM_SIG: &str =
     "escaping lambda carrying or matching State must have concrete matching Function type";
 pub(super) const MSG_BAD_OUT: &str = "port call state output must have type State(port)";
+pub(super) const MSG_STATE_ORIGIN: &str =
+    "linear port state token cannot originate from a Prim, Lambda, Const, or port data output";
 pub(super) const MSG_FORK: &str =
     "linear port state token consumed more than once on an executable path";
 pub(super) const MSG_ROOT_DUP: &str =
@@ -83,7 +86,7 @@ pub(crate) fn check_port_call_types(
     inputs: &[ValueId],
     outputs: &[ValueId],
 ) -> Result<(), ZirError> {
-    if !is_valid_port_state_input(module, inputs[0]) {
+    if !is_valid_port_state_input(module, port, inputs[0]) {
         return Err(port_err(rid, nid, inputs[0], MSG_BAD_IN));
     }
     let st_out = outputs[usize::from(matches!(op, PortOp::Read))];
@@ -109,10 +112,10 @@ pub(super) fn is_root_unit_const(module: &ZirModule, vid: ValueId) -> bool {
         )
 }
 
-fn is_valid_port_state_input(module: &ZirModule, vid: ValueId) -> bool {
+fn is_valid_port_state_input(module: &ZirModule, port: SymId, vid: ValueId) -> bool {
     module
         .edge_fact(vid)
-        .is_some_and(|f| matches!(f.ty, ZirType::State(_)))
+        .is_some_and(|f| f.ty == ZirType::State(port))
         || is_root_unit_const(module, vid)
 }
 
@@ -132,7 +135,7 @@ pub(super) struct RegionStateSummary {
 
 /// Validates linear single-consumption of port state tokens across every
 /// executable path in `m` via iterative `O(V + E)` parametric summaries.
-pub(crate) fn validate_port_linearity(m: &ZirModule, _roots: &[RegionId]) -> Result<(), ZirError> {
+pub(crate) fn validate_port_linearity(m: &ZirModule) -> Result<(), ZirError> {
     let has_port_state = m
         .nodes
         .as_slice()
@@ -146,20 +149,22 @@ pub(crate) fn validate_port_linearity(m: &ZirModule, _roots: &[RegionId]) -> Res
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct LinCtx<'a> {
-    pub(super) m: &'a ZirModule,
-    pub(super) state: &'a [bool],
-    pub(super) val_poly: &'a [u32],
-    pub(super) rid: RegionId,
-    pub(super) nid: NodeId,
+struct LinCtx<'a> {
+    m: &'a ZirModule,
+    idx: &'a CallableIndex,
+    summaries: &'a [CallableSummary<'a>],
+    state: &'a [bool],
+    val_poly: &'a [u32],
+    rid: RegionId,
+    nid: NodeId,
 }
 
 impl LinCtx<'_> {
-    pub(super) const fn err(self, value: ValueId, reason: &'static str) -> ZirError {
+    const fn err(self, value: ValueId, reason: &'static str) -> ZirError {
         port_err(self.rid, self.nid, value, reason)
     }
 
-    pub(super) fn consume(
+    fn consume(
         self,
         consumed: &mut FastHashSet<LinearToken>,
         tok: LinearToken,
@@ -172,7 +177,7 @@ impl LinCtx<'_> {
         Ok(())
     }
 
-    pub(super) fn consume_all(
+    fn consume_all(
         self,
         consumed: &mut FastHashSet<LinearToken>,
         mut toks: FastHashSet<LinearToken>,
@@ -244,146 +249,37 @@ fn partition_region_states(
     module: &ZirModule,
     rid: RegionId,
     params: &[ValueId],
-    states: FastHashSet<LinearToken>,
+    mut states: FastHashSet<LinearToken>,
 ) -> (Vec<usize>, FastHashSet<LinearToken>) {
     let param_indices = params
         .iter()
         .enumerate()
         .filter_map(|(i, &pv)| states.contains(&LinearToken::Val(pv)).then_some(i))
         .collect();
-    let outer = states
-        .into_iter()
-        .filter(|tok| match *tok {
-            LinearToken::RootPort(_) => true,
-            LinearToken::Val(v) => module.values.as_slice()[v.index()].region != rid,
-        })
-        .collect();
-    (param_indices, outer)
-}
-
-/// Returns `true` iff `ty` contains a [`ZirType::Function`] (directly or nested
-/// inside `Union`, `Tuple`, `Record`, `Array`, `Map`, `Set`, or `Range`) whose
-/// signature mentions [`ZirType::State`] anywhere.
-pub(super) fn fn_type_has_state(ty: &ZirType) -> bool {
-    let mut stack = vec![ty];
-    while let Some(cur) = stack.pop() {
-        match cur {
-            ZirType::Function { .. } if type_has_state(cur) => return true,
-            ZirType::Array(inner) | ZirType::Set(inner) | ZirType::Range(inner) => {
-                stack.push(inner);
-            }
-            ZirType::Map(k, v) => {
-                stack.push(k);
-                stack.push(v);
-            }
-            ZirType::Tuple(elems) | ZirType::Union(elems) => stack.extend(elems.iter()),
-            ZirType::Record(fields) => stack.extend(fields.iter().map(|(_, t)| t)),
-            _ => {}
+    let reg = &module.regions.as_slice()[rid.index()];
+    if states.len() <= reg.params.len() + reg.nodes.len() {
+        let outer = states
+            .into_iter()
+            .filter(|tok| match *tok {
+                LinearToken::RootPort(_) => true,
+                LinearToken::Val(v) => module.values.as_slice()[v.index()].region != rid,
+            })
+            .collect();
+        return (param_indices, outer);
+    }
+    for &pv in &reg.params {
+        states.remove(&LinearToken::Val(pv));
+    }
+    for &nid in &reg.nodes {
+        for &ov in module.node_outputs(nid).unwrap_or(&[]) {
+            states.remove(&LinearToken::Val(ov));
         }
     }
-    false
+    (param_indices, states)
 }
 
-/// Returns `true` iff `val_ty` disagrees with a concrete `State`-bearing `slot_ty`
-/// (e.g. `State(io)` vs `Union([State(io), Int])`, `Unknown` vs a mixed state `Union`,
-/// or mismatched port tags `State(a)` vs `State(b)`).
-pub(super) fn state_slot_type_mismatch(val_ty: Option<&ZirType>, slot_ty: &ZirType) -> bool {
-    !matches!(slot_ty, ZirType::Unknown)
-        && val_ty.is_some_and(|vt| {
-            let mismatch_concrete = !matches!(vt, ZirType::Unknown)
-                && (is_state_value_ty(vt) || is_state_value_ty(slot_ty))
-                && vt != slot_ty;
-            let unk_into_union = matches!(vt, ZirType::Unknown)
-                && matches!(slot_ty, ZirType::Union(_))
-                && is_state_value_ty(slot_ty);
-            mismatch_concrete || unk_into_union
-        })
-}
-
-/// Returns `true` iff any parameter or result type of a function signature is `Unknown`.
-pub(super) fn fn_sig_has_unknown(params: &[ZirType], results: &[ZirType]) -> bool {
-    params
-        .iter()
-        .chain(results.iter())
-        .any(|t| matches!(t, ZirType::Unknown))
-}
-
-/// Returns `true` iff two types have compatible `State`-bearing `Function` signatures.
-pub(super) fn fn_state_types_compatible(a: &ZirType, b: &ZirType) -> bool {
-    let mut stack = vec![(a, b)];
-    while let Some((ta, tb)) = stack.pop() {
-        match (ta, tb) {
-            (
-                ZirType::Function {
-                    params: pa,
-                    results: ra,
-                },
-                ZirType::Function {
-                    params: pb,
-                    results: rb,
-                },
-            ) => {
-                if pa.len() != pb.len() || ra.len() != rb.len() {
-                    return false;
-                }
-                for (x, y) in pa.iter().zip(pb).chain(ra.iter().zip(rb)) {
-                    if fn_type_has_state(x) || fn_type_has_state(y) {
-                        stack.push((x, y));
-                    } else if (type_has_state(x) || type_has_state(y)) && x != y {
-                        return false;
-                    }
-                }
-            }
-            (ZirType::Union(ua), ZirType::Union(ub)) => {
-                if ua != ub {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
-}
-
-impl ParametricSolver<'_> {
-    pub(super) fn check_escaping_lambda_state(&self, cid: usize) -> Result<(), ZirError> {
-        let info = self.idx.callables[cid];
-        let Some(lam_nid) = info.owner_lambda else {
-            return Ok(());
-        };
-        if !self.idx.lambda_escapes[lam_nid.index()] {
-            return Ok(());
-        }
-        let Some(&lam_val) = self.m.node_outputs(lam_nid).and_then(|o| o.first()) else {
-            return Ok(());
-        };
-        let lam_reg = self.m.nodes.as_slice()[lam_nid.index()].region;
-        let breg = &self.m.regions.as_slice()[info.body.index()];
-        let body_has_state = breg
-            .params
-            .iter()
-            .take(info.call_param_count)
-            .chain(breg.results.iter().take(info.result_count))
-            .any(|&v| self.state[v.index()]);
-        match self.m.edge_fact(lam_val).map(|f| &f.ty) {
-            Some(ty @ ZirType::Function { params, results }) => {
-                if (body_has_state || fn_type_has_state(ty))
-                    && (fn_sig_has_unknown(params, results)
-                        || params.len() != info.call_param_count
-                        || results.len() != info.result_count)
-                {
-                    return Err(port_err(lam_reg, lam_nid, lam_val, MSG_ESC_LAM_SIG));
-                }
-            }
-            _ if body_has_state => {
-                return Err(port_err(lam_reg, lam_nid, lam_val, MSG_ESC_LAM_SIG));
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    pub(super) fn assign_poly_slots(&mut self, comp: &[usize]) -> summary::PolySlotAssign {
+impl<'a> ParametricSolver<'a> {
+    pub(super) fn assign_poly_slots(&mut self, comp: &[usize]) -> summary::PolySlotAssign<'a> {
         self.stamp += 1;
         let cur_stamp = self.stamp;
         let mut poly_violations: Vec<Option<PortViolation>> = Vec::new();
@@ -461,10 +357,10 @@ impl ParametricSolver<'_> {
         v: ValueId,
         cur_stamp: u64,
         poly_violations: &mut Vec<Option<PortViolation>>,
-    ) -> summary::SlotClass {
+    ) -> summary::SlotClass<'a> {
         let r = self.find(v);
         if self.cls_fixed_state[r] {
-            return summary::SlotClass::FixedState;
+            return summary::SlotClass::FixedState(self.cls_state_ty[r]);
         }
         if self.cls_concrete_non_state[r] {
             return summary::SlotClass::ConcreteNonState;

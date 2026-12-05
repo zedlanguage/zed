@@ -5,13 +5,27 @@
 use zed_ds::{DiGraphBuilder, Id, NodeId as DsNodeId, SccResult, tarjan_scc};
 
 use crate::facts::ZirType;
-use crate::ir::{ApplyTarget, NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
+use crate::ir::{ApplyTarget, NodeId, NodeKind, PortOp, RegionId, ValueId, ValueOrigin, ZirModule};
 use crate::validate::for_each_child_region;
 
 /// Returns `true` iff `ty` contains [`ZirType::State`] anywhere inside its
 /// type tree (iteratively, covering `Function`, `Union`, `Tuple`, `Record`,
 /// `Array`, `Map`, `Set`, and `Range`).
-pub(super) fn type_has_state(ty: &ZirType) -> bool {
+pub(crate) fn type_has_state(ty: &ZirType) -> bool {
+    match ty {
+        ZirType::State(_) => return true,
+        ZirType::Unknown
+        | ZirType::Unit
+        | ZirType::Bool
+        | ZirType::Int
+        | ZirType::Rat
+        | ZirType::F64
+        | ZirType::F32
+        | ZirType::Str
+        | ZirType::Bytes
+        | ZirType::Atom(_) => return false,
+        _ => {}
+    }
     let mut stack = vec![ty];
     while let Some(cur) = stack.pop() {
         match cur {
@@ -47,7 +61,10 @@ pub(super) fn type_has_state(ty: &ZirType) -> bool {
 /// Returns `true` iff a runtime value of type `ty` is directly a linear state
 /// token or a [`ZirType::Union`] containing a linear state token.
 pub(super) fn is_state_value_ty(ty: &ZirType) -> bool {
-    let mut stack = vec![ty];
+    let ZirType::Union(top) = ty else {
+        return matches!(ty, ZirType::State(_));
+    };
+    let mut stack: Vec<&ZirType> = top.iter().collect();
     while let Some(cur) = stack.pop() {
         match cur {
             ZirType::State(_) => return true,
@@ -64,29 +81,14 @@ pub(super) fn is_concrete_non_state(ty: &ZirType) -> bool {
     !matches!(ty, ZirType::Unknown) && !is_state_value_ty(ty)
 }
 
-/// Returns `true` iff `union_ty` is a [`ZirType::Union`] mixing `State(_)` with
-/// concrete non-state members and explicitly containing `member_ty`.
-pub(super) fn mixed_state_union_contains(union_ty: &ZirType, member_ty: &ZirType) -> bool {
-    if !matches!(union_ty, ZirType::Union(_)) || !is_state_value_ty(union_ty) {
-        return false;
+/// Returns `true` iff output `slot` of `nid` can never be a linear state token:
+/// any `Prim`, `Lambda`, or `Const` output, or a `PortCall` data result.
+pub(super) fn is_non_token_output(m: &ZirModule, nid: NodeId, slot: usize) -> bool {
+    match m.nodes.as_slice()[nid.index()].kind {
+        NodeKind::Prim(_) | NodeKind::Lambda { .. } | NodeKind::Const(_) => true,
+        NodeKind::PortCall { op, .. } => slot != usize::from(matches!(op, PortOp::Read)),
+        _ => false,
     }
-    let mut stack = vec![union_ty];
-    while let Some(cur) = stack.pop() {
-        match cur {
-            ZirType::Union(elems) => stack.extend(elems.iter()),
-            other if other == member_ty => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Returns `true` when transferring between `a` and `b` is a legal heterogeneous
-/// union injection/projection (`T <-> Union([..., T, State(_)])`) that must not
-/// poison `T` as a linear state token.
-pub(super) fn is_mixed_union_bridge(a: &ZirType, b: &ZirType) -> bool {
-    (is_concrete_non_state(a) && mixed_state_union_contains(b, a))
-        || (is_concrete_non_state(b) && mixed_state_union_contains(a, b))
 }
 
 /// Resolves an indirect callee [`ValueId`] to its statically identifiable

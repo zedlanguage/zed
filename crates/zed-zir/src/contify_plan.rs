@@ -22,6 +22,104 @@ struct HostGroupBundle {
     groups: Vec<HostGroup>,
 }
 
+pub(crate) fn compute_single_call_sites(
+    flow: &FlowAnalysis,
+    scc: &SccSummary,
+    skip_reason: &[Option<ContifySkipReason>],
+) -> Vec<Option<NodeId>> {
+    let mut single_call_site = vec![None; flow.lambdas.len()];
+    for call in &flow.tail_calls {
+        let t = call.target as usize;
+        if skip_reason[t].is_none() && !scc.in_cycle[t] && scc.total_calls[t] == 1 {
+            single_call_site[t] = Some(call.apply_node);
+        }
+    }
+    single_call_site
+}
+
+pub(crate) struct HostEntries {
+    pub(crate) entries: Vec<(RegionId, Vec<u32>)>,
+    pub(crate) member_group: Vec<Option<(u32, u32)>>,
+    pub(crate) region_host: DenseMap<RegionId, u32>,
+}
+
+pub(crate) fn collect_host_entries(
+    region_count: usize,
+    lambda_count: usize,
+    scc: &SccSummary,
+    place_regions: &[Option<RegionId>],
+) -> HostEntries {
+    let mut by_host: BTreeMap<RegionId, Vec<u32>> = BTreeMap::new();
+    for (c_idx, members) in scc.components.iter().enumerate() {
+        let is_single = members.len() == 1
+            && !scc.in_cycle[members[0] as usize]
+            && scc.total_calls[members[0] as usize] == 1;
+        if !is_single && let Some(host) = place_regions[c_idx] {
+            by_host.entry(host).or_default().extend_from_slice(members);
+        }
+    }
+    let mut host_entries: Vec<(RegionId, Vec<u32>)> = by_host.into_iter().collect();
+    let mut member_group = vec![None; lambda_count];
+    let mut region_host = DenseMap::with_capacity(region_count);
+    for (g_idx, (host_region, members)) in host_entries.iter_mut().enumerate() {
+        members.sort_unstable();
+        let gid = u32::try_from(g_idx).unwrap_or(u32::MAX);
+        for (st_idx, &m) in members.iter().enumerate() {
+            member_group[m as usize] = Some((gid, u32::try_from(st_idx).unwrap_or(u32::MAX)));
+        }
+        region_host.insert(*host_region, gid);
+    }
+    HostEntries {
+        entries: host_entries,
+        member_group,
+        region_host,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes loop, single-entry, and direct-exit shape for one candidate host group"
+)]
+pub(crate) fn group_control_shape(
+    module: &ZirModule,
+    flow: &FlowAnalysis,
+    scc: &SccSummary,
+    single_call_site: &[Option<NodeId>],
+    member_group: &[Option<(u32, u32)>],
+    has_internal_edge: bool,
+    ext_calls: &[TailCallSite],
+    id: u32,
+    host_region: RegionId,
+    members: &[u32],
+) -> (HostGroupKind, Option<(NodeId, u32)>, bool) {
+    let is_loop = has_internal_edge || members.iter().any(|&m| scc.in_cycle[m as usize]);
+    let kind = if is_loop {
+        HostGroupKind::ThetaLoop
+    } else {
+        HostGroupKind::GammaJoin
+    };
+    let single_entry = if is_loop
+        && ext_calls.len() == 1
+        && ext_calls[0].region == host_region
+        && flow.hierarchy.tail_node[rid_idx(host_region)] == Some(ext_calls[0].apply_node)
+    {
+        let st = member_group[ext_calls[0].target as usize].map_or(0, |(_, s)| s);
+        Some((ext_calls[0].apply_node, st))
+    } else {
+        None
+    };
+    let has_direct = single_entry.is_none()
+        && region_has_direct_exit(
+            module,
+            flow,
+            host_region,
+            id,
+            member_group,
+            single_call_site,
+        );
+    (kind, single_entry, has_direct)
+}
+
 /// Builds the final [`PlannedContify`] with `O(V + E)` pre-bucketed host groups.
 pub(crate) fn build_planned_contify(
     module: &ZirModule,
@@ -30,15 +128,8 @@ pub(crate) fn build_planned_contify(
     scc: &SccSummary,
     place_regions: &[Option<RegionId>],
 ) -> Result<PlannedContify, ZirError> {
-    let l_count = flow.lambdas.len();
     let real_param_slots = compute_real_param_slots(module, &flow, skip_reason);
-    let mut single_call_site: Vec<Option<NodeId>> = vec![None; l_count];
-    for call in &flow.tail_calls {
-        let t = call.target as usize;
-        if skip_reason[t].is_none() && !scc.in_cycle[t] && scc.total_calls[t] == 1 {
-            single_call_site[t] = Some(call.apply_node);
-        }
-    }
+    let single_call_site = compute_single_call_sites(&flow, scc, skip_reason);
 
     let bundle = build_all_host_groups(
         module,
@@ -82,27 +173,13 @@ fn build_all_host_groups(
     single_call_site: &[Option<NodeId>],
     place_regions: &[Option<RegionId>],
 ) -> Result<HostGroupBundle, ZirError> {
-    let mut by_host: BTreeMap<RegionId, Vec<u32>> = BTreeMap::new();
-    for (c_idx, members) in scc.components.iter().enumerate() {
-        let is_single = members.len() == 1
-            && !scc.in_cycle[members[0] as usize]
-            && scc.total_calls[members[0] as usize] == 1;
-        if !is_single && let Some(host) = place_regions[c_idx] {
-            by_host.entry(host).or_default().extend_from_slice(members);
-        }
-    }
-
-    let mut host_entries: Vec<(RegionId, Vec<u32>)> = by_host.into_iter().collect();
-    let mut member_group = vec![None; flow.lambdas.len()];
-    let mut region_host_group = DenseMap::with_capacity(module.regions.len());
-    for (g_idx, (host_region, members)) in host_entries.iter_mut().enumerate() {
-        members.sort_unstable();
-        let gid = idx_u32(g_idx, "host groups")?;
-        for (st_idx, &m) in members.iter().enumerate() {
-            member_group[m as usize] = Some((gid, idx_u32(st_idx, "group state")?));
-        }
-        region_host_group.insert(*host_region, gid);
-    }
+    let collected =
+        collect_host_entries(module.regions.len(), flow.lambdas.len(), scc, place_regions);
+    let (host_entries, member_group, region_host_group) = (
+        collected.entries,
+        collected.member_group,
+        collected.region_host,
+    );
 
     let (group_has_internal, group_ext_calls) =
         bucket_group_edges(&flow.tail_calls, &member_group, host_entries.len());
@@ -131,7 +208,7 @@ fn build_all_host_groups(
     })
 }
 
-fn bucket_group_edges(
+pub(crate) fn bucket_group_edges(
     tail_calls: &[TailCallSite],
     member_group: &[Option<(u32, u32)>],
     g_count: usize,
@@ -156,7 +233,7 @@ fn bucket_group_edges(
     (has_internal, ext_calls)
 }
 
-fn compute_real_param_slots(
+pub(crate) fn compute_real_param_slots(
     module: &ZirModule,
     flow: &FlowAnalysis,
     skip_reason: &[Option<ContifySkipReason>],
@@ -202,37 +279,19 @@ fn build_host_group(
     host_region: RegionId,
     members: Vec<u32>,
 ) -> HostGroup {
-    let is_loop = has_internal_edge || members.iter().any(|&m| scc.in_cycle[m as usize]);
-    let kind = if is_loop {
-        HostGroupKind::ThetaLoop
-    } else {
-        HostGroupKind::GammaJoin
-    };
-
-    let single_entry = if kind == HostGroupKind::ThetaLoop
-        && ext_calls.len() == 1
-        && ext_calls[0].region == host_region
-        && flow.hierarchy.tail_node[rid_idx(host_region)] == Some(ext_calls[0].apply_node)
-    {
-        let st = member_group[ext_calls[0].target as usize].map_or(0, |(_, s)| s);
-        Some((ext_calls[0].apply_node, st))
-    } else {
-        None
-    };
-
-    let has_direct_exit = if single_entry.is_some() {
-        false
-    } else {
-        region_has_direct_exit(
-            module,
-            flow,
-            host_region,
-            id,
-            member_group,
-            single_call_site,
-        )
-    };
-    let need_sentinels = kind == HostGroupKind::ThetaLoop || has_direct_exit || members.len() > 1;
+    let (kind, single_entry, has_direct_exit) = group_control_shape(
+        module,
+        flow,
+        scc,
+        single_call_site,
+        member_group,
+        has_internal_edge,
+        ext_calls,
+        id,
+        host_region,
+        &members,
+    );
+    let need_sentinels = kind == HostGroupKind::ThetaLoop || has_direct_exit;
     let slot_facts = build_slot_facts(
         module,
         &flow.lambdas,

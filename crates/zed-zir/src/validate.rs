@@ -40,7 +40,7 @@ pub fn validate_module(module: &ZirModule) -> Result<(), ZirError> {
     validate_all_arities(module)?;
     check_required_remap_descriptors(module)?;
     let region_orders = check_intra_region_acyclicity(module, &dom)?;
-    validate_port_linearity(module, &root_regions)?;
+    validate_port_linearity(module)?;
     check_dominance_and_scoping(module, &dom, &root_regions, &region_orders)
 }
 
@@ -113,6 +113,22 @@ fn check_tables_and_facts(module: &ZirModule) -> Result<(), ZirError> {
 }
 
 fn check_type_well_formed(vid: ValueId, root: &ZirType) -> Result<(), ZirError> {
+    if matches!(
+        root,
+        ZirType::Unknown
+            | ZirType::Unit
+            | ZirType::Bool
+            | ZirType::Int
+            | ZirType::Rat
+            | ZirType::F64
+            | ZirType::F32
+            | ZirType::Str
+            | ZirType::Bytes
+            | ZirType::Atom(_)
+            | ZirType::State(_)
+    ) {
+        return Ok(());
+    }
     let mut stack = vec![root];
     while let Some(ty) = stack.pop() {
         match ty {

@@ -30,7 +30,7 @@ use zed_num::Int;
 use zed_span::{FileId, Span};
 use zed_types::{TypeArena, TypeId, is_subtype};
 use zed_zir::validate::validate_module;
-use zed_zir::{ApplyTarget, ConstVal, EdgeFact, ModuleBuilder, ZirType};
+use zed_zir::{ApplyTarget, ConstVal, EdgeFact, ModuleBuilder, PortOp, ZirType};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -909,8 +909,16 @@ fn directional_port_via_codec_purity_nonblocking_store_and_must_consume() -> Tes
     let state_f = EdgeFact::typed(ZirType::State(tag));
     let int_f = EdgeFact::typed(ZirType::Int);
     let (f_open, r_open, _) = b.begin_function(interner.intern("openVia"), &[], false, sp)?;
-    let (_, h0) = b.emit_const(r_open, ConstVal::Unit, state_f.clone(), sp)?;
-    b.set_region_results(r_open, &[h0])?;
+    let (_, u0) = b.emit_const(r_open, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
+    let (_, h0) = b.emit_port_call(
+        r_open,
+        tag,
+        PortOp::Sync,
+        &[u0],
+        std::slice::from_ref(&state_f),
+        sp,
+    )?;
+    b.set_region_results(r_open, &[h0[0]])?;
     let (f_main, r_main, _) = b.begin_function(interner.intern("main"), &[], true, sp)?;
     b.set_entry(f_main);
     let (_, _leaked) = b.emit_apply(

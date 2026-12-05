@@ -524,14 +524,7 @@ fn build_trmc_and_deforest_adversarial(
     let (br_r, rp) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(f_unk())])?;
     let (_, hd) = b.emit_prim(br_r, PrimOp::TupleGet(0), &[rp[0]], f_int(), sp())?;
     let (_, tl) = b.emit_prim(br_r, PrimOp::TupleGet(1), &[rp[0]], f_unk(), sp())?;
-    let mapped = if corrupt_mode == 1 {
-        let port = interner.intern("io");
-        let st_ty = EdgeFact::typed(ZirType::State(port));
-        let (_, st0) = b.emit_const(br_r, ConstVal::Unit, st_ty.clone(), sp())?;
-        let (_, pc) =
-            b.emit_port_call(br_r, port, PortOp::Read, &[st0], &[f_int(), st_ty], sp())?;
-        pc[0]
-    } else if corrupt_mode == 2 {
+    let mapped = if corrupt_mode == 2 {
         let (_, c2) = b.emit_const(br_r, ConstVal::Int(Int::from(2)), f_int(), sp())?;
         b.emit_prim(br_r, PrimOp::Div, &[hd, c2], f_int(), sp())?.1
     } else {
@@ -547,6 +540,12 @@ fn build_trmc_and_deforest_adversarial(
     };
     b.set_region_results(br_r, &[cons])?;
     let (br_b, _) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(f_unk())])?;
+    if corrupt_mode == 1 {
+        let port = interner.intern("io");
+        let st_ty = EdgeFact::typed(ZirType::State(port));
+        let (_, u0) = b.emit_const(br_b, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp())?;
+        let _ = b.emit_port_call(br_b, port, PortOp::Read, &[u0], &[f_int(), st_ty], sp())?;
+    }
     let (_, nv) = b.emit_const(br_b, ConstVal::Atom(nil), f_unk(), sp())?;
     b.set_region_results(br_b, &[nv])?;
     let (_, g) = b.emit_gamma(mrid, is_n, &[mps[0]], &[br_r, br_b], &[f_unk()], sp())?;

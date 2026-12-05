@@ -251,7 +251,7 @@ fn oracle_ports_recording_zedrlog1_replay_and_aot_parity() -> TestRes {
         EdgeFact::typed(ZirType::Str),
         sp,
     )?;
-    let (_, s1) = b.emit_port_call(
+    let (_, _s1) = b.emit_port_call(
         rid,
         stdout_sym,
         PortOp::Push,
@@ -259,11 +259,11 @@ fn oracle_ports_recording_zedrlog1_replay_and_aot_parity() -> TestRes {
         &[EdgeFact::typed(ZirType::State(stdout_sym))],
         sp,
     )?;
-    let (_, s2) = b.emit_port_call(
+    let (_, _s2) = b.emit_port_call(
         rid,
         stderr_sym,
         PortOp::Push,
-        &[s1[0], err_msg],
+        &[st_tok, err_msg],
         &[EdgeFact::typed(ZirType::State(stderr_sym))],
         sp,
     )?;
@@ -271,7 +271,7 @@ fn oracle_ports_recording_zedrlog1_replay_and_aot_parity() -> TestRes {
         rid,
         clock_sym,
         PortOp::Sync,
-        &[s2[0]],
+        &[st_tok],
         &[
             EdgeFact::typed(ZirType::State(clock_sym)),
             EdgeFact::typed(ZirType::Int),

@@ -837,32 +837,35 @@ fn trmc_rejects_transitive_impure_indirect_and_post_call_may_fail() -> TestRes {
         let mut b = ModuleBuilder::new();
         let helper = {
             let hn = interner.intern(&format!("impure_helper_{mode}"));
-            let (hfid, hrid, hps) =
-                b.begin_function(hn, &[ParamSpec::new(f_int())], false, sp())?;
-            let (_, st0) = b.emit_const(hrid, ConstVal::Unit, f_st.clone(), sp())?;
+            let (hfid, hrid, hps) = b.begin_function(
+                hn,
+                &[ParamSpec::new(f_int()), ParamSpec::new(f_st.clone())],
+                false,
+                sp(),
+            )?;
             let (_, po) = b.emit_port_call(
                 hrid,
                 io_port,
                 PortOp::Read,
-                &[st0],
+                &[hps[1]],
                 &[f_int(), f_st.clone()],
                 sp(),
             )?;
             let (_, sum) = b.emit_prim(hrid, PrimOp::Add, &[hps[0], po[0]], f_int(), sp())?;
-            b.set_region_results(hrid, &[sum])?;
+            b.set_region_results(hrid, &[sum, po[1]])?;
             hfid
         };
         let fn_name = interner.intern(&format!("bad_trmc_{mode}"));
-        let params = if mode == 1 {
-            vec![
+        let params = match mode {
+            0 => vec![ParamSpec::new(f_unk()), ParamSpec::new(f_st.clone())],
+            1 => vec![
                 ParamSpec::new(f_unk()),
                 ParamSpec::new(EdgeFact::typed(ZirType::Function {
                     params: vec![ZirType::Int],
                     results: vec![ZirType::Int],
                 })),
-            ]
-        } else {
-            vec![ParamSpec::new(f_unk())]
+            ],
+            _ => vec![ParamSpec::new(f_unk())],
         };
         let (fid, rid, ps) = b.begin_function(fn_name, &params, true, sp())?;
         b.set_entry(fid);
@@ -873,10 +876,20 @@ fn trmc_rejects_transitive_impure_indirect_and_post_call_may_fail() -> TestRes {
         let call_args: Vec<_> = if mode == 1 { vec![tl, rp[1]] } else { vec![tl] };
         let (head_val, rec_out) = match mode {
             0 => {
-                let (_, hv) =
-                    b.emit_apply(br_r, ApplyTarget::Direct(helper), &[hd], &[f_int()], sp())?;
-                let (_, ro) =
-                    b.emit_apply(br_r, ApplyTarget::Direct(fid), &call_args, &[f_unk()], sp())?;
+                let (_, hv) = b.emit_apply(
+                    br_r,
+                    ApplyTarget::Direct(helper),
+                    &[hd, rp[1]],
+                    &[f_int(), f_st.clone()],
+                    sp(),
+                )?;
+                let (_, ro) = b.emit_apply(
+                    br_r,
+                    ApplyTarget::Direct(fid),
+                    &[tl, hv[1]],
+                    &[f_unk()],
+                    sp(),
+                )?;
                 (hv[0], ro[0])
             }
             1 => {
