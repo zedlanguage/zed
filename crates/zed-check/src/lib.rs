@@ -78,6 +78,7 @@ pub mod ty_lower;
 pub mod ufcs;
 mod ufcs_buckets;
 mod ufcs_coherence;
+pub mod unit_check;
 pub mod where_refine;
 pub mod witness;
 
@@ -289,6 +290,22 @@ pub use tx::{TrialTx, TxMark, UndoEntry};
 pub use ty_lower::{lower_builtin_type_name, lower_type};
 pub use ufcs::index_ufcs_candidates;
 pub use ufcs_coherence::check_unit_overload_coherence;
+pub use unit_check::{
+    AssumedFlagOp, AssumedUnitPosition, AstUnitCheckReport, BinaryUnitOp, CheckedComparison,
+    CheckedConversion, CheckedRescale, CheckedUnitExpr, CheckedUnitFn, E_UNIT_ASSUMED_POSITION,
+    E_UNIT_COMPARISON_REJECTED, E_UNIT_CONVERSION_REJECTED, E_UNIT_DUPLICATE_CONFLICT,
+    E_UNIT_INVALID_TEXT, E_UNIT_INVALID_WITHOUT, E_UNIT_MISMATCH, E_UNIT_POLYMORPHIC_ERROR,
+    E_UNIT_RESCALE_REJECTED, E_UNIT_USER_FACET_LAW, FacetReadStage, InstantiatedCall,
+    PolyParamSpec, PolyUnitScheme, PolyUnitType, PolyUnitUnifier, QuantityType, RescaleSite,
+    TernaryUnitOp, UnaryUnitOp, UnitArena, UnitCheckContext, UnitCheckEnv, UnitCheckMode,
+    UnitDeclAnnotation, UnitExpr, UnitExprId, UnitFnDecl, UnitFnParam, UnitFnParamDecl, UnitFnSig,
+    UnitOrigin, UnitStructField, UnitStructSig, UserFacetChecker, VerifiedFacetRecord,
+    check_arg_rescale, check_ast_unit_annotations, check_binary_op, check_decl_unit_spec,
+    check_explicit_to, check_fn_sig_subtype, check_len_refinement, check_range_bounds,
+    check_ternary_op, check_unary_op, check_unit_comparison, check_unit_expr, check_unit_fn_decl,
+    check_with_units, check_without_units, fn_param_subtype_ok, fn_return_subtype_ok,
+    instantiate_poly_call, propagate_assumed_flag,
+};
 pub use witness::{
     E_REMAP_COLLISION, E_REMAP_UNPROVED_INJECTIVE, InjectiveFnInfo, InjectivityCertificate,
     KeyMapCheckResult, LambdaCheckInputs, UniqueFieldInfo, WitnessContext, check_key_lambda,
