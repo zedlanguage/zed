@@ -6,14 +6,22 @@ use zed_intern::Interner;
 use zed_zir::{FuncId, RegionId, ZirModule, validate_module};
 
 use crate::termination::{
-    ExternalCalleeObligation, TerminationCert, TerminationProofWitness, TerminationSccCert,
-    TerminationVerifyError, VerifiedTerminationReport, verify_termination_cert,
+    TerminationCert, TerminationProofWitness, TerminationSccCert, TerminationVerifyError,
+    VerifiedTerminationReport, verify_termination_cert,
 };
-use crate::termination_zir_bounds::resolve_inductive_bounds;
+use crate::termination_zir_bounds::{
+    ParamBoundReq, ResolvedSccBounds, collect_member_required_bounds, resolve_inductive_bounds,
+    verify_member_ext_callees,
+};
 use crate::termination_zir_edges::verify_call_edges_against_zir;
-use crate::termination_zir_euler::is_verified_euler_driver;
 use crate::termination_zir_theta_check::verify_proof_thetas;
 use crate::termination_zir_walk::{ZirMemberFacts, extract_member_facts};
+
+type VerifiedCertInternal = (
+    VerifiedTerminationReport,
+    FastHashSet<FuncId>,
+    Vec<Vec<ParamBoundReq>>,
+);
 
 /// Independently verified summary for a callee function already checked by `zed-verify`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -29,6 +37,8 @@ pub struct VerifiedCalleeInfo {
 pub struct VerifiedCalleeContext {
     by_func: FastHashMap<FuncId, VerifiedCalleeInfo>,
     by_name: FastHashMap<String, VerifiedCalleeInfo>,
+    bounds_by_func: FastHashMap<FuncId, Vec<ParamBoundReq>>,
+    bounds_by_name: FastHashMap<String, Vec<ParamBoundReq>>,
 }
 
 impl VerifiedCalleeContext {
@@ -48,16 +58,35 @@ impl VerifiedCalleeContext {
         self.by_name.insert(name.into(), info);
     }
 
-    fn lookup(&self, fid: FuncId, name: &str) -> Option<VerifiedCalleeInfo> {
+    pub(crate) fn lookup(&self, fid: FuncId, name: &str) -> Option<VerifiedCalleeInfo> {
         self.by_func
             .get(&fid)
             .copied()
             .or_else(|| self.by_name.get(name).copied())
     }
+
+    pub(crate) fn lookup_bounds(&self, fid: FuncId, name: &str) -> &[ParamBoundReq] {
+        self.bounds_by_func
+            .get(&fid)
+            .or_else(|| self.bounds_by_name.get(name))
+            .map_or(&[][..], Vec::as_slice)
+    }
+
+    fn insert_func_bounds(&mut self, fid: FuncId, reqs: Vec<ParamBoundReq>) {
+        if !reqs.is_empty() {
+            self.bounds_by_func.insert(fid, reqs);
+        }
+    }
+
+    fn insert_name_bounds(&mut self, name: impl Into<String>, reqs: Vec<ParamBoundReq>) {
+        if !reqs.is_empty() {
+            self.bounds_by_name.insert(name.into(), reqs);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
-enum NameSlot {
+pub(crate) enum NameSlot {
     Unique(FuncId, RegionId),
     Duplicate,
 }
@@ -110,7 +139,7 @@ impl<'a> ZirTerminationContext<'a> {
         cert: &TerminationCert,
     ) -> Result<VerifiedTerminationReport, TerminationVerifyError> {
         self.verify_cert_internal(cert, None, None, None)
-            .map(|(rep, _)| rep)
+            .map(|(rep, _, _)| rep)
     }
 
     /// Verifies `cert` against this ZIR module AND cross-checks every external
@@ -126,7 +155,7 @@ impl<'a> ZirTerminationContext<'a> {
         callees: &VerifiedCalleeContext,
     ) -> Result<VerifiedTerminationReport, TerminationVerifyError> {
         self.verify_cert_internal(cert, None, Some(callees), None)
-            .map(|(rep, _)| rep)
+            .map(|(rep, _, _)| rep)
     }
 
     /// Verifies `cert` against this ZIR module with `callees` and returns both the
@@ -137,6 +166,7 @@ impl<'a> ZirTerminationContext<'a> {
         callees: &VerifiedCalleeContext,
     ) -> Result<(VerifiedTerminationReport, FastHashSet<FuncId>), TerminationVerifyError> {
         self.verify_cert_internal(cert, None, Some(callees), None)
+            .map(|(rep, fids, _)| (rep, fids))
     }
 
     /// Verifies `cert` bound to explicit ZIR [`FuncId`]s (disambiguating
@@ -160,7 +190,38 @@ impl<'a> ZirTerminationContext<'a> {
             Some(callees),
             Some(known_user_funcs),
         )
-        .map(|(rep, _)| rep)
+        .map(|(rep, _, _)| rep)
+    }
+
+    /// Verifies `cert` bound to `member_fids`, checks external call arguments
+    /// against previously verified callee parameter bounds, and records each
+    /// verified member's summary and proof-used parameter bounds into `callees`.
+    ///
+    /// # Errors
+    /// Returns [`TerminationVerifyError`] on any invalid obligation, arity/name
+    /// mismatch, ZIR body mismatch, or external callee/argument disagreement.
+    pub fn verify_cert_for_funcs_and_record(
+        &self,
+        cert: &TerminationCert,
+        member_fids: &[FuncId],
+        callees: &mut VerifiedCalleeContext,
+        known_user_funcs: &FastHashSet<FuncId>,
+    ) -> Result<VerifiedTerminationReport, TerminationVerifyError> {
+        let (rep, _, member_reqs) = self.verify_cert_internal(
+            cert,
+            Some(member_fids),
+            Some(callees),
+            Some(known_user_funcs),
+        )?;
+        let info = VerifiedCalleeInfo {
+            is_proved_total: rep.verified_always_ends,
+            static_bytes: rep.verified_static_bytes,
+        };
+        for (&fid, reqs) in member_fids.iter().zip(member_reqs) {
+            callees.insert_func(fid, info);
+            callees.insert_func_bounds(fid, reqs);
+        }
+        Ok(rep)
     }
 
     fn verify_cert_internal(
@@ -169,7 +230,7 @@ impl<'a> ZirTerminationContext<'a> {
         explicit_fids: Option<&[FuncId]>,
         callees: Option<&VerifiedCalleeContext>,
         known_user_funcs: Option<&FastHashSet<FuncId>>,
-    ) -> Result<(VerifiedTerminationReport, FastHashSet<FuncId>), TerminationVerifyError> {
+    ) -> Result<VerifiedCertInternal, TerminationVerifyError> {
         let report = verify_termination_cert(cert)?;
         let (member_bodies, func_to_member) = match explicit_fids {
             Some(fids) => self.resolve_explicit_funcs(&cert.scc, fids)?,
@@ -179,18 +240,26 @@ impl<'a> ZirTerminationContext<'a> {
         for &body in &member_bodies {
             facts.push(extract_member_facts(self.module, body, &func_to_member));
         }
-        resolve_inductive_bounds(&mut facts);
-        let euler_calls = self.verify_member_facts(
+        let bounds = resolve_inductive_bounds(&mut facts);
+        let (euler_calls, used_ext_bounds) = self.verify_member_facts(
             &cert.scc,
             &facts,
+            &bounds,
             explicit_fids.is_none(),
             callees,
             known_user_funcs,
         )?;
         verify_proof_thetas(&cert.scc, &facts, euler_calls)?;
-        verify_call_edges_against_zir(&cert.scc, &facts)?;
+        let used_edge_bounds = verify_call_edges_against_zir(&cert.scc, &facts)?;
+        let scc_used_bounds = used_edge_bounds
+            || used_ext_bounds.iter().any(|&b| b)
+            || (cert.scc.claim_preallocated
+                && facts.iter().any(|f| !f.i64_arith_param_deps.is_empty()));
+        let member_reqs = (0..facts.len())
+            .map(|u| collect_member_required_bounds(u as u32, scc_used_bounds, &bounds))
+            .collect();
         let verified_fids = func_to_member.keys().copied().collect();
-        Ok((report, verified_fids))
+        Ok((report, verified_fids, member_reqs))
     }
 
     fn resolve_named_funcs(
@@ -277,17 +346,19 @@ impl<'a> ZirTerminationContext<'a> {
         &self,
         scc: &TerminationSccCert,
         facts: &[ZirMemberFacts],
+        bounds: &ResolvedSccBounds,
         reject_ambiguous_ext_names: bool,
         callees: Option<&VerifiedCalleeContext>,
         known_user_funcs: Option<&FastHashSet<FuncId>>,
-    ) -> Result<usize, TerminationVerifyError> {
+    ) -> Result<(usize, Vec<bool>), TerminationVerifyError> {
         let mut euler_calls = 0usize;
+        let mut used_ext_bounds = vec![false; facts.len()];
         let allows_euler = matches!(
             scc.proof,
             TerminationProofWitness::FiniteCombinator { .. }
                 | TerminationProofWitness::RecursiveWithLoops { .. }
         );
-        for (m, f) in scc.members.iter().zip(facts.iter()) {
+        for (u, (m, f)) in scc.members.iter().zip(facts.iter()).enumerate() {
             if f.has_indirect_call && !m.has_indirect_call {
                 return Err(TerminationVerifyError::ZirBindingMismatch {
                     detail: "ZIR contains indirect call omitted by certificate",
@@ -298,83 +369,25 @@ impl<'a> ZirTerminationContext<'a> {
                     detail: "ZIR performs heap or unbounded exact-Int allocation under @preallocated",
                 });
             }
-            let mut declared_exts: FastHashMap<&str, Vec<&ExternalCalleeObligation>> =
-                FastHashMap::default();
-            for ext in &m.external_callees {
-                declared_exts
-                    .entry(ext.name.as_str())
-                    .or_default()
-                    .push(ext);
-            }
-            for &ext_fid in &f.ext_callees {
-                if !scc.claim_preallocated
-                    && allows_euler
-                    && let Some(user_fids) = known_user_funcs
-                    && is_verified_euler_driver(self.module, ext_fid, self.interner, user_fids)
-                {
-                    euler_calls += 1;
-                    continue;
-                }
-                let Some(ext_name) = self
-                    .module
-                    .funcs
-                    .get(ext_fid)
-                    .and_then(|fn_def| self.interner.resolve(fn_def.name))
-                else {
-                    return Err(TerminationVerifyError::ZirBindingMismatch {
-                        detail: "ZIR external callee has unresolved symbol name",
-                    });
-                };
-                if reject_ambiguous_ext_names
-                    && matches!(self.by_name.get(ext_name), Some(NameSlot::Duplicate))
-                {
-                    return Err(TerminationVerifyError::ZirBindingMismatch {
-                        detail: "ZIR external callee name is duplicated in module",
-                    });
-                }
-                let Some(ext_obs) = declared_exts.get(ext_name) else {
-                    return Err(TerminationVerifyError::ZirBindingMismatch {
-                        detail: "ZIR invokes external callee omitted by certificate",
-                    });
-                };
-                if let Some(ctx) = callees {
-                    for ext_ob in ext_obs {
-                        verify_external_callee_against_context(ext_fid, ext_name, ext_ob, ctx)?;
-                    }
-                }
-            }
+            let (e_cnt, used_b) = verify_member_ext_callees(
+                self.module,
+                self.interner,
+                &self.by_name,
+                u as u32,
+                scc.claim_preallocated,
+                allows_euler,
+                m,
+                f,
+                bounds,
+                reject_ambiguous_ext_names,
+                callees,
+                known_user_funcs,
+            )?;
+            euler_calls += e_cnt;
+            used_ext_bounds[u] = used_b;
         }
-        Ok(euler_calls)
+        Ok((euler_calls, used_ext_bounds))
     }
-}
-
-fn verify_external_callee_against_context(
-    ext_fid: FuncId,
-    ext_name: &str,
-    ext_ob: &ExternalCalleeObligation,
-    ctx: &VerifiedCalleeContext,
-) -> Result<(), TerminationVerifyError> {
-    let Some(actual) = ctx.lookup(ext_fid, ext_name) else {
-        if ext_ob.is_proved_total || ext_ob.static_bytes.is_some() {
-            return Err(TerminationVerifyError::ZirBindingMismatch {
-                detail: "external callee lacks verified certificate in callee context",
-            });
-        }
-        return Ok(());
-    };
-    if ext_ob.is_proved_total && !actual.is_proved_total {
-        return Err(TerminationVerifyError::ZirBindingMismatch {
-            detail: "certificate claims external callee is total, but callee is unproved",
-        });
-    }
-    if let Some(claimed_b) = ext_ob.static_bytes
-        && !actual.static_bytes.is_some_and(|ab| claimed_b >= ab)
-    {
-        return Err(TerminationVerifyError::ZirBindingMismatch {
-            detail: "certificate external callee static_bytes disagrees with verified callee",
-        });
-    }
-    Ok(())
 }
 
 /// Independently verifies `cert` AND binds every member, call edge, allocation
@@ -408,13 +421,14 @@ pub fn verify_termination_certs_against_zir(
     let mut callees = VerifiedCalleeContext::new();
     let mut reports = Vec::with_capacity(certs.len());
     for cert in certs {
-        let rep = ctx.verify_cert_with_callees(cert, &callees)?;
+        let (rep, _, member_reqs) = ctx.verify_cert_internal(cert, None, Some(&callees), None)?;
         let info = VerifiedCalleeInfo {
             is_proved_total: rep.verified_always_ends,
             static_bytes: rep.verified_static_bytes,
         };
-        for m in &cert.scc.members {
+        for (m, reqs) in cert.scc.members.iter().zip(member_reqs) {
             callees.insert_name(m.name.as_str(), info);
+            callees.insert_name_bounds(m.name.as_str(), reqs);
         }
         reports.push(rep);
     }

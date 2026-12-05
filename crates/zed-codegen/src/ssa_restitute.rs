@@ -288,13 +288,9 @@ fn build_restitute_body<M: Module>(
         );
     }
     let rest_mask = *crate::need(raw_params.get(pos), "missing restitute_mask param")?;
+    let exhaust_sym = SymId(mctx.atoms.fuel_exhausted);
     let fuel_shadow_mask = if has_fuel_ptr {
-        atom_untouched_mask(
-            mctx.rc,
-            meta.zir_id,
-            param_vids.len(),
-            SymId(mctx.atoms.fuel_exhausted),
-        )
+        atom_untouched_mask(mctx.rc, meta.zir_id, param_vids.len(), exhaust_sym)
     } else {
         0
     };
@@ -311,6 +307,7 @@ fn build_restitute_body<M: Module>(
         &mut builder,
     );
     if needs_stack_guard {
+        let rest = Some((rest_mask, ovf_untouched));
         emit_stack_guard_prologue(
             mctx,
             &mut builder,
@@ -318,7 +315,7 @@ fn build_restitute_body<M: Module>(
             meta.body,
             param_vids,
             &val_map,
-            Some((rest_mask, ovf_untouched)),
+            rest,
         );
     }
     mctx.ext
@@ -331,6 +328,7 @@ fn build_restitute_body<M: Module>(
         val_map,
         tail_loop: None,
         restitute_mask: Some(rest_mask),
+        rc_ledger: crate::ssa_lower_fuel::ledger::FuelRcLedger::new(has_fuel_ptr),
     };
     if fuel_shadow_mask != 0 {
         emit_fuel_shadow_inc(&mut fl, param_vids, rest_mask, fuel_shadow_mask);

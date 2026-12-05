@@ -271,3 +271,187 @@ fn fuel_r2_pmu_1x_to_8x_scaling_and_negative_controls() -> TestResult {
     ));
     Ok(())
 }
+
+/// Builds a single fueled function containing `site_count` sequential intra-SCC
+/// recursive call sites inside an `else` branch (`R4-R3-U4` `#1077` benchmark).
+fn build_many_fueled_sites_module(
+    site_count: usize,
+) -> Result<(ZirModule, zed_zir::ModuleRcPlan, AtomTable, FuelLimits), Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let atoms = AtomTable::from_interner(&mut interner);
+    let span = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let unk_f = EdgeFact::typed(ZirType::Unknown);
+    let mut b = ModuleBuilder::new();
+    let (fid, body, ps) = b.begin_function(
+        interner.intern("many_sites"),
+        &[ParamSpec::new(int_f.clone())],
+        true,
+        span,
+    )?;
+    let (_, z0) = b.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), span)?;
+    let (_, done) = b.emit_prim(body, PrimOp::Le, &[ps[0], z0], bool_f, span)?;
+    let (br_done, _) =
+        b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(int_f.clone())])?;
+    let (_, z_ret) = b.emit_const(br_done, ConstVal::Int(Int::zero()), int_f.clone(), span)?;
+    b.set_region_results(br_done, &[z_ret])?;
+
+    let (br_rec, _) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(int_f.clone())])?;
+    let (_, arg0) = b.emit_const(br_rec, ConstVal::Int(Int::zero()), int_f.clone(), span)?;
+    let mut acc = arg0;
+    for _ in 0..site_count {
+        let (_, call_out) = b.emit_apply(
+            br_rec,
+            ApplyTarget::Direct(fid),
+            &[arg0],
+            std::slice::from_ref(&unk_f),
+            span,
+        )?;
+        let (_, next_acc) = b.emit_prim(
+            br_rec,
+            PrimOp::Add,
+            &[acc, call_out[0]],
+            unk_f.clone(),
+            span,
+        )?;
+        acc = next_acc;
+    }
+    b.set_region_results(br_rec, &[acc])?;
+    let (_, gout) = b.emit_gamma(
+        body,
+        done,
+        &[ps[0]],
+        &[br_rec, br_done],
+        std::slice::from_ref(&unk_f),
+        span,
+    )?;
+    b.set_region_results(body, &gout)?;
+    b.set_entry(fid);
+    let zir = b.finish();
+    let rc = plan_module_rc(&zir)?;
+    let fuel = FuelLimits::new().with_limit(fid, 100);
+    Ok((zir, rc, atoms, fuel))
+}
+
+/// Builds a single fueled function containing `site_count` fueled intra-SCC call
+/// sites distributed across `branch_count` sibling `Gamma` branches (`R4-R3-U4`
+/// `400 -> 3,200` scaling workload keeping Cranelift dominator depth bounded).
+fn build_branched_fueled_sites_module(
+    site_count: usize,
+    branch_count: usize,
+) -> Result<(ZirModule, zed_zir::ModuleRcPlan, AtomTable, FuelLimits), Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let atoms = AtomTable::from_interner(&mut interner);
+    let span = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let unk_f = EdgeFact::typed(ZirType::Unknown);
+    let mut b = ModuleBuilder::new();
+    let (fid, body, ps) = b.begin_function(
+        interner.intern("many_sites_branched"),
+        &[ParamSpec::new(int_f.clone())],
+        true,
+        span,
+    )?;
+    let per_br = (site_count / branch_count).max(1);
+    let mut branches = Vec::with_capacity(branch_count + 1);
+    let (br_done, _) =
+        b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(int_f.clone())])?;
+    let (_, z_ret) = b.emit_const(br_done, ConstVal::Int(Int::zero()), int_f.clone(), span)?;
+    b.set_region_results(br_done, &[z_ret])?;
+    branches.push(br_done);
+    for _ in 0..branch_count {
+        let (br, _) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(int_f.clone())])?;
+        let (_, arg0) = b.emit_const(br, ConstVal::Int(Int::zero()), int_f.clone(), span)?;
+        let mut acc = arg0;
+        for _ in 0..per_br {
+            let (_, call_out) = b.emit_apply(
+                br,
+                ApplyTarget::Direct(fid),
+                &[arg0],
+                std::slice::from_ref(&unk_f),
+                span,
+            )?;
+            let (_, next_acc) =
+                b.emit_prim(br, PrimOp::Add, &[acc, call_out[0]], unk_f.clone(), span)?;
+            acc = next_acc;
+        }
+        b.set_region_results(br, &[acc])?;
+        branches.push(br);
+    }
+    let (_, gout) = b.emit_gamma(
+        body,
+        ps[0],
+        &[ps[0]],
+        &branches,
+        std::slice::from_ref(&unk_f),
+        span,
+    )?;
+    b.set_region_results(body, &gout)?;
+    b.set_entry(fid);
+    let zir = b.finish();
+    let rc = plan_module_rc(&zir)?;
+    let fuel = FuelLimits::new().with_limit(fid, 100);
+    Ok((zir, rc, atoms, fuel))
+}
+
+#[test]
+fn fuel_sites_per_function_1x_to_8x() -> TestResult {
+    let (z0, rc0, a0, f0) = build_many_fueled_sites_module(8)?;
+    let cfg0 = JitConfig {
+        opt_level: OptLevel::Fast,
+        enable_proof_opts: false,
+        atoms: a0,
+    };
+    let _ = JitModule::compile_with_fuel(&z0, &rc0, cfg0, &f0)?;
+
+    // 1. Exact `400 -> 3,200` fueled sites in ONE single function (`16` Gamma arms):
+    //    reverting `FuelRcLedger` to root-to-site replay blows up `> 40x` (scanning all
+    //    preceding branches on every site), while incremental ledger stays linear `<= 9.0x`.
+    let rep_400 = check_scaling(
+        "fuel_sites_per_function_400_to_3200",
+        400,
+        3,
+        |n| build_branched_fueled_sites_module(n, 16).ok(),
+        |slot| {
+            let Some((zir, rc, atoms, fuel)) = slot else {
+                return 0usize;
+            };
+            let cfg = JitConfig {
+                opt_level: OptLevel::Fast,
+                enable_proof_opts: false,
+                atoms: *atoms,
+            };
+            match JitModule::compile_with_fuel(zir, rc, cfg, fuel) {
+                Ok(jit) => black_box(jit.frame_callables_lowered() + 1),
+                Err(_) => 0usize,
+            }
+        },
+    )?;
+    assert_report_ok(&rep_400, BytesExpectation::MustAllocate)?;
+
+    // 2. Single flat sequential region (`64 -> 512`, 8x) keeping dominator depth below
+    //    Cranelift's `regalloc2::CFGInfo::dominates` pathology while killing root replay.
+    let rep_flat = check_scaling(
+        "fuel_sites_per_function_flat_64_to_512",
+        64,
+        3,
+        |n| build_many_fueled_sites_module(n).ok(),
+        |slot| {
+            let Some((zir, rc, atoms, fuel)) = slot else {
+                return 0usize;
+            };
+            let cfg = JitConfig {
+                opt_level: OptLevel::Fast,
+                enable_proof_opts: false,
+                atoms: *atoms,
+            };
+            match JitModule::compile_with_fuel(zir, rc, cfg, fuel) {
+                Ok(jit) => black_box(jit.frame_callables_lowered() + 1),
+                Err(_) => 0usize,
+            }
+        },
+    )?;
+    assert_report_ok(&rep_flat, BytesExpectation::MustAllocate)?;
+    Ok(())
+}

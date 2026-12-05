@@ -26,7 +26,8 @@ pub use crate::ssa_entry::{FuncDebugInfo, FuncMeta};
 use crate::ssa_entry::{declare_top_funcs, define_entry_wrapper, emit_rc_ops, intern_blob_in_func};
 use crate::ssa_lower_ext::{LowerExtState, enter_lambda_frame_scope, lower_lambda_node};
 use crate::ssa_lower_frame::drop_frame_scope_slots;
-use crate::ssa_lower_fuel::FuelLimits;
+pub(crate) use crate::ssa_lower_frame::{LowerInnerOut, LowerOpts};
+use crate::ssa_lower_fuel::ledger::FuelRcLedger;
 use crate::ssa_prim::{emit_const, emit_const_scalar, emit_prim};
 use crate::ssa_restitute::{declare_restitute_funcs, define_restitute_funcs, emit_region_refills};
 use crate::ssa_share::{ShareLowerIndex, emit_node_promotions, emit_region_exit_promotions};
@@ -134,6 +135,8 @@ pub struct FuncLowerCtx<'a, 'b, M: Module> {
     pub(crate) tail_loop: Option<TailLoopState>,
     /// Optional runtime `restitute_mask: I64` parameter inside `zed_fn_*_rest` companions.
     pub(crate) restitute_mask: Option<Value>,
+    /// Incremental live-RC ledger for `O(V + sum |live|)` fueled early exits.
+    pub(crate) rc_ledger: FuelRcLedger,
 }
 
 impl<M: Module> FuncLowerCtx<'_, '_, M> {
@@ -170,25 +173,6 @@ impl<M: Module> FuncLowerCtx<'_, '_, M> {
         intern_blob_in_func(self, bytes)
     }
 }
-
-#[derive(Default)]
-pub(crate) struct LowerOpts<'a> {
-    pub(crate) atoms_ptr: i64,
-    pub(crate) atoms_data: Option<DataId>,
-    pub(crate) names: Option<&'a Interner>,
-    pub(crate) record_debug: bool,
-    pub(crate) capture_clif: bool,
-    pub(crate) share_roots: Option<&'a ShareRoots>,
-    pub(crate) strict_share: bool,
-    pub(crate) inspect: Option<crate::code_inspect::InspectCapture>,
-    pub(crate) fuel_limits: Option<&'a FuelLimits>,
-}
-
-type LowerInnerOut = (
-    LoweredModule,
-    String,
-    Option<crate::code_inspect::InspectCapture>,
-);
 
 /// Lowers every top-level function, closure trampoline, and C-ABI wrapper into `clif`.
 /// Production entrypoints (`JitModule::compile`, `emit_module_object`, `lower_module_aot`,
@@ -365,25 +349,31 @@ pub(crate) fn lower_region_outcome<M: Module>(
                 .and_then(|tl| tl.plan.tail_node_of(rid))
         })
         .flatten();
-
     let is_lambda_root = enter_lambda_frame_scope(fl, rid);
-
+    fl.rc_ledger.enter_region(fl.mctx.zir, fl.mctx.rc, rid);
     emit_rc_ops(fl, rid, &entry_ops, None);
     emit_region_refills(fl, rid);
     for &nid in &node_order {
-        if tail_nid == Some(nid) {
-            if matches!(
-                lower_tail_node(fl, rid, nid, &exit_ops)?,
-                RegionOutcome::TailJumped
-            ) {
+        let step = if tail_nid == Some(nid) {
+            lower_tail_node(fl, rid, nid, &exit_ops).map(|o| matches!(o, RegionOutcome::TailJumped))
+        } else {
+            lower_node(fl, rid, nid).map(|()| false)
+        };
+        match step {
+            Ok(true) => {
+                fl.rc_ledger.pop_scope();
                 return Ok(RegionOutcome::TailJumped);
             }
-        } else {
-            lower_node(fl, rid, nid)?;
+            Ok(false) => {}
+            Err(err) => {
+                fl.rc_ledger.pop_scope();
+                return Err(err);
+            }
         }
     }
     emit_region_exit_promotions(fl, rid);
     emit_rc_ops(fl, rid, &exit_ops, None);
+    fl.rc_ledger.pop_scope();
     if is_lambda_root {
         drop_frame_scope_slots(fl, rid);
     }
@@ -415,28 +405,32 @@ fn lower_node<M: Module>(
     let inputs = fl.mctx.zir.node_inputs(nid).unwrap_or(&[]).to_vec();
     let outputs = fl.mctx.zir.node_outputs(nid).unwrap_or(&[]).to_vec();
     let nops = fl.mctx.rc.node(nid).cloned().unwrap_or_default();
-
+    let is_compound = matches!(
+        kind,
+        NodeKind::Gamma { .. } | NodeKind::Theta { .. } | NodeKind::ElseHandle { .. }
+    );
+    fl.rc_ledger
+        .before_node(fl.mctx.zir, fl.mctx.rc, rid, nid, is_compound);
     emit_rc_ops(fl, rid, &nops.pre, opt.reuse_from);
     emit_node_promotions(fl, nid);
-
     let out_vals: Vec<SsaVal> = if let Some(alias) = opt.cse_alias {
-        let src = fl.val(alias);
         let want = first_out_repr(fl, &outputs);
-        vec![convert_repr(&mut fl.builder, src, want)]
+        let alias_val = fl.val(alias);
+        vec![convert_repr(&mut fl.builder, alias_val, want)]
     } else if let Some(scalar) = opt.const_fold {
         let want = first_out_repr(fl, &outputs);
         vec![emit_const_scalar(fl, scalar, want)]
     } else {
         lower_node_kind(fl, rid, nid, kind, &inputs, &outputs, opt)?
     };
-
     for (&ovid, val) in outputs.iter().zip(out_vals) {
         let want = fl.mctx.opt.repr(ovid);
         let conv = convert_repr(&mut fl.builder, val, want);
         fl.set_val(ovid, conv);
     }
-
     emit_rc_ops(fl, rid, &nops.post, None);
+    fl.rc_ledger
+        .after_node(fl.mctx.zir, fl.mctx.rc, rid, nid, is_compound);
     Ok(())
 }
 

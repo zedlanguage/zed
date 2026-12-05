@@ -11,6 +11,9 @@
 //!    excluding `ElseHandle.body` and non-drop exit continuations) in strict
 //!    `O(|nodes_in_func|)` time.
 
+#[path = "trmc_validate.rs"]
+mod trmc_validate;
+
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
     ApplyTarget, ContifyDecision, ContifyPlan, ContifyStats, FuncId, ModuleRcPlan, NodeId,
@@ -128,6 +131,7 @@ pub(crate) fn prepare_module_for_codegen<'a>(
     rc_plan: &'a ModuleRcPlan,
 ) -> Result<PreparedModule<'a>, CodegenError> {
     verify_rc_balance(zir, rc_plan)?;
+    trmc_validate::validate_trmc_hole_ops(zir)?;
     let has_lambda = zir
         .nodes
         .iter_enumerated()

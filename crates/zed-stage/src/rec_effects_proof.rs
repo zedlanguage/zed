@@ -46,7 +46,18 @@ pub(crate) fn build_proof_witness(
         .iter()
         .any(|v| matches!(v.ending, EndingVerdict::Unproved(_)));
     match &verdicts.first()?.ending {
-        EndingVerdict::FuelBounded { fuel, exhaust_atom } if !has_unproved => {
+        EndingVerdict::FuelBounded { fuel, exhaust_atom }
+            if !has_unproved
+                && verdicts.iter().all(|v| {
+                    matches!(
+                        v.ending,
+                        EndingVerdict::FuelBounded {
+                            fuel: f,
+                            exhaust_atom: a,
+                        } if f == *fuel && a == *exhaust_atom
+                    )
+                }) =>
+        {
             let atom = ctx
                 .interner
                 .resolve(*exhaust_atom)

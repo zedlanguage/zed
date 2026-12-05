@@ -369,15 +369,18 @@ impl JitModule {
         unsafe {
             if self.has_lambdas && contains_closure(ctx, result) {
                 let _ = ctx.heap.dec_rc(result);
-                return Err(CodegenError::Runtime(
-                    "closure value cannot escape JitModule lifetime".to_owned(),
-                ));
+                let msg = "closure value cannot escape JitModule lifetime".to_owned();
+                return Err(CodegenError::Runtime(msg));
             }
         }
         Ok(result)
     }
 }
 
+/// Validates that an incoming FFI/JIT `Word` argument satisfies `spec`.
+///
+/// # Safety
+/// For `tag::HEAP_PTR`, `arg` must be a live heap pointer in `ctx.heap`.
 #[expect(unsafe_code, reason = "validating raw Word tag and heap header")]
 unsafe fn validate_arg_word(
     ctx: &RtContext,
@@ -390,16 +393,13 @@ unsafe fn validate_arg_word(
         ValRepr::UnboxedBool if arg.tag() != tag::BOOL || arg.payload_bits() > 1 => {
             Err(bad("bool"))
         }
+        ValRepr::UnboxedI64 if arg.tag() != tag::INT => Err(bad("int")),
         ValRepr::UnboxedI64 => {
-            if arg.tag() != tag::INT {
-                return Err(bad("int"));
-            }
             if let Some((lo, hi)) = spec.bounds {
                 let v = i128::from(arg.payload_bits() as i64);
                 if v < lo || v > hi {
-                    return Err(CodegenError::Runtime(format!(
-                        "int argument {v} outside compiled domain [{lo}..={hi}]"
-                    )));
+                    let msg = format!("int argument {v} outside compiled domain [{lo}..={hi}]");
+                    return Err(CodegenError::Runtime(msg));
                 }
             }
             Ok(())

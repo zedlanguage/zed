@@ -39,9 +39,17 @@ pub(crate) enum ReturnVal {
     Unknown,
 }
 
+pub(crate) struct ZirExtCallSite {
+    pub(crate) callee: FuncId,
+    pub(crate) explicit_guards: Vec<LinearIneq>,
+    pub(crate) raw_neq_guards: Vec<(u32, Int)>,
+    pub(crate) args: Vec<Option<FlatArg>>,
+}
+
 pub(crate) struct ZirMemberFacts {
     pub(crate) intra_calls: Vec<ZirCallSite>,
     pub(crate) ext_callees: FastHashSet<FuncId>,
+    pub(crate) ext_calls: Vec<ZirExtCallSite>,
     pub(crate) has_indirect_call: bool,
     pub(crate) has_heap_alloc: bool,
     pub(crate) has_bigint_arith_alloc: bool,
@@ -95,6 +103,7 @@ pub(crate) fn extract_member_facts(
         facts: ZirMemberFacts {
             intra_calls: Vec::new(),
             ext_callees: FastHashSet::default(),
+            ext_calls: Vec::new(),
             has_indirect_call: false,
             has_heap_alloc: false,
             has_bigint_arith_alloc: false,
@@ -355,7 +364,17 @@ impl ZirWalkState<'_> {
                         args,
                     });
                 } else {
+                    let args = inputs
+                        .iter()
+                        .map(|v| self.models.get(v).map(|&m| self.arena.materialize_arg(m)))
+                        .collect();
                     self.facts.ext_callees.insert(callee_fid);
+                    self.facts.ext_calls.push(ZirExtCallSite {
+                        callee: callee_fid,
+                        explicit_guards: guards.to_vec(),
+                        raw_neq_guards: neq_guards.to_vec(),
+                        args,
+                    });
                 }
             }
         }

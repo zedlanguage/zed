@@ -334,6 +334,8 @@ pub(crate) fn build_top_func_ir<M: Module>(
     mctx.ext
         .active_frame_slots
         .init_scope_slots(&mut builder, meta.body);
+    let rc_ledger =
+        crate::ssa_lower_fuel::ledger::FuelRcLedger::new(mctx.ext.active_fuel.is_some());
     let fl = FuncLowerCtx {
         mctx,
         builder,
@@ -341,6 +343,7 @@ pub(crate) fn build_top_func_ir<M: Module>(
         val_map,
         tail_loop,
         restitute_mask: None,
+        rc_ledger,
     };
     finish_top_func_body(fl, meta.body, result_reprs, needs_stack_guard, target_cfg)
 }

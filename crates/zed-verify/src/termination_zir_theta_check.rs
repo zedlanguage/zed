@@ -179,14 +179,19 @@ fn record_slot_update(
     val_v: ValueId,
     slot_updates: &mut FastHashMap<ThetaSlot, ThetaSlotUpdate>,
 ) {
-    if let Some((ms, deps)) = frame.monotone_vals.get(&val_v)
+    if let Some((ms, is_ow, deps)) = frame.monotone_vals.get(&val_v)
         && *ms == slot
     {
         let classified = deps
             .iter()
             .map(|&d| classify_join_dep(frame, arena, d))
             .collect();
-        slot_updates.insert(slot, ThetaSlotUpdate::MonotoneJoin(classified));
+        let upd = if *is_ow {
+            ThetaSlotUpdate::DeterministicOverwrite(classified)
+        } else {
+            ThetaSlotUpdate::MonotoneJoin(classified)
+        };
+        slot_updates.insert(slot, upd);
     } else if let Some(&m) = frame.models.get(&val_v) {
         slot_updates.insert(slot, ThetaSlotUpdate::Expr(arena.materialize_arg(m)));
     } else {
@@ -387,14 +392,7 @@ fn theta_matches_finite_for(th: &ZirThetaInfo, has_open_range: bool) -> bool {
     false
 }
 
-fn slot_is_monotone_join(
-    path: &ThetaContPath,
-    slot: ThetaSlot,
-    global_inv: &FastHashSet<u32>,
-) -> bool {
-    let Some(ThetaSlotUpdate::MonotoneJoin(deps)) = path.slot_updates.get(&slot) else {
-        return false;
-    };
+fn deps_invariant(deps: &[JoinDep], global_inv: &FastHashSet<u32>) -> bool {
     deps.iter().all(|d| match d {
         JoinDep::OuterOrConst => true,
         JoinDep::Param(p) => global_inv.contains(p),
@@ -402,14 +400,7 @@ fn slot_is_monotone_join(
     })
 }
 
-fn slot_is_monotone_or_invariant(
-    path: &ThetaContPath,
-    slot: ThetaSlot,
-    global_inv: &FastHashSet<u32>,
-) -> bool {
-    if slot_is_monotone_join(path, slot, global_inv) {
-        return true;
-    }
+fn slot_is_invariant(path: &ThetaContPath, slot: ThetaSlot) -> bool {
     match path.slot_updates.get(&slot) {
         Some(ThetaSlotUpdate::Invariant) => true,
         None => matches!(
@@ -428,14 +419,29 @@ fn theta_matches_finite_fix(th: &ZirThetaInfo) -> bool {
         return true;
     }
     let global_inv = compute_global_inv_params(th);
-    th.cont_paths.iter().all(|path| {
-        path.cont_fix_stops.iter().any(|&slot| {
-            slot_is_monotone_join(path, slot, &global_inv)
-                && th
-                    .cont_paths
-                    .iter()
-                    .all(|other| slot_is_monotone_or_invariant(other, slot, &global_inv))
-        })
+    th.cont_paths.iter().enumerate().all(|(idx, path)| {
+        path.cont_fix_stops
+            .iter()
+            .any(|&slot| match path.slot_updates.get(&slot) {
+                Some(ThetaSlotUpdate::MonotoneJoin(deps)) if deps_invariant(deps, &global_inv) => {
+                    th.cont_paths.iter().all(|other| {
+                        slot_is_invariant(other, slot)
+                            || matches!(
+                                other.slot_updates.get(&slot),
+                                Some(ThetaSlotUpdate::MonotoneJoin(d)) if deps_invariant(d, &global_inv)
+                            )
+                    })
+                }
+                Some(ThetaSlotUpdate::DeterministicOverwrite(deps))
+                    if deps_invariant(deps, &global_inv) =>
+                {
+                    th.cont_paths
+                        .iter()
+                        .enumerate()
+                        .all(|(j, other)| j == idx || slot_is_invariant(other, slot))
+                }
+                _ => false,
+            })
     })
 }
 

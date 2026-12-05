@@ -38,6 +38,10 @@ use self::emit::apply_convergence_matches;
 ///
 /// Strictly idempotent: running a second pass on an already-converged module
 /// applies zero rewrites and preserves the exact `alpha_hash_module` digest.
+///
+/// Scope note: `converge_module` and [`optimize_r4_converged`] are standalone
+/// certified library passes exercised by convergence suites rather than enabled
+/// inside `zed-driver`'s default `optimize_module` oracle pipeline.
 pub fn converge_module(
     module: &ZirModule,
     interner: &Interner,

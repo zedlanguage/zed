@@ -2,6 +2,7 @@
 //! and standalone AOT ELF (`design/03-04 §4.5`, `0` `unsafe`).
 
 mod cleanup;
+pub(crate) mod ledger;
 mod scc;
 
 use cranelift_codegen::ir::condcodes::IntCC;

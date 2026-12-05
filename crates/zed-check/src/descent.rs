@@ -40,6 +40,8 @@ use crate::rec::NonTotalCallSite;
 pub const E_TOTAL_UNPROVED_TERMINATION: &str = "E_TOTAL_UNPROVED_TERMINATION";
 /// Stable diagnostic code: invalid `@fuel(n)` bound (non-constant or `<= 0`).
 pub const E_INVALID_FUEL: &str = "E_INVALID_FUEL";
+/// Stable diagnostic code: mutually recursive SCC has partial or conflicting `@fuel(n)` annotations.
+pub const E_FUEL_SCC_MISMATCH: &str = "E_FUEL_SCC_MISMATCH";
 /// Stable diagnostic code: explicit `@measure(e)` / `@decreases(e)` invalid or unproved.
 pub const E_INVALID_MEASURE: &str = "E_INVALID_MEASURE";
 /// Stable diagnostic code: `@preallocated` function lacks a static constant memory verdict.

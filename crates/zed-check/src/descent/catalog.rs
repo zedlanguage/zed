@@ -8,7 +8,7 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_resolve::{DefId, DefKind, ResolvedUnit};
 
-use self::diag::{check_fuel_return_type, emit_verdict_diagnostics};
+use self::diag::{check_fuel_return_type, check_scc_fuel_consistency, emit_verdict_diagnostics};
 use crate::call_bound::{MemoryVerdict, static_frame_bytes, synthesize_call_and_memory_bounds};
 use crate::descent::annots::DeclTermAnnots;
 use crate::descent::bkn07::{BknRankResult, SccFnParams, infer_bkn07_ranking};
@@ -46,41 +46,35 @@ pub(crate) fn classify_scc(
         scc_graphs.extend(m.analysis.intra_scc_calls.iter().cloned());
     }
     let is_recursive = is_recursive_scc || !scc_graphs.is_empty();
-
-    let scc_bkn = if is_recursive && !scc_graphs.is_empty() {
-        let params: Vec<SccFnParams> = members
-            .iter()
-            .map(|m| SccFnParams {
-                def_id: m.def_id,
-                param_names: m.sig.params.iter().map(|p| p.name).collect(),
-            })
-            .collect();
-        Some(infer_bkn07_ranking(&params, &scc_graphs))
-    } else {
-        None
-    };
-
-    if is_recursive && !scc_graphs.is_empty() {
-        env.termination.scc_graphs.push(scc_graphs.clone());
-    }
+    let scc_bkn = (is_recursive && !scc_graphs.is_empty())
+        .then(|| infer_scc_bkn07(env, &members, &scc_graphs));
 
     let scc_len = members.len();
     let scc_has_alloc = is_recursive && members.iter().any(|m| m.analysis.has_heap_alloc);
+    let fuel_scc_mismatch = check_scc_fuel_consistency(env, inputs.interner, &members);
     let mut staged: Vec<(SccMemberData<'_>, LoopBoundSummary, EndingVerdict)> =
         Vec::with_capacity(scc_len);
     for member in members {
         let decl_measure = member.annots.measure.map(|(e, _)| e);
         let loop_sum = verify_member_loops(env, inputs, &member.analysis, decl_measure);
-        let ending = decide_ending_verdict(
-            env,
-            inputs.resolved,
-            &member,
-            is_recursive,
-            scc_len,
-            &scc_graphs,
-            scc_bkn.as_ref(),
-            loop_sum,
-        );
+        let ending = if fuel_scc_mismatch {
+            EndingVerdict::Unproved(CycleWitness {
+                cycle_defs: vec![member.def_id],
+                call_sites: member.analysis.intra_scc_calls.clone(),
+                reason: CycleWitnessReason::NoLexicographicRank,
+            })
+        } else {
+            decide_ending_verdict(
+                env,
+                inputs.resolved,
+                &member,
+                is_recursive,
+                scc_len,
+                &scc_graphs,
+                scc_bkn.as_ref(),
+                loop_sum,
+            )
+        };
         staged.push((member, loop_sum, ending));
     }
     if is_recursive {
@@ -106,8 +100,25 @@ pub(crate) fn classify_scc(
             ending,
             &scc_graphs,
             callee_static,
+            fuel_scc_mismatch,
         );
     }
+}
+
+fn infer_scc_bkn07(
+    env: &mut TypeEnv,
+    members: &[SccMemberData<'_>],
+    scc_graphs: &[SizeChangeGraph],
+) -> Result<BknRankResult, CycleWitness> {
+    env.termination.scc_graphs.push(scc_graphs.to_vec());
+    let params: Vec<SccFnParams> = members
+        .iter()
+        .map(|m| SccFnParams {
+            def_id: m.def_id,
+            param_names: m.sig.params.iter().map(|p| p.name).collect(),
+        })
+        .collect();
+    infer_bkn07_ranking(&params, scc_graphs)
 }
 
 fn aggregate_scc_static_bounds(
@@ -148,6 +159,10 @@ fn propagate_intra_scc_unproved(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "member finalization threads env, interner, member data, loop summary, verdict, SCC graphs, static memory bound, and fuel SCC status"
+)]
 fn finalize_scc_member(
     env: &mut TypeEnv,
     interner: &Interner,
@@ -156,6 +171,7 @@ fn finalize_scc_member(
     ending: EndingVerdict,
     scc_graphs: &[SizeChangeGraph],
     callee_static: Option<u64>,
+    fuel_scc_mismatch: bool,
 ) {
     let (call_bound, memory) = synthesize_call_and_memory_bounds(
         &ending,
@@ -165,7 +181,7 @@ fn finalize_scc_member(
         loop_sum.has_log_loop,
         callee_static,
     );
-    emit_verdict_diagnostics(env, interner, &member, &ending, &memory);
+    emit_verdict_diagnostics(env, interner, &member, &ending, &memory, fuel_scc_mismatch);
 
     let def_id = member.def_id;
     env.termination.verdicts.insert(
@@ -220,7 +236,10 @@ fn decide_ending_verdict(
             || !member.analysis.loop_exprs.is_empty()
             || !member.analysis.for_exprs.is_empty();
         check_fuel_return_type(env, member, atom, consumes_fuel);
-        if let Some(early) = check_non_total_prerequisites(env, resolved, member, loop_sum, true) {
+        if member.annots.is_total
+            && let Some(early) =
+                check_non_total_prerequisites(env, resolved, member, loop_sum, true)
+        {
             return early;
         }
         return EndingVerdict::FuelBounded {

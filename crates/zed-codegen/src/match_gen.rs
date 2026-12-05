@@ -226,15 +226,19 @@ fn emit_switch_arm_block<M: Module>(
 ) -> Result<(), CodegenError> {
     fl.builder.switch_to_block(blk);
     fl.builder.seal_block(blk);
+    fl.rc_ledger.push_scope();
+    fl.rc_ledger.apply_rc_ops(fl.mctx.rc, rid, prefix_rc);
     emit_rc_ops(fl, rid, prefix_rc, None);
     bind_region_params(fl, rid, &[]);
     if in_tail {
         push_tail_cleanup(fl, suffix_rc, &[]);
     }
-    let outcome = lower_region_outcome(fl, rid, in_tail)?;
+    let outcome = lower_region_outcome(fl, rid, in_tail);
+    fl.rc_ledger.pop_scope();
     if in_tail {
         pop_tail_cleanup(fl);
     }
+    let outcome = outcome?;
     if let RegionOutcome::Value(res) = outcome {
         emit_rc_ops(fl, rid, suffix_rc, None);
         jump_to_lazy_merge(&mut fl.builder, merge_blk, &res, out_reprs);

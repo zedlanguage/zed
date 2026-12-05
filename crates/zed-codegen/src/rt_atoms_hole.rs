@@ -222,3 +222,173 @@ fn check_unique_pvec_node(c: &RtContext, node: Word, slot: usize) -> Result<(), 
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call_write(
+        ctx: &mut RtContext,
+        atoms: &AtomTable,
+        cell: Word,
+        idx: Word,
+        child: Word,
+    ) -> Word {
+        #[expect(
+            unsafe_code,
+            reason = "unit testing C-ABI write_hole_slot shim on local RtContext"
+        )]
+        // SAFETY: `ctx` and `atoms` are valid aligned stack refs; `cell`, `idx`, `child` belong to `ctx.heap`.
+        unsafe {
+            zed_jit_write_hole_slot_owned(
+                ctx,
+                atoms,
+                cell.tag(),
+                cell.payload_bits(),
+                idx.tag(),
+                idx.payload_bits(),
+                child.tag(),
+                child.payload_bits(),
+            )
+        }
+    }
+
+    fn dec_test_word(ctx: &mut RtContext, w: Word) {
+        #[expect(
+            unsafe_code,
+            reason = "releasing test-owned Word allocated in local ctx.heap"
+        )]
+        // SAFETY: `w` is an owned live `Word` allocated in `ctx.heap`.
+        let _ = unsafe { ctx.heap.dec_rc(w) };
+    }
+
+    fn alloc_test_cell(ctx: &mut RtContext, is_pvec: bool, elems: &[Word]) -> Option<Word> {
+        #[expect(
+            unsafe_code,
+            reason = "allocating local test cell in ctx.heap with immediate scalar words"
+        )]
+        // SAFETY: `elems` contains only immediate scalar words (`Unit`/`Int`) valid in `ctx.heap`.
+        unsafe {
+            if is_pvec {
+                ctx.heap.alloc_pvec(elems).ok()
+            } else {
+                ctx.heap.alloc_tuple(elems).ok()
+            }
+        }
+    }
+
+    #[test]
+    fn write_hole_slot_self_cycle_genuine_unit_hole() -> Result<(), &'static str> {
+        let mut interner = zed_intern::Interner::new();
+        let atoms = AtomTable::from_interner(&mut interner);
+        let mut ctx = RtContext::default();
+        let pair = [Word::unit(), Word::int(42)];
+        // Genuine Unit-hole self-cycle on Tuple and PVecRoot:
+        // removing `rt_atoms_hole.rs:116-121` turns self-cycle into `Unit` + 1 leaked object!
+        for is_pvec in [false, true] {
+            let cell = alloc_test_cell(&mut ctx, is_pvec, &pair).ok_or("alloc cell")?;
+            let oc = alloc_test_cell(&mut ctx, is_pvec, &pair).ok_or("alloc ok cell")?;
+            let r_ok = call_write(&mut ctx, &atoms, oc, Word::int(0), Word::int(99));
+            assert!(r_ok.is_unit());
+            let r_twice = call_write(&mut ctx, &atoms, oc, Word::int(0), Word::int(7));
+            assert_eq!(r_twice.as_atom(), Some(atoms.type_mismatch));
+            dec_test_word(&mut ctx, oc);
+            #[expect(
+                unsafe_code,
+                reason = "inc_rc on live local test cell for owned child arg"
+            )]
+            // SAFETY: `cell` is a live `Word` allocated in `ctx.heap`.
+            let _ = unsafe { ctx.heap.inc_rc(cell) };
+            let r_self = call_write(&mut ctx, &atoms, cell, Word::int(0), cell);
+            assert_eq!(r_self.as_atom(), Some(atoms.type_mismatch));
+            dec_test_word(&mut ctx, cell);
+            assert_eq!(ctx.heap.live_objects(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_hole_slot_pvec_radix32_shared_and_guards() -> Result<(), &'static str> {
+        let mut interner = zed_intern::Interner::new();
+        let atoms = AtomTable::from_interner(&mut interner);
+        let mut ctx = RtContext::default();
+        #[expect(unsafe_code, reason = "unit testing null ctx fail-closed guard")]
+        // SAFETY: passing null pointers exercises the null-context fail-closed path.
+        let null_r = unsafe {
+            zed_jit_write_hole_slot_owned(std::ptr::null_mut(), std::ptr::null(), 0, 0, 0, 0, 0, 0)
+        };
+        assert_eq!(null_r.as_atom(), Some(builtin_atom::TYPE_MISMATCH));
+        assert_eq!(
+            call_write(&mut ctx, &atoms, Word::int(1), Word::int(0), Word::int(1)).as_atom(),
+            Some(atoms.type_mismatch)
+        );
+        let t = alloc_test_cell(&mut ctx, false, &[Word::unit()]).ok_or("alloc tuple")?;
+        assert_eq!(
+            call_write(&mut ctx, &atoms, t, Word::unit(), Word::int(1)).as_atom(),
+            Some(atoms.type_mismatch)
+        );
+        assert_eq!(
+            call_write(&mut ctx, &atoms, t, Word::int(-1), Word::int(1)).as_atom(),
+            Some(atoms.out_of_bounds)
+        );
+        assert_eq!(
+            call_write(&mut ctx, &atoms, t, Word::int(5), Word::int(1)).as_atom(),
+            Some(atoms.out_of_bounds)
+        );
+        #[expect(unsafe_code, reason = "promoting local tuple to atomic RC")]
+        // SAFETY: `t` is a live heap `Word` allocated in `ctx.heap`.
+        let _ = unsafe { ctx.heap.promote_rc_atomic(t) };
+        assert_eq!(
+            call_write(&mut ctx, &atoms, t, Word::int(0), Word::int(1)).as_atom(),
+            Some(atoms.type_mismatch)
+        );
+        dec_test_word(&mut ctx, t);
+
+        let s = ctx
+            .heap
+            .alloc_rope_str("not_box")
+            .map_err(|_| "alloc str")?;
+        assert_eq!(
+            call_write(&mut ctx, &atoms, s, Word::int(0), Word::int(1)).as_atom(),
+            Some(atoms.type_mismatch)
+        );
+        dec_test_word(&mut ctx, s);
+
+        #[expect(unsafe_code, reason = "allocating AtomPayload with Unit hole")]
+        // SAFETY: `Word::unit()` is an immediate scalar word valid in `ctx.heap`.
+        let ap = unsafe { ctx.heap.alloc_atom_payload(7, Word::unit()) }.map_err(|_| "alloc ap")?;
+        assert_eq!(
+            call_write(&mut ctx, &atoms, ap, Word::int(1), Word::int(1)).as_atom(),
+            Some(atoms.out_of_bounds)
+        );
+        assert!(call_write(&mut ctx, &atoms, ap, Word::int(0), Word::int(5)).is_unit());
+        dec_test_word(&mut ctx, ap);
+
+        // Deep 70-element radix-32 PVecRoot (`shift == 5`): internal node, tail, OOB, and shared node.
+        let pv = alloc_test_cell(&mut ctx, true, &vec![Word::unit(); 70]).ok_or("alloc pvec")?;
+        assert_eq!(
+            call_write(&mut ctx, &atoms, pv, Word::int(99), Word::int(1)).as_atom(),
+            Some(atoms.out_of_bounds)
+        );
+        assert!(call_write(&mut ctx, &atoms, pv, Word::int(5), Word::int(555)).is_unit());
+        assert!(call_write(&mut ctx, &atoms, pv, Word::int(68), Word::int(688)).is_unit());
+        #[expect(unsafe_code, reason = "reading pvec slots & pushing shared root")]
+        // SAFETY: `pv` is a live PVecRoot in `ctx.heap` and `0` is an immediate Int.
+        let shared = unsafe {
+            assert_eq!(ctx.heap.pvec_get(pv, 5).ok(), Some(Word::int(555)));
+            assert_eq!(ctx.heap.pvec_get(pv, 68).ok(), Some(Word::int(688)));
+            let _ = ctx.heap.inc_rc(pv);
+            ctx.heap
+                .pvec_push(pv, Word::int(0))
+                .map_err(|_| "pvec push")?
+        };
+        assert_eq!(
+            call_write(&mut ctx, &atoms, pv, Word::int(6), Word::int(123)).as_atom(),
+            Some(atoms.type_mismatch)
+        );
+        dec_test_word(&mut ctx, shared);
+        dec_test_word(&mut ctx, pv);
+        assert_eq!(ctx.heap.live_objects(), 0);
+        Ok(())
+    }
+}

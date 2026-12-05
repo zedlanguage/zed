@@ -32,6 +32,7 @@ pub(crate) enum ThetaSlotUpdate {
     Invariant,
     Expr(FlatArg),
     MonotoneJoin(Vec<JoinDep>),
+    DeterministicOverwrite(Vec<JoinDep>),
     Unknown,
 }
 
@@ -75,7 +76,7 @@ struct GammaOutInfo {
     brs: Vec<RegionId>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct ThetaFrame {
     pub(crate) region: RegionId,
     pub(crate) guards: Vec<LinearIneq>,
@@ -86,7 +87,7 @@ pub(crate) struct ThetaFrame {
     pub(crate) next_var: u32,
     pub(crate) arr_writes: FastHashMap<(ValueId, u64), ValueId>,
     pub(crate) arr_base: FastHashMap<ValueId, u32>,
-    pub(crate) monotone_vals: FastHashMap<ValueId, (ThetaSlot, Vec<ValueId>)>,
+    pub(crate) monotone_vals: FastHashMap<ValueId, (ThetaSlot, bool, Vec<ValueId>)>,
     pub(crate) bool_preds: FastHashMap<ValueId, BoolPred>,
     pub(crate) val_alias: FastHashMap<ValueId, ValueId>,
     pub(crate) local_vals: FastHashSet<ValueId>,
@@ -111,8 +112,7 @@ pub(crate) fn extract_theta_info(module: &ZirModule, body: RegionId) -> ZirTheta
     info.param_count = param_count;
     info.path_overflow = false;
     let mut arena = AffineArena::default();
-    let init = build_init_frame(body, &root_reg.params, param_count);
-    let mut work = vec![init];
+    let mut work = vec![build_init_frame(body, &root_reg.params, param_count)];
     let mut visited = 0usize;
     while let Some(mut frame) = work.pop() {
         visited += 1;
@@ -147,19 +147,8 @@ pub(crate) fn extract_theta_info(module: &ZirModule, body: RegionId) -> ZirTheta
 fn build_init_frame(body: RegionId, params: &[ValueId], param_count: u32) -> ThetaFrame {
     let mut init = ThetaFrame {
         region: body,
-        guards: Vec::new(),
-        fix_stops: Vec::new(),
-        models: FastHashMap::default(),
-        slot_origin: FastHashMap::default(),
-        slot_var: FastHashMap::default(),
         next_var: param_count,
-        arr_writes: FastHashMap::default(),
-        arr_base: FastHashMap::default(),
-        monotone_vals: FastHashMap::default(),
-        bool_preds: FastHashMap::default(),
-        val_alias: FastHashMap::default(),
-        local_vals: FastHashSet::default(),
-        outer_inv_vars: Vec::new(),
+        ..ThetaFrame::default()
     };
     for (idx, &p_vid) in params.iter().enumerate() {
         let p = idx as u32;
@@ -297,10 +286,10 @@ fn step_theta_prim(
         PrimOp::ArrayGet if inputs.len() == 2 => record_theta_array_get(inputs, out, frame, arena),
         PrimOp::ArraySet if inputs.len() == 3 => record_theta_array_set(inputs, out, frame, arena),
         PrimOp::SetUnion | PrimOp::SetInsert | PrimOp::BitOr | PrimOp::Or if inputs.len() >= 2 => {
-            record_monotone_join(inputs[0], &[inputs[1]], out, frame);
+            record_monotone_join(inputs[0], &[inputs[1]], false, out, frame);
         }
         PrimOp::MapSet if inputs.len() >= 3 => {
-            record_monotone_join(inputs[0], &[inputs[1], inputs[2]], out, frame);
+            record_monotone_join(inputs[0], &[inputs[1], inputs[2]], true, out, frame);
         }
         PrimOp::Not if inputs.len() == 1 => {
             if let Some(inner) = frame.bool_preds.get(&inputs[0]).cloned() {
@@ -333,14 +322,18 @@ fn step_theta_prim(
 fn record_monotone_join(
     base_v: ValueId,
     rhs_vals: &[ValueId],
+    is_overwrite: bool,
     out: ValueId,
     frame: &mut ThetaFrame,
 ) {
     if let Some(&slot) = frame.slot_origin.get(&base_v) {
-        frame.monotone_vals.insert(out, (slot, rhs_vals.to_vec()));
-    } else if let Some((slot, mut deps)) = frame.monotone_vals.get(&base_v).cloned() {
+        let v = (slot, is_overwrite, rhs_vals.to_vec());
+        frame.monotone_vals.insert(out, v);
+    } else if let Some((slot, prev_ow, mut deps)) = frame.monotone_vals.get(&base_v).cloned() {
         deps.extend_from_slice(rhs_vals);
-        frame.monotone_vals.insert(out, (slot, deps));
+        frame
+            .monotone_vals
+            .insert(out, (slot, prev_ow || is_overwrite, deps));
     }
 }
 
@@ -398,15 +391,14 @@ fn record_theta_array_set(
         return;
     };
     frame.arr_base.insert(out, arr_p);
-    let mut prev: Vec<(u64, ValueId)> = Vec::new();
-    for (&(vid, i), &v) in &frame.arr_writes {
-        if vid == inputs[0] {
-            prev.push((i, v));
-        }
-    }
-    for (i, v) in prev {
-        frame.arr_writes.insert((out, i), v);
-    }
+    let prev: Vec<_> = frame
+        .arr_writes
+        .iter()
+        .filter_map(|(&(vid, i), &v)| (vid == inputs[0]).then_some((i, v)))
+        .collect();
+    frame
+        .arr_writes
+        .extend(prev.into_iter().map(|(i, v)| ((out, i), v)));
     frame.arr_writes.insert((out, idx_i), inputs[2]);
 }
 
@@ -429,7 +421,7 @@ fn match_fix_pair(
     mono_v: ValueId,
     orig_v: ValueId,
 ) -> Option<(ThetaSlot, ValueId)> {
-    let (ms, _) = frame.monotone_vals.get(&mono_v)?;
+    let (ms, _, _) = frame.monotone_vals.get(&mono_v)?;
     let os = frame.slot_origin.get(&orig_v)?;
     (ms == os).then_some((*ms, canonical_val(frame, mono_v)))
 }
@@ -454,15 +446,17 @@ fn build_theta_cmp_pred(
         }
         return BoolPred::Unknown;
     }
-    let lm_v = ensure_var_for_value(frame, lhs);
-    let rm_v = ensure_var_for_value(frame, rhs);
-    match build_theta_order_ineqs(op, lm_v, rm_v, arena) {
-        Some((true_ineq, false_ineq)) => BoolPred::Cmp {
+    let (lm_v, rm_v) = (
+        ensure_var_for_value(frame, lhs),
+        ensure_var_for_value(frame, rhs),
+    );
+    build_theta_order_ineqs(op, lm_v, rm_v, arena).map_or(
+        BoolPred::Unknown,
+        |(true_ineq, false_ineq)| BoolPred::Cmp {
             true_ineq,
             false_ineq,
         },
-        None => BoolPred::Unknown,
-    }
+    )
 }
 
 fn expand_theta_gamma(

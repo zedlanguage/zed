@@ -75,9 +75,9 @@ fn pvec_radix32_value_hole_deep_tree_shared_and_oob_coverage() -> TestRes {
     let tag_sym = interner.intern("boxTag");
     let atoms = AtomTable::from_interner(&mut interner);
 
-    // 1. 70-element `PVecRoot` (`len = 70 > 64`, `body.shift == 5` radix-32 tree):
-    //    fill hole at `idx = 5` (walks internal `PVecNode` -> leaf `PVecNode`) AND `idx = 68` (tail),
-    //    then read back both slots and verify exact values + `live_objects() == 0`.
+    // Uncertified standalone `BoxAllocZeroed` / `WriteHoleSlot` outside a verified
+    // single-pass TRMC `Theta` loop MUST be statically rejected at codegen entry.
+    // 1. Standalone 70-element `PVecRoot` hole writes outside TRMC `Theta`.
     let mut b = ModuleBuilder::new();
     let (fid, r, _) = b.begin_function(interner.intern("pvec_deep_hole"), &[], true, sp())?;
     b.set_entry(fid);
@@ -90,26 +90,17 @@ fn pvec_radix32_value_hole_deep_tree_shared_and_oob_coverage() -> TestRes {
     }
     let (_, arr70) = b.emit_prim(r, PrimOp::BoxAllocZeroed, &args, f_unk(), sp())?;
     let i5 = emit_i64(&mut b, r, 5)?;
-    let i68 = emit_i64(&mut b, r, 68)?;
     let v5 = emit_i64(&mut b, r, 555)?;
-    let v68 = emit_i64(&mut b, r, 688)?;
     let (_, _) = b.emit_prim(r, PrimOp::WriteHoleSlot, &[arr70, i5, v5], f_unit(), sp())?;
-    let (_, _) = b.emit_prim(r, PrimOp::WriteHoleSlot, &[arr70, i68, v68], f_unit(), sp())?;
-    let (_, got5) = b.emit_prim(r, PrimOp::ArrayGet, &[arr70, i5], f_unk(), sp())?;
-    let (_, got68) = b.emit_prim(r, PrimOp::ArrayGet, &[arr70, i68], f_unk(), sp())?;
-    let (_, sum) = b.emit_prim(r, PrimOp::Add, &[got5, got68], f_unk(), sp())?;
-    b.set_region_results(r, &[sum])?;
+    b.set_region_results(r, &[arr70])?;
     let m1 = b.finish();
     let rc1 = plan_module_rc(&m1)?;
-    let jit1 = JitModule::compile(&m1, &rc1, jit_cfg(atoms))?;
-    let mut ctx = RtContext::default();
-    let out = jit1.call_func_owned(fid, &mut ctx, &[])?;
-    assert_eq!(out.as_ref(&ctx.heap)?.as_int(), Some(1243));
-    ctx.heap.release(out)?;
-    assert_eq!(ctx.heap.live_objects(), 0);
+    assert!(matches!(
+        JitModule::compile(&m1, &rc1, jit_cfg(atoms)),
+        Err(CodegenError::Backend(_))
+    ));
 
-    // 2. Shared `PVecNode` rejection: `ArrayPush` shares `root` `PVecNode` (`refcount == 2`)
-    //    so `WriteHoleSlot(arr70, 5, 123)` MUST reject with `#typeMismatch` + zero leaks.
+    // 2. Standalone shared `PVecNode` hole write outside TRMC `Theta`.
     let mut sb = ModuleBuilder::new();
     let (sfid, sr, _) = sb.begin_function(interner.intern("pvec_shared_hole"), &[], true, sp())?;
     sb.set_entry(sfid);
@@ -135,13 +126,12 @@ fn pvec_radix32_value_hole_deep_tree_shared_and_oob_coverage() -> TestRes {
     sb.set_region_results(sr, &[sres])?;
     let ms = sb.finish();
     let rcs = plan_module_rc(&ms)?;
-    let jits = JitModule::compile(&ms, &rcs, jit_cfg(atoms))?;
-    let outs = jits.call_func_owned(sfid, &mut ctx, &[])?;
-    assert_eq!(outs.as_ref(&ctx.heap)?.as_atom(), Some(atoms.type_mismatch));
-    ctx.heap.release(outs)?;
-    assert_eq!(ctx.heap.live_objects(), 0);
+    assert!(matches!(
+        JitModule::compile(&ms, &rcs, jit_cfg(atoms)),
+        Err(CodegenError::Backend(_))
+    ));
 
-    // 3. Out-of-bounds `WriteHoleSlot` on `PVecRoot` (`idx = 1`) AND `AtomPayload` (`idx = 1`).
+    // 3. Standalone out-of-bounds `WriteHoleSlot` on `PVecRoot` and `AtomPayload`.
     let mut ob = ModuleBuilder::new();
     let (of1, or1, _) = ob.begin_function(interner.intern("oob_pvec"), &[], true, sp())?;
     let od1 = emit_i64(&mut ob, or1, 1)?;
@@ -156,8 +146,7 @@ fn pvec_radix32_value_hole_deep_tree_shared_and_oob_coverage() -> TestRes {
         sp(),
     )?;
     ob.set_region_results(or1, &[ores1])?;
-
-    let (of2, or2, _) = ob.begin_function(interner.intern("oob_atom"), &[], true, sp())?;
+    let (_, or2, _) = ob.begin_function(interner.intern("oob_atom"), &[], true, sp())?;
     let (_, otag) = ob.emit_const(or2, ConstVal::Atom(tag_sym), f_unk(), sp())?;
     let (_, ou2) = ob.emit_const(or2, ConstVal::Unit, f_unit(), sp())?;
     let (_, ocell) = ob.emit_prim(or2, PrimOp::BoxAllocZeroed, &[otag, ou2], f_unk(), sp())?;
@@ -173,13 +162,10 @@ fn pvec_radix32_value_hole_deep_tree_shared_and_oob_coverage() -> TestRes {
     ob.set_entry(of1);
     let mo = ob.finish();
     let rco = plan_module_rc(&mo)?;
-    let jito = JitModule::compile(&mo, &rco, jit_cfg(atoms))?;
-    for fid_chk in [of1, of2] {
-        let res = jito.call_func_owned(fid_chk, &mut ctx, &[])?;
-        assert_eq!(res.as_ref(&ctx.heap)?.as_atom(), Some(atoms.out_of_bounds));
-        ctx.heap.release(res)?;
-    }
-    assert_eq!(ctx.heap.live_objects(), 0);
+    assert!(matches!(
+        JitModule::compile(&mo, &rco, jit_cfg(atoms)),
+        Err(CodegenError::Backend(_))
+    ));
     Ok(())
 }
 
@@ -276,7 +262,7 @@ fn write_hole_slot_negative_controls_fail_closed_with_zero_leaks() -> TestRes {
     let mut interner = Interner::new();
     let atoms = AtomTable::from_interner(&mut interner);
 
-    let run_hole_case = |mode: u8, atomic_share: bool| -> Result<String, Box<dyn Error>> {
+    let run_hole_case = |mode: u8, atomic_share: bool| -> Result<(), Box<dyn Error>> {
         let mut b = ModuleBuilder::new();
         let mut local_int = Interner::new();
         let (fid, body, _) = b.begin_function(local_int.intern("hole_neg"), &[], true, sp())?;
@@ -325,31 +311,23 @@ fn write_hole_slot_negative_controls_fail_closed_with_zero_leaks() -> TestRes {
         let m = b.finish();
         let rc = plan_module_rc(&m)?;
         let cfg = jit_cfg(atoms);
-        let jit = if atomic_share {
+        let res = if atomic_share {
             let mut roots = ShareRoots::default();
             roots.parallel_regions.insert(body);
-            JitModule::compile_with_share_roots(&m, &rc, cfg, &roots)?
+            JitModule::compile_with_share_roots(&m, &rc, cfg, &roots)
         } else {
-            JitModule::compile(&m, &rc, cfg)?
+            JitModule::compile(&m, &rc, cfg)
         };
-        let mut ctx = RtContext::default();
-        let res = jit.call_func_owned(fid, &mut ctx, &[])?;
-        let text = rt_owned::format_word_ref_canonical(&ctx, res.as_ref(&ctx.heap)?)?;
-        ctx.heap.release(res)?;
-        assert_eq!(ctx.heap.live_objects(), 0);
-        Ok(text)
+        assert!(matches!(res, Err(CodegenError::Backend(_))));
+        Ok(())
     };
 
-    let tm = format!("atom:{}", atoms.type_mismatch);
-    let oob = format!("atom:{}", atoms.out_of_bounds);
-    assert_eq!(run_hole_case(0, false)?, tm);
-    assert_eq!(run_hole_case(1, false)?, tm);
-    assert_eq!(run_hole_case(2, false)?, tm);
-    assert_eq!(run_hole_case(3, false)?, oob);
-    assert_eq!(run_hole_case(4, false)?, oob);
-    assert_eq!(run_hole_case(5, false)?, tm);
-    assert_eq!(run_hole_case(6, false)?, "unit");
+    for mode in 0..=6 {
+        run_hole_case(mode, false)?;
+    }
+    run_hole_case(6, true)?;
 
+    // Also verify malformed TRMC-like Theta shapes are rejected fail-closed by `validate_trmc_hole_ops`.
     let mut b_at = ModuleBuilder::new();
     let (fid_at, body_at, _) =
         b_at.begin_function(interner.intern("hole_atomic"), &[], true, sp())?;
@@ -402,14 +380,10 @@ fn write_hole_slot_negative_controls_fail_closed_with_zero_leaks() -> TestRes {
     let rc_at = plan_module_rc(&m_at)?;
     let mut roots_at = ShareRoots::default();
     roots_at.parallel_regions.insert(br_par);
-    let jit_at = JitModule::compile_with_share_roots(&m_at, &rc_at, jit_cfg(atoms), &roots_at)?;
-    let mut ctx_at = RtContext::default();
-    let res_at = jit_at.call_func_owned(fid_at, &mut ctx_at, &[])?;
-    let txt_at = rt_owned::format_word_ref_canonical(&ctx_at, res_at.as_ref(&ctx_at.heap)?)?;
-    ctx_at.heap.release(res_at)?;
-    assert_eq!(ctx_at.heap.live_objects(), 0);
-    assert_eq!(txt_at, tm);
-    let _ = run_hole_case(6, true)?;
+    assert!(matches!(
+        JitModule::compile_with_share_roots(&m_at, &rc_at, jit_cfg(atoms), &roots_at),
+        Err(CodegenError::Backend(_))
+    ));
     Ok(())
 }
 

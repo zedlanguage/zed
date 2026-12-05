@@ -15,7 +15,7 @@ use crate::termination_zir_walk::{ZirCallSite, ZirMemberFacts};
 pub(crate) fn verify_call_edges_against_zir(
     scc: &TerminationSccCert,
     facts: &[ZirMemberFacts],
-) -> Result<(), TerminationVerifyError> {
+) -> Result<bool, TerminationVerifyError> {
     let mut buckets: FastHashMap<(u32, u32), Vec<&ZirCallSite>> = FastHashMap::default();
     let mut total_sites = 0usize;
     for (u, f) in facts.iter().enumerate() {
@@ -43,6 +43,7 @@ pub(crate) fn verify_call_edges_against_zir(
             measure_by_edge[cw.call_edge_idx as usize] = Some(cw);
         }
     }
+    let mut used_param_bounds = false;
     for (eidx, edge) in scc.call_edges.iter().enumerate() {
         let Some(sites) = buckets
             .get_mut(&(edge.caller, edge.callee))
@@ -54,10 +55,11 @@ pub(crate) fn verify_call_edges_against_zir(
         };
         let cw = measure_by_edge.get(eidx).copied().flatten();
         let caller_params = scc.members[edge.caller as usize].param_count;
-        let idx = find_matching_site(edge, sites, cw, caller_params)?;
+        let (idx, used) = find_matching_site(edge, sites, cw, caller_params)?;
+        used_param_bounds |= used;
         sites.swap_remove(idx);
     }
-    Ok(())
+    Ok(used_param_bounds)
 }
 
 fn find_matching_site(
@@ -65,16 +67,16 @@ fn find_matching_site(
     sites: &[&ZirCallSite],
     cw: Option<&MeasureCallWitness>,
     caller_params: u32,
-) -> Result<usize, TerminationVerifyError> {
+) -> Result<(usize, bool), TerminationVerifyError> {
     let mut last_err = TerminationVerifyError::ZirBindingMismatch {
         detail: "certificate call edge has no matching ZIR Apply site",
     };
     for (idx, site) in sites.iter().enumerate() {
-        match verify_single_edge_against_site(edge, site).and_then(|()| match cw {
-            Some(w) => verify_measure_call_against_site(w, caller_params, site),
-            None => Ok(()),
+        match verify_single_edge_against_site(edge, site).and_then(|u1| match cw {
+            Some(w) => verify_measure_call_against_site(w, caller_params, site).map(|u2| u1 || u2),
+            None => Ok(u1),
         }) {
-            Ok(()) => return Ok(idx),
+            Ok(used) => return Ok((idx, used)),
             Err(err) => last_err = err,
         }
     }
@@ -84,7 +86,7 @@ fn find_matching_site(
 fn verify_single_edge_against_site(
     edge: &TermCallEdge,
     site: &ZirCallSite,
-) -> Result<(), TerminationVerifyError> {
+) -> Result<bool, TerminationVerifyError> {
     if edge.is_tail_call && !site.is_tail_call {
         return Err(TerminationVerifyError::ZirBindingMismatch {
             detail: "certificate claims tail call on non-tail ZIR Apply",
@@ -109,8 +111,10 @@ fn verify_single_edge_against_site(
             }
         }
     }
+    let mut used_param_bounds = false;
     for sw in &edge.numeric_witnesses {
         let mut allowed = project_slot_guards(&site.guards, sw.src_param);
+        let mut explicit = project_slot_guards(&site.explicit_guards, sw.src_param);
         let (floor_w, step_w) = match &sw.witness {
             NumericEdgeWitness::LinearDecrease {
                 floor, decrease, ..
@@ -124,21 +128,22 @@ fn verify_single_edge_against_site(
                 ..
             } => (floor, non_increase),
         };
-        check_cited_premises_grounded(floor_w, &allowed, &[])?;
+        used_param_bounds |= check_cited_premises_grounded(floor_w, &allowed, &explicit, &[])?;
         if let Some(Some(arg_m)) = site.args.get(sw.dst_param as usize) {
             push_slot_arg_ineqs(sw.src_param, arg_m, &mut allowed);
+            push_slot_arg_ineqs(sw.src_param, arg_m, &mut explicit);
         }
-        check_cited_premises_grounded(step_w, &allowed, &[])?;
+        used_param_bounds |= check_cited_premises_grounded(step_w, &allowed, &explicit, &[])?;
     }
-    Ok(())
+    Ok(used_param_bounds)
 }
 
 fn verify_measure_call_against_site(
     cw: &MeasureCallWitness,
     caller_params: u32,
     site: &ZirCallSite,
-) -> Result<(), TerminationVerifyError> {
-    check_cited_premises_grounded(&cw.floor, &site.guards, &[])?;
+) -> Result<bool, TerminationVerifyError> {
+    let u1 = check_cited_premises_grounded(&cw.floor, &site.guards, &site.explicit_guards, &[])?;
     let mut arg_ineqs = Vec::new();
     for (j, opt_arg) in site.args.iter().enumerate() {
         if let Some(arg_m) = opt_arg
@@ -147,30 +152,42 @@ fn verify_measure_call_against_site(
             push_measure_arg_ineqs(y_var, arg_m, &mut arg_ineqs);
         }
     }
-    check_cited_premises_grounded(&cw.decrease, &site.guards, &arg_ineqs)
+    let u2 = check_cited_premises_grounded(
+        &cw.decrease,
+        &site.guards,
+        &site.explicit_guards,
+        &arg_ineqs,
+    )?;
+    Ok(u1 || u2)
 }
 
 fn check_cited_premises_grounded(
     witness: &LinearObligationWitness,
     guards: &[LinearIneq],
+    explicit_guards: &[LinearIneq],
     extra: &[LinearIneq],
-) -> Result<(), TerminationVerifyError> {
+) -> Result<bool, TerminationVerifyError> {
     let entails = |pool: &[LinearIneq], p: &LinearIneq| {
         pool.iter()
             .any(|g| g.terms == p.terms && g.bound <= p.bound)
     };
+    let mut used_non_explicit = false;
     for step in &witness.cert.steps {
-        if let FarkasStep::Premise(id) = step
-            && !witness
-                .problem
-                .premises
-                .get(*id as usize)
-                .is_some_and(|p| entails(guards, p) || entails(extra, p))
-        {
-            return Err(TerminationVerifyError::ZirBindingMismatch {
-                detail: "Farkas premise is not backed by ZIR guards or call arguments",
-            });
+        if let FarkasStep::Premise(id) = step {
+            let Some(p) = witness.problem.premises.get(*id as usize) else {
+                return Err(TerminationVerifyError::ZirBindingMismatch {
+                    detail: "Farkas premise is not backed by ZIR guards or call arguments",
+                });
+            };
+            if !(entails(guards, p) || entails(extra, p)) {
+                return Err(TerminationVerifyError::ZirBindingMismatch {
+                    detail: "Farkas premise is not backed by ZIR guards or call arguments",
+                });
+            }
+            if !(entails(explicit_guards, p) || entails(extra, p)) {
+                used_non_explicit = true;
+            }
         }
     }
-    Ok(())
+    Ok(used_non_explicit)
 }

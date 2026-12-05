@@ -1,29 +1,19 @@
 //! Exact Perceus live-RC early-exit cleanup for tripped `@fuel(n)` `Theta`
 //! back-edges and intra-SCC recursive/mutual calls (`0` `unsafe`).
 
-use std::collections::BTreeMap;
-
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_module::Module;
 use zed_intern::SymId;
-use zed_zir::{
-    FuncId, ModuleRcPlan, NodeId, NodeKind, OwnershipMode, RcOp, RegionId, ValueId, ZirModule,
-};
+use zed_zir::{FuncId, NodeId, RegionId, ValueId};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::ssa_lower::FuncLowerCtx;
-use crate::ssa_lower_frame::{drop_all_frame_slots, push_child_regions};
+use crate::ssa_lower_frame::drop_all_frame_slots;
 use crate::ssa_restitute::{atom_untouched_mask, emit_unconditional_dec_rc};
 use crate::tail_call::value_needs_rc;
 
 use super::{emit_dec_ssa_val, emit_fuel_exhausted_return};
-
-#[derive(Clone, Copy)]
-struct PathStep {
-    region: RegionId,
-    node: NodeId,
-}
 
 /// Takes one guarded entry shadow reference on every RC parameter proven
 /// untouched on `#fuelExhausted` when `(rest_mask & (1 << idx)) != 0`, keeping
@@ -90,7 +80,7 @@ pub(crate) fn emit_fuel_shadow_drops<M: Module>(
 /// borrowed slots, and `FrameCallable` stack slots before returning `#fuelExhausted`.
 pub(crate) fn emit_theta_early_exit<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    theta_body: RegionId,
+    _theta_body: RegionId,
     body_params: &[ValueId],
     next_vals: &[SsaVal],
 ) {
@@ -99,12 +89,7 @@ pub(crate) fn emit_theta_early_exit<M: Module>(
             emit_dec_ssa_val(fl, pvid, val);
         }
     }
-    emit_path_early_exit(
-        fl,
-        |_, kind| matches!(kind, NodeKind::Theta { body } if body == theta_body),
-        true,
-        None,
-    );
+    emit_ledger_early_exit(fl, None);
 }
 
 /// Emits immediate early-exit cleanup on a tripped intra-SCC `Apply` site,
@@ -118,22 +103,12 @@ pub(crate) fn emit_apply_early_exit<M: Module>(
     post_call: bool,
     rest_callee: Option<FuncId>,
 ) {
-    emit_path_early_exit(
-        fl,
-        |nid, _| nid == apply_nid,
-        post_call,
-        post_call
-            .then_some(rest_callee)
-            .flatten()
-            .map(|c| (apply_nid, c)),
-    );
+    emit_ledger_early_exit(fl, post_call.then_some((apply_nid, rest_callee)));
 }
 
-fn emit_path_early_exit<M: Module>(
+fn emit_ledger_early_exit<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    matches_target: impl Fn(NodeId, NodeKind) -> bool,
-    consume_target_inputs: bool,
-    post_rest_call: Option<(NodeId, FuncId)>,
+    post_apply: Option<(NodeId, Option<FuncId>)>,
 ) {
     if let Some((af, fbody)) = fl
         .mctx
@@ -141,8 +116,9 @@ fn emit_path_early_exit<M: Module>(
         .active_fuel
         .and_then(|af| fl.mctx.zir.funcs.get(af.func_id).map(|f| (af, f.body)))
     {
-        let (skip_consume_mask, callee_untouched) =
-            post_rest_call.map_or((0u64, 0u64), |(nid, cfid)| {
+        let (skip_consume_mask, callee_untouched) = post_apply
+            .and_then(|(nid, rc)| rc.map(|cfid| (nid, cfid)))
+            .map_or((0u64, 0u64), |(nid, cfid)| {
                 let argc = fl
                     .mctx
                     .zir
@@ -163,15 +139,12 @@ fn emit_path_early_exit<M: Module>(
                     .map_or(0u64, |s| s.slot_mask);
                 (s_mask & c_unt, c_unt)
             });
-        let path = find_path_impl(fl.mctx.zir, fbody, matches_target);
-        let (live_drops, guarded_skipped) = simulate_rc_path(
-            fl.mctx.zir,
-            fl.mctx.rc,
-            &path,
-            consume_target_inputs,
-            skip_consume_mask,
-        );
-        let prop_ctx = post_rest_call.map(|(nid, _)| (nid, skip_consume_mask, callee_untouched));
+        let snap_arg = post_apply.map(|(nid, _)| (nid, skip_consume_mask));
+        let (live_drops, guarded_skipped) =
+            fl.rc_ledger
+                .snapshot_for_early_exit(fl.mctx.zir, fl.mctx.rc, snap_arg);
+        let prop_ctx =
+            post_apply.and_then(|(nid, rc)| rc.map(|_| (nid, skip_consume_mask, callee_untouched)));
         finish_early_exit(
             fl,
             fbody,
@@ -303,175 +276,4 @@ fn emit_cond_dec_rc<M: Module>(
     fl.builder.ins().jump(n_blk, &[]);
     fl.builder.switch_to_block(n_blk);
     fl.builder.seal_block(n_blk);
-}
-
-fn find_path_impl(
-    zir: &ZirModule,
-    root: RegionId,
-    matches_target: impl Fn(NodeId, NodeKind) -> bool,
-) -> Vec<PathStep> {
-    let mut stack: Vec<(RegionId, Vec<PathStep>)> = vec![(root, Vec::new())];
-    let mut children: Vec<RegionId> = Vec::new();
-    let mut found = Vec::new();
-    while let Some((rid, prefix)) = stack.pop() {
-        let nodes = zir.regions.get(rid).map_or(&[][..], |r| &r.nodes);
-        for (nid, kind) in nodes
-            .iter()
-            .filter_map(|&nid| zir.nodes.get(nid).map(|n| (nid, n.kind)))
-        {
-            if matches_target(nid, kind) {
-                found = prefix;
-                found.push(PathStep {
-                    region: rid,
-                    node: nid,
-                });
-                stack.clear();
-                break;
-            }
-            children.clear();
-            push_child_regions(zir, kind, &mut children);
-            for &child in &children {
-                let mut next = prefix.clone();
-                next.push(PathStep {
-                    region: rid,
-                    node: nid,
-                });
-                stack.push((child, next));
-            }
-        }
-    }
-    found
-}
-
-type SimulatedDrops = (Vec<(ValueId, u32)>, Vec<(ValueId, u32)>);
-
-fn simulate_rc_path(
-    zir: &ZirModule,
-    rc: &ModuleRcPlan,
-    path: &[PathStep],
-    consume_target_inputs: bool,
-    target_skip_consume_mask: u64,
-) -> SimulatedDrops {
-    let mut owned: BTreeMap<ValueId, u32> = BTreeMap::new();
-    let mut guarded_skipped: Vec<(ValueId, u32)> = Vec::new();
-    for (idx, step, reg, rplan) in path.iter().enumerate().filter_map(|(i, s)| {
-        zir.regions
-            .get(s.region)
-            .zip(rc.region(s.region))
-            .map(|(r, p)| (i, s, r, p))
-    }) {
-        let is_last = idx + 1 == path.len();
-        for (&pvid, &mode) in reg.params.iter().zip(rplan.param_modes.iter()) {
-            if mode == OwnershipMode::Owned && value_needs_rc(zir, pvid) {
-                *owned.entry(pvid).or_insert(0) += 1;
-            }
-        }
-        apply_rc_ops_ledger(
-            rc,
-            step.region,
-            &rplan.entry_ops,
-            &mut owned,
-            &mut guarded_skipped,
-        );
-        for (nid, nops) in rplan
-            .node_order
-            .iter()
-            .filter_map(|&nid| rc.node(nid).map(|nops| (nid, nops)))
-        {
-            apply_rc_ops_ledger(rc, step.region, &nops.pre, &mut owned, &mut guarded_skipped);
-            if nid == step.node {
-                if !is_last || consume_target_inputs {
-                    let skip = if is_last { target_skip_consume_mask } else { 0 };
-                    consume_owned_inputs(zir, nid, &nops.input_modes, skip, &mut owned);
-                }
-                break;
-            }
-            consume_owned_inputs(zir, nid, &nops.input_modes, 0, &mut owned);
-            apply_completed_node_effects(
-                zir,
-                rc,
-                (step.region, reg, nid),
-                &nops.post,
-                &mut owned,
-                &mut guarded_skipped,
-            );
-        }
-    }
-    (
-        owned.into_iter().filter(|&(_, c)| c > 0).collect(),
-        guarded_skipped,
-    )
-}
-
-fn apply_completed_node_effects(
-    zir: &ZirModule,
-    rc: &ModuleRcPlan,
-    ctx: (RegionId, &zed_zir::Region, NodeId),
-    post_ops: &[RcOp],
-    owned: &mut BTreeMap<ValueId, u32>,
-    guarded_skipped: &mut Vec<(ValueId, u32)>,
-) {
-    let (rid, reg, nid) = ctx;
-    let consumed_param = zir.nodes.get(nid).and_then(|n| match n.kind {
-        NodeKind::LoadParam { index } => reg.params.get(index as usize).copied(),
-        _ => None,
-    });
-    for mv in consumed_param
-        .into_iter()
-        .chain(rc.moved_outer_values(nid).iter().copied())
-    {
-        dec_owned(owned, mv);
-    }
-    for &ov in zir.node_outputs(nid).unwrap_or(&[]) {
-        if value_needs_rc(zir, ov) {
-            *owned.entry(ov).or_insert(0) += 1;
-        }
-    }
-    apply_rc_ops_ledger(rc, rid, post_ops, owned, guarded_skipped);
-}
-
-fn consume_owned_inputs(
-    zir: &ZirModule,
-    nid: NodeId,
-    input_modes: &[OwnershipMode],
-    skip_mask: u64,
-    owned: &mut BTreeMap<ValueId, u32>,
-) {
-    let inputs = zir.node_inputs(nid).unwrap_or(&[]);
-    for (slot, (&inp, &mode)) in inputs.iter().zip(input_modes.iter()).enumerate() {
-        let skipped = slot < 64 && (skip_mask & (1u64 << slot)) != 0;
-        if !skipped && mode == OwnershipMode::Owned && value_needs_rc(zir, inp) {
-            dec_owned(owned, inp);
-        }
-    }
-}
-
-fn apply_rc_ops_ledger(
-    rc: &ModuleRcPlan,
-    rid: RegionId,
-    ops: &[RcOp],
-    owned: &mut BTreeMap<ValueId, u32>,
-    guarded_skipped: &mut Vec<(ValueId, u32)>,
-) {
-    for &op in ops {
-        match op {
-            RcOp::Dup(v) | RcOp::Restitute { value: v, .. } => {
-                *owned.entry(v).or_insert(0) += 1;
-            }
-            RcOp::Drop(v) => {
-                dec_owned(owned, v);
-                if let Some(&p_idx) = rc.callee_restitute().guarded_drops.get(&(rid, v)) {
-                    guarded_skipped.push((v, p_idx));
-                }
-            }
-            RcOp::DropResidual { agg: v, .. } | RcOp::TryReuse { from: v, .. } => {
-                dec_owned(owned, v);
-            }
-            RcOp::DismantleTake { .. } => {}
-        }
-    }
-}
-
-fn dec_owned(owned: &mut BTreeMap<ValueId, u32>, vid: ValueId) {
-    owned.entry(vid).and_modify(|s| *s = s.saturating_sub(1));
 }

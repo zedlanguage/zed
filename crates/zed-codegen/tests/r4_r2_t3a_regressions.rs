@@ -23,8 +23,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_codegen::{
-    AotConfig, AotOutputMode, AtomTable, JitConfig, JitModule, LinkConfig, LoopBodyKind,
-    LoopGenError, OptLevel, emit_module_object, extract_loop_body, link_executable,
+    AotConfig, AotOutputMode, AtomTable, CodegenError, JitConfig, JitModule, LinkConfig,
+    LoopBodyKind, LoopGenError, OptLevel, emit_module_object, extract_loop_body, link_executable,
 };
 use zed_intern::Interner;
 use zed_num::Int;
@@ -190,49 +190,97 @@ fn trmc_limited_heap_oom_parity_and_zero_leaks() -> TestRes {
 }
 
 #[test]
-fn write_hole_slot_self_cycle_returns_type_mismatch_with_zero_leaks() -> TestRes {
+fn write_hole_slot_self_cycle_and_two_cell_cycle_rejected_statically_with_zero_leaks() -> TestRes {
     let mut interner = Interner::new();
     let atoms = AtomTable::from_interner(&mut interner);
-    // Test both tag=0 (Tuple, arity=2) and tag=1 (PVecRoot, arity=2) self-cycles.
+    let cfg = JitConfig {
+        opt_level: OptLevel::Fast,
+        enable_proof_opts: true,
+        atoms,
+    };
+    let f_unit = || EdgeFact::typed(ZirType::Unit);
+
+    // 1. Genuine Unit-hole 1-cell self-cycle (`a = BoxAllocZeroed(tag, (), 42); WriteHoleSlot(a, 0, a)`)
+    //    for both Tuple (`0`) and Array (`1`) MUST be rejected statically at codegen entry!
+    let assert_rejected = |b: ModuleBuilder| -> TestRes {
+        let m = b.finish();
+        let rc = plan_module_rc(&m)?;
+        assert!(matches!(
+            JitModule::compile(&m, &rc, cfg),
+            Err(CodegenError::Backend(_))
+        ));
+        Ok(())
+    };
+    let ep = |b: &mut ModuleBuilder, r: RegionId, op: PrimOp, ins: &[ValueId]| {
+        b.emit_prim(r, op, ins, f_unk(), sp()).map(|(_, v)| v)
+    };
     for tag_id in [0i64, 1i64] {
         let mut b = ModuleBuilder::new();
         let (fid, body, _) = b.begin_function(interner.intern("self_cycle"), &[], true, sp())?;
-        let c_tag = emit_i64(&mut b, body, tag_id)?;
-        let c_arity = emit_i64(&mut b, body, 2)?;
-        let c_hole = emit_i64(&mut b, body, 0)?;
-        let c_v = emit_i64(&mut b, body, 42)?;
-        let (_, cell) = b.emit_prim(
-            body,
-            PrimOp::BoxAllocZeroed,
-            &[c_tag, c_arity, c_hole, c_v],
-            f_unk(),
-            sp(),
-        )?;
-        let (_, res) = b.emit_prim(
-            body,
-            PrimOp::WriteHoleSlot,
-            &[cell, c_hole, cell],
-            f_unk(),
-            sp(),
-        )?;
+        let (c_tag, c_hole, c_v) = (
+            emit_i64(&mut b, body, tag_id)?,
+            emit_i64(&mut b, body, 0)?,
+            emit_i64(&mut b, body, 42)?,
+        );
+        let (_, c_unit) = b.emit_const(body, ConstVal::Unit, f_unit(), sp())?;
+        let cell = ep(&mut b, body, PrimOp::BoxAllocZeroed, &[c_tag, c_unit, c_v])?;
+        let res = ep(&mut b, body, PrimOp::WriteHoleSlot, &[cell, c_hole, cell])?;
         b.set_region_results(body, &[res])?;
         b.set_entry(fid);
-        let m = b.finish();
-        let rc = plan_module_rc(&m)?;
-        let jit = JitModule::compile(
-            &m,
-            &rc,
-            JitConfig {
-                opt_level: OptLevel::Fast,
-                enable_proof_opts: true,
-                atoms,
-            },
+        assert_rejected(b)?;
+    }
+    // 2. Standalone 2-cell cycle (`a -> b -> a`) with genuine Unit holes MUST be rejected statically!
+    {
+        let mut b = ModuleBuilder::new();
+        let (fid, body, _) =
+            b.begin_function(interner.intern("two_cell_cycle"), &[], true, sp())?;
+        let (c_tag, c_hole, c_v) = (
+            emit_i64(&mut b, body, 0)?,
+            emit_i64(&mut b, body, 0)?,
+            emit_i64(&mut b, body, 42)?,
+        );
+        let (_, c_unit) = b.emit_const(body, ConstVal::Unit, f_unit(), sp())?;
+        let a = ep(&mut b, body, PrimOp::BoxAllocZeroed, &[c_tag, c_unit, c_v])?;
+        let bc = ep(&mut b, body, PrimOp::BoxAllocZeroed, &[c_tag, c_unit, c_v])?;
+        let _ = ep(&mut b, body, PrimOp::WriteHoleSlot, &[a, c_hole, bc])?;
+        let res = ep(&mut b, body, PrimOp::WriteHoleSlot, &[bc, c_hole, a])?;
+        b.set_region_results(body, &[res])?;
+        b.set_entry(fid);
+        assert_rejected(b)?;
+    }
+    // 3. Fake-Theta cycle writing carried hole cell into itself MUST ALSO be rejected statically!
+    {
+        let mut b = ModuleBuilder::new();
+        let (fid, body, _) =
+            b.begin_function(interner.intern("fake_theta_cycle"), &[], true, sp())?;
+        let (_, init_u) = b.emit_const(body, ConstVal::Unit, f_unit(), sp())?;
+        let (tb, tp) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(f_unk())])?;
+        let (c_tag, c_hole, c_v) = (
+            emit_i64(&mut b, tb, 0)?,
+            emit_i64(&mut b, tb, 0)?,
+            emit_i64(&mut b, tb, 7)?,
+        );
+        let (_, c_unit) = b.emit_const(tb, ConstVal::Unit, f_unit(), sp())?;
+        let cell = ep(&mut b, tb, PrimOp::BoxAllocZeroed, &[c_tag, c_unit, c_v])?;
+        let _ = b.emit_prim(
+            tb,
+            PrimOp::IsAnyAtom,
+            &[cell],
+            EdgeFact::typed(ZirType::Bool),
+            sp(),
         )?;
-        let mut ctx = RtContext::default();
-        let out = jit.call_entry_owned(&mut ctx)?;
-        assert_eq!(out.as_atom(), Some(atoms.type_mismatch));
-        ctx.heap.release(out)?;
-        assert_eq!(ctx.heap.live_objects(), 0);
+        let _ = ep(&mut b, tb, PrimOp::WriteHoleSlot, &[tp[0], c_hole, tp[0]])?;
+        let (_, cf) = b.emit_const(
+            tb,
+            ConstVal::Bool(false),
+            EdgeFact::typed(ZirType::Bool),
+            sp(),
+        )?;
+        b.set_region_results(tb, &[cf, cell])?;
+        let (_, to) = b.emit_theta(body, tb, &[init_u], &[f_unk()], sp())?;
+        b.set_region_results(body, &[to[0]])?;
+        b.set_entry(fid);
+        assert_rejected(b)?;
     }
     Ok(())
 }

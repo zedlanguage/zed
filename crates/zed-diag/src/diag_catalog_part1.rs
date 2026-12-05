@@ -1,4 +1,4 @@
-//! First half (rules 1–45, sorted by code) of the offline diagnostic catalog.
+//! First half (rules 1–46, sorted by code) of the offline diagnostic catalog.
 
 use crate::diag_catalog::RuleExplain;
 use crate::model::Severity;
@@ -11,7 +11,7 @@ const LOCAL: RepairSafety = RepairSafety::LocalControlOrFallback;
 const API: RepairSafety = RepairSafety::ApiChanging;
 const CAP: RepairSafety = RepairSafety::CapabilityOrTargetChanging;
 
-pub(crate) const RULES_PART1: [RuleExplain; 45] = [
+pub(crate) const RULES_PART1: [RuleExplain; 46] = [
     RuleExplain {
         code: "E_AMBIGUOUS_CALL",
         title: "Ambiguous overload call",
@@ -101,6 +101,16 @@ pub(crate) const RULES_PART1: [RuleExplain; 45] = [
         bad_example: "x = if c { m.stdout <- \"hi\"; };",
         good_example: "if c { m.stdout <- \"hi\"; };",
         typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_FUEL_SCC_MISMATCH",
+        title: "Inconsistent `@fuel(n)` annotations across mutually recursive functions",
+        severity: ERR,
+        summary: "All functions in the same mutually recursive SCC must either omit `@fuel(n)` or declare identical `@fuel(n)` limits and exhaustion atoms.",
+        spec_ref: "design/03-core-calculus-and-semantics/04-generations-and-recursion.md §4.5",
+        bad_example: "@fuel(2) ping(n: int) -> int | #fuelExhausted = pong(n); @fuel(5) pong(n: int) -> int | #fuelExhausted = ping(n);",
+        good_example: "@fuel(5) ping(n: int) -> int | #fuelExhausted = pong(n); @fuel(5) pong(n: int) -> int | #fuelExhausted = ping(n);",
+        typical_safety: API,
     },
     RuleExplain {
         code: "E_GUARDED_OR_PAT_OVERLAP",

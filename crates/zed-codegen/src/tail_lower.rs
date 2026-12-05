@@ -229,6 +229,8 @@ pub(crate) fn lower_tail_node<M: Module>(
     let outcome = if is_self_apply {
         emit_self_tail_jump(fl, rid, nid, &nops.pre, &inputs)?
     } else {
+        fl.rc_ledger
+            .before_node(fl.mctx.zir, fl.mctx.rc, rid, nid, true);
         emit_rc_ops(fl, rid, &nops.pre, opt.reuse_from);
         emit_node_promotions(fl, nid);
         if let NodeKind::Gamma { branches } = kind {
@@ -245,6 +247,10 @@ pub(crate) fn lower_tail_node<M: Module>(
         }
     };
     pop_tail_cleanup(fl);
+    if matches!(outcome, RegionOutcome::Value(_)) {
+        fl.rc_ledger
+            .after_node(fl.mctx.zir, fl.mctx.rc, rid, nid, true);
+    }
 
     match outcome {
         RegionOutcome::TailJumped => Ok(RegionOutcome::TailJumped),

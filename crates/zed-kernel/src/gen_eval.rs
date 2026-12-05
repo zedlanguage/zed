@@ -44,7 +44,6 @@ impl EvalSession<'_, '_> {
                 GenProbe::Advance(info) => info,
             };
             self.consume_fuel()?;
-            self.charge_active_scc_gen_step(info.step)?;
             if self.advance_gen_one_step(gen_id, &info)? {
                 return Ok(None);
             }
@@ -105,6 +104,9 @@ impl EvalSession<'_, '_> {
                     }
                     _ => return Err(KernelError::InvalidCondition { context: "gen" }.into()),
                 }
+                if info.step_t > 0 {
+                    self.charge_active_scc_gen_step(info.step)?;
+                }
                 let next = self.eval_gen_expr(gen_id, info, &info.last_frame, info.step)?;
                 if self.provenance.is_some() && !self.in_fix_discovery() {
                     let t = i64::try_from(info.step_t).unwrap_or(i64::MAX);
@@ -119,6 +121,9 @@ impl EvalSession<'_, '_> {
                 self.push_gen_frame(gen_id, next);
             }
             GuardPos::After => {
+                if info.step_t > 0 {
+                    self.charge_active_scc_gen_step(info.step)?;
+                }
                 let next = self.eval_gen_expr(gen_id, info, &info.last_frame, info.step)?;
                 let stop_cond = self.eval_gen_expr(gen_id, info, &next, info.guard)?;
                 match stop_cond {

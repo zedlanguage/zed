@@ -25,6 +25,8 @@ pub(crate) struct DeclTermAnnots {
     pub(crate) fuel: Option<u64>,
     /// Interned `#fuelExhausted` atom symbol when `fuel.is_some()`.
     pub(crate) fuel_exhaust_atom: Option<SymId>,
+    /// Span of `@fuel(n)` annotation when explicitly present.
+    pub(crate) fuel_span: Option<Span>,
     /// Span of `@total` annotation when explicitly present.
     pub(crate) total_span: Option<Span>,
     /// Span of `@preallocated` annotation when explicitly present.
@@ -171,6 +173,7 @@ fn parse_fuel_annot(
     };
     out.fuel = Some(fuel_u64);
     out.fuel_exhaust_atom = Some(fuel_exhaust_sym);
+    out.fuel_span = Some(annot.span);
 }
 
 fn push_invalid_fuel(env: &mut TypeEnv, span: Span, msg: impl Into<String>) {

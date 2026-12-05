@@ -22,24 +22,30 @@ use crate::DriverError;
 use crate::pipeline::{BuildConfig, CompiledUnit};
 
 /// Extracts per-function native `zed-codegen` [`FuelLimits`] from a compiled
-/// unit's verified `RecEffectsTable`.
+/// unit's verified `RecEffectsTable`, falling back to explicit `@fuel(n)`
+/// declarations in `TypedUnit` so runtime fuel enforcement is never silently
+/// erased when a non-`@total` fueled function uses `.patch`/`.splice`/`.fold`,
+/// callbacks, or unproved helpers.
 #[must_use]
 pub(crate) fn extract_codegen_fuel_limits(unit: &CompiledUnit) -> FuelLimits {
     let mut limits = FuelLimits::new();
-    for (fid, fuel) in unit
-        .staged
-        .rec_effects
-        .defs
-        .iter()
-        .filter_map(|(&def_id, effect)| match effect.ending {
-            PublishedEndingVerdict::FuelBounded { fuel, .. } => unit
-                .elaborated()
-                .and_then(|e| e.func_ids.get(def_id))
-                .map(|&fid| (fid, fuel)),
-            _ => None,
-        })
-    {
-        limits.insert(fid, fuel);
+    let Some(elab) = unit.elaborated() else {
+        return limits;
+    };
+    for (&def_id, effect) in &unit.staged.rec_effects.defs {
+        let fuel = match effect.ending {
+            PublishedEndingVerdict::FuelBounded { fuel, .. } => Some(fuel),
+            _ => unit
+                .staged
+                .typed
+                .termination_verdict(def_id)
+                .and_then(|v| v.fuel_limit),
+        };
+        if let Some(f) = fuel
+            && let Some(&fid) = elab.func_ids.get(def_id)
+        {
+            limits.insert(fid, f);
+        }
     }
     limits
 }
@@ -183,41 +189,31 @@ fn extract_kernel_func_fuel(unit: &CompiledUnit) -> FuncFuelTable {
 }
 
 fn collect_fueled_def_entries(unit: &CompiledUnit) -> Vec<(DefId, FuncFuelEntry)> {
-    let mut scc_members: FastHashMap<u32, Vec<DefId>> = FastHashMap::default();
-    let mut explicit: FastHashMap<DefId, (u64, SymId)> = FastHashMap::default();
-    for (&def_id, eff) in &unit.staged.rec_effects.defs {
-        scc_members.entry(eff.scc_id).or_default().push(def_id);
-        if let PublishedEndingVerdict::FuelBounded {
-            fuel, exhaust_atom, ..
-        } = eff.ending
-        {
-            explicit.insert(def_id, (fuel, exhaust_atom));
-        }
-    }
-    let mut out = Vec::new();
-    for (scc_id, members) in scc_members {
-        if let Some((scc_limit, scc_atom)) = members
-            .iter()
-            .filter_map(|d| explicit.get(d).copied())
-            .min_by_key(|&(f, _)| f)
-        {
-            for def_id in members {
-                let (limit, exhaust_atom) = explicit
-                    .get(&def_id)
-                    .copied()
-                    .unwrap_or((scc_limit, scc_atom));
-                out.push((
-                    def_id,
-                    FuncFuelEntry {
-                        scc_id,
-                        limit,
-                        exhaust_atom,
-                    },
-                ));
-            }
-        }
-    }
-    out
+    let default_atom = SymId(unit.atoms.fuel_exhausted);
+    unit.staged
+        .rec_effects
+        .defs
+        .iter()
+        .filter_map(|(&def_id, eff)| {
+            let (limit, exhaust_atom) = match eff.ending {
+                PublishedEndingVerdict::FuelBounded {
+                    fuel, exhaust_atom, ..
+                } => (fuel, exhaust_atom),
+                _ => {
+                    let v = unit.staged.typed.termination_verdict(def_id)?;
+                    (v.fuel_limit?, v.fuel_exhaust_atom.unwrap_or(default_atom))
+                }
+            };
+            Some((
+                def_id,
+                FuncFuelEntry {
+                    scc_id: eff.scc_id,
+                    limit,
+                    exhaust_atom,
+                },
+            ))
+        })
+        .collect()
 }
 
 fn extract_fn_body_term(
@@ -303,6 +299,35 @@ fn is_z_half_lam(arena: &TermArena, tid: TermId, f_sym: SymId) -> bool {
     )
 }
 
+fn is_euler_driver_z_body(arena: &TermArena, gen_tid: TermId) -> bool {
+    let Some(Term::Lambda { params: gp, body }) = arena.get(gen_tid) else {
+        return false;
+    };
+    let Some(Term::Lambda { params, body: sb }) = arena.get(*body) else {
+        return false;
+    };
+    let Some(Term::If { cond, then_br, .. }) = (gp.len() == 1 && params.len() == 2)
+        .then(|| arena.get(*sb))
+        .flatten()
+    else {
+        return false;
+    };
+    let (w_s, r_s) = (params[0], params[1]);
+    let eq0 = matches!(
+        arena.get(*cond),
+        Some(Term::Prim { prim: Prim::Eq, args }) if args.len() == 2
+            && matches!(arena.get(args[0]), Some(Term::Prim { prim: Prim::ArrayLen, args: a }) if a.len() == 1 && arena.get(a[0]) == Some(&Term::Var(w_s)))
+            && matches!(arena.get(args[1]), Some(Term::Lit(Value::Int(n))) if n.is_zero())
+    );
+    let pop1 = matches!(
+        arena.get(*then_br),
+        Some(Term::Prim { prim: Prim::TupleGet, args }) if args.len() == 2
+            && matches!(arena.get(args[0]), Some(Term::Prim { prim: Prim::ArrayPop, args: a }) if a.len() == 1 && arena.get(a[0]) == Some(&Term::Var(r_s)))
+            && matches!(arena.get(args[1]), Some(Term::Lit(Value::Int(n))) if n.to_i64() == Some(1))
+    );
+    eq0 && pop1
+}
+
 fn collect_nested_loop_step_bodies(
     arena: &TermArena,
     root: TermId,
@@ -322,7 +347,9 @@ fn collect_nested_loop_step_bodies(
                 && is_z_app_pair(arena, *body, *name)
                 && let Some(step_body) = extract_z_combinator_body(arena, *value)
             {
-                table.loop_step_bodies.insert(step_body, owner_scc);
+                if !is_euler_driver_z_body(arena, *value) {
+                    table.loop_step_bodies.insert(step_body, owner_scc);
+                }
                 stack.push(step_body);
                 continue;
             }

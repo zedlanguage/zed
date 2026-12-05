@@ -6,14 +6,15 @@ use cranelift_codegen::ir::{
     AbiParam, InstBuilder, StackSlot, StackSlotData, StackSlotKind, types,
 };
 use cranelift_frontend::FunctionBuilder;
-use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
+use cranelift_module::{DataId, FuncId as ClifFuncId, Linkage, Module};
 use zed_ds::Id;
 use zed_hash::FastHashMap;
+use zed_intern::Interner;
 use zed_rt::heap::RC_FRAME_IMMORTAL;
 use zed_rt::{ObjTag, RcHeader, Word, tag};
 use zed_zir::{
     ClosureAllocMode, ConstVal, EdgeFact, FuncId, NodeId, NodeKind, REFCOUNT_FRAME, RegionId,
-    ValueId, ValueOrigin, ZirModule, analyze_frame_callables,
+    ShareRoots, ValueId, ValueOrigin, ZirModule, analyze_frame_callables,
 };
 
 use crate::CodegenError;
@@ -21,7 +22,7 @@ use crate::abi_map::{SsaVal, ValRepr, box_to_word, unbox_from_word};
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_coll::{emit_atom_wrap, emit_word_seq_alloc};
 use crate::ssa_entry::func_specialized_sig;
-use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_lower::{FuncLowerCtx, LoweredModule};
 use crate::ssa_lower_ext::disable_self_tail_arg_lambdas;
 use crate::ssa_lower_fuel::FuelLimits;
 use crate::ssa_restitute::emit_unconditional_dec_rc;
@@ -356,14 +357,14 @@ pub(crate) fn emit_frame_callable_alloc<M: Module>(
 }
 
 /// Lowers `PrimOp::BoxAllocZeroed(desc, fields...)` into Perceus reuse-aware
-/// `Tuple`, `Array`, or `AtomPayload` allocation.
+/// `Tuple`, `Array`, or `AtomPayload` allocation (pre-validated by `trmc_validate`).
 pub(crate) fn emit_box_alloc_zeroed<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     inputs: &[ValueId],
     reuse_from: Option<ValueId>,
 ) -> Result<SsaVal, CodegenError> {
     let (&desc_vid, fields) = crate::need(inputs.split_first(), "BoxAllocZeroed missing desc")?;
-    let desc_const = fl
+    let desc_node = fl
         .mctx
         .zir
         .values
@@ -371,33 +372,26 @@ pub(crate) fn emit_box_alloc_zeroed<M: Module>(
         .and_then(|vd| match vd.origin {
             ValueOrigin::NodeOutput { node, index: 0 } => fl.mctx.zir.nodes.get(node),
             _ => None,
-        })
+        });
+    let desc_const = desc_node
         .and_then(|n| match n.kind {
             NodeKind::Const(cid) => fl.mctx.zir.const_val(cid),
             _ => None,
         })
         .cloned();
-    match desc_const {
+    let val = match desc_const {
         Some(ConstVal::Int(n)) if n.is_zero() => {
-            Ok(emit_word_seq_alloc(fl, fields, reuse_from, true))
+            Some(emit_word_seq_alloc(fl, fields, reuse_from, true))
         }
         Some(ConstVal::Int(n)) if n.to_i64() == Some(1) => {
-            Ok(emit_word_seq_alloc(fl, fields, reuse_from, false))
+            Some(emit_word_seq_alloc(fl, fields, reuse_from, false))
         }
-        Some(ConstVal::Atom(sym)) => {
-            if fields.len() != 1 {
-                return Err(CodegenError::Backend(format!(
-                    "BoxAllocZeroed atom payload requires 1 field, got {}",
-                    fields.len()
-                )));
-            }
-            Ok(emit_atom_wrap(fl, sym.0, fields, reuse_from))
+        Some(ConstVal::Atom(sym)) if fields.len() == 1 => {
+            Some(emit_atom_wrap(fl, sym.0, fields, reuse_from))
         }
-        _ => Err(CodegenError::Backend(
-            "BoxAllocZeroed requires constant descriptor (0=Tuple, 1=Array, #atom=AtomPayload)"
-                .to_owned(),
-        )),
-    }
+        _ => None,
+    };
+    crate::need(val, "invalid BoxAllocZeroed descriptor or arity")
 }
 
 /// Lowers `PrimOp::WriteHoleSlot(hole_cell, slot_idx, child_val) -> ()`.
@@ -406,12 +400,10 @@ pub(crate) fn emit_write_hole_slot<M: Module>(
     inputs: &[ValueId],
     out_repr: ValRepr,
 ) -> Result<SsaVal, CodegenError> {
-    let [cell_vid, idx_vid, val_vid] = *inputs else {
-        return Err(CodegenError::Backend(format!(
-            "WriteHoleSlot expected 3 inputs, got {}",
-            inputs.len()
-        )));
-    };
+    let (cell_vid, idx_vid, val_vid) = crate::need(
+        (inputs.len() == 3).then(|| (inputs[0], inputs[1], inputs[2])),
+        "WriteHoleSlot expected 3 inputs",
+    )?;
     let cell_v = fl.val(cell_vid);
     let idx_v = fl.val(idx_vid);
     let val_v = fl.val(val_vid);
@@ -433,3 +425,22 @@ pub(crate) fn emit_write_hole_slot<M: Module>(
     };
     Ok(unbox_from_word(&mut fl.builder, out_repr, rt, rp))
 }
+
+#[derive(Default)]
+pub(crate) struct LowerOpts<'a> {
+    pub(crate) atoms_ptr: i64,
+    pub(crate) atoms_data: Option<DataId>,
+    pub(crate) names: Option<&'a Interner>,
+    pub(crate) record_debug: bool,
+    pub(crate) capture_clif: bool,
+    pub(crate) share_roots: Option<&'a ShareRoots>,
+    pub(crate) strict_share: bool,
+    pub(crate) inspect: Option<crate::code_inspect::InspectCapture>,
+    pub(crate) fuel_limits: Option<&'a FuelLimits>,
+}
+
+pub(crate) type LowerInnerOut = (
+    LoweredModule,
+    String,
+    Option<crate::code_inspect::InspectCapture>,
+);

@@ -13,7 +13,7 @@ use zed_span::Span;
 use zed_syntax::ast::ExprId;
 use zed_verify::{
     Grade, TerminationCert, TerminationProofWitness, TerminationVerifyError, VerifiedCalleeContext,
-    VerifiedCalleeInfo, VerifiedTerminationReport, ZirTerminationContext, decode_termination_cert,
+    VerifiedTerminationReport, ZirTerminationContext, decode_termination_cert,
     encode_termination_cert, verify_termination_cert,
 };
 use zed_zir::{FuncId, ZirModule};
@@ -472,23 +472,12 @@ pub(crate) fn reverify_sccs_against_zir_module(
                     detail: "SCC member DefId not lowered in ZIR module",
                 })?;
             let cert = decode_termination_cert(bytes)?;
-            let rep = ctx.verify_cert_for_funcs(&cert, &fs, &callees, &user_fids)?;
-            Ok((fs, rep))
+            ctx.verify_cert_for_funcs_and_record(&cert, &fs, &mut callees, &user_fids)
         });
-        match res {
-            Ok((fs, rep)) => {
-                let info = VerifiedCalleeInfo {
-                    is_proved_total: rep.verified_always_ends,
-                    static_bytes: rep.verified_static_bytes,
-                };
-                fs.into_iter()
-                    .for_each(|fid| callees.insert_func(fid, info));
-            }
-            Err(err) => {
-                down_defs.extend(scc.members.iter().copied());
-                crate::rec_effects::downgrade_scc_for_zir_failure(&mut effects.defs, scc, err);
-                down_sccs += 1;
-            }
+        if let Err(err) = res {
+            down_defs.extend(scc.members.iter().copied());
+            crate::rec_effects::downgrade_scc_for_zir_failure(&mut effects.defs, scc, err);
+            down_sccs += 1;
         }
     }
     (down_sccs, down_defs)

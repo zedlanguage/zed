@@ -70,7 +70,7 @@ main() -> int | #fuelExhausted = down(1);
 "#;
     assert_4way("r4_fuel_down_ok", src_down_ok, "int:42")?;
 
-    // 2. Exact Orchestrator B1 reproducer (`spin(100)` under `@fuel(5)`).
+    // 2. Unbounded countdown (`spin(100)` under `@fuel(5)`).
     let src_spin = r#"
 @fuel(5) spin(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else { spin(n - 1) };

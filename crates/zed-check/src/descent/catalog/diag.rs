@@ -8,8 +8,9 @@ use zed_types::is_subtype;
 use super::SccMemberData;
 use crate::call_bound::MemoryVerdict;
 use crate::descent::{
-    CycleWitness, CycleWitnessReason, E_INVALID_FUEL, E_PREALLOCATED_UNBOUNDED,
-    E_TOTAL_UNPROVED_TERMINATION, EndingVerdict, SizeChangeGraph, SizeRel,
+    CycleWitness, CycleWitnessReason, E_FUEL_SCC_MISMATCH, E_INVALID_FUEL,
+    E_PREALLOCATED_UNBOUNDED, E_TOTAL_UNPROVED_TERMINATION, EndingVerdict, SizeChangeGraph,
+    SizeRel,
 };
 use crate::env::TypeEnv;
 
@@ -40,15 +41,65 @@ pub(super) fn check_fuel_return_type(
     }
 }
 
+pub(super) fn check_scc_fuel_consistency(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    members: &[SccMemberData<'_>],
+) -> bool {
+    if members.len() <= 1 {
+        return false;
+    }
+    let Some(anchor) = members
+        .iter()
+        .find(|m| m.annots.fuel.is_some() && m.annots.fuel_exhaust_atom.is_some())
+    else {
+        return false;
+    };
+    let expected = (anchor.annots.fuel, anchor.annots.fuel_exhaust_atom);
+    let anchor_name = interner.resolve(anchor.sig.name).unwrap_or("?");
+    let anchor_limit = anchor.annots.fuel.unwrap_or(0);
+    let anchor_span = anchor.annots.fuel_span.unwrap_or(anchor.sig.span);
+    let mut mismatch = false;
+    for m in members {
+        if (m.annots.fuel, m.annots.fuel_exhaust_atom) == expected {
+            continue;
+        }
+        mismatch = true;
+        let m_name = interner.resolve(m.sig.name).unwrap_or("?");
+        let span = m.annots.fuel_span.unwrap_or(m.sig.span);
+        let msg = match m.annots.fuel {
+            Some(other_limit) => format!(
+                "mutually recursive function `{m_name}` declares `@fuel({other_limit})`, which conflicts with `{anchor_name}`'s `@fuel({anchor_limit})`"
+            ),
+            None => format!(
+                "mutually recursive function `{m_name}` is missing `@fuel({anchor_limit})` required by SCC peer `{anchor_name}`"
+            ),
+        };
+        let mut doc = DiagDoc::error(E_FUEL_SCC_MISMATCH, span, msg);
+        doc.labels.push(Label::secondary(
+            anchor_span,
+            format!("peer `{anchor_name}` declares `@fuel({anchor_limit})` here"),
+        ));
+        doc.notes.push(
+            "annotate every function in a mutually recursive SCC with the exact same `@fuel(n)` limit"
+                .to_owned(),
+        );
+        env.push_diag(doc);
+    }
+    mismatch
+}
+
 pub(super) fn emit_verdict_diagnostics(
     env: &mut TypeEnv,
     interner: &Interner,
     member: &SccMemberData<'_>,
     ending: &EndingVerdict,
     memory: &MemoryVerdict,
+    fuel_scc_mismatch: bool,
 ) {
     let fn_name = interner.resolve(member.sig.name).unwrap_or("?");
     if member.annots.is_total
+        && !fuel_scc_mismatch
         && let EndingVerdict::Unproved(witness) = ending
     {
         let span = member.annots.total_span.unwrap_or(member.sig.span);

@@ -308,6 +308,7 @@ pub fn define_lambda_function<M: Module>(
             val_map,
             tail_loop: None,
             restitute_mask: None,
+            rc_ledger: crate::ssa_lower_fuel::ledger::FuelRcLedger::new(false),
         };
         finish_lambda_body(fl, meta.body, needs_stack_guard, target_cfg)?;
     }

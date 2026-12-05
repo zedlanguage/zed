@@ -1,5 +1,12 @@
 //! Greatest-fixpoint inductive `EdgeFact` bound preservation across SCCs.
 
+#[path = "termination_zir_bounds_ext.rs"]
+mod ext;
+
+pub(crate) use self::ext::{
+    ParamBoundReq, collect_member_required_bounds, verify_member_ext_callees,
+};
+
 use zed_hash::FastHashMap;
 use zed_num::Int;
 use zed_zir::{ValueId, ZirModule};
@@ -8,6 +15,13 @@ use crate::linear::{LinearIneq, LinearTerm};
 use crate::termination_zir_arith::domain_int_bounds;
 use crate::termination_zir_ineq::FlatArg;
 use crate::termination_zir_walk::{ReturnVal, ZirCallSite, ZirMemberFacts};
+
+/// Surviving inductive parameter/return bounds for one SCC.
+pub(crate) struct ResolvedSccBounds {
+    pub(crate) cand_lo: FastHashMap<(u32, u32), Int>,
+    pub(crate) cand_hi: FastHashMap<(u32, u32), Int>,
+    pub(crate) cand_ret_lo: FastHashMap<u32, Int>,
+}
 
 /// Extracts candidate `(lo, hi)` bounds from a value's `EdgeFact` across
 /// intervals, singleton congruences, and finite sets.
@@ -25,7 +39,7 @@ pub(crate) fn extract_edge_fact_interval(
 /// `EdgeFact` parameter/return bounds across the SCC, materializes verified
 /// guards on every intra-SCC call site, and flags `@preallocated` arithmetic
 /// whose relied-on parameter bounds failed inductive preservation.
-pub(crate) fn resolve_inductive_bounds(facts: &mut [ZirMemberFacts]) {
+pub(crate) fn resolve_inductive_bounds(facts: &mut [ZirMemberFacts]) -> ResolvedSccBounds {
     let mut cand_lo: FastHashMap<(u32, u32), Int> = FastHashMap::default();
     let mut cand_hi: FastHashMap<(u32, u32), Int> = FastHashMap::default();
     let mut cand_ret_lo: FastHashMap<u32, Int> = FastHashMap::default();
@@ -58,6 +72,11 @@ pub(crate) fn resolve_inductive_bounds(facts: &mut [ZirMemberFacts]) {
         for site in &mut f.intra_calls {
             materialize_site_guards(u32_u, site, &cand_lo, &cand_hi);
         }
+    }
+    ResolvedSccBounds {
+        cand_lo,
+        cand_hi,
+        cand_ret_lo,
     }
 }
 
@@ -214,7 +233,7 @@ fn all_returns_preserve_lo(
     true
 }
 
-fn caller_param_bounds(
+pub(super) fn caller_param_bounds(
     u: u32,
     explicit_guards: &[LinearIneq],
     raw_neq_guards: &[(u32, Int)],
@@ -273,7 +292,7 @@ fn tighten_ub(ubs: &mut FastHashMap<u32, Int>, var: u32, cand: Int) {
         .or_insert(cand);
 }
 
-fn eval_arg_lb(
+pub(super) fn eval_arg_lb(
     arg: &FlatArg,
     lbs: &FastHashMap<u32, Int>,
     ubs: &FastHashMap<u32, Int>,
@@ -304,7 +323,7 @@ fn eval_arg_lb(
     }
 }
 
-fn eval_arg_ub(
+pub(super) fn eval_arg_ub(
     arg: &FlatArg,
     lbs: &FastHashMap<u32, Int>,
     ubs: &FastHashMap<u32, Int>,
