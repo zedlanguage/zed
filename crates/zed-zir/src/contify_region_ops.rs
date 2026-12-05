@@ -100,6 +100,7 @@ impl Rewriter<'_> {
             rf.tail_handled = true;
         }
         let dst = rf.dst_region;
+        let in_cap = rf.in_capture;
         self.stack.push(WorkFrame::LowerRegion(rf));
         self.stack.push(WorkFrame::Finish(FinishFrame::Gamma {
             dst_region: dst,
@@ -115,7 +116,7 @@ impl Rewriter<'_> {
             },
         }));
         for (&old_br, &new_br) in br_list.iter().zip(new_branches.iter()).rev() {
-            self.push_mapped_child(old_br, new_br, br_exit);
+            self.push_mapped_child(old_br, new_br, br_exit, in_cap, span);
         }
     }
 
@@ -153,6 +154,7 @@ impl Rewriter<'_> {
             rf.tail_handled = true;
         }
         let dst = rf.dst_region;
+        let in_cap = rf.in_capture;
         self.stack.push(WorkFrame::LowerRegion(rf));
         self.stack
             .push(WorkFrame::Finish(FinishFrame::ElseHandle(Box::new(
@@ -176,6 +178,7 @@ impl Rewriter<'_> {
             default_arm,
             new_default,
             capture_exit,
+            in_cap,
             span,
         );
     }
@@ -214,13 +217,14 @@ impl Rewriter<'_> {
         default_arm: Option<RegionId>,
         new_default: Option<RegionId>,
         capture_exit: Option<ExitId>,
+        in_cap: bool,
         span: Span,
     ) {
         if let (Some(old_def), Some(nd)) = (default_arm, new_default) {
-            self.push_mapped_child(old_def, nd, capture_exit);
+            self.push_mapped_child(old_def, nd, capture_exit, in_cap, span);
         }
         for (old_arm, new_arm) in src_arms.iter().zip(new_arms.iter()).rev() {
-            self.push_mapped_child(old_arm.handler, new_arm.handler, capture_exit);
+            self.push_mapped_child(old_arm.handler, new_arm.handler, capture_exit, in_cap, span);
         }
         let old_bp = self
             .src_region(body)
@@ -238,6 +242,9 @@ impl Rewriter<'_> {
             },
         };
         self.push_region_frame(body, new_body, false, body_direct, bindings, body_fin);
+        if in_cap && let Some(WorkFrame::LowerRegion(top)) = self.stack.last_mut() {
+            top.in_capture = true;
+        }
     }
 
     pub(crate) fn step_theta(&mut self, rf: RegionFrame, nid: NodeId, body: RegionId, span: Span) {
@@ -249,6 +256,7 @@ impl Rewriter<'_> {
         let out_facts = self.remap_node_out_facts(nid, rf.dst_region);
         let new_body = self.create_mapped_region(body, RegionKind::ThetaBody, rf.dst_region);
         let dst = rf.dst_region;
+        let in_cap = rf.in_capture;
         self.stack.push(WorkFrame::LowerRegion(rf));
         self.stack.push(WorkFrame::Finish(FinishFrame::Theta {
             old_node: nid,
@@ -258,7 +266,7 @@ impl Rewriter<'_> {
             out_facts,
             span,
         }));
-        self.push_mapped_child(body, new_body, None);
+        self.push_mapped_child(body, new_body, None, in_cap, span);
     }
 
     fn create_mapped_region(
@@ -281,25 +289,39 @@ impl Rewriter<'_> {
         old_rid: RegionId,
         new_rid: RegionId,
         capture_exit: Option<ExitId>,
+        in_cap: bool,
+        span: Span,
     ) {
         let old_ps = self
             .src_region(old_rid)
             .map_or(&[][..], |r| r.params.as_slice());
         let bindings = pair_params(old_ps, self.dst_region_params(new_rid));
-        let exit_id = match capture_exit {
-            Some(e) => e,
-            None => self.direct_exit_for_region(old_rid, new_rid),
+        let (exit_id, finish) = match capture_exit {
+            Some(active) => {
+                let (peeled, wrap_steps) = self.peel_exit_for_region(old_rid, active);
+                let fin = RegionFinish::wrap_if_needed(
+                    new_rid,
+                    wrap_steps,
+                    span,
+                    RegionFinish::SetResults {
+                        dst_region: new_rid,
+                    },
+                );
+                (peeled, fin)
+            }
+            None => (
+                self.direct_exit_for_region(old_rid, new_rid),
+                RegionFinish::SetResults {
+                    dst_region: new_rid,
+                },
+            ),
         };
-        self.push_region_frame(
-            old_rid,
-            new_rid,
-            false,
-            exit_id,
-            bindings,
-            RegionFinish::SetResults {
-                dst_region: new_rid,
-            },
-        );
+        self.push_region_frame(old_rid, new_rid, false, exit_id, bindings, finish);
+        if (in_cap || capture_exit.is_some())
+            && let Some(WorkFrame::LowerRegion(top)) = self.stack.last_mut()
+        {
+            top.in_capture = true;
+        }
     }
 
     fn make_forwarded_param_specs(

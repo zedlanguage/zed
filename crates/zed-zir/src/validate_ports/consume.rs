@@ -1,4 +1,4 @@
-//! Iterative `O(V + E)` linear `mustConsume(by:, else:)` and `onAbort`
+//! Iterative `O(n log n)` linear `mustConsume(by:, else:)` and `onAbort`
 //! resource-token verification over [`ZirModule`] (`design/04-04 §4`,
 //! `design/05-06 §4.1`, `R5-01a/port-types`).
 //!
@@ -15,11 +15,12 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 
 use super::consume_ctrl::{
-    Site, check_else, check_gamma, check_lambda, check_theta, collect_and_check_region_slots,
+    ConsumeRegionSummary, Site, check_else, check_gamma, check_lambda, check_theta,
+    collect_and_check_region_slots,
 };
 use super::consume_graph::{
-    check_exposed_outputs, order_func_roots_callees_first, partition_region_vals,
-    propagate_must_consume_tags,
+    check_exit_returns, check_exposed_outputs, order_func_roots_callees_first,
+    partition_region_vals, propagate_must_consume_tags,
 };
 use super::state_graph::{canon_val, compute_region_postorder};
 use crate::ir::{ApplyTarget, NodeId, NodeKind, RegionId, ValueId, ZirModule};
@@ -87,21 +88,11 @@ pub struct ConsumeViolation {
     pub has_on_abort: bool,
 }
 
-#[derive(Default)]
-pub(super) struct ConsumeRegionSummary {
-    pub(super) consumed_outer: FastHashSet<ValueId>,
-    pub(super) consumed_params: FastHashSet<usize>,
-    pub(super) returned_outer: FastHashSet<ValueId>,
-    pub(super) returned_params: FastHashSet<usize>,
-    pub(super) ret_slot_specs: Vec<Option<usize>>,
-}
-
 pub(super) struct ReadCtx<'a> {
     pub(super) m: &'a ZirModule,
     pub(super) specs: &'a [MustConsumeSpec],
     pub(super) consumer_sets: Vec<FastHashSet<SymId>>,
     pub(super) val_spec: Vec<Option<usize>>,
-    pub(super) summaries: Vec<ConsumeRegionSummary>,
     pub(super) func_by_body: FastHashMap<RegionId, usize>,
 }
 
@@ -139,7 +130,7 @@ impl ReadCtx<'_> {
 
 /// Verifies linear single-consumption of every declared `mustConsume(by:, else:)`
 /// resource token across all normal, `Gamma`, `Theta`, `Lambda`, and `ElseHandle`
-/// paths in `module` in strictly `O(V + E)` time and memory.
+/// paths in `module` in `O(n log n)` time and `O(V + E)` memory.
 pub fn validate_must_consume(
     module: &ZirModule,
     specs: &[MustConsumeSpec],
@@ -192,17 +183,16 @@ pub fn validate_must_consume(
     }
     let mut summaries = Vec::new();
     summaries.resize_with(module.regions.len(), ConsumeRegionSummary::default);
-    let mut ctx = ReadCtx {
+    let ctx = ReadCtx {
         m: module,
         specs,
         consumer_sets,
         val_spec,
-        summaries,
         func_by_body,
     };
     for rid in post {
-        let sum = check_region(&ctx, rid, &mut violations);
-        ctx.summaries[rid.index()] = sum;
+        let sum = check_region(&ctx, &mut summaries, rid, &mut violations);
+        summaries[rid.index()] = sum;
     }
     if violations.is_empty() {
         Ok(())
@@ -214,6 +204,7 @@ pub fn validate_must_consume(
 
 fn check_region(
     ctx: &ReadCtx<'_>,
+    summaries: &mut [ConsumeRegionSummary],
     rid: RegionId,
     violations: &mut Vec<ConsumeViolation>,
 ) -> ConsumeRegionSummary {
@@ -222,7 +213,15 @@ fn check_region(
     let (mut consumed, mut returned) = (FastHashSet::default(), FastHashSet::default());
 
     for &nid in &reg.nodes {
-        check_node(ctx, rid, nid, &mut consumed, &mut returned, violations);
+        check_node(
+            ctx,
+            summaries,
+            rid,
+            nid,
+            &mut consumed,
+            &mut returned,
+            violations,
+        );
     }
     check_exit_returns(
         ctx,
@@ -304,6 +303,7 @@ fn check_unconsumed_at_exit(
 
 fn check_node(
     ctx: &ReadCtx<'_>,
+    summaries: &mut [ConsumeRegionSummary],
     rid: RegionId,
     nid: NodeId,
     consumed: &mut FastHashSet<ValueId>,
@@ -313,26 +313,26 @@ fn check_node(
     let kind = ctx.m.nodes.as_slice()[nid.index()].kind;
     let ins = ctx.m.node_inputs(nid).unwrap_or(&[]);
     match kind {
-        NodeKind::Apply { target } => check_apply(ctx, rid, nid, target, ins, consumed, violations),
-        NodeKind::Gamma { branches } => {
-            check_gamma(
-                ctx,
-                rid,
-                nid,
-                branches,
-                ins.get(1..).unwrap_or(&[]),
-                consumed,
-                violations,
-            );
+        NodeKind::Apply { target } => {
+            check_apply(ctx, summaries, rid, nid, target, ins, consumed, violations);
         }
+        NodeKind::Gamma { branches } => check_gamma(
+            ctx,
+            summaries,
+            Site { rid, nid },
+            branches,
+            ins.get(1..).unwrap_or(&[]),
+            consumed,
+            violations,
+        ),
         NodeKind::ElseHandle {
             body,
             arms,
             default_arm,
         } => check_else(
             ctx,
-            rid,
-            nid,
+            summaries,
+            Site { rid, nid },
             body,
             arms,
             default_arm,
@@ -340,10 +340,28 @@ fn check_node(
             consumed,
             violations,
         ),
-        NodeKind::Theta { body } => check_theta(ctx, rid, nid, body, ins, consumed, violations),
+        NodeKind::Theta { body } => {
+            check_theta(
+                ctx,
+                summaries,
+                Site { rid, nid },
+                body,
+                ins,
+                consumed,
+                violations,
+            );
+        }
         NodeKind::Lambda {
             body, param_count, ..
-        } => check_lambda(ctx, rid, nid, body, param_count as usize, ins, violations),
+        } => check_lambda(
+            ctx,
+            summaries,
+            Site { rid, nid },
+            body,
+            param_count as usize,
+            ins,
+            violations,
+        ),
         NodeKind::Prim(_) | NodeKind::PortCall { .. } => {
             for &v in ins {
                 if let Some(spec_idx) = ctx.spec_of(v) {
@@ -363,8 +381,13 @@ fn check_node(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks Apply node inputs and exposed outputs against callee summaries"
+)]
 fn check_apply(
     ctx: &ReadCtx<'_>,
+    summaries: &[ConsumeRegionSummary],
     rid: RegionId,
     nid: NodeId,
     target: ApplyTarget,
@@ -380,7 +403,7 @@ fn check_apply(
         check_exposed_outputs(
             ctx,
             site,
-            &ctx.summaries[cbody.index()].ret_slot_specs,
+            &summaries[cbody.index()].ret_slot_specs,
             outs,
             fb,
             violations,
@@ -403,7 +426,9 @@ fn check_apply(
         }
         match target {
             ApplyTarget::Direct(callee) => {
-                check_direct_apply_arg(ctx, site, callee, arg_idx, spec_idx, v, violations);
+                check_direct_apply_arg(
+                    ctx, summaries, site, callee, arg_idx, spec_idx, v, violations,
+                );
             }
             ApplyTarget::Indirect => ctx.record(
                 violations,
@@ -420,8 +445,13 @@ fn check_apply(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks one direct-Apply resource argument against authorized consumer set and callee summary"
+)]
 fn check_direct_apply_arg(
     ctx: &ReadCtx<'_>,
+    summaries: &[ConsumeRegionSummary],
     site: Site,
     callee: crate::ir::FuncId,
     arg_idx: usize,
@@ -448,7 +478,7 @@ fn check_direct_apply_arg(
         );
         return;
     }
-    let csum = &ctx.summaries[cdef.body.index()];
+    let csum = &summaries[cdef.body.index()];
     if !csum.consumed_params.contains(&arg_idx) && !csum.returned_params.contains(&arg_idx) {
         ctx.record(
             violations,
@@ -461,35 +491,5 @@ fn check_direct_apply_arg(
             site.nid,
             v,
         );
-    }
-}
-
-fn check_exit_returns(
-    ctx: &ReadCtx<'_>,
-    rid: RegionId,
-    nid: NodeId,
-    vals: &[ValueId],
-    consumed: &FastHashSet<ValueId>,
-    returned: &mut FastHashSet<ValueId>,
-    violations: &mut Vec<ConsumeViolation>,
-) {
-    let mut seen_here = FastHashSet::default();
-    for &raw_v in vals {
-        let Some(spec_idx) = ctx.spec_of(raw_v) else {
-            continue;
-        };
-        let cv = canon_val(ctx.m, raw_v);
-        if consumed.contains(&cv) || !seen_here.insert(cv) {
-            ctx.record(
-                violations,
-                spec_idx,
-                ConsumeViolationKind::DoubleConsumed,
-                rid,
-                nid,
-                raw_v,
-            );
-        } else {
-            returned.insert(cv);
-        }
     }
 }

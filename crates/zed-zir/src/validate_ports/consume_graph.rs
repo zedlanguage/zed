@@ -9,6 +9,7 @@ use zed_intern::SymId;
 
 use super::consume::{ConsumeViolation, ConsumeViolationKind, MustConsumeSpec, ReadCtx};
 use super::consume_ctrl::Site;
+use super::state_graph::canon_val;
 use crate::facts::ZirType;
 use crate::ir::{ApplyTarget, NodeId, NodeKind, Region, RegionId, ValueId, ZirModule};
 use crate::validate::for_each_child_region;
@@ -268,18 +269,30 @@ pub(super) fn partition_region_vals(
     m: &ZirModule,
     rid: RegionId,
     params: &[ValueId],
-    vals: FastHashSet<ValueId>,
+    mut vals: FastHashSet<ValueId>,
 ) -> (FastHashSet<usize>, FastHashSet<ValueId>) {
     let param_indices = params
         .iter()
         .enumerate()
         .filter_map(|(i, &pv)| vals.contains(&pv).then_some(i))
         .collect();
-    let outer = vals
-        .into_iter()
-        .filter(|&v| m.values.as_slice()[v.index()].region != rid)
-        .collect();
-    (param_indices, outer)
+    let reg = &m.regions.as_slice()[rid.index()];
+    if vals.len() <= reg.params.len() + reg.nodes.len() {
+        let outer = vals
+            .into_iter()
+            .filter(|&v| m.values.as_slice()[v.index()].region != rid)
+            .collect();
+        return (param_indices, outer);
+    }
+    for &pv in &reg.params {
+        vals.remove(&pv);
+    }
+    for &nid in &reg.nodes {
+        for &ov in m.node_outputs(nid).unwrap_or(&[]) {
+            vals.remove(&ov);
+        }
+    }
+    (param_indices, vals)
 }
 
 pub(super) fn check_exposed_outputs(
@@ -373,5 +386,35 @@ pub(super) fn check_slot_agreement(
             b_vals.get(j).copied(),
             violations,
         );
+    }
+}
+
+pub(super) fn check_exit_returns(
+    ctx: &ReadCtx<'_>,
+    rid: RegionId,
+    nid: NodeId,
+    vals: &[ValueId],
+    consumed: &FastHashSet<ValueId>,
+    returned: &mut FastHashSet<ValueId>,
+    violations: &mut Vec<ConsumeViolation>,
+) {
+    let mut seen_here = FastHashSet::default();
+    for &raw_v in vals {
+        let Some(spec_idx) = ctx.spec_of(raw_v) else {
+            continue;
+        };
+        let cv = canon_val(ctx.m, raw_v);
+        if consumed.contains(&cv) || !seen_here.insert(cv) {
+            ctx.record(
+                violations,
+                spec_idx,
+                ConsumeViolationKind::DoubleConsumed,
+                rid,
+                nid,
+                raw_v,
+            );
+        } else {
+            returned.insert(cv);
+        }
     }
 }

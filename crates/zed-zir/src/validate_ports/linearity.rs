@@ -9,8 +9,8 @@ use super::summary::{CallableSummary, PortViolation};
 use super::{
     LinCtx, LinearToken, MSG_ALIAS_CHILD, MSG_BAD_IN, MSG_BAD_OUT, MSG_ELSE_BOTH, MSG_FORK,
     MSG_GAMMA_PRED, MSG_LAM_CAP, MSG_LAM_OUTER, MSG_PRIM_PACK, MSG_RET_DUP, MSG_RET_USED,
-    MSG_ROOT_DUP, MSG_THETA_DUP, MSG_THETA_OUTER, RegionStateSummary, TokenSummary,
-    build_token_summary, is_root_unit_const,
+    MSG_ROOT_DUP, MSG_ROOT_MULTI, MSG_THETA_DUP, MSG_THETA_OUTER, RegionStateSummary, TokenSummary,
+    build_token_summary, is_root_unit_const, union_sets,
 };
 use crate::error::ZirError;
 use crate::ir::{ApplyTarget, IdSpan, NodeId, NodeKind, RegionId, ValueId, ZirModule};
@@ -72,40 +72,6 @@ pub(super) fn summarize_region(
     Ok(RegionStateSummary { fixed, poly })
 }
 
-fn union_sets(dst: &mut FastHashSet<LinearToken>, mut src: FastHashSet<LinearToken>) {
-    if dst.is_empty() {
-        *dst = src;
-        return;
-    }
-    if src.len() > dst.len() {
-        std::mem::swap(dst, &mut src);
-    }
-    dst.extend(src);
-}
-
-fn consume_poly_all(
-    c: LinCtx<'_>,
-    consumed: &mut FastHashSet<LinearToken>,
-    mut toks: FastHashSet<LinearToken>,
-    poly_viols: &mut [Option<PortViolation>],
-    reason: &'static str,
-) {
-    if consumed.is_empty() {
-        *consumed = toks;
-        return;
-    }
-    if toks.len() > consumed.len() {
-        std::mem::swap(consumed, &mut toks);
-    }
-    for tok in toks {
-        if !consumed.insert(tok)
-            && let LinearToken::Val(v) = tok
-        {
-            c.record_poly_viol(poly_viols, v, reason);
-        }
-    }
-}
-
 fn child_used_owned(
     c: LinCtx<'_>,
     s: TokenSummary,
@@ -145,7 +111,7 @@ fn child_used_poly_owned(
 ) -> FastHashSet<LinearToken> {
     let mut used = s.consumed_outer;
     if include_ret {
-        consume_poly_all(c, &mut used, s.returned_outer, poly_viols, MSG_ALIAS_CHILD);
+        c.consume_poly_all(&mut used, s.returned_outer, poly_viols, MSG_ALIAS_CHILD);
     }
     let extra = if include_ret {
         s.returned_param_indices.as_slice()
@@ -227,7 +193,11 @@ fn check_node_linearity(
             }
             if let Some(callee_cid) = c.idx.resolve_apply_callable(m, target, ins) {
                 let err_v = ins.first().copied().unwrap_or(ValueId(u32::MAX));
-                for &port in &c.summaries[callee_cid].root_minted_ports {
+                let minted = &c.summaries[callee_cid].root_minted_ports;
+                if minted.len() > 1 {
+                    return Err(c.err(err_v, MSG_ROOT_MULTI));
+                }
+                for &port in minted {
                     c.consume(
                         &mut acc.consumed_fixed,
                         LinearToken::RootPort(port),
@@ -297,7 +267,7 @@ fn check_gamma_lin(
         );
     }
     c.consume_all(&mut acc.consumed_fixed, union_fixed, MSG_FORK)?;
-    consume_poly_all(c, &mut acc.consumed_poly, union_poly, poly_viols, MSG_FORK);
+    c.consume_poly_all(&mut acc.consumed_poly, union_poly, poly_viols, MSG_FORK);
     Ok(())
 }
 
@@ -366,13 +336,7 @@ fn check_theta_lin(
         MSG_THETA_DUP,
     )?;
     let poly_used = child_used_poly_owned(c, sub.poly, true, ins, 0, poly_viols);
-    consume_poly_all(
-        c,
-        &mut acc.consumed_poly,
-        poly_used,
-        poly_viols,
-        MSG_THETA_DUP,
-    );
+    c.consume_poly_all(&mut acc.consumed_poly, poly_used, poly_viols, MSG_THETA_DUP);
     Ok(())
 }
 
@@ -433,7 +397,7 @@ fn check_else_lin(
         }
     }
     union_sets(&mut body_c, arms_m);
-    consume_poly_all(c, &mut p_body_c, b_ret_poly, poly_viols, MSG_ALIAS_CHILD);
+    c.consume_poly_all(&mut p_body_c, b_ret_poly, poly_viols, MSG_ALIAS_CHILD);
     for &pidx in &b_ret_p_params {
         if let Some(&fv) = fwd.get(pidx) {
             c.consume_poly(&mut p_body_c, poly_viols, fv, MSG_ALIAS_CHILD);
@@ -441,7 +405,7 @@ fn check_else_lin(
     }
     union_sets(&mut p_body_c, p_arms_m);
     c.consume_all(&mut acc.consumed_fixed, body_c, MSG_FORK)?;
-    consume_poly_all(c, &mut acc.consumed_poly, p_body_c, poly_viols, MSG_FORK);
+    c.consume_poly_all(&mut acc.consumed_poly, p_body_c, poly_viols, MSG_FORK);
     Ok(())
 }
 
@@ -470,16 +434,7 @@ fn check_lambda_lin(
         .unwrap_or(&[])
         .iter()
         .copied()
-        .find(|&pv| c.state[pv.index()])
-        .or_else(|| {
-            sub.fixed
-                .consumed_param_indices
-                .iter()
-                .chain(&sub.fixed.returned_param_indices)
-                .copied()
-                .find(|&pidx| pidx >= cap_off)
-                .map(|pidx| creg.params[pidx])
-        });
+        .find(|&pv| c.state[pv.index()]);
     if let Some(pv) = bad_cap {
         return Err(c.err(pv, MSG_LAM_CAP));
     }

@@ -427,7 +427,7 @@ pub(crate) fn rid_idx(r: RegionId) -> usize {
 
 /// Checks whether a candidate multi-call/loop host group can safely lower
 /// `State`-bearing slots/results without synthesizing sentinels or widening.
-/// Returns `(has_conflict, carries_pure_state_slot)`.
+/// Returns `true` when the group has a state-linearity conflict and must be kept.
 pub(crate) fn check_group_state_slots(
     module: &ZirModule,
     lambdas: &[LambdaInfo],
@@ -436,18 +436,17 @@ pub(crate) fn check_group_state_slots(
     members: &[u32],
     calls: &[TailCallSite],
     needs_sentinels: bool,
-) -> (bool, bool) {
+) -> bool {
     use crate::contify_lower::{group_results_risky, record_slot_ty};
 
-    if needs_sentinels && group_results_risky(module, lambdas, host_region, members, calls) {
-        return (true, false);
+    if needs_sentinels && group_results_risky(module, host_region) {
+        return true;
     }
     let max_slots = members
         .iter()
         .map(|&m| real_slots[m as usize].len())
         .max()
         .unwrap_or(0);
-    let mut carries_state = false;
     for slot in 0..max_slots {
         let (mut first_ty, mut all_present, mut flags) = (None, true, (false, false, true));
         for &m in members {
@@ -476,9 +475,8 @@ pub(crate) fn check_group_state_slots(
         }
         let (any_state, any_unk, all_eq) = flags;
         if any_unk || (any_state && (needs_sentinels || !all_present || !all_eq)) {
-            return (true, false);
+            return true;
         }
-        carries_state |= any_state;
     }
-    (false, carries_state)
+    false
 }

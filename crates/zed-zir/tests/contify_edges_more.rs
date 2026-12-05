@@ -447,9 +447,9 @@ fn heterogeneous_mutual_slots_sentinels_and_all_entry_loop_with_no_direct_exit()
         }
     }
 
-    // 4. Nested `ThetaLoop` (pure `Int` params) inside a branch of an outer pure
-    //    `State(p1)` `GammaJoin` (producing `State(p1)` on loop exit to tail-call `j1`)
-    //    exercises `ancestor_carries_state`: declined cleanly and validates.
+    // 4. Nested pure-`Int` `ThetaLoop` inside a branch of an outer `State(p1)` `GammaJoin`:
+    //    outer join has `has_direct_exit == true` (declined by `check_group_state_slots`),
+    //    while inner `ThetaLoop` contifies cleanly (`theta_loops_created == 1, lambdas_kept == 2`).
     let mut b4 = ModuleBuilder::new();
     let fn_gen_st = EdgeFact::typed(ZirType::Function {
         params: Vec::new(),
@@ -605,7 +605,10 @@ fn heterogeneous_mutual_slots_sentinels_and_all_entry_loop_with_no_direct_exit()
     b4.set_region_results(r4, &gt4)?;
     let m4 = b4.finish();
     validate_module(&m4)?;
-    let (after4, _) = contify_module(&m4)?;
+    let (after4, stats4) = contify_module(&m4)?;
+    assert_eq!(stats4.theta_loops_created, 1);
+    assert_eq!(stats4.lambdas_contified, 1);
+    assert_eq!(stats4.lambdas_kept, 2);
     validate_module(&after4)?;
     Ok(())
 }

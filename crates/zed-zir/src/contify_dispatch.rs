@@ -26,6 +26,15 @@ impl Rewriter<'_> {
                 let wrapped = self.emit_exit_for_direct(dst_region, vals, wrap_exit, span);
                 self.set_region_results(dst_region, &wrapped);
             }
+            RegionFinish::WrapExit {
+                dst_region,
+                wrap_steps,
+                span,
+                next,
+            } => {
+                let wrapped = self.wrap_direct_chain(dst_region, vals, &wrap_steps, span);
+                self.apply_region_finish(*next, wrapped);
+            }
             RegionFinish::RotateThetaBodyResults {
                 theta_body,
                 outer_count,
@@ -77,7 +86,9 @@ impl Rewriter<'_> {
                     let target = members[0];
                     let lam = self.planned.flow.lambdas[target as usize];
                     let bindings = self.collect_lambda_real_bindings(target, &slot_vals);
-                    self.push_region_frame(lam.body, dst_region, true, outer_exit, bindings, next);
+                    let (m_exit, wrap_steps) = self.peel_exit_for_region(lam.body, outer_exit);
+                    let fin = RegionFinish::wrap_if_needed(dst_region, wrap_steps, span, next);
+                    self.push_region_frame(lam.body, dst_region, true, m_exit, bindings, fin);
                     return;
                 }
                 self.emit_join_dispatch_gamma(
@@ -91,16 +102,20 @@ impl Rewriter<'_> {
                     next,
                 );
             }
-            HostGroupKind::ThetaLoop if !has_direct => self.push_theta_loop(
-                group_id,
-                dst_region,
-                tag_val,
-                0,
-                slot_vals,
-                outer_exit,
-                span,
-                DeliverTarget::Finish(Box::new(next)),
-            ),
+            HostGroupKind::ThetaLoop if !has_direct => {
+                let (p_exit, wrap_steps) = self.peel_exit_for_group(group_id, outer_exit);
+                let fin = RegionFinish::wrap_if_needed(dst_region, wrap_steps, span, next);
+                self.push_theta_loop(
+                    group_id,
+                    dst_region,
+                    tag_val,
+                    0,
+                    slot_vals,
+                    p_exit,
+                    span,
+                    DeliverTarget::Finish(Box::new(fin)),
+                );
+            }
             HostGroupKind::ThetaLoop => self.emit_guarded_loop_entry(
                 group_id,
                 dst_region,
@@ -175,14 +190,14 @@ impl Rewriter<'_> {
         for (m, br, m_slots) in member_brs.into_iter().rev() {
             let lam = self.planned.flow.lambdas[m as usize];
             let bindings = self.collect_lambda_real_bindings(m, &m_slots);
-            self.push_region_frame(
-                lam.body,
+            let (m_exit, wrap_steps) = self.peel_exit_for_region(lam.body, outer_exit);
+            let fin = RegionFinish::wrap_if_needed(
                 br,
-                true,
-                outer_exit,
-                bindings,
+                wrap_steps,
+                span,
                 RegionFinish::SetResults { dst_region: br },
             );
+            self.push_region_frame(lam.body, br, true, m_exit, bindings, fin);
         }
         if let Some((br0, ret_vals)) = direct_br {
             self.stack
@@ -235,41 +250,49 @@ impl Rewriter<'_> {
             deliver: DeliverTarget::Finish(Box::new(next)),
         }));
 
-        let loop_state_val = if multi_state {
-            let one = self.emit_const(
-                br_loop,
-                ConstVal::Int(Int::from(1)),
-                EdgeFact::typed(ZirType::Int),
-                span,
-            );
-            Some(self.emit_prim(
-                br_loop,
-                PrimOp::Sub,
-                &[p_loop[direct_vals.len()], one],
-                EdgeFact::typed(ZirType::Int),
-                span,
-            ))
-        } else {
-            None
-        };
+        let loop_state_val = multi_state
+            .then(|| self.emit_loop_state_sub1(br_loop, p_loop[direct_vals.len()], span));
         let slot_offset = direct_vals.len() + usize::from(multi_state);
+        let (p_exit, wrap_steps) = self.peel_exit_for_group(group_id, outer_exit);
+        let loop_fin = RegionFinish::wrap_if_needed(
+            br_loop,
+            wrap_steps,
+            span,
+            RegionFinish::SetResults {
+                dst_region: br_loop,
+            },
+        );
         self.push_theta_loop(
             group_id,
             br_loop,
             loop_state_val,
             0,
             p_loop[slot_offset..].to_vec(),
-            outer_exit,
+            p_exit,
             span,
-            DeliverTarget::Finish(Box::new(RegionFinish::SetResults {
-                dst_region: br_loop,
-            })),
+            DeliverTarget::Finish(Box::new(loop_fin)),
         );
         self.stack
             .push(WorkFrame::Finish(FinishFrame::DeliverDirectBranch {
                 dst_region: br_direct,
                 vals: p_direct[..direct_vals.len()].to_vec(),
             }));
+    }
+
+    fn emit_loop_state_sub1(&mut self, br_loop: RegionId, raw: ValueId, span: Span) -> ValueId {
+        let one = self.emit_const(
+            br_loop,
+            ConstVal::Int(Int::from(1)),
+            EdgeFact::typed(ZirType::Int),
+            span,
+        );
+        self.emit_prim(
+            br_loop,
+            PrimOp::Sub,
+            &[raw, one],
+            EdgeFact::typed(ZirType::Int),
+            span,
+        )
     }
 
     fn emit_loop_entry_pred(

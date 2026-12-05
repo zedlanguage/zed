@@ -31,12 +31,13 @@ pub(super) const MSG_OPAQUE_FN_STATE: &str =
 pub(super) const MSG_ESC_LAM_SIG: &str =
     "escaping lambda carrying or matching State must have concrete matching Function type";
 pub(super) const MSG_BAD_OUT: &str = "port call state output must have type State(port)";
-pub(super) const MSG_STATE_ORIGIN: &str =
-    "linear port state token cannot originate from a Prim, Lambda, Const, or port data output";
+pub(super) const MSG_STATE_ORIGIN: &str = "linear port state token cannot originate from a Prim, Lambda, Const, ElseHandler atom, or port data output";
 pub(super) const MSG_FORK: &str =
     "linear port state token consumed more than once on an executable path";
 pub(super) const MSG_ROOT_DUP: &str =
     "root Unit port state token minted more than once on an executable path";
+pub(super) const MSG_ROOT_MULTI: &str = "called function mints root port state tokens for more than one port \
+     (mint in the uncalled entry function, or use one function per port)";
 pub(super) const MSG_ALIAS_CHILD: &str =
     "aliased linear port state token consumed twice in child region";
 pub(super) const MSG_RET_USED: &str = "region returns an already-consumed linear port state token";
@@ -224,6 +225,40 @@ impl LinCtx<'_> {
             self.record_poly_viol(poly_viols, v, reason);
         }
     }
+
+    fn consume_poly_all(
+        self,
+        consumed: &mut FastHashSet<LinearToken>,
+        mut toks: FastHashSet<LinearToken>,
+        poly_viols: &mut [Option<PortViolation>],
+        reason: &'static str,
+    ) {
+        if consumed.is_empty() {
+            *consumed = toks;
+            return;
+        }
+        if toks.len() > consumed.len() {
+            std::mem::swap(consumed, &mut toks);
+        }
+        for tok in toks {
+            if !consumed.insert(tok)
+                && let LinearToken::Val(v) = tok
+            {
+                self.record_poly_viol(poly_viols, v, reason);
+            }
+        }
+    }
+}
+
+pub(super) fn union_sets(dst: &mut FastHashSet<LinearToken>, mut src: FastHashSet<LinearToken>) {
+    if dst.is_empty() {
+        *dst = src;
+        return;
+    }
+    if src.len() > dst.len() {
+        std::mem::swap(dst, &mut src);
+    }
+    dst.extend(src);
 }
 
 pub(super) fn build_token_summary(

@@ -109,7 +109,7 @@ impl ExitTable {
 }
 
 #[derive(Clone, Copy)]
-enum WrapStep {
+pub(crate) enum WrapStep {
     Enter(u32),
     Loop(u32),
 }
@@ -367,7 +367,7 @@ impl Rewriter<'_> {
         out
     }
 
-    fn wrap_direct_chain(
+    pub(crate) fn wrap_direct_chain(
         &mut self,
         dst_region: RegionId,
         mut vals: Vec<ValueId>,
@@ -435,41 +435,22 @@ pub(crate) fn vid_idx(v: ValueId) -> usize {
     v.index()
 }
 
-/// Returns `true` when any result of `host_region`, member bodies, or group
-/// tail calls has a `State`-bearing or `Unknown` type (unsafe for sentinels).
-pub(crate) fn group_results_risky(
-    module: &crate::ir::ZirModule,
-    lambdas: &[crate::contify::LambdaInfo],
-    host_region: RegionId,
-    members: &[u32],
-    calls: &[crate::contify::TailCallSite],
-) -> bool {
+/// Returns `true` when any result of `host_region` has a `State`-bearing or
+/// `Unknown` type (invalid for sentinel widening on `ThetaLoop`/`has_direct_exit`).
+///
+/// On every validated module, member body results and tail-call outputs share the
+/// same port-state class as `host_region.results`, so checking `host_region` is
+/// both necessary and sufficient.
+pub(crate) fn group_results_risky(module: &crate::ir::ZirModule, host_region: RegionId) -> bool {
     use crate::validate_ports::state_graph::type_has_state;
 
-    let risky = |v: ValueId| {
-        module
-            .edge_fact(v)
-            .is_none_or(|f| f.ty == ZirType::Unknown || type_has_state(&f.ty))
-    };
-    let host_risky = module
-        .regions
-        .get(host_region)
-        .is_some_and(|r| r.results.iter().copied().any(risky));
-    let body_risky = members.iter().any(|&m| {
-        module
-            .regions
-            .get(lambdas[m as usize].body)
-            .is_some_and(|r| r.results.iter().copied().any(risky))
-    });
-    let call_risky = calls.iter().any(|c| {
-        module
-            .node_outputs(c.apply_node)
-            .unwrap_or(&[])
-            .iter()
-            .copied()
-            .any(risky)
-    });
-    host_risky || body_risky || call_risky
+    module.regions.get(host_region).is_some_and(|r| {
+        r.results.iter().copied().any(|v| {
+            module
+                .edge_fact(v)
+                .is_none_or(|f| f.ty == ZirType::Unknown || type_has_state(&f.ty))
+        })
+    })
 }
 
 /// Records one formal or call-site argument type into `(any_state, any_unk, all_eq)`.

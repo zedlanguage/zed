@@ -409,11 +409,7 @@ fn reject_unsafe_state_groups(
     let single_site = compute_single_call_sites(flow, scc, skip_reason);
     let collected =
         collect_host_entries(module.regions.len(), flow.lambdas.len(), scc, place_regions);
-    let (host_entries, member_group, region_host) = (
-        collected.entries,
-        collected.member_group,
-        collected.region_host,
-    );
+    let (host_entries, member_group) = (collected.entries, collected.member_group);
     let (has_internal, ext_calls) =
         bucket_group_edges(&flow.tail_calls, &member_group, host_entries.len());
     let mut group_calls: Vec<Vec<TailCallSite>> = vec![Vec::new(); host_entries.len()];
@@ -422,9 +418,7 @@ fn reject_unsafe_state_groups(
             group_calls[t_gid as usize].push(call);
         }
     }
-    let mut needs_sent = vec![false; host_entries.len()];
-    let mut carries_state = vec![false; host_entries.len()];
-    let mut bad = vec![false; host_entries.len()];
+    let mut rejected_any = false;
     for (g_idx, &(host_region, ref members)) in host_entries.iter().enumerate() {
         let gid = u32::try_from(g_idx).unwrap_or(u32::MAX);
         let (kind, _, has_direct) = group_control_shape(
@@ -439,24 +433,17 @@ fn reject_unsafe_state_groups(
             host_region,
             members,
         );
-        needs_sent[g_idx] = kind == HostGroupKind::ThetaLoop || has_direct;
-        let (conflict, has_st) = check_group_state_slots(
+        let needs_sent = kind == HostGroupKind::ThetaLoop || has_direct;
+        let conflict = check_group_state_slots(
             module,
             &flow.lambdas,
             &real_slots,
             host_region,
             members,
             &group_calls[g_idx],
-            needs_sent[g_idx],
+            needs_sent,
         );
-        bad[g_idx] = conflict;
-        carries_state[g_idx] = !conflict && has_st;
-    }
-    let mut rejected_any = false;
-    for (g_idx, &(host_region, ref members)) in host_entries.iter().enumerate() {
-        let anc_bad = needs_sent[g_idx]
-            && ancestor_carries_state(flow, host_region, &region_host, &carries_state);
-        if bad[g_idx] || anc_bad {
+        if conflict {
             for &m in members {
                 skip_reason[m as usize] = Some(ContifySkipReason::ScopeConflict);
             }
@@ -464,22 +451,4 @@ fn reject_unsafe_state_groups(
         }
     }
     rejected_any
-}
-
-fn ancestor_carries_state(
-    flow: &FlowAnalysis,
-    host_region: RegionId,
-    region_host: &DenseMap<RegionId, u32>,
-    carries_state: &[bool],
-) -> bool {
-    let mut cur = flow.hierarchy.parent_region[rid_idx(host_region)];
-    while let Some(r) = cur {
-        if let Some(&gid) = region_host.get(r)
-            && carries_state[gid as usize]
-        {
-            return true;
-        }
-        cur = flow.hierarchy.parent_region[rid_idx(r)];
-    }
-    false
 }

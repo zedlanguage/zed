@@ -151,7 +151,7 @@ impl Rewriter<'_> {
     }
 
     pub(crate) fn step_return(&mut self, rf: RegionFrame, nid: NodeId, span: Span) {
-        if !rf.inlined && !rf.tail_handled && self.exits.is_direct(rf.exit_id) {
+        if !rf.inlined && !rf.tail_handled && !rf.in_capture && self.exits.is_direct(rf.exit_id) {
             let ins = self.map_node_inputs(nid);
             let res = self.builder.emit_return(rf.dst_region, &ins, span);
             self.record(res, NodeId(0));
@@ -287,7 +287,17 @@ impl Rewriter<'_> {
         let real_args = self.collect_real_args(target, raw_args);
         if self.planned.groups[gid as usize].single_entry == Some((nid, state_idx)) {
             let dst = rf.dst_region;
-            let outer_exit = rf.exit_id;
+            let (peeled_exit, wrap_steps) = self.peel_exit_for_group(gid, rf.exit_id);
+            let deliver = if wrap_steps.is_empty() {
+                DeliverTarget::ParentTail
+            } else {
+                DeliverTarget::Finish(Box::new(RegionFinish::WrapExit {
+                    dst_region: dst,
+                    wrap_steps,
+                    span,
+                    next: Box::new(RegionFinish::ReturnToParent),
+                }))
+            };
             rf.tail_handled = true;
             self.stack.push(WorkFrame::LowerRegion(rf));
             self.push_theta_loop(
@@ -296,9 +306,9 @@ impl Rewriter<'_> {
                 None,
                 state_idx,
                 real_args,
-                outer_exit,
+                peeled_exit,
                 span,
-                DeliverTarget::ParentTail,
+                deliver,
             );
             return;
         }

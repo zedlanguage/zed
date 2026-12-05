@@ -4,19 +4,21 @@
 //! allocated heap bytes) across:
 //! 1. Deep tail-lambda chain (`L_0 <- L_1 <- ... <- L_{n-1}`)
 //! 2. `n`-arm `Gamma` dispatching to a shared join-point lambda (L2.9a)
-//! 3. `n`-stage diamond join chain (proving zero `2^n` exponential blowup)
+//! 3. `n`-stage diamond join chain (with and without `mod_has_state == true`)
 //! 4. `n`-node mutually tail-recursive SCC ring (`L_0 -> L_1 -> ... -> L_{n-1} -> L_0`)
+//! 5. `n` chained exit-branch self-recursive loops (`R10-U5`, with and without state)
+//! 6. Quadratic negative control proving the PMU scaling harness can fail
 
 use std::error::Error;
 use std::hint::black_box;
 
-use zed_benchkit::{CountingAllocator, ScalingReport, check_scaling};
+use zed_benchkit::{BenchError, CountingAllocator, ScalingReport, check_scaling};
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    ApplyTarget, ConstVal, EdgeFact, ModuleBuilder, NodeKind, ParamSpec, PrimOp, RegionKind,
-    ZirError, ZirModule, ZirType, contify_module, plan_module_rc, validate_module,
+    ApplyTarget, ConstVal, EdgeFact, ModuleBuilder, NodeKind, ParamSpec, PortOp, PrimOp,
+    RegionKind, ZirError, ZirModule, ZirType, contify_module, plan_module_rc, validate_module,
     verify_rc_balance,
 };
 
@@ -323,6 +325,161 @@ fn build_mutual_scc_ring_res(n: usize) -> Result<ZirModule, ZirError> {
     Ok(b.finish())
 }
 
+fn add_state_helper(b: &mut ModuleBuilder, interner: &mut Interner) -> Result<(), ZirError> {
+    let syn = Span::synthetic();
+    let io = interner.intern("io");
+    let st_f = EdgeFact::typed(ZirType::State(io));
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let (_, sr, sp) = b.begin_function(
+        interner.intern("state_side"),
+        &[ParamSpec::new(st_f.clone())],
+        false,
+        syn,
+    )?;
+    let (_, c1) = b.emit_const(sr, ConstVal::Int(Int::from(1)), int_f, syn)?;
+    let (_, out) = b.emit_port_call(
+        sr,
+        io,
+        PortOp::Push,
+        &[sp[0], c1],
+        std::slice::from_ref(&st_f),
+        syn,
+    )?;
+    b.set_region_results(sr, &out)?;
+    Ok(())
+}
+
+/// Builds `n` sequential self-recursive loops `L_0 -> L_1 -> ... -> L_{n-1}` where `L_{k+1}`
+/// is defined in, and tail-called from, the exit branch of `L_k` (`R10-U5` / `R10-E2`).
+fn build_chained_exit_loops_res(n: usize, with_state: bool) -> Result<ZirModule, ZirError> {
+    let mut interner = Interner::new();
+    let syn = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let unk_f = EdgeFact::unknown();
+
+    let mut b = ModuleBuilder::new();
+    if with_state {
+        add_state_helper(&mut b, &mut interner)?;
+    }
+    let (fid, r0, ps) = b.begin_function(
+        interner.intern("chained_exit_loops"),
+        &[
+            ParamSpec::new(bool_f.clone()),
+            ParamSpec::new(int_f.clone()),
+        ],
+        true,
+        syn,
+    )?;
+    b.set_entry(fid);
+
+    let mut host = r0;
+    let mut cur_arg = ps[1];
+    let mut stages = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (lr, lp) = b.create_region(
+            RegionKind::Lambda,
+            &[ParamSpec::new(unk_f.clone()), ParamSpec::new(int_f.clone())],
+        )?;
+        let (b_rec, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let (_, c1) = b.emit_const(b_rec, ConstVal::Int(Int::from(1)), int_f.clone(), syn)?;
+        let (_, inc) = b.emit_prim(b_rec, PrimOp::Add, &[lp[1], c1], int_f.clone(), syn)?;
+        let (_, rc) = b.emit_apply(
+            b_rec,
+            ApplyTarget::Indirect,
+            &[lp[0], lp[0], inc],
+            std::slice::from_ref(&int_f),
+            syn,
+        )?;
+        b.set_region_results(b_rec, &rc)?;
+        let (b_exit, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        stages.push((host, cur_arg, lr, b_rec, b_exit));
+        host = b_exit;
+        cur_arg = lp[1];
+    }
+    b.set_region_results(host, &[cur_arg])?;
+
+    for &(host_r, arg_v, lr, b_rec, b_exit) in stages.iter().rev() {
+        let (_, g) = b.emit_gamma(
+            lr,
+            ps[0],
+            &[],
+            &[b_rec, b_exit],
+            std::slice::from_ref(&int_f),
+            syn,
+        )?;
+        b.set_region_results(lr, &g)?;
+        let (_, lv) = b.emit_lambda(host_r, lr, 2, 1, &[], unk_f.clone(), syn)?;
+        let (_, entry) = b.emit_apply(
+            host_r,
+            ApplyTarget::Indirect,
+            &[lv, lv, arg_v],
+            std::slice::from_ref(&int_f),
+            syn,
+        )?;
+        b.set_region_results(host_r, &entry)?;
+    }
+    Ok(b.finish())
+}
+
+fn build_diamond_join_with_state_res(n: usize) -> Result<ZirModule, ZirError> {
+    let mut interner = Interner::new();
+    let syn = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let fn_f = EdgeFact::typed(ZirType::Function {
+        params: vec![ZirType::Int],
+        results: vec![ZirType::Int],
+    });
+    let mut b = ModuleBuilder::new();
+    add_state_helper(&mut b, &mut interner)?;
+    let (fid, r0, ps) = b.begin_function(
+        interner.intern("diamond_state_chain"),
+        &[
+            ParamSpec::new(bool_f.clone()),
+            ParamSpec::new(int_f.clone()),
+        ],
+        true,
+        syn,
+    )?;
+    b.set_entry(fid);
+    let (base_r, bp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(int_f.clone())])?;
+    b.set_region_results(base_r, &[bp[0]])?;
+    let (_, mut next_v) = b.emit_lambda(r0, base_r, 1, 1, &[], fn_f.clone(), syn)?;
+    for _ in 1..n {
+        let (lr, lp) = b.create_region(
+            RegionKind::Lambda,
+            &[
+                ParamSpec::new(int_f.clone()),
+                ParamSpec::new(bool_f.clone()),
+                ParamSpec::new(fn_f.clone()),
+            ],
+        )?;
+        let mut brs = Vec::with_capacity(2);
+        for k in 1..=2i64 {
+            let (br, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+            let (_, ck) = b.emit_const(br, ConstVal::Int(Int::from(k)), int_f.clone(), syn)?;
+            let (_, ak) = b.emit_prim(br, PrimOp::Add, &[lp[0], ck], int_f.clone(), syn)?;
+            let (_, rk) = b.emit_apply(
+                br,
+                ApplyTarget::Indirect,
+                &[lp[2], ak],
+                std::slice::from_ref(&int_f),
+                syn,
+            )?;
+            b.set_region_results(br, &rk)?;
+            brs.push(br);
+        }
+        let (_, g) = b.emit_gamma(lr, lp[1], &[], &brs, std::slice::from_ref(&int_f), syn)?;
+        b.set_region_results(lr, &g)?;
+        let (_, lv) = b.emit_lambda(r0, lr, 1, 1, &[ps[0], next_v], fn_f.clone(), syn)?;
+        next_v = lv;
+    }
+    let (_, call) = b.emit_apply(r0, ApplyTarget::Indirect, &[next_v, ps[1]], &[int_f], syn)?;
+    b.set_region_results(r0, &call)?;
+    Ok(b.finish())
+}
+
 fn unwrap_mod(res: Result<ZirModule, ZirError>) -> ZirModule {
     assert!(res.is_ok());
     res.unwrap_or_else(|_| ZirModule::new())
@@ -390,5 +547,48 @@ fn zir_contify_scaling_suite() -> TestRes {
         |m| run_and_check(m, 1),
     )?;
     assert_preferred(&rep_scc);
+
+    let rep_chained = check_scaling(
+        "zir_contify_chained_exit_loops",
+        60,
+        3,
+        |n| (n, unwrap_mod(build_chained_exit_loops_res(n, false))),
+        |(n, m)| run_and_check(m, *n),
+    )?;
+    assert_preferred(&rep_chained);
+
+    let rep_chained_state = check_scaling(
+        "zir_contify_chained_exit_loops_with_state",
+        60,
+        3,
+        |n| (n, unwrap_mod(build_chained_exit_loops_res(n, true))),
+        |(n, m)| run_and_check(m, *n),
+    )?;
+    assert_preferred(&rep_chained_state);
+
+    let rep_diamond_state = check_scaling(
+        "zir_contify_diamond_join_with_state",
+        100,
+        3,
+        |n| unwrap_mod(build_diamond_join_with_state_res(n)),
+        |m| run_and_check(m, 0),
+    )?;
+    assert_preferred(&rep_diamond_state);
+
+    let neg = check_scaling(
+        "zir_contify_quad_neg_ctrl",
+        60,
+        3,
+        |n| (n, unwrap_mod(build_deep_tail_chain_res(n))),
+        |(n, m)| {
+            for _ in 0..(*n / 15) {
+                run_and_check(m, 0);
+            }
+        },
+    );
+    assert!(
+        matches!(neg, Err(BenchError::WorkLimitExceeded { .. })),
+        "quadratic negative control must exceed PMU hard cap, got {neg:?}"
+    );
     Ok(())
 }

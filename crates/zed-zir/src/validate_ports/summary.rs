@@ -10,9 +10,8 @@ use zed_ds::Id;
 use zed_intern::SymId;
 
 use super::linearity::summarize_region;
-use super::state_graph::{
-    CallableIndex, is_concrete_non_state, is_non_token_output, is_state_value_ty,
-};
+use super::state_graph::{CallableIndex, is_concrete_non_state, is_state_value_ty};
+use super::type_check::mark_initial_non_token_origins;
 use super::{LinearToken, MSG_LAM_OUTER, RegionStateSummary, is_root_unit_const, port_err};
 use crate::error::ZirError;
 use crate::facts::ZirType;
@@ -50,6 +49,8 @@ pub(super) struct PolySlotAssign<'a> {
 pub(super) struct CallableSummary<'a> {
     pub(super) param_slots: Vec<SlotClass<'a>>,
     pub(super) result_slots: Vec<SlotClass<'a>>,
+    /// Distinct ports minted by this callable or its callees, sorted and capped at 2
+    /// (a call site refuses any callee minting `> 1` port via `MSG_ROOT_MULTI`).
     pub(super) root_minted_ports: Vec<SymId>,
 }
 
@@ -91,13 +92,7 @@ impl<'a> ParametricSolver<'a> {
                 cls_concrete_non_state[i] = true;
             }
         }
-        for (nid, _) in m.nodes.iter_enumerated() {
-            for (slot, &ov) in m.node_outputs(nid).unwrap_or(&[]).iter().enumerate() {
-                if !cls_fixed_state[ov.index()] && is_non_token_output(m, nid, slot) {
-                    cls_concrete_non_state[ov.index()] = true;
-                }
-            }
-        }
+        mark_initial_non_token_origins(m, &cls_fixed_state, &mut cls_concrete_non_state);
         let state = cls_fixed_state.to_vec();
         let mut summaries = Vec::new();
         summaries.resize_with(idx.callables.len(), CallableSummary::default);
@@ -208,8 +203,12 @@ impl<'a> ParametricSolver<'a> {
         }
         scc_minted.sort_unstable();
         scc_minted.dedup();
+        // Call sites refuse callees minting > 1 port (`MSG_ROOT_MULTI`), so keeping <= 2
+        // witnesses makes per-member copies and call-site replays `O(1)`.
+        scc_minted.truncate(2);
         let recheck = !scc_minted.is_empty() && self.scc_has_internal_call(scc_idx, &comp);
         self.store_scc_summaries(scc_idx, &comp, poly_assign, scc_minted);
+        // Member visit order affects which error fires first, never the rejected module set.
         if recheck {
             let mut viols = std::mem::take(&mut self.scc_poly_violations[scc_idx]);
             let res = self.summarize_scc_regions(&comp, &mut viols);
@@ -405,6 +404,9 @@ impl<'a> ParametricSolver<'a> {
                 }
             }
         } else if matches!(target, ApplyTarget::Indirect) {
+            if let Some(&cv) = ins.first() {
+                self.mark_concrete_non_state(cv);
+            }
             let fn_sig = ins
                 .first()
                 .and_then(|&cv| match self.m.edge_fact(cv).map(|f| &f.ty) {

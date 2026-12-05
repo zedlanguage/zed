@@ -6,12 +6,11 @@ use zed_span::Span;
 
 use crate::builder::{ModuleBuilder, ParamSpec};
 use crate::contify::{PlannedContify, rid_idx};
-use crate::contify_flow::ValFlow;
-use crate::contify_lower::{ExitId, ExitSpec, ExitTable, vid_idx};
-use crate::contify_meta::ContifyMetaIndex;
+use crate::contify_lower::{ExitId, ExitSpec, ExitTable, WrapStep, vid_idx};
+use crate::contify_meta::{ContifyMetaIndex, TailReachIndex};
 use crate::contify_region_ops::{make_param_specs, pair_params};
 use crate::error::ZirError;
-use crate::facts::{EdgeFact, ZirType};
+use crate::facts::EdgeFact;
 use crate::ir::{
     ApplyTarget, ConstVal, ElseArm, FuncId, Node, NodeId, NodeKind, Region, RegionId, RegionKind,
     ValueId, ZirModule,
@@ -42,6 +41,7 @@ pub(crate) struct Rewriter<'a> {
     pub(crate) undo: Vec<(ValueId, Option<ValueId>)>,
     pub(crate) stack: Vec<WorkFrame>,
     pub(crate) meta: ContifyMetaIndex,
+    pub(crate) tail_reach: TailReachIndex,
     pub(crate) pending_kps: Vec<(usize, ValueId)>,
 }
 
@@ -115,6 +115,7 @@ pub(crate) struct RegionFrame {
     pub(crate) nodes: Vec<NodeId>,
     pub(crate) cursor: usize,
     pub(crate) inlined: bool,
+    pub(crate) in_capture: bool,
     pub(crate) exit_id: ExitId,
     pub(crate) entered: bool,
     pub(crate) undo_mark: usize,
@@ -133,6 +134,12 @@ pub(crate) enum RegionFinish {
         dst_region: RegionId,
         wrap_exit: ExitId,
         span: Span,
+    },
+    WrapExit {
+        dst_region: RegionId,
+        wrap_steps: Vec<WrapStep>,
+        span: Span,
+        next: Box<RegionFinish>,
     },
     RotateThetaBodyResults {
         theta_body: RegionId,
@@ -193,6 +200,7 @@ impl<'a> Rewriter<'a> {
             undo: Vec::new(),
             stack: Vec::new(),
             meta: ContifyMetaIndex::build(src),
+            tail_reach: TailReachIndex::build(src, planned),
             pending_kps: Vec::new(),
         })
     }
@@ -287,32 +295,6 @@ impl<'a> Rewriter<'a> {
         }
     }
 
-    pub(crate) fn is_contified_lambda_val(&self, old: ValueId) -> bool {
-        if let ValFlow::Lambda(l) = self.planned.flow.val_flow[vid_idx(old)] {
-            self.planned.plan.entries[l as usize].1.is_contified()
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn map_or_unit(
-        &mut self,
-        old: ValueId,
-        dst_region: RegionId,
-        span: Span,
-    ) -> ValueId {
-        if self.is_contified_lambda_val(old) {
-            self.emit_const(
-                dst_region,
-                ConstVal::Unit,
-                EdgeFact::typed(ZirType::Unit),
-                span,
-            )
-        } else {
-            self.map_val(old)
-        }
-    }
-
     fn rewrite_all_functions(&mut self) {
         for (fid, func) in self.src.funcs.iter_enumerated() {
             let new_fid = self.func_map[fid.index()];
@@ -372,12 +354,21 @@ impl<'a> Rewriter<'a> {
             .liveness
             .region(src_region)
             .map_or_else(Vec::new, |r| r.node_order.clone());
+        let in_capture = inlined
+            || !self.exits.is_direct(exit_id)
+            || matches!(
+                finish,
+                RegionFinish::WrapExit { .. }
+                    | RegionFinish::SetElseBodyResults { .. }
+                    | RegionFinish::DispatchHostGroup { .. }
+            );
         self.stack.push(WorkFrame::LowerRegion(RegionFrame {
             src_region,
             dst_region,
             nodes,
             cursor: 0,
             inlined,
+            in_capture,
             exit_id,
             entered: false,
             undo_mark: 0,

@@ -305,13 +305,16 @@ impl ParametricSolver<'_> {
             }
         } else if matches!(target, ApplyTarget::Indirect) {
             let mut fn_sig = None;
-            if let Some(&cv) = ins.first()
-                && let Some(f) = self.m.edge_fact(cv)
-            {
-                if let ZirType::Function { params, results } = &f.ty {
-                    fn_sig = Some((params.as_slice(), results.as_slice()));
-                } else if fn_type_has_state(&f.ty) {
+            if let Some(&cv) = ins.first() {
+                if self.state[cv.index()] {
                     return Err(port_err(rid, nid, cv, MSG_OPAQUE_FN_STATE));
+                }
+                if let Some(f) = self.m.edge_fact(cv) {
+                    if let ZirType::Function { params, results } = &f.ty {
+                        fn_sig = Some((params.as_slice(), results.as_slice()));
+                    } else if fn_type_has_state(&f.ty) {
+                        return Err(port_err(rid, nid, cv, MSG_OPAQUE_FN_STATE));
+                    }
                 }
             }
             let (params, results) = fn_sig.unwrap_or((&[], &[]));

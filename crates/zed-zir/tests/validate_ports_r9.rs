@@ -30,6 +30,8 @@ type TestRes = Result<(), Box<dyn Error>>;
 
 const ORIGIN: &str = "cannot originate from";
 const ESC_SIG: &str = "escaping lambda carrying or matching State";
+const BAD_IN: &str = "port call input 0";
+const BAD_OUT: &str = "port call state output";
 
 fn sp() -> Span {
     Span::synthetic()
@@ -194,8 +196,14 @@ fn r9_u1_mixed_union_state_casts_across_all_transfer_forms_rejected_all_three() 
             (u_st.clone(), st.clone(), "union_to_state"),
             (st.clone(), u_st.clone(), "state_to_union"),
         ] {
+            let needle =
+                if kind == 1 || (kind >= 4 && matches!(tag, "union_to_int" | "state_to_union")) {
+                    BAD_OUT
+                } else {
+                    BAD_IN
+                };
             let m = build_cast_via(&mut i, kind, src, dst)?;
-            assert_rejected_all_three(&m, &i, "", &format!("{tag}_kind={kind}"))?;
+            assert_rejected_all_three(&m, &i, needle, &format!("{tag}_kind={kind}"))?;
         }
     }
     Ok(())
@@ -210,8 +218,9 @@ fn r9_u1_cross_port_relabeling_and_cross_scc_wrapper_rejected_all_three() -> Tes
     let st_net = ZirType::State(net);
     // 1. Direct & polymorphic cross-port casts across all 6 transfer kinds (A5a-A5c).
     for kind in 0..6u8 {
+        let needle = if kind == 1 { BAD_OUT } else { BAD_IN };
         let m = build_cast_via(&mut i, kind, st_io.clone(), st_net.clone())?;
-        assert_rejected_all_three(&m, &i, "", &format!("cross_port_kind={kind}"))?;
+        assert_rejected_all_three(&m, &i, needle, &format!("cross_port_kind={kind}"))?;
     }
     // 2. Direct PortCall(net, Push, [s_io: State(io), 7]) -> State(net) (A5d).
     for same in [true, false] {
@@ -264,7 +273,7 @@ fn r9_u1_cross_port_relabeling_and_cross_scc_wrapper_rejected_all_three() -> Tes
         if same {
             assert_accepted_all_three(&b.finish(), &i, "cross_scc_same_port_ctl")?;
         } else {
-            assert_rejected_all_three(&b.finish(), &i, "", "cross_scc_cross_port")?;
+            assert_rejected_all_three(&b.finish(), &i, BAD_IN, "cross_scc_cross_port")?;
         }
     }
     Ok(())
@@ -419,7 +428,12 @@ fn r9_u2_escaping_lambda_forged_result_and_poly_callee_non_token_rejected_all_th
         };
         b.set_region_results(mr, &[res])?;
         if expect_state {
-            assert_rejected_all_three(&b.finish(), &i, "", &format!("poly_mk_prim={use_prim}"))?;
+            assert_rejected_all_three(
+                &b.finish(),
+                &i,
+                BAD_OUT,
+                &format!("poly_mk_prim={use_prim}"),
+            )?;
         } else {
             assert_accepted_all_three(&b.finish(), &i, "poly_mk_int_ctl")?;
         }
@@ -749,7 +763,7 @@ fn r9_state_into_opaque_callee_undeclared_slot_via_poly_caller_rejected_all_thre
         if accept {
             assert_accepted_all_three(&b.finish(), &i, "m12_int_ctl")?;
         } else {
-            assert_rejected_all_three(&b.finish(), &i, "", "m12_state_opaque_undeclared")?;
+            assert_rejected_all_three(&b.finish(), &i, BAD_IN, "m12_state_opaque_undeclared")?;
         }
     }
     Ok(())

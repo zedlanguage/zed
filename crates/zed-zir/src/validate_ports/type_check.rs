@@ -9,7 +9,7 @@ use super::summary::{CallableSummary, ParametricSolver, PolySlotAssign, PortViol
 use super::{MSG_BAD_IN, MSG_ESC_LAM_SIG, MSG_STATE_ORIGIN, port_err};
 use crate::error::ZirError;
 use crate::facts::ZirType;
-use crate::ir::{NodeId, NodeKind, ValueId, ValueOrigin};
+use crate::ir::{NodeId, NodeKind, RegionKind, ValueId, ValueOrigin, ZirModule};
 
 /// Returns `true` iff `ty` contains a [`ZirType::Function`] (directly or nested
 /// inside `Union`, `Tuple`, `Record`, `Array`, `Map`, `Set`, or `Range`) whose
@@ -64,7 +64,7 @@ pub(super) fn state_slot_type_mismatch(val_ty: Option<&ZirType>, slot_ty: &ZirTy
 }
 
 /// Returns `true` iff any parameter or result type of a function signature (or
-/// nested `Function` signature inside it) is `Unknown`.
+/// nested `Function` / container inside it) is `Unknown`.
 pub(super) fn fn_sig_has_unknown(params: &[ZirType], results: &[ZirType]) -> bool {
     let mut stack: Vec<&ZirType> = params.iter().chain(results).collect();
     while let Some(cur) = stack.pop() {
@@ -77,10 +77,44 @@ pub(super) fn fn_sig_has_unknown(params: &[ZirType], results: &[ZirType]) -> boo
                 stack.extend(ps);
                 stack.extend(rs);
             }
+            ZirType::Array(inner) | ZirType::Set(inner) | ZirType::Range(inner) => {
+                stack.push(inner);
+            }
+            ZirType::Map(k, v) => {
+                stack.push(k);
+                stack.push(v);
+            }
+            ZirType::Tuple(elems) | ZirType::Union(elems) => stack.extend(elems),
+            ZirType::Record(fields) => stack.extend(fields.iter().map(|(_, t)| t)),
             _ => {}
         }
     }
     false
+}
+
+/// Marks non-token outputs (`Prim`, `Lambda`, `Const`, `PortCall` data results) and
+/// `ElseHandler` exception-atom parameters (`params[0]`) as concrete non-state roots
+/// when they are not already fixed-state values.
+pub(super) fn mark_initial_non_token_origins(
+    m: &ZirModule,
+    cls_fixed_state: &[bool],
+    cls_concrete_non_state: &mut [bool],
+) {
+    for (nid, _) in m.nodes.iter_enumerated() {
+        for (slot, &ov) in m.node_outputs(nid).unwrap_or(&[]).iter().enumerate() {
+            if !cls_fixed_state[ov.index()] && is_non_token_output(m, nid, slot) {
+                cls_concrete_non_state[ov.index()] = true;
+            }
+        }
+    }
+    for (_, reg) in m.regions.iter_enumerated() {
+        if reg.kind == RegionKind::ElseHandler
+            && let Some(&p0) = reg.params.first()
+            && !cls_fixed_state[p0.index()]
+        {
+            cls_concrete_non_state[p0.index()] = true;
+        }
+    }
 }
 
 /// Returns `true` iff two types have compatible `State`-bearing `Function` signatures.
@@ -109,8 +143,17 @@ pub(super) fn fn_state_types_compatible(a: &ZirType, b: &ZirType) -> bool {
                     }
                 }
             }
-            (ZirType::Union(ua), ZirType::Union(ub)) => {
-                if ua != ub {
+            (
+                ZirType::Union(_)
+                | ZirType::Array(_)
+                | ZirType::Set(_)
+                | ZirType::Range(_)
+                | ZirType::Map(_, _)
+                | ZirType::Tuple(_)
+                | ZirType::Record(_),
+                _,
+            ) => {
+                if ta != tb {
                     return false;
                 }
             }
@@ -176,6 +219,16 @@ impl<'a> ParametricSolver<'a> {
                     let rid = self.m.values.as_slice()[ov.index()].region;
                     return Err(port_err(rid, nid, ov, MSG_STATE_ORIGIN));
                 }
+            }
+        }
+        for (rid, reg) in self.m.regions.iter_enumerated() {
+            if reg.kind == RegionKind::ElseHandler
+                && let Some(&p0) = reg.params.first()
+                && (self.state[p0.index()]
+                    || self.m.edge_fact(p0).is_some_and(|f| type_has_state(&f.ty)))
+            {
+                let nid = reg.nodes.first().copied().unwrap_or(NodeId(0));
+                return Err(port_err(rid, nid, p0, MSG_STATE_ORIGIN));
             }
         }
         Ok(())
