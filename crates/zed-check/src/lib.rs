@@ -47,6 +47,7 @@ mod infer_step;
 pub mod interp;
 pub mod introspect;
 pub mod join;
+pub mod layout;
 pub mod lit;
 mod match_bind;
 mod match_check;

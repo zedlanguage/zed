@@ -64,6 +64,8 @@ mod keypath_hash;
 /// On-demand ZIR lineage maps and strictly opaque diagnostic origins.
 pub mod keypath_lineage;
 mod keypath_text;
+/// Hierarchical mixed static/dynamic `(Shape, Stride)` layout descriptors, GF(2) swizzle algebra, and Witness Catalog certification (`R6-02a/layout-facet`).
+pub mod layout;
 /// Canonical RVSDG `patch` & `splice` plans, domain pruning, validation, α-hashing, codec, lowering, and parity evaluation (`R4-01b/patch-splice`).
 pub mod patch;
 mod patch_codec;
@@ -210,6 +212,14 @@ pub use ir::{
 pub use keypath::{FactAddr, KeyPath, KeyStep, LineageTransform, OriginDescriptor, ValueKeyPath};
 pub use keypath_lineage::{
     ZirLineageEntry, ZirLineageMap, ZirOrigin, build_zir_lineage, value_fact_addr,
+};
+pub use layout::{
+    FlatLeaf, LayoutDim, LayoutDimVar, LayoutError, LayoutGf2Solve, LayoutMode, LayoutSwizzle,
+    LayoutTransformKind, MAX_LAYOUT_SWIZZLE_BITS, SwizzleSpec, ZirLayout, apply_gf2_masks,
+    blocked_product, certify_layout, coalesce, complement, compose, distribute,
+    eval_layout_linear_index, eval_layout_offset, flatten_leaves, logical_divide, remap_transpose,
+    solve_layout_gf2_stack, tile, verify_grid_bijection_equiv, verify_grid_injective, width_mask,
+    zipped_divide,
 };
 pub use patch::{
     DynamicDeltaEntry, DynamicPatchSpec, EvalFunctionOverlay, EvalFunctionSlot, PATCH_CODEC_MAGIC,
