@@ -39,6 +39,9 @@ pub const EMBEDDED_PRELUDE_CODEC_TEXT_SOURCE: &str =
 pub const EMBEDDED_PRELUDE_ALGEBRAS_SOURCE: &str =
     include_str!("../../../zed/prelude/algebras.zed");
 
+/// Embedded source of `zed/prelude/linalg.zed`.
+pub const EMBEDDED_PRELUDE_LINALG_SOURCE: &str = include_str!("../../../zed/prelude/linalg.zed");
+
 /// One compile-time embedded prelude unit descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EmbeddedPreludeUnit {
@@ -81,6 +84,11 @@ pub const EMBEDDED_PRELUDE_UNITS: &[EmbeddedPreludeUnit] = &[
         path: &["prelude", "algebras"],
         dotted: "prelude.algebras",
         source: EMBEDDED_PRELUDE_ALGEBRAS_SOURCE,
+    },
+    EmbeddedPreludeUnit {
+        path: &["prelude", "linalg"],
+        dotted: "prelude.linalg",
+        source: EMBEDDED_PRELUDE_LINALG_SOURCE,
     },
 ];
 

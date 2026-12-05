@@ -16,11 +16,12 @@ use zed_syntax::parse_module;
 fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     let mut interner = StringInterner::new();
     let loaded = load_embedded_prelude(&mut interner, 100);
-    assert_eq!(loaded.units.len(), 6);
+    assert_eq!(loaded.units.len(), 7);
     assert_eq!(loaded.units[2].dotted, "prelude.codec");
     assert_eq!(loaded.units[3].dotted, "prelude.codec_bin");
     assert_eq!(loaded.units[4].dotted, "prelude.codec_text");
     assert_eq!(loaded.units[5].dotted, "prelude.algebras");
+    assert_eq!(loaded.units[6].dotted, "prelude.linalg");
     for u in &loaded.units {
         assert!(
             u.parsed.errors.is_empty(),
@@ -45,6 +46,13 @@ fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     let bin_width_bytes = interner.intern("bin_width_bytes");
     let text_endian_tag = interner.intern("text_endian_tag");
     let alg_f_sqrt = interner.intern("alg_f_sqrt");
+    let la_sqrt = interner.intern("la_sqrt");
+    let linalg_err = interner.intern("LinalgError");
+    let diag_struct = interner.intern("Diagonal");
+    let spd_struct = interner.intern("Spd");
+    let matmul_fn = interner.intern("matmul");
+    let solve_fn = interner.intern("solve");
+    let cross7_fn = interner.intern("cross7");
     let complex_ty = interner.intern("Complex");
     let quat_ty = interner.intern("Quat");
     let oct_ty = interner.intern("Oct");
@@ -80,6 +88,13 @@ fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     assert!(!loaded.contains_public_value(bin_width_bytes));
     assert!(!loaded.contains_public_value(text_endian_tag));
     assert!(!loaded.contains_public_value(alg_f_sqrt));
+    assert!(!loaded.contains_public_value(la_sqrt));
+    assert!(loaded.contains_public_type(linalg_err));
+    assert!(loaded.contains_public_struct(diag_struct));
+    assert!(loaded.contains_public_struct(spd_struct));
+    assert!(loaded.contains_public_value(matmul_fn));
+    assert!(loaded.contains_public_value(solve_fn));
+    assert!(loaded.contains_public_value(cross7_fn));
     assert!(loaded.contains_public_value(conj_fn));
     assert!(loaded.contains_public_value(csqrt_fn));
     assert!(loaded.contains_public_value(isqrt_fn));
@@ -116,14 +131,23 @@ fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     assert_eq!(
         EMBEDDED_PRELUDE_STRUCT_NAMES,
         &[
+            "Banded",
             "CodecLayer",
             "ComplexF64",
             "ComplexInt",
+            "Diagonal",
+            "Hermitian",
+            "LowerTriangular",
             "OctF64",
             "OctInt",
+            "Orthogonal",
             "Pair",
             "QuatF64",
             "QuatInt",
+            "Spd",
+            "Symmetric",
+            "Unitary",
+            "UpperTriangular",
         ]
     );
     assert!(

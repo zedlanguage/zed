@@ -1,0 +1,1076 @@
+// Standard Zed linear algebra prelude (`prelude.linalg`):
+// tensor contractions (`dot`, `outer`, `matmul`, `matvec`), Hurwitz 3D/7D cross
+// products (`cross3`, `cross7`), norms (`norm2`, `frobeniusNorm`), matrix
+// operations (`transpose`, `trace`, `det`, `cholesky`, `solve`, `inv`), and
+// structured matrix dispatch (`Diagonal`, `UpperTriangular`, `LowerTriangular`,
+// `Symmetric`, `Hermitian`, `Orthogonal`, `Unitary`, `Banded`, `Spd`).
+// (`design/04-type-system-and-verification/05-numerics-and-approx.md §8.4`).
+
+type LinalgError = #singularMatrix | #notPositiveDefinite | #dimensionMismatch;
+
+struct Diagonal {
+    alg_tag: #diagonal = #diagonal,
+    diag: [f64],
+}
+
+struct UpperTriangular {
+    alg_tag: #upperTriangular = #upperTriangular,
+    rows: [[f64]],
+}
+
+struct LowerTriangular {
+    alg_tag: #lowerTriangular = #lowerTriangular,
+    rows: [[f64]],
+}
+
+struct Symmetric {
+    alg_tag: #symmetric = #symmetric,
+    rows: [[f64]],
+}
+
+struct Hermitian {
+    alg_tag: #hermitian = #hermitian,
+    rows: [[f64]],
+}
+
+struct Orthogonal {
+    alg_tag: #orthogonal = #orthogonal,
+    rows: [[f64]],
+}
+
+struct Unitary {
+    alg_tag: #unitary = #unitary,
+    rows: [[f64]],
+}
+
+struct Banded {
+    alg_tag: #banded = #banded,
+    lower_bw: int,
+    upper_bw: int,
+    rows: [[f64]],
+}
+
+struct Spd {
+    alg_tag: #spd = #spd,
+    rows: [[f64]],
+}
+
+// --- Private pure helpers (strictly local to prelude.linalg) ---
+
+local la_abs(x: f64) -> f64 = if x < 0.0 { -x } else { x };
+
+local la_min_int(a: int, b: int) -> int = if a <= b { a } else { b };
+local la_max_int(a: int, b: int) -> int = if a >= b { a } else { b };
+
+local la_sqrt_newton(m: f64, g: f64, steps: int) -> f64 =
+    if steps <= 0 {
+        g
+    } else {
+        la_sqrt_newton(m, 0.5 * (g + m / g), steps - 1)
+    };
+
+local la_sqrt_scale(m: f64, s: f64) -> f64 =
+    if m >= 16777216.0 {
+        la_sqrt_scale(m * 0.000000059604644775390625, s * 4096.0)
+    } else if m < 0.000000059604644775390625 {
+        la_sqrt_scale(m * 16777216.0, s * 0.000244140625)
+    } else if m >= 4.0 {
+        la_sqrt_scale(m * 0.25, s * 2.0)
+    } else if m < 0.25 {
+        la_sqrt_scale(m * 4.0, s * 0.5)
+    } else {
+        la_sqrt_newton(m, 1.0, 10) * s
+    };
+
+local la_sqrt(x: f64) -> f64 =
+    if x != x {
+        x
+    } else if x < 0.0 {
+        0.0 / 0.0
+    } else if x == 0.0 || x == 1.0 / 0.0 {
+        x
+    } else {
+        la_sqrt_scale(x, 1.0)
+    };
+
+local la_get(v: [f64], i: int) -> f64 = v[i] else #outOfBounds -> 0.0;
+local la_row(m: [[f64]], i: int) -> [f64] = m[i] else #outOfBounds -> [];
+local la_at(m: [[f64]], i: int, j: int) -> f64 = la_get(la_row(m, i), j);
+
+local la_is_rect(m: [[f64]], cols: int, i: int) -> bool =
+    if i >= m.len {
+        true
+    } else if la_row(m, i).len != cols {
+        false
+    } else {
+        la_is_rect(m, cols, i + 1)
+    };
+
+local la_is_square(m: [[f64]]) -> bool = m.len > 0 && la_is_rect(m, m.len, 0);
+
+local la_zeros(n: int, acc: [f64]) -> [f64] =
+    if acc.len >= n {
+        acc
+    } else {
+        la_zeros(n, acc.push(0.0))
+    };
+
+local la_unit_vec(n: int, k: int, i: int, acc: [f64]) -> [f64] =
+    if i >= n {
+        acc
+    } else {
+        la_unit_vec(n, k, i + 1, acc.push(if i == k { 1.0 } else { 0.0 }))
+    };
+
+local la_max_abs_vec(v: [f64], i: int, best: f64) -> f64 =
+    if i >= v.len {
+        best
+    } else {
+        local cur = la_abs(la_get(v, i));
+        local next_best = if cur != cur || best != best {
+            0.0 / 0.0
+        } else if cur > best {
+            cur
+        } else {
+            best
+        };
+        la_max_abs_vec(v, i + 1, next_best)
+    };
+
+local la_max_abs_mat(m: [[f64]], i: int, best: f64) -> f64 =
+    if i >= m.len {
+        best
+    } else {
+        local rmax = la_max_abs_vec(la_row(m, i), 0, best);
+        la_max_abs_mat(m, i + 1, rmax)
+    };
+
+local la_scaled_ssq_vec(v: [f64], scale: f64, i: int, acc: f64) -> f64 =
+    if i >= v.len {
+        acc
+    } else {
+        local q = la_get(v, i) / scale;
+        la_scaled_ssq_vec(v, scale, i + 1, acc + q * q)
+    };
+
+local la_scaled_ssq_mat(m: [[f64]], scale: f64, i: int, acc: f64) -> f64 =
+    if i >= m.len {
+        acc
+    } else {
+        local next_acc = la_scaled_ssq_vec(la_row(m, i), scale, 0, acc);
+        la_scaled_ssq_mat(m, scale, i + 1, next_acc)
+    };
+
+local la_dot_step(a: [f64], b: [f64], i: int, acc: f64) -> f64 =
+    if i >= a.len {
+        acc
+    } else {
+        la_dot_step(a, b, i + 1, acc + la_get(a, i) * la_get(b, i))
+    };
+
+local la_outer_row(ai: f64, b: [f64], j: int, acc: [f64]) -> [f64] =
+    if j >= b.len {
+        acc
+    } else {
+        la_outer_row(ai, b, j + 1, acc.push(ai * la_get(b, j)))
+    };
+
+local la_outer_rows(a: [f64], b: [f64], i: int, acc: [[f64]]) -> [[f64]] =
+    if i >= a.len {
+        acc
+    } else {
+        local row = la_outer_row(la_get(a, i), b, 0, []);
+        la_outer_rows(a, b, i + 1, acc.push(row))
+    };
+
+local la_transpose_row(m: [[f64]], col: int, i: int, acc: [f64]) -> [f64] =
+    if i >= m.len {
+        acc
+    } else {
+        la_transpose_row(m, col, i + 1, acc.push(la_at(m, i, col)))
+    };
+
+local la_transpose_cols(m: [[f64]], cols: int, c: int, acc: [[f64]]) -> [[f64]] =
+    if c >= cols {
+        acc
+    } else {
+        local row = la_transpose_row(m, c, 0, []);
+        la_transpose_cols(m, cols, c + 1, acc.push(row))
+    };
+
+local la_diag_sum(v: [f64], i: int, acc: f64) -> f64 =
+    if i >= v.len {
+        acc
+    } else {
+        la_diag_sum(v, i + 1, acc + la_get(v, i))
+    };
+
+local la_diag_prod(v: [f64], i: int, acc: f64) -> f64 =
+    if i >= v.len {
+        acc
+    } else {
+        la_diag_prod(v, i + 1, acc * la_get(v, i))
+    };
+
+local la_mat_trace_step(m: [[f64]], i: int, acc: f64) -> f64 =
+    if i >= m.len {
+        acc
+    } else {
+        la_mat_trace_step(m, i + 1, acc + la_at(m, i, i))
+    };
+
+local la_mat_diag_prod(m: [[f64]], i: int, acc: f64) -> f64 =
+    if i >= m.len {
+        acc
+    } else {
+        la_mat_diag_prod(m, i + 1, acc * la_at(m, i, i))
+    };
+
+local la_matmul_cell(a_row: [f64], b: [[f64]], col: int, k: int, k_end: int, acc: f64) -> f64 =
+    if k >= k_end {
+        acc
+    } else {
+        la_matmul_cell(a_row, b, col, k + 1, k_end, acc + la_get(a_row, k) * la_at(b, k, col))
+    };
+
+local la_matmul_row(a_row: [f64], b: [[f64]], cols: int, k_lo: int, k_hi: int, j: int, acc: [f64]) -> [f64] =
+    if j >= cols {
+        acc
+    } else {
+        local cell = la_matmul_cell(a_row, b, j, k_lo, k_hi, 0.0);
+        la_matmul_row(a_row, b, cols, k_lo, k_hi, j + 1, acc.push(cell))
+    };
+
+local la_matmul_dense(a: [[f64]], b: [[f64]], inner: int, cols: int, i: int, acc: [[f64]]) -> [[f64]] =
+    if i >= a.len {
+        acc
+    } else {
+        local row = la_matmul_row(la_row(a, i), b, cols, 0, inner, 0, []);
+        la_matmul_dense(a, b, inner, cols, i + 1, acc.push(row))
+    };
+
+local la_matmul_banded(a: [[f64]], b: [[f64]], lbw: int, ubw: int, inner: int, cols: int, i: int, acc: [[f64]]) -> [[f64]] =
+    if i >= a.len {
+        acc
+    } else {
+        local k_lo = la_max_int(0, i - lbw);
+        local k_hi = la_min_int(inner, i + ubw + 1);
+        local row = la_matmul_row(la_row(a, i), b, cols, k_lo, k_hi, 0, []);
+        la_matmul_banded(a, b, lbw, ubw, inner, cols, i + 1, acc.push(row))
+    };
+
+local la_scale_vec(v: [f64], s: f64, j: int, acc: [f64]) -> [f64] =
+    if j >= v.len {
+        acc
+    } else {
+        la_scale_vec(v, s, j + 1, acc.push(la_get(v, j) * s))
+    };
+
+local la_diag_mul_diag(a: [f64], b: [f64], i: int, acc: [f64]) -> [f64] =
+    if i >= a.len {
+        acc
+    } else {
+        la_diag_mul_diag(a, b, i + 1, acc.push(la_get(a, i) * la_get(b, i)))
+    };
+
+local la_diag_mul_mat(d: [f64], b: [[f64]], i: int, acc: [[f64]]) -> [[f64]] =
+    if i >= d.len {
+        acc
+    } else {
+        local row = la_scale_vec(la_row(b, i), la_get(d, i), 0, []);
+        la_diag_mul_mat(d, b, i + 1, acc.push(row))
+    };
+
+local la_mat_mul_diag(a: [[f64]], d: [f64], i: int, acc: [[f64]]) -> [[f64]] =
+    if i >= a.len {
+        acc
+    } else {
+        local row = la_diag_mul_diag(la_row(a, i), d, 0, []);
+        la_mat_mul_diag(a, d, i + 1, acc.push(row))
+    };
+
+local la_matvec_row(row: [f64], x: [f64], j: int, j_end: int, acc: f64) -> f64 =
+    if j >= j_end {
+        acc
+    } else {
+        la_matvec_row(row, x, j + 1, j_end, acc + la_get(row, j) * la_get(x, j))
+    };
+
+local la_matvec_dense(a: [[f64]], x: [f64], i: int, acc: [f64]) -> [f64] =
+    if i >= a.len {
+        acc
+    } else {
+        local val = la_matvec_row(la_row(a, i), x, 0, x.len, 0.0);
+        la_matvec_dense(a, x, i + 1, acc.push(val))
+    };
+
+local la_matvec_upper(u: [[f64]], x: [f64], i: int, acc: [f64]) -> [f64] =
+    if i >= u.len {
+        acc
+    } else {
+        local val = la_matvec_row(la_row(u, i), x, i, x.len, 0.0);
+        la_matvec_upper(u, x, i + 1, acc.push(val))
+    };
+
+local la_matvec_lower(l: [[f64]], x: [f64], i: int, acc: [f64]) -> [f64] =
+    if i >= l.len {
+        acc
+    } else {
+        local val = la_matvec_row(la_row(l, i), x, 0, i + 1, 0.0);
+        la_matvec_lower(l, x, i + 1, acc.push(val))
+    };
+
+local la_matvec_banded(a: [[f64]], x: [f64], lbw: int, ubw: int, i: int, acc: [f64]) -> [f64] =
+    if i >= a.len {
+        acc
+    } else {
+        local j_lo = la_max_int(0, i - lbw);
+        local j_hi = la_min_int(x.len, i + ubw + 1);
+        local val = la_matvec_row(la_row(a, i), x, j_lo, j_hi, 0.0);
+        la_matvec_banded(a, x, lbw, ubw, i + 1, acc.push(val))
+    };
+
+local la_diag_solve_step(d: [f64], b: [f64], tol: f64, i: int, acc: [f64]) -> [f64] | #singularMatrix =
+    if i >= d.len {
+        acc
+    } else {
+        local di = la_get(d, i);
+        if la_abs(di) <= tol || di != di {
+            #singularMatrix
+        } else {
+            la_diag_solve_step(d, b, tol, i + 1, acc.push(la_get(b, i) / di))
+        }
+    };
+
+local la_diag_inv_step(d: [f64], tol: f64, i: int, acc: [f64]) -> [f64] | #singularMatrix =
+    if i >= d.len {
+        acc
+    } else {
+        local di = la_get(d, i);
+        if la_abs(di) <= tol || di != di {
+            #singularMatrix
+        } else {
+            la_diag_inv_step(d, tol, i + 1, acc.push(1.0 / di))
+        }
+    };
+
+local la_fwd_sub_sum(row: [f64], x: [f64], j: int, i: int, acc: f64) -> f64 =
+    if j >= i {
+        acc
+    } else {
+        la_fwd_sub_sum(row, x, j + 1, i, acc + la_get(row, j) * la_get(x, j))
+    };
+
+local la_fwd_sub(l: [[f64]], b: [f64], tol: f64, i: int, acc: [f64]) -> [f64] | #singularMatrix =
+    if i >= l.len {
+        acc
+    } else {
+        local row = la_row(l, i);
+        local diag = la_get(row, i);
+        if la_abs(diag) <= tol || diag != diag {
+            #singularMatrix
+        } else {
+            local s = la_fwd_sub_sum(row, acc, 0, i, 0.0);
+            la_fwd_sub(l, b, tol, i + 1, acc.push((la_get(b, i) - s) / diag))
+        }
+    };
+
+local la_back_sub_sum(row: [f64], x: [f64], j: int, j_end: int, acc: f64) -> f64 =
+    if j >= j_end {
+        acc
+    } else {
+        la_back_sub_sum(row, x, j + 1, j_end, acc + la_get(row, j) * la_get(x, j))
+    };
+
+local la_back_sub(u: [[f64]], b: [f64], tol: f64, i: int, x: [f64]) -> [f64] | #singularMatrix =
+    if i < 0 {
+        x
+    } else {
+        local row = la_row(u, i);
+        local diag = la_get(row, i);
+        if la_abs(diag) <= tol || diag != diag {
+            #singularMatrix
+        } else {
+            local s = la_back_sub_sum(row, x, i + 1, u.len, 0.0);
+            local xi = (la_get(b, i) - s) / diag;
+            local next_x = x.set(i, xi) else #outOfBounds -> x;
+            la_back_sub(u, b, tol, i - 1, next_x)
+        }
+    };
+
+local la_back_sub_banded(u: [[f64]], b: [f64], span_bw: int, tol: f64, i: int, x: [f64]) -> [f64] | #singularMatrix =
+    if i < 0 {
+        x
+    } else {
+        local row = la_row(u, i);
+        local diag = la_get(row, i);
+        if la_abs(diag) <= tol || diag != diag {
+            #singularMatrix
+        } else {
+            local j_end = la_min_int(u.len, i + span_bw + 1);
+            local s = la_back_sub_sum(row, x, i + 1, j_end, 0.0);
+            local xi = (la_get(b, i) - s) / diag;
+            local next_x = x.set(i, xi) else #outOfBounds -> x;
+            la_back_sub_banded(u, b, span_bw, tol, i - 1, next_x)
+        }
+    };
+
+local la_swap_rows(m: [[f64]], p: int, q: int) -> [[f64]] =
+    if p == q {
+        m
+    } else {
+        local rp = la_row(m, p);
+        local rq = la_row(m, q);
+        local m1 = m.set(p, rq) else #outOfBounds -> m;
+        m1.set(q, rp) else #outOfBounds -> m1
+    };
+
+local la_find_pivot(m: [[f64]], col: int, row: int, r_end: int, best_r: int, best_v: f64) -> int =
+    if row >= r_end {
+        best_r
+    } else {
+        local v = la_abs(la_at(m, row, col));
+        if v > best_v {
+            la_find_pivot(m, col, row + 1, r_end, row, v)
+        } else {
+            la_find_pivot(m, col, row + 1, r_end, best_r, best_v)
+        }
+    };
+
+local la_elim_row(piv_row: [f64], cur_row: [f64], factor: f64, j: int, cols: int, acc: [f64]) -> [f64] =
+    if j >= cols {
+        acc
+    } else {
+        local nv = la_get(cur_row, j) - factor * la_get(piv_row, j);
+        la_elim_row(piv_row, cur_row, factor, j + 1, cols, acc.push(nv))
+    };
+
+local la_elim_below(aug: [[f64]], k: int, r_end: int, cols: int, r: int, acc: [[f64]]) -> [[f64]] =
+    if r >= aug.len {
+        acc
+    } else if r <= k || r >= r_end {
+        la_elim_below(aug, k, r_end, cols, r + 1, acc.push(la_row(aug, r)))
+    } else {
+        local piv_row = la_row(aug, k);
+        local cur_row = la_row(aug, r);
+        local factor = la_get(cur_row, k) / la_get(piv_row, k);
+        local new_row = la_elim_row(piv_row, cur_row, factor, 0, cols, []);
+        la_elim_below(aug, k, r_end, cols, r + 1, acc.push(new_row))
+    };
+
+local la_augment_vec(a: [[f64]], b: [f64], i: int, acc: [[f64]]) -> [[f64]] =
+    if i >= a.len {
+        acc
+    } else {
+        local row = la_row(a, i).push(la_get(b, i));
+        la_augment_vec(a, b, i + 1, acc.push(row))
+    };
+
+local la_gauss_fwd(aug: [[f64]], k: int, n: int, cols: int, r_span: int, tol: f64) -> [[f64]] | #singularMatrix =
+    if k >= n {
+        aug
+    } else {
+        local r_end = la_min_int(n, k + r_span);
+        local piv_r = la_find_pivot(aug, k, k, r_end, k, -1.0);
+        local piv_v = la_at(aug, piv_r, k);
+        if la_abs(piv_v) <= tol || piv_v != piv_v {
+            #singularMatrix
+        } else {
+            local swapped = la_swap_rows(aug, k, piv_r);
+            local reduced = la_elim_below(swapped, k, r_end, cols, 0, []);
+            la_gauss_fwd(reduced, k + 1, n, cols, r_span, tol)
+        }
+    };
+
+local la_extract_col(m: [[f64]], col: int, i: int, acc: [f64]) -> [f64] =
+    if i >= m.len {
+        acc
+    } else {
+        la_extract_col(m, col, i + 1, acc.push(la_at(m, i, col)))
+    };
+
+local la_det_step(m: [[f64]], k: int, n: int, sign: f64, prod: f64, tol: f64) -> f64 =
+    if k >= n {
+        sign * prod
+    } else {
+        local piv_r = la_find_pivot(m, k, k, n, k, -1.0);
+        local piv_v = la_at(m, piv_r, k);
+        if piv_v != piv_v {
+            0.0 / 0.0
+        } else if la_abs(piv_v) <= tol {
+            0.0
+        } else {
+            local next_sign = if piv_r == k { sign } else { -sign };
+            local swapped = la_swap_rows(m, k, piv_r);
+            local reduced = la_elim_below(swapped, k, n, n, 0, []);
+            la_det_step(reduced, k + 1, n, next_sign, prod * piv_v, tol)
+        }
+    };
+
+local la_is_symmetric_row(a: [[f64]], i: int, j: int, tol: f64) -> bool =
+    if j >= a.len {
+        true
+    } else {
+        local diff = la_at(a, i, j) - la_at(a, j, i);
+        if diff != diff || la_abs(diff) > tol {
+            false
+        } else {
+            la_is_symmetric_row(a, i, j + 1, tol)
+        }
+    };
+
+local la_is_symmetric(a: [[f64]], i: int, tol: f64) -> bool =
+    if i >= a.len {
+        true
+    } else if !la_is_symmetric_row(a, i, i + 1, tol) {
+        false
+    } else {
+        la_is_symmetric(a, i + 1, tol)
+    };
+
+local la_chol_sum(row_i: [f64], row_j: [f64], k: int, j: int, acc: f64) -> f64 =
+    if k >= j {
+        acc
+    } else {
+        la_chol_sum(row_i, row_j, k + 1, j, acc + la_get(row_i, k) * la_get(row_j, k))
+    };
+
+local la_chol_row(a: [[f64]], l_prev: [[f64]], i: int, j: int, n: int, tol: f64, row: [f64]) -> [f64] | #notPositiveDefinite =
+    if j >= n {
+        row
+    } else if j > i {
+        la_chol_row(a, l_prev, i, j + 1, n, tol, row.push(0.0))
+    } else if j == i {
+        local s = la_chol_sum(row, row, 0, i, 0.0);
+        local diag_sq = la_at(a, i, i) - s;
+        if diag_sq <= tol || diag_sq != diag_sq {
+            #notPositiveDefinite
+        } else {
+            la_chol_row(a, l_prev, i, j + 1, n, tol, row.push(la_sqrt(diag_sq)))
+        }
+    } else {
+        local l_j = la_row(l_prev, j);
+        local l_jj = la_get(l_j, j);
+        local s = la_chol_sum(row, l_j, 0, j, 0.0);
+        la_chol_row(a, l_prev, i, j + 1, n, tol, row.push((la_at(a, i, j) - s) / l_jj))
+    };
+
+local la_chol_rows(a: [[f64]], i: int, n: int, tol: f64, acc: [[f64]]) -> [[f64]] | #notPositiveDefinite =
+    if i >= n {
+        acc
+    } else {
+        match la_chol_row(a, acc, i, 0, n, tol, []) {
+            #notPositiveDefinite -> #notPositiveDefinite,
+            row -> la_chol_rows(a, i + 1, n, tol, acc.push(row)),
+        }
+    };
+
+local la_inv_cols_upper(u: [[f64]], tol: f64, col: int, n: int, acc: [[f64]]) -> [[f64]] | #singularMatrix =
+    if col >= n {
+        transpose(acc)
+    } else {
+        local e = la_unit_vec(n, col, 0, []);
+        match la_back_sub(u, e, tol, n - 1, la_zeros(n, [])) {
+            #singularMatrix -> #singularMatrix,
+            x -> la_inv_cols_upper(u, tol, col + 1, n, acc.push(x)),
+        }
+    };
+
+local la_inv_cols_lower(l: [[f64]], tol: f64, col: int, n: int, acc: [[f64]]) -> [[f64]] | #singularMatrix =
+    if col >= n {
+        transpose(acc)
+    } else {
+        local e = la_unit_vec(n, col, 0, []);
+        match la_fwd_sub(l, e, tol, 0, []) {
+            #singularMatrix -> #singularMatrix,
+            x -> la_inv_cols_lower(l, tol, col + 1, n, acc.push(x)),
+        }
+    };
+
+local la_inv_cols_chol(l: [[f64]], lt: [[f64]], tol: f64, col: int, n: int, acc: [[f64]]) -> [[f64]] | #notPositiveDefinite =
+    if col >= n {
+        transpose(acc)
+    } else {
+        local e = la_unit_vec(n, col, 0, []);
+        match la_fwd_sub(l, e, tol, 0, []) {
+            #singularMatrix -> #notPositiveDefinite,
+            y -> match la_back_sub(lt, y, tol, n - 1, la_zeros(n, [])) {
+                #singularMatrix -> #notPositiveDefinite,
+                x -> la_inv_cols_chol(l, lt, tol, col + 1, n, acc.push(x)),
+            },
+        }
+    };
+
+local la_inv_cols_dense(a: [[f64]], tol: f64, col: int, n: int, acc: [[f64]]) -> [[f64]] | #singularMatrix =
+    if col >= n {
+        transpose(acc)
+    } else {
+        local e = la_unit_vec(n, col, 0, []);
+        local aug = la_augment_vec(a, e, 0, []);
+        match la_gauss_fwd(aug, 0, n, n + 1, n, tol) {
+            #singularMatrix -> #singularMatrix,
+            red -> {
+                local rhs = la_extract_col(red, n, 0, []);
+                match la_back_sub(red, rhs, tol, n - 1, la_zeros(n, [])) {
+                    #singularMatrix -> #singularMatrix,
+                    x -> la_inv_cols_dense(a, tol, col + 1, n, acc.push(x)),
+                }
+            },
+        }
+    };
+
+// --- Public linear algebra operations (`prelude.linalg`) ---
+
+dot(a: [f64], b: [f64]) -> f64 | #dimensionMismatch =
+    if a.len != b.len {
+        #dimensionMismatch
+    } else {
+        la_dot_step(a, b, 0, 0.0)
+    };
+
+outer(a: [f64], b: [f64]) -> [[f64]] = la_outer_rows(a, b, 0, []);
+
+norm2(v: [f64]) -> f64 = {
+    local scale = la_max_abs_vec(v, 0, 0.0);
+    if scale == 0.0 {
+        0.0
+    } else if scale != scale || scale == 1.0 / 0.0 {
+        scale
+    } else {
+        scale * la_sqrt(la_scaled_ssq_vec(v, scale, 0, 0.0))
+    }
+};
+
+frobeniusNorm(a: [[f64]]) -> f64 = {
+    local scale = la_max_abs_mat(a, 0, 0.0);
+    if scale == 0.0 {
+        0.0
+    } else if scale != scale || scale == 1.0 / 0.0 {
+        scale
+    } else {
+        scale * la_sqrt(la_scaled_ssq_mat(a, scale, 0, 0.0))
+    }
+};
+
+// Hurwitz 3D cross product (`im(quat(0, u) * quat(0, v))`).
+cross3(u: [f64], v: [f64]) -> [f64] | #dimensionMismatch =
+    if u.len != 3 || v.len != 3 {
+        #dimensionMismatch
+    } else {
+        local u0 = la_get(u, 0);
+        local u1 = la_get(u, 1);
+        local u2 = la_get(u, 2);
+        local v0 = la_get(v, 0);
+        local v1 = la_get(v, 1);
+        local v2 = la_get(v, 2);
+        [u1 * v2 - u2 * v1, u2 * v0 - u0 * v2, u0 * v1 - u1 * v0]
+    };
+
+// Hurwitz 7D octonion Fano-plane cross product (`im(oct(0, u) * oct(0, v))`).
+cross7(u: [f64], v: [f64]) -> [f64] | #dimensionMismatch =
+    if u.len != 7 || v.len != 7 {
+        #dimensionMismatch
+    } else {
+        local u1 = la_get(u, 0);
+        local u2 = la_get(u, 1);
+        local u3 = la_get(u, 2);
+        local u4 = la_get(u, 3);
+        local u5 = la_get(u, 4);
+        local u6 = la_get(u, 5);
+        local u7 = la_get(u, 6);
+        local v1 = la_get(v, 0);
+        local v2 = la_get(v, 1);
+        local v3 = la_get(v, 2);
+        local v4 = la_get(v, 3);
+        local v5 = la_get(v, 4);
+        local v6 = la_get(v, 5);
+        local v7 = la_get(v, 6);
+        [
+            (u2 * v3 - u3 * v2) + (u4 * v5 - u5 * v4) + (u7 * v6 - u6 * v7),
+            (u3 * v1 - u1 * v3) + (u4 * v6 - u6 * v4) + (u5 * v7 - u7 * v5),
+            (u1 * v2 - u2 * v1) + (u4 * v7 - u7 * v4) + (u6 * v5 - u5 * v6),
+            (u5 * v1 - u1 * v5) + (u6 * v2 - u2 * v6) + (u7 * v3 - u3 * v7),
+            (u1 * v4 - u4 * v1) + (u7 * v2 - u2 * v7) + (u3 * v6 - u6 * v3),
+            (u2 * v4 - u4 * v2) + (u5 * v3 - u3 * v5) + (u1 * v7 - u7 * v1),
+            (u3 * v4 - u4 * v3) + (u6 * v1 - u1 * v6) + (u2 * v5 - u5 * v2)
+        ]
+    };
+
+// --- Matrix transpose (dense + structure-preserving overloads) ---
+
+transpose(a: [[f64]]) -> [[f64]] =
+    if a.len == 0 {
+        []
+    } else {
+        la_transpose_cols(a, la_row(a, 0).len, 0, [])
+    };
+
+transpose(d: Diagonal) -> Diagonal = d;
+transpose(u: UpperTriangular) -> LowerTriangular = LowerTriangular(rows: transpose(u.rows));
+transpose(l: LowerTriangular) -> UpperTriangular = UpperTriangular(rows: transpose(l.rows));
+transpose(s: Symmetric) -> Symmetric = s;
+transpose(q: Orthogonal) -> Orthogonal = Orthogonal(rows: transpose(q.rows));
+transpose(s: Spd) -> Spd = s;
+
+// --- Matrix trace (dense + structured overloads) ---
+
+trace(a: [[f64]]) -> f64 | #dimensionMismatch =
+    if !la_is_square(a) {
+        #dimensionMismatch
+    } else {
+        la_mat_trace_step(a, 0, 0.0)
+    };
+
+trace(d: Diagonal) -> f64 = la_diag_sum(d.diag, 0, 0.0);
+
+trace(u: UpperTriangular) -> f64 | #dimensionMismatch = trace(u.rows);
+trace(l: LowerTriangular) -> f64 | #dimensionMismatch = trace(l.rows);
+trace(s: Symmetric) -> f64 | #dimensionMismatch = trace(s.rows);
+trace(s: Spd) -> f64 | #dimensionMismatch = trace(s.rows);
+
+// --- Matrix-vector and matrix-matrix contractions (dense + structured dispatch) ---
+
+matvec(a: [[f64]], x: [f64]) -> [f64] | #dimensionMismatch =
+    if a.len == 0 || !la_is_rect(a, x.len, 0) {
+        #dimensionMismatch
+    } else {
+        la_matvec_dense(a, x, 0, [])
+    };
+
+matvec(d: Diagonal, x: [f64]) -> [f64] | #dimensionMismatch =
+    if d.diag.len != x.len {
+        #dimensionMismatch
+    } else {
+        la_diag_mul_diag(d.diag, x, 0, [])
+    };
+
+matvec(u: UpperTriangular, x: [f64]) -> [f64] | #dimensionMismatch =
+    if !la_is_square(u.rows) || u.rows.len != x.len {
+        #dimensionMismatch
+    } else {
+        la_matvec_upper(u.rows, x, 0, [])
+    };
+
+matvec(l: LowerTriangular, x: [f64]) -> [f64] | #dimensionMismatch =
+    if !la_is_square(l.rows) || l.rows.len != x.len {
+        #dimensionMismatch
+    } else {
+        la_matvec_lower(l.rows, x, 0, [])
+    };
+
+matvec(q: Orthogonal, x: [f64]) -> [f64] | #dimensionMismatch = matvec(q.rows, x);
+
+matvec(a: Banded, x: [f64]) -> [f64] | #dimensionMismatch =
+    if a.lower_bw < 0 || a.upper_bw < 0 || a.rows.len == 0 || !la_is_rect(a.rows, x.len, 0) {
+        #dimensionMismatch
+    } else {
+        la_matvec_banded(a.rows, x, a.lower_bw, a.upper_bw, 0, [])
+    };
+
+matmul(a: [[f64]], b: [[f64]]) -> [[f64]] | #dimensionMismatch =
+    if a.len == 0 || b.len == 0 {
+        #dimensionMismatch
+    } else {
+        local inner = la_row(a, 0).len;
+        local cols = la_row(b, 0).len;
+        if inner != b.len || !la_is_rect(a, inner, 0) || !la_is_rect(b, cols, 0) {
+            #dimensionMismatch
+        } else {
+            la_matmul_dense(a, b, inner, cols, 0, [])
+        }
+    };
+
+matmul(a: Diagonal, b: Diagonal) -> Diagonal | #dimensionMismatch =
+    if a.diag.len != b.diag.len {
+        #dimensionMismatch
+    } else {
+        Diagonal(diag: la_diag_mul_diag(a.diag, b.diag, 0, []))
+    };
+
+matmul(a: Diagonal, b: [[f64]]) -> [[f64]] | #dimensionMismatch =
+    if a.diag.len == 0 || a.diag.len != b.len || !la_is_rect(b, la_row(b, 0).len, 0) {
+        #dimensionMismatch
+    } else {
+        la_diag_mul_mat(a.diag, b, 0, [])
+    };
+
+matmul(a: [[f64]], b: Diagonal) -> [[f64]] | #dimensionMismatch =
+    if a.len == 0 || b.diag.len == 0 || !la_is_rect(a, b.diag.len, 0) {
+        #dimensionMismatch
+    } else {
+        la_mat_mul_diag(a, b.diag, 0, [])
+    };
+
+matmul(a: Orthogonal, b: Orthogonal) -> Orthogonal | #dimensionMismatch =
+    match matmul(a.rows, b.rows) {
+        #dimensionMismatch -> #dimensionMismatch,
+        prod -> Orthogonal(rows: prod),
+    };
+
+matmul(a: UpperTriangular, b: UpperTriangular) -> UpperTriangular | #dimensionMismatch =
+    match matmul(a.rows, b.rows) {
+        #dimensionMismatch -> #dimensionMismatch,
+        prod -> UpperTriangular(rows: prod),
+    };
+
+matmul(a: LowerTriangular, b: LowerTriangular) -> LowerTriangular | #dimensionMismatch =
+    match matmul(a.rows, b.rows) {
+        #dimensionMismatch -> #dimensionMismatch,
+        prod -> LowerTriangular(rows: prod),
+    };
+
+matmul(a: Banded, b: [[f64]]) -> [[f64]] | #dimensionMismatch =
+    if a.lower_bw < 0 || a.upper_bw < 0 || a.rows.len == 0 || b.len == 0 {
+        #dimensionMismatch
+    } else {
+        local inner = la_row(a.rows, 0).len;
+        local cols = la_row(b, 0).len;
+        if inner != b.len || !la_is_rect(a.rows, inner, 0) || !la_is_rect(b, cols, 0) {
+            #dimensionMismatch
+        } else {
+            la_matmul_banded(a.rows, b, a.lower_bw, a.upper_bw, inner, cols, 0, [])
+        }
+    };
+
+// --- Determinant (dense LU partial pivoting + O(n) structured dispatch) ---
+
+det(a: [[f64]]) -> f64 | #dimensionMismatch =
+    if !la_is_square(a) {
+        #dimensionMismatch
+    } else {
+        local scale = la_max_abs_mat(a, 0, 0.0);
+        if scale != scale {
+            0.0 / 0.0
+        } else if scale == 0.0 {
+            0.0
+        } else {
+            la_det_step(a, 0, a.len, 1.0, 1.0, 1.0e-13 * scale)
+        }
+    };
+
+det(d: Diagonal) -> f64 = la_diag_prod(d.diag, 0, 1.0);
+
+det(u: UpperTriangular) -> f64 | #dimensionMismatch =
+    if !la_is_square(u.rows) {
+        #dimensionMismatch
+    } else {
+        la_mat_diag_prod(u.rows, 0, 1.0)
+    };
+
+det(l: LowerTriangular) -> f64 | #dimensionMismatch =
+    if !la_is_square(l.rows) {
+        #dimensionMismatch
+    } else {
+        la_mat_diag_prod(l.rows, 0, 1.0)
+    };
+
+// --- Cholesky factorization (`L L^T = A`) ---
+
+cholesky(a: [[f64]]) -> [[f64]] | #notPositiveDefinite | #dimensionMismatch =
+    if !la_is_square(a) {
+        #dimensionMismatch
+    } else {
+        local scale = la_max_abs_mat(a, 0, 0.0);
+        if scale != scale || scale == 0.0 || !la_is_symmetric(a, 0, 1.0e-10 * scale) {
+            #notPositiveDefinite
+        } else {
+            la_chol_rows(a, 0, a.len, 1.0e-14 * scale, [])
+        }
+    };
+
+cholesky(s: Spd) -> LowerTriangular | #notPositiveDefinite | #dimensionMismatch =
+    match cholesky(s.rows) {
+        #notPositiveDefinite -> #notPositiveDefinite,
+        #dimensionMismatch -> #dimensionMismatch,
+        l -> LowerTriangular(rows: l),
+    };
+
+// --- Linear solve (`solve(A, b)`: dense LU + structured dispatch) ---
+
+solve(a: [[f64]], b: [f64]) -> [f64] | #singularMatrix | #dimensionMismatch =
+    if !la_is_square(a) || a.len != b.len {
+        #dimensionMismatch
+    } else {
+        local scale = la_max_abs_mat(a, 0, 0.0);
+        if scale != scale || scale == 0.0 {
+            #singularMatrix
+        } else {
+            local tol = 1.0e-13 * scale;
+            local aug = la_augment_vec(a, b, 0, []);
+            match la_gauss_fwd(aug, 0, a.len, a.len + 1, a.len, tol) {
+                #singularMatrix -> #singularMatrix,
+                red -> {
+                    local rhs = la_extract_col(red, a.len, 0, []);
+                    la_back_sub(red, rhs, tol, a.len - 1, la_zeros(a.len, []))
+                },
+            }
+        }
+    };
+
+solve(d: Diagonal, b: [f64]) -> [f64] | #singularMatrix | #dimensionMismatch =
+    if d.diag.len != b.len {
+        #dimensionMismatch
+    } else if d.diag.len == 0 {
+        []
+    } else {
+        local scale = la_max_abs_vec(d.diag, 0, 0.0);
+        if scale != scale || scale == 0.0 {
+            #singularMatrix
+        } else {
+            la_diag_solve_step(d.diag, b, 1.0e-13 * scale, 0, [])
+        }
+    };
+
+solve(u: UpperTriangular, b: [f64]) -> [f64] | #singularMatrix | #dimensionMismatch =
+    if !la_is_square(u.rows) || u.rows.len != b.len {
+        #dimensionMismatch
+    } else {
+        local scale = la_max_abs_mat(u.rows, 0, 0.0);
+        if scale != scale || scale == 0.0 {
+            #singularMatrix
+        } else {
+            la_back_sub(u.rows, b, 1.0e-13 * scale, b.len - 1, la_zeros(b.len, []))
+        }
+    };
+
+solve(l: LowerTriangular, b: [f64]) -> [f64] | #singularMatrix | #dimensionMismatch =
+    if !la_is_square(l.rows) || l.rows.len != b.len {
+        #dimensionMismatch
+    } else {
+        local scale = la_max_abs_mat(l.rows, 0, 0.0);
+        if scale != scale || scale == 0.0 {
+            #singularMatrix
+        } else {
+            la_fwd_sub(l.rows, b, 1.0e-13 * scale, 0, [])
+        }
+    };
+
+// Orthogonal solve: `Q^{-1} b = Q^T b` (`O(n^2)`, infallible modulo dimensions).
+solve(q: Orthogonal, b: [f64]) -> [f64] | #dimensionMismatch =
+    if !la_is_square(q.rows) || q.rows.len != b.len {
+        #dimensionMismatch
+    } else {
+        matvec(transpose(q.rows), b)
+    };
+
+// SPD solve: Cholesky `L L^T x = b` (`O(n^3/3)`).
+solve(s: Spd, b: [f64]) -> [f64] | #notPositiveDefinite | #dimensionMismatch =
+    if !la_is_square(s.rows) || s.rows.len != b.len {
+        #dimensionMismatch
+    } else {
+        match cholesky(s.rows) {
+            #notPositiveDefinite -> #notPositiveDefinite,
+            #dimensionMismatch -> #dimensionMismatch,
+            l -> {
+                local tol = 1.0e-13 * la_max_abs_mat(l, 0, 0.0);
+                match la_fwd_sub(l, b, tol, 0, []) {
+                    #singularMatrix -> #notPositiveDefinite,
+                    y -> match la_back_sub(transpose(l), y, tol, b.len - 1, la_zeros(b.len, [])) {
+                        #singularMatrix -> #notPositiveDefinite,
+                        x -> x,
+                    },
+                }
+            },
+        }
+    };
+
+// Banded solve: banded partial-pivoting LU (`O(n * bw^2)`).
+solve(a: Banded, b: [f64]) -> [f64] | #singularMatrix | #dimensionMismatch =
+    if a.lower_bw < 0 || a.upper_bw < 0 || !la_is_square(a.rows) || a.rows.len != b.len {
+        #dimensionMismatch
+    } else {
+        local scale = la_max_abs_mat(a.rows, 0, 0.0);
+        if scale != scale || scale == 0.0 {
+            #singularMatrix
+        } else {
+            local tol = 1.0e-13 * scale;
+            local aug = la_augment_vec(a.rows, b, 0, []);
+            match la_gauss_fwd(aug, 0, a.rows.len, a.rows.len + 1, a.lower_bw + 1, tol) {
+                #singularMatrix -> #singularMatrix,
+                red -> {
+                    local rhs = la_extract_col(red, a.rows.len, 0, []);
+                    la_back_sub_banded(
+                        red,
+                        rhs,
+                        a.lower_bw + a.upper_bw,
+                        tol,
+                        a.rows.len - 1,
+                        la_zeros(a.rows.len, [])
+                    )
+                },
+            }
+        }
+    };
+
+// --- Matrix inverse (`inv`: overloads `algebras.zed` scalar/division-algebra `inv`) ---
+
+inv(a: [[f64]]) -> [[f64]] | #singularMatrix | #dimensionMismatch =
+    if !la_is_square(a) {
+        #dimensionMismatch
+    } else {
+        local scale = la_max_abs_mat(a, 0, 0.0);
+        if scale != scale || scale == 0.0 {
+            #singularMatrix
+        } else {
+            la_inv_cols_dense(a, 1.0e-13 * scale, 0, a.len, [])
+        }
+    };
+
+inv(d: Diagonal) -> Diagonal | #singularMatrix = {
+    local scale = la_max_abs_vec(d.diag, 0, 0.0);
+    if d.diag.len == 0 {
+        d
+    } else if scale != scale || scale == 0.0 {
+        #singularMatrix
+    } else {
+        match la_diag_inv_step(d.diag, 1.0e-13 * scale, 0, []) {
+            #singularMatrix -> #singularMatrix,
+            inv_d -> Diagonal(diag: inv_d),
+        }
+    }
+};
+
+inv(u: UpperTriangular) -> UpperTriangular | #singularMatrix | #dimensionMismatch =
+    if !la_is_square(u.rows) {
+        #dimensionMismatch
+    } else {
+        local scale = la_max_abs_mat(u.rows, 0, 0.0);
+        if scale != scale || scale == 0.0 {
+            #singularMatrix
+        } else {
+            match la_inv_cols_upper(u.rows, 1.0e-13 * scale, 0, u.rows.len, []) {
+                #singularMatrix -> #singularMatrix,
+                inv_u -> UpperTriangular(rows: inv_u),
+            }
+        }
+    };
+
+inv(l: LowerTriangular) -> LowerTriangular | #singularMatrix | #dimensionMismatch =
+    if !la_is_square(l.rows) {
+        #dimensionMismatch
+    } else {
+        local scale = la_max_abs_mat(l.rows, 0, 0.0);
+        if scale != scale || scale == 0.0 {
+            #singularMatrix
+        } else {
+            match la_inv_cols_lower(l.rows, 1.0e-13 * scale, 0, l.rows.len, []) {
+                #singularMatrix -> #singularMatrix,
+                inv_l -> LowerTriangular(rows: inv_l),
+            }
+        }
+    };
+
+inv(q: Orthogonal) -> Orthogonal = Orthogonal(rows: transpose(q.rows));
+
+inv(s: Spd) -> Spd | #notPositiveDefinite | #dimensionMismatch =
+    match cholesky(s.rows) {
+        #notPositiveDefinite -> #notPositiveDefinite,
+        #dimensionMismatch -> #dimensionMismatch,
+        l -> {
+            local tol = 1.0e-13 * la_max_abs_mat(l, 0, 0.0);
+            match la_inv_cols_chol(l, transpose(l), tol, 0, l.len, []) {
+                #notPositiveDefinite -> #notPositiveDefinite,
+                inv_s -> Spd(rows: inv_s),
+            }
+        },
+    };
