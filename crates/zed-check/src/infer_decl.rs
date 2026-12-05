@@ -11,6 +11,7 @@ use zed_span::Span;
 use zed_syntax::ast::{Annot, AstArena, BindTarget, Decl, DeclId, ExprId, Param, TestCase};
 use zed_types::{TypeId, extract_atoms, is_subtype, without_atoms};
 
+use crate::block_check::CheckConfig;
 use crate::diag::{E_CONTRACT_NOT_BOOL, E_TYPE_MISMATCH, MismatchDiag, type_mismatch_diag};
 use crate::env::{FnSig, ParamSig, TypeEnv, TypedUnit};
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
@@ -23,14 +24,9 @@ use crate::lit::seed_const_bind_defs;
 use crate::record::{
     check_struct_defaults, lower_all_structs, register_struct_decl, resolve_named_receiver_ty,
 };
-use crate::ty_lower::lower_type;
-use crate::ufcs::index_ufcs_candidates;
-use crate::ufcs_coherence::check_unit_overload_coherence;
+use crate::{ty_lower::lower_type, ufcs::index_ufcs_candidates};
 
-/// Checks a complete parsed and resolved compilation unit, returning an
-/// immutable [`TypedUnit`] containing the interned `TypeArena`, per-expression
-/// and per-definition types, selected overload/UFCS calls, and structured
-/// diagnostics with verified repairs.
+/// Checks a complete parsed and resolved compilation unit using default config.
 #[must_use]
 pub fn check_unit(
     ast: &AstArena,
@@ -39,7 +35,28 @@ pub fn check_unit(
     interner: &mut Interner,
     source: Option<&str>,
 ) -> TypedUnit {
+    check_unit_with_config(
+        ast,
+        top_decls,
+        resolved,
+        interner,
+        source,
+        CheckConfig::default(),
+    )
+}
+
+/// Checks a complete parsed and resolved compilation unit with explicit [`CheckConfig`].
+#[must_use]
+pub fn check_unit_with_config(
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    resolved: &ResolvedUnit,
+    interner: &mut Interner,
+    source: Option<&str>,
+    config: CheckConfig,
+) -> TypedUnit {
     let mut env = TypeEnv::new(resolved, interner);
+    env.config = config;
     let fuel_exhaust_sym = interner.intern("fuelExhausted");
     for kw in [
         "set", "insert", "delete", "update", "exists", "missing", "end",
@@ -52,7 +69,6 @@ pub fn check_unit(
         interner,
         source,
     };
-
     seed_const_bind_defs(&mut env, ast, top_decls, resolved, interner);
     for &decl_id in top_decls {
         register_struct_decl(&mut env, &inputs, decl_id);
@@ -63,13 +79,20 @@ pub fn check_unit(
     }
     index_ufcs_candidates(&mut env);
     crate::remap::collect_unit_remap_annots(&mut env, ast, top_decls, resolved, interner);
+    if config.enforce_uniform_blocks {
+        crate::block_check::precollect_empty_callables(
+            &mut env, ast, top_decls, resolved, interner,
+        );
+    }
     crate::rec::check_ordered_decl_sccs(&mut env, &inputs, top_decls);
-    crate::rec::collect_negative_rec_call_sites(&mut env, &inputs, top_decls);
-    crate::fix_check::classify_unit_loops(&mut env, &inputs, top_decls);
-    crate::descent::analyze_unit_termination(&mut env, &inputs, top_decls, fuel_exhaust_sym);
-    check_unit_overload_coherence(&mut env, &inputs);
+    crate::run_unit_post_checks(&mut env, &inputs, top_decls, fuel_exhaust_sym);
     crate::ports_consume::check_unit_ports(&mut env, ast, top_decls, resolved, interner);
-
+    crate::effects::infer_unit_effects(&mut env, ast, top_decls, resolved, interner);
+    if config.enforce_uniform_blocks {
+        crate::block_check::verify_unit_uniform_blocks(
+            &mut env, ast, top_decls, resolved, interner, source,
+        );
+    }
     env.into_typed_unit()
 }
 
@@ -214,28 +237,20 @@ pub(crate) fn check_top_decl(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut de
             body,
             tests,
             ..
-        } => {
-            let cd = CallableDecl {
-                decl_id,
-                params,
-                ret_ty_ast: *ret_ty,
-                body: *body,
-                tests,
-                annots: &annots,
-                this_ty: None,
-                span,
-            };
-            check_callable_body(env, inputs, cd);
         }
-        Decl::Method {
-            receiver,
+        | Decl::Method {
             params,
             ret_ty,
             body,
             tests,
             ..
         } => {
-            let recv_ty = resolve_named_receiver_ty(env, inputs, *receiver);
+            let this_ty = match decl {
+                Decl::Method { receiver, .. } => {
+                    Some(resolve_named_receiver_ty(env, inputs, *receiver))
+                }
+                _ => None,
+            };
             let cd = CallableDecl {
                 decl_id,
                 params,
@@ -243,7 +258,7 @@ pub(crate) fn check_top_decl(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut de
                 body: *body,
                 tests,
                 annots: &annots,
-                this_ty: Some(recv_ty),
+                this_ty,
                 span,
             };
             check_callable_body(env, inputs, cd);
@@ -350,20 +365,9 @@ fn check_callable_body(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl: Callab
     check_callable_contracts(env, inputs, &decl, fn_ctx, body_ty, declared_ret.is_some());
     env.rollback_branch_narrowings(fn_mark);
     for tc in decl.tests {
-        let _ = check_expr_iter(
-            env,
-            inputs,
-            tc.input,
-            CheckMode::Synth,
-            FnContext::default(),
-        );
-        let _ = check_expr_iter(
-            env,
-            inputs,
-            tc.expected,
-            CheckMode::Synth,
-            FnContext::default(),
-        );
+        for expr in [tc.input, tc.expected] {
+            let _ = check_expr_iter(env, inputs, expr, CheckMode::Synth, FnContext::default());
+        }
     }
 }
 

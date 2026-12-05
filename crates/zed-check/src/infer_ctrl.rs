@@ -15,6 +15,7 @@ use crate::env::TypeEnv;
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
 use crate::infer::{CallableFrame, CheckInputs, CheckMode, FnContext, Step, record};
 use crate::infer_local_decl::{exec_local_decl, prepass_block_local_fns_at_entry};
+use crate::infer_step::IfElseFrame;
 use crate::narrow::narrow_condition;
 use crate::tx::TxMark;
 use crate::ty_lower::lower_type;
@@ -90,7 +91,10 @@ fn step_block_stmt(
             diverges,
             mark,
         } => {
-            let mut res = if has_tail {
+            let mut res = if env.config.enforce_uniform_blocks {
+                let raw_tail = has_tail.then(|| vals.pop().unwrap_or(env.arena.unit));
+                crate::block_check::finish_uniform_block(env, inputs, id, diverges, raw_tail)
+            } else if has_tail {
                 let tail_ty = vals.pop().unwrap_or(env.arena.unit);
                 if diverges { env.arena.never } else { tail_ty }
             } else if diverges {
@@ -231,6 +235,7 @@ fn step_if(
         Step::AfterIfThen {
             id,
             cond,
+            then_br,
             else_br,
             mode,
             then_mark,
@@ -241,6 +246,7 @@ fn step_if(
             IfThenState {
                 id,
                 cond,
+                then_br,
                 else_br,
                 mode,
                 then_mark,
@@ -249,33 +255,39 @@ fn step_if(
             work,
             vals,
         ),
-        Step::AfterIfElse {
-            id,
-            else_mark,
-            else_unreachable,
-        } => finish_if_else(env, id, else_mark, else_unreachable, vals),
+        Step::AfterIfElse(frame) => finish_if_else(env, inputs, *frame, vals),
         _ => {}
     }
 }
 
 fn finish_if_else(
     env: &mut TypeEnv,
-    id: ExprId,
-    else_mark: TxMark,
-    else_unreachable: bool,
+    inputs: &CheckInputs<'_>,
+    f: IfElseFrame,
     vals: &mut Vec<TypeId>,
 ) {
     let raw_else = vals.pop().unwrap_or(env.arena.unit);
-    let else_ty = if else_unreachable {
+    let else_ty = if f.else_unreachable {
         env.arena.never
     } else {
         raw_else
     };
-    env.rollback_branch_narrowings(else_mark);
+    env.rollback_branch_narrowings(f.else_mark);
     let then_ty = vals.pop().unwrap_or(env.arena.never);
     let cond_atoms = vals.pop().unwrap_or(env.arena.never);
+    if env.config.enforce_uniform_blocks {
+        crate::block_check::check_if_uniform_branches(
+            env,
+            inputs,
+            f.id,
+            f.then_br,
+            f.else_br,
+            f.then_unreachable,
+            f.else_unreachable,
+        );
+    }
     let res = env.arena.union([then_ty, else_ty, cond_atoms]);
-    record(env, id, res, vals);
+    record(env, f.id, res, vals);
 }
 
 struct IfCondState {
@@ -331,6 +343,7 @@ fn finish_if_cond(
     work.push(Step::AfterIfThen {
         id: st.id,
         cond: st.cond,
+        then_br: st.then_br,
         else_br: st.else_br,
         mode: st.mode,
         then_mark,
@@ -345,6 +358,7 @@ fn finish_if_cond(
 struct IfThenState {
     id: ExprId,
     cond: ExprId,
+    then_br: ExprId,
     else_br: Option<ExprId>,
     mode: CheckMode,
     then_mark: TxMark,
@@ -378,11 +392,14 @@ fn finish_if_then(
         false,
     );
     let else_unreachable = env.unreachable && !prev_unreach;
-    work.push(Step::AfterIfElse {
+    work.push(Step::AfterIfElse(Box::new(IfElseFrame {
         id: st.id,
+        then_br: st.then_br,
+        else_br: st.else_br,
         else_mark,
+        then_unreachable: st.then_unreachable,
         else_unreachable,
-    });
+    })));
     if let Some(eb) = st.else_br {
         work.push(Step::EnterExpr {
             id: eb,

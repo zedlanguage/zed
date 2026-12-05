@@ -59,6 +59,15 @@ pub(crate) struct LocalFnFinishSpec {
     pub(crate) mark: TxMark,
 }
 
+pub(crate) struct IfElseFrame {
+    pub(crate) id: ExprId,
+    pub(crate) then_br: ExprId,
+    pub(crate) else_br: Option<ExprId>,
+    pub(crate) else_mark: TxMark,
+    pub(crate) then_unreachable: bool,
+    pub(crate) else_unreachable: bool,
+}
+
 pub(crate) enum Step {
     EnterExpr {
         id: ExprId,
@@ -210,16 +219,13 @@ pub(crate) enum Step {
     AfterIfThen {
         id: ExprId,
         cond: ExprId,
+        then_br: ExprId,
         else_br: Option<ExprId>,
         mode: CheckMode,
         then_mark: TxMark,
         then_unreachable: bool,
     },
-    AfterIfElse {
-        id: ExprId,
-        else_mark: TxMark,
-        else_unreachable: bool,
-    },
+    AfterIfElse(Box<IfElseFrame>),
     EnterLambda {
         id: ExprId,
         params: Vec<Param>,
@@ -330,10 +336,10 @@ impl Step {
             | Self::FinishArray { id, .. }
             | Self::FinishDisplay { id, .. }
             | Self::FinishBlock { id, .. }
-            | Self::AfterIfElse { id, .. }
             | Self::FinishField { id, .. }
             | Self::FinishCall { id, .. }
             | Self::NextElseArm { id, .. } => Some(*id),
+            Self::AfterIfElse(f) => Some(f.id),
             Self::NextMatchArm(st) => Some(st.id),
             _ => None,
         }

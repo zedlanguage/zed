@@ -1,0 +1,166 @@
+//! Uniform four-form block value & effect checking (`design/03-02 §2.1`,
+//! `design/03-04 §4.4`, `design/03-06 §6.1`, `design/04-03 §1.3`).
+//!
+//! Enforces Forms 0–3 across bare blocks, `if`/`else`, nested `if..else` trees,
+//! one-armed `if`, `match` arms, braced functions/methods/lambdas, `loop`
+//! bodies, and `for` bodies, coupled with compiler-inferred `readsExternal` /
+//! `writesExternal` facts in [`crate::effects`].
+
+#![forbid(unsafe_code)]
+
+mod analyze;
+mod branches;
+mod diags;
+mod post;
+mod prepass;
+
+use zed_hash::{FastHashMap, FastHashSet};
+use zed_intern::SymId;
+use zed_resolve::DefId;
+use zed_span::Span;
+use zed_syntax::ast::ExprId;
+
+use crate::env::TypedUnit;
+
+pub(crate) use self::analyze::finish_uniform_block;
+pub(crate) use self::branches::{
+    LoopUniformInput, check_if_uniform_branches, check_match_uniform_branches, finish_for_uniform,
+    finish_loop_uniform,
+};
+pub(crate) use self::post::verify_unit_uniform_blocks;
+pub(crate) use self::prepass::precollect_empty_callables;
+
+/// Form 0 block or Form 0 conditional/call used in a value-requiring position.
+pub const E_EMPTY_BLOCK_VALUE: &str = "E_EMPTY_BLOCK_VALUE";
+/// Explicit Form 0 block lacks `writesExternal` or enclosing loop/stream effect.
+pub const E_DEAD_EFFECTLESS_BLOCK: &str = "E_DEAD_EFFECTLESS_BLOCK";
+/// Block contains two or more bare (non-assignment) expressions.
+pub const E_MULTIPLE_BARE_EXPRESSIONS: &str = "E_MULTIPLE_BARE_EXPRESSIONS";
+/// Block mixes non-`local` value bindings with a bare (non-assignment) expression.
+pub const E_UNMASKED_BLOCK_BINDING: &str = "E_UNMASKED_BLOCK_BINDING";
+/// Conditional (`if`/`else`, one-armed `if`, `match`) branches disagree on block shape.
+pub const E_BRANCH_SHAPE_MISMATCH: &str = "E_BRANCH_SHAPE_MISMATCH";
+/// Form 2 exposed-bindings branches disagree on their non-`local` field set.
+pub const E_BRANCH_BINDING_MISMATCH: &str = "E_BRANCH_BINDING_MISMATCH";
+
+/// Feature-flag configuration for [`crate::check_unit_with_config`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckConfig {
+    /// Enforces the normative four-form block value/effect rules (`design/03-02 §2.1`).
+    ///
+    /// Defaults to `false` on legacy [`crate::check_unit`] so unmigrated corpus
+    /// tests remain undisturbed until cutover; enabled via
+    /// [`crate::check_unit_with_config`] and [`crate::check_module_source_with_config`].
+    pub enforce_uniform_blocks: bool,
+}
+
+impl CheckConfig {
+    /// Strict configuration enabling uniform four-form block checking.
+    pub const UNIFORM_BLOCKS: Self = Self {
+        enforce_uniform_blocks: true,
+    };
+}
+
+/// External value classification of a block or conditional expression under
+/// `design/03-02 §2.1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlockForm {
+    /// Form 0 — Functionally empty (effect-only) block producing no value.
+    Empty,
+    /// Form 1 — Bare-expression block (zero assignments + one bare expression).
+    BareExpr,
+    /// Form 2 — Exposed-bindings closed structural record block (sorted field names).
+    ExposedRecord(Vec<SymId>),
+    /// Form 3 — Masked `local` helper bindings + one bare expression.
+    MaskedBareExpr,
+}
+
+/// Coarse external shape compared across branches of `if`/`else` and `match`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchShape {
+    /// Form 0 (effect-only, produces no value).
+    Empty,
+    /// Form 1 or Form 3 (evaluates to a single bare expression value).
+    BareExpr,
+    /// Form 2 (evaluates to a closed structural record of exposed bindings).
+    ExposedRecord,
+}
+
+impl BranchShape {
+    /// Human-readable description used in `E_BRANCH_SHAPE_MISMATCH` diagnostics.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Empty => "functionally empty (Form 0)",
+            Self::BareExpr => "a bare-expression value (Form 1/3)",
+            Self::ExposedRecord => "an exposed-bindings record (Form 2)",
+        }
+    }
+}
+
+impl BlockForm {
+    /// Projects this [`BlockForm`] onto its coarse [`BranchShape`].
+    #[must_use]
+    pub const fn branch_shape(&self) -> BranchShape {
+        match self {
+            Self::Empty => BranchShape::Empty,
+            Self::BareExpr | Self::MaskedBareExpr => BranchShape::BareExpr,
+            Self::ExposedRecord(_) => BranchShape::ExposedRecord,
+        }
+    }
+}
+
+/// Deferred post-effect validation record for an explicit Form 0 block.
+#[derive(Clone, Debug)]
+pub(crate) struct EmptyBlockCheck {
+    pub(crate) expr: ExprId,
+    pub(crate) span: Span,
+    pub(crate) has_loop_or_stream_effect: bool,
+    pub(crate) is_else_branch_with_if_end: Option<Span>,
+    pub(crate) is_main_body: bool,
+}
+
+/// Unit-wide four-form block classification table stored on [`crate::TypeEnv`]
+/// and exposed immutably via [`TypedUnit`].
+#[derive(Clone, Debug, Default)]
+pub struct BlockTable {
+    /// Classified [`BlockForm`] for every checked block, conditional, and loop.
+    pub block_forms: FastHashMap<ExprId, BlockForm>,
+    /// Callable definitions whose body is Form 0 (effect-only, produces no value).
+    pub empty_defs: FastHashSet<DefId>,
+    pub(crate) deferred_empty_blocks: FastHashMap<ExprId, EmptyBlockCheck>,
+    pub(crate) loop_body_exprs: FastHashSet<ExprId>,
+}
+
+impl BlockTable {
+    /// Returns the classified [`BlockForm`] of `expr`, if recorded.
+    #[must_use]
+    pub fn block_form(&self, expr: ExprId) -> Option<&BlockForm> {
+        self.block_forms.get(&expr)
+    }
+
+    /// Returns `true` iff `expr` is classified as Form 0 (`BlockForm::Empty`).
+    #[must_use]
+    pub fn is_empty_form(&self, expr: ExprId) -> bool {
+        matches!(self.block_forms.get(&expr), Some(BlockForm::Empty))
+    }
+
+    /// Resolves the [`BlockForm`] of any branch expression (non-blocks default
+    /// to [`BlockForm::BareExpr`]).
+    #[must_use]
+    pub fn expr_branch_form(&self, expr: ExprId) -> BlockForm {
+        self.block_forms
+            .get(&expr)
+            .cloned()
+            .unwrap_or(BlockForm::BareExpr)
+    }
+}
+
+impl TypedUnit {
+    /// Returns the four-form [`BlockForm`] inferred for `expr` (when checked
+    /// with [`CheckConfig::enforce_uniform_blocks`]).
+    #[must_use]
+    pub fn block_form(&self, expr: ExprId) -> Option<&BlockForm> {
+        self.blocks.block_form(expr)
+    }
+}

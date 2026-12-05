@@ -276,7 +276,7 @@ fn record_for_plan(
     guard_atoms: TypeId,
 ) -> TypeId {
     let arr_ty = env.arena.array(body_ty);
-    let result_ty = if guard_atoms != env.arena.never {
+    let mut result_ty = if guard_atoms != env.arena.never {
         env.arena.union([arr_ty, guard_atoms])
     } else {
         arr_ty
@@ -300,6 +300,9 @@ fn record_for_plan(
             guard_atoms,
         },
     );
+    if env.config.enforce_uniform_blocks {
+        crate::block_check::finish_for_uniform(env, state.id, state.body, &mut result_ty);
+    }
     result_ty
 }
 

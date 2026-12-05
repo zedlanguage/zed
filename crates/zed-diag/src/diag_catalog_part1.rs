@@ -1,4 +1,4 @@
-//! First half (rules 1–40, sorted by code) of the offline diagnostic catalog.
+//! First half (rules 1–45, sorted by code) of the offline diagnostic catalog.
 
 use crate::diag_catalog::RuleExplain;
 use crate::model::Severity;
@@ -11,7 +11,7 @@ const LOCAL: RepairSafety = RepairSafety::LocalControlOrFallback;
 const API: RepairSafety = RepairSafety::ApiChanging;
 const CAP: RepairSafety = RepairSafety::CapabilityOrTargetChanging;
 
-pub(crate) const RULES_PART1: [RuleExplain; 40] = [
+pub(crate) const RULES_PART1: [RuleExplain; 45] = [
     RuleExplain {
         code: "E_AMBIGUOUS_CALL",
         title: "Ambiguous overload call",
@@ -30,6 +30,26 @@ pub(crate) const RULES_PART1: [RuleExplain; 40] = [
         spec_ref: "design/04-type-system-and-verification/03-checking-and-narrowing.md §4.2",
         bad_example: "add(a: int, b: int) -> int = a + b; add(1)",
         good_example: "add(1, 2)",
+        typical_safety: LOCAL,
+    },
+    RuleExplain {
+        code: "E_BRANCH_BINDING_MISMATCH",
+        title: "Mismatched Form 2 exposed bindings across conditional branches",
+        severity: ERR,
+        summary: "Every reachable Form 2 exposed-bindings branch of an `if`/`else` or `match` must bind the exact same set of non-`local` names.",
+        spec_ref: "design/03-core-calculus-and-semantics/02-values-and-equality.md §2.1",
+        bad_example: "if c { a = 1; b = 2; } else { a = 3; }",
+        good_example: "if c { a = 1; local b = 2; } else { a = 3; }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_BRANCH_SHAPE_MISMATCH",
+        title: "Mismatched block shapes across conditional branches",
+        severity: ERR,
+        summary: "Every reachable branch of an `if`/`else`, one-armed `if`, or `match` must share the exact same block form (all empty Form 0, all bare expression Form 1/3, or all exposed-bindings record Form 2).",
+        spec_ref: "design/03-core-calculus-and-semantics/02-values-and-equality.md §2.1",
+        bad_example: "if c { a = 1; } else { 2 }",
+        good_example: "if c { local a = 1; a } else { 2 }",
         typical_safety: LOCAL,
     },
     RuleExplain {
@@ -53,6 +73,16 @@ pub(crate) const RULES_PART1: [RuleExplain; 40] = [
         typical_safety: LOCAL,
     },
     RuleExplain {
+        code: "E_DEAD_EFFECTLESS_BLOCK",
+        title: "Dead effectless Form 0 block",
+        severity: ERR,
+        summary: "An explicit functionally empty Form 0 block has neither `writesExternal` nor an enclosing loop/stream effect (`break;`, `emit`, `x' =`, `x*.m()`).",
+        spec_ref: "design/03-core-calculus-and-semantics/02-values-and-equality.md §2.1",
+        bad_example: "f() { local a = 1; }",
+        good_example: "f() { local a = 1; a }",
+        typical_safety: LOCAL,
+    },
+    RuleExplain {
         code: "E_DUPLICATE_FIELD",
         title: "Duplicate record or struct field",
         severity: ERR,
@@ -60,6 +90,16 @@ pub(crate) const RULES_PART1: [RuleExplain; 40] = [
         spec_ref: "design/04-type-system-and-verification/01-set-theoretic-types.md §4.2",
         bad_example: "{ x: 1, x: 2 }",
         good_example: "{ x: 2 }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_EMPTY_BLOCK_VALUE",
+        title: "Functionally empty Form 0 block used in value position",
+        severity: ERR,
+        summary: "A Form 0 effect-only block, conditional, loop, or Form 0 function call produces no value and cannot be assigned or passed as an expression.",
+        spec_ref: "design/03-core-calculus-and-semantics/02-values-and-equality.md §2.1",
+        bad_example: "x = if c { m.stdout <- \"hi\"; };",
+        good_example: "if c { m.stdout <- \"hi\"; };",
         typical_safety: PRES,
     },
     RuleExplain {
@@ -361,6 +401,16 @@ pub(crate) const RULES_PART1: [RuleExplain; 40] = [
         bad_example: "struct Point { x: int, y: int } Point(x: 1)",
         good_example: "Point(x: 1, y: 2)",
         typical_safety: LOCAL,
+    },
+    RuleExplain {
+        code: "E_MULTIPLE_BARE_EXPRESSIONS",
+        title: "Multiple bare (non-assignment) expressions in one block",
+        severity: ERR,
+        summary: "A block may contain at most one bare (non-assignment) expression (tail expression, `return`, or value-producing expression statement).",
+        spec_ref: "design/03-core-calculus-and-semantics/02-values-and-equality.md §2.1",
+        bad_example: "f() { 1; 2 }",
+        good_example: "f() { _ = 1; 2 }",
+        typical_safety: PRES,
     },
     RuleExplain {
         code: "E_NON_EXHAUSTIVE_MATCH",

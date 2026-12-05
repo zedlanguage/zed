@@ -30,6 +30,7 @@ pub(crate) struct MatchCheckState {
     pub(crate) arms: Vec<MatchArm>,
     pub(crate) idx: usize,
     pub(crate) arm_tys: Vec<TypeId>,
+    pub(crate) reachable_arms: Vec<ExprId>,
     pub(crate) mode: CheckMode,
     pub(crate) pats: PatArena,
     pub(crate) tracker: MatchTracker,
@@ -67,6 +68,7 @@ pub(crate) fn start_match(
         arms,
         idx: 0,
         arm_tys: Vec::new(),
+        reachable_arms: Vec::new(),
         mode,
         pats: PatArena::new(),
         tracker,
@@ -229,6 +231,9 @@ pub(crate) fn step_after_match_arm(
     env.rollback_branch_narrowings(mark);
     if st.current_arm_reachable {
         st.arm_tys.push(ty);
+        if let Some(arm) = st.arms.get(st.idx) {
+            st.reachable_arms.push(arm.body);
+        }
     }
     st.idx += 1;
     work.push(Step::NextMatchArm(Box::new(st)));
@@ -293,6 +298,9 @@ fn finish_match(
             inputs.interner,
             refusal_diag(span, &refusal),
         ),
+    }
+    if env.config.enforce_uniform_blocks {
+        crate::block_check::check_match_uniform_branches(env, inputs, st.id, &st.reachable_arms);
     }
     let res = env.arena.union(st.arm_tys);
     env.set_expr_type(st.id, res);

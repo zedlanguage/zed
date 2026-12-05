@@ -13,27 +13,27 @@ use zed_syntax::ast::{
 };
 use zed_types::{TypeId, extract_atoms, is_subtype, without_atoms};
 
+use crate::block_check::{LoopUniformInput, finish_loop_uniform};
 use crate::env::TypeEnv;
+use crate::gen_check::checkpoint::{
+    MustAssignResult, analyze_must_assign, check_break_checkpoint_acyclicity,
+    compute_break_checkpoints,
+};
+use crate::gen_check::flow::{LoopFlowAnalysis, analyze_loop_flow};
+use crate::gen_check::loop_init::{
+    InitBindTables, bind_initial_target_types, build_prelim_frame_ty, validate_loop_initials,
+};
+use crate::gen_check::loop_plan::{
+    bind_initial_target_key_binders, check_loop_static_boundaries, collect_all_gen_var_types,
+    first_update_spans, synthesize_loop_plan,
+};
+use crate::gen_check::state::{ActiveLoopCtx, GenFrame, LoopBodyState, LoopInitState};
+use crate::gen_check::widen::{check_declared_gen_var_updates, widen_gen_carrier};
 use crate::gen_check::{
     E_GEN_GUARD_NOT_BOOL, E_GEN_PRIMED_READ, E_GEN_SELF_LOOP_FIELD, E_GEN_UNPRIMED_LOOP_PUSH,
-    E_GEN_UNUPDATED_RECURRENCE, GuardPlan, GuardPos,
-    checkpoint::{
-        MustAssignResult, analyze_must_assign, check_break_checkpoint_acyclicity,
-        compute_break_checkpoints,
-    },
-    emit_gen_error, emit_gen_error_with_note, ensure_top_loop_bindings_indexed,
-    flow::{LoopFlowAnalysis, analyze_loop_flow},
-    loop_init::{
-        InitBindTables, bind_initial_target_types, build_prelim_frame_ty, validate_loop_initials,
-    },
-    loop_plan::{
-        bind_initial_target_key_binders, check_loop_static_boundaries, collect_all_gen_var_types,
-        first_update_spans, synthesize_loop_plan,
-    },
-    presburger::synthesize_loop_step_count,
+    E_GEN_UNUPDATED_RECURRENCE, GuardPlan, GuardPos, emit_gen_error, emit_gen_error_with_note,
+    ensure_top_loop_bindings_indexed, presburger::synthesize_loop_step_count,
     retention::infer_retention_windows_typed,
-    state::{ActiveLoopCtx, GenFrame, LoopBodyState, LoopInitState},
-    widen::{check_declared_gen_var_updates, widen_gen_carrier},
 };
 use crate::infer::{CallableFrame, CheckInputs, CheckMode, Step, record};
 use crate::ty_lower::lower_type;
@@ -50,6 +50,7 @@ pub(crate) fn enter_loop_expr(
     work: &mut Vec<Step>,
 ) {
     ensure_top_loop_bindings_indexed(env, inputs);
+    env.blocks.loop_body_exprs.insert(body);
     let summary = analyze_loop_syntax(inputs.ast, inputs.interner, id);
     let loop_name = env.gen_plans.loop_bindings.get(&id).copied();
 
@@ -214,7 +215,7 @@ pub(crate) fn finish_loop_body(
 ) {
     let until_start = vals.len().saturating_sub(state.until_stops.len());
     let until_tys: Vec<TypeId> = vals.drain(until_start..).collect();
-    let _body_ty = vals.pop();
+    let body_ty = vals.pop();
     let while_start = vals.len().saturating_sub(state.while_stops.len());
     let while_tys: Vec<TypeId> = vals.drain(while_start..).collect();
 
@@ -234,7 +235,11 @@ pub(crate) fn finish_loop_body(
         &state.until_stops,
         &until_tys,
     );
-    let plan = analyze_and_build_loop_plan(env, inputs, &state, &guards, guard_atoms);
+    let mut plan = analyze_and_build_loop_plan(env, inputs, &state, &guards, guard_atoms);
+    if env.config.enforce_uniform_blocks {
+        let li = LoopUniformInput::new(state.id, state.body, state.span, &state.summary, body_ty);
+        finish_loop_uniform(env, inputs, li, &mut plan);
+    }
     let _ = env.gen_plans.active_loops.pop();
     env.rollback_branch_narrowings(state.loop_mark);
 

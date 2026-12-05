@@ -126,7 +126,7 @@ fn step_engine(
         | Step::EnterIf { .. }
         | Step::AfterIfCond { .. }
         | Step::AfterIfThen { .. }
-        | Step::AfterIfElse { .. } => step_block_and_if(env, inputs, callables, step, work, vals),
+        | Step::AfterIfElse(_) => step_block_and_if(env, inputs, callables, step, work, vals),
         Step::EnterLocalFnBody(_)
         | Step::FinishLocalFn(_)
         | Step::FinishLocalExpect { .. }

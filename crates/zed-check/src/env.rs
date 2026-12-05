@@ -5,21 +5,23 @@ use zed_domains::ScalarDomain;
 use zed_ds::DenseMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
-use zed_resolve::{DefId, DefKind, ResolvedUnit};
+use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{DeclId, ExprId, PatId, TypeId as AstTypeId};
 use zed_types::{TypeArena, TypeId};
 
+use crate::block_check::{BlockTable, CheckConfig};
+use crate::effects::EffectTable;
 use crate::tx::{TrialTx, TxMark, TxTables, UndoEntry};
 use crate::ufcs_buckets::{BucketCacheKey, OverloadBuckets};
 pub use crate::{atom_bubble::AtomBubblePolicy, ops_num::type_to_scalar_domain};
-use crate::{coll_ops::CollectionOp, descent::TerminationTable, gen_check::GenTable};
-use crate::{diag_constraints::is_refined_domain_type, interp::InterpHolePlan, join::JoinTable};
 use crate::{
-    infer_step::PunSite, match_sound::PatGuardPlan, order::OrderTable, rec::RecUnitSummary,
+    coll_ops::CollectionOp, descent::TerminationTable, diag_constraints::is_refined_domain_type,
+    gen_check::GenTable, infer_step::PunSite, interp::InterpHolePlan, join::JoinTable,
+    match_sound::PatGuardPlan, order::OrderTable, rec::RecUnitSummary, rec_fold::RecFoldTable,
+    record::StructInfo, remap::RemapPlan, remap::RemapTable, repairs::DivZeroOrigin,
+    scan::ScanTable,
 };
-use crate::{rec_fold::RecFoldTable, record::StructInfo, remap::RemapPlan, remap::RemapTable};
-use crate::{repairs::DivZeroOrigin, scan::ScanTable};
 
 /// Single parameter signature metadata stored on a callable definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +87,10 @@ pub struct TypedUnit {
     pub(crate) rec_fold: RecFoldTable,
     pub(crate) termination: TerminationTable,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
+    /// Compiler-inferred `readsExternal`/`writesExternal` facts (`design/03-06 §6.1`).
+    pub effects: EffectTable,
+    /// Four-form block classifications (`design/03-02 §2.1`).
+    pub blocks: BlockTable,
     /// Structured diagnostics and verified repair options.
     pub diags: DiagBag,
 }
@@ -193,6 +199,9 @@ pub struct TypeEnv {
     pub(crate) rec_fold: RecFoldTable,
     pub(crate) termination: TerminationTable,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
+    pub(crate) effects: EffectTable,
+    pub(crate) blocks: BlockTable,
+    pub(crate) config: CheckConfig,
     /// Cycle guard while lowering mutually importing `struct` declarations.
     pub active_structs: FastHashSet<DefId>,
     /// AST type-alias definitions (`DefId -> AstTypeId`) for lazy alias expansion.
@@ -282,6 +291,9 @@ impl TypeEnv {
             rec_fold: RecFoldTable::default(),
             termination: TerminationTable::default(),
             resolved_builtin_spans: FastHashSet::default(),
+            effects: EffectTable::default(),
+            blocks: BlockTable::default(),
+            config: CheckConfig::default(),
             active_structs: FastHashSet::default(),
             type_aliases: FastHashMap::default(),
             type_alias_by_name: FastHashMap::default(),
@@ -305,21 +317,8 @@ impl TypeEnv {
             diags: Vec::new(),
             tx: TrialTx::new(),
         };
-        env.index_resolved_defs(resolved, interner);
+        crate::index_resolved_defs(&mut env, resolved, interner);
         env
-    }
-
-    fn index_resolved_defs(&mut self, resolved: &ResolvedUnit, interner: &Interner) {
-        for (id, info) in resolved.defs.iter_enumerated() {
-            let _ = self.def_names.insert(id, info.name);
-            if matches!(info.kind, DefKind::Param | DefKind::Local | DefKind::Value) {
-                self.binder_defs.insert((info.name, info.span), id);
-            } else if matches!(info.kind, DefKind::Prelude { is_func: true })
-                && let Some(n) = interner.resolve(info.name)
-            {
-                crate::seed_prelude_func(self, id, info.name, n, info.span);
-            }
-        }
     }
 
     /// Looks up the resolver [`DefId`] for a parameter or local binder by `(name, span)`.
@@ -492,6 +491,8 @@ impl TypeEnv {
             rec_fold: self.rec_fold,
             termination: self.termination,
             resolved_builtin_spans: self.resolved_builtin_spans,
+            effects: self.effects,
+            blocks: self.blocks,
             diags,
         }
     }

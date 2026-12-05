@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod atom_bubble;
+pub mod block_check;
 pub mod call_bound;
 pub mod calls;
 mod calls_builtin;
@@ -22,6 +23,7 @@ mod cone_walk;
 pub mod descent;
 pub mod diag;
 pub mod diag_constraints;
+pub mod effects;
 pub mod elab;
 pub mod env;
 pub mod facet;
@@ -82,12 +84,17 @@ pub mod witness;
 use zed_domains::Interval;
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
-use zed_resolve::{DefId, PreludeConfig, ResolveError, ResolvedUnit, resolve_unit};
+use zed_resolve::{DefId, DefKind, PreludeConfig, ResolveError, ResolvedUnit, resolve_unit};
 use zed_span::{FileId, Span};
 use zed_syntax::{ParseOutput, parse_module};
 use zed_types::TypeId;
 
 pub use atom_bubble::AtomBubblePolicy;
+pub use block_check::{
+    BlockForm, BlockTable, BranchShape, CheckConfig, E_BRANCH_BINDING_MISMATCH,
+    E_BRANCH_SHAPE_MISMATCH, E_DEAD_EFFECTLESS_BLOCK, E_EMPTY_BLOCK_VALUE,
+    E_MULTIPLE_BARE_EXPRESSIONS, E_UNMASKED_BLOCK_BINDING,
+};
 pub use call_bound::{CallBound, MemoryVerdict};
 pub use codec::{
     CheckedViaPort, CodecClass, CodecCountUnit, CodecDiagnosticPos, CodecErrorMask,
@@ -108,6 +115,7 @@ pub use descent::{
     LexRankLevel, LexRankSlot, SizeChangeEdge, SizeChangeGraph, SizeRel, TerminationProofKind,
     TerminationTable,
 };
+pub use effects::{EffectTable, ExternalEffects, analyze_unit_effects};
 pub use elab::{
     ElabError, ElaboratedAsInto, ElaboratedUnit, KernelOracle, elaborate_checked,
     elaborate_module_source, elaborate_unit_checked, lower_as_into_to_zir_and_kernel,
@@ -184,7 +192,29 @@ pub fn check_unit(
     interner: &mut Interner,
     source: Option<&str>,
 ) -> TypedUnit {
-    let mut typed = infer_decl::check_unit(ast, top_decls, resolved, interner, source);
+    check_unit_with_config(
+        ast,
+        top_decls,
+        resolved,
+        interner,
+        source,
+        CheckConfig::default(),
+    )
+}
+
+/// Checks a complete parsed and resolved compilation unit using explicit
+/// [`CheckConfig`] (e.g. [`CheckConfig::UNIFORM_BLOCKS`]).
+#[must_use]
+pub fn check_unit_with_config(
+    ast: &zed_syntax::ast::AstArena,
+    top_decls: &[zed_syntax::ast::DeclId],
+    resolved: &ResolvedUnit,
+    interner: &mut Interner,
+    source: Option<&str>,
+    config: CheckConfig,
+) -> TypedUnit {
+    let mut typed =
+        infer_decl::check_unit_with_config(ast, top_decls, resolved, interner, source, config);
     gen_check::check_top_level_indexed_defs(&mut typed, ast, top_decls, resolved, interner, source);
     typed
 }
@@ -303,6 +333,19 @@ pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConf
     prelude
 }
 
+pub(crate) fn index_resolved_defs(env: &mut TypeEnv, resolved: &ResolvedUnit, interner: &Interner) {
+    for (id, info) in resolved.defs.iter_enumerated() {
+        let _ = env.def_names.insert(id, info.name);
+        if matches!(info.kind, DefKind::Param | DefKind::Local | DefKind::Value) {
+            env.binder_defs.insert((info.name, info.span), id);
+        } else if matches!(info.kind, DefKind::Prelude { is_func: true })
+            && let Some(n) = interner.resolve(info.name)
+        {
+            seed_prelude_func(env, id, info.name, n, info.span);
+        }
+    }
+}
+
 pub(crate) fn seed_prelude_func(
     env: &mut TypeEnv,
     def_id: DefId,
@@ -373,15 +416,27 @@ pub fn check_module_source(
     source: &str,
     interner: &mut Interner,
 ) -> (ParseOutput, ResolvedUnit, TypedUnit) {
+    check_module_source_with_config(file, source, interner, CheckConfig::default())
+}
+
+/// End-to-end pure convenience pipeline with explicit [`CheckConfig`].
+#[must_use]
+pub fn check_module_source_with_config(
+    file: FileId,
+    source: &str,
+    interner: &mut Interner,
+    config: CheckConfig,
+) -> (ParseOutput, ResolvedUnit, TypedUnit) {
     let parsed = parse_module(file, source, interner);
     let prelude = standard_prelude_with_collections(interner);
     let mut resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
-    let typed = check_unit(
+    let typed = check_unit_with_config(
         &parsed.arena,
         &parsed.top_decls,
         &resolved,
         interner,
         Some(source),
+        config,
     );
     resolved.errors.retain(|err| {
         !matches!(

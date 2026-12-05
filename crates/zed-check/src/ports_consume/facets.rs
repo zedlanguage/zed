@@ -12,7 +12,7 @@ use crate::ports::{
     PortSpec,
 };
 
-pub(super) fn extract_port_spec_from_facets(
+pub(crate) fn extract_port_spec_from_facets(
     ast: &AstArena,
     root: ExprId,
     name: SymId,

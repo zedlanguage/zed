@@ -250,6 +250,19 @@ fn offline_diag_catalog_is_sorted_complete_and_renders_plain_and_json() -> TestR
         assert_eq!(lookup_rule(&r.code.to_ascii_lowercase()), Some(r));
     }
     assert!(lookup_rule("E_DOES_NOT_EXIST").is_none());
+    for block_code in [
+        "E_EMPTY_BLOCK_VALUE",
+        "E_DEAD_EFFECTLESS_BLOCK",
+        "E_MULTIPLE_BARE_EXPRESSIONS",
+        "E_UNMASKED_BLOCK_BINDING",
+        "E_BRANCH_SHAPE_MISMATCH",
+        "E_BRANCH_BINDING_MISMATCH",
+    ] {
+        let entry = lookup_rule(block_code).ok_or("missing four-form block catalog rule")?;
+        assert_eq!(entry.code, block_code);
+        assert!(entry.render_plain().contains(block_code));
+        assert!(entry.render_json().contains(block_code));
+    }
 
     let sample = lookup_rule("E_UNHANDLED_FAILURE").ok_or("missing E_UNHANDLED_FAILURE")?;
     let plain = sample.render_plain();

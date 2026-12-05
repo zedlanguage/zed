@@ -12,7 +12,7 @@ const LOCAL: RepairSafety = RepairSafety::LocalControlOrFallback;
 const API: RepairSafety = RepairSafety::ApiChanging;
 const CAP: RepairSafety = RepairSafety::CapabilityOrTargetChanging;
 
-pub(crate) const RULES_PART2: [RuleExplain; 44] = [
+pub(crate) const RULES_PART2: [RuleExplain; 45] = [
     RuleExplain {
         code: "E_OVERLOAD_OVERLAP",
         title: "Incomparable overlapping overloads",
@@ -431,6 +431,16 @@ pub(crate) const RULES_PART2: [RuleExplain; 44] = [
         spec_ref: "design/04-type-system-and-verification/01-set-theoretic-types.md §1",
         bad_example: "f(x: NoSuchType) -> int = 0;",
         good_example: "Import or declare `NoSuchType`, or use a built-in type such as `int`.",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_UNMASKED_BLOCK_BINDING",
+        title: "Unmasked binding in block with bare (non-assignment) expression",
+        severity: ERR,
+        summary: "Every value binding in a block that also includes a bare (non-assignment) expression or `return` must be declared `local` so masked helpers are explicit.",
+        spec_ref: "design/03-core-calculus-and-semantics/02-values-and-equality.md §2.1",
+        bad_example: "f() { a = 1; a + 2 }",
+        good_example: "f() { local a = 1; a + 2 }",
         typical_safety: PRES,
     },
     RuleExplain {

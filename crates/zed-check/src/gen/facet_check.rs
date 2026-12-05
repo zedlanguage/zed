@@ -97,6 +97,7 @@ pub(crate) fn finish_read_facet(
     match inputs.interner.resolve(facet).unwrap_or("") {
         "len" => finish_len_facet(env, id, loop_expr, vals),
         "frames" => finish_frames_facet(env, id, loop_expr, span, vals),
+        "readsExternal" | "writesExternal" => record(env, id, env.arena.bool_ty, vals),
         _ => record(env, id, env.arena.any, vals),
     }
 }
@@ -307,10 +308,22 @@ pub(crate) fn finish_mut_method_call(
     let start = vals.len().saturating_sub(arg_count);
     let _ = vals.drain(start..);
     let recv_ty = vals.pop().unwrap_or(env.arena.any);
-    let ret_ty = env
-        .ufcs_by_name
-        .get(&method)
-        .and_then(|cands| cands.first().copied())
+    let chosen_def = env.ufcs_by_name.get(&method).and_then(|cands| {
+        cands
+            .iter()
+            .copied()
+            .find(|d| {
+                env.fn_sigs
+                    .get(d)
+                    .and_then(|sig| sig.params.first())
+                    .is_some_and(|p| p.ty == recv_ty)
+            })
+            .or_else(|| cands.first().copied())
+    });
+    if let Some(def_id) = chosen_def {
+        env.set_selected_call(id, def_id);
+    }
+    let ret_ty = chosen_def
         .and_then(|def_id| env.fn_sigs.get(&def_id).map(|sig| sig.ret_ty))
         .unwrap_or(recv_ty);
     record(env, id, ret_ty, vals);

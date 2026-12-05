@@ -18,6 +18,7 @@ use zed_zir::validate::{
 };
 use zed_zir::{ValueId, ZirModule};
 
+pub(crate) use self::facets::extract_port_spec_from_facets;
 pub(crate) use self::unit_check::{check_unit_ports, collect_unit_must_consume_decls};
 pub(crate) use self::walk::{collect_pat_binders, must_consume_site_tag, unwrap_facet_chain};
 
