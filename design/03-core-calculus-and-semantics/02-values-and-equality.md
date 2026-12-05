@@ -405,6 +405,32 @@ fail:
 | `lhs.implies(rhs)` | `true` (`rhs` skipped) | `rhs` (yields `#b` if `rhs == #b`) | `#a` (`rhs` skipped) |
 | `if c { t } else { f }` | evaluates `f` (`t` skipped) | evaluates `t` (`f` skipped) | `#a` (both skipped) |
 
+### Parallel Temporal Short-Circuit Operators (`&&&` and `|||`)
+
+**Normative.** Whereas `&&` and `||` serialize operands in strict left-to-right source order, Zed provides parallel **temporal short-circuit** Boolean operators **`&&&`** (parallel AND) and **`|||`** (parallel OR):
+
+```zed
+ok = checkFast(x) &&& checkHeavyA(x) &&& checkHeavyB(x);
+found = searchIndexA(q) ||| searchIndexB(q) ||| searchIndexC(q);
+```
+
+1. **Flat N-ary parallel launch and temporal cancellation:**
+   - A homogeneous chain `e_1 &&& e_2 &&& ... &&& e_k` (`k >= 2`) flattens into a single N-ary parallel task group (`ParAnd`), and `e_1 ||| e_2 ||| ... ||| e_k` flattens into a single N-ary parallel task group (`ParOr`).
+   - The scheduler is free to launch and track a task for every operand `e_1, ..., e_k` concurrently (via Zed's Heartbeat Work-Stealing scheduler, or cooperatively on single-core targets).
+   - **Temporal short-circuiting:** As soon as **any** operand finishes with the absorbing value (`false` for `&&&`, `true` for `|||`), the task group immediately cancels/kills all remaining sibling tasks (recursively cancelling nested parallel tasks) because those branches can no longer change the Boolean outcome, waits for structured teardown so all Perceus reference counts drain cleanly (`live_objects() == 0`), and returns that absorbing Boolean. If no operand produces the absorbing value, the expression returns `true` (for `&&&`) or `false` (for `|||`) once all `k` operands complete.
+2. **Strict static effect and port-order restrictions (checked post-specialization):**
+   - **No external writes (`E_PAR_BOOL_WRITES_EXTERNAL`):** Operands of `&&&` and `|||` **MUST NOT** carry `writesExternal`. Because operands execute concurrently and may be killed at arbitrary points when a sibling short-circuits, external writes would cause unpredictable, schedule-dependent side effects. The error diagnostic **MUST** explain this reason explicitly, point to the write site/callee chain, and offer replacing `&&&`/`|||` with sequential `&&`/`||`.
+   - **No order-dependent external reads (`E_PAR_BOOL_ORDER_DEPENDENT_READ`):** Operands of `&&&` and `|||` **MUST NOT** carry `readsExternal` **unless** every reachable external read is statically classified as **order-independent** (`orderIndependentRead`, e.g., OS entropy `randomBytes`, immutable `main::args`, or a read-only port explicitly declared `with commutes(#interchangeable)`; see [Section 6.1](./06-ports-capabilities-and-units.md#implicit-external-effect-facts-readsexternal-and-writesexternal)). Order-dependent ports (`m.stdin`, `main::files`, `fs::dir`, `m.env`, stores, clocks `now()`/`wallTime()`, sockets, child process streams, unannotated `@foreign`) are statically rejected because concurrent branches could read from the same port in a race-condition-dependent order (or be cancelled mid-read), causing downstream logic to behave indeterminately. The error diagnostic **MUST** explain this reason explicitly, name the offending port/callee, and offer sequential `&&`/`||` or hoisting the read into a `local` binding above the expression.
+   - **Dead-branch & specialization synergy:** Because effect checks settle after `CompileDag` specialization quiescence ([Part V, 02 §2.10](../05-compilation-and-runtime/02-interleaved-check-pe-dag.md#210-call-site-polyvariant-specialization-canonical-post-fold-deduplication-and-quiescent-fact-wave-propagation)), a specialized call whose external write or order-dependent read branch was statically pruned (`maybeLog(false)`) satisfies the restriction cleanly.
+3. **Symmetric compile-time constant pruning & narrowing rules:**
+   - Unlike sequential `&&`/`||`, `&&&` and `|||` are **symmetric** on compile-time absorbing constants: if **any** operand in `e_1 &&& ... &&& e_k` is statically proved `false` (or `true` in `|||`), **all** sibling operands — both to the left and to the right — are statically pruned by `GuardSelect` (contributing zero runtime tasks and zero propagated facts/taints/reads).
+   - **No cross-operand narrowing:** Because operands run concurrently, `e_i` does **not** narrow variables inside sibling `e_j` (`x != 0 &&& 10 / x > 2` does not prove `x != 0` in the right operand; use sequential `&&` when left-to-right guard narrowing is required).
+   - **Downstream narrowing preserved:** After `e_1 &&& ... &&& e_k` evaluates to `true` (e.g., in the `then` branch of `if (a &&& b)`), all operands' truth facts hold simultaneously; after `e_1 ||| ... ||| e_k` evaluates to `false` (e.g., in the `else` branch of `if (a ||| b)`), all operands' negated facts hold simultaneously.
+4. **Failure atoms and `@cryptosafe`:**
+   - On failure-free `bool` operands, `&&&` and `|||` are **100% deterministic** across any core count (matching `&&`/`||` on all terminating inputs, and terminating whenever any operand yields the absorbing Boolean even if a sibling would diverge).
+   - If an operand yields a loose failure atom `#a` before any absorbing Boolean arrives, the task group cancels remaining siblings and bubbles `#a` (or `#errs(...)` if multiple fail concurrently before cancellation takes effect). The rare absorbing-Boolean-vs-failure race on operands with unhandled failure atoms is enumerated explicitly in the Determinism Contract ([Section 6.1](./06-ports-capabilities-and-units.md#determinism-contract)); `--strict` warns on unhandled failure atoms inside `&&&`/`|||` offering `else #a -> ...`.
+   - Inside `@cryptosafe`, `&&&`/`|||` on secret operands automatically executes full-scan branch-free (`ctselect`, zero temporal cancellation) with a build note so secret timing is never leaked.
+
 ### Operations That Always Fail (and Six Explicit Limits)
 
 **Normative.** If static domain analysis proves that an operation can **only**
