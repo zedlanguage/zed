@@ -308,6 +308,250 @@ fn eval_clamp_fanout(
     }
 }
 
+/// `k` independent components `root_i(3i) -> mid_i(3i+1, clamp) -> leaf_i(3i+2)`.
+fn build_clamp_components(k: usize) -> Option<DirtyConeGraph> {
+    let mut nodes = Vec::with_capacity(3 * k);
+    let mut edges = Vec::with_capacity(2 * k);
+    for i in 0..k {
+        let base = 3 * i as u32;
+        for off in 0..3u32 {
+            nodes.push(ConeNodeSpec {
+                id: ConeNodeId(base + off),
+                fact_addr: addr_for(u64::from(base + off) + 1),
+                rank: VersionRank::new(u64::from(off), i as u64),
+                mode: NodeMode::Monotone,
+                zir_value: None,
+            });
+        }
+        edges.push(ConeEdgeSpec {
+            src: ConeNodeId(base),
+            dst: ConeNodeId(base + 1),
+        });
+        edges.push(ConeEdgeSpec {
+            src: ConeNodeId(base + 1),
+            dst: ConeNodeId(base + 2),
+        });
+    }
+    DirtyConeGraph::new(nodes, edges).ok()
+}
+
+fn eval_clamp_components(
+    id: ConeNodeId,
+    preds: &[OwnedWord],
+    _h: &mut RtHeap,
+) -> Result<OwnedWord, DirtyConeError> {
+    let v = preds.first().and_then(OwnedWord::as_int).unwrap_or(0);
+    if id.0 % 3 == 1 {
+        Ok(OwnedWord::int(v.clamp(0, 10)))
+    } else {
+        Ok(OwnedWord::int(v.wrapping_add(i64::from(id.0))))
+    }
+}
+
+/// `#1077` (`R5-R4-U1`): with `k` evicted leaves in `k` independent components
+/// (`256 -> 2,048`), 32 waves that each restore one evicted leaf must cost O(1)
+/// work and bytes without rebuilding eviction bookkeeping for the other `k - 1`.
+fn restore_one_evicted_leaf_per_wave_report() -> Result<ScalingReport, Box<dyn Error>> {
+    let rep = check_scaling_fresh(
+        "dirty_cone_restore_one_evicted_leaf_per_wave_o1",
+        256,
+        3,
+        |k| {
+            let mut heap = RtHeap::new();
+            let mut eng = build_clamp_components(k).map(DirtyConeEngine::new);
+            if let Some(e) = eng.as_mut() {
+                let all_roots = |v: i64| -> Vec<(ConeNodeId, OwnedWord)> {
+                    (0..k)
+                        .map(|i| (ConeNodeId(3 * i as u32), OwnedWord::int(v)))
+                        .collect()
+                };
+                let _ = e.commit_wave(&mut heap, 1, all_roots(15), eval_clamp_components);
+                let _ = e.commit_wave(&mut heap, 60, all_roots(16), eval_clamp_components);
+                let evicted = e.evict_older_than(&mut heap, 50).unwrap_or(0);
+                assert_eq!(evicted, k);
+                // First wave after eviction pays the one-off rebuild.
+                let _ = e.commit_wave(
+                    &mut heap,
+                    61,
+                    vec![(ConeNodeId(0), OwnedWord::int(17))],
+                    eval_clamp_components,
+                );
+            }
+            (heap, eng)
+        },
+        |(mut heap, mut eng)| {
+            let mut evaluated = 0usize;
+            if let Some(e) = eng.as_mut() {
+                for j in 1..=32u32 {
+                    if let Ok(rep) = e.commit_wave(
+                        &mut heap,
+                        61 + u64::from(j),
+                        vec![(ConeNodeId(3 * j), OwnedWord::int(17))],
+                        eval_clamp_components,
+                    ) {
+                        evaluated += rep.evaluated_nodes.len();
+                    }
+                }
+            }
+            assert_eq!(
+                evaluated, 64,
+                "each wave evaluates mid_j and restores leaf_j"
+            );
+            black_box((evaluated, heap, eng))
+        },
+    )?;
+    Ok(rep)
+}
+
+/// Graph for Case 2e: `0 -> 1(clamp) -> 2(derived m) -> leaf_i -> sink_i`,
+/// plus `touch_id -> sink_i` (to touch `leaf_i` via `retain_cached_pred`
+/// without touching `m`) and unrelated `u_root -> u_leaf`.
+fn build_derived_fanout_prune_graph(fanout: usize) -> Option<DirtyConeGraph> {
+    let total = 3 + 2 * fanout + 3;
+    let touch_id = (3 + 2 * fanout) as u32;
+    let u_root = touch_id + 1;
+    let u_leaf = touch_id + 2;
+    let mut nodes = Vec::with_capacity(total);
+    let mut edges = Vec::with_capacity(3 * fanout + 3);
+    for (id, ep, st) in [(0u32, 0u64, 0u64), (1, 1, 0), (2, 2, 0)] {
+        nodes.push(ConeNodeSpec {
+            id: ConeNodeId(id),
+            fact_addr: addr_for(u64::from(id) + 1),
+            rank: VersionRank::new(ep, st),
+            mode: NodeMode::Monotone,
+            zir_value: None,
+        });
+    }
+    edges.push(ConeEdgeSpec {
+        src: ConeNodeId(0),
+        dst: ConeNodeId(1),
+    });
+    edges.push(ConeEdgeSpec {
+        src: ConeNodeId(1),
+        dst: ConeNodeId(2),
+    });
+    for i in 0..fanout {
+        let leaf = (3 + i) as u32;
+        nodes.push(ConeNodeSpec {
+            id: ConeNodeId(leaf),
+            fact_addr: addr_for(u64::from(leaf) + 1),
+            rank: VersionRank::new(3, i as u64),
+            mode: NodeMode::Monotone,
+            zir_value: None,
+        });
+        edges.push(ConeEdgeSpec {
+            src: ConeNodeId(2),
+            dst: ConeNodeId(leaf),
+        });
+    }
+    for i in 0..fanout {
+        let leaf = (3 + i) as u32;
+        let sink = (3 + fanout + i) as u32;
+        nodes.push(ConeNodeSpec {
+            id: ConeNodeId(sink),
+            fact_addr: addr_for(u64::from(sink) + 1),
+            rank: VersionRank::new(4, i as u64),
+            mode: NodeMode::Monotone,
+            zir_value: None,
+        });
+        edges.push(ConeEdgeSpec {
+            src: ConeNodeId(leaf),
+            dst: ConeNodeId(sink),
+        });
+    }
+    for (id, ep, st) in [(touch_id, 0u64, 1u64), (u_root, 0, 2), (u_leaf, 1, 2)] {
+        nodes.push(ConeNodeSpec {
+            id: ConeNodeId(id),
+            fact_addr: addr_for(u64::from(id) + 1),
+            rank: VersionRank::new(ep, st),
+            mode: NodeMode::Monotone,
+            zir_value: None,
+        });
+    }
+    for i in 0..fanout {
+        edges.push(ConeEdgeSpec {
+            src: ConeNodeId(touch_id),
+            dst: ConeNodeId((3 + fanout + i) as u32),
+        });
+    }
+    edges.push(ConeEdgeSpec {
+        src: ConeNodeId(u_root),
+        dst: ConeNodeId(u_leaf),
+    });
+    DirtyConeGraph::new(nodes, edges).ok()
+}
+
+/// `#1077` (`R5-R4-U1`): evict derived `m` with `N -> 8N` cached successors
+/// plus unrelated `u_root -> u_leaf`, restore `m` in one wave, then verify
+/// subsequent early-cutoff waves through root `0` are `O(1)` (killing any
+/// lazy-no-prune variant that leaves stale fan-out entries in `evicted_succs`).
+fn restored_derived_fanout_pruned_report() -> Result<ScalingReport, Box<dyn Error>> {
+    let rep = check_scaling_fresh(
+        "dirty_cone_restored_derived_fanout_pruned_o1",
+        256,
+        3,
+        |fanout| {
+            let mut heap = RtHeap::new();
+            let mut eng = build_derived_fanout_prune_graph(fanout).map(DirtyConeEngine::new);
+            let touch_id = ConeNodeId((3 + 2 * fanout) as u32);
+            let u_root = ConeNodeId((4 + 2 * fanout) as u32);
+            if let Some(e) = eng.as_mut() {
+                let _ = e.commit_wave(
+                    &mut heap,
+                    1,
+                    vec![
+                        (ConeNodeId(0), OwnedWord::int(15)),
+                        (touch_id, OwnedWord::int(0)),
+                        (u_root, OwnedWord::int(7)),
+                    ],
+                    eval_clamp_fanout,
+                );
+                // Touch 0, 1, leaf_i (via retain_cached_pred from sink_i), and sink_i at epoch 60,
+                // leaving derived `m` (id 2) and unrelated `u_root -> u_leaf` at epoch 1.
+                let _ = e.commit_wave(
+                    &mut heap,
+                    60,
+                    vec![
+                        (ConeNodeId(0), OwnedWord::int(16)),
+                        (touch_id, OwnedWord::int(1)),
+                    ],
+                    eval_clamp_fanout,
+                );
+                let evicted = e.evict_older_than(&mut heap, 50).unwrap_or(0);
+                assert_eq!(evicted, 3);
+                // Restore `m`; incremental pruning must strip `0 -> 1 -> m -> leaf_i` while
+                // `u_root -> u_leaf` stays evicted.
+                let restored = e.commit_wave(
+                    &mut heap,
+                    61,
+                    vec![(ConeNodeId(0), OwnedWord::int(17))],
+                    eval_clamp_fanout,
+                );
+                assert!(restored.is_ok());
+            }
+            (heap, eng)
+        },
+        |(mut heap, mut eng)| {
+            let mut cutoffs = 0usize;
+            if let Some(e) = eng.as_mut() {
+                for step in 62..=189u64 {
+                    if let Ok(rep) = e.commit_wave(
+                        &mut heap,
+                        step,
+                        vec![(ConeNodeId(0), OwnedWord::int(15 + step as i64))],
+                        eval_clamp_fanout,
+                    ) {
+                        cutoffs += rep.cutoff_nodes.len();
+                    }
+                }
+            }
+            assert_eq!(cutoffs, 128);
+            black_box((cutoffs, heap, eng))
+        },
+    )?;
+    Ok(rep)
+}
+
 #[test]
 fn dirty_cone_hardware_pmu_scaling_suite() -> TestResult {
     assert!(build_disjoint_chains(512, 8).is_some());
@@ -500,6 +744,14 @@ fn dirty_cone_hardware_pmu_scaling_suite() -> TestResult {
         },
     )?;
     assert_o1_work(&r_cutoff_one_evicted_leaf)?;
+
+    // 2d. `#1077` (`R5-R4-U1`): O(1) per-wave restore of one evicted leaf while
+    // `k - 1` unrelated entries (`256 -> 2,048`) stay evicted.
+    assert_o1_work(&restore_one_evicted_leaf_per_wave_report()?)?;
+
+    // 2e. `#1077` (`R5-R4-U1`): O(1) early cutoff after restoring an evicted derived
+    // node with `N -> 8N` cached successors while an unrelated branch stays evicted.
+    assert_o1_work(&restored_derived_fanout_pruned_report()?)?;
 
     // 3. O(c log c) linear propagation across 128 -> 1,024 active nodes (MustAllocate).
     let r_prop = check_scaling_fresh(

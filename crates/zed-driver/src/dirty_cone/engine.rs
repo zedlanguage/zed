@@ -41,6 +41,7 @@ pub struct DirtyConeEngine {
     pub(super) evicted_ancestors_gen: Vec<u64>,
     pub(super) evicted_ancestors_dirty: bool,
     pub(super) evicted_succs: FastHashMap<ConeNodeId, Vec<ConeNodeId>>,
+    pub(super) evicted_succs_live: Vec<u32>,
     wave_stamp: u64,
     stats: DirtyConeStats,
 }
@@ -85,6 +86,7 @@ impl DirtyConeEngine {
             evicted_ancestors_gen: vec![0u64; n],
             evicted_ancestors_dirty: false,
             evicted_succs: FastHashMap::default(),
+            evicted_succs_live: vec![0u32; n],
             wave_stamp: 0,
             stats,
         }

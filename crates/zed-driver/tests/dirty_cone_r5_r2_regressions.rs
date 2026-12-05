@@ -341,6 +341,118 @@ fn r5_r3_u3_evicted_ancestors_unrelated_cutoff_and_single_leaf_restore() -> Test
     Ok(())
 }
 
+/// `#1077` (`R5-R4-U1`): verifies incremental `evicted_ancestors` pruning AND
+/// amortized `evicted_succs` list compaction (`list.len() > 2 * live`) when
+/// evicted leaves under a shared hub are restored one at a time while other
+/// entries stay evicted, plus derived-node restore pruning with cached fan-out
+/// (`live_objects() == 0`).
+#[test]
+fn r5_r4_u1_incremental_restore_pruning_and_succ_list_compaction() -> TestResult {
+    // Shared hub: 0 -> 1(clamp 10) -> {2, 3, 4, 5}, plus individual roots 6..=9 -> 2..=5,
+    // and unrelated evicted component 10 -> 11.
+    let graph = DirtyConeGraph::new(
+        vec![
+            spec(0, 0, 0),
+            spec(1, 1, 0),
+            spec(2, 2, 0),
+            spec(3, 2, 1),
+            spec(4, 2, 2),
+            spec(5, 2, 3),
+            spec(6, 0, 1),
+            spec(7, 0, 2),
+            spec(8, 0, 3),
+            spec(9, 0, 4),
+            spec(10, 0, 5),
+            spec(11, 1, 1),
+        ],
+        vec![
+            edge(0, 1),
+            edge(1, 2),
+            edge(1, 3),
+            edge(1, 4),
+            edge(1, 5),
+            edge(6, 2),
+            edge(7, 3),
+            edge(8, 4),
+            edge(9, 5),
+            edge(10, 11),
+        ],
+    )?;
+    let mut heap = RtHeap::new();
+    let mut eng = DirtyConeEngine::new(graph);
+
+    // Seed all 12 nodes at epoch 1.
+    eng.commit_wave(
+        &mut heap,
+        1,
+        vec![
+            (ConeNodeId(0), OwnedWord::int(15)),
+            (ConeNodeId(6), OwnedWord::int(1)),
+            (ConeNodeId(7), OwnedWord::int(2)),
+            (ConeNodeId(8), OwnedWord::int(3)),
+            (ConeNodeId(9), OwnedWord::int(4)),
+            (ConeNodeId(10), OwnedWord::int(9)),
+        ],
+        eval_clamp1,
+    )?;
+    // Touch 0, 1, 6, 7, 8, 9 at epoch 60 (unchanged 6..=9 cut off; 0=16 cuts off at 1),
+    // leaving leaves 2..=5 and unrelated 10 -> 11 at epoch 1.
+    eng.commit_wave(
+        &mut heap,
+        60,
+        vec![
+            (ConeNodeId(0), OwnedWord::int(16)),
+            (ConeNodeId(6), OwnedWord::int(1)),
+            (ConeNodeId(7), OwnedWord::int(2)),
+            (ConeNodeId(8), OwnedWord::int(3)),
+            (ConeNodeId(9), OwnedWord::int(4)),
+        ],
+        eval_clamp1,
+    )?;
+    assert_eq!(eng.evict_older_than(&mut heap, 50)?, 6); // 2, 3, 4, 5, 10, 11 evicted.
+
+    // Restore leaves 2, 3, 4 one at a time via unchanged roots 6, 7, 8:
+    // hub 1's `evicted_succs` drops live 4 -> 3 -> 2 -> 1 (`len == 4 > 2 * 1` compacts!).
+    for (step, (root, leaf)) in [(6u32, 2u32), (7, 3), (8, 4)].into_iter().enumerate() {
+        let rep = eng.commit_wave(
+            &mut heap,
+            61 + step as u64,
+            vec![(ConeNodeId(root), OwnedWord::int((step + 1) as i64))],
+            eval_clamp1,
+        )?;
+        assert_eq!(rep.evaluated_nodes, vec![ConeNodeId(leaf)]);
+        assert_eq!(
+            cached_int(&eng, &heap, leaf)?,
+            Some(10 + (step + 1) as i64 + i64::from(leaf))
+        );
+    }
+    // Restoring the last leaf (5) via root 9 empties hub 1 and prunes 0 -> 1 while 10 -> 11 stays evicted.
+    let rep_last = eng.commit_wave(
+        &mut heap,
+        64,
+        vec![(ConeNodeId(9), OwnedWord::int(4))],
+        eval_clamp1,
+    )?;
+    assert_eq!(rep_last.evaluated_nodes, vec![ConeNodeId(5)]);
+    assert_eq!(cached_int(&eng, &heap, 5)?, Some(19));
+
+    // Early cutoff on root 0 now skips the pruned hub and evaluates ONLY node 1.
+    let rep_cut = eng.commit_wave(
+        &mut heap,
+        65,
+        vec![(ConeNodeId(0), OwnedWord::int(17))],
+        eval_clamp1,
+    )?;
+    assert_eq!(rep_cut.evaluated_nodes, vec![ConeNodeId(1)]);
+    assert_eq!(rep_cut.cutoff_nodes, vec![ConeNodeId(1)]);
+    assert_eq!(cached_int(&eng, &heap, 10)?, None);
+    assert_eq!(cached_int(&eng, &heap, 11)?, None);
+
+    eng.release_all(&mut heap)?;
+    assert_eq!(heap.live_objects(), 0);
+    Ok(())
+}
+
 /// `#1077` (`R5-R2-U1`, `R5-R2-U2`): end-to-end `compile_source` must NEVER
 /// classify oscillating user-shadowed `max`/`bitOr`/`int.max` loops or
 /// loop-local closure captures as `IterationOrder::Fix(_)`.

@@ -5,7 +5,9 @@
 //! lazily cached backward closure `evicted_ancestors = ancestors(evicted_nodes
 //! U { succs(e) | e in evicted_nodes, !preds(e).is_empty() })` along with its
 //! sparse forward subgraph `evicted_succs`, rebuilt ONLY when `evicted_nodes`
-//! changes in `evict_older_than` or `commit_staged`:
+//! grows in `evict_older_than`. A restore in `commit_staged` removes exactly
+//! the nodes that leave the closure (`mark_restored_node`), so a wave that
+//! restores one entry does not pay for the entries that stay evicted:
 //! - Fast path (`O(|deltas|)`): when `evicted_nodes` is empty OR no wave input
 //!   lies in `evicted_ancestors`, [`DirtyConeEngine::prequeue_evicted_cones`]
 //!   returns immediately with zero fan-out traversal so early cutoff remains
@@ -65,20 +67,72 @@ impl DirtyConeEngine {
         }
     }
 
-    /// Removes `id` from `evicted_nodes` when a committed wave restores it,
-    /// invalidating the cached `evicted_ancestors` subgraph.
+    /// Removes `id` from `evicted_nodes` when a committed wave restores it and
+    /// removes from the cached `evicted_ancestors` exactly the nodes that no
+    /// longer belong to it, in time proportional to the removed part.
+    ///
+    /// A node stays in `evicted_ancestors` iff it is a seed (`is_evicted_seed`)
+    /// or has a successor in the set (`evicted_succs_live > 0`); because
+    /// [`DirtyConeGraph`] enforces a duplicate-free DAG, this fixpoint is unique
+    /// and equals a fresh rebuild. Entries of removed nodes stay in a non-empty
+    /// `evicted_succs` list until they outnumber live entries, then compact.
     pub(super) fn mark_restored_node(&mut self, id: ConeNodeId) {
-        if self.evicted_nodes.remove(&id) {
-            self.evicted_ancestors_dirty = true;
+        if !self.evicted_nodes.remove(&id) || self.evicted_ancestors_dirty {
+            return;
         }
+        let cur_gen = self.evict_gen;
+        let mut work = vec![id];
+        if !self.graph.preds(id).is_empty() {
+            work.extend_from_slice(self.graph.succs(id));
+        }
+        while let Some(node) = work.pop() {
+            let idx = node.index();
+            if self.evicted_ancestors_gen[idx] != cur_gen
+                || self.evicted_succs_live[idx] != 0
+                || self.is_evicted_seed(node)
+            {
+                continue;
+            }
+            self.evicted_ancestors_gen[idx] = cur_gen.wrapping_sub(1);
+            for &pred in self.graph.preds(node) {
+                let live = self.evicted_succs_live[pred.index()].saturating_sub(1);
+                self.evicted_succs_live[pred.index()] = live;
+                if live == 0 {
+                    self.evicted_succs.remove(&pred);
+                    work.push(pred);
+                } else if let Some(list) = self.evicted_succs.get_mut(&pred)
+                    && list.len() > 2 * live as usize
+                {
+                    let gens = &self.evicted_ancestors_gen;
+                    list.retain(|n| gens[n.index()] == cur_gen);
+                }
+            }
+        }
+    }
+
+    /// Returns `true` iff `id` is evicted or a direct successor of an evicted
+    /// derived node (the seeds of `evicted_ancestors`).
+    fn is_evicted_seed(&self, id: ConeNodeId) -> bool {
+        self.evicted_nodes.contains(&id)
+            || self
+                .graph
+                .preds(id)
+                .iter()
+                .any(|p| self.evicted_nodes.contains(p) && !self.graph.preds(*p).is_empty())
     }
 
     /// Clears all eviction tracking state on full arena teardown (`release_all`).
     pub(super) fn clear_eviction_tracking(&mut self) {
         self.evicted_nodes.clear();
-        self.evicted_succs.clear();
+        self.clear_evicted_succs();
         self.evicted_ancestors_dirty = false;
         self.evict_gen = self.evict_gen.wrapping_add(1);
+    }
+
+    fn clear_evicted_succs(&mut self) {
+        for (pred, _) in self.evicted_succs.drain() {
+            self.evicted_succs_live[pred.index()] = 0;
+        }
     }
 
     /// Rebuilds the backward closure `evicted_ancestors` and its exact sparse
@@ -87,7 +141,7 @@ impl DirtyConeEngine {
         self.evicted_ancestors_dirty = false;
         self.evict_gen = self.evict_gen.wrapping_add(1);
         let cur_gen = self.evict_gen;
-        self.evicted_succs.clear();
+        self.clear_evicted_succs();
 
         let mut work: Vec<ConeNodeId> = Vec::with_capacity(self.evicted_nodes.len());
         for &ev in &self.evicted_nodes {
@@ -107,6 +161,7 @@ impl DirtyConeEngine {
         while let Some(node) = work.pop() {
             for &pred in self.graph.preds(node) {
                 self.evicted_succs.entry(pred).or_default().push(node);
+                self.evicted_succs_live[pred.index()] += 1;
                 if self.evicted_ancestors_gen[pred.index()] != cur_gen {
                     self.evicted_ancestors_gen[pred.index()] = cur_gen;
                     work.push(pred);
