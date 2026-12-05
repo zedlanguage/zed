@@ -1,9 +1,10 @@
 //! Extended surface type grammar helpers (`syntax.peg` `ArrayType`,
 //! `Arrow` domain ranges `L .. U -> R`, and `TypeBounds` `for A in U`).
 
+use zed_intern::SymId;
 use zed_span::Span;
 
-use crate::ast::{ArrowParam, ShapeDim, Type, TypeBound, TypeId};
+use crate::ast::{ArrowParam, ShapeDim, Type, TypeBound, TypeFacet, TypeId};
 use crate::parser::Parser;
 use crate::token::{Keyword, TokenKind};
 
@@ -128,6 +129,47 @@ impl Parser<'_> {
             } else {
                 self.arena.set_type_bounds(ty, bounds);
             }
+        }
+    }
+
+    fn eat_type_facet_head(&mut self) -> Option<(Span, SymId)> {
+        if !self.at_kw(Keyword::With) || self.peek_at(2) != TokenKind::LParen {
+            return None;
+        }
+        let TokenKind::Ident(facet) = self.peek_at(1) else {
+            return None;
+        };
+        let start = self.bump().span; // `with`
+        self.bump(); // `facet`
+        Some((start, facet))
+    }
+
+    /// Parses zero or more trailing `TypeFacet = 'with' FacetCall` clauses
+    /// (`syntax.peg:284-285`, `L7`) and attaches them to `ty`.
+    pub(crate) fn parse_type_facets(&mut self, ty: TypeId) {
+        let Some((start, facet)) = self.eat_type_facet_head() else {
+            return;
+        };
+        let (args, _sort_dirs) = self.parse_call_args();
+        let mut facets = vec![TypeFacet {
+            facet,
+            args,
+            span: start.merge(self.prev_span()),
+        }];
+        while let Some((f_start, f_name)) = self.eat_type_facet_head() {
+            let (f_args, _sort_dirs) = self.parse_call_args();
+            facets.push(TypeFacet {
+                facet: f_name,
+                args: f_args,
+                span: f_start.merge(self.prev_span()),
+            });
+        }
+        if let Some(prev) = self.arena.type_facets(ty) {
+            let mut merged = prev.to_vec();
+            merged.extend(facets);
+            self.arena.set_type_facets(ty, merged);
+        } else {
+            self.arena.set_type_facets(ty, facets);
         }
     }
 }

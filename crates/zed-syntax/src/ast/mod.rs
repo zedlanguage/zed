@@ -27,7 +27,9 @@ pub use gen_ast::{
     InitialInfo, LoopKind, LoopSyntaxSummary, StepLocalInfo, StopKind, StopSite,
     analyze_loop_syntax, extract_mut_root_var, is_primed_name, primed_base_name,
 };
-pub use ty_pat::{ArrowParam, Pat, PatField, ShapeDim, Type, TypeArg, TypeBound, TypeField};
+pub use ty_pat::{
+    ArrowParam, Pat, PatField, ShapeDim, Type, TypeArg, TypeBound, TypeFacet, TypeField,
+};
 
 /// Compact `Copy` handle for an [`Expr`] node in [`AstArena`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -68,6 +70,7 @@ pub struct AstArena {
     any_tuple_types: Vec<TypeId>,
     any_payload_atoms: Vec<TypeId>,
     type_bounds: Vec<(TypeId, Vec<TypeBound>)>,
+    type_facets: Vec<(TypeId, Vec<TypeFacet>)>,
     call_arg_sort_dirs: Vec<((ExprId, u32), SortDir)>,
     annot_arg_sort_dirs: Vec<((DeclId, u32, u32), SortDir)>,
     expr_param_pats: Vec<((ExprId, u32), PatId)>,
@@ -95,6 +98,7 @@ impl AstArena {
             any_tuple_types: Vec::new(),
             any_payload_atoms: Vec::new(),
             type_bounds: Vec::new(),
+            type_facets: Vec::new(),
             call_arg_sort_dirs: Vec::new(),
             annot_arg_sort_dirs: Vec::new(),
             expr_param_pats: Vec::new(),
@@ -279,6 +283,20 @@ impl AstArena {
             .binary_search_by_key(&id, |&(tid, _)| tid)
             .ok()
             .map(|idx| self.type_bounds[idx].1.as_slice())
+    }
+
+    /// Attaches `TypeFacet` clauses (`with facet(...)`) to a [`Type`] node.
+    pub fn set_type_facets(&mut self, id: TypeId, facets: Vec<TypeFacet>) {
+        insert_sorted_kv(&mut self.type_facets, id, facets);
+    }
+
+    /// Returns `TypeFacet` clauses (`with facet(...)`) attached to `id`, if present.
+    #[must_use]
+    pub fn type_facets(&self, id: TypeId) -> Option<&[TypeFacet]> {
+        self.type_facets
+            .binary_search_by_key(&id, |&(tid, _)| tid)
+            .ok()
+            .map(|idx| self.type_facets[idx].1.as_slice())
     }
 
     /// Attaches a [`SortDir`] (`asc` / `desc`) to argument `arg_idx` of call expression `expr`.

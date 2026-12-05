@@ -292,7 +292,7 @@ impl<'a> Fmt<'a> {
         });
     }
 
-    fn push_call_args_with(
+    pub(super) fn push_call_args_with(
         &mut self,
         args: &[CallArg],
         ind: usize,

@@ -483,3 +483,61 @@ run(es: [int]) = es.sort(desc e -> e, asc e -> -e).map(((a, b)) -> a * b);
         "expected >= 24 .zed files across 21 R3+R4 corpus entries (incl. multi-unit packages), checked {checked_files}"
     );
 }
+
+#[test]
+fn roundtrip_type_facets_and_all_6_new_r5_corpus_files() {
+    // 1. Single, chained, parenthesized-merge, bounded, and nested `TypeFacet` forms.
+    let facet_src = r#"
+type Meters = f64 with units("m");
+type CleanSpeed = f64 with units("m/s") with taint(#clean);
+type MergedFacet = (int with units("m")) with taint(#clean);
+type BoundedFacet = A with units("m") for A in f64;
+type NestedFacet = (int with taint(#clean)) | bool;
+f(positional xs: [int] with bound(16)) -> int with taint(#clean) {
+  moves: int ->? Utf8String ->? int with reducer((+));
+  loop {
+    initial acc: int = 0 with carryForward;
+    acc' = acc + 1;
+    until acc' > 2;
+  };
+  0
+}
+"#;
+    assert_module_roundtrip(facet_src);
+
+    // Non-vacuous side-table check on `parse_type` for chained + parenthesized-merged facets.
+    let mut interner = Interner::new();
+    let (a1, t1, e1) = zed_syntax::parse_type(
+        FileId(0),
+        "(int with units(\"m\")) with taint(#clean)",
+        &mut interner,
+    );
+    assert!(e1.is_empty(), "parse_type errors: {e1:?}");
+    assert_eq!(a1.type_facets(t1).map(|fs| fs.len()), Some(2));
+    assert_eq!(
+        zed_syntax::format_type(&a1, &interner, t1),
+        "int with units(\"m\") with taint(#clean)"
+    );
+
+    // Negative control: `with 123()` is NOT a valid `TypeFacet` (`Ident` required after `with`).
+    let bad = parse_module(FileId(0), "x: int with 123();\n", &mut interner);
+    assert!(!bad.errors.is_empty());
+
+    // 2. All 6 new R5 core corpus programs (#14, #15, #16, #17, #18, #29) + #20 taint parse & round-trip!
+    let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zed/corpus");
+    for rel in [
+        "14-clustering.zed",
+        "15-spreadsheet.zed",
+        "16-game-tick.zed",
+        "17-sensor-pipeline.zed",
+        "18-socket-wordfreq.zed",
+        "20-taint.zed",
+        "29-late-dedup.zed",
+    ] {
+        let read_res = fs::read_to_string(corpus_dir.join(rel));
+        assert!(read_res.is_ok(), "failed to read {rel}: {read_res:?}");
+        if let Ok(src) = read_res {
+            assert_module_roundtrip(&src);
+        }
+    }
+}

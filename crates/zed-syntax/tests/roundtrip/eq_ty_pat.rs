@@ -43,6 +43,23 @@ pub(crate) fn push_ty_eq(
         (None, None) => {}
         _ => return false,
     }
+    match (a.type_facets(t1), b.type_facets(t2)) {
+        (Some(f1), Some(f2)) => {
+            if f1.len() != f2.len()
+                || !f1.iter().zip(f2).all(|(x, y)| {
+                    x.facet == y.facet
+                        && x.args.len() == y.args.len()
+                        && x.args.iter().zip(&y.args).all(|(a1, a2)| {
+                            a1.label == a2.label && push_opt_expr(a1.value, a2.value, work)
+                        })
+                })
+            {
+                return false;
+            }
+        }
+        (None, None) => {}
+        _ => return false,
+    }
     match (a.type_bounds(t1), b.type_bounds(t2)) {
         (Some(b1), Some(b2)) => {
             if b1.len() != b2.len()

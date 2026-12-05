@@ -3,7 +3,7 @@
 use zed_intern::SymId;
 use zed_span::Span;
 
-use super::{ExprId, PatId, RangeKind, TypeId};
+use super::{CallArg, ExprId, PatId, RangeKind, TypeId};
 
 /// Named field inside a record type `{ x: int, y: f64 }`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +55,17 @@ pub struct TypeBound {
     /// Upper/domain bound type (`TypeUnion`).
     pub bound: TypeId,
     /// Span covering `Name 'in' TypeUnion`.
+    pub span: Span,
+}
+
+/// Type facet clause attached to a type (`T with facet(args...)`, `syntax.peg:285`, `L7`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeFacet {
+    /// Facet name (`reducer`, `units`, `taint`, `bound`, ...).
+    pub facet: SymId,
+    /// Facet call argument list.
+    pub args: Vec<CallArg>,
+    /// Span covering `'with' FacetCall`.
     pub span: Span,
 }
 

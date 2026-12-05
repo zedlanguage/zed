@@ -8,9 +8,10 @@ use crate::parser::Parser;
 use crate::token::{Keyword, TokenKind};
 
 impl Parser<'_> {
-    /// Parses a complete type expression (including `TypeBounds` `for A in U`).
+    /// Parses a complete type expression (including `TypeFacet*` and `TypeBounds` `for A in U`).
     pub(crate) fn parse_type(&mut self) -> TypeId {
         let ty = self.parse_arrow_type();
+        self.parse_type_facets(ty);
         if self.at_kw(Keyword::For) {
             self.parse_type_bounds(ty);
         }

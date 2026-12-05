@@ -3,8 +3,8 @@
 use zed_intern::SymId;
 
 use crate::ast::{
-    ArrowParam, ExprId, Pat, PatField, PatId, RangeKind, ShapeDim, Type, TypeBound, TypeField,
-    TypeId,
+    ArrowParam, ExprId, Pat, PatField, PatId, RangeKind, ShapeDim, Type, TypeBound, TypeFacet,
+    TypeField, TypeId,
 };
 
 use super::{
@@ -14,7 +14,7 @@ use super::{
 
 impl Fmt<'_> {
     fn ty_prec(&self, id: TypeId) -> u8 {
-        if self.arena.type_bounds(id).is_some() {
+        if self.arena.type_bounds(id).is_some() || self.arena.type_facets(id).is_some() {
             return TPREC_BOUNDS;
         }
         match self.arena.ty(id) {
@@ -93,6 +93,9 @@ impl Fmt<'_> {
             } => self.expand_ty_arrow(id, params, *partial, *ret),
             Type::Error => self.push_str("/* error */"),
         }
+        if let Some(facets) = self.arena.type_facets(id) {
+            self.expand_ty_facets(facets);
+        }
         if let Some(bounds) = self.arena.type_bounds(id) {
             self.expand_ty_bounds(bounds);
         }
@@ -124,6 +127,14 @@ impl Fmt<'_> {
         match dim.extent {
             Some(e) => self.push_expr(e, PREC_ADD, 0, false),
             None => self.push_char('_'),
+        }
+    }
+
+    fn expand_ty_facets(&mut self, facets: &[TypeFacet]) {
+        for f in facets {
+            self.push_str(" with ");
+            self.push_sym(f.facet);
+            self.push_call_args_with(&f.args, 0, |_, _| None);
         }
     }
 
