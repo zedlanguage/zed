@@ -12,7 +12,13 @@
 //!    `validate_ports_r11_must_consume_else_mismatch_64_to_512`: `R11-U1` nested 2-branch `Gamma`
 //!    and `ElseHandle` mismatch paths (including multi-arm `k = t` `ElseHandle`), verifying
 //!    `O(V + E)` non-cascading rejection (`<= 9.0x`, previously `71.62x` / `73.61x`).
-//! 5. `validate_ports_r10_negative_control`: quadratic controls prove both checks can fail.
+//! 5. `validate_ports_r12_must_consume_theta_leak_64_to_512`: `d`-deep nested `Theta` whose
+//!    innermost body consumes `t` outer tokens; each token is reported as `LeakedInLoop` once,
+//!    at the innermost loop, in `O(V + E)` work (`<= 9.0x`; `d * t` reports before the fix).
+//!    `validate_ports_r12_must_consume_else_handler_side_mismatch_64_to_512`: `d`-deep
+//!    `ElseHandle` nest through the default handler whose innermost handler consumes `t` outer
+//!    tokens; handler-side consumption is reported once and not propagated upward.
+//! 6. `validate_ports_r10_negative_control`: quadratic controls prove both checks can fail.
 
 #![forbid(unsafe_code)]
 
@@ -29,8 +35,8 @@ use zed_benchkit::{
 use zed_intern::Interner;
 use zed_zir::validate::{ConsumeViolationKind, MustConsumeSpec, validate_must_consume};
 use zed_zir::{
-    ApplyTarget, EdgeFact, ElseArm, ModuleBuilder, ParamSpec, RegionKind, ZirError, ZirModule,
-    ZirType, validate_module,
+    ApplyTarget, ConstVal, EdgeFact, ElseArm, ModuleBuilder, ParamSpec, RegionKind, ZirError,
+    ZirModule, ZirType, validate_module,
 };
 
 #[global_allocator]
@@ -477,19 +483,30 @@ fn check_mismatch_family(
     small: (ZirModule, Vec<MustConsumeSpec>, usize),
     large: (ZirModule, Vec<MustConsumeSpec>, usize),
 ) -> BenchRes {
+    validate_module(&small.0)?;
+    validate_module(&large.0)?;
+    check_violation_family(
+        name,
+        ConsumeViolationKind::BranchConsumptionMismatch,
+        small,
+        large,
+    )
+}
+
+fn check_violation_family(
+    name: &str,
+    kind: ConsumeViolationKind,
+    small: (ZirModule, Vec<MustConsumeSpec>, usize),
+    large: (ZirModule, Vec<MustConsumeSpec>, usize),
+) -> BenchRes {
     let (ms, ss, exp_s) = small;
     let (ml, sl, exp_l) = large;
-    validate_module(&ms)?;
-    validate_module(&ml)?;
     for (m, s, exp) in [(&ms, &ss, exp_s), (&ml, &sl, exp_l)] {
         let errs = validate_must_consume(m, s).err().unwrap_or_default();
-        let mismatch = errs
-            .iter()
-            .filter(|v| v.kind == ConsumeViolationKind::BranchConsumptionMismatch)
-            .count();
+        let got = errs.iter().filter(|v| v.kind == kind).count();
         assert_eq!(
-            mismatch, exp,
-            "{name}: expected exactly {exp} non-cascading BranchConsumptionMismatch violations, got {mismatch}"
+            got, exp,
+            "{name}: expected exactly {exp} non-cascading {kind:?} violations, got {got}"
         );
     }
     let report = check_scaling(
@@ -553,6 +570,172 @@ fn validate_ports_r11_must_consume_else_mismatch_64_to_512() -> BenchRes {
         (ms, ss, MISMATCH_SMALL),
         (ml, sl, MISMATCH_LARGE),
     )
+}
+
+/// Builds a `validate_module`-valid `depth`-deep `ElseHandle` nest through the default handler:
+/// every `ElseBody` is empty and the innermost handler commits `tokens` outer
+/// `State(StoreTxn)` tokens (`R12-U1` handler-side `O(d * t)` guard). Size is `O(d + t)`.
+fn build_nested_else_handler_mismatch(
+    depth: usize,
+    tokens: usize,
+) -> Result<(ZirModule, Vec<MustConsumeSpec>), Box<dyn Error>> {
+    let mut i = Interner::new();
+    let tag = i.intern("StoreTxn");
+    let commit_sym = i.intern("commit");
+    let st_f = EdgeFact::typed(ZirType::State(tag));
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let hp = [ParamSpec::new(EdgeFact::unknown())];
+    let mut b = ModuleBuilder::new();
+    let (cf, cr, _) = b.begin_function(commit_sym, &[ParamSpec::new(st_f.clone())], false, sp())?;
+    let cz = int(&mut b, cr, 0)?;
+    b.set_region_results(cr, &[cz])?;
+    let params: Vec<ParamSpec> = (0..tokens).map(|_| ParamSpec::new(st_f.clone())).collect();
+    let (mf, mr, mp) = b.begin_function(i.intern("main"), &params, true, sp())?;
+    b.set_entry(mf);
+    let (mut cur, _) = b.create_region(RegionKind::ElseHandler, &hp)?;
+    let mut last = int(&mut b, cur, 0)?;
+    for &tok in &mp {
+        let (_, co) = b.emit_apply(
+            cur,
+            ApplyTarget::Direct(cf),
+            &[tok],
+            std::slice::from_ref(&int_f),
+            sp(),
+        )?;
+        last = co[0];
+    }
+    b.set_region_results(cur, &[last])?;
+    for lvl in 0..depth {
+        let host = if lvl + 1 == depth {
+            mr
+        } else {
+            b.create_region(RegionKind::ElseHandler, &hp)?.0
+        };
+        let (body, _) = b.create_region(RegionKind::ElseBody, &[])?;
+        let bz = int(&mut b, body, 0)?;
+        b.set_region_results(body, &[bz])?;
+        let (_, eo) = b.emit_else_handle(
+            host,
+            body,
+            &[],
+            Some(cur),
+            &[],
+            std::slice::from_ref(&int_f),
+            sp(),
+        )?;
+        b.set_region_results(host, &[eo[0]])?;
+        cur = host;
+    }
+    let spec = MustConsumeSpec {
+        resource_tag: tag,
+        consumers: vec![commit_sym],
+        else_msg: "commit StoreTxn before exit".to_string(),
+        on_abort: None,
+    };
+    Ok((b.finish(), vec![spec]))
+}
+
+#[test]
+fn validate_ports_r12_must_consume_else_handler_side_mismatch_64_to_512() -> BenchRes {
+    let (ms, ss) = build_nested_else_handler_mismatch(MISMATCH_SMALL, MISMATCH_SMALL)?;
+    let (ml, sl) = build_nested_else_handler_mismatch(MISMATCH_LARGE, MISMATCH_LARGE)?;
+    check_mismatch_family(
+        "pmu12_2_else_handler_side_d_eq_t",
+        (ms, ss, MISMATCH_SMALL),
+        (ml, sl, MISMATCH_LARGE),
+    )?;
+    let (ms, ss) = build_nested_else_handler_mismatch(1, MISMATCH_SMALL)?;
+    let (ml, sl) = build_nested_else_handler_mismatch(1, MISMATCH_LARGE)?;
+    check_mismatch_family(
+        "pmu12_2_ctrl_d1_tn",
+        (ms, ss, MISMATCH_SMALL),
+        (ml, sl, MISMATCH_LARGE),
+    )?;
+    let (ms, ss) = build_nested_else_handler_mismatch(MISMATCH_SMALL, 1)?;
+    let (ml, sl) = build_nested_else_handler_mismatch(MISMATCH_LARGE, 1)?;
+    check_mismatch_family("pmu12_2_ctrl_dn_t1", (ms, ss, 1), (ml, sl, 1))
+}
+
+/// Builds a `depth`-deep `Theta` nest whose innermost body commits `tokens` outer tokens. The
+/// module is `validate_module`-valid while the tokens are typed `Unknown`; they are then retyped
+/// to `State(StoreTxn)`, matching elaboration of must-consume seed values. Size is `O(d + t)`.
+fn build_nested_theta_leak(
+    depth: usize,
+    tokens: usize,
+) -> Result<(ZirModule, Vec<MustConsumeSpec>), Box<dyn Error>> {
+    let mut i = Interner::new();
+    let tag = i.intern("StoreTxn");
+    let commit_sym = i.intern("commit");
+    let unk_f = EdgeFact::unknown();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let mut b = ModuleBuilder::new();
+    let (cf, cr, _) =
+        b.begin_function(commit_sym, &[ParamSpec::new(unk_f.clone())], false, sp())?;
+    let cz = int(&mut b, cr, 0)?;
+    b.set_region_results(cr, &[cz])?;
+    let params: Vec<ParamSpec> = (0..tokens).map(|_| ParamSpec::new(unk_f.clone())).collect();
+    let (mf, mr, mp) = b.begin_function(i.intern("main"), &params, true, sp())?;
+    b.set_entry(mf);
+    let (mut cur, _) = b.create_region(RegionKind::ThetaBody, &[])?;
+    for &tok in &mp {
+        b.emit_apply(
+            cur,
+            ApplyTarget::Direct(cf),
+            &[tok],
+            std::slice::from_ref(&int_f),
+            sp(),
+        )?;
+    }
+    for lvl in 0..depth {
+        let (_, stop) = b.emit_const(cur, ConstVal::Bool(false), bool_f.clone(), sp())?;
+        b.set_region_results(cur, &[stop])?;
+        let host = if lvl + 1 == depth {
+            mr
+        } else {
+            b.create_region(RegionKind::ThetaBody, &[])?.0
+        };
+        b.emit_theta(host, cur, &[], &[], sp())?;
+        cur = host;
+    }
+    let mz = int(&mut b, mr, 0)?;
+    b.set_region_results(mr, &[mz])?;
+    let mut m = b.finish();
+    validate_module(&m)?;
+    for tok in mp {
+        m.edge_facts[tok.0 as usize] = EdgeFact::typed(ZirType::State(tag));
+    }
+    let spec = MustConsumeSpec {
+        resource_tag: tag,
+        consumers: vec![commit_sym],
+        else_msg: "commit StoreTxn before exit".to_string(),
+        on_abort: None,
+    };
+    Ok((m, vec![spec]))
+}
+
+#[test]
+fn validate_ports_r12_must_consume_theta_leak_64_to_512() -> BenchRes {
+    let leak = ConsumeViolationKind::LeakedInLoop;
+    let (ms, ss) = build_nested_theta_leak(MISMATCH_SMALL, MISMATCH_SMALL)?;
+    let (ml, sl) = build_nested_theta_leak(MISMATCH_LARGE, MISMATCH_LARGE)?;
+    check_violation_family(
+        "pmu12_1_theta_d_eq_t",
+        leak,
+        (ms, ss, MISMATCH_SMALL),
+        (ml, sl, MISMATCH_LARGE),
+    )?;
+    let (ms, ss) = build_nested_theta_leak(1, MISMATCH_SMALL)?;
+    let (ml, sl) = build_nested_theta_leak(1, MISMATCH_LARGE)?;
+    check_violation_family(
+        "pmu12_1_ctrl_d1_tn",
+        leak,
+        (ms, ss, MISMATCH_SMALL),
+        (ml, sl, MISMATCH_LARGE),
+    )?;
+    let (ms, ss) = build_nested_theta_leak(MISMATCH_SMALL, 1)?;
+    let (ml, sl) = build_nested_theta_leak(MISMATCH_LARGE, 1)?;
+    check_violation_family("pmu12_1_ctrl_dn_t1", leak, (ms, ss, 1), (ml, sl, 1))
 }
 
 fn build_entry_mints(n: usize) -> Result<ZirModule, Box<dyn Error>> {

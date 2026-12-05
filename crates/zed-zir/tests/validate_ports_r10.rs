@@ -612,6 +612,36 @@ fn r10_u6_p10_containers_and_r10_c4_survivors_all_three() -> TestRes {
             }
         }
     }
+    // 1b. `fn_type_has_state` Map key-slot guard: top-level `Map(Fn{[Int]->[State(io)|Int]}, Int)`
+    //     widened via `LoadParam(0) -> Unknown` must reject when the key function mentions `State`.
+    for key_has_state in [false, true] {
+        let mut i = Interner::new();
+        let io = i.intern("io");
+        let key_fn = ZirType::Function {
+            params: vec![ZirType::Int],
+            results: vec![if key_has_state {
+                ZirType::State(io)
+            } else {
+                ZirType::Int
+            }],
+        };
+        let map_ty = ZirType::Map(Box::new(key_fn), Box::new(ZirType::Int));
+        let mut b = ModuleBuilder::new();
+        let (mf, mr, _) = b.begin_function(
+            i.intern("main"),
+            &[ParamSpec::new(EdgeFact::typed(map_ty))],
+            true,
+            sp(),
+        )?;
+        b.set_entry(mf);
+        let (_, lp) = b.emit_load_param(mr, 0, EdgeFact::unknown(), sp())?;
+        b.set_region_results(mr, &[lp])?;
+        if key_has_state {
+            assert_rejected_all_three(Ok((b.finish(), i)), ESC_SIG, "R12_N2_map_key_fn_state")?;
+        } else {
+            assert_accepted_all_three(Ok((b.finish(), i)), "R12_N2_map_key_fn_int_ctl")?;
+        }
+    }
 
     // 2. V1/V2/V15 (`state_slot_type_mismatch::unk_into_union` via `is_slot_ty_mismatch`):
     //    `main(x: Unknown)` casting `x` into `Union([State(io), Int])` via LoadParam & Gamma.

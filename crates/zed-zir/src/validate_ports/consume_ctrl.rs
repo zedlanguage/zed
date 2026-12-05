@@ -312,8 +312,12 @@ pub(super) fn check_theta(
     let breg = &ctx.m.regions.as_slice()[body.index()];
     let outs = ctx.m.node_outputs(site.nid).unwrap_or(&[]);
     {
-        let sub = &summaries[body.index()];
-        for &tok in sub.consumed_outer.iter().chain(&sub.returned_outer) {
+        // Outer tokens moved inside the loop body are reported here once and are not propagated
+        // to the parent region, so an enclosing loop does not report the same token again.
+        let sub = &mut summaries[body.index()];
+        let leaked_c = std::mem::take(&mut sub.consumed_outer);
+        let leaked_r = std::mem::take(&mut sub.returned_outer);
+        for tok in leaked_c.into_iter().chain(leaked_r) {
             if let Some(spec_idx) = ctx.spec_of(tok) {
                 ctx.record(
                     violations,
@@ -325,6 +329,7 @@ pub(super) fn check_theta(
                 );
             }
         }
+        let sub = &summaries[body.index()];
         for (i, &fv) in fwd.iter().enumerate() {
             let in_spec = ctx.spec_of(fv);
             let back_val = breg.results.get(1 + i).copied();
