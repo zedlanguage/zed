@@ -81,9 +81,20 @@ pub(crate) struct ResidualRewriter<'a> {
     pub(crate) first_err: Option<ZirError>,
 }
 
+#[cfg(test)]
 pub(crate) fn rewrite_residual_module(
     pre_spec: &ZirModule,
     settled_fn_consts: &FastHashMap<FuncId, ConstVal>,
+    interner: &Interner,
+    budget: ResidualBudget,
+) -> Result<RewriteOutput, ZirError> {
+    rewrite_residual_module_with_impure(pre_spec, settled_fn_consts, &[], interner, budget)
+}
+
+pub(crate) fn rewrite_residual_module_with_impure(
+    pre_spec: &ZirModule,
+    settled_fn_consts: &FastHashMap<FuncId, ConstVal>,
+    extra_impure: &[FuncId],
     interner: &Interner,
     budget: ResidualBudget,
 ) -> Result<RewriteOutput, ZirError> {
@@ -95,7 +106,7 @@ pub(crate) fn rewrite_residual_module(
         src: pre_spec,
         settled_fn_consts,
         interner,
-        func_is_pure: compute_pure_funcs(pre_spec, interner),
+        func_is_pure: compute_pure_funcs(pre_spec, interner, extra_impure),
         fold_cache: FoldCache::new(pre_spec),
         budget,
         builder: ModuleBuilder::new(),

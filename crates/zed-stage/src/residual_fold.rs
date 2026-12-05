@@ -51,17 +51,25 @@ impl FoldCache {
 
 /// Computes transitive ZIR function foldability in `O(V + E)`: a function is
 /// excluded when it (or any direct callee) performs a `PortCall`, makes an
-/// indirect closure `Apply`, or can produce `#stackOverflow` (which depends on
-/// runtime `stack_limit`).
-pub(crate) fn compute_pure_funcs(module: &ZirModule, interner: &Interner) -> Vec<bool> {
+/// indirect closure `Apply`, belongs to `extra_impure` (e.g. `@fuel(n)`), or
+/// can produce `#stackOverflow` / `#fuelExhausted` (runtime-budget dependent).
+pub(crate) fn compute_pure_funcs(
+    module: &ZirModule,
+    interner: &Interner,
+    extra_impure: &[FuncId],
+) -> Vec<bool> {
     let n = module.funcs.len();
     let mut is_pure = vec![true; n];
     let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut impure_q: VecDeque<usize> = VecDeque::new();
 
+    for &fid in extra_impure {
+        mark_impure(fid.index(), &mut is_pure, &mut impure_q);
+    }
+
     for (fid, func) in module.funcs.iter_enumerated() {
         let fidx = fid.index();
-        if func_may_stack_overflow(module, func.body, interner) {
+        if func_may_exhaust_runtime_budget(module, func.body, interner) {
             mark_impure(fidx, &mut is_pure, &mut impure_q);
         }
         scan_func_purity_edges(
@@ -83,18 +91,23 @@ pub(crate) fn compute_pure_funcs(module: &ZirModule, interner: &Interner) -> Vec
 }
 
 fn mark_impure(fidx: usize, is_pure: &mut [bool], impure_q: &mut VecDeque<usize>) {
-    if is_pure[fidx] {
+    if is_pure.get(fidx) == Some(&true) {
         is_pure[fidx] = false;
         impure_q.push_back(fidx);
     }
 }
 
-fn func_may_stack_overflow(module: &ZirModule, body: RegionId, interner: &Interner) -> bool {
+fn func_may_exhaust_runtime_budget(
+    module: &ZirModule,
+    body: RegionId,
+    interner: &Interner,
+) -> bool {
     module.regions.get(body).is_some_and(|reg| {
         reg.results.iter().any(|&vid| {
-            module
-                .edge_fact(vid)
-                .is_some_and(|f| zir_type_contains_atom(&f.ty, interner, "stackOverflow"))
+            module.edge_fact(vid).is_some_and(|f| {
+                zir_type_contains_atom(&f.ty, interner, "stackOverflow")
+                    || zir_type_contains_atom(&f.ty, interner, "fuelExhausted")
+            })
         })
     })
 }

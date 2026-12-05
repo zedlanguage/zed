@@ -63,6 +63,8 @@ pub struct PureFnTable {
     pub purity: FastHashMap<DefId, Purity>,
     /// Memoized results of settled zero-argument pure functions.
     pub(crate) settled_zero_arg: FastHashMap<DefId, ConstVal>,
+    /// Original outer `Decl::Annotated` handles for callable definitions carrying annotations.
+    pub(crate) raw_annotated_decls: FastHashMap<DefId, DeclId>,
 }
 
 impl PureFnTable {
@@ -72,6 +74,9 @@ impl PureFnTable {
         let Some(def_id) = resolved.decl_def(cur) else {
             return;
         };
+        if cur != decl_id {
+            self.raw_annotated_decls.insert(def_id, decl_id);
+        }
         match ast.decl(cur) {
             Some(Decl::Function { params, body, .. }) => {
                 let pure = is_expr_syntactically_pure(ast, *body)
@@ -100,8 +105,27 @@ impl PureFnTable {
         resolved: &ResolvedUnit,
         interner: &Interner,
     ) {
+        for (&def_id, &raw_did) in &self.raw_annotated_decls {
+            if decl_has_fuel_annot(ast, interner, raw_did) {
+                self.funcs.remove(&def_id);
+                self.purity.insert(def_id, Purity::Impure);
+            }
+        }
         propagate_transitive_impurity(ast, resolved, interner, &mut self.funcs, &mut self.purity);
     }
+}
+
+fn decl_has_fuel_annot(ast: &AstArena, interner: &Interner, mut decl_id: DeclId) -> bool {
+    while let Some(Decl::Annotated { annots, decl }) = ast.decl(decl_id) {
+        if annots
+            .iter()
+            .any(|a| interner.resolve(a.name) == Some("fuel"))
+        {
+            return true;
+        }
+        decl_id = *decl;
+    }
+    false
 }
 
 pub(crate) struct EvalBudget {
@@ -262,7 +286,8 @@ fn step_eval_work(
     match step {
         EvalStep::Enter(eid) => enter_eval_expr(ctx, eid, scopes, work, vals, budget)?,
         EvalStep::LookupPun(call_id, arg_idx, sym) => {
-            let v = eval_pun_lookup(ctx, call_id, arg_idx, sym, scopes)?;
+            let res = ctx.resolved.call_arg_pun_resolution(call_id, arg_idx);
+            let v = lookup_resolved_val(ctx, res, sym, scopes)?;
             push_val(v, vals, budget)?;
         }
         EvalStep::Unary(op) => {
@@ -344,7 +369,10 @@ fn enter_eval_expr(
         }
         Expr::StringInterp { parts, .. } => enter_eval_string_interp(ctx, eid, parts, work),
         Expr::Atom(sym) => push_val(ConstVal::Atom(*sym), vals, budget),
-        Expr::Name(sym) => eval_name_expr(ctx, eid, *sym, scopes, vals, budget),
+        Expr::Name(sym) => {
+            let v = lookup_resolved_val(ctx, ctx.resolved.expr_resolution(eid), *sym, scopes)?;
+            push_val(v, vals, budget)
+        }
         Expr::Unary { op, operand } => {
             work.extend([EvalStep::Unary(*op), EvalStep::Enter(*operand)]);
             Ok(())
@@ -404,14 +432,13 @@ pub(crate) fn push_val(
     Ok(())
 }
 
-fn eval_pun_lookup(
+fn lookup_resolved_val(
     ctx: &EvalCtx<'_>,
-    call_id: ExprId,
-    arg_idx: usize,
+    res: Option<&Resolution>,
     sym: SymId,
     scopes: &ScopeFrames,
 ) -> Result<ConstVal, ResidualReason> {
-    if let Some(Resolution::Single(def_id)) = ctx.resolved.call_arg_pun_resolution(call_id, arg_idx)
+    if let Some(Resolution::Single(def_id)) = res
         && ctx
             .resolved
             .defs
@@ -428,35 +455,6 @@ fn eval_pun_lookup(
         .lookup_local(sym)
         .cloned()
         .ok_or(ResidualReason::NonStaticOperand)
-}
-
-fn eval_name_expr(
-    ctx: &EvalCtx<'_>,
-    eid: ExprId,
-    sym: SymId,
-    scopes: &ScopeFrames,
-    vals: &mut Vec<ConstVal>,
-    budget: &mut EvalBudget,
-) -> Result<(), ResidualReason> {
-    if let Some(Resolution::Single(def_id)) = ctx.resolved.expr_resolution(eid)
-        && ctx
-            .resolved
-            .defs
-            .get(*def_id)
-            .is_some_and(|info| info.kind == DefKind::Value)
-    {
-        let val = ctx
-            .known_consts
-            .get(def_id)
-            .cloned()
-            .ok_or(ResidualReason::NonStaticOperand)?;
-        return push_val(val, vals, budget);
-    }
-    let val = scopes
-        .lookup_local(sym)
-        .cloned()
-        .ok_or(ResidualReason::NonStaticOperand)?;
-    push_val(val, vals, budget)
 }
 
 fn enter_block_expr(

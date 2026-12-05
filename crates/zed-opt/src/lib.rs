@@ -8,6 +8,8 @@
 //! exact, and sequential reference executors), and [`fold_plan_zir`]
 //! (`Theta` reduction-loop extraction).
 
+/// Certified RVSDG formulation-convergence pass (`R4` Corpus `#27`).
+pub mod converge;
 /// Canonical fold plans, combiner classification, policy selection, and digests.
 pub mod fold_plan;
 mod fold_plan_exact;
@@ -38,6 +40,11 @@ pub mod reuse;
 /// `O(V + E)` DBSP push-pull stream fusion, shared indexed `Arrangement` CSE, and parity evaluator (`R5-02a/stream-fuse`).
 pub mod stream_fuse;
 
+pub use converge::{
+    CONVERGE_CERT_TAG, ConvergeCert, ConvergeConfig, ConvergeError, ConvergeKind, ConvergeResult,
+    ConvergeStats, ConvergeStep, R4ConvergedResult, compute_converge_cert_digest, converge_module,
+    optimize_r4_converged, verify_converge_cert,
+};
 pub use fold_plan::{
     AccumulatorSide, AlgebraicProps, Determinism, FoldCarrier, FoldIdentity, FoldPlan,
     FoldPlanError, FoldPolicy, MonoidOp, MonoidSpec, PolicyRequest, auto_policy, classify_monoid,

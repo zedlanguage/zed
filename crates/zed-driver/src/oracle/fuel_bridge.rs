@@ -1,0 +1,473 @@
+//! End-to-end surface `@fuel(n)` bridge connecting `zed-stage` `RecEffectsTable`
+//! to `zed-codegen` (`FuelLimits`) and `zed-kernel` (`FuncFuelTable`) for
+//! 4-way differential parity (`0` `unsafe`).
+
+use std::collections::BTreeMap;
+
+use zed_codegen::{
+    AotConfig, AotObject, FuelLimits, JitConfig, JitModule, emit_module_object,
+    emit_module_object_with_fuel,
+};
+use zed_hash::{FastHashMap, FastHashSet};
+use zed_intern::SymId;
+use zed_kernel::{
+    BuiltinAtoms, EvalConfig, EvalSession, FuncFuelEntry, FuncFuelTable, MemoryPorts, Prim, Term,
+    TermArena, TermId, Value,
+};
+use zed_resolve::DefId;
+use zed_stage::PublishedEndingVerdict;
+use zed_zir::{ModuleRcPlan, ZirModule};
+
+use crate::DriverError;
+use crate::pipeline::{BuildConfig, CompiledUnit};
+
+/// Extracts per-function native `zed-codegen` [`FuelLimits`] from a compiled
+/// unit's verified `RecEffectsTable`.
+#[must_use]
+pub(crate) fn extract_codegen_fuel_limits(unit: &CompiledUnit) -> FuelLimits {
+    let mut limits = FuelLimits::new();
+    for (fid, fuel) in unit
+        .staged
+        .rec_effects
+        .defs
+        .iter()
+        .filter_map(|(&def_id, effect)| match effect.ending {
+            PublishedEndingVerdict::FuelBounded { fuel, .. } => unit
+                .elaborated()
+                .and_then(|e| e.func_ids.get(def_id))
+                .map(|&fid| (fid, fuel)),
+            _ => None,
+        })
+    {
+        limits.insert(fid, fuel);
+    }
+    limits
+}
+
+/// Compiles `module` via Cranelift JIT, attaching `unit`'s `@fuel(n)` limits
+/// whenever any function in the unit is fuel-bounded.
+pub(crate) fn compile_jit_for_unit(
+    unit: Option<&CompiledUnit>,
+    module: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    cfg: JitConfig,
+) -> Result<JitModule, DriverError> {
+    if let Some(u) = unit {
+        let fuel = extract_codegen_fuel_limits(u);
+        if !fuel.is_empty() {
+            return JitModule::compile_with_fuel(module, rc_plan, cfg, &fuel)
+                .map_err(DriverError::from);
+        }
+    }
+    JitModule::compile(module, rc_plan, cfg).map_err(DriverError::from)
+}
+
+/// Emits a relocatable AOT object for `unit`, attaching `@fuel(n)` limits
+/// whenever any function in the unit is fuel-bounded.
+pub(crate) fn emit_aot_for_unit(
+    unit: &CompiledUnit,
+    module: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    config: &BuildConfig,
+) -> Result<AotObject, DriverError> {
+    let module_name = unit
+        .sources
+        .get(unit.file_id)
+        .map_or("zed_unit", |f| f.name())
+        .to_owned();
+    let cfg = AotConfig {
+        opt_level: config.opt_level,
+        enable_proof_opts: config.enable_proof_opts,
+        atoms: unit.atoms,
+        emit_dwarf: config.emit_dwarf,
+        emit_main: true,
+        stack_limit: config.stack_limit,
+        port_caps: config.port_caps.clone(),
+        output_mode: config.output_mode,
+        comp_dir: config.comp_dir.clone(),
+        module_name,
+    };
+    let fuel = extract_codegen_fuel_limits(unit);
+    if !fuel.is_empty() {
+        return emit_module_object_with_fuel(
+            module,
+            rc_plan,
+            Some(&unit.sources),
+            Some(&unit.interner),
+            &cfg,
+            &fuel,
+        )
+        .map_err(DriverError::from);
+    }
+    emit_module_object(
+        module,
+        rc_plan,
+        Some(&unit.sources),
+        Some(&unit.interner),
+        &cfg,
+    )
+    .map_err(DriverError::from)
+}
+
+/// Evaluates `unit`'s `main()` in `zed-kernel` with full per-function/SCC
+/// `@fuel(n)` runtime budget enforcement matching native JIT and AOT step-for-step.
+pub(crate) fn eval_kernel_main_with_fuel(unit: &mut CompiledUnit) -> Result<Value, DriverError> {
+    let (main_sym, elab) = unit
+        .interner
+        .get("main")
+        .zip(unit.staged.elaborated.as_ref())
+        .ok_or(DriverError::MissingEntry)?;
+    let func_fuel = extract_kernel_func_fuel(unit);
+    if func_fuel.is_empty() {
+        return elab
+            .kernel
+            .eval_call(main_sym, &[], &mut unit.interner)
+            .map_err(DriverError::from);
+    }
+    let fn_sym = elab
+        .kernel
+        .functions
+        .iter()
+        .find_map(|&(n, _, s)| (n == main_sym).then_some(s))
+        .ok_or(DriverError::MissingEntry)?;
+    let mut arena = elab.kernel.arena.clone();
+    let callee = arena.alloc(Term::Var(fn_sym));
+    let mut body = arena.alloc(Term::App {
+        callee,
+        args: Vec::new(),
+    });
+    for &(sym, val_term) in elab.kernel.preamble.iter().rev() {
+        body = arena.alloc(Term::Let {
+            name: sym,
+            value: val_term,
+            body,
+        });
+    }
+    let atoms = BuiltinAtoms::from_interner(&mut unit.interner);
+    let mut ports = MemoryPorts::new();
+    let mut session = EvalSession::new(
+        &arena,
+        BTreeMap::new(),
+        &mut ports,
+        atoms,
+        EvalConfig::default(),
+    )
+    .with_func_fuel(func_fuel);
+    session.eval(body).map_err(DriverError::from)
+}
+
+fn extract_kernel_func_fuel(unit: &CompiledUnit) -> FuncFuelTable {
+    let mut table = FuncFuelTable::new();
+    let scc_entries = collect_fueled_def_entries(unit);
+    if let Some(elab) = unit.elaborated().filter(|_| !scc_entries.is_empty()) {
+        let preamble_map: FastHashMap<SymId, TermId> =
+            elab.kernel.preamble.iter().copied().collect();
+        let fn_sym_by_def: FastHashMap<DefId, SymId> = elab
+            .kernel
+            .functions
+            .iter()
+            .map(|&(_, d, s)| (d, s))
+            .collect();
+        for (body_tid, entry) in scc_entries.into_iter().filter_map(|(def_id, entry)| {
+            fn_sym_by_def
+                .get(&def_id)
+                .and_then(|s| preamble_map.get(s))
+                .and_then(|&v| extract_fn_body_term(&elab.kernel.arena, &preamble_map, v))
+                .map(|b| (b, entry))
+        }) {
+            table.fn_bodies.insert(body_tid, entry);
+            collect_nested_loop_step_bodies(&elab.kernel.arena, body_tid, entry.scc_id, &mut table);
+        }
+    }
+    table
+}
+
+fn collect_fueled_def_entries(unit: &CompiledUnit) -> Vec<(DefId, FuncFuelEntry)> {
+    let mut scc_members: FastHashMap<u32, Vec<DefId>> = FastHashMap::default();
+    let mut explicit: FastHashMap<DefId, (u64, SymId)> = FastHashMap::default();
+    for (&def_id, eff) in &unit.staged.rec_effects.defs {
+        scc_members.entry(eff.scc_id).or_default().push(def_id);
+        if let PublishedEndingVerdict::FuelBounded {
+            fuel, exhaust_atom, ..
+        } = eff.ending
+        {
+            explicit.insert(def_id, (fuel, exhaust_atom));
+        }
+    }
+    let mut out = Vec::new();
+    for (scc_id, members) in scc_members {
+        if let Some((scc_limit, scc_atom)) = members
+            .iter()
+            .filter_map(|d| explicit.get(d).copied())
+            .min_by_key(|&(f, _)| f)
+        {
+            for def_id in members {
+                let (limit, exhaust_atom) = explicit
+                    .get(&def_id)
+                    .copied()
+                    .unwrap_or((scc_limit, scc_atom));
+                out.push((
+                    def_id,
+                    FuncFuelEntry {
+                        scc_id,
+                        limit,
+                        exhaust_atom,
+                    },
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn extract_fn_body_term(
+    arena: &TermArena,
+    preamble_map: &FastHashMap<SymId, TermId>,
+    val_tid: TermId,
+) -> Option<TermId> {
+    arena.get(val_tid).and_then(|t| match t {
+        Term::Lambda { body, .. } => Some(*body),
+        Term::Let { value, .. } => extract_z_combinator_body(arena, *value),
+        Term::Prim {
+            prim: Prim::TupleGet,
+            args,
+        } if args.len() == 2 => {
+            extract_scc_tuple_member_body(arena, preamble_map, args[0], args[1])
+        }
+        _ => None,
+    })
+}
+
+fn extract_scc_tuple_member_body(
+    arena: &TermArena,
+    preamble_map: &FastHashMap<SymId, TermId>,
+    scc_arg: TermId,
+    idx_arg: TermId,
+) -> Option<TermId> {
+    let scc_sym = match arena.get(scc_arg) {
+        Some(Term::Var(s)) => Some(*s),
+        _ => None,
+    };
+    let slot = match arena.get(idx_arg) {
+        Some(Term::Lit(Value::Int(n))) => n.to_i64().and_then(|v| usize::try_from(v).ok()),
+        _ => None,
+    };
+    scc_sym
+        .zip(slot)
+        .and_then(|(s, idx)| preamble_map.get(&s).map(|&tid| (tid, idx)))
+        .and_then(|(scc_tid, idx)| match arena.get(scc_tid) {
+            Some(Term::Let { value: pack, .. }) => Some((*pack, idx)),
+            _ => None,
+        })
+        .and_then(|(pack, idx)| match arena.get(pack) {
+            Some(Term::Lambda { body: tup, .. }) => Some((*tup, idx)),
+            _ => None,
+        })
+        .and_then(|(tup, idx)| match arena.get(tup) {
+            Some(Term::Tuple(elems)) => elems.get(idx).copied(),
+            _ => None,
+        })
+        .and_then(|lam| match arena.get(lam) {
+            Some(Term::Lambda { body, .. }) => Some(*body),
+            _ => None,
+        })
+}
+
+fn extract_z_combinator_body(arena: &TermArena, gen_tid: TermId) -> Option<TermId> {
+    arena.get(gen_tid).and_then(|t| match t {
+        Term::Lambda { params, body } if params.len() == 1 => match arena.get(*body) {
+            Some(Term::Lambda { body: inner, .. }) => Some(*inner),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn is_z_app_pair(arena: &TermArena, app_tid: TermId, f_sym: SymId) -> bool {
+    matches!(
+        arena.get(app_tid),
+        Some(Term::App { callee, args })
+            if args.len() == 1 && is_z_half_lam(arena, *callee, f_sym) && is_z_half_lam(arena, args[0], f_sym)
+    )
+}
+
+fn is_z_half_lam(arena: &TermArena, tid: TermId, f_sym: SymId) -> bool {
+    matches!(
+        arena.get(tid),
+        Some(Term::Lambda { params, body })
+            if params.len() == 1
+                && matches!(
+                    arena.get(*body),
+                    Some(Term::App { callee, .. }) if matches!(arena.get(*callee), Some(Term::Var(s)) if *s == f_sym)
+                )
+    )
+}
+
+fn collect_nested_loop_step_bodies(
+    arena: &TermArena,
+    root: TermId,
+    owner_scc: u32,
+    table: &mut FuncFuelTable,
+) {
+    let mut visited = FastHashSet::default();
+    let mut stack = vec![root];
+    while let Some(tid) = stack.pop() {
+        if visited.insert(tid)
+            && let Some(term) = arena.get(tid)
+        {
+            if let Term::Gen { step, .. } = term {
+                table.gen_terms.insert(*step, owner_scc);
+            }
+            if let Term::Let { name, value, body } = term
+                && is_z_app_pair(arena, *body, *name)
+                && let Some(step_body) = extract_z_combinator_body(arena, *value)
+            {
+                table.loop_step_bodies.insert(step_body, owner_scc);
+                stack.push(step_body);
+                continue;
+            }
+            push_term_children(term, &mut stack);
+        }
+    }
+}
+
+fn push_term_children(term: &Term, stack: &mut Vec<TermId>) {
+    match term {
+        Term::Let {
+            value: a, body: b, ..
+        }
+        | Term::Else {
+            expr: a,
+            fallback: b,
+            ..
+        }
+        | Term::Fam {
+            domain: a, body: b, ..
+        }
+        | Term::Discard {
+            source: a, pred: b, ..
+        }
+        | Term::Fix {
+            init: a, step: b, ..
+        } => stack.extend([*a, *b]),
+        Term::If {
+            cond: a,
+            then_br: b,
+            else_br: c,
+        }
+        | Term::Gen {
+            init: a,
+            step: b,
+            guard: c,
+            ..
+        } => stack.extend([*a, *b, *c]),
+        Term::Lambda { body: a, .. } | Term::Field { target: a, .. } => stack.push(*a),
+        Term::App { callee, args } => {
+            stack.push(*callee);
+            stack.extend_from_slice(args);
+        }
+        Term::Tuple(xs)
+        | Term::KeyPath(xs)
+        | Term::Atom { payload: xs, .. }
+        | Term::Prim { args: xs, .. } => stack.extend_from_slice(xs),
+        Term::Record(fs) => stack.extend(fs.iter().map(|&(_, v)| v)),
+        Term::RecordWith { target, updates } => {
+            stack.push(*target);
+            stack.extend(updates.iter().map(|&(_, v)| v));
+        }
+        Term::Match { scrutinee, arms } => {
+            stack.push(*scrutinee);
+            stack.extend(arms.iter().map(|a| a.body));
+        }
+        Term::Range {
+            start: a, end: opt, ..
+        }
+        | Term::Fold {
+            source: a,
+            identity: opt,
+            ..
+        } => {
+            stack.push(*a);
+            stack.extend(*opt);
+        }
+        Term::Reindex {
+            source,
+            new_key,
+            new_val,
+            ..
+        } => {
+            stack.extend([*source, *new_key]);
+            stack.extend(*new_val);
+        }
+        Term::Lit(_) | Term::Var(_) | Term::Port(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_num::Int;
+
+    #[test]
+    fn fuel_bridge_term_extractors_and_reindex_edges() {
+        let mut arena = TermArena::new();
+        let sym = SymId(1);
+        let lit = arena.alloc(Term::Lit(Value::Int(Int::from(0))));
+        let var = arena.alloc(Term::Var(sym));
+        let lam_lit = arena.alloc(Term::Lambda {
+            params: vec![sym],
+            body: lit,
+        });
+        let tup_lit = arena.alloc(Term::Tuple(vec![lit]));
+        let lam_tup = arena.alloc(Term::Lambda {
+            params: vec![sym],
+            body: tup_lit,
+        });
+        let let_bad_pack = arena.alloc(Term::Let {
+            name: sym,
+            value: lit,
+            body: lit,
+        });
+        let let_bad_tup = arena.alloc(Term::Let {
+            name: sym,
+            value: lam_lit,
+            body: lit,
+        });
+        let let_bad_lam = arena.alloc(Term::Let {
+            name: sym,
+            value: lam_tup,
+            body: lit,
+        });
+        let mut pre = FastHashMap::default();
+        assert!(extract_fn_body_term(&arena, &pre, lit).is_none());
+        assert!(extract_z_combinator_body(&arena, lit).is_none());
+        assert!(extract_z_combinator_body(&arena, lam_lit).is_none());
+        assert!(extract_scc_tuple_member_body(&arena, &pre, lit, var).is_none());
+        for bad_scc in [lit, let_bad_pack, let_bad_tup, let_bad_lam] {
+            pre.insert(sym, bad_scc);
+            assert!(extract_scc_tuple_member_body(&arena, &pre, var, lit).is_none());
+        }
+        let mut stack = Vec::new();
+        let reindex = Term::Reindex {
+            source: lit,
+            key_var: sym,
+            val_var: Some(sym),
+            new_key: var,
+            new_val: Some(lam_lit),
+            witness: zed_kernel::ReindexWitness::Identity,
+        };
+        push_term_children(&reindex, &mut stack);
+        assert_eq!(stack, vec![lit, var, lam_lit]);
+        let gen_tid = arena.alloc(Term::Gen {
+            state_var: sym,
+            step_var: None,
+            init: lit,
+            step: var,
+            guard: lam_lit,
+            guard_pos: zed_kernel::GuardPos::Before,
+        });
+        let mut tbl = FuncFuelTable::new();
+        collect_nested_loop_step_bodies(&arena, gen_tid, 3, &mut tbl);
+        assert_eq!(tbl.gen_terms.get(&var), Some(&3));
+    }
+}

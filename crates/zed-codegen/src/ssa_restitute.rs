@@ -19,7 +19,7 @@ use crate::ssa_entry::{
     FuncMeta, emit_stack_guard_prologue, finish_top_func_body, func_specialized_sig,
 };
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
-use crate::ssa_lower_fuel::{ActiveFuelCtx, define_fuel_trampoline_sig};
+use crate::ssa_lower_fuel::{ActiveFuelCtx, define_fuel_trampoline_sig, emit_fuel_shadow_inc};
 pub(crate) use crate::ssa_restitute_ops::{
     emit_else_unhandled_drops, emit_extra_callee_tag_drops, emit_region_refills,
     has_dismantle_take, try_emit_pvec_pop_restitute, try_emit_pvec_set_restitute,
@@ -288,10 +288,21 @@ fn build_restitute_body<M: Module>(
         );
     }
     let rest_mask = *crate::need(raw_params.get(pos), "missing restitute_mask param")?;
+    let fuel_shadow_mask = if has_fuel_ptr {
+        atom_untouched_mask(
+            mctx.rc,
+            meta.zir_id,
+            param_vids.len(),
+            SymId(mctx.atoms.fuel_exhausted),
+        )
+    } else {
+        0
+    };
     mctx.ext.active_fuel = has_fuel_ptr.then(|| ActiveFuelCtx {
         func_id: meta.zir_id,
         fuel_ptr: raw_params[pos + 1],
         needs_stack_guard,
+        fuel_shadow_mask,
     });
     mctx.ext.active_frame_slots.prepare_for_root(
         mctx.zir,
@@ -313,7 +324,7 @@ fn build_restitute_body<M: Module>(
     mctx.ext
         .active_frame_slots
         .init_scope_slots(&mut builder, meta.body);
-    let fl = FuncLowerCtx {
+    let mut fl = FuncLowerCtx {
         mctx,
         builder,
         ctx_val,
@@ -321,6 +332,9 @@ fn build_restitute_body<M: Module>(
         tail_loop: None,
         restitute_mask: Some(rest_mask),
     };
+    if fuel_shadow_mask != 0 {
+        emit_fuel_shadow_inc(&mut fl, param_vids, rest_mask, fuel_shadow_mask);
+    }
     finish_top_func_body(fl, meta.body, result_reprs, needs_stack_guard, target_cfg)
 }
 

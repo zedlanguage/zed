@@ -67,6 +67,12 @@ pub(crate) enum Frame {
         prev: Option<Value>,
     },
     RestoreEnv(BTreeMap<SymId, Value>),
+    ExitFuelScope {
+        scc_id: u32,
+    },
+    ExitLoopScope {
+        step_body: TermId,
+    },
     PopPureCtx,
     LetValue {
         name: SymId,
@@ -408,33 +414,7 @@ impl EvalSession<'_, '_> {
         args: Vec<Value>,
         frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, KernelError> {
-        if callee.is_atom() {
-            return Ok(FrameResult::Next(StepTarget::Apply(callee)));
-        }
-        let Ok(closure) = callee.into_closure() else {
-            return Err(KernelError::NotCallable);
-        };
-        if closure.params.len() != args.len() {
-            return Err(KernelError::ArityMismatch {
-                expected: closure.params.len(),
-                got: args.len(),
-            });
-        }
-        let mut callee_env = closure.captures;
-        for (param, arg) in closure.params.into_iter().zip(args) {
-            callee_env.insert(param, arg);
-        }
-        if tail_reaches_restore_env(frames) {
-            while matches!(frames.last(), Some(Frame::RestoreBind { .. })) {
-                frames.pop();
-            }
-            self.env = callee_env;
-        } else {
-            let saved = std::mem::replace(&mut self.env, callee_env);
-            self.active_cap_fids.push(None);
-            frames.push(Frame::RestoreEnv(saved));
-        }
-        Ok(FrameResult::Next(StepTarget::Eval(closure.body)))
+        self.invoke_closure_with_fuel(callee, args, frames)
     }
 
     /// Calls a closure value directly from family/fold/fix helpers.

@@ -11,9 +11,8 @@ use std::path::PathBuf;
 
 use zed_check::ElaboratedUnit;
 use zed_codegen::{
-    AotConfig, AotObject, AotOutputMode, AtomTable, DwarfSummary, JitConfig, JitModule, LinkConfig,
-    LinkedBinary, LinkerKind, OptLevel, OptStats, RuntimeArchiveConfig, emit_module_object,
-    link_executable,
+    AotObject, AotOutputMode, AtomTable, DwarfSummary, JitConfig, LinkConfig, LinkedBinary,
+    LinkerKind, OptLevel, OptStats, RuntimeArchiveConfig, link_executable,
 };
 use zed_diag::DiagBag;
 use zed_intern::Interner;
@@ -28,6 +27,7 @@ use zed_zir::{ModuleRcPlan, ZirModule};
 use crate::diag_bridge::{
     DiagFormat, collect_unit_diagnostics, render_diagnostics, syntax_errors_to_docs,
 };
+use crate::oracle::fuel_bridge::{compile_jit_for_unit, emit_aot_for_unit};
 use crate::prelude::prepare_source_with_prelude;
 use crate::replay_host::{DroppingRecorder, DroppingReplayer};
 use crate::value_codec::{format_word_canonical, format_word_surface, word_to_kernel};
@@ -77,25 +77,21 @@ impl CompiledUnit {
     pub fn has_errors(&self) -> bool {
         self.diagnostics.has_errors()
     }
-
     /// Renders all diagnostics in `format` against `self.sources`.
     #[must_use]
     pub fn render_diagnostics(&self, format: DiagFormat) -> String {
         render_diagnostics(self.diagnostics.as_slice(), &self.sources, format)
     }
-
     /// Returns the zero-duplication DAG scheduler telemetry (`max_check_executions <= 1`).
     #[must_use]
     pub const fn metrics(&self) -> &ScheduleMetrics {
         &self.staged.metrics
     }
-
     /// Returns the elaborated `PreSpecZir` unit when compilation succeeded.
     #[must_use]
     pub const fn elaborated(&self) -> Option<&ElaboratedUnit> {
         self.staged.elaborated.as_ref()
     }
-
     /// Returns the folded `ResidualZir` unit when compilation succeeded.
     #[must_use]
     pub const fn residual(&self) -> Option<&ResidualZir> {
@@ -232,10 +228,10 @@ pub(crate) fn run_jit_opt_kernel(
     host: Option<Box<dyn RtPortHost>>,
     decode_kernel: bool,
 ) -> Result<(RunOutput, Option<zed_kernel::Value>), DriverError> {
-    let (module, rc_plan) = unit.select_zir(config.use_residual)?;
+    let zir = unit.select_zir(config.use_residual)?;
     run_zir_jit_inner(
-        module,
-        rc_plan,
+        Some(unit),
+        zir,
         unit.atoms,
         &unit.interner,
         config,
@@ -253,19 +249,29 @@ pub fn run_zir_jit(
     config: &RunConfig,
     host: Option<Box<dyn RtPortHost>>,
 ) -> Result<RunOutput, DriverError> {
-    run_zir_jit_inner(module, rc_plan, atoms, interner, config, host, false).map(|(out, _)| out)
+    run_zir_jit_inner(
+        None,
+        (module, rc_plan),
+        atoms,
+        interner,
+        config,
+        host,
+        false,
+    )
+    .map(|(out, _)| out)
 }
 
 fn run_zir_jit_inner(
-    module: &ZirModule,
-    rc_plan: &ModuleRcPlan,
+    unit: Option<&CompiledUnit>,
+    (module, rc_plan): (&ZirModule, &ModuleRcPlan),
     atoms: AtomTable,
     interner: &Interner,
     config: &RunConfig,
     host: Option<Box<dyn RtPortHost>>,
     decode_kernel: bool,
 ) -> Result<(RunOutput, Option<zed_kernel::Value>), DriverError> {
-    let jit = JitModule::compile(
+    let jit = compile_jit_for_unit(
+        unit,
         module,
         rc_plan,
         JitConfig {
@@ -304,8 +310,9 @@ pub fn run_jit_recorded<H: RtPortHost + 'static>(
     config: &RunConfig,
     host: H,
 ) -> Result<(RunOutput, ReplayLog), DriverError> {
-    let (module, rc_plan) = unit.select_zir(config.use_residual)?;
-    run_zir_recorded(module, rc_plan, unit.atoms, &unit.interner, config, host)
+    let (recorder, rx) = DroppingRecorder::new(host);
+    let out = run_jit(unit, config, Some(Box::new(recorder)))?;
+    Ok((out, rx.recv().map_err(rt_err)?))
 }
 
 /// Executes a verified [`ZirModule`] via Cranelift JIT while recording all port
@@ -319,10 +326,15 @@ pub fn run_zir_recorded<H: RtPortHost + 'static>(
     host: H,
 ) -> Result<(RunOutput, ReplayLog), DriverError> {
     let (recorder, rx) = DroppingRecorder::new(host);
-    let boxed: Option<Box<dyn RtPortHost>> = Some(Box::new(recorder));
-    let out = run_zir_jit(module, rc_plan, atoms, interner, config, boxed)?;
-    let log = rx.recv().map_err(rt_err)?;
-    Ok((out, log))
+    let out = run_zir_jit(
+        module,
+        rc_plan,
+        atoms,
+        interner,
+        config,
+        Some(Box::new(recorder)),
+    )?;
+    Ok((out, rx.recv().map_err(rt_err)?))
 }
 
 /// Output produced by deterministic offline replay via [`replay_jit`].
@@ -345,8 +357,8 @@ pub fn replay_jit(
     log: ReplayLog,
     config: &RunConfig,
 ) -> Result<ReplayOutput, DriverError> {
-    let (module, rc_plan) = unit.select_zir(config.use_residual)?;
-    replay_zir(module, rc_plan, unit.atoms, &unit.interner, log, config)
+    let (replayer, rx) = DroppingReplayer::new(config.port_caps.clone(), log);
+    finish_replay(run_jit(unit, config, Some(Box::new(replayer)))?, rx)
 }
 
 /// Deterministically replays a verified [`ZirModule`] against a recorded [`ReplayLog`].
@@ -359,8 +371,21 @@ pub fn replay_zir(
     config: &RunConfig,
 ) -> Result<ReplayOutput, DriverError> {
     let (replayer, rx) = DroppingReplayer::new(config.port_caps.clone(), log);
-    let host: Option<Box<dyn RtPortHost>> = Some(Box::new(replayer));
-    let run = run_zir_jit(module, rc_plan, atoms, interner, config, host)?;
+    let run = run_zir_jit(
+        module,
+        rc_plan,
+        atoms,
+        interner,
+        config,
+        Some(Box::new(replayer)),
+    )?;
+    finish_replay(run, rx)
+}
+
+fn finish_replay(
+    run: RunOutput,
+    rx: std::sync::mpsc::Receiver<crate::replay_host::ReplayVerdict>,
+) -> Result<ReplayOutput, DriverError> {
     let verdict = rx.recv().map_err(rt_err)?;
     if let Some(err) = verdict.error {
         return Err(DriverError::Port(err));
@@ -433,42 +458,16 @@ pub struct BuildOutput {
     pub debug_summary: DwarfSummary,
 }
 
-/// Emits a relocatable x86_64 ELF object (`.o`) with optional DWARF5 line
-/// tables for `unit` without invoking the native linker.
+/// Emits a relocatable x86_64 ELF object (`.o`) with DWARF5 line tables for `unit`.
 pub fn emit_aot_object(
     unit: &CompiledUnit,
     config: &BuildConfig,
 ) -> Result<AotObject, DriverError> {
     let (module, rc_plan) = unit.select_zir(true)?;
-    let module_name = unit
-        .sources
-        .get(unit.file_id)
-        .map_or("zed_unit", |f| f.name())
-        .to_owned();
-    let obj = emit_module_object(
-        module,
-        rc_plan,
-        Some(&unit.sources),
-        Some(&unit.interner),
-        &AotConfig {
-            opt_level: config.opt_level,
-            enable_proof_opts: config.enable_proof_opts,
-            atoms: unit.atoms,
-            emit_dwarf: config.emit_dwarf,
-            emit_main: true,
-            stack_limit: config.stack_limit,
-            port_caps: config.port_caps.clone(),
-            output_mode: config.output_mode,
-            comp_dir: config.comp_dir.clone(),
-            module_name,
-        },
-    )?;
-    Ok(obj)
+    emit_aot_for_unit(unit, module, rc_plan, config)
 }
 
-/// Links an already-emitted [`AotObject`] against the standalone runtime
-/// archive via LLVM LLD into a native executable and verifies standalone ELF
-/// hygiene (zero compiler symbols and strict `< 1 MB` size when stripped).
+/// Links `obj` via LLVM LLD and verifies standalone ELF hygiene (`< 1 MB` stripped).
 pub fn link_aot_object(obj: &AotObject, config: &BuildConfig) -> Result<BuildOutput, DriverError> {
     let link_cfg = LinkConfig {
         output_path: config.output_path.clone(),
@@ -491,9 +490,7 @@ pub fn link_aot_object(obj: &AotObject, config: &BuildConfig) -> Result<BuildOut
     })
 }
 
-/// Emits a relocatable DWARF5 ELF object for `unit` and links a standalone
-/// native executable via LLVM LLD (`< 1 MB` when stripped).
+/// Emits a DWARF5 ELF object for `unit` and links a standalone executable (`< 1 MB`).
 pub fn build_aot(unit: &CompiledUnit, config: &BuildConfig) -> Result<BuildOutput, DriverError> {
-    let obj = emit_aot_object(unit, config)?;
-    link_aot_object(&obj, config)
+    link_aot_object(&emit_aot_object(unit, config)?, config)
 }

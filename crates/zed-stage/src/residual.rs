@@ -11,7 +11,7 @@ use zed_zir::{
 };
 
 use crate::residual_fold::ResidualBudget;
-use crate::residual_rewrite::rewrite_residual_module;
+use crate::residual_rewrite::rewrite_residual_module_with_impure;
 use crate::{StageError, StageLimits};
 
 /// Per-value staging classification stored in [`ResidualZir::side_table`].
@@ -77,11 +77,27 @@ pub fn build_residual_zir_with_limits(
     interner: &Interner,
     limits: StageLimits,
 ) -> Result<ResidualZir, StageError> {
+    build_residual_zir_with_limits_and_impure(pre_spec, settled_fn_consts, &[], interner, limits)
+}
+
+pub(crate) fn build_residual_zir_with_limits_and_impure(
+    pre_spec: &ZirModule,
+    settled_fn_consts: &FastHashMap<FuncId, ConstVal>,
+    extra_impure: &[FuncId],
+    interner: &Interner,
+    limits: StageLimits,
+) -> Result<ResidualZir, StageError> {
     validate_module(pre_spec)?;
     let pre_spec_hash = alpha_hash_module(pre_spec, interner)?;
 
     let budget = ResidualBudget::new(limits);
-    let mut rewritten = rewrite_residual_module(pre_spec, settled_fn_consts, interner, budget)?;
+    let mut rewritten = rewrite_residual_module_with_impure(
+        pre_spec,
+        settled_fn_consts,
+        extra_impure,
+        interner,
+        budget,
+    )?;
 
     validate_module(&rewritten.module)?;
     let rc_plan = plan_and_verify_rc(&mut rewritten.module)?;

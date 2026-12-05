@@ -6,7 +6,6 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_ds::Id;
 use zed_hash::FastHashMap;
-use zed_intern::SymId;
 use zed_zir::{
     ApplyTarget, FuncId, ModuleRcPlan, NodeId, NodeKind, RegionId, RegionKind, ValueId,
     ValueOrigin, ZirModule,
@@ -27,7 +26,7 @@ use crate::ssa_lower_frame::{
     emit_frame_callable_alloc, push_child_regions,
 };
 use crate::ssa_lower_fuel::{
-    ActiveFuelCtx, FuelLimits, declare_fueled_workers, define_fuel_trampoline_sig,
+    ActiveFuelCtx, FuelLimits, FuelSccPlan, declare_fueled_workers, define_fuel_trampoline_sig,
     emit_fuel_return_check, emit_fuel_tail_jump_check, emit_fueled_self_apply,
     emit_theta_fuel_backedge, fueled_worker_sig,
 };
@@ -41,6 +40,7 @@ pub(crate) struct LowerExtState {
     pub(crate) frame_index: FrameLowerIndex,
     pub(crate) active_frame_slots: FuncFrameSlots,
     pub(crate) fuel_limits: FuelLimits,
+    pub(crate) fuel_scc: FuelSccPlan,
     pub(crate) fueled_workers: FastHashMap<FuncId, ClifFuncId>,
     pub(crate) fueled_rest_workers: FastHashMap<FuncId, ClifFuncId>,
     pub(crate) active_fuel: Option<ActiveFuelCtx>,
@@ -49,29 +49,25 @@ pub(crate) struct LowerExtState {
 impl LowerExtState {
     pub(crate) fn build<M: Module>(
         zir: &ZirModule,
-        rc: &ModuleRcPlan,
+        _rc: &ModuleRcPlan,
         opt: &ModuleOptPlan,
         rest_funcs: &FastHashMap<FuncId, ClifFuncId>,
         fuel_limits: Option<&FuelLimits>,
-        atoms: AtomTable,
+        _atoms: AtomTable,
         clif: &mut M,
     ) -> Result<Self, CodegenError> {
         let frame_index = FrameLowerIndex::build(zir);
-        let fuel_limits = fuel_limits.cloned().unwrap_or_default();
+        let raw_fuel = fuel_limits.cloned().unwrap_or_default();
+        let fuel_scc = FuelSccPlan::build(zir, &raw_fuel);
+        let fuel_limits = fuel_scc.effective.clone();
         let fueled_workers = declare_fueled_workers(zir, opt, &fuel_limits, clif)?;
-        let fueled_rest_workers = declare_fueled_rest_workers(
-            zir,
-            rc,
-            opt,
-            rest_funcs,
-            &fuel_limits,
-            SymId(atoms.fuel_exhausted),
-            clif,
-        )?;
+        let fueled_rest_workers =
+            declare_fueled_rest_workers(zir, opt, rest_funcs, &fuel_limits, clif)?;
         Ok(Self {
             frame_index,
             active_frame_slots: FuncFrameSlots::default(),
             fuel_limits,
+            fuel_scc,
             fueled_workers,
             fueled_rest_workers,
             active_fuel: None,
@@ -162,15 +158,7 @@ pub(crate) fn emit_theta_branch_with_fuel<M: Module>(
             backedge_blk,
             exit_blk,
         );
-        emit_theta_fuel_backedge(
-            fl,
-            backedge_blk,
-            header_blk,
-            exit_blk,
-            body_params,
-            param_reprs,
-            out_reprs,
-        )?;
+        emit_theta_fuel_backedge(fl, body, backedge_blk, header_blk, body_params, param_reprs)?;
     } else {
         emit_theta_cond_branch(
             fl,
@@ -191,29 +179,21 @@ pub(crate) fn emit_direct_call_or_fueled<M: Module>(
     nid: NodeId,
     fid: FuncId,
     fmeta: FuncMeta,
-    inputs: &[ValueId],
+    _inputs: &[ValueId],
     mut call_args: Vec<Value>,
-    ret_reprs: &[ValRepr],
+    _ret_reprs: &[ValRepr],
 ) -> Result<Vec<Value>, CodegenError> {
     if let Some(af) = fl.mctx.ext.active_fuel
-        && af.func_id == fid
+        && fl.mctx.ext.fuel_scc.in_same_scc(af.func_id, fid)
     {
         if let Some(mask_val) = compute_call_restitute_mask(fl, nid)
             && let Some(&rest_worker_id) = fl.mctx.ext.fueled_rest_workers.get(&fid)
         {
             call_args.push(mask_val);
-            return emit_fueled_self_apply(
-                fl,
-                fid,
-                rest_worker_id,
-                inputs,
-                call_args,
-                ret_reprs,
-                Some(mask_val),
-            );
+            return emit_fueled_self_apply(fl, nid, rest_worker_id, Some(fid), call_args);
         }
         if let Some(&worker_id) = fl.mctx.ext.fueled_workers.get(&fid) {
-            return emit_fueled_self_apply(fl, fid, worker_id, inputs, call_args, ret_reprs, None);
+            return emit_fueled_self_apply(fl, nid, worker_id, None, call_args);
         }
     }
     let target_clif_id = if let Some(mask_val) = compute_call_restitute_mask(fl, nid)
@@ -280,6 +260,7 @@ pub(crate) fn init_top_func_ext<M: Module>(
         func_id: meta.zir_id,
         fuel_ptr: raw_params[pos],
         needs_stack_guard,
+        fuel_shadow_mask: 0,
     });
     mctx.ext.active_frame_slots.prepare_for_root(
         mctx.zir,

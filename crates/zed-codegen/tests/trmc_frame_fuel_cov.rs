@@ -538,6 +538,15 @@ fn restituted_fuel_exhausted_leaves_arg_alive_and_rejects_theta_fuel_restitution
             .func_summary(ff)
             .is_some_and(|s| s.is_param_untouched(0, fuel_sym))
     );
+    let run_case = |jit: &JitModule, fid, inp, exp| -> TestRes {
+        let mut ctx = RtContext::default();
+        let out = jit.call_func_owned(fid, &mut ctx, &[&OwnedWord::int(inp)])?;
+        let txt = rt_owned::format_word_ref_canonical(&ctx, out.as_ref(&ctx.heap)?)?;
+        ctx.heap.release(out)?;
+        assert_eq!(ctx.heap.live_objects(), 0);
+        assert_eq!(txt, exp, "inp={inp}");
+        Ok(())
+    };
     let fuel5 = FuelLimits::new().with_limit(ff, 5);
     for po in [false, true] {
         let cfg = JitConfig {
@@ -551,17 +560,11 @@ fn restituted_fuel_exhausted_leaves_arg_alive_and_rejects_theta_fuel_restitution
             (5, "array:[int:42,int:9,int:99]"),
             (6, "array:[int:42,int:9]"),
         ] {
-            let mut ctx = RtContext::default();
-            let w_in = OwnedWord::int(inp);
-            let out = jit.call_func_owned(fm, &mut ctx, &[&w_in])?;
-            let txt = rt_owned::format_word_ref_canonical(&ctx, out.as_ref(&ctx.heap)?)?;
-            ctx.heap.release(out)?;
-            assert_eq!(ctx.heap.live_objects(), 0);
-            assert_eq!(txt, exp, "po={po} inp={inp}");
+            run_case(&jit, fm, inp, exp)?;
         }
     }
 
-    // Part B: Restituted `#fuelExhausted` callee with `@fuel(n)` AND a `Theta` loop fails closed.
+    // Part B: Restituted `#fuelExhausted` callee with `@fuel(n)` AND a `Theta` loop executes soundly.
     let mut bt = ModuleBuilder::new();
     let (ft, ftr, ftps) =
         bt.begin_function(interner.intern("callee_theta_f"), &ps2, false, sp())?;
@@ -605,46 +608,37 @@ fn restituted_fuel_exhausted_leaves_arg_alive_and_rejects_theta_fuel_restitution
         sp(),
     )?;
     let (ta1, ta2) = (emit_i64(&mut bt, fmr, 1)?, emit_i64(&mut bt, fmr, 2)?);
-    let tarr = bt
-        .emit_prim(fmr, PrimOp::ArrayMake, &[ta1, ta2], arr_ef.clone(), sp())?
-        .1;
+    let tarr = ep(&mut bt, fmr, PrimOp::ArrayMake, &[ta1, ta2], arr_ef.clone())?;
     let (teb, _) = bt.create_region(RegionKind::ElseBody, &[])?;
+    let res_s = [res_ef];
     let tcall = bt
-        .emit_apply(
-            teb,
-            ApplyTarget::Direct(ft),
-            &[tarr, fmps[0]],
-            std::slice::from_ref(&res_ef),
-            sp(),
-        )?
+        .emit_apply(teb, ApplyTarget::Direct(ft), &[tarr, fmps[0]], &res_s, sp())?
         .1[0];
     bt.set_region_results(teb, &[tcall])?;
     let (thf, _) = bt.create_region(RegionKind::ElseHandler, &[ParamSpec::new(fuel_ef)])?;
     bt.set_region_results(thf, &[tarr])?;
+    let arm_t = [ElseArm {
+        atom: fuel_sym,
+        handler: thf,
+    }];
+    let arr_s = [arr_ef];
     let teo = bt
-        .emit_else_handle(
-            fmr,
-            teb,
-            &[ElseArm {
-                atom: fuel_sym,
-                handler: thf,
-            }],
-            None,
-            &[],
-            std::slice::from_ref(&arr_ef),
-            sp(),
-        )?
+        .emit_else_handle(fmr, teb, &arm_t, None, &[], &arr_s, sp())?
         .1[0];
     bt.set_region_results(fmr, &[teo])?;
     bt.set_entry(ftm);
     let m_th = bt.finish();
     let rc_th = plan_module_rc(&m_th)?;
     assert!(!rc_th.restituted_calls.is_empty());
-    let fuel_th = FuelLimits::new().with_limit(ft, 5);
-    assert!(matches!(
-        JitModule::compile_with_fuel(&m_th, &rc_th, jit_cfg(atoms), &fuel_th),
-        Err(CodegenError::Backend(_))
-    ));
+    let jit_th = JitModule::compile_with_fuel(
+        &m_th,
+        &rc_th,
+        jit_cfg(atoms),
+        &FuelLimits::new().with_limit(ft, 5),
+    )?;
+    run_case(&jit_th, ftm, -1, "array:[int:1,int:2]")?;
+    run_case(&jit_th, ftm, 3, "array:[int:1,int:2,int:0]")?;
+    run_case(&jit_th, ftm, 10, "array:[int:1,int:2]")?;
     Ok(())
 }
 

@@ -20,7 +20,7 @@ use zed_types::{TypeId, project_tuple_elem, without_atoms};
 use zed_zir::{ConstVal, FuncId};
 
 use crate::ast_walk::unwrap_decl_id;
-use crate::residual::{ResidualZir, build_residual_zir_with_limits};
+use crate::residual::{ResidualZir, build_residual_zir_with_limits_and_impure};
 use crate::stage_guard::emit_blocked_check_diag;
 use crate::unit_env_prune::build_pruned_ast_for_elab;
 use crate::{StageError, StageLimits};
@@ -439,7 +439,21 @@ pub(crate) fn elaborate_and_fold(
             settled_fn_consts.insert(fid, val.clone());
         }
     }
-    let res = build_residual_zir_with_limits(&elab.module, &settled_fn_consts, interner, limits)?;
+    let mut fuel_impure: Vec<FuncId> = Vec::new();
+    for (&def_id, verdict) in &typed.termination_table().verdicts {
+        if verdict.fuel_limit.is_some()
+            && let Some(&fid) = elab.func_ids.get(def_id)
+        {
+            fuel_impure.push(fid);
+        }
+    }
+    let res = build_residual_zir_with_limits_and_impure(
+        &elab.module,
+        &settled_fn_consts,
+        &fuel_impure,
+        interner,
+        limits,
+    )?;
     let hash = res.pre_spec_hash;
     Ok(ElabFoldOut {
         elaborated: Some(elab),

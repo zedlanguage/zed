@@ -14,8 +14,15 @@ use zed_codegen::{
     LoopDependenceSpec, OptLevel, classify_loop_exec_plan, compile_loop_kernel_jit,
     eval_parallel_patch_ref, exec_parallel_patch_jit,
 };
-use zed_driver::{MAX_STANDALONE_AOT_BYTES, OracleConfig, verify_differential};
+use zed_driver::{
+    CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig, compile_source, run_zir_jit,
+    verify_differential,
+};
 use zed_intern::Interner;
+use zed_opt::{
+    ConvergeConfig, ConvergeError, ConvergeKind, PipelineOptConfig, RecFuseConfig, ReuseOptConfig,
+    converge_module, optimize_r4_converged, verify_converge_cert,
+};
 use zed_rt::{
     CellOutcome, EditRank, HeapEditOp, HeapKeyedEdit, HeapUpdateFn, HeartbeatConfig,
     HeartbeatScheduler, OwnedWord, PatchAtoms, RankPatchOutcome, RtError, RtHeap,
@@ -27,9 +34,9 @@ use zed_zir::{
     PatchEvalInput, PatchEvalResult, PatchEvalVal, PatchKeyPresence, PatchOpKind, PatchPlan,
     PatchTargetKind, PatchUpdateOp, SplicePlan, ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind,
     ThetaLoopPlan, ThetaRetentionSpec, ThetaStepCountSpec, ThetaStopKind, ThetaStopSpec, ZirModule,
-    ZirType, alpha_hash_module, eval_frame_plan_ref, eval_lowered_frame_zir,
+    ZirType, alpha_hash_func, alpha_hash_module, eval_frame_plan_ref, eval_lowered_frame_zir,
     eval_lowered_patch_zir, eval_patch_plan, lower_frame_window_to_zir, lower_patch_plan_to_zir,
-    validate_frame_window_plan, validate_theta_plan,
+    plan_module_rc, validate_frame_window_plan, validate_theta_plan, verify_rc_balance,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -550,5 +557,241 @@ sim_with_features(n: int) = {
         assert_eq!(heap.live_objects(), 0);
         sched.shutdown();
     }
+    Ok(())
+}
+
+#[test]
+fn corpus27_three_parent_chain_spellings_converge_to_byte_identical_optimized_zir() -> TestResult {
+    // Regression check for Corpus `#27` bounded-vs-unbounded convergence soundness:
+    //   Family A (Unbounded fixpoint — 3 genuinely distinct, semantically identical surface spellings
+    //     converging to 100% byte-identical canonical unbounded `Theta` ZIR):
+    //     1. Tail-recursive fixed-point (`if p == v { v } else { walk(par, p) }`)
+    //     2. Fixpoint generation loop (`loop { initial cur = v; p = up(par, cur); cur' = p; until cur' == cur; }.cur`)
+    //     3. Break-guarded fixpoint loop (`loop { initial cur = v; p = up(par, cur); if p == cur { break; }; cur' = p; }.cur`)
+    //   Family B (Bounded `par.len`-step parent-chain — 2 distinct spellings converging to 100%
+    //     byte-identical canonical bounded `if 0 < par.len { Theta(t=0, cur=v) { ... } } else { v }` ZIR,
+    //     100% terminating & exact on BOTH cyclic `par = [1, 0]` AND empty `par = []`!):
+    //     4. Counted parent-chain loop (`loop t { while t < par.len; initial cur = v; cur' = up(par, cur); }.cur`)
+    //     5. Bounded indexed ancestor family (`local anc[k in 1..=n] = up(par, anc[k - 1]) with anc[0] = v; anc[n] else #notFound -> v`)
+    let helper = "up(par: Vec(int), v: int) -> int = par[v] else #outOfBounds -> v;";
+    let main_fn = "main() -> int = walk([0, 0, 1, 2, 1, 5, 5, 6, 7], 3);";
+
+    let run_case = |label: &str,
+                    want_kind: ConvergeKind,
+                    body: &str,
+                    main_override: Option<&str>,
+                    want_canon: &str|
+     -> Result<zed_hash::Digest, Box<dyn Error>> {
+        let entry = main_override.unwrap_or(main_fn);
+        let src = format!("{helper}\nwalk(par: Vec(int), v: int) -> int = {body};\n{entry}\n");
+        assert_4way_parity(&format!("r4_c27_conv_{label}"), &src, want_canon)?;
+
+        let unit = compile_source("case.zed", &src, CompileConfig::default())?;
+        assert!(
+            !unit.has_errors(),
+            "{label}: {}",
+            unit.render_diagnostics(zed_driver::DiagFormat::Plain)
+        );
+        let residual = &unit.residual().ok_or("missing residual")?.residual_module;
+        let opt = optimize_r4_converged(
+            residual,
+            &unit.interner,
+            &PipelineOptConfig::release(),
+            &RecFuseConfig::release(),
+            &ReuseOptConfig::release(),
+            &ConvergeConfig::release(),
+        )?;
+        assert_eq!(
+            opt.converge.stats.converged_funcs, 1,
+            "{label}: expected 1 converged function, got {:?}",
+            opt.converge.stats
+        );
+        assert_eq!(opt.converge.cert.steps[0].kind, want_kind);
+
+        let rc = plan_module_rc(&opt.module)?;
+        verify_rc_balance(&opt.module, &rc)?;
+        let jit_out = run_zir_jit(
+            &opt.module,
+            &rc,
+            unit.atoms,
+            &unit.interner,
+            &RunConfig::default(),
+            None,
+        )?;
+        assert_eq!(
+            jit_out.canonical, want_canon,
+            "{label}: converged JIT mismatch"
+        );
+        assert_eq!(jit_out.live_objects, 0);
+
+        let second = converge_module(&opt.module, &unit.interner, &ConvergeConfig::release())?;
+        assert_eq!(second.stats.converged_funcs, 0);
+        assert_eq!(second.cert.final_addr, opt.canonical_digest);
+
+        let dbg = converge_module(residual, &unit.interner, &ConvergeConfig::debug())?;
+        assert_eq!(dbg.stats.converged_funcs, 0);
+        Ok(opt.canonical_digest)
+    };
+
+    // Family A: 3 distinct unbounded fixpoint spellings -> byte-identical canonical unbounded `Theta`!
+    let d_tail = run_case(
+        "tail_rec",
+        ConvergeKind::TailRecFixpoint,
+        "{ p = up(par, v); if p == v { v } else { walk(par, p) } }",
+        None,
+        "int:0",
+    )?;
+    let d_until = run_case(
+        "loop_until",
+        ConvergeKind::LoopUntilFixpoint,
+        "loop { initial cur = v; p = up(par, cur); cur' = p; until cur' == cur; }.cur",
+        None,
+        "int:0",
+    )?;
+    let d_break = run_case(
+        "loop_break",
+        ConvergeKind::LoopBreakFixpoint,
+        "loop { initial cur = v; p = up(par, cur); if p == cur { break; }; cur' = p; }.cur",
+        None,
+        "int:0",
+    )?;
+    assert_eq!(
+        d_tail, d_until,
+        "tail_rec and loop_until must converge byte-identically"
+    );
+    assert_eq!(
+        d_tail, d_break,
+        "tail_rec and loop_break must converge byte-identically"
+    );
+
+    // Family B: 2 distinct bounded `par.len`-step spellings -> byte-identical canonical bounded `Gamma+Theta`!
+    let counted_body = "loop t { while t < par.len; initial cur = v; cur' = up(par, cur); }.cur";
+    let indexed_body = "{ n = par.len; local anc[k in 1..=n] = up(par, anc[k - 1]) with anc[0] = v; anc[n] else #notFound -> v }";
+    let d_counted = run_case(
+        "counted_loop",
+        ConvergeKind::BoundedAncestorLoop,
+        counted_body,
+        None,
+        "int:0",
+    )?;
+    let d_indexed = run_case(
+        "indexed_anc",
+        ConvergeKind::BoundedAncestorIndexed,
+        indexed_body,
+        None,
+        "int:0",
+    )?;
+    assert_eq!(
+        d_counted, d_indexed,
+        "counted_loop and indexed_anc must converge byte-identically"
+    );
+    assert_ne!(
+        d_tail, d_counted,
+        "unbounded fixpoint and par.len-bounded families MUST stay distinct (never conflate cyclic behavior)"
+    );
+
+    // `#1077` Defect 1 Cyclic `par = [1, 0]` & Empty `par = []` Soundness Proof:
+    // Both bounded forms MUST terminate after `par.len` steps on cyclic graphs AND return `v` on `[]`!
+    let cyclic_main =
+        "main() -> (int, int, int) = (walk([1, 0], 0), walk([1, 2, 0], 0), walk([], 7));";
+    let d_cyc_counted = run_case(
+        "cyclic_counted",
+        ConvergeKind::BoundedAncestorLoop,
+        counted_body,
+        Some(cyclic_main),
+        "tuple:(int:0,int:0,int:7)",
+    )?;
+    let d_cyc_indexed = run_case(
+        "cyclic_indexed",
+        ConvergeKind::BoundedAncestorIndexed,
+        indexed_body,
+        Some(cyclic_main),
+        "tuple:(int:0,int:0,int:7)",
+    )?;
+    assert_eq!(d_cyc_counted, d_cyc_indexed);
+
+    // Same-module per-function convergence (`alpha_hash_func` equality within BOTH families).
+    let combined_src = format!(
+        "{helper}\n\
+         root_rec(par: Vec(int), v: int) -> int = {{ p = up(par, v); if p == v {{ v }} else {{ root_rec(par, p) }} }};\n\
+         root_fix(par: Vec(int), v: int) -> int = loop {{ initial cur = v; cur' = up(par, cur); until cur' == cur; }}.cur;\n\
+         root_brk(par: Vec(int), v: int) -> int = loop {{ initial cur = v; p = up(par, cur); if p == cur {{ break; }}; cur' = p; }}.cur;\n\
+         root_cnt(par: Vec(int), v: int) -> int = {counted_body};\n\
+         root_idx(par: Vec(int), v: int) -> int = {indexed_body};\n\
+         main() -> (int, int, int, int, int) = {{ par = [0, 0, 1, 2, 1, 5, 5, 6, 7]; (root_rec(par, 8), root_fix(par, 8), root_brk(par, 8), root_cnt(par, 8), root_idx(par, 8)) }};\n"
+    );
+    assert_4way_parity(
+        "r4_c27_same_mod",
+        &combined_src,
+        "tuple:(int:5,int:5,int:5,int:5,int:5)",
+    )?;
+    let cu = compile_source("combined.zed", &combined_src, CompileConfig::default())?;
+    let c_res = &cu.residual().ok_or("missing residual")?.residual_module;
+    let c_opt = optimize_r4_converged(
+        c_res,
+        &cu.interner,
+        &PipelineOptConfig::release(),
+        &RecFuseConfig::release(),
+        &ReuseOptConfig::release(),
+        &ConvergeConfig::release(),
+    )?;
+    assert_eq!(c_opt.converge.stats.converged_funcs, 5);
+    let h_rec = alpha_hash_func(&c_opt.module, zed_zir::FuncId(1), &cu.interner)?;
+    let h_fix = alpha_hash_func(&c_opt.module, zed_zir::FuncId(2), &cu.interner)?;
+    let h_brk = alpha_hash_func(&c_opt.module, zed_zir::FuncId(3), &cu.interner)?;
+    let h_cnt = alpha_hash_func(&c_opt.module, zed_zir::FuncId(4), &cu.interner)?;
+    let h_idx = alpha_hash_func(&c_opt.module, zed_zir::FuncId(5), &cu.interner)?;
+    assert_eq!(h_rec, h_fix);
+    assert_eq!(h_fix, h_brk);
+    assert_eq!(h_cnt, h_idx);
+    assert_ne!(h_rec, h_cnt);
+
+    // Negative control 1: semantically distinct helper body MUST produce a distinct canonical digest!
+    let diff_src = r#"
+up(par: Vec(int), v: int) -> int = if v <= 0 { 0 } else { par[v - 1] else #outOfBounds -> v };
+walk(par: Vec(int), v: int) -> int = { p = up(par, v); if p == v { v } else { walk(par, p) } };
+main() -> int = walk([0, 0, 1, 2, 1, 5, 5, 6, 7], 3);
+"#;
+    let du = compile_source("case.zed", diff_src, CompileConfig::default())?;
+    let d_opt = optimize_r4_converged(
+        &du.residual().ok_or("missing residual")?.residual_module,
+        &du.interner,
+        &PipelineOptConfig::release(),
+        &RecFuseConfig::release(),
+        &ReuseOptConfig::release(),
+        &ConvergeConfig::release(),
+    )?;
+    assert_ne!(
+        d_opt.canonical_digest, d_tail,
+        "semantically distinct helper body MUST retain a distinct canonical ZIR digest"
+    );
+
+    // Negative control 2: non-parent counted loop (`v + 1`) MUST NOT be converted to fixpoint!
+    let non_parent_src = r#"
+inc(par: Vec(int), v: int) -> int = v + 1;
+walk(par: Vec(int), v: int) -> int = loop t { while t < par.len; initial cur = v; cur' = inc(par, cur); }.cur;
+main() -> int = walk([0, 1, 2], 10);
+"#;
+    assert_4way_parity("r4_c27_neg_nonparent", non_parent_src, "int:13")?;
+    let nu = compile_source("neg.zed", non_parent_src, CompileConfig::default())?;
+    let n_res = &nu.residual().ok_or("missing residual")?.residual_module;
+    let n_conv = converge_module(n_res, &nu.interner, &ConvergeConfig::release())?;
+    assert_eq!(
+        n_conv.stats.converged_funcs, 0,
+        "non-parent counted loop MUST NOT be unsoundly rewritten to fixpoint"
+    );
+
+    // Negative control 3: tampered `ConvergeCert` MUST fail closed in `verify_converge_cert`!
+    let mut bad_cert = c_opt.converge.cert.clone();
+    bad_cert.cert_digest = zed_hash::Digest::from_bytes([0xAA; 32]);
+    assert!(matches!(
+        verify_converge_cert(
+            &c_opt.rec_fuse.module,
+            &c_opt.converge.module,
+            &bad_cert,
+            &cu.interner
+        ),
+        Err(ConvergeError::CertMismatch { .. })
+    ));
     Ok(())
 }

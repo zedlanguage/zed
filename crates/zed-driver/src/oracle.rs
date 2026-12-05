@@ -3,6 +3,7 @@
 //! zero duplicated checks, zero RC leaks, and `< 1 MB` standalone AOT binaries.
 
 mod errs_norm;
+pub(crate) mod fuel_bridge;
 mod wire_norm;
 
 pub use self::errs_norm::{normalize_any_canon, normalize_errs_set_canonical};
@@ -283,13 +284,7 @@ struct NativeTierResults {
 }
 
 pub(crate) fn eval_kernel_value(unit: &mut CompiledUnit) -> Result<zed_kernel::Value, DriverError> {
-    let main_sym = unit.interner.get("main").ok_or(DriverError::MissingEntry)?;
-    let elab = unit
-        .staged
-        .elaborated
-        .as_ref()
-        .ok_or(DriverError::MissingEntry)?;
-    Ok(elab.kernel.eval_call(main_sym, &[], &mut unit.interner)?)
+    fuel_bridge::eval_kernel_main_with_fuel(unit)
 }
 
 pub(crate) fn extract_main_return_type(unit: &CompiledUnit) -> Option<TypeId> {

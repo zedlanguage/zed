@@ -9,12 +9,11 @@ use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
 use zed_ds::Id;
 use zed_hash::FastHashMap;
-use zed_intern::SymId;
 use zed_rt::heap::RC_FRAME_IMMORTAL;
 use zed_rt::{ObjTag, RcHeader, Word, tag};
 use zed_zir::{
-    ClosureAllocMode, ConstVal, EdgeFact, FuncId, ModuleRcPlan, NodeId, NodeKind, REFCOUNT_FRAME,
-    RegionId, ValueId, ValueOrigin, ZirModule, analyze_frame_callables,
+    ClosureAllocMode, ConstVal, EdgeFact, FuncId, NodeId, NodeKind, REFCOUNT_FRAME, RegionId,
+    ValueId, ValueOrigin, ZirModule, analyze_frame_callables,
 };
 
 use crate::CodegenError;
@@ -25,7 +24,7 @@ use crate::ssa_entry::func_specialized_sig;
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_ext::disable_self_tail_arg_lambdas;
 use crate::ssa_lower_fuel::FuelLimits;
-use crate::ssa_restitute::{atom_untouched_mask, emit_unconditional_dec_rc};
+use crate::ssa_restitute::emit_unconditional_dec_rc;
 
 const _: () = {
     assert!(std::mem::size_of::<RcHeader>() == 24);
@@ -110,48 +109,19 @@ pub(crate) fn push_child_regions(zir: &ZirModule, kind: NodeKind, out: &mut Vec<
     }
 }
 
-/// Returns `true` iff any reachable nested region under `root` contains a `NodeKind::Theta`.
-pub(crate) fn region_has_theta(zir: &ZirModule, root: RegionId) -> bool {
-    let mut work = vec![root];
-    while let Some(rid) = work.pop() {
-        if let Some(reg) = zir.regions.get(rid) {
-            for &nid in &reg.nodes {
-                if let Some(node) = zir.nodes.get(nid) {
-                    if matches!(node.kind, NodeKind::Theta { .. }) {
-                        return true;
-                    }
-                    push_child_regions(zir, node.kind, &mut work);
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Declares `zed_fn_{fid}_rest_fueled(ctx, params..., restitute_mask, fuel_ptr)` workers
-/// for every restituted function with an active `@fuel(n)` budget, rejecting `Theta`-bearing
-/// functions that are also restituted on `#fuelExhausted`.
+/// for every restituted function with an active `@fuel(n)` budget.
 pub(crate) fn declare_fueled_rest_workers<M: Module>(
     zir: &ZirModule,
-    rc: &ModuleRcPlan,
     opt: &ModuleOptPlan,
     rest_funcs: &FastHashMap<FuncId, ClifFuncId>,
     fuel: &FuelLimits,
-    fuel_atom: SymId,
     clif: &mut M,
 ) -> Result<FastHashMap<FuncId, ClifFuncId>, CodegenError> {
     let mut workers = FastHashMap::default();
     for (fid, fdef) in zir.funcs.iter_enumerated() {
         if !rest_funcs.contains_key(&fid) || fuel.limit_of(fid).is_none() {
             continue;
-        }
-        let pcount = zir.regions.get(fdef.body).map_or(0, |r| r.params.len());
-        if atom_untouched_mask(rc, fid, pcount, fuel_atom) != 0 && region_has_theta(zir, fdef.body)
-        {
-            return Err(CodegenError::Backend(
-                "restituted #fuelExhausted callee with @fuel(n) cannot contain Theta loops"
-                    .to_owned(),
-            ));
         }
         let mut sig = func_specialized_sig(zir, opt, clif, fdef.body);
         sig.params.push(AbiParam::new(types::I64));

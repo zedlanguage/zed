@@ -44,6 +44,7 @@ impl EvalSession<'_, '_> {
                 GenProbe::Advance(info) => info,
             };
             self.consume_fuel()?;
+            self.charge_active_scc_gen_step(info.step)?;
             if self.advance_gen_one_step(gen_id, &info)? {
                 return Ok(None);
             }
@@ -177,6 +178,9 @@ impl EvalSession<'_, '_> {
         let outcome = self.eval_term_internal(expr);
         self.active_cap_fids.pop();
         self.env = saved;
+        if let Some(atom) = self.tripped_fuel_atom() {
+            return Err(EvalBreak::GenAtom(atom));
+        }
         match outcome? {
             EvalOutcome::Value(v) => Ok(v),
             EvalOutcome::UndefinedDep { fix_id, key } => {

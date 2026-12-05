@@ -14,6 +14,7 @@ pub(crate) use crate::eval_frames::{EvalBreak, break_to_frame_result, break_to_o
 use crate::eval_frames::{
     Frame, apply_match_arms, apply_range_start, range_end, seq_term_len_and_item, start_seq_term,
 };
+use crate::eval_fuel::FuncFuelState;
 use crate::family::FamilyArena;
 use crate::fix::FixSchedule;
 use crate::fix_tx::{
@@ -73,6 +74,7 @@ pub struct EvalSession<'a, 'p> {
     pub(crate) cache_journal: Vec<CacheUndo>,
     pub(crate) intrinsic_fv_cache: FastHashMap<TermId, BTreeSet<SymId>>,
     pub(crate) provenance: Option<Box<ProvenanceTracker>>,
+    pub(crate) func_fuel: Option<Box<FuncFuelState>>,
 }
 
 pub(crate) enum FoldOpEval {
@@ -120,6 +122,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             cache_journal: Vec::new(),
             intrinsic_fv_cache: FastHashMap::default(),
             provenance: None,
+            func_fuel: None,
         }
     }
 
@@ -242,7 +245,11 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                         break Ok(EvalOutcome::Value(val));
                     };
                     match self.step_apply_frame(frame, val, &mut frames) {
-                        Ok(FrameResult::Next(next)) => target = next,
+                        Ok(FrameResult::Next(next)) => {
+                            target = self
+                                .take_tripped_fuel_unwind(&mut frames)
+                                .map_or(next, StepTarget::Apply);
+                        }
                         Ok(FrameResult::Suspend(dep)) => break Ok(dep),
                         Err(err) => break Err(err),
                     }
@@ -250,24 +257,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             }
         };
 
-        while let Some(frame) = frames.pop() {
-            match frame {
-                Frame::RestoreBind { name, prev } => {
-                    restore_env_binding(&mut self.env, name, prev);
-                }
-                Frame::RestoreEnv(saved) => {
-                    self.env = saved;
-                    self.active_cap_fids.pop();
-                }
-                Frame::PopPureCtx => {
-                    self.pop_pure_ctx();
-                }
-                Frame::FoldNested(st) => {
-                    self.unwind_nested_prov(st.pushed_steps);
-                }
-                _ => {}
-            }
-        }
+        self.unwind_all_eval_frames(&mut frames);
         outcome
     }
 
@@ -351,6 +341,11 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 self.active_cap_fids.pop();
                 Ok(FrameResult::Next(StepTarget::Apply(val)))
             }
+            Frame::ExitFuelScope { scc_id } => {
+                self.pop_fuel_scope(scc_id);
+                Ok(FrameResult::Next(StepTarget::Apply(val)))
+            }
+            Frame::ExitLoopScope { .. } => Ok(FrameResult::Next(StepTarget::Apply(val))),
             Frame::LetValue { name, body } => {
                 let prev = self.env.insert(name, val);
                 frames.push(Frame::RestoreBind { name, prev });
@@ -362,24 +357,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 Value::Atom { .. } => Ok(FrameResult::Next(StepTarget::Apply(val))),
                 _ => Err(KernelError::InvalidCondition { context: "if" }),
             },
-            Frame::ElseExpr { tid } => {
-                if let Some(Term::Else {
-                    atoms,
-                    bind,
-                    fallback,
-                    ..
-                }) = self.arena.get(tid)
-                    && let Value::Atom { name, .. } = &val
-                    && atoms.contains(name)
-                {
-                    if let Some(sym) = *bind {
-                        let prev = self.env.insert(sym, val);
-                        frames.push(Frame::RestoreBind { name: sym, prev });
-                    }
-                    return Ok(FrameResult::Next(StepTarget::Eval(*fallback)));
-                }
-                Ok(FrameResult::Next(StepTarget::Apply(val)))
-            }
+            Frame::ElseExpr { tid } => self.apply_else_frame(tid, val, frames),
             Frame::MatchScrutinee { tid } => self.apply_match_frame(tid, &val, frames),
             Frame::FieldAccess { field } => match val {
                 Value::Atom { .. } => Ok(FrameResult::Next(StepTarget::Apply(val))),
@@ -414,6 +392,30 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             Frame::AppCallee { tid } => self.apply_app_callee(val, tid, frames),
             other => self.step_apply_trampoline_frame(other, val, frames),
         }
+    }
+
+    fn apply_else_frame(
+        &mut self,
+        tid: TermId,
+        val: Value,
+        frames: &mut Vec<Frame>,
+    ) -> Result<FrameResult, KernelError> {
+        if let Some(Term::Else {
+            atoms,
+            bind,
+            fallback,
+            ..
+        }) = self.arena.get(tid)
+            && let Value::Atom { name, .. } = &val
+            && atoms.contains(name)
+        {
+            if let Some(sym) = *bind {
+                let prev = self.env.insert(sym, val);
+                frames.push(Frame::RestoreBind { name: sym, prev });
+            }
+            return Ok(FrameResult::Next(StepTarget::Eval(*fallback)));
+        }
+        Ok(FrameResult::Next(StepTarget::Apply(val)))
     }
 
     fn apply_match_frame(
