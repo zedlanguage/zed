@@ -1,0 +1,249 @@
+//! Affine point unit algebra (`§4.10`, `O(1)` per operation).
+
+use zed_intern::Interner;
+use zed_num::Rat;
+
+use crate::units::{Unit, UnitForm, UnitRegistry};
+use crate::units_affine::cmp::{plan_cross_unit_cmp, point_vs_non_point_cmp_err};
+use crate::units_affine::print::print_canonical_base_form;
+use crate::units_affine::{CmpKind, NumericKind, UnitsAffineError};
+
+/// Operations checked under the affine point unit rules (`§4.10`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AffinePointOp {
+    /// Binary addition `lhs + rhs` (Reading + Difference or Difference + Reading).
+    Add,
+    /// Binary subtraction `lhs - rhs` (Reading - Reading -> Difference, or Reading - Difference -> Reading).
+    Sub,
+    /// `min`/`max` over readings in the same point unit.
+    MinMax,
+    /// Ordering or equality comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`).
+    Cmp(CmpKind),
+    /// Unary negation `-reading` (always rejected).
+    Neg,
+    /// Absolute value `abs(reading)` (always rejected).
+    Abs,
+    /// Multiplication `*` (always rejected).
+    Mul,
+    /// Division `/` (always rejected).
+    Div,
+    /// Power `^` (always rejected).
+    Pow,
+    /// Square root `sqrt` (always rejected).
+    Sqrt,
+    /// Instantiating a polymorphic unit variable to a point unit inside a product (always rejected).
+    InstantiateVarInProduct,
+}
+
+/// Checks an `O(1)` affine point unit operation (`§4.10`) and returns the resulting [`Unit`].
+pub fn check_point_op(
+    registry: &UnitRegistry,
+    interner: &Interner,
+    op: AffinePointOp,
+    lhs: &Unit,
+    rhs: Option<&Unit>,
+) -> Result<Unit, UnitsAffineError> {
+    match op {
+        AffinePointOp::Add => check_point_add(registry, interner, lhs, require_rhs("add", rhs)?),
+        AffinePointOp::Sub => check_point_sub(registry, interner, lhs, require_rhs("sub", rhs)?),
+        AffinePointOp::MinMax => {
+            let r = require_rhs("minMax", rhs)?;
+            if lhs.is_point() && lhs == r {
+                Ok(lhs.clone())
+            } else {
+                let pt = if lhs.is_point() { lhs } else { r };
+                Err(point_err(
+                    "minMax",
+                    "point-unit min/max requires identical point units",
+                    point_to_underlying_repair(registry, interner, pt),
+                ))
+            }
+        }
+        AffinePointOp::Cmp(kind) => {
+            check_point_cmp(registry, interner, lhs, require_rhs("cmp", rhs)?, kind)
+        }
+        AffinePointOp::Neg
+        | AffinePointOp::Abs
+        | AffinePointOp::Mul
+        | AffinePointOp::Div
+        | AffinePointOp::Pow
+        | AffinePointOp::Sqrt
+        | AffinePointOp::InstantiateVarInProduct => {
+            let pt = if lhs.is_point() {
+                lhs
+            } else {
+                rhs.filter(|r| r.is_point()).unwrap_or(lhs)
+            };
+            let op_name = match op {
+                AffinePointOp::Neg => "neg",
+                AffinePointOp::Abs => "abs",
+                AffinePointOp::Mul => "mul",
+                AffinePointOp::Div => "div",
+                AffinePointOp::Pow => "pow",
+                AffinePointOp::Sqrt => "sqrt",
+                _ => "instantiateVar",
+            };
+            Err(point_err(
+                op_name,
+                "linear operation is forbidden on affine point units",
+                point_to_underlying_repair(registry, interner, pt),
+            ))
+        }
+    }
+}
+
+/// Checks `reading ± difference` (`§4.10.2`), requiring `diff` to match the point
+/// unit's exact `underlying_linear` unit (after alias expansion, e.g., `K`, `degK`, `°K`,
+/// rejecting scaled names like `mK`). Returns `(reading_unit, delta_scale)` where
+/// `delta_scale = 1 / point_def.factor` (so `32 °F + 10 K = 32 + 10 * (9/5) = 50 °F`).
+pub fn check_point_shift(
+    registry: &UnitRegistry,
+    interner: &Interner,
+    reading: &Unit,
+    diff: &Unit,
+) -> Result<(Unit, Rat), UnitsAffineError> {
+    let UnitForm::Point { axis, .. } = reading.form else {
+        return Err(point_err(
+            "shift",
+            "expected an affine point reading",
+            Vec::new(),
+        ));
+    };
+    let Some(res) = registry.resolved_by_axis(axis) else {
+        return Err(point_err(
+            "shift",
+            "point unit axis is not registered",
+            Vec::new(),
+        ));
+    };
+    if *diff != res.underlying_linear {
+        let u_str = print_canonical_base_form(&res.underlying_linear, registry, interner);
+        return Err(point_err(
+            "shift",
+            format!(
+                "difference must be in exact underlying linear unit `{u_str}` (scaled units do not convert implicitly)"
+            ),
+            vec![format!("d.to(\"{u_str}\")")],
+        ));
+    }
+    let factor = registry
+        .decl(res.decl_id)
+        .map_or_else(Rat::one, |d| d.factor.clone());
+    let delta_scale = factor.recip().unwrap_or(Rat::one());
+    Ok((reading.clone(), delta_scale))
+}
+
+fn check_point_add(
+    registry: &UnitRegistry,
+    interner: &Interner,
+    lhs: &Unit,
+    rhs: &Unit,
+) -> Result<Unit, UnitsAffineError> {
+    if lhs.is_point() && rhs.is_point() {
+        return Err(point_err(
+            "add",
+            "cannot add two affine point readings directly",
+            point_to_underlying_repair(registry, interner, lhs),
+        ));
+    }
+    if lhs.is_point() {
+        check_point_shift(registry, interner, lhs, rhs).map(|(u, _)| u)
+    } else {
+        check_point_shift(registry, interner, rhs, lhs).map(|(u, _)| u)
+    }
+}
+
+fn check_point_sub(
+    registry: &UnitRegistry,
+    interner: &Interner,
+    lhs: &Unit,
+    rhs: &Unit,
+) -> Result<Unit, UnitsAffineError> {
+    if lhs.is_point() && rhs.is_point() {
+        if lhs != rhs {
+            return Err(point_err(
+                "sub",
+                "subtracting two readings requires the exact same point unit",
+                point_to_underlying_repair(registry, interner, lhs),
+            ));
+        }
+        return point_underlying_linear(registry, lhs);
+    }
+    if lhs.is_point() {
+        return check_point_shift(registry, interner, lhs, rhs).map(|(u, _)| u);
+    }
+    Err(point_err(
+        "sub",
+        "cannot subtract a point reading from a linear difference",
+        point_to_underlying_repair(registry, interner, rhs),
+    ))
+}
+
+fn check_point_cmp(
+    registry: &UnitRegistry,
+    interner: &Interner,
+    lhs: &Unit,
+    rhs: &Unit,
+    kind: CmpKind,
+) -> Result<Unit, UnitsAffineError> {
+    if lhs.is_point() && rhs.is_point() {
+        let _ = plan_cross_unit_cmp(
+            registry,
+            interner,
+            lhs,
+            rhs,
+            NumericKind::Rat,
+            NumericKind::Rat,
+            None,
+            kind,
+        )?;
+        return Ok(Unit::one());
+    }
+    let (pt, on_left) = if lhs.is_point() {
+        (lhs, true)
+    } else {
+        (rhs, false)
+    };
+    Err(point_vs_non_point_cmp_err(
+        registry, interner, pt, kind, on_left,
+    ))
+}
+
+fn require_rhs<'a>(op: &'static str, rhs: Option<&'a Unit>) -> Result<&'a Unit, UnitsAffineError> {
+    rhs.ok_or_else(|| point_err(op, "missing right-hand operand", Vec::new()))
+}
+
+fn point_underlying_linear(registry: &UnitRegistry, pt: &Unit) -> Result<Unit, UnitsAffineError> {
+    if let UnitForm::Point { axis, .. } = pt.form
+        && let Some(res) = registry.resolved_by_axis(axis)
+    {
+        return Ok(res.underlying_linear.clone());
+    }
+    Err(point_err("sub", "unregistered point axis", Vec::new()))
+}
+
+fn point_to_underlying_repair(
+    registry: &UnitRegistry,
+    interner: &Interner,
+    pt: &Unit,
+) -> Vec<String> {
+    if let UnitForm::Point { axis, .. } = pt.form
+        && let Some(res) = registry.resolved_by_axis(axis)
+    {
+        let u = print_canonical_base_form(&res.underlying_linear, registry, interner);
+        return vec![format!("t.to(\"{u}\")")];
+    }
+    Vec::new()
+}
+
+fn point_err(
+    op: &'static str,
+    reason: impl Into<String>,
+    repairs: Vec<String>,
+) -> UnitsAffineError {
+    UnitsAffineError::PointUnitError {
+        op,
+        reason: reason.into(),
+        repairs,
+    }
+}

@@ -42,6 +42,9 @@ mod product_ops;
 pub mod refusal;
 /// Physical, information, and text units algebra (`R6-01a/unit-algebra`).
 pub mod units;
+/// Lossless unit rescaling, `.to(t)` conversions, affine point & log units,
+/// exact cross-unit comparisons, and `$O(d \log d)$` shortest-form printing (`R6-01a/affine-log`).
+pub mod units_affine;
 /// Doubled-variable `O((V + E) log V)` UTVPI (`±x ± y <= c`) solver.
 pub mod utvpi;
 mod utvpi_model;
@@ -81,6 +84,16 @@ pub use units::{
     UnitSolution, UnitSpelling, UnitSpellingTarget, UnitTerm, UnitVarId, UnitVec,
     build_prelude_registry, check_unit_cmp, check_unit_op, fold_unit_lookalikes,
     is_valid_unit_name, lookup_prefix, parse_unit_text,
+};
+pub use units_affine::{
+    AffinePointOp, AffineTransform, CmpKind, CmpStrategy, ConstNumericVal, ConversionPlan,
+    ConversionTransform, CrossUnitCmpPlan, LogTransform, LogUnitOp, NumericKind, RescalePlan,
+    ShortestForm, ShortestUnitIndex, UnitsAffineError, apply_conversion, check_log_op,
+    check_point_op, check_point_shift, cmp_float_affine_f32, cmp_float_affine_f64,
+    cmp_float_scaled_f32, cmp_float_scaled_f64, eval_cross_unit_cmp, eval_expansion_factor_f32,
+    eval_expansion_factor_f64, format_diagnostic_bytes, format_diagnostic_unit,
+    format_interpolated_unit, plan_cross_unit_cmp, plan_explicit_conversion, plan_implicit_rescale,
+    print_canonical_base_form, rat_to_f32_exact, rat_to_f64_exact,
 };
 pub use utvpi::{UtvpiSolution, UtvpiSolver};
 pub use wto_solver::{WtoConfig, WtoLattice, WtoSolveReport, solve_wto, solve_wto_all};
