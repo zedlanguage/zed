@@ -24,6 +24,7 @@ pub mod diag;
 pub mod diag_constraints;
 pub mod elab;
 pub mod env;
+pub mod facet;
 pub mod failure;
 mod failure_else;
 pub mod fix_check;
@@ -111,6 +112,16 @@ pub use elab::{
     lower_cert_to_zir, lower_type_to_edge_fact,
 };
 pub use env::{FnSig, ParamSig, TypeEnv, TypedUnit};
+pub use facet::{
+    AttachmentResolution, AttachmentSite, CheckerStageProfile, E_FACET_CHECKER_STAGE,
+    E_FACET_DUPLICATE_CONFLICT, E_FACET_INVALID_TARGET, E_FACET_INVALID_WITHOUT,
+    E_FACET_LAW_VIOLATION, E_FACET_REDUCTION_NON_MONOTONE, ExportEntry, FacetLawKind,
+    FiniteFacetSpec, LawCounterexample, ProofGrade, ReductionReport, apply_reductions,
+    apply_type_change, apply_without_checked, attach_checked, attach_checked_with_validator,
+    check_extension_stage, evidence_licenses_rewrite, is_reduction_monotone,
+    validate_and_resolve_attachment, validate_export_repeatable_set, verify_facet_laws,
+    verify_reduction_laws,
+};
 pub use fix_check::{
     E_FIX_NON_MONOTONE, FixClassification, FixDomainKind, GenForceReason, IterationOrder,
     classify_loop_iteration_order,

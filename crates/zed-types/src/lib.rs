@@ -42,6 +42,8 @@ mod empty_set;
 mod empty_tuple;
 /// Typed errors and deterministic structural [`TypeRefusal`] diagnostics.
 pub mod error;
+/// Unified compile-time facet algebra, finite lattices, prelude catalog, and content-addressed reduction registry.
+pub mod facet;
 /// Unified IEEE 754 `totalOrder` floating-point interval domain across `f16`/`bf16`/`f32`/`f64`.
 pub mod float_domain;
 /// Exact `O(n log n)` integer-domain set algebra with divisor-chain modular coverage.
@@ -91,6 +93,13 @@ pub use dnf_atom::{AtomSet, PayloadExpr};
 pub use dnf_compound::{CompoundClause, CompoundDnf};
 pub use empty::{EmptyEngine, is_empty};
 pub use error::{MuError, TypeRefusal, TypeRefusalKind};
+pub use facet::{
+    AttachOutcome, FacetArg, FacetAttachment, FacetDef, FacetDefInput, FacetError, FacetId,
+    FacetKind, FacetOpBinary, FacetOpUnary, FacetOrigin, FacetRegistry, FacetSet, FacetTarget,
+    FiniteLattice, LangFactCategory, LangFactDef, LatticeLawKind, PRELUDE_FACET_COUNT, PrintedForm,
+    ReductionDef, ReductionDefInput, ReductionId, RepeatablePairValidator, TransferClass,
+    TypeChangeKind, language_defined_facts, prelude_facet_defs,
+};
 pub use float_domain::{FloatDomain, FloatKind, float_diff_is_empty, merge_float_domains};
 pub use mu::{
     RecursiveApp, RecursiveParamDef, has_negative_recursive_occurrence, is_fold_eligible,
