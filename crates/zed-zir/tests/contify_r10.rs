@@ -599,3 +599,149 @@ fn r10_u6_contify_s1_guard_c4_c8_c11_and_non_tail_loop() -> TestRes {
     }
     Ok(())
 }
+
+/// `R11-U2` regression (`#1077`) for `RegionFrame::in_capture` (`!rf.in_capture` in `step_return`).
+/// A self-recursive loop whose peeled exit `GammaBranch` emits an explicit `NodeKind::Return([k42])`
+/// must suppress that `Return` inside the `WrapExit`-expanded branch so the lowered `ThetaBody`
+/// preserves region arity and exact interpreter parity with zero retained `Return` nodes.
+#[test]
+fn r11_u2_peeled_exit_branch_explicit_return_preserves_arity() -> TestRes {
+    let mut i = Interner::new();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let unk_f = EdgeFact::unknown();
+    let mut b = ModuleBuilder::new();
+    let (fid, r0, ps) = b.begin_function(
+        i.intern("peeled_exit_explicit_return"),
+        &[ParamSpec::new(int_f.clone())],
+        true,
+        sp(),
+    )?;
+    b.set_entry(fid);
+
+    let (lr, lp) = b.create_region(
+        RegionKind::Lambda,
+        &[ParamSpec::new(unk_f.clone()), ParamSpec::new(int_f.clone())],
+    )?;
+    let (_, z) = b.emit_const(lr, ConstVal::Int(Int::from(0)), int_f.clone(), sp())?;
+    let (_, done) = b.emit_prim(lr, PrimOp::Eq, &[lp[1], z], bool_f, sp())?;
+
+    let (b_rec, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, one) = b.emit_const(b_rec, ConstVal::Int(Int::from(1)), int_f.clone(), sp())?;
+    let (_, next_n) = b.emit_prim(b_rec, PrimOp::Sub, &[lp[1], one], int_f.clone(), sp())?;
+    let (_, rec) = b.emit_apply(
+        b_rec,
+        ApplyTarget::Indirect,
+        &[lp[0], lp[0], next_n],
+        from_ref(&int_f),
+        sp(),
+    )?;
+    b.set_region_results(b_rec, &rec)?;
+
+    let (b_ex, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, k42) = b.emit_const(b_ex, ConstVal::Int(Int::from(42)), int_f.clone(), sp())?;
+    let (_, out_v) = b.emit_prim(b_ex, PrimOp::Add, &[lp[1], k42], int_f.clone(), sp())?;
+    b.emit_return(b_ex, &[out_v], sp())?;
+    b.set_region_results(b_ex, &[out_v])?;
+
+    let (_, lg) = b.emit_gamma(lr, done, &[], &[b_rec, b_ex], from_ref(&int_f), sp())?;
+    b.set_region_results(lr, &lg)?;
+    let (_, lv) = b.emit_lambda(r0, lr, 2, 1, &[], unk_f, sp())?;
+    let (_, call) = b.emit_apply(
+        r0,
+        ApplyTarget::Indirect,
+        &[lv, lv, ps[0]],
+        from_ref(&int_f),
+        sp(),
+    )?;
+    b.set_region_results(r0, &call)?;
+    let m = b.finish();
+
+    let inputs: Vec<Vec<EvalVal>> = (0..=4).map(|v| vec![EvalVal::Int(v)]).collect();
+    let (after, stats) = assert_contify_contract(&m, &i, 0, &inputs)?;
+    assert_eq!(stats.theta_loops_created, 1);
+    assert_eq!(stats.lambdas_kept, 0);
+    assert_eq!(count_kind(&after, |k| matches!(k, NodeKind::Return)), 0);
+    Ok(())
+}
+
+/// `R11-U4` regression (`#1077`) for the `SingleCall` edge of `TailReachIndex::build`.
+/// Join `J(x) = x - x` lives in the function region and has two tail calls: one in the
+/// first branch of the outer `Gamma`, and one inside the body of `S`, a lambda defined in
+/// the second branch and tail-called once from a nested `Gamma` branch. The branch hosting
+/// `S` reaches `J` only through the inlined body of `S`, so the forest must link a
+/// `SingleCall` body under its call-site region; without that edge the rewrite peels the
+/// exit of `J` in that branch and fails with a scope violation.
+#[test]
+fn r11_u4_single_call_body_tail_calling_outer_join_keeps_join_exit() -> TestRes {
+    let mut i = Interner::new();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let fn_f = EdgeFact::typed(ZirType::Function {
+        params: vec![ZirType::Int],
+        results: vec![ZirType::Int],
+    });
+    let mut b = ModuleBuilder::new();
+    let (fid, r0, ps) = b.begin_function(
+        i.intern("single_call_into_join"),
+        &[ParamSpec::new(int_f.clone())],
+        true,
+        sp(),
+    )?;
+    b.set_entry(fid);
+    let n = ps[0];
+
+    let (jr, jp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(int_f.clone())])?;
+    let (_, jz) = b.emit_prim(jr, PrimOp::Sub, &[jp[0], jp[0]], int_f.clone(), sp())?;
+    b.set_region_results(jr, &[jz])?;
+    let (_, jv) = b.emit_lambda(r0, jr, 1, 1, &[], fn_f.clone(), sp())?;
+
+    let (br_a, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, one) = b.emit_const(br_a, ConstVal::Int(Int::from(1)), int_f.clone(), sp())?;
+    let (_, n1) = b.emit_prim(br_a, PrimOp::Add, &[n, one], int_f.clone(), sp())?;
+    let (_, ca) = b.emit_apply(
+        br_a,
+        ApplyTarget::Indirect,
+        &[jv, n1],
+        from_ref(&int_f),
+        sp(),
+    )?;
+    b.set_region_results(br_a, &ca)?;
+
+    let (br_b, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (sr, sp_) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(int_f.clone())])?;
+    let (_, sy) = b.emit_prim(sr, PrimOp::Add, &[sp_[0], n], int_f.clone(), sp())?;
+    let (_, cs) = b.emit_apply(sr, ApplyTarget::Indirect, &[jv, sy], from_ref(&int_f), sp())?;
+    b.set_region_results(sr, &cs)?;
+    let (_, sv) = b.emit_lambda(br_b, sr, 1, 1, &[], fn_f, sp())?;
+    let (br_c, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, two) = b.emit_const(br_c, ConstVal::Int(Int::from(2)), int_f.clone(), sp())?;
+    let (_, n2) = b.emit_prim(br_c, PrimOp::Add, &[n, two], int_f.clone(), sp())?;
+    b.set_region_results(br_c, &[n2])?;
+    let (br_d, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, cd) = b.emit_apply(
+        br_d,
+        ApplyTarget::Indirect,
+        &[sv, n],
+        from_ref(&int_f),
+        sp(),
+    )?;
+    b.set_region_results(br_d, &cd)?;
+    let (_, k2) = b.emit_const(br_b, ConstVal::Int(Int::from(2)), int_f.clone(), sp())?;
+    let (_, q) = b.emit_prim(br_b, PrimOp::Eq, &[n, k2], bool_f.clone(), sp())?;
+    let (_, gb) = b.emit_gamma(br_b, q, &[], &[br_c, br_d], from_ref(&int_f), sp())?;
+    b.set_region_results(br_b, &gb)?;
+
+    let (_, k3) = b.emit_const(r0, ConstVal::Int(Int::from(3)), int_f.clone(), sp())?;
+    let (_, p) = b.emit_prim(r0, PrimOp::Lt, &[n, k3], bool_f, sp())?;
+    let (_, g) = b.emit_gamma(r0, p, &[], &[br_a, br_b], from_ref(&int_f), sp())?;
+    b.set_region_results(r0, &g)?;
+    let m = b.finish();
+
+    let inputs: Vec<Vec<EvalVal>> = (0..6).map(|v| vec![EvalVal::Int(v)]).collect();
+    let (_, stats) = assert_contify_contract(&m, &i, 0, &inputs)?;
+    assert_eq!(stats.join_points_lowered, 1);
+    assert_eq!(stats.single_call_inlined, 1);
+    assert_eq!(stats.lambdas_kept, 0);
+    Ok(())
+}

@@ -189,17 +189,18 @@ fn merge_gamma_branch_sets(
         }
     }
     for (tok, cnt) in counts {
-        if cnt < br_count
-            && let Some(spec_idx) = ctx.spec_of(tok)
-        {
-            ctx.record(
-                violations,
-                spec_idx,
-                ConsumeViolationKind::BranchConsumptionMismatch,
-                site.rid,
-                site.nid,
-                tok,
-            );
+        if cnt < br_count {
+            union.remove(&tok);
+            if let Some(spec_idx) = ctx.spec_of(tok) {
+                ctx.record(
+                    violations,
+                    spec_idx,
+                    ConsumeViolationKind::BranchConsumptionMismatch,
+                    site.rid,
+                    site.nid,
+                    tok,
+                );
+            }
         }
     }
     union
@@ -223,81 +224,68 @@ pub(super) fn check_else(
     let (body_c, body_r) =
         child_consumed_and_returned(ctx, summaries, site, body, fwd, 0, violations);
     let body_vals = &ctx.m.regions.as_slice()[body.index()].results;
-    let mut all_moved = FastHashSet::default();
     let arm_slice = ctx.m.else_arms(arms).unwrap_or(&[]);
-    for hr in arm_slice.iter().map(|a| a.handler).chain(default_arm) {
-        let (hr_c, hr_r) =
-            child_consumed_and_returned(ctx, summaries, site, hr, fwd, 1, violations);
-        check_else_handler(ctx, site, (&body_c, &body_r), (&hr_c, &hr_r), violations);
-        let body_slots = &summaries[body.index()].ret_slot_specs;
-        let hr_slots = &summaries[hr.index()].ret_slot_specs;
-        let hr_vals = &ctx.m.regions.as_slice()[hr.index()].results;
-        check_slot_agreement(
-            ctx, site, body_slots, hr_slots, body_vals, hr_vals, violations,
-        );
-        union_val_sets(&mut all_moved, hr_c);
-        union_val_sets(&mut all_moved, hr_r);
-    }
+    let handler_count = arm_slice.len() + usize::from(default_arm.is_some());
+    let all_moved = if handler_count == 0 {
+        let mut moved = body_c;
+        union_val_sets(&mut moved, body_r);
+        moved
+    } else {
+        let mut hr_c_union = FastHashSet::default();
+        let mut ret_sets: Vec<FastHashSet<ValueId>> = Vec::with_capacity(1 + handler_count);
+        ret_sets.push(body_r);
+        for hr in arm_slice.iter().map(|a| a.handler).chain(default_arm) {
+            let (hr_c, hr_r) =
+                child_consumed_and_returned(ctx, summaries, site, hr, fwd, 1, violations);
+            let body_slots = &summaries[body.index()].ret_slot_specs;
+            let hr_slots = &summaries[hr.index()].ret_slot_specs;
+            let hr_vals = &ctx.m.regions.as_slice()[hr.index()].results;
+            check_slot_agreement(
+                ctx, site, body_slots, hr_slots, body_vals, hr_vals, violations,
+            );
+            union_val_sets(&mut hr_c_union, hr_c);
+            ret_sets.push(hr_r);
+        }
+        check_else_consumed(ctx, site, &body_c, &hr_c_union, &ret_sets[1..], violations);
+        merge_gamma_branch_sets(ctx, site, ret_sets, violations)
+    };
     let body_slots = &summaries[body.index()].ret_slot_specs;
     let outs = ctx.m.node_outputs(site.nid).unwrap_or(&[]);
     let fb = fwd.first().copied().unwrap_or(ValueId(0));
     check_exposed_outputs(ctx, site, body_slots, outs, fb, violations);
-    union_val_sets(&mut all_moved, body_c);
-    union_val_sets(&mut all_moved, body_r);
     mark_all_once(ctx, site, all_moved, consumed, violations);
 }
 
-fn check_else_handler(
+fn check_else_consumed(
     ctx: &ReadCtx<'_>,
     site: Site,
-    body: (&FastHashSet<ValueId>, &FastHashSet<ValueId>),
-    hr: (&FastHashSet<ValueId>, &FastHashSet<ValueId>),
+    body_c: &FastHashSet<ValueId>,
+    hr_c_union: &FastHashSet<ValueId>,
+    hr_ret_sets: &[FastHashSet<ValueId>],
     violations: &mut Vec<ConsumeViolation>,
 ) {
-    let (body_c, body_r) = body;
-    let (hr_c, hr_r) = hr;
-    for &tok in body_c {
-        let Some(spec_idx) = ctx.spec_of(tok) else {
-            continue;
-        };
-        let kind = if hr_c.contains(&tok) || hr_r.contains(&tok) {
-            ConsumeViolationKind::DoubleConsumed
-        } else {
-            ConsumeViolationKind::BranchConsumptionMismatch
-        };
-        ctx.record(violations, spec_idx, kind, site.rid, site.nid, tok);
-    }
-    for &tok in hr_c {
-        if !body_c.contains(&tok)
-            && let Some(spec_idx) = ctx.spec_of(tok)
-        {
-            ctx.record(
-                violations,
-                spec_idx,
-                ConsumeViolationKind::BranchConsumptionMismatch,
-                site.rid,
-                site.nid,
-                tok,
-            );
+    if !body_c.is_empty() {
+        let mut hit_hr_r = FastHashSet::default();
+        for rset in hr_ret_sets {
+            for &tok in rset {
+                if body_c.contains(&tok) {
+                    hit_hr_r.insert(tok);
+                }
+            }
+        }
+        for &tok in body_c {
+            if let Some(spec_idx) = ctx.spec_of(tok) {
+                let kind = if hr_c_union.contains(&tok) || hit_hr_r.contains(&tok) {
+                    ConsumeViolationKind::DoubleConsumed
+                } else {
+                    ConsumeViolationKind::BranchConsumptionMismatch
+                };
+                ctx.record(violations, spec_idx, kind, site.rid, site.nid, tok);
+            }
         }
     }
-    for &tok in hr_r {
+    for &tok in hr_c_union {
         if !body_c.contains(&tok)
-            && !body_r.contains(&tok)
-            && let Some(spec_idx) = ctx.spec_of(tok)
-        {
-            ctx.record(
-                violations,
-                spec_idx,
-                ConsumeViolationKind::BranchConsumptionMismatch,
-                site.rid,
-                site.nid,
-                tok,
-            );
-        }
-    }
-    for &tok in body_r {
-        if !hr_r.contains(&tok)
             && let Some(spec_idx) = ctx.spec_of(tok)
         {
             ctx.record(

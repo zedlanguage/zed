@@ -544,43 +544,65 @@ fn r10_u2_apply_indirect_callee_state_slot_rejected_all_three() -> TestRes {
 #[test]
 fn r10_u6_p10_containers_and_r10_c4_survivors_all_three() -> TestRes {
     // 1. P10: escaping lambda signature wrapping `Function{[Unknown|Int]->[State(io)]}` inside
-    //    every container (`Array`, `Set`, `Range`, `Map`, `Tuple`, `Union`, `Record`).
-    for container_kind in 0..7u8 {
+    //    every container (`Array`, `Set`, `Range`, `Map` value & key slots, `Tuple`, `Union`, `Record`),
+    //    plus direct `Map(Unknown, Int) -> State(io)` key-slot check (`R11-U4`).
+    for container_kind in 0..9u8 {
         for has_unk in [false, true] {
             let mut i = Interner::new();
             let io = i.intern("io");
             let fld = i.intern("f");
+            let slot_ty = if has_unk {
+                ZirType::Unknown
+            } else {
+                ZirType::Int
+            };
             let inner = ZirType::Function {
-                params: vec![if has_unk {
-                    ZirType::Unknown
-                } else {
-                    ZirType::Int
-                }],
+                params: vec![slot_ty.clone()],
                 results: vec![ZirType::State(io)],
             };
-            let wrapped = match container_kind {
-                0 => ZirType::Array(Box::new(inner)),
-                1 => ZirType::Set(Box::new(inner)),
-                2 => ZirType::Range(Box::new(inner)),
-                3 => ZirType::Map(Box::new(ZirType::Int), Box::new(inner)),
-                4 => ZirType::Tuple(vec![inner, ZirType::Int]),
-                5 => ZirType::Union(vec![inner, ZirType::Int]),
-                _ => ZirType::Record(vec![(fld, inner)]),
+            let (params, res_ty, ret_param) = if container_kind == 8 {
+                let mty = ZirType::Map(Box::new(slot_ty), Box::new(ZirType::Int));
+                (vec![mty, ZirType::State(io)], ZirType::State(io), true)
+            } else {
+                let wrapped = match container_kind {
+                    0 => ZirType::Array(Box::new(inner)),
+                    1 => ZirType::Set(Box::new(inner)),
+                    2 => ZirType::Range(Box::new(inner)),
+                    3 => ZirType::Map(Box::new(ZirType::Int), Box::new(inner)),
+                    4 => ZirType::Map(Box::new(inner), Box::new(ZirType::Int)),
+                    5 => ZirType::Tuple(vec![inner, ZirType::Int]),
+                    6 => ZirType::Union(vec![inner, ZirType::Int]),
+                    _ => ZirType::Record(vec![(fld, inner)]),
+                };
+                (vec![wrapped], ZirType::Int, false)
             };
             let outer = ZirType::Function {
-                params: vec![wrapped.clone()],
-                results: vec![ZirType::Int],
+                params: params.clone(),
+                results: vec![res_ty],
             };
+            let pspecs: Vec<ParamSpec> = params
+                .into_iter()
+                .map(|t| ParamSpec::new(EdgeFact::typed(t)))
+                .collect();
             let mut b = ModuleBuilder::new();
             let (mf, mr, _) = b.begin_function(i.intern("main"), &[], true, sp())?;
             b.set_entry(mf);
-            let (lb, _) = b.create_region(
-                RegionKind::Lambda,
-                &[ParamSpec::new(EdgeFact::typed(wrapped))],
+            let (lb, lp) = b.create_region(RegionKind::Lambda, &pspecs)?;
+            let rv = if ret_param {
+                lp[1]
+            } else {
+                int(&mut b, lb, 0)?
+            };
+            b.set_region_results(lb, &[rv])?;
+            let (_, lam) = b.emit_lambda(
+                mr,
+                lb,
+                lp.len() as u32,
+                1,
+                &[],
+                EdgeFact::typed(outer),
+                sp(),
             )?;
-            let z = int(&mut b, lb, 0)?;
-            b.set_region_results(lb, &[z])?;
-            let (_, lam) = b.emit_lambda(mr, lb, 1, 1, &[], EdgeFact::typed(outer), sp())?;
             b.set_region_results(mr, &[lam])?;
             let lbl = format!("P10_container={container_kind}_unk={has_unk}");
             if has_unk {
@@ -868,6 +890,80 @@ fn r10_u4_must_consume_nested_gamma_and_branch_set_paths() -> TestRes {
                 .any(|v| v.kind == ConsumeViolationKind::BranchConsumptionMismatch),
             "disjoint equal-size Gamma branches must report BranchConsumptionMismatch, got {errs:?}"
         );
+    }
+
+    // 3. `R11-U1` ElseHandle paths: (0) 0-arm ElseHandle consuming tx in body -> `Ok(())`;
+    //    (1) body consumes tx while handler returns tx -> `DoubleConsumed`;
+    //    (2) 4-arm ElseHandle with body consuming 3 tokens -> exact 3 mismatches (not 12).
+    for mode in 0..3u8 {
+        let mut b = ModuleBuilder::new();
+        let (cf, cr, _) =
+            b.begin_function(commit_sym, &[ParamSpec::new(st_f.clone())], false, sp())?;
+        let cz = int(&mut b, cr, 0)?;
+        b.set_region_results(cr, &[cz])?;
+        let n_toks = if mode == 2 { 3 } else { 1 };
+        let ps: Vec<ParamSpec> = (0..n_toks).map(|_| ParamSpec::new(st_f.clone())).collect();
+        let (mf, mr, mp) = b.begin_function(i.intern("main"), &ps, true, sp())?;
+        b.set_entry(mf);
+        let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+        let mut last = int(&mut b, eb, 0)?;
+        for &tok in &mp {
+            last = b
+                .emit_apply(eb, ApplyTarget::Direct(cf), &[tok], from_ref(&int_f), sp())?
+                .1[0];
+        }
+        b.set_region_results(eb, &[last])?;
+        let n_arms = match mode {
+            0 => 0usize,
+            1 => 1,
+            _ => 4,
+        };
+        let mut arms = Vec::with_capacity(n_arms);
+        for a in 0..n_arms {
+            let (eh, _) = b.create_region(
+                RegionKind::ElseHandler,
+                &[ParamSpec::new(EdgeFact::unknown())],
+            )?;
+            let rv = if mode == 1 {
+                mp[0]
+            } else {
+                int(&mut b, eh, 0)?
+            };
+            b.set_region_results(eh, &[rv])?;
+            arms.push(ElseArm {
+                atom: i.intern(&format!("e_{mode}_{a}")),
+                handler: eh,
+            });
+        }
+        let out_f = if mode == 1 {
+            EdgeFact::unknown()
+        } else {
+            int_f.clone()
+        };
+        let (_, eo) = b.emit_else_handle(mr, eb, &arms, None, &[], from_ref(&out_f), sp())?;
+        b.set_region_results(mr, &eo)?;
+        let m = b.finish();
+        if mode != 1 {
+            validate_module(&m)?;
+        }
+        let res = validate_must_consume(&m, from_ref(&spec));
+        match mode {
+            0 => res.map_err(|e| format!("{e:?}"))?,
+            1 => assert!(
+                res.err()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|v| v.kind == ConsumeViolationKind::DoubleConsumed)
+            ),
+            _ => assert_eq!(
+                res.err()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|v| v.kind == ConsumeViolationKind::BranchConsumptionMismatch)
+                    .count(),
+                3
+            ),
+        }
     }
     Ok(())
 }

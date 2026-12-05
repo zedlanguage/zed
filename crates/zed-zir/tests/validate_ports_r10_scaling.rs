@@ -5,8 +5,14 @@
 //!    families with `n` distinct ports refused by the one-port rule in linear work and bytes.
 //! 3. `validate_ports_r10_must_consume_nested_gamma_128_to_1024`: `R10-U4` `d`-deep nested
 //!    `Gamma` consuming `t` outer `State(StoreTxn)` tokens (`d=n, t=n` + controls `d=1, t=n`
-//!    and `d=n, t=1`; previously `56.27x`, now `<= 9.0x`).
-//! 4. `validate_ports_r10_negative_control`: quadratic controls prove both checks can fail.
+//!    and `d=n, t=1`; previously `56.27x`, now `<= 9.0x`), plus `R11-U3` `d=n, t=n` where every
+//!    level also consumes one outer token of its own before its `Gamma` (verifying small-to-large
+//!    parent merging in `mark_all_once`).
+//! 4. `validate_ports_r11_must_consume_2br_gamma_mismatch_64_to_512` &
+//!    `validate_ports_r11_must_consume_else_mismatch_64_to_512`: `R11-U1` nested 2-branch `Gamma`
+//!    and `ElseHandle` mismatch paths (including multi-arm `k = t` `ElseHandle`), verifying
+//!    `O(V + E)` non-cascading rejection (`<= 9.0x`, previously `71.62x` / `73.61x`).
+//! 5. `validate_ports_r10_negative_control`: quadratic controls prove both checks can fail.
 
 #![forbid(unsafe_code)]
 
@@ -21,10 +27,10 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, check_scaling,
 };
 use zed_intern::Interner;
-use zed_zir::validate::{MustConsumeSpec, validate_must_consume};
+use zed_zir::validate::{ConsumeViolationKind, MustConsumeSpec, validate_must_consume};
 use zed_zir::{
-    ApplyTarget, EdgeFact, ModuleBuilder, ParamSpec, RegionKind, ZirError, ZirModule, ZirType,
-    validate_module,
+    ApplyTarget, EdgeFact, ElseArm, ModuleBuilder, ParamSpec, RegionKind, ZirError, ZirModule,
+    ZirType, validate_module,
 };
 
 #[global_allocator]
@@ -34,6 +40,8 @@ type BenchRes = Result<(), Box<dyn Error>>;
 
 const SMALL: usize = 128;
 const LARGE: usize = 1024;
+const MISMATCH_SMALL: usize = 64;
+const MISMATCH_LARGE: usize = 512;
 const MULTI: &str = "mints root port state tokens for more than one port";
 
 fn assert_linear(report: &ScalingReport) -> Result<(), BenchError> {
@@ -148,8 +156,131 @@ fn validate_ports_r10_multi_port_callees_refused_in_linear_work_128_to_1024() ->
 }
 
 /// Builds a `d`-deep single-branch `Gamma` nest consuming `t` outer `State(StoreTxn)` tokens
-/// in the innermost branch (`R10-U4` / `R10-E1`). Module size is `O(d + t)`.
+/// in the innermost branch (`R10-U4`). With `own_per_level`, every nest level also consumes
+/// one further outer token before its `Gamma` (`R11-U3`), so each parent merges a one-element
+/// set of its own with the `t`-element set of its child. Module size is `O(d + t)`.
 fn build_nested_gamma_consume(
+    depth: usize,
+    tokens: usize,
+    own_per_level: bool,
+) -> Result<(ZirModule, Vec<MustConsumeSpec>), Box<dyn Error>> {
+    let mut i = Interner::new();
+    let tag = i.intern("StoreTxn");
+    let commit_sym = i.intern("commit");
+    let st_f = EdgeFact::typed(ZirType::State(tag));
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let mut b = ModuleBuilder::new();
+    let (cf, cr, _) = b.begin_function(commit_sym, &[ParamSpec::new(st_f.clone())], false, sp())?;
+    let cz = int(&mut b, cr, 0)?;
+    b.set_region_results(cr, &[cz])?;
+    let own = if own_per_level { depth } else { 0 };
+    let mut params = Vec::with_capacity(1 + tokens + own);
+    params.push(ParamSpec::new(bool_f));
+    for _ in 0..tokens + own {
+        params.push(ParamSpec::new(st_f.clone()));
+    }
+    let (mf, mr, mp) = b.begin_function(i.intern("main"), &params, true, sp())?;
+    b.set_entry(mf);
+    let (inner, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let mut last = int(&mut b, inner, 0)?;
+    for &tok in &mp[1..=tokens] {
+        let (_, co) = b.emit_apply(
+            inner,
+            ApplyTarget::Direct(cf),
+            &[tok],
+            std::slice::from_ref(&int_f),
+            sp(),
+        )?;
+        last = co[0];
+    }
+    b.set_region_results(inner, &[last])?;
+    let mut cur = inner;
+    for lvl in 0..depth {
+        let host = if lvl + 1 == depth {
+            mr
+        } else {
+            b.create_region(RegionKind::GammaBranch, &[])?.0
+        };
+        if own_per_level {
+            b.emit_apply(
+                host,
+                ApplyTarget::Direct(cf),
+                &[mp[1 + tokens + lvl]],
+                std::slice::from_ref(&int_f),
+                sp(),
+            )?;
+        }
+        let (_, go) = b.emit_gamma(host, mp[0], &[], &[cur], std::slice::from_ref(&int_f), sp())?;
+        b.set_region_results(host, &[go[0]])?;
+        cur = host;
+    }
+    let spec = MustConsumeSpec {
+        resource_tag: tag,
+        consumers: vec![commit_sym],
+        else_msg: "commit StoreTxn before exit".to_string(),
+        on_abort: None,
+    };
+    Ok((b.finish(), vec![spec]))
+}
+
+fn check_consume_family(
+    name: &str,
+    small: (usize, usize),
+    large: (usize, usize),
+    own_per_level: bool,
+) -> BenchRes {
+    let (ms, ss) = build_nested_gamma_consume(small.0, small.1, own_per_level)?;
+    let (ml, sl) = build_nested_gamma_consume(large.0, large.1, own_per_level)?;
+    validate_module(&ms)?;
+    validate_module(&ml)?;
+    assert!(validate_must_consume(&ms, &ss).is_ok());
+    assert!(validate_must_consume(&ml, &sl).is_ok());
+    let report = check_scaling(
+        name,
+        SMALL,
+        3,
+        |n| n == SMALL,
+        |&is_small| {
+            let (m, s) = if is_small { (&ms, &ss) } else { (&ml, &sl) };
+            black_box(validate_must_consume(black_box(m), black_box(s)).is_ok())
+        },
+    )?;
+    assert_linear(&report)?;
+    Ok(())
+}
+
+#[test]
+fn validate_ports_r10_must_consume_nested_gamma_128_to_1024() -> BenchRes {
+    check_consume_family(
+        "validate_must_consume_nested_gamma_d_eq_t",
+        (SMALL, SMALL),
+        (LARGE, LARGE),
+        false,
+    )?;
+    check_consume_family(
+        "validate_must_consume_nested_gamma_d_eq_t_own_token_per_level",
+        (SMALL, SMALL),
+        (LARGE, LARGE),
+        true,
+    )?;
+    check_consume_family(
+        "validate_must_consume_nested_gamma_d1_tn",
+        (1, SMALL),
+        (1, LARGE),
+        false,
+    )?;
+    check_consume_family(
+        "validate_must_consume_nested_gamma_dn_t1",
+        (SMALL, 1),
+        (LARGE, 1),
+        false,
+    )
+}
+
+/// Builds a `validate_module`-valid `d`-deep 2-branch `Gamma` nest where branch 0 commits `t`
+/// outer `State(StoreTxn)` tokens and sibling branch 1 omits them (`R11-U1`). Size is `O(d + t)`.
+fn build_nested_2br_gamma_mismatch(
     depth: usize,
     tokens: usize,
 ) -> Result<(ZirModule, Vec<MustConsumeSpec>), Box<dyn Error>> {
@@ -190,7 +321,17 @@ fn build_nested_gamma_consume(
         } else {
             b.create_region(RegionKind::GammaBranch, &[])?.0
         };
-        let (_, go) = b.emit_gamma(host, mp[0], &[], &[cur], std::slice::from_ref(&int_f), sp())?;
+        let (alt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let az = int(&mut b, alt, 0)?;
+        b.set_region_results(alt, &[az])?;
+        let (_, go) = b.emit_gamma(
+            host,
+            mp[0],
+            &[],
+            &[cur, alt],
+            std::slice::from_ref(&int_f),
+            sp(),
+        )?;
         b.set_region_results(host, &[go[0]])?;
         cur = host;
     }
@@ -203,21 +344,162 @@ fn build_nested_gamma_consume(
     Ok((b.finish(), vec![spec]))
 }
 
-fn check_consume_family(name: &str, small: (usize, usize), large: (usize, usize)) -> BenchRes {
-    let (ms, ss) = build_nested_gamma_consume(small.0, small.1)?;
-    let (ml, sl) = build_nested_gamma_consume(large.0, large.1)?;
+/// Builds a `validate_module`-valid `d`-deep `ElseHandle` nest where `ElseBody` commits `t`
+/// outer `State(StoreTxn)` tokens and `default_arm` omits them (`R11-U1`). Size is `O(d + t)`.
+fn build_nested_else_mismatch(
+    depth: usize,
+    tokens: usize,
+) -> Result<(ZirModule, Vec<MustConsumeSpec>), Box<dyn Error>> {
+    let mut i = Interner::new();
+    let tag = i.intern("StoreTxn");
+    let commit_sym = i.intern("commit");
+    let st_f = EdgeFact::typed(ZirType::State(tag));
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let mut b = ModuleBuilder::new();
+    let (cf, cr, _) = b.begin_function(commit_sym, &[ParamSpec::new(st_f.clone())], false, sp())?;
+    let cz = int(&mut b, cr, 0)?;
+    b.set_region_results(cr, &[cz])?;
+    let params: Vec<ParamSpec> = (0..tokens).map(|_| ParamSpec::new(st_f.clone())).collect();
+    let (mf, mr, mp) = b.begin_function(i.intern("main"), &params, true, sp())?;
+    b.set_entry(mf);
+    let (inner, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let mut last = int(&mut b, inner, 0)?;
+    for &tok in &mp {
+        let (_, co) = b.emit_apply(
+            inner,
+            ApplyTarget::Direct(cf),
+            &[tok],
+            std::slice::from_ref(&int_f),
+            sp(),
+        )?;
+        last = co[0];
+    }
+    b.set_region_results(inner, &[last])?;
+    let mut cur = inner;
+    for lvl in 0..depth {
+        let host = if lvl + 1 == depth {
+            mr
+        } else {
+            b.create_region(RegionKind::ElseBody, &[])?.0
+        };
+        let (def_hr, _) = b.create_region(
+            RegionKind::ElseHandler,
+            &[ParamSpec::new(EdgeFact::unknown())],
+        )?;
+        let dz = int(&mut b, def_hr, 0)?;
+        b.set_region_results(def_hr, &[dz])?;
+        let (_, eo) = b.emit_else_handle(
+            host,
+            cur,
+            &[],
+            Some(def_hr),
+            &[],
+            std::slice::from_ref(&int_f),
+            sp(),
+        )?;
+        b.set_region_results(host, &[eo[0]])?;
+        cur = host;
+    }
+    let spec = MustConsumeSpec {
+        resource_tag: tag,
+        consumers: vec![commit_sym],
+        else_msg: "commit StoreTxn before exit".to_string(),
+        on_abort: None,
+    };
+    Ok((b.finish(), vec![spec]))
+}
+
+/// Builds a `validate_module`-valid `ElseHandle` with `arms_count` handler arms where `ElseBody`
+/// commits `tokens` outer `State(StoreTxn)` tokens (`R11-U1` `O(k * t)` guard). Size is `O(k + t)`.
+fn build_multi_arm_else_mismatch(
+    arms_count: usize,
+    tokens: usize,
+) -> Result<(ZirModule, Vec<MustConsumeSpec>), Box<dyn Error>> {
+    let mut i = Interner::new();
+    let tag = i.intern("StoreTxn");
+    let commit_sym = i.intern("commit");
+    let st_f = EdgeFact::typed(ZirType::State(tag));
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let mut b = ModuleBuilder::new();
+    let (cf, cr, _) = b.begin_function(commit_sym, &[ParamSpec::new(st_f.clone())], false, sp())?;
+    let cz = int(&mut b, cr, 0)?;
+    b.set_region_results(cr, &[cz])?;
+    let params: Vec<ParamSpec> = (0..tokens).map(|_| ParamSpec::new(st_f.clone())).collect();
+    let (mf, mr, mp) = b.begin_function(i.intern("main"), &params, true, sp())?;
+    b.set_entry(mf);
+    let (body, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let mut last = int(&mut b, body, 0)?;
+    for &tok in &mp {
+        let (_, co) = b.emit_apply(
+            body,
+            ApplyTarget::Direct(cf),
+            &[tok],
+            std::slice::from_ref(&int_f),
+            sp(),
+        )?;
+        last = co[0];
+    }
+    b.set_region_results(body, &[last])?;
+    let mut arms = Vec::with_capacity(arms_count);
+    for a in 0..arms_count {
+        let (eh, _) = b.create_region(
+            RegionKind::ElseHandler,
+            &[ParamSpec::new(EdgeFact::unknown())],
+        )?;
+        let hz = int(&mut b, eh, 0)?;
+        b.set_region_results(eh, &[hz])?;
+        arms.push(ElseArm {
+            atom: i.intern(&format!("arm_{a}")),
+            handler: eh,
+        });
+    }
+    let (_, eo) = b.emit_else_handle(
+        mr,
+        body,
+        &arms,
+        None,
+        &[],
+        std::slice::from_ref(&int_f),
+        sp(),
+    )?;
+    b.set_region_results(mr, &[eo[0]])?;
+    let spec = MustConsumeSpec {
+        resource_tag: tag,
+        consumers: vec![commit_sym],
+        else_msg: "commit StoreTxn before exit".to_string(),
+        on_abort: None,
+    };
+    Ok((b.finish(), vec![spec]))
+}
+
+fn check_mismatch_family(
+    name: &str,
+    small: (ZirModule, Vec<MustConsumeSpec>, usize),
+    large: (ZirModule, Vec<MustConsumeSpec>, usize),
+) -> BenchRes {
+    let (ms, ss, exp_s) = small;
+    let (ml, sl, exp_l) = large;
     validate_module(&ms)?;
     validate_module(&ml)?;
-    assert!(validate_must_consume(&ms, &ss).is_ok());
-    assert!(validate_must_consume(&ml, &sl).is_ok());
+    for (m, s, exp) in [(&ms, &ss, exp_s), (&ml, &sl, exp_l)] {
+        let errs = validate_must_consume(m, s).err().unwrap_or_default();
+        let mismatch = errs
+            .iter()
+            .filter(|v| v.kind == ConsumeViolationKind::BranchConsumptionMismatch)
+            .count();
+        assert_eq!(
+            mismatch, exp,
+            "{name}: expected exactly {exp} non-cascading BranchConsumptionMismatch violations, got {mismatch}"
+        );
+    }
     let report = check_scaling(
         name,
-        SMALL,
+        MISMATCH_SMALL,
         3,
-        |n| n == SMALL,
+        |n| n == MISMATCH_SMALL,
         |&is_small| {
             let (m, s) = if is_small { (&ms, &ss) } else { (&ml, &sl) };
-            black_box(validate_must_consume(black_box(m), black_box(s)).is_ok())
+            black_box(validate_must_consume(black_box(m), black_box(s)).is_err())
         },
     )?;
     assert_linear(&report)?;
@@ -225,21 +507,51 @@ fn check_consume_family(name: &str, small: (usize, usize), large: (usize, usize)
 }
 
 #[test]
-fn validate_ports_r10_must_consume_nested_gamma_128_to_1024() -> BenchRes {
-    check_consume_family(
-        "validate_must_consume_nested_gamma_d_eq_t",
-        (SMALL, SMALL),
-        (LARGE, LARGE),
+fn validate_ports_r11_must_consume_2br_gamma_mismatch_64_to_512() -> BenchRes {
+    let (ms, ss) = build_nested_2br_gamma_mismatch(MISMATCH_SMALL, MISMATCH_SMALL)?;
+    let (ml, sl) = build_nested_2br_gamma_mismatch(MISMATCH_LARGE, MISMATCH_LARGE)?;
+    check_mismatch_family(
+        "pmu11_4_2br_gamma_d_eq_t",
+        (ms, ss, MISMATCH_SMALL),
+        (ml, sl, MISMATCH_LARGE),
     )?;
-    check_consume_family(
-        "validate_must_consume_nested_gamma_d1_tn",
-        (1, SMALL),
-        (1, LARGE),
+    let (ms, ss) = build_nested_2br_gamma_mismatch(1, MISMATCH_SMALL)?;
+    let (ml, sl) = build_nested_2br_gamma_mismatch(1, MISMATCH_LARGE)?;
+    check_mismatch_family(
+        "pmu11_4_ctrl_d1_tn",
+        (ms, ss, MISMATCH_SMALL),
+        (ml, sl, MISMATCH_LARGE),
     )?;
-    check_consume_family(
-        "validate_must_consume_nested_gamma_dn_t1",
-        (SMALL, 1),
-        (LARGE, 1),
+    let (ms, ss) = build_nested_2br_gamma_mismatch(MISMATCH_SMALL, 1)?;
+    let (ml, sl) = build_nested_2br_gamma_mismatch(MISMATCH_LARGE, 1)?;
+    check_mismatch_family("pmu11_4_ctrl_dn_t1", (ms, ss, 1), (ml, sl, 1))
+}
+
+#[test]
+fn validate_ports_r11_must_consume_else_mismatch_64_to_512() -> BenchRes {
+    let (ms, ss) = build_nested_else_mismatch(MISMATCH_SMALL, MISMATCH_SMALL)?;
+    let (ml, sl) = build_nested_else_mismatch(MISMATCH_LARGE, MISMATCH_LARGE)?;
+    check_mismatch_family(
+        "pmu11_5_else_d_eq_t",
+        (ms, ss, MISMATCH_SMALL),
+        (ml, sl, MISMATCH_LARGE),
+    )?;
+    let (ms, ss) = build_nested_else_mismatch(1, MISMATCH_SMALL)?;
+    let (ml, sl) = build_nested_else_mismatch(1, MISMATCH_LARGE)?;
+    check_mismatch_family(
+        "pmu11_5_ctrl_d1_tn",
+        (ms, ss, MISMATCH_SMALL),
+        (ml, sl, MISMATCH_LARGE),
+    )?;
+    let (ms, ss) = build_nested_else_mismatch(MISMATCH_SMALL, 1)?;
+    let (ml, sl) = build_nested_else_mismatch(MISMATCH_LARGE, 1)?;
+    check_mismatch_family("pmu11_5_ctrl_dn_t1", (ms, ss, 1), (ml, sl, 1))?;
+    let (ms, ss) = build_multi_arm_else_mismatch(MISMATCH_SMALL, MISMATCH_SMALL)?;
+    let (ml, sl) = build_multi_arm_else_mismatch(MISMATCH_LARGE, MISMATCH_LARGE)?;
+    check_mismatch_family(
+        "pmu11_5_else_multi_arm_k_eq_t",
+        (ms, ss, MISMATCH_SMALL),
+        (ml, sl, MISMATCH_LARGE),
     )
 }
 
