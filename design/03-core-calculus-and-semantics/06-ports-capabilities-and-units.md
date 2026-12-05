@@ -17,6 +17,15 @@ state — standard I/O, files, clocks, OS entropy, sockets, child processes,
 databases, foreign libraries, and `log` pushes — is a `port` operation. Every
 value read from an input port carries the prelude taint `#untrusted`.
 
+### Implicit External-Effect Facts (`readsExternal` and `writesExternal`)
+
+**Normative.** The type checker automatically infers two transitive external-effect facts on every expression, block, function, method, and closure — requiring zero user annotations and exposed as compiler-inferred implicit facts (`::readsExternal` and `::writesExternal`):
+
+- **`readsExternal`:** `true` iff the expression/callable directly reads from an external push or pull port (`m.stdin`, `main::files[p]`, `fs::dir[p]`, `m.env`, `main::args`, `now()`, `wallTime()`, `systemZone()`, `randomBytes(n)`, `clock(...)`, `listen(...)`, `connect(...)`, store reads, foreign calls) OR transitively calls code carrying `readsExternal`.
+- **`writesExternal`:** `true` iff the expression/callable directly writes to or mutates external state via a port (`p <- e;`, `m.stdout <- ...`, `m.stderr <- ...`, `log <- ...`, `fs[p] <- ...`, `fs::dir[p] <- ...`, store writes/commits/rollbacks, `spawn`/`run`, `connect`/`listen` external resource creation, non-pure `@foreign` calls) OR transitively calls code carrying `writesExternal`.
+- **Transitive call-graph & higher-order inheritance (`O(V + E)`):** Computed as a monotone least fixpoint over call-graph SCCs (Tarjan SCC). Function and closure types propagate their inferred `(readsExternal, writesExternal)` summary to callers; pure higher-order combinators (`map`, `where`, `foldl`, etc.) inherit the effect summary of their supplied function arguments.
+- **Unification with purity and dead-block rejection:** A callable or region is structurally **pure** iff `!readsExternal && !writesExternal`. A functionally empty (Form 0) block outside enclosing-loop/stream state/control effects (`break;`, `emit`, `x' =`, `x*.m()`) **MUST** carry `writesExternal` (`readsExternal` alone does not suffice) or it is statically rejected (`E_DEAD_EFFECTLESS_BLOCK`; see [Values and Equality — Blocks](./02-values-and-equality.md#blocks-exposed-bindings-local-masking-and-return)).
+
 ### Commit Strength and Acknowledgments
 
 Output ports declare their durability and atomicity along two capability axes:

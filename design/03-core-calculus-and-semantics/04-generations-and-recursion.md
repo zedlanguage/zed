@@ -258,8 +258,9 @@ source statement order.
 
 ### Loop Values and Bounded Histories (`::frames`)
 
-**Normative.** `loop` and `for` bodies obey the uniform three-form block rule of [Values and Equality — Blocks, Exposed Bindings, `local` Masking, and `return`](./02-values-and-equality.md#blocks-exposed-bindings-local-masking-and-return):
+**Normative.** `loop` and `for` bodies obey the uniform four-form block value and effect rule of [Values and Equality — Blocks, Exposed Bindings, `local` Masking, and `return`](./02-values-and-equality.md#blocks-exposed-bindings-local-masking-and-return):
 
+- In Form 0 (functionally empty effect-only body: no bare expression and zero non-`local` exposed bindings), the loop/conditional cannot be assigned (`E_EMPTY_BLOCK_VALUE`) and MUST carry an observable effect (`writesExternal`, `break;`, `emit`, or a generation update `x' =`/`x*.m()`) or it is statically rejected (`E_DEAD_EFFECTLESS_BLOCK`).
 - In Form 2 (exposed-bindings body with no bare (non-assignment) expression: `initial` variables, non-`local` step bindings, and any `local`-masked helper bindings freely coexisting), `sim.pos` reads the final committed value of generation variable `pos` (frame `sim::len - 1`, or sentinel `-1` if `sim::len == 0`), and `sim.y` for any non-`local` top-level step binding `y` has type `T` (or `T | #outOfBounds` if `sim::len` may be 0, and `| #skippedByBreak` if a `break;` can skip `y`). Bindings marked `local` are masked from both `sim` and `sim::frames[i]`.
 - In Form 1 or Form 3 (at most one bare (non-assignment) expression, with every assignment in the body explicitly marked `local`), each step evaluates to that single bare expression value. Mixing one or more non-`local` bindings with a bare (non-assignment) expression inside a `loop` or `for` body is rejected (`E_UNMASKED_BLOCK_BINDING`, showing the bare expression's line), and having multiple bare (non-assignment) expressions in one body is rejected (`E_MULTIPLE_BARE_EXPRESSIONS`, showing both lines).
 - `sim::frames` has type `int[max(0, n - l)..<n] -> Frame` (`n = sim::len`,
