@@ -8,7 +8,7 @@
 // dirty set prints a stale value. An empty cell reads as 0; the input has no
 // reference cycle.
 edit(positional l) = {
-  parts = l.split(" = ");
+  local parts = l.split(" = ");
   { (parts[0] else (#badEncoding | #ioError | #outOfBounds) -> "") -> #set(parts[1] else (#badEncoding | #ioError | #outOfBounds) -> "0") }
 };
 

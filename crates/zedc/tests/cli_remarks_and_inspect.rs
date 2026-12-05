@@ -42,7 +42,7 @@ sum_tail(n: int, acc: int) -> int =
     if n <= 0 { acc } else { sum_tail(n - 1, acc + n) };
 
 contify_demo(n: int) -> int = {
-    finish = (x: int) -> x + 1;
+    local finish = (x: int) -> x + 1;
     if n < 0 { finish(-n) } else { finish(n) }
 };
 

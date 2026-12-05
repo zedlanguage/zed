@@ -10,7 +10,7 @@ main(m: MainArgs) {
   s1 = xs.scan((+));
   s2 = xs.map(x -> x * x).scan((+));
   m.stdout <- for i -> x in xs {
-    m = s1[i] / n[i];
+    local m = s1[i] / n[i];
     "${x} ${m} ${s2[i] / n[i] - m * m}"
   };
 }

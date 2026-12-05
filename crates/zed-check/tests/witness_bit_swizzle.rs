@@ -147,7 +147,7 @@ fn surface_swizzle_extraction_cert_hashing_and_is_affine_guard() -> TestRes {
 
     // 4. Two-level affine + XOR with explicit block locals, `div`/`mod`, `+`/`-` offsets.
     let res_two = check_lambda(
-        "f() = k -> { lo = k mod 64; hi = k div 64; 128 * hi + 16 + bitXor(lo, bitAnd(shr(lo, 3), 7)) - 4 };",
+        "f() = k -> { local lo = k mod 64; local hi = k div 64; 128 * hi + 16 + bitXor(lo, bitAnd(shr(lo, 3), 7)) - 4 };",
         |a| a.int_ty,
     )?;
     let KeyMapCheckResult::Certified(cert_two) = res_two else {
@@ -174,15 +174,15 @@ fn surface_swizzle_extraction_cert_hashing_and_is_affine_guard() -> TestRes {
 fn surface_rekey_with_bit_swizzle_zir_and_kernel_parity() -> TestRes {
     let src = r#"
 main() -> int = {
-    m = Map((0, 100), (8, 200), (9, 300), (63, 400));
-    sw = m.rekey(k -> bitXor(k, bitAnd(shr(k, 3), 7)));
-    af = m.rekey(k -> k + 1);
-    a = sw[0] else #notFound -> 0;
-    b = sw[9] else #notFound -> 0;
-    c = sw[8] else #notFound -> 0;
-    d = sw[56] else #notFound -> 0;
-    e = af[1] else #notFound -> 0;
-    x = bitOr(shl(bitAnd(a + 1, 1), 1), bitAnd(shr(a + 2, 1), 1));
+    local m = Map((0, 100), (8, 200), (9, 300), (63, 400));
+    local sw = m.rekey(k -> bitXor(k, bitAnd(shr(k, 3), 7)));
+    local af = m.rekey(k -> k + 1);
+    local a = sw[0] else #notFound -> 0;
+    local b = sw[9] else #notFound -> 0;
+    local c = sw[8] else #notFound -> 0;
+    local d = sw[56] else #notFound -> 0;
+    local e = af[1] else #notFound -> 0;
+    local x = bitOr(shl(bitAnd(a + 1, 1), 1), bitAnd(shr(a + 2, 1), 1));
     a + b + c + d + e + x
 };
 "#;
@@ -289,7 +289,7 @@ f() = k -> bitXor(k, bitAnd(shr(k, 3), 7));
 fn surface_swizzle_extractor_edge_cases() -> TestRes {
     // Nested block shadowing restores outer binding; disjoint `+` equals `bitOr`.
     let nested = check_lambda(
-        "f() = k -> { x = bitAnd(k, 1); y = { x = bitAnd(shr(k, 1), 1); x }; shl(x, 1) + y };",
+        "f() = k -> { local x = bitAnd(k, 1); local y = { local x = bitAnd(shr(k, 1), 1); x }; shl(x, 1) + y };",
         |a| int_range_ty(a, 0, 3),
     )?;
     assert!(matches!(
@@ -374,7 +374,7 @@ f() = k -> bitXor(k, bitAnd(shr(k, 3), 7));
         "f() = k -> 8 * shr(k, 3) + bitAnd(k, 15);",
         "f() = k -> bitXor(k, k div 3);",
         "f() = k -> { bitXor(k, k); bitXor(k, bitAnd(shr(k, 3), 7)) };",
-        "f() = k -> { a, b = (k, k); bitXor(a, b) };",
+        "f() = k -> { local a, b = (k, k); bitXor(a, b) };",
         "f() = k -> { _ = k; bitXor(k, bitAnd(shr(k, 3), 7)) };",
         "f() = k -> bitXor(k);",
         "f() = k -> bitXor(k, unknown_var);",

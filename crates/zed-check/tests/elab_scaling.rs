@@ -99,7 +99,7 @@ fn build_large_r1_source(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "fn_{i}(x: int, y: int) -> int = {{\n    a = (x + {i}) * 2;\n    b = if a > y && y >= 0 {{ (a div (y + 1)) else #divByZero -> 0 }} else {{ y - a }};\n    p, q = (b, a + 1);\n    p + q\n}};"
+            "fn_{i}(x: int, y: int) -> int = {{\n    local a = (x + {i}) * 2;\n    local b = if a > y && y >= 0 {{ (a div (y + 1)) else #divByZero -> 0 }} else {{ y - a }};\n    local p, q = (b, a + 1);\n    p + q\n}};"
         );
     }
     src
@@ -110,7 +110,7 @@ fn build_closure_heavy_source(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "cl_{i}(a: Utf8String, b: Utf8String, c: Utf8String, k: int) -> Utf8String = {{\n    _ = len(b) + len(c);\n    f = (x: Utf8String) -> a ++ x;\n    g = (m: int) -> (t: Utf8String) -> if m > 0 {{ f(t) }} else {{ t }};\n    g(k)(\"v{i}\")\n}};"
+            "cl_{i}(a: Utf8String, b: Utf8String, c: Utf8String, k: int) -> Utf8String = {{\n    _ = len(b) + len(c);\n    local f = (x: Utf8String) -> a ++ x;\n    local g = (m: int) -> (t: Utf8String) -> if m > 0 {{ f(t) }} else {{ t }};\n    g(k)(\"v{i}\")\n}};"
         );
     }
     src
@@ -124,7 +124,7 @@ fn build_r2_records_source(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "rec_fn_{i}(a: int, b: int) -> int = {{\n    p = Point(x: a + {i}, y: b);\n    q = p with {{ x = p.y, y = p.x }};\n    (p ~add_p~ q).sum\n}};"
+            "rec_fn_{i}(a: int, b: int) -> int = {{\n    local p = Point(x: a + {i}, y: b);\n    local q = p with {{ x = p.y, y = p.x }};\n    (p ~add_p~ q).sum\n}};"
         );
     }
     src
@@ -135,7 +135,7 @@ fn build_r3_collections_source(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "coll_fn_{i}(x: int) -> int = {{\n    m = Map((1, x), (2, {i})).set(3, x + 1);\n    s = Set(1, 2).union(Set(2, 3));\n    b = Bytes(1, 2) ++ Bytes(3, 4);\n    r = (0..=10).slice(1, 5);\n    v = [10, 20, 30];\n    hit = m[1] else #notFound -> 0;\n    in_s = if 2 in s {{ 1 }} else {{ 0 }};\n    v[0] + hit + in_s + b.len + r.len\n}};"
+            "coll_fn_{i}(x: int) -> int = {{\n    local m = Map((1, x), (2, {i})).set(3, x + 1);\n    local s = Set(1, 2).union(Set(2, 3));\n    local b = Bytes(1, 2) ++ Bytes(3, 4);\n    local r = (0..=10).slice(1, 5);\n    local v = [10, 20, 30];\n    local hit = m[1] else #notFound -> 0;\n    local in_s = if 2 in s {{ 1 }} else {{ 0 }};\n    v[0] + hit + in_s + b.len + r.len\n}};"
         );
     }
     src

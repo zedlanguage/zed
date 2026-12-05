@@ -162,10 +162,10 @@ sum_grid(a00: int, a01: int, a10: int, a11: int) -> int =
     a00 * 1 + a01 * 2 + a10 * 3 + a11 * 4;
 
 main() -> (int, bool, int) = {
-    s1 = sum_grid(10, 20, 30, 40);
-    s2 = sum_grid(10, 20, 30, 40);
-    eq = s1 == s2;
-    t_trace = 10 + 40;
+    local s1 = sum_grid(10, 20, 30, 40);
+    local s2 = sum_grid(10, 20, 30, 40);
+    local eq = s1 == s2;
+    local t_trace = 10 + 40;
     (s1, eq, t_trace)
 };
 "#;
@@ -177,10 +177,10 @@ sum_grid(a00: int, a01: int, a10: int, a11: int) -> int =
     a00 * 1 + a01 * 2 + a10 * 3 + a11 * 4;
 
 main() -> (int, bool, int) = {
-    s1 = sum_grid(10, 20, 30, 40);
-    s2 = sum_grid(10, 20, 30, 40);
-    eq = s1 == s2;
-    t_trace = 10 + 40;
+    local s1 = sum_grid(10, 20, 30, 40);
+    local s2 = sum_grid(10, 20, 30, 40);
+    local eq = s1 == s2;
+    local t_trace = 10 + 40;
     (s1, eq, t_trace)
 };
 "#;

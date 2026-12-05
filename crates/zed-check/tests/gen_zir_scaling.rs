@@ -43,7 +43,7 @@ fn build_checked_gen_module(fn_count: usize) -> CheckedModule {
         let _ = writeln!(
             src,
             "fn_gen_{i}(n: int) = {{\n\
-               sim = loop t {{\n\
+               local sim = loop t {{\n\
                  while t < n;\n\
                  initial x = {i};\n\
                  a = t * 2;\n\
@@ -51,7 +51,7 @@ fn build_checked_gen_module(fn_count: usize) -> CheckedModule {
                  b = a + x;\n\
                  x' = x + b;\n\
                }};\n\
-               ys = for k in 0..<n {{ while k < 8; k + 1 }};\n\
+               local ys = for k in 0..<n {{ while k < 8; k + 1 }};\n\
                (sim.x, ys)\n\
              }};"
         );
@@ -65,7 +65,7 @@ fn build_checked_gen_module(fn_count: usize) -> CheckedModule {
 
 fn build_single_loop_glk_module(n: usize) -> CheckedModule {
     let mut src = String::with_capacity(n * 180 + 256);
-    src.push_str("single_glk(n: int) = {\n  sim = loop t {\n    while t < n;\n");
+    src.push_str("single_glk(n: int) = {\n  local sim = loop t {\n    while t < n;\n");
     for i in 0..n {
         let _ = writeln!(src, "    initial g_{i} = {i};");
     }
@@ -104,7 +104,7 @@ fn build_prefix_chain_break_module(m: usize) -> CheckedModule {
     let mut src = String::with_capacity(m * 48 + 256);
     src.push_str(
         "prefix_brk(n: int) = {\n\
-           sim = loop t {\n\
+           local sim = loop t {\n\
              while t < n;\n\
              initial x = 0;\n\
              if t >= 0 {\n\
@@ -137,7 +137,9 @@ fn build_prefix_chain_break_module(m: usize) -> CheckedModule {
 
 fn build_multi_expr_breaks_module(b: usize) -> CheckedModule {
     let mut src = String::with_capacity(b * 56 + 256);
-    src.push_str("many_brks(n: int) = {\n  sim = loop t {\n    while t < n;\n    initial x = 0;\n");
+    src.push_str(
+        "many_brks(n: int) = {\n  local sim = loop t {\n    while t < n;\n    initial x = 0;\n",
+    );
     for i in 0..b {
         let _ = writeln!(src, "    if t == -{i} - 1 {{ break; }};");
     }
@@ -156,18 +158,18 @@ fn build_multi_expr_breaks_module(b: usize) -> CheckedModule {
 fn build_lookback_beside_full_history() -> Result<(LoweredGenUnit, FuncId), Box<dyn Error>> {
     let src = r#"
 run_two(steps: int) = {
-  walk = loop t {
+  local walk = loop t {
     while t < steps;
     initial p = 1;
     initial walk::frames[-2].p = 0;
     p' = walk::frames[t - 2].p + 1;
   };
-  hist = loop s {
+  local hist = loop s {
     while s < 4;
     initial q = 10;
     q' = q + 1;
   };
-  all_h = hist::frames;
+  local all_h = hist::frames;
   (walk.p, all_h)
 };
 "#;

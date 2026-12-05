@@ -63,47 +63,47 @@ fn stmt_rhs(
 fn non_associative_recurrences_refuse_parallel_with_structured_repairs() -> TestRes {
     let cases = [
         (
-            "f(fs: [f64]) = { y = fs.scan(0.0, (a, x) -> a + x, #parallel); y };",
+            "f(fs: [f64]) = { local y = fs.scan(0.0, (a, x) -> a + x, #parallel); y };",
             ScanRefusalReason::FloatNonAssociative,
             2usize, // #canonicalTree + #sequential
         ),
         (
-            "f(fs: [f64]) = { y = fs.scan(0.0, (a, x) -> 0.5 * a + x, #parallel); y };",
+            "f(fs: [f64]) = { local y = fs.scan(0.0, (a, x) -> 0.5 * a + x, #parallel); y };",
             ScanRefusalReason::FloatNonAssociative,
             1usize, // #sequential only (fallback)
         ),
         (
-            "f(xs: [int]) = { y = xs.scan(1, (a, x) -> a * a + x, #parallel); y };",
+            "f(xs: [int]) = { local y = xs.scan(1, (a, x) -> a * a + x, #parallel); y };",
             ScanRefusalReason::NonLinearRecurrence,
             1usize,
         ),
         (
-            "f(xs: [int]) = { y = xs.scan(1, (a, x) -> (a ^ 2) + x, #parallel); y };",
+            "f(xs: [int]) = { local y = xs.scan(1, (a, x) -> (a ^ 2) + x, #parallel); y };",
             ScanRefusalReason::NonLinearRecurrence,
             1usize,
         ),
         (
-            "f(xs: [int]) = { y = xs.scan((1, 1), (st, x) -> (st[0] + x, st[0] * st[1]), #parallel); y };",
+            "f(xs: [int]) = { local y = xs.scan((1, 1), (st, x) -> (st[0] + x, st[0] * st[1]), #parallel); y };",
             ScanRefusalReason::NonLinearCoupling,
             1usize,
         ),
         (
-            "f(xs: [int]) = { y = xs.scan(0, (a, x) -> (a div 2) + x, #parallel); y };",
+            "f(xs: [int]) = { local y = xs.scan(0, (a, x) -> (a div 2) + x, #parallel); y };",
             ScanRefusalReason::NonAssociativeOp,
             1usize,
         ),
         (
-            "bump(n: int) -> int = n + 1;\nf(xs: [int]) = { y = xs.scan(0, (a, x) -> bump(a) + x, #parallel); y };",
+            "bump(n: int) -> int = n + 1;\nf(xs: [int]) = { local y = xs.scan(0, (a, x) -> bump(a) + x, #parallel); y };",
             ScanRefusalReason::OpaqueAccTransform,
             1usize,
         ),
         (
-            "f(xs: [int]) = { y = xs.scan(0, (a, x) -> { if x == 0 { return a; }; a + x }, #parallel); y };",
+            "f(xs: [int]) = { local y = xs.scan(0, (a, x) -> { if x == 0 { return a; }; a + x }, #parallel); y };",
             ScanRefusalReason::ControlFlowInStep,
             1usize,
         ),
         (
-            "bump(n: int) -> int = n + 1;\nf(xs: [int]) = { y = xs.scan(0, (a, x) -> bump(a) + x, #canonicalTree); y };",
+            "bump(n: int) -> int = n + 1;\nf(xs: [int]) = { local y = xs.scan(0, (a, x) -> bump(a) + x, #canonicalTree); y };",
             ScanRefusalReason::OpaqueAccTransform,
             1usize,
         ),
@@ -136,9 +136,9 @@ fn non_associative_recurrences_refuse_parallel_with_structured_repairs() -> Test
 #[test]
 fn unlifted_carrier_rule_blocks_parallel_and_order_on_any_failure_atoms() -> TestRes {
     let cases = [
-        "f(xs: [int]) = { y = xs.scan(0, (a, x) -> a + (100 div x), #parallel); y };",
-        "f(xs: [int | #missing]) = { y = xs.scan(0, (a, x) -> a + (x else 0), #parallel); y };",
-        "f(xs: [int], seed: int | #empty) = { y = xs.scan(seed, (a, x) -> a + x, #parallel); y };",
+        "f(xs: [int]) = { local y = xs.scan(0, (a, x) -> a + (100 div x), #parallel); y };",
+        "f(xs: [int | #missing]) = { local y = xs.scan(0, (a, x) -> a + (x else 0), #parallel); y };",
+        "f(xs: [int], seed: int | #empty) = { local y = xs.scan(seed, (a, x) -> a + x, #parallel); y };",
     ];
     for src in cases {
         let (parsed, resolved, typed, interner) = check(src);
@@ -171,7 +171,7 @@ fn unlifted_carrier_rule_blocks_parallel_and_order_on_any_failure_atoms() -> Tes
 
 #[test]
 fn one_arg_missing_identity_and_bad_args_emit_clean_diagnostics() -> TestRes {
-    let (p1, r1, t1, i1) = check("f(xs: [int]) = { y = xs.scan(min); y };");
+    let (p1, r1, t1, i1) = check("f(xs: [int]) = { local y = xs.scan(min); y };");
     assert!(r1.errors.is_empty());
     let _ = stmt_rhs(&p1, &i1, "f", "y")?;
     assert!(
@@ -206,7 +206,7 @@ fn user_defined_scan_ufcs_is_not_hijacked_and_float_extremum_claims_no_order() -
     let ufcs_src = "\
         struct Meter { total: int }\n\
         Meter.scan(delta: int) -> int = this.total + delta;\n\
-        use_meter(m: Meter) = { r = m.scan(5); r };\n";
+        use_meter(m: Meter) = { local r = m.scan(5); r };\n";
     let (up, ur, ut, ui) = check(ufcs_src);
     assert!(ur.errors.is_empty(), "{:?}", ur.errors);
     assert!(!ut.has_errors(), "{:?}", ut.diags);
@@ -215,10 +215,10 @@ fn user_defined_scan_ufcs_is_not_hijacked_and_float_extremum_claims_no_order() -
     assert!(ut.selected_call(r_id).is_some());
 
     let src = "\
-        float_max(fs: [f64]) = { y = fs.scan(0.0, (a, x) -> if a > x { a } else { x }); y };\n\
-        signed_sum(xs: [int]) = { y = xs.scan(0, (a, x) -> a + x); y };\n\
-        neg_rhs(xs: [int[1..=5]]) = { y = xs.scan(0, (a, x) -> a + (-x)); y };\n\
-        neg_shift(xs: [int[1..=5]]) = { y = xs.scan(1, (a, x) -> (2 * a - 100) + x); y };\n";
+        float_max(fs: [f64]) = { local y = fs.scan(0.0, (a, x) -> if a > x { a } else { x }); y };\n\
+        signed_sum(xs: [int]) = { local y = xs.scan(0, (a, x) -> a + x); y };\n\
+        neg_rhs(xs: [int[1..=5]]) = { local y = xs.scan(0, (a, x) -> a + (-x)); y };\n\
+        neg_shift(xs: [int[1..=5]]) = { local y = xs.scan(1, (a, x) -> (2 * a - 100) + x); y };\n";
     let (parsed, resolved, typed, interner) = check(src);
     assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
     assert!(!typed.has_errors(), "{:?}", typed.diags);
@@ -383,8 +383,8 @@ fn shadowing_narrowed_int_array_concat_and_one_arg_lifted_identity_regressions()
     // 1. Local/param shadowing must terminate cleanly AND never alias outer `acc`.
     let shadow_ok = "\
         f(xs: [int]) = {\n\
-            s1 = xs.scan(0, (a, x) -> { x = x + 1; a + x }, #parallel);\n\
-            s2 = xs.scan((0, 0), (st, x) -> { x = x + 1; (st[0] + x, st[1] + 1) }, #parallel);\n\
+            local s1 = xs.scan(0, (a, x) -> { local x = x + 1; a + x }, #parallel);\n\
+            local s2 = xs.scan((0, 0), (st, x) -> { local x = x + 1; (st[0] + x, st[1] + 1) }, #parallel);\n\
             (s1, s2)\n\
         };\n";
     let (_, res, typed, _) = check(shadow_ok);
@@ -392,8 +392,8 @@ fn shadowing_narrowed_int_array_concat_and_one_arg_lifted_identity_regressions()
     assert!(!typed.has_errors(), "{:?}", typed.diags);
 
     for shadow_bad in [
-        "f(xs: [int]) = { y = xs.scan(0, (a, x) -> { b = a * a; { a = x; b + a } }, #parallel); y };",
-        "f(xs: [int]) = { y = xs.scan((0, 0), (st, x) -> { s0 = st[0]; { st = (x, x); (s0 * s0, st[1] + 1) } }, #parallel); y };",
+        "f(xs: [int]) = { local y = xs.scan(0, (a, x) -> { local b = a * a; { local a = x; b + a } }, #parallel); y };",
+        "f(xs: [int]) = { local y = xs.scan((0, 0), (st, x) -> { local s0 = st[0]; { local st = (x, x); (s0 * s0, st[1] + 1) } }, #parallel); y };",
     ] {
         let (_, r, t, _) = check(shadow_bad);
         assert!(r.errors.is_empty(), "{shadow_bad}: {:?}", r.errors);
@@ -411,15 +411,15 @@ fn shadowing_narrowed_int_array_concat_and_one_arg_lifted_identity_regressions()
     //    and `Array` `(++)` must typecheck cleanly.
     let wide_src = "\
         f(xs: [int[1..=5]], xss: [[int]]) = {\n\
-            a1: [int] = xs.scan((+));\n\
-            a2: [int] = xs.scan((*));\n\
-            init: int[0..=5] = 0;\n\
-            a3: [int] = xs.scan(init, (+));\n\
-            a4: [int] = xs.scan((a, x) -> a + x);\n\
-            c1: [[int]] = xss.scan((++));\n\
-            c2: [[int]] = xss.scan([], (++));\n\
-            c3: [[int]] = xss.scan([], (a, x) -> a ++ x);\n\
-            c4: [[int]] = xss.scan([0], (a, x) -> a ++ x);\n\
+            local a1: [int] = xs.scan((+));\n\
+            local a2: [int] = xs.scan((*));\n\
+            local init: int[0..=5] = 0;\n\
+            local a3: [int] = xs.scan(init, (+));\n\
+            local a4: [int] = xs.scan((a, x) -> a + x);\n\
+            local c1: [[int]] = xss.scan((++));\n\
+            local c2: [[int]] = xss.scan([], (++));\n\
+            local c3: [[int]] = xss.scan([], (a, x) -> a ++ x);\n\
+            local c4: [[int]] = xss.scan([0], (a, x) -> a ++ x);\n\
             (a1, a2, a3, a4, c1, c2, c3, c4)\n\
         };\n";
     let (_, res2, typed2, _) = check(wide_src);

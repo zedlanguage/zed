@@ -152,10 +152,12 @@ fn enter_type_node(
         return;
     };
     let leaf = match node {
-        TypeNode::Never | TypeNode::Unit => Some(ZirType::Unit),
-        TypeNode::Any | TypeNode::Neg(_) | TypeNode::Mu { .. } | TypeNode::MuVar(_) => {
-            Some(ZirType::Unknown)
-        }
+        TypeNode::Unit => Some(ZirType::Unit),
+        TypeNode::Never
+        | TypeNode::Any
+        | TypeNode::Neg(_)
+        | TypeNode::Mu { .. }
+        | TypeNode::MuVar(_) => Some(ZirType::Unknown),
         TypeNode::Bool | TypeNode::BoolLit(_) => Some(ZirType::Bool),
         TypeNode::Int(_) => Some(ZirType::Int),
         TypeNode::Rat => Some(ZirType::Rat),

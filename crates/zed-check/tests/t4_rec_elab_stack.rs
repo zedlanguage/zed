@@ -40,19 +40,19 @@ maybe_tree(ok: bool) -> Tree(int) | #badRecv =
   if ok { #branch(#leaf(3), #leaf(4)) } else { #badRecv };
 
 main() {
-  t0: Tree(int) = #branch(#leaf(2), #branch(#leaf(3), #leaf(5)));
-  t1 = t0.map(A: (x: int) -> x * 10);
-  sum_t = t1.fold((layer: #leaf(int) | #branch(int, int)) -> match layer {
+  local t0: Tree(int) = #branch(#leaf(2), #branch(#leaf(3), #leaf(5)));
+  local t1 = t0.map(A: (x: int) -> x * 10);
+  local sum_t = t1.fold((layer: #leaf(int) | #branch(int, int)) -> match layer {
     #leaf(v) -> v,
     #branch(l, r) -> l + r,
   });
 
-  prog: Expr = #seq([#eval(#lit(7)), #nop, #eval(#lit(8))]);
-  prog_sum = prog.fold(
+  local prog: Expr = #seq([#eval(#lit(7)), #nop, #eval(#lit(8))]);
+  local prog_sum = prog.fold(
     Expr: (el: #lit(int) | #seq([int])) -> match el {
       #lit(n) -> n,
       #seq(xs) -> {
-        s = loop i {
+        local s = loop i {
           while i < xs.len();
           initial acc = 0;
           v = xs[i] else #outOfBounds -> 0;
@@ -67,26 +67,26 @@ main() {
     },
   );
 
-  ch: Chain(int) = Chain(head: 1, tail: Chain(head: 2, tail: #end));
-  ch2 = ch.map(A: (x: int) -> x + 10);
-  ch_sum = ch2.fold((cl: { head: int, tail: #end | int }) -> match cl.tail {
+  local ch: Chain(int) = Chain(head: 1, tail: Chain(head: 2, tail: #end));
+  local ch2 = ch.map(A: (x: int) -> x + 10);
+  local ch_sum = ch2.fold((cl: { head: int, tail: #end | int }) -> match cl.tail {
     #end -> cl.head,
     rest -> cl.head + rest,
   });
 
-  pb: PairBox(int, Utf8String) = PairBox(first: 6, second: "ok");
-  pb2 = pb.map(A: (n: int) -> n * 7);
+  local pb: PairBox(int, Utf8String) = PairBox(first: 6, second: "ok");
+  local pb2 = pb.map(A: (n: int) -> n * 7);
 
-  r_bad = maybe_tree(false).fold((l: #leaf(int) | #branch(int, int)) -> match l { #leaf(v) -> v, #branch(a, b) -> a + b }) is #badRecv;
-  r_ok = match maybe_tree(true).fold((l: #leaf(int) | #branch(int, int)) -> match l { #leaf(v) -> v, #branch(a, b) -> a + b }) {
+  local r_bad = maybe_tree(false).fold((l: #leaf(int) | #branch(int, int)) -> match l { #leaf(v) -> v, #branch(a, b) -> a + b }) is #badRecv;
+  local r_ok = match maybe_tree(true).fold((l: #leaf(int) | #branch(int, int)) -> match l { #leaf(v) -> v, #branch(a, b) -> a + b }) {
     #badRecv -> -1,
     n -> n,
   };
-  abort_fold = t0.fold((l: #leaf(int) | #branch(int, int)) -> match l {
+  local abort_fold = t0.fold((l: #leaf(int) | #branch(int, int)) -> match l {
     #leaf(v) -> if v == 3 { #boom } else { v },
     #branch(a, b) -> a + b,
   }) is #boom;
-  abort_map = t0.map(A: (x: int) -> if x == 3 { #stopMap } else { x + 1 }) is #stopMap;
+  local abort_map = t0.map(A: (x: int) -> if x == 3 { #stopMap } else { x + 1 }) is #stopMap;
 
   (sum_t, prog_sum, ch_sum, pb2.first, r_bad, r_ok, abort_fold, abort_map)
 }
@@ -117,7 +117,7 @@ fn rec_fold_and_map_100k_deep_chain_runs_in_256kib_constant_stack() -> TestResul
 type List(A) = #nil | #cons(A, List(A));
 
 mk_list(n: int) -> List(int) {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial acc: List(int) = #nil;
     acc' = #cons(1, acc);
@@ -126,8 +126,8 @@ mk_list(n: int) -> List(int) {
 }
 
 run_deep(n: int) -> int {
-  xs = mk_list(n);
-  ys = xs.map(A: (v: int) -> v + 1);
+  local xs = mk_list(n);
+  local ys = xs.map(A: (v: int) -> v + 1);
   ys.fold((layer: #nil | #cons(int, int)) -> match layer {
     #nil -> 0,
     #cons(h, t) -> h + t,
@@ -175,7 +175,6 @@ main() -> int = run_deep(100000);
 #[test]
 fn kernel_bridge_rejects_unsupported_for_expr() {
     for bad in [
-        "f() -> int = for x in 0..3 { x };\n",
         "f(x: int) -> int = 1 + (if x < 0 { return -1; } else { x });\n",
         "f(x: int) -> Utf8String = show(x);\n",
         "f(x: [int]) -> int = match x { [a] -> a, _ -> 0, };\n",

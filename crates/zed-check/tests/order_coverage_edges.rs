@@ -87,10 +87,10 @@ fn find_call_exprs(cm: &CheckedMod, fn_name: &str) -> Vec<ExprId> {
 fn typed_unit_order_accessors_and_none_branches() -> TestRes {
     let src = "\
         main() = {\n\
-            xs = [1, 2, 3];\n\
-            s = xs.sort(#asc);\n\
-            c = s.chunkBy(x -> x);\n\
-            sl = s.sliceByKey(1..=2);\n\
+            local xs = [1, 2, 3];\n\
+            local s = xs.sort(#asc);\n\
+            local c = s.chunkBy(x -> x);\n\
+            local sl = s.sliceByKey(1..=2);\n\
             (c, sl)\n\
         };\n";
     let cm = check_src(src);
@@ -142,28 +142,28 @@ fn field_algebra_full_operator_matrix_and_canonicalize() -> TestRes {
     let src = "\
         struct Rec { ts: int, score: int, alt: int }\n\
         main(recs: [Rec]) = {\n\
-            by_score = recs.sortBy(e -> e.score, #asc);\n\
-            c_neg = by_score.chunkBy(e -> -e.score);\n\
-            c_neg_lin = by_score.chunkBy(e -> -(e.score + 1));\n\
-            c_neg_div = by_score.chunkBy(e -> -(e.score div 2));\n\
-            c_add = by_score.chunkBy(e -> e.score + 1);\n\
-            c_add0 = by_score.chunkBy(e -> e.score + 0);\n\
-            c_zero = by_score.chunkBy(e -> e.score - e.score);\n\
-            c_sub = by_score.chunkBy(e -> e.score - 5);\n\
-            c_mul_l = by_score.chunkBy(e -> 2 * e.score + 1);\n\
-            c_mul_r = by_score.chunkBy(e -> e.score * 3);\n\
-            c_mul_bad = by_score.chunkBy(e -> e.score * e.score);\n\
-            c_div0 = by_score.chunkBy(e -> e.score div 0);\n\
-            c_pow = by_score.chunkBy(e -> e.score ^ 3);\n\
-            c_pow_bad = by_score.chunkBy(e -> (e.score + 1) ^ 2);\n\
-            c_mod = by_score.chunkBy(e -> e.score mod 5);\n\
-            c_multi = by_score.chunkBy(e -> e.score + e.alt);\n\
-            c_div_add_l = by_score.chunkBy(e -> (e.score div 2) + 1);\n\
-            c_div_add_r = by_score.chunkBy(e -> 1 + (e.score div 2));\n\
-            c_div_sub = by_score.chunkBy(e -> e.score - (e.score div 2));\n\
-            c_div_mul_l = by_score.chunkBy(e -> 2 * (e.score div 2));\n\
-            c_div_mul_r = by_score.chunkBy(e -> (e.score div 2) * 2);\n\
-            c_pow_neg = by_score.chunkBy(e -> e.score ^ (-1));\n\
+            local by_score = recs.sortBy(e -> e.score, #asc);\n\
+            local c_neg = by_score.chunkBy(e -> -e.score);\n\
+            local c_neg_lin = by_score.chunkBy(e -> -(e.score + 1));\n\
+            local c_neg_div = by_score.chunkBy(e -> -(e.score div 2));\n\
+            local c_add = by_score.chunkBy(e -> e.score + 1);\n\
+            local c_add0 = by_score.chunkBy(e -> e.score + 0);\n\
+            local c_zero = by_score.chunkBy(e -> e.score - e.score);\n\
+            local c_sub = by_score.chunkBy(e -> e.score - 5);\n\
+            local c_mul_l = by_score.chunkBy(e -> 2 * e.score + 1);\n\
+            local c_mul_r = by_score.chunkBy(e -> e.score * 3);\n\
+            local c_mul_bad = by_score.chunkBy(e -> e.score * e.score);\n\
+            local c_div0 = by_score.chunkBy(e -> e.score div 0);\n\
+            local c_pow = by_score.chunkBy(e -> e.score ^ 3);\n\
+            local c_pow_bad = by_score.chunkBy(e -> (e.score + 1) ^ 2);\n\
+            local c_mod = by_score.chunkBy(e -> e.score mod 5);\n\
+            local c_multi = by_score.chunkBy(e -> e.score + e.alt);\n\
+            local c_div_add_l = by_score.chunkBy(e -> (e.score div 2) + 1);\n\
+            local c_div_add_r = by_score.chunkBy(e -> 1 + (e.score div 2));\n\
+            local c_div_sub = by_score.chunkBy(e -> e.score - (e.score div 2));\n\
+            local c_div_mul_l = by_score.chunkBy(e -> 2 * (e.score div 2));\n\
+            local c_div_mul_r = by_score.chunkBy(e -> (e.score div 2) * 2);\n\
+            local c_pow_neg = by_score.chunkBy(e -> e.score ^ (-1));\n\
             c_pow_neg\n\
         };\n";
     let cm = check_src(src);
@@ -193,19 +193,19 @@ fn key_extract_nested_tuples_blocks_opaque_and_map_edges() -> TestRes {
         helper(e: Rec) -> int = e.ts;\n\
         make_key() = (x: int) -> x;\n\
         main(recs: [Rec], pairs: [(int, int)], idx: int) = {\n\
-            s1 = recs.sortBy(e -> { e.ts });\n\
-            s2 = s1.sortBy(e -> e.ts);\n\
-            s3 = recs.sortBy(e -> { k = e.ts; k });\n\
-            nested = recs.sortBy(e -> ((e.ts, e.score), e.alt));\n\
-            rec_tup = recs.sortBy(e -> (e.ts div 60, -e.score, helper(e)));\n\
-            p_tup = pairs.sortBy(p -> (p[0], p[1]));\n\
-            p_dyn = pairs.sortBy(p -> p[idx]);\n\
-            nums = [1, 2, 3];\n\
-            n_tup = nums.sortBy(x -> (x, x * 2, x + 1));\n\
-            n_call = nums.sortBy(make_key());\n\
-            n_zero = nums.sortBy(() -> 1);\n\
-            t_map = [1].map(x -> x + 1);\n\
-            c_map = nums.map(x -> 42);\n\
+            local s1 = recs.sortBy(e -> { e.ts });\n\
+            local s2 = s1.sortBy(e -> e.ts);\n\
+            local s3 = recs.sortBy(e -> { local k = e.ts; k });\n\
+            local nested = recs.sortBy(e -> ((e.ts, e.score), e.alt));\n\
+            local rec_tup = recs.sortBy(e -> (e.ts div 60, -e.score, helper(e)));\n\
+            local p_tup = pairs.sortBy(p -> (p[0], p[1]));\n\
+            local p_dyn = pairs.sortBy(p -> p[idx]);\n\
+            local nums = [1, 2, 3];\n\
+            local n_tup = nums.sortBy(x -> (x, x * 2, x + 1));\n\
+            local n_call = nums.sortBy(make_key());\n\
+            local n_zero = nums.sortBy(() -> 1);\n\
+            local t_map = [1].map(x -> x + 1);\n\
+            local c_map = nums.map(x -> 42);\n\
             (s2, s3, nested, rec_tup, p_tup, p_dyn, n_tup, n_call, n_zero, t_map, c_map)\n\
         };\n";
     let cm = check_src(src);
@@ -300,18 +300,18 @@ fn piecewise_monotonicity_edge_cases() -> TestRes {
 fn propagate_desc_literals_trivial_ranges_match_never_and_free_discard() -> TestRes {
     let src = "\
         main(flag: bool, x: int) = {\n\
-            r_one = 5..=5;\n\
-            r_empty = 5..<5;\n\
-            d_strict = [10, 5, 1];\n\
-            d_weak = [10, 5, 5, 1];\n\
-            neg_var = [-x, 1];\n\
-            m = match flag {\n\
+            local r_one = 5..=5;\n\
+            local r_empty = 5..<5;\n\
+            local d_strict = [10, 5, 1];\n\
+            local d_weak = [10, 5, 5, 1];\n\
+            local neg_var = [-x, 1];\n\
+            local m = match flag {\n\
                 true -> return [],\n\
                 false -> [1, 2, 3],\n\
             };\n\
-            kept = discard(d_strict, v -> v > 2);\n\
-            box_one = { one: [1] };\n\
-            f_one = box_one.one;\n\
+            local kept = discard(d_strict, v -> v > 2);\n\
+            local box_one = { one: [1] };\n\
+            local f_one = box_one.one;\n\
             (r_one, r_empty, d_weak, neg_var, m, kept, f_one)\n\
         };\n";
     let cm = check_src(src);
@@ -341,25 +341,25 @@ fn propagate_desc_literals_trivial_ranges_match_never_and_free_discard() -> Test
 fn filter_ordered_values_chunk_edges_and_slice_carrier_widening() -> TestRes {
     let src = "\
         main(flag: bool, f32s: [f32]) = {\n\
-            nums = [1, 2, 3];\n\
-            pred = (x: int) -> x > 1;\n\
-            f1 = nums.filter(pred);\n\
-            f2 = nums.filter((i, x) -> x > i);\n\
-            f_set = Set(1, 2, 3).filter(x -> x > 1);\n\
-            maybe_f = if flag { (x: int) -> x > 0 } else { #missing };\n\
-            f_atom = nums.filter(maybe_f);\n\
-            ov_arr = nums.orderedValues;\n\
-            ov_rng = (1..=5).orderedValues;\n\
-            ov_set = Set(1, 2, 3).orderedValues;\n\
-            m_chunks = Map((1, 10), (2, 20)).chunkBy(v -> v);\n\
-            nested_chunks = nums.chunkBy(x -> x).chunkBy(c -> c);\n\
-            bool_sl = [false, true].sort().sliceByKey(false, true);\n\
-            f64_sl = [1.5, 2.5].sort().sliceByKey(1.0, 3.0);\n\
-            f32_sl = f32s.sort().sliceByKey(1.0, 3.0);\n\
-            union_b = if flag { [true] } else { [false] };\n\
-            union_sl = union_b.sort().sliceByKey(false, true);\n\
-            tup_sl = [(1, \"a\"), (2, \"b\")].sortBy(p -> p[0]).sliceByKey(1..=2);\n\
-            f64_rng = [1.5, 2.5].sort().sliceByKey(1.0..=2.0);\n\
+            local nums = [1, 2, 3];\n\
+            local pred = (x: int) -> x > 1;\n\
+            local f1 = nums.filter(pred);\n\
+            local f2 = nums.filter((i, x) -> x > i);\n\
+            local f_set = Set(1, 2, 3).filter(x -> x > 1);\n\
+            local maybe_f = if flag { (x: int) -> x > 0 } else { #missing };\n\
+            local f_atom = nums.filter(maybe_f);\n\
+            local ov_arr = nums.orderedValues;\n\
+            local ov_rng = (1..=5).orderedValues;\n\
+            local ov_set = Set(1, 2, 3).orderedValues;\n\
+            local m_chunks = Map((1, 10), (2, 20)).chunkBy(v -> v);\n\
+            local nested_chunks = nums.chunkBy(x -> x).chunkBy(c -> c);\n\
+            local bool_sl = [false, true].sort().sliceByKey(false, true);\n\
+            local f64_sl = [1.5, 2.5].sort().sliceByKey(1.0, 3.0);\n\
+            local f32_sl = f32s.sort().sliceByKey(1.0, 3.0);\n\
+            local union_b = if flag { [true] } else { [false] };\n\
+            local union_sl = union_b.sort().sliceByKey(false, true);\n\
+            local tup_sl = [(1, \"a\"), (2, \"b\")].sortBy(p -> p[0]).sliceByKey(1..=2);\n\
+            local f64_rng = [1.5, 2.5].sort().sliceByKey(1.0..=2.0);\n\
             (f1, f2, f_set, f_atom, ov_arr, ov_rng, ov_set, m_chunks, nested_chunks, bool_sl, f64_sl, f32_sl, union_sl, tup_sl, f64_rng)\n\
         };\n";
     let cm = check_src(src);
@@ -390,21 +390,21 @@ fn slice_take_and_non_collection_error_edges() -> TestRes {
     let src = "\
         take_never(xs: [int], n: never) = (xs.take(n), xs.sliceByKey(n, 5));\n\
         union_unbounded(xs: [int], flag: bool) = {\n\
-            late_s = [\"a\", \"b\"].filter(s -> true);\n\
-            u1 = if flag { xs } else { [\"a\", \"b\"] };\n\
-            u2 = if flag { [1, 2] } else { late_s };\n\
-            box_r = { r: 5..=5 };\n\
+            local late_s = [\"a\", \"b\"].filter(s -> true);\n\
+            local u1 = if flag { xs } else { [\"a\", \"b\"] };\n\
+            local u2 = if flag { [1, 2] } else { late_s };\n\
+            local box_r = { r: 5..=5 };\n\
             (u1.sort(), u2.sort(), box_r.r)\n\
         };\n\
         main(flag: bool, pairs: [(int, int)]) -> [int] = {\n\
-            nums = [1, 2, 3];\n\
-            bad_recv = 123.sort();\n\
-            bad_arity = nums.sliceByKey(1, 2, 3);\n\
-            bad_tuple_key = nums.sortBy(p -> p[0]).sliceByKey(1..=2);\n\
-            oob_tuple_key = pairs.sortBy(p -> p[9]).sliceByKey(1..=2);\n\
-            missing_field_key = nums.sortBy(e -> e.missing).sliceByKey(1..=2);\n\
-            bad_take = nums.take(\"bad\");\n\
-            empty_rng_sl = nums.slice(5..<5);\n\
+            local nums = [1, 2, 3];\n\
+            local bad_recv = 123.sort();\n\
+            local bad_arity = nums.sliceByKey(1, 2, 3);\n\
+            local bad_tuple_key = nums.sortBy(p -> p[0]).sliceByKey(1..=2);\n\
+            local oob_tuple_key = pairs.sortBy(p -> p[9]).sliceByKey(1..=2);\n\
+            local missing_field_key = nums.sortBy(e -> e.missing).sliceByKey(1..=2);\n\
+            local bad_take = nums.take(\"bad\");\n\
+            local empty_rng_sl = nums.slice(5..<5);\n\
             nums\n\
         };\n";
     let cm = check_src(src);
@@ -419,18 +419,18 @@ fn soundness_guards_non_map_keys_shadowing_nonstrict_singleton_and_map_val() -> 
         struct Row { a: int, b: int }\n\
         vault_check(v: Vault) = v.keys.sliceByKey(1..=5);\n\
         shadow_check(rows: [Row]) = {\n\
-            k = (r: Row) -> r.a;\n\
-            s1 = rows.sortBy(k);\n\
+            local k = (r: Row) -> r.a;\n\
+            local s1 = rows.sortBy(k);\n\
             {\n\
-                k = (r: Row) -> r.b;\n\
+                local k = (r: Row) -> r.b;\n\
                 s1.sortBy(k)\n\
             }\n\
         };\n\
         singleton_check() = {\n\
-            dups = [5, 5, 5];\n\
-            ns_single = dups.sliceByKey(5..=5);\n\
-            ns_empty = dups.sliceByKey(5..<5);\n\
-            st_single = [1, 2, 3].sliceByKey(2..=2);\n\
+            local dups = [5, 5, 5];\n\
+            local ns_single = dups.sliceByKey(5..=5);\n\
+            local ns_empty = dups.sliceByKey(5..<5);\n\
+            local st_single = [1, 2, 3].sliceByKey(2..=2);\n\
             (ns_single, ns_empty, st_single)\n\
         };\n\
         map_val_bad() = Map((1, \"z\"), (2, \"a\")).sliceByKey(v -> v, \"a\", \"z\");\n";

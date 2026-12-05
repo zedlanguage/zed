@@ -18,6 +18,7 @@ pub(crate) use self::block_norm::{
     schedule_zir_block_finish, try_plan_diverging_tail,
 };
 pub(crate) use self::resolve_check::count_blocking_resolve_errors;
+pub use self::resolve_check::prune_uniform_excused_resolve_errors;
 pub(crate) use self::ty_cache::TypeFactCache;
 pub(crate) use self::zloop::{
     ForDiscardPlan, LoopBodyMode, apply_zir_for_discard_guard, attach_loop_body_mode,

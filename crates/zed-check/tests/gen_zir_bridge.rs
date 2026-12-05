@@ -31,7 +31,7 @@ fn lower_gen_loops_while_until_carry_forward_and_facets_runtime_parity() -> Test
     //    AND user field named `len` colliding with `sim::len` facet!
     let src = r#"
 f(n: int) = {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial a, b = (0, 1);
     initial c: int = 2;
@@ -41,12 +41,12 @@ f(n: int) = {
     b' = b + a;
     c' = c + tmp;
   };
-  recent = sim::frames with bound(4);
+  local recent = sim::frames with bound(4);
   (recent, sim.a, sim.c, sim::len, sim.k)
 };
 
 collide(n: int) = {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial len = 100;
     len' = len + 1;
@@ -123,7 +123,7 @@ collide(n: int) = {
     //    + `if / else if / else` primed updates!
     let src_until = r#"
 g(limit: int) = {
-  sim = loop t {
+  local sim = loop t {
     initial x = 0;
     initial keep = 5 with carryForward;
     initial alt = 0;
@@ -177,7 +177,7 @@ fn lower_gen_multilevel_else_nested_breaks_heap_rc_and_nested_loops_parity() -> 
     // 1. Multi-level dependent breaks `U_1 -> U_2` + post-break `#skippedByBreak` + HeapRc string.
     let src = r#"
 f(n: int, xs: [int], tag: Utf8String) = {
-  r = loop i {
+  local r = loop i {
     while i < n;
     initial s = 0;
     initial label = tag;
@@ -250,7 +250,7 @@ f(n: int, xs: [int], tag: Utf8String) = {
     // 2. `else { break; }` + nested lazy `if c1 { if c2 { break; }; };` + broken-step `::frames`!
     let src_else_brk = r#"
 eb(n: int) = {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial x = 0;
     if t > 0 {
@@ -268,7 +268,7 @@ eb(n: int) = {
 };
 
 eb_only(n: int) = {
-  sim = loop t {
+  local sim = loop t {
     while t < 5;
     initial x = 0;
     if t < n {
@@ -305,7 +305,7 @@ eb_only(n: int) = {
     // 3. Nested `loop` inside `loop` + combined `while` + `until`.
     let src_nested = r#"
 nested(n: int) = {
-  outer = loop t {
+  local outer = loop t {
     while t < n;
     initial acc = 0;
     inner = loop s {
@@ -318,7 +318,7 @@ nested(n: int) = {
   outer.acc
 };
 both() = {
-  r = loop t {
+  local r = loop t {
     while t < 4;
     initial x = 0;
     x' = x + 1;
@@ -351,23 +351,23 @@ fn lower_for_loops_order_bare_break_kv_multigen_and_negative_controls() -> TestR
     //    and combined `while`/`break`/`until`!
     let src = r#"
 f(n: int, xs: [int]) = {
-  a = for i in 0..<n { i * 2 };
-  b = for x in xs where x > 0 { x + 1 };
-  c = for i in 0..<n {
+  local a = for i in 0..<n { i * 2 };
+  local b = for x in xs where x > 0 { x + 1 };
+  local c = for i in 0..<n {
     while i < 10;
-    d = i * 2;
+    local d = i * 2;
     if d == 10 { break; };
-    q = 100 div (d - 10);
+    local q = 100 div (d - 10);
     until i == 8;
     q
   };
-  bare = for i in 0..<n {
+  local bare = for i in 0..<n {
     break;
     i
   };
-  kv = for i -> v in xs { i * 100 + v };
-  mg = for x in 0..<2, y in 0..<3 where (x + y) > 0 { x * 10 + y };
-  mg_empty = for x in 0..<2, y in 0..<0 { x + y };
+  local kv = for i -> v in xs { i * 100 + v };
+  local mg = for x in 0..<2, y in 0..<3 where (x + y) > 0 { x * 10 + y };
+  local mg_empty = for x in 0..<2, y in 0..<0 { x + y };
   (a, b, c, bare, kv, mg, mg_empty)
 };
 "#;
@@ -403,7 +403,7 @@ f(n: int, xs: [int]) = {
     for bad_src in [
         "bad() = loop t { while 123; initial x = 0; x' = x + 1; };",
         "bad() = loop t { while t < unknown_bound; initial x = 0; x' = x + 1; };",
-        "bad(n: int) = { r = loop t { while t < n; initial x = 0; local dead = 7; x' = x + 1; }; r.x };",
+        "bad(n: int) = { local r = loop t { while t < n; initial x = 0; local dead = 7; x' = x + 1; }; r.x };",
     ] {
         let mut bi = Interner::new();
         let (p, r, t) = check_module_source(FileId(0), bad_src, &mut bi);
@@ -416,21 +416,21 @@ f(n: int, xs: [int]) = {
     // 3. Multiple `while`/`until` + `match` + `if/else` + plain unit + builtin empty prelude.
     let src_multi = r#"
 h(n: int) = {
-  ys = for k in 0..<n { k + 1 };
-  sim = loop t {
+  local ys = for k in 0..<n { k + 1 };
+  local sim = loop t {
     while t < n;
     while t < 20;
     initial x = 0;
     initial y = 1 with carryForward;
     step = {
-      d = if t > 0 { 1 } else { 2 };
-      m = match d {
+      local d = if t > 0 { 1 } else { 2 };
+      local m = match d {
         1 -> 3,
         _ -> 4,
       };
       m + d
     };
-    if t > 1 { y' = y + 1; } else { };
+    if t > 1 { y' = y + 1; };
     x' = x + step;
     until x' >= 50;
     until t >= 10;
@@ -447,9 +447,9 @@ h(n: int) = {
     let src_extra = r#"
 id_p(b: int) -> int = b;
 extra(n: int, xs: [int], tag: Utf8String) = {
-  rev = xs.reverse();
-  bag = Set(1, 2);
-  sim = loop t {
+  local rev = xs.reverse();
+  local bag = Set(1, 2);
+  local sim = loop t {
     while t < n;
     initial x = 1;
     initial sim::frames[-2].x = 0;
@@ -461,9 +461,9 @@ extra(n: int, xs: [int], tag: Utf8String) = {
     local rng = 0..<3;
     local ys = for j in 0..<2 where j >= 0 { j };
     if t > 5 { break; };
-    { local _t = (r1, mp, msg, rng, ys); _t };
-    match t { 0 -> 1, _ -> 2 };
-    0;
+    _ = { local _t = (r1, mp, msg, rng, ys); _t };
+    _ = match t { 0 -> 1, _ -> 2 };
+    _ = 0;
     x' = x + 1;
   };
   (sim.x, sim::other, rev, bag)
@@ -479,9 +479,9 @@ extra(n: int, xs: [int], tag: Utf8String) = {
     // Runtime parity: `if c { break; } else { x' = ...; }`, bare `break;` in `loop`, and 0-gen-var `loop`.
     let (u_rt, i_rt) = lower_source(
         r#"rt() = {
-  bt = loop t { while t < 5; initial x = 0; if t == 2 { break; } else { x' = x + 10; }; };
-  bl = loop t { while t < 5; initial x = 7; break; x' = x + 1; };
-  ng = loop t { while t < 3; a = t + 1; };
+  local bt = loop t { while t < 5; initial x = 0; if t == 2 { break; } else { x' = x + 10; }; };
+  local bl = loop t { while t < 5; initial x = 7; break; x' = x + 1; };
+  local ng = loop t { while t < 3; a = t + 1; };
   (bt.x, bt::len, bl.x, bl::len, ng.a, ng::len)
 };"#,
     )?;

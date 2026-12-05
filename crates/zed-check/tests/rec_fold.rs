@@ -105,11 +105,11 @@ type Expr = #lit(int) | #block(Stmt);
 type Stmt = #eval(Expr) | #seq(Stmt, Stmt);
 
 run_expr(e: Expr) -> int {
-    fe = (x: #lit(int) | #block(bool)) -> match x {
+    local fe = (x: #lit(int) | #block(bool)) -> match x {
         #lit(n) -> n,
         #block(flag) -> if flag { 1 } else { 0 },
     };
-    fs = (s: #eval(int) | #seq(bool, bool)) -> match s {
+    local fs = (s: #eval(int) | #seq(bool, bool)) -> match s {
         #eval(n) -> n > 0,
         #seq(a, b) -> a && b,
     };
@@ -117,11 +117,11 @@ run_expr(e: Expr) -> int {
 }
 
 run_stmt_reversed(s: Stmt) -> bool {
-    fe = (x: #lit(int) | #block(bool)) -> match x {
+    local fe = (x: #lit(int) | #block(bool)) -> match x {
         #lit(n) -> n,
         #block(flag) -> if flag { 1 } else { 0 },
     };
-    fs = (st: #eval(int) | #seq(bool, bool)) -> match st {
+    local fs = (st: #eval(int) | #seq(bool, bool)) -> match st {
         #eval(n) -> n > 0,
         #seq(a, b) -> a && b,
     };
@@ -197,9 +197,9 @@ fn regular_map_identity_composition_and_map_fold_fusion() {
 type Tree(A) = #leaf(A) | #branch(Tree(A), Tree(A));
 
 pipeline(t: Tree(int)) -> int {
-    id_tree = t.map(A: (x: int) -> x);
-    mapped1 = id_tree.map(A: (x: int) -> x > 0);
-    mapped2 = mapped1.map(A: (b: bool) -> if b { 1 } else { 0 });
+    local id_tree = t.map(A: (x: int) -> x);
+    local mapped1 = id_tree.map(A: (x: int) -> x > 0);
+    local mapped2 = mapped1.map(A: (b: bool) -> if b { 1 } else { 0 });
     mapped2.fold((n: #leaf(int) | #branch(int, int)) -> match n {
         #leaf(v) -> v,
         #branch(l, r) -> l + r,
@@ -459,25 +459,25 @@ inc(x: int) -> int = x + 1;
 
 direct_chain(flag: bool, a: Tree(int), b: Tree(int), l1: List, l2: List, s1: SNode(int), s2: SNode(int)) -> int {
     _ = top_tree.map(A: inc) else 0;
-    loc: Tree(int) = top_tree;
+    local loc: Tree(int) = top_tree;
     _ = loc.map(A: inc) else 0;
-    r1 = a.map(A: (x: int) -> x + 1).map(A: (y: int) -> y + 2).fold(
+    local r1 = a.map(A: (x: int) -> x + 1).map(A: (y: int) -> y + 2).fold(
         (n: #leaf(int) | #branch(int, int)) -> match n {
             #leaf(v) -> v,
             #branch(l, r) -> l + r,
         }
     );
-    r2 = (if flag { l1 } else { l2 }).fold((n: #nil | #cons(int, int)) -> match n {
+    local r2 = (if flag { l1 } else { l2 }).fold((n: #nil | #cons(int, int)) -> match n {
         #nil -> 0,
         #cons(h, t) -> h + t,
     });
-    r3 = (if flag { a.map(A: inc) } else { b.map(A: inc) }).fold(
+    local r3 = (if flag { a.map(A: inc) } else { b.map(A: inc) }).fold(
         (n: #leaf(int) | #branch(int, int)) -> match n {
             #leaf(v) -> v,
             #branch(l, r) -> l + r,
         }
     );
-    r4 = (if flag { s1.map(A: inc) } else { s2.map(A: inc) }).fold(
+    local r4 = (if flag { s1.map(A: inc) } else { s2.map(A: inc) }).fold(
         (n: { v: int, next: int | #nil }) -> match n.next {
             #nil -> n.v,
             acc -> n.v + acc,
@@ -641,11 +641,11 @@ type Expr = #lit(int) | #block(Stmt);
 type Stmt = #eval(Expr);
 
 run(e: Expr) {
-    fe = (n: #lit(int) | #block(bool)) -> match n {
+    local fe = (n: #lit(int) | #block(bool)) -> match n {
         #lit(k) -> k,
         #block(ok) -> if ok { 1 } else { 0 },
     };
-    fs = (s: #eval(int)) -> match s {
+    local fs = (s: #eval(int)) -> match s {
         #eval(v) -> if v > 0 { true } else { #bad },
     };
     e.fold(Expr: fe, Stmt: fs)
@@ -725,29 +725,29 @@ mk_tree() -> Tree(int) = #leaf(1);
 Tree.id_self() -> Tree(int) = #leaf(2);
 
 check_all(t: Tree(int), p: Pair(int, bool), any_t: Tree(any)) -> int {
-    t2 = t;
-    t3 = t2;
-    r1 = t3.fold((n: #leaf(int) | #branch(int, int)) -> match n {
+    local t2 = t;
+    local t3 = t2;
+    local r1 = t3.fold((n: #leaf(int) | #branch(int, int)) -> match n {
         #leaf(v) -> v,
         #branch(l, r) -> l + r,
     });
-    r2 = (t).fold((n: #leaf(int) | #branch(int, int)) -> match n {
+    local r2 = (t).fold((n: #leaf(int) | #branch(int, int)) -> match n {
         #leaf(v) -> v,
         #branch(l, r) -> l + r,
     });
-    r3 = { _ = 0; t2 }.fold((n: #leaf(int) | #branch(int, int)) -> match n {
+    local r3 = { _ = 0; t2 }.fold((n: #leaf(int) | #branch(int, int)) -> match n {
         #leaf(v) -> v,
         #branch(l, r) -> l + r,
     });
-    r4 = mk_tree().fold((n: #leaf(int) | #branch(int, int)) -> match n {
+    local r4 = mk_tree().fold((n: #leaf(int) | #branch(int, int)) -> match n {
         #leaf(v) -> v,
         #branch(l, r) -> l + r,
     });
-    r5 = t.id_self().fold((n: #leaf(int) | #branch(int, int)) -> match n {
+    local r5 = t.id_self().fold((n: #leaf(int) | #branch(int, int)) -> match n {
         #leaf(v) -> v,
         #branch(l, r) -> l + r,
     });
-    p2 = p;
+    local p2 = p;
     _ = p2.map(A: (x: int) -> x > 0);
     _ = any_t.map(A: (x: any) -> 1) else 0;
     r1 + r2 + r3 + r4 + r5
@@ -775,7 +775,7 @@ check_all(t: Tree(int), p: Pair(int, bool), any_t: Tree(any)) -> int {
 
     // Negative: mismatched callback input must be caught across alias, parens, block, call-return, and Tree(any)
     let mismatch_cases = [
-        "type Tree(A) = #leaf(A) | #branch(Tree(A), Tree(A));\nf(t: Tree(int)) { t2 = t; t2.map(A: (s: bool) -> 1) }\n",
+        "type Tree(A) = #leaf(A) | #branch(Tree(A), Tree(A));\nf(t: Tree(int)) { local t2 = t; t2.map(A: (s: bool) -> 1) }\n",
         "type Tree(A) = #leaf(A) | #branch(Tree(A), Tree(A));\nf(t: Tree(int)) { (t).map(A: (s: bool) -> 1) }\n",
         "type Tree(A) = #leaf(A) | #branch(Tree(A), Tree(A));\nf(t: Tree(int)) { { _ = 0; t }.map(A: (s: bool) -> 1) }\n",
         "type Tree(A) = #leaf(A) | #branch(Tree(A), Tree(A));\nmk() -> Tree(int) = #leaf(1);\nf() { mk().map(A: (s: bool) -> 1) }\n",

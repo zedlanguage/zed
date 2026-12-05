@@ -85,15 +85,15 @@ read_pt(p: Point) -> int = p.x + p.y;
 read_any(r: {..}) -> {..} = r;
 
 demo(x: int, y: int) -> int = {
-    p = Point(y: 4, x: 3);
-    p_pun = Point(x:, y:);
-    p3 = Point3D(x: 1, y: 2, z: 3);
-    d = Diamond(lx: 10, ry: 20);
-    r1 = Rect();
-    r2 = Rect(w: 5);
-    c = Circle(center: p, radius: 9);
-    rec_lit = { x: 1, y: 2, extra: true };
-    rec_pun = { x:, y: };
+    local p = Point(y: 4, x: 3);
+    local p_pun = Point(x:, y:);
+    local p3 = Point3D(x: 1, y: 2, z: 3);
+    local d = Diamond(lx: 10, ry: 20);
+    local r1 = Rect();
+    local r2 = Rect(w: 5);
+    local c = Circle(center: p, radius: 9);
+    local rec_lit = { x: 1, y: 2, extra: true };
+    local rec_pun = { x:, y: };
     _ = read_any(rec_lit);
     _ = read_pt(p3);
     _ = read_pt(rec_lit);
@@ -146,11 +146,11 @@ struct BadDef { x: int = "nope" }
     let ctor_errs = r#"
 struct Point { x: int, y: int }
 bad() -> Point = {
-    a = Point(xx: 1, y: 2);
-    _b = Point(x: 1, x: 2, y: 3);
-    _c = Point(x: 1);
-    _d = Point(x: "no", y: 2);
-    _dup_lit = { x: 1, x: 2 };
+    local a = Point(xx: 1, y: 2);
+    local _b = Point(x: 1, x: 2, y: 3);
+    local _c = Point(x: 1);
+    local _d = Point(x: "no", y: 2);
+    local _dup_lit = { x: 1, x: 2 };
     a
 };
 "#;
@@ -203,7 +203,7 @@ swap_fields(p: Point) -> Point = p with { x = p.y, y = p.x };
 nested_with(c: Circle) -> Circle = c with { center.x = 0, center.y = 1 };
 
 union_proj(flag: bool) -> int = {
-    r = if flag { { x: 1, y: true } } else { { x: 2, z: "hi" } };
+    local r = if flag { { x: 1, y: true } } else { { x: 2, z: "hi" } };
     r.x
 };
 
@@ -216,13 +216,13 @@ width_with(r: { x: int }) -> { x: Utf8String } = r with { x = "ok" };
 struct Point { x: int, y: int }
 struct Circle { center: Point, radius: int }
 errs(p: Point, c: Circle, mp: Point | #none) -> int = {
-    _a = p.xx;
-    _b = mp?.yy;
-    _d = p with { xx = 1 };
-    _e = p with { x = 1, x = 2 };
-    _f = c with { center = p, center.x = 1 };
-    _g = c with { center.x = 1, center = p };
-    _h = c with { nope.x = 1 };
+    local _a = p.xx;
+    local _b = mp?.yy;
+    local _d = p with { xx = 1 };
+    local _e = p with { x = 1, x = 2 };
+    local _f = c with { center = p, center.x = 1 };
+    local _g = c with { center.x = 1, center = p };
+    local _h = c with { nope.x = 1 };
     0
 };
 "#;
@@ -259,18 +259,18 @@ add_v(a: Vec2, b: Vec2) -> Vec2 = Vec2(x: a.x + b.x, y: a.y + b.y);
 mix(a: int, b: int) -> int = a * 10 + b;
 
 demo(v: Vec2, p: Pair) -> int = {
-    s1 = v.scale(2);
-    s2 = scale(v, 2);
-    n1 = v.norm;
-    n2 = norm(v);
-    f_wins: int = v.x;
-    abs_u = (-5).abs;
-    ps = p.sum;
-    v_sum = s1 ~add_v~ s2;
-    chained = 1 ~mix~ 2 ~mix~ 3;
-    paren_ok = (1 + 2) ~mix~ (3 * 4);
-    neg_lit_ok = 5 ~mix~ -1;
-    cmp_ok: bool = 1 ~mix~ 2 == 12;
+    local s1 = v.scale(2);
+    local s2 = scale(v, 2);
+    local n1 = v.norm;
+    local n2 = norm(v);
+    local f_wins: int = v.x;
+    local abs_u = (-5).abs;
+    local ps = p.sum;
+    local v_sum = s1 ~add_v~ s2;
+    local chained = 1 ~mix~ 2 ~mix~ 3;
+    local paren_ok = (1 + 2) ~mix~ (3 * 4);
+    local neg_lit_ok = 5 ~mix~ -1;
+    local cmp_ok: bool = 1 ~mix~ 2 == 12;
     _ = cmp_ok;
     n1 + n2 + f_wins + abs_u + ps + v_sum.x + chained + paren_ok + neg_lit_ok
 };
@@ -319,11 +319,11 @@ handle(x: int) -> int = x + 1;
 handle(x: int | #divByZero) -> int = 0;
 
 run(d: int) -> int = {
-    a: int = score({ x: 1, y: 2 });
-    b: int = score({ x: 1 });
-    c: int = score({ z: true });
+    local a: int = score({ x: 1, y: 2 });
+    local b: int = score({ x: 1 });
+    local c: int = score({ z: true });
     // Phase 1 picks `handle(x: int | #divByZero) -> int` WITHOUT bubbling `#divByZero`!
-    h: int = handle(10 div d);
+    local h: int = handle(10 div d);
     a + b + c + h
 };
 "#;
@@ -336,10 +336,10 @@ handle(x: int | #divByZero) -> int = 0;
 handle(x: int) -> int = x + 1;
 
 run(d: int) -> int = {
-    a: int = score({ x: 1, y: 2 });
-    b: int = score({ x: 1 });
-    c: int = score({ z: true });
-    h: int = handle(10 div d);
+    local a: int = score({ x: 1, y: 2 });
+    local b: int = score({ x: 1 });
+    local c: int = score({ z: true });
+    local h: int = handle(10 div d);
     a + b + c + h
 };
 "#;

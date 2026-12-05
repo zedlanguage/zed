@@ -201,25 +201,25 @@ struct Decl { line: int, name: Utf8String, expr: Expr }
 
 push_tok(st: [Expr], tok: Tok) -> [Expr] = match tok {
     #tadd -> {
-        n = st.len;
-        a = st[n - 2] else #outOfBounds -> #bad;
-        b = st[n - 1] else #outOfBounds -> #bad;
-        keep = max(0, n - 2);
+        local n = st.len;
+        local a = st[n - 2] else #outOfBounds -> #bad;
+        local b = st[n - 1] else #outOfBounds -> #bad;
+        local keep = max(0, n - 2);
         st.take(keep).push(#add(a, b))
     },
     #teq -> {
-        n = st.len;
-        a = st[n - 2] else #outOfBounds -> #bad;
-        b = st[n - 1] else #outOfBounds -> #bad;
-        keep = max(0, n - 2);
+        local n = st.len;
+        local a = st[n - 2] else #outOfBounds -> #bad;
+        local b = st[n - 1] else #outOfBounds -> #bad;
+        local keep = max(0, n - 2);
         st.take(keep).push(#eq(a, b))
     },
     #tcond -> {
-        n = st.len;
-        c = st[n - 3] else #outOfBounds -> #bad;
-        t = st[n - 2] else #outOfBounds -> #bad;
-        e = st[n - 1] else #outOfBounds -> #bad;
-        keep = max(0, n - 3);
+        local n = st.len;
+        local c = st[n - 3] else #outOfBounds -> #bad;
+        local t = st[n - 2] else #outOfBounds -> #bad;
+        local e = st[n - 1] else #outOfBounds -> #bad;
+        local keep = max(0, n - 3);
         st.take(keep).push(#cond(c, t, e))
     },
     #tbool(b) -> st.push(#bool(b)),
@@ -231,13 +231,13 @@ parse_rpn(toks: [Tok], i: int, st: [Expr]) -> [Expr] =
     if i >= toks.len {
         st
     } else {
-        tk = toks[i] else #outOfBounds -> #tnum(0);
+        local tk = toks[i] else #outOfBounds -> #tnum(0);
         parse_rpn(toks, i + 1, push_tok(st, tk))
     };
 
 parse_decl(line: int, name: Utf8String, eq_ok: bool, toks: [Tok]) -> Decl = {
-    st = parse_rpn(toks, 0, []);
-    expr = if eq_ok && st.len == 1 {
+    local st = parse_rpn(toks, 0, []);
+    local expr = if eq_ok && st.len == 1 {
         st[0] else #outOfBounds -> #bad
     } else {
         #bad
@@ -309,7 +309,7 @@ build_decls(raw: [(int, Utf8String, bool, [Tok])], i: int, acc: [Decl]) -> [Decl
     if i >= raw.len {{
         acc
     }} else {{
-        r = raw[i] else #outOfBounds -> (0, "", false, []);
+        local r = raw[i] else #outOfBounds -> (0, "", false, []);
         build_decls(raw, i + 1, acc.push(parse_decl(r[0], r[1], r[2], r[3])))
     }};
 
@@ -317,12 +317,12 @@ rest_lines(ds: [Decl], i: int, acc: [int]) -> [int] =
     if i >= ds.len {{
         acc
     }} else {{
-        d = ds[i] else #outOfBounds -> Decl(line: 0, name: "", expr: #bad);
+        local d = ds[i] else #outOfBounds -> Decl(line: 0, name: "", expr: #bad);
         rest_lines(ds, i + 1, acc.push(d.line))
     }};
 
 fold_group(ds: [Decl]) -> SymEntry = {{
-    d0 = ds[0] else #outOfBounds -> Decl(line: 0, name: "", expr: #bad);
+    local d0 = ds[0] else #outOfBounds -> Decl(line: 0, name: "", expr: #bad);
     if ds.len == 1 {{
         #one(d0)
     }} else {{
@@ -334,9 +334,9 @@ build_syms(grouped: Map(Utf8String, Map(int, Decl)), ks: [Utf8String], i: int, a
     if i >= ks.len {{
         acc
     }} else {{
-        k = ks[i] else #outOfBounds -> "";
-        bucket = grouped[k] else #notFound -> Map();
-        entry = fold_group(bucket.orderedValues);
+        local k = ks[i] else #outOfBounds -> "";
+        local bucket = grouped[k] else #notFound -> Map();
+        local entry = fold_group(bucket.orderedValues);
         build_syms(grouped, ks, i + 1, acc.set(k, entry))
     }};
 
@@ -344,7 +344,7 @@ init_ty(ks: [Utf8String], i: int, acc: Map(Utf8String, Ty)) -> Map(Utf8String, T
     if i >= ks.len {{
         acc
     }} else {{
-        k = ks[i] else #outOfBounds -> "";
+        local k = ks[i] else #outOfBounds -> "";
         init_ty(ks, i + 1, acc.set(k, #unknown))
     }};
 
@@ -352,9 +352,9 @@ step_ty(syms: Map(Utf8String, SymEntry), ks: [Utf8String], ty: Map(Utf8String, T
     if i >= ks.len {{
         next
     }} else {{
-        k = ks[i] else #outOfBounds -> "";
-        s = syms[k] else #notFound -> #collision((0, []));
-        t = match s {{
+        local k = ks[i] else #outOfBounds -> "";
+        local s = syms[k] else #notFound -> #collision((0, []));
+        local t = match s {{
             #one(d) -> infer(d.expr, ty),
             _ -> #error,
         }};
@@ -364,14 +364,14 @@ step_ty(syms: Map(Utf8String, SymEntry), ks: [Utf8String], ty: Map(Utf8String, T
 fix_ty(syms: Map(Utf8String, SymEntry), ks: [Utf8String], init: Map(Utf8String, Ty)) -> Map(Utf8String, Ty) =
     loop {{
         initial cur = init;
-        next = step_ty(syms, ks, cur, 0, Map());
+        local next = step_ty(syms, ks, cur, 0, Map());
         cur' = next;
         until cur' == cur;
     }}.cur;
 
 is_bound(syms: Map(Utf8String, SymEntry), x: Utf8String) -> bool =
     if x in syms {{
-        s = syms[x] else #notFound -> #collision((0, []));
+        local s = syms[x] else #notFound -> #collision((0, []));
         match s {{ #one(_) -> true, _ -> false }}
     }} else {{
         false
@@ -379,7 +379,7 @@ is_bound(syms: Map(Utf8String, SymEntry), x: Utf8String) -> bool =
 
 is_clean(syms: Map(Utf8String, SymEntry), ty: Map(Utf8String, Ty), x: Utf8String) -> bool =
     if is_bound(syms, x) {{
-        t = ty[x] else #notFound -> #error;
+        local t = ty[x] else #notFound -> #error;
         t != #error
     }} else {{
         false
@@ -389,8 +389,8 @@ collect_unbound(syms: Map(Utf8String, SymEntry), names: [Utf8String], i: int, ac
     if i >= names.len {{
         acc
     }} else {{
-        x = names[i] else #outOfBounds -> "";
-        next = if x not in syms {{ acc.push(x) }} else {{ acc }};
+        local x = names[i] else #outOfBounds -> "";
+        local next = if x not in syms {{ acc.push(x) }} else {{ acc }};
         collect_unbound(syms, names, i + 1, next)
     }};
 
@@ -398,8 +398,8 @@ count_unclean(syms: Map(Utf8String, SymEntry), ty: Map(Utf8String, Ty), names: [
     if i >= names.len {{
         acc
     }} else {{
-        x = names[i] else #outOfBounds -> "";
-        next = if is_clean(syms, ty, x) {{ acc }} else {{ acc + 1 }};
+        local x = names[i] else #outOfBounds -> "";
+        local next = if is_clean(syms, ty, x) {{ acc }} else {{ acc + 1 }};
         count_unclean(syms, ty, names, i + 1, next)
     }};
 
@@ -407,28 +407,28 @@ join_commas(xs: [Utf8String], i: int, acc: Utf8String) -> Utf8String =
     if i >= xs.len {{
         acc
     }} else {{
-        cur = xs[i] else #outOfBounds -> "";
-        next = if i == 0 {{ cur }} else {{ "${{acc}}, ${{cur}}" }};
+        local cur = xs[i] else #outOfBounds -> "";
+        local next = if i == 0 {{ cur }} else {{ "${{acc}}, ${{cur}}" }};
         join_commas(xs, i + 1, next)
     }};
 
 note_msg(cond: bool, msg: Utf8String) -> [Utf8String] = if cond {{ [msg] }} else {{ [] }};
 
 diags_of(syms: Map(Utf8String, SymEntry), ty: Map(Utf8String, Ty), d: Decl) -> [Utf8String] = {{
-    s = syms[d.name] else #notFound -> #collision((0, []));
-    mine = match s {{ #one(od) -> od.line == d.line, _ -> false }};
-    dup = match s {{
+    local s = syms[d.name] else #notFound -> #collision((0, []));
+    local mine = match s {{ #one(od) -> od.line == d.line, _ -> false }};
+    local dup = match s {{
         #collision(c) -> note_msg(d.line != c[0], "line ${{d.line}}: duplicate ${{d.name}} (first at line ${{c[0]}})"),
         _ -> [],
     }};
-    names = fv(d.expr);
-    ub = collect_unbound(syms, names, 0, []);
-    dt = ty[d.name] else #notFound -> #error;
-    cyc = note_msg(mine && dt == #unknown, "line ${{d.line}}: ${{d.name}} is cyclic");
-    mal = note_msg(d.expr == #bad, "line ${{d.line}}: malformed ${{d.name}}");
-    typ = note_msg(mine && d.expr != #bad && dt == #error && count_unclean(syms, ty, names, 0, 0) == 0,
+    local names = fv(d.expr);
+    local ub = collect_unbound(syms, names, 0, []);
+    local dt = ty[d.name] else #notFound -> #error;
+    local cyc = note_msg(mine && dt == #unknown, "line ${{d.line}}: ${{d.name}} is cyclic");
+    local mal = note_msg(d.expr == #bad, "line ${{d.line}}: malformed ${{d.name}}");
+    local typ = note_msg(mine && d.expr != #bad && dt == #error && count_unclean(syms, ty, names, 0, 0) == 0,
                    "line ${{d.line}}: type error in ${{d.name}}");
-    unb = note_msg(ub.len > 0, "line ${{d.line}}: unbound ${{join_commas(ub, 0, "")}}");
+    local unb = note_msg(ub.len > 0, "line ${{d.line}}: unbound ${{join_commas(ub, 0, "")}}");
     cyc ++ dup ++ mal ++ typ ++ unb
 }};
 
@@ -436,8 +436,8 @@ render_typings(ks: [Utf8String], ty: Map(Utf8String, Ty), i: int, acc: [Utf8Stri
     if i >= ks.len {{
         acc
     }} else {{
-        k = ks[i] else #outOfBounds -> "";
-        t = ty[k] else #notFound -> #error;
+        local k = ks[i] else #outOfBounds -> "";
+        local t = ty[k] else #notFound -> #error;
         render_typings(ks, ty, i + 1, acc.push("${{k}} : ${{ty_name(t)}}"))
     }};
 
@@ -445,19 +445,19 @@ render_all_diags(syms: Map(Utf8String, SymEntry), ty: Map(Utf8String, Ty), ds: [
     if i >= ds.len {{
         acc
     }} else {{
-        d = ds[i] else #outOfBounds -> Decl(line: 0, name: "", expr: #bad);
+        local d = ds[i] else #outOfBounds -> Decl(line: 0, name: "", expr: #bad);
         render_all_diags(syms, ty, ds, i + 1, acc ++ diags_of(syms, ty, d))
     }};
 
 main() -> [Utf8String] = {{
-    raw = [
+    local raw = [
         {raw_decls}
     ];
-    decls = build_decls(raw, 0, []);
-    grouped = decls.group(d -> d.name);
-    ks = grouped.keys;
-    syms = build_syms(grouped, ks, 0, Map());
-    ty = fix_ty(syms, ks, init_ty(ks, 0, Map()));
+    local decls = build_decls(raw, 0, []);
+    local grouped = decls.group(d -> d.name);
+    local ks = grouped.keys;
+    local syms = build_syms(grouped, ks, 0, Map());
+    local ty = fix_ty(syms, ks, init_ty(ks, 0, Map()));
     render_typings(ks, ty, 0, []) ++ render_all_diags(syms, ty, decls, 0, [])
 }};
 "#
@@ -564,7 +564,7 @@ fn workspace_custom_manifest_prelude_preserves_collections() -> TestRes {
         "main.zed",
         r#"
 main() -> int = {
-    m: Map(Utf8String, int) = Map().set("a", 19).set("b", 23);
+    local m: Map(Utf8String, int) = Map().set("a", 19).set("b", 23);
     get_or_zero(m, "a") + get_or_zero(m, "b") + get_or_zero(m, "missing")
 };
 "#,

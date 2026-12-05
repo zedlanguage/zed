@@ -149,7 +149,7 @@ fn links_and_jits_ufcs_infix_prelude_and_nested_expression_imports() {
     pkg.write("extra.zed", "bonus() -> int = 5;\n");
     let main_file = pkg.write(
         "main.zed",
-        "import std.prel.{prel_add};\nimport math.{inc, mix};\nmain() -> int {\n    a = (5.inc() ~mix~ 3) + (1 + 2).inc();\n    b = 1 + { import extra; extra.bonus() };\n    return prel_add(a + b);\n}\n",
+        "import std.prel.{prel_add};\nimport math.{inc, mix};\nmain() -> int {\n    local a = (5.inc() ~mix~ 3) + (1 + 2).inc();\n    local b = 1 + { import extra; extra.bonus() };\n    return prel_add(a + b);\n}\n",
     );
 
     // Pinning discovers and splices `@hash` onto both top-level AND nested expression imports!

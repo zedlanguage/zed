@@ -36,8 +36,8 @@ fn compiled_tier1_and_alpha_invariance_roundtrip() -> TestRes {
 offset = seed * 3;
 seed = 7;
 compute(alpha_in: int) -> int = {
-    step1 = alpha_in + offset;
-    step2 = step1 * 2;
+    local step1 = alpha_in + offset;
+    local step2 = step1 * 2;
     step2 - seed
 };
 main() -> int = compute(5);
@@ -46,8 +46,8 @@ main() -> int = compute(5);
 offset = seed * 3;
 seed = 7;
 compute(beta_in: int) -> int = {
-    first = beta_in + offset;
-    second = first * 2;
+    local first = beta_in + offset;
+    local second = first * 2;
     second - seed
 };
 main() -> int = compute(5);
@@ -95,12 +95,12 @@ main() -> int = compute(5);
 fn compiled_tier2_branch_else_versioned_read_and_loop_verified() -> TestRes {
     let src = r#"
 lookup_branch(xs: Vec(int), idx: int, flag: bool) -> int = {
-    picked = if flag {
+    local picked = if flag {
         xs[idx] else #outOfBounds -> 10
     } else {
         (xs[idx + 1] else #outOfBounds -> 20) + (12 div (idx + 1) else #divByZero -> 0)
     };
-    run = loop t {
+    local run = loop t {
         initial acc = picked;
         while t < 3;
         acc' = acc + t;

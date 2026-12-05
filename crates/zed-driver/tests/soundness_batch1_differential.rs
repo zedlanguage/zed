@@ -25,25 +25,25 @@ fail_owned(flag: bool) -> int | #err(Utf8String) =
 
 main() -> (int, int, int, int, int, int, int, int, int, int, int, int) = {
     // S2-07: constant-folded and dynamic Euclidean `div` + positive-modulus `mod` + prelude `gcd`.
-    c1 = 7 div -2;
-    c2 = -7 div -2;
-    c3 = -1 div 4;
-    d1 = id(7) div id(-2) else #divByZero -> -999;
-    d2 = id(-7) div id(-2) else #divByZero -> -999;
-    d3 = id(-1) div id(4) else #divByZero -> -999;
-    m_neg = (id(7) mod id(-2)) else #divByZero -> 99;
-    g = gcd(48, 18);
+    local c1 = 7 div -2;
+    local c2 = -7 div -2;
+    local c3 = -1 div 4;
+    local d1 = id(7) div id(-2) else #divByZero -> -999;
+    local d2 = id(-7) div id(-2) else #divByZero -> -999;
+    local d3 = id(-1) div id(4) else #divByZero -> -999;
+    local m_neg = (id(7) mod id(-2)) else #divByZero -> 99;
+    local g = gcd(48, 18);
 
     // S4-02: multi-binder `else #pair(a, b)` projects tuple elements `a: int`, `b: Utf8String`.
-    p = make_pair() else #pair(a, b) -> a + len(b);
+    local p = make_pair() else #pair(a, b) -> a + len(b);
 
     // S4-04: literal match over `int | Utf8String | #none` guards against atom propagation.
-    m5 = classify(5);
-    ms = classify("hi");
-    mn = classify(#none);
+    local m5 = classify(5);
+    local ms = classify("hi");
+    local mn = classify(#none);
 
     // S4-07: payloadless `else #err -> 0` on heap-carrying `#err(Utf8String)` drops with 0 RC leaks.
-    dropped = fail_owned(true) else #err -> 0;
+    local dropped = fail_owned(true) else #err -> 0;
 
     (c1, c2, c3, d1, d2, d3, m_neg, g, p, m5 + dropped, ms, mn)
 };

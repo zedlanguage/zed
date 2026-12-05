@@ -59,13 +59,13 @@ struct Point { import Base, x: int, y: int }
 struct Rect { w: int = 2, h: int = w * 3 }
 
 main() -> int = {
-    x = 7;
-    y = 9;
-    p1 = Point(y: 3, x: 2);
-    p2 = Point(x:, y:);
-    r1 = Rect();
-    r2 = Rect(w: 5);
-    lit = { a: 10, x: };
+    local x = 7;
+    local y = 9;
+    local p1 = Point(y: 3, x: 2);
+    local p2 = Point(x:, y:);
+    local r1 = Rect();
+    local r2 = Rect(w: 5);
+    local lit = { a: 10, x: };
     p1.id + p1.x + p1.y + p2.x + p2.y + r1.w + r1.h + r2.w + r2.h + lit.a + lit.x
 };
 "#;
@@ -83,15 +83,15 @@ lookup(flag: bool) -> Point | #notFound =
     if flag { Point(x: 11, y: 22) } else { #notFound };
 
 main() -> int = {
-    p = Point(x: 10, y: 20);
-    swapped = p with { x = p.y, y = p.x };
-    changed = swapped with { x = "ok" };
-    c = Circle(center: p, radius: 5);
-    c2 = c with { center.x = 1, center.y = 2, radius = 6 };
-    ok_x = lookup(true)?.x else #notFound -> 0;
-    miss_x = lookup(false)?.x else #notFound -> 99;
-    upd_miss = (lookup(false) with { x = 1 })?.x else #notFound -> 50;
-    upd_hit = (lookup(true) with { x = 42 })?.x else #notFound -> 0;
+    local p = Point(x: 10, y: 20);
+    local swapped = p with { x = p.y, y = p.x };
+    local changed = swapped with { x = "ok" };
+    local c = Circle(center: p, radius: 5);
+    local c2 = c with { center.x = 1, center.y = 2, radius = 6 };
+    local ok_x = lookup(true)?.x else #notFound -> 0;
+    local miss_x = lookup(false)?.x else #notFound -> 99;
+    local upd_miss = (lookup(false) with { x = 1 })?.x else #notFound -> 50;
+    local upd_hit = (lookup(true) with { x = 42 })?.x else #notFound -> 0;
     swapped.x + swapped.y + len(changed.x) + changed.y
         + c2.center.x + c2.center.y + c2.radius
         + ok_x + miss_x + upd_miss + upd_hit
@@ -116,21 +116,21 @@ score(r: { x: int }) -> int = 2;
 score(r: { x: int, y: int }) -> int = 3;
 
 main() -> int = {
-    v = Vec2(x: 3, y: 4);
-    scaled = v.scale(2);
-    summed = v ~add_v~ scaled;
-    n = summed.norm;
-    a = (-8).abs;
-    s1 = score(v);
-    s2 = score({ x: 5 });
-    s3 = score({ other: true });
-    cap = 10;
-    add_fn = v.adder();
-    mk = (dx: int) -> {
+    local v = Vec2(x: 3, y: 4);
+    local scaled = v.scale(2);
+    local summed = v ~add_v~ scaled;
+    local n = summed.norm;
+    local a = (-8).abs;
+    local s1 = score(v);
+    local s2 = score({ x: 5 });
+    local s3 = score({ other: true });
+    local cap = 10;
+    local add_fn = v.adder();
+    local mk = (dx: int) -> {
         _ = 1..=3;
         ({ cap:, v: v with { x = v.x + dx } })
     };
-    res = mk(5);
+    local res = mk(5);
     n + a + s1 + s2 + s3 + res.cap + res.v.x + res.v.y + add_fn(2)
 };
 "#;
@@ -152,11 +152,12 @@ fn closure_capture_edge_branches_cover_optional_subexprs_and_direct_api()
     let src = r#"
 may(flag: bool) -> int | #err = if flag { 1 } else { #err };
 demo(x: int, flag: bool) -> int = {
-    f = (k: int) -> {
+    local f = (k: int) -> {
         _ = 0..;
         if flag {
-            y = k + 1;
+            local y = k + 1;
             _ = (n: int) -> y + n;
+            print(k);
         };
         may(flag) else { x + k }
     };
@@ -169,7 +170,7 @@ demo(x: int, flag: bool) -> int = {
     );
 
     // Also exercise `compute_lambda_captures` directly with `has_this: false` and empty `binder_defs`.
-    let direct_src = "g(a: int) -> int = { h = (p: int) -> { b = p; _ = this; _ = (q: int) -> b + q; a }; h(1) };\n";
+    let direct_src = "g(a: int) -> int = { local h = (p: int) -> { local b = p; _ = this; _ = (q: int) -> b + q; a }; h(1) };\n";
     let mut interner = Interner::new();
     let parsed = parse_module(FileId(0), direct_src, &mut interner);
     let prelude = PreludeConfig::standard(&mut interner);
@@ -218,7 +219,7 @@ mk_any(k: int) -> int | #_ =
 try_pt(d: int) -> int = (Point(x: 10 div d, y: 2) else #divByZero -> Point(x: 7, y: 0)).x;
 
 try_pun(d: int) -> int = {
-    x = 10 div d;
+    local x = 10 div d;
     (Point(x:, y: 4) else #divByZero -> Point(x: 9, y: 0)).x
 };
 
@@ -228,21 +229,21 @@ two_err(k: int) -> int | #e1 | #e2 =
     if k == 0 { #e1 } else if k == 1 { #e2 } else { k };
 
 main() -> int = {
-    a = try_pt(0);
-    b = try_pt(2);
-    c = try_pun(0);
-    k_ok = KeepOk(x: mk_val(1), y: 10) else #divByZero -> KeepOk(x: 0, y: 0);
-    d = k_ok.x else #ok -> 11;
-    k_err = KeepOk(x: mk_val(0), y: 10) else #divByZero -> KeepOk(x: 13, y: 0);
-    e = k_err.x else #ok -> 0;
-    p_any = (Pure(x: mk_any(0)) else #boom -> Pure(x: 17) else { Pure(x: 0) }).x;
-    k_any_ok = KeepOkAny(x: mk_any(1), y: 1) else { KeepOkAny(x: 0, y: 0) };
-    f = k_any_ok.x else #ok -> 19;
-    k_any_err = KeepOkAny(x: mk_any(0), y: 1) else #boom -> KeepOkAny(x: 23, y: 0) else { KeepOkAny(x: 0, y: 0) };
-    g = k_any_err.x else #ok -> 0;
+    local a = try_pt(0);
+    local b = try_pt(2);
+    local c = try_pun(0);
+    local k_ok = KeepOk(x: mk_val(1), y: 10) else #divByZero -> KeepOk(x: 0, y: 0);
+    local d = k_ok.x else #ok -> 11;
+    local k_err = KeepOk(x: mk_val(0), y: 10) else #divByZero -> KeepOk(x: 13, y: 0);
+    local e = k_err.x else #ok -> 0;
+    local p_any = (Pure(x: mk_any(0)) else #boom -> Pure(x: 17) else { Pure(x: 0) }).x;
+    local k_any_ok = KeepOkAny(x: mk_any(1), y: 1) else { KeepOkAny(x: 0, y: 0) };
+    local f = k_any_ok.x else #ok -> 19;
+    local k_any_err = KeepOkAny(x: mk_any(0), y: 1) else #boom -> KeepOkAny(x: 23, y: 0) else { KeepOkAny(x: 0, y: 0) };
+    local g = k_any_err.x else #ok -> 0;
     // Multi-tag `OnlyTags` (#e1 | #e2) bubbling + top-level punned field `y:`.
-    p_two = Point(x: two_err(0), y: 1) else #e1 -> Point(x: 29, y: 0) else #e2 -> Point(x: 0, y: 0);
-    p_pun = Point(x: 3, y:);
+    local p_two = Point(x: two_err(0), y: 1) else #e1 -> Point(x: 29, y: 0) else #e2 -> Point(x: 0, y: 0);
+    local p_pun = Point(x: 3, y:);
     a + b + c + d + e + p_any + f + g + p_two.x + p_pun.y
 };
 "#;
@@ -254,17 +255,17 @@ main() -> int = {
     let src_with = r#"
 bump(p: { x: int }) = p with { x = p.x + 1 };
 pick_with(c: bool) -> int = {
-    r = if c { { x: 1, y: 2 } } else { { x: 10, z: 20 } };
+    local r = if c { { x: 1, y: 2 } } else { { x: 10, z: 20 } };
     (r with { x = 99 }).x
 };
 main() -> int = {
-    u1 = pick_with(true);
-    u2 = pick_with(false);
-    wide = bump({ x: 1, y: 42 });
+    local u1 = pick_with(true);
+    local u2 = pick_with(false);
+    local wide = bump({ x: 1, y: 42 });
     // Note: `wide` statically has `{ x: int }`, so verify `Term::RecordWith` preserves `y: 42`
     // directly on a union & nested record too.
-    nested = if true { { c: { a: 1, b: 2 }, tag: 3 } } else { { c: { a: 4, d: 5 }, tag: 6 } };
-    n2 = nested with { c.a = 10 };
+    local nested = if true { { c: { a: 1, b: 2 }, tag: 3 } } else { { c: { a: 4, d: 5 }, tag: 6 } };
+    local n2 = nested with { c.a = 10 };
     u1 + u2 + wide.x + n2.c.a + n2.tag
 };
 "#;

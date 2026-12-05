@@ -128,14 +128,14 @@ fn defect1_float_and_non_int_carriers_never_monotone_or_folded_constant() -> Tes
     let src = "\
         struct FRec { k: f64 }\n\
         f_checks(xs: [f64], rs: [FRec]) = {\n\
-            s_dbl = Set(1e308, 1.5e308).map(x -> x + x);\n\
-            s_rev = s_dbl.reverse().sort();\n\
-            f_sub = xs.map(x -> x - x);\n\
-            r_sort = rs.sortBy(r -> r.k).sortByDesc(r -> r.k + r.k);\n\
-            c_int = xs.map(x -> 42);\n\
-            c_neg = xs.map(x -> -1);\n\
-            c_bool = xs.map(x -> true);\n\
-            c_atom = xs.map(x -> #ok);\n\
+            local s_dbl = Set(1e308, 1.5e308).map(x -> x + x);\n\
+            local s_rev = s_dbl.reverse().sort();\n\
+            local f_sub = xs.map(x -> x - x);\n\
+            local r_sort = rs.sortBy(r -> r.k).sortByDesc(r -> r.k + r.k);\n\
+            local c_int = xs.map(x -> 42);\n\
+            local c_neg = xs.map(x -> -1);\n\
+            local c_bool = xs.map(x -> true);\n\
+            local c_atom = xs.map(x -> #ok);\n\
             (s_rev, f_sub, r_sort, c_int, c_neg, c_bool, c_atom)\n\
         };\n";
     let c = check(src);
@@ -173,16 +173,16 @@ fn defect1_float_and_non_int_carriers_never_monotone_or_folded_constant() -> Tes
 fn defect2_map_chained_slice_and_value_op_isolation() -> TestRes {
     let ok_src = "\
         ok_maps() = {\n\
-            s1 = Map((1, \"b\"), (2, \"a\")).sliceByKey(1..=2);\n\
-            s2 = s1.sliceByKey(1..=2);\n\
-            st = Map((1, \"b\"), (2, \"a\")).sliceByKey(1..=1);\n\
-            st2 = st.sliceByKey(1..=2);\n\
-            mw = s1.where(v -> v != \"\");\n\
-            mw2 = mw.sliceByKey(1..=2);\n\
-            md = discard(s1, v -> v != \"\");\n\
-            md2 = md.sliceByKey(1..=2);\n\
-            m2 = Map((\"a\", 1), (\"b\", 2)).map(v -> 7);\n\
-            m2s = m2.sliceByKey(\"a\", \"z\");\n\
+            local s1 = Map((1, \"b\"), (2, \"a\")).sliceByKey(1..=2);\n\
+            local s2 = s1.sliceByKey(1..=2);\n\
+            local st = Map((1, \"b\"), (2, \"a\")).sliceByKey(1..=1);\n\
+            local st2 = st.sliceByKey(1..=2);\n\
+            local mw = s1.where(v -> v != \"\");\n\
+            local mw2 = mw.sliceByKey(1..=2);\n\
+            local md = discard(s1, v -> v != \"\");\n\
+            local md2 = md.sliceByKey(1..=2);\n\
+            local m2 = Map((\"a\", 1), (\"b\", 2)).map(v -> 7);\n\
+            local m2s = m2.sliceByKey(\"a\", \"z\");\n\
             (s2, st2, mw2, md2, m2s)\n\
         };\n";
     let ok_c = check(ok_src);
@@ -208,14 +208,14 @@ fn defect2_map_chained_slice_and_value_op_isolation() -> TestRes {
 
     let bad_ov = "\
         f() = {\n\
-            s1 = Map((1, \"b\"), (2, \"a\")).sliceByKey(1..=2);\n\
-            arr = s1.orderedValues;\n\
-            r = s1.reverse();\n\
-            t = s1.take(2);\n\
-            d = s1.drop(1);\n\
-            sl = s1.slice(0..<2);\n\
-            fl = s1.filter(v -> v != \"\");\n\
-            bad = arr.sliceByKey(\"a\", \"z\");\n\
+            local s1 = Map((1, \"b\"), (2, \"a\")).sliceByKey(1..=2);\n\
+            local arr = s1.orderedValues;\n\
+            local r = s1.reverse();\n\
+            local t = s1.take(2);\n\
+            local d = s1.drop(1);\n\
+            local sl = s1.slice(0..<2);\n\
+            local fl = s1.filter(v -> v != \"\");\n\
+            local bad = arr.sliceByKey(\"a\", \"z\");\n\
             (r, t, d, sl, fl, bad)\n\
         };\n";
     let ov_c = check(bad_ov);
@@ -244,10 +244,10 @@ fn defect3_bare_slice_by_key_enforces_actual_sort_key_type() -> TestRes {
     let ok_src = format!(
         "{base}\
         ok_fn(xs: [int], flag: bool) = {{\n\
-            a = xs.sortBy(to_tag).sliceByKey(to_tag, \"a\", \"z\");\n\
-            b = xs.sortBy(is_pos).sliceByKey(is_pos, false, true);\n\
-            c = by_tag(xs).sliceByKey(to_tag, \"a\", \"z\");\n\
-            d = (if flag {{ xs.sortBy(to_tag) }} else {{ [] }}).sliceByKey(to_tag, \"a\", \"z\");\n\
+            local a = xs.sortBy(to_tag).sliceByKey(to_tag, \"a\", \"z\");\n\
+            local b = xs.sortBy(is_pos).sliceByKey(is_pos, false, true);\n\
+            local c = by_tag(xs).sliceByKey(to_tag, \"a\", \"z\");\n\
+            local d = (if flag {{ xs.sortBy(to_tag) }} else {{ [] }}).sliceByKey(to_tag, \"a\", \"z\");\n\
             (a, b, c, d)\n\
         }};\n"
     );
@@ -290,14 +290,14 @@ fn defect3_bare_slice_by_key_enforces_actual_sort_key_type() -> TestRes {
 fn defect4_control_stmt_lambdas_and_fallible_sort_callbacks() -> TestRes {
     let src = "\
         f(xs: [int], flag: bool) = {\n\
-            s = xs.sortBy(x -> x);\n\
-            s_if_ret = s.sortBy(x -> { if x == 0 { return 999; }; x });\n\
-            s_ret = s.sortBy(x -> { return -x; x });\n\
-            s_bind_ret = s.sortBy(x -> { _ = if x == 0 { return 999; } else { 0 }; x });\n\
-            m_ret = [1, 2, 3].map(x -> { if x == 2 { return -100; }; x });\n\
-            s_div_atom = s.sortBy(x -> { _ = 1 div x; x });\n\
-            cb = if flag { (x: int) -> x } else { #missing };\n\
-            s_fn_atom = [1].sortBy(cb);\n\
+            local s = xs.sortBy(x -> x);\n\
+            local s_if_ret = s.sortBy(x -> { if x == 0 { return 999; }; x });\n\
+            local s_ret = s.sortBy(x -> { return -x; x });\n\
+            local s_bind_ret = s.sortBy(x -> { _ = if x == 0 { return 999; } else { 0 }; x });\n\
+            local m_ret = [1, 2, 3].map(x -> { if x == 2 { return -100; }; x });\n\
+            local s_div_atom = s.sortBy(x -> { _ = 1 div x; x });\n\
+            local cb = if flag { (x: int) -> x } else { #missing };\n\
+            local s_fn_atom = [1].sortBy(cb);\n\
             (s_if_ret, s_ret, s_bind_ret, m_ret, s_div_atom, s_fn_atom)\n\
         };\n";
     let c = check(src);
@@ -364,16 +364,16 @@ fn defect5_compound_early_returns_and_param_dependent_callee_keys() -> TestRes {
         by_tuple_param(bs: [Box], k: (Box) -> int) = bs.sortBy(b -> (b.v, k(b)));\n\
         by_chunk(xs: [int]) = xs.sortBy(x -> x).chunkBy(x -> x);\n\
         driver(xs: [int], flag: bool, n: int, b: Box, bs: [Box]) = {\n\
-            s_bin = f_bin(xs, flag).sortBy(x -> x);\n\
-            s_guard = f_guard(xs, n).sortBy(x -> x);\n\
-            s_comp = f_compound(xs, flag, b).sortBy(x -> x);\n\
-            sw = if flag { sort_with(xs, x -> x) } else { sort_with(xs, x -> -x) };\n\
-            s_sw = sw.sortBy(x -> x);\n\
-            s_loc = local_fn_sort(xs, 1).sortBy(x -> x);\n\
-            s_top = by_top(xs).sortBy(top_key);\n\
-            s_tup = by_tuple(bs).sortBy(e -> ((e.v, e.v), e.v));\n\
-            s_tbad = by_tuple_param(bs, e -> e.v).sortBy(e -> e.v);\n\
-            s_chk = by_chunk(xs);\n\
+            local s_bin = f_bin(xs, flag).sortBy(x -> x);\n\
+            local s_guard = f_guard(xs, n).sortBy(x -> x);\n\
+            local s_comp = f_compound(xs, flag, b).sortBy(x -> x);\n\
+            local sw = if flag { sort_with(xs, x -> x) } else { sort_with(xs, x -> -x) };\n\
+            local s_sw = sw.sortBy(x -> x);\n\
+            local s_loc = local_fn_sort(xs, 1).sortBy(x -> x);\n\
+            local s_top = by_top(xs).sortBy(top_key);\n\
+            local s_tup = by_tuple(bs).sortBy(e -> ((e.v, e.v), e.v));\n\
+            local s_tbad = by_tuple_param(bs, e -> e.v).sortBy(e -> e.v);\n\
+            local s_chk = by_chunk(xs);\n\
             (s_bin, s_guard, s_comp, s_sw, s_loc, s_top, s_tup, s_tbad, s_chk)\n\
         };\n";
     let c = check(src);
@@ -413,11 +413,11 @@ fn defect6_user_preempted_methods_and_non_fn_intersection_slice_bounds() -> Test
         discard(xs: [int], n: int) -> [int] = [3, 1, 2];\n\
         keys(m: Map(int, int)) -> [int] = [3, 1, 2];\n\
         check_preempt(xs: [int]) = {\n\
-            s = xs.sortBy(x -> x);\n\
-            s_w = s.where(1).sortBy(x -> x);\n\
-            s_d = discard(s, 1).sortBy(x -> x);\n\
-            m = Map((1, 10), (2, 20));\n\
-            k_bad = m.keys.sliceByKey(1..=2);\n\
+            local s = xs.sortBy(x -> x);\n\
+            local s_w = s.where(1).sortBy(x -> x);\n\
+            local s_d = discard(s, 1).sortBy(x -> x);\n\
+            local m = Map((1, 10), (2, 20));\n\
+            local k_bad = m.keys.sliceByKey(1..=2);\n\
             (s_w, s_d, k_bad)\n\
         };\n";
     let pc = check(preempt_src);
@@ -437,8 +437,8 @@ fn defect6_user_preempted_methods_and_non_fn_intersection_slice_bounds() -> Test
         type Cross = ((int, bool) | (bool, int)) & ((int, true) | (bool, false));\n\
         type OverKey = ((int) -> int) & ((Utf8String) -> Utf8String);\n\
         check_inter(lo: Cross, hi: Cross, xs: [int], k: OverKey) = {\n\
-            sl = [lo].sliceByKey(lo, hi);\n\
-            sl_fn = xs.sortBy(k).sliceByKey(k, 1..=2);\n\
+            local sl = [lo].sliceByKey(lo, hi);\n\
+            local sl_fn = xs.sortBy(k).sliceByKey(k, 1..=2);\n\
             (sl, sl_fn)\n\
         };\n";
     let ic = check(inter_src);

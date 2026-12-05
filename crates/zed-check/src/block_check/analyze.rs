@@ -13,6 +13,7 @@ use crate::effects::{is_builtin_or_unresolved_callee, is_builtin_write_sink_name
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
 
+use super::branches::block_always_diverges;
 use super::diags::{
     BareExprInfo, UnmaskedBindingInfo, emit_multiple_bare_expressions, emit_unmasked_block_binding,
 };
@@ -45,6 +46,10 @@ pub(crate) fn finish_uniform_block(
             .or_else(|| single_bare_value_type(env, inputs, id))
             .unwrap_or(fallback);
     }
+    let block_diverges = block_always_diverges(env, inputs.ast, id, diverges);
+    if block_diverges {
+        env.blocks.diverging_exprs.insert(id);
+    }
     let scan = scan_block_items(env, inputs, id, raw_tail_ty);
     if scan.bare_exprs.len() >= 2 {
         emit_multiple_bare_expressions(
@@ -61,9 +66,15 @@ pub(crate) fn finish_uniform_block(
         return synthesize_form2_record(env, inputs.interner, id, &scan.exposed);
     }
     if scan.bare_exprs.is_empty() {
-        return record_form0_block(env, inputs, id, diverges, scan.has_loop_or_stream_effect);
+        return record_form0_block(
+            env,
+            inputs,
+            id,
+            block_diverges,
+            scan.has_loop_or_stream_effect,
+        );
     }
-    classify_bare_or_collapsed_block(env, inputs, id, &scan)
+    classify_bare_or_collapsed_block(env, inputs, id, &scan, block_diverges)
 }
 
 fn report_unmasked_block(
@@ -120,8 +131,10 @@ fn classify_bare_or_collapsed_block(
     inputs: &CheckInputs<'_>,
     id: ExprId,
     scan: &BlockScan,
+    diverges: bool,
 ) -> TypeId {
     let (bare_eid, _, bare_ty) = scan.bare_exprs[0];
+    let ret_ty = if diverges { env.arena.never } else { bare_ty };
     if let Some(sub_id) = bare_eid
         && matches!(
             inputs.ast.expr(sub_id),
@@ -132,7 +145,7 @@ fn classify_bare_or_collapsed_block(
         env.blocks
             .block_forms
             .insert(id, BlockForm::ExposedRecord(fields));
-        return bare_ty;
+        return ret_ty;
     }
     let form = if scan.has_local_bind {
         BlockForm::MaskedBareExpr
@@ -140,7 +153,7 @@ fn classify_bare_or_collapsed_block(
         BlockForm::BareExpr
     };
     env.blocks.block_forms.insert(id, form);
-    bare_ty
+    ret_ty
 }
 
 fn synthesize_form2_record(
@@ -219,12 +232,20 @@ fn scan_stmt(env: &mut TypeEnv, inputs: &CheckInputs<'_>, sid: StmtId, scan: &mu
     };
     let sspan = inputs.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
     match stmt {
-        Stmt::Bind { local, targets, .. } => {
+        Stmt::Bind {
+            local,
+            targets,
+            value,
+            ..
+        } => {
             scan_bind_targets(env, inputs.interner, *local, targets, sspan, true, scan);
+            if expr_has_loop_or_stream_effect(env, inputs, *value) {
+                scan.has_loop_or_stream_effect = true;
+            }
         }
         Stmt::IndexedDef { name, .. } => {
             let ty = lookup_local_binding_type(env, *name, sspan);
-            scan.exposed.push((*name, sspan, ty, false));
+            scan.exposed.push((*name, sspan, ty, true));
         }
         Stmt::Return(vs) => {
             let (expr_id, expr_span, ty) = return_stmt_value(env, inputs, vs, sspan);
@@ -248,8 +269,10 @@ fn scan_stmt(env: &mut TypeEnv, inputs: &CheckInputs<'_>, sid: StmtId, scan: &mu
                 scan.has_loop_or_stream_effect = true;
             }
         }
-        Stmt::Break | Stmt::Error => scan.has_loop_or_stream_effect = true,
-        Stmt::Decl(_) | Stmt::Initial { .. } | Stmt::While(_) | Stmt::Until(_) => {}
+        Stmt::Break | Stmt::While(_) | Stmt::Until(_) | Stmt::Error => {
+            scan.has_loop_or_stream_effect = true;
+        }
+        Stmt::Decl(_) | Stmt::Initial { .. } => {}
     }
 }
 

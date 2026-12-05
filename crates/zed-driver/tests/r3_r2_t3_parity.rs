@@ -45,9 +45,9 @@ fn assert_4way(tag: &str, source: &str, expected: &str) -> Result<OracleReport, 
 fn wildcard_any_and_neg_type_failure_atoms_4way_parity() -> TestRes {
     // 1. Rejects unhandled `Any` and `!int` wildcard discards in `-> int`.
     for bad_src in [
-        "produce(f: bool) -> Any = if f { #boom } else { \"ok\" };\nmain() -> int = { x: Any = produce(true); _ = x; 0 };\n",
-        "produce(f: bool) -> !int = if f { #boom } else { \"ok\" };\nmain() -> int = { x: !int = produce(true); x; 0 };\n",
-        "produce(f: bool) -> Any = if f { #boom } else { 7 };\nmain() -> int = { a, _ = (1, produce(true)); a };\n",
+        "produce(f: bool) -> Any = if f { #boom } else { \"ok\" };\nmain() -> int = { local x: Any = produce(true); _ = x; 0 };\n",
+        "produce(f: bool) -> !int = if f { #boom } else { \"ok\" };\nmain() -> int = { local x: !int = produce(true); _ = x; 0 };\n",
+        "produce(f: bool) -> Any = if f { #boom } else { 7 };\nmain() -> int = { local a, _ = (1, produce(true)); a };\n",
     ] {
         let unit = compile_source("bad_wild.zed", bad_src, CompileConfig::default())?;
         assert!(
@@ -63,11 +63,11 @@ mk_any(fail: bool) -> Any = if fail { #boom } else { "hello" };
 mk_neg(fail: bool) -> !int = if fail { #zap } else { "world" };
 
 run_wild(f1: bool, f2: bool, f3: bool) -> int | #_ = {
-    x: Any = mk_any(f1);
+    local x: Any = mk_any(f1);
     _ = x;
-    y: !int = mk_neg(f2);
-    y;
-    a, _ = (40, mk_any(f3));
+    local y: !int = mk_neg(f2);
+    _ = y;
+    local a, _ = (40, mk_any(f3));
     a + 2
 };
 
@@ -111,15 +111,15 @@ main() -> int | #a | #b | #errs(Any) = Seq(10, #a, #b, 20).rangeSummary(1, 3);
     // 2. Empty `rangeSummary(0, 0)` on all-atom `PamSeq` for `f64` (`-0.0`), `int` (`0`), `rat` (`0/1`).
     let empty_id_src = r#"
 sum_f64() -> f64 | #na = {
-    xs: [f64 | #na] = Seq(#na, #na, #na);
+    local xs: [f64 | #na] = Seq(#na, #na, #na);
     xs.rangeSummary(0, 0)
 };
 sum_int() -> int | #na = {
-    xs: [int | #na] = Seq(#na, #na);
+    local xs: [int | #na] = Seq(#na, #na);
     xs.rangeSummary(0, 0)
 };
 sum_rat() -> rat | #na = {
-    xs: [rat | #na] = Seq(#na, #na);
+    local xs: [rat | #na] = Seq(#na, #na);
     xs.rangeSummary(0, 0)
 };
 sum_pure_atoms() -> Any = Seq(#na, #nb).rangeSummary(0, 0);
@@ -145,10 +145,10 @@ fn map_sort_by_chunk_by_and_slice_by_key_4way_parity() -> TestRes {
     let map_kv_src = r#"
 sort_key(k: int, v: int) -> int = k + v * 10;
 main() -> ([int], [int], [[int]]) = {
-    m = Map((100, 3), (200, 1), (300, 2));
-    up_seq = m.sortBy(sort_key);
-    down_seq = m.sortByDesc(sort_key);
-    chunks = m.chunkBy((k, _v) -> if k < 250 { 0 } else { 1 });
+    local m = Map((100, 3), (200, 1), (300, 2));
+    local up_seq = m.sortBy(sort_key);
+    local down_seq = m.sortByDesc(sort_key);
+    local chunks = m.chunkBy((k, _v) -> if k < 250 { 0 } else { 1 });
     (up_seq, down_seq, chunks)
 };
 "#;
@@ -164,25 +164,25 @@ main() -> ([int], [int], [[int]]) = {
 kf(x: int) -> int | #divByZero = 100 div x;
 
 fallible_seq(z: bool) -> ([int] | #divByZero, [int] | #divByZero) = {
-    xs = Seq(10, 5, 2).sortBy(kf) else #divByZero -> [];
-    ok_part = xs.sliceByKey(kf, 15..=60);
-    one_elem = if z { [0] } else { [2] };
-    fail_part = one_elem.sliceByKey(x -> 100 div x, 10..=60);
+    local xs = Seq(10, 5, 2).sortBy(kf) else #divByZero -> [];
+    local ok_part = xs.sliceByKey(kf, 15..=60);
+    local one_elem = if z { [0] } else { [2] };
+    local fail_part = one_elem.sliceByKey(x -> 100 div x, 10..=60);
     (ok_part, fail_part)
 };
 
 pvec_and_range() -> ([int], [int], [int]) = {
-    pv = [10, 20, 30, 40, 50].sliceByKey(20..=40);
-    r1 = (10..=50).sliceByKey(22..<25);
-    r2 = (10..=50).sliceByKey(x -> x, 30..=33);
+    local pv = [10, 20, 30, 40, 50].sliceByKey(20..=40);
+    local r1 = (10..=50).sliceByKey(22..<25);
+    local r2 = (10..=50).sliceByKey(x -> x, 30..=33);
     (pv, r1, r2)
 };
 
 map_and_set_slices() -> (Map(Utf8String, int), Set(int), Map(int, int)) = {
-    m = Map(("a", 1), ("b", 2), ("c", 3), ("d", 4));
-    m_id = m.sliceByKey((k, _v) -> k, "b", "c");
-    s = Set(10, 20, 30, 40).sliceByKey(x -> x, 15..=35);
-    m_bare = Map((1, 10), (2, 20), (3, 30), (4, 40)).sliceByKey(2..=3);
+    local m = Map(("a", 1), ("b", 2), ("c", 3), ("d", 4));
+    local m_id = m.sliceByKey((k, _v) -> k, "b", "c");
+    local s = Set(10, 20, 30, 40).sliceByKey(x -> x, 15..=35);
+    local m_bare = Map((1, 10), (2, 20), (3, 30), (4, 40)).sliceByKey(2..=3);
     (m_id, s, m_bare)
 };
 
@@ -229,28 +229,28 @@ fn boundary_heap_keys_and_discard_top_down_depth3_4way_parity() -> TestRes {
     //    `Map.where`, `[T].filter`, `Set.filter`, and multi-level `discardTopDown` (`live_objects == 0`!).
     let boundary_heap_src = r#"
 main() -> (int | Utf8String, [int] | int, [Utf8String | int], Utf8String | Map(int, int | Utf8String)) = {
-    k_str = "heap_" ++ "key_alpha";
-    m_str = Map((k_str, 99), ("drop_me", -1)).where(v -> if v > 0 { #boundary } else { false });
-    v_str = m_str["heap_key_alpha"] else #notFound -> 0;
+    local k_str = "heap_" ++ "key_alpha";
+    local m_str = Map((k_str, 99), ("drop_me", -1)).where(v -> if v > 0 { #boundary } else { false });
+    local v_str = m_str["heap_key_alpha"] else #notFound -> 0;
 
-    k_arr = [10, 20, 30];
-    m_arr = Map((k_arr, 7)).where(_v -> #boundary);
-    v_arr = m_arr[[10, 20, 30]] else #notFound -> 0;
+    local k_arr = [10, 20, 30];
+    local m_arr = Map((k_arr, 7)).where(_v -> #boundary);
+    local v_arr = m_arr[[10, 20, 30]] else #notFound -> 0;
 
-    arr_filt = ["keep_str", "turn_idx"].filter(s -> if s == "keep_str" { true } else { #boundary });
+    local arr_filt = ["keep_str", "turn_idx"].filter(s -> if s == "keep_str" { true } else { #boundary });
 
-    nested: Map(Utf8String, Map(int, Utf8String)) = Map(
+    local nested: Map(Utf8String, Map(int, Utf8String)) = Map(
         ("outer_hit", Map((1, "x"))),
         ("outer_desc", Map((77, "leaf_boundary"), (88, "leaf_keep"))),
     );
-    td = discardTopDown(nested, (k, _v) ->
+    local td = discardTopDown(nested, (k, _v) ->
         if k == "outer_hit" || k == ("outer_desc", 77) {
             #boundary
         } else {
             true
         }
     );
-    td_hit = td["outer_hit"] else #notFound -> "missing";
+    local td_hit = td["outer_hit"] else #notFound -> "missing";
 
     (v_str, v_arr, arr_filt, td_hit)
 };
@@ -272,23 +272,23 @@ main() -> (int | Utf8String, [int] | int, [Utf8String | int], Utf8String | Map(i
     //    and depth-3 `Range(int)` / `Set(int)` conversion 4-way!
     let td_depth3_src = r#"
 main() -> (int, [int | #err], int) = {
-    allow1 = Map((1, 1));
-    allow2 = Map(((1, 10), 1));
-    nested2: Map(int, Map(int, int)) = Map((1, Map((10, 5), (20, 6))));
-    out2 = discardTopDown(nested2, (k, _v) -> (k in allow1) || (k in allow2));
-    inner2 = out2[1] else #notFound -> Map();
+    local allow1 = Map((1, 1));
+    local allow2 = Map(((1, 10), 1));
+    local nested2: Map(int, Map(int, int)) = Map((1, Map((10, 5), (20, 6))));
+    local out2 = discardTopDown(nested2, (k, _v) -> (k in allow1) || (k in allow2));
+    local inner2 = out2[1] else #notFound -> Map();
 
-    with_arr: Map(int, [int | #err]) = Map((1, [10, #err]), (2, []));
-    out_arr = discardTopDown(with_arr, (k, _v) -> k == 1);
-    kept_arr = out_arr[1] else #notFound -> [];
+    local with_arr: Map(int, [int | #err]) = Map((1, [10, #err]), (2, []));
+    local out_arr = discardTopDown(with_arr, (k, _v) -> k == 1);
+    local kept_arr = out_arr[1] else #notFound -> [];
 
-    d3_rng: Map(int, Map(int, Range(int))) = Map((1, Map((2, 10..=12))));
-    out_d3 = discardTopDown(d3_rng, (k, _v) -> k != (1, 2, 11));
-    m_l1 = out_d3[1] else #notFound -> Map();
-    m_l2 = m_l1[2] else #notFound -> Map();
-    v10 = m_l2[10] else #notFound -> 0;
-    v11 = m_l2[11] else #notFound -> 0;
-    v12 = m_l2[12] else #notFound -> 0;
+    local d3_rng: Map(int, Map(int, Range(int))) = Map((1, Map((2, 10..=12))));
+    local out_d3 = discardTopDown(d3_rng, (k, _v) -> k != (1, 2, 11));
+    local m_l1 = out_d3[1] else #notFound -> Map();
+    local m_l2 = m_l1[2] else #notFound -> Map();
+    local v10 = m_l2[10] else #notFound -> 0;
+    local v11 = m_l2[11] else #notFound -> 0;
+    local v12 = m_l2[12] else #notFound -> 0;
 
     (inner2.len, kept_arr, v10 * 100 + v11 * 10 + v12)
 };
@@ -315,7 +315,7 @@ fn homogeneous_union_len_and_any_wire_tag_oracle_normalization_4way() -> TestRes
     // 1. Homogeneous union `.len` / `len(...)` 4-way parity:
     let union_len_src = r#"
 run_scan_len(d: int) -> int = {
-    ys = [10, 20, 30].scan(0, (a, x) -> a + (x div d)) else #divByZero -> [99];
+    local ys = [10, 20, 30].scan(0, (a, x) -> a + (x div d)) else #divByZero -> [99];
     ys.len * 10 + len(ys)
 };
 main() -> (int, int) = (run_scan_len(2), run_scan_len(0));
@@ -406,11 +406,11 @@ fn set_equals_identity_map_4way_parity() -> TestRes {
     // verifying `live_objects() == 0` across all 4 tiers.
     let heap_set_map_src = r#"
 main() -> (bool, int, Map(int, Any)) = {
-    s = Set("a", "b");
-    m = Map(("a", "a"), ("b", "b"));
-    eq = s == m;
-    v = Map((s, 7))[m] else #notFound -> 0;
-    d = Map((9, s)).diff(Map((9, m)));
+    local s = Set("a", "b");
+    local m = Map(("a", "a"), ("b", "b"));
+    local eq = s == m;
+    local v = Map((s, 7))[m] else #notFound -> 0;
+    local d = Map((9, s)).diff(Map((9, m)));
     (eq, v, d)
 };
 "#;
@@ -433,9 +433,9 @@ by_not_tuple(m: Map(int, int | Map(int, int))) -> Map(int, int | Map(int, int)) 
 by_keys(m: Map(int, int | Map(int, int))) -> Map(int, int | Map(int, int)) =
     discardTopDown(m, (k, _v) -> k == 1 || k == 2);
 main() -> (bool, Map(int, int | Map(int, int))) = {
-    m: Map(int, int | Map(int, int)) = Map((1, Map((2, 3))), (2, 9));
-    a = by_not_tuple(m);
-    b = by_keys(m);
+    local m: Map(int, int | Map(int, int)) = Map((1, Map((2, 3))), (2, 9));
+    local a = by_not_tuple(m);
+    local b = by_keys(m);
     (a == b, a)
 };
 "#;
@@ -449,9 +449,9 @@ main() -> (bool, Map(int, int | Map(int, int))) = {
     //    to `zed-kernel`, producing a `Map` when child entries change.
     let set_td_src = r#"
 main() -> (Map(Map(int, int), Map(int, int)), Map(int, int)) = {
-    s = Set(Map((1, 10), (2, 20)));
-    a = s.discardTopDown((_k, v) -> v != 20);
-    b = Set(1, 2, 3).discardTopDown(x -> x > 1);
+    local s = Set(Map((1, 10), (2, 20)));
+    local a = s.discardTopDown((_k, v) -> v != 20);
+    local b = Set(1, 2, 3).discardTopDown(x -> x > 1);
     (a, b)
 };
 "#;
@@ -466,7 +466,7 @@ main() -> (Map(Map(int, int), Map(int, int)), Map(int, int)) = {
 run(m: Map(int, Range(int) | #err)) -> Map(int, (int ->? int) | #err) =
     discardTopDown(m, (k, _v) -> k != (1, 1));
 main() -> Map(int, (int ->? int) | #err) = {
-    m: Map(int, Range(int) | #err) = Map((1, 1..=3), (2, #err));
+    local m: Map(int, Range(int) | #err) = Map((1, 1..=3), (2, #err));
     run(m)
 };
 "#;
@@ -491,27 +491,27 @@ fn wildcard_tuple_inter_diff_mu_any_neg_4way_parity() -> TestRes {
     let cases = [
         (
             "wild_tuple_inter",
-            "f(x: ((int, int | #boom) & (int, Any))) -> int | #boom = { a, _ = x; a };\nmain() -> int | #boom = f((42, #boom));\n",
+            "f(x: ((int, int | #boom) & (int, Any))) -> int | #boom = { local a, _ = x; a };\nmain() -> int | #boom = f((42, #boom));\n",
         ),
         (
             "wild_tuple_diff",
-            "f(x: ((int, int | #boom) \\ (bool, bool))) -> int | #boom = { a, _ = x; a };\nmain() -> int | #boom = f((42, #boom));\n",
+            "f(x: ((int, int | #boom) \\ (bool, bool))) -> int | #boom = { local a, _ = x; a };\nmain() -> int | #boom = f((42, #boom));\n",
         ),
         (
             "wild_tuple_mu",
-            "type RecPair = (int, int | #boom) | (int, RecPair);\nf(x: RecPair) -> int | #boom = { a, _ = x; a };\nmain() -> int | #boom = f((42, #boom));\n",
+            "type RecPair = (int, int | #boom) | (int, RecPair);\nf(x: RecPair) -> int | #boom = { local a, _ = x; a };\nmain() -> int | #boom = f((42, #boom));\n",
         ),
         (
             "wild_tuple_neg_inter",
-            "f(x: ((int, int | #boom) & !(bool, bool))) -> int | #boom = { a, _ = x; a };\nmain() -> int | #boom = f((42, #boom));\n",
+            "f(x: ((int, int | #boom) & !(bool, bool))) -> int | #boom = { local a, _ = x; a };\nmain() -> int | #boom = f((42, #boom));\n",
         ),
         (
             "wild_tuple_any_slot",
-            "f(x: (int, Any)) -> int | #_ = { a, _ = x; a };\nmain() -> int | #_ = f((42, #boom));\n",
+            "f(x: (int, Any)) -> int | #_ = { local a, _ = x; a };\nmain() -> int | #_ = f((42, #boom));\n",
         ),
         (
             "wild_tuple_neg_slot",
-            "f(x: (int, !int)) -> int | #_ = { a, _ = x; a };\nmain() -> int | #_ = f((42, #boom));\n",
+            "f(x: (int, !int)) -> int | #_ = { local a, _ = x; a };\nmain() -> int | #_ = f((42, #boom));\n",
         ),
     ];
     for (tag, src) in cases {
@@ -540,7 +540,7 @@ fn r4_03_full_signed_i64_range_slice_by_key_4way_parity() -> TestRes {
         ),
         (
             "empty_array_slice_by_key_4way",
-            "main() -> [int] = { xs: [int] = []; xs.sliceByKey(x -> x, 1..=3) };\n",
+            "main() -> [int] = { local xs: [int] = []; xs.sliceByKey(x -> x, 1..=3) };\n",
             "array:[]",
         ),
         (
@@ -575,7 +575,7 @@ fn r4_03_full_signed_i64_range_slice_by_key_4way_parity() -> TestRes {
         ),
         (
             "pvec_desc_open_and_bounded_slice_4way",
-            "main() -> ([int], [int]) = { xs = [30, 20, 10].sortByDesc(x -> x); (xs.sliceByKey(20..), xs.sliceByKey(15..=25)) };\n",
+            "main() -> ([int], [int]) = { local xs = [30, 20, 10].sortByDesc(x -> x); (xs.sliceByKey(20..), xs.sliceByKey(15..=25)) };\n",
             "tuple:(array:[int:30,int:20],array:[int:20])",
         ),
         (

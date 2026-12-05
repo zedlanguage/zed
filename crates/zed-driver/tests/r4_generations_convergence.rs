@@ -136,12 +136,12 @@ fn corpus27_parent_chain_convergence_and_surface_gen_pipeline() -> TestResult {
 up(par: Vec(int), v: int) -> int = par[v] else #outOfBounds -> v;
 
 root_rec(par: Vec(int), v: int) -> int = {
-    p = up(par, v);
+    local p = up(par, v);
     if p == v { v } else { root_rec(par, p) }
 };
 
 depth_rec(par: Vec(int), v: int) -> int = {
-    p = up(par, v);
+    local p = up(par, v);
     if p == v { 0 } else { 1 + depth_rec(par, p) }
 };
 
@@ -157,13 +157,13 @@ jump_step(cur: Vec(int), i: int, n: int, acc: Vec(int)) -> Vec(int) =
     if i >= n {
         acc
     } else {
-        p = cur[i] else #outOfBounds -> i;
-        gp = cur[p] else #outOfBounds -> p;
+        local p = cur[i] else #outOfBounds -> i;
+        local gp = cur[p] else #outOfBounds -> p;
         jump_step(cur, i + 1, n, acc.push(gp))
     };
 
 pointer_jump(par: Vec(int), rounds: int) -> Vec(int) = {
-    sim = loop t {
+    local sim = loop t {
         while t < rounds;
         initial cur = par;
         cur' = jump_step(cur, 0, cur.len, []);
@@ -175,17 +175,17 @@ check_all(par: Vec(int), roots_pj: Vec(int), v: int, n: int, out: Vec(int)) -> V
     if v >= n {
         out
     } else {
-        rr = root_rec(par, v);
-        rf = root_fix(par, v);
-        rj = roots_pj[v] else #outOfBounds -> -1;
-        d = depth_rec(par, v);
-        tag = if rr == rf && rr == rj { rr * 10 + d } else { -999 };
+        local rr = root_rec(par, v);
+        local rf = root_fix(par, v);
+        local rj = roots_pj[v] else #outOfBounds -> -1;
+        local d = depth_rec(par, v);
+        local tag = if rr == rf && rr == rj { rr * 10 + d } else { -999 };
         check_all(par, roots_pj, v + 1, n, out.push(tag))
     };
 
 main() -> Vec(int) = {
-    par = [0, 0, 1, 2, 1, 5, 5, 6, 7];
-    roots_pj = pointer_jump(par, 4);
+    local par = [0, 0, 1, 2, 1, 5, 5, 6, 7];
+    local roots_pj = pointer_jump(par, 4);
     check_all(par, roots_pj, 0, 9, [])
 };
 "#;
@@ -209,7 +209,7 @@ sum_chain(xs: Chain) -> int =
     });
 
 spell_counted_loop(n: int) -> int = {
-    sim = loop t {
+    local sim = loop t {
         while t < n;
         initial s = 0;
         s' = s + t + 1;
@@ -218,7 +218,7 @@ spell_counted_loop(n: int) -> int = {
 };
 
 spell_fixpoint_until(n: int) -> int = {
-    sim = loop {
+    local sim = loop {
         initial i = 0;
         initial s = 0;
         i' = i + 1;
@@ -229,7 +229,7 @@ spell_fixpoint_until(n: int) -> int = {
 };
 
 spell_chain_fold(n: int) -> int = {
-    mk = loop t {
+    local mk = loop t {
         while t < n;
         initial c: Chain = #nil;
         c' = #cons(t + 1, c);
@@ -265,7 +265,7 @@ main() -> (int, int, int) = (spell_counted_loop(12), spell_fixpoint_until(12), s
     //        semantically to the same 4-way result.
     let spell_a = r#"
 walk(v0: int) -> int = {
-    sim = loop t {
+    local sim = loop t {
         while t < 8;
         initial v = v0;
         local next_v = if v > 0 { v - 1 } else { 0 };
@@ -276,7 +276,7 @@ walk(v0: int) -> int = {
 "#;
     let spell_b = r#"
 walk(start_node: int) -> int = {
-    run = loop step {
+    local run = loop step {
         while step < 8;
         initial v = start_node;
         local cand = if v > 0 { v - 1 } else { 0 };
@@ -287,7 +287,7 @@ walk(start_node: int) -> int = {
 "#;
     let spell_until = r#"
 walk(v0: int) -> int = {
-    sim = loop {
+    local sim = loop {
         initial v = v0;
         local next_v = if v > 0 { v - 1 } else { 0 };
         v' = next_v;
@@ -324,7 +324,7 @@ walk(v0: int) -> int = {
     {
         let lookback_src = r#"
 fib_lookback(n: int) = {
-    walk = loop t {
+    local walk = loop t {
         initial p = 1;
         initial walk::frames[-2].p = 0;
         while t < n;
@@ -353,7 +353,7 @@ fixpoint_walk(v0: int) -> int =
     }.v;
 
 sim_with_features(n: int) = {
-    sim = loop t {
+    local sim = loop t {
         while t < n;
         initial a = 1;
         initial keep = 7 with carryForward;
@@ -361,7 +361,7 @@ sim_with_features(n: int) = {
         a' = a + 1;
         if t == 3 { keep' = keep + 1; };
     };
-    recent = sim::frames with bound(4);
+    local recent = sim::frames with bound(4);
     (sim.a, sim.keep, sim::len, recent)
 };
 "#;
@@ -637,7 +637,7 @@ fn corpus27_three_parent_chain_spellings_converge_to_byte_identical_optimized_zi
     let d_tail = run_case(
         "tail_rec",
         ConvergeKind::TailRecFixpoint,
-        "{ p = up(par, v); if p == v { v } else { walk(par, p) } }",
+        "{ local p = up(par, v); if p == v { v } else { walk(par, p) } }",
         None,
         "int:0",
     )?;
@@ -666,7 +666,7 @@ fn corpus27_three_parent_chain_spellings_converge_to_byte_identical_optimized_zi
 
     // Family B: 2 distinct bounded `par.len`-step spellings -> byte-identical canonical bounded `Gamma+Theta`!
     let counted_body = "loop t { while t < par.len; initial cur = v; cur' = up(par, cur); }.cur";
-    let indexed_body = "{ n = par.len; local anc[k in 1..=n] = up(par, anc[k - 1]) with anc[0] = v; anc[n] else #notFound -> v }";
+    let indexed_body = "{ local n = par.len; local anc[k in 1..=n] = up(par, anc[k - 1]) with anc[0] = v; anc[n] else #notFound -> v }";
     let d_counted = run_case(
         "counted_loop",
         ConvergeKind::BoundedAncestorLoop,
@@ -713,12 +713,12 @@ fn corpus27_three_parent_chain_spellings_converge_to_byte_identical_optimized_zi
     // Same-module per-function convergence (`alpha_hash_func` equality within BOTH families).
     let combined_src = format!(
         "{helper}\n\
-         root_rec(par: Vec(int), v: int) -> int = {{ p = up(par, v); if p == v {{ v }} else {{ root_rec(par, p) }} }};\n\
+         root_rec(par: Vec(int), v: int) -> int = {{ local p = up(par, v); if p == v {{ v }} else {{ root_rec(par, p) }} }};\n\
          root_fix(par: Vec(int), v: int) -> int = loop {{ initial cur = v; cur' = up(par, cur); until cur' == cur; }}.cur;\n\
          root_brk(par: Vec(int), v: int) -> int = loop {{ initial cur = v; p = up(par, cur); if p == cur {{ break; }}; cur' = p; }}.cur;\n\
          root_cnt(par: Vec(int), v: int) -> int = {counted_body};\n\
          root_idx(par: Vec(int), v: int) -> int = {indexed_body};\n\
-         main() -> (int, int, int, int, int) = {{ par = [0, 0, 1, 2, 1, 5, 5, 6, 7]; (root_rec(par, 8), root_fix(par, 8), root_brk(par, 8), root_cnt(par, 8), root_idx(par, 8)) }};\n"
+         main() -> (int, int, int, int, int) = {{ local par = [0, 0, 1, 2, 1, 5, 5, 6, 7]; (root_rec(par, 8), root_fix(par, 8), root_brk(par, 8), root_cnt(par, 8), root_idx(par, 8)) }};\n"
     );
     assert_4way_parity(
         "r4_c27_same_mod",
@@ -749,7 +749,7 @@ fn corpus27_three_parent_chain_spellings_converge_to_byte_identical_optimized_zi
     // Negative control 1: semantically distinct helper body MUST produce a distinct canonical digest!
     let diff_src = r#"
 up(par: Vec(int), v: int) -> int = if v <= 0 { 0 } else { par[v - 1] else #outOfBounds -> v };
-walk(par: Vec(int), v: int) -> int = { p = up(par, v); if p == v { v } else { walk(par, p) } };
+walk(par: Vec(int), v: int) -> int = { local p = up(par, v); if p == v { v } else { walk(par, p) } };
 main() -> int = walk([0, 0, 1, 2, 1, 5, 5, 6, 7], 3);
 "#;
     let du = compile_source("case.zed", diff_src, CompileConfig::default())?;

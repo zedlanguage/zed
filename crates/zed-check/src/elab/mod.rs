@@ -81,6 +81,7 @@ use zed_span::Span;
 use zed_syntax::ast::{AstArena, CallArg, Decl, DeclId, ExprId, Param, Stmt};
 use zed_zir::{FuncId, ModuleRcPlan, RcPlanError, ZirError, ZirModule};
 
+pub use block_elab::prune_uniform_excused_resolve_errors;
 pub use kernel_bridge::lower_unit_to_kernel;
 pub use lower_closure::{CaptureScratch, CaptureSet, compute_lambda_captures};
 pub use lower_expr::lower_unit_to_zir;

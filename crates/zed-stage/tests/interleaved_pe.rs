@@ -185,7 +185,7 @@ dyn_abs(x: int) -> int = if x >= 0 { x } else { 0 - x };
 narrow_then(x: int[1..=10]) -> int = if x >= 1 { x } else { x / 0 };
 narrow_else(x: int[1..=10]) -> int = if x > 20 { x / 0 } else { x };
 inferred(x: int) = {
-  t = -x;
+  local t = -x;
   (t / (x + 1) else #divByZero -> 0) + (if x > 0 { 1 } else { 2 })
 };
 ";
@@ -414,7 +414,7 @@ maybe_one(b: bool) = if b { 1 };
             .any(|t| *t == StageTag::StaticConst(ConstVal::Int(Int::from(42))))
     );
 
-    let elab_err_src = "mk() = for x in 0..=3 { x };\n";
+    let elab_err_src = "mk(x: int) -> Utf8String = show(x);\n";
     let err = compile_unit_interleaved(
         FileId(17),
         elab_err_src,
@@ -426,12 +426,12 @@ maybe_one(b: bool) = if b { 1 };
             err,
             Err(zed_stage::StageError::Elab(
                 zed_check::elab::ElabError::UnsupportedExpr {
-                    kind: "non-R1 kernel expression",
+                    kind: "unsupported prelude function",
                     ..
                 }
             ))
         ),
-        "expected typed StageError::Elab(UnsupportedExpr {{ kind: \"for\" }}), got {err:?}"
+        "expected typed StageError::Elab(UnsupportedExpr {{ kind: \"non-R1 kernel expression\" }}), got {err:?}"
     );
 }
 
@@ -443,7 +443,7 @@ k = 5;
 a, b = (3, 4);
 int.dbl() -> int = this * 2;
 use_all(x: int) -> int = {
-  t = (k, [k]);
+  local t = (k, [k]);
   match x { 0 -> k, _ -> x.dbl() + a + b }
 };
 a + b;

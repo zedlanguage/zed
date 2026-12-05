@@ -211,10 +211,10 @@ else_body_rec(n: int) -> int | #boom {
 }
 
 main() -> (int, int, int, int) = {
-    m_acc, m_tag = step_match(100000, 0, 0, "ok");
-    r_acc = retry_loop(100000, 0);
-    r_stop = retry_loop(1, -1);
-    e_val = else_body_rec(4) else #boom -> -1;
+    local m_acc, m_tag = step_match(100000, 0, 0, "ok");
+    local r_acc = retry_loop(100000, 0);
+    local r_stop = retry_loop(1, -1);
+    local e_val = else_body_rec(4) else #boom -> -1;
     (m_acc + len(m_tag), r_acc, r_stop, e_val)
 };
 "#;
@@ -276,7 +276,7 @@ main() -> (int, int, int, int) = {
 fn contified_local_tail_lambdas_emit_zero_closures_and_run_100k_in_o1_stack() -> TestRes {
     let zed_src = r#"
 dispatch_local(x: int, msg: Utf8String) -> (int, Utf8String) = {
-    join = (v: int) -> (v * 3 + 1, msg);
+    local join = (v: int) -> (v * 3 + 1, msg);
     if x < 0 { join(-x) } else { join(x + 2) }
 };
 

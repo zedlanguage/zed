@@ -882,7 +882,7 @@ fn r7_a05_multi_unit_punned_call_and_record_overloads_4way_parity() -> TestRes {
             "apply_int(m: (int) -> int, v: int) -> int = m(v);\n",
             "wrap_rec() -> { m: (int) -> int } = { m: };\n",
             "run() -> int = {\n",
-            "    r = wrap_rec();\n",
+            "    local r = wrap_rec();\n",
             "    apply_int(m:, 41) + (r.m)(9)\n",
             "};\n",
         ),

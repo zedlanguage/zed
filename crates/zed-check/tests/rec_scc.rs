@@ -367,7 +367,7 @@ make_loop() -> Loop = (x) -> x(x);
 run_visitor(n: Node, v: Visitor) -> int = v(n, v);
 run_cb(c: Callback) -> int = c((n) -> n + 1, c);
 apply_plain(g: (int) -> int, s: Utf8String) -> int {
-  tbl[i in 0..<2] = i with tbl[-1] = 0;
+  local tbl[i in 0..<2] = i with tbl[-1] = 0;
   _ = "v=${s}";
   g(1)
 }

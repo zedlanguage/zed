@@ -25,51 +25,51 @@ fn prelude_codec_protocol_passes_four_way_differential_parity() -> TestRes {
     let codec_src = r#"
 compose_all() -> (int, int, bool, bool, bool, int, int, int, int, CodecLayer, CodecLayer) = {
     // 1. CodecClass meet lattice: Canonical > Codec > Lossy.
-    m_cc = codec_class_meet(#canonicalCodec, #codec);
-    m_cl = codec_class_meet(#canonicalCodec, #lossyCodec);
-    m_ll = codec_class_meet(#codec, #lossyCodec);
+    local m_cc = codec_class_meet(#canonicalCodec, #codec);
+    local m_cl = codec_class_meet(#canonicalCodec, #lossyCodec);
+    local m_ll = codec_class_meet(#codec, #lossyCodec);
 
-    cls_sum = codec_class_rank(#canonicalCodec)
+    local cls_sum = codec_class_rank(#canonicalCodec)
         + codec_class_rank(m_cc)
         + codec_class_rank(m_cl)
         + codec_class_rank(m_ll);
 
     // 2. Push-pull InvertibilityTier meet lattice: Bijective > Injective > FinitelyInvertible > Backlinked.
-    t1 = invertibility_meet(codec_class_tier(#canonicalCodec), codec_class_tier(#codec));
-    t2 = invertibility_meet(t1, #finitelyInvertible);
-    t3 = invertibility_meet(t2, codec_class_tier(#lossyCodec));
-    tier_sum = invertibility_rank(#bijective)
+    local t1 = invertibility_meet(codec_class_tier(#canonicalCodec), codec_class_tier(#codec));
+    local t2 = invertibility_meet(t1, #finitelyInvertible);
+    local t3 = invertibility_meet(t2, codec_class_tier(#lossyCodec));
+    local tier_sum = invertibility_rank(#bijective)
         + invertibility_rank(t1)
         + invertibility_rank(t2)
         + invertibility_rank(t3);
 
-    lossless_ok = codec_is_lossless(#canonicalCodec)
+    local lossless_ok = codec_is_lossless(#canonicalCodec)
         && codec_is_lossless(#codec)
         && !codec_is_lossless(#lossyCodec);
-    canon_ok = codec_is_canonical(#canonicalCodec)
+    local canon_ok = codec_is_canonical(#canonicalCodec)
         && !codec_is_canonical(#codec)
         && !codec_is_canonical(#lossyCodec);
-    meet_lossy_not_lossless = !codec_is_lossless(m_cl);
+    local meet_lossy_not_lossless = !codec_is_lossless(m_cl);
 
     // 3. Stacked `then` CodecLayer metadata composition (lossless stack vs lossy degradation).
-    lp = CodecLayer(name: "lengthPrefixed", class: #canonicalCodec, tier: #bijective, base_offset: 4);
-    utf8 = CodecLayer(name: "utf8Text", class: #canonicalCodec, tier: #bijective, base_offset: 3);
-    csv = CodecLayer(name: "csv", class: #codec, tier: #injective, base_offset: 6);
-    replace = CodecLayer(name: "utf8Replace", class: #lossyCodec, tier: #backlinked, base_offset: 2);
+    local lp = CodecLayer(name: "lengthPrefixed", class: #canonicalCodec, tier: #bijective, base_offset: 4);
+    local utf8 = CodecLayer(name: "utf8Text", class: #canonicalCodec, tier: #bijective, base_offset: 3);
+    local csv = CodecLayer(name: "csv", class: #codec, tier: #injective, base_offset: 6);
+    local replace = CodecLayer(name: "utf8Replace", class: #lossyCodec, tier: #backlinked, base_offset: 2);
 
-    lossless_stack = lp.codec_then_layer(utf8).codec_then_layer(csv);
-    lossy_stack = lp.codec_then_layer(replace).codec_then_layer(csv);
+    local lossless_stack = lp.codec_then_layer(utf8).codec_then_layer(csv);
+    local lossy_stack = lp.codec_then_layer(replace).codec_then_layer(csv);
 
     // 4. Fixed failure atom shapes & base-byte offset rebasing (`at` / `pos` in `B`).
-    raw_bad = codec_bad_encoding(5, "csv", "bad int");
-    rebased = codec_rebase_bad_encoding(raw_bad, lossless_stack.base_offset);
-    bad_pos = codec_error_pos(rebased);
+    local raw_bad = codec_bad_encoding(5, "csv", "bad int");
+    local rebased = codec_rebase_bad_encoding(raw_bad, lossless_stack.base_offset);
+    local bad_pos = codec_error_pos(rebased);
 
-    syn_err: CodecError = #syntaxError(21, ["int", "str"], [#open("row", 13)]);
-    parse_err: CodecError = #parseError(34, [","], [#open("csv", 4)], "unclosed quote");
-    syn_pos = codec_error_pos(syn_err);
-    parse_pos = codec_error_pos(parse_err);
-    composed_off = codec_compose_offset(lossless_stack.base_offset, 9);
+    local syn_err: CodecError = #syntaxError(21, ["int", "str"], [#open("row", 13)]);
+    local parse_err: CodecError = #parseError(34, [","], [#open("csv", 4)], "unclosed quote");
+    local syn_pos = codec_error_pos(syn_err);
+    local parse_pos = codec_error_pos(parse_err);
+    local composed_off = codec_compose_offset(lossless_stack.base_offset, 9);
 
     (
         cls_sum,
@@ -166,8 +166,8 @@ codec_class_rank(c: CodecClass) -> int = 99;
 struct CodecLayer { tag: int }
 
 main() -> (int, bool, bool, int) = {
-    custom = CodecLayer(tag: 7);
-    met = codec_class_meet(#canonicalCodec, #lossyCodec);
+    local custom = CodecLayer(tag: 7);
+    local met = codec_class_meet(#canonicalCodec, #lossyCodec);
     (codec_class_rank(#lossyCodec), met == #lossyCodec, codec_is_lossless(met), custom.tag)
 };
 "#;

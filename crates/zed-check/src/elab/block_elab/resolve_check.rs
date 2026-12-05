@@ -22,6 +22,30 @@ use crate::block_check::BlockForm;
 use crate::elab::unwrap_annotated;
 use crate::env::TypedUnit;
 
+/// Prunes `ResolveError::UnusedBinding` entries legitimately consumed by
+/// uniform four-form blocks (Form 2 exposed record fields and `local` primed
+/// loop-state updates) from `resolved.errors`.
+pub fn prune_uniform_excused_resolve_errors(
+    ast: &AstArena,
+    typed: &TypedUnit,
+    interner: &Interner,
+    resolved: &mut ResolvedUnit,
+) {
+    if typed.blocks.block_forms.is_empty()
+        || !resolved
+            .errors
+            .iter()
+            .any(|err| matches!(err, ResolveError::UnusedBinding { .. }))
+    {
+        return;
+    }
+    let excused = collect_uniform_excused_bind_spans(ast, typed, interner);
+    resolved.errors.retain(|err| match err {
+        ResolveError::UnusedBinding { name, span } => !excused.contains(&(*span, *name)),
+        _ => true,
+    });
+}
+
 /// Counts resolution errors that block elaboration after excusing
 /// typechecker-resolved builtins, Form 2 exposed record fields, and `local`
 /// primed loop updates (`design/03-02 §2.1`).
@@ -355,5 +379,11 @@ mod tests {
             count_blocking_resolve_errors(&p.arena, &r2, &t, &interner),
             0
         );
+        let mut r3 = r2.clone();
+        r3.errors.push(ResolveError::InvalidThis { span: sp });
+        prune_uniform_excused_resolve_errors(&p.arena, &t, &interner, &mut r3);
+        assert_eq!(r3.errors.len(), 1);
+        prune_uniform_excused_resolve_errors(&p.arena, &t, &interner, &mut r3);
+        assert_eq!(r3.errors.len(), 1);
     }
 }

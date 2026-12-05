@@ -92,8 +92,8 @@ local alg_f_scale_pow2(v: f64, k: int) -> f64 =
     };
 
 local alg_f_exp_reduce(x: f64, k: int) -> f64 = {
-    ln2 = 0.6931471805599453;
-    half_ln2 = 0.34657359027997264;
+    local ln2 = 0.6931471805599453;
+    local half_ln2 = 0.34657359027997264;
     if x > 11.090354888959125 {
         alg_f_exp_reduce(x - 11.090354888959125, k + 16)
     } else if x < -11.090354888959125 {
@@ -103,7 +103,7 @@ local alg_f_exp_reduce(x: f64, k: int) -> f64 = {
     } else if x < -half_ln2 {
         alg_f_exp_reduce(x + ln2, k - 1)
     } else {
-        p = 1.0 + x * (
+        local p = 1.0 + x * (
             1.0 + x * (
                 0.5 + x * (
                     0.16666666666666666 + x * (
@@ -151,9 +151,9 @@ local alg_f_ln_reduce(m: f64, k: f64) -> f64 =
     } else if m < 0.7071067811865476 {
         alg_f_ln_reduce(m * 2.0, k - 1.0)
     } else {
-        t = (m - 1.0) / (m + 1.0);
-        t2 = t * t;
-        poly = 1.0 + t2 * (
+        local t = (m - 1.0) / (m + 1.0);
+        local t2 = t * t;
+        local poly = 1.0 + t2 * (
             0.3333333333333333 + t2 * (
                 0.2 + t2 * (
                     0.14285714285714285 + t2 * (
@@ -195,7 +195,7 @@ local alg_f_tau_rem(ax: f64, step: f64, tau: f64) -> f64 =
     } else if step < tau {
         0.0
     } else if ax >= step {
-        next = ax - step;
+        local next = ax - step;
         if next == ax {
             0.0
         } else {
@@ -206,12 +206,12 @@ local alg_f_tau_rem(ax: f64, step: f64, tau: f64) -> f64 =
     };
 
 local alg_f_wrap_pi_pos(ax: f64) -> f64 = {
-    pi = 3.141592653589793;
-    tau = 6.283185307179586;
+    local pi = 3.141592653589793;
+    local tau = 6.283185307179586;
     if ax <= pi {
         ax
     } else {
-        rem = alg_f_tau_rem(ax, alg_f_tau_scale(ax, tau), tau);
+        local rem = alg_f_tau_rem(ax, alg_f_tau_scale(ax, tau), tau);
         if rem > pi { rem - tau } else { rem }
     }
 };
@@ -226,7 +226,7 @@ local alg_f_wrap_pi(x: f64) -> f64 =
     };
 
 local alg_f_sin_poly(x: f64) -> f64 = {
-    x2 = x * x;
+    local x2 = x * x;
     x * (
         1.0 + x2 * (
             -0.16666666666666666 + x2 * (
@@ -243,7 +243,7 @@ local alg_f_sin_poly(x: f64) -> f64 = {
 };
 
 local alg_f_cos_poly(x: f64) -> f64 = {
-    x2 = x * x;
+    local x2 = x * x;
     1.0 + x2 * (
         -0.5 + x2 * (
             0.041666666666666664 + x2 * (
@@ -258,10 +258,10 @@ local alg_f_cos_poly(x: f64) -> f64 = {
 };
 
 local alg_f_sin(x: f64) -> f64 = {
-    w = alg_f_wrap_pi(x);
-    pi = 3.141592653589793;
-    half_pi = 1.5707963267948966;
-    q_pi = 0.7853981633974483;
+    local w = alg_f_wrap_pi(x);
+    local pi = 3.141592653589793;
+    local half_pi = 1.5707963267948966;
+    local q_pi = 0.7853981633974483;
     if w > half_pi {
         alg_f_sin(pi - w)
     } else if w < -half_pi {
@@ -276,10 +276,10 @@ local alg_f_sin(x: f64) -> f64 = {
 };
 
 local alg_f_cos(x: f64) -> f64 = {
-    w = alg_f_abs(alg_f_wrap_pi(x));
-    pi = 3.141592653589793;
-    half_pi = 1.5707963267948966;
-    q_pi = 0.7853981633974483;
+    local w = alg_f_abs(alg_f_wrap_pi(x));
+    local pi = 3.141592653589793;
+    local half_pi = 1.5707963267948966;
+    local q_pi = 0.7853981633974483;
     if w > half_pi {
         -alg_f_cos(pi - w)
     } else if w > q_pi {
@@ -290,9 +290,9 @@ local alg_f_cos(x: f64) -> f64 = {
 };
 
 local alg_f_atan_unit(u: f64) -> f64 = {
-    v = u / (1.0 + alg_f_sqrt(1.0 + u * u));
-    v2 = v * v;
-    p = v * (
+    local v = u / (1.0 + alg_f_sqrt(1.0 + u * u));
+    local v2 = v * v;
+    local p = v * (
         1.0 + v2 * (
             -0.3333333333333333 + v2 * (
                 0.2 + v2 * (
@@ -321,10 +321,10 @@ local alg_f_atan(x: f64) -> f64 =
     if x < 0.0 { -alg_f_atan_pos(-x) } else { alg_f_atan_pos(x) };
 
 local alg_f_atan2(y: f64, x: f64) -> f64 = {
-    pi = 3.141592653589793;
-    half_pi = 1.5707963267948966;
-    q_pi = 0.7853981633974483;
-    inf = 1.0 / 0.0;
+    local pi = 3.141592653589793;
+    local half_pi = 1.5707963267948966;
+    local q_pi = 0.7853981633974483;
+    local inf = 1.0 / 0.0;
     if x != x || y != y {
         0.0 / 0.0
     } else if y == inf {
@@ -377,8 +377,8 @@ local alg_pow2_int(k: int) -> int =
     if k <= 0 { 1 } else { 2 * alg_pow2_int(k - 1) };
 
 local alg_isqrt_newton(n: int, x: int) -> int = {
-    q = (n div x) else #divByZero -> 0;
-    next = (x + q) div 2;
+    local q = (n div x) else #divByZero -> 0;
+    local next = (x + q) div 2;
     if next >= x { x } else { alg_isqrt_newton(n, next) }
 };
 
@@ -421,7 +421,7 @@ local alg_iroot_bsearch(k: int, n: int, lo: int, hi: int) -> int =
     if lo + 1 >= hi {
         lo
     } else {
-        mid = lo + ((hi - lo) div 2);
+        local mid = lo + ((hi - lo) div 2);
         if alg_ipow_gt(mid, k, n) {
             alg_iroot_bsearch(k, n, lo, mid)
         } else {
@@ -637,7 +637,7 @@ alg_pow(z: ComplexInt, n: int) -> ComplexInt =
     if n <= 0 {
         ComplexInt(c_re: 1, c_im: 0)
     } else if (n mod 2) == 0 {
-        h = alg_pow(z, n div 2);
+        local h = alg_pow(z, n div 2);
         alg_mul(h, h)
     } else {
         alg_mul(z, alg_pow(z, n - 1))
@@ -647,7 +647,7 @@ alg_pow(q: QuatInt, n: int) -> QuatInt =
     if n <= 0 {
         quat4(1, 0, 0, 0)
     } else if (n mod 2) == 0 {
-        h = alg_pow(q, n div 2);
+        local h = alg_pow(q, n div 2);
         alg_mul(h, h)
     } else {
         alg_mul(q, alg_pow(q, n - 1))
@@ -657,7 +657,7 @@ alg_pow(o: OctInt, n: int) -> OctInt =
     if n <= 0 {
         oct8(1, 0, 0, 0, 0, 0, 0, 0)
     } else if (n mod 2) == 0 {
-        h = alg_pow(o, n div 2);
+        local h = alg_pow(o, n div 2);
         alg_mul(h, h)
     } else {
         alg_mul(o, alg_pow(o, n - 1))
@@ -666,20 +666,20 @@ alg_pow(o: OctInt, n: int) -> OctInt =
 // --- Cancellation- and overflow-safe scalar primitives ---
 
 hypot(x: f64, y: f64) -> f64 = {
-    inf = 1.0 / 0.0;
+    local inf = 1.0 / 0.0;
     if x == inf || x == -inf || y == inf || y == -inf {
         inf
     } else if x != x || y != y {
         0.0 / 0.0
     } else {
-        ax = alg_f_abs(x);
-        ay = alg_f_abs(y);
-        m = if ax >= ay { ax } else { ay };
+        local ax = alg_f_abs(x);
+        local ay = alg_f_abs(y);
+        local m = if ax >= ay { ax } else { ay };
         if m == 0.0 {
             0.0
         } else {
-            rx = ax / m;
-            ry = ay / m;
+            local rx = ax / m;
+            local ry = ay / m;
             m * alg_f_sqrt(rx * rx + ry * ry)
         }
     }
@@ -728,8 +728,8 @@ log1p(x: f64) -> f64 =
     } else if x == -1.0 {
         -1.0 / 0.0
     } else if alg_f_abs(x) < 0.35 {
-        u = x / (2.0 + x);
-        u2 = u * u;
+        local u = x / (2.0 + x);
+        local u2 = u * u;
         2.0 * u * (
             1.0 + u2 * (
                 0.3333333333333333 + u2 * (
@@ -760,9 +760,9 @@ log1p(x: f64) -> f64 =
 // --- C99 principal-branch complex elementary functions (`complex(f64)`) ---
 
 csqrt(z: ComplexF64) -> ComplexF64 = {
-    a = z.c_re;
-    b = z.c_im;
-    inf = 1.0 / 0.0;
+    local a = z.c_re;
+    local b = z.c_im;
+    local inf = 1.0 / 0.0;
     if b == inf || b == -inf {
         ComplexF64(c_re: inf, c_im: b)
     } else if a != a || b != b {
@@ -772,23 +772,23 @@ csqrt(z: ComplexF64) -> ComplexF64 = {
     } else if a == -inf {
         ComplexF64(c_re: 0.0, c_im: if b < 0.0 { -inf } else { inf })
     } else {
-        r = hypot(a, b);
+        local r = hypot(a, b);
         if r == 0.0 {
             ComplexF64(c_re: 0.0, c_im: 0.0)
         } else if a >= 0.0 {
-            u = alg_f_sqrt(r * 0.5 + a * 0.5);
+            local u = alg_f_sqrt(r * 0.5 + a * 0.5);
             ComplexF64(c_re: u, c_im: (b * 0.5) / u)
         } else {
-            v_mag = alg_f_sqrt(r * 0.5 - a * 0.5);
-            v = if b < 0.0 { -v_mag } else { v_mag };
-            u = (alg_f_abs(b) * 0.5) / v_mag;
+            local v_mag = alg_f_sqrt(r * 0.5 - a * 0.5);
+            local v = if b < 0.0 { -v_mag } else { v_mag };
+            local u = (alg_f_abs(b) * 0.5) / v_mag;
             ComplexF64(c_re: u, c_im: v)
         }
     }
 };
 
 cexp(z: ComplexF64) -> ComplexF64 = {
-    ea = alg_f_exp(z.c_re);
+    local ea = alg_f_exp(z.c_re);
     ComplexF64(c_re: ea * alg_f_cos(z.c_im), c_im: ea * alg_f_sin(z.c_im))
 };
 

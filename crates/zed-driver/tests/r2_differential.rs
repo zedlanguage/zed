@@ -52,21 +52,21 @@ maybe_coord(ok: bool) -> int | #badCoord = if ok { 5 } else { #badCoord };
 make_checked(ok: bool) -> Point | #badCoord = Point(x: maybe_coord(ok), y: 9);
 
 main() -> (int, int, int, bool, bool, { nz: f64, pz: f64, label: Utf8String }) = {
-    wide = { x: 1, y: 2, extra: "keep-me" };
-    w_sum = sum_xy(wide);
-    w_upd = wide with { x = 40 };
-    w_bumped = bump_x(wide);
-    r_def = Rect();
-    p_ok = make_checked(true);
-    p_err = make_checked(false);
-    v_ok = p_ok?.x else #badCoord -> -1;
-    v_err = p_err?.x else #badCoord -> -99;
-    upd_err = (p_err with { x = 7 })?.x else #badCoord -> -50;
-    p_inst = Point(x: 1, y: 2);
-    m_dist = p_inst.manhattan();
-    eq_same = p_inst == Point(x: 1, y: 2);
-    eq_diff = p_inst == Point(x: 1, y: 3);
-    out_rec = { nz: -0.0, pz: 0.0, label: w_upd.extra };
+    local wide = { x: 1, y: 2, extra: "keep-me" };
+    local w_sum = sum_xy(wide);
+    local w_upd = wide with { x = 40 };
+    local w_bumped = bump_x(wide);
+    local r_def = Rect();
+    local p_ok = make_checked(true);
+    local p_err = make_checked(false);
+    local v_ok = p_ok?.x else #badCoord -> -1;
+    local v_err = p_err?.x else #badCoord -> -99;
+    local upd_err = (p_err with { x = 7 })?.x else #badCoord -> -50;
+    local p_inst = Point(x: 1, y: 2);
+    local m_dist = p_inst.manhattan();
+    local eq_same = p_inst == Point(x: 1, y: 2);
+    local eq_diff = p_inst == Point(x: 1, y: 3);
+    local out_rec = { nz: -0.0, pz: 0.0, label: w_upd.extra };
     (
         w_sum + w_upd.x + w_bumped.x + r_def.w + r_def.h + p_inst.id + m_dist + upd_err,
         v_ok,
@@ -215,16 +215,16 @@ recover(n: int) -> int = fail_op(n)
     else #e3 -> 400;
 
 main() -> (int, int, int, int, int, int, int, int, int, int) = {
-    a1 = area({ kind: #circle, r: 4 });
-    a2 = area({ kind: #rect, w: 3, h: 5 });
-    a3 = area({ kind: #sq, s: 6 });
-    u1 = unwrap_outcome(#ok(10)) + unwrap_outcome(#pair(3, 4)) + unwrap_outcome(#warn("hello")) + unwrap_outcome(#empty);
-    f_neg = classify_float(-0.0);
-    f_pos = classify_float(0.0);
-    f_other = classify_float(2.5);
-    g1 = nested_guard((1, { v: 8 })) + nested_guard((0, { v: 3 })) + nested_guard((2, { v: 5 }));
-    e_sum = recover(0) + recover(2) + recover(3) + recover(5);
-    a4 = area({ kind: #dot, p: 9 });
+    local a1 = area({ kind: #circle, r: 4 });
+    local a2 = area({ kind: #rect, w: 3, h: 5 });
+    local a3 = area({ kind: #sq, s: 6 });
+    local u1 = unwrap_outcome(#ok(10)) + unwrap_outcome(#pair(3, 4)) + unwrap_outcome(#warn("hello")) + unwrap_outcome(#empty);
+    local f_neg = classify_float(-0.0);
+    local f_pos = classify_float(0.0);
+    local f_other = classify_float(2.5);
+    local g1 = nested_guard((1, { v: 8 })) + nested_guard((0, { v: 3 })) + nested_guard((2, { v: 5 }));
+    local e_sum = recover(0) + recover(2) + recover(3) + recover(5);
+    local a4 = area({ kind: #dot, p: 9 });
     (a1, a2, a3, a4, u1, f_neg, f_pos, f_other, g1, e_sum)
 };
 "#;

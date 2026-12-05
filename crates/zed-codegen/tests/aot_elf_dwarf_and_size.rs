@@ -65,7 +65,7 @@ fn stripped_lld_binary_under_1mb_and_unstripped_has_zero_compiler_symbols_and_va
     // line 5:     f = (y: int) -> helper(y) + 2;
     // line 6:     f(10)
     // line 7: };
-    let src = "\nhelper(x: int) -> int = x * 3 + 1;\n\nmain() -> int = {\n    f = (y: int) -> helper(y) + 2;\n    f(10)\n};\n";
+    let src = "\nhelper(x: int) -> int = x * 3 + 1;\n\nmain() -> int = {\n    local f = (y: int) -> helper(y) + 2;\n    f(10)\n};\n";
     let mut sources = SourceMap::new();
     let fid = sources.add_file("prog.zed".to_owned(), src.to_owned())?;
     let mut interner = Interner::new();

@@ -169,20 +169,20 @@ bad_ord() -> bool = true < false;
 fn narrowing_edge_cases_and_flipped_comparisons() {
     let src = r#"
 flipped_guards(x: int[0..=20], y: int[5..=10]) -> int = {
-    a = if 10 >= x + y { x } else { 0 };
-    b = if 5 <= x - y { x } else { 0 };
-    c = if 10 >= 2 * x { x } else { 0 };
-    d = if 10 == x { x } else { 0 };
-    e = if 10 != x { x } else { 0 };
-    f = if 10 <= x { x } else { 0 };
-    g = if 10 > x { x } else { 0 };
+    local a = if 10 >= x + y { x } else { 0 };
+    local b = if 5 <= x - y { x } else { 0 };
+    local c = if 10 >= 2 * x { x } else { 0 };
+    local d = if 10 == x { x } else { 0 };
+    local e = if 10 != x { x } else { 0 };
+    local f = if 10 <= x { x } else { 0 };
+    local g = if 10 > x { x } else { 0 };
     a + b + c + d + e + f + g
 };
 
 mod_edges(x: int) -> int = {
-    a = if x mod 2 != 1 { x } else { 0 };
-    b = (if x mod 0 == 0 { x } else { 0 }) else #divByZero -> 0;
-    c = if x mod 3 != 0 { x } else { 0 };
+    local a = if x mod 2 != 1 { x } else { 0 };
+    local b = (if x mod 0 == 0 { x } else { 0 }) else #divByZero -> 0;
+    local c = if x mod 3 != 0 { x } else { 0 };
     a + b + c
 };
 
@@ -190,13 +190,13 @@ empty_two_var(x: int[0..=2], y: int[5..=10]) -> int[5..=10] =
     if x > y { 999 } else { y };
 
 non_narrowable_guards(x: int, y: int, f: f64) -> int = {
-    a = if true { 1 } else { 2 };
-    b = if (x + 1) is int { 1 } else { 2 };
-    c = if x < x { 1 } else { 2 };
-    d = if (x + 1) + (y + 1) < 10 { 1 } else { 2 };
-    e = if (1 - x) < 10 { 1 } else { 2 };
-    g = if (x * y) < 10 { 1 } else { 2 };
-    h = if f < 10.0 { 1 } else { 2 };
+    local a = if true { 1 } else { 2 };
+    local b = if (x + 1) is int { 1 } else { 2 };
+    local c = if x < x { 1 } else { 2 };
+    local d = if (x + 1) + (y + 1) < 10 { 1 } else { 2 };
+    local e = if (1 - x) < 10 { 1 } else { 2 };
+    local g = if (x * y) < 10 { 1 } else { 2 };
+    local h = if f < 10.0 { 1 } else { 2 };
     a + b + c + d + e + g + h
 };
 "#;
@@ -233,27 +233,27 @@ ov_arity(x: int, y: int = 0) -> int = x + y;
 
 use_calls(x: int, y: int, f: f64, fn_val: int -> int, any_v: any) -> int = {
     add_pair(1, 2);
-    t0 = #empty_ctor();
-    a = add_pair(x / y, 1) else #divByZero -> 0;
-    b = fn_val(x / y) else #divByZero -> 0;
-    c = add_pair(a: 10, 2);
-    d = abs(f);
-    e = min(f, f);
-    g = max(f, f);
-    h = x ~add_pair~ y;
-    idx_any = any_v[0] else #outOfBounds -> 0;
-    rec = { k: 1 };
-    no_else = if x > 0 { 1 };
-    no_tail = { z = 1; };
-    u, v = any_v;
+    local t0 = #empty_ctor();
+    local a = add_pair(x / y, 1) else #divByZero -> 0;
+    local b = fn_val(x / y) else #divByZero -> 0;
+    local c = add_pair(a: 10, 2);
+    local d = abs(f);
+    local e = min(f, f);
+    local g = max(f, f);
+    local h = x ~add_pair~ y;
+    local idx_any = any_v[0] else #outOfBounds -> 0;
+    local rec = { k: 1 };
+    local no_else = if x > 0 { 1 };
+    local no_tail = { z = 1; };
+    local u, v = any_v;
     a + b + c + h
 };
 
 bad_calls(x: int) -> int = {
-    a = add_pair(bogus: 1);
-    b = add_pair(a: 1, a: 2);
-    c = ov_arity(5);
-    d = x.no_such_method();
+    local a = add_pair(bogus: 1);
+    local b = add_pair(a: 1, a: 2);
+    local c = ov_arity(5);
+    local d = x.no_such_method();
     0
 };
 "#;

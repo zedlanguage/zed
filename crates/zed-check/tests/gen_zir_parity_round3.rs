@@ -32,12 +32,12 @@ mk(n: int) = loop t {
 };
 
 call_mk(n: int) = {
-  s = mk(n);
+  local s = mk(n);
   (s.x, s::len)
 };
 
 collide_bundle(n: int) = {
-  s = loop t {
+  local s = loop t {
     while t < n;
     initial emptyLevelDropped = 77;
     emptyLevelDropped' = emptyLevelDropped + 1;
@@ -94,18 +94,18 @@ collide_bundle(n: int) = {
 fn defect2_frames_with_bound_sliding_window_zero_per_site_and_broken_step() -> TestResult {
     let src = r#"
 bounded_sites(n: int) = {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial x = 0;
     x' = x + 1;
   };
-  f4 = sim::frames with bound(4);
-  f2 = sim::frames with bound(2);
+  local f4 = sim::frames with bound(4);
+  local f2 = sim::frames with bound(2);
   (f4, f2, sim::len)
 };
 
 bound_zero(n: int) = {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial x = 0;
     x' = x + 1;
@@ -114,7 +114,7 @@ bound_zero(n: int) = {
 };
 
 big_bound(n: int) = {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial x = 0;
     x' = x + 1;
@@ -123,7 +123,7 @@ big_bound(n: int) = {
 };
 
 broken_bounded(n: int, stop_at: int) = {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial x = 0;
     if t == stop_at { break; };
@@ -219,7 +219,7 @@ broken_bounded(n: int, stop_at: int) = {
 fn defect3_lazy_next_while_guarded_by_until_never_divides_by_zero() -> TestResult {
     let src = r#"
 guarded(init_x: int) = {
-  sim = loop t {
+  local sim = loop t {
     initial x = init_x;
     while (100 div x) > 0;
     x' = x - 10;
@@ -245,7 +245,7 @@ guarded(init_x: int) = {
 fn defect4_preorder_breaks_branch_locals_nested_if_and_match_in_loop_and_for() -> TestResult {
     let src = r#"
 branch_local_break(n: int) = {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial x = 0;
     if t > 1 {
@@ -258,7 +258,7 @@ branch_local_break(n: int) = {
 };
 
 branch_local_and_nested_primed(n: int) = {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial x = 0;
     initial y = 0;
@@ -282,7 +282,7 @@ branch_local_and_nested_primed(n: int) = {
 };
 
 seq_lazy_breaks(n: int) = {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial x = 0;
     if t >= 1 {
@@ -297,13 +297,13 @@ seq_lazy_breaks(n: int) = {
 };
 
 match_loop_primed_and_break(n: int, stop_on_guard: int) = {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial x = 0;
     match t {
-      0 -> { },
+      0 -> { if false { break; }; },
       k where k == stop_on_guard -> { break; },
-      _ -> { },
+      _ -> { if false { break; }; },
     };
     match t {
       0 -> { x' = 5; },
@@ -315,17 +315,17 @@ match_loop_primed_and_break(n: int, stop_on_guard: int) = {
 };
 
 for_branch_local_and_match(n: int) = {
-  a = for x in 0..<n {
+  local a = for x in 0..<n {
     if x > 1 {
       local k = x - 2;
       if k == 1 { break; };
     };
     x * 10
   };
-  b = for x in 0..<n {
+  local b = for x in 0..<n {
     match x {
       k where k == 3 -> { break; },
-      _ -> { },
+      _ -> { if false { break; }; },
     };
     x + 1
   };
@@ -333,7 +333,7 @@ for_branch_local_and_match(n: int) = {
 };
 
 multi_level_nested(n: int, a: int, b: int) = {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial x = 0;
     u = t + a;
@@ -447,25 +447,25 @@ multi_level_nested(n: int, a: int, b: int) = {
 fn defect5_multigen_for_inner_break_while_until_stops_outer_generators() -> TestResult {
     let src = r#"
 mg_stops() = {
-  brk = for x in 0..<3, y in 0..<3 {
+  local brk = for x in 0..<3, y in 0..<3 {
     if x == 1 && y == 1 { break; };
     x * 10 + y
   };
-  wh = for x in 0..<3, y in 0..<3 {
+  local wh = for x in 0..<3, y in 0..<3 {
     while !(x == 1 && y == 2);
     x * 10 + y
   };
-  un = for x in 0..<3, y in 0..<3 {
+  local un = for x in 0..<3, y in 0..<3 {
     until x == 1 && y == 1;
     x * 10 + y
   };
-  fl = for x in 0..<3, y in 0..<3 where y != 1 {
+  local fl = for x in 0..<3, y in 0..<3 where y != 1 {
     x * 10 + y
   };
-  emp = for x in 0..<3, y in 0..<0 {
+  local emp = for x in 0..<3, y in 0..<0 {
     x * 10 + y
   };
-  d3 = for x in 0..<2, y in 0..<2, z in 0..<2 {
+  local d3 = for x in 0..<2, y in 0..<2, z in 0..<2 {
     if x == 0 && y == 1 && z == 1 { break; };
     x * 100 + y * 10 + z
   };
@@ -493,7 +493,7 @@ mg_stops() = {
 fn defect4_tree_edge_forms_blocks_tails_decls_and_guarded_match() -> TestResult {
     let src = r#"
 edge_trees(n: int) = {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial x = 0 with carryForward;
     initial y = 0 with carryForward;
@@ -501,13 +501,13 @@ edge_trees(n: int) = {
     { local k = t - 1; if k == 4 { break; }; };
     if t > 0 { local k = t - 1; if k == 3 { break; } };
     match t {
-      k where k == 0 -> { },
+      k where k == 0 -> { if false { break; }; },
       k where k > 0 -> if k == 3 { break; },
-      _ -> { },
+      _ -> { if false { break; }; },
     };
     if t >= 0 {
       local d = t + 1;
-      0;
+      _ = 0;
       if t == 9 { break; };
       z' = z + d;
       if t == 0 { x' = d; } else { x' = x + d; }
@@ -515,19 +515,19 @@ edge_trees(n: int) = {
     if t >= 0 {
       match t {
         0 -> { y' = 10; },
-        _ -> { 0; y' = y + 1; },
+        _ -> { _ = 0; y' = y + 1; },
       };
     };
   };
-  f_blk = for i in 0..<n {
-    { local k = i - 1; 0; if k == 2 { break; }; };
+  local f_blk = for i in 0..<n {
+    { local k = i - 1; _ = 0; if k == 2 { break; }; };
     i * 2
   };
   (sim.x, sim.y, sim.z, sim::len, f_blk)
 };
 
 edge_decls(n: int) = {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial x = 0 with carryForward;
     inner = loop s { while s < 2; initial a = t; a' = a + 1; };

@@ -57,41 +57,41 @@ fn prelude_core_and_math_pass_4way_differential_oracle_with_ufcs() -> TestRes {
 maybe_inc(x: int) -> IntOption = if x > 0 { x + 1 } else { #none };
 
 main() -> (int, bool, f64, Utf8String, int, int, int, int, Utf8String, Pair) = {
-    i = identity(42);
-    b = bool_not(identity(false)) && always(true, false);
-    f = identity(-0.0);
-    s = always(identity("zed"), "ignored");
+    local i = identity(42);
+    local b = bool_not(identity(false)) && always(true, false);
+    local f = identity(-0.0);
+    local s = always(identity("zed"), "ignored");
 
-    o1 = compare(3, 5);
-    o2 = compare(2.5, 2.5);
-    o_score = (if is_lt(o1) { 1 } else { 0 })
+    local o1 = compare(3, 5);
+    local o2 = compare(2.5, 2.5);
+    local o_score = (if is_lt(o1) { 1 } else { 0 })
         + (if is_eq(o2) { 2 } else { 0 })
         + (if is_gt(o1.flip_ordering()) { 4 } else { 0 })
         + ordering_to_int(compare(9, 4));
 
-    opt_some: IntOption = 10;
-    opt_none: IntOption = #none;
-    opt_val = unwrap_or(map_option(opt_some, (n: int) -> n * 2), -1)
+    local opt_some: IntOption = 10;
+    local opt_none: IntOption = #none;
+    local opt_val = unwrap_or(map_option(opt_some, (n: int) -> n * 2), -1)
         + unwrap_or(and_then_option(opt_some, maybe_inc), -1)
         + unwrap_or(opt_none, 5)
         + (if is_some(opt_some) && is_none(opt_none) { 1 } else { 0 })
         + (if unwrap_or(#none, true) { 1 } else { 0 });
 
-    res_ok: IntResult = 15;
-    res_err: IntResult = #err("bad");
-    res_val = result_or(map_result(res_ok, (n: int) -> n + 3), 0)
+    local res_ok: IntResult = 15;
+    local res_err: IntResult = #err("bad");
+    local res_val = result_or(map_result(res_ok, (n: int) -> n + 3), 0)
         + result_or(res_err, 7)
         + (if is_ok(res_ok) && is_err(res_err) { 1 } else { 0 });
 
-    div_val = (checked_div(20, 4) else #divByZero -> -1)
+    local div_val = (checked_div(20, 4) else #divByZero -> -1)
         + div_or(10, 0, 9)
         + mod_or(17, 5, 0)
         + mod_or(17, 0, 3);
 
-    msg = err_message(res_err, "ok") ++ ":" ++ err_message(res_ok, "ok")
+    local msg = err_message(res_err, "ok") ++ ":" ++ err_message(res_ok, "ok")
         ++ ":" ++ result_or(#err("x"), "fb")
         ++ ":" ++ unwrap_or(#none, "sfb");
-    swapped = Pair(first: 11, second: 22).swap_pair();
+    local swapped = Pair(first: 11, second: 22).swap_pair();
 
     (i + always(0, 99), b, f, s, o_score, opt_val, res_val, div_val, msg, swapped)
 };
@@ -105,21 +105,21 @@ main() -> (int, bool, f64, Utf8String, int, int, int, int, Utf8String, Pair) = {
 
     let math_src = r#"
 main() -> (int, f64, int, f64, bool, bool, int, f64, int, int, int, int, int, int, f64) = {
-    c_i = 150.clamp(0, 100) + clamp(-5, 0, 100) + clamp(42, 0, 100);
-    c_f = clamp(3.5, 0.0, 2.0);
-    s_i = sign(-9) + sign(0) + sign(8) + 10;
-    s_f = sign(-2.5) + sign(2.5) + sign(0.0);
-    parity_ok = 42.is_even() && is_odd(7) && !is_even(9) && !is_odd(8);
-    range_ok = in_range(5, 1, 10) && !in_range(11, 1, 10) && in_range(0.5, 0.0, 1.0);
-    diff_i = abs_diff(10, 3) + abs_diff(3, 10);
-    diff_f = abs_diff(1.5, 4.0) + square(2.0);
-    sq_cb = square(6) + cube(3);
-    mid = midpoint(10, 20);
-    g = gcd(-48, 18);
-    l = lcm(12, 18) + lcm(0, 5);
-    p = pow_int(2, 10);
-    f_sat = factorial(6) + sat_sub(10, 3) + sat_sub(3, 10);
-    lrp = lerp(10.0, 20.0, 0.25);
+    local c_i = 150.clamp(0, 100) + clamp(-5, 0, 100) + clamp(42, 0, 100);
+    local c_f = clamp(3.5, 0.0, 2.0);
+    local s_i = sign(-9) + sign(0) + sign(8) + 10;
+    local s_f = sign(-2.5) + sign(2.5) + sign(0.0);
+    local parity_ok = 42.is_even() && is_odd(7) && !is_even(9) && !is_odd(8);
+    local range_ok = in_range(5, 1, 10) && !in_range(11, 1, 10) && in_range(0.5, 0.0, 1.0);
+    local diff_i = abs_diff(10, 3) + abs_diff(3, 10);
+    local diff_f = abs_diff(1.5, 4.0) + square(2.0);
+    local sq_cb = square(6) + cube(3);
+    local mid = midpoint(10, 20);
+    local g = gcd(-48, 18);
+    local l = lcm(12, 18) + lcm(0, 5);
+    local p = pow_int(2, 10);
+    local f_sat = factorial(6) + sat_sub(10, 3) + sat_sub(3, 10);
+    local lrp = lerp(10.0, 20.0, 0.25);
     (c_i, c_f, s_i, s_f, parity_ok, range_ok, diff_i, diff_f, sq_cb, mid, g, l, p, f_sat, lrp)
 };
 "#;

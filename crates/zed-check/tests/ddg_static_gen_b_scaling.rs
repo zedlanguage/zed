@@ -49,7 +49,7 @@ fn gen_f09_fix_polarity_source(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "fix_{i}(k: int, v: int) {{ r1 = loop {{ initial s: Set(bool) = Set(); s' = if s.contains(true) {{ s.union(add_true(s)) }} else {{ s }}; until s' == s; }}; r2 = loop {{ initial m: Map(int, int) = Map(); m' = if k in m {{ m }} else {{ m.set(k, v) }}; until m' == m; }}; (r1, r2) }}"
+            "fix_{i}(k: int, v: int) {{ local r1 = loop {{ initial s: Set(bool) = Set(); s' = if s.contains(true) {{ s.union(add_true(s)) }} else {{ s }}; until s' == s; }}; local r2 = loop {{ initial m: Map(int, int) = Map(); m' = if k in m {{ m }} else {{ m.set(k, v) }}; until m' == m; }}; (r1, r2) }}"
         );
     }
     src
@@ -60,7 +60,7 @@ fn gen_f10_multi_var_descent_source(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "@total bs_{i}(xs: [int], target: int) -> int {{ r = loop {{ initial lo = 0; initial hi = xs.len(); while lo < hi; local mid = (lo + hi) div 2; lo' = if (xs[mid] else #outOfBounds -> 0) < target {{ mid + 1 }} else {{ lo }}; hi' = if (xs[mid] else #outOfBounds -> 0) < target {{ hi }} else {{ mid }}; }}; r.lo }}"
+            "@total bs_{i}(xs: [int], target: int) -> int {{ local r = loop {{ initial lo = 0; initial hi = xs.len(); while lo < hi; local mid = (lo + hi) div 2; lo' = if (xs[mid] else #outOfBounds -> 0) < target {{ mid + 1 }} else {{ lo }}; hi' = if (xs[mid] else #outOfBounds -> 0) < target {{ hi }} else {{ mid }}; }}; r.lo }}"
         );
     }
     src
@@ -83,7 +83,7 @@ fn gen_f11_unit_ports_source(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "port_{i}(raw: int) -> int | #ioError {{ p = raw with commutes(#distinctKeys); _ = for k in 0..<3 {{ p[k + 1] <- k; }}; h = 1 with mustConsume(by: [release_h], else: \"close\"); release_h(h) }}"
+            "port_{i}(raw: int) -> int | #ioError {{ local p = raw with commutes(#distinctKeys); for k in 0..<3 {{ p[k + 1] <- k; }}; local h = 1 with mustConsume(by: [release_h], else: \"close\"); release_h(h) }}"
         );
     }
     src

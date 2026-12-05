@@ -47,44 +47,42 @@ may_fail(flag: bool) -> int | #e1(int) | #e2(int) =
     if flag { #e1(5) } else { 7 };
 
 big_closure_host(cap: int, k: int, unused: int, pair: (int, int)) -> int = {
-    f = (x: int) -> {
+    local f = (x: int) -> {
         local_nested(z: int) -> int = z + 1;
-        neg_x = -x;
-        arr = [cap, x, neg_x];
-        elem = arr[0] else #outOfBounds -> 0;
-        rng = 0..=3;
+        local neg_x = -x;
+        local arr = [cap, x, neg_x];
+        local elem = arr[0] else #outOfBounds -> 0;
+        local rng = 0..=3;
         _ = rng;
-        x + 1;
-        infx = elem ~combine~ x;
-        ufcs = neg_x.abs();
-        pun = take_labeled(k:, m: ufcs);
-        id_lam = (a: int) -> a;
-        a = 0;
-        pun_ind = id_lam(a:);
-        handled = may_fail(x == 0)
+        _ = x + 1;
+        local infx = elem ~combine~ x;
+        local ufcs = neg_x.abs();
+        local pun = take_labeled(k:, m: ufcs);
+        local id_lam = (a: int) -> a;
+        local a = 0;
+        local pun_ind = id_lam(a:);
+        local handled = may_fail(x == 0)
             else #e1(v) -> v + cap
             else #e2(v) -> v;
-        m_val = match pair {
+        local m_val = match pair {
             (p0, p1) -> p0 + p1 + cap,
         };
-        m_guard = match x {
+        local m_guard = match x {
             0 -> 0,
             n -> n - n,
         };
-        shadow = {
-            s = 1;
-            inner_s = {
-                s = 2;
+        local shadow = {
+            local s = 1;
+            local inner_s = {
+                local s = 2;
                 s
             };
             inner_s - s - 1
         };
         if x < 0 {
             return neg_x;
-        } else {
-            ()
         };
-        inner = (y: int) -> y + infx + pun + pun_ind + handled + m_val + m_guard + shadow;
+        local inner = (y: int) -> y + infx + pun + pun_ind + handled + m_val + m_guard + shadow;
         inner(1)
     };
     f(2)
@@ -129,7 +127,7 @@ unit_ret(flag: bool) -> () = {
         return;
     };
     if !flag {
-        ();
+        print(0);
     };
     ()
 };
@@ -137,29 +135,29 @@ unit_ret(flag: bool) -> () = {
 add_pair(x: int, y: int) -> int = x + y;
 
 use_pun_and_infix(a: int, b: int) -> int = {
-    sum = a ~add_pair~ b;
-    p = pair_out(a == 1);
-    p0, p1 = p;
-    unit_ret(a == 1);
-    unit_ret(a != 1);
-    x = a;
-    y = b;
+    local sum = a ~add_pair~ b;
+    local p = pair_out(a == 1);
+    local p0, p1 = p;
+    _ = unit_ret(a == 1);
+    _ = unit_ret(a != 1);
+    local x = a;
+    local y = b;
     sum + p0 + p1 + add_pair(x:, y:)
 };
 
 match_rich(b: bool, x: int, p: (int, int)) -> int = {
-    m1 = match b {
+    local m1 = match b {
         true -> 10,
         false -> 20,
     };
-    m2 = match x {
+    local m2 = match x {
         0 -> 1,
         n -> n,
     };
-    m3 = match p {
+    local m3 = match p {
         (a, c) -> a + c,
     };
-    f = (z: int) -> match x {
+    local f = (z: int) -> match x {
         0 -> z,
         _ -> z + 1,
     };
@@ -167,10 +165,10 @@ match_rich(b: bool, x: int, p: (int, int)) -> int = {
 };
 
 main() -> int = {
-    r1 = use_pun_and_infix(1, 2);
-    r2 = match_rich(true, 7, (3, 4));
-    r3 = match_rich(false, 0, (1, 2));
-    r4 = match_rich(true, 9, (0, 1));
+    local r1 = use_pun_and_infix(1, 2);
+    local r2 = match_rich(true, 7, (3, 4));
+    local r3 = match_rich(false, 0, (1, 2));
+    local r4 = match_rich(true, 9, (0, 1));
     r1 + r2 + r3 + r4
 };
 "#;
@@ -201,32 +199,32 @@ handle_all(k: int) -> int =
     emit_err(k)
         else (#a | #b) -> 100
         else #pair(p) -> {
-            x, y = p;
+            local x, y = p;
             x + y
         }
         else (e) -> if (e is #other) else false { 77 } else { 0 };
 
 ops_and_prelude(x: int, y: int) -> int = {
-    a = (-x).abs();
-    i = int(a);
-    f1 = f64(3.5);
-    f2 = f32(2.0f32);
+    local a = (-x).abs();
+    local i = int(a);
+    local f1 = f64(3.5);
+    local f2 = f32(2.0f32);
     _ = f1 / 0.5;
     _ = f2 / f32(1.0f32);
     _ = (10 / 2) else 0;
     _ = (1r / 2r) else 0r;
-    c = (x != y) && (x < y) || (x <= y);
-    n = !c;
-    is_i = x is int;
-    not_b = x is not bool;
-    d = (x div y) else #divByZero -> 0;
-    r = -0.5r;
+    local c = (x != y) && (x < y) || (x <= y);
+    local n = !c;
+    local is_i = x is int;
+    local not_b = x is not bool;
+    local d = (x div y) else #divByZero -> 0;
+    local r = -0.5r;
     _ = r;
-    s_esc = "a\r\t\0\\\"\n";
+    local s_esc = "a\r\t\0\\\"\n";
     _ = len(s_esc);
-    open_rng = 0..;
+    local open_rng = 0..;
     _ = open_rng;
-    empty_atom = #empty();
+    local empty_atom = #empty();
     _ = empty_atom else #empty -> 0;
     if is_i && not_b && !n { i + d } else { 0 }
 };
@@ -336,9 +334,12 @@ fn type_lowering_intersections_unions_empty_domains_and_literals() -> TestRes {
         ZirType::Unknown
     );
 
-    // 4. Empty Int interval -> never (`Unit` in ZIR)
+    // 4. Empty Int interval -> never (`Unknown` in ZIR so diverging `return` values are never unboxed as `Unit`)
     let empty_int = arena.int_interval(Interval::Empty);
-    assert_eq!(lower_type_to_edge_fact(&arena, empty_int).ty, ZirType::Unit);
+    assert_eq!(
+        lower_type_to_edge_fact(&arena, empty_int).ty,
+        ZirType::Unknown
+    );
 
     // 5. Empty tuple (`()`), empty union (`never`), and duplicate union collapse
     let empty_tup = arena.tuple(vec![]);
@@ -379,7 +380,7 @@ classify_float(x: f64) -> int = match x {
 };
 
 nested_decl_host(x: int) -> int = {
-    x + 1;
+    _ = x + 1;
     local_helper(y: int) -> int = y * 2;
     x + 5
 };
@@ -425,11 +426,11 @@ may_nested(flag: bool) -> int | #outer(#inner(int)) =
 @checked
 run_rich(cap: int) -> int = {
     local_sub(z: int) -> int = z + 1;
-    f = (x: int = cap) -> x + 1;
-    m1 = 10.mix(2, b: 5);
-    m2 = 10.mix(b: 5);
-    n1 = may_nested(true) else #outer(p) -> match p { #inner(v) -> v };
-    n2 = (10 div 0) else 3 else 4;
+    local f = (x: int = cap) -> x + 1;
+    local m1 = 10.mix(2, b: 5);
+    local m2 = 10.mix(b: 5);
+    local n1 = may_nested(true) else #outer(p) -> match p { #inner(v) -> v };
+    local n2 = (10 div 0) else 3 else 4;
     f(cap) + m1 + m2 + n1 + n2
 };
 
@@ -448,10 +449,13 @@ main() -> int = run_rich(3);
     let (z_unit, mut z_int) = eval_src("type MyInt = int;\n")?;
     assert_eq!(z_unit.kernel.eval_entry(&mut z_int)?, None);
 
-    // 4. Direct `lower_unit_to_zir` on unsupported `Expr::For` -> `ElabError::UnsupportedExpr`.
+    // 4. Direct `lower_unit_to_zir` on unsupported `Expr::Display` -> `ElabError::UnsupportedExpr`.
     let mut u_int = Interner::new();
-    let (up, ur, ut) =
-        check_module_source(FileId(0), "f() -> int = for x in 0..3 { x };\n", &mut u_int);
+    let (up, ur, ut) = check_module_source(
+        FileId(0),
+        "f(x: int) -> Utf8String = show(x);\n",
+        &mut u_int,
+    );
     let zir_err =
         zed_check::elab::lower_expr::lower_unit_to_zir(&up.arena, &up.top_decls, &ur, &ut, &u_int);
     assert!(matches!(zir_err, Err(ElabError::UnsupportedExpr { .. })));
@@ -462,9 +466,8 @@ main() -> int = run_rich(3);
     let k_err = zed_check::elab::lower_unit_to_kernel(&bp.arena, &bp.top_decls, &br, &bt, &b_int);
     assert!(matches!(k_err, Err(ElabError::UnsupportedExpr { .. })));
 
-    let (g_unit, mut g_int) = eval_src(
-        "g(c: bool) -> int | () = { if c { return 7; }; };\nmain() -> int | () = g(true);\n",
-    )?;
+    let (g_unit, mut g_int) =
+        eval_src("g(c: bool) -> int = { if c { return 7; }; 0 };\nmain() -> int = g(true);\n")?;
     assert_eq!(
         g_unit.kernel.eval_entry(&mut g_int)?,
         Some(Value::Int(Int::from(7)))

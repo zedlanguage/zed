@@ -130,8 +130,8 @@ Box.make_getter() -> (bool -> int) = (c: bool) -> {
     0
 };
 nested_lambdas() -> Utf8String = {
-    f = (c: bool) -> {
-        g = (d: bool) -> { if d { return 10; }; 20 };
+    local f = (c: bool) -> {
+        local g = (d: bool) -> { if d { return 10; }; 20 };
         if c { return g(true); };
         g(false)
     };
@@ -139,15 +139,15 @@ nested_lambdas() -> Utf8String = {
     \"ok\"
 };
 bare_and_multi(c: bool) -> int = {
-    u: bool -> () = (b: bool) -> { if b { return; }; () };
-    p: bool -> (int, int) = (b: bool) -> { if b { return 1, 2; }; (3, 4) };
+    local u: bool -> () = (b: bool) -> { if b { return; }; () };
+    local p: bool -> (int, int) = (b: bool) -> { if b { return 1, 2; }; (3, 4) };
     _ = u(c);
-    a, b = p(c);
+    local a, b = p(c);
     a + b
 };
 unannotated_outer(c: bool) = { if c { return \"hi\"; }; 42 };
 dead_ret(x: f64) = { if x < x { return \"dead\"; }; 1 };
-diverging_if_tail(c: bool) -> int = { if c { return 1; } else { return 2; }; \"dead_tail\" };
+diverging_if_tail(c: bool) -> int = { if c { return 1; } else { return 2; }; _ = \"dead_tail\"; };
 ";
     let mut i1 = Interner::new();
     let (parsed, resolved, typed) = check_module_source(FileId(0), src_ok, &mut i1);
@@ -177,7 +177,7 @@ diverging_if_tail(c: bool) -> int = { if c { return 1; } else { return 2; }; \"d
     );
 
     let run_src = "\
-f(c: bool) -> int = { g: bool -> int = (b: bool) -> { if b { return 7; }; 9 }; g(c) };
+f(c: bool) -> int = { local g: bool -> int = (b: bool) -> { if b { return 7; }; 9 }; g(c) };
 main() -> int = f(true) + f(false);
 ";
     assert_eq!(eval_main(run_src)?, Value::Int(Int::from(16)));
@@ -205,7 +205,7 @@ _, _ = 99;
         "{diags:?}"
     );
 
-    let fallible = "f(m: Map(int, (int, int))) -> int = { a, b = m[0]; a + b };";
+    let fallible = "f(m: Map(int, (int, int))) -> int = { local a, b = m[0]; a + b };";
     let mut i2 = Interner::new();
     let (_, _, t2) = check_module_source(FileId(0), fallible, &mut i2);
     assert_eq!(t2.diags.as_slice().len(), 1, "{:?}", t2.diags.as_slice());
@@ -213,13 +213,13 @@ _, _ = 99;
 
     let valid = "\
 pick(c: bool) -> int = {
-    a, _ = (10, 20);
-    x, y = if c { (1, 2) } else { (3, 4) };
+    local a, _ = (10, 20);
+    local x, y = if c { (1, 2) } else { (3, 4) };
     a + x + y
 };
 nested_atom(c: bool) -> int | #err = {
-    t: (int | #err, Utf8String) | (int, Utf8String) = if c { (#err, \"a\") } else { (5, \"b\") };
-    v, _ = t;
+    local t: (int | #err, Utf8String) | (int, Utf8String) = if c { (#err, \"a\") } else { (5, \"b\") };
+    local v, _ = t;
     v
 };
 main() -> int = pick(true) + pick(false);
@@ -254,13 +254,13 @@ run_all(n: int) -> int = {
     add_cap(x: int = 5) -> int = x + a + b + c + d test { 1 -> 11 }
     unann_ret(flag: bool) = { if flag { return 10; }; 20 };
     fact(k: int) -> int = if k <= 1 { 1 } else { k * fact(k - 1) };
-    p: Pair = (add_cap(n), unann_ret(true));
-    p0, p1 = p;
-    lb = LocalBox(x: 2);
+    local p: Pair = (add_cap(n), unann_ret(true));
+    local p0, p1 = p;
+    local lb = LocalBox(x: 2);
     p0 + p1 + lb.x + fact(5)
 };
 closure_captures_local_decls(outer: int) -> int = {
-    f: int -> int = (y: int) -> {
+    local f: int -> int = (y: int) -> {
         local k = outer + y;
         @note k + 1;
         helper(z: int = outer) -> int = k + z;
@@ -291,7 +291,7 @@ fact_local(n: int) -> int = {
     add_outer(n) + fact(n)
 };
 nested_closure(outer: int) -> int = {
-    f: int -> int = (y: int) -> {
+    local f: int -> int = (y: int) -> {
         local k = outer + y;
         @note k + 1;
         type T = int;
@@ -388,8 +388,8 @@ test_all(x: int[0..=10]) -> int = {
 map_union(c: bool) -> Map(int, Utf8String) = Map(if c { (1, \"a\") } else { (2, \"b\") });
 map_bubble(m: Map(int, (int, Utf8String))) -> Map(int, Utf8String) | #notFound = Map(m[0]);
 concat_both(c: bool) -> int = {
-    a = (if c { [1] } else { [2, 3] }) ++ [4];
-    b = [0] ++ (if c { [1] } else { [2, 3] });
+    local a = (if c { [1] } else { [2, 3] }) ++ [4];
+    local b = [0] ++ (if c { [1] } else { [2, 3] });
     a.len() + b.len()
 };
 ";

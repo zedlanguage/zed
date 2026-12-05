@@ -194,8 +194,8 @@ main() -> int = {
 main() -> int = {
     local empty[i in 5..<2] = i;
     local a[i in 3..=4] = a[i - 1] + 10 with a[2] = 2;
-    e = empty[0] else #notFound -> 0;
-    v = a[4];
+    local e = empty[0] else #notFound -> 0;
+    local v = a[4];
     v + e
 };
 "#;
@@ -228,8 +228,8 @@ main() -> int = {
     let cap_mut_src = r#"
 apply(cb: (int) -> int, x: int) -> int = cb(x);
 main() -> int = {
-    base = 10;
-    step = 2;
+    local base = 10;
+    local step = 2;
     local count_down(n: int) -> int = if n <= 0 { base } else { count_down(n - 1) + step };
     local ping(n: int) -> int = if n <= 0 { base } else { pong(n - 1) + 1 };
     local pong(n: int) -> int = if n <= 0 { base * 2 } else { ping(n - 1) + step };
@@ -254,15 +254,15 @@ main() -> int = Counter(base: 5).sum_to(4);
     let pure_src = r#"
 main() -> int = {
     local f() -> int = g();
-    ans = f();
-    x = 40;
+    local ans = f();
+    local x = 40;
     local g() -> int = x + 2;
     ans
 };
 "#;
     assert_eq!(eval_both_tiers(pure_src)?, Value::Int(Int::from(42)));
 
-    let cyc_src = "main() -> int = { local f() -> int = g(); ans = f(); x = ans + 1; local g() -> int = x + 2; ans };\n";
+    let cyc_src = "main() -> int = { local f() -> int = g(); local ans = f(); local x = ans + 1; local g() -> int = x + 2; ans };\n";
     assert_elab_unsupported(
         cyc_src,
         "local function used before its captured binding is defined",
@@ -274,47 +274,47 @@ main() -> int = {
 fn f03_1d_indexed_def_exhaustive_causality_and_bounded_dynamic_lookback() {
     // Fail-closed rejections: zero-offset, in-domain constant, unversioned dynamic, unbounded.
     let _ = assert_has_code(
-        "f(n: int) = { a[i in 0..<n] = a[i] + 1; a };\n",
+        "f(n: int) = { local a[i in 0..<n] = a[i] + 1; a };\n",
         E_GEN_SELF_CYCLE,
     );
     let _ = assert_has_code(
-        "f() = { a[i in 0..<10] = a[5] + 1; a };\n",
+        "f() = { local a[i in 0..<10] = a[5] + 1; a };\n",
         E_GEN_FORWARD_READ,
     );
     let _ = assert_has_code(
-        "f(n: int, k: int) = { a[i in 0..<n] = a[k] + 1; a };\n",
+        "f(n: int, k: int) = { local a[i in 0..<n] = a[k] + 1; a };\n",
         E_GEN_UNVERSIONED_SELF_READ,
     );
     let _ = assert_has_code(
-        "f(n: int, k: int) = { a[i in 0..<n] = a[i - k] + 1; a };\n",
+        "f(n: int, k: int) = { local a[i in 0..<n] = a[i - k] + 1; a };\n",
         E_GEN_UNBOUNDED_LOOKBACK,
     );
     // `k : int[0..=3]` includes `0` -> NOT strictly positive -> rejected!
     let _ = assert_has_code(
-        "f(k: int[0..=3]) = { a[i in 0..<10] = a[i - k] with a[-3..=-1] = 1; a };\n",
+        "f(k: int[0..=3]) = { local a[i in 0..<10] = a[i - k] with a[-3..=-1] = 1; a };\n",
         E_GEN_UNBOUNDED_LOOKBACK,
     );
     // Nested self-read inside index expression must not be skipped.
     let _ = assert_has_code(
-        "f() = { a[i in 0..<10] = a[a[i - 1]] with a[-1] = 0; a };\n",
+        "f() = { local a[i in 0..<10] = a[a[i - 1]] with a[-1] = 0; a };\n",
         E_GEN_UNBOUNDED_LOOKBACK,
     );
     let _ = assert_has_code(
-        "f() = { a[i in 0..<10] = a[a[i]] with a[-1] = 0; a };\n",
+        "f() = { local a[i in 0..<10] = a[a[i]] with a[-1] = 0; a };\n",
         E_GEN_SELF_CYCLE,
     );
 
     // Positive: bounded dynamic lookback `k : int[1..=3]` with full `[-3..=-1]` coverage.
     let _ = assert_ok(
-        "f(k: int[1..=3]) = { a[i in 0..<10] = a[i - k] + 1 with a[j in -3..=-1] = 0; a };\n",
+        "f(k: int[1..=3]) = { local a[i in 0..<10] = a[i - k] + 1 with a[j in -3..=-1] = 0; a };\n",
     );
     // Positive: finite union of positive bounded intervals (`upper = 4`).
     let _ = assert_ok(
-        "f(k: int[1..=2] | int[3..=4]) = { a[i in 0..<10] = a[i - k] with a[j in -4..=-1] = 0; a };\n",
+        "f(k: int[1..=2] | int[3..=4]) = { local a[i in 0..<10] = a[i - k] with a[j in -4..=-1] = 0; a };\n",
     );
     // Negative: missing boundary `-3` for `k : int[1..=3]`.
     let _ = assert_has_code(
-        "f(k: int[1..=3]) = { a[i in 0..<10] = a[i - k] + 1 with a[j in -2..=-1] = 0; a };\n",
+        "f(k: int[1..=3]) = { local a[i in 0..<10] = a[i - k] + 1 with a[j in -2..=-1] = 0; a };\n",
         E_GEN_MISSING_BOUNDARY,
     );
 }
@@ -453,7 +453,7 @@ fn f04_hyperplane_wavefront_solver_and_fail_closed_multidim_boundaries() {
     let _ = assert_ok(
         r#"
 f() = {
-    dp[i in 0..<4][j in 0..<4] = dp[i + 1][j] + dp[i][j - 1]
+    local dp[i in 0..<4][j in 0..<4] = dp[i + 1][j] + dp[i][j - 1]
         with dp[4][j in 0..<4] = 0, dp[i in 0..<4][-1] = 0;
     dp
 };
@@ -462,7 +462,7 @@ f() = {
     let _ = assert_has_code(
         r#"
 f() = {
-    dp[i in 0..<4][j in 0..<4] = dp[i + 1][j] + dp[i][j - 1]
+    local dp[i in 0..<4][j in 0..<4] = dp[i + 1][j] + dp[i][j - 1]
         with dp[i in 0..<4][-1] = 0;
     dp
 };
@@ -471,23 +471,23 @@ f() = {
     );
     // Cyclic 2D self-reads rejected fail-closed (`E_GEN_FORWARD_READ` / `E_GEN_SELF_CYCLE`).
     let _ = assert_has_code(
-        "f() = { dp[i in 0..<4][j in 0..<4] = dp[i + 1][j] + dp[i - 1][j]; dp };\n",
+        "f() = { local dp[i in 0..<4][j in 0..<4] = dp[i + 1][j] + dp[i - 1][j]; dp };\n",
         E_GEN_FORWARD_READ,
     );
     let _ = assert_has_code(
-        "f() = { dp[i in 0..<4][j in 0..<4] = dp[i][j]; dp };\n",
+        "f() = { local dp[i in 0..<4][j in 0..<4] = dp[i][j]; dp };\n",
         E_GEN_SELF_CYCLE,
     );
     // Nested self-read inside 2D index expression must be walked and inner `dp[i][j]` caught.
     let _ = assert_has_code(
-        "f() = { dp[i in 0..<4][j in 0..<4] = dp[dp[i][j]][j]; dp };\n",
+        "f() = { local dp[i in 0..<4][j in 0..<4] = dp[dp[i][j]][j]; dp };\n",
         E_GEN_SELF_CYCLE,
     );
     // 2D bounded dynamic lookback `dp[i - k][j + 1]` with `k : int[1..=2]` and boundaries.
     let _ = assert_ok(
         r#"
 f(k: int[1..=2]) = {
-    dp[i in 0..<4][j in 0..<4] = dp[i - k][j + 1]
+    local dp[i in 0..<4][j in 0..<4] = dp[i - k][j + 1]
         with dp[r in -2..=-1][j in 0..=4] = 0, dp[i in 0..<4][4] = 0;
     dp
 };
@@ -566,7 +566,7 @@ fn f05_piecewise_disjointness_fail_closed_and_ancestor_branch_paths() {
 
     // 2. Surface `RequiresAssertEmpty` fail-closed -> `E_GEN_UNPROVED_DISJOINTNESS`.
     let d = assert_has_code(
-        "f(a: int, b: int) = { p[a] = 1; p[b] = 2; p };\n",
+        "f(a: int, b: int) = { local p[a] = 1; local p[b] = 2; p };\n",
         E_GEN_UNPROVED_DISJOINTNESS,
     );
     assert!(
@@ -575,8 +575,9 @@ fn f05_piecewise_disjointness_fail_closed_and_ancestor_branch_paths() {
             .iter()
             .any(|x| x.code == E_GEN_UNPROVED_DISJOINTNESS && !x.notes.is_empty())
     );
-    let _ = assert_ok("f(a: int[0..=3], b: int[4..=7]) = { p[a] = 1; p[b] = 2; p };\n");
-    let _ = assert_ok("f(a: int, b: int) = { p[a] = 1; p[b] = 2 with reducer((+)); p };\n");
+    let _ = assert_ok("f(a: int[0..=3], b: int[4..=7]) = { local p[a] = 1; local p[b] = 2; p };\n");
+    let _ =
+        assert_ok("f(a: int, b: int) = { local p[a] = 1; local p[b] = 2 with reducer((+)); p };\n");
 }
 
 #[test]
@@ -588,8 +589,8 @@ fn f06_algebraic_injectivity_witness_for_keyed_mutating_writes() {
         "f(grid: [int], idx: [int]) = for i in 0..<8 { _ = grid[idx[i]]*.relax(); };\n",
         "f(grid: [int]) = for i in 0..<8 { local old = grid[i mod 2]*.relax(); };\n",
         "f(grid: [int]) = for i in 0..<8 { _ = loop k { while k < 2; _ = grid[i mod 2]*.relax(); }; };\n",
-        "f(grid: [int]) = { out[i in 0..<8] = grid[i mod 2]*.relax(); out };\n",
-        "f(grid: [int], idx: [int]) = { out[i in 0..<8] = grid[idx[i]]*.relax(); out };\n",
+        "f(grid: [int]) = { local out[i in 0..<8] = grid[i mod 2]*.relax(); out };\n",
+        "f(grid: [int], idx: [int]) = { local out[i in 0..<8] = grid[idx[i]]*.relax(); out };\n",
         "f(grid: [int]) = for i in 0..<4 { _ = for i in 0..<4 { _ = grid[i]*.relax(); }; };\n",
         "f(grid: [[int]]) = for i in 0..<4, j in 0..<4 { _ = for i in 0..<4 { _ = grid[i][j]*.relax(); }; };\n",
         "f(grid: [int]) = for i in 0..<4 { i = 0; _ = grid[i]*.relax(); };\n",
@@ -601,7 +602,7 @@ fn f06_algebraic_injectivity_witness_for_keyed_mutating_writes() {
 
     // Negative controls: unindexed `*.` mutation inside `IndexedDef` or shadowed inner `loop`/`for`.
     for bad_unidx in [
-        "f(acc: [int]) = { out[i in 0..<4] = acc*.push(i); out };\n",
+        "f(acc: [int]) = { local out[i in 0..<4] = acc*.push(i); out };\n",
         "f(acc: [int]) = for i in 0..<8 { _ = loop i { while i < 2; _ = acc*.push(1); }; };\n",
         "f(acc: [int]) = for i in 0..<8 { _ = for i in 0..<1 { _ = acc*.push(1); }; };\n",
     ] {
@@ -613,8 +614,8 @@ fn f06_algebraic_injectivity_witness_for_keyed_mutating_writes() {
         "f(grid: [int]) = for i in 0..<8 { _ = grid[i]*.relax(); };\n",
         "f(grid: [int]) = for i in 0..<8 { _ = grid[2 * i + 1]*.relax(); };\n",
         "f(grid: [int]) = for i in 0..<8 { _ = grid[i ^ 1]*.relax(); };\n",
-        "f(grid: [int]) = { out[i in 0..<8] = grid[2 * i + 1]*.relax(); out };\n",
-        "f(grid: [[int]]) = for i in 0..<4 { _ = for j in 0..<4 { _ = grid[i][j]*.relax(); }; };\n",
+        "f(grid: [int]) = { local out[i in 0..<8] = grid[2 * i + 1]*.relax(); out };\n",
+        "f(grid: [[int]]) = for i in 0..<4 { for j in 0..<4 { grid[i][j]*.relax(); }; };\n",
     ] {
         let _ = assert_ok(good);
     }
@@ -626,7 +627,7 @@ fn f07_loop_frames_lookback_and_retention_bounded_dynamic_and_fail_closed() {
     let (interner, _parsed, typed) = assert_ok(
         r#"
 f(k: int[1..=4]) = {
-    w = loop t {
+    local w = loop t {
         initial x = 0;
         initial w::frames[i in -4..<-1].x = 1;
         while t < 10;
@@ -649,7 +650,7 @@ f(k: int[1..=4]) = {
     let _ = assert_has_code(
         r#"
 f(k: int[1..=4]) = {
-    w = loop t {
+    local w = loop t {
         initial x = 0;
         initial w::frames[i in -3..<-1].x = 1;
         while t < 10;
@@ -664,19 +665,19 @@ f(k: int[1..=4]) = {
 
     // Fail-closed rejections: zero-offset, constant >= 0, unversioned dynamic, unbounded lookback.
     let _ = assert_has_code(
-        "f() = { w = loop t { initial x = 0; while t < 3; y = w::frames[t].x; x' = x + y; }; w };\n",
+        "f() = { local w = loop t { initial x = 0; while t < 3; y = w::frames[t].x; x' = x + y; }; w };\n",
         E_GEN_SELF_CYCLE,
     );
     let _ = assert_has_code(
-        "f() = { w = loop t { initial x = 0; while t < 3; y = w::frames[0].x; x' = x + y; }; w };\n",
+        "f() = { local w = loop t { initial x = 0; while t < 3; y = w::frames[0].x; x' = x + y; }; w };\n",
         E_GEN_FORWARD_READ,
     );
     let _ = assert_has_code(
-        "f(k: int) = { w = loop t { initial x = 0; while t < 3; y = w::frames[k].x; x' = x + y; }; w };\n",
+        "f(k: int) = { local w = loop t { initial x = 0; while t < 3; y = w::frames[k].x; x' = x + y; }; w };\n",
         E_GEN_UNVERSIONED_SELF_READ,
     );
     let _ = assert_has_code(
-        "f(u: int) = { w = loop t { initial x = 0; while t < 3; y = w::frames[t - u].x; x' = x + y; }; w };\n",
+        "f(u: int) = { local w = loop t { initial x = 0; while t < 3; y = w::frames[t - u].x; x' = x + y; }; w };\n",
         E_GEN_UNBOUNDED_LOOKBACK,
     );
 }
@@ -746,15 +747,15 @@ fn cov_edge_paths_ddg_static_gen_a() {
         r#"
 helper(flag: bool) -> int = {
     local f() -> int = g();
-    base = 10;
+    local base = 10;
     local arr[i in 0..<3] = i + base with arr[-1] = 0;
     local pt[0] = base with pt[k in 1..<2] = k;
-    w1 = loop t { initial s = 0; while t < 2; s' = s + 1; };
-    w2 = loop t { initial s = 0; while t < 2; s' = s + 2; };
-    c1 = w1::len;
-    c2 = w2::len;
-    pair = (arr[2], if flag { c1 } else { pt[0] + c2 - 2 });
-    p0, p1 = pair;
+    local w1 = loop t { initial s = 0; while t < 2; s' = s + 1; };
+    local w2 = loop t { initial s = 0; while t < 2; s' = s + 2; };
+    local c1 = w1::len;
+    local c2 = w2::len;
+    local pair = (arr[2], if flag { c1 } else { pt[0] + c2 - 2 });
+    local p0, p1 = pair;
     local g() -> int = p0 + p1;
     f()
 };
@@ -799,25 +800,25 @@ f(grid: [[int]], bs: [Bucket], acc: [int]) = for i in 0..<4, j in 0..<4 where i 
 
     // 5. `indexed_bounds` symbolic upper + dynamic lookback, `dom_lo == None`, symbolic `< lo` missing boundary.
     let _ = assert_ok(
-        "f(n: int, k: int[1..=3]) = { a[i in 0..<n] = a[i - k] with a[j in -3..=-1] = 0; a };\n",
+        "f(n: int, k: int[1..=3]) = { local a[i in 0..<n] = a[i - k] with a[j in -3..=-1] = 0; a };\n",
     );
     let _ = assert_has_code(
-        "f(xs: [int]) = { a[i in xs] = a[5]; a };\n",
+        "f(xs: [int]) = { local a[i in xs] = a[5]; a };\n",
         E_GEN_FORWARD_READ,
     );
     let _ = assert_has_code(
-        "f(xs: [int], k: int) = { a[i in xs] = a[k]; a };\n",
+        "f(xs: [int], k: int) = { local a[i in xs] = a[k]; a };\n",
         E_GEN_UNVERSIONED_SELF_READ,
     );
     let _ = assert_has_code(
-        "f(n: int) = { a[i in n..<10] = a[n - 1]; a };\n",
+        "f(n: int) = { local a[i in n..<10] = a[n - 1]; a };\n",
         E_GEN_MISSING_BOUNDARY,
     );
 
     // 6. `retention::infer_retention_windows` legacy wrapper, `find_non_key_mut_calls`,
     //    `def_refs` `MutMethodCall` barrier, and `infer_local_decl` unannotated `@checked` local fn.
     let (interner, parsed, _typed) = assert_ok(
-        "f() = { w = loop t { initial x = 0; initial w::frames[-2].x = 0; while t < 5; y = w::frames[t - 2].x; x' = x + y; }; w };\n",
+        "f() = { local w = loop t { initial x = 0; initial w::frames[-2].x = 0; while t < 5; y = w::frames[t - 2].x; x' = x + y; }; w };\n",
     );
     let mut sum = zed_syntax::ast::LoopSyntaxSummary::default();
     let lb_idx = zed_syntax::ast::ExprId(0);
@@ -865,11 +866,11 @@ f(grid: [[int]], bs: [Bucket], acc: [int]) = for i in 0..<4, j in 0..<4 where i 
 fn round2_regressions_all_five_audit_defects() -> TestRes {
     // Defect 2: symbolic multi-piece boundary check must inspect ALL pending pieces, not only `pending[0]`.
     let _ = assert_has_code(
-        "f(n: int) = { dp[i in 1..=n][j in n..=20] = dp[i - 1][j - 1] + 1 with dp[0][j in 0..=10] = 0, dp[i in 0..<n][n - 1] = 0; dp };\n",
+        "f(n: int) = { local dp[i in 1..=n][j in n..=20] = dp[i - 1][j - 1] + 1 with dp[0][j in 0..=10] = 0, dp[i in 0..<n][n - 1] = 0; dp };\n",
         E_GEN_MISSING_BOUNDARY,
     );
     let _ = assert_ok(
-        "f(n: int) = { dp[i in 1..=n][j in n..=20] = dp[i - 1][j - 1] + 1 with dp[0][j in 0..=19] = 0, dp[i in 1..<n][n - 1] = 0; dp };\n",
+        "f(n: int) = { local dp[i in 1..=n][j in n..=20] = dp[i - 1][j - 1] + 1 with dp[0][j in 0..=19] = 0, dp[i in 1..<n][n - 1] = 0; dp };\n",
     );
 
     // Defect 3: 2D CYK & column-major wavefront execution (ZIR descending Theta + Kernel eval) & oblique fail-closed.
@@ -902,7 +903,7 @@ fn round2_regressions_all_five_audit_defects() -> TestRes {
     assert!(solve_signed_axis_schedule(0, &[], &[]).is_none());
 
     // Defect 4a & 4b: piecewise ZIR ordering, forward local fn with default arg, and same-scope shadow guard.
-    let pw_order_src = "main() -> int = { ans = f(); local a[0] = 10; local a[i in 1..=3] = a[i - 1] + 1; local f() -> int = a[3]; ans };\n";
+    let pw_order_src = "main() -> int = { local ans = f(); local a[0] = 10; local a[i in 1..=3] = a[i - 1] + 1; local f() -> int = a[3]; ans };\n";
     let mut pi = Interner::new();
     let (pp, pr, pt) = check_module_source(FileId(0), pw_order_src, &mut pi);
     assert!(!pt.has_errors(), "{:?}", pt.diags.as_slice());
@@ -934,7 +935,8 @@ fn round2_regressions_all_five_audit_defects() -> TestRes {
     assert_eq!(pw_k.eval_entry(&mut pi)?, Some(Value::Int(Int::from(13))));
     let fwd_default_src = "main() -> int = { local a[i in 0..<3] = f(i); local f(x: int, step: int = 10) -> int = x + step; a[2] };\n";
     assert_eq!(eval_both_tiers(fwd_default_src)?, Value::Int(Int::from(12)));
-    let outer_shadow_src = "main() -> int = { a = 99; v = { local a[0] = 10; a[0] }; a + v };\n";
+    let outer_shadow_src =
+        "main() -> int = { local a = 99; local v = { local a[0] = 10; a[0] }; a + v };\n";
     assert_eq!(
         eval_both_tiers(outer_shadow_src)?,
         Value::Int(Int::from(109))
@@ -942,7 +944,7 @@ fn round2_regressions_all_five_audit_defects() -> TestRes {
 
     // Defect 5a: 1D & multi-D `with` boundary overlapping main domain + in-domain const read fail closed.
     let d5a = assert_has_code(
-        "f() = { a[i in 0..=4] = a[2] + 1 with a[2] = 10; a };\n",
+        "f() = { local a[i in 0..=4] = a[2] + 1 with a[2] = 10; a };\n",
         E_GEN_BOUNDARY_COLLISION,
     );
     assert!(
@@ -952,7 +954,7 @@ fn round2_regressions_all_five_audit_defects() -> TestRes {
             .any(|x| x.code == E_GEN_FORWARD_READ)
     );
     let _ = assert_has_code(
-        "f() = { dp[i in 0..=3][j in 0..=3] = dp[i - 1][j] with dp[-1][j in 0..=3] = 0, dp[1][1] = 5; dp };\n",
+        "f() = { local dp[i in 0..=3][j in 0..=3] = dp[i - 1][j] with dp[-1][j in 0..=3] = 0, dp[1][1] = 5; dp };\n",
         E_GEN_BOUNDARY_COLLISION,
     );
 
@@ -977,7 +979,7 @@ fn round2_regressions_all_five_audit_defects() -> TestRes {
     );
     assert!(lower_unit_to_zir(&ep.arena, &ep.top_decls, &er, &et, &bi).is_ok());
     let _ = assert_ok(
-        "f(k: int[1..=1]) = { dp[i in 0..<3][j in 0..<3] = dp[i - k][j - 1] with dp[-1][j in -1..<3] = 0, dp[i in 0..<3][-1] = 0; dp };\n",
+        "f(k: int[1..=1]) = { local dp[i in 0..<3][j in 0..<3] = dp[i - k][j - 1] with dp[-1][j in -1..<3] = 0, dp[i in 0..<3][-1] = 0; dp };\n",
     );
 
     // Extra coverage for `disjoint_mut` pattern binders (`Tuple`, `List`, `Record`, `Else`, `Initial`) & `disjoint_ast` shadowed `loop`.

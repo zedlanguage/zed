@@ -13,7 +13,7 @@ struct Dec { need: int, cp: int, min: int, out: Utf8String }
 hexVal(positional c) = match c {
   #outOfBounds -> 0,
   ch -> {
-    n = int(ch);
+    local n = int(ch);
     if 48 <= n && n <= 57 { n - 48 }          // 0 to 9
     else if 65 <= n && n <= 70 { n - 55 }     // A to F
     else if 97 <= n && n <= 102 { n - 87 }    // a to f

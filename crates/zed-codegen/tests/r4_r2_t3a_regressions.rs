@@ -431,12 +431,12 @@ fn loop_gen_theta_pipeline_wiring_and_overflow_type_fallback_parity() -> TestRes
     let cases = [
         (
             "min_div_neg1",
-            "main() -> int = {\n    r = loop t {\n        while t < 1;\n        initial acc = 0;\n        acc' = ((-9223372036854775807 - 1) div (-1)) else #divByZero -> -1;\n    };\n    r.acc\n};\n",
+            "main() -> int = {\n    local r = loop t {\n        while t < 1;\n        initial acc = 0;\n        acc' = ((-9223372036854775807 - 1) div (-1)) else #divByZero -> -1;\n    };\n    r.acc\n};\n",
             "int:9223372036854775808",
         ),
         (
             "max_add_one",
-            "main() -> int = {\n    r = loop t {\n        while t < 1;\n        initial acc = 0;\n        acc' = 9223372036854775807 + 1;\n    };\n    r.acc\n};\n",
+            "main() -> int = {\n    local r = loop t {\n        while t < 1;\n        initial acc = 0;\n        acc' = 9223372036854775807 + 1;\n    };\n    r.acc\n};\n",
             "int:9223372036854775808",
         ),
     ];

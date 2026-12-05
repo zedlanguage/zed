@@ -116,7 +116,7 @@ fn assert_4way_parity(tag: &str, src: &str, want_canon: &str) -> TestResult {
 fn r4_generations_adversarial_and_failure_as_data_controls() -> TestResult {
     // 1. Missing boundary sentinel rejection (surface `gen-check` + `FrameRing` `#outOfBounds`).
     assert_gen_check_code(
-        "f(n: int) = { walk = loop t { initial p = 1; while t < n; prev2 = walk::frames[t - 2].p; p' = p + prev2; }; walk };",
+        "f(n: int) = { local walk = loop t { initial p = 1; while t < n; prev2 = walk::frames[t - 2].p; p' = p + prev2; }; walk };",
         E_GEN_MISSING_BOUNDARY,
     );
     let mut heap = RtHeap::new();
@@ -131,7 +131,7 @@ fn r4_generations_adversarial_and_failure_as_data_controls() -> TestResult {
 
     // 2. Forward-read (`t + 1`) rejection (surface `gen-check` + `validate_stencil_deps_1d`).
     assert_gen_check_code(
-        "f(n: int) = { walk = loop t { initial p = 0; while t < n; fut = walk::frames[t + 1].p; p' = p + fut; }; walk };",
+        "f(n: int) = { local walk = loop t { initial p = 0; while t < n; fut = walk::frames[t + 1].p; p' = p + fut; }; walk };",
         E_GEN_FORWARD_READ,
     );
     assert!(matches!(
@@ -160,7 +160,7 @@ fn r4_generations_adversarial_and_failure_as_data_controls() -> TestResult {
     // 4. `break;` checkpoint (`U_k`) preservation: broken step is NOT committed!
     let mut interner = Interner::new();
     let (break_unit, mut b_int) = lower_gen_source(
-        "f(n: int) = { s = loop t { while t < n; initial x = 10; if x >= 15 { break; }; x' = x + 2; }; (s.x, s::len) };",
+        "f(n: int) = { local s = loop t { while t < n; initial x = 10; if x >= 15 { break; }; x' = x + 2; }; (s.x, s::len) };",
     )?;
     let b_plan = FrameWindowPlan::from_theta_plan(
         &break_unit.theta_plans[0].1,
@@ -527,11 +527,11 @@ fn r4_generations_adversarial_and_failure_as_data_controls() -> TestResult {
     // 7. Surface 4-way failure-as-data recovery (`else #outOfBounds` & `else #notFound`).
     let src_fail_4way = r#"
 main() -> int = {
-    v = [10, 20, 30];
-    oob = v[9] else #outOfBounds -> 41;
-    m = Map((1, 100), (2, 200));
-    miss = m[9] else #notFound -> 17;
-    hit = m[2] else #notFound -> 0;
+    local v = [10, 20, 30];
+    local oob = v[9] else #outOfBounds -> 41;
+    local m = Map((1, 100), (2, 200));
+    local miss = m[9] else #notFound -> 17;
+    local hit = m[2] else #notFound -> 0;
     oob + miss + hit
 };
 "#;

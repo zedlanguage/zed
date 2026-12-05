@@ -186,12 +186,12 @@ fn lower_cert_to_zir_covers_all_15_witness_details_catalog_entries_and_grades() 
 @injective
 inc(k: int) -> int = k + 1;
 main() -> int = {
-    f = (v: int) -> v mod 2;
-    m = Map((1, 10), (2, 11));
-    g = m.group(f:);
-    r = m.rekey(inc);
-    a = r[2] else #notFound -> 0;
-    b = (g[0] else #notFound -> Map()).count;
+    local f = (v: int) -> v mod 2;
+    local m = Map((1, 10), (2, 11));
+    local g = m.group(f:);
+    local r = m.rekey(inc);
+    local a = r[2] else #notFound -> 0;
+    local b = (g[0] else #notFound -> Map()).count;
     a + b
 };
 "#;

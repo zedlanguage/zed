@@ -43,21 +43,30 @@ pub const E_BRANCH_SHAPE_MISMATCH: &str = "E_BRANCH_SHAPE_MISMATCH";
 /// Form 2 exposed-bindings branches disagree on their non-`local` field set.
 pub const E_BRANCH_BINDING_MISMATCH: &str = "E_BRANCH_BINDING_MISMATCH";
 
-/// Feature-flag configuration for [`crate::check_unit_with_config`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Configuration for [`crate::check_unit_with_config`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckConfig {
     /// Enforces the normative four-form block value/effect rules (`design/03-02 §2.1`).
     ///
-    /// Defaults to `false` on legacy [`crate::check_unit`] so unmigrated corpus
-    /// tests remain undisturbed until cutover; enabled via
-    /// [`crate::check_unit_with_config`] and [`crate::check_module_source_with_config`].
+    /// Enabled by default via [`CheckConfig::default()`] (`CheckConfig::UNIFORM_BLOCKS`).
     pub enforce_uniform_blocks: bool,
 }
 
+impl Default for CheckConfig {
+    fn default() -> Self {
+        Self::UNIFORM_BLOCKS
+    }
+}
+
 impl CheckConfig {
-    /// Strict configuration enabling uniform four-form block checking.
+    /// Default strict configuration enabling uniform four-form block checking.
     pub const UNIFORM_BLOCKS: Self = Self {
         enforce_uniform_blocks: true,
+    };
+
+    /// Explicit opt-out configuration disabling uniform four-form block checking.
+    pub const LEGACY_BLOCKS: Self = Self {
+        enforce_uniform_blocks: false,
     };
 }
 
@@ -130,6 +139,7 @@ pub struct BlockTable {
     pub empty_defs: FastHashSet<DefId>,
     pub(crate) deferred_empty_blocks: FastHashMap<ExprId, EmptyBlockCheck>,
     pub(crate) loop_body_exprs: FastHashSet<ExprId>,
+    pub(crate) diverging_exprs: FastHashSet<ExprId>,
 }
 
 impl BlockTable {

@@ -796,8 +796,9 @@ main() -> int {
 }
 
 #[test]
-fn legacy_default_check_config_remains_100_percent_green() -> TestRes {
-    let legacy_src = "\
+fn default_check_config_enforces_uniform_blocks_and_legacy_opt_out_works() -> TestRes {
+    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
+    let unmasked_src = "\
 compute(n: int) -> int {
   a = n + 1;
   b = a * 2;
@@ -807,14 +808,46 @@ main() -> int {
   compute(10)
 }
 ";
+    assert!(
+        verify_differential(
+            "r6_elab_default_reject",
+            unmasked_src,
+            &OracleConfig::default()
+        )
+        .is_err()
+    );
+    let mut i_leg = Interner::new();
+    let (p_leg, _, t_leg) = check_module_source_with_config(
+        FileId(0),
+        unmasked_src,
+        &mut i_leg,
+        CheckConfig::LEGACY_BLOCKS,
+    );
+    assert!(p_leg.errors.is_empty() && !t_leg.has_errors());
+
+    let migrated_src = "\
+compute(n: int) -> int {
+  local a = n + 1;
+  local b = a * 2;
+  b + 3
+}
+mk(n: int) {
+  a = n + 1;
+  b = a * 2;
+}
+main() -> int {
+  local r = mk(10);
+  compute(10) + r.a + r.b
+}
+";
+    // 25 + 11 + 22 = 58
     let rep = verify_differential(
-        "r6_elab_legacy_compat",
-        legacy_src,
+        "r6_elab_default_uniform",
+        migrated_src,
         &OracleConfig::default(),
     )?;
-    assert_eq!(rep.aot_canonical, "int:25");
+    assert_eq!(rep.aot_canonical, "int:58");
     assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
-    // Sanity-check ZirType::Unit import stays exercised.
     assert_eq!(ZirType::Unit, ZirType::Unit);
     Ok(())
 }

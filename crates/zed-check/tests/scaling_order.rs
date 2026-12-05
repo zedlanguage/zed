@@ -32,19 +32,19 @@ fn generate_order_pipeline_module(n: usize) -> String {
         let _ = writeln!(
             src,
             "pipe_{i}(xs: [int], rows: [Row]) = {{\n\
-             \ta = xs.sortBy(x -> x);\n\
-             \tb = a.where(x -> x > {i});\n\
-             \tc = b.map(x -> x * 2 + {k});\n\
-             \td = c.take(64).drop(1).slice(0..<32);\n\
-             \te = d.sortBy(z -> z);\n\
-             \tf = e.chunkBy(w -> w div 16);\n\
-             \tg = e.sliceByKey(0..=100);\n\
-             \tr1 = rows.sortBy(r -> r.ts);\n\
-             \tr2 = r1.map(r -> r with {{ score = r.score + 1 }});\n\
-             \tr3 = r2.sortBy(q -> q.ts);\n\
-             \tr4 = r3.chunkBy(q -> q.ts div 60);\n\
-             \tr5 = r3.sliceByKey(q -> q.ts, 10..=200);\n\
-             \trv = (0..<100).reverse().sortBy(u -> u);\n\
+             \tlocal a = xs.sortBy(x -> x);\n\
+             \tlocal b = a.where(x -> x > {i});\n\
+             \tlocal c = b.map(x -> x * 2 + {k});\n\
+             \tlocal d = c.take(64).drop(1).slice(0..<32);\n\
+             \tlocal e = d.sortBy(z -> z);\n\
+             \tlocal f = e.chunkBy(w -> w div 16);\n\
+             \tlocal g = e.sliceByKey(0..=100);\n\
+             \tlocal r1 = rows.sortBy(r -> r.ts);\n\
+             \tlocal r2 = r1.map(r -> r with {{ score = r.score + 1 }});\n\
+             \tlocal r3 = r2.sortBy(q -> q.ts);\n\
+             \tlocal r4 = r3.chunkBy(q -> q.ts div 60);\n\
+             \tlocal r5 = r3.sliceByKey(q -> q.ts, 10..=200);\n\
+             \tlocal rv = (0..<100).reverse().sortBy(u -> u);\n\
              \t(f, g, r4, r5, rv)\n\
              }};",
             k = (i % 7) + 1,
@@ -55,25 +55,25 @@ fn generate_order_pipeline_module(n: usize) -> String {
 
 fn generate_deep_order_chain(n: usize) -> String {
     let mut src = String::with_capacity(n * 96);
-    src.push_str("deep_chain(xs: [int]) = {\n\ts0 = xs.sortBy(x -> x);\n");
+    src.push_str("deep_chain(xs: [int]) = {\n\tlocal s0 = xs.sortBy(x -> x);\n");
     for i in 0..n {
         let prev = i;
         let next = i + 1;
         match i % 5 {
             0 => {
-                let _ = writeln!(src, "\ts{next} = s{prev}.where(x -> x > {i});");
+                let _ = writeln!(src, "\tlocal s{next} = s{prev}.where(x -> x > {i});");
             }
             1 => {
-                let _ = writeln!(src, "\ts{next} = s{prev}.map(x -> x * 2 + 1);");
+                let _ = writeln!(src, "\tlocal s{next} = s{prev}.map(x -> x * 2 + 1);");
             }
             2 => {
-                let _ = writeln!(src, "\ts{next} = s{prev}.take(1000).drop(0);");
+                let _ = writeln!(src, "\tlocal s{next} = s{prev}.take(1000).drop(0);");
             }
             3 => {
-                let _ = writeln!(src, "\ts{next} = s{prev}.sortBy(x -> x);");
+                let _ = writeln!(src, "\tlocal s{next} = s{prev}.sortBy(x -> x);");
             }
             _ => {
-                let _ = writeln!(src, "\ts{next} = s{prev}.sliceByKey(0..=500);");
+                let _ = writeln!(src, "\tlocal s{next} = s{prev}.sliceByKey(0..=500);");
             }
         }
     }

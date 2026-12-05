@@ -139,7 +139,7 @@ fn rename_rejects_shadowing_capture_and_preserves_record_fields_and_receivers() 
     );
 
     // 2. Reverse shadowing capture: local `old -> fresh` would capture outer `fresh`.
-    let rev = "fresh = 10;\nf() -> int = { old = 2; fresh + old };\nmain() -> int = f();\n";
+    let rev = "fresh = 10;\nf() -> int = { local old = 2; fresh + old };\nmain() -> int = f();\n";
     let rev_err = edit_source(
         "rev.zed",
         rev,
@@ -173,8 +173,7 @@ fn rename_rejects_shadowing_capture_and_preserves_record_fields_and_receivers() 
     assert!(col_err.is_err(), "top-level collision must be rejected");
 
     // 4. Record field protection: `r.foo` stays `r.foo` while function `foo` renames to `bar`.
-    let rec =
-        "foo(x: int) -> int = x + 1;\nmain() -> int = { r = { foo: 10 }; r.foo + foo(r.foo) };\n";
+    let rec = "foo(x: int) -> int = x + 1;\nmain() -> int = { local r = { foo: 10 }; r.foo + foo(r.foo) };\n";
     let rec_out = edit_source(
         "rec.zed",
         rec,
@@ -217,7 +216,8 @@ fn rename_rejects_shadowing_capture_and_preserves_record_fields_and_receivers() 
     );
 
     // 6. Punned record & call arg expansion on rename.
-    let pun = "take(x: int) -> int = x;\nx = 7;\nmain() -> int = { r = { x: }; r.x + take(x:) };\n";
+    let pun =
+        "take(x: int) -> int = x;\nx = 7;\nmain() -> int = { local r = { x: }; r.x + take(x:) };\n";
     let pun_out = edit_source(
         "pun.zed",
         pun,
@@ -409,7 +409,7 @@ fn semantic_uses_port_method_queries_struct_fingerprint_and_pin_bytes_order() ->
     let pure_rec = "\
 struct Box { stdout: int }
 read_box(b: Box) -> int = b.stdout;
-read_lit() -> int = { r = { stdout: 7 }; r.stdout };
+read_lit() -> int = { local r = { stdout: 7 }; r.stdout };
 main() -> int = read_box(Box(stdout: 3)) + read_lit();
 ";
     let port_hits = query_source(

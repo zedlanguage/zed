@@ -48,19 +48,19 @@ rekey_users(users: Set(User)) -> Map(int, User) = users.rekey(u -> u.id);
 sort_points(ps: [Point]) -> [Point] = ps.sortBy(p -> p.x);
 
 main() -> (int, int, int, int, int) = {
-    p1 = Point(x: 1, y: 2);
-    p2 = Point(x: 1, y: 2);
-    cp = ColoredPoint(x: 3, y: 4, color: #red);
-    r1 = { x: 1, y: 2 };
-    eq_rec = if r1 == { x: 1, y: 2 } { 1 } else { 0 };
-    eq_ctor = if p1 == p2 { 1 } else { 0 };
-    eq_cp = if cp == ColoredPoint(x: 3, y: 4, color: #blue) { 1 } else { 0 };
-    u = User(id: 7, email: "a@b.c");
-    us = Set(u);
-    by_id = rekey_users(us);
-    found_id = (by_id[7] else #notFound -> u).id;
-    sorted = sort_points([Point(x: 5, y: 0), p1]);
-    first_x = (sorted[0] else #outOfBounds -> p1).x;
+    local p1 = Point(x: 1, y: 2);
+    local p2 = Point(x: 1, y: 2);
+    local cp = ColoredPoint(x: 3, y: 4, color: #red);
+    local r1 = { x: 1, y: 2 };
+    local eq_rec = if r1 == { x: 1, y: 2 } { 1 } else { 0 };
+    local eq_ctor = if p1 == p2 { 1 } else { 0 };
+    local eq_cp = if cp == ColoredPoint(x: 3, y: 4, color: #blue) { 1 } else { 0 };
+    local u = User(id: 7, email: "a@b.c");
+    local us = Set(u);
+    local by_id = rekey_users(us);
+    local found_id = (by_id[7] else #notFound -> u).id;
+    local sorted = sort_points([Point(x: 5, y: 0), p1]);
+    local first_x = (sorted[0] else #outOfBounds -> p1).x;
     (
         eq_rec + eq_ctor + eq_cp,
         sum_point(p1),
@@ -204,7 +204,7 @@ fn a3_11_coll_seq_union_len_and_slice_arity_paths() {
     // Homogeneous union of distinct `Set` types checks cleanly via `.len` and `len(...)`.
     let ok_src = r#"
 set_union_len(b: bool) -> int = {
-    s = if b { Set(1, 2) } else { Set("a") };
+    local s = if b { Set(1, 2) } else { Set("a") };
     s.len + len(s)
 };
 "#;

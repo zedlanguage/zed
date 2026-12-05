@@ -119,7 +119,7 @@ fn gallery_g01_to_g05_parallel_sum_histogram_dp_fsm_and_search() -> TestRes {
     // G02 — Scatter and gather histogram equivalence verified via 4-way differential parity.
     let g02_src = r#"
 scatter_hist(lens: Vec(int)) -> Vec(int) = {
-    run = loop t {
+    local run = loop t {
         initial c1 = 0;
         initial c2 = 0;
         initial c3 = 0;
@@ -132,7 +132,7 @@ scatter_hist(lens: Vec(int)) -> Vec(int) = {
     [run.c1, run.c2, run.c3]
 };
 count_eq(lens: Vec(int), target: int) -> int = {
-    run = loop t {
+    local run = loop t {
         initial c = 0;
         while t < lens.len;
         w = lens[t] else #outOfBounds -> 0;
@@ -141,9 +141,9 @@ count_eq(lens: Vec(int), target: int) -> int = {
     run.c
 };
 main() -> Vec(int) = {
-    lens = [1, 3, 2, 1, 3, 3, 2];
-    ha = scatter_hist(lens);
-    hb = [count_eq(lens, 1), count_eq(lens, 2), count_eq(lens, 3)];
+    local lens = [1, 3, 2, 1, 3, 3, 2];
+    local ha = scatter_hist(lens);
+    local hb = [count_eq(lens, 1), count_eq(lens, 2), count_eq(lens, 3)];
     [
         (ha[0] else #outOfBounds -> -1) - (hb[0] else #outOfBounds -> -2),
         (ha[1] else #outOfBounds -> -1) - (hb[1] else #outOfBounds -> -2),
@@ -221,7 +221,7 @@ count_runs(xs: Vec(int)) -> int =
     if xs.len == 0 {
         0
     } else {
-        run = loop t {
+        local run = loop t {
             initial runs = 1;
             initial prev = xs[0] else #outOfBounds -> 0;
             while t + 1 < xs.len;
@@ -341,7 +341,7 @@ main() -> Vec(int) = [count_runs([1, 1, 2, 2, 2, 1, 3, 3]), count_runs([7])];
     assert_eq!(ws21.units.len(), 2);
     let g12_src = r#"
 mean_only(xs: Vec(int)) -> int = {
-    run = loop t {
+    local run = loop t {
         initial s = 0;
         while t < xs.len;
         s' = s + (xs[t] else #outOfBounds -> 0);
@@ -397,8 +397,8 @@ fn gallery_g13_to_g20_remap_ports_exhaustive_resilient_ring_kadane_and_staged_pe
     let g13_4way = r#"
 main() -> Vec(int) = {
     // Course 10 taught by 1 & 2; course 20 taught by 3.
-    t_of = [10, 10, 20];
-    run = loop t {
+    local t_of = [10, 10, 20];
+    local run = loop t {
         initial c10 = 0;
         initial c20 = 0;
         while t < t_of.len;
@@ -469,8 +469,8 @@ main() -> Vec(Utf8String) = [romanDigit(1), romanDigit(4), romanDigit(9)];
     let g16_src = r#"
 parse_pos(x: int) -> int | #parseError = if x < 0 { #parseError } else { x * 2 };
 main() -> Vec(int) = {
-    raw = [3, -1, 5, -4, 7];
-    run = loop t {
+    local raw = [3, -1, 5, -4, 7];
+    local run = loop t {
         initial ok_sum = 0;
         initial bad_cnt = 0;
         while t < raw.len;
@@ -487,7 +487,7 @@ main() -> Vec(int) = {
     // G17 — Window-2 recurrence compiles to two-slot ring (`RetentionWindow::Fixed(2)` + `TraceOrderCert`).
     let g17_check = r#"
 verlet() = {
-    w = loop t {
+    local w = loop t {
         initial pos = 0;
         initial w::frames[i in -2..<-1].pos = 0;
         while t < 8;
@@ -606,8 +606,8 @@ verlet() = {
     // G18 — Demand-driven indexes (scan-only flat sum compiles without index allocation).
     let g18_src = r#"
 main() -> int = {
-    costs = [12, 8, 25, 15, 40];
-    run = loop t {
+    local costs = [12, 8, 25, 15, 40];
+    local run = loop t {
         initial sum = 0;
         while t < costs.len;
         sum' = sum + (costs[t] else #outOfBounds -> 0);
@@ -641,8 +641,8 @@ struct User { id: int, score: int }
 decode_user(id: int, score: int) -> User | #parseError =
     if id < 0 { #parseError } else { User(id: id, score: score) };
 main() -> Vec(int) = {
-    u1 = decode_user(5, 99) else #parseError -> User(id: 0, score: 0);
-    u2 = decode_user(-1, 10) else #parseError -> User(id: -1, score: -1);
+    local u1 = decode_user(5, 99) else #parseError -> User(id: 0, score: 0);
+    local u2 = decode_user(-1, 10) else #parseError -> User(id: -1, score: -1);
     [u1.id, u1.score, u2.id]
 };
 "#;

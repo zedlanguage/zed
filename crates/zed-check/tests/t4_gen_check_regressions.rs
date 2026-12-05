@@ -105,18 +105,18 @@ fn sp(a: u32, b: u32) -> Span {
 fn sec1_nested_stops_i128_presburger_and_break_closed_forms() {
     // 1. Branch-nested `while` / `until` is NOT an unconditional upper bound.
     assert_has_code(
-        "f() = { sim = loop t { initial x = 0; if false { while t < 5; }; x' = x + 1; }; sim::frames };",
+        "f() = { local sim = loop t { initial x = 0; if false { while t < 5; }; x' = x + 1; }; sim::frames };",
         E_GEN_UNBOUNDED_FRAMES,
     );
     let nested_len = assert_ok(
-        "f() = { sim = loop t { initial x = 0; if false { while t < 5; }; x' = x + 1; }; sim::len };",
+        "f() = { local sim = loop t { initial x = 0; if false { while t < 5; }; x' = x + 1; }; sim::len };",
     );
     assert_eq!(nested_len.loops[0].step_count.exact_const, None);
     assert!(!nested_len.loops[0].step_count.has_upper_bound);
     assert!(nested_len.loops[0].step_count.may_be_zero);
     // Proves `sim::len` is NOT singleton `5`.
     assert_has_code(
-        "f() -> 5 = { sim = loop t { initial x = 0; if false { while t < 5; }; x' = x + 1; }; sim::len };",
+        "f() -> 5 = { local sim = loop t { initial x = 0; if false { while t < 5; }; x' = x + 1; }; sim::len };",
         E_RETURN_TYPE_MISMATCH,
     );
 
@@ -180,7 +180,7 @@ fn sec1_nested_stops_i128_presburger_and_break_closed_forms() {
             Some(4),
         ),
         (
-            "f() = loop t { initial x = 0; if t < 3 { _ = 0; } else { break; }; x' = x + 1; };",
+            "f() = loop t { initial x = 0; if t < 3 { print(t); } else { break; }; x' = x + 1; };",
             Some(4),
         ),
         (
@@ -202,7 +202,7 @@ fn sec1_nested_stops_i128_presburger_and_break_closed_forms() {
     }
 
     let sym_brk = assert_ok(
-        "f(lim: int) = { sim = loop t { initial x = 0; if t >= lim { break; }; x' = x + 1; }; sim::frames };",
+        "f(lim: int) = { local sim = loop t { initial x = 0; if t >= lim { break; }; x' = x + 1; }; sim::frames };",
     );
     assert!(sym_brk.loops[0].step_count.is_statically_counted());
     assert!(sym_brk.loops[0].step_count.has_upper_bound);
@@ -260,7 +260,7 @@ f() = loop t {
     assert_has_code(
         r#"
 f() = {
-  walk = loop t {
+  local walk = loop t {
     initial x = 0;
     while t < 3;
     prev = walk::frames[t - 1].x;
@@ -291,7 +291,7 @@ f() = loop t {
         r#"
 accept_int_or_str(v: int | Utf8String) = v;
 f() = {
-  sim = loop t {
+  local sim = loop t {
     initial x = 0;
     while t < 3;
     inner[i in 0..<2] = i;
@@ -308,7 +308,7 @@ f() = {
         r#"
 only_int(v: int) = v;
 f() = {
-  sim = loop t {
+  local sim = loop t {
     initial x = 0;
     while t < 3;
     x' = if t == 0 { "hello" } else { 42 };
@@ -325,7 +325,7 @@ f() = {
         r#"
 only_int_bool(v: int | bool) = v;
 f() = {
-  sim = loop t {
+  local sim = loop t {
     initial x = 0;
     while t < 4;
     x' = if x is int { true } else { "str" };
@@ -339,7 +339,7 @@ f() = {
         r#"
 accept_ibs(v: int | bool | Utf8String) = v;
 f() = {
-  sim = loop t {
+  local sim = loop t {
     initial x = 0;
     while t < 4;
     initial fl = 1.5;
@@ -358,7 +358,7 @@ f() = {
     assert_has_code(
         r#"
 f() = {
-  bad[i in 0..<5] = if i == 0 { "boom" } else { bad[i - 1] + 1 } with bad[-1] = 0;
+  local bad[i in 0..<5] = if i == 0 { "boom" } else { bad[i - 1] + 1 } with bad[-1] = 0;
   bad
 };
 "#,
@@ -387,12 +387,12 @@ fn sec3_for_key_value_binder_typing() {
 need_str(s: Utf8String) = s;
 need_int(x: int) = x + 1;
 test_for(s: Set(Utf8String), bs: Bytes, grid: Map(int, Map(Utf8String, bool)), u: Map(Utf8String, int) | Map(Utf8String, int)) = {
-  r1 = for k -> v in {"b" -> 2, "a" -> 1} { (need_str(k), need_int(v)) };
-  r2 = for k -> v in s { (need_str(k), need_str(v)) };
-  r3 = for i -> b in bs { (need_int(i), need_int(b)) };
-  r4 = for b in bs { need_int(b) };
-  r5 = for r -> c -> flag in grid { if flag { (need_int(r), need_str(c)) } else { (0, "") } };
-  r6 = for k -> v in u { (need_str(k), need_int(v)) };
+  local r1 = for k -> v in {"b" -> 2, "a" -> 1} { (need_str(k), need_int(v)) };
+  local r2 = for k -> v in s { (need_str(k), need_str(v)) };
+  local r3 = for i -> b in bs { (need_int(i), need_int(b)) };
+  local r4 = for b in bs { need_int(b) };
+  local r5 = for r -> c -> flag in grid { if flag { (need_int(r), need_str(c)) } else { (0, "") } };
+  local r6 = for k -> v in u { (need_str(k), need_int(v)) };
   (r1, r2, r3, r4, r5, r6)
 };
 "#,
@@ -414,7 +414,7 @@ fn sec4_bounded_morphisms_piecewise_join_causality_and_symbolic_utvpi() {
     assert_has_code(
         r#"
 f() -> int = {
-  sim = loop t { initial x = 0; while t < 5; x' = x + 1; };
+  local sim = loop t { initial x = 0; while t < 5; x' = x + 1; };
   sim::frames[999999].x
 };
 "#,
@@ -423,7 +423,7 @@ f() -> int = {
     assert_has_code(
         r#"
 f(flag: bool) -> int = {
-  sim = loop t { initial x = 0; while t < 5; if flag { break; }; x' = x + 1; };
+  local sim = loop t { initial x = 0; while t < 5; if flag { break; }; x' = x + 1; };
   sim::frames[4].x
 };
 "#,
@@ -432,8 +432,8 @@ f(flag: bool) -> int = {
     assert_has_code(
         r#"
 f(n: int) -> int = {
-  sim = loop t { initial x = 0; while t * t < n; x' = x + 1; };
-  recent = sim::frames with bound(4);
+  local sim = loop t { initial x = 0; while t * t < n; x' = x + 1; };
+  local recent = sim::frames with bound(4);
   recent[999999].x
 };
 "#,
@@ -442,10 +442,10 @@ f(n: int) -> int = {
     let handled_frames = assert_ok(
         r#"
 f(flag: bool, idx: int) -> (int, int) = {
-  exact = loop t { initial x = 0; while t < 5; x' = x + 1; };
-  v1 = exact::frames[idx].x else #outOfBounds -> -1;
-  trunc = loop t { initial x = 0; while t < 5; if flag { break; }; x' = x + 1; };
-  v2 = trunc::frames[4].x else #notFound -> -1;
+  local exact = loop t { initial x = 0; while t < 5; x' = x + 1; };
+  local v1 = exact::frames[idx].x else #outOfBounds -> -1;
+  local trunc = loop t { initial x = 0; while t < 5; if flag { break; }; x' = x + 1; };
+  local v2 = trunc::frames[4].x else #notFound -> -1;
   (v1, v2)
 };
 "#,
@@ -474,9 +474,9 @@ top_pw[i in 0..<4] = i;
 top_pw[i in 4..<8] = top_pw[i - 1] + 1;
 
 use_pw(k: int) -> (int, int, int, int, #notFound) = {
-  blk_pw[i in 0..<3] = i * 10;
-  blk_pw[i in 3..<6] = blk_pw[i - 1] + blk_pw[0];
-  d = blk_pw[k] else #outOfBounds -> -1;
+  local blk_pw[i in 0..<3] = i * 10;
+  local blk_pw[i in 3..<6] = blk_pw[i - 1] + blk_pw[0];
+  local d = blk_pw[k] else #outOfBounds -> -1;
   (top_pw[2], top_pw[7], blk_pw[1], blk_pw[5] + d, only_not_found(top_pw[-50]))
 };
 "#,
@@ -503,23 +503,23 @@ bad() -> int = top_pw[99];
     // 3. Loop & `IndexedDef` causality + step-local negative lookback + `t == 0` break sentinel.
     for (src, code) in [
         (
-            "f() = { w = loop t { initial x = 0; while t < 3; y = w::frames[t].x; x' = x + y; }; w };",
+            "f() = { local w = loop t { initial x = 0; while t < 3; y = w::frames[t].x; x' = x + y; }; w };",
             "E_GEN_SELF_CYCLE",
         ),
         (
-            "f() = { w = loop t { initial x = 0; while t < 3; y = w::frames[0].x; x' = x + y; }; w };",
+            "f() = { local w = loop t { initial x = 0; while t < 3; y = w::frames[0].x; x' = x + y; }; w };",
             E_GEN_FORWARD_READ,
         ),
         (
-            "f(k: int) = { w = loop t { initial x = 0; while t < 3; y = w::frames[k].x; x' = x + y; }; w };",
+            "f(k: int) = { local w = loop t { initial x = 0; while t < 3; y = w::frames[k].x; x' = x + y; }; w };",
             "E_GEN_UNVERSIONED_SELF_READ",
         ),
         (
-            "f() = { w = loop t { initial x = 0; while t < 3; fr = w::frames; x' = x + 1; }; w };",
+            "f() = { local w = loop t { initial x = 0; while t < 3; fr = w::frames; x' = x + 1; }; w };",
             E_GEN_UNBOUNDED_LOOKBACK,
         ),
         (
-            "f() = { w = loop t { initial x = 0; while t < 3; sl = t + 1; prev_sl = w::frames[t - 1].sl; x' = x + prev_sl; }; w };",
+            "f() = { local w = loop t { initial x = 0; while t < 3; sl = t + 1; prev_sl = w::frames[t - 1].sl; x' = x + prev_sl; }; w };",
             E_GEN_MISSING_BOUNDARY,
         ),
         (
@@ -529,39 +529,39 @@ bad() -> int = top_pw[99];
         ("cyc[i in 0..<10] = cyc[i] + 1;", "E_GEN_SELF_CYCLE"),
         ("cyc[i in 0..<10] = cyc[5] + 1;", E_GEN_FORWARD_READ),
         (
-            "f(n: int) = { cyc[i in 0..<10] = cyc[n] + 1; cyc };",
+            "f(n: int) = { local cyc[i in 0..<10] = cyc[n] + 1; cyc };",
             "E_GEN_UNVERSIONED_SELF_READ",
         ),
         (
-            "id_fn(x: int) = x;\nf() = { cyc[i in 0..<10] = cyc[id_fn(i)] + 1; cyc };",
+            "id_fn(x: int) = x;\nf() = { local cyc[i in 0..<10] = cyc[id_fn(i)] + 1; cyc };",
             E_GEN_UNBOUNDED_LOOKBACK,
         ),
         (
-            "f() = { cyc[i in 0..<4] = { alias = cyc; 0 }; cyc };",
+            "f() = { local cyc[i in 0..<4] = { local alias = cyc; 0 }; cyc };",
             E_GEN_UNBOUNDED_LOOKBACK,
         ),
         (
-            "f() = { dp[i in 0..<4][j in 0..<4] = dp[i][j]; dp };",
+            "f() = { local dp[i in 0..<4][j in 0..<4] = dp[i][j]; dp };",
             "E_GEN_SELF_CYCLE",
         ),
         (
-            "f() = { dp[i in 0..<4][j in 0..<4] = dp[i + 1][j - 1]; dp };",
+            "f() = { local dp[i in 0..<4][j in 0..<4] = dp[i + 1][j - 1]; dp };",
             E_GEN_MISSING_BOUNDARY,
         ),
         (
-            "f() = { dp[i in 0..<4][j in 0..<4] = dp[i + 1][j] + dp[i - 1][j]; dp };",
+            "f() = { local dp[i in 0..<4][j in 0..<4] = dp[i + 1][j] + dp[i - 1][j]; dp };",
             E_GEN_FORWARD_READ,
         ),
         (
-            "f() = { dp[i in 0..<4][j in 0..<4] = { row = dp[i]; 0 }; dp };",
+            "f() = { local dp[i in 0..<4][j in 0..<4] = { local row = dp[i]; 0 }; dp };",
             E_GEN_UNBOUNDED_LOOKBACK,
         ),
         (
-            "f(xs: [int]) = { a[i in xs] = a[i - 1]; a };",
+            "f(xs: [int]) = { local a[i in xs] = a[i - 1]; a };",
             E_GEN_MISSING_BOUNDARY,
         ),
         (
-            "f(xs: [int]) = { dp[i in xs][j in 0..<4] = dp[i - 1][j]; dp };",
+            "f(xs: [int]) = { local dp[i in xs][j in 0..<4] = dp[i - 1][j]; dp };",
             E_GEN_MISSING_BOUNDARY,
         ),
     ] {
@@ -572,19 +572,19 @@ bad() -> int = top_pw[99];
     let sym_ok = assert_ok(
         r#"
 symbolic_dp(n: int, m: int, a: int, b: int) = {
-  huge[i in 1000000001..<n][j in 0..<4] = huge[i - 1][j]
+  local huge[i in 1000000001..<n][j in 0..<4] = huge[i - 1][j]
     with huge[1000000000][j in 0..<4] = 0;
 
-  plus1[i in 0..<(n + 1)][j in 0..<(m + 1)] = plus1[i - 1][j] + plus1[i][j - 1]
+  local plus1[i in 0..<(n + 1)][j in 0..<(m + 1)] = plus1[i - 1][j] + plus1[i][j - 1]
     with plus1[-1][j in 0..<(m + 1)] = 0, plus1[i in 0..<(n + 1)][-1] = 0;
 
-  diag_up[i in 0..<4][j in 0..<4] = diag_up[i - 1][j + 1]
+  local diag_up[i in 0..<4][j in 0..<4] = diag_up[i - 1][j + 1]
     with diag_up[-1][j in 0..=4] = 0, diag_up[i in 0..<4][4] = 0;
 
-  shifted1d[i in a..<b] = shifted1d[i - 1] + shifted1d[a - 1]
+  local shifted1d[i in a..<b] = shifted1d[i - 1] + shifted1d[a - 1]
     with shifted1d[a - 1] = 0;
 
-  trans1d[i in (a + 5)..<(b + 5)] = trans1d[i - 1]
+  local trans1d[i in (a + 5)..<(b + 5)] = trans1d[i - 1]
     with trans1d[a + 4] = 0;
 
   (huge, plus1, diag_up, shifted1d, trans1d)
@@ -595,23 +595,23 @@ symbolic_dp(n: int, m: int, a: int, b: int) = {
 
     for (bad_sym, code) in [
         (
-            "f(a: int, b: int) = { x[i in a..<b] = x[i - 1] with x[-1] = 0; x };",
+            "f(a: int, b: int) = { local x[i in a..<b] = x[i - 1] with x[-1] = 0; x };",
             E_GEN_MISSING_BOUNDARY,
         ),
         (
-            "f(n: int, m: int) = { dp[i in 0..<(n + 1)][j in 0..<(m + 1)] = dp[i - 1][j] with dp[-1][j in 0..<m] = 0; dp };",
+            "f(n: int, m: int) = { local dp[i in 0..<(n + 1)][j in 0..<(m + 1)] = dp[i - 1][j] with dp[-1][j in 0..<m] = 0; dp };",
             E_GEN_MISSING_BOUNDARY,
         ),
         (
-            "f(a: int, b: int) = { x[i in a..<b] = x[0] with x[a - 1] = 0; x };",
+            "f(a: int, b: int) = { local x[i in a..<b] = x[0] with x[a - 1] = 0; x };",
             E_GEN_FORWARD_READ,
         ),
         (
-            "f(a: int, b: int) = { x[i in a..<b] = x[i - 1] with x[a - 1] = 0, x[a - 1] = 1; x };",
+            "f(a: int, b: int) = { local x[i in a..<b] = x[i - 1] with x[a - 1] = 0, x[a - 1] = 1; x };",
             E_GEN_BOUNDARY_COLLISION,
         ),
         (
-            "f(n: int) = { dp[i in 0..<n][j in 0..<n] = dp[i - 1][j] with dp[-1][j in 0..<n] = 0, dp[-1][j in 0..<n] = 1; dp };",
+            "f(n: int) = { local dp[i in 0..<n][j in 0..<n] = dp[i - 1][j] with dp[-1][j in 0..<n] = 0, dp[-1][j in 0..<n] = 1; dp };",
             E_GEN_BOUNDARY_COLLISION,
         ),
     ] {
@@ -889,7 +889,7 @@ fn verify_radix_tiebreak_parity() {
 
     // Surface piecewise collision check still fires cleanly.
     assert_has_code(
-        "f(w: int, n: int) = { p[i in 0..=w] = i; p[i in w..<n] = i; p };",
+        "f(w: int, n: int) = { local p[i in 0..=w] = i; local p[i in w..<n] = i; p };",
         E_GEN_PIECEWISE_COLLISION,
     );
     let ok_top = assert_ok("top_a[i in 0..<3] = i;");

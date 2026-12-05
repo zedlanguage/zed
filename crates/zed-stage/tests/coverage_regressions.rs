@@ -35,7 +35,7 @@ rec_guard(n: int) -> int = if n > 0 && rec_guard(n - 1) >= 0 { n } else { 0 };
 call_unann(x: int) -> int = unann(x);
 all_forms(a: int) -> int = {
   _ = 1..10;
-  r = { x: k };
+  local r = { x: k };
   _ = r with { x = k };
   _ = (y: int = k) -> y + k;
   _ = for i in 1..5 where k > 0 { k };
@@ -426,7 +426,7 @@ main() -> Utf8String = if label(tag) == \"[zed]\" { \"ok:${Utf8String(tag)}\" } 
 
     // 2. Impure `Utf8String` overload transitively marks caller impure; user overload residualizes cleanly.
     let impure_src = "\
-Utf8String(n: int) -> Utf8String = { r = { v: n }; if r.v > 0 { \"pos\" } else { \"neg\" } };
+Utf8String(n: int) -> Utf8String = { local r = { v: n }; if r.v > 0 { \"pos\" } else { \"neg\" } };
 fmt_n(n: int) -> Utf8String = \"n=${n}\";
 main() -> Utf8String = fmt_n(5);
 ";

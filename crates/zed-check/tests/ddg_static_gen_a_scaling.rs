@@ -115,9 +115,9 @@ fn build_value_and_local_order_fixture(n: usize) -> ParsedFixture {
             let _ = writeln!(src, "v{i} = v{} + 1;", i - 1);
         }
     }
-    src.push_str("main() -> int = {\n    k = 7;\n");
+    src.push_str("main() -> int = {\n    local k = 7;\n");
     for i in 0..n {
-        let _ = writeln!(src, "    b{i} = {i};");
+        let _ = writeln!(src, "    local b{i} = {i};");
         if i == 0 {
             let _ = writeln!(src, "    local f0(x: int) -> int = x + k + b0;");
         } else {

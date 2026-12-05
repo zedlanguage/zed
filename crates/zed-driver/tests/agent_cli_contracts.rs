@@ -52,7 +52,7 @@ struct Boxed {
 local helper(b: Boxed) -> int = double(b.val);
 
 main() -> int = {
-    b = Boxed(val: 21);
+    local b = Boxed(val: 21);
     helper(b)
 };
 ";
@@ -381,9 +381,9 @@ fn dev_mem_size_targets_explain_and_fix_plan_contracts() -> TestRes {
 local step(v: Vec(int)) -> Vec(int) = v.push(7);
 
 main() -> int = {
-    v0 = [1, 2, 3];
-    v1 = step(v0);
-    c = clamp(len(v1), 0, 10);
+    local v0 = [1, 2, 3];
+    local v1 = step(v0);
+    local c = clamp(len(v1), 0, 10);
     c
 };
 ";

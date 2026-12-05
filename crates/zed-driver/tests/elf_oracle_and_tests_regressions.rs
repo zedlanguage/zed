@@ -132,7 +132,7 @@ fn size_classifies_restitute_companions_and_targets_requires_cc() -> TestRes {
 check_head(xs: [int], flag: bool) -> int | #bad =
     if flag { len(xs) } else { #bad };
 main() -> int = {
-    a = [1, 2, 3];
+    local a = [1, 2, 3];
     (check_head(a, false) else #bad -> len(a))
 };
 ";

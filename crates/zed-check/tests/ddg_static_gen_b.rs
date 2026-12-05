@@ -181,7 +181,7 @@ fn f10_multi_var_binary_search_conditional_measure_and_all_scope_termination() -
     let ok_src = r#"
 @total
 bsearch(xs: [int], target: int) -> int {
-    r = loop {
+    local r = loop {
         initial lo = 0;
         initial hi = xs.len();
         while lo < hi;
@@ -194,7 +194,7 @@ bsearch(xs: [int], target: int) -> int {
 
 @total
 bsearch_inclusive(xs: [int], target: int) -> int {
-    r = loop {
+    local r = loop {
         initial lo = 0;
         initial hi = xs.len() - 1;
         while lo <= hi;
@@ -207,7 +207,7 @@ bsearch_inclusive(xs: [int], target: int) -> int {
 
 @total
 cond_step(n: int[0..], flag: bool) -> int {
-    r = loop {
+    local r = loop {
         initial k = n;
         while k > 0;
         k' = if flag { k - 1 } else { k - 2 };
@@ -217,7 +217,7 @@ cond_step(n: int[0..], flag: bool) -> int {
 
 @total
 match_step(n: int[0..], tag: #a | #b) -> int {
-    r = loop {
+    local r = loop {
         initial k = n;
         while k > 0;
         k' = match tag {
@@ -230,7 +230,7 @@ match_step(n: int[0..], tag: #a | #b) -> int {
 
 @total
 two_ptr(xs: [int], target: int) -> int {
-    r = loop {
+    local r = loop {
         initial lo = 0;
         initial hi = xs.len();
         while lo < hi;
@@ -242,7 +242,7 @@ two_ptr(xs: [int], target: int) -> int {
 
 @total
 stmt_if_with_break(n: int[0..], stop: bool) -> int {
-    r = loop {
+    local r = loop {
         initial k = n;
         while k > 0;
         if stop {
@@ -257,7 +257,7 @@ stmt_if_with_break(n: int[0..], stop: bool) -> int {
 @total
 @measure(hi - lo)
 explicit_loop_measure(lo: int[0..], hi: int[0..]) -> int {
-    r = loop {
+    local r = loop {
         initial lo = lo;
         initial hi = hi;
         while lo < hi;
@@ -284,7 +284,7 @@ top_idx_ok[i in 0..<4] = loop {
 outer_nontotal_hosting_local_total(x: int) -> int {
     @total
     local_ok(n: int[0..]) -> int {
-        r = loop {
+        local r = loop {
             initial k = n;
             while k > 0;
             k' = k - 1;
@@ -324,11 +324,11 @@ outer_nontotal_hosting_local_total(x: int) -> int {
     // Fail-closed negative controls:
     let bad_cases = [
         // 1. Off-by-one inclusive binary search (`while lo <= hi` with `hi' = mid`) diverges at `lo == hi`!
-        r#"@total bad_bsearch(xs: [int], target: int) -> int { r = loop { initial lo = 0; initial hi = xs.len(); while lo <= hi; local mid = (lo + hi) div 2; lo' = if (xs[mid] else #outOfBounds -> 0) < target { mid + 1 } else { lo }; hi' = if (xs[mid] else #outOfBounds -> 0) < target { hi } else { mid }; }; r.lo }"#,
+        r#"@total bad_bsearch(xs: [int], target: int) -> int { local r = loop { initial lo = 0; initial hi = xs.len(); while lo <= hi; local mid = (lo + hi) div 2; lo' = if (xs[mid] else #outOfBounds -> 0) < target { mid + 1 } else { lo }; hi' = if (xs[mid] else #outOfBounds -> 0) < target { hi } else { mid }; }; r.lo }"#,
         // 2. Conditional branch where one arm increases `k`.
-        r#"@total bad_cond(n: int[0..], flag: bool) -> int { r = loop { initial k = n; while k > 0; k' = if flag { k - 1 } else { k + 1 }; }; r.k }"#,
+        r#"@total bad_cond(n: int[0..], flag: bool) -> int { local r = loop { initial k = n; while k > 0; k' = if flag { k - 1 } else { k + 1 }; }; r.k }"#,
         // 3. Invalid explicit `@measure(lo)` that increases instead of decreasing.
-        r#"@total @measure(lo) bad_measure(lo: int[0..], hi: int[0..]) -> int { r = loop { initial lo = lo; initial hi = hi; while lo < hi; lo' = lo + 1; hi' = hi; }; r.lo }"#,
+        r#"@total @measure(lo) bad_measure(lo: int[0..], hi: int[0..]) -> int { local r = loop { initial lo = lo; initial hi = hi; while lo < hi; lo' = lo + 1; hi' = hi; }; r.lo }"#,
         // 4. Unbounded loop inside top-level `@total` `Decl::Bind`.
         r#"@total bad_top_bind = loop { initial k = 1; while k > 0; k' = k + 1; };"#,
         // 5. Unbounded loop inside `Expr::Lambda` inside top-level `@total` `Decl::Bind`.
@@ -336,7 +336,7 @@ outer_nontotal_hosting_local_total(x: int) -> int {
         // 6. Unbounded loop inside top-level `@total` `Decl::IndexedDef`.
         r#"@total bad_top_idx[i in 0..<3] = loop { initial k = i + 1; while k > 0; k' = k + 1; };"#,
         // 7. Unbounded loop inside block-local `@total` function nested inside non-`@total` outer fn.
-        r#"outer(x: int) -> int { @total inner_bad(n: int) -> int { r = loop { initial k = n; while k > 0; k' = k + 1; }; r.k } inner_bad(x) }"#,
+        r#"outer(x: int) -> int { @total inner_bad(n: int) -> int { local r = loop { initial k = n; while k > 0; k' = k + 1; }; r.k } inner_bad(x) }"#,
     ];
 
     for (idx, src) in bad_cases.iter().enumerate() {
@@ -456,7 +456,7 @@ fn f11_port_purity_tightening_check_unit_wiring_and_elab_must_consume() -> TestR
 
     let bad_ack = r#"
 f(raw_p: int) -> int {
-    p = raw_p with portKind(#output);
+    local p = raw_p with portKind(#output);
     p <- 1;
     0
 }
@@ -470,7 +470,7 @@ f(raw_p: int) -> int {
 
     let bad_dk_for = r#"
 f(raw_p: int) -> int | #ioError {
-    p = raw_p with commutes(#distinctKeys);
+    local p = raw_p with commutes(#distinctKeys);
     _ = for i in 0..<3 {
         p'[0] <- i;
     };
@@ -487,8 +487,8 @@ f(raw_p: int) -> int | #ioError {
     // Positive: `p[i + 1] <- i` in `for i in 0..<3` has injective affine witness `i + 1`!
     let ok_dk_for = r#"
 f(raw_p: int) -> int | #ioError {
-    p = raw_p with commutes(#distinctKeys);
-    _ = for i in 0..<3 {
+    local p = raw_p with commutes(#distinctKeys);
+    for i in 0..<3 {
         p[i + 1] <- i;
     };
     _ = match p { _ -> 0 };
@@ -503,7 +503,7 @@ f(raw_p: int) -> int | #ioError {
 acquire(x: int) -> int = x;
 release(h: int) -> int = h;
 main() -> int {
-    h = acquire(1);
+    local h = acquire(1);
     release(h)
 }
 "#;
@@ -652,12 +652,12 @@ fn f12_patch_and_splice_zir_equals_kernel_execution_parity() -> TestRes {
     //    `#delete` (present + `#missing`), `#update` (present + `#missing`), and ranked edits!
     let map_src = r#"
 main() = {
-    m0 = { 1 -> 10, 2 -> 20 };
-    m1 = m0.patch({ 1 -> #set(11), 3 -> #insert(30), 2 -> #delete });
-    m2 = m0.patch({ 1 -> #insert(99), 9 -> #delete, 8 -> #update((x: int) -> x + 1) });
-    m3 = m0.patch({ 1 -> { 0 -> #insert(99), 1 -> #update((x: int) -> x + 1) } });
-    m4 = m0.patch({ 1 -> { 0 -> #insert(99), 1 -> #set(42) } });
-    m5 = m0.patch({ 2 -> #update((x: int) -> x * 3) });
+    local m0 = { 1 -> 10, 2 -> 20 };
+    local m1 = m0.patch({ 1 -> #set(11), 3 -> #insert(30), 2 -> #delete });
+    local m2 = m0.patch({ 1 -> #insert(99), 9 -> #delete, 8 -> #update((x: int) -> x + 1) });
+    local m3 = m0.patch({ 1 -> { 0 -> #insert(99), 1 -> #update((x: int) -> x + 1) } });
+    local m4 = m0.patch({ 1 -> { 0 -> #insert(99), 1 -> #set(42) } });
+    local m5 = m0.patch({ 2 -> #update((x: int) -> x * 3) });
     (m1, m2[1], m2[9], m2[8], m3[1], m4[1], m5[2])
 };
 "#;
@@ -684,9 +684,9 @@ main() = {
     let arr_patch_src = r#"
 run_oob(idx: int) = [10, 20, 30].patch({ idx -> #set(99) });
 main() = {
-    a1 = [10, 20, 30].patch({ 1 -> #set(25), 2 -> #update((x: int) -> x + 5) });
-    a2 = [10, 20].patch({ 0 -> { 0 -> #set(4), 1 -> #update((x: int) -> x * 10) } });
-    a3 = run_oob(5);
+    local a1 = [10, 20, 30].patch({ 1 -> #set(25), 2 -> #update((x: int) -> x + 5) });
+    local a2 = [10, 20].patch({ 0 -> { 0 -> #set(4), 1 -> #update((x: int) -> x * 10) } });
+    local a3 = run_oob(5);
     (a1, a2, a3)
 };
 "#;
@@ -706,11 +706,11 @@ main() = {
     let arr_splice_src = r#"
 dyn_splice(idx: int) = [1, 2, 3].splice({ idx -> #set(99) });
 main() = {
-    s1 = [1, 2, 3].splice({ 1 -> [#set(5), #insert(7)] });
-    s2 = [1, 2, 3].splice({ 3 -> #insert(9) });
-    s3 = [10, 20, 30].splice({ 0 -> #delete, 2 -> #update((x: int) -> x + 1) });
-    s4 = [1, 2].splice({ 1 -> { 0 -> #insert(8), 1 -> #delete } });
-    s5 = dyn_splice(3);
+    local s1 = [1, 2, 3].splice({ 1 -> [#set(5), #insert(7)] });
+    local s2 = [1, 2, 3].splice({ 3 -> #insert(9) });
+    local s3 = [10, 20, 30].splice({ 0 -> #delete, 2 -> #update((x: int) -> x + 1) });
+    local s4 = [1, 2].splice({ 1 -> { 0 -> #insert(8), 1 -> #delete } });
+    local s5 = dyn_splice(3);
     (s1, s2, s3, s4, s5)
 };
 "#;
@@ -731,8 +731,8 @@ main() = {
     let fn_patch_src = r#"
 base(x: int) -> int = x + 1;
 main() = {
-    g = base.patch({ 2 -> #set(99), 3 -> #update((v: int) -> v * 10) });
-    g2 = base.patch({ 2 -> { 0 -> #set(10), 1 -> #update((v: int) -> v + 5) } });
+    local g = base.patch({ 2 -> #set(99), 3 -> #update((v: int) -> v * 10) });
+    local g2 = base.patch({ 2 -> { 0 -> #set(10), 1 -> #update((v: int) -> v + 5) } });
     (g(1), g(2), g(3), g2(1), g2(2))
 };
 "#;
@@ -751,10 +751,10 @@ main() = {
     // 5. `SeqConcat` & `rangeSummary` (`f64`, `rat`, 1-arg range & 2-arg) elaboration.
     let seq_src = r#"
 main() = {
-    a = Seq(1, 2) ++ Seq(3);
-    bf = [1.0, 2.0].rangeSummary(0..<2);
-    br = [1r, 2r].rangeSummary(0..<2);
-    bi = [1, 2].rangeSummary(0, 2);
+    local a = Seq(1, 2) ++ Seq(3);
+    local bf = [1.0, 2.0].rangeSummary(0..<2);
+    local br = [1r, 2r].rangeSummary(0..<2);
+    local bi = [1, 2].rangeSummary(0, 2);
     (a, bf, br, bi)
 };
 "#;
@@ -812,35 +812,35 @@ fn f09_f10_f11_branch_and_edge_coverage() -> TestRes {
     // 1. F-09 polarity, push-key forms, mut-methods, and match guard branches.
     let f09_src = r#"
 @monotone f_pol(flag: bool, x: int) {
-    a = loop { initial s: Set(bool) = Set(); s' = if !!s.contains(true) && s.contains(false) { s.union(if flag { { true } } else { { false } }) } else { s }; until s' == s; };
-    b = loop { initial s: Set(int[0..=5]) = Set(); s' = s.union(match flag { true -> { x - 1 }, false -> { -x } }); until s' == s; };
-    c = loop { initial m = Map(); m'[0] <- 1; m'[1] <- 2; until m' == m; };
-    d = loop { initial m = Map(); m'["a"] <- 1; m'["b"] <- 2; until m' == m; };
-    e = loop { initial m = Map(); m'[#a] <- 1; m'[#b] <- 2; until m' == m; };
-    f = loop { initial m = Map(); m'[true] <- 1; m'[false] <- 2; until m' == m; };
-    g_bad_guard = loop { initial s: Set(bool) = Set(); s' = match flag { x where s.contains(true) -> s.union({ x }), _ -> s }; until s' == s; };
-    g_mut_map = loop { initial m: Map(int, int) = Map(); m*.set(1, 2); until m' == m; };
-    g_mut_del = loop { initial m: Map(int, int) = Map(); m*.remove(1); until m' == m; };
-    g_misc_pol = loop { initial s: Set(int[0..=3]) = Set(); s' = s.union({ ({ a: 1 }).a, [1, 2][0] else #outOfBounds -> 0, ({ 1 -> 2 })[1] else #notFound -> 0, (0..<3).len() }); until s' == s; };
-    g_conflict = loop { initial x: int[0..=10] = 0; x' = max(x, 1); x' = min(x, 2); until x' == x; };
-    g_map_ins1 = loop { initial m: Map(int, int) = Map(); m*.insert(1); until m' == m; };
-    g_map_ins2 = loop { initial m: Map(int, int) = Map(); m' = m.insert(1); until m' == m; };
-    g_match_s = loop { initial s: Set(bool) = Set(); s' = match s { _ -> s }; until s' == s; };
-    g_bad_arity = loop { initial x: int[0..=5] = 0; x' = max(x); until x' == x; };
-    g_inv_key = loop { initial m: Map(int, int) = Map(); initial x = 0; x' = max(x, 1); m' = if !m.contains(x) { m.insert(x, 1) } else { m }; until m' == m && x' == x; };
-    g_blk_ins = loop { initial m: Map(int, int) = Map(); m' = if !m.contains(1) { a = 1; m.insert(1, a) } else { m }; until m' == m; };
-    g_non_call = loop { initial m: Map(int, int) = Map(); m' = if !m.contains(1) { m } else { m }; until m' == m; };
-    g_one_arg = loop { initial m: Map(int, int) = Map(); m' = if !m.contains(1) { m.insert(1) } else { m }; until m' == m; };
-    g_multi_push = loop { initial m: Map(int, int) = Map(); m'[1][2] <- 1; until m' == m; };
-    g_var_push = loop { initial m: Map(int, int) = Map(); initial x = 0; x' = max(x, 1); m'[x] <- 1; until m' == m && x' == x; };
-    p_rlib_ops = loop { initial s: Set(int) = Set(); initial b = false; initial y = 0; s' = s.union((s.union(s), s.union(!b), s.contains(1), s.contains(y), 1 in { 1 }, 1 in s, y in s, 1 not in s, 1 >= 0, y >= 0, 0 >= y, y >= -y, 1 - 0, 1 - (-y), y - y, true && true, -y, y + 1)); b' = b || true; y' = max(y, 1); until s' == s && b' == b && y' == y; };
-    p_rlib_calls = loop { initial s: Set(int) = Set(); initial b = false; initial y = 0; s' = s.union((max(y, 1), max(y, !b), bitOr(y, 1), f_pol(flag, y), f_pol(flag, !b), ((z: int) -> z)(1))); b' = b || true; y' = max(y, 1); until s' == s && b' == b && y' == y; };
-    p_rlib_misc = loop t { initial s: Set(int) = Set(); initial y = 0; s' = s.union((0.., { a: 1 }, { x: }, "v=${x}", { local t2 = true; t2 }, p_rlib_misc::frames[t - 1].inv, p_rlib_misc::frames[t - 1].y, s.union(), max(y), y.f_pol(flag))); y' = max(y, -y); until s' == s && y' == y; };
-    p_rlib_atom = loop { initial m: Map(int, int) = Map(); m*.insertIfAbsent(#tag(1), 1); until m' == m; };
-    p_rlib2 = loop { initial m: Map(int, int) = Map(); initial y = 0; m' = m.insertIfAbsent(y, 1); y' = max(y, 1); until m' == m && y' == y; };
-    p_rlib3 = loop { initial m: Map(int, int) = Map(); m' = m.insertIfAbsent(1); until m' == m; };
-    p_rlib4 = loop { initial m: Map(int, int) = Map(); m' = m.mergeNew(); until m' == m; };
-    p_rlib5 = loop { initial m: Map(int, int) = Map(); m' = m.mergeNew(!m); until m' == m; };
+    local a = loop { initial s: Set(bool) = Set(); s' = if !!s.contains(true) && s.contains(false) { s.union(if flag { { true } } else { { false } }) } else { s }; until s' == s; };
+    local b = loop { initial s: Set(int[0..=5]) = Set(); s' = s.union(match flag { true -> { x - 1 }, false -> { -x } }); until s' == s; };
+    local c = loop { initial m = Map(); m'[0] <- 1; m'[1] <- 2; until m' == m; };
+    local d = loop { initial m = Map(); m'["a"] <- 1; m'["b"] <- 2; until m' == m; };
+    local e = loop { initial m = Map(); m'[#a] <- 1; m'[#b] <- 2; until m' == m; };
+    local f = loop { initial m = Map(); m'[true] <- 1; m'[false] <- 2; until m' == m; };
+    local g_bad_guard = loop { initial s: Set(bool) = Set(); s' = match flag { x where s.contains(true) -> s.union({ x }), _ -> s }; until s' == s; };
+    local g_mut_map = loop { initial m: Map(int, int) = Map(); m*.set(1, 2); until m' == m; };
+    local g_mut_del = loop { initial m: Map(int, int) = Map(); m*.remove(1); until m' == m; };
+    local g_misc_pol = loop { initial s: Set(int[0..=3]) = Set(); s' = s.union({ ({ a: 1 }).a, [1, 2][0] else #outOfBounds -> 0, ({ 1 -> 2 })[1] else #notFound -> 0, (0..<3).len() }); until s' == s; };
+    local g_conflict = loop { initial x: int[0..=10] = 0; x' = max(x, 1); x' = min(x, 2); until x' == x; };
+    local g_map_ins1 = loop { initial m: Map(int, int) = Map(); m*.insert(1); until m' == m; };
+    local g_map_ins2 = loop { initial m: Map(int, int) = Map(); m' = m.insert(1); until m' == m; };
+    local g_match_s = loop { initial s: Set(bool) = Set(); s' = match s { _ -> s }; until s' == s; };
+    local g_bad_arity = loop { initial x: int[0..=5] = 0; x' = max(x); until x' == x; };
+    local g_inv_key = loop { initial m: Map(int, int) = Map(); initial x = 0; x' = max(x, 1); m' = if !m.contains(x) { m.insert(x, 1) } else { m }; until m' == m && x' == x; };
+    local g_blk_ins = loop { initial m: Map(int, int) = Map(); m' = if !m.contains(1) { local a = 1; m.insert(1, a) } else { m }; until m' == m; };
+    local g_non_call = loop { initial m: Map(int, int) = Map(); m' = if !m.contains(1) { m } else { m }; until m' == m; };
+    local g_one_arg = loop { initial m: Map(int, int) = Map(); m' = if !m.contains(1) { m.insert(1) } else { m }; until m' == m; };
+    local g_multi_push = loop { initial m: Map(int, int) = Map(); m'[1][2] <- 1; until m' == m; };
+    local g_var_push = loop { initial m: Map(int, int) = Map(); initial x = 0; x' = max(x, 1); m'[x] <- 1; until m' == m && x' == x; };
+    local p_rlib_ops = loop { initial s: Set(int) = Set(); initial b = false; initial y = 0; s' = s.union((s.union(s), s.union(!b), s.contains(1), s.contains(y), 1 in { 1 }, 1 in s, y in s, 1 not in s, 1 >= 0, y >= 0, 0 >= y, y >= -y, 1 - 0, 1 - (-y), y - y, true && true, -y, y + 1)); b' = b || true; y' = max(y, 1); until s' == s && b' == b && y' == y; };
+    local p_rlib_calls = loop { initial s: Set(int) = Set(); initial b = false; initial y = 0; s' = s.union((max(y, 1), max(y, !b), bitOr(y, 1), f_pol(flag, y), f_pol(flag, !b), ((z: int) -> z)(1))); b' = b || true; y' = max(y, 1); until s' == s && b' == b && y' == y; };
+    local p_rlib_misc = loop t { initial s: Set(int) = Set(); initial y = 0; s' = s.union((0.., { a: 1 }, { x: }, "v=${x}", { local t2 = true; t2 }, p_rlib_misc::frames[t - 1].inv, p_rlib_misc::frames[t - 1].y, s.union(), max(y), y.f_pol(flag))); y' = max(y, -y); until s' == s && y' == y; };
+    local p_rlib_atom = loop { initial m: Map(int, int) = Map(); m*.insertIfAbsent(#tag(1), 1); until m' == m; };
+    local p_rlib2 = loop { initial m: Map(int, int) = Map(); initial y = 0; m' = m.insertIfAbsent(y, 1); y' = max(y, 1); until m' == m && y' == y; };
+    local p_rlib3 = loop { initial m: Map(int, int) = Map(); m' = m.insertIfAbsent(1); until m' == m; };
+    local p_rlib4 = loop { initial m: Map(int, int) = Map(); m' = m.mergeNew(); until m' == m; };
+    local p_rlib5 = loop { initial m: Map(int, int) = Map(); m' = m.mergeNew(!m); until m' == m; };
     (a, b, c, d, e, f, g_bad_guard, g_mut_map, g_mut_del, g_misc_pol, g_conflict, g_map_ins1, g_map_ins2, g_match_s, g_bad_arity, g_inv_key, g_blk_ins, g_non_call, g_one_arg, g_multi_push, g_var_push, p_rlib_ops, p_rlib_calls, p_rlib_misc, p_rlib_atom, p_rlib2, p_rlib3, p_rlib4, p_rlib5)
 }
 "#;
@@ -867,16 +867,16 @@ fn f09_f10_f11_branch_and_edge_coverage() -> TestRes {
     //    `variant_linear` mul/const-div/atom, local `@total` bind/indexed/rec, and `@preallocated`.
     let f10_src = r#"
 struct Boxed { v: int }
-@total conj_sum(a0: int[0..], b0: int[0..], c: bool) -> int { r = loop { initial a = a0; initial b = b0; while a > 0 && b > 0; a' = if c { a - 1 } else { a }; b' = if c { b } else { b - 1 }; }; r.a + r.b }
-@total disj_until(n: int[0..]) -> int { r = loop { initial k = n; k' = k - 1; until 0 >= k || k == 0; }; r.k }
-@total single_halve(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; k' = k div 2; }; r.k }
-@total @measure(k * 2) scaled_mul_r(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; k' = (k div 2) - 1; }; r.k }
-@total @measure(2 * hi - 2 * lo) scaled_measure(lo: int[0..], hi: int[0..]) -> int { r = loop { initial lo = lo; initial hi = hi; while lo < hi; lo' = lo + 1; hi' = hi; }; r.lo }
-@total step_arith_atom(n: int[0..], tag: #a | #b) -> int { r = loop { initial k = n; while k > 0; local d = 4 div 2; local step = 1 * d; k' = if tag == #a { k - step } else { k - 1 }; }; r.k }
-@total inv_atom_and_stmt_local(xs: [int], flag: bool) -> int { r = loop { initial i = 0; while i < (xs[0] else #outOfBounds -> 0); if flag { step = 1; i' = i + step; } else { i' = i + 1; }; }; r.i }
-@total both_halve(n: int[0..]) -> int { r = loop { initial a = n; initial b = n; while a > 0 && b > 0; a' = a div 2; b' = b div 2; }; r.a }
-@total mixed_lin_div(xs: [int]) -> int { r = loop { initial lo = 0; while lo < (xs[0] else #outOfBounds -> 0); lo' = (lo + (xs[0] else #outOfBounds -> 0) + 1) div 2; }; r.lo }
-@total method_measure(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; k' = k - 1; } with measure(k); r.k }
+@total conj_sum(a0: int[0..], b0: int[0..], c: bool) -> int { local r = loop { initial a = a0; initial b = b0; while a > 0 && b > 0; a' = if c { a - 1 } else { a }; b' = if c { b } else { b - 1 }; }; r.a + r.b }
+@total disj_until(n: int[0..]) -> int { local r = loop { initial k = n; k' = k - 1; until 0 >= k || k == 0; }; r.k }
+@total single_halve(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = k div 2; }; r.k }
+@total @measure(k * 2) scaled_mul_r(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = (k div 2) - 1; }; r.k }
+@total @measure(2 * hi - 2 * lo) scaled_measure(lo: int[0..], hi: int[0..]) -> int { local r = loop { initial lo = lo; initial hi = hi; while lo < hi; lo' = lo + 1; hi' = hi; }; r.lo }
+@total step_arith_atom(n: int[0..], tag: #a | #b) -> int { local r = loop { initial k = n; while k > 0; local d = 4 div 2; local step = 1 * d; k' = if tag == #a { k - step } else { k - 1 }; }; r.k }
+@total inv_atom_and_stmt_local(xs: [int], flag: bool) -> int { local r = loop { initial i = 0; while i < (xs[0] else #outOfBounds -> 0); if flag { step = 1; i' = i + step; } else { i' = i + 1; }; }; r.i }
+@total both_halve(n: int[0..]) -> int { local r = loop { initial a = n; initial b = n; while a > 0 && b > 0; a' = a div 2; b' = b div 2; }; r.a }
+@total mixed_lin_div(xs: [int]) -> int { local r = loop { initial lo = 0; while lo < (xs[0] else #outOfBounds -> 0); lo' = (lo + (xs[0] else #outOfBounds -> 0) + 1) div 2; }; r.lo }
+@total method_measure(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = k - 1; } with measure(k); r.k }
 @total @measure(k) top_m_loop = loop { initial k = 5; while k > 0; k' = k - 1; };
 @total idx_with_bound[i in 0..<3] = i + 1;
 @total local_chain(n: int) -> int { h2(k: int) -> int = k; h1(k: int) -> int = h2(k); h1(n) }
@@ -897,15 +897,15 @@ host_local_scopes(n: int[0..]) -> int {
     let (_, _, _, t10_expr) = check("@total loop { initial k = 1; while k > 0; k' = k + 1; };");
     assert!(diag_codes(&t10_expr).contains(&E_TOTAL_UNPROVED_TERMINATION));
     let (_, _, _, t10_bad_rat) = check(
-        "@total @measure(2 * hi - lo) f(lo: int[0..], hi: int[0..]) -> int { r = loop { initial lo = lo; initial hi = hi; while lo < hi; lo' = lo + 1; hi' = hi; }; r.lo }",
+        "@total @measure(2 * hi - lo) f(lo: int[0..], hi: int[0..]) -> int { local r = loop { initial lo = lo; initial hi = hi; while lo < hi; lo' = lo + 1; hi' = hi; }; r.lo }",
     );
     assert!(diag_codes(&t10_bad_rat).contains(&E_TOTAL_UNPROVED_TERMINATION));
     let (_, _, _, t10_mix_div) = check(
-        "@total f(n: int[0..]) -> int { r = loop { initial a = n; initial b = n; while a > 0 && b > 0; a' = a div 2; b' = b div 3; }; r.a }",
+        "@total f(n: int[0..]) -> int { local r = loop { initial a = n; initial b = n; while a > 0 && b > 0; a' = a div 2; b' = b div 3; }; r.a }",
     );
     let _ = t10_mix_div;
     let (_, _, _, t10_div_m) = check(
-        "@total @measure(k div 2) f(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; k' = k - 1; }; r.k } @total g(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; k' = 1 - (k div 2); }; r.k } @total h(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; k' = 1 + (k div 2); }; r.k } @total e1(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; k' = (k div 2) + (k div 2); }; r.k } @total e2(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; k' = -(k div 2); }; r.k } @total e3(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; k' = (k div 2) * 2; }; r.k } @total e4(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; k' = k * k; }; r.k } @total e5(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; k' = k div 0; }; r.k } @total e6(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; k' = (k div 2) div 2; }; r.k }",
+        "@total @measure(k div 2) f(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = k - 1; }; r.k } @total g(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = 1 - (k div 2); }; r.k } @total h(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = 1 + (k div 2); }; r.k } @total e1(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = (k div 2) + (k div 2); }; r.k } @total e2(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = -(k div 2); }; r.k } @total e3(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = (k div 2) * 2; }; r.k } @total e4(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = k * k; }; r.k } @total e5(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = k div 0; }; r.k } @total e6(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = (k div 2) div 2; }; r.k }",
     );
     assert!(diag_codes(&t10_div_m).contains(&E_TOTAL_UNPROVED_TERMINATION));
 
@@ -915,16 +915,16 @@ host_local_scopes(n: int[0..]) -> int {
     let f11_src = r#"
 release_h(x: int) -> int = x;
 port_facets(raw: int, xs: [int]) -> int | #ioError | #timeout | #full {
-    p1 = raw with commutes(#all) with overflow(#dropOldest) with commit(#idempotent) with failure(#abortWave);
-    p2 = raw with commutes(#interchangeable) with overflow(#dropNewest) with coalesce();
-    p3 = raw with commutes(#keypath) with overflow(#full) with timeout(5) with nonblocking() with commit(#transactional);
-    p4 = raw with commutes(#none) with portKind(#inStream);
-    p5 = raw with portKind(#listen);
-    p6 = raw with portKind(#call);
-    p7 = raw with portKind(#clock);
-    p8 = raw with portKind(#signals);
-    p9 = raw with portKind(#log);
-    h = raw with mustConsume(by: [release_h], else: "must release");
+    local p1 = raw with commutes(#all) with overflow(#dropOldest) with commit(#idempotent) with failure(#abortWave);
+    local p2 = raw with commutes(#interchangeable) with overflow(#dropNewest) with coalesce();
+    local p3 = raw with commutes(#keypath) with overflow(#full) with timeout(5) with nonblocking() with commit(#transactional);
+    local p4 = raw with commutes(#none) with portKind(#inStream);
+    local p5 = raw with portKind(#listen);
+    local p6 = raw with portKind(#call);
+    local p7 = raw with portKind(#clock);
+    local p8 = raw with portKind(#signals);
+    local p9 = raw with portKind(#log);
+    local h = raw with mustConsume(by: [release_h], else: "must release");
     _ = xs.map((v: int) -> p4);
     _ = xs.filter((v: int) -> true);
     _ = xs.fold(0, (a: int, b: int) -> a + b);

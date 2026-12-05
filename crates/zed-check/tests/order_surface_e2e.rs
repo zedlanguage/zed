@@ -57,15 +57,15 @@ fn full_pipeline_propagates_order_elides_sort_certifies_chunk_by_and_proves_slic
 {
     let src = "\
         pipeline(xs: [int]) = {\n\
-            a = xs.sortBy(x -> x);\n\
-            b = a.where(x -> x > 0);\n\
-            c = b.map(x -> x * 2 + 1);\n\
-            d = c.take(10);\n\
-            e = d.drop(1);\n\
-            f = e.slice(0..<5);\n\
-            g = f.sortBy(z -> z);\n\
-            h = g.chunkBy(w -> w);\n\
-            s = g.sliceByKey(10..=50);\n\
+            local a = xs.sortBy(x -> x);\n\
+            local b = a.where(x -> x > 0);\n\
+            local c = b.map(x -> x * 2 + 1);\n\
+            local d = c.take(10);\n\
+            local e = d.drop(1);\n\
+            local f = e.slice(0..<5);\n\
+            local g = f.sortBy(z -> z);\n\
+            local h = g.chunkBy(w -> w);\n\
+            local s = g.sliceByKey(10..=50);\n\
             (h, s)\n\
         };\n";
     let (parsed, resolved, typed, interner) = check(src);
@@ -122,18 +122,18 @@ fn full_pipeline_propagates_order_elides_sort_certifies_chunk_by_and_proves_slic
 fn strict_opposite_uses_reverse_only_while_non_strict_opposite_stays_stable_sort() -> TestRes {
     let src = "\
         strict_rev() = {\n\
-            r = (0..<100).reverse();\n\
-            s1 = r.sortBy(x -> x);\n\
-            neg = (0..<100).map(x -> -x);\n\
-            s2 = neg.sort();\n\
-            set_rev = Set(3, 1, 2).reverse;\n\
-            s3 = set_rev.sort();\n\
+            local r = (0..<100).reverse();\n\
+            local s1 = r.sortBy(x -> x);\n\
+            local neg = (0..<100).map(x -> -x);\n\
+            local s2 = neg.sort();\n\
+            local set_rev = Set(3, 1, 2).reverse;\n\
+            local s3 = set_rev.sort();\n\
             (s1, s2, s3)\n\
         };\n\
         non_strict_rev(xs: [int]) = {\n\
-            a = xs.sortBy(x -> x);\n\
-            r = a.reverse();\n\
-            s = r.sortBy(x -> x);\n\
+            local a = xs.sortBy(x -> x);\n\
+            local r = a.reverse();\n\
+            local s = r.sortBy(x -> x);\n\
             s\n\
         };\n";
     let (parsed, resolved, typed, interner) = check(src);
@@ -161,29 +161,29 @@ fn power_and_piecewise_monotonicity_in_map_and_field_algebra() -> TestRes {
     let src = "\
         struct Event { ts: int, score: int, label: Utf8String }\n\
         powers() = {\n\
-            pos = [0, 1, 2, 3].map(x -> x ^ 2);\n\
-            s_pos = pos.sortBy(x -> x);\n\
-            neg = [-5, -3, -1].map(x -> x ^ 2);\n\
-            s_neg = neg.sortBy(x -> x);\n\
-            mix = [-2, -1, 0, 1, 2].map(x -> x ^ 2);\n\
-            s_mix = mix.sortBy(x -> x);\n\
-            relu = [-2, -1, 0, 1, 2].map(x -> if x < 0 { 0 } else { x });\n\
-            s_relu = relu.sortBy(x -> x);\n\
+            local pos = [0, 1, 2, 3].map(x -> x ^ 2);\n\
+            local s_pos = pos.sortBy(x -> x);\n\
+            local neg = [-5, -3, -1].map(x -> x ^ 2);\n\
+            local s_neg = neg.sortBy(x -> x);\n\
+            local mix = [-2, -1, 0, 1, 2].map(x -> x ^ 2);\n\
+            local s_mix = mix.sortBy(x -> x);\n\
+            local relu = [-2, -1, 0, 1, 2].map(x -> if x < 0 { 0 } else { x });\n\
+            local s_relu = relu.sortBy(x -> x);\n\
             (s_pos, s_neg, s_mix, s_relu)\n\
         };\n\
         events_ops(evs: [Event]) = {\n\
-            by_ts = evs.sortBy(e -> e.ts);\n\
-            same_alpha = by_ts.sortBy(x -> x.ts);\n\
-            updated = by_ts.map(e -> e with { score = e.score + 1 });\n\
-            kept_sort = updated.sortBy(e -> e.ts);\n\
-            broken = by_ts.map(e -> e with { ts = 0 });\n\
-            resorted = broken.sortBy(e -> e.ts);\n\
-            rec_fwd = by_ts.map(e -> ({ ts: e.ts, s: e.score }));\n\
-            fwd_sort = rec_fwd.sortBy(e -> e.ts);\n\
-            buckets = by_ts.chunkBy(e -> e.ts div 60);\n\
-            proj = by_ts.map(e -> e.ts);\n\
-            proj_sort = proj.sortBy(t -> t);\n\
-            win = by_ts.sliceByKey(e -> e.ts, 100..=200);\n\
+            local by_ts = evs.sortBy(e -> e.ts);\n\
+            local same_alpha = by_ts.sortBy(x -> x.ts);\n\
+            local updated = by_ts.map(e -> e with { score = e.score + 1 });\n\
+            local kept_sort = updated.sortBy(e -> e.ts);\n\
+            local broken = by_ts.map(e -> e with { ts = 0 });\n\
+            local resorted = broken.sortBy(e -> e.ts);\n\
+            local rec_fwd = by_ts.map(e -> ({ ts: e.ts, s: e.score }));\n\
+            local fwd_sort = rec_fwd.sortBy(e -> e.ts);\n\
+            local buckets = by_ts.chunkBy(e -> e.ts div 60);\n\
+            local proj = by_ts.map(e -> e.ts);\n\
+            local proj_sort = proj.sortBy(t -> t);\n\
+            local win = by_ts.sliceByKey(e -> e.ts, 100..=200);\n\
             (same_alpha, kept_sort, resorted, fwd_sort, buckets, proj_sort, win)\n\
         };\n";
     let (parsed, resolved, typed, interner) = check(src);
@@ -222,8 +222,8 @@ fn power_and_piecewise_monotonicity_in_map_and_field_algebra() -> TestRes {
 fn chunk_by_proves_non_empty_inner_chunks_and_slice_by_key_repair_round_trips() -> TestRes {
     let chunk_src = "\
         first_of_chunk(xs: [int]) -> int = {\n\
-            cs = [1, 1, 2, 2].chunkBy(x -> x);\n\
-            c0 = cs[0];\n\
+            local cs = [1, 1, 2, 2].chunkBy(x -> x);\n\
+            local c0 = cs[0];\n\
             c0[0]\n\
         };\n\
         empty_chunks() = [].chunkBy(x -> x);\n";
@@ -249,7 +249,7 @@ fn chunk_by_proves_non_empty_inner_chunks_and_slice_by_key_repair_round_trips() 
 
     let arr_where_bad = "\
         f(xs: [int]) = {\n\
-            ys = xs.where(x -> x > 0);\n\
+            local ys = xs.where(x -> x > 0);\n\
             ys.sliceByKey(1..=5)\n\
         };\n";
     let (_, _, aw_ty, _) = check(arr_where_bad);
@@ -263,10 +263,10 @@ fn chunk_by_proves_non_empty_inner_chunks_and_slice_by_key_repair_round_trips() 
 
     let map_ok = "\
         g() = {\n\
-            m = Map((1, \"a\"), (2, \"b\"));\n\
-            s = Set(3, 1, 2);\n\
-            a = m.sliceByKey(1..=2);\n\
-            b = s.sliceByKey(1, 3);\n\
+            local m = Map((1, \"a\"), (2, \"b\"));\n\
+            local s = Set(3, 1, 2);\n\
+            local a = m.sliceByKey(1..=2);\n\
+            local b = s.sliceByKey(1, 3);\n\
             (a, b)\n\
         };\n";
     let (_, mr, mt, _) = check(map_ok);
@@ -286,27 +286,27 @@ fn control_flow_joins_callees_tuples_named_keys_and_bytes_slices() -> TestRes {
             xs.sortBy(x -> x)\n\
         };\n\
         demo(xs: [int], rows: [Row], pairs: [(int, int)], flag: bool) = {\n\
-            a = if flag { xs.sortBy(x -> x) } else { [] };\n\
-            s_if = a.sortBy(x -> x);\n\
-            b = sorted_helper(xs);\n\
-            s_call = b.sortBy(x -> x);\n\
-            u = early_unsorted(xs, flag);\n\
-            s_early = u.sortBy(x -> x);\n\
-            t = pairs.sortBy(p -> p[0]).sliceByKey(p -> p[0], 0..=10);\n\
-            comp = rows.sortBy(r -> (r.dept, r.id)).sortBy(r -> (r.dept, r.id));\n\
-            named = rows.sortBy(key_fn).sortBy(key_fn);\n\
-            s_desc = xs.sortByDesc(x -> x).sortBy(x -> x, #desc);\n\
-            filt = xs.sortBy(x -> x).filter(x -> x > 0).slice(0, 4);\n\
-            s_filt = filt.sortBy(x -> x);\n\
-            ov = Set(3, 1, 2).orderedValues.sort();\n\
-            bs = Bytes(1, 2, 3, 4).slice(0..<2).reverse().take(1);\n\
-            s_bs = bs.sort();\n\
-            k_arr = Map((1, 10), (2, 20)).keys.sort();\n\
-            m_br = match flag {\n\
+            local a = if flag { xs.sortBy(x -> x) } else { [] };\n\
+            local s_if = a.sortBy(x -> x);\n\
+            local b = sorted_helper(xs);\n\
+            local s_call = b.sortBy(x -> x);\n\
+            local u = early_unsorted(xs, flag);\n\
+            local s_early = u.sortBy(x -> x);\n\
+            local t = pairs.sortBy(p -> p[0]).sliceByKey(p -> p[0], 0..=10);\n\
+            local comp = rows.sortBy(r -> (r.dept, r.id)).sortBy(r -> (r.dept, r.id));\n\
+            local named = rows.sortBy(key_fn).sortBy(key_fn);\n\
+            local s_desc = xs.sortByDesc(x -> x).sortBy(x -> x, #desc);\n\
+            local filt = xs.sortBy(x -> x).filter(x -> x > 0).slice(0, 4);\n\
+            local s_filt = filt.sortBy(x -> x);\n\
+            local ov = Set(3, 1, 2).orderedValues.sort();\n\
+            local bs = Bytes(1, 2, 3, 4).slice(0..<2).reverse().take(1);\n\
+            local s_bs = bs.sort();\n\
+            local k_arr = Map((1, 10), (2, 20)).keys.sort();\n\
+            local m_br = match flag {\n\
                 true -> [1, 2, 3],\n\
                 false -> [4, 5, 6],\n\
             };\n\
-            s_match = m_br.sort();\n\
+            local s_match = m_br.sort();\n\
             (s_if, s_call, s_early, t, comp, named, s_desc, s_filt, ov, s_bs, k_arr, s_match)\n\
         };\n";
     let (parsed, resolved, typed, interner) = check(src);
@@ -339,22 +339,22 @@ fn diagnostics_cover_invalid_bounds_dirs_keys_and_arities() -> TestRes {
     let src = "\
         struct Rec { k: int, s: Utf8String }\n\
         bad_cases(xs: [int], fs: [f64], rs: [Rec]) = {\n\
-            a = xs.sort(#bogus);\n\
-            b = xs.sort(#asc, #desc);\n\
-            c = xs.sortBy();\n\
-            d = xs.sortByDesc(x -> x, #desc);\n\
-            e = fs.sort();\n\
-            f = xs.chunkBy();\n\
-            g = xs.sliceByKey();\n\
-            h = xs.sortBy(x -> x).sliceByKey(\"a\", \"z\");\n\
-            i = xs.sortBy(x -> x).sliceByKey(42);\n\
-            j = rs.sortBy(r -> r.k).sliceByKey(r -> r.s, \"a\", \"z\");\n\
-            k = xs.slice(42);\n\
-            l = xs.take();\n\
-            m = xs.filter();\n\
-            n = xs.filter(x -> x + 1);\n\
-            o = xs.reverse(1);\n\
-            p = [3, 1, 2].chunkBy(x -> x);\n\
+            local a = xs.sort(#bogus);\n\
+            local b = xs.sort(#asc, #desc);\n\
+            local c = xs.sortBy();\n\
+            local d = xs.sortByDesc(x -> x, #desc);\n\
+            local e = fs.sort();\n\
+            local f = xs.chunkBy();\n\
+            local g = xs.sliceByKey();\n\
+            local h = xs.sortBy(x -> x).sliceByKey(\"a\", \"z\");\n\
+            local i = xs.sortBy(x -> x).sliceByKey(42);\n\
+            local j = rs.sortBy(r -> r.k).sliceByKey(r -> r.s, \"a\", \"z\");\n\
+            local k = xs.slice(42);\n\
+            local l = xs.take();\n\
+            local m = xs.filter();\n\
+            local n = xs.filter(x -> x + 1);\n\
+            local o = xs.reverse(1);\n\
+            local p = [3, 1, 2].chunkBy(x -> x);\n\
             p\n\
         };\n";
     let (parsed, _, typed, interner) = check(src);

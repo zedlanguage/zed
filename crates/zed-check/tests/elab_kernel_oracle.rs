@@ -36,14 +36,14 @@ fn call_fn(src: &str, func_name: &str, args: &[Value]) -> Result<Value, Box<dyn 
 fn kernel_oracle_evaluates_arithmetic_short_circuit_and_control_flow() -> TestRes {
     let src = r#"
 arith(a: int, b: int) -> (int, int, int, int, bool, f64, rat, Utf8String) = {
-    s = a + b * 2 - 1;
-    p = 2 ^ 5;
-    q = (17 div 5) else #divByZero -> -1;
-    r = (17 mod 5) else #divByZero -> -1;
-    c = (a < b) && (b >= 3);
-    f = 3.0 / 2.0;
-    rt = 0.5r + 1r;
-    st = "zed" ++ "!" ;
+    local s = a + b * 2 - 1;
+    local p = 2 ^ 5;
+    local q = (17 div 5) else #divByZero -> -1;
+    local r = (17 mod 5) else #divByZero -> -1;
+    local c = (a < b) && (b >= 3);
+    local f = 3.0 / 2.0;
+    local rt = 0.5r + 1r;
+    local st = "zed" ++ "!" ;
     (s, p, q, r, c, f, rt, st)
 };
 
@@ -58,7 +58,7 @@ early_ret(x: int) -> int {
     if x < 0 {
         return -x;
     } else {
-        a, b = (x, x + 1);
+        local a, b = (x, x + 1);
         a + b
     }
 }
@@ -132,17 +132,17 @@ apply(f: int -> int, v: int) -> int = f(v);
 make_adder(a: int) -> (int -> (int -> int)) = (b: int) -> (c: int) -> a + b + c;
 
 run_all(n: int) -> (bool, int, int, int, int, int, int, int, int) = {
-    a: bool = pick(5);
-    b: int = pick(100);
-    c: int = sub_labeled(b: 2, a: 10);
-    d: int = sub_labeled(10);
-    u: int = n.double() + n.triple();
-    h: int = apply((k) -> k + 2, 10);
-    f1 = make_adder(10);
-    f2 = f1(20);
-    nested: int = f2(12);
-    pr: int = abs(-n) + min(n, 3) + max(n, 10);
-    sl: int = len("hello");
+    local a: bool = pick(5);
+    local b: int = pick(100);
+    local c: int = sub_labeled(b: 2, a: 10);
+    local d: int = sub_labeled(10);
+    local u: int = n.double() + n.triple();
+    local h: int = apply((k) -> k + 2, 10);
+    local f1 = make_adder(10);
+    local f2 = f1(20);
+    local nested: int = f2(12);
+    local pr: int = abs(-n) + min(n, 3) + max(n, 10);
+    local sl: int = len("hello");
     (a, b, c, d, u, h, nested, pr, sl)
 };
 "#;

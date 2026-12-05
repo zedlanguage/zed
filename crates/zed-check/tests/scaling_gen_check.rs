@@ -179,7 +179,7 @@ fn build_e2e_module_fixture(n: usize) -> PreparedModule {
         let _ = writeln!(
             src,
             "gen_fn_{i}(xs: [int], lim: int) = {{\n\
-             \twalk = loop t {{\n\
+             \tlocal walk = loop t {{\n\
              \t\tinitial s = 0;\n\
              \t\tinitial walk::frames[-2].s = 0;\n\
              \t\twhile t < lim;\n\
@@ -191,7 +191,7 @@ fn build_e2e_module_fixture(n: usize) -> PreparedModule {
              \t\tp2 = walk::frames[t - 2].s;\n\
              \t\ts' = s + q + p2;\n\
              \t}};\n\
-             \tloc[k in 0..<4] = loc[k - 1] + k with loc[-1] = 0;\n\
+             \tlocal loc[k in 0..<4] = loc[k - 1] + k with loc[-1] = 0;\n\
              \t(walk.s, walk::len, loc)\n\
              }};"
         );

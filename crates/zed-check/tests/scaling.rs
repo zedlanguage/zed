@@ -177,7 +177,7 @@ fn zed_check_o_n_log_n_scaling_suite() {
             for i in 0..n {
                 let _ = writeln!(
                     src,
-                    "    v_{i} = if y != 0 {{ (x + {i}) / y }} else {{ 0 }};"
+                    "    local v_{i} = if y != 0 {{ (x + {i}) / y }} else {{ 0 }};"
                 );
             }
             src.push_str("    0\n};\n");
@@ -207,7 +207,7 @@ fn zed_check_o_n_log_n_scaling_suite() {
                     2 => "ov(b)",
                     _ => "ov(\"ok\")",
                 };
-                let _ = writeln!(src, "    r_{i} = {call};");
+                let _ = writeln!(src, "    local r_{i} = {call};");
             }
             src.push_str("    0\n};\n");
             prepare(src)
@@ -238,9 +238,12 @@ fn zed_check_o_n_log_n_scaling_suite() {
             for i in 0..n {
                 let _ = writeln!(
                     src,
-                    "    q_{i} = (p with {{ x = p.y, y = p.x }}).shift({i});"
+                    "    local q_{i} = (p with {{ x = p.y, y = p.x }}).shift({i});"
                 );
-                let _ = writeln!(src, "    r_{i} = (p ~combine~ q_{i}).sum + tag_fn({i});");
+                let _ = writeln!(
+                    src,
+                    "    local r_{i} = (p ~combine~ q_{i}).sum + tag_fn({i});"
+                );
             }
             src.push_str("    0\n};\n");
             prepare(src)
@@ -339,8 +342,8 @@ fn zed_check_o_n_log_n_scaling_suite() {
             let mut src = String::with_capacity(n * 96 + 128);
             src.push_str("many_errs(x: int[0..=10], d: int) -> int = {\n");
             for i in 0..n {
-                let _ = writeln!(src, "    r_{i}: int[0..=10] = x;");
-                let _ = writeln!(src, "    e_{i}: int = 10 / d;");
+                let _ = writeln!(src, "    local r_{i}: int[0..=10] = x;");
+                let _ = writeln!(src, "    local e_{i}: int = 10 / d;");
             }
             src.push_str("    0\n};\n");
             prepare(src)

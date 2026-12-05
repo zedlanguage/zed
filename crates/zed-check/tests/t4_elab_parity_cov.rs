@@ -30,7 +30,7 @@ top_sim = loop t {
 };
 
 make_walk(n: int) = {
-  lim = n + 1;
+  local lim = n + 1;
   loop t {
     while t < lim;
     initial x = 0;
@@ -39,16 +39,16 @@ make_walk(n: int) = {
 };
 
 probe_all(k0: int, k2: int, d_ok: int, d_zero: int) {
-  r = make_walk(2);
-  r_direct_len = make_walk(2)::len;
-  r_direct_f = make_walk(2)::frames[k0] is #notFound;
-  n = 2;
-  r_pun = make_walk(n:);
-  r_ok = make_walk(4 div d_ok);
-  r_err = make_walk(4 div d_zero) is #divByZero;
+  local r = make_walk(2);
+  local r_direct_len = make_walk(2)::len;
+  local r_direct_f = make_walk(2)::frames[k0] is #notFound;
+  local n = 2;
+  local r_pun = make_walk(n:);
+  local r_ok = make_walk(4 div d_ok);
+  local r_err = make_walk(4 div d_zero) is #divByZero;
 
   // Multi-variable ring buffers (`base_off > 0`) + whole-frame lookback (`walk::frames[t - 2]`).
-  walk = loop t {
+  local walk = loop t {
     while t < 5;
     initial a = 1;
     initial b = 10;
@@ -61,22 +61,22 @@ probe_all(k0: int, k2: int, d_ok: int, d_zero: int) {
   };
 
   // Whole-frame lookback with gv-only loop + explicit `::frames` read.
-  hist = loop t {
+  local hist = loop t {
     while t < 4;
     initial p = 1;
     local prev = hist::frames[t - 1];
     p' = prev.p + 1;
   };
-  hist_f = hist::frames[k2] else #outOfBounds -> ({ p: -1 });
+  local hist_f = hist::frames[k2] else #outOfBounds -> ({ p: -1 });
 
   // Explicit `with bound(0)` suppresses retained frame map (`::frames` returns empty map).
-  z = loop t {
+  local z = loop t {
     while t < 3;
     initial k = 0;
     k' = k + 1;
   };
-  z_empty = (z::frames with bound(0))[k0] else #notFound -> ({ k: -9 });
-  z_ok = (z::frames with bound(2))[k2] else #outOfBounds -> ({ k: -1 });
+  local z_empty = (z::frames with bound(0))[k0] else #notFound -> ({ k: -9 });
+  local z_ok = (z::frames with bound(2))[k2] else #outOfBounds -> ({ k: -1 });
 
   (
     top_sim.a,
@@ -129,7 +129,7 @@ main() = probe_all(1, 2, 2, 0);
 fn kernel_and_zir_conditional_match_breaks_primed_trees_and_carry_forward_parity() -> TestResult {
     let src = r#"
 run_tree(n: int) {
-  sim = loop t {
+  local sim = loop t {
     while t < n;
     initial x = 0;
     initial y = 10 with carryForward;
@@ -143,7 +143,7 @@ run_tree(n: int) {
       };
       match t {
         4 -> { break; },
-        _ -> { _ = unused_pre; },
+        _ -> { _ = unused_pre; if false { break; }; },
       };
     };
     u2 = u1 + 5;
@@ -168,18 +168,18 @@ run_tree(n: int) {
     tag' = if x > 20 { #big } else { #ok };
     until t >= 10;
   };
-  f0 = sim::frames[0] else #notFound -> ({ x: -1, y: 0, tag: #ok, u1: 0, u2: 0, post: 0 });
+  local f0 = sim::frames[0] else #notFound -> ({ x: -1, y: 0, tag: #ok, u1: 0, u2: 0, post: 0 });
   (sim.x, sim.y, sim::len, f0.x)
 }
 
 run_bare_and_else_break(lim: int) {
-  b1 = loop t {
+  local b1 = loop t {
     while t < 5;
     initial x = 7;
     break;
     x' = x + 1;
   };
-  b2 = loop t {
+  local b2 = loop t {
     while t < 6;
     initial x = 0;
     if t < lim {
@@ -188,7 +188,7 @@ run_bare_and_else_break(lim: int) {
       break;
     };
   };
-  b3 = loop t {
+  local b3 = loop t {
     while t < 4;
     initial x = 0;
     x' = x + 1;
@@ -224,24 +224,24 @@ fn for_fallible_iterators_guards_and_nested_multigen_zir_coverage() -> TestResul
 maybe_arr(ok: bool) -> [int] | #empty = if ok { [10, 20] } else { #empty };
 
 run_for(ok: bool, d: int) {
-  a = for x in maybe_arr(ok) { x + 1 };
-  b = for i in 0..<2, x in maybe_arr(ok) { i * 100 + x };
-  c = for i in 1..=3 where i != 2 {
+  local a = for x in maybe_arr(ok) { x + 1 };
+  local b = for i in 0..<2, x in maybe_arr(ok) { i * 100 + x };
+  local c = for i in 1..=3 where i != 2 {
     while (10 div (i + d)) > 0;
     until (10 div (i + d)) == 1;
     i * 10
   };
-  e = for i in 0..<4 {
+  local e = for i in 0..<4 {
     match i {
       2 -> { break; },
-      _ -> {},
+      _ -> { if false { break; }; },
     };
     i + 1
   };
-  m = { 2 -> 20, 1 -> 10 };
-  s = Set(3, 1);
-  mk = for k -> v in m { k * 100 + v };
-  sk = for k -> v in s { k + v };
+  local m = { 2 -> 20, 1 -> 10 };
+  local s = Set(3, 1);
+  local mk = for k -> v in m { k * 100 + v };
+  local sk = for k -> v in s { k + v };
   (a, b, c, e, mk, sk)
 }
 
@@ -309,28 +309,28 @@ type PureTree = #leaf(int) | #node(PureTree, PureTree);
 
 main() {
   // 1. Tuple-payload recursive type `.map` + `.fold`.
-  pt0: PairTree(int) = #ptNode((#ptLeaf(2), #ptNode((#ptLeaf(3), #ptLeaf(5)))));
-  pt1 = pt0.map(A: (x: int) -> x * 2);
-  pt_sum = pt1.fold((l: #ptLeaf(int) | #ptNode((int, int))) -> match l {
+  local pt0: PairTree(int) = #ptNode((#ptLeaf(2), #ptNode((#ptLeaf(3), #ptLeaf(5)))));
+  local pt1 = pt0.map(A: (x: int) -> x * 2);
+  local pt_sum = pt1.fold((l: #ptLeaf(int) | #ptNode((int, int))) -> match l {
     #ptLeaf(v) -> v,
     #ptNode((a, b)) -> a + b,
   });
 
   // 2. Map-value-payload recursive type `.map` + `.fold`.
-  tr0: Trie(int) = #branch({ 1 -> #tip(4), 2 -> #branch({ 3 -> #tip(6) }) });
-  tr1 = tr0.map(A: (x: int) -> x + 1);
-  tr_sum = tr1.fold((l: #tip(int) | #branch(Map(int, int))) -> match l {
+  local tr0: Trie(int) = #branch({ 1 -> #tip(4), 2 -> #branch({ 3 -> #tip(6) }) });
+  local tr1 = tr0.map(A: (x: int) -> x + 1);
+  local tr_sum = tr1.fold((l: #tip(int) | #branch(Map(int, int))) -> match l {
     #tip(v) -> v,
     #branch(mp) -> (mp[1] else #notFound -> 0) + (mp[2] else #notFound -> 0) + (mp[3] else #notFound -> 0),
   });
 
   // 3. Pure Euler-tour `.fold` with punned algebra argument.
-  e0: PureTree = #node(#leaf(10), #node(#leaf(20), #leaf(30)));
-  PureTree = (l: #leaf(int) | #node(int, int)) -> match l {
+  local e0: PureTree = #node(#leaf(10), #node(#leaf(20), #leaf(30)));
+  local PureTree = (l: #leaf(int) | #node(int, int)) -> match l {
     #leaf(v) -> v,
     #node(a, b) -> a + b,
   };
-  e_sum = e0.fold(PureTree:);
+  local e_sum = e0.fold(PureTree:);
 
   (pt_sum, tr_sum, e_sum)
 }

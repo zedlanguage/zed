@@ -386,8 +386,8 @@ fn aot_atoms_table_alignment_and_odd_length_rodata_blobs() -> TestRes {
 
     let src = r#"
 main() -> (int, Utf8String) = {
-    s = "a" ++ "bcd" ++ "efghi";
-    n = (7 div 0) else #divByZero -> 99;
+    local s = "a" ++ "bcd" ++ "efghi";
+    local n = (7 div 0) else #divByZero -> 99;
     (n, s)
 };
 "#;

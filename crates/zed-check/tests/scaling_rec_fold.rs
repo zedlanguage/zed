@@ -107,8 +107,8 @@ fn rec_fold_and_map_hardware_pmu_scaling_suite() -> TestRes {
                 let _ = writeln!(
                     src,
                     "f_{i}(e: Expr, m: E) -> int {{\n\
-                       a = e.fold((x: #lit(int) | #add(int, int)) -> match x {{ #lit(v) -> v, #add(l, r) -> l + r }});\n\
-                       b = m.fold(\n\
+                       local a = e.fold((x: #lit(int) | #add(int, int)) -> match x {{ #lit(v) -> v, #add(l, r) -> l + r }});\n\
+                       local b = m.fold(\n\
                          E: (x: #lit(int) | #blk(bool)) -> match x {{ #lit(v) -> v, #blk(p) -> if p {{ 1 }} else {{ 0 }} }},\n\
                          S: (s: #ev(int) | #seq(bool, bool)) -> match s {{ #ev(v) -> v > 0, #seq(x, y) -> x && y }}\n\
                        );\n\
@@ -145,7 +145,7 @@ fn rec_fold_and_map_hardware_pmu_scaling_suite() -> TestRes {
                 let _ = writeln!(
                     src,
                     "m_{i}(t: Tree(int)) -> int {{\n\
-                       t2 = t.map(A: (x: int) -> x + 1);\n\
+                       local t2 = t.map(A: (x: int) -> x + 1);\n\
                        t2.fold((node: #leaf(int) | #branch(int, int)) -> match node {{ #leaf(v) -> v, #branch(l, r) -> l + r }})\n\
                      }}"
                 );

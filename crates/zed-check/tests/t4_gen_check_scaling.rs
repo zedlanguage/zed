@@ -119,7 +119,7 @@ fn build_e2e_md_indexed_fixture(b: usize) -> PreparedE2eBoxes {
     let mut src = String::with_capacity(b * 36 + 160);
     let _ = write!(
         src,
-        "solve_dp(n: int) = {{\n\tdp[i in 0..<n][j in 0..<{b}] = dp[i - 1][j] with "
+        "solve_dp(n: int) = {{\n\tlocal dp[i in 0..<n][j in 0..<{b}] = dp[i - 1][j] with "
     );
     for j in 0..b {
         if j > 0 {

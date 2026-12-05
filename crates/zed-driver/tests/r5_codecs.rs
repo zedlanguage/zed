@@ -944,13 +944,13 @@ fn surface_four_way_parity_and_static_via_then_lattice_checks() -> TestRes {
     // End-to-end 4-way differential parity spanning `prelude.codec`, `codec_bin`, & `codec_text`!
     let e2e_src = r#"
 main() -> (bool, int, int, int, CodecLayer, CodecLayer) = {
-    stack_a = bin_length_prefixed(#w4, #big).codec_then_layer(utf8Text()).codec_then_layer(lines()).codec_then_layer(escaped());
-    stack_b = bin_delimited(0).codec_then_layer(bin_base64()).codec_then_layer(utf8TextReplace()).codec_then_layer(csv(#rfc4180));
-    canon_stack = bin_fixed_size(8).codec_then_layer(bin_hex()).codec_then_layer(bin_uleb128()).codec_then_layer(escaped());
-    ranks = codec_class_rank(stack_a.class) + codec_class_rank(stack_b.class) + codec_class_rank(canon_stack.class);
-    rebased = codec_rebase_bad_encoding(codec_bad_encoding(12, "escaped", "bad"), stack_a.base_offset);
-    rebased_pos = codec_error_pos(rebased);
-    helpers_ok = bin_zigzag_decode(bin_zigzag_encode(-77)) == -77 && bin_uleb128_size(16384) == 3
+    local stack_a = bin_length_prefixed(#w4, #big).codec_then_layer(utf8Text()).codec_then_layer(lines()).codec_then_layer(escaped());
+    local stack_b = bin_delimited(0).codec_then_layer(bin_base64()).codec_then_layer(utf8TextReplace()).codec_then_layer(csv(#rfc4180));
+    local canon_stack = bin_fixed_size(8).codec_then_layer(bin_hex()).codec_then_layer(bin_uleb128()).codec_then_layer(escaped());
+    local ranks = codec_class_rank(stack_a.class) + codec_class_rank(stack_b.class) + codec_class_rank(canon_stack.class);
+    local rebased = codec_rebase_bad_encoding(codec_bad_encoding(12, "escaped", "bad"), stack_a.base_offset);
+    local rebased_pos = codec_error_pos(rebased);
+    local helpers_ok = bin_zigzag_decode(bin_zigzag_encode(-77)) == -77 && bin_uleb128_size(16384) == 3
         && text_newline_bytes(#crlf) == 2 && text_escape_needed(27) && text_csv_needs_quote(44, 44, 34)
         && codec_is_canonical(canon_stack.class) && codec_is_lossless(stack_a.class);
     (helpers_ok, ranks, rebased_pos, stack_a.base_offset, stack_a, stack_b)

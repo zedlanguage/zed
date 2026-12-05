@@ -22,6 +22,29 @@ use super::diags::{
 };
 use super::{BlockForm, BranchShape, EmptyBlockCheck};
 
+/// Returns `true` in `O(|direct stmts|)` iff block `id` unconditionally
+/// diverges via `diverges` or a direct child recorded in `diverging_exprs`.
+pub(super) fn block_always_diverges(
+    env: &TypeEnv,
+    ast: &AstArena,
+    id: ExprId,
+    diverges: bool,
+) -> bool {
+    if diverges {
+        return true;
+    }
+    let Some(Expr::Block { stmts, tail }) = ast.expr(id) else {
+        return false;
+    };
+    tail.is_some_and(|t| env.blocks.diverging_exprs.contains(&t))
+        || stmts.iter().any(|&sid| match ast.stmt(sid) {
+            Some(Stmt::Expr(sub) | Stmt::Bind { value: sub, .. }) => {
+                env.blocks.diverging_exprs.contains(sub)
+            }
+            _ => false,
+        })
+}
+
 /// Validates uniform branch shape and Form 2 exposed-binding agreement on `Expr::If`.
 pub(crate) fn check_if_uniform_branches(
     env: &mut TypeEnv,
@@ -36,7 +59,10 @@ pub(crate) fn check_if_uniform_branches(
     let then_span = inputs.ast.expr_span(then_br).unwrap_or(if_span);
     let Some(eb) = else_br else {
         let then_form = env.blocks.expr_branch_form(then_br);
-        if !then_unreachable && then_form.branch_shape() != BranchShape::Empty {
+        if !then_unreachable
+            && !env.blocks.diverging_exprs.contains(&then_br)
+            && then_form.branch_shape() != BranchShape::Empty
+        {
             emit_one_armed_if_shape_mismatch(env, if_span, then_span, then_form.branch_shape());
         }
         env.blocks.block_forms.insert(id, BlockForm::Empty);
@@ -46,13 +72,17 @@ pub(crate) fn check_if_uniform_branches(
         chk.is_else_branch_with_if_end = Some(then_span);
     }
     let mut reachable = Vec::with_capacity(2);
-    if !then_unreachable {
+    if !then_unreachable && !env.blocks.diverging_exprs.contains(&then_br) {
         reachable.push(then_br);
     }
-    if !else_unreachable {
+    if !else_unreachable && !env.blocks.diverging_exprs.contains(&eb) {
         reachable.push(eb);
     }
-    check_branch_forms(env, inputs, id, &reachable, "`if`/`else`");
+    if reachable.is_empty() {
+        env.blocks.diverging_exprs.insert(id);
+    }
+    let all_arms = [then_br, eb];
+    check_branch_forms(env, inputs, id, &reachable, &all_arms, "`if`/`else`");
 }
 
 /// Validates uniform branch shape and Form 2 exposed-binding agreement on `Expr::Match`.
@@ -62,7 +92,15 @@ pub(crate) fn check_match_uniform_branches(
     id: ExprId,
     reachable_arms: &[ExprId],
 ) {
-    check_branch_forms(env, inputs, id, reachable_arms, "`match`");
+    let falling_arms: Vec<ExprId> = reachable_arms
+        .iter()
+        .copied()
+        .filter(|arm| !env.blocks.diverging_exprs.contains(arm))
+        .collect();
+    if falling_arms.is_empty() && !reachable_arms.is_empty() {
+        env.blocks.diverging_exprs.insert(id);
+    }
+    check_branch_forms(env, inputs, id, &falling_arms, reachable_arms, "`match`");
 }
 
 fn check_branch_forms(
@@ -70,10 +108,20 @@ fn check_branch_forms(
     inputs: &CheckInputs<'_>,
     cond_id: ExprId,
     reachable: &[ExprId],
+    all_arms: &[ExprId],
     kind: &str,
 ) {
     let Some(&first) = reachable.first() else {
-        env.blocks.block_forms.insert(cond_id, BlockForm::BareExpr);
+        let all_empty = !all_arms.is_empty()
+            && all_arms
+                .iter()
+                .all(|&a| env.blocks.expr_branch_form(a).branch_shape() == BranchShape::Empty);
+        let form = if all_empty {
+            BlockForm::Empty
+        } else {
+            BlockForm::BareExpr
+        };
+        env.blocks.block_forms.insert(cond_id, form);
         return;
     };
     let ref_form = env.blocks.expr_branch_form(first);

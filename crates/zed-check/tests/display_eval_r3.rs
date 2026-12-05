@@ -56,19 +56,19 @@ atom_map() -> Map(#red | #blue, int) = { #red -> 10, #blue -> 20 };
 capture_map(base: int) -> Map(int, int) = { base -> base + 5, base + 1 -> base + 6 };
 
 main() -> int {
-    em = empty_map();
-    es = empty_set();
-    s = { 1, 2, 3 };
-    s1 = { 7 };
-    m = { "a" -> 10, "b" -> 20 };
-    am = atom_map();
-    cm = capture_map(4);
-    in_head = if 2 in { 1, 2, 3 } { 100 } else { 0 };
-    rec_head = if { x: 1 } == { x: 1 } { 50 } else { 0 };
-    hit_m = m["b"] else #notFound -> 0;
-    hit_am = am[#red] else #notFound -> 0;
-    hit_cm = cm[5] else #notFound -> 0;
-    miss_em = em["x"] else #notFound -> 3;
+    local em = empty_map();
+    local es = empty_set();
+    local s = { 1, 2, 3 };
+    local s1 = { 7 };
+    local m = { "a" -> 10, "b" -> 20 };
+    local am = atom_map();
+    local cm = capture_map(4);
+    local in_head = if 2 in { 1, 2, 3 } { 100 } else { 0 };
+    local rec_head = if { x: 1 } == { x: 1 } { 50 } else { 0 };
+    local hit_m = m["b"] else #notFound -> 0;
+    local hit_am = am[#red] else #notFound -> 0;
+    local hit_cm = cm[5] else #notFound -> 0;
+    local miss_em = em["x"] else #notFound -> 3;
     em.len + es.len + s.len + s1.len + in_head + rec_head + hit_m + hit_am + hit_cm + miss_em
 }
 "#;
@@ -83,7 +83,7 @@ fn display_rejects_unhashable_keys_and_respects_declaration_order() -> TestRes {
     let mut interner = Interner::new();
     let bad_key = r#"
 f() -> int {
-    s = { ((x: int) -> x) };
+    local s = { ((x: int) -> x) };
     s.len
 }
 "#;
@@ -111,13 +111,13 @@ main() -> int = (m["k"] else #notFound -> 0) + s.len;
 fn closure_capturing_display_and_witness_extraction_work_cleanly() -> TestRes {
     let src = r#"
 make_lookup(k: int, v: int) -> (int -> int) = (q: int) -> {
-    tbl = { k -> v, k + 1 -> v + 10 };
-    allowed = { k, k + 1 };
+    local tbl = { k -> v, k + 1 -> v + 10 };
+    local allowed = { k, k + 1 };
     if q in allowed { tbl[q] else #notFound -> 0 } else { -1 }
 };
 
 main() -> int {
-    f = make_lookup(3, 40);
+    local f = make_lookup(3, 40);
     f(3) + f(4) + f(9)
 }
 "#;
@@ -130,22 +130,22 @@ main() -> int {
 add2(a: int, b: int) -> int = a + b;
 
 main() -> int {
-    m = { 1 -> 10, 2 -> 20 };
-    g0 = m.group((k: int, v: int) -> {
-        e = {};
-        s = { k, v };
-        mp = { k -> v };
-        r_open = k..;
-        r_closed = k..=v;
-        inf = k ~add2~ v;
-        neg = !false;
+    local m = { 1 -> 10, 2 -> 20 };
+    local g0 = m.group((k: int, v: int) -> {
+        local e = {};
+        local s = { k, v };
+        local mp = { k -> v };
+        local r_open = k..;
+        local r_closed = k..=v;
+        local inf = k ~add2~ v;
+        local neg = !false;
         _ = (r_open, r_closed, inf, neg);
         e.len + s.len + mp.len
     });
-    r0 = m.rekey((k: int) -> {
-        e = {};
-        s = { k };
-        mp = { k -> k + 1 };
+    local r0 = m.rekey((k: int) -> {
+        local e = {};
+        local s = { k };
+        local mp = { k -> k + 1 };
         _ = (e, s, mp);
         k + 1
     }) else #collision -> Map();

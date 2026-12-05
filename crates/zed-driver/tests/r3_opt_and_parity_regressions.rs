@@ -42,13 +42,13 @@ fn map_diff_tuple_vs_array_and_signed_zero_4way_parity() -> TestRes {
     // Tuple (1, 2) vs Array [1, 2] MUST be unequal (`len == 1`), while equal controls yield `0`.
     let diff_src = r#"
 main() -> int = {
-    m_tup = Map((1, (1, 2)));
-    m_arr = Map((1, [1, 2]));
-    d_diff = m_tup.diff(m_arr).len;
-    d_same_tup = m_tup.diff(Map((1, (1, 2)))).len;
-    d_same_arr = m_arr.diff(Map((1, [1, 2]))).len;
-    d_empty = Map((1, ())).diff(Map((1, []))).len;
-    d_negz = Map((1, 0.0 - 0.0)).diff(Map((1, -0.0))).len;
+    local m_tup = Map((1, (1, 2)));
+    local m_arr = Map((1, [1, 2]));
+    local d_diff = m_tup.diff(m_arr).len;
+    local d_same_tup = m_tup.diff(Map((1, (1, 2)))).len;
+    local d_same_arr = m_arr.diff(Map((1, [1, 2]))).len;
+    local d_empty = Map((1, ())).diff(Map((1, []))).len;
+    local d_negz = Map((1, 0.0 - 0.0)).diff(Map((1, -0.0))).len;
     d_diff * 1000 + d_same_tup * 100 + d_same_arr * 10 + d_empty + d_negz
 };
 "#;
@@ -62,7 +62,7 @@ fn range_summary_empty_neg_zero_rat_int_and_endpoints_4way_parity() -> TestRes {
     // 1. Empty `[f64]` slice MUST return bit-exact IEEE `-0.0` (`0x8000000000000000`) 4-way.
     let empty_f64_src = r#"
 main() -> f64 = {
-    xs: [f64] = [];
+    local xs: [f64] = [];
     xs.rangeSummary(0, 0)
 };
 "#;
@@ -85,7 +85,7 @@ main() -> f64 = [1.5, 2.5].rangeSummary(1, 1);
     // 3. Empty `[int]` -> `int:0`, empty `[rat]` -> `rat:0/1`, unannotated `[]`, and union receivers.
     let int_empty_src = r#"
 main() -> int = {
-    xs: [int] = [];
+    local xs: [int] = [];
     xs.rangeSummary(0, 0)
 };
 "#;
@@ -128,10 +128,10 @@ main() -> int | f64 | #err = [pick_elem(true)].rangeSummary(0, 0);
     // 4. Inclusive `i64::MAX..=i64::MAX` & `(i64::MAX - 2)..=i64::MAX` range expansion 4-way.
     let endpoint_src = r#"
 main() -> int = {
-    r1 = 9223372036854775807..=9223372036854775807;
-    r2 = 9223372036854775805..=9223372036854775807;
-    v1 = r1.orderedValues;
-    v2 = r2.orderedValues;
+    local r1 = 9223372036854775807..=9223372036854775807;
+    local r2 = 9223372036854775805..=9223372036854775807;
+    local v1 = r1.orderedValues;
+    local v2 = r2.orderedValues;
     v1.len * 10 + v2.len
 };
 "#;
@@ -140,11 +140,11 @@ main() -> int = {
     // 5. Zero-arg `Seq()`, zero-arg `Map()`, and array `.group(x -> x mod 2)` 4-way parity.
     let zero_arg_and_group_src = r#"
 main() -> int = {
-    s0 = Seq();
-    m0 = Map();
-    g = [1, 2, 3, 4].group(x -> x mod 2);
-    evens = g[0] else #notFound -> Map();
-    odds = g[1] else #notFound -> Map();
+    local s0 = Seq();
+    local m0 = Map();
+    local g = [1, 2, 3, 4].group(x -> x mod 2);
+    local evens = g[0] else #notFound -> Map();
+    local odds = g[1] else #notFound -> Map();
     s0.len * 100 + m0.len * 10 + evens.len * 2 + odds.len
 };
 "#;
@@ -161,7 +161,7 @@ fn native_remap_group_inverse_image_classes_and_pipelines_4way_parity() -> TestR
     // 1. Multi-stage pipeline: `[1, 2, 3].map(x -> x + 1).scan(0, (+))` -> `[2, 5, 9]`.
     let pipe_src = r#"
 main() -> int = {
-    s = [1, 2, 3].map(x -> x + 1).orderedValues.scan(0, (a, b) -> a + b);
+    local s = [1, 2, 3].map(x -> x + 1).orderedValues.scan(0, (a, b) -> a + b);
     (s[0] else #outOfBounds -> 0) * 100
         + (s[1] else #outOfBounds -> 0) * 10
         + (s[2] else #outOfBounds -> 0)
@@ -172,17 +172,17 @@ main() -> int = {
     // 2. `rekey`, `group`, `inverse` (bijective + `#collision`), and `image` 4-way.
     let remap_src = r#"
 main() -> int = {
-    m = Map((1, 10), (2, 20), (3, 10));
-    r = m.rekey(k -> k + 100);
-    g = m.group(v -> v);
-    m_bij = Map((1, 10), (2, 20));
-    inv = m_bij.inverse else #collision -> Map();
-    inv_col = m.inverse;
-    col_hit = inv_col else #collision -> Map((0, 99));
-    img = m.image;
-    a = r[102] else #notFound -> 0;
-    b = inv[20] else #notFound -> 0;
-    c = col_hit[0] else #notFound -> 0;
+    local m = Map((1, 10), (2, 20), (3, 10));
+    local r = m.rekey(k -> k + 100);
+    local g = m.group(v -> v);
+    local m_bij = Map((1, 10), (2, 20));
+    local inv = m_bij.inverse else #collision -> Map();
+    local inv_col = m.inverse;
+    local col_hit = inv_col else #collision -> Map((0, 99));
+    local img = m.image;
+    local a = r[102] else #notFound -> 0;
+    local b = inv[20] else #notFound -> 0;
+    local c = col_hit[0] else #notFound -> 0;
     a + b + c + g.len + img.len
 };
 "#;
@@ -192,12 +192,12 @@ main() -> int = {
     // 3. `classes` across all 4 input modes (`PairSeq`, `PairSet`, `LinkMap`, `AdjMap`).
     let classes_src = r#"
 main() -> int = {
-    c1 = classes([(3, 1), (1, 2), (5, 4)]);
-    c2 = classes(Set((3, 1), (1, 2)));
-    c3 = classes(Map((3, 1), (1, 2)));
-    c4 = classes(Map((1, [2, 3]), (4, [5])));
-    s1 = c1[1] else #notFound -> Map();
-    s4 = c4[4] else #notFound -> Map();
+    local c1 = classes([(3, 1), (1, 2), (5, 4)]);
+    local c2 = classes(Set((3, 1), (1, 2)));
+    local c3 = classes(Map((3, 1), (1, 2)));
+    local c4 = classes(Map((1, [2, 3]), (4, [5])));
+    local s1 = c1[1] else #notFound -> Map();
+    local s4 = c4[4] else #notFound -> Map();
     c1.len * 1000 + c2.len * 100 + c3.len * 10 + c4.len + s1.len * 10000 + s4.len * 100000
 };
 "#;
@@ -211,11 +211,11 @@ fn discard_per_key_failure_retention_and_top_down_4way_parity() -> TestRes {
     // 1. `Map.where` and `[T].filter` retain per-key/slot failure atoms (`#divByZero`).
     let map_retain_src = r#"
 main() -> int = {
-    m = Map((1, 10), (2, 0), (3, 2));
-    f = m.where(v -> (10 div v) > 2);
-    k1 = f[1] else #notFound -> 0 else #divByZero -> -1;
-    k2 = f[2] else #notFound -> 0 else #divByZero -> 77;
-    k3 = f[3] else #notFound -> 0 else #divByZero -> -1;
+    local m = Map((1, 10), (2, 0), (3, 2));
+    local f = m.where(v -> (10 div v) > 2);
+    local k1 = f[1] else #notFound -> 0 else #divByZero -> -1;
+    local k2 = f[2] else #notFound -> 0 else #divByZero -> 77;
+    local k3 = f[3] else #notFound -> 0 else #divByZero -> -1;
     k1 * 100 + k2 + k3
 };
 "#;
@@ -224,10 +224,10 @@ main() -> int = {
 
     let seq_retain_src = r#"
 main() -> int = {
-    xs = [10, 0, 2].filter(v -> (10 div v) > 2);
-    e0 = xs[0] else #outOfBounds -> 0 else #divByZero -> 55;
-    e1 = xs[1] else #outOfBounds -> 0 else #divByZero -> 99;
-    n = xs.len else #divByZero -> -1;
+    local xs = [10, 0, 2].filter(v -> (10 div v) > 2);
+    local e0 = xs[0] else #outOfBounds -> 0 else #divByZero -> 55;
+    local e1 = xs[1] else #outOfBounds -> 0 else #divByZero -> 99;
+    local n = xs.len else #divByZero -> -1;
     n * 1000 + e0 * 10 + e1
 };
 "#;
@@ -259,15 +259,15 @@ top_down_filter(nested: Map(int, Map(int, int | #err))) -> Map(int, Map(int, int
     discardTopDown(nested, (k, v) -> v is not #err);
 
 main() -> int = {
-    nested: Map(int, Map(int, int | #err)) = Map(
+    local nested: Map(int, Map(int, int | #err)) = Map(
         (1, Map((10, 5), (11, #err))),
         (2, Map((20, #err))),
     );
-    out = top_down_filter(nested);
-    m1 = out[1] else #notFound -> Map();
-    m2 = out[2] else #notFound -> Map((0, 99));
-    has2 = if 2 in out { 1 } else { 0 };
-    v10 = m1[10] else #notFound -> 0 else #err -> -1;
+    local out = top_down_filter(nested);
+    local m1 = out[1] else #notFound -> Map();
+    local m2 = out[2] else #notFound -> Map((0, 99));
+    local has2 = if 2 in out { 1 } else { 0 };
+    local v10 = m1[10] else #notFound -> 0 else #err -> -1;
     out.len * 1000 + has2 * 100 + m1.len * 10 + m2.len + v10
 };
 "#;
@@ -277,14 +277,14 @@ main() -> int = {
     // 4. `#boundary` predicate keeps `(k, k)` in both `Map.where` and `Set.filter` 4-way.
     let boundary_src = r#"
 main() -> int | #boundary = {
-    m = Map((1, 10), (2, 0), (3, -5)).where(v -> if v > 0 { true } else { if v == 0 { #boundary } else { false } });
-    s = Set(1, 2, 3).filter(x -> if x == 2 { #boundary } else { x == 1 });
-    v1 = m[1] else #notFound -> -1;
-    v2 = m[2] else #notFound -> -1;
-    has3 = if 3 in m { 1 } else { 0 };
-    s_has1 = if 1 in s { 1 } else { 0 };
-    s_has2 = if 2 in s { 1 } else { 0 };
-    s_has3 = if 3 in s { 1 } else { 0 };
+    local m = Map((1, 10), (2, 0), (3, -5)).where(v -> if v > 0 { true } else { if v == 0 { #boundary } else { false } });
+    local s = Set(1, 2, 3).filter(x -> if x == 2 { #boundary } else { x == 1 });
+    local v1 = m[1] else #notFound -> -1;
+    local v2 = m[2] else #notFound -> -1;
+    local has3 = if 3 in m { 1 } else { 0 };
+    local s_has1 = if 1 in s { 1 } else { 0 };
+    local s_has2 = if 2 in s { 1 } else { 0 };
+    local s_has3 = if 3 in s { 1 } else { 0 };
     m.len * 10000 + s.len * 1000 + v1 * 100 + v2 * 10 + has3 + s_has1 * 4 + s_has2 * 2 + s_has3
 };
 "#;
@@ -303,16 +303,16 @@ filter_ranges(nested: Map(int, Range(int))) -> Map(int, int ->? int) =
     discardTopDown(nested, (k, v) -> true);
 
 main() -> int = {
-    m_set: Map(int, Set(int | #err)) = Map((1, Set(10, #err)), (2, Set(#err)));
-    out_set = filter_sets(m_set);
-    s1 = out_set[1] else #notFound -> Map();
-    s2 = out_set[2] else #notFound -> Map((0, 99));
-    m_rng: Map(int, Range(int)) = Map((1, 1..=3), (2, 10..=11));
-    out_rng = filter_ranges(m_rng);
-    r1 = out_rng[1] else #notFound -> Map();
-    r2 = out_rng[2] else #notFound -> Map();
-    v12 = r1[2] else #notFound -> 0;
-    v21 = r2[11] else #notFound -> 0;
+    local m_set: Map(int, Set(int | #err)) = Map((1, Set(10, #err)), (2, Set(#err)));
+    local out_set = filter_sets(m_set);
+    local s1 = out_set[1] else #notFound -> Map();
+    local s2 = out_set[2] else #notFound -> Map((0, 99));
+    local m_rng: Map(int, Range(int)) = Map((1, 1..=3), (2, 10..=11));
+    local out_rng = filter_ranges(m_rng);
+    local r1 = out_rng[1] else #notFound -> Map();
+    local r2 = out_rng[2] else #notFound -> Map();
+    local v12 = r1[2] else #notFound -> 0;
+    local v21 = r2[11] else #notFound -> 0;
     out_set.len * 10000 + s1.len * 1000 + s2.len * 100 + v12 * 10 + v21
 };
 "#;
@@ -343,9 +343,9 @@ fn r3_opt_differential_oracle_proves_rewrites_and_rejects_negative_controls() ->
     //    and optimized stripped `< 1 MB` AOT ELF matching original unoptimized `zed-kernel`.
     let opt_src = r#"
 compute(x: int) -> int = {
-    a = (x + 0) * 1;
-    b = (a - 0) + (x - x);
-    c = if true { b + 10 } else { 999 };
+    local a = (x + 0) * 1;
+    local b = (a - 0) + (x - x);
+    local c = if true { b + 10 } else { 999 };
     c + 0
 };
 
@@ -417,16 +417,16 @@ scan_pos(xs: [int]) -> [int] | #stepErr =
     xs.scan(0, (a, b) -> if b < 0 { #stepErr } else { a + b });
 
 main() -> int = {
-    empty_xs: [int] = [];
-    fallback: [int] = [];
-    s_empty: [int] | #stepErr = empty_xs.scan(0, (a, b) -> if b < 0 { #stepErr } else { a + b });
-    s_full = scan_pos([1, 2, 3]);
-    s_fail = scan_pos([1, -2, 3]);
-    e_arr: [int] = s_empty else #stepErr -> fallback;
-    f_arr: [int] = s_full else #stepErr -> fallback;
-    fail_hit: [int] = s_fail else #stepErr -> [9];
-    f2 = f_arr[2] else #outOfBounds -> -1;
-    fail0 = fail_hit[0] else #outOfBounds -> -1;
+    local empty_xs: [int] = [];
+    local fallback: [int] = [];
+    local s_empty: [int] | #stepErr = empty_xs.scan(0, (a, b) -> if b < 0 { #stepErr } else { a + b });
+    local s_full = scan_pos([1, 2, 3]);
+    local s_fail = scan_pos([1, -2, 3]);
+    local e_arr: [int] = s_empty else #stepErr -> fallback;
+    local f_arr: [int] = s_full else #stepErr -> fallback;
+    local fail_hit: [int] = s_fail else #stepErr -> [9];
+    local f2 = f_arr[2] else #outOfBounds -> -1;
+    local fail0 = fail_hit[0] else #outOfBounds -> -1;
     e_arr.len * 1000 + f_arr.len * 100 + f2 * 10 + fail0
 };
 "#;

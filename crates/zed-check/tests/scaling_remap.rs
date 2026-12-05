@@ -31,14 +31,14 @@ fn generate_remap_module(n: usize) -> String {
         let _ = writeln!(
             src,
             "fn_{i}() -> int = {{\n\
-             \tm = Map((1, {v1}), (2, {v2}), (3, {v3}));\n\
-             \tr = m.rekey(k -> k * 2 + {i});\n\
-             \tg = r.group(v -> v mod 2);\n\
-             \tf = m.where(v -> v > 10).map(v -> v + 1);\n\
-             \tp = classes([(1, 2), (2, 3)]);\n\
-             \ta = f[2] else #notFound -> 0;\n\
-             \tb = (g[0] else #notFound -> Map()).count;\n\
-             \tc = (p[1] else #notFound -> Map()).count;\n\
+             \tlocal m = Map((1, {v1}), (2, {v2}), (3, {v3}));\n\
+             \tlocal r = m.rekey(k -> k * 2 + {i});\n\
+             \tlocal g = r.group(v -> v mod 2);\n\
+             \tlocal f = m.where(v -> v > 10).map(v -> v + 1);\n\
+             \tlocal p = classes([(1, 2), (2, 3)]);\n\
+             \tlocal a = f[2] else #notFound -> 0;\n\
+             \tlocal b = (g[0] else #notFound -> Map()).count;\n\
+             \tlocal c = (p[1] else #notFound -> Map()).count;\n\
              \ta + b + c\n\
              }};",
             v1 = 10 + (i % 7),

@@ -99,6 +99,21 @@ fn gen_single_form2_many_bindings_source(n: usize) -> String {
     src
 }
 
+fn gen_deep_else_if_chain_source(n: usize) -> String {
+    let mut src = String::with_capacity(n.saturating_mul(48).saturating_add(96));
+    src.push_str("pred(k: int) -> bool = k < 0;\n");
+    src.push_str("deep_chain(v: int) -> int =\n");
+    for i in 0..n {
+        if i == 0 {
+            let _ = write!(src, "  if pred({i}) {{ local t = v + {i}; t }}");
+        } else {
+            let _ = write!(src, "\n  else if pred({i}) {{ local t = v + {i}; t }}");
+        }
+    }
+    let _ = writeln!(src, "\n  else {{ v + {n} }};");
+    src
+}
+
 #[test]
 fn r6_block_check_pmu_scaling_and_negative_controls() -> TestRes {
     // 1. `O(|AST| + V + E)` SCC transitive external-effect inference (64 -> 512).
@@ -208,6 +223,48 @@ fn r6_block_check_pmu_scaling_and_negative_controls() -> TestRes {
         form2_rep.bytes_large
     );
     assert_linear(&form2_rep, BytesExpectation::MustAllocate)?;
+
+    // 2c. Deep `n`-branch `if / else if / ... / else` chain (64 -> 512): proves O(1)
+    //     bottom-up `BlockTable::diverging_exprs` lookup with zero O(n^2) subtree re-walking.
+    let elif_rep = check_scaling_fresh(
+        "r6_deep_else_if_chain_64_to_512",
+        64,
+        3,
+        |n| {
+            let src = gen_deep_else_if_chain_source(n);
+            let mut interner = Interner::new();
+            let parsed = parse_module(FileId(0), &src, &mut interner);
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            let prelude = standard_prelude_with_collections(&mut interner);
+            let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+            assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+            (src, parsed, resolved, interner)
+        },
+        |(src, parsed, resolved, mut interner)| {
+            let typed = check_unit_with_config(
+                &parsed.arena,
+                &parsed.top_decls,
+                &resolved,
+                &mut interner,
+                Some(&src),
+                CheckConfig::UNIFORM_BLOCKS,
+            );
+            assert!(!typed.has_errors(), "{:?}", typed.diags);
+            black_box((typed, interner))
+        },
+    )?;
+    eprintln!(
+        "[scaling] {}: metric={:?} work={:.2}x ({}->{}) bytes={:?} ({}->{})",
+        elif_rep.name,
+        elif_rep.metric,
+        elif_rep.work_ratio,
+        elif_rep.work_small,
+        elif_rep.work_large,
+        elif_rep.bytes_ratio,
+        elif_rep.bytes_small,
+        elif_rep.bytes_large
+    );
+    assert_linear(&elif_rep, BytesExpectation::MustAllocate)?;
 
     // 3. Steady-state `EffectTable` & `BlockTable` queries: zero heap allocation (512 -> 4,096).
     let query_rep = check_scaling(

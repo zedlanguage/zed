@@ -58,14 +58,14 @@ sum_tail(n: int, acc: int) -> int =
     if n <= 0 { acc } else { sum_tail(n - 1, acc + n) };
 
 contify_pick(n: int) -> int = {
-    finish = (x: int) -> x * 2 + 1;
+    local finish = (x: int) -> x * 2 + 1;
     if n < 0 { finish(-n) } else { finish(n) }
 };
 
 bump_counter(c: Counter) -> Counter = c with { v = c.v + 1 };
 
 main() -> int = {
-    c = bump_counter(Counter(v: 10));
+    local c = bump_counter(Counter(v: 10));
     add_fast(sum_tail(100, 0), contify_pick(c.v))
 };
 "#;

@@ -43,15 +43,15 @@ fn entry10_bit_swizzle_and_two_level_4way_differential_parity() -> TestRes {
 swizzle303(k: int) -> int = bitXor(k, bitAnd(shr(k, 3), 7));
 
 two_level_fwd(k: int) -> int = {
-    lo = bitAnd(k, 63);
-    hi = shr(k, 6);
+    local lo = bitAnd(k, 63);
+    local hi = shr(k, 6);
     128 * hi + 16 + swizzle303(lo)
 };
 
 two_level_inv(y: int) -> int = {
-    shifted = y - 16;
-    hi = shifted div 128;
-    s = shifted mod 128;
+    local shifted = y - 16;
+    local hi = shifted div 128;
+    local s = shifted mod 128;
     shl(hi, 6) + swizzle303(s)
 };
 
@@ -59,31 +59,31 @@ check_all_64(i: int, acc: int) -> int =
     if i >= 64 {
         acc
     } else {
-        fwd = swizzle303(i);
-        back = swizzle303(fwd);
-        ok1 = if back == i { 1 } else { 0 };
-        t_fwd = two_level_fwd(i + 64);
-        t_back = two_level_inv(t_fwd);
-        ok2 = if t_back == i + 64 { 1 } else { 0 };
+        local fwd = swizzle303(i);
+        local back = swizzle303(fwd);
+        local ok1 = if back == i { 1 } else { 0 };
+        local t_fwd = two_level_fwd(i + 64);
+        local t_back = two_level_inv(t_fwd);
+        local ok2 = if t_back == i + 64 { 1 } else { 0 };
         check_all_64(i + 1, acc + ok1 + ok2)
     };
 
 swizzle_swap2(k: int) -> int = bitOr(shl(bitAnd(k, 1), 1), bitAnd(shr(k, 1), 1));
 
 main() -> int = {
-    ok_roundtrips = check_all_64(0, 0);
-    m0 = Map((0, 10), (8, 20), (9, 30), (63, 40));
-    m1 = Map(
+    local ok_roundtrips = check_all_64(0, 0);
+    local m0 = Map((0, 10), (8, 20), (9, 30), (63, 40));
+    local m1 = Map(
         (swizzle303(0), m0[0] else #notFound -> 0),
         (swizzle303(8), m0[8] else #notFound -> 0),
         (swizzle303(9), m0[9] else #notFound -> 0),
         (swizzle303(63), m0[63] else #notFound -> 0),
     );
-    v0 = m1[0] else #notFound -> 0;
-    v8 = m1[9] else #notFound -> 0;
-    v9 = m1[8] else #notFound -> 0;
-    v63 = m1[56] else #notFound -> 0;
-    s2 = swizzle_swap2(1) * 10 + swizzle_swap2(2);
+    local v0 = m1[0] else #notFound -> 0;
+    local v8 = m1[9] else #notFound -> 0;
+    local v9 = m1[8] else #notFound -> 0;
+    local v63 = m1[56] else #notFound -> 0;
+    local s2 = swizzle_swap2(1) * 10 + swizzle_swap2(2);
     ok_roundtrips + v0 + v8 + v9 + v63 + s2
 };
 "#;
@@ -95,12 +95,12 @@ main() -> int = {
     //    whose `KernelOracle` result matches the 4-way swizzled map output (`100`) identically.
     let reindex_src = r#"
 main() -> int = {
-    m0 = Map((0, 10), (8, 20), (9, 30), (63, 40));
-    m1 = reindex(m0, k -> bitXor(k, bitAnd(shr(k, 3), 7)));
-    v0 = m1[0] else #notFound -> 0;
-    v8 = m1[9] else #notFound -> 0;
-    v9 = m1[8] else #notFound -> 0;
-    v63 = m1[56] else #notFound -> 0;
+    local m0 = Map((0, 10), (8, 20), (9, 30), (63, 40));
+    local m1 = reindex(m0, k -> bitXor(k, bitAnd(shr(k, 3), 7)));
+    local v0 = m1[0] else #notFound -> 0;
+    local v8 = m1[9] else #notFound -> 0;
+    local v9 = m1[8] else #notFound -> 0;
+    local v63 = m1[56] else #notFound -> 0;
     v0 + v8 + v9 + v63
 };
 "#;
@@ -132,15 +132,15 @@ main() -> int = {
     //    zero-base, and negative-base shift edge cases matching `rt_arith.rs`.
     let shift_edge_src = r#"
 main() -> int = {
-    a = shr(1, 2000000);
-    b = shr(0 - 1, 2000000);
-    c = shl(0, 2000000);
-    d = shr(0 - 1, 1);
-    e = shr(0 - 5, 1);
-    f = shl(0 - 3, 2);
-    g = shr(1, 1048576);
-    h = shr(0 - 1, 1048576);
-    i = shr(1024, 10);
+    local a = shr(1, 2000000);
+    local b = shr(0 - 1, 2000000);
+    local c = shl(0, 2000000);
+    local d = shr(0 - 1, 1);
+    local e = shr(0 - 5, 1);
+    local f = shl(0 - 3, 2);
+    local g = shr(1, 1048576);
+    local h = shr(0 - 1, 1048576);
+    local i = shr(1024, 10);
     a + b + c + d + e + f + g + h + i
 };
 "#;

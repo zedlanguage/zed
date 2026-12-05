@@ -206,7 +206,7 @@ fn r2_f09_2d_definedness_rejects_gen_var_values_and_competing_writes() {
 fn r2_f10_3a_3b_3c_primed_conflation_missing_else_and_condkey_distinct() {
     let hang_primed = r#"
 @total hang_primed() -> int {
-    r = loop {
+    local r = loop {
         initial a = 1;
         initial b = 5;
         while b > 0;
@@ -225,7 +225,7 @@ fn r2_f10_3a_3b_3c_primed_conflation_missing_else_and_condkey_distinct() {
 
     let hang_until_diff = r#"
 @total hang_until() -> int {
-    r = loop {
+    local r = loop {
         initial a = 1;
         a' = a + 1;
         until a' - a < 0;
@@ -242,7 +242,7 @@ fn r2_f10_3a_3b_3c_primed_conflation_missing_else_and_condkey_distinct() {
 
     let ok_until = r#"
 @total ok_until(n: int[0..]) -> int {
-    r = loop {
+    local r = loop {
         initial i = 0;
         i' = i + 1;
         until i' >= n;
@@ -253,15 +253,15 @@ fn r2_f10_3a_3b_3c_primed_conflation_missing_else_and_condkey_distinct() {
     let _ = check_ok(ok_until);
 
     for bad in [
-        r#"@total hang_no_else(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; if false { k' = k - 1; }; }; r.k }"#,
-        r#"@total hang_stale(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; local d = k - 1; local d = k * k; k' = d; }; r.k }"#,
-        r#"@total hang_overwrite(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; k' = k - 1; k' = k + 1; }; r.k }"#,
-        r#"@total hang_mixed_until() -> int { r = loop { initial a = 10; initial b = 0; a' = 2 * a; b' = a + b + 1; until a' - b <= 0; }; r.a }"#,
-        r#"@total hang_rebound_local(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; local d = k * k; k' = d; local d = k - 1; }; r.k }"#,
-        r#"@total hang_multi_rebind(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; local d = k - 1; d, _ = (k * k, 0); k' = d; }; r.k }"#,
-        r#"@total hang_if_multi_rebind(flag: bool, n: int[0..]) -> int { r = loop { initial k = n; while k > 0; if flag { local d = k - 1; d, _ = (k * k, 0); k' = d; } else { k' = k - 1; }; }; r.k }"#,
-        r#"@total hang_match_shadow(n: int[0..]) -> int { r = loop { initial k = n; while k > 0; k' = match (k + 10) { k -> k - 1 }; }; r.k }"#,
-        r#"@total hang_match_shadow_bound(n: int[0..]) -> int { r = loop { initial k = 0; while k < n; k' = match (k - 1) { n -> n }; }; r.k }"#,
+        r#"@total hang_no_else(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; if false { k' = k - 1; }; }; r.k }"#,
+        r#"@total hang_stale(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; local d = k - 1; local d = k * k; k' = d; }; r.k }"#,
+        r#"@total hang_overwrite(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = k - 1; k' = k + 1; }; r.k }"#,
+        r#"@total hang_mixed_until() -> int { local r = loop { initial a = 10; initial b = 0; a' = 2 * a; b' = a + b + 1; until a' - b <= 0; }; r.a }"#,
+        r#"@total hang_rebound_local(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; local d = k * k; k' = d; local d = k - 1; }; r.k }"#,
+        r#"@total hang_multi_rebind(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; local d = k - 1; d, _ = (k * k, 0); k' = d; }; r.k }"#,
+        r#"@total hang_if_multi_rebind(flag: bool, n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; if flag { local d = k - 1; d, _ = (k * k, 0); k' = d; } else { k' = k - 1; }; }; r.k }"#,
+        r#"@total hang_match_shadow(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = match (k + 10) { k -> k - 1 }; }; r.k }"#,
+        r#"@total hang_match_shadow_bound(n: int[0..]) -> int { local r = loop { initial k = 0; while k < n; k' = match (k - 1) { n -> n }; }; r.k }"#,
     ] {
         let (_, _, _, t) = check(bad);
         assert!(
@@ -274,7 +274,7 @@ fn r2_f10_3a_3b_3c_primed_conflation_missing_else_and_condkey_distinct() {
     let distinct_else_pats = r#"
 probe(x: int) -> int | #a | #b = if x == 0 { #a } else { #b };
 @total cond_collision_else(n: int[0..]) -> int {
-    r = loop {
+    local r = loop {
         initial lo = 0;
         initial hi = n;
         while lo < hi;
@@ -294,7 +294,7 @@ probe(x: int) -> int | #a | #b = if x == 0 { #a } else { #b };
 
     let field_vs_safefield = r#"
 @total cond_collision_field(rec: { x: int } | #none, n: int[0..]) -> int {
-    r = loop {
+    local r = loop {
         initial lo = 0;
         initial hi = n;
         while lo < hi;
@@ -378,11 +378,11 @@ diverge(x: int) -> int = diverge(x + 1);
 #[test]
 fn r2_f11_4a_4b_4c_distinct_keys_scoping_and_exhaustive_walk() {
     for bad in [
-        r#"f(raw: int) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for i in 0..<4, j in 0..<4 { p[i] <- j; }; 0 }"#,
-        r#"f(raw: int, xs: [int]) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { _ = xs.map((v: int) -> p[i]); }; 0 }"#,
-        r#"f(raw: int) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { i = 0; p[i] <- 1; }; 0 }"#,
-        r#"f(raw: int) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { _ = match 0 { i -> { p[i] <- 1; 0 } }; }; 0 }"#,
-        r#"f(raw: [int]) -> int | #ioError { bad_port = raw with commutes(#none); _ = for i in 0..<4 { _ = for j in bad_port { j }; }; 0 }"#,
+        r#"f(raw: int) -> int | #ioError { local p = raw with commutes(#distinctKeys); _ = for i in 0..<4, j in 0..<4 { p[i] <- j; }; 0 }"#,
+        r#"f(raw: int, xs: [int]) -> int | #ioError { local p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { _ = xs.map((v: int) -> p[i]); }; 0 }"#,
+        r#"f(raw: int) -> int | #ioError { local p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { i = 0; p[i] <- 1; }; 0 }"#,
+        r#"f(raw: int) -> int | #ioError { local p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { _ = match 0 { i -> { p[i] <- 1; 0 } }; }; 0 }"#,
+        r#"f(raw: [int]) -> int | #ioError { local bad_port = raw with commutes(#none); _ = for i in 0..<4 { _ = for j in bad_port { j }; }; 0 }"#,
     ] {
         let (_, _, _, t) = check(bad);
         assert!(
@@ -394,8 +394,8 @@ fn r2_f11_4a_4b_4c_distinct_keys_scoping_and_exhaustive_walk() {
 
     let ok_2d = r#"
 f(raw: int) -> int | #ioError {
-    p = raw with commutes(#distinctKeys);
-    _ = for i in 0..<4, j in 0..<4 {
+    local p = raw with commutes(#distinctKeys);
+    for i in 0..<4, j in 0..<4 {
         p[i][j] <- 1;
     };
     0
@@ -405,7 +405,7 @@ f(raw: int) -> int | #ioError {
 
     let no_leak = r#"
 f1(raw: int) -> int {
-    p = raw with commutes(#none);
+    local p = raw with commutes(#none);
     0
 }
 f2(p: [int]) -> [int] = for i in 0..<3 { p[i] else #outOfBounds -> 0 };
@@ -416,7 +416,7 @@ f2(p: [int]) -> [int] = for i in 0..<3 { p[i] else #outOfBounds -> 0 };
 raw0 = 0;
 p = raw0 with commutes(#none);
 f1(raw: int) -> int {
-    p = raw with commutes(#all);
+    local p = raw with commutes(#all);
     _ = for i in 0..<3 { p };
     0
 }
@@ -432,9 +432,9 @@ f2() -> [int] = for i in 0..<3 { p };
 
     let self_shadow = r#"
 f(raw: int) -> int {
-    p = raw with commutes(#none);
+    local p = raw with commutes(#none);
     _ = for i in 0..<3 {
-        p = p with commutes(#all);
+        local p = p with commutes(#all);
         0
     };
     0
@@ -448,14 +448,14 @@ f(raw: int) -> int {
     );
 
     for bad in [
-        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { a: bad_port }; 0 }; 0 }"#,
-        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { bad_port: }; 0 }; 0 }"#,
-        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { bad_port }; 0 }; 0 }"#,
-        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { 1 -> bad_port }; 0 }; 0 }"#,
-        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { a: 0 } with { a = bad_port }; 0 }; 0 }"#,
-        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = "${bad_port}"; 0 }; 0 }"#,
-        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = bad_port with bound(4); 0 }; 0 }"#,
-        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = match 0 { x where bad_port == 0 -> x, _ -> 0 }; 0 }; 0 }"#,
+        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { a: bad_port }; 0 }; 0 }"#,
+        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { bad_port: }; 0 }; 0 }"#,
+        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { bad_port }; 0 }; 0 }"#,
+        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { 1 -> bad_port }; 0 }; 0 }"#,
+        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { a: 0 } with { a = bad_port }; 0 }; 0 }"#,
+        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = "${bad_port}"; 0 }; 0 }"#,
+        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = bad_port with bound(4); 0 }; 0 }"#,
+        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = match 0 { x where bad_port == 0 -> x, _ -> 0 }; 0 }; 0 }"#,
     ] {
         let (_, _, _, t) = check(bad);
         assert!(
@@ -471,7 +471,7 @@ fn r2_f11_4d_end_to_end_must_consume_zir_lowering_and_parity() -> TestRes {
     let leak_src = r#"
 release_h(x: int) -> int = 0;
 main() -> int {
-    h = 1 with mustConsume(by: [release_h], else: "close");
+    local h = 1 with mustConsume(by: [release_h], else: "close");
     _ = h;
     0
 }
@@ -502,7 +502,7 @@ main() -> int {
     let branch_leak_src = r#"
 release_h(x: int) -> int = 0;
 main(flag: bool) -> int {
-    h = 1 with mustConsume(by: [release_h], else: "close");
+    local h = 1 with mustConsume(by: [release_h], else: "close");
     if flag { release_h(h) } else { 0 }
 }
 "#;
@@ -519,7 +519,7 @@ main(flag: bool) -> int {
     let unauth_src = r#"
 release_h(x: int) -> int = 0;
 main() -> int {
-    h = 1 with mustConsume(by: [release_h], else: "close");
+    local h = 1 with mustConsume(by: [release_h], else: "close");
     other(h)
 }
 other(x: int) -> int = 0;
@@ -539,7 +539,7 @@ other(x: int) -> int = 0;
 release_h(x: int) -> int = 0;
 abort_h(x: int) -> int = 0;
 main() -> int {
-    h = 1 with mustConsume(by: [release_h], else: "close") with onAbort(abort_h);
+    local h = 1 with mustConsume(by: [release_h], else: "close") with onAbort(abort_h);
     abort_h(h)
 }
 "#;
@@ -557,7 +557,7 @@ main() -> int {
     let dbl_src = r#"
 release_h(x: int) -> int = 0;
 main() -> int {
-    h = 1 with mustConsume(by: [release_h], else: "close");
+    local h = 1 with mustConsume(by: [release_h], else: "close");
     _ = release_h(h);
     release_h(h)
 }
@@ -576,7 +576,7 @@ main() -> int {
         r#"
 release_h(x: int) -> int = x;
 main() -> int {
-    h = 42 with mustConsume(by: [release_h], else: "close");
+    local h = 42 with mustConsume(by: [release_h], else: "close");
     release_h(h)
 }
 "#,
@@ -587,7 +587,7 @@ main() -> int {
         r#"
 release_h(x: int) -> int = 7;
 main() -> int {
-    h = 1 with mustConsume(by: [release_h], else: "close");
+    local h = 1 with mustConsume(by: [release_h], else: "close");
     release_h(h)
 }
 "#,
@@ -772,8 +772,8 @@ main() = (
         r#"
 release_h(x: int) -> int = x;
 main() -> int {
-    h = 1 with mustConsume(by: [release_h], else: "close");
-    r = { h: h };
+    local h = 1 with mustConsume(by: [release_h], else: "close");
+    local r = { h: h };
     release_h(r.h)
 }
 "#,
@@ -813,7 +813,7 @@ fn r2_coverage_closure_edge_cases() {
     let _ = check_ok(
         r#"
 @total bsearch_cf(xs: [int], target: int) -> int {
-    r = loop {
+    local r = loop {
         initial lo: int = 0 with carryForward;
         initial hi = xs.len() with carryForward;
         while lo < hi;
@@ -831,7 +831,7 @@ fn r2_coverage_closure_edge_cases() {
     for bad_cf in [
         r#"
 @total bad_cf_stagnant(flag: bool, n: int[0..]) -> int {
-    r = loop {
+    local r = loop {
         initial k = n with carryForward;
         while k > 0;
         if flag {
@@ -843,7 +843,7 @@ fn r2_coverage_closure_edge_cases() {
 "#,
         r#"
 @total bad_cf_nonlinear(flag: bool, n: int[0..]) -> int {
-    r = loop {
+    local r = loop {
         initial k = n with carryForward;
         while k > 0;
         if flag {
@@ -864,10 +864,10 @@ fn r2_coverage_closure_edge_cases() {
         );
     }
     for bad_loop in [
-        r#"@total div_until(n: int[0..]) -> int { r = loop { initial i = 0; i' = i + 1; until (i + 1) div 2 >= n; }; r.i }"#,
-        r#"@total div_until_rhs(n: int[0..]) -> int { r = loop { initial i = 0; i' = i + 1; until n <= (i + 1) div 2; }; r.i }"#,
-        r#"@total block_until(n: int[0..]) -> int { r = loop { initial i = n; i' = i - 1; until { i } <= 0; }; r.i }"#,
-        r#"@total if_stale_local(flag: bool, n: int[0..]) -> int { r = loop { initial k = n; while k > 0; if flag { local d = k - 1; local d = k * k; k' = d; } else { k' = k - 1; }; }; r.k }"#,
+        r#"@total div_until(n: int[0..]) -> int { local r = loop { initial i = 0; i' = i + 1; until (i + 1) div 2 >= n; }; r.i }"#,
+        r#"@total div_until_rhs(n: int[0..]) -> int { local r = loop { initial i = 0; i' = i + 1; until n <= (i + 1) div 2; }; r.i }"#,
+        r#"@total block_until(n: int[0..]) -> int { local r = loop { initial i = n; i' = i - 1; until { i } <= 0; }; r.i }"#,
+        r#"@total if_stale_local(flag: bool, n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; if flag { local d = k - 1; local d = k * k; k' = d; } else { k' = k - 1; }; }; r.k }"#,
     ] {
         let _ = check(bad_loop);
     }
@@ -876,7 +876,7 @@ fn r2_coverage_closure_edge_cases() {
     let fp_src = r#"
 probe(x: int) -> int | #a(val: int) | #b = if x == 0 { #b } else { #a(val: x) };
 @total fp_patterns(n: int[0..]) -> int {
-    r = loop {
+    local r = loop {
         initial lo = 0;
         initial hi = n;
         while lo < hi;
@@ -887,7 +887,7 @@ probe(x: int) -> int | #a(val: int) | #b = if x == 0 { #b } else { #a(val: x) };
     r.lo
 }
 @total fp_wild_and_bare(xs: [int], n: int[0..]) -> int {
-    r = loop {
+    local r = loop {
         initial lo = 0;
         initial hi = n;
         while lo < hi;
@@ -923,8 +923,8 @@ probe(x: int) -> int | #a(val: int) | #b = if x == 0 { #b } else { #a(val: x) };
     let walk_src = r#"
 release_h(x: int) -> int = x;
 walk_all(raw: int, xs: [int], rec: { a: int, b: int }, val: int | #ok(v: int)) -> int {
-    p = raw with commutes(#none);
-    a, b = (1, 2) with bound(4);
+    local p = raw with commutes(#none);
+    local a, b = (1, 2) with bound(4);
     _ = for i in 0..<3 where i > 0 {
         _ = match xs {
             [h, ..rest] -> h + rest.len(),
@@ -937,7 +937,7 @@ walk_all(raw: int, xs: [int], rec: { a: int, b: int }, val: int | #ok(v: int)) -
             (n is int) -> n,
             #ok(v: y) -> y,
         };
-        h = 1 with mustConsume(by: [release_h], else: "close");
+        local h = 1 with mustConsume(by: [release_h], else: "close");
         release_h(h)
     };
     _ = loop {

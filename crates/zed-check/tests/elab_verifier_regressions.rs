@@ -48,9 +48,9 @@ pass_fn(add_k: (int, int) -> int) -> int = add_k(2, 3);
 pun_top_fn() -> int = pass_fn(add_k:);
 
 main() -> int = {
-    a = if use_flag(false) && use_flag(true) { 10 } else { 0 };
-    b = if use_if_flag(true) && !use_if_flag(false) { 20 } else { 0 };
-    c = if use_else_flag(1) { 30 } else { 0 };
+    local a = if use_flag(false) && use_flag(true) { 10 } else { 0 };
+    local b = if use_if_flag(true) && !use_if_flag(false) { 20 } else { 0 };
+    local c = if use_else_flag(1) { 30 } else { 0 };
     a + b + c + pun_top(4) + pun_top_fn()
 };
 "#;
@@ -75,14 +75,14 @@ match_pun(x: int, k: int) -> int = match k {
     x -> x * 10,
 };
 shadow_single(x: int) -> int = {
-    x = inc(x:);
+    local x = inc(x:);
     x
 };
 shadow_twice() -> int = {
-    x = 1;
-    a = inc(x:);
-    b = {
-        x = 10;
+    local x = 1;
+    local a = inc(x:);
+    local b = {
+        local x = 10;
         inc(x:)
     };
     a + b
@@ -138,10 +138,10 @@ classify_or(n: int) -> int = match n {
 };
 
 main() -> int = {
-    g = classify_guard(12) + classify_guard(4) + classify_guard(-2);
-    s = classify_str("hi") + classify_str("bye") + classify_str("other");
-    t = classify_tuple((0, 1)) + classify_tuple((1, 0)) + classify_tuple((3, 4));
-    o = classify_or(2) + classify_or(9);
+    local g = classify_guard(12) + classify_guard(4) + classify_guard(-2);
+    local s = classify_str("hi") + classify_str("bye") + classify_str("other");
+    local t = classify_tuple((0, 1)) + classify_tuple((1, 0)) + classify_tuple((3, 4));
+    local o = classify_or(2) + classify_or(9);
     g + s + t + o
 };
 "#;
@@ -181,7 +181,7 @@ guard_chain(x: int) -> int = {
 
 guard_else_ret(x: int) -> int = {
     if x > 0 {
-        x + 10
+        print(x + 10);
     } else {
         return -9;
     };
@@ -194,19 +194,19 @@ both_ret_with_dead(x: int) -> int = {
     } else {
         return 1;
     };
-    x + 999
+    _ = x + 999;
 };
 
 direct_ret_with_dead(x: int) -> (int, int) = {
     return x, x + 1;
-    (0, 0)
+    _ = (0, 0);
 };
 
 main() -> int = {
-    a = guard_chain(-5) + guard_chain(0) + guard_chain(5);
-    b = guard_else_ret(-1) + guard_else_ret(3);
-    c = both_ret_with_dead(-3) + both_ret_with_dead(3);
-    p0, p1 = direct_ret_with_dead(10);
+    local a = guard_chain(-5) + guard_chain(0) + guard_chain(5);
+    local b = guard_else_ret(-1) + guard_else_ret(3);
+    local c = both_ret_with_dead(-3) + both_ret_with_dead(3);
+    local p0, p1 = direct_ret_with_dead(10);
     a + b + c + p0 + p1
 };
 "#;
@@ -299,16 +299,16 @@ fn defect_6_sound_rc_domain_lowering_and_closure_scope_popping() -> TestRes {
 add2(x: int, y: int) -> int = x + y;
 
 host_nested_lambda(x: int) -> int = {
-    f = (y: int) -> {
-        inner = (x: int) -> x + 1;
+    local f = (y: int) -> {
+        local inner = (x: int) -> x + 1;
         add2(x:, y: inner(y))
     };
     f(2)
 };
 
 host_rhs_shadow(x: int) -> int = {
-    f = (y: int) -> {
-        x = add2(x:, y:);
+    local f = (y: int) -> {
+        local x = add2(x:, y:);
         x
     };
     f(5)
@@ -338,24 +338,24 @@ nested_ret_block(x: int) -> int = {
         {
             return -1;
         };
-        99
+        _ = 99;
     } else {
-        x
+        print(x);
     };
     {
         if x == 0 { return 0; } else { return x + 1; };
-        88
+        _ = 88;
     };
-    77
+    _ = 77;
 };
 
 edge_host(cap: int) -> int = {
-    x = "hello";
-    p_len = len(x);
-    t1 = add_pair_k(top_k:, n: 1);
-    t2 = add_pair_k(top_k:, n: 2);
-    dup = may_pair(false) else #a -> 10 else #pair(p) -> 0;
-    f = (n: int) -> match n {
+    local x = "hello";
+    local p_len = len(x);
+    local t1 = add_pair_k(top_k:, n: 1);
+    local t2 = add_pair_k(top_k:, n: 2);
+    local dup = may_pair(false) else #a -> 10 else #pair(p) -> 0;
+    local f = (n: int) -> match n {
         (0 | 1) -> cap,
         v where v > cap -> v + cap,
         _ -> 0,

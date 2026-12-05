@@ -88,13 +88,13 @@ fn c4_17_forward_ref_to_unannotated_overload_does_not_cache_any() -> TestRes {
     // and never poison `overload_set_tys` with `any`.
     let src = r#"
 early_use() -> Utf8String = {
-    g = helper;
+    local g = helper;
     g(1)
 };
 helper(x: int) = "hi";
 helper(x: bool) = true;
 late_use() -> Utf8String = {
-    g = helper;
+    local g = helper;
     g(2)
 };
 "#;
@@ -108,13 +108,13 @@ late_use() -> Utf8String = {
     // Forward reference expecting `int` when unannotated overload returns `Utf8String` MUST fail.
     let bad_src = r#"
 bad_early() -> int = {
-    g = helper;
+    local g = helper;
     g(1)
 };
 helper(x: int) = "hi";
 helper(x: bool) = true;
 bad_late() -> int = {
-    g = helper;
+    local g = helper;
     g(2)
 };
 "#;
@@ -135,7 +135,7 @@ bad_late() -> int = {
     // Cyclic forward ref to an unannotated overload must NOT permanently cache `any` for later callers.
     let cyclic_src = r#"
 cyc(n: int) -> int = {
-    g = ov;
+    local g = ov;
     if n <= 0 { 0 } else {
         _ = g(true);
         0
@@ -144,7 +144,7 @@ cyc(n: int) -> int = {
 ov(x: int) = { _ = cyc(0); "text" };
 ov(x: bool) = true;
 after_cyc() -> Utf8String = {
-    g = ov;
+    local g = ov;
     g(1)
 };
 "#;
@@ -546,7 +546,7 @@ bad_int(n: int) -> Utf8String = \"hi ${n}\";
     let cap_src = "\
 main(flag: bool) -> Utf8String = {
     local Utf8String(b: bool) -> Utf8String = if b { \"T\" } else { \"F\" };
-    mk = (v: bool) -> {
+    local mk = (v: bool) -> {
         local keep = v;
         local id(x: bool) -> bool = x;
         \"flag=${id(keep)}\"
@@ -554,7 +554,7 @@ main(flag: bool) -> Utf8String = {
     mk(flag)
 };
 plain(s: Utf8String) -> Utf8String = {
-    wrap = (t: Utf8String) -> \"p=${t}\";
+    local wrap = (t: Utf8String) -> \"p=${t}\";
     wrap(s)
 };
 ";
@@ -588,8 +588,8 @@ plain(s: Utf8String) -> Utf8String = {
 fwd_a() = "x=${fwd_b()}";
 fwd_b() = "ok";
 main(xs: [Utf8String]) -> ([Utf8String], [Utf8String]) = {
-    sorted = xs.sortBy(s -> "k=${s}");
-    scanned = xs.scan("", (acc, s) -> "${acc}${s}");
+    local sorted = xs.sortBy(s -> "k=${s}");
+    local scanned = xs.scan("", (acc, s) -> "${acc}${s}");
     _ = xs.rekey(k -> ("r=${fwd_b()}", k));
     (sorted, scanned)
 };

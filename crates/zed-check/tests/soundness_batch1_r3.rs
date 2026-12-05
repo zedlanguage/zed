@@ -262,20 +262,20 @@ f(x: f64) -> int = if x != x { 10 / 0 } else { 0 };
 
     // 3. `x == x` clears `may_nan`, making `x` a valid non-NaN `Map` key (and rejecting unguarded `x`).
     let unguarded_key = r#"
-bad(x: f64) -> int = { m = Map((x, 42)); m[x] else #notFound -> 0 };
+bad(x: f64) -> int = { local m = Map((x, 42)); m[x] else #notFound -> 0 };
 "#;
     let (_, _, ty_bad_key) = check_module_source(FileId(0), unguarded_key, &mut interner);
     assert!(ty_bad_key.has_errors(), "unguarded `f64` key must fail");
 
     let guarded_key = r#"
 good(x: f64) -> int = if x == x {
-    m = Map((x, 42));
+    local m = Map((x, 42));
     m[x] else #notFound -> 0
 } else {
     0
 };
 good32(x: f32) -> int = if x == x {
-    m = Map((x, 7));
+    local m = Map((x, 7));
     m[x] else #notFound -> 0
 } else {
     0

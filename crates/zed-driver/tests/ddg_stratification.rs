@@ -245,9 +245,9 @@ a = 5;
 compute(flag: bool) -> int = {
     local f() -> int = g();
     local fib[i in 0..<7] = fib[i - 1] + fib[i - 2] with fib[-1] = 1, fib[-2] = 0;
-    base = b;
-    pair = (fib[6], if flag { base } else { base + 3 });
-    p0, p1 = pair;
+    local base = b;
+    local pair = (fib[6], if flag { base } else { base + 3 });
+    local p0, p1 = pair;
     local g() -> int = p0 + p1;
     f()
 };
@@ -269,7 +269,7 @@ seed = 7;
 helper(n: int) -> int = {
     local f() -> int = g() + n;
     local fib[i in 0..<8] = fib[i - 1] + fib[i - 2] with fib[-1] = 1, fib[-2] = 0;
-    base = offset + 1;
+    local base = offset + 1;
     local g() -> int = fib[7] + base;
     f()
 };
@@ -319,11 +319,12 @@ fn tier2_dynamic_ddg_branch_versioned_disjoint_patch_and_4way_parity() -> TestRe
         DisjointnessProof::Disjoint
     );
     assert_has_code(
-        "f(a: int, b: int) = { p[a] = 1; p[b] = 2; p };\n",
+        "f(a: int, b: int) = { local p[a] = 1; local p[b] = 2; p };\n",
         E_GEN_UNPROVED_DISJOINTNESS,
     );
-    let _ = assert_ok("f(a: int[0..=3], b: int[4..=7]) = { p[a] = 1; p[b] = 2; p };\n");
-    let _ = assert_ok("f(a: int, b: int) = { p[a] = 1; p[b] = 2 with reducer((+)); p };\n");
+    let _ = assert_ok("f(a: int[0..=3], b: int[4..=7]) = { local p[a] = 1; local p[b] = 2; p };\n");
+    let _ =
+        assert_ok("f(a: int, b: int) = { local p[a] = 1; local p[b] = 2 with reducer((+)); p };\n");
 
     // 2. Keyed `*.` algebraic injectivity witness + fail-closed rejection.
     for ok_mut in [
@@ -340,7 +341,7 @@ fn tier2_dynamic_ddg_branch_versioned_disjoint_patch_and_4way_parity() -> TestRe
         assert_has_code(bad_mut, E_GEN_NON_INJECTIVE_MUT_KEY);
     }
     assert_has_code(
-        "f(acc: [int]) = { out[i in 0..<4] = acc*.push(i); out };\n",
+        "f(acc: [int]) = { local out[i in 0..<4] = acc*.push(i); out };\n",
         E_GEN_NON_DISJOINT_MUT,
     );
 
@@ -354,15 +355,15 @@ fn tier2_dynamic_ddg_branch_versioned_disjoint_patch_and_4way_parity() -> TestRe
         E_UNCONSUMED_RESOURCE,
     );
     assert_has_code(
-        "f(raw_p: int) -> int { p = raw_p with portKind(#output); p <- 1; 0 }\n",
+        "f(raw_p: int) -> int { local p = raw_p with portKind(#output); p <- 1; 0 }\n",
         E_UNHANDLED_FAILURE,
     );
     assert_has_code(
-        "f(raw_p: int) -> int | #ioError { p = raw_p with commutes(#distinctKeys); _ = for i in 0..<3 { p'[0] <- i; }; 0 }\n",
+        "f(raw_p: int) -> int | #ioError { local p = raw_p with commutes(#distinctKeys); _ = for i in 0..<3 { p'[0] <- i; }; 0 }\n",
         E_PORT_CONTRACT,
     );
     let _ = assert_ok(
-        "f(raw_p: int) -> int | #ioError { p = raw_p with commutes(#distinctKeys); _ = for i in 0..<3 { p[i + 1] <- i; }; _ = match p { _ -> 0 }; 0 }\n",
+        "f(raw_p: int) -> int | #ioError { local p = raw_p with commutes(#distinctKeys); for i in 0..<3 { p[i + 1] <- i; }; _ = match p { _ -> 0 }; 0 }\n",
     );
 
     // ZIR-level `mustConsume` leak check on `State(Conn)`.
@@ -400,10 +401,10 @@ fn tier2_dynamic_ddg_branch_versioned_disjoint_patch_and_4way_parity() -> TestRe
     );
     let patch_src = r#"
 main() = {
-    m0 = { 1 -> 10, 2 -> 20 };
-    m1 = m0.patch({ 1 -> #set(11), 3 -> #insert(30), 2 -> #delete });
-    a1 = [10, 20, 30].patch({ 1 -> #set(25), 2 -> #update((x: int) -> x + 5) });
-    s1 = [1, 2, 3].splice({ 1 -> [#set(5), #insert(7)] });
+    local m0 = { 1 -> 10, 2 -> 20 };
+    local m1 = m0.patch({ 1 -> #set(11), 3 -> #insert(30), 2 -> #delete });
+    local a1 = [10, 20, 30].patch({ 1 -> #set(25), 2 -> #update((x: int) -> x + 5) });
+    local s1 = [1, 2, 3].splice({ 1 -> [#set(5), #insert(7)] });
     (m1[1] else #notFound -> 0) + (m1[3] else #notFound -> 0) + (a1[2] else #outOfBounds -> 0) + (s1[1] else #outOfBounds -> 0)
 };
 "#;
@@ -500,7 +501,7 @@ main() = {
     //    and dynamic versioned indexed reads.
     let tier2_4way = r#"
 select_and_index(xs: Vec(int), idx: int, flag: bool) -> int = {
-    chosen = if flag {
+    local chosen = if flag {
         xs[idx] else #outOfBounds -> 100
     } else {
         (xs[idx + 1] else #outOfBounds -> 50) + (20 div (idx + 1) else #divByZero -> 0)
@@ -508,11 +509,11 @@ select_and_index(xs: Vec(int), idx: int, flag: bool) -> int = {
     chosen
 };
 main() -> Vec(int) = {
-    v0 = [10, 20, 30, 40];
-    a = select_and_index(v0, 2, true);
-    b = select_and_index(v0, 9, true);
-    c = select_and_index(v0, 1, false);
-    d = select_and_index(v0, -1, false);
+    local v0 = [10, 20, 30, 40];
+    local a = select_and_index(v0, 2, true);
+    local b = select_and_index(v0, 9, true);
+    local c = select_and_index(v0, 1, false);
+    local d = select_and_index(v0, -1, false);
     [a, b, c, d]
 };
 "#;
@@ -531,37 +532,37 @@ fn tier3_loops_hyperplanes_recursive_sccs_and_waves() -> TestRes {
     let _ = assert_ok(
         r#"
 cyk() = {
-    dp[i in 0..<4][j in 0..<4] = dp[i + 1][j] + dp[i][j - 1]
+    local dp[i in 0..<4][j in 0..<4] = dp[i + 1][j] + dp[i][j - 1]
         with dp[4][j in 0..<4] = 0, dp[i in 0..<4][-1] = 0;
     dp
 };
 col_major() = {
-    g[i in 0..<4][j in 0..<4] = g[i][j - 1] + g[i - 1][j]
+    local g[i in 0..<4][j in 0..<4] = g[i][j - 1] + g[i - 1][j]
         with g[-1][j in 0..<4] = 1, g[i in 0..<4][-1] = 1;
     g
 };
 two_bnd(k: int[1..=3]) = {
-    a[i in 0..<10] = a[i - k] + 1 with a[j in -3..=-1] = 0;
+    local a[i in 0..<10] = a[i - k] + 1 with a[j in -3..=-1] = 0;
     a
 };
 "#,
     );
     assert_has_code(
-        "f() = { dp[i in 0..<4][j in 0..<4] = dp[i + 1][j] + dp[i][j - 1] with dp[i in 0..<4][-1] = 0; dp };\n",
+        "f() = { local dp[i in 0..<4][j in 0..<4] = dp[i + 1][j] + dp[i][j - 1] with dp[i in 0..<4][-1] = 0; dp };\n",
         E_GEN_MISSING_BOUNDARY,
     );
     assert_has_code(
-        "f() = { dp[i in 0..<4][j in 0..<4] = dp[i + 1][j] + dp[i - 1][j]; dp };\n",
+        "f() = { local dp[i in 0..<4][j in 0..<4] = dp[i + 1][j] + dp[i - 1][j]; dp };\n",
         E_GEN_FORWARD_READ,
     );
     assert_has_code(
-        "f() = { dp[i in 0..<4][j in 0..<4] = dp[i][j]; dp };\n",
+        "f() = { local dp[i in 0..<4][j in 0..<4] = dp[i][j]; dp };\n",
         E_GEN_SELF_CYCLE,
     );
     let (fi, _fp, ft) = assert_ok(
         r#"
 f(k: int[1..=4]) = {
-    w = loop t {
+    local w = loop t {
         initial x = 0;
         initial w::frames[i in -4..<-1].x = 1;
         while t < 10;
@@ -579,11 +580,11 @@ f(k: int[1..=4]) = {
             .any(|v| Some(v.name) == x_sym && v.retention == RetentionWindow::Fixed(4))
     }));
     assert_has_code(
-        "f(k: int) = { w = loop t { initial x = 0; while t < 3; y = w::frames[k].x; x' = x + y; }; w };\n",
+        "f(k: int) = { local w = loop t { initial x = 0; while t < 3; y = w::frames[k].x; x' = x + y; }; w };\n",
         E_GEN_UNVERSIONED_SELF_READ,
     );
     assert_has_code(
-        "f(u: int) = { w = loop t { initial x = 0; while t < 3; y = w::frames[t - u].x; x' = x + y; }; w };\n",
+        "f(u: int) = { local w = loop t { initial x = 0; while t < 3; y = w::frames[t - u].x; x' = x + y; }; w };\n",
         E_GEN_UNBOUNDED_LOOKBACK,
     );
     assert_has_code(
@@ -667,7 +668,7 @@ f(k: int[1..=4]) = {
         r#"
 @total
 bsearch(xs: [int], target: int) -> int {
-    r = loop {
+    local r = loop {
         initial lo = 0;
         initial hi = xs.len();
         while lo < hi;
@@ -679,7 +680,7 @@ bsearch(xs: [int], target: int) -> int {
 }
 @total
 cond_step(n: int[0..], flag: bool) -> int {
-    r = loop {
+    local r = loop {
         initial k = n;
         while k > 0;
         k' = if flag { k - 1 } else { k - 2 };
@@ -689,7 +690,7 @@ cond_step(n: int[0..], flag: bool) -> int {
 @total
 @measure(hi - lo)
 measured_loop(lo: int[0..], hi: int[0..]) -> int {
-    r = loop {
+    local r = loop {
         initial lo = lo;
         initial hi = hi;
         while lo < hi;
@@ -968,7 +969,7 @@ grid_paths(r: int, c: int) -> int =
     if r <= 0 { 1 } else if c <= 0 { 1 } else { grid_paths(r - 1, c) + grid_paths(r, c - 1) };
 
 wave_sum(limit: int) -> int = {
-    w = loop t {
+    local w = loop t {
         initial prev = 1;
         initial cur = 1;
         while t < limit;

@@ -171,17 +171,17 @@ fn c4_02_collection_closures_reject_wrong_param_types_and_arities() -> TestRes {
     let ok_src = r#"
 inc(x: int) -> int = x + 1;
 ok_all(m: Map(int, int), nested: Map(int, Map(int, int | #err))) -> int = {
-    a = m.map(v -> v + 1);
-    b = m.map((k, v) -> k + v);
-    c = m.map(inc);
-    d = m.where(v -> v > 0);
-    e = m.where((k, v) -> k + v > 0);
-    f = m.rekey(k -> k + 1);
-    g = reindex(m, (k, v) -> k + 1, (k, v) -> k + v);
-    h = m.group(v -> v mod 2);
-    i = m.group((k, v) -> k + v);
-    j = discardTopDown(nested, (k, v) -> v is not #err);
-    k = m.map(if true { (k, v) -> k + v } else { (k, v) -> k - v });
+    local a = m.map(v -> v + 1);
+    local b = m.map((k, v) -> k + v);
+    local c = m.map(inc);
+    local d = m.where(v -> v > 0);
+    local e = m.where((k, v) -> k + v > 0);
+    local f = m.rekey(k -> k + 1);
+    local g = reindex(m, (k, v) -> k + 1, (k, v) -> k + v);
+    local h = m.group(v -> v mod 2);
+    local i = m.group((k, v) -> k + v);
+    local j = discardTopDown(nested, (k, v) -> v is not #err);
+    local k = m.map(if true { (k, v) -> k + v } else { (k, v) -> k - v });
     a.count + b.count + c.count + d.count + e.count + f.count + g.count + h.count + i.count + j.count + k.count
 };
 "#;
@@ -299,9 +299,9 @@ bad(xs: [int]) -> [int] = xs.map(h);
     // 4. `if`/`else` wrapped lambdas and `where` non-value `is` predicates.
     let branch_cb = r#"
 use_branch(flag: bool, xs: [int], m: Map(int, int | Utf8String)) -> (Map(int[0..], int), Map(int, int | Utf8String), Map(int, int | Utf8String)) = {
-    a = xs.map(if flag { x -> x + 1 } else { y -> y + 2 });
-    b = m.where((k, v) -> k is int);
-    c = m.where(v -> (v is int) == true);
+    local a = xs.map(if flag { x -> x + 1 } else { y -> y + 2 });
+    local b = m.where((k, v) -> k is int);
+    local c = m.where(v -> (v is int) == true);
     (a, b, c)
 };
 use_else_cb(xs: [int], f: (int -> int) | #miss) -> Map(int[0..], int) = xs.map(f else #miss -> (x -> x + 1));

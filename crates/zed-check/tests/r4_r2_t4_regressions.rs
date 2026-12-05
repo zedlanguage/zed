@@ -47,7 +47,7 @@ fn find_def(resolved: &ResolvedUnit, interner: &Interner, name: &str) -> Result<
 fn loop_carrier_fixpoint_propagates_across_six_and_ten_register_chains() -> TestRes {
     let src = r#"
 chain6() = {
-    sim = loop t {
+    local sim = loop t {
         while t < 10;
         initial r1 = 0;
         initial r2 = 0;
@@ -66,7 +66,7 @@ chain6() = {
 };
 
 chain10() = {
-    sim = loop t {
+    local sim = loop t {
         while t < 20;
         initial r1 = 0;
         initial r2 = 0;
@@ -121,7 +121,7 @@ chain10() = {
     let bad_consumer = r#"
 need_int(x: int) -> int = x;
 bad_chain6() -> int = {
-    sim = loop t {
+    local sim = loop t {
         while t < 10;
         initial r1 = 0;
         initial r2 = 0;
@@ -148,7 +148,7 @@ bad_chain6() -> int = {
     // Negative control: declared `initial r6: int = 0;` must fail when `bool` arrives at hop 6!
     let bad_declared = r#"
 bad_decl6() = {
-    sim = loop t {
+    local sim = loop t {
         while t < 10;
         initial r1 = 0;
         initial r2 = 0;
@@ -175,7 +175,7 @@ bad_decl6() = {
     // Soundness fallback control: growing nested array + 3-carrier wave terminates cleanly.
     let multi_wave = r#"
 wave() = {
-    sim = loop t {
+    local sim = loop t {
         while t < 10;
         initial a = 0;
         initial b = 0;

@@ -25,8 +25,8 @@ top_a, top_b = (10, true);
 apply(f: int -> int, v: int) -> int = f(v);
 
 use_lambda(x: int) -> int = {
-    inc: int -> int = (n) -> n + 1;
-    p, q = (x, true);
+    local inc: int -> int = (n) -> n + 1;
+    local p, q = (x, true);
     if q {
         return apply((k) -> k + 2, inc(p));
     } else {
@@ -64,13 +64,13 @@ int.double() -> int = this + this;
 triple(x: int) -> int = x * 3;
 
 use_overloads(n: int) -> (bool, int, int, int, int, int, int) = {
-    a: bool = pick(5);
-    b: int = pick(100);
-    c: int = arity(1);
-    d: int = arity(1, 2);
-    e: int = sub_labeled(b: 2, a: 10);
-    f: int = sub_labeled(10);
-    g: int = n.double() + n.triple();
+    local a: bool = pick(5);
+    local b: int = pick(100);
+    local c: int = arity(1);
+    local d: int = arity(1, 2);
+    local e: int = sub_labeled(b: 2, a: 10);
+    local f: int = sub_labeled(10);
+    local g: int = n.double() + n.triple();
     (a, b, c, d, e, f, g)
 };
 
@@ -105,14 +105,14 @@ ov(x: int) -> int = x;
 ov(x: bool) -> bool = x;
 
 call_errors(v: int, fn_val: int -> int) -> int = {
-    a = one(1, 2);
-    b = one(true);
-    c = amb(5, 5);
-    d = ov("str");
-    e = v(1);
-    f = fn_val(1, 2);
-    g = fn_val(true);
-    h = missing_ident;
+    local a = one(1, 2);
+    local b = one(true);
+    local c = amb(5, 5);
+    local d = ov("str");
+    local e = v(1);
+    local f = fn_val(1, 2);
+    local g = fn_val(true);
+    local h = missing_ident;
     0
 };
 "#;
@@ -147,11 +147,11 @@ fn contracts_checked_ensure_invariant_and_match_arms() {
 safe_op(x: int, y: int) -> int = x / y else #divByZero -> 0;
 
 match_demo(v: int | #err(Utf8String), pair: (int, bool)) -> int = {
-    a = match v {
+    local a = match v {
         #err(msg) -> len(msg),
         x -> 1,
     };
-    b = match pair {
+    local b = match pair {
         (n, flag) if flag -> n,
         _ -> 0,
     };

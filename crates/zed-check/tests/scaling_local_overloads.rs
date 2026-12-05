@@ -53,7 +53,7 @@ fn make_two_chain_sibling_ufcs_src(k: usize) -> String {
 
 fn make_forward_local_pairs_src(k: usize) -> String {
     let mut src = String::with_capacity(k * 110 + 96);
-    src.push_str("main() -> int = {\n    k = 1;\n");
+    src.push_str("main() -> int = {\n    local k = 1;\n");
     for i in 0..k {
         let _ = writeln!(src, "    local a{i}(x: int) -> int = b{i}(x) + k;");
         let _ = writeln!(src, "    local b{i}(x: int) -> int = x + k;");

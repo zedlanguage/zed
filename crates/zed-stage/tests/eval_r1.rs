@@ -22,7 +22,7 @@ fn r1_pe_eval_covers_operators_blocks_prelude_cache_and_limits() {
     let src = "\
 @checked
 helper(a: int, b: int) -> int = {
-  t = a + b;
+  local t = a + b;
   1 + 1;
   t * 2
 };
@@ -56,7 +56,7 @@ e_bad_if = if 1 { 2 } else { 3 };
 e_bad_short = 1 && true;
 e_bad_arity = helper(1);
 e_bad_pre = len(1);
-e_bad_destr = { a, b = (1, 2); a };
+e_bad_destr = { local a, b = (1, 2); a };
 e_bad_ret = { return 1; };
 e_bad_callee = (1 + 2)(3);
 ";
@@ -278,9 +278,9 @@ pow_fn(n: int) -> int = n ^ 2;
 a = 10;
 b = 3;
 fold_all(x: int) -> int = {
-  _t3 = (a, b, a);
-  z = (-a) + (-x) + (a / b) + (a mod b) + (a ^ b) + zero_arg() + dbl(x) + choose(a) + pow_fn(a);
-  p = (!(a == b)) && (!(x == 0)) && ((a != b) || (a <= b) || (a >= b));
+  local _t3 = (a, b, a);
+  local z = (-a) + (-x) + (a / b) + (a mod b) + (a ^ b) + zero_arg() + dbl(x) + choose(a) + pow_fn(a);
+  local p = (!(a == b)) && (!(x == 0)) && ((a != b) || (a <= b) || (a >= b));
   if p { x + z } else { 0 }
 };
 ";
@@ -334,10 +334,10 @@ e_nan_eq = (0.0 / 0.0) == (0.0 / 0.0);
 e_nan_ne = (0.0 / 0.0) != (0.0 / 0.0);
 e_mod_pos = (-1) mod 4;
 e_mod_neg_div = (-7) mod (-4);
-e_scope = { x = 1; y = { x = 2; x }; x * 10 + y };
-e_inner_read = { x = 1; y = { z = 2; x + z }; y };
+e_scope = { local x = 1; local y = { local x = 2; x }; x * 10 + y };
+e_inner_read = { local x = 1; local y = { local z = 2; x + z }; y };
 e_labeled = sub(b: 1, a: 10);
-e_punned = { a = 10; b = 3; sub(b:, a:) };
+e_punned = { local a = 10; local b = 3; sub(b:, a:) };
 e_dup_lbl = sub(a: 1, a: 2);
 e_bad_lbl = sub(z: 1, b: 2);
 e_too_many = sub(1, 2, 3);

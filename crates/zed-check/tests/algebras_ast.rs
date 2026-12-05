@@ -44,14 +44,14 @@ top_c: complex(f64) with units("V") = complex(top_v, 4.0 with units("V"));
 
 struct Holder { x: int }
 Holder.eval(z: complex(f64) with units("V")) -> f64 = {
-    c = conj(z);
-    nsq = normSq(c);
-    mag = abs(z);
-    rz = re(z);
-    iz = im(z);
-    inv_z = inv(z);
+    local c = conj(z);
+    local nsq = normSq(c);
+    local mag = abs(z);
+    local rz = re(z);
+    local iz = im(z);
+    local inv_z = inv(z);
     _ = z * inv_z;
-    p3 = z ^ 3;
+    local p3 = z ^ 3;
     _ = -z;
     _ = mag + rz + iz;
     nsq
@@ -109,10 +109,10 @@ check_ops(
     _ = quat(re(q), im(q));
     _ = oct(re(o), im(o));
     _ = quat4(1.0, 2.0, 3.0, 4.0);
-    s0 = isqrt(n0);
-    s1 = iroot(k1, n0);
-    s2 = ilog2(n1);
-    s3 = ilog(b2, n1);
+    local s0 = isqrt(n0);
+    local s1 = iroot(k1, n0);
+    local s2 = ilog2(n1);
+    local s3 = ilog(b2, n1);
     _ = isqrt(16);
     _ = isqrt(-(-25));
     s0 + s1 + s2 + s3
@@ -367,9 +367,9 @@ scope_and_compound_ok(
     x: f64,
     y: f64
 ) -> f64 = {
-    x_v: complex(f64) with units("V") = v;
+    local x_v: complex(f64) with units("V") = v;
     _ = {
-        x_v: complex(f64) with units("A") = a;
+        local x_v: complex(f64) with units("A") = a;
         x_v + a
     };
     // Outer `x_v` must still be `"V"` (inner `"A"` binding did not leak!).
@@ -399,7 +399,7 @@ scope_and_compound_ok(
     _ = for i in 0..<3 where i >= 0 { i };
     _ = loop { initial s = 0; while s < 1; until s >= 1; break; return s; };
     _ = {
-        arr[i in 0..<2] = i with arr[-1] = 0;
+        local arr[i in 0..<2] = i with arr[-1] = 0;
         obj.push_it(x);
         obj*.bump(x);
         x ~custom_in~ y;
@@ -554,17 +554,17 @@ scope_and_compound_ok(
         // Defect 4c: annotation compatibility & non-linear division-algebra unit facets
         (
             "mismatched unit annotation vs initializer rejected",
-            "f(z: complex(f64) with units(\"V\")) = { x: complex(f64) with units(\"A\") = z; x };",
+            "f(z: complex(f64) with units(\"V\")) = { local x: complex(f64) with units(\"A\") = z; x };",
             E_ALG_UNIT_MISMATCH,
         ),
         (
             "narrowing complex into real annotation rejected",
-            "f(z: complex(f64)) = { x: f64 = z; x };",
+            "f(z: complex(f64)) = { local x: f64 = z; x };",
             E_ALG_INVALID_OP,
         ),
         (
             "mismatched carrier annotation vs initializer rejected",
-            "f(z: complex(f32)) = { x: complex(f64) = z; x };",
+            "f(z: complex(f32)) = { local x: complex(f64) = z; x };",
             E_ALG_CARRIER_MISMATCH,
         ),
         (

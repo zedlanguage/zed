@@ -204,7 +204,7 @@ main() -> int {
         FileId(0),
         legacy_empty_for,
         &mut i_leg,
-        CheckConfig::default(),
+        CheckConfig::LEGACY_BLOCKS,
     );
     assert!(p_leg.errors.is_empty() && !t_leg.has_errors());
     let (mut leg_mod, _) =
@@ -918,6 +918,62 @@ main() -> int {
     assert!(
         touch_calls >= 4,
         "expected >= 4 lowered ZIR calls to touch() across loop tail/Decl::Expr/Decl::Push, got {touch_calls}"
+    );
+    Ok(())
+}
+
+#[test]
+fn diverging_match_and_nested_if_break_chains_check_cleanly() -> TestRes {
+    // Regression for O(1) bottom-up `BlockTable::diverging_exprs`: diverging `match` arm,
+    // diverging `Stmt::Bind` (`local _v = if ... { return } else { return }`), and nested
+    // diverging `match` with `break;` inside a Form 2 `loop` all check with zero diagnostics.
+    let src = r#"
+match_div_vs_form2(c: bool, x: int) -> { a: int } = {
+  local r = if c { match x { 0 -> { return { a: 10 }; }, _ -> { return { a: 20 }; } } } else { a = 1; };
+  r
+};
+bind_div_vs_form2(c: bool, d: bool) -> { a: int } = {
+  local r = if c { local _v = if d { return { a: 30 }; } else { return { a: 40 }; }; _v } else { a = 2; };
+  r
+};
+nested_match_break_in_loop(x: int) -> int = {
+  local sim = loop t {
+    while t < 5;
+    initial acc = 0;
+    if t == 2 { match x { 0 -> { break; }, _ -> { break; } }; };
+    acc' = acc + t;
+  };
+  sim.acc
+};
+main() -> int = match_div_vs_form2(false, 1).a + bind_div_vs_form2(false, true).a + nested_match_break_in_loop(1);
+"#;
+    let mut interner = Interner::new();
+    let (parsed, mut resolved, typed) =
+        check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::UNIFORM_BLOCKS);
+    zed_check::elab::prune_uniform_excused_resolve_errors(
+        &parsed.arena,
+        &typed,
+        &interner,
+        &mut resolved,
+    );
+    assert!(parsed.errors.is_empty() && resolved.errors.is_empty());
+    assert!(!typed.has_errors(), "{:?}", typed.diags.as_slice());
+
+    let loop_only = r#"
+nested_match_break_in_loop(x: int) -> int = {
+  local sim = loop t {
+    while t < 5;
+    initial acc = 0;
+    if t == 2 { match x { 0 -> { break; }, _ -> { break; } }; };
+    acc' = acc + t;
+  };
+  sim.acc
+};
+main() -> int = nested_match_break_in_loop(1);
+"#;
+    assert_eq!(
+        verify_uniform_three_way("div_match_break_loop", loop_only)?,
+        "int:1"
     );
     Ok(())
 }

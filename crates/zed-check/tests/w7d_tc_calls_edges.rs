@@ -40,18 +40,18 @@ struct Holder {
 @invariant(true)
 
 call_expr_shapes(xs: [int], r: { a: int }, flag: bool) -> int = {
-    a = -target(1);
-    b = xs[target(0)] else 0;
-    c = 0..=target(1);
-    d = { a: target(1) };
-    e = r with { a = target(1) };
-    f = if flag { target(1) } else { target(0) };
-    g = match target(1) {
+    local a = -target(1);
+    local b = xs[target(0)] else 0;
+    local c = 0..=target(1);
+    local d = { a: target(1) };
+    local e = r with { a = target(1) };
+    local f = if flag { target(1) } else { target(0) };
+    local g = match target(1) {
         n where n > target(0) -> n,
         _ -> 0,
     };
-    h = for i in 0..=1 where i == target(0) { i };
-    j = 1.inc();
+    local h = for i in 0..=1 where i == target(0) { i };
+    local j = 1.inc();
     return a + b + f + g + j;
 };
 

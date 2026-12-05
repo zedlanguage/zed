@@ -56,6 +56,7 @@ pub(crate) fn prune_resolved_builtin_method_errors(
     if resolved.errors.is_empty() {
         return;
     }
+    zed_check::elab::prune_uniform_excused_resolve_errors(ast, typed, interner, resolved);
     let dead_spans: Vec<Span> = pruned_dead_exprs
         .iter()
         .filter_map(|&e| ast.expr_span(e))

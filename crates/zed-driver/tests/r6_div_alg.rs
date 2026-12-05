@@ -38,24 +38,24 @@ type TestRes = Result<(), Box<dyn Error>>;
 fn r6_div_alg_exact_int_cayley_dickson_hurwitz_and_laws_4way() -> TestRes {
     let src = r#"
 main() -> (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, int, int, int) = {
-    z1 = complex(3, 4);
-    z2 = complex(1, -2);
-    z_prod = alg_mul(z1, z2);
-    z_comm = alg_eq(z_prod, alg_mul(z2, z1));
-    z_hurwitz = alg_eq(conj(z_prod), alg_mul(conj(z2), conj(z1)))
+    local z1 = complex(3, 4);
+    local z2 = complex(1, -2);
+    local z_prod = alg_mul(z1, z2);
+    local z_comm = alg_eq(z_prod, alg_mul(z2, z1));
+    local z_hurwitz = alg_eq(conj(z_prod), alg_mul(conj(z2), conj(z1)))
         && normSq(z_prod) == normSq(z1) * normSq(z2);
-    z_ops = re(z_prod) == 11 && im(z_prod) == -2
+    local z_ops = re(z_prod) == 11 && im(z_prod) == -2
         && alg_eq(alg_add(z1, alg_neg(z1)), complex(0, 0))
         && alg_eq(alg_sub(alg_scale(z1, 3), z1), alg_scale(z1, 2))
         && alg_eq(alg_pow(complex(1, 1), 4), complex(-4, 0));
 
-    q1 = quat4(1, 2, 3, 4);
-    q2 = quat(2, [-1, 5, -3]);
-    q3 = quat4(-3, 4, -2, 1);
-    q_prod = alg_mul(q1, q2);
-    q_noncomm = !alg_eq(q_prod, alg_mul(q2, q1));
-    q_assoc = alg_eq(alg_mul(q_prod, q3), alg_mul(q1, alg_mul(q2, q3)));
-    q_hurwitz = alg_eq(conj(q_prod), alg_mul(conj(q2), conj(q1)))
+    local q1 = quat4(1, 2, 3, 4);
+    local q2 = quat(2, [-1, 5, -3]);
+    local q3 = quat4(-3, 4, -2, 1);
+    local q_prod = alg_mul(q1, q2);
+    local q_noncomm = !alg_eq(q_prod, alg_mul(q2, q1));
+    local q_assoc = alg_eq(alg_mul(q_prod, q3), alg_mul(q1, alg_mul(q2, q3)));
+    local q_hurwitz = alg_eq(conj(q_prod), alg_mul(conj(q2), conj(q1)))
         && normSq(q_prod) == normSq(q1) * normSq(q2)
         && re(q1) == 1
         && len(im(q1)) == 3
@@ -63,15 +63,15 @@ main() -> (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, int
         && alg_eq(alg_sub(alg_scale(q1, 2), q1), q1)
         && alg_eq(alg_pow(q1, 3), alg_mul(alg_mul(q1, q1), q1));
 
-    o1 = oct8(1, 2, -1, 3, 0, -2, 4, 1);
-    o2 = oct(-2, [1, 3, 0, -1, 2, -1, 2]);
-    o3 = oct8(0, -1, 2, 1, 3, -1, 0, -2);
-    o_prod = alg_mul(o1, o2);
-    o_noncomm = !alg_eq(o_prod, alg_mul(o2, o1));
-    o_nonassoc = !alg_eq(alg_mul(o_prod, o3), alg_mul(o1, alg_mul(o2, o3)));
-    o_alt_left = alg_eq(alg_mul(alg_mul(o1, o1), o2), alg_mul(o1, alg_mul(o1, o2)));
-    o_alt_right = alg_eq(alg_mul(alg_mul(o1, o2), o2), alg_mul(o1, alg_mul(o2, o2)));
-    o_pow_assoc = alg_eq(alg_mul(alg_mul(o1, o1), o1), alg_mul(o1, alg_mul(o1, o1)))
+    local o1 = oct8(1, 2, -1, 3, 0, -2, 4, 1);
+    local o2 = oct(-2, [1, 3, 0, -1, 2, -1, 2]);
+    local o3 = oct8(0, -1, 2, 1, 3, -1, 0, -2);
+    local o_prod = alg_mul(o1, o2);
+    local o_noncomm = !alg_eq(o_prod, alg_mul(o2, o1));
+    local o_nonassoc = !alg_eq(alg_mul(o_prod, o3), alg_mul(o1, alg_mul(o2, o3)));
+    local o_alt_left = alg_eq(alg_mul(alg_mul(o1, o1), o2), alg_mul(o1, alg_mul(o1, o2)));
+    local o_alt_right = alg_eq(alg_mul(alg_mul(o1, o2), o2), alg_mul(o1, alg_mul(o2, o2)));
+    local o_pow_assoc = alg_eq(alg_mul(alg_mul(o1, o1), o1), alg_mul(o1, alg_mul(o1, o1)))
         && alg_eq(alg_pow(o1, 4), alg_mul(alg_mul(o1, o1), alg_mul(o1, o1)))
         && alg_eq(conj(o_prod), alg_mul(conj(o2), conj(o1)))
         && normSq(o_prod) == normSq(o1) * normSq(o2)
@@ -126,44 +126,44 @@ c_near(x: ComplexF64, r: f64, i: f64, eps: f64) -> bool =
     near(re(x), r, eps) && near(im(x), i, eps);
 
 main() -> (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool) = {
-    z1 = complex(3.0, 4.0);
-    z2 = complex(1.0, -2.0);
-    z_inv_ok = c_near(alg_mul(z1, inv(z1)), 1.0, 0.0, 1.0e-12)
+    local z1 = complex(3.0, 4.0);
+    local z2 = complex(1.0, -2.0);
+    local z_inv_ok = c_near(alg_mul(z1, inv(z1)), 1.0, 0.0, 1.0e-12)
         && c_near(alg_mul(alg_div(z1, z2), z2), 3.0, 4.0, 1.0e-12)
         && near(alg_abs(z1), 5.0, 1.0e-12)
         && near(inv(4.0), 0.25, 1.0e-12)
         && near(conj(2.5), 2.5, 1.0e-12)
         && near(normSq(3.0), 9.0, 1.0e-12);
 
-    q1 = quat4(1.0, 2.0, 3.0, 4.0);
-    q2 = quat(2.0, [-1.0, 5.0, -3.0]);
-    q_id_r = alg_mul(q1, inv(q1));
-    q_id_l = alg_mul(inv(q1), q1);
-    q_left_div = alg_mul(inv(q2), q1);
-    q_right_div = alg_mul(q1, inv(q2));
-    q_inv_ok = near(re(q_id_r), 1.0, 1.0e-12)
+    local q1 = quat4(1.0, 2.0, 3.0, 4.0);
+    local q2 = quat(2.0, [-1.0, 5.0, -3.0]);
+    local q_id_r = alg_mul(q1, inv(q1));
+    local q_id_l = alg_mul(inv(q1), q1);
+    local q_left_div = alg_mul(inv(q2), q1);
+    local q_right_div = alg_mul(q1, inv(q2));
+    local q_inv_ok = near(re(q_id_r), 1.0, 1.0e-12)
         && near(normSq(alg_sub(q_id_r, quat4(1.0, 0.0, 0.0, 0.0))), 0.0, 1.0e-22)
         && near(normSq(alg_sub(q_id_l, quat4(1.0, 0.0, 0.0, 0.0))), 0.0, 1.0e-22)
         && normSq(alg_sub(q_left_div, q_right_div)) > 1.0e-4
         && near(alg_abs(quat4(1.0, 2.0, 2.0, 4.0)), 5.0, 1.0e-12)
         && len(im(q1)) == 3;
 
-    o1 = oct8(1.0, 2.0, -1.0, 3.0, 0.0, -2.0, 4.0, 1.0);
-    o2 = oct(-2.0, [1.0, 3.0, 0.0, -1.0, 2.0, -1.0, 2.0]);
-    o_id_r = alg_mul(o1, inv(o1));
-    o_id_l = alg_mul(inv(o1), o1);
-    o_inv_ok = near(re(o_id_r), 1.0, 1.0e-12)
+    local o1 = oct8(1.0, 2.0, -1.0, 3.0, 0.0, -2.0, 4.0, 1.0);
+    local o2 = oct(-2.0, [1.0, 3.0, 0.0, -1.0, 2.0, -1.0, 2.0]);
+    local o_id_r = alg_mul(o1, inv(o1));
+    local o_id_l = alg_mul(inv(o1), o1);
+    local o_inv_ok = near(re(o_id_r), 1.0, 1.0e-12)
         && near(normSq(alg_sub(o_id_r, oct8(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))), 0.0, 1.0e-22)
         && near(normSq(alg_sub(o_id_l, oct8(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))), 0.0, 1.0e-22)
         && near(alg_abs(o1), 6.0, 1.0e-12)
         && near(normSq(alg_mul(o1, o2)), normSq(o1) * normSq(o2), 1.0e-9)
         && len(im(o1)) == 7;
 
-    h_big = hypot(3.0e150, 4.0e150);
-    h_nan1 = hypot(0.0 / 0.0, 0.0);
-    h_nan2 = hypot(0.0, 0.0 / 0.0);
-    inf = 1.0 / 0.0;
-    hypot_ok = near(hypot(3.0, 4.0), 5.0, 1.0e-12)
+    local h_big = hypot(3.0e150, 4.0e150);
+    local h_nan1 = hypot(0.0 / 0.0, 0.0);
+    local h_nan2 = hypot(0.0, 0.0 / 0.0);
+    local inf = 1.0 / 0.0;
+    local hypot_ok = near(hypot(3.0, 4.0), 5.0, 1.0e-12)
         && near(hypot(0.0, 0.0), 0.0, 1.0e-15)
         && h_big > 4.999999999e150
         && h_big < 5.000000001e150
@@ -177,44 +177,44 @@ main() -> (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, boo
         && near(alg_abs(oct8(3.0e200, 4.0e200, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)) / 1.0e200, 5.0, 1.0e-12)
         && near(alg_abs(oct8(3.0e-200, 4.0e-200, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)) * 1.0e200, 5.0, 1.0e-12);
 
-    expm1_ok = near(expm1(1.0e-10), 1.0e-10 + 0.5e-20, 1.0e-22)
+    local expm1_ok = near(expm1(1.0e-10), 1.0e-10 + 0.5e-20, 1.0e-22)
         && near(expm1(1.0e-4), 0.00010000500016667083, 1.0e-18)
         && near(expm1(1.0), 1.718281828459045, 1.0e-12)
         && near(expm1(0.0), 0.0, 1.0e-15);
 
-    log1p_ok = near(log1p(1.0e-10), 1.0e-10 - 0.5e-20, 1.0e-22)
+    local log1p_ok = near(log1p(1.0e-10), 1.0e-10 - 0.5e-20, 1.0e-22)
         && near(log1p(1.0e-4), 0.00009999500033330834, 1.0e-18)
         && near(log1p(1.0), 0.6931471805599453, 1.0e-12)
         && near(log1p(0.0), 0.0, 1.0e-15);
 
-    cs_big_pos = csqrt(complex(1.0e308, 0.0));
-    cs_big_neg = csqrt(complex(-1.0e308, 0.0));
-    cs_inf_im = csqrt(complex(1.0, inf));
-    csqrt_neg_ok = c_near(csqrt(complex(-4.0, 0.0)), 0.0, 2.0, 1.0e-12)
+    local cs_big_pos = csqrt(complex(1.0e308, 0.0));
+    local cs_big_neg = csqrt(complex(-1.0e308, 0.0));
+    local cs_inf_im = csqrt(complex(1.0, inf));
+    local csqrt_neg_ok = c_near(csqrt(complex(-4.0, 0.0)), 0.0, 2.0, 1.0e-12)
         && near(re(cs_big_pos) / 1.0e154, 1.0, 1.0e-12)
         && near(im(cs_big_pos), 0.0, 1.0e-12)
         && near(re(cs_big_neg), 0.0, 1.0e-12)
         && near(im(cs_big_neg) / 1.0e154, 1.0, 1.0e-12)
         && re(cs_inf_im) == inf
         && im(cs_inf_im) == inf;
-    csqrt_q1_ok = c_near(csqrt(complex(3.0, 4.0)), 2.0, 1.0, 1.0e-12);
-    csqrt_q3_ok = c_near(csqrt(complex(-3.0, -4.0)), 1.0, -2.0, 1.0e-12)
+    local csqrt_q1_ok = c_near(csqrt(complex(3.0, 4.0)), 2.0, 1.0, 1.0e-12);
+    local csqrt_q3_ok = c_near(csqrt(complex(-3.0, -4.0)), 1.0, -2.0, 1.0e-12)
         && c_near(csqrt(complex(0.0, 0.0)), 0.0, 0.0, 1.0e-15);
 
-    ce_1e6 = cexp(complex(0.0, 1.0e6));
-    ce_neg_1e6 = cexp(complex(0.0, -1.0e6));
-    ce_1e20 = cexp(complex(0.0, 1.0e20));
-    cexp_euler_ok = c_near(cexp(complex(0.0, 3.141592653589793)), -1.0, 0.0, 1.0e-12)
+    local ce_1e6 = cexp(complex(0.0, 1.0e6));
+    local ce_neg_1e6 = cexp(complex(0.0, -1.0e6));
+    local ce_1e20 = cexp(complex(0.0, 1.0e20));
+    local cexp_euler_ok = c_near(cexp(complex(0.0, 3.141592653589793)), -1.0, 0.0, 1.0e-12)
         && c_near(cexp(complex(1.0, 0.0)), 2.718281828459045, 0.0, 1.0e-12)
         && near(normSq(ce_1e6), 1.0, 1.0e-12)
         && near(re(ce_1e6), re(ce_neg_1e6), 1.0e-12)
         && near(im(ce_1e6), -im(ce_neg_1e6), 1.0e-12)
         && near(normSq(ce_1e20), 1.0, 1.0e-12);
 
-    cl_nan1 = clog(complex(0.0 / 0.0, 1.0));
-    cl_nan2 = clog(complex(0.0 / 0.0, 0.0 / 0.0));
-    cl_ninf = clog(complex(-inf, 1.0));
-    clog_neg_ok = c_near(clog(complex(-1.0, 0.0)), 0.0, 3.141592653589793, 1.0e-12)
+    local cl_nan1 = clog(complex(0.0 / 0.0, 1.0));
+    local cl_nan2 = clog(complex(0.0 / 0.0, 0.0 / 0.0));
+    local cl_ninf = clog(complex(-inf, 1.0));
+    local clog_neg_ok = c_near(clog(complex(-1.0, 0.0)), 0.0, 3.141592653589793, 1.0e-12)
         && c_near(clog(complex(1.0, 0.0)), 0.0, 0.0, 1.0e-12)
         && re(cl_nan1) != re(cl_nan1)
         && im(cl_nan1) != im(cl_nan1)
@@ -222,7 +222,7 @@ main() -> (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, boo
         && re(cl_ninf) == inf
         && near(im(cl_ninf), 3.141592653589793, 1.0e-12);
 
-    cpow_ok = c_near(cpow(complex(0.0, 1.0), complex(2.0, 0.0)), -1.0, 0.0, 1.0e-12)
+    local cpow_ok = c_near(cpow(complex(0.0, 1.0), complex(2.0, 0.0)), -1.0, 0.0, 1.0e-12)
         && c_near(cpow(complex(0.0, 0.0), complex(0.0, 0.0)), 1.0, 0.0, 1.0e-15)
         && c_near(cpow(complex(0.0, 0.0), complex(2.0, 0.0)), 0.0, 0.0, 1.0e-15);
 
@@ -374,8 +374,8 @@ fn r6_div_alg_prelude_privacy_shadowing_builtin_abs_and_negative_controls() -> T
 hypot(x: f64) -> f64 = x + 100.0;
 
 main() -> (f64, int, f64, bool) = {
-    c = csqrt(complex(3.0, 4.0));
-    ok = alg_abs(re(c) - 2.0) <= 1.0e-12 && alg_abs(im(c) - 1.0) <= 1.0e-12;
+    local c = csqrt(complex(3.0, 4.0));
+    local ok = alg_abs(re(c) - 2.0) <= 1.0e-12 && alg_abs(im(c) - 1.0) <= 1.0e-12;
     (hypot(5.0), abs(-7), alg_abs(-3.5), ok)
 };
 "#;
@@ -425,7 +425,7 @@ main() -> (f64, int, f64, bool) = {
             E_ALG_UNIT_MISMATCH,
         ),
         (
-            "f(z: complex(f64) with units(\"V\")) -> complex(f64) = { x: complex(f64) with units(\"A\") = z; x };\n",
+            "f(z: complex(f64) with units(\"V\")) -> complex(f64) = { local x: complex(f64) with units(\"A\") = z; x };\n",
             E_ALG_UNIT_MISMATCH,
         ),
         ("f() -> int = isqrt(-1);\n", E_ALG_INT_DOMAIN),

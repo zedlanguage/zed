@@ -349,16 +349,16 @@ ov(x: int) -> int = x;
 ov(x: Utf8String) -> Utf8String = x;
 
 use_all(y: int) -> (int, int, int, bool, int | bool, int, Utf8String) = {
-    x = 5;
-    flag = true;
-    a = pair(x:, y: flag);
-    b = if y != 0 { need_nz(y:) } else { 0 };
-    c = pos_fn(1, y: 2);
-    f = ov;
-    d: bool = f(5);
-    e_split: int | bool = f(y);
-    e_hi: int = f(100);
-    g: Utf8String = f("hi");
+    local x = 5;
+    local flag = true;
+    local a = pair(x:, y: flag);
+    local b = if y != 0 { need_nz(y:) } else { 0 };
+    local c = pos_fn(1, y: 2);
+    local f = ov;
+    local d: bool = f(5);
+    local e_split: int | bool = f(y);
+    local e_hi: int = f(100);
+    local g: Utf8String = f("hi");
     (a, b, c, d, e_split, e_hi, g)
 };
 "#,
@@ -377,7 +377,7 @@ use_all(y: int) -> (int, int, int, bool, int | bool, int, Utf8String) = {
     let bad_pun = check(
         r#"
 pair(x: int, y: bool) -> int = x;
-f() -> int = { x = "bad"; y = true; pair(x:, y:) };
+f() -> int = { local x = "bad"; local y = true; pair(x:, y:) };
 g() -> int = pair(missing:, y: true);
 "#,
     );
@@ -431,9 +431,9 @@ f() -> int = sub(b: 42, a: 1);
 amb(x: int[0..=10], y: int) -> int = x + y;
 amb(x: int, y: int[0..=10]) -> int = x + y;
 f() -> int = {
-    h = amb;
-    a = h(5, 5);
-    b = h("bad", "bad");
+    local h = amb;
+    local a = h(5, 5);
+    local b = h("bad", "bad");
     0
 };
 "#,

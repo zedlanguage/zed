@@ -307,7 +307,7 @@ fn struct_name_shadow_user_callbacks_and_fuel_prereqs_fail_closed() -> TestRes {
     let shadow_src = r#"
 struct cb { x: int }
 @total run_cb(cb: int -> int) -> int = cb(0);
-@total run_local_cb(f: int -> int) -> int = { cb = f; cb(0) };
+@total run_local_cb(f: int -> int) -> int = { local cb = f; cb(0) };
 "#;
     let (si, sr, st) = check(shadow_src);
     assert_eq!(
@@ -435,7 +435,7 @@ fn preallocated_rejects_all_heap_alloc_forms_and_counts_destructured_locals() ->
 type Quad = #q(int, int, int, int);
 @total @preallocated base_tup(p: (int, int, int, int)) -> int = 0;
 @total @preallocated destruct_tup(p: (int, int, int, int)) -> int {
-    a, b, c, d = p;
+    local a, b, c, d = p;
     a + b + c + d
 }
 @total @preallocated pat_match(q: Quad) -> int = match q {

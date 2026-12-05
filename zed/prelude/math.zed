@@ -67,7 +67,7 @@ lcm(a: int, b: int) -> int = if a == 0 || b == 0 {
 pow_int(base: int, exp: int) -> int = if exp <= 0 {
     1
 } else if is_even(exp) {
-    half = pow_int(base, exp div 2);
+    local half = pow_int(base, exp div 2);
     half * half
 } else {
     base * pow_int(base, exp - 1)

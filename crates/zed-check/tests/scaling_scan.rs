@@ -32,15 +32,15 @@ fn generate_scan_module(n: usize) -> String {
         let _ = writeln!(
             src,
             "scan_fn_{i}(pos: [int[1..=100]], xs: [int], fs: [f64]) = {{\n\
-             \ta = pos.scan(0, (acc, x) -> acc + x, #parallel);\n\
-             \tb = a.sortBy(z -> z);\n\
-             \tc = a.sliceByKey(10..=500);\n\
-             \td = xs.scan(0, (acc, x) -> max(acc + x, x), #parallel);\n\
-             \te = xs.scan((0, 0), (st, x) -> (st[0] + x, st[1] + 1), #parallel);\n\
-             \tf = xs.scan((0, 1), (st, _x) -> {{ p, q = st; (q, p + q) }}, #parallel);\n\
-             \tg = fs.scan(0.0, (acc, x) -> acc + x, #canonicalTree);\n\
-             \tst0: int[0..=3] = 0;\n\
-             \th = xs.scan(st0, (s, x) -> if x > 0 {{ (s + 1) mod 4 }} else {{ s }}, #parallel);\n\
+             \tlocal a = pos.scan(0, (acc, x) -> acc + x, #parallel);\n\
+             \tlocal b = a.sortBy(z -> z);\n\
+             \tlocal c = a.sliceByKey(10..=500);\n\
+             \tlocal d = xs.scan(0, (acc, x) -> max(acc + x, x), #parallel);\n\
+             \tlocal e = xs.scan((0, 0), (st, x) -> (st[0] + x, st[1] + 1), #parallel);\n\
+             \tlocal f = xs.scan((0, 1), (st, _x) -> {{ local p, q = st; (q, p + q) }}, #parallel);\n\
+             \tlocal g = fs.scan(0.0, (acc, x) -> acc + x, #canonicalTree);\n\
+             \tlocal st0: int[0..=3] = 0;\n\
+             \tlocal h = xs.scan(st0, (s, x) -> if x > 0 {{ (s + 1) mod 4 }} else {{ s }}, #parallel);\n\
              \t(b, c, d, e, f, g, h)\n\
              }};"
         );
@@ -50,25 +50,31 @@ fn generate_scan_module(n: usize) -> String {
 
 fn generate_scan_chain(n: usize) -> String {
     let mut src = String::with_capacity(n * 96);
-    src.push_str("scan_chain(xs: [int[1..=10]]) = {\n\ts0 = xs;\n");
+    src.push_str("scan_chain(xs: [int[1..=10]]) = {\n\tlocal s0 = xs;\n");
     for i in 0..n {
         let prev = i;
         let next = i + 1;
         match i % 4 {
             0 => {
-                let _ = writeln!(src, "\ts{next} = s{prev}.scan(0, (a, x) -> a + x);");
+                let _ = writeln!(src, "\tlocal s{next} = s{prev}.scan(0, (a, x) -> a + x);");
             }
             1 => {
                 let _ = writeln!(
                     src,
-                    "\ts{next} = s{prev}.scanExclusive(0, (a, x) -> max(a, x));"
+                    "\tlocal s{next} = s{prev}.scanExclusive(0, (a, x) -> max(a, x));"
                 );
             }
             2 => {
-                let _ = writeln!(src, "\ts{next} = s{prev}.scan(0, (a, x) -> 2 * a + x);");
+                let _ = writeln!(
+                    src,
+                    "\tlocal s{next} = s{prev}.scan(0, (a, x) -> 2 * a + x);"
+                );
             }
             _ => {
-                let _ = writeln!(src, "\ts{next} = s{prev}.scan(0, (a, x) -> max(a + x, x));");
+                let _ = writeln!(
+                    src,
+                    "\tlocal s{next} = s{prev}.scan(0, (a, x) -> max(a + x, x));"
+                );
             }
         }
     }

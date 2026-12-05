@@ -136,28 +136,28 @@ main() -> (int, int) = (
 fn forward_capturing_local_fns_across_binds_and_interleaved_pairs() {
     let across_bind = "\
 main() -> (int, int, int, int) = {
-    r1 = {
-        k = 4;
+    local r1 = {
+        local k = 4;
         local f(n: int) -> int = g(n);
-        z = 3;
+        local z = 3;
         local g(n: int) -> int = k + n;
         f(z)
     };
-    r2 = {
+    local r2 = {
         local f(n: int) -> int = g(n);
-        z = 10;
+        local z = 10;
         local g(n: int) -> int = z + n;
         f(5)
     };
-    r3 = {
-        k = 2;
+    local r3 = {
+        local k = 2;
         local f(n: int) -> int = g(n);
-        mid = f(3);
+        local mid = f(3);
         local g(n: int) -> int = k + n;
         mid + 1
     };
-    r4 = {
-        k = 1;
+    local r4 = {
+        local k = 1;
         local a0(x: int) -> int = b0(x) + k;
         local a1(x: int) -> int = b1(x) + k;
         local a2(x: int) -> int = b2(x) + k;
@@ -185,13 +185,13 @@ fn local_utf8string_default_params_inside_interpolation_and_lambda() {
     let src = "\
 struct Boxed { n: int }
 main() -> (Utf8String, Utf8String) = {
-    want = 7;
-    tag = \"seven!\";
+    local want = 7;
+    local tag = \"seven!\";
     local Utf8String(b: Boxed, suffix: Utf8String = tag) -> Utf8String =
         if b.n == want { suffix } else { \"other\" };
     local Utf8String(x: int, suffix: Utf8String = \"three?\") -> Utf8String =
         if x == 3 { suffix } else { \"num\" };
-    mk = (b: Boxed, x: int) -> \"${b}:${x}\";
+    local mk = (b: Boxed, x: int) -> \"${b}:${x}\";
     (\"${Boxed(n: 7)}\", mk(Boxed(n: 7), 3))
 };
 ";
@@ -210,9 +210,9 @@ fn annotated_overload_alias_strips_and_bubbles_disallowed_atoms() {
     // `f(x: int | #err)`), rejecting `-> int` with `E_UNHANDLED_FAILURE` across
     // positional, labeled, and mixed-value call sites.
     for bad in [
-        "f(x: int | #err) -> int = 1;\nf(s: Utf8String) -> int = s.len;\nbad() -> int = { g: (int | Utf8String) -> int = f; g(#err) };\n",
-        "f(x: int | #err) -> int = 1;\nf(s: Utf8String) -> int = s.len;\nbad() -> int = { g: (int | Utf8String) -> int = f; g(x: #err) };\n",
-        "f(x: int | #err) -> int = 1;\nf(s: Utf8String) -> int = s.len;\nbad(c: bool) -> int = { g: (int | Utf8String) -> int = f; g(if c { 1 } else { #err }) };\n",
+        "f(x: int | #err) -> int = 1;\nf(s: Utf8String) -> int = s.len;\nbad() -> int = { local g: (int | Utf8String) -> int = f; g(#err) };\n",
+        "f(x: int | #err) -> int = 1;\nf(s: Utf8String) -> int = s.len;\nbad() -> int = { local g: (int | Utf8String) -> int = f; g(x: #err) };\n",
+        "f(x: int | #err) -> int = 1;\nf(s: Utf8String) -> int = s.len;\nbad(c: bool) -> int = { local g: (int | Utf8String) -> int = f; g(if c { 1 } else { #err }) };\n",
     ] {
         let (_, _, _, t) = check_src(bad);
         assert!(
@@ -230,7 +230,7 @@ fn annotated_overload_alias_strips_and_bubbles_disallowed_atoms() {
 f(a: int) -> int = a;
 f(s: Utf8String) -> int = s.len;
 f(b: #err) -> int = 99;
-bad() -> int = { h: (int | Utf8String) -> int = f; h(#err) };
+bad() -> int = { local h: (int | Utf8String) -> int = f; h(#err) };
 ";
     let (_, _, _, t_disj) = check_src(disjoint_bad);
     assert!(
@@ -249,13 +249,13 @@ f(x: 0) -> int = 100;
 f(x: int | #err) -> int = 1;
 f(s: Utf8String) -> int = s.len;
 run(c: bool) -> (int, int, int, int, int) = {
-    g: (int | Utf8String) -> int = f;
-    g_allow: (int | #err | Utf8String) -> int = f;
-    r_pos = g(#err) else #err -> 77;
-    r_lbl = g(x: #err) else #err -> 88;
-    r_mix_val = g(if c { 0 } else { #err }) else #err -> 77;
-    r_mix_err = g(if !c { 0 } else { #err }) else #err -> 77;
-    r_allow = g_allow(#err);
+    local g: (int | Utf8String) -> int = f;
+    local g_allow: (int | #err | Utf8String) -> int = f;
+    local r_pos = g(#err) else #err -> 77;
+    local r_lbl = g(x: #err) else #err -> 88;
+    local r_mix_val = g(if c { 0 } else { #err }) else #err -> 77;
+    local r_mix_err = g(if !c { 0 } else { #err }) else #err -> 77;
+    local r_allow = g_allow(#err);
     (r_pos, r_lbl, r_mix_val, r_mix_err, r_allow)
 };
 main() -> (int, int, int, int, int) = run(true);
@@ -284,14 +284,14 @@ g = f;
 take(g: (int) -> int) -> int = g(10);
 take_cb(cb: (int) -> int) -> int = cb(5);
 main() -> (int, int, int, int, int) = {
-    w = Wrap(g:);
-    r: { g: (int) -> int } = { g: };
-    k = 20;
+    local w = Wrap(g:);
+    local r: { g: (int) -> int } = { g: };
+    local k = 20;
     local cb(x: int) -> int = x + k;
     local cb(s: Utf8String) -> int = s.len;
-    lam = () -> take_cb(cb:);
+    local lam = () -> take_cb(cb:);
     local loc_g = cb;
-    r_loc: { g: (int) -> int } = { g: loc_g };
+    local r_loc: { g: (int) -> int } = { g: loc_g };
     (take(g:), (w.g)(2), (r.g)(3), lam(), (r_loc.g)(4))
 };
 ";
@@ -311,7 +311,7 @@ main() -> (int, int, int, int, int) = {
     for (label, bad) in [
         (
             "pun_call_alias_any",
-            "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\ntake_any(g: Any) -> int = 0;\nmain() -> int = { g = f; take_any(g:) };\n",
+            "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\ntake_any(g: Any) -> int = 0;\nmain() -> int = { local g = f; take_any(g:) };\n",
         ),
         (
             "pun_call_direct_overload_any",
@@ -319,11 +319,11 @@ main() -> (int, int, int, int, int) = {
         ),
         (
             "pun_ctor_alias_any",
-            "struct WrapAny { g: Any }\nf(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\nmain() -> Any = { g = f; WrapAny(g:) };\n",
+            "struct WrapAny { g: Any }\nf(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\nmain() -> Any = { local g = f; WrapAny(g:) };\n",
         ),
         (
             "pun_record_unannotated_alias",
-            "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\nmain() -> Any = { g = f; { a: 1, g: } };\n",
+            "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\nmain() -> Any = { local g = f; { a: 1, g: } };\n",
         ),
     ] {
         let (i, p, r, t) = check_src(bad);
@@ -381,11 +381,11 @@ f(s: Utf8String) -> int = s.len;
 g_arm(x: int) -> int = x + 10;
 g_arm(s: Utf8String) -> int = s.len;
 run(c: bool) -> (int, int, int) = {
-    h: (int | Utf8String) -> int = f;
-    h2: (int | Utf8String) -> int = g_arm;
-    r1 = h(x: if c { 0 } else { #err }) else #err -> 77;
-    r2 = h(x: if !c { 0 } else { #err }) else #err -> 77;
-    r3 = h2(x: #b) else #b -> 30;
+    local h: (int | Utf8String) -> int = f;
+    local h2: (int | Utf8String) -> int = g_arm;
+    local r1 = h(x: if c { 0 } else { #err }) else #err -> 77;
+    local r2 = h(x: if !c { 0 } else { #err }) else #err -> 77;
+    local r3 = h2(x: #b) else #b -> 30;
     (r1, r2, r3)
 };
 main() -> (int, int, int) = run(true);
@@ -403,17 +403,17 @@ main() -> (int, int, int) = run(true);
     for (label, bad, code) in [
         (
             "pun_non_fn_mismatch",
-            "f(x: int) -> int = x;\nf(s: Utf8String) -> int = s.len;\ntake_i(g: int) -> int = g;\nmain() -> int = { g = f; take_i(g:) };\n",
+            "f(x: int) -> int = x;\nf(s: Utf8String) -> int = s.len;\ntake_i(g: int) -> int = g;\nmain() -> int = { local g = f; take_i(g:) };\n",
             E_TYPE_MISMATCH,
         ),
         (
             "pun_fn_mismatch",
-            "f(x: int) -> int = x;\nf(s: Utf8String) -> int = s.len;\ntake_b(g: (bool) -> int) -> int = g(true);\nmain() -> int = { g = f; take_b(g:) };\n",
+            "f(x: int) -> int = x;\nf(s: Utf8String) -> int = s.len;\ntake_b(g: (bool) -> int) -> int = g(true);\nmain() -> int = { local g = f; take_b(g:) };\n",
             E_TYPE_MISMATCH,
         ),
         (
             "pun_fn_no_unique_arm",
-            "f(x: 0) -> int = 100;\nf(x: int) -> int = x;\ntake_f(g: (int) -> int) -> int = g(1);\nmain() -> int = { g = f; take_f(g:) };\n",
+            "f(x: 0) -> int = 100;\nf(x: int) -> int = x;\ntake_f(g: (int) -> int) -> int = g(1);\nmain() -> int = { local g = f; take_f(g:) };\n",
             E_AMBIGUOUS_CALL,
         ),
     ] {
@@ -433,14 +433,14 @@ take_f(b: (int) -> int) -> int = b(4);
 take_ov(ov_b: (int) -> int) -> int = ov_b(1);
 take_z(z: int) -> int = z + 1;
 main() -> (int, int, int) = {
-    z = 5;
-    r1 = {
-        k = 2;
+    local z = 5;
+    local r1 = {
+        local k = 2;
         local zero_sib(n: int) -> int = n + 1;
         local a() -> int = {
-            rec: { b: (int) -> int } = { b: };
-            rec_ov: { ov_b: (int) -> int } = { ov_b: };
-            rec_z = { z: };
+            local rec: { b: (int) -> int } = { b: };
+            local rec_ov: { ov_b: (int) -> int } = { ov_b: };
+            local rec_z = { z: };
             take_f(b:) + (rec.b)(3) + take_ov(ov_b:) + (rec_ov.ov_b)(2) + take_z(z:) + rec_z.z
         };
         @pure z = 5;
@@ -448,16 +448,16 @@ main() -> (int, int, int) = {
         local b(x: int) -> int = zero_sib(x) + k;
         local ov_b(x: int) -> int = x + k;
         local ov_b(s: Utf8String) -> int = s.len;
-        b_alt = (x: int) -> x + 10;
+        local b_alt = (x: int) -> x + 10;
         a() + b_alt(1)
     };
-    r2 = {
+    local r2 = {
         local b(x: int) -> int = x * 3;
         take_f(b:)
     };
-    r3 = {
-        cb = (x: int) -> x + 7;
-        x = 10;
+    local r3 = {
+        local cb = (x: int) -> x + 7;
+        local x = 10;
         cb(x)
     };
     (r1 + z - 5, r2, r3)
@@ -475,9 +475,9 @@ main() -> (int, int, int) = {
     // Cyclic dependency across a capturing local fn and intervening bind rejects in both ZIR and Kernel.
     let cyc_bind = "\
 main() -> int = {
-    k = 1;
+    local k = 1;
     local f(n: int) -> int = g(n) + k;
-    y = f(1);
+    local y = f(1);
     local g(n: int) -> int = y + n;
     g(1)
 };

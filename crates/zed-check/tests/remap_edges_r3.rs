@@ -41,22 +41,22 @@ struct Item {
 }
 
 ok_edges(m: Map(int, int), s: Set(int), nested: Map(int, Map(int, int | #err)), x: int) -> int = {
-    r_id = m.rekey(k -> k);
-    r_2 = m.rekey((k, v) -> k + 1);
-    r_3 = reindex(m, k -> k + 2, v -> v * 2);
-    arr_aff = [10, 20].rekey(k -> 2 * k + 1);
-    empty_r = [].rekey(k -> k);
-    inv_u = Map((1, ()), (2, true), (3, "hi"), (4, #tag), (5, -7), (6, (1, false))).inverse;
-    inv_m = Map((1, 10), (2, 20)).inverse();
-    img_m = m.image();
-    inv_dyn = Map((1, x)).inverse else #collision -> Map();
-    pair = (1, 10);
-    inv_p = Map(pair).inverse else #collision -> Map();
-    s_filt = s.where(v -> v > 0);
-    td1 = discardTopDown(nested, v -> v is not #err);
-    w_div = m.where(v -> (10 / v) > 0);
-    w_div_v = (w_div[1] else #notFound -> 0) else #divByZero -> 0;
-    m_atom = (if x > 0 { m } else { #oops }).image else #oops -> Set();
+    local r_id = m.rekey(k -> k);
+    local r_2 = m.rekey((k, v) -> k + 1);
+    local r_3 = reindex(m, k -> k + 2, v -> v * 2);
+    local arr_aff = [10, 20].rekey(k -> 2 * k + 1);
+    local empty_r = [].rekey(k -> k);
+    local inv_u = Map((1, ()), (2, true), (3, "hi"), (4, #tag), (5, -7), (6, (1, false))).inverse;
+    local inv_m = Map((1, 10), (2, 20)).inverse();
+    local img_m = m.image();
+    local inv_dyn = Map((1, x)).inverse else #collision -> Map();
+    local pair = (1, 10);
+    local inv_p = Map(pair).inverse else #collision -> Map();
+    local s_filt = s.where(v -> v > 0);
+    local td1 = discardTopDown(nested, v -> v is not #err);
+    local w_div = m.where(v -> (10 / v) > 0);
+    local w_div_v = (w_div[1] else #notFound -> 0) else #divByZero -> 0;
+    local m_atom = (if x > 0 { m } else { #oops }).image else #oops -> Set();
     _ = (r_id, r_2, r_3, arr_aff, empty_r, inv_u, inv_m, img_m, inv_dyn, inv_p, s_filt, td1, w_div, w_div_v, m_atom);
     0
 };
@@ -86,22 +86,22 @@ c_tup() = Map((1, (1, 2)), (2, (1, 2))).inverse;
 struct PunAttr { id: int }
 plain_fn(k: int) -> int = k + 1;
 bad_edges(m: Map(int, int), v: Vec(int)) = {
-    f = (k: int) -> k + 1;
-    a = m.rekey();
-    a_pun = m.rekey(f:);
-    b = m.rekey(42);
-    c = m.rekey(plain_fn);
-    d = m.group();
-    e = m.where();
-    f_m = m.map();
-    g = classes();
-    h = classes([1, 2]);
-    i = classes([(1, 2, 3)]);
-    j = classes([]);
-    k = classes(#err);
-    l = reindex();
-    n = v.rekey(k -> k + 1);
-    g_single = [10, 20].group(x -> 0);
+    local f = (k: int) -> k + 1;
+    local a = m.rekey();
+    local a_pun = m.rekey(f:);
+    local b = m.rekey(42);
+    local c = m.rekey(plain_fn);
+    local d = m.group();
+    local e = m.where();
+    local f_m = m.map();
+    local g = classes();
+    local h = classes([1, 2]);
+    local i = classes([(1, 2, 3)]);
+    local j = classes([]);
+    local k = classes(#err);
+    local l = reindex();
+    local n = v.rekey(k -> k + 1);
+    local g_single = [10, 20].group(x -> 0);
     _ = (a, a_pun, b, c, d, e, f_m, g, h, i, j, k, l, n, g_single);
     0
 };
@@ -142,15 +142,15 @@ must_fail_no_collision(accts: Set(Account)) -> Map(String, Account) =
 
 get_m() -> Map(int, int) = Map((1, 10));
 dyn_invs(x: int) -> int = {
-    p = (1, 10);
-    a = Map((x, 1)).inverse else #collision -> Map();
-    b = Map().inverse;
-    c = get_m().inverse else #collision -> Map();
-    d = Map(p:).inverse else #collision -> Map();
-    e = Map(1).inverse else #collision -> Map();
-    f = ((y: int) -> Map((1, y)))(1).inverse else #collision -> Map();
-    g = Map((1, 2, 3)).inverse else #collision -> Map();
-    h = Map((1, 10), (2, 20)).rekey(k -> 2 * k + 1);
+    local p = (1, 10);
+    local a = Map((x, 1)).inverse else #collision -> Map();
+    local b = Map().inverse;
+    local c = get_m().inverse else #collision -> Map();
+    local d = Map(p:).inverse else #collision -> Map();
+    local e = Map(1).inverse else #collision -> Map();
+    local f = ((y: int) -> Map((1, y)))(1).inverse else #collision -> Map();
+    local g = Map((1, 2, 3)).inverse else #collision -> Map();
+    local h = Map((1, 10), (2, 20)).rekey(k -> 2 * k + 1);
     _ = (a, b, c, d, e, f, g, h);
     0
 };

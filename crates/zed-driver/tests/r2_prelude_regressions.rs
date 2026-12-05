@@ -172,13 +172,13 @@ read_other(r: { other: int }) -> int = r.other;
         "\
 opt_rec(flag: bool) -> { is_big: bool } | #none = if flag { { is_big: true } } else { #none };
 main() -> (bool, bool, bool, bool, bool, bool, bool, int) = {
-    v = 75.wrap_big;
-    r = { wrap_big: 75 };
-    a = r.wrap_big;
-    b = a.wrap_big;
-    u = opt_rec(true).is_big else #none -> false;
-    sr = { same_rec: true }.same_rec;
-    ro = { other: 9 }.read_other;
+    local v = 75.wrap_big;
+    local r = { wrap_big: 75 };
+    local a = r.wrap_big;
+    local b = a.wrap_big;
+    local u = opt_rec(true).is_big else #none -> false;
+    local sr = { same_rec: true }.same_rec;
+    local ro = { other: 9 }.read_other;
     (200.is_big, { is_big: false }.is_big, 75.wrap_big.is_big, v.is_big, b.is_big, u, sr, ro)
 };
 ",
@@ -231,7 +231,7 @@ fn bug3_scanner_handles_nested_block_comments_triple_strings_and_interpolation()
 
     // String interpolation `${...}` (including nested braces) triggers prelude detection.
     assert!(might_reference_embedded_prelude(
-        "f(x: int) -> Utf8String = \"val=${ { y = clamp(x, 0, 10); y } }\";\n"
+        "f(x: int) -> Utf8String = \"val=${ { local y = clamp(x, 0, 10); y } }\";\n"
     ));
     assert!(might_reference_embedded_prelude(
         "f(x: int) -> Utf8String = \"\"\"val=${clamp(x, 0, 10)}\"\"\";\n"

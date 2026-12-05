@@ -229,13 +229,13 @@ step_cols(a: Vec(int), b: Vec(int), i: int, j: int, m: int, prev: Vec(int), cur:
     if j > m {
         cur
     } else {
-        ai = a[i - 1] else #outOfBounds -> -1;
-        bj = b[j - 1] else #outOfBounds -> -2;
-        cost = if ai == bj { 0 } else { 1 };
-        del = (prev[j] else #outOfBounds -> 0) + 1;
-        ins = (cur[j - 1] else #outOfBounds -> 0) + 1;
-        sub = (prev[j - 1] else #outOfBounds -> 0) + cost;
-        best = min2(min2(del, ins), sub);
+        local ai = a[i - 1] else #outOfBounds -> -1;
+        local bj = b[j - 1] else #outOfBounds -> -2;
+        local cost = if ai == bj { 0 } else { 1 };
+        local del = (prev[j] else #outOfBounds -> 0) + 1;
+        local ins = (cur[j - 1] else #outOfBounds -> 0) + 1;
+        local sub = (prev[j - 1] else #outOfBounds -> 0) + cost;
+        local best = min2(min2(del, ins), sub);
         step_cols(a, b, i, j + 1, m, prev, cur.push(best))
     };
 
@@ -243,15 +243,15 @@ step_rows(a: Vec(int), b: Vec(int), i: int, n: int, m: int, prev: Vec(int)) -> V
     if i > n {
         prev
     } else {
-        next = step_cols(a, b, i, 1, m, prev, [i]);
+        local next = step_cols(a, b, i, 1, m, prev, [i]);
         step_rows(a, b, i + 1, n, m, next)
     };
 
 lev_bottom_up(a: Vec(int), b: Vec(int)) -> int = {
-    n = a.len;
-    m = b.len;
-    r0 = init_row(0, m, []);
-    rf = step_rows(a, b, 1, n, m, r0);
+    local n = a.len;
+    local m = b.len;
+    local r0 = init_row(0, m, []);
+    local rf = step_rows(a, b, 1, n, m, r0);
     rf[m] else #outOfBounds -> -1
 };
 
@@ -261,24 +261,24 @@ lev_top_down(a: Vec(int), b: Vec(int), i: int, j: int) -> int =
     } else if j == 0 {
         i
     } else {
-        ai = a[i - 1] else #outOfBounds -> -1;
-        bj = b[j - 1] else #outOfBounds -> -2;
-        cost = if ai == bj { 0 } else { 1 };
-        del = lev_top_down(a, b, i - 1, j) + 1;
-        ins = lev_top_down(a, b, i, j - 1) + 1;
-        sub = lev_top_down(a, b, i - 1, j - 1) + cost;
+        local ai = a[i - 1] else #outOfBounds -> -1;
+        local bj = b[j - 1] else #outOfBounds -> -2;
+        local cost = if ai == bj { 0 } else { 1 };
+        local del = lev_top_down(a, b, i - 1, j) + 1;
+        local ins = lev_top_down(a, b, i, j - 1) + 1;
+        local sub = lev_top_down(a, b, i - 1, j - 1) + cost;
         min2(min2(del, ins), sub)
     };
 
 main() -> Vec(int) = {
-    d0 = lev_bottom_up([107, 105, 116, 116, 101, 110], [115, 105, 116, 116, 105, 110, 103]);
-    d1 = lev_bottom_up([102, 108, 97, 119], [108, 97, 119, 110]);
-    d1_td = lev_top_down([102, 108, 97, 119], [108, 97, 119, 110], 4, 4);
-    d2 = lev_bottom_up([105, 110, 116, 101, 110, 116, 105, 111, 110], [101, 120, 101, 99, 117, 116, 105, 111, 110]);
-    d3 = lev_bottom_up([97, 98, 99], [97, 98, 99]);
-    d3_td = lev_top_down([97, 98, 99], [97, 98, 99], 3, 3);
-    d4 = lev_bottom_up([], [97, 98, 99]);
-    d5 = lev_bottom_up([115, 97, 116, 117, 114, 100, 97, 121], [115, 117, 110, 100, 97, 121]);
+    local d0 = lev_bottom_up([107, 105, 116, 116, 101, 110], [115, 105, 116, 116, 105, 110, 103]);
+    local d1 = lev_bottom_up([102, 108, 97, 119], [108, 97, 119, 110]);
+    local d1_td = lev_top_down([102, 108, 97, 119], [108, 97, 119, 110], 4, 4);
+    local d2 = lev_bottom_up([105, 110, 116, 101, 110, 116, 105, 111, 110], [101, 120, 101, 99, 117, 116, 105, 111, 110]);
+    local d3 = lev_bottom_up([97, 98, 99], [97, 98, 99]);
+    local d3_td = lev_top_down([97, 98, 99], [97, 98, 99], 3, 3);
+    local d4 = lev_bottom_up([], [97, 98, 99]);
+    local d5 = lev_bottom_up([115, 97, 116, 117, 114, 100, 97, 121], [115, 117, 110, 100, 97, 121]);
     [d0, d1, d1_td, d2, d3, d3_td, d4, d5]
 };
 "#;
@@ -362,13 +362,13 @@ heat_row_step(prev: Vec(int), i: int, n: int, acc: Vec(int)) -> Vec(int) =
     if i >= n {
         acc
     } else if i == 0 || i == n - 1 {
-        c = prev[i] else #outOfBounds -> 0;
+        local c = prev[i] else #outOfBounds -> 0;
         heat_row_step(prev, i + 1, n, acc.push(c))
     } else {
-        l = prev[i - 1] else #outOfBounds -> 0;
-        c = prev[i] else #outOfBounds -> 0;
-        r = prev[i + 1] else #outOfBounds -> 0;
-        next_v = c + (l - 2 * c + r) div 4;
+        local l = prev[i - 1] else #outOfBounds -> 0;
+        local c = prev[i] else #outOfBounds -> 0;
+        local r = prev[i + 1] else #outOfBounds -> 0;
+        local next_v = c + (l - 2 * c + r) div 4;
         heat_row_step(prev, i + 1, n, acc.push(next_v))
     };
 
@@ -376,15 +376,15 @@ heat_steps(cur: Vec(int), rem: int) -> Vec(int) =
     if rem <= 0 {
         cur
     } else {
-        next = heat_row_step(cur, 0, cur.len, []);
+        local next = heat_row_step(cur, 0, cur.len, []);
         heat_steps(next, rem - 1)
     };
 
 main() -> (Vec(int), Vec(int), Vec(int)) = {
-    init = [0, 0, 0, 0, 1000, 0, 0, 0, -200, 0, 0, 400];
-    r1 = heat_steps(init, 1);
-    r2 = heat_steps(r1, 1);
-    r50 = heat_steps(r2, 48);
+    local init = [0, 0, 0, 0, 1000, 0, 0, 0, -200, 0, 0, 400];
+    local r1 = heat_steps(init, 1);
+    local r2 = heat_steps(r1, 1);
+    local r50 = heat_steps(r2, 48);
     (r1, r2, r50)
 };
 "#;

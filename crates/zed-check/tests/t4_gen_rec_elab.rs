@@ -40,7 +40,7 @@ fn exported_loop_bindings_unused_vs_unread_local_diagnostics() -> TestResult {
     // even when never read by field outside the loop!
     let src = r#"
 main() -> int {
-  sim = loop t {
+  local sim = loop t {
     while t < 4;
     initial p = 1;
     initial unread_exp = 10;
@@ -56,8 +56,8 @@ main() -> int {
 
     // Unread `local` inside `loop` and unread binding inside nested block MUST still emit `UnusedBinding`!
     for bad in [
-        "f() = { s = loop t { while t < 2; initial p = 0; local dead = 5; p' = p + 1; }; s.p };",
-        "f() = { s = loop t { while t < 2; initial p = 0; if t == 0 { dead_blk = 9; }; p' = p + 1; }; s.p };",
+        "f() = { local s = loop t { while t < 2; initial p = 0; local dead = 5; p' = p + 1; }; s.p };",
+        "f() = { local s = loop t { while t < 2; initial p = 0; if t == 0 { dead_blk = 9; }; p' = p + 1; }; s.p };",
     ] {
         let mut i = Interner::new();
         let (_, r, _) = check_module_source(FileId(0), bad, &mut i);
@@ -75,7 +75,7 @@ main() -> int {
 fn self_lookback_point_and_range_negative_boundaries_and_self_field_rejection() -> TestResult {
     let src = r#"
 walk_fn() {
-  walk = loop t {
+  local walk = loop t {
     while t < 5;
     initial walk::frames[-1].p = 10;
     initial walk::frames[i in -3..<-1].p = -i * 100;
@@ -99,7 +99,7 @@ main() = walk_fn();
     let mut bi = Interner::new();
     let (_, br, bt) = check_module_source(
         FileId(0),
-        "bad() { walk = loop t { while t < 3; initial p = 0; p' = walk.p + 1; }; walk.p }",
+        "bad() { local walk = loop t { while t < 3; initial p = 0; p' = walk.p + 1; }; walk.p }",
         &mut bi,
     );
     assert!(
@@ -125,37 +125,37 @@ mk(n: int) = loop t {
 };
 
 probe_exact(k0: int, k1: int, k2: int, k3: int) {
-  walk = loop t {
+  local walk = loop t {
     while t < 4;
     initial p = 1;
     p' = p + 1;
   };
-  recent = walk::frames with bound(2);
-  a = recent[k0] else #outOfBounds -> ({ p: -1 });
-  b = recent[k1] else #outOfBounds -> ({ p: -1 });
-  c = recent[k2] else #outOfBounds -> ({ p: -1 });
-  d = recent[k3] else #outOfBounds -> ({ p: -1 });
+  local recent = walk::frames with bound(2);
+  local a = recent[k0] else #outOfBounds -> ({ p: -1 });
+  local b = recent[k1] else #outOfBounds -> ({ p: -1 });
+  local c = recent[k2] else #outOfBounds -> ({ p: -1 });
+  local d = recent[k3] else #outOfBounds -> ({ p: -1 });
   (a.p, b.p, c.p, d.p)
 }
 
 probe_dyn(n: int, k0: int, k1: int, k2: int, k3: int) {
-  walk = loop t {
+  local walk = loop t {
     while t < n;
     initial p = 1;
     p' = p + 1;
   };
-  cross = mk(n);
-  recent = walk::frames with bound(2);
-  eq_rec = walk == { p: 5 };
-  a = recent[k0] else #notFound -> ({ p: -1 });
-  b = recent[k1] else #notFound -> ({ p: -1 });
-  c = recent[k2] else #notFound -> ({ p: -1 });
-  d = recent[k3] else #notFound -> ({ p: -1 });
+  local cross = mk(n);
+  local recent = walk::frames with bound(2);
+  local eq_rec = walk == { p: 5 };
+  local a = recent[k0] else #notFound -> ({ p: -1 });
+  local b = recent[k1] else #notFound -> ({ p: -1 });
+  local c = recent[k2] else #notFound -> ({ p: -1 });
+  local d = recent[k3] else #notFound -> ({ p: -1 });
   (eq_rec, cross::len, a.p, b.p, c.p, d.p)
 }
 
 collide_field() {
-  w = loop t {
+  local w = loop t {
     while t < 2;
     initial emptyLevelDropped = 40;
     emptyLevelDropped' = emptyLevelDropped + 1;
@@ -188,14 +188,14 @@ main() = (probe_exact(1, 2, 3, 4), probe_dyn(4, 1, 2, 3, 4), collide_field());
 fn break_final_frame_commit_pruned_prefix_deps_and_topological_step_locals() -> TestResult {
     let src = r#"
 brk_at(stop_t: int, z: int) {
-  sim = loop t {
+  local sim = loop t {
     while t < 5;
     initial p = 10;
     x = t * 2;
     y = x + 1;
     if t >= 0 {
       // Inactive failing binding `100 div z` (`z == 0`) MUST be skipped during break check!
-      unused_boom = 100 div z;
+      local unused_boom = 100 div z;
       if y == stop_t * 2 + 1 { break; };
       local sink = unused_boom;
       _ = sink;
@@ -203,8 +203,8 @@ brk_at(stop_t: int, z: int) {
     after = y * 10;
     p' = p + after;
   };
-  last_f = sim::frames[sim::len - 1] else #outOfBounds -> ({ p: -1, x: -1, y: -1, after: #skippedByBreak });
-  is_skip = last_f.after is #skippedByBreak;
+  local last_f = sim::frames[sim::len - 1] else #outOfBounds -> ({ p: -1, x: -1, y: -1, after: #skippedByBreak });
+  local is_skip = last_f.after is #skippedByBreak;
   (sim.p, sim::len, last_f.x, last_f.y, is_skip)
 }
 
@@ -253,11 +253,11 @@ guard_until(fail_at: int, boom_div: int) = loop t {
 };
 
 main() {
-  w0 = guard_while(0, 0) is #oops;
-  w2 = guard_while(2, 1) is #oops;
-  wok = match guard_while(99, 1) { #oops -> -1, r -> r.x };
-  u0 = guard_until(0, 0) is #oops;
-  u1 = guard_until(1, 1) is #oops;
+  local w0 = guard_while(0, 0) is #oops;
+  local w2 = guard_while(2, 1) is #oops;
+  local wok = match guard_while(99, 1) { #oops -> -1, r -> r.x };
+  local u0 = guard_until(0, 0) is #oops;
+  local u1 = guard_until(1, 1) is #oops;
   (w0, w2, wok, u0, u1)
 }
 "#;
@@ -279,12 +279,12 @@ main() {
 fn for_map_and_set_canonical_key_order_zir_elaboration() -> TestResult {
     let src = r#"
 main() = {
-  m = { 30 -> 3, 10 -> 1, 20 -> 2 };
-  s = Set(30, 10, 20);
-  kv = for k -> v in m { k + v };
-  mv = for v in m { v * 10 };
-  sv = for x in s { x + 1 };
-  skv = for k -> v in s where k > 10 { k + v };
+  local m = { 30 -> 3, 10 -> 1, 20 -> 2 };
+  local s = Set(30, 10, 20);
+  local kv = for k -> v in m { k + v };
+  local mv = for v in m { v * 10 };
+  local sv = for x in s { x + 1 };
+  local skv = for k -> v in s where k > 10 { k + v };
   (kv, mv, sv, skv)
 };
 "#;

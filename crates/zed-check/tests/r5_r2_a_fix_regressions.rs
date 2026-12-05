@@ -268,7 +268,7 @@ f() -> bool = (loop {
 "#;
     // Q3: wrapped in record literal `{ cb: sneak }` passed to top-level helper.
     let q3 = r#"
-apply_rec(r: { cb: () -> bool }) -> bool = { f = r.cb; f() };
+apply_rec(r: { cb: () -> bool }) -> bool = { local f = r.cb; f() };
 f() -> bool = (loop {
     initial a = false;
     initial b = false;

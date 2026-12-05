@@ -183,16 +183,16 @@ short_and(flag: bool, d: int) -> bool = flag && ((10 div d) else #divByZero -> 0
 short_or(flag: bool, d: int) -> bool = flag || ((10 div d) else #divByZero -> 0) > 0;
 
 handle_all(x: int, d: int) -> int = {
-    q = (x div d) else #divByZero -> -1;
-    p = (if x < 0 { #bad(x) } else { x }) else #bad(v) -> -v else 0;
+    local q = (x div d) else #divByZero -> -1;
+    local p = (if x < 0 { #bad(x) } else { x }) else #bad(v) -> -v else 0;
     q + p + top_k + top_a
 };
 
 match_and_is(x: int) -> int = {
-    tag = if x == 0 { #zero } else { #pos };
-    is_z = (tag is #zero) else false;
-    not_z = (tag is not #zero) else false;
-    m = match x {
+    local tag = if x == 0 { #zero } else { #pos };
+    local is_z = (tag is #zero) else false;
+    local not_z = (tag is not #zero) else false;
+    local m = match x {
         0 -> 100,
         1 -> 200,
         n -> n + 1,
@@ -201,7 +201,7 @@ match_and_is(x: int) -> int = {
 };
 
 early_ret(x: int) -> int = {
-    a, b = (abs(-x), min(x, max(1, 2)));
+    local a, b = (abs(-x), min(x, max(1, 2)));
     if top_b {
         return a + b;
     } else {
@@ -210,14 +210,14 @@ early_ret(x: int) -> int = {
 };
 
 main_suite(n: int, s: Utf8String) -> (bool, int, int, int, int, f64, f32, rat, Utf8String) = {
-    a: bool = pick(5);
-    b: int = pick(100);
-    c: int = sub_labeled(b: 2, a: 10);
-    d: int = sub_labeled(10);
-    u: int = n.double() + n.triple();
-    g: int = apply(triple, n);
-    r: int = early_ret(n) + len(s);
-    arr = [1, 2, 3];
+    local a: bool = pick(5);
+    local b: int = pick(100);
+    local c: int = sub_labeled(b: 2, a: 10);
+    local d: int = sub_labeled(10);
+    local u: int = n.double() + n.triple();
+    local g: int = apply(triple, n);
+    local r: int = early_ret(n) + len(s);
+    local arr = [1, 2, 3];
     _ = arr[0];
     _ = len(s);
     _ = 1..=5;

@@ -99,7 +99,7 @@ fn build_algebra_program(n: usize) -> String {
         let v = (i + 1) * 17;
         let _ = writeln!(
             src,
-            "    z_{i} = csqrt(z0 + complex(1.0, 2.0));\n    q_{i} = q0 * inv(q0);\n    o_{i} = conj(o0) + o0;\n    h_{i} = hypot(re(z_{i}), normSq(q_{i})) + normSq(o_{i});\n    r_{i} = isqrt({v}) + iroot({k}, {v}) + ilog2({v}) + ilog(2, {v});"
+            "    local z_{i} = csqrt(z0 + complex(1.0, 2.0));\n    local q_{i} = q0 * inv(q0);\n    local o_{i} = conj(o0) + o0;\n    local h_{i} = hypot(re(z_{i}), normSq(q_{i})) + normSq(o_{i});\n    local r_{i} = isqrt({v}) + iroot({k}, {v}) + ilog2({v}) + ilog(2, {v});"
         );
     }
     let last = n.saturating_sub(1);

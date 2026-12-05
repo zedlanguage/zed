@@ -34,31 +34,31 @@ fn fam_of(pairs: Vec<(Value, Value)>) -> Value {
 fn group_and_classes_end_to_end_zir_and_kernel_parity() -> TestRes {
     let src = r#"
 test_group() -> int = {
-    m = Map((1, 10), (2, 15), (3, 20), (4, 25));
-    g1 = m.group(v -> v mod 2);
-    g2 = m.group((k, v) -> k mod 2);
-    evens = g1[0] else #notFound -> Map();
-    odds = g2[1] else #notFound -> Map();
-    arr_g = [10, 11, 12].group(v -> v mod 2);
-    a0 = arr_g[0] else #notFound -> Map();
-    set_g = Set(1, 2, 3, 4).group(v -> v mod 2);
-    s1 = set_g[1] else #notFound -> Map();
-    e1 = evens[1] else #notFound -> 0;
-    o3 = odds[3] else #notFound -> 0;
-    a2 = a0[2] else #notFound -> 0;
-    s3 = s1[3] else #notFound -> 0;
+    local m = Map((1, 10), (2, 15), (3, 20), (4, 25));
+    local g1 = m.group(v -> v mod 2);
+    local g2 = m.group((k, v) -> k mod 2);
+    local evens = g1[0] else #notFound -> Map();
+    local odds = g2[1] else #notFound -> Map();
+    local arr_g = [10, 11, 12].group(v -> v mod 2);
+    local a0 = arr_g[0] else #notFound -> Map();
+    local set_g = Set(1, 2, 3, 4).group(v -> v mod 2);
+    local s1 = set_g[1] else #notFound -> Map();
+    local e1 = evens[1] else #notFound -> 0;
+    local o3 = odds[3] else #notFound -> 0;
+    local a2 = a0[2] else #notFound -> 0;
+    local s3 = s1[3] else #notFound -> 0;
     e1 + o3 + a2 + s3
 };
 
 test_classes_all_forms() -> int = {
-    p1 = classes([(3, 1), (5, 3), (4, 2)]);
-    p2 = classes(Map((3, 1), (5, 3), (4, 2)));
-    p3 = classes(Map((3, Set(1, 5)), (4, Set(2))));
-    p4 = classes(Map((3, [1, 5]), (4, [2])));
-    c1 = (p1[1] else #notFound -> Map()).count;
-    c2 = (p2[2] else #notFound -> Map()).count;
-    c3 = (p3[1] else #notFound -> Map()).count;
-    c4 = (p4[2] else #notFound -> Map()).count;
+    local p1 = classes([(3, 1), (5, 3), (4, 2)]);
+    local p2 = classes(Map((3, 1), (5, 3), (4, 2)));
+    local p3 = classes(Map((3, Set(1, 5)), (4, Set(2))));
+    local p4 = classes(Map((3, [1, 5]), (4, [2])));
+    local c1 = (p1[1] else #notFound -> Map()).count;
+    local c2 = (p2[2] else #notFound -> Map()).count;
+    local c3 = (p3[1] else #notFound -> Map()).count;
+    local c4 = (p4[2] else #notFound -> Map()).count;
     c1 + c2 + c3 + c4
 };
 

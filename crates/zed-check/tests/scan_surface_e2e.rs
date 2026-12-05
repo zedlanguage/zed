@@ -76,21 +76,21 @@ fn verify_lowers_cleanly(
 fn direct_monoids_all_spellings_and_float_canonical_tree() -> TestRes {
     let src = "\
         scans(xs: [int], bs: [bool], ss: [Utf8String], fs: [f64], f32s: [f32]) = {\n\
-            s_add = xs.scan(0, (a, x) -> a + x);\n\
-            s_op1 = xs.scan((+));\n\
-            s_op2 = xs.scanLeft(1, (*));\n\
-            s_inc = xs.scanInclusive(0, (a, x) -> a - x);\n\
-            s_exc = xs.scanExclusive(0, (a, x) -> x + a);\n\
-            s_min = xs.scan(0, min);\n\
-            s_max = xs.scan(0, (a, x) -> if a > x { a } else { x });\n\
-            s_and = bs.scan(true, (a, x) -> a && x);\n\
-            s_or  = bs.scan(false, (a, x) -> a || x);\n\
-            s_xor = bs.scan(false, (a, x) -> a != x);\n\
-            s_cat = ss.scan(\"\", (a, x) -> a ++ x);\n\
-            s_f64 = fs.scan(0.0, (a, x) -> a + x);\n\
-            s_f32 = f32s.scan(1.0f32, (*), #canonicalTree);\n\
-            s_seq = xs.scan(0, (a, x) -> a + x, #sequential);\n\
-            s_par = xs.scan(0, (a, x) -> a + x, #parallel);\n\
+            local s_add = xs.scan(0, (a, x) -> a + x);\n\
+            local s_op1 = xs.scan((+));\n\
+            local s_op2 = xs.scanLeft(1, (*));\n\
+            local s_inc = xs.scanInclusive(0, (a, x) -> a - x);\n\
+            local s_exc = xs.scanExclusive(0, (a, x) -> x + a);\n\
+            local s_min = xs.scan(0, min);\n\
+            local s_max = xs.scan(0, (a, x) -> if a > x { a } else { x });\n\
+            local s_and = bs.scan(true, (a, x) -> a && x);\n\
+            local s_or  = bs.scan(false, (a, x) -> a || x);\n\
+            local s_xor = bs.scan(false, (a, x) -> a != x);\n\
+            local s_cat = ss.scan(\"\", (a, x) -> a ++ x);\n\
+            local s_f64 = fs.scan(0.0, (a, x) -> a + x);\n\
+            local s_f32 = f32s.scan(1.0f32, (*), #canonicalTree);\n\
+            local s_seq = xs.scan(0, (a, x) -> a + x, #sequential);\n\
+            local s_par = xs.scan(0, (a, x) -> a + x, #parallel);\n\
             (s_add, s_op1, s_op2, s_inc, s_exc, s_min, s_max, s_and, s_or, s_xor, s_cat, s_f64, s_f32, s_seq, s_par)\n\
         };\n";
     let (parsed, resolved, typed, mut interner) = check(src);
@@ -160,15 +160,15 @@ fn direct_monoids_all_spellings_and_float_canonical_tree() -> TestRes {
 fn semiring_affine_synthesis_covers_all_five_semirings() -> TestRes {
     let src = "\
         affines(xs: [int], bs: [bool]) = {\n\
-            a_lin = xs.scan(0, (a, x) -> 2 * a + x, #parallel);\n\
-            a_sub = xs.scan(0, (a, x) -> x - a, #parallel);\n\
-            a_if  = xs.scan(0, (a, x) -> if x > 0 { 3 * a + x } else { a }, #parallel);\n\
-            a_kad = xs.scan(0, (a, x) -> max(a + x, x), #parallel);\n\
-            a_kif = xs.scan(0, (a, x) -> if a + x > 0 { a + x } else { 0 }, #parallel);\n\
-            a_min = xs.scan(0, (a, x) -> min(a + x, x), #parallel);\n\
-            a_bot = xs.scan(0, (a, x) -> max(min(a, x), 0), #parallel);\n\
-            a_or1 = bs.scan(false, (a, x) -> (a && x) || x, #parallel);\n\
-            a_or2 = bs.scan(false, (a, x) -> if x { a } else { true }, #parallel);\n\
+            local a_lin = xs.scan(0, (a, x) -> 2 * a + x, #parallel);\n\
+            local a_sub = xs.scan(0, (a, x) -> x - a, #parallel);\n\
+            local a_if  = xs.scan(0, (a, x) -> if x > 0 { 3 * a + x } else { a }, #parallel);\n\
+            local a_kad = xs.scan(0, (a, x) -> max(a + x, x), #parallel);\n\
+            local a_kif = xs.scan(0, (a, x) -> if a + x > 0 { a + x } else { 0 }, #parallel);\n\
+            local a_min = xs.scan(0, (a, x) -> min(a + x, x), #parallel);\n\
+            local a_bot = xs.scan(0, (a, x) -> max(min(a, x), 0), #parallel);\n\
+            local a_or1 = bs.scan(false, (a, x) -> (a && x) || x, #parallel);\n\
+            local a_or2 = bs.scan(false, (a, x) -> if x { a } else { true }, #parallel);\n\
             (a_lin, a_sub, a_if, a_kad, a_kif, a_min, a_bot, a_or1, a_or2)\n\
         };\n";
     let (parsed, resolved, typed, mut interner) = check(src);
@@ -211,20 +211,20 @@ fn semiring_affine_synthesis_covers_all_five_semirings() -> TestRes {
 fn tupling_coupled_matrix_and_scan_fsm_synthesis() -> TestRes {
     let src = "\
         multi(xs: [int], bs: [bool]) = {\n\
-            t_pair = xs.scan((0, 0), (st, x) -> (st[0] + x, st[1] + 1), #parallel);\n\
-            t_rec  = xs.scan({ sum: 0, cnt: 0 }, (st, x) -> { sum: st.sum + x, cnt: st.cnt + 1 }, #parallel);\n\
-            t_with = xs.scan({ sum: 0, cnt: 0 }, (st, x) -> st with { sum = st.sum + x }, #parallel);\n\
-            m_fib  = xs.scan((0, 1), (st, _x) -> { a, b = st; (b, a + b) }, #parallel);\n\
-            m_dbl  = xs.scan((0, 0), (st, x) -> (st[0] + x, st[1] + st[0]), #parallel);\n\
-            m_kad2 = xs.scan({ cur: 0, best: 0 }, (st, x) -> {\n\
-                nc = max(st.cur + x, x);\n\
+            local t_pair = xs.scan((0, 0), (st, x) -> (st[0] + x, st[1] + 1), #parallel);\n\
+            local t_rec  = xs.scan({ sum: 0, cnt: 0 }, (st, x) -> { sum: st.sum + x, cnt: st.cnt + 1 }, #parallel);\n\
+            local t_with = xs.scan({ sum: 0, cnt: 0 }, (st, x) -> st with { sum = st.sum + x }, #parallel);\n\
+            local m_fib  = xs.scan((0, 1), (st, _x) -> { local a, b = st; (b, a + b) }, #parallel);\n\
+            local m_dbl  = xs.scan((0, 0), (st, x) -> (st[0] + x, st[1] + st[0]), #parallel);\n\
+            local m_kad2 = xs.scan({ cur: 0, best: 0 }, (st, x) -> {\n\
+                local nc = max(st.cur + x, x);\n\
                 { cur: nc, best: max(st.best, nc) }\n\
             }, #parallel);\n\
-            m_bool = bs.scan((false, false), (st, x) -> (st[0] || x, st[1] || (st[0] && x)), #parallel);\n\
-            init_int: int[0..=3] = 0;\n\
-            f_int  = xs.scan(init_int, (st, x) -> if x > 0 { (st + 1) mod 4 } else { st }, #parallel);\n\
-            init_st: #idle | #busy | #done = #idle;\n\
-            f_atom = xs.scan(init_st, (st, x) -> if x > 0 { #busy } else { if x < 0 { #done } else { st } }, #parallel);\n\
+            local m_bool = bs.scan((false, false), (st, x) -> (st[0] || x, st[1] || (st[0] && x)), #parallel);\n\
+            local init_int: int[0..=3] = 0;\n\
+            local f_int  = xs.scan(init_int, (st, x) -> if x > 0 { (st + 1) mod 4 } else { st }, #parallel);\n\
+            local init_st: #idle | #busy | #done = #idle;\n\
+            local f_atom = xs.scan(init_st, (st, x) -> if x > 0 { #busy } else { if x < 0 { #done } else { st } }, #parallel);\n\
             (t_pair, t_rec, t_with, m_fib, m_dbl, m_kad2, m_bool, f_int, f_atom)\n\
         };\n";
     let (parsed, resolved, typed, mut interner) = check(src);
@@ -294,20 +294,20 @@ fn tupling_coupled_matrix_and_scan_fsm_synthesis() -> TestRes {
 fn monotonic_prefix_scans_preserve_order_and_discharge_downstream_ops() -> TestRes {
     let src = "\
         ordered(pos: [int[1..=100]], nonneg: [int[0..=100]], neg: [int[-100..=-1]], any_i: [int], bs: [bool]) = {\n\
-            p_strict = pos.scan(0, (a, x) -> a + x);\n\
-            p_sorted = p_strict.sortBy(z -> z);\n\
-            p_sliced = p_strict.sliceByKey(10..=500);\n\
-            p_chunks = p_strict.chunkBy(z -> z);\n\
-            p_stable = nonneg.scan(0, (a, x) -> a + x);\n\
-            p_desc   = neg.scan(0, (a, x) -> a + x);\n\
-            p_rev    = p_desc.sortBy(z -> z);\n\
-            p_sub    = pos.scan(0, (a, x) -> a - x);\n\
-            p_max    = any_i.scan(0, (a, x) -> max(a, x));\n\
-            p_min    = any_i.scan(0, (a, x) -> min(a, x));\n\
-            p_or     = bs.scan(false, (a, x) -> a || x);\n\
-            p_and    = bs.scan(true, (a, x) -> a && x);\n\
-            p_aff    = pos.scan(1, (a, x) -> 2 * a + x);\n\
-            p_mul    = pos.scan(1, (a, x) -> a * x);\n\
+            local p_strict = pos.scan(0, (a, x) -> a + x);\n\
+            local p_sorted = p_strict.sortBy(z -> z);\n\
+            local p_sliced = p_strict.sliceByKey(10..=500);\n\
+            local p_chunks = p_strict.chunkBy(z -> z);\n\
+            local p_stable = nonneg.scan(0, (a, x) -> a + x);\n\
+            local p_desc   = neg.scan(0, (a, x) -> a + x);\n\
+            local p_rev    = p_desc.sortBy(z -> z);\n\
+            local p_sub    = pos.scan(0, (a, x) -> a - x);\n\
+            local p_max    = any_i.scan(0, (a, x) -> max(a, x));\n\
+            local p_min    = any_i.scan(0, (a, x) -> min(a, x));\n\
+            local p_or     = bs.scan(false, (a, x) -> a || x);\n\
+            local p_and    = bs.scan(true, (a, x) -> a && x);\n\
+            local p_aff    = pos.scan(1, (a, x) -> 2 * a + x);\n\
+            local p_mul    = pos.scan(1, (a, x) -> a * x);\n\
             (p_sorted, p_sliced, p_chunks, p_stable, p_rev, p_sub, p_max, p_min, p_or, p_and, p_aff, p_mul)\n\
         };\n";
     let (parsed, resolved, typed, interner) = check(src);

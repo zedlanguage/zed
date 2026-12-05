@@ -57,7 +57,7 @@ codec_class_rank(c: CodecClass) -> int = match c {
 };
 
 codec_class_meet(a: CodecClass, b: CodecClass) -> CodecClass = {
-    r = codec_rank_min(codec_class_rank(a), codec_class_rank(b));
+    local r = codec_rank_min(codec_class_rank(a), codec_class_rank(b));
     if r == 2 {
         #canonicalCodec
     } else if r == 1 {
@@ -91,7 +91,7 @@ invertibility_rank(t: InvertibilityTier) -> int = match t {
 };
 
 invertibility_meet(a: InvertibilityTier, b: InvertibilityTier) -> InvertibilityTier = {
-    r = codec_rank_min(invertibility_rank(a), invertibility_rank(b));
+    local r = codec_rank_min(invertibility_rank(a), invertibility_rank(b));
     if r == 3 {
         #bijective
     } else if r == 2 {

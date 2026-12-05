@@ -71,19 +71,19 @@ fn collect_prefix_scan_flags(src: &str) -> Result<Vec<i64>, Box<dyn Error>> {
 fn scan_flags_encode_parallel_affine_and_fsm_summaries() -> TestRes {
     let src = r#"
 main() -> int = {
-    xs = [1, 2, 3, 4];
-    a1 = xs.scan(0, (a, x) -> 2 * a + x, #parallel);
-    a2 = xs.scan(0, (a, x) -> max(a + x, 0), #parallel);
-    a3 = xs.scan(10, (a, x) -> min(a + x, 5), #parallel);
-    a4 = [true, false, true].scan(false, (a, x) -> (a && x) || x, #parallel);
-    fsm_init: #s0 | #s1 = #s0;
-    f1 = xs.scan(fsm_init, (s, x) -> match s {
+    local xs = [1, 2, 3, 4];
+    local a1 = xs.scan(0, (a, x) -> 2 * a + x, #parallel);
+    local a2 = xs.scan(0, (a, x) -> max(a + x, 0), #parallel);
+    local a3 = xs.scan(10, (a, x) -> min(a + x, 5), #parallel);
+    local a4 = [true, false, true].scan(false, (a, x) -> (a && x) || x, #parallel);
+    local fsm_init: #s0 | #s1 = #s0;
+    local f1 = xs.scan(fsm_init, (s, x) -> match s {
         #s0 -> if x == 1 { #s1 } else { #s0 },
         #s1 -> if x == 1 { #s0 } else { #s1 }
     }, #parallel);
-    seq_only = xs.scan(0, (a, x) -> 2 * a + x, #sequential);
-    rs: [rat] = [1r, 2r];
-    rat_aff = rs.scan(0r, (a, x) -> 2r * a + x, #parallel);
+    local seq_only = xs.scan(0, (a, x) -> 2 * a + x, #sequential);
+    local rs: [rat] = [1r, 2r];
+    local rat_aff = rs.scan(0r, (a, x) -> 2r * a + x, #parallel);
     a1.len + a2.len + a3.len + a4.len + f1.len + seq_only.len + rat_aff.len
 };
 "#;
@@ -156,15 +156,15 @@ fn parallel_coupled_int_matrix_scans_flags_and_large_4way_parity() -> TestRes {
     let large_src = format!(
         r#"
 main() -> (bool, bool, bool, (int, int), (int, int, int), (int, int, int, int)) = {{
-    xs = [{elems}];
-    p2 = xs.scan((1, 2), (s, x) -> (s[0] + x, s[1] + s[0]), #parallel);
-    q2 = xs.scan((1, 2), (s, x) -> (s[0] + x, s[1] + s[0]), #sequential);
-    p2e = xs.scanExclusive((1, 2), (s, x) -> (s[0] + x, s[1] + s[0]), #parallel);
-    p3 = xs.scan((1, 0, 2), (s, x) -> (s[0] + x, s[1] + s[0], s[2] + s[1]), #parallel);
-    q3 = xs.scan((1, 0, 2), (s, x) -> (s[0] + x, s[1] + s[0], s[2] + s[1]), #sequential);
-    p4 = xs.scan((1, 0, 0, 0), (s, x) -> (s[0] + x, s[1] + s[0], s[2] + s[1], s[3] + s[2]), #parallel);
-    q4 = xs.scan((1, 0, 0, 0), (s, x) -> (s[0] + x, s[1] + s[0], s[2] + s[1], s[3] + s[2]), #sequential);
-    ok2 = p2 == q2 && p2e[0] == (1, 2) && p2e[95] == p2[94];
+    local xs = [{elems}];
+    local p2 = xs.scan((1, 2), (s, x) -> (s[0] + x, s[1] + s[0]), #parallel);
+    local q2 = xs.scan((1, 2), (s, x) -> (s[0] + x, s[1] + s[0]), #sequential);
+    local p2e = xs.scanExclusive((1, 2), (s, x) -> (s[0] + x, s[1] + s[0]), #parallel);
+    local p3 = xs.scan((1, 0, 2), (s, x) -> (s[0] + x, s[1] + s[0], s[2] + s[1]), #parallel);
+    local q3 = xs.scan((1, 0, 2), (s, x) -> (s[0] + x, s[1] + s[0], s[2] + s[1]), #sequential);
+    local p4 = xs.scan((1, 0, 0, 0), (s, x) -> (s[0] + x, s[1] + s[0], s[2] + s[1], s[3] + s[2]), #parallel);
+    local q4 = xs.scan((1, 0, 0, 0), (s, x) -> (s[0] + x, s[1] + s[0], s[2] + s[1], s[3] + s[2]), #sequential);
+    local ok2 = p2 == q2 && p2e[0] == (1, 2) && p2e[95] == p2[94];
     (ok2, p3 == q3, p4 == q4, p2[95], p3[95], p4[95])
 }};
 "#
@@ -199,45 +199,45 @@ fn parallel_blelloch_affine_recurrences_4way_parity() -> TestRes {
     let src = format!(
         r#"
 main() -> int = {{
-    xs = [{alternating_items}];
-    bs = [{bool_items}];
-    ones = [{overflow_ones}];
+    local xs = [{alternating_items}];
+    local bs = [{bool_items}];
+    local ones = [{overflow_ones}];
 
     // 1. AddMul affine with element-dependent multiplier (a_i in {{1, -1}}) > 65 elems
-    aff_inc = xs.scan(5, (a, x) -> (if x == 0 {{ 1 }} else {{ 0 - 1 }}) * a + x, #parallel);
-    aff_exc = xs.scanExclusive(5, (a, x) -> (if x == 0 {{ 1 }} else {{ 0 - 1 }}) * a + x, #parallel);
-    aff_seq = xs.scan(5, (a, x) -> (if x == 0 {{ 1 }} else {{ 0 - 1 }}) * a + x, #sequential);
+    local aff_inc = xs.scan(5, (a, x) -> (if x == 0 {{ 1 }} else {{ 0 - 1 }}) * a + x, #parallel);
+    local aff_exc = xs.scanExclusive(5, (a, x) -> (if x == 0 {{ 1 }} else {{ 0 - 1 }}) * a + x, #parallel);
+    local aff_seq = xs.scan(5, (a, x) -> (if x == 0 {{ 1 }} else {{ 0 - 1 }}) * a + x, #sequential);
 
     // 2. MaxAdd tropical Kadane recurrence (> 65 elems, Inclusive & Exclusive)
-    kad_inc = xs.scan(0, (a, x) -> max(a + x, 0), #parallel);
-    kad_exc = xs.scanExclusive(0, (a, x) -> max(a + x, 0), #parallel);
-    kad_seq = xs.scan(0, (a, x) -> max(a + x, 0), #sequential);
+    local kad_inc = xs.scan(0, (a, x) -> max(a + x, 0), #parallel);
+    local kad_exc = xs.scanExclusive(0, (a, x) -> max(a + x, 0), #parallel);
+    local kad_seq = xs.scan(0, (a, x) -> max(a + x, 0), #sequential);
 
     // 3. MinAdd tropical recurrence (> 65 elems, Inclusive & Exclusive)
-    min_inc = xs.scan(10, (a, x) -> min(a + x, 4), #parallel);
-    min_exc = xs.scanExclusive(10, (a, x) -> min(a + x, 4), #parallel);
-    min_seq = xs.scan(10, (a, x) -> min(a + x, 4), #sequential);
+    local min_inc = xs.scan(10, (a, x) -> min(a + x, 4), #parallel);
+    local min_exc = xs.scanExclusive(10, (a, x) -> min(a + x, 4), #parallel);
+    local min_seq = xs.scan(10, (a, x) -> min(a + x, 4), #sequential);
 
     // 4. OrAnd boolean 2-state affine (> 65 elems, Inclusive & Exclusive)
-    or_inc = bs.scan(true, (a, x) -> (a && x) || (!x && false), #parallel);
-    or_exc = bs.scanExclusive(true, (a, x) -> (a && x) || (!x && false), #parallel);
-    or_seq = bs.scan(true, (a, x) -> (a && x) || (!x && false), #sequential);
+    local or_inc = bs.scan(true, (a, x) -> (a && x) || (!x && false), #parallel);
+    local or_exc = bs.scanExclusive(true, (a, x) -> (a && x) || (!x && false), #parallel);
+    local or_seq = bs.scan(true, (a, x) -> (a && x) || (!x && false), #sequential);
 
     // 5. BigInt overflow fallback on AddMul (2^75 - 1 overflows i64 -> exact BigInt parity)
-    big_aff = ones.scan(1, (a, x) -> 2 * a + x, #parallel);
-    big_seq = ones.scan(1, (a, x) -> 2 * a + x, #sequential);
+    local big_aff = ones.scan(1, (a, x) -> 2 * a + x, #parallel);
+    local big_seq = ones.scan(1, (a, x) -> 2 * a + x, #sequential);
 
     // 6. Large-magnitude tropical fallback (|x| >= 2^40 falls back cleanly to exact linear)
-    huge = [10000000000000, -5000000000000, 2000000000000];
-    huge_kad = huge.scan(0, (a, x) -> max(a + x, 0), #parallel);
-    huge_seq = huge.scan(0, (a, x) -> max(a + x, 0), #sequential);
+    local huge = [10000000000000, -5000000000000, 2000000000000];
+    local huge_kad = huge.scan(0, (a, x) -> max(a + x, 0), #parallel);
+    local huge_seq = huge.scan(0, (a, x) -> max(a + x, 0), #sequential);
 
-    ok1 = if aff_inc == aff_seq && aff_exc[0] == 5 && aff_exc[159] == aff_inc[158] {{ 1 }} else {{ 0 }};
-    ok2 = if kad_inc == kad_seq && kad_exc[0] == 0 && kad_exc[159] == kad_inc[158] {{ 1 }} else {{ 0 }};
-    ok3 = if min_inc == min_seq && min_exc[0] == 10 && min_exc[159] == min_inc[158] {{ 1 }} else {{ 0 }};
-    ok4 = if or_inc == or_seq && or_exc[0] == true && or_exc[159] == or_inc[158] {{ 1 }} else {{ 0 }};
-    ok5 = if big_aff == big_seq {{ 1 }} else {{ 0 }};
-    ok6 = if huge_kad == huge_seq {{ 1 }} else {{ 0 }};
+    local ok1 = if aff_inc == aff_seq && aff_exc[0] == 5 && aff_exc[159] == aff_inc[158] {{ 1 }} else {{ 0 }};
+    local ok2 = if kad_inc == kad_seq && kad_exc[0] == 0 && kad_exc[159] == kad_inc[158] {{ 1 }} else {{ 0 }};
+    local ok3 = if min_inc == min_seq && min_exc[0] == 10 && min_exc[159] == min_inc[158] {{ 1 }} else {{ 0 }};
+    local ok4 = if or_inc == or_seq && or_exc[0] == true && or_exc[159] == or_inc[158] {{ 1 }} else {{ 0 }};
+    local ok5 = if big_aff == big_seq {{ 1 }} else {{ 0 }};
+    local ok6 = if huge_kad == huge_seq {{ 1 }} else {{ 0 }};
     ok1 + ok2 * 2 + ok3 * 4 + ok4 * 8 + ok5 * 16 + ok6 * 32
 }};
 "#
@@ -271,24 +271,24 @@ fn parallel_blelloch_fsm_scans_4way_parity() -> TestRes {
     let src = format!(
         r#"
 main() -> int = {{
-    cmds = [{cmds}];
-    s_cmds = [{str_cmds}];
+    local cmds = [{cmds}];
+    local s_cmds = [{str_cmds}];
 
     // 1. 4-state FSM with lazy mid-stream state discovery & back-fill (> 65 elems)
-    init4: #s0 | #s1 | #s2 | #s3 = #s0;
-    fsm_inc = cmds.scan(init4, (s, c) -> match s {{
+    local init4: #s0 | #s1 | #s2 | #s3 = #s0;
+    local fsm_inc = cmds.scan(init4, (s, c) -> match s {{
         #s0 -> if c == 0 {{ #s0 }} else {{ if c == 1 {{ #s1 }} else {{ #s2 }} }},
         #s1 -> if c == 0 {{ #s1 }} else {{ if c == 1 {{ #s0 }} else {{ #s3 }} }},
         #s2 -> if c == 3 {{ #s3 }} else {{ #s1 }},
         #s3 -> if c == 0 {{ #s0 }} else {{ #s2 }}
     }}, #parallel);
-    fsm_exc = cmds.scanExclusive(init4, (s, c) -> match s {{
+    local fsm_exc = cmds.scanExclusive(init4, (s, c) -> match s {{
         #s0 -> if c == 0 {{ #s0 }} else {{ if c == 1 {{ #s1 }} else {{ #s2 }} }},
         #s1 -> if c == 0 {{ #s1 }} else {{ if c == 1 {{ #s0 }} else {{ #s3 }} }},
         #s2 -> if c == 3 {{ #s3 }} else {{ #s1 }},
         #s3 -> if c == 0 {{ #s0 }} else {{ #s2 }}
     }}, #parallel);
-    fsm_seq = cmds.scan(init4, (s, c) -> match s {{
+    local fsm_seq = cmds.scan(init4, (s, c) -> match s {{
         #s0 -> if c == 0 {{ #s0 }} else {{ if c == 1 {{ #s1 }} else {{ #s2 }} }},
         #s1 -> if c == 0 {{ #s1 }} else {{ if c == 1 {{ #s0 }} else {{ #s3 }} }},
         #s2 -> if c == 3 {{ #s3 }} else {{ #s1 }},
@@ -296,39 +296,39 @@ main() -> int = {{
     }}, #sequential);
 
     // 2. Heap-allocated string inputs into a 2-state FSM (> 65 elems)
-    init2: #a | #b = #a;
-    str_fsm = s_cmds.scan(init2, (s, w) -> match s {{
+    local init2: #a | #b = #a;
+    local str_fsm = s_cmds.scan(init2, (s, w) -> match s {{
         #a -> if w == "a" {{ #b }} else {{ #a }},
         #b -> if w == "b" {{ #a }} else {{ #b }}
     }}, #parallel);
-    str_seq = s_cmds.scan(init2, (s, w) -> match s {{
+    local str_seq = s_cmds.scan(init2, (s, w) -> match s {{
         #a -> if w == "a" {{ #b }} else {{ #a }},
         #b -> if w == "b" {{ #a }} else {{ #b }}
     }}, #sequential);
 
     // 3. Non-scalar tuple FSM state (bool, #a | #b) falls back cleanly with zero leaks
-    tup_init: (bool, #a | #b) = (false, #a);
-    tup_fsm = [1, 0, 1, 1, 0].scan(tup_init, (st, c) -> match st[1] {{
+    local tup_init: (bool, #a | #b) = (false, #a);
+    local tup_fsm = [1, 0, 1, 1, 0].scan(tup_init, (st, c) -> match st[1] {{
         #a -> (!st[0], if c == 1 {{ #b }} else {{ #a }}),
         #b -> (st[0], if c == 1 {{ #a }} else {{ #b }})
     }}, #parallel);
-    tup_seq = [1, 0, 1, 1, 0].scan(tup_init, (st, c) -> match st[1] {{
+    local tup_seq = [1, 0, 1, 1, 0].scan(tup_init, (st, c) -> match st[1] {{
         #a -> (!st[0], if c == 1 {{ #b }} else {{ #a }}),
         #b -> (st[0], if c == 1 {{ #a }} else {{ #b }})
     }}, #sequential);
 
-    ok1_inc = fsm_inc.map(s -> match s {{ #s0 -> 0, #s1 -> 1, #s2 -> 2, #s3 -> 3 }});
-    ok1_exc = fsm_exc.map(s -> match s {{ #s0 -> 0, #s1 -> 1, #s2 -> 2, #s3 -> 3 }});
-    ok1_seq = fsm_seq.map(s -> match s {{ #s0 -> 0, #s1 -> 1, #s2 -> 2, #s3 -> 3 }});
-    ok1 = if ok1_inc == ok1_seq && ok1_exc[0] == 0 && ok1_exc[159] == ok1_inc[158] {{ 1 }} else {{ 0 }};
+    local ok1_inc = fsm_inc.map(s -> match s {{ #s0 -> 0, #s1 -> 1, #s2 -> 2, #s3 -> 3 }});
+    local ok1_exc = fsm_exc.map(s -> match s {{ #s0 -> 0, #s1 -> 1, #s2 -> 2, #s3 -> 3 }});
+    local ok1_seq = fsm_seq.map(s -> match s {{ #s0 -> 0, #s1 -> 1, #s2 -> 2, #s3 -> 3 }});
+    local ok1 = if ok1_inc == ok1_seq && ok1_exc[0] == 0 && ok1_exc[159] == ok1_inc[158] {{ 1 }} else {{ 0 }};
 
-    ok2_par = str_fsm.map(s -> match s {{ #a -> 0, #b -> 1 }});
-    ok2_seq = str_seq.map(s -> match s {{ #a -> 0, #b -> 1 }});
-    ok2 = if ok2_par == ok2_seq {{ 1 }} else {{ 0 }};
+    local ok2_par = str_fsm.map(s -> match s {{ #a -> 0, #b -> 1 }});
+    local ok2_seq = str_seq.map(s -> match s {{ #a -> 0, #b -> 1 }});
+    local ok2 = if ok2_par == ok2_seq {{ 1 }} else {{ 0 }};
 
-    ok3_par = tup_fsm.map(st -> (if st[0] {{ 10 }} else {{ 0 }}) + (match st[1] {{ #a -> 1, #b -> 2 }}));
-    ok3_seq = tup_seq.map(st -> (if st[0] {{ 10 }} else {{ 0 }}) + (match st[1] {{ #a -> 1, #b -> 2 }}));
-    ok3 = if ok3_par == ok3_seq {{ 1 }} else {{ 0 }};
+    local ok3_par = tup_fsm.map(st -> (if st[0] {{ 10 }} else {{ 0 }}) + (match st[1] {{ #a -> 1, #b -> 2 }}));
+    local ok3_seq = tup_seq.map(st -> (if st[0] {{ 10 }} else {{ 0 }}) + (match st[1] {{ #a -> 1, #b -> 2 }}));
+    local ok3 = if ok3_par == ok3_seq {{ 1 }} else {{ 0 }};
     ok1 + ok2 * 2 + ok3 * 4
 }};
 "#

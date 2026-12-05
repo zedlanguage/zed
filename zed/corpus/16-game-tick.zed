@@ -7,7 +7,7 @@
 struct Ev { tick: int, player: Utf8String, dx: int }
 
 parse(positional l) = {
-  w = l.split(" ");
+  local w = l.split(" ");
   Ev(tick: int(w[0] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> 0, player: w[1] else (#badEncoding | #ioError | #outOfBounds) -> "", dx: int(w[2] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> 0)
 };
 

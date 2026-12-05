@@ -609,14 +609,14 @@ fn r5_port_audit_four_way_differential_parity_and_zedrlog3_replay() -> TestRes {
     //    0 compiler symbols, live_objects() == 0) + RecordingHost -> ZEDRLOG3 -> ReplayHost!
     let zed_src = r#"
 backoff(attempt: int, base: int, cap: int) -> int = {
-  shifted = if attempt == 0 { base } else if attempt == 1 { base * 2 } else { base * 4 };
+  local shifted = if attempt == 0 { base } else if attempt == 1 { base * 2 } else { base * 4 };
   if shifted > cap { cap } else { shifted }
 };
 
 main() -> (int, int, Utf8String) = {
-  b0 = backoff(0, 50, 150);
-  b1 = backoff(1, 50, 150);
-  b2 = backoff(2, 50, 150);
+  local b0 = backoff(0, 50, 150);
+  local b1 = backoff(1, 50, 150);
+  local b2 = backoff(2, 50, 150);
   (b0 + b1 + b2, 3, "r5-port-audit-ok")
 };
 "#;
