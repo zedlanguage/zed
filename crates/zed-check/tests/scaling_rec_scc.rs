@@ -3,7 +3,8 @@
 //! 1. `N` independent recursive type/struct SCCs with field-wise splitting (`1x -> 8x`)
 //! 2. `N` mutually-recursive function SCCs under Bourdoncle WTO widening (`1x -> 8x`)
 //! 3. `N` loop `fix`/`gen` classifications (`1x -> 8x`)
-//! 4. Explicit quadratic negative control verifying `BenchError::WorkLimitExceeded`.
+//! 4. `N` diagnostic-heavy unmasked-block verified repairs (`O(D)` vs `O(D * |src|)`)
+//! 5. Explicit quadratic negative control verifying `BenchError::WorkLimitExceeded`.
 //!
 //! Uses `check_scaling_fresh` so `Interner` setup and `TypedUnit` teardown occur
 //! strictly outside measured PMU/allocation windows, with `BytesExpectation::MustAllocate`.
@@ -171,9 +172,9 @@ fn rec_scc_hardware_pmu_scaling_suite() -> TestRes {
                 let _ = writeln!(
                     src,
                     "fl_{i}(x: int, k: int, v: int) {{\n\
-                       a = loop {{ initial hi = 0; hi' = max(hi, x); until hi' == hi; }};\n\
-                       b = loop {{ initial m = Map(); m'[k] <- v; until m' == m; }};\n\
-                       c = loop {{ initial y = 0; y' = y + 1; until y' > 5; }};\n\
+                       local a = loop {{ initial hi = 0; hi' = max(hi, x); until hi' == hi; }};\n\
+                       local b = loop {{ initial m = Map((0, 0)); m' = if k in m {{ m }} else {{ m.patch({{ k -> #set(v) }}) }}; until m' == m; }};\n\
+                       local c = loop {{ initial y = 0; y' = y + 1; until y' > 5; }};\n\
                        (a, b, c)\n\
                      }}"
                 );
@@ -188,6 +189,11 @@ fn rec_scc_hardware_pmu_scaling_suite() -> TestRes {
                 &mut prep.interner,
                 Some(&prep.source),
             );
+            assert!(
+                !typed.has_errors(),
+                "expected clean loop classification, got {:?}",
+                typed.diags.as_slice()
+            );
             assert_eq!(
                 typed.fix_classifications().len(),
                 3 * prep.parsed.top_decls.len()
@@ -196,6 +202,45 @@ fn rec_scc_hardware_pmu_scaling_suite() -> TestRes {
         },
     )?;
     assert_linear_pmu(&fix_cls_rep)?;
+
+    // 4. `#1077` quadratic-repair regression: N = 64 -> 512 functions EACH triggering
+    //    `E_UNMASKED_BLOCK_BINDING` with verified repairs against `Some(&prep.source)`.
+    //    Proves `crate::repairs::verify_repair` stays linear `<= 9.0x` work & heap bytes
+    //    (reverting to `RepairOption::apply` clones full source per diag -> ~30x blowup!).
+    let repairs_rep = check_scaling_fresh(
+        "block_diags_verified_repairs_64_to_512",
+        64,
+        3,
+        |n| {
+            let mut src = String::with_capacity(n * 80);
+            for i in 0..n {
+                let _ = writeln!(
+                    src,
+                    "bad_{i}(x: int) -> int {{\n  tmp = x + {i};\n  tmp * 2\n}}"
+                );
+            }
+            prepare(src)
+        },
+        |mut prep| {
+            let typed = check_unit(
+                &prep.parsed.arena,
+                &prep.parsed.top_decls,
+                &prep.resolved,
+                &mut prep.interner,
+                Some(&prep.source),
+            );
+            assert_eq!(typed.diags.len(), prep.parsed.top_decls.len());
+            assert!(
+                typed
+                    .diags
+                    .as_slice()
+                    .iter()
+                    .all(|d| d.code.as_str() == "E_UNMASKED_BLOCK_BINDING" && d.repairs.len() >= 2)
+            );
+            black_box(typed)
+        },
+    )?;
+    assert_linear_pmu(&repairs_rep)?;
 
     // 4. Explicit quadratic negative control proving `check_scaling` rejects O(n^2) work (~64x).
     let neg_res = check_scaling(
@@ -230,6 +275,7 @@ fn rec_scc_hardware_pmu_scaling_suite() -> TestRes {
         assert_eq!(type_scc_rep.metric, WorkMetric::RetiredInstructions);
         assert_eq!(fn_wto_rep.metric, WorkMetric::RetiredInstructions);
         assert_eq!(fix_cls_rep.metric, WorkMetric::RetiredInstructions);
+        assert_eq!(repairs_rep.metric, WorkMetric::RetiredInstructions);
     }
     Ok(())
 }

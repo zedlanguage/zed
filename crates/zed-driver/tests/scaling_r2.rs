@@ -337,7 +337,7 @@ fn bench_multi_unit_zero_arg_ufcs_linking() -> Result<(), BenchError> {
 
     let report = check_scaling_allocating(
         "zed_driver_r2_multi_unit_zero_arg_ufcs",
-        32,
+        256,
         3,
         build_ufcs_linking_workspaces,
         |(ws1, ws2)| {

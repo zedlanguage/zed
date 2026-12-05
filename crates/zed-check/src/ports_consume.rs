@@ -361,7 +361,7 @@ where
             format!("consume `{bind}` with `{cname}({bind})`"),
         )
         .with_safety(RepairSafety::LocalControlOrFallback);
-        if source.is_none_or(|src| opt.apply(src, span.file).is_ok()) {
+        if crate::repairs::verify_repair(&opt, source, span) {
             doc = doc.with_repair(opt);
         }
     }

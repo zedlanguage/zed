@@ -4,8 +4,8 @@
 //!    registered (`256 -> 2,048` functions, `<= 9.0x` RetiredInstructions, `0 -> 0 B`
 //!    `BytesExpectation::ExpectZero`),
 //! 2. `O(|source|)` `prepare_source_with_prelude` demand-driven codec linking
-//!    (`256 -> 2,048` functions, `<= 9.0x` RetiredInstructions & heap bytes, `MustAllocate`,
-//!    proving zero quadratic prelude re-parsing),
+//!    (`1,024 -> 8,192` functions, `<= 9.0x` RetiredInstructions & heap bytes, `MustAllocate`,
+//!    proving zero quadratic prelude re-parsing while dominating fixed prelude setup),
 //! 3. Explicit quadratic (`WorkLimitExceeded`) and `ExpectZero` (`UnexpectedAllocation`)
 //!    negative controls.
 
@@ -70,10 +70,11 @@ fn prelude_codec_scan_and_linking_scale_linearly_with_negative_controls() -> Tes
     );
 
     // 2. Demand-driven `prepare_source_with_prelude` referencing `codec_class_meet`
-    //    across `256 -> 2,048` functions (`<= 9.0x`, proving zero quadratic prelude re-parsing).
+    //    across `1,024 -> 8,192` functions (`<= 9.0x`, proving zero quadratic prelude re-parsing
+    //    while linear user work dominates fixed `O(1)` embedded prelude parsing).
     let link_rep = check_scaling_allocating(
-        "zed_driver_prepare_prelude_with_codec_256_to_2048",
-        256,
+        "zed_driver_prepare_prelude_with_codec_1024_to_8192",
+        1_024,
         5,
         |n| {
             let mut src = String::with_capacity(n * 80);

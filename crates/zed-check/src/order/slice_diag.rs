@@ -343,7 +343,7 @@ fn repair_valid(opt: &RepairOption, source: Option<&str>, anchor: Span) -> bool 
     if anchor.is_synthetic() {
         return false;
     }
-    source.is_none_or(|src| opt.apply(src, anchor.file).is_ok())
+    crate::repairs::verify_repair(opt, source, anchor)
 }
 
 fn hash_slice_plan(

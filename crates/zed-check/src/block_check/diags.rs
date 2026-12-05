@@ -43,11 +43,7 @@ fn push_verified_repair(diag: &mut DiagDoc, source: Option<&str>, opt: RepairOpt
     if first.span.is_synthetic() {
         return;
     }
-    let valid = match source {
-        Some(src) => opt.apply(src, first.span.file).is_ok(),
-        None => true,
-    };
-    if valid {
+    if crate::repairs::verify_repair(&opt, source, first.span) {
         diag.repairs.push(opt);
     }
 }
