@@ -40,6 +40,8 @@ pub mod product;
 mod product_ops;
 /// Structured deterministic refusal diagnostics (`DomainRefusal`, `RefusalKind`).
 pub mod refusal;
+/// Physical, information, and text units algebra (`R6-01a/unit-algebra`).
+pub mod units;
 /// Doubled-variable `O((V + E) log V)` UTVPI (`±x ± y <= c`) solver.
 pub mod utvpi;
 mod utvpi_model;
@@ -70,5 +72,15 @@ pub use preimage::{
 };
 pub use product::{DomainProduct, IntDomain, ScalarDomain};
 pub use refusal::{DomainRefusal, RefusalKind};
+pub use units::{
+    BaseExpansion, GradedUnit, LogBase, PRELUDE_INFO_SPELLING_COUNT,
+    PRELUDE_PHYSICAL_SPELLING_COUNT, PRELUDE_TOTAL_SPELLING_COUNT, ParsedUnitFactor,
+    ParsedUnitLinear, ParsedUnitText, PrefixDef, PreludeIds, ResolvedUnitDef, SI_IEC_PREFIXES,
+    Unit, UnitAxisId, UnitConstraint, UnitDeclId, UnitDeclKind, UnitDef, UnitDefTarget, UnitError,
+    UnitForm, UnitInferSolver, UnitOp, UnitOpContext, UnitRegistry, UnitResolveResult,
+    UnitSolution, UnitSpelling, UnitSpellingTarget, UnitTerm, UnitVarId, UnitVec,
+    build_prelude_registry, check_unit_cmp, check_unit_op, fold_unit_lookalikes,
+    is_valid_unit_name, lookup_prefix, parse_unit_text,
+};
 pub use utvpi::{UtvpiSolution, UtvpiSolver};
 pub use wto_solver::{WtoConfig, WtoLattice, WtoSolveReport, solve_wto, solve_wto_all};

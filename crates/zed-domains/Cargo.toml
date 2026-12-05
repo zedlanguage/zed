@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 thiserror.workspace = true
 zed-ds.workspace = true
+zed-hash.workspace = true
+zed-intern.workspace = true
 zed-num.workspace = true
 
 [dev-dependencies]
