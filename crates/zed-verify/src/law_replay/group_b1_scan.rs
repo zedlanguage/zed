@@ -2,9 +2,7 @@
 
 use zed_zir::{ConstVal, EdgeFact, NodeKind, PrimOp, ValueId, ZirModule, ZirType};
 
-use super::guards::{
-    is_float_type, is_pure_total_lambda_val, lambda_arity, lambda_body_of, region_cannot_fail,
-};
+use super::guards::{is_float_type, lambda_arity, lambda_body_of, region_cannot_fail};
 use super::index::{EmitSite, ReplayBatch, ReplayIndex};
 use super::monoid::{classify_scan_monoid, init_is_identity};
 
@@ -57,11 +55,7 @@ const fn fast_scan_prim(fast_op: i64) -> Option<(PrimOp, ZirType, bool)> {
     }
 }
 
-pub(super) fn singleton_step_fact(
-    out_fact: &EdgeFact,
-    elem_fact: &EdgeFact,
-    is_coll: bool,
-) -> Option<EdgeFact> {
+pub(super) fn singleton_step_fact(out_fact: &EdgeFact, elem_fact: &EdgeFact) -> Option<EdgeFact> {
     if !is_concrete_non_atom_type(&elem_fact.ty) {
         return None;
     }
@@ -76,8 +70,6 @@ pub(super) fn singleton_step_fact(
         ZirType::Array(inner) if matches!(inner.as_ref(), ZirType::Unknown) => {
             Some(elem_fact.clone())
         }
-        _ if is_coll => None,
-        _ if is_concrete_non_atom_type(&out_fact.ty) => Some(out_fact.clone()),
         _ => None,
     }
 }
@@ -170,9 +162,19 @@ fn simplify_closure_step(
             .is_some_and(|b| region_cannot_fail(module, idx, b));
         return (step_no_fail && init_ok).then(|| batch.resolve(init_v));
     }
+    let step_no_atom = match lambda_body_of(module, idx, s.step_fn) {
+        Some(b) => region_cannot_fail(module, idx, b),
+        None => matches!(
+            module.edge_fact(s.step_fn).map(|f| &f.ty),
+            Some(ZirType::Function { results, .. })
+                if results.len() == 1 && is_concrete_non_atom_type(&results[0])
+        ),
+    };
+    if !step_no_atom {
+        return None;
+    }
     if !s.forbid_float
         && !is_float_type(&s.out_fact.ty)
-        && is_pure_total_lambda_val(module, idx, s.step_fn)
         && let Some((spec, _)) =
             classify_scan_monoid(module, idx, s.step_fn, s.flags, &s.out_fact.ty)
         && spec.props.exact

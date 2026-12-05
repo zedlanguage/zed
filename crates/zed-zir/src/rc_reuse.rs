@@ -89,7 +89,7 @@ pub fn alloc_layout(module: &ZirModule, nid: NodeId) -> Option<ReuseLayout> {
             crate::prim_meta::box_alloc_zeroed_layout(module, nid, in_len)
         }
         NodeKind::Prim(PrimOp::RangeMake { .. } | PrimOp::RangeMakeOpen | PrimOp::RangeSlice) => {
-            Some(ReuseLayout::Range)
+            (!crate::prim_meta::range_node_has_atom_edge(module, nid)).then_some(ReuseLayout::Range)
         }
         NodeKind::Lambda { .. } => Some(ReuseLayout::Closure(in_len)),
         _ => None,

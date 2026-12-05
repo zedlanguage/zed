@@ -61,7 +61,7 @@ pub(crate) fn replay_empty_fold(
         }
         let inputs = module.node_inputs(nid).unwrap_or(&[]).to_vec();
         let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
-        let Some(empty_op) = (inputs.len() >= 3
+        let Some(empty_op) = ((inputs.len() == 3 || inputs.len() == 4)
             && outputs.len() == 1
             && value_non_atom_pure(module, idx, inputs[2])
             && inputs
@@ -144,7 +144,7 @@ fn try_singleton_scan_one(
     {
         return;
     }
-    let Some(step_fact) = singleton_step_fact(&out_fact, &elem_fact, true) else {
+    let Some(step_fact) = singleton_step_fact(&out_fact, &elem_fact) else {
         return;
     };
     let x = batch.resolve(elem);
@@ -285,7 +285,9 @@ fn match_gamma_theta_fold(
         return None;
     }
     let out_fact = module.edge_fact(outputs[0]).cloned().unwrap_or_default();
-    if !is_concrete_non_atom_type(&out_fact.ty) {
+    if !is_concrete_non_atom_type(&out_fact.ty)
+        || (!ctx.determinism_relaxed && is_float_type(&out_fact.ty))
+    {
         return None;
     }
     match &module.edge_fact(src)?.ty {

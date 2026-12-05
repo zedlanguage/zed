@@ -9,13 +9,16 @@ use zed_zir::{
 use crate::LinearProblem;
 
 use super::group_b1::is_concrete_non_atom_type;
-use super::guards::{is_pure_total_lambda_val, value_non_atom_pure};
+use super::guards::{
+    is_pure_total_lambda_val, lambda_arity, lambda_body_of, region_cannot_fail, value_non_atom_pure,
+};
 use super::index::{EmitSite, ReplayBatch, ReplayIndex, collect_prim_nodes, node_span};
 use super::monoid::{const_i64, in_half_open_range_problem};
 
 const SCAN_FLAG_HAS_INIT: i64 = 16;
 const SCAN_DIR_STRATEGY_MASK: i64 = 0x0F;
 const SCAN_FAST_OP_MASK: i64 = 0x1F << 5;
+const SCAN_FLAG_ALLOW_ATOM_ACC: i64 = 1024;
 
 /// Law 14 (`GenUnfoldingPeel`): Peels the first element from `RangeMake` / literal seq in `PrefixScan`.
 pub(crate) fn replay_gen_unfolding_peel(
@@ -52,17 +55,24 @@ fn try_peel_gen_one(
         .get(1)
         .and_then(|&v| const_i64(module, idx, v))
         .unwrap_or(0);
+    let step_ok = inputs.get(2).is_some_and(|&sv| {
+        lambda_arity(module, idx, sv) == Some((2, 1))
+            && lambda_body_of(module, idx, sv).is_some_and(|b| region_cannot_fail(module, idx, b))
+    });
     let Some(coll_nid) = (inputs.len() == 4
         && outputs.len() == 1
         && is_concrete_non_atom_type(inner_ty)
         && (flags & SCAN_DIR_STRATEGY_MASK) == 0
         && (flags & SCAN_FLAG_HAS_INIT) != 0
+        && (flags & SCAN_FAST_OP_MASK) == 0
+        && (flags & SCAN_FLAG_ALLOW_ATOM_ACC) == 0
         && idx.const_of(module, inputs[3]).is_some()
         && value_non_atom_pure(module, idx, inputs[3])
-        && is_pure_total_lambda_val(module, idx, inputs[2]))
-    .then(|| idx.producer(inputs[0]))
-    .flatten()
-    .filter(|&cid| batch.can_fire_pair(nid, cid)) else {
+        && step_ok)
+        .then(|| idx.producer(inputs[0]))
+        .flatten()
+        .filter(|&cid| batch.can_fire_pair(nid, cid))
+    else {
         return;
     };
     let elem_fact = EdgeFact::typed((**inner_ty).clone());
@@ -76,9 +86,33 @@ fn try_peel_gen_one(
         }
         _ => None,
     };
-    let Some((first_elem, rest_coll, req_prob)) = peeled else {
-        return;
-    };
+    if let Some((first_elem, rest_coll, req_prob)) = peeled {
+        emit_peeled_scan(
+            module, batch, site, nid, coll_nid, &inputs, outputs[0], flags, first_elem, rest_coll,
+            elem_fact, out_fact, req_prob,
+        );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "peeled inclusive scan replay prepends SeqMake([step(init, x0)]) before residual PrefixScan"
+)]
+fn emit_peeled_scan(
+    module: &mut ZirModule,
+    batch: &mut ReplayBatch,
+    site: EmitSite,
+    nid: NodeId,
+    coll_nid: NodeId,
+    inputs: &[ValueId],
+    out_v: ValueId,
+    flags: i64,
+    first_elem: ValueId,
+    rest_coll: ValueId,
+    elem_fact: EdgeFact,
+    out_fact: EdgeFact,
+    req_prob: Option<LinearProblem>,
+) {
     let step_v = batch.resolve(inputs[2]);
     batch.downgrade_unique(module, step_v);
     let (_, init1) = batch.emit_apply_indirect(
@@ -91,7 +125,7 @@ fn try_peel_gen_one(
     let (_, flags_v) = batch.emit_const(
         module,
         site,
-        ConstVal::Int(Int::from(flags & !SCAN_FAST_OP_MASK)),
+        ConstVal::Int(Int::from(flags)),
         EdgeFact::typed(ZirType::Int),
     );
     let (_, tail) = batch.emit_prim(
@@ -102,7 +136,7 @@ fn try_peel_gen_one(
         out_fact.clone(),
     );
     let (_, joined) = batch.emit_prim(module, site, PrimOp::SeqConcat, &[head, tail], out_fact);
-    batch.substitute(outputs[0], joined);
+    batch.substitute(out_v, joined);
     batch.mark_dead(nid);
     if let Some(prob) = req_prob {
         batch.require_linear(prob);
@@ -128,12 +162,16 @@ fn peel_range_make(
     ) else {
         return None;
     };
+    let lo_next = lo.add(&Int::one());
+    if lo.to_i64().is_none() || hi.to_i64().is_none() || lo_next.to_i64().is_none() {
+        return None;
+    }
     let hi_excl = if inclusive { hi.add(&Int::one()) } else { hi };
     let prob = in_half_open_range_problem(&lo, &lo, &hi_excl)?;
     let (_, lo1) = batch.emit_const(
         module,
         site,
-        ConstVal::Int(lo.add(&Int::one())),
+        ConstVal::Int(lo_next),
         EdgeFact::typed(ZirType::Int),
     );
     let coll_fact = module

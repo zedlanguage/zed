@@ -3,10 +3,13 @@
 
 use zed_ds::{DenseMap, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
 
+use crate::facts::ZirType;
 use crate::ir::{
     ApplyTarget, FuncId, NodeKind, PortOp, PrimOp, RegionId, RegionKind, ValueId, ZirModule,
 };
-use crate::prim_meta::{prim_consumes_slot, prim_is_non_retaining_read, prim_produces_unique};
+use crate::prim_meta::{
+    prim_consumes_slot, prim_is_non_retaining_read, prim_produces_unique, value_may_be_atom,
+};
 use crate::rc_liveness::collect_child_regions;
 use crate::rc_model::ModuleRcPlan;
 use crate::rc_plan::OwnershipMode;
@@ -109,7 +112,9 @@ fn wire_node_uniqueness(
                 mark_all_not_unique(outs, not_unique, queue);
             }
             for (slot, &inp) in ins.iter().enumerate() {
-                if !prim_consumes_slot(op, slot) && !prim_is_non_retaining_read(op, slot) {
+                if !prim_consumes_slot(op, slot)
+                    && !prim_slot_is_non_retaining_read(module, ins, op, slot)
+                {
                     mark_not_unique(inp, not_unique, queue);
                 }
             }
@@ -162,8 +167,27 @@ fn wire_node_uniqueness(
     }
 }
 
-/// Marks every `AtomPayload`-layout input of a [`prim_is_non_retaining_read`] op
-/// as not unique, except for the atom-inspection ops: the runtime shims of the
+fn prim_slot_is_non_retaining_read(
+    module: &ZirModule,
+    ins: &[ValueId],
+    op: PrimOp,
+    slot: usize,
+) -> bool {
+    if op == PrimOp::Add {
+        return !ins.is_empty()
+            && ins.iter().all(|&v| {
+                !value_may_be_atom(module, v)
+                    && matches!(
+                        module.edge_fact(v).map(|f| &f.ty),
+                        Some(ZirType::Int | ZirType::Rat | ZirType::F64 | ZirType::F32)
+                    )
+            });
+    }
+    prim_is_non_retaining_read(op, slot)
+}
+
+/// Marks every atom-admitting or `AtomPayload`-layout input of a non-retaining
+/// read op as not unique (except atom-inspection ops): the runtime shims of the
 /// other allowlisted ops return a user failure atom input itself, retained.
 pub(crate) fn mark_atom_passthrough_reads(
     module: &ZirModule,
@@ -181,9 +205,11 @@ pub(crate) fn mark_atom_passthrough_reads(
         ) {
             continue;
         }
-        for (slot, &inp) in module.node_inputs(nid).unwrap_or(&[]).iter().enumerate() {
-            if prim_is_non_retaining_read(op, slot)
-                && layouts.get(inp).copied().flatten() == Some(ReuseLayout::AtomPayload)
+        let ins = module.node_inputs(nid).unwrap_or(&[]);
+        for (slot, &inp) in ins.iter().enumerate() {
+            if prim_slot_is_non_retaining_read(module, ins, op, slot)
+                && (layouts.get(inp).copied().flatten() == Some(ReuseLayout::AtomPayload)
+                    || value_may_be_atom(module, inp))
             {
                 mark_not_unique(inp, not_unique, queue);
             }

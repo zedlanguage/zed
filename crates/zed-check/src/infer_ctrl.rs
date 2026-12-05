@@ -2,6 +2,7 @@
 //! steps for [`crate::infer::check_expr_iter`].
 
 pub(crate) mod wild;
+mod wild_memo;
 
 use zed_span::Span;
 use zed_syntax::ast::{BindTarget, ExprId, Stmt, StmtId};

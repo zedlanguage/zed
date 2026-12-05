@@ -59,22 +59,19 @@ fn cov_verify_group_b1_scan_all_fast_ops_and_edge_facts() -> Res {
     let mut interner = Interner::new();
     let f = interner.intern("b1_scan");
 
-    // singleton_step_fact edge cases: atom elem, Array(Unknown), non-coll concrete, coll non-array.
-    assert!(
-        singleton_step_fact(&f_arr_int(), &EdgeFact::typed(ZirType::Atom(None)), true).is_none()
-    );
+    // singleton_step_fact edge cases: atom elem, Array(Unknown), Array(F64), non-array outputs.
+    assert!(singleton_step_fact(&f_arr_int(), &EdgeFact::typed(ZirType::Atom(None))).is_none());
     assert!(
         singleton_step_fact(
             &EdgeFact::typed(ZirType::Array(Box::new(ZirType::Unknown))),
             &f_int(),
-            true,
         )
         .is_some()
     );
-    assert!(singleton_step_fact(&f_arr_f64(), &f_int(), true).is_some());
-    assert!(singleton_step_fact(&f_map_int(), &f_int(), true).is_none());
-    assert!(singleton_step_fact(&f_int(), &f_int(), false).is_some());
-    assert!(singleton_step_fact(&EdgeFact::typed(ZirType::Unknown), &f_int(), false).is_none());
+    assert!(singleton_step_fact(&f_arr_f64(), &f_int()).is_some());
+    assert!(singleton_step_fact(&f_map_int(), &f_int()).is_none());
+    assert!(singleton_step_fact(&f_int(), &f_int()).is_none());
+    assert!(singleton_step_fact(&EdgeFact::typed(ZirType::Unknown), &f_int()).is_none());
 
     // Cover every fast_op code (1, 2, 5..=12, invalid 15), with/without init, exclusive/inclusive.
     for &(code, kind, has_init, exclusive) in &[

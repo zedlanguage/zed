@@ -5,8 +5,8 @@ use zed_ds::Id;
 use zed_hash::FxHashMap;
 use zed_zir::reuse_loop::prim_is_non_retaining_read;
 use zed_zir::{
-    AliasClass, ApplyTarget, NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId, ValueOrigin,
-    ZirModule, ZirType,
+    AliasClass, ApplyTarget, ConstVal, NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId,
+    ValueOrigin, ZirModule, ZirType,
 };
 
 use super::index::{collect_child_regions, node_ins};
@@ -85,9 +85,10 @@ fn collect_use_sites(module: &ZirModule, sites: &mut FxHashMap<ValueId, Vec<UseS
             {
                 list.push(UseSite::Consuming(Some(rid), pos));
             }
-            for (slot, &iv) in node_ins(module, nid).iter().enumerate() {
+            let ins = node_ins(module, nid);
+            for (slot, &iv) in ins.iter().enumerate() {
                 if let Some(list) = sites.get_mut(&iv) {
-                    let site = if is_borrowed_read_slot(module, iv, kind, slot) {
+                    let site = if is_borrowed_read_slot(module, ins, iv, kind, slot) {
                         UseSite::Borrowed(rid, pos)
                     } else {
                         UseSite::Consuming(Some(rid), pos)
@@ -204,13 +205,16 @@ fn is_atom_inspection_op(op: PrimOp) -> bool {
 }
 
 fn value_may_be_atom(module: &ZirModule, vid: ValueId) -> bool {
-    if let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(vid).map(|v| v.origin)
-        && matches!(
-            module.nodes.get(node).map(|n| n.kind),
-            Some(NodeKind::Prim(PrimOp::AtomWrap(_)))
-        )
-    {
-        return true;
+    if let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(vid).map(|v| v.origin) {
+        match module.nodes.get(node).map(|n| n.kind) {
+            Some(NodeKind::Prim(PrimOp::AtomWrap(_))) => return true,
+            Some(NodeKind::Const(cid))
+                if matches!(module.const_val(cid), Some(ConstVal::Atom(_))) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
     }
     let Some(fact) = module.edge_fact(vid) else {
         return true;
@@ -226,13 +230,25 @@ fn value_may_be_atom(module: &ZirModule, vid: ValueId) -> bool {
     false
 }
 
+fn value_is_numeric_non_atom(module: &ZirModule, vid: ValueId) -> bool {
+    !value_may_be_atom(module, vid)
+        && matches!(
+            module.edge_fact(vid).map(|f| &f.ty),
+            Some(ZirType::Int | ZirType::Rat | ZirType::F64 | ZirType::F32)
+        )
+}
+
 fn is_borrowed_read_slot(
     module: &ZirModule,
+    ins: &[ValueId],
     vid: ValueId,
     kind: Option<NodeKind>,
     slot: usize,
 ) -> bool {
     match kind {
+        Some(NodeKind::Prim(PrimOp::Add)) => {
+            !ins.is_empty() && ins.iter().all(|&v| value_is_numeric_non_atom(module, v))
+        }
         Some(NodeKind::Prim(op)) => {
             prim_is_non_retaining_read(op, slot)
                 && (is_atom_inspection_op(op) || !value_may_be_atom(module, vid))

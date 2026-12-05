@@ -112,8 +112,7 @@ fn r4_05_shared_slot_atom_union_scales_linearly_32_to_256() -> BenchRes {
     );
 
     // Direct PMU 1x -> 8x scaling benchmark on `tuple_slot_has_loose_atoms`
-    // (`N = 32 -> 256` distinct pairs sharing one `N`-atom union in slot 1,
-    // plus a negative-path control where slot 1 is a shared `N`-way non-atom union).
+    // (`N = 32 -> 256` distinct pairs sharing one `N`-atom union in slot 1).
     let report = check_scaling(
         "r4_05_wild_shared_slot_union",
         32,

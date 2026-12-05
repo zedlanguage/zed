@@ -53,7 +53,7 @@ fn f_arr_u() -> EdgeFact {
 #[test]
 fn canonical_prim_is_non_retaining_read_allowlist_and_exclusions() {
     let allowed = [
-        (PrimOp::Add, 0),
+        (PrimOp::Sub, 0),
         (PrimOp::Eq, 1),
         (PrimOp::ArrayLen, 0),
         (PrimOp::MapLen, 0),
@@ -112,6 +112,8 @@ fn canonical_prim_is_non_retaining_read_allowlist_and_exclusions() {
         (PrimOp::MapRemove, 0),
         (PrimOp::SetRemove, 0),
         (PrimOp::MapGet, 1),
+        (PrimOp::Add, 0),
+        (PrimOp::Add, 1),
     ];
     for (op, slot) in excluded {
         assert!(

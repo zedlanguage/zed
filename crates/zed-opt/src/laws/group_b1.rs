@@ -11,17 +11,16 @@ use zed_zir::{
     ZirType,
 };
 
-use crate::fold_plan::{Determinism, FoldCarrier};
 use crate::fold_plan_zir_map::init_is_identity;
 
 use super::clone::{inline_region_into, node_span, set_region_results};
 use super::group_a1::collect_prim_nodes;
-use super::group_b1_scan::{simplify_singleton_step, singleton_step_fact};
+use super::group_b1_scan::{emit_fold_loop_branch, simplify_singleton_step, singleton_step_fact};
 use super::group_b2::{
     classify_prim_monoid, collect_theta_nodes, const_i64, is_collection_type,
     is_concrete_non_atom_type, is_nonempty_array_cond, prim_inputs, static_empty_collection,
 };
-use super::group_c1b::{emit_fold_loop_branch, match_fold_branches};
+use super::group_c1b::match_fold_branches;
 use super::guards::{
     debug_filter_allows, is_float_type, is_pure_total_node, static_failure_atom, type_admits_atom,
     value_non_atom_pure,
@@ -46,7 +45,7 @@ pub(crate) fn apply_empty_fold(
         let inputs = module.node_inputs(nid).unwrap_or(&[]).to_vec();
         let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
         let sp = node_span(module, nid);
-        let Some(empty_op) = (inputs.len() >= 3
+        let Some(empty_op) = ((inputs.len() == 3 || inputs.len() == 4)
             && outputs.len() == 1
             && value_non_atom_pure(module, idx, inputs[2])
             && inputs
@@ -133,7 +132,7 @@ fn try_singleton_scan_one(
     if !singleton_inputs_non_atom(module, idx, elem, &elem_fact, &inputs, exclusive) {
         return;
     }
-    let Some(step_fact) = singleton_step_fact(&out_fact, &elem_fact, true) else {
+    let Some(step_fact) = singleton_step_fact(&out_fact, &elem_fact) else {
         return;
     };
     let x = batch.resolve(elem);
@@ -270,7 +269,7 @@ fn try_fold_disjoint_one(
     let inputs = module.node_inputs(nid).unwrap_or(&[]).to_vec();
     let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
     let Some((out_fact, comb_prim, u_nid)) =
-        match_gamma_theta_fold(module, idx, config, branches, &inputs, &outputs)
+        match_gamma_theta_fold(module, idx, branches, &inputs, &outputs)
     else {
         return;
     };
@@ -310,7 +309,6 @@ fn try_fold_disjoint_one(
 fn match_gamma_theta_fold(
     m: &ZirModule,
     idx: &ModuleIndex,
-    config: &LawConfig,
     branches: IdSpan,
     inputs: &[ValueId],
     outputs: &[ValueId],
@@ -336,11 +334,7 @@ fn match_gamma_theta_fold(
     }
     let comb_prim = match_fold_branches(m, idx, brs[0], brs[1])?;
     let (spec, prim) = classify_prim_monoid(comb_prim, &out_fact.ty)?;
-    let ok = spec.props.associative
-        && spec.props.exact
-        && !(matches!(config.determinism, Determinism::BitIdentical)
-            && matches!(spec.carrier, FoldCarrier::F64 | FoldCarrier::F32))
-        && init_is_identity(m, z, spec.identity);
+    let ok = spec.props.associative && spec.props.exact && init_is_identity(m, z, spec.identity);
     ok.then_some((out_fact, prim, u_nid))
 }
 

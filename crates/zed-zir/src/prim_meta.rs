@@ -1,7 +1,8 @@
 //! Centralized metadata, codec tags, S-expression names, Perceus slot
 //! ownership rules, and allocation uniqueness flags for [`PrimOp`].
 
-use crate::ir::{ConstVal, NodeId, NodeKind, PrimOp, ValueOrigin, ZirModule};
+use crate::facts::ZirType;
+use crate::ir::{ConstVal, NodeId, NodeKind, PrimOp, ValueId, ValueOrigin, ZirModule};
 use crate::rc_reuse::ReuseLayout;
 
 /// Returns the `(binary_tag, text_name)` pair for every payload-free [`PrimOp`],
@@ -363,23 +364,21 @@ pub(crate) fn box_alloc_zeroed_layout(
 /// Strict allowlist of `(op, slot)` pairs whose runtime execution never retains a
 /// heap reference to operand `slot` in its result (`rc(slot)` is unchanged on return).
 ///
-/// Includes scalar ops, length/membership/tag predicates, non-retained index/key
-/// lookup slots, and acyclic element projections (`TupleGet`, `ArrayGet`,
-/// `RecordGet`, `MapGet` container slot `0`, `AtomPayload`, which project a
-/// strict sub-value without retaining the parent container). Excludes `MapGet`
-/// key slot `1` (`PSet` self-map lookup retains and returns the probe key) and
-/// retaining borrows (`SeqMake`, `SeqSort`, `SeqConcat`, `SeqSlice*`,
-/// `ArraySlice`, `SetUnion`/`SetInter`/`SetDiff`, `BytesSlice`/`BytesConcat`,
+/// Includes non-overloaded numeric/boolean/bitwise ops, length/membership/tag
+/// predicates, non-retained index/key lookup slots, and acyclic element
+/// projections (`TupleGet`, `ArrayGet`, `RecordGet`, `MapGet` container slot `0`,
+/// `AtomPayload`). Excludes `Add` (on `Str`, `rope_concat` retains both operands
+/// and returns the non-empty operand retained on `""`; numeric `Add` is handled
+/// type-awarely by `prim_slot_is_non_retaining_read`), `MapGet` key slot `1`
+/// (`PSet` self-map lookup retains and returns the probe key), and retaining
+/// borrows (`Seq*`, `ArraySlice`, `SetUnion`/`Inter`/`Diff`, `BytesSlice`/`Concat`,
 /// `Reindex`, `Group`, `Discard`, `MapInverse`, `MapImage`, `Classes`, `Join*`,
-/// `PrefixScan`). The allowlist holds for non-atom operands only: most of these
-/// shims return a user failure atom operand itself, retained (see
-/// `mark_atom_passthrough_reads`).
+/// `PrefixScan`). Holds for non-atom operands only (see `mark_atom_passthrough_reads`).
 #[inline]
 #[must_use]
 pub const fn prim_is_non_retaining_read(op: PrimOp, slot: usize) -> bool {
     match op {
-        PrimOp::Add
-        | PrimOp::Sub
+        PrimOp::Sub
         | PrimOp::Mul
         | PrimOp::Div
         | PrimOp::Mod
@@ -425,21 +424,63 @@ pub const fn prim_is_non_retaining_read(op: PrimOp, slot: usize) -> bool {
     }
 }
 
-/// Returns `true` when `op` produces a freshly allocated value (never aliasing
-/// an existing container element or returning a retained input collection).
+/// Iteratively returns `true` iff `vid` is produced by an atom node
+/// (`Const(Atom)` / `AtomWrap`), lacks an `EdgeFact`, or has a type admitting
+/// `Atom` or `Unknown` (including inside `Union`).
+#[must_use]
+pub(crate) fn value_may_be_atom(module: &ZirModule, vid: ValueId) -> bool {
+    if let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(vid).map(|v| v.origin) {
+        match module.nodes.get(node).map(|n| n.kind) {
+            Some(NodeKind::Prim(PrimOp::AtomWrap(_))) => return true,
+            Some(NodeKind::Const(cid))
+                if matches!(module.const_val(cid), Some(ConstVal::Atom(_))) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    let Some(fact) = module.edge_fact(vid) else {
+        return true;
+    };
+    let mut stack = vec![&fact.ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            ZirType::Atom(_) | ZirType::Unknown => return true,
+            ZirType::Union(elems) => stack.extend(elems.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns `true` iff a `RangeMake`/`RangeMakeOpen`/`RangeSlice` node has any
+/// input or output edge that may carry a failure atom (in which case runtime
+/// propagation returns a retained `AtomPayload` rather than a `Range` cell).
+#[must_use]
+pub(crate) fn range_node_has_atom_edge(module: &ZirModule, nid: NodeId) -> bool {
+    module
+        .node_inputs(nid)
+        .unwrap_or(&[])
+        .iter()
+        .chain(module.node_outputs(nid).unwrap_or(&[]).iter())
+        .any(|&v| value_may_be_atom(module, v))
+}
+
+/// Strict allowlist of [`PrimOp`] constructors that unconditionally allocate a
+/// fresh unaliased heap value (never returning a retained input collection,
+/// element projection, identity operand, or propagated user atom).
 #[inline]
 #[must_use]
 pub(crate) const fn prim_produces_unique(op: PrimOp) -> bool {
-    !matches!(
+    matches!(
         op,
-        PrimOp::TupleGet(_)
-            | PrimOp::ArrayGet
-            | PrimOp::RecordGet(_)
-            | PrimOp::AtomPayload
-            | PrimOp::MapGet
-            | PrimOp::RangeGet
-            | PrimOp::BytesGet
-            | PrimOp::SeqSort
-            | PrimOp::SeqOrderedValues
+        PrimOp::TupleMake
+            | PrimOp::ArrayMake
+            | PrimOp::AtomWrap(_)
+            | PrimOp::RecordMake
+            | PrimOp::MapMake
+            | PrimOp::SetMake
+            | PrimOp::BoxAllocZeroed
     )
 }

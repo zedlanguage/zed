@@ -24,6 +24,8 @@ use crate::env::TypeEnv;
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
 use crate::infer::CheckInputs;
 
+use super::wild_memo::has_explicit_loose_atoms_memo;
+
 /// Returns `true` when `ty` may hold loose failure atoms (concrete atom tags,
 /// `#_`, `Any`, or atom-admitting negations such as `!int`, including inside
 /// `Union`, `Inter`, `Diff`, and `Mu`), excluding pure non-atom types such as
@@ -196,47 +198,6 @@ fn enter_slot_atom(
         Some(TypeNode::Any) => st.finish(id, true),
         _ => st.finish(id, false),
     }
-}
-
-fn has_explicit_loose_atoms_memo(
-    arena: &TypeArena,
-    ty: TypeId,
-    memo: &mut FastHashMap<TypeId, bool>,
-) -> bool {
-    if let Some(&cached) = memo.get(&ty) {
-        return cached;
-    }
-    let mut stack = vec![ty];
-    let mut found = false;
-    while let Some(cur) = stack.pop() {
-        if let Some(&cached) = memo.get(&cur) {
-            if cached {
-                found = true;
-                break;
-            }
-            continue;
-        }
-        let hit = if !has_atoms(arena, cur) {
-            false
-        } else if matches!(
-            arena.get(cur),
-            Some(TypeNode::Atom(_) | TypeNode::AnyAtom | TypeNode::Any)
-        ) {
-            true
-        } else if let Some(TypeNode::Union(sub)) = arena.get(cur) {
-            stack.extend(sub.iter().copied().rev());
-            continue;
-        } else {
-            has_explicit_loose_atoms(arena, cur)
-        };
-        memo.insert(cur, hit);
-        if hit {
-            found = true;
-            break;
-        }
-    }
-    memo.insert(ty, found);
-    found
 }
 
 /// Collects all loose failure atoms discarded by direct statements of `block_id`
@@ -493,5 +454,43 @@ mod tests {
         assert!(tuple_slot_has_loose_atoms(&a, db, 2, 1));
         let u_b = a.union([tup_pure, t_b, tup_boom]);
         assert!(tuple_slot_has_loose_atoms(&a, u_b, 2, 1));
+    }
+
+    #[test]
+    fn wild_memo_covers_mu_diff_inter_false_cache_and_diamond() {
+        let mut a = TypeArena::new();
+        let (v, e1, ap) = (
+            a.mu_var(0),
+            a.atom(zed_intern::SymId(9011)),
+            a.atom_payload(zed_intern::SymId(9012), a.int_ty),
+        );
+        let d = a.diff(v, a.int_ty);
+        let (d1, d2) = (a.diff(d, a.bool_ty), a.diff(d, a.str_ty));
+        let (dia, reuse_f) = (a.union([d1, d2]), a.diff(d, a.rat_ty));
+        let arr_v = a.array(v);
+        let mu_hit = a.union([arr_v, e1]);
+        let mu_f = a.mu(None, arr_v).unwrap_or(a.int_ty);
+        let mu_t = a.mu(None, mu_hit).unwrap_or(e1);
+        let hit = a.union([a.int_ty, ap]);
+        let other = a.atom(zed_intern::SymId(9099));
+        let not_other = a.neg(other);
+        let (hit_w, hit_i) = (a.diff(hit, other), a.inter([hit, not_other]));
+        let f_tups: Vec<TypeId> = [dia, d, reuse_f, mu_f]
+            .into_iter()
+            .map(|s| a.tuple([a.int_ty, s]))
+            .collect();
+        let f_all = a.union(f_tups);
+        assert!(!tuple_slot_has_loose_atoms(&a, f_all, 2, 1));
+        for s in [hit, hit_w, hit_i, mu_t, a.any_atom, a.neg(a.int_ty)] {
+            let t = a.tuple([a.int_ty, s]);
+            assert!(tuple_slot_has_loose_atoms(&a, t, 2, 1));
+        }
+        let (t_h1, t_h2, t_h3) = (
+            a.tuple([a.int_ty, hit]),
+            a.tuple([a.bool_ty, hit]),
+            a.tuple([a.str_ty, hit_w]),
+        );
+        let h_all = a.union([t_h1, t_h2, t_h3]);
+        assert!(tuple_slot_has_loose_atoms(&a, h_all, 2, 1));
     }
 }
