@@ -6,9 +6,11 @@
 
 #![forbid(unsafe_code)]
 
+mod slots;
 mod snap;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::iter_drop::ResourceId;
 pub use crate::store_handshake::{CatalogHandshakeReport, verify_catalog_handshake};
@@ -18,30 +20,23 @@ pub use crate::store_schema::{
 };
 pub use crate::store_txn::{StoreTxn, TxnLifecycleState, TxnWrite, UnconsumedTxnViolation};
 
+use slots::TxnSlotTable;
 pub(crate) use snap::SnapshotRoot;
 use snap::{EMPTY_NODE, PersistentRowMap};
 
-#[derive(Clone, Copy, Debug)]
-struct TxnSlot {
-    state: TxnLifecycleState,
-    resource_id: Option<ResourceId>,
-    snapshot_root: SnapshotRoot,
-}
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Generation-stamped transactional store with MVCC snapshot isolation (`F-20`),
 /// write-write/unique collision checks, fail-closed overflow, and zero-alloc `onAbort`.
 #[derive(Clone, Debug)]
 pub struct Store {
+    store_id: u64,
     schema: StoreSchema,
     generation: u64,
     rows: PersistentRowMap,
     live_row_count: usize,
     unique_indexes: Vec<BTreeMap<StoreValue, String>>,
-    txn_slots: Vec<TxnSlot>,
-    active_txn_count: usize,
-    committed_count: u64,
-    rolled_back_count: u64,
-    aborted_count: u64,
+    txns: TxnSlotTable,
 }
 
 impl Store {
@@ -58,17 +53,26 @@ impl Store {
             .map(|_| BTreeMap::new())
             .collect();
         Self {
+            store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             schema,
             generation,
             rows: PersistentRowMap::new(),
             live_row_count: 0,
             unique_indexes,
-            txn_slots: Vec::new(),
-            active_txn_count: 0,
-            committed_count: 0,
-            rolled_back_count: 0,
-            aborted_count: 0,
+            txns: TxnSlotTable::new(),
         }
+    }
+
+    /// Globally unique identifier stamped on every [`StoreTxn`] opened against this store.
+    #[must_use]
+    pub const fn store_id(&self) -> u64 {
+        self.store_id
+    }
+
+    /// Number of allocated transaction slots (bounded by peak concurrent active transactions).
+    #[must_use]
+    pub const fn txn_slot_count(&self) -> usize {
+        self.txns.slot_count()
     }
 
     /// Creates a store only after verifying the startup catalog handshake between
@@ -135,138 +139,109 @@ impl Store {
             })
     }
 
-    pub(crate) fn is_active_snapshot(&self, txn_id: u64, snapshot_root: SnapshotRoot) -> bool {
-        usize::try_from(txn_id)
-            .ok()
-            .and_then(|idx| self.txn_slots.get(idx))
-            .is_some_and(|slot| {
-                slot.state == TxnLifecycleState::Active && slot.snapshot_root == snapshot_root
-            })
+    pub(crate) fn is_active_snapshot(
+        &self,
+        store_id: u64,
+        slot_idx: usize,
+        txn_id: u64,
+        snapshot_root: SnapshotRoot,
+    ) -> bool {
+        self.store_id == store_id
+            && self
+                .txns
+                .is_active_snapshot(slot_idx, txn_id, snapshot_root)
     }
 
     /// Number of currently open (unconsumed) transactions.
     #[must_use]
     pub const fn active_txn_count(&self) -> usize {
-        self.active_txn_count
+        self.txns.active_count()
     }
 
     /// Cumulative committed transactions.
     #[must_use]
     pub const fn committed_count(&self) -> u64 {
-        self.committed_count
+        self.txns.committed_count()
     }
 
     /// Cumulative explicitly rolled-back transactions (including failed commits).
     #[must_use]
     pub const fn rolled_back_count(&self) -> u64 {
-        self.rolled_back_count
+        self.txns.rolled_back_count()
     }
 
     /// Cumulative transactions rolled back by Step-2 `onAbort(rollback)`.
     #[must_use]
     pub const fn aborted_count(&self) -> u64 {
-        self.aborted_count
+        self.txns.aborted_count()
     }
 
-    /// Returns the lifecycle state of `txn_id`, or `None` if unknown.
+    /// Returns the lifecycle state of `txn_id` if still retained in a slot, or `None`.
     #[must_use]
     pub fn txn_state(&self, txn_id: u64) -> Option<TxnLifecycleState> {
-        usize::try_from(txn_id)
-            .ok()
-            .and_then(|idx| self.txn_slots.get(idx))
-            .map(|slot| slot.state)
+        self.txns.state_of(txn_id)
     }
 
     /// Audits that zero transactions remain unconsumed after a scope exits.
     pub fn audit_unconsumed_txns(&self) -> Result<(), Vec<UnconsumedTxnViolation>> {
-        if self.active_txn_count == 0 {
-            return Ok(());
-        }
-        let contract = StoreTxn::contract();
-        let mut violations = Vec::with_capacity(self.active_txn_count);
-        for (idx, slot) in self.txn_slots.iter().enumerate() {
-            if slot.state == TxnLifecycleState::Active
-                && let Some(resource_id) = slot.resource_id
-            {
-                violations.push(UnconsumedTxnViolation {
-                    txn_id: idx as u64,
-                    resource_id,
-                    else_msg: contract.else_msg.clone(),
-                });
-            }
-        }
-        Err(violations)
+        self.txns.audit_unconsumed()
     }
 
-    pub(crate) fn alloc_txn_slot(&mut self, snapshot_root: SnapshotRoot) -> u64 {
-        let txn_id = self.txn_slots.len() as u64;
-        self.txn_slots.push(TxnSlot {
-            state: TxnLifecycleState::Active,
-            resource_id: None,
-            snapshot_root,
-        });
-        self.active_txn_count += 1;
-        txn_id
+    pub(crate) fn alloc_txn_slot(&mut self, snapshot_root: SnapshotRoot) -> (usize, u64) {
+        self.txns.alloc(snapshot_root)
     }
 
-    pub(crate) fn bind_txn_resource(&mut self, txn_id: u64, resource_id: ResourceId) {
-        if let Ok(idx) = usize::try_from(txn_id)
-            && let Some(slot) = self.txn_slots.get_mut(idx)
-        {
-            slot.resource_id = Some(resource_id);
-        }
+    pub(crate) fn bind_txn_resource(&mut self, slot_idx: usize, resource_id: ResourceId) {
+        self.txns.bind_resource(slot_idx, resource_id);
     }
 
-    pub(crate) fn mark_rolled_back(&mut self, txn_id: u64) -> Result<(), StoreError> {
-        let slot = self.active_slot_mut(txn_id)?;
-        slot.state = TxnLifecycleState::RolledBack;
-        self.active_txn_count = self.active_txn_count.saturating_sub(1);
-        self.rolled_back_count = self.rolled_back_count.saturating_add(1);
-        Ok(())
+    pub(crate) fn mark_rolled_back(
+        &mut self,
+        slot_idx: usize,
+        txn_id: u64,
+    ) -> Result<(), StoreError> {
+        self.txns.mark_rolled_back(slot_idx, txn_id)
     }
 
     /// Zero-allocation Step-2 `onAbort(rollback)` finalizer callback invoked by
     /// `ResourceFinalizerRegistry::release_all` on abnormal shutdown.
-    pub(crate) fn on_abort_finalize(&mut self, txn_id: u64) {
-        if let Ok(idx) = usize::try_from(txn_id)
-            && let Some(slot) = self.txn_slots.get_mut(idx)
-            && slot.state == TxnLifecycleState::Active
-        {
-            slot.state = TxnLifecycleState::Aborted;
-            self.active_txn_count = self.active_txn_count.saturating_sub(1);
-            self.aborted_count = self.aborted_count.saturating_add(1);
+    pub(crate) fn on_abort_finalize(&mut self, store_id: u64, slot_idx: usize, txn_id: u64) {
+        if self.store_id == store_id {
+            self.txns.on_abort(slot_idx, txn_id);
         }
     }
 
     pub(crate) fn apply_commit_ops(
         &mut self,
+        slot_idx: usize,
         txn_id: u64,
         base_gen: u64,
         mut writes: BTreeMap<String, TxnWrite>,
     ) -> Result<u64, StoreError> {
-        let _ = self.active_slot_mut(txn_id)?;
+        self.txns.check_active(slot_idx, txn_id)?;
         let Some(next_gen) = self.generation.checked_add(1) else {
-            let _ = self.mark_rolled_back(txn_id);
+            let _ = self.txns.mark_rolled_back(slot_idx, txn_id);
             return Err(StoreError::GenerationOverflow);
         };
         if writes.len() == 1
             && let Some((key, op)) = writes.pop_first()
         {
-            return self.apply_single_commit(txn_id, base_gen, next_gen, key, op);
+            return self.apply_single_commit(slot_idx, txn_id, base_gen, next_gen, key, op);
         }
         if let Err(err) = self.validate_commit_batch(base_gen, &writes) {
-            let _ = self.mark_rolled_back(txn_id);
+            let _ = self.txns.mark_rolled_back(slot_idx, txn_id);
             return Err(err);
         }
-        let in_place = self.active_txn_count == 1;
+        let in_place = self.txns.active_count() == 1;
         self.generation = next_gen;
         self.apply_validated_writes(next_gen, writes, in_place);
-        self.finish_commit_slot(txn_id);
+        self.txns.finish_commit(slot_idx, txn_id);
         Ok(next_gen)
     }
 
     fn apply_single_commit(
         &mut self,
+        slot_idx: usize,
         txn_id: u64,
         base_gen: u64,
         next_gen: u64,
@@ -279,7 +254,7 @@ impl Store {
                 .validate_row_for_write(row)
                 .and_then(|()| self.validate_unique_single(&key, row))
         {
-            let _ = self.mark_rolled_back(txn_id);
+            let _ = self.txns.mark_rolled_back(slot_idx, txn_id);
             return Err(err);
         }
         let path = self.rows.search_latest(&key);
@@ -287,7 +262,7 @@ impl Store {
             let existing = self.rows.entry_at(path.found);
             if existing.write_gen > base_gen {
                 let write_gen = existing.write_gen;
-                let _ = self.mark_rolled_back(txn_id);
+                let _ = self.txns.mark_rolled_back(slot_idx, txn_id);
                 return Err(StoreError::Collision {
                     key,
                     detail: format!(
@@ -296,16 +271,24 @@ impl Store {
                 });
             }
             if let Some(old_row) = existing.row.as_ref() {
-                let unique_cols = self.schema.unique_cols();
-                remove_unique_bindings(unique_cols, &mut self.unique_indexes, old_row);
+                update_unique_bindings(
+                    self.schema.unique_cols(),
+                    &mut self.unique_indexes,
+                    None,
+                    old_row,
+                );
                 self.live_row_count = self.live_row_count.saturating_sub(1);
             }
         }
-        let in_place = self.active_txn_count == 1;
-        let unique_cols = self.schema.unique_cols();
+        let in_place = self.txns.active_count() == 1;
         match op {
             TxnWrite::Put(row) => {
-                insert_unique_bindings(unique_cols, &mut self.unique_indexes, &key, &row);
+                update_unique_bindings(
+                    self.schema.unique_cols(),
+                    &mut self.unique_indexes,
+                    Some(&key),
+                    &row,
+                );
                 self.live_row_count += 1;
                 self.rows
                     .apply_at_path(path, key, Some(row), next_gen, in_place);
@@ -315,18 +298,8 @@ impl Store {
             }
         }
         self.generation = next_gen;
-        self.finish_commit_slot(txn_id);
+        self.txns.finish_commit(slot_idx, txn_id);
         Ok(next_gen)
-    }
-
-    fn finish_commit_slot(&mut self, txn_id: u64) {
-        if let Ok(idx) = usize::try_from(txn_id)
-            && let Some(slot) = self.txn_slots.get_mut(idx)
-        {
-            slot.state = TxnLifecycleState::Committed;
-        }
-        self.active_txn_count = self.active_txn_count.saturating_sub(1);
-        self.committed_count = self.committed_count.saturating_add(1);
     }
 
     fn validate_unique_single(&self, key: &str, row: &StoreRow) -> Result<(), StoreError> {
@@ -349,19 +322,6 @@ impl Store {
             }
         }
         Ok(())
-    }
-
-    fn active_slot_mut(&mut self, txn_id: u64) -> Result<&mut TxnSlot, StoreError> {
-        let Some(slot) = usize::try_from(txn_id)
-            .ok()
-            .and_then(|idx| self.txn_slots.get_mut(idx))
-        else {
-            return Err(StoreError::TxnAlreadyConsumed { txn_id });
-        };
-        if slot.state != TxnLifecycleState::Active {
-            return Err(StoreError::TxnAlreadyConsumed { txn_id });
-        }
-        Ok(slot)
     }
 
     fn validate_commit_batch(
@@ -436,19 +396,16 @@ impl Store {
         in_place: bool,
     ) {
         let unique_cols = self.schema.unique_cols();
-        // Pass 1: remove all prior unique-index bindings for keys touched by this
-        // transaction so atomic unique-value swaps across keys never clobber new inserts.
         for key in writes.keys() {
             if let Some(old_row) = self.rows.get_latest(key).and_then(|e| e.row.as_ref()) {
-                remove_unique_bindings(unique_cols, &mut self.unique_indexes, old_row);
+                update_unique_bindings(unique_cols, &mut self.unique_indexes, None, old_row);
                 self.live_row_count = self.live_row_count.saturating_sub(1);
             }
         }
-        // Pass 2: insert new rows/tombstones and populate fresh unique-index bindings.
         for (key, op) in writes {
             match op {
                 TxnWrite::Put(row) => {
-                    insert_unique_bindings(unique_cols, &mut self.unique_indexes, &key, &row);
+                    update_unique_bindings(unique_cols, &mut self.unique_indexes, Some(&key), &row);
                     self.live_row_count += 1;
                     self.rows.upsert(key, Some(row), next_gen, in_place);
                 }
@@ -460,31 +417,24 @@ impl Store {
     }
 }
 
-fn remove_unique_bindings(
+fn update_unique_bindings(
     unique_cols: &[String],
     unique_indexes: &mut [BTreeMap<StoreValue, String>],
+    insert_key: Option<&str>,
     row: &StoreRow,
 ) {
     for (col_idx, col) in unique_cols.iter().enumerate() {
         if let Some(val) = row.get(col)
             && !val.is_null()
         {
-            unique_indexes[col_idx].remove(val);
-        }
-    }
-}
-
-fn insert_unique_bindings(
-    unique_cols: &[String],
-    unique_indexes: &mut [BTreeMap<StoreValue, String>],
-    key: &str,
-    row: &StoreRow,
-) {
-    for (col_idx, col) in unique_cols.iter().enumerate() {
-        if let Some(val) = row.get(col)
-            && !val.is_null()
-        {
-            unique_indexes[col_idx].insert(val.clone(), key.to_owned());
+            match insert_key {
+                Some(k) => {
+                    unique_indexes[col_idx].insert(val.clone(), k.to_owned());
+                }
+                None => {
+                    unique_indexes[col_idx].remove(val);
+                }
+            }
         }
     }
 }

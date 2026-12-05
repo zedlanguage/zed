@@ -55,6 +55,8 @@ pub enum TxnWrite {
 /// transaction flagged as unconsumed in [`Store::audit_unconsumed_txns`].
 #[derive(Debug)]
 pub struct StoreTxn {
+    store_id: u64,
+    slot_idx: usize,
     txn_id: u64,
     base_gen: u64,
     snapshot_root: SnapshotRoot,
@@ -94,21 +96,24 @@ impl StoreTxn {
         registry: &mut ResourceFinalizerRegistry<Store>,
         deps: &[ResourceId],
     ) -> Result<Self, StoreError> {
+        let store_id = store.store_id();
         let base_gen = store.generation();
         let snapshot_root = store.current_snapshot_root();
-        let txn_id = store.alloc_txn_slot(snapshot_root);
+        let (slot_idx, txn_id) = store.alloc_txn_slot(snapshot_root);
         let resource_id =
             match registry.register("StoreTxn::onAbort(rollback)", deps, move |s: &mut Store| {
-                s.on_abort_finalize(txn_id);
+                s.on_abort_finalize(store_id, slot_idx, txn_id);
             }) {
                 Ok(id) => id,
                 Err(err) => {
-                    let _ = store.mark_rolled_back(txn_id);
+                    let _ = store.mark_rolled_back(slot_idx, txn_id);
                     return Err(StoreError::ResourceRegistry(err));
                 }
             };
-        store.bind_txn_resource(txn_id, resource_id);
+        store.bind_txn_resource(slot_idx, resource_id);
         Ok(Self {
+            store_id,
+            slot_idx,
             txn_id,
             base_gen,
             snapshot_root,
@@ -116,6 +121,12 @@ impl StoreTxn {
             writes: BTreeMap::new(),
             consumed: false,
         })
+    }
+
+    /// Unique identifier of the [`Store`] that created this transaction.
+    #[must_use]
+    pub const fn store_id(&self) -> u64 {
+        self.store_id
     }
 
     /// Unique monotonically assigned transaction identifier.
@@ -155,7 +166,12 @@ impl StoreTxn {
     /// Reads `key` strictly from this transaction's staged writes overlaid on the
     /// immutable persistent snapshot pinned at [`Self::base_gen`] (zero read-skew).
     pub fn get<'a>(&'a self, store: &'a Store, key: &str) -> Result<&'a StoreRow, StoreError> {
-        if !store.is_active_snapshot(self.txn_id, self.snapshot_root) {
+        if !store.is_active_snapshot(
+            self.store_id,
+            self.slot_idx,
+            self.txn_id,
+            self.snapshot_root,
+        ) {
             return Err(StoreError::TxnAlreadyConsumed {
                 txn_id: self.txn_id,
             });
@@ -178,9 +194,19 @@ impl StoreTxn {
         store: &mut Store,
         registry: &mut ResourceFinalizerRegistry<Store>,
     ) -> Result<u64, StoreError> {
+        if self.store_id != store.store_id() {
+            return Err(StoreError::ContractMismatch {
+                detail: format!(
+                    "transaction {} belongs to store {}, not store {}",
+                    self.txn_id,
+                    self.store_id,
+                    store.store_id()
+                ),
+            });
+        }
         let writes = std::mem::take(&mut self.writes);
         self.consumed = true;
-        let res = store.apply_commit_ops(self.txn_id, self.base_gen, writes);
+        let res = store.apply_commit_ops(self.slot_idx, self.txn_id, self.base_gen, writes);
         if registry.is_released(self.resource_id) == Some(false) {
             registry.release_one(self.resource_id, store)?;
         }
@@ -194,9 +220,19 @@ impl StoreTxn {
         store: &mut Store,
         registry: &mut ResourceFinalizerRegistry<Store>,
     ) -> Result<(), StoreError> {
+        if self.store_id != store.store_id() {
+            return Err(StoreError::ContractMismatch {
+                detail: format!(
+                    "transaction {} belongs to store {}, not store {}",
+                    self.txn_id,
+                    self.store_id,
+                    store.store_id()
+                ),
+            });
+        }
         self.writes.clear();
         self.consumed = true;
-        let res = store.mark_rolled_back(self.txn_id);
+        let res = store.mark_rolled_back(self.slot_idx, self.txn_id);
         if registry.is_released(self.resource_id) == Some(false) {
             registry.release_one(self.resource_id, store)?;
         }

@@ -1,10 +1,9 @@
 //! Tuple orchestration (Catalog Entries 2, 3, 4, 7-unpack, and 8-linear) with
 //! `O(1)` coordinate-index lookup and `O(d)` single-coordinate component product.
 
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::BuildHasherDefault;
+use std::collections::BTreeMap;
 
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_num::Int;
 
 use crate::injective::affine::{AffineRow, check_full_column_rank_affine};
@@ -132,8 +131,7 @@ fn try_euclidean_unpack(
     {
         return None;
     }
-    type DetHasher = BuildHasherDefault<DefaultHasher>;
-    let mut mods_by_key: HashMap<(&Int, &KeyExpr), usize, DetHasher> = HashMap::default();
+    let mut mods_by_key: FastHashMap<(&Int, &KeyExpr), usize> = FastHashMap::default();
     for (j, ej) in flat.iter().enumerate() {
         if let KeyExpr::Mod { inner, modulus } = ej
             && modulus.is_positive()
@@ -144,7 +142,7 @@ fn try_euclidean_unpack(
     if mods_by_key.is_empty() {
         return None;
     }
-    let mut checked_inners: HashSet<&KeyExpr, DetHasher> = HashSet::default();
+    let mut checked_inners: FastHashSet<&KeyExpr> = FastHashSet::default();
     for ei in flat {
         let KeyExpr::Div {
             inner: d_in,

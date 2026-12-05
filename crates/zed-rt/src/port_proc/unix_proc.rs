@@ -1,62 +1,107 @@
 //! Linux/Unix POSIX process-group isolation (`setpgid`), deterministic stop
-//! (`SIGTERM` + `SIGCONT` -> `CLOCK_MONOTONIC` grace -> `SIGKILL` + `waitpid`),
-//! and deadlock-free bounded `poll(2)` pipe capture (`R5-01a/net-proc`).
+//! (`SIGTERM` + `SIGCONT` -> `CLOCK_MONOTONIC` grace -> `SIGKILL` before final `waitpid`),
+//! and non-reaping `waitid(WNOWAIT)` status probing.
 
-use std::ffi::{c_int, c_short, c_void};
+use std::ffi::{c_int, c_uint};
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
-use std::process::{ChildStderr, ChildStdout, Command};
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
 use crate::port_cap::read_linux_monotonic_ns;
 use crate::port_types::retry_on_eintr;
 
-use super::types::{ExitCode, KillPolicy, ProcError, ProcStatus, map_proc_res};
+use super::types::{ExitCode, KillPolicy, ProcStatus};
 
 const SIGKILL: c_int = 9;
 const SIGTERM: c_int = 15;
 const SIGCONT: c_int = 18;
 const WNOHANG: c_int = 1;
+const WEXITED: c_int = 4;
+const WNOWAIT: c_int = 0x0100_0000;
+const P_PID: c_int = 1;
 const ESRCH: i32 = 3;
-
 const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
 const O_NONBLOCK: c_int = 0x800;
 
-const POLLIN: c_short = 0x1;
-const POLLERR: c_short = 0x8;
-const POLLHUP: c_short = 0x10;
-const POLLNVAL: c_short = 0x20;
-
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct PollFd {
-    fd: c_int,
-    events: c_short,
-    revents: c_short,
+struct LinuxSigInfo {
+    si_signo: c_int,
+    si_errno: c_int,
+    si_code: c_int,
+    _pad0: c_int,
+    si_pid: c_int,
+    _rest: [u8; 128 - 20],
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<LinuxSigInfo>() == 128);
+    assert!(std::mem::offset_of!(LinuxSigInfo, si_pid) == 16);
+};
 
 #[expect(
     unsafe_code,
-    reason = "declaring standard POSIX process-group, waitpid, fcntl, poll, and read symbols"
+    reason = "declaring standard POSIX fcntl, process-group, waitpid, and waitid symbols"
 )]
 unsafe extern "C" {
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn setpgid(pid: c_int, pgid: c_int) -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
     fn waitpid(pid: c_int, wstatus: *mut c_int, options: c_int) -> c_int;
-    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-    fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
-    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+    fn waitid(idtype: c_int, id: c_uint, infop: *mut LinuxSigInfo, options: c_int) -> c_int;
 }
 
-fn check_nonneg(rc: isize) -> io::Result<usize> {
+pub(super) fn check_nonneg(rc: isize) -> io::Result<usize> {
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(rc as usize)
     }
+}
+
+/// Sets `O_NONBLOCK` on an open child pipe file descriptor via `fcntl(F_GETFL/F_SETFL)`.
+pub(super) fn set_fd_nonblocking(fd: RawFd) -> io::Result<usize> {
+    #[expect(
+        unsafe_code,
+        reason = "setting O_NONBLOCK on child pipe via POSIX fcntl(F_GETFL/F_SETFL)"
+    )]
+    // SAFETY: `fd` is a valid open pipe file descriptor owned by `capture_pipes_bounded`.
+    let rc = unsafe {
+        let flags = fcntl(fd, F_GETFL);
+        if flags < 0 {
+            -1
+        } else {
+            fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+    };
+    check_nonneg(rc as isize)
+}
+
+/// Returns nanoseconds elapsed since `start_ns` on `CLOCK_MONOTONIC`.
+pub(super) fn monotonic_elapsed_ns(start_ns: u64) -> u64 {
+    read_linux_monotonic_ns()
+        .unwrap_or(0)
+        .saturating_sub(start_ns)
+}
+
+/// Returns remaining nanoseconds until `start_ns + limit_ns`, or `None` once expired.
+pub(super) fn remaining_deadline_ns(start_ns: u64, limit_ns: u64) -> Option<u64> {
+    let elapsed = monotonic_elapsed_ns(start_ns);
+    limit_ns.checked_sub(elapsed).filter(|&rem| rem > 0)
+}
+
+/// Computes the `poll(2)` millisecond timeout remaining until `start_ns + timeout_ns`.
+pub(super) fn compute_poll_timeout_ms(start_ns: u64, timeout_ns: Option<u64>) -> Option<c_int> {
+    let limit = timeout_ns?;
+    let Some(rem_ns) = remaining_deadline_ns(start_ns, limit) else {
+        return Some(0);
+    };
+    let rem_ms = rem_ns.div_ceil(1_000_000);
+    Some(c_int::try_from(rem_ms).unwrap_or(c_int::MAX).max(1))
 }
 
 /// Configures `cmd` so the spawned child immediately becomes leader of a new
@@ -123,13 +168,9 @@ pub(super) fn wait_pid_with_deadline(
         if let Some(status) = try_wait_pid(pid)? {
             return Ok(Some(status));
         }
-        let elapsed = read_linux_monotonic_ns()
-            .unwrap_or(0)
-            .saturating_sub(start_ns);
-        if elapsed >= limit_ns {
+        let Some(rem_ns) = remaining_deadline_ns(start_ns, limit_ns) else {
             return Ok(None);
-        }
-        let rem_ns = limit_ns - elapsed;
+        };
         thread::sleep(Duration::from_nanos(rem_ns.min(2_000_000)));
     }
 }
@@ -159,22 +200,44 @@ pub(super) fn pgroup_alive(pgid: c_int) -> bool {
     }
 }
 
-fn escalate_after_grace(pid: c_int, grace_ns: u64) -> Option<ProcStatus> {
+/// Non-reaping `waitid(P_PID, pid, ..., WEXITED | WNOHANG | WNOWAIT)` check so
+/// `SIGKILL` can be delivered to `-pid` while `pid` is still pinned as a zombie,
+/// preventing any post-reap PID-reuse signaling race.
+fn peek_pid_exited(pid: c_int) -> bool {
+    let mut info = LinuxSigInfo {
+        si_signo: 0,
+        si_errno: 0,
+        si_code: 0,
+        _pad0: 0,
+        si_pid: 0,
+        _rest: [0; 128 - 20],
+    };
+    let rc = retry_on_eintr(|| {
+        #[expect(
+            unsafe_code,
+            reason = "non-reaping POSIX waitid(WEXITED | WNOHANG | WNOWAIT) into stack siginfo"
+        )]
+        // SAFETY: `info` is valid 128-byte zero-initialized stack storage matching Linux `siginfo_t`.
+        check_nonneg(unsafe {
+            waitid(
+                P_PID,
+                pid as c_uint,
+                &raw mut info,
+                WEXITED | WNOHANG | WNOWAIT,
+            )
+        } as isize)
+    });
+    rc.is_ok() && info.si_pid == pid
+}
+
+fn wait_for_grace_exit(pid: c_int, grace_ns: u64) {
     signal_pgroup(pid, SIGTERM);
     signal_pgroup(pid, SIGCONT);
     let start = read_linux_monotonic_ns().unwrap_or(0);
-    loop {
-        if let Ok(Some(status)) = try_wait_pid(pid) {
-            signal_pgroup(pid, SIGKILL);
-            wait_pgroup_gone(pid);
-            return Some(status);
-        }
-        let elapsed = read_linux_monotonic_ns().unwrap_or(0).saturating_sub(start);
-        if elapsed >= grace_ns {
-            signal_pgroup(pid, SIGKILL);
-            return None;
-        }
-        let rem_ns = grace_ns - elapsed;
+    while !peek_pid_exited(pid) {
+        let Some(rem_ns) = remaining_deadline_ns(start, grace_ns) else {
+            break;
+        };
         thread::sleep(Duration::from_nanos(rem_ns.min(2_000_000)));
     }
 }
@@ -189,187 +252,18 @@ fn wait_pgroup_gone(pid: c_int) {
 }
 
 /// Executes the deterministic stop protocol (`design/03-06 §6.5`) with **zero heap allocation**:
-/// `SIGTERM` + `SIGCONT` -> `CLOCK_MONOTONIC` grace period -> `SIGKILL` -> blocking `waitpid`.
+/// `SIGTERM` + `SIGCONT` -> `CLOCK_MONOTONIC` grace -> `SIGKILL` to `-pid` **before** final
+/// `waitpid` reap (closing the post-reap PID-reuse window).
 pub(super) fn stop_pgroup_and_reap(pid: c_int, policy: KillPolicy) -> ProcStatus {
-    if let Ok(Some(status)) = try_wait_pid(pid) {
-        signal_pgroup(pid, SIGKILL);
-        wait_pgroup_gone(pid);
-        return status;
+    if !peek_pid_exited(pid)
+        && let KillPolicy::Term { grace_ns, .. } = policy
+    {
+        wait_for_grace_exit(pid, grace_ns);
     }
-    match policy {
-        KillPolicy::Term { grace_ns, .. } => {
-            if let Some(status) = escalate_after_grace(pid, grace_ns) {
-                return status;
-            }
-        }
-        KillPolicy::ImmediateKill => {
-            signal_pgroup(pid, SIGKILL);
-        }
-    }
-    let status = wait_pid_blocking(pid);
+    // Always signal `-pid` with `SIGKILL` BEFORE reaping `pid` so lingering
+    // grandchildren die while the OS kernel still pins `pgid == pid`.
     signal_pgroup(pid, SIGKILL);
+    let status = wait_pid_blocking(pid);
     wait_pgroup_gone(pid);
     status
-}
-
-fn set_fd_nonblocking(fd: RawFd) -> io::Result<usize> {
-    #[expect(
-        unsafe_code,
-        reason = "setting O_NONBLOCK on child pipe via POSIX fcntl(F_GETFL/F_SETFL)"
-    )]
-    // SAFETY: `fd` is a valid open pipe file descriptor owned by `capture_pipes_bounded`.
-    let rc = unsafe {
-        let flags = fcntl(fd, F_GETFL);
-        if flags < 0 {
-            -1
-        } else {
-            fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-        }
-    };
-    check_nonneg(rc as isize)
-}
-
-/// Outcome of bounded non-blocking `stdout` + `stderr` pipe capture.
-pub(super) enum CaptureOutcome {
-    Done { stdout: Vec<u8>, stderr: Vec<u8> },
-    TimedOut { stdout: Vec<u8>, stderr: Vec<u8> },
-    BudgetExceeded { bytes: usize, limit: usize },
-}
-
-enum DrainState {
-    Pending,
-    Eof,
-    BudgetExceeded { bytes: usize, limit: usize },
-}
-
-fn read_nonblock_chunk(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
-    retry_on_eintr(|| {
-        #[expect(unsafe_code, reason = "non-blocking POSIX read from child output pipe")]
-        // SAFETY: `fd` is a valid non-blocking pipe fd and `buf` is writable stack storage.
-        check_nonneg(unsafe { read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) })
-    })
-}
-
-fn drain_nonblocking_fd(
-    fd: RawFd,
-    dst: &mut Vec<u8>,
-    total_bytes: &mut usize,
-    budget: Option<usize>,
-) -> io::Result<DrainState> {
-    let mut tmp = [0u8; 4096];
-    loop {
-        match read_nonblock_chunk(fd, &mut tmp) {
-            Ok(0) => return Ok(DrainState::Eof),
-            Ok(count) => {
-                let next_total = total_bytes.saturating_add(count);
-                if let Some(limit) = budget
-                    && next_total > limit
-                {
-                    return Ok(DrainState::BudgetExceeded {
-                        bytes: next_total,
-                        limit,
-                    });
-                }
-                dst.extend_from_slice(&tmp[..count]);
-                *total_bytes = next_total;
-            }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(DrainState::Pending),
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-fn is_poll_ready(revents: c_short) -> bool {
-    (revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0
-}
-
-fn build_poll_fds(fd_slots: [Option<RawFd>; 2]) -> [PollFd; 2] {
-    [
-        PollFd {
-            fd: fd_slots[0].unwrap_or(-1),
-            events: POLLIN,
-            revents: 0,
-        },
-        PollFd {
-            fd: fd_slots[1].unwrap_or(-1),
-            events: POLLIN,
-            revents: 0,
-        },
-    ]
-}
-
-/// Captures `stdout` and `stderr` concurrently using `poll(2)` without deadlocking on
-/// full pipe buffers, enforcing cumulative `budget` and `CLOCK_MONOTONIC` `timeout_ns`.
-pub(super) fn capture_pipes_bounded(
-    stdout_pipe: Option<ChildStdout>,
-    stderr_pipe: Option<ChildStderr>,
-    budget: Option<usize>,
-    start_ns: u64,
-    timeout_ns: Option<u64>,
-    target: &str,
-) -> Result<CaptureOutcome, ProcError> {
-    let mut fd_slots = [
-        stdout_pipe.as_ref().map(AsRawFd::as_raw_fd),
-        stderr_pipe.as_ref().map(AsRawFd::as_raw_fd),
-    ];
-    for fd in fd_slots.into_iter().flatten() {
-        map_proc_res(set_fd_nonblocking(fd), "proc.pipe.nonblock", target)?;
-    }
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let mut total_bytes = 0usize;
-    while fd_slots[0].is_some() || fd_slots[1].is_some() {
-        let poll_timeout_ms = compute_poll_timeout_ms(start_ns, timeout_ns);
-        if poll_timeout_ms == Some(0) {
-            return Ok(CaptureOutcome::TimedOut { stdout, stderr });
-        }
-        let mut fds = build_poll_fds(fd_slots);
-        let timeout_arg = poll_timeout_ms.unwrap_or(-1);
-        let ready = map_proc_res(
-            retry_on_eintr(|| {
-                #[expect(
-                    unsafe_code,
-                    reason = "polling child stdout and stderr pipes via POSIX poll(2)"
-                )]
-                // SAFETY: `fds` contains exactly 2 valid initialized `PollFd` entries.
-                check_nonneg(unsafe { poll(fds.as_mut_ptr(), 2, timeout_arg) } as isize)
-            }),
-            "proc.poll",
-            target,
-        )?;
-        if ready == 0 {
-            return Ok(CaptureOutcome::TimedOut { stdout, stderr });
-        }
-        for (idx, dst) in [(0usize, &mut stdout), (1usize, &mut stderr)] {
-            if let Some(fd) = fd_slots[idx]
-                && is_poll_ready(fds[idx].revents)
-            {
-                let st = map_proc_res(
-                    drain_nonblocking_fd(fd, dst, &mut total_bytes, budget),
-                    "proc.read_pipe",
-                    target,
-                )?;
-                match st {
-                    DrainState::Pending => {}
-                    DrainState::Eof => fd_slots[idx] = None,
-                    DrainState::BudgetExceeded { bytes, limit } => {
-                        return Ok(CaptureOutcome::BudgetExceeded { bytes, limit });
-                    }
-                }
-            }
-        }
-    }
-    Ok(CaptureOutcome::Done { stdout, stderr })
-}
-
-fn compute_poll_timeout_ms(start_ns: u64, timeout_ns: Option<u64>) -> Option<c_int> {
-    let limit = timeout_ns?;
-    let elapsed = read_linux_monotonic_ns()
-        .unwrap_or(0)
-        .saturating_sub(start_ns);
-    if elapsed >= limit {
-        return Some(0);
-    }
-    let rem_ms = (limit - elapsed).div_ceil(1_000_000);
-    Some(c_int::try_from(rem_ms).unwrap_or(c_int::MAX).max(1))
 }

@@ -7,28 +7,30 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::Path;
 
-use crate::port_types::retry_on_eintr;
+use crate::port_types::{IoReason, retry_on_eintr};
 
 use super::types::{FileKind, FsError, map_io_err};
 
 const AT_FDCWD: c_int = -100;
 const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
 const AT_REMOVEDIR: c_int = 0x200;
+const AT_EMPTY_PATH: c_int = 0x1000;
 
 const O_RDONLY: c_int = 0;
 const O_WRONLY: c_int = 1;
 const O_CREAT: c_int = 0x40;
 const O_TRUNC: c_int = 0x200;
+const O_NONBLOCK: c_int = 0x800;
 const O_CLOEXEC: c_int = 0x8_0000;
 
-#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+#[cfg(target_arch = "aarch64")]
 const O_DIRECTORY: c_int = 0x4000;
-#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+#[cfg(not(target_arch = "aarch64"))]
 const O_DIRECTORY: c_int = 0x1_0000;
 
-#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+#[cfg(target_arch = "aarch64")]
 const O_NOFOLLOW: c_int = 0x8000;
-#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+#[cfg(not(target_arch = "aarch64"))]
 const O_NOFOLLOW: c_int = 0x2_0000;
 
 const STATX_TYPE: c_uint = 0x1;
@@ -38,6 +40,7 @@ const S_IFREG: u16 = 0o10_0000;
 const S_IFDIR: u16 = 0o04_0000;
 const S_IFLNK: u16 = 0o12_0000;
 
+const ENXIO: i32 = 6;
 const ENOTDIR: i32 = 20;
 const ELOOP: i32 = 40;
 
@@ -57,6 +60,7 @@ struct LinuxStatx {
 }
 
 const _: () = {
+    assert!(std::mem::size_of::<usize>() == 8);
     assert!(std::mem::size_of::<LinuxStatx>() == 256);
     assert!(std::mem::offset_of!(LinuxStatx, stx_mode) == 28);
     assert!(std::mem::offset_of!(LinuxStatx, stx_size) == 40);
@@ -191,42 +195,13 @@ pub(super) fn open_dir_at_cstr(
     }
 }
 
-pub(super) fn open_file_at_cstr(
+fn statx_kind(
     dir_fd: RawFd,
     c_name: &CStr,
-    write: bool,
+    flags: c_int,
     op: &'static str,
     display: &str,
-) -> Result<OwnedFd, FsError> {
-    let flags = if write {
-        O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC
-    } else {
-        O_RDONLY | O_NOFOLLOW | O_CLOEXEC
-    };
-    let res = retry_on_eintr(|| {
-        #[expect(
-            unsafe_code,
-            reason = "calling POSIX openat(dir_fd, name, O_NOFOLLOW | O_CLOEXEC) for file I/O"
-        )]
-        // SAFETY: `dir_fd` is open and `c_name` is NUL-terminated; mode `0o644` is passed for O_CREAT.
-        check_open_fd(unsafe { openat(dir_fd, c_name.as_ptr(), flags, 0o644 as c_uint) })
-    });
-    match res {
-        Ok(fd) => {
-            #[expect(unsafe_code, reason = "taking ownership of freshly opened file fd")]
-            // SAFETY: `fd >= 0` was returned by `openat` with exclusive ownership.
-            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-        }
-        Err(err) => Err(map_openat_err(dir_fd, c_name, op, display, &err)),
-    }
-}
-
-pub(super) fn stat_no_follow_cstr(
-    dir_fd: RawFd,
-    c_name: &CStr,
-    op: &'static str,
-    display: &str,
-) -> Result<EntryStat, FsError> {
+) -> Result<FileKind, FsError> {
     let mut stx = LinuxStatx {
         stx_mask: 0,
         stx_blksize: 0,
@@ -243,24 +218,72 @@ pub(super) fn stat_no_follow_cstr(
     let res = retry_on_eintr(|| {
         #[expect(
             unsafe_code,
-            reason = "calling Linux statx(..., AT_SYMLINK_NOFOLLOW) into initialized stack buffer"
+            reason = "calling Linux statx into initialized stack buffer"
         )]
         // SAFETY: `dir_fd` is valid, `c_name` is NUL-terminated, and `stx` is writable 256-byte storage.
-        let rc = unsafe {
-            statx(
-                dir_fd,
-                c_name.as_ptr(),
-                AT_SYMLINK_NOFOLLOW,
-                STATX_TYPE,
-                &raw mut stx,
-            )
-        };
+        let rc = unsafe { statx(dir_fd, c_name.as_ptr(), flags, STATX_TYPE, &raw mut stx) };
         check_posix_zero(rc)
     });
     map_fs_res(res, op, display)?;
-    Ok(EntryStat {
-        kind: mode_to_kind(stx.stx_mode),
-    })
+    Ok(mode_to_kind(stx.stx_mode))
+}
+
+pub(super) fn open_file_at_cstr(
+    dir_fd: RawFd,
+    c_name: &CStr,
+    write: bool,
+    op: &'static str,
+    display: &str,
+) -> Result<OwnedFd, FsError> {
+    let flags = if write {
+        O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
+    } else {
+        O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+    };
+    let res = retry_on_eintr(|| {
+        #[expect(
+            unsafe_code,
+            reason = "calling POSIX openat(dir_fd, name, O_NOFOLLOW | O_CLOEXEC) for file I/O"
+        )]
+        // SAFETY: `dir_fd` is open and `c_name` is NUL-terminated; mode `0o644` is passed for O_CREAT.
+        check_open_fd(unsafe { openat(dir_fd, c_name.as_ptr(), flags, 0o644 as c_uint) })
+    });
+    match res {
+        Ok(fd) => {
+            #[expect(unsafe_code, reason = "taking ownership of freshly opened file fd")]
+            // SAFETY: `fd >= 0` was returned by `openat` with exclusive ownership.
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            if write {
+                let kind = statx_kind(owned.as_raw_fd(), c"", AT_EMPTY_PATH, op, display)?;
+                if kind != FileKind::File {
+                    return Err(FsError::Io {
+                        op,
+                        path: display.to_owned(),
+                        reason: IoReason::NotAFile,
+                        text: "write target is not a regular file".to_owned(),
+                    });
+                }
+            }
+            Ok(owned)
+        }
+        Err(err) if write && err.raw_os_error() == Some(ENXIO) => Err(FsError::Io {
+            op,
+            path: display.to_owned(),
+            reason: IoReason::NotAFile,
+            text: "write target is a non-regular file (FIFO without reader)".to_owned(),
+        }),
+        Err(err) => Err(map_openat_err(dir_fd, c_name, op, display, &err)),
+    }
+}
+
+pub(super) fn stat_no_follow_cstr(
+    dir_fd: RawFd,
+    c_name: &CStr,
+    op: &'static str,
+    display: &str,
+) -> Result<EntryStat, FsError> {
+    let kind = statx_kind(dir_fd, c_name, AT_SYMLINK_NOFOLLOW, op, display)?;
+    Ok(EntryStat { kind })
 }
 
 pub(super) fn mkdir_at_cstr(

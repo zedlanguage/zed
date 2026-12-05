@@ -58,7 +58,7 @@
        id="text2"><tspan
          sodipodi:role="line"
          id="tspan1"
-         style="font-style:normal;font-variant:normal;font-weight:normal;font-stretch:normal;font-size:17.6389px;line-height:7.3114px;font-family:'Anthropic Sans Web';-inkscape-font-specification:'Anthropic Sans Web';fill:#000000;fill-opacity:1;stroke:none;stroke-width:1.62594px"
+         style="font-style:normal;font-variant:normal;font-weight:normal;font-stretch:normal;font-size:17.6389px;line-height:7.3114px;font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;-inkscape-font-specification:sans-serif;fill:#000000;fill-opacity:1;stroke:none;stroke-width:1.62594px"
          x="125.60647"
          y="141.0262">The</tspan></text>
     <g
@@ -78,7 +78,7 @@
          inkscape:transform-center-y="-1.9793972"><tspan
            sodipodi:role="line"
            id="tspan1-2"
-           style="font-style:normal;font-variant:normal;font-weight:normal;font-stretch:normal;font-family:'Anthropic Sans Web';-inkscape-font-specification:'Anthropic Sans Web';fill:#000000;fill-opacity:1;stroke:none;stroke-width:1.62594px"
+           style="font-style:normal;font-variant:normal;font-weight:normal;font-stretch:normal;font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;-inkscape-font-specification:sans-serif;fill:#000000;fill-opacity:1;stroke:none;stroke-width:1.62594px"
            x="210.48392"
            y="152.07939">ed</tspan></text>
     </g>
@@ -92,7 +92,7 @@
        inkscape:transform-center-y="-1.018995"><tspan
          sodipodi:role="line"
          id="tspan1-2-2"
-         style="font-style:normal;font-variant:normal;font-weight:normal;font-stretch:normal;font-size:17.6389px;line-height:7.31145px;font-family:'Anthropic Sans Web';-inkscape-font-specification:'Anthropic Sans Web';fill:#000000;fill-opacity:1;stroke:none;stroke-width:0.837047px"
+         style="font-style:normal;font-variant:normal;font-weight:normal;font-stretch:normal;font-size:17.6389px;line-height:7.31145px;font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;-inkscape-font-specification:sans-serif;fill:#000000;fill-opacity:1;stroke:none;stroke-width:0.837047px"
          x="175.79028"
          y="171.72919">Programming Language</tspan></text>
   </g>

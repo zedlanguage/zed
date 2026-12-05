@@ -635,7 +635,7 @@ fn threefish256_kat_seeded_random_and_structured_log_sanitization() -> TestResul
     let lines: Vec<&str> = std::str::from_utf8(&wire)?.lines().collect();
     let exp_l = vec![
         "root root msg",
-        "1.2 one\\n0 forged\\x1b[31m\\t\\r\\0\\\\\\u{0007}\\u{202e}",
+        "1.2 one\\n0 forged\\u{001b}[31m\\t\\r\\0\\\\\\u{0007}\\u{202e}",
         "2.1 two",
     ];
     assert_eq!(lines, exp_l);

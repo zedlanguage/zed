@@ -4,7 +4,9 @@
 
 mod registry;
 mod types;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod unix_pipes;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod unix_proc;
 
 use std::io::Write;
@@ -225,22 +227,26 @@ impl ProcHost {
         };
         let mut child = self.spawn(spec)?;
         let start_ns = crate::port_cap::read_linux_monotonic_ns().unwrap_or(0);
-        if let Some(input) = stdin_bytes {
-            child.write_and_close_stdin(input)?;
-        } else {
+        let stdin_slice = stdin_bytes.unwrap_or(&[]);
+        let stdin_pipe = if stdin_slice.is_empty() {
             child.stdin.take();
-        }
+            None
+        } else {
+            child.stdin.take()
+        };
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        match unix_proc::capture_pipes_bounded(
-            stdout_pipe,
-            stderr_pipe,
+        match unix_pipes::capture_pipes_bounded(unix_pipes::CapturePipes {
+            stdin: stdin_pipe,
+            stdin_bytes: stdin_slice,
+            stdout: stdout_pipe,
+            stderr: stderr_pipe,
             budget,
             start_ns,
-            spec.timeout_ns,
-            &spec.executable,
-        )? {
-            unix_proc::CaptureOutcome::Done { stdout, stderr } => {
+            timeout_ns: spec.timeout_ns,
+            target: &spec.executable,
+        })? {
+            unix_pipes::CaptureOutcome::Done { stdout, stderr } => {
                 let status = if let Some(limit) = spec.timeout_ns {
                     match map_proc_res(
                         unix_proc::wait_pid_with_deadline(child.pid, start_ns, limit),
@@ -266,7 +272,7 @@ impl ProcHost {
                     status,
                 })
             }
-            unix_proc::CaptureOutcome::TimedOut { stdout, stderr } => {
+            unix_pipes::CaptureOutcome::TimedOut { stdout, stderr } => {
                 let _ = child.stop();
                 Ok(RunOutput {
                     stdout,
@@ -274,7 +280,7 @@ impl ProcHost {
                     status: ProcStatus::Timeout,
                 })
             }
-            unix_proc::CaptureOutcome::BudgetExceeded { bytes, limit } => {
+            unix_pipes::CaptureOutcome::BudgetExceeded { bytes, limit } => {
                 let _ = child.stop();
                 Err(ProcError::BudgetExceeded { bytes, limit })
             }

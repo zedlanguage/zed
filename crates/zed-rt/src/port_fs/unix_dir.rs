@@ -19,6 +19,7 @@ struct LinuxDirent64 {
 }
 
 const _: () = {
+    assert!(std::mem::size_of::<usize>() == 8);
     assert!(std::mem::offset_of!(LinuxDirent64, d_name) == 19);
 };
 

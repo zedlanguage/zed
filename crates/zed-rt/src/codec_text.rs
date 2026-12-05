@@ -341,6 +341,50 @@ pub(crate) fn check_text_reserve(
     Ok(())
 }
 
+/// Reserves up to `hint` bytes in `out` capped to any remaining `heap` budget,
+/// returning the effective cumulative `out.len()` byte ceiling.
+pub(crate) fn reserve_text_bounded(
+    heap: Option<&RtHeap>,
+    out: &mut String,
+    hint: usize,
+    pos: TextPosition,
+    layer: &'static str,
+) -> Result<Option<usize>, TextCodecError> {
+    let limit = heap.and_then(RtHeap::remaining_budget);
+    let reserve = limit.map_or(hint, |lim| hint.min(lim.saturating_sub(out.len())));
+    if reserve > 0 && out.try_reserve(reserve).is_err() {
+        return Err(TextCodecError::BudgetExceeded {
+            pos,
+            layer,
+            requested: out.len().saturating_add(reserve),
+        });
+    }
+    Ok(limit)
+}
+
+/// Enforces `out.len() + ch.len_utf8() <= limit` before appending `ch` into `out`.
+#[inline]
+pub(crate) fn push_char_budgeted(
+    out: &mut String,
+    ch: char,
+    limit: Option<usize>,
+    pos: TextPosition,
+    layer: &'static str,
+) -> Result<(), TextCodecError> {
+    let next_len = out.len().saturating_add(ch.len_utf8());
+    if let Some(max_bytes) = limit
+        && next_len > max_bytes
+    {
+        return Err(TextCodecError::BudgetExceeded {
+            pos,
+            layer,
+            requested: next_len,
+        });
+    }
+    out.push(ch);
+    Ok(())
+}
+
 fn release_all_owned(heap: &mut RtHeap, mut items: Vec<OwnedWord>) {
     for item in items.drain(..) {
         let _ = heap.release(item);

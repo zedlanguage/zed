@@ -9,7 +9,8 @@ use crate::codec_text::{PosTracker, TextCodecError, TextPosition, check_text_res
 use crate::heap::RtHeap;
 
 /// Returns `true` iff `ch` must be escaped by canonical `escaped()` (`\\`, C0/C1 controls,
-/// DEL, Unicode bidi overrides/embeddings/isolates, and Unicode noncharacters).
+/// DEL, Unicode line/paragraph separators `U+2028`/`U+2029`, Unicode bidi overrides/
+/// embeddings/isolates, and Unicode noncharacters).
 #[must_use]
 pub const fn needs_escape(ch: char) -> bool {
     let u = ch as u32;
@@ -17,7 +18,7 @@ pub const fn needs_escape(ch: char) -> bool {
         || u < 0x20
         || u == 0x7F
         || (u >= 0x80 && u <= 0x9F)
-        || (u >= 0x202A && u <= 0x202E)
+        || (u >= 0x2028 && u <= 0x202E)
         || (u >= 0x2066 && u <= 0x2069)
         || (u >= 0xFDD0 && u <= 0xFDEF)
         || (u & 0xFFFF) >= 0xFFFE

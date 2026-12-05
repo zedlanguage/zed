@@ -295,7 +295,7 @@ pub(crate) fn run_task_with(
             let crates = check_workspace_dag(root)?;
             let plan = check_plan_dag(root)?;
             println!(
-                "check-dag OK: {crates} workspace crates (5-layer acyclic DAG, 0 dylibs, 0 interior-mutability exemptions); plan_dag.md has {} rows ({} done, {} verified, {} verifying, {} active, {} ready, 0 cycles, 0 redundant edges) and {} module sub-DAGs ({} sub-nodes, {} done, 0 cycles, 0 redundant edges)",
+                "check-dag OK: {crates} workspace crates (6-layer acyclic DAG, 0 dylibs, 0 interior-mutability exemptions); plan_dag.md has {} rows ({} done, {} verified, {} verifying, {} active, {} ready, 0 cycles, 0 redundant edges) and {} module sub-DAGs ({} sub-nodes, {} done, 0 cycles, 0 redundant edges)",
                 plan.total,
                 plan.done,
                 plan.verified,

@@ -425,22 +425,27 @@ pub(crate) fn write_durable_to_dyn(
         .map_err(|err| map_os_io("fs.write", target, &err))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const CLOCK_MONOTONIC: std::ffi::c_int = 1;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const CLOCK_BOOTTIME: std::ffi::c_int = 7;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[repr(C)]
 struct LinuxTimespec {
     tv_sec: i64,
-    tv_nsec: std::ffi::c_long,
+    tv_nsec: i64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const _: () = {
+    assert!(std::mem::size_of::<LinuxTimespec>() == 16);
+};
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[expect(
     unsafe_code,
-    reason = "declaring standard POSIX clock_gettime symbol on Linux"
+    reason = "declaring standard POSIX clock_gettime symbol on 64-bit Linux"
 )]
 unsafe extern "C" {
     fn clock_gettime(clk_id: std::ffi::c_int, tp: *mut LinuxTimespec) -> std::ffi::c_int;
@@ -457,7 +462,7 @@ pub(crate) fn parse_boottime_ns(rc: i32, tv_sec: i64, tv_nsec: i64) -> Option<u6
         .checked_add(tv_nsec as u64)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn read_linux_clock_ns(clk_id: std::ffi::c_int) -> Option<u64> {
     let mut ts = LinuxTimespec {
         tv_sec: 0,
@@ -465,21 +470,27 @@ fn read_linux_clock_ns(clk_id: std::ffi::c_int) -> Option<u64> {
     };
     #[expect(
         unsafe_code,
-        reason = "querying Linux clock_gettime into initialized stack timespec"
+        reason = "querying 64-bit Linux clock_gettime into initialized stack timespec"
     )]
-    // SAFETY: `ts` is a valid, aligned `LinuxTimespec` written exclusively by Linux `clock_gettime`.
+    // SAFETY: `ts` is a valid, aligned 16-byte `LinuxTimespec` written exclusively by Linux `clock_gettime`.
     let rc = unsafe { clock_gettime(clk_id, &raw mut ts) };
     parse_boottime_ns(rc, ts.tv_sec, ts.tv_nsec)
 }
 
 /// Reads Linux `CLOCK_BOOTTIME` (monotonic across suspend per `design/03-06 §§6.4, 6.7`).
-#[cfg(target_os = "linux")]
 pub(crate) fn read_linux_boottime_ns() -> Option<u64> {
-    read_linux_clock_ns(CLOCK_BOOTTIME)
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        read_linux_clock_ns(CLOCK_BOOTTIME)
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    {
+        None
+    }
 }
 
 /// Reads Linux `CLOCK_MONOTONIC` (running-time timer per `design/03-06 §6.5`).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) fn read_linux_monotonic_ns() -> Option<u64> {
     read_linux_clock_ns(CLOCK_MONOTONIC)
 }

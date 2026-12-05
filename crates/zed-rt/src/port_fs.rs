@@ -7,9 +7,9 @@
 //! escapes fail closed with [`FsError::PermissionDenied`].
 
 mod types;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod unix_at;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod unix_dir;
 
 use std::ffi::{CStr, CString};

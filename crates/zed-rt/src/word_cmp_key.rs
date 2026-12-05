@@ -4,15 +4,14 @@
 //! arrays, persistent vectors, records, maps, sets, or tagged atom payloads — via an
 //! iterative `O(V + E)` DAG walk with a visited set so shared DAGs never blow up.
 
-use std::collections::HashSet;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{Hash, Hasher};
 
 use crate::heap::{ObjTag, RtError, RtHeap};
 use crate::word::{Word, tag};
 
 /// Deterministic lookup-only pointer/address hasher (`O(1)` DAG memoization; never iterated).
 #[derive(Default)]
-pub(crate) struct PtrHasher(u64);
+struct PtrHasher(u64);
 
 impl Hasher for PtrHasher {
     #[inline]
@@ -28,7 +27,84 @@ impl Hasher for PtrHasher {
     }
 }
 
-pub(crate) type PtrSet<T> = HashSet<T, BuildHasherDefault<PtrHasher>>;
+fn hash_key<T: Hash>(key: &T) -> usize {
+    let mut h = PtrHasher(0);
+    key.hash(&mut h);
+    let x = h.finish();
+    (x ^ (x >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd) as usize
+}
+
+/// Deterministic zero-dependency open-addressed set for `O(1)` DAG visited/memo lookups
+/// (never iterated; keeps `zed-rt` standalone with deterministic hashing).
+pub(crate) struct PtrSet<T> {
+    slots: Vec<Option<T>>,
+    len: usize,
+}
+
+impl<T> Default for PtrSet<T> {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+}
+
+impl<T: Copy + Eq + Hash> PtrSet<T> {
+    #[inline]
+    pub(crate) fn contains(&self, key: &T) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = hash_key(key) & mask;
+        loop {
+            match self.slots[idx] {
+                Some(ref k) if k == key => return true,
+                Some(_) => idx = (idx + 1) & mask,
+                None => return false,
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, key: T) -> bool {
+        if self.len.saturating_mul(10) >= self.slots.len().saturating_mul(7) {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = hash_key(&key) & mask;
+        loop {
+            match self.slots[idx] {
+                Some(ref k) if *k == key => return false,
+                Some(_) => idx = (idx + 1) & mask,
+                None => {
+                    self.slots[idx] = Some(key);
+                    self.len += 1;
+                    return true;
+                }
+            }
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            16
+        } else {
+            self.slots.len() * 2
+        };
+        let mut next = vec![None; new_cap];
+        let mask = new_cap - 1;
+        for entry in self.slots.drain(..).flatten() {
+            let mut idx = hash_key(&entry) & mask;
+            while next[idx].is_some() {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = Some(entry);
+        }
+        self.slots = next;
+    }
+}
 
 pub(crate) fn tag_rank(word: Word, heap_tag: Option<ObjTag>) -> u8 {
     match word.tag {

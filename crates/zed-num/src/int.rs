@@ -1,5 +1,5 @@
 //! Exact unbounded integers (`int` in Zed) with an inline `i64` small-value
-//! representation that promotes seamlessly to `num_bigint::BigInt` on overflow.
+//! representation that promotes to `BigInt` on overflow.
 
 use std::cmp::Ordering;
 use std::fmt;

@@ -9,7 +9,7 @@ use crate::codec_text::unicode_stream::{
     Utf8StreamDecoder, Utf16StreamDecoder, Utf32StreamDecoder,
 };
 use crate::codec_text::{
-    InvalidMode, PosTracker, TextCodecError, TextPosition, check_text_reserve,
+    InvalidMode, PosTracker, TextCodecError, TextPosition, push_char_budgeted, reserve_text_bounded,
 };
 use crate::heap::RtHeap;
 
@@ -140,7 +140,7 @@ pub fn decode_utf16_units(
     out: &mut String,
 ) -> Result<usize, TextCodecError> {
     let start = out.len();
-    check_text_reserve(
+    let limit = reserve_text_bounded(
         heap,
         out,
         units.len(),
@@ -149,50 +149,55 @@ pub fn decode_utf16_units(
     )?;
     let mut pos = PosTracker::new(base_offset);
     let mut i = 0usize;
-    while i < units.len() {
-        let u = units[i];
-        if (0xD800..=0xDBFF).contains(&u) {
-            if let Some(&lo) = units.get(i + 1)
-                && (0xDC00..=0xDFFF).contains(&lo)
-            {
-                let cp = 0x10000 + ((u32::from(u - 0xD800) << 10) | u32::from(lo - 0xDC00));
-                if let Some(ch) = char::from_u32(cp) {
-                    out.push(ch);
-                    pos.advance_char(ch, 2);
+    let res: Result<(), TextCodecError> = (|| {
+        while i < units.len() {
+            let u = units[i];
+            if (0xD800..=0xDBFF).contains(&u) {
+                if let Some(&lo) = units.get(i + 1)
+                    && (0xDC00..=0xDFFF).contains(&lo)
+                {
+                    let cp = 0x10000 + ((u32::from(u - 0xD800) << 10) | u32::from(lo - 0xDC00));
+                    if let Some(ch) = char::from_u32(cp) {
+                        push_char_budgeted(out, ch, limit, pos.current(), "utf16Units")?;
+                        pos.advance_char(ch, 2);
+                    }
+                    i += 2;
+                    continue;
                 }
-                i += 2;
-                continue;
+                if mode == InvalidMode::Strict {
+                    return Err(TextCodecError::BadEncoding {
+                        pos: pos.current(),
+                        layer: "utf16Units",
+                        why: "unpaired UTF-16 high surrogate",
+                    });
+                }
+                push_char_budgeted(out, '\u{FFFD}', limit, pos.current(), "utf16Units")?;
+                pos.advance_char('\u{FFFD}', 1);
+                i += 1;
+            } else if (0xDC00..=0xDFFF).contains(&u) {
+                if mode == InvalidMode::Strict {
+                    return Err(TextCodecError::BadEncoding {
+                        pos: pos.current(),
+                        layer: "utf16Units",
+                        why: "unpaired UTF-16 low surrogate",
+                    });
+                }
+                push_char_budgeted(out, '\u{FFFD}', limit, pos.current(), "utf16Units")?;
+                pos.advance_char('\u{FFFD}', 1);
+                i += 1;
+            } else {
+                if let Some(ch) = char::from_u32(u32::from(u)) {
+                    push_char_budgeted(out, ch, limit, pos.current(), "utf16Units")?;
+                    pos.advance_char(ch, 1);
+                }
+                i += 1;
             }
-            if mode == InvalidMode::Strict {
-                out.truncate(start);
-                return Err(TextCodecError::BadEncoding {
-                    pos: pos.current(),
-                    layer: "utf16Units",
-                    why: "unpaired UTF-16 high surrogate",
-                });
-            }
-            out.push('\u{FFFD}');
-            pos.advance_char('\u{FFFD}', 1);
-            i += 1;
-        } else if (0xDC00..=0xDFFF).contains(&u) {
-            if mode == InvalidMode::Strict {
-                out.truncate(start);
-                return Err(TextCodecError::BadEncoding {
-                    pos: pos.current(),
-                    layer: "utf16Units",
-                    why: "unpaired UTF-16 low surrogate",
-                });
-            }
-            out.push('\u{FFFD}');
-            pos.advance_char('\u{FFFD}', 1);
-            i += 1;
-        } else {
-            if let Some(ch) = char::from_u32(u32::from(u)) {
-                out.push(ch);
-                pos.advance_char(ch, 1);
-            }
-            i += 1;
         }
+        Ok(())
+    })();
+    if let Err(err) = res {
+        out.truncate(start);
+        return Err(err);
     }
     Ok(out.len() - start)
 }

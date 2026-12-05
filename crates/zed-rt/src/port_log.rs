@@ -198,9 +198,9 @@ impl LogClock {
                 let wall_ns = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
                 let monotonic_ns = crate::port_cap::read_linux_boottime_ns().unwrap_or(0);
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
                 let monotonic_ns = wall_ns;
                 ClockReading {
                     wall_ns,
@@ -239,36 +239,13 @@ pub struct LogEntry {
     pub discarded: bool,
 }
 
-fn is_bidi_or_line_sep(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0080}'..='\u{009F}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-    )
-}
-
-/// Appends `escaped()` sanitization of `raw` into `out`, neutralizing newlines,
-/// C0/C1 control codes, ANSI ESC (`0x1B`), DEL, Unicode line separators, and BiDi
-/// overrides so untrusted text can never smuggle forged log lines or terminal escapes.
+/// Appends canonical `escaped()` sanitization of `raw` into `out` by delegating
+/// directly to [`crate::codec_text::escape::encode_escaped`], neutralizing newlines,
+/// C0/C1 control codes, ANSI ESC (`0x1B`), DEL, Unicode line/paragraph separators
+/// (`U+2028`/`U+2029`), BiDi overrides, and Unicode noncharacters.
 pub fn escape_log_text(raw: &str, out: &mut String) {
     out.reserve(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
-            '\x1b' => out.push_str("\\x1b"),
-            c if c.is_control() || is_bidi_or_line_sep(c) => {
-                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
+    crate::codec_text::escape::encode_escaped(raw, out);
 }
 
 /// Returns a newly allocated sanitized string produced by [`escape_log_text`].

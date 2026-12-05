@@ -321,7 +321,7 @@ fn mock_port_host_all_eight_doubles_and_capability_checks() -> TestRes {
     host.log_message(LogKeypath::new(vec![1, 0]), "first\x1b[31m")?;
     let entries = host.logger_mut().drain_entries();
     assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].rendered, "1.0 first\\x1b[31m\n");
+    assert_eq!(entries[0].rendered, "1.0 first\\u{001b}[31m\n");
     assert_eq!(entries[1].rendered, "2.1 second\\nforged\n");
 
     let (idx0, draw0) = host.draw_random(&[1, 2], 16);
