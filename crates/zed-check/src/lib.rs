@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ad;
+pub mod algebras;
 mod atom_bubble;
 pub mod block_check;
 pub mod call_bound;
@@ -98,6 +99,17 @@ pub use ad::{
     E_AD_TANGENT_MISMATCH, E_AD_UNIT_MISMATCH, JvpCheckRequest, JvpTypedCall, JvpUnitMode,
     JvpUnitReport, check_jvp_call, check_jvp_shapes, check_jvp_units, check_unit_jvp_calls,
     classify_differentiability, jvp_curried_type, tangent_space_type,
+};
+pub use algebras::{
+    AlgebraBinOp, AlgebraFlags, AlgebraType, AlgebraUnaryOp, AstAlgebraCheckReport, AstBindingType,
+    CdInt, CdRat, DivisionAlgebraKind, E_ALG_CARRIER_MISMATCH, E_ALG_FLOAT_LAW_REASSOC,
+    E_ALG_INT_DOMAIN, E_ALG_INVALID_OP, E_ALG_NONASSOC_REDUCTION, E_ALG_NONCOMMUTATIVE_DIV,
+    E_ALG_REAL_DOMAIN_NO_COMPLEX, E_ALG_UNIT_MISMATCH, ElementaryCallResult, ElementaryFn,
+    ExactIntOp, HurwitzCheck, ReductionDecision, ReductionKind, ReductionOp, ScalarCarrier,
+    algebra_flags, check_algebra_binary, check_algebra_unary, check_ast_algebras,
+    check_component_units, check_elementary_call, check_exact_int_domain_call,
+    check_reassociation_allowed, check_reduction_op, embed_same_carrier, exact_ilog, exact_ilog2,
+    exact_iroot, exact_isqrt, verify_hurwitz_int, verify_hurwitz_rat,
 };
 pub use atom_bubble::AtomBubblePolicy;
 pub use block_check::{

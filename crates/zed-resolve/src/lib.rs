@@ -85,11 +85,12 @@ pub use prelude::{
     STANDARD_PRELUDE_TYPES, ScopeStack,
 };
 pub use prelude_load::{
-    EMBEDDED_PRELUDE_CODEC_BIN_SOURCE, EMBEDDED_PRELUDE_CODEC_SOURCE, EMBEDDED_PRELUDE_CORE_SOURCE,
-    EMBEDDED_PRELUDE_EXPORT_NAMES, EMBEDDED_PRELUDE_MATH_SOURCE, EMBEDDED_PRELUDE_STRUCT_NAMES,
-    EMBEDDED_PRELUDE_UNITS, EmbeddedPreludeUnit, LoadedPrelude, PreludeUnitData,
-    compute_embedded_prelude_hash, compute_prelude_bundle_hash, load_embedded_prelude,
-    load_prelude_units,
+    EMBEDDED_PRELUDE_ALGEBRAS_SOURCE, EMBEDDED_PRELUDE_CODEC_BIN_SOURCE,
+    EMBEDDED_PRELUDE_CODEC_SOURCE, EMBEDDED_PRELUDE_CODEC_TEXT_SOURCE,
+    EMBEDDED_PRELUDE_CORE_SOURCE, EMBEDDED_PRELUDE_EXPORT_NAMES, EMBEDDED_PRELUDE_MATH_SOURCE,
+    EMBEDDED_PRELUDE_STRUCT_NAMES, EMBEDDED_PRELUDE_UNITS, EmbeddedPreludeUnit, LoadedPrelude,
+    PreludeUnitData, compute_embedded_prelude_hash, compute_prelude_bundle_hash,
+    load_embedded_prelude, load_prelude_units,
 };
 pub use scopes::LexicalEnv;
 pub use units::{

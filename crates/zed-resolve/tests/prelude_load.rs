@@ -16,10 +16,11 @@ use zed_syntax::parse_module;
 fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     let mut interner = StringInterner::new();
     let loaded = load_embedded_prelude(&mut interner, 100);
-    assert_eq!(loaded.units.len(), 5);
+    assert_eq!(loaded.units.len(), 6);
     assert_eq!(loaded.units[2].dotted, "prelude.codec");
     assert_eq!(loaded.units[3].dotted, "prelude.codec_bin");
     assert_eq!(loaded.units[4].dotted, "prelude.codec_text");
+    assert_eq!(loaded.units[5].dotted, "prelude.algebras");
     for u in &loaded.units {
         assert!(
             u.parsed.errors.is_empty(),
@@ -43,6 +44,17 @@ fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     let codec_rank_min = interner.intern("codec_rank_min");
     let bin_width_bytes = interner.intern("bin_width_bytes");
     let text_endian_tag = interner.intern("text_endian_tag");
+    let alg_f_sqrt = interner.intern("alg_f_sqrt");
+    let complex_ty = interner.intern("Complex");
+    let quat_ty = interner.intern("Quat");
+    let oct_ty = interner.intern("Oct");
+    let complex_f64 = interner.intern("ComplexF64");
+    let quat_int = interner.intern("QuatInt");
+    let oct_f64 = interner.intern("OctF64");
+    let conj_fn = interner.intern("conj");
+    let csqrt_fn = interner.intern("csqrt");
+    let isqrt_fn = interner.intern("isqrt");
+    let hypot_fn = interner.intern("hypot");
     let clamp = interner.intern("clamp");
     let ordering = interner.intern("Ordering");
     let pair = interner.intern("Pair");
@@ -67,6 +79,17 @@ fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     assert!(!loaded.contains_public_value(codec_rank_min));
     assert!(!loaded.contains_public_value(bin_width_bytes));
     assert!(!loaded.contains_public_value(text_endian_tag));
+    assert!(!loaded.contains_public_value(alg_f_sqrt));
+    assert!(loaded.contains_public_value(conj_fn));
+    assert!(loaded.contains_public_value(csqrt_fn));
+    assert!(loaded.contains_public_value(isqrt_fn));
+    assert!(loaded.contains_public_value(hypot_fn));
+    assert!(loaded.contains_public_type(complex_ty));
+    assert!(loaded.contains_public_type(quat_ty));
+    assert!(loaded.contains_public_type(oct_ty));
+    assert!(loaded.contains_public_struct(complex_f64));
+    assert!(loaded.contains_public_struct(quat_int));
+    assert!(loaded.contains_public_struct(oct_f64));
     assert!(loaded.contains_public_value(clamp));
     assert!(loaded.contains_public_value(codec_meet));
     assert!(loaded.contains_public_value(bin_u32));
@@ -90,7 +113,19 @@ fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     assert!(loaded.contains_public_struct(codec_layer));
     assert!(!loaded.contains_public_value(pair));
     assert!(!loaded.contains_public_value(codec_layer));
-    assert_eq!(EMBEDDED_PRELUDE_STRUCT_NAMES, &["CodecLayer", "Pair"]);
+    assert_eq!(
+        EMBEDDED_PRELUDE_STRUCT_NAMES,
+        &[
+            "CodecLayer",
+            "ComplexF64",
+            "ComplexInt",
+            "OctF64",
+            "OctInt",
+            "Pair",
+            "QuatF64",
+            "QuatInt",
+        ]
+    );
     assert!(
         zed_resolve::EMBEDDED_PRELUDE_TYPE_NAMES
             .windows(2)

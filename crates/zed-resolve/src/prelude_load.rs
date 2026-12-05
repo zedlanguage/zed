@@ -35,6 +35,10 @@ pub const EMBEDDED_PRELUDE_CODEC_BIN_SOURCE: &str =
 pub const EMBEDDED_PRELUDE_CODEC_TEXT_SOURCE: &str =
     include_str!("../../../zed/prelude/codec_text.zed");
 
+/// Embedded source of `zed/prelude/algebras.zed`.
+pub const EMBEDDED_PRELUDE_ALGEBRAS_SOURCE: &str =
+    include_str!("../../../zed/prelude/algebras.zed");
+
 /// One compile-time embedded prelude unit descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EmbeddedPreludeUnit {
@@ -72,6 +76,11 @@ pub const EMBEDDED_PRELUDE_UNITS: &[EmbeddedPreludeUnit] = &[
         path: &["prelude", "codec_text"],
         dotted: "prelude.codec_text",
         source: EMBEDDED_PRELUDE_CODEC_TEXT_SOURCE,
+    },
+    EmbeddedPreludeUnit {
+        path: &["prelude", "algebras"],
+        dotted: "prelude.algebras",
+        source: EMBEDDED_PRELUDE_ALGEBRAS_SOURCE,
     },
 ];
 

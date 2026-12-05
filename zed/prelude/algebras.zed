@@ -1,0 +1,829 @@
+// Hurwitz normed division algebras (`T`, `complex(T)`, `quat(T)`, `oct(T)`)
+// via Cayley-Dickson doubling, exact integer roots/logs, cancellation-safe
+// scalar primitives, and C99 principal-branch complex elementary functions
+// (`design/04-type-system-and-verification/05-numerics-and-approx.md §8.1`).
+
+type Complex(positional T) = { c_re: T, c_im: T };
+type Quat(positional T) = { q_lo: Complex(T), q_hi: Complex(T) };
+type Oct(positional T) = { o_lo: Quat(T), o_hi: Quat(T) };
+
+struct ComplexInt {
+    alg_tag: #complexInt = #complexInt,
+    c_re: int,
+    c_im: int,
+}
+
+struct ComplexF64 {
+    alg_tag: #complexF64 = #complexF64,
+    c_re: f64,
+    c_im: f64,
+}
+
+struct QuatInt {
+    alg_tag: #quatInt = #quatInt,
+    q_lo: ComplexInt,
+    q_hi: ComplexInt,
+}
+
+struct QuatF64 {
+    alg_tag: #quatF64 = #quatF64,
+    q_lo: ComplexF64,
+    q_hi: ComplexF64,
+}
+
+struct OctInt {
+    alg_tag: #octInt = #octInt,
+    o_lo: QuatInt,
+    o_hi: QuatInt,
+}
+
+struct OctF64 {
+    alg_tag: #octF64 = #octF64,
+    o_lo: QuatF64,
+    o_hi: QuatF64,
+}
+
+// --- Private pure scalar helpers (strictly local to prelude.algebras) ---
+
+local alg_f_abs(x: f64) -> f64 = if x < 0.0 { -x } else { x };
+
+local alg_f_sqrt_newton(m: f64, g: f64, steps: int) -> f64 =
+    if steps <= 0 {
+        g
+    } else {
+        alg_f_sqrt_newton(m, 0.5 * (g + m / g), steps - 1)
+    };
+
+local alg_f_sqrt_scale(m: f64, s: f64) -> f64 =
+    if m >= 16777216.0 {
+        alg_f_sqrt_scale(m * 0.000000059604644775390625, s * 4096.0)
+    } else if m < 0.000000059604644775390625 {
+        alg_f_sqrt_scale(m * 16777216.0, s * 0.000244140625)
+    } else if m >= 4.0 {
+        alg_f_sqrt_scale(m * 0.25, s * 2.0)
+    } else if m < 0.25 {
+        alg_f_sqrt_scale(m * 4.0, s * 0.5)
+    } else {
+        alg_f_sqrt_newton(m, 1.0, 10) * s
+    };
+
+local alg_f_sqrt(x: f64) -> f64 =
+    if x != x {
+        x
+    } else if x < 0.0 {
+        0.0 / 0.0
+    } else if x == 0.0 || x == 1.0 / 0.0 {
+        x
+    } else {
+        alg_f_sqrt_scale(x, 1.0)
+    };
+
+local alg_f_scale_pow2(v: f64, k: int) -> f64 =
+    if k == 0 {
+        v
+    } else if k >= 24 {
+        alg_f_scale_pow2(v * 16777216.0, k - 24)
+    } else if k <= -24 {
+        alg_f_scale_pow2(v * 0.000000059604644775390625, k + 24)
+    } else if k > 0 {
+        alg_f_scale_pow2(v * 2.0, k - 1)
+    } else {
+        alg_f_scale_pow2(v * 0.5, k + 1)
+    };
+
+local alg_f_exp_reduce(x: f64, k: int) -> f64 = {
+    ln2 = 0.6931471805599453;
+    half_ln2 = 0.34657359027997264;
+    if x > 11.090354888959125 {
+        alg_f_exp_reduce(x - 11.090354888959125, k + 16)
+    } else if x < -11.090354888959125 {
+        alg_f_exp_reduce(x + 11.090354888959125, k - 16)
+    } else if x > half_ln2 {
+        alg_f_exp_reduce(x - ln2, k + 1)
+    } else if x < -half_ln2 {
+        alg_f_exp_reduce(x + ln2, k - 1)
+    } else {
+        p = 1.0 + x * (
+            1.0 + x * (
+                0.5 + x * (
+                    0.16666666666666666 + x * (
+                        0.041666666666666664 + x * (
+                            0.008333333333333333 + x * (
+                                0.001388888888888889 + x * (
+                                    0.0001984126984126984 + x * (
+                                        0.0000248015873015873 + x * (
+                                            0.0000027557319223985893 + x * (
+                                                0.0000002755731922398589 + x * (
+                                                    0.00000002505210838544172 + x * 0.00000000208767569878681
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        );
+        alg_f_scale_pow2(p, k)
+    }
+};
+
+local alg_f_exp(x: f64) -> f64 =
+    if x != x {
+        x
+    } else if x > 709.78 {
+        1.0 / 0.0
+    } else if x < -745.0 {
+        0.0
+    } else {
+        alg_f_exp_reduce(x, 0)
+    };
+
+local alg_f_ln_reduce(m: f64, k: f64) -> f64 =
+    if m >= 16777216.0 {
+        alg_f_ln_reduce(m * 0.000000059604644775390625, k + 24.0)
+    } else if m < 0.000000059604644775390625 {
+        alg_f_ln_reduce(m * 16777216.0, k - 24.0)
+    } else if m >= 1.4142135623730951 {
+        alg_f_ln_reduce(m * 0.5, k + 1.0)
+    } else if m < 0.7071067811865476 {
+        alg_f_ln_reduce(m * 2.0, k - 1.0)
+    } else {
+        t = (m - 1.0) / (m + 1.0);
+        t2 = t * t;
+        poly = 1.0 + t2 * (
+            0.3333333333333333 + t2 * (
+                0.2 + t2 * (
+                    0.14285714285714285 + t2 * (
+                        0.1111111111111111 + t2 * (
+                            0.09090909090909091 + t2 * (
+                                0.07692307692307693 + t2 * 0.06666666666666667
+                            )
+                        )
+                    )
+                )
+            )
+        );
+        2.0 * t * poly + k * 0.6931471805599453
+    };
+
+local alg_f_ln(x: f64) -> f64 =
+    if x != x {
+        x
+    } else if x < 0.0 {
+        0.0 / 0.0
+    } else if x == 0.0 {
+        -1.0 / 0.0
+    } else if x == 1.0 / 0.0 {
+        x
+    } else {
+        alg_f_ln_reduce(x, 0.0)
+    };
+
+local alg_f_tau_scale(ax: f64, step: f64) -> f64 =
+    if step <= ax * 0.5 {
+        alg_f_tau_scale(ax, step * 2.0)
+    } else {
+        step
+    };
+
+local alg_f_tau_rem(ax: f64, step: f64, tau: f64) -> f64 =
+    if ax < tau {
+        ax
+    } else if step < tau {
+        0.0
+    } else if ax >= step {
+        next = ax - step;
+        if next == ax {
+            0.0
+        } else {
+            alg_f_tau_rem(next, step * 0.5, tau)
+        }
+    } else {
+        alg_f_tau_rem(ax, step * 0.5, tau)
+    };
+
+local alg_f_wrap_pi_pos(ax: f64) -> f64 = {
+    pi = 3.141592653589793;
+    tau = 6.283185307179586;
+    if ax <= pi {
+        ax
+    } else {
+        rem = alg_f_tau_rem(ax, alg_f_tau_scale(ax, tau), tau);
+        if rem > pi { rem - tau } else { rem }
+    }
+};
+
+local alg_f_wrap_pi(x: f64) -> f64 =
+    if x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0 {
+        0.0 / 0.0
+    } else if x < 0.0 {
+        -alg_f_wrap_pi_pos(-x)
+    } else {
+        alg_f_wrap_pi_pos(x)
+    };
+
+local alg_f_sin_poly(x: f64) -> f64 = {
+    x2 = x * x;
+    x * (
+        1.0 + x2 * (
+            -0.16666666666666666 + x2 * (
+                0.008333333333333333 + x2 * (
+                    -0.0001984126984126984 + x2 * (
+                        0.0000027557319223985893 + x2 * (
+                            -0.00000002505210838544172 + x2 * 0.00000000016059043836821613
+                        )
+                    )
+                )
+            )
+        )
+    )
+};
+
+local alg_f_cos_poly(x: f64) -> f64 = {
+    x2 = x * x;
+    1.0 + x2 * (
+        -0.5 + x2 * (
+            0.041666666666666664 + x2 * (
+                -0.001388888888888889 + x2 * (
+                    0.0000248015873015873 + x2 * (
+                        -0.0000002755731922398589 + x2 * 0.00000000208767569878681
+                    )
+                )
+            )
+        )
+    )
+};
+
+local alg_f_sin(x: f64) -> f64 = {
+    w = alg_f_wrap_pi(x);
+    pi = 3.141592653589793;
+    half_pi = 1.5707963267948966;
+    q_pi = 0.7853981633974483;
+    if w > half_pi {
+        alg_f_sin(pi - w)
+    } else if w < -half_pi {
+        -alg_f_sin(pi + w)
+    } else if w > q_pi {
+        alg_f_cos_poly(half_pi - w)
+    } else if w < -q_pi {
+        -alg_f_cos_poly(half_pi + w)
+    } else {
+        alg_f_sin_poly(w)
+    }
+};
+
+local alg_f_cos(x: f64) -> f64 = {
+    w = alg_f_abs(alg_f_wrap_pi(x));
+    pi = 3.141592653589793;
+    half_pi = 1.5707963267948966;
+    q_pi = 0.7853981633974483;
+    if w > half_pi {
+        -alg_f_cos(pi - w)
+    } else if w > q_pi {
+        alg_f_sin_poly(half_pi - w)
+    } else {
+        alg_f_cos_poly(w)
+    }
+};
+
+local alg_f_atan_unit(u: f64) -> f64 = {
+    v = u / (1.0 + alg_f_sqrt(1.0 + u * u));
+    v2 = v * v;
+    p = v * (
+        1.0 + v2 * (
+            -0.3333333333333333 + v2 * (
+                0.2 + v2 * (
+                    -0.14285714285714285 + v2 * (
+                        0.1111111111111111 + v2 * (
+                            -0.09090909090909091 + v2 * (
+                                0.07692307692307693 + v2 * -0.06666666666666667
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    );
+    2.0 * p
+};
+
+local alg_f_atan_pos(x: f64) -> f64 =
+    if x > 1.0 {
+        1.5707963267948966 - alg_f_atan_unit(1.0 / x)
+    } else {
+        alg_f_atan_unit(x)
+    };
+
+local alg_f_atan(x: f64) -> f64 =
+    if x < 0.0 { -alg_f_atan_pos(-x) } else { alg_f_atan_pos(x) };
+
+local alg_f_atan2(y: f64, x: f64) -> f64 = {
+    pi = 3.141592653589793;
+    half_pi = 1.5707963267948966;
+    q_pi = 0.7853981633974483;
+    inf = 1.0 / 0.0;
+    if x != x || y != y {
+        0.0 / 0.0
+    } else if y == inf {
+        if x == inf {
+            q_pi
+        } else if x == -inf {
+            3.0 * q_pi
+        } else {
+            half_pi
+        }
+    } else if y == -inf {
+        if x == inf {
+            -q_pi
+        } else if x == -inf {
+            -3.0 * q_pi
+        } else {
+            -half_pi
+        }
+    } else if x == inf {
+        0.0
+    } else if x == -inf {
+        if y < 0.0 { -pi } else { pi }
+    } else if x > 0.0 {
+        alg_f_atan(y / x)
+    } else if x < 0.0 {
+        if y >= 0.0 { alg_f_atan(y / x) + pi } else { alg_f_atan(y / x) - pi }
+    } else if y > 0.0 {
+        half_pi
+    } else if y < 0.0 {
+        -half_pi
+    } else {
+        0.0
+    }
+};
+
+local alg_int_at(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> 0;
+local alg_f64_at(xs: [f64], idx: int) -> f64 = xs[idx] else #outOfBounds -> 0.0;
+
+local alg_ilog2_pos(n: int, acc: int) -> int =
+    if n < 2 { acc } else { alg_ilog2_pos(n div 2, acc + 1) };
+
+local alg_ilog_pos(b: int, n: int, acc: int) -> int =
+    if n < b {
+        acc
+    } else {
+        alg_ilog_pos(b, (n div b) else #divByZero -> 0, acc + 1)
+    };
+
+local alg_pow2_int(k: int) -> int =
+    if k <= 0 { 1 } else { 2 * alg_pow2_int(k - 1) };
+
+local alg_isqrt_newton(n: int, x: int) -> int = {
+    q = (n div x) else #divByZero -> 0;
+    next = (x + q) div 2;
+    if next >= x { x } else { alg_isqrt_newton(n, next) }
+};
+
+local alg_ipow_gt_go(acc: int, b: int, e: int, limit: int) -> bool =
+    if e <= 0 {
+        acc > limit
+    } else if (e mod 2) == 1 {
+        if acc > ((limit div b) else #divByZero -> 0) {
+            true
+        } else if e == 1 {
+            false
+        } else if b > ((limit div b) else #divByZero -> 0) {
+            true
+        } else {
+            alg_ipow_gt_go(acc * b, b * b, e div 2, limit)
+        }
+    } else if b > ((limit div b) else #divByZero -> 0) {
+        true
+    } else {
+        alg_ipow_gt_go(acc, b * b, e div 2, limit)
+    };
+
+local alg_ipow_gt(base: int, exp: int, limit: int) -> bool =
+    if base <= 0 {
+        false
+    } else if base == 1 {
+        1 > limit
+    } else {
+        alg_ipow_gt_go(1, base, exp, limit)
+    };
+
+local alg_iroot_upper(k: int, n: int, hi: int) -> int =
+    if alg_ipow_gt(hi, k, n) {
+        hi
+    } else {
+        alg_iroot_upper(k, n, hi * 2)
+    };
+
+local alg_iroot_bsearch(k: int, n: int, lo: int, hi: int) -> int =
+    if lo + 1 >= hi {
+        lo
+    } else {
+        mid = lo + ((hi - lo) div 2);
+        if alg_ipow_gt(mid, k, n) {
+            alg_iroot_bsearch(k, n, lo, mid)
+        } else {
+            alg_iroot_bsearch(k, n, mid, hi)
+        }
+    };
+
+// --- Constructors (`complex`, `quat`, `oct`) ---
+
+complex(r: int, i: int) -> ComplexInt = ComplexInt(c_re: r, c_im: i);
+complex(r: f64, i: f64) -> ComplexF64 = ComplexF64(c_re: r, c_im: i);
+
+quat4(w: int, x: int, y: int, z: int) -> QuatInt =
+    QuatInt(q_lo: ComplexInt(c_re: w, c_im: x), q_hi: ComplexInt(c_re: y, c_im: z));
+
+quat4(w: f64, x: f64, y: f64, z: f64) -> QuatF64 =
+    QuatF64(q_lo: ComplexF64(c_re: w, c_im: x), q_hi: ComplexF64(c_re: y, c_im: z));
+
+quat(r: int, imVec: [int]) -> QuatInt =
+    quat4(r, alg_int_at(imVec, 0), alg_int_at(imVec, 1), alg_int_at(imVec, 2));
+
+quat(r: f64, imVec: [f64]) -> QuatF64 =
+    quat4(r, alg_f64_at(imVec, 0), alg_f64_at(imVec, 1), alg_f64_at(imVec, 2));
+
+oct8(e0: int, e1: int, e2: int, e3: int, e4: int, e5: int, e6: int, e7: int) -> OctInt =
+    OctInt(o_lo: quat4(e0, e1, e2, e3), o_hi: quat4(e4, e5, e6, e7));
+
+oct8(e0: f64, e1: f64, e2: f64, e3: f64, e4: f64, e5: f64, e6: f64, e7: f64) -> OctF64 =
+    OctF64(o_lo: quat4(e0, e1, e2, e3), o_hi: quat4(e4, e5, e6, e7));
+
+oct(r: int, imVec: [int]) -> OctInt = oct8(
+    r,
+    alg_int_at(imVec, 0),
+    alg_int_at(imVec, 1),
+    alg_int_at(imVec, 2),
+    alg_int_at(imVec, 3),
+    alg_int_at(imVec, 4),
+    alg_int_at(imVec, 5),
+    alg_int_at(imVec, 6)
+);
+
+oct(r: f64, imVec: [f64]) -> OctF64 = oct8(
+    r,
+    alg_f64_at(imVec, 0),
+    alg_f64_at(imVec, 1),
+    alg_f64_at(imVec, 2),
+    alg_f64_at(imVec, 3),
+    alg_f64_at(imVec, 4),
+    alg_f64_at(imVec, 5),
+    alg_f64_at(imVec, 6)
+);
+
+// --- Projections (`re`, `im`) ---
+
+re(z: ComplexInt) -> int = z.c_re;
+re(z: ComplexF64) -> f64 = z.c_re;
+re(q: QuatInt) -> int = q.q_lo.c_re;
+re(q: QuatF64) -> f64 = q.q_lo.c_re;
+re(o: OctInt) -> int = o.o_lo.q_lo.c_re;
+re(o: OctF64) -> f64 = o.o_lo.q_lo.c_re;
+
+im(z: ComplexInt) -> int = z.c_im;
+im(z: ComplexF64) -> f64 = z.c_im;
+im(q: QuatInt) -> [int] = [q.q_lo.c_im, q.q_hi.c_re, q.q_hi.c_im];
+im(q: QuatF64) -> [f64] = [q.q_lo.c_im, q.q_hi.c_re, q.q_hi.c_im];
+im(o: OctInt) -> [int] = [
+    o.o_lo.q_lo.c_im,
+    o.o_lo.q_hi.c_re,
+    o.o_lo.q_hi.c_im,
+    o.o_hi.q_lo.c_re,
+    o.o_hi.q_lo.c_im,
+    o.o_hi.q_hi.c_re,
+    o.o_hi.q_hi.c_im
+];
+im(o: OctF64) -> [f64] = [
+    o.o_lo.q_lo.c_im,
+    o.o_lo.q_hi.c_re,
+    o.o_lo.q_hi.c_im,
+    o.o_hi.q_lo.c_re,
+    o.o_hi.q_lo.c_im,
+    o.o_hi.q_hi.c_re,
+    o.o_hi.q_hi.c_im
+];
+
+// --- Exact structural equality (`alg_eq`) ---
+
+alg_eq(x: ComplexInt, y: ComplexInt) -> bool = x.c_re == y.c_re && x.c_im == y.c_im;
+
+alg_eq(p: QuatInt, q: QuatInt) -> bool = alg_eq(p.q_lo, q.q_lo) && alg_eq(p.q_hi, q.q_hi);
+
+alg_eq(p: OctInt, q: OctInt) -> bool = alg_eq(p.o_lo, q.o_lo) && alg_eq(p.o_hi, q.o_hi);
+
+// --- Cayley-Dickson Arithmetic (`alg_add`, `alg_sub`, `alg_neg`, `alg_scale`, `conj`, `alg_mul`, `alg_div`, `normSq`, `alg_abs`, `inv`, `alg_pow`) ---
+
+alg_add(x: ComplexInt, y: ComplexInt) -> ComplexInt =
+    ComplexInt(c_re: x.c_re + y.c_re, c_im: x.c_im + y.c_im);
+
+alg_add(x: ComplexF64, y: ComplexF64) -> ComplexF64 =
+    ComplexF64(c_re: x.c_re + y.c_re, c_im: x.c_im + y.c_im);
+
+alg_add(p: QuatInt, q: QuatInt) -> QuatInt =
+    QuatInt(q_lo: alg_add(p.q_lo, q.q_lo), q_hi: alg_add(p.q_hi, q.q_hi));
+
+alg_add(p: QuatF64, q: QuatF64) -> QuatF64 =
+    QuatF64(q_lo: alg_add(p.q_lo, q.q_lo), q_hi: alg_add(p.q_hi, q.q_hi));
+
+alg_add(p: OctInt, q: OctInt) -> OctInt =
+    OctInt(o_lo: alg_add(p.o_lo, q.o_lo), o_hi: alg_add(p.o_hi, q.o_hi));
+
+alg_add(p: OctF64, q: OctF64) -> OctF64 =
+    OctF64(o_lo: alg_add(p.o_lo, q.o_lo), o_hi: alg_add(p.o_hi, q.o_hi));
+
+alg_sub(x: ComplexInt, y: ComplexInt) -> ComplexInt =
+    ComplexInt(c_re: x.c_re - y.c_re, c_im: x.c_im - y.c_im);
+
+alg_sub(x: ComplexF64, y: ComplexF64) -> ComplexF64 =
+    ComplexF64(c_re: x.c_re - y.c_re, c_im: x.c_im - y.c_im);
+
+alg_sub(p: QuatInt, q: QuatInt) -> QuatInt =
+    QuatInt(q_lo: alg_sub(p.q_lo, q.q_lo), q_hi: alg_sub(p.q_hi, q.q_hi));
+
+alg_sub(p: QuatF64, q: QuatF64) -> QuatF64 =
+    QuatF64(q_lo: alg_sub(p.q_lo, q.q_lo), q_hi: alg_sub(p.q_hi, q.q_hi));
+
+alg_sub(p: OctInt, q: OctInt) -> OctInt =
+    OctInt(o_lo: alg_sub(p.o_lo, q.o_lo), o_hi: alg_sub(p.o_hi, q.o_hi));
+
+alg_sub(p: OctF64, q: OctF64) -> OctF64 =
+    OctF64(o_lo: alg_sub(p.o_lo, q.o_lo), o_hi: alg_sub(p.o_hi, q.o_hi));
+
+alg_neg(z: ComplexInt) -> ComplexInt = ComplexInt(c_re: -z.c_re, c_im: -z.c_im);
+alg_neg(z: ComplexF64) -> ComplexF64 = ComplexF64(c_re: -z.c_re, c_im: -z.c_im);
+alg_neg(q: QuatInt) -> QuatInt = QuatInt(q_lo: alg_neg(q.q_lo), q_hi: alg_neg(q.q_hi));
+alg_neg(q: QuatF64) -> QuatF64 = QuatF64(q_lo: alg_neg(q.q_lo), q_hi: alg_neg(q.q_hi));
+alg_neg(o: OctInt) -> OctInt = OctInt(o_lo: alg_neg(o.o_lo), o_hi: alg_neg(o.o_hi));
+alg_neg(o: OctF64) -> OctF64 = OctF64(o_lo: alg_neg(o.o_lo), o_hi: alg_neg(o.o_hi));
+
+alg_scale(z: ComplexInt, s: int) -> ComplexInt = ComplexInt(c_re: z.c_re * s, c_im: z.c_im * s);
+alg_scale(z: ComplexF64, s: f64) -> ComplexF64 = ComplexF64(c_re: z.c_re * s, c_im: z.c_im * s);
+alg_scale(q: QuatInt, s: int) -> QuatInt = QuatInt(q_lo: alg_scale(q.q_lo, s), q_hi: alg_scale(q.q_hi, s));
+alg_scale(q: QuatF64, s: f64) -> QuatF64 = QuatF64(q_lo: alg_scale(q.q_lo, s), q_hi: alg_scale(q.q_hi, s));
+alg_scale(o: OctInt, s: int) -> OctInt = OctInt(o_lo: alg_scale(o.o_lo, s), o_hi: alg_scale(o.o_hi, s));
+alg_scale(o: OctF64, s: f64) -> OctF64 = OctF64(o_lo: alg_scale(o.o_lo, s), o_hi: alg_scale(o.o_hi, s));
+
+// Cayley-Dickson conjugation: `conj((a, b)) = (conj(a), -b)`.
+conj(x: int) -> int = x;
+conj(x: f64) -> f64 = x;
+conj(z: ComplexInt) -> ComplexInt = ComplexInt(c_re: z.c_re, c_im: -z.c_im);
+conj(z: ComplexF64) -> ComplexF64 = ComplexF64(c_re: z.c_re, c_im: -z.c_im);
+conj(q: QuatInt) -> QuatInt = QuatInt(q_lo: conj(q.q_lo), q_hi: alg_neg(q.q_hi));
+conj(q: QuatF64) -> QuatF64 = QuatF64(q_lo: conj(q.q_lo), q_hi: alg_neg(q.q_hi));
+conj(o: OctInt) -> OctInt = OctInt(o_lo: conj(o.o_lo), o_hi: alg_neg(o.o_hi));
+conj(o: OctF64) -> OctF64 = OctF64(o_lo: conj(o.o_lo), o_hi: alg_neg(o.o_hi));
+
+// Cayley-Dickson product: `(a, b) * (c, d) = (a*c - conj(d)*b, d*a + b*conj(c))`.
+alg_mul(x: ComplexInt, y: ComplexInt) -> ComplexInt = ComplexInt(
+    c_re: x.c_re * y.c_re - x.c_im * y.c_im,
+    c_im: x.c_re * y.c_im + x.c_im * y.c_re
+);
+
+alg_mul(x: ComplexF64, y: ComplexF64) -> ComplexF64 = ComplexF64(
+    c_re: x.c_re * y.c_re - x.c_im * y.c_im,
+    c_im: x.c_re * y.c_im + x.c_im * y.c_re
+);
+
+alg_mul(p: QuatInt, q: QuatInt) -> QuatInt = QuatInt(
+    q_lo: alg_sub(alg_mul(p.q_lo, q.q_lo), alg_mul(conj(q.q_hi), p.q_hi)),
+    q_hi: alg_add(alg_mul(q.q_hi, p.q_lo), alg_mul(p.q_hi, conj(q.q_lo)))
+);
+
+alg_mul(p: QuatF64, q: QuatF64) -> QuatF64 = QuatF64(
+    q_lo: alg_sub(alg_mul(p.q_lo, q.q_lo), alg_mul(conj(q.q_hi), p.q_hi)),
+    q_hi: alg_add(alg_mul(q.q_hi, p.q_lo), alg_mul(p.q_hi, conj(q.q_lo)))
+);
+
+alg_mul(p: OctInt, q: OctInt) -> OctInt = OctInt(
+    o_lo: alg_sub(alg_mul(p.o_lo, q.o_lo), alg_mul(conj(q.o_hi), p.o_hi)),
+    o_hi: alg_add(alg_mul(q.o_hi, p.o_lo), alg_mul(p.o_hi, conj(q.o_lo)))
+);
+
+alg_mul(p: OctF64, q: OctF64) -> OctF64 = OctF64(
+    o_lo: alg_sub(alg_mul(p.o_lo, q.o_lo), alg_mul(conj(q.o_hi), p.o_hi)),
+    o_hi: alg_add(alg_mul(q.o_hi, p.o_lo), alg_mul(p.o_hi, conj(q.o_lo)))
+);
+
+// Norm squared: exact on `int`, IEEE `f64` on floats (`normSq(x*y) == normSq(x)*normSq(y)`).
+normSq(x: int) -> int = x * x;
+normSq(x: f64) -> f64 = x * x;
+normSq(z: ComplexInt) -> int = z.c_re * z.c_re + z.c_im * z.c_im;
+normSq(z: ComplexF64) -> f64 = z.c_re * z.c_re + z.c_im * z.c_im;
+normSq(q: QuatInt) -> int = normSq(q.q_lo) + normSq(q.q_hi);
+normSq(q: QuatF64) -> f64 = normSq(q.q_lo) + normSq(q.q_hi);
+normSq(o: OctInt) -> int = normSq(o.o_lo) + normSq(o.o_hi);
+normSq(o: OctF64) -> f64 = normSq(o.o_lo) + normSq(o.o_hi);
+
+// Multiplicative inverse: `inv(x) = conj(x) / normSq(x)` (all four division algebras).
+inv(x: f64) -> f64 = 1.0 / x;
+inv(z: ComplexF64) -> ComplexF64 = alg_scale(conj(z), 1.0 / normSq(z));
+inv(q: QuatF64) -> QuatF64 = alg_scale(conj(q), 1.0 / normSq(q));
+inv(o: OctF64) -> OctF64 = alg_scale(conj(o), 1.0 / normSq(o));
+
+// Division defined on commutative fields (`f64`, `complex(f64)`); on `quat`/`oct` write `alg_mul(a, inv(b))` or `alg_mul(inv(b), a)`.
+alg_div(x: ComplexF64, y: ComplexF64) -> ComplexF64 = alg_mul(x, inv(y));
+
+// Norm magnitude (`abs` on floats & division algebras; avoids shadowing builtin `abs(int)`).
+alg_abs(x: f64) -> f64 = alg_f_abs(x);
+alg_abs(z: ComplexF64) -> f64 = hypot(z.c_re, z.c_im);
+alg_abs(q: QuatF64) -> f64 = hypot(hypot(q.q_lo.c_re, q.q_lo.c_im), hypot(q.q_hi.c_re, q.q_hi.c_im));
+alg_abs(o: OctF64) -> f64 = hypot(alg_abs(o.o_lo), alg_abs(o.o_hi));
+
+// Power-associative integer exponentiation (well-defined across `complex`, `quat`, and `oct`).
+alg_pow(z: ComplexInt, n: int) -> ComplexInt =
+    if n <= 0 {
+        ComplexInt(c_re: 1, c_im: 0)
+    } else if (n mod 2) == 0 {
+        h = alg_pow(z, n div 2);
+        alg_mul(h, h)
+    } else {
+        alg_mul(z, alg_pow(z, n - 1))
+    };
+
+alg_pow(q: QuatInt, n: int) -> QuatInt =
+    if n <= 0 {
+        quat4(1, 0, 0, 0)
+    } else if (n mod 2) == 0 {
+        h = alg_pow(q, n div 2);
+        alg_mul(h, h)
+    } else {
+        alg_mul(q, alg_pow(q, n - 1))
+    };
+
+alg_pow(o: OctInt, n: int) -> OctInt =
+    if n <= 0 {
+        oct8(1, 0, 0, 0, 0, 0, 0, 0)
+    } else if (n mod 2) == 0 {
+        h = alg_pow(o, n div 2);
+        alg_mul(h, h)
+    } else {
+        alg_mul(o, alg_pow(o, n - 1))
+    };
+
+// --- Cancellation- and overflow-safe scalar primitives ---
+
+hypot(x: f64, y: f64) -> f64 = {
+    inf = 1.0 / 0.0;
+    if x == inf || x == -inf || y == inf || y == -inf {
+        inf
+    } else if x != x || y != y {
+        0.0 / 0.0
+    } else {
+        ax = alg_f_abs(x);
+        ay = alg_f_abs(y);
+        m = if ax >= ay { ax } else { ay };
+        if m == 0.0 {
+            0.0
+        } else {
+            rx = ax / m;
+            ry = ay / m;
+            m * alg_f_sqrt(rx * rx + ry * ry)
+        }
+    }
+};
+
+expm1(x: f64) -> f64 =
+    if x != x {
+        x
+    } else if alg_f_abs(x) < 0.5 {
+        x * (
+            1.0 + x * (
+                0.5 + x * (
+                    0.16666666666666666 + x * (
+                        0.041666666666666664 + x * (
+                            0.008333333333333333 + x * (
+                                0.001388888888888889 + x * (
+                                    0.0001984126984126984 + x * (
+                                        0.0000248015873015873 + x * (
+                                            0.0000027557319223985893 + x * (
+                                                0.0000002755731922398589 + x * (
+                                                    0.00000002505210838544172 + x * (
+                                                        0.00000000208767569878681 + x * (
+                                                            0.00000000016059043836821613 + x * 0.000000000011470745597729725
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    } else {
+        alg_f_exp(x) - 1.0
+    };
+
+log1p(x: f64) -> f64 =
+    if x != x {
+        x
+    } else if x < -1.0 {
+        0.0 / 0.0
+    } else if x == -1.0 {
+        -1.0 / 0.0
+    } else if alg_f_abs(x) < 0.35 {
+        u = x / (2.0 + x);
+        u2 = u * u;
+        2.0 * u * (
+            1.0 + u2 * (
+                0.3333333333333333 + u2 * (
+                    0.2 + u2 * (
+                        0.14285714285714285 + u2 * (
+                            0.1111111111111111 + u2 * (
+                                0.09090909090909091 + u2 * (
+                                    0.07692307692307693 + u2 * (
+                                        0.06666666666666667 + u2 * (
+                                            0.058823529411764705 + u2 * (
+                                                0.05263157894736842 + u2 * (
+                                                    0.047619047619047616 + u2 * 0.043478260869565216
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    } else {
+        alg_f_ln(1.0 + x)
+    };
+
+// --- C99 principal-branch complex elementary functions (`complex(f64)`) ---
+
+csqrt(z: ComplexF64) -> ComplexF64 = {
+    a = z.c_re;
+    b = z.c_im;
+    inf = 1.0 / 0.0;
+    if b == inf || b == -inf {
+        ComplexF64(c_re: inf, c_im: b)
+    } else if a != a || b != b {
+        ComplexF64(c_re: 0.0 / 0.0, c_im: 0.0 / 0.0)
+    } else if a == inf {
+        ComplexF64(c_re: inf, c_im: 0.0)
+    } else if a == -inf {
+        ComplexF64(c_re: 0.0, c_im: if b < 0.0 { -inf } else { inf })
+    } else {
+        r = hypot(a, b);
+        if r == 0.0 {
+            ComplexF64(c_re: 0.0, c_im: 0.0)
+        } else if a >= 0.0 {
+            u = alg_f_sqrt(r * 0.5 + a * 0.5);
+            ComplexF64(c_re: u, c_im: (b * 0.5) / u)
+        } else {
+            v_mag = alg_f_sqrt(r * 0.5 - a * 0.5);
+            v = if b < 0.0 { -v_mag } else { v_mag };
+            u = (alg_f_abs(b) * 0.5) / v_mag;
+            ComplexF64(c_re: u, c_im: v)
+        }
+    }
+};
+
+cexp(z: ComplexF64) -> ComplexF64 = {
+    ea = alg_f_exp(z.c_re);
+    ComplexF64(c_re: ea * alg_f_cos(z.c_im), c_im: ea * alg_f_sin(z.c_im))
+};
+
+clog(z: ComplexF64) -> ComplexF64 =
+    ComplexF64(c_re: alg_f_ln(hypot(z.c_re, z.c_im)), c_im: alg_f_atan2(z.c_im, z.c_re));
+
+cpow(z: ComplexF64, w: ComplexF64) -> ComplexF64 =
+    if z.c_re == 0.0 && z.c_im == 0.0 {
+        if w.c_re == 0.0 && w.c_im == 0.0 {
+            ComplexF64(c_re: 1.0, c_im: 0.0)
+        } else if w.c_re > 0.0 {
+            ComplexF64(c_re: 0.0, c_im: 0.0)
+        } else {
+            ComplexF64(c_re: 0.0 / 0.0, c_im: 0.0 / 0.0)
+        }
+    } else {
+        cexp(alg_mul(w, clog(z)))
+    };
+
+// --- Exact flooring integer root and logarithm functions ---
+
+isqrt(n: int[0..]) -> int =
+    if n <= 1 {
+        n
+    } else {
+        alg_isqrt_newton(n, alg_pow2_int((alg_ilog2_pos(n, 0) div 2) + 1))
+    };
+
+iroot(k: int[1..], n: int[0..]) -> int =
+    if n <= 1 || k == 1 {
+        n
+    } else {
+        alg_iroot_bsearch(k, n, 1, alg_iroot_upper(k, n, 2))
+    };
+
+ilog2(n: int[1..]) -> int = alg_ilog2_pos(n, 0);
+
+ilog(b: int[2..], n: int[1..]) -> int = alg_ilog_pos(b, n, 0);
