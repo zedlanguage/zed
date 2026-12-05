@@ -63,6 +63,7 @@ pub(crate) fn replay_empty_fold(
         let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
         let Some(empty_op) = ((inputs.len() == 3 || inputs.len() == 4)
             && outputs.len() == 1
+            && const_i64(module, idx, inputs[1]).is_some()
             && value_non_atom_pure(module, idx, inputs[2])
             && inputs
                 .get(3)
@@ -285,6 +286,8 @@ fn match_gamma_theta_fold(
         return None;
     }
     let out_fact = module.edge_fact(outputs[0]).cloned().unwrap_or_default();
+    // Redundant early refusal of strict-mode float splits; lines 307-311 also
+    // enforce exact non-float or relaxed-mode F64/F32 Add/Mul.
     if !is_concrete_non_atom_type(&out_fact.ty)
         || (!ctx.determinism_relaxed && is_float_type(&out_fact.ty))
     {

@@ -110,6 +110,9 @@ pub(crate) fn static_empty_collection(
             ) else {
                 return None;
             };
+            if lo.to_i64().is_none() || hi.to_i64().is_none() {
+                return None;
+            }
             let empty = if inclusive { lo > hi } else { lo >= hi };
             empty.then_some(op)
         }

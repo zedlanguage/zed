@@ -467,6 +467,20 @@ pub(crate) fn range_node_has_atom_edge(module: &ZirModule, nid: NodeId) -> bool 
         .any(|&v| value_may_be_atom(module, v))
 }
 
+/// Layout for a value whose type fact is `Range`: returns `None` for a
+/// `RangeMake`/`RangeMakeOpen`/`RangeSlice` output so `alloc_layout` alone decides.
+#[must_use]
+pub(crate) fn range_fact_layout(module: &ZirModule, origin: ValueOrigin) -> Option<ReuseLayout> {
+    use PrimOp::{RangeMake, RangeMakeOpen, RangeSlice};
+    let ValueOrigin::NodeOutput { node, .. } = origin else {
+        return Some(ReuseLayout::Range);
+    };
+    match module.nodes.get(node).map(|n| &n.kind) {
+        Some(NodeKind::Prim(RangeMake { .. } | RangeMakeOpen | RangeSlice)) => None,
+        _ => Some(ReuseLayout::Range),
+    }
+}
+
 /// Strict allowlist of [`PrimOp`] constructors that unconditionally allocate a
 /// fresh unaliased heap value (never returning a retained input collection,
 /// element projection, identity operand, or propagated user atom).

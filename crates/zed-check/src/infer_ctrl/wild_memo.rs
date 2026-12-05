@@ -54,7 +54,9 @@ pub(super) fn has_explicit_loose_atoms_memo(
         }
     }
     // A hit settles every open node; a closed node is settled as hit-free
-    // unless it may reach a still-open node through a cycle.
+    // unless it may reach a still-open node through a cycle. Closed contractive
+    // `Mu` types guard recursive occurrences below constructors not entered here,
+    // so `cyclic` is defensive against future non-contractive traversal edges.
     for id in open {
         memo.insert(id, true);
     }

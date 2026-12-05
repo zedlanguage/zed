@@ -97,10 +97,13 @@ fn direct_verified_layout(
     if !fact.needs_rc() {
         return None;
     }
-    if let ValueOrigin::NodeOutput { node, index: 0 } = origin
-        && let Some(node_layout) = indep_alloc_layout(module, node)
-    {
-        return edge_fact_allows_layout(fact, node_layout).then_some(node_layout);
+    if let ValueOrigin::NodeOutput { node, index: 0 } = origin {
+        if let Some(node_layout) = indep_alloc_layout(module, node) {
+            return edge_fact_allows_layout(fact, node_layout).then_some(node_layout);
+        }
+        if is_range_ctor(module, node) {
+            return None;
+        }
     }
     edge_fact_layout(fact)
 }
@@ -168,7 +171,7 @@ fn indep_alloc_layout(module: &ZirModule, nid: NodeId) -> Option<ReuseLayout> {
         NodeKind::Prim(PrimOp::AtomWrap(_)) if in_len == 1 => Some(ReuseLayout::AtomPayload),
         NodeKind::Prim(PrimOp::BoxAllocZeroed) => indep_box_alloc_layout(module, inputs),
         NodeKind::Prim(PrimOp::RangeMake { .. } | PrimOp::RangeMakeOpen | PrimOp::RangeSlice) => {
-            Some(ReuseLayout::Range)
+            (!indep_range_has_atom_edge(module, nid)).then_some(ReuseLayout::Range)
         }
         NodeKind::Lambda { .. } => Some(ReuseLayout::Closure(in_len)),
         _ => None,
@@ -209,7 +212,9 @@ fn edge_fact_layout(fact: &EdgeFact) -> Option<ReuseLayout> {
 }
 
 fn edge_fact_allows_layout(fact: &EdgeFact, layout: ReuseLayout) -> bool {
-    if !fact.needs_rc() {
+    if !fact.needs_rc()
+        || (matches!(layout, ReuseLayout::Range) && indep_type_admits_atom(&fact.ty))
+    {
         return false;
     }
     let mut stack = vec![&fact.ty];
@@ -229,4 +234,51 @@ fn edge_fact_allows_layout(fact: &EdgeFact, layout: ReuseLayout) -> bool {
         }
     }
     false
+}
+
+fn is_range_ctor(module: &ZirModule, nid: NodeId) -> bool {
+    matches!(
+        module.nodes.get(nid).map(|n| n.kind),
+        Some(NodeKind::Prim(
+            PrimOp::RangeMake { .. } | PrimOp::RangeMakeOpen | PrimOp::RangeSlice
+        ))
+    )
+}
+
+fn indep_type_admits_atom(ty: &ZirType) -> bool {
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            ZirType::Atom(_) | ZirType::Unknown => return true,
+            ZirType::Union(arms) => stack.extend(arms.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn indep_value_may_be_atom(module: &ZirModule, vid: ValueId) -> bool {
+    if let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(vid).map(|v| v.origin) {
+        match module.nodes.get(node).map(|n| n.kind) {
+            Some(NodeKind::Prim(PrimOp::AtomWrap(_))) => return true,
+            Some(NodeKind::Const(cid))
+                if matches!(module.const_val(cid), Some(crate::ir::ConstVal::Atom(_))) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    module
+        .edge_fact(vid)
+        .is_none_or(|fact| indep_type_admits_atom(&fact.ty))
+}
+
+fn indep_range_has_atom_edge(module: &ZirModule, nid: NodeId) -> bool {
+    module
+        .node_inputs(nid)
+        .unwrap_or(&[])
+        .iter()
+        .chain(module.node_outputs(nid).unwrap_or(&[]).iter())
+        .any(|&v| indep_value_may_be_atom(module, v))
 }

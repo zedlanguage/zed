@@ -47,6 +47,7 @@ pub(crate) fn apply_empty_fold(
         let sp = node_span(module, nid);
         let Some(empty_op) = ((inputs.len() == 3 || inputs.len() == 4)
             && outputs.len() == 1
+            && const_i64(module, idx, inputs[1]).is_some()
             && value_non_atom_pure(module, idx, inputs[2])
             && inputs
                 .get(3)

@@ -139,7 +139,7 @@ fn direct_value_layout(
             ZirType::Tuple(elems) => {
                 return u32::try_from(elems.len()).ok().map(ReuseLayout::Tuple);
             }
-            ZirType::Range(_) => return Some(ReuseLayout::Range),
+            ZirType::Range(_) => return crate::prim_meta::range_fact_layout(module, origin),
             _ => {}
         }
     }

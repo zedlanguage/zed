@@ -124,7 +124,7 @@ fn assert_linear(report: &ScalingReport) -> Result<(), BenchError> {
 }
 
 fn check_slot_scaling(name: &'static str, build: fn(usize) -> Fixture) -> BenchRes {
-    let report = check_scaling(name, 32, 3, build, |(arena, root, _)| {
+    let report = check_scaling(name, 64, 3, build, |(arena, root, _)| {
         black_box(tuple_slot_has_loose_atoms(
             black_box(arena),
             black_box(*root),
@@ -137,21 +137,21 @@ fn check_slot_scaling(name: &'static str, build: fn(usize) -> Fixture) -> BenchR
 }
 
 #[test]
-fn r5c_b1_shared_union_below_diff_scales_linearly_32_to_256() -> BenchRes {
+fn r5c_b1_shared_union_below_diff_scales_linearly_64_to_512() -> BenchRes {
     let (arena, root, _) = build_diff(16);
     assert!(tuple_slot_has_loose_atoms(&arena, root, 2, 1));
     check_slot_scaling("r5c_b1_wild_shared_union_below_diff", build_diff)
 }
 
 #[test]
-fn r5c_b1_shared_union_below_inter_scales_linearly_32_to_256() -> BenchRes {
+fn r5c_b1_shared_union_below_inter_scales_linearly_64_to_512() -> BenchRes {
     let (arena, root, _) = build_inter(16);
     assert!(tuple_slot_has_loose_atoms(&arena, root, 2, 1));
     check_slot_scaling("r5c_b1_wild_shared_union_below_inter", build_inter)
 }
 
 #[test]
-fn r5c_b1_shared_sparse_union_below_diff_scales_linearly_32_to_256() -> BenchRes {
+fn r5c_b1_shared_sparse_union_below_diff_scales_linearly_64_to_512() -> BenchRes {
     let (arena, root, _) = build_sparse(16);
     assert!(tuple_slot_has_loose_atoms(&arena, root, 2, 1));
     check_slot_scaling("r5c_b1_wild_shared_sparse_union_below_diff", build_sparse)
