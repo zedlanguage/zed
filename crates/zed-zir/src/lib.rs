@@ -5,6 +5,8 @@
 
 /// Forward-mode automatic differentiation (`jvp`) dual-number RVSDG ZIR pass (`R6-02b/fwd-jvp`).
 pub mod ad_jvp;
+/// Reverse-mode automatic differentiation (`vjp`, `gradient`) RVSDG ZIR pass (`R6-02b/rev-vjp`).
+pub mod ad_vjp;
 /// Scoped RVSDG builder for constructing valid flat-arena [`ZirModule`] graphs.
 pub mod builder;
 /// Versioned binary encoder and bounds-checked iterative decoder.
@@ -178,6 +180,10 @@ mod validate_scope;
 pub use ad_jvp::{
     JvpConfig, JvpError, JvpKinkPolicy, JvpMathCatalog, JvpMathOp, JvpMode, JvpResult, JvpStats,
     is_differentiable_zir_type, jvp_function, jvp_module, tangent_zir_type,
+};
+pub use ad_vjp::{
+    VjpConfig, VjpError, VjpResult, VjpStats, VjpTapePolicy, gradient_function, gradient_module,
+    vjp_function, vjp_module,
 };
 pub use builder::{ModuleBuilder, ParamSpec};
 pub use codec_bin::{

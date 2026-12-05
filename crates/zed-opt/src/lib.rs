@@ -8,6 +8,9 @@
 //! exact, and sequential reference executors), and [`fold_plan_zir`]
 //! (`Theta` reduction-loop extraction).
 
+/// Reverse-mode AD optimizer, Griewank-Walther Revolve checkpointing planner,
+/// and higher-order Hessian-vector product (`hvp`) composition (`R6-02b/rev-vjp`).
+pub mod ad_opt;
 /// Certified RVSDG formulation-convergence pass (`R4` Corpus `#27`).
 pub mod converge;
 /// Canonical fold plans, combiner classification, policy selection, and digests.
@@ -42,6 +45,12 @@ pub mod stream_fuse;
 /// Canonical symbolic expression algebra, graded-lex polynomial normalization, differentiation, and Boolean normal forms (`R6-02b/sym-expr`).
 pub mod symbolic;
 
+pub use ad_opt::{
+    AdOptConfig, AdOptError, AdOptResult, AdOptStats, HvpConfig, HvpResult, RevolveAction,
+    RevolvePlan, RevolveSimReport, TapeStrategy, hvp_function, hvp_module, optimize_ad_module,
+    plan_revolve, plan_tape_strategy, revolve_beta, revolve_min_reps, revolve_num_forward_steps,
+    simulate_revolve_plan,
+};
 pub use converge::{
     CONVERGE_CERT_TAG, ConvergeCert, ConvergeConfig, ConvergeError, ConvergeKind, ConvergeResult,
     ConvergeStats, ConvergeStep, R4ConvergedResult, compute_converge_cert_digest, converge_module,

@@ -23,10 +23,10 @@
 #![forbid(unsafe_code)]
 
 mod abs_pow;
-mod analyze;
+pub(crate) mod analyze;
 mod arith;
 mod array_ops;
-mod carrier;
+pub(crate) mod carrier;
 mod carrier_kink;
 mod clone_math;
 mod ctrl;
@@ -34,12 +34,12 @@ mod ctrl_lambda;
 mod ctrl_nodes;
 mod ctrl_regions;
 mod ctrl_results;
-mod emit;
+pub(crate) mod emit;
 mod math;
 mod minmax;
 mod pow;
 mod struct_ops;
-mod zero;
+pub(crate) mod zero;
 
 use thiserror::Error;
 use zed_ds::DenseMap;
