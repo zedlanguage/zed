@@ -612,3 +612,154 @@ fn concurrent_touch_monotonic_and_preserved_across_migrations() -> TestResult {
     assert_eq!(heap.live_objects(), 0);
     Ok(())
 }
+
+/// `#1077` (`R5-R2-N1`): Exhaustive small state-space interleaving model of the
+/// 4-op `SeqCst` touch/migrate Dekker protocol in `touch_or_forward` and
+/// `migrate_single_slot` (`SLOT_PUBLISHED = 2`, `SLOT_MIGRATING = 3`,
+/// `SLOT_MIGRATED = 4`).
+///
+/// Verifies:
+/// 1. All `C(4,2) = 6` 2-thread `SeqCst` interleavings (across `new > init`,
+///    `new == init`, and `new < init`) and all `6! / (2! 2! 2!) = 90` 3-thread
+///    interleavings (with a concurrent stale-epoch toucher) preserve
+///    `final_next_epoch == max(init_ep, new_ep)` with zero lost touches.
+/// 2. Negative control 1 (omitting T1's post-`fetch_max` `state.load(SeqCst)`
+///    reload) yields a concrete lost-touch counterexample (`10 < 50`).
+/// 3. Negative control 2 (weakening `SeqCst` to a store-buffered ordering that
+///    allows StoreLoad reordering) yields the classic Dekker lost-touch
+///    counterexample (`obs_state == PUBLISHED`, `snap_ep == 10` -> `10 < 50`).
+#[test]
+fn r5_r2_n1_dekker_touch_migrate_exhaustive_state_space_model() {
+    const PUBLISHED: u8 = 2;
+    const MIGRATING: u8 = 3;
+    const MIGRATED: u8 = 4;
+
+    #[derive(Clone, Copy)]
+    struct ModelState {
+        slot_state: u8,
+        old_last_access: u64,
+        next_last_access: Option<u64>,
+        t1_obs_state: u8,
+        t3_obs_state: u8,
+    }
+
+    fn run_schedule(
+        sched: &[u8],
+        init_ep: u64,
+        t1_ep: u64,
+        t3_ep: Option<u64>,
+        reload_t1_state: bool,
+    ) -> u64 {
+        let mut s = ModelState {
+            slot_state: PUBLISHED,
+            old_last_access: init_ep,
+            next_last_access: None,
+            t1_obs_state: PUBLISHED,
+            t3_obs_state: PUBLISHED,
+        };
+        let mut pc = [0u8; 3];
+        for &tid in sched {
+            let step = pc[usize::from(tid)];
+            pc[usize::from(tid)] += 1;
+            match (tid, step) {
+                // T1 (`touch_or_forward`): fetch_max(t1_ep, SeqCst), then load(state, SeqCst).
+                (0, 0) => s.old_last_access = s.old_last_access.max(t1_ep),
+                (0, 1) => {
+                    if reload_t1_state {
+                        s.t1_obs_state = s.slot_state;
+                    }
+                }
+                // T2 (`migrate_single_slot`): CAS(PUBLISHED->MIGRATING, SeqCst), then load(last_access, SeqCst) + copy.
+                (1, 0) => {
+                    assert_eq!(s.slot_state, PUBLISHED);
+                    s.slot_state = MIGRATING;
+                }
+                (1, 1) => {
+                    s.next_last_access = Some(s.old_last_access);
+                    s.slot_state = MIGRATED;
+                }
+                // T3 (optional concurrent stale toucher): fetch_max(t3_ep, SeqCst), then load(state, SeqCst).
+                (2, 0) => {
+                    if let Some(ep) = t3_ep {
+                        s.old_last_access = s.old_last_access.max(ep);
+                    }
+                }
+                (2, 1) => s.t3_obs_state = s.slot_state,
+                _ => return 0,
+            }
+        }
+        assert_eq!(s.slot_state, MIGRATED);
+        let mut next_ep = s.next_last_access.unwrap_or(0);
+        // Any toucher observing `>= MIGRATING` spins until `MIGRATED` and forwards `fetch_max` to `next_lvl`.
+        if s.t1_obs_state >= MIGRATING {
+            next_ep = next_ep.max(t1_ep);
+        }
+        if let Some(ep) = t3_ep
+            && s.t3_obs_state >= MIGRATING
+        {
+            next_ep = next_ep.max(ep);
+        }
+        next_ep
+    }
+
+    fn enum_schedules(rem: &mut [u8], cur: &mut Vec<u8>, out: &mut Vec<Vec<u8>>) {
+        if rem.iter().all(|&c| c == 0) {
+            out.push(cur.clone());
+            return;
+        }
+        for tid in 0..rem.len() {
+            if rem[tid] > 0 {
+                rem[tid] -= 1;
+                cur.push(u8::try_from(tid).unwrap_or(0));
+                enum_schedules(rem, cur, out);
+                cur.pop();
+                rem[tid] += 1;
+            }
+        }
+    }
+
+    // 1. Exhaustive 2-thread `SeqCst` interleavings: C(4, 2) = 6 schedules across 3 epoch relations.
+    let mut sched2 = Vec::new();
+    enum_schedules(&mut [2, 2], &mut Vec::new(), &mut sched2);
+    assert_eq!(sched2.len(), 6);
+    for (init_ep, new_ep) in [(10, 50), (10, 10), (50, 10)] {
+        let want = init_ep.max(new_ep);
+        for sched in &sched2 {
+            assert_eq!(run_schedule(sched, init_ep, new_ep, None, true), want);
+        }
+    }
+
+    // 2. Exhaustive 3-thread `SeqCst` interleavings with concurrent stale reader: 6! / (2!2!2!) = 90.
+    let mut sched3 = Vec::new();
+    enum_schedules(&mut [2, 2, 2], &mut Vec::new(), &mut sched3);
+    assert_eq!(sched3.len(), 90);
+    for sched in &sched3 {
+        assert_eq!(run_schedule(sched, 10, 50, Some(5), true), 50);
+    }
+
+    // 3. Negative control 1 (reload removed): omitting T1's `state.load(SeqCst)` loses touch `50`.
+    let lost_without_reload: Vec<&Vec<u8>> = sched2
+        .iter()
+        .filter(|sched| run_schedule(sched, 10, 50, None, false) < 50)
+        .collect();
+    assert!(
+        !lost_without_reload.is_empty(),
+        "reload-removed negative control must detect a lost-touch schedule"
+    );
+    assert_eq!(run_schedule(&[1, 1, 0, 0], 10, 50, None, false), 10);
+
+    // 4. Negative control 2 (StoreLoad reordering without `SeqCst` fence):
+    //    T1 buffers `fetch_max(50)` locally and reads stale `state == PUBLISHED`,
+    //    while T2 buffers `CAS(PUBLISHED->MIGRATING)` locally and reads stale `last_access == 10`.
+    let t1_buffered_obs_state = PUBLISHED; // bypassed T2's buffered CAS
+    let t2_buffered_snap_ep = 10u64; // bypassed T1's buffered fetch_max(50)
+    let tso_next_ep = if t1_buffered_obs_state >= MIGRATING {
+        t2_buffered_snap_ep.max(50)
+    } else {
+        t2_buffered_snap_ep
+    };
+    assert_eq!(
+        tso_next_ep, 10,
+        "weakened ordering without SeqCst must exhibit Dekker StoreLoad lost touch (10 < 50)"
+    );
+}

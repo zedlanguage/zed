@@ -12,16 +12,17 @@ use zed_syntax::ast::{AstArena, BinOp, Decl, DeclId, Expr, ExprId, Param};
 use super::E_FIX_NON_MONOTONE;
 use super::guards::unwrap_single_expr_block;
 use super::orders::VarOrder;
-use super::polarity::{Polarity, PolarityCtx, eval_expr_polarity, eval_in_pol};
+use super::polarity::{
+    Polarity, PolarityCtx, any_expr_resolution_def, eval_expr_polarity, eval_in_pol,
+};
 use crate::env::TypeEnv;
 use crate::gen_check::boundary_expr::extract_const_i64;
 use crate::rec::push_expr_children_with_owner;
 
-/// Unit-wide precomputed `O(1)` lookup sets for `@monotone` verification and
-/// built-in lattice parameter-projection stubs.
+/// Unit-wide precomputed `O(1)` lookup set of verified top-level `@monotone`
+/// callables.
 pub(super) struct MonotoneInfo {
     pub(super) monotone_defs: FastHashSet<DefId>,
-    pub(super) param_proj_defs: FastHashSet<DefId>,
 }
 
 struct MonotoneDecl<'a> {
@@ -33,12 +34,13 @@ struct MonotoneDecl<'a> {
     span: Span,
 }
 
-/// Collects all `@monotone`-annotated callables and built-in parameter-projection
-/// stubs in `O(D)` and statically verifies acyclic `@monotone` callables once in
-/// callee-first Tarjan SCC order (`O(V + E)`).
+/// Collects all `@monotone`-annotated callables in `O(D)` and statically
+/// verifies acyclic top-level `@monotone` callables once in callee-first Tarjan
+/// SCC order (`O(V + E)`).
 ///
-/// Unverified or cyclic `@monotone` declarations are excluded from
-/// `monotone_defs` and reported via `diags_out` when supplied (`R5-U4`).
+/// Unverified, non-top-level (potentially capturing), or cyclic `@monotone`
+/// declarations are excluded from `monotone_defs` and reported via `diags_out`
+/// when supplied (`R5-U4`).
 #[must_use]
 pub(super) fn collect_monotone_info(
     env: &TypeEnv,
@@ -47,11 +49,10 @@ pub(super) fn collect_monotone_info(
     interner: &Interner,
     diags_out: Option<&mut Vec<DiagDoc>>,
 ) -> MonotoneInfo {
-    let (cands, param_proj_defs) = collect_monotone_and_proj_decls(ast, resolved, interner);
+    let cands = collect_monotone_decls(ast, resolved, interner);
     if cands.is_empty() {
         return MonotoneInfo {
             monotone_defs: FastHashSet::default(),
-            param_proj_defs,
         };
     }
     let graph = build_monotone_call_graph(env, ast, resolved, &cands);
@@ -64,16 +65,8 @@ pub(super) fn collect_monotone_info(
             continue;
         }
         let cand = &cands[comp[0].index()];
-        if verify_single_monotone_decl(
-            env,
-            ast,
-            resolved,
-            interner,
-            cand,
-            &empty_locals,
-            &verified,
-            &param_proj_defs,
-        ) {
+        if verify_single_monotone_decl(env, ast, resolved, interner, cand, &empty_locals, &verified)
+        {
             verified.insert(cand.def_id);
         }
     }
@@ -82,94 +75,67 @@ pub(super) fn collect_monotone_info(
         for cand in &cands {
             if !verified.contains(&cand.def_id) {
                 let fname = interner.resolve(cand.name).unwrap_or("?");
-                diags.push(
-                    DiagDoc::error(
-                        E_FIX_NON_MONOTONE,
-                        cand.span,
-                        format!(
-                            "`@monotone` callable `{fname}` could not be verified monotone in its parameters"
-                        ),
-                    )
-                    .with_note(
-                        "body must be provably order-preserving under the whitelist monotonicity rules (or remove `@monotone`)",
-                    ),
+                let msg = format!(
+                    "`@monotone` callable `{fname}` could not be verified monotone in its parameters"
                 );
+                let note = "body must be top-level (non-capturing) and provably order-preserving under the whitelist monotonicity rules (or remove `@monotone`)";
+                diags.push(DiagDoc::error(E_FIX_NON_MONOTONE, cand.span, msg).with_note(note));
             }
         }
     }
     MonotoneInfo {
         monotone_defs: verified,
-        param_proj_defs,
     }
 }
 
-fn collect_monotone_and_proj_decls<'a>(
+fn collect_monotone_decls<'a>(
     ast: &'a AstArena,
     resolved: &ResolvedUnit,
     interner: &Interner,
-) -> (Vec<MonotoneDecl<'a>>, FastHashSet<DefId>) {
+) -> Vec<MonotoneDecl<'a>> {
     let mut seen_inner: FastHashSet<DeclId> = FastHashSet::default();
     let mut cands = Vec::new();
-    let mut param_proj_defs: FastHashSet<DefId> = FastHashSet::default();
     for raw in 0..ast.decl_count() {
         let id = DeclId(u32::try_from(raw).unwrap_or(u32::MAX));
-        match ast.decl(id) {
+        let Some(Decl::Annotated { annots, decl }) = ast.decl(id) else {
+            continue;
+        };
+        if !annots
+            .iter()
+            .any(|a| interner.resolve(a.name) == Some("monotone"))
+        {
+            continue;
+        }
+        let mut inner = *decl;
+        while let Some(Decl::Annotated { decl: next, .. }) = ast.decl(inner) {
+            inner = *next;
+        }
+        if !seen_inner.insert(inner) {
+            continue;
+        }
+        let Some(def_id) = resolved.decl_def(inner) else {
+            continue;
+        };
+        let span = ast.decl_span(inner).unwrap_or_else(Span::synthetic);
+        let (name, params, body, is_method) = match ast.decl(inner) {
             Some(Decl::Function {
                 name, params, body, ..
-            }) => {
-                if matches!(
-                    interner.resolve(*name),
-                    Some("max" | "min" | "bitOr" | "bitAnd")
-                ) && let Some(def_id) = resolved.decl_def(id)
-                    && unwrap_single_expr_block(ast, *body).is_some_and(|e| {
-                        matches!(ast.expr(e), Some(Expr::Name(s)) if params.iter().any(|p| p.name == *s))
-                    })
-                {
-                    param_proj_defs.insert(def_id);
-                }
-            }
-            Some(Decl::Annotated { annots, decl })
-                if annots
-                    .iter()
-                    .any(|a| interner.resolve(a.name) == Some("monotone")) =>
-            {
-                let mut inner = *decl;
-                while let Some(Decl::Annotated { decl: next, .. }) = ast.decl(inner) {
-                    inner = *next;
-                }
-                if seen_inner.insert(inner)
-                    && let Some(def_id) = resolved.decl_def(inner)
-                {
-                    let span = ast.decl_span(inner).unwrap_or_else(Span::synthetic);
-                    match ast.decl(inner) {
-                        Some(Decl::Function {
-                            name, params, body, ..
-                        }) => cands.push(MonotoneDecl {
-                            def_id,
-                            name: *name,
-                            params,
-                            body: *body,
-                            is_method: false,
-                            span,
-                        }),
-                        Some(Decl::Method {
-                            name, params, body, ..
-                        }) => cands.push(MonotoneDecl {
-                            def_id,
-                            name: *name,
-                            params,
-                            body: *body,
-                            is_method: true,
-                            span,
-                        }),
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
+            }) => (*name, params, *body, false),
+            Some(Decl::Method {
+                name, params, body, ..
+            }) => (*name, params, *body, true),
+            _ => continue,
+        };
+        cands.push(MonotoneDecl {
+            def_id,
+            name,
+            params,
+            body,
+            is_method,
+            span,
+        });
     }
-    (cands, param_proj_defs)
+    cands
 }
 
 fn build_monotone_call_graph(
@@ -178,10 +144,11 @@ fn build_monotone_call_graph(
     resolved: &ResolvedUnit,
     cands: &[MonotoneDecl<'_>],
 ) -> zed_ds::DiGraph {
-    let mut def_to_cand: FastHashMap<DefId, usize> = FastHashMap::default();
-    for (idx, cand) in cands.iter().enumerate() {
-        def_to_cand.insert(cand.def_id, idx);
-    }
+    let def_to_cand: FastHashMap<DefId, usize> = cands
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.def_id, i))
+        .collect();
     let mut builder = DiGraphBuilder::with_nodes(cands.len());
     let mut work: Vec<(ExprId, Option<DefId>)> = Vec::new();
     for (idx, cand) in cands.iter().enumerate() {
@@ -201,8 +168,7 @@ fn build_monotone_call_graph(
             if let Some(def_id) = target
                 && let Some(&callee_idx) = def_to_cand.get(&def_id)
             {
-                let v = DsNodeId(u32::try_from(callee_idx).unwrap_or(u32::MAX));
-                builder.add_edge(u, v);
+                builder.add_edge(u, DsNodeId(u32::try_from(callee_idx).unwrap_or(u32::MAX)));
             }
             push_expr_children_with_owner(ast, eid, owner, &mut work);
         }
@@ -210,10 +176,6 @@ fn build_monotone_call_graph(
     builder.build()
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single-decl monotone check threads env, ast, resolved, interner, decl, empty locals, verified set, and proj set"
-)]
 fn verify_single_monotone_decl(
     env: &TypeEnv,
     ast: &AstArena,
@@ -222,14 +184,22 @@ fn verify_single_monotone_decl(
     cand: &MonotoneDecl<'_>,
     empty_locals: &FastHashSet<SymId>,
     verified: &FastHashSet<DefId>,
-    param_proj_defs: &FastHashSet<DefId>,
 ) -> bool {
+    // Only top-level declarations are guaranteed free of enclosing-loop captures.
+    if !resolved.def(cand.def_id).is_some_and(|info| info.is_top) {
+        return false;
+    }
     let mut gen_vars: FastHashSet<SymId> = FastHashSet::default();
     let mut var_orders: FastHashMap<SymId, VarOrder> = FastHashMap::default();
     for p in cand.params {
         gen_vars.insert(p.name);
         var_orders.insert(p.name, VarOrder::Asc);
     }
+    let this_polarity = if cand.is_method {
+        Polarity::Monotone
+    } else {
+        Polarity::Invariant
+    };
     let ctx = PolarityCtx {
         ast,
         resolved,
@@ -239,12 +209,10 @@ fn verify_single_monotone_decl(
         var_orders: &var_orders,
         step_locals: empty_locals,
         monotone_defs: verified,
-        param_proj_defs,
-        this_polarity: if cand.is_method {
-            Polarity::Monotone
-        } else {
-            Polarity::Invariant
-        },
+        this_polarity,
+        // Sound on `(Z, <=)`: `verify_finite_height_acc` enforces bounded
+        // `int[lo..=hi]` carriers at the loop update site and `VarOrder`
+        // isolation rejects feeding `Asc` outputs into `BitAsc`/`Desc`.
         disallow_arith_shift: false,
     };
     eval_expr_polarity(&ctx, cand.body).is_monotone_or_inv()
@@ -261,7 +229,11 @@ pub(super) fn eval_method_pol(
     args: &[Polarity],
 ) -> Polarity {
     if recv == Polarity::Invariant && args.iter().all(|&a| a == Polarity::Invariant) {
-        return Polarity::Invariant;
+        return if is_local_selected_method(ctx, call_id) {
+            Polarity::Unknown
+        } else {
+            Polarity::Invariant
+        };
     }
     if resolve_call_def(ctx, call_id, None).is_some_and(|d| ctx.monotone_defs.contains(&d)) {
         return fold_monotone_operands(recv, args);
@@ -291,7 +263,11 @@ pub(super) fn eval_call_pol(
     args: &[Polarity],
 ) -> Polarity {
     if args.iter().all(|&a| a == Polarity::Invariant) {
-        return Polarity::Invariant;
+        return if is_non_capturing_static_callee(ctx, call_id, callee_expr, callee) {
+            Polarity::Invariant
+        } else {
+            Polarity::Unknown
+        };
     }
     if resolve_call_def(ctx, call_id, Some(callee_expr))
         .is_some_and(|d| ctx.monotone_defs.contains(&d))
@@ -302,14 +278,14 @@ pub(super) fn eval_call_pol(
         ("max" | "min", [a, b])
             if a.is_natural_ordered()
                 && b.is_natural_ordered()
-                && is_builtin_or_param_proj(ctx, call_id, callee_expr) =>
+                && is_prelude_builtin_call(ctx, call_id, callee_expr) =>
         {
             a.join(*b)
         }
         ("bitOr" | "bitAnd", [a, b])
             if a.is_bit_ordered()
                 && b.is_bit_ordered()
-                && is_builtin_or_param_proj(ctx, call_id, callee_expr) =>
+                && is_prelude_builtin_call(ctx, call_id, callee_expr) =>
         {
             a.join(*b)
         }
@@ -356,25 +332,79 @@ fn resolve_call_def(
     resolve_call_def_raw(ctx.selected_calls, ctx.resolved, call_id, callee_expr)
 }
 
-pub(super) fn is_builtin_or_param_proj(
+fn is_non_capturing_static_callee(
+    ctx: &PolarityCtx<'_>,
+    call_id: ExprId,
+    callee_expr: ExprId,
+    callee: SymId,
+) -> bool {
+    if ctx.step_locals.contains(&callee) || ctx.gen_vars.contains(&callee) {
+        return false;
+    }
+    let Some(def_id) = resolve_call_def(ctx, call_id, Some(callee_expr)) else {
+        return false;
+    };
+    ctx.resolved.def(def_id).is_some_and(|info| {
+        matches!(info.kind, DefKind::Prelude { .. } | DefKind::Import { .. }) || info.is_top
+    })
+}
+
+fn any_method_def(
+    selected_calls: &DenseMap<u32, DefId>,
+    resolved: &ResolvedUnit,
+    call_id: ExprId,
+    mut pred: impl FnMut(DefId) -> bool,
+) -> bool {
+    if let Some(&d) = selected_calls.get(call_id.0) {
+        return pred(d);
+    }
+    any_expr_resolution_def(resolved, call_id, pred)
+}
+
+fn is_local_selected_method(ctx: &PolarityCtx<'_>, call_id: ExprId) -> bool {
+    any_method_def(ctx.selected_calls, ctx.resolved, call_id, |d| {
+        ctx.resolved
+            .def(d)
+            .is_none_or(|info| !matches!(info.kind, DefKind::Prelude { .. }) && !info.is_top)
+    })
+}
+
+pub(super) fn is_prelude_builtin_call(
     ctx: &PolarityCtx<'_>,
     call_id: ExprId,
     callee_expr: ExprId,
 ) -> bool {
-    let Some(def_id) = resolve_call_def(ctx, call_id, Some(callee_expr)) else {
-        return true;
-    };
-    ctx.resolved.def(def_id).is_some_and(|info| {
-        matches!(info.kind, DefKind::Prelude { .. })
-            || (matches!(info.kind, DefKind::Func) && ctx.param_proj_defs.contains(&def_id))
-    })
+    is_prelude_builtin_call_raw(ctx.selected_calls, ctx.resolved, call_id, callee_expr)
 }
 
-fn is_user_selected_method(ctx: &PolarityCtx<'_>, call_id: ExprId) -> bool {
-    ctx.selected_calls.get(call_id.0).is_some_and(|d| {
-        ctx.resolved
-            .def(*d)
-            .is_some_and(|info| !matches!(info.kind, DefKind::Prelude { .. }))
+pub(super) fn is_prelude_builtin_call_raw(
+    selected_calls: &DenseMap<u32, DefId>,
+    resolved: &ResolvedUnit,
+    call_id: ExprId,
+    callee_expr: ExprId,
+) -> bool {
+    let Some(def_id) = resolve_call_def_raw(selected_calls, resolved, call_id, Some(callee_expr))
+    else {
+        return false;
+    };
+    resolved
+        .def(def_id)
+        .is_some_and(|info| matches!(info.kind, DefKind::Prelude { .. }))
+}
+
+pub(super) fn is_user_selected_method(ctx: &PolarityCtx<'_>, call_id: ExprId) -> bool {
+    is_user_selected_method_raw(ctx.selected_calls, ctx.resolved, call_id)
+}
+
+pub(super) fn is_user_selected_method_raw(
+    selected_calls: &DenseMap<u32, DefId>,
+    resolved: &ResolvedUnit,
+    call_id: ExprId,
+) -> bool {
+    any_method_def(selected_calls, resolved, call_id, |d| {
+        resolved
+            .def(d)
+            .is_none_or(|info| !matches!(info.kind, DefKind::Prelude { .. }))
     })
 }
 
@@ -447,28 +477,24 @@ fn extract_var_plus_const(
     eid: ExprId,
     var: SymId,
 ) -> Option<i64> {
+    let is_var = |e| matches!(ast.expr(e), Some(Expr::Name(s)) if *s == var);
     match ast.expr(eid)? {
         Expr::Name(s) if *s == var => Some(0),
         Expr::Binary {
             op: BinOp::Add,
             lhs,
             rhs,
-        } => {
-            if matches!(ast.expr(*lhs), Some(Expr::Name(s)) if *s == var) {
-                extract_const_i64(ast, interner, *rhs)
-            } else if matches!(ast.expr(*rhs), Some(Expr::Name(s)) if *s == var) {
-                extract_const_i64(ast, interner, *lhs)
-            } else {
-                None
-            }
-        }
+        } if is_var(*lhs) => extract_const_i64(ast, interner, *rhs),
+        Expr::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } if is_var(*rhs) => extract_const_i64(ast, interner, *lhs),
         Expr::Binary {
             op: BinOp::Sub,
             lhs,
             rhs,
-        } if matches!(ast.expr(*lhs), Some(Expr::Name(s)) if *s == var) => {
-            extract_const_i64(ast, interner, *rhs)?.checked_neg()
-        }
+        } if is_var(*lhs) => extract_const_i64(ast, interner, *rhs)?.checked_neg(),
         _ => None,
     }
 }

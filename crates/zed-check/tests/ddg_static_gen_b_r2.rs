@@ -145,9 +145,9 @@ fn r2_f09_2b_2c_dual_order_and_bitwise_order_separation() {
         r#"f() { loop { initial b = true; initial s: Set(bool) = Set(); b' = b && false; s' = if b { s.union({ true }) } else { s }; until b' == b && s' == s; } }"#,
         r#"f() { loop { initial n: int[0..=5] = 5; initial b = false; n' = min(n, 0); b' = b || (n >= 1); until n' == n && b' == b; } }"#,
         r#"f() { loop { initial n: int[0..=5] = 5; initial m: int[0..=5] = 0; n' = min(n, 0); m' = max(m, n); until n' == n && m' == m; } }"#,
-        r#"bitOr(a: int[0..=15], b: int[0..=16]) -> int[0..=15] = a; f() { loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 0; x' = bitOr(x, 2); y' = bitOr(y, x + 1); until x' == x && y' == y; } }"#,
-        r#"bitOr(a: int[0..=15], b: int[0..=15]) -> int[0..=15] = a; f() { loop { initial x: int[0..=15] = 0; initial b = false; x' = bitOr(x, 2); b' = b || (x >= 1); until x' == x && b' == b; } }"#,
-        r#"bitOr(a: int[0..=15], b: int[0..=15]) -> int[0..=15] = a; bitAnd(a: int[0..=15], b: int[0..=15]) -> int[0..=15] = a; f() { loop { initial x: int[0..=15] = 7; initial y: int[0..=15] = 0; x' = bitAnd(x, 3); y' = bitOr(y, x); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial x: int[0..=15] = 0; initial y: int[0..=31] = 0; x' = bitOr(x, 2); y' = bitOr(y, x + 1); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial x: int[0..=15] = 0; initial b = false; x' = bitOr(x, 2); b' = b || (x >= 1); until x' == x && b' == b; } }"#,
+        r#"f() { loop { initial x: int[0..=15] = 7; initial y: int[0..=15] = 0; x' = bitAnd(x, 3); y' = bitOr(y, x); until x' == x && y' == y; } }"#,
         r#"f() { loop { initial x: int[0..=5] = 2; x' = max(x, 3); x' = min(x, 1); until x' == x; } }"#,
     ] {
         assert_eq!(
@@ -161,8 +161,8 @@ fn r2_f09_2b_2c_dual_order_and_bitwise_order_separation() {
         r#"f() { loop { initial b = true; initial s: Set(bool) = Set(); b' = b && false; s' = if !b { s.union({ true }) } else { s }; until b' == b && s' == s; } }"#,
         r#"f() { loop { initial n: int[0..=5] = 5; initial b = false; n' = min(n, 0); b' = b || (n <= 1); until n' == n && b' == b; } }"#,
         r#"f() { loop { initial n: int[0..=5] = 5; initial m: int[0..=5] = 5; n' = min(n, 0); m' = min(m, n); until n' == n && m' == m; } }"#,
-        r#"bitOr(a: int[0..=15], b: int[0..=15]) -> int[0..=15] = a; f() { loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 0; x' = bitOr(x, 2); y' = bitOr(y, bitOr(x, 4)); until x' == x && y' == y; } }"#,
-        r#"bitAnd(a: int[0..=15], b: int[0..=15]) -> int[0..=15] = a; f() { loop { initial x: int[0..=15] = 7; initial y: int[0..=15] = 7; x' = bitAnd(x, 3); y' = bitAnd(y, bitAnd(x, 1)); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 0; x' = bitOr(x, 2); y' = bitOr(y, bitOr(x, 4)); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial x: int[0..=15] = 7; initial y: int[0..=15] = 7; x' = bitAnd(x, 3); y' = bitAnd(y, bitAnd(x, 1)); until x' == x && y' == y; } }"#,
         r#"f(flag: bool) { loop { initial x: int[0..=5] = 5; x' = if flag { min(x, 1) } else { x }; until x' == x; } }"#,
     ] {
         assert_eq!(
@@ -903,16 +903,16 @@ probe(x: int) -> int | #a(val: int) | #b = if x == 0 { #b } else { #a(val: x) };
     // 4. `fix_check/polarity.rs`: `BitMonotone`/`BitAntiMonotone` `.invert()`, nested `s.insert(1)`,
     //    `x.max(1)`, `max(x, 1)`, and unannotated call / unknown method polarity fallback.
     for pol_case in [
-        r#"bitOr(a: int[0..=15], b: int[0..=15]) -> int[0..=15] = a; f() { loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 0; x' = bitOr(x, 2); y' = bitOr(y, 10 - x); until x' == x && y' == y; } }"#,
-        r#"bitAnd(a: int[0..=15], b: int[0..=15]) -> int[0..=15] = a; f() { loop { initial x: int[0..=15] = 7; initial y: int[0..=15] = 7; x' = bitAnd(x, 3); y' = bitAnd(y, 10 - x); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 0; x' = bitOr(x, 2); y' = bitOr(y, 10 - x); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial x: int[0..=15] = 7; initial y: int[0..=15] = 7; x' = bitAnd(x, 3); y' = bitAnd(y, 10 - x); until x' == x && y' == y; } }"#,
         r#"f() { loop { initial s: Set(int[0..=5]) = Set(); s' = s.union(s.insert(1)); until s' == s; } }"#,
         r#"f() { loop { initial x: int[0..=5] = 0; initial y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, max(x, 1)); until x' == x && y' == y; } }"#,
         r#"f() { loop { initial x: int[0..=5] = 0; initial y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, x.max(1)); until x' == x && y' == y; } }"#,
         r#"unk(v: int) -> int = v; f() { loop { initial x: int[0..=5] = 0; initial y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, unk(x)); until x' == x && y' == y; } }"#,
         r#"unk(x: int) -> int = x; f() { loop { initial x: int[0..=5] = 0; initial y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, unk(x:)); until x' == x && y' == y; } }"#,
         r#"f() { loop { initial x: int[0..=5] = 0; initial y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, x.foo(y:)); until x' == x && y' == y; } }"#,
-        r#"bitOr(a: int[0..=15], b: int[0..=15]) -> int[0..=15] = a; f() { loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 0; x' = bitOr(x, 2); y' = max(y, max(x, 1)); until x' == x && y' == y; } }"#,
-        r#"bitOr(a: int[0..=15], b: int[0..=15]) -> int[0..=15] = a; f() { loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 0; x' = bitOr(x, 2); y' = max(y, x.max(1)); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 0; x' = bitOr(x, 2); y' = max(y, max(x, 1)); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 0; x' = bitOr(x, 2); y' = max(y, x.max(1)); until x' == x && y' == y; } }"#,
         r#"f() { loop { initial x: int[0..=5] = 0; initial y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, x.foo(1)); until x' == x && y' == y; } }"#,
     ] {
         let _ = check(pol_case);

@@ -16,7 +16,7 @@ use super::guards::{
     expr_yields_loose_failure_atoms, is_map_type, try_classify_absence_guarded_insert,
     unwrap_single_expr_block,
 };
-use super::monotone::MonotoneInfo;
+use super::monotone::{MonotoneInfo, is_prelude_builtin_call, is_user_selected_method};
 use super::orders::{LatticeKind, VarDomainClass, VarOrder, preclassify_var_orders};
 use super::polarity::{Polarity, PolarityCtx, eval_expr_polarity};
 use crate::env::TypeEnv;
@@ -69,7 +69,7 @@ pub(super) fn classify_all_updates(
     reasons: &mut Vec<GenForceReason>,
 ) -> Option<VarDomainClass> {
     let gen_vars: FastHashSet<SymId> = summary.gen_vars.iter().copied().collect();
-    let var_orders = preclassify_var_orders(env, ast, interner, summary);
+    let var_orders = preclassify_var_orders(env, ast, resolved, interner, summary);
     let step_locals: FastHashSet<SymId> = summary.step_locals.iter().map(|l| l.name).collect();
     let uctx = UpdateCtx {
         env,
@@ -82,7 +82,6 @@ pub(super) fn classify_all_updates(
             var_orders: &var_orders,
             step_locals: &step_locals,
             monotone_defs: &monotone.monotone_defs,
-            param_proj_defs: &monotone.param_proj_defs,
             this_polarity: Polarity::Invariant,
             disallow_arith_shift: false,
         },
@@ -192,6 +191,9 @@ fn classify_single_update(
             else {
                 return Err(UpdateReject::NonMonotone);
             };
+            if is_user_selected_method(&uctx.pctx, eid) {
+                return Err(UpdateReject::NonMonotone);
+            }
             classify_method_update(uctx, base, *receiver, *method, args, false, true, state)
         }
         GenVarUpdateKind::PrimedBind => {
@@ -307,16 +309,11 @@ fn classify_if_rhs(
             let else_in =
                 unwrap_single_expr_block(uctx.pctx.ast, eb).ok_or(UpdateReject::NonMonotone)?;
             if !matches!(uctx.pctx.ast.expr(else_in), Some(Expr::Name(s)) if *s == base) {
-                return Err(
-                    if matches!(
-                        classify_leaf_rhs(uctx, base, else_in, state),
-                        Err(UpdateReject::MapOverwrite)
-                    ) {
-                        UpdateReject::MapOverwrite
-                    } else {
-                        UpdateReject::NonMonotone
-                    },
+                let is_ow = matches!(
+                    classify_leaf_rhs(uctx, base, else_in, state),
+                    Err(UpdateReject::MapOverwrite)
                 );
+                return Err(map_def_err(is_ow));
             }
             stack.push((then_branch, true));
             Ok(false)
@@ -351,7 +348,9 @@ fn classify_leaf_rhs(
             method,
             args,
         } => {
-            if !matches!(uctx.pctx.ast.expr(*receiver), Some(Expr::Name(s)) if *s == base) {
+            if !matches!(uctx.pctx.ast.expr(*receiver), Some(Expr::Name(s)) if *s == base)
+                || is_user_selected_method(&uctx.pctx, rhs)
+            {
                 return Err(UpdateReject::NonMonotone);
             }
             classify_method_update(uctx, base, *receiver, *method, args, true, false, state)
@@ -485,7 +484,7 @@ fn classify_call_rhs(
         "bitAnd" => LatticeKind::BitAnd,
         _ => return Err(UpdateReject::NonMonotone),
     };
-    if !super::monotone::is_builtin_or_param_proj(&uctx.pctx, call_id, callee) {
+    if !is_prelude_builtin_call(&uctx.pctx, call_id, callee) {
         return Err(UpdateReject::NonMonotone);
     }
     classify_binary_join(uctx, base, e0, e1, kind, state)

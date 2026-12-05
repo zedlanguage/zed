@@ -2,7 +2,9 @@
 //! indirect function / arrow-intersection call resolution for [`crate::calls`].
 
 use zed_diag::DiagDoc;
+use zed_domains::{Bound, Interval};
 use zed_intern::{Interner, SymId};
+use zed_num::Int;
 use zed_span::Span;
 use zed_syntax::ast::ExprId;
 use zed_types::{
@@ -56,8 +58,8 @@ fn is_strictly_more_specific_tys(arena: &TypeArena, a: &[TypeId], b: &[TypeId]) 
 }
 
 /// Refines return intervals for standard prelude numeric helpers (`abs`, `min`,
-/// `max`). Strictly gated on `sig.is_prelude` so user-defined functions with
-/// the same names are never rewritten.
+/// `max`, `bitOr`, `bitAnd`). Strictly gated on `sig.is_prelude` so
+/// user-defined functions with the same names are never rewritten.
 pub(crate) fn refine_prelude_return(
     env: &mut TypeEnv,
     interner: &Interner,
@@ -71,32 +73,64 @@ pub(crate) fn refine_prelude_return(
         return sig.ret_ty;
     };
     match (name, args) {
-        ("abs", [a]) => {
-            if let Some(d) = extract_int_domain(&env.arena, a.ty) {
-                return env.arena.int_interval(d.interval().abs());
-            }
-            sig.ret_ty
-        }
-        ("min", [a, b]) => {
-            if let (Some(da), Some(db)) = (
+        ("abs", [a]) => extract_int_domain(&env.arena, a.ty)
+            .map_or(sig.ret_ty, |d| env.arena.int_interval(d.interval().abs())),
+        ("min" | "max" | "bitOr" | "bitAnd", [a, b]) => {
+            let (Some(da), Some(db)) = (
                 extract_int_domain(&env.arena, a.ty),
                 extract_int_domain(&env.arena, b.ty),
-            ) {
-                return env.arena.int_interval(da.interval().min(db.interval()));
-            }
-            sig.ret_ty
-        }
-        ("max", [a, b]) => {
-            if let (Some(da), Some(db)) = (
-                extract_int_domain(&env.arena, a.ty),
-                extract_int_domain(&env.arena, b.ty),
-            ) {
-                return env.arena.int_interval(da.interval().max(db.interval()));
-            }
-            sig.ret_ty
+            ) else {
+                return sig.ret_ty;
+            };
+            let iv = match name {
+                "min" => da.interval().min(db.interval()),
+                "max" => da.interval().max(db.interval()),
+                _ => match nonneg_bitwise_interval(da.interval(), db.interval(), name == "bitOr") {
+                    Some(iv) => iv,
+                    None => return sig.ret_ty,
+                },
+            };
+            env.arena.int_interval(iv)
         }
         _ => sig.ret_ty,
     }
+}
+
+fn nonneg_bitwise_interval(a: &Interval, b: &Interval, is_or: bool) -> Option<Interval> {
+    let (
+        Interval::Range {
+            lo: Bound::Finite(la),
+            hi: Bound::Finite(ha),
+        },
+        Interval::Range {
+            lo: Bound::Finite(lb),
+            hi: Bound::Finite(hb),
+        },
+    ) = (a, b)
+    else {
+        return None;
+    };
+    if la.signum() < 0 || lb.signum() < 0 {
+        return None;
+    }
+    if !is_or {
+        return Some(Interval::closed(
+            Bound::Finite(Int::zero()),
+            Bound::Finite(ha.min(hb).clone()),
+        ));
+    }
+    let bits = ha.max(hb).bit_len();
+    let mask = if bits == 0 {
+        Int::zero()
+    } else if bits <= 126 {
+        Int::from((1i128 << bits) - 1)
+    } else {
+        return None;
+    };
+    Some(Interval::closed(
+        Bound::Finite(la.max(lb).clone()),
+        Bound::Finite(mask),
+    ))
 }
 
 /// Resolves an indirect call through a single arrow `A -> B` or an intersection

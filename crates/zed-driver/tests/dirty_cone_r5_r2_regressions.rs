@@ -1,0 +1,296 @@
+//! Regression tests (`#1077`) for `R5-R2-A` dirty-cone eviction (`R5-R2-U3`)
+//! and end-to-end `compile_source` verification of `R5-R2-U1` / `R5-R2-U2`.
+
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+
+use zed_check::fix_check::IterationOrder;
+use zed_driver::{
+    CompileConfig, ConeEdgeSpec, ConeNodeId, ConeNodeSpec, DirtyConeEngine, DirtyConeError,
+    DirtyConeGraph, NodeMode, compile_source,
+};
+use zed_rt::{FactAddr, FactDomain, FactHasher, OwnedWord, RtHeap};
+use zed_zir::VersionRank;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn addr_for(tag: u64) -> FactAddr {
+    let mut h = FactHasher::new(FactDomain::FactAddr);
+    h.write_u64(tag);
+    h.finish()
+}
+
+fn spec(id: u32, epoch: u64, step: u64) -> ConeNodeSpec {
+    ConeNodeSpec {
+        id: ConeNodeId(id),
+        fact_addr: addr_for(u64::from(id) + 100),
+        rank: VersionRank::new(epoch, step),
+        mode: NodeMode::Monotone,
+        zir_value: None,
+    }
+}
+
+fn edge(src: u32, dst: u32) -> ConeEdgeSpec {
+    ConeEdgeSpec {
+        src: ConeNodeId(src),
+        dst: ConeNodeId(dst),
+    }
+}
+
+fn eval_clamp1(
+    id: ConeNodeId,
+    preds: &[OwnedWord],
+    _heap: &mut RtHeap,
+) -> Result<OwnedWord, DirtyConeError> {
+    let sum: i64 = preds.iter().filter_map(OwnedWord::as_int).sum();
+    if id == ConeNodeId(1) {
+        Ok(OwnedWord::int(sum.clamp(0, 10)))
+    } else {
+        Ok(OwnedWord::int(sum + i64::from(id.0)))
+    }
+}
+
+fn cached_int(e: &DirtyConeEngine, h: &RtHeap, id: u32) -> Result<Option<i64>, DirtyConeError> {
+    Ok(e.get_value(h, ConeNodeId(id))?
+        .and_then(|(r, _)| r.as_word().as_int()))
+}
+
+/// `#1077` (`R5-R2-U3`): on an unchanged-input wave after non-upward-closed
+/// eviction with ZERO evicted root inputs (`2` and `5` evicted while `3` stayed
+/// cached via `retain_cached_pred`), restoring `2` wakes cached successor `3`,
+/// whose sibling evicted derived predecessor `5` MUST be pre-queued restore-only
+/// so the wave succeeds cleanly instead of failing with `MissingInputValue(5)`.
+#[test]
+fn r5_r2_u3_unchanged_input_wave_restores_sibling_evicted_predecessor() -> TestResult {
+    // 8-node DAG: 0 -> 1(clamp 10) -> 2 -> 3 -> 7, 4 -> 5 -> 3, 6 -> 7.
+    let graph = DirtyConeGraph::new(
+        vec![
+            spec(0, 0, 0),
+            spec(1, 1, 0),
+            spec(2, 2, 0),
+            spec(3, 3, 0),
+            spec(4, 0, 1),
+            spec(5, 1, 1),
+            spec(6, 0, 2),
+            spec(7, 4, 0),
+        ],
+        vec![
+            edge(0, 1),
+            edge(1, 2),
+            edge(2, 3),
+            edge(3, 7),
+            edge(4, 5),
+            edge(5, 3),
+            edge(6, 7),
+        ],
+    )?;
+    let mut heap = RtHeap::new();
+    let mut eng = DirtyConeEngine::new(graph.clone());
+
+    // Wave 1 (epoch 1): seed all 8 nodes.
+    // 1=10, 2=12, 5=25, 3=12+25+3=40, 7=40+30+7=77.
+    eng.commit_wave(
+        &mut heap,
+        1,
+        vec![
+            (ConeNodeId(0), OwnedWord::int(15)),
+            (ConeNodeId(4), OwnedWord::int(20)),
+            (ConeNodeId(6), OwnedWord::int(30)),
+        ],
+        eval_clamp1,
+    )?;
+    assert_eq!(cached_int(&eng, &heap, 3)?, Some(40));
+    assert_eq!(cached_int(&eng, &heap, 7)?, Some(77));
+
+    // Wave 2 (epoch 60): 0=16 cuts off at node 1 (=10), 4=20 cuts off at 4,
+    // 6=31 evaluates 7 and touches cached 3 via retain_cached_pred -> leaves 2 & 5 at epoch 1!
+    eng.commit_wave(
+        &mut heap,
+        60,
+        vec![
+            (ConeNodeId(0), OwnedWord::int(16)),
+            (ConeNodeId(4), OwnedWord::int(20)),
+            (ConeNodeId(6), OwnedWord::int(31)),
+        ],
+        eval_clamp1,
+    )?;
+    assert_eq!(eng.evict_older_than(&mut heap, 50)?, 2);
+    assert_eq!(cached_int(&eng, &heap, 2)?, None);
+    assert_eq!(cached_int(&eng, &heap, 5)?, None);
+    assert_eq!(cached_int(&eng, &heap, 3)?, Some(40));
+    assert_eq!(cached_int(&eng, &heap, 7)?, Some(78));
+
+    // Wave 3 (epoch 61): unchanged input (0=16) MUST succeed, restoring 5 & 2
+    // before evaluating 3, cutting off at 3 without re-evaluating 7!
+    let rep = eng.commit_wave(
+        &mut heap,
+        61,
+        vec![(ConeNodeId(0), OwnedWord::int(16))],
+        eval_clamp1,
+    )?;
+    assert_eq!(
+        rep.evaluated_nodes,
+        vec![ConeNodeId(5), ConeNodeId(2), ConeNodeId(3)]
+    );
+    assert_eq!(rep.cutoff_nodes, vec![ConeNodeId(0), ConeNodeId(3)]);
+    assert_eq!(cached_int(&eng, &heap, 2)?, Some(12));
+    assert_eq!(cached_int(&eng, &heap, 5)?, Some(25));
+    assert_eq!(cached_int(&eng, &heap, 3)?, Some(40));
+    assert_eq!(cached_int(&eng, &heap, 7)?, Some(78));
+
+    // Wave 4 (epoch 62): once evicted nodes are restored, unchanged input cuts off with 0 evals.
+    let rep4 = eng.commit_wave(
+        &mut heap,
+        62,
+        vec![(ConeNodeId(0), OwnedWord::int(16))],
+        eval_clamp1,
+    )?;
+    assert!(rep4.evaluated_nodes.is_empty());
+    assert_eq!(rep4.cutoff_nodes, vec![ConeNodeId(0)]);
+    eng.release_all(&mut heap)?;
+
+    // Part 2: 2-hop evicted sibling chain (4 -> 8 -> 5 -> 3) restores transitively in rank order.
+    let g_twohop = DirtyConeGraph::new(
+        vec![
+            spec(0, 0, 0),
+            spec(1, 1, 0),
+            spec(2, 3, 0),
+            spec(3, 4, 0),
+            spec(4, 0, 1),
+            spec(5, 2, 0),
+            spec(6, 0, 2),
+            spec(7, 5, 0),
+            spec(8, 1, 1),
+        ],
+        vec![
+            edge(0, 1),
+            edge(1, 2),
+            edge(2, 3),
+            edge(3, 7),
+            edge(4, 8),
+            edge(8, 5),
+            edge(5, 3),
+            edge(6, 7),
+        ],
+    )?;
+    let mut eng2 = DirtyConeEngine::new(g_twohop);
+    eng2.commit_wave(
+        &mut heap,
+        1,
+        vec![
+            (ConeNodeId(0), OwnedWord::int(15)),
+            (ConeNodeId(4), OwnedWord::int(20)),
+            (ConeNodeId(6), OwnedWord::int(30)),
+        ],
+        eval_clamp1,
+    )?;
+    eng2.commit_wave(
+        &mut heap,
+        60,
+        vec![
+            (ConeNodeId(0), OwnedWord::int(16)),
+            (ConeNodeId(4), OwnedWord::int(20)),
+            (ConeNodeId(6), OwnedWord::int(31)),
+        ],
+        eval_clamp1,
+    )?;
+    assert_eq!(eng2.evict_older_than(&mut heap, 50)?, 3); // 2, 5, 8 evicted.
+    let rep2 = eng2.commit_wave(
+        &mut heap,
+        61,
+        vec![(ConeNodeId(0), OwnedWord::int(16))],
+        eval_clamp1,
+    )?;
+    assert_eq!(
+        rep2.evaluated_nodes,
+        vec![ConeNodeId(8), ConeNodeId(5), ConeNodeId(2), ConeNodeId(3)]
+    );
+    eng2.release_all(&mut heap)?;
+
+    // Part 3: when sibling root input `4` WAS evicted along with `2` and `5`,
+    // unchanged input `(0=16)` fails closed naming missing root input `4` (never derived `5`).
+    let mut eng3 = DirtyConeEngine::new(graph);
+    eng3.commit_wave(
+        &mut heap,
+        1,
+        vec![
+            (ConeNodeId(0), OwnedWord::int(15)),
+            (ConeNodeId(4), OwnedWord::int(20)),
+            (ConeNodeId(6), OwnedWord::int(30)),
+        ],
+        eval_clamp1,
+    )?;
+    eng3.commit_wave(
+        &mut heap,
+        60,
+        vec![
+            (ConeNodeId(0), OwnedWord::int(16)),
+            (ConeNodeId(6), OwnedWord::int(31)),
+        ],
+        eval_clamp1,
+    )?;
+    assert_eq!(eng3.evict_older_than(&mut heap, 50)?, 3); // 2, 4, 5 evicted.
+    let err = eng3.commit_wave(
+        &mut heap,
+        61,
+        vec![(ConeNodeId(0), OwnedWord::int(16))],
+        eval_clamp1,
+    );
+    assert_eq!(
+        err,
+        Err(DirtyConeError::MissingInputValue { id: ConeNodeId(4) })
+    );
+    eng3.release_all(&mut heap)?;
+    assert_eq!(heap.live_objects(), 0);
+    Ok(())
+}
+
+/// `#1077` (`R5-R2-U1`, `R5-R2-U2`): end-to-end `compile_source` must NEVER
+/// classify oscillating user-shadowed `max`/`bitOr`/`int.max` loops or
+/// loop-local closure captures as `IterationOrder::Fix(_)`.
+#[test]
+fn r5_r2_u1_u2_compile_source_downgrades_shadowed_and_capturing_loops() -> TestResult {
+    let cases = [
+        r#"
+max(a: int[0..=10], b: int[0..=10]) -> int[0..=10] = b;
+f() -> int[0..=10] = (loop {
+    initial x: int[0..=10] = 0;
+    initial y: int[0..=10] = 10;
+    x' = max(x, y);
+    y' = max(y, x);
+    until x' == x && y' == y;
+}).x;
+"#,
+        r#"
+f() -> bool = (loop {
+    initial a = false;
+    initial b = false;
+    local g = () -> !a;
+    a' = a || true;
+    b' = b || g();
+    until a' == a && b' == b;
+}).b;
+"#,
+    ];
+    for src in cases {
+        let out = compile_source("r5_r2_a.zed", src, CompileConfig::default())?;
+        assert!(
+            !out.has_errors(),
+            "unexpected compile errors:\n{src}\ndiags: {:?}",
+            out.diagnostics
+        );
+        assert!(
+            !out.staged.typed.fix_classifications().is_empty(),
+            "expected at least one loop classification:\n{src}"
+        );
+        for cls in out.staged.typed.fix_classifications().values() {
+            assert_eq!(
+                cls.order,
+                IterationOrder::Gen,
+                "end-to-end compile_source must assign IterationOrder::Gen:\n{src}"
+            );
+        }
+    }
+    Ok(())
+}

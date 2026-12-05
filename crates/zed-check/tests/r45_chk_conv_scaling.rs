@@ -261,7 +261,6 @@ fn build_reverse_monotone_chain_fixture(n: usize) -> PreparedUnit {
 
 fn build_user_fn_loop_calls_fixture(n: usize) -> PreparedUnit {
     let mut src = String::with_capacity(n * 80 + 256);
-    src.push_str("bitOr(a: int[0..=15], b: int[0..=15]) -> int[0..=15] = a;\n");
     for i in 0..n {
         let _ = writeln!(src, "u{i}(x: int[0..=15]) -> int[0..=15] = x;");
     }

@@ -2,11 +2,14 @@
 //! keyed-push uniqueness helpers backing [`super::updates`]
 //! (`design/03-04 §4.6`, `design/06-04 §4.3 #11`, `R5-03/ddg-static-gen-b`).
 
+use zed_ds::DenseMap;
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
+use zed_resolve::{DefId, ResolvedUnit};
 use zed_syntax::ast::{AstArena, BinOp, DisplayExpr, Expr, ExprId, UnaryOp};
 use zed_types::{TypeNode, has_atoms};
 
+use super::monotone::{is_user_selected_method, is_user_selected_method_raw};
 use super::polarity::{Polarity, PolarityCtx, eval_expr_polarity};
 use crate::descent::numeric_expr::{AffineExpr, extract_affine_expr};
 use crate::env::TypeEnv;
@@ -22,9 +25,14 @@ pub(super) fn try_classify_absence_guarded_insert(
     then_b: ExprId,
     else_b: ExprId,
 ) -> bool {
-    let Some((guard_key, insert_on_then)) =
-        parse_membership_guard(pctx.ast, pctx.interner, base, cond)
-    else {
+    let Some((guard_key, insert_on_then)) = parse_membership_guard(
+        pctx.ast,
+        pctx.selected_calls,
+        pctx.resolved,
+        pctx.interner,
+        base,
+        cond,
+    ) else {
         return false;
     };
     if eval_expr_polarity(pctx, guard_key) != Polarity::Invariant {
@@ -54,6 +62,7 @@ pub(super) fn try_classify_absence_guarded_insert(
     };
     if !matches!(pctx.ast.expr(*receiver), Some(Expr::Name(s)) if *s == base)
         || !matches!(pctx.interner.resolve(*method), Some("set" | "insert"))
+        || is_user_selected_method(pctx, ins_inner)
     {
         return false;
     }
@@ -70,6 +79,8 @@ pub(super) fn try_classify_absence_guarded_insert(
 
 pub(super) fn parse_membership_guard(
     ast: &AstArena,
+    selected_calls: &DenseMap<u32, DefId>,
+    resolved: &ResolvedUnit,
     interner: &Interner,
     base: SymId,
     cond: ExprId,
@@ -79,7 +90,8 @@ pub(super) fn parse_membership_guard(
             op: UnaryOp::Not,
             operand,
         } => {
-            let (k, ins_then) = parse_membership_guard(ast, interner, base, *operand)?;
+            let (k, ins_then) =
+                parse_membership_guard(ast, selected_calls, resolved, interner, base, *operand)?;
             Some((k, !ins_then))
         }
         Expr::Binary {
@@ -98,7 +110,8 @@ pub(super) fn parse_membership_guard(
             args,
         } if matches!(ast.expr(*receiver), Some(Expr::Name(s)) if *s == base)
             && interner.resolve(*method) == Some("contains")
-            && args.len() == 1 =>
+            && args.len() == 1
+            && !is_user_selected_method_raw(selected_calls, resolved, cond) =>
         {
             Some((args[0].value?, false))
         }
@@ -376,7 +389,6 @@ mod tests {
             var_orders: &vo,
             step_locals: &sl,
             monotone_defs: &mf,
-            param_proj_defs: &mf,
             this_polarity: Polarity::Invariant,
             disallow_arith_shift: false,
         };
@@ -466,7 +478,6 @@ mod tests {
                 var_orders: &vo2,
                 step_locals: &s2,
                 monotone_defs: &m2,
-                param_proj_defs: &m2,
                 this_polarity: Polarity::Invariant,
                 disallow_arith_shift: ds,
             };

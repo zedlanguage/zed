@@ -34,8 +34,13 @@ fn hash_key<T: Hash>(key: &T) -> usize {
     (x ^ (x >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd) as usize
 }
 
-/// Deterministic zero-dependency open-addressed set for `O(1)` DAG visited/memo lookups
-/// (never iterated; keeps `zed-rt` standalone with deterministic hashing).
+/// Deterministic zero-dependency open-addressed set for `O(1)` DAG visited/memo
+/// lookups.
+///
+/// Never iterated, so bucket layout is unobservable. Implemented locally rather
+/// than reusing `zed_hash::FastHashSet` because `zed-rt` is a standalone
+/// `< 1 MB` runtime crate with zero workspace-crate dependencies (enforced by
+/// the 6-layer crate DAG in `xtask check-dag`).
 pub(crate) struct PtrSet<T> {
     slots: Vec<Option<T>>,
     len: usize,

@@ -204,7 +204,6 @@ max(x, 1), max(x, !b), bitOr(x, 1), m_fn(x), m_fn(!b), #tag(1), \
             var_orders: &var_orders,
             step_locals: &step_locals,
             monotone_defs: &mon.monotone_defs,
-            param_proj_defs: &mon.param_proj_defs,
             this_polarity: Polarity::Invariant,
             disallow_arith_shift: false,
         };
@@ -231,8 +230,10 @@ max(x, 1), max(x, !b), bitOr(x, 1), m_fn(x), m_fn(!b), #tag(1), \
     #[test]
     fn monotone_builtin_method_and_call_edge_matrix() {
         let mut i = Interner::new();
-        let p = parse_module(FileId(0), "f(n: int) = 0;", &mut i);
-        let res = zed_resolve::resolve_unit(&p.arena, &p.top_decls, &i, &Default::default());
+        let src = "f(n: int) = (min(n, 0), max(n, 0), bitOr(n, 0), bitAnd(n, 0));";
+        let p = parse_module(FileId(0), src, &mut i);
+        let pre = crate::standard_prelude_with_collections(&mut i);
+        let res = zed_resolve::resolve_unit(&p.arena, &p.top_decls, &i, &pre);
         let env = TypeEnv::new(&res, &mut i);
         let (gv, empty_syms, empty_defs, vo) = (
             [i.intern("n")].into_iter().collect(),
@@ -256,17 +257,30 @@ max(x, 1), max(x, !b), bitOr(x, 1), m_fn(x), m_fn(!b), #tag(1), \
             var_orders: &vo,
             step_locals: &empty_syms,
             monotone_defs: &empty_defs,
-            param_proj_defs: &empty_defs,
             this_polarity: Polarity::Invariant,
             disallow_arith_shift: false,
         };
-        let (e0, inv, mono, bit, unk) = (
-            ExprId(0),
+        let (e_unres, inv, mono, bit, unk) = (
+            ExprId(u32::MAX),
             Polarity::Invariant,
             Polarity::Monotone,
             Polarity::BitMonotone,
             Polarity::Unknown,
         );
+        let calls: Vec<(ExprId, ExprId)> = match p.arena.decl(p.top_decls[0]) {
+            Some(Decl::Function { body, .. }) => match p.arena.expr(*body) {
+                Some(Expr::Tuple(xs)) => xs
+                    .iter()
+                    .filter_map(|&cid| match p.arena.expr(cid) {
+                        Some(Expr::Call { callee, .. }) => Some((cid, *callee)),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        assert_eq!(calls.len(), 4);
         for (sym, r, a, exp) in [
             (min_s, mono, inv, mono),
             (max_s, unk, mono, unk),
@@ -274,16 +288,19 @@ max(x, 1), max(x, !b), bitOr(x, 1), m_fn(x), m_fn(!b), #tag(1), \
             (ins_s, mono, inv, mono),
             (ins_s, unk, inv, unk),
         ] {
-            assert_eq!(eval_method_pol(&ctx, e0, sym, r, &[a]), exp);
+            assert_eq!(eval_method_pol(&ctx, e_unres, sym, r, &[a]), exp);
         }
-        for (sym, a, b, exp) in [
-            (min_s, mono, inv, mono),
-            (max_s, unk, mono, unk),
-            (bor_s, bit, inv, bit),
-            (band_s, mono, inv, unk),
-            (bor_s, bit, unk, unk),
+        for ((cid, ce), sym, a, b, exp) in [
+            (calls[0], min_s, mono, inv, mono),
+            (calls[1], max_s, unk, mono, unk),
+            (calls[2], bor_s, bit, inv, bit),
+            (calls[3], band_s, mono, inv, unk),
+            (calls[2], bor_s, bit, unk, unk),
+            // Unresolved call/callee must fail closed to Unknown (never fail-open).
+            ((e_unres, e_unres), min_s, mono, inv, unk),
+            ((e_unres, e_unres), bor_s, inv, inv, unk),
         ] {
-            assert_eq!(eval_call_pol(&ctx, e0, e0, sym, &[a, b]), exp);
+            assert_eq!(eval_call_pol(&ctx, cid, ce, sym, &[a, b]), exp);
         }
         assert_eq!(fold_monotone_operands(bit, &[]), unk);
         assert_eq!(fold_monotone_operands(Polarity::AntiMonotone, &[inv]), unk);

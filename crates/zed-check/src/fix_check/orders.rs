@@ -7,11 +7,13 @@
 
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
+use zed_resolve::ResolvedUnit;
 use zed_syntax::ast::{
     AstArena, BinOp, Expr, ExprId, GenVarUpdate, GenVarUpdateKind, LoopSyntaxSummary, Stmt,
 };
 
 use super::guards::{is_map_type, parse_membership_guard, unwrap_single_expr_block};
+use super::monotone::{is_prelude_builtin_call_raw, is_user_selected_method_raw};
 use crate::env::TypeEnv;
 
 /// Specific lattice carrier recognized for a `Fix(Lattice)` variable.
@@ -92,6 +94,7 @@ fn combine_order(prev: Option<VarOrder>, next: VarOrder) -> VarOrder {
 pub(super) fn preclassify_var_orders(
     env: &TypeEnv,
     ast: &AstArena,
+    resolved: &ResolvedUnit,
     interner: &Interner,
     summary: &LoopSyntaxSummary,
 ) -> FastHashMap<SymId, VarOrder> {
@@ -100,7 +103,7 @@ pub(super) fn preclassify_var_orders(
         let Some(base) = upd.base_sym else {
             continue;
         };
-        let next = peek_update_order(env, ast, interner, upd, base);
+        let next = peek_update_order(env, ast, resolved, interner, upd, base);
         let merged = combine_order(orders.get(&base).copied(), next);
         orders.insert(base, merged);
     }
@@ -113,6 +116,7 @@ pub(super) fn preclassify_var_orders(
 fn peek_update_order(
     env: &TypeEnv,
     ast: &AstArena,
+    resolved: &ResolvedUnit,
     interner: &Interner,
     upd: &GenVarUpdate,
     base: SymId,
@@ -132,13 +136,16 @@ fn peek_update_order(
             else {
                 return VarOrder::Unknown;
             };
+            if is_user_selected_method_raw(&env.selected_calls, resolved, eid) {
+                return VarOrder::Unknown;
+            }
             peek_method_order(env, interner, *receiver, *method, args.len(), false)
         }
         GenVarUpdateKind::PrimedBind => {
             let Some(Stmt::Bind { value, .. }) = upd.stmt.and_then(|s| ast.stmt(s)) else {
                 return VarOrder::Unknown;
             };
-            peek_bind_order(env, ast, interner, base, *value)
+            peek_bind_order(env, ast, resolved, interner, base, *value)
         }
     }
 }
@@ -146,6 +153,7 @@ fn peek_update_order(
 fn peek_bind_order(
     env: &TypeEnv,
     ast: &AstArena,
+    resolved: &ResolvedUnit,
     interner: &Interner,
     base: SymId,
     rhs: ExprId,
@@ -165,7 +173,9 @@ fn peek_bind_order(
                 then_branch,
                 else_branch: Some(eb),
             } => {
-                if parse_membership_guard(ast, interner, base, *cond).is_some() {
+                if parse_membership_guard(ast, &env.selected_calls, resolved, interner, base, *cond)
+                    .is_some()
+                {
                     acc = Some(combine_order(acc, VarOrder::Definedness));
                 } else {
                     stack.push(*eb);
@@ -178,7 +188,7 @@ fn peek_bind_order(
                 }
             }
             _ => {
-                let leaf = peek_leaf_order(env, ast, interner, base, expr);
+                let leaf = peek_leaf_order(env, ast, resolved, interner, base, inner, expr);
                 acc = Some(combine_order(acc, leaf));
             }
         }
@@ -189,8 +199,10 @@ fn peek_bind_order(
 fn peek_leaf_order(
     env: &TypeEnv,
     ast: &AstArena,
+    resolved: &ResolvedUnit,
     interner: &Interner,
     base: SymId,
+    call_id: ExprId,
     expr: &Expr,
 ) -> VarOrder {
     match expr {
@@ -201,17 +213,27 @@ fn peek_leaf_order(
             receiver,
             method,
             args,
-        } => peek_method_order(env, interner, *receiver, *method, args.len(), true),
-        Expr::Call { callee, args } if args.len() == 2 => match ast.expr(*callee) {
-            Some(Expr::Name(s)) => match interner.resolve(*s).unwrap_or("") {
-                "max" => VarOrder::Asc,
-                "min" => VarOrder::Desc,
-                "bitOr" => VarOrder::BitAsc,
-                "bitAnd" => VarOrder::BitDesc,
+        } => {
+            if is_user_selected_method_raw(&env.selected_calls, resolved, call_id) {
+                return VarOrder::Unknown;
+            }
+            peek_method_order(env, interner, *receiver, *method, args.len(), true)
+        }
+        Expr::Call { callee, args } if args.len() == 2 => {
+            if !is_prelude_builtin_call_raw(&env.selected_calls, resolved, call_id, *callee) {
+                return VarOrder::Unknown;
+            }
+            match ast.expr(*callee) {
+                Some(Expr::Name(s)) => match interner.resolve(*s).unwrap_or("") {
+                    "max" => VarOrder::Asc,
+                    "min" => VarOrder::Desc,
+                    "bitOr" => VarOrder::BitAsc,
+                    "bitAnd" => VarOrder::BitDesc,
+                    _ => VarOrder::Unknown,
+                },
                 _ => VarOrder::Unknown,
-            },
-            _ => VarOrder::Unknown,
-        },
+            }
+        }
         _ => VarOrder::Unknown,
     }
 }

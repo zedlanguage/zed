@@ -158,7 +158,7 @@ f() = {
         "@monotone clamp_lt_flip(n: int[0..=100]) -> int[0..=100] = if 0 < n { n } else { 0 };\nf() = loop { initial n: int[0..=100] = 0; n' = max(n, clamp_lt_flip(n)); until n' == n; };",
         "@monotone clamp_ge_flip(n: int[0..=100]) -> int[0..=100] = if 100 >= n { n } else { 100 };\nf() = loop { initial n: int[0..=100] = 0; n' = max(n, clamp_ge_flip(n)); until n' == n; };",
         "f() = loop { initial n: int[0..=100] = 0; n' = max(n, if n < 100 { n } else { 100 }); until n' == n; };",
-        "bitOr(a: int[0..=15], b: int[0..=15]) -> int[0..=15] = b;\nf() = loop { initial x: int[0..=15] = 0; x' = bitOr(x, bitOr(x, 2)); until x' == x; };",
+        "f() = loop { initial x: int[0..=15] = 0; x' = bitOr(x, bitOr(x, 2)); until x' == x; };",
     ] {
         let (t, ord) = loop_order_of(ok_src)?;
         assert!(
@@ -240,8 +240,8 @@ f() = {
 fn monotone_method_receiver_order_isolation_and_scc_cycles() -> TestRes {
     // 1. P0 soundness: `@monotone int.bump()` is monotone under `<=`, NOT `<=_bit` / `>=_bit` / `>=`.
     for bad_recv in [
-        "bitOr(a: int[0..=15], b: int[0..=16]) -> int[0..=15] = a;\n@monotone int.bump() -> int = this + 1;\nf() = loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 0; x' = bitOr(x, 2); y' = bitOr(y, x.bump()); until x' == x && y' == y; };",
-        "bitAnd(a: int[0..=15], b: int[0..=16]) -> int[0..=15] = a;\n@monotone int.bump() -> int = this + 1;\nf() = loop { initial x: int[0..=15] = 7; initial y: int[0..=15] = 7; x' = bitAnd(x, 3); y' = bitAnd(y, x.bump()); until x' == x && y' == y; };",
+        "@monotone int.bump() -> int = this + 1;\nf() = loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 0; x' = bitOr(x, 2); y' = bitOr(y, x.bump()); until x' == x && y' == y; };",
+        "@monotone int.bump() -> int = this + 1;\nf() = loop { initial x: int[0..=15] = 7; initial y: int[0..=15] = 7; x' = bitAnd(x, 3); y' = bitAnd(y, x.bump()); until x' == x && y' == y; };",
         "@monotone int.bump() -> int = this + 1;\nf() = loop { initial x: int[0..=15] = 5; initial y: int[0..=15] = 5; x' = min(x, 1); y' = min(y, x.bump()); until x' == x && y' == y; };",
     ] {
         let (t, ord) = loop_order_of(bad_recv)?;

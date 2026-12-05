@@ -4,7 +4,7 @@
 use zed_ds::DenseMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
-use zed_resolve::{DefId, ResolvedUnit};
+use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
 use zed_syntax::ast::{AstArena, BinOp, DisplayExpr, Expr, ExprId, StringPart, UnaryOp};
 
 use super::monotone::{eval_call_pol, eval_clamped_if_pol, eval_method_pol};
@@ -87,7 +87,6 @@ pub(super) struct PolarityCtx<'a> {
     pub(super) var_orders: &'a FastHashMap<SymId, VarOrder>,
     pub(super) step_locals: &'a FastHashSet<SymId>,
     pub(super) monotone_defs: &'a FastHashSet<DefId>,
-    pub(super) param_proj_defs: &'a FastHashSet<DefId>,
     pub(super) this_polarity: Polarity,
     pub(super) disallow_arith_shift: bool,
 }
@@ -214,7 +213,11 @@ fn push_eval_step(
         | Expr::OpFunc(_)
         | Expr::Display(DisplayExpr::Empty) => vals.push(Polarity::Invariant),
         Expr::This => vals.push(ctx.this_polarity),
-        Expr::Name(sym) => vals.push(ctx.var_polarity(sym)),
+        Expr::Name(sym) => vals.push(if is_non_top_callable_ref(ctx.resolved, eid) {
+            Polarity::Unknown
+        } else {
+            ctx.var_polarity(sym)
+        }),
         Expr::Unary { op, operand } => {
             work.push(PolStep::Unary(*op));
             work.push(PolStep::Eval(*operand));
@@ -383,6 +386,35 @@ fn push_eval_call_step(
         }
         _ => vals.push(Polarity::Unknown),
     }
+}
+
+pub(super) fn any_expr_resolution_def(
+    resolved: &ResolvedUnit,
+    eid: ExprId,
+    mut pred: impl FnMut(DefId) -> bool,
+) -> bool {
+    match resolved.expr_resolution(eid) {
+        Some(Resolution::Single(d)) => pred(*d),
+        Some(
+            Resolution::Overload(set_id)
+            | Resolution::Ufcs {
+                candidates: set_id, ..
+            },
+        ) => resolved
+            .overload_candidates(*set_id)
+            .iter()
+            .copied()
+            .any(pred),
+        _ => false,
+    }
+}
+
+fn is_non_top_callable_ref(resolved: &ResolvedUnit, eid: ExprId) -> bool {
+    any_expr_resolution_def(resolved, eid, |d| {
+        resolved.def(d).is_none_or(|info| {
+            matches!(info.kind, DefKind::Func | DefKind::Method { .. }) && !info.is_top
+        })
+    })
 }
 
 pub(super) fn is_frames_prev_field(ast: &AstArena, interner: &Interner, receiver: ExprId) -> bool {

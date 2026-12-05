@@ -9,13 +9,15 @@
 //! - Pass 1a (forward DFS from all wave inputs) queues every evicted descendant
 //!   in the active inputs' forward cone with `propagate_stamp = ctx.stamp` and
 //!   collects their evicted derived predecessors in `ctx.pending`.
-//! - Pass 1b (forward DFS from changed inputs in `ctx.updated_inputs`) checks
-//!   *cached* consumers whose derived predecessors may have been evicted while
-//!   the consumer stayed cached via `retain_cached_pred`: direct successors of
+//! - Pass 1b (forward DFS from both changed inputs in `ctx.updated_inputs` AND
+//!   propagating evicted derived nodes queued by Pass 1a) checks *cached*
+//!   consumers whose derived predecessors may have been evicted while the
+//!   consumer stayed cached via `retain_cached_pred`: direct successors of
 //!   changed inputs pull evicted derived predecessors unconditionally; transitive
-//!   cached descendants behind potential cutoff nodes pull only restorable
-//!   evicted derived predecessors (whose transitive input ancestors are all
-//!   present), avoiding spurious aborts when an upstream node cuts off.
+//!   cached descendants (including cached successors woken when a propagating
+//!   evicted node recomputes on an unchanged-input wave) pull restorable evicted
+//!   derived predecessors whose transitive input ancestors are all present,
+//!   avoiding spurious `MissingInputValue` aborts.
 //! - Pass 2 (backward DFS over `ctx.pending`) queues restore-only evicted
 //!   derived predecessors *without* `propagate_stamp` so they evaluate strictly
 //!   before consumers in ascending `(VersionRank, ConeNodeId)` order without
@@ -52,8 +54,8 @@ impl DirtyConeEngine {
         if !self.evicted_any {
             return;
         }
-        self.scan_evicted_forward(heap, ctx);
-        self.scan_active_cached_preds(heap, ctx);
+        let evicted_propagating = self.scan_evicted_forward(heap, ctx);
+        self.scan_active_cached_preds(heap, ctx, &evicted_propagating);
         while let Some(pred) = ctx.pending.pop() {
             let idx = pred.index();
             if self.queued_stamp[idx] == ctx.stamp {
@@ -66,7 +68,8 @@ impl DirtyConeEngine {
         }
     }
 
-    fn scan_evicted_forward(&mut self, heap: &RtHeap, ctx: &mut WaveCtx) {
+    fn scan_evicted_forward(&mut self, heap: &RtHeap, ctx: &mut WaveCtx) -> Vec<ConeNodeId> {
+        let mut evicted_propagating = Vec::new();
         for &(input_id, _) in &ctx.input_digests {
             for &dst in self.graph.succs(input_id) {
                 ctx.evict_scan.push(dst);
@@ -80,6 +83,7 @@ impl DirtyConeEngine {
             self.evict_scan_stamp[idx] = ctx.stamp;
             if self.is_evicted(heap, node, ctx.stamp) {
                 self.propagate_stamp[idx] = ctx.stamp;
+                evicted_propagating.push(node);
                 if self.queued_stamp[idx] != ctx.stamp {
                     self.queued_stamp[idx] = ctx.stamp;
                     let rank = self.graph.nodes()[idx].rank;
@@ -91,15 +95,21 @@ impl DirtyConeEngine {
                 ctx.evict_scan.push(succ);
             }
         }
+        evicted_propagating
     }
 
-    fn scan_active_cached_preds(&mut self, heap: &RtHeap, ctx: &mut WaveCtx) {
-        if ctx.updated_inputs.is_empty() {
+    fn scan_active_cached_preds(
+        &mut self,
+        heap: &RtHeap,
+        ctx: &mut WaveCtx,
+        evicted_propagating: &[ConeNodeId],
+    ) {
+        if ctx.updated_inputs.is_empty() && evicted_propagating.is_empty() {
             return;
         }
         let mut missing_memo: FastHashMap<ConeNodeId, Option<ConeNodeId>> = FastHashMap::default();
-        for &input_id in &ctx.updated_inputs {
-            for &dst in self.graph.succs(input_id) {
+        for &src in ctx.updated_inputs.iter().chain(evicted_propagating.iter()) {
+            for &dst in self.graph.succs(src) {
                 ctx.evict_scan.push(dst);
             }
         }
