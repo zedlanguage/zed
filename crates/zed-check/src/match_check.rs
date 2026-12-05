@@ -5,12 +5,14 @@ use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{ExprId, MatchArm};
 use zed_types::{
-    ArmCheckOutcome, Carrier, MatchTracker, PatArena, TypeArena, TypeId, format_witness, is_subtype,
+    ArmCheckOutcome, Carrier, MatchTracker, PatArena, TypeArena, TypeId, extract_atoms,
+    format_witness, is_subtype, without_atoms,
 };
 
 use crate::diag::{
     match_guard_not_bool_diag, non_exhaustive_match_diag, refusal_diag, unreachable_match_arm_diag,
 };
+use crate::effects::DeadBranchReason;
 use crate::env::TypeEnv;
 use crate::infer::{CheckInputs, CheckMode};
 use crate::infer_step::Step;
@@ -25,6 +27,7 @@ use crate::tx::TxMark;
 /// Persistent iterative state for checking a single `Expr::Match`.
 pub(crate) struct MatchCheckState {
     pub(crate) id: ExprId,
+    pub(crate) scrutinee_expr: ExprId,
     pub(crate) scrutinee_ty: TypeId,
     pub(crate) scrutinee_var: Option<DefId>,
     pub(crate) arms: Vec<MatchArm>,
@@ -63,6 +66,7 @@ pub(crate) fn start_match(
     let scrutinee_var = resolve_single_var(inputs.ast, inputs.resolved, scrutinee_expr);
     work.push(Step::NextMatchArm(Box::new(MatchCheckState {
         id,
+        scrutinee_expr,
         scrutinee_ty,
         scrutinee_var,
         arms,
@@ -117,9 +121,24 @@ pub(crate) fn step_next_match_arm(
 
     if !outcome.reachable {
         report_unreachable_arm(env, inputs, &st.arms, arm, &outcome.covering_arms);
+        env.effects.dead_branches.record_dead_branch(
+            arm.body,
+            DeadBranchReason::MatchArmUnreachable,
+            Some(st.scrutinee_expr),
+        );
+        if let Some(g) = arm.guard {
+            env.effects.dead_branches.record_dead_branch(
+                g,
+                DeadBranchReason::MatchArmUnreachable,
+                Some(st.scrutinee_expr),
+            );
+        }
     }
 
     let mark = env.begin_tx();
+    if !outcome.reachable {
+        env.mark_unreachable();
+    }
     let bind_ty = if outcome.reachable {
         outcome.matched_ty
     } else {
@@ -207,6 +226,7 @@ pub(crate) fn step_after_match_guard(
             guard_ty,
         ));
     } else {
+        let prev_unreach = env.unreachable;
         narrow_condition(
             env,
             inputs.ast,
@@ -215,6 +235,21 @@ pub(crate) fn step_after_match_guard(
             guard_expr,
             true,
         );
+        let pure_guard = without_atoms(&mut env.arena, guard_ty);
+        let guard_atoms = extract_atoms(&mut env.arena, guard_ty);
+        let guard_dead = (env.unreachable && !prev_unreach)
+            || pure_guard == env.arena.bool_false
+            || (pure_guard == env.arena.never
+                && guard_ty != env.arena.never
+                && guard_atoms != env.arena.never);
+        if guard_dead {
+            env.mark_unreachable();
+            env.effects.dead_branches.record_dead_branch(
+                arm_body,
+                DeadBranchReason::MatchArmUnreachable,
+                Some(guard_expr),
+            );
+        }
     }
     work.push(Step::EnterExpr { id: arm_body, mode });
 }
@@ -229,7 +264,11 @@ pub(crate) fn step_after_match_arm(
 ) {
     let ty = vals.pop().unwrap_or(env.arena.never);
     env.rollback_branch_narrowings(mark);
-    if st.current_arm_reachable {
+    let body_dead = st
+        .arms
+        .get(st.idx)
+        .is_some_and(|a| env.effects.dead_branches.is_dead_branch_root(a.body));
+    if st.current_arm_reachable && !body_dead {
         st.arm_tys.push(ty);
         if let Some(arm) = st.arms.get(st.idx) {
             st.reachable_arms.push(arm.body);

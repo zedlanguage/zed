@@ -11,7 +11,7 @@ use zed_syntax::ast::{CallArg, Expr, ExprId};
 use super::annotate::is_hof_call_expr;
 use super::direct::is_pure_hof_combinator;
 use super::graph::{EffNodeKey, GraphBuild};
-use super::walk::walk_body_exprs;
+use super::walk::walk_live_body_exprs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ParamVertex {
@@ -162,7 +162,7 @@ fn scan_node_param_calls(
     callees: &mut Vec<u32>,
     arg_targets: &mut Vec<u32>,
 ) {
-    walk_body_exprs(gb.ast, body, |eid| {
+    walk_live_body_exprs(gb.ast, gb.dead, body, |eid| {
         let Some(expr) = gb.ast.expr(eid) else {
             return;
         };

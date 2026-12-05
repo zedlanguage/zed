@@ -339,7 +339,14 @@ fn finish_if_cond(
         st.cond,
         true,
     );
-    let then_unreachable = env.unreachable && !prev_unreach;
+    let then_unreachable = crate::effects::record_pruned_if_branch(
+        env,
+        st.then_br,
+        st.cond,
+        prev_unreach,
+        pure_cond,
+        cond_atoms,
+    );
     work.push(Step::AfterIfThen {
         id: st.id,
         cond: st.cond,
@@ -391,7 +398,8 @@ fn finish_if_then(
         st.cond,
         false,
     );
-    let else_unreachable = env.unreachable && !prev_unreach;
+    let else_unreachable =
+        crate::effects::record_pruned_if_else_branch(env, st.else_br, st.cond, prev_unreach);
     work.push(Step::AfterIfElse(Box::new(IfElseFrame {
         id: st.id,
         then_br: st.then_br,

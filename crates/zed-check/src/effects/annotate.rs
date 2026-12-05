@@ -1,6 +1,7 @@
-//! Phase C of external-effect inference: strictly `O(|AST|)` iterative
-//! post-order annotation populating [`EffectTable`] for every expression,
-//! callable definition, value binding, and lambda body.
+//! Phase C of external-effect and unified fact inference: strictly `O(|AST|)`
+//! iterative post-order annotation populating [`EffectTable`] for live
+//! expressions, definitions, and lambdas while tracking `pruned_effectful`
+//! blocks (`design/05-02 §2.5`).
 
 #![forbid(unsafe_code)]
 
@@ -12,7 +13,8 @@ use super::direct::{
     direct_method_effects, direct_name_or_index_read_effects, is_builtin_or_unresolved_callee,
     is_primed_loop_push, is_pure_hof_combinator,
 };
-use super::graph::{EffNodeKey, GraphBuild};
+use super::facts::{FactSummary, direct_expr_facts, stmt_direct_push_grant};
+use super::graph::{EffNodeKey, GraphBuild, SolvedNodes};
 use super::walk::{
     push_all_expr_children_for_annotation, push_decl_roots_for_annotation, push_non_block_children,
 };
@@ -22,6 +24,8 @@ struct AnnotScratch {
     targets: Vec<u32>,
     arg_targets: Vec<u32>,
     kids: Vec<ExprId>,
+    syn_writes: FastHashSet<ExprId>,
+    pruned_effectful: FastHashSet<ExprId>,
 }
 
 impl AnnotScratch {
@@ -30,6 +34,49 @@ impl AnnotScratch {
             targets: Vec::new(),
             arg_targets: Vec::new(),
             kids: Vec::new(),
+            syn_writes: FastHashSet::default(),
+            pruned_effectful: FastHashSet::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ExprEvalOut {
+    eff: ExternalEffects,
+    facts: FactSummary,
+    syn_write: bool,
+    pruned_eff: bool,
+}
+
+impl ExprEvalOut {
+    fn join_child(
+        &mut self,
+        gb: &GraphBuild<'_>,
+        child: ExprId,
+        table: &EffectTable,
+        scratch: &AnnotScratch,
+        parent_dead: bool,
+    ) {
+        let child_syn = scratch.syn_writes.contains(&child);
+        self.syn_write |= child_syn;
+        if !parent_dead {
+            self.eff |= table.expr_effects(child);
+            self.facts.join_in_place(table.expr_fact_summary(child));
+            if scratch.pruned_effectful.contains(&child)
+                || (gb.dead.is_branch_dead(child) && child_syn)
+            {
+                self.pruned_eff = true;
+            }
+        }
+    }
+
+    fn join_node(&mut self, solved: &SolvedNodes, nid: usize, parent_dead: bool) {
+        let te = solved.effs[nid];
+        self.syn_write |= te.writes_external || solved.pruned_writes[nid];
+        if !parent_dead {
+            self.eff |= te;
+            self.facts.join_in_place(&solved.facts[nid]);
+            self.pruned_eff |= solved.pruned_writes[nid];
         }
     }
 }
@@ -37,18 +84,25 @@ impl AnnotScratch {
 pub(super) fn annotate_all_expr_effects(
     gb: &GraphBuild<'_>,
     called_params: &FastHashSet<(u32, usize)>,
-    node_effs: &[ExternalEffects],
+    solved: &SolvedNodes,
     top_decls: &[DeclId],
-) -> EffectTable {
+) -> (EffectTable, FastHashSet<ExprId>) {
     let mut table = EffectTable::new();
     for (nid, meta) in gb.nodes.iter().enumerate() {
-        let eff = node_effs[nid];
+        let eff = solved.effs[nid];
+        let facts = &solved.facts[nid];
         match meta.key {
             EffNodeKey::Def(d) => {
                 let _ = table.def_effects.insert(d, eff);
+                if !facts.is_empty() {
+                    let _ = table.def_facts.insert(d, facts.clone());
+                }
             }
             EffNodeKey::Lambda(e) => {
                 let _ = table.lambda_effects.insert(e.0, eff);
+                if !facts.is_empty() {
+                    let _ = table.lambda_facts.insert(e.0, facts.clone());
+                }
             }
         }
     }
@@ -67,80 +121,117 @@ pub(super) fn annotate_all_expr_effects(
             push_all_expr_children_for_annotation(gb.ast, eid, &mut stack, &mut scratch.kids);
             continue;
         }
-        let eff =
-            compute_single_expr_effect(gb, eid, called_params, node_effs, &table, &mut scratch);
-        let _ = table.expr_effects.insert(eid.0, eff);
+        let out = compute_single_expr(gb, eid, called_params, solved, &table, &mut scratch);
+        if out.syn_write {
+            scratch.syn_writes.insert(eid);
+        }
+        if gb.dead.is_branch_dead(eid) {
+            let _ = table.expr_effects.insert(eid.0, ExternalEffects::PURE);
+            if out.syn_write {
+                scratch.pruned_effectful.insert(eid);
+            }
+        } else {
+            let _ = table.expr_effects.insert(eid.0, out.eff);
+            if !out.facts.is_empty() {
+                let _ = table.expr_facts.insert(eid.0, out.facts);
+            }
+            if out.pruned_eff {
+                scratch.pruned_effectful.insert(eid);
+            }
+        }
     }
     for &(def_id, rhs) in &gb.value_binds {
-        let eff = table.expr_effects(rhs);
-        let _ = table.def_effects.insert(def_id, eff);
+        let _ = table.def_effects.insert(def_id, table.expr_effects(rhs));
+        let f = table.expr_fact_summary(rhs);
+        if !f.is_empty() {
+            let _ = table.def_facts.insert(def_id, f.clone());
+        }
     }
-    table
+    (table, scratch.pruned_effectful)
 }
 
-fn compute_single_expr_effect(
+fn compute_single_expr(
     gb: &GraphBuild<'_>,
     eid: ExprId,
     called_params: &FastHashSet<(u32, usize)>,
-    node_effs: &[ExternalEffects],
+    solved: &SolvedNodes,
     table: &EffectTable,
     scratch: &mut AnnotScratch,
-) -> ExternalEffects {
+) -> ExprEvalOut {
     let Some(expr) = gb.ast.expr(eid) else {
-        return ExternalEffects::PURE;
+        return ExprEvalOut::default();
     };
     if matches!(expr, Expr::Lambda { .. }) {
-        // Creating a closure value does not execute its body; callable effect lives in `lambda_effects`.
-        return ExternalEffects::PURE;
+        return ExprEvalOut::default();
     }
-    let mut eff = direct_expr_effect(gb, eid);
+    let is_dead = gb.dead.is_branch_dead(eid);
+    let mut out = ExprEvalOut::default();
+    if is_dead {
+        out.syn_write = direct_expr_effect(gb, eid).writes_external;
+    } else {
+        out.facts = direct_expr_facts(gb, eid);
+        out.eff = out.facts.effects;
+        out.syn_write = out.eff.writes_external;
+    }
     match expr {
         Expr::Block { stmts, tail } => {
             if let Some(t) = tail {
-                eff |= table.expr_effects(*t);
+                out.join_child(gb, *t, table, scratch, is_dead);
             }
             for &sid in stmts {
-                eff |= stmt_eval_effect(gb, sid, table);
+                join_stmt_eval(gb, sid, table, scratch, is_dead, &mut out);
             }
         }
         Expr::Call { .. }
         | Expr::MethodCall { .. }
         | Expr::MutMethodCall { .. }
         | Expr::InfixCall { .. } => {
-            eff |= call_expr_effect(gb, eid, expr, called_params, node_effs, table, scratch);
+            eval_call_expr(
+                gb,
+                eid,
+                expr,
+                called_params,
+                solved,
+                table,
+                scratch,
+                is_dead,
+                &mut out,
+            );
         }
         _ => {
             scratch.kids.clear();
             push_non_block_children(expr, &mut scratch.kids);
-            for &k in &scratch.kids {
-                eff |= table.expr_effects(k);
+            for idx in 0..scratch.kids.len() {
+                let k = scratch.kids[idx];
+                out.join_child(gb, k, table, scratch, is_dead);
             }
         }
     }
-    eff
+    out.facts.effects |= out.eff;
+    out
 }
 
-fn call_expr_effect(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call evaluator threads graph context, expr, callee mask, solved nodes, table, scratch, dead flag, and output"
+)]
+fn eval_call_expr(
     gb: &GraphBuild<'_>,
     eid: ExprId,
     expr: &Expr,
     called_params: &FastHashSet<(u32, usize)>,
-    node_effs: &[ExternalEffects],
+    solved: &SolvedNodes,
     table: &EffectTable,
     scratch: &mut AnnotScratch,
-) -> ExternalEffects {
-    let mut eff = ExternalEffects::PURE;
-    match expr {
+    is_dead: bool,
+    out: &mut ExprEvalOut,
+) {
+    let (args, offset, is_hof): (&[CallArg], usize, bool) = match expr {
         Expr::Call { callee, args } => {
-            eff |= table.expr_effects(*callee);
-            eff |= args_eval_effect(args, table);
+            out.join_child(gb, *callee, table, scratch, is_dead);
             scratch.targets.clear();
             gb.resolve_call_callees(eid, Some(*callee), &mut scratch.targets);
-            for &t in &scratch.targets {
-                eff |= node_effs[t as usize];
-            }
-            let is_hof = is_hof_call_expr(gb, *callee);
-            eff |= callback_args_effect(gb, args, 0, is_hof, called_params, node_effs, scratch);
+            (args.as_slice(), 0, is_hof_call_expr(gb, *callee))
         }
         Expr::MethodCall {
             receiver,
@@ -152,59 +243,40 @@ fn call_expr_effect(
             method,
             args,
         } => {
-            eff |= table.expr_effects(*receiver);
-            eff |= args_eval_effect(args, table);
+            out.join_child(gb, *receiver, table, scratch, is_dead);
             scratch.targets.clear();
             gb.resolve_method_callees(eid, *method, &mut scratch.targets);
-            for &t in &scratch.targets {
-                eff |= node_effs[t as usize];
-            }
-            let is_hof = gb
+            let hof = gb
                 .interner
                 .resolve(*method)
                 .is_some_and(is_pure_hof_combinator);
-            eff |= callback_args_effect(gb, args, 1, is_hof, called_params, node_effs, scratch);
+            (args.as_slice(), 1, hof)
         }
         Expr::InfixCall { lhs, rhs, .. } => {
-            eff |= table.expr_effects(*lhs) | table.expr_effects(*rhs);
+            out.join_child(gb, *lhs, table, scratch, is_dead);
+            out.join_child(gb, *rhs, table, scratch, is_dead);
             scratch.targets.clear();
             gb.resolve_call_callees(eid, None, &mut scratch.targets);
-            for &t in &scratch.targets {
-                eff |= node_effs[t as usize];
-            }
+            (&[], 0, false)
         }
-        _ => {}
-    }
-    eff
-}
+        _ => (&[], 0, false),
+    };
 
-fn args_eval_effect(args: &[CallArg], table: &EffectTable) -> ExternalEffects {
-    let mut eff = ExternalEffects::PURE;
     for arg in args {
         if let Some(v) = arg.value {
-            eff |= table.expr_effects(v);
+            out.join_child(gb, v, table, scratch, is_dead);
         }
     }
-    eff
-}
-
-fn callback_args_effect(
-    gb: &GraphBuild<'_>,
-    args: &[CallArg],
-    pos_offset: usize,
-    is_hof: bool,
-    called_params: &FastHashSet<(u32, usize)>,
-    node_effs: &[ExternalEffects],
-    scratch: &mut AnnotScratch,
-) -> ExternalEffects {
-    let mut eff = ExternalEffects::PURE;
+    for &t in &scratch.targets {
+        out.join_node(solved, t as usize, is_dead);
+    }
     for (pos, arg) in args.iter().enumerate() {
         let Some(val) = arg.value else {
             continue;
         };
         let invokes = is_hof
             || scratch.targets.iter().any(|&cn| {
-                let pidx = gb.match_arg_param_idx(cn, arg, pos + pos_offset);
+                let pidx = gb.match_arg_param_idx(cn, arg, pos + offset);
                 called_params.contains(&(cn, pidx))
             });
         if !invokes {
@@ -213,15 +285,21 @@ fn callback_args_effect(
         scratch.arg_targets.clear();
         gb.resolve_callable_targets(val, &mut scratch.arg_targets);
         for &at in &scratch.arg_targets {
-            eff |= node_effs[at as usize];
+            out.join_node(solved, at as usize, is_dead);
         }
     }
-    eff
 }
 
-fn stmt_eval_effect(gb: &GraphBuild<'_>, sid: StmtId, table: &EffectTable) -> ExternalEffects {
+fn join_stmt_eval(
+    gb: &GraphBuild<'_>,
+    sid: StmtId,
+    table: &EffectTable,
+    scratch: &AnnotScratch,
+    parent_dead: bool,
+    out: &mut ExprEvalOut,
+) {
     let Some(stmt) = gb.ast.stmt(sid) else {
-        return ExternalEffects::PURE;
+        return;
     };
     match stmt {
         Stmt::Bind { value, .. }
@@ -229,52 +307,72 @@ fn stmt_eval_effect(gb: &GraphBuild<'_>, sid: StmtId, table: &EffectTable) -> Ex
         | Stmt::While(value)
         | Stmt::Until(value)
         | Stmt::Expr(value)
-        | Stmt::IndexedDef { value, .. } => table.expr_effects(*value),
-        Stmt::Push { target, value } => {
-            let mut eff = if is_primed_loop_push(target, gb.interner) {
-                ExternalEffects::PURE
-            } else {
-                ExternalEffects::WRITES
-            };
-            eff |= table.expr_effects(*value);
-            for &k in &target.keys {
-                eff |= table.expr_effects(k);
-            }
-            eff
+        | Stmt::IndexedDef { value, .. } => {
+            out.join_child(gb, *value, table, scratch, parent_dead);
         }
-        Stmt::Return(vs) => vs
-            .iter()
-            .fold(ExternalEffects::PURE, |acc, &e| acc | table.expr_effects(e)),
-        Stmt::Decl(did) => local_decl_eval_effect(gb, *did, table),
-        Stmt::Break | Stmt::Error => ExternalEffects::PURE,
+        Stmt::Push { target, value } => {
+            record_push_stmt(gb, sid, target, *value, table, scratch, parent_dead, out);
+        }
+        Stmt::Return(vs) => {
+            for &e in vs {
+                out.join_child(gb, e, table, scratch, parent_dead);
+            }
+        }
+        Stmt::Decl(did) => join_local_decl_eval(gb, *did, sid, table, scratch, parent_dead, out),
+        Stmt::Break | Stmt::Error => {}
     }
 }
 
-fn local_decl_eval_effect(
+fn join_local_decl_eval(
     gb: &GraphBuild<'_>,
     mut did: DeclId,
+    sid: StmtId,
     table: &EffectTable,
-) -> ExternalEffects {
+    scratch: &AnnotScratch,
+    parent_dead: bool,
+    out: &mut ExprEvalOut,
+) {
     while let Some(Decl::Annotated { decl, .. }) = gb.ast.decl(did) {
         did = *decl;
     }
     match gb.ast.decl(did) {
         Some(Decl::Bind { value, .. } | Decl::Expr(value) | Decl::IndexedDef { value, .. }) => {
-            table.expr_effects(*value)
+            out.join_child(gb, *value, table, scratch, parent_dead);
         }
         Some(Decl::Push { target, value }) => {
-            let mut eff = if is_primed_loop_push(target, gb.interner) {
-                ExternalEffects::PURE
-            } else {
-                ExternalEffects::WRITES
-            };
-            eff |= table.expr_effects(*value);
-            for &k in &target.keys {
-                eff |= table.expr_effects(k);
-            }
-            eff
+            record_push_stmt(gb, sid, target, *value, table, scratch, parent_dead, out);
         }
-        _ => ExternalEffects::PURE,
+        _ => {}
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "push statement evaluator threads graph context, stmt id, target, value, table, scratch, dead flag, and output"
+)]
+fn record_push_stmt(
+    gb: &GraphBuild<'_>,
+    sid: StmtId,
+    target: &zed_syntax::ast::PushTarget,
+    value: ExprId,
+    table: &EffectTable,
+    scratch: &AnnotScratch,
+    parent_dead: bool,
+    out: &mut ExprEvalOut,
+) {
+    if !is_primed_loop_push(target, gb.interner) {
+        out.syn_write = true;
+        if !parent_dead {
+            out.eff |= ExternalEffects::WRITES;
+            out.facts.effects |= ExternalEffects::WRITES;
+            if let Some(grant) = stmt_direct_push_grant(gb.ast, sid, gb.interner) {
+                out.facts.insert_capability_grant(grant);
+            }
+        }
+    }
+    out.join_child(gb, value, table, scratch, parent_dead);
+    for &k in &target.keys {
+        out.join_child(gb, k, table, scratch, parent_dead);
     }
 }
 

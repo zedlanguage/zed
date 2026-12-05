@@ -8,13 +8,54 @@ use zed_syntax::ast::{
     AstArena, Decl, DeclId, DisplayExpr, Expr, ExprId, Stmt, StmtId, StringPart,
 };
 
+use super::dead_branch::DeadBranchTable;
 use super::direct::is_primed_loop_push;
 
-pub(super) fn walk_body_exprs(ast: &AstArena, root: ExprId, mut on_expr: impl FnMut(ExprId)) {
-    walk_body_items(ast, root, &mut on_expr, |_| {});
+pub(super) fn walk_live_body_exprs(
+    ast: &AstArena,
+    dead: &DeadBranchTable,
+    root: ExprId,
+    mut on_expr: impl FnMut(ExprId),
+) {
+    walk_live_body_items(ast, dead, root, &mut on_expr, |_| {}, |_| {});
 }
 
-pub(super) fn walk_body_items(
+pub(super) fn walk_live_body_items(
+    ast: &AstArena,
+    dead: &DeadBranchTable,
+    root: ExprId,
+    mut on_expr: impl FnMut(ExprId),
+    mut on_stmt: impl FnMut(StmtId),
+    mut on_dead_root: impl FnMut(ExprId),
+) {
+    let mut stack = vec![root];
+    while let Some(eid) = stack.pop() {
+        if dead.is_branch_dead(eid) {
+            on_dead_root(eid);
+            continue;
+        }
+        on_expr(eid);
+        let Some(expr) = ast.expr(eid) else {
+            continue;
+        };
+        if matches!(expr, Expr::Lambda { .. }) {
+            continue;
+        }
+        if let Expr::Block { stmts, tail } = expr {
+            if let Some(t) = tail {
+                stack.push(*t);
+            }
+            for &sid in stmts {
+                on_stmt(sid);
+                push_stmt_body_exprs(ast, sid, &mut stack);
+            }
+            continue;
+        }
+        push_non_block_children(expr, &mut stack);
+    }
+}
+
+pub(super) fn walk_all_body_items(
     ast: &AstArena,
     root: ExprId,
     mut on_expr: impl FnMut(ExprId),

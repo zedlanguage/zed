@@ -10,9 +10,14 @@
 
 mod annotate;
 mod collect;
+mod cryptosafe;
+mod cryptosafe_bind;
+mod dead_branch;
 mod direct;
+mod facts;
 mod graph;
 mod params;
+mod pruned_writes;
 mod walk;
 
 use std::ops::{BitOr, BitOrAssign};
@@ -25,9 +30,23 @@ use zed_syntax::ast::{AstArena, DeclId, ExprId};
 use crate::env::{TypeEnv, TypedUnit};
 use crate::ports::PortDirection;
 
+pub use self::dead_branch::{DeadBranchEntry, DeadBranchReason, DeadBranchTable};
+pub use self::facts::{EffectFact, FactSummary};
+
+pub(crate) use self::dead_branch::{
+    expr_type_contradicts_pol, is_else_arm_dead, record_pruned_if_branch,
+    record_pruned_if_else_branch,
+};
 pub(crate) use self::direct::{is_builtin_or_unresolved_callee, is_builtin_write_sink_name};
 pub(crate) use self::graph::infer_unit_effects;
 pub(crate) use self::walk::{push_non_block_children, push_stmt_body_exprs};
+
+static EMPTY_FACT_SUMMARY: FactSummary = FactSummary {
+    effects: ExternalEffects::PURE,
+    taints: Vec::new(),
+    capability_grants: Vec::new(),
+    facets: Vec::new(),
+};
 
 /// Monotone two-bit lattice of implicit external-effect facts inferred on every
 /// expression, block, function, method, and closure (`design/03-06 §6.1`).
@@ -116,7 +135,8 @@ impl BitOrAssign for ExternalEffects {
     }
 }
 
-/// Dense unit-wide table of inferred [`ExternalEffects`] per expression,
+/// Dense unit-wide table of inferred [`ExternalEffects`], unified
+/// [`FactSummary`] records, and [`DeadBranchTable`] entries per expression,
 /// callable definition, and lambda body.
 #[derive(Clone, Debug, Default)]
 pub struct EffectTable {
@@ -126,6 +146,14 @@ pub struct EffectTable {
     pub def_effects: DenseMap<DefId, ExternalEffects>,
     /// Invocation effects of every `Expr::Lambda` (`ExprId.0 -> ExternalEffects`).
     pub lambda_effects: DenseMap<u32, ExternalEffects>,
+    /// Unified live fact summary per expression (`ExprId.0 -> FactSummary`).
+    pub expr_facts: DenseMap<u32, FactSummary>,
+    /// Unified live fact summary per definition (`DefId -> FactSummary`).
+    pub def_facts: DenseMap<DefId, FactSummary>,
+    /// Unified live fact summary per `Expr::Lambda` (`ExprId.0 -> FactSummary`).
+    pub lambda_facts: DenseMap<u32, FactSummary>,
+    /// Path-sensitive statically dead branches (`design/05-02 §2.5`).
+    pub dead_branches: DeadBranchTable,
 }
 
 impl EffectTable {
@@ -185,6 +213,45 @@ impl EffectTable {
     pub fn def_writes_external(&self, def: DefId) -> bool {
         self.def_effects(def).writes_external
     }
+
+    /// Returns the unified live [`FactSummary`] for expression `expr` in `O(1)`.
+    #[must_use]
+    pub fn expr_fact_summary(&self, expr: ExprId) -> &FactSummary {
+        self.expr_facts.get(expr.0).unwrap_or(&EMPTY_FACT_SUMMARY)
+    }
+
+    /// Returns the unified live [`FactSummary`] for definition `def` in `O(1)`.
+    #[must_use]
+    pub fn def_fact_summary(&self, def: DefId) -> &FactSummary {
+        self.def_facts.get(def).unwrap_or(&EMPTY_FACT_SUMMARY)
+    }
+
+    /// Returns the unified live invocation [`FactSummary`] for lambda `expr` in `O(1)`.
+    #[must_use]
+    pub fn lambda_fact_summary(&self, lambda_expr: ExprId) -> &FactSummary {
+        self.lambda_facts
+            .get(lambda_expr.0)
+            .unwrap_or(&EMPTY_FACT_SUMMARY)
+    }
+
+    /// Returns `true` in `O(1)` iff `expr` is a statically dead branch root or
+    /// inside a dead branch subtree (`design/05-02 §2.5`).
+    #[must_use]
+    pub fn is_branch_dead(&self, expr: ExprId) -> bool {
+        self.dead_branches.is_branch_dead(expr)
+    }
+
+    /// Returns the recorded [`DeadBranchReason`] for dead branch root `expr`.
+    #[must_use]
+    pub fn dead_branch_reason(&self, expr: ExprId) -> Option<DeadBranchReason> {
+        self.dead_branches.dead_reason(expr)
+    }
+
+    /// Returns the unit-wide [`DeadBranchTable`].
+    #[must_use]
+    pub fn dead_branches(&self) -> &DeadBranchTable {
+        &self.dead_branches
+    }
 }
 
 impl TypedUnit {
@@ -228,6 +295,43 @@ impl TypedUnit {
     #[must_use]
     pub fn def_writes_external(&self, def: DefId) -> bool {
         self.effects.def_writes_external(def)
+    }
+
+    /// Returns the unified live [`FactSummary`] for expression `expr` in `O(1)`.
+    #[must_use]
+    pub fn expr_fact_summary(&self, expr: ExprId) -> &FactSummary {
+        self.effects.expr_fact_summary(expr)
+    }
+
+    /// Returns the unified live [`FactSummary`] for definition `def` in `O(1)`.
+    #[must_use]
+    pub fn def_fact_summary(&self, def: DefId) -> &FactSummary {
+        self.effects.def_fact_summary(def)
+    }
+
+    /// Returns the unified live invocation [`FactSummary`] for lambda `expr` in `O(1)`.
+    #[must_use]
+    pub fn lambda_fact_summary(&self, expr: ExprId) -> &FactSummary {
+        self.effects.lambda_fact_summary(expr)
+    }
+
+    /// Returns `true` in `O(1)` iff `expr` is a statically dead branch root or
+    /// inside a dead branch subtree (`design/05-02 §2.5`).
+    #[must_use]
+    pub fn is_branch_dead(&self, expr: ExprId) -> bool {
+        self.effects.is_branch_dead(expr)
+    }
+
+    /// Returns the recorded [`DeadBranchReason`] for dead branch root `expr`.
+    #[must_use]
+    pub fn dead_branch_reason(&self, expr: ExprId) -> Option<DeadBranchReason> {
+        self.effects.dead_branch_reason(expr)
+    }
+
+    /// Returns the unit-wide [`DeadBranchTable`] (`design/05-02 §2.5`).
+    #[must_use]
+    pub fn dead_branches(&self) -> &DeadBranchTable {
+        self.effects.dead_branches()
     }
 }
 

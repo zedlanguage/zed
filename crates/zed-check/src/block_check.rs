@@ -51,6 +51,27 @@ pub fn finalize_staged_if_uniform(
     wrapper_blocks: &[ExprId],
     pruned: Option<bool>,
 ) {
+    let cond = match inputs.ast.expr(if_expr) {
+        Some(zed_syntax::ast::Expr::If { cond, .. }) => Some(*cond),
+        _ => None,
+    };
+    match pruned {
+        Some(false) => env.effects.dead_branches.record_dead_branch(
+            then_branch,
+            crate::effects::DeadBranchReason::IfConditionPruned,
+            cond,
+        ),
+        Some(true) => {
+            if let Some(eb) = else_branch {
+                env.effects.dead_branches.record_dead_branch(
+                    eb,
+                    crate::effects::DeadBranchReason::IfConditionPruned,
+                    cond,
+                );
+            }
+        }
+        None => {}
+    }
     check_if_uniform_branches(
         env,
         inputs,

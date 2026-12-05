@@ -149,7 +149,13 @@ fn check_dead_effectless_blocks(env: &mut TypeEnv, source: Option<&str>) {
     checks.sort_by_key(|c| (c.span.file, c.span.start, c.span.end, c.expr.0));
     for chk in checks {
         let eff = env.effects.expr_effects(chk.expr);
-        if eff.writes_external || chk.has_loop_or_stream_effect {
+        if eff.writes_external
+            || chk.has_loop_or_stream_effect
+            || env
+                .effects
+                .dead_branches
+                .has_pruned_effectful_branch(chk.expr)
+        {
             continue;
         }
         emit_dead_effectless_block(
@@ -420,7 +426,11 @@ fn check_value_slot(
         .or(site_span)
         .unwrap_or_else(Span::synthetic);
     let strip_prefix = bind_stmt_span.and_then(|bs| {
-        (env.effects.expr_writes_external(val_expr)
+        ((env.effects.expr_writes_external(val_expr)
+            || env
+                .effects
+                .dead_branches
+                .has_pruned_effectful_branch(val_expr))
             && !bs.is_synthetic()
             && !expr_span.is_synthetic()
             && bs.file == expr_span.file

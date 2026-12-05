@@ -13,6 +13,7 @@ use zed_syntax::ast::{
 use super::direct::{
     classify_ast_type_is_port_struct, extract_bound_port_direction, foreign_annot_effects,
 };
+use super::facts::{extract_annot_facts, extract_expr_with_facet_facts, extract_type_facts};
 use super::graph::{EffNodeKey, GraphBuild};
 use super::walk::push_non_block_children;
 
@@ -39,6 +40,8 @@ fn collect_decl_node(gb: &mut GraphBuild<'_>, mut decl_id: DeclId, expr_work: &m
         return;
     };
     let foreign_eff = foreign_annot_effects(gb.ast, &annots, gb.interner);
+    let (annot_facts, is_sanitizer) =
+        extract_annot_facts(gb.ast, &annots, gb.interner, foreign_eff);
     match decl {
         Decl::Function { params, body, .. } | Decl::Method { params, body, .. } => {
             let method_name = match decl {
@@ -49,6 +52,10 @@ fn collect_decl_node(gb: &mut GraphBuild<'_>, mut decl_id: DeclId, expr_work: &m
                 let nid = gb.intern_node(EffNodeKey::Def(def_id), Some(*body));
                 gb.register_params(nid, params, method_name.is_some());
                 gb.nodes[nid as usize].direct |= foreign_eff;
+                gb.nodes[nid as usize]
+                    .direct_facts
+                    .join_in_place(&annot_facts);
+                gb.nodes[nid as usize].is_sanitizer |= is_sanitizer;
                 if let Some(mname) = method_name {
                     gb.method_defs_by_name.entry(mname).or_default().push(nid);
                 }
@@ -64,17 +71,30 @@ fn collect_decl_node(gb: &mut GraphBuild<'_>, mut decl_id: DeclId, expr_work: &m
             if let Some(def_id) = gb.resolved.decl_def(decl_id) {
                 let nid = gb.intern_node(EffNodeKey::Def(def_id), None);
                 gb.nodes[nid as usize].direct |= foreign_eff;
+                gb.nodes[nid as usize]
+                    .direct_facts
+                    .join_in_place(&annot_facts);
+                gb.nodes[nid as usize].is_sanitizer |= is_sanitizer;
             }
         }
         Decl::Bind {
             targets, ty, value, ..
         } => {
+            let decl_def = gb.resolved.decl_def(decl_id);
+            if let Some(d) = decl_def
+                && !annot_facts.is_empty()
+            {
+                gb.def_var_facts
+                    .entry(d)
+                    .or_default()
+                    .join_in_place(&annot_facts);
+            }
             record_bind_port_or_alias(
                 gb,
                 targets,
                 *ty,
                 *value,
-                gb.resolved.decl_def(decl_id),
+                decl_def,
                 gb.ast.decl_span(decl_id),
             );
             expr_work.push(*value);
@@ -108,6 +128,13 @@ fn record_bind_port_or_alias(
         return;
     }
     if let Some(ty_id) = ty {
+        let tf = extract_type_facts(gb.ast, ty_id, gb.interner);
+        if !tf.is_empty() {
+            gb.def_var_facts
+                .entry(def_id)
+                .or_default()
+                .join_in_place(&tf);
+        }
         match classify_ast_type_is_port_struct(gb.ast, ty_id, gb.interner) {
             Some(true) => {
                 gb.port_struct_defs.insert(def_id);
@@ -119,6 +146,13 @@ fn record_bind_port_or_alias(
         }
     } else if matches!(gb.ast.expr(value), Some(Expr::Record(_))) {
         gb.pure_struct_defs.insert(def_id);
+    }
+    let wf = extract_expr_with_facet_facts(gb.ast, value, gb.interner);
+    if !wf.is_empty() {
+        gb.def_var_facts
+            .entry(def_id)
+            .or_default()
+            .join_in_place(&wf);
     }
     if is_callable_alias_rhs(gb.ast, gb.resolved, value) {
         let nid = gb.intern_node(EffNodeKey::Def(def_id), Some(value));

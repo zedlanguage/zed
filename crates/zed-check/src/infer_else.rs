@@ -1,8 +1,10 @@
 //! Iterative failure-atom `else` chains, `match` arm checking, and short-circuit
 //! `&&`/`||` narrowing steps for [`crate::infer::check_expr_iter`].
 
-use zed_syntax::ast::{BinOp, ElseArm, ExprId};
-use zed_types::{Carrier, TypeArena, TypeId, TypeNode, extract_atoms, without_atoms};
+use zed_syntax::ast::{BinOp, ElseArm, Expr, ExprId};
+use zed_types::{Carrier, TypeArena, TypeId, TypeNode, extract_atoms, is_subtype, without_atoms};
+
+use crate::effects::{DeadBranchReason, is_else_arm_dead};
 
 use crate::env::TypeEnv;
 use crate::failure::apply_else_arm_pat;
@@ -87,8 +89,17 @@ fn after_short_circuit_lhs(
         truth,
     );
     let short_circuited = (op == BinOp::And && pure_lhs == env.arena.bool_false)
-        || (op == BinOp::Or && pure_lhs == env.arena.bool_true);
+        || (op == BinOp::Or && pure_lhs == env.arena.bool_true)
+        || (pure_lhs == env.arena.never && lhs_atoms != env.arena.never);
     let rhs_unreachable = (env.unreachable && !prev_unreach) || short_circuited;
+    if rhs_unreachable {
+        env.mark_unreachable();
+        env.effects.dead_branches.record_dead_branch(
+            rhs,
+            DeadBranchReason::ShortCircuitPruned,
+            Some(lhs),
+        );
+    }
     work.push(Step::FinishShortCircuit {
         id,
         op,
@@ -130,7 +141,12 @@ fn finish_short_circuit(
     } else {
         pure_rhs
     };
-    let core = synth_logical(env, inputs.interner, op, pure_lhs, eff_rhs, span);
+    let mut core = synth_logical(env, inputs.interner, op, pure_lhs, eff_rhs, span);
+    if is_subtype(&env.arena, pure_lhs, env.arena.bool_ty).unwrap_or(false)
+        && is_subtype(&env.arena, eff_rhs, env.arena.bool_ty).unwrap_or(false)
+    {
+        core = refine_logical_singleton(&env.arena, op, pure_lhs, pure_rhs, rhs_unreachable, core);
+    }
     let res = if bubbled == env.arena.never {
         core
     } else {
@@ -198,24 +214,50 @@ fn step_else(
             idx,
             non_atom,
             remaining_atoms,
-            mut arm_tys,
+            arm_tys,
             mode,
             mark,
         } => {
-            arm_tys.push(vals.pop().unwrap_or(env.arena.never));
-            env.rollback_branch_narrowings(mark);
-            work.push(Step::NextElseArm {
+            let st = ElseState {
                 id,
                 arms,
-                idx: idx + 1,
+                idx,
                 non_atom,
                 remaining_atoms,
                 arm_tys,
                 mode,
-            });
+            };
+            finish_else_arm(env, st, mark, work, vals);
         }
         _ => {}
     }
+}
+
+fn finish_else_arm(
+    env: &mut TypeEnv,
+    mut st: ElseState,
+    mark: crate::tx::TxMark,
+    work: &mut Vec<Step>,
+    vals: &mut Vec<TypeId>,
+) {
+    let arm_ty = vals.pop().unwrap_or(env.arena.never);
+    let arm_dead = st
+        .arms
+        .get(st.idx)
+        .is_some_and(|a| env.effects.dead_branches.is_dead_branch_root(a.body));
+    if !arm_dead {
+        st.arm_tys.push(arm_ty);
+    }
+    env.rollback_branch_narrowings(mark);
+    work.push(Step::NextElseArm {
+        id: st.id,
+        arms: st.arms,
+        idx: st.idx + 1,
+        non_atom: st.non_atom,
+        remaining_atoms: st.remaining_atoms,
+        arm_tys: st.arm_tys,
+        mode: st.mode,
+    });
 }
 
 struct ElseState {
@@ -272,6 +314,19 @@ fn next_else_arm(
     }
     let arm = st.arms[st.idx];
     let mark = env.begin_tx();
+    let handler_dead = is_else_arm_dead(env, inputs.ast, st.remaining_atoms, arm.pat);
+    if handler_dead {
+        let base_expr = match inputs.ast.expr(st.id) {
+            Some(Expr::Else { expr, .. }) => Some(*expr),
+            _ => None,
+        };
+        env.mark_unreachable();
+        env.effects.dead_branches.record_dead_branch(
+            arm.body,
+            DeadBranchReason::ElseHandlerDisjoint,
+            base_expr,
+        );
+    }
     let next_remaining = apply_else_arm_pat(
         env,
         inputs.ast,
@@ -339,5 +394,36 @@ fn step_match(
         } => step_after_match_guard(env, inputs, guard_expr, arm_body, mode, work, vals),
         Step::AfterMatchArm { state, mark } => step_after_match_arm(env, *state, mark, work, vals),
         _ => {}
+    }
+}
+
+fn refine_logical_singleton(
+    arena: &TypeArena,
+    op: BinOp,
+    pure_lhs: TypeId,
+    pure_rhs: TypeId,
+    rhs_unreachable: bool,
+    fallback: TypeId,
+) -> TypeId {
+    match op {
+        BinOp::And => {
+            if pure_lhs == arena.bool_false || (!rhs_unreachable && pure_rhs == arena.bool_false) {
+                arena.bool_false
+            } else if pure_lhs == arena.bool_true && pure_rhs == arena.bool_true {
+                arena.bool_true
+            } else {
+                fallback
+            }
+        }
+        BinOp::Or => {
+            if pure_lhs == arena.bool_true || (!rhs_unreachable && pure_rhs == arena.bool_true) {
+                arena.bool_true
+            } else if pure_lhs == arena.bool_false && pure_rhs == arena.bool_false {
+                arena.bool_false
+            } else {
+                fallback
+            }
+        }
+        _ => fallback,
     }
 }

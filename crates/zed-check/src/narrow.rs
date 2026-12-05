@@ -11,6 +11,7 @@ use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_syntax::ast::{AstArena, BinOp, Expr, ExprId, UnaryOp};
 use zed_types::{FloatDomain, TypeId, is_empty, is_subtype};
 
+use crate::effects::expr_type_contradicts_pol;
 use crate::env::TypeEnv;
 use crate::narrow_arith::{
     ModGuardOutcome, NarrowCtx, extract_mod_guard, try_narrow_arith_cmp_const,
@@ -29,10 +30,19 @@ pub fn narrow_condition(
 ) {
     let mut stack: Vec<(ExprId, bool)> = vec![(cond, truthy)];
     while let Some((expr_id, pol)) = stack.pop() {
+        if expr_type_contradicts_pol(env, expr_id, pol) {
+            env.mark_unreachable();
+            return;
+        }
         let Some(expr) = ast.expr(expr_id) else {
             continue;
         };
         match expr {
+            Expr::Bool(b) => {
+                if *b != pol {
+                    env.mark_unreachable();
+                }
+            }
             Expr::Unary {
                 op: UnaryOp::Not,
                 operand,
@@ -193,6 +203,11 @@ fn narrow_comparison(
 
     // 0. Boolean literal equality/inequality (`x == true`, `false != x`, etc.).
     if try_narrow_bool_cmp(env, ctx, cmp, lhs, rhs) {
+        return;
+    }
+
+    // 0b. Constant-vs-constant comparisons (`1 == 2`, `true == false`, etc.).
+    if try_narrow_const_cmp(env, ctx.ast, ctx.interner, cmp, lhs, rhs) {
         return;
     }
 
@@ -438,4 +453,40 @@ pub(crate) const fn flip_cmp(op: CmpOp) -> CmpOp {
         Gt => Lt,
         Ge => Le,
     }
+}
+
+fn try_narrow_const_cmp(
+    env: &mut TypeEnv,
+    ast: &AstArena,
+    interner: &Interner,
+    cmp: CmpOp,
+    lhs: ExprId,
+    rhs: ExprId,
+) -> bool {
+    if let (Some(lc), Some(rc)) = (
+        eval_const_int(ast, interner, lhs),
+        eval_const_int(ast, interner, rhs),
+    ) {
+        let holds = match cmp {
+            CmpOp::Eq => lc == rc,
+            CmpOp::Ne => lc != rc,
+            CmpOp::Lt => lc < rc,
+            CmpOp::Le => lc <= rc,
+            CmpOp::Gt => lc > rc,
+            CmpOp::Ge => lc >= rc,
+        };
+        if !holds {
+            env.mark_unreachable();
+        }
+        return true;
+    }
+    if matches!(cmp, CmpOp::Eq | CmpOp::Ne)
+        && let (Some(Expr::Bool(lb)), Some(Expr::Bool(rb))) = (ast.expr(lhs), ast.expr(rhs))
+    {
+        if (cmp == CmpOp::Eq) != (lb == rb) {
+            env.mark_unreachable();
+        }
+        return true;
+    }
+    false
 }

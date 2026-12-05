@@ -1,7 +1,8 @@
 //! Strictly `O(|AST| + V + E)` iterative Tarjan-SCC transitive external-effect
-//! inference across direct calls, mutual recursion, local functions, closures,
-//! higher-order callback parameters, mutating method calls, and pure combinators
-//! (`design/03-06 §6.1`).
+//! and unified fact-summary inference across live branches, direct calls, mutual
+//! recursion, local functions, closures, higher-order callback parameters,
+//! mutating method calls, and pure combinators (`design/03-06 §6.1`,
+//! `design/04-04 §7`, `design/05-02 §2.5`).
 
 #![forbid(unsafe_code)]
 
@@ -15,11 +16,14 @@ use crate::env::TypeEnv;
 use crate::ports::PortDirection;
 
 use super::ExternalEffects;
-use super::annotate::{annotate_all_expr_effects, direct_expr_effect, is_hof_call_expr};
+use super::annotate::{annotate_all_expr_effects, is_hof_call_expr};
 use super::collect::collect_nodes_and_ports;
+use super::dead_branch::{DeadBranchTable, finalize_dead_branches};
 use super::direct::{classify_ast_type_is_port_struct, is_pure_hof_combinator};
+use super::facts::{FactSummary, direct_expr_facts, extract_type_facts, stmt_direct_push_grant};
 use super::params::compute_called_params;
-use super::walk::{stmt_is_non_primed_push, walk_body_items};
+use super::pruned_writes::compute_pruned_writes;
+use super::walk::{stmt_is_non_primed_push, walk_live_body_items};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum EffNodeKey {
@@ -32,8 +36,16 @@ pub(super) struct NodeMeta {
     pub(super) body: Option<ExprId>,
     pub(super) params: Vec<(SymId, Option<DefId>)>,
     pub(super) direct: ExternalEffects,
+    pub(super) direct_facts: FactSummary,
+    pub(super) is_sanitizer: bool,
     /// True when this node is a value binding aliasing a callable (`cb = f` / `cb = x -> ...`).
     pub(super) is_callable_alias: bool,
+}
+
+pub(super) struct SolvedNodes {
+    pub(super) effs: Vec<ExternalEffects>,
+    pub(super) facts: Vec<FactSummary>,
+    pub(super) pruned_writes: Vec<bool>,
 }
 
 pub(super) struct GraphBuild<'a> {
@@ -41,12 +53,14 @@ pub(super) struct GraphBuild<'a> {
     pub(super) ast: &'a AstArena,
     pub(super) resolved: &'a ResolvedUnit,
     pub(super) interner: &'a Interner,
+    pub(super) dead: &'a DeadBranchTable,
     pub(super) nodes: Vec<NodeMeta>,
     pub(super) node_idx: FastHashMap<EffNodeKey, u32>,
     pub(super) param_owner: FastHashMap<DefId, (u32, usize)>,
     pub(super) port_dirs: FastHashMap<DefId, PortDirection>,
     pub(super) port_struct_defs: FastHashSet<DefId>,
     pub(super) pure_struct_defs: FastHashSet<DefId>,
+    pub(super) def_var_facts: FastHashMap<DefId, FactSummary>,
     pub(super) method_defs_by_name: FastHashMap<SymId, Vec<u32>>,
     pub(super) value_binds: Vec<(DefId, ExprId)>,
 }
@@ -57,18 +71,21 @@ impl<'a> GraphBuild<'a> {
         ast: &'a AstArena,
         resolved: &'a ResolvedUnit,
         interner: &'a Interner,
+        dead: &'a DeadBranchTable,
     ) -> Self {
         Self {
             env,
             ast,
             resolved,
             interner,
+            dead,
             nodes: Vec::new(),
             node_idx: FastHashMap::default(),
             param_owner: FastHashMap::default(),
             port_dirs: FastHashMap::default(),
             port_struct_defs: FastHashSet::default(),
             pure_struct_defs: FastHashSet::default(),
+            def_var_facts: FastHashMap::default(),
             method_defs_by_name: FastHashMap::default(),
             value_binds: Vec::new(),
         }
@@ -87,6 +104,8 @@ impl<'a> GraphBuild<'a> {
             body,
             params: Vec::new(),
             direct: ExternalEffects::PURE,
+            direct_facts: FactSummary::default(),
+            is_sanitizer: false,
             is_callable_alias: false,
         });
         self.node_idx.insert(key, id);
@@ -105,6 +124,10 @@ impl<'a> GraphBuild<'a> {
             if let Some(d) = pdef {
                 self.param_owner.insert(d, (node_id, idx));
                 if let Some(ty_id) = p.ty {
+                    let tf = extract_type_facts(self.ast, ty_id, self.interner);
+                    if !tf.is_empty() {
+                        self.def_var_facts.entry(d).or_default().join_in_place(&tf);
+                    }
                     match classify_ast_type_is_port_struct(self.ast, ty_id, self.interner) {
                         Some(true) => {
                             self.port_struct_defs.insert(d);
@@ -210,8 +233,8 @@ impl<'a> GraphBuild<'a> {
     }
 }
 
-/// Runs `O(|AST| + V + E)` transitive external-effect inference on `top_decls`
-/// and populates `env.effects`.
+/// Runs `O(|AST| + V + E)` path-sensitive dead-branch resolution and transitive
+/// external-effect / unified fact-summary inference on `top_decls`.
 pub(crate) fn infer_unit_effects(
     env: &mut TypeEnv,
     ast: &AstArena,
@@ -219,21 +242,30 @@ pub(crate) fn infer_unit_effects(
     resolved: &ResolvedUnit,
     interner: &Interner,
 ) {
-    let mut gb = GraphBuild::new(env, ast, resolved, interner);
-    collect_nodes_and_ports(&mut gb, top_decls);
-    let called_params = compute_called_params(&gb);
-    let node_effs = solve_effect_scc_graph(&gb, &called_params);
-    let table = annotate_all_expr_effects(&gb, &called_params, &node_effs, top_decls);
+    let mut dead = std::mem::take(&mut env.effects.dead_branches);
+    finalize_dead_branches(env, ast, top_decls, resolved, interner, &mut dead);
+    let (mut table, pruned_effectful) = {
+        let mut gb = GraphBuild::new(env, ast, resolved, interner, &dead);
+        collect_nodes_and_ports(&mut gb, top_decls);
+        let called_params = compute_called_params(&gb);
+        let solved = solve_effect_scc_graph(&gb, &called_params);
+        annotate_all_expr_effects(&gb, &called_params, &solved, top_decls)
+    };
+    dead.pruned_effectful_exprs = pruned_effectful;
+    table.dead_branches = dead;
     env.effects = table;
 }
 
-/// Phase B: Builds the full callable/closure/callback effect dependency graph
-/// and runs ONE iterative `tarjan_scc` fixpoint in `O(V + E)`.
+/// Phase B: Builds the live-only callable/closure/callback dependency graph and
+/// runs ONE iterative `tarjan_scc` fixpoint in `O(V + E)`.
 fn solve_effect_scc_graph(
     gb: &GraphBuild<'_>,
     called_params: &FastHashSet<(u32, usize)>,
-) -> Vec<ExternalEffects> {
+) -> SolvedNodes {
     let mut direct: Vec<ExternalEffects> = gb.nodes.iter().map(|m| m.direct).collect();
+    let mut direct_facts: Vec<FactSummary> =
+        gb.nodes.iter().map(|m| m.direct_facts.clone()).collect();
+    let mut dead_roots: Vec<Vec<ExprId>> = vec![Vec::new(); gb.nodes.len()];
     let mut builder = DiGraphBuilder::with_nodes(gb.nodes.len());
     let mut targets = Vec::new();
     let mut arg_targets = Vec::new();
@@ -252,12 +284,17 @@ fn solve_effect_scc_graph(
             continue;
         }
         let mut eff = direct[nid];
+        let mut facts = std::mem::take(&mut direct_facts[nid]);
         let mut has_push_write = false;
-        walk_body_items(
+        let mut push_grants = Vec::new();
+        walk_live_body_items(
             gb.ast,
+            gb.dead,
             body,
             |eid| {
-                eff |= direct_expr_effect(gb, eid);
+                let df = direct_expr_facts(gb, eid);
+                eff |= df.effects;
+                facts.join_in_place(&df);
                 add_call_effect_edges(
                     gb,
                     u,
@@ -271,31 +308,74 @@ fn solve_effect_scc_graph(
             |sid| {
                 if stmt_is_non_primed_push(gb.ast, sid, gb.interner) {
                     has_push_write = true;
+                    if let Some(grant) = stmt_direct_push_grant(gb.ast, sid, gb.interner) {
+                        push_grants.push(grant);
+                    }
                 }
             },
+            |dead_root| dead_roots[nid].push(dead_root),
         );
         if has_push_write {
             eff |= ExternalEffects::WRITES;
+            for grant in push_grants {
+                facts.insert_capability_grant(grant);
+            }
         }
+        facts.effects |= eff;
         direct[nid] = eff;
+        direct_facts[nid] = facts;
     }
 
     let graph = builder.build();
     let sccs = tarjan_scc(&graph);
-    let mut solved = direct;
-    for comp in &sccs.components {
-        let mut joined = ExternalEffects::PURE;
+    propagate_sccs(
+        gb,
+        &graph,
+        &sccs.components,
+        direct,
+        direct_facts,
+        &dead_roots,
+        called_params,
+    )
+}
+
+fn propagate_sccs(
+    gb: &GraphBuild<'_>,
+    graph: &zed_ds::DiGraph,
+    components: &[Vec<DsNodeId>],
+    mut effs: Vec<ExternalEffects>,
+    mut facts: Vec<FactSummary>,
+    dead_roots: &[Vec<ExprId>],
+    called_params: &FastHashSet<(u32, usize)>,
+) -> SolvedNodes {
+    for comp in components {
+        let mut joined_eff = ExternalEffects::PURE;
+        let mut joined_facts = FactSummary::default();
         for &u in comp {
-            joined |= solved[u.index()];
+            joined_eff |= effs[u.index()];
+            joined_facts.join_in_place(&facts[u.index()]);
             for &succ in graph.successors(u) {
-                joined |= solved[succ.index()];
+                joined_eff |= effs[succ.index()];
+                joined_facts.join_in_place(&facts[succ.index()]);
             }
         }
+        joined_facts.effects |= joined_eff;
         for &u in comp {
-            solved[u.index()] = joined;
+            effs[u.index()] = joined_eff;
+            let mut node_fact = joined_facts.clone();
+            if gb.nodes[u.index()].is_sanitizer {
+                node_fact.taints.clear();
+            }
+            facts[u.index()] = node_fact;
         }
     }
-    solved
+
+    let pruned_writes = compute_pruned_writes(gb, graph, &effs, dead_roots, called_params);
+    SolvedNodes {
+        effs,
+        facts,
+        pruned_writes,
+    }
 }
 
 fn add_call_effect_edges(
@@ -314,11 +394,8 @@ fn add_call_effect_edges(
         Expr::Call { callee, args } => {
             targets.clear();
             gb.resolve_call_callees(eid, Some(*callee), targets);
-            for &t in targets.iter() {
-                builder.add_edge(caller, DsNodeId(t));
-            }
             let is_hof = is_hof_call_expr(gb, *callee);
-            add_callback_arg_edges(
+            wire_call_and_callbacks(
                 gb,
                 caller,
                 args,
@@ -333,14 +410,11 @@ fn add_call_effect_edges(
         Expr::MethodCall { method, args, .. } | Expr::MutMethodCall { method, args, .. } => {
             targets.clear();
             gb.resolve_method_callees(eid, *method, targets);
-            for &t in targets.iter() {
-                builder.add_edge(caller, DsNodeId(t));
-            }
             let is_hof = gb
                 .interner
                 .resolve(*method)
                 .is_some_and(is_pure_hof_combinator);
-            add_callback_arg_edges(
+            wire_call_and_callbacks(
                 gb,
                 caller,
                 args,
@@ -365,9 +439,9 @@ fn add_call_effect_edges(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "callback edge helper threads graph context, caller, args, offset, hof flag, callees, mask, builder, and buffer"
+    reason = "call-edge connector threads graph context, caller, args, offset, hof flag, callees, mask, builder, and buffer"
 )]
-fn add_callback_arg_edges(
+fn wire_call_and_callbacks(
     gb: &GraphBuild<'_>,
     caller: DsNodeId,
     args: &[CallArg],
@@ -378,6 +452,9 @@ fn add_callback_arg_edges(
     builder: &mut DiGraphBuilder,
     arg_targets: &mut Vec<u32>,
 ) {
+    for &t in callees {
+        builder.add_edge(caller, DsNodeId(t));
+    }
     for (pos, arg) in args.iter().enumerate() {
         let Some(val) = arg.value else {
             continue;
