@@ -3,6 +3,8 @@
 //! iterative structural validation, lossless text/binary codecs, and static
 //! memory ownership planning.
 
+/// Forward-mode automatic differentiation (`jvp`) dual-number RVSDG ZIR pass (`R6-02b/fwd-jvp`).
+pub mod ad_jvp;
 /// Scoped RVSDG builder for constructing valid flat-arena [`ZirModule`] graphs.
 pub mod builder;
 /// Versioned binary encoder and bounds-checked iterative decoder.
@@ -171,6 +173,10 @@ mod validate_arity;
 mod validate_ports;
 mod validate_scope;
 
+pub use ad_jvp::{
+    JvpConfig, JvpError, JvpKinkPolicy, JvpMathCatalog, JvpMathOp, JvpMode, JvpResult, JvpStats,
+    is_differentiable_zir_type, jvp_function, jvp_module, tangent_zir_type,
+};
 pub use builder::{ModuleBuilder, ParamSpec};
 pub use codec_bin::{
     BINARY_FLAGS_DDG_RANKS, BINARY_FLAGS_FULL, BINARY_FLAGS_KEYPATHS, BINARY_FLAGS_PLANS,

@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ad;
 mod atom_bubble;
 pub mod block_check;
 pub mod call_bound;
@@ -90,6 +91,13 @@ use zed_span::{FileId, Span};
 use zed_syntax::{ParseOutput, parse_module};
 use zed_types::TypeId;
 
+pub use ad::{
+    AdCheckError, AdShape, CheckedJvpSite, DiffClass, E_AD_ARITY_MISMATCH, E_AD_IMPURE_CALLEE,
+    E_AD_NON_DIFFERENTIABLE_CALLEE, E_AD_NON_DIFFERENTIABLE_TYPE, E_AD_SHAPE_MISMATCH,
+    E_AD_TANGENT_MISMATCH, E_AD_UNIT_MISMATCH, JvpCheckRequest, JvpTypedCall, JvpUnitMode,
+    JvpUnitReport, check_jvp_call, check_jvp_shapes, check_jvp_units, check_unit_jvp_calls,
+    classify_differentiability, jvp_curried_type, tangent_space_type,
+};
 pub use atom_bubble::AtomBubblePolicy;
 pub use block_check::{
     BlockForm, BlockTable, BranchShape, CheckConfig, E_BRANCH_BINDING_MISMATCH,
