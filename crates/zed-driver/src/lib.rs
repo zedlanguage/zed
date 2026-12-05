@@ -29,6 +29,7 @@ mod agent_size_chains;
 pub mod agent_targets;
 pub mod agent_view;
 pub mod diag_bridge;
+pub mod dirty_cone;
 pub mod oracle;
 pub mod oracle_opt;
 mod oracle_port;
@@ -103,6 +104,11 @@ pub use agent_view::{
 pub use diag_bridge::{
     DiagFormat, collect_unit_diagnostics, cycle_witnesses_to_docs, render_diagnostics,
     resolve_errors_to_docs, syntax_errors_to_docs,
+};
+pub use dirty_cone::{
+    ConeEdgeSpec, ConeNodeId, ConeNodeSpec, DirtyConeEngine, DirtyConeError, DirtyConeGraph,
+    DirtyConeReplayLog, DirtyConeStats, DirtyConeWaveRecord, NodeMode, ReplayVerifyReport,
+    WaveReport, check_all_ranks_consistent, check_edge_version_rank,
 };
 pub use oracle::{
     MAX_STANDALONE_AOT_BYTES, OracleConfig, OracleReport, PortReplayReport, R3OptOracleConfig,
