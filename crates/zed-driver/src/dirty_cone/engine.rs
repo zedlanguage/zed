@@ -6,7 +6,7 @@
 
 use std::cmp::Reverse;
 
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_rt::{
     ArenaPolicy, FactAddr, FactHasher, MemoArena, MemoError, MemoLimits, OwnedWord, RtHeap, WordRef,
 };
@@ -35,8 +35,12 @@ pub struct DirtyConeEngine {
     pub(super) evict_scan_stamp: Vec<u64>,
     pub(super) active_scan_stamp: Vec<u64>,
     pub(super) initialized: Vec<bool>,
-    initialized_count: usize,
-    pub(super) evicted_any: bool,
+    pub(super) initialized_count: usize,
+    pub(super) evicted_nodes: FastHashSet<ConeNodeId>,
+    pub(super) evict_gen: u64,
+    pub(super) evicted_ancestors_gen: Vec<u64>,
+    pub(super) evicted_ancestors_dirty: bool,
+    pub(super) evicted_succs: FastHashMap<ConeNodeId, Vec<ConeNodeId>>,
     wave_stamp: u64,
     stats: DirtyConeStats,
 }
@@ -76,7 +80,11 @@ impl DirtyConeEngine {
             active_scan_stamp: vec![0u64; n],
             initialized: vec![false; n],
             initialized_count: 0,
-            evicted_any: false,
+            evicted_nodes: FastHashSet::default(),
+            evict_gen: 0,
+            evicted_ancestors_gen: vec![0u64; n],
+            evicted_ancestors_dirty: false,
+            evicted_succs: FastHashMap::default(),
             wave_stamp: 0,
             stats,
         }
@@ -216,7 +224,9 @@ impl DirtyConeEngine {
         min_epoch: u64,
     ) -> Result<usize, DirtyConeError> {
         let res = self.arena.evict_older_than(heap, min_epoch);
-        self.evicted_any = self.arena.len() < self.initialized_count;
+        if !matches!(res, Ok(0)) {
+            self.sync_evicted_after_evict(heap);
+        }
         Ok(res?)
     }
 
@@ -227,7 +237,7 @@ impl DirtyConeEngine {
         let released = self.arena.release_all(heap)?;
         self.initialized.fill(false);
         self.initialized_count = 0;
-        self.evicted_any = false;
+        self.clear_eviction_tracking();
         self.stats.last_epoch = None;
         Ok(released)
     }
@@ -377,10 +387,11 @@ impl DirtyConeEngine {
                 if !self.initialized[idx] {
                     self.initialized[idx] = true;
                     self.initialized_count += 1;
+                } else {
+                    self.mark_restored_node(entry.id);
                 }
             }
         }
-        self.evicted_any = self.arena.len() < self.initialized_count;
         Ok(())
     }
 

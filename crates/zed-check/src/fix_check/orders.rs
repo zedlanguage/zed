@@ -136,6 +136,8 @@ fn peek_update_order(
             else {
                 return VarOrder::Unknown;
             };
+            // Defense-in-depth guard (backed by `updates.rs`): never infer a
+            // lattice order for a user-defined mutating method overload.
             if is_user_selected_method_raw(&env.selected_calls, resolved, eid) {
                 return VarOrder::Unknown;
             }
@@ -214,12 +216,16 @@ fn peek_leaf_order(
             method,
             args,
         } => {
+            // Defense-in-depth guard (backed by `updates.rs`): reject user-selected
+            // UFCS/method overloads before matching builtin lattice method names.
             if is_user_selected_method_raw(&env.selected_calls, resolved, call_id) {
                 return VarOrder::Unknown;
             }
             peek_method_order(env, interner, *receiver, *method, args.len(), true)
         }
         Expr::Call { callee, args } if args.len() == 2 => {
+            // Defense-in-depth guard (backed by `updates.rs`/`monotone.rs`): only
+            // prelude builtins map to lattice orders in the pre-pass.
             if !is_prelude_builtin_call_raw(&env.selected_calls, resolved, call_id, *callee) {
                 return VarOrder::Unknown;
             }

@@ -39,7 +39,8 @@ use zed_verify::{
     ExternalCalleeObligation, FarkasCert, FarkasStep, Grade, LinearIneq, LinearObligationWitness,
     LinearProblem, NumericEdgeWitness, SlotNumericWitness, TermCallEdge, TermEdgeOrigin,
     TermSizeEdge, TermSizeRel, TerminationCert, TerminationMemberSpec, TerminationProofWitness,
-    TerminationSccCert, TraceOrderCert, TraceOrderError, VarDomain, verify_trace_order_cert,
+    TerminationSccCert, TerminationVerifyError, TraceOrderCert, TraceOrderError, VarDomain,
+    verify_trace_order_cert,
 };
 use zed_zir::{
     ApplyTarget, ConstVal, DdgEdgeRank, DomainSummary, EdgeFact, ElseArm, EmptyLevelPolicy,
@@ -676,5 +677,281 @@ fn issue_1691_trace_order_verify_propagates_callee_param_bounds() -> TestRes {
     ));
     // In-domain call `f(5)` certifies `Grade::Proved` cleanly!
     assert_eq!(build_case(5)?, Ok(Grade::Proved));
+    Ok(())
+}
+
+/// `#1077` (`R5-R3-U1` / `R5-R3-O-B1`): uncertified acyclic callers omitted from
+/// `cert.termination_certs` (direct `main() = f(-1)`, nested lambda
+/// `main() = (() -> f(-1))()`, and 2-hop uncertified wrapper
+/// `wrap(x) = f(x); main() = wrap(-1)`) MUST fail closed instead of certifying
+/// `Grade::Proved`, while valid in-domain callers (`f(5)` / `wrap(5)`) certify
+/// `Grade::Proved` cleanly.
+#[test]
+fn r5_r3_u1_uncertified_direct_lambda_and_transitive_wrapper_callers() -> TestRes {
+    #[derive(Clone, Copy)]
+    enum CallerShape {
+        Direct,
+        NestedLambda,
+        TwoHopTypedWrapper,
+        ThreeHopTypedWrapper,
+        TwoHopUntypedWrapper,
+    }
+
+    let run_shape = |shape: CallerShape,
+                     arg_val: i64|
+     -> Result<Result<Grade, TraceOrderError>, Box<dyn Error>> {
+        let mut interner = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let sp = Span::synthetic();
+        let int_f = EdgeFact::typed(ZirType::Int);
+        let bool_f = EdgeFact::typed(ZirType::Bool);
+        let mut nat_f = EdgeFact::typed(ZirType::Int);
+        nat_f.domain = Some(DomainSummary::from_interval(IntInterval::closed(
+            Int::zero(),
+            Int::from(100),
+        )));
+
+        let (f_id, f_body, fp) = b.begin_function(
+            interner.intern("f"),
+            &[ParamSpec::new(nat_f.clone())],
+            true,
+            sp,
+        )?;
+        let (_, c0) = b.emit_const(f_body, ConstVal::Int(Int::zero()), int_f.clone(), sp)?;
+        let (_, is_zero) = b.emit_prim(f_body, PrimOp::Eq, &[fp[0], c0], bool_f, sp)?;
+        let (br_rec, rp) =
+            b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(nat_f.clone())])?;
+        let (_, c1) = b.emit_const(br_rec, ConstVal::Int(Int::one()), int_f.clone(), sp)?;
+        let (_, dec) = b.emit_prim(br_rec, PrimOp::Sub, &[rp[0], c1], int_f.clone(), sp)?;
+        let (_, rec_v) = b.emit_apply(
+            br_rec,
+            ApplyTarget::Direct(f_id),
+            &[dec],
+            std::slice::from_ref(&int_f),
+            sp,
+        )?;
+        b.set_region_results(br_rec, &rec_v)?;
+        let (br_base, bp) =
+            b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(nat_f.clone())])?;
+        let (_, cz) = b.emit_const(br_base, ConstVal::Int(Int::zero()), int_f.clone(), sp)?;
+        b.set_region_results(br_base, &[cz])?;
+        let (_, fout) = b.emit_gamma(
+            f_body,
+            is_zero,
+            &[fp[0]],
+            &[br_rec, br_base],
+            std::slice::from_ref(&int_f),
+            sp,
+        )?;
+        b.set_region_results(f_body, &fout)?;
+
+        let mut ranked = vec![
+            fp[0], c0, is_zero, rp[0], bp[0], c1, dec, rec_v[0], cz, fout[0],
+        ];
+        match shape {
+            CallerShape::Direct => {
+                let (m_id, m_body, _) = b.begin_function(interner.intern("main"), &[], true, sp)?;
+                b.set_entry(m_id);
+                let (_, carg) =
+                    b.emit_const(m_body, ConstVal::Int(Int::from(arg_val)), int_f.clone(), sp)?;
+                let (_, mout) = b.emit_apply(
+                    m_body,
+                    ApplyTarget::Direct(f_id),
+                    &[carg],
+                    std::slice::from_ref(&int_f),
+                    sp,
+                )?;
+                b.set_region_results(m_body, &mout)?;
+                ranked.extend([carg, mout[0]]);
+            }
+            CallerShape::NestedLambda => {
+                let (m_id, m_body, _) = b.begin_function(interner.intern("main"), &[], true, sp)?;
+                b.set_entry(m_id);
+                let (l_reg, _) = b.create_region(RegionKind::Lambda, &[])?;
+                let (_, carg) =
+                    b.emit_const(l_reg, ConstVal::Int(Int::from(arg_val)), int_f.clone(), sp)?;
+                let (_, lout) = b.emit_apply(
+                    l_reg,
+                    ApplyTarget::Direct(f_id),
+                    &[carg],
+                    std::slice::from_ref(&int_f),
+                    sp,
+                )?;
+                b.set_region_results(l_reg, &lout)?;
+                let (_, clo) = b.emit_lambda(m_body, l_reg, 0, 1, &[], EdgeFact::unknown(), sp)?;
+                let (_, mout) = b.emit_apply(
+                    m_body,
+                    ApplyTarget::Indirect,
+                    &[clo],
+                    std::slice::from_ref(&int_f),
+                    sp,
+                )?;
+                b.set_region_results(m_body, &mout)?;
+                ranked.extend([carg, lout[0], clo, mout[0]]);
+            }
+            CallerShape::TwoHopTypedWrapper | CallerShape::TwoHopUntypedWrapper => {
+                let w_fact = if matches!(shape, CallerShape::TwoHopTypedWrapper) {
+                    nat_f.clone()
+                } else {
+                    int_f.clone()
+                };
+                let (w_id, w_body, wp) =
+                    b.begin_function(interner.intern("wrap"), &[ParamSpec::new(w_fact)], true, sp)?;
+                let (_, wout) = b.emit_apply(
+                    w_body,
+                    ApplyTarget::Direct(f_id),
+                    &[wp[0]],
+                    std::slice::from_ref(&int_f),
+                    sp,
+                )?;
+                b.set_region_results(w_body, &wout)?;
+                let (m_id, m_body, _) = b.begin_function(interner.intern("main"), &[], true, sp)?;
+                b.set_entry(m_id);
+                let (_, carg) =
+                    b.emit_const(m_body, ConstVal::Int(Int::from(arg_val)), int_f.clone(), sp)?;
+                let (_, mout) = b.emit_apply(
+                    m_body,
+                    ApplyTarget::Direct(w_id),
+                    &[carg],
+                    std::slice::from_ref(&int_f),
+                    sp,
+                )?;
+                b.set_region_results(m_body, &mout)?;
+                ranked.extend([wp[0], wout[0], carg, mout[0]]);
+            }
+            CallerShape::ThreeHopTypedWrapper => {
+                let (w1, w1_body, w1p) = b.begin_function(
+                    interner.intern("w1"),
+                    &[ParamSpec::new(nat_f.clone())],
+                    true,
+                    sp,
+                )?;
+                let (_, w1out) = b.emit_apply(
+                    w1_body,
+                    ApplyTarget::Direct(f_id),
+                    &[w1p[0]],
+                    std::slice::from_ref(&int_f),
+                    sp,
+                )?;
+                b.set_region_results(w1_body, &w1out)?;
+                let (w2, w2_body, w2p) =
+                    b.begin_function(interner.intern("w2"), &[ParamSpec::new(nat_f)], true, sp)?;
+                let (_, w2out) = b.emit_apply(
+                    w2_body,
+                    ApplyTarget::Direct(w1),
+                    &[w2p[0]],
+                    std::slice::from_ref(&int_f),
+                    sp,
+                )?;
+                b.set_region_results(w2_body, &w2out)?;
+                let (m_id, m_body, _) = b.begin_function(interner.intern("main"), &[], true, sp)?;
+                b.set_entry(m_id);
+                let (_, carg) =
+                    b.emit_const(m_body, ConstVal::Int(Int::from(arg_val)), int_f.clone(), sp)?;
+                let (_, mout) = b.emit_apply(
+                    m_body,
+                    ApplyTarget::Direct(w2),
+                    &[carg],
+                    std::slice::from_ref(&int_f),
+                    sp,
+                )?;
+                b.set_region_results(m_body, &mout)?;
+                ranked.extend([w1p[0], w1out[0], w2p[0], w2out[0], carg, mout[0]]);
+            }
+        }
+
+        let mut module = b.finish();
+        module.ddg_ranks = ranked
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| rk(v, None, 0, i as u64))
+            .collect();
+
+        let dec_w = NumericEdgeWitness::LinearDecrease {
+            lower_bound: Int::zero(),
+            floor: farkas_single(
+                vec![VarDomain::Int],
+                vec![LinearIneq::from_pairs(&[(0, -1)], -1)],
+                LinearIneq::from_pairs(&[(0, -1)], 0),
+            ),
+            decrease: farkas_single(
+                vec![VarDomain::Int, VarDomain::Int],
+                vec![
+                    LinearIneq::from_pairs(&[(0, -1), (1, 1)], -1),
+                    LinearIneq::from_pairs(&[(0, 1), (1, -1)], 1),
+                ],
+                LinearIneq::from_pairs(&[(0, -1), (1, 1)], -1),
+            ),
+        };
+        let tc_f = TerminationCert::new(TerminationSccCert {
+            scc_id: 1,
+            members: vec![TerminationMemberSpec {
+                name: "f".to_owned(),
+                param_count: 1,
+                own_frame_bytes: 32,
+                has_heap_alloc: false,
+                has_combinator_alloc: false,
+                has_negative_mu_call: false,
+                has_indirect_call: false,
+                external_callees: Vec::new(),
+            }],
+            call_edges: vec![TermCallEdge {
+                caller: 0,
+                callee: 0,
+                edges: vec![TermSizeEdge {
+                    src_param: 0,
+                    dst_param: 0,
+                    rel: TermSizeRel::Strict,
+                    origin: TermEdgeOrigin::NumericDiff,
+                }],
+                is_tail_call: true,
+                numeric_witnesses: vec![SlotNumericWitness {
+                    src_param: 0,
+                    dst_param: 0,
+                    witness: dec_w,
+                }],
+            }],
+            proof: TerminationProofWitness::NumericDescent {
+                member_param: 0,
+                lower_bound: Int::zero(),
+            },
+            claim_preallocated: false,
+            claimed_static_bytes: None,
+        });
+        // Note: ONLY `tc_f` is in `cert.termination_certs` (matching production `ddg_emit_rec.rs`!).
+        let cert = TraceOrderCert::new(
+            alpha_hash_module(&module, &interner)?,
+            vec![],
+            vec![],
+            vec![tc_f],
+        );
+        Ok(verify_trace_order_cert(&module, &cert, &interner).map(|r| r.grade))
+    };
+
+    for shape in [
+        CallerShape::Direct,
+        CallerShape::NestedLambda,
+        CallerShape::TwoHopTypedWrapper,
+        CallerShape::ThreeHopTypedWrapper,
+        CallerShape::TwoHopUntypedWrapper,
+    ] {
+        assert!(matches!(
+            run_shape(shape, -1)?,
+            Err(TraceOrderError::TerminationVerificationFailed {
+                scc_id: 1,
+                source: TerminationVerifyError::ZirBindingMismatch { .. }
+            })
+        ));
+    }
+    // Positive controls: in-domain uncertified callers certify `Grade::Proved` cleanly!
+    assert_eq!(run_shape(CallerShape::Direct, 5)?, Ok(Grade::Proved));
+    assert_eq!(
+        run_shape(CallerShape::TwoHopTypedWrapper, 5)?,
+        Ok(Grade::Proved)
+    );
+    assert_eq!(
+        run_shape(CallerShape::ThreeHopTypedWrapper, 5)?,
+        Ok(Grade::Proved)
+    );
     Ok(())
 }

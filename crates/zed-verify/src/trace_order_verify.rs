@@ -12,7 +12,7 @@ use zed_zir::{
 };
 
 use crate::Grade;
-use crate::termination::TerminationCert;
+use crate::termination::{TerminationCert, TerminationVerifyError};
 use crate::termination_zir_ctx::{VerifiedCalleeContext, ZirTerminationContext};
 use crate::trace_order::{
     DisjointWriteWitness, GenLagWitness, HyperplaneWitness, TraceOrderCert, TraceOrderError,
@@ -359,6 +359,8 @@ fn verify_zir_and_terminations(
     let mut callees = VerifiedCalleeContext::new();
     let mut scc_members: FastHashMap<u32, FastHashSet<FuncId>> =
         FastHashMap::with_capacity_and_hasher(term_certs.len(), Default::default());
+    let mut certified_fids: FastHashSet<FuncId> = FastHashSet::default();
+    let mut fid_to_scc: FastHashMap<FuncId, u32> = FastHashMap::default();
     let mut grade = Grade::Proved;
     for tc in term_certs {
         let (rep, members) = ctx
@@ -370,7 +372,21 @@ fn verify_zir_and_terminations(
         if rep.grade < grade {
             grade = rep.grade;
         }
+        for &fid in &members {
+            certified_fids.insert(fid);
+            fid_to_scc.insert(fid, tc.scc.scc_id);
+        }
         scc_members.insert(tc.scc.scc_id, members);
+    }
+    let violations = ctx.find_uncertified_caller_bound_violations(&certified_fids, &callees);
+    if let Some(&bad_fid) = violations.iter().min_by_key(|f| f.0) {
+        let scc_id = fid_to_scc.get(&bad_fid).copied().unwrap_or(0);
+        return Err(TraceOrderError::TerminationVerificationFailed {
+            scc_id,
+            source: TerminationVerifyError::ZirBindingMismatch {
+                detail: "uncertified caller violates verified callee parameter bounds",
+            },
+        });
     }
     Ok((grade, scc_members))
 }

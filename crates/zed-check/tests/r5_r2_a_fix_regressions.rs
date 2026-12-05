@@ -207,6 +207,84 @@ f() = loop {
 }
 
 #[test]
+fn r5_r2_u1_each_check_site_alone_fails_closed() -> TestRes {
+    // Each reproducer reaches one independently necessary `R5-R2-U1` check site so
+    // removing that check alone fails this regression (`R5-R3-U2` / `#1077`).
+    let single_site_cases = [
+        // `fix_check/guards.rs`: loop-local `contains` guarding a built-in `set`.
+        r#"
+f() = loop {
+    initial m: Map(int[0..=1], int[0..=5]) = Map();
+    local contains(cur: Map(int[0..=1], int[0..=5]), k: int[0..=1]) -> bool = false;
+    m' = if !m.contains(0) { m.set(0, 1) } else { m };
+    until m' == m;
+};
+"#,
+        // `fix_check/monotone.rs`: user `bitOr` overload (bit-antitone in `p`) nested
+        // as an operand of the prelude `bitOr`.
+        r#"
+bitOr(p: int[0..=15], q: bool) -> int[0..=15] = 15 - p;
+f() -> int[0..=15] = (loop {
+    initial x: int[0..=15] = 0;
+    initial y: int[0..=15] = 0;
+    x' = bitOr(x, 15);
+    y' = bitOr(y, bitOr(x, true));
+    until x' == x && y' == y;
+}).y;
+"#,
+        // `fix_check/updates.rs`: loop-local `insert` selected for `s' = s.insert(1)`.
+        r#"
+f() = loop {
+    initial s: Set(int[0..=3]) = Set();
+    local insert(cur: Set(int[0..=3]), k: int[0..=3]) -> Set(int[0..=3]) = Set();
+    s' = s.insert(1);
+    until s' == s;
+};
+"#,
+    ];
+    for src in single_site_cases {
+        let (typed, ord) = loop_order_of(src)?;
+        assert!(
+            !typed.has_errors(),
+            "single-site reproducer must typecheck cleanly:\n{src}\ndiags: {:?}",
+            typed.diags.as_slice()
+        );
+        assert_eq!(
+            ord,
+            IterationOrder::Gen,
+            "user-selected callee must downgrade to Gen:\n{src}"
+        );
+    }
+
+    // `calls_match.rs:69` (`!sig.is_prelude` guard): user-defined `bitOr` returning
+    // unconstrained `int` (`-99`) MUST NOT be refined to `int[0..=3]` by prelude logic!
+    let user_bitor_ret = r#"
+bitOr(a: int[0..=3], b: int[0..=3]) -> int = -99;
+f(x: int[0..=3], y: int[0..=3]) -> int[0..=3] = bitOr(x, y);
+"#;
+    let mut interner = Interner::new();
+    let (parsed, _resolved, typed) = check_module_source(FileId(0), user_bitor_ret, &mut interner);
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    assert!(
+        typed.has_errors(),
+        "user-defined `bitOr -> int` must NOT inherit prelude `int[0..=3]` return refinement"
+    );
+
+    // Positive control: genuine prelude `bitOr` refines `int[0..=3]` cleanly.
+    let prelude_bitor_ret = "f(x: int[0..=3], y: int[0..=3]) -> int[0..=3] = bitOr(x, y);";
+    let mut interner_ok = Interner::new();
+    let (parsed_ok, _resolved_ok, typed_ok) =
+        check_module_source(FileId(0), prelude_bitor_ret, &mut interner_ok);
+    assert!(parsed_ok.errors.is_empty(), "{:?}", parsed_ok.errors);
+    assert!(
+        !typed_ok.has_errors(),
+        "prelude `bitOr` positive control must typecheck cleanly: {:?}",
+        typed_ok.diags.as_slice()
+    );
+    Ok(())
+}
+
+#[test]
 fn r5_r2_u2_loop_local_captures_and_local_monotone_fns_fail_closed() -> TestRes {
     // C1: loop-local zero-arg closure capturing generation variable `a` antitonely.
     let c1 = r#"

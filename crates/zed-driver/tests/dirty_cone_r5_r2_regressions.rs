@@ -246,6 +246,101 @@ fn r5_r2_u3_unchanged_input_wave_restores_sibling_evicted_predecessor() -> TestR
     Ok(())
 }
 
+/// `#1077` (`R5-R3-U3`): verifies exact eviction tracking (`evicted_nodes` +
+/// lazy `evicted_ancestors` / `evicted_succs`) across:
+/// 1. Unrelated evicted component (`b -> c`) with early cutoff on `0 -> 1 -> leaves`,
+/// 2. Single evicted leaf `leaf_0` among cached sibling leaves restored with zero
+///    spurious sibling evaluations, and
+/// 3. Re-eviction and `release_all` cleanup (`live_objects() == 0`).
+#[test]
+fn r5_r3_u3_evicted_ancestors_unrelated_cutoff_and_single_leaf_restore() -> TestResult {
+    // 0 -> 1(clamp 10) -> {2, 3, 4}, touch root 5 -> {3, 4}, unrelated 6 -> 7.
+    let graph = DirtyConeGraph::new(
+        vec![
+            spec(0, 0, 0),
+            spec(1, 1, 0),
+            spec(2, 2, 0),
+            spec(3, 2, 1),
+            spec(4, 2, 2),
+            spec(5, 0, 1),
+            spec(6, 0, 2),
+            spec(7, 1, 1),
+        ],
+        vec![
+            edge(0, 1),
+            edge(1, 2),
+            edge(1, 3),
+            edge(1, 4),
+            edge(5, 3),
+            edge(5, 4),
+            edge(6, 7),
+        ],
+    )?;
+    let mut heap = RtHeap::new();
+    let mut eng = DirtyConeEngine::new(graph);
+
+    eng.commit_wave(
+        &mut heap,
+        1,
+        vec![
+            (ConeNodeId(0), OwnedWord::int(15)),
+            (ConeNodeId(5), OwnedWord::int(0)),
+            (ConeNodeId(6), OwnedWord::int(9)),
+        ],
+        eval_clamp1,
+    )?;
+    // Touch 0, 1, 3, 4, 5 at epoch 60, leaving leaf 2 and unrelated (6 -> 7) at epoch 1.
+    eng.commit_wave(
+        &mut heap,
+        60,
+        vec![
+            (ConeNodeId(0), OwnedWord::int(16)),
+            (ConeNodeId(5), OwnedWord::int(1)),
+        ],
+        eval_clamp1,
+    )?;
+    assert_eq!(eng.evict_older_than(&mut heap, 50)?, 3); // 2, 6, 7 evicted.
+    assert_eq!(eng.evict_older_than(&mut heap, 50)?, 0); // no-op second eviction.
+
+    // Wave 3 (epoch 61): 0=17 cuts off at 1, restores ONLY leaf 2 (never 3, 4, 6, or 7).
+    let rep3 = eng.commit_wave(
+        &mut heap,
+        61,
+        vec![(ConeNodeId(0), OwnedWord::int(17))],
+        eval_clamp1,
+    )?;
+    assert_eq!(rep3.evaluated_nodes, vec![ConeNodeId(1), ConeNodeId(2)]);
+    assert_eq!(rep3.cutoff_nodes, vec![ConeNodeId(1)]);
+    assert_eq!(cached_int(&eng, &heap, 2)?, Some(12));
+    assert_eq!(cached_int(&eng, &heap, 6)?, None);
+    assert_eq!(cached_int(&eng, &heap, 7)?, None);
+
+    // Wave 4 (epoch 62): now only unrelated (6 -> 7) remain evicted; early cutoff
+    // on 0 takes the O(1) fast path and evaluates ONLY node 1.
+    let rep4 = eng.commit_wave(
+        &mut heap,
+        62,
+        vec![(ConeNodeId(0), OwnedWord::int(18))],
+        eval_clamp1,
+    )?;
+    assert_eq!(rep4.evaluated_nodes, vec![ConeNodeId(1)]);
+    assert_eq!(rep4.cutoff_nodes, vec![ConeNodeId(1)]);
+
+    // Wave 5 (epoch 63): supplying unrelated root 6 restores 6 & 7 cleanly.
+    let rep5 = eng.commit_wave(
+        &mut heap,
+        63,
+        vec![(ConeNodeId(6), OwnedWord::int(9))],
+        eval_clamp1,
+    )?;
+    assert_eq!(rep5.evaluated_nodes, vec![ConeNodeId(7)]);
+    assert_eq!(cached_int(&eng, &heap, 7)?, Some(16));
+
+    eng.release_all(&mut heap)?;
+    assert_eq!(heap.live_objects(), 0);
+    Ok(())
+}
+
 /// `#1077` (`R5-R2-U1`, `R5-R2-U2`): end-to-end `compile_source` must NEVER
 /// classify oscillating user-shadowed `max`/`bitOr`/`int.max` loops or
 /// loop-local closure captures as `IterationOrder::Fix(_)`.

@@ -174,6 +174,118 @@ fn build_fanout_cutoff_graph(fanout: usize) -> Option<DirtyConeGraph> {
     DirtyConeGraph::new(nodes, edges).ok()
 }
 
+fn build_fanout_with_unrelated_branch(fanout: usize) -> Option<DirtyConeGraph> {
+    let total = fanout + 4;
+    let mut nodes = Vec::with_capacity(total);
+    let mut edges = Vec::with_capacity(fanout + 2);
+    nodes.push(ConeNodeSpec {
+        id: ConeNodeId(0),
+        fact_addr: addr_for(1),
+        rank: VersionRank::new(0, 0),
+        mode: NodeMode::Monotone,
+        zir_value: None,
+    });
+    nodes.push(ConeNodeSpec {
+        id: ConeNodeId(1),
+        fact_addr: addr_for(2),
+        rank: VersionRank::new(1, 0),
+        mode: NodeMode::Monotone,
+        zir_value: None,
+    });
+    edges.push(ConeEdgeSpec {
+        src: ConeNodeId(0),
+        dst: ConeNodeId(1),
+    });
+    for i in 0..fanout {
+        let id = (i + 2) as u32;
+        nodes.push(ConeNodeSpec {
+            id: ConeNodeId(id),
+            fact_addr: addr_for(u64::from(id) + 1),
+            rank: VersionRank::new(2, i as u64),
+            mode: NodeMode::Monotone,
+            zir_value: None,
+        });
+        edges.push(ConeEdgeSpec {
+            src: ConeNodeId(1),
+            dst: ConeNodeId(id),
+        });
+    }
+    let b_id = (fanout + 2) as u32;
+    let c_id = (fanout + 3) as u32;
+    nodes.push(ConeNodeSpec {
+        id: ConeNodeId(b_id),
+        fact_addr: addr_for(u64::from(b_id) + 1),
+        rank: VersionRank::new(0, 1),
+        mode: NodeMode::Monotone,
+        zir_value: None,
+    });
+    nodes.push(ConeNodeSpec {
+        id: ConeNodeId(c_id),
+        fact_addr: addr_for(u64::from(c_id) + 1),
+        rank: VersionRank::new(1, 1),
+        mode: NodeMode::Monotone,
+        zir_value: None,
+    });
+    edges.push(ConeEdgeSpec {
+        src: ConeNodeId(b_id),
+        dst: ConeNodeId(c_id),
+    });
+    DirtyConeGraph::new(nodes, edges).ok()
+}
+
+fn build_fanout_with_touch_root(fanout: usize) -> Option<DirtyConeGraph> {
+    let total = fanout + 3;
+    let touch_id = (fanout + 2) as u32;
+    let mut nodes = Vec::with_capacity(total);
+    let mut edges = Vec::with_capacity(fanout * 2);
+    nodes.push(ConeNodeSpec {
+        id: ConeNodeId(0),
+        fact_addr: addr_for(1),
+        rank: VersionRank::new(0, 0),
+        mode: NodeMode::Monotone,
+        zir_value: None,
+    });
+    nodes.push(ConeNodeSpec {
+        id: ConeNodeId(1),
+        fact_addr: addr_for(2),
+        rank: VersionRank::new(1, 0),
+        mode: NodeMode::Monotone,
+        zir_value: None,
+    });
+    edges.push(ConeEdgeSpec {
+        src: ConeNodeId(0),
+        dst: ConeNodeId(1),
+    });
+    for i in 0..fanout {
+        let id = (i + 2) as u32;
+        nodes.push(ConeNodeSpec {
+            id: ConeNodeId(id),
+            fact_addr: addr_for(u64::from(id) + 1),
+            rank: VersionRank::new(2, i as u64),
+            mode: NodeMode::Monotone,
+            zir_value: None,
+        });
+        edges.push(ConeEdgeSpec {
+            src: ConeNodeId(1),
+            dst: ConeNodeId(id),
+        });
+    }
+    nodes.push(ConeNodeSpec {
+        id: ConeNodeId(touch_id),
+        fact_addr: addr_for(u64::from(touch_id) + 1),
+        rank: VersionRank::new(0, 1),
+        mode: NodeMode::Monotone,
+        zir_value: None,
+    });
+    for i in 1..fanout {
+        edges.push(ConeEdgeSpec {
+            src: ConeNodeId(touch_id),
+            dst: ConeNodeId((i + 2) as u32),
+        });
+    }
+    DirtyConeGraph::new(nodes, edges).ok()
+}
+
 fn eval_inc(
     _id: ConeNodeId,
     preds: &[OwnedWord],
@@ -273,6 +385,121 @@ fn dirty_cone_hardware_pmu_scaling_suite() -> TestResult {
         },
     )?;
     assert_o1_work(&r_cutoff)?;
+
+    // 2b. `#1077` (`R5-R3-U3` / `R5-R3-C2`): O(1) early cutoff across 8x downstream fan-out
+    // (`256 -> 2,048` cached leaves) while unrelated entries (`b -> c`) remain evicted!
+    let r_cutoff_unrelated_evict = check_scaling_fresh(
+        "dirty_cone_early_cutoff_o1_with_unrelated_evicted",
+        256,
+        3,
+        |fanout| {
+            let mut heap = RtHeap::new();
+            let mut eng = build_fanout_with_unrelated_branch(fanout).map(DirtyConeEngine::new);
+            let b_id = ConeNodeId((fanout + 2) as u32);
+            if let Some(e) = eng.as_mut() {
+                let _ = e.commit_wave(
+                    &mut heap,
+                    1,
+                    vec![
+                        (ConeNodeId(0), OwnedWord::int(15)),
+                        (b_id, OwnedWord::int(7)),
+                    ],
+                    eval_clamp_fanout,
+                );
+                let _ = e.commit_wave(
+                    &mut heap,
+                    60,
+                    vec![(ConeNodeId(0), OwnedWord::int(5))],
+                    eval_clamp_fanout,
+                );
+                let _ = e.commit_wave(
+                    &mut heap,
+                    61,
+                    vec![(ConeNodeId(0), OwnedWord::int(15))],
+                    eval_clamp_fanout,
+                );
+                // Evict `b` and `c` (last touched at epoch 1) while `0 -> 1 -> fanout` stay cached.
+                let evicted = e.evict_older_than(&mut heap, 50).unwrap_or(0);
+                assert_eq!(evicted, 2);
+            }
+            (heap, eng)
+        },
+        |(mut heap, mut eng)| {
+            let mut cutoffs = 0usize;
+            if let Some(e) = eng.as_mut() {
+                for step in 62..=189u64 {
+                    if let Ok(rep) = e.commit_wave(
+                        &mut heap,
+                        step,
+                        vec![(ConeNodeId(0), OwnedWord::int(15 + step as i64))],
+                        eval_clamp_fanout,
+                    ) {
+                        cutoffs += rep.cutoff_nodes.len();
+                    }
+                }
+            }
+            black_box((cutoffs, eng, heap))
+        },
+    )?;
+    assert_o1_work(&r_cutoff_unrelated_evict)?;
+
+    // 2c. `#1077` (`R5-R3-U3`): O(1) early cutoff across 8x downstream fan-out (`128 -> 1,024`)
+    // when 1 leaf (`leaf_0`) among `N` cached leaves under `1(clamp)` is actively evicted!
+    let r_cutoff_one_evicted_leaf = check_scaling_fresh(
+        "dirty_cone_early_cutoff_o1_with_one_evicted_leaf",
+        128,
+        3,
+        |fanout| {
+            let mut instances = Vec::with_capacity(16);
+            let touch_id = ConeNodeId((fanout + 2) as u32);
+            for _ in 0..16 {
+                let mut heap = RtHeap::new();
+                let mut eng = build_fanout_with_touch_root(fanout).map(DirtyConeEngine::new);
+                if let Some(e) = eng.as_mut() {
+                    let _ = e.commit_wave(
+                        &mut heap,
+                        1,
+                        vec![
+                            (ConeNodeId(0), OwnedWord::int(15)),
+                            (touch_id, OwnedWord::int(0)),
+                        ],
+                        eval_clamp_fanout,
+                    );
+                    let _ = e.commit_wave(
+                        &mut heap,
+                        60,
+                        vec![
+                            (ConeNodeId(0), OwnedWord::int(16)),
+                            (touch_id, OwnedWord::int(1)),
+                        ],
+                        eval_clamp_fanout,
+                    );
+                    // Only `leaf_0` (`id = 2`) stayed at epoch 1 -> evicts exactly 1 leaf!
+                    let evicted = e.evict_older_than(&mut heap, 50).unwrap_or(0);
+                    assert_eq!(evicted, 1);
+                }
+                instances.push((heap, eng));
+            }
+            instances
+        },
+        |mut instances| {
+            let mut restored = 0usize;
+            for (heap, eng) in &mut instances {
+                if let Some(e) = eng.as_mut()
+                    && let Ok(rep) = e.commit_wave(
+                        heap,
+                        61,
+                        vec![(ConeNodeId(0), OwnedWord::int(17))],
+                        eval_clamp_fanout,
+                    )
+                {
+                    restored += rep.evaluated_nodes.len();
+                }
+            }
+            black_box((restored, instances))
+        },
+    )?;
+    assert_o1_work(&r_cutoff_one_evicted_leaf)?;
 
     // 3. O(c log c) linear propagation across 128 -> 1,024 active nodes (MustAllocate).
     let r_prop = check_scaling_fresh(

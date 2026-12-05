@@ -1,6 +1,7 @@
 //! External call-site parameter bound checking and proof-used bound collection
 //! backing `R4-R3-U2b` cross-SCC termination soundness.
 
+use zed_ds::{DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
 use zed_num::Int;
@@ -229,9 +230,9 @@ pub(crate) fn collect_member_required_bounds(
 }
 
 /// Scans every uncertified function in `module` (including nested `Lambda`
-/// bodies) in `O(V + E)` and returns all verified callee [`FuncId`]s whose
-/// recorded proof-used parameter bounds are violated by a direct `Apply` call
-/// site under constants and explicit dominating guards only (`R4-R4-U4`).
+/// bodies and transitive multi-hop acyclic uncertified wrapper chains) in
+/// `O(V + E)` and returns all verified callee [`FuncId`]s whose recorded
+/// proof-used parameter bounds are violated (`R4-R4-U4`, `R5-R3-U1`).
 pub(crate) fn find_uncertified_bound_violations(
     module: &ZirModule,
     interner: &Interner,
@@ -242,26 +243,196 @@ pub(crate) fn find_uncertified_bound_violations(
         return FastHashSet::default();
     }
     let empty_members: FastHashMap<FuncId, u32> = FastHashMap::default();
-    let empty_cand: FastHashMap<(u32, u32), Int> = FastHashMap::default();
-    let empty_ret: FastHashMap<u32, Int> = FastHashMap::default();
-    let mut violated = FastHashSet::default();
+    let mut uncert_fids: Vec<FuncId> = Vec::new();
+    let mut uncert_idx: FastHashMap<FuncId, usize> = FastHashMap::default();
+    let mut uncert_facts: Vec<ZirMemberFacts> = Vec::new();
     for (fid, func) in module.funcs.iter_enumerated() {
         if certified_fids.contains(&fid) {
             continue;
         }
-        let facts =
-            crate::termination_zir_walk::extract_member_facts(module, func.body, &empty_members);
-        for site in &facts.ext_calls {
+        uncert_idx.insert(fid, uncert_fids.len());
+        uncert_fids.push(fid);
+        uncert_facts.push(crate::termination_zir_walk::extract_member_facts(
+            module,
+            func.body,
+            &empty_members,
+        ));
+    }
+    if uncert_fids.is_empty() {
+        return FastHashSet::default();
+    }
+
+    let mut builder = DiGraphBuilder::with_nodes(uncert_fids.len());
+    for (u_pos, facts) in uncert_facts.iter().enumerate() {
+        let u_node = DsNodeId(u32::try_from(u_pos).unwrap_or(u32::MAX));
+        for &callee in &facts.ext_callees {
+            if let Some(&v_pos) = uncert_idx.get(&callee) {
+                let v_node = DsNodeId(u32::try_from(v_pos).unwrap_or(u32::MAX));
+                builder.add_edge(u_node, v_node);
+            }
+        }
+    }
+    let graph = builder.build();
+    let sccs = tarjan_scc(&graph);
+
+    let mut state = UncertBoundState::new(uncert_fids.len());
+    for comp in &sccs.components {
+        let is_acyclic = comp.len() == 1 && !graph.successors(comp[0]).contains(&comp[0]);
+        for &node in comp {
+            let pos = node.index();
+            check_uncertified_func_sites(
+                module,
+                interner,
+                callees,
+                &uncert_idx,
+                pos,
+                &uncert_facts[pos],
+                is_acyclic,
+                &mut state,
+            );
+        }
+    }
+    propagate_violated_uncert_deps(&state)
+}
+
+struct UncertBoundState {
+    prop_reqs: Vec<Vec<ParamBoundReq>>,
+    req_deps: Vec<Vec<BoundDepTarget>>,
+    violated_cert: FastHashSet<FuncId>,
+    bad_uncert: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum BoundDepTarget {
+    Cert(FuncId),
+    Uncert(usize),
+}
+
+impl UncertBoundState {
+    fn new(n_uncert: usize) -> Self {
+        Self {
+            prop_reqs: vec![Vec::new(); n_uncert],
+            req_deps: vec![Vec::new(); n_uncert],
+            violated_cert: FastHashSet::default(),
+            bad_uncert: Vec::new(),
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "uncertified call-site bound checker threads module, interner, callee context, index maps, facts, and accumulator"
+)]
+fn check_uncertified_func_sites(
+    module: &ZirModule,
+    interner: &Interner,
+    callees: &VerifiedCalleeContext,
+    uncert_idx: &FastHashMap<FuncId, usize>,
+    pos: usize,
+    facts: &ZirMemberFacts,
+    is_acyclic: bool,
+    state: &mut UncertBoundState,
+) {
+    let empty_cand: FastHashMap<(u32, u32), Int> = FastHashMap::default();
+    let empty_ret: FastHashMap<u32, Int> = FastHashMap::default();
+    let (own_lo, own_hi) = if is_acyclic {
+        build_uncert_own_cands(facts)
+    } else {
+        (FastHashMap::default(), FastHashMap::default())
+    };
+    let mut relied_on_own = false;
+    for site in &facts.ext_calls {
+        let (reqs, target) = if let Some(&v_pos) = uncert_idx.get(&site.callee) {
+            (
+                state.prop_reqs[v_pos].as_slice(),
+                BoundDepTarget::Uncert(v_pos),
+            )
+        } else {
             let ext_name = module
                 .funcs
                 .get(site.callee)
                 .and_then(|f| interner.resolve(f.name))
                 .unwrap_or("");
-            let reqs = callees.lookup_bounds(site.callee, ext_name);
-            if !reqs.is_empty()
-                && !site_satisfies_reqs(0, site, reqs, &empty_cand, &empty_cand, &empty_ret)
-            {
-                violated.insert(site.callee);
+            (
+                callees.lookup_bounds(site.callee, ext_name),
+                BoundDepTarget::Cert(site.callee),
+            )
+        };
+        if reqs.is_empty() {
+            continue;
+        }
+        if site_satisfies_reqs(0, site, reqs, &empty_cand, &empty_cand, &empty_ret) {
+            continue;
+        }
+        if is_acyclic
+            && (!own_lo.is_empty() || !own_hi.is_empty())
+            && site_satisfies_reqs(0, site, reqs, &own_lo, &own_hi, &empty_ret)
+        {
+            relied_on_own = true;
+            state.req_deps[pos].push(target);
+            continue;
+        }
+        match target {
+            BoundDepTarget::Cert(fid) => {
+                state.violated_cert.insert(fid);
+            }
+            BoundDepTarget::Uncert(v_pos) => state.bad_uncert.push(v_pos),
+        }
+    }
+    if relied_on_own {
+        state.prop_reqs[pos] = collect_uncert_param_reqs(facts);
+    }
+}
+
+type BoundCandMap = FastHashMap<(u32, u32), Int>;
+
+fn build_uncert_own_cands(facts: &ZirMemberFacts) -> (BoundCandMap, BoundCandMap) {
+    let mut lo: BoundCandMap = FastHashMap::default();
+    let mut hi: BoundCandMap = FastHashMap::default();
+    for (&p, v) in &facts.param_cand_lo {
+        lo.insert((0, p), v.clone());
+    }
+    for (&p, v) in &facts.param_cand_hi {
+        hi.insert((0, p), v.clone());
+    }
+    (lo, hi)
+}
+
+fn collect_uncert_param_reqs(facts: &ZirMemberFacts) -> Vec<ParamBoundReq> {
+    let mut by_param: FastHashMap<u32, (Option<Int>, Option<Int>)> = FastHashMap::default();
+    for (&p, lo) in &facts.param_cand_lo {
+        by_param.entry(p).or_default().0 = Some(lo.clone());
+    }
+    for (&p, hi) in &facts.param_cand_hi {
+        by_param.entry(p).or_default().1 = Some(hi.clone());
+    }
+    let mut reqs: Vec<ParamBoundReq> = by_param
+        .into_iter()
+        .map(|(param, (lo, hi))| ParamBoundReq { param, lo, hi })
+        .collect();
+    reqs.sort_unstable_by_key(|r| r.param);
+    reqs
+}
+
+fn propagate_violated_uncert_deps(state: &UncertBoundState) -> FastHashSet<FuncId> {
+    let mut violated = state.violated_cert.clone();
+    let mut seen = vec![false; state.req_deps.len()];
+    let mut work = state.bad_uncert.clone();
+    while let Some(u) = work.pop() {
+        if seen[u] {
+            continue;
+        }
+        seen[u] = true;
+        for &dep in &state.req_deps[u] {
+            match dep {
+                BoundDepTarget::Cert(fid) => {
+                    violated.insert(fid);
+                }
+                BoundDepTarget::Uncert(next) => {
+                    if !seen[next] {
+                        work.push(next);
+                    }
+                }
             }
         }
     }
