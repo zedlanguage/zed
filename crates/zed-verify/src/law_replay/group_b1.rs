@@ -286,8 +286,8 @@ fn match_gamma_theta_fold(
         return None;
     }
     let out_fact = module.edge_fact(outputs[0]).cloned().unwrap_or_default();
-    // Redundant early refusal of strict-mode float splits; lines 307-311 also
-    // enforce exact non-float or relaxed-mode F64/F32 Add/Mul.
+    // Redundant early refusal of strict-mode float splits; `exact_ok` and
+    // `relaxed_float_ok` below enforce exact non-float or relaxed F64/F32 Add/Mul.
     if !is_concrete_non_atom_type(&out_fact.ty)
         || (!ctx.determinism_relaxed && is_float_type(&out_fact.ty))
     {

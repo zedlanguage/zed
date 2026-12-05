@@ -159,7 +159,11 @@ fn propagate_child_param_layouts(
                 for (slot, &fwd) in inputs.iter().skip(1).enumerate() {
                     if let Some(layout) = layouts.get(fwd).copied().flatten() {
                         for &br in brs {
-                            fill_param_layout(module, br, slot, layout, layouts);
+                            if let Some(&p) =
+                                module.regions.get(br).and_then(|r| r.params.get(slot))
+                            {
+                                fill_if_unknown(module, layouts, p, layout);
+                            }
                         }
                     }
                 }
@@ -173,7 +177,7 @@ fn propagate_child_param_layouts(
                             && (next == param
                                 || layouts.get(next).copied().flatten() == Some(init_layout))
                         {
-                            fill_if_unknown(layouts, param, init_layout);
+                            fill_if_unknown(module, layouts, param, init_layout);
                         }
                     }
                 }
@@ -183,24 +187,17 @@ fn propagate_child_param_layouts(
     }
 }
 
-fn fill_param_layout(
-    module: &ZirModule,
-    rid: RegionId,
-    slot: usize,
-    layout: ReuseLayout,
-    layouts: &mut DenseMap<ValueId, Option<ReuseLayout>>,
-) {
-    if let Some(&p) = module.regions.get(rid).and_then(|r| r.params.get(slot)) {
-        fill_if_unknown(layouts, p, layout);
-    }
-}
-
+/// Fills a forwarded param's layout; a `Range` layout is withheld when the
+/// param's own fact admits an atom, matching `rc_verify::indep_layout`.
 fn fill_if_unknown(
+    module: &ZirModule,
     layouts: &mut DenseMap<ValueId, Option<ReuseLayout>>,
     vid: ValueId,
     layout: ReuseLayout,
 ) {
-    if layouts.get(vid).copied().flatten().is_none() {
+    let atom_range =
+        matches!(layout, ReuseLayout::Range) && crate::prim_meta::value_may_be_atom(module, vid);
+    if layouts.get(vid).copied().flatten().is_none() && !atom_range {
         layouts.insert(vid, Some(layout));
     }
 }
