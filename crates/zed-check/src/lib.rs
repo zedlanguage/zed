@@ -74,6 +74,7 @@ mod remap_ops;
 mod remap_topdown;
 pub mod repairs;
 pub mod scan;
+pub mod tensor;
 pub mod tx;
 pub mod ty_lower;
 pub mod ufcs;
@@ -179,6 +180,16 @@ pub use introspect::{
     collect_regular_subterms, extract_constraints_cell, read_callable_residual, read_callable_zir,
     read_constraints_checked, read_decl_name, read_level_names, read_type_fields,
     read_type_members, read_type_shape, read_type_values, validate_callable_introspect_operand,
+};
+pub use tensor::{
+    AstTensorCheckReport, E_TENSOR_BINARY_MUL, E_TENSOR_CARRIER_ERROR, E_TENSOR_CROSS_DIM,
+    E_TENSOR_INVALID_DIM, E_TENSOR_LEVEL_UNIT_ERROR, E_TENSOR_NONLINEAR_OBLIGATION,
+    E_TENSOR_SHAPE_MISMATCH, EntrywiseOp, LevelUnitMap, LoweredTensorType, ScalarScaleOp,
+    SizeVarScope, TensorCarrier, TensorType, check_ast_tensor_shapes,
+    check_tensor_binary_mul_rejected, check_tensor_cross, check_tensor_dot, check_tensor_entrywise,
+    check_tensor_inv, check_tensor_matmul, check_tensor_neg, check_tensor_norm,
+    check_tensor_scalar_scale, check_tensor_solve, lower_shape_dim_expr, lower_shape_dims,
+    lower_sized_array_type, shape_error_to_diag, shape_to_morphism_type_id,
 };
 pub use where_refine::{
     E_INTERFACE_CONTRACT_VIOLATION, E_WHERE_ALWAYS_FAILING, E_WHERE_FORWARD_REF,

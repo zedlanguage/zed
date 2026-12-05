@@ -2,6 +2,8 @@
 //! and fixed-width integer/float range refinements (`u8`..`u64`, `i8`..`i64`,
 //! `int[0..=255]`, `f64[0.0..=1.0]`).
 
+#![forbid(unsafe_code)]
+
 use zed_diag::DiagDoc;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
@@ -27,6 +29,7 @@ enum LowerStep {
     FinishRecord(Vec<SymId>),
     FinishAtomApply(SymId, usize),
     FinishArray,
+    FinishSizedArray(AstTypeId),
     FinishSet(Span),
     FinishMap(Span),
     FinishRangeType,
@@ -203,6 +206,12 @@ fn step_lower_combinator(ctx: &mut LowerCtx<'_>, step: LowerStep) {
             let ty = ctx.env.arena.array(elem);
             ctx.out.push(ty);
         }
+        LowerStep::FinishSizedArray(tid) => {
+            let elem = ctx.out.pop().unwrap_or(ctx.env.arena.never);
+            let ty =
+                crate::tensor::lower_sized_array_type(ctx.env, ctx.ast, ctx.interner, tid, elem);
+            ctx.out.push(ty);
+        }
         LowerStep::FinishSet(span) => {
             let elem = ctx.out.pop().unwrap_or(ctx.env.arena.never);
             check_annotation_key_type(ctx.env, ctx.interner, elem, span);
@@ -335,11 +344,11 @@ fn enter_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId) {
         }
         AstType::LitString(_) => ctx.out.push(ctx.env.arena.str_ty),
         AstType::Error => ctx.out.push(ctx.env.arena.never),
-        _ => enter_compound_ast_type(ctx, ty, span),
+        _ => enter_compound_ast_type(ctx, tid, ty, span),
     }
 }
 
-fn enter_compound_ast_type(ctx: &mut LowerCtx<'_>, ty: &AstType, span: Span) {
+fn enter_compound_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, ty: &AstType, span: Span) {
     match ty {
         AstType::AtomApply { name, args } => {
             ctx.work.push(LowerStep::FinishAtomApply(*name, args.len()));
@@ -361,9 +370,14 @@ fn enter_compound_ast_type(ctx: &mut LowerCtx<'_>, ty: &AstType, span: Span) {
             });
             ctx.work.push(LowerStep::Enter(*base));
         }
-        AstType::Array(inner) => ctx
-            .work
-            .extend([LowerStep::FinishArray, LowerStep::Enter(*inner)]),
+        AstType::Array(inner) => {
+            let step = if ctx.ast.array_type_dims(tid).is_some() {
+                LowerStep::FinishSizedArray(tid)
+            } else {
+                LowerStep::FinishArray
+            };
+            ctx.work.extend([step, LowerStep::Enter(*inner)]);
+        }
         AstType::Not(inner) => ctx
             .work
             .extend([LowerStep::FinishNot, LowerStep::Enter(*inner)]),

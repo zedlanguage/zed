@@ -40,6 +40,8 @@ pub mod product;
 mod product_ops;
 /// Structured deterministic refusal diagnostics (`DomainRefusal`, `RefusalKind`).
 pub mod refusal;
+/// Dependent tensor shape algebra, affine size unification, and shape ops (`R6-02a/tensor-shape`).
+pub mod shapes;
 /// Physical, information, and text units algebra (`R6-01a/unit-algebra`).
 pub mod units;
 /// Lossless unit rescaling, `.to(t)` conversions, affine point & log units,
@@ -75,6 +77,12 @@ pub use preimage::{
 };
 pub use product::{DomainProduct, IntDomain, ScalarDomain};
 pub use refusal::{DomainRefusal, RefusalKind};
+pub use shapes::{
+    AffineSize, NonLinearSize, ShapeAxis, ShapeError, ShapeProofObligation, ShapeSolution,
+    ShapeUnifier, ShapeWitness, SizeExpr, SizeVarId, TensorShape, check_cross_shapes,
+    check_dot_shapes, check_entrywise_shapes, check_inv_shape, check_matmul_shapes,
+    check_norm_shape, check_solve_shapes, unify_exact_shapes,
+};
 pub use units::{
     BaseExpansion, GradedUnit, LogBase, PRELUDE_INFO_SPELLING_COUNT,
     PRELUDE_PHYSICAL_SPELLING_COUNT, PRELUDE_TOTAL_SPELLING_COUNT, ParsedUnitFactor,
