@@ -30,6 +30,7 @@ pub(crate) struct FnBodyAnalysis {
     pub(crate) loop_exprs: Vec<ExprId>,
     pub(crate) for_exprs: Vec<ExprId>,
     pub(crate) has_patch_or_splice: bool,
+    pub(crate) has_fuel_op_in_closure: bool,
     pub(crate) finite_combinators: usize,
     pub(crate) has_non_finite_combinator: bool,
     pub(crate) has_heap_alloc: bool,
@@ -99,6 +100,7 @@ pub(crate) fn analyze_fn_body(
         local_fn_stack: Vec::new(),
         local_fn_edges: Vec::new(),
         loop_depth: 0,
+        lambda_depth: 0,
         branch_rec_stack: vec![0usize],
         out: FnBodyAnalysis {
             measure_verified: spec.explicit_measure.map(|_| true),
@@ -133,6 +135,8 @@ pub(crate) enum WalkOp {
     ExitBranch,
     EnterLoop,
     ExitLoop,
+    EnterLambda,
+    ExitLambda,
     RestoreScope {
         guards_len: usize,
         locals_len: usize,
@@ -160,6 +164,7 @@ pub(crate) struct BodyWalker<'a> {
     pub(crate) local_fn_stack: Vec<DefId>,
     pub(crate) local_fn_edges: Vec<(DefId, DefId)>,
     loop_depth: u32,
+    pub(crate) lambda_depth: u32,
     pub(crate) branch_rec_stack: Vec<usize>,
     pub(crate) out: FnBodyAnalysis,
 }
@@ -193,6 +198,10 @@ impl BodyWalker<'_> {
                 }
                 WalkOp::ExitLoop => {
                     self.loop_depth = self.loop_depth.saturating_sub(1);
+                }
+                WalkOp::EnterLambda => self.lambda_depth += 1,
+                WalkOp::ExitLambda => {
+                    self.lambda_depth = self.lambda_depth.saturating_sub(1);
                 }
                 WalkOp::RestoreScope {
                     guards_len,

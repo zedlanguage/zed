@@ -132,6 +132,7 @@ impl BodyWalker<'_> {
             self.record_resolved_call(call_eid, target_def, Some(receiver), args, in_tail);
         }
         if !is_user_method {
+            let mut is_ps = false;
             if let Some(mname) = self.inputs.interner.resolve(method) {
                 if matches!(mname, "fold" | "map" | "filter" | "scan" | "join") {
                     let has_rec_plan = (mname == "fold"
@@ -150,16 +151,18 @@ impl BodyWalker<'_> {
                         self.out.has_non_finite_combinator = true;
                     }
                 }
-                if matches!(mname, "patch" | "splice") {
-                    self.out.has_patch_or_splice = true;
-                }
+                is_ps |= matches!(mname, "patch" | "splice");
                 if is_heap_allocating_method_name(mname) {
                     self.out.has_heap_alloc = true;
                 }
             }
             if let Some(&op) = self.env.coll_ops.get(&call_eid) {
                 self.out.has_heap_alloc |= is_heap_allocating_coll_op(op);
-                self.out.has_patch_or_splice |= is_patch_or_splice_coll_op(op);
+                is_ps |= is_patch_or_splice_coll_op(op);
+            }
+            if is_ps {
+                self.out.has_patch_or_splice = true;
+                self.out.has_fuel_op_in_closure |= self.lambda_depth > 0;
             }
             if selected.is_none() {
                 self.check_callback_args(call_eid, args);
@@ -183,19 +186,12 @@ impl BodyWalker<'_> {
                 .ast
                 .expr_span(call_eid)
                 .unwrap_or_else(zed_span::Span::synthetic);
-            let args = [
-                CallArg {
-                    label: None,
-                    value: Some(lhs),
-                    span,
-                },
-                CallArg {
-                    label: None,
-                    value: Some(rhs),
-                    span,
-                },
-            ];
-            self.record_resolved_call(call_eid, target_def, None, &args, in_tail);
+            let arg = |v| CallArg {
+                label: None,
+                value: Some(v),
+                span,
+            };
+            self.record_resolved_call(call_eid, target_def, None, &[arg(lhs), arg(rhs)], in_tail);
         }
         push_non_tail(rhs, stack);
         push_non_tail(lhs, stack);
@@ -257,7 +253,9 @@ impl BodyWalker<'_> {
             Expr::Lambda { params, body } => {
                 self.out.has_heap_alloc = true;
                 self.push_scope_mark(stack);
+                stack.push(WalkOp::ExitLambda);
                 push_non_tail(*body, stack);
+                stack.push(WalkOp::EnterLambda);
                 let names: Vec<SymId> = params.iter().map(|p| p.name).collect();
                 if !names.is_empty() {
                     stack.push(WalkOp::ShadowSyms(names));
@@ -362,12 +360,14 @@ impl BodyWalker<'_> {
                 if local_def.is_some() {
                     stack.push(WalkOp::ExitLocalFn);
                 }
+                stack.push(WalkOp::ExitLambda);
                 push_non_tail(*body, stack);
                 for p in params.iter().rev() {
                     if let Some(def_e) = p.default {
                         push_non_tail(def_e, stack);
                     }
                 }
+                stack.push(WalkOp::EnterLambda);
                 let names: Vec<SymId> = params.iter().map(|p| p.name).collect();
                 if !names.is_empty() {
                     stack.push(WalkOp::ShadowSyms(names));
@@ -431,6 +431,7 @@ impl BodyWalker<'_> {
         stack: &mut Vec<WalkOp>,
     ) {
         self.out.loop_exprs.push(eid);
+        self.out.has_fuel_op_in_closure |= self.lambda_depth > 0;
         self.push_scope_mark(stack);
         stack.push(WalkOp::ExitLoop);
         push_non_tail(body, stack);
@@ -450,6 +451,7 @@ impl BodyWalker<'_> {
         stack: &mut Vec<WalkOp>,
     ) {
         self.out.for_exprs.push(eid);
+        self.out.has_fuel_op_in_closure |= self.lambda_depth > 0;
         self.out.has_heap_alloc = true;
         self.push_scope_mark(stack);
         stack.push(WalkOp::ExitLoop);

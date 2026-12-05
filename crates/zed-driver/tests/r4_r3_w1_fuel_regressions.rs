@@ -456,8 +456,8 @@ main() -> int = wrap() + rogue();
 
 #[test]
 fn r4_r4_u3_loop_frames_whole_hub_and_field_lookback_widening() -> TestRes {
-    // Non-scaling test exercising both `match_frames_field_access` (`sim::frames[t - 1].v0`)
-    // and cyclic whole-frame `frame_hub` wake-up (`local f = sim::frames[t - 1]`) during widening.
+    // Non-scaling test exercising cyclic `frame_hub` wake-up across direct field lookbacks,
+    // whole-frame aliases, and a singleton carrier widening before a cyclic `::frames` SCC.
     let src = r#"
 whole_and_field() -> int = {
     local sim = loop t {
@@ -476,7 +476,15 @@ whole_and_field() -> int = {
         local snap = ro::frames[t - 1];
         local _ = snap.x;
     };
-    sim.v1 + ro.x
+    local mixed = loop t {
+        while t < 4;
+        initial s = 0;
+        initial a = 0;
+        s' = if t == 0 { 1 } else { 2 };
+        local prev = mixed::frames[t - 1];
+        a' = prev.s + prev.a;
+    };
+    sim.v1 + ro.x + mixed.a
 };
 main() -> int = whole_and_field();
 "#;
@@ -486,5 +494,155 @@ main() -> int = whole_and_field();
         "unexpected errors: {:?}",
         unit.diagnostics.as_slice()
     );
+    Ok(())
+}
+
+#[test]
+fn r4_r5_u2_fuel_ops_inside_closures_and_local_fns_rejected_statically() -> TestRes {
+    // Reject all `.patch`/`.splice`/`loop`/`for` inside nested closures or local functions
+    // of `@fuel(n)` functions with `E_INVALID_FUEL` (fail-closed value-only fuel semantics).
+    let rejected = [
+        (
+            "lam_twice",
+            r#"
+@fuel(1) f(a: int) -> int | #fuelExhausted = {
+    local h = (x: int) -> {
+        local m = Map((1, 1), (2, 2)).patch({ 1 -> #set(x), 2 -> #set(x) });
+        m[2] else #notFound -> 0
+    };
+    h(a) + h(a)
+};
+main() -> int = f(10) else #fuelExhausted -> -1;
+"#,
+        ),
+        (
+            "two_lams",
+            r#"
+@fuel(1) f(a: int) -> int | #fuelExhausted = {
+    local h1 = (x: int) -> {
+        local m = Map((1, 1), (2, 2)).patch({ 1 -> #set(x), 2 -> #set(x) });
+        m[2] else #notFound -> 0
+    };
+    local h2 = (x: int) -> {
+        local m = Map((1, 1), (2, 2)).patch({ 1 -> #set(x), 2 -> #set(x) });
+        m[2] else #notFound -> 0
+    };
+    h1(a) + h2(a)
+};
+main() -> int = f(10) else #fuelExhausted -> -1;
+"#,
+        ),
+        (
+            "hof_patch",
+            r#"
+apply_i(cb: int -> int, x: int) -> int = cb(x);
+@fuel(1) f(a: int) -> int | #fuelExhausted =
+    apply_i((x: int) -> {
+        local m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(x), 2 -> #set(x), 3 -> #set(x) });
+        m[3] else #notFound -> 0
+    }, a);
+main() -> int = f(10) else #fuelExhausted -> -1;
+"#,
+        ),
+        (
+            "hof_splice",
+            r#"
+apply_i(cb: int -> int, x: int) -> int = cb(x);
+@fuel(1) f(a: int) -> int | #fuelExhausted =
+    apply_i((x: int) -> {
+        local xs = [1, 2, 3].splice({ 0 -> [#set(x)], 1 -> [#set(x)], 2 -> [#set(x)] });
+        xs[2] else #outOfBounds -> 0
+    }, a);
+main() -> int = f(10) else #fuelExhausted -> -1;
+"#,
+        ),
+        (
+            "named_hof_patch",
+            r#"
+apply_i(cb: int -> int, x: int) -> int = cb(x);
+@fuel(1) f(a: int) -> int | #fuelExhausted = {
+    local h = (x: int) -> {
+        local m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(x), 2 -> #set(x), 3 -> #set(x) });
+        m[3] else #notFound -> 0
+    };
+    apply_i(h, a)
+};
+main() -> int = f(10) else #fuelExhausted -> -1;
+"#,
+        ),
+        (
+            "nested_lam_patch",
+            r#"
+@fuel(1) f(a: int) -> int | #fuelExhausted = {
+    local outer = (x: int) -> {
+        local inner = (y: int) -> {
+            local m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(y), 2 -> #set(y), 3 -> #set(y) });
+            m[3] else #notFound -> 0
+        };
+        inner(x)
+    };
+    outer(a)
+};
+main() -> int = f(10) else #fuelExhausted -> -1;
+"#,
+        ),
+        (
+            "loop_in_lambda",
+            r#"
+@fuel(2) f(n: int) -> int | #fuelExhausted = {
+    local h = (k: int) -> {
+        local r = loop t {
+            while t < k;
+            initial acc = 0;
+            acc' = acc + t;
+        };
+        r.acc
+    };
+    h(n)
+};
+main() -> int = f(5) else #fuelExhausted -> -1;
+"#,
+        ),
+        (
+            "for_in_lambda",
+            r#"
+@fuel(2) f(n: int) -> int | #fuelExhausted = {
+    local h = (k: int) -> {
+        local xs = for i in 0..<k { i + 1 };
+        xs.len()
+    };
+    h(n)
+};
+main() -> int = f(5) else #fuelExhausted -> -1;
+"#,
+        ),
+        (
+            "patch_in_local_fn",
+            r#"
+@fuel(1) f(a: int) -> int | #fuelExhausted = {
+    inner(x: int) -> int = {
+        local m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(x), 2 -> #set(x), 3 -> #set(x) });
+        m[3] else #notFound -> 0
+    };
+    inner(a)
+};
+main() -> int = f(10) else #fuelExhausted -> -1;
+"#,
+        ),
+    ];
+    for (label, src) in rejected {
+        let unit = compile_source(label, src, CompileConfig::default())?;
+        assert!(unit.has_errors(), "{label}: expected E_INVALID_FUEL");
+        let codes: Vec<&str> = unit
+            .diagnostics
+            .as_slice()
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect();
+        assert!(
+            codes.contains(&"E_INVALID_FUEL"),
+            "{label}: expected E_INVALID_FUEL, got {codes:?}"
+        );
+    }
     Ok(())
 }

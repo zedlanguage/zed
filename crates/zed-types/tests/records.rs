@@ -439,3 +439,55 @@ fn empty_record_universe_disjunction_and_closed_open_inter_edges() {
         "()"
     );
 }
+
+#[test]
+fn record_ops_missing_ids_closed_update_and_inter_field_order() {
+    use zed_intern::SymId;
+    use zed_num::Int;
+    use zed_types::{
+        TypeId, record_field_type, record_fields, record_with_field, record_with_fields,
+    };
+
+    let mut a = TypeArena::new();
+    let (x, y, z, it, bt) = (SymId(1), SymId(2), SymId(3), a.int_ty, a.bool_ty);
+    let one = a.int_singleton(Int::one());
+
+    // Missing/out-of-range `TypeId` returns `None` across all three record ops.
+    let bad = TypeId(u32::MAX);
+    assert_eq!(record_field_type(&mut a, bad, x), None);
+    assert_eq!(record_with_field(&mut a, bad, x, one), None);
+    assert_eq!(record_fields(&mut a, bad), None);
+
+    // Closed record update, missing key sorting before present field (`Ordering::Greater`),
+    // `Diff`, and recursive `Mu` record projections/updates.
+    let closed_xy = a.closed_record([(x, it), (y, bt)]);
+    let upd = record_with_field(&mut a, closed_xy, x, one);
+    assert_eq!(upd.and_then(|t| record_field_type(&mut a, t, x)), Some(one));
+    let (ry, rhs) = (a.record([(y, bt)]), a.closed_record([(x, one), (y, bt)]));
+    assert_eq!(record_with_fields(&mut a, ry, &[(x, one)]), None);
+    let diff_ty = a.diff(closed_xy, rhs);
+    assert_eq!(record_field_type(&mut a, diff_ty, x), Some(it));
+    assert!(record_with_field(&mut a, diff_ty, x, one).is_some());
+    assert_eq!(record_fields(&mut a, diff_ty).map(|v| v.len()), Some(2));
+    let self_v = a.mu_var(0);
+    let body = a.record([(x, it), (z, self_v)]);
+    let mu_rec = a.mu(Some(SymId(9)), body);
+    assert!(mu_rec.is_ok());
+    if let Ok(m) = mu_rec {
+        assert_eq!(record_field_type(&mut a, m, x), Some(it));
+        assert!(record_with_field(&mut a, m, x, one).is_some());
+        assert_eq!(record_fields(&mut a, m).map(|v| v.len()), Some(2));
+    }
+
+    // Intersection of non-record-direct unions exercising both `Ordering::Less` and
+    // `Ordering::Greater` in `union_inter_fields`.
+    let r_yz = a.record([(y, bt), (z, it)]);
+    let r_x = a.record([(x, it)]);
+    let r_xz = a.record([(x, it), (z, bt)]);
+    let u_y = a.union([ry, r_yz]);
+    let u_x = a.union([r_x, r_xz]);
+    let i_yx = a.inter([u_y, u_x]);
+    let i_xy = a.inter([u_x, u_y]);
+    assert_eq!(record_fields(&mut a, i_yx).map(|v| v.len()), Some(2));
+    assert_eq!(record_fields(&mut a, i_xy).map(|v| v.len()), Some(2));
+}

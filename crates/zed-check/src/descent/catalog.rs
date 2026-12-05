@@ -15,8 +15,8 @@ use crate::descent::bkn07::{BknRankResult, SccFnParams, infer_bkn07_ranking};
 use crate::descent::facts::FnBodyAnalysis;
 use crate::descent::loops::{LoopBoundSummary, verify_member_loops};
 use crate::descent::{
-    CycleWitness, CycleWitnessReason, DefTerminationVerdict, DescentOrigin, E_INVALID_MEASURE,
-    EndingVerdict, SizeChangeGraph, SizeRel, TerminationProofKind,
+    CycleWitness, CycleWitnessReason, DefTerminationVerdict, DescentOrigin, E_INVALID_FUEL,
+    E_INVALID_MEASURE, EndingVerdict, SizeChangeGraph, SizeRel, TerminationProofKind,
 };
 use crate::env::{FnSig, TypeEnv};
 use crate::infer::CheckInputs;
@@ -231,6 +231,19 @@ fn decide_ending_verdict(
     loop_sum: LoopBoundSummary,
 ) -> EndingVerdict {
     if let (Some(fuel), Some(atom)) = (member.annots.fuel, member.annots.fuel_exhaust_atom) {
+        if member.analysis.has_fuel_op_in_closure {
+            let span = member.annots.fuel_span.unwrap_or(member.sig.span);
+            env.push_diag(
+                DiagDoc::error(
+                    E_INVALID_FUEL,
+                    span,
+                    "`loop`, `for`, `.patch`, or `.splice` inside a nested closure or local function cannot share an enclosing `@fuel(n)` budget",
+                )
+                .with_note(
+                    "hoist the fueled computation into a top-level `@fuel` function or place it directly in the fueled body",
+                ),
+            );
+        }
         let consumes_fuel = is_recursive_scc
             || !scc_graphs.is_empty()
             || !member.analysis.loop_exprs.is_empty()

@@ -135,9 +135,8 @@ fn run_singleton_scc(
 ) {
     let n_stmts = run.dep.stmts.len();
     if node_idx < n_stmts {
-        let saved_frame = install_stmt_frame(env, run, node_idx, true);
+        maybe_refresh_frame(env, run, run.dep.stmt_has_lookback[node_idx]);
         eval_single_body_stmt(env, inputs, run.fn_ctx, run.dep.stmts[node_idx]);
-        restore_stmt_frame(env, saved_frame);
         return;
     }
     let v_idx = node_idx - n_stmts;
@@ -191,7 +190,10 @@ fn run_cyclic_scc(
         queue.push_back(s_idx);
     }
 
-    let mut frame_hub_pending = false;
+    let has_whole_frame = comp_stmts
+        .iter()
+        .any(|&s_idx| run.dep.stmt_has_lookback[s_idx]);
+    let mut frame_hub_pending = run.frame_dirty && has_whole_frame;
     while let Some(s_idx) = queue.pop_front() {
         in_q[s_idx] = false;
         let eval_no = eval_counts[s_idx];
@@ -246,9 +248,7 @@ fn step_cyclic_stmt(
     let sid = run.dep.stmts[s_idx];
     let locals = &run.dep.stmt_defs_local[s_idx];
     let prev_locals = snapshot_local_types(env, inputs.ast, sid, locals);
-    let saved_frame = install_stmt_frame(env, run, s_idx, false);
     eval_single_body_stmt(env, inputs, run.fn_ctx, sid);
-    restore_stmt_frame(env, saved_frame);
 
     if snapshot_local_types(env, inputs.ast, sid, locals) != prev_locals {
         for &c_s in &run.dep.consumers_of_stmt[s_idx] {
@@ -331,45 +331,6 @@ fn widen_one_carrier(
         run.widen_rounds[v_idx] = run.widen_rounds[v_idx].saturating_add(1);
     }
     true
-}
-
-fn install_stmt_frame(
-    env: &mut TypeEnv,
-    run: &mut FixpointRun<'_>,
-    s_idx: usize,
-    allow_full_refresh: bool,
-) -> Option<TypeId> {
-    if !run.dep.stmt_has_lookback[s_idx] {
-        return None;
-    }
-    if run.dep.stmt_reads_whole_frame[s_idx] {
-        if allow_full_refresh {
-            maybe_refresh_frame(env, run, true);
-        }
-        return None;
-    }
-    let fields: Vec<(SymId, TypeId)> = run.dep.stmt_reads_gen[s_idx]
-        .iter()
-        .map(|&v_idx| {
-            let gv = run.state.summary.gen_vars[v_idx];
-            let ty = run.carriers.get(&gv).copied().unwrap_or(env.arena.any);
-            (gv, ty)
-        })
-        .collect();
-    let narrow_frame = env.arena.closed_record(fields);
-    env.gen_plans.active_loops.last_mut().map(|ctx| {
-        let prev = ctx.frame_ty;
-        ctx.frame_ty = narrow_frame;
-        prev
-    })
-}
-
-fn restore_stmt_frame(env: &mut TypeEnv, saved: Option<TypeId>) {
-    if let Some(prev) = saved
-        && let Some(ctx) = env.gen_plans.active_loops.last_mut()
-    {
-        ctx.frame_ty = prev;
-    }
 }
 
 fn maybe_refresh_frame(env: &mut TypeEnv, run: &mut FixpointRun<'_>, needs_frame: bool) {

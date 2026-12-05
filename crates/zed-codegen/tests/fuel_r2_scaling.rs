@@ -269,7 +269,7 @@ fn fuel_r2_pmu_1x_to_8x_scaling_and_negative_controls() -> TestResult {
         neg_alloc.assert_bytes(BytesExpectation::ExpectZero),
         Err(BenchError::UnexpectedAllocation { .. })
     ));
-    Ok(())
+    run_fuel_sites_per_function_1x_to_8x()
 }
 
 /// Builds a single fueled function containing `site_count` sequential intra-SCC
@@ -395,8 +395,7 @@ fn build_branched_fueled_sites_module(
     Ok((zir, rc, atoms, fuel))
 }
 
-#[test]
-fn fuel_sites_per_function_1x_to_8x() -> TestResult {
+fn run_fuel_sites_per_function_1x_to_8x() -> TestResult {
     let (z0, rc0, a0, f0) = build_many_fueled_sites_module(8)?;
     let cfg0 = JitConfig {
         opt_level: OptLevel::Fast,

@@ -22,7 +22,6 @@ pub(super) struct LoopDepGraph {
     pub(super) stmt_reads_local: Vec<Vec<SymId>>,
     pub(super) stmt_defs_local: Vec<Vec<SymId>>,
     pub(super) stmt_has_lookback: Vec<bool>,
-    pub(super) stmt_reads_whole_frame: Vec<bool>,
     pub(super) whole_frame_stmts: Vec<usize>,
     pub(super) stmt_updates: Vec<Vec<usize>>,
     pub(super) var_updates: Vec<Vec<usize>>,
@@ -54,7 +53,6 @@ pub(super) fn build_loop_dep_graph(
     let mut stmt_reads_gen = vec![Vec::new(); n_stmts];
     let mut stmt_reads_local = vec![Vec::new(); n_stmts];
     let mut stmt_has_lookback = vec![false; n_stmts];
-    let mut stmt_reads_whole_frame = vec![false; n_stmts];
     let mut whole_frame_stmts = Vec::new();
     let mut stmt_to_top: FastHashMap<StmtId, usize> = FastHashMap::default();
     let mut expr_to_top: FastHashMap<ExprId, usize> = FastHashMap::default();
@@ -64,7 +62,6 @@ pub(super) fn build_loop_dep_graph(
             reads_gen: &mut stmt_reads_gen[s_idx],
             reads_local: &mut stmt_reads_local[s_idx],
             has_lookback: &mut stmt_has_lookback[s_idx],
-            reads_whole_frame: &mut stmt_reads_whole_frame[s_idx],
             stmt_to_top: &mut stmt_to_top,
             expr_to_top: &mut expr_to_top,
         };
@@ -79,7 +76,7 @@ pub(super) fn build_loop_dep_graph(
         ) {
             return None;
         }
-        if stmt_reads_whole_frame[s_idx] {
+        if stmt_has_lookback[s_idx] {
             whole_frame_stmts.push(s_idx);
         }
     }
@@ -101,7 +98,6 @@ pub(super) fn build_loop_dep_graph(
         stmt_reads_local,
         stmt_defs_local,
         stmt_has_lookback,
-        stmt_reads_whole_frame,
         whole_frame_stmts,
         stmt_updates,
         var_updates,
@@ -255,37 +251,8 @@ struct ScanOut<'a> {
     reads_gen: &'a mut Vec<usize>,
     reads_local: &'a mut Vec<SymId>,
     has_lookback: &'a mut bool,
-    reads_whole_frame: &'a mut bool,
     stmt_to_top: &'a mut FastHashMap<StmtId, usize>,
     expr_to_top: &'a mut FastHashMap<ExprId, usize>,
-}
-
-fn match_frames_field_access(
-    ast: &AstArena,
-    interner: &Interner,
-    recv: ExprId,
-    field: SymId,
-    gen_idx: &FastHashMap<SymId, usize>,
-) -> Option<(usize, ExprId, ExprId, ExprId)> {
-    let Some(Expr::Index {
-        receiver: f_eid,
-        index: idx_eid,
-    }) = ast.expr(recv)
-    else {
-        return None;
-    };
-    let Some(Expr::ReadFacet {
-        receiver: loop_recv,
-        facet,
-    }) = ast.expr(*f_eid)
-    else {
-        return None;
-    };
-    if interner.resolve(*facet) != Some("frames") {
-        return None;
-    }
-    let &v_idx = gen_idx.get(&field)?;
-    Some((v_idx, *f_eid, *idx_eid, *loop_recv))
 }
 
 fn scan_stmt_deps(
@@ -325,7 +292,6 @@ fn scan_stmt_deps(
                 ast,
                 interner,
                 expr,
-                top_idx,
                 gen_idx,
                 local_def_stmt,
                 &mut seen_gen,
@@ -351,7 +317,6 @@ fn visit_dep_expr(
     ast: &AstArena,
     interner: &Interner,
     expr: &Expr,
-    top_idx: usize,
     gen_idx: &FastHashMap<SymId, usize>,
     local_def_stmt: &FastHashMap<SymId, usize>,
     seen_gen: &mut FastHashSet<usize>,
@@ -373,26 +338,9 @@ fn visit_dep_expr(
                 out.reads_local.push(*sym);
             }
         }
-        Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
-            if let Some((v_idx, f_eid, idx_eid, loop_recv)) =
-                match_frames_field_access(ast, interner, *receiver, *field, gen_idx)
-            {
-                *out.has_lookback = true;
-                if seen_gen.insert(v_idx) {
-                    out.reads_gen.push(v_idx);
-                }
-                out.expr_to_top.insert(*receiver, top_idx);
-                out.expr_to_top.insert(f_eid, top_idx);
-                expr_work.push(idx_eid);
-                expr_work.push(loop_recv);
-            } else {
-                expr_work.push(*receiver);
-            }
-        }
         Expr::ReadFacet { receiver, facet } => {
             if interner.resolve(*facet) == Some("frames") {
                 *out.has_lookback = true;
-                *out.reads_whole_frame = true;
             }
             expr_work.push(*receiver);
         }

@@ -605,14 +605,43 @@ fn trmc_validate_rejects_every_structural_and_cycle_violation() -> TestRes {
         assert_codegen_rejected(b, atoms, "TRMC hole parameter loop-back must trace only")?;
     }
 
-    // 12. `R4-R4-U1` (`O-B1`): 0-input `ElseHandle` / nested `Theta` capturing carried hole
-    //     parameter `cell_p` directly in its child region MUST propagate taint and reject.
-    for wrap_mode in 0..3u8 {
+    // 12. `R4-R4-U1` (`O-B1`) & `R4-R5-U1`: 0-input `ElseHandle`, nested `Theta`, and 1-input
+    //     `ElseHandle` forwarding carried hole parameter `cell_p` through `params[1]` of BOTH
+    //     `default_arm` (mode 3) and `ElseArm` (mode 4) with untainted `ElseBody` MUST reject.
+    for wrap_mode in 0..5u8 {
         let mut b = ModuleBuilder::new();
         let (fid, body, _) = b.begin_function(int.intern("child_reg_capture"), &[], true, sp())?;
         let u0 = cu(&mut b, body)?;
         let (tb, tp) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(f_unk())])?;
-        let hidden = if wrap_mode == 0 {
+        let hidden = if wrap_mode >= 3 {
+            let boom = int.intern("boom");
+            let (eb, _) = b.create_region(RegionKind::ElseBody, &[ParamSpec::new(f_unk())])?;
+            let (_, fail) = b.emit_const(eb, ConstVal::Atom(boom), f_unk(), sp())?;
+            b.set_region_results(eb, &[fail])?;
+            let (hb, hp) = b.create_region(
+                RegionKind::ElseHandler,
+                &[ParamSpec::new(f_unk()), ParamSpec::new(f_unk())],
+            )?;
+            b.set_region_results(hb, &[hp[1]])?;
+            if wrap_mode == 3 {
+                b.emit_else_handle(tb, eb, &[], Some(hb), &[tp[0]], &[f_unk()], sp())?
+                    .1[0]
+            } else {
+                b.emit_else_handle(
+                    tb,
+                    eb,
+                    &[ElseArm {
+                        atom: boom,
+                        handler: hb,
+                    }],
+                    None,
+                    &[tp[0]],
+                    &[f_unk()],
+                    sp(),
+                )?
+                .1[0]
+            }
+        } else if wrap_mode == 0 {
             let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
             b.set_region_results(eb, &[tp[0]])?;
             b.emit_else_handle(tb, eb, &[], None, &[], &[f_unk()], sp())?

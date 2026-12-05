@@ -233,10 +233,16 @@ fn wire_else_handler(
     edges: &mut FastHashMap<ValueId, Vec<ValueId>>,
     work: &mut Vec<RegionId>,
 ) {
-    wire_child_region(zir, hr, ins, outs, edges, work);
-    if let Some(&err_param) = zir.regions.get(hr).and_then(|r| r.params.first()) {
+    // Handler params are `[caught atom, forwarded inputs...]`: forwarded input `i`
+    // binds `params[1 + i]`, and the caught body result binds `params[0]`.
+    wire_child_region(zir, hr, &[], outs, edges, work);
+    let hparams = zir.regions.get(hr).map_or(&[][..], |r| &r.params);
+    if let Some((&err_param, fwd_params)) = hparams.split_first() {
         for &rv in body_res {
             edges.entry(rv).or_default().push(err_param);
+        }
+        for (&hp, &iv) in fwd_params.iter().zip(ins) {
+            edges.entry(iv).or_default().push(hp);
         }
     }
 }
