@@ -119,6 +119,38 @@ Authors may supply multiple implementations of the same specification (for examp
 3. **Pure speculation:** The runtime may speculatively evaluate a pure branch in parallel with its condition **only if** the branch is pure (zero ports, zero `@cryptosafe` secret access), bounded by the process memory limit, and cancellable cleanly at heartbeat pulses if the branch is discarded or a stop begins.
 4. **Parallel temporal short-circuit cancellation groups (`&&&` and `|||`):** A flat N-ary `ParBool` (`&&&` / `|||`) launches its `k` operand tasks under a structured scoped `CancelGroup` tracked by the Heartbeat Work-Stealing scheduler (`zed-rt/src/heartbeat.rs`), recording the task handle assigned to each operand `0..k`. All outer values shared across sibling branches are marked `Shareable` by `zed-zir/src/share.rs` (atomic `AcqRel` RC) and duplicated once per branch. The first operand in wall-clock time to reach the absorbing Boolean (`false` for `&&&`, `true` for `|||`, or a bubbling failure atom) atomically claims the winning outcome (`compare_exchange(PENDING -> WON, AcqRel)`) and sets `cancelled.store(true, Release)`. All sibling tasks (and recursively any nested `CancelGroup`s they spawned) observe cancellation at their next heartbeat/safepoint check, unwind cleanly through their normal Perceus cleanup path (`live_objects() == 0`), and join before the enclosing `ParBool` returns — guaranteeing structured concurrency, zero dangling tasks, and zero leaks. On single-core / `#wasm` / `#mcu` targets, `SerialScheduler` executes the operands cooperatively without OS threads.
 
+### 3.5 Static Operand-Level Fork-Point Planning and Coarsened Sub-DAG Chunk Scheduling
+
+**Normative.** Beyond data-parallel collections (`Fam`/`Fold`/`Scan`) and explicit `&&&`/`|||`, Zed automatically exploits **operand-level and sub-DAG parallelism** across any multi-operand operator (`f(a) + g(b)`), function call (`combine(x, y, z)`), constructor (`(e1, e2)`, `{ a: e1, b: e2 }`), or independent block bindings — strictly guarded by static cost proofs so tiny work units are never forked.
+
+#### 1. Post-Fusion / Post-Vectorization Work-Quantum Admission ($\tau_{\text{fork}}$)
+
+The static execution planner (`zed-opt` / `zed-zir`) runs **after** algebraic fusion (`R7-02a`) and loop/SLP vectorization (`simd-vec`), so cost estimates reflect actual lowered work rather than unoptimized loops. Using each subgraph's symbolic Big-O lower/upper work bounds `(W_lb, W_ub)` and span `D` (`EdgeFact.cost`, `R6-03/cost-plan`), domain-bounded size parameters (`xs::len`, `m::card`, `n::min`), and calibrated target multipliers (`TargetProfile`, `R7-00`), the planner compares each candidate concurrent operand or coarsened sub-DAG chunk $C_i$ against the target's minimum fork quantum $\tau_{\text{fork}}$ (default **`>= 30 µs`** calibrated CPU work, amortizing heartbeat promotion and synchronization overhead by `>= 100x`):
+
+| Admission Class | Static Cost Condition | ZIR Representation & Runtime Behavior |
+|---|---|---|
+| **`ForkMode::Always`** | At least two independent chunks $C_i, C_j$ satisfy proved lower bound $W_{\text{lb}}(C_i) \ge \tau_{\text{fork}}$ and $W_{\text{lb}}(C_j) \ge \tau_{\text{fork}}$ | Emits unconditional ZIR fork-point (`ParFork`) or static coarsened chunk schedule (`DagSchedule`). |
+| **`ForkMode::Guarded(cost_pred)`** | At least two independent chunks have super-constant Big-O work ($O(n)$, $O(n \log n)$, $O(n^2)$, …) whose runtime input sizes are dynamic | Solves the symbolic cost-curve crossing $W(C_i, \vec{n}) \ge \tau_{\text{fork}}$ at compile time and attaches an `O(1)` runtime predicate `cost_pred` (e.g. `xs::len >= 4096 && ys::len >= 4096`) to the ZIR `ParFork`. Inputs below threshold execute inline with zero fork overhead; nontrivial inputs expose parallel splitting. |
+| **`ForkMode::Inline`** | Fewer than two chunks can reach $\tau_{\text{fork}}$ ($W_{\text{ub}} < \tau_{\text{fork}}$, e.g. scalar arithmetic, short loops, constant lookups) | Emits **no** fork node; executes sequentially inline with zero scheduler traffic and non-atomic Perceus RC. |
+
+#### 2. Explicit ZIR Handoff: `ParFork` and Coarsened Static `DagSchedule`
+
+The static planner records all admitted work-splitting options directly in Mid/Low ZIR using two structured node kinds so the runtime never has to rediscover parallelism dynamically:
+
+1. **Structured Dynamic Fork-Join (`NodeKind::ParFork`):** Encodes `k >= 2` independent coarsened operand/sub-DAG regions (`branches: Vec<RegionId>`), per-branch `WorkQuantum` estimates, optional `ForkGuard(ValueId)`, and `JoinMode` (`All`, `CancelOnFalse`, `CancelOnTrue`). At runtime, `zed-rt`'s Heartbeat Work-Stealing scheduler (`heartbeat.rs`) decides work splitting dynamically — running sequentially inline when all workers are saturated, and promoting sibling sub-DAG chunks onto stealable deques at heartbeat pulses when cores are idle.
+2. **Statically Carved Sub-DAG Chunk Schedule (`NodeKind::DagSchedule`):** When a region contains a multi-level task DAG with nontrivial parallel width (`>= 2` independent nontrivial chunks across levels, such as diamond/fork-join numerical graphs or multi-stage pipelines) and statically bounded chunk costs:
+   - The planner **coarsens** fine-grained nodes bottom-up along the critical path into maximal nontrivial sub-DAG chunks (each $\ge \tau_{\text{fork}}$) so runtime dispatch granularity is bounded.
+   - It computes the minimal **transitive-reduced partial-order chunk DAG** (explicit chunk-to-chunk readiness edges) annotated with deterministic static HEFT / LPT priority ranks (`§3.1`) and writes that `DagSchedule` directly into ZIR.
+   - The runtime executes the pre-carved partial-order chunk DAG using zero-allocation readiness counters (`remaining_preds: AtomicU32`), releasing each chunk the instant its last predecessor finishes and reclaiming consumed chunk outputs in exact DAG postorder (`01-zir-and-memory.md §2.2–§2.3`) — either dispatching directly to HEFT-assigned worker lanes (for low-variance static DAGs) or feeding ready chunks into the heartbeat work-stealing pool.
+
+#### 3. Certification Invariants
+
+Every emitted `ParFork` and `DagSchedule` MUST satisfy four static invariants verified before codegen:
+1. **Effect independence (`R6-00b`):** Concurrent chunks have zero unordered `writesExternal` or `readsOrderDependentExternal` conflicts (`E_CONCURRENT_EXTERNAL_EFFECT`).
+2. **Order & determinism (`R5-03`):** All inter-chunk edges preserve acyclic `VersionRank` / `TraceOrderCert` order; executing with `1` worker or `N` workers yields **bit-for-bit identical** results (and 4-way differential parity against `zed-kernel`).
+3. **RC & share soundness (`R3-04` / `R1-06b`):** Every value crossing an admitted `ParFork` or `DagSchedule` boundary is marked `Shareable` (`verify_share_plan` PASS) with exact Perceus balance (`verify_rc_balance` PASS, `live_objects() == 0`).
+4. **`@cryptosafe` safety:** Secret-dependent runtime values may never enter a `ForkGuard` predicate (preventing secret-dependent fork/timing leakage).
+
 ---
 
 ## 4. Memoization, `@memoized`, and Unified Arena Taxonomy
