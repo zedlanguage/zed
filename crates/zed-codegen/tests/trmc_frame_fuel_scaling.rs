@@ -418,5 +418,81 @@ fn trmc_frame_callable_and_fuel_pmu_1x_to_8x_scaling_and_negative_controls() -> 
         neg_alloc_rep.assert_bytes(BytesExpectation::ExpectZero),
         Err(BenchError::UnexpectedAllocation { .. })
     ));
+
+    // 6. `R4-R4-U1` (`O-B3`): `trmc_validate` on shifted carried-parameter chain `P = 32 -> 256`
+    //    must scale linearly (`<= 9.0x` work & bytes, zero Cranelift noise via static reject).
+    let r_trmc_shift = check_scaling(
+        "trmc_validate_shifted_carried_params_32_to_256",
+        32,
+        3,
+        |p_count| {
+            build_trmc_shifted_params_module(p_count)
+                .expect("shifted carried-param ZIR fixture must build")
+        },
+        |(m, rc)| {
+            let err = JitModule::compile(
+                m,
+                rc,
+                JitConfig {
+                    opt_level: OptLevel::Fast,
+                    enable_proof_opts: false,
+                    atoms,
+                },
+            );
+            assert!(err.is_err());
+            black_box(err.is_err())
+        },
+    )?;
+    assert_report_ok(&r_trmc_shift, BytesExpectation::MustAllocate)?;
     Ok(())
+}
+
+fn build_trmc_shifted_params_module(
+    p_count: usize,
+) -> Result<(zed_zir::ZirModule, zed_zir::ModuleRcPlan), Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (fid, body, _) = b.begin_function(interner.intern("trmc_shift"), &[], true, sp())?;
+    let mut inits = Vec::with_capacity(p_count);
+    let mut specs = Vec::with_capacity(p_count);
+    let mut out_facts = Vec::with_capacity(p_count);
+    inits.push(b.emit_const(body, ConstVal::Unit, f_unit(), sp())?.1);
+    specs.push(ParamSpec::new(f_unk()));
+    out_facts.push(f_unk());
+    for _ in 1..p_count {
+        inits.push(emit_i64(&mut b, body, 0)?);
+        specs.push(ParamSpec::new(f_unk()));
+        out_facts.push(f_unk());
+    }
+    let (tb, tp) = b.create_region(RegionKind::ThetaBody, &specs)?;
+    let t0 = emit_i64(&mut b, tb, 0)?;
+    let h1 = emit_i64(&mut b, tb, 1)?;
+    let ub = b.emit_const(tb, ConstVal::Unit, f_unit(), sp())?.1;
+    let stop = b.emit_const(tb, ConstVal::Bool(false), f_bool(), sp())?.1;
+    // Non-hole slot 0 reads the tail of the `P`-hop shift chain (`tp[p_count - 1]`).
+    let c = b
+        .emit_prim(
+            tb,
+            PrimOp::BoxAllocZeroed,
+            &[t0, tp[p_count - 1], ub],
+            f_unk(),
+            sp(),
+        )?
+        .1;
+    let _ = b.emit_prim(tb, PrimOp::IsAnyAtom, &[c], f_bool(), sp())?;
+    let _ = b.emit_prim(tb, PrimOp::WriteHoleSlot, &[tp[0], h1, c], f_unk(), sp())?;
+    let mut res = Vec::with_capacity(p_count + 1);
+    res.push(stop);
+    res.push(c);
+    res.push(c);
+    for &p in &tp[1..p_count - 1] {
+        res.push(p);
+    }
+    b.set_region_results(tb, &res)?;
+    let (_, to) = b.emit_theta(body, tb, &inits, &out_facts, sp())?;
+    b.set_region_results(body, &[to[0]])?;
+    b.set_entry(fid);
+    let m = b.finish();
+    let rc = plan_module_rc(&m)?;
+    Ok((m, rc))
 }

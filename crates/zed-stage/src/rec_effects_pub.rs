@@ -2,21 +2,24 @@
 //! `Effects` wiring, and Euler-tour `.fold`/`.map` publication helpers for
 //! [`crate::rec_effects`].
 
+#[path = "rec_effects_pub/zir_reverify.rs"]
+mod zir_reverify;
+
+pub(crate) use self::zir_reverify::reverify_sccs_against_zir_module;
+
 use zed_check::{
     CallBound, DefTerminationVerdict, EndingVerdict, MemoryVerdict, TerminationProofKind, TypedUnit,
 };
-use zed_ds::DenseMap;
-use zed_hash::{FastHashMap, FastHashSet};
+use zed_hash::FastHashMap;
 use zed_intern::Interner;
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::ExprId;
 use zed_verify::{
-    Grade, TerminationCert, TerminationProofWitness, TerminationVerifyError, VerifiedCalleeContext,
-    VerifiedTerminationReport, ZirTerminationContext, decode_termination_cert,
-    encode_termination_cert, verify_termination_cert,
+    Grade, TerminationCert, TerminationProofWitness, TerminationVerifyError,
+    VerifiedTerminationReport, decode_termination_cert, encode_termination_cert,
+    verify_termination_cert,
 };
-use zed_zir::{FuncId, ZirModule};
 
 use crate::dag::{CompileDag, CompileNodeId, CompileNodeKind, EdgeKind};
 use crate::rec_effects::{
@@ -169,6 +172,10 @@ fn verify_cert_fail_closed(
     }
 }
 
+fn bind_err(detail: &'static str) -> TerminationVerifyError {
+    TerminationVerifyError::SccBindingMismatch { detail }
+}
+
 fn bind_verified_endings(
     scc_id: u32,
     members: &[DefId],
@@ -178,32 +185,29 @@ fn bind_verified_endings(
     interner: Option<&Interner>,
 ) -> Result<Vec<PublishedEndingVerdict>, TerminationVerifyError> {
     if members.len() != verdicts.len() {
-        return Err(TerminationVerifyError::SccBindingMismatch {
-            detail: "members and verdicts length mismatch",
-        });
+        return Err(bind_err("members and verdicts length mismatch"));
     }
     if rep.scc_id != scc_id {
-        return Err(TerminationVerifyError::SccBindingMismatch {
-            detail: "certificate scc_id does not match target SCC",
-        });
+        return Err(bind_err("certificate scc_id does not match target SCC"));
     }
     if rep.member_count != members.len() || cert.scc.members.len() != members.len() {
-        return Err(TerminationVerifyError::SccBindingMismatch {
-            detail: "certificate member_count does not match target SCC",
-        });
+        return Err(bind_err(
+            "certificate member_count does not match target SCC",
+        ));
     }
     check_member_identities_and_edges(members, verdicts, cert, interner)?;
-    let mut endings = Vec::with_capacity(verdicts.len());
-    for v in verdicts {
-        let Some(ending) = match_verdict_to_proof(v, members.len(), &cert.scc.proof, rep, interner)
-        else {
-            return Err(TerminationVerifyError::SccBindingMismatch {
-                detail: "verdict ending, fuel, or exhaust atom does not match verified certificate",
-            });
-        };
-        endings.push(ending);
-    }
-    Ok(endings)
+    verdicts
+        .iter()
+        .map(|v| {
+            match_verdict_to_proof(v, members.len(), &cert.scc.proof, rep, interner).ok_or_else(
+                || {
+                    bind_err(
+                        "verdict ending, fuel, or exhaust atom does not match verified certificate",
+                    )
+                },
+            )
+        })
+        .collect()
 }
 
 fn check_member_identities_and_edges(
@@ -215,27 +219,24 @@ fn check_member_identities_and_edges(
     let mut local_idx: FastHashMap<DefId, u32> = FastHashMap::default();
     for (idx, (&def_id, v)) in members.iter().zip(verdicts.iter()).enumerate() {
         if v.def_id != def_id {
-            return Err(TerminationVerifyError::SccBindingMismatch {
-                detail: "verdict DefId disagrees with target SCC member order",
-            });
+            return Err(bind_err(
+                "verdict DefId disagrees with target SCC member order",
+            ));
         }
         if let Some(int) = interner
             && int.resolve(v.name) != Some(cert.scc.members[idx].name.as_str())
         {
-            return Err(TerminationVerifyError::SccBindingMismatch {
-                detail: "certificate member name disagrees with target SCC member",
-            });
+            return Err(bind_err(
+                "certificate member name disagrees with target SCC member",
+            ));
         }
         local_idx.insert(def_id, idx as u32);
     }
-    let mut expected_edges: Vec<(u32, u32)> = Vec::new();
-    for v in verdicts {
-        for g in &v.size_change_graphs {
-            if let (Some(&u), Some(&w)) = (local_idx.get(&g.caller), local_idx.get(&g.callee)) {
-                expected_edges.push((u, w));
-            }
-        }
-    }
+    let mut expected_edges: Vec<(u32, u32)> = verdicts
+        .iter()
+        .flat_map(|v| &v.size_change_graphs)
+        .filter_map(|g| Some((*local_idx.get(&g.caller)?, *local_idx.get(&g.callee)?)))
+        .collect();
     let mut actual_edges: Vec<(u32, u32)> = cert
         .scc
         .call_edges
@@ -245,9 +246,9 @@ fn check_member_identities_and_edges(
     expected_edges.sort_unstable();
     actual_edges.sort_unstable();
     if expected_edges != actual_edges {
-        return Err(TerminationVerifyError::SccBindingMismatch {
-            detail: "certificate intra-SCC call edges disagree with target SCC",
-        });
+        return Err(bind_err(
+            "certificate intra-SCC call edges disagree with target SCC",
+        ));
     }
     Ok(())
 }
@@ -445,40 +446,4 @@ pub(crate) fn publish_euler_ops(
     }
     ops.sort_unstable_by_key(|op| op.expr.0);
     table.euler_ops = ops;
-}
-
-/// Fail-closed ZIR-bound re-verification pass over every published SCC.
-pub(crate) fn reverify_sccs_against_zir_module(
-    effects: &mut RecEffectsTable,
-    module: &ZirModule,
-    func_ids: &DenseMap<DefId, FuncId>,
-    interner: &Interner,
-) -> (usize, Vec<DefId>) {
-    let (mut down_sccs, mut down_defs) = (0usize, Vec::new());
-    let ctx_res = ZirTerminationContext::new(module, interner);
-    let user_fids: FastHashSet<FuncId> = func_ids.iter().map(|(_, &fid)| fid).collect();
-    let mut callees = VerifiedCalleeContext::new();
-    for scc in &mut effects.sccs {
-        let Some(bytes) = scc.encoded_cert.as_deref() else {
-            continue;
-        };
-        let res = ctx_res.as_ref().map_err(Clone::clone).and_then(|ctx| {
-            let fs = scc
-                .members
-                .iter()
-                .map(|&d| func_ids.get(d).copied())
-                .collect::<Option<Vec<_>>>()
-                .ok_or(TerminationVerifyError::ZirBindingMismatch {
-                    detail: "SCC member DefId not lowered in ZIR module",
-                })?;
-            let cert = decode_termination_cert(bytes)?;
-            ctx.verify_cert_for_funcs_and_record(&cert, &fs, &mut callees, &user_fids)
-        });
-        if let Err(err) = res {
-            down_defs.extend(scc.members.iter().copied());
-            crate::rec_effects::downgrade_scc_for_zir_failure(&mut effects.defs, scc, err);
-            down_sccs += 1;
-        }
-    }
-    (down_sccs, down_defs)
 }

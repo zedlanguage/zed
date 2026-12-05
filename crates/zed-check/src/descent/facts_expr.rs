@@ -12,7 +12,7 @@ use zed_syntax::ast::{
 
 use self::alloc_ops::{
     collect_bind_names, is_builtin_combinator_fn, is_fold_eligible_ty, is_heap_allocating_coll_op,
-    is_heap_allocating_method_name,
+    is_heap_allocating_method_name, is_patch_or_splice_coll_op,
 };
 use crate::descent::facts::{BodyWalker, WalkOp, push_args, push_non_tail};
 use crate::descent::facts_pat::is_finite_collection_ty;
@@ -150,17 +150,16 @@ impl BodyWalker<'_> {
                         self.out.has_non_finite_combinator = true;
                     }
                 }
+                if matches!(mname, "patch" | "splice") {
+                    self.out.has_patch_or_splice = true;
+                }
                 if is_heap_allocating_method_name(mname) {
                     self.out.has_heap_alloc = true;
                 }
             }
-            if self
-                .env
-                .coll_ops
-                .get(&call_eid)
-                .is_some_and(|op| is_heap_allocating_coll_op(*op))
-            {
-                self.out.has_heap_alloc = true;
+            if let Some(&op) = self.env.coll_ops.get(&call_eid) {
+                self.out.has_heap_alloc |= is_heap_allocating_coll_op(op);
+                self.out.has_patch_or_splice |= is_patch_or_splice_coll_op(op);
             }
             if selected.is_none() {
                 self.check_callback_args(call_eid, args);

@@ -4,7 +4,8 @@
 mod ext;
 
 pub(crate) use self::ext::{
-    ParamBoundReq, collect_member_required_bounds, verify_member_ext_callees,
+    ParamBoundReq, collect_member_required_bounds, find_uncertified_bound_violations,
+    verify_member_ext_callees,
 };
 
 use zed_hash::FastHashMap;

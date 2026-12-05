@@ -227,3 +227,43 @@ pub(crate) fn collect_member_required_bounds(
     reqs.sort_unstable_by_key(|r| r.param);
     reqs
 }
+
+/// Scans every uncertified function in `module` (including nested `Lambda`
+/// bodies) in `O(V + E)` and returns all verified callee [`FuncId`]s whose
+/// recorded proof-used parameter bounds are violated by a direct `Apply` call
+/// site under constants and explicit dominating guards only (`R4-R4-U4`).
+pub(crate) fn find_uncertified_bound_violations(
+    module: &ZirModule,
+    interner: &Interner,
+    certified_fids: &FastHashSet<FuncId>,
+    callees: &VerifiedCalleeContext,
+) -> FastHashSet<FuncId> {
+    if !callees.has_any_bounds() {
+        return FastHashSet::default();
+    }
+    let empty_members: FastHashMap<FuncId, u32> = FastHashMap::default();
+    let empty_cand: FastHashMap<(u32, u32), Int> = FastHashMap::default();
+    let empty_ret: FastHashMap<u32, Int> = FastHashMap::default();
+    let mut violated = FastHashSet::default();
+    for (fid, func) in module.funcs.iter_enumerated() {
+        if certified_fids.contains(&fid) {
+            continue;
+        }
+        let facts =
+            crate::termination_zir_walk::extract_member_facts(module, func.body, &empty_members);
+        for site in &facts.ext_calls {
+            let ext_name = module
+                .funcs
+                .get(site.callee)
+                .and_then(|f| interner.resolve(f.name))
+                .unwrap_or("");
+            let reqs = callees.lookup_bounds(site.callee, ext_name);
+            if !reqs.is_empty()
+                && !site_satisfies_reqs(0, site, reqs, &empty_cand, &empty_cand, &empty_ret)
+            {
+                violated.insert(site.callee);
+            }
+        }
+    }
+    violated
+}

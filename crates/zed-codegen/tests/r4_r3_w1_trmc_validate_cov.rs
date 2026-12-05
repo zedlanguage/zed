@@ -509,5 +509,224 @@ fn trmc_validate_rejects_every_structural_and_cycle_violation() -> TestRes {
         };
         assert_codegen_rejected(b, atoms, want)?;
     }
+
+    // 11. `R4-R4-U1` (`C2`): outer `TupleMake(Unit, _)` moved into Unit-initialized hole params
+    //     on a continuing branch (`cycle2`, `self1`, `control`) MUST be rejected statically,
+    //     while a valid TRMC loop looping back `LoadParam(hole)`/`BoxAllocZeroed` (and returning
+    //     a non-hole value only on an exit branch `cont = false`) compiles & runs with 0 leaks.
+    for kind in ["cycle2", "self1", "control"] {
+        let mut b = ModuleBuilder::new();
+        let (fid, body, _) = b.begin_function(int.intern("outer_cyc2"), &[], true, sp())?;
+        let s0 = ci(&mut b, body, 0)?;
+        let (u0, u1, ub) = (cu(&mut b, body)?, cu(&mut b, body)?, cu(&mut b, body)?);
+        let (c7, c8) = (ci(&mut b, body, 7)?, ci(&mut b, body, 8)?);
+        let f1 = ep(&mut b, body, PrimOp::TupleMake, &[ub, c7], f_unk())?;
+        let f2 = ep(&mut b, body, PrimOp::TupleMake, &[ub, c8], f_unk())?;
+        let specs = [
+            ParamSpec::new(f_int()),
+            ParamSpec::new(f_unk()),
+            ParamSpec::new(f_unk()),
+            ParamSpec::new(f_unk()),
+            ParamSpec::new(f_unk()),
+        ];
+        let (tb, tp) = b.create_region(RegionKind::ThetaBody, &specs)?;
+        let (t0, v7, ub2, z0) = (
+            ci(&mut b, tb, 0)?,
+            ci(&mut b, tb, 7)?,
+            cu(&mut b, tb)?,
+            ci(&mut b, tb, 0)?,
+        );
+        let c = ep(&mut b, tb, PrimOp::BoxAllocZeroed, &[t0, ub2, v7], f_unk())?;
+        let _ = ep(&mut b, tb, PrimOp::IsAnyAtom, &[c], f_bool())?;
+        let is_step0 = ep(&mut b, tb, PrimOp::Eq, &[tp[0], z0], f_bool())?;
+        let g_ins = [tp[1], tp[2], tp[3], tp[4]];
+        let g_specs = [
+            ParamSpec::new(f_unk()),
+            ParamSpec::new(f_unk()),
+            ParamSpec::new(f_unk()),
+            ParamSpec::new(f_unk()),
+        ];
+        let (br_f, bf_p) = b.create_region(RegionKind::GammaBranch, &g_specs)?;
+        let (h0, k7, k8) = (
+            ci(&mut b, br_f, 0)?,
+            ci(&mut b, br_f, 7)?,
+            ci(&mut b, br_f, 8)?,
+        );
+        let (child_a, child_b) = match kind {
+            "cycle2" => (bf_p[3], bf_p[2]),
+            "self1" => (bf_p[2], k8),
+            _ => (k7, k8),
+        };
+        let _ = ep(
+            &mut b,
+            br_f,
+            PrimOp::WriteHoleSlot,
+            &[bf_p[0], h0, child_a],
+            f_unk(),
+        )?;
+        let _ = ep(
+            &mut b,
+            br_f,
+            PrimOp::WriteHoleSlot,
+            &[bf_p[1], h0, child_b],
+            f_unk(),
+        )?;
+        let (f_cont, f_s2, fu0, fu1, fz0, fz1) = (
+            cf(&mut b, br_f)?,
+            ci(&mut b, br_f, 2)?,
+            cu(&mut b, br_f)?,
+            cu(&mut b, br_f)?,
+            ci(&mut b, br_f, 0)?,
+            ci(&mut b, br_f, 0)?,
+        );
+        b.set_region_results(br_f, &[f_cont, f_s2, fu0, fu1, fz0, fz1])?;
+        let (br_t, bt_p) = b.create_region(RegionKind::GammaBranch, &g_specs)?;
+        let (_, t_cont) = b.emit_const(br_t, ConstVal::Bool(true), f_bool(), sp())?;
+        let t_s1 = ci(&mut b, br_t, 1)?;
+        b.set_region_results(br_t, &[t_cont, t_s1, bt_p[2], bt_p[3], bt_p[2], bt_p[3]])?;
+        let (_, gout) = b.emit_gamma(
+            tb,
+            is_step0,
+            &g_ins,
+            &[br_f, br_t],
+            &[f_bool(), f_int(), f_unk(), f_unk(), f_unk(), f_unk()],
+            sp(),
+        )?;
+        b.set_region_results(tb, &gout)?;
+        let (_, to) = b.emit_theta(
+            body,
+            tb,
+            &[s0, u0, u1, f1, f2],
+            &[f_int(), f_unk(), f_unk(), f_unk(), f_unk()],
+            sp(),
+        )?;
+        b.set_region_results(body, &[to[0]])?;
+        b.set_entry(fid);
+        assert_codegen_rejected(b, atoms, "TRMC hole parameter loop-back must trace only")?;
+    }
+
+    // 12. `R4-R4-U1` (`O-B1`): 0-input `ElseHandle` / nested `Theta` capturing carried hole
+    //     parameter `cell_p` directly in its child region MUST propagate taint and reject.
+    for wrap_mode in 0..3u8 {
+        let mut b = ModuleBuilder::new();
+        let (fid, body, _) = b.begin_function(int.intern("child_reg_capture"), &[], true, sp())?;
+        let u0 = cu(&mut b, body)?;
+        let (tb, tp) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(f_unk())])?;
+        let hidden = if wrap_mode == 0 {
+            let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+            b.set_region_results(eb, &[tp[0]])?;
+            b.emit_else_handle(tb, eb, &[], None, &[], &[f_unk()], sp())?
+                .1[0]
+        } else if wrap_mode == 1 {
+            let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+            let ez = ci(&mut b, eb, 0)?;
+            b.set_region_results(eb, &[ez])?;
+            let (hb, _) = b.create_region(RegionKind::ElseHandler, &[ParamSpec::new(f_unk())])?;
+            b.set_region_results(hb, &[tp[0]])?;
+            b.emit_else_handle(
+                tb,
+                eb,
+                &[ElseArm {
+                    atom: int.intern("err"),
+                    handler: hb,
+                }],
+                None,
+                &[],
+                &[f_unk()],
+                sp(),
+            )?
+            .1[0]
+        } else {
+            let (nb, np) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(f_unk())])?;
+            let nstop = cf(&mut b, nb)?;
+            b.set_region_results(nb, &[nstop, np[0]])?;
+            b.emit_theta(tb, nb, &[tp[0]], &[f_unk()], sp())?.1[0]
+        };
+        let (t0, h0, ub, stop) = (
+            ci(&mut b, tb, 0)?,
+            ci(&mut b, tb, 0)?,
+            cu(&mut b, tb)?,
+            cf(&mut b, tb)?,
+        );
+        let c = ep(
+            &mut b,
+            tb,
+            PrimOp::BoxAllocZeroed,
+            &[t0, ub, hidden],
+            f_unk(),
+        )?;
+        let _ = ep(&mut b, tb, PrimOp::IsAnyAtom, &[c], f_bool())?;
+        let _ = ep(&mut b, tb, PrimOp::WriteHoleSlot, &[tp[0], h0, c], f_unk())?;
+        b.set_region_results(tb, &[stop, c])?;
+        let (_, to) = b.emit_theta(body, tb, &[u0], &[f_unk()], sp())?;
+        b.set_region_results(body, &[to[0]])?;
+        b.set_entry(fid);
+        assert_codegen_rejected(b, atoms, "non-hole field cannot reference a carried cell")?;
+    }
+
+    // 13. Valid TRMC controls: `LoadParam(hole)` looped back on continuing branch + non-hole
+    //     returned on exit (`cont = false`) branch compiles & executes with `live_objects() == 0`.
+    {
+        let mut b = ModuleBuilder::new();
+        let (fid, body, _) = b.begin_function(int.intern("valid_hole_lp"), &[], true, sp())?;
+        let u0 = cu(&mut b, body)?;
+        let s0 = ci(&mut b, body, 0)?;
+        let (tb, tp) = b.create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(f_unk()), ParamSpec::new(f_int())],
+        )?;
+        let (t0, h0, v7, ub, z0) = (
+            ci(&mut b, tb, 0)?,
+            ci(&mut b, tb, 0)?,
+            ci(&mut b, tb, 7)?,
+            cu(&mut b, tb)?,
+            ci(&mut b, tb, 0)?,
+        );
+        let c = ep(&mut b, tb, PrimOp::BoxAllocZeroed, &[t0, ub, v7], f_unk())?;
+        let _ = ep(&mut b, tb, PrimOp::IsAnyAtom, &[c], f_bool())?;
+        let _ = ep(&mut b, tb, PrimOp::WriteHoleSlot, &[tp[0], h0, v7], f_unk())?;
+        let (_, lp_h) = b.emit_load_param(tb, 0, f_unk(), sp())?;
+        let is_step0 = ep(&mut b, tb, PrimOp::Eq, &[tp[1], z0], f_bool())?;
+        let g_specs = [ParamSpec::new(f_unk()), ParamSpec::new(f_int())];
+        let (br_exit, _) = b.create_region(RegionKind::GammaBranch, &g_specs)?;
+        let (ef, ev42, es1) = (
+            cf(&mut b, br_exit)?,
+            ci(&mut b, br_exit, 42)?,
+            ci(&mut b, br_exit, 1)?,
+        );
+        b.set_region_results(br_exit, &[ef, ev42, es1])?;
+        let (br_cont, cp) = b.create_region(RegionKind::GammaBranch, &g_specs)?;
+        let (_, ct) = b.emit_const(br_cont, ConstVal::Bool(true), f_bool(), sp())?;
+        let cs1 = ci(&mut b, br_cont, 1)?;
+        b.set_region_results(br_cont, &[ct, cp[0], cs1])?;
+        let (_, gout) = b.emit_gamma(
+            tb,
+            is_step0,
+            &[lp_h, tp[1]],
+            &[br_exit, br_cont],
+            &[f_bool(), f_unk(), f_int()],
+            sp(),
+        )?;
+        b.set_region_results(tb, &gout)?;
+        let (_, to) = b.emit_theta(body, tb, &[u0, s0], &[f_unk(), f_int()], sp())?;
+        b.set_region_results(body, &[to[0]])?;
+        b.set_entry(fid);
+        let m = b.finish();
+        let rc = plan_module_rc(&m)?;
+        let jit = JitModule::compile(
+            &m,
+            &rc,
+            JitConfig {
+                opt_level: OptLevel::Fast,
+                enable_proof_opts: false,
+                atoms,
+            },
+        )?;
+        let mut ctx = zed_rt::RtContext::default();
+        let out = jit.call_entry_owned(&mut ctx)?;
+        assert_eq!(out.as_int(), Some(42));
+        ctx.heap.release(out)?;
+        assert_eq!(ctx.heap.live_objects(), 0);
+    }
     Ok(())
 }

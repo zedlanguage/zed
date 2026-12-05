@@ -899,3 +899,91 @@ fn r4_r3_u2b_mutual_scc_coupled_gfp_and_cand_ret_lo_reject_negative_callers() ->
     );
     Ok(())
 }
+
+#[test]
+fn r4_r4_u4_uncertified_direct_and_lambda_callers_violating_bounds_rejected() -> TestRes {
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let build = |int: &mut Interner,
+                 in_lambda: bool,
+                 arg_val: i64|
+     -> Result<(ZirModule, FuncId, FuncId), Box<dyn Error>> {
+        let mut b = ModuleBuilder::new();
+        let g = emit_countdown_fn(&mut b, int, "g", false)?;
+        let (c, cb, _) = b.begin_function(int.intern("caller"), &[], true, sp)?;
+        if in_lambda {
+            let (lb, _) = b.create_region(RegionKind::Lambda, &[])?;
+            let (_, av) = b.emit_const(lb, ConstVal::Int(Int::from(arg_val)), int_f.clone(), sp)?;
+            let (_, r) = b.emit_apply(
+                lb,
+                ApplyTarget::Direct(g),
+                &[av],
+                std::slice::from_ref(&int_f),
+                sp,
+            )?;
+            b.set_region_results(lb, &r)?;
+            let (_, clo) = b.emit_lambda(cb, lb, 0, 1, &[], EdgeFact::unknown(), sp)?;
+            let (_, r2) = b.emit_apply(
+                cb,
+                ApplyTarget::Indirect,
+                &[clo],
+                std::slice::from_ref(&int_f),
+                sp,
+            )?;
+            b.set_region_results(cb, &r2)?;
+        } else {
+            let (_, av) = b.emit_const(cb, ConstVal::Int(Int::from(arg_val)), int_f.clone(), sp)?;
+            let (_, r) = b.emit_apply(
+                cb,
+                ApplyTarget::Direct(g),
+                &[av],
+                std::slice::from_ref(&int_f),
+                sp,
+            )?;
+            b.set_region_results(cb, &r)?;
+        }
+        Ok((b.finish(), g, c))
+    };
+    let g_cert = num_self_cert(1, "g");
+    for in_lambda in [false, true] {
+        let mut int = Interner::new();
+        let (m_bad, g_bad, _) = build(&mut int, in_lambda, -1)?;
+        assert!(matches!(
+            verify_termination_certs_against_zir(std::slice::from_ref(&g_cert), &m_bad, &int),
+            Err(TerminationVerifyError::ZirBindingMismatch { .. })
+        ));
+        let ctx_bad = ZirTerminationContext::new(&m_bad, &int)?;
+        let mut callees_bad = VerifiedCalleeContext::new();
+        let mut cert_fids = FastHashSet::default();
+        cert_fids.insert(g_bad);
+        ctx_bad.verify_cert_for_funcs_and_record(
+            &g_cert,
+            &[g_bad],
+            &mut callees_bad,
+            &cert_fids,
+        )?;
+        let violated = ctx_bad.find_uncertified_caller_bound_violations(&cert_fids, &callees_bad);
+        assert!(
+            violated.contains(&g_bad),
+            "lambda={in_lambda}: expected g violated"
+        );
+
+        // Positive control: uncertified caller passing `g(5)` satisfies `n >= 0` -> PASSES!
+        let (m_ok, g_ok, _) = build(&mut int, in_lambda, 5)?;
+        assert_eq!(
+            verify_termination_certs_against_zir(std::slice::from_ref(&g_cert), &m_ok, &int)?.len(),
+            1
+        );
+        let ctx_ok = ZirTerminationContext::new(&m_ok, &int)?;
+        let mut callees_ok = VerifiedCalleeContext::new();
+        let mut ok_fids = FastHashSet::default();
+        ok_fids.insert(g_ok);
+        ctx_ok.verify_cert_for_funcs_and_record(&g_cert, &[g_ok], &mut callees_ok, &ok_fids)?;
+        assert!(
+            ctx_ok
+                .find_uncertified_caller_bound_violations(&ok_fids, &callees_ok)
+                .is_empty()
+        );
+    }
+    Ok(())
+}

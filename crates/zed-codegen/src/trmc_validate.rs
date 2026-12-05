@@ -8,9 +8,13 @@
 //! `Theta` carried hole-cell parameter), ruling out all `k`-cell RC cycles
 //! (`k >= 1`) statically before Cranelift lowering.
 
+#[path = "trmc_validate/flow.rs"]
+mod flow;
+
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
+use self::flow::analyze_theta_carried_cells;
 use crate::CodegenError;
 
 /// Statically validates that every `BoxAllocZeroed` and `WriteHoleSlot` node in
@@ -112,7 +116,7 @@ fn validate_theta_trmc_body(
         ));
     }
     let (box_nid, box_rid) = facts.box_nodes[0];
-    let deps = compute_carried_cell_deps(zir, theta_body, tb_reg, &facts.hole_params, box_nid);
+    let deps = analyze_theta_carried_cells(zir, theta_body, tb_reg, &facts.hole_params, box_nid)?;
     let unit_slots = validate_box_alloc(zir, box_nid, box_rid, &deps)?;
     for w_nid in &facts.write_nodes {
         validate_write_hole(
@@ -125,123 +129,6 @@ fn validate_theta_trmc_body(
         )?;
     }
     Ok(())
-}
-
-fn compute_carried_cell_deps(
-    zir: &ZirModule,
-    theta_body: RegionId,
-    tb_reg: &zed_zir::Region,
-    hole_params: &FastHashSet<u32>,
-    box_nid: NodeId,
-) -> FastHashSet<ValueId> {
-    let mut can_hold = hole_params.clone();
-    loop {
-        let mut taint = FastHashSet::default();
-        for &p in &can_hold {
-            taint.extend(tb_reg.params.get(p as usize).copied());
-        }
-        taint.extend(zir.node_outputs(box_nid).unwrap_or(&[]).iter().copied());
-        propagate_taint_in_theta(zir, theta_body, &mut taint);
-        let prev = can_hold.len();
-        for (p, &rv) in tb_reg.results.iter().skip(1).enumerate() {
-            if taint.contains(&rv) {
-                can_hold.insert(p as u32);
-            }
-        }
-        if can_hold.len() == prev {
-            break;
-        }
-    }
-    let mut deps = FastHashSet::default();
-    for &p in &can_hold {
-        deps.extend(tb_reg.params.get(p as usize).copied());
-    }
-    propagate_taint_in_theta(zir, theta_body, &mut deps);
-    deps
-}
-
-enum TaintWork {
-    Step(RegionId, usize),
-    FinishGamma(NodeId, zed_zir::IdSpan),
-}
-
-fn propagate_taint_in_theta(
-    zir: &ZirModule,
-    theta_body: RegionId,
-    taint: &mut FastHashSet<ValueId>,
-) {
-    let mut stack = vec![TaintWork::Step(theta_body, 0)];
-    while let Some(frame) = stack.pop() {
-        match frame {
-            TaintWork::FinishGamma(nid, branches) => {
-                let outs = zir.node_outputs(nid).unwrap_or(&[]);
-                for &br in zir.gamma_branches(branches).unwrap_or(&[]) {
-                    let bres = zir.regions.get(br).map_or(&[][..], |r| &r.results);
-                    for (&rv, &out) in bres.iter().zip(outs) {
-                        if taint.contains(&rv) {
-                            taint.insert(out);
-                        }
-                    }
-                }
-            }
-            TaintWork::Step(rid, idx) => step_taint_region(zir, rid, idx, taint, &mut stack),
-        }
-    }
-}
-
-fn step_taint_region(
-    zir: &ZirModule,
-    rid: RegionId,
-    idx: usize,
-    taint: &mut FastHashSet<ValueId>,
-    stack: &mut Vec<TaintWork>,
-) {
-    let (params, nodes) = zir
-        .regions
-        .get(rid)
-        .map_or((&[][..], &[][..]), |r| (&r.params, &r.nodes));
-    for (offset, (nid, node)) in nodes
-        .iter()
-        .enumerate()
-        .skip(idx)
-        .filter_map(|(o, &nid)| zir.nodes.get(nid).map(|n| (o, (nid, n))))
-    {
-        let ins = zir.node_inputs(nid).unwrap_or(&[]);
-        let outs = zir.node_outputs(nid).unwrap_or(&[]);
-        match node.kind {
-            NodeKind::LoadParam { index } => {
-                for (&pv, &out) in params
-                    .get(index as usize)
-                    .iter()
-                    .copied()
-                    .zip(outs.first().iter().copied())
-                {
-                    if taint.contains(&pv) {
-                        taint.insert(out);
-                    }
-                }
-            }
-            NodeKind::Gamma { branches } => {
-                stack.push(TaintWork::Step(rid, offset + 1));
-                stack.push(TaintWork::FinishGamma(nid, branches));
-                for &br in zir.gamma_branches(branches).unwrap_or(&[]) {
-                    let bparams = zir.regions.get(br).map_or(&[][..], |r| &r.params);
-                    for (&bp, &fwd) in bparams.iter().zip(ins.iter().skip(1)) {
-                        if taint.contains(&fwd) {
-                            taint.insert(bp);
-                        }
-                    }
-                    stack.push(TaintWork::Step(br, 0));
-                }
-                break;
-            }
-            _ => {
-                if ins.iter().any(|v| taint.contains(v)) {
-                    taint.extend(outs.iter().copied());
-                }
-            }
-        }
-    }
 }
 
 fn collect_theta_hole_facts(
@@ -437,7 +324,7 @@ fn push_all_child_regions(zir: &ZirModule, kind: NodeKind, out: &mut Vec<RegionI
     }
 }
 
-fn const_val_of(zir: &ZirModule, vid: ValueId) -> Option<&ConstVal> {
+pub(super) fn const_val_of(zir: &ZirModule, vid: ValueId) -> Option<&ConstVal> {
     let ValueOrigin::NodeOutput { node, index: 0 } = zir.values.get(vid)?.origin else {
         return None;
     };
@@ -447,11 +334,11 @@ fn const_val_of(zir: &ZirModule, vid: ValueId) -> Option<&ConstVal> {
     zir.const_val(cid)
 }
 
-fn is_unit_const(zir: &ZirModule, vid: ValueId) -> bool {
+pub(super) fn is_unit_const(zir: &ZirModule, vid: ValueId) -> bool {
     matches!(const_val_of(zir, vid), Some(ConstVal::Unit))
 }
 
-fn bad(msg: &'static str) -> CodegenError {
+pub(super) fn bad(msg: &'static str) -> CodegenError {
     CodegenError::Backend(msg.to_owned())
 }
 

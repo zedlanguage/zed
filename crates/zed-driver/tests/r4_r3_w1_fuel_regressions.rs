@@ -320,3 +320,171 @@ main() -> (int, int, int) = {
         "tuple:(int:15,int:30,int:-3)",
     )
 }
+
+#[test]
+fn r4_r4_u2_non_recursive_patch_and_splice_fuel_require_exhaust_ret() -> TestRes {
+    // Missing `| #fuelExhausted` on non-recursive `@fuel(1)` with `.patch` / `.splice` -> REJECTED!
+    for (label, src) in [
+        (
+            "non_rec_map_patch_missing_exhaust",
+            r#"
+@fuel(1) sneaky_patch() -> int = {
+    m = { 0 -> 1, 1 -> 2 }.patch({ 0 -> #set(10), 1 -> #set(20) });
+    m[0] else #notFound -> 0
+};
+main() -> int = sneaky_patch();
+"#,
+        ),
+        (
+            "non_rec_vec_splice_missing_exhaust",
+            r#"
+@fuel(1) sneaky_splice(a: int, b: int) -> int = {
+    xs = [1, 2].splice({ 0 -> [#set(a)], 1 -> [#set(b)] });
+    xs[0] else #outOfBounds -> 0
+};
+main() -> int = sneaky_splice(10, 20);
+"#,
+        ),
+    ] {
+        let unit = compile_source(label, src, CompileConfig::default())?;
+        assert!(unit.has_errors(), "{label}: expected E_INVALID_FUEL");
+        let codes: Vec<&str> = unit
+            .diagnostics
+            .as_slice()
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect();
+        assert!(
+            codes.contains(&"E_INVALID_FUEL"),
+            "{label}: expected E_INVALID_FUEL, got {codes:?}"
+        );
+    }
+
+    // Positive control: explicit `| #fuelExhausted` passes typecheck AND matches across all 4 tiers!
+    assert_4way(
+        "non_rec_patch_splice_with_exhaust_ret_4way",
+        r#"
+@fuel(1) ok_patch(a: int, b: int, c: int) -> int | #fuelExhausted = {
+    m = { 0 -> 1, 1 -> 2, 2 -> 3 }.patch({ 0 -> #set(a), 1 -> #set(b), 2 -> #set(c) });
+    m[0] else #notFound -> 0
+};
+@fuel(1) ok_splice(a: int, b: int) -> int | #fuelExhausted = {
+    xs = [1, 2].splice({ 0 -> [#set(a)], 1 -> [#set(b)] });
+    xs[0] else #outOfBounds -> 0
+};
+main() -> (int, int) = (
+    ok_patch(10, 20, 30) else #fuelExhausted -> -11,
+    ok_splice(10, 20) else #fuelExhausted -> -22,
+);
+"#,
+        "tuple:(int:-11,int:-22)",
+    )
+}
+
+#[test]
+fn r4_r4_u4_stage_reverify_downgrades_callee_and_dependent_when_uncertified_caller_violates()
+-> TestRes {
+    // `g(n: int[0..])` relies on `n >= 0` (`n == 0` base), `wrap()` calls `g(5)` (proved total),
+    // and `rogue()` is stripped of its cert and mutated to call `g(-1)`:
+    // `reverify_rec_effects_against_zir` MUST downgrade BOTH `g` and its dependent `wrap`!
+    let src = r#"
+g(n: int[0..]) -> int = if n == 0 { 0 } else { g(n - 1) };
+wrap() -> int = g(5);
+rogue() -> int = g(99);
+main() -> int = wrap() + rogue();
+"#;
+    let mut interner = zed_intern::Interner::new();
+    let mut staged = zed_stage::compile_unit_interleaved(
+        zed_span::FileId(0),
+        src,
+        &mut interner,
+        zed_stage::StageLimits::default(),
+    )?;
+    let mut elab = staged.elaborated.take().ok_or("expected elaborated ZIR")?;
+    let def_by_name = |want: &str| -> Option<zed_resolve::DefId> {
+        staged
+            .rec_effects
+            .defs
+            .values()
+            .find(|e| interner.resolve(e.name) == Some(want))
+            .map(|e| e.def_id)
+    };
+    let g_def = def_by_name("g").ok_or("missing g def")?;
+    let wrap_def = def_by_name("wrap").ok_or("missing wrap def")?;
+    let rogue_def = def_by_name("rogue").ok_or("missing rogue def")?;
+    assert!(staged.rec_effects.is_verified_always_ends(g_def));
+    assert!(staged.rec_effects.is_verified_always_ends(wrap_def));
+    for scc in &mut staged.rec_effects.sccs {
+        if scc.members.contains(&rogue_def) {
+            scc.encoded_cert = None;
+            scc.cert = None;
+        }
+    }
+    let mut flipped = 0usize;
+    for (_, cv) in elab.module.consts.iter_enumerated_mut() {
+        if let zed_zir::ConstVal::Int(n) = cv
+            && *n == zed_num::Int::from(99)
+        {
+            *n = zed_num::Int::from(-1);
+            flipped += 1;
+        }
+    }
+    assert_eq!(flipped, 1);
+    let down = zed_stage::rec_effects::reverify_rec_effects_against_zir(
+        &mut staged.rec_effects,
+        &elab.module,
+        &elab.func_ids,
+        &mut staged.typed,
+        &interner,
+    );
+    assert!(
+        down >= 2,
+        "expected both `g` and dependent `wrap` downgraded, got {down}"
+    );
+    assert!(!staged.rec_effects.is_verified_always_ends(g_def));
+    assert!(!staged.rec_effects.is_verified_always_ends(wrap_def));
+    assert!(matches!(
+        staged.rec_effects.get(g_def).map(|e| &e.ending),
+        Some(zed_stage::PublishedEndingVerdict::Unproved { .. })
+    ));
+    assert!(matches!(
+        staged.rec_effects.get(wrap_def).map(|e| &e.ending),
+        Some(zed_stage::PublishedEndingVerdict::Unproved { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn r4_r4_u3_loop_frames_whole_hub_and_field_lookback_widening() -> TestRes {
+    // Non-scaling test exercising both `match_frames_field_access` (`sim::frames[t - 1].v0`)
+    // and cyclic whole-frame `frame_hub` wake-up (`local f = sim::frames[t - 1]`) during widening.
+    let src = r#"
+whole_and_field() -> int = {
+    sim = loop t {
+        while t < 4;
+        initial v0 = 0;
+        initial v1 = 1;
+        local f = sim::frames[t - 1];
+        local f2 = sim::frames[t - 1];
+        v0' = if t == 0 { true } else { f.v0 };
+        v1' = v1 + sim::frames[t - 1].v1 + (f2.v1 - f2.v1);
+    };
+    ro = loop t {
+        while t < 3;
+        initial x = 1;
+        x' = x + 1;
+        local snap = ro::frames[t - 1];
+        local _ = snap.x;
+    };
+    sim.v1 + ro.x
+};
+main() -> int = whole_and_field();
+"#;
+    let unit = compile_source("r4_r4_u3_frames_hub", src, CompileConfig::default())?;
+    assert!(
+        !unit.has_errors(),
+        "unexpected errors: {:?}",
+        unit.diagnostics.as_slice()
+    );
+    Ok(())
+}

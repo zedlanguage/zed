@@ -418,7 +418,101 @@ fn loop_carrier_chain_and_ring_pmu_scaling() -> TestRes {
         },
     )?;
     assert_preferred(&r_ring)?;
+
+    // `R4-R4-U3` (`C1`): `n` independent self-dependent cyclic carriers must scale linearly
+    // in both instructions and heap bytes (shared per-loop `SccScratch`).
+    let r_indep_cyclic = check_scaling_fresh(
+        "loop_independent_cyclic_carriers_256_to_2048",
+        256,
+        3,
+        build_independent_cyclic_carriers_fixture,
+        |mut fx| {
+            let typed = check_unit(
+                &fx.parsed.arena,
+                &fx.parsed.top_decls,
+                &fx.resolved,
+                &mut fx.interner,
+                Some(&fx.src),
+            );
+            assert!(!typed.has_errors(), "{:?}", typed.diags.as_slice());
+            black_box((fx, typed))
+        },
+    )?;
+    assert_preferred(&r_indep_cyclic)?;
+
+    // `R4-R4-U3` (`O-B4`): `n` statements reading `sim::frames[t - 1].v{i}` AND whole-frame
+    // `sim::frames[t - 1]` routed via synthetic `frame_hub` must scale linearly (`<= 9.0x`).
+    let r_frames_field = check_scaling_fresh(
+        "loop_frames_field_lookback_128_to_1024",
+        128,
+        3,
+        |n| build_frames_lookback_fixture(n, false),
+        |mut fx| {
+            let typed = check_unit(
+                &fx.parsed.arena,
+                &fx.parsed.top_decls,
+                &fx.resolved,
+                &mut fx.interner,
+                Some(&fx.src),
+            );
+            assert!(!typed.has_errors(), "{:?}", typed.diags.as_slice());
+            black_box((fx, typed))
+        },
+    )?;
+    assert_preferred(&r_frames_field)?;
+
+    let r_frames_whole = check_scaling_fresh(
+        "loop_frames_whole_hub_lookback_128_to_1024",
+        128,
+        3,
+        |n| build_frames_lookback_fixture(n, true),
+        |mut fx| {
+            let typed = check_unit(
+                &fx.parsed.arena,
+                &fx.parsed.top_decls,
+                &fx.resolved,
+                &mut fx.interner,
+                Some(&fx.src),
+            );
+            assert!(!typed.has_errors(), "{:?}", typed.diags.as_slice());
+            black_box((fx, typed))
+        },
+    )?;
+    assert_preferred(&r_frames_whole)?;
     Ok(())
+}
+
+fn build_independent_cyclic_carriers_fixture(n: usize) -> PreparedUnit {
+    let mut src = String::with_capacity(n * 42 + 128);
+    src.push_str("indep_cyc() = {\n\tsim = loop t {\n\t\twhile t < 4;\n");
+    for i in 0..n {
+        let _ = writeln!(src, "\t\tinitial v{i} = 1;");
+    }
+    for i in 0..n {
+        let _ = writeln!(src, "\t\tv{i}' = v{i} * 2;");
+    }
+    let last = n - 1;
+    let _ = write!(src, "\t}};\n\tsim.v{last}\n}};\n");
+    prepare_unit(src)
+}
+
+fn build_frames_lookback_fixture(n: usize, whole_frame: bool) -> PreparedUnit {
+    let mut src = String::with_capacity(n * 64 + 160);
+    src.push_str("lb_frames() = {\n\tsim = loop t {\n\t\twhile t < 4;\n");
+    for i in 0..n {
+        let _ = writeln!(src, "\t\tinitial v{i} = 1;");
+    }
+    for i in 0..n {
+        if whole_frame {
+            let _ = writeln!(src, "\t\tlocal f{i} = sim::frames[t - 1];");
+            let _ = writeln!(src, "\t\tv{i}' = v{i} + f{i}.v{i};");
+        } else {
+            let _ = writeln!(src, "\t\tv{i}' = v{i} + sim::frames[t - 1].v{i};");
+        }
+    }
+    let last = n - 1;
+    let _ = write!(src, "\t}};\n\tsim.v{last}\n}};\n");
+    prepare_unit(src)
 }
 
 #[test]

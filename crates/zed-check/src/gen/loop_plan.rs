@@ -113,6 +113,7 @@ fn collect_lookback_reads(
     flow: &LoopFlowAnalysis,
     reads_by_var: &mut FastHashMap<SymId, Vec<SelfRead1D>>,
 ) {
+    let mut seen_whole_ranges: FastHashSet<(i64, i64)> = FastHashSet::default();
     for lb in &state.summary.frame_lookbacks {
         if state.loop_name.is_some() && lb.loop_name != state.loop_name {
             continue;
@@ -127,40 +128,38 @@ fn collect_lookback_reads(
             );
             continue;
         };
-        match classify_relative_offset_typed(env, inputs, idx_expr, state.step_var) {
-            RelativeOffset::NegativeLookback(k) => {
-                push_lookback_targets(state, flow, lb.expr, (-k, -1), lb.span, reads_by_var);
-            }
-            RelativeOffset::BoundedDynamicLookback { upper } => {
-                push_lookback_targets(state, flow, lb.expr, (-upper, -1), lb.span, reads_by_var);
-            }
-            RelativeOffset::Constant(c) if c < 0 => {
-                push_lookback_targets(state, flow, lb.expr, (c, c), lb.span, reads_by_var);
-            }
-            RelativeOffset::ZeroOffset => emit_gen_error(
-                env,
+        let res = match classify_relative_offset_typed(env, inputs, idx_expr, state.step_var) {
+            RelativeOffset::NegativeLookback(k) => Ok((-k, -1)),
+            RelativeOffset::BoundedDynamicLookback { upper } => Ok((-upper, -1)),
+            RelativeOffset::Constant(c) if c < 0 => Ok((c, c)),
+            RelativeOffset::ZeroOffset => Err((
                 E_GEN_SELF_CYCLE,
-                lb.span,
-                "same-step intra-loop frame read (`::frames[t]`) is forbidden".to_owned(),
-            ),
-            RelativeOffset::ForwardRead(_) | RelativeOffset::Constant(_) => emit_gen_error(
-                env,
+                "same-step intra-loop frame read (`::frames[t]`) is forbidden",
+            )),
+            RelativeOffset::ForwardRead(_) | RelativeOffset::Constant(_) => Err((
                 E_GEN_FORWARD_READ,
-                lb.span,
-                "intra-loop frame lookback must target a strictly prior step (`< t`)".to_owned(),
-            ),
-            RelativeOffset::Unrelated => emit_gen_error(
-                env,
+                "intra-loop frame lookback must target a strictly prior step (`< t`)",
+            )),
+            RelativeOffset::Unrelated => Err((
                 E_GEN_UNVERSIONED_SELF_READ,
-                lb.span,
-                "unversioned dynamic frame lookback requires a proved `t - k` (`k : int[1..=W]`) offset".to_owned(),
-            ),
-            RelativeOffset::UnboundedLookback => emit_gen_error(
-                env,
+                "unversioned dynamic frame lookback requires a proved `t - k` (`k : int[1..=W]`) offset",
+            )),
+            RelativeOffset::UnboundedLookback => Err((
                 E_GEN_UNBOUNDED_LOOKBACK,
+                "unbounded data-dependent frame lookback requires `k : int[1..=W]`",
+            )),
+        };
+        match res {
+            Ok(range) => push_lookback_targets(
+                state,
+                flow,
+                lb.expr,
+                range,
                 lb.span,
-                "unbounded data-dependent frame lookback requires `k : int[1..=W]`".to_owned(),
+                reads_by_var,
+                &mut seen_whole_ranges,
             ),
+            Err((code, msg)) => emit_gen_error(env, code, lb.span, msg.to_owned()),
         }
     }
 }
@@ -172,6 +171,7 @@ fn push_lookback_targets(
     range: (i64, i64),
     span: Span,
     reads_by_var: &mut FastHashMap<SymId, Vec<SelfRead1D>>,
+    seen_whole_ranges: &mut FastHashSet<(i64, i64)>,
 ) {
     if let Some(&field) = flow.lookback_fields.get(&lb_expr) {
         reads_by_var.entry(field).or_default().push(SelfRead1D {
@@ -180,6 +180,9 @@ fn push_lookback_targets(
             span,
             reason: BoundaryReadReason::ExplicitRead,
         });
+        return;
+    }
+    if !seen_whole_ranges.insert(range) {
         return;
     }
     for &var in &state.summary.gen_vars {

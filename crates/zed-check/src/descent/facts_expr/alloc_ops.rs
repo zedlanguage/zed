@@ -97,6 +97,16 @@ pub(super) const fn is_heap_allocating_coll_op(op: CollectionOp) -> bool {
     )
 }
 
+pub(super) const fn is_patch_or_splice_coll_op(op: CollectionOp) -> bool {
+    matches!(
+        op,
+        CollectionOp::MapPatch { .. }
+            | CollectionOp::ArrayPatch { .. }
+            | CollectionOp::ArraySplice { .. }
+            | CollectionOp::FnPatch { .. }
+    )
+}
+
 pub(super) fn collect_bind_names(
     targets: &[zed_syntax::ast::BindTarget],
 ) -> Vec<zed_intern::SymId> {

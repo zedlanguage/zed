@@ -29,6 +29,7 @@ pub(crate) struct FnBodyAnalysis {
     pub(crate) external_callees: Vec<DefId>,
     pub(crate) loop_exprs: Vec<ExprId>,
     pub(crate) for_exprs: Vec<ExprId>,
+    pub(crate) has_patch_or_splice: bool,
     pub(crate) finite_combinators: usize,
     pub(crate) has_non_finite_combinator: bool,
     pub(crate) has_heap_alloc: bool,

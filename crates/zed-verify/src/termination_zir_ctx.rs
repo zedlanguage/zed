@@ -10,8 +10,8 @@ use crate::termination::{
     VerifiedTerminationReport, verify_termination_cert,
 };
 use crate::termination_zir_bounds::{
-    ParamBoundReq, ResolvedSccBounds, collect_member_required_bounds, resolve_inductive_bounds,
-    verify_member_ext_callees,
+    ParamBoundReq, ResolvedSccBounds, collect_member_required_bounds,
+    find_uncertified_bound_violations, resolve_inductive_bounds, verify_member_ext_callees,
 };
 use crate::termination_zir_edges::verify_call_edges_against_zir;
 use crate::termination_zir_theta_check::verify_proof_thetas;
@@ -70,6 +70,11 @@ impl VerifiedCalleeContext {
             .get(&fid)
             .or_else(|| self.bounds_by_name.get(name))
             .map_or(&[][..], Vec::as_slice)
+    }
+
+    pub(crate) fn has_any_bounds(&self) -> bool {
+        self.bounds_by_func.values().any(|v| !v.is_empty())
+            || self.bounds_by_name.values().any(|v| !v.is_empty())
     }
 
     fn insert_func_bounds(&mut self, fid: FuncId, reqs: Vec<ParamBoundReq>) {
@@ -131,6 +136,11 @@ impl<'a> ZirTerminationContext<'a> {
 
     /// Verifies `cert` against this pre-validated ZIR module using name binding
     /// (rejecting duplicate function names fail-closed in both declaration orders).
+    ///
+    /// Note: single-certificate verification without a caller context (`callees = None`)
+    /// is conditional on every caller in the module satisfying the callee's declared
+    /// parameter `EdgeFact` bounds; use [`verify_termination_certs_against_zir`] or
+    /// [`Self::find_uncertified_caller_bound_violations`] for whole-module soundness.
     ///
     /// # Errors
     /// Returns [`TerminationVerifyError`] on any invalid obligation or ZIR mismatch.
@@ -232,6 +242,19 @@ impl<'a> ZirTerminationContext<'a> {
             callees.insert_func_bounds(fid, reqs);
         }
         Ok(rep)
+    }
+
+    /// Scans every function in `self.module` outside `certified_fids` (including
+    /// nested `Lambda` bodies) and returns all verified callee [`FuncId`]s whose
+    /// recorded proof-used parameter bounds are violated by an uncertified caller
+    /// (`R4-R4-U4`).
+    #[must_use]
+    pub fn find_uncertified_caller_bound_violations(
+        &self,
+        certified_fids: &FastHashSet<FuncId>,
+        callees: &VerifiedCalleeContext,
+    ) -> FastHashSet<FuncId> {
+        find_uncertified_bound_violations(self.module, self.interner, certified_fids, callees)
     }
 
     fn verify_cert_internal(
@@ -404,6 +427,11 @@ impl<'a> ZirTerminationContext<'a> {
 /// flag, loop/combinator claim, structural subterm claim, and Farkas premise
 /// directly against `module`.
 ///
+/// Note: this single-certificate entry point runs with `callees = None`, so any
+/// proof-used parameter `EdgeFact` bounds are conditional on callers satisfying
+/// them. Use [`verify_termination_certs_against_zir`] for whole-module checking
+/// across both certified and uncertified callers.
+///
 /// # Errors
 /// Returns [`TerminationVerifyError`] on any invalid certificate obligation or
 /// any discrepancy between `cert` and `module`.
@@ -417,11 +445,13 @@ pub fn verify_termination_cert_against_zir(
 
 /// Batch-verifies `certs` in callee-first order against a single [`ZirModule`],
 /// validating and indexing `module` ONCE (`O(V + E + |certs|)`) and threading
-/// verified callee facts across SCCs.
+/// verified callee facts across SCCs, then verifying all uncertified callers
+/// (including nested `Lambda` bodies) against recorded proof-used parameter bounds.
 ///
 /// # Errors
 /// Returns [`TerminationVerifyError`] on the first invalid certificate, ZIR
-/// mismatch, duplicate function name, or cross-SCC callee disagreement.
+/// mismatch, duplicate function name, cross-SCC callee disagreement, or
+/// uncertified caller violating a callee's proof-used parameter bounds.
 pub fn verify_termination_certs_against_zir(
     certs: &[TerminationCert],
     module: &ZirModule,
@@ -429,9 +459,12 @@ pub fn verify_termination_certs_against_zir(
 ) -> Result<Vec<VerifiedTerminationReport>, TerminationVerifyError> {
     let ctx = ZirTerminationContext::new(module, interner)?;
     let mut callees = VerifiedCalleeContext::new();
+    let mut certified_fids = FastHashSet::default();
     let mut reports = Vec::with_capacity(certs.len());
     for cert in certs {
-        let (rep, _, member_reqs) = ctx.verify_cert_internal(cert, None, Some(&callees), None)?;
+        let (rep, fids, member_reqs) =
+            ctx.verify_cert_internal(cert, None, Some(&callees), None)?;
+        certified_fids.extend(fids);
         let info = VerifiedCalleeInfo {
             is_proved_total: rep.verified_always_ends,
             static_bytes: rep.verified_static_bytes,
@@ -441,6 +474,14 @@ pub fn verify_termination_certs_against_zir(
             callees.insert_name_bounds(m.name.as_str(), reqs);
         }
         reports.push(rep);
+    }
+    if !ctx
+        .find_uncertified_caller_bound_violations(&certified_fids, &callees)
+        .is_empty()
+    {
+        return Err(TerminationVerifyError::ZirBindingMismatch {
+            detail: "uncertified caller argument does not satisfy callee's proved parameter bounds",
+        });
     }
     Ok(reports)
 }

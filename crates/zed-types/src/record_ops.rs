@@ -21,38 +21,44 @@ pub fn record_field_type(arena: &mut TypeArena, root: TypeId, field: SymId) -> O
     }
     let mut work = vec![Step::Enter(root)];
     let mut vals: Vec<Option<TypeId>> = Vec::new();
+    let never = arena.never;
     while let Some(step) = work.pop() {
         match step {
-            Step::Enter(id) => match arena.get(id)?.clone() {
-                TypeNode::Record(rec) => vals.push(rec.field(field)),
-                TypeNode::Union(arms) => {
-                    let live: Vec<TypeId> =
-                        arms.iter().copied().filter(|&a| a != arena.never).collect();
-                    if live.is_empty() {
-                        vals.push(None);
-                    } else {
-                        work.push(Step::FinishUnion(live.len()));
-                        for a in live.into_iter().rev() {
+            Step::Enter(id) => {
+                let mut is_mu = false;
+                match arena.get(id)? {
+                    TypeNode::Record(rec) => vals.push(rec.field(field)),
+                    TypeNode::Union(arms) => {
+                        let live_len = arms.iter().filter(|&&a| a != never).count();
+                        if live_len == 0 {
+                            vals.push(None);
+                        } else {
+                            work.push(Step::FinishUnion(live_len));
+                            for &a in arms.iter().rev() {
+                                if a != never {
+                                    work.push(Step::Enter(a));
+                                }
+                            }
+                        }
+                    }
+                    TypeNode::Inter(arms) => {
+                        work.push(Step::FinishInter(arms.len()));
+                        for &a in arms.iter().rev() {
                             work.push(Step::Enter(a));
                         }
                     }
+                    TypeNode::Diff(lhs, _) => work.push(Step::Enter(*lhs)),
+                    TypeNode::Mu { .. } => is_mu = true,
+                    _ => vals.push(None),
                 }
-                TypeNode::Inter(arms) => {
-                    work.push(Step::FinishInter(arms.len()));
-                    for &a in arms.iter().rev() {
-                        work.push(Step::Enter(a));
-                    }
-                }
-                TypeNode::Diff(lhs, _) => work.push(Step::Enter(lhs)),
-                TypeNode::Mu { .. } => {
+                if is_mu {
                     if let Some(unfolded) = arena.unfolded_mu(id) {
                         work.push(Step::Enter(unfolded));
                     } else {
                         vals.push(None);
                     }
                 }
-                _ => vals.push(None),
-            },
+            }
             Step::FinishUnion(n) => {
                 let start = vals.len().saturating_sub(n);
                 let mut parts = Vec::with_capacity(n);

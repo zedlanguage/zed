@@ -234,7 +234,8 @@ fn decide_ending_verdict(
         let consumes_fuel = is_recursive_scc
             || !scc_graphs.is_empty()
             || !member.analysis.loop_exprs.is_empty()
-            || !member.analysis.for_exprs.is_empty();
+            || !member.analysis.for_exprs.is_empty()
+            || member.analysis.has_patch_or_splice;
         check_fuel_return_type(env, member, atom, consumes_fuel);
         if member.annots.is_total
             && let Some(early) =

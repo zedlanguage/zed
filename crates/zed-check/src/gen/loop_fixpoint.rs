@@ -12,22 +12,21 @@ mod deps;
 
 use std::collections::VecDeque;
 
-use zed_ds::{DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
+use zed_ds::{NodeId as DsNodeId, tarjan_scc};
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
-use zed_span::Span;
-use zed_syntax::ast::{AstArena, Stmt, StmtId};
 use zed_types::{TypeId, is_subtype};
 
-use self::deps::{LoopDepGraph, build_loop_dep_graph};
+use self::deps::{
+    LoopDepGraph, build_loop_dep_graph, build_scc_digraph, eval_single_body_stmt,
+    snapshot_local_types,
+};
 use crate::env::TypeEnv;
 use crate::gen_check::loop_init::build_prelim_frame_ty;
 use crate::gen_check::loop_plan::collect_all_gen_var_types;
 use crate::gen_check::state::{GenFrame, LoopBodyState};
 use crate::gen_check::widen::{resolve_gen_update_type, widen_gen_carrier};
-use crate::infer::{CallableFrame, CheckInputs, CheckMode, FnContext, Step, check_expr_iter};
-use crate::infer_ctrl::bind_targets_to_type;
-use crate::ty_lower::lower_type;
+use crate::infer::{CallableFrame, CheckInputs, FnContext, Step};
 
 struct FixpointRun<'a> {
     state: &'a LoopBodyState,
@@ -36,6 +35,14 @@ struct FixpointRun<'a> {
     carriers: FastHashMap<SymId, TypeId>,
     widen_rounds: Vec<u8>,
     frame_dirty: bool,
+}
+
+/// Per-statement worklist scratch shared by all cyclic SCCs of one loop, so a
+/// loop with `n` independent cyclic carriers allocates `O(n)` rather than `O(n^2)`.
+struct SccScratch {
+    in_comp: Vec<bool>,
+    in_q: Vec<bool>,
+    eval_counts: Vec<u8>,
 }
 
 /// Pre-converges `state.cur_carriers` to a sound post-fixpoint in `O(|body|)`
@@ -74,11 +81,16 @@ pub(super) fn preconverge_loop_carriers(
         frame_dirty: false,
     };
 
+    let mut scratch = SccScratch {
+        in_comp: vec![false; dep.stmts.len()],
+        in_q: vec![false; dep.stmts.len()],
+        eval_counts: vec![0u8; dep.stmts.len()],
+    };
     for comp in &sccs.components {
         if comp.len() == 1 && !graph.successors(comp[0]).contains(&comp[0]) {
             run_singleton_scc(env, inputs, &mut run, comp[0].index());
         } else {
-            run_cyclic_scc(env, inputs, &mut run, comp);
+            run_cyclic_scc(env, inputs, &mut run, comp, &mut scratch);
         }
     }
 
@@ -89,35 +101,6 @@ pub(super) fn preconverge_loop_carriers(
     env.rollback_tx(pre_mark);
     env.gen_plans.rollback_trial_log(pre_gen_log);
     commit_preconverged_carriers(env, state, &run.carriers);
-}
-
-fn build_scc_digraph(dep: &LoopDepGraph, state: &LoopBodyState) -> zed_ds::DiGraph {
-    let n_stmts = dep.stmts.len();
-    let n_vars = state.summary.gen_vars.len();
-    let mut builder = DiGraphBuilder::with_nodes(n_stmts + n_vars);
-    for s_idx in 0..n_stmts {
-        let s_node = DsNodeId(u32::try_from(s_idx).unwrap_or(u32::MAX));
-        for &v_idx in &dep.stmt_reads_gen[s_idx] {
-            let v_node = DsNodeId(u32::try_from(n_stmts + v_idx).unwrap_or(u32::MAX));
-            builder.add_edge(s_node, v_node);
-        }
-        for &lsym in &dep.stmt_reads_local[s_idx] {
-            if let Some(&def_s) = dep.local_def_stmt.get(&lsym)
-                && def_s != s_idx
-            {
-                let d_node = DsNodeId(u32::try_from(def_s).unwrap_or(u32::MAX));
-                builder.add_edge(s_node, d_node);
-            }
-        }
-        for &v_idx in &dep.stmt_writes_gen[s_idx] {
-            let gv = state.summary.gen_vars[v_idx];
-            if !state.declared_var_tys.contains_key(&gv) {
-                let v_node = DsNodeId(u32::try_from(n_stmts + v_idx).unwrap_or(u32::MAX));
-                builder.add_edge(v_node, s_node);
-            }
-        }
-    }
-    builder.build()
 }
 
 fn commit_preconverged_carriers(
@@ -152,12 +135,15 @@ fn run_singleton_scc(
 ) {
     let n_stmts = run.dep.stmts.len();
     if node_idx < n_stmts {
-        maybe_refresh_frame(env, run, run.dep.stmt_has_lookback[node_idx]);
+        let saved_frame = install_stmt_frame(env, run, node_idx, true);
         eval_single_body_stmt(env, inputs, run.fn_ctx, run.dep.stmts[node_idx]);
+        restore_stmt_frame(env, saved_frame);
         return;
     }
     let v_idx = node_idx - n_stmts;
-    let gv = run.state.summary.gen_vars[v_idx];
+    let Some(&gv) = run.state.summary.gen_vars.get(v_idx) else {
+        return;
+    };
     if run.state.declared_var_tys.contains_key(&gv) {
         return;
     }
@@ -182,9 +168,14 @@ fn run_cyclic_scc(
     inputs: &CheckInputs<'_>,
     run: &mut FixpointRun<'_>,
     comp: &[DsNodeId],
+    scratch: &mut SccScratch,
 ) {
     let n_stmts = run.dep.stmts.len();
-    let mut in_comp = vec![false; n_stmts];
+    let SccScratch {
+        in_comp,
+        in_q,
+        eval_counts,
+    } = scratch;
     let mut comp_stmts = Vec::new();
     for &n in comp {
         let idx = n.index();
@@ -194,14 +185,13 @@ fn run_cyclic_scc(
         }
     }
     comp_stmts.sort_unstable();
-    let mut in_q = vec![false; n_stmts];
-    let mut eval_counts = vec![0u8; n_stmts];
     let mut queue: VecDeque<usize> = VecDeque::with_capacity(comp_stmts.len());
-    for s_idx in comp_stmts {
+    for &s_idx in &comp_stmts {
         in_q[s_idx] = true;
         queue.push_back(s_idx);
     }
 
+    let mut frame_hub_pending = false;
     while let Some(s_idx) = queue.pop_front() {
         in_q[s_idx] = false;
         let eval_no = eval_counts[s_idx];
@@ -212,11 +202,28 @@ fn run_cyclic_scc(
             run,
             s_idx,
             eval_no,
-            &in_comp,
-            &eval_counts,
-            &mut in_q,
+            in_comp,
+            eval_counts,
+            in_q,
             &mut queue,
+            &mut frame_hub_pending,
         );
+        if queue.is_empty() && frame_hub_pending {
+            frame_hub_pending = false;
+            if !run.dep.whole_frame_stmts.is_empty() {
+                maybe_refresh_frame(env, run, true);
+            }
+            for &wf_s in &run.dep.whole_frame_stmts {
+                if in_comp[wf_s] && !in_q[wf_s] && eval_counts[wf_s] < 4 {
+                    in_q[wf_s] = true;
+                    queue.push_back(wf_s);
+                }
+            }
+        }
+    }
+    for s_idx in comp_stmts {
+        in_comp[s_idx] = false;
+        eval_counts[s_idx] = 0;
     }
 }
 
@@ -234,12 +241,14 @@ fn step_cyclic_stmt(
     eval_counts: &[u8],
     in_q: &mut [bool],
     queue: &mut VecDeque<usize>,
+    frame_hub_pending: &mut bool,
 ) {
     let sid = run.dep.stmts[s_idx];
     let locals = &run.dep.stmt_defs_local[s_idx];
     let prev_locals = snapshot_local_types(env, inputs.ast, sid, locals);
-    maybe_refresh_frame(env, run, run.dep.stmt_has_lookback[s_idx]);
+    let saved_frame = install_stmt_frame(env, run, s_idx, false);
     eval_single_body_stmt(env, inputs, run.fn_ctx, sid);
+    restore_stmt_frame(env, saved_frame);
 
     if snapshot_local_types(env, inputs.ast, sid, locals) != prev_locals {
         for &c_s in &run.dep.consumers_of_stmt[s_idx] {
@@ -276,6 +285,7 @@ fn step_cyclic_stmt(
                 bind_carrier_defs(env, run.state, gv, ty);
             }
             run.frame_dirty = true;
+            *frame_hub_pending = true;
             for &c_s in &run.dep.consumers_of_var[v_idx] {
                 if in_comp[c_s] && !in_q[c_s] {
                     in_q[c_s] = true;
@@ -323,6 +333,45 @@ fn widen_one_carrier(
     true
 }
 
+fn install_stmt_frame(
+    env: &mut TypeEnv,
+    run: &mut FixpointRun<'_>,
+    s_idx: usize,
+    allow_full_refresh: bool,
+) -> Option<TypeId> {
+    if !run.dep.stmt_has_lookback[s_idx] {
+        return None;
+    }
+    if run.dep.stmt_reads_whole_frame[s_idx] {
+        if allow_full_refresh {
+            maybe_refresh_frame(env, run, true);
+        }
+        return None;
+    }
+    let fields: Vec<(SymId, TypeId)> = run.dep.stmt_reads_gen[s_idx]
+        .iter()
+        .map(|&v_idx| {
+            let gv = run.state.summary.gen_vars[v_idx];
+            let ty = run.carriers.get(&gv).copied().unwrap_or(env.arena.any);
+            (gv, ty)
+        })
+        .collect();
+    let narrow_frame = env.arena.closed_record(fields);
+    env.gen_plans.active_loops.last_mut().map(|ctx| {
+        let prev = ctx.frame_ty;
+        ctx.frame_ty = narrow_frame;
+        prev
+    })
+}
+
+fn restore_stmt_frame(env: &mut TypeEnv, saved: Option<TypeId>) {
+    if let Some(prev) = saved
+        && let Some(ctx) = env.gen_plans.active_loops.last_mut()
+    {
+        ctx.frame_ty = prev;
+    }
+}
+
 fn maybe_refresh_frame(env: &mut TypeEnv, run: &mut FixpointRun<'_>, needs_frame: bool) {
     if needs_frame && run.frame_dirty {
         let next_frame =
@@ -340,65 +389,6 @@ fn bind_carrier_defs(env: &mut TypeEnv, state: &LoopBodyState, gv: SymId, ty: Ty
             env.set_def_type(def_id, ty);
             env.bind_scope_sym(gv, def_id);
         }
-    }
-}
-
-fn snapshot_local_types(
-    env: &TypeEnv,
-    ast: &AstArena,
-    sid: StmtId,
-    locals: &[SymId],
-) -> Vec<Option<TypeId>> {
-    if locals.is_empty() {
-        return Vec::new();
-    }
-    let span = ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
-    locals
-        .iter()
-        .map(|&sym| {
-            env.binder_def(sym, span)
-                .and_then(|d| env.def_types.get(d).copied())
-        })
-        .collect()
-}
-
-fn eval_single_body_stmt(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    fn_ctx: FnContext,
-    sid: StmtId,
-) {
-    let Some(stmt) = inputs.ast.stmt(sid) else {
-        return;
-    };
-    let span = inputs.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
-    match stmt {
-        Stmt::Bind {
-            targets, ty, value, ..
-        } => {
-            let lowered =
-                ty.map(|tid| lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid));
-            let mode = lowered.map_or(CheckMode::Synth, CheckMode::Check);
-            let val_ty = check_expr_iter(env, inputs, *value, mode, fn_ctx);
-            bind_targets_to_type(
-                env,
-                inputs,
-                targets,
-                lowered.unwrap_or(val_ty),
-                Some(*value),
-                span,
-            );
-        }
-        Stmt::Push { target, value } => {
-            for &k in &target.keys {
-                let _ = check_expr_iter(env, inputs, k, CheckMode::Synth, fn_ctx);
-            }
-            let _ = check_expr_iter(env, inputs, *value, CheckMode::Synth, fn_ctx);
-        }
-        Stmt::Expr(e) => {
-            let _ = check_expr_iter(env, inputs, *e, CheckMode::Synth, fn_ctx);
-        }
-        _ => {}
     }
 }
 
