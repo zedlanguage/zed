@@ -8,7 +8,7 @@ use zed_ds::{BitSet, DenseMap, Id};
 use crate::ddg_rank::{DdgEdgeRank, ValueDdgRank, VersionRank};
 use crate::error::ZirError;
 use crate::frames_validate::validate_frame_window_plan_structural;
-use crate::ir::{ValueId, ZirModule};
+use crate::ir::{NodeKind, ValueId, ZirModule};
 use crate::patch_dynamic::DynamicPatchSpec;
 use crate::patch_validate::{validate_patch_plan, validate_splice_plan};
 use crate::stream_ir_validate::validate_stream_plan;
@@ -60,9 +60,13 @@ pub(crate) fn check_ddg_ranks(
     }
 
     for entry in &module.ddg_ranks {
-        if let Some(src) = entry.source
-            && let Some(&src_rank) = rank_by_val.get(src)
-        {
+        if let Some(src) = entry.source {
+            let Some(&src_rank) = rank_by_val.get(src) else {
+                return Err(ZirError::InvalidDdgRank {
+                    value: entry.value,
+                    reason: "DDG rank source value must carry a DDG rank",
+                });
+            };
             if let DdgEdgeRank::Tier2VersionedRead { ver_epoch } = entry.edge_rank
                 && src_rank.epoch != ver_epoch
             {
@@ -79,7 +83,81 @@ pub(crate) fn check_ddg_ranks(
             }
         }
     }
+    check_operand_rank_order(module, &rank_by_val)?;
     Ok(rank_by_val)
+}
+
+fn check_operand_rank_order(
+    module: &ZirModule,
+    rank_by_val: &DenseMap<ValueId, VersionRank>,
+) -> Result<(), ZirError> {
+    for (nid, node) in module.nodes.iter_enumerated() {
+        let mut latest_in = module
+            .node_inputs(nid)
+            .into_iter()
+            .flatten()
+            .filter_map(|&v| rank_by_val.get(v).copied())
+            .max();
+        latest_in = max_child_result_rank(module, node.kind, rank_by_val, latest_in);
+        let Some(in_rank) = latest_in else {
+            continue;
+        };
+        for &out in module.node_outputs(nid).into_iter().flatten() {
+            if let Some(&out_rank) = rank_by_val.get(out)
+                && !in_rank.strictly_precedes(out_rank)
+            {
+                return Err(ZirError::InvalidDdgRank {
+                    value: out,
+                    reason: "ranked node output must strictly follow every ranked input",
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn max_child_result_rank(
+    module: &ZirModule,
+    kind: NodeKind,
+    rank_by_val: &DenseMap<ValueId, VersionRank>,
+    mut acc: Option<VersionRank>,
+) -> Option<VersionRank> {
+    let mut absorb_region = |rid| {
+        if let Some(reg) = module.regions.get(rid) {
+            for &rv in &reg.results {
+                if let Some(&r) = rank_by_val.get(rv) {
+                    acc = Some(acc.map_or(r, |cur| cur.max(r)));
+                }
+            }
+        }
+    };
+    match kind {
+        NodeKind::Gamma { branches } => {
+            if let Some(brs) = module.gamma_branches(branches) {
+                for &br in brs {
+                    absorb_region(br);
+                }
+            }
+        }
+        NodeKind::Theta { body } => absorb_region(body),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            absorb_region(body);
+            if let Some(arm_slice) = module.else_arms(arms) {
+                for arm in arm_slice {
+                    absorb_region(arm.handler);
+                }
+            }
+            if let Some(def_r) = default_arm {
+                absorb_region(def_r);
+            }
+        }
+        _ => {}
+    }
+    acc
 }
 
 fn validate_ddg_rank_payload(entry: &ValueDdgRank) -> Result<(), ZirError> {
@@ -89,6 +167,12 @@ fn validate_ddg_rank_payload(entry: &ValueDdgRank) -> Result<(), ZirError> {
                 return Err(ZirError::InvalidDdgRank {
                     value: entry.value,
                     reason: "Tier2VersionedRead ver_epoch cannot exceed value version_rank epoch",
+                });
+            }
+            if entry.source.is_none() {
+                return Err(ZirError::InvalidDdgRank {
+                    value: entry.value,
+                    reason: "Tier2VersionedRead requires a ranked source value",
                 });
             }
         }

@@ -563,4 +563,52 @@ fn round2_adversarial_soundness_rejections() {
             Err(StreamFuseCheckError::InvalidOneSidedJoin { step: 0, .. })
         ));
     }
+
+    // 5. R5-U3: Forged PushPullFuse combining MayFailPure(77) AddConst(1) + Pure KeyMod(1)
+    //    MUST be rejected fail-closed by tiny-TCB verifier (consolidation overflow tag drift!).
+    let km_plan = StreamPlan {
+        stages: vec![
+            st(
+                0,
+                StreamStageKind::Source {
+                    source_id: 1,
+                    initially_distinct: false,
+                },
+            ),
+            st_full(
+                1,
+                0,
+                OrderTag::Lex,
+                StreamEffect::MayFailPure { failure_tag: 77 },
+                StreamStageKind::Map {
+                    input: StreamStageId(0),
+                    op: StreamMapOp::AddConst(1),
+                    invertibility: ZirEdgeInvertibility::Bijective,
+                    witness: None,
+                },
+            ),
+            st(
+                2,
+                StreamStageKind::Map {
+                    input: StreamStageId(1),
+                    op: StreamMapOp::KeyMod { modulus: 1 },
+                    invertibility: ZirEdgeInvertibility::Backlinked,
+                    witness: None,
+                },
+            ),
+        ],
+        outputs: vec![StreamStageId(2)],
+    };
+    let forged_km = seal_cert(
+        &km_plan,
+        &km_plan,
+        vec![StreamFuseStepKind::PushPullFuse {
+            stage_ids: vec![StreamStageId(1), StreamStageId(2)],
+            has_terminal_fold: false,
+        }],
+    );
+    assert!(matches!(
+        verify_stream_fuse_cert(&km_plan, &km_plan, &forged_km),
+        Err(StreamFuseCheckError::InvalidPushPullFuse { step: 0, .. })
+    ));
 }

@@ -17,15 +17,16 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_verify::{
-    DisjointWriteWitness, Grade, HyperplaneWitness, TraceOrderCert, check_version_rank_order,
-    decode_trace_order_cert, encode_trace_order_cert, verify_trace_order_cert,
+    DisjointWriteWitness, GenLagWitness, GenPlanRef, Grade, HyperplaneWitness, TraceOrderCert,
+    WaveDelayWitness, check_version_rank_order, decode_trace_order_cert, encode_trace_order_cert,
+    verify_trace_order_cert,
 };
 use zed_zir::{
-    ConstVal, DdgEdgeRank, EdgeFact, ModuleBuilder, OrderTag, PrimOp, RegionKind, StreamEffect,
-    StreamMapOp, StreamPlan, StreamStage, StreamStageId, StreamStageKind, ThetaGenVarSpec,
-    ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan, ThetaRetentionSpec, ThetaStepCountSpec,
-    ValueDdgRank, VersionRank, WaveScopeDepth, ZirEdgeInvertibility, ZirModule, ZirType,
-    alpha_hash_module,
+    ConstVal, DdgEdgeRank, EdgeFact, ModuleBuilder, OrderTag, ParamSpec, PrimOp, RegionId,
+    RegionKind, StreamEffect, StreamMapOp, StreamPlan, StreamStage, StreamStageId, StreamStageKind,
+    ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan, ThetaRetentionSpec,
+    ThetaStepCountSpec, ValueDdgRank, ValueId, VersionRank, WaveScopeDepth, ZirEdgeInvertibility,
+    ZirModule, ZirType, alpha_hash_module,
 };
 
 #[global_allocator]
@@ -44,9 +45,16 @@ fn build_scaling_fixture(n: usize) -> FixtureRes {
     let (_, body, _) = b.begin_function(interner.intern("scale_tiers"), &[], true, sp)?;
     let (_, mut prev) = b.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), sp)?;
     let (_, one) = b.emit_const(body, ConstVal::Int(Int::one()), int_f.clone(), sp)?;
-    let (_, flag) = b.emit_const(body, ConstVal::Bool(true), bool_f, sp)?;
+    let (_, flag) = b.emit_const(body, ConstVal::Bool(true), bool_f.clone(), sp)?;
 
-    let mut ranks = Vec::with_capacity(n * 4 + 2);
+    let (tb, tp) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(int_f.clone())])?;
+    let (_, cf) = b.emit_const(tb, ConstVal::Bool(false), bool_f, sp)?;
+    b.set_region_results(tb, &[cf, tp[0]])?;
+    let (theta_nid, theta_outs) =
+        b.emit_theta(body, tb, &[prev], std::slice::from_ref(&int_f), sp)?;
+    let v_loop = theta_outs[0];
+
+    let mut ranks = Vec::with_capacity(n * 4 + 3);
     ranks.push(ValueDdgRank::new(
         prev,
         None,
@@ -56,6 +64,8 @@ fn build_scaling_fixture(n: usize) -> FixtureRes {
 
     let mut disjoints = Vec::with_capacity(n);
     let mut hyperplanes = Vec::with_capacity(n);
+    let mut gen_lags = Vec::with_capacity(n);
+    let mut wave_delays = Vec::with_capacity(n);
 
     for i in 0..n {
         let ep = (i as u64) * 2;
@@ -75,7 +85,13 @@ fn build_scaling_fixture(n: usize) -> FixtureRes {
             VersionRank::new(ep + 1, 0),
         ));
 
-        let (_, v_dw) = b.emit_prim(body, PrimOp::Add, &[v_rd, one], int_f.clone(), sp)?;
+        let (_, v_dw) = b.emit_prim(
+            body,
+            PrimOp::ArrayMake,
+            &[v_rd, one],
+            EdgeFact::typed(ZirType::Unknown),
+            sp,
+        )?;
         let wid = i as u32;
         ranks.push(ValueDdgRank::new(
             v_dw,
@@ -85,27 +101,46 @@ fn build_scaling_fixture(n: usize) -> FixtureRes {
         ));
         disjoints.push(DisjointWriteWitness {
             witness_id: wid,
+            target_value: v_dw,
+            region: body,
             partition_keys: vec![ep * 2, ep * 2 + 1],
         });
 
-        let (_, v_t3) = b.emit_prim(body, PrimOp::Add, &[v_dw, one], int_f.clone(), sp)?;
+        let (_, v_t3) = b.emit_prim(body, PrimOp::Add, &[v_loop, v_rd], int_f.clone(), sp)?;
         let edge_rank = match i % 3 {
             0 => {
                 hyperplanes.push(HyperplaneWitness {
                     schedule_id: wid,
+                    target_value: v_t3,
+                    region: body,
                     normal: vec![1, 1],
                     deps: vec![vec![1, 0], vec![0, 1]],
                 });
                 DdgEdgeRank::Tier3Hyperplane { schedule_id: wid }
             }
-            1 => DdgEdgeRank::Tier3GenLag {
-                min_lag: 1,
-                max_window: 2,
-            },
-            _ => DdgEdgeRank::Tier3WaveDelay {
-                delta_scope: 0,
-                min_delay: 1,
-            },
+            1 => {
+                gen_lags.push(GenLagWitness {
+                    target_value: v_t3,
+                    theta_node: theta_nid,
+                    plan: GenPlanRef::ThetaPlan(0),
+                    var_slot: 0,
+                });
+                DdgEdgeRank::Tier3GenLag {
+                    min_lag: 1,
+                    max_window: 2,
+                }
+            }
+            _ => {
+                wave_delays.push(WaveDelayWitness {
+                    target_value: v_t3,
+                    plan_index: 0,
+                    stage_id: 1,
+                });
+                DdgEdgeRank::Tier3WaveDelay {
+                    delta_scope: 0,
+                    min_delay: 1,
+                }
+            }
         };
         ranks.push(ValueDdgRank::new(
             v_t3,
@@ -203,7 +238,14 @@ fn build_scaling_fixture(n: usize) -> FixtureRes {
     });
 
     let alpha = alpha_hash_module(&module, &interner)?;
-    let cert = TraceOrderCert::new(alpha, disjoints, hyperplanes, Vec::new());
+    let cert = TraceOrderCert::new_with_bindings(
+        alpha,
+        disjoints,
+        hyperplanes,
+        gen_lags,
+        wave_delays,
+        Vec::new(),
+    );
     Ok((module, interner, cert))
 }
 
@@ -276,10 +318,14 @@ fn trace_order_cert_codec_roundtrip_scales_linearly() -> BenchRes {
                 let base = (i as u64) * 2;
                 disjoints.push(DisjointWriteWitness {
                     witness_id: id,
+                    target_value: ValueId(id),
+                    region: RegionId(0),
                     partition_keys: vec![base, base + 1],
                 });
                 hyperplanes.push(HyperplaneWitness {
                     schedule_id: id,
+                    target_value: ValueId(id),
+                    region: RegionId(0),
                     normal: vec![1, 2],
                     deps: vec![vec![1, 0], vec![0, 1]],
                 });

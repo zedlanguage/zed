@@ -9,11 +9,11 @@
 use std::fmt;
 use std::ops::Range;
 
-use zed_ds::{Arena, Id};
+use zed_ds::{Arena, DenseMap, Id};
 use zed_intern::SymId;
 use zed_span::Span;
 
-use crate::ddg_rank::ValueDdgRank;
+use crate::ddg_rank::{ValueDdgRank, VersionRank};
 use crate::error::ZirError;
 use crate::facts::EdgeFact;
 use crate::frames::FrameWindowPlan;
@@ -360,9 +360,24 @@ impl ZirModule {
     }
 
     /// Returns the optional [`ValueDdgRank`] attached to `value`, if present.
+    ///
+    /// Performs an `O(|ddg_ranks|)` linear scan per call. Callers performing
+    /// repeated or bulk rank lookups should build a single `O(|ddg_ranks|)`
+    /// [`DenseMap`] index via [`Self::index_ddg_ranks`] instead.
     #[must_use]
     pub fn ddg_rank_of(&self, value: ValueId) -> Option<&ValueDdgRank> {
         self.ddg_ranks.iter().find(|r| r.value == value)
+    }
+
+    /// Indexes all [`Self::ddg_ranks`] entries into a dense `ValueId -> VersionRank`
+    /// table in `O(|ddg_ranks|)` for `O(1)` repeated queries on hot paths.
+    #[must_use]
+    pub fn index_ddg_ranks(&self) -> DenseMap<ValueId, VersionRank> {
+        let mut map = DenseMap::with_capacity(self.ddg_ranks.len());
+        for entry in &self.ddg_ranks {
+            map.insert(entry.value, entry.version_rank);
+        }
+        map
     }
 
     /// Returns `true` iff any specialized ZIR plan table attached to this module is non-empty.

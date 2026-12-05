@@ -26,10 +26,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use zed_driver::{
-    ConeEdgeSpec, ConeNodeId, ConeNodeSpec, DirtyConeEngine, DirtyConeError, DirtyConeGraph,
-    DirtyConeReplayLog, MAX_STANDALONE_AOT_BYTES, NodeMode, OracleConfig, PackageConfig,
-    ReplayBoundaryMode, WaveBatch, WaveScriptStep, format_source, load_workspace_from_file,
-    record_waves, replay_waves, verify_differential,
+    CompileConfig, ConeEdgeSpec, ConeNodeId, ConeNodeSpec, DirtyConeEngine, DirtyConeError,
+    DirtyConeGraph, DirtyConeReplayLog, MAX_STANDALONE_AOT_BYTES, NodeMode, OracleConfig,
+    PackageConfig, ReplayBoundaryMode, WaveBatch, WaveScriptStep, compile_source, format_source,
+    load_workspace_from_file, record_waves, replay_waves, verify_compiled_trace_order,
+    verify_differential,
 };
 use zed_intern::Interner;
 use zed_num::Int;
@@ -42,7 +43,7 @@ use zed_rt::{
 };
 use zed_span::{FileId, Span};
 use zed_syntax::parse_module;
-use zed_verify::{Grade, TraceOrderCert, verify_trace_order_cert};
+use zed_verify::{Grade, TraceOrderCert, WaveDelayWitness, verify_trace_order_cert};
 use zed_zir::{
     ConstVal, DdgEdgeRank, EdgeFact, ModuleBuilder, OrderTag, ParamSpec, PrimOp, StreamEffect,
     StreamPlan, StreamStage, StreamStageId, StreamStageKind, ValueDdgRank, VersionRank,
@@ -93,17 +94,18 @@ fn read_fixture(rel: &str) -> Result<String, Box<dyn Error>> {
 }
 
 fn assert_4way(tag: &str, src: &str, want: &str) -> Result<u64, Box<dyn Error>> {
+    let cu = compile_source(tag, src, CompileConfig::default())?;
+    for use_res in [false, true] {
+        let tr = verify_compiled_trace_order(&cu, use_res)?;
+        assert!(tr.tier1_count + tr.tier2_count + tr.tier3_count > 0);
+    }
     let rep = verify_differential(tag, src, &OracleConfig::default())?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
     assert_eq!(rep.aot_canonical, want);
     assert!(rep.max_check_executions <= 1);
-    assert!(
-        rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
-        "stripped AOT ELF `{tag}` was {} B (>= 1 MB)",
-        rep.aot_size_bytes
-    );
+    assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
     eprintln!(
         "r5_corpus_4way[{tag}]: canonical={} aot_bytes={}",
         rep.aot_canonical, rep.aot_size_bytes
@@ -277,6 +279,8 @@ fn r5_corpus_14_agglomerative_clustering_memoized_and_4way_parity() -> TestRes {
 d2(x1: int, y1: int, x2: int, y2: int) -> int =
     (x1 - x2) * (x1 - x2) + (y1 - y2) * (y1 - y2);
 
+@total
+@measure(n - j)
 find_best_j(xs: Vec(int), ys: Vec(int), lbl: Vec(int), i: int, j: int, n: int, bd: int, ba: int, bb: int) -> (int, int, int) =
     if j >= n {
         (bd, ba, bb)
@@ -302,6 +306,8 @@ find_best_j(xs: Vec(int), ys: Vec(int), lbl: Vec(int), i: int, j: int, n: int, b
         }
     };
 
+@total
+@measure(n - i)
 find_best_i(xs: Vec(int), ys: Vec(int), lbl: Vec(int), i: int, n: int, bd: int, ba: int, bb: int) -> (int, int, int) =
     if i >= n {
         (bd, ba, bb)
@@ -310,6 +316,8 @@ find_best_i(xs: Vec(int), ys: Vec(int), lbl: Vec(int), i: int, n: int, bd: int, 
         find_best_i(xs, ys, lbl, i + 1, n, nd, na, nb)
     };
 
+@total
+@measure(n - i)
 relabel(lbl: Vec(int), i: int, n: int, a: int, b: int, acc: Vec(int)) -> Vec(int) =
     if i >= n {
         acc
@@ -319,6 +327,7 @@ relabel(lbl: Vec(int), i: int, n: int, a: int, b: int, acc: Vec(int)) -> Vec(int
         relabel(lbl, i + 1, n, a, b, acc.push(nxt))
     };
 
+@total
 cluster(xs: Vec(int), ys: Vec(int), lbl: Vec(int), steps: int) -> Vec(int) =
     if steps <= 0 {
         lbl
@@ -792,37 +801,28 @@ fn r5_corpus_17_18_29_streaming_dbsp_windows_frontier_and_4way_parity() -> TestR
             });
         }
     }
-    assert_eq!(
-        mid_closed_18, 2,
-        "windows 0 and 5 must emit mid-stream before socket EOF"
-    );
+    assert_eq!(mid_closed_18, 2);
     emitted18.extend(win18.finish());
     let lines18: Vec<String> = emitted18.iter().map(format_wordfreq_window).collect();
     assert_eq!(lines18.join("\n"), out18.trim());
 
     let caps = PortCaps::stdio();
     let (_, sock_log, sock_rec) = record_waves(MockPortHost::new(caps.clone()), &sock_waves)?;
-    let sock_rep = replay_waves(
-        caps,
-        &sock_log.encode_v3(),
-        &sock_waves,
-        ReplayBoundaryMode::Replay,
-        None,
-        None,
-    )?;
+    let log_v3 = sock_log.encode_v3();
+    let mode = ReplayBoundaryMode::Replay;
+    let sock_rep = replay_waves(caps, &log_v3, &sock_waves, mode, None, None)?;
     assert_eq!(sock_rep.outcomes, sock_rec);
 
     // 3. `#29` Late-arrival sensor deduplication (`29-late-dedup.{in,out}`):
-    //    Overtaking waves (`lateness = 5`), explicit `#drop` policy vs `#reject` fail-closed!
-    let in29 = read_fixture("29-late-dedup.in")?;
-    let out29 = read_fixture("29-late-dedup.out")?;
+    let (in29, out29) = (
+        read_fixture("29-late-dedup.in")?,
+        read_fixture("29-late-dedup.out")?,
+    );
     let mut win29: FirstArrivalDedupWindow<String, i64> =
         FirstArrivalDedupWindow::new(10, 5, LatePolicy::Drop)?;
     let mut strict29: FirstArrivalDedupWindow<String, i64> =
         FirstArrivalDedupWindow::new(10, 5, LatePolicy::Reject)?;
-    let mut emitted29: Vec<ClosedWindow<String, i64>> = Vec::new();
-    let mut dropped_total = 0usize;
-    let mut rejected_hit = false;
+    let (mut emitted29, mut dropped_total, mut rejected_hit) = (Vec::new(), 0usize, false);
     for line in in29.lines() {
         let p: Vec<&str> = line.split_whitespace().collect();
         if p.len() != 3 {
@@ -843,11 +843,7 @@ fn r5_corpus_17_18_29_streaming_dbsp_windows_frontier_and_4way_parity() -> TestR
         emitted29.extend(outcome.closed);
     }
     emitted29.extend(win29.finish());
-    assert_eq!(dropped_total, 3, "expected 3 late arrivals dropped (#29)");
-    assert!(
-        rejected_hit,
-        "LatePolicy::Reject must fail closed on late event"
-    );
+    assert!(dropped_total == 3 && rejected_hit);
     let lines29: Vec<String> = emitted29.iter().map(format_dedup_window).collect();
     assert_eq!(lines29.join("\n"), out29.trim());
 
@@ -858,25 +854,26 @@ fn r5_corpus_17_18_29_streaming_dbsp_windows_frontier_and_4way_parity() -> TestR
     let int_f = EdgeFact::typed(ZirType::Int);
     let (_, body, _) = tb.begin_function(ti.intern("wave_cert"), &[], true, s)?;
     let (_, v0) = tb.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), s)?;
-    let (_, v1) = tb.emit_const(body, ConstVal::Int(Int::one()), int_f, s)?;
-    tb.set_region_results(body, &[v1])?;
+    let (_, v_wave) = tb.emit_prim(body, PrimOp::Add, &[v0, v0], int_f, s)?;
+    tb.set_region_results(body, &[v_wave])?;
     let mut zmod = tb.finish();
     let mk_s = |id, sc, kind| StreamStage {
         id: StreamStageId(id),
-        region_id: 0,
+        region_id: body.0,
         scope: WaveScopeDepth(sc),
         order: OrderTag::Lex,
         effect: StreamEffect::Pure,
         kind,
     };
     use StreamStageKind as K;
+    let id = StreamStageId;
     zmod.stream_plans.push(StreamPlan {
         stages: vec![
             mk_s(
                 0,
                 0,
                 K::Delay {
-                    input: StreamStageId(3),
+                    input: id(3),
                     depth: 1,
                 },
             ),
@@ -884,7 +881,7 @@ fn r5_corpus_17_18_29_streaming_dbsp_windows_frontier_and_4way_parity() -> TestR
                 1,
                 1,
                 K::EnterScope {
-                    input: StreamStageId(0),
+                    input: id(0),
                     inner_scope: 1,
                 },
             ),
@@ -892,46 +889,52 @@ fn r5_corpus_17_18_29_streaming_dbsp_windows_frontier_and_4way_parity() -> TestR
                 2,
                 1,
                 K::NestedFixFeedback {
-                    input: StreamStageId(1),
+                    input: id(1),
                     step_inc: 1,
                 },
             ),
-            mk_s(
-                3,
-                0,
-                K::LeaveScope {
-                    input: StreamStageId(2),
-                },
-            ),
+            mk_s(3, 0, K::LeaveScope { input: id(2) }),
         ],
-        outputs: vec![StreamStageId(3)],
+        outputs: vec![id(3)],
     });
+    let rk = |v, src, k, e| ValueDdgRank::new(v, src, k, VersionRank::new(e, 0));
     zmod.ddg_ranks = vec![
-        ValueDdgRank::new(v0, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 0)),
-        ValueDdgRank::new(
-            v1,
+        rk(v0, None, DdgEdgeRank::Tier1Static, 0),
+        rk(
+            v_wave,
             Some(v0),
             DdgEdgeRank::Tier3WaveDelay {
                 delta_scope: 0,
                 min_delay: 1,
             },
-            VersionRank::new(1, 0),
+            1,
         ),
     ];
-    let alpha = alpha_hash_module(&zmod, &ti)?;
-    let cert = TraceOrderCert::new(alpha, Vec::new(), Vec::new(), Vec::new());
+    let w = WaveDelayWitness {
+        target_value: v_wave,
+        plan_index: 0,
+        stage_id: 0,
+    };
+    let cert = TraceOrderCert::new_with_bindings(
+        alpha_hash_module(&zmod, &ti)?,
+        vec![],
+        vec![],
+        vec![],
+        vec![w],
+        vec![],
+    );
     let rep = verify_trace_order_cert(&zmod, &cert, &ti)?;
-    assert_eq!(rep.grade, Grade::Proved);
-    assert_eq!(rep.verified_stream_plans, 1);
+    assert_eq!((rep.grade, rep.verified_stream_plans), (Grade::Proved, 1));
 
     // 5. 4-way differential parity verifying `#17`/`#18`/`#29` window aggregates.
     let src_win = r#"
-sum_vec(xs: Vec(int), i: int, acc: int) -> int =
-    if i >= xs.len { acc }
-    else { sum_vec(xs, i + 1, acc + (xs[i] else #outOfBounds -> 0)) };
+sum_vec(xs: Vec(int)) -> int = {
+    r = loop t { initial acc = 0; while t < xs.len; acc' = acc + (xs[t] else #outOfBounds -> 0); };
+    r.acc
+};
 main() -> Vec(int) = {
-    w0_temp = sum_vec([20, 22, 25], 0, 0);
-    w10_hum = sum_vec([60, 58], 0, 0);
+    w0_temp = sum_vec([20, 22, 25]);
+    w10_hum = sum_vec([60, 58]);
     w29_sum = 10 + 20 + 5 + 40 + 30 + 60 + 80;
     [w0_temp, w10_hum, w29_sum]
 };

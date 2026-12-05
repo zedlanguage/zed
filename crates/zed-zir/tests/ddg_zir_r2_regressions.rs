@@ -702,3 +702,133 @@ fn f14_r2_slice_last_k_sentinel_mismatch_and_dynamic_lookback_i64_max_rejected()
     ));
     Ok(())
 }
+
+#[test]
+fn r5_u1_l6_ddg_validate_unranked_source_operand_order_and_upward_stream_scope() -> TestResult {
+    let mut int = Interner::new();
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let mut mb = ModuleBuilder::new();
+    let (fid, body, _) = mb.begin_function(int.intern("f"), &[], true, sp)?;
+    let (_, a) = mb.emit_const(body, ConstVal::Int(Int::from(1)), int_f.clone(), sp)?;
+    let (_, b) = mb.emit_const(body, ConstVal::Int(Int::from(2)), int_f.clone(), sp)?;
+    let (_, c) = mb.emit_prim(body, PrimOp::Add, &[a, b], int_f, sp)?;
+    mb.set_region_results(body, &[c])?;
+    mb.set_entry(fid);
+    let base = mb.finish();
+
+    // 1. Unranked entry.source rejected by validate_module.
+    let mut m_unranked = base.clone();
+    m_unranked.ddg_ranks = vec![ValueDdgRank::new(
+        c,
+        Some(a),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 1),
+    )];
+    assert!(matches!(
+        validate_module(&m_unranked),
+        Err(ZirError::InvalidDdgRank { value, .. }) if value == c
+    ));
+
+    // 2. Tier2VersionedRead without source rejected by validate_module.
+    let mut m_no_src = base.clone();
+    m_no_src.ddg_ranks = vec![ValueDdgRank::new(
+        c,
+        None,
+        DdgEdgeRank::Tier2VersionedRead { ver_epoch: 0 },
+        VersionRank::new(0, 1),
+    )];
+    assert!(matches!(
+        validate_module(&m_no_src),
+        Err(ZirError::InvalidDdgRank { value, .. }) if value == c
+    ));
+
+    // 3. Ranked output before ranked direct SSA input rejected by validate_module.
+    let mut m_rev = base.clone();
+    m_rev.ddg_ranks = vec![
+        ValueDdgRank::new(a, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 0)),
+        ValueDdgRank::new(c, Some(a), DdgEdgeRank::Tier1Static, VersionRank::new(0, 1)),
+        ValueDdgRank::new(b, None, DdgEdgeRank::Tier1Static, VersionRank::new(5, 0)),
+    ];
+    assert!(matches!(
+        validate_module(&m_rev),
+        Err(ZirError::InvalidDdgRank { value, .. }) if value == c
+    ));
+
+    // 4. Positive control: all operands strictly precede `c` AND `index_ddg_ranks` matches `ddg_rank_of`.
+    let mut m_ok = base;
+    m_ok.ddg_ranks = vec![
+        ValueDdgRank::new(a, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 0)),
+        ValueDdgRank::new(b, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 1)),
+        ValueDdgRank::new(
+            c,
+            Some(a),
+            DdgEdgeRank::Tier2VersionedRead { ver_epoch: 0 },
+            VersionRank::new(0, 2),
+        ),
+    ];
+    validate_module(&m_ok)?;
+    let idx = m_ok.index_ddg_ranks();
+    assert_eq!(idx.get(c), Some(&VersionRank::new(0, 2)));
+    assert_eq!(
+        m_ok.ddg_rank_of(c).map(|r| r.version_rank),
+        Some(VersionRank::new(0, 2))
+    );
+
+    // 5. Upward stream scope jump `0 -> 5` without EnterScope rejected by validate_stream_plan.
+    let upward_jump = StreamPlan {
+        stages: vec![
+            st(
+                0,
+                0,
+                StreamStageKind::Source {
+                    source_id: 0,
+                    initially_distinct: true,
+                },
+            ),
+            st(
+                1,
+                5,
+                StreamStageKind::Map {
+                    input: StreamStageId(0),
+                    op: StreamMapOp::AddConst(1),
+                    invertibility: ZirEdgeInvertibility::Bijective,
+                    witness: None,
+                },
+            ),
+        ],
+        outputs: vec![StreamStageId(1)],
+    };
+    assert!(matches!(
+        validate_stream_plan(&upward_jump),
+        Err(StreamIrError::InvalidStageConfig { stage: 1, .. })
+    ));
+
+    // 6. EnterScope inner_scope mismatch rejected.
+    let bad_inner = StreamPlan {
+        stages: vec![
+            st(
+                0,
+                0,
+                StreamStageKind::Source {
+                    source_id: 0,
+                    initially_distinct: true,
+                },
+            ),
+            st(
+                1,
+                1,
+                StreamStageKind::EnterScope {
+                    input: StreamStageId(0),
+                    inner_scope: 9,
+                },
+            ),
+        ],
+        outputs: vec![StreamStageId(1)],
+    };
+    assert!(matches!(
+        validate_stream_plan(&bad_inner),
+        Err(StreamIrError::InvalidStageConfig { stage: 1, .. })
+    ));
+    Ok(())
+}

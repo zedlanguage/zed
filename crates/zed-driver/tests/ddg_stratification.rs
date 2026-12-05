@@ -37,7 +37,10 @@ use zed_check::{
     E_PORT_CONTRACT, E_UNCONSUMED_RESOURCE, FixDomainKind, IterationOrder, MustConsumeDecl,
     TypedUnit, check_module_source, check_zir_must_consume,
 };
-use zed_driver::{MAX_STANDALONE_AOT_BYTES, OracleConfig, verify_differential};
+use zed_driver::{
+    CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, compile_source, emit_module_ddg_ranks,
+    verify_compiled_trace_order, verify_differential,
+};
 use zed_intern::Interner;
 use zed_kernel::Value;
 use zed_num::Int;
@@ -54,14 +57,15 @@ use zed_span::{BytePos, FileId, Span};
 use zed_syntax::ParseOutput;
 use zed_syntax::ast::{Expr, ExprId};
 use zed_verify::{
-    DisjointWriteWitness, Grade, HyperplaneWitness, LoopWitnessKind, TermCallEdge, TermEdgeOrigin,
-    TermSizeEdge, TermSizeRel, TerminationCert, TerminationMemberSpec, TerminationProofWitness,
-    TerminationSccCert, TraceOrderCert, verify_trace_order_cert,
+    DisjointWriteWitness, GenLagWitness, GenPlanRef, Grade, HyperplaneWitness, LoopWitnessKind,
+    TermCallEdge, TermEdgeOrigin, TermSizeEdge, TermSizeRel, TerminationCert,
+    TerminationMemberSpec, TerminationProofWitness, TerminationSccCert, TraceOrderCert,
+    WaveDelayWitness, verify_trace_order_cert,
 };
 use zed_zir::{
     ApplyTarget, ConstVal, DdgEdgeRank, EdgeFact, ElseArm, FrameAccessKind, FrameAccessSite,
-    FrameBoundsProof, FrameVarWindowSpec, FrameWindowPlan, ModuleBuilder, OrderTag, ParamSpec,
-    PrimOp, RegionId, RegionKind, StreamEffect, StreamPlan, StreamStage, StreamStageId,
+    FrameBoundsProof, FrameVarWindowSpec, FrameWindowPlan, ModuleBuilder, NodeId, OrderTag,
+    ParamSpec, PrimOp, RegionId, RegionKind, StreamEffect, StreamPlan, StreamStage, StreamStageId,
     StreamStageKind, ThetaRetentionSpec, ThetaStepCountSpec, ValueDdgRank, ValueId, VersionRank,
     WaveScopeDepth, ZirType, alpha_hash_module, validate_module, verify_rc_balance,
 };
@@ -123,17 +127,18 @@ fn eval_elaborated_kernel(
 }
 
 fn assert_4way_parity(tag: &str, src: &str, want_canon: &str) -> Result<u64, Box<dyn Error>> {
+    let cu = compile_source(tag, src, CompileConfig::default())?;
+    for use_res in [false, true] {
+        let tr = verify_compiled_trace_order(&cu, use_res)?;
+        assert!(tr.tier1_count + tr.tier2_count + tr.tier3_count > 0);
+    }
     let rep = verify_differential(tag, src, &OracleConfig::default())?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
     assert_eq!(rep.aot_canonical, want_canon);
     assert!(rep.max_check_executions <= 1);
-    assert!(
-        rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
-        "stripped AOT ELF for `{tag}` was {} bytes (>= 1 MB)",
-        rep.aot_size_bytes
-    );
+    assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
     eprintln!(
         "ddg_4way_parity[{tag}]: canonical={} aot_bytes={}",
         rep.aot_canonical, rep.aot_size_bytes
@@ -164,7 +169,7 @@ fn emit_finite_for_theta(
     region: RegionId,
     init: ValueId,
     limit: ValueId,
-) -> Result<ValueId, Box<dyn Error>> {
+) -> Result<(NodeId, ValueId), Box<dyn Error>> {
     let s = Span::synthetic();
     let int_f = EdgeFact::typed(ZirType::Int);
     let bool_f = EdgeFact::typed(ZirType::Bool);
@@ -176,8 +181,8 @@ fn emit_finite_for_theta(
     let (_, next_i) = b.emit_prim(tb, PrimOp::Add, &[tp[0], one], int_f.clone(), s)?;
     let (_, cont) = b.emit_prim(tb, PrimOp::Lt, &[tp[0], tp[1]], bool_f, s)?;
     b.set_region_results(tb, &[cont, next_i, tp[1]])?;
-    let (_, outs) = b.emit_theta(region, tb, &[init, limit], &[int_f.clone(), int_f], s)?;
-    Ok(outs[0])
+    let (tid, outs) = b.emit_theta(region, tb, &[init, limit], &[int_f.clone(), int_f], s)?;
+    Ok((tid, outs[0]))
 }
 
 fn nodes_batch(nodes: &[i64], weight: i64) -> Result<ZBatch<i64, ()>, ZSetError> {
@@ -251,25 +256,11 @@ main() -> int = compute(false);
     let (val, mut module, interner) = eval_elaborated_kernel(local_src)?;
     assert_eq!(val, Value::Int(Int::from(36)));
 
-    // Ground the elaborated Tier 1 module with `ValueDdgRank` + `verify_trace_order_cert`.
-    let total_vals = module.values.len();
-    assert!(total_vals >= 2);
-    let v0 = ValueId(0);
-    let v1 = ValueId(1);
-    module.ddg_ranks = vec![
-        ValueDdgRank::new(v0, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 0)),
-        ValueDdgRank::new(
-            v1,
-            Some(v0),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 1),
-        ),
-    ];
-    let alpha = alpha_hash_module(&module, &interner)?;
-    let cert = TraceOrderCert::new(alpha, Vec::new(), Vec::new(), Vec::new());
+    // Ground the elaborated Tier 1 module via production `emit_module_ddg_ranks` + `verify_trace_order_cert`.
+    let cert = emit_module_ddg_ranks(&mut module, &interner)?;
     let report = verify_trace_order_cert(&module, &cert, &interner)?;
     assert_eq!(report.grade, Grade::Proved);
-    assert_eq!(report.tier1_count, 2);
+    assert!(report.tier1_count >= 2);
 
     // 3. Full 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == AOT < 1 MB`).
     let tier1_4way = r#"
@@ -458,7 +449,8 @@ main() = {
         s,
     )?;
     let (_, v_rd) = tb.emit_prim(body, PrimOp::Add, &[v0, gout[0]], int_f.clone(), s)?;
-    let (_, v_wr) = tb.emit_prim(body, PrimOp::Add, &[v_rd, eout[0]], int_f, s)?;
+    let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let (_, v_wr) = tb.emit_prim(body, PrimOp::ArrayMake, &[v_rd, eout[0]], arr_f, s)?;
     tb.set_region_results(body, &[v_wr])?;
     let mut tmod = tb.finish();
     let rk = |v, src, edge, ep, st| ValueDdgRank::new(v, src, edge, VersionRank::new(ep, st));
@@ -481,11 +473,12 @@ main() = {
             1,
         ),
     ];
-    let t_alpha = alpha_hash_module(&tmod, &ti)?;
     let t_cert = TraceOrderCert::new(
-        t_alpha,
+        alpha_hash_module(&tmod, &ti)?,
         vec![DisjointWriteWitness {
             witness_id: 5,
+            target_value: v_wr,
+            region: body,
             partition_keys: vec![0, 2, 4],
         }],
         Vec::new(),
@@ -702,16 +695,10 @@ measured_loop(lo: int[0..], hi: int[0..]) -> int {
     );
 
     // 4. Scoped Naiad `ScopedPathGraph` + `NestedFixRunner` cyclic retraction parity.
+    let adv = |scope_level, delta| ScopedEdgeSummary::Advance { scope_level, delta };
     let mut bad_naiad = ScopedPathGraph::new(vec![0, 1, 1]);
     bad_naiad.add_edge(0, 1, ScopedEdgeSummary::EnterScope)?;
-    bad_naiad.add_edge(
-        1,
-        2,
-        ScopedEdgeSummary::Advance {
-            scope_level: 1,
-            delta: 1,
-        },
-    )?;
+    bad_naiad.add_edge(1, 2, adv(1, 1))?;
     bad_naiad.add_edge(2, 0, ScopedEdgeSummary::LeaveScope)?;
     assert!(matches!(
         bad_naiad.validate_cycles(),
@@ -719,25 +706,15 @@ measured_loop(lo: int[0..], hi: int[0..]) -> int {
     ));
 
     let mut ok_naiad = ScopedPathGraph::new(vec![0, 1, 1, 0]);
-    ok_naiad.add_edge(0, 1, ScopedEdgeSummary::EnterScope)?;
-    ok_naiad.add_edge(
-        1,
-        2,
-        ScopedEdgeSummary::Advance {
-            scope_level: 1,
-            delta: 1,
-        },
-    )?;
-    ok_naiad.add_edge(2, 1, ScopedEdgeSummary::Zero)?;
-    ok_naiad.add_edge(2, 3, ScopedEdgeSummary::LeaveScope)?;
-    ok_naiad.add_edge(
-        3,
-        0,
-        ScopedEdgeSummary::Advance {
-            scope_level: 0,
-            delta: 1,
-        },
-    )?;
+    for (u, v, e) in [
+        (0, 1, ScopedEdgeSummary::EnterScope),
+        (1, 2, adv(1, 1)),
+        (2, 1, ScopedEdgeSummary::Zero),
+        (2, 3, ScopedEdgeSummary::LeaveScope),
+        (3, 0, adv(0, 1)),
+    ] {
+        ok_naiad.add_edge(u, v, e)?;
+    }
     ok_naiad.validate_cycles()?;
 
     assert!(FixConfig::with_witness(16, FixTerminationWitness::Unverified).is_err());
@@ -779,7 +756,7 @@ measured_loop(lo: int[0..], hi: int[0..]) -> int {
     )?;
     let (_, v0) = b.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), s)?;
     let (_, v4) = b.emit_const(body, ConstVal::Int(Int::from(4)), int_f.clone(), s)?;
-    let v_loop = emit_finite_for_theta(&mut b, body, v0, v4)?;
+    let (theta_nid, v_loop) = emit_finite_for_theta(&mut b, body, v0, v4)?;
     let (_, v_hp) = b.emit_prim(body, PrimOp::Add, &[v_loop, v4], int_f.clone(), s)?;
     let (_, vf) = b.emit_const(body, ConstVal::Bool(false), bool_f, s)?;
     let (br_e, ep) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(any_f.clone())])?;
@@ -830,73 +807,82 @@ measured_loop(lo: int[0..], hi: int[0..]) -> int {
         s,
         &interner,
     )?);
+    let st_k = [
+        (
+            0,
+            0,
+            StreamStageKind::Delay {
+                input: StreamStageId(3),
+                depth: 1,
+            },
+        ),
+        (
+            1,
+            1,
+            StreamStageKind::EnterScope {
+                input: StreamStageId(0),
+                inner_scope: 1,
+            },
+        ),
+        (
+            2,
+            1,
+            StreamStageKind::NestedFixFeedback {
+                input: StreamStageId(1),
+                step_inc: 1,
+            },
+        ),
+        (
+            3,
+            0,
+            StreamStageKind::LeaveScope {
+                input: StreamStageId(2),
+            },
+        ),
+    ];
     zmod.stream_plans.push(StreamPlan {
-        stages: vec![
-            mk_stage(
-                0,
-                0,
-                StreamStageKind::Delay {
-                    input: StreamStageId(3),
-                    depth: 1,
-                },
-            ),
-            mk_stage(
-                1,
-                1,
-                StreamStageKind::EnterScope {
-                    input: StreamStageId(0),
-                    inner_scope: 1,
-                },
-            ),
-            mk_stage(
-                2,
-                1,
-                StreamStageKind::NestedFixFeedback {
-                    input: StreamStageId(1),
-                    step_inc: 1,
-                },
-            ),
-            mk_stage(
-                3,
-                0,
-                StreamStageKind::LeaveScope {
-                    input: StreamStageId(2),
-                },
-            ),
-        ],
+        stages: st_k
+            .into_iter()
+            .map(|(i, sc, k)| mk_stage(i, sc, k))
+            .collect(),
         outputs: vec![StreamStageId(3)],
     });
+    let rk = |v, src, k, e, st| ValueDdgRank::new(v, src, k, VersionRank::new(e, st));
     zmod.ddg_ranks = vec![
-        ValueDdgRank::new(v0, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 0)),
-        ValueDdgRank::new(
+        rk(v0, None, DdgEdgeRank::Tier1Static, 0, 0),
+        rk(
             v_loop,
             Some(v0),
             DdgEdgeRank::Tier3GenLag {
                 min_lag: 1,
                 max_window: 2,
             },
-            VersionRank::new(1, 0),
+            1,
+            0,
         ),
-        ValueDdgRank::new(
+        rk(
             v_hp,
             Some(v_loop),
             DdgEdgeRank::Tier3Hyperplane { schedule_id: 3 },
-            VersionRank::new(1, 1),
+            1,
+            1,
         ),
-        ValueDdgRank::new(
+        rk(
             v_rec[0],
             Some(v_hp),
             DdgEdgeRank::Tier3RecCall { scc_id: 9 },
-            VersionRank::new(1, 2),
+            1,
+            2,
         ),
-        ValueDdgRank::new(
+        rk(
             v_wave,
             Some(v_rec[0]),
             DdgEdgeRank::Tier3WaveDelay {
                 delta_scope: 0,
                 min_delay: 1,
             },
-            VersionRank::new(2, 0),
+            2,
+            0,
         ),
     ];
     let tc = TerminationCert::new(TerminationSccCert {
@@ -933,21 +919,39 @@ measured_loop(lo: int[0..], hi: int[0..]) -> int {
         claimed_static_bytes: None,
     });
     let alpha = alpha_hash_module(&zmod, &interner)?;
-    let cert = TraceOrderCert::new(
+    let cert = TraceOrderCert::new_with_bindings(
         alpha,
         Vec::new(),
         vec![HyperplaneWitness {
             schedule_id: 3,
+            target_value: v_hp,
+            region: body,
             normal: normal_3d,
             deps: deps_3d.to_vec(),
+        }],
+        vec![GenLagWitness {
+            target_value: v_loop,
+            theta_node: theta_nid,
+            plan: GenPlanRef::FramePlan(0),
+            var_slot: 0,
+        }],
+        vec![WaveDelayWitness {
+            target_value: v_wave,
+            plan_index: 0,
+            stage_id: 0,
         }],
         vec![tc],
     );
     let rep = verify_trace_order_cert(&zmod, &cert, &interner)?;
-    assert_eq!(rep.grade, Grade::Proved);
-    assert_eq!(rep.tier1_count, 1);
-    assert_eq!(rep.tier3_count, 4);
-    assert_eq!(rep.verified_stream_plans, 1);
+    assert_eq!(
+        (
+            rep.grade,
+            rep.tier1_count,
+            rep.tier3_count,
+            rep.verified_stream_plans
+        ),
+        (Grade::Proved, 1, 4, 1)
+    );
     Ok(())
 }
 
@@ -959,8 +963,10 @@ fn tier3_higher_order_4way_differential_parity() -> TestRes {
 @total
 tri_rec(n: int) -> int = if n <= 0 { 0 } else { n + tri_rec(n - 1) };
 
+@total
+@measure(r + c)
 grid_paths(r: int, c: int) -> int =
-    if r <= 0 || c <= 0 { 1 } else { grid_paths(r - 1, c) + grid_paths(r, c - 1) };
+    if r <= 0 { 1 } else if c <= 0 { 1 } else { grid_paths(r - 1, c) + grid_paths(r, c - 1) };
 
 wave_sum(limit: int) -> int = {
     w = loop t {
@@ -973,12 +979,7 @@ wave_sum(limit: int) -> int = {
     w.cur
 };
 
-main() -> Vec(int) = {
-    a = tri_rec(10);
-    b = grid_paths(3, 3);
-    c = wave_sum(7);
-    [a, b, c]
-};
+main() -> Vec(int) = [tri_rec(10), grid_paths(3, 3), wave_sum(7)];
 "#;
     let aot_bytes = assert_4way_parity(
         "ddg_tier3_higher_order",

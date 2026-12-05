@@ -17,10 +17,10 @@ use std::error::Error;
 use zed_check::gen_check::retention::RetentionWindow;
 use zed_check::{check_module_source, elaborate_unit_checked};
 use zed_driver::{
-    ConeEdgeSpec, ConeNodeId, ConeNodeSpec, DirtyConeEngine, DirtyConeGraph,
+    CompileConfig, ConeEdgeSpec, ConeNodeId, ConeNodeSpec, DirtyConeEngine, DirtyConeGraph,
     MAX_STANDALONE_AOT_BYTES, NodeMode, OracleConfig, PackageConfig, ReplayBoundaryMode, WaveBatch,
-    WaveScriptStep, format_source, load_workspace_from_file, record_waves, replay_waves,
-    verify_differential,
+    WaveScriptStep, compile_source, format_source, load_workspace_from_file, record_waves,
+    replay_waves, verify_compiled_trace_order, verify_differential,
 };
 use zed_intern::Interner;
 use zed_num::{Int, Rat};
@@ -38,16 +38,22 @@ use zed_rt::{
 };
 use zed_span::{FileId, Span};
 use zed_syntax::parse_module;
-use zed_verify::{Grade, TraceOrderCert, verify_trace_order_cert};
+use zed_verify::{GenLagWitness, GenPlanRef, Grade, TraceOrderCert, verify_trace_order_cert};
 use zed_zir::{
     ConstVal, DdgEdgeRank, EdgeFact, FrameAccessKind, FrameAccessSite, FrameBoundsProof,
-    FrameVarWindowSpec, FrameWindowPlan, ModuleBuilder, ThetaRetentionSpec, ThetaStepCountSpec,
-    ValueDdgRank, VersionRank, ZirType, alpha_hash_module, validate_module,
+    FrameVarWindowSpec, FrameWindowPlan, ModuleBuilder, ParamSpec, PrimOp, RegionKind,
+    ThetaRetentionSpec, ThetaStepCountSpec, ValueDdgRank, VersionRank, ZirType, alpha_hash_module,
+    validate_module,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
 
 fn assert_4way(tag: &str, src: &str, want: &str) -> Result<u64, Box<dyn Error>> {
+    let cu = compile_source(tag, src, CompileConfig::default())?;
+    let pre_tr = verify_compiled_trace_order(&cu, false)?;
+    let res_tr = verify_compiled_trace_order(&cu, true)?;
+    assert!(pre_tr.tier1_count + pre_tr.tier2_count + pre_tr.tier3_count > 0);
+    assert!(res_tr.tier1_count + res_tr.tier2_count + res_tr.tier3_count > 0);
     let rep = verify_differential(tag, src, &OracleConfig::default())?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
@@ -192,22 +198,16 @@ main() -> Vec(int) = {
 
     // G05 — Speculative parallel search with deterministic first lower-key hit (`firstPrime`).
     let g05_src = r#"
+@total
+no_divisor_from(n: int, d: int) -> bool =
+    if d < 2 { true } else if (n mod d) == 0 { false } else { no_divisor_from(n, d - 1) };
+@total
 is_prime_loop(n: int) -> bool =
-    if n < 2 {
-        false
-    } else {
-        run = loop t {
-            initial d = 2;
-            initial ok = true;
-            while d * d <= n && ok;
-            ok' = (n mod d) != 0;
-            d' = d + 1;
-        };
-        run.ok
-    };
-first_prime_from(start: int) -> int =
-    if is_prime_loop(start) { start } else { first_prime_from(start + 1) };
-main() -> int = first_prime_from(100);
+    if n < 2 { false } else { no_divisor_from(n, n - 1) };
+@total
+first_prime_from(start: int, rem: int) -> int =
+    if rem <= 0 { 0 } else if is_prime_loop(start) { start } else { first_prime_from(start + 1, rem - 1) };
+main() -> int = first_prime_from(100, 32);
 "#;
     let _ = assert_4way("g05_first_prime_search", g05_src, "int:101")?;
     Ok(())
@@ -507,14 +507,22 @@ verlet() = {
             .iter()
             .any(|v| Some(v.name) == pos_sym && v.retention == RetentionWindow::Fixed(2))
     }));
-    // Certify window-2 `Tier3GenLag { min_lag: 1, max_window: 2 }` with `TraceOrderCert`.
+    // Certify window-2 `Tier3GenLag { min_lag: 1, max_window: 2 }` bound to a real `Theta` node.
     let mut z17i = Interner::new();
     let mut z17b = ModuleBuilder::new();
     let s17 = Span::synthetic();
     let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
     let (_, b17, _) = z17b.begin_function(z17i.intern("ring2"), &[], true, s17)?;
     let (_, v0) = z17b.emit_const(b17, ConstVal::Int(Int::zero()), int_f.clone(), s17)?;
-    let (_, v1) = z17b.emit_const(b17, ConstVal::Int(Int::one()), int_f, s17)?;
+    let (tb17, tp17) =
+        z17b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(int_f.clone())])?;
+    let (_, c1_17) = z17b.emit_const(tb17, ConstVal::Int(Int::one()), int_f.clone(), s17)?;
+    let (_, nxt17) = z17b.emit_prim(tb17, PrimOp::Add, &[tp17[0], c1_17], int_f.clone(), s17)?;
+    let (_, cont17) = z17b.emit_const(tb17, ConstVal::Bool(false), bool_f, s17)?;
+    z17b.set_region_results(tb17, &[cont17, nxt17])?;
+    let (theta17, tout17) = z17b.emit_theta(b17, tb17, &[v0], &[int_f], s17)?;
+    let v1 = tout17[0];
     z17b.set_region_results(b17, &[v1])?;
     let mut z17m = z17b.finish();
     z17m.frame_plans.push(FrameWindowPlan::new(
@@ -553,9 +561,16 @@ verlet() = {
             VersionRank::new(1, 0),
         ),
     ];
-    let c17 = TraceOrderCert::new(
+    let c17 = TraceOrderCert::new_with_bindings(
         alpha_hash_module(&z17m, &z17i)?,
         Vec::new(),
+        Vec::new(),
+        vec![GenLagWitness {
+            target_value: v1,
+            theta_node: theta17,
+            plan: GenPlanRef::FramePlan(0),
+            var_slot: 0,
+        }],
         Vec::new(),
         Vec::new(),
     );

@@ -132,10 +132,19 @@ fn arrangement_cse_shares_alpha_equivalent_and_refuses_mismatched_order_scope_re
     );
     wave_arr.order = OrderTag::Wave;
 
-    let mut scope_arr = st(
+    let mut enter_scope = st(
         8,
-        StreamStageKind::Arrangement {
+        StreamStageKind::EnterScope {
             input: StreamStageId(1),
+            inner_scope: 1,
+        },
+    );
+    enter_scope.scope = WaveScopeDepth(1);
+
+    let mut scope_arr = st(
+        9,
+        StreamStageKind::Arrangement {
+            input: StreamStageId(8),
             key_extractor: KeyExtractorOp::AffineKey {
                 slope: 1,
                 offset: 0,
@@ -147,7 +156,7 @@ fn arrangement_cse_shares_alpha_equivalent_and_refuses_mismatched_order_scope_re
     scope_arr.scope = WaveScopeDepth(1);
 
     let mut reg_arr = st(
-        9,
+        10,
         StreamStageKind::Arrangement {
             input: StreamStageId(1),
             key_extractor: KeyExtractorOp::AffineKey {
@@ -231,6 +240,7 @@ fn arrangement_cse_shares_alpha_equivalent_and_refuses_mismatched_order_scope_re
                 },
             ),
             wave_arr,
+            enter_scope,
             scope_arr,
             reg_arr,
         ],
@@ -239,8 +249,8 @@ fn arrangement_cse_shares_alpha_equivalent_and_refuses_mismatched_order_scope_re
             StreamStageId(3),
             StreamStageId(6),
             StreamStageId(7),
-            StreamStageId(8),
             StreamStageId(9),
+            StreamStageId(10),
         ],
     };
 

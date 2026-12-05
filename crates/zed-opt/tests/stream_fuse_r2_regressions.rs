@@ -689,3 +689,107 @@ fn r2_defect4_one_sided_join_refuses_impure_cross_order_cross_region_and_statefu
     ])];
     let _ = verify_stream_fuse_parity(&plan, &res.optimized, &waves).expect("os par");
 }
+
+#[test]
+fn r5_u3_keymod_pure_after_may_fail_pure_preserves_consolidation_failure_atom() {
+    // Reproducer for R5-O-B2:
+    // Stage 1: Map(AddConst(1), MayFailPure { failure_tag: 77 })
+    // Stage 2: Map(KeyMod { modulus: 1 }, Pure)
+    // Colliding rows [(0, 5, i64::MAX), (1, 5, i64::MAX)] overflow Z-set consolidation
+    // in Stage 2 and MUST emit FailureAtom(1) (DEFAULT_OVERFLOW_ATOM), NEVER FailureAtom(77)!
+    let plan = StreamPlan {
+        stages: vec![
+            st(
+                0,
+                StreamStageKind::Source {
+                    source_id: 1,
+                    initially_distinct: false,
+                },
+            ),
+            st_full(
+                1,
+                0,
+                OrderTag::Lex,
+                StreamEffect::MayFailPure { failure_tag: 77 },
+                StreamStageKind::Map {
+                    input: StreamStageId(0),
+                    op: StreamMapOp::AddConst(1),
+                    invertibility: ZirEdgeInvertibility::Bijective,
+                    witness: None,
+                },
+            ),
+            st(
+                2,
+                StreamStageKind::Map {
+                    input: StreamStageId(1),
+                    op: StreamMapOp::KeyMod { modulus: 1 },
+                    invertibility: ZirEdgeInvertibility::Backlinked,
+                    witness: None,
+                },
+            ),
+        ],
+        outputs: vec![StreamStageId(2)],
+    };
+
+    let res = optimize_stream_plan(&plan, &StreamFuseConfig::all()).expect("opt keymod");
+    assert_eq!(
+        res.stats.chains_fused, 0,
+        "Pure KeyMod MUST NOT fuse with non-default MayFailPure stage"
+    );
+    let waves = vec![wave_map(&[(
+        1,
+        vec![
+            StreamRow::new(0, 5, i64::MAX),
+            StreamRow::new(1, 5, i64::MAX),
+        ],
+    )])];
+    let parity = verify_stream_fuse_parity(&plan, &res.optimized, &waves).expect("parity keymod");
+    assert_eq!(
+        parity.final_outputs[0],
+        StreamEvalOutcome::FailureAtom(DEFAULT_OVERFLOW_ATOM)
+    );
+
+    // Positive control: Pure Identity (infallible, pair-injective) -> MayFailPure(77) KeyMod
+    // DOES fuse cleanly and attributes consolidation overflow to FailureAtom(77)!
+    let ok_plan = StreamPlan {
+        stages: vec![
+            st(
+                0,
+                StreamStageKind::Source {
+                    source_id: 1,
+                    initially_distinct: false,
+                },
+            ),
+            st(
+                1,
+                StreamStageKind::Map {
+                    input: StreamStageId(0),
+                    op: StreamMapOp::Identity,
+                    invertibility: ZirEdgeInvertibility::Bijective,
+                    witness: None,
+                },
+            ),
+            st_full(
+                2,
+                0,
+                OrderTag::Lex,
+                StreamEffect::MayFailPure { failure_tag: 77 },
+                StreamStageKind::Map {
+                    input: StreamStageId(1),
+                    op: StreamMapOp::KeyMod { modulus: 1 },
+                    invertibility: ZirEdgeInvertibility::Backlinked,
+                    witness: None,
+                },
+            ),
+        ],
+        outputs: vec![StreamStageId(2)],
+    };
+    let ok_res = optimize_stream_plan(&ok_plan, &StreamFuseConfig::all()).expect("opt ok keymod");
+    assert_eq!(ok_res.stats.chains_fused, 1);
+    let ok_parity =
+        verify_stream_fuse_parity(&ok_plan, &ok_res.optimized, &waves).expect("ok parity");
+    assert_eq!(
+        ok_parity.final_outputs[0],
+        StreamEvalOutcome::FailureAtom(77)
+    );
+}

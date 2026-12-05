@@ -100,8 +100,12 @@ impl StreamMapOp {
         }
     }
 
-    /// Returns `true` iff this map operator executes checked arithmetic or division
-    /// that can emit a failure atom even on a `StreamEffect::Pure` stage.
+    /// Returns `true` iff this map operator executes per-row checked arithmetic or
+    /// division that can emit a failure atom even on a `StreamEffect::Pure` stage.
+    ///
+    /// Note that batch-level Z-set consolidation can also overflow `i64` weights on
+    /// any non-pair-injective map (e.g., [`Self::KeyMod`]); use
+    /// [`Self::can_fail_stage`] when checking fusion failure-atom preservation.
     #[inline]
     #[must_use]
     pub const fn can_fail(self) -> bool {
@@ -113,6 +117,15 @@ impl StreamMapOp {
                 | Self::KeyAffine { .. }
                 | Self::ExternalPort { .. }
         )
+    }
+
+    /// Returns `true` iff evaluating a `Map` stage with this operator can emit a
+    /// failure atom either per-row ([`Self::can_fail`]) or during batch Z-set
+    /// consolidation of colliding keys (`!self.is_pair_injective()`).
+    #[inline]
+    #[must_use]
+    pub const fn can_fail_stage(self) -> bool {
+        self.can_fail() || !self.is_pair_injective()
     }
 }
 

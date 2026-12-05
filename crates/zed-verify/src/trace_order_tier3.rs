@@ -1,66 +1,32 @@
 #![forbid(unsafe_code)]
 
-//! Tier-3 hyperplane wavefront, frame/theta retention grounding, and independent
-//! `O(V + E)` scoped stream-plan Tarjan SCC peeling (`Δ(C) > 0`) for
-//! [`crate::trace_order::verify_trace_order_cert`].
+//! Tier-2/3 witness-to-module binding and structural grounding checks for
+//! [`crate::trace_order::verify_trace_order_cert`]:
+//! - Value- and region-bound [`DisjointWriteWitness`] grounding,
+//! - Value-, region-, and `Theta`-bound [`HyperplaneWitness`] grounding,
+//! - Injective `Theta`- and plan-bound [`GenLagWitness`] grounding,
+//! - Region-, plan-, and stage-bound [`WaveDelayWitness`] grounding.
 
+use zed_ds::Id;
 use zed_hash::FastHashMap;
 use zed_zir::{
-    StreamPlan, StreamStage, StreamStageKind, ThetaRetentionSpec, ZirModule, stage_inputs,
+    NodeId, NodeKind, RegionKind, ThetaRetentionSpec, ThetaStepCountSpec, ValueId, ValueOrigin,
+    ZirModule,
 };
 
-use crate::trace_order::{HyperplaneWitness, TraceOrderError};
-
-/// Summarized generation lookback coverage across all attached `frame_plans` and `theta_plans`.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct GenRetentionSummary {
-    pub(crate) has_full_history: bool,
-    pub(crate) max_finite_window: u32,
-}
-
-impl GenRetentionSummary {
-    pub(crate) const fn covers(self, max_window: u32) -> bool {
-        self.has_full_history || (max_window >= 1 && max_window <= self.max_finite_window)
-    }
-
-    fn absorb(&mut self, retention: ThetaRetentionSpec) {
-        match retention {
-            ThetaRetentionSpec::InPlaceZero => {}
-            ThetaRetentionSpec::FixedRing(cap) | ThetaRetentionSpec::BoundedHistory(cap) => {
-                if cap > self.max_finite_window {
-                    self.max_finite_window = cap;
-                }
-            }
-            ThetaRetentionSpec::FullHistory => {
-                self.has_full_history = true;
-            }
-        }
-    }
-}
-
-/// Computes the aggregate lookback retention envelope across `module.frame_plans` and `module.theta_plans`.
-pub(crate) fn summarize_gen_retention(module: &ZirModule) -> GenRetentionSummary {
-    let mut summary = GenRetentionSummary::default();
-    for fp in &module.frame_plans {
-        for var in &fp.vars {
-            summary.absorb(var.retention);
-        }
-    }
-    for tp in &module.theta_plans {
-        for gv in &tp.gen_vars {
-            summary.absorb(gv.retention);
-        }
-    }
-    summary
-}
+use crate::trace_order::{
+    GenLagWitness, GenPlanRef, HyperplaneWitness, TraceOrderError, WaveDelayWitness,
+};
+use crate::trace_order_stream::stage_positive_delay;
 
 /// Independently verifies every [`HyperplaneWitness`] in `witnesses` (`d >= 1`,
-/// non-empty uniform `deps`, exact overflow-checked `i128` dot product `n · d_k >= 1`)
-/// and indexes them by unique `schedule_id`.
-pub(crate) fn verify_and_index_hyperplanes(
-    witnesses: &[HyperplaneWitness],
-) -> Result<FastHashMap<u32, &HyperplaneWitness>, TraceOrderError> {
-    let mut map: FastHashMap<u32, &HyperplaneWitness> =
+/// non-empty uniform `deps`, exact `i128` dot product `n · d_k >= 1`, valid
+/// `target_value`/`region` binding) and indexes them by unique `schedule_id`.
+pub(crate) fn verify_and_index_hyperplanes<'a>(
+    module: &ZirModule,
+    witnesses: &'a [HyperplaneWitness],
+) -> Result<FastHashMap<u32, &'a HyperplaneWitness>, TraceOrderError> {
+    let mut map: FastHashMap<u32, &'a HyperplaneWitness> =
         FastHashMap::with_capacity_and_hasher(witnesses.len(), Default::default());
     for w in witnesses {
         if map.insert(w.schedule_id, w).is_some() {
@@ -68,12 +34,15 @@ pub(crate) fn verify_and_index_hyperplanes(
                 schedule_id: w.schedule_id,
             });
         }
-        verify_single_hyperplane(w)?;
+        verify_single_hyperplane(module, w)?;
     }
     Ok(map)
 }
 
-fn verify_single_hyperplane(w: &HyperplaneWitness) -> Result<(), TraceOrderError> {
+fn verify_single_hyperplane(
+    module: &ZirModule,
+    w: &HyperplaneWitness,
+) -> Result<(), TraceOrderError> {
     let dim = w.normal.len();
     if dim == 0 {
         return Err(TraceOrderError::InvalidHyperplaneWitness {
@@ -111,362 +80,290 @@ fn verify_single_hyperplane(w: &HyperplaneWitness) -> Result<(), TraceOrderError
             });
         }
     }
+    let Some(vdef) = module.values.get(w.target_value) else {
+        return Err(TraceOrderError::InvalidHyperplaneWitness {
+            schedule_id: w.schedule_id,
+            detail: "hyperplane witness target_value out of bounds",
+        });
+    };
+    if vdef.region != w.region {
+        return Err(TraceOrderError::InvalidHyperplaneWitness {
+            schedule_id: w.schedule_id,
+            detail: "hyperplane witness region disagrees with target_value region",
+        });
+    }
     Ok(())
 }
 
-/// Independently verifies every [`StreamPlan`] for balanced `EnterScope`/`LeaveScope`
-/// nesting, stage scope invariants, and strictly positive directed-cycle progress
-/// (`Δ(C) > 0` at outermost active scope `m(C)`), returning the maximum verified
-/// delay/feedback step per wave scope depth.
-pub(crate) fn verify_stream_plans_and_collect_delays(
-    plans: &[StreamPlan],
-) -> Result<FastHashMap<u16, u32>, TraceOrderError> {
-    let mut max_delay_by_scope: FastHashMap<u16, u32> = FastHashMap::default();
-    for (plan_index, plan) in plans.iter().enumerate() {
-        verify_single_stream_plan(plan_index, plan, &mut max_delay_by_scope)?;
-    }
-    Ok(max_delay_by_scope)
-}
-
-#[inline]
-const fn stage_positive_delay(kind: &StreamStageKind) -> Option<u32> {
-    match kind {
-        StreamStageKind::Delay { depth, .. } if *depth >= 1 => Some(*depth),
-        StreamStageKind::NestedFixFeedback { step_inc, .. } if *step_inc >= 1 => Some(*step_inc),
-        _ => None,
-    }
-}
-
-fn verify_single_stream_plan(
-    plan_index: usize,
-    plan: &StreamPlan,
-    max_delay_by_scope: &mut FastHashMap<u16, u32>,
+/// Validates that `value` matches `witness.target_value` AND is structurally tied
+/// to an actual `NodeKind::Theta` loop (a `Theta` output, non-`Const` value inside
+/// `RegionKind::ThetaBody`, or non-`Const` node directly consuming a `Theta` output).
+pub(crate) fn verify_hyperplane_grounding(
+    module: &ZirModule,
+    value: ValueId,
+    witness: &HyperplaneWitness,
 ) -> Result<(), TraceOrderError> {
-    let n = plan.stages.len();
-    let mut has_back_edge = false;
-    for (idx, stage) in plan.stages.iter().enumerate() {
-        if stage.id.index() != idx {
-            return Err(TraceOrderError::InvalidStreamScope {
-                plan_index,
-                stage: stage.id.0,
-                detail: "stage id does not match dense index",
+    if witness.target_value != value {
+        return Err(TraceOrderError::UngroundedHyperplane {
+            value,
+            schedule_id: witness.schedule_id,
+            detail: "witness target_value does not match annotated SSA value",
+        });
+    }
+    if is_theta_tied_value(module, value, None) {
+        return Ok(());
+    }
+    Err(TraceOrderError::UngroundedHyperplane {
+        value,
+        schedule_id: witness.schedule_id,
+        detail: "value is not structurally tied to a Theta loop wavefront",
+    })
+}
+
+/// Checks whether `value` is structurally owned by a `NodeKind::Theta` node
+/// (matching `required_theta` when `Some(tid)`).
+fn is_theta_tied_value(module: &ZirModule, value: ValueId, required_theta: Option<NodeId>) -> bool {
+    let Some(vdef) = module.values.get(value) else {
+        return false;
+    };
+    let ValueOrigin::NodeOutput { node, .. } = vdef.origin else {
+        return false;
+    };
+    let Some(n) = module.nodes.get(node) else {
+        return false;
+    };
+    if matches!(
+        n.kind,
+        NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return
+    ) {
+        return false;
+    }
+    if matches!(n.kind, NodeKind::Theta { .. }) {
+        return required_theta.is_none_or(|req| req == node);
+    }
+    if let Some(req) = required_theta {
+        let Some(req_node) = module.nodes.get(req) else {
+            return false;
+        };
+        let NodeKind::Theta { body } = req_node.kind else {
+            return false;
+        };
+        if vdef.region == body {
+            return true;
+        }
+        return module
+            .node_inputs(node)
+            .into_iter()
+            .flatten()
+            .any(|&inp| is_output_of_node(module, inp, req));
+    }
+    if module
+        .regions
+        .get(vdef.region)
+        .is_some_and(|reg| reg.kind == RegionKind::ThetaBody)
+    {
+        return true;
+    }
+    module
+        .node_inputs(node)
+        .into_iter()
+        .flatten()
+        .any(|&inp| is_theta_output(module, inp))
+}
+
+fn is_output_of_node(module: &ZirModule, value: ValueId, target: NodeId) -> bool {
+    matches!(
+        module.values.get(value).map(|v| v.origin),
+        Some(ValueOrigin::NodeOutput { node, .. }) if node == target
+    )
+}
+
+fn is_theta_output(module: &ZirModule, value: ValueId) -> bool {
+    matches!(
+        module.values.get(value).map(|v| v.origin),
+        Some(ValueOrigin::NodeOutput { node, .. })
+            if module
+                .nodes
+                .get(node)
+                .is_some_and(|n| matches!(n.kind, NodeKind::Theta { .. }))
+    )
+}
+
+/// Indexes [`GenLagWitness`] records by unique `target_value`, verifies bounds,
+/// and enforces injective `plan -> theta_node` ownership (preventing cross-loop borrowing).
+pub(crate) fn index_gen_lag_witnesses(
+    module: &ZirModule,
+    witnesses: &[GenLagWitness],
+) -> Result<FastHashMap<ValueId, GenLagWitness>, TraceOrderError> {
+    let mut map: FastHashMap<ValueId, GenLagWitness> =
+        FastHashMap::with_capacity_and_hasher(witnesses.len(), Default::default());
+    let mut plan_owner: FastHashMap<GenPlanRef, NodeId> =
+        FastHashMap::with_capacity_and_hasher(witnesses.len(), Default::default());
+    let val_count = module.values.len();
+    for &w in witnesses {
+        if w.target_value.index() >= val_count {
+            return Err(TraceOrderError::OutOfBoundsValue {
+                value: w.target_value,
+                count: val_count,
             });
         }
-        let delay = stage_positive_delay(&stage.kind);
-        for inp in stage_inputs(&stage.kind).into_iter().flatten() {
-            if inp.index() >= n {
-                return Err(TraceOrderError::InvalidStreamScope {
-                    plan_index,
-                    stage: stage.id.0,
-                    detail: "stage input index out of bounds",
+        if map.insert(w.target_value, w).is_some() {
+            return Err(TraceOrderError::DuplicateGenLagWitness {
+                value: w.target_value,
+            });
+        }
+        if let Some(&prev_theta) = plan_owner.get(&w.plan) {
+            if prev_theta != w.theta_node {
+                return Err(TraceOrderError::UngroundedGenLag {
+                    value: w.target_value,
+                    min_lag: 1,
+                    max_window: 1,
                 });
             }
-            if inp.index() >= idx {
-                if delay.is_none() {
-                    return Err(TraceOrderError::InvalidStreamScope {
-                        plan_index,
-                        stage: stage.id.0,
-                        detail: "non-delay stage carries cyclic back-edge",
-                    });
-                }
-                has_back_edge = true;
-            }
+        } else {
+            plan_owner.insert(w.plan, w.theta_node);
         }
     }
-    for stage in &plan.stages {
-        check_stage_scope(plan_index, stage, &plan.stages)?;
-        if let Some(d) = stage_positive_delay(&stage.kind) {
-            let entry = max_delay_by_scope.entry(stage.scope.0).or_insert(0);
-            if d > *entry {
-                *entry = d;
-            }
-        }
+    Ok(map)
+}
+
+/// Verifies a `Tier3GenLag` annotation against its exact bound [`GenLagWitness`].
+pub(crate) fn verify_gen_lag_bound(
+    module: &ZirModule,
+    value: ValueId,
+    min_lag: u32,
+    max_window: u32,
+    witness: Option<GenLagWitness>,
+) -> Result<(), TraceOrderError> {
+    if min_lag == 0 || max_window < min_lag {
+        return Err(TraceOrderError::InvalidGenLag {
+            value,
+            min_lag,
+            max_window,
+        });
     }
-    for out in &plan.outputs {
-        if out.index() >= n {
-            return Err(TraceOrderError::InvalidStreamScope {
-                plan_index,
-                stage: out.0,
-                detail: "stream plan output stage index out of bounds",
+    let err = TraceOrderError::UngroundedGenLag {
+        value,
+        min_lag,
+        max_window,
+    };
+    let Some(w) = witness else {
+        return Err(err);
+    };
+    if !is_theta_tied_value(module, value, Some(w.theta_node)) {
+        return Err(err);
+    }
+    let (retention, step_count) = match w.plan {
+        GenPlanRef::FramePlan(idx) => {
+            let Some(fp) = module.frame_plans.get(idx as usize) else {
+                return Err(err);
+            };
+            let Some(var) = fp.vars.get(w.var_slot as usize) else {
+                return Err(err);
+            };
+            (var.retention, fp.step_count)
+        }
+        GenPlanRef::ThetaPlan(idx) => {
+            let Some(tp) = module.theta_plans.get(idx as usize) else {
+                return Err(err);
+            };
+            let Some(gv) = tp.gen_vars.get(w.var_slot as usize) else {
+                return Err(err);
+            };
+            (gv.retention, tp.step_count)
+        }
+    };
+    let covered = match retention {
+        ThetaRetentionSpec::InPlaceZero => false,
+        ThetaRetentionSpec::FixedRing(cap) | ThetaRetentionSpec::BoundedHistory(cap) => {
+            max_window <= cap
+        }
+        ThetaRetentionSpec::FullHistory => match step_count {
+            ThetaStepCountSpec::ExactConst(steps) => u64::from(max_window) <= steps,
+            _ => step_count.has_proven_upper_bound(),
+        },
+    };
+    if !covered {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Indexes [`WaveDelayWitness`] records by unique `target_value` and verifies value bounds.
+pub(crate) fn index_wave_delay_witnesses(
+    module: &ZirModule,
+    witnesses: &[WaveDelayWitness],
+) -> Result<FastHashMap<ValueId, WaveDelayWitness>, TraceOrderError> {
+    let mut map: FastHashMap<ValueId, WaveDelayWitness> =
+        FastHashMap::with_capacity_and_hasher(witnesses.len(), Default::default());
+    let val_count = module.values.len();
+    for &w in witnesses {
+        if w.target_value.index() >= val_count {
+            return Err(TraceOrderError::OutOfBoundsValue {
+                value: w.target_value,
+                count: val_count,
+            });
+        }
+        if map.insert(w.target_value, w).is_some() {
+            return Err(TraceOrderError::DuplicateWaveDelayWitness {
+                value: w.target_value,
             });
         }
     }
-    if has_back_edge {
-        check_stream_cycles_delta_positive(plan_index, &plan.stages)?;
-    }
-    Ok(())
+    Ok(map)
 }
 
-fn check_stage_scope(
-    plan_index: usize,
-    stage: &StreamStage,
-    stages: &[StreamStage],
+/// Verifies a `Tier3WaveDelay` annotation against its exact bound [`WaveDelayWitness`].
+pub(crate) fn verify_wave_delay_bound(
+    module: &ZirModule,
+    value: ValueId,
+    delta_scope: u16,
+    min_delay: u32,
+    witness: Option<WaveDelayWitness>,
 ) -> Result<(), TraceOrderError> {
-    let sid = stage.id.0;
-    match &stage.kind {
-        StreamStageKind::EnterScope { input, .. } => {
-            if stages[input.index()].scope.0.checked_add(1) != Some(stage.scope.0) {
-                return Err(TraceOrderError::InvalidStreamScope {
-                    plan_index,
-                    stage: sid,
-                    detail: "EnterScope must increment wave scope depth by exactly 1",
-                });
-            }
-        }
-        StreamStageKind::LeaveScope { input } => {
-            let in_scope = stages[input.index()].scope.0;
-            if in_scope == 0 || in_scope - 1 != stage.scope.0 {
-                return Err(TraceOrderError::InvalidStreamScope {
-                    plan_index,
-                    stage: sid,
-                    detail: "LeaveScope must decrement non-zero wave scope depth by exactly 1",
-                });
-            }
-        }
-        StreamStageKind::StreamJoin { left, right, .. }
-        | StreamStageKind::StreamSemijoin { left, right, .. } => {
-            if stages[left.index()].scope != stage.scope
-                || stages[right.index()].scope != stage.scope
-            {
-                return Err(TraceOrderError::InvalidStreamScope {
-                    plan_index,
-                    stage: sid,
-                    detail: "stream join/semijoin inputs must match stage wave scope depth",
-                });
-            }
-        }
-        StreamStageKind::Delay { input, depth } => {
-            if *depth == 0 || stages[input.index()].scope != stage.scope {
-                return Err(TraceOrderError::InvalidStreamScope {
-                    plan_index,
-                    stage: sid,
-                    detail: "Delay requires depth >= 1 and matching input wave scope",
-                });
-            }
-        }
-        StreamStageKind::NestedFixFeedback { input, step_inc } => {
-            if *step_inc == 0 || stage.scope.0 == 0 || stages[input.index()].scope != stage.scope {
-                return Err(TraceOrderError::InvalidStreamScope {
-                    plan_index,
-                    stage: sid,
-                    detail: "NestedFixFeedback requires step_inc >= 1 and nested scope >= 1",
-                });
-            }
-        }
-        _ => {
-            for inp in stage_inputs(&stage.kind).into_iter().flatten() {
-                if stage.scope < stages[inp.index()].scope {
-                    return Err(TraceOrderError::InvalidStreamScope {
-                        plan_index,
-                        stage: sid,
-                        detail: "wave scope depth cannot decrease without LeaveScope",
-                    });
-                }
-            }
-        }
+    if min_delay == 0 {
+        return Err(TraceOrderError::InvalidWaveDelay {
+            value,
+            delta_scope,
+            min_delay,
+        });
+    }
+    let err = TraceOrderError::UngroundedWaveDelay {
+        value,
+        delta_scope,
+        min_delay,
+    };
+    let Some(w) = witness else {
+        return Err(err);
+    };
+    let Some(vdef) = module.values.get(value) else {
+        return Err(err);
+    };
+    let ValueOrigin::NodeOutput { node, .. } = vdef.origin else {
+        return Err(err);
+    };
+    if module.nodes.get(node).is_none_or(|n| {
+        matches!(
+            n.kind,
+            NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return
+        )
+    }) {
+        return Err(err);
+    }
+    let Some(plan) = module.stream_plans.get(w.plan_index as usize) else {
+        return Err(err);
+    };
+    let Some(stage) = plan.stages.get(w.stage_id as usize) else {
+        return Err(err);
+    };
+    if stage.region_id != vdef.region.index() as u32 || stage.scope.0 != delta_scope {
+        return Err(err);
+    }
+    let Some(delay) = stage_positive_delay(&stage.kind) else {
+        return Err(err);
+    };
+    if delay < min_delay {
+        return Err(err);
     }
     Ok(())
-}
-
-fn check_stream_cycles_delta_positive(
-    plan_index: usize,
-    stages: &[StreamStage],
-) -> Result<(), TraceOrderError> {
-    let n = stages.len();
-    let (offsets, edges) = build_forward_csr(stages);
-    let mut state = PeelTarjan::new(n, plan_index);
-    let mut worklist: Vec<Vec<usize>> = vec![(0..n).collect()];
-    while let Some(nodes) = worklist.pop() {
-        let mut min_depth = u16::MAX;
-        for &u in &nodes {
-            min_depth = min_depth.min(stages[u].scope.0);
-        }
-        state.peel_scope_level(stages, &offsets, &edges, &nodes, min_depth, &mut worklist)?;
-    }
-    Ok(())
-}
-
-fn build_forward_csr(stages: &[StreamStage]) -> (Vec<usize>, Vec<usize>) {
-    let n = stages.len();
-    let mut deg = vec![0usize; n];
-    for stage in stages {
-        for inp in stage_inputs(&stage.kind).into_iter().flatten() {
-            deg[inp.index()] += 1;
-        }
-    }
-    let mut offsets = vec![0usize; n + 1];
-    for i in 0..n {
-        offsets[i + 1] = offsets[i] + deg[i];
-    }
-    let mut edges = vec![0usize; offsets[n]];
-    let mut cursor = offsets[..n].to_vec();
-    for (dst, stage) in stages.iter().enumerate() {
-        for inp in stage_inputs(&stage.kind).into_iter().flatten() {
-            let src = inp.index();
-            edges[cursor[src]] = dst;
-            cursor[src] += 1;
-        }
-    }
-    (offsets, edges)
-}
-
-#[inline]
-const fn edge_survives(dst: &StreamStage, min_depth: u16) -> bool {
-    !(stage_positive_delay(&dst.kind).is_some() && dst.scope.0 <= min_depth)
-}
-
-struct PeelTarjan {
-    plan_index: usize,
-    epoch: u64,
-    member_ep: Vec<u64>,
-    visit_ep: Vec<u64>,
-    disc: Vec<u32>,
-    low: Vec<u32>,
-    on_stack: Vec<u64>,
-    stack: Vec<usize>,
-    frames: Vec<(usize, usize)>,
-}
-
-impl PeelTarjan {
-    fn new(n: usize, plan_index: usize) -> Self {
-        Self {
-            plan_index,
-            epoch: 0,
-            member_ep: vec![0; n],
-            visit_ep: vec![0; n],
-            disc: vec![0; n],
-            low: vec![0; n],
-            on_stack: vec![0; n],
-            stack: Vec::with_capacity(n),
-            frames: Vec::with_capacity(n),
-        }
-    }
-
-    fn peel_scope_level(
-        &mut self,
-        stages: &[StreamStage],
-        offsets: &[usize],
-        edges: &[usize],
-        nodes: &[usize],
-        min_depth: u16,
-        worklist: &mut Vec<Vec<usize>>,
-    ) -> Result<(), TraceOrderError> {
-        self.epoch = self.epoch.wrapping_add(1).max(1);
-        let ep = self.epoch;
-        for &u in nodes {
-            self.member_ep[u] = ep;
-        }
-        let mut next_disc = 1u32;
-        for &start in nodes {
-            if self.visit_ep[start] == ep {
-                continue;
-            }
-            self.dfs(
-                stages,
-                offsets,
-                edges,
-                start,
-                min_depth,
-                &mut next_disc,
-                worklist,
-            )?;
-        }
-        Ok(())
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "iterative Tarjan SCC peeler threads CSR graph, depth, and worklist"
-    )]
-    fn dfs(
-        &mut self,
-        stages: &[StreamStage],
-        offsets: &[usize],
-        edges: &[usize],
-        start: usize,
-        min_depth: u16,
-        next_disc: &mut u32,
-        worklist: &mut Vec<Vec<usize>>,
-    ) -> Result<(), TraceOrderError> {
-        let ep = self.epoch;
-        self.stack.clear();
-        self.frames.clear();
-        self.push_node(start, offsets[start], next_disc);
-        while let Some((u, ei)) = self.frames.pop() {
-            if ei < offsets[u + 1] {
-                self.frames.push((u, ei + 1));
-                let v = edges[ei];
-                if self.member_ep[v] != ep || !edge_survives(&stages[v], min_depth) {
-                    continue;
-                }
-                if self.visit_ep[v] != ep {
-                    self.push_node(v, offsets[v], next_disc);
-                } else if self.on_stack[v] == ep {
-                    self.low[u] = self.low[u].min(self.disc[v]);
-                }
-                continue;
-            }
-            if let Some(&(p, _)) = self.frames.last() {
-                self.low[p] = self.low[p].min(self.low[u]);
-            }
-            if self.low[u] == self.disc[u] {
-                self.pop_scc(stages, offsets, edges, u, min_depth, worklist)?;
-            }
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn push_node(&mut self, u: usize, first_edge: usize, next_disc: &mut u32) {
-        let ep = self.epoch;
-        self.visit_ep[u] = ep;
-        self.disc[u] = *next_disc;
-        self.low[u] = *next_disc;
-        *next_disc += 1;
-        self.on_stack[u] = ep;
-        self.stack.push(u);
-        self.frames.push((u, first_edge));
-    }
-
-    fn pop_scc(
-        &mut self,
-        stages: &[StreamStage],
-        offsets: &[usize],
-        edges: &[usize],
-        root: usize,
-        min_depth: u16,
-        worklist: &mut Vec<Vec<usize>>,
-    ) -> Result<(), TraceOrderError> {
-        let mut scc = Vec::new();
-        while let Some(w) = self.stack.pop() {
-            self.on_stack[w] = 0;
-            scc.push(w);
-            if w == root {
-                break;
-            }
-        }
-        let self_loop = scc.len() == 1
-            && edges[offsets[root]..offsets[root + 1]]
-                .iter()
-                .any(|&v| v == root && edge_survives(&stages[root], min_depth));
-        if scc.len() >= 2 || self_loop {
-            let mut scc_min = u16::MAX;
-            let mut offender = stages[root].id.0;
-            for &u in &scc {
-                let d = stages[u].scope.0;
-                if d < scc_min {
-                    scc_min = d;
-                    offender = stages[u].id.0;
-                }
-            }
-            if scc_min == min_depth {
-                return Err(TraceOrderError::ZeroDelayStreamCycle {
-                    plan_index: self.plan_index,
-                    stage: offender,
-                });
-            }
-            worklist.push(scc);
-        }
-        Ok(())
-    }
 }

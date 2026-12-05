@@ -188,7 +188,8 @@ pub(super) fn eval_fused_batch(
         }
         out.push(cur);
     }
-    match canonicalize_rows(&out, failure_tag_of(effect)) {
+    let collapse_effect = steps.last().copied().map_or(effect, FusedChainStep::effect);
+    match canonicalize_rows(&out, failure_tag_of(collapse_effect)) {
         Ok(canon) => Ok(StreamEvalOutcome::Value(StreamValue::Batch(canon))),
         Err(atom) => Ok(StreamEvalOutcome::FailureAtom(atom)),
     }

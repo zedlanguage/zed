@@ -19,18 +19,19 @@ use zed_verify::termination::{
     build_guarded_linear_decrease_witness, verify_termination_cert_against_zir,
 };
 use zed_verify::{
-    DisjointWriteWitness, Grade, HyperplaneWitness, KIND_TERMINATION_CERT, LoopWitnessKind,
-    NumericEdgeWitness, SlotNumericWitness, TermCallEdge, TermEdgeOrigin, TermSizeEdge,
-    TermSizeRel, TerminationCert, TerminationMemberSpec, TerminationProofWitness,
-    TerminationSccCert, TraceOrderCert, decode_trace_order_cert, encode_trace_order_cert,
-    verify_trace_order_cert,
+    DisjointWriteWitness, GenLagWitness, GenPlanRef, Grade, HyperplaneWitness,
+    KIND_TERMINATION_CERT, LoopWitnessKind, NumericEdgeWitness, SlotNumericWitness, TermCallEdge,
+    TermEdgeOrigin, TermSizeEdge, TermSizeRel, TerminationCert, TerminationMemberSpec,
+    TerminationProofWitness, TerminationSccCert, TraceOrderCert, WaveDelayWitness,
+    decode_trace_order_cert, encode_trace_order_cert, verify_trace_order_cert,
 };
 use zed_zir::{
     ApplyTarget, ConstVal, DdgEdgeRank, DomainSummary, EdgeFact, ElseArm, FrameAccessKind,
     FrameAccessSite, FrameBoundsProof, FrameVarWindowSpec, FrameWindowPlan, IntInterval,
-    ModuleBuilder, OrderTag, ParamSpec, PrimOp, RegionId, RegionKind, StreamEffect, StreamPlan,
-    StreamStage, StreamStageId, StreamStageKind, ThetaRetentionSpec, ThetaStepCountSpec,
-    ValueDdgRank, ValueId, VersionRank, WaveScopeDepth, ZirModule, ZirType, alpha_hash_module,
+    ModuleBuilder, NodeId, OrderTag, ParamSpec, PrimOp, RegionId, RegionKind, StreamEffect,
+    StreamPlan, StreamStage, StreamStageId, StreamStageKind, ThetaRetentionSpec,
+    ThetaStepCountSpec, ValueDdgRank, ValueId, VersionRank, WaveScopeDepth, ZirModule, ZirType,
+    alpha_hash_module,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -72,7 +73,7 @@ fn emit_finite_for_theta(
     region: RegionId,
     init: ValueId,
     limit: ValueId,
-) -> Result<ValueId, Box<dyn Error>> {
+) -> Result<(NodeId, ValueId), Box<dyn Error>> {
     let sp = Span::synthetic();
     let int_f = EdgeFact::typed(ZirType::Int);
     let bool_f = EdgeFact::typed(ZirType::Bool);
@@ -84,8 +85,8 @@ fn emit_finite_for_theta(
     let (_, next_i) = b.emit_prim(tb, PrimOp::Add, &[tp[0], one], int_f.clone(), sp)?;
     let (_, cont) = b.emit_prim(tb, PrimOp::Lt, &[tp[0], tp[1]], bool_f, sp)?;
     b.set_region_results(tb, &[cont, next_i, tp[1]])?;
-    let (_, outs) = b.emit_theta(region, tb, &[init, limit], &[int_f.clone(), int_f], sp)?;
-    Ok(outs[0])
+    let (nid, outs) = b.emit_theta(region, tb, &[init, limit], &[int_f.clone(), int_f], sp)?;
+    Ok((nid, outs[0]))
 }
 
 fn mk_stage(id: u32, scope: u16, kind: StreamStageKind) -> StreamStage {
@@ -204,10 +205,16 @@ fn build_baseline() -> Result<Baseline, Box<dyn Error>> {
     )?;
     let (_, v_zero) = b.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), sp)?;
     let (_, v_ten) = b.emit_const(body, ConstVal::Int(Int::from(10)), int_f.clone(), sp)?;
-    let v_loop = emit_finite_for_theta(&mut b, body, v_zero, v_ten)?;
+    let (theta_nid, v_loop) = emit_finite_for_theta(&mut b, body, v_zero, v_ten)?;
     let (_, v_add) = b.emit_prim(body, PrimOp::Add, &[v_zero, v_ten], int_f.clone(), sp)?;
-    let (_, v_sub) = b.emit_prim(body, PrimOp::Sub, &[v_add, v_zero], int_f.clone(), sp)?;
-    let (_, v_mul) = b.emit_prim(body, PrimOp::Mul, &[v_sub, v_ten], int_f.clone(), sp)?;
+    let (_, v_sub) = b.emit_prim(
+        body,
+        PrimOp::ArrayMake,
+        &[v_add, v_zero],
+        EdgeFact::typed(ZirType::Unknown),
+        sp,
+    )?;
+    let (_, v_mul) = b.emit_prim(body, PrimOp::Mul, &[v_loop, v_ten], int_f.clone(), sp)?;
     let (_, cond) = b.emit_prim(body, PrimOp::Le, &[p[0], v_zero], bool_f, sp)?;
 
     let (br_e, ep) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(nat_f.clone())])?;
@@ -280,8 +287,6 @@ fn build_baseline() -> Result<Baseline, Box<dyn Error>> {
     module.ddg_ranks = vec![
         rk(v_zero, None, DdgEdgeRank::Tier1Static, 0, 0),
         rk(v_ten, Some(v_zero), DdgEdgeRank::Tier1Static, 0, 1),
-        rk(gout[0], Some(v_ten), DdgEdgeRank::Tier2BranchInduced, 0, 2),
-        rk(eout[0], Some(v_ten), DdgEdgeRank::Tier2BranchInduced, 0, 3),
         rk(
             v_add,
             Some(v_ten),
@@ -321,8 +326,16 @@ fn build_baseline() -> Result<Baseline, Box<dyn Error>> {
             2,
         ),
         rk(
-            v_fin,
+            gout[0],
             Some(v_rec[0]),
+            DdgEdgeRank::Tier2BranchInduced,
+            2,
+            3,
+        ),
+        rk(eout[0], Some(v_ten), DdgEdgeRank::Tier2BranchInduced, 2, 4),
+        rk(
+            v_fin,
+            Some(gout[0]),
             DdgEdgeRank::Tier3WaveDelay {
                 delta_scope: 0,
                 min_delay: 2,
@@ -349,16 +362,31 @@ fn build_baseline() -> Result<Baseline, Box<dyn Error>> {
         claimed_static_bytes: None,
     });
     let alpha = alpha_hash_module(&module, &interner)?;
-    let cert = TraceOrderCert::new(
+    let cert = TraceOrderCert::new_with_bindings(
         alpha,
         vec![DisjointWriteWitness {
             witness_id: 7,
+            target_value: v_sub,
+            region: body,
             partition_keys: vec![0, 4, 9],
         }],
         vec![HyperplaneWitness {
             schedule_id: 11,
+            target_value: v_mul,
+            region: body,
             normal: vec![1, 2],
             deps: vec![vec![1, 0], vec![0, 1], vec![-1, 1]],
+        }],
+        vec![GenLagWitness {
+            target_value: v_loop,
+            theta_node: theta_nid,
+            plan: GenPlanRef::FramePlan(0),
+            var_slot: 0,
+        }],
+        vec![WaveDelayWitness {
+            target_value: v_fin,
+            plan_index: 0,
+            stage_id: 0,
         }],
         vec![tc],
     );
@@ -377,10 +405,12 @@ fn rehash(
     c: &TraceOrderCert,
 ) -> Result<TraceOrderCert, Box<dyn Error>> {
     let alpha = alpha_hash_module(m, i)?;
-    Ok(TraceOrderCert::new(
+    Ok(TraceOrderCert::new_with_bindings(
         alpha,
         c.disjoint_witnesses.clone(),
         c.hyperplane_witnesses.clone(),
+        c.gen_lag_witnesses.clone(),
+        c.wave_delay_witnesses.clone(),
         c.termination_certs.clone(),
     ))
 }
@@ -434,14 +464,14 @@ fn semantic_mutants() -> Vec<(&'static str, bool, MutantFn)> {
             b.module.ddg_ranks[1].edge_rank = DdgEdgeRank::Tier2BranchInduced;
         }),
         ("A10_versioned_read_future_epoch", true, |b| {
-            b.module.ddg_ranks[4].edge_rank = DdgEdgeRank::Tier2VersionedRead { ver_epoch: 1 };
+            b.module.ddg_ranks[2].edge_rank = DdgEdgeRank::Tier2VersionedRead { ver_epoch: 1 };
         }),
         ("A11_versioned_read_source_epoch_mismatch", true, |b| {
-            b.module.ddg_ranks[4].version_rank = VersionRank::new(3, 0);
-            b.module.ddg_ranks[4].edge_rank = DdgEdgeRank::Tier2VersionedRead { ver_epoch: 2 };
+            b.module.ddg_ranks[2].version_rank = VersionRank::new(3, 0);
+            b.module.ddg_ranks[2].edge_rank = DdgEdgeRank::Tier2VersionedRead { ver_epoch: 2 };
         }),
         ("A12_disjoint_write_missing_witness_id", true, |b| {
-            b.module.ddg_ranks[5].edge_rank = DdgEdgeRank::Tier2DisjointWrite { witness_id: 999 };
+            b.module.ddg_ranks[3].edge_rank = DdgEdgeRank::Tier2DisjointWrite { witness_id: 999 };
         }),
         ("A13_disjoint_write_singleton_partition", true, |b| {
             b.cert.disjoint_witnesses[0].partition_keys = vec![0];
@@ -449,21 +479,21 @@ fn semantic_mutants() -> Vec<(&'static str, bool, MutantFn)> {
         ("A14_disjoint_write_duplicate_keys", true, |b| {
             b.cert.disjoint_witnesses[0].partition_keys = vec![0, 4, 4];
         }),
-        // Group B: Tier 3 Generation, Hyperplane, RecCall, and Scoped Wave Mutants (20)
+        // Group B: Tier 3 Generation, Hyperplane, RecCall, and Scoped Wave Mutants (25)
         ("B01_gen_lag_zero_min_lag", true, |b| {
-            b.module.ddg_ranks[6].edge_rank = DdgEdgeRank::Tier3GenLag {
+            b.module.ddg_ranks[4].edge_rank = DdgEdgeRank::Tier3GenLag {
                 min_lag: 0,
                 max_window: 2,
             };
         }),
         ("B02_gen_lag_max_window_lt_min_lag", true, |b| {
-            b.module.ddg_ranks[6].edge_rank = DdgEdgeRank::Tier3GenLag {
+            b.module.ddg_ranks[4].edge_rank = DdgEdgeRank::Tier3GenLag {
                 min_lag: 2,
                 max_window: 1,
             };
         }),
         ("B03_gen_lag_exceeds_frame_retention", true, |b| {
-            b.module.ddg_ranks[6].edge_rank = DdgEdgeRank::Tier3GenLag {
+            b.module.ddg_ranks[4].edge_rank = DdgEdgeRank::Tier3GenLag {
                 min_lag: 1,
                 max_window: 5,
             };
@@ -472,7 +502,7 @@ fn semantic_mutants() -> Vec<(&'static str, bool, MutantFn)> {
             b.module.frame_plans.clear();
         }),
         ("B05_hyperplane_missing_schedule_id", true, |b| {
-            b.module.ddg_ranks[7].edge_rank = DdgEdgeRank::Tier3Hyperplane { schedule_id: 404 };
+            b.module.ddg_ranks[5].edge_rank = DdgEdgeRank::Tier3Hyperplane { schedule_id: 404 };
         }),
         ("B06_hyperplane_duplicate_schedule_id", true, |b| {
             let dup = b.cert.hyperplane_witnesses[0].clone();
@@ -498,18 +528,18 @@ fn semantic_mutants() -> Vec<(&'static str, bool, MutantFn)> {
             b.cert.hyperplane_witnesses[0].deps = vec![vec![1]];
         }),
         ("B13_rec_call_missing_scc_cert", true, |b| {
-            b.module.ddg_ranks[8].edge_rank = DdgEdgeRank::Tier3RecCall { scc_id: 99 };
+            b.module.ddg_ranks[6].edge_rank = DdgEdgeRank::Tier3RecCall { scc_id: 99 };
         }),
         ("B14_rec_call_duplicate_scc_id", true, |b| {
             let dup = b.cert.termination_certs[0].clone();
             b.cert.termination_certs.push(dup);
         }),
         ("B15_rec_call_on_const_value", true, |b| {
-            b.module.ddg_ranks[8].value = b.v_const;
+            b.module.ddg_ranks[6].value = b.v_const;
             b.module.ddg_ranks.remove(0);
         }),
         ("B16_rec_call_unrelated_callee", true, |b| {
-            b.module.ddg_ranks[8].value = b.v_rec_call;
+            b.module.ddg_ranks[6].value = b.v_rec_call;
         }),
         ("B17_wave_delay_zero_min_delay", true, |b| {
             b.module.ddg_ranks[9].edge_rank = DdgEdgeRank::Tier3WaveDelay {
@@ -531,6 +561,27 @@ fn semantic_mutants() -> Vec<(&'static str, bool, MutantFn)> {
                 input: StreamStageId(3),
                 depth: 0,
             };
+        }),
+        ("B21_r5_u1_missing_term_cert_uncertified_scc", true, |b| {
+            b.module.ddg_ranks.remove(6);
+            b.module.ddg_ranks[6].source = Some(b.module.ddg_ranks[5].value);
+            b.cert.termination_certs.clear();
+        }),
+        ("B22_r5_u1_versioned_read_none_source", true, |b| {
+            b.module.ddg_ranks[2].source = None;
+        }),
+        ("B23_r5_u1_disjoint_witness_wrong_target", true, |b| {
+            b.cert.disjoint_witnesses[0].target_value = b.v_const;
+        }),
+        ("B24_r5_u1_hyperplane_witness_wrong_target", true, |b| {
+            b.cert.hyperplane_witnesses[0].target_value = b.v_const;
+        }),
+        ("B25_r5_u1_vacuous_empty_ddg_ranks", true, |b| {
+            b.module.ddg_ranks.clear();
+            b.cert.disjoint_witnesses.clear();
+            b.cert.hyperplane_witnesses.clear();
+            b.cert.gen_lag_witnesses.clear();
+            b.cert.wave_delay_witnesses.clear();
         }),
         // Group D: Embedded TerminationCert & ZIR Integrity Mutants (6)
         ("D01_term_tampered_farkas_coeff", true, |b| {

@@ -232,7 +232,7 @@ fn is_non_default_may_fail(effect: StreamEffect) -> bool {
 
 fn stage_op_can_fail(kind: &StreamStageKind) -> bool {
     match kind {
-        StreamStageKind::Map { op, .. } => op.can_fail(),
+        StreamStageKind::Map { op, .. } => op.can_fail_stage(),
         StreamStageKind::Where { pred, .. } => pred.can_fail(),
         StreamStageKind::Fold { op, .. } => op.can_fail(),
         _ => false,

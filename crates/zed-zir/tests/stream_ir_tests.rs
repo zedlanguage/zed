@@ -143,6 +143,11 @@ fn invertibility_tiers_witness_projection_and_map_op_predicates() {
     assert!(!StreamMapOp::Identity.can_fail());
     assert!(!StreamMapOp::TagValue(1).can_fail());
     assert!(!StreamMapOp::KeyMod { modulus: 4 }.can_fail());
+    assert!(!StreamMapOp::Identity.can_fail_stage());
+    assert!(!StreamMapOp::TagValue(1).can_fail_stage());
+    assert!(StreamMapOp::KeyMod { modulus: 4 }.can_fail_stage());
+    assert!(StreamMapOp::AddConst(1).can_fail_stage());
+    assert!(StreamMapOp::MulConst(0).can_fail_stage());
     assert!(StreamMapOp::AddConst(1).can_fail());
     assert!(StreamMapOp::MulConst(2).can_fail());
     assert!(StreamMapOp::CheckedDivConst(2).can_fail());
@@ -275,20 +280,15 @@ fn alpha_invariant_arrangement_keys_and_all_stage_hashing() {
     wave_arr.order = OrderTag::Wave;
     stages.push(wave_arr);
 
-    let mut scope_arr = stage(
+    let mut enter_scope = stage(
         7,
-        StreamStageKind::Arrangement {
+        StreamStageKind::EnterScope {
             input: StreamStageId(1),
-            key_extractor: KeyExtractorOp::AffineKey {
-                slope: 2,
-                offset: 1,
-            },
-            order: OrderTag::Lex,
-            scope: WaveScopeDepth(1),
+            inner_scope: 1,
         },
     );
-    scope_arr.scope = WaveScopeDepth(1);
-    stages.push(scope_arr);
+    enter_scope.scope = WaveScopeDepth(1);
+    stages.push(enter_scope);
 
     let mut custom_arr = stage(
         8,
@@ -498,6 +498,22 @@ fn alpha_invariant_arrangement_keys_and_all_stage_hashing() {
         },
     ));
 
+    let k_aff = KeyExtractorOp::AffineKey {
+        slope: 2,
+        offset: 1,
+    };
+    let mut scope_arr = stage(
+        27,
+        StreamStageKind::Arrangement {
+            input: StreamStageId(7),
+            key_extractor: k_aff,
+            order: OrderTag::Lex,
+            scope: WaveScopeDepth(1),
+        },
+    );
+    scope_arr.scope = WaveScopeDepth(1);
+    stages.push(scope_arr);
+
     let plan = StreamPlan {
         stages,
         outputs: vec![
@@ -518,10 +534,7 @@ fn alpha_invariant_arrangement_keys_and_all_stage_hashing() {
         WaveScopeDepth(0),
         OrderTag::Lex,
         StreamEffect::Pure,
-        KeyExtractorOp::AffineKey {
-            slope: 2,
-            offset: 1,
-        },
+        k_aff,
         alpha[1],
     );
     let k5 = compute_arrangement_key(
@@ -529,10 +542,7 @@ fn alpha_invariant_arrangement_keys_and_all_stage_hashing() {
         WaveScopeDepth(0),
         OrderTag::Lex,
         StreamEffect::Pure,
-        KeyExtractorOp::AffineKey {
-            slope: 2,
-            offset: 1,
-        },
+        k_aff,
         alpha[4],
     );
     assert_eq!(k2, k5);
@@ -541,10 +551,7 @@ fn alpha_invariant_arrangement_keys_and_all_stage_hashing() {
         WaveScopeDepth(0),
         OrderTag::Wave,
         StreamEffect::Pure,
-        KeyExtractorOp::AffineKey {
-            slope: 2,
-            offset: 1,
-        },
+        k_aff,
         alpha[1],
     );
     let k_scope = compute_arrangement_key(
@@ -552,10 +559,7 @@ fn alpha_invariant_arrangement_keys_and_all_stage_hashing() {
         WaveScopeDepth(1),
         OrderTag::Lex,
         StreamEffect::Pure,
-        KeyExtractorOp::AffineKey {
-            slope: 2,
-            offset: 1,
-        },
+        k_aff,
         alpha[1],
     );
     let k_reg = compute_arrangement_key(

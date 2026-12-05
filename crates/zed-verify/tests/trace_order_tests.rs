@@ -9,17 +9,17 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_verify::{
-    CertError, DisjointWriteWitness, Grade, HyperplaneWitness, KIND_TERMINATION_CERT,
-    KIND_TRACE_ORDER_CERT, LoopWitnessKind, TermCallEdge, TermEdgeOrigin, TermSizeEdge,
-    TermSizeRel, TerminationCert, TerminationMemberSpec, TerminationProofWitness,
-    TerminationSccCert, TraceOrderCert, TraceOrderError, check_version_rank_order,
-    compute_trace_order_cert_digest, decode_trace_order_cert, encode_trace_order_cert,
-    verify_trace_order_cert,
+    CertError, DisjointWriteWitness, GenLagWitness, GenPlanRef, Grade, HyperplaneWitness,
+    KIND_TERMINATION_CERT, KIND_TRACE_ORDER_CERT, LoopWitnessKind, TermCallEdge, TermEdgeOrigin,
+    TermSizeEdge, TermSizeRel, TerminationCert, TerminationMemberSpec, TerminationProofWitness,
+    TerminationSccCert, TraceOrderCert, TraceOrderError, WaveDelayWitness,
+    check_version_rank_order, compute_trace_order_cert_digest, decode_trace_order_cert,
+    encode_trace_order_cert, verify_trace_order_cert,
 };
 use zed_zir::{
     ApplyTarget, ConstVal, DdgEdgeRank, EdgeFact, ElseArm, FrameAccessKind, FrameAccessSite,
-    FrameBoundsProof, FrameVarWindowSpec, FrameWindowPlan, ModuleBuilder, OrderTag, ParamSpec,
-    PrimOp, RegionId, RegionKind, StreamEffect, StreamMapOp, StreamPlan, StreamStage,
+    FrameBoundsProof, FrameVarWindowSpec, FrameWindowPlan, ModuleBuilder, NodeId, OrderTag,
+    ParamSpec, PrimOp, RegionId, RegionKind, StreamEffect, StreamMapOp, StreamPlan, StreamStage,
     StreamStageId, StreamStageKind, ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind,
     ThetaLoopPlan, ThetaRetentionSpec, ThetaStepCountSpec, ValueDdgRank, ValueId, VersionRank,
     WaveScopeDepth, ZirModule, ZirType, alpha_hash_module,
@@ -61,7 +61,7 @@ fn emit_finite_for_theta(
     region: RegionId,
     init: ValueId,
     limit: ValueId,
-) -> Result<ValueId, Box<dyn Error>> {
+) -> Result<(NodeId, ValueId), Box<dyn Error>> {
     let sp = Span::synthetic();
     let int_f = EdgeFact::typed(ZirType::Int);
     let bool_f = EdgeFact::typed(ZirType::Bool);
@@ -73,8 +73,8 @@ fn emit_finite_for_theta(
     let (_, next_i) = b.emit_prim(tb, PrimOp::Add, &[tp[0], one], int_f.clone(), sp)?;
     let (_, cont) = b.emit_prim(tb, PrimOp::Lt, &[tp[0], tp[1]], bool_f, sp)?;
     b.set_region_results(tb, &[cont, next_i, tp[1]])?;
-    let (_, outs) = b.emit_theta(region, tb, &[init, limit], &[int_f.clone(), int_f], sp)?;
-    Ok(outs[0])
+    let (nid, outs) = b.emit_theta(region, tb, &[init, limit], &[int_f.clone(), int_f], sp)?;
+    Ok((nid, outs[0]))
 }
 
 fn struct_edge() -> TermCallEdge {
@@ -240,6 +240,8 @@ struct FullTierFixture {
     plain_val: ValueId,
     ranked_src: ValueId,
     branch_val: ValueId,
+    dw_val: ValueId,
+    body: RegionId,
 }
 
 fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dyn Error>> {
@@ -259,10 +261,10 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
     )?;
     let (_, v_zero) = b.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), sp)?;
     let (_, v_ten) = b.emit_const(body, ConstVal::Int(Int::from(10)), int_f.clone(), sp)?;
-    let v_loop = emit_finite_for_theta(&mut b, body, v_zero, v_ten)?;
+    let (theta_nid, v_loop) = emit_finite_for_theta(&mut b, body, v_zero, v_ten)?;
     let (_, v_add) = b.emit_prim(body, PrimOp::Add, &[v_zero, v_ten], int_f.clone(), sp)?;
-    let (_, v_sub) = b.emit_prim(body, PrimOp::Sub, &[v_add, v_zero], int_f.clone(), sp)?;
-    let (_, v_mul) = b.emit_prim(body, PrimOp::Mul, &[v_sub, v_ten], int_f.clone(), sp)?;
+    let (_, v_sub) = b.emit_prim(body, PrimOp::ArrayMake, &[v_add, v_zero], any_f.clone(), sp)?;
+    let (_, v_mul) = b.emit_prim(body, PrimOp::Mul, &[v_loop, v_ten], int_f.clone(), sp)?;
     let (_, v_flag) = b.emit_const(body, ConstVal::Bool(false), bool_f, sp)?;
 
     let (br_e, ep) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(any_f.clone())])?;
@@ -338,18 +340,6 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
             VersionRank::new(0, 2),
         ),
         ValueDdgRank::new(
-            g_out[0],
-            Some(v_ten),
-            DdgEdgeRank::Tier2BranchInduced,
-            VersionRank::new(0, 3),
-        ),
-        ValueDdgRank::new(
-            e_out[0],
-            Some(v_ten),
-            DdgEdgeRank::Tier2BranchInduced,
-            VersionRank::new(0, 4),
-        ),
-        ValueDdgRank::new(
             v_add,
             Some(v_ten),
             DdgEdgeRank::Tier2VersionedRead { ver_epoch: 0 },
@@ -383,8 +373,20 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
             VersionRank::new(2, 2),
         ),
         ValueDdgRank::new(
-            v_fin,
+            g_out[0],
             Some(v_rec[0]),
+            DdgEdgeRank::Tier2BranchInduced,
+            VersionRank::new(2, 3),
+        ),
+        ValueDdgRank::new(
+            e_out[0],
+            Some(v_ten),
+            DdgEdgeRank::Tier2BranchInduced,
+            VersionRank::new(2, 4),
+        ),
+        ValueDdgRank::new(
+            v_fin,
+            Some(g_out[0]),
             DdgEdgeRank::Tier3WaveDelay {
                 delta_scope: 0,
                 min_delay: 2,
@@ -408,24 +410,41 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
     };
     let tc = scc_cert(42, vec![member("all_tiers", 1)], vec![struct_edge()], proof);
     let alpha = alpha_hash_module(&module, &interner)?;
-    let cert = TraceOrderCert::new(
+    let cert = TraceOrderCert::new_with_bindings(
         alpha,
         vec![DisjointWriteWitness {
             witness_id: 7,
+            target_value: v_sub,
+            region: body,
             partition_keys: vec![0, 4, 9],
         }],
         vec![
             HyperplaneWitness {
                 schedule_id: 11,
+                target_value: v_mul,
+                region: body,
                 normal: vec![1, 2],
                 deps: vec![vec![1, 0], vec![0, 1], vec![-1, 1]],
             },
             HyperplaneWitness {
                 schedule_id: 12,
+                target_value: v_loop,
+                region: body,
                 normal: vec![i64::MIN],
                 deps: vec![vec![-1]],
             },
         ],
+        vec![GenLagWitness {
+            target_value: v_loop,
+            theta_node: theta_nid,
+            plan: GenPlanRef::FramePlan(0),
+            var_slot: 0,
+        }],
+        vec![WaveDelayWitness {
+            target_value: v_fin,
+            plan_index: 0,
+            stage_id: 1,
+        }],
         vec![tc],
     );
     Ok(FullTierFixture {
@@ -435,6 +454,8 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
         plain_val: v_zero,
         ranked_src: v_ten,
         branch_val: v_t0,
+        dw_val: v_sub,
+        body,
     })
 }
 
@@ -444,10 +465,12 @@ fn rehash_cert(
     base: &TraceOrderCert,
 ) -> Result<TraceOrderCert, Box<dyn Error>> {
     let alpha = alpha_hash_module(module, interner)?;
-    Ok(TraceOrderCert::new(
+    Ok(TraceOrderCert::new_with_bindings(
         alpha,
         base.disjoint_witnesses.clone(),
         base.hyperplane_witnesses.clone(),
+        base.gen_lag_witnesses.clone(),
+        base.wave_delay_witnesses.clone(),
         base.termination_certs.clone(),
     ))
 }
@@ -491,13 +514,16 @@ fn trace_order_cert_full_tiers_1_2_3_and_codec_roundtrip() -> TestRes {
     let rep_fuel = verify_trace_order_cert(&fix_fuel.module, &fix_fuel.cert, &fix_fuel.interner)?;
     assert_eq!(rep_fuel.grade, Grade::Checked);
 
-    // ThetaLoopPlan FullHistory covers Tier3GenLag even without FrameWindowPlan.
+    // ThetaLoopPlan FullHistory covers Tier3GenLag when bound via GenPlanRef::ThetaPlan(0).
     let mut m_theta = fix.module.clone();
     m_theta.frame_plans.clear();
     m_theta
         .theta_plans
         .push(valid_theta_plan_full_history(&fix.interner));
-    let c_theta = rehash_cert(&m_theta, &fix.interner, &fix.cert)?;
+    let mut gl_theta = fix.cert.gen_lag_witnesses.clone();
+    gl_theta[0].plan = GenPlanRef::ThetaPlan(0);
+    let c_theta = rehash_cert(&m_theta, &fix.interner, &fix.cert)?
+        .with_tier3_bindings(gl_theta, fix.cert.wave_delay_witnesses.clone());
     assert_eq!(
         verify_trace_order_cert(&m_theta, &c_theta, &fix.interner)?.grade,
         Grade::Proved
@@ -614,7 +640,7 @@ fn trace_order_cert_rejects_every_tier1_tier2_adversarial_mutation() -> TestRes 
 
     // 8. Tier2VersionedRead future epoch & source epoch mismatch
     let mut m_fut = fix.module.clone();
-    m_fut.ddg_ranks[5].edge_rank = DdgEdgeRank::Tier2VersionedRead { ver_epoch: 5 };
+    m_fut.ddg_ranks[3].edge_rank = DdgEdgeRank::Tier2VersionedRead { ver_epoch: 5 };
     let c_fut = rehash_cert(&m_fut, &fix.interner, &fix.cert)?;
     assert!(matches!(
         verify_trace_order_cert(&m_fut, &c_fut, &fix.interner),
@@ -622,7 +648,7 @@ fn trace_order_cert_rejects_every_tier1_tier2_adversarial_mutation() -> TestRes 
     ));
 
     let mut m_epm = fix.module.clone();
-    m_epm.ddg_ranks[5].edge_rank = DdgEdgeRank::Tier2VersionedRead { ver_epoch: 1 };
+    m_epm.ddg_ranks[3].edge_rank = DdgEdgeRank::Tier2VersionedRead { ver_epoch: 1 };
     let c_epm = rehash_cert(&m_epm, &fix.interner, &fix.cert)?;
     assert!(matches!(
         verify_trace_order_cert(&m_epm, &c_epm, &fix.interner),
@@ -635,19 +661,25 @@ fn trace_order_cert_rejects_every_tier1_tier2_adversarial_mutation() -> TestRes 
 
     // 9. DisjointWriteWitness: duplicate id, singleton, unsorted/dup keys, missing id
     let alpha = fix.cert.module_alpha_hash;
-    let c_dup_dw = TraceOrderCert::new(
+    let c_dup_dw = TraceOrderCert::new_with_bindings(
         alpha,
         vec![
             DisjointWriteWitness {
                 witness_id: 7,
+                target_value: fix.dw_val,
+                region: fix.body,
                 partition_keys: vec![0, 1],
             },
             DisjointWriteWitness {
                 witness_id: 7,
+                target_value: fix.dw_val,
+                region: fix.body,
                 partition_keys: vec![2, 3],
             },
         ],
         fix.cert.hyperplane_witnesses.clone(),
+        fix.cert.gen_lag_witnesses.clone(),
+        fix.cert.wave_delay_witnesses.clone(),
         fix.cert.termination_certs.clone(),
     );
     assert_eq!(
@@ -656,13 +688,17 @@ fn trace_order_cert_rejects_every_tier1_tier2_adversarial_mutation() -> TestRes 
     );
 
     for bad_keys in [vec![1], vec![2, 2], vec![3, 1]] {
-        let c_bad_dw = TraceOrderCert::new(
+        let c_bad_dw = TraceOrderCert::new_with_bindings(
             alpha,
             vec![DisjointWriteWitness {
                 witness_id: 7,
+                target_value: fix.dw_val,
+                region: fix.body,
                 partition_keys: bad_keys,
             }],
             fix.cert.hyperplane_witnesses.clone(),
+            fix.cert.gen_lag_witnesses.clone(),
+            fix.cert.wave_delay_witnesses.clone(),
             fix.cert.termination_certs.clone(),
         );
         assert!(matches!(
@@ -671,10 +707,12 @@ fn trace_order_cert_rejects_every_tier1_tier2_adversarial_mutation() -> TestRes 
         ));
     }
 
-    let c_miss_dw = TraceOrderCert::new(
+    let c_miss_dw = TraceOrderCert::new_with_bindings(
         alpha,
         Vec::new(),
         fix.cert.hyperplane_witnesses.clone(),
+        fix.cert.gen_lag_witnesses.clone(),
+        fix.cert.wave_delay_witnesses.clone(),
         fix.cert.termination_certs.clone(),
     );
     assert!(matches!(
@@ -741,10 +779,14 @@ fn trace_order_cert_codec_rejects_malformed_payloads() -> TestRes {
     big.push(0); // 0 disjoint witnesses
     big.push(1); // 1 hyperplane witness
     big.push(1); // schedule_id = 1
+    big.push(0); // target_value = 0
+    big.push(0); // region = 0
     big.push(1); // normal len = 1
     big.push(9); // 9-byte BigInt (> i64::MAX)
     big.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1]);
     big.push(0); // 0 deps
+    big.push(0); // 0 gen_lag witnesses
+    big.push(0); // 0 wave_delay witnesses
     big.push(0); // 0 term certs
     big.extend_from_slice(&[0u8; 32]); // digest
     assert!(matches!(

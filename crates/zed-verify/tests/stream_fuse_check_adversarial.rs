@@ -439,8 +439,8 @@ fn verifier_rejects_forged_cse_onesided_distinct_and_push_pull_steps() {
             ),
             StreamStage {
                 id: StreamStageId(7),
-                region_id: 0,
-                scope: WaveScopeDepth(1), // different scope!
+                region_id: 1, // different region!
+                scope: WaveScopeDepth(0),
                 order: OrderTag::Lex,
                 effect: StreamEffect::Pure,
                 kind: StreamStageKind::Where {

@@ -9,29 +9,33 @@
 //! against untrusted [`zed_zir::ZirModule`] graphs in `O(V + E)` without
 //! trusting any upstream checker or optimizer flags.
 
-use thiserror::Error;
 use zed_hash::Digest;
 use zed_intern::Interner;
-use zed_zir::{ValueId, VersionRank, ZirModule};
+use zed_zir::{NodeId, RegionId, ValueId, VersionRank, ZirModule};
 
 use crate::Grade;
-use crate::cert_error::CertError;
-use crate::termination::{TerminationCert, TerminationVerifyError};
+use crate::termination::TerminationCert;
 use crate::trace_order_verify::verify_trace_order_cert_impl;
 
 pub use crate::trace_order_codec::{
     KIND_TRACE_ORDER_CERT, TRACE_ORDER_CERT_HASH_TAG, compute_trace_order_cert_digest,
     decode_trace_order_cert, encode_trace_order_cert,
 };
+pub use crate::trace_order_error::TraceOrderError;
 
-/// Verified partition witness grounding [`zed_zir::DdgEdgeRank::Tier2DisjointWrite`].
+/// Verified value- and region-bound partition witness grounding
+/// [`zed_zir::DdgEdgeRank::Tier2DisjointWrite`].
 ///
-/// Establishes that concurrent updates within one wave target strictly distinct
-/// partition keys or regions (`partition_keys.len() >= 2`, strictly ascending).
+/// Establishes that concurrent updates on `target_value` inside `region` target
+/// strictly distinct partition keys (`partition_keys.len() >= 2`, strictly ascending).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DisjointWriteWitness {
     /// Identifier referenced by `DdgEdgeRank::Tier2DisjointWrite { witness_id }`.
     pub witness_id: u32,
+    /// Exact SSA value in `module.values` governed by this disjoint-write partition.
+    pub target_value: ValueId,
+    /// Enclosing RVSDG region owning `target_value`.
+    pub region: RegionId,
     /// Strictly ascending, pairwise distinct partition keys (`len >= 2`).
     pub partition_keys: Vec<u64>,
 }
@@ -39,17 +43,60 @@ pub struct DisjointWriteWitness {
 /// Generalized `d`-D hyperplane wavefront schedule witness grounding
 /// [`zed_zir::DdgEdgeRank::Tier3Hyperplane`].
 ///
-/// Establishes exact overflow-checked `i128` dot product `normal · dep >= 1`
-/// for every dependence vector `dep` in `deps` (with uniform dimension `d >= 1`
-/// and non-empty `deps`).
+/// Bound to a specific `target_value` and enclosing `region` structurally tied
+/// to a `Theta` loop, establishing exact overflow-checked `i128` dot product
+/// `normal · dep >= 1` for every dependence vector `dep` in `deps`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct HyperplaneWitness {
     /// Schedule identifier referenced by `DdgEdgeRank::Tier3Hyperplane { schedule_id }`.
     pub schedule_id: u32,
+    /// Exact SSA value in `module.values` governed by this hyperplane schedule.
+    pub target_value: ValueId,
+    /// Enclosing RVSDG region owning `target_value`.
+    pub region: RegionId,
     /// Wavefront normal vector `n` of dimension `d >= 1`.
     pub normal: Vec<i64>,
     /// Non-empty list of dependence vectors `d_k`, each of dimension `d`.
     pub deps: Vec<Vec<i64>>,
+}
+
+/// Specific attached loop retention plan referenced by a [`GenLagWitness`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GenPlanRef {
+    /// Zero-based index into `module.frame_plans`.
+    FramePlan(u32),
+    /// Zero-based index into `module.theta_plans`.
+    ThetaPlan(u32),
+}
+
+/// Plan- and `Theta`-bound witness grounding [`zed_zir::DdgEdgeRank::Tier3GenLag`].
+///
+/// Eliminates module-wide retention pooling by binding `target_value` to its
+/// owning `theta_node` (`NodeKind::Theta`) and specific attached `(plan, var_slot)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GenLagWitness {
+    /// Exact SSA value in `module.values` carrying `Tier3GenLag`.
+    pub target_value: ValueId,
+    /// Owning `NodeKind::Theta` node in `module.nodes`.
+    pub theta_node: NodeId,
+    /// Specific attached `FrameWindowPlan` or `ThetaLoopPlan` bound injectively to `theta_node`.
+    pub plan: GenPlanRef,
+    /// Zero-based variable slot inside `plan`.
+    pub var_slot: u32,
+}
+
+/// Plan- and stage-bound witness grounding [`zed_zir::DdgEdgeRank::Tier3WaveDelay`].
+///
+/// Eliminates module-wide stream delay pooling by binding `target_value` to a
+/// specific verified `Delay` or `NestedFixFeedback` stage matching its region and scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WaveDelayWitness {
+    /// Exact SSA value in `module.values` carrying `Tier3WaveDelay`.
+    pub target_value: ValueId,
+    /// Zero-based index into `module.stream_plans`.
+    pub plan_index: u32,
+    /// Zero-based `Delay` or `NestedFixFeedback` stage index in `plan.stages`.
+    pub stage_id: u32,
 }
 
 /// Self-contained, module-bound tiny-TCB certificate unifying algebraic DDG
@@ -58,10 +105,14 @@ pub struct HyperplaneWitness {
 pub struct TraceOrderCert {
     /// α-invariant BLAKE3-256 digest of the target [`ZirModule`] (`zed_zir::alpha_hash_module`).
     pub module_alpha_hash: Digest,
-    /// Verified Tier-2 disjoint-write partition witnesses (unique `witness_id`).
+    /// Verified Tier-2 value-bound disjoint-write partition witnesses (unique `witness_id`).
     pub disjoint_witnesses: Vec<DisjointWriteWitness>,
-    /// Verified Tier-3 hyperplane wavefront schedule witnesses (unique `schedule_id`).
+    /// Verified Tier-3 value- and region-bound hyperplane schedule witnesses (unique `schedule_id`).
     pub hyperplane_witnesses: Vec<HyperplaneWitness>,
+    /// Verified Tier-3 `Theta`- and plan-bound generation-lag witnesses (unique `target_value`).
+    pub gen_lag_witnesses: Vec<GenLagWitness>,
+    /// Verified Tier-3 plan- and stage-bound wave-delay witnesses (unique `target_value`).
+    pub wave_delay_witnesses: Vec<WaveDelayWitness>,
     /// Verified Tier-3 recursive SCC termination certificates (unique `scc.scc_id`).
     pub termination_certs: Vec<TerminationCert>,
     /// Framed `Domain::Cert` BLAKE3-256 digest over the canonical encoding of all payload fields.
@@ -69,7 +120,8 @@ pub struct TraceOrderCert {
 }
 
 impl TraceOrderCert {
-    /// Constructs a [`TraceOrderCert`] and stamps its canonical framed BLAKE3-256 digest.
+    /// Constructs a [`TraceOrderCert`] with empty Tier-3 lag/delay witness tables
+    /// and stamps its canonical framed BLAKE3-256 digest.
     #[must_use]
     pub fn new(
         module_alpha_hash: Digest,
@@ -77,15 +129,52 @@ impl TraceOrderCert {
         hyperplane_witnesses: Vec<HyperplaneWitness>,
         termination_certs: Vec<TerminationCert>,
     ) -> Self {
+        Self::new_with_bindings(
+            module_alpha_hash,
+            disjoint_witnesses,
+            hyperplane_witnesses,
+            Vec::new(),
+            Vec::new(),
+            termination_certs,
+        )
+    }
+
+    /// Constructs a [`TraceOrderCert`] with explicit Tier-3 generation-lag and
+    /// wave-delay plan bindings, stamping its canonical framed BLAKE3-256 digest.
+    #[must_use]
+    pub fn new_with_bindings(
+        module_alpha_hash: Digest,
+        disjoint_witnesses: Vec<DisjointWriteWitness>,
+        hyperplane_witnesses: Vec<HyperplaneWitness>,
+        gen_lag_witnesses: Vec<GenLagWitness>,
+        wave_delay_witnesses: Vec<WaveDelayWitness>,
+        termination_certs: Vec<TerminationCert>,
+    ) -> Self {
         let mut cert = Self {
             module_alpha_hash,
             disjoint_witnesses,
             hyperplane_witnesses,
+            gen_lag_witnesses,
+            wave_delay_witnesses,
             termination_certs,
             cert_digest: Digest::ZERO,
         };
         cert.cert_digest = compute_trace_order_cert_digest(&cert);
         cert
+    }
+
+    /// Attaches explicit Tier-3 `gen_lag_witnesses` and `wave_delay_witnesses` and
+    /// recomputes [`Self::cert_digest`].
+    #[must_use]
+    pub fn with_tier3_bindings(
+        mut self,
+        gen_lag_witnesses: Vec<GenLagWitness>,
+        wave_delay_witnesses: Vec<WaveDelayWitness>,
+    ) -> Self {
+        self.gen_lag_witnesses = gen_lag_witnesses;
+        self.wave_delay_witnesses = wave_delay_witnesses;
+        self.cert_digest = compute_trace_order_cert_digest(&self);
+        self
     }
 
     /// Returns `true` iff [`Self::cert_digest`] matches the recomputed canonical digest.
@@ -115,242 +204,6 @@ pub struct TraceOrderReport {
     pub verified_stream_plans: usize,
 }
 
-/// Structured fail-closed rejection reasons returned by [`verify_trace_order_cert`].
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
-pub enum TraceOrderError {
-    /// Certificate digest does not match its canonical framed BLAKE3 hash.
-    #[error("trace order certificate digest mismatch")]
-    DigestMismatch,
-    /// Target ZIR module α-hash disagrees with `cert.module_alpha_hash`.
-    #[error("trace order certificate module alpha hash mismatch")]
-    ModuleAlphaHashMismatch {
-        /// Hash committed by the certificate.
-        expected: Digest,
-        /// Independently recomputed hash of the module.
-        found: Digest,
-    },
-    /// Target ZIR module failed structural, dominance, or acyclicity validation.
-    #[error("target ZIR module failed structural validation: {detail}")]
-    InvalidZirModule {
-        /// Underlying ZIR validation detail.
-        detail: String,
-    },
-    /// DDG rank references an out-of-range SSA value handle.
-    #[error("DDG rank references out-of-range value {value} (module has {count} values)")]
-    OutOfBoundsValue {
-        /// Offending SSA value handle.
-        value: ValueId,
-        /// Number of values in the module.
-        count: usize,
-    },
-    /// Multiple DDG rank annotations target the same SSA value.
-    #[error("duplicate DDG rank annotation for value {value}")]
-    DuplicateValueRank {
-        /// Duplicated SSA value handle.
-        value: ValueId,
-    },
-    /// DDG rank source self-references its target value.
-    #[error("DDG rank for value {value} self-references itself as source")]
-    SelfReferentialRank {
-        /// Self-referencing SSA value handle.
-        value: ValueId,
-    },
-    /// Dependency edge violates strict lexicographic `VersionRank` precedence.
-    #[error("DDG edge {upstream} -> {value} does not strictly advance VersionRank")]
-    NonIncreasingVersionRank {
-        /// Destination SSA value handle.
-        value: ValueId,
-        /// Upstream source SSA value handle.
-        upstream: ValueId,
-    },
-    /// `Tier2BranchInduced` annotation is not grounded in a `Gamma` or `ElseHandle` structure.
-    #[error("Tier2BranchInduced on value {value} is not grounded in Gamma/ElseHandle")]
-    UngroundedBranchInduced {
-        /// Offending SSA value handle.
-        value: ValueId,
-    },
-    /// `Tier2VersionedRead` reads from a future/uncommitted snapshot epoch.
-    #[error(
-        "Tier2VersionedRead on value {value} reads future epoch {ver_epoch} > value epoch {value_epoch}"
-    )]
-    FutureVersionedRead {
-        /// Offending SSA value handle.
-        value: ValueId,
-        /// Claimed read snapshot epoch.
-        ver_epoch: u64,
-        /// Destination value epoch.
-        value_epoch: u64,
-    },
-    /// `Tier2VersionedRead` epoch disagrees with its ranked upstream source value epoch.
-    #[error(
-        "Tier2VersionedRead on value {value} claims epoch {ver_epoch} but source has epoch {source_epoch}"
-    )]
-    VersionedReadSourceEpochMismatch {
-        /// Offending SSA value handle.
-        value: ValueId,
-        /// Claimed read snapshot epoch.
-        ver_epoch: u64,
-        /// Ranked source value epoch.
-        source_epoch: u64,
-    },
-    /// Certificate contains duplicate `DisjointWriteWitness` identifiers.
-    #[error("duplicate DisjointWriteWitness id {witness_id}")]
-    DuplicateDisjointWitness {
-        /// Duplicated witness identifier.
-        witness_id: u32,
-    },
-    /// `DisjointWriteWitness` has fewer than 2 keys or non-strictly-ascending/duplicate keys.
-    #[error("invalid DisjointWriteWitness {witness_id}: {detail}")]
-    InvalidDisjointWitness {
-        /// Offending witness identifier.
-        witness_id: u32,
-        /// Defect description.
-        detail: &'static str,
-    },
-    /// `Tier2DisjointWrite` references a witness absent from `cert.disjoint_witnesses`.
-    #[error("Tier2DisjointWrite on value {value} references missing witness {witness_id}")]
-    MissingDisjointWitness {
-        /// Offending SSA value handle.
-        value: ValueId,
-        /// Missing witness identifier.
-        witness_id: u32,
-    },
-    /// `Tier3GenLag` violates `1 <= min_lag <= max_window`.
-    #[error(
-        "Tier3GenLag on value {value} has invalid bounds min_lag={min_lag}, max_window={max_window}"
-    )]
-    InvalidGenLag {
-        /// Offending SSA value handle.
-        value: ValueId,
-        /// Declared minimum lag.
-        min_lag: u32,
-        /// Declared maximum lookback window.
-        max_window: u32,
-    },
-    /// `Tier3GenLag` is not covered by any attached `FrameWindowPlan` or `ThetaLoopPlan` retention window.
-    #[error(
-        "Tier3GenLag on value {value} (min_lag={min_lag}, max_window={max_window}) is not grounded by module frame/theta retention"
-    )]
-    UngroundedGenLag {
-        /// Offending SSA value handle.
-        value: ValueId,
-        /// Declared minimum lag.
-        min_lag: u32,
-        /// Declared maximum lookback window.
-        max_window: u32,
-    },
-    /// Certificate contains duplicate `HyperplaneWitness` schedule identifiers.
-    #[error("duplicate HyperplaneWitness schedule_id {schedule_id}")]
-    DuplicateHyperplaneWitness {
-        /// Duplicated schedule identifier.
-        schedule_id: u32,
-    },
-    /// `HyperplaneWitness` has zero dimension, empty deps, dimension mismatch, or `i128` overflow.
-    #[error("invalid HyperplaneWitness {schedule_id}: {detail}")]
-    InvalidHyperplaneWitness {
-        /// Offending schedule identifier.
-        schedule_id: u32,
-        /// Defect description.
-        detail: &'static str,
-    },
-    /// `HyperplaneWitness` has non-positive dot product `normal · dep <= 0`.
-    #[error(
-        "HyperplaneWitness {schedule_id} dependence vector {dep_index} has non-positive dot product"
-    )]
-    NonPositiveHyperplaneDot {
-        /// Offending schedule identifier.
-        schedule_id: u32,
-        /// Zero-based offending dependence vector index.
-        dep_index: usize,
-    },
-    /// `Tier3Hyperplane` references a schedule absent from `cert.hyperplane_witnesses`.
-    #[error("Tier3Hyperplane on value {value} references missing schedule {schedule_id}")]
-    MissingHyperplaneWitness {
-        /// Offending SSA value handle.
-        value: ValueId,
-        /// Missing schedule identifier.
-        schedule_id: u32,
-    },
-    /// Certificate contains duplicate `TerminationCert` entries for the same `scc_id`.
-    #[error("duplicate TerminationCert for SCC {scc_id}")]
-    DuplicateTerminationCert {
-        /// Duplicated SCC identifier.
-        scc_id: u32,
-    },
-    /// `Tier3RecCall` references an `scc_id` absent from `cert.termination_certs`.
-    #[error("Tier3RecCall on value {value} references missing TerminationCert for SCC {scc_id}")]
-    MissingTerminationCert {
-        /// Offending SSA value handle.
-        value: ValueId,
-        /// Missing SCC identifier.
-        scc_id: u32,
-    },
-    /// `Tier3RecCall` value is not a direct `Apply` targeting a verified member of `scc_id`.
-    #[error(
-        "Tier3RecCall on value {value} is not a direct call to a verified member of SCC {scc_id}"
-    )]
-    UngroundedRecCall {
-        /// Offending SSA value handle.
-        value: ValueId,
-        /// Claimed SCC identifier.
-        scc_id: u32,
-    },
-    /// An embedded `TerminationCert` failed ZIR-bound termination verification.
-    #[error("TerminationCert for SCC {scc_id} failed verification: {source}")]
-    TerminationVerificationFailed {
-        /// Failing SCC identifier.
-        scc_id: u32,
-        /// Underlying termination verification error.
-        #[source]
-        source: TerminationVerifyError,
-    },
-    /// `Tier3WaveDelay` specifies `min_delay == 0`.
-    #[error(
-        "Tier3WaveDelay on value {value} at scope {delta_scope} has invalid min_delay={min_delay}"
-    )]
-    InvalidWaveDelay {
-        /// Offending SSA value handle.
-        value: ValueId,
-        /// Declared wave scope depth.
-        delta_scope: u16,
-        /// Declared minimum delay.
-        min_delay: u32,
-    },
-    /// `Tier3WaveDelay` is not grounded by any verified delay/feedback stage at `delta_scope`.
-    #[error(
-        "Tier3WaveDelay on value {value} (scope={delta_scope}, min_delay={min_delay}) is not grounded by module stream plans"
-    )]
-    UngroundedWaveDelay {
-        /// Offending SSA value handle.
-        value: ValueId,
-        /// Declared wave scope depth.
-        delta_scope: u16,
-        /// Declared minimum delay.
-        min_delay: u32,
-    },
-    /// Attached `StreamPlan` violates `EnterScope`/`LeaveScope` nesting, bounds, or stage scope discipline.
-    #[error("stream plan {plan_index} stage {stage} violates scope discipline: {detail}")]
-    InvalidStreamScope {
-        /// Zero-based index into `module.stream_plans`.
-        plan_index: usize,
-        /// Offending stage identifier.
-        stage: u32,
-        /// Scope violation detail.
-        detail: &'static str,
-    },
-    /// Attached `StreamPlan` contains a directed cycle with zero net progress (`Δ(C) == 0`).
-    #[error("stream plan {plan_index} contains zero-delay cycle through stage {stage}")]
-    ZeroDelayStreamCycle {
-        /// Zero-based index into `module.stream_plans`.
-        plan_index: usize,
-        /// Outermost-scope stage on the offending cycle.
-        stage: u32,
-    },
-    /// Canonical binary codec error.
-    #[error("trace order certificate codec error: {0}")]
-    Codec(#[from] CertError),
-}
-
 /// `O(1)` zero-allocation lexicographic [`VersionRank`] strict precedence check.
 ///
 /// Returns `true` iff `src` strictly precedes `dst` in `(epoch, step)` order.
@@ -366,7 +219,7 @@ pub const fn check_version_rank_order(src: VersionRank, dst: VersionRank) -> boo
 /// # Errors
 /// Returns the first [`TraceOrderError`] detected on any tampered digest,
 /// module mismatch, invalid DDG rank, ungrounded witness, unbalanced stream
-/// scope, zero-delay stream cycle, or failing recursive termination obligation.
+/// scope, zero-delay stream cycle, or uncertified recursive call-graph SCC.
 pub fn verify_trace_order_cert(
     module: &ZirModule,
     cert: &TraceOrderCert,

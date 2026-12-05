@@ -10,14 +10,15 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_verify::{
-    DisjointWriteWitness, Grade, HyperplaneWitness, LoopWitnessKind, TermCallEdge, TermEdgeOrigin,
-    TermSizeEdge, TermSizeRel, TerminationCert, TerminationMemberSpec, TerminationProofWitness,
-    TerminationSccCert, TraceOrderCert, TraceOrderError, verify_trace_order_cert,
+    DisjointWriteWitness, GenLagWitness, GenPlanRef, Grade, HyperplaneWitness, LoopWitnessKind,
+    TermCallEdge, TermEdgeOrigin, TermSizeEdge, TermSizeRel, TerminationCert,
+    TerminationMemberSpec, TerminationProofWitness, TerminationSccCert, TraceOrderCert,
+    TraceOrderError, WaveDelayWitness, verify_trace_order_cert,
 };
 use zed_zir::{
     ApplyTarget, ConstVal, DdgEdgeRank, EdgeFact, ElseArm, FrameAccessKind, FrameAccessSite,
-    FrameBoundsProof, FrameVarWindowSpec, FrameWindowPlan, ModuleBuilder, OrderTag, ParamSpec,
-    PrimOp, RegionId, RegionKind, StreamEffect, StreamMapOp, StreamPlan, StreamStage,
+    FrameBoundsProof, FrameVarWindowSpec, FrameWindowPlan, ModuleBuilder, NodeId, OrderTag,
+    ParamSpec, PrimOp, RegionId, RegionKind, StreamEffect, StreamMapOp, StreamPlan, StreamStage,
     StreamStageId, StreamStageKind, ThetaRetentionSpec, ThetaStepCountSpec, ValueDdgRank, ValueId,
     VersionRank, WaveScopeDepth, ZirModule, ZirType, alpha_hash_module,
 };
@@ -58,7 +59,7 @@ fn emit_finite_for_theta(
     region: RegionId,
     init: ValueId,
     limit: ValueId,
-) -> Result<ValueId, Box<dyn Error>> {
+) -> Result<(NodeId, ValueId), Box<dyn Error>> {
     let sp = Span::synthetic();
     let int_f = EdgeFact::typed(ZirType::Int);
     let bool_f = EdgeFact::typed(ZirType::Bool);
@@ -70,8 +71,8 @@ fn emit_finite_for_theta(
     let (_, next_i) = b.emit_prim(tb, PrimOp::Add, &[tp[0], one], int_f.clone(), sp)?;
     let (_, cont) = b.emit_prim(tb, PrimOp::Lt, &[tp[0], tp[1]], bool_f, sp)?;
     b.set_region_results(tb, &[cont, next_i, tp[1]])?;
-    let (_, outs) = b.emit_theta(region, tb, &[init, limit], &[int_f.clone(), int_f], sp)?;
-    Ok(outs[0])
+    let (nid, outs) = b.emit_theta(region, tb, &[init, limit], &[int_f.clone(), int_f], sp)?;
+    Ok((nid, outs[0]))
 }
 
 fn struct_edge() -> TermCallEdge {
@@ -208,6 +209,8 @@ struct FullTierFixture {
     module: ZirModule,
     interner: Interner,
     cert: TraceOrderCert,
+    hp_val: ValueId,
+    body: RegionId,
 }
 
 fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dyn Error>> {
@@ -227,10 +230,10 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
     )?;
     let (_, v_zero) = b.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), sp)?;
     let (_, v_ten) = b.emit_const(body, ConstVal::Int(Int::from(10)), int_f.clone(), sp)?;
-    let v_loop = emit_finite_for_theta(&mut b, body, v_zero, v_ten)?;
+    let (theta_nid, v_loop) = emit_finite_for_theta(&mut b, body, v_zero, v_ten)?;
     let (_, v_add) = b.emit_prim(body, PrimOp::Add, &[v_zero, v_ten], int_f.clone(), sp)?;
-    let (_, v_sub) = b.emit_prim(body, PrimOp::Sub, &[v_add, v_zero], int_f.clone(), sp)?;
-    let (_, v_mul) = b.emit_prim(body, PrimOp::Mul, &[v_sub, v_ten], int_f.clone(), sp)?;
+    let (_, v_sub) = b.emit_prim(body, PrimOp::ArrayMake, &[v_add, v_zero], any_f.clone(), sp)?;
+    let (_, v_mul) = b.emit_prim(body, PrimOp::Mul, &[v_loop, v_ten], int_f.clone(), sp)?;
     let (_, v_flag) = b.emit_const(body, ConstVal::Bool(false), bool_f, sp)?;
 
     let (br_e, ep) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(any_f.clone())])?;
@@ -306,18 +309,6 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
             VersionRank::new(0, 2),
         ),
         ValueDdgRank::new(
-            g_out[0],
-            Some(v_ten),
-            DdgEdgeRank::Tier2BranchInduced,
-            VersionRank::new(0, 3),
-        ),
-        ValueDdgRank::new(
-            e_out[0],
-            Some(v_ten),
-            DdgEdgeRank::Tier2BranchInduced,
-            VersionRank::new(0, 4),
-        ),
-        ValueDdgRank::new(
             v_add,
             Some(v_ten),
             DdgEdgeRank::Tier2VersionedRead { ver_epoch: 0 },
@@ -351,8 +342,20 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
             VersionRank::new(2, 2),
         ),
         ValueDdgRank::new(
-            v_fin,
+            g_out[0],
             Some(v_rec[0]),
+            DdgEdgeRank::Tier2BranchInduced,
+            VersionRank::new(2, 3),
+        ),
+        ValueDdgRank::new(
+            e_out[0],
+            Some(v_ten),
+            DdgEdgeRank::Tier2BranchInduced,
+            VersionRank::new(2, 4),
+        ),
+        ValueDdgRank::new(
+            v_fin,
+            Some(g_out[0]),
             DdgEdgeRank::Tier3WaveDelay {
                 delta_scope: 0,
                 min_delay: 2,
@@ -376,30 +379,49 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
     };
     let tc = scc_cert(42, vec![member("all_tiers", 1)], vec![struct_edge()], proof);
     let alpha = alpha_hash_module(&module, &interner)?;
-    let cert = TraceOrderCert::new(
+    let cert = TraceOrderCert::new_with_bindings(
         alpha,
         vec![DisjointWriteWitness {
             witness_id: 7,
+            target_value: v_sub,
+            region: body,
             partition_keys: vec![0, 4, 9],
         }],
         vec![
             HyperplaneWitness {
                 schedule_id: 11,
+                target_value: v_mul,
+                region: body,
                 normal: vec![1, 2],
                 deps: vec![vec![1, 0], vec![0, 1], vec![-1, 1]],
             },
             HyperplaneWitness {
                 schedule_id: 12,
+                target_value: v_loop,
+                region: body,
                 normal: vec![i64::MIN],
                 deps: vec![vec![-1]],
             },
         ],
+        vec![GenLagWitness {
+            target_value: v_loop,
+            theta_node: theta_nid,
+            plan: GenPlanRef::FramePlan(0),
+            var_slot: 0,
+        }],
+        vec![WaveDelayWitness {
+            target_value: v_fin,
+            plan_index: 0,
+            stage_id: 1,
+        }],
         vec![tc],
     );
     Ok(FullTierFixture {
         module,
         interner,
         cert,
+        hp_val: v_mul,
+        body,
     })
 }
 
@@ -409,10 +431,12 @@ fn rehash_cert(
     base: &TraceOrderCert,
 ) -> Result<TraceOrderCert, Box<dyn Error>> {
     let alpha = alpha_hash_module(module, interner)?;
-    Ok(TraceOrderCert::new(
+    Ok(TraceOrderCert::new_with_bindings(
         alpha,
         base.disjoint_witnesses.clone(),
         base.hyperplane_witnesses.clone(),
+        base.gen_lag_witnesses.clone(),
+        base.wave_delay_witnesses.clone(),
         base.termination_certs.clone(),
     ))
 }
@@ -434,7 +458,7 @@ fn trace_order_cert_rejects_every_tier3_and_stream_adversarial_mutation() -> Tes
         },
     ] {
         let mut m = fix.module.clone();
-        m.ddg_ranks[7].edge_rank = bad_lag;
+        m.ddg_ranks[5].edge_rank = bad_lag;
         let c = rehash_cert(&m, &fix.interner, &fix.cert)?;
         assert!(matches!(
             verify_trace_order_cert(&m, &c, &fix.interner),
@@ -450,21 +474,27 @@ fn trace_order_cert_rejects_every_tier3_and_stream_adversarial_mutation() -> Tes
     ));
 
     // 2. HyperplaneWitness: duplicate, empty normal, empty deps, dim mismatch, i128 overflow, dot<=0, missing
-    let c_dup_hp = TraceOrderCert::new(
+    let c_dup_hp = TraceOrderCert::new_with_bindings(
         alpha,
         fix.cert.disjoint_witnesses.clone(),
         vec![
             HyperplaneWitness {
                 schedule_id: 11,
+                target_value: fix.hp_val,
+                region: fix.body,
                 normal: vec![1],
                 deps: vec![vec![1]],
             },
             HyperplaneWitness {
                 schedule_id: 11,
+                target_value: fix.hp_val,
+                region: fix.body,
                 normal: vec![2],
                 deps: vec![vec![1]],
             },
         ],
+        fix.cert.gen_lag_witnesses.clone(),
+        fix.cert.wave_delay_witnesses.clone(),
         fix.cert.termination_certs.clone(),
     );
     assert_eq!(
@@ -475,29 +505,39 @@ fn trace_order_cert_rejects_every_tier3_and_stream_adversarial_mutation() -> Tes
     for bad_hp in [
         HyperplaneWitness {
             schedule_id: 11,
+            target_value: fix.hp_val,
+            region: fix.body,
             normal: vec![],
             deps: vec![vec![]],
         },
         HyperplaneWitness {
             schedule_id: 11,
+            target_value: fix.hp_val,
+            region: fix.body,
             normal: vec![1],
             deps: vec![],
         },
         HyperplaneWitness {
             schedule_id: 11,
+            target_value: fix.hp_val,
+            region: fix.body,
             normal: vec![1, 1],
             deps: vec![vec![1]],
         },
         HyperplaneWitness {
             schedule_id: 11,
+            target_value: fix.hp_val,
+            region: fix.body,
             normal: vec![i64::MIN, i64::MIN, i64::MIN],
             deps: vec![vec![i64::MIN, i64::MIN, i64::MIN]],
         },
     ] {
-        let c = TraceOrderCert::new(
+        let c = TraceOrderCert::new_with_bindings(
             alpha,
             fix.cert.disjoint_witnesses.clone(),
             vec![bad_hp],
+            fix.cert.gen_lag_witnesses.clone(),
+            fix.cert.wave_delay_witnesses.clone(),
             fix.cert.termination_certs.clone(),
         );
         assert!(matches!(
@@ -510,14 +550,18 @@ fn trace_order_cert_rejects_every_tier3_and_stream_adversarial_mutation() -> Tes
     }
 
     for non_pos_dep in [vec![1, -1], vec![-2, 1]] {
-        let c = TraceOrderCert::new(
+        let c = TraceOrderCert::new_with_bindings(
             alpha,
             fix.cert.disjoint_witnesses.clone(),
             vec![HyperplaneWitness {
                 schedule_id: 11,
+                target_value: fix.hp_val,
+                region: fix.body,
                 normal: vec![1, 1],
                 deps: vec![non_pos_dep],
             }],
+            fix.cert.gen_lag_witnesses.clone(),
+            fix.cert.wave_delay_witnesses.clone(),
             fix.cert.termination_certs.clone(),
         );
         assert_eq!(
@@ -529,10 +573,12 @@ fn trace_order_cert_rejects_every_tier3_and_stream_adversarial_mutation() -> Tes
         );
     }
 
-    let c_miss_hp = TraceOrderCert::new(
+    let c_miss_hp = TraceOrderCert::new_with_bindings(
         alpha,
         fix.cert.disjoint_witnesses.clone(),
         Vec::new(),
+        fix.cert.gen_lag_witnesses.clone(),
+        fix.cert.wave_delay_witnesses.clone(),
         fix.cert.termination_certs.clone(),
     );
     assert!(matches!(
@@ -545,10 +591,12 @@ fn trace_order_cert_rejects_every_tier3_and_stream_adversarial_mutation() -> Tes
 
     // 3. Tier3RecCall: duplicate TerminationCert, missing scc_id, failing TerminationCert
     let tc0 = fix.cert.termination_certs[0].clone();
-    let c_dup_tc = TraceOrderCert::new(
+    let c_dup_tc = TraceOrderCert::new_with_bindings(
         alpha,
         fix.cert.disjoint_witnesses.clone(),
         fix.cert.hyperplane_witnesses.clone(),
+        fix.cert.gen_lag_witnesses.clone(),
+        fix.cert.wave_delay_witnesses.clone(),
         vec![tc0.clone(), tc0],
     );
     assert_eq!(
@@ -556,10 +604,12 @@ fn trace_order_cert_rejects_every_tier3_and_stream_adversarial_mutation() -> Tes
         Err(TraceOrderError::DuplicateTerminationCert { scc_id: 42 })
     );
 
-    let c_miss_tc = TraceOrderCert::new(
+    let c_miss_tc = TraceOrderCert::new_with_bindings(
         alpha,
         fix.cert.disjoint_witnesses.clone(),
         fix.cert.hyperplane_witnesses.clone(),
+        fix.cert.gen_lag_witnesses.clone(),
+        fix.cert.wave_delay_witnesses.clone(),
         Vec::new(),
     );
     assert!(matches!(
@@ -573,10 +623,12 @@ fn trace_order_cert_rejects_every_tier3_and_stream_adversarial_mutation() -> Tes
         vec![struct_edge()],
         TerminationProofWitness::StructuralDescent { member_param: 0 }, // misses embedded Theta!
     );
-    let c_fail_tc = TraceOrderCert::new(
+    let c_fail_tc = TraceOrderCert::new_with_bindings(
         alpha,
         fix.cert.disjoint_witnesses.clone(),
         fix.cert.hyperplane_witnesses.clone(),
+        fix.cert.gen_lag_witnesses.clone(),
+        fix.cert.wave_delay_witnesses.clone(),
         vec![bad_tc],
     );
     assert!(matches!(
@@ -641,69 +693,56 @@ fn trace_order_cert_rejects_every_tier3_and_stream_adversarial_mutation() -> Tes
             },
         )
     };
+    let leave = |id, sc, inp| {
+        mk_stage(
+            id,
+            sc,
+            StreamStageKind::LeaveScope {
+                input: StreamStageId(inp),
+            },
+        )
+    };
+    let delay = |id, sc, inp, depth| {
+        mk_stage(
+            id,
+            sc,
+            StreamStageKind::Delay {
+                input: StreamStageId(inp),
+                depth,
+            },
+        )
+    };
+    let nfix = |id, sc, inp, step_inc| {
+        mk_stage(
+            id,
+            sc,
+            StreamStageKind::NestedFixFeedback {
+                input: StreamStageId(inp),
+                step_inc,
+            },
+        )
+    };
+    let join = |id, sc, l, r| {
+        mk_stage(
+            id,
+            sc,
+            StreamStageKind::StreamJoin {
+                left: StreamStageId(l),
+                right: StreamStageId(r),
+                one_sided_left_ephemeral: false,
+            },
+        )
+    };
     let bad_scope_plans = vec![
         mk_plan(vec![src(9)], 0),
         mk_plan(vec![dist(0, 5)], 0),
         mk_plan(vec![dist(0, 0)], 0),
         mk_plan(vec![src(0)], 9),
         mk_plan(vec![src(0), enter1(1, 0, 2)], 1),
-        mk_plan(
-            vec![
-                src(0),
-                mk_stage(
-                    1,
-                    0,
-                    StreamStageKind::LeaveScope {
-                        input: StreamStageId(0),
-                    },
-                ),
-            ],
-            1,
-        ),
-        mk_plan(
-            vec![
-                src(0),
-                enter1(1, 0, 1),
-                mk_stage(
-                    2,
-                    0,
-                    StreamStageKind::StreamJoin {
-                        left: StreamStageId(0),
-                        right: StreamStageId(1),
-                        one_sided_left_ephemeral: false,
-                    },
-                ),
-            ],
-            2,
-        ),
-        mk_plan(
-            vec![
-                src(0),
-                mk_stage(
-                    1,
-                    0,
-                    StreamStageKind::Delay {
-                        input: StreamStageId(0),
-                        depth: 0,
-                    },
-                ),
-            ],
-            1,
-        ),
-        mk_plan(
-            vec![
-                src(0),
-                mk_stage(
-                    1,
-                    0,
-                    StreamStageKind::NestedFixFeedback {
-                        input: StreamStageId(0),
-                        step_inc: 1,
-                    },
-                ),
-            ],
-            1,
-        ),
+        mk_plan(vec![src(0), leave(1, 0, 0)], 1),
+        mk_plan(vec![src(0), enter1(1, 0, 1), join(2, 0, 0, 1)], 2),
+        mk_plan(vec![src(0), delay(1, 0, 0, 0)], 1),
+        mk_plan(vec![src(0), nfix(1, 0, 0, 1)], 1),
         mk_plan(vec![src(0), enter1(1, 0, 1), dist(2, 1)], 2),
     ];
     for sp_bad in bad_scope_plans {
@@ -716,49 +755,12 @@ fn trace_order_cert_rejects_every_tier3_and_stream_adversarial_mutation() -> Tes
         ));
     }
 
-    // Erased-inner-scope cycle: EnterScope(0->1) -> NestedFixFeedback(1, back-edge from 2) -> LeaveScope(1->0)
-    // Wait: construct cycle 1 (EnterScope, scope 1, in 3) -> 2 (NestedFixFeedback, scope 1, in 1) -> 3 (LeaveScope, scope 0, in 2) -> back-edge via NestedFixFeedback!
-    // Even clearer: 0(Source,0) -> 1(EnterScope,1,in 3) impossible without back-edge, so put NestedFixFeedback at idx 1 taking back-edge from 3? No, NestedFixFeedback requires same scope (1)!
-    // Put: 0(EnterScope, 1, in 2) [wait: EnterScope cannot back-edge], so put:
-    // 0(Source,0), 1(NestedFixFeedback,1,in 3), 2(LeaveScope,0,in 1), 3(EnterScope,1,in 2)!
-    // Every stage satisfies balanced scope: 1(scope 1 <- 3 scope 1, back-edge allowed because NestedFixFeedback!), 2(scope 0 <- 1 scope 1, LeaveScope!), 3(scope 1 <- 2 scope 0, EnterScope!).
-    // Cycle 1 -> 2 -> 3 -> 1 has m(C) = 0, and its ONLY delay is NestedFixFeedback at scope 1 > 0 -> Δ(C) == 0 -> ZeroDelayStreamCycle!
-    let erased_inner_cycle = StreamPlan {
-        stages: vec![
-            mk_stage(
-                0,
-                0,
-                StreamStageKind::Source {
-                    source_id: 1,
-                    initially_distinct: true,
-                },
-            ),
-            mk_stage(
-                1,
-                1,
-                StreamStageKind::NestedFixFeedback {
-                    input: StreamStageId(3),
-                    step_inc: 1,
-                },
-            ),
-            mk_stage(
-                2,
-                0,
-                StreamStageKind::LeaveScope {
-                    input: StreamStageId(1),
-                },
-            ),
-            mk_stage(
-                3,
-                1,
-                StreamStageKind::EnterScope {
-                    input: StreamStageId(2),
-                    inner_scope: 1,
-                },
-            ),
-        ],
-        outputs: vec![StreamStageId(2)],
-    };
+    // Erased-inner-scope cycle: 1(NestedFixFeedback,1<-3) -> 2(LeaveScope,0<-1) -> 3(EnterScope,1<-2).
+    // Cycle has m(C)=0 and only inner delay at scope 1 -> Delta(C)=0 -> ZeroDelayStreamCycle!
+    let erased_inner_cycle = mk_plan(
+        vec![src(0), nfix(1, 1, 3, 1), leave(2, 0, 1), enter1(3, 2, 1)],
+        2,
+    );
     let mut m_cyc = fix.module.clone();
     m_cyc.stream_plans = vec![erased_inner_cycle];
     let c_cyc = rehash_cert(&m_cyc, &fix.interner, &fix.cert)?;
@@ -767,60 +769,18 @@ fn trace_order_cert_rejects_every_tier3_and_stream_adversarial_mutation() -> Tes
         Err(TraceOrderError::ZeroDelayStreamCycle { plan_index: 0, .. })
     ));
 
-    // Also test a valid nested scope-1 cycle INSIDE an outer scope-0 Delay (multi-level Tarjan peel!)
-    let nested_two_level_ok = StreamPlan {
-        stages: vec![
-            mk_stage(
-                0,
-                0,
-                StreamStageKind::Source {
-                    source_id: 1,
-                    initially_distinct: true,
-                },
-            ),
-            mk_stage(
-                1,
-                0,
-                StreamStageKind::Delay {
-                    input: StreamStageId(5),
-                    depth: 2,
-                },
-            ),
-            mk_stage(
-                2,
-                1,
-                StreamStageKind::EnterScope {
-                    input: StreamStageId(1),
-                    inner_scope: 1,
-                },
-            ),
-            mk_stage(
-                3,
-                1,
-                StreamStageKind::NestedFixFeedback {
-                    input: StreamStageId(4),
-                    step_inc: 1,
-                },
-            ),
-            mk_stage(
-                4,
-                1,
-                StreamStageKind::StreamJoin {
-                    left: StreamStageId(2),
-                    right: StreamStageId(3),
-                    one_sided_left_ephemeral: false,
-                },
-            ),
-            mk_stage(
-                5,
-                0,
-                StreamStageKind::LeaveScope {
-                    input: StreamStageId(4),
-                },
-            ),
+    // Valid nested scope-1 cycle inside an outer scope-0 Delay (multi-level Tarjan peel).
+    let nested_two_level_ok = mk_plan(
+        vec![
+            src(0),
+            delay(1, 0, 5, 2),
+            enter1(2, 1, 1),
+            nfix(3, 1, 4, 1),
+            join(4, 1, 2, 3),
+            leave(5, 0, 4),
         ],
-        outputs: vec![StreamStageId(5)],
-    };
+        5,
+    );
     let mut m_ok2 = fix.module.clone();
     m_ok2.stream_plans = vec![nested_two_level_ok];
     let c_ok2 = rehash_cert(&m_ok2, &fix.interner, &fix.cert)?;
@@ -839,7 +799,7 @@ fn trace_order_cert_rejects_every_tier3_and_stream_adversarial_mutation() -> Tes
     ));
 
     let mut m_bad_zir2 = m_bad_zir.clone();
-    m_bad_zir2.ddg_ranks.clear();
+    m_bad_zir2.ddg_ranks.truncate(1);
     let c_bad_zir2 = TraceOrderCert::new(
         alpha_hash_module(&m_bad_zir2, &fix.interner)?,
         vec![],
@@ -927,9 +887,43 @@ fn tier3_rec_call_grounding_rejects_divergent_unrelated_non_call_and_indirect() 
         TerminationProofWitness::Acyclic,
     );
 
-    // 1. Divergent `inf(x + 1)` forged against unrelated `ok()` SCC 99 -> UngroundedRecCall!
-    // 2. Non-call `Const` (c42) and `Prim` (x_plus_1) -> UngroundedRecCall!
-    // 3. `ApplyTarget::Indirect` (v_ind[0]) -> UngroundedRecCall!
+    // 1. Uncertified diverging `inf(x) = inf(x + 1)` in module MUST fail closed with
+    //    `UncertifiedRecursiveScc` even when another function `ok()` has a valid cert!
+    let mut m_inf = base_mod.clone();
+    m_inf.ddg_ranks.push(ValueDdgRank::new(
+        v_ok_call[0],
+        None,
+        DdgEdgeRank::Tier3RecCall { scc_id: 99 },
+        VersionRank::new(1, 0),
+    ));
+    let c_inf = TraceOrderCert::new(
+        alpha_hash_module(&m_inf, &int)?,
+        Vec::new(),
+        Vec::new(),
+        vec![ok_cert.clone()],
+    );
+    assert_eq!(
+        verify_trace_order_cert(&m_inf, &c_inf, &int),
+        Err(TraceOrderError::UncertifiedRecursiveScc { func: inf_fid })
+    );
+
+    // 2. Non-call `Const` (c42), `Prim` (x_plus_1), `ApplyTarget::Indirect` (v_ind[0]), and
+    //    unrelated call targeting SCC 99 -> UngroundedRecCall (with `inf` certified via FuelBounded)!
+    let fuel_inf = scc_cert(
+        100,
+        vec![member("inf", 1)],
+        vec![TermCallEdge {
+            caller: 0,
+            callee: 0,
+            edges: Vec::new(),
+            is_tail_call: true,
+            numeric_witnesses: Vec::new(),
+        }],
+        TerminationProofWitness::FuelBounded {
+            fuel: 8,
+            exhaust_atom: "fuelExhausted".to_owned(),
+        },
+    );
     for forged_val in [v_inf_rec[0], c42, x_plus_1, v_ind[0]] {
         let mut m = base_mod.clone();
         m.ddg_ranks.push(ValueDdgRank::new(
@@ -942,7 +936,7 @@ fn tier3_rec_call_grounding_rejects_divergent_unrelated_non_call_and_indirect() 
             alpha_hash_module(&m, &int)?,
             Vec::new(),
             Vec::new(),
-            vec![ok_cert.clone()],
+            vec![ok_cert.clone(), fuel_inf.clone()],
         );
         assert_eq!(
             verify_trace_order_cert(&m, &c, &int),
@@ -953,7 +947,7 @@ fn tier3_rec_call_grounding_rejects_divergent_unrelated_non_call_and_indirect() 
         );
     }
 
-    // 4. Positive control: external entry call `Apply(Direct(ok_fid))` targeting verified SCC 99 passes!
+    // 3. Positive control: external entry call `Apply(Direct(ok_fid))` with all recursive SCCs certified!
     let mut m_ok = base_mod;
     m_ok.ddg_ranks.push(ValueDdgRank::new(
         v_ok_call[0],
@@ -965,10 +959,10 @@ fn tier3_rec_call_grounding_rejects_divergent_unrelated_non_call_and_indirect() 
         alpha_hash_module(&m_ok, &int)?,
         Vec::new(),
         Vec::new(),
-        vec![ok_cert],
+        vec![ok_cert, fuel_inf],
     );
     let rep = verify_trace_order_cert(&m_ok, &c_ok, &int)?;
-    assert_eq!(rep.grade, Grade::Proved);
+    assert_eq!(rep.grade, Grade::Checked);
     assert_eq!(rep.tier3_count, 1);
     Ok(())
 }

@@ -779,15 +779,13 @@ structure RankedDdgEdge where
   dst : Nat
   deriving DecidableEq, Repr
 
-/-- Total lookup into a `VersionRank` assignment table (defaulting to `(0, 0)`). -/
-def getVersionRank (ranks : List VersionRank) (u : Nat) : VersionRank :=
-  match ranks[u]? with
-  | some r => r
-  | none   => ⟨0, 0⟩
-
-/-- Checks that every ranked DDG edge strictly advances `VersionRank`. -/
+/-- Checks that every ranked DDG edge has explicitly present `VersionRank` endpoints
+    and strictly advances `VersionRank` (rejecting unranked sources/targets fail-closed). -/
 def verifyRankEdges (ranks : List VersionRank) (edges : List RankedDdgEdge) : Bool :=
-  edges.all fun e => (getVersionRank ranks e.src).ltBool (getVersionRank ranks e.dst)
+  edges.all fun e =>
+    match ranks[e.src]?, ranks[e.dst]? with
+    | some rs, some rd => rs.ltBool rd
+    | _,       _       => false
 
 /-- Non-empty directed walk in `edges` from `u` to `v`. -/
 inductive IsRankedWalk (edges : List RankedDdgEdge) : Nat → Nat → List RankedDdgEdge → Prop where
@@ -796,35 +794,58 @@ inductive IsRankedWalk (edges : List RankedDdgEdge) : Nat → Nat → List Ranke
   | cons {e : RankedDdgEdge} {v : Nat} {rest : List RankedDdgEdge} :
       e ∈ edges → IsRankedWalk edges e.dst v rest → IsRankedWalk edges e.src v (e :: rest)
 
+theorem ranked_edge_strict (ranks : List VersionRank) (edges : List RankedDdgEdge)
+    (hOk : verifyRankEdges ranks edges = true) {e : RankedDdgEdge} (he : e ∈ edges) :
+    ∃ rs rd, ranks[e.src]? = some rs ∧ ranks[e.dst]? = some rd ∧ rs.lt rd := by
+  have hb := (List.all_eq_true.mp hOk) e he
+  cases hSrc : ranks[e.src]? with
+  | none => simp [hSrc] at hb
+  | some rs =>
+      cases hDst : ranks[e.dst]? with
+      | none => simp [hSrc, hDst] at hb
+      | some rd =>
+          simp only [hSrc, hDst] at hb
+          exact ⟨rs, rd, rfl, rfl, (VersionRank.ltBool_eq_true_iff rs rd).mp hb⟩
+
 theorem ranked_walk_strict (ranks : List VersionRank) (edges : List RankedDdgEdge)
     (hOk : verifyRankEdges ranks edges = true) :
     ∀ {u v w}, IsRankedWalk edges u v w →
-      (getVersionRank ranks u).lt (getVersionRank ranks v) := by
-  have hEdge : ∀ e ∈ edges, (getVersionRank ranks e.src).lt (getVersionRank ranks e.dst) := by
-    intro e he
-    have hb := (List.all_eq_true.mp hOk) e he
-    exact (VersionRank.ltBool_eq_true_iff _ _).mp hb
+      ∃ ru rv, ranks[u]? = some ru ∧ ranks[v]? = some rv ∧ ru.lt rv := by
   intro u v w hw
   induction hw with
-  | single he => exact hEdge _ he
-  | cons he _ ih => exact VersionRank.lt_trans (hEdge _ he) ih
+  | single he => exact ranked_edge_strict ranks edges hOk he
+  | cons he _ ih =>
+      rcases ranked_edge_strict ranks edges hOk he with ⟨rs, rd, hSrc, hDst, hLt⟩
+      rcases ih with ⟨rm, rv, hMid, hEnd, hTail⟩
+      rw [hDst] at hMid
+      cases hMid
+      exact ⟨rs, rv, hSrc, hEnd, VersionRank.lt_trans hLt hTail⟩
 
 /-- Tier 1 & Tier 2 acyclicity: no non-empty closed walk exists under verified `VersionRank`s. -/
 theorem no_ranked_ddg_cycle (ranks : List VersionRank) (edges : List RankedDdgEdge)
     (hOk : verifyRankEdges ranks edges = true) (u : Nat) (w : List RankedDdgEdge)
-    (hw : IsRankedWalk edges u u w) : False :=
-  VersionRank.lt_irrefl _ (ranked_walk_strict ranks edges hOk hw)
+    (hw : IsRankedWalk edges u u w) : False := by
+  rcases ranked_walk_strict ranks edges hOk hw with ⟨ru, ru', h1, h2, hLt⟩
+  rw [h1] at h2
+  cases h2
+  exact VersionRank.lt_irrefl ru hLt
 
-/-- Tier-2 versioned snapshot read obligation. -/
+/-- Tier-2 versioned snapshot read obligation bound directly to SSA value indices. -/
 structure VersionedReadObs where
+  src      : Nat
+  dst      : Nat
   verEpoch : Nat
-  srcEpoch : Nat
-  dstEpoch : Nat
   deriving DecidableEq, Repr
 
-/-- Executable check for one Tier-2 versioned read (`verEpoch ≤ dstEpoch ∧ srcEpoch = verEpoch`). -/
-def verifyVersionedRead (r : VersionedReadObs) : Bool :=
-  decide (r.verEpoch ≤ r.dstEpoch) && decide (r.srcEpoch = r.verEpoch)
+/-- Executable check for one Tier-2 versioned read: BOTH `src` and `dst` MUST be ranked,
+    `verEpoch ≤ dst.epoch`, `src.epoch = verEpoch`, and `src` strictly precedes `dst`. -/
+def verifyVersionedRead (ranks : List VersionRank) (r : VersionedReadObs) : Bool :=
+  match ranks[r.src]?, ranks[r.dst]? with
+  | some rs, some rd =>
+      decide (r.verEpoch ≤ rd.epoch) &&
+      decide (rs.epoch = r.verEpoch) &&
+      rs.ltBool rd
+  | _, _ => false
 
 /-- Strictly ascending partition-key sequence with at least 2 distinct keys. -/
 def isStrictlyAscendingAux : List Nat → Bool
@@ -1028,10 +1049,20 @@ theorem rec_rank_well_founded (ranks : List Nat) :
     WellFounded (fun v u => getNatRank ranks v < getNatRank ranks u) :=
   InvImage.wf (getNatRank ranks) Nat.lt_wfRel.wf
 
-/-- Tier-3C scoped stream edge with wave-scope depths and optional positive delay/feedback scope. -/
+/-- Exact stage-edge transition kind in a scoped `StreamPlan`, matching
+    `stream_ir_validate.rs` and `trace_order_stream.rs` 1-to-1. -/
+inductive StreamEdgeKind where
+  | sameScope
+  | enterScope
+  | leaveScope
+  deriving DecidableEq, Repr
+
+/-- Tier-3C scoped stream edge with explicit transition kind, wave-scope depths,
+    and optional positive delay/feedback scope. -/
 structure ScopedStreamEdge where
   src      : Nat
   dst      : Nat
+  kind     : StreamEdgeKind
   srcScope : Nat
   dstScope : Nat
   delayAt  : Option Nat
@@ -1070,15 +1101,19 @@ def verifyStreamLevel (sc : ScopedStreamCert) (k : Nat) : Bool :=
     else
       true
 
-/-- Executable verifier for balanced scope bounds and top-down peeling at every `k ≤ maxScope`. -/
+/-- Executable verifier for exact `EnterScope`/`LeaveScope`/same-scope discipline
+    (rejecting upward/downward jumps without `EnterScope`/`LeaveScope`) and top-down
+    peeling at every `k ≤ maxScope`. -/
 def verifyScopedStream (sc : ScopedStreamCert) : Bool :=
   let scopeValid := sc.edges.all fun e =>
     decide (e.srcScope ≤ sc.maxScope) &&
     decide (e.dstScope ≤ sc.maxScope) &&
-    decide (e.dstScope ≤ e.srcScope + 1) &&
-    decide (e.srcScope ≤ e.dstScope + 1) &&
+    (match e.kind with
+     | .sameScope  => decide (e.dstScope = e.srcScope)
+     | .enterScope => decide (e.dstScope = e.srcScope + 1) && e.delayAt.isNone
+     | .leaveScope => decide (e.srcScope = e.dstScope + 1) && e.delayAt.isNone) &&
     match e.delayAt with
-    | some s => decide (s ≤ e.srcScope) && decide (s ≤ e.dstScope)
+    | some s => decide (s = e.srcScope) && decide (s = e.dstScope)
     | none   => true
   let levelsValid := (List.range (sc.maxScope + 1)).all fun k => verifyStreamLevel sc k
   scopeValid && levelsValid
@@ -1277,7 +1312,7 @@ theorem scoped_stream_cycle_progress (sc : ScopedStreamCert)
     intro e he
     have h := hScopeAll e he
     simp only [decide_eq_true_eq] at h
-    exact h.1.1.1.1
+    exact h.1.1.1
   let m := walkMinScope ws
   have hmLeMax : m ≤ sc.maxScope := walkMinScope_le_maxScope sc hMaxScope hw
   have hmInRange : m ∈ List.range (sc.maxScope + 1) :=
@@ -1311,34 +1346,98 @@ theorem scoped_stream_cycle_progress (sc : ScopedStreamCert)
             exact Bool.noConfusion hany
       exact Nat.lt_irrefl _ (stream_walk_layer_rank_strict sc m hLvl hw hSurv hAtt)
 
-/-- Unified tiny-TCB certificate model spanning DDG Tiers 1, 2, and 3. -/
+/-- Global module call-graph SCC-completeness certificate: every direct call edge in
+    `moduleCallEdges` either strictly drops condensed-SCC rank `sccOrder` (acyclic inter-SCC
+    call) OR stays within one SCC (`sccOrder[callee] = sccOrder[caller]`) and strictly drops
+    the certified termination measure `innerRank` (no uncertified recursive cycle can exist!). -/
+def callPairRank (sccOrder innerRank : List Nat) (u : Nat) : VersionRank :=
+  ⟨getNatRank sccOrder u, getNatRank innerRank u⟩
+
+/-- Executable check verifying global call-graph termination & SCC completeness. -/
+def verifyCallGraph (sccOrder innerRank : List Nat) (edges : List RecCallEdge) : Bool :=
+  edges.all fun e =>
+    (callPairRank sccOrder innerRank e.callee).ltBool (callPairRank sccOrder innerRank e.caller)
+
+theorem call_graph_walk_strict (sccOrder innerRank : List Nat) (edges : List RecCallEdge)
+    (hOk : verifyCallGraph sccOrder innerRank edges = true) :
+    ∀ {u v w}, IsRecWalk edges u v w →
+      (callPairRank sccOrder innerRank v).lt (callPairRank sccOrder innerRank u) := by
+  have hEdge : ∀ e ∈ edges,
+      (callPairRank sccOrder innerRank e.callee).lt (callPairRank sccOrder innerRank e.caller) := by
+    intro e he
+    exact (VersionRank.ltBool_eq_true_iff _ _).mp ((List.all_eq_true.mp hOk) e he)
+  intro u v w hw
+  induction hw with
+  | single he => exact hEdge _ he
+  | cons he _ ih => exact VersionRank.lt_trans ih (hEdge _ he)
+
+theorem no_uncertified_call_cycle (sccOrder innerRank : List Nat) (edges : List RecCallEdge)
+    (hOk : verifyCallGraph sccOrder innerRank edges = true)
+    (u : Nat) (w : List RecCallEdge) (hw : IsRecWalk edges u u w) : False :=
+  VersionRank.lt_irrefl _ (call_graph_walk_strict sccOrder innerRank edges hOk hw)
+
+/-- Well-foundedness of lexicographic `(epoch, step)` `VersionRank` ordering. -/
+theorem versionRank_lt_wf : WellFounded VersionRank.lt := by
+  refine ⟨fun r => ?_⟩
+  rcases r with ⟨ep, st⟩
+  induction ep using Nat.strongRecOn generalizing st with
+  | ind ep ihEp =>
+      induction st using Nat.strongRecOn with
+      | ind st ihSt =>
+          refine Acc.intro (VersionRank.mk ep st) fun y hy => ?_
+          rcases y with ⟨ye, ys⟩
+          rcases hy with hEp | ⟨hEq, hSt⟩
+          · exact ihEp ye hEp ys
+          · cases hEq
+            exact ihSt ys hSt
+
+theorem call_graph_well_founded (sccOrder innerRank : List Nat) :
+    WellFounded (fun v u =>
+      (callPairRank sccOrder innerRank v).lt (callPairRank sccOrder innerRank u)) :=
+  InvImage.wf (callPairRank sccOrder innerRank) versionRank_lt_wf
+
+/-- Unified tiny-TCB certificate model spanning DDG Tiers 1, 2, and 3, synchronized
+    1-to-1 with `crates/zed-verify/src/trace_order*.rs`. -/
 structure TraceOrderCertModel where
+  nodeCount       : Nat
   versionRanks    : List VersionRank
   rankEdges       : List RankedDdgEdge
+  operandEdges    : List RankedDdgEdge
   versionedReads  : List VersionedReadObs
   disjointSets    : List (List Nat)
   hyperplanes     : List HyperplaneSchedule
   recSccs         : List RecSccCert
+  callSccOrder    : List Nat
+  callInnerRank   : List Nat
+  moduleCallEdges : List RecCallEdge
   streamPlans     : List ScopedStreamCert
 
 /-- Executable tiny-TCB verifier for `TraceOrderCertModel`. -/
 def verifyTraceOrderCert (m : TraceOrderCertModel) : Bool :=
-  verifyRankEdges m.versionRanks m.rankEdges &&
-  m.versionedReads.all verifyVersionedRead &&
+  (decide (m.nodeCount = 0) || decide (!m.versionRanks.isEmpty)) &&
+  verifyRankEdges m.versionRanks (m.rankEdges ++ m.operandEdges) &&
+  m.versionedReads.all (verifyVersionedRead m.versionRanks) &&
   m.disjointSets.all verifyDisjointKeys &&
   m.hyperplanes.all verifyHyperplane &&
   m.recSccs.all verifyRecScc &&
+  verifyCallGraph m.callSccOrder m.callInnerRank m.moduleCallEdges &&
   m.streamPlans.all verifyScopedStream
 
 /-- Combined algebraic trace-acyclicity and exact version-binding soundness property
     across all three DDG stratification tiers. -/
 structure TraceOrderSound (m : TraceOrderCertModel) : Prop where
-  /-- Tier 1 & Tier 2: no finite cycle in the ranked DDG dependency graph. -/
+  /-- Non-vacuity: every non-empty module carries at least one certified rank annotation. -/
+  non_vacuous_ranks :
+    m.nodeCount = 0 ∨ m.versionRanks ≠ []
+  /-- Tier 1 & Tier 2: no finite cycle in the combined declared + direct SSA operand DDG. -/
   tier12_acyclic :
-    ∀ u w, IsRankedWalk m.rankEdges u u w → False
-  /-- Tier 2: every versioned read targets a committed snapshot epoch matching its source. -/
+    ∀ u w, IsRankedWalk (m.rankEdges ++ m.operandEdges) u u w → False
+  /-- Tier 2: every versioned read binds explicitly ranked source and destination values
+      at a committed snapshot epoch matching the producer and strictly advancing rank. -/
   tier2_versioned_reads :
-    ∀ r ∈ m.versionedReads, r.verEpoch ≤ r.dstEpoch ∧ r.srcEpoch = r.verEpoch
+    ∀ r ∈ m.versionedReads,
+      ∃ rs rd, m.versionRanks[r.src]? = some rs ∧ m.versionRanks[r.dst]? = some rd ∧
+        r.verEpoch ≤ rd.epoch ∧ rs.epoch = r.verEpoch ∧ rs.lt rd
   /-- Tier 2: every disjoint-write partition assigns strictly distinct keys to distinct writers. -/
   tier2_disjoint_writes :
     ∀ ks ∈ m.disjointSets, ∀ i j (hi : i < ks.length) (hj : j < ks.length),
@@ -1349,42 +1448,58 @@ structure TraceOrderSound (m : TraceOrderCertModel) : Prop where
     ∀ hp ∈ m.hyperplanes, ∀ ds, ds ≠ [] → (∀ d ∈ ds, d ∈ hp.deps) →
       1 ≤ dotInt hp.normal (sumVec hp.normal.length ds) ∧
       sumVec hp.normal.length ds ≠ zeroVec hp.normal.length
-  /-- Tier 3B: every recursive SCC admits neither a finite recursive cycle nor an infinite
-      descending call chain. -/
+  /-- Tier 3B: every recursive SCC and the ENTIRE module call graph admit neither a finite
+      uncertified call cycle nor an infinite descending call chain. -/
   tier3_rec_well_founded :
-    ∀ rc ∈ m.recSccs,
+    (∀ rc ∈ m.recSccs,
       (∀ u w, IsRecWalk rc.edges u u w → False) ∧
-      WellFounded (fun v u => getNatRank rc.rankOf v < getNatRank rc.rankOf u)
+      WellFounded (fun v u => getNatRank rc.rankOf v < getNatRank rc.rankOf u)) ∧
+    (∀ u w, IsRecWalk m.moduleCallEdges u u w → False) ∧
+    WellFounded (fun v u =>
+      (callPairRank m.callSccOrder m.callInnerRank v).lt
+        (callPairRank m.callSccOrder m.callInnerRank u))
   /-- Tier 3C: every non-empty closed stream walk `C` in every attached stream plan satisfies
-      `Δ(C) > 0` at its outermost active wave scope `m(C)`. -/
+      `Δ(C) > 0` at its outermost active wave scope `m(C)` under exact scope discipline. -/
   tier3_stream_cycle_progress :
     ∀ sc ∈ m.streamPlans, ∀ u su ws,
       IsStreamWalk sc.edges u su u su ws → walkHasOuterProgress ws
 
 /-- **Master Soundness Theorem (`ZedVerify.sound_trace_order_cert`):**
     Any DDG certificate accepted by `verifyTraceOrderCert` is unconditionally
-    trace-acyclic and version-sound across Tiers 1, 2, and 3. -/
+    non-vacuous, trace-acyclic, call-graph complete, and version-sound across Tiers 1–3. -/
 theorem sound_trace_order_cert (m : TraceOrderCertModel)
     (hOk : verifyTraceOrderCert m = true) :
     TraceOrderSound m := by
   simp only [verifyTraceOrderCert, Bool.and_eq_true] at hOk
-  rcases hOk with ⟨⟨⟨⟨⟨hRank, hReads⟩, hDisj⟩, hHyp⟩, hRec⟩, hStream⟩
+  rcases hOk with ⟨⟨⟨⟨⟨⟨⟨hNonVac, hRank⟩, hReads⟩, hDisj⟩, hHyp⟩, hRec⟩, hCall⟩, hStream⟩
   refine
-    { tier12_acyclic := no_ranked_ddg_cycle m.versionRanks m.rankEdges hRank
+    { non_vacuous_ranks := ?_
+      tier12_acyclic := no_ranked_ddg_cycle m.versionRanks (m.rankEdges ++ m.operandEdges) hRank
       tier2_versioned_reads := ?_
       tier2_disjoint_writes := ?_
       tier3_hyperplane_progress := ?_
       tier3_rec_well_founded := ?_
       tier3_stream_cycle_progress := ?_ }
+  · simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', List.isEmpty_eq_false_iff] at hNonVac
+    exact hNonVac
   · intro r hr
     have h := (List.all_eq_true.mp hReads) r hr
-    simp only [verifyVersionedRead, Bool.and_eq_true, decide_eq_true_eq] at h
-    exact h
+    unfold verifyVersionedRead at h
+    cases hSrc : m.versionRanks[r.src]? with
+    | none => simp [hSrc] at h
+    | some rs =>
+        cases hDst : m.versionRanks[r.dst]? with
+        | none => simp [hSrc, hDst] at h
+        | some rd =>
+            simp only [hSrc, hDst, Bool.and_eq_true, decide_eq_true_eq] at h
+            exact ⟨rs, rd, rfl, rfl, h.1.1, h.1.2, (VersionRank.ltBool_eq_true_iff rs rd).mp h.2⟩
   · intro ks hks i j hi hj hne
     exact disjoint_keys_pairwise_ne ks ((List.all_eq_true.mp hDisj) ks hks) i j hi hj hne
   · intro hp hhp ds hne hmem
     exact hyperplane_path_positive hp ((List.all_eq_true.mp hHyp) hp hhp) ds hne hmem
-  · intro rc hrc
+  · refine ⟨?_, no_uncertified_call_cycle m.callSccOrder m.callInnerRank m.moduleCallEdges hCall,
+      call_graph_well_founded m.callSccOrder m.callInnerRank⟩
+    intro rc hrc
     have h := (List.all_eq_true.mp hRec) rc hrc
     exact ⟨no_rec_scc_cycle rc h, rec_rank_well_founded rc.rankOf⟩
   · intro sc hsc u su ws hw
@@ -1397,24 +1512,29 @@ info: 'ZedVerify.sound_trace_order_cert' depends on axioms: [propext, Classical.
 #guard_msgs in
 #print axioms sound_trace_order_cert
 
-/-! ### Conformance Vectors for `verifyTraceOrderCert` (`T1`–`T8`) -/
+/-! ### Conformance Vectors for `verifyTraceOrderCert` (`T1`–`T12`) -/
 
 /-- T1 (accept): full Tier 1 + Tier 2 + Tier 3 certificate (including cyclic Delay + nested fix). -/
 def t1Cert : TraceOrderCertModel :=
-  { versionRanks   := [⟨0, 0⟩, ⟨0, 1⟩, ⟨1, 0⟩, ⟨1, 2⟩]
-    rankEdges      := [⟨0, 1⟩, ⟨1, 2⟩, ⟨2, 3⟩]
-    versionedReads := [⟨0, 0, 1⟩, ⟨1, 1, 1⟩]
-    disjointSets   := [[1, 3, 7]]
-    hyperplanes    := [⟨[1, 1], [[1, 0], [0, 1], [1, 1]]⟩]
-    recSccs        := [⟨[10, 5, 1], [⟨0, 1⟩, ⟨1, 2⟩]⟩]
-    streamPlans    :=
+  { nodeCount       := 4
+    versionRanks    := [⟨0, 0⟩, ⟨0, 1⟩, ⟨1, 0⟩, ⟨1, 2⟩]
+    rankEdges       := [⟨0, 1⟩, ⟨1, 2⟩, ⟨2, 3⟩]
+    operandEdges    := [⟨0, 1⟩, ⟨1, 3⟩]
+    versionedReads  := [⟨0, 2, 0⟩, ⟨2, 3, 1⟩]
+    disjointSets    := [[1, 3, 7]]
+    hyperplanes     := [⟨[1, 1], [[1, 0], [0, 1], [1, 1]]⟩]
+    recSccs         := [⟨[10, 5, 1], [⟨0, 1⟩, ⟨1, 2⟩]⟩]
+    callSccOrder    := [1, 0, 0]
+    callInnerRank   := [0, 5, 1]
+    moduleCallEdges := [⟨0, 1⟩, ⟨1, 2⟩]
+    streamPlans     :=
       [⟨1,
-        [⟨0, 1, 0, 0, none⟩,
-         ⟨1, 2, 0, 1, none⟩,
-         ⟨2, 3, 1, 1, some 1⟩,
-         ⟨3, 2, 1, 1, some 1⟩,
-         ⟨3, 4, 1, 0, none⟩,
-         ⟨4, 1, 0, 0, some 0⟩],
+        [⟨0, 1, .sameScope, 0, 0, none⟩,
+         ⟨1, 2, .enterScope, 0, 1, none⟩,
+         ⟨2, 3, .sameScope, 1, 1, some 1⟩,
+         ⟨3, 2, .sameScope, 1, 1, some 1⟩,
+         ⟨3, 4, .leaveScope, 1, 0, none⟩,
+         ⟨4, 1, .sameScope, 0, 0, some 0⟩],
         [[0, 1, 2, 2, 3], [0, 0, 1, 2, 0]]⟩] }
 #guard verifyTraceOrderCert t1Cert = true
 
@@ -1423,9 +1543,9 @@ def t2BadRank : TraceOrderCertModel :=
   { t1Cert with rankEdges := [⟨0, 1⟩, ⟨2, 1⟩] }
 #guard verifyTraceOrderCert t2BadRank = false
 
-/-- T3 (reject): Tier-2 future snapshot read (`verEpoch > dstEpoch`). -/
+/-- T3 (reject): Tier-2 future snapshot read (`verEpoch > dst.epoch`). -/
 def t3FutureRead : TraceOrderCertModel :=
-  { t1Cert with versionedReads := [⟨2, 2, 1⟩] }
+  { t1Cert with versionedReads := [⟨0, 1, 2⟩] }
 #guard verifyTraceOrderCert t3FutureRead = false
 
 /-- T4 (reject): Tier-2 disjoint-write witness with duplicate partition key. -/
@@ -1446,7 +1566,7 @@ def t6BadRec : TraceOrderCertModel :=
 /-- T7 (reject): Tier-3C zero-delay stream cycle at scope 0. -/
 def t7ZeroDelayCycle : TraceOrderCertModel :=
   { t1Cert with
-    streamPlans := [⟨0, [⟨0, 1, 0, 0, none⟩, ⟨1, 0, 0, 0, none⟩], [[0, 1]]⟩] }
+    streamPlans := [⟨0, [⟨0, 1, .sameScope, 0, 0, none⟩, ⟨1, 0, .sameScope, 0, 0, none⟩], [[0, 1]]⟩] }
 #guard verifyTraceOrderCert t7ZeroDelayCycle = false
 
 /-- T8 (reject): Tier-3C cross-scope cycle whose only delay is an inner `NestedFixFeedback`
@@ -1455,10 +1575,40 @@ def t8ErasedInnerDelay : TraceOrderCertModel :=
   { t1Cert with
     streamPlans :=
       [⟨1,
-        [⟨0, 1, 0, 1, none⟩,
-         ⟨1, 2, 1, 1, some 1⟩,
-         ⟨2, 0, 1, 0, none⟩],
+        [⟨0, 1, .enterScope, 0, 1, none⟩,
+         ⟨1, 2, .sameScope, 1, 1, some 1⟩,
+         ⟨2, 0, .leaveScope, 1, 0, none⟩],
         [[0, 1, 2], [0, 1, 2]]⟩] }
 #guard verifyTraceOrderCert t8ErasedInnerDelay = false
+
+/-- T9 (reject): unranked source index on declared rank edge or versioned read (`R5-U1(c)`). -/
+def t9UnrankedSource : TraceOrderCertModel :=
+  { t1Cert with rankEdges := [⟨99, 1⟩] }
+#guard verifyTraceOrderCert t9UnrankedSource = false
+
+def t9bUnrankedVersionedRead : TraceOrderCertModel :=
+  { t1Cert with versionedReads := [⟨99, 2, 0⟩] }
+#guard verifyTraceOrderCert t9bUnrankedVersionedRead = false
+
+/-- T10 (reject): direct SSA operand ranked after its consumer (`R5-U1(b)`). -/
+def t10BadOperandOrder : TraceOrderCertModel :=
+  { t1Cert with operandEdges := [⟨3, 1⟩] }
+#guard verifyTraceOrderCert t10BadOperandOrder = false
+
+/-- T11 (reject): uncertified recursive self-loop `inf_rec -> inf_rec` (`R5-U1(a)`). -/
+def t11UncertifiedInfRec : TraceOrderCertModel :=
+  { t1Cert with moduleCallEdges := [⟨0, 0⟩] }
+#guard verifyTraceOrderCert t11UncertifiedInfRec = false
+
+/-- T12 (reject): upward stream scope jump `0 -> 5` without `EnterScope`, and vacuous
+    empty `versionRanks` on a non-empty module (`R5-U1(d,e)`). -/
+def t12UpwardScopeJump : TraceOrderCertModel :=
+  { t1Cert with
+    streamPlans := [⟨5, [⟨0, 1, .sameScope, 0, 5, none⟩], [[0, 1]]⟩] }
+#guard verifyTraceOrderCert t12UpwardScopeJump = false
+
+def t12bVacuousEmptyRanks : TraceOrderCertModel :=
+  { t1Cert with nodeCount := 2, versionRanks := [], rankEdges := [], operandEdges := [], versionedReads := [] }
+#guard verifyTraceOrderCert t12bVacuousEmptyRanks = false
 
 end ZedVerify

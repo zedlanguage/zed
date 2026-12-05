@@ -55,9 +55,9 @@ pub fn validate_stream_plan(plan: &StreamPlan) -> Result<(), StreamIrError> {
 fn validate_stage_scope(stage: &StreamStage, stages: &[StreamStage]) -> Result<(), StreamIrError> {
     let sid = stage.id.0;
     match &stage.kind {
-        StreamStageKind::EnterScope { input, .. } => {
+        StreamStageKind::EnterScope { input, inner_scope } => {
             let in_scope = stages[input.index()].scope.0;
-            if in_scope.checked_add(1) != Some(stage.scope.0) {
+            if in_scope.checked_add(1) != Some(stage.scope.0) || *inner_scope != stage.scope.0 {
                 return Err(StreamIrError::InvalidStageConfig {
                     stage: sid,
                     reason: "EnterScope must increment wave scope depth by exactly 1",
@@ -100,10 +100,10 @@ fn validate_stage_scope(stage: &StreamStage, stages: &[StreamStage]) -> Result<(
         }
         _ => {
             for inp in stage_inputs(&stage.kind).into_iter().flatten() {
-                if stage.scope < stages[inp.index()].scope {
+                if stage.scope != stages[inp.index()].scope {
                     return Err(StreamIrError::InvalidStageConfig {
                         stage: sid,
-                        reason: "wave scope depth cannot decrease without LeaveScope",
+                        reason: "wave scope depth must match input scope without EnterScope/LeaveScope",
                     });
                 }
             }

@@ -17,20 +17,26 @@ use crate::termination_zir_ctx::{
     VerifiedCalleeContext, VerifiedCalleeInfo, ZirTerminationContext,
 };
 use crate::trace_order::{
-    DisjointWriteWitness, HyperplaneWitness, TraceOrderCert, TraceOrderError, TraceOrderReport,
-    check_version_rank_order,
+    DisjointWriteWitness, GenLagWitness, HyperplaneWitness, TraceOrderCert, TraceOrderError,
+    TraceOrderReport, WaveDelayWitness, check_version_rank_order,
 };
+use crate::trace_order_disjoint::{
+    collect_patch_bound_values, verify_and_index_disjoint, verify_disjoint_write_grounding,
+};
+use crate::trace_order_scc::{verify_operand_rank_order, verify_recursive_scc_completeness};
+use crate::trace_order_stream::verify_all_stream_plans;
 use crate::trace_order_tier3::{
-    GenRetentionSummary, summarize_gen_retention, verify_and_index_hyperplanes,
-    verify_stream_plans_and_collect_delays,
+    index_gen_lag_witnesses, index_wave_delay_witnesses, verify_and_index_hyperplanes,
+    verify_gen_lag_bound, verify_hyperplane_grounding, verify_wave_delay_bound,
 };
 
 struct VerifiedCertIndices<'a> {
     disjoint: FastHashMap<u32, &'a DisjointWriteWitness>,
     hyperplanes: FastHashMap<u32, &'a HyperplaneWitness>,
+    gen_lags: FastHashMap<ValueId, GenLagWitness>,
+    wave_delays: FastHashMap<ValueId, WaveDelayWitness>,
     term_sccs: FastHashMap<u32, &'a TerminationCert>,
-    gen_retention: GenRetentionSummary,
-    stream_delays: FastHashMap<u16, u32>,
+    patch_bound_vals: FastHashSet<ValueId>,
 }
 
 pub(crate) fn verify_trace_order_cert_impl(
@@ -52,22 +58,26 @@ pub(crate) fn verify_trace_order_cert_impl(
         });
     }
 
-    let disjoint = verify_and_index_disjoint(&cert.disjoint_witnesses)?;
-    let hyperplanes = verify_and_index_hyperplanes(&cert.hyperplane_witnesses)?;
+    let disjoint = verify_and_index_disjoint(module, &cert.disjoint_witnesses)?;
+    let hyperplanes = verify_and_index_hyperplanes(module, &cert.hyperplane_witnesses)?;
+    let gen_lags = index_gen_lag_witnesses(module, &cert.gen_lag_witnesses)?;
+    let wave_delays = index_wave_delay_witnesses(module, &cert.wave_delay_witnesses)?;
     let term_sccs = index_termination_certs(&cert.termination_certs)?;
-    let stream_delays = verify_stream_plans_and_collect_delays(&module.stream_plans)?;
-    let gen_retention = summarize_gen_retention(module);
+    verify_all_stream_plans(&module.stream_plans)?;
+    let patch_bound_vals = collect_patch_bound_values(module);
 
     let indices = VerifiedCertIndices {
         disjoint,
         hyperplanes,
+        gen_lags,
+        wave_delays,
         term_sccs,
-        gen_retention,
-        stream_delays,
+        patch_bound_vals,
     };
     let scan = verify_module_ddg_ranks(module, &indices)?;
     let (grade, scc_members) =
         verify_zir_and_terminations(module, &cert.termination_certs, interner)?;
+    verify_recursive_scc_completeness(module, &scc_members)?;
     verify_rec_call_grounding(module, &scan.rec_calls, &scc_members)?;
 
     Ok(TraceOrderReport {
@@ -79,35 +89,6 @@ pub(crate) fn verify_trace_order_cert_impl(
         tier3_count: scan.counts.t3,
         verified_stream_plans: module.stream_plans.len(),
     })
-}
-
-fn verify_and_index_disjoint(
-    witnesses: &[DisjointWriteWitness],
-) -> Result<FastHashMap<u32, &DisjointWriteWitness>, TraceOrderError> {
-    let mut map: FastHashMap<u32, &DisjointWriteWitness> =
-        FastHashMap::with_capacity_and_hasher(witnesses.len(), Default::default());
-    for w in witnesses {
-        if map.insert(w.witness_id, w).is_some() {
-            return Err(TraceOrderError::DuplicateDisjointWitness {
-                witness_id: w.witness_id,
-            });
-        }
-        if w.partition_keys.len() < 2 {
-            return Err(TraceOrderError::InvalidDisjointWitness {
-                witness_id: w.witness_id,
-                detail: "disjoint write witness requires at least 2 partition keys",
-            });
-        }
-        for pair in w.partition_keys.windows(2) {
-            if pair[0] >= pair[1] {
-                return Err(TraceOrderError::InvalidDisjointWitness {
-                    witness_id: w.witness_id,
-                    detail: "disjoint write partition_keys must be strictly ascending and distinct",
-                });
-            }
-        }
-    }
-    Ok(map)
 }
 
 fn index_termination_certs(
@@ -134,6 +115,11 @@ fn verify_module_ddg_ranks(
     module: &ZirModule,
     indices: &VerifiedCertIndices<'_>,
 ) -> Result<RankScanResult, TraceOrderError> {
+    if module.ddg_ranks.is_empty() && !module.nodes.is_empty() {
+        return Err(TraceOrderError::EmptyDdgRanks {
+            node_count: module.nodes.len(),
+        });
+    }
     let val_count = module.values.len();
     let mut seen = BitSet::with_capacity(val_count);
     let mut rank_by_val: DenseMap<ValueId, VersionRank> =
@@ -163,18 +149,36 @@ fn verify_module_ddg_ranks(
         rank_by_val.insert(entry.value, entry.version_rank);
     }
 
+    verify_operand_rank_order(module, &rank_by_val)?;
+
     let mut counts = TierCounts::default();
     let mut rec_calls = Vec::new();
     for entry in &module.ddg_ranks {
-        let src_rank = entry.source.and_then(|src| rank_by_val.get(src).copied());
-        if let (Some(src), Some(sr)) = (entry.source, src_rank)
-            && !check_version_rank_order(sr, entry.version_rank)
-        {
-            return Err(TraceOrderError::NonIncreasingVersionRank {
-                value: entry.value,
-                upstream: src,
-            });
-        }
+        let src_rank = match entry.source {
+            Some(src) => match rank_by_val.get(src).copied() {
+                Some(sr) => {
+                    if !check_version_rank_order(sr, entry.version_rank) {
+                        return Err(TraceOrderError::NonIncreasingVersionRank {
+                            value: entry.value,
+                            upstream: src,
+                        });
+                    }
+                    Some(sr)
+                }
+                None => {
+                    if matches!(entry.edge_rank, DdgEdgeRank::Tier2VersionedRead { .. }) {
+                        return Err(TraceOrderError::VersionedReadWithoutRankedSource {
+                            value: entry.value,
+                        });
+                    }
+                    return Err(TraceOrderError::UnrankedSource {
+                        value: entry.value,
+                        source_value: src,
+                    });
+                }
+            },
+            None => None,
+        };
         verify_rank_entry(
             module,
             entry,
@@ -215,28 +219,36 @@ fn verify_rank_entry(
             counts.t2 += 1;
         }
         DdgEdgeRank::Tier2DisjointWrite { witness_id } => {
-            if !indices.disjoint.contains_key(&witness_id) {
+            let Some(&witness) = indices.disjoint.get(&witness_id) else {
                 return Err(TraceOrderError::MissingDisjointWitness {
                     value: entry.value,
                     witness_id,
                 });
-            }
+            };
+            verify_disjoint_write_grounding(
+                module,
+                entry.value,
+                witness,
+                &indices.patch_bound_vals,
+            )?;
             counts.t2 += 1;
         }
         DdgEdgeRank::Tier3GenLag {
             min_lag,
             max_window,
         } => {
-            verify_gen_lag(entry.value, min_lag, max_window, indices.gen_retention)?;
+            let witness = indices.gen_lags.get(&entry.value).copied();
+            verify_gen_lag_bound(module, entry.value, min_lag, max_window, witness)?;
             counts.t3 += 1;
         }
         DdgEdgeRank::Tier3Hyperplane { schedule_id } => {
-            if !indices.hyperplanes.contains_key(&schedule_id) {
+            let Some(&witness) = indices.hyperplanes.get(&schedule_id) else {
                 return Err(TraceOrderError::MissingHyperplaneWitness {
                     value: entry.value,
                     schedule_id,
                 });
-            }
+            };
+            verify_hyperplane_grounding(module, entry.value, witness)?;
             counts.t3 += 1;
         }
         DdgEdgeRank::Tier3RecCall { scc_id } => {
@@ -253,7 +265,8 @@ fn verify_rank_entry(
             delta_scope,
             min_delay,
         } => {
-            verify_wave_delay(entry.value, delta_scope, min_delay, &indices.stream_delays)?;
+            let witness = indices.wave_delays.get(&entry.value).copied();
+            verify_wave_delay_bound(module, entry.value, delta_scope, min_delay, witness)?;
             counts.t3 += 1;
         }
     }
@@ -272,62 +285,14 @@ fn verify_versioned_read(
             value_epoch: entry.version_rank.epoch,
         });
     }
-    if let Some(sr) = src_rank
-        && sr.epoch != ver_epoch
-    {
+    let Some(sr) = src_rank else {
+        return Err(TraceOrderError::VersionedReadWithoutRankedSource { value: entry.value });
+    };
+    if sr.epoch != ver_epoch {
         return Err(TraceOrderError::VersionedReadSourceEpochMismatch {
             value: entry.value,
             ver_epoch,
             source_epoch: sr.epoch,
-        });
-    }
-    Ok(())
-}
-
-fn verify_gen_lag(
-    value: ValueId,
-    min_lag: u32,
-    max_window: u32,
-    retention: GenRetentionSummary,
-) -> Result<(), TraceOrderError> {
-    if min_lag == 0 || max_window < min_lag {
-        return Err(TraceOrderError::InvalidGenLag {
-            value,
-            min_lag,
-            max_window,
-        });
-    }
-    if !retention.covers(max_window) {
-        return Err(TraceOrderError::UngroundedGenLag {
-            value,
-            min_lag,
-            max_window,
-        });
-    }
-    Ok(())
-}
-
-fn verify_wave_delay(
-    value: ValueId,
-    delta_scope: u16,
-    min_delay: u32,
-    stream_delays: &FastHashMap<u16, u32>,
-) -> Result<(), TraceOrderError> {
-    if min_delay == 0 {
-        return Err(TraceOrderError::InvalidWaveDelay {
-            value,
-            delta_scope,
-            min_delay,
-        });
-    }
-    let covered = stream_delays
-        .get(&delta_scope)
-        .is_some_and(|&max_d| max_d >= min_delay);
-    if !covered {
-        return Err(TraceOrderError::UngroundedWaveDelay {
-            value,
-            delta_scope,
-            min_delay,
         });
     }
     Ok(())

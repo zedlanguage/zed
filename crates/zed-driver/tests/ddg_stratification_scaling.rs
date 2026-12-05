@@ -24,13 +24,12 @@ use zed_benchkit::{
     WorkExpectation, check_scaling,
 };
 use zed_check::{check_module_source, elaborate_unit_checked};
+use zed_driver::emit_module_ddg_ranks;
 use zed_intern::Interner;
 use zed_rt::wavefront::HyperplaneSchedule;
 use zed_span::FileId;
-use zed_verify::{
-    Grade, HyperplaneWitness, TraceOrderCert, check_version_rank_order, verify_trace_order_cert,
-};
-use zed_zir::{DdgEdgeRank, ValueDdgRank, ValueId, VersionRank, alpha_hash_module};
+use zed_verify::{Grade, check_version_rank_order, verify_trace_order_cert};
+use zed_zir::VersionRank;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -104,45 +103,15 @@ fn ddg_end_to_end_check_elab_trace_cert_scales_linearly() -> TestRes {
             ) else {
                 return 0usize;
             };
-            let v_count = unit.module.values.len();
-            let mut ranks = Vec::with_capacity(v_count);
-            for idx in 0..v_count {
-                let vid = ValueId(u32::try_from(idx).unwrap_or(u32::MAX));
-                let src_v = if idx == 0 {
-                    None
-                } else {
-                    Some(ValueId(u32::try_from(idx - 1).unwrap_or(0)))
-                };
-                let edge = if idx % 2 == 0 {
-                    DdgEdgeRank::Tier1Static
-                } else {
-                    DdgEdgeRank::Tier3Hyperplane { schedule_id: 1 }
-                };
-                ranks.push(ValueDdgRank::new(
-                    vid,
-                    src_v,
-                    edge,
-                    VersionRank::new(0, u64::try_from(idx).unwrap_or(u64::MAX)),
-                ));
-            }
-            unit.module.ddg_ranks = ranks;
-            let Ok(alpha) = alpha_hash_module(&unit.module, &interner) else {
+            let Ok(cert) = emit_module_ddg_ranks(&mut unit.module, &interner) else {
                 return 0usize;
             };
-            let cert = TraceOrderCert::new(
-                alpha,
-                Vec::new(),
-                vec![HyperplaneWitness {
-                    schedule_id: 1,
-                    normal: vec![1, 2],
-                    deps: vec![vec![1, 0], vec![0, 1], vec![-1, 1]],
-                }],
-                Vec::new(),
-            );
             match verify_trace_order_cert(&unit.module, &cert, &interner) {
                 Ok(r) => {
                     assert_eq!(r.grade, Grade::Proved);
-                    black_box(r.tier1_count + r.tier3_count)
+                    let total = r.tier1_count + r.tier2_count + r.tier3_count;
+                    assert!(total > 0);
+                    black_box(total)
                 }
                 Err(_) => 0usize,
             }

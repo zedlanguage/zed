@@ -28,18 +28,15 @@ use zed_benchkit::{
 };
 use zed_driver::{
     ConeEdgeSpec, ConeNodeId, ConeNodeSpec, DirtyConeEngine, DirtyConeError, DirtyConeGraph,
-    NodeMode,
+    NodeMode, emit_module_ddg_ranks,
 };
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_rt::dbsp::{FirstArrivalDedupWindow, LatePolicy, TumblingWindow};
 use zed_rt::{FactAddr, FactDomain, FactHasher, MemoArena, OwnedWord, RtHeap};
 use zed_span::Span;
-use zed_verify::{Grade, HyperplaneWitness, TraceOrderCert, verify_trace_order_cert};
-use zed_zir::{
-    ConstVal, DdgEdgeRank, EdgeFact, ModuleBuilder, PrimOp, ValueDdgRank, VersionRank, ZirModule,
-    ZirType, alpha_hash_module,
-};
+use zed_verify::{Grade, verify_trace_order_cert};
+use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, PrimOp, VersionRank, ZirModule, ZirType};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -265,7 +262,7 @@ fn r5_gallery_corpus14_memo_steady_lookup_zero_alloc() -> TestRes {
 }
 
 struct GalleryCertFixture {
-    module: ZirModule,
+    module: RefCell<ZirModule>,
     interner: Interner,
 }
 
@@ -280,59 +277,34 @@ fn r5_gallery_trace_order_cert_full_gallery_scales_linearly() -> TestRes {
             let mut b = ModuleBuilder::new();
             let s = Span::synthetic();
             let int_f = EdgeFact::typed(ZirType::Int);
-            let mut ranks = Vec::with_capacity(n);
             if let Ok((_, rid, _)) = b.begin_function(interner.intern("gal"), &[], true, s)
                 && let Ok((_, mut prev)) =
                     b.emit_const(rid, ConstVal::Int(Int::zero()), int_f.clone(), s)
             {
-                ranks.push(ValueDdgRank::new(
-                    prev,
-                    None,
-                    DdgEdgeRank::Tier1Static,
-                    VersionRank::new(0, 0),
-                ));
-                for step in 1..n {
+                for _ in 1..n {
                     if let Ok((_, nxt)) =
                         b.emit_prim(rid, PrimOp::Add, &[prev, prev], int_f.clone(), s)
                     {
-                        let edge = if step % 2 == 0 {
-                            DdgEdgeRank::Tier1Static
-                        } else {
-                            DdgEdgeRank::Tier3Hyperplane { schedule_id: 1 }
-                        };
-                        ranks.push(ValueDdgRank::new(
-                            nxt,
-                            Some(prev),
-                            edge,
-                            VersionRank::new(0, step as u64),
-                        ));
                         prev = nxt;
                     }
                 }
                 let _ = b.set_region_results(rid, &[prev]);
             }
-            let mut module = b.finish();
-            module.ddg_ranks = ranks;
-            GalleryCertFixture { module, interner }
+            GalleryCertFixture {
+                module: RefCell::new(b.finish()),
+                interner,
+            }
         },
         |fx| {
-            let Ok(alpha) = alpha_hash_module(&fx.module, &fx.interner) else {
+            let mut module = fx.module.borrow_mut();
+            let Ok(cert) = emit_module_ddg_ranks(&mut module, &fx.interner) else {
                 return 0usize;
             };
-            let cert = TraceOrderCert::new(
-                alpha,
-                Vec::new(),
-                vec![HyperplaneWitness {
-                    schedule_id: 1,
-                    normal: vec![1, 2],
-                    deps: vec![vec![1, 0], vec![0, 1], vec![-1, 1]],
-                }],
-                Vec::new(),
-            );
-            match verify_trace_order_cert(&fx.module, &cert, &fx.interner) {
+            match verify_trace_order_cert(&module, &cert, &fx.interner) {
                 Ok(r) => {
                     assert_eq!(r.grade, Grade::Proved);
-                    black_box(r.tier1_count + r.tier3_count)
+                    assert!(r.tier1_count > 0);
+                    black_box(r.tier1_count + r.tier2_count + r.tier3_count)
                 }
                 Err(_) => 0usize,
             }

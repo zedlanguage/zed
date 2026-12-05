@@ -17,7 +17,7 @@ use zed_rt::{
     RtHeap,
 };
 use zed_span::Span;
-use zed_verify::{Grade, TraceOrderCert};
+use zed_verify::{Grade, TraceOrderCert, TraceOrderError};
 use zed_zir::{
     ConstVal, DdgEdgeRank, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, ValueDdgRank, VersionRank,
     ZirType, alpha_hash_module,
@@ -380,6 +380,26 @@ fn certified_zir_roundtrip_with_unranked_source_and_empty_wave_cross_heap() -> T
             VersionRank::new(0, 2),
         ),
     ];
+    let cert = TraceOrderCert::new(
+        alpha_hash_module(&module, &interner)?,
+        vec![],
+        vec![],
+        vec![],
+    );
+
+    // Under strict `R5-U1` `L6` parity, unranked `entry.source = Some(c_one)` fails closed.
+    assert!(matches!(
+        DirtyConeGraph::from_certified_zir(&module, &cert, &interner),
+        Err(DirtyConeError::TraceOrder(
+            TraceOrderError::UnrankedSource {
+                value,
+                source_value,
+            }
+        )) if value == v_mid && source_value == c_one
+    ));
+
+    // Ground `v_mid` with `source: None` (keeping `v_out` -> `v_mid`) and re-hash.
+    module.ddg_ranks[0].source = None;
     let cert = TraceOrderCert::new(
         alpha_hash_module(&module, &interner)?,
         vec![],

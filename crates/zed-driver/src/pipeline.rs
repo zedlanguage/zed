@@ -22,8 +22,10 @@ use zed_span::{FileId, SourceMap};
 use zed_stage::{ResidualZir, ScheduleMetrics, StageLimits, StagedUnit, compile_unit_interleaved};
 use zed_syntax::format::format_module;
 use zed_syntax::parse_module;
+use zed_verify::TraceOrderCert;
 use zed_zir::{ModuleRcPlan, ZirModule};
 
+use crate::ddg_emit::attach_compiled_ddg_certs;
 use crate::diag_bridge::{
     DiagFormat, collect_unit_diagnostics, render_diagnostics, syntax_errors_to_docs,
 };
@@ -69,6 +71,10 @@ pub struct CompiledUnit {
     pub diagnostics: DiagBag,
     /// `true` when one or more embedded standard prelude declarations were linked.
     pub prelude_used: bool,
+    /// Compiler-emitted `TraceOrderCert` bound to `PreSpecZir` (when error-free).
+    pub pre_spec_trace_order_cert: Option<TraceOrderCert>,
+    /// Compiler-emitted `TraceOrderCert` bound to `ResidualZir` (when error-free).
+    pub trace_order_cert: Option<TraceOrderCert>,
 }
 
 impl CompiledUnit {
@@ -132,8 +138,11 @@ pub fn compile_source(
     let atoms = AtomTable::from_interner(&mut interner);
     let _kernel_atoms = BuiltinAtoms::from_interner(&mut interner);
 
-    let staged = compile_unit_interleaved(file_id, effective, &mut interner, config.stage_limits)?;
+    let mut staged =
+        compile_unit_interleaved(file_id, effective, &mut interner, config.stage_limits)?;
     let diagnostics = collect_unit_diagnostics(&staged, &interner);
+    let (pre_spec_trace_order_cert, trace_order_cert) =
+        attach_compiled_ddg_certs(&mut staged, &diagnostics, &interner);
     Ok(CompiledUnit {
         sources,
         file_id,
@@ -142,6 +151,8 @@ pub fn compile_source(
         staged,
         diagnostics,
         prelude_used: prepared.prelude_used,
+        pre_spec_trace_order_cert,
+        trace_order_cert,
     })
 }
 
@@ -249,16 +260,8 @@ pub fn run_zir_jit(
     config: &RunConfig,
     host: Option<Box<dyn RtPortHost>>,
 ) -> Result<RunOutput, DriverError> {
-    run_zir_jit_inner(
-        None,
-        (module, rc_plan),
-        atoms,
-        interner,
-        config,
-        host,
-        false,
-    )
-    .map(|(out, _)| out)
+    let args = (module, rc_plan);
+    run_zir_jit_inner(None, args, atoms, interner, config, host, false).map(|(out, _)| out)
 }
 
 fn run_zir_jit_inner(

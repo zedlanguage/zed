@@ -28,6 +28,8 @@ pub mod agent_size;
 mod agent_size_chains;
 pub mod agent_targets;
 pub mod agent_view;
+pub mod ddg_emit;
+mod ddg_emit_rec;
 pub mod diag_bridge;
 pub mod dirty_cone;
 pub mod oracle;
@@ -100,6 +102,9 @@ pub use agent_targets::{
 };
 pub use agent_view::{
     DEFAULT_AROUND_RADIUS, ViewLine, ViewMode, ViewOptions, ViewOutput, render_view, view_source,
+};
+pub use ddg_emit::{
+    emit_module_ddg_ranks, emit_module_ddg_ranks_with_effects, verify_compiled_trace_order,
 };
 pub use diag_bridge::{
     DiagFormat, collect_unit_diagnostics, cycle_witnesses_to_docs, render_diagnostics,
