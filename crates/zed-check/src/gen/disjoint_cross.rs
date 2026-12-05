@@ -3,6 +3,8 @@
 
 #[path = "disjoint_horizon.rs"]
 mod disjoint_horizon;
+#[path = "disjoint_mod.rs"]
+mod disjoint_mod;
 
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
@@ -12,9 +14,8 @@ use crate::gen_check::disjoint::{ExclusiveArm, PiecewiseCollision, ResidueEntry,
 
 pub(crate) use self::disjoint_horizon::ArmHorizon;
 pub use self::disjoint_horizon::branch_paths_exclusive;
-use self::disjoint_horizon::{
-    BridgeWitnessTrie, DiagWitnessTrie, first_congruent_in_range, gcd_i64, sweep_crt_sorted,
-};
+use self::disjoint_horizon::{BridgeWitnessTrie, DiagWitnessTrie, gcd_i64, sweep_crt_sorted};
+pub(crate) use self::disjoint_mod::check_residue_moduli_guarded;
 
 #[derive(Clone, Copy)]
 struct IndexedSym<'a> {
@@ -75,53 +76,6 @@ fn check_modulus_pair(
         let mut hit_e2 = vec![false; b2.len()];
         sweep_crt_sorted(m1, &b1, m2, &b2, false, &mut hit_e2, collisions);
         sweep_crt_sorted(m2, &b2, m1, &b1, true, &mut hit_e2, collisions);
-    }
-}
-
-pub(crate) fn check_interval_vs_residue(
-    intervals: &[(i64, i64, Span, &[ExclusiveArm])],
-    by_mod: &FastHashMap<i64, Vec<ResidueEntry<'_>>>,
-    collisions: &mut Vec<PiecewiseCollision>,
-) {
-    if intervals.is_empty() || by_mod.is_empty() {
-        return;
-    }
-    let mut prefix_max_hi = Vec::with_capacity(intervals.len());
-    let mut run_max = i64::MIN;
-    let mut all_iv_h = ArmHorizon::default();
-    for (idx, &(_, hi, ispan, ipath)) in intervals.iter().enumerate() {
-        run_max = run_max.max(hi);
-        prefix_max_hi.push(run_max);
-        all_iv_h.insert(ipath, i128::from(hi), idx, ispan);
-    }
-    let mut mods: Vec<i64> = by_mod.keys().copied().collect();
-    mods.sort_unstable();
-    for m in mods {
-        let Some(entries) = by_mod.get(&m) else {
-            continue;
-        };
-        for &re in entries {
-            if all_iv_h.find_conflict(i128::from(re.lo), re.path).is_none() {
-                continue;
-            }
-            let start = prefix_max_hi.partition_point(|&mhi| mhi < re.lo);
-            let end = intervals.partition_point(|&(lo, _, _, _)| lo <= re.hi);
-            for &(lo, hi, ispan, ipath) in &intervals[start..end] {
-                if hi < re.lo || branch_paths_exclusive(ipath, re.path) {
-                    continue;
-                }
-                let ilo = lo.max(re.lo);
-                let ihi = hi.min(re.hi);
-                if let Some(w) = first_congruent_in_range(ilo, ihi, m, re.rem) {
-                    collisions.push(PiecewiseCollision {
-                        first_span: ispan,
-                        second_span: re.span,
-                        witness: Some(w),
-                    });
-                    break;
-                }
-            }
-        }
     }
 }
 

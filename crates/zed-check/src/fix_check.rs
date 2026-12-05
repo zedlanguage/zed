@@ -15,13 +15,14 @@
 
 mod acc;
 mod guards;
+mod monotone;
 mod orders;
 mod polarity;
 mod updates;
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
-use zed_resolve::ResolvedUnit;
+use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{
     AstArena, BinOp, DeclId, Expr, ExprId, LoopKind, LoopSyntaxSummary, StopKind,
@@ -32,7 +33,8 @@ use crate::env::{TypeEnv, TypedUnit};
 use crate::infer::CheckInputs;
 use crate::rec::{push_decl_exprs, push_expr_children_with_owner};
 
-use self::orders::{VarDomainClass, collect_monotone_fn_names};
+use self::monotone::{MonotoneInfo, collect_monotone_info};
+use self::orders::VarDomainClass;
 use self::updates::classify_all_updates;
 
 /// Stable diagnostic code reserved for explicit `fix`-order violations in
@@ -126,20 +128,21 @@ impl TypedUnit {
 pub fn classify_loop_iteration_order(
     env: &TypeEnv,
     ast: &AstArena,
-    _resolved: &ResolvedUnit,
+    resolved: &ResolvedUnit,
     interner: &Interner,
     loop_expr: ExprId,
 ) -> FixClassification {
-    let monotone_fns = collect_monotone_fn_names(ast, interner);
-    classify_loop_with_monotone_fns(env, ast, interner, loop_expr, &monotone_fns)
+    let monotone = collect_monotone_info(env, ast, resolved, interner, None);
+    classify_loop_with_monotone_info(env, ast, resolved, interner, loop_expr, &monotone)
 }
 
-fn classify_loop_with_monotone_fns(
+fn classify_loop_with_monotone_info(
     env: &TypeEnv,
     ast: &AstArena,
+    resolved: &ResolvedUnit,
     interner: &Interner,
     loop_expr: ExprId,
-    monotone_fns: &FastHashSet<SymId>,
+    monotone: &MonotoneInfo,
 ) -> FixClassification {
     let span = ast.expr_span(loop_expr).unwrap_or_else(Span::synthetic);
     let summary = analyze_loop_syntax(ast, interner, loop_expr);
@@ -154,10 +157,11 @@ fn classify_loop_with_monotone_fns(
     let domain_class = classify_all_updates(
         env,
         ast,
+        resolved,
         interner,
         loop_expr,
         &summary,
-        monotone_fns,
+        monotone,
         &mut reasons,
     );
 
@@ -186,15 +190,25 @@ fn classify_loop_with_monotone_fns(
     }
 }
 
-/// Iteratively walks every top-level declaration in `top_decls`, classifying
-/// every `Expr::Loop` and storing its [`FixClassification`] on `env`.
+/// Iteratively walks every top-level declaration in `top_decls`, verifying
+/// `@monotone` callables by `DefId` and classifying every `Expr::Loop`.
 pub(crate) fn classify_unit_loops(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     top_decls: &[DeclId],
 ) {
-    let monotone_fns = collect_monotone_fn_names(inputs.ast, inputs.interner);
-    let mut work: Vec<(ExprId, Option<zed_resolve::DefId>)> = Vec::new();
+    let mut mon_diags = Vec::new();
+    let monotone = collect_monotone_info(
+        env,
+        inputs.ast,
+        inputs.resolved,
+        inputs.interner,
+        Some(&mut mon_diags),
+    );
+    for d in mon_diags {
+        env.push_diag(d);
+    }
+    let mut work: Vec<(ExprId, Option<DefId>)> = Vec::new();
     for &decl_id in top_decls {
         push_decl_exprs(inputs.ast, decl_id, None, &mut work);
     }
@@ -206,12 +220,13 @@ pub(crate) fn classify_unit_loops(
         push_expr_children_with_owner(inputs.ast, eid, owner, &mut work);
     }
     for loop_expr in loops {
-        let info = classify_loop_with_monotone_fns(
+        let info = classify_loop_with_monotone_info(
             env,
             inputs.ast,
+            inputs.resolved,
             inputs.interner,
             loop_expr,
-            &monotone_fns,
+            &monotone,
         );
         env.rec.fix_classifications.insert(loop_expr, info);
     }

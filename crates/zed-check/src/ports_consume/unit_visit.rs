@@ -10,7 +10,7 @@ use zed_syntax::ast::{BindTarget, CallArg, ElseArm, Expr, ExprId, ForGen, MatchA
 
 use super::facets::extract_port_spec_from_facets;
 use super::parse_must_consume_facet;
-use super::unit_check::{PortStep, PortWalkCtx};
+use super::unit_check::{EnterForBodyStep, PortStep, PortWalkCtx};
 use super::walk::{
     collect_pat_atoms, collect_pat_binders, must_consume_site_tag, port_facet_name_tag,
     unwrap_facet_chain,
@@ -59,12 +59,12 @@ pub(super) fn visit_for_expr(
             }
         }
     }
-    work.push(PortStep::EnterForBody {
+    work.push(PortStep::EnterForBody(Box::new(EnterForBodyStep {
         key_binders,
         all_syms,
         guard,
         body,
-    });
+    })));
     for g in gens.iter().rev() {
         work.push(PortStep::Expr {
             eid: g.iter,
@@ -139,7 +139,7 @@ pub(super) fn visit_with_facet(
             });
         }
     } else if let Some(bsym) = bound_sym {
-        work.push(PortStep::ShadowNames(vec![bsym]));
+        work.push(PortStep::ShadowNames(Box::new([bsym])));
     }
     let mut fargs = Vec::new();
     let base = unwrap_facet_chain(ctx.ast, eid, &mut fargs);
@@ -230,7 +230,7 @@ pub(super) fn visit_match_expr(
             });
         }
         if !binders.is_empty() {
-            work.push(PortStep::ShadowNames(binders));
+            work.push(PortStep::ShadowNames(binders.into_boxed_slice()));
         }
     }
     work.push(PortStep::Expr {
@@ -262,7 +262,7 @@ pub(super) fn visit_else_expr(
             bound_sym: None,
         });
         if !binders.is_empty() {
-            work.push(PortStep::ShadowNames(binders));
+            work.push(PortStep::ShadowNames(binders.into_boxed_slice()));
         }
     }
     let prev_h = ctx.handled_atoms.len();

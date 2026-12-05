@@ -353,7 +353,7 @@ mod tests {
     use zed_syntax::{ast::Decl, parse_module};
 
     #[test]
-    fn guards_and_polarity_edges() {
+    fn guards_edges() {
         let mut i = Interner::new();
         let src = "f(m: int, x: int) = (m.insertIfAbsent(x), m.insertIfAbsent(m, 1), m.insertIfAbsent(1, !m), m.insertIfAbsent(a:, b:), m.mergeNew(), m.mergeNew(!m), x * x, true, true);";
         let p = parse_module(FileId(0), src, &mut i);
@@ -361,19 +361,23 @@ mod tests {
         let res = zed_resolve::resolve_unit(&p.arena, &p.top_decls, &i, &prelude);
         let env = TypeEnv::new(&res, &mut i);
         let (m_sym, mp_sym) = (i.intern("m"), i.intern("m'"));
-        let (gv, sl, mf) = (
+        let (gv, sl, mf, vo) = (
             [m_sym].into_iter().collect(),
             zed_hash::FastHashSet::default(),
             zed_hash::FastHashSet::default(),
+            zed_hash::FastHashMap::default(),
         );
-        let vo = zed_hash::FastHashMap::default();
         let pctx = PolarityCtx {
             ast: &p.arena,
+            resolved: &res,
+            selected_calls: &env.selected_calls,
             interner: &i,
             gen_vars: &gv,
             var_orders: &vo,
             step_locals: &sl,
-            monotone_fns: &mf,
+            monotone_defs: &mf,
+            param_proj_defs: &mf,
+            this_polarity: Polarity::Invariant,
             disallow_arith_shift: false,
         };
         let xs = match p.arena.decl(p.top_decls[0]) {
@@ -408,7 +412,12 @@ mod tests {
             && classify_keyed_push(&env, &pctx, &upd_none, &mut keys) == Err(true)
             && Polarity::AntiMonotone.join(Polarity::AntiMonotone) == Polarity::AntiMonotone
             && Polarity::Monotone.join(Polarity::AntiMonotone) == Polarity::Unknown;
-        for (esrc, ds, exp) in [
+        assert!(all_ok);
+    }
+
+    #[test]
+    fn polarity_edges() {
+        let cases = [
             ("f(x: int) = \"a=${x}\";", false, Polarity::Invariant),
             ("f(x: int) = #tag(x);", false, Polarity::Invariant),
             ("f(k: int) = -k;", false, Polarity::AntiMonotone),
@@ -434,29 +443,37 @@ mod tests {
             ),
             ("f(x: int) = { x: };", false, Polarity::Unknown),
             ("f(x: int) = ((z: int) -> z)(x);", false, Polarity::Unknown),
-        ] {
+            ("f(k: int) = max(k, 1);", false, Polarity::Monotone),
+        ];
+        for (esrc, ds, exp) in cases {
             let mut ii = Interner::new();
             let pp = parse_module(FileId(0), esrc, &mut ii);
-            let (g2, s2, m2) = (
+            let pre2 = crate::standard_prelude_with_collections(&mut ii);
+            let res2 = zed_resolve::resolve_unit(&pp.arena, &pp.top_decls, &ii, &pre2);
+            let env2 = TypeEnv::new(&res2, &mut ii);
+            let (g2, s2, m2, vo2) = (
                 [ii.intern("s"), ii.intern("k")].into_iter().collect(),
                 [ii.intern("loc")].into_iter().collect(),
-                [ii.intern("mf")].into_iter().collect(),
+                zed_hash::FastHashSet::default(),
+                zed_hash::FastHashMap::default(),
             );
-            let vo2 = zed_hash::FastHashMap::default();
             let c2 = PolarityCtx {
                 ast: &pp.arena,
+                resolved: &res2,
+                selected_calls: &env2.selected_calls,
                 interner: &ii,
                 gen_vars: &g2,
                 var_orders: &vo2,
                 step_locals: &s2,
-                monotone_fns: &m2,
+                monotone_defs: &m2,
+                param_proj_defs: &m2,
+                this_polarity: Polarity::Invariant,
                 disallow_arith_shift: ds,
             };
-            all_ok &= matches!(
+            assert!(matches!(
                 pp.arena.decl(pp.top_decls[0]),
                 Some(Decl::Function { body: b2, .. }) if eval_expr_polarity(&c2, *b2) == exp
-            );
+            ));
         }
-        assert!(all_ok);
     }
 }

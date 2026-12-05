@@ -259,9 +259,9 @@ fn classify_indexed_axis(
     (env.arena.never, env.arena.int_ty, false)
 }
 
-/// Publishes `piece_morph` and `piece_val` into `GenTable::family_types` for
-/// `(scope, name)`, joining across piecewise equations `a ⊎ b` and updating
-/// every `DefId` belonging to the family in that lexical scope.
+/// Records `piece_morph` and `piece_val` into `GenTable::family_types` for
+/// `(scope, name)` in strict `O(1)` per piece; multi-piece morphism unions are
+/// batched once in `O(w log w)` on first read or at scope exit.
 pub(crate) fn publish_family_morphism(
     env: &mut TypeEnv,
     scope: Option<ExprId>,
@@ -271,51 +271,48 @@ pub(crate) fn publish_family_morphism(
     piece_val: TypeId,
 ) -> TypeId {
     let key = (scope, name);
-    let prev = env.gen_plans.family_types.remove(&key);
-    let (mut defs, joined_morph, joined_val) = match prev {
-        Some(info) => {
-            let jm = join_piecewise_morphism(&mut env.arena, info.morph_ty, piece_morph);
-            let jv = env.arena.union([info.val_ty, piece_val]);
-            if env.in_tx() {
-                let ds = info.defs.to_vec();
-                env.gen_plans.trial_log.push(GenUndo::RestoreFamilyType {
-                    key,
-                    prev: Some(info),
-                });
-                (ds, jm, jv)
-            } else {
-                (info.defs, jm, jv)
+    let in_tx = env.in_tx();
+    let (had_prev, pushed_def, cur_morph) =
+        if let Some(info) = env.gen_plans.family_types.get_mut(&key) {
+            info.piece_morphs.push(piece_morph);
+            info.piece_vals.push(piece_val);
+            info.dirty = true;
+            let mut pushed = false;
+            if let Some(did) = def_id
+                && info.defs.last().copied() != Some(did)
+            {
+                info.defs.push(did);
+                pushed = true;
             }
-        }
-        None => {
-            if env.in_tx() {
-                env.gen_plans
-                    .trial_log
-                    .push(GenUndo::RestoreFamilyType { key, prev: None });
-            }
-            (Vec::new(), piece_morph, piece_val)
-        }
-    };
-    if let Some(did) = def_id
-        && !defs.contains(&did)
-    {
-        defs.push(did);
-    }
-    for &did in &defs {
-        env.set_def_type(did, joined_morph);
+            let cur = info.morph_ty;
+            env.gen_plans.dirty_families.insert(key);
+            (true, pushed, cur)
+        } else {
+            let defs = def_id.into_iter().collect::<Vec<_>>();
+            let pushed = !defs.is_empty();
+            let info = FamilyTypeInfo {
+                defs,
+                piece_morphs: vec![piece_morph],
+                piece_vals: vec![piece_val],
+                morph_ty: piece_morph,
+                val_ty: piece_val,
+                dirty: false,
+            };
+            env.gen_plans.family_types.insert(key, info);
+            (false, pushed, piece_morph)
+        };
+    if in_tx {
+        env.gen_plans.trial_log.push(GenUndo::RestoreFamilyType {
+            key,
+            had_prev,
+            pushed_def,
+        });
     }
     if let Some(did) = def_id {
+        env.set_def_type(did, cur_morph);
         env.bind_scope_sym(name, did);
     }
-    env.gen_plans.family_types.insert(
-        key,
-        FamilyTypeInfo {
-            defs,
-            morph_ty: joined_morph,
-            val_ty: joined_val,
-        },
-    );
-    joined_morph
+    cur_morph
 }
 
 pub(crate) fn resolve_gen_update_source(

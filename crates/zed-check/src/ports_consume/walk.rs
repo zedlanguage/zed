@@ -11,7 +11,7 @@ use zed_syntax::ast::{
     Stmt, StmtId, StringPart,
 };
 
-use super::unit_check::PortStep;
+use super::unit_check::{PortStep, PushStmtStep};
 
 pub(super) fn push_port_stmt(ast: &AstArena, sid: StmtId, work: &mut Vec<PortStep>) {
     let span = ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
@@ -20,20 +20,24 @@ pub(super) fn push_port_stmt(ast: &AstArena, sid: StmtId, work: &mut Vec<PortSte
             let names = bind_target_syms(targets);
             let is_facet = matches!(ast.expr(*value), Some(Expr::WithFacet { .. }));
             if !is_facet && !names.is_empty() {
-                work.push(PortStep::ShadowNames(names));
+                work.push(PortStep::ShadowNames(names.into_boxed_slice()));
             } else if is_facet && names.len() > 1 {
-                work.push(PortStep::ShadowNames(names[1..].to_vec()));
+                work.push(PortStep::ShadowNames(
+                    names[1..].to_vec().into_boxed_slice(),
+                ));
             }
             work.push(PortStep::Expr {
                 eid: *value,
                 bound_sym: first_bind_sym(targets),
             });
         }
-        Some(Stmt::Push { target, value }) => work.push(PortStep::PushStmt {
-            target: target.clone(),
-            value: *value,
-            span,
-        }),
+        Some(Stmt::Push { target, value }) => {
+            work.push(PortStep::PushStmt(Box::new(PushStmtStep {
+                target: target.clone(),
+                value: *value,
+                span,
+            })))
+        }
         Some(Stmt::Initial { target, value, .. }) => {
             let names: Vec<SymId> = match target {
                 InitTarget::Typed { name, .. } | InitTarget::Indexed { name, .. } => vec![*name],
@@ -41,7 +45,7 @@ pub(super) fn push_port_stmt(ast: &AstArena, sid: StmtId, work: &mut Vec<PortSte
                 InitTarget::FrameBoundary { .. } => Vec::new(),
             };
             if !names.is_empty() {
-                work.push(PortStep::ShadowNames(names));
+                work.push(PortStep::ShadowNames(names.into_boxed_slice()));
             }
             work.push(PortStep::Expr {
                 eid: *value,

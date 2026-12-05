@@ -132,11 +132,37 @@ pub struct TxTables<'a> {
     pub unreachable: &'a mut bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SpecUndo {
+    DefType { def: DefId, prev: Option<TypeId> },
+    ExprType { expr: u32, prev: Option<TypeId> },
+    SelectedCall { expr: u32, prev: Option<DefId> },
+}
+
+#[derive(Clone, Debug)]
+enum NarrowUndo {
+    NarrowedType {
+        def: DefId,
+        prev: Option<TypeId>,
+    },
+    ScalarDom {
+        def: DefId,
+        prev: Option<Box<ScalarDomain>>,
+    },
+    UnreachableFlag {
+        prev: bool,
+    },
+    ScopeSym {
+        sym: SymId,
+        prev: Option<DefId>,
+    },
+}
+
 /// Flat dual-trail undo transaction log supporting arbitrary nesting in `O(edits)`.
 #[derive(Clone, Debug, Default)]
 pub struct TrialTx {
-    narrow_entries: Vec<UndoEntry>,
-    spec_entries: Vec<UndoEntry>,
+    narrow_entries: Vec<NarrowUndo>,
+    spec_entries: Vec<SpecUndo>,
     depth: u32,
 }
 
@@ -191,11 +217,33 @@ impl TrialTx {
             return;
         }
         match entry {
-            UndoEntry::NarrowedType { .. }
-            | UndoEntry::ScalarDom { .. }
-            | UndoEntry::UnreachableFlag { .. }
-            | UndoEntry::ScopeSym { .. } => self.narrow_entries.push(entry),
-            other => self.spec_entries.push(other),
+            UndoEntry::NarrowedType { def, prev } => {
+                self.narrow_entries
+                    .push(NarrowUndo::NarrowedType { def, prev });
+            }
+            UndoEntry::ScalarDom { def, prev } => {
+                self.narrow_entries.push(NarrowUndo::ScalarDom {
+                    def,
+                    prev: prev.map(Box::new),
+                });
+            }
+            UndoEntry::UnreachableFlag { prev } => {
+                self.narrow_entries
+                    .push(NarrowUndo::UnreachableFlag { prev });
+            }
+            UndoEntry::ScopeSym { sym, prev } => {
+                self.narrow_entries.push(NarrowUndo::ScopeSym { sym, prev });
+            }
+            UndoEntry::DefType { def, prev } => {
+                self.spec_entries.push(SpecUndo::DefType { def, prev });
+            }
+            UndoEntry::ExprType { expr, prev } => {
+                self.spec_entries.push(SpecUndo::ExprType { expr, prev });
+            }
+            UndoEntry::SelectedCall { expr, prev } => {
+                self.spec_entries
+                    .push(SpecUndo::SelectedCall { expr, prev });
+            }
         }
     }
 
@@ -214,12 +262,12 @@ impl TrialTx {
     pub fn rollback(&mut self, mark: TxMark, tables: &mut TxTables<'_>) -> usize {
         while self.narrow_entries.len() > mark.narrow_len {
             if let Some(entry) = self.narrow_entries.pop() {
-                apply_undo(entry, tables);
+                apply_narrow_undo(entry, tables);
             }
         }
         while self.spec_entries.len() > mark.spec_len {
             if let Some(entry) = self.spec_entries.pop() {
-                apply_undo(entry, tables);
+                apply_spec_undo(entry, tables);
             }
         }
         self.depth = mark.depth_before;
@@ -232,7 +280,7 @@ impl TrialTx {
     pub fn rollback_narrowings(&mut self, mark: TxMark, tables: &mut TxTables<'_>) {
         while self.narrow_entries.len() > mark.narrow_len {
             if let Some(entry) = self.narrow_entries.pop() {
-                apply_undo(entry, tables);
+                apply_narrow_undo(entry, tables);
             }
         }
         self.depth = mark.depth_before;
@@ -242,15 +290,22 @@ impl TrialTx {
     }
 }
 
-fn apply_undo(entry: UndoEntry, tables: &mut TxTables<'_>) {
+fn apply_spec_undo(entry: SpecUndo, tables: &mut TxTables<'_>) {
     match entry {
-        UndoEntry::DefType { def, prev } => restore_dense(tables.def_types, def, prev),
-        UndoEntry::NarrowedType { def, prev } => restore_dense(tables.narrowed, def, prev),
-        UndoEntry::ScalarDom { def, prev } => restore_dense(tables.domains, def, prev),
-        UndoEntry::ExprType { expr, prev } => restore_dense(tables.expr_types, expr, prev),
-        UndoEntry::SelectedCall { expr, prev } => restore_dense(tables.selected_calls, expr, prev),
-        UndoEntry::UnreachableFlag { prev } => *tables.unreachable = prev,
-        UndoEntry::ScopeSym { sym, prev } => match prev {
+        SpecUndo::DefType { def, prev } => restore_dense(tables.def_types, def, prev),
+        SpecUndo::ExprType { expr, prev } => restore_dense(tables.expr_types, expr, prev),
+        SpecUndo::SelectedCall { expr, prev } => restore_dense(tables.selected_calls, expr, prev),
+    }
+}
+
+fn apply_narrow_undo(entry: NarrowUndo, tables: &mut TxTables<'_>) {
+    match entry {
+        NarrowUndo::NarrowedType { def, prev } => restore_dense(tables.narrowed, def, prev),
+        NarrowUndo::ScalarDom { def, prev } => {
+            restore_dense(tables.domains, def, prev.map(|b| *b));
+        }
+        NarrowUndo::UnreachableFlag { prev } => *tables.unreachable = prev,
+        NarrowUndo::ScopeSym { sym, prev } => match prev {
             Some(d) => {
                 tables.scope_syms.insert(sym, d);
             }

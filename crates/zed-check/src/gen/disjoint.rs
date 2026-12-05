@@ -2,15 +2,19 @@
 //! across sorted intervals, common-modulus residues, symbolic split domains,
 //! exclusive `if`/`match` arms, and `#assertEmpty` UTVPI fallback (`design/03-04 §4.6`).
 
+#[path = "disjoint_md.rs"]
+mod disjoint_md;
+
 use zed_ds::radix_sort_by_u64;
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_span::Span;
 
 use crate::gen_check::disjoint_cross::{
-    ArmHorizon, check_cross_modulus_residues, check_interval_vs_residue, check_symbolic_splits,
-    check_symbolic_vs_residue,
+    ArmHorizon, check_residue_moduli_guarded, check_symbolic_splits, check_symbolic_vs_residue,
 };
+
+pub(crate) use self::disjoint_md::check_multi_dim_piecewise_disjointness;
 
 /// Diagnostic code: piecewise writer domains could not be statically proved disjoint
 /// and no `with reducer(...)` arbitration was declared (`design/03-04 §4.6`).
@@ -187,17 +191,21 @@ pub fn check_piecewise_disjointness_paths(
     );
 
     let mut collisions = Vec::new();
+    let mut obligations = Vec::new();
     sweep_intervals(&mut intervals, &mut collisions);
     sweep_residues(&mut residues, &mut collisions);
-    check_cross_modulus_residues(&residues, &mut collisions);
-    check_interval_vs_residue(&intervals, &residues, &mut collisions);
+    check_residue_moduli_guarded(&intervals, &residues, &mut collisions, &mut obligations);
     check_symbolic_splits(&symbolics, &intervals, &mut collisions);
 
     if !collisions.is_empty() {
         return DisjointnessProof::Collision(collisions);
     }
-    let mut obligations =
-        collect_arbitrary_obligations(&arbitraries, &intervals, &residues, &symbolics);
+    obligations.extend(collect_arbitrary_obligations(
+        &arbitraries,
+        &intervals,
+        &residues,
+        &symbolics,
+    ));
     check_symbolic_vs_residue(&symbolics, &residues, &mut obligations);
     if !obligations.is_empty() {
         return DisjointnessProof::RequiresAssertEmpty(obligations);
@@ -423,55 +431,4 @@ fn collect_arbitrary_obligations(
         arb_h.insert(pa, 1, i, sa);
     }
     out
-}
-
-/// Checks multi-dimensional piecewise disjointness for the latest piece against
-/// prior pieces of the same family (disjoint whenever at least one axis is
-/// statically proved disjoint).
-pub(crate) fn check_multi_dim_piecewise_disjointness(
-    pieces: &[Vec<PiecewiseDomain>],
-) -> DisjointnessProof {
-    let Some(new_piece) = pieces.last() else {
-        return DisjointnessProof::Disjoint;
-    };
-    let mut collisions = Vec::new();
-    let mut obligations = Vec::new();
-    for prev in &pieces[..pieces.len().saturating_sub(1)] {
-        let dims = prev.len().min(new_piece.len());
-        let mut any_disjoint = false;
-        let mut first_col = None;
-        let mut first_ob = None;
-        for d in 0..dims {
-            match check_piecewise_disjointness(&[prev[d], new_piece[d]], false) {
-                DisjointnessProof::Disjoint | DisjointnessProof::ArbitratedByReducer => {
-                    any_disjoint = true;
-                    break;
-                }
-                DisjointnessProof::Collision(cols) => {
-                    if first_col.is_none() {
-                        first_col = cols.into_iter().next();
-                    }
-                }
-                DisjointnessProof::RequiresAssertEmpty(obs) => {
-                    if first_ob.is_none() {
-                        first_ob = obs.into_iter().next();
-                    }
-                }
-            }
-        }
-        if !any_disjoint {
-            if let Some(c) = first_col {
-                collisions.push(c);
-            } else if let Some(ob) = first_ob {
-                obligations.push(ob);
-            }
-        }
-    }
-    if !collisions.is_empty() {
-        DisjointnessProof::Collision(collisions)
-    } else if !obligations.is_empty() {
-        DisjointnessProof::RequiresAssertEmpty(obligations)
-    } else {
-        DisjointnessProof::Disjoint
-    }
 }

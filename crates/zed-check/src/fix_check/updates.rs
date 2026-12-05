@@ -4,6 +4,7 @@
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
+use zed_resolve::ResolvedUnit;
 use zed_syntax::ast::{
     AstArena, BinOp, Expr, ExprId, GenVarUpdate, GenVarUpdateKind, LoopSyntaxSummary, Stmt,
 };
@@ -15,6 +16,7 @@ use super::guards::{
     expr_yields_loose_failure_atoms, is_map_type, try_classify_absence_guarded_insert,
     unwrap_single_expr_block,
 };
+use super::monotone::MonotoneInfo;
 use super::orders::{LatticeKind, VarDomainClass, VarOrder, preclassify_var_orders};
 use super::polarity::{Polarity, PolarityCtx, eval_expr_polarity};
 use crate::env::TypeEnv;
@@ -52,13 +54,18 @@ struct UpdateCtx<'a> {
 
 /// Classifies every generation-variable update in `summary` and enforces
 /// carrier finite-height / ACC witnesses across all updated variables.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "loop update classifier threads env, ast, resolved unit, interner, loop expr, summary, verified monotone defs, and reasons"
+)]
 pub(super) fn classify_all_updates(
     env: &TypeEnv,
     ast: &AstArena,
+    resolved: &ResolvedUnit,
     interner: &Interner,
     loop_expr: ExprId,
     summary: &LoopSyntaxSummary,
-    monotone_fns: &FastHashSet<SymId>,
+    monotone: &MonotoneInfo,
     reasons: &mut Vec<GenForceReason>,
 ) -> Option<VarDomainClass> {
     let gen_vars: FastHashSet<SymId> = summary.gen_vars.iter().copied().collect();
@@ -68,11 +75,15 @@ pub(super) fn classify_all_updates(
         env,
         pctx: PolarityCtx {
             ast,
+            resolved,
+            selected_calls: &env.selected_calls,
             interner,
             gen_vars: &gen_vars,
             var_orders: &var_orders,
             step_locals: &step_locals,
-            monotone_fns,
+            monotone_defs: &monotone.monotone_defs,
+            param_proj_defs: &monotone.param_proj_defs,
+            this_polarity: Polarity::Invariant,
             disallow_arith_shift: false,
         },
     };
@@ -106,7 +117,6 @@ pub(super) fn classify_all_updates(
             }
         }
     }
-
     verify_finite_height_acc(
         env,
         &uctx.pctx,
@@ -346,7 +356,7 @@ fn classify_leaf_rhs(
             }
             classify_method_update(uctx, base, *receiver, *method, args, true, false, state)
         }
-        Expr::Call { callee, args } => classify_call_rhs(uctx, base, *callee, args, state),
+        Expr::Call { callee, args } => classify_call_rhs(uctx, base, rhs, *callee, args, state),
         _ => Err(UpdateReject::NonMonotone),
     }
 }
@@ -421,11 +431,11 @@ fn classify_method_update(
                 LatticeKind::IntMin
             };
             let arg = args[0].value.ok_or(UpdateReject::NonMonotone)?;
-            let shifted_ctx = PolarityCtx {
+            let shifted = PolarityCtx {
                 disallow_arith_shift: true,
                 ..uctx.pctx
             };
-            if !eval_expr_polarity(&shifted_ctx, arg).matches_order(kind.var_order()) {
+            if !eval_expr_polarity(&shifted, arg).matches_order(kind.var_order()) {
                 return Err(UpdateReject::NonMonotone);
             }
             record_join_operand(uctx, arg, state);
@@ -457,11 +467,15 @@ fn classify_method_update(
 fn classify_call_rhs(
     uctx: &UpdateCtx<'_>,
     base: SymId,
+    call_id: ExprId,
     callee: ExprId,
     args: &[zed_syntax::ast::CallArg],
     state: &mut VarUpdateState,
 ) -> Result<VarDomainClass, UpdateReject> {
-    let Some(Expr::Name(fn_sym)) = uctx.pctx.ast.expr(callee) else {
+    let (Some(Expr::Name(fn_sym)), [a0, a1]) = (uctx.pctx.ast.expr(callee), args) else {
+        return Err(UpdateReject::NonMonotone);
+    };
+    let (Some(e0), Some(e1)) = (a0.value, a1.value) else {
         return Err(UpdateReject::NonMonotone);
     };
     let kind = match uctx.pctx.interner.resolve(*fn_sym).unwrap_or("") {
@@ -471,12 +485,9 @@ fn classify_call_rhs(
         "bitAnd" => LatticeKind::BitAnd,
         _ => return Err(UpdateReject::NonMonotone),
     };
-    let [a0, a1] = args else {
+    if !super::monotone::is_builtin_or_param_proj(&uctx.pctx, call_id, callee) {
         return Err(UpdateReject::NonMonotone);
-    };
-    let (Some(e0), Some(e1)) = (a0.value, a1.value) else {
-        return Err(UpdateReject::NonMonotone);
-    };
+    }
     classify_binary_join(uctx, base, e0, e1, kind, state)
 }
 

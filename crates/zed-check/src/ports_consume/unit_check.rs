@@ -75,6 +75,19 @@ pub(crate) fn check_unit_ports(
     }
 }
 
+pub(super) struct PushStmtStep {
+    pub(super) target: PushTarget,
+    pub(super) value: ExprId,
+    pub(super) span: Span,
+}
+
+pub(super) struct EnterForBodyStep {
+    pub(super) key_binders: Vec<Option<SymId>>,
+    pub(super) all_syms: Vec<SymId>,
+    pub(super) guard: Option<ExprId>,
+    pub(super) body: ExprId,
+}
+
 pub(super) enum PortStep {
     Expr {
         eid: ExprId,
@@ -84,23 +97,14 @@ pub(super) enum PortStep {
         sym: SymId,
         span: Span,
     },
-    PushStmt {
-        target: PushTarget,
-        value: ExprId,
-        span: Span,
-    },
+    PushStmt(Box<PushStmtStep>),
     LocalDecl(DeclId),
     BindPort {
         sym: SymId,
         spec: Box<PortSpec>,
     },
-    ShadowNames(Vec<SymId>),
-    EnterForBody {
-        key_binders: Vec<Option<SymId>>,
-        all_syms: Vec<SymId>,
-        guard: Option<ExprId>,
-        body: ExprId,
-    },
+    ShadowNames(Box<[SymId]>),
+    EnterForBody(Box<EnterForBodyStep>),
     PushRegion(PureRegionKind),
     PopRegion,
     PopBinders(usize),
@@ -230,9 +234,11 @@ fn enqueue_decl(ctx: &mut PortWalkCtx<'_>, mut decl_id: DeclId, work: &mut Vec<P
             let names = bind_target_syms(targets);
             let is_facet = matches!(ctx.ast.expr(*value), Some(Expr::WithFacet { .. }));
             if !is_facet && !names.is_empty() {
-                work.push(PortStep::ShadowNames(names));
+                work.push(PortStep::ShadowNames(names.into_boxed_slice()));
             } else if is_facet && names.len() > 1 {
-                work.push(PortStep::ShadowNames(names[1..].to_vec()));
+                work.push(PortStep::ShadowNames(
+                    names[1..].to_vec().into_boxed_slice(),
+                ));
             }
             work.push(PortStep::Expr {
                 eid: *value,
@@ -242,11 +248,11 @@ fn enqueue_decl(ctx: &mut PortWalkCtx<'_>, mut decl_id: DeclId, work: &mut Vec<P
         }
         Some(Decl::Push { target, value }) => {
             let span = ctx.ast.decl_span(decl_id).unwrap_or_else(Span::synthetic);
-            work.push(PortStep::PushStmt {
+            work.push(PortStep::PushStmt(Box::new(PushStmtStep {
                 target: target.clone(),
                 value: *value,
                 span,
-            });
+            })));
             true
         }
         _ => false,
@@ -270,7 +276,7 @@ fn enqueue_scoped_body(
     });
     let pnames: Vec<SymId> = params.iter().map(|p| p.name).collect();
     if !pnames.is_empty() {
-        work.push(PortStep::ShadowNames(pnames));
+        work.push(PortStep::ShadowNames(pnames.into_boxed_slice()));
     }
     for p in params.iter().rev() {
         if let Some(d) = p.default {
@@ -283,6 +289,7 @@ fn enqueue_scoped_body(
 }
 
 fn run_port_walk(ctx: &mut PortWalkCtx<'_>, mut work: Vec<PortStep>) {
+    let mut sub_buf: Vec<(ExprId, Option<SymId>)> = Vec::new();
     while let Some(step) = work.pop() {
         match step {
             PortStep::PushRegion(r) => ctx.regions.push(r),
@@ -297,7 +304,7 @@ fn run_port_walk(ctx: &mut PortWalkCtx<'_>, mut work: Vec<PortStep>) {
             PortStep::PopHandled(n) => ctx.handled_atoms.truncate(n),
             PortStep::BindPort { sym, spec } => ctx.bind_port(sym, *spec),
             PortStep::ShadowNames(syms) => {
-                for sym in syms {
+                for &sym in &syms {
                     ctx.shadow_name(sym);
                 }
             }
@@ -305,30 +312,30 @@ fn run_port_walk(ctx: &mut PortWalkCtx<'_>, mut work: Vec<PortStep>) {
             PortStep::LocalDecl(did) => {
                 let _ = enqueue_decl(ctx, did, &mut work);
             }
-            PortStep::EnterForBody {
-                key_binders,
-                all_syms,
-                guard,
-                body,
-            } => enter_for_body(ctx, key_binders, all_syms, guard, body, &mut work),
-            PortStep::PushStmt {
-                target,
-                value,
-                span,
-            } => {
-                check_push_target(ctx, &target, span);
+            PortStep::EnterForBody(step) => enter_for_body(
+                ctx,
+                step.key_binders,
+                step.all_syms,
+                step.guard,
+                step.body,
+                &mut work,
+            ),
+            PortStep::PushStmt(step) => {
+                check_push_target(ctx, &step.target, step.span);
                 work.push(PortStep::Expr {
-                    eid: value,
+                    eid: step.value,
                     bound_sym: None,
                 });
-                for &k in target.keys.iter().rev() {
+                for &k in step.target.keys.iter().rev() {
                     work.push(PortStep::Expr {
                         eid: k,
                         bound_sym: None,
                     });
                 }
             }
-            PortStep::Expr { eid, bound_sym } => visit_port_expr(ctx, eid, bound_sym, &mut work),
+            PortStep::Expr { eid, bound_sym } => {
+                visit_port_expr(ctx, eid, bound_sym, &mut work, &mut sub_buf);
+            }
         }
     }
 }
@@ -338,6 +345,7 @@ fn visit_port_expr(
     eid: ExprId,
     bound_sym: Option<SymId>,
     work: &mut Vec<PortStep>,
+    sub_buf: &mut Vec<(ExprId, Option<SymId>)>,
 ) {
     let span = ctx.ast.expr_span(eid).unwrap_or_else(Span::synthetic);
     let Some(expr) = ctx.ast.expr(eid) else {
@@ -386,7 +394,7 @@ fn visit_port_expr(
                 bound_sym: None,
             });
             if let Some(t) = step_var {
-                work.push(PortStep::ShadowNames(vec![*t]));
+                work.push(PortStep::ShadowNames(Box::new([*t])));
             }
         }
         Expr::Match { scrutinee, arms } => visit_match_expr(ctx, *scrutinee, arms, work),
@@ -398,9 +406,9 @@ fn visit_port_expr(
         } => visit_method_expr(ctx, *receiver, *method, args, work),
         _ => {
             push_punned_substeps(ctx.ast, eid, work);
-            let mut sub = Vec::new();
-            push_expr_subexprs(ctx.ast, eid, &mut sub);
-            for (s, b) in sub {
+            sub_buf.clear();
+            push_expr_subexprs(ctx.ast, eid, sub_buf);
+            for &(s, b) in sub_buf.iter() {
                 work.push(PortStep::Expr {
                     eid: s,
                     bound_sym: b,

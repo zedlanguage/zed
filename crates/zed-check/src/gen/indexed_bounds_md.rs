@@ -52,14 +52,11 @@ pub(super) fn check_indexed_def_multi_dim(
     let full_dom: Option<Vec<SymAxisInterval>> = dom_axes.iter().copied().collect();
 
     let (const_bounds, sym_bounds) = collect_md_boundaries(inputs, state, dims);
-    report_md_collisions(
-        env,
-        inputs,
-        state.name,
-        full_dom.as_deref(),
-        &const_bounds,
-        &sym_bounds,
-    );
+    let dom = full_dom.as_deref();
+    report_md_collisions(env, inputs, state.name, dom, &const_bounds, &sym_bounds);
+    if !state.self_recursive {
+        return Vec::new();
+    }
     let prior_sym = collect_prior_md_pieces(env, state.name, dims);
 
     let raw_reads = scan_md_self_reads(env, inputs, state.name, state.value, bound_keys, dims);
@@ -230,8 +227,9 @@ fn collect_prior_md_pieces(env: &TypeEnv, family: SymId, dims: usize) -> Vec<Sym
     let mut out = Vec::new();
     if let Some(pieces) = env.gen_plans.family_pieces.get(&(scope, family)) {
         for p in pieces {
-            if p.len() == dims
+            if p.axes.len() == dims
                 && let Some(axes) = p
+                    .axes
                     .iter()
                     .map(|&d| piecewise_domain_to_sym_interval(d))
                     .collect::<Option<Vec<_>>>()

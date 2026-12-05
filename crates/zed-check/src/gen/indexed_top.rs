@@ -61,6 +61,7 @@ pub(crate) fn check_top_level_indexed_defs(
     for &did in &top_indexed {
         check_one_top_indexed_def(&mut env, &inputs, did);
     }
+    super::flush_scope_piecewise_families(&mut env, &inputs, None);
     let any_rechecked = recheck_dependent_top_decls(
         &mut env,
         &mut typed.diags,

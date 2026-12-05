@@ -8,8 +8,15 @@
 //! stencils, with exact rational Phase-I Simplex (Bland's rule) for arbitrary
 //! higher-dimensional cones.
 
+#[path = "hyperplane_simplex.rs"]
+mod hyperplane_simplex;
+
+use std::cmp::Ordering;
+
 use zed_hash::FastHashSet;
-use zed_num::{Int, Rat};
+use zed_num::Int;
+
+use self::hyperplane_simplex::solve_simplex_nd;
 
 /// Certified integer hyperplane wavefront normal `n ∈ Z^d` satisfying
 /// `n · d_k >= 1` for every dependence vector `d_k = p - p_src`.
@@ -101,12 +108,14 @@ fn solve_2d(deps: &[Vec<i64>]) -> HyperplaneOutcome {
 
     for (idx, d_vec) in deps.iter().enumerate().skip(1) {
         let d = (i128::from(d_vec[0]), i128::from(d_vec[1]));
-        let c_ud = cross2(u, d);
-        let c_dv = cross2(d, v);
-        let c_uv = cross2(u, v);
+        let c_ud = cross2_cmp(u, d);
+        let c_dv = cross2_cmp(d, v);
+        let c_uv = cross2_cmp(u, v);
 
-        if (c_ud == 0 && dot2(u, d) < 0) || (c_dv == 0 && dot2(v, d) < 0) {
-            let other = if c_ud == 0 && dot2(u, d) < 0 {
+        if (c_ud == Ordering::Equal && dot2_cmp(u, d) == Ordering::Less)
+            || (c_dv == Ordering::Equal && dot2_cmp(v, d) == Ordering::Less)
+        {
+            let other = if c_ud == Ordering::Equal && dot2_cmp(u, d) == Ordering::Less {
                 u_idx
             } else {
                 v_idx
@@ -115,23 +124,23 @@ fn solve_2d(deps: &[Vec<i64>]) -> HyperplaneOutcome {
                 conflict_reads: vec![other, idx],
             };
         }
-        if c_uv == 0 {
-            if c_ud > 0 {
+        if c_uv == Ordering::Equal {
+            if c_ud == Ordering::Greater {
                 v = d;
                 v_idx = idx;
-            } else if c_ud < 0 {
+            } else if c_ud == Ordering::Less {
                 u = d;
                 u_idx = idx;
             }
             continue;
         }
-        if c_ud >= 0 && c_dv >= 0 {
+        if c_ud != Ordering::Less && c_dv != Ordering::Less {
             continue;
         }
-        if c_ud < 0 && c_dv > 0 {
+        if c_ud == Ordering::Less && c_dv == Ordering::Greater {
             u = d;
             u_idx = idx;
-        } else if c_dv < 0 && c_ud > 0 {
+        } else if c_dv == Ordering::Less && c_ud == Ordering::Greater {
             v = d;
             v_idx = idx;
         } else {
@@ -163,20 +172,23 @@ fn extract_2d_normal(
     ];
     for (nx, ny) in CANON_2D {
         let n = (i128::from(nx), i128::from(ny));
-        if dot2(n, u) >= 1 && dot2(n, v) >= 1 && verify_normal(&[nx, ny], deps) {
+        if dot2_cmp(n, u) == Ordering::Greater
+            && dot2_cmp(n, v) == Ordering::Greater
+            && verify_normal(&[nx, ny], deps)
+        {
             return HyperplaneOutcome::Acyclic(HyperplaneWitness {
                 normal: vec![nx, ny],
             });
         }
     }
-    let raw = if cross2(u, v) > 0 {
+    let raw = if cross2_cmp(u, v) == Ordering::Greater {
         (v.1 - u.1, u.0 - v.0)
     } else {
         u
     };
-    let g = gcd_u128(raw.0.unsigned_abs(), raw.1.unsigned_abs()).max(1);
-    let nx = i64::try_from(raw.0 / g as i128).ok();
-    let ny = i64::try_from(raw.1 / g as i128).ok();
+    let g = i128::try_from(gcd_u128(raw.0.unsigned_abs(), raw.1.unsigned_abs()).max(1)).ok();
+    let nx = g.and_then(|d| i64::try_from(raw.0 / d).ok());
+    let ny = g.and_then(|d| i64::try_from(raw.1 / d).ok());
     if let (Some(nx), Some(ny)) = (nx, ny)
         && verify_normal(&[nx, ny], deps)
     {
@@ -230,10 +242,11 @@ fn try_canonical_nd_normals(dims: usize, deps: &[Vec<i64>]) -> Option<Hyperplane
     let g = sums
         .iter()
         .fold(0u128, |acc, &s| gcd_u128(acc, s.unsigned_abs()));
-    if g > 0
+    if let Ok(g_i128) = i128::try_from(g)
+        && g_i128 > 0
         && let Some(n) = sums
             .iter()
-            .map(|&s| i64::try_from(s / g as i128).ok())
+            .map(|&s| i64::try_from(s / g_i128).ok())
             .collect::<Option<Vec<i64>>>()
         && verify_normal(&n, deps)
     {
@@ -259,122 +272,6 @@ fn deduplicate_normalized_rays(deps: &[Vec<i64>]) -> Vec<Vec<i64>> {
         }
     }
     out
-}
-
-/// Exact rational Simplex LP solver for `max t` s.t. `n · r_k - t >= 0`,
-/// `n_j = p_j - q_j`, `sum (p_j + q_j) <= 1`, `0 <= t <= 1`.
-fn solve_simplex_nd(dims: usize, rays: &[Vec<i64>]) -> Option<Vec<i64>> {
-    let (n_vars, t_col, m_rows) = (2 * dims + 1, 2 * dims, rays.len() + 2);
-    let total_cols = n_vars + m_rows;
-    let rhs_col = total_cols;
-    let mut tab = vec![vec![Rat::zero(); total_cols + 1]; m_rows + 1];
-    let mut basis: Vec<usize> = (n_vars..total_cols).collect();
-
-    for (k, ray) in rays.iter().enumerate() {
-        for (j, &c) in ray.iter().enumerate() {
-            let r = Rat::from_int(Int::from(c));
-            tab[k][j] = r.neg();
-            tab[k][dims + j] = r;
-        }
-        tab[k][t_col] = Rat::one();
-        tab[k][n_vars + k] = Rat::one();
-    }
-    let norm_row = rays.len();
-    tab[norm_row][..2 * dims].fill(Rat::one());
-    tab[norm_row][n_vars + norm_row] = Rat::one();
-    tab[norm_row][rhs_col] = Rat::one();
-
-    let t_row = rays.len() + 1;
-    tab[t_row][t_col] = Rat::one();
-    tab[t_row][n_vars + t_row] = Rat::one();
-    tab[t_row][rhs_col] = Rat::one();
-    tab[m_rows][t_col] = Rat::one().neg();
-
-    let max_pivots = (m_rows + total_cols).saturating_mul(64).max(256);
-    for _ in 0..max_pivots {
-        // Bland's rule: smallest column index with strictly negative reduced cost.
-        let Some(enter) = (0..total_cols).find(|&c| tab[m_rows][c].is_negative()) else {
-            break;
-        };
-        let mut best_row: Option<(usize, Rat)> = None;
-        for r in 0..m_rows {
-            if tab[r][enter].is_positive() {
-                let ratio = tab[r][rhs_col].div(&tab[r][enter]).ok()?;
-                let replace = match &best_row {
-                    None => true,
-                    Some((br, best_rat)) => {
-                        ratio < *best_rat || (ratio == *best_rat && basis[r] < basis[*br])
-                    }
-                };
-                if replace {
-                    best_row = Some((r, ratio));
-                }
-            }
-        }
-        let (leave, _) = best_row?;
-        pivot_tableau(&mut tab, leave, enter);
-        basis[leave] = enter;
-    }
-
-    let opt_t = &tab[m_rows][rhs_col];
-    if !opt_t.is_positive() {
-        return None;
-    }
-    let mut vals = vec![Rat::zero(); n_vars];
-    for (r, &b_col) in basis.iter().enumerate() {
-        if b_col < n_vars {
-            vals[b_col] = tab[r][rhs_col].clone();
-        }
-    }
-    let n_rats: Vec<Rat> = (0..dims).map(|j| vals[j].sub(&vals[dims + j])).collect();
-    scale_rats_to_int_normal(&n_rats)
-}
-
-fn pivot_tableau(tab: &mut [Vec<Rat>], leave: usize, enter: usize) {
-    let piv = tab[leave][enter].clone();
-    for cell in &mut tab[leave] {
-        if !cell.is_zero()
-            && let Ok(q) = cell.div(&piv)
-        {
-            *cell = q;
-        }
-    }
-    let cols = tab[leave].len();
-    for r in 0..tab.len() {
-        if r == leave || tab[r][enter].is_zero() {
-            continue;
-        }
-        let factor = tab[r][enter].clone();
-        for c in 0..cols {
-            let delta = factor.mul(&tab[leave][c]);
-            tab[r][c] = tab[r][c].sub(&delta);
-        }
-    }
-}
-
-fn scale_rats_to_int_normal(rats: &[Rat]) -> Option<Vec<i64>> {
-    let mut lcm_den = 1u128;
-    for r in rats {
-        let d = r.den().to_i128()?.unsigned_abs().max(1);
-        let g = gcd_u128(lcm_den, d).max(1);
-        lcm_den = lcm_den.checked_mul(d / g)?;
-    }
-    let mut scaled: Vec<i128> = Vec::with_capacity(rats.len());
-    let mut g = 0u128;
-    for r in rats {
-        let num = r.num().to_i128()?;
-        let den = r.den().to_i128()?;
-        let val = num.checked_mul((lcm_den / den.unsigned_abs()) as i128)?;
-        g = gcd_u128(g, val.unsigned_abs());
-        scaled.push(val);
-    }
-    if g == 0 {
-        return None;
-    }
-    scaled
-        .into_iter()
-        .map(|v| i64::try_from(v / g as i128).ok())
-        .collect()
 }
 
 /// One loop level in a certified signed-axis nested-loop wavefront schedule.
@@ -455,27 +352,59 @@ fn pick_resolving_axis(
     None
 }
 
-/// Verifies `n · d_k >= 1` for every dependence vector in `deps` using exact `i128`.
+/// Verifies `n · d_k >= 1` for every dependence vector in `deps` using checked
+/// `i128` arithmetic with an exact arbitrary-precision [`Int`] fallback.
 #[must_use]
 pub fn verify_normal(normal: &[i64], deps: &[Vec<i64>]) -> bool {
     deps.iter().all(|d| {
-        d.len() == normal.len()
-            && normal
-                .iter()
-                .zip(d)
-                .fold(0i128, |acc, (&a, &b)| acc + i128::from(a) * i128::from(b))
-                >= 1
+        if d.len() != normal.len() {
+            return false;
+        }
+        let mut acc = 0i128;
+        for (&a, &b) in normal.iter().zip(d) {
+            let Some(next) = i128::from(a)
+                .checked_mul(i128::from(b))
+                .and_then(|p| acc.checked_add(p))
+            else {
+                return dot_nd_exact_pos(normal, d);
+            };
+            acc = next;
+        }
+        acc >= 1
     })
 }
 
-#[inline]
-const fn cross2(a: (i128, i128), b: (i128, i128)) -> i128 {
-    a.0 * b.1 - a.1 * b.0
+fn dot_nd_exact_pos(normal: &[i64], dep: &[i64]) -> bool {
+    let sum = normal.iter().zip(dep).fold(Int::zero(), |acc, (&a, &b)| {
+        acc.add(&Int::from(a).mul(&Int::from(b)))
+    });
+    sum >= Int::from(1)
 }
 
-#[inline]
-const fn dot2(a: (i128, i128), b: (i128, i128)) -> i128 {
-    a.0 * b.0 + a.1 * b.1
+/// Exact 2D cross-product sign for `i64`-bounded `i128` vectors:
+/// `a.0 * b.1, a.1 * b.0 ∈ [-2^126 + 2^63, 2^126]`, so
+/// `|a.0 * b.1 - a.1 * b.0| <= 2^127 - 2^63 < i128::MAX` (provably overflow-free).
+const fn cross2_cmp(a: (i128, i128), b: (i128, i128)) -> Ordering {
+    let lhs = a.0 * b.1;
+    let rhs = a.1 * b.0;
+    if lhs < rhs {
+        Ordering::Less
+    } else if lhs > rhs {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+fn dot2_cmp(a: (i128, i128), b: (i128, i128)) -> Ordering {
+    if let (Some(p1), Some(p2)) = (a.0.checked_mul(b.0), a.1.checked_mul(b.1))
+        && let Some(sum) = p1.checked_add(p2)
+    {
+        return sum.cmp(&0);
+    }
+    let p1 = Int::from(a.0).mul(&Int::from(b.0));
+    let p2 = Int::from(a.1).mul(&Int::from(b.1));
+    p1.add(&p2).cmp(&Int::zero())
 }
 
 const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {

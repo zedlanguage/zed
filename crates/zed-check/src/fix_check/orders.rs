@@ -5,11 +5,10 @@
 //! cross-variable polarity evaluation so dual-order (`min` / `&&` / `bitAnd`),
 //! bitwise (`bitOr` / `bitAnd`), and flat `Definedness` carriers never conflate.
 
-use zed_hash::{FastHashMap, FastHashSet};
+use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::{
-    AstArena, BinOp, Decl, DeclId, Expr, ExprId, GenVarUpdate, GenVarUpdateKind, LoopSyntaxSummary,
-    Stmt,
+    AstArena, BinOp, Expr, ExprId, GenVarUpdate, GenVarUpdateKind, LoopSyntaxSummary, Stmt,
 };
 
 use super::guards::{is_map_type, parse_membership_guard, unwrap_single_expr_block};
@@ -58,33 +57,6 @@ pub(super) enum VarDomainClass {
     Lattice(LatticeKind),
     Definedness,
     Identity,
-}
-
-/// Collects all function/method names explicitly annotated with `@monotone` in
-/// a single `O(D)` scan of `ast`.
-#[must_use]
-pub(super) fn collect_monotone_fn_names(ast: &AstArena, interner: &Interner) -> FastHashSet<SymId> {
-    let mut out = FastHashSet::default();
-    for raw in 0..ast.decl_count() {
-        let id = DeclId(u32::try_from(raw).unwrap_or(u32::MAX));
-        let Some(Decl::Annotated { annots, decl }) = ast.decl(id) else {
-            continue;
-        };
-        if !annots
-            .iter()
-            .any(|a| interner.resolve(a.name) == Some("monotone"))
-        {
-            continue;
-        }
-        let mut inner = *decl;
-        while let Some(Decl::Annotated { decl: next, .. }) = ast.decl(inner) {
-            inner = *next;
-        }
-        if let Some(Decl::Function { name, .. } | Decl::Method { name, .. }) = ast.decl(inner) {
-            out.insert(*name);
-        }
-    }
-    out
 }
 
 /// Lattice progression direction of a single generation variable.

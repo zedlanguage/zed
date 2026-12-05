@@ -2,6 +2,9 @@
 //! validation, `while`/`until` guard typing, intra-step flow checks, must-assign,
 //! `U_k` checkpoints, static boundaries, and plan synthesis (`design/03-04 §4.1–§4.4`).
 
+#[path = "loop_fixpoint.rs"]
+mod loop_fixpoint;
+
 use zed_domains::Interval;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
@@ -13,6 +16,9 @@ use zed_syntax::ast::{
 };
 use zed_types::{TypeId, extract_atoms, is_subtype, without_atoms};
 
+use self::loop_fixpoint::{
+    compute_widened_loop_carriers, preconverge_loop_carriers, retry_loop_body_with_widened_carriers,
+};
 use crate::block_check::{LoopUniformInput, finish_loop_uniform};
 use crate::env::TypeEnv;
 use crate::gen_check::checkpoint::{
@@ -24,11 +30,11 @@ use crate::gen_check::loop_init::{
     InitBindTables, bind_initial_target_types, build_prelim_frame_ty, validate_loop_initials,
 };
 use crate::gen_check::loop_plan::{
-    bind_initial_target_key_binders, check_loop_static_boundaries, collect_all_gen_var_types,
-    first_update_spans, synthesize_loop_plan,
+    bind_initial_target_key_binders, check_loop_static_boundaries, first_update_spans,
+    synthesize_loop_plan,
 };
 use crate::gen_check::state::{ActiveLoopCtx, GenFrame, LoopBodyState, LoopInitState};
-use crate::gen_check::widen::{check_declared_gen_var_updates, widen_gen_carrier};
+use crate::gen_check::widen::check_declared_gen_var_updates;
 use crate::gen_check::{
     E_GEN_GUARD_NOT_BOOL, E_GEN_PRIMED_READ, E_GEN_SELF_LOOP_FIELD, E_GEN_UNPRIMED_LOOP_PUSH,
     E_GEN_UNUPDATED_RECURRENCE, GuardPlan, GuardPos, emit_gen_error, emit_gen_error_with_note,
@@ -137,34 +143,36 @@ pub(crate) fn finish_loop_initials(
         frame_ty: prelim_frame,
     });
 
-    let trial_mark = env.begin_tx();
-    let gen_log_mark = env.gen_plans.trial_log.len();
     let (while_stops, until_stops) =
         crate::gen_check::for_check::collect_stop_lists(&state.summary);
     let body = state.body;
+    let mut body_state = LoopBodyState {
+        id: state.id,
+        step_var: state.step_var,
+        body,
+        loop_name: state.loop_name,
+        span: state.span,
+        summary: state.summary,
+        boundaries_by_var: state.boundaries_by_var,
+        carry_forward_vars: state.carry_forward_vars,
+        init_var_tys,
+        declared_var_tys,
+        var_defs,
+        cur_carriers,
+        while_stops: while_stops.clone(),
+        until_stops: until_stops.clone(),
+        loop_mark,
+        trial_mark: loop_mark,
+        gen_log_mark: 0,
+        round: 0,
+    };
+    preconverge_loop_carriers(env, inputs, callables, &mut body_state);
+    body_state.trial_mark = env.begin_tx();
+    body_state.gen_log_mark = env.gen_plans.trial_log.len();
     let resume_at = work.len();
     env.gen_plans.frames.push(GenFrame::AfterLoopBody {
         resume_at,
-        state: Box::new(LoopBodyState {
-            id: state.id,
-            step_var: state.step_var,
-            body,
-            loop_name: state.loop_name,
-            span: state.span,
-            summary: state.summary,
-            boundaries_by_var: state.boundaries_by_var,
-            carry_forward_vars: state.carry_forward_vars,
-            init_var_tys,
-            declared_var_tys,
-            var_defs,
-            cur_carriers,
-            while_stops: while_stops.clone(),
-            until_stops: until_stops.clone(),
-            loop_mark,
-            trial_mark,
-            gen_log_mark,
-            round: 0,
-        }),
+        state: Box::new(body_state),
     });
     crate::gen_check::for_check::schedule_loop_body_steps(&while_stops, body, &until_stops, work);
 }
@@ -246,80 +254,6 @@ pub(crate) fn finish_loop_body(
     let result_ty = plan.result_ty;
     env.gen_plans.loops.insert(state.id, plan);
     record(env, state.id, result_ty, vals);
-}
-
-fn compute_widened_loop_carriers(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    state: &LoopBodyState,
-) -> Vec<(SymId, TypeId)> {
-    let next_tys = collect_all_gen_var_types(env, inputs, state);
-    let max_precise = state.summary.gen_vars.len().saturating_mul(2);
-    let never = env.arena.never;
-    let mut updates = Vec::new();
-    for &gv in &state.summary.gen_vars {
-        if state.declared_var_tys.contains_key(&gv) {
-            continue;
-        }
-        let raw_next = next_tys.get(&gv).copied().unwrap_or(env.arena.any);
-        let cur = state.cur_carriers.get(&gv).copied().unwrap_or(never);
-        if is_subtype(&env.arena, raw_next, cur).unwrap_or(false) {
-            continue;
-        }
-        let init_ty = state.init_var_tys.get(&gv).copied().unwrap_or(never);
-        let var_round = if cur == init_ty {
-            0
-        } else {
-            1 + usize::from(state.round > max_precise)
-        };
-        let mut widened = widen_gen_carrier(&mut env.arena, cur, raw_next, var_round);
-        if widened == cur || !is_subtype(&env.arena, raw_next, widened).unwrap_or(false) {
-            widened = env.arena.any;
-        }
-        if widened != cur {
-            updates.push((gv, widened));
-        }
-    }
-    updates
-}
-
-fn retry_loop_body_with_widened_carriers(
-    env: &mut TypeEnv,
-    mut state: LoopBodyState,
-    updates: Vec<(SymId, TypeId)>,
-    work: &mut Vec<Step>,
-) {
-    env.rollback_tx(state.trial_mark);
-    env.gen_plans.rollback_trial_log(state.gen_log_mark);
-    for (gv, widened) in updates {
-        state.cur_carriers.insert(gv, widened);
-        if let Some(defs) = state.var_defs.get(&gv) {
-            for &def_id in defs {
-                env.set_def_type(def_id, widened);
-                env.bind_scope_sym(gv, def_id);
-            }
-        }
-    }
-    let next_frame =
-        build_prelim_frame_ty(env, state.loop_name, &state.summary, &state.cur_carriers);
-    if let Some(ctx) = env.gen_plans.active_loops.last_mut() {
-        ctx.frame_ty = next_frame;
-    }
-    state.trial_mark = env.begin_tx();
-    state.gen_log_mark = env.gen_plans.trial_log.len();
-    state.round += 1;
-
-    let resume_at = work.len();
-    crate::gen_check::for_check::schedule_loop_body_steps(
-        &state.while_stops,
-        state.body,
-        &state.until_stops,
-        work,
-    );
-    env.gen_plans.frames.push(GenFrame::AfterLoopBody {
-        resume_at,
-        state: Box::new(state),
-    });
 }
 
 fn analyze_and_build_loop_plan(

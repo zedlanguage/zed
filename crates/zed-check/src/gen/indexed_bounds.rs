@@ -59,6 +59,9 @@ pub(crate) fn check_indexed_def_boundaries(
     });
     let (const_bounds, sym_bounds) = collect_1d_boundaries(inputs, state);
     report_1d_boundary_collisions(env, inputs, state.name, dom_iv, &const_bounds, &sym_bounds);
+    if !state.self_recursive {
+        return (Some(check_1d_boundary_coverage(&[], &[])), Vec::new());
+    }
     let (prior_const, prior_sym) = collect_prior_1d_pieces(env, state.name);
     let mut all_const_cov = const_bounds;
     all_const_cov.extend(prior_const);
@@ -242,22 +245,19 @@ fn report_1d_boundary_collisions(
 
 fn collect_prior_1d_pieces(env: &TypeEnv, family: SymId) -> (Vec<Boundary1D>, Vec<SymBoundaryBox>) {
     let scope = env.gen_plans.current_block();
-    let mut const_p = Vec::new();
-    let mut sym_p = Vec::new();
+    let (mut const_p, mut sym_p) = (Vec::new(), Vec::new());
     let Some(pieces) = env.gen_plans.family_pieces.get(&(scope, family)) else {
         return (const_p, sym_p);
     };
-    for axes in pieces {
-        let [first] = axes.as_slice() else {
+    for piece in pieces {
+        let [first] = piece.axes.as_slice() else {
             continue;
         };
         if let Some(iv) = piecewise_domain_to_sym_interval(*first) {
-            if let (None, None, Ok(lo), Ok(hi)) = (
-                iv.lo.sym,
-                iv.hi.sym,
-                i64::try_from(iv.lo.off),
-                i64::try_from(iv.hi.off),
-            ) {
+            if iv.lo.sym.is_none()
+                && iv.hi.sym.is_none()
+                && let (Ok(lo), Ok(hi)) = (i64::try_from(iv.lo.off), i64::try_from(iv.hi.off))
+            {
                 const_p.push(Boundary1D::range(lo, hi, Span::synthetic()));
             }
             sym_p.push(SymBoundaryBox {

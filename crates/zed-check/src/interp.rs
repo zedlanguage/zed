@@ -83,6 +83,11 @@ pub(crate) fn finish_string_interp(
         utf8_sym,
         candidates: &candidates,
     };
+    let temp_sigs = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        register_local_utf8_sigs(env, &candidates, utf8_sym)
+    };
     for (&hole_id, hole_ty) in holes.iter().zip(hole_tys) {
         let hole_span = inputs.ast.expr_span(hole_id).unwrap_or(span);
         if hole_ty == env.arena.never {
@@ -106,6 +111,9 @@ pub(crate) fn finish_string_interp(
             saw_never = true;
         }
         plans.push(plan);
+    }
+    for d in temp_sigs {
+        env.fn_sigs.remove(&d);
     }
 
     env.interp_holes.insert(id, plans);
@@ -170,7 +178,6 @@ fn check_single_hole(
         }
         return check_hole_without_overloads(env, inputs, hole_ty, hole_span, bubbled_atoms);
     }
-    let temp_sigs = register_local_utf8_sigs(env, hctx.candidates, hctx.utf8_sym);
     let arg = [ResolvedCallArg {
         label: None,
         ty: hole_ty,
@@ -183,9 +190,6 @@ fn check_single_hole(
             .0
             .is_empty()
     {
-        for d in temp_sigs {
-            env.fn_sigs.remove(&d);
-        }
         return bubble_pure_atom_hole(env, hole_ty, bubbled_atoms);
     }
     let site = CallSite {
@@ -204,9 +208,6 @@ fn check_single_hole(
         hctx.candidates,
         &arg,
     );
-    for d in temp_sigs {
-        env.fn_sigs.remove(&d);
-    }
     let callee = env.selected_calls.remove(hctx.interp_id.0);
     let bubble = env
         .call_arg_bubbles

@@ -168,18 +168,32 @@ pub(crate) struct IndexedDefState {
 pub(crate) type FamilyScopeKey = (Option<ExprId>, SymId);
 
 #[derive(Clone, Debug)]
+pub(crate) struct FamilyPieceEntry {
+    pub(crate) def_key: IndexedDefKey,
+    pub(crate) axes: Vec<PiecewiseDomain>,
+    pub(crate) has_reducer: bool,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct FamilyTypeInfo {
     pub(crate) defs: Vec<DefId>,
+    pub(crate) piece_morphs: Vec<TypeId>,
+    pub(crate) piece_vals: Vec<TypeId>,
     pub(crate) morph_ty: TypeId,
     pub(crate) val_ty: TypeId,
+    pub(crate) dirty: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum GenUndo {
-    PopFamilyPiece(FamilyScopeKey),
+    PopFamilyPiece {
+        key: FamilyScopeKey,
+        pushed_scope: bool,
+    },
     RestoreFamilyType {
         key: FamilyScopeKey,
-        prev: Option<FamilyTypeInfo>,
+        had_prev: bool,
+        pushed_def: bool,
     },
 }
 
@@ -201,9 +215,13 @@ pub struct GenTable {
     /// Active `with bound(n)` facet expressions suppressing `E_GEN_UNBOUNDED_FRAMES` on inner `::frames`.
     pub(crate) bounded_frames_exprs: FastHashMap<ExprId, u64>,
     /// Active piecewise domains (per dimension axis) collected per lexical block (`None` = top-level) and family name.
-    pub(crate) family_pieces: FastHashMap<FamilyScopeKey, Vec<Vec<PiecewiseDomain>>>,
-    /// Published piecewise family `(defs, morph_ty, val_ty)` per `(scope, family_name)`.
+    pub(crate) family_pieces: FastHashMap<FamilyScopeKey, Vec<FamilyPieceEntry>>,
+    /// Per-scope ordered list of piecewise family names awaiting block-exit / unit-exit disjointness checks.
+    pub(crate) scope_families: FastHashMap<Option<ExprId>, Vec<SymId>>,
+    /// Published piecewise family `(defs, piece_morphs, morph_ty, val_ty)` per `(scope, family_name)`.
     pub(crate) family_types: FastHashMap<FamilyScopeKey, FamilyTypeInfo>,
+    /// Families whose batched piecewise morphism join is pending materialization on read or scope exit.
+    pub(crate) dirty_families: FastHashSet<FamilyScopeKey>,
     /// Undo log for `family_pieces` / `family_types` across speculative carrier-widening trials.
     pub(crate) trial_log: Vec<GenUndo>,
     /// Active lexical `Expr::Block` stack (`O(1)` push/pop) isolating block-local piecewise families.
@@ -230,7 +248,9 @@ impl GenTable {
             loop_def_plans: FastHashMap::default(),
             bounded_frames_exprs: FastHashMap::default(),
             family_pieces: FastHashMap::default(),
+            scope_families: FastHashMap::default(),
             family_types: FastHashMap::default(),
+            dirty_families: FastHashSet::default(),
             trial_log: Vec::new(),
             block_stack: Vec::new(),
             decl_loops_indexed: false,
@@ -246,23 +266,120 @@ impl GenTable {
     pub(crate) fn rollback_trial_log(&mut self, mark: usize) {
         for entry in self.trial_log.drain(mark..).rev() {
             match entry {
-                GenUndo::PopFamilyPiece(key) => {
+                GenUndo::PopFamilyPiece { key, pushed_scope } => {
                     if let Some(list) = self.family_pieces.get_mut(&key) {
                         let _ = list.pop();
                         if list.is_empty() {
                             self.family_pieces.remove(&key);
                         }
                     }
+                    if pushed_scope && let Some(names) = self.scope_families.get_mut(&key.0) {
+                        let _ = names.pop();
+                        if names.is_empty() {
+                            self.scope_families.remove(&key.0);
+                        }
+                    }
                 }
-                GenUndo::RestoreFamilyType { key, prev } => match prev {
-                    Some(val) => {
-                        self.family_types.insert(key, val);
-                    }
-                    None => {
+                GenUndo::RestoreFamilyType {
+                    key,
+                    had_prev,
+                    pushed_def,
+                } => {
+                    if !had_prev {
                         self.family_types.remove(&key);
+                        self.dirty_families.remove(&key);
+                    } else if let Some(info) = self.family_types.get_mut(&key) {
+                        let _ = info.piece_morphs.pop();
+                        let _ = info.piece_vals.pop();
+                        if pushed_def {
+                            let _ = info.defs.pop();
+                        }
+                        if info.piece_morphs.len() == 1
+                            && let (Some(&m), Some(&v)) =
+                                (info.piece_morphs.first(), info.piece_vals.first())
+                        {
+                            info.morph_ty = m;
+                            info.val_ty = v;
+                            info.dirty = false;
+                            self.dirty_families.remove(&key);
+                        } else {
+                            info.dirty = true;
+                            self.dirty_families.insert(key);
+                        }
                     }
-                },
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_trial_log_handles_missing_and_unpushed_def_edges() {
+        let mut arena = TypeArena::new();
+        let mut interner = Interner::new();
+        let mut table = GenTable::new(&mut arena, &mut interner);
+        let key = (None, interner.intern("fam"));
+        let fam2 = (None, interner.intern("fam2"));
+        let dummy_piece = FamilyPieceEntry {
+            def_key: IndexedDefKey::Decl(zed_syntax::ast::DeclId(0)),
+            axes: Vec::new(),
+            has_reducer: false,
+        };
+        table
+            .family_pieces
+            .insert(key, vec![dummy_piece.clone(), dummy_piece]);
+        table.scope_families.insert(None, vec![key.1, fam2.1]);
+        table.family_types.insert(
+            key,
+            FamilyTypeInfo {
+                defs: vec![DefId(0)],
+                piece_morphs: vec![arena.int_ty, arena.bool_ty, arena.str_ty],
+                piece_vals: vec![arena.int_ty, arena.bool_ty, arena.str_ty],
+                morph_ty: arena.any,
+                val_ty: arena.any,
+                dirty: true,
+            },
+        );
+        table.trial_log.push(GenUndo::PopFamilyPiece {
+            key,
+            pushed_scope: true,
+        });
+        table.trial_log.push(GenUndo::PopFamilyPiece {
+            key,
+            pushed_scope: false,
+        });
+        table.trial_log.push(GenUndo::PopFamilyPiece {
+            key: fam2,
+            pushed_scope: true,
+        });
+        table.trial_log.push(GenUndo::RestoreFamilyType {
+            key: (None, interner.intern("missing")),
+            had_prev: true,
+            pushed_def: false,
+        });
+        table.trial_log.push(GenUndo::RestoreFamilyType {
+            key,
+            had_prev: true,
+            pushed_def: true,
+        });
+        table.trial_log.push(GenUndo::RestoreFamilyType {
+            key,
+            had_prev: true,
+            pushed_def: false,
+        });
+        table.trial_log.push(GenUndo::RestoreFamilyType {
+            key: fam2,
+            had_prev: false,
+            pushed_def: false,
+        });
+        table.rollback_trial_log(0);
+        assert!(!table.family_types[&key].dirty);
+        assert_eq!(table.family_types[&key].morph_ty, arena.int_ty);
+        assert!(!table.family_pieces.contains_key(&key));
+        assert!(!table.scope_families.contains_key(&None));
     }
 }

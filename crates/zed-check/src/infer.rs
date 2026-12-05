@@ -79,7 +79,14 @@ pub fn check_expr_iter(
             &mut vals,
         );
         if env.gen_plans.frames.len() > gen_frame_base {
-            crate::gen_check::drain_ready_gen_frames(env, inputs, &callables, &mut work, &mut vals);
+            crate::gen_check::drain_ready_gen_frames(
+                env,
+                inputs,
+                &callables,
+                gen_frame_base,
+                &mut work,
+                &mut vals,
+            );
         }
     }
     let body_ty = vals.pop().unwrap_or(env.arena.never);
@@ -103,7 +110,7 @@ fn step_engine(
     vals: &mut Vec<TypeId>,
 ) {
     let post_id = step.order_expr_id();
-    crate::gen_check::track_block_step(env, &step);
+    crate::gen_check::track_block_step(env, inputs, &step);
     match step {
         Step::EnterExpr { id, mode } => {
             let fn_ctx = callables.last().map_or_else(FnContext::default, |f| f.ctx);
@@ -303,7 +310,10 @@ fn enter_expr(
         }
         Expr::This => record(env, id, fn_ctx.this_ty.unwrap_or(env.arena.any), vals),
         Expr::Name(sym) => {
-            enter_name_expr(env, inputs, aliases, (id, *sym, mode, span), work, vals)
+            if !env.gen_plans.dirty_families.is_empty() {
+                crate::gen_check::materialize_dirty_family(env, *sym);
+            }
+            enter_name_expr(env, inputs, aliases, (id, *sym, mode, span), work, vals);
         }
         Expr::Display(d) => enter_display_expr(env, inputs, id, d, mode, work, vals),
         e if is_any_synth_expr(e) => record(env, id, env.arena.any, vals),

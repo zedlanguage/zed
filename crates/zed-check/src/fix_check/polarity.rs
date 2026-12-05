@@ -1,10 +1,13 @@
 //! Fail-closed whitelist polarity analyzer for `fix` vs `gen` classification
 //! (`design/03-04 §4.6`, `R5-03/ddg-static-gen-b`).
 
+use zed_ds::DenseMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
+use zed_resolve::{DefId, ResolvedUnit};
 use zed_syntax::ast::{AstArena, BinOp, DisplayExpr, Expr, ExprId, StringPart, UnaryOp};
 
+use super::monotone::{eval_call_pol, eval_clamped_if_pol, eval_method_pol};
 use super::orders::VarOrder;
 
 /// Monotonicity polarity of an expression with respect to the product lattice
@@ -77,16 +80,20 @@ impl Polarity {
 /// Shared context for iterative whitelist polarity checking inside one loop.
 pub(super) struct PolarityCtx<'a> {
     pub(super) ast: &'a AstArena,
+    pub(super) resolved: &'a ResolvedUnit,
+    pub(super) selected_calls: &'a DenseMap<u32, DefId>,
     pub(super) interner: &'a Interner,
     pub(super) gen_vars: &'a FastHashSet<SymId>,
     pub(super) var_orders: &'a FastHashMap<SymId, VarOrder>,
     pub(super) step_locals: &'a FastHashSet<SymId>,
-    pub(super) monotone_fns: &'a FastHashSet<SymId>,
+    pub(super) monotone_defs: &'a FastHashSet<DefId>,
+    pub(super) param_proj_defs: &'a FastHashSet<DefId>,
+    pub(super) this_polarity: Polarity,
     pub(super) disallow_arith_shift: bool,
 }
 
 impl PolarityCtx<'_> {
-    fn var_polarity(&self, sym: &SymId) -> Polarity {
+    pub(super) fn var_polarity(&self, sym: &SymId) -> Polarity {
         if !self.gen_vars.contains(sym) {
             return if self.step_locals.contains(sym) {
                 Polarity::Unknown
@@ -111,8 +118,17 @@ enum PolStep {
     Unary(UnaryOp),
     Binary(BinOp),
     RequireAllInv(usize),
-    MethodCall { method: SymId, arg_count: usize },
-    NamedCall { callee: SymId, arg_count: usize },
+    MethodCall {
+        call_id: ExprId,
+        method: SymId,
+        arg_count: usize,
+    },
+    NamedCall {
+        call_id: ExprId,
+        callee_expr: ExprId,
+        callee: SymId,
+        arg_count: usize,
+    },
     IfElse,
 }
 
@@ -143,16 +159,25 @@ pub(super) fn eval_expr_polarity(ctx: &PolarityCtx<'_>, root: ExprId) -> Polarit
                     Polarity::Unknown
                 });
             }
-            PolStep::MethodCall { method, arg_count } => {
+            PolStep::MethodCall {
+                call_id,
+                method,
+                arg_count,
+            } => {
                 let start = vals.len().saturating_sub(arg_count);
                 let args: Vec<Polarity> = vals.drain(start..).collect();
                 let recv = vals.pop().unwrap_or(Polarity::Unknown);
-                vals.push(eval_method_pol(ctx, method, recv, &args));
+                vals.push(eval_method_pol(ctx, call_id, method, recv, &args));
             }
-            PolStep::NamedCall { callee, arg_count } => {
+            PolStep::NamedCall {
+                call_id,
+                callee_expr,
+                callee,
+                arg_count,
+            } => {
                 let start = vals.len().saturating_sub(arg_count);
                 let args: Vec<Polarity> = vals.drain(start..).collect();
-                vals.push(eval_call_pol(ctx, callee, &args));
+                vals.push(eval_call_pol(ctx, call_id, callee_expr, callee, &args));
             }
             PolStep::IfElse => {
                 let ep = vals.pop().unwrap_or(Polarity::Unknown);
@@ -186,9 +211,9 @@ fn push_eval_step(
         | Expr::String(_)
         | Expr::Bool(_)
         | Expr::Atom(_)
-        | Expr::This
         | Expr::OpFunc(_)
         | Expr::Display(DisplayExpr::Empty) => vals.push(Polarity::Invariant),
+        Expr::This => vals.push(ctx.this_polarity),
         Expr::Name(sym) => vals.push(ctx.var_polarity(sym)),
         Expr::Unary { op, operand } => {
             work.push(PolStep::Unary(*op));
@@ -233,12 +258,13 @@ fn push_eval_step(
             work.push(PolStep::Eval(*index));
             work.push(PolStep::Eval(*receiver));
         }
-        _ => push_eval_compound_step(ctx, expr, work, vals),
+        _ => push_eval_compound_step(ctx, eid, expr, work, vals),
     }
 }
 
 fn push_eval_compound_step(
     ctx: &PolarityCtx<'_>,
+    eid: ExprId,
     expr: &Expr,
     work: &mut Vec<PolStep>,
     vals: &mut Vec<Polarity>,
@@ -281,10 +307,14 @@ fn push_eval_compound_step(
             then_branch,
             else_branch: Some(eb),
         } => {
-            work.push(PolStep::IfElse);
-            work.push(PolStep::Eval(*eb));
-            work.push(PolStep::Eval(*then_branch));
-            work.push(PolStep::Eval(*cond));
+            if let Some(clamped) = eval_clamped_if_pol(ctx, *cond, *then_branch, *eb) {
+                vals.push(clamped);
+            } else {
+                work.push(PolStep::IfElse);
+                work.push(PolStep::Eval(*eb));
+                work.push(PolStep::Eval(*then_branch));
+                work.push(PolStep::Eval(*cond));
+            }
         }
         Expr::Else { expr: inner, arms } => {
             work.push(PolStep::RequireAllInv(1 + arms.len()));
@@ -293,12 +323,13 @@ fn push_eval_compound_step(
             }
             work.push(PolStep::Eval(*inner));
         }
-        _ => push_eval_call_step(ctx, expr, work, vals),
+        _ => push_eval_call_step(ctx, eid, expr, work, vals),
     }
 }
 
 fn push_eval_call_step(
     ctx: &PolarityCtx<'_>,
+    eid: ExprId,
     expr: &Expr,
     work: &mut Vec<PolStep>,
     vals: &mut Vec<Polarity>,
@@ -314,6 +345,7 @@ fn push_eval_call_step(
                 return;
             }
             work.push(PolStep::MethodCall {
+                call_id: eid,
                 method: *method,
                 arg_count: args.len(),
             });
@@ -331,6 +363,8 @@ fn push_eval_call_step(
             }
             let step = match ctx.ast.expr(*callee) {
                 Some(Expr::Name(sym)) => PolStep::NamedCall {
+                    call_id: eid,
+                    callee_expr: *callee,
                     callee: *sym,
                     arg_count: args.len(),
                 },
@@ -425,66 +459,4 @@ const fn eval_ge_pol(lp: Polarity, rp: Polarity) -> Polarity {
         | (Polarity::AntiMonotone, Polarity::Monotone) => Polarity::AntiMonotone,
         _ => Polarity::Unknown,
     }
-}
-
-fn eval_method_pol(
-    ctx: &PolarityCtx<'_>,
-    method: SymId,
-    recv: Polarity,
-    args: &[Polarity],
-) -> Polarity {
-    if recv == Polarity::Invariant && args.iter().all(|&a| a == Polarity::Invariant) {
-        return Polarity::Invariant;
-    }
-    match ctx.interner.resolve(method).unwrap_or("") {
-        "union" if args.len() == 1 && recv.is_monotone_or_inv() && args[0].is_monotone_or_inv() => {
-            recv.join(args[0])
-        }
-        "insert"
-            if args.len() == 1 && recv.is_monotone_or_inv() && args[0] == Polarity::Invariant =>
-        {
-            recv
-        }
-        "max" | "min"
-            if args.len() == 1 && recv.is_natural_ordered() && args[0].is_natural_ordered() =>
-        {
-            recv.join(args[0])
-        }
-        "contains" if args.len() == 1 => eval_in_pol(args[0], recv),
-        _ if ctx.monotone_fns.contains(&method) => fold_monotone_operands(recv, args),
-        _ => Polarity::Unknown,
-    }
-}
-
-fn eval_call_pol(ctx: &PolarityCtx<'_>, callee: SymId, args: &[Polarity]) -> Polarity {
-    if args.iter().all(|&a| a == Polarity::Invariant) {
-        return Polarity::Invariant;
-    }
-    match ctx.interner.resolve(callee).unwrap_or("") {
-        "max" | "min"
-            if args.len() == 2 && args[0].is_natural_ordered() && args[1].is_natural_ordered() =>
-        {
-            args[0].join(args[1])
-        }
-        "bitOr" | "bitAnd"
-            if args.len() == 2 && args[0].is_bit_ordered() && args[1].is_bit_ordered() =>
-        {
-            args[0].join(args[1])
-        }
-        _ if ctx.monotone_fns.contains(&callee) => {
-            fold_monotone_operands(Polarity::Invariant, args)
-        }
-        _ => Polarity::Unknown,
-    }
-}
-
-fn fold_monotone_operands(init: Polarity, args: &[Polarity]) -> Polarity {
-    let mut acc = init;
-    for &p in args {
-        if !p.is_monotone_or_inv() {
-            return Polarity::Unknown;
-        }
-        acc = acc.join(p);
-    }
-    acc
 }

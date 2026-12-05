@@ -153,8 +153,11 @@ mod tests {
         parse_module,
     };
 
-    use super::super::orders::collect_monotone_fn_names;
+    use super::super::monotone::{
+        collect_monotone_info, eval_call_pol, eval_method_pol, fold_monotone_operands,
+    };
     use super::super::polarity::{Polarity, PolarityCtx, eval_expr_polarity, eval_in_pol};
+    use crate::env::TypeEnv;
 
     #[test]
     fn polarity_whitelist_matrix_covers_all_expr_and_op_forms() {
@@ -168,7 +171,10 @@ max(x, 1), max(x, !b), bitOr(x, 1), m_fn(x), m_fn(!b), #tag(1), \
 1 - 0, 1 - (-x), x - x, true && true, loc, (1)(2));";
         let mut p = parse_module(FileId(0), src, &mut i);
         assert!(p.errors.is_empty(), "parse errors: {:?}", p.errors);
-        // Synthetic nested `Decl::Annotated` covers the unwrap loop in `collect_monotone_fn_names`.
+        let pre = crate::standard_prelude_with_collections(&mut i);
+        let res = zed_resolve::resolve_unit(&p.arena, &p.top_decls, &i, &pre);
+        let env = TypeEnv::new(&res, &mut i);
+        // Synthetic nested `Decl::Annotated` covers the unwrap loop in `collect_verified_monotone_defs`.
         let inner_decl = p.top_decls[0];
         let _nested = p.arena.alloc_decl(
             Decl::Annotated {
@@ -182,8 +188,8 @@ max(x, 1), max(x, !b), bitOr(x, 1), m_fn(x), m_fn(!b), #tag(1), \
             },
             zed_span::Span::synthetic(),
         );
-        let mon = collect_monotone_fn_names(&p.arena, &i);
-        assert!(mon.contains(&i.intern("m_fn")));
+        let mon = collect_monotone_info(&env, &p.arena, &res, &i, None);
+        assert!(!mon.monotone_defs.is_empty());
         let gen_vars: FastHashSet<SymId> = [i.intern("x"), i.intern("s"), i.intern("b")]
             .into_iter()
             .collect();
@@ -191,11 +197,15 @@ max(x, 1), max(x, !b), bitOr(x, 1), m_fn(x), m_fn(!b), #tag(1), \
         let var_orders = zed_hash::FastHashMap::default();
         let ctx = PolarityCtx {
             ast: &p.arena,
+            resolved: &res,
+            selected_calls: &env.selected_calls,
             interner: &i,
             gen_vars: &gen_vars,
             var_orders: &var_orders,
             step_locals: &step_locals,
-            monotone_fns: &mon,
+            monotone_defs: &mon.monotone_defs,
+            param_proj_defs: &mon.param_proj_defs,
+            this_polarity: Polarity::Invariant,
             disallow_arith_shift: false,
         };
         let mut ran = false;
@@ -216,5 +226,68 @@ max(x, 1), max(x, !b), bitOr(x, 1), m_fn(x), m_fn(!b), #tag(1), \
             eval_in_pol(Polarity::Invariant, Polarity::AntiMonotone),
             Polarity::AntiMonotone
         );
+    }
+
+    #[test]
+    fn monotone_builtin_method_and_call_edge_matrix() {
+        let mut i = Interner::new();
+        let p = parse_module(FileId(0), "f(n: int) = 0;", &mut i);
+        let res = zed_resolve::resolve_unit(&p.arena, &p.top_decls, &i, &Default::default());
+        let env = TypeEnv::new(&res, &mut i);
+        let (gv, empty_syms, empty_defs, vo) = (
+            [i.intern("n")].into_iter().collect(),
+            FastHashSet::default(),
+            FastHashSet::default(),
+            zed_hash::FastHashMap::default(),
+        );
+        let (max_s, min_s, bor_s, band_s, ins_s) = (
+            i.intern("max"),
+            i.intern("min"),
+            i.intern("bitOr"),
+            i.intern("bitAnd"),
+            i.intern("insert"),
+        );
+        let ctx = PolarityCtx {
+            ast: &p.arena,
+            resolved: &res,
+            selected_calls: &env.selected_calls,
+            interner: &i,
+            gen_vars: &gv,
+            var_orders: &vo,
+            step_locals: &empty_syms,
+            monotone_defs: &empty_defs,
+            param_proj_defs: &empty_defs,
+            this_polarity: Polarity::Invariant,
+            disallow_arith_shift: false,
+        };
+        let (e0, inv, mono, bit, unk) = (
+            ExprId(0),
+            Polarity::Invariant,
+            Polarity::Monotone,
+            Polarity::BitMonotone,
+            Polarity::Unknown,
+        );
+        for (sym, r, a, exp) in [
+            (min_s, mono, inv, mono),
+            (max_s, unk, mono, unk),
+            (max_s, mono, unk, unk),
+            (ins_s, mono, inv, mono),
+            (ins_s, unk, inv, unk),
+        ] {
+            assert_eq!(eval_method_pol(&ctx, e0, sym, r, &[a]), exp);
+        }
+        for (sym, a, b, exp) in [
+            (min_s, mono, inv, mono),
+            (max_s, unk, mono, unk),
+            (bor_s, bit, inv, bit),
+            (band_s, mono, inv, unk),
+            (bor_s, bit, unk, unk),
+        ] {
+            assert_eq!(eval_call_pol(&ctx, e0, e0, sym, &[a, b]), exp);
+        }
+        assert_eq!(fold_monotone_operands(bit, &[]), unk);
+        assert_eq!(fold_monotone_operands(Polarity::AntiMonotone, &[inv]), unk);
+        assert_eq!(fold_monotone_operands(Polarity::DefMonotone, &[]), unk);
+        assert_eq!(fold_monotone_operands(mono, &[]), mono);
     }
 }

@@ -319,19 +319,22 @@ pub(crate) fn try_enter_gen_expr(
     }
 }
 
-/// Drains all ready [`GenFrame`] continuations whose `resume_at == work.len()`.
+/// Drains all ready [`GenFrame`] continuations above `frame_base` whose
+/// `resume_at == work.len()`.
 pub(crate) fn drain_ready_gen_frames(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     callables: &[CallableFrame],
+    frame_base: usize,
     work: &mut Vec<Step>,
     vals: &mut Vec<TypeId>,
 ) {
-    while env
-        .gen_plans
-        .frames
-        .last()
-        .is_some_and(|frame| frame.resume_at() == work.len())
+    while env.gen_plans.frames.len() > frame_base
+        && env
+            .gen_plans
+            .frames
+            .last()
+            .is_some_and(|frame| frame.resume_at() == work.len())
     {
         let Some(frame) = env.gen_plans.frames.pop() else {
             break;
@@ -460,12 +463,18 @@ pub(crate) fn ensure_top_loop_bindings_indexed(env: &mut TypeEnv, inputs: &Check
     }
 }
 
-/// Maintains active lexical block nesting in [`GenTable::block_stack`] so
-/// piecewise indexed definitions stay lexically scoped to their block.
-pub(crate) fn track_block_step(env: &mut TypeEnv, step: &Step) {
+/// Materializes any pending dirty piecewise family type before reading `sym`.
+pub(crate) fn materialize_dirty_family(env: &mut TypeEnv, sym: SymId) {
+    indexed_check::materialize_dirty_family(env, sym);
+}
+
+/// Maintains active lexical block nesting in [`GenTable::block_stack`] and
+/// flushes deferred piecewise family disjointness checks once at block exit.
+pub(crate) fn track_block_step(env: &mut TypeEnv, inputs: &CheckInputs<'_>, step: &Step) {
     if let Step::EnterBlock { id, .. } = step {
         env.gen_plans.block_stack.push(*id);
-    } else if matches!(step, Step::FinishBlock { .. }) {
+    } else if let Step::FinishBlock { id, .. } = step {
+        indexed_check::flush_scope_piecewise_families(env, inputs, Some(*id));
         let _ = env.gen_plans.block_stack.pop();
     }
 }
