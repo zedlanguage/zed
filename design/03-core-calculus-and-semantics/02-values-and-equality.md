@@ -38,19 +38,29 @@ abstraction (`int[0..<n] -> V` is the same type whether stored as an array or
 computed by a function), the compiler may choose materialization, fusion, or
 demand-driven recomputation purely by cost without altering program meaning.
 
-### Blocks and `return`
+### Blocks, Exposed Bindings, `local` Masking, and `return`
 
-**Normative.** A block `{ s1; s2; ...; e }` introduces a lexical scope whose
-statements execute in data-dependency order (never by written order alone,
-except where `@after`, loop steps, or sequential port rules apply).
+**Normative.** A block `{ ... }` introduces a lexical scope whose statements execute in data-dependency order (never by written order alone, except where `@after`, loop steps, or sequential port rules apply). **Every** block type in Zed — bare blocks `{ ... }`, `if`/`else` and nested `if..else` branches, `match` arm blocks, `loop` bodies, `for` bodies, and braced function, method, and lambda bodies — obeys one uniform three-form value rule:
 
-- A block exports exactly one value, either by a trailing expression `e` or by
-  an explicit `return e;` statement.
-- `return` is an **export declaration**, not an early control-flow jump: every
-  other statement in the block still runs on the same control path (so updates
-  or pushed acknowledgments inside the block are not bypassed by `return`).
-- The sole exception to exporting a value is `main`, whose body defaults to
-  exit status `0` when it exports nothing.
+1. **Form 1 — Bare-expression block:** Contains zero non-`local` value bindings and ends in a single bare expression `e` (or an explicit `return e;` export; no `;` is needed after a single expression in a block). The block evaluates to `e`:
+   ```zed
+   x = if (c) { 5 } else { 10 };
+   ```
+2. **Form 2 — Exposed-bindings (record) block:** Contains one or more non-`local` value bindings (if there is only one binding, no trailing `;` is needed: `{ a = 1 }`), optionally alongside `local`-masked helper bindings (`local tmp = ...;`), and **no** final bare expression or `return`. The block evaluates to a closed structural record exposing every non-`local` binding by name (`x.a`, `x.b`), while `local` helper bindings remain private and unreachable on the resulting record:
+   ```zed
+   x = if (c) { a = 1; b = 2; } else { a = 2; b = 10; };
+   // x.a and x.b are directly readable; any `local` bindings inside the branches are hidden.
+   ```
+   - **Branch agreement and nested `if..else` collapsing:** When a conditional (`if`/`else`, `else if` chain, `match`, or nested `if..else` tree) evaluates Form 2 exposed-bindings blocks, **every reachable branch MUST bind the exact same set of non-`local` variable names** (`E_BRANCH_BINDING_MISMATCH` otherwise). Nested `if..else` trees collapse directly to the leaf block that satisfied all conditions so the outer conditional evaluates to one flat record exposing those bindings (`x.a`, `x.b`), typed as the set-theoretic union of the leaf branches' closed record types (`{ a: T1, b: U1 } | { a: T2, b: U2 }`) so cross-field branch correlation is preserved for occurrence narrowing.
+   - **Loops (`loop` and `for`):** Applying Form 2 to a `loop` body exposes `initial` generation variables and non-`local` step bindings on both the final value (`r.a`, `r.b`) and every retained frame (`r::frames[i].a`, `r::frames[i].b`), while `local` masks private step helpers from both. Applying Form 2 to a `for` body yields a collection whose element at each key is the exposed-bindings record.
+3. **Form 3 — Masked helpers plus one final bare expression:** Contains one or more assignments **and** one final bare expression `e` (or `return e;`). In this form, **every** value assignment in the block **MUST** carry the explicit `local` modifier (`local tmp = ...; e`) to mask it, making explicit that those bindings are private and unreachable within the returned value:
+   ```zed
+   y = if (c) { local tmp = 2; tmp + 3 } else { local tmp = 4; tmp + 6 };
+   ```
+   - **Compile-time rejection (`E_UNMASKED_BLOCK_BINDING`):** Including both one or more non-`local` value assignments and a final bare expression (or `return e;`) in **any** block — including `loop` and `for` bodies — is a compile-time error, offering verified repairs to add `local` to the helper assignments or remove the final bare expression to return the exposed-bindings record.
+   - **Bare-expression `loop`/`for` bodies:** A `loop` or `for` body in Form 1 or Form 3 (containing only `local` helpers plus a final bare expression) evaluates each step/iteration to that single expression value rather than an exposed-bindings record.
+- `return` is an **export declaration**, not an early control-flow jump: every other statement in the block still runs on the same control path (so updates or pushed acknowledgments inside the block are not bypassed by `return`). Wildcard discards (`_ = e;`) bind no name and never expose a field.
+- The sole exception to exporting a value is `main`, whose body defaults to exit status `0` when it binds no exposed values and exports no bare expression.
 
 ### Calls, Named Parameters, and Uniform Access
 

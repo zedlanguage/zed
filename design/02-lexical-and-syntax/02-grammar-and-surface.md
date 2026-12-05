@@ -56,7 +56,7 @@ UnitAnnot     = Annot ';'
 
 ### 2.3 Statement Terminators (`;`) vs. Separators (`,`)
 
-- **`;` terminates statements:** Every binding (`x = e;`), push (`p <- e;`), signature (`f: T;`), `return`, `emit`, `while`, `until`, `break;`, `initial`, `import`, `type`, `IfStmt`, `ExprStmt`, and equation-form function/method (`f(x) = e;`) **MUST** end with `;`.
+- **`;` terminates statements:** Every binding (`x = e;`), push (`p <- e;`), signature (`f: T;`), `return`, `emit`, `while`, `until`, `break;`, `initial`, `import`, `type`, `IfStmt`, `ExprStmt`, and equation-form function/method (`f(x) = e;`) **MUST** end with `;`, with one block-shorthand exception: a block containing only a **single** bare expression (`{ 5 }`) or a **single** value binding (`{ a = 1 }`, `{ local a = 1 }`) requires no trailing `;` before `}`. When a block contains two or more statements, every statement before an optional final bare expression **MUST** end with `;`.
 - **Braced declarations and trailers take no `;`:** `struct Name { ... }`, `struct Name grammar { ... }`, `interface Name { ... }`, braced functions/methods `f(x) { ... }`, and declarations ending in a `test { ... }` or `proof { ... }` trailer end at their closing `}` and take no `;`. An equation whose RHS expression merely happens to end in `}` (`s = loop { ... };`, `f(x) = match e { ... };`) is a binding/equation statement and **MUST** end with `;`.
 - **`,` separates items inside a form:** Display entries, match arms, struct fields, tuple components, parameter/argument lists, destructuring targets, `with` items, `for` generators, and sort keys use `,`. Trailing commas are permitted before closing brackets/braces everywhere except on a single output-level sort key (`into (desc score,)` is rejected).
 - **One-tuples:** `(e,)` is the one-tuple value, `(p,)` the one-tuple pattern, and `(T,)` the one-tuple type; `(e)` is grouping.
@@ -98,9 +98,9 @@ Zed permits **no user-defined operators** and **no custom precedence** (`P13(1)`
 **Brace Classification (Normative):**
 1. **Body position** — directly after a function/method signature, `if` condition, `if`'s `else`, `else #atom ->`, `loop`, `for`, a `match` arm's `->`, or a lambda's `->`: braces **ALWAYS** parse as `Block`. Writing a display `{ 1, 2 }` or a bare lambda `{ k -> v }` in body position parses via the diagnostic recovery arm of `Block` and is **rejected post-parse** with verified repairs (`({ 1, 2 })` for display, `{ (k -> v) }` for a block returning a lambda).
 2. **Expression position** — elsewhere:
-   - `&('{' Item)` (when not in `HEAD`) parses a `Block` (starts with a declaration or `;`-terminated statement).
+   - `&('{' Item)` or a single binding `&('{' ('local')? Target ... '=' !'=')` (when not in `HEAD`) parses a `Block` (starts with a declaration, a `;`-terminated statement, or a single value binding `{ a = 1 }`). Because records use `:`, maps use `->`, and set displays use expressions (where equality is `==`, never `=`), `{ a = 1 }` unambiguously parses as a single-binding `Block`.
    - Otherwise `Display` is tried in ordered choice: record display `{ name: e, name:, ... }` first, then empty morphism `{}`, then map display `{ k -> v, ... }` or set display `{ k, ... }`. Mixing `k -> v` entries and bare set members `{ "a" -> 1, b }` is a static error.
-   - Consequently `{ x }` in expression position is always the singleton set, `{}` is the empty morphism, and `{ x = 1; x }` is a block.
+   - Consequently `{ x }` in expression position is always the singleton set, `{}` is the empty morphism, `{ a = 1 }` and `{ a = 1; b = 2; }` are exposed-bindings blocks evaluating to records, and `{ local x = 1; x }` is a masked-helper block evaluating to `1`.
 
 ### 3.2 Expression Annotations (`AnnotExpr`)
 

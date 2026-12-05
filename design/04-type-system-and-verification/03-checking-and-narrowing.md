@@ -21,11 +21,15 @@ Inside an acyclic value graph, each expression node's type is synthesized bottom
 3. **Struct constructor type-parameter order:** Fixed in deterministic order: (a) explicit named type arguments and expected type, (b) non-lambda field values, (c) lambda field values checked against their substituted field types.
 4. **Intersection-of-arrows checking:** A lambda or definition checked against an intersection of arrows `(A1 -> R1) & ... & (Ak -> Rk)` is checked **once per arrow** (`O(k)` linear in arrows) using that arrow's parameter domain and expected result type. Always-fails checks on operations in the body are evaluated over the **union** of the arrows' domains, enabling models such as `Field.inv` (`x -> 1r / x`) without wrappers. Named functions passed to an intersection arrow type are not re-checked; their inferred signature must fit arrow by arrow under `§4.4`.
 
-### 1.3 Rule 3 — Union Splitting and Carrier-Preserving Joins (Normative)
+### 1.3 Rule 3 — Union Splitting, Carrier-Preserving Joins, and Uniform Block Forms (Normative)
 
 1. `match`, `if`, `is`, and `else` split the scrutinee's type via set arithmetic per branch.
 2. Control-flow joins union branch types **without implicit conversion**: `if c { 1 } else { 2.5f64 }` has type `1 | f64`, and `if c { 1 } else { 2.5 }` has type `1 | 2.5` (each unsettled literal adopts its target carrier at the use site, or defaults independently to `int` and `f64` if unconstrained).
 3. Unions with loose atoms (`T | #none`) remain first-class values at every join.
+4. **Uniform three-form block checking (all block types, including `if`/`else`, `match`, bare blocks, functions/lambdas, and `loop`/`for`):**
+   - **Form 1 (bare expression, zero non-`local` bindings):** Synthesizes/checks the final expression's type `T` (with expected type pushed inward).
+   - **Form 2 (exposed-bindings record block, `>= 1` non-`local` bindings, no final bare expression):** Synthesizes the closed structural record type `{ f1: T1, ..., fk: Tk }` over the block's non-`local` value bindings in canonical field order (`local` helper bindings and `_` discards are excluded). In conditionals (`if`/`else`, `else if`, `match`, and nested `if..else` trees), nested conditional trees collapse transparently to their leaf blocks; **every reachable leaf branch MUST bind the exact same exposed field set** (`E_BRANCH_BINDING_MISMATCH` reporting missing/extra field names per branch otherwise), and the join produces the exact set-theoretic union of the leaf closed-record types (`{ a: T1, b: U1 } | { a: T2, b: U2 }`), preserving cross-field branch correlation while allowing direct `.a` and `.b` projections.
+   - **Form 3 (`>= 1` assignments plus final bare expression):** Valid **only** when every value assignment in the block is declared `local`. Any non-`local` assignment coexisting with a final bare expression (or `return e;`) is rejected with `E_UNMASKED_BLOCK_BINDING` and verified closed repairs (prepend `local` to each unmasked assignment, or remove the final bare expression to export the exposed-bindings record).
 
 ### 1.4 Rule 4 — Implicit Genericity, Type Variables, and Module Boundaries (Normative)
 
