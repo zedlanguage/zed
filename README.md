@@ -4,7 +4,7 @@
 
 # Zed Compiler & Runtime
 
-**Zed** is a dataflow programming language built from a single core premise:
+**Zed** is a dataflow programming language built on top of category theroy, with a single core premise:
 removing the ability to read the "current" value of a mutable place turns every
 program's source text into an explicit, acyclic value-dependency DAG. From that
 single premise follow automatic multicore/GPU parallelization, zero data races,
@@ -13,18 +13,25 @@ deterministic parallel reductions, set-theoretic failure-as-data typing,
 partial-evaluation staging, and reactive incrementality over a 7-generator core
 (`fam`, `reindex`, `discard`, `fold`, `fix`, `gen`, `port`).
 
-> **Current Implementation Status (`R0`–`R4` Complete, `R5` Active):**
-> Organized across 22 focused crates in a strictly acyclic 5-layer DAG
-> (`zedc check`, `run`, `build`, `test`, `fmt`, `replay`, `pin`, `info`),
-> backed by a 4-way differential oracle (`zed-kernel` == pre-PE JIT == post-PE
-> JIT == standalone stripped AOT ELF) and `O(n log n)` scaling verification.
-> Live milestone progress is tracked in [`docs/plan_dag.md`](docs/plan_dag.md)
-> (viewable interactively via [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mistakes)).
-> The complete, self-contained language specification lives in
-> [`design/README.md`](design/README.md), and the workspace architecture,
-> build order (`R0`–`R9`), verification discipline, and engineering standards
-> are documented in the **[Engineering Zed](https://github.com/zedlanguage/zed/wiki/Engineering-Zed)**
-> wiki page (with full coding rules in [`RUST_STANDARDS.md`](RUST_STANDARDS.md)).
+# The purpose of Zed:
+
+Zed provides a compiler, standard library, and a tiny task-scheduling runtime environment that allows you to easly import, export, query, analyze, and transform structured and semi-structured data, across local files, network file systems, and cloud object stores.
+
+See the [motivations and design philosophy behind Zed](https://github.com/zedlanguage/zed/wiki/Motivations-and-Design-Philosophy-Behind-Zed).
+
+# Current Implementation Status (`R0`–`R4` Complete, `R5` Active):
+
+Organized across 22 focused crates in a strictly acyclic 5-layer DAG
+(`zedc check`, `run`, `build`, `test`, `fmt`, `replay`, `pin`, `info`),
+backed by a 4-way differential oracle (`zed-kernel` == pre-PE JIT == post-PE
+JIT == standalone stripped AOT ELF) and `O(n log n)` scaling verification.
+Live milestone progress is tracked in [`docs/plan_dag.md`](docs/plan_dag.md)
+(viewable interactively via [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mistakes)).
+The complete, self-contained language specification lives in
+[`design/README.md`](design/README.md), and the workspace architecture,
+build order (`R0`–`R9`), verification discipline, and engineering standards
+are documented in the **[Engineering Zed](https://github.com/zedlanguage/zed/wiki/Engineering-Zed)**
+wiki page (with full coding rules in [`RUST_STANDARDS.md`](RUST_STANDARDS.md)).
 
 ---
 
