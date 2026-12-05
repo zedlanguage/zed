@@ -119,6 +119,10 @@ impl MemoArena {
     /// Reclaims every entry with `last_accessed_epoch < min_epoch`, releasing
     /// evicted [`OwnedWord`] handles on `heap`, scrubbing the old entry slab in
     /// place under [`ArenaPolicy::CryptoWipeOnDrop`], and compacting indices.
+    ///
+    /// If reclaiming an entry fails mid-loop, every remaining unprocessed and
+    /// retained entry is restored into `self.entries` and the hash index is
+    /// rebuilt before returning `Err` so zero dangling index pointers remain.
     pub fn evict_older_than(
         &mut self,
         heap: &mut RtHeap,
@@ -130,11 +134,14 @@ impl MemoArena {
         }
         let mut kept = Vec::with_capacity(self.entries.len());
         let mut evicted = 0usize;
+        let mut first_err: Option<MemoError> = None;
         let mut old_entries = std::mem::take(&mut self.entries);
         for slot in &mut old_entries {
-            if slot.last_accessed_epoch < min_epoch {
-                reclaim_entry_in_place(heap, slot, self.policy)?;
-                evicted += 1;
+            if first_err.is_none() && slot.last_accessed_epoch < min_epoch {
+                match reclaim_entry_in_place(heap, slot, self.policy) {
+                    Ok(()) => evicted += 1,
+                    Err(err) => first_err = Some(err),
+                }
             } else {
                 let moved = std::mem::replace(slot, MemoEntry::empty());
                 if self.policy == ArenaPolicy::CryptoWipeOnDrop {
@@ -144,13 +151,16 @@ impl MemoArena {
             }
         }
         self.entries = kept;
-        if evicted > 0 {
+        if evicted > 0 || first_err.is_some() {
             self.rebuild_indices_in_place();
             self.stats.evictions += evicted as u64;
             if self.entries.is_empty() {
                 self.heap_id = 0;
             }
             self.sync_usage_stats();
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(evicted)
     }
@@ -159,12 +169,38 @@ impl MemoArena {
     /// cached [`OwnedWord`] on `heap` (`live_objects() == 0` when no external
     /// handles remain) and scrubbing raw heap slabs in place under
     /// [`ArenaPolicy::CryptoWipeOnDrop`].
+    ///
+    /// If reclaiming an entry fails mid-loop, remaining un-reclaimed entries
+    /// are restored and the hash index is rebuilt before returning `Err` so
+    /// zero dangling index pointers remain and retries never double-release.
     pub fn release_all(&mut self, heap: &mut RtHeap) -> Result<usize, MemoError> {
         self.check_heap_binding(heap)?;
-        let count = self.entries.len();
         let mut old = std::mem::take(&mut self.entries);
+        let mut kept = Vec::new();
+        let mut released = 0usize;
+        let mut first_err: Option<MemoError> = None;
         for slot in &mut old {
-            reclaim_entry_in_place(heap, slot, self.policy)?;
+            if first_err.is_none() {
+                match reclaim_entry_in_place(heap, slot, self.policy) {
+                    Ok(()) => released += 1,
+                    Err(err) => first_err = Some(err),
+                }
+            } else {
+                let moved = std::mem::replace(slot, MemoEntry::empty());
+                if self.policy == ArenaPolicy::CryptoWipeOnDrop {
+                    slot.scrub();
+                }
+                kept.push(moved);
+            }
+        }
+        if let Some(err) = first_err {
+            self.entries = kept;
+            self.rebuild_indices_in_place();
+            if self.entries.is_empty() {
+                self.heap_id = 0;
+            }
+            self.sync_usage_stats();
+            return Err(err);
         }
         if self.policy == ArenaPolicy::CryptoWipeOnDrop {
             scrub_u32_slice(&mut self.indices);
@@ -172,7 +208,7 @@ impl MemoArena {
         self.indices.clear();
         self.heap_id = 0;
         self.sync_usage_stats();
-        Ok(count)
+        Ok(released)
     }
 }
 

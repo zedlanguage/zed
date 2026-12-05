@@ -1,9 +1,11 @@
-//! Lock-free atomic slot table level and cooperative migration primitives for
+//! CAS-based atomic slot table level and cooperative migration primitives for
 //! [`super::ConcurrentMemoArena`] (`ConcurrentHashGrow`, `design/05-05 §4.2(3)`).
 
+use std::marker::PhantomData;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, compiler_fence};
 
+use crate::memo::concurrent::ConcurrentMemoArena;
 use crate::memo::{FactAddr, PromotedWord};
 use crate::word::Word;
 
@@ -18,11 +20,32 @@ pub(super) const SLOT_FROZEN_EMPTY: u8 = 3;
 pub(super) const SLOT_MIGRATING: u8 = 4;
 pub(super) const SLOT_MIGRATED: u8 = 5;
 
-/// Read-only hit returned from [`super::ConcurrentMemoArena::get`] and
+/// Read-only hit returned from [`super::ConcurrentMemoArena::get`],
+/// [`super::ConcurrentMemoArena::get_and_touch`], and
 /// [`super::ConcurrentMemoArena::insert_or_retire`].
+///
+/// Lifetime `'a` ties this handle to the borrowing [`ConcurrentMemoArena`] so
+/// Rust's borrow checker forbids calling [`ConcurrentMemoArena::release_all`]
+/// or dropping the arena while a returned hit is still live:
+///
+/// ```compile_fail
+/// use zed_rt::{ConcurrentMemoArena, FactAddr, PromotedWord, RtHeap};
+///
+/// fn hit_cannot_outlive_release(
+///     arena: &mut ConcurrentMemoArena,
+///     heap: &mut RtHeap,
+///     key: FactAddr,
+///     val: PromotedWord,
+/// ) {
+///     let _ = arena.insert(key, val, key, 1);
+///     let hit = arena.get(key);
+///     let _ = arena.release_all(heap);
+///     let _ = hit;
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConcurrentHit {
-    /// Cached raw runtime [`Word`] (valid for the arena's lifetime).
+pub struct ConcurrentHit<'a> {
+    /// Cached raw runtime [`Word`] (valid while the arena borrow `'a` lives).
     pub word: Word,
     /// Canonical BLAKE3 digest of the cached value.
     pub value_digest: FactAddr,
@@ -30,18 +53,37 @@ pub struct ConcurrentHit {
     pub epoch: u64,
     /// Last access epoch observed on this entry.
     pub last_accessed_epoch: u64,
+    _arena: PhantomData<&'a ConcurrentMemoArena>,
 }
 
-/// Outcome of a lock-free [`super::ConcurrentMemoArena::insert`].
+impl ConcurrentHit<'_> {
+    #[inline]
+    pub(super) const fn new(
+        word: Word,
+        value_digest: FactAddr,
+        epoch: u64,
+        last_accessed_epoch: u64,
+    ) -> Self {
+        Self {
+            word,
+            value_digest,
+            epoch,
+            last_accessed_epoch,
+            _arena: PhantomData,
+        }
+    }
+}
+
+/// Outcome of a CAS-based [`super::ConcurrentMemoArena::insert`].
 #[derive(Debug)]
-pub enum ConcurrentInsertOutcome {
+pub enum ConcurrentInsertOutcome<'a> {
     /// This worker won the slot and transferred ownership of `PromotedWord` into the arena.
     Inserted,
     /// Another worker already published `key`; returns the existing entry plus
     /// the caller's losing [`PromotedWord`] so zero RC handles leak.
     AlreadyPresent {
-        /// Existing published cache entry.
-        existing: ConcurrentHit,
+        /// Existing published cache entry tied to the arena borrow `'a`.
+        existing: ConcurrentHit<'a>,
         /// Uninserted handle returned back to caller for release or retirement.
         rejected: PromotedWord,
     },
@@ -121,7 +163,7 @@ impl AtomicSlot {
         ])
     }
 
-    pub(super) fn read_hit(&self) -> ConcurrentHit {
+    pub(super) fn read_hit(&self) -> ConcurrentHit<'_> {
         let word = Word {
             tag: self.word_tag.load(Ordering::Relaxed),
             payload: self.word_payload.load(Ordering::Relaxed),
@@ -132,12 +174,12 @@ impl AtomicSlot {
             self.val_digest[2].load(Ordering::Relaxed),
             self.val_digest[3].load(Ordering::Relaxed),
         ]);
-        ConcurrentHit {
+        ConcurrentHit::new(
             word,
             value_digest,
-            epoch: self.epoch.load(Ordering::Relaxed),
-            last_accessed_epoch: self.last_access.load(Ordering::Relaxed),
-        }
+            self.epoch.load(Ordering::Relaxed),
+            self.last_access.load(Ordering::SeqCst),
+        )
     }
 
     fn scrub(&self) {
@@ -177,7 +219,7 @@ impl TableLevel {
         self.slots.len()
     }
 
-    pub(super) fn insert_migrated(&self, key: FactAddr, hit: ConcurrentHit) {
+    pub(super) fn insert_migrated(&self, key: FactAddr, hit: ConcurrentHit<'_>) {
         let mask = self.cap() - 1;
         let kl = key.to_u64_lanes();
         let mut idx = (key.u64_prefix() as usize) & mask;
@@ -251,7 +293,7 @@ pub(super) fn migrate_single_slot(slot: &AtomicSlot, next_lvl: &TableLevel) {
                     .compare_exchange(
                         SLOT_PUBLISHED,
                         SLOT_MIGRATING,
-                        Ordering::AcqRel,
+                        Ordering::SeqCst,
                         Ordering::Acquire,
                     )
                     .is_ok()

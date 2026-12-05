@@ -1,5 +1,5 @@
 //! Cooperative `ConcurrentHashGrow` level initialization, budget reservation,
-//! lock-free slot insertion, and chunked migration for [`ConcurrentMemoArena`].
+//! CAS-based slot insertion, and chunked migration for [`ConcurrentMemoArena`].
 
 use std::sync::atomic::Ordering;
 
@@ -10,9 +10,9 @@ use crate::memo::concurrent_table::{
 };
 use crate::memo::{FactAddr, MemoError, PromotedWord};
 
-pub(super) enum LevelInsert {
+pub(super) enum LevelInsert<'a> {
     Inserted,
-    Duplicate(ConcurrentHit),
+    Duplicate(ConcurrentHit<'a>),
     NeedMigrate,
     Error(MemoError),
 }
@@ -79,12 +79,12 @@ impl ConcurrentMemoArena {
         }
     }
 
-    pub(super) fn probe_level_only(
-        &self,
-        table: &TableLevel,
+    pub(super) fn probe_level_only<'a>(
+        &'a self,
+        table: &'a TableLevel,
         key: FactAddr,
         kl: [u64; 4],
-    ) -> Option<ConcurrentHit> {
+    ) -> Option<ConcurrentHit<'a>> {
         let mask = table.cap() - 1;
         let mut idx = (key.u64_prefix() as usize) & mask;
         for _ in 0..table.cap() {
@@ -105,15 +105,15 @@ impl ConcurrentMemoArena {
         None
     }
 
-    pub(super) fn try_insert_in_level(
-        &self,
-        table: &TableLevel,
+    pub(super) fn try_insert_in_level<'a>(
+        &'a self,
+        table: &'a TableLevel,
         key: FactAddr,
         kl: [u64; 4],
         value: &PromotedWord,
         value_digest: FactAddr,
         epoch: u64,
-    ) -> LevelInsert {
+    ) -> LevelInsert<'a> {
         let mask = table.cap() - 1;
         let mut idx = (key.u64_prefix() as usize) & mask;
         for _ in 0..table.cap() {

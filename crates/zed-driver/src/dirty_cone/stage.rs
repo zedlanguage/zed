@@ -23,6 +23,9 @@ pub(super) struct StageEntry {
 pub(super) struct WaveCtx {
     pub(super) stamp: u64,
     pub(super) heap_q: WaveQueue,
+    pub(super) pending: Vec<ConeNodeId>,
+    pub(super) evict_scan: Vec<ConeNodeId>,
+    pub(super) updated_inputs: Vec<ConeNodeId>,
     pub(super) entries: Vec<StageEntry>,
     pub(super) touched_keys: Vec<FactAddr>,
     pub(super) new_inserts: usize,
@@ -39,6 +42,9 @@ impl WaveCtx {
         Self {
             stamp,
             heap_q: WaveQueue::new(),
+            pending: Vec::new(),
+            evict_scan: Vec::new(),
+            updated_inputs: Vec::new(),
             entries: Vec::new(),
             touched_keys: Vec::new(),
             new_inserts: 0,

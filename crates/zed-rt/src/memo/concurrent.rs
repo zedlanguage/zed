@@ -1,11 +1,13 @@
-//! Lock-free CAS growing concurrent `@memoizationArena` (`ConcurrentHashGrow`,
+//! CAS-based growing concurrent `@memoizationArena` (`ConcurrentHashGrow`,
 //! `design/05-05 §4.2(3)`).
 //!
 //! 100% safe Rust (`#![forbid(unsafe_code)]`) using power-of-two atomic slot
 //! levels stored in `[OnceLock<TableLevel>; MAX_LEVELS]` with a linearizable
 //! 6-state cooperative migration protocol, atomic RC promotion via
-//! [`PromotedWord`], zero read locks, and single-point boundary reclamation
-//! (`live_objects() == 0`).
+//! [`PromotedWord`], mutex-free read probing (readers may spin briefly while a
+//! slot is `SLOT_WRITING` or `SLOT_MIGRATING`; level initialization and
+//! duplicate retirement use internal `Mutex`es), and single-point boundary
+//! reclamation (`live_objects() == 0`).
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -20,12 +22,15 @@ use crate::memo::{
     ArenaPolicy, FactAddr, MemoEntryMeta, MemoError, MemoLimits, MemoStats, PromotedWord,
 };
 
-/// Thread-safe lock-free CAS growing `@memoizationArena` (`ConcurrentHashGrow`).
+/// Thread-safe CAS-based growing `@memoizationArena` (`ConcurrentHashGrow`).
 ///
 /// Supports concurrent multi-worker [`Self::get`] and [`Self::insert`] across
 /// threads (`&ConcurrentMemoArena` is `Sync`), cooperative resize migration,
 /// transitive atomic RC promotion via [`PromotedWord`], budget limits, and
 /// deterministic single-point boundary reclamation via [`Self::release_all`].
+/// Readers take no mutex on the probe path, though a reader may spin briefly
+/// while a concurrently targeted slot is being published or migrated; table
+/// level allocation and retired-duplicate storage use internal `Mutex`es.
 pub struct ConcurrentMemoArena {
     pub(super) levels: [OnceLock<TableLevel>; MAX_LEVELS],
     pub(super) init_lock: Mutex<()>,
@@ -142,19 +147,26 @@ impl ConcurrentMemoArena {
         }
     }
 
-    /// Lock-free, zero-allocation lookup for `key`.
+    /// Zero-allocation CAS-synchronized lookup for `key`.
+    ///
+    /// Readers take no mutex but may spin briefly if the probed slot is
+    /// currently being published.
     #[must_use]
-    pub fn get(&self, key: FactAddr) -> Option<ConcurrentHit> {
+    pub fn get(&self, key: FactAddr) -> Option<ConcurrentHit<'_>> {
         self.probe_read(key, None)
     }
 
-    /// Lock-free, zero-allocation lookup updating `last_accessed_epoch` on hit.
+    /// Zero-allocation CAS-synchronized lookup monotonically advancing
+    /// `last_accessed_epoch` via `fetch_max` on hit.
+    ///
+    /// Readers take no mutex but may spin briefly if the probed slot is
+    /// currently being published or migrated.
     #[must_use]
-    pub fn get_and_touch(&self, key: FactAddr, current_epoch: u64) -> Option<ConcurrentHit> {
+    pub fn get_and_touch(&self, key: FactAddr, current_epoch: u64) -> Option<ConcurrentHit<'_>> {
         self.probe_read(key, Some(current_epoch))
     }
 
-    fn probe_read(&self, key: FactAddr, touch_epoch: Option<u64>) -> Option<ConcurrentHit> {
+    fn probe_read(&self, key: FactAddr, touch_epoch: Option<u64>) -> Option<ConcurrentHit<'_>> {
         let kl = key.to_u64_lanes();
         let mut lvl = self.active_level.load(Ordering::Acquire);
         'levels: loop {
@@ -210,20 +222,20 @@ impl ConcurrentMemoArena {
 
     fn touch_or_forward(&self, slot: &AtomicSlot, mut st: u8, ep: u64, lvl: usize) -> bool {
         if st < SLOT_MIGRATING {
-            slot.last_access.store(ep, Ordering::Relaxed);
-            st = slot.state.load(Ordering::Acquire);
+            slot.last_access.fetch_max(ep, Ordering::SeqCst);
+            st = slot.state.load(Ordering::SeqCst);
             if st < SLOT_MIGRATING {
                 return false;
             }
         }
         while st == SLOT_MIGRATING {
             std::hint::spin_loop();
-            st = slot.state.load(Ordering::Acquire);
+            st = slot.state.load(Ordering::SeqCst);
         }
         st == SLOT_MIGRATED && lvl + 1 < MAX_LEVELS && self.levels[lvl + 1].get().is_some()
     }
 
-    /// Lock-free CAS insertion with cooperative `ConcurrentHashGrow` migration.
+    /// CAS-based insertion with cooperative `ConcurrentHashGrow` migration.
     ///
     /// Returns [`ConcurrentInsertOutcome::AlreadyPresent`] with `rejected` on
     /// duplicate key race, or `Err((value, err))` on budget/heap failure so
@@ -235,7 +247,7 @@ impl ConcurrentMemoArena {
         value: PromotedWord,
         value_digest: FactAddr,
         epoch: u64,
-    ) -> Result<ConcurrentInsertOutcome, (PromotedWord, MemoError)> {
+    ) -> Result<ConcurrentInsertOutcome<'_>, (PromotedWord, MemoError)> {
         if let Err(err) = self.check_heap_id_readonly(&value) {
             return Err((value, err));
         }
@@ -290,13 +302,8 @@ impl ConcurrentMemoArena {
         value: PromotedWord,
         value_digest: FactAddr,
         epoch: u64,
-    ) -> Result<ConcurrentHit, (PromotedWord, MemoError)> {
-        let hit_new = ConcurrentHit {
-            word: value.word,
-            value_digest,
-            epoch,
-            last_accessed_epoch: epoch,
-        };
+    ) -> Result<ConcurrentHit<'_>, (PromotedWord, MemoError)> {
+        let hit_new = ConcurrentHit::new(value.word, value_digest, epoch, epoch);
         match self.insert(key, value, value_digest, epoch)? {
             ConcurrentInsertOutcome::Inserted => Ok(hit_new),
             ConcurrentInsertOutcome::AlreadyPresent { existing, rejected } => {
@@ -376,13 +383,15 @@ impl ConcurrentMemoArena {
                 let st = slot.state.load(Ordering::Acquire);
                 if st == SLOT_PUBLISHED || st == SLOT_MIGRATING || st == SLOT_MIGRATED {
                     let word = slot.read_hit().word;
+                    slot.state.store(SLOT_EMPTY, Ordering::Release);
+                    let cur = self.entries.load(Ordering::Relaxed);
+                    self.entries.store(cur.saturating_sub(1), Ordering::Release);
                     heap.dec_rc_atomic_inner(word)?;
                     released += 1;
                 }
             }
         }
-        let retired = std::mem::take(retired_ref);
-        for dup in retired {
+        while let Some(dup) = retired_ref.pop() {
             heap.dec_rc_atomic_inner(dup.word)?;
         }
         if self.policy == ArenaPolicy::CryptoWipeOnDrop {

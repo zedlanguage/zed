@@ -11,7 +11,7 @@
 //!   `BytesExpectation::ExpectZero` `0 -> 0` B)** proving SCC-invariant context
 //!   factoring hashes invariant payloads once outside the lookup hot loop,
 //! - `concurrent_memo_arena_insert_hit_1024_to_8192`: `O(n)` (`<= 9.0x` work &
-//!   bytes, `MustAllocate`) for lock-free `ConcurrentHashGrow`,
+//!   bytes, `MustAllocate`) for CAS-based `ConcurrentHashGrow`,
 //! - Negative controls proving both quadratic work regression (`WorkLimitExceeded`)
 //!   and unexpected heap allocation (`UnexpectedAllocation`) fail cleanly.
 

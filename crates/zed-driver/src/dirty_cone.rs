@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod engine;
+mod evict;
 mod graph;
 mod replay;
 mod stage;
@@ -18,7 +19,9 @@ use zed_zir::{ValueId, VersionRank};
 
 pub use self::engine::DirtyConeEngine;
 pub use self::graph::DirtyConeGraph;
-pub use self::replay::{DirtyConeReplayLog, DirtyConeWaveRecord, ReplayVerifyReport};
+pub use self::replay::{
+    DirtyConeEvictionRecord, DirtyConeReplayLog, DirtyConeWaveRecord, ReplayVerifyReport,
+};
 
 /// Dense zero-based node handle inside a [`DirtyConeGraph`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

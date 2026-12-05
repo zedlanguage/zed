@@ -6,6 +6,7 @@
 
 use std::cmp::Reverse;
 
+use zed_hash::FastHashMap;
 use zed_rt::{
     ArenaPolicy, FactAddr, FactHasher, MemoArena, MemoError, MemoLimits, OwnedWord, RtHeap, WordRef,
 };
@@ -24,12 +25,18 @@ pub(super) type DynEval<'a> =
 /// Stateful incremental execution engine driving glitch-free, atomic dirty-cone
 /// waves over a validated [`DirtyConeGraph`] backed by [`MemoArena`].
 pub struct DirtyConeEngine {
-    graph: DirtyConeGraph,
-    arena: MemoArena,
+    pub(super) graph: DirtyConeGraph,
+    pub(super) arena: MemoArena,
     delta_stamp: Vec<u64>,
-    queued_stamp: Vec<u64>,
-    staged_stamp: Vec<u64>,
+    pub(super) queued_stamp: Vec<u64>,
+    pub(super) propagate_stamp: Vec<u64>,
+    pub(super) staged_stamp: Vec<u64>,
     staged_slot: Vec<usize>,
+    pub(super) evict_scan_stamp: Vec<u64>,
+    pub(super) active_scan_stamp: Vec<u64>,
+    pub(super) initialized: Vec<bool>,
+    initialized_count: usize,
+    pub(super) evicted_any: bool,
     wave_stamp: u64,
     stats: DirtyConeStats,
 }
@@ -62,8 +69,14 @@ impl DirtyConeEngine {
             arena: MemoArena::with_config(limits, policy),
             delta_stamp: vec![0u64; n],
             queued_stamp: vec![0u64; n],
+            propagate_stamp: vec![0u64; n],
             staged_stamp: vec![0u64; n],
             staged_slot: vec![0usize; n],
+            evict_scan_stamp: vec![0u64; n],
+            active_scan_stamp: vec![0u64; n],
+            initialized: vec![false; n],
+            initialized_count: 0,
+            evicted_any: false,
             wave_stamp: 0,
             stats,
         }
@@ -168,6 +181,7 @@ impl DirtyConeEngine {
             release_staged_entries(heap, ctx.entries);
             return Err(err);
         }
+        self.prequeue_evicted_cones(heap, &mut ctx);
         if let Err(err) = self.propagate_dirty_cone(heap, &mut ctx, eval) {
             release_staged_entries(heap, ctx.entries);
             return Err(err);
@@ -193,12 +207,17 @@ impl DirtyConeEngine {
 
     /// Evicts cached facts not touched since before `min_epoch`, reclaiming
     /// their [`OwnedWord`] handles cleanly on `heap`.
+    ///
+    /// Subsequent waves automatically recompute any evicted derived
+    /// predecessors or evicted descendants behind early-cutoff paths on demand.
     pub fn evict_older_than(
         &mut self,
         heap: &mut RtHeap,
         min_epoch: u64,
     ) -> Result<usize, DirtyConeError> {
-        Ok(self.arena.evict_older_than(heap, min_epoch)?)
+        let res = self.arena.evict_older_than(heap, min_epoch);
+        self.evicted_any = self.arena.len() < self.initialized_count;
+        Ok(res?)
     }
 
     /// Deterministic single-point teardown reclaiming every cached [`OwnedWord`]
@@ -206,6 +225,9 @@ impl DirtyConeEngine {
     /// resetting wave history so the engine can be cleanly reused.
     pub fn release_all(&mut self, heap: &mut RtHeap) -> Result<usize, DirtyConeError> {
         let released = self.arena.release_all(heap)?;
+        self.initialized.fill(false);
+        self.initialized_count = 0;
+        self.evicted_any = false;
         self.stats.last_epoch = None;
         Ok(released)
     }
@@ -231,6 +253,7 @@ impl DirtyConeEngine {
                 if self.graph.is_sink(id) {
                     ctx.output_digests.push((id, digest));
                 }
+                ctx.updated_inputs.push(id);
                 self.enqueue_succs(id, ctx);
             } else {
                 ctx.cutoff_nodes.push(id);
@@ -255,6 +278,9 @@ impl DirtyConeEngine {
                 ctx.calm_barriers_fired.push(u);
             }
             let (digest, updated) = self.stage_node_value(heap, u, new_val, ctx)?;
+            if self.propagate_stamp[u.index()] != ctx.stamp {
+                continue;
+            }
             if updated {
                 if self.graph.is_sink(u) {
                     ctx.output_digests.push((u, digest));
@@ -346,7 +372,15 @@ impl DirtyConeEngine {
                 release_staged_entries(heap, iter);
                 return Err(DirtyConeError::Memo(err));
             }
+            if entry.is_fresh {
+                let idx = entry.id.index();
+                if !self.initialized[idx] {
+                    self.initialized[idx] = true;
+                    self.initialized_count += 1;
+                }
+            }
         }
+        self.evicted_any = self.arena.len() < self.initialized_count;
         Ok(())
     }
 
@@ -380,17 +414,6 @@ impl DirtyConeEngine {
         Ok(())
     }
 
-    fn enqueue_succs(&mut self, src: ConeNodeId, ctx: &mut WaveCtx) {
-        for &dst in self.graph.succs(src) {
-            let idx = dst.index();
-            if self.queued_stamp[idx] != ctx.stamp {
-                self.queued_stamp[idx] = ctx.stamp;
-                let rank = self.graph.nodes()[idx].rank;
-                ctx.heap_q.push(Reverse((rank, dst)));
-            }
-        }
-    }
-
     fn eval_node(
         &mut self,
         heap: &mut RtHeap,
@@ -419,6 +442,17 @@ impl DirtyConeEngine {
             };
             match res {
                 Ok(owned) => pred_buf.push(owned),
+                Err(DirtyConeError::MissingInputValue { id: missing })
+                    if self.initialized[missing.index()]
+                        && !self.graph.preds(missing).is_empty() =>
+                {
+                    let mut memo = FastHashMap::default();
+                    let root = self
+                        .find_missing_input_root(heap, missing, ctx.stamp, &mut memo)
+                        .unwrap_or(missing);
+                    release_owned_vec(heap, pred_buf);
+                    return Err(DirtyConeError::MissingInputValue { id: root });
+                }
                 Err(err) => {
                     release_owned_vec(heap, pred_buf);
                     return Err(err);

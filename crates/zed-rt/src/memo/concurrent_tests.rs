@@ -69,12 +69,7 @@ fn whitebox_mid_migration_probe_touch_and_need_migrate_paths() {
         let k_only_l1 = key_for(999);
         t1.insert_migrated(
             k_only_l1,
-            ConcurrentHit {
-                word: Word::int(999),
-                value_digest: k_only_l1,
-                epoch: 5,
-                last_accessed_epoch: 5,
-            },
+            ConcurrentHit::new(Word::int(999), k_only_l1, 5, 5),
         );
         // While `active_level` is still 0, probing `k_only_l1` sees frozen/migrated slots and finds it in `levels[1]`.
         let found = arena.get(k_only_l1);
@@ -209,30 +204,14 @@ fn whitebox_slot_writing_spin_wait_and_active_level_advance() {
                 std::thread::sleep(Duration::from_millis(2));
                 t1.slots[idx2].write_entry(k2, Word::int(43), k2, 1, 1);
             });
-            t1.insert_migrated(
-                k2,
-                ConcurrentHit {
-                    word: Word::int(43),
-                    value_digest: k2,
-                    epoch: 1,
-                    last_accessed_epoch: 1,
-                },
-            );
+            t1.insert_migrated(k2, ConcurrentHit::new(Word::int(43), k2, 1, 1));
         });
 
         // Test `probe_read` observing `active_level` advance (`next_active > lvl`).
         let k3 = key_for(44);
         let idx3 = (k3.u64_prefix() as usize) & (t0.cap() - 1);
         t0.slots[idx3].state.store(SLOT_WRITING, Ordering::Release);
-        t1.insert_migrated(
-            k3,
-            ConcurrentHit {
-                word: Word::int(44),
-                value_digest: k3,
-                epoch: 1,
-                last_accessed_epoch: 1,
-            },
-        );
+        t1.insert_migrated(k3, ConcurrentHit::new(Word::int(44), k3, 1, 1));
         std::thread::scope(|s| {
             s.spawn(|| {
                 std::thread::sleep(Duration::from_millis(2));
@@ -548,4 +527,120 @@ fn whitebox_inplace_scrub_migrating_touch_and_cross_heap_slot_rollback() {
     }
     assert_eq!(heap_a.live_objects(), 0);
     assert_eq!(heap_b.live_objects(), 0);
+}
+
+#[test]
+fn whitebox_l2_concurrent_release_all_error_retry() {
+    let mut heap = RtHeap::new();
+    let bad_word = Word {
+        tag: tag::HEAP_PTR,
+        payload: 0,
+    };
+    let mut c_arena =
+        ConcurrentMemoArena::with_config(MemoLimits::unbounded(), ArenaPolicy::CryptoWipeOnDrop);
+    if let (Ok(s1), Ok(s2), Ok(s3)) = (
+        heap.alloc_rope_str_owned("c-slot-good"),
+        heap.alloc_rope_str_owned("c-ret-good"),
+        heap.alloc_rope_str_owned("c-slot-good-2"),
+    ) && let (Ok(p1), Ok(p2), Ok(p3)) = (
+        PromotedWord::promote(&mut heap, s1),
+        PromotedWord::promote(&mut heap, s2),
+        PromotedWord::promote(&mut heap, s3),
+    ) {
+        assert!(c_arena.insert(key_for(1), p1, key_for(1), 1).is_ok());
+        assert!(c_arena.insert(key_for(2), p3, key_for(2), 1).is_ok());
+        assert!(c_arena.retire_duplicate(p2).is_ok());
+        if let Some(t0) = c_arena.levels[0].get() {
+            let kb = key_for(99);
+            let mut idxb = (kb.u64_prefix() as usize) & (t0.cap() - 1);
+            while t0.slots[idxb].state.load(Ordering::Acquire) != SLOT_EMPTY {
+                idxb = (idxb + 1) & (t0.cap() - 1);
+            }
+            t0.slots[idxb].write_entry(kb, bad_word, kb, 1, 1);
+            c_arena.entries.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Ok(mut guard) = c_arena.retired.lock() {
+            guard.push(PromotedWord {
+                word: bad_word,
+                heap_id: heap.heap_id(),
+            });
+        }
+        assert!(c_arena.release_all(&mut heap).is_err());
+        assert!(c_arena.release_all(&mut heap).is_err());
+        assert!(c_arena.release_all(&mut heap).is_ok());
+        assert!(c_arena.is_empty());
+    }
+    assert_eq!(heap.live_objects(), 0);
+}
+
+#[test]
+fn whitebox_l3_memo_arena_evict_and_release_error_recovery() {
+    let mut heap = RtHeap::new();
+    let bad_word = Word {
+        tag: tag::HEAP_PTR,
+        payload: 0,
+    };
+    let mut seq =
+        crate::memo::MemoArena::with_config(MemoLimits::unbounded(), ArenaPolicy::CryptoWipeOnDrop);
+    if let (Ok(v1), Ok(v2), Ok(v3)) = (
+        heap.alloc_rope_str_owned("seq-keep"),
+        heap.alloc_rope_str_owned("seq-after-bad"),
+        heap.alloc_rope_str_owned("seq-evict-ok"),
+    ) {
+        assert!(seq.insert(&heap, key_for(10), v3, 1).is_ok());
+        assert!(
+            seq.insert(&heap, key_for(11), crate::owned::OwnedWord::int(0), 2)
+                .is_ok()
+        );
+        assert!(seq.insert(&heap, key_for(12), v1, 100).is_ok());
+        assert!(seq.insert(&heap, key_for(13), v2, 3).is_ok());
+        seq.entries[1].value = crate::owned::OwnedWord {
+            word: bad_word,
+            heap_id: heap.heap_id(),
+            _not_send_sync: std::marker::PhantomData,
+        };
+        assert!(seq.evict_older_than(&mut heap, 50).is_err());
+        assert!(seq.get_ref(&heap, key_for(10)).ok().flatten().is_none());
+        assert!(seq.get_ref(&heap, key_for(11)).ok().flatten().is_none());
+        assert!(seq.get_ref(&heap, key_for(12)).ok().flatten().is_some());
+        assert!(seq.get_ref(&heap, key_for(13)).ok().flatten().is_some());
+        assert_eq!(seq.len(), 2);
+        assert_eq!(seq.evict_older_than(&mut heap, 50), Ok(1));
+        assert_eq!(seq.release_all(&mut heap), Ok(1));
+    }
+    let mut seq2 =
+        crate::memo::MemoArena::with_config(MemoLimits::unbounded(), ArenaPolicy::CryptoWipeOnDrop);
+    if let (Ok(u1), Ok(u2)) = (
+        heap.alloc_rope_str_owned("r-ok-1"),
+        heap.alloc_rope_str_owned("r-ok-2"),
+    ) {
+        assert!(seq2.insert(&heap, key_for(20), u1, 1).is_ok());
+        assert!(
+            seq2.insert(&heap, key_for(21), crate::owned::OwnedWord::int(0), 2)
+                .is_ok()
+        );
+        assert!(seq2.insert(&heap, key_for(22), u2, 3).is_ok());
+        seq2.entries[1].value = crate::owned::OwnedWord {
+            word: bad_word,
+            heap_id: heap.heap_id(),
+            _not_send_sync: std::marker::PhantomData,
+        };
+        assert!(seq2.release_all(&mut heap).is_err());
+        assert_eq!(seq2.len(), 1);
+        assert!(seq2.get_ref(&heap, key_for(22)).ok().flatten().is_some());
+        assert_eq!(seq2.release_all(&mut heap), Ok(1));
+    }
+    let mut seq3 = crate::memo::MemoArena::new();
+    assert!(
+        seq3.insert(&heap, key_for(30), crate::owned::OwnedWord::int(0), 1)
+            .is_ok()
+    );
+    seq3.entries[0].value = crate::owned::OwnedWord {
+        word: bad_word,
+        heap_id: heap.heap_id(),
+        _not_send_sync: std::marker::PhantomData,
+    };
+    assert!(seq3.release_all(&mut heap).is_err());
+    assert!(seq3.is_empty());
+    assert_eq!(heap.live_objects(), 0);
 }

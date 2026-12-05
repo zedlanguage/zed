@@ -1,4 +1,4 @@
-//! Multi-threaded lock-free `ConcurrentMemoArena` (`ConcurrentHashGrow`),
+//! Multi-threaded CAS-based `ConcurrentMemoArena` (`ConcurrentHashGrow`),
 //! atomic RC promotion (`PromotedWord`), cooperative migration, budget caps,
 //! `@cryptosafe` wipe, and zero-leak boundary teardown tests (`R5-02b/fact-cache`).
 
@@ -324,7 +324,7 @@ fn concurrent_arena_8_thread_cooperative_hash_grow_zero_leak_stress() -> TestRes
                             assert!(arena_ref.retire_duplicate(rejected).is_ok());
                         }
                     }
-                    // Concurrent lock-free read + touch during active resize migrations.
+                    // Concurrent CAS-synchronized read + touch during active resize migrations.
                     let hit = arena_ref.get_and_touch(key, epoch + 100);
                     assert!(
                         hit.is_some(),
@@ -488,5 +488,127 @@ fn concurrent_arena_cross_heap_retire_tight_budget_and_unpoisoned_empty_heap() -
 
     assert_eq!(heap_a.live_objects(), 0);
     assert_eq!(heap_b.live_objects(), 0);
+    Ok(())
+}
+
+/// `#1077` (`R5-U11`): `get_and_touch` MUST monotonically advance `last_access`
+/// via `SeqCst` `fetch_max` (never regressing to an older epoch) and NEVER drop
+/// touched epochs across concurrent `ConcurrentHashGrow` table migrations.
+#[test]
+fn concurrent_touch_monotonic_and_preserved_across_migrations() -> TestResult {
+    let mut heap = RtHeap::new();
+    let mut arena = ConcurrentMemoArena::with_initial_capacity(
+        16,
+        MemoLimits::unbounded(),
+        ArenaPolicy::Standard,
+    );
+
+    // 1. Monotonicity: touching with an older epoch must never regress `last_accessed_epoch`.
+    let k_mono = key_for(777_001);
+    let s_mono = heap.alloc_rope_str_owned("mono-epoch")?;
+    let d_mono = FactHasher::hash_word(&heap, s_mono.as_ref(&heap)?)?;
+    let p_mono = PromotedWord::promote(&mut heap, s_mono).map_err(|(_, e)| e)?;
+    arena
+        .insert(k_mono, p_mono, d_mono, 10)
+        .map_err(|(_, e)| e)?;
+    assert_eq!(
+        arena
+            .get_and_touch(k_mono, 500)
+            .ok_or("missing k_mono")?
+            .last_accessed_epoch,
+        500
+    );
+    assert_eq!(
+        arena
+            .get_and_touch(k_mono, 100)
+            .ok_or("missing k_mono")?
+            .last_accessed_epoch,
+        500
+    );
+    assert_eq!(
+        arena
+            .get(k_mono)
+            .ok_or("missing k_mono")?
+            .last_accessed_epoch,
+        500
+    );
+
+    // 2. Concurrent touches racing against repeated table-growth migrations (16 -> 512).
+    const PINNED: usize = 32;
+    const TOUCH_ROUNDS: u64 = 256;
+    const WRITER_THREADS: usize = 4;
+    const INSERTS_PER_WRITER: usize = 128;
+
+    let mut pinned_keys = Vec::with_capacity(PINNED);
+    for i in 0..PINNED {
+        let k = key_for(800_000 + i as u64);
+        let p = PromotedWord::from_scalar(Word::int(i as i64))?;
+        arena
+            .insert(k, p, digest_for(i as u64), 1)
+            .map_err(|(_, e)| e)?;
+        pinned_keys.push(k);
+    }
+
+    let bar = Barrier::new(WRITER_THREADS + 2);
+    std::thread::scope(|scope| {
+        for wid in 0..WRITER_THREADS {
+            let a = &arena;
+            let b = &bar;
+            scope.spawn(move || {
+                b.wait();
+                for j in 0..INSERTS_PER_WRITER {
+                    let id = 900_000 + (wid * INSERTS_PER_WRITER + j) as u64;
+                    let k = key_for(id);
+                    if let Ok(p) = PromotedWord::from_scalar(Word::int(id as i64)) {
+                        let _ = a.insert(k, p, digest_for(id), 2);
+                    }
+                }
+            });
+        }
+        {
+            let a = &arena;
+            let b = &bar;
+            let keys = &pinned_keys;
+            scope.spawn(move || {
+                b.wait();
+                for step in 1..=TOUCH_ROUNDS {
+                    let ep = 10_000 + step;
+                    for &k in keys {
+                        let hit = a.get_and_touch(k, ep);
+                        assert!(hit.is_some(), "pinned key disappeared during migration");
+                        if let Some(h) = hit {
+                            assert!(h.last_accessed_epoch >= ep);
+                        }
+                    }
+                }
+            });
+        }
+        {
+            let a = &arena;
+            let b = &bar;
+            let keys = &pinned_keys;
+            scope.spawn(move || {
+                b.wait();
+                for step in 1..=TOUCH_ROUNDS {
+                    let ep = 5_000 + (TOUCH_ROUNDS - step);
+                    for &k in keys {
+                        assert!(a.get_and_touch(k, ep).is_some());
+                    }
+                }
+            });
+        }
+    });
+
+    assert!(arena.capacity() >= 512);
+    let expected_max = 10_000 + TOUCH_ROUNDS;
+    for &k in &pinned_keys {
+        let hit = arena.get(k).ok_or("pinned key missing after migration")?;
+        assert_eq!(hit.last_accessed_epoch, expected_max);
+    }
+    assert_eq!(
+        arena.release_all(&mut heap)?,
+        1 + PINNED + WRITER_THREADS * INSERTS_PER_WRITER
+    );
+    assert_eq!(heap.live_objects(), 0);
     Ok(())
 }

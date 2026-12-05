@@ -12,10 +12,11 @@
 //!   early cutoff, epoch eviction, memory-budget caps ([`MemoLimits`]),
 //!   optional `@cryptosafe` byte wiping ([`ArenaPolicy::CryptoWipeOnDrop`]),
 //!   and deterministic single-point boundary reclamation (`live_objects() == 0`).
-//! - [`ConcurrentMemoArena`]: 100% safe-Rust lock-free CAS growing table
-//!   (`ConcurrentHashGrow`) with cooperative multi-worker migration, transitive
-//!   atomic RC promotion ([`PromotedWord`]), zero data races, and single-point
-//!   arena teardown (`live_objects() == 0`).
+//! - [`ConcurrentMemoArena`]: 100% safe-Rust CAS-based growing table
+//!   (`ConcurrentHashGrow`) with cooperative multi-worker migration (readers
+//!   avoid read-path mutexes but may spin briefly on concurrent slot write or
+//!   migration), transitive atomic RC promotion ([`PromotedWord`]), zero data
+//!   races, and single-point arena teardown (`live_objects() == 0`).
 
 #![forbid(unsafe_code)]
 
