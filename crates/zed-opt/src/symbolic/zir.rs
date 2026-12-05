@@ -1,0 +1,230 @@
+//! Iterative lifting from pure numeric/Boolean RVSDG ZIR regions into
+//! hash-consed [`SymArena`] DAGs (`§9.1`).
+
+use zed_hash::FastHashMap;
+use zed_zir::{
+    ConstVal, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
+};
+
+use super::arena::SymArena;
+use super::{BinderAssumptions, BinderSpec, SymCarrier, SymId, SymRefusal};
+
+/// Output of lifting a single-result pure ZIR region into [`SymArena`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZirSymBundle {
+    /// Root symbolic expression handle inside the [`SymArena`].
+    pub expr: SymId,
+    /// Positional binder assumptions extracted from region parameter [`zed_zir::EdgeFact`]s.
+    pub assumptions: BinderAssumptions,
+    /// Scalar carrier of the region's result value.
+    pub result_carrier: SymCarrier,
+}
+
+/// Lifts the pure single-result numeric/Boolean subgraph of `region` into `arena`.
+pub fn from_zir_region(
+    module: &ZirModule,
+    region: RegionId,
+    arena: &mut SymArena,
+) -> Result<ZirSymBundle, SymRefusal> {
+    let reg = module
+        .regions
+        .get(region)
+        .ok_or(SymRefusal::UnsupportedZirRegion {
+            region,
+            reason: "region out of bounds",
+        })?;
+    if reg.results.len() != 1 {
+        return Err(SymRefusal::UnsupportedZirRegion {
+            region,
+            reason: "symbolic lift requires exactly one region result",
+        });
+    }
+    let mut assumptions = BinderAssumptions::new();
+    for &pvid in &reg.params {
+        let fact = module.edge_fact(pvid).cloned().unwrap_or_default();
+        let (carrier, may_fail) =
+            extract_param_carrier(&fact.ty).ok_or(SymRefusal::UnsupportedZirRegion {
+                region,
+                reason: "parameter type is outside numeric/Boolean scalar carriers",
+            })?;
+        let mut spec = BinderSpec::new(carrier).with_may_fail(may_fail);
+        if let Some(dom) = fact.domain {
+            spec = spec.with_domain(dom);
+        }
+        if let Some(name) = module.values.get(pvid).and_then(|v| v.name) {
+            spec = spec.with_name_hint(name);
+        }
+        assumptions.push(spec);
+    }
+
+    let root_vid = reg.results[0];
+    let expr = lift_value_dag(module, region, root_vid, &assumptions, arena)?;
+    let result_carrier = arena.carrier(expr).unwrap_or(SymCarrier::Int);
+    Ok(ZirSymBundle {
+        expr,
+        assumptions,
+        result_carrier,
+    })
+}
+
+fn extract_param_carrier(ty: &ZirType) -> Option<(SymCarrier, bool)> {
+    if let Some(c) = SymCarrier::from_zir_type(ty) {
+        return Some((c, false));
+    }
+    if let ZirType::Union(arms) = ty {
+        let mut scalar: Option<SymCarrier> = None;
+        let mut saw_atom = false;
+        for arm in arms {
+            match arm {
+                ZirType::Atom(_) => saw_atom = true,
+                other => {
+                    let c = SymCarrier::from_zir_type(other)?;
+                    if scalar.is_some_and(|prev| prev != c) {
+                        return None;
+                    }
+                    scalar = Some(c);
+                }
+            }
+        }
+        return scalar.map(|c| (c, saw_atom));
+    }
+    None
+}
+
+fn lift_value_dag(
+    module: &ZirModule,
+    region: RegionId,
+    root: ValueId,
+    assumptions: &BinderAssumptions,
+    arena: &mut SymArena,
+) -> Result<SymId, SymRefusal> {
+    let mut state: FastHashMap<ValueId, bool> = FastHashMap::default();
+    let mut stack = vec![(root, false)];
+    let mut lifted: FastHashMap<ValueId, SymId> = FastHashMap::default();
+
+    while let Some((vid, ready)) = stack.pop() {
+        if ready {
+            let sym = lift_single_value(module, region, vid, assumptions, &lifted, arena)?;
+            lifted.insert(vid, sym);
+            continue;
+        }
+        if state.insert(vid, true).is_some() {
+            continue;
+        }
+        stack.push((vid, true));
+        if let Some(vdef) = module.values.get(vid)
+            && let ValueOrigin::NodeOutput { node, .. } = vdef.origin
+            && let Some(inputs) = module.node_inputs(node)
+        {
+            for &inp in inputs.iter().rev() {
+                stack.push((inp, false));
+            }
+        }
+    }
+    Ok(lifted.remove(&root).unwrap_or(SymId(0)))
+}
+
+fn lift_single_value(
+    module: &ZirModule,
+    region: RegionId,
+    vid: ValueId,
+    assumptions: &BinderAssumptions,
+    lifted: &FastHashMap<ValueId, SymId>,
+    arena: &mut SymArena,
+) -> Result<SymId, SymRefusal> {
+    let fact = module.edge_fact(vid).cloned().unwrap_or_default();
+    if fact.purity != Purity::Pure {
+        return Err(SymRefusal::UnsupportedZirRegion {
+            region,
+            reason: "impure value cannot enter pure symbolic algebra",
+        });
+    }
+    match module.values.get(vid).map(|v| v.origin) {
+        Some(ValueOrigin::RegionParam { region: pr, index }) if pr == region => {
+            let carrier = assumptions
+                .get(index)
+                .map_or(SymCarrier::Int, |s| s.carrier);
+            Ok(arena.var(index, carrier))
+        }
+        Some(ValueOrigin::NodeOutput { node, .. }) => {
+            lift_node(module, region, node, &fact.ty, lifted, arena)
+        }
+        _ => Err(SymRefusal::UnsupportedZirRegion {
+            region,
+            reason: "captured outer-region or invalid value handle",
+        }),
+    }
+}
+
+fn lift_node(
+    module: &ZirModule,
+    region: RegionId,
+    nid: NodeId,
+    out_ty: &ZirType,
+    lifted: &FastHashMap<ValueId, SymId>,
+    arena: &mut SymArena,
+) -> Result<SymId, SymRefusal> {
+    let Some(node) = module.nodes.get(nid).filter(|n| n.region == region) else {
+        return Err(SymRefusal::UnsupportedZirNode {
+            node: nid,
+            reason: "node missing or belongs to a different region",
+        });
+    };
+    let inputs = module.node_inputs(nid).unwrap_or(&[]);
+    match node.kind {
+        NodeKind::LoadParam { index } => {
+            let (carrier, _) =
+                extract_param_carrier(out_ty).ok_or(SymRefusal::UnsupportedZirNode {
+                    node: nid,
+                    reason: "unsupported LoadParam carrier",
+                })?;
+            Ok(arena.var(index, carrier))
+        }
+        NodeKind::Const(cid) => match module.consts.get(cid) {
+            Some(ConstVal::Int(n)) => Ok(arena.int(n.clone())),
+            Some(ConstVal::Rat(r)) => Ok(arena.rat(r.clone())),
+            Some(ConstVal::F64(f)) => Ok(arena.f64(*f)),
+            Some(ConstVal::F32(f)) => Ok(arena.f32(*f)),
+            Some(ConstVal::Bool(b)) => Ok(arena.bool(*b)),
+            _ => Err(SymRefusal::UnsupportedZirNode {
+                node: nid,
+                reason: "non-numeric/non-Boolean constant",
+            }),
+        },
+        NodeKind::Prim(op) => lift_prim_op(nid, op, inputs, lifted, arena),
+        _ => Err(SymRefusal::UnsupportedZirNode {
+            node: nid,
+            reason: "control/port node outside pure symbolic fragment",
+        }),
+    }
+}
+
+fn lift_prim_op(
+    nid: NodeId,
+    op: PrimOp,
+    inputs: &[ValueId],
+    lifted: &FastHashMap<ValueId, SymId>,
+    arena: &mut SymArena,
+) -> Result<SymId, SymRefusal> {
+    let args: Vec<SymId> = inputs
+        .iter()
+        .filter_map(|vid| lifted.get(vid).copied())
+        .collect();
+    match (op, args.as_slice()) {
+        (PrimOp::Neg, &[a]) => Ok(arena.neg(a)),
+        (PrimOp::Add, &[a, b]) => Ok(arena.add(a, b)),
+        (PrimOp::Sub, &[a, b]) => Ok(arena.sub(a, b)),
+        (PrimOp::Mul, &[a, b]) => Ok(arena.mul(a, b)),
+        (PrimOp::Div, &[a, b]) => Ok(arena.div(a, b)),
+        (PrimOp::Mod, &[a, b]) => Ok(arena.rem(a, b)),
+        (PrimOp::Pow, &[a, b]) => Ok(arena.pow(a, b)),
+        (PrimOp::Not | PrimOp::BitNot, &[a]) => Ok(arena.not(a)),
+        (PrimOp::And | PrimOp::BitAnd, &[a, b]) => Ok(arena.and(a, b)),
+        (PrimOp::Or | PrimOp::BitOr, &[a, b]) => Ok(arena.or(a, b)),
+        (PrimOp::Xor | PrimOp::BitXor, &[a, b]) => Ok(arena.xor(a, b)),
+        _ => Err(SymRefusal::UnsupportedZirNode {
+            node: nid,
+            reason: "primitive op outside symbolic fragment",
+        }),
+    }
+}

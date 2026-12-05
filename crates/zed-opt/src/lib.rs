@@ -39,6 +39,8 @@ pub mod rec_fuse;
 pub mod reuse;
 /// `O(V + E)` DBSP push-pull stream fusion, shared indexed `Arrangement` CSE, and parity evaluator (`R5-02a/stream-fuse`).
 pub mod stream_fuse;
+/// Canonical symbolic expression algebra, graded-lex polynomial normalization, differentiation, and Boolean normal forms (`R6-02b/sym-expr`).
+pub mod symbolic;
 
 pub use converge::{
     CONVERGE_CERT_TAG, ConvergeCert, ConvergeConfig, ConvergeError, ConvergeKind, ConvergeResult,
@@ -84,6 +86,13 @@ pub use stream_fuse::{
     StreamEvalStats, StreamFuseConfig, StreamFuseError, StreamFuseResult, StreamFuseStats,
     StreamParityReport, StreamPlanExecutor, StreamRow, StreamValue, canonicalize_rows,
     eval_fused_push_pull_fold_zero_alloc, optimize_stream_plan, verify_stream_fuse_parity,
+};
+pub use symbolic::{
+    AlgebraLaws, BinderAssumptions, BinderSpec, MAX_EXACT_POW_BITS, Monomial, Poly, SemanticChange,
+    SymArena, SymCarrier, SymId, SymNode, SymRefusal, SymRewriteRule, SymRewriteStep,
+    SymRewriteTrace, SymTransformResult, WorkBudget, ZirSymBundle, anf, cnf, collect, derivative,
+    dnf, domain_excludes_zero, domain_proves_nonzero, expand, from_zir_region, nnf, simplify,
+    to_zir_region,
 };
 
 use thiserror::Error;
