@@ -5,8 +5,9 @@ use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{BindTarget, Decl, DeclId, ExprId, Param};
 use zed_types::TypeNode;
-use zed_zir::{FuncId, ParamSpec, RegionKind};
+use zed_zir::{EdgeFact, FuncId, ParamSpec, RegionKind, ZirType};
 
+use crate::elab::block_elab::{is_implicit_exit0_main, wrap_zir_implicit_exit0_main};
 use crate::elab::lower_expr::lower_expr_iter;
 use crate::elab::lower_expr_step::{FuncMeta, TopBindInfo, ZirLowerer};
 use crate::elab::lower_ty::lower_type_to_edge_fact;
@@ -30,12 +31,29 @@ pub(crate) fn register_top_decls(
                 local,
                 name,
                 params,
+                ret_ty,
                 body,
                 ..
             } => {
                 if let Some(def_id) = ctx.resolved.decl_def(decl_id) {
-                    let fid =
-                        register_callable(ctx, def_id, *name, params, false, !*local, *body, span)?;
+                    let implicit_exit0 = is_implicit_exit0_main(
+                        ctx.typed,
+                        ctx.interner,
+                        *name,
+                        ret_ty.is_some(),
+                        *body,
+                    );
+                    let fid = register_callable(
+                        ctx,
+                        def_id,
+                        *name,
+                        params,
+                        false,
+                        !*local,
+                        implicit_exit0,
+                        *body,
+                        span,
+                    )?;
                     if Some(*name) == main_sym || entry_candidate.is_none() {
                         entry_candidate = Some(fid);
                     }
@@ -49,8 +67,9 @@ pub(crate) fn register_top_decls(
                 ..
             } => {
                 if let Some(def_id) = ctx.resolved.decl_def(decl_id) {
-                    let fid =
-                        register_callable(ctx, def_id, *name, params, true, !*local, *body, span)?;
+                    let fid = register_callable(
+                        ctx, def_id, *name, params, true, !*local, false, *body, span,
+                    )?;
                     if entry_candidate.is_none() {
                         entry_candidate = Some(fid);
                     }
@@ -79,6 +98,7 @@ fn register_callable(
     params: &[Param],
     is_method: bool,
     exported: bool,
+    implicit_exit0: bool,
     body_expr: ExprId,
     span: Span,
 ) -> Result<FuncId, ElabError> {
@@ -108,7 +128,11 @@ fn register_callable(
         specs.push(ParamSpec::named(p.name, pf.clone()));
         param_facts.push(pf);
     }
-    let ret_fact = lower_type_to_edge_fact(&ctx.typed.arena, ret_ty);
+    let ret_fact = if implicit_exit0 {
+        EdgeFact::typed(ZirType::Int)
+    } else {
+        lower_type_to_edge_fact(&ctx.typed.arena, ret_ty)
+    };
     let (body_rid, param_vids) = ctx.create_region(RegionKind::Function, &specs);
     let func_id = ctx.add_function(name, body_rid, exported, span);
     let _ = ctx.func_ids.insert(def_id, func_id);
@@ -181,9 +205,25 @@ pub(crate) fn lower_registered_decls(
     for &raw_id in top_decls {
         let decl_id = unwrap_annotated(ctx.ast, raw_id);
         match ctx.ast.decl(decl_id) {
-            Some(Decl::Function { .. } | Decl::Method { .. }) => {
+            Some(Decl::Function {
+                name, ret_ty, body, ..
+            }) => {
                 if let Some(def_id) = ctx.resolved.decl_def(decl_id) {
-                    lower_callable_body(ctx, def_id)?;
+                    let exit0 = is_implicit_exit0_main(
+                        ctx.typed,
+                        ctx.interner,
+                        *name,
+                        ret_ty.is_some(),
+                        *body,
+                    );
+                    let span = ctx.ast.decl_span(decl_id).unwrap_or_else(Span::synthetic);
+                    lower_callable_body(ctx, def_id, exit0, span)?;
+                }
+            }
+            Some(Decl::Method { .. }) => {
+                if let Some(def_id) = ctx.resolved.decl_def(decl_id) {
+                    let span = ctx.ast.decl_span(decl_id).unwrap_or_else(Span::synthetic);
+                    lower_callable_body(ctx, def_id, false, span)?;
                 }
             }
             Some(Decl::Expr(e)) => top_exprs.push(*e),
@@ -206,7 +246,12 @@ pub(crate) fn lower_registered_decls(
     Ok(())
 }
 
-fn lower_callable_body(ctx: &mut ZirLowerer<'_>, def_id: DefId) -> Result<(), ElabError> {
+fn lower_callable_body(
+    ctx: &mut ZirLowerer<'_>,
+    def_id: DefId,
+    implicit_exit0: bool,
+    span: Span,
+) -> Result<(), ElabError> {
     let (body_rid, param_vids, ast_params, is_method, body_expr) = {
         let Some(meta) = ctx.func_meta.get(&def_id) else {
             return Ok(());
@@ -235,7 +280,12 @@ fn lower_callable_body(ctx: &mut ZirLowerer<'_>, def_id: DefId) -> Result<(), El
             ctx.bind_local(p_def, Some(p.name), p_vid);
         }
     }
-    let result_val = lower_expr_iter(ctx, body_expr)?;
+    let raw_val = lower_expr_iter(ctx, body_expr)?;
+    let result_val = if implicit_exit0 {
+        wrap_zir_implicit_exit0_main(ctx, body_expr, raw_val, span)
+    } else {
+        raw_val
+    };
     ctx.set_region_results(body_rid, &[result_val]);
     ctx.this_val = None;
     ctx.rollback_scope(mark);
@@ -259,6 +309,6 @@ mod tests {
         decls.push(DeclId(999_999));
         assert!(register_top_decls(&mut ctx, &decls).is_ok());
         assert!(lower_registered_decls(&mut ctx, &decls).is_ok());
-        assert!(lower_callable_body(&mut ctx, DefId(999_999)).is_ok());
+        assert!(lower_callable_body(&mut ctx, DefId(999_999), false, Span::synthetic()).is_ok());
     }
 }

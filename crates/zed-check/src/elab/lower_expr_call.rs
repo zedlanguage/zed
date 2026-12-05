@@ -366,6 +366,16 @@ fn emit_prelude_call(
             Ok(ctx.emit_prim(ctx.cur_region, PrimOp::ArrayLen, &[*x], ret_fact, span))
         }
         ("int" | "f64" | "f32" | "Utf8String", [x]) if identity_ok => Ok(*x),
+        ("print" | "println" | "eprint" | "eprintln", [_])
+            if !ctx.typed.blocks.block_forms.is_empty() =>
+        {
+            Ok(ctx.emit_const(
+                ctx.cur_region,
+                ConstVal::Unit,
+                EdgeFact::typed(ZirType::Unit),
+                span,
+            ))
+        }
         ("min" | "max", [a, b]) => {
             let op = if text == "min" {
                 PrimOp::Lt

@@ -18,13 +18,14 @@ use zed_zir::{
     ZirType,
 };
 
+use crate::elab::block_elab::TypeFactCache;
 use crate::elab::block_plan::{BlockStmtSlice, BranchSpec};
 use crate::elab::lower_expr_coll::CollStep;
 use crate::elab::lower_expr_record::RecordStep;
 use crate::elab::lower_local_decl::LocalFuncStep;
 use crate::elab::lower_r3_ops::R3Step;
 use crate::elab::lower_remap::RemapStep;
-use crate::elab::lower_ty::{lower_type_to_edge_fact, parse_rat_lit, unescape_string_lit};
+use crate::elab::lower_ty::{parse_rat_lit, unescape_string_lit};
 use crate::elab::{ArgSource, CaptureScratch, ElabError, build_binder_index};
 use crate::env::TypedUnit;
 use crate::lit::{parse_float_lexeme, parse_int_lexeme};
@@ -188,7 +189,9 @@ pub(crate) enum LowerStep {
     },
     PopDiscard,
     FinishBlock {
+        block_expr: ExprId,
         has_result: bool,
+        fact: EdgeFact,
         mark: ScopeMark,
         span: Span,
     },
@@ -289,9 +292,11 @@ pub(crate) struct ZirLowerer<'a> {
     pub(crate) this_val: Option<ValueId>,
     pub(crate) capture_scratch: CaptureScratch,
     pub(crate) block_returns: Vec<Option<ValueId>>,
+    pub(crate) saved_block_vals: Vec<(ExprId, ValueId)>,
     pub(crate) non_tail_depth: u32,
     pub(crate) overload_alias_defs: FastHashSet<DefId>,
     pub(crate) must_consume_seeds: Vec<(ValueId, SymId)>,
+    pub(crate) ty_cache: TypeFactCache,
     pub(crate) first_err: Option<ElabError>,
 }
 
@@ -322,9 +327,11 @@ impl<'a> ZirLowerer<'a> {
             this_val: None,
             capture_scratch: CaptureScratch::with_defs(resolved.defs.len()),
             block_returns: Vec::new(),
+            saved_block_vals: Vec::new(),
             non_tail_depth: 0,
             overload_alias_defs: FastHashSet::default(),
             must_consume_seeds: Vec::new(),
+            ty_cache: TypeFactCache::new(),
             first_err: None,
         }
     }
@@ -333,20 +340,14 @@ impl<'a> ZirLowerer<'a> {
         (self.builder.finish(), self.func_ids)
     }
 
-    pub(crate) fn expr_fact(&self, eid: ExprId) -> EdgeFact {
-        self.typed
-            .expr_type(eid)
-            .map_or_else(EdgeFact::unknown, |t| {
-                lower_type_to_edge_fact(&self.typed.arena, t)
-            })
+    pub(crate) fn expr_fact(&mut self, eid: ExprId) -> EdgeFact {
+        self.ty_cache
+            .lower_opt(&self.typed.arena, self.typed.expr_type(eid))
     }
 
     pub(crate) fn def_fact(&self, def_id: DefId) -> EdgeFact {
-        self.typed
-            .def_type(def_id)
-            .map_or_else(EdgeFact::unknown, |t| {
-                lower_type_to_edge_fact(&self.typed.arena, t)
-            })
+        self.ty_cache
+            .lower_opt_readonly(&self.typed.arena, self.typed.def_type(def_id))
     }
 
     pub(crate) fn mark_scope(&self) -> ScopeMark {

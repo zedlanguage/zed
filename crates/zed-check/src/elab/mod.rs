@@ -7,6 +7,7 @@
 //! emitted [`zed_zir::ZirModule`] through `validate_module`, `plan_module_rc`,
 //! and `verify_rc_balance`.
 
+pub(crate) mod block_elab;
 pub(crate) mod block_plan;
 mod kernel_bridge;
 mod kernel_bridge_coll;

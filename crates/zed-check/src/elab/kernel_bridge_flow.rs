@@ -25,7 +25,11 @@ use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId, Param, Stmt, StmtId};
 
 use crate::atom_bubble::prelude_arg_flags;
-use crate::elab::block_plan::{BlockEnding, BlockStmtSlice, BranchSpec, plan_block};
+use crate::elab::block_elab::{
+    KBlockFinish, collect_kblock_prefix_chunks, finish_kblock_default_body, plan_kblock_with_norm,
+    push_kblock_finish_uniform, push_kbranch_spec, schedule_kblock_bare_and_post,
+};
+use crate::elab::block_plan::{BlockEnding, BlockStmtSlice};
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_record::{enter_kstruct_ctor, wrap_kcall_atom_bubbles};
 use crate::elab::kernel_bridge_step::{
@@ -56,43 +60,50 @@ pub(crate) fn enter_kblock(
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
     let mark = ctx.sym_undo.len();
-    let plan = plan_block(ctx.ast, stmts, tail, span);
-    let mut items = Vec::with_capacity(plan.prefix_stmts.len() + 2);
+    let block_expr = stmts.block_expr;
+    let (plan, post_stmts, mut post_tail) = plan_kblock_with_norm(ctx, stmts, tail, span);
+    let mut items = Vec::with_capacity(plan.prefix_stmts.len() + 3);
     let mut stmt_chunks: Vec<Vec<KStep>> = Vec::new();
-    let mut item_ranges: Vec<(usize, usize)> = Vec::new();
-
-    if let Some(pe) = prefix_discard {
-        let start = items.len();
-        let pspan = ctx.ast.expr_span(pe).unwrap_or(span);
-        items.push(classify_kdiscard_item(ctx, pe, pspan));
-        stmt_chunks.push(vec![
-            KStep::PopNonTail,
-            KStep::EnterExpr(pe),
-            KStep::PushNonTail,
-        ]);
-        item_ranges.push((start, items.len()));
-    }
-    let ast = ctx.ast;
-    for &sid in plan.prefix_stmts.resolve(ast) {
-        let item_start = items.len();
-        let chunk_start = stmt_chunks.len();
-        push_kprefix_stmt(ctx, sid, span, &mut items, &mut stmt_chunks)?;
-        if stmt_chunks.len() > chunk_start {
-            item_ranges.push((item_start, items.len()));
-        }
-    }
-
+    let item_ranges = collect_kblock_prefix_chunks(
+        ctx,
+        prefix_discard,
+        plan.prefix_stmts,
+        span,
+        &mut items,
+        &mut stmt_chunks,
+    )?;
     order_kblock_chunks(ctx, &mut items, &mut stmt_chunks, &item_ranges, span)?;
 
     let mut ending_steps: Vec<KStep> = Vec::new();
-    let has_result = plan_kblock_ending(ctx, plan.ending, span, &mut items, &mut ending_steps)?;
-
-    work.push(KStep::FinishBlock {
-        bindings: items,
+    let (has_result, pop_saved_var) = if (post_stmts.len() > 0 || post_tail.is_some())
+        && let BlockEnding::Tail(Some(bare_e)) = plan.ending
+    {
+        schedule_kblock_bare_and_post(
+            ctx,
+            bare_e,
+            (post_stmts, post_tail.take()),
+            span,
+            &mut items,
+            &mut stmt_chunks,
+            &mut ending_steps,
+        );
+        (true, true)
+    } else {
+        (
+            plan_kblock_ending(ctx, plan.ending, span, &mut items, &mut ending_steps)?,
+            false,
+        )
+    };
+    push_kblock_finish_uniform(
+        ctx,
+        (block_expr, pop_saved_var, post_tail),
+        items,
         has_result,
         mark,
         span,
-    });
+        &mut ending_steps,
+        work,
+    );
     work.extend(ending_steps);
     for chunk in stmt_chunks.into_iter().rev() {
         work.extend(chunk);
@@ -100,7 +111,7 @@ pub(crate) fn enter_kblock(
     Ok(())
 }
 
-fn push_kprefix_stmt(
+pub(crate) fn push_kprefix_stmt(
     ctx: &mut KernelLowerer<'_>,
     sid: StmtId,
     span: Span,
@@ -222,37 +233,20 @@ fn plan_kblock_ending(
     }
 }
 
-fn push_kbranch_spec(spec: BranchSpec, out: &mut Vec<KStep>) {
-    match spec {
-        BranchSpec::Expr(eid) => out.push(KStep::EnterExpr(eid)),
-        BranchSpec::Seq {
-            stmts,
-            tail,
-            prefix_discard,
-            span,
-        } => out.push(KStep::EnterKBlock {
-            stmts,
-            tail,
-            prefix_discard,
-            span,
-        }),
-        BranchSpec::Unit => {}
-    }
-}
-
 pub(crate) fn finish_kblock(
     ctx: &mut KernelLowerer<'_>,
-    items: &[KBlockItem],
-    has_result: bool,
-    mark: usize,
-    span: Span,
+    fb: KBlockFinish,
     vals: &mut Vec<TermId>,
 ) -> Result<(), ElabError> {
-    let mut body = if has_result {
+    if fb.pop_saved_var {
+        let _ = ctx.gen_state.saved_block_vars.pop();
+    }
+    let mut body = if fb.has_result {
         pop_term(vals)
     } else {
-        ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span)
+        finish_kblock_default_body(ctx, fb.block_expr, fb.span)
     };
+    let (items, mark, span) = (fb.bindings, fb.mark, fb.span);
     for item in items.iter().rev() {
         match item {
             KBlockItem::Return { count, span: rspan } => {

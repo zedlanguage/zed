@@ -10,7 +10,7 @@ use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, RegionKind, ValueId, ZirType
 
 use crate::elab::lower_expr_step::{ZirLowerer, pop_val};
 pub(crate) use crate::elab::lower_gen::for_theta::{
-    emit_for_step_lt, finish_for_theta, for_acc_fact, for_carried_specs, split_for_body,
+    emit_for_step_lt, finish_for_theta, for_acc_fact, for_carried_specs,
 };
 use crate::elab::lower_gen_for::{ForGuardGamma, ForLowerState};
 
@@ -152,8 +152,17 @@ pub(crate) fn setup_for_theta_entry(
     let (iter_src, len_val) = prepare_iter_src_and_len(ctx, st, parent, raw_iter_val);
     let zero = ctx.emit_const(parent, ConstVal::Int(Int::from(0)), int_f, st.span);
     let init_acc = st.inherited_acc.unwrap_or_else(|| {
-        let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ctx.expr_fact(st.body_expr).ty)));
-        ctx.emit_prim(parent, PrimOp::ArrayMake, &[], arr_f, st.span)
+        if st.is_empty_body {
+            ctx.emit_const(
+                parent,
+                ConstVal::Unit,
+                EdgeFact::typed(ZirType::Unit),
+                st.span,
+            )
+        } else {
+            let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ctx.expr_fact(st.body_expr).ty)));
+            ctx.emit_prim(parent, PrimOp::ArrayMake, &[], arr_f, st.span)
+        }
     });
     let init_stopped = ctx.emit_const(parent, ConstVal::Bool(false), bool_f.clone(), st.span);
     let init_err = ctx.emit_const(parent, ConstVal::Unit, EdgeFact::unknown(), st.span);

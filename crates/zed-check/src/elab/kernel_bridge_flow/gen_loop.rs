@@ -49,6 +49,7 @@ pub(crate) enum KGenFrameKind {
         loop_name: SymId,
         span: Span,
     },
+    AdvanceFor(Box<crate::elab::block_elab::kfor::KForState>),
 }
 
 pub(crate) struct KGenFrame {
@@ -73,6 +74,7 @@ pub(crate) struct KGenState {
     pub(crate) faceted_rhs: FastHashMap<ExprId, SymId>,
     pub(crate) def_rebinds: FastHashMap<DefId, SymId>,
     pub(crate) rebind_undo: Vec<(DefId, Option<SymId>)>,
+    pub(crate) saved_block_vars: Vec<(ExprId, SymId)>,
 }
 
 impl KGenState {
@@ -282,6 +284,12 @@ pub(crate) fn try_enter_kgen_or_rec(
             vals.push(out);
             Ok(true)
         }
+        Expr::For { gens, guard, body } if !ctx.typed.blocks.block_forms.is_empty() => {
+            crate::elab::block_elab::kfor::enter_kfor(
+                ctx, gens, *guard, *body, None, span, work, vals,
+            );
+            Ok(true)
+        }
         Expr::ReadFacet { receiver, facet }
             if matches!(ctx.interner.resolve(*facet), Some("len" | "frames")) =>
         {
@@ -350,7 +358,7 @@ fn lower_kread_facet(
 pub(crate) fn drain_kgen_frames(
     ctx: &mut KernelLowerer<'_>,
     frame_base: usize,
-    work: &[KStep],
+    work: &mut Vec<KStep>,
     vals: &mut Vec<TermId>,
 ) -> Result<(), ElabError> {
     while ctx
@@ -397,21 +405,24 @@ pub(crate) fn drain_kgen_frames(
                 let out = emit_kself_lookback_frame(ctx, loop_name, idx_v, span);
                 vals.push(out);
             }
+            KGenFrameKind::AdvanceFor(st) => {
+                crate::elab::block_elab::kfor::advance_kfor(ctx, *st, work, vals)?;
+            }
         }
     }
     Ok(())
 }
 
-pub(super) fn kvar(s: SymId, span: Span, ctx: &mut KernelLowerer<'_>) -> TermId {
+pub(crate) fn kvar(s: SymId, span: Span, ctx: &mut KernelLowerer<'_>) -> TermId {
     ctx.arena.alloc_spanned(Term::Var(s), span)
 }
 
-pub(super) fn kint(n: i64, span: Span, ctx: &mut KernelLowerer<'_>) -> TermId {
+pub(crate) fn kint(n: i64, span: Span, ctx: &mut KernelLowerer<'_>) -> TermId {
     ctx.arena
         .alloc_spanned(Term::Lit(Value::Int(Int::from(n))), span)
 }
 
-pub(super) fn kprim(
+pub(crate) fn kprim(
     prim: Prim,
     args: Vec<TermId>,
     span: Span,
@@ -420,7 +431,7 @@ pub(super) fn kprim(
     ctx.arena.alloc_spanned(Term::Prim { prim, args }, span)
 }
 
-pub(super) fn klet(
+pub(crate) fn klet(
     name: SymId,
     value: TermId,
     body: TermId,
@@ -431,7 +442,7 @@ pub(super) fn klet(
         .alloc_spanned(Term::Let { name, value, body }, span)
 }
 
-pub(super) fn ktuple_get(
+pub(crate) fn ktuple_get(
     tup: TermId,
     slot: usize,
     span: Span,

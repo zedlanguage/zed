@@ -366,6 +366,7 @@ pub(crate) fn build_loop_state_facts(
     plan: &GenLoopPlan,
     skipped_atom: SymId,
     oob_atom: SymId,
+    bare_fact: Option<&EdgeFact>,
 ) -> (Vec<EdgeFact>, Vec<EdgeFact>, EdgeFact, EdgeFact) {
     let gen_facts: Vec<EdgeFact> = plan
         .gen_vars
@@ -378,14 +379,20 @@ pub(crate) fn build_loop_state_facts(
         .map(|sl| lower_type_to_edge_fact(&ctx.typed.arena, sl.result_ty))
         .collect();
     let gen_state_fact = dedup_array_fact(gen_facts.iter().map(|f| f.ty.clone()));
-    let locals_state_fact = if local_facts.is_empty() {
+    let locals_state_fact = if local_facts.is_empty() && bare_fact.is_none() {
         EdgeFact::typed(ZirType::Unit)
     } else {
         let extra = [
             ZirType::Atom(Some(skipped_atom)),
             ZirType::Atom(Some(oob_atom)),
         ];
-        dedup_array_fact(local_facts.iter().map(|f| f.ty.clone()).chain(extra))
+        dedup_array_fact(
+            local_facts
+                .iter()
+                .map(|f| f.ty.clone())
+                .chain(bare_fact.map(|f| f.ty.clone()))
+                .chain(extra),
+        )
     };
     (gen_facts, local_facts, gen_state_fact, locals_state_fact)
 }

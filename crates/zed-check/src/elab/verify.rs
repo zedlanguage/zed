@@ -7,7 +7,7 @@
 
 use zed_ds::Id;
 use zed_intern::{Interner, SymId};
-use zed_resolve::{ResolveError, ResolvedUnit};
+use zed_resolve::ResolvedUnit;
 use zed_span::FileId;
 use zed_syntax::ParseOutput;
 use zed_syntax::ast::{AstArena, DeclId};
@@ -18,6 +18,7 @@ use zed_zir::{
 };
 
 use crate::check_module_source;
+use crate::elab::block_elab::count_blocking_resolve_errors;
 use crate::elab::kernel_bridge::lower_unit_to_kernel;
 use crate::elab::lower_expr_with::lower_unit_to_zir_with_seeds;
 use crate::elab::{ElabError, ElaboratedUnit, collect_top_decls};
@@ -68,17 +69,7 @@ pub fn elaborate_unit_checked_with_must_consume(
     interner: &Interner,
 ) -> Result<ElaboratedUnit, ElabError> {
     let type_errors = typed.diags.error_count();
-    let resolve_errors = resolved
-        .errors
-        .iter()
-        .filter(|err| {
-            !matches!(
-                err,
-                ResolveError::UnresolvedName { span, .. }
-                    if typed.resolved_builtin_spans.contains(span)
-            )
-        })
-        .count();
+    let resolve_errors = count_blocking_resolve_errors(ast, resolved, typed, interner);
     if type_errors > 0 || resolve_errors > 0 {
         return Err(ElabError::UntypecheckedInput {
             error_count: type_errors.saturating_add(resolve_errors),

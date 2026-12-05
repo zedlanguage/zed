@@ -6,7 +6,7 @@ use zed_domains::{Bound, IntDomain, Interval};
 use zed_hash::FastHashSet;
 use zed_intern::SymId;
 use zed_num::Int;
-use zed_types::{FloatDomain, TypeArena, TypeId, TypeNode};
+use zed_types::{TypeArena, TypeId, TypeNode};
 use zed_zir::{Congruence as ZirCongruence, DomainSummary, EdgeFact, IntInterval, ZirType};
 
 pub use crate::lit::{parse_rat_lit, unescape_string_lit};
@@ -16,180 +16,10 @@ pub use crate::lit::{parse_rat_lit, unescape_string_lit};
 /// (`DomainSummary`), iteratively without native recursion.
 #[must_use]
 pub fn lower_type_to_edge_fact(arena: &TypeArena, root: TypeId) -> EdgeFact {
-    let ty = lower_zir_type_iter(arena, root);
-    let mut fact = EdgeFact::typed(ty);
-    if let Some(dom) = extract_domain_summary(arena, root) {
-        fact = fact.with_domain(dom);
-    }
-    fact
+    crate::elab::block_elab::ty_cache::lower_type_to_edge_fact_dag(arena, root)
 }
 
-#[derive(Clone, Copy)]
-enum UnaryCollTy {
-    Array,
-    Set,
-    Range,
-}
-
-enum TyFrame {
-    Unary(UnaryCollTy),
-    Map,
-    Tuple(usize),
-    Record(Vec<SymId>),
-    Union(usize),
-    Fn { params: usize },
-}
-
-enum TyStep {
-    Enter(TypeId),
-    Finish(TyFrame),
-}
-
-fn lower_zir_type_iter(arena: &TypeArena, root: TypeId) -> ZirType {
-    let mut work = vec![TyStep::Enter(root)];
-    let mut vals: Vec<ZirType> = Vec::new();
-
-    while let Some(step) = work.pop() {
-        match step {
-            TyStep::Enter(id) => enter_type_node(arena, id, &mut work, &mut vals),
-            TyStep::Finish(frame) => finish_type_frame(frame, &mut vals),
-        }
-    }
-    vals.pop().unwrap_or(ZirType::Unknown)
-}
-
-fn enter_type_node(arena: &TypeArena, id: TypeId, work: &mut Vec<TyStep>, vals: &mut Vec<ZirType>) {
-    let Some(node) = arena.get(id) else {
-        vals.push(ZirType::Unknown);
-        return;
-    };
-    match node {
-        TypeNode::Never | TypeNode::Unit => vals.push(ZirType::Unit),
-        TypeNode::Any | TypeNode::Neg(_) | TypeNode::Mu { .. } | TypeNode::MuVar(_) => {
-            vals.push(ZirType::Unknown);
-        }
-        TypeNode::Bool | TypeNode::BoolLit(_) => vals.push(ZirType::Bool),
-        TypeNode::Int(_) => vals.push(ZirType::Int),
-        TypeNode::Rat => vals.push(ZirType::Rat),
-        TypeNode::Float(fd) => vals.push(match fd {
-            FloatDomain::F64(_) => ZirType::F64,
-            FloatDomain::F32(_) | FloatDomain::F16(_) | FloatDomain::Bf16(_) => ZirType::F32,
-        }),
-        TypeNode::Utf8String => vals.push(ZirType::Str),
-        TypeNode::Bytes => vals.push(ZirType::Bytes),
-        TypeNode::AnyAtom | TypeNode::AtomPayload { .. } => vals.push(ZirType::Atom(None)),
-        TypeNode::Atom(sym) => vals.push(ZirType::Atom(Some(*sym))),
-        TypeNode::Array { elem, .. } => {
-            work.push(TyStep::Finish(TyFrame::Unary(UnaryCollTy::Array)));
-            work.push(TyStep::Enter(*elem));
-        }
-        TypeNode::Set(elem) => {
-            work.push(TyStep::Finish(TyFrame::Unary(UnaryCollTy::Set)));
-            work.push(TyStep::Enter(*elem));
-        }
-        TypeNode::Range { elem, .. } => {
-            work.push(TyStep::Finish(TyFrame::Unary(UnaryCollTy::Range)));
-            work.push(TyStep::Enter(*elem));
-        }
-        TypeNode::Morphism {
-            permission, val, ..
-        } => {
-            work.push(TyStep::Finish(TyFrame::Map));
-            work.push(TyStep::Enter(*val));
-            work.push(TyStep::Enter(*permission));
-        }
-        TypeNode::Tuple(items) => {
-            work.push(TyStep::Finish(TyFrame::Tuple(items.len())));
-            for &it in items.iter().rev() {
-                work.push(TyStep::Enter(it));
-            }
-        }
-        TypeNode::Record(rec) => {
-            let names: Vec<SymId> = rec.fields.iter().map(|f| f.name).collect();
-            work.push(TyStep::Finish(TyFrame::Record(names)));
-            for f in rec.fields.iter().rev() {
-                work.push(TyStep::Enter(f.ty));
-            }
-        }
-        TypeNode::Fn { params, ret } => {
-            work.push(TyStep::Finish(TyFrame::Fn {
-                params: params.len(),
-            }));
-            work.push(TyStep::Enter(*ret));
-            for &p in params.iter().rev() {
-                work.push(TyStep::Enter(p));
-            }
-        }
-        TypeNode::Union(arms) => {
-            work.push(TyStep::Finish(TyFrame::Union(arms.len())));
-            for &a in arms.iter().rev() {
-                work.push(TyStep::Enter(a));
-            }
-        }
-        TypeNode::Inter(arms) => {
-            let picked = pick_inter_representative(arena, arms);
-            work.push(TyStep::Enter(picked));
-        }
-        TypeNode::Diff(lhs, _) => work.push(TyStep::Enter(*lhs)),
-    }
-}
-
-fn finish_type_frame(frame: TyFrame, vals: &mut Vec<ZirType>) {
-    match frame {
-        TyFrame::Unary(kind) => {
-            let elem = vals.pop().unwrap_or(ZirType::Unknown);
-            vals.push(match kind {
-                UnaryCollTy::Array => ZirType::Array(Box::new(elem)),
-                UnaryCollTy::Set => ZirType::Set(Box::new(elem)),
-                UnaryCollTy::Range => ZirType::Range(Box::new(elem)),
-            });
-        }
-        TyFrame::Map => {
-            let val = vals.pop().unwrap_or(ZirType::Unknown);
-            let key = vals.pop().unwrap_or(ZirType::Unknown);
-            vals.push(ZirType::Map(Box::new(key), Box::new(val)));
-        }
-        TyFrame::Tuple(n) => {
-            let start = vals.len().saturating_sub(n);
-            let elems: Vec<ZirType> = vals.drain(start..).collect();
-            if elems.is_empty() {
-                vals.push(ZirType::Unit);
-            } else {
-                vals.push(ZirType::Tuple(elems));
-            }
-        }
-        TyFrame::Record(names) => {
-            let start = vals.len().saturating_sub(names.len());
-            let ftys: Vec<ZirType> = vals.drain(start..).collect();
-            vals.push(ZirType::Record(names.into_iter().zip(ftys).collect()));
-        }
-        TyFrame::Union(n) => {
-            let start = vals.len().saturating_sub(n);
-            let raw: Vec<ZirType> = vals.drain(start..).collect();
-            let mut dedup = dedup_zir_union(raw);
-            match dedup.len() {
-                0 => vals.push(ZirType::Unit),
-                1 => {
-                    if let Some(only) = dedup.pop() {
-                        vals.push(only);
-                    }
-                }
-                _ => vals.push(ZirType::Union(dedup)),
-            }
-        }
-        TyFrame::Fn { params } => {
-            let ret = vals.pop().unwrap_or(ZirType::Unknown);
-            let start = vals.len().saturating_sub(params);
-            let ps: Vec<ZirType> = vals.drain(start..).collect();
-            vals.push(ZirType::Function {
-                params: ps,
-                results: vec![ret],
-            });
-        }
-    }
-}
-
-fn dedup_zir_union(raw: Vec<ZirType>) -> Vec<ZirType> {
+pub(crate) fn dedup_zir_union(raw: Vec<ZirType>) -> Vec<ZirType> {
     let mut dedup = Vec::with_capacity(raw.len());
     let mut seen_unit = FastHashSet::default();
     let mut seen_atoms: FastHashSet<Option<SymId>> = FastHashSet::default();
@@ -221,7 +51,7 @@ fn dedup_zir_union(raw: Vec<ZirType>) -> Vec<ZirType> {
     dedup
 }
 
-fn pick_inter_representative(arena: &TypeArena, arms: &[TypeId]) -> TypeId {
+pub(crate) fn pick_inter_representative(arena: &TypeArena, arms: &[TypeId]) -> TypeId {
     for &arm in arms {
         if matches!(arena.get(arm), Some(TypeNode::Int(_))) {
             return arm;
@@ -235,83 +65,7 @@ fn pick_inter_representative(arena: &TypeArena, arms: &[TypeId]) -> TypeId {
     arms.first().copied().unwrap_or(arena.any)
 }
 
-enum IntExtract {
-    NonInt,
-    Empty,
-    Unknown,
-    Domain(IntDomain),
-}
-
-fn extract_int_domain(arena: &TypeArena, root: TypeId) -> IntExtract {
-    let mut stack = vec![root];
-    let mut acc: Option<IntDomain> = None;
-    let mut saw_empty = false;
-    while let Some(cur) = stack.pop() {
-        let Some(node) = arena.get(cur) else {
-            return IntExtract::Unknown;
-        };
-        match node {
-            TypeNode::Never => saw_empty = true,
-            TypeNode::Int(dom) => {
-                acc = Some(match acc {
-                    None => dom.clone(),
-                    Some(prev) => prev.join(dom),
-                });
-            }
-            TypeNode::Diff(lhs, _) => stack.push(*lhs),
-            TypeNode::Union(arms) => stack.extend(arms.iter().copied()),
-            TypeNode::Inter(arms) => match extract_inter_domain(arena, arms) {
-                IntExtract::NonInt => {}
-                IntExtract::Empty => saw_empty = true,
-                IntExtract::Unknown => return IntExtract::Unknown,
-                IntExtract::Domain(dom) => {
-                    acc = Some(match acc {
-                        None => dom,
-                        Some(prev) => prev.join(&dom),
-                    });
-                }
-            },
-            TypeNode::Any | TypeNode::Neg(_) => return IntExtract::Unknown,
-            _ => {}
-        }
-    }
-    match acc {
-        Some(dom) => IntExtract::Domain(dom),
-        None if saw_empty => IntExtract::Empty,
-        None => IntExtract::NonInt,
-    }
-}
-
-fn extract_inter_domain(arena: &TypeArena, arms: &[TypeId]) -> IntExtract {
-    let mut acc: Option<IntDomain> = None;
-    for &arm in arms {
-        match extract_int_domain(arena, arm) {
-            IntExtract::Empty => return IntExtract::Empty,
-            IntExtract::NonInt | IntExtract::Unknown => {}
-            IntExtract::Domain(dom) => {
-                acc = Some(match acc {
-                    None => dom,
-                    Some(prev) => match prev.meet(&dom, zed_num::DEFAULT_CRT_MAX_BITS) {
-                        Ok(Some(m)) => m,
-                        Ok(None) => return IntExtract::Empty,
-                        Err(_) => prev,
-                    },
-                });
-            }
-        }
-    }
-    acc.map_or(IntExtract::NonInt, IntExtract::Domain)
-}
-
-fn extract_domain_summary(arena: &TypeArena, root: TypeId) -> Option<DomainSummary> {
-    match extract_int_domain(arena, root) {
-        IntExtract::Empty => Some(DomainSummary::bottom()),
-        IntExtract::Domain(dom) => int_domain_to_summary(&dom),
-        IntExtract::NonInt | IntExtract::Unknown => None,
-    }
-}
-
-fn int_domain_to_summary(dom: &IntDomain) -> Option<DomainSummary> {
+pub(crate) fn int_domain_to_summary(dom: &IntDomain) -> Option<DomainSummary> {
     let interval = match dom.interval() {
         Interval::Empty => return Some(DomainSummary::bottom()),
         Interval::Range { lo, hi } => {

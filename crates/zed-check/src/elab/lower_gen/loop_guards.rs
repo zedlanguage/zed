@@ -325,7 +325,8 @@ pub(crate) fn emit_filled_locals_buf(
     st: &LoopLowerState,
     atom: SymId,
 ) -> ValueId {
-    if st.local_facts.is_empty() {
+    let slot_count = st.local_facts.len() + usize::from(st.bare_slot.is_some());
+    if slot_count == 0 {
         return ctx.emit_const(reg, ConstVal::Unit, st.locals_state_fact.clone(), st.span);
     }
     let atom_v = ctx.emit_const(
@@ -334,7 +335,7 @@ pub(crate) fn emit_filled_locals_buf(
         EdgeFact::typed(ZirType::Atom(Some(atom))),
         st.span,
     );
-    let elems = vec![atom_v; st.local_facts.len()];
+    let elems = vec![atom_v; slot_count];
     ctx.emit_prim(
         reg,
         PrimOp::ArrayMake,

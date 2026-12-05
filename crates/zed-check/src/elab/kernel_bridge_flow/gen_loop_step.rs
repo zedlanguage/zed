@@ -11,6 +11,10 @@ use zed_syntax::ast::{Expr, ExprId};
 use zed_zir::EdgeFact;
 
 use crate::elab::ElabError;
+use crate::elab::block_elab::kloop::{
+    KStepLocalsSource, build_kloop_value, eval_kloop_effects_and_bare,
+};
+use crate::elab::block_elab::{LoopBodyMode, attach_loop_body_mode, classify_loop_body_mode};
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_rec::wrap_z_combinator;
 use crate::elab::lower_gen_branch::TreeMode;
@@ -22,9 +26,8 @@ use crate::gen_check::GenLoopPlan;
 use super::gen_loop::{kint, kprim, kvar};
 use super::gen_loop_init::eval_kloop_initials;
 use super::gen_loop_step_ops::{
-    LoopDefs, bind_kloop_vars, build_kbroken_exit_tuple, build_kexported_record,
-    build_kframe_record, collect_loop_defs, emit_klazy_guards, eval_klevel_breaks,
-    eval_kstep_local_slot, finish_kstep_guards, push_kactive_loop, wrap_klets,
+    LoopDefs, bind_kloop_vars, build_kbroken_exit_tuple, collect_loop_defs, emit_klazy_guards,
+    eval_klevel_breaks, eval_kstep_local_slot, finish_kstep_guards, push_kactive_loop, wrap_klets,
 };
 use super::gen_loop_tree::lower_ktree_expr;
 
@@ -53,7 +56,16 @@ pub(super) fn lower_kloop_tuple(
             });
         }
     };
-    let parsed = parse_loop_body_ast(ctx.ast, ctx.interner, &plan, body);
+    let mut parsed = parse_loop_body_ast(ctx.ast, ctx.interner, &plan, body);
+    let body_mode = classify_loop_body_mode(
+        ctx.ast,
+        ctx.resolved,
+        ctx.typed,
+        ctx.interner,
+        loop_eid,
+        body,
+    );
+    attach_loop_body_mode(&mut parsed, body_mode);
     let gen_var_idx: FastHashMap<SymId, usize> = plan
         .gen_vars
         .iter()
@@ -80,6 +92,7 @@ pub(super) fn lower_kloop_tuple(
         ctx,
         &plan,
         &parsed,
+        body_mode,
         &loop_defs,
         step_fn_sym,
         (&neg_map_syms, &gen_var_idx, skipped_atom, oob_atom),
@@ -90,6 +103,7 @@ pub(super) fn lower_kloop_tuple(
         ctx,
         &plan,
         &parsed,
+        body_mode,
         &loop_defs,
         (step_fn_sym, t0_sym, frames0_sym, &init_gv_syms),
         (&neg_map_syms, &gen_var_idx, oob_atom),
@@ -98,10 +112,15 @@ pub(super) fn lower_kloop_tuple(
     Ok(wrap_klets(ctx, let_wraps, core, span))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "loop entry builder threads ctx, plan, parsed body, body mode, loop defs, entry syms, active info, and span"
+)]
 fn build_kloop_entry_core(
     ctx: &mut KernelLowerer<'_>,
     plan: &GenLoopPlan,
     parsed: &ParsedLoopBody,
+    body_mode: LoopBodyMode,
     loop_defs: &LoopDefs,
     entry_syms: (SymId, SymId, SymId, &[SymId]),
     act_info: (&[Option<SymId>], &FastHashMap<SymId, usize>, SymId),
@@ -137,7 +156,17 @@ fn build_kloop_entry_core(
     let mark = ctx.sym_undo.len();
     let rmark = ctx.gen_state.rebind_undo.len();
     bind_kloop_vars(ctx, plan, loop_defs, t0_sym, init_gv_syms);
-    let zero_rec = build_kexported_record(ctx, plan, init_gv_syms, span);
+    let zero_rec = build_kloop_value(
+        ctx,
+        plan,
+        body_mode,
+        init_gv_syms,
+        KStepLocalsSource::ZeroSteps,
+        None,
+        oob_atom,
+        oob_atom,
+        span,
+    );
     let z_steps = kint(0, span, ctx);
     let f0_v = kvar(frames0_sym, span, ctx);
     let zero_tup = ctx
@@ -161,10 +190,15 @@ fn build_kloop_entry_core(
     Ok(guarded)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "loop step builder threads ctx, plan, parsed body, body mode, defs, step sym, active info, and span"
+)]
 fn build_kloop_step_fn(
     ctx: &mut KernelLowerer<'_>,
     plan: &GenLoopPlan,
     parsed: &ParsedLoopBody,
+    body_mode: LoopBodyMode,
     loop_defs: &LoopDefs,
     step_fn_sym: SymId,
     act_info: (&[Option<SymId>], &FastHashMap<SymId, usize>, SymId, SymId),
@@ -193,19 +227,21 @@ fn build_kloop_step_fn(
         ctx,
         plan,
         parsed,
+        body_mode,
         loop_defs,
         (t_sym, &gv_syms, fr_sym, &sl_syms),
-        skipped_atom,
+        (oob_atom, skipped_atom),
         span,
     )?;
     let cont_no_break = build_kpost_checkpoint_tail(
         ctx,
         plan,
         parsed,
+        body_mode,
         loop_defs,
         step_fn_sym,
         (t_sym, &gv_syms, fr_sym, &sl_syms),
-        (neg_map_syms, gen_var_idx, oob_atom),
+        (neg_map_syms, gen_var_idx, oob_atom, skipped_atom),
         span,
     )?;
     let mut body = cont_no_break;
@@ -235,13 +271,18 @@ fn build_kloop_step_fn(
     Ok(wrap_z_combinator(ctx, step_fn_sym, lam, arity, span))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checkpoint level collector threads ctx, plan, parsed, body mode, defs, state syms, atoms, and span"
+)]
 fn collect_kcheckpoint_levels(
     ctx: &mut KernelLowerer<'_>,
     plan: &GenLoopPlan,
     parsed: &ParsedLoopBody,
+    body_mode: LoopBodyMode,
     loop_defs: &LoopDefs,
     state_syms: (SymId, &[SymId], SymId, &[SymId]),
-    skipped_atom: SymId,
+    atoms: (SymId, SymId),
     span: Span,
 ) -> Result<Vec<KLevelChunk>, ElabError> {
     let (t_sym, gv_syms, fr_sym, sl_syms) = state_syms;
@@ -280,9 +321,10 @@ fn collect_kcheckpoint_levels(
         let break_tup = build_kbroken_exit_tuple(
             ctx,
             plan,
+            body_mode,
             (t_sym, gv_syms, fr_sym, sl_syms),
             &computed,
-            skipped_atom,
+            atoms,
             span,
         );
         level_chunks.push((sl_binds, broke_cond, break_tup));
@@ -298,19 +340,23 @@ fn build_kpost_checkpoint_tail(
     ctx: &mut KernelLowerer<'_>,
     plan: &GenLoopPlan,
     parsed: &ParsedLoopBody,
+    body_mode: LoopBodyMode,
     loop_defs: &LoopDefs,
     step_fn_sym: SymId,
     state_syms: (SymId, &[SymId], SymId, &[SymId]),
-    act_info: (&[Option<SymId>], &FastHashMap<SymId, usize>, SymId),
+    act_info: (&[Option<SymId>], &FastHashMap<SymId, usize>, SymId, SymId),
     span: Span,
 ) -> Result<TermId, ElabError> {
     let (t_sym, gv_syms, fr_sym, sl_syms) = state_syms;
+    let (neg_map_syms, gen_var_idx, oob_atom, skipped_atom) = act_info;
     let mark = ctx.sym_undo.len();
     let rmark = ctx.gen_state.rebind_undo.len();
     let binds =
         eval_kpost_locals_and_primed(ctx, plan, parsed, loop_defs, (gv_syms, sl_syms), span)?;
     let next_gv_syms = binds.1;
     let mut let_binds = binds.0;
+    let bare_sym =
+        eval_kloop_effects_and_bare(ctx, parsed, body_mode, &next_gv_syms, &mut let_binds)?;
 
     let next_t_sym = ctx.fresh_sym();
     let t_plus_1 = kprim(
@@ -321,14 +367,15 @@ fn build_kpost_checkpoint_tail(
     );
     let_binds.push((next_t_sym, t_plus_1));
 
-    let all_computed = vec![true; plan.step_locals.len()];
-    let frame_rec = build_kframe_record(
+    let frame_rec = build_kloop_value(
         ctx,
         plan,
+        body_mode,
         &next_gv_syms,
-        sl_syms,
-        &all_computed,
-        SymId(0),
+        KStepLocalsSource::AllComputed(sl_syms),
+        bare_sym,
+        oob_atom,
+        skipped_atom,
         span,
     );
     let next_fr_sym = ctx.fresh_sym();
@@ -339,15 +386,26 @@ fn build_kpost_checkpoint_tail(
         ctx,
     );
     let_binds.push((next_fr_sym, fr_ins));
-
+    let done_rec = build_kloop_value(
+        ctx,
+        plan,
+        body_mode,
+        &next_gv_syms,
+        KStepLocalsSource::AllComputed(sl_syms),
+        bare_sym,
+        oob_atom,
+        skipped_atom,
+        span,
+    );
     let after_until = finish_kstep_guards(
         ctx,
         plan,
         parsed,
         loop_defs,
         step_fn_sym,
+        done_rec,
         (t_sym, next_t_sym, next_fr_sym, &next_gv_syms),
-        act_info,
+        (neg_map_syms, gen_var_idx, oob_atom),
         span,
     )?;
     ctx.gen_state.rollback_rebinds(rmark);

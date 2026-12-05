@@ -115,6 +115,10 @@ pub(crate) fn materialize_post_checkpoint(ctx: &mut ZirLowerer<'_>, st: &mut Loo
     }
     roots.extend(st.parsed.until_conds.iter().copied());
     roots.extend(st.parsed.while_conds.iter().copied());
+    if let Some(bare) = st.parsed.bare_expr {
+        roots.push(bare);
+    }
+    roots.extend(st.parsed.effect_exprs.iter().copied());
 
     let mut syms = Vec::new();
     let mut seen = FastHashSet::default();

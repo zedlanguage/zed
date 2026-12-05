@@ -14,9 +14,11 @@ use zed_syntax::ast::{BindTarget, ExprId};
 use zed_zir::{EdgeFact, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
 use crate::elab::ElabError;
-use crate::elab::block_plan::{
-    BlockEnding, BlockStmtSlice, expr_has_loose_atoms, plan_block_with_types, wild_tuple_atom_slots,
+use crate::elab::block_elab::{
+    finish_zir_post_effect, plan_zir_block_with_norm, push_zir_block_ending,
+    schedule_zir_block_finish,
 };
+use crate::elab::block_plan::{BlockStmtSlice, expr_has_loose_atoms, wild_tuple_atom_slots};
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_step::KBlockItem;
 use crate::elab::kernel_bridge_with::wrap_atom_passthrough;
@@ -35,63 +37,23 @@ pub(crate) fn enter_zir_block(
     span: Span,
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
-    let (prefix_discard, plan) =
-        plan_block_with_types(ctx.ast, ctx.typed, stmts, tail, prefix_discard, span);
+    let block_expr = stmts.block_expr;
+    let (prefix_discard, plan, post_stmts, post_tail) =
+        plan_zir_block_with_norm(ctx, stmts, tail, prefix_discard, span);
     let mark = ctx.mark_scope();
     ctx.block_returns.push(None);
-    let has_result = matches!(
-        plan.ending,
-        BlockEnding::Tail(Some(_)) | BlockEnding::GuardIf { .. } | BlockEnding::GuardDiscard { .. }
-    );
-    work.push(LowerStep::FinishBlock {
-        has_result,
+    schedule_zir_block_finish(
+        ctx,
+        block_expr,
+        &plan.ending,
+        post_stmts,
+        post_tail,
+        fact.clone(),
         mark,
         span,
-    });
-    match plan.ending {
-        BlockEnding::Tail(Some(t)) => work.push(LowerStep::EnterExpr(t)),
-        BlockEnding::Tail(None) => {}
-        BlockEnding::DirectReturn(sid) => work.push(LowerStep::ExecStmt(sid)),
-        BlockEnding::GuardIf {
-            cond,
-            then_spec,
-            else_spec,
-            span: ispan,
-        } => {
-            work.push(LowerStep::AfterIfCond {
-                then_br: then_spec,
-                else_br: else_spec,
-                fact,
-                span: ispan,
-            });
-            work.push(LowerStep::PopNonTail);
-            ctx.non_tail_depth += 1;
-            work.push(LowerStep::EnterExpr(cond));
-        }
-        BlockEnding::GuardDiscard {
-            value_expr,
-            targets,
-            wild_tuple_slots,
-            rest_stmts,
-            tail: rest_tail,
-            stmt_span,
-        } => {
-            work.push(LowerStep::DiscardGuard(Box::new(
-                DiscardGuardStep::AfterValue {
-                    targets,
-                    wild_tuple_slots,
-                    rest_stmts,
-                    tail: rest_tail,
-                    block_fact: fact,
-                    stmt_span,
-                    block_span: span,
-                },
-            )));
-            work.push(LowerStep::PopNonTail);
-            ctx.non_tail_depth += 1;
-            work.push(LowerStep::EnterExpr(value_expr));
-        }
-    }
+        work,
+    );
+    push_zir_block_ending(ctx, plan.ending, fact, span, work);
     for &sid in plan.prefix_stmts.resolve(ctx.ast).iter().rev() {
         work.push(LowerStep::ExecStmt(sid));
     }
@@ -118,6 +80,26 @@ pub(crate) enum DiscardGuardStep {
         block_fact: EdgeFact,
         stmt_span: Span,
         block_span: Span,
+    },
+    /// Pops the evaluated bare value, saves it as the fallback for `stmts`,
+    /// and enters the trailing post-continuation in tail position.
+    BeginPostSeq {
+        stmts: BlockStmtSlice,
+        tail: Option<ExprId>,
+        fact: EdgeFact,
+        span: Span,
+    },
+    /// Pops the saved bare-value entry and outer block scope once a
+    /// post-continuation finishes.
+    PopSavedPostVal { mark: ScopeMark },
+    /// Finalizes a block after its trailing non-diverging `post_tail` effect,
+    /// guarding loose atoms before returning the saved bare value or Form 2 record.
+    FinishPostEffect {
+        block_expr: ExprId,
+        check_atom: bool,
+        fact: EdgeFact,
+        mark: ScopeMark,
+        span: Span,
     },
     /// Seals the continuation branch and folds the nested `Gamma` nodes back
     /// into `parent`.
@@ -155,11 +137,36 @@ pub(crate) fn run_discard_guard_step(
                 rest_stmts,
                 tail,
                 block_fact,
-                stmt_span,
-                block_span,
+                (stmt_span, block_span),
                 work,
                 vals,
             );
+            Ok(())
+        }
+        DiscardGuardStep::BeginPostSeq {
+            stmts,
+            tail,
+            fact,
+            span,
+        } => {
+            let saved = pop_val(vals);
+            ctx.saved_block_vals.push((stmts.block_expr, saved));
+            enter_zir_block(ctx, stmts, tail, None, fact, span, work)
+        }
+        DiscardGuardStep::PopSavedPostVal { mark } => {
+            let _ = ctx.saved_block_vals.pop();
+            let _ = ctx.block_returns.pop();
+            ctx.rollback_scope(mark);
+            Ok(())
+        }
+        DiscardGuardStep::FinishPostEffect {
+            block_expr,
+            check_atom,
+            fact,
+            mark,
+            span,
+        } => {
+            finish_zir_post_effect(ctx, block_expr, check_atom, fact, mark, span, vals);
             Ok(())
         }
         DiscardGuardStep::Finish {
@@ -196,17 +203,16 @@ fn after_discard_value(
     rest_stmts: BlockStmtSlice,
     tail: Option<ExprId>,
     block_fact: EdgeFact,
-    stmt_span: Span,
-    block_span: Span,
+    meta: (Span, Span),
     work: &mut Vec<LowerStep>,
     vals: &mut Vec<ValueId>,
 ) {
+    let (stmt_span, block_span) = meta;
     let val = pop_val(vals);
     let parent = ctx.cur_region;
     let mark = ctx.mark_scope();
     let mut cur_owner = parent;
     let mut pending_gammas = Vec::new();
-    let bool_fact = EdgeFact::typed(ZirType::Bool);
 
     if let Some(slots) = wild_tuple_slots {
         for slot_idx in slots {
@@ -217,28 +223,11 @@ fn after_discard_value(
                 EdgeFact::unknown(),
                 stmt_span,
             );
-            let cond = ctx.emit_prim(
-                cur_owner,
-                PrimOp::IsAnyAtom,
-                &[elem],
-                bool_fact.clone(),
-                stmt_span,
-            );
-            let (atom_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-            ctx.set_region_results(atom_rid, &[elem]);
-            let (next_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-            pending_gammas.push((cur_owner, cond, next_rid, atom_rid));
-            cur_owner = next_rid;
+            cur_owner = push_atom_gamma(ctx, cur_owner, elem, stmt_span, &mut pending_gammas);
         }
     } else {
-        let cond = ctx.emit_prim(cur_owner, PrimOp::IsAnyAtom, &[val], bool_fact, stmt_span);
-        let (atom_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-        ctx.set_region_results(atom_rid, &[val]);
-        let (next_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-        pending_gammas.push((cur_owner, cond, next_rid, atom_rid));
-        cur_owner = next_rid;
+        cur_owner = push_atom_gamma(ctx, cur_owner, val, stmt_span, &mut pending_gammas);
     }
-
     ctx.cur_region = cur_owner;
     if targets.len() > 1 {
         bind_targets(ctx, &targets, val, stmt_span);
@@ -260,6 +249,27 @@ fn after_discard_value(
         fact: block_fact,
         span: block_span,
     });
+}
+
+fn push_atom_gamma(
+    ctx: &mut ZirLowerer<'_>,
+    owner: RegionId,
+    check_val: ValueId,
+    stmt_span: Span,
+    pending: &mut Vec<(RegionId, ValueId, RegionId, RegionId)>,
+) -> RegionId {
+    let cond = ctx.emit_prim(
+        owner,
+        PrimOp::IsAnyAtom,
+        &[check_val],
+        EdgeFact::typed(ZirType::Bool),
+        stmt_span,
+    );
+    let (atom_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    ctx.set_region_results(atom_rid, &[check_val]);
+    let (next_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    pending.push((owner, cond, next_rid, atom_rid));
+    next_rid
 }
 
 #[expect(

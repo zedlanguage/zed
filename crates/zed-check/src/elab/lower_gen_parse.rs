@@ -9,13 +9,13 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, Expr, ExprId, IndexKey, InitTarget, Stmt, StmtId, primed_base_name,
+    BindTarget, Decl, Expr, ExprId, IndexKey, InitTarget, Stmt, StmtId, primed_base_name,
 };
-use zed_zir::{EdgeFact, ValueId, ZirType};
+use zed_zir::{EdgeFact, ZirType};
 
+use crate::elab::block_elab::is_loop_push_target;
 use crate::elab::lower_expr_step::ZirLowerer;
 use crate::elab::lower_gen::frames_demand::analyze_self_lookbacks;
-use crate::elab::lower_gen_body::LoopLowerState;
 use crate::gen_check::GenLoopPlan;
 use crate::gen_check::boundary_expr::extract_index_key_const_interval;
 
@@ -73,6 +73,8 @@ pub(crate) struct ParsedLoopBody {
     pub(crate) neg_depths: Vec<u32>,
     pub(crate) ring_depths: Vec<u32>,
     pub(crate) unbounded_self_frames: bool,
+    pub(crate) bare_expr: Option<ExprId>,
+    pub(crate) effect_exprs: Vec<ExprId>,
 }
 
 pub(crate) fn parse_loop_body(
@@ -115,8 +117,10 @@ pub(crate) fn parse_loop_body_ast(
         neg_depths: vec![0; gv_len],
         ring_depths: vec![0; gv_len],
         unbounded_self_frames: false,
+        bare_expr: None,
+        effect_exprs: Vec::new(),
     };
-    let Some(Expr::Block { stmts, .. }) = ast.expr(body) else {
+    let Some(Expr::Block { stmts, tail }) = ast.expr(body) else {
         return out;
     };
     let mut break_idx = 0usize;
@@ -132,8 +136,36 @@ pub(crate) fn parse_loop_body_ast(
             &mut out,
         );
     }
+    if let Some(t) = *tail {
+        scan_loop_expr_effect(
+            ast,
+            interner,
+            plan,
+            &gv_idx_map,
+            t,
+            &mut break_idx,
+            &mut out,
+        );
+    }
     analyze_self_lookbacks(ast, interner, plan, &gv_idx_map, &mut out);
     out
+}
+
+fn scan_loop_expr_effect(
+    ast: &zed_syntax::ast::AstArena,
+    interner: &Interner,
+    plan: &GenLoopPlan,
+    gv_idx_map: &FastHashMap<SymId, usize>,
+    eid: ExprId,
+    break_idx: &mut usize,
+    out: &mut ParsedLoopBody,
+) {
+    let b_before = out.break_stmt_levels.len();
+    let u_before = out.primed_updates.len();
+    scan_expr_breaks_and_updates(ast, interner, plan, gv_idx_map, eid, break_idx, out);
+    if out.break_stmt_levels.len() == b_before && out.primed_updates.len() == u_before {
+        out.effect_exprs.push(eid);
+    }
 }
 
 #[expect(
@@ -169,15 +201,27 @@ fn step_parse_loop_stmt(
             interner, gv_idx_map, sl_idx_map, targets, *value, sspan, out,
         ),
         Stmt::Expr(e) => {
-            scan_expr_breaks_and_updates(ast, interner, plan, gv_idx_map, *e, break_idx, out)
+            scan_loop_expr_effect(ast, interner, plan, gv_idx_map, *e, break_idx, out);
+        }
+        Stmt::Push { target, value } if is_loop_push_target(interner, target) => {
+            out.effect_exprs.push(*value);
         }
         Stmt::Decl(raw_did) => {
             let did = crate::elab::unwrap_annotated(ast, *raw_did);
-            if let Some(zed_syntax::ast::Decl::Bind { targets, value, .. }) = ast.decl(did) {
-                let dspan = ast.decl_span(did).unwrap_or(sspan);
-                classify_loop_bind(
-                    interner, gv_idx_map, sl_idx_map, targets, *value, dspan, out,
-                );
+            match ast.decl(did) {
+                Some(Decl::Bind { targets, value, .. }) => {
+                    let dspan = ast.decl_span(did).unwrap_or(sspan);
+                    classify_loop_bind(
+                        interner, gv_idx_map, sl_idx_map, targets, *value, dspan, out,
+                    );
+                }
+                Some(Decl::Expr(e)) => {
+                    scan_loop_expr_effect(ast, interner, plan, gv_idx_map, *e, break_idx, out);
+                }
+                Some(Decl::Push { target, value }) if is_loop_push_target(interner, target) => {
+                    out.effect_exprs.push(*value);
+                }
+                _ => {}
             }
         }
         _ => {}
@@ -438,22 +482,4 @@ pub(crate) fn dedup_array_fact(tys: impl Iterator<Item = ZirType>) -> EdgeFact {
     EdgeFact::typed(ZirType::Array(Box::new(elem)))
 }
 
-pub(crate) fn bind_loop_scope_vars(
-    ctx: &mut ZirLowerer<'_>,
-    st: &LoopLowerState,
-    t_val: ValueId,
-    gen_vals: &[ValueId],
-) {
-    if let Some(t_sym) = st.plan.step_var
-        && let Some(&def_id) = ctx.binder_defs.get(&(t_sym, st.span))
-    {
-        ctx.bind_local(def_id, Some(t_sym), t_val);
-    }
-    for (idx, gv) in st.plan.gen_vars.iter().enumerate() {
-        if let Some(span) = st.parsed.init_span_by_gv.get(idx).copied().flatten()
-            && let Some(&def_id) = ctx.binder_defs.get(&(gv.name, span))
-        {
-            ctx.bind_local(def_id, Some(gv.name), gen_vals[idx]);
-        }
-    }
-}
+pub(crate) use crate::elab::block_elab::zloop::bind_loop_scope_vars;

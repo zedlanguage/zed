@@ -423,6 +423,15 @@ fn build_frame_record(
     locals_buf: ValueId,
     is_outer_result: bool,
 ) -> ValueId {
+    if let Some(v) = crate::elab::block_elab::build_zir_loop_non_record_value(
+        ctx,
+        reg,
+        st,
+        locals_buf,
+        is_outer_result,
+    ) {
+        return v;
+    }
     let mut ops = Vec::with_capacity((st.plan.gen_vars.len() + st.plan.step_locals.len()) * 2);
     for (idx, gv) in st.plan.gen_vars.iter().enumerate() {
         if gv.local {

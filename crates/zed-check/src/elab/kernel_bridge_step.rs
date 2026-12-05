@@ -6,6 +6,7 @@ use zed_num::CanonF64;
 use zed_span::Span;
 use zed_syntax::ast::{BinOp, BindTarget, ElseArm, ExprId, MatchArm, Param, PatId, UnaryOp};
 
+use crate::elab::block_elab::{KBlockFinish, emit_kprint_sink};
 use crate::elab::block_plan::BlockStmtSlice;
 
 use crate::elab::kernel_bridge::KernelLowerer;
@@ -126,12 +127,7 @@ pub(crate) enum KStep {
         arg_count: usize,
         span: Span,
     },
-    FinishBlock {
-        bindings: Vec<KBlockItem>,
-        has_result: bool,
-        mark: usize,
-        span: Span,
-    },
+    FinishBlock(Box<KBlockFinish>),
     FinishElse {
         arms: Vec<ElseArm>,
         span: Span,
@@ -381,6 +377,11 @@ pub(crate) fn emit_kprelude(
             span,
         )),
         ("int" | "f64" | "f32" | "Utf8String", [x]) if identity_ok => Ok(*x),
+        ("print" | "println" | "eprint" | "eprintln", [x])
+            if !ctx.typed.blocks.block_forms.is_empty() =>
+        {
+            Ok(emit_kprint_sink(ctx, *x, span))
+        }
         _ => Err(ElabError::UnsupportedExpr {
             kind: "unsupported prelude function",
             span,

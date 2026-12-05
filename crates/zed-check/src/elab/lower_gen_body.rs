@@ -10,6 +10,8 @@ use zed_span::Span;
 use zed_syntax::ast::{ExprId, StmtId};
 use zed_zir::{ConstVal, EdgeFact, RegionId, ValueId, ZirType};
 
+use crate::elab::block_elab::LoopBodyMode;
+use crate::elab::block_elab::zloop::{finish_zir_loop_bare_expr, step_zir_loop_post_primed};
 use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, pop_val};
 pub(crate) use crate::elab::lower_gen::loop_guards::{
     BarrierGammaFrame, CheckpointGammaOpen, GuardChainState,
@@ -20,8 +22,7 @@ use crate::elab::lower_gen_branch::{
 };
 use crate::elab::lower_gen_break::disjoin_bools;
 use crate::elab::lower_gen_finish::{
-    finish_all_primed_updates, finish_loop_theta, materialize_level_refs,
-    materialize_post_checkpoint, open_checkpoint_barrier,
+    finish_loop_theta, materialize_level_refs, materialize_post_checkpoint, open_checkpoint_barrier,
 };
 use crate::elab::lower_gen_loop_ops::{
     push_loop_exprs, schedule_next_while_or_finish, step_after_next_while, step_guard_chain,
@@ -43,6 +44,8 @@ pub(crate) enum LoopStage {
     AfterPrimedDirect,
     EvalPrimedVal,
     EvalPrimedStmt,
+    AfterEffectStmt,
+    AfterBareExpr,
     AfterUntilGuards,
     AfterNextWhileGuards,
 }
@@ -51,6 +54,10 @@ pub(crate) struct LoopLowerState {
     pub(crate) parent: RegionId,
     pub(crate) plan: GenLoopPlan,
     pub(crate) parsed: ParsedLoopBody,
+    pub(crate) body_mode: LoopBodyMode,
+    pub(crate) bare_fact: EdgeFact,
+    pub(crate) bare_slot: Option<usize>,
+    pub(crate) effect_idx: usize,
     pub(crate) gen_var_idx: FastHashMap<SymId, usize>,
     pub(crate) step_local_idx: FastHashMap<SymId, usize>,
     pub(crate) out_fact: EdgeFact,
@@ -195,6 +202,14 @@ fn step_loop_stage(
             step_resume_primed_tree(ctx, st, Some(v))
         }
         LoopStage::EvalPrimedStmt => step_resume_primed_tree(ctx, st, None),
+        LoopStage::AfterEffectStmt => {
+            let _ = vals.pop();
+            step_zir_loop_post_primed(ctx, st)
+        }
+        LoopStage::AfterBareExpr => {
+            let v = pop_val(vals);
+            finish_zir_loop_bare_expr(ctx, st, v)
+        }
         LoopStage::AfterUntilGuards => step_after_until(ctx, st, vals),
         LoopStage::AfterNextWhileGuards => step_after_next_while(ctx, st, vals),
     }
@@ -388,24 +403,7 @@ fn step_start_primed_upd(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState) -> L
             }
         }
     }
-    finish_all_primed_updates(ctx, st);
-    if !st.parsed.until_conds.is_empty() {
-        let first = st.parsed.until_conds[0];
-        st.guard_chain = Some(GuardChainState::new(
-            st.cur_reg,
-            st.parsed.until_conds.clone(),
-            true,
-        ));
-        st.stage = LoopStage::AfterUntilGuards;
-        return LoopAdvance::PushExprs(vec![first]);
-    }
-    st.after_until = ctx.emit_const(
-        st.cur_reg,
-        ConstVal::Bool(true),
-        EdgeFact::typed(ZirType::Bool),
-        st.span,
-    );
-    schedule_next_while_or_finish(ctx, st)
+    step_zir_loop_post_primed(ctx, st)
 }
 
 fn step_resume_primed_tree(

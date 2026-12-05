@@ -358,12 +358,7 @@ pub(crate) fn run_k_ctrl_step(
             arg_count,
             span,
         } => finish_kcall(ctx, call_id, kind, arg_count, span, vals),
-        KStep::FinishBlock {
-            bindings,
-            has_result,
-            mark,
-            span,
-        } => finish_kblock(ctx, &bindings, has_result, mark, span, vals),
+        KStep::FinishBlock(fb) => finish_kblock(ctx, *fb, vals),
         KStep::FinishElse { arms, span } => finish_kelse(ctx, &arms, span, vals),
         KStep::FinishMatch {
             scrutinee_ty,

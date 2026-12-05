@@ -11,6 +11,8 @@ use zed_span::Span;
 use zed_syntax::ast::{Expr, ExprId, InitTarget, Stmt};
 
 use crate::elab::ElabError;
+use crate::elab::block_elab::LoopBodyMode;
+use crate::elab::block_elab::kloop::{KStepLocalsSource, build_kloop_value};
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::lower_gen_branch::TreeMode;
 use crate::elab::lower_gen_branch::deps::TreeDepCache;
@@ -211,20 +213,32 @@ pub(super) fn emit_klazy_guards(
 pub(super) fn build_kbroken_exit_tuple(
     ctx: &mut KernelLowerer<'_>,
     plan: &GenLoopPlan,
+    body_mode: LoopBodyMode,
     state_syms: (SymId, &[SymId], SymId, &[SymId]),
     computed: &[bool],
-    skipped_atom: SymId,
+    atoms: (SymId, SymId),
     span: Span,
 ) -> TermId {
     let (t_sym, gv_syms, fr_sym, sl_syms) = state_syms;
+    let (oob_atom, skipped_atom) = atoms;
     let steps = kprim(
         Prim::Add,
         vec![kvar(t_sym, span, ctx), kint(1, span, ctx)],
         span,
         ctx,
     );
-    let broken_frame =
-        build_kframe_record(ctx, plan, gv_syms, sl_syms, computed, skipped_atom, span);
+    let src = KStepLocalsSource::Partial { sl_syms, computed };
+    let broken_frame = build_kloop_value(
+        ctx,
+        plan,
+        body_mode,
+        gv_syms,
+        src,
+        None,
+        oob_atom,
+        skipped_atom,
+        span,
+    );
     let frames1 = kprim(
         Prim::MapSet,
         vec![
@@ -235,56 +249,19 @@ pub(super) fn build_kbroken_exit_tuple(
         span,
         ctx,
     );
-    let rec = build_kexported_record(ctx, plan, gv_syms, span);
+    let rec = build_kloop_value(
+        ctx,
+        plan,
+        body_mode,
+        gv_syms,
+        src,
+        None,
+        oob_atom,
+        skipped_atom,
+        span,
+    );
     ctx.arena
         .alloc_spanned(Term::Tuple(vec![rec, steps, frames1]), span)
-}
-
-pub(super) fn build_kexported_record(
-    ctx: &mut KernelLowerer<'_>,
-    plan: &GenLoopPlan,
-    gv_syms: &[SymId],
-    span: Span,
-) -> TermId {
-    let mut fields: Vec<(SymId, TermId)> = plan
-        .gen_vars
-        .iter()
-        .enumerate()
-        .filter(|(_, gv)| !gv.local)
-        .map(|(i, gv)| (gv.name, kvar(gv_syms[i], span, ctx)))
-        .collect();
-    fields.sort_by_key(|(s, _)| s.0);
-    ctx.arena.alloc_spanned(Term::Record(fields), span)
-}
-
-pub(super) fn build_kframe_record(
-    ctx: &mut KernelLowerer<'_>,
-    plan: &GenLoopPlan,
-    gv_syms: &[SymId],
-    sl_syms: &[SymId],
-    computed: &[bool],
-    skipped_atom: SymId,
-    span: Span,
-) -> TermId {
-    let mut fields: Vec<(SymId, TermId)> = Vec::new();
-    for (i, gv) in plan.gen_vars.iter().enumerate() {
-        if !gv.local {
-            fields.push((gv.name, kvar(gv_syms[i], span, ctx)));
-        }
-    }
-    for (slot, sl) in plan.step_locals.iter().enumerate() {
-        if !sl.local {
-            let v = if computed.get(slot).copied().unwrap_or(false) {
-                kvar(sl_syms[slot], span, ctx)
-            } else {
-                ctx.arena
-                    .alloc_spanned(Term::Lit(Value::atom(skipped_atom)), span)
-            };
-            fields.push((sl.name, v));
-        }
-    }
-    fields.sort_by_key(|(s, _)| s.0);
-    ctx.arena.alloc_spanned(Term::Record(fields), span)
 }
 
 pub(super) fn bind_kloop_vars(
@@ -353,6 +330,7 @@ pub(super) fn finish_kstep_guards(
     parsed: &ParsedLoopBody,
     loop_defs: &LoopDefs,
     step_fn_sym: SymId,
+    done_rec: TermId,
     next_state: (SymId, SymId, SymId, &[SymId]),
     act_info: (&[Option<SymId>], &FastHashMap<SymId, usize>, SymId),
     span: Span,
@@ -371,7 +349,6 @@ pub(super) fn finish_kstep_guards(
         },
         span,
     );
-    let done_rec = build_kexported_record(ctx, plan, next_gv_syms, span);
     let nt_v = kvar(next_t_sym, span, ctx);
     let nf_v = kvar(next_fr_sym, span, ctx);
     let done_tup = ctx

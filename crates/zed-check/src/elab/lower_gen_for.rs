@@ -12,15 +12,19 @@ use zed_span::Span;
 use zed_syntax::ast::{ExprId, ForGen, StmtId};
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, ValueId, ZirType};
 
+use crate::elab::block_elab::{
+    ForDiscardPlan, apply_zir_for_discard_guard, classify_for_stmt_discard,
+};
+use crate::elab::block_plan::expr_has_loose_atoms;
 use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, pop_val};
+use crate::elab::lower_gen::for_theta::init_for_lower_state;
 use crate::elab::lower_gen::{GenFrameKind, GenLowerFrame};
 use crate::elab::lower_gen_branch::{
     GenTreeState, TreeStep, resume_gen_tree_stmt, resume_gen_tree_val, start_gen_tree,
 };
 use crate::elab::lower_gen_for_ops::{
-    ForBodyItem, ForIterKind, classify_for_iter_fact, close_for_iter_atom_guard, emit_for_step_lt,
-    finish_for_theta, handle_after_nested_gen, open_for_gamma, open_for_guard_step,
-    setup_for_theta_entry, split_for_body,
+    ForBodyItem, ForIterKind, close_for_iter_atom_guard, emit_for_step_lt, finish_for_theta,
+    handle_after_nested_gen, open_for_gamma, open_for_guard_step, setup_for_theta_entry,
 };
 
 pub(crate) struct ForGuardGamma {
@@ -38,8 +42,11 @@ pub(crate) enum ForStage {
     Where,
     While,
     BodyItems,
+    AfterDiscardStmt,
+    SaveBareBody,
     EvalBreakVal,
     EvalBreakStmt,
+    PostEffect,
     Body,
     Until,
 }
@@ -55,9 +62,16 @@ pub(crate) struct ForLowerState {
     pub(crate) while_conds: Vec<ExprId>,
     pub(crate) guard_idx: usize,
     pub(crate) body_items: Vec<ForBodyItem>,
+    pub(crate) post_items: Vec<ForBodyItem>,
     pub(crate) item_idx: usize,
+    pub(crate) in_post_items: bool,
     pub(crate) until_conds: Vec<ExprId>,
     pub(crate) body_tail: Option<ExprId>,
+    pub(crate) post_effect: Option<ExprId>,
+    pub(crate) active_post_eff: Option<ExprId>,
+    pub(crate) saved_body_val: Option<ValueId>,
+    pub(crate) pending_discard: Option<ForDiscardPlan>,
+    pub(crate) is_empty_body: bool,
     pub(crate) iter_kind: ForIterKind,
     pub(crate) iter_can_atom: bool,
     pub(crate) any_guard_fallible: bool,
@@ -88,7 +102,7 @@ pub(crate) struct ForLowerState {
 )]
 pub(crate) fn enter_for_zir(
     ctx: &mut ZirLowerer<'_>,
-    mut gens: Vec<ForGen>,
+    gens: Vec<ForGen>,
     guard: Option<ExprId>,
     body: ExprId,
     inherited_acc: Option<ValueId>,
@@ -97,65 +111,8 @@ pub(crate) fn enter_for_zir(
     work: &mut Vec<LowerStep>,
     gen_frames: &mut Vec<GenLowerFrame>,
 ) {
-    let gen_clause = gens.remove(0);
-    let iter_expr = gen_clause.iter;
-    let raw_iter_fact = ctx.expr_fact(iter_expr);
-    let (iter_kind, key_fact, elem_fact, iter_src_fact, iter_can_atom) =
-        classify_for_iter_fact(&raw_iter_fact);
-    let (while_conds, body_items, until_conds, body_tail) = if gens.is_empty() {
-        let parts = split_for_body(ctx, body);
-        (
-            parts.while_conds,
-            parts.body_items,
-            parts.until_conds,
-            parts.body_tail,
-        )
-    } else {
-        (Vec::new(), Vec::new(), Vec::new(), None)
-    };
-    let any_guard_fallible = !gens.is_empty()
-        || guard
-            .iter()
-            .chain(while_conds.iter())
-            .chain(until_conds.iter())
-            .any(|&c| ctx.expr_fact(c).ty != ZirType::Bool);
-    let st = ForLowerState {
-        parent: ctx.cur_region,
-        iter_guard: None,
-        gen_clause,
-        remaining_gens: gens,
-        guard,
-        body_expr: body,
-        inherited_acc,
-        while_conds,
-        guard_idx: 0,
-        body_items,
-        item_idx: 0,
-        until_conds,
-        body_tail,
-        iter_kind,
-        iter_can_atom,
-        any_guard_fallible,
-        key_fact,
-        elem_fact,
-        iter_src_fact,
-        out_fact,
-        span,
-        br_zero: RegionId(0),
-        br_run: RegionId(0),
-        enter_pred: ValueId(0),
-        theta_body: RegionId(0),
-        cur_reg: RegionId(0),
-        cur_params: [ValueId(0); 6],
-        outer_fwd: [ValueId(0); 6],
-        next_acc: ValueId(0),
-        next_stopped: ValueId(0),
-        next_err: ValueId(0),
-        scope_mark: ctx.mark_scope(),
-        active_tree: None,
-        gammas: Vec::new(),
-        stage: ForStage::Iter,
-    };
+    let (iter_expr, st) =
+        init_for_lower_state(ctx, gens, guard, body, inherited_acc, out_fact, span);
     let resume_at = work.len();
     gen_frames.push(GenLowerFrame {
         resume_at,
@@ -275,11 +232,37 @@ fn step_for_stage(
             ForAdvance::Continue
         }
         ForStage::BodyItems => step_for_body_items(ctx, st),
+        ForStage::AfterDiscardStmt => {
+            let v = pop_val(vals);
+            if let Some(plan) = st.pending_discard.take() {
+                apply_zir_for_discard_guard(ctx, st, plan, v);
+            }
+            st.stage = ForStage::BodyItems;
+            ForAdvance::Continue
+        }
+        ForStage::SaveBareBody => {
+            st.saved_body_val = Some(pop_val(vals));
+            st.in_post_items = true;
+            st.item_idx = 0;
+            st.stage = ForStage::BodyItems;
+            ForAdvance::Continue
+        }
         ForStage::EvalBreakVal => {
             let v = pop_val(vals);
             step_for_break_tree(ctx, st, Some(v))
         }
         ForStage::EvalBreakStmt => step_for_break_tree(ctx, st, None),
+        ForStage::PostEffect => {
+            let v = pop_val(vals);
+            if let Some(eff) = st.active_post_eff.take()
+                && expr_has_loose_atoms(ctx.typed, eff)
+            {
+                let span = ctx.ast.expr_span(eff).unwrap_or(st.span);
+                apply_zir_for_discard_guard(ctx, st, ForDiscardPlan::Single { expr: eff, span }, v);
+            }
+            st.stage = ForStage::Body;
+            ForAdvance::Continue
+        }
         ForStage::AfterNestedGen | ForStage::Body | ForStage::Until => ForAdvance::Return,
     }
 }
@@ -329,10 +312,26 @@ fn schedule_for_while_or_items(st: &mut ForLowerState) -> ForAdvance {
 }
 
 fn step_for_body_items(ctx: &mut ZirLowerer<'_>, st: &mut ForLowerState) -> ForAdvance {
-    if let Some(&item) = st.body_items.get(st.item_idx) {
+    let items = if st.in_post_items {
+        &st.post_items
+    } else {
+        &st.body_items
+    };
+    if let Some(&item) = items.get(st.item_idx) {
         st.item_idx += 1;
         match item {
-            ForBodyItem::Stmt(sid) => ForAdvance::ExecStmt(sid),
+            ForBodyItem::Stmt(sid) => {
+                if let Some(plan) = classify_for_stmt_discard(ctx.ast, ctx.typed, sid) {
+                    let expr = match &plan {
+                        ForDiscardPlan::Single { expr, .. } => *expr,
+                        ForDiscardPlan::TupleBind { value, .. } => *value,
+                    };
+                    st.pending_discard = Some(plan);
+                    st.stage = ForStage::AfterDiscardStmt;
+                    return ForAdvance::PushExprs(vec![expr]);
+                }
+                ForAdvance::ExecStmt(sid)
+            }
             ForBodyItem::BareBreak => {
                 let tv = ctx.emit_const(
                     st.cur_reg,
@@ -350,8 +349,22 @@ fn step_for_body_items(ctx: &mut ZirLowerer<'_>, st: &mut ForLowerState) -> ForA
                 dispatch_for_break_step(ctx, st, tree, step)
             }
         }
+    } else if !st.in_post_items
+        && let Some(tail) = st.body_tail
+        && (!st.post_items.is_empty() || st.post_effect.is_some())
+    {
+        st.stage = ForStage::SaveBareBody;
+        ForAdvance::PushExprs(vec![tail])
+    } else if let Some(eff) = st.post_effect.take() {
+        st.active_post_eff = Some(eff);
+        st.stage = ForStage::PostEffect;
+        ForAdvance::PushExprs(vec![eff])
     } else {
-        let tail = st.body_tail;
+        let tail = if st.saved_body_val.is_some() {
+            None
+        } else {
+            st.body_tail
+        };
         st.stage = ForStage::Body;
         tail.map_or(ForAdvance::Continue, |t| ForAdvance::PushExprs(vec![t]))
     }
@@ -406,24 +419,19 @@ fn handle_after_for_body(
     vals: &mut Vec<ValueId>,
     gen_frames: &mut Vec<GenLowerFrame>,
 ) {
-    let body_val = if st.body_tail.is_some() {
-        pop_val(vals)
+    st.next_acc = if st.is_empty_body {
+        st.cur_params[3]
     } else {
-        ctx.emit_const(
+        let body_val = crate::elab::block_elab::emit_zir_for_body_val(ctx, &st, vals);
+        let acc_arr_f = EdgeFact::typed(ZirType::Array(Box::new(ctx.expr_fact(st.body_expr).ty)));
+        ctx.emit_prim(
             st.cur_reg,
-            ConstVal::Unit,
-            EdgeFact::typed(ZirType::Unit),
+            PrimOp::ArrayPush,
+            &[st.cur_params[3], body_val],
+            acc_arr_f,
             st.span,
         )
     };
-    let acc_arr_f = EdgeFact::typed(ZirType::Array(Box::new(ctx.expr_fact(st.body_expr).ty)));
-    st.next_acc = ctx.emit_prim(
-        st.cur_reg,
-        PrimOp::ArrayPush,
-        &[st.cur_params[3], body_val],
-        acc_arr_f,
-        st.span,
-    );
     st.next_err = ctx.emit_const(st.cur_reg, ConstVal::Unit, EdgeFact::unknown(), st.span);
     if let Some(&first_u) = st.until_conds.first() {
         st.guard_idx = 0;

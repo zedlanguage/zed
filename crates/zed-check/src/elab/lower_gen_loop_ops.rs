@@ -10,6 +10,7 @@ use zed_span::Span;
 use zed_syntax::ast::ExprId;
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, ValueId, ZirType};
 
+use crate::elab::block_elab::LoopBodyMode;
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, pop_val};
 pub(crate) use crate::elab::lower_gen::loop_guards::{
     after_loop_pre_while, emit_array_get, emit_array_pack_or_unit, emit_array_set,
@@ -26,9 +27,10 @@ use crate::elab::lower_gen_tree::{build_loop_carried_facts, build_loop_state_fac
 use crate::gen_check::GenLoopPlan;
 
 pub(crate) fn new_loop_lower_state(
-    ctx: &ZirLowerer<'_>,
+    ctx: &mut ZirLowerer<'_>,
     plan: GenLoopPlan,
     parsed: ParsedLoopBody,
+    body_mode: LoopBodyMode,
     ext_demand: ExternalFramesDemand,
     out_fact: EdgeFact,
     span: Span,
@@ -36,8 +38,17 @@ pub(crate) fn new_loop_lower_state(
     let skipped_atom = ctx.interner.get("skippedByBreak").unwrap_or(SymId(0));
     let oob_atom = ctx.interner.get("outOfBounds").unwrap_or(SymId(0));
     let (gen_var_idx, step_local_idx) = index_loop_names(&plan);
-    let (gen_facts, local_facts, gen_state_fact, locals_state_fact) =
-        build_loop_state_facts(ctx, &plan, skipped_atom, oob_atom);
+    let (bare_fact, bare_slot) = match body_mode {
+        LoopBodyMode::BareExpr(e) => (ctx.expr_fact(e), Some(plan.step_locals.len())),
+        LoopBodyMode::Record | LoopBodyMode::Empty => (EdgeFact::typed(ZirType::Unit), None),
+    };
+    let (gen_facts, local_facts, gen_state_fact, locals_state_fact) = build_loop_state_facts(
+        ctx,
+        &plan,
+        skipped_atom,
+        oob_atom,
+        bare_slot.map(|_| &bare_fact),
+    );
     let (track_frames, frame_bound) =
         resolve_frame_tracking(&plan, parsed.unbounded_self_frames, ext_demand);
     let frames_state_fact = if track_frames {
@@ -65,6 +76,9 @@ pub(crate) fn new_loop_lower_state(
         parent: ctx.cur_region,
         plan,
         parsed,
+        body_mode,
+        bare_fact,
+        bare_slot,
         gen_var_idx,
         step_local_idx,
         out_fact,
@@ -91,6 +105,9 @@ struct LoopStateSeed {
     parent: RegionId,
     plan: GenLoopPlan,
     parsed: ParsedLoopBody,
+    body_mode: LoopBodyMode,
+    bare_fact: EdgeFact,
+    bare_slot: Option<usize>,
     gen_var_idx: FastHashMap<SymId, usize>,
     step_local_idx: FastHashMap<SymId, usize>,
     out_fact: EdgeFact,
@@ -123,6 +140,10 @@ fn init_empty_loop_state(s: LoopStateSeed) -> LoopLowerState {
         parent: s.parent,
         plan: s.plan,
         parsed: s.parsed,
+        body_mode: s.body_mode,
+        bare_fact: s.bare_fact,
+        bare_slot: s.bare_slot,
+        effect_idx: 0,
         gen_var_idx: s.gen_var_idx,
         step_local_idx: s.step_local_idx,
         out_fact: s.out_fact,

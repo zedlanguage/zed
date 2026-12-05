@@ -11,12 +11,13 @@ use zed_zir::{
 };
 
 use crate::elab::ElabError;
+use crate::elab::block_elab::finish_zir_block;
 use crate::elab::lower_discard::{enter_zir_block, run_discard_guard_step};
 use crate::elab::lower_expr_call::{bind_targets, eval_arg_source, finish_call};
 use crate::elab::lower_expr_ctrl::step_control_flow;
 use crate::elab::lower_expr_enter::{enter_expr, exec_stmt, finish_is};
 use crate::elab::lower_expr_record::run_record_step;
-use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, drain_vals, pop_val};
+use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, drain_vals, pop_val};
 use crate::elab::lower_expr_with::lower_unit_to_zir_with_seeds;
 use crate::elab::lower_gen::{GenLowerState, drain_gen_frames, try_enter_gen_expr};
 use crate::elab::lower_gen_break::expr_frames_demand_mode;
@@ -75,6 +76,7 @@ fn run_step(
         LowerStep::FinishTuple { .. }
         | LowerStep::FinishArray { .. }
         | LowerStep::EnterBlock { .. }
+        | LowerStep::FinishBlock { .. }
         | LowerStep::PopDiscard => run_value_or_block_step(ctx, step, work, vals),
         LowerStep::FinishIs {
             negated,
@@ -112,14 +114,6 @@ fn run_step(
         }
         LowerStep::FinishReturnStmt { count, fact, span } => {
             finish_return_stmt(ctx, count, fact, span, vals);
-            Ok(())
-        }
-        LowerStep::FinishBlock {
-            has_result,
-            mark,
-            span,
-        } => {
-            finish_block(ctx, has_result, mark, span, vals);
             Ok(())
         }
         LowerStep::Record(rs) => run_record_step(ctx, rs, work, vals),
@@ -161,6 +155,13 @@ fn run_value_or_block_step(
             fact,
             span,
         } => enter_zir_block(ctx, stmts, tail, prefix_discard, fact, span, work)?,
+        LowerStep::FinishBlock {
+            block_expr,
+            has_result,
+            fact,
+            mark,
+            span,
+        } => finish_zir_block(ctx, block_expr, has_result, fact, mark, span, vals),
         LowerStep::PopDiscard => {
             let _ = vals.pop();
         }
@@ -245,27 +246,6 @@ fn finish_return_stmt(
     {
         *slot = Some(ret_val);
     }
-}
-
-fn finish_block(
-    ctx: &mut ZirLowerer<'_>,
-    has_tail: bool,
-    mark: ScopeMark,
-    span: Span,
-    vals: &mut Vec<ValueId>,
-) {
-    let tail_val = if has_tail { vals.pop() } else { None };
-    let early = ctx.block_returns.pop().flatten();
-    let res = early.or(tail_val).unwrap_or_else(|| {
-        ctx.emit_const(
-            ctx.cur_region,
-            ConstVal::Unit,
-            EdgeFact::typed(ZirType::Unit),
-            span,
-        )
-    });
-    ctx.rollback_scope(mark);
-    vals.push(res);
 }
 
 pub(crate) fn binop_to_prim(op: BinOp, span: Span) -> Result<PrimOp, ElabError> {

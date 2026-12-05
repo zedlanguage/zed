@@ -12,6 +12,7 @@ use zed_span::Span;
 use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Param};
 use zed_types::TypeNode;
 
+use crate::elab::block_elab::{record_kexit0_main, wrap_kernel_implicit_exit0_main};
 use crate::elab::kernel_bridge_flow::{
     drain_kgen_frames, order_gen_callees_first, try_enter_kgen_or_rec,
 };
@@ -87,11 +88,12 @@ pub(crate) struct KernelLowerer<'a> {
     pub(crate) non_tail_depth: u32,
     pub(crate) overload_alias_defs: FastHashSet<DefId>,
     pub(crate) gen_state: KGenState,
+    pub(crate) exit0_main_def: Option<DefId>,
     next_fresh: u32,
 }
 
 impl<'a> KernelLowerer<'a> {
-    fn new(
+    pub(crate) fn new(
         ast: &'a AstArena,
         resolved: &'a ResolvedUnit,
         typed: &'a TypedUnit,
@@ -116,6 +118,7 @@ impl<'a> KernelLowerer<'a> {
             non_tail_depth: 0,
             overload_alias_defs: FastHashSet::default(),
             gen_state: KGenState::default(),
+            exit0_main_def: None,
             next_fresh: 0xC000_0000,
         }
     }
@@ -172,15 +175,24 @@ impl<'a> KernelLowerer<'a> {
             let span = self.ast.decl_span(decl_id).unwrap_or_else(Span::synthetic);
             match decl {
                 Decl::Function {
-                    name, params, body, ..
+                    name,
+                    params,
+                    ret_ty,
+                    body,
+                    ..
                 }
                 | Decl::Method {
-                    name, params, body, ..
+                    name,
+                    params,
+                    ret_ty,
+                    body,
+                    ..
                 } => {
                     let is_method = matches!(decl, Decl::Method { .. });
                     if let Some(def_id) = self.resolved.decl_def(decl_id) {
                         if !is_method {
                             self.scope_syms.insert(*name, def_sym(def_id));
+                            record_kexit0_main(self, def_id, *name, ret_ty.is_some(), *body);
                         }
                         self.func_order.push(def_id);
                         self.func_infos.insert(
@@ -317,7 +329,12 @@ impl<'a> KernelLowerer<'a> {
             (info.name, info.params, info.is_method, info.body, info.span);
         let mark = self.sym_undo.len();
         let param_syms = self.bind_func_params(&params, is_method);
-        let body_term = self.lower_expr_iter(body_expr)?;
+        let raw_body = self.lower_expr_iter(body_expr)?;
+        let body_term = if self.exit0_main_def == Some(def_id) {
+            wrap_kernel_implicit_exit0_main(self, body_expr, raw_body, span)
+        } else {
+            raw_body
+        };
         self.rollback_scope(mark);
 
         let fn_sym = def_sym(def_id);
@@ -393,7 +410,7 @@ impl<'a> KernelLowerer<'a> {
                 KStep::EnterExpr(eid) => self.enter_kexpr(eid, &mut work, &mut vals)?,
                 other => run_k_ctrl_step(self, other, &mut work, &mut vals)?,
             }
-            drain_kgen_frames(self, frame_base, &work, &mut vals)?;
+            drain_kgen_frames(self, frame_base, &mut work, &mut vals)?;
         }
         vals.pop().ok_or(ElabError::MissingAstNode {
             kind: "expr",

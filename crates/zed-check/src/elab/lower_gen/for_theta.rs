@@ -5,13 +5,15 @@
 
 use zed_num::Int;
 use zed_span::Span;
-use zed_syntax::ast::{Expr, ExprId, Stmt};
+use zed_syntax::ast::{ExprId, ForGen};
 use zed_zir::{ConstVal, EdgeFact, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
+use crate::elab::block_elab::{for_body_has_fallible_discard, split_for_body_uniform};
 use crate::elab::lower_expr_step::ZirLowerer;
-use crate::elab::lower_gen_break::subtree_has_break;
-use crate::elab::lower_gen_for::ForLowerState;
-use crate::elab::lower_gen_for_ops::{ForBodyItem, close_for_iter_atom_guard, strip_union_atoms};
+use crate::elab::lower_gen_for::{ForLowerState, ForStage};
+use crate::elab::lower_gen_for_ops::{
+    ForBodyItem, classify_for_iter_fact, close_for_iter_atom_guard, strip_union_atoms,
+};
 
 pub(crate) fn finish_for_theta(
     ctx: &mut ZirLowerer<'_>,
@@ -170,49 +172,113 @@ pub(crate) fn emit_for_step_lt(
     )
 }
 
+#[derive(Default)]
 pub(crate) struct SplitForBody {
     pub(crate) while_conds: Vec<ExprId>,
     pub(crate) body_items: Vec<ForBodyItem>,
+    pub(crate) post_items: Vec<ForBodyItem>,
     pub(crate) until_conds: Vec<ExprId>,
     pub(crate) body_tail: Option<ExprId>,
+    pub(crate) post_effect: Option<ExprId>,
 }
 
 pub(crate) fn split_for_body(ctx: &ZirLowerer<'_>, body: ExprId) -> SplitForBody {
-    let Some(Expr::Block { stmts, tail }) = ctx.ast.expr(body) else {
-        return SplitForBody {
-            while_conds: Vec::new(),
-            body_items: Vec::new(),
-            until_conds: Vec::new(),
-            body_tail: Some(body),
-        };
-    };
-    let mut whiles = Vec::new();
-    let mut items = Vec::new();
-    let mut untils = Vec::new();
-    for &sid in stmts {
-        match ctx.ast.stmt(sid) {
-            Some(Stmt::While(c)) => whiles.push(*c),
-            Some(Stmt::Until(c)) => untils.push(*c),
-            Some(Stmt::Break) => items.push(ForBodyItem::BareBreak),
-            Some(Stmt::Expr(e)) => {
-                if subtree_has_break(ctx.ast, *e) {
-                    items.push(ForBodyItem::BreakExpr(*e));
-                } else {
-                    items.push(ForBodyItem::Stmt(sid));
-                }
-            }
-            _ => items.push(ForBodyItem::Stmt(sid)),
-        }
-    }
+    let sp = split_for_body_uniform(ctx.ast, ctx.resolved, ctx.typed, ctx.interner, body);
     SplitForBody {
-        while_conds: whiles,
-        body_items: items,
-        until_conds: untils,
-        body_tail: *tail,
+        while_conds: sp.while_conds,
+        body_items: sp.body_items,
+        post_items: sp.post_items,
+        until_conds: sp.until_conds,
+        body_tail: sp.body_tail,
+        post_effect: sp.post_effect,
     }
 }
 
+/// Initializes a [`ForLowerState`] for `enter_for_zir`.
+pub(crate) fn init_for_lower_state(
+    ctx: &mut ZirLowerer<'_>,
+    mut gens: Vec<ForGen>,
+    guard: Option<ExprId>,
+    body: ExprId,
+    inherited_acc: Option<ValueId>,
+    out_fact: EdgeFact,
+    span: Span,
+) -> (ExprId, ForLowerState) {
+    let gen_clause = gens.remove(0);
+    let iter_expr = gen_clause.iter;
+    let raw_iter_fact = ctx.expr_fact(iter_expr);
+    let (iter_kind, key_fact, elem_fact, iter_src_fact, iter_can_atom) =
+        classify_for_iter_fact(&raw_iter_fact);
+    let parts = if gens.is_empty() {
+        split_for_body(ctx, body)
+    } else {
+        SplitForBody::default()
+    };
+    let is_empty_body = ctx.typed.blocks.is_empty_form(body);
+    let any_guard_fallible = !gens.is_empty()
+        || guard
+            .iter()
+            .chain(parts.while_conds.iter())
+            .chain(parts.until_conds.iter())
+            .any(|&c| ctx.expr_fact(c).ty != ZirType::Bool)
+        || for_body_has_fallible_discard(
+            ctx.ast,
+            ctx.typed,
+            &parts.body_items,
+            &parts.post_items,
+            parts.post_effect,
+        );
+    let st = ForLowerState {
+        parent: ctx.cur_region,
+        iter_guard: None,
+        gen_clause,
+        remaining_gens: gens,
+        guard,
+        body_expr: body,
+        inherited_acc,
+        while_conds: parts.while_conds,
+        guard_idx: 0,
+        body_items: parts.body_items,
+        post_items: parts.post_items,
+        item_idx: 0,
+        in_post_items: false,
+        until_conds: parts.until_conds,
+        body_tail: parts.body_tail,
+        post_effect: parts.post_effect,
+        active_post_eff: None,
+        saved_body_val: None,
+        pending_discard: None,
+        is_empty_body,
+        iter_kind,
+        iter_can_atom,
+        any_guard_fallible,
+        key_fact,
+        elem_fact,
+        iter_src_fact,
+        out_fact,
+        span,
+        br_zero: RegionId(0),
+        br_run: RegionId(0),
+        enter_pred: ValueId(0),
+        theta_body: RegionId(0),
+        cur_reg: RegionId(0),
+        cur_params: [ValueId(0); 6],
+        outer_fwd: [ValueId(0); 6],
+        next_acc: ValueId(0),
+        next_stopped: ValueId(0),
+        next_err: ValueId(0),
+        scope_mark: ctx.mark_scope(),
+        active_tree: None,
+        gammas: Vec::new(),
+        stage: ForStage::Iter,
+    };
+    (iter_expr, st)
+}
+
 pub(crate) fn for_acc_fact(st: &ForLowerState) -> EdgeFact {
+    if st.is_empty_body {
+        return EdgeFact::typed(ZirType::Unit);
+    }
     let (pure_out, _) = strip_union_atoms(&st.out_fact.ty);
     if matches!(pure_out, ZirType::Array(_)) {
         EdgeFact::typed(pure_out)

@@ -20,7 +20,7 @@ mod resume;
 use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
-use zed_resolve::{DefId, ResolveError, ResolvedUnit};
+use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, CallArg, DeclId, Expr, ExprId};
 use zed_zir::{
@@ -30,6 +30,7 @@ use zed_zir::{
 
 use self::lookback::{ActiveLoopCtx, try_enter_lookback_or_inline_call};
 use self::resume::resume_gen_frame;
+use crate::elab::block_elab::count_blocking_resolve_errors;
 use crate::elab::lower_expr::lower_unit_to_zir;
 use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer};
 use crate::elab::lower_gen_body::LoopLowerState;
@@ -71,17 +72,7 @@ pub fn lower_gen_unit_to_zir(
     interner: &Interner,
 ) -> Result<LoweredGenUnit, ElabError> {
     let type_errors = typed.diags.error_count();
-    let resolve_errors = resolved
-        .errors
-        .iter()
-        .filter(|err| {
-            !matches!(
-                err,
-                ResolveError::UnresolvedName { span, .. }
-                    if typed.resolved_builtin_spans.contains(span)
-            )
-        })
-        .count();
+    let resolve_errors = count_blocking_resolve_errors(ast, resolved, typed, interner);
     if type_errors > 0 || resolve_errors > 0 {
         return Err(ElabError::UntypecheckedInput {
             error_count: type_errors.saturating_add(resolve_errors),
@@ -389,14 +380,23 @@ fn enter_loop_zir(
     work: &mut Vec<LowerStep>,
     gen_state: &mut GenLowerState,
 ) {
-    let parsed = parse_loop_body(ctx, &plan, body);
+    let mut parsed = parse_loop_body(ctx, &plan, body);
+    let body_mode = crate::elab::block_elab::classify_loop_body_mode(
+        ctx.ast,
+        ctx.resolved,
+        ctx.typed,
+        ctx.interner,
+        eid,
+        body,
+    );
+    crate::elab::block_elab::attach_loop_body_mode(&mut parsed, body_mode);
     let ext_demand = gen_state
         .demand
         .per_loop
         .get(&eid)
         .copied()
         .unwrap_or(ExternalFramesDemand::None);
-    let st = new_loop_lower_state(ctx, plan, parsed, ext_demand, out_fact, span);
+    let st = new_loop_lower_state(ctx, plan, parsed, body_mode, ext_demand, out_fact, span);
     step_loop_init_eval(ctx, st, work, &mut Vec::new(), gen_state);
 }
 

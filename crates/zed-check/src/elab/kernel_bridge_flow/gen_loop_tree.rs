@@ -16,7 +16,7 @@ use crate::lit::parse_int_lexeme;
 
 use super::gen_loop::{klet, ktuple_get, kvar};
 
-pub(super) fn lower_ktree_expr(
+pub(crate) fn lower_ktree_expr(
     ctx: &mut KernelLowerer<'_>,
     eid: ExprId,
     mode: &TreeMode,
