@@ -58,6 +58,7 @@ mod iter_drop_resources;
 mod iter_drop_retire;
 pub mod join;
 pub mod limits;
+pub mod memo;
 pub mod objects;
 pub mod owned;
 mod owned_inspect;
@@ -200,6 +201,11 @@ pub use iter_drop::{
     exit_reclaim_raw, layout_on_cycle,
 };
 pub use limits::{LimitError, LimitTracker, MainLimits};
+pub use memo::{
+    ArenaPolicy, ConcurrentHit, ConcurrentInsertOutcome, ConcurrentMemoArena, CutoffResult,
+    FactAddr, FactDomain, FactHasher, KeyCoordinate, MemoArena, MemoCallInput, MemoContextId,
+    MemoEntryMeta, MemoError, MemoLimits, MemoStats, PromotedWord, canonical_f64_key_bits,
+};
 pub use owned::{OwnedWord, ReleaseError, WordRef};
 pub use pam::{
     Join3Policy, JoinRegion, PamBudget, PamError, PamIter, PamOrder, PamStats, PamTree,
