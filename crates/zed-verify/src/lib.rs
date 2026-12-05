@@ -8,6 +8,7 @@
 //! optimizer, type checker, or domain solvers cannot silently mask itself
 //! inside the verification check.
 
+pub mod bilinear;
 mod cert;
 mod cert_codec;
 mod cert_decode;
@@ -21,6 +22,7 @@ mod farkas;
 mod fuse_check;
 mod law_replay;
 mod linear;
+pub mod proof_kernel;
 pub mod rec_fuse_check;
 pub mod reuse_check;
 pub mod stream_fuse_check;
@@ -45,6 +47,12 @@ mod trace_order_codec;
 mod trace_order_tier3;
 mod trace_order_verify;
 
+pub use bilinear::{
+    BILINEAR_CERT_HASH_TAG, BilinearCert, BilinearError, BilinearReport, DEFAULT_MAX_PRODUCT_TERMS,
+    FactorEntry, FactorRole, KIND_BILINEAR_CERT, RingScope, TensorEntry, bilinear_cert_digest,
+    decode_bilinear_cert, encode_bilinear_cert, verify_bilinear_cert,
+    verify_bilinear_cert_with_limit,
+};
 pub use cert::{
     AlgebraLawId, BuilderKind, CERT_FORMAT_VERSION, DomainFactKind, FusionCert, LinearWitness,
     RewriteRule, RewriteStep, StepJustification, VerifyCert,
@@ -72,6 +80,13 @@ pub use law_replay::{
 pub use linear::{
     Combine, FarkasCert, FarkasStep, LinearCert, LinearIneq, LinearProblem, LinearTerm, RowDefect,
     VarDomain,
+};
+pub use proof_kernel::{
+    BinOp, CaseArm, CaseDomain, ChainKind, EvalBinding, EvalDomain, KIND_PROOF_TERM, LawContext,
+    LawId, MAX_CASE_ARMS, MAX_EVAL_POINTS, PROOF_TERM_HASH_TAG, PathStep, ProofError, ProofExpr,
+    ProofKernel, ProofPath, ProofTerm, ProofVal, ReflectProc, RegisteredLaw, RewriteDir,
+    THEOREM_HASH_TAG, Theorem, UnOp, decode_proof_term, encode_proof_term, expr_digest,
+    proof_term_digest,
 };
 pub use rec_fuse_check::{
     ContainerFuseSubKind, KIND_REC_FUSE_CERT, REC_FUSE_CERT_HASH_TAG, RecFuseAuditReport,
