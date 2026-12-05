@@ -8,7 +8,7 @@ use zed_ds::{BitSet, DenseMap, Id};
 use crate::ddg_rank::{DdgEdgeRank, ValueDdgRank, VersionRank};
 use crate::error::ZirError;
 use crate::frames_validate::validate_frame_window_plan_structural;
-use crate::ir::{NodeKind, ValueId, ZirModule};
+use crate::ir::{NodeId, NodeKind, RegionId, ValueId, ZirModule};
 use crate::patch_dynamic::DynamicPatchSpec;
 use crate::patch_validate::{validate_patch_plan, validate_splice_plan};
 use crate::stream_ir_validate::validate_stream_plan;
@@ -92,13 +92,18 @@ fn check_operand_rank_order(
     rank_by_val: &DenseMap<ValueId, VersionRank>,
 ) -> Result<(), ZirError> {
     for (nid, node) in module.nodes.iter_enumerated() {
-        let mut latest_in = module
-            .node_inputs(nid)
+        check_child_param_order(module, nid, node.kind, rank_by_val)?;
+        let Some(first_out) = module
+            .node_outputs(nid)
             .into_iter()
             .flatten()
-            .filter_map(|&v| rank_by_val.get(v).copied())
-            .max();
-        latest_in = max_child_result_rank(module, node.kind, rank_by_val, latest_in);
+            .copied()
+            .find(|&o| rank_by_val.get(o).is_some())
+        else {
+            continue;
+        };
+        let mut latest_in = max_direct_input_rank(module, nid, node.kind, first_out, rank_by_val)?;
+        latest_in = max_child_result_rank(module, node.kind, first_out, rank_by_val, latest_in)?;
         let Some(in_rank) = latest_in else {
             continue;
         };
@@ -116,48 +121,149 @@ fn check_operand_rank_order(
     Ok(())
 }
 
-fn max_child_result_rank(
+fn max_direct_input_rank(
     module: &ZirModule,
+    nid: NodeId,
+    kind: NodeKind,
+    first_out: ValueId,
+    rank_by_val: &DenseMap<ValueId, VersionRank>,
+) -> Result<Option<VersionRank>, ZirError> {
+    let mut latest: Option<VersionRank> = None;
+    for &v in module.node_inputs(nid).into_iter().flatten() {
+        let Some(&r) = rank_by_val.get(v) else {
+            return Err(ZirError::InvalidDdgRank {
+                value: first_out,
+                reason: "ranked node output requires every direct input to carry a DDG rank",
+            });
+        };
+        latest = Some(latest.map_or(r, |cur| cur.max(r)));
+    }
+    if let NodeKind::LoadParam { index } = kind
+        && let Some(def) = module.values.get(first_out)
+        && let Some(&param) = module
+            .regions
+            .get(def.region)
+            .and_then(|reg| reg.params.get(index as usize))
+    {
+        let Some(&r) = rank_by_val.get(param) else {
+            return Err(ZirError::InvalidDdgRank {
+                value: first_out,
+                reason: "ranked LoadParam output requires its region parameter to carry a DDG rank",
+            });
+        };
+        latest = Some(latest.map_or(r, |cur| cur.max(r)));
+    }
+    Ok(latest)
+}
+
+fn check_child_param_order(
+    module: &ZirModule,
+    nid: NodeId,
     kind: NodeKind,
     rank_by_val: &DenseMap<ValueId, VersionRank>,
-    mut acc: Option<VersionRank>,
-) -> Option<VersionRank> {
-    let mut absorb_region = |rid| {
-        if let Some(reg) = module.regions.get(rid) {
-            for &rv in &reg.results {
-                if let Some(&r) = rank_by_val.get(rv) {
-                    acc = Some(acc.map_or(r, |cur| cur.max(r)));
-                }
+) -> Result<(), ZirError> {
+    let inputs = module.node_inputs(nid).unwrap_or(&[]);
+    let check_slice = |rid: RegionId,
+                       inp_slice: &[ValueId],
+                       param_off: usize|
+     -> Result<(), ZirError> {
+        let params = module.regions.get(rid).map_or(&[][..], |r| &r.params);
+        for (&inp, &param) in inp_slice.iter().zip(params.iter().skip(param_off)) {
+            let Some(&pr) = rank_by_val.get(param) else {
+                continue;
+            };
+            let Some(&ir) = rank_by_val.get(inp) else {
+                return Err(ZirError::InvalidDdgRank {
+                    value: param,
+                    reason: "ranked child region parameter requires ranked parent input",
+                });
+            };
+            if !ir.strictly_precedes(pr) {
+                return Err(ZirError::InvalidDdgRank {
+                    value: param,
+                    reason: "child region parameter rank must strictly follow parent input rank",
+                });
             }
         }
+        Ok(())
     };
     match kind {
         NodeKind::Gamma { branches } => {
-            if let Some(brs) = module.gamma_branches(branches) {
-                for &br in brs {
-                    absorb_region(br);
-                }
+            let fwd = inputs.get(1..).unwrap_or(&[]);
+            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                check_slice(br, fwd, 0)?;
             }
         }
-        NodeKind::Theta { body } => absorb_region(body),
+        NodeKind::Theta { body } => check_slice(body, inputs, 0)?,
+        NodeKind::Lambda {
+            body, param_count, ..
+        } => check_slice(body, inputs, param_count as usize)?,
         NodeKind::ElseHandle {
             body,
             arms,
             default_arm,
         } => {
-            absorb_region(body);
-            if let Some(arm_slice) = module.else_arms(arms) {
-                for arm in arm_slice {
-                    absorb_region(arm.handler);
-                }
+            check_slice(body, inputs, 0)?;
+            for arm in module.else_arms(arms).unwrap_or(&[]) {
+                check_slice(arm.handler, inputs, 1)?;
             }
             if let Some(def_r) = default_arm {
-                absorb_region(def_r);
+                check_slice(def_r, inputs, 1)?;
             }
         }
         _ => {}
     }
-    acc
+    Ok(())
+}
+
+fn max_child_result_rank(
+    module: &ZirModule,
+    kind: NodeKind,
+    first_out: ValueId,
+    rank_by_val: &DenseMap<ValueId, VersionRank>,
+    mut acc: Option<VersionRank>,
+) -> Result<Option<VersionRank>, ZirError> {
+    let mut absorb_region = |rid| -> Result<(), ZirError> {
+        if let Some(reg) = module.regions.get(rid) {
+            for &rv in &reg.results {
+                let Some(&r) = rank_by_val.get(rv) else {
+                    return Err(ZirError::InvalidDdgRank {
+                        value: first_out,
+                        reason: "ranked node output requires every child region result to carry a DDG rank",
+                    });
+                };
+                acc = Some(acc.map_or(r, |cur| cur.max(r)));
+            }
+        }
+        Ok(())
+    };
+    match kind {
+        NodeKind::Gamma { branches } => {
+            if let Some(brs) = module.gamma_branches(branches) {
+                for &br in brs {
+                    absorb_region(br)?;
+                }
+            }
+        }
+        NodeKind::Theta { body } => absorb_region(body)?,
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            absorb_region(body)?;
+            if let Some(arm_slice) = module.else_arms(arms) {
+                for arm in arm_slice {
+                    absorb_region(arm.handler)?;
+                }
+            }
+            if let Some(def_r) = default_arm {
+                absorb_region(def_r)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(acc)
 }
 
 fn validate_ddg_rank_payload(entry: &ValueDdgRank) -> Result<(), ZirError> {

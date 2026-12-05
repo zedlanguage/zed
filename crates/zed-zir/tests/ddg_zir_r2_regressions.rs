@@ -18,10 +18,10 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, DdgEdgeRank, DynamicPatchSpec, EdgeFact, FrameAccessKind, FrameAccessSite,
+    ConstVal, DdgEdgeRank, DynamicPatchSpec, EdgeFact, ElseArm, FrameAccessKind, FrameAccessSite,
     FrameBoundsProof, FramePlanError, FrameVarWindowSpec, FrameWindowPlan, FuncId, ModuleBuilder,
     OrderTag, ParamSpec, PatchDomainPrune, PatchOpKind, PatchPlan, PatchTargetKind, PrimOp,
-    StreamEffect, StreamIrError, StreamMapOp, StreamPlan, StreamStage, StreamStageId,
+    RegionKind, StreamEffect, StreamIrError, StreamMapOp, StreamPlan, StreamStage, StreamStageId,
     StreamStageKind, ThetaRetentionSpec, ThetaStepCountSpec, ValueDdgRank, VersionRank,
     WaveScopeDepth, ZirEdgeInvertibility, ZirError, ZirModule, ZirType, alpha_hash_module,
     compute_stage_alpha_digests, infer_bounds_proof, validate_module, validate_stream_plan,
@@ -830,5 +830,161 @@ fn r5_u1_l6_ddg_validate_unranked_source_operand_order_and_upward_stream_scope()
         validate_stream_plan(&bad_inner),
         Err(StreamIrError::InvalidStageConfig { stage: 1, .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn r5_r2_u5_n2_ddg_validate_strict_operands_load_param_and_child_param_order() -> TestResult {
+    let mut int = Interner::new();
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let any_f = EdgeFact::typed(ZirType::Unknown);
+    let mut b = ModuleBuilder::new();
+    let (fid, body, ps) = b.begin_function(
+        int.intern("ddg_r2_n2"),
+        &[ParamSpec::new(int_f.clone())],
+        true,
+        sp,
+    )?;
+    b.set_entry(fid);
+    let (_, va) = b.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), sp)?;
+    let (_, vb) = b.emit_const(body, ConstVal::Int(Int::from(10)), int_f.clone(), sp)?;
+    let (_, vc) = b.emit_prim(body, PrimOp::Add, &[va, vb], int_f.clone(), sp)?;
+    let (_, vd) = b.emit_prim(body, PrimOp::Add, &[vc, vb], int_f.clone(), sp)?;
+    let (_, lp) = b.emit_load_param(body, 0, int_f.clone(), sp)?;
+    let (_, flag) = b.emit_const(body, ConstVal::Bool(true), bool_f.clone(), sp)?;
+
+    let (gb0, gp0) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(int_f.clone())])?;
+    b.set_region_results(gb0, &[gp0[0]])?;
+    let (gb1, gp1) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(int_f.clone())])?;
+    b.set_region_results(gb1, &[gp1[0]])?;
+    let (_, gout) = b.emit_gamma(
+        body,
+        flag,
+        &[ps[0]],
+        &[gb0, gb1],
+        std::slice::from_ref(&int_f),
+        sp,
+    )?;
+
+    let (tb, tp) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(int_f.clone())])?;
+    let (_, tcont) = b.emit_const(tb, ConstVal::Bool(false), bool_f, sp)?;
+    b.set_region_results(tb, &[tcont, tp[0]])?;
+    let (_, tout) = b.emit_theta(body, tb, &[gout[0]], std::slice::from_ref(&int_f), sp)?;
+
+    let (lb, lps) = b.create_region(
+        RegionKind::Lambda,
+        &[ParamSpec::new(int_f.clone()), ParamSpec::new(int_f.clone())],
+    )?;
+    b.set_region_results(lb, &[lps[1]])?;
+    let (_, _lval) = b.emit_lambda(body, lb, 1, 1, &[tout[0]], any_f.clone(), sp)?;
+
+    let (eb, ep) = b.create_region(RegionKind::ElseBody, &[ParamSpec::new(int_f.clone())])?;
+    b.set_region_results(eb, &[ep[0]])?;
+    let (eh, ehp) = b.create_region(
+        RegionKind::ElseHandler,
+        &[ParamSpec::new(any_f.clone()), ParamSpec::new(int_f.clone())],
+    )?;
+    b.set_region_results(eh, &[ehp[1]])?;
+    let (ed, edp) = b.create_region(
+        RegionKind::ElseHandler,
+        &[ParamSpec::new(any_f), ParamSpec::new(int_f.clone())],
+    )?;
+    b.set_region_results(ed, &[edp[1]])?;
+    let (_, eout) = b.emit_else_handle(
+        body,
+        eb,
+        &[ElseArm {
+            atom: int.intern("e"),
+            handler: eh,
+        }],
+        Some(ed),
+        &[tout[0]],
+        std::slice::from_ref(&int_f),
+        sp,
+    )?;
+    b.set_region_results(body, &[eout[0]])?;
+    let base = b.finish();
+    let rk =
+        |v, ep, st| ValueDdgRank::new(v, None, DdgEdgeRank::Tier1Static, VersionRank::new(ep, st));
+
+    // 1. R5-R2-U5: `(5, 0) -> unranked vc -> (0, 1)` MUST fail in validate_module.
+    let mut m_inv = base.clone();
+    m_inv.ddg_ranks = vec![rk(va, 5, 0), rk(vd, 0, 1)];
+    assert!(
+        matches!(validate_module(&m_inv), Err(ZirError::InvalidDdgRank { value, .. }) if value == vd)
+    );
+
+    // 2. R5-R2-U5: ranked `LoadParam` with unranked or non-increasing param MUST fail.
+    let mut m_lp_unr = base.clone();
+    m_lp_unr.ddg_ranks = vec![rk(lp, 0, 1)];
+    assert!(
+        matches!(validate_module(&m_lp_unr), Err(ZirError::InvalidDdgRank { value, .. }) if value == lp)
+    );
+    let mut m_lp_bad = base.clone();
+    m_lp_bad.ddg_ranks = vec![rk(ps[0], 2, 0), rk(lp, 1, 0)];
+    assert!(
+        matches!(validate_module(&m_lp_bad), Err(ZirError::InvalidDdgRank { value, .. }) if value == lp)
+    );
+
+    // 3. R5-R2-N2: unranked parent input OR non-increasing child param rank on Gamma/Theta/Lambda/ElseHandle!
+    for (inp, child) in [
+        (ps[0], gp0[0]),
+        (gout[0], tp[0]),
+        (tout[0], lps[1]),
+        (tout[0], ep[0]),
+        (tout[0], ehp[1]),
+        (tout[0], edp[1]),
+    ] {
+        let mut m_unr = base.clone();
+        m_unr.ddg_ranks = vec![rk(child, 1, 0)];
+        assert!(
+            matches!(validate_module(&m_unr), Err(ZirError::InvalidDdgRank { value, .. }) if value == child)
+        );
+
+        let mut m_rev = base.clone();
+        m_rev.ddg_ranks = vec![rk(inp, 2, 0), rk(child, 1, 0)];
+        if inp == gout[0] || inp == tout[0] {
+            m_rev.ddg_ranks.extend([
+                rk(ps[0], 0, 0),
+                rk(flag, 0, 1),
+                rk(gp0[0], 0, 2),
+                rk(gp1[0], 0, 3),
+            ]);
+        }
+        if inp == tout[0] {
+            m_rev
+                .ddg_ranks
+                .extend([rk(gout[0], 1, 1), rk(tp[0], 1, 2), rk(tcont, 1, 3)]);
+        }
+        assert!(
+            matches!(validate_module(&m_rev), Err(ZirError::InvalidDdgRank { value, .. }) if value == child)
+        );
+    }
+
+    // 4. R5-R2-U5: unranked child region result of Gamma/Theta/ElseHandle MUST fail!
+    let mut m_g_unr = base.clone();
+    m_g_unr.ddg_ranks = vec![
+        rk(ps[0], 0, 0),
+        rk(flag, 0, 1),
+        rk(gp0[0], 0, 2),
+        rk(gout[0], 0, 5),
+    ];
+    assert!(
+        matches!(validate_module(&m_g_unr), Err(ZirError::InvalidDdgRank { value, .. }) if value == gout[0])
+    );
+
+    // 5. Positive control: full topological ranks across Gamma/Theta/Lambda/ElseHandle/LoadParam pass!
+    let mut m_ok = base;
+    m_ok.ddg_ranks = [
+        ps[0], va, vb, vc, vd, lp, flag, gp0[0], gp1[0], gout[0], tp[0], tcont, tout[0], lps[1],
+        ep[0], ehp[1], edp[1], eout[0],
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, v)| rk(v, 0, i as u64))
+    .collect();
+    validate_module(&m_ok)?;
     Ok(())
 }

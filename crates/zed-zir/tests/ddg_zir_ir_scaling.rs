@@ -42,6 +42,7 @@ fn build_module_with_ddg_ranks(n: usize) -> (ZirModule, Interner) {
         .ok()
         .unwrap_or_else(|| unreachable!());
     let mut vals = Vec::with_capacity(n + 1);
+    let mut consts = Vec::with_capacity(n);
     vals.push(params[0]);
     let mut cur = params[0];
     for i in 0..n {
@@ -54,6 +55,7 @@ fn build_module_with_ddg_ranks(n: usize) -> (ZirModule, Interner) {
             )
             .ok()
             .unwrap_or_else(|| unreachable!());
+        consts.push(c);
         let (_, nxt) = b
             .emit_prim(
                 reg,
@@ -70,13 +72,21 @@ fn build_module_with_ddg_ranks(n: usize) -> (ZirModule, Interner) {
     assert!(b.set_region_results(reg, &[cur]).is_ok());
     b.set_entry(fid);
     let mut module = b.finish();
+    for (ci, &c) in consts.iter().enumerate() {
+        module.ddg_ranks.push(ValueDdgRank::new(
+            c,
+            None,
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, ci as u64),
+        ));
+    }
     for (idx, &vid) in vals.iter().enumerate() {
         let src = if idx == 0 { None } else { Some(vals[idx - 1]) };
         let rank = match idx % 4 {
             0 => DdgEdgeRank::Tier1Static,
             1 => DdgEdgeRank::Tier2BranchInduced,
             2 => DdgEdgeRank::Tier2VersionedRead {
-                ver_epoch: idx.saturating_sub(1) as u64,
+                ver_epoch: idx as u64,
             },
             _ => DdgEdgeRank::Tier3GenLag {
                 min_lag: 1,
@@ -87,7 +97,7 @@ fn build_module_with_ddg_ranks(n: usize) -> (ZirModule, Interner) {
             vid,
             src,
             rank,
-            VersionRank::new(idx as u64, 1),
+            VersionRank::new((idx as u64) + 1, 1),
         ));
     }
     let dyn_plan = PatchPlan::new(

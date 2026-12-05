@@ -13,9 +13,7 @@ use zed_zir::{
 
 use crate::Grade;
 use crate::termination::TerminationCert;
-use crate::termination_zir_ctx::{
-    VerifiedCalleeContext, VerifiedCalleeInfo, ZirTerminationContext,
-};
+use crate::termination_zir_ctx::{VerifiedCalleeContext, ZirTerminationContext};
 use crate::trace_order::{
     DisjointWriteWitness, GenLagWitness, HyperplaneWitness, TraceOrderCert, TraceOrderError,
     TraceOrderReport, WaveDelayWitness, check_version_rank_order,
@@ -75,9 +73,12 @@ pub(crate) fn verify_trace_order_cert_impl(
         patch_bound_vals,
     };
     let scan = verify_module_ddg_ranks(module, &indices)?;
-    let (grade, scc_members) =
+    let (mut grade, scc_members) =
         verify_zir_and_terminations(module, &cert.termination_certs, interner)?;
-    verify_recursive_scc_completeness(module, &scc_members)?;
+    let scc_info = verify_recursive_scc_completeness(module, &scc_members)?;
+    if scc_info.has_unresolved_indirect && grade > Grade::Checked {
+        grade = Grade::Checked;
+    }
     verify_rec_call_grounding(module, &scan.rec_calls, &scc_members)?;
 
     Ok(TraceOrderReport {
@@ -149,8 +150,6 @@ fn verify_module_ddg_ranks(
         rank_by_val.insert(entry.value, entry.version_rank);
     }
 
-    verify_operand_rank_order(module, &rank_by_val)?;
-
     let mut counts = TierCounts::default();
     let mut rec_calls = Vec::new();
     for entry in &module.ddg_ranks {
@@ -188,6 +187,7 @@ fn verify_module_ddg_ranks(
             &mut rec_calls,
         )?;
     }
+    verify_operand_rank_order(module, &rank_by_val)?;
     Ok(RankScanResult { counts, rec_calls })
 }
 
@@ -362,20 +362,13 @@ fn verify_zir_and_terminations(
     let mut grade = Grade::Proved;
     for tc in term_certs {
         let (rep, members) = ctx
-            .verify_cert_with_callees_and_members(tc, &callees)
+            .verify_cert_with_callees_and_members(tc, &mut callees)
             .map_err(|err| TraceOrderError::TerminationVerificationFailed {
                 scc_id: tc.scc.scc_id,
                 source: err,
             })?;
         if rep.grade < grade {
             grade = rep.grade;
-        }
-        let info = VerifiedCalleeInfo {
-            is_proved_total: rep.verified_always_ends,
-            static_bytes: rep.verified_static_bytes,
-        };
-        for m in &tc.scc.members {
-            callees.insert_name(m.name.as_str(), info);
         }
         scc_members.insert(tc.scc.scc_id, members);
     }

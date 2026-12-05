@@ -386,19 +386,6 @@ fn r5_corpus_15_spreadsheet_dirty_cone_and_4way_parity() -> TestRes {
     mb.set_region_results(rid, &[v_d1])?;
     mb.set_entry(fid);
     let mut zmod = mb.finish();
-    let rk = |v, src, ep, st| {
-        ValueDdgRank::new(v, src, DdgEdgeRank::Tier1Static, VersionRank::new(ep, st))
-    };
-    zmod.ddg_ranks = vec![
-        rk(ps[0], None, 0, 0),
-        rk(ps[1], None, 0, 1),
-        rk(ps[2], None, 0, 2),
-        rk(v_b1, Some(ps[0]), 1, 0),
-        rk(v_c1, Some(v_b1), 2, 0),
-        rk(v_d1, Some(v_c1), 3, 0),
-        rk(v_a2, Some(ps[2]), 1, 1),
-    ];
-    let cert = TraceOrderCert::new(alpha_hash_module(&zmod, &interner)?, vec![], vec![], vec![]);
     let nodes: Vec<ConeNodeSpec> = [
         (0, 0, 0, ps[0]),
         (1, 0, 1, ps[1]),
@@ -408,7 +395,6 @@ fn r5_corpus_15_spreadsheet_dirty_cone_and_4way_parity() -> TestRes {
         (5, 3, 0, v_d1),
         (6, 1, 1, v_a2),
     ]
-    .into_iter()
     .map(|(id, ep, st, zv)| ConeNodeSpec {
         id: ConeNodeId(id),
         fact_addr: cell_addr(u64::from(id)),
@@ -420,7 +406,18 @@ fn r5_corpus_15_spreadsheet_dirty_cone_and_4way_parity() -> TestRes {
         },
         zir_value: Some(zv),
     })
-    .collect();
+    .to_vec();
+    let r = |v, rank| ValueDdgRank::new(v, None, DdgEdgeRank::Tier1Static, rank);
+    zmod.ddg_ranks = nodes
+        .iter()
+        .filter_map(|n| n.zir_value.map(|v| r(v, n.rank)))
+        .chain([
+            r(c2, VersionRank::new(0, 3)),
+            r(c10, VersionRank::new(0, 4)),
+            r(v_ab, VersionRank::new(1, 2)),
+        ])
+        .collect();
+    let cert = TraceOrderCert::new(alpha_hash_module(&zmod, &interner)?, vec![], vec![], vec![]);
     let edges: Vec<ConeEdgeSpec> = [(0, 3), (1, 3), (0, 4), (3, 4), (4, 5), (2, 6)]
         .into_iter()
         .map(|(s, d)| ConeEdgeSpec {

@@ -552,6 +552,30 @@ verlet() = {
     z17m.ddg_ranks = vec![
         ValueDdgRank::new(v0, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 0)),
         ValueDdgRank::new(
+            tp17[0],
+            Some(v0),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, 1),
+        ),
+        ValueDdgRank::new(
+            c1_17,
+            None,
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, 2),
+        ),
+        ValueDdgRank::new(
+            nxt17,
+            Some(tp17[0]),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, 3),
+        ),
+        ValueDdgRank::new(
+            cont17,
+            None,
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, 4),
+        ),
+        ValueDdgRank::new(
             v1,
             Some(v0),
             DdgEdgeRank::Tier3GenLag {

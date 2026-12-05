@@ -73,7 +73,7 @@ fn emit_finite_for_theta(
     region: RegionId,
     init: ValueId,
     limit: ValueId,
-) -> Result<(NodeId, ValueId), Box<dyn Error>> {
+) -> Result<(NodeId, ValueId, [ValueId; 5]), Box<dyn Error>> {
     let sp = Span::synthetic();
     let int_f = EdgeFact::typed(ZirType::Int);
     let bool_f = EdgeFact::typed(ZirType::Bool);
@@ -86,7 +86,7 @@ fn emit_finite_for_theta(
     let (_, cont) = b.emit_prim(tb, PrimOp::Lt, &[tp[0], tp[1]], bool_f, sp)?;
     b.set_region_results(tb, &[cont, next_i, tp[1]])?;
     let (nid, outs) = b.emit_theta(region, tb, &[init, limit], &[int_f.clone(), int_f], sp)?;
-    Ok((nid, outs[0]))
+    Ok((nid, outs[0], [tp[0], tp[1], one, next_i, cont]))
 }
 
 fn mk_stage(id: u32, scope: u16, kind: StreamStageKind) -> StreamStage {
@@ -205,7 +205,7 @@ fn build_baseline() -> Result<Baseline, Box<dyn Error>> {
     )?;
     let (_, v_zero) = b.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), sp)?;
     let (_, v_ten) = b.emit_const(body, ConstVal::Int(Int::from(10)), int_f.clone(), sp)?;
-    let (theta_nid, v_loop) = emit_finite_for_theta(&mut b, body, v_zero, v_ten)?;
+    let (theta_nid, v_loop, tvals) = emit_finite_for_theta(&mut b, body, v_zero, v_ten)?;
     let (_, v_add) = b.emit_prim(body, PrimOp::Add, &[v_zero, v_ten], int_f.clone(), sp)?;
     let (_, v_sub) = b.emit_prim(
         body,
@@ -343,6 +343,19 @@ fn build_baseline() -> Result<Baseline, Box<dyn Error>> {
             3,
             0,
         ),
+        rk(p[0], None, DdgEdgeRank::Tier1Static, 0, 0),
+        rk(cond, Some(p[0]), DdgEdgeRank::Tier1Static, 0, 2),
+        rk(tvals[0], Some(v_zero), DdgEdgeRank::Tier1Static, 1, 2),
+        rk(tvals[1], Some(v_ten), DdgEdgeRank::Tier1Static, 1, 3),
+        rk(tvals[2], None, DdgEdgeRank::Tier1Static, 1, 4),
+        rk(tvals[3], Some(tvals[0]), DdgEdgeRank::Tier1Static, 1, 5),
+        rk(tvals[4], Some(tvals[1]), DdgEdgeRank::Tier1Static, 1, 6),
+        rk(ep[0], Some(p[0]), DdgEdgeRank::Tier2BranchInduced, 1, 7),
+        rk(one, None, DdgEdgeRank::Tier2BranchInduced, 1, 8),
+        rk(dec, Some(ep[0]), DdgEdgeRank::Tier2BranchInduced, 1, 9),
+        rk(c0, None, DdgEdgeRank::Tier2BranchInduced, 1, 10),
+        rk(eb_c, None, DdgEdgeRank::Tier2BranchInduced, 1, 11),
+        rk(eh_c, None, DdgEdgeRank::Tier2BranchInduced, 1, 12),
     ];
 
     let tc = TerminationCert::new(TerminationSccCert {

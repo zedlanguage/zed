@@ -16,10 +16,12 @@
 use std::error::Error;
 
 use zed_driver::{
-    CompileConfig, DriverError, compile_source, emit_module_ddg_ranks, verify_compiled_trace_order,
+    BuildConfig, CompileConfig, DriverError, ReplayLog, RunConfig, build_aot, compile_source,
+    emit_module_ddg_ranks, replay_jit, run_jit, verify_compiled_trace_order,
 };
 use zed_intern::Interner;
 use zed_num::Int;
+use zed_rt::ReplayEvent;
 use zed_span::Span;
 use zed_verify::{Grade, TraceOrderError, verify_trace_order_cert};
 use zed_zir::{
@@ -382,5 +384,108 @@ fn emit_module_ddg_ranks_covers_lambda_and_all_versioned_read_prims() -> TestRes
         f.body = zed_zir::RegionId(999);
     }
     let _ = emit_module_ddg_ranks(&mut m2, &interner);
+    Ok(())
+}
+
+#[test]
+fn compiled_non_recursive_lambda_proved_and_dynamic_patch_update_checked() -> TestRes {
+    // 1. Non-recursive first-order local lambda invoked directly and across branches -> Grade::Proved!
+    let direct_lam = r#"
+apply_inc(x: int, flag: bool) -> int = {
+    local add_five = (v: int) -> v + 5;
+    if flag { add_five(x) } else { add_five(x + 1) }
+};
+main() -> int = apply_inc(10, true) + apply_inc(20, false);
+"#;
+    let cu = compile_source(
+        "r5_r2_u4_direct_lambda",
+        direct_lam,
+        CompileConfig::default(),
+    )?;
+    assert!(
+        !cu.has_errors(),
+        "unexpected compile errors: {:?}",
+        cu.diagnostics
+    );
+    let pre = verify_compiled_trace_order(&cu, false)?;
+    let res = verify_compiled_trace_order(&cu, true)?;
+    assert_eq!((pre.grade, res.grade), (Grade::Proved, Grade::Proved));
+    let pre_jit = run_jit(
+        &cu,
+        &RunConfig {
+            use_residual: false,
+            ..RunConfig::default()
+        },
+        None,
+    )?;
+    assert_eq!(pre_jit.canonical, "int:41");
+    assert_eq!(pre_jit.live_objects, 0);
+    let bad_cu = compile_source(
+        "r5_r2_bad_jit",
+        "main() -> int = \"bad\";",
+        CompileConfig::default(),
+    )?;
+    assert!(matches!(
+        run_jit(&bad_cu, &RunConfig::default(), None),
+        Err(DriverError::CompileFailed { .. })
+    ));
+    assert!(matches!(
+        build_aot(&bad_cu, &BuildConfig::new("unused_aot_out")),
+        Err(DriverError::CompileFailed { .. })
+    ));
+    assert!(matches!(
+        replay_jit(
+            &cu,
+            ReplayLog::from_events(vec![ReplayEvent::StdinRead { line: None }]),
+            &RunConfig::default(),
+        ),
+        Err(DriverError::Port(_))
+    ));
+    let mut missing_cu = compile_source(
+        "r5_r2_missing",
+        "main() -> int = 1;",
+        CompileConfig::default(),
+    )?;
+    missing_cu.staged.residual = None;
+    missing_cu.staged.elaborated = None;
+    assert!(matches!(
+        run_jit(
+            &missing_cu,
+            &RunConfig {
+                use_residual: true,
+                ..RunConfig::default()
+            },
+            None,
+        ),
+        Err(DriverError::MissingEntry)
+    ));
+    assert!(matches!(
+        run_jit(
+            &missing_cu,
+            &RunConfig {
+                use_residual: false,
+                ..RunConfig::default()
+            },
+            None,
+        ),
+        Err(DriverError::MissingEntry)
+    ));
+
+    // 2. Dynamic map-fetched `.patch(#update(closure))` lowers through MapGet -> AtomPayload ->
+    //    ApplyTarget::Indirect and therefore caps `PreSpecZir` cleanly at `Grade::Checked`.
+    let patch_lam = r#"
+patch_inc(xs: Vec(int)) -> Vec(int) = xs.patch({ 1 -> #update((v: int) -> v + 2) }) else #outOfBounds -> xs;
+main() -> Vec(int) = patch_inc([10, 20]);
+"#;
+    let cu_p = compile_source("r5_r2_u4_patch_lambda", patch_lam, CompileConfig::default())?;
+    assert!(
+        !cu_p.has_errors(),
+        "unexpected compile errors: {:?}",
+        cu_p.diagnostics
+    );
+    let pre_p = verify_compiled_trace_order(&cu_p, false)?;
+    let res_p = verify_compiled_trace_order(&cu_p, true)?;
+    assert_eq!(pre_p.grade, Grade::Checked);
+    assert!(matches!(res_p.grade, Grade::Checked | Grade::Proved));
     Ok(())
 }

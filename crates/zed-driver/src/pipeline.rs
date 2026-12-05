@@ -142,7 +142,7 @@ pub fn compile_source(
         compile_unit_interleaved(file_id, effective, &mut interner, config.stage_limits)?;
     let diagnostics = collect_unit_diagnostics(&staged, &interner);
     let (pre_spec_trace_order_cert, trace_order_cert) =
-        attach_compiled_ddg_certs(&mut staged, &diagnostics, &interner);
+        attach_compiled_ddg_certs(&mut staged, &diagnostics, &interner)?;
     Ok(CompiledUnit {
         sources,
         file_id,

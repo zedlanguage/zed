@@ -169,7 +169,7 @@ fn emit_finite_for_theta(
     region: RegionId,
     init: ValueId,
     limit: ValueId,
-) -> Result<(NodeId, ValueId), Box<dyn Error>> {
+) -> Result<(NodeId, ValueId, [ValueId; 5]), Box<dyn Error>> {
     let s = Span::synthetic();
     let int_f = EdgeFact::typed(ZirType::Int);
     let bool_f = EdgeFact::typed(ZirType::Bool);
@@ -182,7 +182,7 @@ fn emit_finite_for_theta(
     let (_, cont) = b.emit_prim(tb, PrimOp::Lt, &[tp[0], tp[1]], bool_f, s)?;
     b.set_region_results(tb, &[cont, next_i, tp[1]])?;
     let (tid, outs) = b.emit_theta(region, tb, &[init, limit], &[int_f.clone(), int_f], s)?;
-    Ok((tid, outs[0]))
+    Ok((tid, outs[0], [tp[0], tp[1], one, next_i, cont]))
 }
 
 fn nodes_batch(nodes: &[i64], weight: i64) -> Result<ZBatch<i64, ()>, ZSetError> {
@@ -454,10 +454,16 @@ main() = {
     tb.set_region_results(body, &[v_wr])?;
     let mut tmod = tb.finish();
     let rk = |v, src, edge, ep, st| ValueDdgRank::new(v, src, edge, VersionRank::new(ep, st));
+    let br = DdgEdgeRank::Tier2BranchInduced;
     tmod.ddg_ranks = vec![
         rk(v0, None, DdgEdgeRank::Tier1Static, 0, 0),
-        rk(gout[0], Some(v0), DdgEdgeRank::Tier2BranchInduced, 0, 1),
-        rk(eout[0], Some(v0), DdgEdgeRank::Tier2BranchInduced, 0, 2),
+        rk(vf, None, DdgEdgeRank::Tier1Static, 0, 1),
+        rk(c0, None, br, 0, 2),
+        rk(c1, None, br, 0, 3),
+        rk(ec, None, br, 0, 4),
+        rk(hc, None, br, 0, 5),
+        rk(gout[0], Some(v0), br, 0, 6),
+        rk(eout[0], Some(v0), br, 0, 7),
         rk(
             v_rd,
             Some(v0),
@@ -485,9 +491,10 @@ main() = {
         Vec::new(),
     );
     let t_rep = verify_trace_order_cert(&tmod, &t_cert, &ti)?;
-    assert_eq!(t_rep.grade, Grade::Proved);
-    assert_eq!(t_rep.tier1_count, 1);
-    assert_eq!(t_rep.tier2_count, 4);
+    assert_eq!(
+        (t_rep.grade, t_rep.tier1_count, t_rep.tier2_count),
+        (Grade::Proved, 2, 8)
+    );
 
     // 6. Full 4-way differential parity for Tier 2 dynamic branching, `else` handlers,
     //    and dynamic versioned indexed reads.
@@ -756,7 +763,7 @@ measured_loop(lo: int[0..], hi: int[0..]) -> int {
     )?;
     let (_, v0) = b.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), s)?;
     let (_, v4) = b.emit_const(body, ConstVal::Int(Int::from(4)), int_f.clone(), s)?;
-    let (theta_nid, v_loop) = emit_finite_for_theta(&mut b, body, v0, v4)?;
+    let (theta_nid, v_loop, tvals) = emit_finite_for_theta(&mut b, body, v0, v4)?;
     let (_, v_hp) = b.emit_prim(body, PrimOp::Add, &[v_loop, v4], int_f.clone(), s)?;
     let (_, vf) = b.emit_const(body, ConstVal::Bool(false), bool_f, s)?;
     let (br_e, ep) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(any_f.clone())])?;
@@ -848,43 +855,35 @@ measured_loop(lo: int[0..], hi: int[0..]) -> int {
         outputs: vec![StreamStageId(3)],
     });
     let rk = |v, src, k, e, st| ValueDdgRank::new(v, src, k, VersionRank::new(e, st));
-    zmod.ddg_ranks = vec![
-        rk(v0, None, DdgEdgeRank::Tier1Static, 0, 0),
-        rk(
-            v_loop,
-            Some(v0),
-            DdgEdgeRank::Tier3GenLag {
-                min_lag: 1,
-                max_window: 2,
-            },
-            1,
-            0,
-        ),
-        rk(
-            v_hp,
-            Some(v_loop),
-            DdgEdgeRank::Tier3Hyperplane { schedule_id: 3 },
-            1,
-            1,
-        ),
-        rk(
-            v_rec[0],
-            Some(v_hp),
-            DdgEdgeRank::Tier3RecCall { scc_id: 9 },
-            1,
-            2,
-        ),
-        rk(
-            v_wave,
-            Some(v_rec[0]),
-            DdgEdgeRank::Tier3WaveDelay {
-                delta_scope: 0,
-                min_delay: 1,
-            },
-            2,
-            0,
-        ),
-    ];
+    let br = DdgEdgeRank::Tier2BranchInduced;
+    let gl = DdgEdgeRank::Tier3GenLag {
+        min_lag: 1,
+        max_window: 2,
+    };
+    let hp = DdgEdgeRank::Tier3Hyperplane { schedule_id: 3 };
+    let rc = DdgEdgeRank::Tier3RecCall { scc_id: 9 };
+    let wd = DdgEdgeRank::Tier3WaveDelay {
+        delta_scope: 0,
+        min_delay: 1,
+    };
+    let mut ranks: Vec<ValueDdgRank> = [
+        p[0], v0, v4, vf, tvals[0], tvals[1], tvals[2], tvals[3], tvals[4],
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, v)| rk(v, None, DdgEdgeRank::Tier1Static, 0, i as u64))
+    .collect();
+    ranks.extend([
+        rk(v_loop, Some(v0), gl, 1, 0),
+        rk(v_hp, Some(v_loop), hp, 1, 1),
+        rk(ep[0], Some(p[0]), br, 1, 2),
+        rk(sub, Some(ep[0]), br, 1, 3),
+        rk(c0, None, br, 1, 4),
+        rk(v_rec[0], Some(sub), rc, 1, 5),
+        rk(gout[0], Some(v_rec[0]), br, 1, 6),
+        rk(v_wave, Some(gout[0]), wd, 2, 0),
+    ]);
+    zmod.ddg_ranks = ranks;
     let tc = TerminationCert::new(TerminationSccCert {
         scc_id: 9,
         members: vec![TerminationMemberSpec {
@@ -950,7 +949,7 @@ measured_loop(lo: int[0..], hi: int[0..]) -> int {
             rep.tier3_count,
             rep.verified_stream_plans
         ),
-        (Grade::Proved, 1, 4, 1)
+        (Grade::Proved, 9, 4, 1)
     );
     Ok(())
 }

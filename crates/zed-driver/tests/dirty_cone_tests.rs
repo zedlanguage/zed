@@ -12,7 +12,6 @@ use zed_driver::{
     verify_differential,
 };
 use zed_intern::Interner;
-use zed_num::Int;
 use zed_rt::{
     ArenaPolicy, FactAddr, FactDomain, FactHasher, MemoError, MemoLimits, OwnedWord, RtContext,
     RtHeap,
@@ -20,8 +19,8 @@ use zed_rt::{
 use zed_span::Span;
 use zed_verify::{Grade, TraceOrderCert, TraceOrderError};
 use zed_zir::{
-    ConstVal, DdgEdgeRank, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, ValueDdgRank, ValueId,
-    VersionRank, ZirModule, ZirType, alpha_hash_module,
+    DdgEdgeRank, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, ValueDdgRank, ValueId, VersionRank,
+    ZirModule, ZirType, alpha_hash_module,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -153,10 +152,8 @@ fn build_certified_zir_fixture() -> Result<ZirFixture, Box<dyn Error>> {
     let (fid, region, params) =
         b.begin_function(entry_sym, &[ParamSpec::new(int_f.clone())], true, s)?;
     let v_x = params[0];
-    let (_, c_one) = b.emit_const(region, ConstVal::Int(Int::from(1)), int_f.clone(), s)?;
-    let (_, v_mid) = b.emit_prim(region, PrimOp::Add, &[v_x, c_one], int_f.clone(), s)?;
-    let (_, c_two) = b.emit_const(region, ConstVal::Int(Int::from(2)), int_f.clone(), s)?;
-    let (_, v_out) = b.emit_prim(region, PrimOp::Mul, &[v_mid, c_two], int_f, s)?;
+    let (_, v_mid) = b.emit_prim(region, PrimOp::Add, &[v_x, v_x], int_f.clone(), s)?;
+    let (_, v_out) = b.emit_prim(region, PrimOp::Mul, &[v_mid, v_mid], int_f, s)?;
     b.set_region_results(region, &[v_out])?;
     b.set_entry(fid);
     let mut module = b.finish();

@@ -172,12 +172,18 @@ fn operand_order_unranked_source_versioned_read_and_vacuous_ranks() -> TestRes {
         Err(TraceOrderError::VersionedReadWithoutRankedSource { value: vc })
     );
 
-    // Positive control: once `va` is ranked at epoch 3, versioned read passes.
+    // Positive control: once `va` and `vb` are ranked with `va` at epoch 3, versioned read passes.
     module.ddg_ranks.push(ValueDdgRank::new(
         va,
         None,
         DdgEdgeRank::Tier1Static,
         VersionRank::new(3, 0),
+    ));
+    module.ddg_ranks.push(ValueDdgRank::new(
+        vb,
+        None,
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(3, 1),
     ));
     let ok = verify_plain(&module, &interner)??;
     assert_eq!(ok.grade, Grade::Proved);
@@ -551,6 +557,32 @@ fn witness_binding_rejects_const_scalar_cross_loop_and_cross_region_pooling() ->
     // Positive control: value in `r0` bound to stage 1 in `r0` passes with Grade::Proved!
     m_pool.ddg_ranks = vec![
         ValueDdgRank::new(z0, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 0)),
+        ValueDdgRank::new(
+            tp1[0],
+            Some(z0),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, 1),
+        ),
+        ValueDdgRank::new(cf1, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 1)),
+        ValueDdgRank::new(
+            t1_out[0],
+            Some(z0),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, 2),
+        ),
+        ValueDdgRank::new(
+            tp2[0],
+            Some(z0),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, 1),
+        ),
+        ValueDdgRank::new(cf2, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 1)),
+        ValueDdgRank::new(
+            t2_out[0],
+            Some(z0),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, 2),
+        ),
         ValueDdgRank::new(
             sum_t,
             Some(z0),

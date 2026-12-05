@@ -305,6 +305,8 @@ fn child_param_order_and_else_default_arm_rank_checks() -> TestRes {
     b.set_region_results(body, &[eout[0]])?;
     let base = b.finish();
 
+    let rk =
+        |v, ep, st| ValueDdgRank::new(v, None, DdgEdgeRank::Tier1Static, VersionRank::new(ep, st));
     // Forwarded param with rank <= parent input MUST fail closed on Gamma, Theta, Lambda, ElseHandle!
     for (inp, child_param) in [
         (ps[0], gp0[0]),
@@ -315,15 +317,19 @@ fn child_param_order_and_else_default_arm_rank_checks() -> TestRes {
         (tout[0], edp[1]),
     ] {
         let mut m = base.clone();
-        m.ddg_ranks = vec![
-            ValueDdgRank::new(inp, None, DdgEdgeRank::Tier1Static, VersionRank::new(2, 0)),
-            ValueDdgRank::new(
-                child_param,
-                None,
-                DdgEdgeRank::Tier1Static,
-                VersionRank::new(1, 0),
-            ),
-        ];
+        m.ddg_ranks = vec![rk(inp, 2, 0), rk(child_param, 1, 0)];
+        if inp == gout[0] || inp == tout[0] {
+            m.ddg_ranks.extend([
+                rk(ps[0], 0, 0),
+                rk(flag, 0, 1),
+                rk(gp0[0], 0, 2),
+                rk(gp1[0], 0, 3),
+            ]);
+        }
+        if inp == tout[0] {
+            m.ddg_ranks
+                .extend([rk(gout[0], 1, 1), rk(tp[0], 1, 2), rk(tcont, 1, 3)]);
+        }
         let c = TraceOrderCert::new(alpha_hash_module(&m, &interner)?, vec![], vec![], vec![]);
         assert_eq!(
             verify_trace_order_cert(&m, &c, &interner),
@@ -336,20 +342,22 @@ fn child_param_order_and_else_default_arm_rank_checks() -> TestRes {
 
     // ElseHandle default_arm result rank >= parent output rank MUST fail closed!
     let mut m_def = base;
-    m_def.ddg_ranks = vec![
-        ValueDdgRank::new(
-            edp[1],
-            None,
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(5, 0),
-        ),
+    m_def.ddg_ranks = [
+        ps[0], flag, gp0[0], gp1[0], gout[0], tp[0], tcont, tout[0], ep[0], ehp[1],
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, v)| rk(v, 0, i as u64))
+    .collect();
+    m_def.ddg_ranks.extend([
+        rk(edp[1], 5, 0),
         ValueDdgRank::new(
             eout[0],
             None,
             DdgEdgeRank::Tier2BranchInduced,
             VersionRank::new(3, 0),
         ),
-    ];
+    ]);
     let c_def = TraceOrderCert::new(
         alpha_hash_module(&m_def, &interner)?,
         vec![],
@@ -511,23 +519,21 @@ fn tier3_hyperplane_gen_lag_wave_delay_and_fused_stream_edge_cases() -> TestRes 
     // 1. Valid `ThetaPlan(0)` + `FullHistory(ExactConst)` + `FullHistory(BoundedBy)` + inside-`ThetaBody`
     //    Hyperplane/GenLag + `is_output_of_node` consumer + codec round-trip of `GenPlanRef::ThetaPlan`!
     let mut m_ok = base.clone();
+    let gl = DdgEdgeRank::Tier3GenLag {
+        min_lag: 1,
+        max_window: 2,
+    };
+    let hp = DdgEdgeRank::Tier3Hyperplane { schedule_id: 1 };
+    let t1 = |v, st| ValueDdgRank::new(v, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, st));
     m_ok.ddg_ranks = vec![
-        ValueDdgRank::new(c0, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 0)),
-        ValueDdgRank::new(
-            tb_add,
-            Some(c0),
-            DdgEdgeRank::Tier3Hyperplane { schedule_id: 1 },
-            VersionRank::new(0, 1),
-        ),
-        ValueDdgRank::new(
-            after_theta,
-            Some(tb_add),
-            DdgEdgeRank::Tier3GenLag {
-                min_lag: 1,
-                max_window: 2,
-            },
-            VersionRank::new(1, 0),
-        ),
+        t1(ps[0], 0),
+        t1(c0, 1),
+        t1(tp[0], 2),
+        t1(c1, 3),
+        t1(tcont, 4),
+        ValueDdgRank::new(tb_add, Some(c0), hp, VersionRank::new(0, 5)),
+        t1(tout[0], 6),
+        ValueDdgRank::new(after_theta, Some(tb_add), gl, VersionRank::new(1, 0)),
     ];
     let c_ok = TraceOrderCert::new_with_bindings(
         alpha_hash_module(&m_ok, &interner)?,
@@ -604,15 +610,20 @@ fn tier3_hyperplane_gen_lag_wave_delay_and_fused_stream_edge_cases() -> TestRes 
     // FullHistory(ExactConst(4)) & FullHistory(BoundedBy) succeed for inside-ThetaBody `tb_add`!
     for fp_idx in [0u32, 2u32] {
         let mut m_fh = base.clone();
-        m_fh.ddg_ranks = vec![ValueDdgRank::new(
-            tb_add,
-            None,
-            DdgEdgeRank::Tier3GenLag {
-                min_lag: 1,
-                max_window: 2,
-            },
-            VersionRank::new(1, 0),
-        )];
+        m_fh.ddg_ranks = vec![
+            t1(c0, 0),
+            t1(tp[0], 1),
+            t1(c1, 2),
+            ValueDdgRank::new(
+                tb_add,
+                None,
+                DdgEdgeRank::Tier3GenLag {
+                    min_lag: 1,
+                    max_window: 2,
+                },
+                VersionRank::new(1, 0),
+            ),
+        ];
         let c_fh = TraceOrderCert::new_with_bindings(
             alpha_hash_module(&m_fh, &interner)?,
             vec![],

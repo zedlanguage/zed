@@ -99,32 +99,34 @@ pub(crate) fn attach_compiled_ddg_certs(
     staged: &mut StagedUnit,
     diagnostics: &DiagBag,
     interner: &Interner,
-) -> (Option<TraceOrderCert>, Option<TraceOrderCert>) {
+) -> Result<(Option<TraceOrderCert>, Option<TraceOrderCert>), DriverError> {
     if diagnostics.has_errors() {
-        return (None, None);
+        return Ok((None, None));
     }
-    let pre_cert = staged.elaborated.as_mut().and_then(|elab| {
+    let pre_cert = if let Some(elab) = staged.elaborated.as_mut() {
         let cert = emit_module_ddg_ranks_with_effects(
             &mut elab.module,
             Some(&staged.rec_effects),
             interner,
-        )
-        .ok()?;
+        )?;
         staged.pre_spec_hash = Some(cert.module_alpha_hash);
         if let Some(res) = staged.residual.as_mut() {
             res.pre_spec_hash = cert.module_alpha_hash;
         }
         Some(cert)
-    });
-    let res_cert = staged.residual.as_mut().and_then(|res| {
-        emit_module_ddg_ranks_with_effects(
+    } else {
+        None
+    };
+    let res_cert = if let Some(res) = staged.residual.as_mut() {
+        Some(emit_module_ddg_ranks_with_effects(
             &mut res.residual_module,
             Some(&staged.rec_effects),
             interner,
-        )
-        .ok()
-    });
-    (pre_cert, res_cert)
+        )?)
+    } else {
+        None
+    };
+    Ok((pre_cert, res_cert))
 }
 
 struct EmitState {
@@ -403,4 +405,51 @@ const fn is_branch_region(kind: RegionKind) -> bool {
         kind,
         RegionKind::GammaBranch | RegionKind::ElseBody | RegionKind::ElseHandler
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_diag::DiagBag;
+    use zed_intern::Interner;
+    use zed_span::FileId;
+    use zed_stage::{StageLimits, compile_unit_interleaved};
+    use zed_zir::{FuncId, RegionId};
+
+    use super::attach_compiled_ddg_certs;
+    use crate::DriverError;
+
+    #[test]
+    fn attach_compiled_ddg_certs_propagates_pre_and_residual_errors() -> Result<(), DriverError> {
+        let src = "main() -> int = 1 + 2;\n";
+        let empty = DiagBag::default();
+
+        // 1. Corrupting `elaborated` module MUST propagate `Err(DriverError::Runtime(_))`.
+        let mut i1 = Interner::new();
+        let mut bad_pre =
+            compile_unit_interleaved(FileId(0), src, &mut i1, StageLimits::default())?;
+        if let Some(elab) = bad_pre.elaborated.as_mut()
+            && let Some(f) = elab.module.funcs.get_mut(FuncId(0))
+        {
+            f.body = RegionId(999);
+        }
+        assert!(matches!(
+            attach_compiled_ddg_certs(&mut bad_pre, &empty, &i1),
+            Err(DriverError::Runtime(_))
+        ));
+
+        // 2. Corrupting `residual` module MUST propagate `Err(DriverError::Runtime(_))`.
+        let mut i2 = Interner::new();
+        let mut bad_res =
+            compile_unit_interleaved(FileId(0), src, &mut i2, StageLimits::default())?;
+        if let Some(res) = bad_res.residual.as_mut()
+            && let Some(f) = res.residual_module.funcs.get_mut(FuncId(0))
+        {
+            f.body = RegionId(999);
+        }
+        assert!(matches!(
+            attach_compiled_ddg_certs(&mut bad_res, &empty, &i2),
+            Err(DriverError::Runtime(_))
+        ));
+        Ok(())
+    }
 }

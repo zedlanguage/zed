@@ -59,7 +59,7 @@ fn emit_finite_for_theta(
     region: RegionId,
     init: ValueId,
     limit: ValueId,
-) -> Result<(NodeId, ValueId), Box<dyn Error>> {
+) -> Result<(NodeId, ValueId, [ValueId; 5]), Box<dyn Error>> {
     let sp = Span::synthetic();
     let int_f = EdgeFact::typed(ZirType::Int);
     let bool_f = EdgeFact::typed(ZirType::Bool);
@@ -72,7 +72,7 @@ fn emit_finite_for_theta(
     let (_, cont) = b.emit_prim(tb, PrimOp::Lt, &[tp[0], tp[1]], bool_f, sp)?;
     b.set_region_results(tb, &[cont, next_i, tp[1]])?;
     let (nid, outs) = b.emit_theta(region, tb, &[init, limit], &[int_f.clone(), int_f], sp)?;
-    Ok((nid, outs[0]))
+    Ok((nid, outs[0], [tp[0], tp[1], one, next_i, cont]))
 }
 
 fn struct_edge() -> TermCallEdge {
@@ -230,7 +230,7 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
     )?;
     let (_, v_zero) = b.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), sp)?;
     let (_, v_ten) = b.emit_const(body, ConstVal::Int(Int::from(10)), int_f.clone(), sp)?;
-    let (theta_nid, v_loop) = emit_finite_for_theta(&mut b, body, v_zero, v_ten)?;
+    let (theta_nid, v_loop, tvals) = emit_finite_for_theta(&mut b, body, v_zero, v_ten)?;
     let (_, v_add) = b.emit_prim(body, PrimOp::Add, &[v_zero, v_ten], int_f.clone(), sp)?;
     let (_, v_sub) = b.emit_prim(body, PrimOp::ArrayMake, &[v_add, v_zero], any_f.clone(), sp)?;
     let (_, v_mul) = b.emit_prim(body, PrimOp::Mul, &[v_loop, v_ten], int_f.clone(), sp)?;
@@ -363,6 +363,25 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
             VersionRank::new(3, 0),
         ),
     ];
+    let (t1, br) = (DdgEdgeRank::Tier1Static, DdgEdgeRank::Tier2BranchInduced);
+    let extra = [
+        (p[0], None, t1, 0, 0),
+        (v_flag, None, t1, 0, 1),
+        (tvals[0], Some(v_zero), t1, 1, 2),
+        (tvals[1], Some(v_ten), t1, 1, 3),
+        (tvals[2], None, t1, 1, 4),
+        (tvals[3], Some(tvals[0]), t1, 1, 5),
+        (tvals[4], Some(tvals[1]), t1, 1, 6),
+        (ep[0], Some(p[0]), br, 1, 7),
+        (v_subterm, Some(ep[0]), br, 1, 8),
+        (eb_c, None, br, 1, 9),
+        (eh_c, None, br, 1, 10),
+    ];
+    for (v, s, e, ep, st) in extra {
+        module
+            .ddg_ranks
+            .push(ValueDdgRank::new(v, s, e, VersionRank::new(ep, st)));
+    }
 
     let proof = if fuel_bounded {
         TerminationProofWitness::FuelBounded {
@@ -924,14 +943,24 @@ fn tier3_rec_call_grounding_rejects_divergent_unrelated_non_call_and_indirect() 
             exhaust_atom: "fuelExhausted".to_owned(),
         },
     );
+    let rk_t1 =
+        |v, st| ValueDdgRank::new(v, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, st));
     for forged_val in [v_inf_rec[0], c42, x_plus_1, v_ind[0]] {
         let mut m = base_mod.clone();
-        m.ddg_ranks.push(ValueDdgRank::new(
-            forged_val,
-            None,
-            DdgEdgeRank::Tier3RecCall { scc_id: 99 },
-            VersionRank::new(1, 0),
-        ));
+        m.ddg_ranks = vec![
+            rk_t1(inf_p[0], 0),
+            rk_t1(c1, 1),
+            rk_t1(cp[0], 2),
+            ValueDdgRank::new(
+                forged_val,
+                None,
+                DdgEdgeRank::Tier3RecCall { scc_id: 99 },
+                VersionRank::new(1, 0),
+            ),
+        ];
+        if forged_val == v_inf_rec[0] {
+            m.ddg_ranks.push(rk_t1(x_plus_1, 3));
+        }
         let c = TraceOrderCert::new(
             alpha_hash_module(&m, &int)?,
             Vec::new(),

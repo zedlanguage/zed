@@ -1397,22 +1397,28 @@ theorem call_graph_well_founded (sccOrder innerRank : List Nat) :
   InvImage.wf (callPairRank sccOrder innerRank) versionRank_lt_wf
 
 /-- Unified tiny-TCB certificate model spanning DDG Tiers 1, 2, and 3, synchronized
-    1-to-1 with `crates/zed-verify/src/trace_order*.rs`. -/
+    1-to-1 with `crates/zed-verify/src/trace_order*.rs`.
+    `moduleCallEdges` spans the unified `FuncId ∪ Lambda` call graph (direct calls,
+    resolved `Lambda` indirect calls, and direct self-application edges), while
+    `hasUnresolvedIndirect` records whether any `ApplyTarget::Indirect` or higher-order
+    primitive closure operand failed to resolve to a static `Lambda` (forbidding
+    `Grade::Proved`). -/
 structure TraceOrderCertModel where
-  nodeCount       : Nat
-  versionRanks    : List VersionRank
-  rankEdges       : List RankedDdgEdge
-  operandEdges    : List RankedDdgEdge
-  versionedReads  : List VersionedReadObs
-  disjointSets    : List (List Nat)
-  hyperplanes     : List HyperplaneSchedule
-  recSccs         : List RecSccCert
-  callSccOrder    : List Nat
-  callInnerRank   : List Nat
-  moduleCallEdges : List RecCallEdge
-  streamPlans     : List ScopedStreamCert
+  nodeCount             : Nat
+  versionRanks          : List VersionRank
+  rankEdges             : List RankedDdgEdge
+  operandEdges          : List RankedDdgEdge
+  versionedReads        : List VersionedReadObs
+  disjointSets          : List (List Nat)
+  hyperplanes           : List HyperplaneSchedule
+  recSccs               : List RecSccCert
+  callSccOrder          : List Nat
+  callInnerRank         : List Nat
+  moduleCallEdges       : List RecCallEdge
+  hasUnresolvedIndirect : Bool
+  streamPlans           : List ScopedStreamCert
 
-/-- Executable tiny-TCB verifier for `TraceOrderCertModel`. -/
+/-- Executable tiny-TCB verifier for `Grade::Proved` acceptance of `TraceOrderCertModel`. -/
 def verifyTraceOrderCert (m : TraceOrderCertModel) : Bool :=
   (decide (m.nodeCount = 0) || decide (!m.versionRanks.isEmpty)) &&
   verifyRankEdges m.versionRanks (m.rankEdges ++ m.operandEdges) &&
@@ -1420,6 +1426,7 @@ def verifyTraceOrderCert (m : TraceOrderCertModel) : Bool :=
   m.disjointSets.all verifyDisjointKeys &&
   m.hyperplanes.all verifyHyperplane &&
   m.recSccs.all verifyRecScc &&
+  !m.hasUnresolvedIndirect &&
   verifyCallGraph m.callSccOrder m.callInnerRank m.moduleCallEdges &&
   m.streamPlans.all verifyScopedStream
 
@@ -1448,9 +1455,11 @@ structure TraceOrderSound (m : TraceOrderCertModel) : Prop where
     ∀ hp ∈ m.hyperplanes, ∀ ds, ds ≠ [] → (∀ d ∈ ds, d ∈ hp.deps) →
       1 ≤ dotInt hp.normal (sumVec hp.normal.length ds) ∧
       sumVec hp.normal.length ds ≠ zeroVec hp.normal.length
-  /-- Tier 3B: every recursive SCC and the ENTIRE module call graph admit neither a finite
-      uncertified call cycle nor an infinite descending call chain. -/
+  /-- Tier 3B: every recursive SCC and the ENTIRE unified `FuncId ∪ Lambda` module call
+      graph carry zero unresolved indirect calls and admit neither a finite uncertified
+      call cycle nor an infinite descending call chain. -/
   tier3_rec_well_founded :
+    m.hasUnresolvedIndirect = false ∧
     (∀ rc ∈ m.recSccs,
       (∀ u w, IsRecWalk rc.edges u u w → False) ∧
       WellFounded (fun v u => getNatRank rc.rankOf v < getNatRank rc.rankOf u)) ∧
@@ -1471,7 +1480,7 @@ theorem sound_trace_order_cert (m : TraceOrderCertModel)
     (hOk : verifyTraceOrderCert m = true) :
     TraceOrderSound m := by
   simp only [verifyTraceOrderCert, Bool.and_eq_true] at hOk
-  rcases hOk with ⟨⟨⟨⟨⟨⟨⟨hNonVac, hRank⟩, hReads⟩, hDisj⟩, hHyp⟩, hRec⟩, hCall⟩, hStream⟩
+  rcases hOk with ⟨⟨⟨⟨⟨⟨⟨⟨hNonVac, hRank⟩, hReads⟩, hDisj⟩, hHyp⟩, hRec⟩, hNoInd⟩, hCall⟩, hStream⟩
   refine
     { non_vacuous_ranks := ?_
       tier12_acyclic := no_ranked_ddg_cycle m.versionRanks (m.rankEdges ++ m.operandEdges) hRank
@@ -1497,7 +1506,8 @@ theorem sound_trace_order_cert (m : TraceOrderCertModel)
     exact disjoint_keys_pairwise_ne ks ((List.all_eq_true.mp hDisj) ks hks) i j hi hj hne
   · intro hp hhp ds hne hmem
     exact hyperplane_path_positive hp ((List.all_eq_true.mp hHyp) hp hhp) ds hne hmem
-  · refine ⟨?_, no_uncertified_call_cycle m.callSccOrder m.callInnerRank m.moduleCallEdges hCall,
+  · refine ⟨by simpa using hNoInd, ?_,
+      no_uncertified_call_cycle m.callSccOrder m.callInnerRank m.moduleCallEdges hCall,
       call_graph_well_founded m.callSccOrder m.callInnerRank⟩
     intro rc hrc
     have h := (List.all_eq_true.mp hRec) rc hrc
@@ -1524,10 +1534,11 @@ def t1Cert : TraceOrderCertModel :=
     disjointSets    := [[1, 3, 7]]
     hyperplanes     := [⟨[1, 1], [[1, 0], [0, 1], [1, 1]]⟩]
     recSccs         := [⟨[10, 5, 1], [⟨0, 1⟩, ⟨1, 2⟩]⟩]
-    callSccOrder    := [1, 0, 0]
-    callInnerRank   := [0, 5, 1]
-    moduleCallEdges := [⟨0, 1⟩, ⟨1, 2⟩]
-    streamPlans     :=
+    callSccOrder          := [1, 0, 0]
+    callInnerRank         := [0, 5, 1]
+    moduleCallEdges       := [⟨0, 1⟩, ⟨1, 2⟩]
+    hasUnresolvedIndirect := false
+    streamPlans           :=
       [⟨1,
         [⟨0, 1, .sameScope, 0, 0, none⟩,
          ⟨1, 2, .enterScope, 0, 1, none⟩,
@@ -1610,5 +1621,37 @@ def t12UpwardScopeJump : TraceOrderCertModel :=
 def t12bVacuousEmptyRanks : TraceOrderCertModel :=
   { t1Cert with nodeCount := 2, versionRanks := [], rankEdges := [], operandEdges := [], versionedReads := [] }
 #guard verifyTraceOrderCert t12bVacuousEmptyRanks = false
+
+/-- T13 (`R5-R2-U4` + `R5-R2-U5`): strict unranked operand intermediate rejection,
+    unresolved indirect omega `(λx. x x)(λx. x x)` refused `Grade::Proved`, resolved
+    `FuncId -> Lambda -> FuncId` cycle rejected, and resolved non-recursive `map`-style
+    lambda certified `Grade::Proved`. -/
+def t13aUnrankedOperandIntermediate : TraceOrderCertModel :=
+  { t1Cert with operandEdges := [⟨0, 99⟩, ⟨99, 1⟩] }
+#guard verifyTraceOrderCert t13aUnrankedOperandIntermediate = false
+
+def t13bUnresolvedIndirectOmega : TraceOrderCertModel :=
+  { t1Cert with hasUnresolvedIndirect := true }
+#guard verifyTraceOrderCert t13bUnresolvedIndirectOmega = false
+
+def t13cResolvedLambdaCycle : TraceOrderCertModel :=
+  { t1Cert with
+    callSccOrder          := [1, 1]
+    callInnerRank         := [0, 0]
+    moduleCallEdges       := [⟨0, 1⟩, ⟨1, 0⟩]
+    hasUnresolvedIndirect := false }
+#guard verifyTraceOrderCert t13cResolvedLambdaCycle = false
+
+def t13dResolvedNonRecLambda : TraceOrderCertModel :=
+  { t1Cert with
+    callSccOrder          := [1, 0]
+    callInnerRank         := [0, 0]
+    moduleCallEdges       := [⟨0, 1⟩]
+    hasUnresolvedIndirect := false }
+#guard verifyTraceOrderCert t13dResolvedNonRecLambda = true
+
+example : verifyTraceOrderCert t13bUnresolvedIndirectOmega = false := rfl
+example : verifyTraceOrderCert t13cResolvedLambdaCycle = false := rfl
+example : verifyTraceOrderCert t13dResolvedNonRecLambda = true := rfl
 
 end ZedVerify

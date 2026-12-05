@@ -22,11 +22,11 @@ use zed_verify::{
     verify_trace_order_cert,
 };
 use zed_zir::{
-    ConstVal, DdgEdgeRank, EdgeFact, ModuleBuilder, OrderTag, ParamSpec, PrimOp, RegionId,
-    RegionKind, StreamEffect, StreamMapOp, StreamPlan, StreamStage, StreamStageId, StreamStageKind,
-    ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan, ThetaRetentionSpec,
-    ThetaStepCountSpec, ValueDdgRank, ValueId, VersionRank, WaveScopeDepth, ZirEdgeInvertibility,
-    ZirModule, ZirType, alpha_hash_module,
+    ApplyTarget, ConstVal, DdgEdgeRank, EdgeFact, ModuleBuilder, OrderTag, ParamSpec, PrimOp,
+    RegionId, RegionKind, StreamEffect, StreamMapOp, StreamPlan, StreamStage, StreamStageId,
+    StreamStageKind, ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan,
+    ThetaRetentionSpec, ThetaStepCountSpec, ValueDdgRank, ValueId, VersionRank, WaveScopeDepth,
+    ZirEdgeInvertibility, ZirModule, ZirType, alpha_hash_module,
 };
 
 #[global_allocator]
@@ -54,12 +54,42 @@ fn build_scaling_fixture(n: usize) -> FixtureRes {
         b.emit_theta(body, tb, &[prev], std::slice::from_ref(&int_f), sp)?;
     let v_loop = theta_outs[0];
 
-    let mut ranks = Vec::with_capacity(n * 4 + 3);
+    let mut ranks = Vec::with_capacity(n * 4 + 10);
     ranks.push(ValueDdgRank::new(
         prev,
         None,
         DdgEdgeRank::Tier1Static,
         VersionRank::new(0, 0),
+    ));
+    ranks.push(ValueDdgRank::new(
+        one,
+        None,
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 0),
+    ));
+    ranks.push(ValueDdgRank::new(
+        flag,
+        None,
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 0),
+    ));
+    ranks.push(ValueDdgRank::new(
+        tp[0],
+        Some(prev),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 1),
+    ));
+    ranks.push(ValueDdgRank::new(
+        cf,
+        None,
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 1),
+    ));
+    ranks.push(ValueDdgRank::new(
+        v_loop,
+        Some(prev),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 2),
     ));
 
     let mut disjoints = Vec::with_capacity(n);
@@ -68,7 +98,7 @@ fn build_scaling_fixture(n: usize) -> FixtureRes {
     let mut wave_delays = Vec::with_capacity(n);
 
     for i in 0..n {
-        let ep = (i as u64) * 2;
+        let ep = (i as u64) * 2 + 1;
         let (_, v_t1) = b.emit_prim(body, PrimOp::Add, &[prev, one], int_f.clone(), sp)?;
         ranks.push(ValueDdgRank::new(
             v_t1,
@@ -159,10 +189,22 @@ fn build_scaling_fixture(n: usize) -> FixtureRes {
     b.set_region_results(br1, &[c1])?;
     let (_, gout) = b.emit_gamma(body, flag, &[], &[br0, br1], &[int_f], sp)?;
     ranks.push(ValueDdgRank::new(
+        c0,
+        None,
+        DdgEdgeRank::Tier2BranchInduced,
+        VersionRank::new(0, 1),
+    ));
+    ranks.push(ValueDdgRank::new(
+        c1,
+        None,
+        DdgEdgeRank::Tier2BranchInduced,
+        VersionRank::new(0, 1),
+    ));
+    ranks.push(ValueDdgRank::new(
         gout[0],
         Some(prev),
         DdgEdgeRank::Tier2BranchInduced,
-        VersionRank::new((n as u64) * 2 + 2, 0),
+        VersionRank::new((n as u64) * 2 + 3, 0),
     ));
     b.set_region_results(body, &gout)?;
 
@@ -302,6 +344,105 @@ fn verify_trace_order_cert_tiers_1_2_3_scales_linearly() -> BenchRes {
         "ExpectZero MUST reject allocating verify_trace_order_cert benchmark"
     );
     Ok(())
+}
+
+fn build_lambda_graph_fixture(n: usize) -> FixtureRes {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let unk_f = EdgeFact::typed(ZirType::Unknown);
+    let (_, body, _) = b.begin_function(interner.intern("scale_lambdas"), &[], true, sp)?;
+    let (_, mut prev) = b.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), sp)?;
+    let mut ranks = Vec::with_capacity(n * 6 + 1);
+    ranks.push(ValueDdgRank::new(
+        prev,
+        None,
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 0),
+    ));
+    for i in 0..n {
+        let ep = (i as u64) + 1;
+        let (lbody, lparams) = b.create_region(
+            RegionKind::Lambda,
+            &[ParamSpec::new(int_f.clone()), ParamSpec::new(int_f.clone())],
+        )?;
+        let (_, lp) = b.emit_load_param(lbody, 0, int_f.clone(), sp)?;
+        let (_, sum) = b.emit_prim(lbody, PrimOp::Add, &[lp, lparams[1]], int_f.clone(), sp)?;
+        b.set_region_results(lbody, &[sum])?;
+        let (_, lam_val) = b.emit_lambda(body, lbody, 1, 1, &[prev], unk_f.clone(), sp)?;
+        let (_, outs) = b.emit_apply(
+            body,
+            ApplyTarget::Indirect,
+            &[lam_val, prev],
+            std::slice::from_ref(&int_f),
+            sp,
+        )?;
+        ranks.extend([
+            ValueDdgRank::new(
+                lparams[0],
+                None,
+                DdgEdgeRank::Tier1Static,
+                VersionRank::new(ep, 1),
+            ),
+            ValueDdgRank::new(
+                lparams[1],
+                Some(prev),
+                DdgEdgeRank::Tier1Static,
+                VersionRank::new(ep, 1),
+            ),
+            ValueDdgRank::new(
+                lp,
+                Some(lparams[0]),
+                DdgEdgeRank::Tier1Static,
+                VersionRank::new(ep, 2),
+            ),
+            ValueDdgRank::new(
+                sum,
+                Some(lp),
+                DdgEdgeRank::Tier1Static,
+                VersionRank::new(ep, 3),
+            ),
+            ValueDdgRank::new(
+                lam_val,
+                Some(prev),
+                DdgEdgeRank::Tier1Static,
+                VersionRank::new(ep, 1),
+            ),
+            ValueDdgRank::new(
+                outs[0],
+                Some(lam_val),
+                DdgEdgeRank::Tier1Static,
+                VersionRank::new(ep, 4),
+            ),
+        ]);
+        prev = outs[0];
+    }
+    b.set_region_results(body, &[prev])?;
+    let mut module = b.finish();
+    module.ddg_ranks = ranks;
+    let alpha = alpha_hash_module(&module, &interner)?;
+    let cert = TraceOrderCert::new(alpha, Vec::new(), Vec::new(), Vec::new());
+    Ok((module, interner, cert))
+}
+
+#[test]
+fn verify_lambda_indirect_call_graph_scales_linearly() -> BenchRes {
+    let report = check_scaling(
+        "verify_lambda_indirect_call_graph",
+        64,
+        5,
+        build_lambda_graph_fixture,
+        |fixture| {
+            assert!(fixture.is_ok());
+            if let Ok((module, interner, cert)) = fixture {
+                let rep = verify_trace_order_cert(module, cert, interner);
+                assert!(matches!(rep, Ok(r) if r.grade == Grade::Proved));
+                let _ = black_box(rep);
+            }
+        },
+    )?;
+    assert_linear_report("verify_lambda_indirect_call_graph", &report)
 }
 
 #[test]

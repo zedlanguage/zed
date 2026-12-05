@@ -158,15 +158,25 @@ impl<'a> ZirTerminationContext<'a> {
             .map(|(rep, _, _)| rep)
     }
 
-    /// Verifies `cert` against this ZIR module with `callees` and returns both the
-    /// verification report and the resolved verified member [`FuncId`] set.
+    /// Verifies `cert` against this ZIR module with `callees`, records each
+    /// verified member's summary and proof-used parameter bounds into `callees`,
+    /// and returns both the verification report and resolved member [`FuncId`] set.
     pub(crate) fn verify_cert_with_callees_and_members(
         &self,
         cert: &TerminationCert,
-        callees: &VerifiedCalleeContext,
+        callees: &mut VerifiedCalleeContext,
     ) -> Result<(VerifiedTerminationReport, FastHashSet<FuncId>), TerminationVerifyError> {
-        self.verify_cert_internal(cert, None, Some(callees), None)
-            .map(|(rep, fids, _)| (rep, fids))
+        let (rep, fids, member_reqs) =
+            self.verify_cert_internal(cert, None, Some(callees), None)?;
+        let info = VerifiedCalleeInfo {
+            is_proved_total: rep.verified_always_ends,
+            static_bytes: rep.verified_static_bytes,
+        };
+        for (m, reqs) in cert.scc.members.iter().zip(member_reqs) {
+            callees.insert_name(m.name.as_str(), info);
+            callees.insert_name_bounds(m.name.as_str(), reqs);
+        }
+        Ok((rep, fids))
     }
 
     /// Verifies `cert` bound to explicit ZIR [`FuncId`]s (disambiguating

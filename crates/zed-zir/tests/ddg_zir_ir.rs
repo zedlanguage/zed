@@ -149,6 +149,21 @@ fn f13_ddg_ranks_attached_plans_validate_hash_and_codecs() -> TestResult {
     let (mut m, vals) = build_sample_module(&mut int)?;
     let empty_hash = alpha_hash_module(&m, &int)?;
 
+    let mut const_step = 0u64;
+    for (nid, node) in m.nodes.iter_enumerated() {
+        if matches!(node.kind, zed_zir::NodeKind::Const(_))
+            && let Some(&out) = m.node_outputs(nid).and_then(|o| o.first())
+        {
+            m.ddg_ranks.push(ValueDdgRank::new(
+                out,
+                None,
+                DdgEdgeRank::Tier1Static,
+                VersionRank::new(0, const_step),
+            ));
+            const_step += 1;
+        }
+    }
+
     // All 8 DdgEdgeRank variants with strict lexicographic (epoch, step) ordering.
     let all_ranks = [
         (DdgEdgeRank::Tier1Static, DdgTier::Tier1Static),

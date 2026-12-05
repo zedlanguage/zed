@@ -357,12 +357,11 @@ fn certified_zir_roundtrip_with_unranked_source_and_empty_wave_cross_heap() -> T
     let s = Span::synthetic();
     let int_f = EdgeFact::typed(ZirType::Int);
     let mut b = ModuleBuilder::new();
-    let (fid, region, params) =
+    let (fid, region, _) =
         b.begin_function(entry_sym, &[ParamSpec::new(int_f.clone())], true, s)?;
-    let v_x = params[0];
     let (_, c_one) = b.emit_const(region, ConstVal::Int(Int::from(1)), int_f.clone(), s)?;
-    let (_, v_mid) = b.emit_prim(region, PrimOp::Add, &[v_x, c_one], int_f.clone(), s)?;
-    let (_, v_out) = b.emit_prim(region, PrimOp::Add, &[v_mid, c_one], int_f, s)?;
+    let (_, v_mid) = b.emit_const(region, ConstVal::Int(Int::from(2)), int_f.clone(), s)?;
+    let (_, v_out) = b.emit_prim(region, PrimOp::Add, &[v_mid, v_mid], int_f, s)?;
     b.set_region_results(region, &[v_out])?;
     b.set_entry(fid);
     let mut module = b.finish();

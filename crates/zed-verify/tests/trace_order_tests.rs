@@ -61,7 +61,7 @@ fn emit_finite_for_theta(
     region: RegionId,
     init: ValueId,
     limit: ValueId,
-) -> Result<(NodeId, ValueId), Box<dyn Error>> {
+) -> Result<(NodeId, ValueId, [ValueId; 5]), Box<dyn Error>> {
     let sp = Span::synthetic();
     let int_f = EdgeFact::typed(ZirType::Int);
     let bool_f = EdgeFact::typed(ZirType::Bool);
@@ -74,7 +74,7 @@ fn emit_finite_for_theta(
     let (_, cont) = b.emit_prim(tb, PrimOp::Lt, &[tp[0], tp[1]], bool_f, sp)?;
     b.set_region_results(tb, &[cont, next_i, tp[1]])?;
     let (nid, outs) = b.emit_theta(region, tb, &[init, limit], &[int_f.clone(), int_f], sp)?;
-    Ok((nid, outs[0]))
+    Ok((nid, outs[0], [tp[0], tp[1], one, next_i, cont]))
 }
 
 fn struct_edge() -> TermCallEdge {
@@ -261,7 +261,7 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
     )?;
     let (_, v_zero) = b.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), sp)?;
     let (_, v_ten) = b.emit_const(body, ConstVal::Int(Int::from(10)), int_f.clone(), sp)?;
-    let (theta_nid, v_loop) = emit_finite_for_theta(&mut b, body, v_zero, v_ten)?;
+    let (theta_nid, v_loop, tvals) = emit_finite_for_theta(&mut b, body, v_zero, v_ten)?;
     let (_, v_add) = b.emit_prim(body, PrimOp::Add, &[v_zero, v_ten], int_f.clone(), sp)?;
     let (_, v_sub) = b.emit_prim(body, PrimOp::ArrayMake, &[v_add, v_zero], any_f.clone(), sp)?;
     let (_, v_mul) = b.emit_prim(body, PrimOp::Mul, &[v_loop, v_ten], int_f.clone(), sp)?;
@@ -393,6 +393,67 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
             },
             VersionRank::new(3, 0),
         ),
+        ValueDdgRank::new(p[0], None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 0)),
+        ValueDdgRank::new(
+            v_flag,
+            None,
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, 1),
+        ),
+        ValueDdgRank::new(
+            tvals[0],
+            Some(v_zero),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(1, 2),
+        ),
+        ValueDdgRank::new(
+            tvals[1],
+            Some(v_ten),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(1, 3),
+        ),
+        ValueDdgRank::new(
+            tvals[2],
+            None,
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(1, 4),
+        ),
+        ValueDdgRank::new(
+            tvals[3],
+            Some(tvals[0]),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(1, 5),
+        ),
+        ValueDdgRank::new(
+            tvals[4],
+            Some(tvals[1]),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(1, 6),
+        ),
+        ValueDdgRank::new(
+            ep[0],
+            Some(p[0]),
+            DdgEdgeRank::Tier2BranchInduced,
+            VersionRank::new(1, 7),
+        ),
+        ValueDdgRank::new(
+            v_subterm,
+            Some(ep[0]),
+            DdgEdgeRank::Tier2BranchInduced,
+            VersionRank::new(1, 8),
+        ),
+        ValueDdgRank::new(
+            eb_c,
+            None,
+            DdgEdgeRank::Tier2BranchInduced,
+            VersionRank::new(1, 9),
+        ),
+        ValueDdgRank::new(
+            eh_c,
+            None,
+            DdgEdgeRank::Tier2BranchInduced,
+            VersionRank::new(1, 10),
+        ),
     ];
 
     let proof = if fuel_bounded {
@@ -504,8 +565,8 @@ fn trace_order_cert_full_tiers_1_2_3_and_codec_roundtrip() -> TestRes {
     assert_eq!(decoded, fix.cert);
     let rep = verify_trace_order_cert(&fix.module, &decoded, &fix.interner)?;
     assert_eq!(rep.grade, Grade::Proved);
-    assert_eq!(rep.tier1_count, 2);
-    assert_eq!(rep.tier2_count, 5);
+    assert_eq!(rep.tier1_count, 9);
+    assert_eq!(rep.tier2_count, 9);
     assert_eq!(rep.tier3_count, 4);
     assert_eq!(rep.verified_stream_plans, 1);
 
