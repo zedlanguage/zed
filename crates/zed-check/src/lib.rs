@@ -9,6 +9,7 @@
 
 pub mod ad;
 pub mod algebras;
+pub mod approx;
 mod atom_bubble;
 pub mod block_check;
 pub mod call_bound;
