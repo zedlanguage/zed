@@ -19,6 +19,7 @@ mod codec;
 mod domain_fact;
 mod domain_fact_problems;
 mod farkas;
+pub mod fptaylor;
 mod fuse_check;
 mod law_replay;
 mod linear;
@@ -74,6 +75,14 @@ pub use cert_replay::{
 pub use cert_validate::{replay_linear_witnesses, validate_verify_cert, verify_linear_witness};
 pub use domain_fact::{proved_nonzero_int_value, proved_positive_int_value, sound_int_bounds};
 pub use farkas::{FarkasConclusion, FarkasError, check_farkas_structure, verify_farkas};
+pub use fptaylor::{
+    ErrorBudget, FPTAYLOR_CERT_HASH_TAG, FixedFormat, FixedNodeSpec, FixedSynthesisPlan,
+    FixedVerifyReport, FpFormat, FpNode, FpOp, FpTaylorCert, FpTaylorDag, FpTaylorError,
+    FpTaylorReport, IntContainer, KIND_FPTAYLOR_CERT, RatInterval, WitnessPoint, certify_fptaylor,
+    dag_digest, decode_fptaylor_cert, encode_fptaylor_cert, fixed_container_bits, fixed_range,
+    fptaylor_cert_digest, rat_inv_pow2, rat_pow2, required_int_bits, synthesize_fixed_plan,
+    verify_fixed_dag, verify_fptaylor_cert, verify_fptaylor_dag,
+};
 pub use fuse_check::{
     FuseCheckContext, FuseCheckError, FusionAuditReport, find_multi_use_unique_values,
     verify_fusion_cert, verify_fusion_step, verify_fusion_trace,
