@@ -1,0 +1,105 @@
+// Self-hosted R9-01a LSP protocol lifecycle, incremental dirty-cone, and feature
+// handler test suite in pure Zed (`zed/tooling/lsp_tests/protocol_suite.zed`).
+// Assembles directly on top of `zed/tooling/lsp_core*` and `zed/tooling/lsp_handlers*`.
+
+lspt_verify_lsp_lifecycle_and_dirty_cone() -> (bool, int, int, int, int) = {
+    // Frame parser checks: valid Content-Length frame + fail-closed malformed frame (-32700).
+    local ok_frame = lsp_parse_frame_header(Bytes(
+        67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32,
+        50, 13, 10, 13, 10, 123, 125
+    ));
+    local bad_frame = lsp_parse_frame_header(Bytes(66, 97, 100));
+    local frame_ok = ok_frame.ok && ok_frame.declared_len == 2 && ok_frame.body_start == 21
+        && !bad_frame.ok && bad_frame.err == jsonrpc_parse_error();
+
+    // Server lifecycle: pre-init refusal (-32002), manifest mismatch (-32010), valid init, double-init (-32600).
+    local s0 = lsp_server_new(1, 0, 0, 16);
+    local pre_open = lsp_handle_did_open(s0, 0, 1, 100, 101, 0, 0);
+    local ver_bad = lsp_handle_initialize(s0, 2, 0, 0);
+    local init_ok = lsp_handle_initialize(s0, 1, 0, 0);
+    local dbl_init = lsp_handle_initialize(init_ok.srv, 1, 0, 0);
+
+    // Open documents 0, 4, and 8 on a 16-unit disjoint-diamond workspace DAG.
+    local o0 = lsp_handle_did_open(init_ok.srv, 0, 1, 11, 101, 0, 0);
+    local o4 = lsp_handle_did_open(o0.srv, 4, 1, 15, 105, 0, 0);
+    local o8 = lsp_handle_did_open(o4.srv, 8, 1, 19, 109, 0, 0);
+    local dag0 = dag_build_workspace_linear(16);
+    local img0 = unit_image_build_table(16);
+    local host = host_base_default();
+    local fl0 = fast_dev_link_manifest(img0, host);
+
+    // Edit A: unrelated-unit body edit (same interface hash 101) -> early cutoff (evaluated == 1),
+    // untouched units 4, 8, 12 stay at eval_count == 0, single-atom hot patch (0 LLD, 0 compiler syms).
+    local ch_body = lsp_handle_did_change(o8.srv, 0, 2, 99911, 101, 0, 0);
+    local ed_body = dag_apply_edit(dag0, 0, 99911, 101, dom_all());
+    local hp_body = unit_image_hot_patch(img0, host, 0, 52, 99911, 2);
+    local body_edit_ok = ch_body.ok && !ch_body.needs_iface_recheck && ch_body.needs_hot_patch
+        && ed_body.ok && ed_body.evaluated == 1 && ed_body.cutoffs >= 1
+        && dag_lookup_eval_count(ed_body.dag, 4) == 0
+        && dag_lookup_eval_count(ed_body.dag, 8) == 0
+        && dag_lookup_eval_count(ed_body.dag, 12) == 0
+        && hp_body.ok && hp_body.lld_invocations == 0
+        && unit_image_validate(hp_body.img, host) == uimg_ok()
+        && fl0.ok && fl0.compiler_syms == 0 && fl0.lld_invocations == 0;
+
+    // Edit B: interface-changing edit on unit 0 -> propagates across diamond 0..3 (evaluated == 4),
+    // while unrelated diamonds (units 4, 8, 12) remain untouched, and publishDiagnostics enforces order.
+    local ch_iface = lsp_handle_did_change(ch_body.srv, 0, 3, 99922, 888888, 1, 777);
+    local ed_iface = dag_apply_edit(ed_body.dag, 0, 99922, 888888, dom_all());
+    local pub_ok = lsp_publish_diagnostics_sync(0, 3, 3, 2, [1], [10], [101]);
+    local pub_stale = lsp_publish_diagnostics_sync(0, 2, 3, 3, [], [], []);
+    local iface_edit_ok = ch_iface.ok && ch_iface.needs_iface_recheck && ch_iface.published_diags
+        && ed_iface.ok && ed_iface.evaluated == 4
+        && dag_lookup_eval_count(ed_iface.dag, 4) == 0
+        && pub_ok.ok && pub_ok.error_count == 1
+        && !pub_stale.ok && pub_stale.err == hov_err_stale_rev();
+
+    // Edit C: CodeLocation-only edit preserves content hash bit-for-bit; diag key diff works.
+    local img_loc = unit_image_update_code_loc(hp_body.img, 0, 99, 4);
+    local ddiff = lsp_diff_diag_keys([1, 2, 4], [10, 20, 40], [2, 3, 4], [20, 30, 49]);
+    local noop_edit_ok = unit_image_content_hash(hp_body.img) == unit_image_content_hash(img_loc)
+        && ddiff.ok && ddiff.added == 1 && ddiff.removed == 1 && ddiff.updated == 1 && ddiff.unchanged == 1;
+
+    // Edit D: stale document version rejected (-32011).
+    local ch_stale = lsp_handle_did_change(ch_iface.srv, 0, 3, 1, 1, 0, 0);
+    local stale_ok = !ch_stale.ok && ch_stale.err_code == lsp_err_stale_version();
+
+    // Close -> memo eviction + refcount release, shutdown -> post-shutdown request rejected (-32600).
+    local cl0 = lsp_handle_did_close(ch_iface.srv, 0);
+    local rel0 = dag_release_unit(ed_iface.dag, 0);
+    local sd = lsp_handle_shutdown(cl0.srv);
+    local post_sd = lsp_handle_did_open(sd.srv, 1, 1, 1, 1, 0, 0);
+    local life_ok = !pre_open.ok && pre_open.err_code == lsp_err_not_initialized()
+        && !ver_bad.ok && ver_bad.err_code == lsp_err_version_mismatch()
+        && init_ok.ok && !dbl_init.ok && dbl_init.err_code == jsonrpc_invalid_request()
+        && o0.ok && o4.ok && o8.ok
+        && cl0.ok && cl0.evicted_memo && lsp_lookup_doc_open(cl0.srv, 0) == 0
+        && rel0.ok && rel0.evicted
+        && sd.ok && !post_sd.ok && post_sd.err_code == jsonrpc_invalid_request();
+
+    local all_ok = frame_ok && life_ok && body_edit_ok && iface_edit_ok && noop_edit_ok && stale_ok;
+    (all_ok, ed_body.evaluated, ed_iface.evaluated, pub_ok.error_count, dag0.node_count)
+};
+
+lspt_verify_lsp_features_and_alpha_noop() -> (bool, int, int, int) = {
+    // Comment/alpha-only edit preserves alpha-equivalent expression hash bit-for-bit.
+    local alpha_a = sq_alpha_hash_expr(
+        Bytes(120, 32, 43, 32, 121),
+        sq_token_hash(Bytes(120), 0, 1),
+        sq_token_hash(Bytes(121), 0, 1),
+    );
+    local alpha_b = sq_alpha_hash_expr(
+        Bytes(97, 32, 43, 32, 98, 32, 47, 47, 32, 111, 107),
+        sq_token_hash(Bytes(97), 0, 1),
+        sq_token_hash(Bytes(98), 0, 1),
+    );
+    local spans = hov_build_synthetic_index(16);
+    local defs = def_build_synthetic_index(16);
+    local hov = lsp_handle_hover(spans, 1, 22);
+    local def = lsp_handle_definition(defs, 1, 22);
+    local inlays = lsp_collect_inlay_hints(spans, 0, 1);
+    local sem = lsp_encode_semantic_tokens([0, 0, 1], [0, 8, 2], [4, 5, 6], [1, 2, 3], [0, 1, 2]);
+    local sem_ok = sem.ok && lsp_verify_semantic_token_stream(sem.data);
+    local all_ok = alpha_a == alpha_b && hov.ok && def.ok && inlays.ok && inlays.hint_count > 0 && sem_ok;
+    (all_ok, inlays.hint_count, sem.token_count, spans.start_off.len)
+};

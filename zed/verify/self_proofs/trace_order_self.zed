@@ -1,0 +1,441 @@
+// Self-hosted tiny-TCB `TraceOrderCert` verifier (`R9-02c/self-proofs`, `design/06-04`):
+// Mirrors `verify/lean/ZedVerify.lean::verifyTraceOrderCert` (`sound_trace_order_cert`)
+// and `crates/zed-verify/src/trace_order*.rs` 1-to-1 in strictly iterative `O(V + E)` Zed:
+//   1. Schema version (`1`) & non-vacuity (`node_count == 0 || versionRanks.len > 0`)
+//   2. Tier 1 & 2 lexicographic `(epoch, step)` `VersionRank` monotonicity (rank + operand edges)
+//   3. Tier 2 versioned snapshot reads & strictly ascending disjoint-write keys (`len >= 2`)
+//   4. Tier 3A `d`-D hyperplane wavefront progress (`n . d_k >= 1`)
+//   5. Tier 3B recursive SCC strict descent, zero unresolved indirect calls, call-graph drop
+//   6. Tier 3C scoped `StreamPlan` `EnterScope`/`LeaveScope` & top-down scope peeling (`Delta(C) > 0`)
+
+struct TraceOrderVerdict {
+    status: int,
+    tier1_edges: int,
+    tier2_checks: int,
+    tier3_checks: int,
+    stream_levels: int,
+}
+
+local to_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
+local to_rank_lt(se: int, ss: int, de: int, ds: int) -> bool = se < de || (se == de && ss < ds);
+
+local to_verdict_err(code: int) -> TraceOrderVerdict =
+    TraceOrderVerdict(status: code, tier1_edges: 0, tier2_checks: 0, tier3_checks: 0, stream_levels: 0);
+
+to_status_to_atom(
+    status: int,
+) -> int | #certVersionMismatch | #certMalformed | #certEmptyRanks | #certUnrankedNode | #certRankViolation | #certVersionedReadViolation | #certDisjointViolation | #certHyperplaneViolation | #certRecSccViolation | #certUnresolvedIndirect | #certCallGraphCycle | #certStreamScopeInvalid | #certStreamCycleZeroDelta =
+    if status >= 0 { status }
+    else if status == -1 { #certVersionMismatch }
+    else if status == -2 { #certMalformed }
+    else if status == -3 { #certEmptyRanks }
+    else if status == -4 { #certUnrankedNode }
+    else if status == -5 { #certRankViolation }
+    else if status == -6 { #certVersionedReadViolation }
+    else if status == -7 { #certDisjointViolation }
+    else if status == -8 { #certHyperplaneViolation }
+    else if status == -9 { #certRecSccViolation }
+    else if status == -10 { #certUnresolvedIndirect }
+    else if status == -11 { #certCallGraphCycle }
+    else if status == -12 { #certStreamScopeInvalid }
+    else { #certStreamCycleZeroDelta };
+
+// --- 1. Tier 1 & Tier 2: VersionRank Edges (`verifyRankEdges`) ---
+
+to_verify_rank_edges(rank_epochs: Vec(int), rank_steps: Vec(int), edge_src: Vec(int), edge_dst: Vec(int)) -> int {
+    local nr = rank_epochs.len;
+    local ne = edge_src.len;
+    if rank_steps.len != nr || edge_dst.len != ne {
+        -2
+    } else {
+        local st = loop {
+            initial i = 0;
+            initial err = 0;
+            while i < ne && err == 0;
+            local u = to_get(edge_src, i, -1);
+            local v = to_get(edge_dst, i, -1);
+            if u < 0 || u >= nr || v < 0 || v >= nr {
+                err' = -4;
+            } else {
+                local se = to_get(rank_epochs, u, -1);
+                local ss = to_get(rank_steps, u, -1);
+                local de = to_get(rank_epochs, v, -1);
+                local ds = to_get(rank_steps, v, -1);
+                err' = if se < 0 || ss < 0 || de < 0 || ds < 0 { -2 } else if to_rank_lt(se, ss, de, ds) { 0 } else { -5 };
+            };
+            i' = i + 1;
+        };
+        if st.err != 0 { st.err } else { ne }
+    }
+}
+
+// --- 2. Tier 2: Versioned Snapshot Reads (`verifyVersionedRead`) ---
+
+to_verify_versioned_reads(rank_epochs: Vec(int), rank_steps: Vec(int), vr_src: Vec(int), vr_dst: Vec(int), vr_epoch: Vec(int)) -> int {
+    local nr = rank_epochs.len;
+    local nv = vr_src.len;
+    if rank_steps.len != nr || vr_dst.len != nv || vr_epoch.len != nv {
+        -2
+    } else {
+        local st = loop {
+            initial i = 0;
+            initial err = 0;
+            while i < nv && err == 0;
+            local u = to_get(vr_src, i, -1);
+            local v = to_get(vr_dst, i, -1);
+            local ep = to_get(vr_epoch, i, -1);
+            if u < 0 || u >= nr || v < 0 || v >= nr {
+                err' = -4;
+            } else {
+                local se = to_get(rank_epochs, u, -1);
+                local ss = to_get(rank_steps, u, -1);
+                local de = to_get(rank_epochs, v, -1);
+                local ds = to_get(rank_steps, v, -1);
+                err' = if ss >= 0 && ds >= 0 && ep >= 0 && ep <= de && se == ep && to_rank_lt(se, ss, de, ds) { 0 } else { -6 };
+            };
+            i' = i + 1;
+        };
+        if st.err != 0 { st.err } else { nv }
+    }
+}
+
+// --- 3. Tier 2: Disjoint-Write Partition Keys (`verifyDisjointKeys`) ---
+
+to_verify_disjoint_sets(disj_off: Vec(int), disj_keys: Vec(int)) -> int {
+    local nsets = disj_off.len - 1;
+    if disj_off.len == 0 {
+        if disj_keys.len == 0 { 0 } else { -2 }
+    } else if to_get(disj_off, 0, -1) != 0 || to_get(disj_off, nsets, -1) != disj_keys.len {
+        -2
+    } else {
+        local st = loop {
+            initial s = 0;
+            initial err = 0;
+            while s < nsets && err == 0;
+            local a = to_get(disj_off, s, 0);
+            local b = to_get(disj_off, s + 1, 0);
+            if b < a || b - a < 2 {
+                err' = -7;
+            } else {
+                local inc = loop {
+                    initial j = a;
+                    initial ok = true;
+                    while j + 1 < b && ok;
+                    ok' = to_get(disj_keys, j, 0) < to_get(disj_keys, j + 1, 0);
+                    j' = j + 1;
+                };
+                err' = if inc.ok { 0 } else { -7 };
+            };
+            s' = s + 1;
+        };
+        if st.err != 0 { st.err } else { nsets }
+    }
+}
+
+// --- 4. Tier 3A: Hyperplane Wavefront Schedules (`verifyHyperplane`) ---
+
+to_verify_hyperplanes(hp_dim_off: Vec(int), hp_normal: Vec(int), hp_dep_cnt: Vec(int), hp_deps: Vec(int)) -> int {
+    if hp_dim_off.len == 0 {
+        if hp_normal.len == 0 && hp_dep_cnt.len == 0 && hp_deps.len == 0 { 0 } else { -2 }
+    } else {
+        local nh = hp_dim_off.len - 1;
+        if hp_dep_cnt.len != nh || to_get(hp_dim_off, 0, -1) != 0 || to_get(hp_dim_off, nh, -1) != hp_normal.len {
+            -2
+        } else {
+            local st = loop {
+                initial h = 0;
+                initial dep_pos = 0;
+                initial err = 0;
+                while h < nh && err == 0;
+                local n_start = to_get(hp_dim_off, h, 0);
+                local dim = to_get(hp_dim_off, h + 1, 0) - n_start;
+                local dc = to_get(hp_dep_cnt, h, 0);
+                if dim <= 0 || dc <= 0 || dep_pos + dc * dim > hp_deps.len {
+                    err' = -8; dep_pos' = dep_pos;
+                } else {
+                    local chk = loop {
+                        initial k = 0;
+                        initial bad = false;
+                        while k < dc && !bad;
+                        local d_base = dep_pos + k * dim;
+                        local dot = loop {
+                            initial j = 0;
+                            initial acc = 0;
+                            while j < dim;
+                            acc' = acc + to_get(hp_normal, n_start + j, 0) * to_get(hp_deps, d_base + j, 0);
+                            j' = j + 1;
+                        }.acc;
+                        bad' = dot < 1;
+                        k' = k + 1;
+                    };
+                    err' = if chk.bad { -8 } else { 0 };
+                    dep_pos' = dep_pos + dc * dim;
+                };
+                h' = h + 1;
+            };
+            if st.err != 0 { st.err } else if st.dep_pos != hp_deps.len { -2 } else { nh }
+        }
+    }
+}
+
+// --- 5. Tier 3B: Recursive SCC & Global Call-Graph (`verifyRecScc`, `verifyCallGraph`) ---
+
+to_verify_rec_sccs(rec_rank_off: Vec(int), rec_ranks: Vec(int), rec_edge_off: Vec(int), rec_caller: Vec(int), rec_callee: Vec(int)) -> int {
+    if rec_rank_off.len == 0 && rec_edge_off.len == 0 {
+        if rec_ranks.len == 0 && rec_caller.len == 0 && rec_callee.len == 0 { 0 } else { -2 }
+    } else if rec_rank_off.len != rec_edge_off.len || rec_caller.len != rec_callee.len {
+        -2
+    } else {
+        local ns = rec_rank_off.len - 1;
+        if to_get(rec_rank_off, 0, -1) != 0 || to_get(rec_rank_off, ns, -1) != rec_ranks.len
+            || to_get(rec_edge_off, 0, -1) != 0 || to_get(rec_edge_off, ns, -1) != rec_caller.len
+        {
+            -2
+        } else {
+            local st = loop {
+                initial s = 0;
+                initial err = 0;
+                while s < ns && err == 0;
+                local r0 = to_get(rec_rank_off, s, 0);
+                local r1 = to_get(rec_rank_off, s + 1, 0);
+                local e0 = to_get(rec_edge_off, s, 0);
+                local e1 = to_get(rec_edge_off, s + 1, 0);
+                local rlen = r1 - r0;
+                if r1 < r0 || e1 < e0 {
+                    err' = -2;
+                } else {
+                    local chk = loop {
+                        initial e = e0;
+                        initial bad = false;
+                        while e < e1 && !bad;
+                        local u = to_get(rec_caller, e, -1);
+                        local v = to_get(rec_callee, e, -1);
+                        if u < 0 || u >= rlen || v < 0 || v >= rlen {
+                            bad' = true;
+                        } else {
+                            local ru = to_get(rec_ranks, r0 + u, -1);
+                            local rv = to_get(rec_ranks, r0 + v, -1);
+                            bad' = rv < 0 || ru < 0 || !(rv < ru);
+                        };
+                        e' = e + 1;
+                    };
+                    err' = if chk.bad { -9 } else { 0 };
+                };
+                s' = s + 1;
+            };
+            if st.err != 0 { st.err } else { ns }
+        }
+    }
+}
+
+to_verify_call_graph(call_scc: Vec(int), call_inner: Vec(int), call_u: Vec(int), call_v: Vec(int), has_unres: int) -> int {
+    if has_unres != 0 {
+        -10
+    } else if call_scc.len != call_inner.len || call_u.len != call_v.len {
+        -2
+    } else {
+        local nn = call_scc.len;
+        local ne = call_u.len;
+        local st = loop {
+            initial i = 0;
+            initial err = 0;
+            while i < ne && err == 0;
+            local u = to_get(call_u, i, -1);
+            local v = to_get(call_v, i, -1);
+            if u < 0 || u >= nn || v < 0 || v >= nn {
+                err' = -11;
+            } else {
+                local su = to_get(call_scc, u, -1);
+                local iu = to_get(call_inner, u, -1);
+                local sv = to_get(call_scc, v, -1);
+                local iv = to_get(call_inner, v, -1);
+                err' = if su < 0 || iu < 0 || sv < 0 || iv < 0 { -2 } else if to_rank_lt(sv, iv, su, iu) { 0 } else { -11 };
+            };
+            i' = i + 1;
+        };
+        if st.err != 0 { st.err } else { ne }
+    }
+}
+
+// --- 6. Tier 3C: Scoped StreamPlan Top-Down Peeling (`verifyScopedStream`) ---
+// Edge kinds: 0 = sameScope, 1 = enterScope, 2 = leaveScope; `delay_at`: -1 = none, >= 0 = some s.
+
+to_verify_scoped_stream(
+    max_scope: int, sp_src: Vec(int), sp_dst: Vec(int), sp_kind: Vec(int),
+    sp_ss: Vec(int), sp_ds: Vec(int), sp_del: Vec(int), stride: int, layer_ranks: Vec(int),
+) -> int {
+    local ne = sp_src.len;
+    if max_scope < 0 && ne == 0 && layer_ranks.len == 0 {
+        0
+    } else if max_scope < 0 || stride <= 0 || sp_dst.len != ne || sp_kind.len != ne
+        || sp_ss.len != ne || sp_ds.len != ne || sp_del.len != ne
+        || layer_ranks.len != (max_scope + 1) * stride
+    {
+        -12
+    } else {
+        local sc = loop {
+            initial i = 0;
+            initial err = 0;
+            while i < ne && err == 0;
+            local u = to_get(sp_src, i, -1);
+            local v = to_get(sp_dst, i, -1);
+            local k = to_get(sp_kind, i, -1);
+            local ss = to_get(sp_ss, i, -1);
+            local ds = to_get(sp_ds, i, -1);
+            local dl = to_get(sp_del, i, -1);
+            local ok_b = u >= 0 && u < stride && v >= 0 && v < stride && ss >= 0 && ss <= max_scope && ds >= 0 && ds <= max_scope;
+            local ok_k = if k == 0 { ds == ss } else if k == 1 { ds == ss + 1 && dl < 0 } else if k == 2 { ss == ds + 1 && dl < 0 } else { false };
+            local ok_d = dl < 0 || (dl == ss && dl == ds);
+            err' = if ok_b && ok_k && ok_d { 0 } else { -12 };
+            i' = i + 1;
+        };
+        if sc.err != 0 {
+            sc.err
+        } else {
+            local lv = loop {
+                initial lvl = 0;
+                initial err = 0;
+                while lvl <= max_scope && err == 0;
+                local row = lvl * stride;
+                local echk = loop {
+                    initial i = 0;
+                    initial bad = false;
+                    while i < ne && !bad;
+                    local ss = to_get(sp_ss, i, 0);
+                    local ds = to_get(sp_ds, i, 0);
+                    local dl = to_get(sp_del, i, -1);
+                    if lvl <= ss && lvl <= ds && (dl < 0 || lvl < dl) {
+                        local ru = to_get(layer_ranks, row + to_get(sp_src, i, 0), 0);
+                        local rv = to_get(layer_ranks, row + to_get(sp_dst, i, 0), 0);
+                        bad' = if ss == lvl { !(ru < rv) } else { !(ru <= rv) };
+                    } else {
+                        bad' = false;
+                    };
+                    i' = i + 1;
+                };
+                err' = if echk.bad { -13 } else { 0 };
+                lvl' = lvl + 1;
+            };
+            if lv.err != 0 { lv.err } else { max_scope + 1 }
+        }
+    }
+}
+
+// --- 7. Unified `verifyTraceOrderCert` (1-to-1 with `ZedVerify.lean::sound_trace_order_cert`) ---
+
+to_verify_trace_order_cert(
+    cert_ver: int, node_cnt: int, re: Vec(int), rs: Vec(int),
+    es: Vec(int), ed: Vec(int), os: Vec(int), od: Vec(int),
+    vrs: Vec(int), vrd: Vec(int), vre: Vec(int), dj_o: Vec(int), dj_k: Vec(int),
+    hp_do: Vec(int), hp_n: Vec(int), hp_dc: Vec(int), hp_d: Vec(int),
+    rc_ro: Vec(int), rc_r: Vec(int), rc_eo: Vec(int), rc_u: Vec(int), rc_v: Vec(int),
+    cs: Vec(int), ci: Vec(int), cu: Vec(int), cv: Vec(int), has_unres: int,
+    sp_ms: int, sp_u: Vec(int), sp_v: Vec(int), sp_k: Vec(int),
+    sp_ss: Vec(int), sp_ds: Vec(int), sp_dl: Vec(int), sp_str: int, sp_lr: Vec(int),
+) -> TraceOrderVerdict {
+    if cert_ver != 1 { to_verdict_err(-1) }
+    else if node_cnt < 0 || re.len != rs.len { to_verdict_err(-2) }
+    else if node_cnt > 0 && re.len == 0 { to_verdict_err(-3) }
+    else {
+        local r1 = to_verify_rank_edges(re, rs, es, ed);
+        local r2 = if r1 < 0 { r1 } else { to_verify_rank_edges(re, rs, os, od) };
+        local r_vr = if r2 < 0 { r2 } else { to_verify_versioned_reads(re, rs, vrs, vrd, vre) };
+        local r_dj = if r_vr < 0 { r_vr } else { to_verify_disjoint_sets(dj_o, dj_k) };
+        local r_hp = if r_dj < 0 { r_dj } else { to_verify_hyperplanes(hp_do, hp_n, hp_dc, hp_d) };
+        local r_rc = if r_hp < 0 { r_hp } else { to_verify_rec_sccs(rc_ro, rc_r, rc_eo, rc_u, rc_v) };
+        local r_cg = if r_rc < 0 { r_rc } else { to_verify_call_graph(cs, ci, cu, cv, has_unres) };
+        local r_sp = if r_cg < 0 { r_cg } else { to_verify_scoped_stream(sp_ms, sp_u, sp_v, sp_k, sp_ss, sp_ds, sp_dl, sp_str, sp_lr) };
+        if r_sp < 0 {
+            to_verdict_err(r_sp)
+        } else {
+            TraceOrderVerdict(status: 0, tier1_edges: r1 + r2, tier2_checks: r_vr + r_dj, tier3_checks: r_hp + r_rc + r_cg, stream_levels: r_sp)
+        }
+    }
+}
+
+// --- 8. Exact Lean `ZedVerify.lean` `T1`..`T13d` Conformance Suite & Linear Benchmark ---
+
+to_run_lean_vectors() -> int {
+    local re = [0, 0, 1, 1];
+    local rs = [0, 1, 0, 2];
+    local cs = [1, 0, 0];
+    local ci = [0, 5, 1];
+    local empty_v: Vec(int) = [];
+    local t1 = to_verify_trace_order_cert(
+        1, 4, re, rs, [0, 1, 2], [1, 2, 3], [0, 1], [1, 3], [0, 2], [2, 3], [0, 1],
+        [0, 3], [1, 3, 7], [0, 2], [1, 1], [3], [1, 0, 0, 1, 1, 1],
+        [0, 3], [10, 5, 1], [0, 2], [0, 1], [1, 2], cs, ci, [0, 1], [1, 2], 0,
+        1, [0, 1, 2, 3, 3, 4], [1, 2, 3, 2, 4, 1], [0, 1, 0, 0, 2, 0],
+        [0, 0, 1, 1, 1, 0], [0, 1, 1, 1, 0, 0], [-1, -1, 1, 1, -1, 0],
+        5, [0, 1, 2, 2, 3, 0, 0, 1, 2, 0]
+    );
+    local t12b = to_verify_trace_order_cert(
+        1, 2, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v,
+        [0, 3], [1, 3, 7], [0, 2], [1, 1], [3], [1, 0, 0, 1, 1, 1],
+        [0, 3], [10, 5, 1], [0, 2], [0, 1], [1, 2], cs, ci, [0, 1], [1, 2], 0,
+        -1, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, 0, empty_v
+    );
+    (if t1.status == 0 { 1 } else { 0 })
+        + (if to_verify_rank_edges(re, rs, [0, 2], [1, 1]) < 0 { 1 } else { 0 })
+        + (if to_verify_versioned_reads(re, rs, [0], [1], [2]) < 0 { 1 } else { 0 })
+        + (if to_verify_disjoint_sets([0, 3], [1, 3, 3]) < 0 { 1 } else { 0 })
+        + (if to_verify_hyperplanes([0, 2], [1, -1], [1], [1, 1]) < 0 { 1 } else { 0 })
+        + (if to_verify_rec_sccs([0, 2], [5, 5], [0, 1], [0], [1]) < 0 { 1 } else { 0 })
+        + (if to_verify_scoped_stream(0, [0, 1], [1, 0], [0, 0], [0, 0], [0, 0], [-1, -1], 2, [0, 1]) < 0 { 1 } else { 0 })
+        + (if to_verify_scoped_stream(1, [0, 1, 2], [1, 2, 0], [1, 0, 2], [0, 1, 1], [1, 1, 0], [-1, 1, -1], 3, [0, 1, 2, 0, 1, 2]) < 0 { 1 } else { 0 })
+        + (if to_verify_rank_edges(re, rs, [99], [1]) < 0 { 1 } else { 0 })
+        + (if to_verify_versioned_reads(re, rs, [99], [2], [0]) < 0 { 1 } else { 0 })
+        + (if to_verify_rank_edges(re, rs, [3], [1]) < 0 { 1 } else { 0 })
+        + (if to_verify_call_graph(cs, ci, [0], [0], 0) < 0 { 1 } else { 0 })
+        + (if to_verify_scoped_stream(5, [0], [1], [0], [0], [5], [-1], 2, [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]) < 0 { 1 } else { 0 })
+        + (if t12b.status < 0 { 1 } else { 0 })
+        + (if to_verify_rank_edges(re, rs, [0, 99], [99, 1]) < 0 { 1 } else { 0 })
+        + (if to_verify_call_graph(cs, ci, [0, 1], [1, 2], 1) < 0 { 1 } else { 0 })
+        + (if to_verify_call_graph([1, 1], [0, 0], [0, 1], [1, 0], 0) < 0 { 1 } else { 0 })
+        + (if to_verify_call_graph([1, 0], [0, 0], [0], [1], 0) >= 0 { 1 } else { 0 })
+}
+
+to_bench_verify_linear(n: int) -> int {
+    local count = if n < 4 { 4 } else { n };
+    local g = loop {
+        initial i = 0;
+        initial re: Vec(int) = [];
+        initial rs: Vec(int) = [];
+        initial es: Vec(int) = [];
+        initial ed: Vec(int) = [];
+        initial vrs: Vec(int) = [];
+        initial vrd: Vec(int) = [];
+        initial vre: Vec(int) = [];
+        initial cs: Vec(int) = [];
+        initial ci: Vec(int) = [];
+        initial cu: Vec(int) = [];
+        initial cv: Vec(int) = [];
+        while i < count;
+        re' = re.push(i div 4);
+        rs' = rs.push(i mod 4);
+        cs' = cs.push(count - i);
+        ci' = ci.push(0);
+        if i + 1 < count {
+            es' = es.push(i); ed' = ed.push(i + 1); cu' = cu.push(i); cv' = cv.push(i + 1);
+        } else {
+            es' = es; ed' = ed; cu' = cu; cv' = cv;
+        };
+        if i + 4 < count {
+            vrs' = vrs.push(i); vrd' = vrd.push(i + 4); vre' = vre.push(i div 4);
+        } else {
+            vrs' = vrs; vrd' = vrd; vre' = vre;
+        };
+        i' = i + 1;
+    };
+    local v = to_verify_trace_order_cert(
+        1, count, g.re, g.rs, g.es, g.ed, g.es, g.ed, g.vrs, g.vrd, g.vre,
+        [0, 3], [1, 5, 9], [0, 2], [1, 1], [2], [1, 0, 0, 1],
+        [0, 2], [4, 1], [0, 1], [0], [1], g.cs, g.ci, g.cu, g.cv, 0,
+        1, [0, 1, 2, 3, 3, 4], [1, 2, 3, 2, 4, 1], [0, 1, 0, 0, 2, 0],
+        [0, 0, 1, 1, 1, 0], [0, 1, 1, 1, 0, 0], [-1, -1, 1, 1, -1, 0],
+        5, [0, 1, 2, 2, 3, 0, 0, 1, 2, 0]
+    );
+    if v.status == 0 { v.tier1_edges + v.tier2_checks + v.tier3_checks } else { v.status }
+}
+
+main() -> int = to_run_lean_vectors() * 1000 + to_bench_verify_linear(8);

@@ -1,0 +1,108 @@
+// Self-hosted R9-01b unified Sketchbook IDE facade in pure Zed.
+//
+// Independently compilable and cleanly composable with:
+// - `zed/tooling/sketchbook/notebook.zed`
+// - `zed/tooling/sketchbook/dag_margin.zed`
+// - `zed/tooling/sketchbook/live_doc.zed`
+// - `zed/tooling/sketchbook/vscode_proto.zed`
+
+sketch_schema_version() -> int = 1;
+sketch_notification_count() -> int = 4;
+sketch_profile_count() -> int = 4;
+
+// Built-in named ReactivityProfile IDs matching `design/05-compilation-and-runtime/07-reactivity-and-staging-theory.md`.
+sketch_profile_tiny() -> int = 1;
+sketch_profile_balanced() -> int = 2;
+sketch_profile_throughput() -> int = 3;
+sketch_profile_playground() -> int = 4;
+
+sketch_profile_name(pid: int) -> Utf8String = match pid {
+    1 -> "tiny",
+    2 -> "balanced",
+    3 -> "throughput",
+    4 -> "playground",
+    _ -> "",
+};
+
+sketch_profile_memo_budget_kib(pid: int) -> int = match pid {
+    1 -> 0,
+    2 -> 4096,
+    3 -> 65536,
+    4 -> 16384,
+    _ -> -1,
+};
+
+sketch_stratum_label(sid: int) -> Utf8String = match sid {
+    0 -> "Static",
+    1 -> "InitOnce",
+    2 -> "WaveReactive",
+    _ -> "",
+};
+
+sketch_command_name(cid: int) -> Utf8String = match cid {
+    1 -> "zed.sketchbook.open",
+    2 -> "zed.dagMargin.toggle",
+    3 -> "zed.dagMargin.foldCone",
+    4 -> "zed.liveDoc.sync",
+    5 -> "zed.watchProbe.promoteToTest",
+    _ -> "",
+};
+
+sketch_byte(bs: Bytes, i: int) -> int =
+    if i < 0 || i >= bs.len { -1 } else { bs.get(i) else #outOfBounds -> -1 };
+
+sketch_digit(d: int) -> Utf8String = match d {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
+    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
+};
+
+sketch_nat_str(n: int, acc: Utf8String) -> Utf8String =
+    if n < 10 { sketch_digit(n) ++ acc } else { sketch_nat_str(n div 10, sketch_digit(n mod 10) ++ acc) };
+
+sketch_int_str(n: int) -> Utf8String =
+    if n < 0 { "-" ++ sketch_nat_str(-n, "") } else { sketch_nat_str(n, "") };
+
+// Tool-only pure watch probe comment detector (`//> <expr>` after leading spaces/tabs).
+// Returns the starting byte offset of `<expr>`, or `-1` if the line is not a watch probe.
+sketch_watch_probe_expr_offset(line: Bytes) -> int = {
+    local lp = loop {
+        initial i = 0;
+        while i < line.len && (sketch_byte(line, i) == 32 || sketch_byte(line, i) == 9);
+        i' = i + 1;
+    };
+    local p = lp.i;
+    if p + 3 <= line.len
+        && sketch_byte(line, p) == 47
+        && sketch_byte(line, p + 1) == 47
+        && sketch_byte(line, p + 2) == 62
+    {
+        local trim = loop {
+            initial j = p + 3;
+            while j < line.len && (sketch_byte(line, j) == 32 || sketch_byte(line, j) == 9);
+            j' = j + 1;
+        };
+        if trim.j < line.len { trim.j } else { -1 }
+    } else {
+        -1
+    }
+};
+
+sketch_ide_status_json(profile_id: int, cell_count: int, cutoff_count: int, digest: int) -> Utf8String =
+    "{\"schema_version\":" ++ sketch_int_str(sketch_schema_version())
+        ++ ",\"profile\":\"" ++ sketch_profile_name(profile_id)
+        ++ "\",\"memo_budget_kib\":" ++ sketch_int_str(sketch_profile_memo_budget_kib(profile_id))
+        ++ ",\"notifications\":" ++ sketch_int_str(sketch_notification_count())
+        ++ ",\"cell_count\":" ++ sketch_int_str(cell_count)
+        ++ ",\"cutoff_count\":" ++ sketch_int_str(cutoff_count)
+        ++ ",\"digest\":" ++ sketch_int_str(abs(digest)) ++ "}";
+
+sketch_facade_self_check() -> int = {
+    local p_ok = sketch_profile_memo_budget_kib(sketch_profile_tiny()) == 0
+        && sketch_profile_memo_budget_kib(sketch_profile_playground()) == 16384
+        && sketch_profile_memo_budget_kib(9) == -1
+        && sketch_watch_probe_expr_offset(Bytes(32, 32, 47, 47, 62, 32, 120, 43, 49)) == 6
+        && sketch_watch_probe_expr_offset(Bytes(47, 47, 32, 120)) == -1
+        && sketch_watch_probe_expr_offset(Bytes(47, 47, 62, 32, 32)) == -1;
+    local js = sketch_ide_status_json(sketch_profile_playground(), 8, 3, 99123);
+    if p_ok { js.len * 10 + sketch_notification_count() } else { -1 }
+};

@@ -1,0 +1,115 @@
+// Self-hosted R9-01a watch probes, semantic query, repair RPC, semantic diff,
+// 31-program evals, and MCP stdio lifecycle test suite in pure Zed
+// (`zed/tooling/lsp_tests/agent_mcp_suite.zed`).
+// Assembles directly on top of `zed/tooling/lsp_handlers*` and `zed/tooling/agent_api*`.
+
+lspt_verify_watch_query_and_mcp_lifecycle() -> (bool, int, int, int, int) = {
+    // Watch probes: pure `//> x + 2` == 42, semantic-noop prod_hash, impure rejected (-4),
+    // promote_watch_to_test_row succeeds on exact hash & rejects stale hash (-8).
+    local src_plain = Bytes(102, 40, 120, 41, 32, 61, 32, 120, 32, 43, 32, 49, 10);
+    local src_pure = Bytes(
+        102, 40, 120, 41, 32, 61, 32, 120, 32, 43, 32, 49, 10,
+        47, 47, 62, 32, 120, 32, 43, 32, 50, 10
+    );
+    local src_impure = Bytes(
+        102, 40, 120, 41, 32, 61, 32, 120, 32, 43, 32, 49, 10,
+        47, 47, 62, 32, 105, 111, 32, 43, 32, 120, 10
+    );
+    local sc_plain = wp_scan_and_hash_prod(src_plain);
+    local sc_pure = wp_scan_and_hash_prod(src_pure);
+    local sc_imp = wp_scan_and_hash_prod(src_impure);
+    local vh = [wp_ident_hash(Bytes(120), 0, 1)];
+    local vv = [40];
+    local pr_ok = promote_watch_to_test_row(src_pure, 0, sc_pure.prod_hash, vh, vv);
+    local pr_stale = promote_watch_to_test_row(src_pure, 0, sc_pure.prod_hash + 1, vh, vv);
+    local pr_imp = promote_watch_to_test_row(src_impure, 0, sc_imp.prod_hash, vh, vv);
+    local watch_ok = sc_plain.prod_hash == sc_pure.prod_hash
+        && sc_plain.prod_hash == sc_imp.prod_hash
+        && pr_ok.ok && pr_ok.eval_value == 42
+        && !pr_stale.ok && pr_stale.err == wp_err_hash_mismatch()
+        && !pr_imp.ok && pr_imp.err == wp_err_impure();
+
+    // Semantic query: `--type`, O(1) `--by-hash`, O(N) `--duplicates`.
+    local decls = [
+        DeclSig(
+            decl_id: 10, alpha_hash: 777, arg_count: 1,
+            arg0_mask: sq_mask_int() + sq_mask_f64(), arg1_mask: 0, ret_mask: sq_mask_int(),
+            arg0_unit: 2, arg1_unit: 0, ret_unit: 2, fail_mask: 0, is_pure: true, writes_ext: false,
+        ),
+        DeclSig(
+            decl_id: 20, alpha_hash: 888, arg_count: 1,
+            arg0_mask: sq_mask_int(), arg1_mask: 0, ret_mask: sq_mask_int(),
+            arg0_unit: 2, arg1_unit: 0, ret_unit: 2, fail_mask: 0, is_pure: false, writes_ext: true,
+        ),
+    ];
+    local qsig = QuerySig(
+        arg_count: 1, arg0_mask: sq_mask_int(), arg1_mask: 0, ret_mask: sq_mask_int() + sq_mask_f64(),
+        arg0_unit: 2, arg1_unit: 0, ret_unit: 2, fail_mask: sq_fail_div_zero(),
+        require_pure: true, require_no_writes: true,
+    );
+    local thits = sq_search_by_type(decls, qsig);
+    local hidx = sq_build_synthetic_hash_index(32);
+    local dups = sq_find_duplicates([1, 2, 3, 4], [501, 501, 602, 501]);
+    local query_ok = thits.len == 1 && sq_lookup_by_hash_scalar(hidx, 17) > 0
+        && dups.ok && dups.duplicate_groups == 1 && dups.duplicate_decls == 3;
+
+    // Repair RPC + semantic diff + 31-program evals scorecard.
+    local patch_ok = apply_verified_patch_rpc(
+        64, 12345, 12345, true, repair_behavior_preserving(), true,
+        [EditSpan(start: 20, end_pos: 28, new_hash: 2), EditSpan(start: 4, end_pos: 10, new_hash: 1)],
+    );
+    local patch_stale = apply_verified_patch_rpc(
+        64, 12345, 99999, true, repair_behavior_preserving(), true,
+        [EditSpan(start: 4, end_pos: 10, new_hash: 1)],
+    );
+    local patch_draft = apply_verified_patch_rpc(
+        64, 12345, 12345, true, repair_draft(), true,
+        [EditSpan(start: 4, end_pos: 10, new_hash: 1)],
+    );
+    local sd_rep = sdiff_compare_snapshots(
+        UnitSnapshot(unit_ids: [0, 1, 2, 3], sig_hashes: [10, 20, 30, 40], body_hashes: [1, 2, 3, 4]),
+        UnitSnapshot(unit_ids: [0, 1, 2, 3], sig_hashes: [99, 20, 30, 40], body_hashes: [9, 2, 3, 4]),
+    );
+    local wl = sdiff_compute_impact_worklist(
+        ImpactGraph(node_count: 4, edge_count: 3, rev_off: [0, 2, 3, 3, 3], rev_dst: [1, 2, 3]),
+        sd_rep.sig_changed_ids,
+    );
+    local evals_sc = evals_score_corpus(evals_build_31_corpus_run(28), 3);
+    local agent_ok = patch_ok.ok && patch_ok.applied_count == 2
+        && !patch_stale.ok && patch_stale.err_code == rpc_err_stale_hash()
+        && !patch_draft.ok && patch_draft.err_code == rpc_err_strict_draft()
+        && sd_rep.ok && sd_rep.sig_changed_count == 1
+        && wl.ok && wl.cone_size == 4
+        && evals_sc.ok && evals_sc.total_tasks == 31 && agent_api_self_check() > 0;
+
+    // MCP stdio framing (Content-Length + NDJSON + malformed) & full JSON-RPC 2.0 session.
+    local mf_cl = mcp_parse_stdio_frame(Bytes(
+        67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32,
+        50, 13, 10, 13, 10, 123, 125
+    ));
+    local mf_nd = mcp_parse_stdio_frame(Bytes(123, 34, 105, 100, 34, 58, 49, 125, 10));
+    local mf_bad = mcp_parse_stdio_frame(Bytes(66, 97, 100));
+    local m0 = mcp_server_new(10);
+    local m_pre = mcp_handle_request(m0, 1, mcp_m_tools_list(), 0, 0, 0);
+    local m_init = mcp_handle_request(m0, 2, mcp_m_initialize(), 0, 0, 0);
+    local m_list = mcp_handle_request(m_init.srv, 3, mcp_m_tools_list(), 0, 0, 0);
+    local m_chk = mcp_handle_request(m_list.srv, 4, mcp_m_tools_call(), mcp_tool_check(), 1, 42);
+    local m_rep = mcp_handle_request(m_chk.srv, 5, mcp_m_tools_call(), mcp_tool_repair_apply(), 3, patch_ok.new_hash);
+    local m_dif = mcp_handle_request(m_rep.srv, 6, mcp_m_tools_call(), mcp_tool_diff_impact(), 2, wl.cone_size);
+    local m_bad_m = mcp_handle_request(m_dif.srv, 7, 99, 0, 0, 0);
+    local m_bad_p = mcp_handle_request(m_dif.srv, 8, mcp_m_tools_call(), mcp_tool_repair_apply(), 1, 0);
+    local m_sd = mcp_handle_request(m_dif.srv, 9, mcp_m_shutdown(), 0, 0, 0);
+    local m_post = mcp_handle_request(m_sd.srv, 10, mcp_m_tools_list(), 0, 0, 0);
+    local mcp_ok = mf_cl.ok && mf_cl.mode == mcp_frame_content_length()
+        && mf_nd.ok && mf_nd.mode == mcp_frame_ndjson()
+        && !mf_bad.ok && mf_bad.err_code == mcp_err_parse()
+        && !m_pre.ok && m_pre.err_code == mcp_err_not_initialized()
+        && m_init.ok && m_list.ok && m_list.result_code == mcp_tool_count()
+        && m_chk.ok && m_rep.ok && m_dif.ok && m_dif.srv.total_calls == 3
+        && !m_bad_m.ok && m_bad_m.err_code == mcp_err_method_not_found()
+        && !m_bad_p.ok && m_bad_p.err_code == mcp_err_invalid_params()
+        && m_sd.ok && !m_post.ok && m_post.err_code == mcp_err_invalid_request();
+
+    local all_ok = watch_ok && query_ok && agent_ok && mcp_ok;
+    (all_ok, pr_ok.eval_value, wl.cone_size, evals_sc.total_tasks, m_dif.srv.total_calls)
+};

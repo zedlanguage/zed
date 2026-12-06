@@ -1,0 +1,133 @@
+{
+  "name": "zed-sketchbook-ide",
+  "displayName": "Zed Language & Reactive Sketchbook",
+  "description": "Offline language support, TextMate syntax grammar, visual DAG margin, live documents, pure watch probes, and reactive .znb sketchbook notebooks for Zed.",
+  "version": "0.1.0",
+  "publisher": "zedlanguage",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Notebooks",
+    "Visualization"
+  ],
+  "activationEvents": [
+    "onLanguage:zed",
+    "onNotebook:zed-sketchbook-notebook"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "zed",
+        "aliases": [
+          "Zed",
+          "zed"
+        ],
+        "extensions": [
+          ".zed",
+          ".znb",
+          ".zmd"
+        ],
+        "firstLine": "^#!.*\\bzedc\\b"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "zed",
+        "scopeName": "source.zed",
+        "path": "./syntaxes/zed.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "zed.sketchbook.open",
+        "title": "Zed: Open Reactive Sketchbook"
+      },
+      {
+        "command": "zed.dagMargin.toggle",
+        "title": "Zed: Toggle Visual DAG Margin"
+      },
+      {
+        "command": "zed.dagMargin.foldCone",
+        "title": "Zed: Fold Buffer to Selected Dependency Cone"
+      },
+      {
+        "command": "zed.liveDoc.sync",
+        "title": "Zed: Synchronize Live Document Outputs"
+      },
+      {
+        "command": "zed.watchProbe.promoteToTest",
+        "title": "Zed: Promote Watch Probe to Inline Test Row"
+      }
+    ],
+    "notebooks": [
+      {
+        "type": "zed-sketchbook-notebook",
+        "displayName": "Zed Reactive Sketchbook (.znb)",
+        "selector": [
+          {
+            "filenamePattern": "*.znb"
+          }
+        ],
+        "priority": "default"
+      }
+    ],
+    "notebookRenderer": [
+      {
+        "id": "zed-sketchbook-renderer",
+        "displayName": "Zed Sketchbook Picture & DAG Renderer",
+        "entrypoint": "./out/renderer.js",
+        "mimeTypes": [
+          "application/vnd.zed.sketchbook+json",
+          "application/vnd.zed.dag-margin+json",
+          "text/plain"
+        ]
+      }
+    ],
+    "zedLspNotifications": {
+      "zed/dagMargin": {
+        "direction": "serverToClient",
+        "params": [
+          "uri",
+          "revision",
+          "maxLanes",
+          "dirtyCount",
+          "cutoffCount",
+          "backEdges"
+        ]
+      },
+      "zed/watchProbe": {
+        "direction": "serverToClient",
+        "params": [
+          "uri",
+          "line",
+          "expr",
+          "result",
+          "alphaHash"
+        ]
+      },
+      "zed/liveDocSync": {
+        "direction": "serverToClient",
+        "params": [
+          "uri",
+          "revision",
+          "zirDigest",
+          "syncedEvals",
+          "staleRemaining"
+        ]
+      },
+      "zed/notebookCellResult": {
+        "direction": "serverToClient",
+        "params": [
+          "uri",
+          "cellId",
+          "stratum",
+          "value",
+          "digest",
+          "earlyCutoff"
+        ]
+      }
+    }
+  }
+}

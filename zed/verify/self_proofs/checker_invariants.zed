@@ -1,0 +1,365 @@
+// Self-hosted checker & verifier core self-proof obligations (`R9-02c/self-proofs`):
+//   1. Strictly iterative Tarjan SCC termination/acyclicity proof verifier (`O(V + E)`):
+//      proves zero unranked cycles on zero-drop edges & well-founded strict rank drop
+//   2. Perceus RC balance conservation verifier (`O(V + Ops)`):
+//      proves `alloc + dup == drop + live_out`, unique-owner reuse, zero leaks/double-frees
+//   3. `@cryptosafe` secret-taint non-interference verifier (`O(N)`):
+//      monotone `#public < #secret` lattice forbidding secret branches, div/mod, LUT indices, `@approx`
+
+local ci_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
+local ci_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
+local ci_min(a: int, b: int) -> int = if a < b { a } else { b };
+
+local ci_fill(n: int, val: int) -> Vec(int) = loop {
+    initial i = 0;
+    initial out: Vec(int) = [];
+    while i < n;
+    out' = out.push(val);
+    i' = i + 1;
+}.out;
+
+// --- 1. Iterative Tarjan SCC Termination / Acyclicity Self-Proof (`O(V + E)`) ---
+// Every edge `u -> v` must be non-increasing in `node_rank` (`node_rank[v] <= node_rank[u]`);
+// `edge_strict_drop[e] == 1` requires `node_rank[v] < node_rank[u]`, and every zero-drop edge
+// (`edge_strict_drop[e] == 0`) MUST be acyclic (proved via iterative Tarjan SCC).
+// Errors: -20 malformed CSR, -21 unranked cycle in zero-drop subgraph, -22 rank-drop violation.
+
+local ci_csr_ok(n: int, fwd_off: Vec(int), fwd_dst: Vec(int)) -> int {
+    if ci_get(fwd_off, 0, -1) != 0 || ci_get(fwd_off, n, -1) != fwd_dst.len {
+        -20
+    } else {
+        local o_chk = loop {
+            initial u = 0;
+            initial ok = true;
+            while u < n && ok;
+            ok' = ci_get(fwd_off, u, 0) <= ci_get(fwd_off, u + 1, 0);
+            u' = u + 1;
+        };
+        if !o_chk.ok {
+            -20
+        } else {
+            local e_chk = loop {
+                initial e = 0;
+                initial ok = true;
+                while e < fwd_dst.len && ok;
+                local v = ci_get(fwd_dst, e, -1);
+                ok' = v >= 0 && v < n;
+                e' = e + 1;
+            };
+            if e_chk.ok { 0 } else { -20 }
+        }
+    }
+}
+
+local ci_tarjan_zero_drop_acyclic(
+    n: int, fwd_off: Vec(int), fwd_dst: Vec(int), edge_strict_drop: Vec(int),
+) -> int {
+    local st = loop {
+        initial root = 0;
+        initial disc = ci_fill(n, 0);
+        initial low = ci_fill(n, 0);
+        initial on_stk = ci_fill(n, 0);
+        initial next_d = 1;
+        initial fu: Vec(int) = [];
+        initial fe: Vec(int) = [];
+        initial tstk: Vec(int) = [];
+        initial scc_cnt = 0;
+        initial has_cyc = false;
+        while !has_cyc && (root < n || fu.len > 0);
+        if fu.len == 0 {
+            if ci_get(disc, root, 0) != 0 {
+                root' = root + 1; disc' = disc; low' = low; on_stk' = on_stk; next_d' = next_d;
+                fu' = fu; fe' = fe; tstk' = tstk; scc_cnt' = scc_cnt; has_cyc' = has_cyc;
+            } else {
+                local r = root;
+                root' = r + 1; disc' = ci_set(disc, r, next_d); low' = ci_set(low, r, next_d);
+                on_stk' = ci_set(on_stk, r, 1); next_d' = next_d + 1;
+                fu' = fu.push(r); fe' = fe.push(ci_get(fwd_off, r, 0)); tstk' = tstk.push(r);
+                scc_cnt' = scc_cnt; has_cyc' = has_cyc;
+            };
+        } else {
+            local top = fu.len - 1;
+            local u = ci_get(fu, top, 0);
+            local ei = ci_get(fe, top, 0);
+            if ei < ci_get(fwd_off, u + 1, ei) {
+                local fe1 = ci_set(fe, top, ei + 1);
+                local v = ci_get(fwd_dst, ei, -1);
+                local zero_drop = ci_get(edge_strict_drop, ei, 1) == 0;
+                if zero_drop && v == u {
+                    root' = root; disc' = disc; low' = low; on_stk' = on_stk; next_d' = next_d;
+                    fu' = fu; fe' = fe1; tstk' = tstk; scc_cnt' = scc_cnt; has_cyc' = true;
+                } else if zero_drop && ci_get(disc, v, 0) == 0 {
+                    root' = root; disc' = ci_set(disc, v, next_d); low' = ci_set(low, v, next_d);
+                    on_stk' = ci_set(on_stk, v, 1); next_d' = next_d + 1;
+                    fu' = fu.push(v); fe' = fe1.push(ci_get(fwd_off, v, 0)); tstk' = tstk.push(v);
+                    scc_cnt' = scc_cnt; has_cyc' = has_cyc;
+                } else {
+                    local nl = if zero_drop && ci_get(on_stk, v, 0) != 0 {
+                        ci_set(low, u, ci_min(ci_get(low, u, 0), ci_get(disc, v, 0)))
+                    } else { low };
+                    root' = root; disc' = disc; low' = nl; on_stk' = on_stk; next_d' = next_d;
+                    fu' = fu; fe' = fe1; tstk' = tstk; scc_cnt' = scc_cnt; has_cyc' = has_cyc;
+                };
+            } else {
+                local fu1 = match fu.pop() { (r, _) -> r, #empty -> fu };
+                local fe1 = match fe.pop() { (r, _) -> r, #empty -> fe };
+                local lu = ci_get(low, u, 0);
+                local low1 = if fu1.len > 0 {
+                    local p = ci_get(fu1, fu1.len - 1, 0);
+                    ci_set(low, p, ci_min(ci_get(low, p, 0), lu))
+                } else { low };
+                if lu == ci_get(disc, u, 0) {
+                    local popped = loop {
+                        initial ts = tstk;
+                        initial os = on_stk;
+                        initial sz = 0;
+                        initial done = false;
+                        while !done && ts.len > 0;
+                        local w = ci_get(ts, ts.len - 1, 0);
+                        ts' = match ts.pop() { (r, _) -> r, #empty -> ts };
+                        os' = ci_set(os, w, 0);
+                        sz' = sz + 1;
+                        done' = w == u;
+                    };
+                    root' = root; disc' = disc; low' = low1; on_stk' = popped.os; next_d' = next_d;
+                    fu' = fu1; fe' = fe1; tstk' = popped.ts; scc_cnt' = scc_cnt + 1; has_cyc' = popped.sz >= 2;
+                } else {
+                    root' = root; disc' = disc; low' = low1; on_stk' = on_stk; next_d' = next_d;
+                    fu' = fu1; fe' = fe1; tstk' = tstk; scc_cnt' = scc_cnt; has_cyc' = has_cyc;
+                };
+            };
+        };
+    };
+    if st.has_cyc { -21 } else { st.scc_cnt }
+}
+
+ci_verify_scc_termination(
+    n: int, fwd_off: Vec(int), fwd_dst: Vec(int),
+    edge_strict_drop: Vec(int), node_rank: Vec(int),
+) -> int {
+    local m = fwd_dst.len;
+    if n < 0 || fwd_off.len != n + 1 || edge_strict_drop.len != m || node_rank.len != n {
+        -20
+    } else if ci_csr_ok(n, fwd_off, fwd_dst) != 0 {
+        -20
+    } else {
+        local wchk = loop {
+            initial u = 0;
+            initial err = 0;
+            while u < n && err == 0;
+            local ru = ci_get(node_rank, u, -1);
+            if ru < 0 {
+                err' = -22;
+            } else {
+                local e0 = ci_get(fwd_off, u, 0);
+                local e1 = ci_get(fwd_off, u + 1, 0);
+                local ec = loop {
+                    initial e = e0;
+                    initial e_err = 0;
+                    while e < e1 && e_err == 0;
+                    local v = ci_get(fwd_dst, e, -1);
+                    local rv = ci_get(node_rank, v, -1);
+                    local d = ci_get(edge_strict_drop, e, -1);
+                    e_err' = if rv < 0 { -22 }
+                        else if d == 0 { if rv <= ru { 0 } else { -22 } }
+                        else if d == 1 { if rv < ru { 0 } else { -22 } }
+                        else { -22 };
+                    e' = e + 1;
+                };
+                err' = ec.e_err;
+            };
+            u' = u + 1;
+        };
+        if wchk.err != 0 { wchk.err } else { ci_tarjan_zero_drop_acyclic(n, fwd_off, fwd_dst, edge_strict_drop) }
+    }
+}
+
+// --- 2. Perceus RC Balance Conservation Self-Proof (`O(V + Ops)`) ---
+// Ops: 0=Alloc, 1=Dup, 2=Drop, 3=UseBorrow, 4=Reuse(rc==1 & live_after==0), 5=LiveOut.
+// Errors: -30 malformed, -31 overwrite leak, -32 dup-after-free, -33 double-free,
+//         -34 use-after-free, -35 premature reuse, -36 unfreed leak, -37 conservation mismatch.
+
+ci_verify_rc_conservation(num_vars: int, op_kind: Vec(int), op_var: Vec(int), op_live_after: Vec(int)) -> int {
+    local nops = op_kind.len;
+    if num_vars < 0 || op_var.len != nops || op_live_after.len != nops {
+        -30
+    } else {
+        local st = loop {
+            initial i = 0;
+            initial rc = ci_fill(num_vars, 0);
+            initial allocs = 0;
+            initial dups = 0;
+            initial drops = 0;
+            initial live_out = 0;
+            initial err = 0;
+            while i < nops && err == 0;
+            local k = ci_get(op_kind, i, -1);
+            local v = ci_get(op_var, i, -1);
+            local la = ci_get(op_live_after, i, 0);
+            if v < 0 || v >= num_vars {
+                err' = -30; rc' = rc; allocs' = allocs; dups' = dups; drops' = drops; live_out' = live_out;
+            } else {
+                local cur = ci_get(rc, v, 0);
+                if k == 0 {
+                    err' = if cur == 0 { 0 } else { -31 }; rc' = ci_set(rc, v, 1);
+                    allocs' = allocs + 1; dups' = dups; drops' = drops; live_out' = live_out;
+                } else if k == 1 {
+                    err' = if cur >= 1 { 0 } else { -32 }; rc' = ci_set(rc, v, cur + 1);
+                    allocs' = allocs; dups' = dups + 1; drops' = drops; live_out' = live_out;
+                } else if k == 2 {
+                    err' = if cur >= 1 { 0 } else { -33 }; rc' = ci_set(rc, v, cur - 1);
+                    allocs' = allocs; dups' = dups; drops' = drops + 1; live_out' = live_out;
+                } else if k == 3 {
+                    err' = if cur >= 1 { 0 } else { -34 }; rc' = rc;
+                    allocs' = allocs; dups' = dups; drops' = drops; live_out' = live_out;
+                } else if k == 4 {
+                    err' = if cur == 1 && la == 0 { 0 } else { -35 }; rc' = rc;
+                    allocs' = allocs + 1; dups' = dups; drops' = drops + 1; live_out' = live_out;
+                } else if k == 5 {
+                    err' = if cur >= 1 { 0 } else { -34 }; rc' = ci_set(rc, v, cur - 1);
+                    allocs' = allocs; dups' = dups; drops' = drops; live_out' = live_out + 1;
+                } else {
+                    err' = -30; rc' = rc; allocs' = allocs; dups' = dups; drops' = drops; live_out' = live_out;
+                };
+            };
+            i' = i + 1;
+        };
+        if st.err != 0 {
+            st.err
+        } else {
+            local leak = loop {
+                initial v = 0;
+                initial bad = false;
+                while v < num_vars && !bad;
+                bad' = ci_get(st.rc, v, 0) != 0;
+                v' = v + 1;
+            };
+            if leak.bad { -36 } else if st.allocs + st.dups != st.drops + st.live_out { -37 } else { nops }
+        }
+    }
+}
+
+// --- 3. `@cryptosafe` Secret-Taint Non-Interference Self-Proof (`O(N)`) ---
+// Ops: 0=Const, 1=Param, 2=DoitArith(a0,a1), 3=CtSelect(a0,a1,a2), 4=Branch(a0),
+//      5=DivMod(a0,a1), 6=LutIndex(a0=base,a1=idx), 7=Wipe(a0), 8=ApproxOp.
+// Errors: -40 malformed, -41 secret branch, -42 secret div/mod, -43 secret index, -44 approx forbidden.
+
+ci_verify_cryptosafe_ni(
+    num_nodes: int, op_kind: Vec(int), a0: Vec(int), a1: Vec(int),
+    a2: Vec(int), init_secret: Vec(int), is_approx: int,
+) -> int {
+    if is_approx != 0 {
+        -44
+    } else if num_nodes < 0 || op_kind.len != num_nodes || a0.len != num_nodes
+        || a1.len != num_nodes || a2.len != num_nodes || init_secret.len != num_nodes
+    {
+        -40
+    } else {
+        local st = loop {
+            initial i = 0;
+            initial taint: Vec(int) = [];
+            initial sec_cnt = 0;
+            initial err = 0;
+            while i < num_nodes && err == 0;
+            local k = ci_get(op_kind, i, -1);
+            local u0 = ci_get(a0, i, -1);
+            local u1 = ci_get(a1, i, -1);
+            local u2 = ci_get(a2, i, -1);
+            local init_s = if ci_get(init_secret, i, 0) != 0 { 1 } else { 0 };
+            if k == 0 || k == 1 {
+                taint' = taint.push(init_s); sec_cnt' = sec_cnt + init_s; err' = 0;
+            } else if k == 2 {
+                if u0 < 0 || u0 >= i || u1 < 0 || u1 >= i {
+                    err' = -40; taint' = taint.push(0); sec_cnt' = sec_cnt;
+                } else {
+                    local t = bitOr(init_s, bitOr(ci_get(taint, u0, 0), ci_get(taint, u1, 0)));
+                    taint' = taint.push(t); sec_cnt' = sec_cnt + t; err' = 0;
+                };
+            } else if k == 3 {
+                if u0 < 0 || u0 >= i || u1 < 0 || u1 >= i || u2 < 0 || u2 >= i {
+                    err' = -40; taint' = taint.push(0); sec_cnt' = sec_cnt;
+                } else {
+                    local t = bitOr(init_s, bitOr(ci_get(taint, u0, 0), bitOr(ci_get(taint, u1, 0), ci_get(taint, u2, 0))));
+                    taint' = taint.push(t); sec_cnt' = sec_cnt + t; err' = 0;
+                };
+            } else if k == 4 {
+                if u0 < 0 || u0 >= i { err' = -40; taint' = taint.push(0); sec_cnt' = sec_cnt; }
+                else if ci_get(taint, u0, 0) != 0 { err' = -41; taint' = taint.push(0); sec_cnt' = sec_cnt; }
+                else { err' = 0; taint' = taint.push(0); sec_cnt' = sec_cnt; };
+            } else if k == 5 {
+                if u0 < 0 || u0 >= i || u1 < 0 || u1 >= i { err' = -40; taint' = taint.push(0); sec_cnt' = sec_cnt; }
+                else if ci_get(taint, u0, 0) != 0 || ci_get(taint, u1, 0) != 0 { err' = -42; taint' = taint.push(0); sec_cnt' = sec_cnt; }
+                else { err' = 0; taint' = taint.push(0); sec_cnt' = sec_cnt; };
+            } else if k == 6 {
+                if u0 < 0 || u0 >= i || u1 < 0 || u1 >= i { err' = -40; taint' = taint.push(0); sec_cnt' = sec_cnt; }
+                else if ci_get(taint, u1, 0) != 0 { err' = -43; taint' = taint.push(0); sec_cnt' = sec_cnt; }
+                else { local t = bitOr(init_s, ci_get(taint, u0, 0)); err' = 0; taint' = taint.push(t); sec_cnt' = sec_cnt + t; };
+            } else if k == 7 {
+                if u0 < 0 || u0 >= i { err' = -40; taint' = taint.push(0); sec_cnt' = sec_cnt; }
+                else { err' = 0; taint' = taint.push(0); sec_cnt' = sec_cnt; };
+            } else if k == 8 {
+                err' = -44; taint' = taint.push(0); sec_cnt' = sec_cnt;
+            } else {
+                err' = -40; taint' = taint.push(0); sec_cnt' = sec_cnt;
+            };
+            i' = i + 1;
+        };
+        if st.err != 0 { st.err } else { st.sec_cnt }
+    }
+}
+
+ci_bench_self_proofs_linear(n: int) -> int {
+    local count = if n < 4 { 4 } else { n };
+    local scc_g = loop {
+        initial i = 0;
+        initial off: Vec(int) = [];
+        initial dst: Vec(int) = [];
+        initial drp: Vec(int) = [];
+        initial nrank: Vec(int) = [];
+        while i < count;
+        off' = off.push(dst.len);
+        nrank' = nrank.push(count - i);
+        if i + 1 < count {
+            dst' = dst.push(i + 1); drp' = drp.push(if (i mod 2) == 0 { 0 } else { 1 });
+        } else {
+            dst' = dst; drp' = drp;
+        };
+        i' = i + 1;
+    };
+    local r_scc = ci_verify_scc_termination(count, scc_g.off.push(scc_g.dst.len), scc_g.dst, scc_g.drp, scc_g.nrank);
+    local rc_g = loop {
+        initial i = 0;
+        initial ok: Vec(int) = [];
+        initial ov: Vec(int) = [];
+        initial la: Vec(int) = [];
+        while i < count;
+        ok' = ok.push(0).push(1).push(2).push(4).push(5);
+        ov' = ov.push(i).push(i).push(i).push(i).push(i);
+        la' = la.push(1).push(1).push(1).push(0).push(0);
+        i' = i + 1;
+    };
+    local r_rc = ci_verify_rc_conservation(count, rc_g.ok, rc_g.ov, rc_g.la);
+    local ct_g = loop {
+        initial i = 0;
+        initial ok: Vec(int) = [];
+        initial a0: Vec(int) = [];
+        initial a1: Vec(int) = [];
+        initial a2: Vec(int) = [];
+        initial sec: Vec(int) = [];
+        while i < count;
+        if i == 0 {
+            ok' = ok.push(1); a0' = a0.push(0); a1' = a1.push(0); a2' = a2.push(0); sec' = sec.push(1);
+        } else if i == 1 {
+            ok' = ok.push(0); a0' = a0.push(0); a1' = a1.push(0); a2' = a2.push(0); sec' = sec.push(0);
+        } else if i + 1 == count {
+            ok' = ok.push(7); a0' = a0.push(i - 1); a1' = a1.push(0); a2' = a2.push(0); sec' = sec.push(0);
+        } else {
+            ok' = ok.push(3); a0' = a0.push(i - 1); a1' = a1.push(0); a2' = a2.push(1); sec' = sec.push(0);
+        };
+        i' = i + 1;
+    };
+    local r_ct = ci_verify_cryptosafe_ni(count, ct_g.ok, ct_g.a0, ct_g.a1, ct_g.a2, ct_g.sec, 0);
+    if r_scc >= 0 && r_rc >= 0 && r_ct >= 0 { r_scc + r_rc + r_ct } else { -1 }
+}
+
+main() -> int = ci_bench_self_proofs_linear(8);

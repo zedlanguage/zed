@@ -1,0 +1,475 @@
+// Self-hosted R9-01b interactive reactive Sketchbook notebook DAG engine in pure Zed.
+//
+// Features:
+// - Out-of-order cell definitions resolved via iterative O(V + E) Kahn topological sort
+//   with fail-closed `#cellCycle` and `#invalidCellId` validation.
+// - Monotone `ChangeStratum` (`Static`, `InitOnce`, `WaveReactive`) propagation matching
+//   `design/05-compilation-and-runtime/07-reactivity-and-staging-theory.md`.
+// - Glitch-free topological-priority dirty-cone incremental re-evaluation (`nb_eval_cell_edit`)
+//   with Adapton narrow-waist early cutoff: untouched downstream cones are never traversed
+//   (true O(1) work when early cutoff halts propagation on an 8x larger notebook DAG).
+// - Deterministic `.znb` RFC-8259 JSON serialization & fail-closed byte-stream validation.
+
+nb_ok() -> int = 0;
+nb_err_cycle() -> int = -1;
+nb_err_invalid_id() -> int = -2;
+nb_err_malformed_znb() -> int = -3;
+nb_err_bad_dims() -> int = -4;
+
+nb_op_const() -> int = 0;
+nb_op_add() -> int = 1;
+nb_op_mul() -> int = 2;
+nb_op_narrow_clamp() -> int = 3;
+nb_op_affine() -> int = 4;
+
+nb_stratum_static() -> int = 0;
+nb_stratum_init_once() -> int = 1;
+nb_stratum_wave_reactive() -> int = 2;
+
+nb_stratum_name(s: int) -> Utf8String = match s { 0 -> "Static", 1 -> "InitOnce", 2 -> "WaveReactive", _ -> "Unknown" };
+nb_join_stratum(a: int, b: int) -> int = if a > b { a } else { b };
+
+struct NbGraph { n: int, ops: [int], dep_a: [int], dep_b: [int], const_vals: [int], scale_vals: [int], base_strata: [int] }
+struct NbState {
+    ok: bool, err: int, graph: NbGraph, topo_order: [int], topo_rank: [int],
+    fwd_off: [int], fwd_dst: [int], eff_strata: [int], out_vals: [int], out_digests: [int],
+    total_digest: int, eval_count: int, cutoff_count: int, cur_gen: int, seen_gen: [int],
+}
+struct NbEditOut { ok: bool, err: int, state: NbState, recomputed: int, cutoffs: int }
+struct NbZnbCheck { ok: bool, err: int, schema_ver: int, cell_count: int }
+
+nb_get(xs: [int], i: int, dflt: int) -> int =
+    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
+
+nb_set(xs: [int], i: int, v: int) -> [int] =
+    if i < 0 || i >= xs.len { xs } else { xs.set(i, v) else #outOfBounds -> xs };
+
+nb_fill(n: int, v: int) -> [int] = {
+    local lp = loop i { while i < n; initial out: [int] = []; out' = out.push(v); };
+    lp.out
+};
+
+nb_mix(a: int, b: int) -> int = {
+    local m = bitXor(a * 1315423911 + 2654435761, b + 1000003);
+    abs(bitXor(m, shr(abs(m), 13))) mod 1000000007
+};
+
+nb_cell_digest(cid: int, op: int, stratum: int, val: int) -> int =
+    nb_mix(nb_mix(cid * 31 + op + 7, stratum + 19), val);
+
+nb_total_term(cid: int, digest: int) -> int = nb_mix(cid + 17, digest);
+
+nb_eval_op(op: int, va: int, vb: int, cv: int, sv: int) -> int =
+    if op == nb_op_const() { cv }
+    else if op == nb_op_add() { va + vb }
+    else if op == nb_op_mul() { va * vb }
+    else if op == nb_op_narrow_clamp() { if va >= cv { 1 } else { 0 } }
+    else if op == nb_op_affine() { va * sv + cv }
+    else { cv };
+
+nb_empty_state(g: NbGraph, err: int) -> NbState = NbState(
+    ok: false, err: err, graph: g, topo_order: [], topo_rank: [], fwd_off: [], fwd_dst: [],
+    eff_strata: [], out_vals: [], out_digests: [], total_digest: 0, eval_count: 0,
+    cutoff_count: 0, cur_gen: 0, seen_gen: [],
+);
+
+nb_update_state(
+    st: NbState, g: NbGraph, vals: [int], digs: [int], tot: int,
+    ec: int, cc: int, gen: int, sg: [int],
+) -> NbState = NbState(
+    ok: true, err: nb_ok(), graph: g, topo_order: st.topo_order, topo_rank: st.topo_rank,
+    fwd_off: st.fwd_off, fwd_dst: st.fwd_dst, eff_strata: st.eff_strata,
+    out_vals: vals, out_digests: digs, total_digest: tot,
+    eval_count: ec, cutoff_count: cc, cur_gen: gen, seen_gen: sg,
+);
+
+// --- 1. O(V + E) Validation, Forward CSR Build & Kahn Topological Sort ---
+nb_validate_graph(g: NbGraph) -> int =
+    if g.n < 0 || g.ops.len != g.n || g.dep_a.len != g.n || g.dep_b.len != g.n
+        || g.const_vals.len != g.n || g.scale_vals.len != g.n || g.base_strata.len != g.n
+    {
+        nb_err_bad_dims()
+    } else {
+        local lp = loop i {
+            while i < g.n;
+            initial status = nb_ok();
+            local a = nb_get(g.dep_a, i, -1);
+            local b = nb_get(g.dep_b, i, -1);
+            local s = nb_get(g.base_strata, i, -1);
+            local bad_id = a < -1 || a >= g.n || b < -1 || b >= g.n || s < 0 || s > 2;
+            local self_loop = a == i || b == i;
+            status' = if status != nb_ok() { status }
+                else if self_loop { nb_err_cycle() }
+                else if bad_id { nb_err_invalid_id() }
+                else { status };
+        };
+        lp.status
+    };
+
+nb_eval_full(g: NbGraph) -> NbState = {
+    local vstat = nb_validate_graph(g);
+    if vstat != nb_ok() {
+        nb_empty_state(g, vstat)
+    } else {
+        local n = g.n;
+        local degs = loop i {
+            while i < n;
+            initial out_d = nb_fill(n, 0);
+            initial in_d = nb_fill(n, 0);
+            local a = nb_get(g.dep_a, i, -1);
+            local b = nb_get(g.dep_b, i, -1);
+            local has_a = a >= 0;
+            local has_b = b >= 0 && b != a;
+            local od1 = if has_a { nb_set(out_d, a, nb_get(out_d, a, 0) + 1) } else { out_d };
+            out_d' = if has_b { nb_set(od1, b, nb_get(od1, b, 0) + 1) } else { od1 };
+            in_d' = nb_set(in_d, i, (if has_a { 1 } else { 0 }) + (if has_b { 1 } else { 0 }));
+        };
+        local pref = loop i {
+            while i < n;
+            initial off = [0];
+            initial acc = 0;
+            local na = acc + nb_get(degs.out_d, i, 0);
+            off' = off.push(na);
+            acc' = na;
+        };
+        local csr = loop i {
+            while i < n;
+            initial cur = pref.off;
+            initial dst = nb_fill(pref.acc, 0);
+            local a = nb_get(g.dep_a, i, -1);
+            local b = nb_get(g.dep_b, i, -1);
+            local has_a = a >= 0;
+            local has_b = b >= 0 && b != a;
+            local p1 = if has_a { nb_get(cur, a, 0) } else { 0 };
+            local dst1 = if has_a { nb_set(dst, p1, i) } else { dst };
+            local cur1 = if has_a { nb_set(cur, a, p1 + 1) } else { cur };
+            local p2 = if has_b { nb_get(cur1, b, 0) } else { 0 };
+            dst' = if has_b { nb_set(dst1, p2, i) } else { dst1 };
+            cur' = if has_b { nb_set(cur1, b, p2 + 1) } else { cur1 };
+        };
+        local seeds = loop i {
+            while i < n;
+            initial q: [int] = [];
+            q' = if nb_get(degs.in_d, i, 0) == 0 { q.push(i) } else { q };
+        };
+        local kahn = loop {
+            initial head = 0;
+            initial q = seeds.q;
+            initial in_d = degs.in_d;
+            initial ord: [int] = [];
+            initial rnk = nb_fill(n, -1);
+            while head < q.len;
+            local u = nb_get(q, head, 0);
+            local pos = ord.len;
+            local e_lo = nb_get(pref.off, u, 0);
+            local e_hi = nb_get(pref.off, u + 1, 0);
+            local step = loop {
+                initial ei = e_lo;
+                initial q2 = q;
+                initial ind2 = in_d;
+                while ei < e_hi;
+                local w = nb_get(csr.dst, ei, 0);
+                local rem = nb_get(ind2, w, 0) - 1;
+                ind2' = nb_set(ind2, w, rem);
+                q2' = if rem == 0 { q2.push(w) } else { q2 };
+                ei' = ei + 1;
+            };
+            q' = step.q2;
+            in_d' = step.ind2;
+            ord' = ord.push(u);
+            rnk' = nb_set(rnk, u, pos);
+            head' = head + 1;
+        };
+        if kahn.ord.len != n {
+            nb_empty_state(g, nb_err_cycle())
+        } else {
+            local ev = loop k {
+                while k < n;
+                initial eff = nb_fill(n, 0);
+                initial vals = nb_fill(n, 0);
+                initial digs = nb_fill(n, 0);
+                initial tot = 0;
+                local u = nb_get(kahn.ord, k, 0);
+                local a = nb_get(g.dep_a, u, -1);
+                local b = nb_get(g.dep_b, u, -1);
+                local sa = if a >= 0 { nb_get(eff, a, 0) } else { 0 };
+                local sb = if b >= 0 { nb_get(eff, b, 0) } else { 0 };
+                local su = nb_join_stratum(nb_get(g.base_strata, u, 0), nb_join_stratum(sa, sb));
+                local va = if a >= 0 { nb_get(vals, a, 0) } else { 0 };
+                local vb = if b >= 0 { nb_get(vals, b, 0) } else { 0 };
+                local op = nb_get(g.ops, u, 0);
+                local vu = nb_eval_op(op, va, vb, nb_get(g.const_vals, u, 0), nb_get(g.scale_vals, u, 1));
+                local du = nb_cell_digest(u, op, su, vu);
+                eff' = nb_set(eff, u, su);
+                vals' = nb_set(vals, u, vu);
+                digs' = nb_set(digs, u, du);
+                tot' = bitXor(tot, nb_total_term(u, du));
+            };
+            NbState(
+                ok: true, err: nb_ok(), graph: g, topo_order: kahn.ord, topo_rank: kahn.rnk,
+                fwd_off: pref.off, fwd_dst: csr.dst, eff_strata: ev.eff, out_vals: ev.vals,
+                out_digests: ev.digs, total_digest: ev.tot, eval_count: n, cutoff_count: 0,
+                cur_gen: 0, seen_gen: nb_fill(n, 0),
+            )
+        }
+    }
+};
+
+// --- 2. Min-Heap over Topological Rank for Glitch-Free Early-Cutoff Dirty Cone ---
+nb_heap_push(rk: [int], id: [int], key: int, node: int) -> ([int], [int]) = {
+    local r0 = rk.push(key);
+    local i0 = id.push(node);
+    local lp = loop {
+        initial pos = r0.len - 1;
+        initial rr = r0;
+        initial ii = i0;
+        while pos > 0;
+        local par = (pos - 1) div 2;
+        local pk = nb_get(rr, par, 0);
+        local ck = nb_get(rr, pos, 0);
+        local sw = ck < pk;
+        local pi = nb_get(ii, par, 0);
+        local ci = nb_get(ii, pos, 0);
+        rr' = if sw { nb_set(nb_set(rr, par, ck), pos, pk) } else { rr };
+        ii' = if sw { nb_set(nb_set(ii, par, ci), pos, pi) } else { ii };
+        pos' = if sw { par } else { 0 };
+    };
+    (lp.rr, lp.ii)
+};
+
+nb_heap_sift(rr0: [int], ii0: [int]) -> ([int], [int]) = {
+    local sz = rr0.len;
+    local lp = loop {
+        initial pos = 0;
+        initial rr = rr0;
+        initial ii = ii0;
+        while pos * 2 + 1 < sz;
+        local l = pos * 2 + 1;
+        local r = l + 1;
+        local lk = nb_get(rr, l, 0);
+        local rk = if r < sz { nb_get(rr, r, 0) } else { lk + 1 };
+        local best = if r < sz && rk < lk { r } else { l };
+        local bk = nb_get(rr, best, 0);
+        local ck = nb_get(rr, pos, 0);
+        local sw = bk < ck;
+        local bi = nb_get(ii, best, 0);
+        local ci = nb_get(ii, pos, 0);
+        rr' = if sw { nb_set(nb_set(rr, pos, bk), best, ck) } else { rr };
+        ii' = if sw { nb_set(nb_set(ii, pos, bi), best, ci) } else { ii };
+        pos' = if sw { best } else { sz };
+    };
+    (lp.rr, lp.ii)
+};
+
+nb_push_children(st: NbState, u: int, gen: int, seen: [int], hrk: [int], hid: [int]) -> ([int], [int], [int]) = {
+    local lo = nb_get(st.fwd_off, u, 0);
+    local hi = nb_get(st.fwd_off, u + 1, 0);
+    local lp = loop {
+        initial ei = lo;
+        initial sg = seen;
+        initial rk = hrk;
+        initial id = hid;
+        while ei < hi;
+        local w = nb_get(st.fwd_dst, ei, 0);
+        local fresh = nb_get(sg, w, 0) != gen;
+        local p = if fresh { nb_heap_push(rk, id, nb_get(st.topo_rank, w, 0), w) } else { (rk, id) };
+        sg' = if fresh { nb_set(sg, w, gen) } else { sg };
+        rk' = p[0];
+        id' = p[1];
+        ei' = ei + 1;
+    };
+    (lp.sg, lp.rk, lp.id)
+};
+
+// Incremental cell edit with glitch-free topological-priority dirty cone + Adapton early cutoff.
+nb_eval_cell_edit(st: NbState, cell_id: int, new_const: int) -> NbEditOut =
+    if !st.ok {
+        NbEditOut(ok: false, err: st.err, state: st, recomputed: 0, cutoffs: 0)
+    } else if cell_id < 0 || cell_id >= st.graph.n || nb_get(st.graph.ops, cell_id, -1) != nb_op_const() {
+        NbEditOut(ok: false, err: nb_err_invalid_id(), state: st, recomputed: 0, cutoffs: 0)
+    } else {
+        local g1 = NbGraph(
+            n: st.graph.n, ops: st.graph.ops, dep_a: st.graph.dep_a, dep_b: st.graph.dep_b,
+            const_vals: nb_set(st.graph.const_vals, cell_id, new_const),
+            scale_vals: st.graph.scale_vals, base_strata: st.graph.base_strata,
+        );
+        local old_d0 = nb_get(st.out_digests, cell_id, 0);
+        local old_v0 = nb_get(st.out_vals, cell_id, 0);
+        local new_d0 = nb_cell_digest(cell_id, nb_op_const(), nb_get(st.eff_strata, cell_id, 0), new_const);
+        if new_const == old_v0 && new_d0 == old_d0 {
+            local st1 = nb_update_state(
+                st, g1, st.out_vals, st.out_digests, st.total_digest,
+                st.eval_count + 1, st.cutoff_count + 1, st.cur_gen, st.seen_gen,
+            );
+            NbEditOut(ok: true, err: nb_ok(), state: st1, recomputed: 1, cutoffs: 1)
+        } else {
+            local gen = st.cur_gen + 1;
+            local vals0 = nb_set(st.out_vals, cell_id, new_const);
+            local digs0 = nb_set(st.out_digests, cell_id, new_d0);
+            local tot0 = bitXor(bitXor(st.total_digest, nb_total_term(cell_id, old_d0)), nb_total_term(cell_id, new_d0));
+            local seeded = nb_push_children(st, cell_id, gen, nb_set(st.seen_gen, cell_id, gen), [], []);
+            local prop = loop {
+                initial sg = seeded[0];
+                initial hrk = seeded[1];
+                initial hid = seeded[2];
+                initial vals = vals0;
+                initial digs = digs0;
+                initial tot = tot0;
+                initial recomp = 1;
+                initial cuts = 0;
+                while hrk.len > 0;
+                local u = nb_get(hid, 0, 0);
+                local pr = match hrk.pop() { #empty -> ([], 0), (rest, last) -> (rest, last) };
+                local pi = match hid.pop() { #empty -> ([], 0), (rest, last) -> (rest, last) };
+                local popd = if pr[0].len > 0 { nb_heap_sift(nb_set(pr[0], 0, pr[1]), nb_set(pi[0], 0, pi[1])) } else { (pr[0], pi[0]) };
+                local a = nb_get(g1.dep_a, u, -1);
+                local b = nb_get(g1.dep_b, u, -1);
+                local va = if a >= 0 { nb_get(vals, a, 0) } else { 0 };
+                local vb = if b >= 0 { nb_get(vals, b, 0) } else { 0 };
+                local op = nb_get(g1.ops, u, 0);
+                local vu = nb_eval_op(op, va, vb, nb_get(g1.const_vals, u, 0), nb_get(g1.scale_vals, u, 1));
+                local old_du = nb_get(digs, u, 0);
+                local old_vu = nb_get(vals, u, 0);
+                local new_du = nb_cell_digest(u, op, nb_get(st.eff_strata, u, 0), vu);
+                local chg = vu != old_vu || new_du != old_du;
+                local psh = if chg { nb_push_children(st, u, gen, sg, popd[0], popd[1]) } else { (sg, popd[0], popd[1]) };
+                sg' = psh[0];
+                hrk' = psh[1];
+                hid' = psh[2];
+                vals' = if chg { nb_set(vals, u, vu) } else { vals };
+                digs' = if chg { nb_set(digs, u, new_du) } else { digs };
+                tot' = if chg { bitXor(bitXor(tot, nb_total_term(u, old_du)), nb_total_term(u, new_du)) } else { tot };
+                recomp' = recomp + 1;
+                cuts' = if chg { cuts } else { cuts + 1 };
+            };
+            local st1 = nb_update_state(
+                st, g1, prop.vals, prop.digs, prop.tot,
+                st.eval_count + prop.recomp, st.cutoff_count + prop.cuts, gen, prop.sg,
+            );
+            NbEditOut(ok: true, err: nb_ok(), state: st1, recomputed: prop.recomp, cutoffs: prop.cuts)
+        }
+    };
+
+// O(1) zero-allocation cell digest lookup for pinned PMU ExpectZero verification.
+nb_lookup_digest_o1(st: NbState, cell_id: int) -> int =
+    if !st.ok || cell_id < 0 || cell_id >= st.out_digests.len { -1 } else { st.out_digests[cell_id] else #outOfBounds -> -1 };
+
+// --- 3. Deterministic `.znb` RFC-8259 JSON Serialization & Fail-Closed Validation ---
+nb_digit(d: int) -> Utf8String = match d {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
+    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
+};
+
+nb_nat_str(n: int, acc: Utf8String) -> Utf8String =
+    if n < 10 { nb_digit(n) ++ acc } else { nb_nat_str(n div 10, nb_digit(n mod 10) ++ acc) };
+
+nb_int_str(n: int) -> Utf8String =
+    if n < 0 { "-" ++ nb_nat_str(-n, "") } else { nb_nat_str(n, "") };
+
+nb_serialize_znb(st: NbState) -> Utf8String =
+    if !st.ok {
+        "{\"schema_version\":1,\"format\":\"znb\",\"ok\":false,\"err\":" ++ nb_int_str(st.err) ++ "}"
+    } else {
+        local lp = loop i {
+            while i < st.graph.n;
+            initial out = "";
+            local sep = if i == 0 { "" } else { "," };
+            local a = nb_get(st.graph.dep_a, i, -1);
+            local b = nb_get(st.graph.dep_b, i, -1);
+            local deps_js = if a >= 0 && b >= 0 && b != a {
+                "[" ++ nb_int_str(a) ++ "," ++ nb_int_str(b) ++ "]"
+            } else if a >= 0 { "[" ++ nb_int_str(a) ++ "]" }
+            else if b >= 0 { "[" ++ nb_int_str(b) ++ "]" }
+            else { "[]" };
+            local row = "{\"id\":" ++ nb_int_str(i)
+                ++ ",\"op\":" ++ nb_int_str(nb_get(st.graph.ops, i, 0))
+                ++ ",\"stratum\":\"" ++ nb_stratum_name(nb_get(st.eff_strata, i, 0))
+                ++ "\",\"val\":" ++ nb_int_str(nb_get(st.out_vals, i, 0))
+                ++ ",\"digest\":" ++ nb_int_str(nb_get(st.out_digests, i, 0))
+                ++ ",\"deps\":" ++ deps_js ++ "}";
+            out' = out ++ sep ++ row;
+        };
+        "{\"schema_version\":1,\"format\":\"znb\",\"ok\":true,\"cell_count\":"
+            ++ nb_int_str(st.graph.n) ++ ",\"notebook_digest\":" ++ nb_int_str(st.total_digest)
+            ++ ",\"eval_count\":" ++ nb_int_str(st.eval_count)
+            ++ ",\"cutoff_count\":" ++ nb_int_str(st.cutoff_count)
+            ++ ",\"cells\":[" ++ lp.out ++ "]}"
+    };
+
+nb_byte(bs: Bytes, i: int) -> int =
+    if i < 0 || i >= bs.len { -1 } else { bs.get(i) else #outOfBounds -> -1 };
+
+nb_has_format_key(bs: Bytes, pos: int) -> bool =
+    pos + 9 <= bs.len
+        && nb_byte(bs, pos) == 34 && nb_byte(bs, pos + 1) == 102 && nb_byte(bs, pos + 2) == 111
+        && nb_byte(bs, pos + 3) == 114 && nb_byte(bs, pos + 4) == 109 && nb_byte(bs, pos + 5) == 97
+        && nb_byte(bs, pos + 6) == 116 && nb_byte(bs, pos + 7) == 34 && nb_byte(bs, pos + 8) == 58;
+
+nb_has_znb_tag(bs: Bytes, pos: int) -> bool =
+    nb_has_format_key(bs, pos)
+        && pos + 14 <= bs.len
+        && nb_byte(bs, pos + 9) == 34 && nb_byte(bs, pos + 10) == 122 && nb_byte(bs, pos + 11) == 110
+        && nb_byte(bs, pos + 12) == 98 && nb_byte(bs, pos + 13) == 34;
+
+nb_validate_znb_bytes(bs: Bytes) -> NbZnbCheck =
+    if bs.len < 20 || nb_byte(bs, 0) != 123 || nb_byte(bs, bs.len - 1) != 125 {
+        NbZnbCheck(ok: false, err: nb_err_malformed_znb(), schema_ver: 0, cell_count: 0)
+    } else {
+        local lp = loop i {
+            while i < bs.len;
+            initial stack: [int] = [];
+            initial in_str = false;
+            initial esc = false;
+            initial bad = false;
+            initial saw_fmt = false;
+            initial has_tag = false;
+            initial objects = 0;
+            local b = nb_byte(bs, i);
+            local bad_ctl = (b < 32 && b != 9 && b != 10 && b != 13) || (in_str && b < 32);
+            local next_in = if !esc && b == 34 { !in_str } else { in_str };
+            local next_esc = in_str && !esc && b == 92;
+            local sr = if in_str { (stack, false) }
+                else if b == 123 { (stack.push(125), false) }
+                else if b == 91 { (stack.push(93), false) }
+                else if b == 125 || b == 93 {
+                    match stack.pop() { #empty -> (stack, true), (rest, exp) -> (rest, exp != b) }
+                } else { (stack, false) };
+            local early_close = !in_str && sr[0].len == 0 && i < bs.len - 1;
+            local top = !in_str && stack.len == 1;
+            local is_fmt = top && nb_has_format_key(bs, i);
+            local is_znb = is_fmt && nb_has_znb_tag(bs, i);
+            stack' = sr[0];
+            in_str' = next_in;
+            esc' = next_esc;
+            bad' = bad || bad_ctl || sr[1] || early_close || (is_fmt && (saw_fmt || !is_znb));
+            saw_fmt' = saw_fmt || is_fmt;
+            has_tag' = has_tag || (is_znb && !saw_fmt);
+            objects' = if !in_str && b == 123 { objects + 1 } else { objects };
+        };
+        if lp.bad || lp.in_str || lp.stack.len != 0 || !lp.has_tag {
+            NbZnbCheck(ok: false, err: nb_err_malformed_znb(), schema_ver: 0, cell_count: 0)
+        } else {
+            NbZnbCheck(ok: true, err: nb_ok(), schema_ver: 1, cell_count: if lp.objects > 0 { lp.objects - 1 } else { 0 })
+        }
+    };
+
+// --- 4. Benchmark Builder for Linear Build & O(1) Early-Cutoff Scaling ---
+nb_build_narrow_waist_chain(n: int) -> NbGraph = {
+    local cnt = if n < 4 { 4 } else { n };
+    local lp = loop i {
+        while i < cnt;
+        initial ops: [int] = [];
+        initial da: [int] = [];
+        initial db: [int] = [];
+        initial cv: [int] = [];
+        initial sv: [int] = [];
+        initial st: [int] = [];
+        ops' = ops.push(if i == 0 { nb_op_const() } else if i == 1 { nb_op_narrow_clamp() } else { nb_op_affine() });
+        da' = da.push(if i == 0 { -1 } else { i - 1 });
+        db' = db.push(-1);
+        cv' = cv.push(if i == 0 { 100 } else if i == 1 { 50 } else { (i mod 7) + 1 });
+        sv' = sv.push(1);
+        st' = st.push(if i == 0 { nb_stratum_wave_reactive() } else { nb_stratum_static() });
+    };
+    NbGraph(n: cnt, ops: lp.ops, dep_a: lp.da, dep_b: lp.db, const_vals: lp.cv, scale_vals: lp.sv, base_strata: lp.st)
+};

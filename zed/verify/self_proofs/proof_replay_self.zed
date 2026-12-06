@@ -1,0 +1,305 @@
+// Self-hosted `zed.proof --replay-only` wire decoder & schema verifier (`R9-02c/self-proofs`):
+// 1-to-1 schema parity with `crates/zed-verify/src/proof_replay/{codec,types,verify}.rs`:
+//   1. Exact canonical binary header (`ZEDVCERT`, format version `1` LE, `KIND_PROOF_ARTIFACT = 11`),
+//      uvarint reader with anti-OOM bounds, exact trailing-byte rejection, and full structural decode
+//      of `ZedProofArtifact` (`kernel_version`, `subjects`, `witnesses`)
+//   2. Fail-closed `--replay-only` verification: `PROOF_KERNEL_VERSION` match, `zed.pins` digest pin,
+//      strictly ascending witness & subject digests, valid `WitnessKind` (`1..=8`), digest binding,
+//      cache-key canonicality (`obligation_hash == subject_digest`), zero unreferenced witnesses
+//      (forbidding payload smuggling), required-subject completeness, and `Grade::Assumed` rejection
+
+struct ProofWireHeader {
+    status: int,
+    kernel_version: int,
+    subject_count: int,
+    witness_count: int,
+    bytes_consumed: int,
+}
+
+local pr_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
+local pr_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
+
+local pr_fill(n: int, val: int) -> Vec(int) = loop {
+    initial i = 0;
+    initial out: Vec(int) = [];
+    while i < n;
+    out' = out.push(val);
+    i' = i + 1;
+}.out;
+
+// Decodes canonical unsigned LEB128 uvarint starting at `pos` (`<= 9` bytes, rejects non-canonical/EOF).
+// Returns `(value, next_pos)` packed via `status`: if invalid, `next_pos = -1`.
+struct UvarintRes {
+    val: int,
+    next_pos: int,
+}
+
+local pr_read_uvarint(raw: Vec(int), pos: int) -> UvarintRes {
+    local st = loop {
+        initial p = pos;
+        initial shift = 0;
+        initial mul = 1;
+        initial acc = 0;
+        initial done = false;
+        initial err = false;
+        while !done && !err;
+        if p >= raw.len || shift >= 63 {
+            err' = true; done' = false; p' = p; shift' = shift; mul' = mul; acc' = acc;
+        } else {
+            local b = pr_get(raw, p, -1);
+            if b < 0 || b > 255 {
+                err' = true; done' = false; p' = p; shift' = shift; mul' = mul; acc' = acc;
+            } else {
+                local lo = bitAnd(b, 127);
+                local next_acc = acc + lo * mul;
+                if b < 128 {
+                    err' = shift > 0 && lo == 0;
+                    done' = true;
+                    p' = p + 1;
+                    shift' = shift + 7;
+                    mul' = mul;
+                    acc' = next_acc;
+                } else {
+                    err' = false;
+                    done' = false;
+                    p' = p + 1;
+                    shift' = shift + 7;
+                    mul' = mul * 128;
+                    acc' = next_acc;
+                };
+            };
+        };
+    };
+    if st.err { UvarintRes(val: 0, next_pos: -1) } else { UvarintRes(val: st.acc, next_pos: st.p) }
+}
+
+local pr_bytes_eq32(raw: Vec(int), a: int, b: int) -> bool = loop {
+    initial k = 0;
+    initial ok = true;
+    while k < 32 && ok;
+    ok' = pr_get(raw, a + k, -1) == pr_get(raw, b + k, -2);
+    k' = k + 1;
+}.ok;
+
+local pr_skip_digest_list(raw: Vec(int), pos: int, max_items: int) -> int {
+    local cnt = pr_read_uvarint(raw, pos);
+    if cnt.next_pos < 0 || cnt.val < 0 || cnt.val > max_items {
+        -1
+    } else {
+        local end_p = cnt.next_pos + cnt.val * 32;
+        if end_p > raw.len { -1 } else { end_p }
+    }
+}
+
+// Parses and structurally validates a REAL binary `ZedProofArtifact` encoded by
+// `crates/zed-verify::encode_proof_artifact` (`ZEDVCERT`, ver=1, kind=11, exact EOF, zero trailing bytes).
+// Errors: -50 bad magic/truncated, -51 bad format version, -52 wrong kind, -53 bad kernel version,
+//         -56 bad witness kind tag, -66 trailing bytes or malformed body.
+pr_decode_proof_wire(raw: Vec(int)) -> ProofWireHeader {
+    local n = raw.len;
+    if n < 13 {
+        ProofWireHeader(status: -50, kernel_version: 0, subject_count: 0, witness_count: 0, bytes_consumed: 0)
+    } else if pr_get(raw, 0, 0) != 90 || pr_get(raw, 1, 0) != 69 || pr_get(raw, 2, 0) != 68
+        || pr_get(raw, 3, 0) != 86 || pr_get(raw, 4, 0) != 67 || pr_get(raw, 5, 0) != 69
+        || pr_get(raw, 6, 0) != 82 || pr_get(raw, 7, 0) != 84
+    {
+        ProofWireHeader(status: -50, kernel_version: 0, subject_count: 0, witness_count: 0, bytes_consumed: 0)
+    } else if pr_get(raw, 8, 0) != 1 || pr_get(raw, 9, 0) != 0 {
+        ProofWireHeader(status: -51, kernel_version: 0, subject_count: 0, witness_count: 0, bytes_consumed: 0)
+    } else if pr_get(raw, 10, 0) != 11 {
+        ProofWireHeader(status: -52, kernel_version: 0, subject_count: 0, witness_count: 0, bytes_consumed: 0)
+    } else {
+        local kv = pr_read_uvarint(raw, 11);
+        if kv.next_pos < 0 || kv.val != 1 {
+            ProofWireHeader(status: -53, kernel_version: kv.val, subject_count: 0, witness_count: 0, bytes_consumed: 0)
+        } else {
+            local sc = pr_read_uvarint(raw, kv.next_pos);
+            if sc.next_pos < 0 || sc.val < 0 || sc.val > 65536 || sc.val * 99 > n - sc.next_pos {
+                ProofWireHeader(status: -66, kernel_version: kv.val, subject_count: 0, witness_count: 0, bytes_consumed: 0)
+            } else {
+                local sp = loop {
+                    initial i = 0;
+                    initial p = sc.next_pos;
+                    initial err = 0;
+                    while i < sc.val && err == 0;
+                    if p + 64 > n {
+                        err' = -66; p' = p;
+                    } else if !pr_bytes_eq32(raw, p, p + 32) {
+                        err' = -60; p' = p;
+                    } else {
+                        local skv = pr_read_uvarint(raw, p + 64);
+                        if skv.next_pos < 0 {
+                            err' = -66; p' = p;
+                        } else if skv.val != kv.val {
+                            err' = -53; p' = p;
+                        } else {
+                            local p1 = pr_skip_digest_list(raw, skv.next_pos, 4096);
+                            local p2 = if p1 < 0 { -1 } else { pr_skip_digest_list(raw, p1, 4096) };
+                            if p2 < 0 || p2 + 32 > n {
+                                err' = -66; p' = p;
+                            } else {
+                                err' = 0; p' = p2 + 32;
+                            };
+                        };
+                    };
+                    i' = i + 1;
+                };
+                if sp.err != 0 {
+                    ProofWireHeader(status: sp.err, kernel_version: kv.val, subject_count: sc.val, witness_count: 0, bytes_consumed: sp.p)
+                } else {
+                    local wc = pr_read_uvarint(raw, sp.p);
+                    if wc.next_pos < 0 || wc.val < 0 || wc.val > 65536 || wc.val * 34 > n - wc.next_pos {
+                        ProofWireHeader(status: -66, kernel_version: kv.val, subject_count: sc.val, witness_count: 0, bytes_consumed: sp.p)
+                    } else {
+                        local wp = loop {
+                            initial i = 0;
+                            initial p = wc.next_pos;
+                            initial err = 0;
+                            while i < wc.val && err == 0;
+                            if p + 33 > n {
+                                err' = -66; p' = p;
+                            } else {
+                                local ktag = pr_get(raw, p + 32, 0);
+                                if ktag < 1 || ktag > 8 {
+                                    err' = -56; p' = p;
+                                } else {
+                                    local plen = pr_read_uvarint(raw, p + 33);
+                                    if plen.next_pos < 0 || plen.val < 0 || plen.next_pos + plen.val > n {
+                                        err' = -66; p' = p;
+                                    } else {
+                                        err' = 0; p' = plen.next_pos + plen.val;
+                                    };
+                                };
+                            };
+                            i' = i + 1;
+                        };
+                        if wp.err != 0 {
+                            ProofWireHeader(status: wp.err, kernel_version: kv.val, subject_count: sc.val, witness_count: wc.val, bytes_consumed: wp.p)
+                        } else if wp.p != n {
+                            ProofWireHeader(status: -66, kernel_version: kv.val, subject_count: sc.val, witness_count: wc.val, bytes_consumed: wp.p)
+                        } else {
+                            ProofWireHeader(status: 0, kernel_version: kv.val, subject_count: sc.val, witness_count: wc.val, bytes_consumed: wp.p)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+local pr_bsearch(arr: Vec(int), key: int) -> int {
+    local st = loop {
+        initial lo = 0;
+        initial hi = arr.len;
+        initial found = -1;
+        while lo < hi && found < 0;
+        local mid = lo + (hi - lo) div 2;
+        local v = pr_get(arr, mid, 0);
+        if v == key { found' = mid; lo' = lo; hi' = hi; }
+        else if v < key { found' = -1; lo' = mid + 1; hi' = hi; }
+        else { found' = -1; lo' = lo; hi' = mid; };
+    };
+    st.found
+}
+
+// Mirrors `crates/zed-verify/src/proof_replay/verify.rs::verify_proof_artifact_replay_only`:
+// Errors: -50 malformed, -53 kernel version, -54 unsorted witness, -55 dup witness,
+//         -56 bad witness kind, -57 witness digest mismatch, -58 unsorted subject,
+//         -59 dup subject, -60 non-canonical cache key, -61 missing witness,
+//         -62 Assumed grade rejected, -63 pin mismatch, -64 unreferenced witness,
+//         -65 missing expected subject.
+pr_verify_proof_bundle_replay(
+    kernel_ver: int, exp_kver: int, artifact_dig: int, exp_pin_dig: int,
+    wit_id: Vec(int), wit_kind: Vec(int), wit_stored: Vec(int), wit_actual: Vec(int), wit_grade: Vec(int),
+    subj_id: Vec(int), subj_oblig: Vec(int), subj_kver: Vec(int), subj_wit: Vec(int), exp_subjs: Vec(int),
+) -> int {
+    local nw = wit_id.len;
+    local ns = subj_id.len;
+    if kernel_ver != exp_kver { -53 }
+    else if artifact_dig != exp_pin_dig { -63 }
+    else if wit_kind.len != nw || wit_stored.len != nw || wit_actual.len != nw || wit_grade.len != nw
+        || subj_oblig.len != ns || subj_kver.len != ns || subj_wit.len != ns
+    { -50 }
+    else {
+        local w_chk = loop {
+            initial i = 0;
+            initial err = 0;
+            while i < nw && err == 0;
+            local wid = pr_get(wit_id, i, 0);
+            local wk = pr_get(wit_kind, i, 0);
+            local ord_e = if i > 0 {
+                local prev = pr_get(wit_id, i - 1, 0);
+                if wid == prev { -55 } else if wid < prev { -54 } else { 0 }
+            } else { 0 };
+            err' = if ord_e != 0 { ord_e }
+                else if wk < 1 || wk > 8 { -56 }
+                else if pr_get(wit_stored, i, 0) != pr_get(wit_actual, i, 0) { -57 }
+                else { 0 };
+            i' = i + 1;
+        };
+        if w_chk.err != 0 {
+            w_chk.err
+        } else {
+            local s_chk = loop {
+                initial i = 0;
+                initial refs = pr_fill(nw, 0);
+                initial err = 0;
+                while i < ns && err == 0;
+                local sid = pr_get(subj_id, i, 0);
+                local ord_e = if i > 0 {
+                    local prev = pr_get(subj_id, i - 1, 0);
+                    if sid == prev { -59 } else if sid < prev { -58 } else { 0 }
+                } else { 0 };
+                if ord_e != 0 { err' = ord_e; refs' = refs; }
+                else if pr_get(subj_kver, i, -1) != exp_kver { err' = -53; refs' = refs; }
+                else if pr_get(subj_oblig, i, -1) != sid { err' = -60; refs' = refs; }
+                else {
+                    local widx = pr_bsearch(wit_id, pr_get(subj_wit, i, -1));
+                    if widx < 0 { err' = -61; refs' = refs; }
+                    else if pr_get(wit_grade, widx, 0) <= 0 { err' = -62; refs' = refs; }
+                    else { err' = 0; refs' = pr_set(refs, widx, pr_get(refs, widx, 0) + 1); };
+                };
+                i' = i + 1;
+            };
+            if s_chk.err != 0 {
+                s_chk.err
+            } else {
+                local unref = loop {
+                    initial w = 0;
+                    initial bad = false;
+                    while w < nw && !bad;
+                    bad' = pr_get(s_chk.refs, w, 0) == 0;
+                    w' = w + 1;
+                };
+                if unref.bad {
+                    -64
+                } else {
+                    local req = loop {
+                        initial r = 0;
+                        initial miss = false;
+                        while r < exp_subjs.len && !miss;
+                        miss' = pr_bsearch(subj_id, pr_get(exp_subjs, r, -1)) < 0;
+                        r' = r + 1;
+                    };
+                    if req.miss { -65 } else { ns }
+                }
+            }
+        }
+    }
+}
+
+pr_self_check() -> int {
+    local wire = [90, 69, 68, 86, 67, 69, 82, 84, 1, 0, 11, 1, 0, 0];
+    local hdr = pr_decode_proof_wire(wire);
+    local ok = pr_verify_proof_bundle_replay(
+        1, 1, 777, 777, [10, 20], [6, 1], [101, 202], [101, 202], [2, 2],
+        [100, 200], [100, 200], [1, 1], [10, 20], [100, 200]
+    );
+    local bad_smuggle = pr_verify_proof_bundle_replay(
+        1, 1, 777, 777, [10, 20], [6, 1], [101, 202], [101, 202], [2, 2],
+        [100], [100], [1], [10], [100]
+    );
+    if hdr.status == 0 && ok == 2 && bad_smuggle == -64 { 2 } else { -1 }
+}
+
+main() -> int = pr_self_check();

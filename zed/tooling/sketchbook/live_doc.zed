@@ -1,0 +1,264 @@
+// Self-hosted R9-01b reactive Live Documents engine (`Markdown + Zed cells + {@eval}`)
+// in pure Zed (`design/06-tooling-and-architecture/01-tooling-and-ide.md §1.6`).
+//
+// Invariants:
+// - Prose-edit ZIR invariance: adding, removing, or editing Markdown prose blocks leaves
+//   `ldoc_compiled_zir_digest` bit-for-bit unchanged (only Zed code cells hash into ZIR).
+// - Deterministic O(B) stale-cell detection across all `{@eval}` inline output slots.
+// - Atomic incremental sync & fail-closed RFC-8259 JSON snapshot export refusing missing
+//   cell references (`#invalidCellRef`) and unsynced stale slots when `require_fresh` is set.
+
+// --- Block kinds & error codes ---
+ldoc_ok() -> int = 0;
+ldoc_err_bad_dims() -> int = -1;
+ldoc_err_invalid_cell_ref() -> int = -2;
+ldoc_err_stale_snapshot() -> int = -3;
+
+ldoc_kind_prose() -> int = 0;
+ldoc_kind_code() -> int = 1;
+ldoc_kind_eval() -> int = 2;
+
+ldoc_kind_name(k: int) -> Utf8String = match k {
+    0 -> "prose",
+    1 -> "code",
+    2 -> "eval",
+    _ -> "unknown",
+};
+
+struct LiveDoc {
+    block_kinds: [int],
+    cell_refs: [int],
+    content_hashes: [int],
+    cached_vals: [int],
+    cached_hashes: [int],
+    revision: int,
+}
+
+struct LiveDocStaleReport {
+    ok: bool,
+    err: int,
+    stale_count: int,
+    stale_blocks: [int],
+    eval_total: int,
+}
+
+struct LiveDocSyncResult {
+    ok: bool,
+    err: int,
+    doc: LiveDoc,
+    synced_count: int,
+    zir_digest: int,
+}
+
+struct LiveDocExport {
+    ok: bool,
+    err: int,
+    zir_digest: int,
+    stale_count: int,
+    snapshot_json: Utf8String,
+}
+
+ldoc_get(xs: [int], i: int, dflt: int) -> int =
+    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
+
+ldoc_set(xs: [int], i: int, v: int) -> [int] =
+    if i < 0 || i >= xs.len { xs } else { xs.set(i, v) else #outOfBounds -> xs };
+
+ldoc_mix(a: int, b: int) -> int = {
+    local m = bitXor(a * 1315423911 + 2654435761, b + 1000003);
+    abs(bitXor(m, shr(abs(m), 13))) mod 1000000007
+};
+
+ldoc_digit(d: int) -> Utf8String = match d {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
+    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
+};
+
+ldoc_nat_str(n: int, acc: Utf8String) -> Utf8String =
+    if n < 10 { ldoc_digit(n) ++ acc } else { ldoc_nat_str(n div 10, ldoc_digit(n mod 10) ++ acc) };
+
+ldoc_int_str(n: int) -> Utf8String =
+    if n < 0 { "-" ++ ldoc_nat_str(-n, "") } else { ldoc_nat_str(n, "") };
+
+ldoc_validate_dims(doc: LiveDoc) -> bool = {
+    local n = doc.block_kinds.len;
+    doc.cell_refs.len == n
+        && doc.content_hashes.len == n
+        && doc.cached_vals.len == n
+        && doc.cached_hashes.len == n
+};
+
+// --- 1. Prose-Invariant Compiled ZIR Digest ---
+// Hashes ONLY `ldoc_kind_code()` blocks in document order; Markdown prose additions,
+// deletions, and edits leave this digest bit-for-bit identical.
+ldoc_compiled_zir_digest(doc: LiveDoc) -> int =
+    if !ldoc_validate_dims(doc) {
+        -1
+    } else {
+        local lp = loop i {
+            while i < doc.block_kinds.len;
+            initial h = 216613626;
+            initial code_ord = 0;
+            local k = ldoc_get(doc.block_kinds, i, -1);
+            local is_code = k == ldoc_kind_code();
+            local cref = ldoc_get(doc.cell_refs, i, -1);
+            local chash = ldoc_get(doc.content_hashes, i, 0);
+            h' = if is_code {
+                ldoc_mix(ldoc_mix(h, code_ord * 37 + cref + 11), chash)
+            } else {
+                h
+            };
+            code_ord' = if is_code { code_ord + 1 } else { code_ord };
+        };
+        lp.h
+    };
+
+// Appends a Markdown prose block without affecting any code cell or ZIR digest.
+ldoc_append_prose(doc: LiveDoc, prose_hash: int) -> LiveDoc = LiveDoc(
+    block_kinds: doc.block_kinds.push(ldoc_kind_prose()),
+    cell_refs: doc.cell_refs.push(-1),
+    content_hashes: doc.content_hashes.push(prose_hash),
+    cached_vals: doc.cached_vals.push(0),
+    cached_hashes: doc.cached_hashes.push(0),
+    revision: doc.revision + 1,
+);
+
+// --- 2. Deterministic O(B) Stale `{@eval}` Detection ---
+ldoc_detect_stale(doc: LiveDoc, live_digests: [int]) -> LiveDocStaleReport =
+    if !ldoc_validate_dims(doc) {
+        LiveDocStaleReport(ok: false, err: ldoc_err_bad_dims(), stale_count: 0, stale_blocks: [], eval_total: 0)
+    } else {
+        local lp = loop i {
+            while i < doc.block_kinds.len;
+            initial err = ldoc_ok();
+            initial stale: [int] = [];
+            initial ev_tot = 0;
+            local k = ldoc_get(doc.block_kinds, i, -1);
+            local is_ev = k == ldoc_kind_eval();
+            local cid = ldoc_get(doc.cell_refs, i, -1);
+            local bad_ref = is_ev && (cid < 0 || cid >= live_digests.len);
+            local live_d = if is_ev && !bad_ref { ldoc_get(live_digests, cid, -1) } else { -1 };
+            local cached_d = ldoc_get(doc.cached_hashes, i, -2);
+            local is_stale = is_ev && !bad_ref && cached_d != live_d;
+            err' = if err != ldoc_ok() { err } else if bad_ref { ldoc_err_invalid_cell_ref() } else { err };
+            stale' = if is_stale { stale.push(i) } else { stale };
+            ev_tot' = if is_ev { ev_tot + 1 } else { ev_tot };
+        };
+        if lp.err != ldoc_ok() {
+            LiveDocStaleReport(ok: false, err: lp.err, stale_count: 0, stale_blocks: [], eval_total: lp.ev_tot)
+        } else {
+            LiveDocStaleReport(
+                ok: true,
+                err: ldoc_ok(),
+                stale_count: lp.stale.len,
+                stale_blocks: lp.stale,
+                eval_total: lp.ev_tot,
+            )
+        }
+    };
+
+// --- 3. Atomic Incremental Sync of `{@eval}` Outputs ---
+ldoc_sync_outputs(doc: LiveDoc, live_vals: [int], live_digests: [int]) -> LiveDocSyncResult =
+    if !ldoc_validate_dims(doc) || live_vals.len != live_digests.len {
+        LiveDocSyncResult(ok: false, err: ldoc_err_bad_dims(), doc: doc, synced_count: 0, zir_digest: -1)
+    } else {
+        local lp = loop i {
+            while i < doc.block_kinds.len;
+            initial err = ldoc_ok();
+            initial cvals = doc.cached_vals;
+            initial chashes = doc.cached_hashes;
+            initial synced = 0;
+            local k = ldoc_get(doc.block_kinds, i, -1);
+            local is_ev = k == ldoc_kind_eval();
+            local cid = ldoc_get(doc.cell_refs, i, -1);
+            local bad_ref = is_ev && (cid < 0 || cid >= live_digests.len);
+            local live_v = if is_ev && !bad_ref { ldoc_get(live_vals, cid, 0) } else { 0 };
+            local live_d = if is_ev && !bad_ref { ldoc_get(live_digests, cid, 0) } else { 0 };
+            local old_d = ldoc_get(chashes, i, -1);
+            local need = is_ev && !bad_ref && old_d != live_d;
+            err' = if err != ldoc_ok() { err } else if bad_ref { ldoc_err_invalid_cell_ref() } else { err };
+            cvals' = if need { ldoc_set(cvals, i, live_v) } else { cvals };
+            chashes' = if need { ldoc_set(chashes, i, live_d) } else { chashes };
+            synced' = if need { synced + 1 } else { synced };
+        };
+        if lp.err != ldoc_ok() {
+            // Atomic refusal: return original document unmodified.
+            LiveDocSyncResult(ok: false, err: lp.err, doc: doc, synced_count: 0, zir_digest: -1)
+        } else {
+            local next_doc = LiveDoc(
+                block_kinds: doc.block_kinds,
+                cell_refs: doc.cell_refs,
+                content_hashes: doc.content_hashes,
+                cached_vals: lp.cvals,
+                cached_hashes: lp.chashes,
+                revision: doc.revision + (if lp.synced > 0 { 1 } else { 0 }),
+            );
+            LiveDocSyncResult(
+                ok: true,
+                err: ldoc_ok(),
+                doc: next_doc,
+                synced_count: lp.synced,
+                zir_digest: ldoc_compiled_zir_digest(next_doc),
+            )
+        }
+    };
+
+// --- 4. Atomic Snapshot Export (Strict RFC-8259 JSON, Fail-Closed on Stale) ---
+ldoc_export_snapshot_json(doc: LiveDoc, live_digests: [int], require_fresh: bool) -> LiveDocExport = {
+    local rep = ldoc_detect_stale(doc, live_digests);
+    if !rep.ok {
+        LiveDocExport(
+            ok: false,
+            err: rep.err,
+            zir_digest: -1,
+            stale_count: 0,
+            snapshot_json: "{\"schema_version\":1,\"ok\":false,\"err\":" ++ ldoc_int_str(rep.err) ++ "}",
+        )
+    } else if require_fresh && rep.stale_count > 0 {
+        LiveDocExport(
+            ok: false,
+            err: ldoc_err_stale_snapshot(),
+            zir_digest: ldoc_compiled_zir_digest(doc),
+            stale_count: rep.stale_count,
+            snapshot_json: "{\"schema_version\":1,\"ok\":false,\"err\":"
+                ++ ldoc_int_str(ldoc_err_stale_snapshot())
+                ++ ",\"stale_count\":" ++ ldoc_int_str(rep.stale_count) ++ "}",
+        )
+    } else {
+        local zdig = ldoc_compiled_zir_digest(doc);
+        local lp = loop i {
+            while i < doc.block_kinds.len;
+            initial out = "";
+            initial prose_n = 0;
+            initial code_n = 0;
+            local sep = if i == 0 { "" } else { "," };
+            local k = ldoc_get(doc.block_kinds, i, 0);
+            local cid = ldoc_get(doc.cell_refs, i, -1);
+            local val = ldoc_get(doc.cached_vals, i, 0);
+            local ch = ldoc_get(doc.cached_hashes, i, 0);
+            local row = "{\"idx\":" ++ ldoc_int_str(i)
+                ++ ",\"kind\":\"" ++ ldoc_kind_name(k)
+                ++ "\",\"cell_ref\":" ++ ldoc_int_str(cid)
+                ++ ",\"val\":" ++ ldoc_int_str(val)
+                ++ ",\"digest\":" ++ ldoc_int_str(ch) ++ "}";
+            out' = out ++ sep ++ row;
+            prose_n' = if k == ldoc_kind_prose() { prose_n + 1 } else { prose_n };
+            code_n' = if k == ldoc_kind_code() { code_n + 1 } else { code_n };
+        };
+        local js = "{\"schema_version\":1,\"format\":\"zmd-snapshot\",\"ok\":true,\"revision\":"
+            ++ ldoc_int_str(doc.revision)
+            ++ ",\"zir_digest\":" ++ ldoc_int_str(zdig)
+            ++ ",\"prose_blocks\":" ++ ldoc_int_str(lp.prose_n)
+            ++ ",\"code_cells\":" ++ ldoc_int_str(lp.code_n)
+            ++ ",\"eval_slots\":" ++ ldoc_int_str(rep.eval_total)
+            ++ ",\"stale_count\":" ++ ldoc_int_str(rep.stale_count)
+            ++ ",\"blocks\":[" ++ lp.out ++ "]}";
+        LiveDocExport(
+            ok: true,
+            err: ldoc_ok(),
+            zir_digest: zdig,
+            stale_count: rep.stale_count,
+            snapshot_json: js,
+        )
+    }
+};

@@ -1,0 +1,315 @@
+// Self-hosted R9-01b VS Code / LSP custom-notification protocol bridge in pure Zed.
+//
+// Encodes and validates strict RFC-8259 JSON-RPC 2.0 notifications for:
+// - `zed/dagMargin`          (method_id = 1)
+// - `zed/liveDocSync`        (method_id = 2)
+// - `zed/notebookCellResult` (method_id = 3)
+// - `zed/watchProbe`         (method_id = 4)
+//
+// Escapes all RFC-8259 control bytes (`0x00..=0x1F`, `"`, `\`), rejects malformed
+// JSON (`-32700`), unknown methods (`-32601`), and malformed/missing params (`-32602`)
+// fail-closed, and exposes an O(1) zero-allocation method/param dispatcher.
+
+// --- JSON-RPC 2.0 status & method IDs ---
+vsp_ok() -> int = 0;
+vsp_err_parse() -> int = -32700;
+vsp_err_invalid_request() -> int = -32600;
+vsp_err_method_not_found() -> int = -32601;
+vsp_err_invalid_params() -> int = -32602;
+
+vsp_m_dag_margin() -> int = 1;
+vsp_m_live_doc_sync() -> int = 2;
+vsp_m_cell_result() -> int = 3;
+vsp_m_watch_probe() -> int = 4;
+
+vsp_method_name(mid: int) -> Utf8String = match mid {
+    1 -> "zed/dagMargin",
+    2 -> "zed/liveDocSync",
+    3 -> "zed/notebookCellResult",
+    4 -> "zed/watchProbe",
+    _ -> "",
+};
+
+vsp_stratum_label(s: int) -> Utf8String = match s {
+    0 -> "Static",
+    1 -> "InitOnce",
+    2 -> "WaveReactive",
+    _ -> "Unknown",
+};
+
+struct VspNotifOut {
+    ok: bool,
+    err: int,
+    method_id: int,
+    json: Utf8String,
+}
+
+struct VspDecodeResult {
+    ok: bool,
+    err: int,
+    method_id: int,
+    has_params: bool,
+}
+
+// --- 1. Pure-Zed RFC-8259 String Escaping & Number Formatting ---
+vsp_byte(bs: Bytes, i: int) -> int =
+    if i < 0 || i >= bs.len { -1 } else { bs.get(i) else #outOfBounds -> -1 };
+
+vsp_digit(d: int) -> Utf8String = match d {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
+    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
+};
+
+vsp_hex_nibble(n: int) -> Utf8String = match n {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7",
+    8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
+};
+
+vsp_nat_str(n: int, acc: Utf8String) -> Utf8String =
+    if n < 10 { vsp_digit(n) ++ acc } else { vsp_nat_str(n div 10, vsp_digit(n mod 10) ++ acc) };
+
+vsp_int_str(n: int) -> Utf8String =
+    if n < 0 { "-" ++ vsp_nat_str(-n, "") } else { vsp_nat_str(n, "") };
+
+vsp_ascii_byte(b: int) -> Utf8String = match b {
+    32 -> " ", 33 -> "!", 35 -> "#", 36 -> "$", 37 -> "%", 38 -> "&", 39 -> "'",
+    40 -> "(", 41 -> ")", 42 -> "*", 43 -> "+", 44 -> ",", 45 -> "-", 46 -> ".", 47 -> "/",
+    48 -> "0", 49 -> "1", 50 -> "2", 51 -> "3", 52 -> "4", 53 -> "5", 54 -> "6", 55 -> "7",
+    56 -> "8", 57 -> "9", 58 -> ":", 59 -> ";", 60 -> "<", 61 -> "=", 62 -> ">", 63 -> "?",
+    64 -> "@", 91 -> "[", 93 -> "]", 94 -> "^", 95 -> "_", 96 -> "`", 123 -> "{", 124 -> "|", 125 -> "}", 126 -> "~",
+    65 -> "A", 66 -> "B", 67 -> "C", 68 -> "D", 69 -> "E", 70 -> "F", 71 -> "G",
+    72 -> "H", 73 -> "I", 74 -> "J", 75 -> "K", 76 -> "L", 77 -> "M", 78 -> "N",
+    79 -> "O", 80 -> "P", 81 -> "Q", 82 -> "R", 83 -> "S", 84 -> "T", 85 -> "U",
+    86 -> "V", 87 -> "W", 88 -> "X", 89 -> "Y", 90 -> "Z",
+    97 -> "a", 98 -> "b", 99 -> "c", 100 -> "d", 101 -> "e", 102 -> "f", 103 -> "g",
+    104 -> "h", 105 -> "i", 106 -> "j", 107 -> "k", 108 -> "l", 109 -> "m", 110 -> "n",
+    111 -> "o", 112 -> "p", 113 -> "q", 114 -> "r", 115 -> "s", 116 -> "t", 117 -> "u",
+    118 -> "v", 119 -> "w", 120 -> "x", 121 -> "y", 122 -> "z", _ -> "?",
+};
+
+// RFC-8259 string escaper returning a quoted JSON string literal.
+vsp_escape_json_bytes(bs: Bytes) -> Utf8String = {
+    local lp = loop i {
+        while i < bs.len;
+        initial out = "";
+        local b = vsp_byte(bs, i);
+        local seg = if b == 34 { "\\\"" }
+            else if b == 92 { "\\\\" }
+            else if b == 8 { "\\b" }
+            else if b == 12 { "\\f" }
+            else if b == 10 { "\\n" }
+            else if b == 13 { "\\r" }
+            else if b == 9 { "\\t" }
+            else if b < 32 { "\\u00" ++ vsp_hex_nibble(b div 16) ++ vsp_hex_nibble(b mod 16) }
+            else { vsp_ascii_byte(b) };
+        out' = out ++ seg;
+    };
+    "\"" ++ lp.out ++ "\""
+};
+
+vsp_error_json(err_code: int) -> Utf8String = {
+    local msg = if err_code == vsp_err_parse() { "parse error" }
+        else if err_code == vsp_err_invalid_request() { "invalid request" }
+        else if err_code == vsp_err_method_not_found() { "method not found" }
+        else { "invalid params" };
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":"
+        ++ vsp_int_str(err_code) ++ ",\"message\":\"" ++ msg ++ "\"}}"
+};
+
+// --- 2. O(1) Zero-Allocation Method & Parameter Validator ---
+vsp_dispatch_method_o1(method_id: int, uri_len: int, primary_arg: int, secondary_arg: int) -> int =
+    if method_id < 1 || method_id > 4 {
+        vsp_err_method_not_found()
+    } else if uri_len <= 0 || primary_arg < 0 || secondary_arg < 0 {
+        vsp_err_invalid_params()
+    } else if method_id == vsp_m_cell_result() && secondary_arg > 2 {
+        vsp_err_invalid_params()
+    } else {
+        method_id
+    };
+
+// --- 3. Fail-Closed JSON-RPC 2.0 Custom Notification Encoders ---
+vsp_encode_dag_margin(
+    uri: Bytes,
+    rev: int,
+    max_lanes: int,
+    dirty_count: int,
+    cutoff_count: int,
+    back_edges: int,
+) -> VspNotifOut =
+    if uri.len == 0 || rev < 0 || max_lanes < 0 || dirty_count < 0 || cutoff_count < 0 || back_edges < 0 {
+        VspNotifOut(ok: false, err: vsp_err_invalid_params(), method_id: vsp_m_dag_margin(), json: vsp_error_json(vsp_err_invalid_params()))
+    } else {
+        local js = "{\"jsonrpc\":\"2.0\",\"method\":\"zed/dagMargin\",\"params\":{\"uri\":"
+            ++ vsp_escape_json_bytes(uri)
+            ++ ",\"revision\":" ++ vsp_int_str(rev)
+            ++ ",\"maxLanes\":" ++ vsp_int_str(max_lanes)
+            ++ ",\"dirtyCount\":" ++ vsp_int_str(dirty_count)
+            ++ ",\"cutoffCount\":" ++ vsp_int_str(cutoff_count)
+            ++ ",\"backEdges\":" ++ vsp_int_str(back_edges) ++ "}}";
+        VspNotifOut(ok: true, err: vsp_ok(), method_id: vsp_m_dag_margin(), json: js)
+    };
+
+vsp_encode_live_doc_sync(
+    uri: Bytes,
+    rev: int,
+    zir_digest: int,
+    synced_evals: int,
+    stale_remaining: int,
+) -> VspNotifOut =
+    if uri.len == 0 || rev < 0 || zir_digest < 0 || synced_evals < 0 || stale_remaining < 0 {
+        VspNotifOut(ok: false, err: vsp_err_invalid_params(), method_id: vsp_m_live_doc_sync(), json: vsp_error_json(vsp_err_invalid_params()))
+    } else {
+        local js = "{\"jsonrpc\":\"2.0\",\"method\":\"zed/liveDocSync\",\"params\":{\"uri\":"
+            ++ vsp_escape_json_bytes(uri)
+            ++ ",\"revision\":" ++ vsp_int_str(rev)
+            ++ ",\"zirDigest\":" ++ vsp_int_str(zir_digest)
+            ++ ",\"syncedEvals\":" ++ vsp_int_str(synced_evals)
+            ++ ",\"staleRemaining\":" ++ vsp_int_str(stale_remaining) ++ "}}";
+        VspNotifOut(ok: true, err: vsp_ok(), method_id: vsp_m_live_doc_sync(), json: js)
+    };
+
+vsp_encode_cell_result(
+    uri: Bytes,
+    cell_id: int,
+    stratum: int,
+    val: int,
+    digest: int,
+    early_cutoff: bool,
+) -> VspNotifOut =
+    if uri.len == 0 || cell_id < 0 || stratum < 0 || stratum > 2 || digest < 0 {
+        VspNotifOut(ok: false, err: vsp_err_invalid_params(), method_id: vsp_m_cell_result(), json: vsp_error_json(vsp_err_invalid_params()))
+    } else {
+        local js = "{\"jsonrpc\":\"2.0\",\"method\":\"zed/notebookCellResult\",\"params\":{\"uri\":"
+            ++ vsp_escape_json_bytes(uri)
+            ++ ",\"cellId\":" ++ vsp_int_str(cell_id)
+            ++ ",\"stratum\":\"" ++ vsp_stratum_label(stratum)
+            ++ "\",\"value\":" ++ vsp_int_str(val)
+            ++ ",\"digest\":" ++ vsp_int_str(digest)
+            ++ ",\"earlyCutoff\":" ++ (if early_cutoff { "true" } else { "false" }) ++ "}}";
+        VspNotifOut(ok: true, err: vsp_ok(), method_id: vsp_m_cell_result(), json: js)
+    };
+
+vsp_encode_watch_probe(
+    uri: Bytes,
+    line: int,
+    expr_bytes: Bytes,
+    result_bytes: Bytes,
+    alpha_hash: int,
+) -> VspNotifOut =
+    if uri.len == 0 || line < 0 || expr_bytes.len == 0 || alpha_hash < 0 {
+        VspNotifOut(ok: false, err: vsp_err_invalid_params(), method_id: vsp_m_watch_probe(), json: vsp_error_json(vsp_err_invalid_params()))
+    } else {
+        local js = "{\"jsonrpc\":\"2.0\",\"method\":\"zed/watchProbe\",\"params\":{\"uri\":"
+            ++ vsp_escape_json_bytes(uri)
+            ++ ",\"line\":" ++ vsp_int_str(line)
+            ++ ",\"expr\":" ++ vsp_escape_json_bytes(expr_bytes)
+            ++ ",\"result\":" ++ vsp_escape_json_bytes(result_bytes)
+            ++ ",\"alphaHash\":" ++ vsp_int_str(alpha_hash) ++ "}}";
+        VspNotifOut(ok: true, err: vsp_ok(), method_id: vsp_m_watch_probe(), json: js)
+    };
+
+// --- 4. Fail-Closed JSON-RPC 2.0 Notification Byte-Stream Validator & Decoder ---
+vsp_match_seq(bs: Bytes, pos: int, pat: [int]) -> bool =
+    if pos < 0 || pos + pat.len > bs.len {
+        false
+    } else {
+        local lp = loop k {
+            while k < pat.len;
+            initial ok = true;
+            local pb = pat[k] else #outOfBounds -> -2;
+            ok' = ok && vsp_byte(bs, pos + k) == pb;
+        };
+        lp.ok
+    };
+
+// Recognizes `"zed/dagMargin"`, `"zed/liveDocSync"`, `"zed/notebookCellResult"`, `"zed/watchProbe"`.
+vsp_detect_method_at(bs: Bytes, pos: int) -> int =
+    if vsp_match_seq(bs, pos, [34, 122, 101, 100, 47, 100, 97, 103, 77, 97, 114, 103, 105, 110, 34]) {
+        vsp_m_dag_margin()
+    } else if vsp_match_seq(bs, pos, [34, 122, 101, 100, 47, 108, 105, 118, 101, 68, 111, 99, 83, 121, 110, 99, 34]) {
+        vsp_m_live_doc_sync()
+    } else if vsp_match_seq(bs, pos, [34, 122, 101, 100, 47, 110, 111, 116, 101, 98, 111, 111, 107, 67, 101, 108, 108, 82, 101, 115, 117, 108, 116, 34]) {
+        vsp_m_cell_result()
+    } else if vsp_match_seq(bs, pos, [34, 122, 101, 100, 47, 119, 97, 116, 99, 104, 80, 114, 111, 98, 101, 34]) {
+        vsp_m_watch_probe()
+    } else {
+        0
+    };
+
+// Validates JSON syntax (balanced braces/brackets/strings, zero unescaped controls),
+// top-level `"jsonrpc":"2.0"`, single known top-level `"method"`, and single non-empty
+// top-level `"params":{...}` object (depth-guarded with `stack.len == 1` and first-key latches).
+vsp_decode_notification(bs: Bytes) -> VspDecodeResult =
+    if bs.len < 24 || vsp_byte(bs, 0) != 123 || vsp_byte(bs, bs.len - 1) != 125 {
+        VspDecodeResult(ok: false, err: vsp_err_parse(), method_id: 0, has_params: false)
+    } else {
+        local lp = loop i {
+            while i < bs.len;
+            initial stack: [int] = [];
+            initial in_str = false;
+            initial esc = false;
+            initial bad_syn = false;
+            initial saw_ver = false;
+            initial ver_ok = false;
+            initial bad_ver = false;
+            initial saw_method = false;
+            initial bad_method = false;
+            initial mid = 0;
+            initial saw_params = false;
+            initial params_ok = false;
+            initial bad_params = false;
+            local b = vsp_byte(bs, i);
+            local bad_ctl = (b < 32 && b != 9 && b != 10 && b != 13) || (in_str && b < 32);
+            local is_q = !esc && b == 34;
+            local next_in = if is_q { !in_str } else { in_str };
+            local next_esc = in_str && !esc && b == 92;
+            local st_res = if in_str {
+                (stack, false)
+            } else if b == 123 {
+                (stack.push(125), false)
+            } else if b == 91 {
+                (stack.push(93), false)
+            } else if b == 125 || b == 93 {
+                match stack.pop() {
+                    #empty -> (stack, true),
+                    (rest, exp) -> (rest, exp != b),
+                }
+            } else {
+                (stack, false)
+            };
+            local early_close = !in_str && st_res[0].len == 0 && i < bs.len - 1;
+            local top = !in_str && stack.len == 1;
+            local is_ver_k = top && vsp_match_seq(bs, i, [34, 106, 115, 111, 110, 114, 112, 99, 34, 58]);
+            local is_ver_20 = is_ver_k && vsp_match_seq(bs, i, [34, 106, 115, 111, 110, 114, 112, 99, 34, 58, 34, 50, 46, 48, 34]);
+            local is_m_k = top && vsp_match_seq(bs, i, [34, 109, 101, 116, 104, 111, 100, 34, 58]);
+            local m_det = if is_m_k { vsp_detect_method_at(bs, i + 9) } else { 0 };
+            local is_p_k = top && vsp_match_seq(bs, i, [34, 112, 97, 114, 97, 109, 115, 34, 58]);
+            local p_obj = is_p_k && vsp_byte(bs, i + 9) == 123;
+            local p_empty = p_obj && vsp_byte(bs, i + 10) == 125;
+            stack' = st_res[0];
+            in_str' = next_in;
+            esc' = next_esc;
+            bad_syn' = bad_syn || bad_ctl || st_res[1] || early_close;
+            saw_ver' = saw_ver || is_ver_k;
+            ver_ok' = if is_ver_k && !saw_ver { is_ver_20 } else { ver_ok };
+            bad_ver' = bad_ver || (is_ver_k && (saw_ver || !is_ver_20));
+            saw_method' = saw_method || is_m_k;
+            bad_method' = bad_method || (is_m_k && (saw_method || m_det == 0));
+            mid' = if is_m_k && !saw_method && m_det > 0 { m_det } else { mid };
+            saw_params' = saw_params || is_p_k;
+            params_ok' = if is_p_k && !saw_params { p_obj && !p_empty } else { params_ok };
+            bad_params' = bad_params || (is_p_k && (saw_params || !p_obj || p_empty));
+        };
+        if lp.bad_syn || lp.in_str || lp.stack.len != 0 {
+            VspDecodeResult(ok: false, err: vsp_err_parse(), method_id: 0, has_params: false)
+        } else if !lp.saw_ver || !lp.ver_ok || lp.bad_ver {
+            VspDecodeResult(ok: false, err: vsp_err_invalid_request(), method_id: 0, has_params: false)
+        } else if !lp.saw_method || lp.bad_method || lp.mid == 0 {
+            VspDecodeResult(ok: false, err: vsp_err_method_not_found(), method_id: 0, has_params: false)
+        } else if !lp.saw_params || !lp.params_ok || lp.bad_params {
+            VspDecodeResult(ok: false, err: vsp_err_invalid_params(), method_id: lp.mid, has_params: false)
+        } else {
+            VspDecodeResult(ok: true, err: vsp_ok(), method_id: lp.mid, has_params: true)
+        }
+    };
