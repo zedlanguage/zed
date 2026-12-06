@@ -20,6 +20,7 @@ pub mod cost_cert;
 pub mod discharge;
 mod domain_fact;
 mod domain_fact_problems;
+pub mod egraph_verify;
 mod farkas;
 pub mod fptaylor;
 mod fuse_check;

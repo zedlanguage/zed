@@ -23,6 +23,8 @@
 pub mod acyclicity;
 /// Monotone e-class analysis lattice and `@cryptosafe` secret-bit guards.
 pub mod analysis;
+/// Compact union-explanation proof certificate emitter (`R7-02a/egraph-cert`).
+pub mod cert;
 /// Flat-arena [`EGraph`] arena, hashconsing, queries, and AC flattening.
 pub mod core;
 /// Compiled bytecode pattern e-matcher with iterative explicit-stack VM.
