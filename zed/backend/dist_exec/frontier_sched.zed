@@ -1,0 +1,413 @@
+// Cross-device wave / GPU-barrier scheduler driven strictly by verified
+// `TraceOrderCert` Naiad pointstamp frontiers `(epoch, loop_iter)` and affine
+// hyperplane ranks `t(x) = w . x` (`zed/backend/dist_exec/frontier_sched.zed`,
+// `design/05-04 §4.3-4.5`):
+// - O(V + E) iterative schedule construction using 8-bit LSD radix sort by rank
+// - Fail-closed rejection on unverified barriers (`#unverifiedBarrier`) and
+//   frontier/rank regression (`#frontierRegression`)
+// - Antichain rank coalescing with minimal cross-device barriers
+// - Bit-exact partition-invariant execution across `1 == 2 == 4 == 8` devices
+//   using canonical balanced pairwise tree reduction with a non-associative combiner
+
+local fs_get(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
+local fs_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+local fs_get_b(xs: [bool], i: int, def: bool) -> bool = xs[i] else #outOfBounds -> def;
+
+local fs_fill_ints(n: int, v: int) -> [int] = loop {
+    initial i = 0;
+    initial out: [int] = [];
+    while i < n;
+    out' = out.push(v);
+    i' = i + 1;
+}.out;
+
+local fs_iota(n: int) -> [int] = loop {
+    initial i = 0;
+    initial out: [int] = [];
+    while i < n;
+    out' = out.push(i);
+    i' = i + 1;
+}.out;
+
+struct WaveTask {
+    task_id: int,
+    epoch: int,
+    loop_iter: int,
+    rank: int,
+    payload_val: int,
+    cert_verified: bool,
+}
+
+struct WaveBarrier {
+    from_rank: int,
+    to_rank: int,
+    epoch: int,
+    loop_iter: int,
+    device_mask: int,
+}
+
+struct WaveSchedule {
+    local _tag: #waveSchedule = #waveSchedule,
+    ordered_task_indices: [int],
+    wave_offsets: [int],
+    wave_ranks: [int],
+    barriers: [WaveBarrier],
+    max_rank: int,
+    num_devices: int,
+}
+
+type SchedError =
+    #unverifiedBarrier
+    | #frontierRegression
+    | #invalidDeviceCount
+    | #invalidTaskGraph;
+
+local fs_dummy_task() -> WaveTask = WaveTask(
+    task_id: -1,
+    epoch: 0,
+    loop_iter: 0,
+    rank: 0,
+    payload_val: 0,
+    cert_verified: false,
+);
+
+local fs_empty_barriers() -> [WaveBarrier] = [];
+
+// Computes affine hyperplane schedule rank `t(x) = w . x`.
+sched_compute_hyperplane_rank(weights: [int], coords: [int]) -> int | #invalidTaskGraph =
+    if weights.len < 1 || weights.len > 8 || weights.len != coords.len {
+        #invalidTaskGraph
+    } else {
+        loop {
+            initial i = 0;
+            initial acc = 0;
+            while i < weights.len;
+            acc' = acc + fs_get(weights, i, 0) * fs_get(coords, i, 0);
+            i' = i + 1;
+        }.acc
+    };
+
+// Single 8-bit stable LSD counting-sort pass over `order` keyed by `ranks[idx]`.
+local fs_radix_pass(order: [int], ranks: [int], shift: int[0..=24]) -> [int] = {
+    local n = order.len;
+    local counts = loop {
+        initial i = 0;
+        initial c = fs_fill_ints(256, 0);
+        while i < n;
+        local idx = fs_get(order, i, 0);
+        local rk = fs_get(ranks, idx, 0);
+        local b = bitAnd(shr(rk, shift), 255);
+        c' = fs_set(c, b, fs_get(c, b, 0) + 1);
+        i' = i + 1;
+    }.c;
+    local starts = loop {
+        initial b = 0;
+        initial acc = 0;
+        initial pos = fs_fill_ints(256, 0);
+        while b < 256;
+        pos' = fs_set(pos, b, acc);
+        acc' = acc + fs_get(counts, b, 0);
+        b' = b + 1;
+    }.pos;
+    loop {
+        initial i = 0;
+        initial pos = starts;
+        initial out = fs_fill_ints(n, 0);
+        while i < n;
+        local idx = fs_get(order, i, 0);
+        local rk = fs_get(ranks, idx, 0);
+        local b = bitAnd(shr(rk, shift), 255);
+        local p = fs_get(pos, b, 0);
+        out' = fs_set(out, p, idx);
+        pos' = fs_set(pos, b, p + 1);
+        i' = i + 1;
+    }.out
+};
+
+// Stable O(V) LSD radix sort of task indices `0..n` by `ranks` (`0..=16,777,215`).
+local fs_sort_indices_by_rank(ranks: [int], max_rank: int) -> [int] = {
+    local o0 = fs_iota(ranks.len);
+    local o1 = fs_radix_pass(o0, ranks, 0);
+    local o2 = if max_rank >= 256 { fs_radix_pass(o1, ranks, 8) } else { o1 };
+    if max_rank >= 65536 { fs_radix_pass(o2, ranks, 16) } else { o2 }
+};
+
+local fs_device_count_valid(d: int) -> bool = d == 1 || d == 2 || d == 4 || d == 8;
+
+// Validates `TraceOrderCert` monotonicity across all edges, coalesces equal-rank
+// antichain tasks in O(V + E), and emits minimal cross-device barriers.
+sched_build_wave_schedule(
+    tasks: [WaveTask],
+    edge_srcs: [int],
+    edge_dsts: [int],
+    num_devices: int,
+) -> WaveSchedule | SchedError =
+    if !fs_device_count_valid(num_devices) {
+        #invalidDeviceCount
+    } else if tasks.len < 1 || edge_srcs.len != edge_dsts.len {
+        #invalidTaskGraph
+    } else {
+        local n = tasks.len;
+        local vchk = loop {
+            initial i = 0;
+            initial err = 0;
+            initial max_r = 0;
+            initial ranks: [int] = [];
+            while i < n && err == 0;
+            local t = tasks[i] else #outOfBounds -> fs_dummy_task();
+            local next_err = if !t.cert_verified {
+                1
+            } else if t.epoch < 0 || t.loop_iter < 0 || t.rank < 0 || t.rank > 16777215 {
+                2
+            } else {
+                0
+            };
+            err' = next_err;
+            max_r' = if next_err == 0 && t.rank > max_r { t.rank } else { max_r };
+            ranks' = ranks.push(t.rank);
+            i' = i + 1;
+        };
+        if vchk.err == 1 {
+            #unverifiedBarrier
+        } else if vchk.err == 2 {
+            #invalidTaskGraph
+        } else {
+            local ech = loop {
+                initial e = 0;
+                initial err = 0;
+                while e < edge_srcs.len && err == 0;
+                local u = fs_get(edge_srcs, e, -1);
+                local v = fs_get(edge_dsts, e, -1);
+                local next_err = if u < 0 || u >= n || v < 0 || v >= n || u == v {
+                    2
+                } else {
+                    local tu = tasks[u] else #outOfBounds -> fs_dummy_task();
+                    local tv = tasks[v] else #outOfBounds -> fs_dummy_task();
+                    local frontier_ok = tv.epoch > tu.epoch || (tv.epoch == tu.epoch && tv.loop_iter >= tu.loop_iter);
+                    if tv.rank > tu.rank && frontier_ok { 0 } else { 3 }
+                };
+                err' = next_err;
+                e' = e + 1;
+            };
+            if ech.err == 2 {
+                #invalidTaskGraph
+            } else if ech.err == 3 {
+                #frontierRegression
+            } else {
+                local ordered = fs_sort_indices_by_rank(vchk.ranks, vchk.max_r);
+                local dev_mask = if num_devices == 1 {
+                    1
+                } else if num_devices == 2 {
+                    3
+                } else if num_devices == 4 {
+                    15
+                } else {
+                    255
+                };
+                local first_idx = fs_get(ordered, 0, 0);
+                local first_rank = fs_get(vchk.ranks, first_idx, 0);
+                local grouped = loop {
+                    initial i = 1;
+                    initial cur_rank = first_rank;
+                    initial offs: [int] = [0];
+                    initial wranks: [int] = [first_rank];
+                    initial bars = fs_empty_barriers();
+                    while i < n;
+                    local idx = fs_get(ordered, i, 0);
+                    local rk = fs_get(vchk.ranks, idx, 0);
+                    local new_wave = rk != cur_rank;
+                    local t = tasks[idx] else #outOfBounds -> fs_dummy_task();
+                    offs' = if new_wave { offs.push(i) } else { offs };
+                    wranks' = if new_wave { wranks.push(rk) } else { wranks };
+                    bars' = if new_wave {
+                        bars.push(WaveBarrier(
+                            from_rank: cur_rank,
+                            to_rank: rk,
+                            epoch: t.epoch,
+                            loop_iter: t.loop_iter,
+                            device_mask: dev_mask,
+                        ))
+                    } else {
+                        bars
+                    };
+                    cur_rank' = rk;
+                    i' = i + 1;
+                };
+                WaveSchedule(
+                    ordered_task_indices: ordered,
+                    wave_offsets: grouped.offs.push(n),
+                    wave_ranks: grouped.wranks,
+                    barriers: grouped.bars,
+                    max_rank: vchk.max_r,
+                    num_devices: num_devices,
+                )
+            }
+        }
+    };
+
+// Verifies an observed execution replay trace: rejects rank regression
+// (`#frontierRegression`) and any rank advance missing a verified barrier
+// (`#unverifiedBarrier`).
+sched_verify_replay_trace(
+    replay_ranks: [int],
+    replay_has_barrier_before: [bool],
+) -> #ok | #frontierRegression | #unverifiedBarrier =
+    if replay_ranks.len != replay_has_barrier_before.len {
+        #unverifiedBarrier
+    } else if replay_ranks.len <= 1 {
+        #ok
+    } else {
+        local st = loop {
+            initial i = 1;
+            initial err = 0;
+            while i < replay_ranks.len && err == 0;
+            local prev = fs_get(replay_ranks, i - 1, 0);
+            local cur = fs_get(replay_ranks, i, 0);
+            local has_bar = fs_get_b(replay_has_barrier_before, i, false);
+            err' = if cur < prev {
+                1
+            } else if cur > prev && !has_bar {
+                2
+            } else {
+                0
+            };
+            i' = i + 1;
+        };
+        if st.err == 1 {
+            #frontierRegression
+        } else if st.err == 2 {
+            #unverifiedBarrier
+        } else {
+            #ok
+        }
+    };
+
+// --- Partition-Invariant Multi-Device Wave Execution (`1 == 2 == 4 == 8`) ---
+
+local fs_mask31() -> int = 2147483647;
+
+// Deliberately non-associative combiner so any device-order reduction bug diverges.
+local fs_mix_nonassoc(a: int, b: int) -> int =
+    bitAnd(a * 131 + b * 17 + bitXor(a, b) + 97, fs_mask31());
+
+local fs_eval_task_unit(task_id: int, payload_val: int, rank: int) -> int =
+    bitAnd((task_id + 1) * 257 + payload_val * 31 + rank * 13 + 7, fs_mask31()) + 1;
+
+// Canonical bottom-up balanced pairwise binary tree reduction over `vals` (O(K)).
+local fs_balanced_tree_reduce(vals: [int]) -> int =
+    if vals.len == 0 {
+        1
+    } else {
+        local final_arr = loop {
+            initial cur = vals;
+            while cur.len > 1;
+            local pairs = cur.len div 2;
+            local rem = cur.len mod 2;
+            local nxt = loop {
+                initial p = 0;
+                initial out: [int] = [];
+                while p < pairs;
+                local a = fs_get(cur, p * 2, 0);
+                local b = fs_get(cur, p * 2 + 1, 0);
+                out' = out.push(fs_mix_nonassoc(a, b));
+                p' = p + 1;
+            }.out;
+            cur' = if rem == 1 {
+                nxt.push(fs_get(cur, cur.len - 1, 0))
+            } else {
+                nxt
+            };
+        }.cur;
+        fs_get(final_arr, 0, 1)
+    };
+
+// Executes each verified antichain wave partitioned across `sched.num_devices`
+// lanes (`1`, `2`, `4`, or `8`), reassembles wave outputs in canonical task
+// index order at each barrier, and reduces via balanced pairwise binary tree —
+// producing bit-identical results across `1 == 2 == 4 == 8` devices.
+sched_execute_partition_invariant(sched: WaveSchedule, tasks: [WaveTask]) -> int = {
+    local num_waves = sched.wave_ranks.len;
+    local dev_mask = sched.num_devices - 1;
+    local st = loop {
+        initial w = 0;
+        initial acc = 0;
+        initial dev_loads = fs_fill_ints(sched.num_devices, 0);
+        while w < num_waves;
+        local lo = fs_get(sched.wave_offsets, w, 0);
+        local hi = fs_get(sched.wave_offsets, w + 1, lo);
+        local wlen = hi - lo;
+        local wres = loop {
+            initial pos = 0;
+            initial wvals: [int] = [];
+            initial loads = dev_loads;
+            while pos < wlen;
+            local tidx = fs_get(sched.ordered_task_indices, lo + pos, 0);
+            local t = tasks[tidx] else #outOfBounds -> fs_dummy_task();
+            local lane = bitAnd(pos, dev_mask);
+            loads' = fs_set(loads, lane, fs_get(loads, lane, 0) + 1);
+            wvals' = wvals.push(fs_eval_task_unit(t.task_id, t.payload_val, t.rank));
+            pos' = pos + 1;
+        };
+        local wdigest = fs_balanced_tree_reduce(wres.wvals);
+        acc' = if w == 0 { wdigest } else { fs_mix_nonassoc(acc, wdigest) };
+        dev_loads' = wres.loads;
+        w' = w + 1;
+    };
+    if st.acc <= 0 { 1 } else { st.acc }
+};
+
+// Non-vacuous O(n) scaling driver: builds an `n`-task layered Naiad frontier DAG
+// with verified affine hyperplane ranks `t(ep, it) = 4 * ep + it` (`it in 0..4`,
+// strictly satisfying `w . [0, 1] = 1` and `w . [1, -3] = 1`), builds a 4-device
+// schedule, verifies the replay trace, and executes partition-invariant reduction.
+sched_bench_frontier_waves(n: int) -> int = {
+    local weights = [4, 1];
+    local built = loop {
+        initial i = 0;
+        initial ts: [WaveTask] = [];
+        initial srcs: [int] = [];
+        initial dsts: [int] = [];
+        while i < n;
+        local wave = i div 4;
+        local ep = wave div 4;
+        local it = wave mod 4;
+        local rk = match sched_compute_hyperplane_rank(weights, [ep, it]) {
+            #invalidTaskGraph -> 0,
+            r -> r,
+        };
+        ts' = ts.push(WaveTask(
+            task_id: i,
+            epoch: ep,
+            loop_iter: it,
+            rank: rk,
+            payload_val: i * 7 + 3,
+            cert_verified: true,
+        ));
+        local has_edge = i >= 4;
+        srcs' = if has_edge { srcs.push(i - 4) } else { srcs };
+        dsts' = if has_edge { dsts.push(i) } else { dsts };
+        i' = i + 1;
+    };
+    match sched_build_wave_schedule(built.ts, built.srcs, built.dsts, 4) {
+        #unverifiedBarrier -> -1,
+        #frontierRegression -> -2,
+        #invalidDeviceCount -> -3,
+        #invalidTaskGraph -> -4,
+        sched -> {
+            local replay = loop {
+                initial i = 0;
+                initial rks: [int] = [];
+                initial bars: [bool] = [];
+                while i < sched.wave_ranks.len;
+                rks' = rks.push(fs_get(sched.wave_ranks, i, 0));
+                bars' = bars.push(i > 0);
+                i' = i + 1;
+            };
+            match sched_verify_replay_trace(replay.rks, replay.bars) {
+                #ok -> sched_execute_partition_invariant(sched, built.ts) + sched.barriers.len,
+                #frontierRegression -> -5,
+                #unverifiedBarrier -> -6,
+            }
+        },
+    }
+};

@@ -1,0 +1,484 @@
+// Content-addressed 2-phase missing-hash ZIR closure shipping & `codec_bin`
+// wire framing with spec-exact BLAKE3-256 (`zed/backend/dist_exec/closure_ship.zed`,
+// `design/05-04 §4.4`):
+// - Phase 1 (`ship_want_hashes`): O(V + E) iterative transitive missing-hash diff
+//   using a flat stack buffer (zero `.slice` pops; 0 bytes shipped on warm hit)
+// - Phase 2 (`ship_encode_closure_frame` / `ship_decode_closure_frame`): canonical
+//   little-endian `codec_bin` framing ("ZEDC" v1) with anti-OOM bounds checks
+// - Cryptographic BLAKE3-256 (`dist_blake3_u8`) matching official vectors bit-for-bit
+
+// --- Compact Helpers & Exact BLAKE3-256 Compression ---
+
+local cs_get(xs: [int], i: int, fb: int) -> int = xs[i] else #outOfBounds -> fb;
+local cs_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+local cs_get_b(xs: [bool], i: int, fb: bool) -> bool = xs[i] else #outOfBounds -> fb;
+local cs_set_b(xs: [bool], i: int, v: bool) -> [bool] = xs.set(i, v) else #outOfBounds -> xs;
+
+local cs_fill_ints(n: int, v: int) -> [int] = loop {
+    initial i = 0;
+    initial out = [];
+    while i < n;
+    out' = out.push(v);
+    i' = i + 1;
+}.out;
+
+local cs_fill_bools(n: int, v: bool) -> [bool] = loop {
+    initial i = 0;
+    initial out = [];
+    while i < n;
+    out' = out.push(v);
+    i' = i + 1;
+}.out;
+
+local cs_u32_mask() -> int = 4294967295;
+local cs_u32_add(a: int, b: int) -> int = bitAnd(a + b, cs_u32_mask());
+
+local cs_u32_rotr(x: int, r: int[0..=32]) -> int = {
+    local m = cs_u32_mask();
+    local u = bitAnd(x, m);
+    bitAnd(bitOr(shr(u, r), shl(u, 32 - r)), m)
+};
+
+local cs_b3_iv() -> [int] = [
+    1779033703,
+    3144134277,
+    1013904242,
+    2773480762,
+    1359893119,
+    2600822924,
+    528734635,
+    1541459225,
+];
+
+local cs_b3_perm() -> [int] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+
+local cs_b3_g(st: [int], a: int, b: int, c: int, d: int, mx: int, my: int) -> [int] = {
+    local va0 = cs_get(st, a, 0);
+    local vb0 = cs_get(st, b, 0);
+    local vc0 = cs_get(st, c, 0);
+    local vd0 = cs_get(st, d, 0);
+    local va1 = cs_u32_add(cs_u32_add(va0, vb0), mx);
+    local vd1 = cs_u32_rotr(bitXor(vd0, va1), 16);
+    local vc1 = cs_u32_add(vc0, vd1);
+    local vb1 = cs_u32_rotr(bitXor(vb0, vc1), 12);
+    local va2 = cs_u32_add(cs_u32_add(va1, vb1), my);
+    local vd2 = cs_u32_rotr(bitXor(vd1, va2), 8);
+    local vc2 = cs_u32_add(vc1, vd2);
+    local vb2 = cs_u32_rotr(bitXor(vb1, vc2), 7);
+    cs_set(cs_set(cs_set(cs_set(st, a, va2), b, vb2), c, vc2), d, vd2)
+};
+
+local cs_b3_round(st: [int], m: [int]) -> [int] = {
+    local s1 = cs_b3_g(st, 0, 4, 8, 12, cs_get(m, 0, 0), cs_get(m, 1, 0));
+    local s2 = cs_b3_g(s1, 1, 5, 9, 13, cs_get(m, 2, 0), cs_get(m, 3, 0));
+    local s3 = cs_b3_g(s2, 2, 6, 10, 14, cs_get(m, 4, 0), cs_get(m, 5, 0));
+    local s4 = cs_b3_g(s3, 3, 7, 11, 15, cs_get(m, 6, 0), cs_get(m, 7, 0));
+    local s5 = cs_b3_g(s4, 0, 5, 10, 15, cs_get(m, 8, 0), cs_get(m, 9, 0));
+    local s6 = cs_b3_g(s5, 1, 6, 11, 12, cs_get(m, 10, 0), cs_get(m, 11, 0));
+    local s7 = cs_b3_g(s6, 2, 7, 8, 13, cs_get(m, 12, 0), cs_get(m, 13, 0));
+    cs_b3_g(s7, 3, 4, 9, 14, cs_get(m, 14, 0), cs_get(m, 15, 0))
+};
+
+local cs_b3_permute(m: [int]) -> [int] = {
+    local p = cs_b3_perm();
+    loop {
+        initial i = 0;
+        initial out = cs_fill_ints(16, 0);
+        while i < 16;
+        out' = cs_set(out, i, cs_get(m, cs_get(p, i, 0), 0));
+        i' = i + 1;
+    }.out
+};
+
+local cs_b3_compress(cv: [int], bw: [int], counter: int, blen: int, flags: int) -> [int] = {
+    local iv = cs_b3_iv();
+    local st0 = [
+        cs_get(cv, 0, 0), cs_get(cv, 1, 0), cs_get(cv, 2, 0), cs_get(cv, 3, 0),
+        cs_get(cv, 4, 0), cs_get(cv, 5, 0), cs_get(cv, 6, 0), cs_get(cv, 7, 0),
+        cs_get(iv, 0, 0), cs_get(iv, 1, 0), cs_get(iv, 2, 0), cs_get(iv, 3, 0),
+        bitAnd(counter, cs_u32_mask()), bitAnd(shr(counter, 32), cs_u32_mask()), blen, flags,
+    ];
+    local looped = loop {
+        initial r = 0;
+        initial st = st0;
+        initial mw = bw;
+        while r < 7;
+        st' = cs_b3_round(st, mw);
+        mw' = if r < 6 { cs_b3_permute(mw) } else { mw };
+        r' = r + 1;
+    };
+    loop {
+        initial i = 0;
+        initial out = cs_fill_ints(8, 0);
+        while i < 8;
+        out' = cs_set(out, i, bitXor(cs_get(looped.st, i, 0), cs_get(looped.st, i + 8, 0)));
+        i' = i + 1;
+    }.out
+};
+
+local cs_b3_words(bs: [int], start: int, count: int) -> [int] = loop {
+    initial wi = 0;
+    initial out = cs_fill_ints(16, 0);
+    while wi < 16;
+    local base = wi * 4;
+    local b0 = if base < count { bitAnd(cs_get(bs, start + base, 0), 255) } else { 0 };
+    local b1 = if base + 1 < count { bitAnd(cs_get(bs, start + base + 1, 0), 255) } else { 0 };
+    local b2 = if base + 2 < count { bitAnd(cs_get(bs, start + base + 2, 0), 255) } else { 0 };
+    local b3 = if base + 3 < count { bitAnd(cs_get(bs, start + base + 3, 0), 255) } else { 0 };
+    out' = cs_set(out, wi, bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))));
+    wi' = wi + 1;
+}.out;
+
+// Full single-chunk and multi-chunk Merkle-tree BLAKE3-256 returning 8 `u32` words.
+dist_blake3_u8(msg: [int]) -> [int] = {
+    local iv = cs_b3_iv();
+    local total = msg.len;
+    if total <= 1024 {
+        local nblk = if total == 0 { 1 } else { (total + 63) div 64 };
+        loop {
+            initial bi = 0;
+            initial cv = iv;
+            while bi < nblk;
+            local off = bi * 64;
+            local blen = if total == 0 { 0 } else { min(64, total - off) };
+            local f1 = if bi == 0 { 1 } else { 0 };
+            local f2 = if bi + 1 == nblk { bitOr(bitOr(f1, 2), 8) } else { f1 };
+            cv' = cs_b3_compress(cv, cs_b3_words(msg, off, blen), 0, blen, f2);
+            bi' = bi + 1;
+        }.cv
+    } else {
+        local nchk = (total + 1023) div 1024;
+        local st = loop {
+            initial ci = 0;
+            initial stk: [[int]] = [];
+            while ci < nchk;
+            local c_off = ci * 1024;
+            local c_len = min(1024, total - c_off);
+            local nblk = (c_len + 63) div 64;
+            local c_cv = loop {
+                initial bi = 0;
+                initial cv = iv;
+                while bi < nblk;
+                local boff = c_off + bi * 64;
+                local blen = min(64, (c_off + c_len) - boff);
+                local f1 = if bi == 0 { 1 } else { 0 };
+                local f2 = if bi + 1 == nblk { bitOr(f1, 2) } else { f1 };
+                cv' = cs_b3_compress(cv, cs_b3_words(msg, boff, blen), ci, blen, f2);
+                bi' = bi + 1;
+            }.cv;
+            local nxt_stk = if ci + 1 == nchk {
+                stk.push(c_cv)
+            } else {
+                local r = loop {
+                    initial cur = c_cv;
+                    initial tc = ci + 1;
+                    initial s = stk;
+                    while (tc mod 2) == 0 && s.len > 0;
+                    local top = s.len - 1;
+                    local left = s[top] else #outOfBounds -> iv;
+                    cur' = cs_b3_compress(iv, left.concat(cur), 0, 64, 4);
+                    s' = s.slice(0, top);
+                    tc' = tc div 2;
+                };
+                r.s.push(r.cur)
+            };
+            stk' = nxt_stk;
+            ci' = ci + 1;
+        };
+        local fstk = st.stk;
+        local r0 = fstk[fstk.len - 1] else #outOfBounds -> iv;
+        loop {
+            initial idx = fstk.len - 2;
+            initial right = r0;
+            while idx >= 0;
+            local left = fstk[idx] else #outOfBounds -> iv;
+            local fl = if idx == 0 { 12 } else { 4 };
+            right' = cs_b3_compress(iv, left.concat(right), 0, 64, fl);
+            idx' = idx - 1;
+        }.right
+    }
+};
+
+dist_blake3_eq(a: [int], b: [int]) -> bool =
+    a.len == 8 && b.len == 8 && loop {
+        initial i = 0;
+        initial eq = true;
+        while i < 8 && eq;
+        eq' = cs_get(a, i, -1) == cs_get(b, i, -2);
+        i' = i + 1;
+    }.eq;
+
+// --- Phase 1 (`WantHashes`): O(V + E) Transitive Missing-Hash Diff ---
+
+// Given a CSR closure dependency graph `(node_hashes, dep_offsets, dep_targets)`,
+// requested `root_ids`, and the worker's already-cached `worker_have_hashes`,
+// returns the exact ordered list of missing transitive closure IDs in O(V + E)
+// using a flat stack buffer (0 bytes shipped on a warm worker hit).
+ship_want_missing_ids(
+    root_ids: [int],
+    node_hashes: [int],
+    dep_offsets: [int],
+    dep_targets: [int],
+    worker_have_hashes: [int],
+) -> [int] = {
+    local n = node_hashes.len;
+    if n == 0 || root_ids.len == 0 || dep_offsets.len < n + 1 {
+        []
+    } else {
+        local have = loop {
+            initial i = 0;
+            initial m: int ->? bool = Map();
+            while i < worker_have_hashes.len;
+            m' = m.set(cs_get(worker_have_hashes, i, 0), true);
+            i' = i + 1;
+        }.m;
+        local init_st = loop {
+            initial i = 0;
+            initial stk = cs_fill_ints(n, 0);
+            initial top = 0;
+            initial vis = cs_fill_bools(n, false);
+            while i < root_ids.len;
+            local r = cs_get(root_ids, i, -1);
+            local ok = r >= 0 && r < n && !cs_get_b(vis, r, true);
+            local rh = if ok { cs_get(node_hashes, r, 0) } else { 0 };
+            local is_have = ok && match have.get(rh) { #notFound -> false, v -> v };
+            local push_r = ok && !is_have;
+            stk' = if push_r { cs_set(stk, top, r) } else { stk };
+            top' = if push_r { top + 1 } else { top };
+            vis' = if ok { cs_set_b(vis, r, true) } else { vis };
+            i' = i + 1;
+        };
+        loop {
+            initial stk = init_st.stk;
+            initial top = init_st.top;
+            initial vis = init_st.vis;
+            initial missing: [int] = [];
+            while top > 0;
+            local u = cs_get(stk, top - 1, -1);
+            local lo = cs_get(dep_offsets, u, 0);
+            local hi = cs_get(dep_offsets, u + 1, lo);
+            local pushed = loop {
+                initial ei = lo;
+                initial s = stk;
+                initial t = top - 1;
+                initial v_arr = vis;
+                while ei < hi;
+                local dst = cs_get(dep_targets, ei, -1);
+                local ok = dst >= 0 && dst < n && !cs_get_b(v_arr, dst, true);
+                local dh = if ok { cs_get(node_hashes, dst, 0) } else { 0 };
+                local has_it = ok && match have.get(dh) { #notFound -> false, v -> v };
+                local push_d = ok && !has_it;
+                s' = if push_d { cs_set(s, t, dst) } else { s };
+                t' = if push_d { t + 1 } else { t };
+                v_arr' = if ok { cs_set_b(v_arr, dst, true) } else { v_arr };
+                ei' = ei + 1;
+            };
+            stk' = pushed.s;
+            top' = pushed.t;
+            vis' = pushed.v_arr;
+            missing' = missing.push(u);
+        }.missing
+    }
+};
+
+// --- Phase 2 (`ShipClosures`): Canonical `codec_bin` Wire Framing & Anti-OOM Decode ---
+
+local push_u32_le(buf: [int], v: int) -> [int] = {
+    local u = bitAnd(v, cs_u32_mask());
+    buf.push(bitAnd(u, 255))
+        .push(bitAnd(shr(u, 8), 255))
+        .push(bitAnd(shr(u, 16), 255))
+        .push(bitAnd(shr(u, 24), 255))
+};
+
+local read_u32_le(bs: [int], off: int) -> int = {
+    local b0 = bitAnd(cs_get(bs, off, 0), 255);
+    local b1 = bitAnd(cs_get(bs, off + 1, 0), 255);
+    local b2 = bitAnd(cs_get(bs, off + 2, 0), 255);
+    local b3 = bitAnd(cs_get(bs, off + 3, 0), 255);
+    bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+};
+
+// Zigzag encodes signed integers for portable `u32` wire serialization.
+ship_zigzag_encode(x: int) -> int = if x >= 0 { x * 2 } else { (-x) * 2 - 1 };
+ship_zigzag_decode(u: int) -> int = if (u mod 2) == 0 { u div 2 } else { -((u + 1) div 2) };
+
+struct DecodedClosureFrame {
+    claimed_hash: [int],
+    payload_bytes: [int],
+    grant_mask: int,
+    is_cryptosafe: bool,
+    has_secret: bool,
+    target_hint: int,
+    node_count: int,
+    result_node: int,
+    cert_kind: int,
+    node_ops: [int],
+    node_reprs: [int],
+    node_in0: [int],
+    node_in1: [int],
+    cert_words: [int],
+}
+
+// Encodes canonical `codec_bin` ZIR closure payload + 44-byte BLAKE3-256 header.
+ship_encode_closure_frame(
+    grant_mask: int,
+    is_cryptosafe: bool,
+    has_secret: bool,
+    target_hint: int,
+    result_node: int,
+    node_ops: [int],
+    node_reprs: [int],
+    node_in0: [int],
+    node_in1: [int],
+    cert_kind: int,
+    cert_words: [int],
+) -> [int] = {
+    local n = node_ops.len;
+    local flags = bitOr(if is_cryptosafe { 1 } else { 0 }, if has_secret { 2 } else { 0 });
+    local p0 = push_u32_le(
+        push_u32_le(
+            push_u32_le(
+                push_u32_le(
+                    push_u32_le(push_u32_le(push_u32_le([], grant_mask), flags), target_hint),
+                    n,
+                ),
+                result_node,
+            ),
+            cert_kind,
+        ),
+        cert_words.len,
+    );
+    local p1 = loop {
+        initial i = 0;
+        initial out = p0;
+        while i < n;
+        local e0 = ship_zigzag_encode(cs_get(node_in0, i, -1));
+        local e1 = ship_zigzag_encode(cs_get(node_in1, i, -1));
+        out' = push_u32_le(push_u32_le(push_u32_le(push_u32_le(out, cs_get(node_ops, i, 0)), cs_get(node_reprs, i, 0)), e0), e1);
+        i' = i + 1;
+    }.out;
+    local payload = loop {
+        initial i = 0;
+        initial out = p1;
+        while i < cert_words.len;
+        out' = push_u32_le(out, ship_zigzag_encode(cs_get(cert_words, i, 0)));
+        i' = i + 1;
+    }.out;
+    local digest = dist_blake3_u8(payload);
+    local h0 = push_u32_le([90, 69, 68, 67], 1);
+    local h1 = loop {
+        initial wi = 0;
+        initial out = h0;
+        while wi < 8;
+        out' = push_u32_le(out, cs_get(digest, wi, 0));
+        wi' = wi + 1;
+    }.out;
+    push_u32_le(h1, payload.len).concat(payload)
+};
+
+// Check 1 pre-decode framing & BLAKE3-256 content-hash verification: catches
+// outer corruption (`#corruptClosure`) and any single-bit payload/hash tamper
+// (`#hashMismatch`) before inner payload parsing.
+ship_verify_frame_hash(frame: [int]) -> #ok | #corruptClosure | #hashMismatch =
+    if frame.len < 44 || frame.len > 1048576 {
+        #corruptClosure
+    } else if cs_get(frame, 0, 0) != 90
+        || cs_get(frame, 1, 0) != 69
+        || cs_get(frame, 2, 0) != 68
+        || cs_get(frame, 3, 0) != 67
+        || read_u32_le(frame, 4) != 1
+    {
+        #corruptClosure
+    } else {
+        local plen = read_u32_le(frame, 40);
+        if 44 + plen != frame.len {
+            #corruptClosure
+        } else {
+            local claimed = loop {
+                initial wi = 0;
+                initial out: [int] = [];
+                while wi < 8;
+                out' = out.push(read_u32_le(frame, 8 + wi * 4));
+                wi' = wi + 1;
+            }.out;
+            local actual = dist_blake3_u8(frame.slice(44, frame.len));
+            if dist_blake3_eq(actual, claimed) { #ok } else { #hashMismatch }
+        }
+    };
+
+// Decodes a `codec_bin` closure frame with strict magic/version, exact length,
+// zero trailing bytes, and anti-OOM caps (`<= 1 MiB`, `<= 65,536` nodes/cert words).
+ship_decode_closure_frame(frame: [int]) -> DecodedClosureFrame | #corruptClosure =
+    if frame.len < 72 || frame.len > 1048576 {
+        #corruptClosure
+    } else if cs_get(frame, 0, 0) != 90
+        || cs_get(frame, 1, 0) != 69
+        || cs_get(frame, 2, 0) != 68
+        || cs_get(frame, 3, 0) != 67
+        || read_u32_le(frame, 4) != 1
+    {
+        #corruptClosure
+    } else {
+        local plen = read_u32_le(frame, 40);
+        if plen < 28 || 44 + plen != frame.len {
+            #corruptClosure
+        } else {
+            local grant_mask = read_u32_le(frame, 44);
+            local flags = read_u32_le(frame, 48);
+            local target_hint = read_u32_le(frame, 52);
+            local n = read_u32_le(frame, 56);
+            local res_node = read_u32_le(frame, 60);
+            local cert_kind = read_u32_le(frame, 64);
+            local cert_len = read_u32_le(frame, 68);
+            if n < 1 || n > 65536 || cert_len < 1 || cert_len > 65536 || 28 + n * 16 + cert_len * 4 != plen || flags > 3 {
+                #corruptClosure
+            } else {
+                local claimed = loop {
+                    initial wi = 0;
+                    initial out: [int] = [];
+                    while wi < 8;
+                    out' = out.push(read_u32_le(frame, 8 + wi * 4));
+                    wi' = wi + 1;
+                }.out;
+                local nodes = loop {
+                    initial i = 0;
+                    initial ops: [int] = [];
+                    initial reprs: [int] = [];
+                    initial in0: [int] = [];
+                    initial in1: [int] = [];
+                    while i < n;
+                    local off = 72 + i * 16;
+                    ops' = ops.push(read_u32_le(frame, off));
+                    reprs' = reprs.push(read_u32_le(frame, off + 4));
+                    in0' = in0.push(ship_zigzag_decode(read_u32_le(frame, off + 8)));
+                    in1' = in1.push(ship_zigzag_decode(read_u32_le(frame, off + 12)));
+                    i' = i + 1;
+                };
+                local c_base = 72 + n * 16;
+                local cws = loop {
+                    initial i = 0;
+                    initial out: [int] = [];
+                    while i < cert_len;
+                    out' = out.push(ship_zigzag_decode(read_u32_le(frame, c_base + i * 4)));
+                    i' = i + 1;
+                }.out;
+                DecodedClosureFrame(
+                    claimed_hash: claimed,
+                    payload_bytes: frame.slice(44, frame.len),
+                    grant_mask: grant_mask,
+                    is_cryptosafe: bitAnd(flags, 1) != 0,
+                    has_secret: bitAnd(flags, 2) != 0,
+                    target_hint: target_hint,
+                    node_count: n,
+                    result_node: res_node,
+                    cert_kind: cert_kind,
+                    node_ops: nodes.ops,
+                    node_reprs: nodes.reprs,
+                    node_in0: nodes.in0,
+                    node_in1: nodes.in1,
+                    cert_words: cws,
+                )
+            }
+        }
+    };

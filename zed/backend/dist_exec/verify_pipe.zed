@@ -1,0 +1,398 @@
+// Fail-closed 5-check pre-execution ZIR closure verification pipeline
+// (`zed/backend/dist_exec/verify_pipe.zed`, `design/05-04 §4.4`):
+//   1. BLAKE3-256 content-hash match (`#hashMismatch`)
+//   2. `codec_bin` payload framing & anti-OOM bounds (`#corruptClosure`)
+//   3. `validate_module` DAG acyclicity + Perceus `rc_verify` balance (`#invalidZirOrRc`)
+//   4. `TraceOrderCert` Tier-1 pointstamp ranks & Tier-2/3 hyperplane causality (`#invalidTraceOrder`)
+//   5. Capability grant subset check (`#grantEscalationDenied`) + `@cryptosafe`/`#secret`
+//      non-exportable guard for GPU & remote cluster targets (`#secretExportDenied`)
+
+local vp_get(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
+local vp_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+local vp_get_b(xs: [bool], i: int, def: bool) -> bool = xs[i] else #outOfBounds -> def;
+local vp_set_b(xs: [bool], i: int, v: bool) -> [bool] = xs.set(i, v) else #outOfBounds -> xs;
+
+local vp_fill_ints(n: int, v: int) -> [int] = loop {
+    initial i = 0;
+    initial out: [int] = [];
+    while i < n;
+    out' = out.push(v);
+    i' = i + 1;
+}.out;
+
+local vp_fill_bools(n: int, v: bool) -> [bool] = loop {
+    initial i = 0;
+    initial out: [bool] = [];
+    while i < n;
+    out' = out.push(v);
+    i' = i + 1;
+}.out;
+
+type VerifyClosureError =
+    #hashMismatch
+    | #corruptClosure
+    | #invalidZirOrRc
+    | #invalidTraceOrder
+    | #grantEscalationDenied
+    | #secretExportDenied;
+
+struct VerifiedClosure {
+    local _tag: #verifiedClosure = #verifiedClosure,
+    hash_w0: int,
+    hash_words: [int],
+    node_count: int,
+    result_node: int,
+    grant_mask: int,
+    cert_kind: int,
+    is_cryptosafe: bool,
+    has_secret: bool,
+    target_id: int,
+}
+
+// Target profile classification matching `zed/backend/mlir_llvm/targets.zed`:
+// 1..=4 CPU, 5..=6 Wasm, 7..=8 MCU, 9 HDL, 10..=13 GPU, 14 remote `#cluster`.
+verify_target_is_valid(target_id: int) -> bool = target_id >= 1 && target_id <= 14;
+verify_target_is_remote_or_gpu(target_id: int) -> bool = target_id >= 10 && target_id <= 14;
+
+// --- Check 1: BLAKE3-256 Content-Hash Match ---
+
+verify_hash_words(actual_hash: [int], claimed_hash: [int]) -> #ok | #hashMismatch =
+    if actual_hash.len != 8 || claimed_hash.len != 8 {
+        #hashMismatch
+    } else {
+        local eq = loop {
+            initial i = 0;
+            initial ok = true;
+            while i < 8 && ok;
+            ok' = vp_get(actual_hash, i, -1) == vp_get(claimed_hash, i, -2);
+            i' = i + 1;
+        }.ok;
+        if eq { #ok } else { #hashMismatch }
+    };
+
+// --- Check 2: Anti-OOM Structural Bounds on Decoded Payload ---
+
+verify_wire_bounds(
+    node_count: int,
+    cert_len: int,
+    payload_len: int,
+    ops_len: int,
+    reprs_len: int,
+    in0_len: int,
+    in1_len: int,
+) -> #ok | #corruptClosure =
+    if node_count < 1
+        || node_count > 65536
+        || cert_len < 1
+        || cert_len > 65536
+        || payload_len < 28
+        || payload_len > 1048576
+        || ops_len != node_count
+        || reprs_len != node_count
+        || in0_len != node_count
+        || in1_len != node_count
+        || 28 + node_count * 16 + cert_len * 4 != payload_len
+    {
+        #corruptClosure
+    } else {
+        #ok
+    };
+
+// --- Check 3: ZIR DAG Acyclicity & Exact Perceus RC Balance ---
+// Opcodes:
+//   0 = ConstScalar (repr 0, -1, -1)
+//   1 = AddScalar   (repr 0, scalar in0 < i, scalar in1 < i)
+//   2 = MulScalar   (repr 0, scalar in0 < i, scalar in1 < i)
+//   3 = AllocHeap   (repr 1, -1, -1)              -> rc[i] = 1
+//   4 = DupHeap     (repr 1, live heap in0 < i)   -> rc[in0] += 1
+//   5 = UseBorrow   (repr 0, live heap in0 < i)   -> rc unchanged
+//   6 = UseConsume  (repr 0, live heap in0 < i)   -> rc[in0] -= 1
+//   7 = DropHeap    (repr 0, live heap in0 < i)   -> rc[in0] -= 1
+//   8 = ReuseHeap   (repr 1, unique heap rc == 1) -> rc[in0] = 0, rc[i] = 1
+//   9 = ReturnNode  (repr 0|1, in0 < i)           -> transfers heap rc -= 1 or checks scalar
+
+verify_zir_and_rc(
+    node_ops: [int],
+    node_reprs: [int],
+    node_in0: [int],
+    node_in1: [int],
+    result_node: int,
+) -> #ok | #invalidZirOrRc = {
+    local n = node_ops.len;
+    if n < 1
+        || node_reprs.len != n
+        || node_in0.len != n
+        || node_in1.len != n
+        || result_node < 0
+        || result_node >= n
+    {
+        #invalidZirOrRc
+    } else {
+        local st = loop {
+            initial i = 0;
+            initial ok = true;
+            initial is_heap = vp_fill_bools(n, false);
+            initial rc = vp_fill_ints(n, 0);
+            initial live_total = 0;
+            while i < n && ok;
+            local op = vp_get(node_ops, i, -1);
+            local rep = vp_get(node_reprs, i, -1);
+            local a = vp_get(node_in0, i, -2);
+            local b = vp_get(node_in1, i, -2);
+            local a_valid = a >= 0 && a < i;
+            local b_valid = b >= 0 && b < i;
+            local a_heap = a_valid && vp_get_b(is_heap, a, false);
+            local b_heap = b_valid && vp_get_b(is_heap, b, false);
+            local a_rc = if a_valid { vp_get(rc, a, 0) } else { 0 };
+            local step_ok = if op == 0 {
+                rep == 0 && a == -1 && b == -1
+            } else if op == 1 || op == 2 {
+                rep == 0 && a_valid && b_valid && !a_heap && !b_heap
+            } else if op == 3 {
+                rep == 1 && a == -1 && b == -1
+            } else if op == 4 {
+                rep == 1 && a_heap && a_rc > 0 && b == -1
+            } else if op == 5 || op == 6 || op == 7 {
+                rep == 0 && a_heap && a_rc > 0 && b == -1
+            } else if op == 8 {
+                rep == 1 && a_heap && a_rc == 1 && b == -1
+            } else if op == 9 {
+                b == -1 && a_valid && ((rep == 0 && !a_heap) || (rep == 1 && a_heap && a_rc > 0))
+            } else {
+                false
+            };
+            local next_heap = if step_ok && (op == 3 || op == 8) {
+                vp_set_b(is_heap, i, true)
+            } else {
+                is_heap
+            };
+            local next_rc = if !step_ok {
+                rc
+            } else if op == 3 {
+                vp_set(rc, i, 1)
+            } else if op == 4 {
+                vp_set(rc, a, a_rc + 1)
+            } else if op == 6 || op == 7 || (op == 9 && rep == 1) {
+                vp_set(rc, a, a_rc - 1)
+            } else if op == 8 {
+                vp_set(vp_set(rc, a, 0), i, 1)
+            } else {
+                rc
+            };
+            local next_live = if !step_ok {
+                live_total
+            } else if op == 3 || op == 4 {
+                live_total + 1
+            } else if op == 6 || op == 7 || (op == 9 && rep == 1) {
+                live_total - 1
+            } else {
+                live_total
+            };
+            ok' = step_ok;
+            is_heap' = next_heap;
+            rc' = next_rc;
+            live_total' = next_live;
+            i' = i + 1;
+        };
+        if !st.ok || st.live_total != 0 {
+            #invalidZirOrRc
+        } else {
+            local res_op = vp_get(node_ops, result_node, -1);
+            local res_is_heap = vp_get_b(st.is_heap, result_node, false);
+            local zero_leaks = loop {
+                initial j = 0;
+                initial clean = true;
+                while j < n && clean;
+                clean' = vp_get(st.rc, j, -1) == 0;
+                j' = j + 1;
+            }.clean;
+            if zero_leaks && (res_op == 9 || !res_is_heap) {
+                #ok
+            } else {
+                #invalidZirOrRc
+            }
+        }
+    }
+};
+
+// --- Check 4: `TraceOrderCert` Tier-1 Ranks & Tier-2/3 Hyperplane Verification ---
+
+local vp_verify_tier1_cert(cw: [int]) -> #ok | #invalidTraceOrder =
+    if cw.len < 2 {
+        #invalidTraceOrder
+    } else {
+        local vc = vp_get(cw, 0, -1);
+        local ec = vp_get(cw, 1, -1);
+        if vc < 1 || ec < 0 || 2 + vc * 2 + ec * 2 != cw.len {
+            #invalidTraceOrder
+        } else {
+            local verts_ok = loop {
+                initial i = 0;
+                initial ok = true;
+                while i < vc && ok;
+                local ep = vp_get(cw, 2 + i * 2, -1);
+                local stp = vp_get(cw, 2 + i * 2 + 1, -1);
+                ok' = ep >= 0 && stp >= 0;
+                i' = i + 1;
+            }.ok;
+            if !verts_ok {
+                #invalidTraceOrder
+            } else {
+                local ebase = 2 + vc * 2;
+                local edges_ok = loop {
+                    initial e = 0;
+                    initial ok = true;
+                    while e < ec && ok;
+                    local u = vp_get(cw, ebase + e * 2, -1);
+                    local v = vp_get(cw, ebase + e * 2 + 1, -1);
+                    local in_range = u >= 0 && u < vc && v >= 0 && v < vc && u != v;
+                    local ordered = if in_range {
+                        local eu = vp_get(cw, 2 + u * 2, -1);
+                        local su = vp_get(cw, 2 + u * 2 + 1, -1);
+                        local ev = vp_get(cw, 2 + v * 2, -1);
+                        local sv = vp_get(cw, 2 + v * 2 + 1, -1);
+                        eu < ev || (eu == ev && su < sv)
+                    } else {
+                        false
+                    };
+                    ok' = ordered;
+                    e' = e + 1;
+                }.ok;
+                if edges_ok { #ok } else { #invalidTraceOrder }
+            }
+        }
+    };
+
+local vp_verify_hyperplane_cert(cw: [int]) -> #ok | #invalidTraceOrder =
+    if cw.len < 2 {
+        #invalidTraceOrder
+    } else {
+        local dim = vp_get(cw, 0, -1);
+        local ndep = vp_get(cw, 1, -1);
+        if dim < 1 || dim > 8 || ndep < 1 || 2 + dim + ndep * dim != cw.len {
+            #invalidTraceOrder
+        } else {
+            local nonzero_w = loop {
+                initial j = 0;
+                initial any_nz = false;
+                while j < dim && !any_nz;
+                any_nz' = vp_get(cw, 2 + j, 0) != 0;
+                j' = j + 1;
+            }.any_nz;
+            if !nonzero_w {
+                #invalidTraceOrder
+            } else {
+                local dbase = 2 + dim;
+                local deps_ok = loop {
+                    initial k = 0;
+                    initial ok = true;
+                    while k < ndep && ok;
+                    local dot = loop {
+                        initial j = 0;
+                        initial acc = 0;
+                        while j < dim;
+                        local wj = vp_get(cw, 2 + j, 0);
+                        local dj = vp_get(cw, dbase + k * dim + j, 0);
+                        acc' = acc + wj * dj;
+                        j' = j + 1;
+                    }.acc;
+                    ok' = dot >= 1;
+                    k' = k + 1;
+                }.ok;
+                if deps_ok { #ok } else { #invalidTraceOrder }
+            }
+        }
+    };
+
+verify_trace_order_cert(cert_kind: int, cert_words: [int]) -> #ok | #invalidTraceOrder =
+    if cert_kind == 1 {
+        vp_verify_tier1_cert(cert_words)
+    } else if cert_kind == 2 {
+        vp_verify_hyperplane_cert(cert_words)
+    } else {
+        #invalidTraceOrder
+    };
+
+// --- Check 5: Capability Grant Subset & `@cryptosafe`/`#secret` Non-Export Guard ---
+
+verify_grants_and_secrecy(
+    grant_mask: int,
+    worker_allowed_caps: int,
+    is_cryptosafe: bool,
+    has_secret: bool,
+    target_id: int,
+) -> #ok | #grantEscalationDenied | #secretExportDenied =
+    if !verify_target_is_valid(target_id)
+        || grant_mask < 0
+        || grant_mask > 63
+        || worker_allowed_caps < 0
+        || worker_allowed_caps > 63
+        || bitAnd(grant_mask, worker_allowed_caps) != grant_mask
+    {
+        #grantEscalationDenied
+    } else if (is_cryptosafe || has_secret) && verify_target_is_remote_or_gpu(target_id) {
+        #secretExportDenied
+    } else {
+        #ok
+    };
+
+// --- Full Fail-Closed 5-Check Pipeline Over Decoded Closure ---
+
+verify_decoded_closure(
+    actual_hash: [int],
+    claimed_hash: [int],
+    payload_len: int,
+    grant_mask: int,
+    worker_allowed_caps: int,
+    is_cryptosafe: bool,
+    has_secret: bool,
+    target_id: int,
+    result_node: int,
+    node_ops: [int],
+    node_reprs: [int],
+    node_in0: [int],
+    node_in1: [int],
+    cert_kind: int,
+    cert_words: [int],
+) -> VerifiedClosure | VerifyClosureError =
+    match verify_hash_words(actual_hash, claimed_hash) {
+        #hashMismatch -> #hashMismatch,
+        #ok -> match verify_wire_bounds(
+            node_ops.len,
+            cert_words.len,
+            payload_len,
+            node_ops.len,
+            node_reprs.len,
+            node_in0.len,
+            node_in1.len,
+        ) {
+            #corruptClosure -> #corruptClosure,
+            #ok -> match verify_zir_and_rc(node_ops, node_reprs, node_in0, node_in1, result_node) {
+                #invalidZirOrRc -> #invalidZirOrRc,
+                #ok -> match verify_trace_order_cert(cert_kind, cert_words) {
+                    #invalidTraceOrder -> #invalidTraceOrder,
+                    #ok -> match verify_grants_and_secrecy(
+                        grant_mask,
+                        worker_allowed_caps,
+                        is_cryptosafe,
+                        has_secret,
+                        target_id,
+                    ) {
+                        #grantEscalationDenied -> #grantEscalationDenied,
+                        #secretExportDenied -> #secretExportDenied,
+                        #ok -> VerifiedClosure(
+                            hash_w0: vp_get(actual_hash, 0, 0),
+                            hash_words: actual_hash,
+                            node_count: node_ops.len,
+                            result_node: result_node,
+                            grant_mask: grant_mask,
+                            cert_kind: cert_kind,
+                            is_cryptosafe: is_cryptosafe,
+                            has_secret: has_secret,
+                            target_id: target_id,
+                        ),
+                    },
+                },
+            },
+        },
+    };

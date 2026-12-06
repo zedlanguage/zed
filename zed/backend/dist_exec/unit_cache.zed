@@ -1,0 +1,349 @@
+// Content-addressed local native/GPU `UnitImage` cache
+// (`zed/backend/dist_exec/unit_cache.zed`, `design/05-04 §4.4`):
+// - Keyed by `(closure_hash, target_profile_id, rt_abi_hash)` with exact 3-field
+//   structural equality inside buckets (zero hash-collision false hits)
+// - Deterministic explicit GC (`unit_cache_gc_retain`, zero heuristic LRU)
+// - Flat open-addressed O(1) zero-allocation lookup over pre-built power-of-2
+//   tables (`0 -> 0 B` `ExpectZero` on warm workers)
+
+// --- Unboxed 42-Bit Deterministic Key Digest ---
+
+local uc_mask42() -> int = 4398046511103;
+local uc_prime() -> int = 1000003;
+
+local uc_mix(st: int, val: int) -> int =
+    bitAnd(bitXor(bitAnd(st, uc_mask42()), bitAnd(val, uc_mask42())) * uc_prime() + 1469598103, uc_mask42());
+
+// --- UnitImage Cache Key, Handle & Bucketed Cache ---
+
+struct UnitCacheKey {
+    closure_hash: int,
+    target_profile_id: int,
+    rt_abi_hash: int,
+}
+
+unit_cache_key_eq(a: UnitCacheKey, b: UnitCacheKey) -> bool =
+    a.closure_hash == b.closure_hash
+        && a.target_profile_id == b.target_profile_id
+        && a.rt_abi_hash == b.rt_abi_hash;
+
+unit_cache_key_digest(k: UnitCacheKey) -> int = {
+    local h0 = uc_mix(2199023255579, k.closure_hash);
+    local h1 = uc_mix(h0, k.target_profile_id);
+    uc_mix(h1, k.rt_abi_hash)
+};
+
+struct UnitImageHandle {
+    image_id: int,
+    key: UnitCacheKey,
+    code_bytes: int,
+    entry_offset: int,
+    grant_mask: int,
+    live: bool,
+}
+
+type UnitLookupResult =
+    #hit(image_id: int, code_bytes: int, entry_offset: int, grant_mask: int)
+    | #miss;
+
+struct UnitImageCache {
+    local _tag: #unitImageCache = #unitImageCache,
+    entries: [UnitImageHandle],
+    buckets: int ->? [int],
+    hits: int,
+    misses: int,
+    evictions: int,
+}
+
+local empty_unit_handles() -> [UnitImageHandle] = [];
+
+local dummy_unit_handle() -> UnitImageHandle = UnitImageHandle(
+    image_id: -1,
+    key: UnitCacheKey(closure_hash: 0, target_profile_id: 0, rt_abi_hash: 0),
+    code_bytes: 0,
+    entry_offset: 0,
+    grant_mask: 0,
+    live: false,
+);
+
+unit_cache_new() -> UnitImageCache = UnitImageCache(
+    entries: empty_unit_handles(),
+    buckets: Map(),
+    hits: 0,
+    misses: 0,
+    evictions: 0,
+);
+
+unit_cache_len(c: UnitImageCache) -> int = c.entries.len;
+
+local unit_bucket_find(entries: [UnitImageHandle], ids: [int], key: UnitCacheKey) -> int = loop {
+    initial i = 0;
+    initial found = -1;
+    while i < ids.len && found < 0;
+    local eid = ids[i] else #outOfBounds -> -1;
+    local matched = if eid >= 0 && eid < entries.len {
+        local ent = entries[eid] else #outOfBounds -> dummy_unit_handle();
+        ent.live && unit_cache_key_eq(ent.key, key)
+    } else {
+        false
+    };
+    found' = if matched { eid } else { -1 };
+    i' = i + 1;
+}.found;
+
+unit_cache_contains(c: UnitImageCache, key: UnitCacheKey) -> bool = {
+    local dg = unit_cache_key_digest(key);
+    match c.buckets.get(dg) {
+        #notFound -> false,
+        ids -> unit_bucket_find(c.entries, ids, key) >= 0,
+    }
+};
+
+// Exact 3-field collision-checked lookup.
+unit_cache_lookup(c: UnitImageCache, key: UnitCacheKey) -> (UnitImageCache, UnitLookupResult) = {
+    local dg = unit_cache_key_digest(key);
+    match c.buckets.get(dg) {
+        #notFound -> (c with { misses = c.misses + 1 }, #miss),
+        ids -> {
+            local eid = unit_bucket_find(c.entries, ids, key);
+            if eid < 0 {
+                (c with { misses = c.misses + 1 }, #miss)
+            } else {
+                local ent = c.entries[eid] else #outOfBounds -> dummy_unit_handle();
+                (
+                    c with { hits = c.hits + 1 },
+                    #hit(
+                        image_id: ent.image_id,
+                        code_bytes: ent.code_bytes,
+                        entry_offset: ent.entry_offset,
+                        grant_mask: ent.grant_mask,
+                    ),
+                )
+            }
+        },
+    }
+};
+
+// Installs a verified compiled `UnitImage` handle; fails closed on invalid
+// target profile (`1..=14`), non-positive code size, or negative entry offset.
+unit_cache_insert(
+    c: UnitImageCache,
+    key: UnitCacheKey,
+    code_bytes: int,
+    entry_offset: int,
+    grant_mask: int,
+) -> (UnitImageCache, int) | #invalidUnitImage =
+    if key.target_profile_id < 1
+        || key.target_profile_id > 14
+        || code_bytes <= 0
+        || entry_offset < 0
+        || entry_offset >= code_bytes
+        || grant_mask < 0
+        || grant_mask > 63
+    {
+        #invalidUnitImage
+    } else {
+        local dg = unit_cache_key_digest(key);
+        match c.buckets.get(dg) {
+            #notFound -> {
+                local eid = c.entries.len;
+                local ent = UnitImageHandle(
+                    image_id: eid,
+                    key: key,
+                    code_bytes: code_bytes,
+                    entry_offset: entry_offset,
+                    grant_mask: grant_mask,
+                    live: true,
+                );
+                local next = c with {
+                    entries = c.entries.push(ent),
+                    buckets = c.buckets.set(dg, [eid]),
+                };
+                (next, eid)
+            },
+            ids -> {
+                local existing = unit_bucket_find(c.entries, ids, key);
+                if existing >= 0 {
+                    local ent = UnitImageHandle(
+                        image_id: existing,
+                        key: key,
+                        code_bytes: code_bytes,
+                        entry_offset: entry_offset,
+                        grant_mask: grant_mask,
+                        live: true,
+                    );
+                    local next_entries = c.entries.set(existing, ent) else #outOfBounds -> c.entries;
+                    (c with { entries = next_entries }, existing)
+                } else {
+                    local eid = c.entries.len;
+                    local ent = UnitImageHandle(
+                        image_id: eid,
+                        key: key,
+                        code_bytes: code_bytes,
+                        entry_offset: entry_offset,
+                        grant_mask: grant_mask,
+                        live: true,
+                    );
+                    local next = c with {
+                        entries = c.entries.push(ent),
+                        buckets = c.buckets.set(dg, ids.push(eid)),
+                    };
+                    (next, eid)
+                }
+            },
+        }
+    };
+
+// Deterministic explicit GC (zero heuristic LRU): retains strictly entries
+// whose `closure_hash` appears in `retain_closure_hashes`.
+unit_cache_gc_retain(c: UnitImageCache, retain_closure_hashes: [int]) -> UnitImageCache = {
+    local keep_map = loop {
+        initial i = 0;
+        initial m: int ->? bool = Map();
+        while i < retain_closure_hashes.len;
+        local h = retain_closure_hashes[i] else #outOfBounds -> 0;
+        m' = m.set(h, true);
+        i' = i + 1;
+    }.m;
+    local st = loop {
+        initial i = 0;
+        initial out_entries = empty_unit_handles();
+        initial out_buckets: int ->? [int] = Map();
+        initial dropped = 0;
+        while i < c.entries.len;
+        local ent = c.entries[i] else #outOfBounds -> dummy_unit_handle();
+        local keep = ent.live && match keep_map.get(ent.key.closure_hash) { #notFound -> false, v -> v };
+        local dg = unit_cache_key_digest(ent.key);
+        local next_eid = out_entries.len;
+        out_entries' = if keep { out_entries.push(ent with { image_id = next_eid }) } else { out_entries };
+        out_buckets' = if keep {
+            match out_buckets.get(dg) {
+                #notFound -> out_buckets.set(dg, [next_eid]),
+                ids -> out_buckets.set(dg, ids.push(next_eid)),
+            }
+        } else {
+            out_buckets
+        };
+        dropped' = if keep { dropped } else { dropped + 1 };
+        i' = i + 1;
+    };
+    c with {
+        entries = st.out_entries,
+        buckets = st.out_buckets,
+        evictions = c.evictions + st.dropped,
+    }
+};
+
+// --- Flat Open-Addressed O(1) Zero-Allocation Warm-Worker Lookup Table ---
+
+local uc_fill_ints(n: int, v: int) -> [int] = loop {
+    initial i = 0;
+    initial out = [];
+    while i < n;
+    out' = out.push(v);
+    i' = i + 1;
+}.out;
+
+local uc_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) -> ([int], [int]) = {
+    local start = bitAnd(key, mask);
+    local st = loop {
+        initial slot = start;
+        initial steps = 0;
+        initial ks = keys;
+        initial vs = vals;
+        initial done = false;
+        while !done && steps < 32;
+        local cur = ks[slot] else #outOfBounds -> 0;
+        local place = cur == 0 || cur == key;
+        ks' = if place { ks.set(slot, key) else #outOfBounds -> ks } else { ks };
+        vs' = if place { vs.set(slot, val) else #outOfBounds -> vs } else { vs };
+        slot' = bitAnd(slot + 1, mask);
+        steps' = steps + 1;
+        done' = place;
+    };
+    (st.ks, st.vs)
+};
+
+local uc_flat_key_digest(closure_hash: int, target_profile_id: int, rt_abi_hash: int) -> int = {
+    local h0 = uc_mix(2199023255579, closure_hash);
+    local h1 = uc_mix(h0, target_profile_id);
+    uc_mix(h1, rt_abi_hash) + 1
+};
+
+// Builds a flat power-of-2 open-addressed `UnitImage` lookup table (`cap_pow2 = 2 * count`).
+unit_flat_table_build(cap_pow2: int, count: int) -> ([int], [int], int) = {
+    local cap = if cap_pow2 < 2 { 2 } else { cap_pow2 };
+    local mask = cap - 1;
+    local st = loop {
+        initial i = 0;
+        initial ks = uc_fill_ints(cap, 0);
+        initial vs = uc_fill_ints(cap, -1);
+        while i < count;
+        local k = uc_flat_key_digest(i + 1, 10, 9001);
+        local ins = uc_insert_slot(ks, vs, mask, k, i + 1);
+        ks' = ins[0];
+        vs' = ins[1];
+        i' = i + 1;
+    };
+    (st.ks, st.vs, mask)
+};
+
+local uc_probe_o1_step(
+    keys: [int],
+    vals: [int],
+    mask: int,
+    target: int,
+    slot: int,
+    steps: int,
+) -> int =
+    if steps >= 32 {
+        -1
+    } else {
+        local k = keys[slot] else #outOfBounds -> 0;
+        if k == 0 {
+            -1
+        } else if k == target {
+            vals[slot] else #outOfBounds -> -1
+        } else {
+            uc_probe_o1_step(keys, vals, mask, target, bitAnd(slot + 1, mask), steps + 1)
+        }
+    };
+
+// Pure tail-recursive O(1) zero-allocation warm `UnitImage` cache lookup.
+unit_flat_table_lookup_o1(
+    keys: [int],
+    vals: [int],
+    mask: int,
+    closure_hash: int,
+    target_profile_id: int,
+    rt_abi_hash: int,
+) -> int = {
+    local k = uc_flat_key_digest(closure_hash, target_profile_id, rt_abi_hash);
+    uc_probe_o1_step(keys, vals, mask, k, bitAnd(k, mask), 0)
+};
+
+local uc_probe_batch_o1(
+    keys: [int],
+    vals: [int],
+    mask: int,
+    count: int,
+    rem: int,
+    acc: int,
+) -> int =
+    if rem <= 0 {
+        acc
+    } else {
+        local idx = ((rem * 37) mod count) else #divByZero -> 0;
+        local v = unit_flat_table_lookup_o1(keys, vals, mask, idx + 1, 10, 9001);
+        uc_probe_batch_o1(keys, vals, mask, count, rem - 1, acc + v)
+    };
+
+// Executes 256 O(1) zero-allocation `UnitImage` lookups against a pre-built table
+// of `count` entries (`1,024 -> 8,192`).
+unit_cache_bench_o1_probe(keys: [int], vals: [int], mask: int, count: int) -> int =
+    uc_probe_batch_o1(keys, vals, mask, count, 256, 0);
+
+// Tuple-taking O(1) entry for zero-allocation warm-worker probing over a
+// pre-built `(keys, vals, mask)` handle.
+unit_cache_bench_o1_probe_tbl(tbl: ([int], [int], int), count: int) -> int =
+    uc_probe_batch_o1(tbl[0], tbl[1], tbl[2], count, 256, 0);

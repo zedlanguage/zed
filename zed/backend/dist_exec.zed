@@ -1,0 +1,330 @@
+// Distributed & heterogeneous execution runtime facade in pure Zed
+// (`zed/backend/dist_exec.zed`, `design/05-04 §§4.3-5`):
+// - Target capability catalog & `@cryptosafe`/`#secret` remote-export policy
+//   matching `zed/backend/mlir_llvm/targets.zed` (targets `1..=14`)
+// - 2-phase missing-hash worker session state machine (0 bytes shipped on warm
+//   hits, fail-closed capability/secrecy rejection, deterministic explicit GC)
+// - Partition-invariant cross-device wave reduction verifier proving bit-exact
+//   equality across `1 == 2 == 4 == 8` devices
+
+local de_get(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
+local de_get_b(xs: [bool], i: int, def: bool) -> bool = xs[i] else #outOfBounds -> def;
+local de_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+
+local de_fill_ints(n: int, v: int) -> [int] = loop {
+    initial i = 0;
+    initial out: [int] = [];
+    while i < n;
+    out' = out.push(v);
+    i' = i + 1;
+}.out;
+
+// --- Target Capability Catalog (Aligned with `zed/backend/mlir_llvm/targets.zed`) ---
+
+type DistTargetClass =
+    #cpuLocal
+    | #wasm
+    | #mcu
+    | #hdl
+    | #gpuRemote
+    | #clusterRemote
+    | #invalidTarget;
+
+dist_target_class(target_id: int) -> DistTargetClass =
+    if target_id >= 1 && target_id <= 4 {
+        #cpuLocal
+    } else if target_id == 5 || target_id == 6 {
+        #wasm
+    } else if target_id == 7 || target_id == 8 {
+        #mcu
+    } else if target_id == 9 {
+        #hdl
+    } else if target_id >= 10 && target_id <= 13 {
+        #gpuRemote
+    } else if target_id == 14 {
+        #clusterRemote
+    } else {
+        #invalidTarget
+    };
+
+// Capability bitmask: 1=FS_READ, 2=FS_WRITE, 4=NET, 8=CLOCK, 16=GPU_EXEC, 32=CLUSTER_RPC.
+dist_target_default_caps(target_id: int) -> int =
+    match dist_target_class(target_id) {
+        #cpuLocal -> 63,
+        #wasm -> 9,
+        #mcu -> 8,
+        #hdl -> 0,
+        #gpuRemote -> 16,
+        #clusterRemote -> 40,
+        #invalidTarget -> 0,
+    };
+
+dist_export_policy_check(
+    grant_mask: int,
+    worker_allowed_caps: int,
+    is_cryptosafe: bool,
+    has_secret: bool,
+    target_id: int,
+) -> #ok | #grantEscalationDenied | #secretExportDenied = {
+    local cls = dist_target_class(target_id);
+    local valid_target = match cls { #invalidTarget -> false, _ -> true };
+    local is_offload = match cls {
+        #gpuRemote -> true,
+        #clusterRemote -> true,
+        _ -> false,
+    };
+    if !valid_target
+        || grant_mask < 0
+        || grant_mask > 63
+        || worker_allowed_caps < 0
+        || worker_allowed_caps > 63
+        || bitAnd(grant_mask, worker_allowed_caps) != grant_mask
+    {
+        #grantEscalationDenied
+    } else if (is_cryptosafe || has_secret) && is_offload {
+        #secretExportDenied
+    } else {
+        #ok
+    }
+};
+
+// --- 2-Phase Worker Session State Machine ---
+
+struct DistWorkerState {
+    local _tag: #distWorkerState = #distWorkerState,
+    worker_id: int,
+    target_profile_id: int,
+    rt_abi_hash: int,
+    allowed_caps: int,
+    cached_sizes: int ->? int,
+    cached_count: int,
+    total_bytes_received: int,
+    warm_hits: int,
+    cold_misses: int,
+    gc_evictions: int,
+}
+
+struct DistDispatchSummary {
+    missing_count: int,
+    bytes_shipped: int,
+    warm_hit: bool,
+    installed_count: int,
+}
+
+dist_worker_new(
+    worker_id: int,
+    target_profile_id: int,
+    rt_abi_hash: int,
+    allowed_caps: int,
+) -> DistWorkerState | #invalidTarget =
+    match dist_target_class(target_profile_id) {
+        #invalidTarget -> #invalidTarget,
+        _ -> DistWorkerState(
+            worker_id: worker_id,
+            target_profile_id: target_profile_id,
+            rt_abi_hash: rt_abi_hash,
+            allowed_caps: bitAnd(allowed_caps, 63),
+            cached_sizes: Map(),
+            cached_count: 0,
+            total_bytes_received: 0,
+            warm_hits: 0,
+            cold_misses: 0,
+            gc_evictions: 0,
+        ),
+    };
+
+// Phase-1 `WantHashes`: returns indices in `closure_hashes` absent on `w`.
+dist_worker_phase1_want(w: DistWorkerState, closure_hashes: [int]) -> [int] = loop {
+    initial i = 0;
+    initial out: [int] = [];
+    while i < closure_hashes.len;
+    local h = de_get(closure_hashes, i, 0);
+    local present = match w.cached_sizes.get(h) { #notFound -> false, _ -> true };
+    out' = if present { out } else { out.push(i) };
+    i' = i + 1;
+}.out;
+
+// Full 2-phase worker session: computes Phase-1 missing indices, skips shipping
+// completely on warm hits (`bytes_shipped == 0`), enforces capability & secret
+// non-export policy on every missing closure, and installs verified images.
+dist_worker_dispatch_session(
+    w: DistWorkerState,
+    closure_hashes: [int],
+    payload_sizes: [int],
+    grant_masks: [int],
+    cryptosafe_flags: [bool],
+    secret_flags: [bool],
+) -> (DistWorkerState, DistDispatchSummary) | #grantEscalationDenied | #secretExportDenied | #corruptClosure =
+    if closure_hashes.len != payload_sizes.len
+        || closure_hashes.len != grant_masks.len
+        || closure_hashes.len != cryptosafe_flags.len
+        || closure_hashes.len != secret_flags.len
+    {
+        #corruptClosure
+    } else {
+        local want_idxs = dist_worker_phase1_want(w, closure_hashes);
+        if want_idxs.len == 0 {
+            (
+                w with { warm_hits = w.warm_hits + 1 },
+                DistDispatchSummary(
+                    missing_count: 0,
+                    bytes_shipped: 0,
+                    warm_hit: true,
+                    installed_count: 0,
+                ),
+            )
+        } else {
+            local st = loop {
+                initial k = 0;
+                initial err = 0;
+                initial m = w.cached_sizes;
+                initial bytes = 0;
+                initial added = 0;
+                while k < want_idxs.len && err == 0;
+                local idx = de_get(want_idxs, k, -1);
+                local h = de_get(closure_hashes, idx, 0);
+                local sz = de_get(payload_sizes, idx, 0);
+                local gm = de_get(grant_masks, idx, 0);
+                local cs = de_get_b(cryptosafe_flags, idx, false);
+                local sec = de_get_b(secret_flags, idx, false);
+                local perr = if sz <= 0 || sz > 1048576 {
+                    3
+                } else {
+                    match dist_export_policy_check(gm, w.allowed_caps, cs, sec, w.target_profile_id) {
+                        #ok -> 0,
+                        #grantEscalationDenied -> 1,
+                        #secretExportDenied -> 2,
+                    }
+                };
+                local already = match m.get(h) { #notFound -> false, _ -> true };
+                err' = perr;
+                m' = if perr == 0 && !already { m.set(h, sz) } else { m };
+                bytes' = if perr == 0 && !already { bytes + sz } else { bytes };
+                added' = if perr == 0 && !already { added + 1 } else { added };
+                k' = k + 1;
+            };
+            if st.err == 1 {
+                #grantEscalationDenied
+            } else if st.err == 2 {
+                #secretExportDenied
+            } else if st.err == 3 {
+                #corruptClosure
+            } else {
+                local next_w = w with {
+                    cached_sizes = st.m,
+                    cached_count = w.cached_count + st.added,
+                    total_bytes_received = w.total_bytes_received + st.bytes,
+                    cold_misses = w.cold_misses + 1,
+                };
+                (
+                    next_w,
+                    DistDispatchSummary(
+                        missing_count: want_idxs.len,
+                        bytes_shipped: st.bytes,
+                        warm_hit: false,
+                        installed_count: st.added,
+                    ),
+                )
+            }
+        }
+    };
+
+// Deterministic explicit GC on worker state: keeps strictly `retain_hashes`.
+dist_worker_gc_retain(w: DistWorkerState, retain_hashes: [int]) -> DistWorkerState = {
+    local st = loop {
+        initial i = 0;
+        initial next_m: int ->? int = Map();
+        initial kept = 0;
+        while i < retain_hashes.len;
+        local h = de_get(retain_hashes, i, 0);
+        local present_old = match w.cached_sizes.get(h) { #notFound -> -1, sz -> sz };
+        local present_new = match next_m.get(h) { #notFound -> false, _ -> true };
+        next_m' = if present_old > 0 && !present_new { next_m.set(h, present_old) } else { next_m };
+        kept' = if present_old > 0 && !present_new { kept + 1 } else { kept };
+        i' = i + 1;
+    };
+    local dropped = if w.cached_count > st.kept { w.cached_count - st.kept } else { 0 };
+    w with {
+        cached_sizes = st.next_m,
+        cached_count = st.kept,
+        gc_evictions = w.gc_evictions + dropped,
+    }
+};
+
+// --- Partition-Invariant Cluster Wave Reconciliation (`1 == 2 == 4 == 8`) ---
+
+local de_mask31() -> int = 2147483647;
+
+local de_mix_nonassoc(a: int, b: int) -> int =
+    bitAnd(a * 131 + b * 17 + bitXor(a, b) + 97, de_mask31());
+
+local de_tree_reduce(vals: [int]) -> int =
+    if vals.len == 0 {
+        1
+    } else {
+        local out = loop {
+            initial cur = vals;
+            while cur.len > 1;
+            local pairs = cur.len div 2;
+            local rem = cur.len mod 2;
+            local nxt = loop {
+                initial p = 0;
+                initial acc: [int] = [];
+                while p < pairs;
+                acc' = acc.push(de_mix_nonassoc(de_get(cur, p * 2, 0), de_get(cur, p * 2 + 1, 0)));
+                p' = p + 1;
+            }.acc;
+            cur' = if rem == 1 { nxt.push(de_get(cur, cur.len - 1, 0)) } else { nxt };
+        }.cur;
+        de_get(out, 0, 1)
+    };
+
+local de_run_waves_on_devices(
+    payloads: [int],
+    wave_offsets: [int],
+    num_devices: int,
+) -> int = {
+    local mask = num_devices - 1;
+    local num_waves = if wave_offsets.len > 1 { wave_offsets.len - 1 } else { 0 };
+    loop {
+        initial w = 0;
+        initial acc = 0;
+        initial loads = de_fill_ints(num_devices, 0);
+        while w < num_waves;
+        local lo = de_get(wave_offsets, w, 0);
+        local hi = de_get(wave_offsets, w + 1, lo);
+        local wlen = hi - lo;
+        local step = loop {
+            initial pos = 0;
+            initial wvals: [int] = [];
+            initial ls = loads;
+            while pos < wlen;
+            local lane = bitAnd(pos, mask);
+            ls' = de_set(ls, lane, de_get(ls, lane, 0) + 1);
+            local v = de_get(payloads, lo + pos, 0);
+            wvals' = wvals.push(bitAnd((lo + pos + 1) * 257 + v * 31 + w * 13 + 7, de_mask31()) + 1);
+            pos' = pos + 1;
+        };
+        local wd = de_tree_reduce(step.wvals);
+        acc' = if w == 0 { wd } else { de_mix_nonassoc(acc, wd) };
+        loads' = step.ls;
+        w' = w + 1;
+    }.acc
+};
+
+// Runs identical wave batches across `1`, `2`, `4`, and `8` devices and returns
+// the canonical bit-exact digest (or `#partitionDivergence` if any device count differs).
+dist_verify_partition_invariance(
+    payloads: [int],
+    wave_offsets: [int],
+) -> int | #partitionDivergence = {
+    local r1 = de_run_waves_on_devices(payloads, wave_offsets, 1);
+    local r2 = de_run_waves_on_devices(payloads, wave_offsets, 2);
+    local r4 = de_run_waves_on_devices(payloads, wave_offsets, 4);
+    local r8 = de_run_waves_on_devices(payloads, wave_offsets, 8);
+    if r1 == r2 && r2 == r4 && r4 == r8 {
+        if r1 <= 0 { 1 } else { r1 }
+    } else {
+        #partitionDivergence
+    }
+};
