@@ -1,0 +1,989 @@
+// Self-hosted Layer-3 staging engine (`R8-01/zed-l3`):
+// - Fact-level interleaved `CompileDag` scheduler with zero-duplication `peDirty` barrier
+// - Strictly iterative `O(V + E)` Tarjan Wait-SCC deadlock detector
+// - Iterative binding-time analysis (BTA) propagation with `@cryptosafe` & `#untrusted` isolation
+// - Memoized `mix` partial evaluator under explicit `StageLimits(max_work, max_mem)`
+
+// Node kind codes for `CompileDag`:
+//   0 = check, 1 = mix, 2 = spec, 3 = factWave
+// Binding-time lattice (monotone join = max):
+//   0 = static, 1 = dynamic, 2 = untrusted, 3 = secret
+// IR opcode codes for `mix_partial_eval`:
+//   0 = const, 1 = param, 2 = add, 3 = sub, 4 = mul, 5 = eq, 6 = lt
+
+struct StageLimits {
+    max_work: int,
+    max_mem: int,
+}
+
+struct CompileDagResult {
+    status: int,
+    settled_count: int,
+    wave_count: int,
+    max_check_runs: int,
+    dirty_propagated: int,
+    order_hash: int,
+}
+
+struct TarjanWaitResult {
+    scc_count: int,
+    deadlock_scc_count: int,
+    deadlock_nodes: int,
+    first_witness: int,
+}
+
+struct BtaResult {
+    bt_out: Vec(int),
+    spec_admitted: int,
+    blocked_secret: int,
+    blocked_untrusted: int,
+    dynamic_count: int,
+    digest: int,
+}
+
+struct MixResult {
+    status: int,
+    residual_nodes: int,
+    folded_nodes: int,
+    cache_hits: int,
+    work_used: int,
+    mem_used: int,
+    root_val: int,
+}
+
+local stg_get(v: Vec(int), idx: int, def: int) -> int =
+    v[idx] else #outOfBounds -> def;
+
+local stg_set(v: Vec(int), idx: int, val: int) -> Vec(int) =
+    v.set(idx, val) else #outOfBounds -> v;
+
+local stg_fill(n: int, val: int) -> Vec(int) =
+    loop i {
+        while i < n;
+        initial out: Vec(int) = [];
+        out' = out.push(val);
+    }.out;
+
+local stg_max(a: int, b: int) -> int = if a > b { a } else { b };
+
+local stg_min(a: int, b: int) -> int = if a < b { a } else { b };
+
+local stg_hash_mix(h: int, x: int) -> int =
+    (h * 1315423911 + x * 2654435761 + 17) mod 1000000007;
+
+// --- 1. Fact-level interleaved CompileDag scheduler + peDirty barrier ---
+
+struct DagRelaxStep {
+    indeg: Vec(int),
+    dirty: Vec(int),
+    queue: Vec(int),
+    next_wave: Vec(int),
+    dirty_prop: int,
+}
+
+local dag_compute_indeg(n: int, edge_dst: Vec(int)) -> Vec(int) = {
+    local m = edge_dst.len;
+    loop k {
+        while k < m;
+        initial indeg = stg_fill(n, 0);
+        local dst = stg_get(edge_dst, k, -1);
+        indeg' = if dst >= 0 && dst < n {
+            stg_set(indeg, dst, stg_get(indeg, dst, 0) + 1)
+        } else {
+            indeg
+        };
+    }.indeg
+};
+
+local dag_init_ready(n: int, indeg: Vec(int), kinds: Vec(int), dirty: Vec(int)) -> Vec(int) =
+    loop u {
+        while u < n;
+        initial q: Vec(int) = [];
+        local deg = stg_get(indeg, u, 1);
+        local kind = stg_get(kinds, u, 0);
+        local is_dirty = stg_get(dirty, u, 0);
+        // Priority wave 0 runs non-dirty or check/factWave barriers first.
+        q' = if deg == 0 && (is_dirty == 0 || kind == 0 || kind == 3) {
+            q.push(u)
+        } else {
+            q
+        };
+    }.q;
+
+local dag_init_deferred(n: int, indeg: Vec(int), kinds: Vec(int), dirty: Vec(int)) -> Vec(int) =
+    loop u {
+        while u < n;
+        initial q: Vec(int) = [];
+        local deg = stg_get(indeg, u, 1);
+        local kind = stg_get(kinds, u, 0);
+        local is_dirty = stg_get(dirty, u, 0);
+        q' = if deg == 0 && is_dirty != 0 && (kind == 1 || kind == 2) {
+            q.push(u)
+        } else {
+            q
+        };
+    }.q;
+
+local dag_relax_edges(
+    n: int,
+    u: int,
+    u_dirty: int,
+    edge_off: Vec(int),
+    edge_dst: Vec(int),
+    kinds: Vec(int),
+    indeg0: Vec(int),
+    dirty0: Vec(int),
+    queue0: Vec(int),
+    next_wave0: Vec(int),
+    dirty_prop0: int,
+) -> DagRelaxStep = {
+    local start = stg_get(edge_off, u, 0);
+    local end_i = stg_get(edge_off, u + 1, start);
+    local res = loop {
+        initial ei = start;
+        initial indeg = indeg0;
+        initial dirty = dirty0;
+        initial queue = queue0;
+        initial next_wave = next_wave0;
+        initial dirty_prop = dirty_prop0;
+        while ei < end_i;
+        local v = stg_get(edge_dst, ei, -1);
+        local valid_v = v >= 0 && v < n;
+        local prev_d = if valid_v { stg_get(dirty, v, 0) } else { 0 };
+        local new_d = if valid_v && u_dirty != 0 && prev_d == 0 { 1 } else { prev_d };
+        local prop_inc = if valid_v && u_dirty != 0 && prev_d == 0 { 1 } else { 0 };
+        local next_dirty = if valid_v { stg_set(dirty, v, new_d) } else { dirty };
+        local rem = if valid_v { stg_get(indeg, v, 1) - 1 } else { -1 };
+        local next_indeg = if valid_v { stg_set(indeg, v, rem) } else { indeg };
+        local vk = if valid_v { stg_get(kinds, v, 0) } else { 0 };
+        // `peDirty` barrier: dirty `mix`/`spec` nodes defer to the next quiescent wave.
+        local defer_v = valid_v && rem == 0 && new_d != 0 && (vk == 1 || vk == 2);
+        local ready_now = valid_v && rem == 0 && !defer_v;
+        ei' = ei + 1;
+        indeg' = next_indeg;
+        dirty' = next_dirty;
+        queue' = if ready_now { queue.push(v) } else { queue };
+        next_wave' = if defer_v { next_wave.push(v) } else { next_wave };
+        dirty_prop' = dirty_prop + prop_inc;
+    };
+    DagRelaxStep(
+        indeg: res.indeg,
+        dirty: res.dirty,
+        queue: res.queue,
+        next_wave: res.next_wave,
+        dirty_prop: res.dirty_prop,
+    )
+};
+
+// Schedules all `n` nodes in `O(V + E)` enforcing zero-duplication (`max_check_runs <= 1`)
+// and the `peDirty` wave barrier. Returns `status == 0` iff acyclic and fully settled,
+// or `status == -1` if a wait-SCC cycle prevented settlement.
+compile_dag_schedule(
+    n: int,
+    edge_off: Vec(int),
+    edge_dst: Vec(int),
+    kinds: Vec(int),
+    dirty_init: Vec(int),
+) -> CompileDagResult = {
+    local indeg0 = dag_compute_indeg(n, edge_dst);
+    local q0 = dag_init_ready(n, indeg0, kinds, dirty_init);
+    local nw0 = dag_init_deferred(n, indeg0, kinds, dirty_init);
+    local runs0 = stg_fill(n, 0);
+    local res = loop {
+        initial indeg = indeg0;
+        initial dirty = dirty_init;
+        initial runs = runs0;
+        initial queue = q0;
+        initial q_head = 0;
+        initial next_wave = nw0;
+        initial settled = 0;
+        initial waves = if q0.len > 0 || nw0.len > 0 { 1 } else { 0 };
+        initial max_runs = 0;
+        initial dirty_prop = 0;
+        initial ohash = 1;
+        while q_head < queue.len || next_wave.len > 0;
+        local step = if q_head < queue.len {
+            local u = stg_get(queue, q_head, -1);
+            local prev_r = stg_get(runs, u, 0);
+            local new_r = prev_r + 1;
+            local runs1 = stg_set(runs, u, new_r);
+            local ud = stg_get(dirty, u, 0);
+            local rel = dag_relax_edges(
+                n, u, ud, edge_off, edge_dst, kinds, indeg, dirty, queue, next_wave, dirty_prop,
+            );
+            {
+                indeg = rel.indeg;
+                dirty = rel.dirty;
+                runs = runs1;
+                queue = rel.queue;
+                q_head = q_head + 1;
+                next_wave = rel.next_wave;
+                settled = settled + 1;
+                waves = waves;
+                max_runs = stg_max(max_runs, new_r);
+                dirty_prop = rel.dirty_prop;
+                ohash = stg_hash_mix(ohash, u + 1);
+            }
+        } else {
+            local empty_nw: Vec(int) = [];
+            {
+                indeg = indeg;
+                dirty = dirty;
+                runs = runs;
+                queue = next_wave;
+                q_head = 0;
+                next_wave = empty_nw;
+                settled = settled;
+                waves = waves + 1;
+                max_runs = max_runs;
+                dirty_prop = dirty_prop;
+                ohash = ohash;
+            }
+        };
+        indeg' = step.indeg;
+        dirty' = step.dirty;
+        runs' = step.runs;
+        queue' = step.queue;
+        q_head' = step.q_head;
+        next_wave' = step.next_wave;
+        settled' = step.settled;
+        waves' = step.waves;
+        max_runs' = step.max_runs;
+        dirty_prop' = step.dirty_prop;
+        ohash' = step.ohash;
+    };
+    local st = if res.settled == n { 0 } else { -1 };
+    CompileDagResult(
+        status: st,
+        settled_count: res.settled,
+        wave_count: res.waves,
+        max_check_runs: res.max_runs,
+        dirty_propagated: res.dirty_prop,
+        order_hash: res.ohash,
+    )
+};
+
+// --- 2. Strictly iterative O(V + E) Tarjan Wait-SCC deadlock detector ---
+
+local tarjan_has_self_loop(u: int, edge_off: Vec(int), edge_dst: Vec(int)) -> bool = {
+    local start = stg_get(edge_off, u, 0);
+    local end_i = stg_get(edge_off, u + 1, start);
+    loop {
+        initial ei = start;
+        initial found = false;
+        while ei < end_i && !found;
+        local v = stg_get(edge_dst, ei, -1);
+        ei' = ei + 1;
+        found' = found || v == u;
+    }.found
+};
+
+struct TarjanPopOut {
+    tstack: Vec(int),
+    on_stack: Vec(int),
+    comp_size: int,
+    min_node: int,
+}
+
+local tarjan_pop_scc(root: int, tstack0: Vec(int), on_stack0: Vec(int)) -> TarjanPopOut = {
+    local res = loop {
+        initial ts = tstack0;
+        initial os = on_stack0;
+        initial sz = 0;
+        initial mn = root;
+        initial done = false;
+        while !done && ts.len > 0;
+        local top = stg_get(ts, ts.len - 1, -1);
+        local popped = match ts.pop() {
+            (rest, _) -> rest,
+            #empty -> ts,
+        };
+        ts' = popped;
+        os' = stg_set(os, top, 0);
+        sz' = sz + 1;
+        mn' = stg_min(mn, top);
+        done' = top == root;
+    };
+    TarjanPopOut(tstack: res.ts, on_stack: res.os, comp_size: res.sz, min_node: res.mn)
+};
+
+// Detects all strongly connected wait cycles in `O(V + E)` using explicit call stacks.
+// Any SCC with `size > 1` or a self-loop `u -> u` is reported as a Wait-SCC deadlock.
+tarjan_wait_scc(n: int, edge_off: Vec(int), edge_dst: Vec(int)) -> TarjanWaitResult = {
+    local res = loop {
+        initial root_i = 0;
+        initial disc = stg_fill(n, 0);
+        initial low = stg_fill(n, 0);
+        initial on_stack = stg_fill(n, 0);
+        initial next_disc = 1;
+        initial frame_u: Vec(int) = [];
+        initial frame_ei: Vec(int) = [];
+        initial tstack: Vec(int) = [];
+        initial scc_cnt = 0;
+        initial dl_sccs = 0;
+        initial dl_nodes = 0;
+        initial witness = -1;
+        while root_i < n || frame_u.len > 0;
+        local step = if frame_u.len == 0 {
+            local d_r = stg_get(disc, root_i, 0);
+            if d_r != 0 {
+                {
+                    root_i = root_i + 1;
+                    disc = disc;
+                    low = low;
+                    on_stack = on_stack;
+                    next_disc = next_disc;
+                    frame_u = frame_u;
+                    frame_ei = frame_ei;
+                    tstack = tstack;
+                    scc_cnt = scc_cnt;
+                    dl_sccs = dl_sccs;
+                    dl_nodes = dl_nodes;
+                    witness = witness;
+                }
+            } else {
+                local r = root_i;
+                local nd = next_disc;
+                local start_e = stg_get(edge_off, r, 0);
+                {
+                    root_i = r + 1;
+                    disc = stg_set(disc, r, nd);
+                    low = stg_set(low, r, nd);
+                    on_stack = stg_set(on_stack, r, 1);
+                    next_disc = nd + 1;
+                    frame_u = frame_u.push(r);
+                    frame_ei = frame_ei.push(start_e);
+                    tstack = tstack.push(r);
+                    scc_cnt = scc_cnt;
+                    dl_sccs = dl_sccs;
+                    dl_nodes = dl_nodes;
+                    witness = witness;
+                }
+            }
+        } else {
+            local top_idx = frame_u.len - 1;
+            local u = stg_get(frame_u, top_idx, 0);
+            local ei = stg_get(frame_ei, top_idx, 0);
+            local end_e = stg_get(edge_off, u + 1, ei);
+            if ei < end_e {
+                local frame_ei1 = stg_set(frame_ei, top_idx, ei + 1);
+                local v = stg_get(edge_dst, ei, -1);
+                local dv = stg_get(disc, v, 0);
+                if v >= 0 && v < n && dv == 0 {
+                    local v_start = stg_get(edge_off, v, 0);
+                    {
+                        root_i = root_i;
+                        disc = stg_set(disc, v, next_disc);
+                        low = stg_set(low, v, next_disc);
+                        on_stack = stg_set(on_stack, v, 1);
+                        next_disc = next_disc + 1;
+                        frame_u = frame_u.push(v);
+                        frame_ei = frame_ei1.push(v_start);
+                        tstack = tstack.push(v);
+                        scc_cnt = scc_cnt;
+                        dl_sccs = dl_sccs;
+                        dl_nodes = dl_nodes;
+                        witness = witness;
+                    }
+                } else {
+                    local next_low = if v >= 0 && v < n && stg_get(on_stack, v, 0) != 0 {
+                        stg_set(low, u, stg_min(stg_get(low, u, 0), dv))
+                    } else {
+                        low
+                    };
+                    {
+                        root_i = root_i;
+                        disc = disc;
+                        low = next_low;
+                        on_stack = on_stack;
+                        next_disc = next_disc;
+                        frame_u = frame_u;
+                        frame_ei = frame_ei1;
+                        tstack = tstack;
+                        scc_cnt = scc_cnt;
+                        dl_sccs = dl_sccs;
+                        dl_nodes = dl_nodes;
+                        witness = witness;
+                    }
+                }
+            } else {
+                local fu1 = match frame_u.pop() {
+                    (r, _) -> r,
+                    #empty -> frame_u,
+                };
+                local fe1 = match frame_ei.pop() {
+                    (r, _) -> r,
+                    #empty -> frame_ei,
+                };
+                local lu = stg_get(low, u, 0);
+                local du = stg_get(disc, u, 0);
+                local low1 = if fu1.len > 0 {
+                    local p = stg_get(fu1, fu1.len - 1, 0);
+                    stg_set(low, p, stg_min(stg_get(low, p, 0), lu))
+                } else {
+                    low
+                };
+                if lu == du {
+                    local popped = tarjan_pop_scc(u, tstack, on_stack);
+                    local is_dl = popped.comp_size > 1 || tarjan_has_self_loop(u, edge_off, edge_dst);
+                    local next_w = if is_dl && (witness < 0 || popped.min_node < witness) {
+                        popped.min_node
+                    } else {
+                        witness
+                    };
+                    {
+                        root_i = root_i;
+                        disc = disc;
+                        low = low1;
+                        on_stack = popped.on_stack;
+                        next_disc = next_disc;
+                        frame_u = fu1;
+                        frame_ei = fe1;
+                        tstack = popped.tstack;
+                        scc_cnt = scc_cnt + 1;
+                        dl_sccs = dl_sccs + (if is_dl { 1 } else { 0 });
+                        dl_nodes = dl_nodes + (if is_dl { popped.comp_size } else { 0 });
+                        witness = next_w;
+                    }
+                } else {
+                    {
+                        root_i = root_i;
+                        disc = disc;
+                        low = low1;
+                        on_stack = on_stack;
+                        next_disc = next_disc;
+                        frame_u = fu1;
+                        frame_ei = fe1;
+                        tstack = tstack;
+                        scc_cnt = scc_cnt;
+                        dl_sccs = dl_sccs;
+                        dl_nodes = dl_nodes;
+                        witness = witness;
+                    }
+                }
+            }
+        };
+        root_i' = step.root_i;
+        disc' = step.disc;
+        low' = step.low;
+        on_stack' = step.on_stack;
+        next_disc' = step.next_disc;
+        frame_u' = step.frame_u;
+        frame_ei' = step.frame_ei;
+        tstack' = step.tstack;
+        scc_cnt' = step.scc_cnt;
+        dl_sccs' = step.dl_sccs;
+        dl_nodes' = step.dl_nodes;
+        witness' = step.witness;
+    };
+    TarjanWaitResult(
+        scc_count: res.scc_cnt,
+        deadlock_scc_count: res.dl_sccs,
+        deadlock_nodes: res.dl_nodes,
+        first_witness: res.witness,
+    )
+};
+
+// --- 3. Iterative BTA binding-time propagation (0=static < 1=dynamic < 2=untrusted < 3=secret) ---
+
+bta_join(a: int, b: int) -> int = stg_max(a, b);
+
+local bta_seed(n: int, init_bt: Vec(int), is_effectful: Vec(int)) -> Vec(int) =
+    loop i {
+        while i < n;
+        initial out: Vec(int) = [];
+        local b = stg_get(init_bt, i, 0);
+        local eff = stg_get(is_effectful, i, 0);
+        local seeded = if eff != 0 { bta_join(b, 1) } else { b };
+        out' = out.push(seeded);
+    }.out;
+
+local bta_init_queue(n: int) -> Vec(int) =
+    loop i {
+        while i < n;
+        initial q: Vec(int) = [];
+        q' = q.push(i);
+    }.q;
+
+local bta_relax_out(
+    n: int,
+    u: int,
+    ubt: int,
+    edge_off: Vec(int),
+    edge_dst: Vec(int),
+    bt0: Vec(int),
+    in_q0: Vec(int),
+    q0: Vec(int),
+) -> { bt: Vec(int), in_q: Vec(int), q: Vec(int) } = {
+    local start = stg_get(edge_off, u, 0);
+    local end_i = stg_get(edge_off, u + 1, start);
+    local res = loop {
+        initial ei = start;
+        initial bt = bt0;
+        initial in_q = in_q0;
+        initial q = q0;
+        while ei < end_i;
+        local v = stg_get(edge_dst, ei, -1);
+        local valid_v = v >= 0 && v < n;
+        local cur = if valid_v { stg_get(bt, v, 0) } else { 0 };
+        local joined = bta_join(cur, ubt);
+        local changed = valid_v && joined > cur;
+        local push_v = changed && stg_get(in_q, v, 0) == 0;
+        ei' = ei + 1;
+        bt' = if changed { stg_set(bt, v, joined) } else { bt };
+        in_q' = if push_v { stg_set(in_q, v, 1) } else { in_q };
+        q' = if push_v { q.push(v) } else { q };
+    };
+    { bt = res.bt; in_q = res.in_q; q = res.q; }
+};
+
+// Computes monotone binding-time fixpoint in `O(V + E)` (lattice height = 3).
+bta_propagate(
+    n: int,
+    edge_off: Vec(int),
+    edge_dst: Vec(int),
+    init_bt: Vec(int),
+    is_effectful: Vec(int),
+    in_cryptosafe: Vec(int),
+) -> BtaResult = {
+    local bt0 = bta_seed(n, init_bt, is_effectful);
+    local q0 = bta_init_queue(n);
+    local in_q0 = stg_fill(n, 1);
+    local fp = loop {
+        initial bt = bt0;
+        initial in_q = in_q0;
+        initial q = q0;
+        initial head = 0;
+        while head < q.len;
+        local u = stg_get(q, head, 0);
+        local in_q1 = stg_set(in_q, u, 0);
+        local ubt = stg_get(bt, u, 0);
+        local rel = bta_relax_out(n, u, ubt, edge_off, edge_dst, bt, in_q1, q);
+        bt' = rel.bt;
+        in_q' = rel.in_q;
+        q' = rel.q;
+        head' = head + 1;
+    };
+    local stats = loop i {
+        while i < n;
+        initial adm = 0;
+        initial sec = 0;
+        initial unt = 0;
+        initial dyn = 0;
+        initial dig = 7;
+        local b = stg_get(fp.bt, i, 0);
+        local eff = stg_get(is_effectful, i, 0);
+        local cs = stg_get(in_cryptosafe, i, 0);
+        local is_sec = b == 3;
+        local is_unt = b == 2;
+        local is_adm = b == 0 && eff == 0 && cs == 0;
+        adm' = adm + (if is_adm { 1 } else { 0 });
+        sec' = sec + (if is_sec { 1 } else { 0 });
+        unt' = unt + (if is_unt { 1 } else { 0 });
+        dyn' = dyn + (if b == 1 || (b == 0 && cs != 0) { 1 } else { 0 });
+        dig' = stg_hash_mix(dig, b * 17 + i);
+    };
+    BtaResult(
+        bt_out: fp.bt,
+        spec_admitted: stats.adm,
+        blocked_secret: stats.sec,
+        blocked_untrusted: stats.unt,
+        dynamic_count: stats.dyn,
+        digest: stats.dig,
+    )
+};
+
+// --- 4. Memoized `mix` partial evaluator under `StageLimits(W, M)` ---
+
+local mix_eval_static_op(op: int, a: int, b: int) -> int =
+    if op == 2 {
+        a + b
+    } else if op == 3 {
+        a - b
+    } else if op == 4 {
+        a * b
+    } else if op == 5 {
+        if a == b { 1 } else { 0 }
+    } else if op == 6 {
+        if a < b { 1 } else { 0 }
+    } else {
+        a
+    };
+
+// Specializes topological IR nodes `0..<n` with collision-free residual CSE memoization and
+// fail-closed `StageLimits(max_work, max_mem)` + `#secret`/`#untrusted` admission guards.
+// Status codes: 0 = ok, -1 = forbidden secret/untrusted static input,
+//              -2 = work limit exceeded, -3 = mem limit exceeded, -4 = invalid IR/operand.
+mix_partial_eval(
+    n: int,
+    ops: Vec(int),
+    lhs: Vec(int),
+    rhs: Vec(int),
+    consts: Vec(int),
+    bt: Vec(int),
+    static_mask: Vec(int),
+    limits: StageLimits,
+) -> MixResult =
+    if n < 0
+        || ops.len != n
+        || lhs.len != n
+        || rhs.len != n
+        || consts.len != n
+        || bt.len != n
+        || static_mask.len != n
+    {
+        MixResult(
+            status: -4,
+            residual_nodes: 0,
+            folded_nodes: 0,
+            cache_hits: 0,
+            work_used: 0,
+            mem_used: 0,
+            root_val: 0,
+        )
+    } else {
+        local res = loop {
+            initial i = 0;
+            initial is_const = stg_fill(n, 0);
+            initial cval = stg_fill(n, 0);
+            initial res_id = stg_fill(n, -1);
+            initial memo: Map(int, int) = Map();
+            initial res_op: Vec(int) = [];
+            initial res_lk: Vec(int) = [];
+            initial res_rk: Vec(int) = [];
+            initial res_bt: Vec(int) = [];
+            initial next_res = 0;
+            initial folded = 0;
+            initial hits = 0;
+            initial work = 0;
+            initial mem = 0;
+            initial status = 0;
+            while i < n && status == 0;
+            local op = stg_get(ops, i, 0);
+            local l = stg_get(lhs, i, 0);
+            local r = stg_get(rhs, i, 0);
+            local b = stg_get(bt, i, 0);
+            local sm = stg_get(static_mask, i, 0);
+            local next_work = work + 1;
+            local step = if sm != 0 && (b == 2 || b == 3) {
+                {
+                    is_const = is_const;
+                    cval = cval;
+                    res_id = res_id;
+                    memo = memo;
+                    res_op = res_op;
+                    res_lk = res_lk;
+                    res_rk = res_rk;
+                    res_bt = res_bt;
+                    next_res = next_res;
+                    folded = folded;
+                    hits = hits;
+                    work = next_work;
+                    mem = mem;
+                    status = -1;
+                }
+            } else if next_work > limits.max_work {
+                {
+                    is_const = is_const;
+                    cval = cval;
+                    res_id = res_id;
+                    memo = memo;
+                    res_op = res_op;
+                    res_lk = res_lk;
+                    res_rk = res_rk;
+                    res_bt = res_bt;
+                    next_res = next_res;
+                    folded = folded;
+                    hits = hits;
+                    work = next_work;
+                    mem = mem;
+                    status = -2;
+                }
+            } else if op == 0 {
+                local cv = stg_get(consts, i, 0);
+                {
+                    is_const = stg_set(is_const, i, 1);
+                    cval = stg_set(cval, i, cv);
+                    res_id = stg_set(res_id, i, cv);
+                    memo = memo;
+                    res_op = res_op;
+                    res_lk = res_lk;
+                    res_rk = res_rk;
+                    res_bt = res_bt;
+                    next_res = next_res;
+                    folded = folded + 1;
+                    hits = hits;
+                    work = next_work;
+                    mem = mem;
+                    status = 0;
+                }
+            } else if op == 1 {
+                local next_mem = mem + 1;
+                if next_mem > limits.max_mem {
+                    {
+                        is_const = is_const;
+                        cval = cval;
+                        res_id = res_id;
+                        memo = memo;
+                        res_op = res_op;
+                        res_lk = res_lk;
+                        res_rk = res_rk;
+                        res_bt = res_bt;
+                        next_res = next_res;
+                        folded = folded;
+                        hits = hits;
+                        work = next_work;
+                        mem = next_mem;
+                        status = -3;
+                    }
+                } else {
+                    {
+                        is_const = is_const;
+                        cval = cval;
+                        res_id = stg_set(res_id, i, next_res);
+                        memo = memo;
+                        res_op = res_op.push(1);
+                        res_lk = res_lk.push(i);
+                        res_rk = res_rk.push(-1);
+                        res_bt = res_bt.push(b);
+                        next_res = next_res + 1;
+                        folded = folded;
+                        hits = hits;
+                        work = next_work;
+                        mem = next_mem;
+                        status = 0;
+                    }
+                }
+            } else if l < 0 || l >= i || r < 0 || r >= i {
+                {
+                    is_const = is_const;
+                    cval = cval;
+                    res_id = res_id;
+                    memo = memo;
+                    res_op = res_op;
+                    res_lk = res_lk;
+                    res_rk = res_rk;
+                    res_bt = res_bt;
+                    next_res = next_res;
+                    folded = folded;
+                    hits = hits;
+                    work = next_work;
+                    mem = mem;
+                    status = -4;
+                }
+            } else {
+                local lc = stg_get(is_const, l, 0);
+                local rc = stg_get(is_const, r, 0);
+                local lv = stg_get(cval, l, 0);
+                local rv = stg_get(cval, r, 0);
+                if lc == 1 && rc == 1 && b == 0 {
+                    local fv = mix_eval_static_op(op, lv, rv);
+                    {
+                        is_const = stg_set(is_const, i, 1);
+                        cval = stg_set(cval, i, fv);
+                        res_id = stg_set(res_id, i, fv);
+                        memo = memo;
+                        res_op = res_op;
+                        res_lk = res_lk;
+                        res_rk = res_rk;
+                        res_bt = res_bt;
+                        next_res = next_res;
+                        folded = folded + 1;
+                        hits = hits;
+                        work = next_work;
+                        mem = mem;
+                        status = 0;
+                    }
+                } else if op == 4 && ((lc == 1 && lv == 0) || (rc == 1 && rv == 0)) && b < 2 {
+                    {
+                        is_const = stg_set(is_const, i, 1);
+                        cval = stg_set(cval, i, 0);
+                        res_id = stg_set(res_id, i, 0);
+                        memo = memo;
+                        res_op = res_op;
+                        res_lk = res_lk;
+                        res_rk = res_rk;
+                        res_bt = res_bt;
+                        next_res = next_res;
+                        folded = folded + 1;
+                        hits = hits;
+                        work = next_work;
+                        mem = mem;
+                        status = 0;
+                    }
+                } else if ((op == 2 && rc == 1 && rv == 0) || (op == 4 && rc == 1 && rv == 1))
+                    && b < 2
+                {
+                    {
+                        is_const = stg_set(is_const, i, lc);
+                        cval = stg_set(cval, i, lv);
+                        res_id = stg_set(res_id, i, stg_get(res_id, l, 0));
+                        memo = memo;
+                        res_op = res_op;
+                        res_lk = res_lk;
+                        res_rk = res_rk;
+                        res_bt = res_bt;
+                        next_res = next_res;
+                        folded = folded + 1;
+                        hits = hits;
+                        work = next_work;
+                        mem = mem;
+                        status = 0;
+                    }
+                } else {
+                    local lk = if lc == 1 { lv * 2 + 1 } else { stg_get(res_id, l, 0) * 2 };
+                    local rk = if rc == 1 { rv * 2 + 1 } else { stg_get(res_id, r, 0) * 2 };
+                    local mkey = ((op * 1000003 + lk * 10007 + rk * 101 + b * 31) * 2654435761)
+                        mod 2147483647;
+                    local cand = if b < 2 { memo[mkey] else #notFound -> -1 } else { -1 };
+                    // Collision-free exact structural verification; never CSE-merge #untrusted/#secret.
+                    local existing = if cand >= 0
+                        && stg_get(res_op, cand, -1) == op
+                        && stg_get(res_lk, cand, 0) == lk
+                        && stg_get(res_rk, cand, 0) == rk
+                        && stg_get(res_bt, cand, -1) == b
+                    {
+                        cand
+                    } else {
+                        -1
+                    };
+                    if existing >= 0 {
+                        {
+                            is_const = is_const;
+                            cval = cval;
+                            res_id = stg_set(res_id, i, existing);
+                            memo = memo;
+                            res_op = res_op;
+                            res_lk = res_lk;
+                            res_rk = res_rk;
+                            res_bt = res_bt;
+                            next_res = next_res;
+                            folded = folded;
+                            hits = hits + 1;
+                            work = next_work;
+                            mem = mem;
+                            status = 0;
+                        }
+                    } else {
+                        local next_mem = mem + 1;
+                        if next_mem > limits.max_mem {
+                            {
+                                is_const = is_const;
+                                cval = cval;
+                                res_id = res_id;
+                                memo = memo;
+                                res_op = res_op;
+                                res_lk = res_lk;
+                                res_rk = res_rk;
+                                res_bt = res_bt;
+                                next_res = next_res;
+                                folded = folded;
+                                hits = hits;
+                                work = next_work;
+                                mem = next_mem;
+                                status = -3;
+                            }
+                        } else {
+                            {
+                                is_const = is_const;
+                                cval = cval;
+                                res_id = stg_set(res_id, i, next_res);
+                                memo = if b < 2 { memo.set(mkey, next_res) } else { memo };
+                                res_op = res_op.push(op);
+                                res_lk = res_lk.push(lk);
+                                res_rk = res_rk.push(rk);
+                                res_bt = res_bt.push(b);
+                                next_res = next_res + 1;
+                                folded = folded;
+                                hits = hits;
+                                work = next_work;
+                                mem = next_mem;
+                                status = 0;
+                            }
+                        }
+                    }
+                }
+            };
+            i' = i + 1;
+            is_const' = step.is_const;
+            cval' = step.cval;
+            res_id' = step.res_id;
+            memo' = step.memo;
+            res_op' = step.res_op;
+            res_lk' = step.res_lk;
+            res_rk' = step.res_rk;
+            res_bt' = step.res_bt;
+            next_res' = step.next_res;
+            folded' = step.folded;
+            hits' = step.hits;
+            work' = step.work;
+            mem' = step.mem;
+            status' = step.status;
+        };
+        local rv = if n > 0 { stg_get(res.cval, n - 1, 0) } else { 0 };
+        MixResult(
+            status: res.status,
+            residual_nodes: res.next_res,
+            folded_nodes: res.folded,
+            cache_hits: res.hits,
+            work_used: res.work,
+            mem_used: res.mem,
+            root_val: rv,
+        )
+    };
+
+// --- 5. O(N) synthetic layered-DAG benchmark driver for hardware-PMU 1x -> 8x scaling ---
+
+stage_bench_pipeline(n: int) -> int = {
+    local g = loop i {
+        while i < n;
+        initial off: Vec(int) = [0];
+        initial dst: Vec(int) = [];
+        initial kinds: Vec(int) = [];
+        initial dirty: Vec(int) = [];
+        initial init_bt: Vec(int) = [];
+        initial eff: Vec(int) = [];
+        initial cs: Vec(int) = [];
+        local k = i mod 4;
+        local d = if i == 0 { 1 } else { 0 };
+        local next_dst = if i + 1 < n { dst.push(i + 1) } else { dst };
+        local next_dst2 = if i + 2 < n && k == 0 { next_dst.push(i + 2) } else { next_dst };
+        off' = off.push(next_dst2.len);
+        dst' = next_dst2;
+        kinds' = kinds.push(k);
+        dirty' = dirty.push(d);
+        init_bt' = init_bt.push(if i == 0 { 0 } else { 0 });
+        eff' = eff.push(0);
+        cs' = cs.push(0);
+    };
+    local dag = compile_dag_schedule(n, g.off, g.dst, g.kinds, g.dirty);
+    local tj = tarjan_wait_scc(n, g.off, g.dst);
+    local bta = bta_propagate(n, g.off, g.dst, g.init_bt, g.eff, g.cs);
+    local ir = loop i {
+        while i < n;
+        initial ops: Vec(int) = [];
+        initial lhs: Vec(int) = [];
+        initial rhs: Vec(int) = [];
+        initial consts: Vec(int) = [];
+        initial sm: Vec(int) = [];
+        local op = if i == 0 { 0 } else if i == 1 { 1 } else { 2 };
+        local l = if i >= 2 { i - 1 } else { 0 };
+        local r = 0;
+        ops' = ops.push(op);
+        lhs' = lhs.push(l);
+        rhs' = rhs.push(r);
+        consts' = consts.push(if i == 0 { 0 } else { 3 });
+        sm' = sm.push(0);
+    };
+    local mx = mix_partial_eval(
+        n,
+        ir.ops,
+        ir.lhs,
+        ir.rhs,
+        ir.consts,
+        bta.bt_out,
+        ir.sm,
+        StageLimits(max_work: n * 2 + 4, max_mem: n * 2 + 4),
+    );
+    dag.settled_count + dag.max_check_runs + tj.scc_count + bta.spec_admitted + mx.folded_nodes + mx.residual_nodes
+};

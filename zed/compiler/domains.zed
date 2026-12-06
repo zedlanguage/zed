@@ -1,0 +1,394 @@
+// Self-hosted Layer-1 Zed domains module: exact interval, stride/congruence
+// (with Extended Euclidean / CRT meet), reduced product, canonical finite-set,
+// and rational unit/shape domain lattices in pure Zed.
+
+// --- 1. Exact Interval Lattice ---
+struct Interval {
+    is_bot: bool,
+    has_lo: bool,
+    lo: int,
+    has_hi: bool,
+    hi: int,
+}
+
+iv_top() -> Interval = Interval(is_bot: false, has_lo: false, lo: 0, has_hi: false, hi: 0);
+iv_bot() -> Interval = Interval(is_bot: true, has_lo: false, lo: 0, has_hi: false, hi: 0);
+iv_const(c: int) -> Interval = Interval(is_bot: false, has_lo: true, lo: c, has_hi: true, hi: c);
+iv_at_least(lo: int) -> Interval = Interval(is_bot: false, has_lo: true, lo: lo, has_hi: false, hi: 0);
+iv_at_most(hi: int) -> Interval = Interval(is_bot: false, has_lo: false, lo: 0, has_hi: true, hi: hi);
+
+iv_closed(lo: int, hi: int) -> Interval =
+    if lo > hi {
+        iv_bot()
+    } else {
+        Interval(is_bot: false, has_lo: true, lo: lo, has_hi: true, hi: hi)
+    };
+
+iv_contains(iv: Interval, x: int) -> bool =
+    if iv.is_bot {
+        false
+    } else {
+        local lo_ok = !iv.has_lo || x >= iv.lo;
+        local hi_ok = !iv.has_hi || x <= iv.hi;
+        lo_ok && hi_ok
+    };
+
+iv_excludes_zero(iv: Interval) -> bool = !iv_contains(iv, 0);
+
+iv_join(a: Interval, b: Interval) -> Interval =
+    if a.is_bot {
+        b
+    } else if b.is_bot {
+        a
+    } else {
+        local has_lo = a.has_lo && b.has_lo;
+        local lo = if has_lo { min(a.lo, b.lo) } else { 0 };
+        local has_hi = a.has_hi && b.has_hi;
+        local hi = if has_hi { max(a.hi, b.hi) } else { 0 };
+        Interval(is_bot: false, has_lo: has_lo, lo: lo, has_hi: has_hi, hi: hi)
+    };
+
+iv_meet(a: Interval, b: Interval) -> Interval =
+    if a.is_bot || b.is_bot {
+        iv_bot()
+    } else {
+        local has_lo = a.has_lo || b.has_lo;
+        local lo = if a.has_lo && b.has_lo {
+            max(a.lo, b.lo)
+        } else if a.has_lo {
+            a.lo
+        } else {
+            b.lo
+        };
+        local has_hi = a.has_hi || b.has_hi;
+        local hi = if a.has_hi && b.has_hi {
+            min(a.hi, b.hi)
+        } else if a.has_hi {
+            a.hi
+        } else {
+            b.hi
+        };
+        if has_lo && has_hi && lo > hi {
+            iv_bot()
+        } else {
+            Interval(is_bot: false, has_lo: has_lo, lo: lo, has_hi: has_hi, hi: hi)
+        }
+    };
+
+iv_add(a: Interval, b: Interval) -> Interval =
+    if a.is_bot || b.is_bot {
+        iv_bot()
+    } else {
+        local has_lo = a.has_lo && b.has_lo;
+        local has_hi = a.has_hi && b.has_hi;
+        Interval(
+            is_bot: false,
+            has_lo: has_lo,
+            lo: if has_lo { a.lo + b.lo } else { 0 },
+            has_hi: has_hi,
+            hi: if has_hi { a.hi + b.hi } else { 0 },
+        )
+    };
+
+iv_sub(a: Interval, b: Interval) -> Interval =
+    if a.is_bot || b.is_bot {
+        iv_bot()
+    } else {
+        local has_lo = a.has_lo && b.has_hi;
+        local has_hi = a.has_hi && b.has_lo;
+        Interval(
+            is_bot: false,
+            has_lo: has_lo,
+            lo: if has_lo { a.lo - b.hi } else { 0 },
+            has_hi: has_hi,
+            hi: if has_hi { a.hi - b.lo } else { 0 },
+        )
+    };
+
+iv_mul(a: Interval, b: Interval) -> Interval =
+    if a.is_bot || b.is_bot {
+        iv_bot()
+    } else if a.has_lo && a.has_hi && b.has_lo && b.has_hi {
+        local p1 = a.lo * b.lo;
+        local p2 = a.lo * b.hi;
+        local p3 = a.hi * b.lo;
+        local p4 = a.hi * b.hi;
+        iv_closed(min(min(p1, p2), min(p3, p4)), max(max(p1, p2), max(p3, p4)))
+    } else {
+        iv_top()
+    };
+
+iv_widen(prev: Interval, next: Interval) -> Interval =
+    if prev.is_bot {
+        next
+    } else if next.is_bot {
+        prev
+    } else {
+        local keep_lo = prev.has_lo && next.has_lo && next.lo >= prev.lo;
+        local keep_hi = prev.has_hi && next.has_hi && next.hi <= prev.hi;
+        Interval(
+            is_bot: false,
+            has_lo: keep_lo,
+            lo: if keep_lo { prev.lo } else { 0 },
+            has_hi: keep_hi,
+            hi: if keep_hi { prev.hi } else { 0 },
+        )
+    };
+
+// --- 2. Exact Stride / Congruence Lattice (`x == rem (mod modulus)`) ---
+struct Congruence {
+    is_bot: bool,
+    modulus: int,
+    rem: int,
+}
+
+dom_abs(x: int) -> int = if x < 0 { -x } else { x };
+
+dom_gcd(a: int, b: int) -> int =
+    if b == 0 {
+        dom_abs(a)
+    } else {
+        dom_gcd(b, (a mod b) else #divByZero -> 0)
+    };
+
+struct ExtGcd {
+    g: int,
+    x: int,
+    y: int,
+}
+
+// Iterative extended Euclidean algorithm returning `ExtGcd(g, x, y)` with `a*x + b*y == g`.
+ext_gcd_loop(old_r: int, r: int, old_s: int, s: int, old_t: int, t: int) -> ExtGcd =
+    if r == 0 {
+        if old_r < 0 {
+            ExtGcd(g: -old_r, x: -old_s, y: -old_t)
+        } else {
+            ExtGcd(g: old_r, x: old_s, y: old_t)
+        }
+    } else {
+        local q = (old_r div r) else #divByZero -> 0;
+        ext_gcd_loop(r, old_r - q * r, s, old_s - q * s, t, old_t - q * t)
+    };
+
+ext_gcd(a: int, b: int) -> ExtGcd = ext_gcd_loop(a, b, 1, 0, 0, 1);
+
+// Exact non-negative Euclidean remainder for `m > 0`.
+euclid_rem(x: int, m: int) -> int = {
+    local r = (x mod m) else #divByZero -> 0;
+    if r < 0 { r + m } else { r }
+};
+
+cong_top() -> Congruence = Congruence(is_bot: false, modulus: 1, rem: 0);
+cong_bot() -> Congruence = Congruence(is_bot: true, modulus: 0, rem: 0);
+cong_const(c: int) -> Congruence = Congruence(is_bot: false, modulus: 0, rem: c);
+
+cong_new(rem: int, modulus: int) -> Congruence =
+    if modulus < 0 {
+        cong_bot()
+    } else if modulus == 0 {
+        Congruence(is_bot: false, modulus: 0, rem: rem)
+    } else {
+        Congruence(is_bot: false, modulus: modulus, rem: euclid_rem(rem, modulus))
+    };
+
+cong_join(a: Congruence, b: Congruence) -> Congruence =
+    if a.is_bot {
+        b
+    } else if b.is_bot {
+        a
+    } else {
+        local g = dom_gcd(dom_gcd(a.modulus, b.modulus), dom_abs(a.rem - b.rem));
+        cong_new(a.rem, g)
+    };
+
+cong_meet(a: Congruence, b: Congruence) -> Congruence =
+    if a.is_bot || b.is_bot {
+        cong_bot()
+    } else if a.modulus == 0 && b.modulus == 0 {
+        if a.rem == b.rem { a } else { cong_bot() }
+    } else if a.modulus == 0 {
+        if euclid_rem(a.rem, b.modulus) == euclid_rem(b.rem, b.modulus) { a } else { cong_bot() }
+    } else if b.modulus == 0 {
+        if euclid_rem(b.rem, a.modulus) == euclid_rem(a.rem, a.modulus) { b } else { cong_bot() }
+    } else {
+        local eg = ext_gcd(a.modulus, b.modulus);
+        local g = eg.g;
+        local diff = b.rem - a.rem;
+        if euclid_rem(diff, g) != 0 {
+            cong_bot()
+        } else {
+            local m1_g = (a.modulus div g) else #divByZero -> 1;
+            local m2_g = (b.modulus div g) else #divByZero -> 1;
+            local lcm_m = m1_g * b.modulus;
+            local k = euclid_rem(((diff div g) else #divByZero -> 0) * eg.x, m2_g);
+            cong_new(a.rem + a.modulus * k, lcm_m)
+        }
+    };
+
+// --- 3. Reduced Product (`Interval x Congruence`) ---
+struct IntDomain {
+    iv: Interval,
+    cong: Congruence,
+}
+
+ceil_to_cong(x: int, m: int, r: int) -> int = {
+    local xm = euclid_rem(x, m);
+    local delta = euclid_rem(r - xm, m);
+    x + delta
+};
+
+floor_to_cong(x: int, m: int, r: int) -> int = {
+    local xm = euclid_rem(x, m);
+    local delta = euclid_rem(xm - r, m);
+    x - delta
+};
+
+dom_reduce(d: IntDomain) -> IntDomain =
+    if d.iv.is_bot || d.cong.is_bot {
+        IntDomain(iv: iv_bot(), cong: cong_bot())
+    } else if d.cong.modulus == 0 {
+        if iv_contains(d.iv, d.cong.rem) {
+            IntDomain(iv: iv_const(d.cong.rem), cong: d.cong)
+        } else {
+            IntDomain(iv: iv_bot(), cong: cong_bot())
+        }
+    } else if d.cong.modulus == 1 {
+        d
+    } else {
+        local new_lo = if d.iv.has_lo { ceil_to_cong(d.iv.lo, d.cong.modulus, d.cong.rem) } else { 0 };
+        local new_hi = if d.iv.has_hi { floor_to_cong(d.iv.hi, d.cong.modulus, d.cong.rem) } else { 0 };
+        if d.iv.has_lo && d.iv.has_hi && new_lo > new_hi {
+            IntDomain(iv: iv_bot(), cong: cong_bot())
+        } else if d.iv.has_lo && d.iv.has_hi && new_lo == new_hi {
+            IntDomain(iv: iv_const(new_lo), cong: cong_const(new_lo))
+        } else {
+            IntDomain(
+                iv: Interval(is_bot: false, has_lo: d.iv.has_lo, lo: new_lo, has_hi: d.iv.has_hi, hi: new_hi),
+                cong: d.cong,
+            )
+        }
+    };
+
+// --- 4. Canonical Sorted Finite-Set Lattice (`O(N)` two-pointer merge) ---
+fset_union_loop(a: [int], b: [int], ia: int, ib: int, acc: [int]) -> [int] =
+    if ia >= a.len && ib >= b.len {
+        acc
+    } else if ia >= a.len {
+        local vb = b[ib] else #outOfBounds -> 0;
+        fset_union_loop(a, b, ia, ib + 1, acc.push(vb))
+    } else if ib >= b.len {
+        local va = a[ia] else #outOfBounds -> 0;
+        fset_union_loop(a, b, ia + 1, ib, acc.push(va))
+    } else {
+        local va = a[ia] else #outOfBounds -> 0;
+        local vb = b[ib] else #outOfBounds -> 0;
+        if va < vb {
+            fset_union_loop(a, b, ia + 1, ib, acc.push(va))
+        } else if vb < va {
+            fset_union_loop(a, b, ia, ib + 1, acc.push(vb))
+        } else {
+            fset_union_loop(a, b, ia + 1, ib + 1, acc.push(va))
+        }
+    };
+
+fset_meet_loop(a: [int], b: [int], ia: int, ib: int, acc: [int]) -> [int] =
+    if ia >= a.len || ib >= b.len {
+        acc
+    } else {
+        local va = a[ia] else #outOfBounds -> 0;
+        local vb = b[ib] else #outOfBounds -> 0;
+        if va < vb {
+            fset_meet_loop(a, b, ia + 1, ib, acc)
+        } else if vb < va {
+            fset_meet_loop(a, b, ia, ib + 1, acc)
+        } else {
+            fset_meet_loop(a, b, ia + 1, ib + 1, acc.push(va))
+        }
+    };
+
+fset_join(a: [int], b: [int]) -> [int] = {
+    local empty: [int] = [];
+    fset_union_loop(a, b, 0, 0, empty)
+};
+
+fset_meet(a: [int], b: [int]) -> [int] = {
+    local empty: [int] = [];
+    fset_meet_loop(a, b, 0, 0, empty)
+};
+
+// --- 5. Exact Rational Unit Vector & Tensor Shape Broadcast Lattice ---
+struct RatExp {
+    num: int,
+    den: int,
+}
+
+rat_norm(num: int, den: int) -> RatExp =
+    if den == 0 {
+        RatExp(num: 0, den: 1)
+    } else {
+        local s_num = if den < 0 { -num } else { num };
+        local s_den = if den < 0 { -den } else { den };
+        local g = dom_gcd(s_num, s_den);
+        if g <= 1 {
+            RatExp(num: s_num, den: s_den)
+        } else {
+            RatExp(num: (s_num div g) else #divByZero -> 0, den: (s_den div g) else #divByZero -> 1)
+        }
+    };
+
+rat_add(a: RatExp, b: RatExp) -> RatExp = rat_norm(a.num * b.den + b.num * a.den, a.den * b.den);
+rat_sub(a: RatExp, b: RatExp) -> RatExp = rat_norm(a.num * b.den - b.num * a.den, a.den * b.den);
+rat_mul_int(a: RatExp, k: int) -> RatExp = rat_norm(a.num * k, a.den);
+
+struct UnitVec {
+    m: RatExp,
+    s: RatExp,
+    kg: RatExp,
+}
+
+unit_one() -> UnitVec =
+    UnitVec(m: rat_norm(0, 1), s: rat_norm(0, 1), kg: rat_norm(0, 1));
+
+unit_mul(a: UnitVec, b: UnitVec) -> UnitVec =
+    UnitVec(m: rat_add(a.m, b.m), s: rat_add(a.s, b.s), kg: rat_add(a.kg, b.kg));
+
+unit_div(a: UnitVec, b: UnitVec) -> UnitVec =
+    UnitVec(m: rat_sub(a.m, b.m), s: rat_sub(a.s, b.s), kg: rat_sub(a.kg, b.kg));
+
+unit_pow(a: UnitVec, k: int) -> UnitVec =
+    UnitVec(m: rat_mul_int(a.m, k), s: rat_mul_int(a.s, k), kg: rat_mul_int(a.kg, k));
+
+unit_is_one(u: UnitVec) -> bool = u.m.num == 0 && u.s.num == 0 && u.kg.num == 0;
+
+struct ShapeResult {
+    ok: bool,
+    dims: [int],
+}
+
+shape_bc_loop(a: [int], b: [int], rank: int, idx: int, out: [int]) -> ShapeResult =
+    if idx >= rank {
+        ShapeResult(ok: true, dims: out)
+    } else {
+        local pos_a = idx - (rank - a.len);
+        local pos_b = idx - (rank - b.len);
+        local da = if pos_a < 0 { 1 } else { a[pos_a] else #outOfBounds -> 1 };
+        local db = if pos_b < 0 { 1 } else { b[pos_b] else #outOfBounds -> 1 };
+        if da < 0 || db < 0 {
+            local empty: [int] = [];
+            ShapeResult(ok: false, dims: empty)
+        } else if da == db {
+            shape_bc_loop(a, b, rank, idx + 1, out.push(da))
+        } else if da == 1 {
+            shape_bc_loop(a, b, rank, idx + 1, out.push(db))
+        } else if db == 1 {
+            shape_bc_loop(a, b, rank, idx + 1, out.push(da))
+        } else {
+            local empty: [int] = [];
+            ShapeResult(ok: false, dims: empty)
+        }
+    };
+
+shape_broadcast(a: [int], b: [int]) -> ShapeResult = {
+    local empty: [int] = [];
+    shape_bc_loop(a, b, max(a.len, b.len), 0, empty)
+};
