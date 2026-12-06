@@ -21,13 +21,129 @@ pub struct FuelScope {
     pub counter_ptr: usize,
 }
 
+/// Compact `O(1)` open-addressed power-of-two index mapping `scc_id -> stack_idx`.
+///
+/// Stores `stack_idx + 1` (`0` marks an empty slot) so every `u32` SCC ID and
+/// every `counter_ptr` value is valid, and uses backward-shift deletion to avoid
+/// tombstone accumulation without pulling hash-crate dependencies into `zed-rt`.
+#[derive(Clone, Debug)]
+struct OverflowIndex {
+    slots: Vec<(u32, usize)>,
+    len: usize,
+}
+
+impl OverflowIndex {
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    fn hash_slot(key: u32, mask: usize) -> usize {
+        (((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize) & mask
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.len = 0;
+    }
+
+    fn grow(&mut self, min_cap: usize) {
+        let new_cap = (self.slots.len() * 2).max(min_cap).next_power_of_two();
+        let mask = new_cap - 1;
+        let mut next = vec![(0u32, 0usize); new_cap];
+        for &(k, v) in &self.slots {
+            if v != 0 {
+                let mut i = Self::hash_slot(k, mask);
+                while next[i].1 != 0 {
+                    i = (i + 1) & mask;
+                }
+                next[i] = (k, v);
+            }
+        }
+        self.slots = next;
+    }
+
+    fn get(&self, key: u32) -> Option<usize> {
+        let mask = self.slots.len().checked_sub(1)?;
+        let mut i = Self::hash_slot(key, mask);
+        loop {
+            let (k, v) = self.slots[i];
+            if v == 0 {
+                return None;
+            }
+            if k == key {
+                return Some(v - 1);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    fn insert(&mut self, key: u32, idx: usize) {
+        if (self.len + 1) * 2 > self.slots.len() {
+            self.grow(256);
+        }
+        let mask = self.slots.len() - 1;
+        let mut i = Self::hash_slot(key, mask);
+        loop {
+            let (k, v) = self.slots[i];
+            if v == 0 {
+                self.slots[i] = (key, idx + 1);
+                self.len += 1;
+                return;
+            }
+            if k == key {
+                self.slots[i].1 = idx + 1;
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    fn remove(&mut self, key: u32) {
+        let Some(mask) = self.slots.len().checked_sub(1) else {
+            return;
+        };
+        let mut hole = Self::hash_slot(key, mask);
+        loop {
+            let (k, v) = self.slots[hole];
+            if v == 0 {
+                return;
+            }
+            if k == key {
+                break;
+            }
+            hole = (hole + 1) & mask;
+        }
+        self.slots[hole] = (0, 0);
+        self.len -= 1;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let (k, v) = self.slots[cur];
+            if v == 0 {
+                break;
+            }
+            let home = Self::hash_slot(k, mask);
+            if (cur.wrapping_sub(home) & mask) >= (cur.wrapping_sub(hole) & mask) {
+                self.slots[hole] = (k, v);
+                self.slots[cur] = (0, 0);
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+    }
+}
+
 /// Fixed-inline (up to [`INLINE_FUEL_DEPTH`] nested SCCs) active fuel scope stack
-/// with zero heap allocation on construction and in steady-state execution.
+/// with zero heap allocation on construction and in steady-state execution, plus
+/// an `O(1)` open-addressed overflow index so deep nesting (`D > 64`) scales `O(D)`.
 #[derive(Clone, Debug)]
 pub struct FuelScopeStack {
     inline: [FuelScope; INLINE_FUEL_DEPTH],
     inline_len: usize,
     overflow: Vec<FuelScope>,
+    overflow_idx: OverflowIndex,
 }
 
 impl Default for FuelScopeStack {
@@ -47,6 +163,7 @@ impl FuelScopeStack {
             }; INLINE_FUEL_DEPTH],
             inline_len: 0,
             overflow: Vec::new(),
+            overflow_idx: OverflowIndex::new(),
         }
     }
 
@@ -77,14 +194,14 @@ impl FuelScopeStack {
     /// Enters a fueled SCC trampoline with its local `stack_slot_ptr`.
     ///
     /// Matches `zed-kernel::eval_fuel` 1-to-1:
-    /// - If the top active scope already belongs to `scc_id`, reuses it without
-    ///   pushing and returns its existing `counter_ptr` (`!= stack_slot_ptr`).
+    /// - Searches all active scopes for `scc_id` (zero heap allocation for depth
+    ///   `<= INLINE_FUEL_DEPTH`, `O(1)` via `overflow_idx` beyond `INLINE_FUEL_DEPTH`).
+    /// - If `scc_id` is already active, reuses it without pushing and returns
+    ///   its existing `counter_ptr` (`!= stack_slot_ptr`).
     /// - Otherwise pushes `(scc_id, stack_slot_ptr)` and returns `stack_slot_ptr`.
     pub fn enter(&mut self, scc_id: u32, stack_slot_ptr: usize) -> usize {
-        if let Some(top) = self.top()
-            && top.scc_id == scc_id
-        {
-            return top.counter_ptr;
+        if let Some(counter_ptr) = self.find_active(scc_id) {
+            return counter_ptr;
         }
         let scope = FuelScope {
             scc_id,
@@ -94,9 +211,38 @@ impl FuelScopeStack {
             self.inline[self.inline_len] = scope;
             self.inline_len += 1;
         } else {
+            if self.overflow.is_empty() {
+                for (i, s) in self.inline.iter().enumerate() {
+                    self.overflow_idx.insert(s.scc_id, i);
+                }
+            }
+            let pos = INLINE_FUEL_DEPTH + self.overflow.len();
             self.overflow.push(scope);
+            self.overflow_idx.insert(scc_id, pos);
         }
         stack_slot_ptr
+    }
+
+    fn scope_ptr_at(&self, pos: usize) -> usize {
+        if pos < INLINE_FUEL_DEPTH {
+            self.inline[pos].counter_ptr
+        } else {
+            self.overflow[pos - INLINE_FUEL_DEPTH].counter_ptr
+        }
+    }
+
+    fn find_active(&self, scc_id: u32) -> Option<usize> {
+        if !self.overflow.is_empty() {
+            return self
+                .overflow_idx
+                .get(scc_id)
+                .map(|pos| self.scope_ptr_at(pos));
+        }
+        self.inline[..self.inline_len]
+            .iter()
+            .rev()
+            .find(|s| s.scc_id == scc_id)
+            .map(|s| s.counter_ptr)
     }
 
     /// Pops the top active fuel scope if it matches `scc_id`.
@@ -104,6 +250,11 @@ impl FuelScopeStack {
         if let Some(last) = self.overflow.last() {
             if last.scc_id == scc_id {
                 self.overflow.pop();
+                if self.overflow.is_empty() {
+                    self.overflow_idx.clear();
+                } else {
+                    self.overflow_idx.remove(scc_id);
+                }
             }
             return;
         }
@@ -134,8 +285,10 @@ mod tests {
         assert_eq!(st.enter(1, 0x2000), 0x1000);
         assert_eq!(st.len(), 1);
 
-        // Nested distinct SCC pushes above; mismatched exit leaves it intact.
+        // Nested distinct SCC pushes above; interleaved A -> B -> A reuses A's active counter!
         assert_eq!(st.enter(2, 0x3000), 0x3000);
+        assert_eq!(st.len(), 2);
+        assert_eq!(st.enter(1, 0x3800), 0x1000);
         assert_eq!(st.len(), 2);
         assert_eq!(
             st.top(),
@@ -151,14 +304,21 @@ mod tests {
         st.exit(1);
         assert!(st.is_empty());
 
-        // Deep nesting beyond INLINE_FUEL_DEPTH spills cleanly to Vec and unwinds.
-        let total = INLINE_FUEL_DEPTH + 5;
+        // Deep nesting beyond INLINE_FUEL_DEPTH spills cleanly, finds both inline and
+        // overflow active scopes in O(1), triggers hash table resize, and unwinds cleanly.
+        let total = INLINE_FUEL_DEPTH + 180;
         for i in 0..total {
             let scc = u32::try_from(i).unwrap_or(0);
             let ptr = 0x1_0000 + i * 16;
             assert_eq!(st.enter(scc, ptr), ptr);
             assert_eq!(st.enter(scc, ptr + 8), ptr);
         }
+        assert_eq!(st.len(), total);
+        // Re-enter earliest inline SCC (0) and overflow SCCs while deeper scopes are active.
+        assert_eq!(st.enter(0, 0x9_0000), 0x1_0000);
+        let ovf_idx = INLINE_FUEL_DEPTH + 1;
+        let ovf_scc = u32::try_from(ovf_idx).unwrap_or(0);
+        assert_eq!(st.enter(ovf_scc, 0x9_0010), 0x1_0000 + ovf_idx * 16);
         assert_eq!(st.len(), total);
         st.exit(999);
         assert_eq!(st.len(), total);
@@ -167,5 +327,23 @@ mod tests {
             st.exit(scc);
         }
         assert!(st.is_empty());
+
+        // Direct OverflowIndex unit checks: empty remove/get, overwrite, collision shift, missing remove.
+        let mut idx = OverflowIndex::new();
+        assert_eq!(idx.get(1), None);
+        idx.remove(1);
+        idx.grow(8);
+        for k in 0u32..24 {
+            idx.insert(k, k as usize);
+        }
+        idx.insert(5, 99);
+        assert_eq!(idx.get(5), Some(99));
+        idx.remove(9999);
+        for k in 0u32..24 {
+            idx.remove(k);
+            assert_eq!(idx.get(k), None);
+        }
+        idx.clear();
+        assert_eq!(idx.get(0), None);
     }
 }

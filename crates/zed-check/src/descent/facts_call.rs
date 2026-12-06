@@ -26,6 +26,62 @@ use crate::descent::numeric_expr::{
 use crate::descent::{DescentOrigin, SizeChangeEdge, SizeChangeGraph, SizeRel};
 
 impl BodyWalker<'_> {
+    /// Records local-function refs from value names and punned record/call args (`R4-R7-U3`).
+    /// Zero-arg field UFCS (`index_ufcs_candidates`) indexes top-level signatures only,
+    /// so `Expr::Field` never resolves to a block-local function.
+    pub(crate) fn record_local_fn_expr_refs(&mut self, eid: ExprId, expr: &Expr) {
+        let Some(&caller) = self.local_fn_stack.last() else {
+            return;
+        };
+        match expr {
+            Expr::Name(_) => {
+                self.record_local_res(caller, self.inputs.resolved.expr_resolution(eid))
+            }
+            Expr::Record(fs) => {
+                for (i, f) in fs.iter().enumerate() {
+                    if f.value.is_none() {
+                        self.record_local_res(
+                            caller,
+                            self.inputs.resolved.record_field_pun_resolution(eid, i),
+                        );
+                    }
+                }
+            }
+            Expr::Call { args, .. }
+            | Expr::MethodCall { args, .. }
+            | Expr::MutMethodCall { args, .. }
+            | Expr::WithFacet { args, .. } => {
+                for (i, a) in args.iter().enumerate() {
+                    if a.value.is_none() {
+                        self.record_local_res(
+                            caller,
+                            self.inputs.resolved.call_arg_pun_resolution(eid, i),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_local_res(&mut self, caller: DefId, res: Option<&Resolution>) {
+        match res {
+            Some(Resolution::Single(d)) if self.local_fn_defs.contains(d) => {
+                self.local_fn_edges.push((caller, *d));
+            }
+            Some(Resolution::Overload(sid)) => {
+                if let Some(set) = self.inputs.resolved.overload_set(*sid) {
+                    for &d in &set.candidates {
+                        if self.local_fn_defs.contains(&d) {
+                            self.local_fn_edges.push((caller, d));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn record_resolved_call(
         &mut self,
         call_eid: ExprId,
@@ -106,57 +162,51 @@ impl BodyWalker<'_> {
 
     fn record_callback_res(
         &mut self,
-        site_eid: ExprId,
+        site: ExprId,
         sym: Option<SymId>,
         res: &Resolution,
-        may_be_fn_override: Option<bool>,
+        may: Option<bool>,
     ) {
         match res {
-            Resolution::Single(d) => {
-                self.record_callback_def(site_eid, sym, *d, may_be_fn_override);
-            }
-            Resolution::Overload(set_id) => {
-                if let Some(set) = self.inputs.resolved.overload_set(*set_id) {
+            Resolution::Single(d) => self.record_callback_def(site, sym, *d, may),
+            Resolution::Overload(sid) => {
+                if let Some(set) = self.inputs.resolved.overload_set(*sid) {
                     for &d in &set.candidates {
-                        self.record_callback_def(site_eid, sym, d, may_be_fn_override);
+                        self.record_callback_def(site, sym, d, may);
                     }
                 }
             }
-            _ => {
-                if may_be_fn_override.unwrap_or(false) {
-                    self.record_indirect_call(site_eid);
-                }
-            }
+            _ if may.unwrap_or(false) => self.record_indirect_call(site),
+            _ => {}
         }
     }
 
     fn record_callback_def(
         &mut self,
-        site_eid: ExprId,
+        site: ExprId,
         sym: Option<SymId>,
         def_id: DefId,
-        may_be_fn_override: Option<bool>,
+        may: Option<bool>,
     ) {
         if self.spec.scc_members.contains(&def_id) {
-            self.record_indirect_call(site_eid);
+            self.record_indirect_call(site);
         } else if self.local_fn_defs.contains(&def_id) {
-            if let Some(&caller_local) = self.local_fn_stack.last() {
-                self.local_fn_edges.push((caller_local, def_id));
+            if let Some(&caller) = self.local_fn_stack.last() {
+                self.local_fn_edges.push((caller, def_id));
             }
         } else if let Some(sig) = self.env.fn_sigs.get(&def_id) {
             if !sig.is_prelude {
                 self.out.external_callees.push(def_id);
             }
-        } else if sym.is_some_and(|s| self.lambda_syms.contains(&s)) {
-        } else {
-            let may_be_fn = may_be_fn_override.unwrap_or_else(|| {
+        } else if !sym.is_some_and(|s| self.lambda_syms.contains(&s)) {
+            let is_fn = may.unwrap_or_else(|| {
                 self.env
                     .def_types
                     .get(def_id)
                     .is_some_and(|&ty| self.env.arena.carriers(ty).contains(Carrier::Fn))
             });
-            if may_be_fn {
-                self.record_indirect_call(site_eid);
+            if is_fn {
+                self.record_indirect_call(site);
             }
         }
     }
@@ -193,18 +243,19 @@ impl BodyWalker<'_> {
             .filter_map(|(i, s)| s.map(|v| (i, v)))
         {
             if let Some(sub) = self.arg_subterm_fact(arg_val) {
+                let rel = if sub.strict {
+                    SizeRel::Strict
+                } else {
+                    SizeRel::Weak
+                };
                 edges.push(SizeChangeEdge {
                     src_param: sub.param_index,
                     dst_param: dst_slot,
-                    rel: if sub.strict {
-                        SizeRel::Strict
-                    } else {
-                        SizeRel::Weak
-                    },
+                    rel,
                     origin: DescentOrigin::StructuralSubterm,
                 });
             }
-            if let Some(ref solved_site) = solved
+            if let Some(ref s) = solved
                 && let Some(aff) = self.arg_affine(arg_val)
                 && !affine_mentions_any(&aff, &self.shadowed_syms)
             {
@@ -215,17 +266,11 @@ impl BodyWalker<'_> {
                         _ => None,
                     })
                 });
-                self.collect_numeric_edges(
-                    solved_site,
-                    &aff,
-                    dst_slot,
-                    dst_lo.as_ref(),
-                    &mut edges,
-                );
+                self.collect_numeric_edges(s, &aff, dst_slot, dst_lo.as_ref(), &mut edges);
             }
         }
-        if let Some(ref solved_site) = solved {
-            self.check_call_measure(callee_def, solved_site, &arg_affines);
+        if let Some(ref s) = solved {
+            self.check_call_measure(callee_def, s, &arg_affines);
         } else if self.spec.explicit_measure.is_some() {
             self.out.measure_verified = Some(false);
         }
@@ -355,8 +400,7 @@ impl BodyWalker<'_> {
                     });
                 }
                 Expr::Field { receiver, .. } | Expr::SafeField { receiver, .. } => {
-                    let recv_ty = self.env.expr_types.get(receiver.0).copied();
-                    if let Some(ty) = recv_ty
+                    if let Some(ty) = self.env.expr_types.get(receiver.0).copied()
                         && !is_structural_descent_type(&self.env.arena, ty)
                     {
                         return None;
@@ -386,43 +430,36 @@ pub(crate) fn detect_local_fn_cycle(defs: &[DefId], edges: &[(DefId, DefId)]) ->
             gb.add_edge(DsNodeId(ui as u32), DsNodeId(vi as u32));
         }
     }
-    let graph = gb.build();
-    let sccs = tarjan_scc(&graph);
-    for comp in &sccs.components {
-        if comp.len() > 1 {
-            return defs.get(comp[0].0 as usize).copied();
-        }
-    }
-    None
+    let sccs = tarjan_scc(&gb.build());
+    sccs.components
+        .iter()
+        .find(|c| c.len() > 1)
+        .and_then(|c| defs.get(c[0].0 as usize).copied())
 }
 
 fn guard_mentions_any(g: &NumericGuard, syms: &[SymId]) -> bool {
-    if syms.is_empty() {
-        return false;
-    }
-    match g {
-        NumericGuard::Lower { var, .. }
-        | NumericGuard::Upper { var, .. }
-        | NumericGuard::NeConst { var, .. } => syms.contains(var),
-        NumericGuard::Diff { lhs, rhs, .. }
-        | NumericGuard::SumUpper { lhs, rhs, .. }
-        | NumericGuard::SumLower { lhs, rhs, .. } => syms.contains(lhs) || syms.contains(rhs),
-    }
+    !syms.is_empty()
+        && match g {
+            NumericGuard::Lower { var, .. }
+            | NumericGuard::Upper { var, .. }
+            | NumericGuard::NeConst { var, .. } => syms.contains(var),
+            NumericGuard::Diff { lhs, rhs, .. }
+            | NumericGuard::SumUpper { lhs, rhs, .. }
+            | NumericGuard::SumLower { lhs, rhs, .. } => syms.contains(lhs) || syms.contains(rhs),
+        }
 }
 
 fn affine_mentions_any(a: &AffineExpr, syms: &[SymId]) -> bool {
-    if syms.is_empty() {
-        return false;
-    }
-    match a {
-        AffineExpr::Const(_) => false,
-        AffineExpr::VarOffset { var, .. }
-        | AffineExpr::NegVarOffset { var, .. }
-        | AffineExpr::IntDiv { var, .. } => syms.contains(var),
-        AffineExpr::DiffVars { lhs, rhs, .. } | AffineExpr::SumVars { lhs, rhs, .. } => {
-            syms.contains(lhs) || syms.contains(rhs)
+    !syms.is_empty()
+        && match a {
+            AffineExpr::Const(_) => false,
+            AffineExpr::VarOffset { var, .. }
+            | AffineExpr::NegVarOffset { var, .. }
+            | AffineExpr::IntDiv { var, .. } => syms.contains(var),
+            AffineExpr::DiffVars { lhs, rhs, .. } | AffineExpr::SumVars { lhs, rhs, .. } => {
+                syms.contains(lhs) || syms.contains(rhs)
+            }
         }
-    }
 }
 
 #[cfg(test)]
@@ -431,31 +468,22 @@ mod tests {
 
     #[test]
     fn detect_local_fn_cycle_and_affine_mentions_cover_all_forms() {
-        let d0 = DefId(10);
-        let d1 = DefId(11);
+        let (d0, d1, s0, s1, z) = (DefId(10), DefId(11), SymId(1), SymId(2), Int::zero());
         assert_eq!(detect_local_fn_cycle(&[d0, d1], &[]), None);
         assert_eq!(detect_local_fn_cycle(&[d0, d1], &[(d0, d0)]), Some(d0));
         assert_eq!(detect_local_fn_cycle(&[d0, d1], &[(d0, d1)]), None);
         assert!(detect_local_fn_cycle(&[d0, d1], &[(d0, d1), (d1, d0)]).is_some());
-
-        let s0 = SymId(1);
-        let s1 = SymId(2);
-        assert!(!affine_mentions_any(&AffineExpr::Const(Int::zero()), &[s0]));
-        assert!(affine_mentions_any(
-            &AffineExpr::DiffVars {
-                lhs: s0,
-                rhs: s1,
-                offset: Int::zero(),
-            },
-            &[s1],
-        ));
-        assert!(affine_mentions_any(
-            &AffineExpr::SumVars {
-                lhs: s0,
-                rhs: s1,
-                offset: Int::zero(),
-            },
-            &[s0],
-        ));
+        assert!(!affine_mentions_any(&AffineExpr::Const(z.clone()), &[s0]));
+        let diff = AffineExpr::DiffVars {
+            lhs: s0,
+            rhs: s1,
+            offset: z.clone(),
+        };
+        let sum = AffineExpr::SumVars {
+            lhs: s0,
+            rhs: s1,
+            offset: z,
+        };
+        assert!(affine_mentions_any(&diff, &[s1]) && affine_mentions_any(&sum, &[s0]));
     }
 }

@@ -54,9 +54,6 @@ pub(crate) fn order_top_decls_sccs(
     resolved: &ResolvedUnit,
 ) -> Vec<DeclScc> {
     let n = top_decls.len();
-    if n == 0 {
-        return Vec::new();
-    }
     let (def_to_idx, by_name, loop_bind_decls) = index_value_decls(ast, top_decls, resolved);
     if def_to_idx.is_empty() {
         return (0..n)
@@ -108,34 +105,28 @@ fn build_decl_sccs(
     for comp in components {
         let mut decl_idxs: Vec<usize> = comp
             .iter()
-            .map(|node| node.0 as usize)
+            .map(|n| n.0 as usize)
             .filter(|&i| i < n)
             .collect();
         if decl_idxs.is_empty() {
             continue;
         }
         decl_idxs.sort_unstable();
-        let has_hub_cycle = comp.len() > decl_idxs.len();
         let is_recursive = decl_idxs.len() > 1
-            || has_hub_cycle
+            || comp.len() > decl_idxs.len()
             || (decl_idxs.len() == 1 && self_edges[decl_idxs[0]]);
-        if !is_recursive {
-            out.push(DeclScc {
-                decl_indices: decl_idxs,
-                is_recursive: false,
-                local_edges: Vec::new(),
-            });
-            continue;
-        }
-
-        local_map.clear();
-        for (local, &global) in decl_idxs.iter().enumerate() {
-            local_map.insert(global, local);
-        }
-        let local_edges = extract_local_edges(graph, &decl_idxs, &local_map, self_edges, n);
+        let local_edges = if is_recursive {
+            local_map.clear();
+            for (local, &global) in decl_idxs.iter().enumerate() {
+                local_map.insert(global, local);
+            }
+            extract_local_edges(graph, &decl_idxs, &local_map, self_edges, n)
+        } else {
+            Vec::new()
+        };
         out.push(DeclScc {
             decl_indices: decl_idxs,
-            is_recursive: true,
+            is_recursive,
             local_edges,
         });
     }
@@ -348,44 +339,43 @@ fn index_value_decls(
     let mut binder_by_span: Option<FastHashMap<(SymId, Span), DefId>> = None;
     for (idx, &raw_id) in top_decls.iter().enumerate() {
         let decl_id = unwrap_decl(ast, raw_id);
-        match ast.decl(decl_id) {
-            Some(Decl::Function { name, .. } | Decl::Method { name, .. }) => {
-                if let Some(def_id) = resolved.decl_def(decl_id) {
-                    def_to_idx.insert(def_id, idx);
-                    by_name.entry(*name).or_default().push(idx);
-                }
+        let Some(decl) = ast.decl(decl_id) else {
+            continue;
+        };
+        if matches!(
+            decl,
+            Decl::Function { .. }
+                | Decl::Method { .. }
+                | Decl::Bind { .. }
+                | Decl::IndexedDef { .. }
+        ) && let Some(def_id) = resolved.decl_def(decl_id)
+        {
+            def_to_idx.insert(def_id, idx);
+            if let Decl::Function { name, .. } | Decl::Method { name, .. } = decl {
+                by_name.entry(*name).or_default().push(idx);
             }
-            Some(Decl::Bind { targets, value, .. }) => {
-                if matches!(ast.expr(*value), Some(Expr::Loop { .. })) {
-                    loop_bind_decls[idx] = true;
-                }
-                if let Some(def_id) = resolved.decl_def(decl_id) {
-                    def_to_idx.insert(def_id, idx);
-                }
-                if targets.len() > 1 {
-                    let bspan = ast.decl_span(decl_id).unwrap_or_else(Span::synthetic);
-                    let map = binder_by_span.get_or_insert_with(|| {
-                        resolved
-                            .defs
-                            .iter_enumerated()
-                            .map(|(d, info)| ((info.name, info.span), d))
-                            .collect()
-                    });
-                    for t in targets {
-                        if let BindTarget::Name(sym) = *t
-                            && let Some(&d) = map.get(&(sym, bspan))
-                        {
-                            def_to_idx.insert(d, idx);
-                        }
+        }
+        if let Decl::Bind { targets, value, .. } = decl {
+            if matches!(ast.expr(*value), Some(Expr::Loop { .. })) {
+                loop_bind_decls[idx] = true;
+            }
+            if targets.len() > 1 {
+                let bspan = ast.decl_span(decl_id).unwrap_or_else(Span::synthetic);
+                let map = binder_by_span.get_or_insert_with(|| {
+                    resolved
+                        .defs
+                        .iter_enumerated()
+                        .map(|(d, info)| ((info.name, info.span), d))
+                        .collect()
+                });
+                for t in targets {
+                    if let BindTarget::Name(sym) = *t
+                        && let Some(&d) = map.get(&(sym, bspan))
+                    {
+                        def_to_idx.insert(d, idx);
                     }
                 }
             }
-            Some(Decl::IndexedDef { .. }) => {
-                if let Some(def_id) = resolved.decl_def(decl_id) {
-                    def_to_idx.insert(def_id, idx);
-                }
-            }
-            _ => {}
         }
     }
     (def_to_idx, by_name, loop_bind_decls)
@@ -409,27 +399,40 @@ impl DepCollector<'_> {
         let is_loop_bind = self.loop_bind_decls.get(src_idx).copied().unwrap_or(false);
         let mut stack: Vec<(ExprId, Option<DefId>)> = roots.to_vec();
         while let Some((eid, owner)) = stack.pop() {
+            let Some(expr) = self.ast.expr(eid) else {
+                continue;
+            };
             if is_loop_bind
-                && let Some(Expr::ReadFacet { receiver, .. }) = self.ast.expr(eid)
+                && let Expr::ReadFacet { receiver, .. } = expr
                 && let Some(Resolution::Single(def_id)) = self.resolved.expr_resolution(*receiver)
                 && self.def_to_idx.get(def_id) == Some(&src_idx)
             {
-                // Stratified Tier-3 `loop_name::frames[...]` lookback is checked by `gen/loop_plan.rs`.
                 continue;
             }
-            match self.resolved.expr_resolution(eid) {
-                Some(Resolution::Single(def_id)) => {
-                    if let Some(&dst) = self.def_to_idx.get(def_id) {
-                        if dst == src_idx {
-                            self.self_edges[src_idx] = true;
-                        } else {
-                            self.edges.push((src_idx, dst));
+            if let Some(res) = self.resolved.expr_resolution(eid) {
+                self.record_res(src_idx, res);
+            }
+            match expr {
+                Expr::Call { args, .. }
+                | Expr::MethodCall { args, .. }
+                | Expr::MutMethodCall { args, .. }
+                | Expr::WithFacet { args, .. } => {
+                    for (i, a) in args.iter().enumerate() {
+                        if a.value.is_none()
+                            && let Some(r) = self.resolved.call_arg_pun_resolution(eid, i)
+                        {
+                            self.record_res(src_idx, r);
                         }
                     }
                 }
-                Some(Resolution::Overload(set_id)) => self.link_overload_set(src_idx, *set_id),
-                Some(Resolution::Ufcs { method_name, .. }) => {
-                    self.link_ufcs_name(src_idx, *method_name);
+                Expr::Record(fs) => {
+                    for (i, f) in fs.iter().enumerate() {
+                        if f.value.is_none()
+                            && let Some(r) = self.resolved.record_field_pun_resolution(eid, i)
+                        {
+                            self.record_res(src_idx, r);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -437,45 +440,58 @@ impl DepCollector<'_> {
         }
     }
 
+    fn record_res(&mut self, src_idx: usize, res: &Resolution) {
+        match res {
+            Resolution::Single(d) => {
+                if let Some(&dst) = self.def_to_idx.get(d) {
+                    if dst == src_idx {
+                        self.self_edges[src_idx] = true;
+                    } else {
+                        self.edges.push((src_idx, dst));
+                    }
+                }
+            }
+            Resolution::Overload(set_id) => self.link_overload_set(src_idx, *set_id),
+            Resolution::Ufcs { method_name, .. } => self.link_ufcs_name(src_idx, *method_name),
+            _ => {}
+        }
+    }
+
     fn link_overload_set(&mut self, src_idx: usize, set_id: OverloadSetId) {
         if let Some(&hub) = self.set_hubs.get(&set_id) {
             self.edges.push((src_idx, hub));
-            return;
+        } else if let Some(set) = self.resolved.overload_set(set_id) {
+            let targets: Vec<usize> = set
+                .candidates
+                .iter()
+                .filter_map(|d| self.def_to_idx.get(d).copied())
+                .collect();
+            if let Some(hub) = self.alloc_hub(src_idx, &targets) {
+                self.set_hubs.insert(set_id, hub);
+            }
         }
-        let Some(set) = self.resolved.overload_set(set_id) else {
-            return;
-        };
-        let targets: Vec<usize> = set
-            .candidates
-            .iter()
-            .filter_map(|d| self.def_to_idx.get(d).copied())
-            .collect();
-        if targets.is_empty() {
-            return;
-        }
-        let hub = self.next_node;
-        self.next_node += 1;
-        self.set_hubs.insert(set_id, hub);
-        for dst in targets {
-            self.edges.push((hub, dst));
-        }
-        self.edges.push((src_idx, hub));
     }
 
     fn link_ufcs_name(&mut self, src_idx: usize, name: SymId) {
         if let Some(&hub) = self.name_hubs.get(&name) {
             self.edges.push((src_idx, hub));
-            return;
+        } else if let Some(targets) = self.by_name.get(&name)
+            && let Some(hub) = self.alloc_hub(src_idx, targets)
+        {
+            self.name_hubs.insert(name, hub);
         }
-        let Some(targets) = self.by_name.get(&name) else {
-            return;
-        };
+    }
+
+    fn alloc_hub(&mut self, src_idx: usize, targets: &[usize]) -> Option<usize> {
+        if targets.is_empty() {
+            return None;
+        }
         let hub = self.next_node;
         self.next_node += 1;
-        self.name_hubs.insert(name, hub);
         for &dst in targets {
             self.edges.push((hub, dst));
         }
         self.edges.push((src_idx, hub));
+        Some(hub)
     }
 }

@@ -315,6 +315,9 @@ impl BodyWalker<'_> {
         let Some(expr) = self.inputs.ast.expr(eid) else {
             return;
         };
+        if !self.local_fn_stack.is_empty() {
+            self.record_local_fn_expr_refs(eid, expr);
+        }
         match expr {
             Expr::If {
                 cond,

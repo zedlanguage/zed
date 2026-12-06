@@ -43,6 +43,9 @@ pub(crate) struct DeclCertInfo {
     pub(crate) has_indirect_call: bool,
     /// Deduplicated resolved user callee `DefId`s invoked inside this body.
     pub(crate) callees: Vec<DefId>,
+    /// Deduplicated user callable `DefId`s referenced anywhere in this body
+    /// (direct calls, methods, infix ops, and first-class value-position refs).
+    pub(crate) fn_refs: Vec<DefId>,
     /// Deduplicated user callable `DefId`s passed as callbacks inside this body.
     pub(crate) callback_defs: Vec<DefId>,
     /// `Expr::Loop` handles inside this body paired with extracted variant metadata.
@@ -60,6 +63,8 @@ struct BodyScan<'a> {
     interner: &'a Interner,
     seen_callees: FastHashSet<DefId>,
     callees: Vec<DefId>,
+    seen_fn_refs: FastHashSet<DefId>,
+    fn_refs: Vec<DefId>,
     seen_callbacks: FastHashSet<DefId>,
     callback_defs: Vec<DefId>,
     loops: Vec<(ExprId, LoopVarInfo)>,
@@ -106,6 +111,8 @@ pub(crate) fn scan_callable_decls(
                 interner,
                 seen_callees: FastHashSet::default(),
                 callees: Vec::new(),
+                seen_fn_refs: FastHashSet::default(),
+                fn_refs: Vec::new(),
                 seen_callbacks: FastHashSet::default(),
                 callback_defs: Vec::new(),
                 loops: Vec::new(),
@@ -129,6 +136,7 @@ pub(crate) fn scan_callable_decls(
                     has_heap_alloc: scan.has_heap_alloc,
                     has_indirect_call: scan.has_indirect_call,
                     callees: scan.callees,
+                    fn_refs: scan.fn_refs,
                     callback_defs: scan.callback_defs,
                     loops: scan.loops,
                     fors: scan.fors,
@@ -154,7 +162,6 @@ impl BodyScan<'_> {
             match expr {
                 Expr::Array(_)
                 | Expr::Display(DisplayExpr::Set(_) | DisplayExpr::Map(_))
-                | Expr::Record(_)
                 | Expr::With { .. }
                 | Expr::String(_)
                 | Expr::StringInterp { .. }
@@ -163,12 +170,23 @@ impl BodyScan<'_> {
                 | Expr::Binary {
                     op: BinOp::Concat, ..
                 } => self.has_heap_alloc = true,
+                Expr::Record(fields) => {
+                    self.has_heap_alloc = true;
+                    self.record_record_pun_fn_refs(eid, fields);
+                }
                 Expr::Tuple(elems) if !elems.is_empty() => self.has_heap_alloc = true,
-                Expr::Call { callee, args } => self.record_call(eid, *callee, args),
+                Expr::Call { callee, args } => {
+                    self.record_call(eid, *callee, args);
+                    self.record_call_arg_pun_fn_refs(eid, args);
+                }
                 Expr::MethodCall { method, args, .. } => {
                     self.record_method_call(eid, *method, args);
+                    self.record_call_arg_pun_fn_refs(eid, args);
                 }
-                Expr::InfixCall { .. } => {
+                Expr::MutMethodCall { args, .. } | Expr::WithFacet { args, .. } => {
+                    self.record_call_arg_pun_fn_refs(eid, args);
+                }
+                Expr::Field { .. } | Expr::SafeField { .. } | Expr::InfixCall { .. } => {
                     if let Some(d) = self.typed.selected_call(eid)
                         && self.is_user_callable(d)
                     {
@@ -188,6 +206,7 @@ impl BodyScan<'_> {
                         self.local_bindings += count_pat_locals(self.ast, arm.pat);
                     }
                 }
+                Expr::Name(_) => self.record_name_fn_ref(eid),
                 Expr::Block { stmts, .. } => {
                     for &sid in stmts {
                         self.count_stmt_locals(sid);
@@ -222,8 +241,57 @@ impl BodyScan<'_> {
     }
 
     fn push_callee(&mut self, def_id: DefId) {
+        self.push_fn_ref(def_id);
         if self.seen_callees.insert(def_id) {
             self.callees.push(def_id);
+        }
+    }
+
+    fn push_fn_ref(&mut self, def_id: DefId) {
+        if self.seen_fn_refs.insert(def_id) {
+            self.fn_refs.push(def_id);
+        }
+    }
+
+    fn record_name_fn_ref(&mut self, eid: ExprId) {
+        if let Some(res) = self.resolved.expr_resolution(eid) {
+            self.record_res_fn_refs(res);
+        }
+    }
+
+    fn record_call_arg_pun_fn_refs(&mut self, eid: ExprId, args: &[CallArg]) {
+        for (idx, arg) in args.iter().enumerate() {
+            if arg.value.is_none()
+                && let Some(res) = self.resolved.call_arg_pun_resolution(eid, idx)
+            {
+                self.record_res_fn_refs(res);
+            }
+        }
+    }
+
+    fn record_record_pun_fn_refs(&mut self, eid: ExprId, fields: &[zed_syntax::ast::RecordField]) {
+        for (idx, field) in fields.iter().enumerate() {
+            if field.value.is_none()
+                && let Some(res) = self.resolved.record_field_pun_resolution(eid, idx)
+            {
+                self.record_res_fn_refs(res);
+            }
+        }
+    }
+
+    fn record_res_fn_refs(&mut self, res: &Resolution) {
+        match res {
+            Resolution::Single(d) if self.is_user_callable(*d) => self.push_fn_ref(*d),
+            Resolution::Overload(set_id) => {
+                if let Some(set) = self.resolved.overload_set(*set_id) {
+                    for &d in &set.candidates {
+                        if self.is_user_callable(d) {
+                            self.push_fn_ref(d);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

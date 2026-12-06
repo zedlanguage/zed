@@ -38,7 +38,15 @@ pub(crate) struct CertBuildCtx<'a> {
 
 /// Groups analyzed callable definitions in `table.def_order` into exact SCCs
 /// ordered callee-first so every external callee is verified before its caller.
-pub(crate) fn group_verdicts_into_sccs(table: &TerminationTable) -> Vec<Vec<DefId>> {
+///
+/// Includes both direct call edges (`size_change_graphs`) and first-class
+/// value-position callable references (`decl_info.fn_refs`) so `rec_effects`,
+/// `zed-check` (`E_FUEL_SCC_MISMATCH`), `zed-kernel`, and `zed-codegen`
+/// (`FuelSccPlan`) share one canonical SCC partition (`R4-R7-U1`).
+pub(crate) fn group_verdicts_into_sccs(
+    table: &TerminationTable,
+    decl_info: &FastHashMap<DefId, DeclCertInfo>,
+) -> Vec<Vec<DefId>> {
     let n = table.def_order.len();
     if n == 0 {
         return Vec::new();
@@ -53,6 +61,13 @@ pub(crate) fn group_verdicts_into_sccs(table: &TerminationTable) -> Vec<Vec<DefI
         if let Some(verdict) = table.get(def_id) {
             for g in &verdict.size_change_graphs {
                 if let Some(&v) = def_to_pos.get(&g.callee) {
+                    gb.add_edge(NodeId(u as u32), NodeId(v as u32));
+                }
+            }
+        }
+        if let Some(info) = decl_info.get(&def_id) {
+            for &target in &info.fn_refs {
+                if let Some(&v) = def_to_pos.get(&target) {
                     gb.add_edge(NodeId(u as u32), NodeId(v as u32));
                 }
             }

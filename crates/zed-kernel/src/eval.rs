@@ -341,8 +341,8 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 self.active_cap_fids.pop();
                 Ok(FrameResult::Next(StepTarget::Apply(val)))
             }
-            Frame::ExitFuelScope { scc_id } => {
-                self.pop_fuel_scope(scc_id);
+            Frame::FuelBoundary(boundary) => {
+                self.exit_fuel_boundary(boundary);
                 Ok(FrameResult::Next(StepTarget::Apply(val)))
             }
             Frame::ExitLoopScope { .. } => Ok(FrameResult::Next(StepTarget::Apply(val))),

@@ -285,7 +285,7 @@ pub fn publish_rec_effects_from_typed(
     dag: &mut CompileDag,
 ) -> RecEffectsTable {
     let decl_info = scan_callable_decls(ast, top_decls, resolved, typed, interner);
-    let scc_groups = group_verdicts_into_sccs(typed.termination_table());
+    let scc_groups = group_verdicts_into_sccs(typed.termination_table(), &decl_info);
     let existing = map_defs_to_existing_effects_nodes(dag);
     let neg_defs: FastHashSet<DefId> = typed
         .rec_summary()

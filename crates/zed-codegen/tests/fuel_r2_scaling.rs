@@ -15,7 +15,7 @@ use zed_benchkit::{
 use zed_codegen::{AtomTable, FuelLimits, JitConfig, JitModule, OptLevel};
 use zed_intern::Interner;
 use zed_num::Int;
-use zed_rt::RtContext;
+use zed_rt::{FuelScopeStack, OwnedWord, RtContext};
 use zed_span::Span;
 use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, FuncId, ModuleBuilder, ParamSpec, PrimOp, RegionKind,
@@ -269,7 +269,9 @@ fn fuel_r2_pmu_1x_to_8x_scaling_and_negative_controls() -> TestResult {
         neg_alloc.assert_bytes(BytesExpectation::ExpectZero),
         Err(BenchError::UnexpectedAllocation { .. })
     ));
-    run_fuel_sites_per_function_1x_to_8x()
+    run_fuel_sites_per_function_1x_to_8x()?;
+    run_post_trip_early_exit_o1_benchmark()?;
+    run_fuel_scope_stack_overflow_scaling()
 }
 
 /// Builds a single fueled function containing `site_count` sequential intra-SCC
@@ -452,5 +454,243 @@ fn run_fuel_sites_per_function_1x_to_8x() -> TestResult {
         },
     )?;
     assert_report_ok(&rep_flat, BytesExpectation::MustAllocate)?;
+    Ok(())
+}
+
+struct PostTripModule {
+    zir: ZirModule,
+    atoms: AtomTable,
+    fuel: FuelLimits,
+    make_cb_fid: FuncId,
+    g_fid: FuncId,
+}
+
+/// Builds a ZIR module (`R4-R7-U4`, `#1077`) where `@fuel(2) g(cb, n, iters)`
+/// re-enters via an unfueled external helper `ap(cb, n - 1, iters)` and then
+/// calls an unfueled `Theta` loop `burn(iters)` AFTER `ap` returns.
+///
+/// With `emit_post_non_scc_fuel_check` active, `g` aborts immediately after `ap`
+/// trips fuel without executing `burn(iters)` (`~1.00x <= 1.5x`, `0 -> 0 B`).
+/// Disabling `emit_post_non_scc_fuel_check` executes `burn(iters)` on every
+/// active frame (`~8.0x >> 1.5x`), deterministically killing the revert.
+fn build_post_trip_early_exit_module() -> Result<PostTripModule, Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let atoms = AtomTable::from_interner(&mut interner);
+    let span = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let unk_f = EdgeFact::typed(ZirType::Unknown);
+
+    let mut b = ModuleBuilder::new();
+
+    // 1. Unfueled `burn(iters: int) -> int`: counts `iters` down to 0 in a Theta loop.
+    let (burn_fid, burn_body, burn_ps) = b.begin_function(
+        interner.intern("burn"),
+        &[ParamSpec::new(int_f.clone())],
+        true,
+        span,
+    )?;
+    let (tb, tp) = b.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec::new(int_f.clone()), ParamSpec::new(int_f.clone())],
+    )?;
+    let (_, one_t) = b.emit_const(tb, ConstVal::Int(Int::from(1)), int_f.clone(), span)?;
+    let (_, z_t) = b.emit_const(tb, ConstVal::Int(Int::zero()), int_f.clone(), span)?;
+    let (_, next_i) = b.emit_prim(tb, PrimOp::Sub, &[tp[0], one_t], int_f.clone(), span)?;
+    let (_, next_a) = b.emit_prim(tb, PrimOp::Add, &[tp[1], one_t], int_f.clone(), span)?;
+    let (_, cont) = b.emit_prim(tb, PrimOp::Gt, &[next_i, z_t], bool_f.clone(), span)?;
+    b.set_region_results(tb, &[cont, next_i, next_a])?;
+    let (_, z_init) = b.emit_const(burn_body, ConstVal::Int(Int::zero()), int_f.clone(), span)?;
+    let (_, th_out) = b.emit_theta(
+        burn_body,
+        tb,
+        &[burn_ps[0], z_init],
+        &[int_f.clone(), int_f.clone()],
+        span,
+    )?;
+    b.set_region_results(burn_body, &[th_out[1]])?;
+
+    // 2. Unfueled `ap(cb, n, iters)`: indirect callback call (stays outside `g`'s SCC).
+    let (ap_fid, ap_body, ap_ps) = b.begin_function(
+        interner.intern("ap"),
+        &[
+            ParamSpec::new(unk_f.clone()),
+            ParamSpec::new(int_f.clone()),
+            ParamSpec::new(int_f.clone()),
+        ],
+        true,
+        span,
+    )?;
+    let (_, ap_out) = b.emit_apply(
+        ap_body,
+        ApplyTarget::Indirect,
+        &[ap_ps[0], ap_ps[0], ap_ps[1], ap_ps[2]],
+        std::slice::from_ref(&unk_f),
+        span,
+    )?;
+    b.set_region_results(ap_body, &ap_out)?;
+
+    // 3. Fueled `@fuel(2) g(cb, n, iters)`: calls `ap(cb, n - 1, iters)` then `burn(iters)`.
+    let (g_fid, g_body, g_ps) = b.begin_function(
+        interner.intern("g"),
+        &[
+            ParamSpec::new(unk_f.clone()),
+            ParamSpec::new(int_f.clone()),
+            ParamSpec::new(int_f.clone()),
+        ],
+        true,
+        span,
+    )?;
+    let (_, z_g) = b.emit_const(g_body, ConstVal::Int(Int::zero()), int_f.clone(), span)?;
+    let (_, is_done) = b.emit_prim(g_body, PrimOp::Le, &[g_ps[1], z_g], bool_f, span)?;
+    let br_params = [
+        ParamSpec::new(unk_f.clone()),
+        ParamSpec::new(int_f.clone()),
+        ParamSpec::new(int_f.clone()),
+    ];
+    let (br_rec, rp) = b.create_region(RegionKind::GammaBranch, &br_params)?;
+    let (_, one_r) = b.emit_const(br_rec, ConstVal::Int(Int::from(1)), int_f.clone(), span)?;
+    let (_, n_m1) = b.emit_prim(br_rec, PrimOp::Sub, &[rp[1], one_r], int_f.clone(), span)?;
+    let (_, r1) = b.emit_apply(
+        br_rec,
+        ApplyTarget::Direct(ap_fid),
+        &[rp[0], n_m1, rp[2]],
+        std::slice::from_ref(&unk_f),
+        span,
+    )?;
+    let (_, r2) = b.emit_apply(
+        br_rec,
+        ApplyTarget::Direct(burn_fid),
+        &[rp[2]],
+        std::slice::from_ref(&int_f),
+        span,
+    )?;
+    let (_, sum) = b.emit_prim(br_rec, PrimOp::Add, &[r1[0], r2[0]], unk_f.clone(), span)?;
+    b.set_region_results(br_rec, &[sum])?;
+
+    let (br_done, _) = b.create_region(RegionKind::GammaBranch, &br_params)?;
+    let (_, z_done) = b.emit_const(br_done, ConstVal::Int(Int::zero()), int_f.clone(), span)?;
+    b.set_region_results(br_done, &[z_done])?;
+
+    let (_, g_out) = b.emit_gamma(
+        g_body,
+        is_done,
+        &[g_ps[0], g_ps[1], g_ps[2]],
+        &[br_rec, br_done],
+        std::slice::from_ref(&unk_f),
+        span,
+    )?;
+    b.set_region_results(g_body, &g_out)?;
+
+    // 4. Unfueled `make_cb()`: constructs a zero-capture closure forwarding directly to `g`.
+    let (make_cb_fid, mc_body, _) =
+        b.begin_function(interner.intern("make_cb"), &[], true, span)?;
+    let (lam_reg, lp) = b.create_region(RegionKind::Lambda, &br_params)?;
+    let (_, l_out) = b.emit_apply(
+        lam_reg,
+        ApplyTarget::Direct(g_fid),
+        &[lp[0], lp[1], lp[2]],
+        std::slice::from_ref(&unk_f),
+        span,
+    )?;
+    b.set_region_results(lam_reg, &l_out)?;
+    let (_, clo) = b.emit_lambda(mc_body, lam_reg, 3, 1, &[], unk_f, span)?;
+    b.set_region_results(mc_body, &[clo])?;
+
+    b.set_entry(make_cb_fid);
+    let fuel = FuelLimits::new().with_limit(g_fid, 2);
+    Ok(PostTripModule {
+        zir: b.finish(),
+        atoms,
+        fuel,
+        make_cb_fid,
+        g_fid,
+    })
+}
+
+fn run_post_trip_early_exit_o1_benchmark() -> TestResult {
+    let m = build_post_trip_early_exit_module()?;
+    let rc = plan_module_rc(&m.zir)?;
+    let cfg = JitConfig {
+        opt_level: OptLevel::Speed,
+        enable_proof_opts: true,
+        atoms: m.atoms,
+    };
+    let jit = JitModule::compile_with_fuel(&m.zir, &rc, cfg, &m.fuel)?;
+    let rep = check_scaling(
+        "jit_post_trip_early_exit_o1_zero_alloc_50000_to_400000",
+        50_000,
+        3,
+        |n| {
+            let mut ctx = RtContext::new(20_000);
+            let cb = jit.call_func_owned(m.make_cb_fid, &mut ctx, &[]).ok()?;
+            let depth = OwnedWord::int(6);
+            let iters = OwnedWord::int(n as i64);
+            Some((RefCell::new(ctx), cb, depth, iters))
+        },
+        |slot| {
+            let Some((ctx_cell, cb, depth, iters)) = slot else {
+                return u32::MAX;
+            };
+            let mut ctx = ctx_cell.borrow_mut();
+            let atom = match jit.call_func_owned(m.g_fid, &mut ctx, &[cb, depth, iters]) {
+                Ok(w) => {
+                    let a = w
+                        .as_ref(&ctx.heap)
+                        .ok()
+                        .and_then(|r| r.as_atom())
+                        .unwrap_or(u32::MAX);
+                    let _ = ctx.heap.release(w);
+                    a
+                }
+                Err(_) => u32::MAX,
+            };
+            assert_eq!(atom, m.atoms.fuel_exhausted);
+            black_box(atom)
+        },
+    )?;
+    eprintln!(
+        "{}: metric={:?} work={:.2}x ({} -> {}) bytes={:?} ({} -> {})",
+        rep.name,
+        rep.metric,
+        rep.work_ratio,
+        rep.work_small,
+        rep.work_large,
+        rep.bytes_ratio,
+        rep.bytes_small,
+        rep.bytes_large,
+    );
+    rep.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
+    rep.assert_bytes(BytesExpectation::ExpectZero)?;
+    Ok(())
+}
+
+/// Verifies `FuelScopeStack` deep nesting beyond `INLINE_FUEL_DEPTH` (`1,024 -> 8,192`
+/// distinct SCCs) scales linearly in `O(D)` (`<= 9.0x` work & bytes) via the open-addressed
+/// `OverflowIndex`, catching any revert to `O(D^2)` linear overflow scanning (`~64x >> 10.5x`, `R4-R7-U2`).
+fn run_fuel_scope_stack_overflow_scaling() -> TestResult {
+    let rep = check_scaling(
+        "fuel_scope_stack_overflow_1024_to_8192",
+        1_024,
+        3,
+        |n| (0..n as u32).collect::<Vec<u32>>(),
+        |sccs| {
+            let mut st = FuelScopeStack::new();
+            let mut acc = 0usize;
+            for &scc in sccs {
+                let slot = 0x10_0000 + (scc as usize) * 16;
+                acc = acc.wrapping_add(st.enter(scc, slot));
+            }
+            for &scc in sccs {
+                let probe = 0x90_0000 + (scc as usize) * 16;
+                acc = acc.wrapping_add(st.enter(scc, probe));
+            }
+            for &scc in sccs.iter().rev() {
+                st.exit(scc);
+            }
+            black_box((st, acc))
+        },
+    )?;
+    assert_report_ok(&rep, BytesExpectation::MustAllocate)?;
     Ok(())
 }

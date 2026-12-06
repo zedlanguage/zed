@@ -61,15 +61,27 @@ pub(crate) fn break_to_frame_result(
     }
 }
 
+/// Fuel scope / call boundary marker on the kernel evaluation stack (`R4-R7-U5`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FuelBoundary {
+    /// Exits a freshly opened `@fuel(n)` SCC scope and restores caller SCC ownership.
+    ExitScope { scc_id: u32, prev_scc: Option<u32> },
+    /// Exits a re-entrant activation of an already-active `@fuel(n)` SCC without
+    /// popping the outer scope, restoring caller SCC ownership.
+    ExitReentry { scc_id: u32, prev_scc: Option<u32> },
+    /// Post-call barrier pushed when a fueled SCC frame invokes a non-intra-SCC
+    /// callee; restores `caller_scc` so `take_tripped_fuel_unwind` aborts `caller_scc`
+    /// if its scope tripped during the call (matching native `emit_post_non_scc_fuel_check`).
+    AfterCall { caller_scc: u32 },
+}
+
 pub(crate) enum Frame {
     RestoreBind {
         name: SymId,
         prev: Option<Value>,
     },
     RestoreEnv(BTreeMap<SymId, Value>),
-    ExitFuelScope {
-        scc_id: u32,
-    },
+    FuelBoundary(FuelBoundary),
     ExitLoopScope {
         step_body: TermId,
     },
@@ -417,34 +429,14 @@ impl EvalSession<'_, '_> {
         self.invoke_closure_with_fuel(callee, args, frames)
     }
 
-    /// Calls a closure value directly from family/fold/fix helpers.
+    /// Calls a closure value directly from family/fold/fix/collection helpers
+    /// with full `@fuel(n)` SCC scope entry/re-entry enforcement (`R4-R7-U5`).
     pub(crate) fn apply_value_call(
         &mut self,
         callee: Value,
         args: Vec<Value>,
     ) -> Result<EvalOutcome, KernelError> {
-        if callee.is_atom() {
-            return Ok(EvalOutcome::Value(callee));
-        }
-        let Ok(closure) = callee.into_closure() else {
-            return Err(KernelError::NotCallable);
-        };
-        if closure.params.len() != args.len() {
-            return Err(KernelError::ArityMismatch {
-                expected: closure.params.len(),
-                got: args.len(),
-            });
-        }
-        let mut callee_env = closure.captures;
-        for (param, arg) in closure.params.into_iter().zip(args) {
-            callee_env.insert(param, arg);
-        }
-        let saved = std::mem::replace(&mut self.env, callee_env);
-        self.active_cap_fids.push(None);
-        let outcome = self.eval_term_internal(closure.body);
-        self.active_cap_fids.pop();
-        self.env = saved;
-        outcome
+        self.apply_closure_with_fuel(callee, args)
     }
 }
 

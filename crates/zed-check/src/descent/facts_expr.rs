@@ -260,21 +260,16 @@ impl BodyWalker<'_> {
                 if !names.is_empty() {
                     stack.push(WalkOp::ShadowSyms(names));
                 }
+                for d in params.iter().rev().filter_map(|p| p.default) {
+                    push_non_tail(d, stack);
+                }
             }
-            Expr::String(_) => {
-                self.out.has_heap_alloc = true;
-            }
-            Expr::Unary { operand, .. }
-            | Expr::Is { expr: operand, .. }
-            | Expr::Field {
-                receiver: operand, ..
-            }
-            | Expr::SafeField {
-                receiver: operand, ..
-            }
-            | Expr::ReadFacet {
-                receiver: operand, ..
-            } => push_non_tail(*operand, stack),
+            Expr::String(_) => self.out.has_heap_alloc = true,
+            Expr::Unary { operand: op, .. }
+            | Expr::Is { expr: op, .. }
+            | Expr::Field { receiver: op, .. }
+            | Expr::SafeField { receiver: op, .. }
+            | Expr::ReadFacet { receiver: op, .. } => push_non_tail(*op, stack),
             Expr::Tuple(xs) => {
                 if !xs.is_empty() {
                     self.out.has_heap_alloc = true;
@@ -304,21 +299,17 @@ impl BodyWalker<'_> {
                 push_args(args, stack);
                 push_non_tail(*receiver, stack);
             }
-            Expr::WithFacet {
-                base: receiver,
-                facet,
-                args,
-            } => {
+            Expr::WithFacet { base, facet, args } => {
                 if matches!(
                     self.inputs.interner.resolve(*facet),
                     Some("measure" | "decreases")
                 ) && args.len() == 1
                     && let Some(m_expr) = args[0].value
                 {
-                    self.record_loop_measure(*receiver, m_expr);
+                    self.record_loop_measure(*base, m_expr);
                 }
                 push_args(args, stack);
-                push_non_tail(*receiver, stack);
+                push_non_tail(*base, stack);
             }
             _ => {}
         }
