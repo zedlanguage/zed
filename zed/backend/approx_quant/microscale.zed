@@ -1,0 +1,456 @@
+// OCP MX v1.0 (`MXFP4`/`MXFP6`/`MXFP8`/`MXINT8`, `block = 32`, shared `E8M0`)
+// and NVFP4 (`block = 16`, per-block `E4M3` + outer global scale) microscaling
+// (`R9-02b/approx-quant`, `design/04-05 §6.1`).
+
+struct MxBlock {
+    elem_id: int = 8,
+    e8m0_scale: int = 127,
+    codes: Vec(int) = [],
+}
+
+struct NvFp4Block {
+    e4m3_scale: int = 56,
+    tensor_scale: f64 = 1.0,
+    codes: Vec(int) = [],
+}
+
+local mx_get_f(v: Vec(f64), idx: int) -> f64 = v[idx] else #outOfBounds -> 0.0;
+local mx_get_i(v: Vec(int), idx: int) -> int = v[idx] else #outOfBounds -> 0;
+
+local mx_pow2_f64(exp: int) -> f64 =
+    loop {
+        initial k = exp;
+        initial v = 1.0;
+        while k != 0;
+        local step = if k >= 16 {
+            { dk = -16; fac = 65536.0; }
+        } else if k <= -16 {
+            { dk = 16; fac = 0.0000152587890625; }
+        } else if k > 0 {
+            { dk = -1; fac = 2.0; }
+        } else {
+            { dk = 1; fac = 0.5; }
+        };
+        k' = k + step.dk;
+        v' = v * step.fac;
+    }.v;
+
+local mx_int_to_f64(n: int) -> f64 {
+    local neg = n < 0;
+    local mag = if neg { -n } else { n };
+    local v = loop {
+        initial cur = mag;
+        initial p = 1.0;
+        initial acc = 0.0;
+        while cur > 0;
+        acc' = if (cur mod 2) != 0 { acc + p } else { acc };
+        p' = p * 2.0;
+        cur' = cur div 2;
+    }.acc;
+    if neg { -v } else { v }
+}
+
+// Floor log2 of positive finite `f64` (`0` for non-positive/NaN).
+local mx_floor_log2(x: f64) -> int {
+    if !(x > 0.0) || x == 1.0 / 0.0 {
+        0
+    } else {
+        loop {
+            initial m = x;
+            initial e = 0;
+            while m >= 2.0 || m < 1.0;
+            local st = if m >= 65536.0 {
+                { nm = m * 0.0000152587890625; de = 16; }
+            } else if m < 0.0000152587890625 {
+                { nm = m * 65536.0; de = -16; }
+            } else if m >= 2.0 {
+                { nm = m * 0.5; de = 1; }
+            } else {
+                { nm = m * 2.0; de = -1; }
+            };
+            m' = st.nm;
+            e' = e + st.de;
+        }.e
+    }
+}
+
+// --- OCP MX `E8M0` shared exponent scale (`bias = 127`, `0xFF` = NaN) ---
+
+e8m0_encode_exp(exp: int) -> int | #invalidScale {
+    if exp < -127 || exp > 127 {
+        #invalidScale
+    } else {
+        exp + 127
+    }
+}
+
+e8m0_decode_f64(byte: int) -> f64 | #invalidScale {
+    if byte < 0 || byte > 255 {
+        #invalidScale
+    } else if byte == 255 {
+        0.0 / 0.0
+    } else {
+        mx_pow2_f64(byte - 127)
+    }
+}
+
+// --- Self-contained FP4 E2M1, FP6 E2M3/E3M2, & E4M3 scale codecs for microscaling ---
+
+local mx_fp4_encode(x: f64) -> int {
+    if x != x {
+        0
+    } else {
+        local neg = x < 0.0;
+        local ax = if neg { -x } else { x };
+        local mc = if ax <= 0.25 { 0 }
+            else if ax < 0.75 { 1 }
+            else if ax <= 1.25 { 2 }
+            else if ax < 1.75 { 3 }
+            else if ax <= 2.5 { 4 }
+            else if ax < 3.5 { 5 }
+            else if ax <= 5.0 { 6 }
+            else { 7 };
+        if neg { 8 + mc } else { mc }
+    }
+}
+
+local mx_fp4_decode(code: int) -> f64 {
+    local neg = code >= 8;
+    local mc = code mod 8;
+    local mag = if mc == 0 { 0.0 }
+        else if mc == 1 { 0.5 }
+        else if mc == 2 { 1.0 }
+        else if mc == 3 { 1.5 }
+        else if mc == 4 { 2.0 }
+        else if mc == 5 { 3.0 }
+        else if mc == 6 { 4.0 }
+        else { 6.0 };
+    if neg { -mag } else { mag }
+}
+
+local mx_round_ties_even(u: f64, hi: int) -> int {
+    local fl = loop {
+        initial i = 0;
+        while i < hi && mx_int_to_f64(i + 1) <= u;
+        i' = i + 1;
+    }.i;
+    local frac = u - mx_int_to_f64(fl);
+    if frac > 0.5 { fl + 1 }
+    else if frac < 0.5 { fl }
+    else if (fl mod 2) == 1 { fl + 1 }
+    else { fl }
+}
+
+// Positive-only E4M3 (bias 7, max 448.0) block scale encoder/decoder for NVFP4.
+nvfp4_encode_e4m3_scale(s: f64) -> int | #invalidScale {
+    if !(s >= 0.0) || s == 1.0 / 0.0 {
+        #invalidScale
+    } else if s == 0.0 {
+        0
+    } else if s >= 448.0 {
+        126
+    } else {
+        local min_norm = mx_pow2_f64(-6);
+        if s < min_norm {
+            local q = mx_round_ties_even(s / mx_pow2_f64(-9), 8);
+            if q >= 8 { 8 } else { q }
+        } else {
+            local f = loop {
+                initial e = 1;
+                initial p = min_norm;
+                while e < 15 && p * 2.0 <= s;
+                e' = e + 1;
+                p' = p * 2.0;
+            };
+            local qm = mx_round_ties_even((s / f.p - 1.0) * 8.0, 8);
+            local fe = if qm >= 8 { f.e + 1 } else { f.e };
+            local fm = if qm >= 8 { 0 } else { qm };
+            if fe >= 15 && fm >= 7 { 126 } else { fe * 8 + fm }
+        }
+    }
+}
+
+nvfp4_decode_e4m3_scale(byte: int) -> f64 | #invalidScale {
+    if byte < 0 || byte > 126 {
+        #invalidScale
+    } else if byte == 0 {
+        0.0
+    } else {
+        local e = byte div 8;
+        local m = byte mod 8;
+        local sc = mx_pow2_f64((if e == 0 { -6 } else { e - 7 }) - 3);
+        mx_int_to_f64(if e == 0 { m } else { 8 + m }) * sc
+    }
+}
+
+// Exact 6-bit OCP MX FP6 E2M3 (`1/2/3`, bias `1`, code `0..=63`, no NaN/Inf, max `±7.5`).
+mx_fp6_e2m3_decode(code: int) -> f64 | #invalidCode {
+    if code < 0 || code > 63 {
+        #invalidCode
+    } else {
+        local neg = code >= 32;
+        local rem = code mod 32;
+        local e = rem div 8;
+        local m = rem mod 8;
+        local scale = mx_pow2_f64((if e == 0 { 0 } else { e - 1 }) - 3);
+        local mag = mx_int_to_f64(if e == 0 { m } else { 8 + m }) * scale;
+        if neg { -mag } else { mag }
+    }
+}
+
+mx_fp6_e2m3_encode(x: f64) -> int {
+    if x != x {
+        0
+    } else {
+        local neg = x < 0.0;
+        local sbit = if neg { 32 } else { 0 };
+        local ax = if neg { -x } else { x };
+        if ax >= 7.5 {
+            sbit + 31
+        } else if ax < 1.0 {
+            local q = mx_round_ties_even(ax * 8.0, 8);
+            if q >= 8 { sbit + 8 } else { sbit + q }
+        } else if ax < 2.0 {
+            local q = mx_round_ties_even((ax - 1.0) * 8.0, 8);
+            if q >= 8 { sbit + 16 } else { sbit + 8 + q }
+        } else if ax < 4.0 {
+            local q = mx_round_ties_even((ax * 0.5 - 1.0) * 8.0, 8);
+            if q >= 8 { sbit + 24 } else { sbit + 16 + q }
+        } else {
+            local q = mx_round_ties_even((ax * 0.25 - 1.0) * 8.0, 8);
+            if q >= 7 { sbit + 31 } else { sbit + 24 + q }
+        }
+    }
+}
+
+// Exact 6-bit OCP MX FP6 E3M2 (`1/3/2`, bias `3`, code `0..=63`, no NaN/Inf, max `±28.0`).
+mx_fp6_e3m2_decode(code: int) -> f64 | #invalidCode {
+    if code < 0 || code > 63 {
+        #invalidCode
+    } else {
+        local neg = code >= 32;
+        local rem = code mod 32;
+        local e = rem div 4;
+        local m = rem mod 4;
+        local scale = mx_pow2_f64((if e == 0 { -2 } else { e - 3 }) - 2);
+        local mag = mx_int_to_f64(if e == 0 { m } else { 4 + m }) * scale;
+        if neg { -mag } else { mag }
+    }
+}
+
+mx_fp6_e3m2_encode(x: f64) -> int {
+    if x != x {
+        0
+    } else {
+        local neg = x < 0.0;
+        local sbit = if neg { 32 } else { 0 };
+        local ax = if neg { -x } else { x };
+        if ax >= 28.0 {
+            sbit + 31
+        } else if ax < 0.25 {
+            local q = mx_round_ties_even(ax * 16.0, 4);
+            if q >= 4 { sbit + 4 } else { sbit + q }
+        } else {
+            local f = loop {
+                initial e = 1;
+                initial p = 0.25;
+                while e < 7 && p * 2.0 <= ax;
+                e' = e + 1;
+                p' = p * 2.0;
+            };
+            local qm = mx_round_ties_even((ax / f.p - 1.0) * 4.0, 4);
+            local fe = if qm >= 4 { f.e + 1 } else { f.e };
+            local fm = if qm >= 4 { 0 } else { qm };
+            if fe > 7 { sbit + 31 } else { sbit + fe * 4 + fm }
+        }
+    }
+}
+
+// Quantizes a 32-element OCP MX v1.0 block (`elem_id`: `6=MXINT8`, `8=MXFP4`, `9=MXFP6_E2M3`, `10=MXFP6_E3M2`, `11=MXFP8_E4M3`).
+mxfp_quantize_block(elem_id: int, vals: Vec(f64)) -> MxBlock | #invalidBlock {
+    if vals.len != 32 || (elem_id != 6 && elem_id != 8 && elem_id != 9 && elem_id != 10 && elem_id != 11) {
+        #invalidBlock
+    } else {
+        local scan = loop i {
+            while i < 32;
+            initial mx_v = 0.0;
+            initial bad = false;
+            local v = mx_get_f(vals, i);
+            local av = if v < 0.0 { -v } else { v };
+            mx_v' = if av > mx_v { av } else { mx_v };
+            bad' = bad || v != v || av == 1.0 / 0.0;
+        };
+        if scan.bad {
+            #invalidBlock
+        } else {
+            // OCP MX v1.0 shared exponent: `floor(log2(max_abs)) - elem_max_exp`.
+            local elem_max_exp = if elem_id == 6 { 6 }
+                else if elem_id == 10 { 4 }
+                else if elem_id == 11 { 8 }
+                else { 2 };
+            local raw_exp = if scan.mx_v == 0.0 { 0 } else { mx_floor_log2(scan.mx_v) - elem_max_exp };
+            local clamped_exp = if raw_exp < -127 { -127 } else if raw_exp > 127 { 127 } else { raw_exp };
+            local e8m0_b = clamped_exp + 127;
+            local scale = mx_pow2_f64(clamped_exp);
+            local inv_s = 1.0 / scale;
+            local codes = loop i {
+                while i < 32;
+                initial out: Vec(int) = [];
+                local v = mx_get_f(vals, i) * inv_s;
+                local code = if elem_id == 8 {
+                    mx_fp4_encode(v)
+                } else if elem_id == 6 {
+                    local neg = v < 0.0;
+                    local av = if neg { -v } else { v };
+                    local q = mx_round_ties_even(av, 127);
+                    local cq = if q > 127 { 127 } else { q };
+                    if neg { -cq } else { cq }
+                } else if elem_id == 9 {
+                    mx_fp6_e2m3_encode(v)
+                } else if elem_id == 10 {
+                    mx_fp6_e3m2_encode(v)
+                } else {
+                    local neg = v < 0.0;
+                    local av = if neg { -v } else { v };
+                    local mag_b = nvfp4_encode_e4m3_scale(av) else #invalidScale -> 0;
+                    if neg { 128 + mag_b } else { mag_b }
+                };
+                out' = out.push(code);
+            }.out;
+            MxBlock(elem_id: elem_id, e8m0_scale: e8m0_b, codes: codes)
+        }
+    }
+}
+
+mxfp_dequantize_block(blk: MxBlock) -> Vec(f64) | #invalidBlock {
+    if blk.codes.len != 32
+        || (blk.elem_id != 6 && blk.elem_id != 8 && blk.elem_id != 9 && blk.elem_id != 10 && blk.elem_id != 11)
+    {
+        #invalidBlock
+    } else {
+        local scale = e8m0_decode_f64(blk.e8m0_scale) else #invalidScale -> -1.0;
+        if !(scale >= 0.0) {
+            #invalidBlock
+        } else {
+            local dec = loop i {
+                while i < 32;
+                initial out: Vec(f64) = [];
+                initial bad = false;
+                local c = mx_get_i(blk.codes, i);
+                local step = if blk.elem_id == 8 {
+                    if c < 0 || c > 15 { { val = 0.0; err = true; } }
+                    else { { val = mx_fp4_decode(c) * scale; err = false; } }
+                } else if blk.elem_id == 6 {
+                    if c < -128 || c > 127 { { val = 0.0; err = true; } }
+                    else { { val = mx_int_to_f64(c) * scale; err = false; } }
+                } else if blk.elem_id == 9 {
+                    if c < 0 || c > 63 { { val = 0.0; err = true; } }
+                    else {
+                        local d = mx_fp6_e2m3_decode(c) else #invalidCode -> 0.0;
+                        { val = d * scale; err = false; }
+                    }
+                } else if blk.elem_id == 10 {
+                    if c < 0 || c > 63 { { val = 0.0; err = true; } }
+                    else {
+                        local d = mx_fp6_e3m2_decode(c) else #invalidCode -> 0.0;
+                        { val = d * scale; err = false; }
+                    }
+                } else {
+                    if c < 0 || c > 255 || c == 127 || c == 255 {
+                        { val = 0.0; err = true; }
+                    } else {
+                        local neg = c >= 128;
+                        local m = nvfp4_decode_e4m3_scale(c mod 128) else #invalidScale -> 0.0;
+                        { val = (if neg { -m } else { m }) * scale; err = false; }
+                    }
+                };
+                out' = out.push(step.val);
+                bad' = bad || step.err;
+            };
+            if dec.bad { #invalidBlock } else { dec.out }
+        }
+    }
+}
+
+// Quantizes a 16-element NVFP4 block (`E4M3` block scale + global `tensor_scale`).
+nvfp4_quantize_block(vals: Vec(f64), tensor_scale: f64) -> NvFp4Block | #invalidBlock {
+    if vals.len != 16 || !(tensor_scale > 0.0) || tensor_scale == 1.0 / 0.0 {
+        #invalidBlock
+    } else {
+        local scan = loop i {
+            while i < 16;
+            initial mx_v = 0.0;
+            initial bad = false;
+            local v = mx_get_f(vals, i);
+            local av = if v < 0.0 { -v } else { v };
+            mx_v' = if av > mx_v { av } else { mx_v };
+            bad' = bad || v != v || av == 1.0 / 0.0;
+        };
+        if scan.bad {
+            #invalidBlock
+        } else {
+            local raw_bs = if scan.mx_v == 0.0 { 1.0 } else { scan.mx_v / (6.0 * tensor_scale) };
+            local e4m3_b = nvfp4_encode_e4m3_scale(raw_bs) else #invalidScale -> -1;
+            if e4m3_b < 0 {
+                #invalidBlock
+            } else {
+                local dec_bs = nvfp4_decode_e4m3_scale(e4m3_b) else #invalidScale -> 0.0;
+                local eff = dec_bs * tensor_scale;
+                local codes = loop i {
+                    while i < 16;
+                    initial out: Vec(int) = [];
+                    local qv = if eff > 0.0 { mx_get_f(vals, i) / eff } else { 0.0 };
+                    out' = out.push(mx_fp4_encode(qv));
+                }.out;
+                NvFp4Block(e4m3_scale: e4m3_b, tensor_scale: tensor_scale, codes: codes)
+            }
+        }
+    }
+}
+
+nvfp4_dequantize_block(blk: NvFp4Block) -> Vec(f64) | #invalidBlock {
+    if blk.codes.len != 16 || !(blk.tensor_scale > 0.0) || blk.tensor_scale == 1.0 / 0.0 {
+        #invalidBlock
+    } else {
+        local bs = nvfp4_decode_e4m3_scale(blk.e4m3_scale) else #invalidScale -> -1.0;
+        if bs < 0.0 {
+            #invalidBlock
+        } else {
+            local eff = bs * blk.tensor_scale;
+            local dec = loop i {
+                while i < 16;
+                initial out: Vec(f64) = [];
+                initial bad = false;
+                local c = mx_get_i(blk.codes, i);
+                local ok = c >= 0 && c <= 15;
+                out' = out.push(if ok { mx_fp4_decode(c) * eff } else { 0.0 });
+                bad' = bad || !ok;
+            };
+            if dec.bad { #invalidBlock } else { dec.out }
+        }
+    }
+}
+
+// Linear O(N) streaming MXFP4 (32-elem) + MXFP6_E2M3 (32-elem) + NVFP4 (16-elem) PMU benchmark.
+microscale_bench_linear(n: int) -> int {
+    local b32 = loop j {
+        while j < 32;
+        initial v: Vec(f64) = [];
+        v' = v.push(mx_int_to_f64((j mod 11) - 5) * 0.5);
+    }.v;
+    local b16 = loop j {
+        while j < 16;
+        initial v: Vec(f64) = [];
+        v' = v.push(mx_int_to_f64((j mod 9) - 4) * 0.75);
+    }.v;
+    loop i {
+        while i < n;
+        initial acc = 0;
+        local mxb = mxfp_quantize_block(8, b32) else #invalidBlock -> MxBlock();
+        local mxd = mxfp_dequantize_block(mxb) else #invalidBlock -> [];
+        local mx6 = mxfp_quantize_block(9, b32) else #invalidBlock -> MxBlock();
+        local nvb = nvfp4_quantize_block(b16, 1.0) else #invalidBlock -> NvFp4Block();
+        local nvd = nvfp4_dequantize_block(nvb) else #invalidBlock -> [];
+        acc' = (acc + mxb.e8m0_scale + mxd.len + mx6.e8m0_scale + nvb.e4m3_scale + nvd.len) mod 1000000007;
+    }.acc
+}

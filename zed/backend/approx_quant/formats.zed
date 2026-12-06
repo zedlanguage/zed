@@ -1,0 +1,442 @@
+// Exhaustive quantization, fixed-point, and CDNA3 FP8 FNUZ carrier catalog &
+// bit-exact codecs (`R9-02b/approx-quant`, `design/04-05 §§5-6`, matching
+// `crates/zed-types/src/quant/elem.rs` 1-to-1).
+//
+// Carrier IDs `0..=16` match `zed_types::quant::QuantElem` discriminants 1-to-1:
+//   0=I1, 1=T1_58, 2=I2, 3=U2, 4=I4, 5=U4, 6=I8, 7=U8,
+//   8=Fp4E2M1, 9=Fp6E2M3, 10=Fp6E3M2, 11=Fp8E4M3, 12=Fp8E5M2,
+//   13=Fp8E4M3Fnuz, 14=Fp8E5M2Fnuz, 15=Fp8E3M4, 16=E8M0.
+// Extended compute carriers: 17=Fp16, 18=Bf16, 19=Fixed.
+// NanEncoding: 0=None, 1=AllOnesPayload, 2=IeeeExpAllOnes, 3=NegativeZero0x80, 4=ScaleAllOnes0xFF.
+
+qfmt_count() -> int = 20;
+
+qfmt_bits(elem: int) -> int | #unknownFormat {
+    if elem < 0 || elem > 19 { #unknownFormat }
+    else if elem == 0 { 1 }
+    else if elem >= 1 && elem <= 3 { 2 }
+    else if elem == 4 || elem == 5 || elem == 8 { 4 }
+    else if elem == 9 || elem == 10 { 6 }
+    else if elem <= 16 { 8 }
+    else if elem == 17 || elem == 18 { 16 }
+    else { 64 }
+}
+
+qfmt_sign_bits(elem: int) -> int | #unknownFormat {
+    if elem < 0 || elem > 19 { #unknownFormat }
+    else if elem == 3 || elem == 5 || elem == 7 || elem == 16 { 0 }
+    else { 1 }
+}
+
+qfmt_exp_bits(elem: int) -> int | #unknownFormat {
+    if elem < 0 || elem > 19 { #unknownFormat }
+    else if elem <= 7 || elem == 19 { 0 }
+    else if elem == 8 || elem == 9 { 2 }
+    else if elem == 10 || elem == 15 { 3 }
+    else if elem == 11 || elem == 13 { 4 }
+    else if elem == 12 || elem == 14 || elem == 17 { 5 }
+    else { 8 }
+}
+
+qfmt_mant_bits(elem: int) -> int | #unknownFormat {
+    if elem < 0 || elem > 19 { #unknownFormat }
+    else if elem <= 7 || elem == 16 || elem == 19 { 0 }
+    else if elem == 8 { 1 }
+    else if elem == 10 || elem == 12 || elem == 14 { 2 }
+    else if elem == 9 || elem == 11 || elem == 13 { 3 }
+    else if elem == 15 { 4 }
+    else if elem == 18 { 7 }
+    else { 10 }
+}
+
+qfmt_exp_bias(elem: int) -> int | #unknownFormat {
+    if elem < 0 || elem > 19 { #unknownFormat }
+    else if elem <= 7 || elem == 19 { 0 }
+    else if elem == 8 || elem == 9 { 1 }
+    else if elem == 10 || elem == 15 { 3 }
+    else if elem == 11 { 7 }
+    else if elem == 13 { 8 }
+    else if elem == 12 || elem == 17 { 15 }
+    else if elem == 14 { 16 }
+    else { 127 }
+}
+
+qfmt_is_storage_only(elem: int) -> bool =
+    (elem >= 0 && elem <= 5) || (elem >= 8 && elem <= 10) || elem == 16;
+
+qfmt_is_cdna3_fnuz(elem: int) -> bool = elem == 13 || elem == 14;
+
+qfmt_has_inf(elem: int) -> bool = elem == 12 || elem == 17 || elem == 18;
+
+qfmt_has_signed_zero(elem: int) -> bool =
+    (elem >= 8 && elem <= 12) || elem == 15 || elem == 17 || elem == 18;
+
+qfmt_nan_encoding(elem: int) -> int | #unknownFormat {
+    if elem < 0 || elem > 19 { #unknownFormat }
+    else if elem <= 10 || elem == 19 { 0 }
+    else if elem == 11 || elem == 15 { 1 }
+    else if elem == 12 || elem == 17 || elem == 18 { 2 }
+    else if elem == 13 || elem == 14 { 3 }
+    else { 4 }
+}
+
+// Strict CDNA3 non-aliasing: `#fp8_e4m3fnuz` (13) NEVER aliases `#fp8_e4m3` (11),
+// and `#fp8_e5m2fnuz` (14) NEVER aliases `#fp8_e5m2` (12).
+qfmt_aliasing_compatible(a: int, b: int) -> bool =
+    a >= 0 && a <= 19 && a == b;
+
+// Precision-lattice, storageOnly, and `@cryptosafe` admission policy (`design/04-05 §§3, 6.2`).
+qfmt_check_policy(
+    elem: int,
+    explicit_opt_in: bool,
+    is_cryptosafe: bool,
+    direct_scalar_arith: bool,
+) -> int | #unknownFormat | #silentPrecisionDowngrade | #storageOnlyCarrier | #cryptosafeViolation {
+    if elem < 0 || elem > 19 {
+        #unknownFormat
+    } else if !explicit_opt_in {
+        #silentPrecisionDowngrade
+    } else if is_cryptosafe && elem != 19 {
+        // Float/minifloat and secret-indexed LUT/sub-byte quantization forbidden inside `@cryptosafe`;
+        // only constant-time `Fixed(m, n)` (`elem == 19`) is admitted.
+        #cryptosafeViolation
+    } else if direct_scalar_arith && qfmt_is_storage_only(elem) {
+        #storageOnlyCarrier
+    } else {
+        1
+    }
+}
+
+// --- Pure arithmetic IEEE-754 helpers ---
+
+local qfmt_pow2_f64(exp: int) -> f64 =
+    loop {
+        initial k = exp;
+        initial v = 1.0;
+        while k != 0;
+        local step = if k >= 16 {
+            { dk = -16; fac = 65536.0; }
+        } else if k <= -16 {
+            { dk = 16; fac = 0.0000152587890625; }
+        } else if k > 0 {
+            { dk = -1; fac = 2.0; }
+        } else {
+            { dk = 1; fac = 0.5; }
+        };
+        k' = k + step.dk;
+        v' = v * step.fac;
+    }.v;
+
+local qfmt_int_to_f64(n: int) -> f64 {
+    local neg = n < 0;
+    local mag = if neg { -n } else { n };
+    local v = loop {
+        initial cur = mag;
+        initial p = 1.0;
+        initial acc = 0.0;
+        while cur > 0;
+        acc' = if (cur mod 2) != 0 { acc + p } else { acc };
+        p' = p * 2.0;
+        cur' = cur div 2;
+    }.acc;
+    if neg { -v } else { v }
+}
+
+local qfmt_is_neg_zero(x: f64) -> bool = x == 0.0 && (1.0 / x) < 0.0;
+
+// Round non-negative `u` in `[0, 16]` to nearest integer with unbiased ties-to-even.
+local qfmt_round_ties_even_small(u: f64) -> int {
+    local fl = loop {
+        initial i = 0;
+        while i < 16 && qfmt_int_to_f64(i + 1) <= u;
+        i' = i + 1;
+    }.i;
+    local frac = u - qfmt_int_to_f64(fl);
+    if frac > 0.5 {
+        fl + 1
+    } else if frac < 0.5 {
+        fl
+    } else if (fl mod 2) == 1 {
+        fl + 1
+    } else {
+        fl
+    }
+}
+
+// --- Bit-exact FP8 codecs (IEEE P3109 E4M3/E5M2 + AMD CDNA3 E4M3FNUZ/E5M2FNUZ + E3M4) ---
+
+// Decodes generic 8-bit minifloat `(exp_bits, mant_bits, bias, is_fnuz, has_inf)` to `f64`.
+local fp8_decode_generic(
+    byte: int,
+    exp_bits: int,
+    mant_bits: int,
+    bias: int,
+    is_fnuz: bool,
+    has_inf: bool,
+) -> f64 | #invalidCode {
+    if byte < 0 || byte > 255 {
+        #invalidCode
+    } else {
+        local sign_bit = byte div 128;
+        local rem = byte mod 128;
+        local mant_mod = if mant_bits == 2 { 4 } else if mant_bits == 3 { 8 } else { 16 };
+        local exp_max = if exp_bits == 3 { 7 } else if exp_bits == 4 { 15 } else { 31 };
+        local e = rem div mant_mod;
+        local m = rem mod mant_mod;
+        if is_fnuz && byte == 128 {
+            // CDNA3 FNUZ: `0x80` (`-0.0` slot) is strictly NaN; no `-0.0` exists.
+            0.0 / 0.0
+        } else if !is_fnuz && has_inf && e == exp_max {
+            if m == 0 {
+                if sign_bit == 1 { -1.0 / 0.0 } else { 1.0 / 0.0 }
+            } else {
+                0.0 / 0.0
+            }
+        } else if !is_fnuz && !has_inf && e == exp_max && m == mant_mod - 1 {
+            0.0 / 0.0
+        } else if e == 0 && m == 0 {
+            if !is_fnuz && sign_bit == 1 { -0.0 } else { 0.0 }
+        } else {
+            local scale = qfmt_pow2_f64((if e == 0 { 1 - bias } else { e - bias }) - mant_bits);
+            local sig = qfmt_int_to_f64(if e == 0 { m } else { mant_mod + m });
+            local mag = sig * scale;
+            if sign_bit == 1 { -mag } else { mag }
+        }
+    }
+}
+
+fp8_e4m3fnuz_decode_f64(byte: int) -> f64 | #invalidCode =
+    fp8_decode_generic(byte, 4, 3, 8, true, false);
+
+fp8_e5m2fnuz_decode_f64(byte: int) -> f64 | #invalidCode =
+    fp8_decode_generic(byte, 5, 2, 16, true, false);
+
+fp8_e4m3_decode_f64(byte: int) -> f64 | #invalidCode =
+    fp8_decode_generic(byte, 4, 3, 7, false, false);
+
+fp8_e5m2_decode_f64(byte: int) -> f64 | #invalidCode =
+    fp8_decode_generic(byte, 5, 2, 15, false, true);
+
+fp8_e3m4_decode_f64(byte: int) -> f64 | #invalidCode =
+    fp8_decode_generic(byte, 3, 4, 3, false, false);
+
+// Encodes `f64` to exact FP8 code with unbiased ties-to-even rounding and saturation.
+local fp8_encode_generic(
+    x: f64,
+    exp_bits: int,
+    mant_bits: int,
+    bias: int,
+    is_fnuz: bool,
+    has_inf: bool,
+    max_finite: f64,
+) -> int {
+    local mant_mod = if mant_bits == 2 { 4 } else if mant_bits == 3 { 8 } else { 16 };
+    local exp_max = if exp_bits == 3 { 7 } else if exp_bits == 4 { 15 } else { 31 };
+    if x != x {
+        if is_fnuz { 128 } else { 127 }
+    } else if x == 0.0 {
+        if !is_fnuz && qfmt_is_neg_zero(x) { 128 } else { 0 }
+    } else {
+        local neg = x < 0.0;
+        local sbit = if neg { 128 } else { 0 };
+        local ax = if neg { -x } else { x };
+        if ax == 1.0 / 0.0 {
+            if has_inf {
+                sbit + exp_max * mant_mod
+            } else if is_fnuz {
+                128
+            } else {
+                sbit + exp_max * mant_mod + (mant_mod - 1)
+            }
+        } else if ax >= max_finite {
+            if !is_fnuz && has_inf {
+                sbit + (exp_max - 1) * mant_mod + (mant_mod - 1)
+            } else if is_fnuz {
+                sbit + exp_max * mant_mod + (mant_mod - 1)
+            } else {
+                sbit + exp_max * mant_mod + (mant_mod - 2)
+            }
+        } else {
+            local min_norm = qfmt_pow2_f64(1 - bias);
+            if ax < min_norm {
+                local step = qfmt_pow2_f64(1 - bias - mant_bits);
+                local q = qfmt_round_ties_even_small(ax / step);
+                if q == 0 {
+                    if !is_fnuz && neg { 128 } else { 0 }
+                } else if q >= mant_mod {
+                    sbit + mant_mod
+                } else {
+                    sbit + q
+                }
+            } else {
+                // Find exact integer exponent `e in 1..=exp_max` with `2^(e-bias) <= ax < 2^(e+1-bias)`.
+                local found = loop {
+                    initial e = 1;
+                    initial p = min_norm;
+                    while e < exp_max && p * 2.0 <= ax;
+                    e' = e + 1;
+                    p' = p * 2.0;
+                };
+                local scaled = (ax / found.p - 1.0) * qfmt_int_to_f64(mant_mod);
+                local qm = qfmt_round_ties_even_small(scaled);
+                local final_e = if qm >= mant_mod { found.e + 1 } else { found.e };
+                local final_m = if qm >= mant_mod { 0 } else { qm };
+                local clamped_e = if final_e > exp_max { exp_max } else { final_e };
+                local clamped_m = if final_e > exp_max {
+                    if is_fnuz { mant_mod - 1 } else { mant_mod - 2 }
+                } else if !is_fnuz && !has_inf && clamped_e == exp_max && final_m == mant_mod - 1 {
+                    mant_mod - 2
+                } else if !is_fnuz && has_inf && clamped_e == exp_max {
+                    0
+                } else {
+                    final_m
+                };
+                sbit + clamped_e * mant_mod + clamped_m
+            }
+        }
+    }
+}
+
+fp8_e4m3fnuz_encode_f64(x: f64) -> int = fp8_encode_generic(x, 4, 3, 8, true, false, 240.0);
+fp8_e5m2fnuz_encode_f64(x: f64) -> int = fp8_encode_generic(x, 5, 2, 16, true, false, 57344.0);
+fp8_e4m3_encode_f64(x: f64) -> int = fp8_encode_generic(x, 4, 3, 7, false, false, 448.0);
+fp8_e5m2_encode_f64(x: f64) -> int = fp8_encode_generic(x, 5, 2, 15, false, true, 57344.0);
+fp8_e3m4_encode_f64(x: f64) -> int = fp8_encode_generic(x, 3, 4, 3, false, false, 30.0);
+
+// --- Exact FP4 E2M1 (16 values) & FP6 / Integer / Fixed(m, n) codecs ---
+
+fp4_e2m1_decode_f64(code: int) -> f64 | #invalidCode {
+    if code < 0 || code > 15 {
+        #invalidCode
+    } else {
+        local neg = code >= 8;
+        local mag_code = code mod 8;
+        local mag = if mag_code == 0 { 0.0 }
+            else if mag_code == 1 { 0.5 }
+            else if mag_code == 2 { 1.0 }
+            else if mag_code == 3 { 1.5 }
+            else if mag_code == 4 { 2.0 }
+            else if mag_code == 5 { 3.0 }
+            else if mag_code == 6 { 4.0 }
+            else { 6.0 };
+        if neg { -mag } else { mag }
+    }
+}
+
+// Ties-to-even nearest quantization onto FP4 E2M1 `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`.
+fp4_e2m1_encode_f64(x: f64) -> int {
+    if x != x {
+        0
+    } else {
+        local neg = x < 0.0 || qfmt_is_neg_zero(x);
+        local ax = if x < 0.0 { -x } else { x };
+        local mc = if ax <= 0.25 { 0 }
+            else if ax < 0.75 { 1 }
+            else if ax <= 1.25 { 2 }
+            else if ax < 1.75 { 3 }
+            else if ax <= 2.5 { 4 }
+            else if ax < 3.5 { 5 }
+            else if ax <= 5.0 { 6 }
+            else { 7 };
+        if neg { 8 + mc } else { mc }
+    }
+}
+
+// Exact integer pack/unpack for `#i1`, `#t1_58`, `#i2`, `#i4`, `#i8`.
+qfmt_quant_int_sym(x: int, elem: int) -> int | #unknownFormat {
+    if elem == 0 { if x < 0 { -1 } else { 1 } }
+    else if elem == 1 { if x < 0 { -1 } else if x > 0 { 1 } else { 0 } }
+    else if elem == 2 { if x < -2 { -2 } else if x > 1 { 1 } else { x } }
+    else if elem == 4 { if x < -8 { -8 } else if x > 7 { 7 } else { x } }
+    else if elem == 6 { if x < -128 { -128 } else if x > 127 { 127 } else { x } }
+    else { #unknownFormat }
+}
+
+// Exact `Fixed(m, n)` unbiased ties-to-even quantization of rational `num / 2^shift` with
+// static overflow checking against `[-2^(m+n-1), 2^(m+n-1) - 1]`.
+fixed_quantize_ties_even(
+    num: int,
+    shift_r: int,
+    int_bits: int,
+    frac_bits: int,
+) -> int | #fixedOverflow | #unknownFormat {
+    if int_bits < 1 || frac_bits < 0 || int_bits + frac_bits > 64 || shift_r < 0 {
+        #unknownFormat
+    } else {
+        local total_bits = int_bits + frac_bits;
+        local half_lim = loop i {
+            while i < total_bits - 1;
+            initial p = 1;
+            p' = p * 2;
+        }.p;
+        local q = if shift_r == 0 {
+            num
+        } else {
+            local den = loop i {
+                while i < shift_r;
+                initial p = 1;
+                p' = p * 2;
+            }.p;
+            local neg = num < 0;
+            local mag = if neg { -num } else { num };
+            local quot = if den > 0 { mag div den } else { 0 };
+            local rem = if den > 0 { mag mod den } else { 0 };
+            local half = den div 2;
+            local rounded = if rem > half {
+                quot + 1
+            } else if rem < half {
+                quot
+            } else if (quot mod 2) == 1 {
+                quot + 1
+            } else {
+                quot
+            };
+            if neg { -rounded } else { rounded }
+        };
+        if q < -half_lim || q >= half_lim {
+            #fixedOverflow
+        } else {
+            q
+        }
+    }
+}
+
+// Deterministic seeded stochastic rounding (`rounding: #stochastic(seed:)`, `design/04-05 §6.2`):
+// requires explicit `seed >= 0`, mixes `(seed, keypath_idx)` via deterministic 32-bit LCG/Feistel
+// bijective mix so parallel/GPU evaluation is strictly order-independent and bit-exact.
+qfmt_stochastic_round_i8(x: f64, seed: int, keypath_idx: int) -> int | #seedRequired {
+    if seed < 0 || keypath_idx < 0 || x != x {
+        #seedRequired
+    } else {
+        local clamped = if x < -128.0 { -128.0 } else if x > 127.0 { 127.0 } else { x };
+        local neg = clamped < 0.0;
+        local ax = if neg { -clamped } else { clamped };
+        local fl = loop {
+            initial i = 0;
+            while i < 128 && qfmt_int_to_f64(i + 1) <= ax;
+            i' = i + 1;
+        }.i;
+        local frac = ax - qfmt_int_to_f64(fl);
+        // Deterministic 24-bit uniform threshold `u in [0, 1)` keyed by `(seed, keypath_idx)`.
+        local m1 = ((seed * 1103515245 + keypath_idx * 12345 + 1013904223) mod 2147483647 + 2147483647) mod 2147483647;
+        local m2 = ((m1 * 1664525 + 1013904223) mod 16777216 + 16777216) mod 16777216;
+        local u = qfmt_int_to_f64(m2) * 0.000000059604644775390625;
+        local up = if frac > u { fl + 1 } else { fl };
+        local signed = if neg { -up } else { up };
+        if signed < -128 { -128 } else if signed > 127 { 127 } else { signed }
+    }
+}
+
+// Constant-time O(1) zero-allocation format descriptor & policy lookup for PMU scaling (`ExpectZero`).
+formats_bench_o1_lookup(n: int) -> int {
+    local base = if n < 0 { -n } else { n };
+    local elem = base mod 20;
+    local bits = qfmt_bits(elem) else #unknownFormat -> 0;
+    local bias = qfmt_exp_bias(elem) else #unknownFormat -> 0;
+    local pol = qfmt_check_policy(elem, true, false, false)
+        else #unknownFormat -> 0
+        else #silentPrecisionDowngrade -> 0
+        else #storageOnlyCarrier -> 0
+        else #cryptosafeViolation -> 0;
+    bits + bias + pol + (if qfmt_is_cdna3_fnuz(elem) { 100 } else { 0 })
+}

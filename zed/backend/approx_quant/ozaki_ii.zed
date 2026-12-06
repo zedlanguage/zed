@@ -1,0 +1,376 @@
+// `BilinearCert`-verified Ozaki II `l`-limb GPU `fp64` emulation over low-precision
+// tensor cores (`INT8`, `FP8`, `FP6`, `FP4`) (`R9-02b/approx-quant`, `design/04-05 §7`,
+// `arXiv:2609.37693`).
+//
+// Provides:
+// 1. Checked-in pairwise-coprime CRT moduli tables (`Q = 16` primes <= 251 covering
+//    `P > 2 * 2^16 * 2^106` for standard IEEE-754 `f64`) + Garner mixed-radix inverses
+// 2. Per-architecture hardware accumulator manifest (blocking Hopper `sm_90` FP8/FP6/FP4
+//    due to 13-14 bit accumulator while admitting INT8 & Blackwell/CDNA4 full `Lambda=2^24`)
+// 3. Fail-closed `verify_ozaki_ii_table` checking pairwise GCD == 1, dynamic range
+//    `P > 2 * k_max * 2^(2 * retention_bits)`, exact Garner inverse weights, and
+//    `BilinearCert` `l`-limb Karatsuba/schoolbook tensor identity
+// 4. Bit-exact `ozaki_dot_int8_exact` & 2-limb Karatsuba `ozaki_dot_fp8_karatsuba_exact`
+
+struct OzakiTableCert {
+    modulus_count: int = 0,
+    retention_bits: int = 53,
+    k_max: int = 1,
+    limb_count: int = 1,
+    bilinear_rank: int = 1,
+    verified: bool = false,
+}
+
+local oz_get(v: Vec(int), idx: int, def: int) -> int =
+    v[idx] else #outOfBounds -> def;
+
+local oz_pow2(k: int) -> int =
+    loop i {
+        while i < k;
+        initial p = 1;
+        p' = p * 2;
+    }.p;
+
+// Iterative Euclidean GCD for positive integers.
+ozaki_gcd(a0: int, b0: int) -> int {
+    local aa = if a0 < 0 { -a0 } else { a0 };
+    local bb = if b0 < 0 { -b0 } else { b0 };
+    loop {
+        initial a = aa;
+        initial b = bb;
+        while b > 0;
+        local rem = if b > 0 { a mod b } else { 0 };
+        a' = b;
+        b' = rem;
+    }.a
+}
+
+// Iterative extended Euclidean modular inverse `a^{-1} mod m` (`-1` if not coprime).
+ozaki_mod_inv(a0: int, m: int) -> int {
+    if m <= 1 {
+        -1
+    } else {
+        local a_pos = ((a0 mod m) + m) mod m;
+        local res = loop {
+            initial r0 = m;
+            initial r1 = a_pos;
+            initial t0 = 0;
+            initial t1 = 1;
+            while r1 > 0;
+            local q = if r1 > 0 { r0 div r1 } else { 0 };
+            r0' = r1;
+            r1' = r0 - q * r1;
+            t0' = t1;
+            t1' = t0 - q * t1;
+        };
+        if res.r0 != 1 {
+            -1
+        } else {
+            ((res.t0 mod m) + m) mod m
+        }
+    }
+}
+
+// Centered residue in `(-m/2, m/2]` (fits signed `INT8 [-125, +125]` for all primes `<= 251`).
+local oz_center_mod(x: int, m: int) -> int {
+    if m <= 1 {
+        0
+    } else {
+        local r = ((x mod m) + m) mod m;
+        if r * 2 > m { r - m } else { r }
+    }
+}
+
+// Checked-in `Q = 16` pairwise-coprime INT8/FP8-2-limb CRT moduli (`P ≈ 2^123.5 > 2 * 2^16 * 2^106`).
+ozaki_int8_moduli_16() -> Vec(int) =
+    [251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179, 173, 167];
+
+// Computes exact Garner mixed-radix inverse weights `inv_w[j] = (prod_{i<j} m_i)^{-1} mod m_j`.
+ozaki_compute_garner_invs(moduli: Vec(int)) -> Vec(int) {
+    local q = moduli.len;
+    loop j {
+        while j < q;
+        initial invs: Vec(int) = [];
+        initial pref_prod = 1;
+        local mj = oz_get(moduli, j, 1);
+        local w = if j == 0 { 1 } else { ozaki_mod_inv(pref_prod, mj) };
+        invs' = invs.push(w);
+        pref_prod' = pref_prod * mj;
+    }.invs
+}
+
+// Hardware accumulator capability manifest (`design/04-05 §7.2(2)`):
+// SKUs:      1=Blackwell_SM100, 2=Hopper_SM90, 3=Cdna4, 4=Metal_GPU, 5=Unverified.
+// Alphabets: 1=INT8 (INT32 exact accum), 2=FP8_E4M3 (FP32 Lambda=2^24), 3=FP6_E2M3, 4=FP4_E2M1.
+// Hopper `sm_90` `wgmma` FP8 accumulates only 13-14 frac bits -> statically blocks FP8/FP6/FP4!
+ozaki_check_hw_accum(sku_id: int, alphabet_id: int) -> int | #targetBlocker {
+    if sku_id < 1 || sku_id > 5 || alphabet_id < 1 || alphabet_id > 4 {
+        #targetBlocker
+    } else if alphabet_id == 1 {
+        // Exact INT32 accumulation (`Lambda = 2^31 - 1`) admitted on all verified SKUs.
+        31
+    } else if sku_id == 1 || sku_id == 3 {
+        // Blackwell `sm_100`/`103` & CDNA4 verified full 24-bit integer-exact FP32 accumulation.
+        24
+    } else {
+        // Hopper `sm_90` (13-14 frac bits), Metal, and unverified SKUs block FP8/FP6/FP4 Ozaki II.
+        #targetBlocker
+    }
+}
+
+// Verifies an `l`-limb bilinear multiplication form `(dim_l, rank, U, V, W)` against exact
+// polynomial multiplication `sum_r U[i, r] * V[j, r] * W[k, r] == (if i + j == k { 1 } else { 0 })`
+// for `0 <= i, j < dim_l`, `0 <= k < 2 * dim_l - 1`.
+ozaki_verify_bilinear_form(
+    dim_l: int,
+    rank: int,
+    u_flat: Vec(int),
+    v_flat: Vec(int),
+    w_flat: Vec(int),
+) -> bool {
+    local k_dim = 2 * dim_l - 1;
+    if dim_l < 1
+        || dim_l > 4
+        || rank < 1
+        || u_flat.len != dim_l * rank
+        || v_flat.len != dim_l * rank
+        || w_flat.len != k_dim * rank
+    {
+        false
+    } else {
+        loop i {
+            while i < dim_l;
+            initial ok = true;
+            local row_ok = loop j {
+                while j < dim_l;
+                initial ok_j = true;
+                local k_ok = loop k {
+                    while k < k_dim;
+                    initial ok_k = true;
+                    local acc = loop r {
+                        while r < rank;
+                        initial s = 0;
+                        local uv = oz_get(u_flat, i * rank + r, 0) * oz_get(v_flat, j * rank + r, 0);
+                        s' = s + uv * oz_get(w_flat, k * rank + r, 0);
+                    }.s;
+                    local want = if i + j == k { 1 } else { 0 };
+                    ok_k' = ok_k && acc == want;
+                }.ok_k;
+                ok_j' = ok_j && k_ok;
+            }.ok_j;
+            ok' = ok && row_ok;
+        }.ok
+    }
+}
+
+// Fail-closed Ozaki II CRT + `BilinearCert` table verifier:
+//   1. Pairwise coprime moduli (`gcd(m_i, m_j) == 1`, all `m_i >= 2`)
+//   2. Dynamic range `P = prod m_i > 2 * k_max * 2^(2 * retention_bits)`
+//   3. Exact Garner inverse weights `(prod_{i<j} m_i * inv_w[j]) mod m_j == 1`
+//   4. Verified `l`-limb bilinear form tensor identity `(U, V, W)`
+verify_ozaki_ii_table(
+    moduli: Vec(int),
+    garner_invs: Vec(int),
+    k_max: int,
+    retention_bits: int,
+    dim_l: int,
+    rank: int,
+    u_flat: Vec(int),
+    v_flat: Vec(int),
+    w_flat: Vec(int),
+) -> OzakiTableCert | #invalidOzakiTable {
+    local q = moduli.len;
+    if q < 1
+        || garner_invs.len != q
+        || k_max < 1
+        || retention_bits < 1
+        || !ozaki_verify_bilinear_form(dim_l, rank, u_flat, v_flat, w_flat)
+    {
+        #invalidOzakiTable
+    } else {
+        // Check bounds, pairwise coprimality, product `P`, and Garner inverse weights.
+        local chk = loop i {
+            while i < q;
+            initial ok = true;
+            initial prod = 1;
+            local mi = oz_get(moduli, i, 0);
+            local inv_i = oz_get(garner_invs, i, -1);
+            local coprime_prev = loop j {
+                while j < i;
+                initial cp = true;
+                cp' = cp && ozaki_gcd(mi, oz_get(moduli, j, 0)) == 1;
+            }.cp;
+            local inv_ok = if i == 0 {
+                inv_i == 1
+            } else {
+                mi >= 2 && inv_i > 0 && inv_i < mi && ((prod mod mi) * inv_i) mod mi == 1
+            };
+            ok' = ok && mi >= 2 && coprime_prev && inv_ok;
+            prod' = if mi >= 2 { prod * mi } else { prod };
+        };
+        local min_prod = 2 * k_max * oz_pow2(2 * retention_bits);
+        if !chk.ok || chk.prod <= min_prod {
+            #invalidOzakiTable
+        } else {
+            OzakiTableCert(
+                modulus_count: q,
+                retention_bits: retention_bits,
+                k_max: k_max,
+                limb_count: dim_l,
+                bilinear_rank: rank,
+                verified: true,
+            )
+        }
+    }
+}
+
+// Checked-in `l = 2, rank = 3` Karatsuba bilinear form `(U, V, W)` matching `zed_verify::BilinearCert`:
+//   p0 = a0 * b0, p1 = a1 * b1, p2 = (a0 + a1) * (b0 + b1)
+//   c0 = p0, c1 = p2 - p0 - p1, c2 = p1.
+ozaki_karatsuba_2limb_u() -> Vec(int) = [1, 0, 1, 0, 1, 1];
+ozaki_karatsuba_2limb_v() -> Vec(int) = [1, 0, 1, 0, 1, 1];
+ozaki_karatsuba_2limb_w() -> Vec(int) = [1, 0, 0, -1, -1, 1, 0, 1, 0];
+
+// Exact Garner mixed-radix CRT reconstruction into signed centered interval `(-P/2, P/2]`.
+// Verifies pairwise coprimality & Garner inverse congruence `(P_j * inv_j) mod m_j == 1` inline.
+ozaki_garner_reconstruct(
+    moduli: Vec(int),
+    garner_invs: Vec(int),
+    residues: Vec(int),
+) -> int | #invalidOzakiTable {
+    local q = moduli.len;
+    if q < 1 || garner_invs.len != q || residues.len != q {
+        #invalidOzakiTable
+    } else {
+        local acc = loop j {
+            while j < q;
+            initial x = 0;
+            initial p = 1;
+            initial bad = false;
+            local mj = oz_get(moduli, j, 0);
+            local inv_j = oz_get(garner_invs, j, 0);
+            local rj = oz_get(residues, j, 0);
+            local inv_ok = if mj < 2 {
+                false
+            } else if j == 0 {
+                inv_j == 1
+            } else {
+                inv_j > 0 && inv_j < mj && ((p mod mj) * inv_j) mod mj == 1
+            };
+            local diff = if mj >= 2 { (((rj - x) mod mj) + mj) mod mj } else { 0 };
+            local cj = if mj >= 2 { (diff * inv_j) mod mj } else { 0 };
+            x' = x + cj * p;
+            p' = if mj >= 2 { p * mj } else { p };
+            bad' = bad || !inv_ok;
+        };
+        if acc.bad {
+            #invalidOzakiTable
+        } else if acc.x * 2 > acc.p {
+            acc.x - acc.p
+        } else {
+            acc.x
+        }
+    }
+}
+
+// Bit-exact Ozaki II INT8 CRT dot product over verified `moduli` (`a_i, b_i` exact 53-bit ints).
+ozaki_dot_int8_exact(
+    a: Vec(int),
+    b: Vec(int),
+    moduli: Vec(int),
+    garner_invs: Vec(int),
+) -> int | #invalidOzakiTable {
+    local n = a.len;
+    local q = moduli.len;
+    if n != b.len || q < 1 || garner_invs.len != q {
+        #invalidOzakiTable
+    } else {
+        local res_v = loop s {
+            while s < q;
+            initial out: Vec(int) = [];
+            local ms = oz_get(moduli, s, 2);
+            local dot_s = if ms >= 2 {
+                loop k {
+                    while k < n;
+                    initial acc = 0;
+                    local ak = oz_center_mod(oz_get(a, k, 0), ms);
+                    local bk = oz_center_mod(oz_get(b, k, 0), ms);
+                    acc' = acc + ak * bk;
+                }.acc
+            } else {
+                0
+            };
+            out' = out.push(dot_s);
+        }.out;
+        ozaki_garner_reconstruct(moduli, garner_invs, res_v)
+    }
+}
+
+// Bit-exact Ozaki II 2-limb Karatsuba (`rank = 3`, radix `16`) FP8/FP6 dot product:
+// splits each centered residue `r in [-125, +125]` into exact FP8 E4M3 limbs `(r_0, r_1)`
+// with `r = r_0 + 16 * r_1`, `|r_0|, |r_1| <= 8`, and multiplies via 3-mul Karatsuba!
+ozaki_dot_fp8_karatsuba_exact(
+    a: Vec(int),
+    b: Vec(int),
+    moduli: Vec(int),
+    garner_invs: Vec(int),
+) -> int | #invalidOzakiTable {
+    local n = a.len;
+    local q = moduli.len;
+    if n != b.len || q < 1 || garner_invs.len != q {
+        #invalidOzakiTable
+    } else {
+        local res_v = loop s {
+            while s < q;
+            initial out: Vec(int) = [];
+            local ms = oz_get(moduli, s, 2);
+            local dot_s = if ms >= 2 {
+                local kacc = loop k {
+                    while k < n;
+                    initial acc0 = 0;
+                    initial acc1 = 0;
+                    initial acc2 = 0;
+                    local ra = oz_center_mod(oz_get(a, k, 0), ms);
+                    local rb = oz_center_mod(oz_get(b, k, 0), ms);
+                    // Balanced base-16 decomposition `r = r0 + 16*r1`, `r0 in [-8, 8]`, `r1 in [-8, 8]`.
+                    local a0 = oz_center_mod(ra, 16);
+                    local a1 = (ra - a0) div 16;
+                    local b0 = oz_center_mod(rb, 16);
+                    local b1 = (rb - b0) div 16;
+                    // 3-mul Karatsuba bilinear products (every operand `|.| <= 16` is exact in FP8 E4M3!).
+                    acc0' = acc0 + a0 * b0;
+                    acc1' = acc1 + a1 * b1;
+                    acc2' = acc2 + (a0 + a1) * (b0 + b1);
+                };
+                dot_s_val(kacc.acc0, kacc.acc1, kacc.acc2)
+            } else {
+                0
+            };
+            out' = out.push(dot_s);
+        }.out;
+        ozaki_garner_reconstruct(moduli, garner_invs, res_v)
+    }
+}
+
+local dot_s_val(p0: int, p1: int, p2: int) -> int =
+    p0 + 16 * (p2 - p0 - p1) + 256 * p1;
+
+// Linear O(N) Ozaki II 16-modulus INT8 CRT slice + dot + Garner reconstruction PMU benchmark.
+ozaki_bench_dot_linear(n: int) -> int {
+    local moduli = ozaki_int8_moduli_16();
+    local invs = ozaki_compute_garner_invs(moduli);
+    local vecs = loop i {
+        while i < n;
+        initial va: Vec(int) = [];
+        initial vb: Vec(int) = [];
+        va' = va.push((i * 131 + 17) * 1000003);
+        vb' = vb.push((i * 97 - 29) * 1000003);
+    };
+    local exact_dot = ozaki_dot_int8_exact(vecs.va, vecs.vb, moduli, invs)
+        else #invalidOzakiTable -> -1;
+    if exact_dot == -1 {
+        -1
+    } else {
+        1 + (((exact_dot mod 1000000007) + 1000000007) mod 1000000007)
+    }
+}
