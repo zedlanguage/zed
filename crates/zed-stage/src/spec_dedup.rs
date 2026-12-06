@@ -304,6 +304,8 @@ pub fn hash_canonical_facts(
     h.write_bool(effects.writes_external);
     h.write_bool(facts.effects.reads_external);
     h.write_bool(facts.effects.writes_external);
+    h.write_bool(facts.reads_order_dependent_external);
+    h.write_bool(facts.writes_non_keypath_external);
     h.write_bool(is_cryptosafe);
     h.write_bool(is_sanitizer);
     h.write_option(fuel_limit.as_ref(), |h, &lim| h.write_u64(lim));

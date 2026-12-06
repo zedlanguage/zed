@@ -331,16 +331,44 @@ main() -> int = u1(5) + u2(5) + u4(5) + u6(5) + u7(5) + u8(5);
         taints: vec![t_a1, t_b1],
         capability_grants: vec![g_1],
         facets: vec![f_1],
+        ..FactSummary::default()
     };
     let fs2 = FactSummary {
         effects: ExternalEffects::READS,
         taints: vec![t_b2, t_a2],
         capability_grants: vec![g_2],
         facets: vec![f_2],
+        ..FactSummary::default()
     };
     let d1 = hash_canonical_facts(ExternalEffects::READS, &fs1, false, false, Some(7), &i_fwd);
     let d2 = hash_canonical_facts(ExternalEffects::READS, &fs2, false, false, Some(7), &i_rev);
     assert_eq!(d1, d2);
+    let mut fs_ord = fs1.clone();
+    fs_ord.reads_order_dependent_external = true;
+    let mut fs_non_kp = fs1.clone();
+    fs_non_kp.writes_non_keypath_external = true;
+    assert_ne!(
+        d1,
+        hash_canonical_facts(
+            ExternalEffects::READS,
+            &fs_ord,
+            false,
+            false,
+            Some(7),
+            &i_fwd
+        )
+    );
+    assert_ne!(
+        d1,
+        hash_canonical_facts(
+            ExternalEffects::READS,
+            &fs_non_kp,
+            false,
+            false,
+            Some(7),
+            &i_fwd
+        )
+    );
     let d_san = hash_canonical_facts(ExternalEffects::READS, &fs1, false, true, Some(7), &i_fwd);
     let mut fs_unk = fs1.clone();
     fs_unk.taints.push(zed_intern::SymId(999_999));
