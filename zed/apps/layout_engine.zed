@@ -1,0 +1,492 @@
+// Reactive Browser Layout Engine (`R9-02c/flagship-apps`,
+// `design/05-compilation-and-runtime/07-reactivity-and-staging-theory.md`):
+// - Static (`S_0`) stylesheet rule table (`Block`, `FlexRow`, `FlexCol`, `Grid2Col`, `LeafText`)
+// - InitOnce (`I_1`) hoisted viewport & font metrics with `O(1)` zero-alloc slot lookup
+// - WaveReactive (`W_D`) persistent PVec DOM tree with dirty-cone incremental re-layout
+//   and narrow-waist early cutoff across `restyle`, `no_size_cutoff`, `resize`, `insert`, `remove`
+
+local lay_get(v: [int], idx: int) -> int = v[idx] else #outOfBounds -> 0;
+local lay_set(v: [int], idx: int, val: int) -> [int] = v.set(idx, val) else #outOfBounds -> v;
+local lay_max(a: int, b: int) -> int = if a > b { a } else { b };
+
+// Display modes (`0=Block, 1=FlexRow, 2=FlexCol, 3=Grid2, 4=Leaf`),
+// wave edits (`0=Restyle, 1=NoSizeCutoff, 2=Resize, 3=Insert, 4=Remove`),
+// and variability strata (`0=Static, 1=InitOnce, 3=WaveReactive`).
+lay_stratum_static() -> int = 0;
+lay_stratum_init_once() -> int = 1;
+lay_stratum_wave_reactive() -> int = 3;
+
+struct LayStyleRule {
+    pad: int = 0, gap: int = 0, border: int = 0, fixed_w: int = 0, fixed_h: int = 0, stratum: int = 0,
+}
+
+// `Static` (`S_0`) stylesheet rule lookup.
+lay_rule_static(class_id: int) -> LayStyleRule {
+    if class_id == 0 { { pad: 12, gap: 8, border: 1, fixed_w: 0, fixed_h: 0, stratum: 0 } }
+    else if class_id == 1 { { pad: 8, gap: 6, border: 1, fixed_w: 0, fixed_h: 0, stratum: 0 } }
+    else if class_id == 2 { { pad: 6, gap: 4, border: 1, fixed_w: 240, fixed_h: 36, stratum: 0 } }
+    else if class_id == 3 { { pad: 4, gap: 0, border: 0, fixed_w: 0, fixed_h: 0, stratum: 0 } }
+    else if class_id == 4 { { pad: 4, gap: 0, border: 1, fixed_w: 96, fixed_h: 28, stratum: 0 } }
+    else { { pad: 4, gap: 4, border: 0, fixed_w: 0, fixed_h: 0, stratum: 0 } }
+}
+
+// `InitOnce` (`I_1`) hoisted session viewport & font metrics.
+struct LayViewport {
+    viewport_w: int = 1280, viewport_h: int = 720, char_w: int = 8, line_h: int = 20,
+    dpi_scale: int = 2, slots: [int] = [], stratum: int = 1,
+}
+
+lay_init_viewport(vw: int, vh: int, char_w: int, line_h: int, dpi: int, slot_count: int) -> LayViewport {
+    local count = if slot_count < 8 { 8 } else { slot_count };
+    local lp = loop i {
+        initial arr: [int] = [];
+        while i < count;
+        local v = if i == 0 { vw } else if i == 1 { vh } else if i == 2 { char_w }
+            else if i == 3 { line_h } else if i == 4 { dpi } else { vw + i * char_w + line_h * dpi };
+        arr' = arr.push(v);
+    };
+    { viewport_w: vw, viewport_h: vh, char_w: char_w, line_h: line_h, dpi_scale: dpi, slots: lp.arr, stratum: 1 }
+}
+
+// `O(1)` zero-allocation hoisted `InitOnce` metric slot lookup.
+lay_metric_slot_o1(vp: LayViewport, slot_idx: int) -> int {
+    local n = vp.slots.len();
+    if n == 0 { 0 } else { lay_get(vp.slots, if slot_idx < 0 { 0 } else { slot_idx mod n }) }
+}
+
+// `WaveReactive` (`W_D`) persistent PVec-backed DOM tree (unlinked nodes are tombstoned).
+struct LayDom {
+    parent: [int] = [], first_child: [int] = [], last_child: [int] = [], next_sibling: [int] = [],
+    display: [int] = [], class_id: [int] = [], text_len: [int] = [],
+    color_tag: [int] = [], min_w: [int] = [], min_h: [int] = [], alive: [int] = [],
+}
+
+struct LayState {
+    dom: LayDom = LayDom(), vp: LayViewport = LayViewport(),
+    xs: [int] = [], ys: [int] = [], ws: [int] = [], hs: [int] = [],
+    recomputed: int = 0, early_cutoffs: int = 0, wave_id: int = 0,
+}
+
+local lay_push_node(dom: LayDom, par: int, disp: int, cls: int, tlen: int, col: int, mw: int, mh: int) -> LayDom {
+    local nid = dom.alive.len();
+    local fc0 = dom.first_child.push(-1);
+    local lc0 = dom.last_child.push(-1);
+    local ns0 = dom.next_sibling.push(-1);
+    local linked = if par >= 0 {
+        local tail = lay_get(lc0, par);
+        if tail < 0 {
+            fc = lay_set(fc0, par, nid);
+            lc = lay_set(lc0, par, nid);
+            ns = ns0;
+        } else {
+            fc = fc0;
+            lc = lay_set(lc0, par, nid);
+            ns = lay_set(ns0, tail, nid);
+        }
+    } else {
+        fc = fc0;
+        lc = lc0;
+        ns = ns0;
+    };
+    {
+        parent: dom.parent.push(par), first_child: linked.fc, last_child: linked.lc, next_sibling: linked.ns,
+        display: dom.display.push(disp), class_id: dom.class_id.push(cls), text_len: dom.text_len.push(tlen),
+        color_tag: dom.color_tag.push(col), min_w: dom.min_w.push(mw), min_h: dom.min_h.push(mh),
+        alive: dom.alive.push(1),
+    }
+}
+
+// Builds a deterministic multi-level DOM tree with `1 + panel_count * 4` nodes.
+lay_build_dom(panel_count: int) -> LayDom {
+    local count = if panel_count < 1 { 1 } else { panel_count };
+    local d0 = lay_push_node(LayDom(), -1, 0, 0, 0, 10, 0, 0);
+    local lp = loop p {
+        initial d = d0;
+        while p < count;
+        local mode = p mod 3;
+        local p_disp = if mode == 0 { 1 } else if mode == 1 { 3 } else { 2 };
+        local pid = d.alive.len();
+        local d1 = lay_push_node(d, 0, p_disp, 1, 0, 20 + (p mod 5), 0, 0);
+        local d2 = lay_push_node(d1, pid, 4, 4, 8, 30 + (p mod 7), 80, 24);
+        local d3 = lay_push_node(d2, pid, 4, 3, 12 + (p mod 4), 40 + (p mod 9), 120, 24);
+        d' = lay_push_node(d3, pid, 4, 5, 6, 50 + (p mod 3), 64, 20);
+    };
+    lp.d
+}
+
+local lay_node_size(dom: LayDom, vp: LayViewport, ws: [int], hs: [int], u: int) {
+    local disp = lay_get(dom.display, u);
+    local rule = lay_rule_static(lay_get(dom.class_id, u));
+    local inset = (rule.pad + rule.border) * 2;
+    local mw = lay_get(dom.min_w, u);
+    local mh = lay_get(dom.min_h, u);
+    local raw = if disp == 4 {
+        w = lay_max(mw, lay_get(dom.text_len, u) * vp.char_w) + inset;
+        h = lay_max(mh, vp.line_h) + inset;
+    } else if disp == 1 {
+        local lp = loop {
+            initial c = lay_get(dom.first_child, u);
+            initial sw = 0;
+            initial max_h = 0;
+            initial cnt = 0;
+            while c >= 0;
+            sw' = sw + lay_get(ws, c);
+            max_h' = lay_max(max_h, lay_get(hs, c));
+            cnt' = cnt + 1;
+            c' = lay_get(dom.next_sibling, c);
+        };
+        local gaps = if lp.cnt > 1 { (lp.cnt - 1) * rule.gap } else { 0 };
+        w = lay_max(mw, lp.sw + gaps) + inset;
+        h = lay_max(mh, lp.max_h) + inset;
+    } else if disp == 3 {
+        local lp = loop {
+            initial c = lay_get(dom.first_child, u);
+            initial c0_w = 0;
+            initial c1_w = 0;
+            initial row_h = 0;
+            initial total_h = 0;
+            initial cnt = 0;
+            while c >= 0;
+            local cw = lay_get(ws, c);
+            local ch = lay_get(hs, c);
+            local even = (cnt mod 2) == 0;
+            c0_w' = if even { lay_max(c0_w, cw) } else { c0_w };
+            c1_w' = if even { c1_w } else { lay_max(c1_w, cw) };
+            row_h' = if even { ch } else { 0 };
+            total_h' = if even { total_h } else { total_h + lay_max(row_h, ch) };
+            cnt' = cnt + 1;
+            c' = lay_get(dom.next_sibling, c);
+        };
+        local rows = (lp.cnt + 1) div 2;
+        local rem_h = if (lp.cnt mod 2) == 1 { lp.row_h } else { 0 };
+        local vgaps = if rows > 1 { (rows - 1) * rule.gap } else { 0 };
+        local hgap = if lp.cnt > 1 { rule.gap } else { 0 };
+        w = lay_max(mw, lp.c0_w + lp.c1_w + hgap) + inset;
+        h = lay_max(mh, lp.total_h + rem_h + vgaps) + inset;
+    } else {
+        local lp = loop {
+            initial c = lay_get(dom.first_child, u);
+            initial max_w = 0;
+            initial sh = 0;
+            initial cnt = 0;
+            while c >= 0;
+            max_w' = lay_max(max_w, lay_get(ws, c));
+            sh' = sh + lay_get(hs, c);
+            cnt' = cnt + 1;
+            c' = lay_get(dom.next_sibling, c);
+        };
+        local gaps = if lp.cnt > 1 { (lp.cnt - 1) * rule.gap } else { 0 };
+        w = lay_max(mw, lp.max_w) + inset;
+        h = lay_max(mh, lp.sh + gaps) + inset;
+    };
+    w = if rule.fixed_w > 0 { rule.fixed_w } else { raw.w };
+    h = if rule.fixed_h > 0 { rule.fixed_h } else { raw.h };
+}
+
+local lay_position_children(dom: LayDom, xs: [int], ys: [int], ws: [int], hs: [int], u: int) {
+    local disp = lay_get(dom.display, u);
+    local rule = lay_rule_static(lay_get(dom.class_id, u));
+    local ox = lay_get(xs, u) + rule.pad + rule.border;
+    local oy = lay_get(ys, u) + rule.pad + rule.border;
+    if disp == 1 {
+        local lp = loop {
+            initial c = lay_get(dom.first_child, u);
+            initial cur_x = ox;
+            initial out_x = xs;
+            initial out_y = ys;
+            while c >= 0;
+            out_x' = lay_set(out_x, c, cur_x);
+            out_y' = lay_set(out_y, c, oy);
+            cur_x' = cur_x + lay_get(ws, c) + rule.gap;
+            c' = lay_get(dom.next_sibling, c);
+        };
+        xs = lp.out_x;
+        ys = lp.out_y;
+    } else if disp == 3 {
+        local col0 = loop {
+            initial c = lay_get(dom.first_child, u);
+            initial max_c0 = 0;
+            initial idx = 0;
+            while c >= 0;
+            max_c0' = if (idx mod 2) == 0 { lay_max(max_c0, lay_get(ws, c)) } else { max_c0 };
+            idx' = idx + 1;
+            c' = lay_get(dom.next_sibling, c);
+        };
+        local col1_x = ox + col0.max_c0 + rule.gap;
+        local lp = loop {
+            initial c = lay_get(dom.first_child, u);
+            initial cur_y = oy;
+            initial row_h = 0;
+            initial idx = 0;
+            initial out_x = xs;
+            initial out_y = ys;
+            while c >= 0;
+            local ch = lay_get(hs, c);
+            local even = (idx mod 2) == 0;
+            out_x' = lay_set(out_x, c, if even { ox } else { col1_x });
+            out_y' = lay_set(out_y, c, cur_y);
+            row_h' = if even { ch } else { 0 };
+            cur_y' = if even { cur_y } else { cur_y + lay_max(row_h, ch) + rule.gap };
+            idx' = idx + 1;
+            c' = lay_get(dom.next_sibling, c);
+        };
+        xs = lp.out_x;
+        ys = lp.out_y;
+    } else {
+        local lp = loop {
+            initial c = lay_get(dom.first_child, u);
+            initial cur_y = oy;
+            initial out_x = xs;
+            initial out_y = ys;
+            while c >= 0;
+            out_x' = lay_set(out_x, c, ox);
+            out_y' = lay_set(out_y, c, cur_y);
+            cur_y' = cur_y + lay_get(hs, c) + rule.gap;
+            c' = lay_get(dom.next_sibling, c);
+        };
+        xs = lp.out_x;
+        ys = lp.out_y;
+    }
+}
+
+local lay_bfs_subtree(dom: LayDom, root_id: int) -> [int] {
+    if root_id < 0 || root_id >= dom.alive.len() || lay_get(dom.alive, root_id) == 0 {
+        []
+    } else {
+        loop {
+            initial q: [int] = [root_id];
+            initial head = 0;
+            while head < q.len();
+            q' = loop { initial c = lay_get(dom.first_child, lay_get(q, head)); initial q2 = q; while c >= 0; q2' = q2.push(c); c' = lay_get(dom.next_sibling, c); }.q2;
+            head' = head + 1;
+        }.q
+    }
+}
+
+// Full batch layout pass: strictly iterative `O(N)` bottom-up sizing + top-down positioning.
+lay_full_batch(dom: LayDom, vp: LayViewport) -> LayState {
+    local n = dom.alive.len();
+    local order = lay_bfs_subtree(dom, 0);
+    local m = order.len();
+    local sized = loop step {
+        initial ws = for _i in 0..<n { 0 };
+        initial hs = for _i in 0..<n { 0 };
+        while step < m;
+        local u = lay_get(order, m - 1 - step);
+        local sz = lay_node_size(dom, vp, ws, hs, u);
+        ws' = lay_set(ws, u, sz.w);
+        hs' = lay_set(hs, u, sz.h);
+    };
+    local pos = loop step {
+        initial xs = for _i in 0..<n { 0 };
+        initial ys = for _i in 0..<n { 0 };
+        while step < m;
+        local u = lay_get(order, step);
+        if lay_get(dom.first_child, u) >= 0 {
+            local p = lay_position_children(dom, xs, ys, sized.ws, sized.hs, u);
+            xs' = p.xs;
+            ys' = p.ys;
+        } else {
+            xs' = xs;
+            ys' = ys;
+        }
+    };
+    { dom: dom, vp: vp, xs: pos.xs, ys: pos.ys, ws: sized.ws, hs: sized.hs, recomputed: m, early_cutoffs: 0, wave_id: 0 }
+}
+
+local lay_in_chain(chain: [int], target: int) -> bool =
+    loop i { initial found = false; while i < chain.len() && !found; found' = lay_get(chain, i) == target; }.found;
+
+local lay_reposition_dirty(dom: LayDom, xs0: [int], ys0: [int], ws: [int], hs: [int], root_u: int, chain: [int]) {
+    local lp = loop {
+        initial q: [int] = [root_u];
+        initial head = 0;
+        initial xs = xs0;
+        initial ys = ys0;
+        initial touched = 0;
+        while head < q.len();
+        local u = lay_get(q, head);
+        local p = lay_position_children(dom, xs, ys, ws, hs, u);
+        local enq = loop {
+            initial c = lay_get(dom.first_child, u);
+            initial q2 = q;
+            while c >= 0;
+            local dirty = lay_get(p.xs, c) != lay_get(xs, c)
+                || lay_get(p.ys, c) != lay_get(ys, c)
+                || lay_in_chain(chain, c);
+            q2' = if dirty && lay_get(dom.first_child, c) >= 0 { q2.push(c) } else { q2 };
+            c' = lay_get(dom.next_sibling, c);
+        };
+        xs' = p.xs;
+        ys' = p.ys;
+        q' = enq.q2;
+        head' = head + 1;
+        touched' = touched + 1;
+    };
+    xs = lp.xs;
+    ys = lp.ys;
+    touched = lp.touched;
+}
+
+local lay_unlink_child(dom: LayDom, par: int, target: int) -> LayDom {
+    local head = lay_get(dom.first_child, par);
+    local nxt = lay_get(dom.next_sibling, target);
+    if head == target {
+        local lc1 = if nxt < 0 { lay_set(dom.last_child, par, -1) } else { dom.last_child };
+        dom with {
+            first_child = lay_set(dom.first_child, par, nxt),
+            last_child = lc1,
+            next_sibling = lay_set(dom.next_sibling, target, -1),
+        }
+    } else {
+        local find = loop {
+            initial prev = head;
+            while prev >= 0 && lay_get(dom.next_sibling, prev) != target;
+            prev' = lay_get(dom.next_sibling, prev);
+        };
+        local ns1 = if find.prev >= 0 { lay_set(dom.next_sibling, find.prev, nxt) } else { dom.next_sibling };
+        local lc1 = if nxt < 0 && find.prev >= 0 { lay_set(dom.last_child, par, find.prev) } else { dom.last_child };
+        dom with { last_child = lc1, next_sibling = lay_set(ns1, target, -1) }
+    }
+}
+
+local lay_remove_subtree(dom0: LayDom, xs0: [int], ys0: [int], ws0: [int], hs0: [int], target: int) {
+    local sub = lay_bfs_subtree(dom0, target);
+    local dom_u = lay_unlink_child(dom0, lay_get(dom0.parent, target), target);
+    local lp = loop i {
+        initial alive = dom_u.alive;
+        initial xs = xs0;
+        initial ys = ys0;
+        initial ws = ws0;
+        initial hs = hs0;
+        while i < sub.len();
+        local v = lay_get(sub, i);
+        alive' = lay_set(alive, v, 0);
+        xs' = lay_set(xs, v, 0);
+        ys' = lay_set(ys, v, 0);
+        ws' = lay_set(ws, v, 0);
+        hs' = lay_set(hs, v, 0);
+    };
+    dom = dom_u with { alive = lp.alive };
+    xs = lp.xs;
+    ys = lp.ys;
+    ws = lp.ws;
+    hs = lp.hs;
+}
+
+local lay_propagate_from(
+    dom: LayDom, vp: LayViewport, xs0: [int], ys0: [int], ws0: [int], hs0: [int],
+    start_u: int, force_children: bool, cutoffs0: int, next_wave: int,
+) -> LayState {
+    local sz0 = lay_node_size(dom, vp, ws0, hs0, start_u);
+    local same0 = sz0.w == lay_get(ws0, start_u) && sz0.h == lay_get(hs0, start_u);
+    if same0 && !force_children {
+        // Narrow-waist early cutoff at edited leaf: O(1) halt, zero ancestor/sibling propagation.
+        { dom: dom, vp: vp, xs: xs0, ys: ys0, ws: ws0, hs: hs0, recomputed: 1, early_cutoffs: cutoffs0 + 1, wave_id: next_wave }
+    } else {
+        local up = loop {
+            initial cur = if same0 { -1 } else { lay_get(dom.parent, start_u) };
+            initial ws = lay_set(ws0, start_u, sz0.w);
+            initial hs = lay_set(hs0, start_u, sz0.h);
+            initial dirty_root = start_u;
+            initial chain: [int] = [start_u];
+            initial steps = 1;
+            initial cut = if same0 { 1 } else { 0 };
+            while cur >= 0;
+            local sz = lay_node_size(dom, vp, ws, hs, cur);
+            local same = sz.w == lay_get(ws, cur) && sz.h == lay_get(hs, cur);
+            ws' = if same { ws } else { lay_set(ws, cur, sz.w) };
+            hs' = if same { hs } else { lay_set(hs, cur, sz.h) };
+            dirty_root' = cur;
+            chain' = chain.push(cur);
+            steps' = steps + 1;
+            cut' = if same { 1 } else { 0 };
+            cur' = if same { -1 } else { lay_get(dom.parent, cur) };
+        };
+        local rep = lay_reposition_dirty(dom, xs0, ys0, up.ws, up.hs, up.dirty_root, up.chain);
+        {
+            dom: dom, vp: vp, xs: rep.xs, ys: rep.ys, ws: up.ws, hs: up.hs,
+            recomputed: up.steps + rep.touched, early_cutoffs: cutoffs0 + up.cut, wave_id: next_wave,
+        }
+    }
+}
+
+// Incremental WaveReactive DOM edit (`0=restyle, 1=no_size_cutoff, 2=resize, 3=insert, 4=remove`).
+lay_apply_edit(state: LayState, kind: int, node_id: int, a0: int, a1: int, a2: int) -> LayState {
+    local dom0 = state.dom;
+    if node_id < 0 || node_id >= dom0.alive.len() || lay_get(dom0.alive, node_id) == 0 || kind < 0 || kind > 4 {
+        state
+    } else if kind == 3 {
+        if lay_get(dom0.display, node_id) == 4 || a1 < 0 {
+            state
+        } else {
+            local dom1 = lay_push_node(dom0, node_id, 4, a0, a1, a2, 48, 20);
+            local nid = dom1.alive.len() - 1;
+            local ws1 = state.ws.push(0);
+            local hs1 = state.hs.push(0);
+            local sz = lay_node_size(dom1, state.vp, ws1, hs1, nid);
+            lay_propagate_from(dom1, state.vp, state.xs.push(0), state.ys.push(0), lay_set(ws1, nid, sz.w), lay_set(hs1, nid, sz.h), node_id, true, state.early_cutoffs, state.wave_id + 1)
+        }
+    } else if kind == 4 {
+        if node_id == 0 {
+            state
+        } else {
+            local par = lay_get(dom0.parent, node_id);
+            local rm = lay_remove_subtree(dom0, state.xs, state.ys, state.ws, state.hs, node_id);
+            lay_propagate_from(rm.dom, state.vp, rm.xs, rm.ys, rm.ws, rm.hs, par, true, state.early_cutoffs, state.wave_id + 1)
+        }
+    } else if (kind == 1 && a0 < 0) || (kind == 2 && (a0 < 0 || a1 < 0 || a2 < 0)) {
+        state
+    } else {
+        local class_changed = kind == 0 && a1 >= 0 && a1 != lay_get(dom0.class_id, node_id);
+        local force_kids = class_changed && lay_get(dom0.first_child, node_id) >= 0;
+        local dom1 = if kind == 0 {
+            local cls1 = if a1 >= 0 { lay_set(dom0.class_id, node_id, a1) } else { dom0.class_id };
+            dom0 with { color_tag = lay_set(dom0.color_tag, node_id, a0), class_id = cls1 }
+        } else if kind == 1 {
+            dom0 with { text_len = lay_set(dom0.text_len, node_id, a0) }
+        } else {
+            dom0 with { text_len = lay_set(dom0.text_len, node_id, a0), min_w = lay_set(dom0.min_w, node_id, a1), min_h = lay_set(dom0.min_h, node_id, a2) }
+        };
+        lay_propagate_from(dom1, state.vp, state.xs, state.ys, state.ws, state.hs, node_id, force_kids, state.early_cutoffs, state.wave_id + 1)
+    }
+}
+
+lay_states_equal(a: LayState, b: LayState) -> int {
+    local n = a.dom.alive.len();
+    if n != b.dom.alive.len() {
+        0
+    } else {
+        local lp = loop i {
+            initial ok = 1;
+            while i < n && ok == 1;
+            local same = lay_get(a.dom.alive, i) == lay_get(b.dom.alive, i)
+                && lay_get(a.xs, i) == lay_get(b.xs, i)
+                && lay_get(a.ys, i) == lay_get(b.ys, i)
+                && lay_get(a.ws, i) == lay_get(b.ws, i)
+                && lay_get(a.hs, i) == lay_get(b.hs, i)
+                && lay_get(a.dom.color_tag, i) == lay_get(b.dom.color_tag, i);
+            ok' = if same { 1 } else { 0 };
+        };
+        lp.ok
+    }
+}
+
+lay_self_check() -> int {
+    local vp = lay_init_viewport(1280, 720, 8, 20, 2, 16);
+    local s0 = lay_full_batch(lay_build_dom(6), vp);
+    local s1 = lay_apply_edit(s0, 0, 2, 99, -1, 0);
+    local s2 = lay_apply_edit(s1, 1, 2, 10, 0, 0);
+    local s3 = lay_apply_edit(s2, 2, 3, 28, 200, 48);
+    local s4 = lay_apply_edit(s3, 3, 1, 3, 14, 77);
+    local s5 = lay_apply_edit(s4, 4, 4, 0, 0, 0);
+    local eq = lay_states_equal(s1, lay_full_batch(s1.dom, vp))
+        * lay_states_equal(s2, lay_full_batch(s2.dom, vp))
+        * lay_states_equal(s3, lay_full_batch(s3.dom, vp))
+        * lay_states_equal(s4, lay_full_batch(s4.dom, vp))
+        * lay_states_equal(s5, lay_full_batch(s5.dom, vp));
+    local cut_ok = if s1.recomputed == 1 && s2.recomputed == 1 && s5.early_cutoffs >= 2 { 1 } else { 0 };
+    eq * 1000 + cut_ok * 100 + lay_metric_slot_o1(vp, 2)
+}
+
+main() -> int = lay_self_check();

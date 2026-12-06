@@ -1,0 +1,475 @@
+// Pre-emission `BilinearCert` & CRT verifier for ALL 4 Ozaki II `l`-limb table
+// classes (`INT8`, `FP8`, `FP6`, `FP4`) (`zed/backend/gpu_verify/ozaki_cert.zed`,
+// `design/04-05 §7`, `arXiv:2609.37693`):
+//   1. `INT8`  (alphabet 1): l=1, rank=1, D=1 (schoolbook), Q=16 primes <= 251, K_max=65536
+//   2. `FP8`   (alphabet 2): l=2, rank=3, D=1 (Karatsuba), Q=16 primes <= 251, K_max=65536
+//   3. `FP6`   (alphabet 3): l=3, rank=5, D=6 (Toom-Cook 3-way), Q=16 primes <= 251, K_max=65536
+//   4. `FP4`   (alphabet 4): l=3, rank=6, D=1 (subset rank-6), Q=23 prime powers <= 83, K_max=16384
+// Includes hardware accumulator admission (blocking Hopper `sm_90` FP8/FP6/FP4
+// with `#targetBlocker` while admitting INT8 & Blackwell/CDNA4) and an O(1)
+// zero-allocation pre-verified certificate digest lookup table.
+
+local oc_get(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
+local oc_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+
+local oc_fill_ints(n: int, v: int) -> [int] = loop {
+    initial i = 0;
+    initial out: [int] = [];
+    while i < n;
+    out' = out.push(v);
+    i' = i + 1;
+}.out;
+
+local oc_pow2(k: int) -> int = loop {
+    initial i = 0;
+    initial p = 1;
+    while i < k;
+    p' = p * 2;
+    i' = i + 1;
+}.p;
+
+// Iterative Euclidean GCD.
+ozaki_cert_gcd(a0: int, b0: int) -> int = {
+    local aa = if a0 < 0 { -a0 } else { a0 };
+    local bb = if b0 < 0 { -b0 } else { b0 };
+    loop {
+        initial a = aa;
+        initial b = bb;
+        while b > 0;
+        local rem = if b > 0 { a mod b } else { 0 };
+        a' = b;
+        b' = rem;
+    }.a
+};
+
+// Iterative extended Euclidean modular inverse `a^{-1} mod m` (`-1` if not coprime).
+ozaki_cert_mod_inv(a0: int, m: int) -> int =
+    if m <= 1 {
+        -1
+    } else {
+        local a_pos = ((a0 mod m) + m) mod m;
+        local st = loop {
+            initial r0 = m;
+            initial r1 = a_pos;
+            initial t0 = 0;
+            initial t1 = 1;
+            while r1 > 0;
+            local q = if r1 > 0 { r0 div r1 } else { 0 };
+            r0' = r1;
+            r1' = r0 - q * r1;
+            t0' = t1;
+            t1' = t0 - q * t1;
+        };
+        if st.r0 != 1 {
+            -1
+        } else {
+            ((st.t0 mod m) + m) mod m
+        }
+    };
+
+// Computes exact Garner mixed-radix inverse weights `(prod_{i<j} m_i)^{-1} mod m_j`.
+ozaki_cert_garner_invs(moduli: [int]) -> [int] = loop {
+    initial j = 0;
+    initial invs: [int] = [];
+    initial pref = 1;
+    while j < moduli.len;
+    local mj = oc_get(moduli, j, 1);
+    local w = if j == 0 { 1 } else { ozaki_cert_mod_inv(pref, mj) };
+    invs' = invs.push(w);
+    pref' = pref * mj;
+    j' = j + 1;
+}.invs;
+
+// --- Checked-In Ozaki II Moduli & `l`-Limb Bilinear Forms (All 4 Alphabets) ---
+
+ozaki_cert_moduli_for(alphabet_id: int) -> [int] =
+    if alphabet_id == 4 {
+        // 23 pairwise-coprime prime powers <= 83 (`log2(P) = 122.60 > 121` for K=2^14,
+        // every centered residue |r| <= 41 fits 3-limb base-4 FP4 E2M1 with |limb| <= 2).
+        [83, 81, 79, 73, 71, 67, 64, 61, 59, 53, 49, 47, 43, 41, 37, 31, 29, 25, 23, 19, 17, 13, 11]
+    } else {
+        // 16 primes <= 251 (`log2(P) = 123.07 > 123` for K=2^16, all coprime to D=6).
+        [251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179, 173, 167]
+    };
+
+ozaki_cert_kmax_for(alphabet_id: int) -> int =
+    if alphabet_id == 4 { 16384 } else { 65536 };
+
+ozaki_cert_limbs_for(alphabet_id: int) -> int =
+    if alphabet_id == 1 {
+        1
+    } else if alphabet_id == 2 {
+        2
+    } else {
+        3
+    };
+
+ozaki_cert_rank_for(alphabet_id: int) -> int =
+    if alphabet_id == 1 {
+        1
+    } else if alphabet_id == 2 {
+        3
+    } else if alphabet_id == 3 {
+        5
+    } else {
+        6
+    };
+
+ozaki_cert_scale_for(alphabet_id: int) -> int =
+    if alphabet_id == 3 { 6 } else { 1 };
+
+// Row-major `dim_l x rank` factor U matching `zed_verify::BilinearCert`:
+//   1: INT8 schoolbook (1x1, R=1, D=1)
+//   2: FP8 Karatsuba (2x3, R=3, D=1)
+//   3: FP6 Toom-Cook 3-way (3x5, R=5, D=6)
+//   4: FP4 Subset rank-6 (3x6, R=6, D=1)
+ozaki_cert_u_for(alphabet_id: int) -> [int] =
+    if alphabet_id == 1 {
+        [1]
+    } else if alphabet_id == 2 {
+        [1, 0, 1, 0, 1, 1]
+    } else if alphabet_id == 3 {
+        [1, 1, 1, 1, 0, 0, 1, -1, -2, 0, 0, 1, 1, 4, 1]
+    } else {
+        [1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1, 1]
+    };
+
+ozaki_cert_v_for(alphabet_id: int) -> [int] = ozaki_cert_u_for(alphabet_id);
+
+// Row-major `(2*dim_l - 1) x rank` recombination factor W.
+ozaki_cert_w_for(alphabet_id: int) -> [int] =
+    if alphabet_id == 1 {
+        [1]
+    } else if alphabet_id == 2 {
+        [1, 0, 0, -1, -1, 1, 0, 1, 0]
+    } else if alphabet_id == 3 {
+        [
+            6, 0, 0, 0, 0,
+            3, 2, -6, 1, -12,
+            -6, 3, 3, 0, -6,
+            -3, 1, 3, -1, 12,
+            0, 0, 0, 0, 6,
+        ]
+    } else {
+        [
+            1, 0, 0, 0, 0, 0,
+            -1, -1, 0, 1, 0, 0,
+            -1, 1, -1, 0, 1, 0,
+            0, -1, -1, 0, 0, 1,
+            0, 0, 1, 0, 0, 0,
+        ]
+    };
+
+// --- Hardware Accumulator Manifest (`design/04-05 §7.2(2)`) ---
+// SKUs: 1=Blackwell_SM100, 2=Hopper_SM90, 3=Cdna4, 4=Metal_GPU, 5=Unverified.
+// Alphabets: 1=INT8 (INT32 31-bit), 2=FP8_E4M3, 3=FP6_E2M3, 4=FP4_E2M1.
+// Hopper `sm_90` wgmma FP8 accumulates 13-14 frac bits -> `#targetBlocker` on FP8/FP6/FP4.
+ozaki_cert_hw_accum_bits(sku_id: int, alphabet_id: int) -> int | #targetBlocker =
+    if sku_id < 1 || sku_id > 5 || alphabet_id < 1 || alphabet_id > 4 {
+        #targetBlocker
+    } else if alphabet_id == 1 {
+        31
+    } else if sku_id == 1 || sku_id == 3 {
+        24
+    } else {
+        #targetBlocker
+    };
+
+// --- Exact `BilinearCert` Tensor Identity Verifier ---
+// Checks `sum_{r=0}^{rank-1} U[i, r] * V[j, r] * W[k, r] == scale * (if i + j == k { 1 } else { 0 })`.
+ozaki_cert_verify_bilinear(
+    dim_l: int,
+    rank: int,
+    scale: int,
+    u_flat: [int],
+    v_flat: [int],
+    w_flat: [int],
+) -> bool = {
+    local k_dim = 2 * dim_l - 1;
+    if dim_l < 1
+        || dim_l > 4
+        || rank < 1
+        || scale < 1
+        || u_flat.len != dim_l * rank
+        || v_flat.len != dim_l * rank
+        || w_flat.len != k_dim * rank
+    {
+        false
+    } else {
+        loop {
+            initial i = 0;
+            initial ok = true;
+            while i < dim_l && ok;
+            local row_ok = loop {
+                initial j = 0;
+                initial ok_j = true;
+                while j < dim_l && ok_j;
+                local k_ok = loop {
+                    initial k = 0;
+                    initial ok_k = true;
+                    while k < k_dim && ok_k;
+                    local s = loop {
+                        initial r = 0;
+                        initial acc = 0;
+                        while r < rank;
+                        local uv = oc_get(u_flat, i * rank + r, 0) * oc_get(v_flat, j * rank + r, 0);
+                        acc' = acc + uv * oc_get(w_flat, k * rank + r, 0);
+                        r' = r + 1;
+                    }.acc;
+                    local want = if i + j == k { scale } else { 0 };
+                    ok_k' = s == want;
+                    k' = k + 1;
+                }.ok_k;
+                ok_j' = k_ok;
+                j' = j + 1;
+            }.ok_j;
+            ok' = row_ok;
+            i' = i + 1;
+        }.ok
+    }
+};
+
+// --- Pre-Emission Ozaki II Certificate Report & Fail-Closed Verifier ---
+
+type OzakiCertError =
+    #targetBlocker
+    | #invalidTableShape
+    | #nonCoprimeModuli
+    | #insufficientDynamicRange
+    | #invalidGarnerInverse
+    | #invalidBilinearCert;
+
+struct VerifiedOzakiCert {
+    local _tag: #verifiedOzakiCert = #verifiedOzakiCert,
+    sku_id: int,
+    alphabet_id: int,
+    modulus_count: int,
+    limb_count: int,
+    bilinear_rank: int,
+    bilinear_scale: int,
+    accum_bits: int,
+    k_max: int,
+    cert_digest: int,
+}
+
+local oc_mask42() -> int = 4398046511103;
+local oc_mix(st: int, val: int) -> int =
+    bitAnd(bitXor(bitAnd(st, oc_mask42()), bitAnd(val, oc_mask42())) * 1000003 + 1469598103, oc_mask42());
+
+ozaki_cert_compute_digest(
+    sku_id: int,
+    alphabet_id: int,
+    k_max: int,
+    dim_l: int,
+    rank: int,
+    scale: int,
+    moduli: [int],
+) -> int = {
+    local h0 = oc_mix(oc_mix(oc_mix(2199023255579, sku_id), alphabet_id), k_max);
+    local h1 = oc_mix(oc_mix(oc_mix(h0, dim_l), rank), scale);
+    loop {
+        initial i = 0;
+        initial h = h1;
+        while i < moduli.len;
+        h' = oc_mix(h, oc_get(moduli, i, 0));
+        i' = i + 1;
+    }.h + 1
+};
+
+local oc_max_modulus_for(alphabet_id: int) -> int =
+    if alphabet_id == 4 { 83 } else { 251 };
+
+local oc_max_limb_for(alphabet_id: int) -> int =
+    if alphabet_id == 1 {
+        127
+    } else if alphabet_id == 2 {
+        8
+    } else if alphabet_id == 3 {
+        4
+    } else {
+        2
+    };
+
+ozaki_cert_verify_table(
+    sku_id: int,
+    alphabet_id: int,
+    moduli: [int],
+    garner_invs: [int],
+    k_max: int,
+    retention_bits: int,
+    dim_l: int,
+    rank: int,
+    scale: int,
+    u_flat: [int],
+    v_flat: [int],
+    w_flat: [int],
+) -> VerifiedOzakiCert | OzakiCertError =
+    match ozaki_cert_hw_accum_bits(sku_id, alphabet_id) {
+        #targetBlocker -> #targetBlocker,
+        acc_bits -> {
+            local q = moduli.len;
+            local max_m = oc_max_modulus_for(alphabet_id);
+            local max_limb = oc_max_limb_for(alphabet_id);
+            local accum_cap = oc_pow2(acc_bits) - 1;
+            if q < 1 || garner_invs.len != q || k_max < 1 || retention_bits < 1 || scale < 1 {
+                #invalidTableShape
+            } else if k_max * max_limb * max_limb > accum_cap {
+                #targetBlocker
+            } else if !ozaki_cert_verify_bilinear(dim_l, rank, scale, u_flat, v_flat, w_flat) {
+                #invalidBilinearCert
+            } else {
+                local chk = loop {
+                    initial i = 0;
+                    initial err = 0;
+                    initial prod = 1;
+                    while i < q && err == 0;
+                    local mi = oc_get(moduli, i, 0);
+                    local inv_i = oc_get(garner_invs, i, -1);
+                    local cp_prev = loop {
+                        initial j = 0;
+                        initial cp = true;
+                        while j < i && cp;
+                        cp' = ozaki_cert_gcd(mi, oc_get(moduli, j, 0)) == 1;
+                        j' = j + 1;
+                    }.cp;
+                    local scale_cp = mi >= 2 && ozaki_cert_gcd(mi, scale) == 1;
+                    local inv_ok = if i == 0 {
+                        inv_i == 1
+                    } else {
+                        mi >= 2 && inv_i > 0 && inv_i < mi && ((prod mod mi) * inv_i) mod mi == 1
+                    };
+                    err' = if mi > max_m {
+                        3
+                    } else if mi < 2 || !cp_prev || !scale_cp {
+                        1
+                    } else if !inv_ok {
+                        2
+                    } else {
+                        0
+                    };
+                    prod' = if mi >= 2 { prod * mi } else { prod };
+                    i' = i + 1;
+                };
+                if chk.err == 3 {
+                    #invalidTableShape
+                } else if chk.err == 1 {
+                    #nonCoprimeModuli
+                } else if chk.err == 2 {
+                    #invalidGarnerInverse
+                } else {
+                    local min_prod = 2 * k_max * oc_pow2(2 * retention_bits);
+                    if chk.prod <= min_prod {
+                        #insufficientDynamicRange
+                    } else {
+                        VerifiedOzakiCert(
+                            sku_id: sku_id,
+                            alphabet_id: alphabet_id,
+                            modulus_count: q,
+                            limb_count: dim_l,
+                            bilinear_rank: rank,
+                            bilinear_scale: scale,
+                            accum_bits: acc_bits,
+                            k_max: k_max,
+                            cert_digest: ozaki_cert_compute_digest(
+                                sku_id, alphabet_id, k_max, dim_l, rank, scale, moduli,
+                            ),
+                        )
+                    }
+                }
+            }
+        },
+    };
+
+// Verifies the checked-in canonical Ozaki II table for `(sku_id, alphabet_id)`.
+ozaki_cert_verify_builtin(sku_id: int, alphabet_id: int) -> VerifiedOzakiCert | OzakiCertError = {
+    local mods = ozaki_cert_moduli_for(alphabet_id);
+    local invs = ozaki_cert_garner_invs(mods);
+    ozaki_cert_verify_table(
+        sku_id,
+        alphabet_id,
+        mods,
+        invs,
+        ozaki_cert_kmax_for(alphabet_id),
+        53,
+        ozaki_cert_limbs_for(alphabet_id),
+        ozaki_cert_rank_for(alphabet_id),
+        ozaki_cert_scale_for(alphabet_id),
+        ozaki_cert_u_for(alphabet_id),
+        ozaki_cert_v_for(alphabet_id),
+        ozaki_cert_w_for(alphabet_id),
+    )
+};
+
+// --- O(1) Zero-Allocation Pre-Verified Ozaki Certificate Digest Table ---
+
+local oc_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) -> ([int], [int]) = {
+    local st = loop {
+        initial slot = bitAnd(key, mask);
+        initial steps = 0;
+        initial ks = keys;
+        initial vs = vals;
+        initial done = false;
+        while !done && steps < 32;
+        local cur = oc_get(ks, slot, 0);
+        local place = cur == 0 || cur == key;
+        ks' = if place { oc_set(ks, slot, key) } else { ks };
+        vs' = if place { oc_set(vs, slot, val) } else { vs };
+        slot' = bitAnd(slot + 1, mask);
+        steps' = steps + 1;
+        done' = place;
+    };
+    (st.ks, st.vs)
+};
+
+ozaki_cert_table_build(cap_pow2: int, count: int) -> ([int], [int], int) = {
+    local cap = if cap_pow2 < 2 { 2 } else { cap_pow2 };
+    local mask = cap - 1;
+    local st = loop {
+        initial i = 0;
+        initial ks = oc_fill_ints(cap, 0);
+        initial vs = oc_fill_ints(cap, -1);
+        while i < count;
+        local alpha = (i mod 4) + 1;
+        local k = oc_mix(oc_mix(2199023255579, i + 1), alpha) + 1;
+        local ins = oc_insert_slot(ks, vs, mask, k, alpha * 100 + i + 1);
+        ks' = ins[0];
+        vs' = ins[1];
+        i' = i + 1;
+    };
+    (st.ks, st.vs, mask)
+};
+
+local oc_probe_step(keys: [int], vals: [int], mask: int, target: int, slot: int, steps: int) -> int =
+    if steps >= 32 {
+        -1
+    } else {
+        local k = oc_get(keys, slot, 0);
+        if k == 0 {
+            -1
+        } else if k == target {
+            oc_get(vals, slot, -1)
+        } else {
+            oc_probe_step(keys, vals, mask, target, bitAnd(slot + 1, mask), steps + 1)
+        }
+    };
+
+ozaki_cert_lookup_o1(keys: [int], vals: [int], mask: int, cert_id: int, alpha: int) -> int =
+    if mask <= 0 || bitAnd(mask + 1, mask) != 0 || keys.len != mask + 1 || vals.len != mask + 1 {
+        -2
+    } else {
+        local k = oc_mix(oc_mix(2199023255579, cert_id), alpha) + 1;
+        oc_probe_step(keys, vals, mask, k, bitAnd(k, mask), 0)
+    };
+
+local oc_probe_batch(keys: [int], vals: [int], mask: int, count: int, rem: int, acc: int) -> int =
+    if rem <= 0 {
+        acc
+    } else {
+        local idx = ((rem * 37) mod count) else #divByZero -> 0;
+        local alpha = (idx mod 4) + 1;
+        local v = ozaki_cert_lookup_o1(keys, vals, mask, idx + 1, alpha);
+        oc_probe_batch(keys, vals, mask, count, rem - 1, acc + v)
+    };
+
+ozaki_cert_bench_o1_lookup_tbl(tbl: ([int], [int], int), count: int) -> int =
+    oc_probe_batch(tbl[0], tbl[1], tbl[2], count, 256, 0);

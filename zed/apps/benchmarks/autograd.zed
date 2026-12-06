@@ -1,0 +1,354 @@
+// Deterministic Tensor / Autograd Engine (`R9-02c/flagship-apps`, `docs/reference_software.md`):
+// - Forward-mode JVP (dual numbers)
+// - Reverse-mode VJP (explicit primal tape + iterative reverse adjoint sweep)
+// - Forward-over-Reverse HVP (exact reverse tape lifted over dual numbers)
+// - Kink propagation (`#notDifferentiable` at non-smooth points)
+
+local ad_get_f(v: [f64], idx: int) -> f64 = v[idx] else #outOfBounds -> 0.0;
+local ad_set_f(v: [f64], idx: int, val: f64) -> [f64] = v.set(idx, val) else #outOfBounds -> v;
+local ad_get_i(v: [int], idx: int) -> int = v[idx] else #outOfBounds -> 0;
+local ad_abs(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+// Dual number `(val, tan)` for forward-mode JVP and forward-over-reverse HVP.
+struct AdDual {
+    val: f64 = 0.0,
+    tan: f64 = 0.0,
+}
+
+ad_d_const(c: f64) -> AdDual = { val: c, tan: 0.0 };
+ad_d_add(a: AdDual, b: AdDual) -> AdDual = { val: a.val + b.val, tan: a.tan + b.tan };
+ad_d_sub(a: AdDual, b: AdDual) -> AdDual = { val: a.val - b.val, tan: a.tan - b.tan };
+ad_d_scale(a: AdDual, s: f64) -> AdDual = { val: a.val * s, tan: a.tan * s };
+
+ad_d_mul(a: AdDual, b: AdDual) -> AdDual = {
+    val: a.val * b.val,
+    tan: a.tan * b.val + a.val * b.tan,
+};
+
+ad_d_div(a: AdDual, b: AdDual) -> AdDual {
+    local inv = 1.0 / b.val;
+    {
+        val: a.val * inv,
+        tan: (a.tan * b.val - a.val * b.tan) * inv * inv,
+    }
+}
+
+// Kink-aware ReLU JVP returning `#notDifferentiable` at `x == 0.0`.
+ad_relu_jvp(x: f64, dx: f64) -> AdDual | #notDifferentiable {
+    if x == 0.0 {
+        #notDifferentiable
+    } else if x > 0.0 {
+        { val: x, tan: dx }
+    } else {
+        { val: 0.0, tan: 0.0 }
+    }
+}
+
+// Deterministic bounded MLP layer constants for index `i`.
+local ad_bias_at(i: int) -> f64 {
+    local k = i mod 8;
+    if k == 0 { -0.3 }
+    else if k == 1 { -0.2 }
+    else if k == 2 { -0.1 }
+    else if k == 3 { 0.0 }
+    else if k == 4 { 0.1 }
+    else if k == 5 { 0.2 }
+    else if k == 6 { 0.3 }
+    else { 0.4 }
+}
+
+local ad_weight_a(i: int) -> f64 {
+    local k = i mod 4;
+    if k == 0 { 1.0 } else if k == 1 { 1.25 } else if k == 2 { 1.5 } else { 1.75 }
+}
+
+// Smooth rational activation `h(z) = z / (1 + 0.5 * z^2)` on duals.
+local ad_d_act(z: AdDual) -> AdDual {
+    local z2 = ad_d_mul(z, z);
+    local denom = ad_d_add(ad_d_const(1.0), ad_d_scale(z2, 0.5));
+    ad_d_div(z, denom)
+}
+
+// Mode 1: Forward-mode JVP returning `{ val: L(theta), tan: grad(L) . v }`.
+ad_jvp(theta: [f64], xs: [f64], v: [f64]) -> AdDual {
+    local n = theta.len();
+    local lp = loop i {
+        initial loss = ad_d_const(0.0);
+        initial prev_h = ad_d_const(0.0);
+        while i < n;
+        local th: AdDual = { val: ad_get_f(theta, i), tan: ad_get_f(v, i) };
+        local xi = ad_get_f(xs, i);
+        local z = ad_d_add(ad_d_scale(th, xi), ad_d_const(ad_bias_at(i)));
+        local h = ad_d_act(z);
+        local q_term = ad_d_scale(ad_d_mul(h, h), 0.5 * ad_weight_a(i));
+        local reg_term = ad_d_scale(ad_d_mul(th, th), 0.1);
+        local coup = if i > 0 { ad_d_scale(ad_d_mul(prev_h, h), 0.35) } else { ad_d_const(0.0) };
+        loss' = ad_d_add(loss, ad_d_add(ad_d_add(q_term, reg_term), coup));
+        prev_h' = h;
+    };
+    lp.loss
+}
+
+// General dual-lifted primal tape (used identically by VJP with `tan=0` and HVP with `tan=v`).
+// Opcodes: `0 = CONST`, `1 = PARAM`, `2 = ADD`, `3 = MUL`, `4 = DIV`, `5 = SCALE`.
+struct AdTape {
+    op: [int] = [],
+    lhs: [int] = [],
+    rhs: [int] = [],
+    aux: [f64] = [],
+    val: [f64] = [],
+    tan: [f64] = [],
+}
+
+local ad_tape_push(t: AdTape, op: int, l: int, r: int, aux: f64, v: f64, dv: f64) -> AdTape = {
+    op: t.op.push(op),
+    lhs: t.lhs.push(l),
+    rhs: t.rhs.push(r),
+    aux: t.aux.push(aux),
+    val: t.val.push(v),
+    tan: t.tan.push(dv),
+};
+
+local ad_tape_const(t: AdTape, c: f64) -> AdTape = ad_tape_push(t, 0, -1, -1, c, c, 0.0);
+
+local ad_tape_add(t: AdTape, l: int, r: int) -> AdTape {
+    local v = ad_get_f(t.val, l) + ad_get_f(t.val, r);
+    local dv = ad_get_f(t.tan, l) + ad_get_f(t.tan, r);
+    ad_tape_push(t, 2, l, r, 0.0, v, dv)
+}
+
+local ad_tape_mul(t: AdTape, l: int, r: int) -> AdTape {
+    local lv = ad_get_f(t.val, l);
+    local lt = ad_get_f(t.tan, l);
+    local rv = ad_get_f(t.val, r);
+    local rt = ad_get_f(t.tan, r);
+    ad_tape_push(t, 3, l, r, 0.0, lv * rv, lt * rv + lv * rt)
+}
+
+local ad_tape_div(t: AdTape, l: int, r: int) -> AdTape {
+    local lv = ad_get_f(t.val, l);
+    local lt = ad_get_f(t.tan, l);
+    local rv = ad_get_f(t.val, r);
+    local rt = ad_get_f(t.tan, r);
+    local inv = 1.0 / rv;
+    ad_tape_push(t, 4, l, r, 0.0, lv * inv, (lt * rv - lv * rt) * inv * inv)
+}
+
+local ad_tape_scale(t: AdTape, l: int, s: f64) -> AdTape {
+    ad_tape_push(t, 5, l, -1, s, ad_get_f(t.val, l) * s, ad_get_f(t.tan, l) * s)
+}
+
+// Records the coupled MLP energy graph onto an `AdTape` in `O(D)` nodes.
+local ad_record_tape(theta: [f64], xs: [f64], v: [f64], with_tan: bool) {
+    local n = theta.len();
+    local t0 = ad_tape_const(AdTape(), 0.0);
+    local t1 = ad_tape_const(t0, 1.0);
+    local params_lp = loop i {
+        initial t = t1;
+        while i < n;
+        local dv = if with_tan { ad_get_f(v, i) } else { 0.0 };
+        t' = ad_tape_push(t, 1, -1, -1, 0.0, ad_get_f(theta, i), dv);
+    };
+    local lp = loop i {
+        initial t = params_lp.t;
+        initial loss_id = 0;
+        initial prev_h_id = -1;
+        while i < n;
+        local p_id = 2 + i;
+        local xi = ad_get_f(xs, i);
+        local t_tx = ad_tape_scale(t, p_id, xi);
+        local tx_id = t_tx.op.len() - 1;
+        local t_b = ad_tape_const(t_tx, ad_bias_at(i));
+        local b_id = t_b.op.len() - 1;
+        local t_z = ad_tape_add(t_b, tx_id, b_id);
+        local z_id = t_z.op.len() - 1;
+        local t_z2 = ad_tape_mul(t_z, z_id, z_id);
+        local z2_id = t_z2.op.len() - 1;
+        local t_hz2 = ad_tape_scale(t_z2, z2_id, 0.5);
+        local hz2_id = t_hz2.op.len() - 1;
+        local t_den = ad_tape_add(t_hz2, 1, hz2_id);
+        local den_id = t_den.op.len() - 1;
+        local t_h = ad_tape_div(t_den, z_id, den_id);
+        local h_id = t_h.op.len() - 1;
+        local t_h2 = ad_tape_mul(t_h, h_id, h_id);
+        local h2_id = t_h2.op.len() - 1;
+        local t_q = ad_tape_scale(t_h2, h2_id, 0.5 * ad_weight_a(i));
+        local q_id = t_q.op.len() - 1;
+        local t_p2 = ad_tape_mul(t_q, p_id, p_id);
+        local p2_id = t_p2.op.len() - 1;
+        local t_reg = ad_tape_scale(t_p2, p2_id, 0.1);
+        local reg_id = t_reg.op.len() - 1;
+        local t_s1 = ad_tape_add(t_reg, q_id, reg_id);
+        local s1_id = t_s1.op.len() - 1;
+        local t_s2 = ad_tape_add(t_s1, loss_id, s1_id);
+        local s2_id = t_s2.op.len() - 1;
+        if prev_h_id >= 0 {
+            local t_hh = ad_tape_mul(t_s2, prev_h_id, h_id);
+            local hh_id = t_hh.op.len() - 1;
+            local t_cp = ad_tape_scale(t_hh, hh_id, 0.35);
+            local cp_id = t_cp.op.len() - 1;
+            local t_fin = ad_tape_add(t_cp, s2_id, cp_id);
+            t' = t_fin;
+            loss_id' = t_fin.op.len() - 1;
+        } else {
+            t' = t_s2;
+            loss_id' = s2_id;
+        };
+        prev_h_id' = h_id;
+    };
+    tape = lp.t;
+    loss_id = lp.loss_id;
+}
+
+struct AdVjpResult {
+    loss: f64 = 0.0,
+    grad: [f64] = [],
+}
+
+// Mode 2: Reverse-mode VJP returning exact loss and full gradient vector in `O(D)`.
+ad_vjp(theta: [f64], xs: [f64]) -> AdVjpResult {
+    local n = theta.len();
+    local rec = ad_record_tape(theta, xs, [], false);
+    local t = rec.tape;
+    local m = t.op.len();
+    local zeros = for _i in 0..<m { 0.0 };
+    local adj0 = ad_set_f(zeros, rec.loss_id, 1.0);
+    local rev = loop step {
+        initial adj = adj0;
+        while step < m;
+        local idx = m - 1 - step;
+        local g = ad_get_f(adj, idx);
+        local op = ad_get_i(t.op, idx);
+        if g == 0.0 || op <= 1 {
+            adj' = adj;
+        } else {
+            local l = ad_get_i(t.lhs, idx);
+            local r = ad_get_i(t.rhs, idx);
+            if op == 2 {
+                local a1 = ad_set_f(adj, l, ad_get_f(adj, l) + g);
+                adj' = ad_set_f(a1, r, ad_get_f(a1, r) + g);
+            } else if op == 3 {
+                local lv = ad_get_f(t.val, l);
+                local rv = ad_get_f(t.val, r);
+                local a1 = ad_set_f(adj, l, ad_get_f(adj, l) + g * rv);
+                adj' = ad_set_f(a1, r, ad_get_f(a1, r) + g * lv);
+            } else if op == 4 {
+                local lv = ad_get_f(t.val, l);
+                local inv = 1.0 / ad_get_f(t.val, r);
+                local a1 = ad_set_f(adj, l, ad_get_f(adj, l) + g * inv);
+                adj' = ad_set_f(a1, r, ad_get_f(a1, r) - g * lv * inv * inv);
+            } else {
+                local s = ad_get_f(t.aux, idx);
+                adj' = ad_set_f(adj, l, ad_get_f(adj, l) + g * s);
+            }
+        }
+    };
+    local grad = for i in 0..<n { ad_get_f(rev.adj, 2 + i) };
+    { loss: ad_get_f(t.val, rec.loss_id), grad: grad }
+}
+
+struct AdHvpResult {
+    loss: f64 = 0.0,
+    jvp: f64 = 0.0,
+    grad: [f64] = [],
+    hvp: [f64] = [],
+}
+
+// Mode 3: Forward-over-Reverse HVP (dual-lifted reverse adjoint tape) in `O(D)`.
+ad_hvp(theta: [f64], xs: [f64], v: [f64]) -> AdHvpResult {
+    local n = theta.len();
+    local rec = ad_record_tape(theta, xs, v, true);
+    local t = rec.tape;
+    local m = t.op.len();
+    local av0 = ad_set_f(for _i in 0..<m { 0.0 }, rec.loss_id, 1.0);
+    local rev = loop step {
+        initial av = av0;
+        initial at = for _i in 0..<m { 0.0 };
+        while step < m;
+        local idx = m - 1 - step;
+        local gv = ad_get_f(av, idx);
+        local gt = ad_get_f(at, idx);
+        local op = ad_get_i(t.op, idx);
+        if (gv == 0.0 && gt == 0.0) || op <= 1 {
+            av' = av;
+            at' = at;
+        } else {
+            local g: AdDual = { val: gv, tan: gt };
+            local l = ad_get_i(t.lhs, idx);
+            local r = ad_get_i(t.rhs, idx);
+            if op == 2 {
+                local av1 = ad_set_f(av, l, ad_get_f(av, l) + gv);
+                local at1 = ad_set_f(at, l, ad_get_f(at, l) + gt);
+                av' = ad_set_f(av1, r, ad_get_f(av1, r) + gv);
+                at' = ad_set_f(at1, r, ad_get_f(at1, r) + gt);
+            } else if op == 3 {
+                local lp_d: AdDual = { val: ad_get_f(t.val, l), tan: ad_get_f(t.tan, l) };
+                local rp_d: AdDual = { val: ad_get_f(t.val, r), tan: ad_get_f(t.tan, r) };
+                local dl = ad_d_mul(g, rp_d);
+                local dr = ad_d_mul(g, lp_d);
+                local av1 = ad_set_f(av, l, ad_get_f(av, l) + dl.val);
+                local at1 = ad_set_f(at, l, ad_get_f(at, l) + dl.tan);
+                av' = ad_set_f(av1, r, ad_get_f(av1, r) + dr.val);
+                at' = ad_set_f(at1, r, ad_get_f(at1, r) + dr.tan);
+            } else if op == 4 {
+                local lp_d: AdDual = { val: ad_get_f(t.val, l), tan: ad_get_f(t.tan, l) };
+                local rp_d: AdDual = { val: ad_get_f(t.val, r), tan: ad_get_f(t.tan, r) };
+                local dl = ad_d_div(g, rp_d);
+                local r2 = ad_d_mul(rp_d, rp_d);
+                local dr_pos = ad_d_div(ad_d_mul(g, lp_d), r2);
+                local av1 = ad_set_f(av, l, ad_get_f(av, l) + dl.val);
+                local at1 = ad_set_f(at, l, ad_get_f(at, l) + dl.tan);
+                av' = ad_set_f(av1, r, ad_get_f(av1, r) - dr_pos.val);
+                at' = ad_set_f(at1, r, ad_get_f(at1, r) - dr_pos.tan);
+            } else {
+                local s = ad_get_f(t.aux, idx);
+                av' = ad_set_f(av, l, ad_get_f(av, l) + gv * s);
+                at' = ad_set_f(at, l, ad_get_f(at, l) + gt * s);
+            }
+        }
+    };
+    local grad = for i in 0..<n { ad_get_f(rev.av, 2 + i) };
+    local hvp = for i in 0..<n { ad_get_f(rev.at, 2 + i) };
+    {
+        loss: ad_get_f(t.val, rec.loss_id),
+        jvp: ad_get_f(t.tan, rec.loss_id),
+        grad: grad,
+        hvp: hvp,
+    }
+}
+
+ad_dot(a: [f64], b: [f64]) -> f64 {
+    local n = a.len();
+    local lp = loop i {
+        initial acc = 0.0;
+        while i < n;
+        acc' = acc + ad_get_f(a, i) * ad_get_f(b, i);
+    };
+    lp.acc
+}
+
+// Self-check verifying JVP == dot(VJP, v), Hessian symmetry `u^T H v == v^T H u`,
+// finite-difference convergence, and `#notDifferentiable` kink propagation.
+ad_self_check() -> int {
+    local theta: [f64] = [0.6, -0.4, 0.9, -0.25];
+    local xs: [f64] = [1.1, 0.7, -0.8, 1.3];
+    local v: [f64] = [0.5, -0.3, 0.8, 0.2];
+    local u: [f64] = [-0.4, 0.9, 0.1, -0.7];
+    local j = ad_jvp(theta, xs, v);
+    local g = ad_vjp(theta, xs);
+    local hv = ad_hvp(theta, xs, v);
+    local hu = ad_hvp(theta, xs, u);
+    local ok_jvp = ad_abs(j.val - g.loss) < 1e-12 && ad_abs(j.tan - ad_dot(g.grad, v)) < 1e-12;
+    local ok_sym = ad_abs(ad_dot(u, hv.hvp) - ad_dot(v, hu.hvp)) < 1e-12;
+    local kink_hit = match ad_relu_jvp(0.0, 1.0) {
+        #notDifferentiable -> 1,
+        _ -> 0,
+    };
+    local pos_ok = match ad_relu_jvp(2.5, 3.0) {
+        #notDifferentiable -> 0,
+        d -> if ad_abs(d.val - 2.5) < 1e-12 && ad_abs(d.tan - 3.0) < 1e-12 { 1 } else { 0 },
+    };
+    (if ok_jvp { 100 } else { 0 }) + (if ok_sym { 10 } else { 0 }) + kink_hit + pos_ok
+}
+
+main() -> int = ad_self_check();

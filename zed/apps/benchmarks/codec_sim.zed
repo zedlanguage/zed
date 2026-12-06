@@ -1,0 +1,277 @@
+// Real-World Deterministic Flagship Benchmark Ports — Part 2 (`R9-02c/flagship-apps`):
+// (c) LZ-style 256-slot prefix-table + RLE lossless compression round-trip (`O(N)`)
+// (d) Deterministic fixed-seed symplectic velocity-Verlet N-body lattice (`O(N * steps)`)
+
+local cs_gi(v: [int], idx: int) -> int = v[idx] else #outOfBounds -> 0;
+local cs_si(v: [int], idx: int, val: int) -> [int] = v.set(idx, val) else #outOfBounds -> v;
+local cs_gf(v: [f64], idx: int) -> f64 = v[idx] else #outOfBounds -> 0.0;
+local cs_abs(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+// --- (c) LZ-Style Prefix-Table + RLE Lossless Compression (`O(N)`) ---
+// Stream token tags: `0 => literal (0, b)`, `1 => RLE (1, b, len)`, `2 => match (2, dist, len)`.
+
+wk_lz_compress(src: [int]) -> [int] {
+    local n = src.len();
+    local ht0 = for _i in 0..<256 { -1 };
+    local lp = loop {
+        initial pos = 0;
+        initial ht = ht0;
+        initial out: [int] = [];
+        while pos < n;
+        local b0 = bitAnd(cs_gi(src, pos), 0xFF);
+        local run = loop {
+            initial rlen = 1;
+            while pos + rlen < n && rlen < 255 && bitAnd(cs_gi(src, pos + rlen), 0xFF) == b0;
+            rlen' = rlen + 1;
+        };
+        if run.rlen >= 4 {
+            out' = out.push(1).push(b0).push(run.rlen);
+            ht' = ht;
+            pos' = pos + run.rlen;
+        } else if pos + 3 < n {
+            local b1 = bitAnd(cs_gi(src, pos + 1), 0xFF);
+            local b2 = bitAnd(cs_gi(src, pos + 2), 0xFF);
+            local h = bitAnd((b0 * 31 + b1) * 31 + b2, 255);
+            local prev = cs_gi(ht, h);
+            local dist = pos - prev;
+            local ht1 = cs_si(ht, h, pos);
+            if prev >= 0 && dist >= 1 && dist <= 4096 {
+                local ml = loop {
+                    initial k = 0;
+                    while pos + k < n && k < 64
+                        && bitAnd(cs_gi(src, prev + k), 0xFF) == bitAnd(cs_gi(src, pos + k), 0xFF);
+                    k' = k + 1;
+                };
+                if ml.k >= 4 {
+                    out' = out.push(2).push(dist).push(ml.k);
+                    ht' = ht1;
+                    pos' = pos + ml.k;
+                } else {
+                    out' = out.push(0).push(b0);
+                    ht' = ht1;
+                    pos' = pos + 1;
+                }
+            } else {
+                out' = out.push(0).push(b0);
+                ht' = ht1;
+                pos' = pos + 1;
+            }
+        } else {
+            out' = out.push(0).push(b0);
+            ht' = ht;
+            pos' = pos + 1;
+        }
+    };
+    lp.out
+}
+
+wk_lz_decompress(enc: [int]) -> [int] | #corruptStream {
+    local m = enc.len();
+    local lp = loop {
+        initial ip = 0;
+        initial out: [int] = [];
+        initial err = false;
+        while ip < m && !err;
+        local tag = cs_gi(enc, ip);
+        if tag == 0 {
+            if ip + 1 >= m {
+                ip' = m;
+                out' = out;
+                err' = true;
+            } else {
+                local b = cs_gi(enc, ip + 1);
+                if b < 0 || b > 255 {
+                    ip' = m;
+                    out' = out;
+                    err' = true;
+                } else {
+                    ip' = ip + 2;
+                    out' = out.push(b);
+                    err' = false;
+                }
+            }
+        } else if tag == 1 {
+            if ip + 2 >= m {
+                ip' = m;
+                out' = out;
+                err' = true;
+            } else {
+                local b = cs_gi(enc, ip + 1);
+                local rlen = cs_gi(enc, ip + 2);
+                if b < 0 || b > 255 || rlen <= 0 || rlen > 255 {
+                    ip' = m;
+                    out' = out;
+                    err' = true;
+                } else {
+                    local fill = loop k {
+                        initial acc = out;
+                        while k < rlen;
+                        acc' = acc.push(b);
+                    };
+                    ip' = ip + 3;
+                    out' = fill.acc;
+                    err' = false;
+                }
+            }
+        } else if tag == 2 {
+            if ip + 2 >= m {
+                ip' = m;
+                out' = out;
+                err' = true;
+            } else {
+                local dist = cs_gi(enc, ip + 1);
+                local mlen = cs_gi(enc, ip + 2);
+                if dist <= 0 || dist > out.len() || mlen <= 0 || mlen > 64 {
+                    ip' = m;
+                    out' = out;
+                    err' = true;
+                } else {
+                    local cp = loop k {
+                        initial acc = out;
+                        while k < mlen;
+                        acc' = acc.push(cs_gi(acc, acc.len() - dist));
+                    };
+                    ip' = ip + 3;
+                    out' = cp.acc;
+                    err' = false;
+                }
+            }
+        } else {
+            ip' = m;
+            out' = out;
+            err' = true;
+        }
+    };
+    if lp.err { #corruptStream } else { lp.out }
+}
+
+wk_bytes_equal(a: [int], b: [int]) -> int {
+    local n = a.len();
+    if n != b.len() {
+        0
+    } else {
+        local lp = loop i {
+            initial ok = 1;
+            while i < n && ok == 1;
+            ok' = if cs_gi(a, i) == cs_gi(b, i) { 1 } else { 0 };
+        };
+        lp.ok
+    }
+}
+
+// --- (d) Deterministic Fixed-Seed Symplectic Velocity-Verlet N-Body Lattice (`O(N * steps)`) ---
+
+local cs_int_to_f64(n: int) -> f64 {
+    if n == 0 {
+        0.0
+    } else {
+        local neg = n < 0;
+        local mag = if neg { 0 - n } else { n };
+        local lp = loop {
+            initial rem = mag;
+            initial acc = 0.0;
+            initial bv = 1.0;
+            while rem > 0;
+            acc' = if bitAnd(rem, 1) == 1 { acc + bv } else { acc };
+            bv' = bv * 2.0;
+            rem' = shr(rem, 1);
+        };
+        if neg { 0.0 - lp.acc } else { lp.acc }
+    }
+}
+
+local cs_bond_force(d: f64) -> f64 = d + 0.05 * d * d * d;
+
+local cs_compute_forces(q: [f64]) -> [f64] {
+    local n = q.len();
+    for i in 0..<n {
+        local prev = if i == 0 { n - 1 } else { i - 1 };
+        local next = if i + 1 == n { 0 } else { i + 1 };
+        local qi = cs_gf(q, i);
+        cs_bond_force(cs_gf(q, next) - qi) - cs_bond_force(qi - cs_gf(q, prev))
+    }
+}
+
+local cs_lattice_invariants(q: [f64], p: [f64]) {
+    local n = q.len();
+    local lp = loop i {
+        initial mom = 0.0;
+        initial kin = 0.0;
+        initial pot = 0.0;
+        while i < n;
+        local next = if i + 1 == n { 0 } else { i + 1 };
+        local pi = cs_gf(p, i);
+        local d = cs_gf(q, next) - cs_gf(q, i);
+        local d2 = d * d;
+        mom' = mom + pi;
+        kin' = kin + 0.5 * pi * pi;
+        pot' = pot + 0.5 * d2 + 0.0125 * d2 * d2;
+    };
+    momentum = lp.mom;
+    energy = lp.kin + lp.pot;
+}
+
+struct WkSimReport {
+    init_momentum: f64 = 0.0,
+    final_momentum: f64 = 0.0,
+    init_energy: f64 = 0.0,
+    final_energy: f64 = 0.0,
+    momentum_drift: f64 = 0.0,
+    rel_energy_drift: f64 = 0.0,
+}
+
+wk_symplectic_sim(n_bodies: int, steps: int, dt: f64) -> WkSimReport {
+    local n = if n_bodies < 4 { 4 } else { n_bodies };
+    local init_st = loop i {
+        initial seed = 1234567;
+        initial q: [f64] = [];
+        initial p: [f64] = [];
+        while i < n;
+        local s1 = (seed * 1103515245 + 12345) mod 2147483647;
+        local s2 = (s1 * 1103515245 + 12345) mod 2147483647;
+        seed' = s2;
+        q' = q.push(cs_int_to_f64((s1 mod 201) - 100) * 0.005);
+        p' = p.push(cs_int_to_f64((s2 mod 201) - 100) * 0.005);
+    };
+    local inv0 = cs_lattice_invariants(init_st.q, init_st.p);
+    local f0 = cs_compute_forces(init_st.q);
+    local sim = loop s {
+        initial q = init_st.q;
+        initial p = init_st.p;
+        initial f = f0;
+        while s < steps;
+        local p_half = for i in 0..<n { cs_gf(p, i) + 0.5 * dt * cs_gf(f, i) };
+        local q_next = for i in 0..<n { cs_gf(q, i) + dt * cs_gf(p_half, i) };
+        local f_next = cs_compute_forces(q_next);
+        local p_next = for i in 0..<n { cs_gf(p_half, i) + 0.5 * dt * cs_gf(f_next, i) };
+        q' = q_next;
+        p' = p_next;
+        f' = f_next;
+    };
+    local inv1 = cs_lattice_invariants(sim.q, sim.p);
+    local denom = if inv0.energy > 1e-12 { inv0.energy } else { 1.0 };
+    {
+        init_momentum: inv0.momentum,
+        final_momentum: inv1.momentum,
+        init_energy: inv0.energy,
+        final_energy: inv1.energy,
+        momentum_drift: cs_abs(inv1.momentum - inv0.momentum),
+        rel_energy_drift: cs_abs(inv1.energy - inv0.energy) / denom,
+    }
+}
+
+cs_self_check() -> int {
+    local raw = [65, 65, 65, 65, 65, 66, 67, 68, 69, 66, 67, 68, 69, 70];
+    local enc = wk_lz_compress(raw);
+    local dec = wk_lz_decompress(enc) else #corruptStream -> [];
+    local bad_hit = match wk_lz_decompress([2, 99, 4]) {
+        #corruptStream -> 1,
+        _ -> 0,
+    };
+    local ok_lz = if wk_bytes_equal(raw, dec) == 1 && bad_hit == 1 { 1 } else { 0 };
+    local sim = wk_symplectic_sim(8, 20, 0.02);
+    local ok_sim = if sim.momentum_drift < 1e-11 && sim.rel_energy_drift < 1e-3 { 1 } else { 0 };
+    ok_lz * 10 + ok_sim
+}
+
+main() -> int = cs_self_check();

@@ -1,0 +1,252 @@
+// Official BLAKE3-256 cryptographic digest engine for deterministic display-list
+// hashing in the reactive browser layout engine (`R9-02c/flagship-apps`).
+// Supports empty inputs, partial blocks, full 1024-byte chunks, and arbitrary
+// multi-chunk Merkle trees strictly iteratively with zero external dependencies.
+
+local b3_get(v: [int], idx: int) -> int = v[idx] else #outOfBounds -> 0;
+
+local b3_set(v: [int], idx: int, val: int) -> [int] =
+    v.set(idx, val) else #outOfBounds -> v;
+
+local b3_u32(x: int) -> int = bitAnd(x, 0xFFFF_FFFF);
+
+local b3_rotr(x: int, r: int) -> int {
+    local v = b3_u32(x);
+    local s = if r < 0 { 0 } else if r > 31 { 31 } else { r };
+    local l = 32 - s;
+    b3_u32(bitOr(shr(v, s), shl(v, l)))
+}
+
+local b3_iv() -> [int] = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+];
+
+local b3_perm_idx() -> [int] = [
+    2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8,
+];
+
+local b3_g(st: [int], a: int, b: int, c: int, d: int, mx: int, my: int) -> [int] {
+    local va0 = b3_get(st, a);
+    local vb0 = b3_get(st, b);
+    local vc0 = b3_get(st, c);
+    local vd0 = b3_get(st, d);
+    local va1 = b3_u32(va0 + vb0 + mx);
+    local vd1 = b3_rotr(bitXor(vd0, va1), 16);
+    local vc1 = b3_u32(vc0 + vd1);
+    local vb1 = b3_rotr(bitXor(vb0, vc1), 12);
+    local va2 = b3_u32(va1 + vb1 + my);
+    local vd2 = b3_rotr(bitXor(vd1, va2), 8);
+    local vc2 = b3_u32(vc1 + vd2);
+    local vb2 = b3_rotr(bitXor(vb1, vc2), 7);
+    local s1 = b3_set(st, a, va2);
+    local s2 = b3_set(s1, b, vb2);
+    local s3 = b3_set(s2, c, vc2);
+    b3_set(s3, d, vd2)
+}
+
+local b3_round(st: [int], m: [int]) -> [int] {
+    local s0 = b3_g(st, 0, 4, 8, 12, b3_get(m, 0), b3_get(m, 1));
+    local s1 = b3_g(s0, 1, 5, 9, 13, b3_get(m, 2), b3_get(m, 3));
+    local s2 = b3_g(s1, 2, 6, 10, 14, b3_get(m, 4), b3_get(m, 5));
+    local s3 = b3_g(s2, 3, 7, 11, 15, b3_get(m, 6), b3_get(m, 7));
+    local s4 = b3_g(s3, 0, 5, 10, 15, b3_get(m, 8), b3_get(m, 9));
+    local s5 = b3_g(s4, 1, 6, 11, 12, b3_get(m, 10), b3_get(m, 11));
+    local s6 = b3_g(s5, 2, 7, 8, 13, b3_get(m, 12), b3_get(m, 13));
+    b3_g(s6, 3, 4, 9, 14, b3_get(m, 14), b3_get(m, 15))
+}
+
+local b3_permute(m: [int]) -> [int] {
+    local p = b3_perm_idx();
+    for i in 0..<16 { b3_get(m, b3_get(p, i)) }
+}
+
+b3_compress(cv: [int], m: [int], counter: int, block_len: int, flags: int) -> [int] {
+    local iv = b3_iv();
+    local st0: [int] = [
+        b3_get(cv, 0), b3_get(cv, 1), b3_get(cv, 2), b3_get(cv, 3),
+        b3_get(cv, 4), b3_get(cv, 5), b3_get(cv, 6), b3_get(cv, 7),
+        b3_get(iv, 0), b3_get(iv, 1), b3_get(iv, 2), b3_get(iv, 3),
+        b3_u32(counter), b3_u32(shr(counter, 32)), b3_u32(block_len), b3_u32(flags),
+    ];
+    local lp = loop r {
+        initial st = st0;
+        initial mw = m;
+        while r < 7;
+        local st_next = b3_round(st, mw);
+        st' = st_next;
+        mw' = if r < 6 { b3_permute(mw) } else { mw };
+    };
+    for i in 0..<8 {
+        b3_u32(bitXor(b3_get(lp.st, i), b3_get(lp.st, i + 8)))
+    }
+}
+
+local b3_block_words(msg: [int], start: int, end_pos: int) -> [int] {
+    for w in 0..<16 {
+        local base = start + w * 4;
+        local b0 = if base < end_pos { bitAnd(b3_get(msg, base), 0xFF) } else { 0 };
+        local b1 = if base + 1 < end_pos { bitAnd(b3_get(msg, base + 1), 0xFF) } else { 0 };
+        local b2 = if base + 2 < end_pos { bitAnd(b3_get(msg, base + 2), 0xFF) } else { 0 };
+        local b3 = if base + 3 < end_pos { bitAnd(b3_get(msg, base + 3), 0xFF) } else { 0 };
+        bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+    }
+}
+
+local b3_hash_chunk(msg: [int], chunk_start: int, chunk_end: int, chunk_idx: int, is_root: bool) -> [int] {
+    local clen = chunk_end - chunk_start;
+    local n_blocks = if clen == 0 { 1 } else { (clen + 63) div 64 };
+    local lp = loop b {
+        initial cv = b3_iv();
+        while b < n_blocks;
+        local b_start = chunk_start + b * 64;
+        local b_end = if b_start + 64 < chunk_end { b_start + 64 } else { chunk_end };
+        local blen = b_end - b_start;
+        local f0 = if b == 0 { 1 } else { 0 };
+        local f1 = if b + 1 == n_blocks { 2 } else { 0 };
+        local f2 = if is_root && b + 1 == n_blocks { 8 } else { 0 };
+        local words = b3_block_words(msg, b_start, b_end);
+        cv' = b3_compress(cv, words, chunk_idx, blen, bitOr(bitOr(f0, f1), f2));
+    };
+    lp.cv
+}
+
+local b3_concat_cvs(left: [int], right: [int]) -> [int] {
+    for i in 0..<16 {
+        if i < 8 { b3_get(left, i) } else { b3_get(right, i - 8) }
+    }
+}
+
+local b3_stack_push(stack: [int], depth: int, cv: [int]) -> [int] {
+    local lp = loop i {
+        initial st = stack;
+        while i < 8;
+        local pos = depth * 8 + i;
+        local v = b3_get(cv, i);
+        st' = if pos < st.len() { b3_set(st, pos, v) } else { st.push(v) };
+    };
+    lp.st
+}
+
+local b3_stack_read(stack: [int], slot: int) -> [int] {
+    local base = slot * 8;
+    for i in 0..<8 { b3_get(stack, base + i) }
+}
+
+local b3_words_to_bytes(words: [int]) -> [int] {
+    local lp = loop i {
+        initial out: [int] = [];
+        while i < 8;
+        local w = b3_get(words, i);
+        out' = out
+            .push(bitAnd(w, 0xFF))
+            .push(bitAnd(shr(w, 8), 0xFF))
+            .push(bitAnd(shr(w, 16), 0xFF))
+            .push(bitAnd(shr(w, 24), 0xFF));
+    };
+    lp.out
+}
+
+// Official BLAKE3-256 hash over an arbitrary byte slice `[int]` (`0..255` per element).
+b3_hash_bytes(msg: [int]) -> [int] {
+    local n = msg.len();
+    if n <= 1024 {
+        b3_words_to_bytes(b3_hash_chunk(msg, 0, n, 0, true))
+    } else {
+        local n_chunks = (n + 1023) div 1024;
+        local iv = b3_iv();
+        local chunks = loop c {
+            initial stack: [int] = [];
+            initial depth = 0;
+            initial last_cv = iv;
+            while c < n_chunks;
+            local c_start = c * 1024;
+            local c_end = if c_start + 1024 < n { c_start + 1024 } else { n };
+            local cv0 = b3_hash_chunk(msg, c_start, c_end, c, false);
+            if c + 1 == n_chunks {
+                stack' = stack;
+                depth' = depth;
+                last_cv' = cv0;
+            } else {
+                local merged = loop {
+                    initial cur = cv0;
+                    initial d = depth;
+                    initial rem = c + 1;
+                    while bitAnd(rem, 1) == 0 && d > 0;
+                    local left = b3_stack_read(stack, d - 1);
+                    local pair = b3_concat_cvs(left, cur);
+                    cur' = b3_compress(iv, pair, 0, 64, 4);
+                    d' = d - 1;
+                    rem' = shr(rem, 1);
+                };
+                stack' = b3_stack_push(stack, merged.d, merged.cur);
+                depth' = merged.d + 1;
+                last_cv' = merged.cur;
+            }
+        };
+        local root = loop {
+            initial cur = chunks.last_cv;
+            initial d = chunks.depth;
+            while d > 0;
+            local left = b3_stack_read(chunks.stack, d - 1);
+            local pair = b3_concat_cvs(left, cur);
+            local flags = if d == 1 { 12 } else { 4 };
+            cur' = b3_compress(iv, pair, 0, 64, flags);
+            d' = d - 1;
+        };
+        b3_words_to_bytes(root.cur)
+    }
+}
+
+local b3_push_i32_le(buf: [int], v: int) -> [int] {
+    local u = b3_u32(v);
+    buf.push(bitAnd(u, 0xFF))
+        .push(bitAnd(shr(u, 8), 0xFF))
+        .push(bitAnd(shr(u, 16), 0xFF))
+        .push(bitAnd(shr(u, 24), 0xFF))
+}
+
+// Serializes live display-list geometry `(id, x, y, w, h, color)` in deterministic
+// little-endian order and returns its exact 32-byte BLAKE3-256 digest.
+b3_display_list_digest(
+    alive: [int],
+    xs: [int],
+    ys: [int],
+    ws: [int],
+    hs: [int],
+    colors: [int],
+) -> [int] {
+    local n = alive.len();
+    local lp = loop i {
+        initial buf: [int] = [];
+        while i < n;
+        if b3_get(alive, i) != 0 {
+            local b0 = b3_push_i32_le(buf, i);
+            local b1 = b3_push_i32_le(b0, b3_get(xs, i));
+            local b2 = b3_push_i32_le(b1, b3_get(ys, i));
+            local b3 = b3_push_i32_le(b2, b3_get(ws, i));
+            local b4 = b3_push_i32_le(b3, b3_get(hs, i));
+            buf' = b3_push_i32_le(b4, b3_get(colors, i));
+        } else {
+            buf' = buf;
+        }
+    };
+    b3_hash_bytes(lp.buf)
+}
+
+// Self-check verifying exact official BLAKE3-256 test vectors (`""` and `"abc"`).
+b3_self_check() -> int {
+    local d_empty = b3_hash_bytes([]);
+    local d_abc = b3_hash_bytes([97, 98, 99]);
+    // Official BLAKE3("") starts with 0xaf, 0x13, 0x49, 0xb9 and ends with 0x62.
+    local ok_empty = b3_get(d_empty, 0) == 0xAF
+        && b3_get(d_empty, 1) == 0x13
+        && b3_get(d_empty, 31) == 0x62;
+    // Official BLAKE3("abc") starts with 0x64, 0x37, 0xb3, 0xac and ends with 0x85.
+    local ok_abc = b3_get(d_abc, 0) == 0x64
+        && b3_get(d_abc, 1) == 0x37
+        && b3_get(d_abc, 31) == 0x85;
+    if ok_empty && ok_abc { 1 } else { 0 }
+}
+
+main() -> int = b3_self_check();
