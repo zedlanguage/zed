@@ -1,0 +1,358 @@
+// Top-level Hardware Synthesis (`#hdl` / `#fpga`) coordinator, cycle-accurate
+// bit-vector RTL reference simulator, end-to-end compile/emit/digest pipeline,
+// and pinned hardware-PMU scaling entrypoints (`zed/backend/hdl.zed`).
+
+local hdl_bv_sub(a: int, b: int, w: int) -> int =
+    if w <= 0 {
+        0
+    } else {
+        local m = if w < 32 { shl(1, w) - 1 } else { 4294967295 };
+        bitAnd(a + m + 1 - b, m)
+    };
+
+local hdl_bv_mul(a: int, b: int, w: int) -> int = {
+    local a0 = bitAnd(a, 65535);
+    local a1 = shr(a, 16);
+    local b0 = bitAnd(b, 65535);
+    local b1 = shr(b, 16);
+    hdl_mask_u(a0 * b0 + shl(bitAnd(a0 * b1 + a1 * b0, 65535), 16), w)
+};
+
+local hdl_bv_shl(a: int, amt: int, w: int) -> int =
+    if w <= 0 || amt >= w {
+        0
+    } else if amt <= 0 {
+        hdl_mask_u(a, w)
+    } else {
+        local d = w - amt;
+        local k = if d > 0 { d } else { 0 };
+        local s = if amt > 0 { amt } else { 0 };
+        hdl_mask_u(shl(bitAnd(a, shl(1, k) - 1), s), w)
+    };
+
+local hdl_bv_shr(a: int, amt: int, w: int) -> int =
+    if w <= 0 || amt >= w {
+        0
+    } else if amt <= 0 {
+        hdl_mask_u(a, w)
+    } else {
+        local s = if amt > 0 { amt } else { 0 };
+        shr(hdl_mask_u(a, w), s)
+    };
+
+local hdl_sim_eval_op(op: int, w: int, p: int, a: int, b: int, c: int, in_val: int) -> int =
+    match op {
+        0 -> hdl_mask_u(in_val, w),
+        1 -> hdl_mask_u(p, w),
+        2 -> hdl_mask_u(a + b, w),
+        3 -> hdl_bv_sub(a, b, w),
+        4 -> hdl_bv_mul(a, b, w),
+        5 -> hdl_mask_u(bitAnd(a, b), w),
+        6 -> hdl_mask_u(bitOr(a, b), w),
+        7 -> hdl_mask_u(bitXor(a, b), w),
+        8 -> hdl_bv_shl(a, p, w),
+        9 -> hdl_bv_shr(a, p, w),
+        10 -> hdl_mask_u(if a != 0 { b } else { c }, w),
+        13 -> if a < b { 1 } else { 0 },
+        _ -> hdl_mask_u(a, w),
+    };
+
+local hdl_sim_read_edge(
+    g: HdlGraph,
+    extra_arr: [int],
+    pipe_off: [int],
+    pipes: [int],
+    vals: [int],
+    e: int,
+) -> int =
+    if e < 0 {
+        0
+    } else {
+        local ex = hdl_get_i(extra_arr, e, 0);
+        if ex > 0 {
+            hdl_get_i(pipes, hdl_get_i(pipe_off, e, 0) + ex - 1, 0)
+        } else {
+            hdl_get_i(vals, hdl_get_i(g.edge_src, e, 0), 0)
+        }
+    };
+
+// Internal unchecked cycle-accurate RTL simulator (caller verifies schedule & bounds).
+local hdl_sim_cycles_impl(
+    g: HdlGraph,
+    sched: HdlSchedule,
+    cfg: [int],
+    in_trace: [int],
+) -> [int] = {
+    local num_inputs = hdl_get_i(cfg, 0, 0);
+    local num_outputs = hdl_get_i(cfg, 1, 0);
+    local num_cycles = hdl_get_i(cfg, 2, 0);
+    local n = g.num_nodes;
+    local m = g.edge_src.len;
+    local in_edge = hdl_build_in_edge_table(g);
+    local pmeta = loop {
+        initial e = 0;
+        initial ex = hdl_empty_ints();
+        initial offs = hdl_empty_ints();
+        initial tot = 0;
+        while e < m;
+        local k = hdl_edge_extra_regs(g, sched, e);
+        ex' = ex.push(k);
+        offs' = offs.push(tot);
+        tot' = tot + k;
+        e' = e + 1;
+    };
+    local init_st = loop {
+        initial u = 0;
+        initial regs = hdl_fill_ints(n, 0);
+        initial out_map = hdl_fill_ints(num_outputs, -1);
+        while u < n;
+        local op = hdl_get_i(g.node_op, u, -1);
+        local p = hdl_get_i(g.node_param, u, 0);
+        if op == HDL_OP_REG() {
+            regs' = hdl_set_i(regs, u, hdl_mask_u(p, hdl_get_i(g.node_width, u, 1)));
+            out_map' = out_map;
+        } else if op == HDL_OP_OUTPUT() && p >= 0 && p < num_outputs {
+            regs' = regs;
+            out_map' = hdl_set_i(out_map, p, u);
+        } else {
+            regs' = regs;
+            out_map' = out_map;
+        };
+        u' = u + 1;
+    };
+    loop {
+        initial cyc = 0;
+        initial regs = init_st.regs;
+        initial pipes = hdl_fill_ints(pmeta.tot, 0);
+        initial wave = hdl_empty_ints();
+        while cyc < num_cycles;
+        local in_base = cyc * num_inputs;
+        local vals = loop {
+            initial idx = 0;
+            initial cur = regs;
+            while idx < n;
+            local u = hdl_get_i(sched.topo_zero_delay, idx, 0);
+            local op = hdl_get_i(g.node_op, u, -1);
+            if op == HDL_OP_REG() {
+                cur' = cur;
+            } else {
+                local w = hdl_get_i(g.node_width, u, 1);
+                local p = hdl_get_i(g.node_param, u, 0);
+                local a = hdl_sim_read_edge(g, pmeta.ex, pmeta.offs, pipes, cur, hdl_get_i(in_edge, u * 3, -1));
+                local b = hdl_sim_read_edge(g, pmeta.ex, pmeta.offs, pipes, cur, hdl_get_i(in_edge, u * 3 + 1, -1));
+                local c = hdl_sim_read_edge(g, pmeta.ex, pmeta.offs, pipes, cur, hdl_get_i(in_edge, u * 3 + 2, -1));
+                local iv = if op == HDL_OP_INPUT() { hdl_get_i(in_trace, in_base + p, 0) } else { 0 };
+                cur' = hdl_set_i(cur, u, hdl_sim_eval_op(op, w, p, a, b, c, iv));
+            };
+            idx' = idx + 1;
+        }.cur;
+        local wave2 = loop {
+            initial oi = 0;
+            initial out = wave;
+            while oi < num_outputs;
+            local onode = hdl_get_i(init_st.out_map, oi, -1);
+            out' = out.push(if onode >= 0 { hdl_get_i(vals, onode, 0) } else { 0 });
+            oi' = oi + 1;
+        }.out;
+        local next_regs = loop {
+            initial u = 0;
+            initial nr = regs;
+            while u < n;
+            if hdl_get_i(g.node_op, u, -1) == HDL_OP_REG() {
+                local d_in = hdl_sim_read_edge(g, pmeta.ex, pmeta.offs, pipes, vals, hdl_get_i(in_edge, u * 3, -1));
+                nr' = hdl_set_i(nr, u, hdl_mask_u(d_in, hdl_get_i(g.node_width, u, 1)));
+            } else {
+                nr' = nr;
+            };
+            u' = u + 1;
+        }.nr;
+        local next_pipes = loop {
+            initial e = 0;
+            initial np = pipes;
+            while e < m;
+            local k = hdl_get_i(pmeta.ex, e, 0);
+            if k > 0 {
+                local off = hdl_get_i(pmeta.offs, e, 0);
+                local sv = hdl_get_i(vals, hdl_get_i(g.edge_src, e, 0), 0);
+                np' = loop {
+                    initial s = k - 1;
+                    initial buf = np;
+                    while s >= 0;
+                    local nxt_v = if s == 0 { sv } else { hdl_get_i(pipes, off + s - 1, 0) };
+                    buf' = hdl_set_i(buf, off + s, nxt_v);
+                    s' = s - 1;
+                }.buf;
+            } else {
+                np' = np;
+            };
+            e' = e + 1;
+        }.np;
+        regs' = next_regs;
+        pipes' = next_pipes;
+        wave' = wave2;
+        cyc' = cyc + 1;
+    }.wave
+};
+
+hdl_sim_cycles_raw(
+    g: HdlGraph,
+    sched: HdlSchedule,
+    num_inputs: int,
+    num_outputs: int,
+    num_cycles: int,
+    in_trace: [int],
+) -> [int] = hdl_sim_cycles_impl(g, sched, [num_inputs, num_outputs, num_cycles], in_trace);
+
+// Public verified cycle-accurate bit-vector RTL simulator.
+hdl_sim_cycles(
+    g: HdlGraph,
+    sched: HdlSchedule,
+    target_id: int,
+    max_stage_depth: int,
+    num_inputs: int,
+    num_outputs: int,
+    num_cycles: int,
+    in_trace: [int],
+) -> [int]
+    | #invalidHdlTarget
+    | #malformedGraph
+    | #invalidOp
+    | #bitWidthOverflow
+    | #invalidNodeId
+    | #negativeEdgeDelay
+    | #queueBoundExceeded
+    | #invalidSlot
+    | #duplicateSlot
+    | #missingOperand
+    | #invalidStageDepth
+    | #scheduleMismatch
+    | #scheduleOrderViolation
+    | #regDelayViolation
+    | #combinationalLoopRejected
+    | #logicDepthExceeded
+    | #simWidthExceeded
+    | #invalidTraceLen = {
+    local vc = hdl_verify_schedule_code(g, sched, target_id, max_stage_depth);
+    if vc != 0 {
+        hdl_sched_err_atom(vc)
+    } else if num_inputs < 0 || num_outputs < 0 || num_cycles < 0 || in_trace.len != num_cycles * num_inputs {
+        #invalidTraceLen
+    } else {
+        local chk = loop {
+            initial u = 0;
+            initial err = 0;
+            while u < g.num_nodes && err == 0;
+            local op = hdl_get_i(g.node_op, u, -1);
+            local p = hdl_get_i(g.node_param, u, 0);
+            err' = if hdl_get_i(g.node_width, u, 0) > 32 {
+                1
+            } else if (op == HDL_OP_INPUT() && (p < 0 || p >= num_inputs))
+                || (op == HDL_OP_OUTPUT() && (p < 0 || p >= num_outputs))
+            {
+                2
+            } else {
+                0
+            };
+            u' = u + 1;
+        }.err;
+        if chk == 1 {
+            #simWidthExceeded
+        } else if chk == 2 {
+            #invalidTraceLen
+        } else {
+            hdl_sim_cycles_raw(g, sched, num_inputs, num_outputs, num_cycles, in_trace)
+        }
+    }
+};
+
+// Convenience end-to-end helper: schedule -> verify -> emit RTL ASCII bytes.
+hdl_compile_and_emit(
+    g: HdlGraph,
+    target_id: int,
+    max_stage_depth: int,
+    dialect: int,
+) -> [int]
+    | #invalidHdlTarget
+    | #invalidDialect
+    | #malformedGraph
+    | #invalidOp
+    | #bitWidthOverflow
+    | #invalidNodeId
+    | #negativeEdgeDelay
+    | #queueBoundExceeded
+    | #invalidSlot
+    | #duplicateSlot
+    | #missingOperand
+    | #combinationalLoopRejected
+    | #invalidStageDepth
+    | #retimingInfeasible
+    | #scheduleMismatch
+    | #scheduleOrderViolation
+    | #regDelayViolation
+    | #logicDepthExceeded = {
+    local r = hdl_schedule_pipeline_raw(g, target_id, max_stage_depth);
+    if r.err_code == 0 {
+        hdl_emit_rtl_bytes(g, r.sched, target_id, max_stage_depth, dialect)
+    } else if r.err_code == 17 {
+        #retimingInfeasible
+    } else {
+        hdl_sched_err_atom(r.err_code)
+    }
+};
+
+// --- Pinned Hardware-PMU 1x -> 8x Scaling Benchmarks ---
+
+// Linear O(N) benchmark 1: build N-node DAG -> combinational-loop check ->
+// wavefront/pipeline schedule -> independent schedule verification -> SV2012 emission.
+hdl_bench_synth_pipeline(n_ops: int) -> [int] = {
+    local g = hdl_build_linear_chain(n_ops);
+    local r = hdl_schedule_pipeline_raw(g, HDL_TARGET_FPGA_LUT6(), 4);
+    if r.err_code != 0 { hdl_empty_ints() } else { hdl_emit_rtl_raw(g, r.sched, HDL_DIALECT_SV2012()) }
+};
+
+// Linear O(N) benchmark 2: cycle-accurate bit-vector RTL simulation of IIR accumulator over N cycles.
+hdl_bench_sim_cycles(n_cycles: int) -> [int] = {
+    local g = hdl_build_iir_feedback();
+    local inp = loop {
+        initial c = 0;
+        initial out = hdl_empty_ints();
+        while c < n_cycles;
+        out' = out.push(((c * 37 + 11) mod 65536));
+        c' = c + 1;
+    }.out;
+    local r = hdl_schedule_pipeline_raw(g, HDL_TARGET_FPGA_LUT6(), 4);
+    if r.err_code != 0 {
+        hdl_empty_ints()
+    } else {
+        hdl_sim_cycles_raw(g, r.sched, 1, 1, n_cycles, inp)
+    }
+};
+
+// O(1) ExpectZero benchmark 3: TargetHooks bit-width & port admissibility probe.
+hdl_bench_o1_target_probe(seed: int) -> int = hdl_targets_bench_o1_probe(seed);
+
+// End-to-end self-check across all 4 canonical circuits (FIR/ALU, 2D systolic wavefront,
+// IIR Delta(C)=1 feedback, combinational loop Delta(C)=0 rejection), SV2012/V2001,
+// BLAKE3 digest, and cycle-accurate simulation.
+hdl_self_check() -> int = {
+    local fir = hdl_build_fir_alu_dag();
+    local rf = hdl_schedule_pipeline_raw(fir, 1, 2);
+    local fir_sv = if rf.err_code == 0 { hdl_emit_rtl_raw(fir, rf.sched, 0) } else { hdl_empty_ints() };
+    local fir_hash = hdl_blake3_bytes(fir_sv);
+    local iir_wave = hdl_bench_sim_cycles(8);
+    local bad_rej = match hdl_compile_and_emit(hdl_build_comb_loop(), 1, 4, 0) {
+        #combinationalLoopRejected -> 1,
+        _ -> 0,
+    };
+    local sys_ok = match hdl_build_systolic_stencil_2d(1, [1, 1], [1, 0, 0, 1], 1) {
+        #invalidHdlTarget -> 0,
+        #invalidWavefront -> 0,
+        #queueBoundExceeded -> 0,
+        sg -> {
+            local rs = hdl_schedule_pipeline_raw(sg, 1, 4);
+            if rs.err_code == 0 { hdl_emit_rtl_raw(sg, rs.sched, 1).len } else { 0 }
+        },
+    };
+    hdl_targets_self_check() + hdl_digest_self_check()
+        + fir_sv.len + fir_hash.len + iir_wave.len + bad_rej + sys_ok
+};

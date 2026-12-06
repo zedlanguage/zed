@@ -433,6 +433,15 @@ interface CanonicalCodec(positional W, positional V) {
 }
 ```
 
+### Robustness Principle for Codecs (Liberal Accept, Strict Canonical Emit)
+
+Every general-purpose Zed `Codec` follows the robustness principle (**be liberal in what you accept on `decode`, and strict and canonical in what you emit on `encode`**), so `decode(encode(v)) == v` holds universally while real-world inputs with benign format relaxations decode cleanly out of the box:
+
+- **JSON / NDJSON (JSON5-resilient decode, strict RFC 8259 emit):** Default `json` / `decode_json` accepts all JSON5 relaxations—single-line `//` and block `/* ... */` comments, trailing commas in objects and arrays, unquoted ECMAScript identifier keys, single-quoted strings, escaped multi-line string continuations, `\xHH`/`\v`/`\0` escapes, hexadecimal integers (`0x...`, `+0x...`, `-0x...`), leading/trailing decimal points (`.5`, `5.`), explicit leading `+` signs, IEEE 754 `Infinity`/`-Infinity`/`NaN`, optional UTF-8 BOM (`U+FEFF`), and additional JSON5 whitespace (`U+00A0`, `U+2028`, `U+2029`, `\v`, `\f`)—while `encode_json` **always** emits strict, canonical RFC 8259 JSON (double-quoted keys and strings, RFC 8259 control escapes, zero comments, zero trailing commas, canonical decimal numbers). Contexts requiring wire-strict input validation (such as RPC/conformance checks) opt into `strict: true` or `CanonicalCodec`.
+- **Delimited & Config Text Codecs (CSV, TSV, YAML, TOML, INI):** Accept `\r\n`, `\n`, and lone `\r` line endings, optional leading UTF-8 BOM, optional final newline, and relaxed spacing/comments where unambiguous; always emit canonical `\n`-delimited (or configured RFC 4180 `\r\n`), minimally and properly escaped output.
+- **Binary Codecs (BSON, Protobuf, MessagePack, CBOR, Safe Pickle v0–5, NumPy `.npy`, Columnar):** Accept valid non-canonical wire variants permitted by each specification (e.g., non-packed Protobuf repeated scalars and unknown/out-of-order fields, overlong MessagePack/CBOR integer widths and indefinite-length containers, Pickle protocols `0`–`5`, `.npy` v1.0–v3.0 headers and C/Fortran order); always emit the shortest, deterministic canonical encoding (RFC 8949 Section 4.2 preferred CBOR, smallest MessagePack fixint/int, packed ascending Protobuf fields, canonical BSON 1.1, C-contiguous `.npy`).
+- **Fail-Closed Safety Floor:** Liberal decoding **never** weakens memory/anti-OOM limits, nesting-depth caps, buffer bounds checks, UTF-8 validity, cryptographic/protocol authenticity checks, or zero-code-execution safety (e.g., Python Pickle decoders remain strictly data-only and never execute callable opcodes).
+
 ### Stack Composition (`then`) and Bidirectional Port Views (`via`)
 
 - **`a.then(b)`:** Composes `a : Codec(A, B)` with `b : Codec(B, C)` into
@@ -472,7 +481,7 @@ textLines = utf8Text().then(lines());
 | `lines()`, `lines(newline: #crlf)` | `char32` ↔ `Line` / `Utf8String` | `Codec(char32, Line) & LossyCodec(char32, Utf8String)` | Reads `\n`, `\r\n`, and lone `\r` incrementally without blocking after `\r`; writes `\n` (or `\r\n` if specified); empty input has 0 lines |
 | `rawLines()` | `char32` ↔ `RawLine` / `Utf8String` | `Codec(char32, RawLine) & LossyCodec(char32, Utf8String)` | Splits on `\n` only, preserving `\r` |
 | `records(T)` (struct grammar) | `u8` or `char32` ↔ `T` | `Codec` (`CanonicalCodec` when canonical) | Derived from struct grammar or foreign `Ptr`-free C struct (zero-padding on encode) |
-| `json(T)`, `csv(T)` | `char32` ↔ `T` | `Codec` | Uses `T::names` for headers/fields; missing level name is a compile error |
+| `json(T)`, `csv(T)`, `tsv(T)` | `char32` ↔ `T` | `Codec` | Liberal-accept / strict-emit: `json` accepts JSON5 relaxations and emits strict RFC 8259 JSON; `csv`/`tsv` accept `\r\n`/`\n`/`\r`/optional BOM and emit canonical escaped rows; uses `T::names` for headers/fields (missing level name is a compile error) |
 | `each(c)` | `[W]` ↔ `V` | Class of `c` | Decodes each framed item whole |
 | `delimited(b)`, `lengthPrefixed(width:, endian:)`, `fixedSize(n)` | `u8` ↔ `[u8]` | `CanonicalCodec` | Byte framing (`n`/`width` in `B`) |
 | `escaped()` | `char32` ↔ `char32` | `CanonicalCodec` | Control-char escaping used by `log` port |
