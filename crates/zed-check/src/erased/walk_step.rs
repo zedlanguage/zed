@@ -3,19 +3,19 @@
 
 #![forbid(unsafe_code)]
 
-use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, FieldUpdate, InitTarget, Pat,
-    PatId, Stmt, StmtId, StringPart,
+    BindTarget, Decl, DeclId, DisplayExpr, Expr, ExprId, FieldUpdate, InitTarget, Stmt, StmtId,
+    StringPart,
 };
 
 use super::model::{ErasedRefusal, SpecContext};
 use super::walk::{
-    RecvKind, WalkState, WalkTask, body_spec_context, check_field_read, check_item_read,
-    infer_receiver_kind, infer_receiver_struct, push_annot_tasks, push_index_keys,
+    CallableOrigin, WalkState, WalkTask, body_spec_context, check_field_read,
+    check_impure_name_use, check_item_read, expr_callable_origin, infer_receiver_kind,
+    infer_receiver_struct, nested_decl_origin, push_annot_tasks, push_call_arg, push_index_keys,
     push_indexed_def_tasks, push_push_stmt_tasks, push_scoped_params, resolve_type_kind,
-    step_bind_targets, step_record_fields, sym_str,
+    step_bind_targets, step_call, step_method_call, step_record_fields, sym_str,
 };
 
 pub(super) fn step_expr(
@@ -45,22 +45,17 @@ pub(super) fn step_expr(
                 }
             }
         }
-        Expr::Name(sym) => check_item_read(state, *sym, span, ctx),
+        Expr::Name(sym) => {
+            check_item_read(state, *sym, span, ctx);
+            check_impure_name_use(state, *sym, span, ctx);
+        }
         Expr::Unary { operand, .. } => stack.push(WalkTask::Expr(*operand, ctx)),
         Expr::Binary { lhs, rhs, .. } => {
             stack.push(WalkTask::Expr(*rhs, ctx));
             stack.push(WalkTask::Expr(*lhs, ctx));
         }
         Expr::InfixCall { op, lhs, rhs } => {
-            check_item_read(state, *op, span, ctx);
-            if ctx.requires_pure_expr() && state.index.is_impure_call(state.interner, *op) {
-                state.refusals.push(ErasedRefusal::ImpureExpr {
-                    span,
-                    construct: format!("infix call `~{}~`", sym_str(state.interner, *op)),
-                });
-            }
-            stack.push(WalkTask::Expr(*rhs, ctx));
-            stack.push(WalkTask::Expr(*lhs, ctx));
+            step_infix_call(state, stack, *op, *lhs, *rhs, span, ctx)
         }
         Expr::Is { expr, .. } => stack.push(WalkTask::Expr(*expr, ctx)),
         Expr::Range { start, end, .. } => {
@@ -94,40 +89,35 @@ pub(super) fn step_expr(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single method/mut-method walker keeps pure-check and argument dispatch unified"
-)]
-fn step_method_call(
+fn step_infix_call(
     state: &mut WalkState<'_>,
     stack: &mut Vec<WalkTask>,
-    receiver: ExprId,
-    method: SymId,
-    args: &[CallArg],
+    op: zed_intern::SymId,
+    lhs: ExprId,
+    rhs: ExprId,
     span: Span,
     ctx: SpecContext,
-    is_mut: bool,
 ) {
-    if is_mut {
-        if ctx.requires_pure_expr() {
-            state.refusals.push(ErasedRefusal::ImpureExpr {
-                span,
-                construct: format!("mutating call `*.{}`", sym_str(state.interner, method)),
-            });
-        }
-    } else {
-        check_item_read(state, method, span, ctx);
-        if ctx.requires_pure_expr() && state.index.is_impure_call(state.interner, method) {
-            state.refusals.push(ErasedRefusal::ImpureExpr {
-                span,
-                construct: format!("method `{}`", sym_str(state.interner, method)),
-            });
+    check_item_read(state, op, span, ctx);
+    if ctx.requires_pure_expr() && state.callable_origin_of_name(op) != CallableOrigin::KnownPure {
+        state.refusals.push(ErasedRefusal::ImpureExpr {
+            span,
+            construct: format!("infix call `~{}~`", sym_str(state.interner, op)),
+        });
+    }
+    if ctx.requires_pure_expr() {
+        for &side in &[lhs, rhs] {
+            if expr_callable_origin(state, side) == CallableOrigin::UnknownFn {
+                let sp = state.ast.expr_span(side).unwrap_or(span);
+                state.refusals.push(ErasedRefusal::ImpureExpr {
+                    span: sp,
+                    construct: "function-valued argument with unknown effect".to_owned(),
+                });
+            }
         }
     }
-    for arg in args {
-        push_call_arg(state, stack, arg, ctx);
-    }
-    stack.push(WalkTask::Expr(receiver, ctx));
+    stack.push(WalkTask::Expr(rhs, ctx));
+    stack.push(WalkTask::Expr(lhs, ctx));
 }
 
 fn step_expr_compound(
@@ -172,7 +162,7 @@ fn step_expr_compound(
         Expr::With { base, updates } => step_with_expr(state, stack, *base, updates, ctx),
         Expr::WithFacet { base, args, .. } => {
             for arg in args {
-                push_call_arg(state, stack, arg, ctx);
+                push_call_arg(state, stack, arg, ctx, false);
             }
             stack.push(WalkTask::Expr(*base, ctx));
         }
@@ -222,36 +212,67 @@ fn step_expr_control(
             }
             stack.push(WalkTask::Expr(*scrutinee, ctx));
         }
-        Expr::For { gens, guard, body } => {
+        Expr::For { gens, guard, body } => step_for_expr(stack, gens, *guard, *body, ctx),
+        Expr::Loop { step_var, body } => {
             stack.push(WalkTask::PopScope);
             stack.push(WalkTask::Expr(*body, ctx));
-            if let Some(g) = guard {
-                stack.push(WalkTask::Expr(*g, ctx));
-            }
-            for g in gens.iter().rev() {
-                if g.binders.len() == 1
-                    && let BindTarget::Name(sym) = g.binders[0]
-                {
-                    stack.push(WalkTask::BindForElem(sym, g.iter));
-                } else {
-                    for b in &g.binders {
-                        if let BindTarget::Name(sym) = b {
-                            stack.push(WalkTask::BindVar(*sym, None));
-                        }
-                    }
-                }
-                stack.push(WalkTask::Expr(g.iter, ctx));
+            if let Some(sv) = step_var {
+                stack.push(WalkTask::BindLocal(
+                    *sv,
+                    None,
+                    false,
+                    CallableOrigin::KnownPure,
+                ));
             }
             stack.push(WalkTask::EnterScope);
         }
-        Expr::Loop { body, .. } => stack.push(WalkTask::Expr(*body, ctx)),
         Expr::Annotated { annots, expr } => {
-            let inner_ctx = body_spec_context(annots, state.interner).unwrap_or(ctx);
+            // NEVER upgrade `SpecContext::Runtime` inside a value-producing
+            // expression annotation (`1 + (@erased s.ghost)` must fail closed).
+            let inner_ctx = if ctx.allows_erased_read() {
+                body_spec_context(annots, state.interner).unwrap_or(ctx)
+            } else {
+                ctx
+            };
             push_annot_tasks(stack, annots, state.interner, ctx);
             stack.push(WalkTask::Expr(*expr, inner_ctx));
         }
         _ => {}
     }
+}
+
+fn step_for_expr(
+    stack: &mut Vec<WalkTask>,
+    gens: &[zed_syntax::ast::ForGen],
+    guard: Option<ExprId>,
+    body: ExprId,
+    ctx: SpecContext,
+) {
+    stack.push(WalkTask::PopScope);
+    stack.push(WalkTask::Expr(body, ctx));
+    if let Some(g) = guard {
+        stack.push(WalkTask::Expr(g, ctx));
+    }
+    for g in gens.iter().rev() {
+        if g.binders.len() == 1
+            && let BindTarget::Name(sym) = g.binders[0]
+        {
+            stack.push(WalkTask::BindForElem(sym, g.iter));
+        } else {
+            for b in &g.binders {
+                if let BindTarget::Name(sym) = b {
+                    stack.push(WalkTask::BindLocal(
+                        *sym,
+                        None,
+                        false,
+                        CallableOrigin::UnknownParam,
+                    ));
+                }
+            }
+        }
+        stack.push(WalkTask::Expr(g.iter, ctx));
+    }
+    stack.push(WalkTask::EnterScope);
 }
 
 fn step_with_expr(
@@ -275,52 +296,6 @@ fn step_with_expr(
     stack.push(WalkTask::Expr(base, ctx));
 }
 
-fn step_call(
-    state: &mut WalkState<'_>,
-    stack: &mut Vec<WalkTask>,
-    callee: ExprId,
-    args: &[CallArg],
-    span: Span,
-    ctx: SpecContext,
-) {
-    let ctor_struct = match state.ast.expr(callee) {
-        Some(Expr::Name(sym)) => {
-            if ctx.requires_pure_expr() && state.index.is_impure_call(state.interner, *sym) {
-                state.refusals.push(ErasedRefusal::ImpureExpr {
-                    span,
-                    construct: format!("call `{}`", sym_str(state.interner, *sym)),
-                });
-            }
-            (!state.var_structs.contains_key(sym) && state.index.struct_names.contains(sym))
-                .then_some(*sym)
-        }
-        _ => None,
-    };
-    for arg in args {
-        let arg_ctx = match (ctor_struct, arg.label) {
-            (Some(s), Some(field)) if state.index.erased_fields.contains(&(s, field)) => {
-                SpecContext::ErasedExpr
-            }
-            _ => ctx,
-        };
-        push_call_arg(state, stack, arg, arg_ctx);
-    }
-    stack.push(WalkTask::Expr(callee, ctx));
-}
-
-fn push_call_arg(
-    state: &mut WalkState<'_>,
-    stack: &mut Vec<WalkTask>,
-    arg: &CallArg,
-    ctx: SpecContext,
-) {
-    if let Some(v) = arg.value {
-        stack.push(WalkTask::Expr(v, ctx));
-    } else if let Some(label) = arg.label {
-        check_item_read(state, label, arg.span, ctx);
-    }
-}
-
 pub(super) fn step_stmt(
     state: &mut WalkState<'_>,
     stack: &mut Vec<WalkTask>,
@@ -334,39 +309,48 @@ pub(super) fn step_stmt(
     match stmt {
         Stmt::Bind {
             targets, ty, value, ..
-        } => step_bind_targets(state, stack, targets, *ty, *value, ctx),
-        Stmt::Initial { target, value, .. } => {
-            match target {
-                InitTarget::Typed { name, ty } => {
-                    let k = resolve_type_kind(state.ast, state.index, *ty);
-                    stack.push(WalkTask::BindVar(*name, k));
-                }
-                InitTarget::Names(names) => {
-                    let inferred = (names.len() == 1)
-                        .then(|| infer_receiver_kind(state, *value))
-                        .flatten();
-                    for &n in names {
-                        stack.push(WalkTask::BindVar(n, inferred));
-                    }
-                }
-                InitTarget::FrameBoundary { keys, .. } | InitTarget::Indexed { keys, .. } => {
-                    push_index_keys(stack, keys, ctx);
-                }
+        } => step_bind_targets(state, stack, targets, *ty, *value, ctx, false),
+        Stmt::Initial { target, value, .. } => step_initial_stmt(state, stack, target, *value, ctx),
+        Stmt::Expr(value) => {
+            if let Some(Expr::Annotated { annots, expr }) = state.ast.expr(*value)
+                && !ctx.allows_erased_read()
+                && let Some(sc) = body_spec_context(annots, state.interner)
+            {
+                push_annot_tasks(stack, annots, state.interner, ctx);
+                stack.push(WalkTask::Expr(*expr, sc));
+            } else {
+                stack.push(WalkTask::Expr(*value, ctx));
             }
-            stack.push(WalkTask::Expr(*value, ctx));
         }
-        Stmt::While(value) | Stmt::Until(value) | Stmt::Expr(value) => {
+        Stmt::While(value) | Stmt::Until(value) => {
             stack.push(WalkTask::Expr(*value, ctx));
         }
         Stmt::IndexedDef {
+            name,
             keys,
             value,
             boundaries,
             ..
-        } => push_indexed_def_tasks(stack, keys, *value, boundaries, ctx),
+        } => {
+            stack.push(WalkTask::BindLocal(
+                *name,
+                None,
+                ctx.allows_erased_read(),
+                CallableOrigin::KnownPure,
+            ));
+            push_indexed_def_tasks(stack, keys, *value, boundaries, ctx);
+        }
         Stmt::Return(vals) => {
+            if ctx.allows_erased_read() && !state.fn_ctx.allows_erased_read() {
+                state.refusals.push(ErasedRefusal::ImpureExpr {
+                    span,
+                    construct: "early `return` from `@erased` subexpression in runtime function"
+                        .to_owned(),
+                });
+            }
+            let ret_ctx = state.fn_ctx;
             for &v in vals {
-                stack.push(WalkTask::Expr(v, ctx));
+                stack.push(WalkTask::Expr(v, ret_ctx));
             }
         }
         Stmt::Push { target, value } => {
@@ -377,83 +361,39 @@ pub(super) fn step_stmt(
     }
 }
 
-pub(super) fn step_pat(
+fn step_initial_stmt(
     state: &mut WalkState<'_>,
     stack: &mut Vec<WalkTask>,
-    id: PatId,
+    target: &InitTarget,
+    value: ExprId,
     ctx: SpecContext,
-    scrut_kind: Option<RecvKind>,
 ) {
-    let Some(pat) = state.ast.pat(id) else {
-        return;
-    };
-    let scrut_struct = match scrut_kind {
-        Some(RecvKind::Struct(s)) => Some(s),
-        _ => None,
-    };
-    match pat {
-        Pat::Name(sym) => stack.push(WalkTask::BindVar(*sym, scrut_kind)),
-        Pat::Is {
-            binder: Some(sym),
-            ty,
-        } => {
+    let rhs_origin = expr_callable_origin(state, value);
+    match target {
+        InitTarget::Typed { name, ty } => {
             let k = resolve_type_kind(state.ast, state.index, *ty);
-            stack.push(WalkTask::BindVar(*sym, k));
-        }
-        Pat::Ctor { path, fields } => {
-            let ctor_sym = path.last().copied().or(scrut_struct);
-            let ctor = ctor_sym.map(RecvKind::Struct);
-            for f in fields {
-                check_field_read(state, ctor, f.name, f.span, ctx);
-                let fk = ctor_sym.and_then(|s| state.index.field_kinds.get(&(s, f.name)).copied());
-                match f.pat {
-                    Some(sub) => stack.push(WalkTask::Pat(sub, ctx, fk)),
-                    None => stack.push(WalkTask::BindVar(f.name, fk)),
-                }
-            }
-        }
-        Pat::Record(fields) => {
-            let recv = scrut_struct.map(RecvKind::Struct);
-            for f in fields {
-                check_field_read(state, recv, f.name, f.span, ctx);
-                match f.pat {
-                    Some(sub) => stack.push(WalkTask::Pat(sub, ctx, None)),
-                    None => stack.push(WalkTask::BindVar(f.name, None)),
-                }
-            }
-        }
-        Pat::Tuple(items) | Pat::Or(items) => {
-            for &p in items {
-                stack.push(WalkTask::Pat(p, ctx, None));
-            }
-        }
-        Pat::List { items, rest } => {
-            let elem_kind = match scrut_kind {
-                Some(RecvKind::ArrayOf(s)) => Some(RecvKind::Struct(s)),
-                _ => None,
+            let init_origin = if rhs_origin == CallableOrigin::UnknownParam
+                && super::walk::type_contains_arrow(state.ast, state.index, *ty)
+            {
+                CallableOrigin::UnknownFn
+            } else {
+                rhs_origin
             };
-            for &p in items {
-                stack.push(WalkTask::Pat(p, ctx, elem_kind));
-            }
-            if let Some(sym) = rest {
-                stack.push(WalkTask::BindVar(*sym, scrut_kind));
+            stack.push(WalkTask::BindLocal(*name, k, false, init_origin));
+        }
+        InitTarget::Names(names) => {
+            let inferred = (names.len() == 1)
+                .then(|| infer_receiver_kind(state, value))
+                .flatten();
+            for &n in names {
+                stack.push(WalkTask::BindLocal(n, inferred, false, rhs_origin));
             }
         }
-        Pat::Atom {
-            fields, positional, ..
-        } => {
-            for f in fields {
-                match f.pat {
-                    Some(sub) => stack.push(WalkTask::Pat(sub, ctx, None)),
-                    None => stack.push(WalkTask::BindVar(f.name, None)),
-                }
-            }
-            for &p in positional {
-                stack.push(WalkTask::Pat(p, ctx, None));
-            }
+        InitTarget::FrameBoundary { keys, .. } | InitTarget::Indexed { keys, .. } => {
+            push_index_keys(stack, keys, ctx);
         }
-        _ => {}
     }
+    stack.push(WalkTask::Expr(value, ctx));
 }
 
 pub(super) fn step_nested_decl(
@@ -474,25 +414,48 @@ pub(super) fn step_nested_decl(
         }
         Decl::Bind {
             targets, ty, value, ..
-        } => step_bind_targets(state, stack, targets, *ty, *value, ctx),
+        } => step_bind_targets(
+            state,
+            stack,
+            targets,
+            *ty,
+            *value,
+            ctx,
+            ctx.allows_erased_read(),
+        ),
         Decl::Expr(value) => stack.push(WalkTask::Expr(*value, ctx)),
         Decl::Push { target, value } => {
             push_push_stmt_tasks(state, stack, target, *value, span, ctx);
         }
         Decl::IndexedDef {
+            name,
             keys,
             value,
             boundaries,
             ..
-        } => push_indexed_def_tasks(stack, keys, *value, boundaries, ctx),
+        } => {
+            stack.push(WalkTask::BindLocal(
+                *name,
+                None,
+                ctx.allows_erased_read(),
+                CallableOrigin::KnownPure,
+            ));
+            push_indexed_def_tasks(stack, keys, *value, boundaries, ctx);
+        }
         Decl::Function {
             name, params, body, ..
         }
         | Decl::Method {
             name, params, body, ..
         } => {
+            let origin = nested_decl_origin(state, id);
             push_scoped_params(state, stack, params, *body, ctx);
-            stack.push(WalkTask::BindVar(*name, None));
+            stack.push(WalkTask::BindLocal(
+                *name,
+                None,
+                ctx.allows_erased_read(),
+                origin,
+            ));
         }
         _ => {}
     }

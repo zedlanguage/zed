@@ -10,7 +10,8 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_syntax::ast::{
-    AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Stmt, analyze_loop_syntax, primed_base_name,
+    AstArena, BindTarget, BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, Stmt,
+    analyze_loop_syntax, primed_base_name,
 };
 
 use crate::effects::{
@@ -53,9 +54,7 @@ pub(crate) fn precollect_empty_callables(
             non_empty[u.index()] || graph.successors(u).iter().any(|&s| non_empty[s.index()])
         });
         if any {
-            for &u in comp {
-                non_empty[u.index()] = true;
-            }
+            comp.iter().for_each(|&u| non_empty[u.index()] = true);
         }
     }
     for (i, &(def_id, _)) in idx.candidates.iter().enumerate() {
@@ -108,21 +107,39 @@ fn collect_decl_candidate(
                     idx.method_defs_by_name.entry(*name).or_default().push(cidx);
                 }
             }
-            for p in params {
-                if let Some(d) = p.default {
-                    expr_work.push(d);
-                }
-            }
+            expr_work.extend(params.iter().filter_map(|p| p.default));
             expr_work.push(*body);
         }
-        Some(Decl::Bind { value, .. } | Decl::Expr(value) | Decl::IndexedDef { value, .. }) => {
-            expr_work.push(*value);
-        }
+        Some(Decl::Bind { value, .. } | Decl::Expr(value)) => expr_work.push(*value),
+        Some(Decl::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => push_indexed_exprs(keys, *value, boundaries, expr_work),
         Some(Decl::Push { target, value }) => {
             expr_work.push(*value);
             expr_work.extend(target.keys.iter().copied());
         }
         _ => {}
+    }
+}
+
+fn push_indexed_exprs(
+    keys: &[IndexKey],
+    val: ExprId,
+    bounds: &[BoundaryItem],
+    out: &mut Vec<ExprId>,
+) {
+    let key_e = |k: &IndexKey| match k {
+        IndexKey::Bound { iter, .. } => *iter,
+        IndexKey::Expr { expr, .. } => *expr,
+    };
+    out.push(val);
+    out.extend(keys.iter().map(key_e));
+    for b in bounds {
+        out.push(b.value);
+        out.extend(b.keys.iter().map(key_e));
     }
 }
 
@@ -137,22 +154,21 @@ fn collect_expr_nested_decls(
     };
     match expr {
         Expr::Lambda { params, body } => {
-            for p in params {
-                if let Some(d) = p.default {
-                    expr_work.push(d);
-                }
-            }
+            expr_work.extend(params.iter().filter_map(|p| p.default));
             expr_work.push(*body);
         }
         Expr::Block { stmts, tail } => {
-            if let Some(t) = tail {
-                expr_work.push(*t);
-            }
+            expr_work.extend(*tail);
             for &sid in stmts {
-                if let Some(Stmt::Decl(did)) = ast.stmt(sid) {
-                    decl_work.push(*did);
-                } else {
-                    push_stmt_body_exprs(ast, sid, expr_work);
+                match ast.stmt(sid) {
+                    Some(Stmt::Decl(did)) => decl_work.push(*did),
+                    Some(Stmt::IndexedDef {
+                        keys,
+                        value,
+                        boundaries,
+                        ..
+                    }) => push_indexed_exprs(keys, *value, boundaries, expr_work),
+                    _ => push_stmt_body_exprs(ast, sid, expr_work),
                 }
             }
         }
@@ -190,26 +206,14 @@ fn scan_empty_candidate_body(
                 ..
             }) => {
                 stack.push(*then_branch);
-                if let Some(eb) = else_branch {
-                    stack.push(*eb);
-                }
+                stack.extend(*else_branch);
             }
-            Some(Expr::Match { arms, .. }) => {
-                if arms.is_empty() {
-                    return false;
-                }
-                for arm in arms {
-                    stack.push(arm.body);
-                }
+            Some(Expr::Match { arms, .. }) if !arms.is_empty() => {
+                stack.extend(arms.iter().map(|a| a.body));
             }
             Some(Expr::For { body, .. }) => stack.push(*body),
             Some(Expr::Loop { body, .. }) => {
-                let summary = analyze_loop_syntax(ast, interner, eid);
-                let local_hidden: FastHashSet<SymId> =
-                    summary.local_hidden.iter().copied().collect();
-                let has_exposed = summary.gen_vars.iter().any(|gv| !local_hidden.contains(gv))
-                    || summary.step_locals.iter().any(|sl| !sl.local);
-                if has_exposed {
+                if loop_has_exposed_outputs(ast, interner, eid) {
                     return false;
                 }
                 stack.push(*body);
@@ -240,24 +244,23 @@ fn scan_empty_block_stmts(
                 local: false,
                 targets,
                 ..
-            }) => {
-                let exposed = targets.iter().any(|t| {
-                    matches!(t, BindTarget::Name(s) if primed_base_name(interner, *s).is_none())
-                });
-                if exposed {
-                    return false;
-                }
-            }
+            }) if has_exposed_bind_target(interner, targets) => return false,
             Some(Stmt::Return(_) | Stmt::IndexedDef { .. }) => return false,
-            Some(Stmt::Expr(e)) => {
-                if !check_stmt_only_dep(ast, resolved, interner, idx, owner, *e, stack, g) {
-                    return false;
-                }
+            Some(Stmt::Expr(e))
+                if !check_stmt_only_dep(ast, resolved, interner, idx, owner, *e, stack, g) =>
+            {
+                return false;
             }
             _ => {}
         }
     }
     true
+}
+
+fn has_exposed_bind_target(interner: &Interner, targets: &[BindTarget]) -> bool {
+    targets
+        .iter()
+        .any(|t| matches!(t, BindTarget::Name(s) if primed_base_name(interner, *s).is_none()))
 }
 
 #[expect(
@@ -293,14 +296,12 @@ fn check_stmt_only_dep(
             if let Some(cands) = idx.method_defs_by_name.get(method)
                 && !cands.is_empty()
             {
-                for &dst in cands {
-                    g.add_edge(owner, DsNodeId(dst));
-                }
+                cands
+                    .iter()
+                    .for_each(|&dst| g.add_edge(owner, DsNodeId(dst)));
                 return true;
             }
-            interner
-                .resolve(*method)
-                .is_some_and(|m| is_builtin_write_sink_name(m) || matches!(m, "send" | "emit"))
+            is_builtin_method_sink(interner, *method)
         }
         _ => false,
     }
@@ -328,11 +329,10 @@ fn check_call_stmt_only_dep(
         Some(Resolution::Overload(set_id)) => {
             let cands = resolved.overload_candidates(*set_id);
             if !cands.is_empty() && cands.iter().all(|d| idx.def_to_idx.contains_key(d)) {
-                for &d in cands {
-                    if let Some(&dst) = idx.def_to_idx.get(&d) {
-                        g.add_edge(owner, DsNodeId(dst));
-                    }
-                }
+                cands
+                    .iter()
+                    .filter_map(|d| idx.def_to_idx.get(d))
+                    .for_each(|&dst| g.add_edge(owner, DsNodeId(dst)));
                 return true;
             }
             return false;
@@ -378,12 +378,66 @@ pub(super) fn is_unclassified_empty_expr(
                 stack.extend(arms.iter().map(|a| a.body));
             }
             Some(Expr::For { body, .. }) => stack.push(*body),
+            Some(Expr::Loop { body, .. }) => {
+                if loop_has_exposed_outputs(ast, interner, eid) {
+                    return false;
+                }
+                stack.push(*body);
+            }
             Some(Expr::Call { callee, .. })
-                if is_known_empty_call(env, ast, resolved, interner, *callee) => {}
+                if is_known_empty_call(env, ast, resolved, interner, *callee) =>
+            {
+                saw_block |= env.expr_types.get(eid.0).is_none();
+            }
+            Some(Expr::MethodCall { method, .. } | Expr::MutMethodCall { method, .. })
+                if is_known_empty_method(env, resolved, interner, eid, *method) =>
+            {
+                saw_block = true;
+            }
             _ => return false,
         }
     }
     saw_block
+}
+
+fn loop_has_exposed_outputs(ast: &AstArena, interner: &Interner, eid: ExprId) -> bool {
+    let summary = analyze_loop_syntax(ast, interner, eid);
+    let local_hidden: FastHashSet<SymId> = summary.local_hidden.iter().copied().collect();
+    summary.gen_vars.iter().any(|gv| !local_hidden.contains(gv))
+        || summary.step_locals.iter().any(|sl| !sl.local)
+}
+
+fn is_builtin_method_sink(interner: &Interner, method: SymId) -> bool {
+    interner
+        .resolve(method)
+        .is_some_and(|m| is_builtin_write_sink_name(m) || matches!(m, "send" | "emit"))
+}
+
+fn is_known_empty_method(
+    env: &TypeEnv,
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+    call_eid: ExprId,
+    method: SymId,
+) -> bool {
+    let def_empty = |d: DefId| {
+        env.blocks.empty_defs.contains(&d)
+            || (matches!(
+                resolved.defs.get(d).map(|info| info.kind),
+                Some(zed_resolve::DefKind::Prelude { .. })
+            ) && is_builtin_method_sink(interner, method))
+    };
+    if let Some(&d) = env.selected_calls.get(call_eid.0) {
+        return def_empty(d);
+    }
+    match resolved.expr_resolution(call_eid) {
+        Some(Resolution::Single(d)) => def_empty(*d),
+        Some(Resolution::Overload(s) | Resolution::Ufcs { candidates: s, .. }) => {
+            let cands = resolved.overload_candidates(*s);
+            !cands.is_empty() && cands.iter().all(|&d| def_empty(d))
+        }
+        _ => is_builtin_method_sink(interner, method),
+    }
 }
 
 fn push_unclassified_empty_stmts(
@@ -392,32 +446,28 @@ fn push_unclassified_empty_stmts(
     stmts: &[zed_syntax::ast::StmtId],
     stack: &mut Vec<ExprId>,
 ) -> bool {
-    let has_exposed = |targets: &[BindTarget]| {
-        targets
-            .iter()
-            .any(|t| matches!(t, BindTarget::Name(s) if primed_base_name(interner, *s).is_none()))
-    };
     for &sid in stmts {
         match ast.stmt(sid) {
             Some(Stmt::Bind {
                 local: false,
                 targets,
                 ..
-            }) if has_exposed(targets) => return false,
+            }) if has_exposed_bind_target(interner, targets) => return false,
             Some(Stmt::Return(_) | Stmt::IndexedDef { .. }) => return false,
             Some(Stmt::Expr(e)) => stack.push(*e),
             Some(&Stmt::Decl(mut did)) => {
                 while let Some(Decl::Annotated { decl, .. }) = ast.decl(did) {
                     did = *decl;
                 }
-                if let Some(Decl::Bind {
-                    local: false,
-                    targets,
-                    ..
-                }) = ast.decl(did)
-                    && has_exposed(targets)
-                {
-                    return false;
+                match ast.decl(did) {
+                    Some(Decl::Bind {
+                        local: false,
+                        targets,
+                        ..
+                    }) if has_exposed_bind_target(interner, targets) => return false,
+                    Some(Decl::IndexedDef { local: false, .. }) => return false,
+                    Some(Decl::Expr(e)) => stack.push(*e),
+                    _ => {}
                 }
             }
             _ => {}

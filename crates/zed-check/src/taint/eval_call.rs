@@ -6,7 +6,7 @@
 use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
-use zed_resolve::DefId;
+use zed_resolve::{DefId, DefKind};
 use zed_span::Span;
 use zed_syntax::ast::{BindTarget, CallArg, Decl, Expr, ExprId, Stmt, StmtId};
 
@@ -99,8 +99,20 @@ impl TaintBuilder<'_> {
         let recv_val = self.live_val(receiver, expr_vals);
         let arg_vals = self.collect_arg_vals(call_eid, args, locals, expr_vals);
         let mname = self.interner.resolve(method).unwrap_or("");
+        let mut targets = Vec::new();
+        self.resolve_method_nodes(call_eid, method, &mut targets);
 
-        if let Some(sink) = self.config.find_sink(mname, true).cloned() {
+        let skip_user_run = mname == "run"
+            && self
+                .selected_calls
+                .and_then(|s| s.get(call_eid.0))
+                .is_some_and(|d| {
+                    !matches!(
+                        self.resolved.defs.get(*d).map(|i| i.kind),
+                        Some(DefKind::Prelude { .. })
+                    )
+                });
+        if !skip_user_run && let Some(sink) = self.config.find_sink(mname, true).cloned() {
             self.check_method_sink_call(
                 &sink,
                 receiver,
@@ -112,8 +124,6 @@ impl TaintBuilder<'_> {
             );
         }
 
-        let mut targets = Vec::new();
-        self.resolve_method_nodes(call_eid, method, &mut targets);
         if !targets.is_empty() {
             let mut full_args = Vec::with_capacity(arg_vals.len() + 1);
             full_args.push(recv_val);

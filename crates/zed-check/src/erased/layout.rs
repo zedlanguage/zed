@@ -6,6 +6,7 @@
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
+use zed_syntax::ast::{AstArena, Type, TypeId};
 
 use super::model::{
     ErasedInterfaceSpec, ErasedLayoutField, ErasedLayoutPlan, ErasedProviderSpec, ErasedRefusal,
@@ -164,4 +165,50 @@ pub fn check_erased_interface_conformance(
     } else {
         Err(refusals)
     }
+}
+
+pub(super) fn estimate_runtime_type_bytes(
+    ast: &AstArena,
+    ty_id: TypeId,
+    interner: &Interner,
+) -> u64 {
+    match ast.ty(ty_id) {
+        Some(Type::Name(path)) => match path.last().map(|&s| sym_str(interner, s)) {
+            Some("bool" | "u8" | "i8") => 1,
+            Some("u16" | "i16" | "f16" | "bf16") => 2,
+            Some("u32" | "i32" | "f32") => 4,
+            Some("int" | "u64" | "i64" | "f64") => 8,
+            _ => 8,
+        },
+        Some(Type::Array(_) | Type::Tuple(_) | Type::Record(_)) => 16,
+        _ => 8,
+    }
+}
+
+pub(super) fn render_type_brief(ast: &AstArena, mut ty_id: TypeId, interner: &Interner) -> String {
+    let mut array_depth = 0usize;
+    while let Some(Type::Array(elem)) = ast.ty(ty_id) {
+        array_depth += 1;
+        ty_id = *elem;
+    }
+    let base = match ast.ty(ty_id) {
+        Some(Type::Name(path)) => path
+            .last()
+            .map_or("_", |&s| sym_str(interner, s))
+            .to_owned(),
+        Some(Type::Tuple(elems)) => format!("tuple({})", elems.len()),
+        _ => "type".to_owned(),
+    };
+    if array_depth == 0 {
+        return base;
+    }
+    let mut out = String::with_capacity(base.len() + array_depth * 2);
+    for _ in 0..array_depth {
+        out.push('[');
+    }
+    out.push_str(&base);
+    for _ in 0..array_depth {
+        out.push(']');
+    }
+    out
 }

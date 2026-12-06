@@ -11,7 +11,8 @@ use zed_intern::Interner;
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, AstArena, BinOp, Decl, DeclId, Expr, ExprId, Param, Stmt, TypeId as AstTypeId,
+    Annot, AstArena, BinOp, BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, Param,
+    Stmt, TypeId as AstTypeId,
 };
 
 use crate::env::TypedUnit;
@@ -83,14 +84,8 @@ pub fn check_unit_approx(
     typed: &TypedUnit,
     interner: &Interner,
 ) -> ApproxReport {
-    check_unit_approx_with_config(
-        ast,
-        top_decls,
-        resolved,
-        typed,
-        interner,
-        ApproxConfig::default(),
-    )
+    let cfg = ApproxConfig::default();
+    check_unit_approx_with_config(ast, top_decls, resolved, typed, interner, cfg)
 }
 
 /// Checks every live `@approx` site in a unit (`O(V + E)`, strictly iterative).
@@ -197,28 +192,21 @@ impl Checker<'_> {
                     self.stack.extend(p.default.map(|d| Work::Expr(d, fctx)));
                 }
             }
-            Some(Decl::Bind { ty, value, .. }) => {
-                let dctx = self.top_owner_ctx(outer, did, *value, *ty, ctx);
+            Some(
+                Decl::Bind { value, .. }
+                | Decl::Expr(value)
+                | Decl::IndexedDef { value, .. }
+                | Decl::Push { value, .. },
+            ) => {
+                let ty = match self.ast.decl(did) {
+                    Some(Decl::Bind { ty, .. }) => *ty,
+                    _ => None,
+                };
+                let dctx = self.top_owner_ctx(outer, did, *value, ty, ctx);
                 self.process_annot_list(kind, &approx, dctx, *value);
-                self.stack.push(Work::Expr(*value, dctx));
+                self.push_value_decl_exprs(did, *value, dctx);
             }
-            Some(Decl::Expr(value) | Decl::IndexedDef { value, .. }) => {
-                let dctx = self.top_owner_ctx(outer, did, *value, None, ctx);
-                self.process_annot_list(kind, &approx, dctx, *value);
-                self.stack.push(Work::Expr(*value, dctx));
-            }
-            Some(Decl::Push { target, value }) => {
-                let dctx = self.top_owner_ctx(outer, did, *value, None, ctx);
-                self.process_annot_list(kind, &approx, dctx, *value);
-                self.stack.push(Work::Expr(*value, dctx));
-                self.stack
-                    .extend(target.keys.iter().map(|&k| Work::Expr(k, dctx)));
-            }
-            _ => {
-                for a in approx {
-                    self.reject_target(kind, a, ctx);
-                }
-            }
+            _ => approx.iter().for_each(|a| self.reject_target(kind, a, ctx)),
         }
     }
 
@@ -364,9 +352,7 @@ impl Checker<'_> {
             }
             Expr::For { gens, guard, body } => {
                 let pops = gens.len() + usize::from(guard.is_some());
-                for _ in 0..pops {
-                    self.stack.push(Work::PopCtrl);
-                }
+                self.stack.extend((0..pops).map(|_| Work::PopCtrl));
                 self.stack.push(Work::Expr(*body, child));
                 if let Some(g) = guard {
                     self.stack.push(Work::PushCtrl(CtrlCond::Expr(*g)));
@@ -379,9 +365,8 @@ impl Checker<'_> {
             }
             Expr::Else { expr: base, arms } => {
                 self.stack.push(Work::PopCtrl);
-                for arm in arms.iter().rev() {
-                    self.stack.push(Work::Expr(arm.body, child));
-                }
+                self.stack
+                    .extend(arms.iter().rev().map(|a| Work::Expr(a.body, child)));
                 self.stack.push(Work::PushCtrl(CtrlCond::Expr(*base)));
                 self.stack.push(Work::Expr(*base, child));
             }
@@ -402,14 +387,29 @@ impl Checker<'_> {
                 guards.push(c);
             }
         }
-        for _ in 0..guards.len() {
-            self.stack.push(Work::PopCtrl);
-        }
+        self.stack.extend((0..guards.len()).map(|_| Work::PopCtrl));
         self.stack.extend(tail.map(|t| Work::Expr(t, child)));
         for &sid in stmts.iter().rev() {
             match self.ast.stmt(sid) {
                 Some(&Stmt::Decl(d)) => self.stack.push(Work::Decl(d, child)),
                 Some(&Stmt::While(c) | &Stmt::Until(c)) => self.stack.push(Work::Expr(c, child)),
+                Some(Stmt::IndexedDef {
+                    keys,
+                    value,
+                    boundaries,
+                    ..
+                }) => {
+                    self.push_indexed(keys, *value, boundaries, child);
+                }
+                Some(Stmt::Initial {
+                    target:
+                        InitTarget::Indexed { keys, .. } | InitTarget::FrameBoundary { keys, .. },
+                    value,
+                    ..
+                }) => {
+                    self.stack.push(Work::Expr(*value, child));
+                    self.push_keys(keys, child);
+                }
                 _ => {
                     self.scratch.clear();
                     crate::effects::push_stmt_body_exprs(self.ast, sid, &mut self.scratch);
@@ -418,9 +418,43 @@ impl Checker<'_> {
                 }
             }
         }
-        for c in guards {
-            self.stack.push(Work::PushCtrl(CtrlCond::Expr(c)));
+        self.stack.extend(
+            guards
+                .into_iter()
+                .map(|c| Work::PushCtrl(CtrlCond::Expr(c))),
+        );
+    }
+
+    fn push_value_decl_exprs(&mut self, did: DeclId, value: ExprId, dctx: Ctx) {
+        match self.ast.decl(did) {
+            Some(Decl::IndexedDef {
+                keys, boundaries, ..
+            }) => {
+                self.push_indexed(keys, value, boundaries, dctx);
+            }
+            Some(Decl::Push { target, .. }) => {
+                self.stack.push(Work::Expr(value, dctx));
+                self.stack
+                    .extend(target.keys.iter().map(|&k| Work::Expr(k, dctx)));
+            }
+            _ => self.stack.push(Work::Expr(value, dctx)),
         }
+    }
+
+    fn push_indexed(&mut self, keys: &[IndexKey], val: ExprId, bounds: &[BoundaryItem], ctx: Ctx) {
+        for b in bounds.iter().rev() {
+            self.stack.push(Work::Expr(b.value, ctx));
+            self.push_keys(&b.keys, ctx);
+        }
+        self.stack.push(Work::Expr(val, ctx));
+        self.push_keys(keys, ctx);
+    }
+
+    fn push_keys(&mut self, keys: &[IndexKey], ctx: Ctx) {
+        self.stack.extend(keys.iter().rev().map(|k| match k {
+            IndexKey::Bound { iter, .. } => Work::Expr(*iter, ctx),
+            IndexKey::Expr { expr, .. } => Work::Expr(*expr, ctx),
+        }));
     }
 
     fn reject_target(&mut self, kind: ApproxSiteKind, annot: &Annot, ctx: Ctx) {

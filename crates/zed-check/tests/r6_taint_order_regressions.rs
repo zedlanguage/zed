@@ -777,7 +777,104 @@ call_wrap_ufcs_outer(u: Utf8String with taint(#untrusted)) -> Utf8String = wrap_
         allow_method_call: true,
     };
     assert!(custom.demands_clean_arg(0, Some("unlisted")));
-    assert!(!custom.demands_clean_arg(1, Some("unlisted")));
+    assert!(custom.demands_clean_arg(1, Some("unlisted")));
+    assert!(!custom.demands_clean_arg(1, None));
     assert!(custom.demands_clean_arg(1, Some("code")));
+    Ok(())
+}
+
+#[test]
+fn r6_r2_u4_ufcs_command_sinks_and_reordered_unknown_labels() -> TestRes {
+    let src = r#"
+struct Job { tag: int }
+Job.run(x: Utf8String) -> Utf8String = x;
+
+bad_ufcs_spawn(u: Utf8String with taint(#untrusted)) -> int = [u, "--flag"].spawn();
+bad_ufcs_os_spawn(u: Utf8String with taint(#untrusted)) -> int = [u].osSpawn();
+bad_ufcs_run(u: Utf8String with taint(#untrusted)) -> int = [u, "--flag"].run();
+bad_ufcs_run_env(u: Utf8String with taint(#untrusted)) -> int = [u, "--flag"].run(env: "A=1");
+bad_handle_run(proc_host: int, u: Utf8String with taint(#untrusted)) -> int =
+    proc_host.run([u, "--flag"]);
+bad_ufcs_query_params(u: Utf8String with taint(#untrusted)) -> Utf8String = u.query(params: "p");
+
+bad_reordered_unknown_sql(p: Utf8String, u: Utf8String with taint(#untrusted)) -> Utf8String =
+    sqlQuery(params: p, stmt: u);
+bad_reordered_unknown_spawn(u: Utf8String with taint(#untrusted)) -> int =
+    spawn(env: "X=1", args: [u, "--flag"]);
+
+good_ufcs_spawn_clean() -> int = ["/bin/ls"].spawn();
+good_ufcs_spawn_arg(u: Utf8String with taint(#untrusted)) -> int = ["/bin/ls", u].spawn();
+good_ufcs_os_spawn_clean() -> int = ["/bin/ls"].osSpawn();
+good_ufcs_run_clean(u: Utf8String with taint(#untrusted)) -> int = ["/bin/ls", u].run();
+good_handle_run_clean(proc_host: int, u: Utf8String with taint(#untrusted)) -> int =
+    proc_host.run(["/bin/ls", u]);
+good_user_method_run(j: Job, u: Utf8String with taint(#untrusted)) -> Utf8String = j.run(u);
+good_reordered_sql_clean(u: Utf8String with taint(#untrusted)) -> Utf8String =
+    sqlQuery(params: u, sql: "SELECT $1");
+"#;
+    let bundle = check_src(src);
+    let table = check_typed_unit_taint(
+        &bundle.parsed.arena,
+        &bundle.parsed.top_decls,
+        &bundle.resolved,
+        &bundle.typed,
+        &bundle.interner,
+    );
+    let sink_errs = diag_codes(&table.diags)
+        .iter()
+        .filter(|&&c| c == E_TAINT_SINK_VIOLATION)
+        .count();
+    assert_eq!(
+        sink_errs, 8,
+        "expected all 8 UFCS CommandExec / query(params:) / reordered-label sink violations and 0 false positives on clean controls, got {sink_errs}: {:?}",
+        table.diags
+    );
+    Ok(())
+}
+
+#[test]
+fn r6_r2_u4_p0_1_unrecognized_option_ufcs_and_handle_spawn_sinks() -> TestRes {
+    let src = r#"
+struct Job { tag: int }
+Job.run(x: Utf8String) -> Utf8String = x;
+
+bad_ufcs_run_timeout(u: Utf8String with taint(#untrusted)) -> int = [u, "--flag"].run(timeout: 5);
+bad_ufcs_query_timeout(u: Utf8String with taint(#untrusted)) -> Utf8String = u.query(timeout: 5);
+bad_ufcs_exec_timeout(u: Utf8String with taint(#untrusted)) -> Utf8String = u.exec(timeout: 5);
+bad_handle_spawn(proc_host: int, u: Utf8String with taint(#untrusted)) -> int =
+    proc_host.spawn([u, "--flag"]);
+bad_handle_os_spawn(proc_host: int, u: Utf8String with taint(#untrusted)) -> int =
+    proc_host.osSpawn([u, "--flag"]);
+bad_handle_spawn_named(proc_host: int, u: Utf8String with taint(#untrusted)) -> int =
+    proc_host.spawn(argv: [u, "--flag"]);
+
+good_ufcs_spawn_arg(u: Utf8String with taint(#untrusted)) -> int = ["/bin/ls", u].spawn();
+good_ufcs_run_timeout(u: Utf8String with taint(#untrusted)) -> int = ["/bin/ls", u].run(timeout: 5);
+good_handle_spawn_clean(proc_host: int, u: Utf8String with taint(#untrusted)) -> int =
+    proc_host.spawn(["/bin/ls", u]);
+good_handle_os_spawn_clean(proc_host: int, u: Utf8String with taint(#untrusted)) -> int =
+    proc_host.osSpawn(["/bin/ls", u]);
+good_db_query_named(db: int, u: Utf8String with taint(#untrusted)) -> Utf8String =
+    db.query(sql: "SELECT $1", params: u);
+good_db_query_timeout(db: int) -> Utf8String = db.query(sql: "SELECT $1", timeout: 5);
+good_user_run(j: Job, u: Utf8String with taint(#untrusted)) -> Utf8String = j.run(u);
+"#;
+    let bundle = check_src(src);
+    let table = check_typed_unit_taint(
+        &bundle.parsed.arena,
+        &bundle.parsed.top_decls,
+        &bundle.resolved,
+        &bundle.typed,
+        &bundle.interner,
+    );
+    let sink_errs = diag_codes(&table.diags)
+        .iter()
+        .filter(|&&c| c == E_TAINT_SINK_VIOLATION)
+        .count();
+    assert_eq!(
+        sink_errs, 6,
+        "expected all 6 UFCS unrecognized-option and handle-receiver spawn/osSpawn violations and 0 false positives, got {sink_errs}: {:?}",
+        table.diags
+    );
     Ok(())
 }

@@ -68,17 +68,15 @@ pub struct TaintSinkRule {
 impl TaintSinkRule {
     /// Returns `true` iff positional index `slot` or argument label `label` demands `#clean`.
     ///
-    /// Unrecognized labels fail closed by falling back to `clean_arg_slots.contains(&slot)`.
+    /// Unrecognized labels fail closed (returning `true`) regardless of positional slot so
+    /// reordered named arguments cannot bypass a clean-only sink.
     #[must_use]
     pub fn demands_clean_arg(&self, slot: usize, label: Option<&str>) -> bool {
         if let Some(lbl) = label {
             if self.clean_arg_labels.iter().any(|l| l == lbl) {
                 return true;
             }
-            if self.is_known_non_clean_label(lbl) {
-                return false;
-            }
-            return self.clean_arg_slots.contains(&slot);
+            return !self.is_known_non_clean_label(lbl);
         }
         self.clean_arg_slots.contains(&slot)
     }
@@ -97,10 +95,14 @@ impl TaintSinkRule {
         }
     }
 
-    /// `true` for handle-receiver methods (`db.query(sql)`, `db.exec(sql)`) whose
-    /// receiver is a handle rather than the UFCS first payload argument.
+    /// `true` for handle-receiver methods (`db.query(sql)`, `db.exec(sql)`,
+    /// `proc.run(argv)`, `proc.spawn(argv)`, `proc.osSpawn(argv)`) whose
+    /// receiver is a handle when slot 0 is supplied by a positional or clean-labeled arg.
     pub(super) fn is_handle_receiver_method(&self) -> bool {
-        matches!(self.name.as_str(), "query" | "exec")
+        matches!(
+            self.name.as_str(),
+            "query" | "exec" | "run" | "spawn" | "osSpawn"
+        )
     }
 }
 
@@ -417,21 +419,21 @@ const STANDARD_SINK_SPECS: &[(&str, TaintSinkKind, &[&str], bool, bool)] = &[
         TaintSinkKind::CommandExec,
         &["argv", "cmd", "exe", "program"],
         true,
-        false,
+        true,
     ),
     (
         "run",
         TaintSinkKind::CommandExec,
         &["argv", "cmd", "exe", "program"],
         true,
-        false,
+        true,
     ),
     (
         "osSpawn",
         TaintSinkKind::CommandExec,
         &["argv", "cmd", "exe", "program"],
         true,
-        false,
+        true,
     ),
     (
         "renderHtml",

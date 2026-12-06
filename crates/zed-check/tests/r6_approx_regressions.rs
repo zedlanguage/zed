@@ -591,3 +591,91 @@ unk_top = unknown_ext_var;
     assert!(r_unv_off.sites[0].accepted);
     Ok(())
 }
+
+#[test]
+fn r6_r2_u5_indexed_def_keys_and_boundaries_approx_audited() -> TestRes {
+    // 1. Top-level `Decl::IndexedDef` boundary value & boundary key & domain key `@approx` sites.
+    let top_boundary_bad = r#"
+x: f64[0.0..=1.0] = 0.5;
+tbl[i in 0..<4] = 1.0 with tbl[0] = @approx(absErr: 1e-30) ((x + 1.0) / (x - x));
+"#;
+    let r_tb = run(top_boundary_bad, ApproxConfig::default());
+    assert_eq!(
+        r_tb.sites.len(),
+        1,
+        "boundary `@approx` in top-level Decl::IndexedDef must be audited: {:?}",
+        r_tb.diags
+    );
+    assert!(
+        r_tb.has_errors() && !r_tb.sites[0].accepted,
+        "boundary singularity must fail closed: {:?}",
+        r_tb.sites
+    );
+
+    let top_key_bad = r#"
+x: f64[0.0..=1.0] = 0.5;
+tbl_k[i in 0..<(@approx(absErr: 1e-30) ((x + 1.0) / (x - x)))] = 1.0
+    with tbl_k[@approx(absErr: 1e-30) ((x + 1.0) / (x - x))] = 0.0;
+"#;
+    let r_tk = run(top_key_bad, ApproxConfig::default());
+    assert_eq!(
+        r_tk.sites.len(),
+        2,
+        "domain key and boundary key `@approx` in top-level Decl::IndexedDef must both be audited: {:?}",
+        r_tk.sites
+    );
+    assert!(
+        r_tk.sites.iter().all(|s| !s.accepted),
+        "all key singularities must fail closed: {:?}",
+        r_tk.sites
+    );
+
+    // 2. Function-local `Stmt::IndexedDef` boundary value, boundary key, domain key, and
+    // `Stmt::Initial` indexed key `@approx` sites.
+    let local_bad = r#"
+f(x: f64[0.0..=1.0]) -> f64 {
+    tbl[i in 0..<(@approx(absErr: 1e-30) ((x + 1.0) / (x - x)))] = 1.0
+        with tbl[@approx(absErr: 1e-30) ((x + 1.0) / (x - x))] =
+            @approx(absErr: 1e-30) ((x + 1.0) / (x - x));
+    local lp = loop {
+        initial acc[@approx(absErr: 1e-30) ((x + 1.0) / (x - x))] = 0.0;
+        while false;
+        acc' = acc;
+    };
+    1.0
+}
+"#;
+    let r_loc = run(local_bad, ApproxConfig::default());
+    assert_eq!(
+        r_loc.sites.len(),
+        4,
+        "local Stmt::IndexedDef keys/boundaries + Stmt::Initial key must all be audited: {:?}",
+        r_loc.sites
+    );
+    assert!(
+        r_loc.sites.iter().all(|s| !s.accepted),
+        "all local key/boundary singularities must fail closed: {:?}",
+        r_loc.sites
+    );
+
+    // 3. Positive control: verified `@approx` in top-level and local `IndexedDef` boundary passes.
+    let ok_src = r#"
+x: f64[0.0..=1.0] = 0.5;
+tbl_ok[i in 0..<4] = 1.0 with tbl_ok[0] = @approx(absErr: 1e-12) (x * x + 1.0);
+f_ok(y: f64[0.0..=1.0]) -> f64 {
+    loc[i in 0..<2] = 1.0 with loc[0] = @approx(absErr: 1e-12) (y * y + 1.0);
+    1.0
+}
+"#;
+    let r_ok = run(ok_src, ApproxConfig::default());
+    assert!(!r_ok.has_errors(), "unexpected diags: {:?}", r_ok.diags);
+    assert_eq!(r_ok.sites.len(), 2);
+    assert!(
+        r_ok.sites
+            .iter()
+            .all(|s| s.accepted && matches!(s.budget, BudgetVerdict::Verified { .. })),
+        "{:?}",
+        r_ok.sites
+    );
+    Ok(())
+}

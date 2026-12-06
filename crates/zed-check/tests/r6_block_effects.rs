@@ -674,3 +674,135 @@ use_form2() {
     );
     Ok(())
 }
+
+#[test]
+fn r6_r2_u6_indexed_def_empty_loop_and_method_sinks_rejected() -> TestRes {
+    let bad_cases = [
+        // Bare empty `loop` in top-level `Decl::IndexedDef` value:
+        "tbl[i in 0..<4] = loop { print(\"hi\"); };",
+        // Block-wrapped empty `loop` in top-level `Decl::IndexedDef` value:
+        "tbl[i in 0..<4] = { loop { print(\"hi\"); }; };",
+        // Empty `loop` with `local` counter only (no exposed gen vars):
+        "tbl[i in 0..<4] = loop { local k = 0; while k < i; k' = k + 1; print(\"hi\"); };",
+        // Empty `loop` inside boundary value and key domain:
+        "tbl[i in 0..<4] = i with tbl[0] = loop { print(\"hi\"); };",
+        "tbl[i in loop { print(\"hi\"); }] = i;",
+        // Empty-returning builtin method sink (`send`/`emit`/`print`) bare and block-wrapped:
+        "tbl[i in 0..<4] = { p.send(i); };",
+        "tbl[i in 0..<4] = p.send(i);",
+        "tbl[i in 0..<4] = { i.print(); };",
+        // Empty-returning user method and mutating method (`empty_defs`):
+        "struct Log { id: int }\nLog.write_it(x: int) { m.stdout <- x; }\ntbl[i in 0..<4] = { Log(id: 1).write_it(i); };",
+        "struct Log { id: int }\nLog.write_it(x: int) { m.stdout <- x; }\ntbl[i in 0..<4] = Log(id: 1).write_it(i);",
+        "struct Log { id: int }\nLog.bump(x: int) { m.stdout <- x; }\ntbl[i in 0..<4] = { Log(id: 1)*.bump(i); };",
+        "struct Log { id: int }\nLog.bump(x: int) { m.stdout <- x; }\ntbl[i in 0..<4] = Log(id: 1)*.bump(i);",
+    ];
+    for src in bad_cases {
+        let mut interner = Interner::new();
+        let (parsed, _resolved, typed) = check_module_source_with_config(
+            FileId(0),
+            src,
+            &mut interner,
+            CheckConfig::UNIFORM_BLOCKS,
+        );
+        assert!(
+            parsed.errors.is_empty(),
+            "parse `{src}`: {:?}",
+            parsed.errors
+        );
+        let codes: Vec<&str> = typed
+            .diags
+            .as_slice()
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect();
+        assert!(
+            codes.contains(&E_EMPTY_BLOCK_VALUE),
+            "expected E_EMPTY_BLOCK_VALUE for `{src}`, got {codes:?}"
+        );
+    }
+
+    // Positive controls: value-yielding loop (`initial k`), value-yielding `for`, `if`,
+    // and value-returning method / mutating method in top-level `Decl::IndexedDef` MUST pass!
+    let good_src = r#"
+struct Counter { val: int }
+Counter.inc(x: int) -> int = this.val + x;
+Counter.pure_bump(x: int) -> int = this.val + x;
+
+cs[i in 0..<4] = Counter(val: i);
+ok_loop[i in 0..<4] = loop { initial k = 0; while k < i; k' = k + 1; };
+ok_for[i in 0..<4] = for j in 0..<2 { i + j };
+ok_if[i in 0..<4] = if i > 0 { i + 1 } else { 0 };
+ok_method[i in 0..<4] = Counter(val: i).inc(1);
+ok_mut_method[i in 0..<4] = cs[i]*.pure_bump(1);
+"#;
+    let mut interner = Interner::new();
+    let (parsed, _resolved, typed) = check_module_source_with_config(
+        FileId(0),
+        good_src,
+        &mut interner,
+        CheckConfig::UNIFORM_BLOCKS,
+    );
+    assert!(parsed.errors.is_empty(), "parse: {:?}", parsed.errors);
+    assert!(
+        !typed.has_errors(),
+        "unexpected errors on value-yielding loop/for/if/method IndexedDef: {:?}",
+        typed.diags
+    );
+    Ok(())
+}
+
+#[test]
+fn r6_r2_u6_p0_2_bare_builtin_calls_boundary_helpers_and_annotated_form2() -> TestRes {
+    let bad_cases = [
+        "tbl[i in 0..<4] = print(\"hi\");",
+        "tbl[i in 0..<4] = println(\"hi\");",
+        "tbl[i in 0..<4] = i with tbl[0] = print(\"hi\");",
+        "tbl[i in 0..<4] = i with tbl[0] = { log_it() { print(\"hi\"); } log_it(); };",
+        "f() -> int { local a[i in 0..<4] = i with a[0] = { log_it() { print(\"hi\"); } log_it(); }; 0 }",
+        "tbl[i in 0..<4] = { local inner[j in 0..<2] = i + j; print(\"hi\"); };",
+        "tbl[i in 0..<4] = { @doc(\"k\") print(\"hi\"); };",
+    ];
+    for src in bad_cases {
+        let mut interner = Interner::new();
+        let (parsed, _resolved, typed) = check_module_source_with_config(
+            FileId(0),
+            src,
+            &mut interner,
+            CheckConfig::UNIFORM_BLOCKS,
+        );
+        assert!(
+            parsed.errors.is_empty(),
+            "parse `{src}`: {:?}",
+            parsed.errors
+        );
+        let codes: Vec<&str> = typed
+            .diags
+            .as_slice()
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect();
+        assert!(
+            codes.contains(&E_EMPTY_BLOCK_VALUE),
+            "expected E_EMPTY_BLOCK_VALUE for `{src}`, got {codes:?}"
+        );
+    }
+
+    let good_src = r#"
+ok_ann_form2[i in 0..<4] = { @inline inner[j in 0..<2] = i + j; };
+"#;
+    let mut interner = Interner::new();
+    let (parsed, _resolved, typed) = check_module_source_with_config(
+        FileId(0),
+        good_src,
+        &mut interner,
+        CheckConfig::UNIFORM_BLOCKS,
+    );
+    assert!(parsed.errors.is_empty(), "parse: {:?}", parsed.errors);
+    assert!(
+        !typed.has_errors(),
+        "unexpected errors on valid annotated Form-2 IndexedDef: {:?}",
+        typed.diags
+    );
+    Ok(())
+}

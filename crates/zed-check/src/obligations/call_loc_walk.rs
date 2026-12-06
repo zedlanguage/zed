@@ -9,7 +9,9 @@ use zed_syntax::ast::{
 };
 
 use super::call_loc::{Task, UseRole, WalkCtx, push_annot_tasks, push_arg, seed_param_defaults};
-use super::call_loc_hash::{expr_is_tainted, has_annot, peel_annots};
+use super::call_loc_hash::{
+    expr_is_tainted, has_annot, is_diag_push_target, is_primed_loop_push, peel_annots,
+};
 
 pub(super) fn step_expr_compound(
     ctx: &mut WalkCtx<'_>,
@@ -17,6 +19,7 @@ pub(super) fn step_expr_compound(
     expr: &Expr,
     role: UseRole,
 ) {
+    let val_role = role.into_value_role();
     match expr {
         Expr::Block { stmts, tail } => {
             stack.push(Task::PopScope);
@@ -40,33 +43,35 @@ pub(super) fn step_expr_compound(
             operands: items, ..
         } => {
             for &e in items {
-                stack.push(Task::Expr(e, role));
+                stack.push(Task::Expr(e, val_role));
             }
         }
         Expr::Record(fields) => {
             for f in fields {
                 if let Some(v) = f.value {
-                    stack.push(Task::Expr(v, role));
-                } else if ctx.is_call_location_sym(f.name) {
-                    ctx.record_observation(f.span, role);
+                    stack.push(Task::Expr(v, val_role));
+                } else if ctx.is_call_location_sym(f.name)
+                    || (ctx.env.is_leaking_diag_fn(f.name) && !val_role.allows_diagnostic_sink())
+                {
+                    ctx.record_observation(f.span, val_role);
                 }
             }
         }
         Expr::Display(DisplayExpr::Set(items)) => {
             for &e in items {
-                stack.push(Task::Expr(e, role));
+                stack.push(Task::Expr(e, val_role));
             }
         }
         Expr::Display(DisplayExpr::Map(pairs)) => {
             for &(k, v) in pairs {
-                stack.push(Task::Expr(v, role));
+                stack.push(Task::Expr(v, val_role));
                 stack.push(Task::Expr(k, UseRole::PureValue));
             }
         }
         Expr::StringInterp { parts, .. } => {
             for part in parts {
                 if let StringPart::Hole(h) = part {
-                    stack.push(Task::Expr(*h, role));
+                    stack.push(Task::Expr(*h, val_role));
                 }
             }
         }
@@ -86,18 +91,30 @@ pub(super) fn step_expr_compound(
 }
 
 fn step_expr_ctrl(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, expr: &Expr, role: UseRole) {
+    let val_role = role.into_value_role();
     match expr {
         Expr::Annotated {
             annots,
             expr: inner,
         } => {
             push_annot_tasks(stack, annots, ctx.interner);
-            let inner_role = if has_annot(annots, ctx.interner, "log") {
+            // `@log` grants `DiagnosticSink` ONLY in discarded statement position
+            // or inside an existing diagnostic sink, never in value position.
+            let enter_diag =
+                has_annot(annots, ctx.interner, "log") && role.allows_diagnostic_sink();
+            let inner_role = if enter_diag {
                 UseRole::DiagnosticSink
             } else {
                 role
             };
+            let set_region = enter_diag && !ctx.in_diag_region;
+            if set_region {
+                stack.push(Task::SetDiagRegion(false));
+            }
             stack.push(Task::Expr(*inner, inner_role));
+            if set_region {
+                stack.push(Task::SetDiagRegion(true));
+            }
         }
         Expr::Unary { operand, .. }
         | Expr::Field {
@@ -109,10 +126,10 @@ fn step_expr_ctrl(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, expr: &Expr, rol
         | Expr::ReadFacet {
             receiver: operand, ..
         }
-        | Expr::Is { expr: operand, .. } => stack.push(Task::Expr(*operand, role)),
+        | Expr::Is { expr: operand, .. } => stack.push(Task::Expr(*operand, val_role)),
         Expr::Index { receiver, index } => {
             stack.push(Task::Expr(*index, UseRole::PureValue));
-            stack.push(Task::Expr(*receiver, role));
+            stack.push(Task::Expr(*receiver, val_role));
         }
         Expr::Range { start, end, .. } => {
             if let Some(e) = end {
@@ -135,13 +152,13 @@ fn step_expr_ctrl(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, expr: &Expr, rol
             for u in updates {
                 stack.push(Task::Expr(u.value, UseRole::PureValue));
             }
-            stack.push(Task::Expr(*base, role));
+            stack.push(Task::Expr(*base, val_role));
         }
         Expr::WithFacet { base, args, .. } => {
             for a in args {
                 push_arg(ctx, stack, a, UseRole::PureValue);
             }
-            stack.push(Task::Expr(*base, role));
+            stack.push(Task::Expr(*base, val_role));
         }
         _ => step_expr_scoped(stack, expr, role),
     }
@@ -193,10 +210,11 @@ pub(super) fn step_stmt(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: StmtId
     let Some(stmt) = ctx.ast.stmt(id) else {
         return;
     };
+    let span = ctx.ast.stmt_span(id).unwrap_or_else(Span::synthetic);
     match stmt {
         Stmt::Bind { targets, value, .. } => bind_targets_and_rhs(ctx, stack, targets, *value),
         Stmt::Initial { target, value, .. } => {
-            let rhs_tainted = expr_is_tainted(ctx.ast, *value, ctx.interner, &ctx.tainted);
+            let rhs_tainted = expr_is_tainted(ctx.ast, *value, ctx.interner, &ctx.env.tainted);
             match target {
                 InitTarget::Typed { name, .. } => stack.push(Task::BindTaint(*name, rhs_tainted)),
                 InitTarget::Names(names) => {
@@ -215,7 +233,15 @@ pub(super) fn step_stmt(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: StmtId
                 stack.push(Task::Expr(v, UseRole::ReturnValue));
             }
         }
-        Stmt::Expr(v) | Stmt::While(v) | Stmt::Until(v) => {
+        Stmt::Expr(v) => {
+            let stmt_role = if role == UseRole::DiagnosticSink {
+                UseRole::DiagnosticSink
+            } else {
+                UseRole::Statement
+            };
+            stack.push(Task::Expr(*v, stmt_role));
+        }
+        Stmt::While(v) | Stmt::Until(v) => {
             stack.push(Task::Expr(*v, UseRole::PureValue));
         }
         Stmt::IndexedDef {
@@ -232,37 +258,79 @@ pub(super) fn step_stmt(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: StmtId
             push_index_keys(stack, keys);
         }
         Stmt::Push { target, value } => {
-            let push_role = if target
-                .path
-                .iter()
-                .any(|&s| ctx.is_effective_diagnostic_sink(s))
-            {
+            let is_primed = is_primed_loop_push(target, ctx.interner);
+            let is_diag_port = is_diag_push_target(target, &ctx.env, ctx.interner);
+            if ctx.in_diag_region && !is_primed && !is_diag_port {
+                ctx.record_diag_effect(
+                    span,
+                    "non-diagnostic external port write inside `@diagnostic` region",
+                );
+            }
+            let push_role = if is_diag_port {
                 UseRole::DiagnosticSink
+            } else if is_primed {
+                role.into_value_role()
             } else {
-                role
+                UseRole::PureValue
             };
             for &k in &target.keys {
                 stack.push(Task::Expr(k, UseRole::PureValue));
             }
             stack.push(Task::Expr(*value, push_role));
         }
-        Stmt::Decl(did) => stack.push(Task::Decl(*did)),
+        Stmt::Decl(did) => stack.push(Task::Decl(*did, role)),
         Stmt::Break | Stmt::Error => {}
     }
 }
 
-pub(super) fn step_nested_decl(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: DeclId) {
+pub(super) fn step_nested_decl(
+    ctx: &mut WalkCtx<'_>,
+    stack: &mut Vec<Task>,
+    id: DeclId,
+    role: UseRole,
+) {
     let (annots, inner_id) = peel_annots(ctx.ast, id);
+    let span = ctx.ast.decl_span(inner_id).unwrap_or_else(Span::synthetic);
     push_annot_tasks(stack, &annots, ctx.interner);
     match ctx.ast.decl(inner_id) {
         Some(Decl::Bind { targets, value, .. }) => {
             bind_targets_and_rhs(ctx, stack, targets, *value);
         }
+        Some(Decl::Expr(value)) => {
+            let is_diag_decl = has_annot(&annots, ctx.interner, "log")
+                || has_annot(&annots, ctx.interner, "diagnostic");
+            let expr_role = if is_diag_decl || role == UseRole::DiagnosticSink {
+                UseRole::DiagnosticSink
+            } else {
+                UseRole::Statement
+            };
+            let set_region = is_diag_decl && !ctx.in_diag_region;
+            if set_region {
+                stack.push(Task::SetDiagRegion(false));
+            }
+            stack.push(Task::Expr(*value, expr_role));
+            if set_region {
+                stack.push(Task::SetDiagRegion(true));
+            }
+        }
         Some(Decl::Push { target, value }) => {
+            let is_primed = is_primed_loop_push(target, ctx.interner);
+            let is_diag_port = is_diag_push_target(target, &ctx.env, ctx.interner);
+            if ctx.in_diag_region && !is_primed && !is_diag_port {
+                ctx.record_diag_effect(
+                    span,
+                    "non-diagnostic external port write inside `@diagnostic` region",
+                );
+            }
             for &k in &target.keys {
                 stack.push(Task::Expr(k, UseRole::PureValue));
             }
-            stack.push(Task::Expr(*value, UseRole::PureValue));
+            let val_role = if is_diag_port {
+                UseRole::DiagnosticSink
+            } else {
+                UseRole::PureValue
+            };
+            stack.push(Task::Expr(*value, val_role));
         }
         Some(
             Decl::Function {
@@ -271,29 +339,43 @@ pub(super) fn step_nested_decl(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id:
             | Decl::Method {
                 name, params, body, ..
             },
-        ) => {
-            let prev_diag = ctx.in_diagnostic_fn;
-            let prev_memo = ctx.in_memoized;
-            let is_diag_sink = has_annot(&annots, ctx.interner, "diagnostic")
-                || has_annot(&annots, ctx.interner, "log");
-            let next_diag = is_diag_sink || has_annot(&annots, ctx.interner, "law");
-            let next_memo = prev_memo || has_annot(&annots, ctx.interner, "memoized");
-            ctx.set_local_diag(*name, is_diag_sink);
-            ctx.in_diagnostic_fn = next_diag;
-            ctx.in_memoized = next_memo;
-            let r = if next_diag {
-                UseRole::DiagnosticSink
-            } else {
-                UseRole::ReturnValue
-            };
-            stack.push(Task::RestoreFlags(prev_diag, prev_memo));
-            stack.push(Task::PopScope);
-            stack.push(Task::Expr(*body, r));
-            seed_param_defaults(ctx, stack, params);
-            stack.push(Task::EnterScope);
-        }
+        ) => step_nested_fn_decl(ctx, stack, &annots, inner_id, *name, params, *body),
         _ => {}
     }
+}
+
+fn step_nested_fn_decl(
+    ctx: &mut WalkCtx<'_>,
+    stack: &mut Vec<Task>,
+    annots: &[zed_syntax::ast::Annot],
+    inner_id: DeclId,
+    name: zed_intern::SymId,
+    params: &[zed_syntax::ast::Param],
+    body: zed_syntax::ast::ExprId,
+) {
+    let prev_diag = ctx.in_diagnostic_fn;
+    let prev_memo = ctx.in_memoized;
+    let prev_region = ctx.in_diag_region;
+    let is_diag_sink =
+        has_annot(annots, ctx.interner, "diagnostic") || has_annot(annots, ctx.interner, "log");
+    let next_diag = is_diag_sink || has_annot(annots, ctx.interner, "law");
+    let next_memo = prev_memo || has_annot(annots, ctx.interner, "memoized");
+    let (leaks_loc, is_impure) = ctx.env.eval_nested_fn_flags(inner_id, next_diag);
+    ctx.env
+        .set_local_diag(name, is_diag_sink, leaks_loc, is_impure);
+    ctx.in_diagnostic_fn = next_diag;
+    ctx.in_memoized = next_memo;
+    ctx.in_diag_region = next_diag;
+    let r = if next_diag {
+        UseRole::DiagnosticSink
+    } else {
+        UseRole::ReturnValue
+    };
+    stack.push(Task::RestoreFlags(prev_diag, prev_memo, prev_region));
+    stack.push(Task::PopScope);
+    stack.push(Task::Expr(body, r));
+    seed_param_defaults(ctx, stack, params);
+    stack.push(Task::EnterScope);
 }
 
 fn bind_targets_and_rhs(
@@ -302,7 +384,7 @@ fn bind_targets_and_rhs(
     targets: &[BindTarget],
     value: zed_syntax::ast::ExprId,
 ) {
-    let rhs_tainted = expr_is_tainted(ctx.ast, value, ctx.interner, &ctx.tainted);
+    let rhs_tainted = expr_is_tainted(ctx.ast, value, ctx.interner, &ctx.env.tainted);
     let is_direct_alias = matches!(ctx.ast.expr(value), Some(Expr::Name(_))) && rhs_tainted;
     for t in targets {
         if let BindTarget::Name(sym) = t {

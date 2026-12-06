@@ -3,13 +3,13 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{Annot, AstArena, BinOp, CallArg, Decl, DeclId, Expr, ExprId, PatId, StmtId};
 
 use super::call_loc_hash::{
-    CALL_LOCATION_IDENT, DiagFnIndex, collect_diag_fn_index, has_annot, peel_annots, sym_str,
+    ScopedDiagEnv, collect_diag_fn_index, has_annot, is_diag_push_target, is_primed_loop_push,
+    peel_annots, sym_str,
 };
 use super::call_loc_walk::{step_expr_compound, step_nested_decl, step_stmt};
 use super::model::{CallLocationEscapeKind, CallLocationViolation};
@@ -23,86 +23,44 @@ pub(super) struct CallLocationReport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum UseRole {
     DiagnosticSink,
+    Statement,
     ReturnValue,
     Comparison,
     PureValue,
 }
 
+impl UseRole {
+    /// Returns `true` iff a diagnostic call or `@log` annotation in this
+    /// position may receive `UseRole::DiagnosticSink` (exclusively when its
+    /// value is discarded or already inside a diagnostic sink).
+    pub(super) const fn allows_diagnostic_sink(self) -> bool {
+        matches!(self, Self::DiagnosticSink | Self::Statement)
+    }
+
+    /// Demotes discarded statement position to `PureValue` when descending into
+    /// a value-consuming subexpression.
+    pub(super) const fn into_value_role(self) -> Self {
+        match self {
+            Self::Statement => Self::PureValue,
+            other => other,
+        }
+    }
+}
+
 pub(super) struct WalkCtx<'a> {
     pub(super) ast: &'a AstArena,
     pub(super) interner: &'a Interner,
-    pub(super) diag_index: &'a DiagFnIndex,
+    pub(super) env: ScopedDiagEnv<'a>,
     pub(super) in_memoized: bool,
     pub(super) in_diagnostic_fn: bool,
-    pub(super) tainted: FastHashSet<SymId>,
-    pub(super) undo: Vec<(SymId, bool)>,
-    pub(super) marks: Vec<usize>,
-    pub(super) local_diag: FastHashMap<SymId, bool>,
-    pub(super) diag_undo: Vec<(SymId, Option<bool>)>,
-    pub(super) diag_marks: Vec<usize>,
+    pub(super) in_diag_region: bool,
     pub(super) valid_uses: usize,
     pub(super) violations: Vec<CallLocationViolation>,
 }
 
 impl WalkCtx<'_> {
-    pub(super) fn push_scope(&mut self) {
-        self.marks.push(self.undo.len());
-        self.diag_marks.push(self.diag_undo.len());
-    }
-
-    pub(super) fn pop_scope(&mut self) {
-        if let Some(mark) = self.marks.pop() {
-            while self.undo.len() > mark {
-                if let Some((sym, prev)) = self.undo.pop() {
-                    if prev {
-                        self.tainted.insert(sym);
-                    } else {
-                        self.tainted.remove(&sym);
-                    }
-                }
-            }
-        }
-        if let Some(mark) = self.diag_marks.pop() {
-            while self.diag_undo.len() > mark {
-                if let Some((sym, prev)) = self.diag_undo.pop() {
-                    match prev {
-                        Some(v) => {
-                            self.local_diag.insert(sym, v);
-                        }
-                        None => {
-                            self.local_diag.remove(&sym);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    pub(super) fn set_taint(&mut self, sym: SymId, is_tainted: bool) {
-        let prev = self.tainted.contains(&sym);
-        if is_tainted {
-            self.tainted.insert(sym);
-        } else {
-            self.tainted.remove(&sym);
-        }
-        self.undo.push((sym, prev));
-        self.set_local_diag(sym, false);
-    }
-
-    pub(super) fn set_local_diag(&mut self, sym: SymId, is_diag: bool) {
-        let prev = self.local_diag.insert(sym, is_diag);
-        self.diag_undo.push((sym, prev));
-    }
-
-    pub(super) fn is_effective_diagnostic_sink(&self, sym: SymId) -> bool {
-        if let Some(&ov) = self.local_diag.get(&sym) {
-            return ov;
-        }
-        self.diag_index.is_top_diagnostic(self.interner, sym)
-    }
-
     pub(super) fn is_call_location_sym(&self, sym: SymId) -> bool {
-        sym_str(self.interner, sym) == CALL_LOCATION_IDENT || self.tainted.contains(&sym)
+        self.env.is_call_location_sym(self.interner, sym)
     }
 
     pub(super) fn is_direct_call_loc_expr(&self, expr_id: ExprId) -> bool {
@@ -136,24 +94,35 @@ impl WalkCtx<'_> {
                     });
                 }
             }
-            UseRole::PureValue => self.violations.push(CallLocationViolation {
-                span,
-                kind: CallLocationEscapeKind::PureComputation,
-                detail: "cannot be observed in pure runtime computation".to_owned(),
-            }),
+            UseRole::PureValue | UseRole::Statement => {
+                self.violations.push(CallLocationViolation {
+                    span,
+                    kind: CallLocationEscapeKind::PureComputation,
+                    detail: "cannot be observed in pure runtime computation".to_owned(),
+                })
+            }
         }
+    }
+
+    pub(super) fn record_diag_effect(&mut self, span: Span, detail: &str) {
+        self.violations.push(CallLocationViolation {
+            span,
+            kind: CallLocationEscapeKind::PureComputation,
+            detail: detail.to_owned(),
+        });
     }
 }
 
 pub(super) enum Task {
     Expr(ExprId, UseRole),
     Stmt(StmtId, UseRole),
-    Decl(DeclId),
+    Decl(DeclId, UseRole),
     BindTaint(SymId, bool),
     UntaintPat(PatId),
     EnterScope,
     PopScope,
-    RestoreFlags(bool, bool),
+    SetDiagRegion(bool),
+    RestoreFlags(bool, bool, bool),
 }
 
 /// Checks diagnostic-only `callLocation` discipline across `top_decls`.
@@ -176,15 +145,10 @@ pub(super) fn check_call_locations(
         let mut ctx = WalkCtx {
             ast,
             interner,
-            diag_index: &diag_index,
+            env: ScopedDiagEnv::new(&diag_index),
             in_memoized,
             in_diagnostic_fn,
-            tainted: FastHashSet::default(),
-            undo: Vec::new(),
-            marks: Vec::new(),
-            local_diag: FastHashMap::default(),
-            diag_undo: Vec::new(),
-            diag_marks: Vec::new(),
+            in_diag_region: in_diagnostic_fn,
             valid_uses: 0,
             violations: Vec::new(),
         };
@@ -204,6 +168,7 @@ pub(super) fn check_call_locations(
 }
 
 fn seed_decl_root(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, inner_id: DeclId) {
+    let span = ctx.ast.decl_span(inner_id).unwrap_or_else(Span::synthetic);
     match ctx.ast.decl(inner_id) {
         Some(Decl::Function { params, body, .. } | Decl::Method { params, body, .. }) => {
             let root_role = if ctx.in_diagnostic_fn {
@@ -214,8 +179,26 @@ fn seed_decl_root(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, inner_id: DeclId
             stack.push(Task::Expr(*body, root_role));
             seed_param_defaults(ctx, stack, params);
         }
-        Some(Decl::Bind { value, .. } | Decl::Push { value, .. }) => {
+        Some(Decl::Bind { value, .. }) => {
             stack.push(Task::Expr(*value, UseRole::PureValue));
+        }
+        Some(Decl::Push { target, value }) => {
+            let is_diag_port = is_diag_push_target(target, &ctx.env, ctx.interner);
+            if ctx.in_diagnostic_fn && !is_primed_loop_push(target, ctx.interner) && !is_diag_port {
+                ctx.record_diag_effect(
+                    span,
+                    "non-diagnostic external port write inside `@diagnostic` declaration",
+                );
+            }
+            for &k in &target.keys {
+                stack.push(Task::Expr(k, UseRole::PureValue));
+            }
+            let val_role = if is_diag_port {
+                UseRole::DiagnosticSink
+            } else {
+                UseRole::PureValue
+            };
+            stack.push(Task::Expr(*value, val_role));
         }
         Some(Decl::IndexedDef {
             value, boundaries, ..
@@ -259,14 +242,16 @@ fn run_walk(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>) {
         match task {
             Task::Expr(id, role) => step_expr(ctx, stack, id, role),
             Task::Stmt(id, role) => step_stmt(ctx, stack, id, role),
-            Task::Decl(id) => step_nested_decl(ctx, stack, id),
-            Task::BindTaint(sym, tainted) => ctx.set_taint(sym, tainted),
+            Task::Decl(id, role) => step_nested_decl(ctx, stack, id, role),
+            Task::BindTaint(sym, tainted) => ctx.env.set_taint(sym, tainted),
             Task::UntaintPat(pid) => untaint_pattern(ctx, pid),
-            Task::EnterScope => ctx.push_scope(),
-            Task::PopScope => ctx.pop_scope(),
-            Task::RestoreFlags(diag, memo) => {
+            Task::EnterScope => ctx.env.push_scope(),
+            Task::PopScope => ctx.env.pop_scope(),
+            Task::SetDiagRegion(flag) => ctx.in_diag_region = flag,
+            Task::RestoreFlags(diag, memo, region) => {
                 ctx.in_diagnostic_fn = diag;
                 ctx.in_memoized = memo;
+                ctx.in_diag_region = region;
             }
         }
     }
@@ -279,10 +264,10 @@ fn untaint_pattern(ctx: &mut WalkCtx<'_>, root: PatId) {
             continue;
         };
         match pat {
-            zed_syntax::ast::Pat::Name(sym) => ctx.set_taint(*sym, false),
+            zed_syntax::ast::Pat::Name(sym) => ctx.env.set_taint(*sym, false),
             zed_syntax::ast::Pat::Is {
                 binder: Some(sym), ..
-            } => ctx.set_taint(*sym, false),
+            } => ctx.env.set_taint(*sym, false),
             zed_syntax::ast::Pat::Tuple(ps) | zed_syntax::ast::Pat::Or(ps) => {
                 stack.extend(ps.iter().copied());
             }
@@ -294,7 +279,7 @@ fn untaint_pattern(ctx: &mut WalkCtx<'_>, root: PatId) {
                     if let Some(p) = f.pat {
                         stack.push(p);
                     } else {
-                        ctx.set_taint(f.name, false);
+                        ctx.env.set_taint(f.name, false);
                     }
                 }
             }
@@ -303,18 +288,30 @@ fn untaint_pattern(ctx: &mut WalkCtx<'_>, root: PatId) {
                     if let Some(p) = f.pat {
                         stack.push(p);
                     } else {
-                        ctx.set_taint(f.name, false);
+                        ctx.env.set_taint(f.name, false);
                     }
                 }
             }
             zed_syntax::ast::Pat::List { items, rest } => {
                 stack.extend(items.iter().copied());
                 if let Some(r) = rest {
-                    ctx.set_taint(*r, false);
+                    ctx.env.set_taint(*r, false);
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn sink_arg_role(ctx: &WalkCtx<'_>, sym: SymId, role: UseRole) -> UseRole {
+    if ctx.env.is_effective_diagnostic_sink(ctx.interner, sym) {
+        if role.allows_diagnostic_sink() {
+            UseRole::DiagnosticSink
+        } else {
+            role.into_value_role()
+        }
+    } else {
+        UseRole::PureValue
     }
 }
 
@@ -325,7 +322,9 @@ fn step_expr(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: ExprId, role: Use
     let span = ctx.ast.expr_span(id).unwrap_or_else(Span::synthetic);
     match expr {
         Expr::Name(sym) => {
-            if ctx.is_call_location_sym(*sym) {
+            if ctx.is_call_location_sym(*sym)
+                || (ctx.env.is_leaking_diag_fn(*sym) && !role.allows_diagnostic_sink())
+            {
                 ctx.record_observation(span, role);
             }
         }
@@ -344,46 +343,107 @@ fn step_expr(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: ExprId, role: Use
             stack.push(Task::Expr(*lhs, child_role));
         }
         Expr::InfixCall { op, lhs, rhs } => {
-            let child_role = if ctx.is_effective_diagnostic_sink(*op) {
-                UseRole::DiagnosticSink
-            } else {
-                UseRole::PureValue
-            };
+            if ctx.in_diag_region && ctx.env.is_effectful_fn(*op) {
+                ctx.record_diag_effect(span, "effectful call inside `@diagnostic` region");
+            }
+            if ctx.env.is_leaking_diag_fn(*op) && !role.allows_diagnostic_sink() {
+                ctx.record_observation(span, role);
+            }
+            let child_role = sink_arg_role(ctx, *op, role);
+            let enter_diag = child_role == UseRole::DiagnosticSink && !ctx.in_diag_region;
+            if enter_diag {
+                stack.push(Task::SetDiagRegion(false));
+            }
             stack.push(Task::Expr(*rhs, child_role));
             stack.push(Task::Expr(*lhs, child_role));
-        }
-        Expr::Call { callee, args } => {
-            let arg_role = if is_diagnostic_callee(ctx, *callee) {
-                UseRole::DiagnosticSink
-            } else {
-                UseRole::PureValue
-            };
-            for arg in args {
-                push_arg(ctx, stack, arg, arg_role);
+            if enter_diag {
+                stack.push(Task::SetDiagRegion(true));
             }
-            stack.push(Task::Expr(*callee, UseRole::PureValue));
         }
+        Expr::Call { callee, args } => step_call_expr(ctx, stack, *callee, args, span, role),
         Expr::MethodCall {
             receiver,
             method,
             args,
-        }
-        | Expr::MutMethodCall {
-            receiver,
-            method,
-            args,
-        } => {
-            let arg_role = if ctx.is_effective_diagnostic_sink(*method) {
-                UseRole::DiagnosticSink
-            } else {
-                UseRole::PureValue
-            };
-            for arg in args {
-                push_arg(ctx, stack, arg, arg_role);
+        } => step_method_call_expr(ctx, stack, *receiver, *method, args, span, role),
+        Expr::MutMethodCall { receiver, args, .. } => {
+            if ctx.in_diag_region {
+                ctx.record_diag_effect(
+                    span,
+                    "non-diagnostic mutating call inside `@diagnostic` region",
+                );
             }
-            stack.push(Task::Expr(*receiver, arg_role));
+            for arg in args {
+                push_arg(ctx, stack, arg, UseRole::PureValue);
+            }
+            stack.push(Task::Expr(*receiver, UseRole::PureValue));
         }
         _ => step_expr_compound(ctx, stack, expr, role),
+    }
+}
+
+fn step_method_call_expr(
+    ctx: &mut WalkCtx<'_>,
+    stack: &mut Vec<Task>,
+    receiver: ExprId,
+    method: SymId,
+    args: &[CallArg],
+    span: Span,
+    role: UseRole,
+) {
+    if ctx.in_diag_region && ctx.env.is_effectful_fn(method) {
+        ctx.record_diag_effect(span, "effectful call inside `@diagnostic` region");
+    }
+    if ctx.env.is_leaking_diag_fn(method) && !role.allows_diagnostic_sink() {
+        ctx.record_observation(span, role);
+    }
+    let arg_role = sink_arg_role(ctx, method, role);
+    let enter_diag = arg_role == UseRole::DiagnosticSink && !ctx.in_diag_region;
+    if enter_diag {
+        stack.push(Task::SetDiagRegion(false));
+    }
+    for arg in args {
+        push_arg(ctx, stack, arg, arg_role);
+    }
+    stack.push(Task::Expr(receiver, arg_role));
+    if enter_diag {
+        stack.push(Task::SetDiagRegion(true));
+    }
+}
+
+fn step_call_expr(
+    ctx: &mut WalkCtx<'_>,
+    stack: &mut Vec<Task>,
+    callee: ExprId,
+    args: &[CallArg],
+    span: Span,
+    role: UseRole,
+) {
+    if let Some(Expr::Name(sym)) = ctx.ast.expr(callee) {
+        if ctx.in_diag_region && ctx.env.is_effectful_fn(*sym) {
+            ctx.record_diag_effect(span, "effectful call inside `@diagnostic` region");
+        }
+        if ctx.is_call_location_sym(*sym) {
+            ctx.record_observation(span, role.into_value_role());
+        } else if ctx.env.is_leaking_diag_fn(*sym) && !role.allows_diagnostic_sink() {
+            ctx.record_observation(span, role);
+        }
+        let arg_role = sink_arg_role(ctx, *sym, role);
+        let enter_diag = arg_role == UseRole::DiagnosticSink && !ctx.in_diag_region;
+        if enter_diag {
+            stack.push(Task::SetDiagRegion(false));
+        }
+        for arg in args {
+            push_arg(ctx, stack, arg, arg_role);
+        }
+        if enter_diag {
+            stack.push(Task::SetDiagRegion(true));
+        }
+    } else {
+        for arg in args {
+            push_arg(ctx, stack, arg, UseRole::PureValue);
+        }
+        stack.push(Task::Expr(callee, UseRole::PureValue));
     }
 }
 
@@ -391,7 +451,8 @@ pub(super) fn push_arg(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, arg: &CallA
     if let Some(v) = arg.value {
         stack.push(Task::Expr(v, role));
     } else if let Some(label) = arg.label
-        && ctx.is_call_location_sym(label)
+        && (ctx.is_call_location_sym(label)
+            || (ctx.env.is_leaking_diag_fn(label) && !role.allows_diagnostic_sink()))
     {
         ctx.record_observation(arg.span, role);
     }
@@ -410,12 +471,5 @@ pub(super) fn push_annot_tasks(stack: &mut Vec<Task>, annots: &[Annot], interner
                 stack.push(Task::Expr(v, role));
             }
         }
-    }
-}
-
-fn is_diagnostic_callee(ctx: &WalkCtx<'_>, callee: ExprId) -> bool {
-    match ctx.ast.expr(callee) {
-        Some(Expr::Name(sym)) => ctx.is_effective_diagnostic_sink(*sym),
-        _ => false,
     }
 }

@@ -1,0 +1,310 @@
+//! Shared unit-wide diagnostic-function index and lexically scoped taint /
+//! diagnostic-sink environment used by both [`super::super::call_loc`] and
+//! [`super::super::call_loc_hash`].
+//!
+//! Sharing [`ScopedDiagEnv::is_effective_diagnostic_sink`] and [`DiagFnIndex`]
+//! guarantees the escape checker and the `callLocation`-erasing semantic AST
+//! digest always agree.
+
+#![forbid(unsafe_code)]
+
+use zed_hash::{FastHashMap, FastHashSet};
+use zed_intern::{Interner, SymId};
+use zed_syntax::ast::{AstArena, DeclId, Expr, ExprId, PushTarget};
+
+use super::super::call_loc_hash_ast::is_diagnostic_name;
+
+pub(in super::super) const CALL_LOCATION_IDENT: &str = "callLocation";
+
+pub(in super::super) fn sym_str(interner: &Interner, sym: SymId) -> &str {
+    interner.resolve(sym).unwrap_or("_")
+}
+
+/// Returns `true` iff `target` is a primed loop-state update (`x' = ...`),
+/// which is a pure local loop update rather than an external port write.
+pub(in super::super) fn is_primed_loop_push(target: &PushTarget, interner: &Interner) -> bool {
+    target.port.is_none()
+        && target.path.len() == 1
+        && target
+            .path
+            .first()
+            .and_then(|&s| interner.resolve(s))
+            .is_some_and(|n| n.ends_with('\''))
+}
+
+/// Returns `true` iff `target` writes to a diagnostic log port.
+pub(in super::super) fn is_diag_push_target(
+    target: &PushTarget,
+    env: &ScopedDiagEnv<'_>,
+    interner: &Interner,
+) -> bool {
+    target
+        .path
+        .iter()
+        .any(|&s| env.is_effective_diagnostic_sink(interner, s))
+        || target
+            .port
+            .is_some_and(|p| env.is_effective_diagnostic_sink(interner, p))
+}
+
+/// Precomputed `O(V + E)` unit-wide index of top-level and nested
+/// `@diagnostic`/`@log`/`@law` declarations, non-diagnostic external effects,
+/// and `callLocation` observations.
+pub(in super::super) struct DiagFnIndex {
+    pub(in super::super) diag_fns: FastHashSet<SymId>,
+    pub(in super::super) non_diag_top: FastHashSet<SymId>,
+    pub(in super::super) plain_top: FastHashSet<SymId>,
+    pub(in super::super) effectful_fns: FastHashSet<SymId>,
+    pub(in super::super) impure_diag_fns: FastHashSet<SymId>,
+    pub(in super::super) diag_observes_call_loc: FastHashSet<SymId>,
+    pub(in super::super) nested_effectful: FastHashSet<DeclId>,
+    pub(in super::super) nested_observes_call_loc: FastHashSet<DeclId>,
+    pub(in super::super) nested_captured_vars: FastHashMap<DeclId, Vec<SymId>>,
+    pub(in super::super) nested_local_callees: FastHashMap<DeclId, Vec<SymId>>,
+}
+
+impl DiagFnIndex {
+    /// Returns `true` iff `sym` resolves at unit level to a diagnostic sink
+    /// (never shadowed by any non-diagnostic top-level declaration).
+    pub(in super::super) fn is_top_diagnostic(&self, interner: &Interner, sym: SymId) -> bool {
+        if self.non_diag_top.contains(&sym) {
+            return false;
+        }
+        self.diag_fns.contains(&sym) || is_diagnostic_name(interner, sym)
+    }
+
+    /// Returns `true` iff `sym` is a top-level diagnostic sink that performs NO
+    /// non-diagnostic external effects and is therefore safe to erase in
+    /// discarded statement position.
+    pub(in super::super) fn is_top_erasable_diagnostic(
+        &self,
+        interner: &Interner,
+        sym: SymId,
+    ) -> bool {
+        !self.impure_diag_fns.contains(&sym) && self.is_top_diagnostic(interner, sym)
+    }
+
+    /// Returns `true` iff `sym` names an unshadowed top-level `@diagnostic`,
+    /// `@log`, or `@law` declaration that directly or transitively observes
+    /// `callLocation`.
+    pub(in super::super) fn is_top_leaking_diag(&self, sym: SymId) -> bool {
+        !self.plain_top.contains(&sym) && self.diag_observes_call_loc.contains(&sym)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LocalDiagFlags {
+    is_diag: bool,
+    leaks_loc: bool,
+    is_impure: bool,
+}
+
+/// Lexically scoped taint and diagnostic-sink overlay shared by the escape
+/// checker and the semantic AST hasher.
+pub(in super::super) struct ScopedDiagEnv<'a> {
+    pub(in super::super) diag_index: &'a DiagFnIndex,
+    pub(in super::super) tainted: FastHashSet<SymId>,
+    taint_undo: Vec<(SymId, bool)>,
+    taint_marks: Vec<usize>,
+    local_diag: FastHashMap<SymId, LocalDiagFlags>,
+    diag_undo: Vec<(SymId, Option<LocalDiagFlags>)>,
+    diag_marks: Vec<usize>,
+    diag_epoch: u64,
+}
+
+impl<'a> ScopedDiagEnv<'a> {
+    pub(in super::super) fn new(diag_index: &'a DiagFnIndex) -> Self {
+        Self {
+            diag_index,
+            tainted: FastHashSet::default(),
+            taint_undo: Vec::new(),
+            taint_marks: Vec::new(),
+            local_diag: FastHashMap::default(),
+            diag_undo: Vec::new(),
+            diag_marks: Vec::new(),
+            diag_epoch: 0,
+        }
+    }
+
+    pub(in super::super) const fn diag_epoch(&self) -> u64 {
+        self.diag_epoch
+    }
+
+    pub(in super::super) fn push_scope(&mut self) {
+        self.taint_marks.push(self.taint_undo.len());
+        self.diag_marks.push(self.diag_undo.len());
+    }
+
+    pub(in super::super) fn pop_scope(&mut self) {
+        if let Some(mark) = self.taint_marks.pop() {
+            for (sym, prev) in self.taint_undo.drain(mark..).rev() {
+                if prev {
+                    self.tainted.insert(sym);
+                } else {
+                    self.tainted.remove(&sym);
+                }
+            }
+        }
+        if let Some(mark) = self.diag_marks.pop() {
+            let mut changed = false;
+            for (sym, prev) in self.diag_undo.drain(mark..).rev() {
+                changed = true;
+                match prev {
+                    Some(v) => {
+                        self.local_diag.insert(sym, v);
+                    }
+                    None => {
+                        self.local_diag.remove(&sym);
+                    }
+                }
+            }
+            if changed {
+                self.diag_epoch = self.diag_epoch.wrapping_add(1);
+            }
+        }
+    }
+
+    pub(in super::super) fn set_taint(&mut self, sym: SymId, is_tainted: bool) {
+        let prev = self.tainted.contains(&sym);
+        if is_tainted {
+            self.tainted.insert(sym);
+        } else {
+            self.tainted.remove(&sym);
+        }
+        self.taint_undo.push((sym, prev));
+        self.set_local_diag(sym, false, false, false);
+    }
+
+    pub(in super::super) fn set_local_diag(
+        &mut self,
+        sym: SymId,
+        is_diag: bool,
+        leaks_loc: bool,
+        is_impure: bool,
+    ) {
+        let flags = LocalDiagFlags {
+            is_diag,
+            leaks_loc,
+            is_impure,
+        };
+        let prev = self.local_diag.insert(sym, flags);
+        self.diag_undo.push((sym, prev));
+        self.diag_epoch = self.diag_epoch.wrapping_add(1);
+    }
+
+    /// Canonical resolver for whether `sym` is an effective diagnostic sink in
+    /// the current lexical scope.
+    pub(in super::super) fn is_effective_diagnostic_sink(
+        &self,
+        interner: &Interner,
+        sym: SymId,
+    ) -> bool {
+        if let Some(&flags) = self.local_diag.get(&sym) {
+            return flags.is_diag;
+        }
+        self.diag_index.is_top_diagnostic(interner, sym)
+    }
+
+    /// Returns `true` iff `sym` is a pure diagnostic sink eligible for erasure
+    /// in discarded statement position (false when `sym` performs non-diagnostic
+    /// external effects).
+    pub(in super::super) fn is_erasable_diagnostic_sink(
+        &self,
+        interner: &Interner,
+        sym: SymId,
+    ) -> bool {
+        if let Some(&flags) = self.local_diag.get(&sym) {
+            return flags.is_diag && !flags.is_impure;
+        }
+        self.diag_index.is_top_erasable_diagnostic(interner, sym)
+    }
+
+    /// Returns `true` iff `sym` refers to a `@diagnostic`/`@log`/`@law`
+    /// function that directly or transitively observes or captures `callLocation`.
+    pub(in super::super) fn is_leaking_diag_fn(&self, sym: SymId) -> bool {
+        if let Some(&flags) = self.local_diag.get(&sym) {
+            return flags.leaks_loc;
+        }
+        self.diag_index.is_top_leaking_diag(sym)
+    }
+
+    /// Returns `true` iff `sym` refers to a local or top-level function that
+    /// directly or transitively performs a non-diagnostic external effect.
+    pub(in super::super) fn is_effectful_fn(&self, sym: SymId) -> bool {
+        if let Some(&flags) = self.local_diag.get(&sym) {
+            return flags.is_impure;
+        }
+        self.diag_index.effectful_fns.contains(&sym)
+    }
+
+    /// Evaluates `(leaks_loc, is_impure)` for a pre-indexed nested function in
+    /// `O(direct captures + direct local callees)` without rescanning its body.
+    pub(in super::super) fn eval_nested_fn_flags(
+        &self,
+        inner_id: DeclId,
+        can_observe_loc: bool,
+    ) -> (bool, bool) {
+        let mut is_impure = self.diag_index.nested_effectful.contains(&inner_id);
+        let mut leaks_loc =
+            can_observe_loc && self.diag_index.nested_observes_call_loc.contains(&inner_id);
+        if can_observe_loc
+            && !leaks_loc
+            && let Some(vars) = self.diag_index.nested_captured_vars.get(&inner_id)
+            && vars.iter().any(|v| self.tainted.contains(v))
+        {
+            leaks_loc = true;
+        }
+        if let Some(callees) = self.diag_index.nested_local_callees.get(&inner_id) {
+            for &c in callees {
+                if can_observe_loc && self.is_leaking_diag_fn(c) {
+                    leaks_loc = true;
+                }
+                if self.is_effectful_fn(c) {
+                    is_impure = true;
+                }
+            }
+        }
+        (leaks_loc, is_impure)
+    }
+
+    pub(in super::super) fn is_call_location_sym(&self, interner: &Interner, sym: SymId) -> bool {
+        sym_str(interner, sym) == CALL_LOCATION_IDENT || self.tainted.contains(&sym)
+    }
+}
+
+pub(in super::super) fn expr_is_tainted(
+    ast: &AstArena,
+    root: ExprId,
+    interner: &Interner,
+    tainted: &FastHashSet<SymId>,
+) -> bool {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        match ast.expr(id) {
+            Some(Expr::Name(s))
+                if sym_str(interner, *s) == CALL_LOCATION_IDENT || tainted.contains(s) =>
+            {
+                return true;
+            }
+            Some(
+                Expr::Field { receiver, .. }
+                | Expr::SafeField { receiver, .. }
+                | Expr::Annotated { expr: receiver, .. },
+            ) => stack.push(*receiver),
+            Some(Expr::Tuple(es) | Expr::Array(es)) => stack.extend(es.iter().copied()),
+            Some(Expr::Record(fs)) => {
+                for f in fs {
+                    if let Some(v) = f.value {
+                        stack.push(v);
+                    } else if sym_str(interner, f.name) == CALL_LOCATION_IDENT
+                        || tainted.contains(&f.name)
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}

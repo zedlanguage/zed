@@ -1,25 +1,39 @@
 //! Strictly iterative `O(V + E)` explicit-stack worklist driver, lexically
-//! scoped variable-struct tracking, and helper resolution routines for `@erased`.
+//! scoped variable/erased/callable-origin tracking, and helper resolution
+//! routines for `@erased`.
 
 #![forbid(unsafe_code)]
+
+mod block_origin;
+pub(super) mod call_purity;
+pub(super) mod origin;
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, AstArena, BindTarget, BoundaryItem, DeclId, Expr, ExprId, IndexKey, Param, PatId,
-    PushTarget, RecordField, StmtId, TypeId,
+    Annot, AstArena, BoundaryItem, DeclId, Expr, ExprId, IndexKey, Param, PatId, PushTarget, StmtId,
 };
 
 use super::model::{ErasedRefusal, SpecContext};
 use super::purity::is_builtin_impure_name;
 pub(super) use super::recv::{
     RecvKind, infer_receiver_kind, infer_receiver_struct, resolve_index_kinds, resolve_type_kind,
+    step_pat,
 };
-use super::walk_step::{step_expr, step_nested_decl, step_pat, step_stmt};
+use super::walk_step::{step_expr, step_nested_decl, step_stmt};
 
-/// Read-only index of `@erased` declarations, struct fields, return shapes, and
-/// transitively impure callables.
+pub(super) use self::call_purity::{
+    body_spec_context, check_impure_name_use, push_annot_tasks, push_call_arg, push_scoped_params,
+    step_bind_targets, step_call, step_method_call, step_record_fields,
+};
+pub(super) use self::origin::{
+    CallableOrigin, expr_callable_origin, nested_decl_origin, param_origin,
+    resolve_fn_type_aliases, type_contains_arrow,
+};
+
+/// Read-only index of `@erased` declarations, struct fields, return shapes,
+/// function type aliases, and transitively impure callables.
 #[derive(Default)]
 pub(super) struct ErasedIndex {
     pub(super) erased_fields: FastHashSet<(SymId, SymId)>,
@@ -29,7 +43,13 @@ pub(super) struct ErasedIndex {
     pub(super) field_kinds: FastHashMap<(SymId, SymId), RecvKind>,
     pub(super) fn_return_kinds: FastHashMap<SymId, Option<RecvKind>>,
     pub(super) method_return_kinds: FastHashMap<(SymId, SymId), Option<RecvKind>>,
+    pub(super) fn_type_aliases: FastHashSet<SymId>,
+    pub(super) user_top_free_names: FastHashSet<SymId>,
     pub(super) impure_callables: FastHashSet<SymId>,
+    pub(super) impure_exprs: FastHashSet<ExprId>,
+    pub(super) impure_nested_decls: FastHashSet<DeclId>,
+    pub(super) expr_captured_vars: FastHashMap<ExprId, Vec<SymId>>,
+    pub(super) decl_captured_vars: FastHashMap<DeclId, Vec<SymId>>,
 }
 
 impl ErasedIndex {
@@ -58,10 +78,13 @@ impl ErasedIndex {
         target_struct.is_some_and(|s| self.erased_fields.contains(&(s, field)))
     }
 
-    /// Returns `true` iff calling `sym` directly or transitively performs an
-    /// external effect (`readsExternal || writesExternal`).
-    pub(super) fn is_impure_call(&self, interner: &Interner, sym: SymId) -> bool {
-        is_builtin_impure_name(interner, sym) || self.impure_callables.contains(&sym)
+    /// Returns `true` iff unshadowed top-level / built-in symbol `sym` directly
+    /// or transitively performs an external effect (`readsExternal || writesExternal`).
+    pub(super) fn is_top_impure_sym(&self, interner: &Interner, sym: SymId) -> bool {
+        if self.impure_callables.contains(&sym) {
+            return true;
+        }
+        !self.user_top_free_names.contains(&sym) && is_builtin_impure_name(interner, sym)
     }
 }
 
@@ -73,37 +96,146 @@ pub(super) struct WalkState<'a> {
     pub(super) var_structs: FastHashMap<SymId, Option<RecvKind>>,
     pub(super) scope_undo: Vec<(SymId, Option<Option<RecvKind>>)>,
     pub(super) scope_marks: Vec<usize>,
+    pub(super) local_erased_items: FastHashSet<SymId>,
+    pub(super) erased_undo: Vec<(SymId, bool)>,
+    pub(super) erased_marks: Vec<usize>,
+    pub(super) local_origins: FastHashMap<SymId, CallableOrigin>,
+    pub(super) origin_undo: Vec<(SymId, Option<CallableOrigin>)>,
+    pub(super) origin_marks: Vec<usize>,
+    pub(super) origin_epoch: u64,
+    pub(super) origin_cache: FastHashMap<ExprId, (u64, CallableOrigin)>,
+    pub(super) ret_origin_cache: FastHashMap<ExprId, (u64, CallableOrigin)>,
+    pub(super) fn_ctx: SpecContext,
     pub(super) this_struct: Option<SymId>,
     pub(super) spec_reads_verified: usize,
     pub(super) refusals: &'a mut Vec<ErasedRefusal>,
 }
 
-impl WalkState<'_> {
-    pub(super) fn bind_var_struct(&mut self, sym: SymId, struct_ty: Option<RecvKind>) {
-        let prev = self.var_structs.insert(sym, struct_ty);
-        self.scope_undo.push((sym, prev));
+impl<'a> WalkState<'a> {
+    pub(super) fn new(
+        ast: &'a AstArena,
+        interner: &'a Interner,
+        index: &'a ErasedIndex,
+        spec_reads_verified: usize,
+        refusals: &'a mut Vec<ErasedRefusal>,
+    ) -> Self {
+        Self {
+            ast,
+            interner,
+            index,
+            var_structs: FastHashMap::default(),
+            scope_undo: Vec::new(),
+            scope_marks: Vec::new(),
+            local_erased_items: FastHashSet::default(),
+            erased_undo: Vec::new(),
+            erased_marks: Vec::new(),
+            local_origins: FastHashMap::default(),
+            origin_undo: Vec::new(),
+            origin_marks: Vec::new(),
+            origin_epoch: 0,
+            origin_cache: FastHashMap::default(),
+            ret_origin_cache: FastHashMap::default(),
+            fn_ctx: SpecContext::Runtime,
+            this_struct: None,
+            spec_reads_verified,
+            refusals,
+        }
+    }
+
+    pub(super) fn bind_local(
+        &mut self,
+        sym: SymId,
+        struct_ty: Option<RecvKind>,
+        is_erased: bool,
+        origin: CallableOrigin,
+    ) {
+        let prev_struct = self.var_structs.insert(sym, struct_ty);
+        self.scope_undo.push((sym, prev_struct));
+
+        let prev_erased = self.local_erased_items.contains(&sym);
+        if is_erased {
+            self.local_erased_items.insert(sym);
+        } else {
+            self.local_erased_items.remove(&sym);
+        }
+        self.erased_undo.push((sym, prev_erased));
+
+        let prev_origin = self.local_origins.insert(sym, origin);
+        self.origin_undo.push((sym, prev_origin));
+        self.origin_epoch = self.origin_epoch.wrapping_add(1);
     }
 
     pub(super) fn enter_scope(&mut self) {
         self.scope_marks.push(self.scope_undo.len());
+        self.erased_marks.push(self.erased_undo.len());
+        self.origin_marks.push(self.origin_undo.len());
     }
 
     pub(super) fn pop_scope(&mut self) {
-        let Some(mark) = self.scope_marks.pop() else {
-            return;
-        };
-        while self.scope_undo.len() > mark {
-            if let Some((sym, prev)) = self.scope_undo.pop() {
-                match prev {
-                    Some(s) => {
-                        self.var_structs.insert(sym, s);
-                    }
-                    None => {
-                        self.var_structs.remove(&sym);
+        if let Some(mark) = self.scope_marks.pop() {
+            while self.scope_undo.len() > mark {
+                if let Some((sym, prev)) = self.scope_undo.pop() {
+                    match prev {
+                        Some(s) => {
+                            self.var_structs.insert(sym, s);
+                        }
+                        None => {
+                            self.var_structs.remove(&sym);
+                        }
                     }
                 }
             }
         }
+        if let Some(mark) = self.erased_marks.pop() {
+            while self.erased_undo.len() > mark {
+                if let Some((sym, prev)) = self.erased_undo.pop() {
+                    if prev {
+                        self.local_erased_items.insert(sym);
+                    } else {
+                        self.local_erased_items.remove(&sym);
+                    }
+                }
+            }
+        }
+        if let Some(mark) = self.origin_marks.pop() {
+            let mut changed = false;
+            while self.origin_undo.len() > mark {
+                if let Some((sym, prev)) = self.origin_undo.pop() {
+                    changed = true;
+                    match prev {
+                        Some(o) => {
+                            self.local_origins.insert(sym, o);
+                        }
+                        None => {
+                            self.local_origins.remove(&sym);
+                        }
+                    }
+                }
+            }
+            if changed {
+                self.origin_epoch = self.origin_epoch.wrapping_add(1);
+            }
+        }
+    }
+
+    pub(super) fn callable_origin_of_name(&self, sym: SymId) -> CallableOrigin {
+        if let Some(&origin) = self.local_origins.get(&sym) {
+            return origin;
+        }
+        if self.index.is_top_impure_sym(self.interner, sym) {
+            CallableOrigin::Impure
+        } else {
+            CallableOrigin::KnownPure
+        }
+    }
+
+    pub(super) fn is_impure_method_call(&self, method: SymId) -> bool {
+        if let Some(&origin) = self.local_origins.get(&method)
+            && matches!(origin, CallableOrigin::Impure | CallableOrigin::UnknownFn)
+        {
+            return true;
+        }
+        self.index.is_top_impure_sym(self.interner, method)
     }
 }
 
@@ -113,10 +245,11 @@ pub(super) enum WalkTask {
     Stmt(StmtId, SpecContext),
     Pat(PatId, SpecContext, Option<RecvKind>),
     Decl(DeclId, SpecContext),
-    BindVar(SymId, Option<RecvKind>),
+    BindLocal(SymId, Option<RecvKind>, bool, CallableOrigin),
     BindForElem(SymId, ExprId),
     EnterScope,
     PopScope,
+    SetFnCtx(SpecContext),
 }
 
 pub(super) fn walk_expr(state: &mut WalkState<'_>, root: ExprId, ctx: SpecContext) {
@@ -236,16 +369,20 @@ fn run_worklist(state: &mut WalkState<'_>, stack: &mut Vec<WalkTask>) {
             WalkTask::Stmt(id, ctx) => step_stmt(state, stack, id, ctx),
             WalkTask::Pat(id, ctx, recv_kind) => step_pat(state, stack, id, ctx, recv_kind),
             WalkTask::Decl(id, ctx) => step_nested_decl(state, stack, id, ctx),
-            WalkTask::BindVar(sym, struct_ty) => state.bind_var_struct(sym, struct_ty),
+            WalkTask::BindLocal(sym, struct_ty, is_erased, origin) => {
+                state.bind_local(sym, struct_ty, is_erased, origin);
+            }
             WalkTask::BindForElem(sym, iter_expr) => {
                 let elem_kind = match infer_receiver_kind(state, iter_expr) {
                     Some(RecvKind::ArrayOf(s)) => Some(RecvKind::Struct(s)),
                     _ => None,
                 };
-                state.bind_var_struct(sym, elem_kind);
+                let elem_origin = expr_callable_origin(state, iter_expr);
+                state.bind_local(sym, elem_kind, false, elem_origin);
             }
             WalkTask::EnterScope => state.enter_scope(),
             WalkTask::PopScope => state.pop_scope(),
+            WalkTask::SetFnCtx(fc) => state.fn_ctx = fc,
         }
     }
 }
@@ -273,7 +410,16 @@ pub(super) fn check_field_read(
 }
 
 pub(super) fn check_item_read(state: &mut WalkState<'_>, sym: SymId, span: Span, ctx: SpecContext) {
-    if state.var_structs.contains_key(&sym) || !state.index.erased_items.contains(&sym) {
+    let (is_erased, owner) = if state.local_erased_items.contains(&sym) {
+        (true, "local")
+    } else if state.var_structs.contains_key(&sym) {
+        (false, "")
+    } else if state.index.erased_items.contains(&sym) {
+        (true, "unit")
+    } else {
+        (false, "")
+    };
+    if !is_erased {
         return;
     }
     if ctx.allows_erased_read() {
@@ -282,130 +428,10 @@ pub(super) fn check_item_read(state: &mut WalkState<'_>, sym: SymId, span: Span,
     }
     state.refusals.push(ErasedRefusal::RuntimeRead {
         span,
-        owner: "unit".to_owned(),
+        owner: owner.to_owned(),
         field: sym_str(state.interner, sym).to_owned(),
         is_field: false,
     });
-}
-
-/// Returns a specification context ONLY for annotations whose annotated body
-/// itself is specification-only (`@erased`, `@law`, `@proof`).
-///
-/// `@ensure` and `@invariant` validate their own arguments in specification
-/// context via [`push_annot_tasks`] while keeping the annotated runtime body in
-/// its enclosing context (`design/04-06 §5`).
-pub(super) fn body_spec_context(annots: &[Annot], interner: &Interner) -> Option<SpecContext> {
-    for a in annots {
-        match interner.resolve(a.name).unwrap_or("") {
-            "erased" => return Some(SpecContext::ErasedExpr),
-            "law" => return Some(SpecContext::Law),
-            "proof" => return Some(SpecContext::Proof),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn single_annot_arg_context(a: &Annot, interner: &Interner) -> Option<SpecContext> {
-    match interner.resolve(a.name).unwrap_or("") {
-        "ensure" => Some(SpecContext::Ensure),
-        "invariant" => Some(SpecContext::Invariant),
-        "law" => Some(SpecContext::Law),
-        "proof" => Some(SpecContext::Proof),
-        "erased" => Some(SpecContext::ErasedExpr),
-        _ => None,
-    }
-}
-
-pub(super) fn push_annot_tasks(
-    stack: &mut Vec<WalkTask>,
-    annots: &[Annot],
-    interner: &Interner,
-    fallback: SpecContext,
-) {
-    for a in annots {
-        let name = interner.resolve(a.name).unwrap_or("");
-        if name == "erased" {
-            continue;
-        }
-        let ctx = single_annot_arg_context(a, interner).unwrap_or(fallback);
-        for arg in &a.args {
-            if let Some(v) = arg.value {
-                stack.push(WalkTask::Expr(v, ctx));
-            }
-        }
-    }
-}
-
-pub(super) fn step_record_fields(
-    state: &mut WalkState<'_>,
-    stack: &mut Vec<WalkTask>,
-    fields: &[RecordField],
-    ctx: SpecContext,
-    target_struct: Option<SymId>,
-) {
-    for f in fields {
-        let fctx = if state.index.is_erased_record_field(target_struct, f.name) {
-            SpecContext::ErasedExpr
-        } else {
-            ctx
-        };
-        if let Some(v) = f.value {
-            stack.push(WalkTask::Expr(v, fctx));
-        } else {
-            check_item_read(state, f.name, f.span, fctx);
-        }
-    }
-}
-
-pub(super) fn step_bind_targets(
-    state: &WalkState<'_>,
-    stack: &mut Vec<WalkTask>,
-    targets: &[BindTarget],
-    ty: Option<TypeId>,
-    value: ExprId,
-    ctx: SpecContext,
-) {
-    let explicit_kind = ty.and_then(|t| resolve_type_kind(state.ast, state.index, t));
-    let explicit_struct = match explicit_kind {
-        Some(RecvKind::Struct(s)) => Some(s),
-        _ => None,
-    };
-    let single_kind = explicit_kind.or_else(|| infer_receiver_kind(state, value));
-    let is_single = targets.len() == 1;
-    for target in targets {
-        if let BindTarget::Name(sym) = target {
-            let bound = if is_single { single_kind } else { None };
-            stack.push(WalkTask::BindVar(*sym, bound));
-        }
-    }
-    if matches!(state.ast.expr(value), Some(Expr::Record(_))) {
-        stack.push(WalkTask::Record(value, ctx, explicit_struct));
-    } else {
-        stack.push(WalkTask::Expr(value, ctx));
-    }
-}
-
-pub(super) fn push_scoped_params(
-    state: &WalkState<'_>,
-    stack: &mut Vec<WalkTask>,
-    params: &[Param],
-    body: ExprId,
-    ctx: SpecContext,
-) {
-    stack.push(WalkTask::PopScope);
-    stack.push(WalkTask::Expr(body, ctx));
-    for p in params {
-        let p_kind =
-            p.ty.and_then(|t| resolve_type_kind(state.ast, state.index, t));
-        stack.push(WalkTask::BindVar(p.name, p_kind));
-    }
-    stack.push(WalkTask::EnterScope);
-    for p in params {
-        if let Some(def) = p.default {
-            stack.push(WalkTask::Expr(def, ctx));
-        }
-    }
 }
 
 pub(super) fn sym_str(interner: &Interner, sym: SymId) -> &str {

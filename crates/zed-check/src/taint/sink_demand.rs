@@ -70,7 +70,12 @@ impl TaintBuilder<'_> {
         expr_vals: &DenseMap<u32, TaintVal>,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
-        let ufcs_free = !rule.is_handle_receiver_method() || args.is_empty();
+        let ufcs_free = !rule.is_handle_receiver_method()
+            || args.iter().all(|a| {
+                a.label
+                    .and_then(|s| self.interner.resolve(s))
+                    .is_some_and(|l| !rule.clean_arg_labels.iter().any(|c| c == l))
+            });
         if ufcs_free && rule.demands_clean_arg(0, None) {
             let recv_sp = self.ast.expr_span(receiver).unwrap_or_else(Span::synthetic);
             let (tv, span) = self.sink_slot_val(rule, Some(receiver), recv_val, recv_sp, expr_vals);

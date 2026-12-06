@@ -6,7 +6,8 @@
 use zed_intern::SymId;
 use zed_syntax::ast::{AstArena, Expr, ExprId, Pat, PatId, Type, TypeId};
 
-use super::walk::{ErasedIndex, WalkState};
+use super::model::SpecContext;
+use super::walk::{CallableOrigin, ErasedIndex, WalkState, WalkTask, check_field_read};
 
 /// Known receiver shape tracked through variables, struct fields, arrays, and calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,5 +302,117 @@ pub(super) fn resolve_index_kinds(
         {
             *slot = None;
         }
+    }
+}
+
+pub(super) fn step_pat(
+    state: &mut WalkState<'_>,
+    stack: &mut Vec<WalkTask>,
+    id: PatId,
+    ctx: SpecContext,
+    scrut_kind: Option<RecvKind>,
+) {
+    let Some(pat) = state.ast.pat(id) else {
+        return;
+    };
+    let scrut_struct = match scrut_kind {
+        Some(RecvKind::Struct(s)) => Some(s),
+        _ => None,
+    };
+    match pat {
+        Pat::Name(sym) => stack.push(WalkTask::BindLocal(
+            *sym,
+            scrut_kind,
+            false,
+            CallableOrigin::UnknownParam,
+        )),
+        Pat::Is {
+            binder: Some(sym),
+            ty,
+        } => {
+            let k = resolve_type_kind(state.ast, state.index, *ty);
+            stack.push(WalkTask::BindLocal(
+                *sym,
+                k,
+                false,
+                CallableOrigin::UnknownParam,
+            ));
+        }
+        Pat::Ctor { path, fields } => {
+            let ctor_sym = path.last().copied().or(scrut_struct);
+            step_pat_fields(state, stack, fields, ctx, ctor_sym, true);
+        }
+        Pat::Record(fields) => step_pat_fields(state, stack, fields, ctx, scrut_struct, false),
+        Pat::Tuple(items) | Pat::Or(items) => {
+            for &p in items {
+                stack.push(WalkTask::Pat(p, ctx, None));
+            }
+        }
+        Pat::List { items, rest } => {
+            let elem_kind = match scrut_kind {
+                Some(RecvKind::ArrayOf(s)) => Some(RecvKind::Struct(s)),
+                _ => None,
+            };
+            for &p in items {
+                stack.push(WalkTask::Pat(p, ctx, elem_kind));
+            }
+            if let Some(sym) = rest {
+                stack.push(WalkTask::BindLocal(
+                    *sym,
+                    scrut_kind,
+                    false,
+                    CallableOrigin::UnknownParam,
+                ));
+            }
+        }
+        Pat::Atom {
+            fields, positional, ..
+        } => {
+            for f in fields {
+                push_pat_field_binder(stack, f.name, f.pat, ctx, None);
+            }
+            for &p in positional {
+                stack.push(WalkTask::Pat(p, ctx, None));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn step_pat_fields(
+    state: &mut WalkState<'_>,
+    stack: &mut Vec<WalkTask>,
+    fields: &[zed_syntax::ast::PatField],
+    ctx: SpecContext,
+    owner: Option<SymId>,
+    lookup_field_kind: bool,
+) {
+    let recv = owner.map(RecvKind::Struct);
+    for f in fields {
+        check_field_read(state, recv, f.name, f.span, ctx);
+        let fk = if lookup_field_kind {
+            owner.and_then(|s| state.index.field_kinds.get(&(s, f.name)).copied())
+        } else {
+            None
+        };
+        push_pat_field_binder(stack, f.name, f.pat, ctx, fk);
+    }
+}
+
+fn push_pat_field_binder(
+    stack: &mut Vec<WalkTask>,
+    name: SymId,
+    pat: Option<PatId>,
+    ctx: SpecContext,
+    kind: Option<RecvKind>,
+) {
+    match pat {
+        Some(sub) => stack.push(WalkTask::Pat(sub, ctx, kind)),
+        None => stack.push(WalkTask::BindLocal(
+            name,
+            kind,
+            false,
+            CallableOrigin::UnknownParam,
+        )),
     }
 }

@@ -1,0 +1,355 @@
+//! Iterative AST transitions for [`super::scan::UnitScan`].
+
+#![forbid(unsafe_code)]
+
+use zed_syntax::ast::{
+    AstArena, BindTarget, BoundaryItem, CallArg, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget,
+    Param, Pat, PatId, Stmt, StmtId,
+};
+
+use crate::effects::{push_non_block_children, push_stmt_body_exprs};
+
+use super::super::call_loc_hash_ast::{has_annot, peel_annots};
+use super::env::is_primed_loop_push;
+use super::scan::{FnOwner, OwnerFrame, UnitScan, param_defaults_push};
+
+pub(super) enum ScanTask {
+    Expr(ExprId),
+    Stmt(StmtId),
+    Pat(PatId),
+    BindLocal(zed_intern::SymId, Option<DeclId>),
+    EnterScope,
+    PopScope,
+    PopFrame,
+}
+
+pub(super) fn push_fn_tasks(stack: &mut Vec<ScanTask>, params: &[Param], body: ExprId) {
+    stack.push(ScanTask::PopScope);
+    stack.push(ScanTask::Expr(body));
+    for p in params {
+        stack.push(ScanTask::BindLocal(p.name, None));
+    }
+    stack.push(ScanTask::EnterScope);
+    param_defaults_push(stack, params);
+}
+
+pub(super) fn push_indexed_tasks(
+    stack: &mut Vec<ScanTask>,
+    keys: &[IndexKey],
+    value: ExprId,
+    boundaries: &[BoundaryItem],
+) {
+    for b in boundaries {
+        push_keys(stack, &b.keys);
+        stack.push(ScanTask::Expr(b.value));
+    }
+    push_keys(stack, keys);
+    stack.push(ScanTask::Expr(value));
+}
+
+fn push_keys(stack: &mut Vec<ScanTask>, keys: &[IndexKey]) {
+    for k in keys {
+        match *k {
+            IndexKey::Bound { iter, .. } => stack.push(ScanTask::Expr(iter)),
+            IndexKey::Expr { expr, .. } => stack.push(ScanTask::Expr(expr)),
+        }
+    }
+}
+
+pub(super) fn run_scan(sc: &mut UnitScan<'_>, stack: &mut Vec<ScanTask>, kids: &mut Vec<ExprId>) {
+    while let Some(task) = stack.pop() {
+        match task {
+            ScanTask::EnterScope => sc.enter_scope(),
+            ScanTask::PopScope => sc.pop_scope(),
+            ScanTask::PopFrame => {
+                sc.frames.pop();
+            }
+            ScanTask::BindLocal(sym, fn_decl) => sc.bind_local(sym, fn_decl),
+            ScanTask::Pat(pid) => step_pat(sc.ast, pid, stack),
+            ScanTask::Stmt(sid) => step_stmt(sc, sid, stack, kids),
+            ScanTask::Expr(eid) => step_expr(sc, eid, stack, kids),
+        }
+    }
+}
+
+fn record_punned_args(sc: &mut UnitScan<'_>, args: &[CallArg]) {
+    for a in args {
+        if a.value.is_none()
+            && let Some(lbl) = a.label
+        {
+            sc.record_sym_ref(lbl, true);
+        }
+    }
+}
+
+fn step_expr(
+    sc: &mut UnitScan<'_>,
+    eid: ExprId,
+    stack: &mut Vec<ScanTask>,
+    kids: &mut Vec<ExprId>,
+) {
+    let Some(expr) = sc.ast.expr(eid) else {
+        return;
+    };
+    match expr {
+        Expr::Name(s) => {
+            sc.record_sym_ref(*s, true);
+            return;
+        }
+        Expr::Call { args, .. } | Expr::WithFacet { args, .. } => record_punned_args(sc, args),
+        Expr::MethodCall { method, args, .. } => {
+            sc.record_sym_ref(*method, false);
+            record_punned_args(sc, args);
+        }
+        Expr::InfixCall { op, .. } => sc.record_sym_ref(*op, true),
+        Expr::MutMethodCall { args, .. } => {
+            sc.mark_current_effectful();
+            record_punned_args(sc, args);
+        }
+        Expr::Record(fields) => {
+            for f in fields {
+                if f.value.is_none() {
+                    sc.record_sym_ref(f.name, true);
+                }
+            }
+        }
+        _ => {
+            if step_expr_scoped(expr, stack) {
+                return;
+            }
+        }
+    }
+    kids.clear();
+    push_non_block_children(expr, kids);
+    for &k in kids.iter() {
+        stack.push(ScanTask::Expr(k));
+    }
+}
+
+fn step_expr_scoped(expr: &Expr, stack: &mut Vec<ScanTask>) -> bool {
+    match expr {
+        Expr::Block { stmts, tail } => {
+            stack.push(ScanTask::PopScope);
+            if let Some(t) = tail {
+                stack.push(ScanTask::Expr(*t));
+            }
+            for &s in stmts.iter().rev() {
+                stack.push(ScanTask::Stmt(s));
+            }
+            stack.push(ScanTask::EnterScope);
+        }
+        Expr::Lambda { params, body } => push_fn_tasks(stack, params, *body),
+        Expr::Match { scrutinee, arms } => {
+            for arm in arms.iter().rev() {
+                stack.push(ScanTask::PopScope);
+                stack.push(ScanTask::Expr(arm.body));
+                if let Some(g) = arm.guard {
+                    stack.push(ScanTask::Expr(g));
+                }
+                stack.push(ScanTask::Pat(arm.pat));
+                stack.push(ScanTask::EnterScope);
+            }
+            stack.push(ScanTask::Expr(*scrutinee));
+        }
+        Expr::Else { expr: inner, arms } => {
+            for arm in arms.iter().rev() {
+                stack.push(ScanTask::PopScope);
+                stack.push(ScanTask::Expr(arm.body));
+                if let Some(p) = arm.pat {
+                    stack.push(ScanTask::Pat(p));
+                }
+                stack.push(ScanTask::EnterScope);
+            }
+            stack.push(ScanTask::Expr(*inner));
+        }
+        Expr::For { gens, guard, body } => {
+            stack.push(ScanTask::PopScope);
+            stack.push(ScanTask::Expr(*body));
+            if let Some(g) = guard {
+                stack.push(ScanTask::Expr(*g));
+            }
+            for g in gens.iter().rev() {
+                for b in &g.binders {
+                    if let BindTarget::Name(sym) = b {
+                        stack.push(ScanTask::BindLocal(*sym, None));
+                    }
+                }
+                stack.push(ScanTask::Expr(g.iter));
+            }
+            stack.push(ScanTask::EnterScope);
+        }
+        Expr::Loop { step_var, body } => {
+            stack.push(ScanTask::PopScope);
+            stack.push(ScanTask::Expr(*body));
+            if let Some(sv) = step_var {
+                stack.push(ScanTask::BindLocal(*sv, None));
+            }
+            stack.push(ScanTask::EnterScope);
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn step_stmt(
+    sc: &mut UnitScan<'_>,
+    sid: StmtId,
+    stack: &mut Vec<ScanTask>,
+    kids: &mut Vec<ExprId>,
+) {
+    match sc.ast.stmt(sid) {
+        Some(Stmt::Bind { targets, value, .. }) => {
+            for t in targets {
+                if let BindTarget::Name(s) = t {
+                    stack.push(ScanTask::BindLocal(*s, None));
+                }
+            }
+            stack.push(ScanTask::Expr(*value));
+            return;
+        }
+        Some(Stmt::Initial { target, value, .. }) => {
+            match target {
+                InitTarget::Typed { name, .. } => stack.push(ScanTask::BindLocal(*name, None)),
+                InitTarget::Names(ns) => {
+                    for &n in ns {
+                        stack.push(ScanTask::BindLocal(n, None));
+                    }
+                }
+                InitTarget::FrameBoundary { keys, .. } | InitTarget::Indexed { keys, .. } => {
+                    push_keys(stack, keys);
+                }
+            }
+            stack.push(ScanTask::Expr(*value));
+            return;
+        }
+        Some(Stmt::Push { target, .. })
+            if !is_primed_loop_push(target, sc.interner) && !sc.is_top_diag_port(target) =>
+        {
+            sc.mark_current_effectful();
+        }
+        Some(Stmt::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => {
+            stack.push(ScanTask::BindLocal(*name, None));
+            push_indexed_tasks(stack, keys, *value, boundaries);
+            return;
+        }
+        Some(Stmt::Decl(did)) => {
+            step_nested_decl(sc, *did, stack);
+            return;
+        }
+        _ => {}
+    }
+    kids.clear();
+    push_stmt_body_exprs(sc.ast, sid, kids);
+    for &e in kids.iter() {
+        stack.push(ScanTask::Expr(e));
+    }
+}
+
+fn step_nested_decl(sc: &mut UnitScan<'_>, did: DeclId, stack: &mut Vec<ScanTask>) {
+    let (annots, inner) = peel_annots(sc.ast, did);
+    match sc.ast.decl(inner) {
+        Some(Decl::Bind { targets, value, .. }) => {
+            for t in targets {
+                if let BindTarget::Name(s) = t {
+                    stack.push(ScanTask::BindLocal(*s, None));
+                }
+            }
+            stack.push(ScanTask::Expr(*value));
+        }
+        Some(Decl::Expr(e)) => stack.push(ScanTask::Expr(*e)),
+        Some(Decl::Push { target, value }) => {
+            if !is_primed_loop_push(target, sc.interner) && !sc.is_top_diag_port(target) {
+                sc.mark_current_effectful();
+            }
+            for &k in &target.keys {
+                stack.push(ScanTask::Expr(k));
+            }
+            stack.push(ScanTask::Expr(*value));
+        }
+        Some(Decl::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => {
+            stack.push(ScanTask::BindLocal(*name, None));
+            push_indexed_tasks(stack, keys, *value, boundaries);
+        }
+        Some(
+            Decl::Function {
+                name, params, body, ..
+            }
+            | Decl::Method {
+                name, params, body, ..
+            },
+        ) => {
+            let can_obs = has_annot(&annots, sc.interner, "diagnostic")
+                || has_annot(&annots, sc.interner, "log")
+                || has_annot(&annots, sc.interner, "law");
+            sc.bind_local(*name, Some(inner));
+            let next_depth = sc.scope_depth + 1;
+            sc.frames.push(OwnerFrame {
+                owner: FnOwner::Nested(inner),
+                can_observe_loc: can_obs,
+                bind_depth: next_depth,
+            });
+            stack.push(ScanTask::PopFrame);
+            push_fn_tasks(stack, params, *body);
+        }
+        _ => {}
+    }
+}
+
+fn step_pat(ast: &AstArena, pid: PatId, stack: &mut Vec<ScanTask>) {
+    let Some(pat) = ast.pat(pid) else {
+        return;
+    };
+    match pat {
+        Pat::Name(sym)
+        | Pat::Is {
+            binder: Some(sym), ..
+        } => stack.push(ScanTask::BindLocal(*sym, None)),
+        Pat::Tuple(ps) | Pat::Or(ps) => {
+            for &p in ps {
+                stack.push(ScanTask::Pat(p));
+            }
+        }
+        Pat::Ctor { fields, .. } | Pat::Record(fields) => {
+            for f in fields {
+                match f.pat {
+                    Some(sub) => stack.push(ScanTask::Pat(sub)),
+                    None => stack.push(ScanTask::BindLocal(f.name, None)),
+                }
+            }
+        }
+        Pat::Atom {
+            fields, positional, ..
+        } => {
+            for f in fields {
+                match f.pat {
+                    Some(sub) => stack.push(ScanTask::Pat(sub)),
+                    None => stack.push(ScanTask::BindLocal(f.name, None)),
+                }
+            }
+            for &p in positional {
+                stack.push(ScanTask::Pat(p));
+            }
+        }
+        Pat::List { items, rest } => {
+            for &p in items {
+                stack.push(ScanTask::Pat(p));
+            }
+            if let Some(r) = rest {
+                stack.push(ScanTask::BindLocal(*r, None));
+            }
+        }
+        _ => {}
+    }
+}
