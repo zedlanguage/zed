@@ -5,6 +5,7 @@
 
 pub mod abi_map;
 mod atom_table;
+pub mod c_abi;
 pub mod closure_gen;
 pub mod code_inspect;
 pub mod coll_ops;

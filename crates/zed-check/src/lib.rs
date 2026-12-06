@@ -35,6 +35,7 @@ pub mod error_bounds;
 pub mod facet;
 pub mod failure;
 mod failure_else;
+pub mod ffi;
 pub mod fix_check;
 #[path = "gen.rs"]
 pub mod gen_check;
