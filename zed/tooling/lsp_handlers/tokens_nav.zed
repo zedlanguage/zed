@@ -1,0 +1,275 @@
+// Self-hosted R9-01a LSP Go-To-Definition (`textDocument/definition`) and
+// Semantic Tokens (`textDocument/semanticTokens/full`) delta encoder & validator.
+
+// --- Definition Target Kinds ---
+def_kind_local() -> int = 1;
+def_kind_field() -> int = 2;
+def_kind_ufcs() -> int = 3;
+def_kind_import() -> int = 4;
+
+// --- Standard LSP Semantic Token Types (`0..=11`) & Modifiers (`0..=63`) ---
+sem_tok_namespace() -> int = 0;
+sem_tok_type() -> int = 1;
+sem_tok_struct() -> int = 2;
+sem_tok_param() -> int = 3;
+sem_tok_var() -> int = 4;
+sem_tok_property() -> int = 5;
+sem_tok_function() -> int = 6;
+sem_tok_method() -> int = 7;
+sem_tok_keyword() -> int = 8;
+sem_tok_comment() -> int = 9;
+sem_tok_number() -> int = 10;
+sem_tok_operator() -> int = 11;
+
+sem_mod_decl() -> int = 1;
+sem_mod_def() -> int = 2;
+sem_mod_readonly() -> int = 4;
+sem_mod_static() -> int = 8;
+sem_mod_deprecated() -> int = 16;
+sem_mod_cryptosafe() -> int = 32;
+
+// --- Error Codes ---
+tn_ok() -> int = 0;
+tn_err_unresolved_sym() -> int = -2;
+tn_err_invalid_tok_order() -> int = -3;
+tn_err_bad_input() -> int = -4;
+
+struct DefIndex {
+    file_id: int,
+    ref_start: Vec(int),
+    ref_end: Vec(int),
+    def_file: Vec(int),
+    def_line: Vec(int),
+    def_col: Vec(int),
+    def_kind: Vec(int),
+    def_sym_id: Vec(int),
+    def_valid: Vec(int),
+}
+
+struct DefLocation {
+    ok: bool,
+    err: int,
+    file_id: int,
+    line: int,
+    col: int,
+    kind: int,
+    sym_id: int,
+}
+
+struct SemTokensResult {
+    ok: bool,
+    err: int,
+    token_count: int,
+    data: Vec(int),
+}
+
+local tn_get(xs: Vec(int), i: int, dflt: int) -> int =
+    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
+
+// --- 1. O(N) DefIndex Validator & O(log N) Zero-Alloc Tail-Recursive Lookup ---
+def_validate_index(idx: DefIndex) -> bool = {
+    local n = idx.ref_start.len;
+    local dims_ok = idx.file_id >= 0
+        && idx.ref_end.len == n
+        && idx.def_file.len == n
+        && idx.def_line.len == n
+        && idx.def_col.len == n
+        && idx.def_kind.len == n
+        && idx.def_sym_id.len == n
+        && idx.def_valid.len == n;
+    if !dims_ok {
+        false
+    } else {
+        loop i {
+            while i < n;
+            initial ok = true;
+            initial prev_end = 0;
+            local s = tn_get(idx.ref_start, i, -1);
+            local e = tn_get(idx.ref_end, i, -1);
+            local step_ok = s >= prev_end && e > s;
+            ok' = ok && step_ok;
+            prev_end' = if step_ok { e } else { prev_end };
+        }.ok
+    }
+};
+
+local def_bsearch_tail(starts: Vec(int), ends: Vec(int), pos: int, lo: int, hi: int, fuel: int) -> int =
+    if fuel <= 0 || lo > hi {
+        -1
+    } else {
+        local mid = lo + ((hi - lo) div 2);
+        local s = tn_get(starts, mid, 0);
+        local e = tn_get(ends, mid, 0);
+        if pos < s {
+            def_bsearch_tail(starts, ends, pos, lo, mid - 1, fuel - 1)
+        } else if pos >= e {
+            def_bsearch_tail(starts, ends, pos, mid + 1, hi, fuel - 1)
+        } else {
+            mid
+        }
+    };
+
+// Zero-allocation O(log N) scalar definition query for pinned hardware-PMU scaling (`val > 0` on hit).
+def_query_scalar(idx: DefIndex, pos: int) -> int =
+    if pos < 0 || idx.ref_start.len == 0 || idx.ref_start.len != idx.ref_end.len {
+        0
+    } else {
+        local i = def_bsearch_tail(idx.ref_start, idx.ref_end, pos, 0, idx.ref_start.len - 1, 64);
+        if i < 0 || tn_get(idx.def_valid, i, 0) == 0 {
+            0
+        } else {
+            local df = tn_get(idx.def_file, i, -1);
+            local dl = tn_get(idx.def_line, i, -1);
+            local dc = tn_get(idx.def_col, i, -1);
+            if df < 0 || dl < 0 || dc < 0 {
+                0
+            } else {
+                (df + 1) * 1000000 + dl * 1000 + dc + 1
+            }
+        }
+    };
+
+// Full `textDocument/definition` resolver (fail-closed `#unresolvedSymbol` on invalid/missing refs).
+lsp_handle_definition(idx: DefIndex, req_file: int, pos: int) -> DefLocation =
+    if req_file != idx.file_id || pos < 0 || !def_validate_index(idx) {
+        DefLocation(ok: false, err: tn_err_unresolved_sym(), file_id: -1, line: -1, col: -1, kind: 0, sym_id: -1)
+    } else {
+        local i = def_bsearch_tail(idx.ref_start, idx.ref_end, pos, 0, idx.ref_start.len - 1, 64);
+        if i < 0 || tn_get(idx.def_valid, i, 0) == 0 {
+            DefLocation(ok: false, err: tn_err_unresolved_sym(), file_id: -1, line: -1, col: -1, kind: 0, sym_id: -1)
+        } else {
+            local df = tn_get(idx.def_file, i, -1);
+            local dl = tn_get(idx.def_line, i, -1);
+            local dc = tn_get(idx.def_col, i, -1);
+            local dk = tn_get(idx.def_kind, i, 0);
+            if df < 0 || dl < 0 || dc < 0 || dk < def_kind_local() || dk > def_kind_import() {
+                DefLocation(ok: false, err: tn_err_unresolved_sym(), file_id: -1, line: -1, col: -1, kind: 0, sym_id: -1)
+            } else {
+                DefLocation(
+                    ok: true,
+                    err: tn_ok(),
+                    file_id: df,
+                    line: dl,
+                    col: dc,
+                    kind: dk,
+                    sym_id: tn_get(idx.def_sym_id, i, -1),
+                )
+            }
+        }
+    };
+
+// --- 2. LSP 3.17 `textDocument/semanticTokens/full` Delta Encoder & Stream Verifier ---
+// Enforces strict non-overlapping document order (`line > prev_line || col >= prev_col + prev_len`)
+// and zero negative deltas.
+lsp_encode_semantic_tokens(
+    lines: Vec(int),
+    cols: Vec(int),
+    lens: Vec(int),
+    kinds: Vec(int),
+    mods: Vec(int),
+) -> SemTokensResult = {
+    local n = lines.len;
+    if cols.len != n || lens.len != n || kinds.len != n || mods.len != n {
+        SemTokensResult(ok: false, err: tn_err_bad_input(), token_count: 0, data: [])
+    } else {
+        local st = loop i {
+            while i < n;
+            initial err = tn_ok();
+            initial has_prev = false;
+            initial prev_line = 0;
+            initial prev_col = 0;
+            initial prev_len = 0;
+            initial out: Vec(int) = [];
+            local ln = tn_get(lines, i, -1);
+            local cl = tn_get(cols, i, -1);
+            local len = tn_get(lens, i, 0);
+            local kd = tn_get(kinds, i, -1);
+            local md = tn_get(mods, i, -1);
+            local bad_fields = ln < 0 || cl < 0 || len <= 0 || kd < 0 || kd > 11 || md < 0 || md > 63;
+            local bad_order = has_prev && (ln < prev_line || (ln == prev_line && cl < prev_col + prev_len));
+            local next_err = if err != 0 {
+                err
+            } else if bad_fields {
+                tn_err_bad_input()
+            } else if bad_order {
+                tn_err_invalid_tok_order()
+            } else {
+                tn_ok()
+            };
+            local dline = if has_prev { ln - prev_line } else { ln };
+            local dstart = if has_prev && dline == 0 { cl - prev_col } else { cl };
+            local out1 = if next_err == 0 { out.push(dline).push(dstart).push(len).push(kd).push(md) } else { out };
+            err' = next_err;
+            has_prev' = if next_err == 0 { true } else { has_prev };
+            prev_line' = if next_err == 0 { ln } else { prev_line };
+            prev_col' = if next_err == 0 { cl } else { prev_col };
+            prev_len' = if next_err == 0 { len } else { prev_len };
+            out' = out1;
+        };
+        if st.err != 0 {
+            SemTokensResult(ok: false, err: st.err, token_count: 0, data: [])
+        } else {
+            SemTokensResult(ok: true, err: tn_ok(), token_count: n, data: st.out)
+        }
+    }
+};
+
+// Independent stream verifier: checks 5-tuple framing, non-negative deltas, valid kinds/mods,
+// and non-overlapping same-line tokens (`deltaLine == 0 => deltaStart >= prev_len`).
+lsp_verify_semantic_token_stream(data: Vec(int)) -> bool =
+    if (data.len mod 5) != 0 {
+        false
+    } else {
+        local count = data.len div 5;
+        loop i {
+            while i < count;
+            initial ok = true;
+            initial has_prev = false;
+            initial prev_len = 0;
+            local base = i * 5;
+            local dl = tn_get(data, base, -1);
+            local ds = tn_get(data, base + 1, -1);
+            local ln = tn_get(data, base + 2, 0);
+            local kd = tn_get(data, base + 3, -1);
+            local md = tn_get(data, base + 4, -1);
+            local overlap = has_prev && dl == 0 && ds < prev_len;
+            local step_ok = dl >= 0 && ds >= 0 && ln > 0 && kd >= 0 && kd <= 11 && md >= 0 && md <= 63 && !overlap;
+            ok' = ok && step_ok;
+            has_prev' = true;
+            prev_len' = ln;
+        }.ok
+    };
+
+// Deterministic linear O(N) DefIndex builder for tests and pinned PMU scaling.
+def_build_synthetic_index(n: int) -> DefIndex = {
+    local st = loop i {
+        while i < n;
+        initial rs: Vec(int) = [];
+        initial re: Vec(int) = [];
+        initial df: Vec(int) = [];
+        initial dl: Vec(int) = [];
+        initial dc: Vec(int) = [];
+        initial dk: Vec(int) = [];
+        initial ds: Vec(int) = [];
+        initial dv: Vec(int) = [];
+        rs' = rs.push(i * 10);
+        re' = re.push(i * 10 + 6);
+        df' = df.push((i mod 4) + 1);
+        dl' = dl.push(i div 4);
+        dc' = dc.push((i mod 8) * 4);
+        dk' = dk.push((i mod 4) + 1);
+        ds' = ds.push(500 + i);
+        dv' = dv.push(1);
+    };
+    DefIndex(
+        file_id: 1,
+        ref_start: st.rs,
+        ref_end: st.re,
+        def_file: st.df,
+        def_line: st.dl,
+        def_col: st.dc,
+        def_kind: st.dk,
+        def_sym_id: st.ds,
+        def_valid: st.dv,
+    )
+};

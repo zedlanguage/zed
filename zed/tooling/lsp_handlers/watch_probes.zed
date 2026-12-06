@@ -1,0 +1,418 @@
+// Self-hosted R9-01a Tool-Only Pure Watch Probes (`//> expr`), semantic-noop hash proof,
+// strict fail-closed purity enforcement (`#impureWatchProbe`), deterministic expression
+// evaluation, and 1-click CodeAction (`promote_watch_to_test_row`) with `expect_hash` guard.
+
+// --- Error Codes ---
+wp_ok() -> int = 0;
+wp_err_impure() -> int = -4;
+wp_err_div_by_zero() -> int = -5;
+wp_err_unbound_var() -> int = -6;
+wp_err_malformed() -> int = -7;
+wp_err_hash_mismatch() -> int = -8;
+wp_err_not_probe() -> int = -9;
+
+struct WatchStripResult {
+    prod_hash: int,
+    probe_count: int,
+    probe_lines: Vec(int),
+    probe_starts: Vec(int),
+    probe_ends: Vec(int),
+}
+
+struct WatchEvalResult {
+    ok: bool,
+    err: int,
+    value: int,
+    is_pure: bool,
+}
+
+struct PromoteTestAction {
+    ok: bool,
+    err: int,
+    replace_line: int,
+    expect_hash: int,
+    eval_value: int,
+    edit_digest: int,
+}
+
+struct WpParseState {
+    ok: bool,
+    err: int,
+    val: int,
+    pos: int,
+}
+
+struct WpVarLookup {
+    found: bool,
+    val: int,
+}
+
+local wp_byte(bs: Bytes, i: int) -> int =
+    if i < 0 || i >= bs.len { -1 } else { bs.get(i) else #outOfBounds -> -1 };
+
+local wp_vget(xs: Vec(int), i: int, dflt: int) -> int =
+    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
+
+local wp_is_space(b: int) -> bool = b == 32 || b == 9 || b == 13;
+local wp_is_digit(b: int) -> bool = b >= 48 && b <= 57;
+local wp_is_ident_start(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+local wp_is_ident_char(b: int) -> bool = wp_is_ident_start(b) || wp_is_digit(b);
+
+local wp_skip_ws(bs: Bytes, pos: int, end: int) -> int =
+    if pos >= end {
+        end
+    } else if wp_is_space(wp_byte(bs, pos)) {
+        wp_skip_ws(bs, pos + 1, end)
+    } else {
+        pos
+    };
+
+local wp_find_nl(bs: Bytes, pos: int, n: int) -> int =
+    if pos >= n {
+        n
+    } else if wp_byte(bs, pos) == 10 {
+        pos
+    } else {
+        wp_find_nl(bs, pos + 1, n)
+    };
+
+local wp_hash_slice(bs: Bytes, pos: int, end: int, h: int) -> int =
+    if pos >= end {
+        h
+    } else {
+        wp_hash_slice(bs, pos + 1, end, (h * 131 + wp_byte(bs, pos) + 17) mod 1000000007)
+    };
+
+// --- 1. Strictly O(N) Single-Pass `//> expr` Scanner & Production Semantic-Noop Hasher ---
+local wp_scan_lines_tail(
+    src: Bytes,
+    pos: int,
+    n: int,
+    line_no: int,
+    hash: int,
+    p_lines: Vec(int),
+    p_starts: Vec(int),
+    p_ends: Vec(int),
+) -> WatchStripResult =
+    if pos >= n {
+        WatchStripResult(
+            prod_hash: hash,
+            probe_count: p_lines.len,
+            probe_lines: p_lines,
+            probe_starts: p_starts,
+            probe_ends: p_ends,
+        )
+    } else {
+        local line_end = wp_find_nl(src, pos, n);
+        local trimmed = wp_skip_ws(src, pos, line_end);
+        local is_probe = trimmed + 2 < line_end
+            && wp_byte(src, trimmed) == 47
+            && wp_byte(src, trimmed + 1) == 47
+            && wp_byte(src, trimmed + 2) == 62;
+        local next_hash = if is_probe {
+            hash
+        } else {
+            (wp_hash_slice(src, pos, line_end, hash) * 131 + 10) mod 1000000007
+        };
+        local next_pos = if line_end < n { line_end + 1 } else { n };
+        local pl2 = if is_probe { p_lines.push(line_no) } else { p_lines };
+        local ps2 = if is_probe { p_starts.push(wp_skip_ws(src, trimmed + 3, line_end)) } else { p_starts };
+        local pe2 = if is_probe { p_ends.push(line_end) } else { p_ends };
+        wp_scan_lines_tail(src, next_pos, n, line_no + 1, next_hash, pl2, ps2, pe2)
+    };
+
+wp_scan_and_hash_prod(src: Bytes) -> WatchStripResult =
+    wp_scan_lines_tail(src, 0, src.len, 0, 2166136261, [], [], []);
+
+// --- 2. Strictly O(L) Fail-Closed Purity Checker for Watch Probe Expressions ---
+wp_ident_hash(bs: Bytes, s: int, e: int) -> int =
+    loop k {
+        while k < e - s;
+        initial h = 5381;
+        local b = wp_byte(bs, s + k);
+        h' = (h * 33 + b) mod 1000000007;
+    }.h;
+
+local wp_match_lit2(bs: Bytes, s: int, e: int, a: int, b: int) -> bool =
+    e - s == 2 && wp_byte(bs, s) == a && wp_byte(bs, s + 1) == b;
+
+local wp_match_lit3(bs: Bytes, s: int, e: int, a: int, b: int, c: int) -> bool =
+    e - s == 3 && wp_byte(bs, s) == a && wp_byte(bs, s + 1) == b && wp_byte(bs, s + 2) == c;
+
+local wp_match_lit4(bs: Bytes, s: int, e: int, a: int, b: int, c: int, d: int) -> bool =
+    e - s == 4 && wp_byte(bs, s) == a && wp_byte(bs, s + 1) == b && wp_byte(bs, s + 2) == c && wp_byte(bs, s + 3) == d;
+
+local wp_match_lit5(bs: Bytes, s: int, e: int, a: int, b: int, c: int, d: int, f: int) -> bool =
+    e - s == 5 && wp_byte(bs, s) == a && wp_byte(bs, s + 1) == b && wp_byte(bs, s + 2) == c && wp_byte(bs, s + 3) == d && wp_byte(bs, s + 4) == f;
+
+wp_is_impure_ident(bs: Bytes, s: int, e: int) -> bool =
+    wp_match_lit2(bs, s, e, 102, 115) // fs
+        || wp_match_lit2(bs, s, e, 105, 111) // io
+        || wp_match_lit3(bs, s, e, 110, 101, 116) // net
+        || wp_match_lit3(bs, s, e, 109, 117, 116) // mut
+        || wp_match_lit4(bs, s, e, 112, 111, 114, 116) // port
+        || wp_match_lit4(bs, s, e, 114, 101, 97, 100) // read
+        || wp_match_lit4(bs, s, e, 101, 109, 105, 116) // emit
+        || wp_match_lit4(bs, s, e, 115, 101, 110, 100) // send
+        || wp_match_lit4(bs, s, e, 114, 101, 99, 118) // recv
+        || wp_match_lit4(bs, s, e, 109, 109, 105, 111) // mmio
+        || wp_match_lit5(bs, s, e, 115, 116, 100, 105, 111) // stdio
+        || wp_match_lit5(bs, s, e, 115, 116, 100, 105, 110) // stdin
+        || wp_match_lit5(bs, s, e, 99, 108, 111, 99, 107) // clock
+        || wp_match_lit5(bs, s, e, 119, 114, 105, 116, 101) // write
+        || wp_match_lit5(bs, s, e, 115, 112, 97, 119, 110) // spawn
+        || (e - s == 6 && wp_byte(bs, s) == 115 && wp_byte(bs, s + 1) == 116 && wp_byte(bs, s + 2) == 100 && wp_byte(bs, s + 3) == 111 && wp_byte(bs, s + 4) == 117 && wp_byte(bs, s + 5) == 116) // stdout
+        || (e - s == 7 && wp_byte(bs, s) == 102 && wp_byte(bs, s + 1) == 111 && wp_byte(bs, s + 2) == 114 && wp_byte(bs, s + 3) == 101 && wp_byte(bs, s + 4) == 105 && wp_byte(bs, s + 5) == 103 && wp_byte(bs, s + 6) == 110) // foreign
+        || (e - s == 7 && wp_byte(bs, s) == 112 && wp_byte(bs, s + 1) == 114 && wp_byte(bs, s + 2) == 111 && wp_byte(bs, s + 3) == 99 && wp_byte(bs, s + 4) == 101 && wp_byte(bs, s + 5) == 115 && wp_byte(bs, s + 6) == 115); // process
+
+local wp_read_int_end(bs: Bytes, pos: int, end: int) -> int =
+    if pos >= end || !wp_is_digit(wp_byte(bs, pos)) {
+        pos
+    } else {
+        wp_read_int_end(bs, pos + 1, end)
+    };
+
+local wp_read_ident_end(bs: Bytes, pos: int, end: int) -> int =
+    if pos >= end || !wp_is_ident_char(wp_byte(bs, pos)) {
+        pos
+    } else {
+        wp_read_ident_end(bs, pos + 1, end)
+    };
+
+local wp_purity_tail(bs: Bytes, pos: int, end: int) -> bool =
+    if pos >= end {
+        true
+    } else {
+        local b = wp_byte(bs, pos);
+        if b == 64 || b == 33 || b == 46 {
+            false
+        } else if wp_is_ident_start(b) {
+            local id_e = wp_read_ident_end(bs, pos, end);
+            if wp_is_impure_ident(bs, pos, id_e) {
+                false
+            } else {
+                wp_purity_tail(bs, id_e, end)
+            }
+        } else {
+            wp_purity_tail(bs, pos + 1, end)
+        }
+    };
+
+wp_check_expr_purity(bs: Bytes, s: int, e: int) -> bool =
+    if s < 0 || e <= s || e > bs.len { false } else { wp_purity_tail(bs, s, e) };
+
+// --- 3. Pure Arithmetic + Local-Binding Watch Expression Evaluator ---
+local wp_lookup_var(var_hashes: Vec(int), var_vals: Vec(int), key: int) -> WpVarLookup = {
+    local st = loop i {
+        while i < var_hashes.len;
+        initial found = false;
+        initial v = 0;
+        local hit = !found && wp_vget(var_hashes, i, -1) == key;
+        found' = found || hit;
+        v' = if hit { wp_vget(var_vals, i, 0) } else { v };
+    };
+    WpVarLookup(found: st.found, val: st.v)
+};
+
+local wp_parse_num(bs: Bytes, pos: int, end: int, acc: int) -> int =
+    if pos >= end {
+        acc
+    } else {
+        wp_parse_num(bs, pos + 1, end, acc * 10 + (wp_byte(bs, pos) - 48))
+    };
+
+local wp_eval_expr(bs: Bytes, pos: int, end: int, vh: Vec(int), vv: Vec(int), fuel: int) -> WpParseState =
+    if fuel <= 0 {
+        WpParseState(ok: false, err: wp_err_malformed(), val: 0, pos: pos)
+    } else {
+        local lhs = wp_eval_term(bs, pos, end, vh, vv, fuel - 1);
+        if !lhs.ok {
+            lhs
+        } else {
+            wp_eval_add_tail(bs, lhs.pos, end, lhs.val, vh, vv, fuel - 1)
+        }
+    };
+
+local wp_eval_add_tail(bs: Bytes, pos: int, end: int, acc: int, vh: Vec(int), vv: Vec(int), fuel: int) -> WpParseState =
+    if fuel <= 0 {
+        WpParseState(ok: false, err: wp_err_malformed(), val: 0, pos: pos)
+    } else {
+        local p = wp_skip_ws(bs, pos, end);
+        local b = if p < end { wp_byte(bs, p) } else { -1 };
+        if b == 43 || b == 45 {
+            local rhs = wp_eval_term(bs, p + 1, end, vh, vv, fuel - 1);
+            if !rhs.ok {
+                rhs
+            } else {
+                local next_acc = if b == 43 { acc + rhs.val } else { acc - rhs.val };
+                wp_eval_add_tail(bs, rhs.pos, end, next_acc, vh, vv, fuel - 1)
+            }
+        } else {
+            WpParseState(ok: true, err: wp_ok(), val: acc, pos: p)
+        }
+    };
+
+local wp_eval_term(bs: Bytes, pos: int, end: int, vh: Vec(int), vv: Vec(int), fuel: int) -> WpParseState =
+    if fuel <= 0 {
+        WpParseState(ok: false, err: wp_err_malformed(), val: 0, pos: pos)
+    } else {
+        local lhs = wp_eval_factor(bs, pos, end, vh, vv, fuel - 1);
+        if !lhs.ok {
+            lhs
+        } else {
+            wp_eval_mul_tail(bs, lhs.pos, end, lhs.val, vh, vv, fuel - 1)
+        }
+    };
+
+local wp_eval_mul_tail(bs: Bytes, pos: int, end: int, acc: int, vh: Vec(int), vv: Vec(int), fuel: int) -> WpParseState =
+    if fuel <= 0 {
+        WpParseState(ok: false, err: wp_err_malformed(), val: 0, pos: pos)
+    } else {
+        local p = wp_skip_ws(bs, pos, end);
+        local b = if p < end { wp_byte(bs, p) } else { -1 };
+        local is_mul = b == 42;
+        local id_e = if p < end && wp_is_ident_start(b) { wp_read_ident_end(bs, p, end) } else { p };
+        local is_div = wp_match_lit3(bs, p, id_e, 100, 105, 118);
+        local is_mod = wp_match_lit3(bs, p, id_e, 109, 111, 100);
+        if is_mul || is_div || is_mod {
+            local next_p = if is_mul { p + 1 } else { id_e };
+            local rhs = wp_eval_factor(bs, next_p, end, vh, vv, fuel - 1);
+            if !rhs.ok {
+                rhs
+            } else {
+                local rv = rhs.val;
+                if is_mul {
+                    wp_eval_mul_tail(bs, rhs.pos, end, acc * rv, vh, vv, fuel - 1)
+                } else if rv == 0 {
+                    WpParseState(ok: false, err: wp_err_div_by_zero(), val: 0, pos: rhs.pos)
+                } else {
+                    local next_acc = if is_div {
+                        acc div rv else #divByZero -> 0
+                    } else {
+                        acc mod rv else #divByZero -> 0
+                    };
+                    wp_eval_mul_tail(bs, rhs.pos, end, next_acc, vh, vv, fuel - 1)
+                }
+            }
+        } else {
+            WpParseState(ok: true, err: wp_ok(), val: acc, pos: p)
+        }
+    };
+
+local wp_eval_factor(bs: Bytes, pos: int, end: int, vh: Vec(int), vv: Vec(int), fuel: int) -> WpParseState =
+    if fuel <= 0 {
+        WpParseState(ok: false, err: wp_err_malformed(), val: 0, pos: pos)
+    } else {
+        local p = wp_skip_ws(bs, pos, end);
+        if p >= end {
+            WpParseState(ok: false, err: wp_err_malformed(), val: 0, pos: p)
+        } else {
+            local b = wp_byte(bs, p);
+            if b == 45 {
+                local inner = wp_eval_factor(bs, p + 1, end, vh, vv, fuel - 1);
+                if !inner.ok { inner } else { WpParseState(ok: true, err: wp_ok(), val: -inner.val, pos: inner.pos) }
+            } else if b == 40 {
+                local inner = wp_eval_expr(bs, p + 1, end, vh, vv, fuel - 1);
+                if !inner.ok {
+                    inner
+                } else {
+                    local p2 = wp_skip_ws(bs, inner.pos, end);
+                    if p2 < end && wp_byte(bs, p2) == 41 {
+                        WpParseState(ok: true, err: wp_ok(), val: inner.val, pos: p2 + 1)
+                    } else {
+                        WpParseState(ok: false, err: wp_err_malformed(), val: 0, pos: p2)
+                    }
+                }
+            } else if wp_is_digit(b) {
+                local e2 = wp_read_int_end(bs, p, end);
+                WpParseState(ok: true, err: wp_ok(), val: wp_parse_num(bs, p, e2, 0), pos: e2)
+            } else if wp_is_ident_start(b) {
+                local e2 = wp_read_ident_end(bs, p, end);
+                if wp_is_impure_ident(bs, p, e2) {
+                    WpParseState(ok: false, err: wp_err_impure(), val: 0, pos: p)
+                } else {
+                    local key = wp_ident_hash(bs, p, e2);
+                    local lk = wp_lookup_var(vh, vv, key);
+                    if !lk.found {
+                        WpParseState(ok: false, err: wp_err_unbound_var(), val: 0, pos: p)
+                    } else {
+                        WpParseState(ok: true, err: wp_ok(), val: lk.val, pos: e2)
+                    }
+                }
+            } else {
+                WpParseState(ok: false, err: wp_err_malformed(), val: 0, pos: p)
+            }
+        }
+    };
+
+wp_eval_probe_slice(bs: Bytes, s: int, e: int, vh: Vec(int), vv: Vec(int)) -> WatchEvalResult =
+    if s < 0 || e <= s || e > bs.len {
+        WatchEvalResult(ok: false, err: wp_err_malformed(), value: 0, is_pure: false)
+    } else if !wp_check_expr_purity(bs, s, e) {
+        WatchEvalResult(ok: false, err: wp_err_impure(), value: 0, is_pure: false)
+    } else {
+        local st = wp_eval_expr(bs, s, e, vh, vv, 64);
+        if !st.ok {
+            WatchEvalResult(ok: false, err: st.err, value: 0, is_pure: st.err != wp_err_impure())
+        } else {
+            local rem = wp_skip_ws(bs, st.pos, e);
+            if rem != e {
+                WatchEvalResult(ok: false, err: wp_err_malformed(), value: 0, is_pure: true)
+            } else {
+                WatchEvalResult(ok: true, err: wp_ok(), value: st.val, is_pure: true)
+            }
+        }
+    };
+
+// --- 4. 1-Click CodeAction: `promote_watch_to_test_row` with `expect_hash` Precondition ---
+promote_watch_to_test_row(
+    src: Bytes,
+    probe_idx: int,
+    expect_hash: int,
+    vh: Vec(int),
+    vv: Vec(int),
+) -> PromoteTestAction = {
+    local scan = wp_scan_and_hash_prod(src);
+    if scan.prod_hash != expect_hash {
+        PromoteTestAction(ok: false, err: wp_err_hash_mismatch(), replace_line: -1, expect_hash: expect_hash, eval_value: 0, edit_digest: 0)
+    } else if probe_idx < 0 || probe_idx >= scan.probe_count {
+        PromoteTestAction(ok: false, err: wp_err_not_probe(), replace_line: -1, expect_hash: expect_hash, eval_value: 0, edit_digest: 0)
+    } else {
+        local s = wp_vget(scan.probe_starts, probe_idx, 0);
+        local e = wp_vget(scan.probe_ends, probe_idx, 0);
+        local ln = wp_vget(scan.probe_lines, probe_idx, -1);
+        local ev = wp_eval_probe_slice(src, s, e, vh, vv);
+        if !ev.ok {
+            PromoteTestAction(ok: false, err: ev.err, replace_line: ln, expect_hash: expect_hash, eval_value: 0, edit_digest: 0)
+        } else {
+            local expr_h = wp_ident_hash(src, s, e);
+            local dig = (expect_hash * 31 + expr_h * 17 + abs(ev.value) * 13 + ln * 7 + 19) mod 1000000007;
+            PromoteTestAction(
+                ok: true,
+                err: wp_ok(),
+                replace_line: ln,
+                expect_hash: expect_hash,
+                eval_value: ev.value,
+                edit_digest: dig,
+            )
+        }
+    }
+};
+
+// Linear O(N) batch watch-probe purity check + evaluation checksum for pinned PMU scaling.
+wp_eval_all_probes_checksum(src: Bytes, vh: Vec(int), vv: Vec(int)) -> int = {
+    local scan = wp_scan_and_hash_prod(src);
+    local st = loop i {
+        while i < scan.probe_count;
+        initial acc = scan.prod_hash mod 1000000007;
+        local s = wp_vget(scan.probe_starts, i, 0);
+        local e = wp_vget(scan.probe_ends, i, 0);
+        local ev = wp_eval_probe_slice(src, s, e, vh, vv);
+        acc' = if ev.ok {
+            (acc * 31 + abs(ev.value) + 7) mod 1000000007
+        } else {
+            (acc * 31 + abs(ev.err) + 3) mod 1000000007
+        };
+    };
+    st.acc + scan.probe_count + 1
+};

@@ -1,0 +1,345 @@
+// Self-hosted R9-01a Semantic Type-Directed Search (`zedc query --type`),
+// O(1) flat open-addressed `--by-hash` alpha-ZIR index, and O(N) `--duplicates`
+// alpha-equivalent declaration grouping in pure Zed (`design/06-01` §1.5).
+
+// --- Carrier Bitmasks (`0..=255`) ---
+sq_mask_int() -> int = 1;
+sq_mask_f64() -> int = 2;
+sq_mask_bool() -> int = 4;
+sq_mask_str() -> int = 8;
+sq_mask_bytes() -> int = 16;
+sq_mask_struct() -> int = 32;
+sq_mask_tuple() -> int = 64;
+sq_mask_fn() -> int = 128;
+sq_mask_any() -> int = 255;
+
+// --- Failure-Atom Bitmasks ---
+sq_fail_none() -> int = 0;
+sq_fail_not_found() -> int = 1;
+sq_fail_div_zero() -> int = 2;
+sq_fail_oob() -> int = 4;
+sq_fail_io() -> int = 8;
+
+struct DeclSig {
+    decl_id: int,
+    alpha_hash: int,
+    arg_count: int,
+    arg0_mask: int,
+    arg1_mask: int,
+    ret_mask: int,
+    arg0_unit: int,
+    arg1_unit: int,
+    ret_unit: int,
+    fail_mask: int,
+    is_pure: bool,
+    writes_ext: bool,
+}
+
+struct QuerySig {
+    arg_count: int,
+    arg0_mask: int,
+    arg1_mask: int,
+    ret_mask: int,
+    arg0_unit: int,
+    arg1_unit: int,
+    ret_unit: int,
+    fail_mask: int,
+    require_pure: bool,
+    require_no_writes: bool,
+}
+
+struct AlphaHashIndex {
+    ok: bool,
+    cap: int,
+    mask: int,
+    count: int,
+    slots_hash: Vec(int),
+    slots_head: Vec(int),
+    slots_count: Vec(int),
+    decl_ids: Vec(int),
+    next_idx: Vec(int),
+}
+
+struct DupReport {
+    ok: bool,
+    total_decls: int,
+    duplicate_groups: int,
+    duplicate_decls: int,
+    group_hashes: Vec(int),
+    group_counts: Vec(int),
+}
+
+local sq_vget(xs: Vec(int), i: int, dflt: int) -> int =
+    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
+
+local sq_vset(xs: Vec(int), i: int, v: int) -> Vec(int) =
+    if i < 0 || i >= xs.len { xs } else { xs.set(i, v) else #outOfBounds -> xs };
+
+local sq_vfill(n: int, v: int) -> Vec(int) =
+    loop i {
+        while i < n;
+        initial out: Vec(int) = [];
+        out' = out.push(v);
+    }.out;
+
+local sq_byte(bs: Bytes, i: int) -> int =
+    if i < 0 || i >= bs.len { -1 } else { bs.get(i) else #outOfBounds -> -1 };
+
+local sq_is_space(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+local sq_is_id_start(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+local sq_is_id_char(b: int) -> bool = sq_is_id_start(b) || (b >= 48 && b <= 57);
+
+// --- 1. Parameter-Name-Invariant Set-Theoretic Subtyping (`F <: Q`) ---
+// Contravariant in parameters (`Q.arg_i <: F.arg_i`), covariant in return (`F.ret <: Q.ret`)
+// and failure atoms (`F.fail <= Q.fail`), exact physical unit matching, and effect filters.
+local sq_valid_mask(m: int) -> bool = m >= 0 && m <= sq_mask_any();
+
+sq_sig_matches_query(d: DeclSig, q: QuerySig) -> bool =
+    if d.arg_count != q.arg_count || d.arg_count < 0 || d.arg_count > 2 {
+        false
+    } else if !sq_valid_mask(d.arg0_mask)
+        || !sq_valid_mask(d.arg1_mask)
+        || !sq_valid_mask(d.ret_mask)
+        || !sq_valid_mask(q.arg0_mask)
+        || !sq_valid_mask(q.arg1_mask)
+        || !sq_valid_mask(q.ret_mask)
+        || d.fail_mask < 0
+        || q.fail_mask < 0
+    {
+        false
+    } else if q.require_pure && !d.is_pure {
+        false
+    } else if q.require_no_writes && d.writes_ext {
+        false
+    } else {
+        local a0_ok = q.arg_count < 1
+            || (bitAnd(q.arg0_mask, d.arg0_mask) == q.arg0_mask && d.arg0_unit == q.arg0_unit);
+        local a1_ok = q.arg_count < 2
+            || (bitAnd(q.arg1_mask, d.arg1_mask) == q.arg1_mask && d.arg1_unit == q.arg1_unit);
+        local ret_ok = bitAnd(d.ret_mask, q.ret_mask) == d.ret_mask && d.ret_unit == q.ret_unit;
+        local fail_ok = bitAnd(d.fail_mask, q.fail_mask) == d.fail_mask;
+        a0_ok && a1_ok && ret_ok && fail_ok
+    };
+
+sq_search_by_type(decls: Vec(DeclSig), q: QuerySig) -> Vec(int) =
+    loop i {
+        while i < decls.len;
+        initial hits: Vec(int) = [];
+        local d = decls[i] else #outOfBounds -> DeclSig(decl_id: -1, alpha_hash: 0, arg_count: -1, arg0_mask: 0, arg1_mask: 0, ret_mask: 0, arg0_unit: 0, arg1_unit: 0, ret_unit: 0, fail_mask: 0, is_pure: false, writes_ext: true);
+        hits' = if d.decl_id >= 0 && sq_sig_matches_query(d, q) { hits.push(d.decl_id) } else { hits };
+    }.hits;
+
+// --- 2. Alpha-Normalizing Expression Hasher (Parameter-Name & Whitespace Invariant) ---
+sq_token_hash(bs: Bytes, s: int, e: int) -> int =
+    loop k {
+        while k < e - s;
+        initial h = 5381;
+        h' = (h * 33 + sq_byte(bs, s + k)) mod 1000000007;
+    }.h;
+
+local sq_skip_line_comment(bs: Bytes, pos: int, n: int) -> int =
+    if pos >= n || sq_byte(bs, pos) == 10 { pos } else { sq_skip_line_comment(bs, pos + 1, n) };
+
+local sq_read_id_end(bs: Bytes, pos: int, n: int) -> int =
+    if pos >= n || !sq_is_id_char(sq_byte(bs, pos)) { pos } else { sq_read_id_end(bs, pos + 1, n) };
+
+local sq_is_digit(b: int) -> bool = b >= 48 && b <= 57;
+
+local sq_read_num_end(bs: Bytes, pos: int, n: int) -> int =
+    if pos >= n || !sq_is_digit(sq_byte(bs, pos)) { pos } else { sq_read_num_end(bs, pos + 1, n) };
+
+local sq_alpha_hash_tail(bs: Bytes, pos: int, n: int, p0_h: int, p1_h: int, acc: int) -> int =
+    if pos >= n {
+        acc
+    } else {
+        local b = sq_byte(bs, pos);
+        if sq_is_space(b) {
+            sq_alpha_hash_tail(bs, pos + 1, n, p0_h, p1_h, acc)
+        } else if b == 47 && pos + 1 < n && sq_byte(bs, pos + 1) == 47 {
+            sq_alpha_hash_tail(bs, sq_skip_line_comment(bs, pos + 2, n), n, p0_h, p1_h, acc)
+        } else if sq_is_id_start(b) {
+            local e = sq_read_id_end(bs, pos, n);
+            local th = sq_token_hash(bs, pos, e);
+            local canon = if th == p0_h {
+                1000001
+            } else if th == p1_h {
+                1000002
+            } else {
+                th
+            };
+            sq_alpha_hash_tail(bs, e, n, p0_h, p1_h, (acc * 131 + canon + 19) mod 1000000007)
+        } else if sq_is_digit(b) {
+            local e = sq_read_num_end(bs, pos, n);
+            local nh = sq_token_hash(bs, pos, e);
+            sq_alpha_hash_tail(bs, e, n, p0_h, p1_h, (acc * 131 + nh + 2000003) mod 1000000007)
+        } else {
+            sq_alpha_hash_tail(bs, pos + 1, n, p0_h, p1_h, (acc * 131 + b + 37) mod 1000000007)
+        }
+    };
+
+sq_alpha_hash_expr(bs: Bytes, p0_h: int, p1_h: int) -> int =
+    sq_alpha_hash_tail(bs, 0, bs.len, p0_h, p1_h, 2166136261);
+
+// --- 3. O(1) Flat Open-Addressed `--by-hash` Content-Addressed Index ---
+local sq_next_pow2_cap(need: int, cur: int, fuel: int) -> int =
+    if fuel <= 0 || cur >= need { cur } else { sq_next_pow2_cap(need, cur * 2, fuel - 1) };
+
+local sq_slot_start(h: int, mask: int) -> int = {
+    local norm = abs(h) mod 1000000007;
+    local mixed = bitXor(norm, shr(norm, 11)) * 1140071481;
+    bitAnd(mixed, mask)
+};
+
+local sq_probe_find_slot(slots_hash: Vec(int), target: int, pos: int, mask: int, fuel: int) -> int =
+    if fuel <= 0 {
+        -1
+    } else {
+        local sh = sq_vget(slots_hash, pos, -1);
+        if sh == -1 {
+            -1
+        } else if sh == target {
+            pos
+        } else {
+            sq_probe_find_slot(slots_hash, target, bitAnd(pos + 1, mask), mask, fuel - 1)
+        }
+    };
+
+local sq_probe_insert_slot(slots_hash: Vec(int), key: int, pos: int, mask: int, fuel: int) -> int =
+    if fuel <= 0 {
+        -1
+    } else {
+        local sh = sq_vget(slots_hash, pos, -1);
+        if sh == -1 || sh == key {
+            pos
+        } else {
+            sq_probe_insert_slot(slots_hash, key, bitAnd(pos + 1, mask), mask, fuel - 1)
+        }
+    };
+
+// Builds flat open-addressed alpha-hash index in O(N) (load factor <= 0.5, sentinel -1).
+sq_build_hash_index(decl_ids: Vec(int), alpha_hashes: Vec(int)) -> AlphaHashIndex =
+    if decl_ids.len != alpha_hashes.len {
+        AlphaHashIndex(ok: false, cap: 0, mask: 0, count: 0, slots_hash: [], slots_head: [], slots_count: [], decl_ids: [], next_idx: [])
+    } else {
+        local n = decl_ids.len;
+        local cap = sq_next_pow2_cap(if n * 2 < 8 { 8 } else { n * 2 }, 8, 24);
+        local mask = cap - 1;
+        local st = loop i {
+            while i < n;
+            initial err = false;
+            initial s_hash = sq_vfill(cap, -1);
+            initial s_head = sq_vfill(cap, -1);
+            initial s_cnt = sq_vfill(cap, 0);
+            initial nxt = sq_vfill(n, -1);
+            local h = sq_vget(alpha_hashes, i, -1);
+            local bad_h = h < 0;
+            local slot = if err || bad_h {
+                -1
+            } else {
+                sq_probe_insert_slot(s_hash, h, sq_slot_start(h, mask), mask, cap)
+            };
+            local ok_step = !err && !bad_h && slot >= 0;
+            local prev_head = if ok_step { sq_vget(s_head, slot, -1) } else { -1 };
+            local prev_cnt = if ok_step { sq_vget(s_cnt, slot, 0) } else { 0 };
+            err' = !ok_step;
+            s_hash' = if ok_step { sq_vset(s_hash, slot, h) } else { s_hash };
+            s_head' = if ok_step { sq_vset(s_head, slot, i) } else { s_head };
+            s_cnt' = if ok_step { sq_vset(s_cnt, slot, prev_cnt + 1) } else { s_cnt };
+            nxt' = if ok_step { sq_vset(nxt, i, prev_head) } else { nxt };
+        };
+        if st.err {
+            AlphaHashIndex(ok: false, cap: 0, mask: 0, count: 0, slots_hash: [], slots_head: [], slots_count: [], decl_ids: [], next_idx: [])
+        } else {
+            AlphaHashIndex(
+                ok: true,
+                cap: cap,
+                mask: mask,
+                count: n,
+                slots_hash: st.s_hash,
+                slots_head: st.s_head,
+                slots_count: st.s_cnt,
+                decl_ids: decl_ids,
+                next_idx: st.nxt,
+            )
+        }
+    };
+
+// Zero-allocation O(1) `--by-hash` scalar probe for pinned PMU scaling (`> 0` on hit).
+sq_lookup_by_hash_scalar(idx: AlphaHashIndex, target_hash: int) -> int =
+    if !idx.ok || target_hash < 0 || idx.cap <= 0 {
+        0
+    } else {
+        local slot = sq_probe_find_slot(idx.slots_hash, target_hash, sq_slot_start(target_hash, idx.mask), idx.mask, idx.cap);
+        if slot < 0 {
+            0
+        } else {
+            local head = sq_vget(idx.slots_head, slot, -1);
+            local cnt = sq_vget(idx.slots_count, slot, 0);
+            local first_id = sq_vget(idx.decl_ids, head, 0);
+            cnt * 100000 + first_id + 1
+        }
+    };
+
+local sq_collect_chain(decl_ids: Vec(int), next_idx: Vec(int), cur: int, acc: Vec(int), fuel: int) -> Vec(int) =
+    if fuel <= 0 || cur < 0 {
+        acc
+    } else {
+        local did = sq_vget(decl_ids, cur, -1);
+        local nxt = sq_vget(next_idx, cur, -1);
+        sq_collect_chain(decl_ids, next_idx, nxt, acc.push(did), fuel - 1)
+    };
+
+// Full `--by-hash` lookup returning every matching declaration ID across the workspace.
+sq_lookup_by_hash_all(idx: AlphaHashIndex, target_hash: int) -> Vec(int) =
+    if !idx.ok || target_hash < 0 || idx.cap <= 0 {
+        []
+    } else {
+        local slot = sq_probe_find_slot(idx.slots_hash, target_hash, sq_slot_start(target_hash, idx.mask), idx.mask, idx.cap);
+        if slot < 0 {
+            []
+        } else {
+            sq_collect_chain(idx.decl_ids, idx.next_idx, sq_vget(idx.slots_head, slot, -1), [], idx.count + 1)
+        }
+    };
+
+// --- 4. Linear O(N) `--duplicates` Alpha-Hash Grouping ---
+sq_find_duplicates(decl_ids: Vec(int), alpha_hashes: Vec(int)) -> DupReport = {
+    local idx = sq_build_hash_index(decl_ids, alpha_hashes);
+    if !idx.ok {
+        DupReport(ok: false, total_decls: 0, duplicate_groups: 0, duplicate_decls: 0, group_hashes: [], group_counts: [])
+    } else {
+        local st = loop s {
+            while s < idx.cap;
+            initial g_hashes: Vec(int) = [];
+            initial g_counts: Vec(int) = [];
+            initial dup_decls = 0;
+            local cnt = sq_vget(idx.slots_count, s, 0);
+            local is_dup = cnt >= 2;
+            local h = sq_vget(idx.slots_hash, s, -1);
+            g_hashes' = if is_dup { g_hashes.push(h) } else { g_hashes };
+            g_counts' = if is_dup { g_counts.push(cnt) } else { g_counts };
+            dup_decls' = if is_dup { dup_decls + cnt } else { dup_decls };
+        };
+        DupReport(
+            ok: true,
+            total_decls: idx.count,
+            duplicate_groups: st.g_hashes.len,
+            duplicate_decls: st.dup_decls,
+            group_hashes: st.g_hashes,
+            group_counts: st.g_counts,
+        )
+    }
+};
+
+// Deterministic O(N) AlphaHashIndex fixture builder for tests & pinned PMU scaling.
+sq_build_synthetic_hash_index(n: int) -> AlphaHashIndex = {
+    local st = loop i {
+        while i < n;
+        initial ids: Vec(int) = [];
+        initial hs: Vec(int) = [];
+        ids' = ids.push(i + 1);
+        // Every 8th pair shares an alpha hash to exercise duplicate chains cleanly.
+        hs' = hs.push(if (i mod 8) == 7 { ((i - 1) * 26544357 + 17) mod 1000000007 } else { (i * 26544357 + 17) mod 1000000007 });
+    };
+    sq_build_hash_index(st.ids, st.hs)
+};

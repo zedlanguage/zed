@@ -1,0 +1,163 @@
+// Self-hosted R9-01a LSP Feature Handlers Facade in pure Zed (`zed/tooling/lsp_handlers.zed`).
+// Assembles cleanly on top of its four standalone submodules in topological order:
+//   1. `zed/tooling/lsp_handlers/hover_inlay.zed`    — O(log N) hover, inlay hints, diag sync
+//   2. `zed/tooling/lsp_handlers/tokens_nav.zed`     — O(log N) definition, semanticTokens delta
+//   3. `zed/tooling/lsp_handlers/watch_probes.zed`   — pure `//> expr` watch probes & promote-to-test
+//   4. `zed/tooling/lsp_handlers/semantic_query.zed` — `--type`, O(1) `--by-hash`, O(N) `--duplicates`
+
+struct LspFeatureSessionSummary {
+    ok: bool,
+    hover_ty: int,
+    hover_unit: int,
+    hover_facets: int,
+    def_file: int,
+    def_line: int,
+    inlay_count: int,
+    sem_tokens_valid: bool,
+    watch_eval_val: int,
+    promote_ok: bool,
+    type_hits: int,
+    hash_hits: int,
+    dup_groups: int,
+}
+
+struct LhBatchFixture {
+    lines: Vec(int),
+    cols: Vec(int),
+    lens: Vec(int),
+    kinds: Vec(int),
+    mods: Vec(int),
+    decl_ids: Vec(int),
+    alpha_hashes: Vec(int),
+}
+
+// End-to-end LSP feature session exercising all handlers in one deterministic pass.
+lsp_run_feature_session(
+    spans: SpanFactIndex,
+    defs: DefIndex,
+    tok_lines: Vec(int),
+    tok_cols: Vec(int),
+    tok_lens: Vec(int),
+    tok_kinds: Vec(int),
+    tok_mods: Vec(int),
+    src_with_watch: Bytes,
+    var_hashes: Vec(int),
+    var_vals: Vec(int),
+    decls: Vec(DeclSig),
+    query_sig: QuerySig,
+    decl_ids: Vec(int),
+    alpha_hashes: Vec(int),
+    target_hash: int,
+) -> LspFeatureSessionSummary = {
+    local hov = lsp_handle_hover(spans, spans.file_id, 12);
+    local def = lsp_handle_definition(defs, defs.file_id, 12);
+    local inl = lsp_collect_inlay_hints(spans, 0, 100);
+    local sem = lsp_encode_semantic_tokens(tok_lines, tok_cols, tok_lens, tok_kinds, tok_mods);
+    local sem_ok = sem.ok && lsp_verify_semantic_token_stream(sem.data);
+    local scan = wp_scan_and_hash_prod(src_with_watch);
+    local act = promote_watch_to_test_row(src_with_watch, 0, scan.prod_hash, var_hashes, var_vals);
+    local thits = sq_search_by_type(decls, query_sig);
+    local hidx = sq_build_hash_index(decl_ids, alpha_hashes);
+    local hhits = sq_lookup_by_hash_all(hidx, target_hash);
+    local dups = sq_find_duplicates(decl_ids, alpha_hashes);
+    LspFeatureSessionSummary(
+        ok: hov.ok && def.ok && inl.ok && sem_ok && act.ok && hidx.ok && dups.ok,
+        hover_ty: hov.ty_tag,
+        hover_unit: hov.unit_id,
+        hover_facets: hov.facet_mask,
+        def_file: def.file_id,
+        def_line: def.line,
+        inlay_count: inl.hint_count,
+        sem_tokens_valid: sem_ok,
+        watch_eval_val: act.eval_value,
+        promote_ok: act.ok,
+        type_hits: thits.len,
+        hash_hits: hhits.len,
+        dup_groups: dups.duplicate_groups,
+    )
+};
+
+// Pre-builds semantic-token & alpha-hash input fixture OUTSIDE measured scaling closures.
+lh_build_batch_fixture(n: int) -> LhBatchFixture = {
+    local gen = loop i {
+        while i < n;
+        initial lines: Vec(int) = [];
+        initial cols: Vec(int) = [];
+        initial lens: Vec(int) = [];
+        initial kinds: Vec(int) = [];
+        initial mods: Vec(int) = [];
+        initial dids: Vec(int) = [];
+        initial ahs: Vec(int) = [];
+        lines' = lines.push(i div 4);
+        cols' = cols.push((i mod 4) * 10);
+        lens' = lens.push(5);
+        kinds' = kinds.push(i mod 12);
+        mods' = mods.push(i mod 16);
+        dids' = dids.push(i + 1);
+        ahs' = ahs.push(if (i mod 4) == 3 { ((i - 1) * 13154239 + 7) mod 1000000007 } else { (i * 13154239 + 7) mod 1000000007 });
+    };
+    LhBatchFixture(
+        lines: gen.lines,
+        cols: gen.cols,
+        lens: gen.lens,
+        kinds: gen.kinds,
+        mods: gen.mods,
+        decl_ids: gen.dids,
+        alpha_hashes: gen.ahs,
+    )
+};
+
+// --- Pinned Hardware-PMU Scaling Drivers (ALL return strictly > 0 on valid runs) ---
+
+// 1. Linear O(N) semantic token delta encoding + stream verify + `--duplicates` alpha-hash grouping.
+lh_bench_tokens_and_dups_linear(fix: LhBatchFixture) -> int = {
+    local sem = lsp_encode_semantic_tokens(fix.lines, fix.cols, fix.lens, fix.kinds, fix.mods);
+    local ok_s = sem.ok && lsp_verify_semantic_token_stream(sem.data);
+    local dups = sq_find_duplicates(fix.decl_ids, fix.alpha_hashes);
+    if !ok_s || !dups.ok {
+        -1
+    } else {
+        sem.data.len + dups.duplicate_groups * 17 + dups.duplicate_decls + 1
+    }
+};
+
+// 2. Linear O(N) batch watch-probe purity check + deterministic evaluation.
+lh_bench_watch_probes_linear(src: Bytes, vh: Vec(int), vv: Vec(int)) -> int =
+    wp_eval_all_probes_checksum(src, vh, vv);
+
+// 3. Strictly O(1), zero-allocation `--by-hash` flat index probe (`rem = 256` fixed queries).
+local lh_by_hash_tail(idx: AlphaHashIndex, n: int[1..], rem: int, seed: int, acc: int) -> int =
+    if rem <= 0 {
+        acc
+    } else {
+        local slot_i = abs(seed + rem * 17) mod n;
+        local target_h = (slot_i * 26544357 + 17) mod 1000000007;
+        local hit = sq_lookup_by_hash_scalar(idx, target_h);
+        lh_by_hash_tail(idx, n, rem - 1, seed, (acc + hit + 1) mod 1000000007)
+    };
+
+lh_bench_by_hash_o1_zero_alloc(idx: AlphaHashIndex, seed: int) -> int = {
+    local n = idx.count;
+    if !idx.ok || n <= 0 { -1 } else { lh_by_hash_tail(idx, n, 256, seed, 1) }
+};
+
+// 4. Strictly O(log N), zero-allocation span binary-search hover + definition probe (`rem = 256`).
+local lh_hover_def_tail(spans: SpanFactIndex, defs: DefIndex, n: int[1..], rem: int, seed: int, acc: int) -> int =
+    if rem <= 0 {
+        acc
+    } else {
+        local k = abs(seed + rem * 31) mod n;
+        local pos = k * 10 + 2;
+        local h = hov_query_scalar(spans, pos);
+        local d = def_query_scalar(defs, pos);
+        lh_hover_def_tail(spans, defs, n, rem - 1, seed, (acc + h + d + 1) mod 1000000007)
+    };
+
+lh_bench_hover_def_ologn_zero_alloc(spans: SpanFactIndex, defs: DefIndex, seed: int) -> int = {
+    local n = spans.start_off.len;
+    if n <= 0 || defs.ref_start.len != n {
+        -1
+    } else {
+        lh_hover_def_tail(spans, defs, n, 256, seed, 1)
+    }
+};
