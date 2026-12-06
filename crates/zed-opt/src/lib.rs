@@ -28,6 +28,8 @@ mod fold_plan_zir_map;
 pub mod fuse;
 /// 28-law algebraic RVSDG rewrite engine with `zed-verify` certificate emission.
 pub mod laws;
+/// Newtonian semiring fixpoint acceleration and selective-superior best-first solvers (`R7-02a/cost-extract`).
+pub mod newton_fix;
 #[cfg(test)]
 mod r3_cov_opt2_tests;
 #[cfg(test)]
@@ -59,15 +61,16 @@ pub use converge::{
     optimize_r4_converged, verify_converge_cert,
 };
 pub use egraph::{
-    AcyclicityReport, BackoffScheduler, CanonicalDigests, ConstLattice, ConstPat,
-    DEFAULT_MAX_PAT_NODES, EAcOp, EBinOp, EClassId, EGRAPH_HASH_DOMAIN, EGraph, EGraphError,
-    EGraphIndex, EGraphLimits, EGraphRewriteRule, ENode, ENodeId, EPat, EPatBuilder, EPatNode,
-    EUnaryOp, EmatchConfig, EmatchError, EmatchHit, EmatchInst, EmatchProgram, MergeReason, OpSym,
+    AcyclicityReport, BackoffScheduler, CanonicalDigests, ConstLattice, ConstPat, CostModel,
+    DEFAULT_MAX_PAT_NODES, DefaultCostModel, EAcOp, EBinOp, EClassId, EGRAPH_HASH_DOMAIN, EGraph,
+    EGraphError, EGraphIndex, EGraphLimits, EGraphRewriteRule, ENode, ENodeId, EPat, EPatBuilder,
+    EPatNode, EUnaryOp, EmatchConfig, EmatchError, EmatchHit, EmatchInst, EmatchProgram,
+    ExtractConfig, ExtractError, ExtractedDag, ExtractedId, ExtractedNode, MergeReason, OpSym,
     PatId, PatVar, PositionKey, ProofEdge, ProofEdgeId, ProofLawFlag, ProofLawSet, ProofStep,
     RebuildStats, RewriteSafety, RuleAdmissionError, RuleGuard, SaturationError, SaturationReport,
     SaturationStopReason, SchedulerConfig, SecretViolationKind, check_weak_term_acyclicity,
-    compute_canonical_digests, distributive_rule, run_ematch, run_ematch_indexed,
-    standard_algebraic_rules,
+    compute_canonical_digests, distributive_rule, extract_acyclic, extract_dag_aware, run_ematch,
+    run_ematch_indexed, standard_algebraic_rules, verify_extracted_dag_acyclic,
 };
 pub use fold_plan::{
     AccumulatorSide, AlgebraicProps, Determinism, FoldCarrier, FoldIdentity, FoldPlan,
@@ -91,6 +94,12 @@ pub use fuse::{
 pub use laws::{
     LawConfig, LawPassResult, LawStats, LawWitness, LawWitnessDetail, OptLevel, PortCommutativity,
     apply_law, optimize_laws,
+};
+pub use newton_fix::{
+    BitsetSemiring, BoolSemiring, IdempotentSemiring, MinMaxBottleneck, NewtonConfig, NewtonError,
+    NewtonReport, PolyExpr, PolySystem, PolyTerm, PolyVar, SelectiveSuperiorSemiring, TropicalI64,
+    TropicalU64, TropicalWeighted, kleene_star_matrix, solve_kleene_naive, solve_newton,
+    solve_selective_superior,
 };
 pub use rec_fuse::{
     RecFuseChainSpec, RecFuseConfig, RecFuseError, RecFuseEvalResult, RecFuseEvalStats,

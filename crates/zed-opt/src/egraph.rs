@@ -28,6 +28,8 @@ pub mod core;
 /// Compiled bytecode pattern e-matcher with iterative explicit-stack VM.
 pub mod ematch;
 mod ematch_vm;
+/// Cost-guided acyclic and DAG-sharing e-graph extraction (`R7-02a/cost-extract`).
+pub mod extract;
 mod fold;
 /// Framed BLAKE3 content-addressed canonical class and graph digests.
 pub mod hash;
@@ -53,6 +55,10 @@ pub use core::EGraph;
 pub use ematch::{
     ConstPat, EGraphIndex, EmatchConfig, EmatchHit, EmatchInst, EmatchProgram, run_ematch,
     run_ematch_indexed,
+};
+pub use extract::{
+    CostModel, DefaultCostModel, ExtractConfig, ExtractError, ExtractedDag, ExtractedId,
+    ExtractedNode, extract_acyclic, extract_dag_aware, verify_extracted_dag_acyclic,
 };
 pub use hash::{CanonicalDigests, EGRAPH_HASH_DOMAIN, compute_canonical_digests};
 pub use node::{
