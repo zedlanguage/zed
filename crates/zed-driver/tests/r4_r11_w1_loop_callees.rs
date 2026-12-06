@@ -165,8 +165,8 @@ main() -> int = f(2) else #fuelExhausted -> -1;
 }
 
 /// Covers recursive calls inside `Stmt::Until`, `Stmt::Initial`,
-/// `Stmt::IndexedDef` (keys + body + `with` boundary), `Expr::For` (generator
-/// iter + `where` guard + body), and `Expr::Annotated` across all 4 engines.
+/// `Decl::IndexedDef` (keys + body + `with` boundary), and `Expr::For`
+/// (generator iter + `where` guard + body) across all 4 engines.
 #[test]
 fn r4_r11_u3_recursive_calls_in_until_initial_indexed_def_and_for_4way() -> TestRes {
     let cases = [

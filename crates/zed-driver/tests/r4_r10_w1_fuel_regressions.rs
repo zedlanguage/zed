@@ -727,3 +727,95 @@ main() -> int =
     );
     Ok(())
 }
+
+/// `R4-R12` (`#1077` for the `FuelRcLedger::push_scope` / `pop_scope` pair in
+/// `emit_par_bool_full_scan`): tracked full-scan branch words must stop being
+/// tracked once `zed_rt_par_bool_combine_full_scan` (or the unboxed-bool fold)
+/// has consumed them, and a nested full scan must not truncate the tracking
+/// of its enclosing full scan. Removing the `pop_scope` after the combine call
+/// double-releases in `completes_then_rec_exhaust`; removing the `push_scope`
+/// leaks 3 objects in `nested_two_payloads_theta_exhaust`; removing the
+/// `pop_scope` on the unboxed-bool path breaks `unboxed_in_branch_then_exhaust`.
+#[test]
+fn r4_r12_u1_full_scan_ledger_scope_released_after_combine() -> TestRes {
+    let completes_then_rec_exhaust = r#"
+@cryptosafe
+@fuel(2) f(n: int, s: bool with taint(#secret)) -> bool | #badVec([int]) | #fuelExhausted =
+    if n <= 0 { s } else {
+        local a = (#badVec([n, n + 1, n + 2]) &&& s);
+        local b = f(n - 1, s);
+        a &&& b
+    };
+main() -> (int, int) = (
+    match (f(1, true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+        true -> 1,
+        false -> 0,
+        k -> k,
+    },
+    match (f(5, true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+        true -> 1,
+        false -> 0,
+        k -> k,
+    },
+);
+"#;
+    let nested_two_payloads_theta_exhaust = r#"
+@cryptosafe
+@fuel(2) g(s: bool with taint(#secret)) -> bool | #badVec([int]) | #fuelExhausted =
+    (#badVec([1, 2, 3]) &&& (#badVec([4, 5]) &&& s) &&& ({
+        local r = loop i { while i < 10; initial acc = 0; acc' = acc + i; };
+        r.acc >= 0
+    }));
+main() -> int = match (g(true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+    true -> 1,
+    false -> 0,
+    k -> k,
+};
+"#;
+    let unboxed_in_branch_then_exhaust = r#"
+@cryptosafe
+@fuel(2) f(n: int, s: bool with taint(#secret)) -> bool | #fuelExhausted =
+    if n <= 0 { s } else {
+        local live = [n, n + 1];
+        local q = if n > 1 { local tmp = [n, n]; (s &&& !s) ||| (tmp.len > 5) } else { s };
+        local r = f(n - 1, s);
+        (q ||| r) &&& (live.len > 0)
+    };
+main() -> (int, int) = (
+    if (f(1, true) else #fuelExhausted -> false) { 1 } else { 0 },
+    if (f(5, true) else #fuelExhausted -> false) { 1 } else { 0 },
+);
+"#;
+
+    for (tag, src, want) in [
+        (
+            "u1_full_scan_completes_then_rec_exhaust",
+            completes_then_rec_exhaust,
+            "tuple:(int:3,int:-1)",
+        ),
+        (
+            "u1_full_scan_nested_two_payloads_theta_exhaust",
+            nested_two_payloads_theta_exhaust,
+            "int:-1",
+        ),
+        (
+            "u1_full_scan_unboxed_in_branch_then_exhaust",
+            unboxed_in_branch_then_exhaust,
+            "tuple:(int:1,int:0)",
+        ),
+    ] {
+        let unit = assert_4way(tag, src, want)?;
+        let elab = unit.elaborated().ok_or("missing elaborated ZIR")?;
+        assert!(
+            elab.module.nodes.as_slice().iter().any(|n| matches!(
+                n.kind,
+                NodeKind::ParBool {
+                    full_scan: true,
+                    ..
+                }
+            )),
+            "{tag}: expected elaborated ZIR to contain NodeKind::ParBool {{ full_scan: true }}"
+        );
+    }
+    Ok(())
+}
