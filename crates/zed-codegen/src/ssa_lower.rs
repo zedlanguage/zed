@@ -459,7 +459,7 @@ fn lower_node_kind<M: Module>(
         } => emit_direct_apply(fl, nid, fid, inputs, outputs),
         NodeKind::Apply {
             target: ApplyTarget::Indirect,
-        } => emit_indirect_apply(fl, inputs, first_repr).map(|v| vec![v]),
+        } => emit_indirect_apply(fl, nid, inputs, outputs, first_repr).map(|v| vec![v]),
         NodeKind::Gamma { branches } => {
             if outputs.is_empty() {
                 emit_gamma_outcome(fl, Some(nid), branches, inputs, outputs, opt, false)

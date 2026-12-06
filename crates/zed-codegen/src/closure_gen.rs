@@ -141,7 +141,9 @@ pub fn emit_lambda_alloc<M: Module>(
 /// Lowers `ApplyTarget::Indirect` via `zed_rt_closure_fn_ptr` + Cranelift `call_indirect`.
 pub fn emit_indirect_apply<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
     inputs: &[ValueId],
+    outputs: &[ValueId],
     out_repr: ValRepr,
 ) -> Result<SsaVal, CodegenError> {
     let (&clo_vid, arg_vids) = crate::need(inputs.split_first(), "indirect apply missing callee")?;
@@ -189,7 +191,9 @@ pub fn emit_indirect_apply<M: Module>(
     fl.builder.seal_block(merge_blk);
     let mparams = fl.builder.block_params(merge_blk);
     let (mt, mp) = (mparams[0], mparams[1]);
-    Ok(unbox_from_word(&mut fl.builder, out_repr, mt, mp))
+    let res = unbox_from_word(&mut fl.builder, out_repr, mt, mp);
+    crate::ssa_lower_fuel::emit_post_non_scc_fuel_check(fl, nid, None, outputs, &[res]);
+    Ok(res)
 }
 
 fn emit_indirect_bad_callee<M: Module>(

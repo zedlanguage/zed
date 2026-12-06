@@ -44,7 +44,9 @@ impl FuelSccPlan {
                                 } if callee.index() < n => {
                                     gb.add_edge(src, DsNodeId(callee.0));
                                 }
-                                NodeKind::Lambda { .. } => {}
+                                NodeKind::Lambda { body, .. } => {
+                                    reg_work.push(body);
+                                }
                                 kind => {
                                     child_buf.clear();
                                     push_child_regions(zir, kind, &mut child_buf);
@@ -78,6 +80,12 @@ impl FuelSccPlan {
             }
         }
         Self { effective, scc_of }
+    }
+
+    /// Returns the dense SCC ID assigned to `fid`.
+    #[must_use]
+    pub(crate) fn scc_id_of(&self, fid: FuncId) -> u32 {
+        self.scc_of.get(&fid).copied().unwrap_or(fid.0)
     }
 
     /// Returns `true` when `caller` and `callee` belong to the same fueled SCC

@@ -232,16 +232,19 @@ fn decide_ending_verdict(
 ) -> EndingVerdict {
     if let (Some(fuel), Some(atom)) = (member.annots.fuel, member.annots.fuel_exhaust_atom) {
         if member.analysis.has_fuel_op_in_closure {
-            let span = member.annots.fuel_span.unwrap_or(member.sig.span);
-            env.push_diag(
-                DiagDoc::error(
-                    E_INVALID_FUEL,
-                    span,
-                    "`loop`, `for`, `.patch`, or `.splice` inside a nested closure or local function cannot share an enclosing `@fuel(n)` budget",
-                )
-                .with_note(
-                    "hoist the fueled computation into a top-level `@fuel` function or place it directly in the fueled body",
-                ),
+            emit_invalid_fuel_diag(
+                env,
+                member,
+                "`loop`, `for`, `.patch`, or `.splice` inside a nested closure or local function cannot share an enclosing `@fuel(n)` budget",
+                "hoist the fueled computation into a top-level `@fuel` function or place it directly in the fueled body",
+            );
+        }
+        if member.analysis.local_rec_cycle.is_some() {
+            emit_invalid_fuel_diag(
+                env,
+                member,
+                "recursive local function cannot share an enclosing `@fuel(n)` budget",
+                "hoist the recursive local function into a top-level `@fuel` function",
             );
         }
         let consumes_fuel = is_recursive_scc
@@ -275,6 +278,11 @@ fn decide_ending_verdict(
         Some(Err(witness)) => EndingVerdict::Unproved(witness.clone()),
         None => EndingVerdict::AlwaysEnds(TerminationProofKind::Acyclic),
     }
+}
+
+fn emit_invalid_fuel_diag(env: &mut TypeEnv, member: &SccMemberData<'_>, msg: &str, note: &str) {
+    let span = member.annots.fuel_span.unwrap_or(member.sig.span);
+    env.push_diag(DiagDoc::error(E_INVALID_FUEL, span, msg).with_note(note));
 }
 
 fn check_non_total_prerequisites(

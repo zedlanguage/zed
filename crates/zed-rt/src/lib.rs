@@ -22,6 +22,7 @@
 
 pub mod abi;
 pub mod abi_collections;
+pub mod abi_fuel;
 pub mod abi_maps;
 pub mod abi_objects;
 pub mod abi_ports;
@@ -36,6 +37,7 @@ mod dbsp_wave;
 mod dbsp_window;
 pub mod frame_ring;
 mod frame_ring_ops;
+pub mod fuel;
 pub mod heap;
 mod heap_api;
 mod heap_api_coll;
@@ -179,6 +181,7 @@ pub use dbsp::{
     ZIntegrator,
 };
 pub use frame_ring::{FrameBank, FrameRetention, FrameRing, FrameRingError};
+pub use fuel::{FuelScope, FuelScopeStack, INLINE_FUEL_DEPTH};
 pub use heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap, RtStats};
 pub use heap_atomic::{RC_ATOMIC_BIT, RC_COUNT_MASK, SharedHeapView, rc_count_of, rc_is_atomic};
 pub use heap_coll::{

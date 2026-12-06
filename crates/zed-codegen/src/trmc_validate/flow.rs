@@ -273,7 +273,8 @@ fn validate_hole_param_loopbacks(
         }
     }
     while let Some((val, cont)) = work.pop() {
-        if !visited.insert((val, cont.is_some())) {
+        let tracks_cont = matches_own_gamma_cont(zir, val, cont);
+        if (tracks_cont && visited.contains(&(val, false))) || !visited.insert((val, tracks_cont)) {
             continue;
         }
         if is_unit_const(zir, val) || hole_vids.contains(&val) || box_outs.contains(&val) {
@@ -286,6 +287,19 @@ fn validate_hole_param_loopbacks(
         trace_hole_node_origin(zir, val, cont, &mut work)?;
     }
     Ok(())
+}
+
+fn matches_own_gamma_cont(zir: &ZirModule, val: ValueId, cont: Option<ValueId>) -> bool {
+    let Some(cont_vid) = cont else {
+        return false;
+    };
+    let Some(ValueOrigin::NodeOutput { node, .. }) = zir.values.get(val).map(|v| v.origin) else {
+        return false;
+    };
+    matches!(
+        zir.nodes.get(node).map(|n| n.kind),
+        Some(NodeKind::Gamma { .. })
+    ) && zir.node_outputs(node).and_then(|o| o.first().copied()) == Some(cont_vid)
 }
 
 fn trace_hole_node_origin(

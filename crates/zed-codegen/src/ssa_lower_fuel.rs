@@ -4,13 +4,11 @@
 mod cleanup;
 pub(crate) mod ledger;
 mod scc;
+mod trampoline;
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{
-    AbiParam, Block, InstBuilder, MachMemFlags, Signature, StackSlotData, StackSlotKind, Value,
-    types,
-};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, MachMemFlags, Signature, Value, types};
+use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
 use zed_ds::Id;
 use zed_hash::FastHashMap;
@@ -22,17 +20,20 @@ use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_entry::func_specialized_sig;
-use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
+use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::drop_all_frame_slots;
 use crate::tail_call::value_needs_rc;
 use crate::tail_lower::{BorrowedLoopSlot, jump_with_results, unpack_block_results};
 
 pub(crate) use self::cleanup::emit_fuel_shadow_inc;
 pub(crate) use self::scc::FuelSccPlan;
+pub(crate) use self::trampoline::{
+    define_fuel_trampoline_sig, emit_post_external_direct_fuel_check, emit_post_non_scc_fuel_check,
+};
 
 /// Byte offset of the `tripped: u64` flag (`0` = active, `1` = exhausted) inside
 /// the 16-byte stack fuel counter `[rem: u64, tripped: u64]`.
-const FUEL_TRIPPED_OFFSET: i32 = 8;
+pub(super) const FUEL_TRIPPED_OFFSET: i32 = 8;
 
 /// Per-function runtime `@fuel(n)` execution step budgets lowered into
 /// zero-allocation native stack counters (`#fuelExhausted` on exhaustion).
@@ -167,52 +168,12 @@ pub(crate) fn fueled_worker_sig<M: Module>(
     sig
 }
 
-/// Defines a stack-slot fuel trampoline for `target_id` with signature `sig`
-/// initializing a lossless 16-byte `[rem: u64, tripped: u64]` stack counter
-/// (storing full `u64` budgets including `u64::MAX` without clamping) and
-/// forwarding all arguments plus `&fuel_slot` to `worker_id`.
-pub(crate) fn define_fuel_trampoline_sig<M: Module>(
-    mctx: &mut LowerModuleCtx<'_, M>,
-    target_id: ClifFuncId,
-    sig: Signature,
-    worker_id: ClifFuncId,
-    limit: u64,
-    fb_ctx: &mut FunctionBuilderContext,
-) -> Result<(), CodegenError> {
-    let target_cfg = mctx.clif.target_config();
-    let mut ctx = mctx.clif.make_context();
-    ctx.func.signature = sig;
-    {
-        let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
-        let entry = builder.create_block();
-        builder.append_block_params_for_function_params(entry);
-        builder.switch_to_block(entry);
-        builder.seal_block(entry);
-        let mut args = builder.block_params(entry).to_vec();
-        let slot =
-            builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
-        let init_rem = builder.ins().iconst(types::I64, limit as i64);
-        let init_tripped = builder.ins().iconst(types::I64, 0);
-        builder.ins().stack_store(types::I64, init_rem, slot, 0);
-        builder
-            .ins()
-            .stack_store(types::I64, init_tripped, slot, FUEL_TRIPPED_OFFSET);
-        let fuel_ptr = builder.ins().stack_addr(types::I64, slot, 0);
-        args.push(fuel_ptr);
-        let wref = mctx.clif.declare_func_in_func(worker_id, builder.func);
-        let call = builder.ins().call(wref, &args);
-        let rets = builder.inst_results(call).to_vec();
-        builder.ins().return_(&rets);
-        builder.finalize(target_cfg);
-    }
-    mctx.clif.define_function(target_id, &mut ctx)?;
-    mctx.clif.clear_context(&mut ctx);
-    Ok(())
-}
-
 /// Emits a zero-alloc fuel decrement check on the 16-byte `[rem, tripped]`
 /// counter at `fuel_ptr`, branching to `(ok_blk, exhausted_blk)`.
-fn emit_fuel_step_branch(builder: &mut FunctionBuilder<'_>, fuel_ptr: Value) -> (Block, Block) {
+pub(super) fn emit_fuel_step_branch(
+    builder: &mut FunctionBuilder<'_>,
+    fuel_ptr: Value,
+) -> (Block, Block) {
     let mf = MachMemFlags::trusted();
     let rem = builder.ins().load(types::I64, mf, fuel_ptr, 0);
     let tripped = builder
@@ -232,7 +193,7 @@ fn emit_fuel_step_branch(builder: &mut FunctionBuilder<'_>, fuel_ptr: Value) -> 
     (ok_blk, exh_blk)
 }
 
-fn mark_fuel_tripped(builder: &mut FunctionBuilder<'_>, fuel_ptr: Value) {
+pub(super) fn mark_fuel_tripped(builder: &mut FunctionBuilder<'_>, fuel_ptr: Value) {
     let one = builder.ins().iconst(types::I64, 1);
     builder
         .ins()

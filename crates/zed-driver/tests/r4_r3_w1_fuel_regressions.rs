@@ -494,6 +494,58 @@ main() -> int = whole_and_field();
         "unexpected errors: {:?}",
         unit.diagnostics.as_slice()
     );
+    let typed = &unit.staged.typed;
+    let mut found = (false, false, false);
+    let m_int = zed_types::CarrierMask::from_carrier(zed_types::Carrier::Int);
+    let m_bool_int = m_int.union(zed_types::CarrierMask::from_carrier(
+        zed_types::Carrier::Bool,
+    ));
+    for (def_id, &ty_id) in typed.def_types.iter() {
+        let Some(def) = unit.staged.resolved.def(def_id) else {
+            continue;
+        };
+        let Some(name) = unit.interner.resolve(def.name) else {
+            continue;
+        };
+        if !matches!(name, "sim" | "ro" | "mixed") {
+            continue;
+        }
+        let Some(zed_types::TypeNode::Record(rec)) = typed.arena.get(ty_id) else {
+            return Err(format!("expected record carrier for {name}").into());
+        };
+        let field_carriers = |fname: &str| -> Result<zed_types::CarrierMask, Box<dyn Error>> {
+            let sym = unit
+                .interner
+                .get(fname)
+                .ok_or_else(|| format!("missing interned field {name}.{fname}"))?;
+            let fid = rec
+                .field(sym)
+                .ok_or_else(|| format!("missing field {name}.{fname}"))?;
+            Ok(typed.arena.carriers(fid))
+        };
+        match name {
+            "sim" => {
+                assert_eq!(field_carriers("v0")?, m_bool_int, "sim.v0 must be bool|int");
+                assert_eq!(field_carriers("v1")?, m_int, "sim.v1 must be int");
+                found.0 = true;
+            }
+            "ro" => {
+                assert_eq!(field_carriers("x")?, m_int, "ro.x must be int");
+                found.1 = true;
+            }
+            "mixed" => {
+                assert_eq!(field_carriers("s")?, m_int, "mixed.s must be int");
+                assert_eq!(field_carriers("a")?, m_int, "mixed.a must be int");
+                found.2 = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        found,
+        (true, true, true),
+        "expected sim, ro, and mixed defs"
+    );
     Ok(())
 }
 

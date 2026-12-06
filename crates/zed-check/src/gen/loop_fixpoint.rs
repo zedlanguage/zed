@@ -190,10 +190,7 @@ fn run_cyclic_scc(
         queue.push_back(s_idx);
     }
 
-    let has_whole_frame = comp_stmts
-        .iter()
-        .any(|&s_idx| run.dep.stmt_has_lookback[s_idx]);
-    let mut frame_hub_pending = run.frame_dirty && has_whole_frame;
+    let mut frame_hub_pending = false;
     while let Some(s_idx) = queue.pop_front() {
         in_q[s_idx] = false;
         let eval_no = eval_counts[s_idx];

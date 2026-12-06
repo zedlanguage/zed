@@ -6,6 +6,7 @@
 use std::fmt;
 use std::time::Instant;
 
+use crate::fuel::FuelScopeStack;
 use crate::heap::RtHeap;
 use crate::limits::{LimitTracker, MainLimits};
 use crate::ports::RtPortHost;
@@ -112,6 +113,8 @@ pub struct RtContext {
     pub stack: StackGuard,
     /// Deterministic resource limit tracker (`MainLimits`).
     pub limits: LimitTracker,
+    /// Active `@fuel(n)` SCC scope stack for re-entrant closure/callback calls.
+    pub fuel: FuelScopeStack,
     ports: Option<Box<dyn RtPortHost>>,
     started: Instant,
 }
@@ -143,6 +146,7 @@ impl RtContext {
             heap: RtHeap::new(),
             stack: StackGuard::new(stack_limit),
             limits,
+            fuel: FuelScopeStack::new(),
             ports: None,
             started: Instant::now(),
         }
@@ -161,6 +165,7 @@ impl RtContext {
             heap: RtHeap::with_memory_limit(max_live_bytes),
             stack: StackGuard::new(stack_limit),
             limits,
+            fuel: FuelScopeStack::new(),
             ports: None,
             started: Instant::now(),
         }
@@ -180,6 +185,7 @@ impl RtContext {
             heap,
             stack: StackGuard::new(stack_limit),
             limits,
+            fuel: FuelScopeStack::new(),
             ports: None,
             started: Instant::now(),
         }

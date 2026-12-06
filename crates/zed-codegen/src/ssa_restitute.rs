@@ -352,7 +352,16 @@ fn finish_restitute_define<M: Module>(
         let mut tramp_sig = func_specialized_sig(mctx.zir, mctx.opt, mctx.clif, meta.body);
         tramp_sig.params.push(AbiParam::new(types::I64));
         let limit = mctx.ext.fuel_limits.limit_of(meta.zir_id).unwrap_or(0);
-        define_fuel_trampoline_sig(mctx, rest_clif_id, tramp_sig, worker_id, limit, fb_ctx)
+        define_fuel_trampoline_sig(
+            mctx,
+            meta,
+            rest_clif_id,
+            tramp_sig,
+            worker_id,
+            limit,
+            true,
+            fb_ctx,
+        )
     } else {
         mctx.clif.define_function(rest_clif_id, ctx)?;
         let dbg_name = format!("{}_rest", mctx.func_debug_name(meta));

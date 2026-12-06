@@ -28,7 +28,7 @@ use crate::ssa_lower_frame::{
 use crate::ssa_lower_fuel::{
     ActiveFuelCtx, FuelLimits, FuelSccPlan, declare_fueled_workers, define_fuel_trampoline_sig,
     emit_fuel_return_check, emit_fuel_tail_jump_check, emit_fueled_self_apply,
-    emit_theta_fuel_backedge, fueled_worker_sig,
+    emit_post_external_direct_fuel_check, emit_theta_fuel_backedge, fueled_worker_sig,
 };
 use crate::ssa_restitute::compute_call_restitute_mask;
 use crate::tail_call::FuncTailPlan;
@@ -181,7 +181,7 @@ pub(crate) fn emit_direct_call_or_fueled<M: Module>(
     fmeta: FuncMeta,
     _inputs: &[ValueId],
     mut call_args: Vec<Value>,
-    _ret_reprs: &[ValRepr],
+    ret_reprs: &[ValRepr],
 ) -> Result<Vec<Value>, CodegenError> {
     if let Some(af) = fl.mctx.ext.active_fuel
         && fl.mctx.ext.fuel_scc.in_same_scc(af.func_id, fid)
@@ -196,20 +196,30 @@ pub(crate) fn emit_direct_call_or_fueled<M: Module>(
             return emit_fueled_self_apply(fl, nid, worker_id, None, call_args);
         }
     }
-    let target_clif_id = if let Some(mask_val) = compute_call_restitute_mask(fl, nid)
+    let (target_clif_id, used_rest) = if let Some(mask_val) = compute_call_restitute_mask(fl, nid)
         && let Some(&rest_id) = fl.mctx.rest_funcs.get(&fid)
     {
         call_args.push(mask_val);
-        rest_id
+        (rest_id, true)
     } else {
-        fmeta.clif_id
+        (fmeta.clif_id, false)
     };
     let callee_ref = fl
         .mctx
         .clif
         .declare_func_in_func(target_clif_id, fl.builder.func);
     let call = fl.builder.ins().call(callee_ref, &call_args);
-    Ok(fl.builder.inst_results(call).to_vec())
+    let raw_res = fl.builder.inst_results(call).to_vec();
+    if fl.mctx.ext.active_fuel.is_some() {
+        emit_post_external_direct_fuel_check(
+            fl,
+            nid,
+            used_rest.then_some(fid),
+            ret_reprs,
+            &raw_res,
+        )?;
+    }
+    Ok(raw_res)
 }
 
 pub(crate) fn emit_tail_jump_frame_and_fuel<M: Module>(
@@ -362,7 +372,16 @@ pub(crate) fn finish_top_func_define<M: Module>(
         mctx.clif.define_function(worker_id, ctx)?;
         mctx.clif.clear_context(ctx);
         let sig = func_specialized_sig(mctx.zir, mctx.opt, mctx.clif, meta.body);
-        define_fuel_trampoline_sig(mctx, meta.clif_id, sig, worker_id, limit, fb_ctx)
+        define_fuel_trampoline_sig(
+            mctx,
+            meta,
+            meta.clif_id,
+            sig,
+            worker_id,
+            limit,
+            false,
+            fb_ctx,
+        )
     } else {
         crate::code_inspect::define_and_capture_top(mctx, meta, tail_count, ctx)
     }

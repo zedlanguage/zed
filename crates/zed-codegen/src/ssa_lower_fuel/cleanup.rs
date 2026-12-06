@@ -103,12 +103,26 @@ pub(crate) fn emit_apply_early_exit<M: Module>(
     post_call: bool,
     rest_callee: Option<FuncId>,
 ) {
-    emit_ledger_early_exit(fl, post_call.then_some((apply_nid, rest_callee)));
+    let rest_tag = rest_callee.map(|cfid| (cfid, SymId(fl.mctx.atoms.fuel_exhausted)));
+    emit_ledger_early_exit(fl, post_call.then_some((apply_nid, rest_tag)));
+}
+
+/// Emits immediate early-exit cleanup right after a restituted non-SCC callee
+/// `cfid` returns failure atom `tag` while the enclosing fueled SCC is tripped,
+/// releasing both statically restituted and dynamically propagated arguments
+/// proven untouched on `tag`.
+pub(crate) fn emit_apply_early_exit_for_atom<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    apply_nid: NodeId,
+    cfid: FuncId,
+    tag: SymId,
+) {
+    emit_ledger_early_exit(fl, Some((apply_nid, Some((cfid, tag)))));
 }
 
 fn emit_ledger_early_exit<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    post_apply: Option<(NodeId, Option<FuncId>)>,
+    post_apply: Option<(NodeId, Option<(FuncId, SymId)>)>,
 ) {
     if let Some((af, fbody)) = fl
         .mctx
@@ -117,8 +131,8 @@ fn emit_ledger_early_exit<M: Module>(
         .and_then(|af| fl.mctx.zir.funcs.get(af.func_id).map(|f| (af, f.body)))
     {
         let (skip_consume_mask, callee_untouched) = post_apply
-            .and_then(|(nid, rc)| rc.map(|cfid| (nid, cfid)))
-            .map_or((0u64, 0u64), |(nid, cfid)| {
+            .and_then(|(nid, rc)| rc.map(|(cfid, tag)| (nid, cfid, tag)))
+            .map_or((0u64, 0u64), |(nid, cfid, tag)| {
                 let argc = fl
                     .mctx
                     .zir
@@ -126,12 +140,7 @@ fn emit_ledger_early_exit<M: Module>(
                     .get(cfid)
                     .and_then(|f| fl.mctx.zir.regions.get(f.body))
                     .map_or(0, |r| r.params.len());
-                let c_unt = atom_untouched_mask(
-                    fl.mctx.rc,
-                    cfid,
-                    argc,
-                    SymId(fl.mctx.atoms.fuel_exhausted),
-                );
+                let c_unt = atom_untouched_mask(fl.mctx.rc, cfid, argc, tag);
                 let s_mask = fl
                     .mctx
                     .rc
