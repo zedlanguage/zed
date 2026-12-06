@@ -48,6 +48,8 @@ pub mod rules;
 mod rules_catalog;
 /// Deterministic backoff equality-saturation scheduler.
 pub mod scheduler;
+/// Strictly iterative ZIR <-> E-Graph <-> canonical ZIR convergence bridge (`R7-02a/egraph-scale`).
+pub mod zir_bridge;
 
 pub use acyclicity::{
     AcyclicityReport, OpSym, PositionKey, RuleAdmissionError, check_weak_term_acyclicity,
