@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "id": "bindings-blocks",
+  "tierId": "essentials",
+  "bfsLevel": 1,
+  "anchor": "#bindings-blocks",
+  "title": "Single Assignment, Shadowing & Blocks",
+  "summary": "Bindings are immutable single assignments. Same-scope rebinding is a compile error, while nested blocks shadow cleanly and export either a trailing value or their non-`local` bindings as a record.",
+  "highlights": [],
+  "prerequisites": [
+    "hello-ports",
+    "showcase-blocks-records"
+  ],
+  "seeAlso": [
+    "structs-unions-match",
+    "functions-ufcs"
+  ],
+  "sections": [
+    {
+      "heading": "Immutable Single Assignment & Clean Nested Shadowing",
+      "body": "Bindings in Zed are immutable single assignments. Within the same block scope, each identifier binds once; nested blocks may cleanly shadow outer names without mutating the outer binding.",
+      "keyPoints": [
+        "Form 0: effect-only `{ print(v); }` returning `()` (empty `{}` in value position fails with `E_EMPTY_BLOCK_VALUE`).",
+        "Form 1: single bare expression `{ x * 2 }` or `{ x * 2; }` (two bare expressions fail with `E_MULTIPLE_BARE_EXPRESSIONS`).",
+        "Form 2: exposed-bindings record `{ local t = x + 1; a = t; b = t * 2; }` or shorthand `{ a = 42 }`.",
+        "Form 3: `local`-masked helpers + single bare return expression `{ local y = x + 1; y * 2 }`."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "blocks-shadowing-and-forms",
+      "title": "Nested shadowing across Form-3 and Form-2 blocks",
+      "description": "Combines nested `local` shadowing in Form 3 with single-binding Form-2 record shorthand.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "wrap(positional v: int) { val = v }\n\nexample(positional x: int) -> int = {\n  local y = x + 1;\n  local z = { local y = 10; y * 2 };\n  local box = wrap(y + z);\n  box.val\n};\n\nmain() -> int = example(21);",
+      "expectedOutput": "int:42",
+      "expectedTypes": [
+        "y: int",
+        "z: int",
+        "box: { val: int }"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "blocks-try-outer-shadow",
+      "title": "Shadow using the outer parameter `x`",
+      "prompt": "Try changing `local y = 10` inside `z` to `local y = x` so `z` computes `21 * 2 = 42`, making `y + z = 64`.",
+      "hint": "The inner block reads outer `x` before establishing its own shadowed `local y`.",
+      "mode": "executable",
+      "tryCode": "example(positional x: int) -> int = {\n  local y = x + 1;\n  local z = { local y = x; y * 2 };\n  y + z\n};\n\nmain() -> int = example(21);",
+      "expectedOutput": "int:64"
+    },
+    {
+      "id": "blocks-try-multiple-bare",
+      "title": "Trigger `E_MULTIPLE_BARE_EXPRESSIONS`",
+      "prompt": "Try placing two bare expressions in one block (`x + 1; x + 2`) and observe how Zed rejects silently discarded pure values.",
+      "hint": "Bind intermediate values with `local` (Form 3) or expose them as record fields (Form 2).",
+      "mode": "expected_error",
+      "tryCode": "bad(positional x: int) -> int {\n  x + 1;\n  x + 2\n}\nmain() -> int = bad(5);",
+      "expectedErrorCode": "E_MULTIPLE_BARE_EXPRESSIONS"
+    }
+  ]
+}

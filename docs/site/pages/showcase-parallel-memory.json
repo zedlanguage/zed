@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "id": "showcase-parallel-memory",
+  "tierId": "showcase",
+  "bfsLevel": 0,
+  "anchor": "#showcase-parallel-memory",
+  "title": "Deterministic Perceus Memory & Fearless Parallelism",
+  "summary": "Zed derives parallelism directly from the Data-Dependency Graph (DDG) and parallel boolean operators (`&&&`, `|||`), paired with precise Perceus reference counting and in-place reuse.",
+  "highlights": [
+    "Independent subexpressions and wavefront diagonals run across cores automatically with bit-identical results.",
+    "Canonical balanced-tree reductions make floating-point sums independent of core count.",
+    "Precise RC frees dead values immediately without GC stalls or manual lifetime annotations."
+  ],
+  "prerequisites": [
+    "showcase-blocks-records"
+  ],
+  "seeAlso": [
+    "ddg-parallelism",
+    "perceus-persistent"
+  ],
+  "sections": [
+    {
+      "heading": "Automatic Parallelism From Purity",
+      "body": "Because Zed bindings are immutable and side-effect free, the compiler extracts a Data-Dependency Graph (DDG) directly from ordinary expressions. Independent bindings and parallel boolean operators (`&&&`, `|||`) schedule across worker cores with bit-identical results.",
+      "keyPoints": [
+        "`p &&& q` evaluates both predicates concurrently and cancels the sibling cooperatively on `false`.",
+        "Precise Perceus RC reuses memory in place when refcount == 1 and frees dead values immediately."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "parallel-and-branches",
+      "title": "Parallel conjunction `&&&` with independent Form-3 lanes",
+      "description": "Evaluates `left` and `right` as independent DDG siblings guarded by parallel `&&&`.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "inRange(positional x: int) -> bool = x >= 0 &&& x <= 100;\n\ncompute(positional x: int) -> int = {\n  local left = x * 3;\n  local right = x + 12;\n  if inRange(x) { left + right } else { 0 }\n};\n\nmain() -> int = compute(10);",
+      "expectedOutput": "int:52",
+      "expectedTypes": [
+        "inRange: (int) -> bool",
+        "left, right: independent DDG lanes"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "parallel-out-of-range",
+      "title": "Trigger `&&&` short-circuit cancellation",
+      "prompt": "Try changing `compute(10)` to `compute(150)` and observe the `else` branch returning `-1` when `x <= 100` resolves `false`.",
+      "hint": "With `150`, the right operand of `&&&` is false, cancelling parallel evaluation cleanly.",
+      "mode": "executable",
+      "tryCode": "inRange(positional x: int) -> bool = x >= 0 &&& x <= 100;\ncompute(positional x: int) -> int = if inRange(x) { x * 4 + 12 } else { -1 };\n\nmain() -> int = compute(150);",
+      "expectedOutput": "int:-1"
+    }
+  ],
+  "visualizer": {
+    "kind": "dag",
+    "title": "Automatic Data-Dependency Graph (DDG) Lanes",
+    "defaultConfig": {
+      "parallelBool": true
+    },
+    "presets": [
+      {
+        "label": "Parallel &&& Lanes",
+        "payload": {
+          "parallelBool": true
+        }
+      },
+      {
+        "label": "Sequential Baseline",
+        "payload": {
+          "parallelBool": false
+        }
+      }
+    ],
+    "guidance": "Toggle between Parallel `&&&` Active and Sequential Baseline to compare critical path depth and cooperative cancellation."
+  }
+}

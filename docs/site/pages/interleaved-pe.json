@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "id": "interleaved-pe",
+  "tierId": "internals",
+  "bfsLevel": 5,
+  "anchor": "#interleaved-pe",
+  "title": "Interleaved Checking, `mix` & Futamura Projections",
+  "summary": "Type-checking, proof discharge, and memoized partial evaluation (`mix`) execute in an interleaved DAG. Static interpreter inputs specialize away dispatch loops (1st Futamura projection) while preserving exact semantics.",
+  "highlights": [],
+  "prerequisites": [
+    "type-lattice-domains",
+    "ddg-parallelism"
+  ],
+  "seeAlso": [
+    "egraph-certs-zir",
+    "showcase-ad-proofs-ffi"
+  ],
+  "sections": [
+    {
+      "heading": "Interleaved `CompileDag`, Binding-Time Analysis, and `mix`",
+      "body": "Type-checking, proof discharge, and memoized partial evaluation (`mix`) run as fact-level tasks in one interleaved `CompileDag` with a zero-duplication `peDirty` barrier. Binding-time analysis separates static compile-time inputs from dynamic runtime inputs (while strictly preventing `#secret` and `#untrusted` folding), specializing interpreters via the 1st Futamura projection.",
+      "keyPoints": [
+        "Memoized `mix` operates under explicit `StageLimits(W, M)` work and memory bounds.",
+        "Tarjan Wait-SCC detection catches cyclic staging dependencies fail-closed."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "pe-static-multiplier",
+      "title": "Specializing a static multiplier via `mix`",
+      "description": "Eliminates identity arithmetic and specializes static `k: 3` while preserving exact semantics.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "scale(k: int, x: int) -> int = (x * k + 0) * 1;\n\nmain() -> int = scale(k: 3, x: 10) + scale(k: 3, x: 4);",
+      "expectedOutput": "int:42",
+      "expectedTypes": [
+        "scale(k: 3, _) residualizes to x * 3"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "pe-try-identity-k1",
+      "title": "Collapse `scale(k: 1, x)` directly to `x`",
+      "prompt": "Try passing `k: 1, x: 42` so both multiplicative (`* 1`) and additive (`+ 0`) identities fold completely away.",
+      "hint": "Pre-PE JIT, Post-PE residual JIT, kernel, and AOT all evaluate `scale(k: 1, x: 42)` to `int:42`.",
+      "mode": "executable",
+      "tryCode": "scale(k: int, x: int) -> int = (x * k + 0) * 1;\nmain() -> int = scale(k: 1, x: 42);",
+      "expectedOutput": "int:42"
+    }
+  ]
+}

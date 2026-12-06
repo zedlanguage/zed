@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "id": "units-affine",
+  "tierId": "domains",
+  "bfsLevel": 3,
+  "anchor": "#units-affine",
+  "title": "Dimensional Analysis & Affine Temperatures",
+  "summary": "Physical units track exact rational dimension exponents (`M, L, T, I, Θ`). Affine scales distinguish points (`20 degC`) from deltas (`5 K`), rejecting meaningless sums while automatically converting scale offsets.",
+  "highlights": [],
+  "prerequisites": [
+    "showcase-units-security",
+    "numbers-strings"
+  ],
+  "seeAlso": [
+    "tensors-ad",
+    "contracts-erased"
+  ],
+  "sections": [
+    {
+      "heading": "SI Dimension Vectors and Affine Temperature Algebra",
+      "body": "Physical quantities track exact rational dimension exponents `(L, M, T, I, Theta, N, J)` at compile time. Affine scales separate absolute points (such as `20 degC`) from relative deltas (such as `5 K`), permitting `Point + Delta -> Point` and `Point - Point -> Delta` while rejecting `Point + Point`.",
+      "keyPoints": [
+        "Multiplying or dividing units adds or subtracts exponents symbolically with zero runtime cost.",
+        "Converting `degC` to `K` adds the scale offset `273.15` explicitly at scale boundaries."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "units-affine-kelvin",
+      "title": "Exact tenths-of-degree Celsius to Kelvin conversion",
+      "description": "Adds the affine offset `2731` tenths-K (`273.1 K`) to `20.0 degC` (`200` tenths).",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "celsiusToKelvinTenths(cTenths: int) -> int = cTenths + 2731;\naddDeltaTenths(pointK: int, deltaK: int) -> int = pointK + deltaK;\n\nmain() -> int = {\n  local baseK = celsiusToKelvinTenths(cTenths: 200);\n  addDeltaTenths(pointK: baseK, deltaK: 50)\n};",
+      "expectedOutput": "int:2981",
+      "expectedTypes": [
+        "baseK: int",
+        "addDeltaTenths: (int, int) -> int"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "units-try-boiling",
+      "title": "Convert boiling water (`100.0 degC`) to tenths-Kelvin",
+      "prompt": "Try calling `celsiusToKelvinTenths(cTenths: 1000)` and also select `Kinetic Energy` in the SI Units Visualizer below to verify `[L^2 M^1 T^-2]`.",
+      "hint": "`1000 + 2731 = 3731` (`373.1 K`).",
+      "mode": "executable",
+      "tryCode": "celsiusToKelvinTenths(cTenths: int) -> int = cTenths + 2731;\nmain() -> int = celsiusToKelvinTenths(cTenths: 1000);",
+      "expectedOutput": "int:3731"
+    }
+  ],
+  "visualizer": {
+    "kind": "units",
+    "title": "SI Dimension Vector & Affine Scale Visualizer",
+    "defaultConfig": {
+      "scenario": "kinetic_energy"
+    },
+    "presets": [
+      {
+        "label": "Kinetic Energy (J)",
+        "payload": {
+          "scenario": "kinetic_energy"
+        }
+      },
+      {
+        "label": "Velocity (m/s)",
+        "payload": {
+          "scenario": "velocity"
+        }
+      },
+      {
+        "label": "Point + Delta (Valid)",
+        "payload": {
+          "scenario": "affine_ok"
+        }
+      },
+      {
+        "label": "Point + Point (Rejected)",
+        "payload": {
+          "scenario": "affine_err"
+        }
+      }
+    ],
+    "guidance": "Inspect exact SI exponent cancellation across velocity, kinetic energy, and affine temperatures."
+  }
+}

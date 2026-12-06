@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "id": "failure-as-data",
+  "tierId": "essentials",
+  "bfsLevel": 1,
+  "anchor": "#failure-as-data",
+  "title": "Failure-as-Data & Exhaustive Recovery",
+  "summary": "Operations that can fail return unions carrying descriptive failure atoms (`#divByZero`, `#outOfBounds`, `#notFound`, `#invalid`). Handle them locally with `else`, propagate them naturally, or eliminate them statically.",
+  "highlights": [],
+  "prerequisites": [
+    "showcase-types-failures",
+    "structs-unions-match"
+  ],
+  "seeAlso": [
+    "morphisms-maps",
+    "type-lattice-domains"
+  ],
+  "sections": [
+    {
+      "heading": "Explicit Failure Atoms and Local Recovery",
+      "body": "Instead of throwing hidden exceptions, fallible operations return tagged unions such as `int | #divByZero` or `int | #outOfBounds`. Callers either recover inline with `expr else #atom -> defaultVal`, match exhaustively, or propagate the atom in their own return type.",
+      "keyPoints": [
+        "Multiple failure atoms compose cleanly in unions (`int | #outOfBounds | #divByZero`).",
+        "Because failure atoms are ordinary values, control flow stays 100% explicit and optimizable."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "failure-chained-else",
+      "title": "Composing `#outOfBounds` and `#divByZero` handlers",
+      "description": "Handles both array bounds and integer division failures locally using `else`.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "safeFetchDiv(xs: Vec(int), idx: int, d: int) -> int = {\n  local v = xs[idx] else #outOfBounds -> 84;\n  (v div d) else #divByZero -> 42\n};\n\nmain() -> int =\n  safeFetchDiv(xs: [10, 20], idx: 5, d: 2) + safeFetchDiv(xs: [10, 20], idx: 0, d: 0) - 42;",
+      "expectedOutput": "int:42",
+      "expectedTypes": [
+        "xs[idx]: int | #outOfBounds",
+        "v div d: int | #divByZero"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "failure-try-valid-index",
+      "title": "Exercise the non-failing fast path",
+      "prompt": "Try passing an in-bounds index `idx: 1` and non-zero divisor `d: 2` to observe normal execution (`20 div 2 = 10`).",
+      "hint": "Neither `else` handler executes when the index is valid and divisor is non-zero.",
+      "mode": "executable",
+      "tryCode": "safeFetchDiv(xs: Vec(int), idx: int, d: int) -> int = {\n  local v = xs[idx] else #outOfBounds -> 84;\n  (v div d) else #divByZero -> 42\n};\n\nmain() -> int = safeFetchDiv(xs: [10, 20], idx: 1, d: 2);",
+      "expectedOutput": "int:10"
+    }
+  ]
+}

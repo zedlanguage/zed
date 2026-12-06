@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "id": "showcase-types-failures",
+  "tierId": "showcase",
+  "bfsLevel": 0,
+  "anchor": "#showcase-types-failures",
+  "title": "Set-Theoretic Types & Failure-as-Data",
+  "summary": "Types are mathematical sets of values refined by exact domains (`int[1..=65535]`, `u8 = int[0..=255]`). Partial operations return union types with singleton atoms (`int | #divByZero`) handled cleanly by `else`.",
+  "highlights": [
+    "Zero null pointer dereferences and zero uncaught exceptions.",
+    "Branch conditions automatically narrow types (flow-sensitive set intersection & difference).",
+    "Fixed-width machine types are ordinary integer domain aliases, eliminating ad-hoc integer subtyping."
+  ],
+  "prerequisites": [
+    "showcase-overview"
+  ],
+  "seeAlso": [
+    "failure-as-data",
+    "type-lattice-domains"
+  ],
+  "sections": [
+    {
+      "heading": "Types as Mathematical Sets",
+      "body": "In Zed, every type denotes a set of runtime values. Unions (`A | B`), intersections, and exact integer domains (`u8 = int[0..=255]`, `int[1..]`) obey set algebra directly, so subtyping is decided by emptiness of `S \\ T`.",
+      "keyPoints": [
+        "Machine integers are ordinary subsets of exact mathematical `int`.",
+        "Branch conditions narrow variable types automatically via set intersection and difference."
+      ]
+    },
+    {
+      "heading": "Failure-as-Data Without Exceptions",
+      "body": "Partial operations return a union carrying a singleton failure atom such as `#divByZero` or `#outOfBounds`. Handling the atom with `else #divByZero -> defaultVal` subtracts `#divByZero` from the result type statically.",
+      "keyPoints": [
+        "Forgetting to handle a failure atom is a compile-time error (`E_UNHANDLED_FAILURE`).",
+        "Proving the denominator is non-zero eliminates `#divByZero` before execution."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "types-safe-division",
+      "title": "Set-difference recovery with `else #divByZero`",
+      "description": "Recovers cleanly when dividing by zero while returning exact `int`.",
+      "mode": "executable",
+      "parityCheck": true,
+      "code": "safeRatio(positional a: int, positional b: int) -> int =\n  (a div b) else #divByZero -> 0;\n\nmain() -> int = safeRatio(84, 2) + safeRatio(10, 0);",
+      "expectedOutput": "int:42",
+      "expectedTypes": [
+        "a div b: int | #divByZero",
+        "safeRatio: (int, int) -> int"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "types-omit-div-handler",
+      "title": "Omit the `#divByZero` recovery handler",
+      "prompt": "Try returning `a div b` directly from a function declared `-> int` and watch `zed-check` report `E_UNHANDLED_FAILURE`.",
+      "hint": "Add `else #divByZero -> 0` or widen the return type to `int | #divByZero`.",
+      "mode": "expected_error",
+      "tryCode": "unsafeRatio(positional a: int, positional b: int) -> int = a div b;\nmain() -> int = unsafeRatio(84, 2);",
+      "expectedErrorCode": "E_UNHANDLED_FAILURE"
+    },
+    {
+      "id": "types-refine-positive-divisor",
+      "title": "Prove non-zero divisor via branch narrowing",
+      "prompt": "Try guarding `if b != 0` or passing a positive literal `84 div 2` and see `#divByZero` disappear statically.",
+      "hint": "With a non-zero literal `2`, `84 div 2` has exact type `int`.",
+      "mode": "executable",
+      "tryCode": "main() -> int = (84 div 2) else #divByZero -> 0;",
+      "expectedOutput": "int:42"
+    }
+  ],
+  "visualizer": {
+    "kind": "type_lattice",
+    "title": "Set-Theoretic Type & Domain Lattice",
+    "defaultConfig": {
+      "focus": "narrow"
+    },
+    "presets": [
+      {
+        "label": "Failure Narrowing",
+        "payload": {
+          "focus": "narrow"
+        }
+      },
+      {
+        "label": "Domain Alias u8",
+        "payload": {
+          "focus": "domain"
+        }
+      }
+    ],
+    "guidance": "Switch between Failure Narrowing and Domain Alias views to see how `else #divByZero` subtracts `#divByZero` from `int | #divByZero`."
+  }
+}

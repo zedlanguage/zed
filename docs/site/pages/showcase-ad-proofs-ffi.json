@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "id": "showcase-ad-proofs-ffi",
+  "tierId": "showcase",
+  "bfsLevel": 0,
+  "anchor": "#showcase-ad-proofs-ffi",
+  "title": "Automatic Differentiation, Staging & O(N) DAG C FFI",
+  "summary": "First-class forward/reverse AD, proof-backed partial evaluation (`mix`), and symmetric `O(N)` shared-DAG C11/DLPack v1.0 FFI with OS-sandboxed process isolation complete the vertical stack.",
+  "highlights": [
+    "Compile-time specialization eliminates interpreter and configuration overhead with bit-exact equivalence.",
+    "Exported C headers emit compiler-checked `_Static_assert` layout proofs and `O(1)` `<prefix>_free`.",
+    "Untrusted C libraries run in Landlock + seccomp child processes converting crashes into `#signal` / `#lost`."
+  ],
+  "prerequisites": [
+    "showcase-types-failures"
+  ],
+  "seeAlso": [
+    "tensors-ad",
+    "c-ffi-dlpack",
+    "interleaved-pe"
+  ],
+  "sections": [
+    {
+      "heading": "Differentiation, Specialization, and Safe C Interop",
+      "body": "Zed integrates forward/reverse automatic differentiation, proof-checked partial evaluation (`mix`), and a symmetric `O(N)` DAG C11/DLPack v1.0 FFI. Exported C symbols emit compiler-checked `_Static_assert` ABI headers, and untrusted native libraries execute inside Landlock + seccomp child processes.",
+      "keyPoints": [
+        "Compile-time specialization removes configuration branches with bit-exact equivalence.",
+        "Shared DAG values cross the C boundary in `O(N)` time and release in `O(1)` arena teardown.",
+        "Sandboxed foreign worker crashes surface cleanly as `#signal` or `#lost` atoms."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "ffi-export-scale-add",
+      "title": "Exported `@export(\"c\")` pure kernel with overflow-safe interval widening",
+      "description": "Exports an unboxed C-ABI function whose `i32 * i32 + i32` result widens cleanly into `i64` under Zed's interval refinement checker.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i64 = x * k + bias;\n\nmain() -> i64 = scaleAdd(k: 3, x: 12, bias: 6);",
+      "expectedOutput": "int:42",
+      "expectedTypes": [
+        "scaleAdd: @export(\"c\") (i32, i32, i32) -> i64"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "ffi-export-tweak",
+      "title": "Modify the linear kernel parameters",
+      "prompt": "Try changing the arguments to `scaleAdd(k: 4, x: 10, bias: 2)` and inspect how `@export(\"c\")` pins fixed-width `i32`/`i64` C ABI types with zero silent overflow.",
+      "hint": "Every `@export(\"c\")` signature generates a BLAKE3 layout digest and C11 `_Static_assert` header.",
+      "mode": "executable",
+      "tryCode": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i64 = x * k + bias;\n\nmain() -> i64 = scaleAdd(k: 4, x: 10, bias: 2);",
+      "expectedOutput": "int:42"
+    }
+  ]
+}

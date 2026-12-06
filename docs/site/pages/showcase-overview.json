@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "id": "showcase-overview",
+  "tierId": "showcase",
+  "bfsLevel": 0,
+  "anchor": "#showcase-overview",
+  "title": "Why Zed? Scripting Ergonomics, Systems Speed",
+  "summary": "Zed spans rapid data scripting and proved-safe native systems code in one small, orthogonal language: zero null pointers, zero hidden exceptions, zero GC pauses, and automatic multicore parallelism.",
+  "highlights": [
+    "Write concise data pipelines like Python or SQL, compile to stripped < 1 MB native binaries.",
+    "Every array index, division, unit conversion, and failure path is checked statically via semantic domain types.",
+    "Immutable values + Perceus in-place reuse eliminate data races and borrow-checker friction together."
+  ],
+  "prerequisites": [],
+  "seeAlso": [
+    "showcase-blocks-records",
+    "showcase-types-failures",
+    "hello-ports"
+  ],
+  "sections": [
+    {
+      "heading": "One Language From Rapid Data Scripts to Verified Native Code",
+      "body": "Zed combines concise expression-oriented ergonomics with ahead-of-time native execution. Every expression is pure by default, I/O flows only through explicit capability ports, and memory is reclaimed deterministically with Perceus reference counting.",
+      "keyPoints": [
+        "Zero null pointers, zero hidden exceptions, and zero garbage-collection pauses.",
+        "Every division, array index, and unit conversion is checked statically by semantic set-theoretic types.",
+        "Compiled executables link into stripped standalone native binaries under 1 MB with zero compiler symbols."
+      ]
+    },
+    {
+      "heading": "Predictable Execution Across Interpreter, JIT, and AOT",
+      "body": "The exact same Zed program produces bit-identical canonical values across the reference kernel evaluator, Cranelift JIT before and after partial evaluation, and standalone AOT machine code.",
+      "keyPoints": [
+        "Pure functions compose cleanly with uniform call syntax (`x.step`).",
+        "Structured loops and comprehensions compile to tight unboxed loops without losing safety."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "overview-score-pipeline",
+      "title": "Pure data scoring pipeline",
+      "description": "Computes a bounded weighted score over a sequence using Form-3 local bindings and a loop.",
+      "mode": "executable",
+      "parityCheck": true,
+      "code": "weight(positional x: int) -> int = if x > 3 { x * 2 } else { 0 };\n\nmain() -> int = {\n  local xs = [2, 4, 6, 9];\n  local r = loop i {\n    initial total = 0;\n    while i < len(xs);\n    local item = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(item);\n  };\n  r.total\n};",
+      "expectedOutput": "int:38",
+      "expectedTypes": [
+        "xs: Vec(int)",
+        "weight: (int) -> int",
+        "r.total: int"
+      ]
+    },
+    {
+      "id": "overview-port-script",
+      "title": "Capability-port CLI script",
+      "description": "Form-0 effect blocks emit output through explicit port writes without ambient hidden state.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "writeLog(msg: Utf8String) {\n  print(msg);\n}\n\nmain() -> int = {\n  writeLog(\"zed: 3\");\n  3\n};",
+      "expectedOutput": "int:3",
+      "expectedTypes": [
+        "writeLog: (Utf8String) -> () [writesExternal]",
+        "main: () -> int"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "overview-change-threshold",
+      "title": "Tighten the filter threshold",
+      "prompt": "Try changing `x > 3` to `x > 5` in `weight` and observe how only `6` and `9` contribute (`12 + 18 = 30`).",
+      "hint": "Every value `<= 5` maps to `0`, shrinking the final loop total from `38` to `30`.",
+      "mode": "executable",
+      "tryCode": "weight(positional x: int) -> int = if x > 5 { x * 2 } else { 0 };\n\nmain() -> int = {\n  local xs = [2, 4, 6, 9];\n  local r = loop i {\n    initial total = 0;\n    while i < len(xs);\n    local item = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(item);\n  };\n  r.total\n};",
+      "expectedOutput": "int:30"
+    }
+  ]
+}

@@ -1,0 +1,313 @@
+// Self-hosted R9-01a structured JSON diagnostics, verified closed repair menus,
+// and fail-closed automated patch-apply RPC in pure Zed.
+
+// --- Severity, diagnostic codes, repair safety & patch RPC error codes ---
+diag_sev_error() -> int = 1;
+diag_sev_warn() -> int = 2;
+diag_sev_info() -> int = 3;
+
+diag_code_type_mismatch() -> int = 1;
+diag_code_div_by_zero() -> int = 2;
+diag_code_missing_arm() -> int = 3;
+diag_code_unbound() -> int = 4;
+diag_code_taint_sink() -> int = 5;
+
+repair_behavior_preserving() -> int = 1;
+repair_semantic_choice() -> int = 2;
+repair_draft() -> int = 3;
+
+rpc_ok() -> int = 0;
+rpc_err_stale_hash() -> int = -1;
+rpc_err_unverified() -> int = -2;
+rpc_err_strict_draft() -> int = -3;
+rpc_err_span_oob() -> int = -4;
+rpc_err_overlap() -> int = -5;
+
+struct RepairMenuEntry {
+    repair_id: int,
+    safety: int,
+    expect_hash: int,
+    verified: bool,
+    edit_start: int,
+    edit_end: int,
+}
+
+struct AgentDiagDoc {
+    code_id: int,
+    severity: int,
+    file_id: int,
+    span_start: int,
+    span_end: int,
+    constraints: [int],
+    repairs: [RepairMenuEntry],
+}
+
+struct EditSpan {
+    start: int,
+    end_pos: int,
+    new_hash: int,
+}
+
+struct PatchRpcResult {
+    ok: bool,
+    err_code: int,
+    err_atom: Utf8String,
+    applied_count: int,
+    new_hash: int,
+}
+
+rpc_get_i(xs: [int], i: int, dflt: int) -> int =
+    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
+
+rpc_mix(a: int, b: int) -> int = {
+    local m = bitXor(a * 1315423911 + 2654435761, b + 1000003);
+    abs(bitXor(m, shr(abs(m), 13))) mod 1000000007
+};
+
+// --- 1. Pure-Zed RFC-8259 JSON String & Number Formatting ---
+rpc_digit(d: int) -> Utf8String = match d {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
+    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
+};
+
+rpc_hex_nibble(n: int) -> Utf8String = match n {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7",
+    8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
+};
+
+rpc_nat_str(n: int, acc: Utf8String) -> Utf8String =
+    if n < 10 { rpc_digit(n) ++ acc } else { rpc_nat_str(n div 10, rpc_digit(n mod 10) ++ acc) };
+
+rpc_int_str(n: int) -> Utf8String =
+    if n < 0 { "-" ++ rpc_nat_str(-n, "") } else { rpc_nat_str(n, "") };
+
+rpc_hex8(v: int) -> Utf8String = {
+    local x = abs(v);
+    local lp = loop i {
+        while i < 8;
+        initial cur = x;
+        initial out = "";
+        out' = rpc_hex_nibble(cur mod 16) ++ out;
+        cur' = cur div 16;
+    };
+    lp.out
+};
+
+rpc_ascii_byte(b: int) -> Utf8String = match b {
+    32 -> " ", 33 -> "!", 35 -> "#", 36 -> "$", 37 -> "%", 38 -> "&", 39 -> "'",
+    40 -> "(", 41 -> ")", 42 -> "*", 43 -> "+", 44 -> ",", 45 -> "-", 46 -> ".", 47 -> "/",
+    48 -> "0", 49 -> "1", 50 -> "2", 51 -> "3", 52 -> "4", 53 -> "5", 54 -> "6", 55 -> "7",
+    56 -> "8", 57 -> "9", 58 -> ":", 59 -> ";", 60 -> "<", 61 -> "=", 62 -> ">", 63 -> "?",
+    64 -> "@", 91 -> "[", 93 -> "]", 94 -> "^", 95 -> "_", 96 -> "`", 123 -> "{", 124 -> "|", 125 -> "}", 126 -> "~",
+    65 -> "A", 66 -> "B", 67 -> "C", 68 -> "D", 69 -> "E", 70 -> "F", 71 -> "G",
+    72 -> "H", 73 -> "I", 74 -> "J", 75 -> "K", 76 -> "L", 77 -> "M", 78 -> "N",
+    79 -> "O", 80 -> "P", 81 -> "Q", 82 -> "R", 83 -> "S", 84 -> "T", 85 -> "U",
+    86 -> "V", 87 -> "W", 88 -> "X", 89 -> "Y", 90 -> "Z",
+    97 -> "a", 98 -> "b", 99 -> "c", 100 -> "d", 101 -> "e", 102 -> "f", 103 -> "g",
+    104 -> "h", 105 -> "i", 106 -> "j", 107 -> "k", 108 -> "l", 109 -> "m", 110 -> "n",
+    111 -> "o", 112 -> "p", 113 -> "q", 114 -> "r", 115 -> "s", 116 -> "t", 117 -> "u",
+    118 -> "v", 119 -> "w", 120 -> "x", 121 -> "y", 122 -> "z", _ -> "?",
+};
+
+// RFC-8259 compliant byte escaping: escapes quotes, backslashes, and all 0x00..=0x1F controls.
+rpc_escape_json_bytes(bs: Bytes) -> Utf8String = {
+    local lp = loop i {
+        while i < bs.len;
+        initial out = "";
+        local b = bs.get(i) else #outOfBounds -> 0;
+        local seg = if b == 34 { "\\\"" }
+            else if b == 92 { "\\\\" }
+            else if b == 8 { "\\b" }
+            else if b == 12 { "\\f" }
+            else if b == 10 { "\\n" }
+            else if b == 13 { "\\r" }
+            else if b == 9 { "\\t" }
+            else if b < 32 { "\\u00" ++ rpc_hex_nibble(b div 16) ++ rpc_hex_nibble(b mod 16) }
+            else { rpc_ascii_byte(b) };
+        out' = out ++ seg;
+    };
+    "\"" ++ lp.out ++ "\""
+};
+
+diag_code_str(code_id: int) -> Utf8String = match code_id {
+    1 -> "E_TYPE_MISMATCH",
+    2 -> "E_DIV_BY_ZERO",
+    3 -> "E_MISSING_FAILURE_ARM",
+    4 -> "E_UNBOUND",
+    5 -> "E_TAINT_SINK",
+    _ -> "E_UNKNOWN",
+};
+
+diag_sev_str(sev: int) -> Utf8String = match sev {
+    1 -> "error",
+    2 -> "warning",
+    _ -> "info",
+};
+
+repair_safety_str(safety: int) -> Utf8String = match safety {
+    1 -> "BehaviorPreserving",
+    2 -> "SemanticChoice",
+    3 -> "Draft",
+    _ -> "Unknown",
+};
+
+constraint_tag_str(cid: int) -> Utf8String = match cid {
+    1 -> "denom != 0",
+    2 -> "x in [0..=100]",
+    3 -> "x == 0 (mod 4)",
+    4 -> "unit == m/s",
+    5 -> "taint == #untrusted",
+    _ -> "true",
+};
+
+emit_constraints_json(cs: [int]) -> Utf8String = {
+    local lp = loop i {
+        while i < cs.len;
+        initial out = "";
+        local sep = if i == 0 { "" } else { "," };
+        out' = out ++ sep ++ "\"" ++ constraint_tag_str(rpc_get_i(cs, i, 0)) ++ "\"";
+    };
+    "[" ++ lp.out ++ "]"
+};
+
+emit_repair_entry_json(r: RepairMenuEntry) -> Utf8String =
+    "{\"id\":" ++ rpc_int_str(r.repair_id)
+        ++ ",\"safety\":\"" ++ repair_safety_str(r.safety)
+        ++ "\",\"expect_hash\":\"" ++ rpc_hex8(r.expect_hash)
+        ++ "\",\"verified\":" ++ (if r.verified { "true" } else { "false" })
+        ++ ",\"span\":{\"start\":" ++ rpc_int_str(r.edit_start)
+        ++ ",\"end\":" ++ rpc_int_str(r.edit_end) ++ "}}";
+
+emit_repairs_json(rs: [RepairMenuEntry]) -> Utf8String = {
+    local lp = loop i {
+        while i < rs.len;
+        initial out = "";
+        local sep = if i == 0 { "" } else { "," };
+        local r = rs[i] else #outOfBounds -> RepairMenuEntry(repair_id: 0, safety: 0, expect_hash: 0, verified: false, edit_start: 0, edit_end: 0);
+        out' = out ++ sep ++ emit_repair_entry_json(r);
+    };
+    "[" ++ lp.out ++ "]"
+};
+
+emit_diag_doc_json(doc: AgentDiagDoc) -> Utf8String =
+    "{\"code\":\"" ++ diag_code_str(doc.code_id)
+        ++ "\",\"severity\":\"" ++ diag_sev_str(doc.severity)
+        ++ "\",\"span\":{\"file\":" ++ rpc_int_str(doc.file_id)
+        ++ ",\"start\":" ++ rpc_int_str(doc.span_start)
+        ++ ",\"end\":" ++ rpc_int_str(doc.span_end)
+        ++ "},\"active_constraints\":" ++ emit_constraints_json(doc.constraints)
+        ++ ",\"repairs\":" ++ emit_repairs_json(doc.repairs) ++ "}";
+
+// --- 2. O(E log E) Iterative Merge Sort & Fail-Closed Patch-Apply RPC ---
+edit_less(a: EditSpan, b: EditSpan) -> bool =
+    a.start < b.start || (a.start == b.start && a.end_pos <= b.end_pos);
+
+edit_at(xs: [EditSpan], i: int) -> EditSpan =
+    xs[i] else #outOfBounds -> EditSpan(start: 0, end_pos: 0, new_hash: 0);
+
+merge_run(src: [EditSpan], l: int, m: int, r: int, acc: [EditSpan]) -> [EditSpan] = {
+    local total = r - l;
+    local lp = loop step {
+        while step < total;
+        initial i = l;
+        initial j = m;
+        initial out = acc;
+        local take_left = i < m && (j >= r || edit_less(edit_at(src, i), edit_at(src, j)));
+        out' = out.push(if take_left { edit_at(src, i) } else { edit_at(src, j) });
+        i' = if take_left { i + 1 } else { i };
+        j' = if take_left { j } else { j + 1 };
+    };
+    lp.out
+};
+
+merge_pass(src: [EditSpan], width: int, pos: int, n: int, dst: [EditSpan]) -> [EditSpan] =
+    if pos >= n {
+        dst
+    } else {
+        local m0 = pos + width;
+        local m = if m0 < n { m0 } else { n };
+        local r0 = pos + width * 2;
+        local r = if r0 < n { r0 } else { n };
+        merge_pass(src, width, r, n, merge_run(src, pos, m, r, dst))
+    };
+
+sort_edits_loop(xs: [EditSpan], width: int, n: int) -> [EditSpan] =
+    if width >= n {
+        xs
+    } else {
+        local empty: [EditSpan] = [];
+        sort_edits_loop(merge_pass(xs, width, 0, n, empty), width * 2, n)
+    };
+
+sort_edits(xs: [EditSpan]) -> [EditSpan] =
+    if xs.len <= 1 { xs } else { sort_edits_loop(xs, 1, xs.len) };
+
+check_sorted_edits(sorted: [EditSpan], doc_len: int, i: int, prev_start: int, prev_end: int, acc_hash: int) -> PatchRpcResult =
+    if i >= sorted.len {
+        PatchRpcResult(ok: true, err_code: rpc_ok(), err_atom: "", applied_count: sorted.len, new_hash: acc_hash)
+    } else {
+        local cur = edit_at(sorted, i);
+        if cur.start < 0 || cur.end_pos < cur.start || cur.end_pos > doc_len {
+            PatchRpcResult(ok: false, err_code: rpc_err_span_oob(), err_atom: "#spanOutOfBounds", applied_count: 0, new_hash: 0)
+        } else if i > 0 && (cur.start < prev_end || (cur.start == prev_start && cur.end_pos == prev_end)) {
+            PatchRpcResult(ok: false, err_code: rpc_err_overlap(), err_atom: "#overlappingEdits", applied_count: 0, new_hash: 0)
+        } else {
+            local h1 = rpc_mix(acc_hash, cur.start * 31 + cur.end_pos * 17 + cur.new_hash);
+            check_sorted_edits(sorted, doc_len, i + 1, cur.start, cur.end_pos, h1)
+        }
+    };
+
+apply_verified_patch_rpc(
+    doc_len: int,
+    current_hash: int,
+    expect_hash: int,
+    verified: bool,
+    safety: int,
+    strict_mode: bool,
+    edits: [EditSpan],
+) -> PatchRpcResult =
+    if doc_len < 0 {
+        PatchRpcResult(ok: false, err_code: rpc_err_span_oob(), err_atom: "#spanOutOfBounds", applied_count: 0, new_hash: 0)
+    } else if expect_hash != current_hash {
+        PatchRpcResult(ok: false, err_code: rpc_err_stale_hash(), err_atom: "#staleExpectHash", applied_count: 0, new_hash: 0)
+    } else if !verified || safety < repair_behavior_preserving() || safety > repair_draft() {
+        PatchRpcResult(ok: false, err_code: rpc_err_unverified(), err_atom: "#unverifiedRepair", applied_count: 0, new_hash: 0)
+    } else if strict_mode && safety == repair_draft() {
+        PatchRpcResult(ok: false, err_code: rpc_err_strict_draft(), err_atom: "#unverifiedRepair", applied_count: 0, new_hash: 0)
+    } else if edits.len == 0 {
+        PatchRpcResult(ok: false, err_code: rpc_err_span_oob(), err_atom: "#spanOutOfBounds", applied_count: 0, new_hash: 0)
+    } else {
+        local sorted = sort_edits(edits);
+        check_sorted_edits(sorted, doc_len, 0, -1, -1, rpc_mix(current_hash, sorted.len))
+    };
+
+// O(N) scaling benchmark helper: emits N structured DiagDoc JSON records + applies N verified patch RPCs.
+bench_repair_diag_batch(n: int) -> int = {
+    local count = if n < 1 { 1 } else { n };
+    local lp = loop i {
+        while i < count;
+        initial acc = 17;
+        local cur_h = rpc_mix(i + 1, 7919);
+        local doc = AgentDiagDoc(
+            code_id: (i mod 5) + 1,
+            severity: diag_sev_error(),
+            file_id: 1,
+            span_start: i * 16,
+            span_end: i * 16 + 8,
+            constraints: [1, 2],
+            repairs: [RepairMenuEntry(repair_id: i, safety: repair_behavior_preserving(), expect_hash: cur_h, verified: true, edit_start: i * 16, edit_end: i * 16 + 8)],
+        );
+        local js = emit_diag_doc_json(doc);
+        local pr = apply_verified_patch_rpc(
+            count * 16 + 32,
+            cur_h,
+            cur_h,
+            true,
+            repair_behavior_preserving(),
+            true,
+            [EditSpan(start: i * 16, end_pos: i * 16 + 4, new_hash: i + 100), EditSpan(start: i * 16 + 6, end_pos: i * 16 + 10, new_hash: i + 200)],
+        );
+        acc' = if pr.ok { rpc_mix(acc, js.len + pr.new_hash) } else { -1 };
+    };
+    lp.acc
+};

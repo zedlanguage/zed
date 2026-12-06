@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "id": "frames-dbsp",
+  "tierId": "domains",
+  "bfsLevel": 3,
+  "anchor": "#frames-dbsp",
+  "title": "Bounded Frame Rings (`frames[-k]`) & DBSP Waves",
+  "summary": "Temporal recurrences that only inspect the last `k` steps (`frames[-1]`, `frames[-2]`) lower to `O(1)` ring buffers. Streaming collections process incremental `ZSet` weight deltas (`+1`/`-1`) via DBSP waves.",
+  "highlights": [],
+  "prerequisites": [
+    "ddg-parallelism",
+    "indexed-families"
+  ],
+  "seeAlso": [
+    "c-ffi-dlpack",
+    "perceus-persistent"
+  ],
+  "sections": [
+    {
+      "heading": "Bounded `frames[-k]` Ring Buffers & Incremental DBSP Z-Set Waves",
+      "body": "When a recurrence or temporal loop looks back at most `k` ticks, Zed lowers history storage to an `O(1)` fixed-size ring buffer instead of keeping unbounded arrays. For streaming queries, DBSP propagates signed weight deltas (`+1` insert, `-1` retract) incrementally in `O(|delta|)` work.",
+      "keyPoints": [
+        "Lookback depth `k` determines exact ring capacity statically with zero heap growth per tick.",
+        "DBSP delay operators (`z^-1`) enforce positive cycle delay `Delta(C) > 0` before execution."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "frames-fib-window",
+      "title": "Depth-2 sliding recurrence in `O(1)` state",
+      "description": "Tracks only the last two Fibonacci states across `n` loop ticks without allocating history.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "fibWindow(positional n: int) -> int = {\n  local r = loop t {\n    initial prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\n\nmain() -> int = fibWindow(9);",
+      "expectedOutput": "int:34",
+      "expectedTypes": [
+        "r: { prev2: int, prev1: int }"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "frames-try-tick-10",
+      "title": "Advance the window to tick 10",
+      "prompt": "Try changing `fibWindow(9)` to `fibWindow(10)` (`55`) and scrub the Frame Tick slider below to watch slot `tick % 4` overwrite cleanly in `O(1)` space.",
+      "hint": "`fibWindow(10)` produces `int:55` while retaining only 2 state variables.",
+      "mode": "executable",
+      "tryCode": "fibWindow(positional n: int) -> int = {\n  local r = loop t {\n    initial prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\n\nmain() -> int = fibWindow(10);",
+      "expectedOutput": "int:55"
+    }
+  ],
+  "visualizer": {
+    "kind": "frame_ring",
+    "title": "O(1) Frame Ring (`frames[-k]`) & DBSP Wave Visualizer",
+    "defaultConfig": {
+      "capacity": 4,
+      "windowDepth": 3,
+      "currentTick": 5
+    },
+    "presets": [
+      {
+        "label": "Tick 0 (Startup)",
+        "payload": {
+          "capacity": 4,
+          "windowDepth": 3,
+          "currentTick": 0
+        }
+      },
+      {
+        "label": "Tick 5 (Steady Ring)",
+        "payload": {
+          "capacity": 4,
+          "windowDepth": 3,
+          "currentTick": 5
+        }
+      },
+      {
+        "label": "Tick 10 (Wrapped)",
+        "payload": {
+          "capacity": 4,
+          "windowDepth": 3,
+          "currentTick": 10
+        }
+      }
+    ],
+    "guidance": "Advance the tick slider to watch `frames[0]`, `frames[-1]`, and `frames[-2]` rotate across 4 fixed slots."
+  }
+}

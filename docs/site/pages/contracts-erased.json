@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "id": "contracts-erased",
+  "tierId": "systems",
+  "bfsLevel": 4,
+  "anchor": "#contracts-erased",
+  "title": "Contracts, `@law`, `@erased` & `@approx`",
+  "summary": "Attach mathematical specifications directly to code: `@erased` ghost fields occupy 0 runtime bytes, `@law` assertions verify algebraic invariants, and `@approx` tracks explicit floating-point error budgets.",
+  "highlights": [],
+  "prerequisites": [
+    "showcase-units-security",
+    "perceus-persistent"
+  ],
+  "seeAlso": [
+    "c-ffi-dlpack",
+    "egraph-certs-zir"
+  ],
+  "sections": [
+    {
+      "heading": "Zero-Byte `@erased` Ghost State, Trait `@law`s, and `@approx`",
+      "body": "Proof witnesses and ghost structures marked `@erased` exist strictly during static verification and occupy zero runtime bytes. Algebraic `@law` specifications on traits and functions, refinement postconditions (`@ensure`), and `@approx` floating-point error budgets verify invariants without adding production overhead.",
+      "keyPoints": [
+        "`@erased` types and fields are stripped before ABI layout solving so C struct sizes and hashes stay identical.",
+        "Non-erased runtime expressions cannot observe `@erased` ghost state.",
+        "Trait laws (`@law`) and `@ensure` refinement obligations discharge statically before codegen."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "contracts-erased-packet",
+      "title": "Zero-byte `@erased` ghost model with `@law` and `@ensure`",
+      "description": "Pairs an erased specification struct with an algebraic `@law` and `@ensure` contract that compiles away cleanly before codegen.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "@erased\nstruct GhostAudit {\n  seq: int = 0\n}\n\nstruct Packet {\n  tag: u8 = 0,\n  val: u64 = 0\n}\n\n@law\npacketNonNeg(tag: u8, val: u64) -> bool = tag + val >= 0;\n\n@ensure(tag + val >= 0)\npacketScore(tag: u8, val: u64) -> int = tag + val;\n\nmain() -> int = {\n  local p = Packet(tag: 1, val: 41);\n  packetScore(tag: p.tag, val: p.val)\n};",
+      "expectedOutput": "int:42",
+      "expectedTypes": [
+        "GhostAudit: 0 runtime bytes",
+        "packetScore: (u8, u64) -> int"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "contracts-try-header",
+      "title": "Add a second erased proof witness alongside a header struct",
+      "prompt": "Try defining `@erased struct ProofWitness { epoch: int = 0 }` alongside `Header { kind: u16, len: u32 }` and verify runtime fields compute cleanly while `ProofWitness` occupies zero runtime bytes.",
+      "hint": "Runtime code accesses `h.kind` and `h.len` without ever allocating storage for erased specification models.",
+      "mode": "executable",
+      "tryCode": "@erased\nstruct ProofWitness {\n  epoch: int = 0\n}\n\nstruct Header {\n  kind: u16 = 0,\n  len: u32 = 0\n}\n\nmain() -> int = {\n  local h = Header(kind: 2, len: 6);\n  h.kind + h.len\n};",
+      "expectedOutput": "int:8"
+    }
+  ]
+}

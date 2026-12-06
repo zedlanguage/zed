@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "id": "ddg-parallelism",
+  "tierId": "domains",
+  "bfsLevel": 3,
+  "anchor": "#ddg-parallelism",
+  "title": "DDG Auto-Parallelism & Canonical Reductions",
+  "summary": "Because expressions are pure, the compiler lifts independent computations into a Data-Dependency Graph (DDG) scheduled by a Chase-Lev heartbeat work-stealer, while canonical tree folds keep reductions deterministic.",
+  "highlights": [],
+  "prerequisites": [
+    "showcase-parallel-memory",
+    "indexed-families"
+  ],
+  "seeAlso": [
+    "frames-dbsp",
+    "egraph-certs-zir"
+  ],
+  "sections": [
+    {
+      "heading": "DDG Extraction, Heartbeat Work-Stealing, and Canonical Tree Folds",
+      "body": "Pure data-dependency graphs expose latent fork-join concurrency without explicit thread pools or locks. The runtime schedules independent tasks onto Chase-Lev deques using amortized heartbeat promotion and combines parallel reductions in canonical balanced-tree order.",
+      "keyPoints": [
+        "Independent bindings `local a = ...; local b = ...;` automatically become parallel sibling lanes.",
+        "Canonical tree reductions keep floating-point and integer folds bit-identical across 1..N cores."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "ddg-independent-branches",
+      "title": "Independent sibling tasks merged deterministically",
+      "description": "Computes `branchA` and `branchB` with zero cross-dependency before summing their results.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\n\nmain() -> int = {\n  local a = branchA(x: 4);\n  local b = branchB(x: 5);\n  a + b\n};",
+      "expectedOutput": "int:44",
+      "expectedTypes": [
+        "a: int",
+        "b: int",
+        "a, b: parallel DDG sibling tasks"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "ddg-try-data-edge",
+      "title": "Introduce a data edge between `a` and `b`",
+      "prompt": "Try passing `a` into `branchB(x: a)` and note how a single data dependency automatically serializes the two tasks.",
+      "hint": "`branchA(4) = 17`, then `branchB(17) = 87`, giving `17 + 87 = 104`.",
+      "mode": "executable",
+      "tryCode": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\n\nmain() -> int = {\n  local a = branchA(x: 4);\n  local b = branchB(x: a);\n  a + b\n};",
+      "expectedOutput": "int:104"
+    }
+  ],
+  "visualizer": {
+    "kind": "dag",
+    "title": "Interactive DDG & Parallel `&&&`/`|||` Scheduler",
+    "defaultConfig": {
+      "parallelBool": true
+    },
+    "presets": [
+      {
+        "label": "Parallel DDG + &&&",
+        "payload": {
+          "parallelBool": true
+        }
+      },
+      {
+        "label": "Sequential Baseline",
+        "payload": {
+          "parallelBool": false
+        }
+      }
+    ],
+    "guidance": "Compare the 2-lane parallel DDG against the sequential baseline."
+  }
+}

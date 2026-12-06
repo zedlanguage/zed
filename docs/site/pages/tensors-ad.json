@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "id": "tensors-ad",
+  "tierId": "domains",
+  "bfsLevel": 3,
+  "anchor": "#tensors-ad",
+  "title": "Tensor Layouts & Automatic Differentiation",
+  "summary": "Shape-indexed tensors support verified row-major, column-major, and XOR-swizzled bank-conflict-free layouts. Forward-mode JVP and reverse-mode VJP (with binomial Revolve checkpointing) differentiate pure functions automatically.",
+  "highlights": [],
+  "prerequisites": [
+    "indexed-families",
+    "units-affine"
+  ],
+  "seeAlso": [
+    "showcase-ad-proofs-ffi",
+    "c-ffi-dlpack"
+  ],
+  "sections": [
+    {
+      "heading": "Verified Tensor Layouts & Forward/Reverse Automatic Differentiation",
+      "body": "Shape-indexed tensors decouple logical coordinates `(row, col)` from physical memory layout (`row_major`, `col_major`, or bank-conflict-free `xor_swizzle`). Forward-mode JVP and reverse-mode VJP (with binomial Revolve checkpointing for bounded memory) differentiate pure functions cleanly.",
+      "keyPoints": [
+        "Swizzled addressing is a bijection over tile slots that eliminates shared-memory bank conflicts.",
+        "Dual-number forward AD and tape-free/Revolve reverse AD preserve exact mathematical derivatives."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "ad-dual-number-jvp",
+      "title": "Forward-mode dual-number derivative `(val, deriv)`",
+      "description": "Evaluates `f(x) = 3x^2 + 2x + 1` and its exact tangent `f'(x) = 6x + 2` via Form-2 dual records.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "dualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  val = aVal * bVal;\n  tan = aVal * bTan + aTan * bVal;\n}\n\npolyDual(x: int) {\n  local sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  val = sq.val * 3 + x * 2 + 1;\n  tan = sq.tan * 3 + 2;\n}\n\nmain() -> int = {\n  local d = polyDual(x: 3);\n  d.val + d.tan\n};",
+      "expectedOutput": "int:54",
+      "expectedTypes": [
+        "d: { val: int, tan: int }",
+        "d.val: 34, d.tan: 20"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "ad-try-x5",
+      "title": "Inspect tangent slope at `x = 5`",
+      "prompt": "Try evaluating `polyDual(x: 5).tan` (`6 * 5 + 2 = 32`) and switch the Tensor Layout Visualizer below to XOR-Swizzled mode.",
+      "hint": "Dual multiplication computes `(x^2)' = 2x` automatically via the product rule.",
+      "mode": "executable",
+      "tryCode": "dualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  val = aVal * bVal;\n  tan = aVal * bTan + aTan * bVal;\n}\npolyDual(x: int) {\n  local sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  val = sq.val * 3 + x * 2 + 1;\n  tan = sq.tan * 3 + 2;\n}\nmain() -> int = polyDual(x: 5).tan;",
+      "expectedOutput": "int:32"
+    }
+  ],
+  "visualizer": {
+    "kind": "tensor_layout",
+    "title": "Tensor Shape, Stride & XOR-Swizzle Visualizer",
+    "defaultConfig": {
+      "rows": 4,
+      "cols": 4,
+      "mode": "row_major"
+    },
+    "presets": [
+      {
+        "label": "Row-Major",
+        "payload": {
+          "rows": 4,
+          "cols": 4,
+          "mode": "row_major"
+        }
+      },
+      {
+        "label": "Column-Major",
+        "payload": {
+          "rows": 4,
+          "cols": 4,
+          "mode": "col_major"
+        }
+      },
+      {
+        "label": "XOR-Swizzle",
+        "payload": {
+          "rows": 4,
+          "cols": 4,
+          "mode": "xor_swizzle"
+        }
+      }
+    ],
+    "guidance": "Compare bank index distribution across Row-Major, Column-Major, and XOR-Swizzle addressing."
+  }
+}

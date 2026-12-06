@@ -1,0 +1,115 @@
+{
+  "schemaVersion": 1,
+  "id": "hierarchical-maps",
+  "tierId": "collections",
+  "bfsLevel": 2,
+  "anchor": "#hierarchical-maps",
+  "title": "Multi-Level Maps & Hierarchical `colspan` Tables",
+  "summary": "Nested Zed maps and indexed families (`sales[region][quarter][sku]`) form keypath trees. The interactive table visualizer below groups shared ancestor keys with exact HTML `colspan` (and `rowspan` for ragged paths) across arbitrary nesting depths.",
+  "highlights": [
+    "Shared keypath prefixes collapse into spanning header cells (`colspan`) automatically.",
+    "Hover any leaf cell or ancestor header to inspect its full Zed keypath `map[k1][k2][k3]`.",
+    "Edit the JSON/keypath dataset live below to test 1-, 2-, 3-, and 4-level hierarchies including ragged maps."
+  ],
+  "prerequisites": [
+    "morphisms-maps",
+    "remapping-grouping"
+  ],
+  "seeAlso": [
+    "indexed-families",
+    "showcase-blocks-records"
+  ],
+  "sections": [
+    {
+      "heading": "Nested Maps as Keypath Trees With `colspan` Grouping",
+      "body": "Multi-level Zed maps (`sales[region][subregion][quarter]`) naturally form keypath trees. Rendering them in tabular form groups shared higher-level keys with exact HTML `colspan` spans and fills ragged depths with `rowspan`, so readers immediately see both hierarchy and leaf values.",
+      "keyPoints": [
+        "Every ancestor header's `colspan` equals the exact sum of leaf columns beneath it.",
+        "Ragged mixed-depth maps preserve both direct leaves and deeper nested sub-trees without dropping values.",
+        "Hovering any cell highlights its full keypath prefix chain up to the root."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "hier-region-rollup",
+      "title": "Hierarchical region rollup via nested Form-2 records",
+      "description": "Models a two-level regional revenue tree using nested Form-2 blocks and aggregates totals.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "quarterPair(q1: int, q2: int) {\n  q1 = q1;\n  q2 = q2;\n}\n\nmain() -> int = {\n  local north = quarterPair(q1: 142, q2: 168);\n  local south = quarterPair(q1: 95, q2: 112);\n  north.q1 + north.q2 + south.q1 + south.q2\n};",
+      "expectedOutput": "int:517",
+      "expectedTypes": [
+        "north: { q1: int, q2: int }",
+        "south: { q1: int, q2: int }"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "hier-try-emea-total",
+      "title": "Compute the Europe branch rollup",
+      "prompt": "Try replacing North/South numbers with Europe West (`204, 221`) and East (`88, 103`), and compare with the interactive Multi-Level Map Table Visualizer below.",
+      "hint": "`204 + 221 + 88 + 103 = 616`.",
+      "mode": "executable",
+      "tryCode": "quarterPair(q1: int, q2: int) { q1 = q1; q2 = q2; }\n\nmain() -> int = {\n  local west = quarterPair(q1: 204, q2: 221);\n  local east = quarterPair(q1: 88, q2: 103);\n  west.q1 + west.q2 + east.q1 + east.q2\n};",
+      "expectedOutput": "int:616"
+    }
+  ],
+  "visualizer": {
+    "kind": "map_table",
+    "title": "Interactive Multi-Level Map `colspan` Table Visualizer",
+    "defaultConfig": {
+      "preset": "regionalSales",
+      "mode": "nested"
+    },
+    "presets": [
+      {
+        "label": "3-Level Regional Sales",
+        "mode": "nested",
+        "payload": {
+          "America": {
+            "North": {
+              "Q1": 142,
+              "Q2": 168
+            },
+            "South": {
+              "Q1": 95,
+              "Q2": 112
+            }
+          },
+          "Europe": {
+            "West": {
+              "Q1": 204,
+              "Q2": 221
+            },
+            "East": {
+              "Q1": 88,
+              "Q2": 103
+            }
+          }
+        }
+      },
+      {
+        "label": "Ragged Mixed-Depth Telemetry",
+        "mode": "nested",
+        "payload": {
+          "cpu": {
+            "core0": {
+              "tempC": 54,
+              "freqGHz": 4.8
+            },
+            "tempAvg": 52
+          },
+          "memoryGB": 64,
+          "io": {
+            "nvme0": {
+              "readMBs": 3400
+            }
+          }
+        }
+      }
+    ],
+    "guidance": "Switch between Column-Colspan Tree and Pivot Row+Col modes, or edit Zed keypath assignments directly (`sales[APAC][Q1] = 190`)."
+  }
+}

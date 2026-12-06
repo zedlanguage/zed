@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "id": "egraph-certs-zir",
+  "tierId": "internals",
+  "bfsLevel": 5,
+  "anchor": "#egraph-certs-zir",
+  "title": "E-Graphs, Farkas Proof Certificates & RVSDG ZIR",
+  "summary": "Optimizing rewrites and linear-inequality proofs emit compact certificates checked by a tiny, dependency-free Trusted Computing Base (`zed-verify`) whose soundness is machine-checked in Lean 4 (`--trust=0`).",
+  "highlights": [],
+  "prerequisites": [
+    "interleaved-pe",
+    "type-lattice-domains"
+  ],
+  "seeAlso": [
+    "ddg-parallelism",
+    "contracts-erased"
+  ],
+  "sections": [
+    {
+      "heading": "Congruence-Closure E-Graphs, Tiny Lean-Verified TCB, and Self-Hosting",
+      "body": "Algebraic rewrites run in a flat-arena congruence-closure e-graph with Knuth-Dijkstra acyclic cost extraction. Rather than trusting optimizer heuristics, rewrites, Farkas linear-inequality bounds, and DDG `TraceOrderCert` schedules emit compact certificates replayed by the tiny dependency-free `zed-verify` Trusted Computing Base, whose core soundness theorems are verified in Lean 4 (`--trust=0`).",
+      "keyPoints": [
+        "Strict IEEE-754 float ops and `@cryptosafe` wipe regions are guarded against unsound algebraic rewrites.",
+        "All RVSDG ZIR lowering, Perceus RC insertion, and backend emission preserve 4-way differential parity.",
+        "Zed's compiler passes and bootstrap standard library (`libzed`) are progressively self-hosted in pure Zed."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "egraph-certified-identity",
+      "title": "Certified algebraic equivalence lowered to RVSDG ZIR",
+      "description": "Demonstrates an algebraic identity certified by e-graph witness before Cranelift AOT emission.",
+      "mode": "executable",
+      "parityCheck": true,
+      "code": "linearIdentity(x: int) -> int = (x + x) + (x * 0);\n\nmain() -> int = linearIdentity(x: 21);",
+      "expectedOutput": "int:42",
+      "expectedTypes": [
+        "(x + x) + (x * 0) == x * 2 (certified)"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "egraph-try-rewritten-form",
+      "title": "Compare the simplified form `x * 2`",
+      "prompt": "Try rewriting the body directly as `x * 2` and verify identical canonical output `int:42` across all 4 compiler tiers.",
+      "hint": "Every certified optimization preserves bit-identical output against the reference kernel.",
+      "mode": "executable",
+      "tryCode": "linearIdentity(x: int) -> int = x * 2;\nmain() -> int = linearIdentity(x: 21);",
+      "expectedOutput": "int:42"
+    }
+  ]
+}

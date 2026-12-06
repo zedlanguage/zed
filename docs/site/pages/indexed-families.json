@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "id": "indexed-families",
+  "tierId": "collections",
+  "bfsLevel": 2,
+  "anchor": "#indexed-families",
+  "title": "Indexed Families & Anti-Diagonal Wavefronts",
+  "summary": "Write dynamic programming directly as recurrence equations over index domains (`d[i in 0..=n][j in 0..=m] = ...`). Zed analyzes the dependency stencil and schedules each anti-diagonal wavefront in parallel.",
+  "highlights": [],
+  "prerequisites": [
+    "morphisms-maps"
+  ],
+  "seeAlso": [
+    "ddg-parallelism",
+    "frames-dbsp"
+  ],
+  "sections": [
+    {
+      "heading": "Dynamic Programming as Recurrence Families",
+      "body": "Dynamic programming problems express directly as indexed recurrences over a rectangular domain. When cell `(i, j)` depends only on `(i - 1, j)` and `(i, j - 1)`, the compiler certifies a positive hyperplane normal `n = (1, 1)` so every cell along anti-diagonal `i + j == t` runs in parallel.",
+      "keyPoints": [
+        "Strict hyperplane progress (`n . d_k >= 1`) guarantees acyclicity and deterministic wavefront barriers.",
+        "Zero manual thread synchronization is needed when writing recurrences."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "families-binomial-grid",
+      "title": "Lattice-path recurrence (central binomial `C(6, 3)`)",
+      "description": "Computes Pascal/lattice paths `d(i, j) = d(i - 1, j) + d(i, j - 1)` for a `3 x 3` grid.",
+      "mode": "executable",
+      "parityCheck": true,
+      "code": "paths(i: int, j: int) -> int =\n  if i <= 0 || j <= 0 { 1 }\n  else { paths(i: i - 1, j: j) + paths(i: i, j: j - 1) };\n\nmain() -> int = paths(i: 3, j: 3);",
+      "expectedOutput": "int:20",
+      "expectedTypes": [
+        "paths: (int, int) -> int"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "families-try-4x4",
+      "title": "Advance to the `4 x 4` grid (`C(8, 4) = 70`)",
+      "prompt": "Try changing `paths(i: 3, j: 3)` to `paths(i: 4, j: 4)` and drag the wavefront slider below to inspect every concurrent anti-diagonal `i + j == step`.",
+      "hint": "At `(4, 4)`, the lattice path count is `70`.",
+      "mode": "executable",
+      "tryCode": "paths(i: int, j: int) -> int =\n  if i <= 0 || j <= 0 { 1 }\n  else { paths(i: i - 1, j: j) + paths(i: i, j: j - 1) };\n\nmain() -> int = paths(i: 4, j: 4);",
+      "expectedOutput": "int:70"
+    }
+  ],
+  "visualizer": {
+    "kind": "wavefront",
+    "title": "2D Anti-Diagonal Wavefront Schedule Visualizer",
+    "defaultConfig": {
+      "rows": 4,
+      "cols": 4,
+      "activeStep": 3
+    },
+    "presets": [
+      {
+        "label": "Step 0 (Origin)",
+        "payload": {
+          "rows": 4,
+          "cols": 4,
+          "activeStep": 0
+        }
+      },
+      {
+        "label": "Step 3 (Peak Parallelism)",
+        "payload": {
+          "rows": 4,
+          "cols": 4,
+          "activeStep": 3
+        }
+      },
+      {
+        "label": "Step 6 (Sink)",
+        "payload": {
+          "rows": 4,
+          "cols": 4,
+          "activeStep": 6
+        }
+      }
+    ],
+    "guidance": "Observe how step `3` activates 4 independent `(i, j)` cells simultaneously along anti-diagonal `i + j == 3`."
+  }
+}

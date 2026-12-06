@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "id": "morphisms-maps",
+  "tierId": "collections",
+  "bfsLevel": 2,
+  "anchor": "#morphisms-maps",
+  "title": "Sequences, Sets & Maps as Morphisms",
+  "summary": "Every collection is a keyed morphism (`K -> V`). Arrays/sequences are keyed by `0..<len`, ordered maps preserve sorted key order, and `.slice` retains original keys.",
+  "highlights": [],
+  "prerequisites": [
+    "bindings-blocks",
+    "failure-as-data"
+  ],
+  "seeAlso": [
+    "remapping-grouping",
+    "hierarchical-maps",
+    "perceus-persistent"
+  ],
+  "sections": [
+    {
+      "heading": "Collections as Keyed Morphisms",
+      "body": "Sequences, arrays, sets, and ordered maps share a unified morphism model `K -> V`. Sequences map integer indices `0..<len` to values, indexing safely returns `V | #outOfBounds`, and `for` comprehensions build transformed sequences without mutating the source.",
+      "keyPoints": [
+        "Indexing `xs[i]` is always bounds-checked unless the index domain proves `0 <= i < len(xs)`.",
+        "`for i in 0..<n { expr }` constructs a new persistent sequence directly.",
+        "Persistent slices share backing storage without copying unchanged elements."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "morphisms-comprehension-sum",
+      "title": "Transforming and summing a sequence via comprehension",
+      "description": "Doubles each element into a new sequence and sums the result in a loop.",
+      "mode": "executable",
+      "parityCheck": true,
+      "code": "sumVec(positional xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local nums = [2, 4, 6, 9];\n  local doubled = for i in 0..<len(nums) {\n    local v = nums[i] else #outOfBounds -> 0;\n    v * 2\n  };\n  sumVec(doubled)\n};",
+      "expectedOutput": "int:42",
+      "expectedTypes": [
+        "nums: Vec(int)",
+        "doubled: Vec(int)"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "morphisms-try-filter-branch",
+      "title": "Filter elements inside the comprehension",
+      "prompt": "Try keeping only elements `> 3` (`if v > 3 { v * 2 } else { 0 }`) and verify the total drops from `42` to `38`.",
+      "hint": "Skipping `2 * 2 = 4` reduces the sum by exactly `4`.",
+      "mode": "executable",
+      "tryCode": "sumVec(positional xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local nums = [2, 4, 6, 9];\n  local filtered = for i in 0..<len(nums) {\n    local v = nums[i] else #outOfBounds -> 0;\n    if v > 3 { v * 2 } else { 0 }\n  };\n  sumVec(filtered)\n};",
+      "expectedOutput": "int:38"
+    }
+  ]
+}

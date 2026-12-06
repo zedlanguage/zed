@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "id": "showcase-blocks-records",
+  "tierId": "showcase",
+  "bfsLevel": 0,
+  "anchor": "#showcase-blocks-records",
+  "title": "Unified Block-as-Record & `local` Masking",
+  "summary": "In Zed, a block of named bindings IS a first-class record whose statements execute in data-dependency order. Prefix helper bindings with `local` to keep the exported record interface minimal and clean.",
+  "highlights": [
+    "No redundant boilerplate copying local variables into a return struct.",
+    "Statements inside a block may appear in any order; the dependency graph schedules them automatically.",
+    "`local` masks intermediate computations so callers only see intentional public fields."
+  ],
+  "prerequisites": [
+    "showcase-overview"
+  ],
+  "seeAlso": [
+    "bindings-blocks",
+    "structs-unions-match"
+  ],
+  "sections": [
+    {
+      "heading": "One Uniform Four-Form Block Model",
+      "body": "Zed unifies code blocks and structural records under four clean forms checked identically across functions, branches, and loops: Form 0 (effect-only `{ print(x); }`), Form 1 (single bare expression `{ x * 2 }`), Form 2 (exposed-bindings record `{ local tmp = x + y; total = tmp; spread = x - y; }`), and Form 3 (`local`-masked helpers plus one bare return expression `{ local s = f(); s.total }`).",
+      "keyPoints": [
+        "Form 2 eliminates boilerplate constructors: non-`local` bindings become the record's public fields directly.",
+        "Single-binding record shorthand `{ total = 42 }` builds a one-field record without trailing punctuation.",
+        "Form 3 enforces explicit `local` on helpers so an accidental unmasked binding never collides with a return expression."
+      ]
+    },
+    {
+      "heading": "Intentional Public Fields via `local` Masking",
+      "body": "Prefixing an intermediate binding with `local` keeps it private to the block. Callers only see exposed fields, and reading a `local` helper from outside fails statically.",
+      "keyPoints": [
+        "Statements inside a Form-2 block can expose a crisp, minimal record shape.",
+        "Branching over Form-2 blocks checks field-set agreement across `if`/`else` arms."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "blocks-form2-record-and-form3",
+      "title": "Form-2 block-as-record with `local` helpers",
+      "description": "Returns a structural record `{ total, spread }` while hiding intermediate `sum` and `diff` with `local`.",
+      "mode": "executable",
+      "parityCheck": true,
+      "code": "summarize(x: int, y: int) {\n  local sum = x + y;\n  local diff = x - y;\n  total = sum;\n  spread = if diff < 0 { -diff } else { diff };\n}\n\nmain() -> int {\n  local s = summarize(x: 10, y: 4);\n  s.total + s.spread\n}",
+      "expectedOutput": "int:20",
+      "expectedTypes": [
+        "s: { total: int, spread: int }",
+        "s.total + s.spread: int"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "blocks-try-read-local",
+      "title": "Attempt to read a `local`-masked helper field",
+      "prompt": "Try reading `s.sum` directly in `main()`. Because `sum` is marked `local`, the compiler rejects the access instead of leaking private intermediates.",
+      "hint": "Remove `local` from `sum` only when you intentionally want `sum` in the exported record type.",
+      "mode": "expected_error",
+      "tryCode": "summarize(x: int, y: int) {\n  local sum = x + y;\n  total = sum;\n}\n\nmain() -> int {\n  local s = summarize(x: 10, y: 4);\n  s.sum\n}",
+      "expectedErrorCode": "E_UNKNOWN_FIELD"
+    },
+    {
+      "id": "blocks-try-unmasked-form3",
+      "title": "Omit `local` inside a Form-3 value block",
+      "prompt": "Try removing `local` from `s = summarize(...)` while keeping the trailing bare expression `s.total + s.spread`, and observe `E_UNMASKED_BLOCK_BINDING`.",
+      "hint": "In Form 3, every binding alongside a bare return expression must be prefixed with `local`.",
+      "mode": "expected_error",
+      "tryCode": "summarize(x: int, y: int) {\n  total = x + y;\n}\n\nmain() -> int {\n  s = summarize(x: 10, y: 4);\n  s.total\n}",
+      "expectedErrorCode": "E_UNMASKED_BLOCK_BINDING"
+    }
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "id": "functions-ufcs",
+  "tierId": "essentials",
+  "bfsLevel": 1,
+  "anchor": "#functions-ufcs",
+  "title": "Functions, Named Args, UFCS & `~infix~`",
+  "summary": "Multi-parameter functions default to named arguments unless marked `positional`. Uniform Call Syntax (`x.f(a)`) chains left-to-right, `...` curries remaining arguments, and `~name~` calls any binary function infix.",
+  "highlights": [],
+  "prerequisites": [
+    "bindings-blocks"
+  ],
+  "seeAlso": [
+    "structs-unions-match",
+    "morphisms-maps"
+  ],
+  "sections": [
+    {
+      "heading": "Named Arguments by Default & Uniform Call Syntax (UFCS)",
+      "body": "Multi-parameter functions default to named arguments at call sites so argument order bugs cannot slip through. Mark parameters `positional` when positional calls read naturally, and chain any function left-to-right with UFCS (`x.double.clamp(0, 42)`).",
+      "keyPoints": [
+        "Single-parameter functions and `positional` parameters support concise dot chaining.",
+        "Named arguments make multi-parameter calls self-documenting at every call site.",
+        "Traits pair interface methods with verifiable algebraic `@law` specifications checked statically."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "ufcs-chain-clamp",
+      "title": "Left-to-right UFCS chaining",
+      "description": "Chains `double` and `clamp` cleanly on an integer value.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "double(positional x: int) -> int = x * 2;\nclamp(positional v: int, positional lo: int, positional hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 25.double.clamp(0, 42);",
+      "expectedOutput": "int:42",
+      "expectedTypes": [
+        "25.double: int",
+        "clamp: (int, int, int) -> int"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "ufcs-try-inside-range",
+      "title": "Change input so `double` stays inside bounds",
+      "prompt": "Try changing `25` to `15` in `25.double.clamp(0, 42)` and watch the pipeline return `30` instead of clamping at `42`.",
+      "hint": "`15.double.clamp(0, 42)` desugars directly to `clamp(double(15), 0, 42)`.",
+      "mode": "executable",
+      "tryCode": "double(positional x: int) -> int = x * 2;\nclamp(positional v: int, positional lo: int, positional hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 15.double.clamp(0, 42);",
+      "expectedOutput": "int:30"
+    }
+  ]
+}

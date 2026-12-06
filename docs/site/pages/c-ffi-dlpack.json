@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "id": "c-ffi-dlpack",
+  "tierId": "systems",
+  "bfsLevel": 4,
+  "anchor": "#c-ffi-dlpack",
+  "title": "Symmetric `O(N)` DAG C FFI, DLPack & Isolation",
+  "summary": "Zed exports self-contained C11/C++11 headers (`<prefix>.h`) with compiler-verified `_Static_assert` layouts, `O(N)` shared-DAG arenas freed in `O(1)`, read-only DLPack v1.0 tensors, and Landlock+seccomp process isolation.",
+  "highlights": [],
+  "prerequisites": [
+    "showcase-ad-proofs-ffi",
+    "contracts-erased"
+  ],
+  "seeAlso": [
+    "frames-dbsp",
+    "egraph-certs-zir"
+  ],
+  "sections": [
+    {
+      "heading": "Symmetric `O(N)` DAG C FFI, DLPack v1.0, and Process Isolation",
+      "body": "Zed generates standalone C11 headers (`<prefix>.h`) with compiler-emitted `_Static_assert` layout checks and canonical BLAKE3 ABI digests. Shared-DAG values marshal in `O(N)` arena time with `O(1)` release, read-only DLPack v1.0 tensors cross zero-copy, and untrusted foreign libraries run inside Landlock + seccomp workers returning `#lost` or `#signal` on crash.",
+      "keyPoints": [
+        "Untrusted `@foreign` calls declare `#lost` in their return union so worker faults never crash the host.",
+        "`@export(\"c\")` functions expose clean C-ABI signatures with zero compiler runtime leakage."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "ffi-export-and-foreign-contract",
+      "title": "`@export(\"c\")` pure C-ABI function with interval safety",
+      "description": "Exports `addExport` taking fixed-width `i32` parameters and returning overflow-free `i64`.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "@export(\"c\")\naddExport(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> i64 = addExport(a: 19, b: 23);",
+      "expectedOutput": "int:42",
+      "expectedTypes": [
+        "addExport: @export(\"c\") (i32, i32) -> i64"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "ffi-try-mul-export",
+      "title": "Export a multiplicative C kernel",
+      "prompt": "Try changing `addExport` to `mulExport(a: i32, b: i32) -> i64 = a * b;` and explore the DBSP boundary wave visualizer below.",
+      "hint": "Every exported symbol is audited to keep stripped standalone binaries under 1 MB with 0 compiler symbols.",
+      "mode": "executable",
+      "tryCode": "@export(\"c\")\nmulExport(a: i32, b: i32) -> i64 = a * b;\n\nmain() -> i64 = mulExport(a: 6, b: 7);",
+      "expectedOutput": "int:42"
+    },
+    {
+      "id": "ffi-try-narrow-overflow",
+      "title": "Watch interval refinement catch silent 32-bit overflow",
+      "prompt": "Try narrowing the return type of `a + b` from `i64` back to `i32`, and watch Zed reject the overflow statically with `E_RETURN_TYPE_MISMATCH`.",
+      "hint": "Because `i32` is the exact interval refinement `int[-2147483648..=2147483647]`, `a + b` widens to `int[-4294967296..=4294967294]`.",
+      "mode": "expected_error",
+      "tryCode": "@export(\"c\")\naddNarrow(a: i32, b: i32) -> i32 = a + b;",
+      "expectedErrorCode": "E_RETURN_TYPE_MISMATCH"
+    }
+  ],
+  "visualizer": {
+    "kind": "dbsp",
+    "title": "DBSP Wave & Boundary Dataflow Visualizer",
+    "defaultConfig": {
+      "waveIndex": 2
+    },
+    "presets": [
+      {
+        "label": "Wave #1",
+        "payload": {
+          "waveIndex": 1
+        }
+      },
+      {
+        "label": "Wave #4",
+        "payload": {
+          "waveIndex": 4
+        }
+      }
+    ],
+    "guidance": "Scrub the wave index to trace incremental weighted deltas (`+1`/`-1`) flowing across boundary operators."
+  }
+}

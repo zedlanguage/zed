@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "id": "hello-ports",
+  "tierId": "essentials",
+  "bfsLevel": 1,
+  "anchor": "#hello-ports",
+  "title": "Programs & Capability Ports",
+  "summary": "Every executable starts at `main(m: MainArgs)`. I/O happens strictly through explicit capability ports (`m.stdin`, `m.stdout`, `main::files`) using the push operator `<-`.",
+  "highlights": [],
+  "prerequisites": [
+    "showcase-overview"
+  ],
+  "seeAlso": [
+    "bindings-blocks",
+    "failure-as-data"
+  ],
+  "sections": [
+    {
+      "heading": "Explicit Capability Ports Replace Ambient Globals",
+      "body": "Zed programs never access global `stdout`, filesystem, clock, or network handles implicitly. Executables receive explicit capability ports through `main(m: MainArgs)` and push values with the port operator `<-`.",
+      "keyPoints": [
+        "Functions without port parameters are guaranteed pure and safe to parallelize or memoize.",
+        "Port pushes (`m.stdout <- line`) compose cleanly with deterministic test doubles."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "ports-stdout-push",
+      "title": "Writing deterministic lines from a Form-0 effect block",
+      "description": "Separates external port output inside a Form-0 `writesExternal` function from pure computation.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "emitLine(msg: Utf8String) {\n  print(msg);\n}\n\nmain() -> int = {\n  emitLine(\"Hello, Zed!\");\n  emitLine(\"Ports are explicit.\");\n  2\n};",
+      "expectedOutput": "int:2",
+      "expectedTypes": [
+        "emitLine: (Utf8String) -> () [writesExternal]",
+        "main: () -> int"
+      ]
+    },
+    {
+      "id": "ports-pure-helper",
+      "title": "Separating pure logic from port I/O",
+      "description": "Pure helpers return values cleanly while `main()` computes or pushes results.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "bannerLen(positional repeats: int) -> int = repeats * 14;\nmain() -> int = bannerLen(3);",
+      "expectedOutput": "int:42",
+      "expectedTypes": [
+        "bannerLen: (int) -> int"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "ports-try-interpolation",
+      "title": "Emit a locally bound label via a Form-0 helper",
+      "prompt": "Try binding `local label = \"Zed ready\"` in a Form-3 block and passing it to `emitLine(label)` before returning `1`.",
+      "hint": "Form-0 functions propagate `writesExternal` transitively across callers.",
+      "mode": "executable",
+      "tryCode": "emitLine(msg: Utf8String) {\n  print(msg);\n}\n\nmain() -> int = {\n  local label = \"Zed ready\";\n  emitLine(label);\n  1\n};",
+      "expectedOutput": "int:1"
+    },
+    {
+      "id": "ports-try-dead-effectless",
+      "title": "Verify that a pure Form-0 block is statically rejected",
+      "prompt": "Try writing a Form-0 block containing only `local _unused = 1;` with no port write, and observe `E_DEAD_EFFECTLESS_BLOCK`.",
+      "hint": "Every Form-0 block must perform a genuine external write (`writesExternal`); pure dead blocks never compile silently.",
+      "mode": "expected_error",
+      "tryCode": "noop() {\n  local _unused = 1;\n}",
+      "expectedErrorCode": "E_DEAD_EFFECTLESS_BLOCK"
+    }
+  ]
+}

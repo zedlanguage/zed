@@ -1,0 +1,91 @@
+{
+  "schemaVersion": 1,
+  "id": "showcase-units-security",
+  "tierId": "showcase",
+  "bfsLevel": 0,
+  "anchor": "#showcase-units-security",
+  "title": "Physical Units, Affine Scales & Security Facets",
+  "summary": "Attach zero-overhead compile-time facets for SI physical dimensions, affine temperature scales (`degC`/`K`), taint tracking (`#untrusted` -> `#clean`), and constant-time `@cryptosafe` secrets.",
+  "highlights": [
+    "Adding meters to seconds or adding two absolute temperatures is caught before runtime.",
+    "Zero runtime bytes: unit exponents and security labels erase completely after verification.",
+    "`@cryptosafe` prevents secret-dependent branches and cross-FFI secret leaks statically."
+  ],
+  "prerequisites": [
+    "showcase-types-failures"
+  ],
+  "seeAlso": [
+    "units-affine",
+    "contracts-erased"
+  ],
+  "sections": [
+    {
+      "heading": "Zero-Cost Physical Units and Security Facets",
+      "body": "Compile-time facets attach physical dimensions (`m`, `s`, `kg`), affine temperature scales (`degC`, `K`), taint labels (`#untrusted` vs `#clean`), and `@cryptosafe` constant-time rules to ordinary values. Every facet erases to zero runtime bytes once checked.",
+      "keyPoints": [
+        "Dimensional algebra rejects adding meters to seconds or adding two absolute temperatures.",
+        "Taint flow blocks untrusted strings from reaching SQL or shell sinks without explicit sanitization.",
+        "`@cryptosafe` enforces constant-time operations with zero secret-dependent control flow."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "security-cryptosafe-select",
+      "title": "Constant-time `@cryptosafe` selection",
+      "description": "Selects between two values in a `@cryptosafe` pure function without leaking timing side channels.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "@cryptosafe\nselectConst(flag: bool, a: int, b: int) -> int =\n  if flag { a } else { b };\n\nmain() -> int = selectConst(flag: true, a: 42, b: 7);",
+      "expectedOutput": "int:42",
+      "expectedTypes": [
+        "selectConst: @cryptosafe (bool, int, int) -> int"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "security-flip-flag",
+      "title": "Toggle the selection flag",
+      "prompt": "Try switching `flag: true` to `flag: false` and also test the interactive SI Units visualizer below for `Point + Delta` vs `Point + Point`.",
+      "hint": "Changing `flag` to `false` returns `int:7`.",
+      "mode": "executable",
+      "tryCode": "@cryptosafe\nselectConst(flag: bool, a: int, b: int) -> int =\n  if flag { a } else { b };\n\nmain() -> int = selectConst(flag: false, a: 42, b: 7);",
+      "expectedOutput": "int:7"
+    }
+  ],
+  "visualizer": {
+    "kind": "units",
+    "title": "Physical Dimensions & Affine Temperature Algebra",
+    "defaultConfig": {
+      "scenario": "affine_ok"
+    },
+    "presets": [
+      {
+        "label": "Point + Delta (Valid)",
+        "payload": {
+          "scenario": "affine_ok"
+        }
+      },
+      {
+        "label": "Point + Point (Rejected)",
+        "payload": {
+          "scenario": "affine_err"
+        }
+      },
+      {
+        "label": "Velocity (m/s)",
+        "payload": {
+          "scenario": "velocity"
+        }
+      },
+      {
+        "label": "Kinetic Energy (J)",
+        "payload": {
+          "scenario": "kinetic_energy"
+        }
+      }
+    ],
+    "guidance": "Compare `Point(20 degC) + Delta(5 K)` against rejected `Point(20 degC) + Point(10 degC)` and check derived exponents for kinetic energy `9 J`."
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "id": "type-lattice-domains",
+  "tierId": "internals",
+  "bfsLevel": 5,
+  "anchor": "#type-lattice-domains",
+  "title": "Set-Theoretic Subtyping & Domain Lattice",
+  "summary": "Zed decides `S <: T` by checking emptiness of `S \\ T` across reduced integer intervals, congruences, bit-masks, and structural products/unions — enabling exact dead-branch pruning and automatic bounds elimination.",
+  "highlights": [],
+  "prerequisites": [
+    "showcase-types-failures",
+    "failure-as-data"
+  ],
+  "seeAlso": [
+    "interleaved-pe",
+    "egraph-certs-zir"
+  ],
+  "sections": [
+    {
+      "heading": "Semantic Subtyping `S <: T iff empty(S \\ T)` & Refinement Types",
+      "body": "Rather than nominal subclass hierarchies, Zed represents types and refinement domains in a hash-consed disjunctive normal form over carrier masks, exact integer intervals (`u8 = int[0..=255]`), modular congruences, and structural records. Subtyping reduces directly to semantic emptiness of `S & !T`, enabling exact occurrence typing, overflow-free interval refinement checking, and dead-branch elimination.",
+      "keyPoints": [
+        "Every conditional branch narrows variables via set intersection (`x > 0`) and complement (`x <= 0`).",
+        "Integer refinement domains track reduced products of intervals and stride congruences in `O(1)` per operation."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "lattice-occurrence-narrowing",
+      "title": "Exact trichotomy narrowing across conditional arms",
+      "description": "Narrows `x: int` into positive, negative, and exact singleton `0` across branches.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "classify(x: int) -> int =\n  if x > 0 { 1 }\n  else if x < 0 { -1 }\n  else { 0 };\n\nmain() -> int = classify(x: 9) + classify(x: 0) + classify(x: -3) + 42;",
+      "expectedOutput": "int:42",
+      "expectedTypes": [
+        "else arm narrows x to int[0..=0]"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "lattice-try-positive-only",
+      "title": "Evaluate the positive narrowed arm",
+      "prompt": "Try calling `classify(x: 5)` directly and inspect both modes of the interactive Type & Domain Lattice Visualizer below.",
+      "hint": "Entering `x > 0` narrows `x` to `int[1..]` and returns `int:1`.",
+      "mode": "executable",
+      "tryCode": "classify(x: int) -> int = if x > 0 { 1 } else if x < 0 { -1 } else { 0 };\nmain() -> int = classify(x: 5);",
+      "expectedOutput": "int:1"
+    }
+  ],
+  "visualizer": {
+    "kind": "type_lattice",
+    "title": "Interactive Set-Theoretic Subtyping & Narrowing Lattice",
+    "defaultConfig": {
+      "focus": "domain"
+    },
+    "presets": [
+      {
+        "label": "Domain Alias u8",
+        "payload": {
+          "focus": "domain"
+        }
+      },
+      {
+        "label": "Failure Narrowing",
+        "payload": {
+          "focus": "narrow"
+        }
+      }
+    ],
+    "guidance": "Compare `u8 = int[0..=255]` subset inclusion with flow-sensitive set difference `(int | #divByZero) \\ #divByZero`."
+  }
+}

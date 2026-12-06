@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "id": "structs-unions-match",
+  "tierId": "essentials",
+  "bfsLevel": 1,
+  "anchor": "#structs-unions-match",
+  "title": "Structs, `with`, Structural Unions & `match`",
+  "summary": "Structs are immutable structural records updated via `with { ... }`. Structural unions combine structs and atoms with `|`, and `match` verifies exhaustiveness while narrowing each branch.",
+  "highlights": [],
+  "prerequisites": [
+    "bindings-blocks",
+    "functions-ufcs"
+  ],
+  "seeAlso": [
+    "failure-as-data",
+    "perceus-persistent"
+  ],
+  "sections": [
+    {
+      "heading": "Immutable Structs, `with` Updates, and Structural Subtyping",
+      "body": "Structs declare named immutable fields with optional defaults and methods (`Point.manhattan()`). Update fields persistently using `p with { x = ... }` while leaving `p` untouched. Functions taking structural record types `{ x: int, y: int }` accept any struct carrying those fields.",
+      "keyPoints": [
+        "Struct construction always uses named fields: `Point(x: 10, y: 20)`.",
+        "`with { ... }` creates an updated copy (reusing memory in place when refcount == 1).",
+        "`match` checks exhaustiveness across literals, ranges, atoms, and tuples."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "structs-with-and-match",
+      "title": "Immutable struct update with `with` and method call",
+      "description": "Constructs `Point`, updates `x` persistently with `with`, and sums coordinates via a method.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "struct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\nshift(p: Point, dx: int) -> Point = p with { x = p.x + dx };\n\nmain() -> int = {\n  local p = Point(x: 10, y: 20);\n  local q = shift(p: p, dx: 12);\n  q.manhattan()\n};",
+      "expectedOutput": "int:42",
+      "expectedTypes": [
+        "p: Point",
+        "q: Point",
+        "q.manhattan(): int"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "structs-try-update-both",
+      "title": "Update both coordinates and verify `p` is unchanged",
+      "prompt": "Try updating both `x` and `y` in `p with { x = p.x + 7, y = p.y + 5 }` and add `p.x` to confirm the original struct stayed immutable.",
+      "hint": "`q.x + q.y = 42` while `p.x` remains `10`, giving `52`.",
+      "mode": "executable",
+      "tryCode": "struct Point { x: int, y: int }\n\nmain() -> int = {\n  local p = Point(x: 10, y: 20);\n  local q = p with { x = p.x + 7, y = p.y + 5 };\n  q.x + q.y + p.x\n};",
+      "expectedOutput": "int:52"
+    }
+  ]
+}

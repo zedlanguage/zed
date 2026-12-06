@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "id": "numbers-strings",
+  "tierId": "essentials",
+  "bfsLevel": 1,
+  "anchor": "#numbers-strings",
+  "title": "Exact `int`/`rat`, IEEE `f64`, and Strings",
+  "summary": "Zed separates exact unbounded `int` (`div`, `mod`), exact rationals (`1r / 3r`), and strict IEEE 754 floats (`f64`, `f32`) with zero implicit numeric coercions. Strings are UTF-8 morphisms with `::len` and `++`.",
+  "highlights": [],
+  "prerequisites": [
+    "bindings-blocks"
+  ],
+  "seeAlso": [
+    "showcase-types-failures",
+    "units-affine"
+  ],
+  "sections": [
+    {
+      "heading": "Exact Integers, Euclidean Division, and Strict IEEE Floats",
+      "body": "Zed separates unbounded exact `int` (`div`, `mod`, `^`) from strict IEEE 754 `f64` with zero implicit numeric coercions. Euclidean `mod` always yields a non-negative remainder `0 <= (a mod b) < |b|`.",
+      "keyPoints": [
+        "`int` never silently overflows; fixed-width types like `u8` and `i32` are refined subsets of `int`.",
+        "Division and modulo by a non-constant divisor return `int | #divByZero`.",
+        "Strings are UTF-8 values with exact byte/character operations."
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "numbers-euclidean-div-mod",
+      "title": "Euclidean integer arithmetic",
+      "description": "Demonstrates `div`, non-negative Euclidean `mod` on a negative dividend, and integer exponentiation.",
+      "mode": "executable",
+      "parityCheck": false,
+      "code": "main() -> int = {\n  local q = (45 div 2) else #divByZero -> 0;\n  local r = (-7 mod 2) else #divByZero -> 0;\n  local p = 2 * 2 * 2 * 2;\n  q + r + p + 3\n};",
+      "expectedOutput": "int:42",
+      "expectedTypes": [
+        "q: int",
+        "r: int",
+        "p: int"
+      ]
+    }
+  ],
+  "experiments": [
+    {
+      "id": "numbers-try-neg-mod",
+      "title": "Verify Euclidean remainder on `-7 mod 4`",
+      "prompt": "Try evaluating `(-7 mod 4) else #divByZero -> 0` and verify Euclidean modulo returns `1` (never `-3`).",
+      "hint": "Because `-7 = (-2) * 4 + 1`, the Euclidean remainder is `+1`.",
+      "mode": "executable",
+      "tryCode": "main() -> int = (-7 mod 4) else #divByZero -> 0;",
+      "expectedOutput": "int:1"
+    }
+  ]
+}
