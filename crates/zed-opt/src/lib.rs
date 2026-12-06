@@ -32,6 +32,8 @@ pub mod fuse;
 pub mod laws;
 /// Newtonian semiring fixpoint acceleration and selective-superior best-first solvers (`R7-02a/cost-extract`).
 pub mod newton_fix;
+/// Strictly iterative `O(V + E)` `DdgEdgeRank`/`TraceOrderCert` antichain-guided multicore CPU & GPU placement solver (`R7-02b/place-solver`).
+pub mod placement;
 /// Proof-trivialized optimization catalog, safe niche unboxing classifier, and `DdgEdgeRank`/`TraceOrderCert` unlock analyzer (`R7-00/zed-trivial-proofs`).
 pub mod proof_catalog;
 #[cfg(test)]
@@ -48,6 +50,8 @@ mod r3_cov_opt_tests;
 pub mod rec_fuse;
 /// Whole-loop/recursive Perceus reuse, Value-Hole TRMC, and `REFCOUNT_FRAME` pass (`R4-02b`).
 pub mod reuse;
+/// Strictly iterative authority-constrained min-cut auto-RPC keypath cut solver (`R7-02b/place-solver`).
+pub mod rpc_cut;
 /// Executable LLVM & GCC middle-end/codegen pass survey catalog and fail-closed phase-ordering validator (`R7-00/survey-llvm-gcc`).
 pub mod strategy;
 /// `O(V + E)` DBSP push-pull stream fusion, shared indexed `Arrangement` CSE, and parity evaluator (`R5-02a/stream-fuse`).
