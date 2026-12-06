@@ -11,6 +11,8 @@ pub mod code_inspect;
 pub mod coll_ops;
 pub mod dwarf5;
 mod dwarf5_read;
+pub mod ffi_call;
+pub mod ffi_export;
 pub mod jit;
 pub mod join_ops;
 #[cfg(test)]
