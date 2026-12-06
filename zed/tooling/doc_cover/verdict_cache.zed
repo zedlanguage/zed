@@ -1,0 +1,407 @@
+// Self-hosted persistent content-addressed alpha-ZIR-hash verdict cache
+// (`zed/tooling/doc_cover/verdict_cache.zed`):
+// - Covers `#test`, `#exhaustive`, `#doc`, and `#mutant` verdicts
+// - Auto-classified by inferred purity (`!readsExternal && !writesExternal` or
+//   external ports bound strictly to deterministic `test with p = e` doubles)
+// - Refuses to cache impure / live external-port / nondet-clock tests fail-closed
+// - Respects `--no-cache`, full 7-field structural collision checking, and
+//   deterministic explicit GC (zero heuristic LRU)
+
+// --- Verdict Kinds & Inferred Purity Auto-Classification ---
+
+type VerdictKind = #test | #exhaustive | #doc | #mutant;
+
+verdict_kind_tag(k: VerdictKind) -> int = match k {
+    #test -> 1,
+    #exhaustive -> 2,
+    #doc -> 3,
+    #mutant -> 4,
+};
+
+struct PurityFacts {
+    reads_external: bool,
+    writes_external: bool,
+    uses_nondet_clock: bool,
+    ports_bound_to_det_doubles: bool,
+}
+
+type PurityClass = #cacheablePure | #cacheableDetDouble | #uncacheableImpure;
+
+classify_purity(f: PurityFacts) -> PurityClass =
+    if !f.reads_external && !f.writes_external && !f.uses_nondet_clock {
+        #cacheablePure
+    } else if f.ports_bound_to_det_doubles && !f.uses_nondet_clock {
+        #cacheableDetDouble
+    } else {
+        #uncacheableImpure
+    };
+
+purity_is_cacheable(p: PurityClass) -> bool = match p {
+    #cacheablePure -> true,
+    #cacheableDetDouble -> true,
+    #uncacheableImpure -> false,
+};
+
+// --- Alpha-Invariant ZIR Structural Hash (Unboxed 42-Bit DetHash) ---
+
+local vc_mask42() -> int = 4398046511103;
+local vc_prime() -> int = 1000003;
+
+local vc_mix(state: int, val: int) -> int =
+    bitAnd(bitXor(bitAnd(state, vc_mask42()), bitAnd(val, vc_mask42())) * vc_prime() + 1469598103, vc_mask42());
+
+// Computes an alpha-invariant structural hash over canonical ZIR node tuples
+// `(opcode, lhs_idx, rhs_idx, imm_val)`. Comments, formatting, and local binder
+// names are absent from ZIR, so alpha-equivalent edits yield identical hashes
+// while any opcode, operand, or constant change changes the digest.
+compute_alpha_zir_hash(
+    opcodes: [int],
+    lhs: [int],
+    rhs: [int],
+    imm: [int],
+) -> int | #invalidZirStream = {
+    local n = opcodes.len;
+    if lhs.len != n || rhs.len != n || imm.len != n {
+        #invalidZirStream
+    } else {
+        local h0 = vc_mix(2199023255579, n);
+        loop {
+            initial i = 0;
+            initial h = h0;
+            while i < n;
+            local op = opcodes[i] else #outOfBounds -> 0;
+            local l = lhs[i] else #outOfBounds -> 0;
+            local r = rhs[i] else #outOfBounds -> 0;
+            local im = imm[i] else #outOfBounds -> 0;
+            local h1 = vc_mix(h, op);
+            local h2 = vc_mix(h1, l);
+            local h3 = vc_mix(h2, r);
+            h' = vc_mix(h3, im);
+            i' = i + 1;
+        }.h
+    }
+};
+
+// --- Content-Addressed Verdict Key & Exact Structural Equality ---
+
+struct VerdictKey {
+    kind: VerdictKind,
+    alpha_zir_hash: int,
+    target_profile: int,
+    rt_abi_hash: int,
+    diag_build_mode: int,
+    fixtures_digest: int,
+    seed: int,
+}
+
+verdict_key_eq(a: VerdictKey, b: VerdictKey) -> bool =
+    verdict_kind_tag(a.kind) == verdict_kind_tag(b.kind)
+        && a.alpha_zir_hash == b.alpha_zir_hash
+        && a.target_profile == b.target_profile
+        && a.rt_abi_hash == b.rt_abi_hash
+        && a.diag_build_mode == b.diag_build_mode
+        && a.fixtures_digest == b.fixtures_digest
+        && a.seed == b.seed;
+
+verdict_key_digest(k: VerdictKey) -> int = {
+    local h0 = vc_mix(2199023255579, verdict_kind_tag(k.kind));
+    local h1 = vc_mix(h0, k.alpha_zir_hash);
+    local h2 = vc_mix(h1, k.target_profile);
+    local h3 = vc_mix(h2, k.rt_abi_hash);
+    local h4 = vc_mix(h3, k.diag_build_mode);
+    local h5 = vc_mix(h4, k.fixtures_digest);
+    vc_mix(h5, k.seed)
+};
+
+// --- Persistent Bucketed Verdict Cache + Deterministic Explicit GC ---
+
+struct VerdictEntry {
+    key: VerdictKey,
+    passed: bool,
+    detail_code: int,
+    live: bool,
+}
+
+type CacheLookupResult =
+    #hit(passed: bool, detail_code: int)
+    | #miss
+    | #bypassNoCache
+    | #bypassImpure;
+
+struct VerdictCache {
+    local _tag: #verdictCache = #verdictCache,
+    entries: [VerdictEntry],
+    buckets: int ->? [int],
+    hits: int,
+    misses: int,
+    bypassed_no_cache: int,
+    refused_impure: int,
+}
+
+local empty_verdict_entries() -> [VerdictEntry] = [];
+
+local dummy_verdict_entry() -> VerdictEntry = VerdictEntry(
+    key: VerdictKey(
+        kind: #test,
+        alpha_zir_hash: 0,
+        target_profile: 0,
+        rt_abi_hash: 0,
+        diag_build_mode: 0,
+        fixtures_digest: 0,
+        seed: 0,
+    ),
+    passed: false,
+    detail_code: 0,
+    live: false,
+);
+
+verdict_cache_new() -> VerdictCache = VerdictCache(
+    entries: empty_verdict_entries(),
+    buckets: Map(),
+    hits: 0,
+    misses: 0,
+    bypassed_no_cache: 0,
+    refused_impure: 0,
+);
+
+verdict_cache_len(c: VerdictCache) -> int = c.entries.len;
+
+local bucket_find_exact(
+    entries: [VerdictEntry],
+    ids: [int],
+    key: VerdictKey,
+) -> int = loop {
+    initial i = 0;
+    initial found = -1;
+    while i < ids.len && found < 0;
+    local eid = ids[i] else #outOfBounds -> -1;
+    local matched = if eid >= 0 && eid < entries.len {
+        local ent = entries[eid] else #outOfBounds -> dummy_verdict_entry();
+        ent.live && verdict_key_eq(ent.key, key)
+    } else {
+        false
+    };
+    found' = if matched { eid } else { -1 };
+    i' = i + 1;
+}.found;
+
+// Looks up `key` in `c`, verifying all 7 fields against hash collisions.
+// Forces a miss/bypass on `no_cache == true` or non-cacheable purity.
+verdict_cache_lookup(
+    c: VerdictCache,
+    key: VerdictKey,
+    purity: PurityClass,
+    no_cache: bool,
+) -> (VerdictCache, CacheLookupResult) =
+    if no_cache {
+        (c with { bypassed_no_cache = c.bypassed_no_cache + 1 }, #bypassNoCache)
+    } else if !purity_is_cacheable(purity) {
+        (c with { refused_impure = c.refused_impure + 1 }, #bypassImpure)
+    } else {
+        local dg = verdict_key_digest(key);
+        match c.buckets.get(dg) {
+            #notFound -> (c with { misses = c.misses + 1 }, #miss),
+            ids -> {
+                local eid = bucket_find_exact(c.entries, ids, key);
+                if eid < 0 {
+                    (c with { misses = c.misses + 1 }, #miss)
+                } else {
+                    local ent = c.entries[eid] else #outOfBounds -> dummy_verdict_entry();
+                    (
+                        c with { hits = c.hits + 1 },
+                        #hit(passed: ent.passed, detail_code: ent.detail_code),
+                    )
+                }
+            },
+        }
+    };
+
+// Persists a verdict iff `!no_cache && purity_is_cacheable(purity)`.
+// Fails closed (returns `stored = false` without mutating entries) for impure
+// tests or `--no-cache` runs.
+verdict_cache_store(
+    c: VerdictCache,
+    key: VerdictKey,
+    purity: PurityClass,
+    passed: bool,
+    detail_code: int,
+    no_cache: bool,
+) -> (VerdictCache, bool) =
+    if no_cache {
+        (c with { bypassed_no_cache = c.bypassed_no_cache + 1 }, false)
+    } else if !purity_is_cacheable(purity) {
+        (c with { refused_impure = c.refused_impure + 1 }, false)
+    } else {
+        local dg = verdict_key_digest(key);
+        local new_ent = VerdictEntry(
+            key: key,
+            passed: passed,
+            detail_code: detail_code,
+            live: true,
+        );
+        match c.buckets.get(dg) {
+            #notFound -> {
+                local eid = c.entries.len;
+                local next = c with {
+                    entries = c.entries.push(new_ent),
+                    buckets = c.buckets.set(dg, [eid]),
+                };
+                (next, true)
+            },
+            ids -> {
+                local existing = bucket_find_exact(c.entries, ids, key);
+                if existing >= 0 {
+                    local next_entries = c.entries.set(existing, new_ent) else #outOfBounds -> c.entries;
+                    (c with { entries = next_entries }, true)
+                } else {
+                    local eid = c.entries.len;
+                    local next = c with {
+                        entries = c.entries.push(new_ent),
+                        buckets = c.buckets.set(dg, ids.push(eid)),
+                    };
+                    (next, true)
+                }
+            },
+        }
+    };
+
+// Deterministic explicit GC (zero heuristic LRU): rebuilds the compact entry
+// table retaining strictly entries whose digest appears in `retain_digests`.
+verdict_cache_gc_retain(c: VerdictCache, retain_digests: [int]) -> VerdictCache = {
+    local keep_map = loop {
+        initial i = 0;
+        initial m: int ->? bool = Map();
+        while i < retain_digests.len;
+        local d = retain_digests[i] else #outOfBounds -> 0;
+        m' = m.set(d, true);
+        i' = i + 1;
+    }.m;
+    local st = loop {
+        initial i = 0;
+        initial out_entries = empty_verdict_entries();
+        initial out_buckets: int ->? [int] = Map();
+        while i < c.entries.len;
+        local ent = c.entries[i] else #outOfBounds -> dummy_verdict_entry();
+        local dg = verdict_key_digest(ent.key);
+        local keep = ent.live && match keep_map.get(dg) { #notFound -> false, v -> v };
+        local next_eid = out_entries.len;
+        out_entries' = if keep { out_entries.push(ent) } else { out_entries };
+        out_buckets' = if keep {
+            match out_buckets.get(dg) {
+                #notFound -> out_buckets.set(dg, [next_eid]),
+                ids -> out_buckets.set(dg, ids.push(next_eid)),
+            }
+        } else {
+            out_buckets
+        };
+        i' = i + 1;
+    };
+    c with { entries = st.out_entries, buckets = st.out_buckets }
+};
+
+// O(1) zero-allocation open-addressed lookup over a pre-built power-of-2
+// alpha-ZIR-hash verdict table (sized 1x -> 8x outside the measured closure).
+local vc_fill_ints(n: int, v: int) -> [int] = loop {
+    initial i = 0;
+    initial out = [];
+    while i < n;
+    out' = out.push(v);
+    i' = i + 1;
+}.out;
+
+local vc_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) -> ([int], [int]) = {
+    local start = bitAnd(key, mask);
+    local st = loop {
+        initial slot = start;
+        initial steps = 0;
+        initial ks = keys;
+        initial vs = vals;
+        initial done = false;
+        while !done && steps < 32;
+        local cur = ks[slot] else #outOfBounds -> 0;
+        local place = cur == 0 || cur == key;
+        ks' = if place { ks.set(slot, key) else #outOfBounds -> ks } else { ks };
+        vs' = if place { vs.set(slot, val) else #outOfBounds -> vs } else { vs };
+        slot' = bitAnd(slot + 1, mask);
+        steps' = steps + 1;
+        done' = place;
+    };
+    (st.ks, st.vs)
+};
+
+// Pre-populates a flat open-addressed verdict table of `cap_pow2` slots with
+// `count` pure alpha-ZIR-hash entries (50% load factor when cap_pow2 = 2 * count).
+verdict_flat_table_build(cap_pow2: int, count: int) -> ([int], [int], int) = {
+    local cap = if cap_pow2 < 2 { 2 } else { cap_pow2 };
+    local mask = cap - 1;
+    local st = loop {
+        initial i = 0;
+        initial ks = vc_fill_ints(cap, 0);
+        initial vs = vc_fill_ints(cap, -1);
+        while i < count;
+        local k = vc_mix(2199023255579, i + 1) + 1;
+        local ins = vc_insert_slot(ks, vs, mask, k, (i mod 2) + 1);
+        ks' = ins[0];
+        vs' = ins[1];
+        i' = i + 1;
+    };
+    (st.ks, st.vs, mask)
+};
+
+local vc_probe_o1_step(
+    keys: [int],
+    vals: [int],
+    mask: int,
+    target: int,
+    slot: int,
+    steps: int,
+) -> int =
+    if steps >= 32 {
+        -1
+    } else {
+        local k = keys[slot] else #outOfBounds -> 0;
+        if k == 0 {
+            -1
+        } else if k == target {
+            vals[slot] else #outOfBounds -> -1
+        } else {
+            vc_probe_o1_step(keys, vals, mask, target, bitAnd(slot + 1, mask), steps + 1)
+        }
+    };
+
+// Pure tail-recursive O(1) zero-allocation cache lookup in a pre-built flat table.
+verdict_flat_table_lookup_o1(
+    keys: [int],
+    vals: [int],
+    mask: int,
+    alpha_hash: int,
+    purity_code: int,
+    no_cache: int,
+) -> int =
+    if no_cache != 0 || purity_code == 2 {
+        -2
+    } else {
+        local k = vc_mix(2199023255579, alpha_hash) + 1;
+        vc_probe_o1_step(keys, vals, mask, k, bitAnd(k, mask), 0)
+    };
+
+local vc_probe_batch_o1(
+    keys: [int],
+    vals: [int],
+    mask: int,
+    count: int,
+    rem: int,
+    acc: int,
+) -> int =
+    if rem <= 0 {
+        acc
+    } else {
+        local idx = ((rem * 37) mod count) else #divByZero -> 0;
+        local v = verdict_flat_table_lookup_o1(keys, vals, mask, idx + 1, 0, 0);
+        vc_probe_batch_o1(keys, vals, mask, count, rem - 1, acc + v)
+    };
+
+// Executes 256 pure O(1) zero-allocation alpha-ZIR-hash lookups against a
+// pre-built table of size `count` (1x -> 8x table size).
+verdict_cache_bench_o1_probe(keys: [int], vals: [int], mask: int, count: int) -> int =
+    vc_probe_batch_o1(keys, vals, mask, count, 256, 0);

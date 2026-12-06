@@ -1,0 +1,207 @@
+// Top-level FPU-less MCU backend facade in pure Zed (`R9-02a/mcu-fixed`).
+// Assembles directly on top of its five standalone submodules in topological order:
+//   1. `zed/backend/mcu/targets.zed` — exhaustive wildcard-free `TargetHooks` & static budgets
+//   2. `zed/backend/mcu/fixed.zed`   — `Fixed(m, n)` auto-integerization lowering & arithmetic
+//   3. `zed/backend/mcu/cordic.zed`  — integer-only shift-add CORDIC transcendental kernels
+//   4. `zed/backend/mcu/layout.zed`  — static arena/BSS/stack layout & call-graph stack proof
+//   5. `zed/backend/mcu/emit.zed`    — ARM Thumb-16/Thumb-2 & RV32IM encoder & code verifier
+
+struct McuCompileResult {
+    ok: bool,
+    err: int,
+    target_id: int,
+    bss_bytes: int,
+    stack_bytes: int,
+    flash_bytes: int,
+    word_count: int,
+    code_digest: int,
+}
+
+struct McuDspResult {
+    ok: bool,
+    err: int,
+    sin_q30: int,
+    cos_q30: int,
+    atan2_q30: int,
+    exp_q30: int,
+    sqrt_q30: int,
+    scaled_q16: int,
+}
+
+// Rolling integrity digest over emitted machine-instruction words.
+mcu_words_digest(words: Vec(int)) -> int =
+    loop i {
+        while i < words.len;
+        initial acc = 2166136261;
+        local w = words[i] else #outOfBounds -> 0;
+        local lo = bitAnd(w, 65535);
+        local hi = bitAnd(shr(w, 16), 65535);
+        acc' = (acc * 131 + lo * 17 + hi * 31 + 7) mod 1000000007;
+    }.acc;
+
+// Full end-to-end MCU lowering, static memory/stack verification, and instruction emission.
+mcu_compile_program(
+    target_id: int,
+    slots_bs: Bytes,
+    ir_bs: Bytes,
+    extra_fn_frames: Vec(int),
+    call_edges_bs: Bytes,
+) -> McuCompileResult = {
+    local hooks = mcu_target_hooks(target_id);
+    if !hooks.valid {
+        McuCompileResult(
+            ok: false,
+            err: mcu_err_unknown_target(),
+            target_id: target_id,
+            bss_bytes: 0,
+            stack_bytes: 0,
+            flash_bytes: 0,
+            word_count: 0,
+            code_digest: 0,
+        )
+    } else {
+        local lay = mcu_layout_static_slots(slots_bs);
+        if !lay.ok {
+            McuCompileResult(
+                ok: false,
+                err: lay.err,
+                target_id: target_id,
+                bss_bytes: 0,
+                stack_bytes: 0,
+                flash_bytes: 0,
+                word_count: 0,
+                code_digest: 0,
+            )
+        } else {
+            local all_frames = loop i {
+                while i < extra_fn_frames.len;
+                initial fs: Vec(int) = [lay.frame_bytes];
+                local f = extra_fn_frames[i] else #outOfBounds -> 0;
+                fs' = fs.push(f);
+            }.fs;
+            local stk = mcu_check_call_stack_depth(all_frames, call_edges_bs, hooks.max_stack_bytes);
+            if !stk.ok {
+                McuCompileResult(
+                    ok: false,
+                    err: stk.err,
+                    target_id: target_id,
+                    bss_bytes: lay.bss_bytes,
+                    stack_bytes: stk.peak_stack_bytes,
+                    flash_bytes: 0,
+                    word_count: 0,
+                    code_digest: 0,
+                )
+            } else {
+                local em = mcu_emit_ir_program(target_id, lay.frame_bytes, ir_bs, hooks.flash_bytes);
+                if !em.ok {
+                    McuCompileResult(
+                        ok: false,
+                        err: em.err,
+                        target_id: target_id,
+                        bss_bytes: lay.bss_bytes,
+                        stack_bytes: stk.peak_stack_bytes,
+                        flash_bytes: em.code_bytes,
+                        word_count: 0,
+                        code_digest: 0,
+                    )
+                } else {
+                    local bud = mcu_check_budgets(
+                        target_id,
+                        lay.bss_bytes,
+                        stk.peak_stack_bytes,
+                        em.code_bytes,
+                        false,
+                        false,
+                        false,
+                        false,
+                    );
+                    if bud != mcu_err_ok() {
+                        McuCompileResult(
+                            ok: false,
+                            err: bud,
+                            target_id: target_id,
+                            bss_bytes: lay.bss_bytes,
+                            stack_bytes: stk.peak_stack_bytes,
+                            flash_bytes: em.code_bytes,
+                            word_count: em.words.len,
+                            code_digest: 0,
+                        )
+                    } else {
+                        McuCompileResult(
+                            ok: true,
+                            err: mcu_err_ok(),
+                            target_id: target_id,
+                            bss_bytes: lay.bss_bytes,
+                            stack_bytes: stk.peak_stack_bytes,
+                            flash_bytes: em.code_bytes,
+                            word_count: em.words.len,
+                            code_digest: mcu_words_digest(em.words),
+                        )
+                    }
+                }
+            }
+        }
+    }
+};
+
+// End-to-end auto-integerized `Fixed(m, n)` + shift-add CORDIC DSP pipeline (zero FPU).
+mcu_eval_dsp_kernel(
+    target_id: int,
+    fixed_mode: int,
+    angle_q30: int,
+    exp_in_q30: int,
+    sqrt_in_q30: int,
+) -> McuDspResult = {
+    local hooks = mcu_target_hooks(target_id);
+    local q30 = fixed_fmt_q1_30(fixed_mode);
+    local q16 = fixed_fmt_q16_16(fixed_mode);
+    if !hooks.valid {
+        McuDspResult(ok: false, err: mcu_err_unknown_target(), sin_q30: 0, cos_q30: 0, atan2_q30: 0, exp_q30: 0, sqrt_q30: 0, scaled_q16: 0)
+    } else if !fixed_fmt_valid(q30) {
+        McuDspResult(ok: false, err: mcu_err_invalid_fixed_fmt(), sin_q30: 0, cos_q30: 0, atan2_q30: 0, exp_q30: 0, sqrt_q30: 0, scaled_q16: 0)
+    } else {
+        local sc = cordic_sin_cos_q30(angle_q30);
+        local at = cordic_atan2_hypot_q30(sc.first, sc.second);
+        local ex = cordic_exp_q30(exp_in_q30);
+        local sq = cordic_sqrt_q30(sqrt_in_q30);
+        if !ex.ok {
+            McuDspResult(ok: false, err: ex.err, sin_q30: 0, cos_q30: 0, atan2_q30: 0, exp_q30: 0, sqrt_q30: 0, scaled_q16: 0)
+        } else if !sq.ok {
+            McuDspResult(ok: false, err: sq.err, sin_q30: 0, cos_q30: 0, atan2_q30: 0, exp_q30: 0, sqrt_q30: 0, scaled_q16: 0)
+        } else {
+            local prod = fixed_auto_integerize_op(fixed_ir_fmul(), true, q30, sc.first, sq.value);
+            local rescaled = fixed_rescale(q30, q16, prod.value);
+            if !prod.ok {
+                McuDspResult(ok: false, err: prod.err, sin_q30: 0, cos_q30: 0, atan2_q30: 0, exp_q30: 0, sqrt_q30: 0, scaled_q16: 0)
+            } else if !rescaled.ok {
+                McuDspResult(ok: false, err: rescaled.err, sin_q30: 0, cos_q30: 0, atan2_q30: 0, exp_q30: 0, sqrt_q30: 0, scaled_q16: 0)
+            } else {
+                McuDspResult(
+                    ok: true,
+                    err: mcu_err_ok(),
+                    sin_q30: sc.first,
+                    cos_q30: sc.second,
+                    atan2_q30: at.first,
+                    exp_q30: ex.value,
+                    sqrt_q30: sq.value,
+                    scaled_q16: rescaled.value,
+                )
+            }
+        }
+    }
+};
+
+// Linear O(N) MCU lowering + static layout + Thumb-2/RV32IM emission checksum for PMU scaling.
+mcu_lower_and_emit_checksum(target_id: int, slots_bs: Bytes, ir_bs: Bytes) -> int = {
+    local empty_frames: Vec(int) = [];
+    local res = mcu_compile_program(target_id, slots_bs, ir_bs, empty_frames, Bytes());
+    if !res.ok {
+        -res.err
+    } else {
+        res.code_digest + res.word_count + res.flash_bytes + res.bss_bytes + res.stack_bytes + 1
+    }
+};
+
+// Strictly O(1), zero-allocation combined `TargetHooks` + `Fixed(m, n)` lookup probe.
+mcu_o1_hooks_and_fixed_probe(seed: int) -> int =
+    mcu_target_hooks_o1_probe(seed) + fixed_qformat_o1_probe(seed);

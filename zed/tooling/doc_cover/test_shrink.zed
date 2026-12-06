@@ -1,0 +1,345 @@
+// Self-hosted `zedc test --only/--skip` deterministic filter and
+// `SplitMix64`-seeded O(log |x|) / O(n log n) property shrinker
+// (`zed/tooling/doc_cover/test_shrink.zed`).
+//
+// Zero global state; iterative non-exponential pattern matching and strictly
+// monotone shrinking converging deterministically to minimal counterexamples.
+
+// --- Deterministic `--only` / `--skip` Test Selection Filter ---
+
+local ts_get_i(xs: [int], i: int, fb: int) -> int = xs[i] else #outOfBounds -> fb;
+
+local pat_has_wildcard(pat: [int]) -> bool = loop {
+    initial i = 0;
+    initial found = false;
+    while i < pat.len && !found;
+    local b = ts_get_i(pat, i, 0);
+    found' = b == 42 || b == 63;
+    i' = i + 1;
+}.found;
+
+// Iterative wildcard glob matcher (`*` = 42, `?` = 63), zero exponential recursion.
+pat_glob_match_u8(text: [int], pat: [int]) -> bool = {
+    local tlen = text.len;
+    local plen = pat.len;
+    local st = loop {
+        initial ti = 0;
+        initial pi = 0;
+        initial star_pi = -1;
+        initial star_ti = 0;
+        initial failed = false;
+        while ti < tlen && !failed;
+        local pb = if pi < plen { ts_get_i(pat, pi, -1) } else { -2 };
+        local tb = ts_get_i(text, ti, -3);
+        local exact = pi < plen && (pb == 63 || pb == tb);
+        local is_star = pi < plen && pb == 42;
+        local can_bt = !exact && !is_star && star_pi >= 0;
+        ti' = if exact {
+            ti + 1
+        } else if is_star {
+            ti
+        } else if can_bt {
+            star_ti + 1
+        } else {
+            ti
+        };
+        pi' = if exact {
+            pi + 1
+        } else if is_star {
+            pi + 1
+        } else if can_bt {
+            star_pi + 1
+        } else {
+            pi
+        };
+        star_pi' = if is_star { pi } else { star_pi };
+        star_ti' = if is_star { ti } else if can_bt { star_ti + 1 } else { star_ti };
+        failed' = !exact && !is_star && !can_bt;
+    };
+    if st.failed {
+        false
+    } else {
+        loop {
+            initial pi = st.pi;
+            while pi < plen && ts_get_i(pat, pi, 0) == 42;
+            pi' = pi + 1;
+        }.pi == plen
+    }
+};
+
+// Exact substring matcher for non-wildcard `--only` / `--skip` filters.
+pat_substr_match_u8(text: [int], needle: [int]) -> bool =
+    if needle.len == 0 {
+        true
+    } else if needle.len > text.len {
+        false
+    } else {
+        local limit = text.len - needle.len;
+        loop {
+            initial start = 0;
+            initial matched = false;
+            while start <= limit && !matched;
+            local ok = loop {
+                initial j = 0;
+                initial eq = true;
+                while j < needle.len && eq;
+                eq' = ts_get_i(text, start + j, -1) == ts_get_i(needle, j, -2);
+                j' = j + 1;
+            }.eq;
+            matched' = ok;
+            start' = start + 1;
+        }.matched
+    };
+
+pat_matches_u8(text: [int], pat: [int]) -> bool =
+    if pat_has_wildcard(pat) {
+        pat_glob_match_u8(text, pat)
+    } else {
+        pat_substr_match_u8(text, pat)
+    };
+
+// Selects indices of tests matching `only_pat` (when non-empty) and not matching
+// `skip_pat` (when non-empty), preserving exact declaration order.
+test_filter_select(names: [[int]], only_pat: [int], skip_pat: [int]) -> [int] = loop {
+    initial i = 0;
+    initial out = [];
+    while i < names.len;
+    local nm = names[i] else #outOfBounds -> [];
+    local keep_only = only_pat.len == 0 || pat_matches_u8(nm, only_pat);
+    local drop_skip = skip_pat.len > 0 && pat_matches_u8(nm, skip_pat);
+    out' = if keep_only && !drop_skip { out.push(i) } else { out };
+    i' = i + 1;
+}.out;
+
+// --- Exact SplitMix64 Seeded Deterministic Generator (Matches `zed_hash::SplitMix64`) ---
+
+local sm_u64_mask() -> int = bitOr(shl(4294967295, 32), 4294967295);
+local sm_u64_add(a: int, b: int) -> int = bitAnd(a + b, sm_u64_mask());
+local sm_u64_mul(a: int, b: int) -> int = bitAnd(a * b, sm_u64_mask());
+
+struct PropRng {
+    local _tag: #propRng = #propRng,
+    state: int,
+}
+
+prop_rng_new(seed: int) -> PropRng = PropRng(state: bitAnd(seed, sm_u64_mask()));
+
+prop_rng_next(rng: PropRng) -> (PropRng, int) = {
+    local gamma = bitOr(shl(2654435769, 32), 2135587861);
+    local mul1 = bitOr(shl(3210233709, 32), 484763065);
+    local mul2 = bitOr(shl(2496678331, 32), 321982955);
+    local s1 = sm_u64_add(rng.state, gamma);
+    local z1 = sm_u64_mul(bitXor(s1, shr(s1, 30)), mul1);
+    local z2 = sm_u64_mul(bitXor(z1, shr(z1, 27)), mul2);
+    local out = bitAnd(bitXor(z2, shr(z2, 31)), sm_u64_mask());
+    (PropRng(state: s1), out)
+};
+
+// Generates a deterministic integer uniformly in `[lo, hi]`.
+prop_gen_int(rng: PropRng, lo: int, hi: int) -> (PropRng, int) =
+    if hi <= lo {
+        (rng, lo)
+    } else {
+        local step = prop_rng_next(rng);
+        local span = hi - lo + 1;
+        local off = (step[1] mod span) else #divByZero -> 0;
+        (step[0], lo + off)
+    };
+
+// Generates a deterministic list of `count` integers in `[lo, hi]`.
+prop_gen_int_list(rng: PropRng, count: int, lo: int, hi: int) -> (PropRng, [int]) = {
+    local n = if count < 0 { 0 } else { count };
+    local st = loop {
+        initial i = 0;
+        initial cur = rng;
+        initial out = [];
+        while i < n;
+        local step = prop_gen_int(cur, lo, hi);
+        cur' = step[0];
+        out' = out.push(step[1]);
+        i' = i + 1;
+    };
+    (st.cur, st.out)
+};
+
+// --- Deterministic O(log |x|) Scalar & O(n log n) Delta-Debugging List Shrinkers ---
+
+struct ShrinkIntResult {
+    original: int,
+    minimal: int,
+    steps: int,
+    failed: bool,
+}
+
+local eval_int_fail(x: int, mode: int, bound: int) -> bool =
+    if mode == 1 {
+        x >= bound
+    } else if mode == 2 {
+        x <= bound
+    } else if mode == 3 {
+        abs(x) >= bound
+    } else {
+        x != 0 && ((bound mod x) else #divByZero -> 1) == 0
+    };
+
+// Binary-searches failing integer `x` strictly toward `0` in O(log |x|) steps.
+shrink_int_to_min(x: int, mode: int, bound: int) -> ShrinkIntResult =
+    if !eval_int_fail(x, mode, bound) {
+        ShrinkIntResult(original: x, minimal: x, steps: 0, failed: false)
+    } else if x == 0 || eval_int_fail(0, mode, bound) {
+        ShrinkIntResult(original: x, minimal: 0, steps: 1, failed: true)
+    } else {
+        local st = loop {
+            initial good = 0;
+            initial bad = x;
+            initial steps = 1;
+            while abs_diff(bad, good) > 1;
+            local mid = good + ((bad - good) div 2);
+            local mid_fails = eval_int_fail(mid, mode, bound);
+            bad' = if mid_fails { mid } else { bad };
+            good' = if mid_fails { good } else { mid };
+            steps' = steps + 1;
+        };
+        ShrinkIntResult(original: x, minimal: st.bad, steps: st.steps, failed: true)
+    };
+
+struct ShrinkPairResult {
+    orig_a: int,
+    orig_b: int,
+    min_a: int,
+    min_b: int,
+    steps: int,
+    failed: bool,
+}
+
+// Deterministically shrinks failing pair `(a, b)` where `a + b > sum_limit`
+// toward `(0, 0)` by binary-shrinking `a`, then `b`, in O(log |a| + log |b|).
+shrink_pair_sum_gt(a: int, b: int, sum_limit: int) -> ShrinkPairResult =
+    if a + b <= sum_limit {
+        ShrinkPairResult(orig_a: a, orig_b: b, min_a: a, min_b: b, steps: 0, failed: false)
+    } else {
+        local sa = shrink_int_to_min(a, 1, sum_limit + 1 - b);
+        local sb = shrink_int_to_min(b, 1, sum_limit + 1 - sa.minimal);
+        ShrinkPairResult(
+            orig_a: a,
+            orig_b: b,
+            min_a: sa.minimal,
+            min_b: sb.minimal,
+            steps: sa.steps + sb.steps,
+            failed: true,
+        )
+    };
+
+struct ShrinkListResult {
+    original_len: int,
+    minimal: [int],
+    steps: int,
+    failed: bool,
+}
+
+local list_sum_i(xs: [int]) -> int = loop {
+    initial i = 0;
+    initial acc = 0;
+    while i < xs.len;
+    acc' = acc + ts_get_i(xs, i, 0);
+    i' = i + 1;
+}.acc;
+
+// O(n log n) delta-debugging (`ddmin`) + element-wise binary shrinking for
+// failing list predicate `sum(xs) > sum_limit` (zero quadratic single-element deletion).
+shrink_list_sum_gt(xs: [int], sum_limit: int) -> ShrinkListResult = {
+    local total0 = list_sum_i(xs);
+    if total0 <= sum_limit {
+        ShrinkListResult(original_len: xs.len, minimal: xs, steps: 0, failed: false)
+    } else {
+        // Phase 1: Halve slices (left half vs right half) in O(log n) passes -> O(n) total work.
+        local phase1 = loop {
+            initial cur = xs;
+            initial cur_sum = total0;
+            initial steps = 0;
+            initial done = false;
+            while !done && cur.len > 1;
+            local half = cur.len div 2;
+            local left = cur.slice(0, half);
+            local left_sum = list_sum_i(left);
+            local right_sum = cur_sum - left_sum;
+            local take_left = left_sum > sum_limit;
+            local take_right = !take_left && right_sum > sum_limit;
+            cur' = if take_left {
+                left
+            } else if take_right {
+                cur.slice(half, cur.len)
+            } else {
+                cur
+            };
+            cur_sum' = if take_left {
+                left_sum
+            } else if take_right {
+                right_sum
+            } else {
+                cur_sum
+            };
+            steps' = steps + 1;
+            done' = !take_left && !take_right;
+        };
+        // Phase 2: O(n) prefix + suffix binary-search trim (at most two slices total, zero O(n^2) loops).
+        local p1 = phase1.cur;
+        local pref = loop {
+            initial i = 0;
+            initial acc = 0;
+            initial out = [0];
+            while i < p1.len;
+            local nxt = acc + ts_get_i(p1, i, 0);
+            out' = out.push(nxt);
+            acc' = nxt;
+            i' = i + 1;
+        }.out;
+        local trim_end = loop {
+            initial lo = 1;
+            initial hi = p1.len;
+            initial steps = phase1.steps;
+            while lo < hi;
+            local mid = (lo + hi) div 2;
+            local ok = ts_get_i(pref, mid, 0) > sum_limit;
+            hi' = if ok { mid } else { hi };
+            lo' = if ok { lo } else { mid + 1 };
+            steps' = steps + 1;
+        };
+        local p2a = if trim_end.hi < p1.len { p1.slice(0, trim_end.hi) } else { p1 };
+        local p2a_sum = ts_get_i(pref, trim_end.hi, phase1.cur_sum);
+        local trim_start = loop {
+            initial lo = 0;
+            initial hi = p2a.len - 1;
+            initial steps = trim_end.steps;
+            while lo < hi;
+            local mid = (lo + hi + 1) div 2;
+            local rem_sum = p2a_sum - ts_get_i(pref, mid, 0);
+            lo' = if rem_sum > sum_limit { mid } else { lo };
+            hi' = if rem_sum > sum_limit { hi } else { mid - 1 };
+            steps' = steps + 1;
+        };
+        local p2b = if trim_start.lo > 0 { p2a.slice(trim_start.lo, p2a.len) } else { p2a };
+        local p2b_sum = p2a_sum - ts_get_i(pref, trim_start.lo, 0);
+        // Phase 3: Binary-shrink each remaining element toward `0` while keeping `sum > sum_limit`.
+        local phase3 = loop {
+            initial i = 0;
+            initial cur = p2b;
+            initial cur_sum = p2b_sum;
+            initial steps = trim_start.steps;
+            while i < cur.len;
+            local v = ts_get_i(cur, i, 0);
+            local rest_sum = cur_sum - v;
+            local s = shrink_int_to_min(v, 1, sum_limit + 1 - rest_sum);
+            cur' = cur.set(i, s.minimal) else #outOfBounds -> cur;
+            cur_sum' = rest_sum + s.minimal;
+            steps' = steps + s.steps;
+            i' = i + 1;
+        };
+        ShrinkListResult(
+            original_len: xs.len,
+            minimal: phase3.cur,
+            steps: phase3.steps,
+            failed: true,
+        )
+    }
+};

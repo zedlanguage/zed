@@ -1,0 +1,330 @@
+// Bit-accurate ARM Thumb-16/Thumb-2 & RISC-V RV32IM instruction encoder,
+// packed MCU IR lowering, and post-emit machine-code verifier (`R9-02a/mcu-fixed`).
+
+// --- Target & Error Codes (aligned with `targets.zed`) ---
+emit_target_cortex_m0() -> int = 1;
+emit_target_cortex_m4_nofpu() -> int = 2;
+emit_target_rv32im() -> int = 3;
+
+emit_err_ok() -> int = 0;
+emit_err_unknown_target() -> int = 1;
+emit_err_fpu_rejected() -> int = 2;
+emit_err_heap_alloc_rejected() -> int = 3;
+emit_err_flash_budget() -> int = 6;
+emit_err_par_fork_rejected() -> int = 8;
+emit_err_gpu_rejected() -> int = 9;
+emit_err_thumb2_on_m0() -> int = 10;
+emit_err_invalid_encoding() -> int = 11;
+emit_err_unknown_op() -> int = 16;
+
+// --- Packed MCU IR Opcodes ---
+ir_op_add() -> int = 1;
+ir_op_sub() -> int = 2;
+ir_op_mul() -> int = 3;
+ir_op_fixed_mul_hi() -> int = 4;
+ir_op_shl_imm() -> int = 5;
+ir_op_ashr_imm() -> int = 6;
+ir_op_load_frame() -> int = 7;
+ir_op_store_frame() -> int = 8;
+ir_op_cordic_step() -> int = 9;
+ir_op_ret() -> int = 10;
+ir_op_thumb2_add_w() -> int = 11;
+ir_op_fpu_add() -> int = 20;
+ir_op_fpu_mul() -> int = 21;
+ir_op_fpu_div() -> int = 22;
+ir_op_fpu_sqrt() -> int = 23;
+ir_op_heap_alloc() -> int = 24;
+ir_op_par_fork() -> int = 25;
+ir_op_gpu_dispatch() -> int = 26;
+
+struct McuEmitReport {
+    ok: bool,
+    err: int,
+    code_bytes: int,
+    words: Vec(int),
+}
+
+local emit_w_get(v: Vec(int), idx: int, def: int) -> int =
+    v[idx] else #outOfBounds -> def;
+
+// --- 1. RISC-V RV32IM Bit-Accurate 32-Bit Encoders ---
+rv32_enc_r(funct7: int, rs2: int, rs1: int, funct3: int, rd: int, opcode: int) -> int =
+    bitOr(
+        bitOr(shl(bitAnd(funct7, 127), 25), shl(bitAnd(rs2, 31), 20)),
+        bitOr(
+            bitOr(shl(bitAnd(rs1, 31), 15), shl(bitAnd(funct3, 7), 12)),
+            bitOr(shl(bitAnd(rd, 31), 7), bitAnd(opcode, 127)),
+        ),
+    );
+
+rv32_enc_i(imm12: int, rs1: int, funct3: int, rd: int, opcode: int) -> int =
+    bitOr(
+        bitOr(shl(bitAnd(imm12, 4095), 20), shl(bitAnd(rs1, 31), 15)),
+        bitOr(shl(bitAnd(funct3, 7), 12), bitOr(shl(bitAnd(rd, 31), 7), bitAnd(opcode, 127))),
+    );
+
+rv32_enc_s(imm12: int, rs2: int, rs1: int, funct3: int, opcode: int) -> int = {
+    local im = bitAnd(imm12, 4095);
+    local hi = shr(im, 5);
+    local lo = bitAnd(im, 31);
+    bitOr(
+        bitOr(shl(hi, 25), shl(bitAnd(rs2, 31), 20)),
+        bitOr(
+            bitOr(shl(bitAnd(rs1, 31), 15), shl(bitAnd(funct3, 7), 12)),
+            bitOr(shl(lo, 7), bitAnd(opcode, 127)),
+        ),
+    )
+};
+
+// --- 2. ARM Cortex-M Thumb-16 & Thumb-2 Bit-Accurate Encoders ---
+thumb16_adds(rd: int, rn: int, rm: int) -> int =
+    bitOr(6144, bitOr(shl(bitAnd(rm, 7), 6), bitOr(shl(bitAnd(rn, 7), 3), bitAnd(rd, 7))));
+
+thumb16_subs(rd: int, rn: int, rm: int) -> int =
+    bitOr(6656, bitOr(shl(bitAnd(rm, 7), 6), bitOr(shl(bitAnd(rn, 7), 3), bitAnd(rd, 7))));
+
+thumb16_lsls(rd: int, rm: int, imm5: int) -> int =
+    bitOr(shl(bitAnd(imm5, 31), 6), bitOr(shl(bitAnd(rm, 7), 3), bitAnd(rd, 7)));
+
+thumb16_asrs(rd: int, rm: int, imm5: int) -> int =
+    if imm5 == 0 {
+        thumb16_lsls(rd, rm, 0)
+    } else {
+        bitOr(4096, bitOr(shl(bitAnd(imm5, 31), 6), bitOr(shl(bitAnd(rm, 7), 3), bitAnd(rd, 7))))
+    };
+
+thumb16_muls(rdm: int, rn: int) -> int =
+    bitOr(17216, bitOr(shl(bitAnd(rn, 7), 3), bitAnd(rdm, 7)));
+
+thumb16_ldr_sp(rt: int, word_off: int) -> int =
+    bitOr(38912, bitOr(shl(bitAnd(rt, 7), 8), bitAnd(word_off, 255)));
+
+thumb16_str_sp(rt: int, word_off: int) -> int =
+    bitOr(36864, bitOr(shl(bitAnd(rt, 7), 8), bitAnd(word_off, 255)));
+
+thumb16_sub_sp(word_cnt: int) -> int = bitOr(45184, bitAnd(word_cnt, 127));
+thumb16_add_sp(word_cnt: int) -> int = bitOr(45056, bitAnd(word_cnt, 127));
+thumb16_bx_lr() -> int = 18288;
+
+// 32-bit Thumb-2 (Cortex-M4-no-FPU only): `MUL Rd, Rn, Rm`, `SMULL RdLo, RdHi, Rn, Rm`, and `ADD.W Rd, Rn, Rm`.
+thumb2_mul(rd: int, rn: int, rm: int) -> int = {
+    local hw1 = bitOr(64256, bitAnd(rn, 15));
+    local hw2 = bitOr(61440, bitOr(shl(bitAnd(rd, 15), 8), bitAnd(rm, 15)));
+    bitOr(shl(hw1, 16), hw2)
+};
+
+thumb2_smull(rdlo: int, rdhi: int, rn: int, rm: int) -> int = {
+    local hw1 = bitOr(64384, bitAnd(rn, 15));
+    local hw2 = bitOr(shl(bitAnd(rdlo, 15), 12), bitOr(shl(bitAnd(rdhi, 15), 8), bitAnd(rm, 15)));
+    bitOr(shl(hw1, 16), hw2)
+};
+
+thumb2_add_w(rd: int, rn: int, rm: int) -> int = {
+    local hw1 = bitOr(60160, bitAnd(rn, 15));
+    local hw2 = bitOr(shl(bitAnd(rd, 15), 8), bitAnd(rm, 15));
+    bitOr(shl(hw1, 16), hw2)
+};
+
+// --- 3. Post-Emit Machine-Code Verifier (Zero FPU/VFP Opcodes, Flash Budget) ---
+rv32_word_is_fpu(w: int) -> bool = {
+    local op = bitAnd(w, 127);
+    op == 7 || op == 39 || op == 67 || op == 71 || op == 75 || op == 79 || op == 83
+};
+
+// ARMv7-M §A5.3.18: 32-bit coprocessor/VFP/FP space spans `hw1[15:10] in {111011, 111111}` (`(hw1 & 0xEC00) == 0xEC00`).
+thumb_word_is_vfp(w: int) -> bool =
+    if w <= 65535 {
+        false
+    } else {
+        local hw1 = shr(w, 16);
+        bitAnd(hw1, 60416) == 60416
+    };
+
+mcu_verify_emitted_words(target_id: int, words: Vec(int), flash_budget: int) -> int =
+    if target_id < 1 || target_id > 3 {
+        emit_err_unknown_target()
+    } else {
+        local st = loop idx {
+            while idx < words.len;
+            initial err = emit_err_ok();
+            initial bytes = 0;
+            local w = emit_w_get(words, idx, 0);
+            local bad_fpu = if target_id == emit_target_rv32im() {
+                rv32_word_is_fpu(w)
+            } else {
+                thumb_word_is_vfp(w)
+            };
+            local bad_t2 = target_id == emit_target_cortex_m0() && w > 65535;
+            local w_sz = if target_id == emit_target_rv32im() || w > 65535 { 4 } else { 2 };
+            err' = if err != 0 {
+                err
+            } else if bad_fpu {
+                emit_err_fpu_rejected()
+            } else if bad_t2 {
+                emit_err_thumb2_on_m0()
+            } else {
+                emit_err_ok()
+            };
+            bytes' = bytes + w_sz;
+        };
+        if st.err != 0 {
+            st.err
+        } else if st.bytes > flash_budget {
+            emit_err_flash_budget()
+        } else {
+            emit_err_ok()
+        }
+    };
+
+// --- 4. Packed MCU IR Lowering & Machine-Word Emission ---
+// Input `ir_bs`: 4 bytes per IR op = [opcode, dst, src1, src2_or_imm].
+mcu_emit_ir_program(target_id: int, frame_bytes: int, ir_bs: Bytes, flash_budget: int) -> McuEmitReport =
+    if target_id < 1 || target_id > 3 {
+        McuEmitReport(ok: false, err: emit_err_unknown_target(), code_bytes: 0, words: [])
+    } else if (ir_bs.len mod 4) != 0 || frame_bytes < 0 || (frame_bytes mod 4) != 0 || frame_bytes > 508 {
+        McuEmitReport(ok: false, err: emit_err_invalid_encoding(), code_bytes: 0, words: [])
+    } else {
+        local is_rv = target_id == emit_target_rv32im();
+        local init_words: Vec(int) = if frame_bytes == 0 {
+            []
+        } else if is_rv {
+            [rv32_enc_i(-frame_bytes, 2, 0, 2, 19)]
+        } else {
+            [thumb16_sub_sp(frame_bytes div 4)]
+        };
+        local init_bytes = if frame_bytes == 0 { 0 } else if is_rv { 4 } else { 2 };
+        local n_ops = ir_bs.len div 4;
+        local st = loop idx {
+            while idx < n_ops;
+            initial err = emit_err_ok();
+            initial bytes = init_bytes;
+            initial words = init_words;
+            local off = idx * 4;
+            local op = ir_bs.get(off) else #outOfBounds -> 0;
+            local rd = ir_bs.get(off + 1) else #outOfBounds -> 0;
+            local r1 = ir_bs.get(off + 2) else #outOfBounds -> 0;
+            local r2 = ir_bs.get(off + 3) else #outOfBounds -> 0;
+            local max_reg = if is_rv {
+                31
+            } else if target_id == emit_target_cortex_m4_nofpu() && op == ir_op_thumb2_add_w() {
+                12
+            } else {
+                7
+            };
+            local is_shift = op == ir_op_shl_imm() || op == ir_op_ashr_imm() || op == ir_op_cordic_step();
+            local is_mem = op == ir_op_load_frame() || op == ir_op_store_frame();
+            local bad_reg = op != ir_op_ret() && (
+                rd > max_reg
+                    || (is_rv && op != ir_op_store_frame() && rd < 3)
+                    || (op == ir_op_cordic_step() && rd == r1)
+                    || (!is_mem && r1 > max_reg)
+                    || (!is_shift && !is_mem && r2 > max_reg)
+                    || (is_shift && r2 > 31)
+                    || (is_mem && (r1 * 4 >= frame_bytes || r1 > 255))
+            );
+            local next_err = if err != 0 {
+                err
+            } else if op >= ir_op_fpu_add() && op <= ir_op_fpu_sqrt() {
+                emit_err_fpu_rejected()
+            } else if op == ir_op_heap_alloc() {
+                emit_err_heap_alloc_rejected()
+            } else if op == ir_op_par_fork() {
+                emit_err_par_fork_rejected()
+            } else if op == ir_op_gpu_dispatch() {
+                emit_err_gpu_rejected()
+            } else if (op == ir_op_thumb2_add_w() || op == ir_op_fixed_mul_hi()) && target_id == emit_target_cortex_m0() {
+                emit_err_thumb2_on_m0()
+            } else if op < ir_op_add() || op > ir_op_thumb2_add_w() {
+                emit_err_unknown_op()
+            } else if bad_reg {
+                emit_err_invalid_encoding()
+            } else {
+                emit_err_ok()
+            };
+            local m0_mul_3addr = target_id == emit_target_cortex_m0() && op == ir_op_mul() && rd != r1 && rd != r2;
+            local w1 = if next_err != 0 {
+                0
+            } else if is_rv {
+                if op == ir_op_add() || op == ir_op_thumb2_add_w() {
+                    rv32_enc_r(0, r2, r1, 0, rd, 51)
+                } else if op == ir_op_sub() {
+                    rv32_enc_r(32, r2, r1, 0, rd, 51)
+                } else if op == ir_op_mul() {
+                    rv32_enc_r(1, r2, r1, 0, rd, 51)
+                } else if op == ir_op_fixed_mul_hi() {
+                    rv32_enc_r(1, r2, r1, 1, rd, 51)
+                } else if op == ir_op_shl_imm() {
+                    rv32_enc_r(0, r2, r1, 1, rd, 19)
+                } else if op == ir_op_ashr_imm() || op == ir_op_cordic_step() {
+                    rv32_enc_r(32, r2, r1, 5, rd, 19)
+                } else if op == ir_op_load_frame() {
+                    rv32_enc_i(r1 * 4, 2, 2, rd, 3)
+                } else if op == ir_op_store_frame() {
+                    rv32_enc_s(r1 * 4, rd, 2, 2, 35)
+                } else {
+                    if frame_bytes > 0 { rv32_enc_i(frame_bytes, 2, 0, 2, 19) } else { rv32_enc_i(0, 1, 0, 0, 103) }
+                }
+            } else {
+                if op == ir_op_add() {
+                    thumb16_adds(rd, r1, r2)
+                } else if op == ir_op_sub() {
+                    thumb16_subs(rd, r1, r2)
+                } else if op == ir_op_mul() {
+                    if target_id == emit_target_cortex_m4_nofpu() {
+                        thumb2_mul(rd, r1, r2)
+                    } else if rd == r1 {
+                        thumb16_muls(rd, r2)
+                    } else if rd == r2 {
+                        thumb16_muls(rd, r1)
+                    } else {
+                        thumb16_lsls(rd, r2, 0)
+                    }
+                } else if op == ir_op_fixed_mul_hi() {
+                    thumb2_smull(12, rd, r1, r2)
+                } else if op == ir_op_shl_imm() {
+                    thumb16_lsls(rd, r1, r2)
+                } else if op == ir_op_ashr_imm() || op == ir_op_cordic_step() {
+                    thumb16_asrs(rd, r1, r2)
+                } else if op == ir_op_load_frame() {
+                    thumb16_ldr_sp(rd, r1)
+                } else if op == ir_op_store_frame() {
+                    thumb16_str_sp(rd, r1)
+                } else if op == ir_op_thumb2_add_w() {
+                    thumb2_add_w(rd, r1, r2)
+                } else {
+                    if frame_bytes > 0 { thumb16_add_sp(frame_bytes div 4) } else { thumb16_bx_lr() }
+                }
+            };
+            local has_w2 = next_err == 0 && (
+                op == ir_op_cordic_step()
+                    || (op == ir_op_ret() && frame_bytes > 0)
+                    || m0_mul_3addr
+            );
+            local w2 = if !has_w2 {
+                0
+            } else if op == ir_op_cordic_step() {
+                if is_rv { rv32_enc_r(0, rd, r1, 0, rd, 51) } else { thumb16_adds(rd, r1, rd) }
+            } else if m0_mul_3addr {
+                thumb16_muls(rd, r1)
+            } else {
+                if is_rv { rv32_enc_i(0, 1, 0, 0, 103) } else { thumb16_bx_lr() }
+            };
+            local s1 = if next_err != 0 { 0 } else if is_rv || w1 > 65535 { 4 } else { 2 };
+            local s2 = if !has_w2 { 0 } else if is_rv || w2 > 65535 { 4 } else { 2 };
+            local ws1 = if next_err == 0 { words.push(w1) } else { words };
+            local ws2 = if has_w2 { ws1.push(w2) } else { ws1 };
+            err' = next_err;
+            bytes' = bytes + s1 + s2;
+            words' = ws2;
+        };
+        if st.err != 0 {
+            McuEmitReport(ok: false, err: st.err, code_bytes: 0, words: [])
+        } else {
+            local ver = mcu_verify_emitted_words(target_id, st.words, flash_budget);
+            if ver != 0 {
+                McuEmitReport(ok: false, err: ver, code_bytes: st.bytes, words: [])
+            } else {
+                McuEmitReport(ok: true, err: emit_err_ok(), code_bytes: st.bytes, words: st.words)
+            }
+        }
+    };

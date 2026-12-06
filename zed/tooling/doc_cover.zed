@@ -1,0 +1,212 @@
+// Unified `zedc doc` / `zedc test` / `zedc cover` / `zedc mutate` tooling facade
+// (`zed/tooling/doc_cover.zed`).
+//
+// Integrates `doc_gen.zed`, `verdict_cache.zed`, `test_shrink.zed`, and
+// `cover_mutate.zed` into deterministic CLI workflows and compiled scaling drivers.
+
+// --- Cached Test / Doc / Exhaustive / Mutant Execution Driver ---
+
+struct CachedEvalOutcome {
+    cache: VerdictCache,
+    passed: bool,
+    from_cache: bool,
+    stored: bool,
+    detail_code: int,
+}
+
+// Consults `cache` under `purity` and `no_cache`; on miss or bypass, records the
+// freshly evaluated `(fresh_passed, fresh_detail)` verdict iff cacheable and
+// `!no_cache`. Guarantees impure or `--no-cache` runs are never read from or
+// written into the persistent verdict cache.
+run_cached_verdict(
+    cache: VerdictCache,
+    key: VerdictKey,
+    purity: PurityClass,
+    no_cache: bool,
+    fresh_passed: bool,
+    fresh_detail: int,
+) -> CachedEvalOutcome = {
+    local probed = verdict_cache_lookup(cache, key, purity, no_cache);
+    local c1 = probed[0];
+    match probed[1] {
+        #hit(passed, detail_code) -> CachedEvalOutcome(
+            cache: c1,
+            passed: passed,
+            from_cache: true,
+            stored: false,
+            detail_code: detail_code,
+        ),
+        _ -> {
+            local saved = verdict_cache_store(c1, key, purity, fresh_passed, fresh_detail, no_cache);
+            CachedEvalOutcome(
+                cache: saved[0],
+                passed: fresh_passed,
+                from_cache: false,
+                stored: saved[1],
+                detail_code: fresh_detail,
+            )
+        },
+    }
+};
+
+// --- Unified CLI Exit-Code Helpers (`0` pass, `1` check/threshold failure, `2` invalid input) ---
+
+doc_test_exit_code(dir_rep: DocDirectiveReport, fence_rep: DocFenceReport) -> int =
+    if dir_rep.errors.len == 0 && fence_rep.errors.len == 0 { 0 } else { 1 };
+
+cover_exit_code(res: CoverReport | #invalidThreshold | #invalidSite) -> int = match res {
+    #invalidThreshold -> 2,
+    #invalidSite -> 2,
+    rep -> if rep.meets_thresholds { 0 } else { 1 },
+};
+
+mutate_exit_code(res: MutateReport | #invalidMutateInput) -> int = match res {
+    #invalidMutateInput -> 2,
+    rep -> if rep.meets_threshold { 0 } else { 1 },
+};
+
+// --- Compiled Scaling Workload Drivers (Called by `r9_doc_cover_scaling.rs`) ---
+
+local dc_digit(d: int) -> Utf8String = match d {
+    0 -> "0",
+    1 -> "1",
+    2 -> "2",
+    3 -> "3",
+    4 -> "4",
+    5 -> "5",
+    6 -> "6",
+    7 -> "7",
+    8 -> "8",
+    _ -> "9",
+};
+
+local dc_name_for(i: int) -> Utf8String =
+    "fn_"
+        ++ dc_digit((i div 1000) mod 10)
+        ++ dc_digit((i div 100) mod 10)
+        ++ dc_digit((i div 10) mod 10)
+        ++ dc_digit(i mod 10);
+
+// 1. O(N) / O(N log N) real doc-directive checking + balanced Markdown rendering
+// over `n` distinct declaration names and `n` checked directives.
+doc_cover_bench_doc_pipeline(n: int) -> int = {
+    local decls = loop {
+        initial i = 0;
+        initial out = empty_doc_decls();
+        while i < n;
+        local name = dc_name_for(i);
+        out' = out.push(DocDecl(
+            name: name,
+            signature: "f(x: int) -> int",
+            source_text: "f(x: int) -> int = x + 1;",
+            summary: "Adds one.",
+            public: true,
+            doc_hidden: (i mod 8) == 7,
+        ));
+        i' = i + 1;
+    }.out;
+    local dirs = loop {
+        initial i = 0;
+        initial out = [];
+        while i < n;
+        local pub_idx = if (i mod 8) == 7 { i - 1 } else { i };
+        out' = out.push(DocDirective(
+            kind: if (i mod 3) == 0 { #link } else if (i mod 3) == 1 { #sig } else { #eval },
+            target: dc_name_for(pub_idx),
+            expected: if (i mod 3) == 1 { "f(x: int) -> int" } else { "42" },
+            actual_eval: "42",
+            is_pure: true,
+            eval_failed: false,
+        ));
+        i' = i + 1;
+    }.out;
+    local rep = doc_verify_directives(decls, ["int", "bool"], dirs, false);
+    local md = doc_render_markdown("bench_mod", decls);
+    rep.passed + len(md)
+};
+
+// 2. O(N) branch/region/line/failure-exit coverage aggregation + witness synthesis.
+doc_cover_bench_cover_aggregate(n: int) -> int = {
+    local sites = loop {
+        initial i = 0;
+        initial out = [];
+        while i < n;
+        local k = match i mod 5 {
+            0 -> #branch,
+            1 -> #region,
+            2 -> #line,
+            3 -> #matchArm,
+            _ -> #failureExit,
+        };
+        local st = if (i mod 16) == 0 { #unreachable } else if (i mod 10) == 0 { #uncovered } else { #reached };
+        out' = out.push(CoverSite(
+            id: i,
+            file_id: 0,
+            kind: k,
+            state: st,
+            hit_count: if (i mod 16) == 0 || (i mod 10) == 0 { 0 } else { 3 },
+            witness_lo: -4,
+            witness_hi: 8,
+            witness_excl: 0,
+            has_excl: true,
+        ));
+        i' = i + 1;
+    }.out;
+    match cover_aggregate(sites, 8000, 8000, 8000) {
+        #invalidThreshold -> -1,
+        #invalidSite -> -2,
+        rep -> rep.branch_reached + rep.region_reached + rep.line_reached + rep.witnesses_synthesized,
+    }
+};
+
+// 3. O(N) H1-H13 deterministic mutant generation + O(S + M) suppression-hash scoring.
+doc_cover_bench_mutate_pipeline(n: int) -> int = {
+    local sites = loop {
+        initial i = 0;
+        initial out = [];
+        while i < n;
+        local op = (i mod 24) + 1;
+        out' = out.push(AstMutSite(
+            site_id: i,
+            op_kind: op,
+            is_int: (i mod 2) == 0,
+            rhs_is_lit: false,
+            is_declared_const: (i mod 12) == 0,
+            is_under_neg: false,
+            is_law_clause: false,
+        ));
+        i' = i + 1;
+    }.out;
+    local muts = mutate_generate(sites, false);
+    local outcomes = loop {
+        initial i = 0;
+        initial out = [];
+        while i < muts.len;
+        local oc = if (i mod 10) == 0 {
+            #equivSkipped
+        } else if (i mod 7) == 0 {
+            #killedByLaw
+        } else {
+            #killedByTest
+        };
+        out' = out.push(oc);
+        i' = i + 1;
+    }.out;
+    match mutate_score(muts, outcomes, [], 9500) {
+        #invalidMutateInput -> -1,
+        rep -> rep.total_generated + rep.killed_by_test + rep.killed_by_law,
+    }
+};
+
+// 4. O(n) / O(n log n) delta-debugging list shrinker (`sum(xs) > 25`) from n=128 -> 1,024.
+doc_cover_bench_shrink_ddmin(n: int) -> int = {
+    local xs = loop {
+        initial i = 0;
+        initial out = [];
+        while i < n;
+        out' = out.push(10);
+        i' = i + 1;
+    }.out;
+    local res = shrink_list_sum_gt(xs, 25);
+    res.minimal.len + res.steps
+};

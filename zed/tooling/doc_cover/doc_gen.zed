@@ -1,0 +1,327 @@
+// Self-hosted `zedc doc` & `zedc doc --test` engine (`zed/tooling/doc_cover/doc_gen.zed`):
+// - `@docHidden` public documentation filtering (without altering module visibility)
+// - Checked inline Markdown doc directives (`{@link}`, `{@type}`, `{@sig}`, `{@source}`, `{@eval}`)
+// - Executable doc code fences (`zed`, `zed,no-run`, `zed,pseudo`, and `✗` expected-rejection fences)
+// - Balanced O(N log N) pairwise Markdown rendering (zero quadratic string concatenation)
+
+// --- Structured Documentation Declarations, Directives & Code Fences ---
+
+struct DocDecl {
+    name: Utf8String,
+    signature: Utf8String,
+    source_text: Utf8String,
+    summary: Utf8String,
+    public: bool,
+    doc_hidden: bool,
+}
+
+type DocDirectiveKind = #link | #type | #sig | #source | #eval;
+
+struct DocDirective {
+    kind: DocDirectiveKind,
+    target: Utf8String,
+    expected: Utf8String,
+    actual_eval: Utf8String,
+    is_pure: bool,
+    eval_failed: bool,
+}
+
+type DocDirectiveError =
+    #brokenLink(target: Utf8String)
+    | #hiddenLinkTarget(target: Utf8String)
+    | #unknownType(target: Utf8String)
+    | #staleSig(target: Utf8String)
+    | #staleSource(target: Utf8String)
+    | #impureEval(target: Utf8String)
+    | #evalFailed(target: Utf8String)
+    | #staleEval(target: Utf8String);
+
+struct DocDirectiveReport {
+    checked: int,
+    passed: int,
+    rendered: [Utf8String],
+    errors: [DocDirectiveError],
+}
+
+type DocFenceKind = #run | #noRun | #pseudo | #expectReject;
+
+struct DocFence {
+    id: int,
+    kind: DocFenceKind,
+    code: Utf8String,
+    expected_diag_or_val: Utf8String,
+    actual_diag_or_val: Utf8String,
+    compiled_ok: bool,
+    executed_ok: bool,
+}
+
+type DocFenceError =
+    #fenceCompileFailed(id: int)
+    | #fenceRunFailed(id: int)
+    | #fenceValueMismatch(id: int)
+    | #fenceUnexpectedSuccess(id: int)
+    | #fenceDiagMismatch(id: int);
+
+struct DocFenceReport {
+    total: int,
+    passed: int,
+    skipped: int,
+    errors: [DocFenceError],
+}
+
+local empty_doc_decl() -> DocDecl = DocDecl(
+    name: "",
+    signature: "",
+    source_text: "",
+    summary: "",
+    public: false,
+    doc_hidden: false,
+);
+
+local empty_doc_directive() -> DocDirective = DocDirective(
+    kind: #link,
+    target: "",
+    expected: "",
+    actual_eval: "",
+    is_pure: true,
+    eval_failed: false,
+);
+
+local empty_doc_fence() -> DocFence = DocFence(
+    id: -1,
+    kind: #pseudo,
+    code: "",
+    expected_diag_or_val: "",
+    actual_diag_or_val: "",
+    compiled_ok: false,
+    executed_ok: false,
+);
+
+local empty_dir_errors() -> [DocDirectiveError] = [];
+local empty_fence_errors() -> [DocFenceError] = [];
+local empty_doc_decls() -> [DocDecl] = [];
+local empty_str_list() -> [Utf8String] = [];
+
+// --- Balanced O(N log N) String Join (Avoids O(N^2) Linear Concatenation) ---
+
+doc_join_balanced(parts: [Utf8String], sep: Utf8String) -> Utf8String =
+    if parts.len == 0 {
+        ""
+    } else if parts.len == 1 {
+        parts[0] else #outOfBounds -> ""
+    } else {
+        local reduced = loop {
+            initial cur = parts;
+            while cur.len > 1;
+            local nxt = loop {
+                initial i = 0;
+                initial acc = empty_str_list();
+                while i < cur.len;
+                local a = cur[i] else #outOfBounds -> "";
+                acc' = if i + 1 < cur.len {
+                    local b = cur[i + 1] else #outOfBounds -> "";
+                    acc.push(a ++ sep ++ b)
+                } else {
+                    acc.push(a)
+                };
+                i' = i + 2;
+            }.acc;
+            cur' = nxt;
+        }.cur;
+        reduced[0] else #outOfBounds -> ""
+    };
+
+// --- @docHidden Public Documentation Filtering ---
+
+// Excludes non-public and `@docHidden` declarations from generated public API docs
+// while leaving all declarations intact for resolution and type-checking.
+doc_filter_public_decls(decls: [DocDecl]) -> [DocDecl] = loop {
+    initial i = 0;
+    initial out = empty_doc_decls();
+    while i < decls.len;
+    local d = decls[i] else #outOfBounds -> empty_doc_decl();
+    out' = if d.public && !d.doc_hidden { out.push(d) } else { out };
+    i' = i + 1;
+}.out;
+
+// --- Checked Inline Markdown Doc Directive Validator (`{@link}`..`{@eval}`) ---
+
+// Pre-indexes declarations and known types once in O(D + T), then verifies every
+// directive in O(M) with fail-closed rejection on broken links, hidden targets,
+// unknown types, stale signatures/sources, and impure or mismatched `{@eval}`.
+doc_verify_directives(
+    decls: [DocDecl],
+    known_types: [Utf8String],
+    directives: [DocDirective],
+    allow_hidden_links: bool,
+) -> DocDirectiveReport = {
+    local decl_idx = loop {
+        initial i = 0;
+        initial m: Utf8String ->? int = Map();
+        while i < decls.len;
+        local d = decls[i] else #outOfBounds -> empty_doc_decl();
+        m' = m.set(d.name, i);
+        i' = i + 1;
+    }.m;
+    local type_idx = loop {
+        initial i = 0;
+        initial m: Utf8String ->? bool = Map();
+        while i < known_types.len;
+        local t = known_types[i] else #outOfBounds -> "";
+        m' = m.set(t, true);
+        i' = i + 1;
+    }.m;
+    local st = loop {
+        initial i = 0;
+        initial passed = 0;
+        initial rendered = empty_str_list();
+        initial errs = empty_dir_errors();
+        while i < directives.len;
+        local dir = directives[i] else #outOfBounds -> empty_doc_directive();
+        local step = match dir.kind {
+            #link -> match decl_idx.get(dir.target) {
+                #notFound -> ({ ok: false, txt: "", err: #brokenLink(target: dir.target) }),
+                idx -> {
+                    local d = decls[idx] else #outOfBounds -> empty_doc_decl();
+                    if (!d.public || d.doc_hidden) && !allow_hidden_links {
+                        ({ ok: false, txt: "", err: #hiddenLinkTarget(target: dir.target) })
+                    } else {
+                        ({
+                            ok: true,
+                            txt: "[" ++ d.name ++ "](#" ++ d.name ++ ")",
+                            err: #brokenLink(target: ""),
+                        })
+                    }
+                },
+            },
+            #type -> {
+                local ty_res = match type_idx.get(dir.target) {
+                    #notFound -> match decl_idx.get(dir.target) {
+                        #notFound -> 0,
+                        idx -> {
+                            local d = decls[idx] else #outOfBounds -> empty_doc_decl();
+                            if (!d.public || d.doc_hidden) && !allow_hidden_links { 2 } else { 1 }
+                        },
+                    },
+                    found -> if found { 1 } else { 0 },
+                };
+                if ty_res == 1 {
+                    ({ ok: true, txt: "`" ++ dir.target ++ "`", err: #unknownType(target: "") })
+                } else if ty_res == 2 {
+                    ({ ok: false, txt: "", err: #hiddenLinkTarget(target: dir.target) })
+                } else {
+                    ({ ok: false, txt: "", err: #unknownType(target: dir.target) })
+                }
+            },
+            #sig -> match decl_idx.get(dir.target) {
+                #notFound -> ({ ok: false, txt: "", err: #brokenLink(target: dir.target) }),
+                idx -> {
+                    local d = decls[idx] else #outOfBounds -> empty_doc_decl();
+                    if (!d.public || d.doc_hidden) && !allow_hidden_links {
+                        ({ ok: false, txt: "", err: #hiddenLinkTarget(target: dir.target) })
+                    } else if dir.expected != "" && dir.expected != d.signature {
+                        ({ ok: false, txt: "", err: #staleSig(target: dir.target) })
+                    } else {
+                        ({ ok: true, txt: "`" ++ d.signature ++ "`", err: #staleSig(target: "") })
+                    }
+                },
+            },
+            #source -> match decl_idx.get(dir.target) {
+                #notFound -> ({ ok: false, txt: "", err: #brokenLink(target: dir.target) }),
+                idx -> {
+                    local d = decls[idx] else #outOfBounds -> empty_doc_decl();
+                    if (!d.public || d.doc_hidden) && !allow_hidden_links {
+                        ({ ok: false, txt: "", err: #hiddenLinkTarget(target: dir.target) })
+                    } else if dir.expected != "" && dir.expected != d.source_text {
+                        ({ ok: false, txt: "", err: #staleSource(target: dir.target) })
+                    } else {
+                        ({ ok: true, txt: d.source_text, err: #staleSource(target: "") })
+                    }
+                },
+            },
+            #eval -> if !dir.is_pure {
+                ({ ok: false, txt: "", err: #impureEval(target: dir.target) })
+            } else if dir.eval_failed {
+                ({ ok: false, txt: "", err: #evalFailed(target: dir.target) })
+            } else if dir.expected != "" && dir.expected != dir.actual_eval {
+                ({ ok: false, txt: "", err: #staleEval(target: dir.target) })
+            } else {
+                ({ ok: true, txt: dir.actual_eval, err: #staleEval(target: "") })
+            },
+        };
+        passed' = if step.ok { passed + 1 } else { passed };
+        rendered' = if step.ok { rendered.push(step.txt) } else { rendered };
+        errs' = if step.ok { errs } else { errs.push(step.err) };
+        i' = i + 1;
+    };
+    DocDirectiveReport(
+        checked: directives.len,
+        passed: st.passed,
+        rendered: st.rendered,
+        errors: st.errs,
+    )
+};
+
+// --- Executable Documentation Code Fence Verifier (`zedc doc --test`) ---
+
+doc_check_fences(fences: [DocFence]) -> DocFenceReport = {
+    local st = loop {
+        initial i = 0;
+        initial passed = 0;
+        initial skipped = 0;
+        initial errs = empty_fence_errors();
+        while i < fences.len;
+        local f = fences[i] else #outOfBounds -> empty_doc_fence();
+        local res = match f.kind {
+            #pseudo -> ({ status: 2, err: #fenceCompileFailed(id: f.id) }),
+            #noRun -> if f.compiled_ok {
+                ({ status: 1, err: #fenceCompileFailed(id: f.id) })
+            } else {
+                ({ status: 0, err: #fenceCompileFailed(id: f.id) })
+            },
+            #run -> if !f.compiled_ok {
+                ({ status: 0, err: #fenceCompileFailed(id: f.id) })
+            } else if !f.executed_ok {
+                ({ status: 0, err: #fenceRunFailed(id: f.id) })
+            } else if f.expected_diag_or_val != "" && f.expected_diag_or_val != f.actual_diag_or_val {
+                ({ status: 0, err: #fenceValueMismatch(id: f.id) })
+            } else {
+                ({ status: 1, err: #fenceCompileFailed(id: f.id) })
+            },
+            #expectReject -> if f.compiled_ok && f.executed_ok {
+                ({ status: 0, err: #fenceUnexpectedSuccess(id: f.id) })
+            } else if f.expected_diag_or_val != "" && f.expected_diag_or_val != f.actual_diag_or_val {
+                ({ status: 0, err: #fenceDiagMismatch(id: f.id) })
+            } else {
+                ({ status: 1, err: #fenceCompileFailed(id: f.id) })
+            },
+        };
+        passed' = if res.status == 1 { passed + 1 } else { passed };
+        skipped' = if res.status == 2 { skipped + 1 } else { skipped };
+        errs' = if res.status == 0 { errs.push(res.err) } else { errs };
+        i' = i + 1;
+    };
+    DocFenceReport(
+        total: fences.len,
+        passed: st.passed,
+        skipped: st.skipped,
+        errors: st.errs,
+    )
+};
+
+// --- Public API Markdown Renderer (`@docHidden`-aware, O(N log N) balanced join) ---
+
+doc_render_markdown(module_name: Utf8String, decls: [DocDecl]) -> Utf8String = {
+    local visible = doc_filter_public_decls(decls);
+    local header = "# Module `" ++ module_name ++ "`";
+    local sections = loop {
+        initial i = 0;
+        initial acc = [header];
+        while i < visible.len;
+        local d = visible[i] else #outOfBounds -> empty_doc_decl();
+        local sec = "## `" ++ d.name ++ "`\n```zed\n" ++ d.signature ++ "\n```\n" ++ d.summary;
+        acc' = acc.push(sec);
+        i' = i + 1;
+    }.acc;
+    doc_join_balanced(sections, "\n\n")
+};
