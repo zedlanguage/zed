@@ -52,6 +52,7 @@ fn assert_o1_work(rep: &ScalingReport) -> TestResult {
         rep.bytes_small,
         rep.bytes_large,
     );
+    rep.assert_bytes(BytesExpectation::MustAllocate)?;
     assert!(
         rep.work_ratio <= 1.5,
         "{} expected O(1) <= 1.5x work, got {:.2}x",

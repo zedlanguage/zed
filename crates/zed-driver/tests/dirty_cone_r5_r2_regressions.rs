@@ -453,6 +453,65 @@ fn r5_r4_u1_incremental_restore_pruning_and_succ_list_compaction() -> TestResult
     Ok(())
 }
 
+/// `#1077` (`R5-R4-U1`): a restore-only predecessor that still has an evicted
+/// successor must stay in `evicted_ancestors` (`evicted_succs_live > 0`), so a
+/// later unchanged-input wave on its root still restores that successor.
+#[test]
+fn r5_r4_u1_restored_node_with_evicted_successor_stays_in_ancestor_set() -> TestResult {
+    // 0 -> 1(clamp 10) -> {3, 4}, 2 -> 3 -> 6, 5 -> 6.
+    let graph = DirtyConeGraph::new(
+        vec![
+            spec(0, 0, 0),
+            spec(1, 1, 0),
+            spec(2, 0, 1),
+            spec(3, 2, 0),
+            spec(4, 2, 1),
+            spec(5, 0, 2),
+            spec(6, 3, 0),
+        ],
+        vec![
+            edge(0, 1),
+            edge(1, 3),
+            edge(1, 4),
+            edge(2, 3),
+            edge(3, 6),
+            edge(5, 6),
+        ],
+    )?;
+    let mut heap = RtHeap::new();
+    let mut eng = DirtyConeEngine::new(graph);
+    let wave = |eng: &mut DirtyConeEngine, heap: &mut RtHeap, epoch: u64, d: &[(u32, i64)]| {
+        let deltas = d
+            .iter()
+            .map(|&(id, v)| (ConeNodeId(id), OwnedWord::int(v)))
+            .collect();
+        eng.commit_wave(heap, epoch, deltas, eval_clamp1)
+    };
+
+    // Epoch 1: 1=10, 3=10+1+3=14, 4=14, 6=14+2+6=22.
+    wave(&mut eng, &mut heap, 1, &[(0, 15), (2, 1), (5, 2)])?;
+    // Epoch 60 touches 0, 2 (unchanged), 5, 6 and 3 (read by 6); 1 and 4 stay at epoch 1.
+    wave(&mut eng, &mut heap, 60, &[(0, 15), (2, 1), (5, 3)])?;
+    assert_eq!(eng.evict_older_than(&mut heap, 50)?, 2); // 1 and 4 evicted.
+
+    // Root 2 changes: 3 needs evicted 1 (restore-only); 4 stays evicted.
+    let rep = wave(&mut eng, &mut heap, 61, &[(2, 2)])?;
+    assert_eq!(
+        rep.evaluated_nodes,
+        vec![ConeNodeId(1), ConeNodeId(3), ConeNodeId(6)]
+    );
+    assert_eq!(cached_int(&eng, &heap, 4)?, None);
+
+    // Unchanged root 0 must still reach evicted 4 through restored 1.
+    let rep = wave(&mut eng, &mut heap, 62, &[(0, 15)])?;
+    assert_eq!(rep.evaluated_nodes, vec![ConeNodeId(4)]);
+    assert_eq!(cached_int(&eng, &heap, 4)?, Some(14));
+
+    eng.release_all(&mut heap)?;
+    assert_eq!(heap.live_objects(), 0);
+    Ok(())
+}
+
 /// `#1077` (`R5-R2-U1`, `R5-R2-U2`): end-to-end `compile_source` must NEVER
 /// classify oscillating user-shadowed `max`/`bitOr`/`int.max` loops or
 /// loop-local closure captures as `IterationOrder::Fix(_)`.

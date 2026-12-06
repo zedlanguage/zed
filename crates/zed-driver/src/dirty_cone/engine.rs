@@ -6,10 +6,12 @@
 
 use std::cmp::Reverse;
 
-use zed_hash::{FastHashMap, FastHashSet};
+use zed_hash::FastHashMap;
 use zed_rt::{
     ArenaPolicy, FactAddr, FactHasher, MemoArena, MemoError, MemoLimits, OwnedWord, RtHeap, WordRef,
 };
+
+use crate::dirty_cone::evict::EvictState;
 
 use crate::dirty_cone::stage::{
     StageEntry, WaveCtx, precheck_arena_budget, release_delta_pairs, release_owned_vec,
@@ -36,13 +38,8 @@ pub struct DirtyConeEngine {
     pub(super) active_scan_stamp: Vec<u64>,
     pub(super) initialized: Vec<bool>,
     pub(super) initialized_count: usize,
-    pub(super) evicted_nodes: FastHashSet<ConeNodeId>,
-    pub(super) evict_gen: u64,
-    pub(super) evicted_ancestors_gen: Vec<u64>,
-    pub(super) evicted_ancestors_dirty: bool,
-    pub(super) evicted_succs: FastHashMap<ConeNodeId, Vec<ConeNodeId>>,
-    pub(super) evicted_succs_live: Vec<u32>,
-    wave_stamp: u64,
+    pub(super) evict: EvictState,
+    pub(super) wave_stamp: u64,
     stats: DirtyConeStats,
 }
 
@@ -81,12 +78,7 @@ impl DirtyConeEngine {
             active_scan_stamp: vec![0u64; n],
             initialized: vec![false; n],
             initialized_count: 0,
-            evicted_nodes: FastHashSet::default(),
-            evict_gen: 0,
-            evicted_ancestors_gen: vec![0u64; n],
-            evicted_ancestors_dirty: false,
-            evicted_succs: FastHashMap::default(),
-            evicted_succs_live: vec![0u32; n],
+            evict: EvictState::new(n),
             wave_stamp: 0,
             stats,
         }
