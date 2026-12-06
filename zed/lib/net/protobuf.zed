@@ -1,0 +1,249 @@
+// Ring-2 Protobuf wire-format encoder/decoder (`varint`, ZigZag, `fixed32/64`,
+// length-delimited) and single-pass O(N) field scanner (`R9-02c/ring2-crypto`).
+
+// --- 1. ZigZag & Tag Validation ---
+
+proto_zigzag_encode(v: int) -> int = if v >= 0 { v * 2 } else { 0 - (v * 2) - 1 };
+
+proto_zigzag_decode(u: int) -> int = if (u mod 2) == 0 { u div 2 } else { 0 - ((u + 1) div 2) };
+
+proto_make_tag(field_num: int, wire_type: int) -> int | #protoInvalidTag | #protoInvalidWireType {
+    if field_num <= 0 || field_num > 536870911 || (field_num >= 19000 && field_num <= 19999) {
+        #protoInvalidTag
+    } else if wire_type != 0 && wire_type != 1 && wire_type != 2 && wire_type != 5 {
+        #protoInvalidWireType
+    } else {
+        shl(field_num, 3) + wire_type
+    }
+}
+
+// --- 2. Base-128 Varint & Fixed32/64 Encoders/Decoders ---
+
+struct ProtoVarint {
+    value: int = 0,
+    next_off: int = 0,
+}
+
+proto_make_varint(value: int, next_off: int) -> ProtoVarint = {
+    value: value,
+    next_off: next_off,
+};
+
+proto_varint_err(code: int) -> ProtoVarint = {
+    value: code,
+    next_off: code,
+};
+
+proto_encode_varint(val: int) -> [int] | #protoVarintOverflow {
+    if val < 0 || val >= shl(1, 64) {
+        #protoVarintOverflow
+    } else if val == 0 {
+        [0]
+    } else {
+        local lp = loop step {
+            initial cur = val;
+            initial out: [int] = [];
+            while step < 10 && cur > 0;
+            local low = bitAnd(cur, 0x7F);
+            local nxt = shr(cur, 7);
+            out' = out.push(if nxt > 0 { bitOr(low, 0x80) } else { low });
+            cur' = nxt;
+        };
+        lp.out
+    }
+}
+
+proto_decode_varint(buf: [int], off: int) -> ProtoVarint | #protoTruncated | #protoVarintOverflow {
+    local n = buf.len();
+    if off < 0 || off >= n {
+        #protoTruncated
+    } else {
+        local lp = loop step {
+            initial val = 0;
+            initial done = false;
+            initial err = 0;
+            initial end_off = off;
+            while !done && err == 0 && step < 10;
+
+            local p = off + step;
+            local is_eof = p >= n;
+            local b = if !is_eof { bitAnd(buf[p] else #outOfBounds -> 0, 0xFF) } else { 0 };
+            local cont = bitAnd(b, 0x80) != 0;
+            local ovf = !is_eof && step == 9 && (cont || b > 1);
+            err' = if is_eof { 1 } else if ovf { 2 } else { 0 };
+            val' = if !is_eof && !ovf { val + shl(bitAnd(b, 0x7F), step * 7) } else { val };
+            done' = !is_eof && !ovf && !cont;
+            end_off' = if !is_eof && !ovf && !cont { p + 1 } else { end_off };
+        };
+        if lp.err == 1 {
+            #protoTruncated
+        } else if lp.err == 2 || !lp.done {
+            #protoVarintOverflow
+        } else {
+            proto_make_varint(lp.val, lp.end_off)
+        }
+    }
+}
+
+proto_encode_fixed32(val: int) -> [int] =
+    for i in 0..<4 { bitAnd(shr(bitAnd(val, 0xFFFF_FFFF), i * 8), 0xFF) };
+
+proto_encode_fixed64(val: int) -> [int] =
+    for i in 0..<8 { bitAnd(shr(val, i * 8), 0xFF) };
+
+proto_decode_fixed32(buf: [int], off: int) -> int | #protoTruncated {
+    if off < 0 || off + 4 > buf.len() {
+        #protoTruncated
+    } else {
+        local b0 = bitAnd(buf[off] else #outOfBounds -> 0, 0xFF);
+        local b1 = bitAnd(buf[off + 1] else #outOfBounds -> 0, 0xFF);
+        local b2 = bitAnd(buf[off + 2] else #outOfBounds -> 0, 0xFF);
+        local b3 = bitAnd(buf[off + 3] else #outOfBounds -> 0, 0xFF);
+        bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+    }
+}
+
+proto_decode_fixed64(buf: [int], off: int) -> int | #protoTruncated {
+    if off < 0 || off + 8 > buf.len() {
+        #protoTruncated
+    } else {
+        local lp = loop i {
+            initial acc = 0;
+            while i < 8;
+            local b = bitAnd(buf[off + i] else #outOfBounds -> 0, 0xFF);
+            acc' = bitOr(acc, shl(b, i * 8));
+        };
+        lp.acc
+    }
+}
+
+proto_append(a: [int], b: [int]) -> [int] {
+    local lp = loop i {
+        initial out = a;
+        while i < b.len();
+        out' = out.push(bitAnd(b[i] else #outOfBounds -> 0, 0xFF));
+    };
+    lp.out
+}
+
+proto_empty_bytes() -> [int] = [];
+
+proto_encode_len_field(
+    field_num: int,
+    payload: [int],
+) -> [int] | #protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow {
+    local tag = proto_make_tag(field_num, 2) else #protoInvalidTag -> -1 else #protoInvalidWireType -> -2;
+    if tag == -1 {
+        #protoInvalidTag
+    } else if tag == -2 {
+        #protoInvalidWireType
+    } else {
+        local tb = proto_encode_varint(tag) else #protoVarintOverflow -> proto_empty_bytes();
+        local lb = proto_encode_varint(payload.len()) else #protoVarintOverflow -> proto_empty_bytes();
+        if tb.len() == 0 || lb.len() == 0 {
+            #protoVarintOverflow
+        } else {
+            proto_append(proto_append(tb, lb), payload)
+        }
+    }
+}
+
+// --- 3. Single-Pass O(N) Field Scanner ---
+
+struct ProtoScanStep {
+    next: int = 0,
+    e: int = 0,
+}
+
+pstep(next: int, e: int) -> ProtoScanStep = { next: next, e: e };
+
+proto_decode_varint_tagged(buf: [int], off: int) -> ProtoVarint =
+    proto_decode_varint(buf, off) else #protoTruncated -> proto_varint_err(-1) else #protoVarintOverflow -> proto_varint_err(-2);
+
+// Single-pass O(N) Protobuf message field scanner validating tags, varints, fixed32/64, and length-delimited slices.
+proto_scan_fields(
+    buf: [int],
+) -> int | #protoTruncated | #protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow {
+    local n = buf.len();
+    local lp = loop step {
+        initial pos = 0;
+        initial fields = 0;
+        initial err = 0;
+        while err == 0 && pos < n && step <= n;
+
+        local tv = proto_decode_varint_tagged(buf, pos);
+        local wt = bitAnd(tv.value, 7);
+        local fnum = shr(tv.value, 3);
+        local bad_tag = tv.next_off >= 0 && (fnum <= 0 || fnum > 536870911 || (fnum >= 19000 && fnum <= 19999));
+        local bad_wt = tv.next_off >= 0 && !bad_tag && wt != 0 && wt != 1 && wt != 2 && wt != 5;
+
+        local after = if tv.next_off == -1 {
+            pstep(pos, 1)
+        } else if tv.next_off == -2 {
+            pstep(pos, 4)
+        } else if bad_tag {
+            pstep(pos, 2)
+        } else if bad_wt {
+            pstep(pos, 3)
+        } else if wt == 0 {
+            local vv = proto_decode_varint_tagged(buf, tv.next_off);
+            if vv.next_off == -1 { pstep(pos, 1) }
+            else if vv.next_off == -2 { pstep(pos, 4) }
+            else { pstep(vv.next_off, 0) }
+        } else if wt == 1 {
+            if tv.next_off + 8 > n { pstep(pos, 1) } else { pstep(tv.next_off + 8, 0) }
+        } else if wt == 5 {
+            if tv.next_off + 4 > n { pstep(pos, 1) } else { pstep(tv.next_off + 4, 0) }
+        } else {
+            local lv = proto_decode_varint_tagged(buf, tv.next_off);
+            if lv.next_off == -1 { pstep(pos, 1) }
+            else if lv.next_off == -2 { pstep(pos, 4) }
+            else if lv.value < 0 || lv.value > n - lv.next_off { pstep(pos, 1) }
+            else { pstep(lv.next_off + lv.value, 0) }
+        };
+        err' = after.e;
+        pos' = after.next;
+        fields' = if after.e == 0 { fields + 1 } else { fields };
+    };
+    if lp.err == 1 {
+        #protoTruncated
+    } else if lp.err == 2 {
+        #protoInvalidTag
+    } else if lp.err == 3 {
+        #protoInvalidWireType
+    } else if lp.err == 4 {
+        #protoVarintOverflow
+    } else {
+        lp.fields
+    }
+}
+
+// --- 4. Benchmark Entrypoint & Self-Check ---
+
+// Strictly O(N) Protobuf message build + single-pass field scan across `n` fields.
+proto_bench_scan_linear(n: int) -> int {
+    local count = if n < 0 { 0 } else { n };
+    local pbuf = loop i {
+        initial buf: [int] = [];
+        while i < count;
+        buf' = buf.push(8).push(i mod 127);
+    };
+    proto_scan_fields(pbuf.buf) else (#protoTruncated | #protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> 0
+}
+
+proto_self_check() -> int {
+    local v300 = proto_encode_varint(300) else #protoVarintOverflow -> proto_empty_bytes();
+    local dv300 = proto_decode_varint(v300, 0) else (#protoTruncated | #protoVarintOverflow) -> proto_varint_err(-1);
+    local f32 = proto_encode_fixed32(0x12345678);
+    local df32 = proto_decode_fixed32(f32, 0) else #protoTruncated -> 0;
+    local f64 = proto_encode_fixed64(0x0102030405060708);
+    local df64 = proto_decode_fixed64(f64, 0) else #protoTruncated -> 0;
+    local lf = proto_encode_len_field(2, [104, 105]) else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> proto_empty_bytes();
+    local msg = proto_append(proto_append([8], v300), lf);
+    local scanned = proto_scan_fields(msg) else (#protoTruncated | #protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> 0;
+    local ok1 = if v300.len() == 2 && (v300[0] else #outOfBounds -> 0) == 0xac && (v300[1] else #outOfBounds -> 0) == 0x02 && dv300.value == 300 { 1 } else { 0 };
+    local ok2 = if proto_zigzag_decode(proto_zigzag_encode(-42)) == -42 && df32 == 0x12345678 && df64 == 0x0102030405060708 && scanned == 2 { 1 } else { 0 };
+    ok1 * 10 + ok2
+}
+
+main() -> int = proto_self_check();

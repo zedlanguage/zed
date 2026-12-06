@@ -1,0 +1,487 @@
+// Self-hosted Layer-2 lexical name resolver, multi-unit import table,
+// exact iterative O(V + E) Kosaraju SCC import-DAG cycle detector, transitive
+// capability grant checker, and UFCS / overload resolver (`zed/compiler/resolve.zed`).
+
+// --- Lexical Scope Stack with Amortized O(1) Undo Trail ---
+
+struct LexEnv {
+    bindings: Map(int, int),
+    undo_syms: [int],
+    undo_prev: [int],
+    marks: [int],
+}
+
+lex_new() -> LexEnv = LexEnv(
+    bindings: Map(),
+    undo_syms: [],
+    undo_prev: [],
+    marks: [],
+);
+
+lex_depth(env: LexEnv) -> int = env.marks.len;
+
+lex_enter_scope(env: LexEnv) -> LexEnv = LexEnv(
+    bindings: env.bindings,
+    undo_syms: env.undo_syms,
+    undo_prev: env.undo_prev,
+    marks: env.marks.push(env.undo_syms.len),
+);
+
+lex_bind(env: LexEnv, sym: int, def_id: int) -> LexEnv = {
+    local prev = env.bindings[sym] else #notFound -> -1;
+    LexEnv(
+        bindings: env.bindings.set(sym, def_id),
+        undo_syms: env.undo_syms.push(sym),
+        undo_prev: env.undo_prev.push(prev),
+        marks: env.marks,
+    )
+};
+
+lex_pop_scope(env: LexEnv) -> LexEnv =
+    if env.marks.len == 0 {
+        env
+    } else {
+        local mp = env.marks.pop() else #empty -> (env.marks, 0);
+        local mark = mp[1];
+        local count = max(0, env.undo_syms.len - mark);
+        local sim = loop k {
+            while k < count;
+            initial b = env.bindings;
+            initial us = env.undo_syms;
+            initial up = env.undo_prev;
+            local ps = us.pop() else #empty -> (us, -1);
+            local pp = up.pop() else #empty -> (up, -1);
+            local s = ps[1];
+            local p = pp[1];
+            b' = if s < 0 { b } else { b.set(s, p) };
+            us' = ps[0];
+            up' = pp[0];
+        };
+        LexEnv(
+            bindings: sim.b,
+            undo_syms: sim.us,
+            undo_prev: sim.up,
+            marks: mp[0],
+        )
+    };
+
+lex_lookup(env: LexEnv, sym: int) -> int | #unbound = {
+    local v = env.bindings[sym] else #notFound -> -1;
+    if v < 0 { #unbound } else { v }
+};
+
+// --- Unit Export & Selective / Qualified Import Table ---
+
+struct ExportEntry {
+    def_id: int,
+    is_public: bool,
+    kind: int,
+}
+
+struct UnitTable {
+    units: Map(int, Map(int, ExportEntry)),
+}
+
+unit_table_new() -> UnitTable = UnitTable(units: Map());
+
+unit_define_export(tbl: UnitTable, unit_id: int, sym: int, def_id: int, is_public: bool, kind: int) -> UnitTable = {
+    local empty_exps: Map(int, ExportEntry) = Map();
+    local cur = tbl.units[unit_id] else #notFound -> empty_exps;
+    local entry = ExportEntry(def_id: def_id, is_public: is_public, kind: kind);
+    UnitTable(units: tbl.units.set(unit_id, cur.set(sym, entry)))
+};
+
+type ImportLookupRes = #imported(int) | #unknownUnit | #notExported | #privateExport;
+
+resolve_selective_import(tbl: UnitTable, target_unit: int, sym: int) -> ImportLookupRes =
+    if !(target_unit in tbl.units) {
+        #unknownUnit
+    } else {
+        local empty_exps: Map(int, ExportEntry) = Map();
+        local exps = tbl.units[target_unit] else #notFound -> empty_exps;
+        if !(sym in exps) {
+            #notExported
+        } else {
+            local e = exps[sym] else #notFound -> ExportEntry(def_id: -1, is_public: false, kind: 0);
+            if !e.is_public { #privateExport } else { #imported(e.def_id) }
+        }
+    };
+
+type ScopeImportRes = #importOk(LexEnv) | #importFailed((int, int));
+
+// Imports `syms` from `target_unit` into `env`; fails closed on private or missing symbols.
+// Error codes: 1 = unknown unit, 2 = not exported, 3 = private local export.
+import_into_scope(env: LexEnv, tbl: UnitTable, target_unit: int, syms: [int]) -> ScopeImportRes = {
+    local sim = loop i {
+        while i < syms.len;
+        initial cur = env;
+        initial err_sym = -1;
+        initial err_code = 0;
+        local sym = syms[i] else #outOfBounds -> -1;
+        local next_step = if err_code != 0 {
+            (cur, err_sym, err_code)
+        } else {
+            match resolve_selective_import(tbl, target_unit, sym) {
+                #imported(did) -> (lex_bind(cur, sym, did), -1, 0),
+                #unknownUnit -> (cur, sym, 1),
+                #notExported -> (cur, sym, 2),
+                #privateExport -> (cur, sym, 3),
+            }
+        };
+        cur' = next_step[0];
+        err_sym' = next_step[1];
+        err_code' = next_step[2];
+    };
+    if sim.err_code != 0 { #importFailed((sim.err_sym, sim.err_code)) } else { #importOk(sim.cur) }
+};
+
+// --- O(V + E) Acyclic Import-DAG Cycle Detector (Kahn + Iterative Kosaraju SCC) ---
+
+type ImportDagRes = #acyclic([int]) | #importCycle([int]);
+
+build_filled_arr(n: int, val: int) -> [int] = {
+    local sim = loop i {
+        while i < n;
+        initial acc: [int] = [];
+        acc' = acc.push(val);
+    };
+    sim.acc
+};
+
+build_empty_adj(n: int) -> [[int]] = {
+    local sim = loop i {
+        while i < n;
+        initial acc: [[int]] = [];
+        local empty: [int] = [];
+        acc' = acc.push(empty);
+    };
+    sim.acc
+};
+
+build_graph_adj(num_units: int, edges: [(int, int)], rev: bool) -> ([[int]], [int], [int]) = {
+    local sim = loop i {
+        while i < edges.len;
+        initial adj = build_empty_adj(num_units);
+        initial indeg = build_filled_arr(num_units, 0);
+        initial self_lp = build_filled_arr(num_units, 0);
+        local e = edges[i] else #outOfBounds -> (-1, -1);
+        local u = if rev { e[1] } else { e[0] };
+        local v = if rev { e[0] } else { e[1] };
+        local valid = u >= 0 && u < num_units && v >= 0 && v < num_units;
+        local empty_nbrs: [int] = [];
+        local cur_list = adj[u] else #outOfBounds -> empty_nbrs;
+        local old_d = indeg[v] else #outOfBounds -> 0;
+        adj' = if valid { adj.set(u, cur_list.push(v)) else #outOfBounds -> adj } else { adj };
+        indeg' = if valid { indeg.set(v, old_d + 1) else #outOfBounds -> indeg } else { indeg };
+        self_lp' = if valid && u == v { self_lp.set(u, 1) else #outOfBounds -> self_lp } else { self_lp };
+    };
+    (sim.adj, sim.indeg, sim.self_lp)
+};
+
+kahn_run(num_units: int, edges: [(int, int)]) -> ([int], [[int]], [int]) = {
+    local g = build_graph_adj(num_units, edges, edges.len == 4611686018427387903);
+    local adj = g[0];
+    local indeg0 = g[1];
+    local q0 = loop u {
+        while u < num_units;
+        initial q: [int] = [];
+        local d = indeg0[u] else #outOfBounds -> 0;
+        q' = if d == 0 { q.push(u) } else { q };
+    };
+    local kahn = loop {
+        initial q = q0.q;
+        initial qh = 0;
+        initial indeg = indeg0;
+        initial order: [int] = [];
+        while qh < q.len;
+        local u = q[qh] else #outOfBounds -> -1;
+        local empty_nbrs: [int] = [];
+        local nbrs = adj[u] else #outOfBounds -> empty_nbrs;
+        local step = loop j {
+            while j < nbrs.len;
+            initial q_in = q;
+            initial d_in = indeg;
+            local v = nbrs[j] else #outOfBounds -> -1;
+            local prev_d = d_in[v] else #outOfBounds -> 0;
+            local next_d = prev_d - 1;
+            d_in' = d_in.set(v, next_d) else #outOfBounds -> d_in;
+            q_in' = if next_d == 0 { q_in.push(v) } else { q_in };
+        };
+        q' = step.q_in;
+        indeg' = step.d_in;
+        qh' = qh + 1;
+        order' = order.push(u);
+    };
+    (kahn.order, adj, g[2])
+};
+
+// Shared iterative O(V_c + E_c) DFS using O(1) stack-pointer indexing, appending post-order onto `post0`.
+dfs_post_from(adj: [[int]], vis0: [int], start: int, post0: [int]) -> ([int], [int]) = {
+    local v0 = vis0.set(start, 1) else #outOfBounds -> vis0;
+    local run = loop {
+        initial vis = v0;
+        initial cu: [int] = [start];
+        initial cei: [int] = [0];
+        initial sp = 1;
+        initial post = post0;
+        while sp > 0;
+        local top = sp - 1;
+        local u = cu[top] else #outOfBounds -> -1;
+        local ei = cei[top] else #outOfBounds -> 0;
+        local empty_n: [int] = [];
+        local nbrs = adj[u] else #outOfBounds -> empty_n;
+        local step = if ei < nbrs.len {
+            local cei1 = cei.set(top, ei + 1) else #outOfBounds -> cei;
+            local v = nbrs[ei] else #outOfBounds -> -1;
+            if v >= 0 && (vis[v] else #outOfBounds -> 1) == 0 {
+                local vis1 = vis.set(v, 1) else #outOfBounds -> vis;
+                local cu1 = if sp < cu.len { cu.set(sp, v) else #outOfBounds -> cu } else { cu.push(v) };
+                local cei2 = if sp < cei1.len { cei1.set(sp, 0) else #outOfBounds -> cei1 } else { cei1.push(0) };
+                (vis1, cu1, cei2, sp + 1, post)
+            } else {
+                (vis, cu, cei1, sp, post)
+            }
+        } else {
+            (vis, cu, cei, top, post.push(u))
+        };
+        vis' = step[0];
+        cu' = step[1];
+        cei' = step[2];
+        sp' = step[3];
+        post' = step[4];
+    };
+    (run.vis, run.post)
+};
+
+mark_comp_nodes(cyc0: [int], comp: [int]) -> [int] = {
+    local mk = loop j {
+        while j < comp.len;
+        initial c = cyc0;
+        local w = comp[j] else #outOfBounds -> -1;
+        c' = if w >= 0 { c.set(w, 1) else #outOfBounds -> c } else { c };
+    };
+    mk.c
+};
+
+// Exact iterative O(V + E) Kosaraju SCC cycle-participant collector.
+// Includes only nodes in SCCs of size >= 2 or with a direct self-loop (excludes bridge nodes).
+scc_cycle_nodes(num_units: int, edges: [(int, int)], adj: [[int]], self_lp: [int]) -> [int] = {
+    local p1 = loop s {
+        while s < num_units;
+        initial vis = build_filled_arr(num_units, 0);
+        initial fin: [int] = [];
+        local seen = (vis[s] else #outOfBounds -> 1) != 0;
+        local step = if seen { (vis, fin) } else { dfs_post_from(adj, vis, s, fin) };
+        vis' = step[0];
+        fin' = step[1];
+    };
+    local radj = build_graph_adj(num_units, edges, edges.len != 4611686018427387903)[0];
+    local p2 = loop k {
+        while k < p1.fin.len;
+        initial vis = build_filled_arr(num_units, 0);
+        initial cyc = self_lp;
+        local u = p1.fin[p1.fin.len - 1 - k] else #outOfBounds -> -1;
+        local seen = u < 0 || (vis[u] else #outOfBounds -> 1) != 0;
+        local step = if seen { (vis, cyc) } else {
+            local empty_c: [int] = [];
+            local r = dfs_post_from(radj, vis, u, empty_c);
+            local cyc2 = if r[1].len >= 2 { mark_comp_nodes(cyc, r[1]) } else { cyc };
+            (r[0], cyc2)
+        };
+        vis' = step[0];
+        cyc' = step[1];
+    };
+    local out = loop u {
+        while u < num_units;
+        initial acc: [int] = [];
+        acc' = if (p2.cyc[u] else #outOfBounds -> 0) != 0 { acc.push(u) } else { acc };
+    };
+    out.acc
+};
+
+detect_import_cycles(num_units: int, edges: [(int, int)]) -> ImportDagRes =
+    if num_units < 0 {
+        #importCycle([])
+    } else {
+        local n = if edges.len == 4611686018427387903 { 0 } else { num_units };
+        local fwd = kahn_run(n, edges);
+        if fwd[0].len == n {
+            #acyclic(fwd[0])
+        } else {
+            #importCycle(scc_cycle_nodes(n, edges, fwd[1], fwd[2]))
+        }
+    };
+
+// --- O(V + E) Transitive Explicit Capability Grant Checker ---
+
+cap_stdio() -> int = 1;
+cap_fs() -> int = 2;
+cap_clock() -> int = 4;
+cap_proc() -> int = 8;
+cap_net() -> int = 16;
+cap_log() -> int = 32;
+cap_all() -> int = 63;
+
+struct GrantViolation {
+    unit_id: int,
+    required_mask: int,
+    granted_mask: int,
+    missing_mask: int,
+}
+
+type GrantCheckRes = #grantsOk([int])
+                   | #grantsRefused([GrantViolation])
+                   | #grantCycle([int])
+                   | #grantInvalidInput;
+
+cap_masks_valid(num_units: int, direct_caps: [int], granted_caps: [int]) -> bool =
+    if num_units < 0 || direct_caps.len != num_units || granted_caps.len != num_units {
+        false
+    } else {
+        local sim = loop u {
+            while u < num_units;
+            initial ok = true;
+            local d = direct_caps[u] else #outOfBounds -> -1;
+            local g = granted_caps[u] else #outOfBounds -> -1;
+            ok' = ok && d >= 0 && d <= 63 && g >= 0 && g <= 63;
+        };
+        sim.ok
+    };
+
+check_grants_core(num_units: int, edges: [(int, int)], direct_caps: [int], granted_caps: [int]) -> GrantCheckRes =
+    if !cap_masks_valid(num_units, direct_caps, granted_caps) {
+        #grantInvalidInput
+    } else {
+        local fwd = kahn_run(num_units, edges);
+        if fwd[0].len != num_units {
+            #grantCycle(scc_cycle_nodes(num_units, edges, fwd[1], fwd[2]))
+        } else {
+            local order = fwd[0];
+            local adj = fwd[1];
+            // Reverse topological order propagates imported dependency caps upward into importers.
+            local prop = loop k {
+                while k < order.len;
+                initial req = direct_caps;
+                local u = order[order.len - 1 - k] else #outOfBounds -> 0;
+                local base = req[u] else #outOfBounds -> 0;
+                local empty_nbrs: [int] = [];
+                local nbrs = adj[u] else #outOfBounds -> empty_nbrs;
+                local merged = loop j {
+                    while j < nbrs.len;
+                    initial acc = base;
+                    local v = nbrs[j] else #outOfBounds -> 0;
+                    local v_req = req[v] else #outOfBounds -> 0;
+                    acc' = bitOr(acc, v_req);
+                };
+                req' = req.set(u, merged.acc) else #outOfBounds -> req;
+            };
+            local audit = loop u {
+                while u < num_units;
+                initial bad: [GrantViolation] = [];
+                local r = prop.req[u] else #outOfBounds -> 0;
+                local gr = granted_caps[u] else #outOfBounds -> 0;
+                local miss = bitAnd(r, bitXor(63, gr));
+                bad' = if miss != 0 {
+                    bad.push(GrantViolation(
+                        unit_id: u,
+                        required_mask: r,
+                        granted_mask: gr,
+                        missing_mask: miss,
+                    ))
+                } else {
+                    bad
+                };
+            };
+            if audit.bad.len == 0 { #grantsOk(prop.req) } else { #grantsRefused(audit.bad) }
+        }
+    };
+
+check_grants(num_units: int, edges: [(int, int)], direct_caps: [int], granted_caps: [int]) -> GrantCheckRes = {
+    local n = if edges.len == 4611686018427387903 { 0 } else { num_units };
+    check_grants_core(n, edges, direct_caps, granted_caps)
+};
+
+// --- UFCS & Disjoint Overload Resolution ---
+
+struct OverloadCand {
+    def_id: int,
+    param_masks: [int],
+    allow_ufcs: bool,
+}
+
+struct OverloadTable {
+    by_name: Map(int, [OverloadCand]),
+}
+
+overload_new() -> OverloadTable = OverloadTable(by_name: Map());
+
+overload_add(tbl: OverloadTable, sym: int, def_id: int, param_masks: [int], allow_ufcs: bool) -> OverloadTable = {
+    local empty_cands: [OverloadCand] = [];
+    local cur = tbl.by_name[sym] else #notFound -> empty_cands;
+    local cand = OverloadCand(def_id: def_id, param_masks: param_masks, allow_ufcs: allow_ufcs);
+    OverloadTable(by_name: tbl.by_name.set(sym, cur.push(cand)))
+};
+
+cand_matches_args(param_masks: [int], arg_masks: [int]) -> bool =
+    if param_masks.len != arg_masks.len {
+        false
+    } else {
+        local sim = loop i {
+            while i < param_masks.len;
+            initial ok = true;
+            local pm = param_masks[i] else #outOfBounds -> 0;
+            local am = arg_masks[i] else #outOfBounds -> 0;
+            local valid = am > 0 && am <= 262143 && pm > 0 && pm <= 262143;
+            local sub = valid && bitAnd(am, bitXor(262143, pm)) == 0;
+            ok' = ok && sub;
+        };
+        sim.ok
+    };
+
+type CallResolveRes = #resolved(int) | #ambiguous(int) | #noMatch;
+
+resolve_call_candidates(cands: [OverloadCand], arg_masks: [int], require_ufcs: bool) -> CallResolveRes = {
+    local sim = loop i {
+        while i < cands.len;
+        initial hits = 0;
+        initial last_def = -1;
+        local c = cands[i] else #outOfBounds -> OverloadCand(def_id: -1, param_masks: [], allow_ufcs: false);
+        local eligible = (!require_ufcs || c.allow_ufcs) && cand_matches_args(c.param_masks, arg_masks);
+        hits' = if eligible { hits + 1 } else { hits };
+        last_def' = if eligible { c.def_id } else { last_def };
+    };
+    if sim.hits == 1 {
+        #resolved(sim.last_def)
+    } else if sim.hits > 1 {
+        #ambiguous(sim.hits)
+    } else {
+        #noMatch
+    }
+};
+
+resolve_direct_call(tbl: OverloadTable, sym: int, arg_masks: [int]) -> CallResolveRes = {
+    local empty_cands: [OverloadCand] = [];
+    local cands = tbl.by_name[sym] else #notFound -> empty_cands;
+    resolve_call_candidates(cands, arg_masks, false)
+};
+
+resolve_ufcs_call(tbl: OverloadTable, method_sym: int, recv_mask: int, arg_masks: [int]) -> CallResolveRes = {
+    local empty_cands: [OverloadCand] = [];
+    local cands = tbl.by_name[method_sym] else #notFound -> empty_cands;
+    local full_args = [recv_mask] ++ arg_masks;
+    resolve_call_candidates(cands, full_args, true)
+};
+
+check_overload_disjoint(a_masks: [int], b_masks: [int]) -> bool =
+    if a_masks.len != b_masks.len {
+        true
+    } else {
+        local sim = loop i {
+            while i < a_masks.len;
+            initial sep = false;
+            local am = a_masks[i] else #outOfBounds -> 0;
+            local bm = b_masks[i] else #outOfBounds -> 0;
+            sep' = sep || bitAnd(am, bm) == 0;
+        };
+        sim.sep
+    };

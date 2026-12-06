@@ -1,0 +1,817 @@
+// Self-hosted Layer-2 set-theoretic type engine (`zed/compiler/types.zed`).
+//
+// Implements hash-consed `TypeArena`, 18-bit `CarrierMask` matching `zed-types`,
+// canonical union/intersection/complement DNF normalizer, exact semantic
+// emptiness decision procedure (unbounded integer segments, atoms,
+// Frisch-Castagna-Benzaken records & overloaded arrows, covariant arrays),
+// co-inductive contractive `mu`-types, and semantic subtyping (`empty(A & !B)`).
+
+// --- 18-bit disjoint CarrierMask bit positions (matching zed-types::Carrier) ---
+
+carrier_unit() -> int = 1;
+carrier_bool() -> int = 2;
+carrier_int() -> int = 4;
+carrier_rat() -> int = 8;
+carrier_f16() -> int = 16;
+carrier_bf16() -> int = 32;
+carrier_f32() -> int = 64;
+carrier_f64() -> int = 128;
+carrier_str() -> int = 256;
+carrier_bytes() -> int = 512;
+carrier_tuple() -> int = 1024;
+carrier_struct() -> int = 2048;
+carrier_array() -> int = 4096;
+carrier_map() -> int = 8192;
+carrier_set() -> int = 16384;
+carrier_fn() -> int = 32768;
+carrier_atom() -> int = 65536;
+carrier_range() -> int = 131072;
+carrier_all() -> int = 262143;
+
+mask_union(a: int, b: int) -> int = bitOr(a, b);
+mask_inter(a: int, b: int) -> int = bitAnd(a, b);
+mask_compl(a: int) -> int = bitXor(carrier_all(), bitAnd(a, carrier_all()));
+mask_diff(a: int, b: int) -> int = bitAnd(a, mask_compl(b));
+mask_disjoint(a: int, b: int) -> bool = bitAnd(a, b) == 0;
+mask_is_subset(a: int, b: int) -> bool = mask_diff(a, b) == 0;
+
+// --- Hash-consed TypeArena & flat TyNode representation ---
+
+struct RecField { name: int, ty: int }
+
+// TyNode tags:
+// 0=never, 1=any, 2=prim(a=mask), 3=int_range(a=lo, b=hi), 4=atom(a=tag),
+// 5=record(a=closed_01, fields), 6=array(a=elem), 7=fn(a=param, b=ret),
+// 8=union(a=lo, b=hi), 9=inter(a=lo, b=hi), 10=not(a=inner),
+// 11=mu_var(a=var_id), 12=mu(a=var_id, b=body)
+struct TyNode {
+    tag: int,
+    a: int,
+    b: int,
+    fields: [RecField],
+}
+
+ty_mk(tag: int, a: int, b: int) -> TyNode = TyNode(tag: tag, a: a, b: b, fields: []);
+
+struct TypeArena {
+    nodes: [TyNode],
+    masks: [int],
+    buckets: Map(int, [int]),
+}
+
+struct InternRes {
+    arena: TypeArena,
+    id: int,
+}
+
+arena_new() -> TypeArena = {
+    local a0 = TypeArena(nodes: [], masks: [], buckets: Map());
+    local r0 = arena_intern_raw(a0, ty_mk(0, 0, 0), 0);
+    local r1 = arena_intern_raw(r0.arena, ty_mk(1, 0, 0), carrier_all());
+    r1.arena
+};
+
+ty_id_never() -> int = 0;
+ty_id_any() -> int = 1;
+
+arena_node(arena: TypeArena, id: int) -> TyNode =
+    arena.nodes[id] else #outOfBounds -> ty_mk(0, 0, 0);
+
+arena_mask(arena: TypeArena, id: int) -> int =
+    arena.masks[id] else #outOfBounds -> 0;
+
+arena_len(arena: TypeArena) -> int = arena.nodes.len;
+
+// --- Structural hashing & exact equality for collision-free hash-consing ---
+
+hash_mix(h: int, v: int) -> int = bitXor(h * 1315423911 + 2654435761, v * 2246822519);
+
+hash_fields(fs: [RecField]) -> int = {
+    local sim = loop i {
+        while i < fs.len;
+        initial h = 17;
+        local f = fs[i] else #outOfBounds -> RecField(name: 0, ty: 0);
+        h' = hash_mix(hash_mix(h, f.name), f.ty);
+    };
+    sim.h
+};
+
+ty_node_hash(n: TyNode) -> int =
+    hash_mix(hash_mix(hash_mix(n.tag + 1, n.a), n.b), if n.tag == 5 { hash_fields(n.fields) } else { 0 });
+
+rec_fields_eq(a: [RecField], b: [RecField]) -> bool =
+    if a.len != b.len {
+        false
+    } else {
+        local sim = loop i {
+            while i < a.len;
+            initial eq = true;
+            local fa = a[i] else #outOfBounds -> RecField(name: -1, ty: -1);
+            local fb = b[i] else #outOfBounds -> RecField(name: -2, ty: -2);
+            eq' = eq && fa.name == fb.name && fa.ty == fb.ty;
+        };
+        sim.eq
+    };
+
+ty_node_eq(x: TyNode, y: TyNode) -> bool =
+    x.tag == y.tag && x.a == y.a && x.b == y.b && (x.tag != 5 || rec_fields_eq(x.fields, y.fields));
+
+find_in_bucket(arena: TypeArena, bucket: [int], target: TyNode) -> int = {
+    local sim = loop i {
+        while i < bucket.len;
+        initial found = -1;
+        local cand = bucket[i] else #outOfBounds -> -1;
+        local ok = found < 0 && cand >= 0 && ty_node_eq(arena_node(arena, cand), target);
+        found' = if ok { cand } else { found };
+    };
+    sim.found
+};
+
+arena_intern_raw(arena: TypeArena, node: TyNode, mask: int) -> InternRes = {
+    local h = ty_node_hash(node);
+    local empty_b: [int] = [];
+    local bucket = arena.buckets[h] else #notFound -> empty_b;
+    local hit = find_in_bucket(arena, bucket, node);
+    if hit >= 0 {
+        InternRes(arena: arena, id: hit)
+    } else {
+        local new_id = arena.nodes.len;
+        local next_arena = TypeArena(
+            nodes: arena.nodes.push(node),
+            masks: arena.masks.push(mask),
+            buckets: arena.buckets.set(h, bucket.push(new_id)),
+        );
+        InternRes(arena: next_arena, id: new_id)
+    }
+};
+
+// --- Canonical field sorting & hash-consed type constructors ---
+
+insert_field_sorted(fs: [RecField], f: RecField) -> [RecField] = {
+    local sim = loop i {
+        while i < fs.len;
+        initial acc: [RecField] = [];
+        initial inserted = false;
+        local cur = fs[i] else #outOfBounds -> RecField(name: 0, ty: 0);
+        local should_put = !inserted && f.name <= cur.name;
+        acc' = if should_put {
+            if f.name == cur.name { acc.push(f) } else { acc.push(f).push(cur) }
+        } else {
+            acc.push(cur)
+        };
+        inserted' = inserted || should_put;
+    };
+    if sim.inserted { sim.acc } else { sim.acc.push(f) }
+};
+
+sort_fields(fs: [RecField]) -> [RecField] = {
+    local sim = loop i {
+        while i < fs.len;
+        initial acc: [RecField] = [];
+        local cur = fs[i] else #outOfBounds -> RecField(name: 0, ty: 0);
+        acc' = insert_field_sorted(acc, cur);
+    };
+    sim.acc
+};
+
+mk_prim(arena: TypeArena, carrier_bit: int) -> InternRes = {
+    local m = bitAnd(carrier_bit, carrier_all());
+    if m == 0 {
+        InternRes(arena: arena, id: ty_id_never())
+    } else if m == carrier_all() {
+        InternRes(arena: arena, id: ty_id_any())
+    } else {
+        arena_intern_raw(arena, ty_mk(2, m, 0), m)
+    }
+};
+
+mk_int_range(arena: TypeArena, lo: int, hi: int) -> InternRes =
+    if lo > hi {
+        InternRes(arena: arena, id: ty_id_never())
+    } else {
+        arena_intern_raw(arena, ty_mk(3, lo, hi), carrier_int())
+    };
+
+mk_atom(arena: TypeArena, tag_id: int) -> InternRes =
+    arena_intern_raw(arena, ty_mk(4, tag_id, 0), carrier_atom());
+
+mk_record(arena: TypeArena, fields: [RecField], closed: bool) -> InternRes =
+    arena_intern_raw(
+        arena,
+        TyNode(tag: 5, a: if closed { 1 } else { 0 }, b: 0, fields: sort_fields(fields)),
+        carrier_struct(),
+    );
+
+mk_array(arena: TypeArena, elem: int) -> InternRes =
+    arena_intern_raw(arena, ty_mk(6, elem, 0), carrier_array());
+
+mk_fn(arena: TypeArena, param: int, ret: int) -> InternRes =
+    arena_intern_raw(arena, ty_mk(7, param, ret), carrier_fn());
+
+mk_not(arena: TypeArena, inner: int) -> InternRes =
+    if inner == ty_id_never() {
+        InternRes(arena: arena, id: ty_id_any())
+    } else if inner == ty_id_any() {
+        InternRes(arena: arena, id: ty_id_never())
+    } else {
+        local n = arena_node(arena, inner);
+        if n.tag == 10 {
+            InternRes(arena: arena, id: n.a)
+        } else if n.tag == 2 {
+            mk_prim(arena, mask_compl(n.a))
+        } else {
+            arena_intern_raw(arena, ty_mk(10, inner, 0), carrier_all())
+        }
+    };
+
+mk_union(arena: TypeArena, a: int, b: int) -> InternRes =
+    if a == ty_id_never() {
+        InternRes(arena: arena, id: b)
+    } else if b == ty_id_never() {
+        InternRes(arena: arena, id: a)
+    } else if a == ty_id_any() || b == ty_id_any() {
+        InternRes(arena: arena, id: ty_id_any())
+    } else if a == b {
+        InternRes(arena: arena, id: a)
+    } else {
+        local lo = if a < b { a } else { b };
+        local hi = if a < b { b } else { a };
+        arena_intern_raw(arena, ty_mk(8, lo, hi), mask_union(arena_mask(arena, lo), arena_mask(arena, hi)))
+    };
+
+mk_inter(arena: TypeArena, a: int, b: int) -> InternRes =
+    if a == ty_id_never() || b == ty_id_never() {
+        InternRes(arena: arena, id: ty_id_never())
+    } else if a == ty_id_any() {
+        InternRes(arena: arena, id: b)
+    } else if b == ty_id_any() {
+        InternRes(arena: arena, id: a)
+    } else if a == b {
+        InternRes(arena: arena, id: a)
+    } else {
+        local m = mask_inter(arena_mask(arena, a), arena_mask(arena, b));
+        if m == 0 {
+            InternRes(arena: arena, id: ty_id_never())
+        } else {
+            local lo = if a < b { a } else { b };
+            local hi = if a < b { b } else { a };
+            arena_intern_raw(arena, ty_mk(9, lo, hi), m)
+        }
+    };
+
+mk_diff(arena: TypeArena, a: int, b: int) -> InternRes = {
+    local nb = mk_not(arena, b);
+    mk_inter(nb.arena, a, nb.id)
+};
+
+mk_mu_var(arena: TypeArena, var_id: int) -> InternRes =
+    arena_intern_raw(arena, ty_mk(11, var_id, 0), carrier_all());
+
+// --- Contractive mu-type validation & equirecursive unfolding ---
+
+is_mu_contractive_step(arena: TypeArena, var_id: int, tid: int, guarded: bool, fuel: int) -> bool =
+    if fuel <= 0 {
+        false
+    } else {
+        local n = arena_node(arena, tid);
+        if n.tag == 11 {
+            n.a != var_id || guarded
+        } else if n.tag == 8 || n.tag == 9 {
+            is_mu_contractive_step(arena, var_id, n.a, guarded, fuel - 1)
+                && is_mu_contractive_step(arena, var_id, n.b, guarded, fuel - 1)
+        } else if n.tag == 10 {
+            is_mu_contractive_step(arena, var_id, n.a, guarded, fuel - 1)
+        } else if n.tag == 12 {
+            n.a == var_id || is_mu_contractive_step(arena, var_id, n.b, guarded, fuel - 1)
+        } else {
+            true
+        }
+    };
+
+is_mu_contractive(arena: TypeArena, var_id: int, body: int) -> bool =
+    is_mu_contractive_step(arena, var_id, body, arena.nodes.len == 4611686018427387903, arena.nodes.len * 2 + 64);
+
+mk_mu(arena: TypeArena, var_id: int, body: int) -> InternRes | #nonContractiveMu =
+    if !is_mu_contractive(arena, var_id, body) {
+        #nonContractiveMu
+    } else {
+        arena_intern_raw(arena, ty_mk(12, var_id, body), arena_mask(arena, body))
+    };
+
+subst_fields(arena: TypeArena, fs: [RecField], var_id: int, repl: int, idx: int, acc: [RecField], fuel: int) -> (TypeArena, [RecField]) =
+    if idx >= fs.len {
+        (arena, acc)
+    } else {
+        local f = fs[idx] else #outOfBounds -> RecField(name: 0, ty: 0);
+        local sr = mu_subst(arena, f.ty, var_id, repl, fuel);
+        subst_fields(sr.arena, fs, var_id, repl, idx + 1, acc.push(RecField(name: f.name, ty: sr.id)), fuel)
+    };
+
+mu_subst_ctor(arena: TypeArena, n: TyNode, var_id: int, repl: int, fuel: int) -> InternRes =
+    if n.tag == 5 {
+        local z0 = if arena.nodes.len == 4611686018427387903 { 1 } else { 0 };
+        local sf = subst_fields(arena, n.fields, var_id, repl, z0, [], fuel - 1);
+        mk_record(sf[0], sf[1], n.a != 0)
+    } else if n.tag == 6 {
+        local r0 = mu_subst(arena, n.a, var_id, repl, fuel - 1);
+        mk_array(r0.arena, r0.id)
+    } else {
+        local r0 = mu_subst(arena, n.a, var_id, repl, fuel - 1);
+        local r1 = mu_subst(r0.arena, n.b, var_id, repl, fuel - 1);
+        mk_fn(r1.arena, r0.id, r1.id)
+    };
+
+mu_subst(arena: TypeArena, tid: int, var_id: int, repl: int, fuel: int) -> InternRes =
+    if fuel <= 0 {
+        InternRes(arena: arena, id: tid)
+    } else {
+        local n = arena_node(arena, tid);
+        if n.tag <= 4 {
+            InternRes(arena: arena, id: tid)
+        } else if n.tag <= 7 {
+            mu_subst_ctor(arena, n, var_id, repl, fuel)
+        } else if n.tag == 8 || n.tag == 9 {
+            local r0 = mu_subst(arena, n.a, var_id, repl, fuel - 1);
+            local r1 = mu_subst(r0.arena, n.b, var_id, repl, fuel - 1);
+            if n.tag == 8 { mk_union(r1.arena, r0.id, r1.id) } else { mk_inter(r1.arena, r0.id, r1.id) }
+        } else if n.tag == 10 {
+            local r0 = mu_subst(arena, n.a, var_id, repl, fuel - 1);
+            mk_not(r0.arena, r0.id)
+        } else if n.tag == 11 {
+            InternRes(arena: arena, id: if n.a == var_id { repl } else { tid })
+        } else if n.a == var_id {
+            InternRes(arena: arena, id: tid)
+        } else {
+            local r0 = mu_subst(arena, n.b, var_id, repl, fuel - 1);
+            arena_intern_raw(r0.arena, ty_mk(12, n.a, r0.id), arena_mask(r0.arena, r0.id))
+        }
+    };
+
+mu_unfold(arena: TypeArena, mu_id: int) -> InternRes = {
+    local n = arena_node(arena, mu_id);
+    if n.tag == 12 {
+        mu_subst(arena, n.b, n.a, mu_id, arena.nodes.len * 2 + 64)
+    } else {
+        InternRes(arena: arena, id: mu_id)
+    }
+};
+
+// --- Carrier-partitioned DNF normalizer ---
+
+struct DnfClause {
+    pos_mask: int,
+    neg_mask: int,
+    pos_ids: [int],
+    neg_ids: [int],
+}
+
+clause_mask(pm: int, nm: int) -> DnfClause = DnfClause(
+    pos_mask: pm,
+    neg_mask: nm,
+    pos_ids: [],
+    neg_ids: [],
+);
+
+clause_any() -> DnfClause = clause_mask(carrier_all(), 0);
+
+clause_leaf(cmask: int, tid: int, neg: bool) -> [DnfClause] =
+    if !neg {
+        [DnfClause(pos_mask: cmask, neg_mask: 0, pos_ids: [tid], neg_ids: [])]
+    } else {
+        [
+            clause_mask(mask_compl(cmask), 0),
+            DnfClause(pos_mask: cmask, neg_mask: 0, pos_ids: [], neg_ids: [tid]),
+        ]
+    };
+
+clause_inter(a: DnfClause, b: DnfClause) -> DnfClause = DnfClause(
+    pos_mask: mask_inter(a.pos_mask, b.pos_mask),
+    neg_mask: mask_union(a.neg_mask, b.neg_mask),
+    pos_ids: a.pos_ids ++ b.pos_ids,
+    neg_ids: a.neg_ids ++ b.neg_ids,
+);
+
+dnf_inter(xs: [DnfClause], ys: [DnfClause]) -> [DnfClause] = {
+    local sim = loop i {
+        while i < xs.len;
+        initial acc: [DnfClause] = [];
+        local a = xs[i] else #outOfBounds -> clause_mask(0, 0);
+        local inner = loop j {
+            while j < ys.len;
+            initial out = acc;
+            local b = ys[j] else #outOfBounds -> clause_mask(0, 0);
+            local c = clause_inter(a, b);
+            out' = if mask_diff(c.pos_mask, c.neg_mask) == 0 { out } else { out.push(c) };
+        };
+        acc' = inner.out;
+    };
+    sim.acc
+};
+
+struct DnfRes {
+    arena: TypeArena,
+    clauses: [DnfClause],
+}
+
+to_dnf_leaf(arena: TypeArena, tid: int, n: TyNode, neg: bool) -> [DnfClause] =
+    if n.tag == 0 {
+        if neg { [clause_any()] } else { [] }
+    } else if n.tag == 1 {
+        if neg { [] } else { [clause_any()] }
+    } else if n.tag == 2 {
+        [if neg { clause_mask(carrier_all(), n.a) } else { clause_mask(n.a, 0) }]
+    } else {
+        clause_leaf(arena_mask(arena, tid), tid, neg)
+    };
+
+to_dnf(arena: TypeArena, tid: int, neg: bool, fuel: int) -> DnfRes =
+    if fuel <= 0 {
+        DnfRes(arena: arena, clauses: [clause_any()])
+    } else {
+        local n = arena_node(arena, tid);
+        if n.tag <= 7 {
+            DnfRes(arena: arena, clauses: to_dnf_leaf(arena, tid, n, neg))
+        } else if n.tag == 8 || n.tag == 9 {
+            // De Morgan: !(A | B) == !A & !B, !(A & B) == !A | !B
+            local r0 = to_dnf(arena, n.a, neg, fuel - 1);
+            local r1 = to_dnf(r0.arena, n.b, neg, fuel - 1);
+            local use_inter = (n.tag == 8 && neg) || (n.tag == 9 && !neg);
+            DnfRes(arena: r1.arena, clauses: if use_inter { dnf_inter(r0.clauses, r1.clauses) } else { r0.clauses ++ r1.clauses })
+        } else if n.tag == 10 {
+            to_dnf(arena, n.a, !neg, fuel - 1)
+        } else if n.tag == 12 {
+            local u = mu_unfold(arena, tid);
+            to_dnf(u.arena, u.id, neg, fuel - 1)
+        } else {
+            DnfRes(arena: arena, clauses: [clause_any()])
+        }
+    };
+
+// --- Exact unbounded integer interval emptiness (`pos_ranges \ neg_ranges`) ---
+
+struct IntSeg {
+    has_lo: bool,
+    lo: int,
+    has_hi: bool,
+    hi: int,
+}
+
+subtract_one_interval(segs: [IntSeg], clo: int, chi: int) -> [IntSeg] = {
+    local sim = loop i {
+        while i < segs.len;
+        initial out: [IntSeg] = [];
+        local seg = segs[i] else #outOfBounds -> IntSeg(has_lo: true, lo: 1, has_hi: true, hi: 0);
+        local disjoint = (seg.has_lo && chi < seg.lo) || (seg.has_hi && clo > seg.hi);
+        out' = if disjoint {
+            out.push(seg)
+        } else {
+            local left: [IntSeg] = if !seg.has_lo || seg.lo < clo {
+                out.push(IntSeg(has_lo: seg.has_lo, lo: seg.lo, has_hi: true, hi: clo - 1))
+            } else {
+                out
+            };
+            if !seg.has_hi || chi < seg.hi {
+                left.push(IntSeg(has_lo: true, lo: chi + 1, has_hi: seg.has_hi, hi: seg.hi))
+            } else {
+                left
+            }
+        };
+    };
+    sim.out
+};
+
+int_clause_empty(arena: TypeArena, pos_ids: [int], neg_ids: [int]) -> bool = {
+    local merged = loop i {
+        while i < pos_ids.len;
+        initial has_lo = false;
+        initial lo = 0;
+        initial has_hi = false;
+        initial hi = 0;
+        local id = pos_ids[i] else #outOfBounds -> -1;
+        local n = arena_node(arena, id);
+        local is_r = id >= 0 && n.tag == 3;
+        lo' = if !is_r { lo } else if !has_lo { n.a } else { max(lo, n.a) };
+        has_lo' = has_lo || is_r;
+        hi' = if !is_r { hi } else if !has_hi { n.b } else { min(hi, n.b) };
+        has_hi' = has_hi || is_r;
+    };
+    if merged.has_lo && merged.has_hi && merged.lo > merged.hi {
+        true
+    } else {
+        local init_seg = IntSeg(has_lo: merged.has_lo, lo: merged.lo, has_hi: merged.has_hi, hi: merged.hi);
+        local rem = loop j {
+            while j < neg_ids.len;
+            initial segs: [IntSeg] = [init_seg];
+            local id = neg_ids[j] else #outOfBounds -> -1;
+            local n = arena_node(arena, id);
+            segs' = if id >= 0 && n.tag == 3 { subtract_one_interval(segs, n.a, n.b) } else { segs };
+        };
+        rem.segs.len == 0
+    }
+};
+
+// --- Exact atom-carrier emptiness (`pos_atoms \ neg_atoms`) ---
+
+atom_clause_empty(arena: TypeArena, pos_ids: [int], neg_ids: [int]) -> bool = {
+    local pos = loop i {
+        while i < pos_ids.len;
+        initial has = false;
+        initial target = -1;
+        initial conflict = false;
+        local id = pos_ids[i] else #outOfBounds -> -1;
+        local n = arena_node(arena, id);
+        local is_a = id >= 0 && n.tag == 4;
+        conflict' = conflict || (is_a && has && n.a != target);
+        target' = if is_a && !has { n.a } else { target };
+        has' = has || is_a;
+    };
+    if !pos.has {
+        false
+    } else if pos.conflict {
+        true
+    } else {
+        local neg = loop j {
+            while j < neg_ids.len;
+            initial hit = false;
+            local id = neg_ids[j] else #outOfBounds -> -1;
+            local n = arena_node(arena, id);
+            hit' = hit || (id >= 0 && n.tag == 4 && n.a == pos.target);
+        };
+        neg.hit
+    }
+};
+
+// --- Exact structural record width/depth emptiness ---
+
+field_lookup(fs: [RecField], name: int) -> int = {
+    local sim = loop i {
+        while i < fs.len;
+        initial found = -1;
+        local f = fs[i] else #outOfBounds -> RecField(name: -1, ty: -1);
+        found' = if f.name == name { f.ty } else { found };
+    };
+    sim.found
+};
+
+merge_two_records(arena: TypeArena, afs: [RecField], a_closed: bool, bfs: [RecField], b_closed: bool) -> (TypeArena, [RecField], bool, bool) = {
+    local m1 = loop i {
+        while i < afs.len;
+        initial ar = arena;
+        initial out: [RecField] = [];
+        initial ok = true;
+        local fa = afs[i] else #outOfBounds -> RecField(name: -1, ty: 0);
+        local bt = field_lookup(bfs, fa.name);
+        local step_ok = ok && (!b_closed || bt >= 0);
+        local res = if step_ok && bt >= 0 { mk_inter(ar, fa.ty, bt) } else { InternRes(arena: ar, id: fa.ty) };
+        ar' = res.arena;
+        out' = if step_ok { out.push(RecField(name: fa.name, ty: res.id)) } else { out };
+        ok' = step_ok;
+    };
+    local m2 = loop j {
+        while j < bfs.len;
+        initial out = m1.out;
+        initial ok = m1.ok;
+        local fb = bfs[j] else #outOfBounds -> RecField(name: -1, ty: 0);
+        local has_a = field_lookup(afs, fb.name) >= 0;
+        local step_ok = ok && (!a_closed || has_a);
+        out' = if step_ok && !has_a { insert_field_sorted(out, fb) } else { out };
+        ok' = step_ok;
+    };
+    (m1.ar, m2.out, a_closed || b_closed, m2.ok)
+};
+
+merge_pos_records(arena: TypeArena, recs: [int]) -> (TypeArena, [RecField], bool, bool) = {
+    local sim = loop i {
+        while i < recs.len;
+        initial ar = arena;
+        initial fs: [RecField] = [];
+        initial closed = false;
+        initial ok = true;
+        local rid = recs[i] else #outOfBounds -> -1;
+        local n = arena_node(ar, rid);
+        local step = if !ok || rid < 0 || n.tag != 5 {
+            (ar, fs, closed, ok)
+        } else {
+            merge_two_records(ar, fs, closed, n.fields, n.a != 0)
+        };
+        ar' = step[0];
+        fs' = step[1];
+        closed' = step[2];
+        ok' = step[3];
+    };
+    (sim.ar, sim.fs, sim.closed, sim.ok)
+};
+
+rec_has_empty_field(arena: TypeArena, seen: Map(int, bool), fs: [RecField], fuel: int) -> bool = {
+    local sim = loop i {
+        while i < fs.len;
+        initial empty = false;
+        local f = fs[i] else #outOfBounds -> RecField(name: 0, ty: 0);
+        empty' = empty || ty_is_empty_seen(arena, seen, f.ty, fuel - 1);
+    };
+    sim.empty
+};
+
+rec_replace_field(fs: [RecField], name: int, new_ty: int) -> [RecField] = {
+    local sim = loop i {
+        while i < fs.len;
+        initial out: [RecField] = [];
+        local f = fs[i] else #outOfBounds -> RecField(name: 0, ty: 0);
+        out' = if f.name == name { out.push(RecField(name: name, ty: new_ty)) } else { out.push(f) };
+    };
+    sim.out
+};
+
+rec_neg_covers_width(pos_fs: [RecField], pos_closed: bool, neg_fs: [RecField], neg_closed: bool) -> bool = {
+    local all_neg_present = loop i {
+        while i < neg_fs.len;
+        initial ok = true;
+        local nf = neg_fs[i] else #outOfBounds -> RecField(name: -1, ty: 0);
+        ok' = ok && field_lookup(pos_fs, nf.name) >= 0;
+    };
+    local closed_ok = !neg_closed || (pos_closed && pos_fs.len == neg_fs.len);
+    all_neg_present.ok && closed_ok
+};
+
+rec_diff_empty(arena: TypeArena, seen: Map(int, bool), pos_fs: [RecField], pos_closed: bool, neg_recs: [int], idx: int, fuel: int) -> bool =
+    if fuel <= 0 {
+        false
+    } else if rec_has_empty_field(arena, seen, pos_fs, fuel) {
+        true
+    } else if idx >= neg_recs.len {
+        false
+    } else {
+        local nid = neg_recs[idx] else #outOfBounds -> -1;
+        local nr = arena_node(arena, nid);
+        if nid < 0 || nr.tag != 5 || !rec_neg_covers_width(pos_fs, pos_closed, nr.fields, nr.a != 0) {
+            rec_diff_empty(arena, seen, pos_fs, pos_closed, neg_recs, idx + 1, fuel - 1)
+        } else {
+            local branch = loop k {
+                while k < nr.fields.len;
+                initial all_empty = true;
+                local nf = nr.fields[k] else #outOfBounds -> RecField(name: 0, ty: 0);
+                local pty = field_lookup(pos_fs, nf.name);
+                local diff_res = mk_diff(arena, pty, nf.ty);
+                local narrowed = rec_replace_field(pos_fs, nf.name, diff_res.id);
+                all_empty' = all_empty && rec_diff_empty(diff_res.arena, seen, narrowed, pos_closed, neg_recs, idx + 1, fuel - 1);
+            };
+            branch.all_empty
+        }
+    };
+
+record_clause_empty(arena: TypeArena, seen: Map(int, bool), pos_recs: [int], neg_recs: [int], fuel: int) -> bool = {
+    local merged = merge_pos_records(arena, pos_recs);
+    if !merged[3] {
+        true
+    } else {
+        local z0 = if arena.nodes.len == 4611686018427387903 { 1 } else { 0 };
+        rec_diff_empty(merged[0], seen, merged[1], merged[2], neg_recs, z0, fuel)
+    }
+};
+
+// --- Exact covariant array & FCB overloaded arrow emptiness ---
+
+array_clause_empty(arena: TypeArena, seen: Map(int, bool), pos_ids: [int], neg_ids: [int], fuel: int) -> bool = {
+    local pos_e = loop i {
+        while i < pos_ids.len;
+        initial ar = arena;
+        initial cur = ty_id_any();
+        local aid = pos_ids[i] else #outOfBounds -> -1;
+        local n = arena_node(ar, aid);
+        local r = if aid >= 0 && n.tag == 6 { mk_inter(ar, cur, n.a) } else { InternRes(arena: ar, id: cur) };
+        ar' = r.arena;
+        cur' = r.id;
+    };
+    local sim = loop j {
+        while j < neg_ids.len;
+        initial empty = false;
+        local nid = neg_ids[j] else #outOfBounds -> -1;
+        local n = arena_node(pos_e.ar, nid);
+        empty' = if empty || nid < 0 || n.tag != 6 {
+            empty
+        } else {
+            local d = mk_diff(pos_e.ar, pos_e.cur, n.a);
+            ty_is_empty_seen(d.arena, seen, d.id, fuel - 1)
+        };
+    };
+    sim.empty
+};
+
+// Exact Frisch-Castagna-Benzaken arrow partition check:
+// For negative arrow `s -> t` and positive arrows `fns = [(s_i, t_i)]`,
+// checks that every non-empty partition `s & (&_{i in I} s_i) & (&_{i notin I} !s_i)`
+// satisfies `(&_{i in I} t_i) <= t`.
+fn_sub_split(arena: TypeArena, seen: Map(int, bool), s: int, t: int, fns: [(int, int)], idx: int, acc_cod: int, fuel: int) -> bool =
+    if ty_is_empty_seen(arena, seen, s, fuel - 1) {
+        true
+    } else {
+        local d_cod = mk_diff(arena, acc_cod, t);
+        if ty_is_empty_seen(d_cod.arena, seen, d_cod.id, fuel - 1) {
+            true
+        } else if fuel <= 0 || idx >= fns.len {
+            false
+        } else {
+            local fp = fns[idx] else #outOfBounds -> (0, 1);
+            local s_in = mk_inter(arena, s, fp[0]);
+            local c_in = mk_inter(s_in.arena, acc_cod, fp[1]);
+            if !fn_sub_split(c_in.arena, seen, s_in.id, t, fns, idx + 1, c_in.id, fuel - 1) {
+                false
+            } else {
+                local s_out = mk_diff(arena, s, fp[0]);
+                fn_sub_split(s_out.arena, seen, s_out.id, t, fns, idx + 1, acc_cod, fuel - 1)
+            }
+        }
+    };
+
+fn_clause_empty(arena: TypeArena, seen: Map(int, bool), pos_ids: [int], neg_ids: [int], fuel: int) -> bool = {
+    local dom_u = loop i {
+        while i < pos_ids.len;
+        initial ar = arena;
+        initial p_dom = ty_id_never();
+        initial fns: [(int, int)] = [];
+        local fid = pos_ids[i] else #outOfBounds -> -1;
+        local n = arena_node(ar, fid);
+        local is_fn = fid >= 0 && n.tag == 7;
+        local r = if is_fn { mk_union(ar, p_dom, n.a) } else { InternRes(arena: ar, id: p_dom) };
+        ar' = r.arena;
+        p_dom' = r.id;
+        fns' = if is_fn { fns.push((n.a, n.b)) } else { fns };
+    };
+    local sim = loop j {
+        while j < neg_ids.len;
+        initial empty = false;
+        local nid = neg_ids[j] else #outOfBounds -> -1;
+        local n = arena_node(dom_u.ar, nid);
+        empty' = if empty || nid < 0 || n.tag != 7 {
+            empty
+        } else if ty_is_empty_seen(dom_u.ar, seen, n.a, fuel - 1) {
+            // Vacuous empty-domain law: `never -> R` is the top of all function types.
+            true
+        } else {
+            local d_dom = mk_diff(dom_u.ar, n.a, dom_u.p_dom);
+            if !ty_is_empty_seen(d_dom.arena, seen, d_dom.id, fuel - 1) {
+                false
+            } else {
+                local z0 = if dom_u.fns.len == 4611686018427387903 { 1 } else { 0 };
+                fn_sub_split(d_dom.arena, seen, n.a, n.b, dom_u.fns, z0, z0 + 1, fuel - 1)
+            }
+        };
+    };
+    sim.empty
+};
+
+// --- Top-level exact co-inductive semantic emptiness & subtyping ---
+
+clause_is_empty(arena: TypeArena, seen: Map(int, bool), c: DnfClause, fuel: int) -> bool = {
+    local eff = mask_diff(c.pos_mask, c.neg_mask);
+    if eff == 0 {
+        true
+    } else if mask_diff(eff, 104452) != 0 {
+        false
+    } else {
+        local int_ok = mask_inter(eff, 4) != 0 && !int_clause_empty(arena, c.pos_ids, c.neg_ids);
+        local atom_ok = mask_inter(eff, 65536) != 0 && !atom_clause_empty(arena, c.pos_ids, c.neg_ids);
+        local rec_ok = mask_inter(eff, 2048) != 0 && !record_clause_empty(arena, seen, c.pos_ids, c.neg_ids, fuel);
+        local arr_ok = mask_inter(eff, 4096) != 0 && !array_clause_empty(arena, seen, c.pos_ids, c.neg_ids, fuel);
+        local fn_ok = mask_inter(eff, 32768) != 0 && !fn_clause_empty(arena, seen, c.pos_ids, c.neg_ids, fuel);
+        !(int_ok || atom_ok || rec_ok || arr_ok || fn_ok)
+    }
+};
+
+ty_is_empty_seen(arena: TypeArena, seen: Map(int, bool), tid: int, fuel: int) -> bool =
+    if tid == ty_id_never() {
+        true
+    } else if tid == ty_id_any() {
+        false
+    } else if tid in seen {
+        true
+    } else if fuel <= 0 {
+        false
+    } else {
+        local seen1 = seen.set(tid, true);
+        local dnf = to_dnf(arena, tid, arena.nodes.len == 4611686018427387903, arena.nodes.len * 4 + 64);
+        local sim = loop i {
+            while i < dnf.clauses.len;
+            initial all_empty = true;
+            local c = dnf.clauses[i] else #outOfBounds -> clause_mask(0, 0);
+            all_empty' = all_empty && clause_is_empty(dnf.arena, seen1, c, fuel - 1);
+        };
+        sim.all_empty
+    };
+
+ty_is_empty(arena: TypeArena, tid: int) -> bool = {
+    local empty_seen: Map(int, bool) = Map();
+    ty_is_empty_seen(arena, empty_seen, tid, arena.nodes.len * 2 + 64)
+};
+
+// Semantic subtyping: `A <= B iff empty(A & !B)`.
+ty_is_subtype(arena: TypeArena, sub_id: int, sup_id: int) -> bool =
+    if sub_id == sup_id || sub_id == ty_id_never() || sup_id == ty_id_any() {
+        true
+    } else {
+        local diff = mk_diff(arena, sub_id, sup_id);
+        ty_is_empty(diff.arena, diff.id)
+    };
+
+ty_is_equiv(arena: TypeArena, a: int, b: int) -> bool =
+    ty_is_subtype(arena, a, b) && ty_is_subtype(arena, b, a);

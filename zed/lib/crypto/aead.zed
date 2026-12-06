@@ -1,0 +1,370 @@
+// Ring-2 `@cryptosafe` ChaCha20 (RFC 8439 §2.3.2), Poly1305 (RFC 8439 §2.5.2),
+// and ChaCha20-Poly1305 AEAD (RFC 8439 §2.8.2) (`R9-02c/ring2-crypto`).
+
+// --- 1. Constant-Time Bitwise & Little-Endian Helpers ---
+
+@cryptosafe
+aead_u32_add(a: int, b: int) -> int = bitAnd(a + b, 0xFFFF_FFFF);
+
+@cryptosafe
+aead_rotl32(x: int, r: int) -> int {
+    local v = bitAnd(x, 0xFFFF_FFFF);
+    local s = if r < 0 { 0 } else if r > 31 { 31 } else { r };
+    local rr = 32 - s;
+    bitAnd(bitOr(shl(v, s), shr(v, rr)), 0xFFFF_FFFF)
+}
+
+@cryptosafe
+aead_le32_at(buf: [int], off: int) -> int {
+    local b0 = bitAnd(buf[off] else #outOfBounds -> 0, 0xFF);
+    local b1 = bitAnd(buf[off + 1] else #outOfBounds -> 0, 0xFF);
+    local b2 = bitAnd(buf[off + 2] else #outOfBounds -> 0, 0xFF);
+    local b3 = bitAnd(buf[off + 3] else #outOfBounds -> 0, 0xFF);
+    bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+}
+
+@cryptosafe
+aead_ct_eq_bytes(a: [int], b: [int]) -> int {
+    if a.len() != b.len() {
+        0
+    } else {
+        local lp = loop i {
+            initial diff = 0;
+            while i < a.len();
+            local av = bitAnd(a[i] else #outOfBounds -> 0, 0xFF);
+            local bv = bitAnd(b[i] else #outOfBounds -> 0, 0xFF);
+            diff' = bitOr(diff, bitXor(av, bv));
+        };
+        bitAnd(shr(0x1_0000_0000 - bitAnd(lp.diff, 0xFFFF_FFFF), 32), 1)
+    }
+}
+
+// --- 2. ChaCha20 Quarter-Round, Block, and Stream Cipher (RFC 8439 §2.1-§2.4) ---
+
+@cryptosafe
+chacha20_qr(st: [int], ia: int, ib: int, ic: int, id: int) -> [int] {
+    local a0 = st[ia] else #outOfBounds -> 0;
+    local b0 = st[ib] else #outOfBounds -> 0;
+    local c0 = st[ic] else #outOfBounds -> 0;
+    local d0 = st[id] else #outOfBounds -> 0;
+
+    local a1 = aead_u32_add(a0, b0);
+    local d1 = aead_rotl32(bitXor(d0, a1), 16);
+    local c1 = aead_u32_add(c0, d1);
+    local b1 = aead_rotl32(bitXor(b0, c1), 12);
+    local a2 = aead_u32_add(a1, b1);
+    local d2 = aead_rotl32(bitXor(d1, a2), 8);
+    local c2 = aead_u32_add(c1, d2);
+    local b2 = aead_rotl32(bitXor(b1, c2), 7);
+
+    local s1 = st.set(ia, a2) else #outOfBounds -> st;
+    local s2 = s1.set(ib, b2) else #outOfBounds -> s1;
+    local s3 = s2.set(ic, c2) else #outOfBounds -> s2;
+    s3.set(id, d2) else #outOfBounds -> s3
+}
+
+@cryptosafe
+chacha20_double_round(st: [int]) -> [int] {
+    local s1 = chacha20_qr(st, 0, 4, 8, 12);
+    local s2 = chacha20_qr(s1, 1, 5, 9, 13);
+    local s3 = chacha20_qr(s2, 2, 6, 10, 14);
+    local s4 = chacha20_qr(s3, 3, 7, 11, 15);
+    local s5 = chacha20_qr(s4, 0, 5, 10, 15);
+    local s6 = chacha20_qr(s5, 1, 6, 11, 12);
+    local s7 = chacha20_qr(s6, 2, 7, 8, 13);
+    chacha20_qr(s7, 3, 4, 9, 14)
+}
+
+@cryptosafe
+chacha20_block(key32: [int], counter: int, nonce12: [int]) -> [int] {
+    local init = [
+        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+        aead_le32_at(key32, 0),
+        aead_le32_at(key32, 4),
+        aead_le32_at(key32, 8),
+        aead_le32_at(key32, 12),
+        aead_le32_at(key32, 16),
+        aead_le32_at(key32, 20),
+        aead_le32_at(key32, 24),
+        aead_le32_at(key32, 28),
+        bitAnd(counter, 0xFFFF_FFFF),
+        aead_le32_at(nonce12, 0),
+        aead_le32_at(nonce12, 4),
+        aead_le32_at(nonce12, 8),
+    ];
+    local lp = loop r {
+        initial cur = init;
+        while r < 10;
+        cur' = chacha20_double_round(cur);
+    };
+    local out_words = for i in 0..<16 {
+        aead_u32_add(lp.cur[i] else #outOfBounds -> 0, init[i])
+    };
+    for i in 0..<64 {
+        local w = out_words[i div 4] else #outOfBounds -> 0;
+        local shift = (i mod 4) * 8;
+        local s = if shift < 0 { 0 } else { shift };
+        bitAnd(shr(w, s), 0xFF)
+    }
+}
+
+@cryptosafe
+chacha20_xor(
+    key32: [int],
+    counter: int,
+    nonce12: [int],
+    input: [int],
+) -> [int] | #invalidKey | #counterOverflow {
+    local n = input.len();
+    local n_blocks = (n + 63) div 64;
+    if key32.len() != 32 || nonce12.len() != 12 {
+        #invalidKey
+    } else if counter < 0 || counter + n_blocks > 0x1_0000_0000 {
+        #counterOverflow
+    } else {
+        local lp = loop b {
+            initial out: [int] = [];
+            while b < n_blocks;
+            local ks = chacha20_block(key32, counter + b, nonce12);
+            local base = b * 64;
+            local rem = n - base;
+            local take = if rem < 64 { rem } else { 64 };
+            local inner = loop j {
+                initial acc = out;
+                while j < take;
+                local kb = ks[j] else #outOfBounds -> 0;
+                local ib = bitAnd(input[base + j] else #outOfBounds -> 0, 0xFF);
+                acc' = acc.push(bitXor(kb, ib));
+            };
+            out' = inner.acc;
+        };
+        lp.out
+    }
+}
+
+// --- 3. Poly1305 One-Time MAC over Z / (2^130 - 5)Z (RFC 8439 §2.5) ---
+
+@cryptosafe
+poly1305_le_int(buf: [int], off: int, len: int) -> int {
+    local lp = loop i {
+        initial v = 0;
+        while i < len;
+        local byte = bitAnd(buf[off + i] else #outOfBounds -> 0, 0xFF);
+        v' = v + shl(byte, i * 8);
+    };
+    lp.v
+}
+
+@cryptosafe
+poly1305_clamp_r(key32: [int]) -> int {
+    local lp = loop i {
+        initial r = 0;
+        while i < 16;
+        local raw = bitAnd(key32[i] else #outOfBounds -> 0, 0xFF);
+        local b = if i == 3 || i == 7 || i == 11 || i == 15 {
+            bitAnd(raw, 0x0F)
+        } else if i == 4 || i == 8 || i == 12 {
+            bitAnd(raw, 0xFC)
+        } else {
+            raw
+        };
+        r' = r + shl(b, i * 8);
+    };
+    lp.r
+}
+
+// Division-free branchless reduction mod `2^130 - 5` for `0 <= t < 2^256`.
+@cryptosafe
+poly1305_reduce(t: int with taint(#secret), p: int, mask130: int) -> int {
+    local t1 = bitAnd(t, mask130) + shr(t, 130) * 5;
+    local t2 = bitAnd(t1, mask130) + shr(t1, 130) * 5;
+    local ge = bitAnd(shr(t2 + 5, 130), 1);
+    t2 - ge * p
+}
+
+@cryptosafe
+poly1305_mac(key32: [int], msg: [int]) -> [int] {
+    local p = shl(1, 130) - 5;
+    local mask130 = shl(1, 130) - 1;
+    local r: int with taint(#secret) = poly1305_clamp_r(key32);
+    local s: int with taint(#secret) = poly1305_le_int(key32, 16, 16);
+    local mlen = msg.len();
+    local blocks = (mlen + 15) div 16;
+    local lp = loop blk {
+        initial acc = 0;
+        while blk < blocks;
+        local off = blk * 16;
+        local rem = mlen - off;
+        local chunk = if rem < 16 { rem } else { 16 };
+        local c8 = if chunk < 0 { 0 } else { chunk * 8 };
+        local n = poly1305_le_int(msg, off, chunk) + shl(1, c8);
+        acc' = poly1305_reduce((acc + n) * r, p, mask130);
+    };
+    local total = lp.acc + s;
+    for i in 0..<16 {
+        bitAnd(shr(total, i * 8), 0xFF)
+    }
+}
+
+// --- 4. ChaCha20-Poly1305 AEAD Seal & Open (RFC 8439 §2.8) ---
+
+@cryptosafe
+aead_pad16_len(n: int) -> int {
+    local r = n mod 16;
+    if r == 0 { 0 } else { 16 - r }
+}
+
+@cryptosafe
+aead_build_mac_data(aad: [int], ct: [int]) -> [int] {
+    local al = aad.len();
+    local ap = aead_pad16_len(al);
+    local cl = ct.len();
+    local cp = aead_pad16_len(cl);
+    local o1 = al + ap;
+    local o2 = o1 + cl;
+    local o3 = o2 + cp;
+    local total = o3 + 16;
+    for i in 0..<total {
+        if i < al {
+            bitAnd(aad[i] else #outOfBounds -> 0, 0xFF)
+        } else if i < o1 {
+            0
+        } else if i < o2 {
+            bitAnd(ct[i - o1] else #outOfBounds -> 0, 0xFF)
+        } else if i < o3 {
+            0
+        } else if i < o3 + 8 {
+            local sh = (i - o3) * 8;
+            bitAnd(shr(al, if sh < 0 { 0 } else { sh }), 0xFF)
+        } else {
+            local sh = (i - (o3 + 8)) * 8;
+            bitAnd(shr(cl, if sh < 0 { 0 } else { sh }), 0xFF)
+        }
+    }
+}
+
+@cryptosafe
+aead_otk(key32: [int], nonce12: [int]) -> [int] {
+    local blk0 = chacha20_block(key32, 0, nonce12);
+    for i in 0..<32 {
+        blk0[i] else #outOfBounds -> 0
+    }
+}
+
+struct AeadSealed {
+    ciphertext: [int] = [],
+    tag: [int] = [],
+}
+
+@cryptosafe
+aead_chacha20_poly1305_seal(
+    key32: [int],
+    nonce12: [int],
+    aad: [int],
+    plaintext: [int],
+) -> AeadSealed | #invalidKey | #counterOverflow {
+    local n_blocks = (plaintext.len() + 63) div 64;
+    if key32.len() != 32 || nonce12.len() != 12 {
+        #invalidKey
+    } else if 1 + n_blocks > 0x1_0000_0000 {
+        #counterOverflow
+    } else {
+        local otk = aead_otk(key32, nonce12);
+        local ct = chacha20_xor(key32, 1, nonce12, plaintext) else (#invalidKey | #counterOverflow) -> aead_empty_bytes();
+        local mac_in = aead_build_mac_data(aad, ct);
+        local tag = poly1305_mac(otk, mac_in);
+        { ciphertext: ct, tag: tag }
+    }
+}
+
+// Public AEAD verification envelope: delegates keystream, MAC, and tag equality to
+// `@cryptosafe` primitives and branches only on the final constant-time MAC verdict.
+aead_chacha20_poly1305_open(
+    key32: [int],
+    nonce12: [int],
+    aad: [int],
+    ciphertext: [int],
+    tag: [int],
+) -> [int] | #authFailed | #counterOverflow {
+    local n_blocks = (ciphertext.len() + 63) div 64;
+    if key32.len() != 32 || nonce12.len() != 12 || tag.len() != 16 {
+        #authFailed
+    } else if 1 + n_blocks > 0x1_0000_0000 {
+        #counterOverflow
+    } else {
+        local otk = aead_otk(key32, nonce12);
+        local mac_in = aead_build_mac_data(aad, ciphertext);
+        local expect_tag = poly1305_mac(otk, mac_in);
+        local ok = aead_ct_eq_bytes(expect_tag, tag);
+        if ok == 1 {
+            chacha20_xor(key32, 1, nonce12, ciphertext) else (#invalidKey | #counterOverflow) -> aead_empty_bytes()
+        } else {
+            #authFailed
+        }
+    }
+}
+
+// --- 5. Benchmark Entrypoint & RFC 8439 Self-Check ---
+
+aead_empty_sealed() -> AeadSealed = { ciphertext: [], tag: [] };
+
+// Strictly O(N) ChaCha20-Poly1305 AEAD seal over `n`-byte plaintext.
+aead_bench_seal_bytes(n: int) -> int {
+    local count = if n < 0 { 0 } else { n };
+    local key = for i in 0..<32 { (i * 7 + 3) mod 256 };
+    local nonce = for i in 0..<12 { i + 1 };
+    local aad = [0x50, 0x51, 0x52, 0x53];
+    local pt = for i in 0..<count { (i * 5 + 11) mod 256 };
+    local sealed = aead_chacha20_poly1305_seal(key, nonce, aad, pt) else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
+    local t0 = sealed.tag[0] else #outOfBounds -> 0;
+    local t15 = sealed.tag[15] else #outOfBounds -> 0;
+    sealed.ciphertext.len() + t0 * 256 + t15
+}
+
+aead_empty_bytes() -> [int] = [];
+aead_sentinel_bytes() -> [int] = [255];
+
+aead_self_check() -> int {
+    // 1. RFC 8439 §2.3.2 ChaCha20 block test vector.
+    local k232 = for i in 0..<32 { i };
+    local n232 = [0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00];
+    local b232 = chacha20_block(k232, 1, n232);
+    local cc_ok = if (b232[0] else #outOfBounds -> 0) == 0x10
+        && (b232[1] else #outOfBounds -> 0) == 0xf1
+        && (b232[2] else #outOfBounds -> 0) == 0xe7
+        && (b232[3] else #outOfBounds -> 0) == 0xe4
+        && (b232[63] else #outOfBounds -> 0) == 0x4e
+    { 1 } else { 0 };
+
+    // 2. RFC 8439 §2.5.2 Poly1305 MAC test vector.
+    local k252 = [
+        0x85, 0xd6, 0xbe, 0x78, 0x57, 0x55, 0x6d, 0x33,
+        0x7f, 0x44, 0x52, 0xfe, 0x42, 0xd5, 0x06, 0xa8,
+        0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd,
+        0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49, 0xf5, 0x1b,
+    ];
+    local m252 = [
+        67, 114, 121, 112, 116, 111, 103, 114, 97, 112, 104, 105, 99, 32,
+        70, 111, 114, 117, 109, 32, 82, 101, 115, 101, 97, 114, 99, 104,
+        32, 71, 114, 111, 117, 112,
+    ];
+    local tag252 = poly1305_mac(k252, m252);
+    local poly_ok = if (tag252[0] else #outOfBounds -> 0) == 0xa8
+        && (tag252[1] else #outOfBounds -> 0) == 0x06
+        && (tag252[14] else #outOfBounds -> 0) == 0x27
+        && (tag252[15] else #outOfBounds -> 0) == 0xa9
+    { 1 } else { 0 };
+
+    // 3. AEAD seal -> open round-trip + tamper rejection.
+    local aad = [0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3];
+    local pt = [76, 97, 100, 105, 101, 115, 32, 97, 110, 100, 32, 71, 101, 110, 116, 115];
+    local sealed = aead_chacha20_poly1305_seal(k232, n232, aad, pt) else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
+    local opened = aead_chacha20_poly1305_open(k232, n232, aad, sealed.ciphertext, sealed.tag) else (#authFailed | #counterOverflow) -> aead_empty_bytes();
+    local bad_tag = sealed.tag.set(0, bitXor(sealed.tag[0] else #outOfBounds -> 0, 1)) else #outOfBounds -> sealed.tag;
+    local tamper_res = aead_chacha20_poly1305_open(k232, n232, aad, sealed.ciphertext, bad_tag) else (#authFailed | #counterOverflow) -> aead_sentinel_bytes();
+    local aead_ok = if aead_ct_eq_bytes(opened, pt) == 1 && tamper_res.len() == 1 && (tamper_res[0] else #outOfBounds -> 0) == 255 { 1 } else { 0 };
+
+    cc_ok * 100 + poly_ok * 10 + aead_ok
+}
+
+main() -> int = aead_self_check();

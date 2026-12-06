@@ -1,0 +1,393 @@
+// Ring-2 strict RFC 8259 iterative O(N) depth-capped JSON parser & encoder
+// (`R9-02c/ring2-crypto`).
+
+// --- 1. Lexical Classifiers & Early-Stopping O(N) Scanners ---
+
+json_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+json_is_digit(b: int) -> bool = b >= 48 && b <= 57;
+
+json_hex_nibble(b: int) -> int =
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else {
+        -1
+    };
+
+json_parse_hex4(raw: [int], pos: int) -> int {
+    if pos + 4 > raw.len() {
+        -1
+    } else {
+        local d0 = json_hex_nibble(raw[pos] else #outOfBounds -> -1);
+        local d1 = json_hex_nibble(raw[pos + 1] else #outOfBounds -> -1);
+        local d2 = json_hex_nibble(raw[pos + 2] else #outOfBounds -> -1);
+        local d3 = json_hex_nibble(raw[pos + 3] else #outOfBounds -> -1);
+        if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+            -1
+        } else {
+            d0 * 4096 + d1 * 256 + d2 * 16 + d3
+        }
+    }
+}
+
+json_skip_ws(raw: [int], start: int) -> int {
+    local n = raw.len();
+    local lp = loop step {
+        initial cur = start;
+        while cur < n && json_is_ws(raw[cur] else #outOfBounds -> 0);
+        cur' = cur + 1;
+    };
+    lp.cur
+}
+
+// Scans an RFC 8259 string starting at `"`; returns next offset, `-1` on syntax error, `-2` on bad escape/surrogate.
+json_scan_string(raw: [int], start: int) -> int {
+    local n = raw.len();
+    if start >= n || (raw[start] else #outOfBounds -> 0) != 34 {
+        -1
+    } else {
+        local lp = loop step {
+            initial pos = start + 1;
+            initial done = false;
+            initial err = 0;
+            while !done && err == 0 && step <= n;
+
+            local is_eof = pos >= n;
+            local b = if !is_eof { raw[pos] else #outOfBounds -> -1 } else { -1 };
+            local is_end = !is_eof && b == 34;
+            local is_ctl = !is_eof && b < 32;
+            local is_esc = !is_eof && b == 92;
+
+            local esc_next = if is_esc && pos + 1 < n { raw[pos + 1] else #outOfBounds -> -1 } else { -1 };
+            local simple_esc = esc_next == 34 || esc_next == 92 || esc_next == 47
+                || esc_next == 98 || esc_next == 102 || esc_next == 110 || esc_next == 114 || esc_next == 116;
+            local is_u = is_esc && esc_next == 117;
+            local cp = if is_u { json_parse_hex4(raw, pos + 2) } else { 0 };
+            local is_hi_sur = is_u && cp >= 0xD800 && cp <= 0xDBFF;
+            local is_lo_sur = is_u && cp >= 0xDC00 && cp <= 0xDFFF;
+            local pair_ok = if is_hi_sur {
+                local b_sl = raw[pos + 6] else #outOfBounds -> -1;
+                local b_u = raw[pos + 7] else #outOfBounds -> -1;
+                local lo = if b_sl == 92 && b_u == 117 { json_parse_hex4(raw, pos + 8) } else { -1 };
+                lo >= 0xDC00 && lo <= 0xDFFF
+            } else {
+                true
+            };
+            local esc_err = is_esc && (
+                (!simple_esc && !is_u)
+                || (is_u && (cp < 0 || is_lo_sur || (is_hi_sur && !pair_ok)))
+            );
+
+            err' = if is_eof {
+                -1
+            } else if is_ctl || esc_err {
+                -2
+            } else {
+                0
+            };
+            done' = is_end;
+            pos' = if is_end {
+                pos + 1
+            } else if is_esc && simple_esc {
+                pos + 2
+            } else if is_u && is_hi_sur && pair_ok {
+                pos + 12
+            } else if is_u && cp >= 0 && !is_lo_sur {
+                pos + 6
+            } else {
+                pos + 1
+            };
+        };
+        if lp.err != 0 { lp.err } else if lp.done { lp.pos } else { -1 }
+    }
+}
+
+json_scan_digits(raw: [int], start: int) -> int {
+    local n = raw.len();
+    local lp = loop step {
+        initial cur = start;
+        while cur < n && json_is_digit(raw[cur] else #outOfBounds -> 0);
+        cur' = cur + 1;
+    };
+    lp.cur
+}
+
+// Scans a strict RFC 8259 JSON number; returns next offset or `-1` on syntax violation.
+json_scan_number(raw: [int], start: int) -> int {
+    local n = raw.len();
+    local p0 = if start < n && (raw[start] else #outOfBounds -> 0) == 45 { start + 1 } else { start };
+    if p0 >= n {
+        -1
+    } else {
+        local first = raw[p0] else #outOfBounds -> 0;
+        local p_int = if first == 48 {
+            local nxt = if p0 + 1 < n { raw[p0 + 1] else #outOfBounds -> 0 } else { 0 };
+            if json_is_digit(nxt) { -1 } else { p0 + 1 }
+        } else if first >= 49 && first <= 57 {
+            json_scan_digits(raw, p0)
+        } else {
+            -1
+        };
+        if p_int < 0 {
+            -1
+        } else {
+            local p_frac = if p_int < n && (raw[p_int] else #outOfBounds -> 0) == 46 {
+                local f0 = p_int + 1;
+                local f1 = json_scan_digits(raw, f0);
+                if f1 == f0 { -1 } else { f1 }
+            } else {
+                p_int
+            };
+            if p_frac < 0 {
+                -1
+            } else if p_frac < n && ((raw[p_frac] else #outOfBounds -> 0) == 101 || (raw[p_frac] else #outOfBounds -> 0) == 69) {
+                local e0 = p_frac + 1;
+                local eb = if e0 < n { raw[e0] else #outOfBounds -> 0 } else { 0 };
+                local e1 = if eb == 43 || eb == 45 { e0 + 1 } else { e0 };
+                local e2 = json_scan_digits(raw, e1);
+                if e2 == e1 { -1 } else { e2 }
+            } else {
+                p_frac
+            }
+        }
+    }
+}
+
+json_match_lit(raw: [int], pos: int, lit: [int]) -> int {
+    local l = lit.len();
+    if pos + l > raw.len() {
+        -1
+    } else {
+        local lp = loop i {
+            initial ok = true;
+            while i < l && ok;
+            ok' = (raw[pos + i] else #outOfBounds -> -1) == (lit[i] else #outOfBounds -> -2);
+        };
+        if lp.ok { pos + l } else { -1 }
+    }
+}
+
+// --- 2. Depth-Capped Iterative O(N) RFC 8259 Validator (O(1) Stack Push/Pop) ---
+
+struct JsonStats {
+    values: int = 0,
+    max_observed_depth: int = 0,
+    bytes_consumed: int = 0,
+}
+
+struct JsonStep {
+    pos: int = 0,
+    mode: int = 0,
+    stack: [int] = [],
+    sp: int = 0,
+    vals: int = 0,
+    peak: int = 0,
+    done: bool = false,
+    err: int = 0,
+}
+
+jstep(pos: int, mode: int, stack: [int], sp: int, vals: int, peak: int, done: bool, err: int) -> JsonStep = {
+    pos: pos,
+    mode: mode,
+    stack: stack,
+    sp: sp,
+    vals: vals,
+    peak: peak,
+    done: done,
+    err: err,
+};
+
+json_empty_stats() -> JsonStats = { values: 0, max_observed_depth: 0, bytes_consumed: 0 };
+
+json_make_stats(values: int, peak: int, consumed: int) -> JsonStats = {
+    values: values,
+    max_observed_depth: peak,
+    bytes_consumed: consumed,
+};
+
+json_stack_push(stack: [int], sp: int, kind: int) -> [int] =
+    if sp < stack.len() {
+        stack.set(sp, kind) else #outOfBounds -> stack
+    } else {
+        stack.push(kind)
+    };
+
+json_validate_bytes(
+    raw: [int],
+    max_depth: int,
+) -> JsonStats | #jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes {
+    local n = raw.len();
+    local max_steps = n * 2 + 4;
+    // mode: 0 = ExpectVal, 1 = AfterVal, 2 = ExpectKeyOrObjEnd, 3 = ExpectColon, 4 = ExpectValOrArrEnd
+    local lp = loop step {
+        initial pos = 0;
+        initial mode = 0;
+        initial stack: [int] = [];
+        initial sp = 0;
+        initial vals = 0;
+        initial peak = 0;
+        initial done = false;
+        initial err = 0;
+        while !done && err == 0 && step < max_steps;
+
+        local p = json_skip_ws(raw, pos);
+        local b = if p < n { raw[p] else #outOfBounds -> -1 } else { -1 };
+
+        local ns = if mode == 1 {
+            if sp == 0 {
+                if p < n { jstep(p, 1, stack, 0, vals, peak, false, 4) }
+                else { jstep(p, 1, stack, 0, vals, peak, true, 0) }
+            } else {
+                local top = stack[sp - 1] else #outOfBounds -> 0;
+                if b == 44 {
+                    local nm = if top == 1 { 0 } else { 2 };
+                    local p_after = json_skip_ws(raw, p + 1);
+                    local b_after = if p_after < n { raw[p_after] else #outOfBounds -> -1 } else { -1 };
+                    if (top == 1 && b_after == 93) || (top == 2 && b_after == 125) {
+                        jstep(p, mode, stack, sp, vals, peak, false, 1)
+                    } else {
+                        jstep(p + 1, nm, stack, sp, vals, peak, false, 0)
+                    }
+                } else if (top == 1 && b == 93) || (top == 2 && b == 125) {
+                    jstep(p + 1, 1, stack, sp - 1, vals, peak, false, 0)
+                } else {
+                    jstep(p, mode, stack, sp, vals, peak, false, 1)
+                }
+            }
+        } else if mode == 2 {
+            if b == 125 {
+                jstep(p + 1, 1, stack, sp - 1, vals, peak, false, 0)
+            } else if b == 34 {
+                local ks = json_scan_string(raw, p);
+                if ks == -2 { jstep(p, mode, stack, sp, vals, peak, false, 3) }
+                else if ks < 0 { jstep(p, mode, stack, sp, vals, peak, false, 1) }
+                else { jstep(ks, 3, stack, sp, vals, peak, false, 0) }
+            } else {
+                jstep(p, mode, stack, sp, vals, peak, false, 1)
+            }
+        } else if mode == 3 {
+            if b == 58 { jstep(p + 1, 0, stack, sp, vals, peak, false, 0) }
+            else { jstep(p, mode, stack, sp, vals, peak, false, 1) }
+        } else if mode == 4 && b == 93 {
+            jstep(p + 1, 1, stack, sp - 1, vals, peak, false, 0)
+        } else if b == 91 || b == 123 {
+            local nd = sp + 1;
+            if nd > max_depth {
+                jstep(p, mode, stack, sp, vals, peak, false, 2)
+            } else {
+                local kind = if b == 91 { 1 } else { 2 };
+                local nm = if b == 91 { 4 } else { 2 };
+                local np = if nd > peak { nd } else { peak };
+                jstep(p + 1, nm, json_stack_push(stack, sp, kind), nd, vals + 1, np, false, 0)
+            }
+        } else if b == 34 {
+            local ss = json_scan_string(raw, p);
+            if ss == -2 { jstep(p, mode, stack, sp, vals, peak, false, 3) }
+            else if ss < 0 { jstep(p, mode, stack, sp, vals, peak, false, 1) }
+            else { jstep(ss, 1, stack, sp, vals + 1, peak, false, 0) }
+        } else if b == 116 {
+            local nt = json_match_lit(raw, p, [116, 114, 117, 101]);
+            if nt < 0 { jstep(p, mode, stack, sp, vals, peak, false, 1) }
+            else { jstep(nt, 1, stack, sp, vals + 1, peak, false, 0) }
+        } else if b == 102 {
+            local nf = json_match_lit(raw, p, [102, 97, 108, 115, 101]);
+            if nf < 0 { jstep(p, mode, stack, sp, vals, peak, false, 1) }
+            else { jstep(nf, 1, stack, sp, vals + 1, peak, false, 0) }
+        } else if b == 110 {
+            local nn = json_match_lit(raw, p, [110, 117, 108, 108]);
+            if nn < 0 { jstep(p, mode, stack, sp, vals, peak, false, 1) }
+            else { jstep(nn, 1, stack, sp, vals + 1, peak, false, 0) }
+        } else if b == 45 || json_is_digit(b) {
+            local nu = json_scan_number(raw, p);
+            if nu < 0 { jstep(p, mode, stack, sp, vals, peak, false, 1) }
+            else { jstep(nu, 1, stack, sp, vals + 1, peak, false, 0) }
+        } else {
+            jstep(p, mode, stack, sp, vals, peak, false, 1)
+        };
+        pos' = ns.pos;
+        mode' = ns.mode;
+        stack' = ns.stack;
+        sp' = ns.sp;
+        vals' = ns.vals;
+        peak' = ns.peak;
+        done' = ns.done;
+        err' = ns.err;
+    };
+    if lp.err == 2 {
+        #jsonDepthExceeded
+    } else if lp.err == 3 {
+        #jsonInvalidEscape
+    } else if lp.err == 4 {
+        #jsonTrailingBytes
+    } else if lp.err != 0 || !lp.done {
+        #jsonSyntaxError
+    } else {
+        json_make_stats(lp.vals, lp.peak, lp.pos)
+    }
+}
+
+json_hex_digit(n: int) -> int = if n < 10 { 48 + n } else { 87 + n };
+
+json_encode_string(raw: [int]) -> [int] {
+    local lp = loop i {
+        initial out: [int] = [34];
+        while i < raw.len();
+        local b = bitAnd(raw[i] else #outOfBounds -> 0, 0xFF);
+        out' = if b == 34 || b == 92 {
+            out.push(92).push(b)
+        } else if b == 8 {
+            out.push(92).push(98)
+        } else if b == 12 {
+            out.push(92).push(102)
+        } else if b == 10 {
+            out.push(92).push(110)
+        } else if b == 13 {
+            out.push(92).push(114)
+        } else if b == 9 {
+            out.push(92).push(116)
+        } else if b < 32 {
+            out.push(92)
+                .push(117)
+                .push(48)
+                .push(48)
+                .push(json_hex_digit(shr(b, 4)))
+                .push(json_hex_digit(bitAnd(b, 15)))
+        } else {
+            out.push(b)
+        };
+    };
+    lp.out.push(34)
+}
+
+// --- 3. Benchmark Entrypoint & Self-Check ---
+
+// Strictly O(N) RFC 8259 JSON array construction + validation over `n` elements.
+json_bench_linear(n: int) -> int {
+    local count = if n < 0 { 0 } else { n };
+    local jbuf_lp = loop i {
+        initial buf: [int] = [91];
+        while i < count;
+        local b1 = if i > 0 { buf.push(44) } else { buf };
+        buf' = b1.push(48 + (i mod 10));
+    };
+    local jbuf = jbuf_lp.buf.push(93);
+    local st = json_validate_bytes(jbuf, 32) else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> json_empty_stats();
+    st.values
+}
+
+json_self_check() -> int {
+    local j_ok = [123, 34, 97, 34, 58, 91, 49, 44, 116, 114, 117, 101, 44, 110, 117, 108, 108, 44, 34, 120, 92, 117, 68, 56, 51, 68, 92, 117, 68, 69, 48, 48, 34, 93, 125];
+    local st_ok = json_validate_bytes(j_ok, 16) else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> json_empty_stats();
+    local st_lead0 = json_validate_bytes([48, 49], 16) else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> json_empty_stats();
+    local st_depth = json_validate_bytes([91, 91, 91, 93, 93, 93], 2) else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> json_empty_stats();
+    local enc_s = json_encode_string([0, 8, 12, 97, 10, 98]);
+    local st_enc = json_validate_bytes(enc_s, 4) else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> json_empty_stats();
+    local ok1 = if st_ok.values == 6 && st_ok.max_observed_depth == 2 && st_enc.values == 1 { 1 } else { 0 };
+    local ok2 = if st_lead0.values == 0 && st_depth.values == 0 { 1 } else { 0 };
+    ok1 * 10 + ok2
+}
+
+main() -> int = json_self_check();

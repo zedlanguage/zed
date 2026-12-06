@@ -1,0 +1,167 @@
+// Top-level Wasm SIMD128 quantized LUT & Browser Zed0 bundle coordinator:
+// exhaustive O(1) zero-allocation opcode & LUT lookup tables, fail-closed
+// WasmScalar/TargetBlocker & @cryptosafe secret-swizzle policy planner,
+// linear O(N) bundle/kernel emission benchmark, and self-check.
+
+WASM_SIMD_TARGET_SIMD128() -> int = 5;
+WASM_SIMD_TARGET_SCALAR() -> int = 6;
+
+WASM_SIMD_KERNEL_I4_DOT() -> int = 1;
+WASM_SIMD_KERNEL_T158_MATVEC() -> int = 2;
+WASM_SIMD_KERNEL_T158_BASE3_DOT() -> int = 3;
+WASM_SIMD_KERNEL_BROWSER_ZED0() -> int = 4;
+
+// Exhaustive wildcard-free O(1) zero-allocation Wasm SIMD128 opcode table (IDs 0..=14):
+// 0=v128.load, 1=v128.store, 2=v128.const, 3=i8x16.shuffle, 4=i8x16.swizzle,
+// 5=i8x16.splat, 6=i8x16.extract_lane_s, 7=i8x16.replace_lane, 8=i32x4.extract_lane,
+// 9=v128.and, 10=i8x16.shr_u, 11=i16x8.extend_low_i8x16_s, 12=i16x8.extend_high_i8x16_s,
+// 13=i32x4.add, 14=i32x4.dot_i16x8_s.
+wasm_simd_opcode_code(op_id: int) -> int | #invalidSimdOp =
+    if op_id == 0 {
+        0
+    } else if op_id == 1 {
+        11
+    } else if op_id == 2 {
+        12
+    } else if op_id == 3 {
+        13
+    } else if op_id == 4 {
+        14
+    } else if op_id == 5 {
+        15
+    } else if op_id == 6 {
+        21
+    } else if op_id == 7 {
+        23
+    } else if op_id == 8 {
+        27
+    } else if op_id == 9 {
+        78
+    } else if op_id == 10 {
+        109
+    } else if op_id == 11 {
+        135
+    } else if op_id == 12 {
+        136
+    } else if op_id == 13 {
+        174
+    } else if op_id == 14 {
+        186
+    } else {
+        #invalidSimdOp
+    };
+
+// O(1) zero-allocation i4 signed weight LUT entry lookup (nibble 0..=15 -> -8..=7).
+wasm_simd_i4_lut_entry(nib: int) -> int | #invalidNibble =
+    if nib < 0 || nib > 15 {
+        #invalidNibble
+    } else if nib >= 8 {
+        nib - 16
+    } else {
+        nib
+    };
+
+// O(1) zero-allocation t1_58 nibble pair decode (code 0..=15 -> w0 + 16*w1 packed or sum).
+wasm_simd_t158_pair_decode_sum(nib: int, a0: int, a1: int) -> int | #invalidNibble =
+    if nib < 0 || nib > 15 {
+        #invalidNibble
+    } else {
+        local c0 = nib mod 4;
+        local c1 = (nib div 4) mod 4;
+        local w0 = if c0 == 1 { 1 } else if c0 == 2 { -1 } else { 0 };
+        local w1 = if c1 == 1 { 1 } else if c1 == 2 { -1 } else { 0 };
+        w0 * a0 + w1 * a1
+    };
+
+// Fail-closed SIMD128 kernel planner:
+// - Browser Zed0 bundle runs on BOTH WasmSimd128 and WasmScalar (core Wasm MVP!)
+// - Quantized SIMD128 LUT kernels require WasmSimd128 (WasmScalar -> #targetBlocker)
+// - Secret-indexed LUT swizzles in @cryptosafe fail closed (#cryptosafeViolation).
+wasm_simd_plan_kernel(
+    target_id: int,
+    kernel_kind: int,
+    is_cryptosafe: bool,
+    secret_index: bool,
+) -> int | #targetBlocker | #invalidTarget | #invalidKernel | #cryptosafeViolation =
+    if target_id != WASM_SIMD_TARGET_SIMD128() && target_id != WASM_SIMD_TARGET_SCALAR() {
+        #invalidTarget
+    } else if kernel_kind < WASM_SIMD_KERNEL_I4_DOT() || kernel_kind > WASM_SIMD_KERNEL_BROWSER_ZED0() {
+        #invalidKernel
+    } else if kernel_kind == WASM_SIMD_KERNEL_BROWSER_ZED0() {
+        kernel_kind
+    } else if target_id == WASM_SIMD_TARGET_SCALAR() {
+        #targetBlocker
+    } else if is_cryptosafe && secret_index {
+        #cryptosafeViolation
+    } else {
+        kernel_kind
+    };
+
+// O(1) ExpectZero benchmark: queries SIMD128 opcode table + i4/t1_58 LUT decoders + planner.
+wasm_simd_bench_o1_lookup(seed: int) -> int = {
+    local op = wasm_simd_opcode_code(seed mod 15) else #invalidSimdOp -> 0;
+    local w4 = wasm_simd_i4_lut_entry(seed mod 16) else #invalidNibble -> 0;
+    local wt = wasm_simd_t158_pair_decode_sum(seed mod 16, 3, -5) else #invalidNibble -> 0;
+    local plan = wasm_simd_plan_kernel(WASM_SIMD_TARGET_SIMD128(), WASM_SIMD_KERNEL_I4_DOT(), false, false)
+        else (#targetBlocker | #invalidTarget | #invalidKernel | #cryptosafeViolation) -> 0;
+    op + w4 + wt + plan
+};
+
+wasm_simd_push_uleb(buf: Vec(int), val: int) -> Vec(int) = {
+    local w = loop t {
+        initial rem = val;
+        initial out = buf;
+        initial done = false;
+        while !done && t < 12;
+        local b7 = rem mod 128;
+        local nxt = rem div 128;
+        local b = if nxt == 0 { b7 } else { b7 + 128 };
+        rem' = nxt;
+        out' = out.push(b);
+        done' = nxt == 0;
+    };
+    w.out
+};
+
+// Linear O(N) benchmark: build `n` split-i16 T-MAC LUT groups (32 bytes each) + SIMD128 swizzle ops.
+wasm_simd_bench_emit_lut_groups(n_groups: int) -> Vec(int) = {
+    local w = loop g {
+        initial out = [0, 97, 115, 109, 1, 0, 0, 0];
+        while g < n_groups;
+        local a0 = ((g * 7) mod 19) - 9;
+        local a1 = ((g * 11) mod 17) - 8;
+        local inner = loop nib {
+            initial buf = out;
+            while nib < 16;
+            local sum = wasm_simd_t158_pair_decode_sum(nib, a0, a1) else #invalidNibble -> 0;
+            local u16_val = if sum < 0 { sum + 65536 } else { sum };
+            local lo = u16_val mod 256;
+            local hi = (u16_val div 256) mod 256;
+            buf' = buf.push(lo).push(hi);
+        };
+        out' = wasm_simd_push_uleb(inner.buf.push(253), 14);
+    };
+    w.out
+};
+
+wasm_simd_self_check() -> int = {
+    local p_ok = wasm_simd_plan_kernel(WASM_SIMD_TARGET_SIMD128(), WASM_SIMD_KERNEL_I4_DOT(), false, false)
+        else (#targetBlocker | #invalidTarget | #invalidKernel | #cryptosafeViolation) -> 0;
+    local p_z0 = wasm_simd_plan_kernel(WASM_SIMD_TARGET_SCALAR(), WASM_SIMD_KERNEL_BROWSER_ZED0(), false, false)
+        else (#targetBlocker | #invalidTarget | #invalidKernel | #cryptosafeViolation) -> 0;
+    local p_blk = match wasm_simd_plan_kernel(WASM_SIMD_TARGET_SCALAR(), WASM_SIMD_KERNEL_T158_MATVEC(), false, false) {
+        #targetBlocker -> 1,
+        _ -> 0,
+    };
+    local p_cs = match wasm_simd_plan_kernel(WASM_SIMD_TARGET_SIMD128(), WASM_SIMD_KERNEL_I4_DOT(), true, true) {
+        #cryptosafeViolation -> 1,
+        _ -> 0,
+    };
+    local p_inv_k = match wasm_simd_plan_kernel(WASM_SIMD_TARGET_SIMD128(), 99, false, false) {
+        #invalidKernel -> 1,
+        _ -> 0,
+    };
+    local op_swz = wasm_simd_opcode_code(4) else #invalidSimdOp -> 0;
+    local lut_b = wasm_simd_bench_emit_lut_groups(4);
+    p_ok + p_z0 + p_blk + p_cs + p_inv_k + op_swz + lut_b.len
+};
