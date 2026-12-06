@@ -1,0 +1,499 @@
+// Deterministic ZEDRLOG1-compatible event-log timeline, official BLAKE3-256
+// content-addressed checkpoint hashing, and O(1) zero-allocation checkpoint seek
+// (`zed/tooling/live_debug/timeline.zed`).
+
+tl_ok() -> int = 0;
+tl_err_invalid_tick() -> int = -1;
+tl_err_corrupt_log() -> int = -2;
+tl_err_divergent_port() -> int = -3;
+tl_err_nondet_edit() -> int = -4;
+
+// ZEDRLOG1 wire event tags matching crates/zed-rt/src/replay_codec.rs.
+tl_tag_stdin() -> int = 1;
+tl_tag_file_read() -> int = 2;
+tl_tag_clock() -> int = 3;
+tl_tag_stdout() -> int = 4;
+tl_tag_stderr() -> int = 5;
+tl_tag_file_write() -> int = 6;
+
+struct TlPortEvent {
+    tag: int,
+    path: [int],
+    has_payload: bool,
+    payload: [int],
+    wall_ns: int,
+    mono_ns: int,
+}
+
+struct TlDecodedLog { ok: bool, err: int, events: [TlPortEvent] }
+
+// SoA timeline storage so O(1) checkpoint seek performs zero heap allocation.
+struct TlTimeline {
+    tick_count: int,
+    cursor: int,
+    log_digest_lo: int,
+    log_digest_hi: int,
+    port_inputs: [int],
+    cp_unit_hash: [int],
+    cp_port_idx: [int],
+    cp_state: [int],
+    cp_output: [int],
+    cp_digest_lo: [int],
+    cp_digest_hi: [int],
+}
+
+struct TlReadU64 { ok: bool, val: int, next_pos: int }
+struct TlReadBytes { ok: bool, bytes: [int], next_pos: int }
+struct TlReadEvent { ok: bool, ev: TlPortEvent, next_pos: int }
+struct TlStackPop { rest: [[int]], cur: [int] }
+
+local tl_u32_add(a: int, b: int) -> int = bitAnd(a + b, 4294967295);
+
+local tl_u32_rotr(x: int, r: int[0..=32]) -> int = {
+    local u = bitAnd(x, 4294967295);
+    bitAnd(bitOr(shr(u, r), shl(u, 32 - r)), 4294967295)
+};
+
+tl_get(xs: [int], i: int, dflt: int) -> int =
+    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
+
+tl_set(xs: [int], i: int, v: int) -> [int] =
+    if i < 0 || i >= xs.len { xs } else { xs.set(i, v) else #outOfBounds -> xs };
+
+local tl_ev(tag: int, path: [int], has_p: bool, pay: [int], w: int, m: int) -> TlPortEvent =
+    TlPortEvent(tag: tag, path: path, has_payload: has_p, payload: pay, wall_ns: w, mono_ns: m);
+
+// --- Official BLAKE3-256 Compression & Merkle Tree (Single + Multi-Chunk) ---
+
+local tl_b3_iv() -> [int] = [
+    1779033703, 3144134277, 1013904242, 2773480762,
+    1359893119, 2600822924, 528734635, 1541459225,
+];
+
+local tl_b3_perm() -> [int] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+
+local tl_b3_g(st: [int], a: int, b: int, c: int, d: int, mx: int, my: int) -> [int] = {
+    local va1 = tl_u32_add(tl_u32_add(tl_get(st, a, 0), tl_get(st, b, 0)), mx);
+    local vd1 = tl_u32_rotr(bitXor(tl_get(st, d, 0), va1), 16);
+    local vc1 = tl_u32_add(tl_get(st, c, 0), vd1);
+    local vb1 = tl_u32_rotr(bitXor(tl_get(st, b, 0), vc1), 12);
+    local va2 = tl_u32_add(tl_u32_add(va1, vb1), my);
+    local vd2 = tl_u32_rotr(bitXor(vd1, va2), 8);
+    local vc2 = tl_u32_add(vc1, vd2);
+    local vb2 = tl_u32_rotr(bitXor(vb1, vc2), 7);
+    tl_set(tl_set(tl_set(tl_set(st, a, va2), b, vb2), c, vc2), d, vd2)
+};
+
+local tl_b3_round(st: [int], m: [int]) -> [int] = {
+    local col = loop {
+        initial i = 0;
+        initial s = st;
+        while i < 4;
+        s' = tl_b3_g(s, i, i + 4, i + 8, i + 12, tl_get(m, i * 2, 0), tl_get(m, i * 2 + 1, 0));
+        i' = i + 1;
+    }.s;
+    loop {
+        initial i = 0;
+        initial s = col;
+        while i < 4;
+        s' = tl_b3_g(
+            s, i, 4 + ((i + 1) mod 4), 8 + ((i + 2) mod 4), 12 + ((i + 3) mod 4),
+            tl_get(m, 8 + i * 2, 0), tl_get(m, 9 + i * 2, 0),
+        );
+        i' = i + 1;
+    }.s
+};
+
+local tl_b3_permute(m: [int]) -> [int] = {
+    local p = tl_b3_perm();
+    loop {
+        initial i = 0;
+        initial out: [int] = [];
+        while i < 16;
+        out' = out.push(tl_get(m, tl_get(p, i, 0), 0));
+        i' = i + 1;
+    }.out
+};
+
+local tl_b3_compress(cv: [int], m0: [int], counter: int, block_len: int, flags: int) -> [int] = {
+    local iv = tl_b3_iv();
+    local st0 = loop {
+        initial i = 0;
+        initial out: [int] = [];
+        while i < 12;
+        out' = out.push(if i < 8 { tl_get(cv, i, 0) } else { tl_get(iv, i - 8, 0) });
+        i' = i + 1;
+    }.out.push(bitAnd(counter, 4294967295)).push(bitAnd(shr(counter, 32), 4294967295)).push(block_len).push(flags);
+    local lp = loop {
+        initial r = 0;
+        initial st = st0;
+        initial m = m0;
+        while r < 7;
+        st' = tl_b3_round(st, m);
+        m' = if r < 6 { tl_b3_permute(m) } else { m };
+        r' = r + 1;
+    };
+    loop {
+        initial i = 0;
+        initial out: [int] = [];
+        while i < 8;
+        out' = out.push(bitXor(tl_get(lp.st, i, 0), tl_get(lp.st, i + 8, 0)));
+        i' = i + 1;
+    }.out
+};
+
+local tl_b3_block_words(bs: [int], off: int, blen: int) -> [int] = loop {
+    initial w = 0;
+    initial out: [int] = [];
+    while w < 16;
+    local base = w * 4;
+    local b0 = if base < blen { bitAnd(tl_get(bs, off + base, 0), 255) } else { 0 };
+    local b1 = if base + 1 < blen { bitAnd(tl_get(bs, off + base + 1, 0), 255) } else { 0 };
+    local b2 = if base + 2 < blen { bitAnd(tl_get(bs, off + base + 2, 0), 255) } else { 0 };
+    local b3 = if base + 3 < blen { bitAnd(tl_get(bs, off + base + 3, 0), 255) } else { 0 };
+    out' = out.push(bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))));
+    w' = w + 1;
+}.out;
+
+local tl_b3_chunk_cv(bs: [int], start: int, clen: int, chunk_idx: int, is_root: bool) -> [int] = {
+    local blocks = if clen == 0 { 1 } else { (clen + 63) div 64 };
+    loop {
+        initial b = 0;
+        initial cv = tl_b3_iv();
+        while b < blocks;
+        local rem = clen - b * 64;
+        local blen = if rem <= 0 { 0 } else if rem < 64 { rem } else { 64 };
+        local fl = bitOr(
+            bitOr(if b == 0 { 1 } else { 0 }, if b + 1 == blocks { 2 } else { 0 }),
+            if is_root && b + 1 == blocks { 8 } else { 0 },
+        );
+        cv' = tl_b3_compress(cv, tl_b3_block_words(bs, start + b * 64, blen), chunk_idx, blen, fl);
+        b' = b + 1;
+    }.cv
+};
+
+local tl_b3_parent_cv(left: [int], right: [int], is_root: bool) -> [int] = {
+    local blk = loop {
+        initial i = 0;
+        initial out: [int] = [];
+        while i < 16;
+        out' = out.push(if i < 8 { tl_get(left, i, 0) } else { tl_get(right, i - 8, 0) });
+        i' = i + 1;
+    }.out;
+    tl_b3_compress(tl_b3_iv(), blk, 0, 64, if is_root { 12 } else { 4 })
+};
+
+// Computes exact official BLAKE3-256 (8 little-endian u32 words) over `bs`.
+tl_blake3_words(bs: [int]) -> [int] =
+    if bs.len <= 1024 {
+        tl_b3_chunk_cv(bs, 0, bs.len, 0, true)
+    } else {
+        local nchunks = (bs.len + 1023) div 1024;
+        local built = loop {
+            initial c = 0;
+            initial stack: [[int]] = [];
+            while c < nchunks;
+            local off = c * 1024;
+            local rem = bs.len - off;
+            local cv0 = tl_b3_chunk_cv(bs, off, if rem < 1024 { rem } else { 1024 }, c, false);
+            local reduced = if c + 1 < nchunks {
+                local rlp = loop {
+                    initial cur = cv0;
+                    initial st = stack;
+                    initial tc = c + 1;
+                    while bitAnd(tc, 1) == 0 && st.len > 0;
+                    local popped = match st.pop() {
+                        #empty -> TlStackPop(rest: st, cur: cur),
+                        (rest, lft) -> TlStackPop(rest: rest, cur: tl_b3_parent_cv(lft, cur, false)),
+                    };
+                    st' = popped.rest;
+                    cur' = popped.cur;
+                    tc' = shr(tc, 1);
+                };
+                TlStackPop(rest: rlp.st, cur: rlp.cur)
+            } else {
+                TlStackPop(rest: stack, cur: cv0)
+            };
+            stack' = reduced.rest.push(reduced.cur);
+            c' = c + 1;
+        }.stack;
+        local fin = loop {
+            initial st = built;
+            while st.len > 1;
+            st' = match st.pop() {
+                #empty -> st,
+                (rest1, rhs) -> match rest1.pop() {
+                    #empty -> rest1,
+                    (rest2, lhs) -> rest2.push(tl_b3_parent_cv(lhs, rhs, rest2.len == 0)),
+                },
+            };
+        }.st;
+        fin[0] else #outOfBounds -> tl_b3_iv()
+    };
+
+local tl_hex_nib(v: int) -> Utf8String = match bitAnd(v, 15) {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7",
+    8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
+};
+
+// Formats 8 BLAKE3 u32 words as canonical 64-character lowercase hex matching Digest::to_hex().
+tl_blake3_hex(words: [int]) -> Utf8String = loop {
+    initial i = 0;
+    initial out = "";
+    while i < 8;
+    local w = tl_get(words, i, 0);
+    local b0 = bitAnd(w, 255);
+    local b1 = bitAnd(shr(w, 8), 255);
+    local b2 = bitAnd(shr(w, 16), 255);
+    local b3 = bitAnd(shr(w, 24), 255);
+    out' = out ++ tl_hex_nib(shr(b0, 4)) ++ tl_hex_nib(b0) ++ tl_hex_nib(shr(b1, 4)) ++ tl_hex_nib(b1)
+        ++ tl_hex_nib(shr(b2, 4)) ++ tl_hex_nib(b2) ++ tl_hex_nib(shr(b3, 4)) ++ tl_hex_nib(b3);
+    i' = i + 1;
+}.out;
+
+// Safe non-negative 60-bit digest limbs identical across arbitrary-precision kernel & i64 native.
+tl_digest_lo60(words: [int]) -> int =
+    bitOr(bitAnd(tl_get(words, 0, 0), 1073741823), shl(bitAnd(tl_get(words, 1, 0), 1073741823), 30));
+
+tl_digest_hi60(words: [int]) -> int =
+    bitOr(bitAnd(tl_get(words, 2, 0), 1073741823), shl(bitAnd(tl_get(words, 3, 0), 1073741823), 30));
+
+// --- Little-Endian u64 Wire Helpers ---
+
+tl_push_u64_le(buf: [int], v: int) -> [int] = {
+    local safe = if v < 0 { 0 } else { v };
+    loop {
+        initial k = 0;
+        initial out = buf;
+        while k < 8;
+        out' = out.push(bitAnd(shr(safe, abs(k * 8)), 255));
+        k' = k + 1;
+    }.out
+};
+
+local tl_push_bytes_framed(buf: [int], bs: [int]) -> [int] = {
+    local b1 = tl_push_u64_le(buf, bs.len);
+    loop {
+        initial i = 0;
+        initial out = b1;
+        while i < bs.len;
+        out' = out.push(bitAnd(tl_get(bs, i, 0), 255));
+        i' = i + 1;
+    }.out
+};
+
+local tl_read_u64_le(raw: [int], pos: int) -> TlReadU64 =
+    if pos < 0 || pos + 8 > raw.len || bitAnd(tl_get(raw, pos + 7, 0), 255) >= 64 {
+        TlReadU64(ok: false, val: 0, next_pos: pos)
+    } else {
+        local acc = loop {
+            initial k = 0;
+            initial v = 0;
+            while k < 8;
+            v' = bitOr(v, shl(bitAnd(tl_get(raw, pos + k, 0), 255), abs(k * 8)));
+            k' = k + 1;
+        }.v;
+        TlReadU64(ok: true, val: acc, next_pos: pos + 8)
+    };
+
+local tl_read_bytes_framed(raw: [int], pos: int) -> TlReadBytes = {
+    local lr = tl_read_u64_le(raw, pos);
+    if !lr.ok || lr.val < 0 || lr.next_pos + lr.val > raw.len {
+        local empty: [int] = [];
+        TlReadBytes(ok: false, bytes: empty, next_pos: pos)
+    } else {
+        local bs = loop {
+            initial i = 0;
+            initial out: [int] = [];
+            while i < lr.val;
+            out' = out.push(bitAnd(tl_get(raw, lr.next_pos + i, 0), 255));
+            i' = i + 1;
+        }.out;
+        TlReadBytes(ok: true, bytes: bs, next_pos: lr.next_pos + lr.val)
+    }
+};
+
+// --- ZEDRLOG1 Wire Encoder & Fail-Closed Bounds-Checked Decoder ---
+
+tl_encode_zedrlog1(events: [TlPortEvent]) -> [int] = {
+    local empty_b: [int] = [];
+    local dflt = tl_ev(0, empty_b, false, empty_b, 0, 0);
+    local b0 = tl_push_u64_le([90, 69, 68, 82, 76, 79, 71, 49], events.len);
+    loop {
+        initial i = 0;
+        initial out = b0;
+        while i < events.len;
+        local ev = events[i] else #outOfBounds -> dflt;
+        local b1 = out.push(ev.tag);
+        out' = if ev.tag == tl_tag_stdin() {
+            if ev.has_payload { tl_push_bytes_framed(b1.push(1), ev.payload) } else { b1.push(0) }
+        } else if ev.tag == tl_tag_file_read() {
+            local b2 = tl_push_bytes_framed(b1, ev.path);
+            if ev.has_payload { tl_push_bytes_framed(b2.push(1), ev.payload) } else { b2.push(0) }
+        } else if ev.tag == tl_tag_clock() {
+            tl_push_u64_le(tl_push_u64_le(b1, ev.wall_ns), ev.mono_ns)
+        } else if ev.tag == tl_tag_stdout() || ev.tag == tl_tag_stderr() {
+            tl_push_bytes_framed(b1, ev.payload)
+        } else {
+            tl_push_bytes_framed(tl_push_bytes_framed(b1, ev.path), ev.payload)
+        };
+        i' = i + 1;
+    }.out
+};
+
+local tl_decode_opt_payload(raw: [int], pos: int, tag: int, path: [int], bad: TlReadEvent) -> TlReadEvent =
+    if pos >= raw.len {
+        bad
+    } else {
+        local fl = tl_get(raw, pos, -1);
+        local empty_b: [int] = [];
+        if fl == 0 {
+            TlReadEvent(ok: true, ev: tl_ev(tag, path, false, empty_b, 0, 0), next_pos: pos + 1)
+        } else if fl == 1 {
+            local pr = tl_read_bytes_framed(raw, pos + 1);
+            if !pr.ok { bad } else {
+                TlReadEvent(ok: true, ev: tl_ev(tag, path, true, pr.bytes, 0, 0), next_pos: pr.next_pos)
+            }
+        } else {
+            bad
+        }
+    };
+
+local tl_decode_one_event(raw: [int], pos: int) -> TlReadEvent = {
+    local empty_b: [int] = [];
+    local bad = TlReadEvent(ok: false, ev: tl_ev(0, empty_b, false, empty_b, 0, 0), next_pos: pos);
+    if pos < 0 || pos >= raw.len {
+        bad
+    } else {
+        local tag = tl_get(raw, pos, -1);
+        local p1 = pos + 1;
+        if tag == tl_tag_stdin() {
+            tl_decode_opt_payload(raw, p1, tag, empty_b, bad)
+        } else if tag == tl_tag_file_read() {
+            local path_r = tl_read_bytes_framed(raw, p1);
+            if !path_r.ok { bad } else { tl_decode_opt_payload(raw, path_r.next_pos, tag, path_r.bytes, bad) }
+        } else if tag == tl_tag_clock() {
+            local wr = tl_read_u64_le(raw, p1);
+            if !wr.ok { bad } else {
+                local mr = tl_read_u64_le(raw, wr.next_pos);
+                if !mr.ok { bad } else {
+                    TlReadEvent(ok: true, ev: tl_ev(tag, empty_b, false, empty_b, wr.val, mr.val), next_pos: mr.next_pos)
+                }
+            }
+        } else if tag == tl_tag_stdout() || tag == tl_tag_stderr() {
+            local pr = tl_read_bytes_framed(raw, p1);
+            if !pr.ok { bad } else {
+                TlReadEvent(ok: true, ev: tl_ev(tag, empty_b, true, pr.bytes, 0, 0), next_pos: pr.next_pos)
+            }
+        } else if tag == tl_tag_file_write() {
+            local path_r = tl_read_bytes_framed(raw, p1);
+            if !path_r.ok { bad } else {
+                local pr = tl_read_bytes_framed(raw, path_r.next_pos);
+                if !pr.ok { bad } else {
+                    TlReadEvent(ok: true, ev: tl_ev(tag, path_r.bytes, true, pr.bytes, 0, 0), next_pos: pr.next_pos)
+                }
+            }
+        } else {
+            bad
+        }
+    }
+};
+
+tl_decode_zedrlog1(raw: [int]) -> TlDecodedLog = {
+    local empty_ev: [TlPortEvent] = [];
+    local bad = TlDecodedLog(ok: false, err: tl_err_corrupt_log(), events: empty_ev);
+    if raw.len < 16
+        || tl_get(raw, 0, -1) != 90 || tl_get(raw, 1, -1) != 69
+        || tl_get(raw, 2, -1) != 68 || tl_get(raw, 3, -1) != 82
+        || tl_get(raw, 4, -1) != 76 || tl_get(raw, 5, -1) != 79
+        || tl_get(raw, 6, -1) != 71 || tl_get(raw, 7, -1) != 49
+    {
+        bad
+    } else {
+        local cnt = tl_read_u64_le(raw, 8);
+        if !cnt.ok || cnt.val < 0 || cnt.val > raw.len - 16 {
+            bad
+        } else {
+            local lp = loop {
+                initial idx = 0;
+                initial pos = 16;
+                initial ok = true;
+                initial evs: [TlPortEvent] = [];
+                while ok && idx < cnt.val;
+                local step = tl_decode_one_event(raw, pos);
+                ok' = step.ok;
+                pos' = step.next_pos;
+                evs' = if step.ok { evs.push(step.ev) } else { evs };
+                idx' = idx + 1;
+            };
+            if !lp.ok || lp.pos != raw.len { bad } else { TlDecodedLog(ok: true, err: tl_ok(), events: lp.evs) }
+        }
+    }
+};
+
+// --- Domain-Separated BLAKE3-256 Checkpoint Hashing & O(1) Zero-Alloc Seek ---
+
+// Matches zed_hash::Hasher::with_domain("zed.live_debug.snap.v1") + 5 write_u64 calls bit-for-bit.
+tl_snapshot_blake3(tick: int, unit_hash: int, state_val: int, out_val: int, port_val: int) -> [int] = {
+    local hdr = [
+        0, 22, 0, 0, 0, 0, 0, 0, 0,
+        122, 101, 100, 46, 108, 105, 118, 101, 95, 100, 101, 98, 117, 103, 46, 115, 110, 97, 112, 46, 118, 49,
+    ];
+    local b1 = tl_push_u64_le(hdr.push(5), tick);
+    local b2 = tl_push_u64_le(b1.push(5), unit_hash);
+    local b3 = tl_push_u64_le(b2.push(5), state_val);
+    local b4 = tl_push_u64_le(b3.push(5), out_val);
+    tl_blake3_words(tl_push_u64_le(b4.push(5), port_val))
+};
+
+// Strictly O(1), zero heap allocations (`0 -> 0 B` ExpectZero) checkpoint lookup by tick.
+tl_seek_checkpoint_o1(tl: TlTimeline, target_tick: int) -> int =
+    if target_tick < 0 || target_tick >= tl.tick_count {
+        tl_err_invalid_tick()
+    } else {
+        tl.cp_digest_lo[target_tick] else #outOfBounds -> tl_err_invalid_tick()
+    };
+
+tl_step_back_tick(tl: TlTimeline) -> int =
+    if tl.cursor <= 0 || tl.cursor >= tl.tick_count || tl.tick_count <= 0 { tl_err_invalid_tick() } else { tl.cursor - 1 };
+
+tl_step_forward_tick(tl: TlTimeline) -> int =
+    if tl.cursor + 1 >= tl.tick_count || tl.cursor < 0 { tl_err_invalid_tick() } else { tl.cursor + 1 };
+
+tl_verify_port_match(recorded_val: int, observed_val: int) -> int =
+    if recorded_val == observed_val { tl_ok() } else { tl_err_divergent_port() };
+
+// Builds a deterministic `n`-tick timeline fixture with BLAKE3 checkpoints.
+tl_build_fixture_timeline(n: int) -> TlTimeline = {
+    local lp = loop {
+        initial t = 0;
+        initial st = 17;
+        initial ports: [int] = [];
+        initial uhs: [int] = [];
+        initial pidx: [int] = [];
+        initial sts: [int] = [];
+        initial outs: [int] = [];
+        initial dlo: [int] = [];
+        initial dhi: [int] = [];
+        while t < n;
+        local pval = (t * 37 + 11) mod 997;
+        local next_st = (st * 5 + pval + 3) mod 1000003;
+        local out_v = (next_st * 3 + t) mod 1000003;
+        local w = tl_snapshot_blake3(t, 4099, next_st, out_v, pval);
+        ports' = ports.push(pval);
+        uhs' = uhs.push(4099);
+        pidx' = pidx.push(t);
+        sts' = sts.push(next_st);
+        outs' = outs.push(out_v);
+        dlo' = dlo.push(tl_digest_lo60(w));
+        dhi' = dhi.push(tl_digest_hi60(w));
+        st' = next_st;
+        t' = t + 1;
+    };
+    TlTimeline(
+        tick_count: n, cursor: if n > 0 { n - 1 } else { 0 },
+        log_digest_lo: tl_get(lp.dlo, n - 1, 0), log_digest_hi: tl_get(lp.dhi, n - 1, 0),
+        port_inputs: lp.ports, cp_unit_hash: lp.uhs, cp_port_idx: lp.pidx,
+        cp_state: lp.sts, cp_output: lp.outs, cp_digest_lo: lp.dlo, cp_digest_hi: lp.dhi,
+    )
+};

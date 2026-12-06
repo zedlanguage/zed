@@ -1,0 +1,482 @@
+// Time-travel Replay / Seek / StepBack / Continue live-edit debugger engine
+// with unit-DAG dirty-cone reuse and Adapton early cutoff
+// (`zed/tooling/live_debug/replay_edit.zed`).
+
+re_ok() -> int = 0;
+re_err_invalid_tick() -> int = -1;
+re_err_corrupt_log() -> int = -2;
+re_err_divergent_port() -> int = -3;
+re_err_nondet_edit() -> int = -4;
+re_err_cyclic_dag() -> int = -5;
+
+// Pure unit kernel ops: 0=affine, 1=clamp, 2=carry, 3=fold.
+re_op_affine() -> int = 0;
+re_op_clamp() -> int = 1;
+re_op_carry() -> int = 2;
+re_op_fold() -> int = 3;
+
+struct ReUnitGraph {
+    unit_count: int, carry_unit: int,
+    succ_off: [int], succ_dst: [int], pred_off: [int], pred_src: [int],
+    op_kind: [int], param_a: [int], param_b: [int], unit_hash: [int], deterministic: [int],
+}
+
+struct ReSession {
+    ok: bool, err: int, tick_count: int, unit_count: int, init_carry: int, log_checksum: int,
+    port_inputs: [int], tick_carry: [int], tick_out: [int], tick_digest: [int], unit_memo: [int],
+}
+
+struct ReEditRequest {
+    edit_tick: int, edit_unit: int, new_op: int, new_a: int, new_b: int,
+    new_unit_hash: int, edit_is_deterministic: bool,
+}
+
+struct ReReplayOutcome {
+    ok: bool, err: int, session: ReSession,
+    reused_checkpoints: int, reused_unit_evals: int,
+    recomputed_unit_evals: int, early_cutoffs: int, dirty_cone_size: int,
+}
+
+struct ReTickStep {
+    carry: int, old_prev_carry: int, out_val: int, digest: int, memo: [int],
+    reused_cp: int, reused_u: int, recomp_u: int, cutoffs: int,
+}
+
+local re_mod_p() -> int[1..] = 1000003;
+
+re_get(xs: [int], i: int, dflt: int) -> int =
+    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
+
+re_set(xs: [int], i: int, v: int) -> [int] =
+    if i < 0 || i >= xs.len { xs } else { xs.set(i, v) else #outOfBounds -> xs };
+
+local re_fill(n: int, v: int) -> [int] = loop {
+    initial i = 0;
+    initial out: [int] = [];
+    while i < n;
+    out' = out.push(v);
+    i' = i + 1;
+}.out;
+
+local re_mix(acc: int, x: int) -> int = {
+    local m = bitXor(abs(acc * 1315423911 + 2654435761), abs(x + 999983));
+    bitAnd(bitXor(m, shr(m, 13)), 1073741823)
+};
+
+re_compute_log_checksum(ports: [int]) -> int = loop {
+    initial i = 0;
+    initial h = 216613626;
+    while i < ports.len;
+    h' = re_mix(h, re_get(ports, i, 0) + i * 17);
+    i' = i + 1;
+}.h;
+
+// --- 1. Iterative O(V + E) Graph Validator (Acyclicity & Determinism) ---
+
+re_validate_graph(g: ReUnitGraph) -> int = {
+    local u_cnt = g.unit_count;
+    local e_cnt = g.succ_dst.len;
+    if u_cnt <= 0 || g.carry_unit < 0 || g.carry_unit >= u_cnt
+        || g.succ_off.len != u_cnt + 1 || g.pred_off.len != u_cnt + 1
+        || g.pred_src.len != e_cnt
+        || g.op_kind.len != u_cnt || g.param_a.len != u_cnt || g.param_b.len != u_cnt
+        || g.unit_hash.len != u_cnt || g.deterministic.len != u_cnt
+        || re_get(g.succ_off, 0, -1) != 0 || re_get(g.succ_off, u_cnt, -1) != e_cnt
+        || re_get(g.pred_off, 0, -1) != 0 || re_get(g.pred_off, u_cnt, -1) != e_cnt
+    {
+        re_err_cyclic_dag()
+    } else {
+        // Strictly O(V + E) single-pass CSR validator: determinism, op bounds, monotonic offsets,
+        // strict-ascending acyclic succ_dst, and exact 1-to-1 transpose via pcur cursors.
+        local lp = loop {
+            initial u = 0; initial e = 0; initial prev = 0; initial pcur = g.pred_off; initial err = re_ok();
+            while err == re_ok() && u < u_cnt;
+            local op_u = re_get(g.op_kind, u, -1);
+            local s0 = re_get(g.succ_off, u, -1); local s1 = re_get(g.succ_off, u + 1, -1);
+            local p0 = re_get(g.pred_off, u, -1); local p1 = re_get(g.pred_off, u + 1, -1);
+            local v_err = if re_get(g.deterministic, u, 0) != 1 {
+                re_err_nondet_edit()
+            } else if op_u < 0 || op_u > 3 || s0 < 0 || s1 < s0 || s1 > e_cnt
+                || p0 < 0 || p1 < p0 || p1 > e_cnt
+            { re_err_cyclic_dag() } else { re_ok() };
+            local has_edge = v_err == re_ok() && e < s1;
+            local dst = if has_edge { re_get(g.succ_dst, e, -1) } else { -1 };
+            local ok_dst = has_edge && dst > prev && dst < u_cnt;
+            local cur = if ok_dst { re_get(pcur, dst, -1) } else { -1 };
+            local lim = if ok_dst { re_get(g.pred_off, dst + 1, -1) } else { -1 };
+            local ok_tr = ok_dst && cur >= 0 && cur < lim && re_get(g.pred_src, cur, -1) == u;
+            pcur' = if ok_tr { re_set(pcur, dst, cur + 1) } else { pcur };
+            err' = if v_err != re_ok() { v_err } else if has_edge && !ok_tr { re_err_cyclic_dag() } else { re_ok() };
+            prev' = if has_edge { dst } else { u + 1 };
+            e' = if has_edge { e + 1 } else { e };
+            u' = if has_edge { u } else { u + 1 };
+        };
+        if lp.err != re_ok() { lp.err } else {
+            local all_matched = loop {
+                initial v = 0; initial ok = true; while ok && v < u_cnt;
+                ok' = re_get(lp.pcur, v, -1) == re_get(g.pred_off, v + 1, -2);
+                v' = v + 1;
+            }.ok;
+            if all_matched { re_ok() } else { re_err_cyclic_dag() }
+        }
+    }
+};
+
+// --- 2. Pure Unit Evaluation & Dirty-Cone BFS ---
+
+local re_eval_unit(op: int, pa: int, pb: int, pred_sum: int, port_in: int, prev_carry: int) -> int =
+    if op == re_op_affine() { abs(pred_sum * pa + port_in + pb) mod re_mod_p() }
+    else if op == re_op_clamp() {
+        local raw = pred_sum + port_in + pa;
+        if raw > pb { pb } else if raw < 0 { 0 } else { raw }
+    } else if op == re_op_carry() { abs(prev_carry * pa + pred_sum + pb) mod re_mod_p() }
+    else { bitXor(abs(pred_sum + pa), abs(port_in + pb)) mod re_mod_p() };
+
+local re_apply_edit_to_graph(g: ReUnitGraph, req: ReEditRequest) -> ReUnitGraph =
+    ReUnitGraph(
+        unit_count: g.unit_count, carry_unit: g.carry_unit,
+        succ_off: g.succ_off, succ_dst: g.succ_dst, pred_off: g.pred_off, pred_src: g.pred_src,
+        op_kind: re_set(g.op_kind, req.edit_unit, req.new_op),
+        param_a: re_set(g.param_a, req.edit_unit, req.new_a),
+        param_b: re_set(g.param_b, req.edit_unit, req.new_b),
+        unit_hash: re_set(g.unit_hash, req.edit_unit, req.new_unit_hash),
+        deterministic: g.deterministic,
+    );
+
+re_compute_dirty_cone(g: ReUnitGraph, seed_unit: int) -> [int] = {
+    local dirty0 = re_set(re_fill(g.unit_count, 0), seed_unit, 1);
+    loop {
+        initial head = 0;
+        initial q = [seed_unit];
+        initial dirty = dirty0;
+        while head < q.len;
+        local u = re_get(q, head, 0);
+        local s0 = re_get(g.succ_off, u, 0);
+        local s1 = re_get(g.succ_off, u + 1, 0);
+        local step = loop {
+            initial e = s0;
+            initial q_cur = q;
+            initial d_cur = dirty;
+            while e < s1;
+            local dst = re_get(g.succ_dst, e, 0);
+            local seen = re_get(d_cur, dst, 1);
+            q_cur' = if seen == 0 { q_cur.push(dst) } else { q_cur };
+            d_cur' = if seen == 0 { re_set(d_cur, dst, 1) } else { d_cur };
+            e' = e + 1;
+        };
+        q' = step.q_cur;
+        dirty' = step.d_cur;
+        head' = head + 1;
+    }.dirty
+};
+
+local re_empty_session(err: int) -> ReSession = {
+    local empty: [int] = [];
+    ReSession(
+        ok: false, err: err, tick_count: 0, unit_count: 0, init_carry: 0, log_checksum: 0,
+        port_inputs: empty, tick_carry: empty, tick_out: empty, tick_digest: empty, unit_memo: empty,
+    )
+};
+
+// --- 3. Fresh From-Scratch Reference Execution ---
+
+local re_run_fresh_core(
+    g_old: ReUnitGraph, g_new: ReUnitGraph, ports: [int], init_carry: int, switch_tick: int,
+) -> ReSession = {
+    local t_cnt = ports.len;
+    local u_cnt = g_old.unit_count;
+    local lp = loop {
+        initial t = 0;
+        initial carry = init_carry;
+        initial t_carry: [int] = [];
+        initial t_out: [int] = [];
+        initial t_dig: [int] = [];
+        initial memo: [int] = [];
+        while t < t_cnt;
+        local active = if t < switch_tick { g_old } else { g_new };
+        local p_in = re_get(ports, t, 0);
+        local ustep = loop {
+            initial u = 0;
+            initial vals: [int] = [];
+            initial m_cur = memo;
+            initial dig = re_mix(t + 1, p_in);
+            while u < u_cnt;
+            local p0 = re_get(active.pred_off, u, 0);
+            local p1 = re_get(active.pred_off, u + 1, 0);
+            local psum = loop {
+                initial e = p0;
+                initial s = 0;
+                while e < p1;
+                s' = s + re_get(vals, re_get(active.pred_src, e, 0), 0);
+                e' = e + 1;
+            }.s;
+            local uv = re_eval_unit(
+                re_get(active.op_kind, u, 0), re_get(active.param_a, u, 1),
+                re_get(active.param_b, u, 0), psum, p_in, carry,
+            );
+            vals' = vals.push(uv);
+            m_cur' = m_cur.push(uv);
+            dig' = re_mix(dig, uv + u * 31);
+            u' = u + 1;
+        };
+        local next_c = re_get(ustep.vals, g_old.carry_unit, 0);
+        t_carry' = t_carry.push(next_c);
+        t_out' = t_out.push(re_get(ustep.vals, u_cnt - 1, 0));
+        t_dig' = t_dig.push(re_mix(ustep.dig, next_c));
+        memo' = ustep.m_cur;
+        carry' = next_c;
+        t' = t + 1;
+    };
+    ReSession(
+        ok: true, err: re_ok(), tick_count: t_cnt, unit_count: u_cnt, init_carry: init_carry,
+        log_checksum: re_compute_log_checksum(ports), port_inputs: ports,
+        tick_carry: lp.t_carry, tick_out: lp.t_out, tick_digest: lp.t_dig, unit_memo: lp.memo,
+    )
+};
+
+re_run_fresh(g: ReUnitGraph, ports: [int], init_carry: int) -> ReSession = {
+    local v = re_validate_graph(g);
+    if v != re_ok() { re_empty_session(v) } else { re_run_fresh_core(g, g, ports, init_carry, ports.len) }
+};
+
+re_run_fresh_with_edit(g: ReUnitGraph, ports: [int], init_carry: int, req: ReEditRequest) -> ReSession = {
+    local v = re_validate_graph(g);
+    if v != re_ok() {
+        re_empty_session(v)
+    } else if !req.edit_is_deterministic {
+        re_empty_session(re_err_nondet_edit())
+    } else if req.edit_tick < 0 || req.edit_tick >= ports.len || req.edit_unit < 0 || req.edit_unit >= g.unit_count || req.new_op < 0 || req.new_op > 3 {
+        re_empty_session(re_err_invalid_tick())
+    } else {
+        re_run_fresh_core(g, re_apply_edit_to_graph(g, req), ports, init_carry, req.edit_tick)
+    }
+};
+
+// --- 4. Live-Edit Replay/Continue with Checkpoint Reuse & Adapton Early Cutoff ---
+
+local re_step_tick_reuse(
+    sess: ReSession, memo: [int], t: int, u_cnt: int, rcp: int, ru: int, rc: int, ec: int,
+) -> ReTickStep = {
+    local base = t * u_cnt;
+    local cp_copy = loop {
+        initial u = 0;
+        initial m_cur = memo;
+        while u < u_cnt;
+        m_cur' = m_cur.push(re_get(sess.unit_memo, base + u, 0));
+        u' = u + 1;
+    }.m_cur;
+    local oc = re_get(sess.tick_carry, t, 0);
+    ReTickStep(
+        carry: oc, old_prev_carry: oc, out_val: re_get(sess.tick_out, t, 0),
+        digest: re_get(sess.tick_digest, t, 0), memo: cp_copy,
+        reused_cp: rcp + 1, reused_u: ru + u_cnt, recomp_u: rc, cutoffs: ec,
+    )
+};
+
+local re_step_tick_dirty(
+    g_new: ReUnitGraph, sess: ReSession, cone: [int], req: ReEditRequest,
+    memo: [int], t: int, p_in: int, carry: int, old_prev_carry: int,
+    rcp: int, ru0: int, rc0: int, ec0: int,
+) -> ReTickStep = {
+    local u_cnt = g_new.unit_count;
+    local base = t * u_cnt;
+    local carry_changed = carry != old_prev_carry;
+    local ustep = loop {
+        initial u = 0;
+        initial vals: [int] = [];
+        initial chg: [int] = [];
+        initial m_cur = memo;
+        initial dig = re_mix(t + 1, p_in);
+        initial ru = ru0;
+        initial rc = rc0;
+        initial ec = ec0;
+        while u < u_cnt;
+        local old_uv = re_get(sess.unit_memo, base + u, 0);
+        local op_u = re_get(g_new.op_kind, u, 0);
+        local p0 = re_get(g_new.pred_off, u, 0);
+        local p1 = re_get(g_new.pred_off, u + 1, 0);
+        local pchk = loop {
+            initial e = p0;
+            initial s = 0;
+            initial any_c = false;
+            while e < p1;
+            local src = re_get(g_new.pred_src, e, 0);
+            s' = s + re_get(vals, src, 0);
+            any_c' = any_c || re_get(chg, src, 0) == 1;
+            e' = e + 1;
+        };
+        local needs_eval = u == req.edit_unit || pchk.any_c || (op_u == re_op_carry() && carry_changed);
+        local in_cone = re_get(cone, u, 0) == 1;
+        local nv = if needs_eval {
+            re_eval_unit(op_u, re_get(g_new.param_a, u, 1), re_get(g_new.param_b, u, 0), pchk.s, p_in, carry)
+        } else {
+            old_uv
+        };
+        local same = nv == old_uv;
+        vals' = vals.push(nv);
+        chg' = chg.push(if needs_eval && !same { 1 } else { 0 });
+        m_cur' = m_cur.push(nv);
+        dig' = re_mix(dig, nv + u * 31);
+        ru' = if !needs_eval { ru + 1 } else { ru };
+        rc' = if needs_eval { rc + 1 } else { rc };
+        ec' = if (!needs_eval && in_cone && u != req.edit_unit) || (needs_eval && same) { ec + 1 } else { ec };
+        u' = u + 1;
+    };
+    local next_c = re_get(ustep.vals, g_new.carry_unit, 0);
+    ReTickStep(
+        carry: next_c, old_prev_carry: re_get(sess.tick_carry, t, 0),
+        out_val: re_get(ustep.vals, u_cnt - 1, 0), digest: re_mix(ustep.dig, next_c),
+        memo: ustep.m_cur, reused_cp: rcp, reused_u: ustep.ru, recomp_u: ustep.rc, cutoffs: ustep.ec,
+    )
+};
+
+local re_fail_outcome(err: int) -> ReReplayOutcome =
+    ReReplayOutcome(
+        ok: false, err: err, session: re_empty_session(err),
+        reused_checkpoints: 0, reused_unit_evals: 0, recomputed_unit_evals: 0, early_cutoffs: 0, dirty_cone_size: 0,
+    );
+
+re_replay_continue(
+    g: ReUnitGraph, sess: ReSession, observed_ports: [int], req: ReEditRequest,
+) -> ReReplayOutcome = {
+    local v = re_validate_graph(g);
+    if v != re_ok() {
+        re_fail_outcome(v)
+    } else if !sess.ok || sess.unit_count != g.unit_count
+        || sess.port_inputs.len != sess.tick_count || sess.tick_carry.len != sess.tick_count
+        || sess.tick_out.len != sess.tick_count || sess.tick_digest.len != sess.tick_count
+        || sess.unit_memo.len != sess.tick_count * g.unit_count
+        || sess.log_checksum != re_compute_log_checksum(sess.port_inputs)
+    {
+        re_fail_outcome(re_err_corrupt_log())
+    } else if !req.edit_is_deterministic {
+        re_fail_outcome(re_err_nondet_edit())
+    } else if req.edit_tick < 0 || req.edit_tick >= sess.tick_count
+        || req.edit_unit < 0 || req.edit_unit >= g.unit_count || req.new_op < 0 || req.new_op > 3
+    {
+        re_fail_outcome(re_err_invalid_tick())
+    } else if observed_ports.len != sess.tick_count {
+        re_fail_outcome(re_err_divergent_port())
+    } else {
+        local port_ok = loop {
+            initial t = 0;
+            initial ok = true;
+            while ok && t < sess.tick_count;
+            ok' = re_get(observed_ports, t, 0) == re_get(sess.port_inputs, t, -1);
+            t' = t + 1;
+        }.ok;
+        if !port_ok {
+            re_fail_outcome(re_err_divergent_port())
+        } else {
+            local g_new = re_apply_edit_to_graph(g, req);
+            local cone = re_compute_dirty_cone(g, req.edit_unit);
+            local cone_sz = loop {
+                initial i = 0;
+                initial c = 0;
+                while i < g.unit_count;
+                c' = c + re_get(cone, i, 0);
+                i' = i + 1;
+            }.c;
+            local u_cnt = g.unit_count;
+            local lp = loop {
+                initial t = 0;
+                initial carry = sess.init_carry;
+                initial old_prev_carry = sess.init_carry;
+                initial t_carry: [int] = [];
+                initial t_out: [int] = [];
+                initial t_dig: [int] = [];
+                initial memo: [int] = [];
+                initial reused_cp = 0;
+                initial reused_u = 0;
+                initial recomp_u = 0;
+                initial cutoffs = 0;
+                while t < sess.tick_count;
+                local ts = if t < req.edit_tick {
+                    re_step_tick_reuse(sess, memo, t, u_cnt, reused_cp, reused_u, recomp_u, cutoffs)
+                } else {
+                    re_step_tick_dirty(
+                        g_new, sess, cone, req, memo, t, re_get(observed_ports, t, 0),
+                        carry, old_prev_carry, reused_cp, reused_u, recomp_u, cutoffs,
+                    )
+                };
+                t_carry' = t_carry.push(ts.carry);
+                t_out' = t_out.push(ts.out_val);
+                t_dig' = t_dig.push(ts.digest);
+                memo' = ts.memo;
+                carry' = ts.carry;
+                old_prev_carry' = ts.old_prev_carry;
+                reused_cp' = ts.reused_cp;
+                reused_u' = ts.reused_u;
+                recomp_u' = ts.recomp_u;
+                cutoffs' = ts.cutoffs;
+                t' = t + 1;
+            };
+            ReReplayOutcome(
+                ok: true, err: re_ok(),
+                session: ReSession(
+                    ok: true, err: re_ok(), tick_count: sess.tick_count, unit_count: u_cnt,
+                    init_carry: sess.init_carry, log_checksum: sess.log_checksum,
+                    port_inputs: sess.port_inputs, tick_carry: lp.t_carry, tick_out: lp.t_out,
+                    tick_digest: lp.t_dig, unit_memo: lp.memo,
+                ),
+                reused_checkpoints: lp.reused_cp, reused_unit_evals: lp.reused_u,
+                recomputed_unit_evals: lp.recomp_u, early_cutoffs: lp.cutoffs, dirty_cone_size: cone_sz,
+            )
+        }
+    }
+};
+
+re_sessions_equal(a: ReSession, b: ReSession) -> bool =
+    if !a.ok || !b.ok || a.tick_count != b.tick_count || a.unit_count != b.unit_count
+        || a.log_checksum != b.log_checksum || a.unit_memo.len != b.unit_memo.len
+    { false } else {
+        local t_eq = loop {
+            initial t = 0; initial eq = true; while eq && t < a.tick_count;
+            eq' = re_get(a.tick_carry, t, -1) == re_get(b.tick_carry, t, -2)
+                && re_get(a.tick_out, t, -1) == re_get(b.tick_out, t, -2)
+                && re_get(a.tick_digest, t, -1) == re_get(b.tick_digest, t, -2);
+            t' = t + 1;
+        }.eq;
+        if !t_eq { false } else {
+            loop {
+                initial i = 0; initial eq = true; while eq && i < a.unit_memo.len;
+                eq' = re_get(a.unit_memo, i, -1) == re_get(b.unit_memo, i, -2);
+                i' = i + 1;
+            }.eq
+        }
+    };
+
+// Standard 6-unit reactive pipeline DAG with two parallel branches.
+re_default_pipeline_graph() -> ReUnitGraph =
+    ReUnitGraph(
+        unit_count: 6, carry_unit: 5,
+        succ_off: [0, 2, 3, 4, 5, 6, 6], succ_dst: [1, 3, 2, 4, 4, 5],
+        pred_off: [0, 0, 1, 2, 3, 5, 6], pred_src: [0, 1, 0, 2, 3, 4],
+        op_kind: [0, 1, 0, 3, 0, 2], param_a: [2, 5, 3, 11, 1, 2],
+        param_b: [7, 50, 13, 19, 5, 3], unit_hash: [1001, 1002, 1003, 1004, 1005, 1006],
+        deterministic: [1, 1, 1, 1, 1, 1],
+    );
+
+// O(N) scaling driver: full timeline build + midpoint live-edit Replay/Continue.
+bench_replay_continue_linear(n_ticks: int) -> int = {
+    local g = re_default_pipeline_graph();
+    local ports = loop {
+        initial t = 0;
+        initial out: [int] = [];
+        while t < n_ticks;
+        out' = out.push((t * 29 + 13) mod 251);
+        t' = t + 1;
+    }.out;
+    local base = re_run_fresh(g, ports, 11);
+    local req = ReEditRequest(
+        edit_tick: n_ticks div 2, edit_unit: 2, new_op: re_op_affine(),
+        new_a: 5, new_b: 17, new_unit_hash: 9003, edit_is_deterministic: true,
+    );
+    local res = re_replay_continue(g, base, ports, req);
+    if res.ok {
+        res.reused_checkpoints + res.reused_unit_evals + res.recomputed_unit_evals
+            + (re_get(res.session.tick_digest, n_ticks - 1, 0) mod 1000)
+    } else {
+        -1
+    }
+};

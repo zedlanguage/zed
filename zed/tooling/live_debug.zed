@@ -1,0 +1,128 @@
+// Unified Live-Debug Facade: schema contract, ZEDRLOG1/Continue 3-tier compatibility
+// classifier, canonical failure-atom & exit-code mapping, and RFC-8259 live-debug
+// session envelope combining Replay/Continue, KeyPath provenance, and `--debug-nan-origin`
+// (`zed/tooling/live_debug.zed`).
+
+live_debug_schema_version() -> Utf8String = "zed.live_debug.v1";
+live_debug_replay_magic() -> Utf8String = "ZEDRLOG1";
+
+// Canonical CLI exit codes (`0` pass, `1` replay/parity divergence, `2` invalid input/corrupt log).
+ld_exit_ok() -> int = 0;
+ld_exit_divergence() -> int = 1;
+ld_exit_invalid() -> int = 2;
+
+// Three-tier live-edit Continue compatibility classification matching
+// crates/zed-driver/src/port_replay.rs::classify_continue_tier.
+ld_tier_exact_reuse() -> int = 0;
+ld_tier_recompute_downstream() -> int = 1;
+ld_tier_requires_migration() -> int = 2;
+
+ld_classify_continue_tier(
+    old_upstream_hash: int,
+    new_upstream_hash: int,
+    old_schema_hash: int,
+    new_schema_hash: int,
+) -> int =
+    if old_schema_hash != new_schema_hash {
+        ld_tier_requires_migration()
+    } else if old_upstream_hash != new_upstream_hash {
+        ld_tier_recompute_downstream()
+    } else {
+        ld_tier_exact_reuse()
+    };
+
+ld_continue_tier_name(tier: int) -> Utf8String = match tier {
+    0 -> "exact-reuse",
+    1 -> "recompute-downstream",
+    2 -> "requires-migration",
+    _ -> "unknown",
+};
+
+// Canonical failure atom labels for live-debug diagnostics.
+ld_failure_atom_name(code: int) -> Utf8String = match code {
+    0 -> "#ok",
+    -1 -> "#invalidTick",
+    -2 -> "#corruptReplayLog",
+    -3 -> "#divergentPortReplay",
+    -4 -> "#nonDeterministicEdit",
+    -5 -> "#cyclicProvenance",
+    _ -> "#unknown",
+};
+
+ld_exit_code_for_status(code: int) -> int =
+    if code == 0 {
+        ld_exit_ok()
+    } else if code == -3 {
+        ld_exit_divergence()
+    } else {
+        ld_exit_invalid()
+    };
+
+// Debug-mode contract check (`P13(2)`): debug instrumentation must never alter release bits.
+ld_verify_release_bit_invariance(
+    release_hi: int,
+    release_lo: int,
+    debug_hi: int,
+    debug_lo: int,
+) -> bool = release_hi == debug_hi && release_lo == debug_lo;
+
+local ld_digit(d: int) -> Utf8String = match d {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
+    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
+};
+
+local ld_int_str(n: int) -> Utf8String =
+    if n == 0 {
+        "0"
+    } else {
+        local neg = n < 0;
+        local an = if neg { 0 - n } else { n };
+        local s = loop {
+            initial x = an;
+            initial out = "";
+            while x > 0;
+            out' = ld_digit(x mod 10) ++ out;
+            x' = x div 10;
+        }.out;
+        if neg { "-" ++ s } else { s }
+    };
+
+// Combines Replay/Continue telemetry, KeyPath provenance JSON, and `--debug-nan-origin`
+// attribution JSON into one strict RFC-8259 session document.
+ld_session_envelope_json(
+    replay_ok: bool,
+    err_code: int,
+    continue_tier: int,
+    reused_checkpoints: int,
+    early_cutoffs: int,
+    provenance_json: Utf8String,
+    nan_origin_json: Utf8String,
+) -> Utf8String =
+    "{\"schema\":\"" ++ live_debug_schema_version()
+        ++ "\",\"replay_format\":\"" ++ live_debug_replay_magic()
+        ++ "\",\"ok\":" ++ (if replay_ok { "true" } else { "false" })
+        ++ ",\"status_atom\":\"" ++ ld_failure_atom_name(err_code)
+        ++ "\",\"exit_code\":" ++ ld_int_str(ld_exit_code_for_status(err_code))
+        ++ ",\"continue_tier\":\"" ++ ld_continue_tier_name(continue_tier)
+        ++ "\",\"reused_checkpoints\":" ++ ld_int_str(reused_checkpoints)
+        ++ ",\"early_cutoffs\":" ++ ld_int_str(early_cutoffs)
+        ++ ",\"provenance\":" ++ provenance_json
+        ++ ",\"nan_origin\":" ++ nan_origin_json ++ "}";
+
+live_debug_facade_self_check() -> int = {
+    local t0 = ld_classify_continue_tier(100, 100, 200, 200);
+    local t1 = ld_classify_continue_tier(100, 101, 200, 200);
+    local t2 = ld_classify_continue_tier(100, 100, 200, 201);
+    local inv = ld_verify_release_bit_invariance(2146959360, 0, 2146959360, 0);
+    local js = ld_session_envelope_json(true, 0, t1, 4, 2, "{}", "null");
+    if t0 == 0 && t1 == 1 && t2 == 2 && inv
+        && ld_exit_code_for_status(0) == 0
+        && ld_exit_code_for_status(-3) == 1
+        && ld_exit_code_for_status(-2) == 2
+        && len(js) > 80
+    {
+        len(js)
+    } else {
+        -1
+    }
+};
