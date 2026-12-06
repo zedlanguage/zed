@@ -127,4 +127,31 @@ While `zed-syntax::format` defines the lossless, trivia-free AST canonical form 
 1. **Leading comments and `///` doc blocks** stay attached directly above their target declaration, statement, or match arm at the target's canonical indentation level.
 2. **Trailing end-of-line comments** (`// note`) stay on the same line as the statement or comma-separated item they follow, separated by two spaces when inline.
 3. **Comment content** is preserved verbatim (never reflowing doc-comment prose or altering code fences inside `///` blocks).
-4. **Fixed-point guarantee:** Running `zedc fmt` twice on any syntactically valid Zed source file with comments **MUST** produce byte-for-byte identical output on the second pass (`fmt(fmt(src)) == fmt(src)`).
+4. **Fixed-point guarantee:** Running `zedc --format` / `zedc fmt` twice on any syntactically valid Zed source file with comments **MUST** produce byte-for-byte identical output on the second pass (`fmt(fmt(src)) == fmt(src)`).
+
+---
+
+## 6. Opinionated Non-Configurable Layout (`zedc --format` / `zedc fmt`)
+
+Zed's formatter is **strictly non-configurable** (zero style knobs, `.fmt.toml` files, or per-project formatting dialects, following `gofmt`, `elm-format`, `gleam format`, and `zig fmt`). Every layout rule synthesizes cross-language readability and minimal-diff best practices (`rustfmt`, `gofmt`, `Prettier`, `Black`, `Gleam`, `Elm`):
+
+1. **100-column Wadler–Lindig optimal line breaking:** Every group (parameter list, argument list, tuple, array, record, struct fields, match arms, method chain, binary chain) measures its flattened single-line width; if the group fits within **100 columns** and contains no embedded comment or hard newline, it stays on one line; otherwise it breaks consistently across all items in that group.
+2. **Diff-clean trailing commas:** Multi-line comma-separated lists (parameters, arguments, tuples, arrays, records, struct fields, match arms, `test` rows) **always** include a trailing comma on the final item so adding or reordering lines produces a 1-line diff; single-line lists **never** emit a trailing comma (except mandatory 1-tuples `(a,)`).
+3. **Blank-line & whitespace hygiene:** Strictly 2-space indentation, LF (`\n`) endings, single trailing `\n` at EOF, zero trailing horizontal whitespace; top-level declarations are separated by one blank line; inside blocks, an author's single blank line separating logical paragraphs is preserved, while `>= 2` consecutive blank lines collapse to 1.
+4. **Fluent method chains:** Method/pipeline chains (`xs.filter(p).map(f).fold(0, g)`) stay inline when `<= 100` columns; when broken, each `.method(...)` aligns on its own line indented `+2` spaces from the receiver.
+5. **Leading-operator alignment on wrapped chains:** Multi-line binary/boolean chains (`&&`, `||`, `&&&`, `|||`, `+`, `++`, `|`) place the operator at the start of each continuation line indented `+2` spaces so the connective structure is immediately scannable without chasing ragged line endings.
+6. **No fragile vertical column alignment:** Assignment `=`, type `:`, and match `->` are never padded to align vertically across sibling lines (avoiding unrelated multi-line diff churn when one identifier changes length).
+
+---
+
+## 7. Source-Tree Traversal, Fail-Closed AST-Equality Verification & Atomic Overwrite
+
+`zedc --format <path>` (and its equivalent subcommand `zedc fmt <path>`) accepts either a **single `.zed` file** or a **directory (source tree)**:
+
+1. **Deterministic tree walk:** When `<path>` is a directory, `zedc --format` recursively discovers all `*.zed` files in canonical lexicographic path order, skipping hidden directories (e.g. `.git/`) and build artifact directories (`build/`, `target/`). Passing `--check` verifies formatting without writing and exits non-zero if any file would change.
+2. **Fail-closed structural AST equality check (normative safety invariant):** Before modifying any file on disk, the formatter **MUST** re-parse the formatted output into a fresh `(AstArena, Interner)` and prove **exact structural AST equality** against the original parsed AST (`ast_eq_ignoring_spans_and_trivia(orig_ast, new_ast) == true`):
+   - Compares every declaration, statement, expression, pattern, type, annotation, operator, binder, literal value, and interned symbol spelling across the entire module.
+   - Ignores solely whitespace, recalculated byte/line spans, and comment trivia.
+   - If re-parsing produces any syntax error or any structural AST difference, formatting **aborts fail-closed** with a non-zero error and **never touches the original file**.
+3. **Atomic temp-file move replacement:** Only after AST equality succeeds (and the formatted bytes differ from disk) does `zedc --format` write the verified output to a unique sibling temporary file in the same directory, flush/sync it, and atomically replace the target via OS `rename(2)` (`atomic_write_file`) — preserving file mode and guaranteeing zero truncated or half-written files on crash or interruption.
+
