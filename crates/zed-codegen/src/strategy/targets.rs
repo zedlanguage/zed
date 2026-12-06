@@ -7,6 +7,7 @@
 use zed_hash::Hasher;
 
 use super::profiles::target_profile;
+use super::spec_policy::{SpeculationPolicy, hash_speculation};
 
 /// Calibrated minimum parallel fork-quantum threshold in microseconds
 /// (`design/05-05 §3.5`: amortizes heartbeat promotion and sync by `>= 100x`).
@@ -366,6 +367,8 @@ pub struct TargetProfile {
     pub tau_fork_us: u32,
     /// Sub-DAG coarsening and fork admission policy.
     pub coarsen: CoarsenPolicy,
+    /// Speculative-branch (`JoinMode::SpeculativeSelect`) admission policy (`design/05-05 §3.5(3)`).
+    pub speculation: SpeculationPolicy,
     /// Algebraic and I/O complexity-floor policy.
     pub complexity_floor: ComplexityFloorPolicy,
     /// Exhaustive per-carrier lowering hooks.
@@ -449,6 +452,7 @@ pub fn manifest_digest() -> [u8; 32] {
         ]);
         h.write_u32(p.tau_fork_us);
         hash_coarsen(&mut h, p.coarsen);
+        hash_speculation(&mut h, p.speculation);
         for carrier in ALL_CARRIERS {
             hash_support(&mut h, p.hooks.support_for(carrier));
         }

@@ -7,6 +7,7 @@ use thiserror::Error;
 use zed_hash::Hasher;
 
 use super::catalog::{LoweringPassId, LoweringPhase, pass_descriptor};
+use super::spec_policy::validate_speculation_policy;
 use super::targets::{
     LowerSupport, MAX_COLLECTION_LOG2, MIN_TAU_FORK_US, NumericCarrier, SchedulerModel, TargetKind,
     TargetProfile,
@@ -119,6 +120,36 @@ pub enum StrategyValidationError {
         carrier: NumericCarrier,
         /// Static `TargetBlocker` explanation.
         reason: &'static str,
+    },
+    /// Target profile carried an inconsistent [`super::spec_policy::SpeculationPolicy`].
+    #[error("target {target:?} has invalid SpeculationPolicy: {reason}")]
+    InvalidSpeculationPolicy {
+        /// Target kind.
+        target: TargetKind,
+        /// Exact policy violation reason.
+        reason: &'static str,
+    },
+    /// A pure-Zed `R9` backend pass ran out of [`LoweringPhase`] order.
+    #[error("pure-Zed pass #{index} in {phase:?} cannot follow later phase {prev_phase:?}")]
+    IllegalPureZedPhaseOrder {
+        /// Zero-based pass index.
+        index: usize,
+        /// Preceding phase.
+        prev_phase: LoweringPhase,
+        /// Out-of-order phase.
+        phase: LoweringPhase,
+    },
+    /// `@cryptosafe` pure-Zed plan lacked an explicit `CryptosafeDitGuard` pass.
+    #[error("pure-Zed @cryptosafe plan on {target:?} requires CryptosafeDitGuard")]
+    MissingPureZedCryptosafeGuard {
+        /// Target kind.
+        target: TargetKind,
+    },
+    /// Pure-Zed `R9` backend plan did not terminate with `DirectObjectEmit`.
+    #[error("pure-Zed plan on {target:?} must terminate with DirectObjectEmit")]
+    MissingPureZedDirectObjectEmit {
+        /// Target kind.
+        target: TargetKind,
     },
 }
 
@@ -259,6 +290,12 @@ pub fn validate_lowering_plan(
     passes: &[LoweringPassId],
     is_cryptosafe: bool,
 ) -> Result<ValidatedLoweringPlan, StrategyValidationError> {
+    if let Err(reason) = validate_speculation_policy(profile) {
+        return Err(StrategyValidationError::InvalidSpeculationPolicy {
+            target: profile.kind,
+            reason,
+        });
+    }
     if passes.is_empty() {
         return Err(StrategyValidationError::EmptyPipeline);
     }

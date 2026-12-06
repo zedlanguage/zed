@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::spec_policy::{SPEC_DISABLED, SPEC_MULTICORE_CPU};
 use super::targets::{
     BackendKind, CANONICAL_COMPLEXITY_FLOOR, CoarsenPolicy, DitSupport, Fp8Support, LowerSupport,
     MIN_TAU_FORK_US, SchedulerModel, TargetHooks, TargetKind, TargetProfile,
@@ -84,6 +85,7 @@ const PROFILE_X86_AVX2: TargetProfile = TargetProfile {
         min_fork_us: MIN_TAU_FORK_US,
         max_unfold_k: 8,
     },
+    speculation: SPEC_MULTICORE_CPU,
     complexity_floor: CANONICAL_COMPLEXITY_FLOOR,
     hooks: CPU_HOOKS,
 };
@@ -110,6 +112,7 @@ const PROFILE_X86_AVX512: TargetProfile = TargetProfile {
         min_fork_us: MIN_TAU_FORK_US,
         max_unfold_k: 8,
     },
+    speculation: SPEC_MULTICORE_CPU,
     complexity_floor: CANONICAL_COMPLEXITY_FLOOR,
     hooks: CPU_HOOKS,
 };
@@ -136,6 +139,7 @@ const PROFILE_ARM64_NEON: TargetProfile = TargetProfile {
         min_fork_us: MIN_TAU_FORK_US,
         max_unfold_k: 8,
     },
+    speculation: SPEC_MULTICORE_CPU,
     complexity_floor: CANONICAL_COMPLEXITY_FLOOR,
     hooks: CPU_HOOKS,
 };
@@ -162,6 +166,7 @@ const PROFILE_ARM64_SVE: TargetProfile = TargetProfile {
         min_fork_us: MIN_TAU_FORK_US,
         max_unfold_k: 8,
     },
+    speculation: SPEC_MULTICORE_CPU,
     complexity_floor: CANONICAL_COMPLEXITY_FLOOR,
     hooks: CPU_HOOKS,
 };
@@ -185,6 +190,7 @@ const PROFILE_WASM_SIMD128: TargetProfile = TargetProfile {
     scheduler: SchedulerModel::SerialCooperative,
     tau_fork_us: 60,
     coarsen: CoarsenPolicy::SerialInlineOnly,
+    speculation: SPEC_DISABLED,
     complexity_floor: CANONICAL_COMPLEXITY_FLOOR,
     hooks: CPU_HOOKS,
 };
@@ -208,6 +214,7 @@ const PROFILE_WASM_SCALAR: TargetProfile = TargetProfile {
     scheduler: SchedulerModel::SerialCooperative,
     tau_fork_us: 60,
     coarsen: CoarsenPolicy::SerialInlineOnly,
+    speculation: SPEC_DISABLED,
     complexity_floor: CANONICAL_COMPLEXITY_FLOOR,
     hooks: WASM_SCALAR_HOOKS,
 };
@@ -231,6 +238,7 @@ const PROFILE_MCU_CORTEX_M: TargetProfile = TargetProfile {
     scheduler: SchedulerModel::SerialCooperative,
     tau_fork_us: 100,
     coarsen: CoarsenPolicy::SerialInlineOnly,
+    speculation: SPEC_DISABLED,
     complexity_floor: CANONICAL_COMPLEXITY_FLOOR,
     hooks: MCU_HOOKS,
 };
@@ -254,6 +262,7 @@ const PROFILE_MCU_RV32IM: TargetProfile = TargetProfile {
     scheduler: SchedulerModel::SerialCooperative,
     tau_fork_us: 100,
     coarsen: CoarsenPolicy::SerialInlineOnly,
+    speculation: SPEC_DISABLED,
     complexity_floor: CANONICAL_COMPLEXITY_FLOOR,
     hooks: MCU_HOOKS,
 };
@@ -277,6 +286,7 @@ const PROFILE_HDL_VERILOG: TargetProfile = TargetProfile {
     scheduler: SchedulerModel::StaticClockedPipeline,
     tau_fork_us: 100,
     coarsen: CoarsenPolicy::StaticClockedSdf,
+    speculation: SPEC_DISABLED,
     complexity_floor: CANONICAL_COMPLEXITY_FLOOR,
     hooks: HDL_HOOKS,
 };
@@ -303,6 +313,7 @@ const PROFILE_GPU_CUDA: TargetProfile = TargetProfile {
         min_fork_us: 50,
         warp_width: 32,
     },
+    speculation: SPEC_DISABLED,
     complexity_floor: CANONICAL_COMPLEXITY_FLOOR,
     hooks: GPU_FP64_HOOKS,
 };
@@ -329,6 +340,7 @@ const PROFILE_GPU_ROCM: TargetProfile = TargetProfile {
         min_fork_us: 50,
         warp_width: 64,
     },
+    speculation: SPEC_DISABLED,
     complexity_floor: CANONICAL_COMPLEXITY_FLOOR,
     hooks: GPU_FP64_HOOKS,
 };
@@ -355,6 +367,7 @@ const PROFILE_GPU_METAL: TargetProfile = TargetProfile {
         min_fork_us: 50,
         warp_width: 32,
     },
+    speculation: SPEC_DISABLED,
     complexity_floor: CANONICAL_COMPLEXITY_FLOOR,
     hooks: METAL_HOOKS,
 };

@@ -8,6 +8,8 @@
 pub mod catalog;
 mod catalog_data;
 mod profiles;
+pub mod pure_zed;
+pub mod spec_policy;
 pub mod targets;
 pub mod validate;
 
@@ -18,6 +20,16 @@ pub use catalog::{
 };
 pub use catalog_data::{construct_lowering, pass_descriptor};
 pub use profiles::target_profile;
+pub use pure_zed::{
+    ALL_PURE_ZED_PASSES, PURE_ZED_PLAN_DOMAIN, PureZedPassDescriptor, PureZedPassId,
+    ValidatedPureZedPlan, pure_zed_cryptosafe_pipeline, pure_zed_default_pipeline,
+    pure_zed_pass_descriptor, validate_pure_zed_custom_plan, validate_pure_zed_plan,
+};
+pub use spec_policy::{
+    DEFAULT_MAX_SPEC_ARMS, DEFAULT_SPEC_MEM_HEADROOM_PCT, MAX_SPEC_MEM_HEADROOM_PCT, SPEC_DISABLED,
+    SPEC_MULTICORE_CPU, SpeculationPolicy, SpeculativeRejectReason, SpeculativeSelectCandidate,
+    evaluate_speculative_select, supports_speculative_select, validate_speculation_policy,
+};
 pub use targets::{
     ALL_TARGETS, BackendKind, CANONICAL_COMPLEXITY_FLOOR, CoarsenPolicy, ComplexityFloorPolicy,
     DitSupport, Fp8Support, LowerSupport, MAX_COLLECTION_LOG2, MIN_TAU_FORK_US, NumericCarrier,
