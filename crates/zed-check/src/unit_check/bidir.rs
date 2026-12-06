@@ -8,6 +8,7 @@ use zed_domains::units::GradedUnit;
 use zed_domains::units_affine::{CmpKind, ConstNumericVal, NumericKind};
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
+use zed_num::Rat;
 use zed_span::Span;
 
 use super::convert::{CheckedComparison, CheckedConversion, CheckedRescale, check_arg_rescale};
@@ -264,6 +265,8 @@ pub struct CheckedUnitExpr {
     pub conversions: Vec<(UnitExprId, CheckedConversion)>,
     /// Compiled exact cross-unit comparison plans recorded.
     pub comparisons: Vec<(UnitExprId, CheckedComparison)>,
+    /// Exact rational scale factors recorded for affine point binary operations (`§4.10`).
+    pub point_scales: Vec<(UnitExprId, Rat)>,
     /// Polymorphic call instantiations recorded.
     pub poly_calls: Vec<(UnitExprId, InstantiatedCall)>,
     /// Compile-time `::units` metadata strings recorded.

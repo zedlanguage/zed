@@ -20,8 +20,8 @@ use zed_check::order_facet::{
     check_typed_unit_order_cap,
 };
 use zed_check::taint::{
-    E_TAINT_PARAM_VIOLATION, E_TAINT_SINK_VIOLATION, TaintLabelId, check_typed_unit_taint,
-    publish_taint_summaries_into_effects,
+    E_TAINT_PARAM_VIOLATION, E_TAINT_SINK_VIOLATION, TaintLabelId, TaintSinkKind, TaintSinkRule,
+    check_typed_unit_taint, publish_taint_summaries_into_effects,
 };
 use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_intern::Interner;
@@ -700,5 +700,84 @@ top_sorted = [3, 1, 2].sort();
         "expected E_ORDER_JOIN_CONFLICT from caller_before_top_bind: {:?}",
         table.diags
     );
+    Ok(())
+}
+
+#[test]
+fn r6_r1_u3_ufcs_param_bounds_ufcs_sinks_and_unlisted_labels() -> TestRes {
+    let src = r#"
+exec_safe(q: Utf8String with taint(#clean)) -> Utf8String = q;
+id_str(s: Utf8String) -> Utf8String = s;
+
+bad_ufcs_param(u: Utf8String with taint(#untrusted)) -> Utf8String = u.exec_safe();
+good_ufcs_param() -> Utf8String = "ok".exec_safe();
+
+bad_ufcs_sink(u: Utf8String with taint(#untrusted)) -> Utf8String = u.sqlQuery();
+bad_ufcs_sink_with_arg(u: Utf8String with taint(#untrusted)) -> Utf8String = u.sqlQuery("p");
+good_ufcs_sink_bound(u: Utf8String with taint(#untrusted)) -> Utf8String = "SELECT $1".sqlQuery(u);
+bad_ufcs_sink_labeled(u: Utf8String with taint(#untrusted)) -> Utf8String = "SELECT $1".sqlQuery(sql: u);
+
+bad_handle_zero_arg(u: Utf8String with taint(#untrusted)) -> Utf8String = u.query();
+good_handle_reordered(db: int, u: Utf8String with taint(#untrusted)) -> Utf8String =
+    db.query(params: u, sql: "SELECT 1");
+bad_handle_reordered(db: int, u: Utf8String with taint(#untrusted)) -> Utf8String =
+    db.query(params: "p", sql: u);
+
+bad_label_sql(u: Utf8String with taint(#untrusted)) -> Utf8String = sqlQuery(stmt: u);
+bad_label_spawn(u: Utf8String with taint(#untrusted)) -> int = spawn(args: [u, "--flag"]);
+good_label_spawn(u: Utf8String with taint(#untrusted)) -> int = spawn(args: ["/bin/ls", u]);
+good_label_spawn_env(u: Utf8String with taint(#untrusted)) -> int = spawn(env: u, argv: ["/bin/ls"]);
+good_label_html_data(u: Utf8String with taint(#untrusted)) -> Utf8String =
+    renderHtml(data: u, template: "<p/>");
+good_label_regex_subj(u: Utf8String with taint(#untrusted)) -> Utf8String =
+    compileRegex(subject: u, pattern: "[0-9]+");
+
+wrap_ufcs_outer(x: Utf8String) -> Utf8String {
+    local g = () -> x.id_str();
+    sqlQuery(g())
+}
+call_wrap_ufcs_outer(u: Utf8String with taint(#untrusted)) -> Utf8String = wrap_ufcs_outer(u);
+"#;
+    let bundle = check_src(src);
+    let table = check_typed_unit_taint(
+        &bundle.parsed.arena,
+        &bundle.parsed.top_decls,
+        &bundle.resolved,
+        &bundle.typed,
+        &bundle.interner,
+    );
+    let codes = diag_codes(&table.diags);
+    let param_errs = codes
+        .iter()
+        .filter(|&&c| c == E_TAINT_PARAM_VIOLATION)
+        .count();
+    let sink_errs = codes
+        .iter()
+        .filter(|&&c| c == E_TAINT_SINK_VIOLATION)
+        .count();
+    // 2 param violations: `bad_ufcs_param` (declared bound on slot 0) + `call_wrap_ufcs_outer` (outer-owner UFCS sink demand).
+    assert_eq!(
+        param_errs, 2,
+        "expected 2 E_TAINT_PARAM_VIOLATIONs, got {param_errs}: {:?}",
+        table.diags
+    );
+    // 7 sink violations: bad_ufcs_sink, bad_ufcs_sink_with_arg, bad_ufcs_sink_labeled,
+    // bad_handle_zero_arg, bad_handle_reordered, bad_label_sql, bad_label_spawn.
+    assert_eq!(
+        sink_errs, 7,
+        "expected 7 E_TAINT_SINK_VIOLATIONs, got {sink_errs}: {:?}",
+        table.diags
+    );
+    let custom = TaintSinkRule {
+        name: "customEval".to_owned(),
+        kind: TaintSinkKind::Custom,
+        clean_arg_slots: vec![0],
+        clean_arg_labels: vec!["code".to_owned()],
+        check_first_array_elem: false,
+        allow_method_call: true,
+    };
+    assert!(custom.demands_clean_arg(0, Some("unlisted")));
+    assert!(!custom.demands_clean_arg(1, Some("unlisted")));
+    assert!(custom.demands_clean_arg(1, Some("code")));
     Ok(())
 }

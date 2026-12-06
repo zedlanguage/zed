@@ -7,7 +7,7 @@
 use std::error::Error;
 
 use zed_check::{
-    CheckConfig, ExternalEffects, PortDirection, analyze_unit_effects,
+    CheckConfig, E_EMPTY_BLOCK_VALUE, ExternalEffects, PortDirection, analyze_unit_effects,
     check_module_source_with_config, standard_prelude_with_collections,
 };
 use zed_intern::Interner;
@@ -591,5 +591,86 @@ call_mut_pure(c: Counter) -> int {
         let d = def_by_name(&parsed, &resolved, &interner, name)?;
         assert_eq!(typed.def_effects(d), exp, "effect mismatch for {name}");
     }
+    Ok(())
+}
+
+#[test]
+fn r6_r1_u11_indexed_def_decl_and_stmt_reject_empty_block_in_value_keys_and_boundaries() -> TestRes
+{
+    let bad_cases = [
+        // Top-level `Decl::IndexedDef` value (`print`, push, `if`, `match`, `for`, user empty fn),
+        // key domain, point key, boundary value, boundary key:
+        "a[i in 0..<5] = { m.stdout <- 1; };",
+        "a[i in 0..<5] = { print(\"hi\"); };",
+        "log_it() { m.stdout <- 1; }\na[i in 0..<5] = { log_it(); };",
+        "ov_log(x: int) { m.stdout <- x; }\nov_log(x: Utf8String) { m.stdout <- x; }\na[i in 0..<5] = { ov_log(i); };",
+        "a[i in 0..<5] = if true { m.stdout <- 1; } else { m.stdout <- 2; };",
+        "a[i in 0..<5] = match i { _ -> { m.stdout <- 1; } };",
+        "a[i in 0..<5] = for j in 0..<2 { m.stdout <- j; };",
+        "a[i in { m.stdout <- 1; }] = i;",
+        "a[{ m.stdout <- 1; }] = 1;",
+        "a[i in 0..<3] = i with a[0] = { m.stdout <- 1; };",
+        "a[i in 0..<3] = i with a[{ m.stdout <- 1; }] = 0;",
+        // Function-local `Stmt::IndexedDef` value, key domain, boundary value, boundary key:
+        "f() -> int { a[i in 0..<5] = { m.stdout <- 1; }; 0 }",
+        "f() -> int { a[i in { m.stdout <- 1; }] = i; 0 }",
+        "f() -> int { a[i in 0..<3] = i with a[0] = { m.stdout <- 1; }; 0 }",
+        "f() -> int { a[i in 0..<3] = i with a[{ m.stdout <- 1; }] = 0; 0 }",
+    ];
+    for src in bad_cases {
+        let mut interner = Interner::new();
+        let (parsed, _resolved, typed) = check_module_source_with_config(
+            FileId(0),
+            src,
+            &mut interner,
+            CheckConfig::UNIFORM_BLOCKS,
+        );
+        assert!(
+            parsed.errors.is_empty(),
+            "parse `{src}`: {:?}",
+            parsed.errors
+        );
+        let codes: Vec<&str> = typed
+            .diags
+            .as_slice()
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect();
+        assert!(
+            codes.contains(&E_EMPTY_BLOCK_VALUE),
+            "expected E_EMPTY_BLOCK_VALUE for `{src}`, got {codes:?}"
+        );
+    }
+
+    // Positive controls: well-formed top-level and local `IndexedDef` with value blocks,
+    // exposed-record blocks, annotated bindings, and boundaries pass cleanly.
+    let good_src = r#"
+top_seq[i in 0..<4] = i + 1 with top_seq[-1] = 0;
+top_blk[i in 0..<3] = { local t = i; t + 1 };
+top_rec[i in 0..<3] = { x = i; };
+top_ann[i in 0..<3] = { @doc("k") x = i; };
+top_nested[i in 0..<3] = { sub[j in 0..<2] = i + j; };
+top_local_decl[i in 0..<3] = { @doc("k") local y = i; y + 1 };
+use_local() -> int {
+  local local_seq[i in 0..<4] = i * 2 with local_seq[-1] = 1;
+  local_seq[2]
+}
+use_form2() {
+  exposed_seq[i in 0..<4] = i * 2 with exposed_seq[-1] = 1;
+}
+"#;
+    let mut interner = Interner::new();
+    let (parsed, _resolved, typed) = check_module_source_with_config(
+        FileId(0),
+        good_src,
+        &mut interner,
+        CheckConfig::UNIFORM_BLOCKS,
+    );
+    assert!(parsed.errors.is_empty(), "parse: {:?}", parsed.errors);
+    assert!(
+        !typed.has_errors(),
+        "unexpected errors on valid IndexedDef: {:?}",
+        typed.diags
+    );
     Ok(())
 }

@@ -4,10 +4,11 @@
 
 use std::error::Error;
 
-use zed_domains::units::{Unit, UnitRegistry, build_prelude_registry};
+use zed_domains::units::{Unit, UnitDef, UnitRegistry, build_prelude_registry};
 use zed_domains::units_affine::{
-    AffineTransform, ConversionTransform, LogTransform, NumericKind, UnitsAffineError,
-    plan_explicit_conversion, rat_to_f32_exact, rat_to_f64_exact,
+    AffinePointOp, AffineTransform, CmpKind, ConversionTransform, LogTransform, NumericKind,
+    PointOpOutcome, UnitsAffineError, check_point_op, plan_explicit_conversion, rat_to_f32_exact,
+    rat_to_f64_exact,
 };
 use zed_intern::Interner;
 use zed_num::{Int, Rat};
@@ -272,5 +273,102 @@ fn log_space_conversion_and_bit_cap_hardening() -> TestRes {
     )?;
     assert_within_1_ulp_f64(cap64, 2200.0 / 3.0);
     assert!((cap32 - (2200.0_f32 / 3.0_f32)).abs() <= 1e-4);
+    Ok(())
+}
+
+#[test]
+fn r6_r1_u4_affine_point_op_preserves_exact_scale_factors() -> TestRes {
+    let mut env = RegEnv::new()?;
+    let mut def_f = UnitDef::derived("°F", "K");
+    def_f.factor = Rat::new(Int::from(5), Int::from(9))?;
+    def_f.offset = Rat::new(Int::from(45_967), Int::from(180))?;
+    env.reg.register_def(def_f)?;
+    env.reg.ensure_expanded(&mut env.int)?;
+
+    let deg_f = env.u("°F")?;
+    let deg_c = env.u("°C")?;
+    let kelvin = env.u("K")?;
+    let nine_fifths = Rat::new(Int::from(9), Int::from(5))?;
+    let five_ninths = Rat::new(Int::from(5), Int::from(9))?;
+
+    assert_eq!(
+        check_point_op(
+            &env.reg,
+            &env.int,
+            AffinePointOp::Add,
+            &deg_f,
+            Some(&kelvin)
+        )?,
+        PointOpOutcome {
+            result_unit: deg_f.clone(),
+            scale: nine_fifths.clone(),
+        }
+    );
+    assert_eq!(
+        check_point_op(
+            &env.reg,
+            &env.int,
+            AffinePointOp::Add,
+            &kelvin,
+            Some(&deg_f)
+        )?,
+        PointOpOutcome {
+            result_unit: deg_f.clone(),
+            scale: nine_fifths.clone(),
+        }
+    );
+    assert_eq!(
+        check_point_op(
+            &env.reg,
+            &env.int,
+            AffinePointOp::Sub,
+            &deg_f,
+            Some(&kelvin)
+        )?,
+        PointOpOutcome {
+            result_unit: deg_f.clone(),
+            scale: nine_fifths,
+        }
+    );
+    assert_eq!(
+        check_point_op(&env.reg, &env.int, AffinePointOp::Sub, &deg_f, Some(&deg_f))?,
+        PointOpOutcome {
+            result_unit: kelvin.clone(),
+            scale: five_ninths,
+        }
+    );
+    assert_eq!(
+        check_point_op(
+            &env.reg,
+            &env.int,
+            AffinePointOp::MinMax,
+            &deg_f,
+            Some(&deg_f)
+        )?,
+        PointOpOutcome {
+            result_unit: deg_f.clone(),
+            scale: Rat::one(),
+        }
+    );
+    assert_eq!(
+        check_point_op(
+            &env.reg,
+            &env.int,
+            AffinePointOp::Cmp(CmpKind::Eq),
+            &deg_c,
+            Some(&deg_f),
+        )?,
+        PointOpOutcome {
+            result_unit: Unit::one(),
+            scale: Rat::one(),
+        }
+    );
+    assert_eq!(
+        check_point_op(&env.reg, &env.int, AffinePointOp::Sub, &deg_c, Some(&deg_c))?,
+        PointOpOutcome {
+            result_unit: kelvin,
+            scale: Rat::one(),
+        }
+    );
     Ok(())
 }

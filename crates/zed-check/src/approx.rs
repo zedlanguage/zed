@@ -82,6 +82,8 @@ pub const E_APPROX_NON_NUMERIC: &str = "E_APPROX_NON_NUMERIC";
 pub const E_APPROX_IMPURE: &str = "E_APPROX_IMPURE";
 /// `@approx` function declaring a strict (`#exact` / `#ieee` / `inexact(false)`) return.
 pub const E_APPROX_STRICT_CONFLICT: &str = "E_APPROX_STRICT_CONFLICT";
+/// `@approx` budget could not be statically verified while `verify_budgets` is enabled.
+pub const E_APPROX_UNVERIFIED_BUDGET: &str = "E_APPROX_UNVERIFIED_BUDGET";
 /// `prefer:` format cannot meet the stated budget (falls back to the strict carrier).
 pub const W_APPROX_PREFER_UNSATISFIABLE: &str = "W_APPROX_PREFER_UNSATISFIABLE";
 /// Declaration-level budget could not be lowered for static verification.

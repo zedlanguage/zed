@@ -35,6 +35,7 @@ pub(super) struct Owner {
     pub(super) name: String,
     pub(super) decl: DeclId,
     pub(super) is_method: bool,
+    pub(super) is_callable: bool,
     pub(super) params: Vec<Param>,
     pub(super) ret_ty: Option<AstTypeId>,
     pub(super) body: ExprId,
@@ -179,6 +180,7 @@ impl Checker<'_> {
                     name: self.interner.resolve(*name).unwrap_or("fn").to_owned(),
                     decl: outer,
                     is_method: matches!(self.ast.decl(did), Some(Decl::Method { .. })),
+                    is_callable: true,
                     params: params.clone(),
                     ret_ty: *ret_ty,
                     body: *body,
@@ -195,21 +197,56 @@ impl Checker<'_> {
                     self.stack.extend(p.default.map(|d| Work::Expr(d, fctx)));
                 }
             }
-            Some(Decl::Bind { value, .. } | Decl::Expr(value) | Decl::IndexedDef { value, .. }) => {
-                self.process_annot_list(kind, &approx, ctx, *value);
-                self.stack.push(Work::Expr(*value, ctx));
+            Some(Decl::Bind { ty, value, .. }) => {
+                let dctx = self.top_owner_ctx(outer, did, *value, *ty, ctx);
+                self.process_annot_list(kind, &approx, dctx, *value);
+                self.stack.push(Work::Expr(*value, dctx));
+            }
+            Some(Decl::Expr(value) | Decl::IndexedDef { value, .. }) => {
+                let dctx = self.top_owner_ctx(outer, did, *value, None, ctx);
+                self.process_annot_list(kind, &approx, dctx, *value);
+                self.stack.push(Work::Expr(*value, dctx));
             }
             Some(Decl::Push { target, value }) => {
-                self.process_annot_list(kind, &approx, ctx, *value);
-                self.stack.push(Work::Expr(*value, ctx));
+                let dctx = self.top_owner_ctx(outer, did, *value, None, ctx);
+                self.process_annot_list(kind, &approx, dctx, *value);
+                self.stack.push(Work::Expr(*value, dctx));
                 self.stack
-                    .extend(target.keys.iter().map(|&k| Work::Expr(k, ctx)));
+                    .extend(target.keys.iter().map(|&k| Work::Expr(k, dctx)));
             }
             _ => {
                 for a in approx {
                     self.reject_target(kind, a, ctx);
                 }
             }
+        }
+    }
+
+    fn top_owner_ctx(
+        &mut self,
+        outer: DeclId,
+        did: DeclId,
+        value: ExprId,
+        ret_ty: Option<AstTypeId>,
+        ctx: Ctx,
+    ) -> Ctx {
+        if ctx.owner.is_some() {
+            return ctx;
+        }
+        self.owners.push(Owner {
+            name: "<top>".to_owned(),
+            decl: outer,
+            is_method: false,
+            is_callable: false,
+            params: Vec::new(),
+            ret_ty,
+            body: value,
+            def: self.resolved.decl_def(did),
+            decl_span: self.ast.decl_span(outer).unwrap_or_else(Span::synthetic),
+        });
+        Ctx {
+            in_cs: ctx.in_cs,
+            owner: Some(self.owners.len() - 1),
         }
     }
 

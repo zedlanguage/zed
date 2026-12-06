@@ -8,7 +8,7 @@ use zed_domains::{Bound, CanonFloat, FloatInterval};
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_num::Rat;
-use zed_resolve::{DefId, ResolvedUnit};
+use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, BinOp, DeclId, Expr, ExprId, Param, UnaryOp};
 use zed_types::{FloatDomain, TypeId, TypeNode};
@@ -120,7 +120,7 @@ pub(super) fn verify_expr_direct(
     typed: &TypedUnit,
     interner: &Interner,
     owner_name: &str,
-    owner_def: DefId,
+    owner_def: Option<DefId>,
     is_method: bool,
     params: &[Param],
     target: ExprId,
@@ -128,16 +128,16 @@ pub(super) fn verify_expr_direct(
     spec: &ApproxAnnotSpec,
     diags: &mut zed_diag::DiagBag,
 ) -> BudgetVerdict {
-    if matches!(
-        carrier,
-        NumericCarrier::Exact | NumericCarrier::Fixed { .. }
-    ) {
-        return BudgetVerdict::NotChecked;
-    }
-    let Some(TypeNode::Fn {
+    let param_tys: &[TypeId] = if params.is_empty() && !is_method {
+        &[]
+    } else if let Some(TypeNode::Fn {
         params: param_tys, ..
-    }) = typed.def_type(owner_def).and_then(|t| typed.arena.get(t))
-    else {
+    }) = owner_def
+        .and_then(|d| typed.def_type(d))
+        .and_then(|t| typed.arena.get(t))
+    {
+        param_tys
+    } else {
         return BudgetVerdict::NotChecked;
     };
     let eb_spec = ApproxSpec {
@@ -181,6 +181,7 @@ struct LowerCtx<'a> {
     carrier: NumericCarrier,
     params: FastHashMap<SymId, (usize, TypeId, Span)>,
     recv_ty: Option<TypeId>,
+    next_idx: usize,
     env: FastHashMap<SymId, u32>,
     this_node: Option<u32>,
     nodes: Vec<LoweredNode>,
@@ -226,6 +227,7 @@ fn lower_expr_dag(
         carrier,
         params: param_map,
         recv_ty,
+        next_idx: params.len() + offset,
         env: FastHashMap::default(),
         this_node: None,
         nodes: Vec::new(),
@@ -286,8 +288,8 @@ impl LowerCtx<'_> {
                     _ => Err(unsupported(sp, "non-finite constant")),
                 }
             }
-            Expr::This => self.lower_input(None, sp),
-            Expr::Name(sym) => self.lower_input(Some(*sym), sp),
+            Expr::This => self.lower_input(eid, None, sp),
+            Expr::Name(sym) => self.lower_input(eid, Some(*sym), sp),
             Expr::Unary { op, operand } => {
                 self.stack.push(Step::Un(*op));
                 self.stack.push(Step::Eval(*operand));
@@ -304,35 +306,45 @@ impl LowerCtx<'_> {
         }
     }
 
-    fn lower_input(&mut self, sym: Option<SymId>, sp: Span) -> Result<(), ErrorBoundRefusal> {
+    fn lower_input(
+        &mut self,
+        eid: ExprId,
+        sym: Option<SymId>,
+        sp: Span,
+    ) -> Result<(), ErrorBoundRefusal> {
         if let Some(cached) = sym.map_or(self.this_node, |s| self.env.get(&s).copied()) {
             self.vals.push(cached);
             return Ok(());
         }
         let (idx, tid, pname, psp) = match sym {
-            None => {
-                let Some(tid) = self.recv_ty else {
-                    return Err(unsupported(sp, "receiver outside method"));
-                };
-                (0usize, tid, "this", sp)
-            }
+            None => (
+                0usize,
+                self.recv_ty
+                    .ok_or_else(|| unsupported(sp, "receiver outside method"))?,
+                "this",
+                sp,
+            ),
             Some(s) => {
-                let Some(&(idx, tid, psp)) = self.params.get(&s) else {
+                if let Some(&(idx, tid, psp)) = self.params.get(&s) {
+                    (idx, tid, self.interner.resolve(s).unwrap_or("param"), psp)
+                } else if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(eid)
+                    && let Some(tid) = self.typed.def_type(*d)
+                {
+                    let idx = self.next_idx;
+                    self.next_idx += 1;
+                    (idx, tid, self.interner.resolve(s).unwrap_or("var"), sp)
+                } else {
                     return Err(unsupported(sp, "non-parameter reference"));
-                };
-                (idx, tid, self.interner.resolve(s).unwrap_or("param"), psp)
+                }
             }
         };
         let domain = param_bound(self.typed, tid, pname, psp)?;
-        let id = push_node(
-            &mut self.nodes,
-            LoweredOp::Input {
-                index: u32::try_from(idx).unwrap_or(u32::MAX),
-                name: pname.to_owned(),
-                domain,
-            },
-            self.carrier,
-        );
+        let op = LoweredOp::Input {
+            index: u32::try_from(idx).unwrap_or(u32::MAX),
+            name: pname.to_owned(),
+            domain,
+        };
+        let id = push_node(&mut self.nodes, op, self.carrier);
         match sym {
             None => self.this_node = Some(id),
             Some(s) => {

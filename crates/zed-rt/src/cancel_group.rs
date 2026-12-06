@@ -19,7 +19,7 @@
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::cancel_group_par::LaneDispatchState;
 pub use crate::cancel_group_par::{
@@ -30,6 +30,7 @@ use crate::heartbeat::WorkerCtx;
 const PRIO_MANDATORY: u8 = 0;
 const PRIO_SPECULATIVE: u8 = 1;
 const WINNER_PENDING: usize = usize::MAX;
+const INITIAL_COMPACT_THRESHOLD: usize = 64;
 
 #[inline]
 pub(crate) fn lock_unpoison<T>(mu: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -113,10 +114,41 @@ pub enum ParBoolOutcome<E> {
 }
 
 #[derive(Debug)]
+struct ChildrenList {
+    entries: Vec<Weak<CancelNode>>,
+    compact_threshold: usize,
+}
+
+impl ChildrenList {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            compact_threshold: INITIAL_COMPACT_THRESHOLD,
+        }
+    }
+
+    fn push_and_compact(&mut self, child: Weak<CancelNode>) {
+        if self.entries.len() >= self.compact_threshold {
+            self.entries.retain(|w| w.strong_count() > 0);
+            let next = self
+                .entries
+                .len()
+                .saturating_mul(2)
+                .max(INITIAL_COMPACT_THRESHOLD);
+            self.compact_threshold = next;
+            if self.entries.capacity() > next.saturating_mul(4) {
+                self.entries.shrink_to(next.saturating_mul(2));
+            }
+        }
+        self.entries.push(child);
+    }
+}
+
+#[derive(Debug)]
 struct CancelNode {
     cancelled: AtomicBool,
     priority: AtomicU8,
-    children: Mutex<Vec<Arc<CancelNode>>>,
+    children: Mutex<ChildrenList>,
 }
 
 impl CancelNode {
@@ -124,7 +156,7 @@ impl CancelNode {
         Arc::new(Self {
             cancelled: AtomicBool::new(cancelled),
             priority: AtomicU8::new(priority.to_u8()),
-            children: Mutex::new(Vec::new()),
+            children: Mutex::new(ChildrenList::new()),
         })
     }
 }
@@ -177,12 +209,19 @@ impl CancelToken {
         let child = CancelNode::new(priority, already);
         {
             let mut kids = lock_unpoison(&self.node.children);
-            kids.push(Arc::clone(&child));
+            kids.push_and_compact(Arc::downgrade(&child));
         }
         if self.node.cancelled.load(Ordering::Acquire) {
             child.cancelled.store(true, Ordering::Release);
         }
         Self { node: child }
+    }
+
+    /// Returns the current number of weak child slots tracked by this token
+    /// (bounded to `O(live_children)` via amortized `O(1)` lazy compaction).
+    #[must_use]
+    pub fn tracked_children_len(&self) -> usize {
+        lock_unpoison(&self.node.children).entries.len()
     }
 
     /// Returns `true` iff this token (or any ancestor) has been cancelled.
@@ -217,14 +256,22 @@ impl CancelToken {
         let mut stack: Vec<Arc<CancelNode>> = Vec::new();
         {
             let kids = lock_unpoison(&self.node.children);
-            stack.extend(kids.iter().cloned());
+            for w in &kids.entries {
+                if let Some(c) = w.upgrade() {
+                    stack.push(c);
+                }
+            }
         }
         while let Some(cur) = stack.pop() {
             if cur.cancelled.swap(true, Ordering::AcqRel) {
                 continue;
             }
             let kids = lock_unpoison(&cur.children);
-            stack.extend(kids.iter().cloned());
+            for w in &kids.entries {
+                if let Some(c) = w.upgrade() {
+                    stack.push(c);
+                }
+            }
         }
     }
 
@@ -237,12 +284,20 @@ impl CancelToken {
         let mut stack: Vec<Arc<CancelNode>> = Vec::new();
         {
             let kids = lock_unpoison(&self.node.children);
-            stack.extend(kids.iter().cloned());
+            for w in &kids.entries {
+                if let Some(c) = w.upgrade() {
+                    stack.push(c);
+                }
+            }
         }
         while let Some(cur) = stack.pop() {
             cur.priority.store(PRIO_MANDATORY, Ordering::Release);
             let kids = lock_unpoison(&cur.children);
-            stack.extend(kids.iter().cloned());
+            for w in &kids.entries {
+                if let Some(c) = w.upgrade() {
+                    stack.push(c);
+                }
+            }
         }
         prev == PRIO_SPECULATIVE
     }

@@ -68,7 +68,7 @@ impl Env {
         plan_cross_unit_cmp(&self.reg, &self.int, l, r, lk, rk, None, op)
     }
     fn pt(&self, op: AffinePointOp, a: &Unit, b: Option<&Unit>) -> Result<Unit, UnitsAffineError> {
-        check_point_op(&self.reg, &self.int, op, a, b)
+        check_point_op(&self.reg, &self.int, op, a, b).map(|o| o.result_unit)
     }
     fn base(&self, u: &Unit) -> String {
         print_canonical_base_form(u, &self.reg, &self.int)

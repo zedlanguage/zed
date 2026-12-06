@@ -4,8 +4,10 @@
 #![forbid(unsafe_code)]
 
 use zed_diag::{DiagDoc, RepairOption, RepairSafety};
-use zed_domains::units::{LogBase, Unit, UnitOp, check_unit_op};
-use zed_domains::units_affine::{AffinePointOp, LogUnitOp, check_log_op, check_point_op};
+use zed_domains::units::{LogBase, Unit, UnitForm, UnitOp, check_unit_op};
+use zed_domains::units_affine::{
+    AffinePointOp, LogUnitOp, NumericKind, PointOpOutcome, check_log_op, check_point_op,
+};
 use zed_intern::Interner;
 use zed_num::{Int, Rat};
 use zed_span::Span;
@@ -13,7 +15,18 @@ use zed_span::Span;
 use super::convert::affine_error_to_diag;
 use super::model::{AssumedFlagOp, QuantityType, UnitOrigin, propagate_assumed_flag};
 use super::ops::{BinaryUnitOp, const_val_as_rat, make_derived_qty};
-use super::{E_UNIT_MISMATCH, UnitCheckEnv};
+use super::{E_UNIT_LOSSY_INT_SCALE, E_UNIT_MISMATCH, UnitCheckEnv};
+
+/// Checked binary physical-unit operation carrying the resulting [`QuantityType`]
+/// plus the exact rational scale factor when an affine point operation requires
+/// delta/difference rescaling (`§4.10`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedBinaryOp {
+    /// Derived result quantity type.
+    pub ty: QuantityType,
+    /// Exact rational scale factor for affine point operations (`None` for non-point ops).
+    pub point_scale: Option<Rat>,
+}
 
 /// Checks one binary physical-unit operator (`§4.1`, `§4.6`, `§4.8`, `§4.10`, `§4.12`).
 pub fn check_binary_op(
@@ -24,6 +37,18 @@ pub fn check_binary_op(
     interner: &Interner,
     span: Span,
 ) -> Result<QuantityType, Box<DiagDoc>> {
+    check_binary_op_plan(env, op, lhs, rhs, interner, span).map(|checked| checked.ty)
+}
+
+/// Checks one binary physical-unit operator and surfaces any affine point scale factor (`§4.10`).
+pub fn check_binary_op_plan(
+    env: &UnitCheckEnv,
+    op: BinaryUnitOp,
+    lhs: &QuantityType,
+    rhs: &QuantityType,
+    interner: &Interner,
+    span: Span,
+) -> Result<CheckedBinaryOp, Box<DiagDoc>> {
     if !matches!(op, BinaryUnitOp::Pow | BinaryUnitOp::Shift) && lhs.numeric != rhs.numeric {
         return Err(Box::new(DiagDoc::error(
             E_UNIT_MISMATCH,
@@ -36,20 +61,33 @@ pub fn check_binary_op(
         )));
     }
     if lhs.is_unitless() && rhs.is_unitless() {
-        if op == BinaryUnitOp::Atan2 {
+        let ty = if op == BinaryUnitOp::Atan2 {
             let rad = Unit::axis(env.prelude_ids().radian, None);
-            return Ok(QuantityType::strict(lhs.numeric, rad, UnitOrigin::Derived));
-        }
-        return Ok(QuantityType::unitless(lhs.numeric));
+            QuantityType::strict(lhs.numeric, rad, UnitOrigin::Derived)
+        } else {
+            QuantityType::unitless(lhs.numeric)
+        };
+        return Ok(CheckedBinaryOp {
+            ty,
+            point_scale: None,
+        });
     }
     let (lu, ru, out_assumed) = resolve_binary_operands(op, lhs, rhs);
     if lu.is_point() || ru.is_point() {
         return check_point_binary(env, op, lhs, &lu, &ru, out_assumed, interner, span);
     }
     if lu.is_log() || ru.is_log() {
-        return check_log_binary(env, op, lhs, rhs, &lu, &ru, interner, span);
+        let ty = check_log_binary(env, op, lhs, rhs, &lu, &ru, interner, span)?;
+        return Ok(CheckedBinaryOp {
+            ty,
+            point_scale: None,
+        });
     }
-    check_linear_binary(env, op, lhs, rhs, &lu, &ru, out_assumed, interner, span)
+    let ty = check_linear_binary(env, op, lhs, rhs, &lu, &ru, out_assumed, interner, span)?;
+    Ok(CheckedBinaryOp {
+        ty,
+        point_scale: None,
+    })
 }
 
 fn resolve_binary_operands(
@@ -101,7 +139,7 @@ fn check_point_binary(
     out_assumed: bool,
     interner: &Interner,
     span: Span,
-) -> Result<QuantityType, Box<DiagDoc>> {
+) -> Result<CheckedBinaryOp, Box<DiagDoc>> {
     let pt_op = match op {
         BinaryUnitOp::Add => AffinePointOp::Add,
         BinaryUnitOp::Sub => AffinePointOp::Sub,
@@ -110,7 +148,7 @@ fn check_point_binary(
         BinaryUnitOp::Pow => AffinePointOp::Pow,
         _ => AffinePointOp::Mul,
     };
-    let res = check_point_op(env.registry(), interner, pt_op, lu, Some(ru)).map_err(|e| {
+    let outcome = check_point_op(env.registry(), interner, pt_op, lu, Some(ru)).map_err(|e| {
         Box::new(affine_error_to_diag(
             E_UNIT_MISMATCH,
             env,
@@ -119,8 +157,61 @@ fn check_point_binary(
             span,
         ))
     })?;
-    let keep_assumed = out_assumed && res.is_point();
-    Ok(make_derived_qty(lhs.numeric, res, keep_assumed))
+    if lhs.numeric == NumericKind::Int && !outcome.scale.is_integer() {
+        return Err(Box::new(lossy_int_point_scale_diag(
+            env, lu, ru, &outcome, interner, span,
+        )));
+    }
+    let keep_assumed = out_assumed && outcome.result_unit.is_point();
+    let ty = make_derived_qty(lhs.numeric, outcome.result_unit, keep_assumed);
+    Ok(CheckedBinaryOp {
+        ty,
+        point_scale: Some(outcome.scale),
+    })
+}
+
+fn lossy_int_point_scale_diag(
+    env: &UnitCheckEnv,
+    lu: &Unit,
+    ru: &Unit,
+    outcome: &PointOpOutcome,
+    interner: &Interner,
+    span: Span,
+) -> DiagDoc {
+    let l_diag = env.format_unit_diag(lu, interner);
+    let r_diag = env.format_unit_diag(ru, interner);
+    let mut doc = DiagDoc::error(
+        E_UNIT_LOSSY_INT_SCALE,
+        span,
+        format!(
+            "affine point operation on `int` requires non-integer scale factor `{}` (`{l_diag}` vs `{r_diag}`)",
+            outcome.scale
+        ),
+    )
+    .with_note("use `rat` or `f64` for exact/floating rescaling, or convert explicitly to the underlying linear unit")
+    .with_repair(
+        RepairOption::single(span, "rat(x)", "widen operands to exact `rat`")
+            .with_safety(RepairSafety::BehaviorPreserving),
+    )
+    .with_repair(
+        RepairOption::single(span, "f64(x)", "convert operands to `f64`")
+            .with_safety(RepairSafety::PrecisionOrOrderRelaxing),
+    );
+    let pt = if lu.is_point() { lu } else { ru };
+    if let UnitForm::Point { axis, .. } = pt.form
+        && let Some(res) = env.registry().resolved_by_axis(axis)
+    {
+        let u = env.format_unit_base(&res.underlying_linear, interner);
+        doc = doc.with_repair(
+            RepairOption::single(
+                span,
+                format!("t.to(\"{u}\")"),
+                format!("convert point reading explicitly to `{u}`"),
+            )
+            .with_safety(RepairSafety::BehaviorPreserving),
+        );
+    }
+    doc
 }
 
 #[expect(

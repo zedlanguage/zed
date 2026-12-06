@@ -19,10 +19,12 @@ use std::error::Error;
 use zed_check::approx::{
     ApproxConfig, ApproxReport, BudgetVerdict, E_APPROX_BELOW_ROUNDOFF, E_APPROX_CRYPTOSAFE,
     E_APPROX_NEGATIVE_TOLERANCE, E_APPROX_NON_NUMERIC, E_APPROX_NONFINITE_TOLERANCE,
-    E_APPROX_SECRET_DEPENDENT, E_APPROX_STRATEGY_MISMATCH, E_APPROX_ZERO_TOLERANCE,
-    check_unit_approx_with_config, parse_canonical_float_token,
+    E_APPROX_SECRET_DEPENDENT, E_APPROX_STRATEGY_MISMATCH, E_APPROX_UNVERIFIED_BUDGET,
+    E_APPROX_ZERO_TOLERANCE, check_unit_approx_with_config, parse_canonical_float_token,
 };
-use zed_check::error_bounds::{E_APPROX_BUDGET_EXCEEDED, E_APPROX_UNBOUNDED_INPUT};
+use zed_check::error_bounds::{
+    E_APPROX_BUDGET_EXCEEDED, E_APPROX_SINGULARITY, E_APPROX_UNBOUNDED_INPUT,
+};
 use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_intern::Interner;
 use zed_span::FileId;
@@ -484,5 +486,108 @@ cs_local_fn(x: f64[1.0..=2.0]) -> f64 =
         site_by_owner(&rep, "cs_local_fn").map(|s| s.accepted),
         Some(false)
     );
+    Ok(())
+}
+
+#[test]
+fn r6_r1_u6_top_level_approx_and_fail_closed_unverified_budgets() -> TestRes {
+    // 1. Exact B4 reproducer: top-level `Decl::Bind` referencing unbounded `x` and dividing by `x - x`.
+    let b4_unb = r#"
+x: f64 = 1.0;
+@approx(absErr: 1e-30)
+y: f64 = (x + 1.0) / (x - x);
+"#;
+    let r_unb = run(b4_unb, ApproxConfig::default());
+    assert!(r_unb.has_errors(), "top-level B4 reproducer must fail");
+    assert_eq!(r_unb.sites.len(), 1);
+    assert!(!r_unb.sites[0].accepted);
+    assert_eq!(
+        r_unb.sites[0].budget,
+        BudgetVerdict::Refused(E_APPROX_UNBOUNDED_INPUT)
+    );
+
+    // 2. Bounded top-level `Decl::Bind` singularity (`(bx + 1.0) / (bx - bx)`) -> `E_APPROX_SINGULARITY`.
+    let b4_sing = r#"
+bx: f64[1.0..=1.0] = 1.0;
+@approx(absErr: 1e-30)
+by: f64 = (bx + 1.0) / (bx - bx);
+"#;
+    let r_sing = run(b4_sing, ApproxConfig::default());
+    assert_eq!(
+        r_sing.sites[0].budget,
+        BudgetVerdict::Refused(E_APPROX_SINGULARITY)
+    );
+    assert!(!r_sing.sites[0].accepted);
+
+    // 3. Bounded top-level `Decl::Bind` exceeding budget -> `E_APPROX_BUDGET_EXCEEDED`.
+    let b4_tight = r#"
+tx: f64[-0.5..=0.5] = 0.25;
+@approx(absErr: 1e-30)
+ty: f64 = ((tx + 0.5) * tx - 0.25) * tx + 1.0;
+"#;
+    let r_tight = run(b4_tight, ApproxConfig::default());
+    assert_eq!(
+        r_tight.sites[0].budget,
+        BudgetVerdict::Refused(E_APPROX_BUDGET_EXCEEDED)
+    );
+    assert!(!r_tight.sites[0].accepted);
+
+    // 4. Valid top-level `Decl::Bind`, `Decl::Expr`, `Decl::IndexedDef`, `Decl::Push` verify cleanly.
+    let top_ok = r#"
+bx: f64[0.0..=1.0] = 0.5;
+@approx(absErr: 1e-12)
+good_bind: f64 = bx * bx + 1.0;
+@approx(absErr: 1e-12) (2.0 * 3.0);
+@approx(absErr: 1e-12)
+tbl[i in 0..<2] = 1.0 + 2.0;
+@approx(absErr: 1e-12)
+out_buf[0] <- 1.0 + 2.0;
+"#;
+    let r_ok = run(top_ok, ApproxConfig::default());
+    assert!(!r_ok.has_errors(), "unexpected diags: {:?}", r_ok.diags);
+    assert_eq!(r_ok.sites.len(), 4);
+    for s in &r_ok.sites {
+        assert!(
+            s.accepted && matches!(s.budget, BudgetVerdict::Verified { .. }),
+            "{s:?}"
+        );
+    }
+
+    // 5. Top-level `Decl::Expr` / `Decl::IndexedDef` / `Decl::Push` singularities fail closed.
+    let top_bad = r#"
+@approx(absErr: 1e-12) (1.0 / (1.0 - 1.0));
+@approx(absErr: 1e-12)
+tbl[i in 0..<2] = 1.0 / (1.0 - 1.0);
+@approx(absErr: 1e-12)
+out_buf[0] <- 1.0 / (1.0 - 1.0);
+"#;
+    let r_top_bad = run(top_bad, ApproxConfig::default());
+    assert_eq!(r_top_bad.sites.len(), 3);
+    for s in &r_top_bad.sites {
+        assert!(
+            !s.accepted && s.budget == BudgetVerdict::Refused(E_APPROX_SINGULARITY),
+            "{s:?}"
+        );
+    }
+
+    // 6. Unknown carrier / unlowerable site fails closed with `E_APPROX_UNVERIFIED_BUDGET` when `verify_budgets: true`.
+    let unv_src = r#"
+@approx(absErr: 1e-6)
+unk_top = unknown_ext_var;
+"#;
+    let r_unv = run(unv_src, ApproxConfig::default());
+    assert!(r_unv.has_code(E_APPROX_UNVERIFIED_BUDGET));
+    assert!(!r_unv.sites[0].accepted);
+    assert_eq!(r_unv.sites[0].budget, BudgetVerdict::NotChecked);
+
+    let r_unv_off = run(
+        unv_src,
+        ApproxConfig {
+            verify_budgets: false,
+            check_secret_flows: true,
+        },
+    );
+    assert!(!r_unv_off.has_errors(), "{:?}", r_unv_off.diags);
+    assert!(r_unv_off.sites[0].accepted);
     Ok(())
 }

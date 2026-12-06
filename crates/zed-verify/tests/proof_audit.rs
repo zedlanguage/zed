@@ -772,7 +772,7 @@ fn audit_discharge_fptaylor_cost_trace_artifact(
         {
             let mut a = base_art.clone();
             a.witnesses
-                .push(WitnessBlock::new(WitnessKind::CostCert, c_bytes));
+                .push(WitnessBlock::new(WitnessKind::CostCert, c_bytes.clone()));
             a.witnesses.sort_by_key(|w| w.witness_digest);
             a
         },
@@ -820,6 +820,28 @@ fn audit_discharge_fptaylor_cost_trace_artifact(
         false_accepts,
         verify_proof_artifact_replay_only(&ass_art, &ass_ctx).is_ok(),
         "art_assumed",
+    );
+
+    let cost_art = ZedProofArtifact::build(
+        PROOF_KERNEL_VERSION,
+        vec![(
+            c_subj,
+            ProofCacheKey::new(c_subj, PROOF_KERNEL_VERSION, vec![], vec![]),
+            WitnessBlock::new(WitnessKind::CostCert, c_bytes),
+        )],
+    )?;
+    record(
+        total,
+        false_accepts,
+        verify_proof_artifact_replay_only(&cost_art, &ReplayContext::new()).is_ok(),
+        "art_cost_no_ctx",
+    );
+    let cost_bad_ctx = ReplayContext::new().with_cost_cert_input(c_subj, flip_digest(c_digest));
+    record(
+        total,
+        false_accepts,
+        verify_proof_artifact_replay_only(&cost_art, &cost_bad_ctx).is_ok(),
+        "art_cost_bad_digest",
     );
 
     let fp_art = ZedProofArtifact::build(

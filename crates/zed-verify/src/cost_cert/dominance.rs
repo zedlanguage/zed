@@ -11,7 +11,20 @@ use std::cmp::Ordering;
 use zed_num::Rat;
 
 use super::CostClaimKind;
-use super::expr::{CostExpr, CostMonomial, CostTerm, SizeVar};
+use super::expr::{CostExpr, CostMonomial, CostTerm, MAX_MONO_FACTORS, SizeVar};
+
+fn mono_factors_bounded(m: &CostMonomial) -> bool {
+    m.poly.len() <= MAX_MONO_FACTORS
+        && m.logs.len() <= MAX_MONO_FACTORS
+        && m.exps.len() <= MAX_MONO_FACTORS
+}
+
+fn expr_factors_bounded(expr: &CostExpr) -> bool {
+    match expr {
+        CostExpr::Unbounded => true,
+        CostExpr::Sum(terms) => terms.iter().all(|t| mono_factors_bounded(&t.monomial)),
+    }
+}
 
 /// Per-variable growth comparison of `target` against `derived` on one `SizeVar`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,9 +79,14 @@ fn compare_var_growth(target: &CostMonomial, derived: &CostMonomial, v: SizeVar)
     }
 }
 
-/// Zero-allocation check: returns `true` iff `derived = O(target)` across all size variables.
+/// Zero-allocation check: returns `true` iff `derived = O(target)` across all
+/// size variables (under the standard positive-size `v >= 1` convention).
+/// Fails closed (`false`) if either monomial exceeds [`MAX_MONO_FACTORS`].
 #[must_use]
 pub fn monomial_big_o_dominates(target: &CostMonomial, derived: &CostMonomial) -> bool {
+    if !mono_factors_bounded(target) || !mono_factors_bounded(derived) {
+        return false;
+    }
     for &(v, _) in &derived.poly {
         if compare_var_growth(target, derived, v) == VarDom::Fail {
             return false;
@@ -87,9 +105,14 @@ pub fn monomial_big_o_dominates(target: &CostMonomial, derived: &CostMonomial) -
     true
 }
 
-/// Zero-allocation check: returns `true` iff `derived = o(target)` (strict dominance).
+/// Zero-allocation check: returns `true` iff `derived = o(target)` (strict
+/// dominance under the standard positive-size `v >= 1` convention).
+/// Fails closed (`false`) if either monomial exceeds [`MAX_MONO_FACTORS`].
 #[must_use]
 pub fn monomial_little_o_dominates(target: &CostMonomial, derived: &CostMonomial) -> bool {
+    if !mono_factors_bounded(target) || !mono_factors_bounded(derived) {
+        return false;
+    }
     if derived.is_const() {
         return !target.is_const();
     }
@@ -162,8 +185,12 @@ pub fn cost_little_o_dominates(target: &CostExpr, derived: &CostExpr) -> bool {
 
 /// Exact monomial-by-monomial check: returns `true` iff `target - derived >= 0`
 /// holds over all non-negative integer size variable assignments.
+/// Fails closed (`false`) if any monomial exceeds [`MAX_MONO_FACTORS`].
 #[must_use]
 pub fn cost_at_most_dominates(target: &CostExpr, derived: &CostExpr) -> bool {
+    if !expr_factors_bounded(target) || !expr_factors_bounded(derived) {
+        return false;
+    }
     let (CostExpr::Sum(ts), CostExpr::Sum(ds)) = (target, derived) else {
         return target.is_unbounded();
     };
@@ -185,6 +212,9 @@ pub fn cost_at_most_dominates(target: &CostExpr, derived: &CostExpr) -> bool {
 /// terms are never double-counted and coefficients are never ignored.
 #[must_use]
 pub(super) fn cost_depth_within_work(work_ub: &CostExpr, depth_ub: &CostExpr) -> bool {
+    if !expr_factors_bounded(work_ub) || !expr_factors_bounded(depth_ub) {
+        return false;
+    }
     if cost_at_most_dominates(work_ub, depth_ub) {
         return true;
     }
@@ -299,6 +329,9 @@ fn var_pointwise_ge_pos(sm: &CostMonomial, dm: &CostMonomial, v: SizeVar) -> boo
 }
 
 fn match_exps_pointwise_ge(sm: &CostMonomial, dm: &CostMonomial, v: SizeVar) -> Option<u32> {
+    if sm.exps.len() > MAX_MONO_FACTORS || dm.exps.len() > MAX_MONO_FACTORS {
+        return None;
+    }
     let mut used_mask: u64 = 0;
     let mut s_count: u32 = 0;
     for ef in &sm.exps {
@@ -350,7 +383,9 @@ pub fn check_claim_dominates_zero_alloc(
         CostClaimKind::BigO => cost_big_o_dominates(bound, derived),
         CostClaimKind::LittleO => cost_little_o_dominates(bound, derived),
         CostClaimKind::AtMost => {
-            if exact_termwise_ge_zero_alloc(bound, derived) {
+            if !expr_factors_bounded(bound) || !expr_factors_bounded(derived) {
+                false
+            } else if exact_termwise_ge_zero_alloc(bound, derived) {
                 true
             } else {
                 cost_at_most_dominates(bound, derived)
@@ -378,4 +413,48 @@ fn exact_termwise_ge_zero_alloc(target: &CostExpr, derived: &CostExpr) -> bool {
         }
     }
     j == ds.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_num::{Int, Rat};
+
+    use super::*;
+    use crate::cost_cert::expr::ExpFactor;
+
+    #[test]
+    fn oversize_monomial_factors_fail_closed_without_shift_overflow() {
+        let mut exps = Vec::with_capacity(65);
+        for k in 0..65u16 {
+            exps.push(ExpFactor {
+                var: SizeVar::Param(0),
+                var_power: k + 1,
+                base: Int::from(2),
+            });
+        }
+        let oversize = CostMonomial {
+            poly: Vec::new(),
+            logs: Vec::new(),
+            exps,
+        };
+        let unit = CostMonomial::one();
+        assert!(!monomial_big_o_dominates(&oversize, &unit));
+        assert!(!monomial_little_o_dominates(&oversize, &unit));
+        let oversize_expr = CostExpr::Sum(vec![CostTerm {
+            coeff: Rat::one(),
+            monomial: oversize.clone(),
+        }]);
+        let one_expr = CostExpr::constant(1);
+        assert!(!cost_at_most_dominates(&oversize_expr, &one_expr));
+        assert!(!check_claim_dominates_zero_alloc(
+            &oversize_expr,
+            CostClaimKind::AtMost,
+            &one_expr,
+        ));
+        assert!(!cost_depth_within_work(&oversize_expr, &one_expr));
+        assert_eq!(
+            match_exps_pointwise_ge(&oversize, &unit, SizeVar::Param(0)),
+            None
+        );
+    }
 }

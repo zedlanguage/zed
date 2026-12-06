@@ -2,11 +2,10 @@
 
 //! Independent certificate checker and proof-grade obligation verifier.
 //!
-//! Intentionally depends ONLY on Layer 0/1 primitives (`zed-ds`, `zed-hash`,
-//! `zed-intern`, `zed-num`, `zed-span`, `zed-zir`)—never on `zed-opt`,
-//! `zed-check`, `zed-domains`, `zed-stage`, or `zed-codegen`—so a bug in the
-//! optimizer, type checker, or domain solvers cannot silently mask itself
-//! inside the verification check.
+//! Depends only on `zed-ds`, `zed-hash`, `zed-intern`, `zed-num`, `zed-span`,
+//! and `zed-zir`—never on `zed-opt`, `zed-domains`, `zed-check`, `zed-stage`,
+//! `zed-codegen`, or `zed-driver`—so a bug in the optimizer, type checker, or
+//! domain solvers cannot silently mask itself inside the verification check.
 
 pub mod bilinear;
 mod cert;
@@ -130,11 +129,11 @@ pub use proof_replay::{
     MAX_PROOF_SUBJECTS, MAX_PROOF_WITNESSES, MAX_WITNESS_PAYLOAD_BYTES, PROOF_ARTIFACT_HASH_TAG,
     PROOF_ARTIFACT_TEXT_HEADER, PROOF_CACHE_KEY_HASH_TAG, PROOF_KERNEL_VERSION, ProofArtifactCache,
     ProofCacheKey, ProofKernelReplayInput, ProofPinLine, ProofSubjectBinding, ReplayContext,
-    ReplayError, ReplayReport, TraceOrderReplayInput, VerifiedSubjectSummary,
-    WITNESS_BLOCK_HASH_TAG, WitnessBlock, WitnessKind, ZedProofArtifact, decode_proof_artifact,
-    decode_proof_artifact_text, encode_proof_artifact, encode_proof_artifact_text,
-    format_proof_pin, parse_proof_pin, proof_artifact_digest, verify_proof_artifact_replay_only,
-    verify_proof_pin, witness_block_digest,
+    ReplayError, ReplayReport, TerminationReplayInput, TraceOrderReplayInput,
+    VerifiedSubjectSummary, WITNESS_BLOCK_HASH_TAG, WitnessBlock, WitnessKind, ZedProofArtifact,
+    decode_proof_artifact, decode_proof_artifact_text, encode_proof_artifact,
+    encode_proof_artifact_text, format_proof_pin, parse_proof_pin, proof_artifact_digest,
+    verify_proof_artifact_replay_only, verify_proof_pin, witness_block_digest,
 };
 pub use rec_fuse_check::{
     ContainerFuseSubKind, KIND_REC_FUSE_CERT, REC_FUSE_CERT_HASH_TAG, RecFuseAuditReport,

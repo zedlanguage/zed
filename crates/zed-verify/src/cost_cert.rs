@@ -1,9 +1,9 @@
 //! Tiny-TCB symbolic cost, critical-path depth, and memory-contract certificate
 //! verifier (`R6-03/cost-plan`, `design/04-06 §6`, `design/04-02 §2.4, §5.3`).
 //!
-//! Strictly isolated in Layer 0/1 (`zed-hash`, `zed-num`, `zed-zir`): ZERO
-//! dependency on `zed-opt`, `zed-domains`, `zed-check`, `zed-stage`, or
-//! `zed-codegen`.
+//! Depends only on `zed-hash`, `zed-num`, and `zed-zir`: ZERO dependency on
+//! `zed-opt`, `zed-domains`, `zed-check`, `zed-stage`, `zed-codegen`, or
+//! `zed-driver`.
 
 #![forbid(unsafe_code)]
 

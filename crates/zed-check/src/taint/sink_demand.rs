@@ -11,7 +11,7 @@
 use zed_diag::DiagDoc;
 use zed_ds::DenseMap;
 use zed_span::Span;
-use zed_syntax::ast::{CallArg, Expr};
+use zed_syntax::ast::{CallArg, Expr, ExprId};
 
 use super::analyze::{CallableMeta, TaintBuilder, TaintNodeKey};
 use super::lattice::{TaintLattice, TaintSet};
@@ -48,30 +48,85 @@ impl TaintBuilder<'_> {
             if !rule.demands_clean_arg(slot, lbl) {
                 continue;
             }
-            let (tv, span) = if rule.check_first_array_elem
-                && let Some(val_eid) = arg.value
-                && let Some(Expr::Array(elems)) = self.ast.expr(val_eid)
-            {
-                match elems.first() {
-                    Some(&first) => (
-                        self.live_val(first, expr_vals),
-                        self.ast.expr_span(first).unwrap_or(arg.span),
-                    ),
-                    None => (TaintVal::CLEAN, arg.span),
-                }
-            } else {
-                (
-                    arg_vals.get(slot).copied().unwrap_or(TaintVal::CLEAN),
-                    arg.span,
-                )
-            };
-            self.record_sink_demand(tv);
-            let actual = tv.effective();
-            if let Some(vs) = violations.as_deref_mut()
-                && !self.lattice.le(actual, TaintSet::CLEAN)
-            {
-                vs.push(make_sink_violation(rule, slot, actual, span, &self.lattice));
+            let av = arg_vals.get(slot).copied().unwrap_or(TaintVal::CLEAN);
+            let (tv, span) = self.sink_slot_val(rule, arg.value, av, arg.span, expr_vals);
+            self.record_and_report_sink(rule, slot, tv, span, violations.as_deref_mut());
+        }
+    }
+
+    /// Checks a method-syntax sink invocation, distinguishing handle-receiver
+    /// methods (`db.query(sql, params)`) from UFCS free-function sinks (`u.sqlQuery()`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "method sink check evaluates receiver and argument slots with span and violation tracking"
+    )]
+    pub(super) fn check_method_sink_call(
+        &mut self,
+        rule: &TaintSinkRule,
+        receiver: ExprId,
+        recv_val: TaintVal,
+        args: &[CallArg],
+        arg_vals: &[TaintVal],
+        expr_vals: &DenseMap<u32, TaintVal>,
+        mut violations: Option<&mut Vec<TaintViolation>>,
+    ) {
+        let ufcs_free = !rule.is_handle_receiver_method() || args.is_empty();
+        if ufcs_free && rule.demands_clean_arg(0, None) {
+            let recv_sp = self.ast.expr_span(receiver).unwrap_or_else(Span::synthetic);
+            let (tv, span) = self.sink_slot_val(rule, Some(receiver), recv_val, recv_sp, expr_vals);
+            self.record_and_report_sink(rule, 0, tv, span, violations.as_deref_mut());
+        }
+        let slot_offset = usize::from(ufcs_free);
+        for (pos, arg) in args.iter().enumerate() {
+            let slot = pos + slot_offset;
+            let lbl = arg.label.and_then(|s| self.interner.resolve(s));
+            if !rule.demands_clean_arg(slot, lbl) {
+                continue;
             }
+            let av = arg_vals.get(pos).copied().unwrap_or(TaintVal::CLEAN);
+            let (tv, span) = self.sink_slot_val(rule, arg.value, av, arg.span, expr_vals);
+            self.record_and_report_sink(rule, slot, tv, span, violations.as_deref_mut());
+        }
+    }
+
+    fn sink_slot_val(
+        &self,
+        rule: &TaintSinkRule,
+        val_expr: Option<ExprId>,
+        fallback: TaintVal,
+        default_span: Span,
+        expr_vals: &DenseMap<u32, TaintVal>,
+    ) -> (TaintVal, Span) {
+        if rule.check_first_array_elem
+            && let Some(val_eid) = val_expr
+            && let Some(Expr::Array(elems)) = self.ast.expr(val_eid)
+        {
+            match elems.first() {
+                Some(&first) => (
+                    self.live_val(first, expr_vals),
+                    self.ast.expr_span(first).unwrap_or(default_span),
+                ),
+                None => (TaintVal::CLEAN, default_span),
+            }
+        } else {
+            (fallback, default_span)
+        }
+    }
+
+    fn record_and_report_sink(
+        &mut self,
+        rule: &TaintSinkRule,
+        slot: usize,
+        tv: TaintVal,
+        span: Span,
+        violations: Option<&mut Vec<TaintViolation>>,
+    ) {
+        self.record_sink_demand(tv);
+        let actual = tv.effective();
+        if let Some(vs) = violations
+            && !self.lattice.le(actual, TaintSet::CLEAN)
+        {
+            vs.push(make_sink_violation(rule, slot, actual, span, &self.lattice));
         }
     }
 

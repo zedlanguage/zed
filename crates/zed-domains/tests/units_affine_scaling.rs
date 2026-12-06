@@ -196,10 +196,10 @@ fn units_affine_pmu_scaling_and_negative_controls() {
         |&n| {
             let mut acc = 0usize;
             for i in 0..n {
-                if let Ok(u) =
+                if let Ok(out) =
                     check_point_op(&prelude, &int, AffinePointOp::Add, &ucel, Some(&ukel))
                 {
-                    acc += usize::from(u.is_point());
+                    acc += usize::from(out.result_unit.is_point());
                 }
                 let op = if i % 2 == 0 {
                     LogUnitOp::Add

@@ -17,12 +17,13 @@ use zed_verify::{
     LinearWitness, MemoryContract, PROOF_KERNEL_VERSION, ProofArtifactCache, ProofCacheKey,
     ProofExpr, ProofKernelReplayInput, ProofTerm, RatInterval, ReplayContext, RingScope, SizeVar,
     TensorEntry, TerminationCert, TerminationMemberSpec, TerminationProofWitness,
-    TerminationSccCert, TraceOrderCert, TraceOrderReplayInput, VarDomain, VerifyCert, WitnessBlock,
-    WitnessKind, ZedProofArtifact, bilinear_cert_digest, certify_fptaylor, dag_digest,
-    decode_proof_artifact, decode_proof_artifact_text, encode_bilinear_cert, encode_cost_cert,
-    encode_fptaylor_cert, encode_linear_witness, encode_proof_artifact, encode_proof_artifact_text,
-    encode_proof_term, encode_termination_cert, encode_trace_order_cert, encode_verify_cert,
-    expr_digest, format_proof_pin, linear_witness_digest, parse_proof_pin, proof_artifact_digest,
+    TerminationReplayInput, TerminationSccCert, TraceOrderCert, TraceOrderReplayInput, VarDomain,
+    VerifyCert, WitnessBlock, WitnessKind, ZedProofArtifact, bilinear_cert_digest,
+    certify_fptaylor, cost_cert_digest, dag_digest, decode_proof_artifact,
+    decode_proof_artifact_text, encode_bilinear_cert, encode_cost_cert, encode_fptaylor_cert,
+    encode_linear_witness, encode_proof_artifact, encode_proof_artifact_text, encode_proof_term,
+    encode_termination_cert, encode_trace_order_cert, encode_verify_cert, expr_digest,
+    format_proof_pin, linear_witness_digest, parse_proof_pin, proof_artifact_digest,
     verify_bilinear_cert, verify_cert_digest, verify_proof_artifact_replay_only, verify_proof_pin,
 };
 use zed_zir::{
@@ -414,6 +415,8 @@ fn all_eight_certificate_kinds_replay_dedup_codecs_and_pins() -> TestRes {
             },
         )
         .with_fptaylor_dag(fp_subj, &dag)
+        .with_cost_cert_inputs(&[(cost_subj, cost_cert_digest(&cost_cert))])
+        .with_termination_cert_inputs(&[(term_subj, term_cert.digest)])
         .with_trace_order_input(
             mod_hash,
             TraceOrderReplayInput {
@@ -702,6 +705,176 @@ fn lean4_conformance_vectors_bilinear_b1_to_b6_and_proof_replay_p1_to_p6() -> Te
             )
         )
         .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn forged_cost_cert_and_termination_cert_rejected_without_or_with_mismatched_context() -> TestRes {
+    // Regression: attacker fabricates a self-consistent `O(1) @noalloc` CostCert
+    // for an arbitrary victim digest without matching caller-supplied trusted context.
+    let victim = Digest::from_bytes([0xAB; 32]);
+    let forged_cost = CostCert {
+        subject_digest: victim,
+        unit_cost_required: true,
+        summary: CostBoundsSummary {
+            work_lb: CostExpr::constant(1),
+            work_ub: CostExpr::constant(1),
+            depth_ub: CostExpr::constant(1),
+            alloc_bytes_ub: CostExpr::zero(),
+            stack_bytes_ub: 0,
+            fused: true,
+            preallocated_bytes: None,
+        },
+        work_claim: Some(CostClaim {
+            kind: CostClaimKind::AtMost,
+            bound: CostExpr::constant(1),
+        }),
+        depth_claim: Some(CostClaim {
+            kind: CostClaimKind::AtMost,
+            bound: CostExpr::constant(1),
+        }),
+        super_linearithmic_reason: None,
+        memory_contract: MemoryContract {
+            noalloc: true,
+            preallocated_bytes: None,
+            fused: true,
+            stack_bytes_limit: Some(0),
+        },
+    };
+    let forged_art = ZedProofArtifact::build(
+        PROOF_KERNEL_VERSION,
+        vec![(
+            victim,
+            ProofCacheKey::new(victim, PROOF_KERNEL_VERSION, Vec::new(), Vec::new()),
+            WitnessBlock::new(WitnessKind::CostCert, encode_cost_cert(&forged_cost)),
+        )],
+    )?;
+    // 1. Without caller-supplied trusted `cost_cert_inputs`, MUST fail closed with MissingReplayContext.
+    assert!(matches!(
+        verify_proof_artifact_replay_only(
+            &forged_art,
+            &ReplayContext::new().with_expected_subject(victim)
+        ),
+        Err(zed_verify::ReplayError::MissingReplayContext {
+            subject,
+            kind: WitnessKind::CostCert,
+        }) if subject == victim
+    ));
+    // 2. With trusted context pinning the real O(n) cost cert digest, forged cert MUST fail SubjectMismatch.
+    let honest_cost = make_cost_cert(victim);
+    let honest_ctx = ReplayContext::new()
+        .with_expected_subject(victim)
+        .with_cost_cert_input(victim, cost_cert_digest(&honest_cost));
+    assert!(matches!(
+        verify_proof_artifact_replay_only(&forged_art, &honest_ctx),
+        Err(zed_verify::ReplayError::SubjectMismatch {
+            subject,
+            kind: WitnessKind::CostCert,
+            ..
+        }) if subject == victim
+    ));
+    // 3. Honest cert matching the caller-supplied trusted digest passes at Grade::Proved.
+    let honest_art = ZedProofArtifact::build(
+        PROOF_KERNEL_VERSION,
+        vec![(
+            victim,
+            ProofCacheKey::new(victim, PROOF_KERNEL_VERSION, Vec::new(), Vec::new()),
+            WitnessBlock::new(WitnessKind::CostCert, encode_cost_cert(&honest_cost)),
+        )],
+    )?;
+    assert_eq!(
+        verify_proof_artifact_replay_only(&honest_art, &honest_ctx)?.grade,
+        Grade::Proved
+    );
+
+    // 4. Symmetric TerminationCert binding: fail closed without context, reject forged cert
+    //    under mismatched TrustedDigest AND under live ZirModule verification!
+    let term_cert = make_termination_cert();
+    let term_art = ZedProofArtifact::build(
+        PROOF_KERNEL_VERSION,
+        vec![(
+            term_cert.digest,
+            ProofCacheKey::new(
+                term_cert.digest,
+                PROOF_KERNEL_VERSION,
+                Vec::new(),
+                Vec::new(),
+            ),
+            WitnessBlock::new(
+                WitnessKind::TerminationCert,
+                encode_termination_cert(&term_cert),
+            ),
+        )],
+    )?;
+    assert!(matches!(
+        verify_proof_artifact_replay_only(&term_art, &ReplayContext::new()),
+        Err(zed_verify::ReplayError::MissingReplayContext {
+            kind: WitnessKind::TerminationCert,
+            ..
+        })
+    ));
+    let wrong_term_ctx = ReplayContext::new().with_termination_cert_input(
+        term_cert.digest,
+        TerminationReplayInput::TrustedDigest(flip_digest(term_cert.digest)),
+    );
+    assert!(matches!(
+        verify_proof_artifact_replay_only(&term_art, &wrong_term_ctx),
+        Err(zed_verify::ReplayError::SubjectMismatch {
+            kind: WitnessKind::TerminationCert,
+            ..
+        })
+    ));
+
+    // Live ZIR-bound termination replay: matching ZIR (`inc`) passes, mismatched ZIR (`leaf` not in `inc`) fails!
+    let (zir_mod, interner) = make_ranked_zir_module()?;
+    let bad_zir_ctx =
+        ReplayContext::new().with_termination_zir_input(term_cert.digest, &zir_mod, &interner);
+    assert!(matches!(
+        verify_proof_artifact_replay_only(&term_art, &bad_zir_ctx),
+        Err(zed_verify::ReplayError::WitnessVerifyFailed {
+            kind: WitnessKind::TerminationCert,
+            ..
+        })
+    ));
+    let inc_term = TerminationCert::new(TerminationSccCert {
+        scc_id: 0,
+        members: vec![TerminationMemberSpec {
+            name: "inc".to_owned(),
+            param_count: 1,
+            own_frame_bytes: 32,
+            has_heap_alloc: true,
+            has_combinator_alloc: false,
+            has_negative_mu_call: false,
+            has_indirect_call: false,
+            external_callees: Vec::new(),
+        }],
+        call_edges: Vec::new(),
+        proof: TerminationProofWitness::Acyclic,
+        claim_preallocated: false,
+        claimed_static_bytes: None,
+    });
+    let inc_art = ZedProofArtifact::build(
+        PROOF_KERNEL_VERSION,
+        vec![(
+            inc_term.digest,
+            ProofCacheKey::new(
+                inc_term.digest,
+                PROOF_KERNEL_VERSION,
+                Vec::new(),
+                Vec::new(),
+            ),
+            WitnessBlock::new(
+                WitnessKind::TerminationCert,
+                encode_termination_cert(&inc_term),
+            ),
+        )],
+    )?;
+    let ok_zir_ctx =
+        ReplayContext::new().with_termination_zir_input(inc_term.digest, &zir_mod, &interner);
+    assert_eq!(
+        verify_proof_artifact_replay_only(&inc_art, &ok_zir_ctx)?.grade,
+        Grade::Proved
     );
     Ok(())
 }

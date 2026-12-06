@@ -16,9 +16,10 @@ use zed_check::approx::{
     E_APPROX_NONFINITE_TOLERANCE, E_APPROX_POSITIONAL_ARG, E_APPROX_SECRET_DEPENDENT,
     E_APPROX_STRATEGY_MISMATCH, E_APPROX_STRICT_CONFLICT, E_APPROX_TARGET_CONFLICT,
     E_APPROX_UNKNOWN_PARAM, E_APPROX_UNKNOWN_PREFER, E_APPROX_UNKNOWN_STRATEGY,
-    E_APPROX_ZERO_TOLERANCE, OracleFailure, OracleValue, W_APPROX_PREFER_UNSATISFIABLE,
-    check_approx_oracle, check_unit_approx, check_unit_approx_with_config,
-    parse_canonical_float_token, total_order_key_f32, total_order_key_f64,
+    E_APPROX_UNVERIFIED_BUDGET, E_APPROX_ZERO_TOLERANCE, OracleFailure, OracleValue,
+    W_APPROX_PREFER_UNSATISFIABLE, check_approx_oracle, check_unit_approx,
+    check_unit_approx_with_config, parse_canonical_float_token, total_order_key_f32,
+    total_order_key_f64,
 };
 use zed_check::error_bounds::{E_APPROX_BUDGET_EXCEEDED, E_APPROX_UNBOUNDED_INPUT, NumericCarrier};
 use zed_check::{CheckConfig, check_module_source_with_config};
@@ -436,7 +437,17 @@ fn declaration_budgets_bridge_to_symbolic_taylor_verification() -> TestRes {
         .find(|s| s.owner == "unsupported")
         .ok_or("uns")?;
     assert_eq!(uns.budget, BudgetVerdict::NotChecked);
-    assert!(uns.accepted, "{pairs:?}");
+    assert!(
+        !uns.accepted,
+        "unverified budget must fail closed: {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&(
+            E_APPROX_UNVERIFIED_BUDGET.to_owned(),
+            "unsupported".to_owned()
+        )),
+        "expected E_APPROX_UNVERIFIED_BUDGET on `unsupported`: {pairs:?}"
+    );
     // Default entry point equals the default configuration.
     let mut interner = Interner::new();
     let (p, r, t) = check_module_source_with_config(
@@ -779,8 +790,6 @@ fn coverage_all_vocab_builtins_carriers_and_budget_paths() -> TestRes {
     for ok in [
         "sigmoid_expr",
         "decl_speed_ok",
-        "strassen_ok",
-        "other_call_strat",
         "all_builtins",
         "f16_expr",
         "bf16_expr",
@@ -790,14 +799,27 @@ fn coverage_all_vocab_builtins_carriers_and_budget_paths() -> TestRes {
         "pwl_ok",
         "schr_ok",
         "prefer_both_ok",
-        "with_other_facet",
         "ret_quant_ok",
         "def_arg_fn",
         "match_guard_fn",
+    ] {
+        assert_eq!(site_accepted(&c.report, ok), Some(true), "{ok}: {pairs:?}");
+    }
+    // Unlowerable forms fail closed under `verify_budgets: true`, and pass strategy/syntax checks under `NO_BUDGET`.
+    let c_nb = run(BREADTH_SRC, NO_BUDGET);
+    for unv in [
+        "strassen_ok",
+        "other_call_strat",
+        "with_other_facet",
         "block_strategy",
         "loop_strategy",
     ] {
-        assert_eq!(site_accepted(&c.report, ok), Some(true), "{ok}: {pairs:?}");
+        assert!(
+            pairs.contains(&(E_APPROX_UNVERIFIED_BUDGET.to_owned(), unv.to_owned())),
+            "missing E_APPROX_UNVERIFIED_BUDGET on `{unv}`: {pairs:?}"
+        );
+        assert_eq!(site_accepted(&c.report, unv), Some(false), "{unv}");
+        assert_eq!(site_accepted(&c_nb.report, unv), Some(true), "{unv}");
     }
     for (code, owner) in [
         (

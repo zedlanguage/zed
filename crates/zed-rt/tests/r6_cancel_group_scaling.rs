@@ -2,8 +2,10 @@
 //! and `CountingAllocator`) and negative controls for [`CancelToken`],
 //! [`CancelGroup`], and [`HeartbeatScheduler::idle_workers`].
 
+#![forbid(unsafe_code)]
+
 use zed_benchkit::{
-    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling,
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling,
     check_scaling_fresh,
 };
 use zed_rt::{
@@ -51,7 +53,7 @@ fn assert_report(report: &ScalingReport, bytes: BytesExpectation, max_work: f64,
 }
 
 #[test]
-fn r6_cancel_group_pmu_scaling_and_negative_controls() {
+fn r6_cancel_group_pmu_scaling_and_negative_controls() -> Result<(), Box<dyn std::error::Error>> {
     // 1. O(1) zero-alloc `CancelToken::is_cancelled()` independent of sibling tree size N.
     let r_tok = check_scaling(
         "cancel_token_is_cancelled_o1",
@@ -72,12 +74,11 @@ fn r6_cancel_group_pmu_scaling_and_negative_controls() {
             }
             std::hint::black_box(acc)
         },
-    )
-    .expect("cancel_token_is_cancelled_o1");
+    )?;
     assert_report(&r_tok, BytesExpectation::ExpectZero, O1_CAP, O1_CAP);
 
     // 2. O(1) zero-alloc `HeartbeatScheduler::idle_workers()` independent of workload scale N.
-    let sched = HeartbeatScheduler::new(HeartbeatConfig::deterministic(2, 1)).expect("2w pool");
+    let sched = HeartbeatScheduler::new(HeartbeatConfig::deterministic(2, 1))?;
     let r_idle = check_scaling(
         "heartbeat_idle_workers_o1",
         1_024,
@@ -90,8 +91,7 @@ fn r6_cancel_group_pmu_scaling_and_negative_controls() {
             }
             std::hint::black_box(acc)
         },
-    )
-    .expect("heartbeat_idle_workers_o1");
+    )?;
     assert_report(&r_idle, BytesExpectation::ExpectZero, O1_CAP, O1_CAP);
     sched.shutdown();
 
@@ -115,8 +115,7 @@ fn r6_cancel_group_pmu_scaling_and_negative_controls() {
             let last = keep.last().is_some_and(CancelToken::is_cancelled);
             (last, root, keep)
         },
-    )
-    .expect("cancel_token_cascade_chain_on");
+    )?;
     assert_report(
         &r_cascade,
         BytesExpectation::MustAllocate,
@@ -137,8 +136,7 @@ fn r6_cancel_group_pmu_scaling_and_negative_controls() {
             });
             std::hint::black_box(out)
         },
-    )
-    .expect("cancel_group_eval_serial_on");
+    )?;
     assert_report(
         &r_group,
         BytesExpectation::MustAllocate,
@@ -157,14 +155,41 @@ fn r6_cancel_group_pmu_scaling_and_negative_controls() {
             let last = group.is_lane_cancelled(group.lane_count() - 1);
             (last, group)
         },
-    )
-    .expect("cancel_group_cancel_all_except_on");
+    )?;
     assert_report(
         &r_cancel_all,
         BytesExpectation::ExpectZero,
         PREFERRED_RATIO,
         O1_CAP,
     );
+
+    // 5b. O(1) zero-alloc `CancelToken::cancel()` after creating/dropping N ephemeral children.
+    //     Uses 63-multiple `small_n = 504` so residual weak slots match across 1x -> 8x.
+    let r_dropped = check_scaling_fresh(
+        "cancel_after_dropped_children_o1",
+        504,
+        3,
+        |n| {
+            let mut roots = Vec::with_capacity(64);
+            for _ in 0..64 {
+                let root = CancelToken::new();
+                for _ in 0..n {
+                    let _ephemeral = root.child();
+                }
+                roots.push(root);
+            }
+            roots
+        },
+        |roots| {
+            let mut cancelled = 0usize;
+            for r in &roots {
+                r.cancel();
+                cancelled += usize::from(r.is_cancelled());
+            }
+            (cancelled, roots)
+        },
+    )?;
+    assert_report(&r_dropped, BytesExpectation::ExpectZero, O1_CAP, O1_CAP);
 
     // 6. Negative controls: prove both quadratic work and unexpected allocation are caught.
     let r_quad = check_scaling(
@@ -183,12 +208,13 @@ fn r6_cancel_group_pmu_scaling_and_negative_controls() {
         },
     );
     assert!(
-        r_quad.is_err(),
-        "quadratic negative control must be rejected by check_scaling, got {r_quad:?}"
+        matches!(r_quad, Err(BenchError::WorkLimitExceeded { .. })),
+        "quadratic negative control must trip WorkLimitExceeded, got {r_quad:?}"
     );
     eprintln!("[r6_cancel_group_scaling] negative_control_quadratic rejected: {r_quad:?}");
     assert!(
         r_group.assert_bytes(BytesExpectation::ExpectZero).is_err(),
         "allocating workload must fail ExpectZero"
     );
+    Ok(())
 }

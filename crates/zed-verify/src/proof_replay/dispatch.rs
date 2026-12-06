@@ -12,14 +12,16 @@ use crate::cert_codec::{
 };
 use crate::cert_replay::verify_combined_cert;
 use crate::cert_validate::verify_linear_witness;
-use crate::cost_cert::{decode_cost_cert, verify_cost_cert_with_subject};
+use crate::cost_cert::{cost_cert_digest, decode_cost_cert, verify_cost_cert_with_subject};
 use crate::fptaylor::{dag_digest, decode_fptaylor_cert, verify_fptaylor_cert};
 use crate::proof_kernel::{ProofKernel, decode_proof_term, expr_digest};
-use crate::termination::{decode_termination_cert, verify_termination_cert};
+use crate::termination::{
+    decode_termination_cert, verify_termination_cert, verify_termination_cert_against_zir,
+};
 use crate::trace_order::{decode_trace_order_cert, verify_trace_order_cert};
 
 use super::types::{ReplayError, WitnessBlock, WitnessKind};
-use super::verify::ReplayContext;
+use super::verify::{ReplayContext, TerminationReplayInput};
 
 pub(super) fn replay_single_witness(
     subject: Digest,
@@ -31,9 +33,9 @@ pub(super) fn replay_single_witness(
         WitnessKind::LinearCert => replay_linear_cert(subject, block),
         WitnessKind::BilinearCert => replay_bilinear_cert(subject, block),
         WitnessKind::FpTaylorCert => replay_fptaylor_cert(subject, block, ctx),
-        WitnessKind::CostCert => replay_cost_cert(subject, block),
+        WitnessKind::CostCert => replay_cost_cert(subject, block, ctx),
         WitnessKind::TraceOrderCert => replay_trace_order_cert(subject, block, ctx),
-        WitnessKind::TerminationCert => replay_termination_cert(subject, block),
+        WitnessKind::TerminationCert => replay_termination_cert(subject, block, ctx),
         WitnessKind::CombinedOptCert => replay_combined_opt_cert(subject, block, ctx),
     }
 }
@@ -130,7 +132,17 @@ fn replay_fptaylor_cert(
     }
 }
 
-fn replay_cost_cert(subject: Digest, block: &WitnessBlock) -> Result<Grade, ReplayError> {
+fn replay_cost_cert(
+    subject: Digest,
+    block: &WitnessBlock,
+    ctx: &ReplayContext<'_>,
+) -> Result<Grade, ReplayError> {
+    let Some(&expected_cert_digest) = ctx.cost_cert_inputs.get(&subject) else {
+        return Err(ReplayError::MissingReplayContext {
+            subject,
+            kind: WitnessKind::CostCert,
+        });
+    };
     let cert = match decode_cost_cert(&block.payload) {
         Ok(c) => c,
         Err(e) => return Err(decode_err(block, e)),
@@ -140,6 +152,13 @@ fn replay_cost_cert(subject: Digest, block: &WitnessBlock) -> Result<Grade, Repl
             subject,
             WitnessKind::CostCert,
             "CostCert.subject_digest disagrees with subject_digest",
+        ));
+    }
+    if cost_cert_digest(&cert) != expected_cert_digest {
+        return Err(subject_mismatch(
+            subject,
+            WitnessKind::CostCert,
+            "cost_cert_digest disagrees with trusted replay context",
         ));
     }
     match verify_cost_cert_with_subject(&cert, subject) {
@@ -176,21 +195,41 @@ fn replay_trace_order_cert(
     }
 }
 
-fn replay_termination_cert(subject: Digest, block: &WitnessBlock) -> Result<Grade, ReplayError> {
+fn replay_termination_cert(
+    subject: Digest,
+    block: &WitnessBlock,
+    ctx: &ReplayContext<'_>,
+) -> Result<Grade, ReplayError> {
+    let Some(&input) = ctx.termination_cert_inputs.get(&subject) else {
+        return Err(ReplayError::MissingReplayContext {
+            subject,
+            kind: WitnessKind::TerminationCert,
+        });
+    };
     let cert = match decode_termination_cert(&block.payload) {
         Ok(c) => c,
         Err(e) => return Err(decode_err(block, e)),
     };
-    if cert.digest != subject {
-        return Err(subject_mismatch(
-            subject,
-            WitnessKind::TerminationCert,
-            "TerminationCert.digest disagrees with subject_digest",
-        ));
-    }
-    match verify_termination_cert(&cert) {
-        Ok(rep) => Ok(rep.grade),
-        Err(e) => Err(verify_err(subject, block.kind, e)),
+    match input {
+        TerminationReplayInput::TrustedDigest(expected_digest) => {
+            if cert.digest != expected_digest {
+                return Err(subject_mismatch(
+                    subject,
+                    WitnessKind::TerminationCert,
+                    "TerminationCert.digest disagrees with trusted replay context",
+                ));
+            }
+            match verify_termination_cert(&cert) {
+                Ok(rep) => Ok(rep.grade),
+                Err(e) => Err(verify_err(subject, block.kind, e)),
+            }
+        }
+        TerminationReplayInput::ZirModule { module, interner } => {
+            match verify_termination_cert_against_zir(&cert, module, interner) {
+                Ok(rep) => Ok(rep.grade),
+                Err(e) => Err(verify_err(subject, block.kind, e)),
+            }
+        }
     }
 }
 

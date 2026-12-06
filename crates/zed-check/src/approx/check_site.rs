@@ -19,7 +19,7 @@ use super::{
     ApproxAnnotSpec, ApproxPreferHint, ApproxSiteKind, BudgetVerdict, E_APPROX_BELOW_ROUNDOFF,
     E_APPROX_CRYPTOSAFE, E_APPROX_IMPURE, E_APPROX_MISSING_TOLERANCE, E_APPROX_NON_NUMERIC,
     E_APPROX_SECRET_DEPENDENT, E_APPROX_STRATEGY_MISMATCH, E_APPROX_STRICT_CONFLICT,
-    E_APPROX_TARGET_CONFLICT, W_APPROX_PREFER_UNSATISFIABLE,
+    E_APPROX_TARGET_CONFLICT, E_APPROX_UNVERIFIED_BUDGET, W_APPROX_PREFER_UNSATISFIABLE,
 };
 
 impl Checker<'_> {
@@ -48,7 +48,26 @@ impl Checker<'_> {
             errors += self.check_spec(kind, s, ctx, target, carrier);
             if errors == 0 {
                 budget = self.bridge_budget(kind, s, ctx, target, carrier);
-                errors += usize::from(matches!(budget, BudgetVerdict::Refused(_)));
+                if matches!(budget, BudgetVerdict::Refused(_)) {
+                    errors += 1;
+                } else if self.config.verify_budgets && matches!(budget, BudgetVerdict::NotChecked)
+                {
+                    errors += self.error(
+                        DiagDoc::error(
+                            E_APPROX_UNVERIFIED_BUDGET,
+                            s.span,
+                            "`@approx` error budget could not be statically verified",
+                        )
+                        .with_note(
+                            "narrow input domains, simplify the expression to verifiable pure arithmetic, or remove `@approx`",
+                        )
+                        .with_repair(RepairOption::single(
+                            s.span,
+                            "",
+                            "remove `@approx` to keep strict IEEE semantics",
+                        )),
+                    );
+                }
             }
         }
         self.push_site(kind, spec, carrier, ctx, budget, errors == 0);
@@ -257,7 +276,10 @@ impl Checker<'_> {
             return BudgetVerdict::NotChecked;
         };
         let whole_body = is_whole_body(kind, target, &self.owners[owner_idx]);
-        if matches!(kind, ApproxSiteKind::Decl(_)) && whole_body {
+        if matches!(kind, ApproxSiteKind::Decl(_))
+            && whole_body
+            && self.owners[owner_idx].is_callable
+        {
             let owner_span = self.owners[owner_idx].decl_span;
             let (ast, top, resolved, typed, interner) = (
                 self.ast,
@@ -281,9 +303,7 @@ impl Checker<'_> {
         let Some(c) = carrier else {
             return BudgetVerdict::NotChecked;
         };
-        let Some(def) = self.owners[owner_idx].def else {
-            return BudgetVerdict::NotChecked;
-        };
+        let def = self.owners[owner_idx].def;
         let owner_name = self.owners[owner_idx].name.clone();
         let is_method = self.owners[owner_idx].is_method;
         let params = self.owners[owner_idx].params.clone();

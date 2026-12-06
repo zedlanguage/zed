@@ -101,7 +101,15 @@ impl TaintBuilder<'_> {
         let mname = self.interner.resolve(method).unwrap_or("");
 
         if let Some(sink) = self.config.find_sink(mname, true).cloned() {
-            self.check_sink_call(&sink, args, &arg_vals, expr_vals, violations.as_deref_mut());
+            self.check_method_sink_call(
+                &sink,
+                receiver,
+                recv_val,
+                args,
+                &arg_vals,
+                expr_vals,
+                violations.as_deref_mut(),
+            );
         }
 
         let mut targets = Vec::new();
@@ -190,7 +198,7 @@ impl TaintBuilder<'_> {
                 continue;
             }
             if let Some(vs) = violations.as_deref_mut() {
-                self.check_callee_param_bounds(nid, args, arg_vals, param_offset, vs);
+                self.check_callee_param_bounds(nid, args, arg_vals, param_offset, recv_span, vs);
             }
             let (mut call_val, mapped_taints) = apply_single_callee_mapped(
                 &self.nodes[nid],
@@ -264,9 +272,28 @@ impl TaintBuilder<'_> {
         args: &[CallArg],
         arg_vals: &[TaintVal],
         param_offset: usize,
+        recv_span: Span,
         violations: &mut Vec<TaintViolation>,
     ) {
         let meta = &self.nodes[nid];
+        for (idx, tv) in arg_vals.iter().enumerate().take(param_offset) {
+            if let Some(param) = meta.params.get(idx)
+                && let Some(max_t) = param.declared_taint
+            {
+                let actual = tv.effective();
+                if !self.lattice.le(actual, max_t) {
+                    violations.push(make_param_violation(
+                        &meta.name,
+                        idx,
+                        actual,
+                        max_t,
+                        recv_span,
+                        param.span,
+                        &self.lattice,
+                    ));
+                }
+            }
+        }
         for (pos, arg) in args.iter().enumerate() {
             let pidx = resolve_arg_param_index(meta, arg, pos, param_offset);
             let Some(param) = meta.params.get(pidx) else {
@@ -413,10 +440,8 @@ fn apply_single_callee_mapped(
     });
     let mut res_outer_owner: Option<u32> = None;
     let mut res_outer_pmask = 0u64;
-    for (pos, arg) in args.iter().enumerate() {
-        let pidx = resolve_arg_param_index(meta, arg, pos, param_offset);
-        if let Some(av) = arg_vals.get(pos + param_offset)
-            && sum.param_flows_to_return(pidx)
+    let mut merge_outer = |pidx: usize, av: &TaintVal| {
+        if sum.param_flows_to_return(pidx)
             && let Some(o) = av.outer_owner
         {
             if res_outer_owner == Some(o) {
@@ -425,6 +450,15 @@ fn apply_single_callee_mapped(
                 res_outer_owner = Some(o);
                 res_outer_pmask = av.outer_pmask;
             }
+        }
+    };
+    for (idx, av) in arg_vals.iter().enumerate().take(param_offset) {
+        merge_outer(idx, av);
+    }
+    for (pos, arg) in args.iter().enumerate() {
+        let pidx = resolve_arg_param_index(meta, arg, pos, param_offset);
+        if let Some(av) = arg_vals.get(pos + param_offset) {
+            merge_outer(pidx, av);
         }
     }
     (

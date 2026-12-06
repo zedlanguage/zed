@@ -20,7 +20,7 @@ pub(crate) enum Work<'a> {
     },
     PopHyps(usize),
     PushHyps(Vec<ProofExpr>),
-    RestoreHidden(Vec<ProofExpr>),
+    RestoreHidden(Vec<(usize, ProofExpr)>),
     ChainStep {
         kind: ChainKind,
         claims: &'a [ProofExpr],
@@ -81,13 +81,16 @@ impl<'a> CheckState<'a> {
         self.grade = self.grade.min(sub.min(Grade::Proved));
     }
 
+    /// Removes every hypothesis matching `pred`, returning each one with its
+    /// original stack index so [`Self::restore_hidden_hyps`] can put it back
+    /// in place.
     pub(crate) fn remove_matching_hyps(
         &mut self,
         pred: impl Fn(&ProofExpr) -> bool,
-    ) -> Vec<ProofExpr> {
+    ) -> Vec<(usize, ProofExpr)> {
         let mut kept = Vec::with_capacity(self.hyps.len());
         let mut removed = Vec::new();
-        for h in std::mem::take(&mut self.hyps) {
+        for (index, h) in std::mem::take(&mut self.hyps).into_iter().enumerate() {
             if pred(&h) {
                 if let Some(c) = self.hyp_counts.get_mut(&h) {
                     *c -= 1;
@@ -95,13 +98,32 @@ impl<'a> CheckState<'a> {
                         self.hyp_counts.remove(&h);
                     }
                 }
-                removed.push(h);
+                removed.push((index, h));
             } else {
                 kept.push(h);
             }
         }
         self.hyps = kept;
         removed
+    }
+
+    /// Re-inserts hypotheses hidden by [`Self::remove_matching_hyps`] at their
+    /// original stack indices (ascending), so every enclosing `PopHyps` still
+    /// pops exactly the hypotheses its own scope pushed.
+    fn restore_hidden_hyps(&mut self, hidden: Vec<(usize, ProofExpr)>) {
+        let mut merged = Vec::with_capacity(self.hyps.len() + hidden.len());
+        let mut kept = std::mem::take(&mut self.hyps).into_iter();
+        for (index, hyp) in hidden {
+            while merged.len() < index
+                && let Some(h) = kept.next()
+            {
+                merged.push(h);
+            }
+            *self.hyp_counts.entry(hyp.clone()).or_insert(0) += 1;
+            merged.push(hyp);
+        }
+        merged.extend(kept);
+        self.hyps = merged;
     }
 }
 
@@ -123,11 +145,12 @@ pub(crate) fn verify_proof(
                 step_verify(&mut state, goal, proof, &mut work)?;
             }
             Work::PopHyps(n) => state.pop_hyps(n),
-            Work::PushHyps(hs) | Work::RestoreHidden(hs) => {
+            Work::PushHyps(hs) => {
                 for h in hs {
                     state.push_hyp(h);
                 }
             }
+            Work::RestoreHidden(hidden) => state.restore_hidden_hyps(hidden),
             Work::ChainStep {
                 kind,
                 claims,

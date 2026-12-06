@@ -30,7 +30,7 @@ pub use float_exact::{
     eval_expansion_factor_f32, eval_expansion_factor_f64, rat_to_f32_exact, rat_to_f64_exact,
 };
 pub use log_ops::{LogUnitOp, check_log_op};
-pub use point_ops::{AffinePointOp, check_point_op, check_point_shift};
+pub use point_ops::{AffinePointOp, PointOpOutcome, check_point_op, check_point_shift};
 pub use print::{
     format_diagnostic_bytes, format_diagnostic_unit, format_interpolated_unit,
     print_canonical_base_form,

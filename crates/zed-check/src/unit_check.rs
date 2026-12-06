@@ -26,9 +26,10 @@ pub use zed_domains::units::{
 };
 pub use zed_domains::units_affine::{
     AffineTransform, CmpKind, CmpStrategy, ConstNumericVal, ConversionPlan, ConversionTransform,
-    CrossUnitCmpPlan, LogTransform, NumericKind, RescalePlan, ShortestForm, ShortestUnitIndex,
-    UnitsAffineError, apply_conversion, eval_cross_unit_cmp, format_diagnostic_bytes,
-    format_diagnostic_unit, format_interpolated_unit, print_canonical_base_form,
+    CrossUnitCmpPlan, LogTransform, NumericKind, PointOpOutcome, RescalePlan, ShortestForm,
+    ShortestUnitIndex, UnitsAffineError, apply_conversion, eval_cross_unit_cmp,
+    format_diagnostic_bytes, format_diagnostic_unit, format_interpolated_unit,
+    print_canonical_base_form,
 };
 
 pub use self::ast_bridge::{AstUnitCheckReport, check_ast_unit_annotations};
@@ -53,7 +54,7 @@ pub use self::ops::{
     BinaryUnitOp, TernaryUnitOp, UnaryUnitOp, check_len_refinement, check_range_bounds,
     check_ternary_op, check_unary_op,
 };
-pub use self::ops_bin::check_binary_op;
+pub use self::ops_bin::{CheckedBinaryOp, check_binary_op, check_binary_op_plan};
 pub use self::poly::{
     InstantiatedCall, PolyParamSpec, PolyUnitScheme, PolyUnitType, PolyUnitUnifier,
 };
@@ -76,6 +77,8 @@ pub const E_UNIT_ASSUMED_POSITION: &str = "E_UNIT_ASSUMED_POSITION";
 pub const E_UNIT_INVALID_WITHOUT: &str = "E_UNIT_INVALID_WITHOUT";
 /// Permanent diagnostic code for incompatible unit, kind, angle, point, or log operations (`§4.1`, `§4.8`, `§4.10`, `§4.12`).
 pub const E_UNIT_MISMATCH: &str = "E_UNIT_MISMATCH";
+/// Permanent diagnostic code for affine point arithmetic whose exact scale factor is non-integral on `int` (`§4.10.2`).
+pub const E_UNIT_LOSSY_INT_SCALE: &str = "E_UNIT_LOSSY_INT_SCALE";
 /// Permanent diagnostic code for rejected implicit argument rescaling (`§4.7`).
 pub const E_UNIT_RESCALE_REJECTED: &str = "E_UNIT_RESCALE_REJECTED";
 /// Permanent diagnostic code for rejected explicit `.to(t)` conversion (`§4.9`, `§4.10`, `§4.12.6`).

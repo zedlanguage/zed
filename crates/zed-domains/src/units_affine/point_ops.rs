@@ -35,21 +35,39 @@ pub enum AffinePointOp {
     InstantiateVarInProduct,
 }
 
-/// Checks an `O(1)` affine point unit operation (`§4.10`) and returns the resulting [`Unit`].
+/// Outcome of a verified `O(1)` affine point unit operation (`§4.10`).
+///
+/// `scale` is the exact rational multiplier required by lowering/evaluation:
+/// - `reading ± diff` (`Add`, `Sub`): `1 / point_def.factor` (e.g. `9/5` for `°F ± K`),
+/// - `reading - reading` (`Sub`): `point_def.factor` (e.g. `5/9` for `°F - °F`),
+/// - `MinMax` and `Cmp`: `1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointOpOutcome {
+    /// Resulting physical unit of the operation.
+    pub result_unit: Unit,
+    /// Exact rational scale factor (`Rat::one()` for unit-scale points, `MinMax`, and `Cmp`).
+    pub scale: Rat,
+}
+
+/// Checks an `O(1)` affine point unit operation (`§4.10`) and returns the resulting
+/// [`PointOpOutcome`] containing both the resulting [`Unit`] and exact rational `scale`.
 pub fn check_point_op(
     registry: &UnitRegistry,
     interner: &Interner,
     op: AffinePointOp,
     lhs: &Unit,
     rhs: Option<&Unit>,
-) -> Result<Unit, UnitsAffineError> {
+) -> Result<PointOpOutcome, UnitsAffineError> {
     match op {
         AffinePointOp::Add => check_point_add(registry, interner, lhs, require_rhs("add", rhs)?),
         AffinePointOp::Sub => check_point_sub(registry, interner, lhs, require_rhs("sub", rhs)?),
         AffinePointOp::MinMax => {
             let r = require_rhs("minMax", rhs)?;
             if lhs.is_point() && lhs == r {
-                Ok(lhs.clone())
+                Ok(PointOpOutcome {
+                    result_unit: lhs.clone(),
+                    scale: Rat::one(),
+                })
             } else {
                 let pt = if lhs.is_point() { lhs } else { r };
                 Err(point_err(
@@ -138,7 +156,7 @@ fn check_point_add(
     interner: &Interner,
     lhs: &Unit,
     rhs: &Unit,
-) -> Result<Unit, UnitsAffineError> {
+) -> Result<PointOpOutcome, UnitsAffineError> {
     if lhs.is_point() && rhs.is_point() {
         return Err(point_err(
             "add",
@@ -146,11 +164,12 @@ fn check_point_add(
             point_to_underlying_repair(registry, interner, lhs),
         ));
     }
-    if lhs.is_point() {
-        check_point_shift(registry, interner, lhs, rhs).map(|(u, _)| u)
+    let (result_unit, scale) = if lhs.is_point() {
+        check_point_shift(registry, interner, lhs, rhs)?
     } else {
-        check_point_shift(registry, interner, rhs, lhs).map(|(u, _)| u)
-    }
+        check_point_shift(registry, interner, rhs, lhs)?
+    };
+    Ok(PointOpOutcome { result_unit, scale })
 }
 
 fn check_point_sub(
@@ -158,7 +177,7 @@ fn check_point_sub(
     interner: &Interner,
     lhs: &Unit,
     rhs: &Unit,
-) -> Result<Unit, UnitsAffineError> {
+) -> Result<PointOpOutcome, UnitsAffineError> {
     if lhs.is_point() && rhs.is_point() {
         if lhs != rhs {
             return Err(point_err(
@@ -167,10 +186,11 @@ fn check_point_sub(
                 point_to_underlying_repair(registry, interner, lhs),
             ));
         }
-        return point_underlying_linear(registry, lhs);
+        return point_underlying_linear_and_scale(registry, lhs);
     }
     if lhs.is_point() {
-        return check_point_shift(registry, interner, lhs, rhs).map(|(u, _)| u);
+        let (result_unit, scale) = check_point_shift(registry, interner, lhs, rhs)?;
+        return Ok(PointOpOutcome { result_unit, scale });
     }
     Err(point_err(
         "sub",
@@ -185,7 +205,7 @@ fn check_point_cmp(
     lhs: &Unit,
     rhs: &Unit,
     kind: CmpKind,
-) -> Result<Unit, UnitsAffineError> {
+) -> Result<PointOpOutcome, UnitsAffineError> {
     if lhs.is_point() && rhs.is_point() {
         let _ = plan_cross_unit_cmp(
             registry,
@@ -197,7 +217,10 @@ fn check_point_cmp(
             None,
             kind,
         )?;
-        return Ok(Unit::one());
+        return Ok(PointOpOutcome {
+            result_unit: Unit::one(),
+            scale: Rat::one(),
+        });
     }
     let (pt, on_left) = if lhs.is_point() {
         (lhs, true)
@@ -213,11 +236,20 @@ fn require_rhs<'a>(op: &'static str, rhs: Option<&'a Unit>) -> Result<&'a Unit, 
     rhs.ok_or_else(|| point_err(op, "missing right-hand operand", Vec::new()))
 }
 
-fn point_underlying_linear(registry: &UnitRegistry, pt: &Unit) -> Result<Unit, UnitsAffineError> {
+fn point_underlying_linear_and_scale(
+    registry: &UnitRegistry,
+    pt: &Unit,
+) -> Result<PointOpOutcome, UnitsAffineError> {
     if let UnitForm::Point { axis, .. } = pt.form
         && let Some(res) = registry.resolved_by_axis(axis)
     {
-        return Ok(res.underlying_linear.clone());
+        let scale = registry
+            .decl(res.decl_id)
+            .map_or_else(Rat::one, |d| d.factor.clone());
+        return Ok(PointOpOutcome {
+            result_unit: res.underlying_linear.clone(),
+            scale,
+        });
     }
     Err(point_err("sub", "unregistered point axis", Vec::new()))
 }

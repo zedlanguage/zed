@@ -13,6 +13,9 @@ use crate::env::TypeEnv;
 
 use super::diags::{emit_dead_effectless_block, emit_empty_block_value};
 
+mod indexed;
+use self::indexed::{check_indexed_def_slots, push_indexed_def_exprs};
+
 struct PostCtx<'a> {
     ast: &'a AstArena,
     resolved: &'a ResolvedUnit,
@@ -64,42 +67,37 @@ fn mark_decl_empty_def(
         did = *decl;
     }
     match ctx.ast.decl(did) {
-        Some(Decl::Function {
-            name, params, body, ..
-        }) => {
+        Some(
+            Decl::Function {
+                name, params, body, ..
+            }
+            | Decl::Method {
+                name, params, body, ..
+            },
+        ) => {
             if let Some(def_id) = ctx.resolved.decl_def(did)
                 && env.blocks.is_empty_form(*body)
             {
                 env.blocks.empty_defs.insert(def_id);
             }
             if is_top
+                && matches!(ctx.ast.decl(did), Some(Decl::Function { .. }))
                 && ctx.interner.resolve(*name) == Some("main")
                 && let Some(chk) = env.blocks.deferred_empty_blocks.get_mut(body)
             {
                 chk.is_main_body = true;
             }
-            for p in params {
-                if let Some(d) = p.default {
-                    expr_work.push(d);
-                }
-            }
+            expr_work.extend(params.iter().filter_map(|p| p.default));
             expr_work.push(*body);
         }
-        Some(Decl::Method { params, body, .. }) => {
-            if let Some(def_id) = ctx.resolved.decl_def(did)
-                && env.blocks.is_empty_form(*body)
-            {
-                env.blocks.empty_defs.insert(def_id);
-            }
-            for p in params {
-                if let Some(d) = p.default {
-                    expr_work.push(d);
-                }
-            }
-            expr_work.push(*body);
-        }
-        Some(Decl::Bind { value, .. } | Decl::Expr(value) | Decl::IndexedDef { value, .. }) => {
-            expr_work.push(*value);
+        Some(Decl::Bind { value, .. } | Decl::Expr(value)) => expr_work.push(*value),
+        Some(Decl::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => {
+            push_indexed_def_exprs(keys, *value, boundaries, expr_work);
         }
         Some(Decl::Push { target, value }) => {
             expr_work.push(*value);
@@ -120,17 +118,11 @@ fn walk_expr_for_nested_decls(
     };
     match expr {
         Expr::Lambda { params, body } => {
-            for p in params {
-                if let Some(d) = p.default {
-                    expr_work.push(d);
-                }
-            }
+            expr_work.extend(params.iter().filter_map(|p| p.default));
             expr_work.push(*body);
         }
         Expr::Block { stmts, tail } => {
-            if let Some(t) = tail {
-                expr_work.push(*t);
-            }
+            expr_work.extend(*tail);
             for &sid in stmts {
                 if let Some(Stmt::Decl(did)) = ast.stmt(sid) {
                     decl_work.push((*did, false));
@@ -216,23 +208,28 @@ fn check_decl_value_positions(
             check_param_defaults(env, ctx, params, expr_work);
             if let Some(rt) = ret_ty {
                 let rspan = ctx.ast.type_span(*rt).or(dspan);
-                check_value_slot(
+                check_slot(
                     env,
                     ctx,
                     *body,
                     rspan,
                     "declared return type requires a value",
-                    None,
                 );
             }
             expr_work.push(*body);
         }
-        Decl::Expr(e) | Decl::IndexedDef { value: e, .. } => expr_work.push(*e),
+        Decl::Expr(e) => expr_work.push(*e),
+        Decl::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        } => check_indexed_def_slots(env, ctx, keys, *value, boundaries, dspan, expr_work),
         Decl::Push { target, value } => {
-            check_value_slot(env, ctx, *value, dspan, "push requires a value", None);
+            check_slot(env, ctx, *value, dspan, "push requires a value");
             expr_work.push(*value);
             for &k in &target.keys {
-                check_value_slot(env, ctx, k, dspan, "index key requires a value", None);
+                check_slot(env, ctx, k, dspan, "index key requires a value");
                 expr_work.push(k);
             }
         }
@@ -248,8 +245,13 @@ fn check_param_defaults(
 ) {
     for p in params {
         if let Some(d) = p.default {
-            let sp = Some(p.span);
-            check_value_slot(env, ctx, d, sp, "default parameter requires a value", None);
+            check_slot(
+                env,
+                ctx,
+                d,
+                Some(p.span),
+                "default parameter requires a value",
+            );
             expr_work.push(d);
         }
     }
@@ -269,9 +271,7 @@ fn check_expr_value_positions(
     let esp = ctx.ast.expr_span(eid);
     match expr {
         Expr::Block { stmts, tail } => {
-            if let Some(t) = tail {
-                expr_work.push(*t);
-            }
+            expr_work.extend(*tail);
             for &sid in stmts {
                 check_stmt_value_positions(env, ctx, sid, decl_work, expr_work);
             }
@@ -288,7 +288,7 @@ fn check_expr_value_positions(
             kids.clear();
             push_non_block_children(expr, kids);
             for &child in kids.iter() {
-                check_value_slot(env, ctx, child, esp, "expression requires a value", None);
+                check_slot(env, ctx, child, esp, "expression requires a value");
                 expr_work.push(child);
             }
         }
@@ -308,34 +308,29 @@ fn check_control_value_positions(
             then_branch,
             else_branch,
         } => {
-            check_value_slot(
-                env,
-                ctx,
-                *cond,
-                esp,
-                "`if` condition requires a value",
-                None,
-            );
+            check_slot(env, ctx, *cond, esp, "`if` condition requires a value");
             expr_work.push(*cond);
             expr_work.push(*then_branch);
-            if let Some(eb) = else_branch {
-                expr_work.push(*eb);
-            }
+            expr_work.extend(*else_branch);
         }
         Expr::Match { scrutinee, arms } => {
-            check_value_slot(
+            check_slot(
                 env,
                 ctx,
                 *scrutinee,
                 esp,
                 "`match` scrutinee requires a value",
-                None,
             );
             expr_work.push(*scrutinee);
             for arm in arms {
                 if let Some(g) = arm.guard {
-                    let asp = Some(arm.span);
-                    check_value_slot(env, ctx, g, asp, "`match` guard requires a value", None);
+                    check_slot(
+                        env,
+                        ctx,
+                        g,
+                        Some(arm.span),
+                        "`match` guard requires a value",
+                    );
                     expr_work.push(g);
                 }
                 expr_work.push(arm.body);
@@ -343,19 +338,17 @@ fn check_control_value_positions(
         }
         Expr::For { gens, guard, body } => {
             for g in gens {
-                let gsp = Some(g.span);
-                check_value_slot(
+                check_slot(
                     env,
                     ctx,
                     g.iter,
-                    gsp,
+                    Some(g.span),
                     "`for` iterator requires a value",
-                    None,
                 );
                 expr_work.push(g.iter);
             }
             if let Some(gd) = guard {
-                check_value_slot(env, ctx, *gd, esp, "`for` guard requires a value", None);
+                check_slot(env, ctx, *gd, esp, "`for` guard requires a value");
                 expr_work.push(*gd);
             }
             expr_work.push(*body);
@@ -380,24 +373,27 @@ fn check_stmt_value_positions(
             check_value_slot(env, ctx, *value, sp, "binding requires a value", sp);
             expr_work.push(*value);
         }
-        Stmt::Initial { value, .. }
-        | Stmt::While(value)
-        | Stmt::Until(value)
-        | Stmt::IndexedDef { value, .. } => {
-            check_value_slot(env, ctx, *value, sp, "expression requires a value", None);
+        Stmt::Initial { value, .. } | Stmt::While(value) | Stmt::Until(value) => {
+            check_slot(env, ctx, *value, sp, "expression requires a value");
             expr_work.push(*value);
         }
+        Stmt::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        } => check_indexed_def_slots(env, ctx, keys, *value, boundaries, sp, expr_work),
         Stmt::Return(vs) => {
             for &v in vs {
-                check_value_slot(env, ctx, v, sp, "`return` requires a value", None);
+                check_slot(env, ctx, v, sp, "`return` requires a value");
                 expr_work.push(v);
             }
         }
         Stmt::Push { target, value } => {
-            check_value_slot(env, ctx, *value, sp, "push requires a value", None);
+            check_slot(env, ctx, *value, sp, "push requires a value");
             expr_work.push(*value);
             for &k in &target.keys {
-                check_value_slot(env, ctx, k, sp, "index key requires a value", None);
+                check_slot(env, ctx, k, sp, "index key requires a value");
                 expr_work.push(k);
             }
         }
@@ -405,6 +401,10 @@ fn check_stmt_value_positions(
         Stmt::Decl(did) => decl_work.push(*did),
         Stmt::Break | Stmt::Error => {}
     }
+}
+
+fn check_slot(env: &mut TypeEnv, ctx: &PostCtx<'_>, val: ExprId, sp: Option<Span>, label: &str) {
+    check_value_slot(env, ctx, val, sp, label, None);
 }
 
 fn check_value_slot(
@@ -415,8 +415,16 @@ fn check_value_slot(
     site_label: &str,
     bind_stmt_span: Option<Span>,
 ) {
-    let is_empty_val =
-        env.blocks.is_empty_form(val_expr) || is_call_to_empty_def(env, ctx, val_expr);
+    let is_empty_val = env.blocks.is_empty_form(val_expr)
+        || is_call_to_empty_def(env, ctx, val_expr)
+        || (!env.blocks.block_forms.contains_key(&val_expr)
+            && super::prepass::is_unclassified_empty_expr(
+                env,
+                ctx.ast,
+                ctx.resolved,
+                ctx.interner,
+                val_expr,
+            ));
     if !is_empty_val {
         return;
     }

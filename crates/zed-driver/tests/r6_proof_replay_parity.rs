@@ -33,9 +33,10 @@ use zed_verify::{
     BinOp, CostBoundsSummary, CostCert, CostClaim, CostClaimKind, CostExpr, CostMonomial, CostTerm,
     ExpFactor, Grade, LawContext, MemoryContract, PROOF_KERNEL_VERSION, ProofArtifactCache,
     ProofCacheKey, ProofExpr, ProofKernelReplayInput, ProofTerm, ReplayContext, SizeVar,
-    WitnessBlock, WitnessKind, ZedProofArtifact, decode_proof_artifact, decode_proof_artifact_text,
-    encode_cost_cert, encode_proof_artifact, encode_proof_artifact_text, encode_proof_term,
-    expr_digest, format_proof_pin, proof_artifact_digest, verify_proof_artifact_replay_only,
+    WitnessBlock, WitnessKind, ZedProofArtifact, cost_cert_digest, decode_proof_artifact,
+    decode_proof_artifact_text, encode_cost_cert, encode_proof_artifact,
+    encode_proof_artifact_text, encode_proof_term, expr_digest, format_proof_pin,
+    proof_artifact_digest, verify_proof_artifact_replay_only,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -304,6 +305,7 @@ main() -> (int, int) = {
             }),
         ),
     )];
+    let mut cost_inputs = Vec::with_capacity(cost_report.functions.len());
     for cf in &cost_report.functions {
         let cert = checked_fn_to_cert(cf, cost_report.unit_cost_required);
         let key = ProofCacheKey::new(
@@ -312,6 +314,7 @@ main() -> (int, int) = {
             Vec::new(),
             vec![iface_digest],
         );
+        cost_inputs.push((cf.subject_digest, cost_cert_digest(&cert)));
         entries.push((
             cf.subject_digest,
             key,
@@ -329,6 +332,7 @@ main() -> (int, int) = {
     let replay_ctx = ReplayContext::new()
         .with_required_pin(&pin_line)
         .with_expected_subject(goal_d)
+        .with_cost_cert_inputs(&cost_inputs)
         .with_proof_kernel_input(
             goal_d,
             ProofKernelReplayInput {

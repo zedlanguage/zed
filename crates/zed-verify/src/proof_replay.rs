@@ -2,9 +2,9 @@
 //! verifier, `zed.pins` `proof` pin checker, and interface-pinned provider
 //! proof reuse (`R6-03/proof-replay`, `design/04-06 §4.3`).
 //!
-//! Strictly isolated in tiny-TCB Layer 0/1 (`zed-hash`, `zed-intern`,
-//! `zed-num`, `zed-zir`): zero dependency on `zed-opt`, `zed-domains`,
-//! `zed-check`, `zed-stage`, `zed-resolve`, or `zed-codegen`.
+//! Depends only on `zed-ds`, `zed-hash`, `zed-intern`, `zed-num`, `zed-span`,
+//! and `zed-zir`; never on `zed-opt`, `zed-domains`, `zed-check`, `zed-stage`,
+//! `zed-resolve`, `zed-codegen`, or `zed-driver`.
 
 #![forbid(unsafe_code)]
 
@@ -27,7 +27,7 @@ pub use types::{
 };
 pub use verify::{
     CombinedOptReplayInput, ProofArtifactCache, ProofKernelReplayInput, ReplayContext,
-    TraceOrderReplayInput, verify_proof_artifact_replay_only,
+    TerminationReplayInput, TraceOrderReplayInput, verify_proof_artifact_replay_only,
 };
 
 /// Kind tag of a canonical [`ZedProofArtifact`] inside `b"ZEDVCERT"`.

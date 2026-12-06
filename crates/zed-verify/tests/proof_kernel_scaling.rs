@@ -11,8 +11,8 @@ use std::error::Error;
 use std::hint::black_box;
 
 use zed_benchkit::{
-    BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport,
-    WorkExpectation, check_scaling,
+    BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
+    ScalingReport, WorkExpectation, check_scaling,
 };
 use zed_intern::SymId;
 use zed_num::Int;
@@ -248,16 +248,10 @@ fn negative_controls_prove_scaling_and_zero_alloc_checks_can_fail() -> BenchRes 
             black_box(acc)
         },
     );
-    match quad {
-        Err(err) => eprintln!("[neg_ctrl_quadratic_proof_kernel] rejected as expected: {err}"),
-        Ok(rep) => {
-            assert!(
-                rep.work_ratio > HARD_LIMIT_RATIO,
-                "quadratic negative control must exceed hard cap {HARD_LIMIT_RATIO:.1}x, got {:.2}x",
-                rep.work_ratio
-            );
-        }
-    }
+    assert!(
+        matches!(quad, Err(BenchError::WorkLimitExceeded { .. })),
+        "quadratic negative control must trip WorkLimitExceeded, got {quad:?}"
+    );
 
     let alloc_rep = check_scaling(
         "neg_ctrl_expect_zero_proof_kernel",

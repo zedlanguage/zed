@@ -14,15 +14,15 @@ use std::error::Error;
 use std::hint::black_box;
 
 use zed_benchkit::{
-    BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, WorkExpectation,
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, WorkExpectation,
     check_scaling,
 };
 use zed_hash::{Digest, Domain, Hasher};
 use zed_verify::{
     CostBoundsSummary, CostCert, CostClaim, CostClaimKind, CostExpr, Grade, MemoryContract,
     PROOF_KERNEL_VERSION, ProofArtifactCache, ProofCacheKey, ReplayContext, SizeVar, WitnessBlock,
-    WitnessKind, ZedProofArtifact, decode_proof_artifact, encode_cost_cert, encode_proof_artifact,
-    verify_proof_artifact_replay_only,
+    WitnessKind, ZedProofArtifact, cost_cert_digest, decode_proof_artifact, encode_cost_cert,
+    encode_proof_artifact, verify_proof_artifact_replay_only,
 };
 
 #[global_allocator]
@@ -37,11 +37,12 @@ fn digest_for(tag: &str, idx: u64) -> Digest {
     h.finish()
 }
 
-fn build_artifact(n: usize) -> ZedProofArtifact {
+fn build_artifact(n: usize) -> (ZedProofArtifact, Vec<(Digest, Digest)>) {
     let n_var = CostExpr::var(SizeVar::Param(0));
     let iface = digest_for("interface::Map", 0);
     let dec = digest_for("decides::Eq", 0);
     let mut entries = Vec::with_capacity(n);
+    let mut cost_inputs = Vec::with_capacity(n);
     for i in 0..n {
         let subj = digest_for("subject", i as u64);
         let cert = CostCert {
@@ -80,17 +81,19 @@ fn build_artifact(n: usize) -> ZedProofArtifact {
             vec![iface],
             digest_for("provider_impl", i as u64),
         );
+        cost_inputs.push((subj, cost_cert_digest(&cert)));
         let block = WitnessBlock::new(WitnessKind::CostCert, encode_cost_cert(&cert));
         entries.push((subj, key, block));
     }
-    match ZedProofArtifact::build(PROOF_KERNEL_VERSION, entries) {
+    let art = match ZedProofArtifact::build(PROOF_KERNEL_VERSION, entries) {
         Ok(art) => art,
         Err(_) => ZedProofArtifact {
             kernel_version: PROOF_KERNEL_VERSION,
             subjects: Vec::new(),
             witnesses: Vec::new(),
         },
-    }
+    };
+    (art, cost_inputs)
 }
 
 struct LookupFixture {
@@ -99,14 +102,15 @@ struct LookupFixture {
 }
 
 fn build_lookup_fixture(n: usize) -> LookupFixture {
-    let art = build_artifact(n);
+    let (art, cost_inputs) = build_artifact(n);
     let queries: Vec<ProofCacheKey> = (0..512)
         .map(|q| {
             let idx = (q * 17) % n;
             art.subjects[idx].cache_key.clone()
         })
         .collect();
-    let cache = ProofArtifactCache::from_verified(art, &ReplayContext::new())
+    let ctx = ReplayContext::new().with_cost_cert_inputs(&cost_inputs);
+    let cache = ProofArtifactCache::from_verified(art, &ctx)
         .ok()
         .map(|(c, _)| c);
     LookupFixture { cache, queries }
@@ -120,14 +124,15 @@ fn proof_replay_pmu_scaling_and_negative_controls() -> BenchRes {
         128,
         3,
         |n| {
-            let art = build_artifact(n);
-            (encode_proof_artifact(&art), n)
+            let (art, cost_inputs) = build_artifact(n);
+            let ctx = ReplayContext::new().with_cost_cert_inputs(&cost_inputs);
+            (encode_proof_artifact(&art), ctx, n)
         },
-        |(wire, expected_n)| {
+        |(wire, ctx, expected_n)| {
             let decoded = decode_proof_artifact(wire);
             let mut verified = 0usize;
             if let Ok(art) = decoded
-                && let Ok(rep) = verify_proof_artifact_replay_only(&art, &ReplayContext::new())
+                && let Ok(rep) = verify_proof_artifact_replay_only(&art, ctx)
                 && rep.grade == Grade::Proved
             {
                 verified = rep.verified_subjects.len();
@@ -211,22 +216,10 @@ fn proof_replay_pmu_scaling_and_negative_controls() -> BenchRes {
             black_box(acc)
         },
     );
-    match quad_neg {
-        Err(err) => {
-            eprintln!("[proof_replay_negative_control_quadratic] rejected as expected: {err}")
-        }
-        Ok(rep) => {
-            assert!(
-                rep.work_ratio > HARD_LIMIT_RATIO,
-                "quadratic negative control did not exceed {HARD_LIMIT_RATIO:.1}x: {:.2}x",
-                rep.work_ratio
-            );
-            assert!(
-                rep.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
-                    .is_err()
-            );
-        }
-    }
+    assert!(
+        matches!(quad_neg, Err(BenchError::WorkLimitExceeded { .. })),
+        "quadratic negative control must trip WorkLimitExceeded, got {quad_neg:?}"
+    );
 
     // 4. Negative control B: heap allocation inside an ExpectZero check must fail.
     let alloc_neg = check_scaling(

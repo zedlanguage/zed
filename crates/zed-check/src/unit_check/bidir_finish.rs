@@ -18,7 +18,7 @@ use super::model::{
     AssumedUnitPosition, QuantityType, RescaleSite, UnitOrigin, describe_opt_graded,
 };
 use super::ops::{check_len_refinement, check_range_bounds, check_ternary_op, check_unary_op};
-use super::ops_bin::check_binary_op;
+use super::ops_bin::check_binary_op_plan;
 use super::poly_call::instantiate_poly_call;
 
 pub(super) fn finish_step(
@@ -62,8 +62,12 @@ pub(super) fn finish_step(
         WorkItem::FinishBinary { id, op } => {
             let rhs = pop_qty(&mut st.vals);
             let lhs = pop_qty(&mut st.vals);
-            let q = check_binary_op(st.env, op, &lhs, &rhs, interner, st.arena.span(id))?;
-            st.vals.push(q);
+            let checked =
+                check_binary_op_plan(st.env, op, &lhs, &rhs, interner, st.arena.span(id))?;
+            if let Some(scale) = checked.point_scale {
+                st.out.point_scales.push((id, scale));
+            }
+            st.vals.push(checked.ty);
             Ok(())
         }
         other => finish_op_or_call_step(st, other, interner),

@@ -56,6 +56,22 @@ pub struct CombinedOptReplayInput<'a> {
     pub ctx: &'a CombinedReplayContext,
 }
 
+/// External trusted binding required to replay a `TerminationCert` entry.
+#[derive(Clone, Copy, Debug)]
+pub enum TerminationReplayInput<'a> {
+    /// Caller-supplied trusted `term_cert_digest(&cert)` pinned to this subject.
+    TrustedDigest(Digest),
+    /// Live ZIR module + interner verified directly via
+    /// [`crate::verify_termination_cert_against_zir`].
+    ZirModule {
+        /// Target ZIR module whose SCC members, call edges, loops, and
+        /// allocation flags must match `cert`.
+        module: &'a ZirModule,
+        /// Interner matching `module`.
+        interner: &'a Interner,
+    },
+}
+
 /// Cold-cache `--replay-only` verification environment supplying external subject
 /// bindings, expected required subjects, and optional `zed.pins` proof pin.
 #[derive(Clone, Debug)]
@@ -72,8 +88,12 @@ pub struct ReplayContext<'a> {
     pub proof_kernel_inputs: FastHashMap<Digest, ProofKernelReplayInput<'a>>,
     /// External DAGs keyed by `subject_digest` for `FpTaylorCert` witnesses.
     pub fptaylor_dags: FastHashMap<Digest, &'a FpTaylorDag>,
+    /// Caller-supplied trusted `cost_cert_digest(&cert)` keyed by `subject_digest`.
+    pub cost_cert_inputs: FastHashMap<Digest, Digest>,
     /// External ZIR modules keyed by `subject_digest` for `TraceOrderCert` witnesses.
     pub trace_order_inputs: FastHashMap<Digest, TraceOrderReplayInput<'a>>,
+    /// External trusted digest or ZIR module keyed by `subject_digest` for `TerminationCert` witnesses.
+    pub termination_cert_inputs: FastHashMap<Digest, TerminationReplayInput<'a>>,
     /// External before/after ZIR modules keyed by `subject_digest` for `CombinedOptCert` witnesses.
     pub combined_opt_inputs: FastHashMap<Digest, CombinedOptReplayInput<'a>>,
 }
@@ -95,7 +115,9 @@ impl<'a> ReplayContext<'a> {
             allow_assumed: false,
             proof_kernel_inputs: FastHashMap::default(),
             fptaylor_dags: FastHashMap::default(),
+            cost_cert_inputs: FastHashMap::default(),
             trace_order_inputs: FastHashMap::default(),
+            termination_cert_inputs: FastHashMap::default(),
             combined_opt_inputs: FastHashMap::default(),
         }
     }
@@ -151,6 +173,67 @@ impl<'a> ReplayContext<'a> {
         input: CombinedOptReplayInput<'a>,
     ) -> Self {
         self.combined_opt_inputs.insert(subject_digest, input);
+        self
+    }
+
+    /// Registers a trusted `(subject_digest, expected_cost_cert_digest)` pair for `CostCert` replay.
+    #[must_use]
+    pub fn with_cost_cert_input(
+        mut self,
+        subject_digest: Digest,
+        expected_cert_digest: Digest,
+    ) -> Self {
+        self.cost_cert_inputs
+            .insert(subject_digest, expected_cert_digest);
+        self
+    }
+
+    /// Registers a slice of trusted `(subject_digest, expected_cost_cert_digest)` pairs.
+    #[must_use]
+    pub fn with_cost_cert_inputs(mut self, inputs: &[(Digest, Digest)]) -> Self {
+        self.cost_cert_inputs.reserve(inputs.len());
+        for &(subject, expected_cert_digest) in inputs {
+            self.cost_cert_inputs.insert(subject, expected_cert_digest);
+        }
+        self
+    }
+
+    /// Registers a trusted [`TerminationReplayInput`] for `subject_digest`.
+    #[must_use]
+    pub fn with_termination_cert_input(
+        mut self,
+        subject_digest: Digest,
+        input: TerminationReplayInput<'a>,
+    ) -> Self {
+        self.termination_cert_inputs.insert(subject_digest, input);
+        self
+    }
+
+    /// Registers a slice of trusted `(subject_digest, expected_term_cert_digest)` pairs.
+    #[must_use]
+    pub fn with_termination_cert_inputs(mut self, inputs: &[(Digest, Digest)]) -> Self {
+        self.termination_cert_inputs.reserve(inputs.len());
+        for &(subject, expected_cert_digest) in inputs {
+            self.termination_cert_inputs.insert(
+                subject,
+                TerminationReplayInput::TrustedDigest(expected_cert_digest),
+            );
+        }
+        self
+    }
+
+    /// Registers a live ZIR module + interner for ZIR-bound `TerminationCert` replay.
+    #[must_use]
+    pub fn with_termination_zir_input(
+        mut self,
+        subject_digest: Digest,
+        module: &'a ZirModule,
+        interner: &'a Interner,
+    ) -> Self {
+        self.termination_cert_inputs.insert(
+            subject_digest,
+            TerminationReplayInput::ZirModule { module, interner },
+        );
         self
     }
 }

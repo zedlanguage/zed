@@ -9,13 +9,15 @@ use std::error::Error;
 use zed_check::unit_check::{
     AssumedFlagOp, AssumedUnitPosition, BinaryUnitOp, CmpKind, ConstNumericVal,
     E_UNIT_COMPARISON_REJECTED, E_UNIT_CONVERSION_REJECTED, E_UNIT_DUPLICATE_CONFLICT,
-    E_UNIT_INVALID_TEXT, E_UNIT_MISMATCH, E_UNIT_POLYMORPHIC_ERROR, E_UNIT_RESCALE_REJECTED,
-    GradedUnit, LogBase, NumericKind, PolyParamSpec, PolyUnitType, PolyUnitUnifier, QuantityType,
-    RescaleSite, TernaryUnitOp, UnaryUnitOp, UnitCheckEnv, UnitDeclAnnotation, UnitDef,
+    E_UNIT_INVALID_TEXT, E_UNIT_LOSSY_INT_SCALE, E_UNIT_MISMATCH, E_UNIT_POLYMORPHIC_ERROR,
+    E_UNIT_RESCALE_REJECTED, GradedUnit, LogBase, NumericKind, PolyParamSpec, PolyUnitType,
+    PolyUnitUnifier, QuantityType, RescaleSite, TernaryUnitOp, UnaryUnitOp, UnitArena,
+    UnitCheckContext, UnitCheckEnv, UnitCheckMode, UnitDeclAnnotation, UnitDef, UnitExpr,
     UnitFnParam, UnitFnSig, UnitOrigin, UnitSpelling, UnitTerm, check_arg_rescale, check_binary_op,
-    check_decl_unit_spec, check_explicit_to, check_fn_sig_subtype, check_ternary_op,
-    check_unary_op, check_unit_comparison, check_with_units, check_without_units,
-    fn_param_subtype_ok, fn_return_subtype_ok, instantiate_poly_call, propagate_assumed_flag,
+    check_binary_op_plan, check_decl_unit_spec, check_explicit_to, check_fn_sig_subtype,
+    check_ternary_op, check_unary_op, check_unit_comparison, check_unit_expr, check_with_units,
+    check_without_units, fn_param_subtype_ok, fn_return_subtype_ok, instantiate_poly_call,
+    propagate_assumed_flag,
 };
 use zed_intern::Interner;
 use zed_num::{Int, Rat};
@@ -869,5 +871,118 @@ fn poly_unifier_and_call_edge_cases() -> TestRes {
     let _ = env.register_unit_def(def_f, &mut int)?;
     let q_f = qty(&mut env, &mut int, NumericKind::F64, "°F")?;
     assert!(instantiate_poly_call(&env, &pair_scheme, &[q_c, q_f], &int, sp).is_err());
+    Ok(())
+}
+
+#[test]
+fn r6_r1_u4_point_binary_propagates_scale_and_rejects_lossy_int() -> TestRes {
+    let (mut env, mut int) = mk_env()?;
+    let sp = Span::synthetic();
+    let mut def_f = UnitDef::derived("°F", "K");
+    def_f.factor = Rat::new(Int::from(5), Int::from(9))?;
+    def_f.offset = Rat::new(Int::from(45_967), Int::from(180))?;
+    let _ = env.register_unit_def(def_f, &mut int)?;
+
+    let nine_fifths = Rat::new(Int::from(9), Int::from(5))?;
+    let five_ninths = Rat::new(Int::from(5), Int::from(9))?;
+
+    for kind in [NumericKind::Rat, NumericKind::F64, NumericKind::F32] {
+        let qf = qty(&mut env, &mut int, kind, "°F")?;
+        let qk = qty(&mut env, &mut int, kind, "K")?;
+        let p_add = check_binary_op_plan(&env, BinaryUnitOp::Add, &qf, &qk, &int, sp)
+            .map_err(|d| d.headline)?;
+        assert_eq!(p_add.point_scale, Some(nine_fifths.clone()));
+        assert!(p_add.ty.effective_unit().is_point());
+
+        let p_add_rev = check_binary_op_plan(&env, BinaryUnitOp::Add, &qk, &qf, &int, sp)
+            .map_err(|d| d.headline)?;
+        assert_eq!(p_add_rev.point_scale, Some(nine_fifths.clone()));
+
+        let p_sub_k = check_binary_op_plan(&env, BinaryUnitOp::Sub, &qf, &qk, &int, sp)
+            .map_err(|d| d.headline)?;
+        assert_eq!(p_sub_k.point_scale, Some(nine_fifths.clone()));
+
+        let p_sub_f = check_binary_op_plan(&env, BinaryUnitOp::Sub, &qf, &qf, &int, sp)
+            .map_err(|d| d.headline)?;
+        assert_eq!(p_sub_f.point_scale, Some(five_ninths.clone()));
+        assert!(!p_sub_f.ty.effective_unit().is_point());
+    }
+
+    // `Int` with non-integer point scale (`9/5` or `5/9`) MUST fail with `E_UNIT_LOSSY_INT_SCALE` + repairs!
+    let qi_f = qty(&mut env, &mut int, NumericKind::Int, "°F")?;
+    let qi_c = qty(&mut env, &mut int, NumericKind::Int, "°C")?;
+    let qi_k = qty(&mut env, &mut int, NumericKind::Int, "K")?;
+    for (op, a, b) in [
+        (BinaryUnitOp::Add, &qi_f, &qi_k),
+        (BinaryUnitOp::Add, &qi_k, &qi_f),
+        (BinaryUnitOp::Sub, &qi_f, &qi_k),
+        (BinaryUnitOp::Sub, &qi_f, &qi_f),
+    ] {
+        let err = check_binary_op(&env, op, a, b, &int, sp)
+            .err()
+            .ok_or("expected lossy int point scale error")?;
+        assert_eq!(err.code.as_str(), E_UNIT_LOSSY_INT_SCALE);
+        assert!(err.repairs.len() >= 3, "repairs={:?}", err.repairs);
+    }
+
+    // `Int` with unit-scale `°C ± K`, `°C - °C`, and `min(°F, °F)` MUST remain valid (`scale = 1`).
+    assert_eq!(
+        check_binary_op_plan(&env, BinaryUnitOp::Add, &qi_c, &qi_k, &int, sp)
+            .map_err(|d| d.headline)?
+            .point_scale,
+        Some(Rat::one())
+    );
+    assert_eq!(
+        check_binary_op_plan(&env, BinaryUnitOp::Sub, &qi_c, &qi_c, &int, sp)
+            .map_err(|d| d.headline)?
+            .point_scale,
+        Some(Rat::one())
+    );
+    assert_eq!(
+        check_binary_op_plan(&env, BinaryUnitOp::MinMax, &qi_f, &qi_f, &int, sp)
+            .map_err(|d| d.headline)?
+            .point_scale,
+        Some(Rat::one())
+    );
+
+    // Bidirectional `check_unit_expr` records `point_scales` in `CheckedUnitExpr`.
+    let mut arena = UnitArena::new();
+    let nf = arena.alloc(
+        UnitExpr::Lit(qty(&mut env, &mut int, NumericKind::F64, "°F")?),
+        sp,
+    );
+    let nk = arena.alloc(
+        UnitExpr::Lit(qty(&mut env, &mut int, NumericKind::F64, "K")?),
+        sp,
+    );
+    let add_e = arena.alloc(
+        UnitExpr::Binary {
+            op: BinaryUnitOp::Add,
+            lhs: nf,
+            rhs: nk,
+        },
+        sp,
+    );
+    let sub_e = arena.alloc(
+        UnitExpr::Binary {
+            op: BinaryUnitOp::Sub,
+            lhs: add_e,
+            rhs: nf,
+        },
+        sp,
+    );
+    let checked = check_unit_expr(
+        &mut env,
+        &arena,
+        &UnitCheckContext::default(),
+        sub_e,
+        &UnitCheckMode::Synth,
+        &mut int,
+    )
+    .map_err(|d| d.headline)?;
+    assert_eq!(
+        checked.point_scales,
+        vec![(add_e, nine_fifths), (sub_e, five_ninths)]
+    );
     Ok(())
 }

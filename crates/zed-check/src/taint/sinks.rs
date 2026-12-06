@@ -67,12 +67,40 @@ pub struct TaintSinkRule {
 
 impl TaintSinkRule {
     /// Returns `true` iff positional index `slot` or argument label `label` demands `#clean`.
+    ///
+    /// Unrecognized labels fail closed by falling back to `clean_arg_slots.contains(&slot)`.
     #[must_use]
     pub fn demands_clean_arg(&self, slot: usize, label: Option<&str>) -> bool {
         if let Some(lbl) = label {
-            return self.clean_arg_labels.iter().any(|l| l == lbl);
+            if self.clean_arg_labels.iter().any(|l| l == lbl) {
+                return true;
+            }
+            if self.is_known_non_clean_label(lbl) {
+                return false;
+            }
+            return self.clean_arg_slots.contains(&slot);
         }
         self.clean_arg_slots.contains(&slot)
+    }
+
+    fn is_known_non_clean_label(&self, lbl: &str) -> bool {
+        match self.kind {
+            TaintSinkKind::SqlQuery => matches!(lbl, "params" | "bindings" | "values"),
+            TaintSinkKind::CommandExec => matches!(lbl, "env" | "cwd" | "stdin"),
+            TaintSinkKind::MarkupTemplate => {
+                matches!(lbl, "data" | "ctx" | "context" | "params" | "values")
+            }
+            TaintSinkKind::RegexPattern => {
+                matches!(lbl, "subject" | "text" | "input" | "haystack")
+            }
+            TaintSinkKind::Custom => false,
+        }
+    }
+
+    /// `true` for handle-receiver methods (`db.query(sql)`, `db.exec(sql)`) whose
+    /// receiver is a handle rather than the UFCS first payload argument.
+    pub(super) fn is_handle_receiver_method(&self) -> bool {
+        matches!(self.name.as_str(), "query" | "exec")
     }
 }
 

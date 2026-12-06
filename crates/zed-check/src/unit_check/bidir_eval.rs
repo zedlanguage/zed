@@ -124,6 +124,7 @@ pub fn check_unit_expr(
             rescales: Vec::new(),
             conversions: Vec::new(),
             comparisons: Vec::new(),
+            point_scales: Vec::new(),
             poly_calls: Vec::new(),
             unit_reads: Vec::new(),
             interpolations: Vec::new(),

@@ -344,3 +344,105 @@ fn check_call_stmt_only_dep(
         .resolve(*s)
         .is_some_and(|n| is_builtin_write_sink_name(n) || n == "emit"))
 }
+
+/// Strictly iterative Form-0 fallback for expressions not yet classified by
+/// `finish_uniform_block` during main SCC checking (such as top-level
+/// `Decl::IndexedDef` and boundary key expressions checked in the post-pass).
+pub(super) fn is_unclassified_empty_expr(
+    env: &TypeEnv,
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+    root: ExprId,
+) -> bool {
+    let mut stack = vec![root];
+    let mut saw_block = false;
+    while let Some(eid) = stack.pop() {
+        match ast.expr(eid) {
+            Some(Expr::Block { stmts, tail }) => {
+                saw_block = true;
+                stack.extend(*tail);
+                if !push_unclassified_empty_stmts(ast, interner, stmts, &mut stack) {
+                    return false;
+                }
+            }
+            Some(Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            }) => {
+                stack.push(*then_branch);
+                stack.extend(*else_branch);
+            }
+            Some(Expr::Match { arms, .. }) if !arms.is_empty() => {
+                stack.extend(arms.iter().map(|a| a.body));
+            }
+            Some(Expr::For { body, .. }) => stack.push(*body),
+            Some(Expr::Call { callee, .. })
+                if is_known_empty_call(env, ast, resolved, interner, *callee) => {}
+            _ => return false,
+        }
+    }
+    saw_block
+}
+
+fn push_unclassified_empty_stmts(
+    ast: &AstArena,
+    interner: &Interner,
+    stmts: &[zed_syntax::ast::StmtId],
+    stack: &mut Vec<ExprId>,
+) -> bool {
+    let has_exposed = |targets: &[BindTarget]| {
+        targets
+            .iter()
+            .any(|t| matches!(t, BindTarget::Name(s) if primed_base_name(interner, *s).is_none()))
+    };
+    for &sid in stmts {
+        match ast.stmt(sid) {
+            Some(Stmt::Bind {
+                local: false,
+                targets,
+                ..
+            }) if has_exposed(targets) => return false,
+            Some(Stmt::Return(_) | Stmt::IndexedDef { .. }) => return false,
+            Some(Stmt::Expr(e)) => stack.push(*e),
+            Some(&Stmt::Decl(mut did)) => {
+                while let Some(Decl::Annotated { decl, .. }) = ast.decl(did) {
+                    did = *decl;
+                }
+                if let Some(Decl::Bind {
+                    local: false,
+                    targets,
+                    ..
+                }) = ast.decl(did)
+                    && has_exposed(targets)
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn is_known_empty_call(
+    env: &TypeEnv,
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+    callee: ExprId,
+) -> bool {
+    match resolved.expr_resolution(callee) {
+        Some(Resolution::Single(d)) if env.blocks.empty_defs.contains(d) => return true,
+        Some(Resolution::Overload(set_id)) => {
+            let cands = resolved.overload_candidates(*set_id);
+            return !cands.is_empty() && cands.iter().all(|d| env.blocks.empty_defs.contains(d));
+        }
+        _ => {}
+    }
+    is_builtin_or_unresolved_callee(resolved, callee)
+        && matches!(ast.expr(callee), Some(Expr::Name(s)) if interner
+            .resolve(*s)
+            .is_some_and(|n| is_builtin_write_sink_name(n) || n == "emit"))
+}

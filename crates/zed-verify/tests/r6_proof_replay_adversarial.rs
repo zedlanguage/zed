@@ -18,11 +18,11 @@ use zed_verify::{
     ProofExpr, ProofKernelReplayInput, ProofTerm, RatInterval, ReplayContext, ReplayError, SizeVar,
     TensorEntry, TerminationCert, TerminationMemberSpec, TerminationProofWitness,
     TerminationSccCert, TraceOrderCert, TraceOrderReplayInput, VarDomain, VerifyCert, WitnessBlock,
-    WitnessKind, ZedProofArtifact, certify_fptaylor, dag_digest, decode_proof_artifact,
-    decode_proof_artifact_text, encode_bilinear_cert, encode_cost_cert, encode_fptaylor_cert,
-    encode_linear_witness, encode_proof_artifact, encode_proof_artifact_text, encode_proof_term,
-    encode_termination_cert, encode_trace_order_cert, encode_verify_cert, expr_digest,
-    format_proof_pin, linear_witness_digest, parse_proof_pin, proof_artifact_digest,
+    WitnessKind, ZedProofArtifact, certify_fptaylor, cost_cert_digest, dag_digest,
+    decode_proof_artifact, decode_proof_artifact_text, encode_bilinear_cert, encode_cost_cert,
+    encode_fptaylor_cert, encode_linear_witness, encode_proof_artifact, encode_proof_artifact_text,
+    encode_proof_term, encode_termination_cert, encode_trace_order_cert, encode_verify_cert,
+    expr_digest, format_proof_pin, linear_witness_digest, parse_proof_pin, proof_artifact_digest,
     verify_cert_digest, verify_proof_artifact_replay_only,
 };
 use zed_zir::{
@@ -195,14 +195,10 @@ fn make_ranked_zir_module() -> Result<(ZirModule, Interner), Box<dyn Error>> {
 fn replay_only_structural_pin_and_grade_rejections() -> TestRes {
     let cost_a = tag_digest("cost_a");
     let cost_b = tag_digest("cost_b");
-    let block_a = WitnessBlock::new(
-        WitnessKind::CostCert,
-        encode_cost_cert(&make_cost_cert(cost_a)),
-    );
-    let block_b = WitnessBlock::new(
-        WitnessKind::CostCert,
-        encode_cost_cert(&make_cost_cert(cost_b)),
-    );
+    let cert_a = make_cost_cert(cost_a);
+    let cert_b = make_cost_cert(cost_b);
+    let block_a = WitnessBlock::new(WitnessKind::CostCert, encode_cost_cert(&cert_a));
+    let block_b = WitnessBlock::new(WitnessKind::CostCert, encode_cost_cert(&cert_b));
     let key_a = ProofCacheKey::new(cost_a, PROOF_KERNEL_VERSION, Vec::new(), Vec::new());
     let key_b = ProofCacheKey::new(cost_b, PROOF_KERNEL_VERSION, Vec::new(), Vec::new());
 
@@ -213,7 +209,10 @@ fn replay_only_structural_pin_and_grade_rejections() -> TestRes {
             (cost_b, key_b, block_b),
         ],
     )?;
-    let base_ctx = ReplayContext::default();
+    let base_ctx = ReplayContext::default().with_cost_cert_inputs(&[
+        (cost_a, cost_cert_digest(&cert_a)),
+        (cost_b, cost_cert_digest(&cert_b)),
+    ]);
     assert_eq!(
         verify_proof_artifact_replay_only(&valid, &base_ctx)?.grade,
         Grade::Proved
@@ -495,6 +494,16 @@ fn replay_only_rejects_missing_context_subject_mismatch_and_bad_payloads() -> Te
     let cost_mis = mk_art(wrong_d, WitnessKind::CostCert, encode_cost_cert(&cost))?;
     assert!(matches!(
         verify_proof_artifact_replay_only(&cost_mis, &ReplayContext::new()),
+        Err(ReplayError::MissingReplayContext {
+            kind: WitnessKind::CostCert,
+            ..
+        })
+    ));
+    assert!(matches!(
+        verify_proof_artifact_replay_only(
+            &cost_mis,
+            &ReplayContext::new().with_cost_cert_input(wrong_d, cost_cert_digest(&cost))
+        ),
         Err(ReplayError::SubjectMismatch {
             kind: WitnessKind::CostCert,
             ..
@@ -509,6 +518,16 @@ fn replay_only_rejects_missing_context_subject_mismatch_and_bad_payloads() -> Te
     )?;
     assert!(matches!(
         verify_proof_artifact_replay_only(&term_mis, &ReplayContext::new()),
+        Err(ReplayError::MissingReplayContext {
+            kind: WitnessKind::TerminationCert,
+            ..
+        })
+    ));
+    assert!(matches!(
+        verify_proof_artifact_replay_only(
+            &term_mis,
+            &ReplayContext::new().with_termination_cert_inputs(&[(wrong_d, wrong_d)])
+        ),
         Err(ReplayError::SubjectMismatch {
             kind: WitnessKind::TerminationCert,
             ..
@@ -766,6 +785,9 @@ fn all_eight_kinds_witness_decode_and_verify_failure_paths() -> TestRes {
             )],
         )
     };
+    let dec_ctx = ReplayContext::new()
+        .with_cost_cert_input(subj, subj)
+        .with_termination_cert_inputs(&[(subj, subj)]);
     for kind in [
         WitnessKind::LinearCert,
         WitnessKind::BilinearCert,
@@ -773,7 +795,7 @@ fn all_eight_kinds_witness_decode_and_verify_failure_paths() -> TestRes {
         WitnessKind::TerminationCert,
     ] {
         assert!(matches!(
-            verify_proof_artifact_replay_only(&mk(subj, kind, bad.clone())?, &ReplayContext::new()),
+            verify_proof_artifact_replay_only(&mk(subj, kind, bad.clone())?, &dec_ctx),
             Err(ReplayError::WitnessDecode { kind: k, .. }) if k == kind
         ));
     }
@@ -800,7 +822,7 @@ fn all_eight_kinds_witness_decode_and_verify_failure_paths() -> TestRes {
     assert!(matches!(
         verify_proof_artifact_replay_only(
             &mk(subj, WitnessKind::CostCert, encode_cost_cert(&bad_cost))?,
-            &ReplayContext::new()
+            &ReplayContext::new().with_cost_cert_input(subj, cost_cert_digest(&bad_cost))
         ),
         Err(ReplayError::WitnessVerifyFailed {
             kind: WitnessKind::CostCert,
@@ -819,6 +841,7 @@ fn all_eight_kinds_witness_decode_and_verify_failure_paths() -> TestRes {
                 encode_termination_cert(&bad_term)
             )?,
             &ReplayContext::new()
+                .with_termination_cert_inputs(&[(bad_term.digest, bad_term.digest)])
         ),
         Err(ReplayError::WitnessVerifyFailed {
             kind: WitnessKind::TerminationCert,

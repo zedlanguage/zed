@@ -24,7 +24,7 @@ use super::tiling::LayoutAccessPlan;
 /// tiled `GEMM` over certified [`LayoutAccessPlan`]s.
 ///
 /// - When `mode == LinearStrideStep`, `a`, `b`, and `c` have already passed the
-///   normative `is_affine == true` gate and emit direct affine stride-stepping.
+///   normative `is_affine == true` guard and emit direct affine stride-stepping.
 /// - When `mode == ExactAffineXor`, any non-affine GF(2) XOR swizzle computes
 ///   exact two-level bit-swizzled element offsets in Cranelift SSA IR.
 pub(super) fn build_tiled_gemm_ir(
