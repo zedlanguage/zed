@@ -80,18 +80,18 @@ main() -> int = (a(3) else #fuelExhausted -> -1) + (b(4) else #fuelExhausted -> 
     Ok(())
 }
 
-/// `R4-R9-U2`: Covers the remaining four `is_callback_join_prim` primitives
-/// (`Reindex`, `Join3`, `JoinDiff`, `JoinNWay`) inside `@fuel(2)` functions with
-/// owned heap values, bounded non-hanging post-trip sentinels (`999 + live.len`),
-/// exact 4-way differential parity, and `live_objects() == 0`.
+/// `R4-R9-U2`: Covers `Reindex`, `Join3`, `JoinDiff`, and `JoinNWay` inside
+/// `@fuel(2)` functions with owned heap values, exact 4-way differential
+/// parity, and `live_objects() == 0`.
 ///
 /// - `Reindex` (`val_fn`) and `Join3` (`onL`, `onB`, `onR`) invoke user closures
-///   that trip the enclosing SCC and catch `#fuelExhausted`; removing either from
-///   `is_callback_join_prim` skips `emit_post_non_scc_fuel_check`, evaluates
-///   `999 + live.len` (`int:1001`), and fails immediately without hanging.
-/// - `JoinDiff` and `JoinNWay` currently take no user closure callbacks and are
-///   verified inside fueled functions for both within-budget execution and
-///   zero-leak `#fuelExhausted` unwinding across all 4 engines.
+///   that trip the enclosing SCC and catch `#fuelExhausted`; un-maskable
+///   allocation-budget `#1077` kills for all 8 callback primitives live in
+///   `r4_r10_w1_fuel_regressions.rs`.
+/// - `JoinDiff` and `JoinNWay` take no user closure callbacks (and are excluded
+///   from `is_callback_join_prim`) and are verified inside fueled functions for
+///   both within-budget execution and zero-leak `#fuelExhausted` unwinding across
+///   all 4 engines.
 #[test]
 fn r4_r9_u2_remaining_four_callback_join_prims_bounded_4way() -> TestRes {
     let callback_cases: &[(&str, PrimOp, &str, &str)] = &[

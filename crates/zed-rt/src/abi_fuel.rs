@@ -12,6 +12,10 @@ use crate::stack::RtContext;
 ///
 /// # Safety
 /// `ctx` must be null or an exclusively borrowed live [`RtContext`] pointer.
+/// If `zed_rt_par_bool_run` may execute while this scope remains active,
+/// `stack_slot_ptr` must be `0` or a valid pointer to a live 16-byte aligned
+/// `[rem: u64, tripped: u64]` stack slot on the current thread until the
+/// matching [`zed_rt_fuel_exit`].
 #[expect(unsafe_code, reason = "C-ABI active fuel scope enter entrypoint")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_fuel_enter(
@@ -23,7 +27,7 @@ pub unsafe extern "C" fn zed_rt_fuel_enter(
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return stack_slot_ptr;
     };
-    c.fuel.enter(scc_id, stack_slot_ptr)
+    c.fuel.enter_live_slot(scc_id, stack_slot_ptr)
 }
 
 /// Pops the top active fueled SCC scope on `ctx` when its SCC ID equals `scc_id`

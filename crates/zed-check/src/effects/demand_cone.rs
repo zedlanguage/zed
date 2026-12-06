@@ -13,8 +13,10 @@ use zed_syntax::ast::{AstArena, BinOp, Decl, DeclId, Expr, ExprId, ParBoolOp, St
 
 use crate::env::TypeEnv;
 
-use super::demand_cone_own::OwnEffectSpec;
-use super::demand_cone_state::{ChainState, ExprCone, RegionState, extract_after_local_targets};
+use super::demand_cone_state::{
+    ChainState, ExprCone, FinishBindStep, FinishBlockStep, FinishParBoolStep, FinishPushStep,
+    FinishUnorderedStep, RegionState, extract_after_local_targets,
+};
 use super::par_bool_diag::emit_cryptosafe_full_scan_note;
 use super::walk::{push_non_block_children, push_stmt_body_exprs};
 
@@ -67,63 +69,28 @@ fn emit_sorted_cryptosafe_notes(env: &mut TypeEnv, ast: &AstArena) {
 }
 
 pub(super) enum DStep {
-    EnterExpr {
-        eid: ExprId,
-        pred: ChainState,
-        forced_targets: Vec<u32>,
-    },
-    FinishAnnotated {
-        span: Span,
-        after_cone: ExprCone,
-    },
-    FinishUnordered {
-        parent_eid: ExprId,
-        operands: Vec<ExprId>,
-        own: Option<OwnEffectSpec>,
-        pred: ChainState,
-    },
-    AfterSeqFirst {
-        rest: Vec<ExprId>,
-        after_pred: ChainState,
-    },
-    FinishBranches {
-        count: usize,
-    },
-    FinishParBool {
-        par_eid: ExprId,
-        op: ParBoolOp,
-        live_operands: Vec<(usize, ExprId)>,
-        forced_targets: Vec<u32>,
-        pred_conflicted: bool,
-    },
-    ExecBlockStmt {
-        sid: StmtId,
-        pred: ChainState,
-    },
-    FinishBindStmt {
-        def_ids: Vec<(DefId, SymId)>,
-        rhs_eid: ExprId,
-        rhs_span: Span,
-        after_targets: Vec<u32>,
-        exposed: bool,
-    },
-    FinishPushStmt {
-        val_eid: ExprId,
-        span: Span,
-        keypath_only: bool,
-        key_count: usize,
-        after_cone: ExprCone,
-        pred: ChainState,
-    },
-    RecordBlockStmt {
-        eid: ExprId,
-    },
-    FinishBlock {
-        block_eid: ExprId,
-        has_tail: bool,
-        exposed_start: usize,
-        stmt_eff_start: usize,
-    },
+    EnterExpr { eid: ExprId, pred: ChainState },
+    EnterExprForced(Box<(ExprId, ChainState, Vec<u32>)>),
+    FinishAnnotated(Box<(Span, ExprCone)>),
+    FinishUnordered(Box<FinishUnorderedStep>),
+    AfterSeqFirst(Box<(Vec<ExprId>, ChainState)>),
+    FinishBranches { count: usize },
+    FinishParBool(Box<FinishParBoolStep>),
+    ExecBlockStmt { sid: StmtId, pred: ChainState },
+    FinishBindStmt(Box<FinishBindStep>),
+    FinishPushStmt(Box<FinishPushStep>),
+    RecordBlockStmt { eid: ExprId },
+    FinishBlock(Box<FinishBlockStep>),
+}
+
+impl DStep {
+    pub(super) fn enter(eid: ExprId, pred: ChainState, forced_targets: Vec<u32>) -> Self {
+        if forced_targets.is_empty() {
+            Self::EnterExpr { eid, pred }
+        } else {
+            Self::EnterExprForced(Box::new((eid, pred, forced_targets)))
+        }
+    }
 }
 
 pub(super) struct RegionChecker<'a> {
@@ -144,7 +111,6 @@ impl RegionChecker<'_> {
         let mut work = vec![DStep::EnterExpr {
             eid: root,
             pred: ChainState::Empty,
-            forced_targets: Vec::new(),
         }];
         let mut vals: Vec<ExprCone> = Vec::new();
         while let Some(step) = work.pop() {
@@ -194,13 +160,9 @@ impl RegionChecker<'_> {
                 }
             }
             if !after_cone.is_empty() {
-                work.push(DStep::FinishAnnotated { span, after_cone });
+                work.push(DStep::FinishAnnotated(Box::new((span, after_cone))));
             }
-            work.push(DStep::EnterExpr {
-                eid: *inner,
-                pred: next_pred,
-                forced_targets,
-            });
+            work.push(DStep::enter(*inner, next_pred, forced_targets));
             return;
         }
         self.dispatch_enter_expr(eid, expr, pred, forced_targets, work, vals);
@@ -272,18 +234,17 @@ impl RegionChecker<'_> {
             .filter(|&(_, &opnd)| !self.env.effects.is_branch_dead(opnd))
             .map(|(i, &opnd)| (i, opnd))
             .collect();
-        work.push(DStep::FinishParBool {
+        work.push(DStep::FinishParBool(Box::new(FinishParBoolStep {
             par_eid: eid,
             op,
             live_operands: live.clone(),
             forced_targets,
             pred_conflicted: after_pred == ChainState::Conflicted,
-        });
+        })));
         for &(_, opnd) in live.iter().rev() {
             work.push(DStep::EnterExpr {
                 eid: opnd,
                 pred: after_pred,
-                forced_targets: Vec::new(),
             });
         }
     }
@@ -298,17 +259,16 @@ impl RegionChecker<'_> {
     ) {
         let exposed_start = self.exposed_binds.len();
         let stmt_eff_start = self.block_stmt_effects.len();
-        work.push(DStep::FinishBlock {
+        work.push(DStep::FinishBlock(Box::new(FinishBlockStep {
             block_eid: eid,
             has_tail: tail.is_some(),
             exposed_start,
             stmt_eff_start,
-        });
+        })));
         if let Some(t) = tail {
             work.push(DStep::EnterExpr {
                 eid: t,
                 pred: after_pred,
-                forced_targets: Vec::new(),
             });
         }
         for &sid in stmts.iter().rev() {
@@ -326,11 +286,10 @@ impl RegionChecker<'_> {
         after_pred: ChainState,
         work: &mut Vec<DStep>,
     ) {
-        work.push(DStep::AfterSeqFirst { rest, after_pred });
+        work.push(DStep::AfterSeqFirst(Box::new((rest, after_pred))));
         work.push(DStep::EnterExpr {
             eid: first,
             pred: after_pred,
-            forced_targets: Vec::new(),
         });
     }
 
@@ -356,7 +315,6 @@ impl RegionChecker<'_> {
             work.push(DStep::EnterExpr {
                 eid: e,
                 pred: next_pred,
-                forced_targets: Vec::new(),
             });
         }
     }

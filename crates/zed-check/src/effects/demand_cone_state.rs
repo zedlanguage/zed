@@ -8,11 +8,51 @@ use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{Annot, AstArena, Expr, ExprId};
+use zed_syntax::ast::{Annot, AstArena, Expr, ExprId, ParBoolOp};
 
 use super::EffectTable;
 use super::demand_cone_keys::{DistinctKeyHit, DkSpan};
+use super::demand_cone_own::OwnEffectSpec;
 use super::par_bool_diag::{EffectSiteKind, OperandEffectTrace, TraceHop};
+
+pub(super) struct FinishUnorderedStep {
+    pub(super) parent_eid: ExprId,
+    pub(super) operands: Vec<ExprId>,
+    pub(super) own: Option<OwnEffectSpec>,
+    pub(super) pred: ChainState,
+}
+
+pub(super) struct FinishParBoolStep {
+    pub(super) par_eid: ExprId,
+    pub(super) op: ParBoolOp,
+    pub(super) live_operands: Vec<(usize, ExprId)>,
+    pub(super) forced_targets: Vec<u32>,
+    pub(super) pred_conflicted: bool,
+}
+
+pub(super) struct FinishBindStep {
+    pub(super) def_ids: Vec<(DefId, SymId)>,
+    pub(super) rhs_eid: ExprId,
+    pub(super) rhs_span: Span,
+    pub(super) after_targets: Vec<u32>,
+    pub(super) exposed: bool,
+}
+
+pub(super) struct FinishPushStep {
+    pub(super) val_eid: ExprId,
+    pub(super) span: Span,
+    pub(super) keypath_only: bool,
+    pub(super) key_count: usize,
+    pub(super) after_cone: ExprCone,
+    pub(super) pred: ChainState,
+}
+
+pub(super) struct FinishBlockStep {
+    pub(super) block_eid: ExprId,
+    pub(super) has_tail: bool,
+    pub(super) exposed_start: usize,
+    pub(super) stmt_eff_start: usize,
+}
 
 /// Dense identifier for one direct external-effect site inside a checked body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

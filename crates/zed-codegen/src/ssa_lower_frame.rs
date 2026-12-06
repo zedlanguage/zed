@@ -159,6 +159,7 @@ impl FuncFrameSlots {
         zir: &ZirModule,
         frame_index: &FrameLowerIndex,
         root_rid: RegionId,
+        inline_par_bool: bool,
         builder: &mut FunctionBuilder<'_>,
     ) {
         self.clear();
@@ -197,10 +198,10 @@ impl FuncFrameSlots {
                         }
                     }
                     NodeKind::ParBool {
-                        full_scan: true,
+                        full_scan,
                         branches,
                         ..
-                    } => {
+                    } if full_scan || inline_par_bool => {
                         for &br in zir.par_bool_branches(branches).unwrap_or(&[]) {
                             work.push((br, scope_rid));
                         }

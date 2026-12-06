@@ -418,10 +418,7 @@ fn lower_node<M: Module>(
         NodeKind::Gamma { .. }
             | NodeKind::Theta { .. }
             | NodeKind::ElseHandle { .. }
-            | NodeKind::ParBool {
-                full_scan: true,
-                ..
-            }
+            | NodeKind::ParBool { .. }
     );
     fl.rc_ledger
         .before_node(fl.mctx.zir, fl.mctx.rc, rid, nid, is_compound);

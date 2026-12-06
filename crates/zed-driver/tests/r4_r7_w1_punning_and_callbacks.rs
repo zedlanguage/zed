@@ -552,10 +552,11 @@ main() -> int = g(500) else #fuelExhausted -> -1;
 }
 
 /// `R4-R8-U4`: Callback-invoking collection `PrimOp`s (`sortBy`, `chunkBy`,
-/// `scan`, `group`, `discardTopDown`, `sliceByKey`) emit a post-call fuel-tripped
-/// check in native JIT & AOT so a tripped enclosing SCC aborts immediately without
-/// executing the bounded post-trip sentinel (`999 + live.len`) and releases all
-/// owned heap values (`live_objects == 0`).
+/// `scan`, `group`, `discardTopDown`, `sliceByKey`) preserve 4-way differential
+/// parity and release all owned heap values (`live_objects == 0`) when a
+/// callback trips the enclosing `@fuel` SCC. Un-maskable post-trip allocation
+/// budget `#1077` kills for all 8 callback primitives live in
+/// `r4_r10_w1_fuel_regressions.rs`.
 #[test]
 fn r4_r8_u4_callback_join_prims_post_trip_early_exit_4way() -> TestRes {
     let cases: &[(&str, &str, &str)] = &[

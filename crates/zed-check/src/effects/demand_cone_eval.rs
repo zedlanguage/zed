@@ -11,7 +11,7 @@ use zed_syntax::ast::{DisplayExpr, Expr, ExprId, StringPart};
 use super::demand_cone::{DStep, RegionChecker};
 use super::demand_cone_keys::{DistinctKeyChecker, DistinctKeyHit};
 use super::demand_cone_own::OwnEffectSpec;
-use super::demand_cone_state::{ChainState, ExprCone, SiteId};
+use super::demand_cone_state::{ChainState, ExprCone, FinishUnorderedStep, SiteId};
 use super::par_bool_diag::emit_concurrent_external_effect;
 
 impl RegionChecker<'_> {
@@ -22,41 +22,31 @@ impl RegionChecker<'_> {
         vals: &mut Vec<ExprCone>,
     ) {
         match step {
-            DStep::EnterExpr {
-                eid,
-                pred,
-                forced_targets,
-            } => {
+            DStep::EnterExpr { eid, pred } => {
+                self.enter_expr(eid, pred, Vec::new(), work, vals);
+            }
+            DStep::EnterExprForced(data) => {
+                let (eid, pred, forced_targets) = *data;
                 self.enter_expr(eid, pred, forced_targets, work, vals);
             }
-            DStep::FinishAnnotated { span, after_cone } => {
+            DStep::FinishAnnotated(data) => {
+                let (span, after_cone) = *data;
                 self.finish_annotated(span, after_cone, vals);
             }
-            DStep::FinishUnordered {
-                parent_eid,
-                operands,
-                own,
-                pred,
-            } => {
-                self.finish_unordered(parent_eid, &operands, own, pred, vals);
+            DStep::FinishUnordered(data) => {
+                self.finish_unordered(data.parent_eid, &data.operands, data.own, data.pred, vals);
             }
-            DStep::AfterSeqFirst { rest, after_pred } => {
-                self.after_seq_first(&rest, after_pred, work, vals);
+            DStep::AfterSeqFirst(data) => {
+                self.after_seq_first(&data.0, data.1, work, vals);
             }
             DStep::FinishBranches { count } => self.finish_branches(count, vals),
-            DStep::FinishParBool {
-                par_eid,
-                op,
-                live_operands,
-                forced_targets,
-                pred_conflicted,
-            } => {
+            DStep::FinishParBool(data) => {
                 self.finish_par_bool(
-                    par_eid,
-                    op,
-                    &live_operands,
-                    &forced_targets,
-                    pred_conflicted,
+                    data.par_eid,
+                    data.op,
+                    &data.live_operands,
+                    &data.forced_targets,
+                    data.pred_conflicted,
                     vals,
                 );
             }
@@ -169,19 +159,19 @@ impl RegionChecker<'_> {
             }
             return;
         }
-        work.push(DStep::FinishUnordered {
+        work.reserve(operands.len() + 1);
+        vals.reserve(operands.len());
+        let finish_idx = work.len();
+        work.push(DStep::FinishBranches { count: 0 });
+        for &opnd in operands.iter().rev() {
+            work.push(DStep::EnterExpr { eid: opnd, pred });
+        }
+        work[finish_idx] = DStep::FinishUnordered(Box::new(FinishUnorderedStep {
             parent_eid: eid,
-            operands: operands.clone(),
+            operands,
             own,
             pred,
-        });
-        for &opnd in operands.iter().rev() {
-            work.push(DStep::EnterExpr {
-                eid: opnd,
-                pred,
-                forced_targets: Vec::new(),
-            });
-        }
+        }));
     }
 
     pub(super) fn finish_unordered(
@@ -193,12 +183,12 @@ impl RegionChecker<'_> {
         vals: &mut Vec<ExprCone>,
     ) {
         let start = vals.len().saturating_sub(operands.len());
-        let child_cones: Vec<ExprCone> = vals.drain(start..).collect();
         let parent_span = self
             .ast
             .expr_span(parent_eid)
             .unwrap_or_else(Span::synthetic);
-        let combined = self.combine_unordered_cones(parent_span, operands, &child_cones);
+        let combined = self.combine_unordered_cones(parent_span, operands, &vals[start..]);
+        vals.truncate(start);
         let eff_pred = self.chain_pred_with_cone(pred, combined);
         let out = if let Some(spec) = own {
             self.materialize_own_effect(parent_eid, spec, combined, eff_pred)

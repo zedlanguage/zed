@@ -80,19 +80,36 @@ pub unsafe extern "C" fn zed_rt_par_bool_run(
     if cancelled {
         return Word::atom(PAR_BOOL_CANCELLED_ATOM);
     }
-    if lanes.len() == 1 {
-        // SAFETY: `lanes[0]` is a compiled Cranelift branch thunk valid for `(ctx, env_ptr, flag)`.
-        return unsafe { (lanes[0])(ctx, env.as_ptr(), flag_ptr) };
-    }
     if has_active_fuel {
         // SAFETY: `ctx` is exclusively owned and no `&mut RtContext` aliases across lane calls.
         return unsafe { run_par_bool_serial_fueled(ctx, op, lanes, env) };
+    }
+    if lanes.len() == 1 {
+        // SAFETY: `lanes[0]` is a compiled Cranelift branch thunk valid for `(ctx, env_ptr, flag)`.
+        return unsafe { (lanes[0])(ctx, env.as_ptr(), flag_ptr) };
     }
     // SAFETY: `ctx` was validated non-null and exclusively borrowed above.
     let Some(parent) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
     run_par_bool_multi(parent, op, lanes, env)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "reading tripped flag at offset 8 of active C-ABI stack-pinned [remaining, tripped] fuel slots"
+)]
+unsafe fn any_active_fuel_tripped(c: &RtContext) -> bool {
+    for counter_ptr in c.fuel.active_live_slots() {
+        let slot_ptr = std::ptr::with_exposed_provenance::<u64>(counter_ptr);
+        // SAFETY: Every `active_live_slots()` pointer was registered via `unsafe fn zed_rt_fuel_enter`
+        // pointing to a live caller stack slot `[remaining: u64, tripped: u64]` on this thread.
+        let tripped = unsafe { *slot_ptr.add(1) };
+        if tripped != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 #[expect(
@@ -106,13 +123,21 @@ unsafe fn run_par_bool_serial_fueled(
     env: &[Word],
 ) -> Word {
     for &lane_fn in lanes {
-        let (cancelled, flag_ptr) = {
+        let (cancelled, tripped, flag_ptr) = {
             // SAFETY: `ctx` was validated non-null by `zed_rt_par_bool_run` and no alias is held across `lane_fn`.
             let c = unsafe { &*ctx };
-            (c.is_cancelled(), c.cancel_flag_ptr())
+            (
+                c.is_cancelled(),
+                // SAFETY: Active fuel slots on `c.fuel` remain live on the current thread stack.
+                unsafe { any_active_fuel_tripped(c) },
+                c.cancel_flag_ptr(),
+            )
         };
         if cancelled {
             return Word::atom(PAR_BOOL_CANCELLED_ATOM);
+        }
+        if tripped {
+            return Word::bool(op.identity());
         }
         // SAFETY: `lane_fn` is a valid compiled thunk invoked with exclusive `ctx`.
         let res = unsafe { lane_fn(ctx, env.as_ptr(), flag_ptr) };
@@ -123,7 +148,8 @@ unsafe fn run_par_bool_serial_fueled(
             return Word::atom(PAR_BOOL_CANCELLED_ATOM);
         }
         if let Some(b) = res.as_bool() {
-            if b == op.absorbing() {
+            // SAFETY: Active fuel slots on `c.fuel` remain live on the current thread stack.
+            if b == op.absorbing() || unsafe { any_active_fuel_tripped(c) } {
                 return Word::bool(b);
             }
         } else {
@@ -265,4 +291,117 @@ pub unsafe extern "C" fn zed_rt_par_bool_combine_full_scan(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[expect(unsafe_code, reason = "test thunk inspecting env counter word")]
+    unsafe extern "C" fn trip_fuel_and_return_true(
+        _ctx: *mut RtContext,
+        env_ptr: *const Word,
+        _cancel: *const u8,
+    ) -> Word {
+        // SAFETY: `env_ptr` points to 2 initialized test words: `[fuel_slot_addr, lane_calls_addr]`.
+        let (slot_addr, calls_addr) = unsafe {
+            (
+                (*env_ptr).payload as usize,
+                (*env_ptr.add(1)).payload as usize,
+            )
+        };
+        let slot = std::ptr::with_exposed_provenance_mut::<u64>(slot_addr);
+        let calls = std::ptr::with_exposed_provenance_mut::<u64>(calls_addr);
+        // SAFETY: Test owns both stack locations exclusively for the duration of the serial call.
+        unsafe {
+            *calls += 1;
+            *slot.add(1) = 1;
+        }
+        Word::bool(true)
+    }
+
+    #[expect(unsafe_code, reason = "test thunk recording whether lane 1 ran")]
+    unsafe extern "C" fn bump_lane_calls(
+        _ctx: *mut RtContext,
+        env_ptr: *const Word,
+        _cancel: *const u8,
+    ) -> Word {
+        // SAFETY: `env_ptr` points to 2 initialized test words: `[fuel_slot_addr, lane_calls_addr]`.
+        let calls_addr = unsafe { (*env_ptr.add(1)).payload as usize };
+        let calls = std::ptr::with_exposed_provenance_mut::<u64>(calls_addr);
+        // SAFETY: Test owns `calls` exclusively for the duration of the serial call.
+        unsafe {
+            *calls += 1;
+        }
+        Word::bool(true)
+    }
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "calling C-ABI zed_rt_par_bool_run directly with stack fuel slot"
+    )]
+    fn serial_fueled_par_bool_exits_early_when_fuel_pre_tripped_or_tripped_in_lane0() {
+        let mut ctx = RtContext::default();
+        let mut fuel_slot = [0u64, 1u64];
+        let mut calls = 0u64;
+        let slot_addr = fuel_slot.as_mut_ptr().expose_provenance();
+        let calls_addr = std::ptr::addr_of_mut!(calls).expose_provenance();
+        let env = [Word::int(slot_addr as i64), Word::int(calls_addr as i64)];
+        let lanes: [ParBoolLaneFn; 2] = [trip_fuel_and_return_true, bump_lane_calls];
+
+        // SAFETY: `ctx` is live and `slot_addr` points to live stack `[u64; 2]`.
+        let _ = unsafe { crate::abi_fuel::zed_rt_fuel_enter(&mut ctx, 1, slot_addr) };
+        // 1. Pre-tripped fuel skips even lane 0 cleanly.
+        // SAFETY: `ctx`, `lanes`, and `env` are valid for the duration of the C-ABI call.
+        let pre = unsafe {
+            zed_rt_par_bool_run(
+                &mut ctx,
+                0,
+                lanes.as_ptr(),
+                lanes.len(),
+                env.as_ptr(),
+                env.len(),
+            )
+        };
+        assert_eq!(pre, Word::bool(true));
+        assert_eq!(calls, 0);
+
+        // 2. Lane 0 trips fuel mid-execution: lane 1 must NOT execute.
+        fuel_slot[1] = 0;
+        // SAFETY: `ctx`, `lanes`, and `env` are valid for the duration of the C-ABI call.
+        let mid = unsafe {
+            zed_rt_par_bool_run(
+                &mut ctx,
+                0,
+                lanes.as_ptr(),
+                lanes.len(),
+                env.as_ptr(),
+                env.len(),
+            )
+        };
+        assert_eq!(mid, Word::bool(true));
+        assert_eq!(calls, 1);
+        assert_eq!(fuel_slot[1], 1);
+        // 3. Untripped fuel runs both lanes serially to completion.
+        fuel_slot[1] = 0;
+        let both: [ParBoolLaneFn; 2] = [bump_lane_calls, bump_lane_calls];
+        // SAFETY: `ctx`, `both`, and `env` are valid for the duration of the C-ABI call.
+        let ok = unsafe {
+            zed_rt_par_bool_run(
+                &mut ctx,
+                0,
+                both.as_ptr(),
+                both.len(),
+                env.as_ptr(),
+                env.len(),
+            )
+        };
+        assert_eq!(ok, Word::bool(true));
+        assert_eq!(calls, 3);
+        assert_eq!(fuel_slot[1], 0);
+        // SAFETY: `ctx` is live and matches the preceding `zed_rt_fuel_enter(1)`.
+        unsafe { crate::abi_fuel::zed_rt_fuel_exit(&mut ctx, 1) };
+        assert_eq!(ctx.heap.live_objects(), 0);
+    }
 }

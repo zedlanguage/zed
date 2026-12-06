@@ -300,12 +300,7 @@ fn build_restitute_body<M: Module>(
         needs_stack_guard,
         fuel_shadow_mask,
     });
-    mctx.ext.active_frame_slots.prepare_for_root(
-        mctx.zir,
-        &mctx.ext.frame_index,
-        meta.body,
-        &mut builder,
-    );
+    mctx.ext.prepare_root(mctx.zir, meta.body, &mut builder);
     if needs_stack_guard {
         let rest = Some((rest_mask, ovf_untouched));
         emit_stack_guard_prologue(

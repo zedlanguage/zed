@@ -12,7 +12,9 @@ use zed_syntax::ast::{Annot, AstArena, BindTarget, Decl, DeclId, Expr, ExprId, S
 
 use super::EffectTable;
 use super::demand_cone::{DStep, RegionChecker};
-use super::demand_cone_state::{ChainState, ExprCone, ParHit, extract_after_local_targets};
+use super::demand_cone_state::{
+    ChainState, ExprCone, FinishBindStep, FinishPushStep, ParHit, extract_after_local_targets,
+};
 use super::direct::is_primed_loop_push;
 use super::par_bool_diag::EffectSiteKind;
 use super::port_policy::{PortCommuteFacet, is_builtin_keypath_push_target};
@@ -112,27 +114,21 @@ impl RegionChecker<'_> {
     ) {
         match step {
             DStep::ExecBlockStmt { sid, pred } => self.exec_block_stmt(sid, pred, work),
-            DStep::FinishBindStmt {
-                def_ids,
-                rhs_eid,
-                rhs_span,
-                after_targets,
-                exposed,
-            } => self.finish_bind_stmt(&def_ids, rhs_eid, rhs_span, &after_targets, exposed, vals),
-            DStep::FinishPushStmt {
-                val_eid,
-                span,
-                keypath_only,
-                key_count,
-                after_cone,
-                pred,
-            } => self.finish_push_stmt(
-                val_eid,
-                span,
-                keypath_only,
-                key_count,
-                after_cone,
-                pred,
+            DStep::FinishBindStmt(data) => self.finish_bind_stmt(
+                &data.def_ids,
+                data.rhs_eid,
+                data.rhs_span,
+                &data.after_targets,
+                data.exposed,
+                vals,
+            ),
+            DStep::FinishPushStmt(data) => self.finish_push_stmt(
+                data.val_eid,
+                data.span,
+                data.keypath_only,
+                data.key_count,
+                data.after_cone,
+                data.pred,
                 vals,
             ),
             DStep::RecordBlockStmt { eid } => {
@@ -141,12 +137,13 @@ impl RegionChecker<'_> {
                     self.block_stmt_effects.push((eid, cone));
                 }
             }
-            DStep::FinishBlock {
-                block_eid,
-                has_tail,
-                exposed_start,
-                stmt_eff_start,
-            } => self.finish_block(block_eid, has_tail, exposed_start, stmt_eff_start, vals),
+            DStep::FinishBlock(data) => self.finish_block(
+                data.block_eid,
+                data.has_tail,
+                data.exposed_start,
+                data.stmt_eff_start,
+                vals,
+            ),
             _ => {}
         }
     }
@@ -173,20 +170,12 @@ impl RegionChecker<'_> {
             | Stmt::Until(e)
             | Stmt::IndexedDef { value: e, .. } => {
                 work.push(DStep::RecordBlockStmt { eid: *e });
-                work.push(DStep::EnterExpr {
-                    eid: *e,
-                    pred,
-                    forced_targets: Vec::new(),
-                });
+                work.push(DStep::EnterExpr { eid: *e, pred });
             }
             Stmt::Return(vs) => {
                 for &v in vs.iter().rev() {
                     work.push(DStep::RecordBlockStmt { eid: v });
-                    work.push(DStep::EnterExpr {
-                        eid: v,
-                        pred,
-                        forced_targets: Vec::new(),
-                    });
+                    work.push(DStep::EnterExpr { eid: v, pred });
                 }
             }
             Stmt::Break | Stmt::Error => {}
@@ -229,16 +218,9 @@ impl RegionChecker<'_> {
                 let next_pred = self.chain_pred_with_cone(pred, after_cone);
                 work.push(DStep::RecordBlockStmt { eid: *e });
                 if !after_cone.is_empty() {
-                    work.push(DStep::FinishAnnotated {
-                        span: dspan,
-                        after_cone,
-                    });
+                    work.push(DStep::FinishAnnotated(Box::new((dspan, after_cone))));
                 }
-                work.push(DStep::EnterExpr {
-                    eid: *e,
-                    pred: next_pred,
-                    forced_targets: targets,
-                });
+                work.push(DStep::enter(*e, next_pred, targets));
             }
             _ => {}
         }
@@ -277,24 +259,17 @@ impl RegionChecker<'_> {
             }
         }
         let rhs_span = self.ast.expr_span(value).unwrap_or(stmt_span);
-        work.push(DStep::FinishBindStmt {
+        work.push(DStep::FinishBindStmt(Box::new(FinishBindStep {
             def_ids,
             rhs_eid: value,
             rhs_span,
             after_targets: decl_targets.clone(),
             exposed: !is_local,
-        });
+        })));
         if !after_cone.is_empty() {
-            work.push(DStep::FinishAnnotated {
-                span: stmt_span,
-                after_cone,
-            });
+            work.push(DStep::FinishAnnotated(Box::new((stmt_span, after_cone))));
         }
-        work.push(DStep::EnterExpr {
-            eid: value,
-            pred: next_pred,
-            forced_targets: decl_targets,
-        });
+        work.push(DStep::enter(value, next_pred, decl_targets));
     }
 
     fn schedule_push(
@@ -308,11 +283,7 @@ impl RegionChecker<'_> {
     ) {
         if is_primed_loop_push(target, self.interner) {
             work.push(DStep::RecordBlockStmt { eid: value });
-            work.push(DStep::EnterExpr {
-                eid: value,
-                pred,
-                forced_targets: Vec::new(),
-            });
+            work.push(DStep::EnterExpr { eid: value, pred });
             return;
         }
         let mut after_targets = Vec::new();
@@ -333,26 +304,18 @@ impl RegionChecker<'_> {
                     .get(sym)
                     .is_some_and(|c| matches!(c, PortCommuteFacet::All | PortCommuteFacet::Keypath))
             });
-        work.push(DStep::FinishPushStmt {
+        work.push(DStep::FinishPushStmt(Box::new(FinishPushStep {
             val_eid: value,
             span,
             keypath_only,
             key_count: target.keys.len() + 1,
             after_cone,
             pred,
-        });
+        })));
         for &k in target.keys.iter().rev() {
-            work.push(DStep::EnterExpr {
-                eid: k,
-                pred,
-                forced_targets: Vec::new(),
-            });
+            work.push(DStep::EnterExpr { eid: k, pred });
         }
-        work.push(DStep::EnterExpr {
-            eid: value,
-            pred: after_pred,
-            forced_targets: after_targets,
-        });
+        work.push(DStep::enter(value, after_pred, after_targets));
     }
 
     #[expect(

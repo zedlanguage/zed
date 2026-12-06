@@ -13,6 +13,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "ssa_lower_par_bool_inline.rs"]
+mod inline;
+
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     InstBuilder, MachMemFlags, SourceLoc, StackSlotData, StackSlotKind, Value, types,
@@ -32,7 +35,6 @@ use zed_zir::{
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, make_sig, unbox_from_word};
 use crate::closure_gen::pack_words_to_slot;
-use crate::ssa_ctrl::bind_region_params;
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx, lower_region};
 use crate::ssa_lower_frame::drop_frame_scope_slots;
 
@@ -185,6 +187,7 @@ fn define_one_par_bool_thunk<M: Module>(
             mctx.zir,
             &mctx.ext.frame_index,
             lane.branch,
+            false,
             &mut builder,
         );
         mctx.ext
@@ -290,8 +293,9 @@ fn finish_thunk_body<M: Module>(
     Ok(())
 }
 
-/// Lowers `NodeKind::ParBool` either inline branch-free (`full_scan == true`)
-/// or via `zed_rt_par_bool_run` over outlined `CancelGroup` thunks (`full_scan == false`).
+/// Lowers `NodeKind::ParBool` inline branch-free (`full_scan == true`), inline
+/// short-circuiting (`active_fuel.is_some()`), or via `zed_rt_par_bool_run` over
+/// outlined `CancelGroup` thunks (`full_scan == false`, non-fueled).
 pub(crate) fn emit_par_bool<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     nid: NodeId,
@@ -305,7 +309,10 @@ pub(crate) fn emit_par_bool<M: Module>(
         .first()
         .map_or(ValRepr::BoxedWord, |&v| fl.mctx.opt.repr(v));
     if full_scan {
-        return emit_par_bool_full_scan(fl, op, branches, inputs, out_repr);
+        return inline::emit_par_bool_full_scan(fl, op, branches, inputs, out_repr);
+    }
+    if fl.mctx.ext.active_fuel.is_some() {
+        return inline::emit_par_bool_fueled_short_circuit(fl, op, branches, inputs, out_repr);
     }
     let meta_idx = *crate::need(fl.mctx.par_bool.by_node.get(&nid), "missing par_bool meta")?;
     let meta = fl.mctx.par_bool.list[meta_idx].clone();
@@ -343,60 +350,7 @@ pub(crate) fn emit_par_bool<M: Module>(
         (r[0], r[1])
     };
     let out_val = unbox_from_word(&mut fl.builder, out_repr, rt, rp);
-    crate::ssa_lower_fuel::emit_post_non_scc_fuel_check(fl, nid, None, outputs, &[out_val]);
     Ok(vec![out_val])
-}
-
-fn emit_par_bool_full_scan<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    op: ParBoolOp,
-    branches: IdSpan,
-    inputs: &[ValueId],
-    out_repr: ValRepr,
-) -> Result<Vec<SsaVal>, CodegenError> {
-    let br_ids = fl
-        .mctx
-        .zir
-        .par_bool_branches(branches)
-        .unwrap_or(&[])
-        .to_vec();
-    let fwd_vals = fl.vals(inputs);
-    let mut vals = Vec::with_capacity(br_ids.len());
-    for &br in &br_ids {
-        bind_region_params(fl, br, &fwd_vals);
-        let res = lower_region(fl, br)?;
-        vals.push(res.first().copied().unwrap_or(SsaVal::Unit));
-    }
-    if out_repr == ValRepr::UnboxedBool
-        && vals.iter().all(|v| matches!(v, SsaVal::Bool(_)))
-        && let Some(&SsaVal::Bool(first)) = vals.first()
-    {
-        let mut acc = first;
-        for &v in &vals[1..] {
-            if let SsaVal::Bool(b) = v {
-                acc = match op {
-                    ParBoolOp::And => fl.builder.ins().band(acc, b),
-                    ParBoolOp::Or => fl.builder.ins().bor(acc, b),
-                };
-            }
-        }
-        return Ok(vec![SsaVal::Bool(acc)]);
-    }
-    let (words_ptr, words_len) = pack_words_to_slot(&mut fl.builder, &vals);
-    let op_val = fl.builder.ins().iconst(types::I8, i64::from(op.to_tag()));
-    let combine_fn = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.par_bool_combine_full_scan, fl.builder.func);
-    let call = fl
-        .builder
-        .ins()
-        .call(combine_fn, &[fl.ctx_val, op_val, words_ptr, words_len]);
-    let (rt, rp) = {
-        let r = fl.builder.inst_results(call);
-        (r[0], r[1])
-    };
-    Ok(vec![unbox_from_word(&mut fl.builder, out_repr, rt, rp)])
 }
 
 /// Cooperatively forces a `Theta` loop's continue predicate to `false` when the

@@ -135,14 +135,20 @@ impl OverflowIndex {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FuelEntry {
+    scope: FuelScope,
+    live_slot: bool,
+}
+
 /// Fixed-inline (up to [`INLINE_FUEL_DEPTH`] nested SCCs) active fuel scope stack
 /// with zero heap allocation on construction and in steady-state execution, plus
 /// an `O(1)` open-addressed overflow index so deep nesting (`D > 64`) scales `O(D)`.
 #[derive(Clone, Debug)]
 pub struct FuelScopeStack {
-    inline: [FuelScope; INLINE_FUEL_DEPTH],
+    inline: [FuelEntry; INLINE_FUEL_DEPTH],
     inline_len: usize,
-    overflow: Vec<FuelScope>,
+    overflow: Vec<FuelEntry>,
     overflow_idx: OverflowIndex,
 }
 
@@ -157,9 +163,12 @@ impl FuelScopeStack {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            inline: [FuelScope {
-                scc_id: 0,
-                counter_ptr: 0,
+            inline: [FuelEntry {
+                scope: FuelScope {
+                    scc_id: 0,
+                    counter_ptr: 0,
+                },
+                live_slot: false,
             }; INLINE_FUEL_DEPTH],
             inline_len: 0,
             overflow: Vec::new(),
@@ -183,12 +192,29 @@ impl FuelScopeStack {
     #[must_use]
     pub fn top(&self) -> Option<FuelScope> {
         if let Some(&last) = self.overflow.last() {
-            Some(last)
+            Some(last.scope)
         } else if self.inline_len > 0 {
-            Some(self.inline[self.inline_len - 1])
+            Some(self.inline[self.inline_len - 1].scope)
         } else {
             None
         }
+    }
+
+    /// Iterates over every currently active [`FuelScope`] from outermost to innermost.
+    pub fn active_scopes(&self) -> impl Iterator<Item = FuelScope> + '_ {
+        self.inline[..self.inline_len]
+            .iter()
+            .chain(self.overflow.iter())
+            .map(|e| e.scope)
+    }
+
+    /// Iterates over every active C-ABI-registered live `[rem, tripped]` stack slot pointer.
+    pub(crate) fn active_live_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.inline[..self.inline_len]
+            .iter()
+            .chain(self.overflow.iter())
+            .filter(|e| e.live_slot && e.scope.counter_ptr != 0)
+            .map(|e| e.scope.counter_ptr)
     }
 
     /// Enters a fueled SCC trampoline with its local `stack_slot_ptr`.
@@ -200,24 +226,37 @@ impl FuelScopeStack {
     ///   its existing `counter_ptr` (`!= stack_slot_ptr`).
     /// - Otherwise pushes `(scc_id, stack_slot_ptr)` and returns `stack_slot_ptr`.
     pub fn enter(&mut self, scc_id: u32, stack_slot_ptr: usize) -> usize {
+        self.enter_inner(scc_id, stack_slot_ptr, false)
+    }
+
+    /// Enters a C-ABI-validated live `[rem: u64, tripped: u64]` stack counter slot
+    /// (called exclusively by `unsafe extern "C" fn zed_rt_fuel_enter`).
+    pub(crate) fn enter_live_slot(&mut self, scc_id: u32, stack_slot_ptr: usize) -> usize {
+        self.enter_inner(scc_id, stack_slot_ptr, true)
+    }
+
+    fn enter_inner(&mut self, scc_id: u32, stack_slot_ptr: usize, live_slot: bool) -> usize {
         if let Some(counter_ptr) = self.find_active(scc_id) {
             return counter_ptr;
         }
-        let scope = FuelScope {
-            scc_id,
-            counter_ptr: stack_slot_ptr,
+        let entry = FuelEntry {
+            scope: FuelScope {
+                scc_id,
+                counter_ptr: stack_slot_ptr,
+            },
+            live_slot,
         };
         if self.inline_len < INLINE_FUEL_DEPTH {
-            self.inline[self.inline_len] = scope;
+            self.inline[self.inline_len] = entry;
             self.inline_len += 1;
         } else {
             if self.overflow.is_empty() {
-                for (i, s) in self.inline.iter().enumerate() {
-                    self.overflow_idx.insert(s.scc_id, i);
+                for (i, e) in self.inline.iter().enumerate() {
+                    self.overflow_idx.insert(e.scope.scc_id, i);
                 }
             }
             let pos = INLINE_FUEL_DEPTH + self.overflow.len();
-            self.overflow.push(scope);
+            self.overflow.push(entry);
             self.overflow_idx.insert(scc_id, pos);
         }
         stack_slot_ptr
@@ -225,9 +264,9 @@ impl FuelScopeStack {
 
     fn scope_ptr_at(&self, pos: usize) -> usize {
         if pos < INLINE_FUEL_DEPTH {
-            self.inline[pos].counter_ptr
+            self.inline[pos].scope.counter_ptr
         } else {
-            self.overflow[pos - INLINE_FUEL_DEPTH].counter_ptr
+            self.overflow[pos - INLINE_FUEL_DEPTH].scope.counter_ptr
         }
     }
 
@@ -241,14 +280,14 @@ impl FuelScopeStack {
         self.inline[..self.inline_len]
             .iter()
             .rev()
-            .find(|s| s.scc_id == scc_id)
-            .map(|s| s.counter_ptr)
+            .find(|e| e.scope.scc_id == scc_id)
+            .map(|e| e.scope.counter_ptr)
     }
 
     /// Pops the top active fuel scope if it matches `scc_id`.
     pub fn exit(&mut self, scc_id: u32) {
         if let Some(last) = self.overflow.last() {
-            if last.scc_id == scc_id {
+            if last.scope.scc_id == scc_id {
                 self.overflow.pop();
                 if self.overflow.is_empty() {
                     self.overflow_idx.clear();
@@ -258,7 +297,7 @@ impl FuelScopeStack {
             }
             return;
         }
-        if self.inline_len > 0 && self.inline[self.inline_len - 1].scc_id == scc_id {
+        if self.inline_len > 0 && self.inline[self.inline_len - 1].scope.scc_id == scc_id {
             self.inline_len -= 1;
         }
     }
@@ -402,5 +441,31 @@ mod tests {
         assert_eq!(widx.get(wrap_keys[1]), Some(11));
         assert_eq!(widx.get(wrap_keys[2]), Some(12));
         assert_eq!(widx.get(zero_keys[1]), Some(21));
+    }
+
+    #[test]
+    fn active_scopes_covers_inline_and_overflow_entries() {
+        let mut stack = FuelScopeStack::new();
+        assert_eq!(stack.active_scopes().count(), 0);
+        let total = INLINE_FUEL_DEPTH + 3;
+        for i in 0..total {
+            let scc = (i as u32) + 1;
+            let ptr = 0x1000 + i * 16;
+            assert_eq!(stack.enter(scc, ptr), ptr);
+        }
+        let collected: Vec<(u32, usize)> = stack
+            .active_scopes()
+            .map(|s| (s.scc_id, s.counter_ptr))
+            .collect();
+        assert_eq!(collected.len(), total);
+        for (i, &(scc, ptr)) in collected.iter().enumerate() {
+            assert_eq!(scc, (i as u32) + 1);
+            assert_eq!(ptr, 0x1000 + i * 16);
+        }
+        // Safe `enter` entries are never marked dereferenceable; `enter_live_slot` entries are.
+        assert_eq!(stack.active_live_slots().count(), 0);
+        let mut live = FuelScopeStack::new();
+        assert_eq!(live.enter_live_slot(9, 0x2000), 0x2000);
+        assert_eq!(live.active_live_slots().collect::<Vec<_>>(), vec![0x2000]);
     }
 }

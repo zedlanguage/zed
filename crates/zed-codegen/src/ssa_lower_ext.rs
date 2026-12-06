@@ -78,28 +78,31 @@ impl LowerExtState {
         self.active_fuel = None;
         self.active_frame_slots.clear();
     }
+
+    pub(crate) fn prepare_root(
+        &mut self,
+        z: &ZirModule,
+        rid: RegionId,
+        b: &mut FunctionBuilder<'_>,
+    ) {
+        let inl = self.active_fuel.is_some();
+        self.active_frame_slots
+            .prepare_for_root(z, &self.frame_index, rid, inl, b);
+    }
 }
 
 pub(crate) fn enter_lambda_frame_scope<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     rid: RegionId,
 ) -> bool {
-    let is_lambda = fl
-        .mctx
-        .zir
-        .regions
+    let regions = &fl.mctx.zir.regions;
+    let is_lambda = regions
         .get(rid)
         .is_some_and(|r| r.kind == RegionKind::Lambda);
     if is_lambda {
-        fl.mctx.ext.active_frame_slots.prepare_for_root(
-            fl.mctx.zir,
-            &fl.mctx.ext.frame_index,
-            rid,
-            &mut fl.builder,
-        );
-        fl.mctx
-            .ext
-            .active_frame_slots
+        let ext = &mut fl.mctx.ext;
+        ext.prepare_root(fl.mctx.zir, rid, &mut fl.builder);
+        ext.active_frame_slots
             .init_scope_slots(&mut fl.builder, rid);
     }
     is_lambda
@@ -272,12 +275,7 @@ pub(crate) fn init_top_func_ext<M: Module>(
         needs_stack_guard,
         fuel_shadow_mask: 0,
     });
-    mctx.ext.active_frame_slots.prepare_for_root(
-        mctx.zir,
-        &mctx.ext.frame_index,
-        meta.body,
-        builder,
-    );
+    mctx.ext.prepare_root(mctx.zir, meta.body, builder);
 }
 
 #[expect(

@@ -260,8 +260,6 @@ fn is_callback_join_prim(op: PrimOp) -> bool {
             | PrimOp::Group
             | PrimOp::Reindex
             | PrimOp::Join3
-            | PrimOp::JoinDiff
-            | PrimOp::JoinNWay
     )
 }
 
