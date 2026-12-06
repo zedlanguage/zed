@@ -1,0 +1,272 @@
+// Cross-target lowering bridge composing `zed/backend/edge_tests.zed` with all
+// four sealed edge target stacks (`wasm`, `wasm_simd`, `mcu`, `hdl`) for unified
+// differential execution, adversarial TargetBlocker verification, and pinned
+// 3-way PMU scaling (`R9-02a/edge-oracle`).
+
+// --- 1. Target 1 (WasmGC & Wasm SIMD128) Cross-Target Lowering Bridge ---
+
+// Lower Workload 1 FIR/MAC for a given input vector into real WasmGC bytecode.
+// Fails closed with `#invalidZirOp` when inputs leave the exact non-wrapping
+// 16-bit equivalence domain (preventing silent 64-bit vs 16-bit divergence).
+edge_lower_fir_wasm(
+    x0: int,
+    x1: int,
+    x2: int,
+    x3: int,
+    sel: int,
+    is_cryptosafe: bool,
+) -> Vec(int) | #invalidTarget | #invalidZirOp | #cryptosafeViolation =
+    if sel != 0 {
+        if x0 < 0 || x1 < 0 || x2 < 0 || x0 > 65535 || x1 > 65535 || x2 > 65535
+            || (x0 + x1) * 2 + x2 * 3 > 65535
+        {
+            #invalidZirOp
+        } else {
+            // Compute ((x0 + x1) * 2 + x2 * 3) live inside V8 WasmGC + struct round-trip!
+            local ops = [
+                ZIR_OP_CONST_I64(),
+                ZIR_OP_ADD_I64(),
+                ZIR_OP_MUL_I64(),
+                ZIR_OP_ADD_I64(),
+                ZIR_OP_ADD_I64(),
+                ZIR_OP_ADD_I64(),
+                ZIR_OP_GC_WORD_ROUNDTRIP(),
+                ZIR_OP_CT_MASK_KEEP(),
+            ];
+            local args = [x0, x1, 2, x2, x2, x2, 2, 0];
+            wasm_emit_zir_module(ops, args, WASM_TARGET_SIMD128(), is_cryptosafe)
+        }
+    } else if x0 < 0 || x0 > 65535 || x3 < 0 || x3 > 65535 {
+        #invalidZirOp
+    } else {
+        local xv = bitAnd(bitXor(x0, x3), 65535);
+        local ops = [ZIR_OP_CONST_I64(), ZIR_OP_GC_WORD_ROUNDTRIP(), ZIR_OP_CT_MASK_KEEP()];
+        local args = [xv, 2, 0];
+        wasm_emit_zir_module(ops, args, WASM_TARGET_SIMD128(), is_cryptosafe)
+    };
+
+// Lower Workload 2 affine MAC chain `((x + a) * b - c)` into real WasmGC bytecode.
+edge_lower_mac_wasm(
+    x: int,
+    a: int,
+    b: int,
+    c: int,
+) -> Vec(int) | #invalidTarget | #invalidZirOp | #cryptosafeViolation = {
+    local ops = [
+        ZIR_OP_CONST_I64(),
+        ZIR_OP_ADD_I64(),
+        ZIR_OP_MUL_I64(),
+        ZIR_OP_SUB_I64(),
+        ZIR_OP_CT_MASK_KEEP(),
+    ];
+    local args = [x, a, b, c, 0];
+    wasm_emit_zir_module(ops, args, WASM_TARGET_SIMD128(), true)
+};
+
+// Verify fail-closed WasmGC & Wasm SIMD128 rejections (0 false accepts).
+edge_wasm_adversarial_check() -> int = {
+    local r1 = match wasm_emit_zir_module([ZIR_OP_SECRET_BRANCH()], [0], WASM_TARGET_SIMD128(), true) {
+        #cryptosafeViolation -> 1,
+        _ -> 0,
+    };
+    local r2 = match wasm_emit_zir_module([ZIR_OP_GAMMA_CLAMP()], [1], WASM_TARGET_SIMD128(), true) {
+        #cryptosafeViolation -> 1,
+        _ -> 0,
+    };
+    local r3 = match wasm_emit_zir_module([ZIR_OP_CONST_I64()], [1], 99, false) {
+        #invalidTarget -> 1,
+        _ -> 0,
+    };
+    local r4 = match wasm_emit_zir_module([ZIR_OP_I31_ROUNDTRIP()], [2000000000], WASM_TARGET_SIMD128(), false) {
+        #invalidZirOp -> 1,
+        _ -> 0,
+    };
+    local r5 = match wasm_simd_plan_kernel(WASM_SIMD_TARGET_SCALAR(), WASM_SIMD_KERNEL_T158_MATVEC(), false, false) {
+        #targetBlocker -> 1,
+        _ -> 0,
+    };
+    local r6 = match wasm_simd_plan_kernel(WASM_SIMD_TARGET_SIMD128(), WASM_SIMD_KERNEL_I4_DOT(), true, true) {
+        #cryptosafeViolation -> 1,
+        _ -> 0,
+    };
+    local r7 = match wasm_simd_plan_kernel(99, WASM_SIMD_KERNEL_I4_DOT(), false, false) {
+        #invalidTarget -> 1,
+        _ -> 0,
+    };
+    local r8 = match edge_lower_fir_wasm(65530, 12, 300, 1234, 1, true) {
+        #invalidZirOp -> 1,
+        _ -> 0,
+    };
+    r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8
+};
+
+// --- 2. Target 2 (FPU-less MCU RV32IM / Cortex-M4 / Cortex-M0) Bridge ---
+
+// Emit real RV32IM / Cortex-M4 / Cortex-M0 machine words for Workload 1 FIR true-branch:
+// Input regs: r4=x0, r5=x1, r6=x2, r7=3 -> output r3 = ((x0 + x1) << 1) + (x2 * 3).
+edge_mcu_emit_fir_words(target_id: int) -> Vec(int) = {
+    // 4-byte packed IR: [op, rd, r1, r2] (all rd in 3..=7, zero FPU, valid on M0/M4/RV32IM).
+    local ir = Bytes(
+        1, 3, 4, 5,  // ADD r3, r4, r5       -> r3 = x0 + x1
+        5, 3, 3, 1,  // SHL r3, r3, #1       -> r3 = (x0 + x1) << 1
+        3, 6, 6, 7,  // MUL r6, r6, r7       -> r6 = x2 * 3 (2-addr safe for M0!)
+        1, 3, 3, 6,  // ADD r3, r3, r6       -> r3 = ((x0 + x1) << 1) + (x2 * 3)
+        10, 0, 0, 0, // RET
+    );
+    local em = mcu_emit_ir_program(target_id, 0, ir, 65536);
+    if em.ok { em.words } else { [] }
+};
+
+// Emit real RV32IM / Cortex-M4 machine words for Workload 2 Affine MAC + FixedMulHi +
+// Stack frame spill/reload + shift-add CORDIC_STEP:
+// Input regs: r4=x, r5=a, r6=b, r7=c -> r3 = ((x + a) * b - c), r6 = mul_hi(r3, r4),
+// spilled/reloaded via [sp+0], r4 = r6 + (r6 >> 2), r3 = r3 + r4.
+edge_mcu_emit_mac_fixed_words(target_id: int) -> Vec(int) = {
+    local ir = Bytes(
+        1, 3, 4, 5,  // ADD r3, r4, r5        -> r3 = x + a
+        3, 3, 3, 6,  // MUL r3, r3, r6        -> r3 = (x + a) * b
+        2, 3, 3, 7,  // SUB r3, r3, r7        -> r3 = (x + a) * b - c
+        8, 3, 0, 0,  // STORE_FRAME r3, [sp+0]
+        4, 6, 3, 4,  // FIXED_MUL_HI r6, r3, r4 (RV32 MULH / M4 SMULL hi)
+        7, 3, 0, 0,  // LOAD_FRAME r3, [sp+0]
+        9, 5, 6, 2,  // CORDIC_STEP r5 = r6 + (r6 >> 2)
+        1, 3, 3, 5,  // ADD r3, r3, r5
+        10, 0, 0, 0, // RET (epilogue + return)
+    );
+    local em = mcu_emit_ir_program(target_id, 16, ir, 65536);
+    if em.ok { em.words } else { [] }
+};
+
+// Verify Fixed(16, 16) saturating MAC parity (including negative tie-to-even & saturation) + CORDIC DSP.
+edge_mcu_fixed_cordic_check() -> int = {
+    local q16 = fixed_fmt_q16_16(fixed_mode_saturating());
+    local p1 = fixed_mul(q16, 98304, 131072);
+    local s1 = fixed_add(q16, p1.value, 65536);
+    local ref1 = edge_oracle_fixed16_sat_mac(98304, 131072, 65536);
+    local p2 = fixed_mul(q16, 2147483647, 131072);
+    local s2 = fixed_add(q16, p2.value, -100);
+    local ref2 = edge_oracle_fixed16_sat_mac(2147483647, 131072, -100);
+    local p3 = fixed_mul(q16, -3, 32768);
+    local s3 = fixed_add(q16, p3.value, -65536);
+    local ref3 = edge_oracle_fixed16_sat_mac(-3, 32768, -65536);
+    local dsp = mcu_eval_dsp_kernel(mcu_target_rv32im(), fixed_mode_saturating(), 536870912, 536870912, 1073741824);
+    (if s1.ok && s1.value == ref1 { 1 } else { 0 })
+        + (if s2.ok && s2.value == ref2 && p2.overflowed { 1 } else { 0 })
+        + (if s3.ok && s3.value == ref3 && p3.value == -2 { 1 } else { 0 })
+        + (if dsp.ok { 1 } else { 0 })
+};
+
+// Verify fail-closed MCU rejections (FPU, heap, par_fork, GPU port, M0 Thumb-2, Fixed overflow/div0, cycle).
+edge_mcu_adversarial_check() -> int = {
+    local r1 = if mcu_emit_ir_program(3, 0, Bytes(20, 3, 4, 5), 65536).err == emit_err_fpu_rejected() { 1 } else { 0 };
+    local r2 = if mcu_emit_ir_program(3, 0, Bytes(24, 3, 4, 5), 65536).err == emit_err_heap_alloc_rejected() { 1 } else { 0 };
+    local r3 = if mcu_emit_ir_program(3, 0, Bytes(25, 3, 4, 5), 65536).err == emit_err_par_fork_rejected() { 1 } else { 0 };
+    local r4 = if mcu_port_blocker(3, mcu_port_gpu_buffer()) == mcu_err_gpu_port_rejected() { 1 } else { 0 };
+    local r5 = if mcu_emit_ir_program(1, 0, Bytes(4, 6, 4, 5), 65536).err == emit_err_thumb2_on_m0() { 1 } else { 0 };
+    local q16_chk = fixed_fmt_q16_16(fixed_mode_checked());
+    local r6 = if fixed_add(q16_chk, 2147483647, 1).err == fixed_err_overflow() { 1 } else { 0 };
+    local r7 = if fixed_div(q16_chk, 65536, 0).err == fixed_err_div_by_zero() { 1 } else { 0 };
+    local r8 = if fixed_auto_integerize_op(fixed_ir_fmul(), false, q16_chk, 65536, 65536).err == fixed_err_fpu_rejected() { 1 } else { 0 };
+    local cyc = mcu_check_call_stack_depth([16, 16], Bytes(0, 1, 1, 0), 2048);
+    local r9 = if !cyc.ok && cyc.err == mcu_err_unbounded_recursion() { 1 } else { 0 };
+    r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9
+};
+
+// --- 3. Target 3 (Verilog-2001 / SystemVerilog-2012 HDL) Bridge ---
+
+edge_hdl_emit_graph(g: HdlGraph, max_d: int, dialect: int) -> [int] = {
+    local r = hdl_schedule_pipeline_raw(g, 1, max_d);
+    if r.err_code != 0 { edge_empty_ints() } else { hdl_emit_rtl_raw(g, r.sched, dialect) }
+};
+
+edge_hdl_sim_graph(g: HdlGraph, max_d: int, ni: int, no: int, nc: int, tr: [int]) -> [int] = {
+    local r = hdl_schedule_pipeline_raw(g, 1, max_d);
+    if r.err_code != 0 { edge_empty_ints() } else { hdl_sim_cycles_raw(g, r.sched, ni, no, nc, tr) }
+};
+
+edge_hdl_emit_fir(max_d: int, dialect: int) -> [int] =
+    edge_hdl_emit_graph(hdl_build_fir_alu_dag(), max_d, dialect);
+
+edge_hdl_sim_fir(max_d: int) -> [int] =
+    edge_hdl_sim_graph(
+        hdl_build_fir_alu_dag(),
+        max_d,
+        5,
+        1,
+        6,
+        [10, 20, 7, 15, 1, 10, 20, 7, 15, 0, 100, 250, 40, 99, 1, 65530, 12, 300, 1234, 1, 42, 9, 11, 77, 0, 0, 0, 0, 0, 0],
+    );
+
+edge_hdl_emit_iir(dialect: int) -> [int] =
+    edge_hdl_emit_graph(hdl_build_iir_feedback(), 4, dialect);
+
+edge_hdl_sim_iir() -> [int] =
+    edge_hdl_sim_graph(hdl_build_iir_feedback(), 4, 1, 1, 8, [13, 27, 1024, 65500, 5, 999, 0, 77]);
+
+edge_hdl_emit_systolic(w0: int, w1: int, ii: int, dialect: int) -> [int] =
+    match hdl_build_systolic_stencil_2d(1, [w0, w1], [1, 0, 0, 1], ii) {
+        #invalidHdlTarget -> edge_empty_ints(),
+        #invalidWavefront -> edge_empty_ints(),
+        #queueBoundExceeded -> edge_empty_ints(),
+        g -> edge_hdl_emit_graph(g, 4, dialect),
+    };
+
+edge_hdl_sim_systolic(w0: int, w1: int, ii: int) -> [int] =
+    match hdl_build_systolic_stencil_2d(1, [w0, w1], [1, 0, 0, 1], ii) {
+        #invalidHdlTarget -> edge_empty_ints(),
+        #invalidWavefront -> edge_empty_ints(),
+        #queueBoundExceeded -> edge_empty_ints(),
+        g -> edge_hdl_sim_graph(
+            g,
+            4,
+            3,
+            1,
+            8,
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240],
+        ),
+    };
+
+// Verify fail-closed HDL rejections (admissibility, comb loop, tampered schedule, bad wavefront).
+edge_hdl_adversarial_check() -> int = {
+    local r1 = match hdl_check_admissible(1, false, false, false, 1, false, 16, 4) { #nonTotalRejected -> 1, _ -> 0 };
+    local r2 = match hdl_check_admissible(1, true, true, false, 1, false, 16, 4) { #dynamicAllocRejected -> 1, _ -> 0 };
+    local r3 = match hdl_check_admissible(1, true, false, true, 1, false, 16, 4) { #unboundedLoopRejected -> 1, _ -> 0 };
+    local r4 = match hdl_check_admissible(1, true, false, false, 5, false, 16, 4) { #hostPortRejected -> 1, _ -> 0 };
+    local r5 = match hdl_check_admissible(1, true, false, false, 1, true, 16, 4) { #floatOpRejected -> 1, _ -> 0 };
+    local r6 = match hdl_comb_topo_order(hdl_build_comb_loop()) { #combinationalLoopRejected -> 1, _ -> 0 };
+    local r7 = match hdl_verify_hyperplane_wavefront(1, 2, [1, -1], [1, 1], 1) { #invalidWavefront -> 1, _ -> 0 };
+    local r8 = match hdl_schedule_pipeline(hdl_build_iir_feedback(), 1, 1) { #retimingInfeasible -> 1, _ -> 0 };
+    local fir = hdl_build_fir_alu_dag();
+    local s = hdl_schedule_pipeline_raw(fir, 1, 6).sched;
+    local bad_s = HdlSchedule(
+        stage: s.stage,
+        comb_depth: s.comb_depth,
+        retimed_delay: s.retimed_delay,
+        topo_zero_delay: hdl_fill_ints(fir.num_nodes, 0),
+        num_stages: s.num_stages,
+        max_comb_depth: s.max_comb_depth,
+        initiation_interval: s.initiation_interval,
+        total_pipe_regs: s.total_pipe_regs,
+    );
+    local r9 = match hdl_verify_schedule(fir, bad_s, 1, 6) { #scheduleMismatch -> 1, _ -> 0 };
+    r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9
+};
+
+// --- 4. Unified Cross-Target PMU Scaling Drivers (3-Way Linear & O(1) ExpectZero) ---
+
+// Real O(N) 3-way compilation & oracle sweep across WasmGC + Wasm SIMD128 + MCU RV32IM + HDL SV2012.
+edge_bench_3way_compile_sweep(n: int, slots_bs: Bytes, ir_bs: Bytes) -> int = {
+    local w_len = wasm_bench_emit_zir_ops(n).len;
+    local s_len = wasm_simd_bench_emit_lut_groups(n).len;
+    local m_sum = mcu_lower_and_emit_checksum(mcu_target_rv32im(), slots_bs, ir_bs);
+    local h_len = hdl_bench_synth_pipeline(n).len;
+    if m_sum <= 0 { -1 } else { w_len + s_len + h_len + (if m_sum > 0 { n } else { 0 }) }
+};
+
+// Strictly O(1), zero-allocation cross-target capability & TargetHooks probe across ALL 4 backends!
+edge_bench_all_targets_o1_probe(seed: int) -> int =
+    edge_o1_profile_probe(seed)
+        + wasm_bench_target_hooks_o1(seed)
+        + wasm_simd_bench_o1_lookup(seed)
+        + mcu_o1_hooks_and_fixed_probe(seed)
+        + hdl_bench_o1_target_probe(seed);

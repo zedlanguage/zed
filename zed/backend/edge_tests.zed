@@ -1,0 +1,268 @@
+// Unified cross-target edge oracle, canonical workload reference semantics,
+// exhaustive O(1) zero-allocation capability/profile matrix, and fail-closed
+// cross-target admissibility contract (`R9-02a/edge-oracle`).
+//
+// Standalone-compilable (`zed/backend/edge_tests.zed`) and composed across all
+// four sealed edge backends (`wasm`, `wasm_simd`, `mcu`, `hdl`) via
+// `zed/backend/edge_tests/cross_bridge.zed`.
+
+// --- Unified Edge Target Identifiers (1..=8) ---
+EDGE_TARGET_WASM_SIMD128() -> int = 1;
+EDGE_TARGET_WASM_SCALAR() -> int = 2;
+EDGE_TARGET_MCU_M0() -> int = 3;
+EDGE_TARGET_MCU_M4() -> int = 4;
+EDGE_TARGET_MCU_RV32IM() -> int = 5;
+EDGE_TARGET_HDL_FPGA() -> int = 6;
+EDGE_TARGET_HDL_ASIC() -> int = 7;
+EDGE_TARGET_HDL_SIM() -> int = 8;
+
+// --- Unified Capability & Carrier Identifiers (1..=11) ---
+EDGE_CAP_I32_ARITH() -> int = 1;
+EDGE_CAP_I64_ARITH() -> int = 2;
+EDGE_CAP_FIXED_SAT() -> int = 3;
+EDGE_CAP_CORDIC() -> int = 4;
+EDGE_CAP_QUANT_I4_SIMD() -> int = 5;
+EDGE_CAP_FLOAT64() -> int = 6;
+EDGE_CAP_DYN_ALLOC() -> int = 7;
+EDGE_CAP_UNBOUNDED_REC() -> int = 8;
+EDGE_CAP_PAR_FORK() -> int = 9;
+EDGE_CAP_HOST_FS() -> int = 10;
+EDGE_CAP_STREAM_FIFO() -> int = 11;
+
+// --- Lowering Disposition Codes ---
+EDGE_DISP_NATIVE() -> int = 1;
+EDGE_DISP_EMULATED() -> int = 2;
+EDGE_DISP_BLOCKER() -> int = 3;
+
+edge_empty_ints() -> [int] = [];
+
+edge_get_i(xs: [int], idx: int, dflt: int) -> int =
+    xs[idx] else #outOfBounds -> dflt;
+
+// Exhaustive wildcard-free O(1) zero-allocation target-class helpers.
+edge_is_wasm_target(t: int) -> bool =
+    t == EDGE_TARGET_WASM_SIMD128() || t == EDGE_TARGET_WASM_SCALAR();
+
+edge_is_mcu_target(t: int) -> bool =
+    t == EDGE_TARGET_MCU_M0() || t == EDGE_TARGET_MCU_M4() || t == EDGE_TARGET_MCU_RV32IM();
+
+edge_is_hdl_target(t: int) -> bool =
+    t == EDGE_TARGET_HDL_FPGA() || t == EDGE_TARGET_HDL_ASIC() || t == EDGE_TARGET_HDL_SIM();
+
+edge_target_valid(t: int) -> bool =
+    edge_is_wasm_target(t) || edge_is_mcu_target(t) || edge_is_hdl_target(t);
+
+// Exhaustive O(1) zero-allocation capability matrix across all 8 edge targets.
+edge_target_capability(
+    target_id: int,
+    cap_id: int,
+) -> int | #invalidEdgeTarget | #invalidEdgeCap =
+    if !edge_target_valid(target_id) {
+        #invalidEdgeTarget
+    } else if cap_id == EDGE_CAP_I32_ARITH() || cap_id == EDGE_CAP_FIXED_SAT() {
+        EDGE_DISP_NATIVE()
+    } else if cap_id == EDGE_CAP_I64_ARITH() {
+        if target_id == EDGE_TARGET_MCU_M0() { EDGE_DISP_EMULATED() } else { EDGE_DISP_NATIVE() }
+    } else if cap_id == EDGE_CAP_CORDIC() {
+        if edge_is_mcu_target(target_id) || edge_is_hdl_target(target_id) {
+            EDGE_DISP_EMULATED()
+        } else {
+            EDGE_DISP_NATIVE()
+        }
+    } else if cap_id == EDGE_CAP_QUANT_I4_SIMD() {
+        if target_id == EDGE_TARGET_WASM_SIMD128() || edge_is_hdl_target(target_id) {
+            EDGE_DISP_NATIVE()
+        } else {
+            EDGE_DISP_EMULATED()
+        }
+    } else if cap_id == EDGE_CAP_FLOAT64() {
+        if edge_is_wasm_target(target_id) { EDGE_DISP_NATIVE() } else { EDGE_DISP_BLOCKER() }
+    } else if cap_id == EDGE_CAP_DYN_ALLOC() || cap_id == EDGE_CAP_UNBOUNDED_REC() {
+        if edge_is_wasm_target(target_id) { EDGE_DISP_NATIVE() } else { EDGE_DISP_BLOCKER() }
+    } else if cap_id == EDGE_CAP_PAR_FORK() {
+        EDGE_DISP_BLOCKER()
+    } else if cap_id == EDGE_CAP_HOST_FS() {
+        if edge_is_hdl_target(target_id) { EDGE_DISP_BLOCKER() } else { EDGE_DISP_EMULATED() }
+    } else if cap_id == EDGE_CAP_STREAM_FIFO() {
+        if edge_is_hdl_target(target_id) { EDGE_DISP_NATIVE() } else { EDGE_DISP_EMULATED() }
+    } else {
+        #invalidEdgeCap
+    };
+
+// Fail-closed cross-target admissibility check unifying Wasm, MCU, and HDL rules.
+edge_check_admissible(
+    target_id: int,
+    is_total: bool,
+    has_dyn_alloc: bool,
+    has_unbounded_rec: bool,
+    has_fpu: bool,
+    is_cryptosafe: bool,
+    has_secret_branch: bool,
+) -> int
+    | #invalidEdgeTarget
+    | #nonTotalRejected
+    | #dynamicAllocRejected
+    | #unboundedLoopRejected
+    | #floatOpRejected
+    | #cryptosafeViolation =
+    if !edge_target_valid(target_id) {
+        #invalidEdgeTarget
+    } else if is_cryptosafe && has_secret_branch {
+        #cryptosafeViolation
+    } else if (edge_is_mcu_target(target_id) || edge_is_hdl_target(target_id)) && !is_total {
+        #nonTotalRejected
+    } else if (edge_is_mcu_target(target_id) || edge_is_hdl_target(target_id)) && has_dyn_alloc {
+        #dynamicAllocRejected
+    } else if (edge_is_mcu_target(target_id) || edge_is_hdl_target(target_id)) && has_unbounded_rec {
+        #unboundedLoopRejected
+    } else if (edge_is_mcu_target(target_id) || edge_is_hdl_target(target_id)) && has_fpu {
+        #floatOpRejected
+    } else {
+        target_id
+    };
+
+// Strictly O(1), zero-allocation cross-target capability & admissibility probe.
+edge_o1_profile_probe(seed: int) -> int = {
+    local tid = (abs(seed) mod 8) + 1;
+    local cid = (abs(seed) mod 11) + 1;
+    local d0 = edge_target_capability(tid, cid) else (#invalidEdgeTarget | #invalidEdgeCap) -> 0;
+    local d1 = edge_target_capability(tid, EDGE_CAP_FLOAT64()) else (#invalidEdgeTarget | #invalidEdgeCap) -> 0;
+    local d2 = edge_target_capability(tid, EDGE_CAP_DYN_ALLOC()) else (#invalidEdgeTarget | #invalidEdgeCap) -> 0;
+    local adm = edge_check_admissible(tid, true, false, false, false, true, false)
+        else (
+            #invalidEdgeTarget
+            | #nonTotalRejected
+            | #dynamicAllocRejected
+            | #unboundedLoopRejected
+            | #floatOpRejected
+            | #cryptosafeViolation
+        ) -> 0;
+    d0 * 17 + d1 * 7 + d2 * 3 + adm
+};
+
+// --- Shared Canonical Edge Workload Reference Oracles (zed-kernel ground truth) ---
+
+// Workload 1: 16-bit FIR/ALU filter shared across Kernel, WasmGC, MCU ISA, and HDL RTL.
+edge_oracle_fir_mac(x0: int, x1: int, x2: int, x3: int, sel: int) -> int =
+    if sel != 0 {
+        local s = bitAnd(x0 + x1, 65535);
+        local sh = bitAnd(shl(s, 1), 65535);
+        local m = bitAnd(x2 * 3, 65535);
+        bitAnd(sh + m, 65535)
+    } else {
+        bitAnd(bitXor(x0, x3), 65535)
+    };
+
+// Workload 2: Exact affine MAC chain `((x + a) * b - c)`.
+edge_oracle_mac_chain(x: int, a: int, b: int, c: int) -> int =
+    (x + a) * b - c;
+
+// Workload 3a: Exact signed 4-bit quantized dot product (matches Wasm SIMD128 i4 kernel).
+edge_oracle_i4_dot(weights: [int], acts: [int]) -> int = {
+    local n = if weights.len < acts.len { weights.len } else { acts.len };
+    loop {
+        initial i = 0;
+        initial acc = 0;
+        while i < n;
+        acc' = acc + edge_get_i(weights, i, 0) * edge_get_i(acts, i, 0);
+        i' = i + 1;
+    }.acc
+};
+
+// Workload 3b: Exact ternary {-1, 0, +1} dot product (matches Wasm SIMD128 #t1_58 kernels).
+edge_oracle_t158_dot(trits: [int], acts: [int]) -> int =
+    edge_oracle_i4_dot(trits, acts);
+
+// Workload 4: Exact unbiased ties-to-even Fixed(16, 16) saturating MAC
+// (`clamp_i32(clamp_i32(round_tte(a * b, 16)) + c)`, matching sequential `fixed_mul` + `fixed_add`).
+edge_oracle_fixed16_sat_mac(a: int, b: int, c: int) -> int = {
+    local lo = -2147483648;
+    local hi = 2147483647;
+    local prod = a * b;
+    local lsb = bitAnd(shr(prod, 16), 1);
+    local raw_scaled = shr(prod + 32767 + lsb, 16);
+    local scaled = if raw_scaled < lo { lo } else if raw_scaled > hi { hi } else { raw_scaled };
+    local sum = scaled + c;
+    if sum < lo { lo } else if sum > hi { hi } else { sum }
+};
+
+// Workload 5: Bounded-delay Delta(C)==1 IIR feedback trace matching HDL RTL & WasmGC.
+edge_oracle_iir_trace(inputs: [int]) -> [int] =
+    loop {
+        initial i = 0;
+        initial acc = 0;
+        initial out = edge_empty_ints();
+        while i < inputs.len;
+        local inp = edge_get_i(inputs, i, 0);
+        out' = out.push(acc);
+        local s = bitAnd(acc + inp, 65535);
+        acc' = bitAnd(bitXor(s, shr(acc, 1)), 65535);
+        i' = i + 1;
+    }.out;
+
+// Workload 6: Independent 2-PE 2D wavefront systolic stencil trace oracle
+// matching the delayed SDF-FIFO recurrence (`d_h = w0 * ii`, `d_v = w1 * ii`).
+edge_oracle_systolic_trace(in_flat: [int], d_h: int, d_v: int) -> [int] = {
+    local cycles = in_flat.len div 3;
+    loop {
+        initial t = 0;
+        initial pe0 = edge_empty_ints();
+        initial out = edge_empty_ints();
+        while t < cycles;
+        local n3 = if t >= d_h { bitAnd(edge_get_i(in_flat, (t - d_h) * 3, 0), 65535) } else { 0 };
+        local n4 = if t >= d_v { bitAnd(edge_get_i(in_flat, (t - d_v) * 3 + 1, 0), 65535) } else { 0 };
+        local u2 = bitAnd(edge_get_i(in_flat, t * 3 + 2, 0), 65535);
+        local n7 = shr(bitAnd(bitAnd(n3 + n4, 65535) + u2, 65535), 1);
+        local n8 = if t >= d_h { edge_get_i(pe0, t - d_h, 0) } else { 0 };
+        pe0' = pe0.push(n7);
+        out' = out.push(shr(bitAnd(n8 + n4, 65535), 1));
+        t' = t + 1;
+    }.out
+};
+
+// Strictly O(N), zero-allocation tail-recursive linear scan for Sublinear negative control.
+local edge_linear_scan_rec(i: int, acc: int) -> int =
+    if i <= 0 {
+        acc
+    } else {
+        edge_linear_scan_rec(i - 1, acc + bitXor(i, 165))
+    };
+
+edge_bench_linear_scan_neg(n: int) -> int =
+    if n <= 0 { 0 } else { edge_linear_scan_rec(n, 0) };
+
+// Standalone self-check exercising all canonical oracles, capability queries, and rejections.
+edge_tests_self_check() -> int = {
+    local fir1 = edge_oracle_fir_mac(10, 20, 7, 15, 1);
+    local fir0 = edge_oracle_fir_mac(10, 20, 7, 15, 0);
+    local mac = edge_oracle_mac_chain(12, 8, 5, 17);
+    local q4 = edge_oracle_i4_dot([-8, 7, -3, 4], [-128, 127, 10, -25]);
+    local qt = edge_oracle_t158_dot([-1, 0, 1, 1], [40, 99, -15, 30]);
+    local fx = edge_oracle_fixed16_sat_mac(98304, 131072, 65536);
+    local fx_sat = edge_oracle_fixed16_sat_mac(2147483647, 131072, 2147483647);
+    local iir = edge_oracle_iir_trace([13, 27, 1024, 65500]);
+    local sys = edge_oracle_systolic_trace([10, 20, 30, 40, 50, 60, 70, 80, 90], 1, 1);
+    local p0 = edge_o1_profile_probe(42);
+    local r_nt_h = match edge_check_admissible(EDGE_TARGET_HDL_FPGA(), false, false, false, false, false, false) {
+        #nonTotalRejected -> 1,
+        _ -> 0,
+    };
+    local r_nt_m = match edge_check_admissible(EDGE_TARGET_MCU_RV32IM(), false, false, false, false, false, false) {
+        #nonTotalRejected -> 1,
+        _ -> 0,
+    };
+    local r_da = match edge_check_admissible(EDGE_TARGET_MCU_RV32IM(), true, true, false, false, false, false) {
+        #dynamicAllocRejected -> 1,
+        _ -> 0,
+    };
+    local r_fp = match edge_check_admissible(EDGE_TARGET_MCU_M4(), true, false, false, true, false, false) {
+        #floatOpRejected -> 1,
+        _ -> 0,
+    };
+    local r_cs = match edge_check_admissible(EDGE_TARGET_WASM_SIMD128(), true, false, false, false, true, true) {
+        #cryptosafeViolation -> 1,
+        _ -> 0,
+    };
+    fir1 + fir0 + mac + q4 + qt + (fx div 65536) + (if fx_sat == 2147483647 { 1 } else { 0 })
+        + edge_get_i(iir, 3, 0) + edge_get_i(sys, 2, 0) + p0 + r_nt_h + r_nt_m + r_da + r_fp + r_cs
+};
