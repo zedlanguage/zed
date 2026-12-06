@@ -1,0 +1,428 @@
+// Self-hosted `zedc` CLI frontend dispatcher, offline diagnostic rule explainer,
+// 7-target compatibility & readiness matrix, and exact plain/RFC-8259 JSON
+// renderer matching Rust `crates/zedc` (`zed/compiler/zedc.zed`).
+
+// --- Helpers: Decimal, Hex64 & Full RFC-8259 JSON Escaping ---
+
+local zedc_digit_str(d: int) -> Utf8String = match d {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
+    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
+};
+
+zedc_int_to_dec(n: int) -> Utf8String =
+    if n == 0 { "0" }
+    else if n == -9223372036854775807 - 1 { "-9223372036854775808" }
+    else if n < 0 { "-" ++ zedc_int_to_dec(-n) }
+    else {
+        local digits = loop {
+            initial rem = n;
+            initial rev: [int] = [];
+            while rem > 0;
+            rev' = rev.push(rem mod 10);
+            rem' = rem div 10;
+        };
+        local out = loop {
+            initial i = digits.rev.len - 1;
+            initial s = "";
+            while i >= 0;
+            s' = s ++ zedc_digit_str(digits.rev[i] else #outOfBounds -> 0);
+            i' = i - 1;
+        };
+        out.s
+    };
+
+local zedc_ascii_lo(b: int) -> Utf8String = match b {
+    32 -> " ", 33 -> "!", 34 -> "\"", 35 -> "#", 36 -> "$", 37 -> "%", 38 -> "&", 39 -> "'",
+    40 -> "(", 41 -> ")", 42 -> "*", 43 -> "+", 44 -> ",", 45 -> "-", 46 -> ".", 47 -> "/",
+    48 -> "0", 49 -> "1", 50 -> "2", 51 -> "3", 52 -> "4", 53 -> "5", 54 -> "6", 55 -> "7",
+    56 -> "8", 57 -> "9", 58 -> ":", 59 -> ";", 60 -> "<", 61 -> "=", 62 -> ">", 63 -> "?", _ -> "?",
+};
+
+local zedc_ascii_mid(b: int) -> Utf8String = match b {
+    64 -> "@", 65 -> "A", 66 -> "B", 67 -> "C", 68 -> "D", 69 -> "E", 70 -> "F", 71 -> "G",
+    72 -> "H", 73 -> "I", 74 -> "J", 75 -> "K", 76 -> "L", 77 -> "M", 78 -> "N", 79 -> "O",
+    80 -> "P", 81 -> "Q", 82 -> "R", 83 -> "S", 84 -> "T", 85 -> "U", 86 -> "V", 87 -> "W",
+    88 -> "X", 89 -> "Y", 90 -> "Z", 91 -> "[", 92 -> "\\", 93 -> "]", 94 -> "^", 95 -> "_", _ -> "?",
+};
+
+local zedc_ascii_hi(b: int) -> Utf8String = match b {
+    96 -> "`", 97 -> "a", 98 -> "b", 99 -> "c", 100 -> "d", 101 -> "e", 102 -> "f", 103 -> "g",
+    104 -> "h", 105 -> "i", 106 -> "j", 107 -> "k", 108 -> "l", 109 -> "m", 110 -> "n", 111 -> "o",
+    112 -> "p", 113 -> "q", 114 -> "r", 115 -> "s", 116 -> "t", 117 -> "u", 118 -> "v", 119 -> "w",
+    120 -> "x", 121 -> "y", 122 -> "z", 123 -> "{", 124 -> "|", 125 -> "}", 126 -> "~", _ -> "?",
+};
+
+local zedc_hex_nibble(n: int) -> Utf8String = match n {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7",
+    8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
+};
+
+local zedc_ascii_char(b: int) -> Utf8String =
+    if b <= 63 { zedc_ascii_lo(b) } else if b <= 95 { zedc_ascii_mid(b) } else { zedc_ascii_hi(b) };
+
+// Unified byte renderer (`json_esc=true` => full RFC-8259 JSON escaping; `false` => plain text).
+local zedc_render_bytes(s: Bytes, json_esc: bool) -> Utf8String = {
+    local sim = loop i {
+        while i < s.len;
+        initial out = "";
+        local b = s[i] else #outOfBounds -> 0;
+        local seg = if json_esc {
+            if b == 34 { "\\\"" }
+            else if b == 92 { "\\\\" }
+            else if b == 8 { "\\b" }
+            else if b == 12 { "\\f" }
+            else if b == 10 { "\\n" }
+            else if b == 13 { "\\r" }
+            else if b == 9 { "\\t" }
+            else if b >= 32 && b <= 126 { zedc_ascii_char(b) }
+            else { "\\u00" ++ zedc_hex_nibble(bitAnd(shr(b, 4), 15)) ++ zedc_hex_nibble(bitAnd(b, 15)) }
+        } else if b >= 32 && b <= 126 {
+            zedc_ascii_char(b)
+        } else if b == 10 {
+            "\n"
+        } else if b == 9 {
+            "\t"
+        } else {
+            "?"
+        };
+        out' = out ++ seg;
+    };
+    sim.out
+};
+
+zedc_json_escape_bytes(s: Bytes) -> Utf8String = zedc_render_bytes(s, true);
+zedc_bytes_to_str(s: Bytes) -> Utf8String = zedc_render_bytes(s, false);
+
+zedc_is_valid_hex64(s: Bytes) -> bool =
+    if s.len != 64 {
+        false
+    } else {
+        local sim = loop i {
+            while i < 64;
+            initial ok = true;
+            local b = s[i] else #outOfBounds -> 0;
+            ok' = ok && ((b >= 48 && b <= 57) || (b >= 97 && b <= 102));
+        };
+        sim.ok
+    };
+
+// Exact match with `crates/zedc/src/main.rs::format_json_error_payload`.
+zedc_format_json_error_bytes(msg: Bytes) -> Utf8String =
+    "{\"schema\":\"zedc.error.v1\",\"error\":\"" ++ zedc_json_escape_bytes(msg) ++ "\"}";
+
+// Exact match with `crates/zedc/src/main.rs::command_wants_json`.
+zedc_wants_json(cmd_id: int, json_flag: bool, diag_format: int) -> bool =
+    if cmd_id == 3 { json_flag || diag_format == 2 }
+    else if cmd_id == 2 || (cmd_id >= 9 && cmd_id <= 19) { json_flag }
+    else { false };
+
+// --- Offline Permanent Diagnostic Rule Catalog (`zedc explain`) ---
+
+zedc_explain_rule(rule_id: Bytes) -> Utf8String | #unknownRule = {
+    local r = zedc_bytes_to_str(rule_id);
+    if r == "list" {
+        "E_TYPE_MISMATCH,E_UNHANDLED_FAILURE,E_COST_REQUIRED_MISSING,E_COST_CLAIM_EXCEEDED,E_COST_REASON_REQUIRED,E_IMPORT_CYCLE,E_GRANT_MISSING,E_PIN_MISMATCH,R_OPT_REUSE,R_OPT_TAILCALL,R_OPT_REACTIVE"
+    } else if r == "E_TYPE_MISMATCH" {
+        "E_TYPE_MISMATCH: expression type is not a semantic subtype of expected type (repair: SafeAuto)"
+    } else if r == "E_UNHANDLED_FAILURE" {
+        "E_UNHANDLED_FAILURE: failure atom escapes function signature without else handler (repair: SafeAuto)"
+    } else if r == "E_COST_REQUIRED_MISSING" {
+        "E_COST_REQUIRED_MISSING: @cost(#required) unit contains function missing @cost(...) annotation (repair: Structural)"
+    } else if r == "E_COST_CLAIM_EXCEEDED" {
+        "E_COST_CLAIM_EXCEEDED: derived asymptotic or exact pass cost exceeds declared @cost bound (repair: Structural)"
+    } else if r == "E_COST_REASON_REQUIRED" {
+        "E_COST_REASON_REQUIRED: super-linear @cost claim above O(n log n) requires justification or algorithm fix (repair: Structural)"
+    } else if r == "E_IMPORT_CYCLE" {
+        "E_IMPORT_CYCLE: circular unit import SCC violates acyclic workspace DAG invariant (repair: Structural)"
+    } else if r == "E_GRANT_MISSING" {
+        "E_GRANT_MISSING: unit transitively requires host capability not granted in workspace manifest (repair: Structural)"
+    } else if r == "E_PIN_MISMATCH" {
+        "E_PIN_MISMATCH: framed BLAKE3-256 @hash or zed.pins digest diverges from actual file content (repair: SafeAuto)"
+    } else if r == "R_OPT_REUSE" {
+        "R_OPT_REUSE: opt-in Severity::Remark reporting Perceus in-place reuse lowering (never fails --deny-warnings)"
+    } else if r == "R_OPT_TAILCALL" {
+        "R_OPT_TAILCALL: opt-in Severity::Remark reporting zero-frame tail-call lowering (never fails --deny-warnings)"
+    } else if r == "R_OPT_REACTIVE" {
+        "R_OPT_REACTIVE: opt-in Severity::Remark reporting Adapton early-cutoff dirty-cone pruning (never fails --deny-warnings)"
+    } else {
+        #unknownRule
+    }
+};
+
+// --- Authoritative 7-Target / 4-Backend Compatibility & Release Matrix (`agent_targets.rs`) ---
+
+local zedc_target_slug(tid: int) -> Utf8String = match tid {
+    0 -> "cpu", 1 -> "wasm", 2 -> "gpu", 3 -> "cluster",
+    4 -> "hdl", 5 -> "c-library", 6 -> "mcu", _ -> "unknown",
+};
+
+local zedc_target_default_backend_id(tid: int) -> int = match tid {
+    0 -> 0, 1 -> 3, 2 -> 2, 3 -> 0, 4 -> 2, 5 -> 0, 6 -> 2, _ -> -1,
+};
+
+local zedc_backend_slug(bid: int) -> Utf8String = match bid {
+    0 -> "cranelift", 1 -> "pure-zed", 2 -> "mlir-llvm", 3 -> "wami", _ -> "unknown",
+};
+
+zedc_target_backend_compatible(tid: int, bid: int) -> bool = match tid {
+    0 -> bid == 0 || bid == 1,
+    1 -> bid == 3,
+    2 -> bid == 2,
+    3 -> bid == 0 || bid == 1,
+    4 -> bid == 2 || bid == 1,
+    5 -> bid == 0,
+    6 -> bid == 2 || bid == 1,
+    _ -> false,
+};
+
+zedc_target_is_release_ready(tid: int, bid: int) -> bool = tid == 0 && bid == 0;
+
+// --- Exhaustive Wildcard-Free CLI Command Execution & Rendering ---
+
+struct CliExecInput {
+    cmd_id: int,
+    file_path: Bytes,
+    output_path: Bytes,
+    json: bool,
+    diag_format: int,
+    check_flag: bool,
+    repin_flag: bool,
+    deny_warnings: bool,
+    remark_filter: int,
+    emit_kind: int,
+    target_id: int,
+    backend_id: int,
+    expect_hash: Bytes,
+    actual_hash: Bytes,
+    unit_count: int,
+    max_check_exec: int,
+    error_count: int,
+    warning_count: int,
+    remark_count: int,
+    pin_count: int,
+    pin_mismatches: int,
+    elf_bytes: int,
+    stripped: bool,
+    dwarf_lines: int,
+    fmt_changed: bool,
+    rule_id: Bytes,
+    cost_violations: int,
+}
+
+struct CliResponse {
+    exit_code: int,
+    wants_json: bool,
+    stdout: Utf8String,
+    stderr: Utf8String,
+}
+
+local zedc_ok(wants_json: bool, out: Utf8String) -> CliResponse =
+    CliResponse(exit_code: 0, wants_json: wants_json, stdout: out, stderr: "");
+
+local zedc_err(code: int, wants_json: bool, plain: Utf8String, json_esc: Utf8String) -> CliResponse = CliResponse(
+    exit_code: code, wants_json: wants_json, stdout: "",
+    stderr: if wants_json { "{\"schema\":\"zedc.error.v1\",\"error\":\"" ++ json_esc ++ "\"}" } else { "Error: " ++ plain },
+);
+
+local zedc_fail_lit(code: int, wants_json: bool, msg: Utf8String) -> CliResponse = zedc_err(code, wants_json, msg, msg);
+
+local zedc_fail_with_bytes(code: int, wants_json: bool, pref: Utf8String, arg: Bytes) -> CliResponse =
+    zedc_err(code, wants_json, pref ++ zedc_bytes_to_str(arg), pref ++ zedc_json_escape_bytes(arg));
+
+local zedc_fail_hash_drift(wants_json: bool, exp: Bytes, act: Bytes) -> CliResponse =
+    zedc_err(
+        1, wants_json,
+        "hash drift: expected " ++ zedc_bytes_to_str(exp) ++ ", actual " ++ zedc_bytes_to_str(act),
+        "hash drift: expected " ++ zedc_json_escape_bytes(exp) ++ ", actual " ++ zedc_json_escape_bytes(act),
+    );
+
+local zedc_has_compile_failure(req: CliExecInput) -> bool =
+    req.error_count > 0 || (req.deny_warnings && req.warning_count > 0)
+        || req.cost_violations > 0 || req.pin_mismatches > 0 || req.max_check_exec > 1;
+
+local zedc_exec_build(req: CliExecInput, wants_json: bool) -> CliResponse = {
+    local eff_tid = if req.target_id >= 0 { req.target_id } else { 0 };
+    local eff_bid = if req.backend_id >= 0 { req.backend_id } else { zedc_target_default_backend_id(eff_tid) };
+    if !zedc_target_backend_compatible(eff_tid, eff_bid) {
+        zedc_fail_lit(1, wants_json, "build failed: incompatible target and backend pair")
+    } else if !zedc_target_is_release_ready(eff_tid, eff_bid) {
+        zedc_fail_lit(1, wants_json, "build failed: target or backend lifecycle is planned")
+    } else if zedc_has_compile_failure(req) {
+        zedc_fail_lit(1, wants_json, "build failed: diagnostics or contract check rejected")
+    } else {
+        local s_flag = if req.stripped { "true" } else { "false" };
+        if wants_json {
+            zedc_ok(
+                true,
+                "{\"schema\":\"zedc.build.v1\",\"output\":\"" ++ zedc_json_escape_bytes(req.output_path)
+                    ++ "\",\"bytes\":" ++ zedc_int_to_dec(req.elf_bytes)
+                    ++ ",\"stripped\":" ++ s_flag ++ ",\"dwarf_lines\":" ++ zedc_int_to_dec(req.dwarf_lines) ++ "}",
+            )
+        } else {
+            zedc_ok(
+                false,
+                "built " ++ zedc_bytes_to_str(req.output_path) ++ " (" ++ zedc_int_to_dec(req.elf_bytes)
+                    ++ " bytes, stripped=" ++ s_flag ++ ", dwarf_lines=" ++ zedc_int_to_dec(req.dwarf_lines) ++ ")",
+            )
+        }
+    }
+};
+
+local zedc_exec_check(req: CliExecInput, wants_json: bool) -> CliResponse =
+    if zedc_has_compile_failure(req) {
+        zedc_fail_lit(
+            1, wants_json,
+            "check failed: errors=" ++ zedc_int_to_dec(req.error_count) ++ " warnings=" ++ zedc_int_to_dec(req.warning_count),
+        )
+    } else if wants_json {
+        local eff_rem = if req.remark_filter == 0 { 0 } else { req.remark_count };
+        zedc_ok(
+            true,
+            "{\"schema\":\"zedc.check.v1\",\"units\":" ++ zedc_int_to_dec(req.unit_count)
+                ++ ",\"errors\":0,\"warnings\":" ++ zedc_int_to_dec(req.warning_count)
+                ++ ",\"remarks\":" ++ zedc_int_to_dec(eff_rem)
+                ++ ",\"max_check_executions\":" ++ zedc_int_to_dec(req.max_check_exec) ++ "}",
+        )
+    } else {
+        local u_pfx = if req.unit_count > 1 { zedc_int_to_dec(req.unit_count) ++ " units, " } else { "" };
+        zedc_ok(
+            false,
+            "checked " ++ zedc_bytes_to_str(req.file_path) ++ " (" ++ u_pfx
+                ++ "0 errors, max_check_executions=" ++ zedc_int_to_dec(req.max_check_exec) ++ ")",
+        )
+    };
+
+local zedc_exec_pin(req: CliExecInput, wants_json: bool) -> CliResponse =
+    if req.check_flag && req.repin_flag {
+        zedc_fail_lit(2, wants_json, "pin forbids combining --check and --repin")
+    } else if req.pin_mismatches > 0 && !req.repin_flag {
+        zedc_fail_lit(1, wants_json, "pin mismatch: " ++ zedc_int_to_dec(req.pin_mismatches) ++ " entry(s) diverged")
+    } else {
+        local verb = if req.check_flag { "verified " } else { "pinned " };
+        local noun = if req.check_flag { " pin(s) in " } else { " entry(s) in " };
+        zedc_ok(wants_json, verb ++ zedc_int_to_dec(req.pin_count) ++ noun ++ zedc_bytes_to_str(req.file_path))
+    };
+
+local zedc_exec_targets(req: CliExecInput, wants_json: bool) -> CliResponse =
+    if !req.check_flag {
+        if req.target_id >= 0 || req.backend_id >= 0 {
+            zedc_fail_lit(2, wants_json, "targets --backend requires --check <target>")
+        } else if wants_json {
+            zedc_ok(true, "{\"schema\":\"zedc.targets.v1\",\"strict_target_check\":true,\"release_target\":\"cpu\",\"release_backend\":\"cranelift\"}")
+        } else {
+            zedc_ok(false, "targets: cpu(release/cranelift), wasm, gpu, cluster, hdl, c-library, mcu")
+        }
+    } else if req.target_id < 0 {
+        zedc_fail_lit(2, wants_json, "targets --check requires a valid target")
+    } else {
+        local eff_bid = if req.backend_id >= 0 { req.backend_id } else { zedc_target_default_backend_id(req.target_id) };
+        local tslug = zedc_target_slug(req.target_id);
+        local bslug = zedc_backend_slug(eff_bid);
+        local compat = zedc_target_backend_compatible(req.target_id, eff_bid);
+        local ready = compat && zedc_target_is_release_ready(req.target_id, eff_bid);
+        if !ready {
+            local rsn = if !compat { "incompatible target/backend pair" } else { "planned lifecycle" };
+            CliResponse(
+                exit_code: 1, wants_json: wants_json, stdout: "",
+                stderr: if wants_json {
+                    "{\"schema\":\"zedc.target_check.v1\",\"ready\":false,\"target\":\""
+                        ++ tslug ++ "\",\"backend\":\"" ++ bslug ++ "\",\"reason\":\"" ++ rsn ++ "\"}"
+                } else { "Error: target " ++ tslug ++ " on backend " ++ bslug ++ ": " ++ rsn },
+            )
+        } else if wants_json {
+            zedc_ok(
+                true,
+                "{\"schema\":\"zedc.target_check.v1\",\"ready\":true,\"target\":\""
+                    ++ tslug ++ "\",\"backend\":\"" ++ bslug ++ "\",\"lifecycle\":\"release\"}",
+            )
+        } else {
+            zedc_ok(false, "target " ++ tslug ++ " ready on backend " ++ bslug ++ " (lifecycle=release)")
+        }
+    };
+
+local zedc_exec_agent_and_inspect(req: CliExecInput, wants_json: bool) -> CliResponse = {
+    local c = req.cmd_id;
+    if c == 9 {
+        match zedc_explain_rule(req.rule_id) {
+            #unknownRule -> zedc_fail_with_bytes(1, wants_json, "unknown diagnostic rule: ", req.rule_id),
+            txt -> if wants_json {
+                zedc_ok(true, "{\"schema\":\"zedc.explain.v1\",\"rule\":\"" ++ zedc_json_escape_bytes(req.rule_id) ++ "\",\"detail\":\"" ++ txt ++ "\"}")
+            } else { zedc_ok(false, txt) },
+        }
+    } else if c == 16 {
+        zedc_exec_targets(req, wants_json)
+    } else if c == 18 {
+        if wants_json { zedc_ok(true, "{\"schema\":\"zedc.skills.v1\",\"file\":\"" ++ zedc_json_escape_bytes(req.file_path) ++ "\"}") }
+        else { zedc_ok(false, "skills " ++ zedc_bytes_to_str(req.file_path)) }
+    } else if c == 12 {
+        if !zedc_is_valid_hex64(req.expect_hash) {
+            zedc_fail_lit(2, wants_json, "invalid --expect-hash: expected 64 lowercase hex chars")
+        } else if !zedc_is_valid_hex64(req.actual_hash) {
+            zedc_fail_lit(1, wants_json, "invalid actual file hash")
+        } else if req.expect_hash != req.actual_hash {
+            zedc_fail_hash_drift(wants_json, req.expect_hash, req.actual_hash)
+        } else if zedc_has_compile_failure(req) {
+            zedc_fail_lit(1, wants_json, "edit rejected: diagnostics or contract check failed")
+        } else if wants_json {
+            zedc_ok(true, "{\"schema\":\"zedc.edit.v1\",\"file\":\"" ++ zedc_json_escape_bytes(req.file_path) ++ "\",\"status\":\"ok\"}")
+        } else {
+            zedc_ok(false, "edited " ++ zedc_bytes_to_str(req.file_path))
+        }
+    } else if zedc_has_compile_failure(req) {
+        zedc_fail_lit(1, wants_json, "command failed: diagnostics or contract check rejected")
+    } else if c == 17 {
+        local ek = if req.emit_kind == 0 { "clif" } else { "vcode" };
+        if wants_json { zedc_ok(true, "{\"schema\":\"zedc.inspect.v1\",\"emit\":\"" ++ ek ++ "\",\"file\":\"" ++ zedc_json_escape_bytes(req.file_path) ++ "\"}") }
+        else { zedc_ok(false, "inspect " ++ zedc_bytes_to_str(req.file_path) ++ " --emit " ++ ek) }
+    } else if wants_json {
+        zedc_ok(true, "{\"schema\":\"zedc.cmd.v1\",\"cmd\":" ++ zedc_int_to_dec(c) ++ ",\"file\":\"" ++ zedc_json_escape_bytes(req.file_path) ++ "\"}")
+    } else {
+        zedc_ok(false, "ok cmd=" ++ zedc_int_to_dec(c) ++ " " ++ zedc_bytes_to_str(req.file_path))
+    }
+};
+
+local zedc_params_valid(req: CliExecInput) -> bool =
+    req.cmd_id >= 1 && req.cmd_id <= 19
+        && req.remark_filter >= 0 && req.remark_filter <= 5
+        && req.diag_format >= 0 && req.diag_format <= 2
+        && (req.emit_kind == 0 || req.emit_kind == 1)
+        && req.target_id >= -1 && req.target_id <= 6
+        && req.backend_id >= -1 && req.backend_id <= 3
+        && req.unit_count >= 0 && req.max_check_exec >= 0
+        && req.error_count >= 0 && req.warning_count >= 0 && req.remark_count >= 0
+        && req.pin_count >= 0 && req.pin_mismatches >= 0
+        && req.elf_bytes >= 0 && req.dwarf_lines >= 0 && req.cost_violations >= 0;
+
+// Exhaustive wildcard-free dispatcher across all 19 `zedc` subcommands.
+zedc_execute(req: CliExecInput) -> CliResponse = {
+    local wants_json = zedc_wants_json(req.cmd_id, req.json, req.diag_format);
+    if !zedc_params_valid(req) {
+        zedc_fail_lit(2, wants_json, "invalid CLI invocation parameters")
+    } else if req.cmd_id == 1 {
+        if zedc_has_compile_failure(req) { zedc_fail_lit(1, false, "run failed") } else { zedc_ok(false, "ran " ++ zedc_bytes_to_str(req.file_path)) }
+    } else if req.cmd_id == 2 {
+        zedc_exec_build(req, wants_json)
+    } else if req.cmd_id == 3 {
+        zedc_exec_check(req, wants_json)
+    } else if req.cmd_id == 4 {
+        if req.check_flag && req.fmt_changed { zedc_fail_with_bytes(1, false, "formatting check failed: ", req.file_path) }
+        else { zedc_ok(false, "formatted " ++ zedc_bytes_to_str(req.file_path)) }
+    } else if req.cmd_id == 5 {
+        if zedc_has_compile_failure(req) { zedc_fail_lit(1, false, "test failed") } else { zedc_ok(false, "tests passed: " ++ zedc_bytes_to_str(req.file_path)) }
+    } else if req.cmd_id == 6 {
+        if zedc_has_compile_failure(req) { zedc_fail_lit(1, false, "replay diverged") } else { zedc_ok(false, "replayed " ++ zedc_bytes_to_str(req.file_path)) }
+    } else if req.cmd_id == 7 {
+        zedc_ok(false, "zedc 0.1.0")
+    } else if req.cmd_id == 8 {
+        zedc_exec_pin(req, wants_json)
+    } else {
+        zedc_exec_agent_and_inspect(req, wants_json)
+    }
+};
+
+// Pure O(1) zero-allocation dispatcher probe (`P13(2)` remark exclusion + exit codes).
+zedc_o1_dispatch_probe(cmd_id: int, deny_warnings: bool, has_warn: bool, has_remark: bool) -> int =
+    if cmd_id < 1 || cmd_id > 19 { 2 }
+    else if (cmd_id == 1 || cmd_id == 2 || cmd_id == 3) && deny_warnings && has_warn { 1 }
+    else if has_remark { 0 }
+    else { 0 };

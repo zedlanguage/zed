@@ -1,0 +1,383 @@
+// Self-hosted CLI argument normalizer, exhaustive wildcard-free subcommand
+// parser, flag allowlist validator, and O(1) zero-allocation dispatcher
+// matching Rust `crates/zedc` (`zed/compiler/zedc/args.zed`).
+
+// --- Compact CLI Token Decoder (lowercase ASCII, `-`, `_`) ---
+
+local cli_tok_char(b: int) -> Utf8String = match b {
+    45 -> "-", 95 -> "_",
+    97 -> "a", 98 -> "b", 99 -> "c", 100 -> "d", 101 -> "e", 102 -> "f", 103 -> "g",
+    104 -> "h", 105 -> "i", 106 -> "j", 107 -> "k", 108 -> "l", 109 -> "m", 110 -> "n",
+    111 -> "o", 112 -> "p", 113 -> "q", 114 -> "r", 115 -> "s", 116 -> "t", 117 -> "u",
+    118 -> "v", 119 -> "w", 120 -> "x", 121 -> "y", 122 -> "z", _ -> "?",
+};
+
+cli_bytes_to_str(bs: Bytes) -> Utf8String = {
+    local sim = loop i {
+        while i < bs.len;
+        initial out = "";
+        local b = bs[i] else #outOfBounds -> 0;
+        out' = out ++ cli_tok_char(b);
+    };
+    sim.out
+};
+
+// --- Exhaustive Command IDs (1..=19) & Enum Parsers ---
+
+cli_lookup_cmd(name: Utf8String) -> int =
+    if name == "run" { 1 } else if name == "build" { 2 } else if name == "check" { 3 }
+    else if name == "fmt" { 4 } else if name == "test" { 5 } else if name == "replay" { 6 }
+    else if name == "info" { 7 } else if name == "pin" { 8 } else if name == "explain" { 9 }
+    else if name == "view" { 10 } else if name == "query" { 11 } else if name == "edit" { 12 }
+    else if name == "dev" { 13 } else if name == "mem" { 14 } else if name == "size" { 15 }
+    else if name == "targets" { 16 } else if name == "inspect" { 17 } else if name == "skills" { 18 }
+    else if name == "rewrite" { 19 } else { 0 };
+
+cli_cmd_name(cmd_id: int) -> Utf8String | #invalidCmd = match cmd_id {
+    1 -> "run", 2 -> "build", 3 -> "check", 4 -> "fmt", 5 -> "test",
+    6 -> "replay", 7 -> "info", 8 -> "pin", 9 -> "explain", 10 -> "view",
+    11 -> "query", 12 -> "edit", 13 -> "dev", 14 -> "mem", 15 -> "size",
+    16 -> "targets", 17 -> "inspect", 18 -> "skills", 19 -> "rewrite",
+    _ -> #invalidCmd,
+};
+
+cli_parse_opt(s: Utf8String) -> int = if s == "fast" { 0 } else if s == "speed" { 1 } else { -1 };
+cli_parse_diag_format(s: Utf8String) -> int = if s == "plain" { 0 } else if s == "ansi" { 1 } else if s == "json" { 2 } else { -1 };
+cli_parse_output_mode(s: Utf8String) -> int = if s == "print" { 0 } else if s == "silent" { 1 } else if s == "exit-code" { 2 } else { -1 };
+cli_parse_emit_kind(s: Utf8String) -> int = if s == "clif" { 0 } else if s == "vcode" { 1 } else { -1 };
+
+cli_parse_remark_filter(s: Utf8String) -> int =
+    if s == "none" { 0 } else if s == "all" { 1 } else if s == "opt" { 2 }
+    else if s == "reuse" { 3 } else if s == "tailcall" { 4 } else if s == "reactive" { 5 } else { -1 };
+
+cli_parse_target(s: Utf8String) -> int =
+    if s == "cpu" { 0 } else if s == "wasm" { 1 } else if s == "gpu" { 2 }
+    else if s == "cluster" { 3 } else if s == "hdl" { 4 } else if s == "c-library" { 5 }
+    else if s == "mcu" { 6 } else { -1 };
+
+cli_parse_backend(s: Utf8String) -> int =
+    if s == "cranelift" { 0 } else if s == "pure-zed" { 1 }
+    else if s == "mlir-llvm" { 2 } else if s == "wami" { 3 } else { -1 };
+
+cli_parse_pos_int(s: Bytes) -> int =
+    if s.len == 0 || s.len > 9 {
+        -1
+    } else {
+        local sim = loop i {
+            while i < s.len;
+            initial acc = 0;
+            initial ok = true;
+            local b = s[i] else #outOfBounds -> 0;
+            local is_d = b >= 48 && b <= 57;
+            acc' = if is_d { acc * 10 + (b - 48) } else { acc };
+            ok' = ok && is_d;
+        };
+        if sim.ok && sim.acc > 0 { sim.acc } else { -1 }
+    };
+
+cli_is_valid_hex64(s: Bytes) -> bool =
+    if s.len != 64 {
+        false
+    } else {
+        local sim = loop i {
+            while i < 64;
+            initial ok = true;
+            local b = s[i] else #outOfBounds -> 0;
+            ok' = ok && ((b >= 48 && b <= 57) || (b >= 97 && b <= 102));
+        };
+        sim.ok
+    };
+
+// --- Top-Level `--format` Shorthand Normalization (Exact `crates/zedc/src/main.rs` Parity) ---
+
+local cli_slice_tail(xs: [Bytes], start: int) -> [Bytes] = {
+    local sim = loop i {
+        while i < xs.len;
+        initial out: [Bytes] = [];
+        local v = xs[i] else #outOfBounds -> Bytes();
+        out' = if i >= start { out.push(v) } else { out };
+    };
+    sim.out
+};
+
+local cli_b_fmt() -> Bytes = Bytes(102, 109, 116);
+local cli_b_check() -> Bytes = Bytes(45, 45, 99, 104, 101, 99, 107);
+local cli_b_format_eq() -> Bytes = Bytes(45, 45, 102, 111, 114, 109, 97, 116, 61);
+local cli_has_prefix(s: Bytes, pref: Bytes) -> bool = s.len >= pref.len && s.slice(0, pref.len) == pref;
+
+cli_normalize_argv(raw: [Bytes]) -> [Bytes] = {
+    local args: [Bytes] = if raw.len > 0 && cli_bytes_to_str(raw[0] else #outOfBounds -> Bytes()) == "zedc" {
+        cli_slice_tail(raw, 1)
+    } else { raw };
+    if args.len == 0 {
+        args
+    } else {
+        local a0 = args[0] else #outOfBounds -> Bytes();
+        local a0s = cli_bytes_to_str(a0);
+        if a0s == "--format" {
+            [cli_b_fmt()] ++ cli_slice_tail(args, 1)
+        } else if cli_has_prefix(a0, cli_b_format_eq()) {
+            local rest = a0.slice(9, a0.len);
+            if rest.len > 0 { [cli_b_fmt(), rest] ++ cli_slice_tail(args, 1) } else { [cli_b_fmt()] ++ cli_slice_tail(args, 1) }
+        } else if a0s == "--check" && args.len >= 2 {
+            local a1 = args[1] else #outOfBounds -> Bytes();
+            local a1s = cli_bytes_to_str(a1);
+            if a1s == "--format" {
+                [cli_b_fmt(), cli_b_check()] ++ cli_slice_tail(args, 2)
+            } else if cli_has_prefix(a1, cli_b_format_eq()) {
+                local rest = a1.slice(9, a1.len);
+                if rest.len > 0 { [cli_b_fmt(), cli_b_check(), rest] ++ cli_slice_tail(args, 2) }
+                else { [cli_b_fmt(), cli_b_check()] ++ cli_slice_tail(args, 2) }
+            } else { args }
+        } else { args }
+    }
+};
+
+// --- Compact 4-Field `CliParsed` & Byte-Exact Flag Allowlist Parser ---
+// `flags`: 1=json, 2=strip, 4=no_dwarf, 8=no_proof_opts, 16=verify_pins, 32=deny_warnings,
+//          64=check_flag, 128=repin_flag, 256=fix_plan, 512=dry_run, 1024=force,
+//          2048=has_body, 4096=has_body_file, 8192=has_default, 16384=apply_flag.
+// `strs`: 0=file_path, 1=second_arg, 2=output_path, 3=expect_hash, 4=mode_arg, 5=body_arg, 6=scope_arg.
+// `nums`: 0=opt_level, 1=diag_format, 2=output_mode, 3=remark_filter, 4=emit_kind,
+//         5=target_id, 6=backend_id, 7=stack_limit, 8=sub_mode, 9=mode_count, 10=work_limit, 11=mem_limit.
+
+struct CliParsed {
+    cmd_id: int,
+    flags: int,
+    strs: [Bytes],
+    nums: [int],
+}
+
+type CliParseRes = #cliOk(CliParsed) | #cliUsageErr(Utf8String);
+
+cli_flag(flags: int, bit: int) -> bool = bitAnd(flags, bit) != 0;
+cli_str(p: CliParsed, slot: int) -> Bytes = p.strs[slot] else #outOfBounds -> Bytes();
+cli_num(p: CliParsed, slot: int) -> int = p.nums[slot] else #outOfBounds -> 0;
+
+local cli_set_flag(p: CliParsed, bit: int) -> CliParsed =
+    CliParsed(cmd_id: p.cmd_id, flags: bitOr(p.flags, bit), strs: p.strs, nums: p.nums);
+
+local cli_set_str(p: CliParsed, slot: int, v: Bytes) -> CliParsed =
+    CliParsed(cmd_id: p.cmd_id, flags: p.flags, strs: p.strs.set(slot, v) else #outOfBounds -> p.strs, nums: p.nums);
+
+local cli_set_num(p: CliParsed, slot: int, v: int) -> CliParsed =
+    CliParsed(cmd_id: p.cmd_id, flags: p.flags, strs: p.strs, nums: p.nums.set(slot, v) else #outOfBounds -> p.nums);
+
+local cli_set_mode(p: CliParsed, mode: int, arg: Bytes) -> CliParsed = {
+    local n1 = p.nums.set(8, mode) else #outOfBounds -> p.nums;
+    local n2 = n1.set(9, (p.nums[9] else #outOfBounds -> 0) + 1) else #outOfBounds -> n1;
+    CliParsed(cmd_id: p.cmd_id, flags: p.flags, strs: p.strs.set(4, arg) else #outOfBounds -> p.strs, nums: n2)
+};
+
+local cli_opt_num(st: CliParsed, slot: int, val: int, step_v: int, err: Utf8String) -> (CliParsed, int, Utf8String) =
+    if val < 0 { (st, step_v, err) } else { (cli_set_num(st, slot, val), step_v, "") };
+
+local cli_default_parsed(cmd_id: int) -> CliParsed = CliParsed(
+    cmd_id: cmd_id,
+    flags: 0,
+    strs: [Bytes(), Bytes(), Bytes(), Bytes(), Bytes(), Bytes(), Bytes()],
+    nums: [if cmd_id == 2 || cmd_id == 17 { 1 } else { 0 }, 0, 0, 0, 1, -1, -1, 65536, 0, 0, 100000, 67108864],
+);
+
+local cli_split_eq(tok: Bytes) -> (Bytes, Bytes, bool) = {
+    local scan = loop i {
+        while i < tok.len;
+        initial eq = -1;
+        local b = tok[i] else #outOfBounds -> 0;
+        eq' = if eq < 0 && b == 61 { i } else { eq };
+    };
+    if scan.eq > 0 { (tok.slice(0, scan.eq), tok.slice(scan.eq + 1, tok.len), true) }
+    else { (tok, Bytes(), false) }
+};
+
+local cli_cmd_supports_remarks(c: int) -> bool = c == 1 || c == 2 || c == 3;
+local cli_cmd_supports_json(c: int) -> bool = c == 2 || c == 3 || (c >= 9 && c <= 19);
+
+local cli_bool_flag_bit(c: int, flag: Utf8String) -> int =
+    if flag == "--json" && cli_cmd_supports_json(c) { 1 }
+    else if flag == "--strip" && c == 2 { 2 }
+    else if flag == "--no-dwarf" && c == 2 { 4 }
+    else if flag == "--no-proof-opts" && (c == 1 || c == 17) { 8 }
+    else if flag == "--verify-pins" && cli_cmd_supports_remarks(c) { 16 }
+    else if flag == "--deny-warnings" && cli_cmd_supports_remarks(c) { 32 }
+    else if flag == "--check" && (c == 4 || c == 8) { 64 }
+    else if flag == "--handles" && c == 10 { 64 }
+    else if flag == "--verify-equiv" && c == 19 { 64 }
+    else if flag == "--repin" && c == 8 { 128 }
+    else if flag == "--fix-plan" && c == 3 { 256 }
+    else if flag == "--dry-run" && c == 12 { 512 }
+    else if flag == "--force" && c == 12 { 1024 }
+    else if flag == "--apply" && c == 19 { 16384 }
+    else { 0 };
+
+local cli_step_edit_rewrite_flag(
+    st: CliParsed, args: [Bytes], idx: int, flag: Utf8String, next_b: Bytes,
+    has_eq: bool, has_val: bool, step_v: int,
+) -> (CliParsed, int, Utf8String) = {
+    local c = st.cmd_id;
+    if flag == "--replace-decl" && c == 12 && has_val {
+        (cli_set_mode(st, 1, next_b), step_v, "")
+    } else if (flag == "--rename" || flag == "--add-param") && c == 12 && !has_eq && idx + 2 < args.len {
+        local em = if flag == "--rename" { 2 } else { 3 };
+        local arg2_b = args[idx + 2] else #outOfBounds -> Bytes();
+        (cli_set_mode(st, em, next_b ++ Bytes(58) ++ arg2_b), idx + 3, "")
+    } else if (flag == "--body" || flag == "--body-file") && c == 12 && has_val {
+        local bit = if flag == "--body" { 2048 } else { 4096 };
+        if cli_flag(st.flags, 2048) || cli_flag(st.flags, 4096) { (st, step_v, "edit --body conflicts with --body/--body-file") }
+        else { (cli_set_flag(cli_set_str(st, 5, next_b), bit), step_v, "") }
+    } else if flag == "--default" && c == 12 && has_val {
+        if cli_flag(st.flags, 8192) { (st, step_v, "duplicate edit --default") }
+        else { (cli_set_flag(cli_set_str(st, 6, next_b), 8192), step_v, "") }
+    } else if (flag == "--to" || flag == "--replace") && c == 19 && has_val {
+        if cli_flag(st.flags, 2048) { (st, step_v, "duplicate rewrite --to/--replace") }
+        else { (cli_set_flag(cli_set_str(st, 5, next_b), 2048), step_v, "") }
+    } else if flag == "--after-file" && c == 19 && has_val {
+        if cli_flag(st.flags, 4096) { (st, step_v, "duplicate rewrite --after-file") }
+        else { (cli_set_flag(cli_set_str(st, 5, next_b), 4096), step_v, "") }
+    } else if flag == "--pattern" && c == 19 && has_val {
+        if cli_flag(st.flags, 8192) { (st, step_v, "duplicate rewrite --pattern") }
+        else { (cli_set_flag(cli_set_str(st, 4, next_b), 8192), step_v, "") }
+    } else if flag == "--scope" && c == 19 && has_val {
+        (cli_set_str(st, 6, next_b), step_v, "")
+    } else if (flag == "--work-limit" || flag == "--mem-limit") && c == 19 && has_val {
+        cli_opt_num(st, if flag == "--work-limit" { 10 } else { 11 }, cli_parse_pos_int(next_b), step_v, "invalid rewrite limit value")
+    } else {
+        (st, idx + 1, "unknown or invalid flag: " ++ flag)
+    }
+};
+
+local cli_step_flag(
+    st: CliParsed, args: [Bytes], idx: int, flag_b: Bytes, inline_b: Bytes, has_eq: bool,
+) -> (CliParsed, int, Utf8String) = {
+    local c = st.cmd_id;
+    local flag = cli_bytes_to_str(flag_b);
+    local bbit = if !has_eq { cli_bool_flag_bit(c, flag) } else { 0 };
+    if bbit != 0 {
+        (cli_set_flag(st, bbit), idx + 1, "")
+    } else if flag == "--outline" && !has_eq && c == 10 {
+        (cli_set_mode(st, 1, cli_str(st, 4)), idx + 1, "")
+    } else {
+        local next_b = if has_eq { inline_b } else if idx + 1 < args.len { args[idx + 1] else #outOfBounds -> Bytes() } else { Bytes() };
+        local has_val = has_eq || idx + 1 < args.len;
+        local step_v = if has_eq { idx + 1 } else { idx + 2 };
+        local next_v = if has_val { cli_bytes_to_str(next_b) } else { "" };
+        if (flag == "-o" || flag == "--output") && c == 2 && has_val { (cli_set_str(st, 2, next_b), step_v, "") }
+        else if flag == "--remarks" && cli_cmd_supports_remarks(c) && has_val { cli_opt_num(st, 3, cli_parse_remark_filter(next_v), step_v, "invalid --remarks value") }
+        else if flag == "--opt" && (c == 1 || c == 2 || c == 3 || c == 17) && has_val { cli_opt_num(st, 0, cli_parse_opt(next_v), step_v, "invalid --opt value") }
+        else if flag == "--format" && c == 3 && has_val { cli_opt_num(st, 1, cli_parse_diag_format(next_v), step_v, "invalid --format value") }
+        else if flag == "--output-mode" && c == 2 && has_val { cli_opt_num(st, 2, cli_parse_output_mode(next_v), step_v, "invalid --output-mode value") }
+        else if (flag == "--stack-limit" && (c == 1 || c == 2 || c == 5 || c == 6) || flag == "--radius" && c == 10) && has_val {
+            cli_opt_num(st, 7, cli_parse_pos_int(next_b), step_v, "invalid positive integer flag value")
+        } else if flag == "--emit" && c == 17 && has_val { cli_opt_num(st, 4, cli_parse_emit_kind(next_v), step_v, "invalid --emit value: expected clif or vcode") }
+        else if (flag == "--target" && c == 2 || flag == "--check" && c == 16) && has_val {
+            local ti = cli_parse_target(next_v);
+            if ti < 0 { (st, step_v, "invalid target value") }
+            else { (cli_set_flag(cli_set_num(st, 5, ti), if c == 16 { 64 } else { 0 }), step_v, "") }
+        } else if flag == "--backend" && (c == 2 || c == 16) && has_val { cli_opt_num(st, 6, cli_parse_backend(next_v), step_v, "invalid --backend value") }
+        else if flag == "--expect-hash" && c == 12 && has_val {
+            if !cli_is_valid_hex64(next_b) { (st, step_v, "invalid --expect-hash: expected 64 lowercase hex chars") }
+            else { (cli_set_str(st, 3, next_b), step_v, "") }
+        } else if ((flag == "--decl" || flag == "--around") && c == 10 || (flag == "--refs" || flag == "--calls" || flag == "--uses-port" || flag == "--handle") && c == 11) && has_val {
+            local md = if flag == "--decl" { 2 } else if flag == "--around" { 3 } else if flag == "--refs" { 1 } else if flag == "--calls" { 2 } else if flag == "--uses-port" { 3 } else { 4 };
+            (cli_set_mode(st, md, next_b), step_v, "")
+        } else if (flag == "--fn" && c == 17) || (flag == "--replay-record" && c == 1) || (flag == "--max-safety" && c == 3) || (flag == "--section" && c == 18) {
+            if has_val { (cli_set_str(st, 4, next_b), step_v, "") } else { (st, step_v, "missing flag value") }
+        } else {
+            cli_step_edit_rewrite_flag(st, args, idx, flag, next_b, has_eq, has_val, step_v)
+        }
+    }
+};
+
+local cli_validate_edit_rewrite(p: CliParsed, pos_count: int) -> Utf8String = {
+    local hb = cli_flag(p.flags, 2048);
+    local hbf = cli_flag(p.flags, 4096);
+    local hd = cli_flag(p.flags, 8192);
+    local sm = cli_num(p, 8);
+    local mc = cli_num(p, 9);
+    if p.cmd_id == 12 {
+        if pos_count != 1 { "edit requires exactly one <file> positional argument" }
+        else if !cli_is_valid_hex64(cli_str(p, 3)) || mc != 1 { "edit requires --expect-hash <hex64> and exactly one edit operation" }
+        else if hb && hbf { "edit forbids combining --body and --body-file" }
+        else if sm == 1 && (!(hb || hbf) || hd) { "edit --replace-decl requires --body or --body-file and forbids --default" }
+        else if sm == 2 && (hb || hbf || hd) { "edit --rename forbids --body, --body-file, and --default" }
+        else if sm == 3 && (!hd || hb || hbf) { "edit --add-param requires --default and forbids --body/--body-file" }
+        else { "" }
+    } else if hb && hbf { "rewrite forbids combining --to/--replace and --after-file" }
+    else if !hb && !hbf { "rewrite requires --to/--replace or --after-file" }
+    else if hbf {
+        if hd { "rewrite forbids combining --pattern and --after-file" }
+        else if pos_count != 1 { "rewrite --after-file requires one <file> argument" } else { "" }
+    } else if hd {
+        if pos_count != 1 { "rewrite --pattern requires one <file> argument" } else { "" }
+    } else if pos_count != 2 { "rewrite --to requires <pattern> and <file> positional arguments" }
+    else { "" }
+};
+
+local cli_validate_parsed(p: CliParsed, pos_count: int) -> Utf8String = {
+    local c = p.cmd_id;
+    if c == 12 || c == 19 { cli_validate_edit_rewrite(p, pos_count) }
+    else if c == 7 { if pos_count != 0 { "info takes no positional arguments" } else { "" } }
+    else if c == 16 {
+        if pos_count != 0 { "targets takes no positional arguments" }
+        else if cli_num(p, 6) >= 0 && !cli_flag(p.flags, 64) { "targets --backend requires --check <target>" }
+        else { "" }
+    } else if c == 18 { if pos_count > 2 { "too many positional arguments" } else { "" } }
+    else if c == 6 { if pos_count != 2 { "replay requires <file> and <log>" } else { "" } }
+    else if pos_count != 1 { "expected exactly one positional path/rule argument" }
+    else if c == 2 && cli_str(p, 2).len == 0 { "build requires -o/--output <path>" }
+    else if c == 8 && cli_flag(p.flags, 64) && cli_flag(p.flags, 128) { "pin forbids combining --check and --repin" }
+    else if c == 10 && cli_num(p, 9) > 1 { "view modes --outline/--decl/--around are mutually exclusive" }
+    else if c == 11 && cli_num(p, 9) != 1 { "query requires exactly one of --refs/--calls/--uses-port/--handle" }
+    else { "" }
+};
+
+cli_parse_argv(raw_argv: [Bytes]) -> CliParseRes = {
+    local args = cli_normalize_argv(raw_argv);
+    if args.len == 0 {
+        #cliUsageErr("missing subcommand")
+    } else {
+        local cmd_tok = cli_bytes_to_str(args[0] else #outOfBounds -> Bytes());
+        local cmd_id = cli_lookup_cmd(cmd_tok);
+        if cmd_id == 0 {
+            #cliUsageErr("unknown subcommand: " ++ cmd_tok)
+        } else {
+            local scan = loop {
+                initial i = 1;
+                initial st = cli_default_parsed(cmd_id);
+                initial pos_cnt = 0;
+                initial err = "";
+                while i < args.len && len(err) == 0;
+                local tok = args[i] else #outOfBounds -> Bytes();
+                local is_flag = tok.len >= 2 && (tok[0] else #outOfBounds -> 0) == 45;
+                local next_step = if is_flag {
+                    local sp = cli_split_eq(tok);
+                    local fr = cli_step_flag(st, args, i, sp[0], sp[1], sp[2]);
+                    (fr[0], fr[1], pos_cnt, fr[2])
+                } else if pos_cnt == 0 {
+                    (cli_set_str(st, 0, tok), i + 1, 1, "")
+                } else if pos_cnt == 1 {
+                    (cli_set_str(st, 1, tok), i + 1, 2, "")
+                } else {
+                    (st, i + 1, pos_cnt + 1, "unexpected extra positional argument: " ++ cli_bytes_to_str(tok))
+                };
+                st' = next_step[0];
+                i' = next_step[1];
+                pos_cnt' = next_step[2];
+                err' = next_step[3];
+            };
+            if len(scan.err) > 0 {
+                #cliUsageErr(scan.err)
+            } else {
+                local val_err = cli_validate_parsed(scan.st, scan.pos_cnt);
+                if len(val_err) > 0 { #cliUsageErr(val_err) } else { #cliOk(scan.st) }
+            }
+        }
+    }
+};
+
+// Pure O(1) zero-allocation CLI admissibility & exit-code dispatcher (0=OK, 1=CompileErr, 2=UsageErr).
+cli_dispatch_cmd_o1(cmd_id: int, opt_id: int, remark_id: int, emit_id: int, has_warn: bool, has_remark: bool, deny_warnings: bool) -> int =
+    if cmd_id < 1 || cmd_id > 19 || (opt_id != 0 && opt_id != 1) || remark_id < 0 || remark_id > 5 || (emit_id != 0 && emit_id != 1) { 2 }
+    else if (cmd_id == 1 || cmd_id == 2 || cmd_id == 3) && deny_warnings && has_warn { 1 }
+    else if has_remark && remark_id >= 0 { 0 }
+    else { 0 };
