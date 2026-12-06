@@ -269,6 +269,7 @@ For allocator-heavy inner phases and runtime object storage, `zed-rt` uses two s
 | `int[0..=i64::MAX] \| #a_1 \| ... \| #a_k` | Single `I64` register (`NichedI64`) | Non-negative `0..=i64::MAX` encodes the integer payload; negative sentinels `-1, -2, ..., -k` encode the `k` bare atoms. |
 | `HeapRc \| #a_1 \| ... \| #a_k` (`k <= 7`) | Single `I64` pointer register (`NichedPtr`) | Valid 8-byte-aligned non-null `RtHeap` pointer encodes the heap payload; `0` and low-tag patterns `0b001..0b111` encode up to 7 bare atoms (zero heap allocation, `rc` ops skipped on sentinel tags). |
 | `f64[nonNaN] \| #atom` | Single `F64` register (`NichedF64`) | Canonical quiet NaN bit pattern (`CANON_F64_NAN_BITS`) encodes `#atom`; all non-NaN IEEE bit patterns encode the float payload. |
+| `#tag(T)` (sole-constructor singleton-payload atom wrapper) | Bare `T` representation (`UnboxedSingleton`) | Tag is statically unique and erased completely (`0` tag bits, `0` heap wrapper bytes), giving zero-cost nominal distinctness (`type UserId = #userId(int);`). |
 
 1. **Zero user `unsafe` involvement:** Niche availability is proved exclusively by `zed-domains` and `zed-types` (never trusted from user-written bit-pattern traits).
 2. **ABI boundary preservation:** Niche unboxing is strictly an internal SSA / calling-convention optimization; external `@export("c")` / `@foreign` FFI boundaries and generic 16-byte `Word` runtime ABI entrypoints continue to materialize standard 16-byte `(tag, payload)` `Word` or C11 union layouts deterministically.

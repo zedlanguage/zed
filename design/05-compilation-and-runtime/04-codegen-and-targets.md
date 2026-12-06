@@ -115,6 +115,10 @@ Rather than relying on slow whole-program LLVM bitcode LTO, Zed performs cross-u
 ### 4.4 Target 4: Distributed Dataflow (`#cluster`)
 - **Model:** Naiad / Timely / DBSP partitioned streaming and batch workers.
 - **Coordination:** CALM analysis places cross-node shuffle and epoch barriers strictly at non-monotone operators (`count`, global aggregation, negation, `else #notFound`).
+- **Content-addressed 2-phase missing-hash verified ZIR shipping:** On `#cluster` task dispatch or `Continue`-mode rolling upgrades, the coordinator sends `(root_zir_hash, closure_data, abi_hash)` without requiring pre-deployed homogeneous binaries:
+  1. **Cache hit (`0` extra RTTs):** If the worker already holds the cached `UnitImage` for `root_zir_hash` under matching `abi_hash`, it executes immediately.
+  2. **Cache miss (`MissingHashes([h_1..h_k])`):** The worker replies with only the transitive BLAKE3 ZIR hashes it lacks; the coordinator streams compact bounds-checked `zed-zir::codec_bin` ZIR chunks.
+  3. **Fail-closed verification & native local JIT:** Before executing any received chunk, the worker verifies structural validity (`validate_module`), Perceus RC balance (`rc_verify`), `TraceOrderCert` (`zed-verify`), and manifest capability `grants` (rejecting unverified or unauthorized code with `#permissionDenied` / `#contractMismatch`). Verified ZIR is JIT-compiled locally to the worker's native ISA (`x86_64`, `aarch64`, or `#gpu`) via runtime `compile(...)` and cached in a `UnitImage` keyed by BLAKE3 hash. This protocol is strictly opt-in for `#cluster`, 100% open/self-hostable (zero cloud vendor lock-in), and adds zero bytes to `< 1 MB` standalone AOT binaries.
 - **Fault explicitness:** Every cross-node edge or remote port call carries `#lost` in its static type so failure handling is statically verified across the whole cluster.
 
 ### 4.5 Target 5: Hardware Synthesis (`#hdl` / `#fpga`)
