@@ -15,6 +15,7 @@ use crate::rt_remap::{
     CLASSES_MODE_ADJ_MAP, CLASSES_MODE_LINK_MAP, CLASSES_MODE_PAIR_SEQ, CLASSES_MODE_PAIR_SET,
 };
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_lower_fuel::emit_post_non_scc_fuel_check;
 use crate::{rt_discard, rt_join_ops, rt_join_scan, rt_join_seq, rt_join_summary, rt_remap};
 
 /// Declared Cranelift `FuncId` handles for `R3-02b2` join/seq/scan and remap runtime shims.
@@ -241,7 +242,27 @@ pub(crate) fn try_emit_r3_join_prim<M: Module>(
         }
         _ => return None,
     };
+    if fl.mctx.ext.active_fuel.is_some() && is_callback_join_prim(op) {
+        let outputs = fl.mctx.zir.node_outputs(nid).unwrap_or(&[]).to_vec();
+        emit_post_non_scc_fuel_check(fl, nid, None, &outputs, &[out]);
+    }
     Some(out)
+}
+
+fn is_callback_join_prim(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::SeqSliceByKey
+            | PrimOp::SeqSort
+            | PrimOp::SeqChunkBy
+            | PrimOp::PrefixScan
+            | PrimOp::Discard
+            | PrimOp::Group
+            | PrimOp::Reindex
+            | PrimOp::Join3
+            | PrimOp::JoinDiff
+            | PrimOp::JoinNWay
+    )
 }
 
 fn discard_flags_for_node<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, nid: NodeId) -> u8 {

@@ -11,7 +11,7 @@ use super::FuelLimits;
 
 /// Module-wide fueled SCC partition and SCC-expanded [`FuelLimits`].
 #[derive(Clone, Debug, Default)]
-pub(crate) struct FuelSccPlan {
+pub struct FuelSccPlan {
     /// Effective per-function entry fuel budgets (propagated across mutual SCCs).
     pub(crate) effective: FuelLimits,
     /// Maps every function belonging to a fueled SCC to its dense SCC ID.
@@ -21,10 +21,18 @@ pub(crate) struct FuelSccPlan {
 impl FuelSccPlan {
     /// Computes call-graph SCCs in `O(V + E)` and propagates fuel limits across
     /// every strongly connected component that contains at least one fueled member.
+    ///
+    /// When `fuel` carries precomputed canonical SCC overrides (from
+    /// [`FuelLimits::with_scc_plan`]), honors that partition directly so Pre-PE
+    /// JIT, Post-PE JIT, AOT, and `zed-kernel` share one identical SCC map even
+    /// when partial evaluation prunes statically dead branches.
     #[must_use]
-    pub(crate) fn build(zir: &ZirModule, fuel: &FuelLimits) -> Self {
+    pub fn build(zir: &ZirModule, fuel: &FuelLimits) -> Self {
         if fuel.is_empty() || zir.funcs.is_empty() {
             return Self::default();
+        }
+        if !fuel.scc_overrides().is_empty() {
+            return Self::from_overrides(zir, fuel);
         }
         let n = zir.funcs.len();
         let mut gb = DiGraphBuilder::with_nodes(n);
@@ -82,10 +90,47 @@ impl FuelSccPlan {
         Self { effective, scc_of }
     }
 
+    fn from_overrides(zir: &ZirModule, fuel: &FuelLimits) -> Self {
+        let n = zir.funcs.len();
+        let mut min_by_scc: FastHashMap<u32, u64> = FastHashMap::default();
+        for (&fid, &scc_id) in fuel.scc_overrides() {
+            if fid.index() < n
+                && let Some(lim) = fuel.limit_of(fid)
+            {
+                min_by_scc
+                    .entry(scc_id)
+                    .and_modify(|cur| *cur = (*cur).min(lim))
+                    .or_insert(lim);
+            }
+        }
+        let mut effective = fuel.clone();
+        let mut scc_of = FastHashMap::default();
+        for (&fid, &scc_id) in fuel.scc_overrides() {
+            if fid.index() < n
+                && let Some(&scc_limit) = min_by_scc.get(&scc_id)
+            {
+                scc_of.insert(fid, scc_id);
+                effective.insert_if_absent(fid, scc_limit);
+            }
+        }
+        Self { effective, scc_of }
+    }
+
     /// Returns the dense SCC ID assigned to `fid`.
     #[must_use]
-    pub(crate) fn scc_id_of(&self, fid: FuncId) -> u32 {
+    pub fn scc_id_of(&self, fid: FuncId) -> u32 {
         self.scc_of.get(&fid).copied().unwrap_or(fid.0)
+    }
+
+    /// Returns the effective SCC-propagated fuel limit for `fid`, if fueled.
+    #[must_use]
+    pub fn effective_limit(&self, fid: FuncId) -> Option<u64> {
+        self.effective.limit_of(fid)
+    }
+
+    /// Iterates over all `(FuncId, scc_id)` assignments belonging to fueled SCCs.
+    pub fn entries(&self) -> impl Iterator<Item = (FuncId, u32)> + '_ {
+        self.scc_of.iter().map(|(&fid, &scc)| (fid, scc))
     }
 
     /// Returns `true` when `caller` and `callee` belong to the same fueled SCC

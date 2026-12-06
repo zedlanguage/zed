@@ -26,7 +26,7 @@ use crate::tail_call::value_needs_rc;
 use crate::tail_lower::{BorrowedLoopSlot, jump_with_results, unpack_block_results};
 
 pub(crate) use self::cleanup::emit_fuel_shadow_inc;
-pub(crate) use self::scc::FuelSccPlan;
+pub use self::scc::FuelSccPlan;
 pub(crate) use self::trampoline::{
     define_fuel_trampoline_sig, emit_post_external_direct_fuel_check, emit_post_non_scc_fuel_check,
 };
@@ -40,6 +40,7 @@ pub(super) const FUEL_TRIPPED_OFFSET: i32 = 8;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FuelLimits {
     limits: FastHashMap<FuncId, u64>,
+    scc_overrides: FastHashMap<FuncId, u32>,
 }
 
 impl FuelLimits {
@@ -48,6 +49,7 @@ impl FuelLimits {
     pub fn new() -> Self {
         Self {
             limits: FastHashMap::default(),
+            scc_overrides: FastHashMap::default(),
         }
     }
     /// Builder-style insertion setting the runtime `@fuel(limit)` budget for `func`.
@@ -56,9 +58,23 @@ impl FuelLimits {
         self.insert(func, limit);
         self
     }
+    /// Attaches a canonical [`FuelSccPlan`] so every lowering tier (Pre-PE JIT,
+    /// Post-PE JIT, AOT) uses the exact same fueled SCC partition even if later
+    /// partial evaluation prunes statically dead branches.
+    #[must_use]
+    pub fn with_scc_plan(mut self, plan: &FuelSccPlan) -> Self {
+        self.scc_overrides = plan.entries().collect();
+        self
+    }
     /// Inserts or replaces the runtime `@fuel(limit)` budget for `func` in `O(1)`.
     pub fn insert(&mut self, func: FuncId, limit: u64) {
         self.limits.insert(func, limit);
+    }
+    pub(crate) fn insert_if_absent(&mut self, func: FuncId, limit: u64) {
+        self.limits.entry(func).or_insert(limit);
+    }
+    pub(crate) fn scc_overrides(&self) -> &FastHashMap<FuncId, u32> {
+        &self.scc_overrides
     }
     /// Returns the configured fuel budget for `func` in `O(1)`, if any.
     #[must_use]

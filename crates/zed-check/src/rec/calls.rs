@@ -328,7 +328,31 @@ fn push_compound_owned(
             }
             work.push((*body, owner));
         }
-        _ => {}
+        Expr::ParBool { operands, .. } => {
+            work.extend(operands.iter().map(|&e| (e, owner)));
+        }
+        Expr::Annotated { annots, expr } => {
+            work.push((*expr, owner));
+            for a in annots {
+                work.extend(
+                    a.args
+                        .iter()
+                        .filter_map(|arg| arg.value.map(|e| (e, owner))),
+                );
+            }
+        }
+        Expr::Int(_) | Expr::Unary { .. } | Expr::Is { .. } | Expr::Field { .. } => {}
+        Expr::Name(_) | Expr::SafeField { .. } | Expr::ReadFacet { .. } | Expr::Loop { .. } => {}
+        Expr::Bool(_) | Expr::Binary { .. } | Expr::InfixCall { .. } | Expr::Index { .. } => {}
+        Expr::Atom(_) | Expr::Range { .. } | Expr::Tuple(_) | Expr::Array(_) => {}
+        Expr::String(_) | Expr::StringInterp { .. } | Expr::Record(_) | Expr::With { .. } => {}
+        Expr::This | Expr::Call { .. } | Expr::MethodCall { .. } | Expr::MutMethodCall { .. } => {}
+        Expr::Rat(_)
+        | Expr::Float(_)
+        | Expr::OpFunc(_)
+        | Expr::Error
+        | Expr::Display(_)
+        | Expr::WithFacet { .. } => {}
     }
 }
 

@@ -271,9 +271,7 @@ impl BodyWalker<'_> {
             | Expr::SafeField { receiver: op, .. }
             | Expr::ReadFacet { receiver: op, .. } => push_non_tail(*op, stack),
             Expr::Tuple(xs) => {
-                if !xs.is_empty() {
-                    self.out.has_heap_alloc = true;
-                }
+                self.out.has_heap_alloc |= !xs.is_empty();
                 push_exprs_rev(xs, stack);
             }
             Expr::Range { start, end, .. } => {
@@ -288,14 +286,8 @@ impl BodyWalker<'_> {
                 method,
                 args,
             } => {
-                if self
-                    .inputs
-                    .interner
-                    .resolve(*method)
-                    .is_some_and(is_heap_allocating_method_name)
-                {
-                    self.out.has_heap_alloc = true;
-                }
+                let m = self.inputs.interner.resolve(*method);
+                self.out.has_heap_alloc |= m.is_some_and(is_heap_allocating_method_name);
                 push_args(args, stack);
                 push_non_tail(*receiver, stack);
             }
@@ -311,7 +303,19 @@ impl BodyWalker<'_> {
                 push_args(args, stack);
                 push_non_tail(*base, stack);
             }
-            _ => {}
+            Expr::ParBool { operands, .. } => push_exprs_rev(operands, stack),
+            Expr::Annotated { annots, expr } => {
+                push_non_tail(*expr, stack);
+                for a in annots.iter().rev() {
+                    push_args(&a.args, stack);
+                }
+            }
+            Expr::Int(_) | Expr::Array(_) | Expr::Record(_) | Expr::With { .. } => {}
+            Expr::Name(_) | Expr::Binary { .. } | Expr::If { .. } | Expr::Match { .. } => {}
+            Expr::Bool(_) | Expr::Block { .. } | Expr::Call { .. } | Expr::MethodCall { .. } => {}
+            Expr::Atom(_) | Expr::InfixCall { .. } | Expr::Loop { .. } | Expr::For { .. } => {}
+            Expr::This | Expr::Else { .. } | Expr::StringInterp { .. } => {}
+            Expr::Rat(_) | Expr::Float(_) | Expr::OpFunc(_) | Expr::Error | Expr::Display(_) => {}
         }
     }
 

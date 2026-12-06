@@ -346,4 +346,61 @@ mod tests {
         idx.clear();
         assert_eq!(idx.get(0), None);
     }
+
+    #[test]
+    fn overflow_index_backward_shift_preserves_colliding_and_wraparound_clusters() {
+        let mask = 15usize;
+        let find_keys = |target: usize, count: usize| -> Vec<u32> {
+            (1u32..100_000)
+                .filter(|&k| OverflowIndex::hash_slot(k, mask) == target)
+                .take(count)
+                .collect()
+        };
+
+        // 1. Interior colliding cluster at slot 3: remove head & middle, surviving keys stay reachable.
+        let mid_keys = find_keys(3, 4);
+        assert_eq!(mid_keys.len(), 4);
+        let mut idx = OverflowIndex::new();
+        idx.grow(16);
+        for (i, &k) in mid_keys.iter().enumerate() {
+            idx.insert(k, 100 + i);
+        }
+        idx.remove(mid_keys[1]);
+        assert_eq!(idx.get(mid_keys[1]), None);
+        assert_eq!(idx.get(mid_keys[0]), Some(100));
+        assert_eq!(idx.get(mid_keys[2]), Some(102));
+        assert_eq!(idx.get(mid_keys[3]), Some(103));
+        idx.remove(mid_keys[0]);
+        assert_eq!(idx.get(mid_keys[0]), None);
+        assert_eq!(idx.get(mid_keys[2]), Some(102));
+        assert_eq!(idx.get(mid_keys[3]), Some(103));
+
+        // 2. Wrap-around cluster starting at slot 15 -> 0 -> 1 interleaved with a slot-0 key.
+        let wrap_keys = find_keys(15, 3);
+        let zero_keys = find_keys(0, 2);
+        assert_eq!(wrap_keys.len(), 3);
+        assert_eq!(zero_keys.len(), 2);
+        let mut widx = OverflowIndex::new();
+        widx.grow(16);
+        widx.insert(wrap_keys[0], 10);
+        widx.insert(wrap_keys[1], 11);
+        widx.insert(zero_keys[0], 20);
+        widx.insert(wrap_keys[2], 12);
+        widx.insert(zero_keys[1], 21);
+
+        // Removing the first wrap-around key (slot 15) must shift `wrap_keys[1]` back
+        // without stranding `zero_keys[0]`, `wrap_keys[2]`, or `zero_keys[1]`.
+        widx.remove(wrap_keys[0]);
+        assert_eq!(widx.get(wrap_keys[0]), None);
+        assert_eq!(widx.get(wrap_keys[1]), Some(11));
+        assert_eq!(widx.get(zero_keys[0]), Some(20));
+        assert_eq!(widx.get(wrap_keys[2]), Some(12));
+        assert_eq!(widx.get(zero_keys[1]), Some(21));
+
+        widx.remove(zero_keys[0]);
+        assert_eq!(widx.get(zero_keys[0]), None);
+        assert_eq!(widx.get(wrap_keys[1]), Some(11));
+        assert_eq!(widx.get(wrap_keys[2]), Some(12));
+        assert_eq!(widx.get(zero_keys[1]), Some(21));
+    }
 }

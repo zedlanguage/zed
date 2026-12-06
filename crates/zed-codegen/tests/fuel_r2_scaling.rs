@@ -461,18 +461,19 @@ struct PostTripModule {
     zir: ZirModule,
     atoms: AtomTable,
     fuel: FuelLimits,
-    make_cb_fid: FuncId,
     g_fid: FuncId,
 }
 
-/// Builds a ZIR module (`R4-R7-U4`, `#1077`) where `@fuel(2) g(cb, n, iters)`
-/// re-enters via an unfueled external helper `ap(cb, n - 1, iters)` and then
-/// calls an unfueled `Theta` loop `burn(iters)` AFTER `ap` returns.
+/// Builds a ZIR module (`R4-R8-U2`, `#1077`) where `@fuel(2) g(n, iters)`
+/// re-enters via a zero-allocation stack `FrameCallable` (`ApplyTarget::Indirect`)
+/// and then calls an unfueled `Theta` loop `burn(iters)` AFTER the indirect call
+/// returns.
 ///
-/// With `emit_post_non_scc_fuel_check` active, `g` aborts immediately after `ap`
-/// trips fuel without executing `burn(iters)` (`~1.00x <= 1.5x`, `0 -> 0 B`).
-/// Disabling `emit_post_non_scc_fuel_check` executes `burn(iters)` on every
-/// active frame (`~8.0x >> 1.5x`), deterministically killing the revert.
+/// With `emit_post_non_scc_fuel_check` active, `g` aborts immediately after the
+/// indirect call trips fuel without executing `burn(iters)` (`~1.00x <= 1.5x`,
+/// `work_small > 1_000`, `0 -> 0 B` `ExpectZero`). Disabling
+/// `emit_post_non_scc_fuel_check` executes `burn(iters)` on every active frame
+/// (`~8.0x >> 1.5x`), deterministically killing the revert.
 fn build_post_trip_early_exit_module() -> Result<PostTripModule, Box<dyn Error>> {
     let mut interner = Interner::new();
     let atoms = AtomTable::from_interner(&mut interner);
@@ -510,58 +511,42 @@ fn build_post_trip_early_exit_module() -> Result<PostTripModule, Box<dyn Error>>
     )?;
     b.set_region_results(burn_body, &[th_out[1]])?;
 
-    // 2. Unfueled `ap(cb, n, iters)`: indirect callback call (stays outside `g`'s SCC).
-    let (ap_fid, ap_body, ap_ps) = b.begin_function(
-        interner.intern("ap"),
-        &[
-            ParamSpec::new(unk_f.clone()),
-            ParamSpec::new(int_f.clone()),
-            ParamSpec::new(int_f.clone()),
-        ],
-        true,
-        span,
-    )?;
-    let (_, ap_out) = b.emit_apply(
-        ap_body,
-        ApplyTarget::Indirect,
-        &[ap_ps[0], ap_ps[0], ap_ps[1], ap_ps[2]],
-        std::slice::from_ref(&unk_f),
-        span,
-    )?;
-    b.set_region_results(ap_body, &ap_out)?;
-
-    // 3. Fueled `@fuel(2) g(cb, n, iters)`: calls `ap(cb, n - 1, iters)` then `burn(iters)`.
+    // 2. Fueled `@fuel(2) g(n, iters)`: constructs a non-escaping 0-capture
+    // `FrameCallable` forwarding to `g`, invokes it via `ApplyTarget::Indirect`,
+    // then calls `burn(iters)`.
     let (g_fid, g_body, g_ps) = b.begin_function(
         interner.intern("g"),
-        &[
-            ParamSpec::new(unk_f.clone()),
-            ParamSpec::new(int_f.clone()),
-            ParamSpec::new(int_f.clone()),
-        ],
+        &[ParamSpec::new(int_f.clone()), ParamSpec::new(int_f.clone())],
         true,
         span,
     )?;
     let (_, z_g) = b.emit_const(g_body, ConstVal::Int(Int::zero()), int_f.clone(), span)?;
-    let (_, is_done) = b.emit_prim(g_body, PrimOp::Le, &[g_ps[1], z_g], bool_f, span)?;
-    let br_params = [
-        ParamSpec::new(unk_f.clone()),
-        ParamSpec::new(int_f.clone()),
-        ParamSpec::new(int_f.clone()),
-    ];
+    let (_, is_done) = b.emit_prim(g_body, PrimOp::Le, &[g_ps[0], z_g], bool_f, span)?;
+    let br_params = [ParamSpec::new(int_f.clone()), ParamSpec::new(int_f.clone())];
     let (br_rec, rp) = b.create_region(RegionKind::GammaBranch, &br_params)?;
     let (_, one_r) = b.emit_const(br_rec, ConstVal::Int(Int::from(1)), int_f.clone(), span)?;
-    let (_, n_m1) = b.emit_prim(br_rec, PrimOp::Sub, &[rp[1], one_r], int_f.clone(), span)?;
+    let (_, n_m1) = b.emit_prim(br_rec, PrimOp::Sub, &[rp[0], one_r], int_f.clone(), span)?;
+    let (lam_reg, lp) = b.create_region(RegionKind::Lambda, &br_params)?;
+    let (_, l_out) = b.emit_apply(
+        lam_reg,
+        ApplyTarget::Direct(g_fid),
+        &[lp[0], lp[1]],
+        std::slice::from_ref(&unk_f),
+        span,
+    )?;
+    b.set_region_results(lam_reg, &l_out)?;
+    let (_, clo) = b.emit_lambda(br_rec, lam_reg, 2, 1, &[], unk_f.clone(), span)?;
     let (_, r1) = b.emit_apply(
         br_rec,
-        ApplyTarget::Direct(ap_fid),
-        &[rp[0], n_m1, rp[2]],
+        ApplyTarget::Indirect,
+        &[clo, n_m1, rp[1]],
         std::slice::from_ref(&unk_f),
         span,
     )?;
     let (_, r2) = b.emit_apply(
         br_rec,
         ApplyTarget::Direct(burn_fid),
-        &[rp[2]],
+        &[rp[1]],
         std::slice::from_ref(&int_f),
         span,
     )?;
@@ -569,41 +554,25 @@ fn build_post_trip_early_exit_module() -> Result<PostTripModule, Box<dyn Error>>
     b.set_region_results(br_rec, &[sum])?;
 
     let (br_done, _) = b.create_region(RegionKind::GammaBranch, &br_params)?;
-    let (_, z_done) = b.emit_const(br_done, ConstVal::Int(Int::zero()), int_f.clone(), span)?;
+    let (_, z_done) = b.emit_const(br_done, ConstVal::Int(Int::zero()), int_f, span)?;
     b.set_region_results(br_done, &[z_done])?;
 
     let (_, g_out) = b.emit_gamma(
         g_body,
         is_done,
-        &[g_ps[0], g_ps[1], g_ps[2]],
+        &[g_ps[0], g_ps[1]],
         &[br_rec, br_done],
         std::slice::from_ref(&unk_f),
         span,
     )?;
     b.set_region_results(g_body, &g_out)?;
 
-    // 4. Unfueled `make_cb()`: constructs a zero-capture closure forwarding directly to `g`.
-    let (make_cb_fid, mc_body, _) =
-        b.begin_function(interner.intern("make_cb"), &[], true, span)?;
-    let (lam_reg, lp) = b.create_region(RegionKind::Lambda, &br_params)?;
-    let (_, l_out) = b.emit_apply(
-        lam_reg,
-        ApplyTarget::Direct(g_fid),
-        &[lp[0], lp[1], lp[2]],
-        std::slice::from_ref(&unk_f),
-        span,
-    )?;
-    b.set_region_results(lam_reg, &l_out)?;
-    let (_, clo) = b.emit_lambda(mc_body, lam_reg, 3, 1, &[], unk_f, span)?;
-    b.set_region_results(mc_body, &[clo])?;
-
-    b.set_entry(make_cb_fid);
+    b.set_entry(g_fid);
     let fuel = FuelLimits::new().with_limit(g_fid, 2);
     Ok(PostTripModule {
         zir: b.finish(),
         atoms,
         fuel,
-        make_cb_fid,
         g_fid,
     })
 }
@@ -617,35 +586,53 @@ fn run_post_trip_early_exit_o1_benchmark() -> TestResult {
         atoms: m.atoms,
     };
     let jit = JitModule::compile_with_fuel(&m.zir, &rc, cfg, &m.fuel)?;
+    assert!(
+        jit.frame_callables_lowered() >= 1,
+        "expected stack FrameCallable lowering for non-escaping indirect callback"
+    );
+
+    // Upfront non-vacuity sanity check: `g` executes real JIT recursion through
+    // the stack `FrameCallable`, trips fuel, and returns `#fuelExhausted` cleanly.
+    {
+        let mut check_ctx = RtContext::new(20_000);
+        let depth = OwnedWord::int(6);
+        let iters = OwnedWord::int(50_000);
+        let w = jit.call_func_owned(m.g_fid, &mut check_ctx, &[&depth, &iters])?;
+        let atom = w
+            .as_ref(&check_ctx.heap)?
+            .as_atom()
+            .ok_or("expected #fuelExhausted atom from post-trip benchmark")?;
+        check_ctx.heap.release(w)?;
+        assert_eq!(atom, m.atoms.fuel_exhausted);
+        assert_eq!(check_ctx.heap.live_objects(), 0);
+    }
+
     let rep = check_scaling(
         "jit_post_trip_early_exit_o1_zero_alloc_50000_to_400000",
         50_000,
         3,
         |n| {
-            let mut ctx = RtContext::new(20_000);
-            let cb = jit.call_func_owned(m.make_cb_fid, &mut ctx, &[]).ok()?;
-            let depth = OwnedWord::int(6);
-            let iters = OwnedWord::int(n as i64);
-            Some((RefCell::new(ctx), cb, depth, iters))
+            (
+                RefCell::new(RtContext::new(20_000)),
+                OwnedWord::int(6),
+                OwnedWord::int(n as i64),
+            )
         },
-        |slot| {
-            let Some((ctx_cell, cb, depth, iters)) = slot else {
-                return u32::MAX;
-            };
+        |(ctx_cell, depth, iters)| {
             let mut ctx = ctx_cell.borrow_mut();
-            let atom = match jit.call_func_owned(m.g_fid, &mut ctx, &[cb, depth, iters]) {
-                Ok(w) => {
-                    let a = w
-                        .as_ref(&ctx.heap)
-                        .ok()
-                        .and_then(|r| r.as_atom())
-                        .unwrap_or(u32::MAX);
-                    let _ = ctx.heap.release(w);
-                    a
+            let res = jit.call_func_owned(m.g_fid, &mut ctx, &[depth, iters]);
+            assert!(res.is_ok(), "post-trip JIT call failed: {res:?}");
+            let mut atom = u32::MAX;
+            if let Ok(w) = res {
+                if let Ok(r) = w.as_ref(&ctx.heap)
+                    && let Some(a) = r.as_atom()
+                {
+                    atom = a;
                 }
-                Err(_) => u32::MAX,
-            };
+                assert!(ctx.heap.release(w).is_ok());
+            }
             assert_eq!(atom, m.atoms.fuel_exhausted);
+            assert_eq!(ctx.heap.live_objects(), 0);
             black_box(atom)
         },
     )?;
@@ -659,6 +646,11 @@ fn run_post_trip_early_exit_o1_benchmark() -> TestResult {
         rep.bytes_ratio,
         rep.bytes_small,
         rep.bytes_large,
+    );
+    assert!(
+        rep.work_small > 1_000,
+        "post-trip benchmark work floor violated ({} <= 1000): driver did not execute JIT body",
+        rep.work_small
     );
     rep.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
     rep.assert_bytes(BytesExpectation::ExpectZero)?;

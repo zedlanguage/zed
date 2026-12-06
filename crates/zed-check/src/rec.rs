@@ -135,6 +135,22 @@ impl TypedUnit {
     pub const fn rec_summary(&self) -> &RecUnitSummary {
         &self.rec_summary
     }
+
+    /// Returns the overload-selected [`DefId`] for a punned call argument (`name:`), if any.
+    #[must_use]
+    pub fn selected_call_arg_pun(&self, expr: ExprId, idx: usize) -> Option<DefId> {
+        let idx = u32::try_from(idx).ok()?;
+        self.selected_pun_entry(crate::infer_step::PunSite::CallArg(expr, idx))
+            .flatten()
+    }
+
+    /// Returns the overload-selected [`DefId`] for a punned record field (`{ name: }`), if any.
+    #[must_use]
+    pub fn selected_record_field_pun(&self, expr: ExprId, idx: usize) -> Option<DefId> {
+        let idx = u32::try_from(idx).ok()?;
+        self.selected_pun_entry(crate::infer_step::PunSite::RecordField(expr, idx))
+            .flatten()
+    }
 }
 
 /// Iteratively peels outermost closed contractive `TypeNode::Mu` wrappers in `O(1)`

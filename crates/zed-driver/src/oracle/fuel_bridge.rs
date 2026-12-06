@@ -4,8 +4,9 @@
 
 use std::collections::BTreeMap;
 
+use zed_check::ElaboratedUnit;
 use zed_codegen::{
-    AotConfig, AotObject, FuelLimits, JitConfig, JitModule, emit_module_object,
+    AotConfig, AotObject, FuelLimits, FuelSccPlan, JitConfig, JitModule, emit_module_object,
     emit_module_object_with_fuel,
 };
 use zed_hash::{FastHashMap, FastHashSet};
@@ -16,38 +17,51 @@ use zed_kernel::{
 };
 use zed_resolve::DefId;
 use zed_stage::PublishedEndingVerdict;
-use zed_zir::{ModuleRcPlan, ZirModule};
+use zed_zir::{FuncId, ModuleRcPlan, ZirModule};
 
 use crate::DriverError;
 use crate::pipeline::{BuildConfig, CompiledUnit};
 
-/// Extracts per-function native `zed-codegen` [`FuelLimits`] from a compiled
-/// unit's verified `RecEffectsTable`, falling back to explicit `@fuel(n)`
-/// declarations in `TypedUnit` so runtime fuel enforcement is never silently
-/// erased when a non-`@total` fueled function uses `.patch`/`.splice`/`.fold`,
-/// callbacks, or unproved helpers.
+/// Extracts per-function native `zed-codegen` [`FuelLimits`] anchored to one
+/// canonical [`FuelSccPlan`] built from `elab.module` for 4-way SCC parity.
 #[must_use]
 pub(crate) fn extract_codegen_fuel_limits(unit: &CompiledUnit) -> FuelLimits {
-    let mut limits = FuelLimits::new();
     let Some(elab) = unit.elaborated() else {
-        return limits;
+        return FuelLimits::new();
     };
-    for (&def_id, effect) in &unit.staged.rec_effects.defs {
-        let fuel = match effect.ending {
-            PublishedEndingVerdict::FuelBounded { fuel, .. } => Some(fuel),
-            _ => unit
-                .staged
-                .typed
-                .termination_verdict(def_id)
-                .and_then(|v| v.fuel_limit),
-        };
-        if let Some(f) = fuel
+    let (limits, _) = collect_fueled_rows(unit, elab);
+    if limits.is_empty() {
+        return limits;
+    }
+    let plan = FuelSccPlan::build(&elab.module, &limits);
+    limits.with_scc_plan(&plan)
+}
+
+fn collect_fueled_rows(
+    unit: &CompiledUnit,
+    elab: &ElaboratedUnit,
+) -> (FuelLimits, Vec<(DefId, FuncId, u64, SymId)>) {
+    let default_atom = SymId(unit.atoms.fuel_exhausted);
+    let mut limits = FuelLimits::new();
+    let mut rows = Vec::new();
+    for (&def_id, eff) in &unit.staged.rec_effects.defs {
+        let fuel =
+            match eff.ending {
+                PublishedEndingVerdict::FuelBounded {
+                    fuel, exhaust_atom, ..
+                } => Some((fuel, exhaust_atom)),
+                _ => unit.staged.typed.termination_verdict(def_id).and_then(|v| {
+                    Some((v.fuel_limit?, v.fuel_exhaust_atom.unwrap_or(default_atom)))
+                }),
+            };
+        if let Some((lim, atom)) = fuel
             && let Some(&fid) = elab.func_ids.get(def_id)
         {
-            limits.insert(fid, f);
+            limits.insert(fid, lim);
+            rows.push((def_id, fid, lim, atom));
         }
     }
-    limits
+    (limits, rows)
 }
 
 /// Compiles `module` via Cranelift JIT, attaching `unit`'s `@fuel(n)` limits
@@ -94,25 +108,13 @@ pub(crate) fn emit_aot_for_unit(
         module_name,
     };
     let fuel = extract_codegen_fuel_limits(unit);
-    if !fuel.is_empty() {
-        return emit_module_object_with_fuel(
-            module,
-            rc_plan,
-            Some(&unit.sources),
-            Some(&unit.interner),
-            &cfg,
-            &fuel,
-        )
-        .map_err(DriverError::from);
-    }
-    emit_module_object(
-        module,
-        rc_plan,
-        Some(&unit.sources),
-        Some(&unit.interner),
-        &cfg,
-    )
-    .map_err(DriverError::from)
+    let (srcs, interner) = (Some(&unit.sources), Some(&unit.interner));
+    let res = if !fuel.is_empty() {
+        emit_module_object_with_fuel(module, rc_plan, srcs, interner, &cfg, &fuel)
+    } else {
+        emit_module_object(module, rc_plan, srcs, interner, &cfg)
+    };
+    res.map_err(DriverError::from)
 }
 
 /// Evaluates `unit`'s `main()` in `zed-kernel` with full per-function/SCC
@@ -149,23 +151,29 @@ pub(crate) fn eval_kernel_main_with_fuel(unit: &mut CompiledUnit) -> Result<Valu
             body,
         });
     }
-    let atoms = BuiltinAtoms::from_interner(&mut unit.interner);
-    let mut ports = MemoryPorts::new();
-    let mut session = EvalSession::new(
+    let (mut ports, atoms) = (
+        MemoryPorts::new(),
+        BuiltinAtoms::from_interner(&mut unit.interner),
+    );
+    EvalSession::new(
         &arena,
         BTreeMap::new(),
         &mut ports,
         atoms,
         EvalConfig::default(),
     )
-    .with_func_fuel(func_fuel);
-    session.eval(body).map_err(DriverError::from)
+    .with_func_fuel(func_fuel)
+    .eval(body)
+    .map_err(DriverError::from)
 }
 
 fn extract_kernel_func_fuel(unit: &CompiledUnit) -> FuncFuelTable {
     let mut table = FuncFuelTable::new();
-    let scc_entries = collect_fueled_def_entries(unit);
-    if let Some(elab) = unit.elaborated().filter(|_| !scc_entries.is_empty()) {
+    let Some(elab) = unit.elaborated() else {
+        return table;
+    };
+    let scc_entries = collect_fueled_def_entries(unit, elab);
+    if !scc_entries.is_empty() {
         let preamble_map: FastHashMap<SymId, TermId> =
             elab.kernel.preamble.iter().copied().collect();
         let fn_sym_by_def: FastHashMap<DefId, SymId> = elab
@@ -188,30 +196,22 @@ fn extract_kernel_func_fuel(unit: &CompiledUnit) -> FuncFuelTable {
     table
 }
 
-fn collect_fueled_def_entries(unit: &CompiledUnit) -> Vec<(DefId, FuncFuelEntry)> {
-    let default_atom = SymId(unit.atoms.fuel_exhausted);
-    unit.staged
-        .rec_effects
-        .defs
-        .iter()
-        .filter_map(|(&def_id, eff)| {
-            let (limit, exhaust_atom) = match eff.ending {
-                PublishedEndingVerdict::FuelBounded {
-                    fuel, exhaust_atom, ..
-                } => (fuel, exhaust_atom),
-                _ => {
-                    let v = unit.staged.typed.termination_verdict(def_id)?;
-                    (v.fuel_limit?, v.fuel_exhaust_atom.unwrap_or(default_atom))
-                }
-            };
-            Some((
+fn collect_fueled_def_entries(
+    unit: &CompiledUnit,
+    elab: &ElaboratedUnit,
+) -> Vec<(DefId, FuncFuelEntry)> {
+    let (raw, rows) = collect_fueled_rows(unit, elab);
+    let plan = FuelSccPlan::build(&elab.module, &raw);
+    rows.into_iter()
+        .map(|(def_id, fid, limit, exhaust_atom)| {
+            (
                 def_id,
                 FuncFuelEntry {
-                    scc_id: eff.scc_id,
-                    limit,
+                    scc_id: plan.scc_id_of(fid),
+                    limit: plan.effective_limit(fid).unwrap_or(limit),
                     exhaust_atom,
                 },
-            ))
+            )
         })
         .collect()
 }

@@ -149,7 +149,7 @@ pub use rt_archive::{
     ensure_runtime_archive,
 };
 pub use rt_archive_src::ARCHIVE_RT_MODULES;
-pub use ssa_lower_fuel::FuelLimits;
+pub use ssa_lower_fuel::{FuelLimits, FuelSccPlan};
 pub use ssa_share::{analyze_and_verify_share_plan, derive_share_roots};
 pub use tail_call::{FuncTailPlan, analyze_func_tail_calls};
 
