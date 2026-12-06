@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zed Language Documentation — Breadth-First Interactive Guide</title>
+  <meta name="description" content="Interactive breadth-first user documentation for the Zed programming language with live editable examples, multi-level Map colspan tables, and graphical visualizers.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar" role="banner">
+    <div class="topbar-brand">
+      <button id="sidebar-toggle" class="icon-btn" type="button" aria-label="Toggle navigation" aria-expanded="true">&#9776;</button>
+      <a class="brand-link" href="#showcase-overview">
+        <span class="brand-mark" aria-hidden="true">Z</span>
+        <span class="brand-text">
+          <strong>Zed Docs</strong>
+          <small>Breadth-First Interactive Guide</small>
+        </span>
+      </a>
+    </div>
+    <div class="topbar-actions">
+      <span id="runner-badge" class="status-pill" title="Client-side Wasm Zed0 runner status">Preview Mode (Wasm Ready)</span>
+      <button id="theme-toggle" class="action-btn" type="button" aria-label="Switch color theme">Light Mode</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Documentation curriculum">
+      <div class="sidebar-tools">
+        <label class="sr-only" for="toc-filter">Filter topics</label>
+        <input id="toc-filter" class="filter-input" type="search" placeholder="Filter topics (e.g. map, units, ffi)..." autocomplete="off">
+        <div class="tree-controls">
+          <button id="expand-all" class="mini-btn" type="button">Expand all</button>
+          <button id="collapse-all" class="mini-btn" type="button">Collapse all</button>
+        </div>
+      </div>
+      <nav id="toc-tree" class="toc-tree" role="tree" aria-label="Breadth-first topic tree"></nav>
+    </aside>
+
+    <main id="content" class="content" role="main" tabindex="-1">
+      <article id="topic-view" class="topic-article">
+        <p class="loading-note">Loading breadth-first curriculum...</p>
+      </article>
+      <nav class="bfs-pager" aria-label="Breadth-first topic navigation">
+        <button id="prev-topic" class="pager-btn" type="button">&larr; Previous</button>
+        <span id="bfs-progress" class="pager-meta"></span>
+        <button id="next-topic" class="pager-btn" type="button">Next &rarr;</button>
+      </nav>
+    </main>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

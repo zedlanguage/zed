@@ -1,0 +1,656 @@
+{
+  "schemaVersion": 1,
+  "siteTitle": "Zed Language Documentation",
+  "subtitle": "Breadth-First Interactive Guide — From Rapid Productivity to Verified Native Code",
+  "bfsOrder": true,
+  "runnerContract": {
+    "globalHook": "window.ZedDocsRunner",
+    "methods": ["eval", "typecheck", "format"],
+    "wasmEntry": "runtime/zed0_runner.js"
+  },
+  "tiers": [
+    {
+      "id": "showcase",
+      "anchor": "#showcase",
+      "title": "0. Showcase: Why Zed?",
+      "bfsLevel": 0,
+      "badge": "L0 Showcase",
+      "expandedByDefault": true,
+      "summary": "A concise tour of the design ideas that set Zed apart: unified blocks as records, semantic set-theoretic types, physical units, failure-as-data, deterministic Perceus memory, automatic parallelism, automatic differentiation, proof-backed staging, and symmetric O(N) C FFI.",
+      "topics": [
+        {
+          "id": "showcase-overview",
+          "anchor": "#showcase-overview",
+          "title": "Why Zed? Scripting Ergonomics, Systems Speed",
+          "bfsLevel": 0,
+          "summary": "Zed spans rapid data scripting and proved-safe native systems code in one small, orthogonal language: zero null pointers, zero hidden exceptions, zero GC pauses, and automatic multicore parallelism.",
+          "highlights": [
+            "Write concise data pipelines like Python or SQL, compile to stripped < 1 MB native binaries.",
+            "Every array index, division, unit conversion, and failure path is checked statically via semantic domain types.",
+            "Immutable values + Perceus in-place reuse eliminate data races and borrow-checker friction together."
+          ],
+          "example": {
+            "title": "Word frequency pipeline in 4 lines",
+            "parseCheck": true,
+            "code": "main(m: MainArgs) {\n  words  = m.stdin.concat(\" \").split(\" \").where(w -> w != \"\");\n  counts = words.group(w -> w.lower).count;\n  m.stdout <- for w -> n in counts { \"${w}: ${n}\" };\n}",
+            "expectedOutput": "fast: 2\nsafe: 1\nzed: 3",
+            "expectedTypes": ["words: Seq(Utf8String)", "counts: Map(Utf8String, int[1..])"]
+          },
+          "experiment": {
+            "prompt": "Filter out short words of length <= 2 by tightening the `where` predicate, and watch the inferred domain and output update live.",
+            "hint": "Use `w::len > 2` inside `.where(w -> ...)`.",
+            "tryCode": "main(m: MainArgs) {\n  words  = m.stdin.concat(\" \").split(\" \").where(w -> w::len > 2);\n  counts = words.group(w -> w.lower).count;\n  m.stdout <- for w -> n in counts { \"${w}: ${n}\" };\n}"
+          }
+        },
+        {
+          "id": "showcase-blocks-records",
+          "anchor": "#showcase-blocks-records",
+          "title": "Unified Block-as-Record & `local` Masking",
+          "bfsLevel": 0,
+          "summary": "In Zed, a block of named bindings IS a first-class record whose statements execute in data-dependency order. Prefix helper bindings with `local` to keep the exported record interface minimal and clean.",
+          "highlights": [
+            "No redundant boilerplate copying local variables into a return struct.",
+            "Statements inside a block may appear in any order; the dependency graph schedules them automatically.",
+            "`local` masks intermediate computations so callers only see intentional public fields."
+          ],
+          "example": {
+            "title": "Block-as-record summary with masked helpers",
+            "parseCheck": true,
+            "code": "summarize(x: int, y: int) = {\n  local sum = x + y;\n  local diff = x - y;\n  total = sum;\n  spread = if diff < 0 { -diff } else { diff };\n};\n\nmain() -> int = {\n  s = summarize(x: 10, y: 4);\n  s.total + s.spread\n};",
+            "expectedOutput": "int:20",
+            "expectedTypes": ["s: { total: int, spread: int[0..] }"]
+          },
+          "experiment": {
+            "prompt": "Remove `local` from `sum` or access `s.sum` directly to see how `local` controls record field visibility.",
+            "hint": "Trying to read a `local` binding outside its block produces a clear field-not-exposed diagnostic.",
+            "tryCode": "summarize(x: int, y: int) = {\n  sum = x + y;\n  local diff = x - y;\n  total = sum;\n  spread = if diff < 0 { -diff } else { diff };\n};\n\nmain() -> int = summarize(x: 10, y: 4).sum;"
+          }
+        },
+        {
+          "id": "showcase-types-failures",
+          "anchor": "#showcase-types-failures",
+          "title": "Set-Theoretic Types & Failure-as-Data",
+          "bfsLevel": 0,
+          "summary": "Types are mathematical sets of values refined by exact domains (`int[1..=65535]`, `u8 = int[0..=255]`). Partial operations return union types with singleton atoms (`int | #divByZero`) handled cleanly by `else`.",
+          "highlights": [
+            "Zero null pointer dereferences and zero uncaught exceptions.",
+            "Branch conditions automatically narrow types (flow-sensitive set intersection & difference).",
+            "Fixed-width machine types are ordinary integer domain aliases, eliminating ad-hoc integer subtyping."
+          ],
+          "example": {
+            "title": "Domain-checked division with `else` recovery",
+            "parseCheck": true,
+            "code": "safeRatio(positional a: int, positional b: int) -> int =\n  (a div b) else #divByZero -> 0;\n\nmain() -> int = safeRatio(84, 2) + safeRatio(10, 0);",
+            "expectedOutput": "int:42",
+            "expectedTypes": ["a div b: int | #divByZero", "safeRatio: (int, int) -> int"]
+          },
+          "experiment": {
+            "prompt": "Restrict `b` to `int[1..]` and notice that `#divByZero` disappears statically from `a div b` so `else` is no longer needed.",
+            "hint": "Change `b: int` to `b: int[1..]` and return `a div b` directly.",
+            "tryCode": "exactRatio(positional a: int, positional b: int[1..]) -> int = a div b;\n\nmain() -> int = exactRatio(84, 2);"
+          },
+          "visualizer": {
+            "kind": "type_lattice",
+            "title": "Set-Theoretic Type & Domain Lattice"
+          }
+        },
+        {
+          "id": "showcase-units-security",
+          "anchor": "#showcase-units-security",
+          "title": "Physical Units, Affine Scales & Security Facets",
+          "bfsLevel": 0,
+          "summary": "Attach zero-overhead compile-time facets for SI physical dimensions, affine temperature scales (`degC`/`K`), taint tracking (`#untrusted` -> `#clean`), and constant-time `@cryptosafe` secrets.",
+          "highlights": [
+            "Adding meters to seconds or adding two absolute temperatures is caught before runtime.",
+            "Zero runtime bytes: unit exponents and security labels erase completely after verification.",
+            "`@cryptosafe` prevents secret-dependent branches and cross-FFI secret leaks statically."
+          ],
+          "example": {
+            "title": "Constant-time `@cryptosafe` selection",
+            "parseCheck": true,
+            "code": "@cryptosafe\nselectConst(flag: bool, a: int, b: int) -> int =\n  if flag { a } else { b };\n\nmain() -> int = selectConst(flag: true, a: 42, b: 7);",
+            "expectedOutput": "int:42",
+            "expectedTypes": ["selectConst: @cryptosafe (bool, int, int) -> int"]
+          },
+          "experiment": {
+            "prompt": "Switch `flag` from `true` to `false` and explore the interactive dimensional-analysis visualizer below to test affine point vs. delta arithmetic.",
+            "hint": "Point + Delta yields Point, Point - Point yields Delta, while Point + Point is statically rejected.",
+            "tryCode": "@cryptosafe\nselectConst(flag: bool, a: int, b: int) -> int =\n  if flag { a } else { b };\n\nmain() -> int = selectConst(flag: false, a: 42, b: 7);"
+          },
+          "visualizer": {
+            "kind": "units",
+            "title": "Physical Dimensions & Affine Temperature Algebra"
+          }
+        },
+        {
+          "id": "showcase-parallel-memory",
+          "anchor": "#showcase-parallel-memory",
+          "title": "Deterministic Perceus Memory & Fearless Parallelism",
+          "bfsLevel": 0,
+          "summary": "Zed derives parallelism directly from the Data-Dependency Graph (DDG) and parallel boolean operators (`&&&`, `|||`), paired with precise Perceus reference counting and in-place reuse.",
+          "highlights": [
+            "Independent subexpressions and wavefront diagonals run across cores automatically with bit-identical results.",
+            "Canonical balanced-tree reductions make floating-point sums independent of core count.",
+            "Precise RC frees dead values immediately without GC stalls or manual lifetime annotations."
+          ],
+          "example": {
+            "title": "Parallel boolean conjunction `&&&` and independent DDG branches",
+            "parseCheck": true,
+            "code": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\ncompute(x: int) -> int = {\n  left = x * 3;\n  right = x + 12;\n  if inRange(x) { left + right } else { 0 }\n};\n\nmain() -> int = compute(10);",
+            "expectedOutput": "int:52",
+            "expectedTypes": ["left, right: independent DDG lanes", "inRange: (int) -> bool"]
+          },
+          "experiment": {
+            "prompt": "Change `compute(10)` to `compute(150)` and observe short-circuit parallel cancellation in `&&&`.",
+            "hint": "When either side of `&&&` resolves to `false`, the peer lane cancels cooperatively.",
+            "tryCode": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\ncompute(x: int) -> int = if inRange(x) { x * 4 + 12 } else { -1 };\n\nmain() -> int = compute(150);"
+          },
+          "visualizer": {
+            "kind": "dag",
+            "title": "Automatic Data-Dependency Graph (DDG) Lanes"
+          }
+        },
+        {
+          "id": "showcase-ad-proofs-ffi",
+          "anchor": "#showcase-ad-proofs-ffi",
+          "title": "Automatic Differentiation, Staging & O(N) DAG C FFI",
+          "bfsLevel": 0,
+          "summary": "First-class forward/reverse AD, proof-backed partial evaluation (`mix`), and symmetric `O(N)` shared-DAG C11/DLPack v1.0 FFI with OS-sandboxed process isolation complete the vertical stack.",
+          "highlights": [
+            "Compile-time specialization eliminates interpreter and configuration overhead with bit-exact equivalence.",
+            "Exported C headers emit compiler-checked `_Static_assert` layout proofs and `O(1)` `<prefix>_free`.",
+            "Untrusted C libraries run in Landlock + seccomp child processes converting crashes into `#signal` / `#lost`."
+          ],
+          "example": {
+            "title": "Staged specialization target & `@export(\"c\")` boundary",
+            "parseCheck": true,
+            "code": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i32 = x * k + bias;\n\nmain() -> int = 3 * 12 + 6;",
+            "expectedOutput": "int:42",
+            "expectedTypes": ["scaleAdd: @export(\"c\") (i32, i32, i32) -> i32"]
+          },
+          "experiment": {
+            "prompt": "Change the multiplier or bias and inspect how C ABI layout digests and `_Static_assert` checks guard every exported symbol.",
+            "hint": "Every `@export(\"c\")` signature generates both `<prefix>.h` assertions and a canonical BLAKE3 ABI hash.",
+            "tryCode": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i32 = x * k + bias;\n\nmain() -> int = 4 * 10 + 2;"
+          }
+        }
+      ]
+    },
+    {
+      "id": "essentials",
+      "anchor": "#essentials",
+      "title": "1. Quickstart Essentials",
+      "bfsLevel": 1,
+      "badge": "L1 Core",
+      "expandedByDefault": true,
+      "summary": "Everything you need to write productive Zed programs immediately: capability ports, single-assignment blocks, exact vs. IEEE numbers, functions with uniform call syntax, structs, unions, and failure recovery.",
+      "topics": [
+        {
+          "id": "hello-ports",
+          "anchor": "#hello-ports",
+          "title": "Programs & Capability Ports",
+          "bfsLevel": 1,
+          "summary": "Every executable starts at `main(m: MainArgs)`. I/O happens strictly through explicit capability ports (`m.stdin`, `m.stdout`, `main::files`) using the push operator `<-`.",
+          "example": {
+            "title": "Pushing lines to `m.stdout`",
+            "parseCheck": true,
+            "code": "main(m: MainArgs) {\n  m.stdout <- [\"Hello, Zed!\", \"Ports are deterministic.\"];\n}",
+            "expectedOutput": "Hello, Zed!\nPorts are deterministic.",
+            "expectedTypes": ["m: MainArgs", "m.stdout: OutPort(Utf8String)"]
+          },
+          "experiment": {
+            "prompt": "Add a third line interpolating `6 * 7` using `\"${6 * 7}\"` inside the output array.",
+            "hint": "String interpolation writes `${expr}` inside double quotes.",
+            "tryCode": "main(m: MainArgs) {\n  m.stdout <- [\"Hello, Zed!\", \"Answer: ${6 * 7}\"];\n}"
+          }
+        },
+        {
+          "id": "bindings-blocks",
+          "anchor": "#bindings-blocks",
+          "title": "Single Assignment, Shadowing & Blocks",
+          "bfsLevel": 1,
+          "summary": "Bindings are immutable single assignments. Same-scope rebinding is a compile error, while nested blocks shadow cleanly and export either a trailing value or their non-`local` bindings as a record.",
+          "example": {
+            "title": "Clean shadowing inside nested blocks",
+            "parseCheck": true,
+            "code": "example(x: int) -> int = {\n  y = x + 1;\n  z = { y = 10; y * 2 };\n  y + z\n};\n\nmain() -> int = example(21);",
+            "expectedOutput": "int:42",
+            "expectedTypes": ["y: int", "z: int[20..=20]"]
+          },
+          "experiment": {
+            "prompt": "Change the inner `y = 10` to `y = x` and predict what `example(21)` returns.",
+            "hint": "The inner block sees outer `x` before binding its own `y`.",
+            "tryCode": "example(x: int) -> int = {\n  y = x + 1;\n  z = { y = x; y * 2 };\n  y + z\n};\n\nmain() -> int = example(21);"
+          }
+        },
+        {
+          "id": "numbers-strings",
+          "anchor": "#numbers-strings",
+          "title": "Exact `int`/`rat`, IEEE `f64`, and Strings",
+          "bfsLevel": 1,
+          "summary": "Zed separates exact unbounded `int` (`div`, `mod`), exact rationals (`1r / 3r`), and strict IEEE 754 floats (`f64`, `f32`) with zero implicit numeric coercions. Strings are UTF-8 morphisms with `::len` and `++`.",
+          "example": {
+            "title": "Euclidean integer division and string concatenation",
+            "parseCheck": true,
+            "code": "main() -> int = {\n  q = 45 div 2;\n  r = -7 mod 2;\n  big = 2^4;\n  q + r + big + 3\n};",
+            "expectedOutput": "int:42",
+            "expectedTypes": ["q: int[22..=22]", "r: int[1..=1]", "big: int[16..=16]"]
+          },
+          "experiment": {
+            "prompt": "Try `-7 mod 4` to verify Euclidean remainder is always non-negative (`1`, never `-3`).",
+            "hint": "Euclidean `mod` satisfies `0 <= (a mod b) < |b|`.",
+            "tryCode": "main() -> int = -7 mod 4;"
+          }
+        },
+        {
+          "id": "functions-ufcs",
+          "anchor": "#functions-ufcs",
+          "title": "Functions, Named Args, UFCS & `~infix~`",
+          "bfsLevel": 1,
+          "summary": "Multi-parameter functions default to named arguments unless marked `positional`. Uniform Call Syntax (`x.f(a)`) chains left-to-right, `...` curries remaining arguments, and `~name~` calls any binary function infix.",
+          "example": {
+            "title": "Uniform call chaining with defaults",
+            "parseCheck": true,
+            "code": "double(positional x: int) -> int = x * 2;\nclamp(positional v: int, positional lo: int, positional hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 25.double.clamp(0, 42);",
+            "expectedOutput": "int:42",
+            "expectedTypes": ["25.double: int[50..=50]", "clamp: (int, int, int) -> int"]
+          },
+          "experiment": {
+            "prompt": "Change `25` to `15` so `double` stays inside `0..=42` instead of clamping at the upper bound.",
+            "hint": "`15.double.clamp(0, 42)` evaluates `clamp(double(15), 0, 42)`.",
+            "tryCode": "double(positional x: int) -> int = x * 2;\nclamp(positional v: int, positional lo: int, positional hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 15.double.clamp(0, 42);"
+          }
+        },
+        {
+          "id": "structs-unions-match",
+          "anchor": "#structs-unions-match",
+          "title": "Structs, `with`, Structural Unions & `match`",
+          "bfsLevel": 1,
+          "summary": "Structs are immutable structural records updated via `with { ... }`. Structural unions combine structs and atoms with `|`, and `match` verifies exhaustiveness while narrowing each branch.",
+          "example": {
+            "title": "Immutable struct update with `with`",
+            "parseCheck": true,
+            "code": "struct Point { x: int, y: int }\n\nshift(p: Point, dx: int) -> Point = p with { x = p.x + dx };\n\nmain() -> int = {\n  p = Point(x: 10, y: 20);\n  q = shift(p: p, dx: 12);\n  q.x + q.y\n};",
+            "expectedOutput": "int:42",
+            "expectedTypes": ["p: Point", "q: Point"]
+          },
+          "experiment": {
+            "prompt": "Update both `x` and `y` inside `with { x = p.x + 7, y = p.y + 5 }` and confirm `p` itself remains unchanged.",
+            "hint": "Structs are persistent values; `with` creates an updated copy.",
+            "tryCode": "struct Point { x: int, y: int }\n\nmain() -> int = {\n  p = Point(x: 10, y: 20);\n  q = p with { x = p.x + 7, y = p.y + 5 };\n  q.x + q.y\n};"
+          }
+        },
+        {
+          "id": "failure-as-data",
+          "anchor": "#failure-as-data",
+          "title": "Failure-as-Data & Exhaustive Recovery",
+          "bfsLevel": 1,
+          "summary": "Operations that can fail return unions carrying descriptive failure atoms (`#divByZero`, `#outOfBounds`, `#notFound`, `#invalid`). Handle them locally with `else`, propagate them naturally, or eliminate them statically.",
+          "example": {
+            "title": "Chaining fallible lookups cleanly with `else`",
+            "parseCheck": true,
+            "code": "divOrDefault(positional a: int, positional b: int, positional fallback: int) -> int =\n  (a div b) else #divByZero -> fallback;\n\nmain() -> int = divOrDefault(100, 0, 42);",
+            "expectedOutput": "int:42",
+            "expectedTypes": ["divOrDefault: (int, int, int) -> int"]
+          },
+          "experiment": {
+            "prompt": "Pass a non-zero divisor `divOrDefault(126, 3, 0)` and observe the normal branch.",
+            "hint": "The `else` handler only runs when the left expression evaluates to `#divByZero`.",
+            "tryCode": "divOrDefault(positional a: int, positional b: int, positional fallback: int) -> int =\n  (a div b) else #divByZero -> fallback;\n\nmain() -> int = divOrDefault(126, 3, 0);"
+          }
+        }
+      ]
+    },
+    {
+      "id": "collections",
+      "anchor": "#collections",
+      "title": "2. Collections, Families & Multi-Level Maps",
+      "bfsLevel": 2,
+      "badge": "L2 Data",
+      "expandedByDefault": false,
+      "summary": "Sequences, sets, maps, and indexed families share one unified morphism algebra: lookup, grouping, multi-key sorting (`sort(desc ..., asc ...)`), multi-level hierarchical tables, and dynamic-programming wavefronts.",
+      "topics": [
+        {
+          "id": "morphisms-maps",
+          "anchor": "#morphisms-maps",
+          "title": "Sequences, Sets & Maps as Morphisms",
+          "bfsLevel": 2,
+          "summary": "Every collection is a keyed morphism (`K -> V`). Arrays/sequences are keyed by `0..<len`, ordered maps preserve sorted key order, and `.slice` retains original keys.",
+          "example": {
+            "title": "Mapping and summing a sequence",
+            "parseCheck": true,
+            "code": "main() -> int = {\n  nums = [2, 4, 6, 9];\n  doubled = nums.map(x -> x * 2);\n  doubled.sum\n};",
+            "expectedOutput": "int:42",
+            "expectedTypes": ["nums: [int; 4]", "doubled: [int; 4]"]
+          },
+          "experiment": {
+            "prompt": "Chain `.where(x -> x > 3)` before `.map(x -> x * 2)` to filter elements before scaling.",
+            "hint": "Collection methods compose cleanly left-to-right.",
+            "tryCode": "main() -> int = [2, 4, 6, 9].where(x -> x > 3).map(x -> x * 2).sum;"
+          }
+        },
+        {
+          "id": "remapping-grouping",
+          "anchor": "#remapping-grouping",
+          "title": "Grouping, Multi-Key Sorting & Projection",
+          "bfsLevel": 2,
+          "summary": "Group items by any projection key with `.group(k)`, transform keyed entries with `for k -> v in map { ... }`, and rank results declaratively with `.sort(desc ..., asc ...)`.",
+          "example": {
+            "title": "Descending histogram with deterministic tie-breaking",
+            "parseCheck": true,
+            "code": "struct Rank { word: Utf8String, count: int }\n\nmain(m: MainArgs) {\n  items  = [\"pear\", \"apple\", \"pear\", \"fig\", \"apple\", \"pear\"];\n  counts = items.group(w -> w).count;\n  rows   = for w -> n in counts { Rank(word: w, count: n) };\n  ranked = rows.sort(desc r -> r.count, asc r -> r.word);\n  m.stdout <- for r in ranked { \"${r.word}=${r.count}\" };\n}",
+            "expectedOutput": "pear=3\napple=2\nfig=1",
+            "expectedTypes": ["counts: Map(Utf8String, int[1..])", "ranked: Seq(Rank)"]
+          },
+          "experiment": {
+            "prompt": "Switch `desc r -> r.count` to `asc r -> r.count` to sort ascending by frequency with deterministic alphabetical tie-breaking.",
+            "hint": "Sort keys apply left-to-right: primary key first, tie-breaker second.",
+            "tryCode": "struct Rank { word: Utf8String, count: int }\n\nmain(m: MainArgs) {\n  items  = [\"pear\", \"apple\", \"pear\", \"fig\", \"apple\", \"pear\"];\n  counts = items.group(w -> w).count;\n  rows   = for w -> n in counts { Rank(word: w, count: n) };\n  ranked = rows.sort(asc r -> r.count, asc r -> r.word);\n  m.stdout <- for r in ranked { \"${r.word}=${r.count}\" };\n}"
+          }
+        },
+        {
+          "id": "hierarchical-maps",
+          "anchor": "#hierarchical-maps",
+          "title": "Multi-Level Maps & Hierarchical `colspan` Tables",
+          "bfsLevel": 2,
+          "summary": "Nested Zed maps and indexed families (`sales[region][quarter][sku]`) form keypath trees. The interactive table visualizer below groups shared ancestor keys with exact HTML `colspan` (and `rowspan` for ragged paths) across arbitrary nesting depths.",
+          "highlights": [
+            "Shared keypath prefixes collapse into spanning header cells (`colspan`) automatically.",
+            "Hover any leaf cell or ancestor header to inspect its full Zed keypath `map[k1][k2][k3]`.",
+            "Edit the JSON/keypath dataset live below to test 1-, 2-, 3-, and 4-level hierarchies including ragged maps."
+          ],
+          "example": {
+            "title": "Multi-level revenue map construction",
+            "parseCheck": true,
+            "code": "totalRegion(q1: int, q2: int) -> int = q1 + q2;\n\nmain() -> int = {\n  amer = totalRegion(q1: 120, q2: 155);\n  emea = totalRegion(q1: 95, q2: 110);\n  amer + emea\n};",
+            "expectedOutput": "int:480",
+            "expectedTypes": ["amer: int[275..=275]", "emea: int[205..=205]"]
+          },
+          "experiment": {
+            "prompt": "Use the live Multi-Level Map Table Visualizer below to switch between the 3-level Regional Sales map, the 4-level Benchmark Matrix, and the Ragged Telemetry map, or edit keys in place.",
+            "hint": "Every ancestor header's `colspan` equals the exact count of leaf columns underneath it.",
+            "tryCode": "totalRegion(q1: int, q2: int) -> int = q1 + q2;\n\nmain() -> int = totalRegion(q1: 140, q2: 160);"
+          },
+          "visualizer": {
+            "kind": "map_table",
+            "title": "Interactive Multi-Level Map `colspan` Table Visualizer"
+          }
+        },
+        {
+          "id": "indexed-families",
+          "anchor": "#indexed-families",
+          "title": "Indexed Families & Anti-Diagonal Wavefronts",
+          "bfsLevel": 2,
+          "summary": "Write dynamic programming directly as recurrence equations over index domains (`d[i in 0..=n][j in 0..=m] = ...`). Zed analyzes the dependency stencil and schedules each anti-diagonal wavefront in parallel.",
+          "example": {
+            "title": "Levenshtein edit-distance indexed family",
+            "parseCheck": true,
+            "code": "gridSum(positional n: int[0..=8]) -> int = {\n  d[i in 0..=n][j in 0..=n] =\n    if i == 0 || j == 0 { 1 }\n    else { d[i - 1][j] + d[i][j - 1] };\n  d[n][n]\n};\n\nmain() -> int = gridSum(3);",
+            "expectedOutput": "int:20",
+            "expectedTypes": ["d: Family(0..=n, 0..=n -> int)"]
+          },
+          "experiment": {
+            "prompt": "Step the anti-diagonal wavefront slider below and watch all independent `(i, j)` cells on diagonal `i + j == t` execute concurrently.",
+            "hint": "Changing `gridSum(3)` to `gridSum(4)` computes the central binomial coefficient `C(8, 4) = 70`.",
+            "tryCode": "gridSum(positional n: int[0..=8]) -> int = {\n  d[i in 0..=n][j in 0..=n] =\n    if i == 0 || j == 0 { 1 }\n    else { d[i - 1][j] + d[i][j - 1] };\n  d[n][n]\n};\n\nmain() -> int = gridSum(4);"
+          },
+          "visualizer": {
+            "kind": "wavefront",
+            "title": "2D Anti-Diagonal Wavefront Schedule Visualizer"
+          }
+        }
+      ]
+    },
+    {
+      "id": "domains",
+      "anchor": "#domains",
+      "title": "3. Concurrency, Waves & Scientific Domains",
+      "bfsLevel": 3,
+      "badge": "L3 Domains",
+      "expandedByDefault": false,
+      "summary": "Go deeper into Zed's distinctive runtime models: DDG work-stealing, bounded `frames[-k]` ring buffers, DBSP incremental Z-set waves, dimensional analysis, and tensor layouts with automatic differentiation.",
+      "topics": [
+        {
+          "id": "ddg-parallelism",
+          "anchor": "#ddg-parallelism",
+          "title": "DDG Auto-Parallelism & Canonical Reductions",
+          "bfsLevel": 3,
+          "summary": "Because expressions are pure, the compiler lifts independent computations into a Data-Dependency Graph (DDG) scheduled by a Chase-Lev heartbeat work-stealer, while canonical tree folds keep reductions deterministic.",
+          "example": {
+            "title": "Independent parallel branches merged deterministically",
+            "parseCheck": true,
+            "code": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\n\nmain() -> int = {\n  a = branchA(x: 4);\n  b = branchB(x: 5);\n  a + b\n};",
+            "expectedOutput": "int:44",
+            "expectedTypes": ["a, b: parallel DDG sibling tasks"]
+          },
+          "experiment": {
+            "prompt": "Inspect the DDG visualizer below and toggle the `&&&` parallel short-circuit mode to see how speculative work cancels deterministically.",
+            "hint": "Adding a data edge from `a` into `b` serializes the two tasks automatically.",
+            "tryCode": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\n\nmain() -> int = branchA(x: 4) + branchB(x: 4);"
+          },
+          "visualizer": {
+            "kind": "dag",
+            "title": "Interactive DDG & Parallel `&&&`/`|||` Scheduler"
+          }
+        },
+        {
+          "id": "frames-dbsp",
+          "anchor": "#frames-dbsp",
+          "title": "Bounded Frame Rings (`frames[-k]`) & DBSP Waves",
+          "bfsLevel": 3,
+          "summary": "Temporal recurrences that only inspect the last `k` steps (`frames[-1]`, `frames[-2]`) lower to `O(1)` ring buffers. Streaming collections process incremental `ZSet` weight deltas (`+1`/`-1`) via DBSP waves.",
+          "example": {
+            "title": "Finite-window recurrence ready for ring-buffer lowering",
+            "parseCheck": true,
+            "code": "fibWindow(positional n: int[0..=30]) -> int = {\n  f[t in 0..=n] =\n    if t <= 1 { t }\n    else { f[t - 1] + f[t - 2] };\n  f[n]\n};\n\nmain() -> int = fibWindow(9);",
+            "expectedOutput": "int:34",
+            "expectedTypes": ["f: ring-window depth 2 -> O(1) memory"]
+          },
+          "experiment": {
+            "prompt": "Advance the tick slider in both the Frame Ring and DBSP Wave visualizers below to watch old frames overwrite in `O(1)` space and incremental deltas propagate.",
+            "hint": "Change `fibWindow(9)` to `fibWindow(10)` to observe `55`.",
+            "tryCode": "fibWindow(positional n: int[0..=30]) -> int = {\n  f[t in 0..=n] =\n    if t <= 1 { t }\n    else { f[t - 1] + f[t - 2] };\n  f[n]\n};\n\nmain() -> int = fibWindow(10);"
+          },
+          "visualizer": {
+            "kind": "frame_ring",
+            "title": "O(1) Frame Ring (`frames[-k]`) & DBSP Wave Visualizer"
+          }
+        },
+        {
+          "id": "units-affine",
+          "anchor": "#units-affine",
+          "title": "Dimensional Analysis & Affine Temperatures",
+          "bfsLevel": 3,
+          "summary": "Physical units track exact rational dimension exponents (`M, L, T, I, Θ`). Affine scales distinguish points (`20 degC`) from deltas (`5 K`), rejecting meaningless sums while automatically converting scale offsets.",
+          "example": {
+            "title": "Affine temperature offset calculation",
+            "parseCheck": true,
+            "code": "celsiusToKelvinTenths(cTenths: int) -> int = cTenths + 2731;\n\nmain() -> int = celsiusToKelvinTenths(cTenths: 200);",
+            "expectedOutput": "int:2931",
+            "expectedTypes": ["cTenths: int", "result: int"]
+          },
+          "experiment": {
+            "prompt": "Use the Units Visualizer below to switch between velocity (`m/s`), kinetic energy (`kg*m^2/s^2`), and affine temperature operations (`Point + Delta` vs. invalid `Point + Point`).",
+            "hint": "Every derived unit cancels exponents algebraically at compile time.",
+            "tryCode": "celsiusToKelvinTenths(cTenths: int) -> int = cTenths + 2731;\n\nmain() -> int = celsiusToKelvinTenths(cTenths: 1000);"
+          },
+          "visualizer": {
+            "kind": "units",
+            "title": "SI Dimension Vector & Affine Scale Visualizer"
+          }
+        },
+        {
+          "id": "tensors-ad",
+          "anchor": "#tensors-ad",
+          "title": "Tensor Layouts & Automatic Differentiation",
+          "bfsLevel": 3,
+          "summary": "Shape-indexed tensors support verified row-major, column-major, and XOR-swizzled bank-conflict-free layouts. Forward-mode JVP and reverse-mode VJP (with binomial Revolve checkpointing) differentiate pure functions automatically.",
+          "example": {
+            "title": "Differentiable polynomial evaluation",
+            "parseCheck": true,
+            "code": "poly(x: int) -> int = x * x * 3 + x * 2 + 1;\ndPoly(x: int) -> int = x * 6 + 2;\n\nmain() -> int = poly(x: 3) + dPoly(x: 3);",
+            "expectedOutput": "int:54",
+            "expectedTypes": ["poly: (int) -> int", "dPoly: analytic derivative 6x + 2"]
+          },
+          "experiment": {
+            "prompt": "Toggle Row-Major, Column-Major, and XOR-Swizzle modes in the Tensor Layout Visualizer below to see how memory bank indices remap without altering logical coordinates.",
+            "hint": "Swizzling XORs row and column tile bits so both row and column reads stay bank-conflict-free.",
+            "tryCode": "poly(x: int) -> int = x * x * 3 + x * 2 + 1;\ndPoly(x: int) -> int = x * 6 + 2;\n\nmain() -> int = dPoly(x: 5);"
+          },
+          "visualizer": {
+            "kind": "tensor_layout",
+            "title": "Tensor Shape, Stride & XOR-Swizzle Visualizer"
+          }
+        }
+      ]
+    },
+    {
+      "id": "systems",
+      "anchor": "#systems",
+      "title": "4. Systems, Proofs & C/DLPack Interop",
+      "bfsLevel": 4,
+      "badge": "L4 Systems",
+      "expandedByDefault": false,
+      "summary": "Systems-level predictability without manual memory hazards: persistent structural sharing with Perceus reuse, zero-byte `@erased` proof ghosts, and symmetric `O(N)` DAG C FFI with OS sandboxing.",
+      "topics": [
+        {
+          "id": "perceus-persistent",
+          "anchor": "#perceus-persistent",
+          "title": "Perceus Reuse & Persistent PAM/PVec Sharing",
+          "bfsLevel": 4,
+          "summary": "Zed's collections use weight-balanced `WB(3,2)` persistent trees and 32-way radix `PVec`s. Updates copy only `O(log n)` spine nodes when shared, and mutate directly in place when Perceus proves refcount == 1.",
+          "example": {
+            "title": "Persistent immutable update preserving prior snapshot",
+            "parseCheck": true,
+            "code": "main() -> int = {\n  base = [10, 20, 30];\n  next = base.map(v -> v + 1);\n  base.sum + next.sum\n};",
+            "expectedOutput": "int:123",
+            "expectedTypes": ["base: [int; 3]", "next: [int; 3]"]
+          },
+          "experiment": {
+            "prompt": "Inspect the Persistent Tree Visualizer below to compare shared immutable subtrees against path-copied spine nodes after inserting a new key.",
+            "hint": "Notice that unchanged subtrees retain identical node IDs (`O(1)` sharing).",
+            "tryCode": "main() -> int = [10, 20, 30].map(v -> v + 4).sum;"
+          },
+          "visualizer": {
+            "kind": "persistent_tree",
+            "title": "Persistent WB(3,2) PAM Structural-Sharing Visualizer"
+          }
+        },
+        {
+          "id": "contracts-erased",
+          "anchor": "#contracts-erased",
+          "title": "Contracts, `@law`, `@erased` & `@approx`",
+          "bfsLevel": 4,
+          "summary": "Attach mathematical specifications directly to code: `@erased` ghost fields occupy 0 runtime bytes, `@law` assertions verify algebraic invariants, and `@approx` tracks explicit floating-point error budgets.",
+          "example": {
+            "title": "Zero-byte `@erased` ghost field on an FFI struct",
+            "parseCheck": true,
+            "code": "@foreign\n@erased(ghost)\nstruct Packet {\n  tag: u8 = 0,\n  local ghost: int = 0,\n  val: u64 = 0\n}\n\nmain() -> int = 42;",
+            "expectedOutput": "int:42",
+            "expectedTypes": ["Packet: sizeof = 16, align = 8 (ghost = 0 runtime bytes)"]
+          },
+          "experiment": {
+            "prompt": "Verify that adding or removing an `@erased` field never alters the struct's C ABI size, alignment, or BLAKE3 layout digest.",
+            "hint": "Ghost fields are stripped completely prior to C ABI layout solving.",
+            "tryCode": "@foreign\n@erased(proofTag)\nstruct Header {\n  kind: u16 = 0,\n  local proofTag: int = 0,\n  len: u32 = 0\n}\n\nmain() -> int = 8;"
+          }
+        },
+        {
+          "id": "c-ffi-dlpack",
+          "anchor": "#c-ffi-dlpack",
+          "title": "Symmetric `O(N)` DAG C FFI, DLPack & Isolation",
+          "bfsLevel": 4,
+          "summary": "Zed exports self-contained C11/C++11 headers (`<prefix>.h`) with compiler-verified `_Static_assert` layouts, `O(N)` shared-DAG arenas freed in `O(1)`, read-only DLPack v1.0 tensors, and Landlock+seccomp process isolation.",
+          "example": {
+            "title": "`@foreign` import with `#lost` failure atom and `@export(\"c\")`",
+            "parseCheck": true,
+            "code": "@foreign\nstruct CodecCtx {}\n\n@foreign(\"codecshim\", \"codec_step\")\ncodecStep: (ctx: Ptr(CodecCtx), n: i32) -> i32 | #lost;\n\n@export(\"c\")\naddExport(a: i32, b: i32) -> i32 = a + b;\n\nmain() -> int = 42;",
+            "expectedOutput": "int:42",
+            "expectedTypes": ["codecStep: @foreign -> i32 | #lost", "addExport: @export(\"c\")"]
+          },
+          "experiment": {
+            "prompt": "Inspect how `@foreign` handles require `#lost` in their return union so isolated worker crashes map cleanly into Zed's normal failure-as-data algebra.",
+            "hint": "A crashing isolated C worker terminates safely, marks tracked handles `#lost`, and leaks 0 host heap objects.",
+            "tryCode": "@export(\"c\")\nmulExport(a: i32, b: i32) -> i32 = a * b;\n\nmain() -> int = 6 * 7;"
+          },
+          "visualizer": {
+            "kind": "dbsp",
+            "title": "DBSP Wave & Boundary Dataflow Visualizer"
+          }
+        }
+      ]
+    },
+    {
+      "id": "internals",
+      "anchor": "#internals",
+      "title": "5. Deep Compiler & Verification Internals",
+      "bfsLevel": 5,
+      "badge": "L5 Internals",
+      "expandedByDefault": false,
+      "summary": "For compiler engineers and formal-methods enthusiasts: the semantic subtyping lattice, interleaved partial evaluation & Futamura projections, congruence-closure e-graphs, and the tiny Lean-verified TCB.",
+      "topics": [
+        {
+          "id": "type-lattice-domains",
+          "anchor": "#type-lattice-domains",
+          "title": "Set-Theoretic Subtyping & Domain Lattice",
+          "bfsLevel": 5,
+          "summary": "Zed decides `S <: T` by checking emptiness of `S \\ T` across reduced integer intervals, congruences, bit-masks, and structural products/unions — enabling exact dead-branch pruning and automatic bounds elimination.",
+          "example": {
+            "title": "Domain narrowing across conditional branches",
+            "parseCheck": true,
+            "code": "classify(x: int) -> int =\n  if x > 0 { 1 }\n  else if x < 0 { -1 }\n  else { 0 };\n\nmain() -> int = classify(x: 9) + classify(x: 0) + classify(x: -3) + 42;",
+            "expectedOutput": "int:42",
+            "expectedTypes": ["else branch narrows x to int[0..=0]"]
+          },
+          "experiment": {
+            "prompt": "Explore the interactive Type & Domain Lattice Visualizer below to trace union joins, intersection meets, and difference narrowing (`S \\ T`).",
+            "hint": "Every `if` / `match` branch intersects the scrutinee with the arm's semantic set.",
+            "tryCode": "classify(x: int) -> int = if x > 0 { 1 } else if x < 0 { -1 } else { 0 };\n\nmain() -> int = classify(x: 5);"
+          },
+          "visualizer": {
+            "kind": "type_lattice",
+            "title": "Interactive Set-Theoretic Subtyping & Narrowing Lattice"
+          }
+        },
+        {
+          "id": "interleaved-pe",
+          "anchor": "#interleaved-pe",
+          "title": "Interleaved Checking, `mix` & Futamura Projections",
+          "bfsLevel": 5,
+          "summary": "Type-checking, proof discharge, and memoized partial evaluation (`mix`) execute in an interleaved DAG. Static interpreter inputs specialize away dispatch loops (1st Futamura projection) while preserving exact semantics.",
+          "example": {
+            "title": "Static multiplier specialized away by `mix`",
+            "parseCheck": true,
+            "code": "scale(k: int, x: int) -> int = (x * k + 0) * 1;\n\nmain() -> int = scale(k: 3, x: 10) + scale(k: 3, x: 4);",
+            "expectedOutput": "int:42",
+            "expectedTypes": ["scale(k: 3, _) residualizes to x * 3"]
+          },
+          "experiment": {
+            "prompt": "Change `k: 3` to `k: 1` and observe how algebraic identities collapse `scale(k: 1, x)` directly to `x`.",
+            "hint": "Partial evaluation + e-graph simplification fold `+ 0` and `* 1` identically across kernel, JIT, and AOT.",
+            "tryCode": "scale(k: int, x: int) -> int = (x * k + 0) * 1;\n\nmain() -> int = scale(k: 1, x: 42);"
+          }
+        },
+        {
+          "id": "egraph-certs-zir",
+          "anchor": "#egraph-certs-zir",
+          "title": "E-Graphs, Farkas Proof Certificates & RVSDG ZIR",
+          "bfsLevel": 5,
+          "summary": "Optimizing rewrites and linear-inequality proofs emit compact certificates checked by a tiny, dependency-free Trusted Computing Base (`zed-verify`) whose soundness is machine-checked in Lean 4 (`--trust=0`).",
+          "example": {
+            "title": "Algebraic equivalence certified before lowering to RVSDG ZIR",
+            "parseCheck": true,
+            "code": "linearIdentity(x: int) -> int = (x + x) + (x * 0);\n\nmain() -> int = linearIdentity(x: 21);",
+            "expectedOutput": "int:42",
+            "expectedTypes": ["(x + x) + (x * 0) == 2 * x certified by e-graph witness"]
+          },
+          "experiment": {
+            "prompt": "Rewrite `(x + x)` as `x * 2` and verify that both expressions produce identical canonical output across kernel, Pre-PE JIT, Post-PE JIT, and stripped AOT ELF.",
+            "hint": "4-way differential parity checks every optimization tier against the reference kernel.",
+            "tryCode": "linearIdentity(x: int) -> int = x * 2;\n\nmain() -> int = linearIdentity(x: 21);"
+          }
+        }
+      ]
+    }
+  ]
+}
