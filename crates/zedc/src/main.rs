@@ -19,6 +19,7 @@ mod rewrite_commands;
 #[cfg(test)]
 mod rewrite_commands_tests;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -91,7 +92,8 @@ impl From<CliOutputMode> for AotOutputMode {
 #[command(
     name = "zedc",
     version,
-    about = "The Zed programming language compiler"
+    about = "The Zed programming language compiler",
+    after_help = "Shorthand: `zedc --format [--check] <PATH>` is equivalent to `zedc fmt [--check] <PATH>`."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -207,11 +209,11 @@ pub(crate) enum Command {
         #[arg(long)]
         repin: bool,
     },
-    /// Canonically format a Zed source file in `O(n)` time.
+    /// Canonically format a Zed source file or directory tree in `O(n)` time.
     Fmt {
-        /// Path to the `.zed` source file.
+        /// Path to a `.zed` source file or directory tree.
         file: PathBuf,
-        /// Verify formatting without modifying the file on disk.
+        /// Verify formatting without modifying files on disk.
         #[arg(long)]
         check: bool,
     },
@@ -406,8 +408,58 @@ pub(crate) fn format_json_error_payload(msg: &str) -> String {
     w.finish()
 }
 
+pub(crate) fn normalize_top_level_format_args(
+    args: impl IntoIterator<Item = OsString>,
+) -> Vec<OsString> {
+    let raw: Vec<OsString> = args.into_iter().collect();
+    if raw.len() < 2 {
+        return raw;
+    }
+    let first = raw[1].to_str();
+    if first == Some("--format") {
+        let mut out = Vec::with_capacity(raw.len());
+        out.push(raw[0].clone());
+        out.push(OsString::from("fmt"));
+        out.extend_from_slice(&raw[2..]);
+        return out;
+    }
+    if let Some(rest) = first.and_then(|s| s.strip_prefix("--format=")) {
+        let mut out = Vec::with_capacity(raw.len() + 1);
+        out.push(raw[0].clone());
+        out.push(OsString::from("fmt"));
+        if !rest.is_empty() {
+            out.push(OsString::from(rest));
+        }
+        out.extend_from_slice(&raw[2..]);
+        return out;
+    }
+    if first == Some("--check") {
+        let second = raw.get(2).and_then(|s| s.to_str());
+        if second == Some("--format") {
+            let mut out = Vec::with_capacity(raw.len());
+            out.push(raw[0].clone());
+            out.push(OsString::from("fmt"));
+            out.push(OsString::from("--check"));
+            out.extend_from_slice(&raw[3..]);
+            return out;
+        }
+        if let Some(rest) = second.and_then(|s| s.strip_prefix("--format=")) {
+            let mut out = Vec::with_capacity(raw.len() + 1);
+            out.push(raw[0].clone());
+            out.push(OsString::from("fmt"));
+            out.push(OsString::from("--check"));
+            if !rest.is_empty() {
+                out.push(OsString::from(rest));
+            }
+            out.extend_from_slice(&raw[3..]);
+            return out;
+        }
+    }
+    raw
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(normalize_top_level_format_args(std::env::args_os()));
     let wants_json = command_wants_json(&cli.command);
     match execute(cli.command) {
         Ok(out) => {

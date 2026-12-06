@@ -20,15 +20,11 @@ use zed_kernel::BuiltinAtoms;
 use zed_rt::{DEFAULT_STACK_LIMIT, PortCaps, ReplayLog, RtContext, RtPortHost};
 use zed_span::{FileId, SourceMap};
 use zed_stage::{ResidualZir, ScheduleMetrics, StageLimits, StagedUnit, compile_unit_interleaved};
-use zed_syntax::format::format_module;
-use zed_syntax::parse_module;
 use zed_verify::TraceOrderCert;
 use zed_zir::{ModuleRcPlan, ZirModule};
 
 use crate::ddg_emit::attach_compiled_ddg_certs;
-use crate::diag_bridge::{
-    DiagFormat, collect_unit_diagnostics, render_diagnostics, syntax_errors_to_docs,
-};
+use crate::diag_bridge::{DiagFormat, collect_unit_diagnostics, render_diagnostics};
 use crate::oracle::fuel_bridge::{compile_jit_for_unit, emit_aot_for_unit};
 use crate::prelude::prepare_source_with_prelude;
 use crate::replay_host::{DroppingRecorder, DroppingReplayer};
@@ -165,23 +161,10 @@ pub struct FormatOutput {
     pub changed: bool,
 }
 
-/// Parses and canonically formats `source` in `O(n)` using `zed-syntax`.
+/// Parses and canonically formats `source` in `O(n)` using `zed-syntax`,
+/// preserving comments and proving fail-closed structural AST equality.
 pub fn format_source(file_name: &str, source: &str) -> Result<FormatOutput, DriverError> {
-    let mut sources = SourceMap::new();
-    let file_id = sources.add_file_raw(file_name, source).map_err(io_err)?;
-    let mut interner = Interner::new();
-    let parsed = parse_module(file_id, source, &mut interner);
-    if !parsed.errors.is_empty() {
-        let docs = syntax_errors_to_docs(&parsed.errors);
-        let rendered = render_diagnostics(&docs, &sources, DiagFormat::Plain);
-        return Err(DriverError::CompileFailed {
-            error_count: docs.len(),
-            rendered,
-        });
-    }
-    let formatted = format_module(&parsed.arena, &interner, &parsed.top_decls);
-    let changed = formatted != source;
-    Ok(FormatOutput { formatted, changed })
+    crate::format_tree::format_source_verified(file_name, source)
 }
 
 /// Configuration for native Cranelift JIT execution via [`run_jit`] / [`replay_jit`].

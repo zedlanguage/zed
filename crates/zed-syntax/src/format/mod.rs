@@ -4,13 +4,28 @@
 //! depth), never slices raw source text, checks `head_unsafe` at most once per
 //! head root (`O(n)` total), and guarantees `parse(format(ast)) == ast` round-trip.
 
+mod canon;
+mod canon_decl;
+mod canon_expr;
+mod canon_expr_ext;
+mod canon_items;
+mod canon_pat;
+mod canon_trivia;
+mod canon_ty_pat;
 mod decl;
+pub mod doc;
 mod expr;
 #[path = "gen.rs"]
 mod gen_fmt;
 mod prec;
+mod trivia;
 mod ty_pat;
 
+pub use canon::{
+    CanonicalFormatError, CanonicalFormatOutput, format_module_canonical, format_source_canonical,
+    verify_formatted_ast_equality,
+};
+pub use doc::{CANON_INDENT_WIDTH, CANON_LINE_WIDTH, DocArena, DocId};
 pub use prec::infix_operand_needs_parens;
 
 use zed_intern::{Interner, SymId};

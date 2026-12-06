@@ -46,166 +46,209 @@ pub fn infix_operand_needs_parens(arena: &AstArena, id: ExprId, is_lhs: bool) ->
     }
 }
 
-impl Fmt<'_> {
-    /// True if `id` begins with `{ ... }` at expression-start (iterative `O(depth)`).
-    pub(super) fn starts_with_block(&self, mut id: ExprId) -> bool {
-        loop {
-            match self.arena.expr(id) {
-                Some(Expr::Block { .. } | Expr::Record(_) | Expr::Display(_)) => return true,
-                Some(
-                    Expr::Binary { lhs, .. }
-                    | Expr::InfixCall { lhs, .. }
-                    | Expr::Is { expr: lhs, .. }
-                    | Expr::Range { start: lhs, .. }
-                    | Expr::Call { callee: lhs, .. }
-                    | Expr::MethodCall { receiver: lhs, .. }
-                    | Expr::MutMethodCall { receiver: lhs, .. }
-                    | Expr::Field { receiver: lhs, .. }
-                    | Expr::SafeField { receiver: lhs, .. }
-                    | Expr::ReadFacet { receiver: lhs, .. }
-                    | Expr::Index { receiver: lhs, .. }
-                    | Expr::Else { expr: lhs, .. }
-                    | Expr::With { base: lhs, .. }
-                    | Expr::WithFacet { base: lhs, .. },
-                ) => id = *lhs,
-                Some(Expr::ParBool { operands, .. }) => {
-                    if let Some(&first) = operands.first() {
-                        id = first;
-                    } else {
-                        return false;
-                    }
+/// True if `id` begins with `{ ... }` at expression-start (iterative `O(depth)`).
+pub(super) fn starts_with_block_of(arena: &AstArena, mut id: ExprId) -> bool {
+    loop {
+        match arena.expr(id) {
+            Some(Expr::Block { .. } | Expr::Record(_) | Expr::Display(_)) => return true,
+            Some(
+                Expr::Binary { lhs, .. }
+                | Expr::InfixCall { lhs, .. }
+                | Expr::Is { expr: lhs, .. }
+                | Expr::Range { start: lhs, .. }
+                | Expr::Call { callee: lhs, .. }
+                | Expr::MethodCall { receiver: lhs, .. }
+                | Expr::MutMethodCall { receiver: lhs, .. }
+                | Expr::Field { receiver: lhs, .. }
+                | Expr::SafeField { receiver: lhs, .. }
+                | Expr::ReadFacet { receiver: lhs, .. }
+                | Expr::Index { receiver: lhs, .. }
+                | Expr::Else { expr: lhs, .. }
+                | Expr::With { base: lhs, .. }
+                | Expr::WithFacet { base: lhs, .. },
+            ) => id = *lhs,
+            Some(Expr::ParBool { operands, .. }) => {
+                if let Some(&first) = operands.first() {
+                    id = first;
+                } else {
+                    return false;
                 }
-                _ => return false,
             }
+            _ => return false,
         }
     }
+}
 
-    /// True if `id` contains an unparenthesized `{ ... }` that would confuse an
-    /// `if`/`match`/`for` head (iterative DFS, invoked at most once per head root).
-    pub(super) fn head_unsafe(&self, root: ExprId) -> bool {
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            let Some(e) = self.arena.expr(id) else {
-                continue;
-            };
-            match e {
-                Expr::Block { .. } => return true,
-                Expr::Unary { operand, .. } | Expr::Annotated { expr: operand, .. } => {
-                    stack.push(*operand);
-                }
-                Expr::ParBool { operands, .. } => stack.extend(operands.iter().copied()),
-                Expr::Binary { lhs, rhs, .. } | Expr::InfixCall { lhs, rhs, .. } => {
-                    stack.push(*lhs);
-                    stack.push(*rhs);
-                }
-                Expr::Is { expr, .. }
-                | Expr::Call { callee: expr, .. }
-                | Expr::MethodCall { receiver: expr, .. }
-                | Expr::MutMethodCall { receiver: expr, .. }
-                | Expr::Field { receiver: expr, .. }
-                | Expr::SafeField { receiver: expr, .. }
-                | Expr::ReadFacet { receiver: expr, .. }
-                | Expr::Index { receiver: expr, .. }
-                | Expr::With { base: expr, .. }
-                | Expr::WithFacet { base: expr, .. } => stack.push(*expr),
-                Expr::Range { start, end, .. } => {
-                    stack.push(*start);
-                    if let Some(hi) = end {
-                        stack.push(*hi);
-                    }
-                }
-                Expr::Else { expr, arms } => {
-                    stack.push(*expr);
-                    for arm in arms {
-                        stack.push(arm.body);
-                    }
-                }
-                _ => {}
+/// True if `id` contains an unparenthesized `{ ... }` that would confuse an
+/// `if`/`match`/`for` head (iterative DFS, invoked at most once per head root).
+pub(super) fn head_unsafe_of(arena: &AstArena, root: ExprId) -> bool {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let Some(e) = arena.expr(id) else {
+            continue;
+        };
+        match e {
+            Expr::Block { .. } => return true,
+            Expr::Unary { operand, .. } | Expr::Annotated { expr: operand, .. } => {
+                stack.push(*operand);
             }
+            Expr::ParBool { operands, .. } => stack.extend(operands.iter().copied()),
+            Expr::Binary { lhs, rhs, .. } | Expr::InfixCall { lhs, rhs, .. } => {
+                stack.push(*lhs);
+                stack.push(*rhs);
+            }
+            Expr::Is { expr, .. }
+            | Expr::Call { callee: expr, .. }
+            | Expr::MethodCall { receiver: expr, .. }
+            | Expr::MutMethodCall { receiver: expr, .. }
+            | Expr::Field { receiver: expr, .. }
+            | Expr::SafeField { receiver: expr, .. }
+            | Expr::ReadFacet { receiver: expr, .. }
+            | Expr::Index { receiver: expr, .. }
+            | Expr::With { base: expr, .. }
+            | Expr::WithFacet { base: expr, .. } => stack.push(*expr),
+            Expr::Range { start, end, .. } => {
+                stack.push(*start);
+                if let Some(hi) = end {
+                    stack.push(*hi);
+                }
+            }
+            Expr::Else { expr, arms } => {
+                stack.push(*expr);
+                for arm in arms {
+                    stack.push(arm.body);
+                }
+            }
+            _ => {}
         }
-        false
+    }
+    false
+}
+
+pub(super) fn expr_prec_of(arena: &AstArena, id: ExprId) -> u8 {
+    match arena.expr(id) {
+        Some(Expr::Lambda { .. }) => PREC_LAMBDA,
+        Some(Expr::Else { .. }) => PREC_ELSE,
+        Some(Expr::Binary { op, .. }) => bin_prec(*op),
+        Some(Expr::ParBool { op, .. }) => par_bool_prec(*op),
+        Some(Expr::Annotated { .. }) => PREC_OR,
+        Some(Expr::Is { .. }) => PREC_REL,
+        Some(Expr::With { .. } | Expr::WithFacet { .. }) => PREC_REDUCE,
+        Some(Expr::Range { .. }) => PREC_RANGE,
+        Some(Expr::InfixCall { .. }) => PREC_INFIX,
+        Some(Expr::Unary { .. }) => PREC_PREFIX,
+        Some(
+            Expr::Call { .. }
+            | Expr::MethodCall { .. }
+            | Expr::MutMethodCall { .. }
+            | Expr::Field { .. }
+            | Expr::SafeField { .. }
+            | Expr::ReadFacet { .. }
+            | Expr::Index { .. },
+        ) => PREC_POSTFIX,
+        _ => PREC_ATOM,
+    }
+}
+
+/// True if formatting `id` without outer parens ends with an open `if ... { ... }`
+/// lacking an `else` clause, which would steal a following `else`.
+pub(super) fn ends_with_open_if_of(arena: &AstArena, mut id: ExprId) -> bool {
+    loop {
+        match arena.expr(id) {
+            Some(Expr::If {
+                else_branch: None, ..
+            }) => return true,
+            Some(Expr::If {
+                else_branch: Some(eb),
+                ..
+            }) => id = *eb,
+            Some(Expr::Binary { op, rhs, .. }) => {
+                let (_, rp) = bin_prec_bounds(*op);
+                if expr_prec_of(arena, *rhs) < rp {
+                    return false;
+                }
+                id = *rhs;
+            }
+            Some(Expr::InfixCall { rhs, .. }) => {
+                if expr_prec_of(arena, *rhs) < PREC_INFIX + 1 {
+                    return false;
+                }
+                id = *rhs;
+            }
+            Some(Expr::Unary { operand, .. }) => {
+                if expr_prec_of(arena, *operand) < PREC_PREFIX {
+                    return false;
+                }
+                id = *operand;
+            }
+            Some(Expr::Range { end: Some(hi), .. }) => {
+                if expr_prec_of(arena, *hi) < PREC_RANGE + 1 {
+                    return false;
+                }
+                id = *hi;
+            }
+            Some(Expr::ParBool { op, operands }) => {
+                let Some(&last) = operands.last() else {
+                    return false;
+                };
+                if expr_prec_of(arena, last) < par_bool_prec(*op) + 1 {
+                    return false;
+                }
+                id = last;
+            }
+            Some(Expr::Annotated { expr, .. }) => {
+                if expr_prec_of(arena, *expr) < PREC_OR {
+                    return false;
+                }
+                id = *expr;
+            }
+            _ => return false,
+        }
+    }
+}
+
+pub(super) fn binary_lhs_min_prec_of(arena: &AstArena, op: BinOp, lhs: ExprId, base_lp: u8) -> u8 {
+    if matches!(
+        (op, arena.expr(lhs)),
+        (
+            BinOp::And,
+            Some(Expr::ParBool {
+                op: ParBoolOp::And,
+                ..
+            })
+        ) | (
+            BinOp::Or,
+            Some(Expr::ParBool {
+                op: ParBoolOp::Or,
+                ..
+            })
+        ) | (BinOp::Or, Some(Expr::Annotated { .. }))
+    ) {
+        base_lp + 1
+    } else {
+        base_lp
+    }
+}
+
+pub(super) fn needs_brace_body_parens_of(arena: &AstArena, body: ExprId) -> bool {
+    !matches!(arena.expr(body), Some(Expr::Block { .. })) && starts_with_block_of(arena, body)
+}
+
+impl Fmt<'_> {
+    pub(super) fn starts_with_block(&self, id: ExprId) -> bool {
+        starts_with_block_of(self.arena, id)
+    }
+
+    pub(super) fn head_unsafe(&self, root: ExprId) -> bool {
+        head_unsafe_of(self.arena, root)
     }
 
     pub(super) fn expr_prec(&self, id: ExprId) -> u8 {
-        match self.arena.expr(id) {
-            Some(Expr::Lambda { .. }) => PREC_LAMBDA,
-            Some(Expr::Else { .. }) => PREC_ELSE,
-            Some(Expr::Binary { op, .. }) => bin_prec(*op),
-            Some(Expr::ParBool { op, .. }) => par_bool_prec(*op),
-            Some(Expr::Annotated { .. }) => PREC_OR,
-            Some(Expr::Is { .. }) => PREC_REL,
-            Some(Expr::With { .. } | Expr::WithFacet { .. }) => PREC_REDUCE,
-            Some(Expr::Range { .. }) => PREC_RANGE,
-            Some(Expr::InfixCall { .. }) => PREC_INFIX,
-            Some(Expr::Unary { .. }) => PREC_PREFIX,
-            Some(
-                Expr::Call { .. }
-                | Expr::MethodCall { .. }
-                | Expr::MutMethodCall { .. }
-                | Expr::Field { .. }
-                | Expr::SafeField { .. }
-                | Expr::ReadFacet { .. }
-                | Expr::Index { .. },
-            ) => PREC_POSTFIX,
-            _ => PREC_ATOM,
-        }
+        expr_prec_of(self.arena, id)
     }
 
-    /// True if formatting `id` without outer parens ends with an open `if ... { ... }`
-    /// lacking an `else` clause, which would steal a following `else`.
-    pub(super) fn ends_with_open_if(&self, mut id: ExprId) -> bool {
-        loop {
-            match self.arena.expr(id) {
-                Some(Expr::If {
-                    else_branch: None, ..
-                }) => return true,
-                Some(Expr::If {
-                    else_branch: Some(eb),
-                    ..
-                }) => id = *eb,
-                Some(Expr::Binary { op, rhs, .. }) => {
-                    let (_, rp) = bin_prec_bounds(*op);
-                    if self.expr_prec(*rhs) < rp {
-                        return false;
-                    }
-                    id = *rhs;
-                }
-                Some(Expr::InfixCall { rhs, .. }) => {
-                    if self.expr_prec(*rhs) < PREC_INFIX + 1 {
-                        return false;
-                    }
-                    id = *rhs;
-                }
-                Some(Expr::Unary { operand, .. }) => {
-                    if self.expr_prec(*operand) < PREC_PREFIX {
-                        return false;
-                    }
-                    id = *operand;
-                }
-                Some(Expr::Range { end: Some(hi), .. }) => {
-                    if self.expr_prec(*hi) < PREC_RANGE + 1 {
-                        return false;
-                    }
-                    id = *hi;
-                }
-                Some(Expr::ParBool { op, operands }) => {
-                    let Some(&last) = operands.last() else {
-                        return false;
-                    };
-                    if self.expr_prec(last) < par_bool_prec(*op) + 1 {
-                        return false;
-                    }
-                    id = last;
-                }
-                Some(Expr::Annotated { expr, .. }) => {
-                    if self.expr_prec(*expr) < PREC_OR {
-                        return false;
-                    }
-                    id = *expr;
-                }
-                _ => return false,
-            }
-        }
+    pub(super) fn ends_with_open_if(&self, id: ExprId) -> bool {
+        ends_with_open_if_of(self.arena, id)
     }
     pub(super) fn expand_par_bool(&mut self, op: ParBoolOp, operands: &[ExprId], ind: usize) {
         let child_prec = par_bool_prec(op) + 1;
@@ -232,26 +275,7 @@ impl Fmt<'_> {
     }
 
     pub(super) fn binary_lhs_min_prec(&self, op: BinOp, lhs: ExprId, base_lp: u8) -> u8 {
-        if matches!(
-            (op, self.arena.expr(lhs)),
-            (
-                BinOp::And,
-                Some(Expr::ParBool {
-                    op: ParBoolOp::And,
-                    ..
-                })
-            ) | (
-                BinOp::Or,
-                Some(Expr::ParBool {
-                    op: ParBoolOp::Or,
-                    ..
-                })
-            ) | (BinOp::Or, Some(Expr::Annotated { .. }))
-        ) {
-            base_lp + 1
-        } else {
-            base_lp
-        }
+        binary_lhs_min_prec_of(self.arena, op, lhs, base_lp)
     }
 }
 

@@ -1,0 +1,306 @@
+//! Iterative type-expression and pattern Doc builders for [`super::canon::CanonFmt`]
+//! (`R9-01b/canon-fmt`, `design/02-03 §§2–6`).
+
+#![forbid(unsafe_code)]
+
+use zed_intern::SymId;
+
+use crate::ast::{
+    ArrowParam, ExprId, RangeKind, ShapeDim, Type, TypeBound, TypeFacet, TypeField, TypeId,
+};
+
+use super::canon::CanonFmt;
+use super::{
+    PREC_ADD, TPREC_AND, TPREC_ARROW, TPREC_ATOM, TPREC_BOUNDS, TPREC_NOT, TPREC_POSTFIX,
+    TPREC_UNION,
+};
+
+impl CanonFmt<'_> {
+    fn ty_prec(&self, id: TypeId) -> u8 {
+        if self.arena.type_bounds(id).is_some() || self.arena.type_facets(id).is_some() {
+            return TPREC_BOUNDS;
+        }
+        match self.arena.ty(id) {
+            Some(Type::Arrow { .. }) => TPREC_ARROW,
+            Some(Type::Or(_) | Type::Diff { .. }) => TPREC_UNION,
+            Some(Type::And(_)) => TPREC_AND,
+            Some(Type::Not(_)) => TPREC_NOT,
+            Some(Type::Range { .. }) => TPREC_POSTFIX,
+            _ => TPREC_ATOM,
+        }
+    }
+
+    pub(super) fn expand_ty(&mut self, id: TypeId, min_prec: u8) {
+        let Some(ty) = self.arena.ty(id) else {
+            return;
+        };
+        let parens = self.ty_prec(id) < min_prec;
+        if parens {
+            self.push_char('(');
+        }
+        match ty {
+            Type::Name(path) => self.push_path(path),
+            Type::Apply { path, args } => {
+                self.push_path(path);
+                self.push_type_args(args);
+            }
+            Type::Atom(sym) => {
+                self.push_char('#');
+                self.push_sym(*sym);
+            }
+            Type::AtomApply { name, args } => {
+                self.push_char('#');
+                self.push_sym(*name);
+                if self.arena.is_any_payload_atom(id) {
+                    self.push_static("(..)");
+                } else {
+                    self.push_type_args(args);
+                }
+            }
+            Type::AnyAtom => self.push_static("#_"),
+            Type::Infer => self.push_char('_'),
+            Type::LitInt { neg, text }
+            | Type::LitRat { neg, text }
+            | Type::LitFloat { neg, text } => self.push_signed_lit(*neg, *text),
+            Type::LitBool(b) => self.push_static(if *b { "true" } else { "false" }),
+            Type::LitString(s) => self.push_sym(*s),
+            Type::Range {
+                base,
+                low,
+                kind,
+                high,
+            } => self.expand_ty_range(*base, *low, *kind, *high),
+            Type::Array(inner) => self.expand_ty_array(id, *inner),
+            Type::Tuple(items) => self.expand_ty_tuple(id, items),
+            Type::Record(fields) => self.expand_ty_record(fields),
+            Type::Not(inner) => {
+                self.push_char('!');
+                self.push_ty(*inner, TPREC_NOT);
+            }
+            Type::And(items) => self.expand_ty_join(items, "& ", TPREC_NOT),
+            Type::Or(items) => self.expand_ty_join(items, "| ", TPREC_AND),
+            Type::Diff { base, without } => {
+                let base_prec = if matches!(self.arena.ty(*base), Some(Type::Diff { .. })) {
+                    TPREC_UNION
+                } else {
+                    TPREC_NOT
+                };
+                self.push_ty(*base, base_prec);
+                self.push_static(" \\ ");
+                self.push_ty(*without, TPREC_NOT);
+            }
+            Type::Arrow {
+                params,
+                partial,
+                ret,
+            } => self.expand_ty_arrow(id, params, *partial, *ret),
+            Type::Error => self.push_static("/* error */"),
+        }
+        if let Some(facets) = self.arena.type_facets(id) {
+            let end = self.arena.type_span(id).map_or(u32::MAX, |s| s.end.0);
+            self.expand_ty_facets(facets, end);
+        }
+        if let Some(bounds) = self.arena.type_bounds(id) {
+            self.expand_ty_bounds(bounds);
+        }
+        if parens {
+            self.push_char(')');
+        }
+    }
+
+    fn expand_ty_array(&mut self, id: TypeId, inner: TypeId) {
+        self.push_char('[');
+        self.push_ty(inner, TPREC_BOUNDS);
+        if let Some(dims) = self.arena.array_type_dims(id) {
+            self.push_static("; ");
+            for (i, d) in dims.iter().enumerate() {
+                if i > 0 {
+                    self.push_static(", ");
+                }
+                self.push_shape_dim(*d);
+            }
+        }
+        self.push_char(']');
+    }
+
+    fn push_shape_dim(&mut self, dim: ShapeDim) {
+        if let Some(name) = dim.name {
+            self.push_sym(name);
+            self.push_static(": ");
+        }
+        match dim.extent {
+            Some(e) => self.push_expr(e, PREC_ADD, false),
+            None => self.push_char('_'),
+        }
+    }
+
+    fn expand_ty_facets(&mut self, facets: &[TypeFacet], ty_end: u32) {
+        for f in facets {
+            self.push_static(" with ");
+            self.push_sym(f.facet);
+            self.push_call_args_with(&f.args, ty_end, |_, _| None);
+        }
+    }
+
+    fn expand_ty_bounds(&mut self, bounds: &[TypeBound]) {
+        self.push_static(" for ");
+        for (i, b) in bounds.iter().enumerate() {
+            if i > 0 {
+                self.push_static(", ");
+            }
+            self.push_sym(b.name);
+            self.push_static(" in ");
+            self.push_ty(b.bound, TPREC_UNION);
+        }
+    }
+
+    pub(super) fn push_signed_lit(&mut self, neg: bool, text: SymId) {
+        if neg {
+            self.push_char('-');
+        }
+        self.push_sym(text);
+    }
+
+    fn expand_ty_range(
+        &mut self,
+        base: TypeId,
+        low: Option<ExprId>,
+        kind: RangeKind,
+        high: Option<ExprId>,
+    ) {
+        self.push_ty(base, TPREC_POSTFIX);
+        self.push_char('[');
+        match low {
+            Some(e) => self.push_expr(e, PREC_ADD, false),
+            None => self.push_char('_'),
+        }
+        self.push_static(kind.as_str());
+        if !matches!(kind, RangeKind::Open) {
+            match high {
+                Some(e) => self.push_expr(e, PREC_ADD, false),
+                None => self.push_char('_'),
+            }
+        }
+        self.push_char(']');
+    }
+
+    fn expand_ty_tuple(&mut self, id: TypeId, items: &[TypeId]) {
+        if self.arena.is_any_tuple_type(id) {
+            self.push_static("(..)");
+            return;
+        }
+        self.begin_frame();
+        self.push_char('(');
+        if !items.is_empty() {
+            self.begin_frame();
+            self.push_soft_line();
+            for (i, &it) in items.iter().enumerate() {
+                if i > 0 {
+                    self.push_char(',');
+                    self.push_line();
+                }
+                self.push_ty(it, TPREC_BOUNDS);
+            }
+            if items.len() == 1 {
+                self.push_char(',');
+            } else {
+                self.push_trailing_comma();
+            }
+            self.end_nest();
+            self.push_soft_line();
+        }
+        self.push_char(')');
+        self.end_group();
+    }
+
+    fn expand_ty_record(&mut self, fields: &[TypeField]) {
+        if fields.is_empty() {
+            self.push_static("{..}");
+            return;
+        }
+        self.begin_frame();
+        self.push_char('{');
+        self.begin_frame();
+        self.push_line();
+        for (i, f) in fields.iter().enumerate() {
+            if i > 0 {
+                self.push_char(',');
+                self.push_line();
+            }
+            self.push_sym(f.name);
+            self.push_static(": ");
+            self.push_ty(f.ty, TPREC_BOUNDS);
+        }
+        self.push_trailing_comma();
+        self.end_nest();
+        self.push_line();
+        self.push_char('}');
+        self.end_group();
+    }
+
+    fn expand_ty_join(&mut self, items: &[TypeId], lead_op: &'static str, prec: u8) {
+        let Some((&first, rest)) = items.split_first() else {
+            return;
+        };
+        self.begin_frame();
+        self.push_ty(first, prec);
+        if !rest.is_empty() {
+            self.begin_frame();
+            for &it in rest {
+                self.push_line();
+                self.push_static(lead_op);
+                self.push_ty(it, prec);
+            }
+            self.end_nest();
+        }
+        self.end_group();
+    }
+
+    fn expand_ty_arrow(&mut self, id: TypeId, params: &[ArrowParam], partial: bool, ret: TypeId) {
+        if let Some(upper) = self.arena.arrow_domain_upper(id)
+            && let [p] = params
+        {
+            self.push_ty(p.ty, TPREC_NOT);
+            self.push_static(" .. ");
+            self.push_ty(upper, TPREC_NOT);
+            self.push_static(" -> ");
+            self.push_ty(ret, TPREC_ARROW);
+            return;
+        }
+        if let [p] = params
+            && !p.positional
+            && p.name.is_none()
+            && !matches!(self.arena.ty(p.ty), Some(Type::Tuple(_)))
+        {
+            self.push_ty(p.ty, TPREC_NOT);
+        } else {
+            self.begin_frame();
+            self.push_char('(');
+            if !params.is_empty() {
+                self.begin_frame();
+                self.push_soft_line();
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        self.push_char(',');
+                        self.push_line();
+                    }
+                    if p.positional {
+                        self.push_static("positional ");
+                    }
+                    if let Some(name) = p.name {
+                        self.push_sym(name);
+                        self.push_static(": ");
+                    }
+                    self.push_ty(p.ty, TPREC_BOUNDS);
+                }
+                self.push_trailing_comma();
+                self.end_nest();
+                self.push_soft_line();
+            }
+            self.push_char(')');
+            self.end_group();
+        }
+        self.push_static(if partial { " ->? " } else { " -> " });
+        self.push_ty(ret, TPREC_ARROW);
+    }
+}

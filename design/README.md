@@ -24,7 +24,7 @@ Throughout `design/`, normative requirements and informative explanations are ex
 
 ---
 
-## Specification Map (7 Parts, 30 Chapters)
+## Specification Map (7 Parts, 31 Chapters)
 
 ### [Part I — Philosophy and Overview](01-philosophy-and-overview/README.md)
 
@@ -85,6 +85,7 @@ ZIR representation, interleaved checking and partial evaluation, certificate-ver
 | [V.4](05-compilation-and-runtime/04-codegen-and-targets.md) | Code Generation & Execution Targets | SSA Cranelift JIT/AOT (`< 1 MB` static binary, DWARF5), SIMD, opt-in quantization lowering, Wasm, MCU/HDL, GPU/MLIR, pure-Zed backend |
 | [V.5](05-compilation-and-runtime/05-runtime-and-parallelism.md) | Runtime, Work-Stealing Parallelism & Arenas | 16-byte `Word` ABI, share-analyzed RC, heartbeat work-stealing scheduler, bit-identical parallel folds, `@memoized` arenas |
 | [V.6](05-compilation-and-runtime/06-ffi-and-interoperability.md) | Foreign Function Interface & Interoperability | `@foreign`, `@export("c")`, symmetric `O(n)` DAG-preserving arena marshaling, handle safety (`#lost`), isolation boundaries |
+| [V.7](05-compilation-and-runtime/07-reactivity-and-staging-theory.md) | Unified Theory of Reactivity, Hoisting & Multi-Axis PE | Five-tier `ChangeStratum` lattice, hot-path transitive closure, soft-reactive hoisting, four-axis `ReactivityProfile`, closed-form memo/LUT admission, live playground workbench |
 
 ### [Part VI — Tooling, Self-Hosting and System Architecture](06-tooling-and-architecture/README.md)
 

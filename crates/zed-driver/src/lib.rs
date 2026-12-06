@@ -32,6 +32,7 @@ pub mod ddg_emit;
 mod ddg_emit_rec;
 pub mod diag_bridge;
 pub mod dirty_cone;
+pub mod format_tree;
 pub mod interleave_rt;
 pub mod oracle;
 pub mod oracle_opt;
@@ -116,6 +117,10 @@ pub use dirty_cone::{
     ConeEdgeSpec, ConeNodeId, ConeNodeSpec, DirtyConeEngine, DirtyConeError, DirtyConeGraph,
     DirtyConeReplayLog, DirtyConeStats, DirtyConeWaveRecord, NodeMode, ReplayVerifyReport,
     WaveReport, check_all_ranks_consistent, check_edge_version_rank,
+};
+pub use format_tree::{
+    FormatFileOutcome, FormatFileStatus, FormatTreeReport, discover_zed_files, format_path,
+    format_path_with, format_source_verified,
 };
 pub use interleave_rt::{
     DOM_DRIVER_PARALLEL_WS_V1, HeartbeatConeRunner, InterleavedDirtyBridge, ParallelCompiledUnit,

@@ -6,6 +6,7 @@
 //! zero global state, and `#![forbid(unsafe_code)]`.
 
 pub mod ast;
+pub mod ast_eq;
 pub mod compat;
 pub mod corpus;
 pub mod diag;
@@ -30,12 +31,20 @@ pub use ast::{
     InitialInfo, LoopKind, LoopSyntaxSummary, PatId, SortDir, StepLocalInfo, StmtId, StopKind,
     StopSite, TypeId, analyze_loop_syntax, extract_mut_root_var, is_primed_name, primed_base_name,
 };
+pub use ast_eq::{
+    AstMismatch, ast_structurally_equal, check_exprs_structurally_equal,
+    check_modules_structurally_equal,
+};
 pub use corpus::{CorpusEntry, CorpusError, CorpusLexSummary, CorpusManifest, ProgramLayout};
 pub use diag::{
     RepairApplyError, SyntaxDiag, SyntaxEdit, SyntaxLabel, SyntaxRepair, SyntaxSeverity,
     syntax_error_to_diag, syntax_errors_to_diags,
 };
-pub use format::{format_expr, format_module, format_pat, format_stmt, format_type};
+pub use format::{
+    CANON_INDENT_WIDTH, CANON_LINE_WIDTH, CanonicalFormatError, CanonicalFormatOutput, DocArena,
+    DocId, format_expr, format_module, format_module_canonical, format_pat,
+    format_source_canonical, format_stmt, format_type, verify_formatted_ast_equality,
+};
 pub use parser::{ParseOutput, parse_expr, parse_module, parse_pat, parse_type};
 pub use peg::{
     ClauseId, CompiledPeg, LEXICAL_EXTERNAL_RULES, MatchId, MatchNode, PegAlt, PegError,

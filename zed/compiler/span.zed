@@ -1,0 +1,302 @@
+// Self-hosted Layer-0 source spans, UTF-8 boundary helpers, O(log L) line/column
+// index, and immutable source map (`zed/compiler/span.zed`).
+//
+// Zero global state; all scans are strictly iterative O(N) and line/column
+// lookups run in O(log L) binary search over a flat line-start table.
+
+// --- Zero-Byte Nominal Index Brands ---
+
+type FileId = int with brand(#fileId);
+type BytePos = int with brand(#bytePos);
+type LineNo = int with brand(#lineNo);
+
+file_id(raw: int) -> FileId = raw;
+file_id_raw(id: FileId) -> int = id;
+file_id_is_valid(id: FileId) -> bool = id >= 0;
+
+byte_pos(raw: int) -> BytePos = raw;
+byte_pos_raw(pos: BytePos) -> int = pos;
+
+line_no(raw: int) -> LineNo = raw;
+line_no_raw(ln: LineNo) -> int = ln;
+
+// --- Source Spans ---
+
+struct Span {
+    file: FileId,
+    start: BytePos,
+    end: BytePos,
+}
+
+span_new(file: FileId, start: int, end: int) -> Span = {
+    local lo = if start < 0 { 0 } else { start };
+    local hi = if end < lo { lo } else { end };
+    Span(file: file, start: byte_pos(lo), end: byte_pos(hi))
+};
+
+span_synthetic() -> Span = span_new(file_id(0), 0, 0);
+
+span_len(sp: Span) -> int = sat_sub(byte_pos_raw(sp.end), byte_pos_raw(sp.start));
+span_is_empty(sp: Span) -> bool = span_len(sp) == 0;
+
+span_merge(a: Span, b: Span) -> Span =
+    if file_id_raw(a.file) != file_id_raw(b.file) {
+        a
+    } else {
+        Span(
+            file: a.file,
+            start: byte_pos(min(byte_pos_raw(a.start), byte_pos_raw(b.start))),
+            end: byte_pos(max(byte_pos_raw(a.end), byte_pos_raw(b.end))),
+        )
+    };
+
+span_contains_pos(sp: Span, pos: int) -> bool =
+    pos >= byte_pos_raw(sp.start) && pos < byte_pos_raw(sp.end);
+
+span_overlaps(a: Span, b: Span) -> bool =
+    file_id_raw(a.file) == file_id_raw(b.file)
+        && byte_pos_raw(a.start) < byte_pos_raw(b.end)
+        && byte_pos_raw(b.start) < byte_pos_raw(a.end);
+
+span_cmp(a: Span, b: Span) -> Ordering = {
+    local fc = compare(file_id_raw(a.file), file_id_raw(b.file));
+    if !is_eq(fc) {
+        fc
+    } else {
+        local sc = compare(byte_pos_raw(a.start), byte_pos_raw(b.start));
+        if !is_eq(sc) {
+            sc
+        } else {
+            compare(byte_pos_raw(a.end), byte_pos_raw(b.end))
+        }
+    }
+};
+
+// --- RFC 3629 UTF-8 Byte Validation & Scalar Boundary Helpers ---
+
+utf8_is_cont(b: int) -> bool = b >= 128 && b <= 191;
+
+utf8_lead_len(b: int) -> int =
+    if b >= 0 && b <= 127 {
+        1
+    } else if b >= 194 && b <= 223 {
+        2
+    } else if b >= 224 && b <= 239 {
+        3
+    } else if b >= 240 && b <= 244 {
+        4
+    } else {
+        0
+    };
+
+// Validates strict RFC 3629 UTF-8 (rejects overlongs, UTF-16 surrogates, >U+10FFFF).
+utf8_validate_u8(bs: [int]) -> #ok | #badUtf8(at: int) = {
+    local st = loop {
+        initial i = 0;
+        initial bad = -1;
+        while i < bs.len && bad < 0;
+        local b0 = bs[i] else #outOfBounds -> -1;
+        local slen = utf8_lead_len(b0);
+        local ok = if slen == 1 {
+            true
+        } else if slen == 2 {
+            i + 1 < bs.len && utf8_is_cont(bs[i + 1] else #outOfBounds -> 0)
+        } else if slen == 3 {
+            local b1 = bs[i + 1] else #outOfBounds -> 0;
+            local b2 = bs[i + 2] else #outOfBounds -> 0;
+            i + 2 < bs.len
+                && utf8_is_cont(b1)
+                && utf8_is_cont(b2)
+                && !(b0 == 224 && b1 < 160)
+                && !(b0 == 237 && b1 >= 160)
+        } else if slen == 4 {
+            local b1 = bs[i + 1] else #outOfBounds -> 0;
+            local b2 = bs[i + 2] else #outOfBounds -> 0;
+            local b3 = bs[i + 3] else #outOfBounds -> 0;
+            i + 3 < bs.len
+                && utf8_is_cont(b1)
+                && utf8_is_cont(b2)
+                && utf8_is_cont(b3)
+                && !(b0 == 240 && b1 < 144)
+                && !(b0 == 244 && b1 > 143)
+        } else {
+            false
+        };
+        bad' = if ok { -1 } else { i };
+        i' = if ok { i + slen } else { i };
+    };
+    if st.bad < 0 { #ok } else { #badUtf8(at: st.bad) }
+};
+
+// Largest valid UTF-8 scalar boundary `<= idx` (O(1), at most 3 steps).
+utf8_floor_boundary(bs: [int], idx: int) -> int = {
+    local start = clamp(idx, 0, bs.len);
+    loop {
+        initial i = start;
+        while i > 0 && i < bs.len && utf8_is_cont(bs[i] else #outOfBounds -> 0);
+        i' = i - 1;
+    }.i
+};
+
+// Smallest valid UTF-8 scalar boundary `>= idx` (O(1), at most 3 steps).
+utf8_ceil_boundary(bs: [int], idx: int) -> int = {
+    local start = clamp(idx, 0, bs.len);
+    loop {
+        initial i = start;
+        while i < bs.len && utf8_is_cont(bs[i] else #outOfBounds -> 0);
+        i' = i + 1;
+    }.i
+};
+
+// Counts UTF-8 Unicode scalar values in `bs[lo..hi]` in O(hi - lo).
+utf8_scalar_count_range(bs: [int], lo: int, hi: int) -> int = {
+    local s = clamp(lo, 0, bs.len);
+    local e = clamp(hi, s, bs.len);
+    loop {
+        initial i = s;
+        initial cnt = 0;
+        while i < e;
+        local b = bs[i] else #outOfBounds -> 0;
+        cnt' = if !utf8_is_cont(b) { cnt + 1 } else { cnt };
+        i' = i + 1;
+    }.cnt
+};
+
+// Normalizes CRLF (`\r\n`) and lone CR (`\r`) to LF (`\n`) in a single O(N) pass.
+normalize_newlines_u8(bs: [int]) -> [int] = loop {
+    initial i = 0;
+    initial out = [];
+    while i < bs.len;
+    local b = bs[i] else #outOfBounds -> 0;
+    local is_cr = b == 13;
+    local next_is_lf = is_cr && i + 1 < bs.len && (bs[i + 1] else #outOfBounds -> 0) == 10;
+    out' = out.push(if is_cr { 10 } else { b });
+    i' = if next_is_lf { i + 2 } else { i + 1 };
+}.out;
+
+// --- O(log L) LineIndex & Immutable SourceMap ---
+
+struct LineCol {
+    line: int,
+    col: int,
+}
+
+struct LineIndex {
+    local _tag: #lineIndex = #lineIndex,
+    line_starts: [int],
+    byte_len: int,
+}
+
+// Builds a flat line-start offset table in a single O(N) pass.
+line_index_build(bs: [int]) -> LineIndex = {
+    local starts = loop {
+        initial i = 0;
+        initial acc = [0];
+        while i < bs.len;
+        local b = bs[i] else #outOfBounds -> 0;
+        acc' = if b == 10 { acc.push(i + 1) } else { acc };
+        i' = i + 1;
+    }.acc;
+    LineIndex(line_starts: starts, byte_len: bs.len)
+};
+
+line_index_line_count(idx: LineIndex) -> int = idx.line_starts.len;
+
+// Locates 0-based `LineNo` containing byte `offset` in O(log L) binary search.
+line_index_line_at(idx: LineIndex, offset: int) -> LineNo = {
+    local clamped = clamp(offset, 0, idx.byte_len);
+    local n = idx.line_starts.len;
+    if n <= 1 {
+        line_no(0)
+    } else {
+        local pos = loop {
+            initial lo = 0;
+            initial hi = n - 1;
+            while lo < hi;
+            local mid = (lo + hi + 1) div 2;
+            local start_m = idx.line_starts[mid] else #outOfBounds -> idx.byte_len + 1;
+            lo' = if start_m <= clamped { mid } else { lo };
+            hi' = if start_m <= clamped { hi } else { mid - 1 };
+        }.lo;
+        line_no(pos)
+    }
+};
+
+// Returns 1-based `(line, col)` where `col` counts UTF-8 scalar values from line start.
+line_index_col_at(idx: LineIndex, bs: [int], offset: int) -> LineCol = {
+    local li = line_no_raw(line_index_line_at(idx, offset));
+    local line_start = idx.line_starts[li] else #outOfBounds -> 0;
+    local clamped = clamp(offset, line_start, bs.len);
+    local col = utf8_scalar_count_range(bs, line_start, clamped) + 1;
+    LineCol(line: li + 1, col: col)
+};
+
+// Returns byte range `[start, end)` of 0-based line `li` excluding trailing LF.
+line_index_line_range(idx: LineIndex, bs: [int], li: int) -> (int, int) =
+    if li < 0 || li >= idx.line_starts.len {
+        (0, 0)
+    } else {
+        local lo = idx.line_starts[li] else #outOfBounds -> 0;
+        local raw_hi = if li + 1 < idx.line_starts.len {
+            idx.line_starts[li + 1] else #outOfBounds -> idx.byte_len
+        } else {
+            idx.byte_len
+        };
+        local hi = if raw_hi > lo && (bs[raw_hi - 1] else #outOfBounds -> 0) == 10 {
+            raw_hi - 1
+        } else {
+            raw_hi
+        };
+        (lo, hi)
+    };
+
+struct SourceFile {
+    id: FileId,
+    name: Utf8String,
+    content: [int],
+    lines: LineIndex,
+}
+
+struct SourceMap {
+    local _tag: #sourceMap = #sourceMap,
+    files: [SourceFile],
+}
+
+source_map_new() -> SourceMap = SourceMap(files: []);
+source_map_len(sm: SourceMap) -> int = sm.files.len;
+
+source_map_add(sm: SourceMap, name: Utf8String, content: [int]) -> (SourceMap, FileId) = {
+    local fid = file_id(sm.files.len);
+    local sf = SourceFile(
+        id: fid,
+        name: name,
+        content: content,
+        lines: line_index_build(content),
+    );
+    (sm with { files = sm.files.push(sf) }, fid)
+};
+
+source_map_get(sm: SourceMap, fid: FileId) -> SourceFile | #outOfBounds = {
+    local i = file_id_raw(fid);
+    if i < 0 || i >= sm.files.len {
+        #outOfBounds
+    } else {
+        sm.files[i]
+    }
+};
+
+source_map_line_col(sm: SourceMap, fid: FileId, pos: BytePos) -> LineCol | #outOfBounds =
+    match source_map_get(sm, fid) {
+        #outOfBounds -> #outOfBounds,
+        sf -> line_index_col_at(sf.lines, sf.content, byte_pos_raw(pos)),
+    };
+
+source_map_span_bytes(sm: SourceMap, sp: Span) -> [int] | #outOfBounds =
+    match source_map_get(sm, sp.file) {
+        #outOfBounds -> #outOfBounds,
+        sf -> {
+            local s = clamp(byte_pos_raw(sp.start), 0, sf.content.len);
+            local e = clamp(byte_pos_raw(sp.end), s, sf.content.len);
+            sf.content.slice(s, e)
+        },
+    };
