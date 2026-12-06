@@ -14,6 +14,7 @@ mod classify_targets;
 /// C11/C++11 `_Static_assert` and explicit-padding declaration emitter plus BLAKE3 digests.
 pub mod emit;
 mod emit_decl;
+mod emit_declarator;
 /// Fail-closed layout and ABI error definitions.
 pub mod error;
 /// Strictly iterative `O(V + E)` C11/C++11 struct/union/enum/array layout solver.

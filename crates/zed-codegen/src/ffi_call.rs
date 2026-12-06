@@ -25,6 +25,8 @@ mod seal_paths;
 /// Zero-`#ifdef` `variants = "..."` target-directory resolver and interface parity checker.
 pub mod variants;
 
+pub use object::{Architecture as ElfArchitecture, Endianness as ElfEndianness};
+
 pub use elf_note::{
     NATIVE_NOTE_FLAG_STRICT, NATIVE_NOTE_MAGIC, NATIVE_NOTE_OWNER, NATIVE_NOTE_SECTION,
     NATIVE_NOTE_TYPE, NATIVE_NOTE_VERSION, NativeNotePayload, build_native_note_elf_object,

@@ -210,7 +210,8 @@ fn p0_2_valid_c11_cpp11_declarators_pack_pragmas_and_alignas() -> TestRes {
     let c11_decl = emit_c_type_decl(&arena, &c11, complex)?;
     assert!(c11_decl.contains("#pragma pack(push, 1)"));
     assert!(c11_decl.contains("#pragma pack(pop)"));
-    assert!(c11_decl.contains("_Alignas(32) uint8_t bytes[4096];"));
+    assert!(c11_decl.contains("uint8_t bytes[4096];"));
+    assert!(c11_decl.contains("_Alignas(32) uint8_t _align_storage[4128];"));
     assert!(c11_decl.contains("double (*cb)(int32_t, const uint8_t *);"));
     assert!(c11_decl.contains("_Alignas(16) uint8_t (*row)[4];"));
 
@@ -226,16 +227,18 @@ fn p0_2_valid_c11_cpp11_declarators_pack_pragmas_and_alignas() -> TestRes {
 
     let c11_u = emit_c_type_decl(&arena, &c11, packed_union)?;
     assert!(c11_u.contains("#pragma pack(push, 2)"));
-    assert!(c11_u.contains("_Alignas(16) uint8_t raw[4];"));
+    assert!(c11_u.contains("uint8_t raw[4];"));
     assert!(c11_u.contains("_Alignas(16) double (*cb)(int32_t, const uint8_t *);"));
+    assert!(c11_u.contains("_Alignas(16) uint8_t _align_storage[16];"));
 
     let cpp_u = emit_c_type_decl(&arena, &cpp, packed_union)?;
     assert!(cpp_u.contains("union alignas(16) PackedU {"));
 
     let c11_tu = emit_c_type_decl(&arena, &c11, tagged)?;
     assert!(c11_tu.contains("#pragma pack(push, 1)"));
-    assert!(c11_tu.contains("_Alignas(8) uint8_t tag;"));
+    assert!(c11_tu.contains("uint8_t tag;"));
     assert!(c11_tu.contains("uint8_t buf[4];"));
+    assert!(c11_tu.contains("_Alignas(8) uint8_t _align_storage[8];"));
 
     let cpp_tu = emit_c_type_decl(&arena, &cpp, tagged)?;
     assert!(cpp_tu.contains("struct alignas(8) TaggedArr {"));
@@ -464,10 +467,9 @@ fn c_abi_edge_paths_unions_tagged_overflows_digests_and_c11_anchor() -> TestRes 
     );
     let c11_a = solve_all_layouts(&arena, CAbiTarget::SysVAmd64, AbiStandard::C11)?;
     let d_at = emit_c_type_decl(&arena, &c11_a, at_first)?;
-    assert!(d_at.contains("_Alignas(16) uint8_t _align_anchor[0];"));
-    assert!(d_at.contains("uint8_t _pad0[8];"));
+    assert!(d_at.contains("_Alignas(16) uint8_t _pad0[8];"));
     let d_bf = emit_c_type_decl(&arena, &c11_a, bf_first)?;
-    assert!(d_bf.contains("_Alignas(16) uint8_t _align_anchor[0];"));
+    assert!(d_bf.contains("_Alignas(16) uint8_t _align_storage[16];"));
     assert_eq!(c11_a.field_offset(at_first, 0), Some(8));
     assert_eq!(c11_a.check_addr_aligned(at_first, 0x1010), Some(true));
 
