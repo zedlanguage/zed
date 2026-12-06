@@ -192,9 +192,45 @@ Every live patch emits an immutable `LivePatchReport` (consumable by the LSP, ID
 
 ---
 
-## 5. Summary of Formal Guarantees
+## 5. LSP Server Live-Evolution Integration & REPL Inverse-Futamura Integration
+
+### 5.1 Live-Evolving LSP Server Protocol (`zed/tooling/lsp_core/live_evolve.zed`)
+
+The self-hosted LSP server (`R9-01a`) integrates directly with `LiveCodeTable` and `LivePatchEngine` so that editing source in an IDE or editor transparently evolves attached running binaries with zero full relink (`lld_invocations == 0`):
+
+1. **Incremental Edit-to-Patch Dispatch (`textDocument/didChange` -> `zed/livePatch`):**
+   - When an attached live process session is active (`LivePatchCap` granted), every `didChange` edit feeds directly through the reactive 3-checkpoint pipeline (Section 2.2):
+     - *Alpha-equivalent edit:* early cutoff (`0` recompiles, `0` slot swaps, `0` runtime pause).
+     - *Body-only edit:* compiles and swaps **only** the edited function into a fresh W^X `UnitImage` atom / `FnSlotId` in $O(|f|)$ (independent of workspace size $N$), schedules epoch reclamation of the superseded code page, runs `ReconcileState` (preserving `Clean` values in $O(1)$), and executes the deterministic 4-tier stack patch ladder (`Tier 0..3`).
+     - *Interface/layout edit:* computes the minimal reverse-dependency dirty cone, invalidates dependent `PeSpecialize`/`RetainedPort` entries, applies `MigratePlan` for schema-compatible records, and fails closed to clean rewind on incompatible layout changes.
+2. **Dynamic Live-Evolution JSON-RPC Methods:**
+   - `zed/livePatch`: explicitly trigger or dry-run a live patch against an attached runtime, returning a structured RFC-8259 JSON `zed/livePatchReport` notification (recompiled vs. early-cutoff counts, chosen recovery tier per thread, reused vs. Perceus-dropped values, retired code pages, `duplicated_external_writes == 0`).
+   - `zed/liveAddFn` / `zed/liveRemoveFn`: dynamically add a brand-new function slot or tombstone an obsolete function in the running process.
+   - `zed/liveStatus`: inspect active `FnSlotId`s, versions, execution tiers (`InterpretedZir` vs. `NativeCodePage`), active epochs, and retired code-page counts.
+   - **Live Hover & Inlay Telemetry:** `lsp_handlers` exposes per-function execution tier, live slot version, last recovery tier (`Tier 0..3`), and early-cutoff reuse statistics in hover cards and inlay hints.
+
+### 5.2 Inverse-Futamura Interactive REPL (`zed/tooling/repl/futamura.zed`)
+
+The self-hosted REPL and single-file script runner (`R9-01b`) executes directly atop the four-mode inverse-Futamura engine (Section 1):
+
+1. **Adaptive Tiered Execution (`:mode auto`, default):**
+   - One-shot expressions and cold interactive definitions run immediately via **`interpret_source`** (`M1`: `src -> compile_zir -> eval_zir`, zero native codegen latency).
+   - Repeatedly called functions and hot loops accumulate invocation counts and automatically promote to W^X native execution via **`compile_zir_to_native`** (`M4`) once they reach the profile-calibrated break-even threshold $N_{\text{jit}}^*$ (`#tiny` / `#balanced` / `#throughput` / `#playground`), with exact semantic continuity across promotion.
+2. **Explicit Four-Mode & ZIR Inspection Commands:**
+   - `:mode auto | interp | jit` — switch between adaptive inverse-Futamura tiering, forced ZIR interpretation (`M1`/`M3`), and immediate W^X native code splicing (`M2`/`M4`).
+   - `:zir <expr_or_fn>` — invoke `compile_source_to_zir` (`M2`) to produce and inspect the canonical α-hashed verified `ZirModule`.
+   - `:eval-zir <slot_or_hash>` — invoke `interpret_zir` (`M3`) directly on a compiled, deserialized, or partially-evaluated `ZirModule`.
+   - `:compile-zir <slot_or_hash>` — invoke `compile_zir_to_native` (`M4`) to splice a `ZirModule` into executable native code pages and run it.
+   - `:parity <expr>` — execute all four modes (`interpret_source == interpret_zir == compile_zir_to_native == compile_source_to_native`) and verify bit-exact agreement with `live_objects() == 0`.
+   - **Live Redefinition & Rollback (`:redef` / `:undo`):** Redefining a REPL function updates its `FnSlotId` via `live_replace_fn` and runs `ReconcileState` (preserving unrelated `Clean` session bindings in $O(1)$ while Perceus-dropping stale values and superseded code pages); `:undo` restores the previous slot version cleanly.
+3. **Explicit Capability Gating:** Dynamic evaluation and live splicing in the REPL require `EvalCap` and `LivePatchCap` bits in the session capability mask; scripts lacking those grants fail closed with `#capDenied`.
+
+---
+
+## 6. Summary of Formal Guarantees
 
 1. **Zero Semantic Drift:** `interpret_source == interpret_zir == compile_zir_to_native == compile_source_to_native == AOT ELF` across all values, floats, failure atoms, and traces.
 2. **Minimal Reactive Recompilation:** Editing one function's body recompiles and swaps **only that 1 function** ($O(|f|)$, $O(1)$ in total program size $N$) and drops its superseded code page once its epoch drains.
 3. **Zero-Leak Runtime Evolution:** Unchanged values stay pinned in place in $O(1)$; changed values cut off on content equality; obsolete values, closures, handles, and code pages are deterministically released via Perceus `DropQueue` and epoch reclamation (`live_objects() == reachable_new`).
 4. **Sound Stack Recovery:** Cooperative Perceus safepoints + the 4-tier heuristic ladder guarantee either safe in-place OSR (`Tier 1`), leak-free pure rewind-and-replay with $O(1)$ memo reuse (`Tier 2`), or zero-duplication deferred/checkpointed transition across irreversible I/O (`Tier 3`).
+5. **First-Class Tooling Integration:** The LSP server live-evolves running binaries on every edit with zero LLD relinks, and the REPL exposes all four inverse-Futamura modes with adaptive zero-latency interpretation and hot native promotion.
