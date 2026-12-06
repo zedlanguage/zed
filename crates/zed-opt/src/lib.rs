@@ -52,6 +52,8 @@ pub mod strategy;
 pub mod stream_fuse;
 /// Canonical symbolic expression algebra, graded-lex polynomial normalization, differentiation, and Boolean normal forms (`R6-02b/sym-expr`).
 pub mod symbolic;
+/// Loop & SLP auto-vectorization, EVL predicated tails, 3-region boundary-unswitched tiling, `FastDiv`, single-branch unsigned bounds, and affine register tiling (`R7-02b/simd-vec`).
+pub mod vectorize;
 
 pub use ad_opt::{
     AdOptConfig, AdOptError, AdOptResult, AdOptStats, HvpConfig, HvpResult, RevolveAction,
@@ -154,6 +156,14 @@ pub use symbolic::{
     SymRewriteTrace, SymTransformResult, WorkBudget, ZirSymBundle, anf, cnf, collect, derivative,
     dnf, domain_excludes_zero, domain_proves_nonzero, expand, from_zir_region, nnf, simplify,
     to_zir_region,
+};
+pub use vectorize::{
+    BoundsCheckPlan, FastDivPlan, LoopVecPlan, LoopVecRejectReason, REGISTER_TILE_DOMAIN,
+    RegisterTilePlan, RejectedLoopEntry, SLP_PLAN_DOMAIN, SimdElemKind, SimdIsaKind,
+    SimdTargetSpec, SlpPack, SlpPackOp, SlpPackPlan, TailMode, UnswitchedLoopRegions,
+    VECTORIZE_PLAN_DOMAIN, VecError, VecProofBasis, VectorizedLoopEntry, classify_bounds_check,
+    classify_bounds_check_dynamic, plan_module_loop_vectorization, plan_module_slp_packs,
+    plan_register_tile, tile_middle_unswitch_boundaries,
 };
 
 use thiserror::Error;

@@ -80,6 +80,8 @@ pub mod rt_shims;
 pub mod rt_symbols;
 #[cfg(test)]
 mod rt_unit_tests;
+/// Native Cranelift SIMD, EVL/masked-tail, 3-region stencil, `FastDiv`, and single-branch unsigned bounds lowering (`R7-02b/simd-vec`).
+pub mod simd;
 mod ssa_coll;
 pub mod ssa_ctrl;
 mod ssa_ctrl_branch;
@@ -439,4 +441,29 @@ pub fn emit_object(graph: &ZirGraph, opt: OptLevel) -> Result<Vec<u8>, CodegenEr
     let mut module = ObjectModule::new(builder);
     let _func_id = lower_root_i64(&mut module, graph, false)?;
     module.finish().emit().map_err(backend_err)
+}
+
+/// Invokes a finalized [`simd::CompiledSimdKernel`] entrypoint under the uniform
+/// 6-register C-ABI signature `extern "C" fn(*const u8, *const u8, *mut u8, *mut u8, i64, i64) -> i64`.
+pub(crate) fn invoke_simd_jit_6(
+    kernel: &simd::CompiledSimdKernel,
+    in0: *const u8,
+    in1: *const u8,
+    out0: *mut u8,
+    out1: *mut u8,
+    arg0: i64,
+    arg1: i64,
+) -> i64 {
+    #[expect(
+        unsafe_code,
+        reason = "Cranelift JIT returns a finalized function pointer matching init_simd_sig"
+    )]
+    // SAFETY: `kernel` owns the live `JITModule` whose entrypoint was lowered via `init_simd_sig`
+    // (`extern "C" fn(*const u8, *const u8, *mut u8, *mut u8, i64, i64) -> i64`); callers in
+    // `simd::exec` validate op variant, slice lengths, and non-aliasing borrows before invoking.
+    unsafe {
+        let entry: extern "C" fn(*const u8, *const u8, *mut u8, *mut u8, i64, i64) -> i64 =
+            std::mem::transmute(kernel.entry_ptr());
+        entry(in0, in1, out0, out1, arg0, arg1)
+    }
 }
