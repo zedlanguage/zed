@@ -145,6 +145,19 @@ fn write_edge_fact(out: &mut String, fact: &EdgeFact, interner: &Interner) {
         CostHint::Bounded { work, alloc_bytes } => {
             let _ = write!(out, "(bounded {work} {alloc_bytes})");
         }
+        CostHint::WorkSpan {
+            work_lb,
+            work_ub,
+            depth_ub,
+            alloc_bytes_ub,
+            super_constant,
+        } => {
+            let sc = u8::from(super_constant);
+            let _ = write!(
+                out,
+                "(work-span {work_lb} {work_ub} {depth_ub} {alloc_bytes_ub} {sc})"
+            );
+        }
     }
     out.push(')');
     if let Some(addr) = fact.fact_addr {

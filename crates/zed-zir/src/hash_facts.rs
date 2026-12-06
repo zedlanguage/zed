@@ -172,6 +172,19 @@ pub fn hash_edge_fact(
             h.write_u64(work);
             h.write_u64(alloc_bytes);
         }),
+        CostHint::WorkSpan {
+            work_lb,
+            work_ub,
+            depth_ub,
+            alloc_bytes_ub,
+            super_constant,
+        } => h.write_variant(5, |h| {
+            h.write_u64(work_lb);
+            h.write_u64(work_ub);
+            h.write_u64(depth_ub);
+            h.write_u64(alloc_bytes_ub);
+            h.write_bool(super_constant);
+        }),
     }
     h.write_option(fact.fact_addr.as_ref(), |h, addr| h.write_digest(addr.0));
 }

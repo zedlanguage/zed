@@ -19,26 +19,25 @@ use crate::keypath_text::parse_keypaths_body;
 use crate::remap_text::parse_remaps_body;
 use crate::validate::validate_module;
 
+fn expect_head(lex: &mut TextLexer<'_>, kw: &str) -> Result<(), CodecError> {
+    lex.expect_lparen()?;
+    lex.expect_kw(kw)
+}
+
 pub(crate) fn decode_text_impl(
     input: &str,
     interner: &mut Interner,
 ) -> Result<ZirModule, CodecError> {
     let mut lex = TextLexer::new(input);
     let mut module = ZirModule::new();
-
-    lex.expect_lparen()?;
-    lex.expect_kw("zir-module")?;
-
-    lex.expect_lparen()?;
-    lex.expect_kw("version")?;
+    expect_head(&mut lex, "zir-module")?;
+    expect_head(&mut lex, "version")?;
     let ver = lex.parse_u32()?;
     if ver != TEXT_FORMAT_VERSION {
         return Err(lex.err(format!("unsupported text format version {ver}")));
     }
     lex.expect_rparen()?;
-
-    lex.expect_lparen()?;
-    lex.expect_kw("entry")?;
+    expect_head(&mut lex, "entry")?;
     let entry_tok = lex.next_atom()?;
     if entry_tok != "none" {
         let raw = entry_tok
@@ -89,8 +88,7 @@ fn parse_consts_section(
     module: &mut ZirModule,
     interner: &mut Interner,
 ) -> Result<(), CodecError> {
-    lex.expect_lparen()?;
-    lex.expect_kw("consts")?;
+    expect_head(lex, "consts")?;
     let mut expected = 0u32;
     while !lex.peek_rparen() {
         lex.expect_lparen()?;
@@ -111,8 +109,7 @@ fn parse_values_section(
     module: &mut ZirModule,
     interner: &mut Interner,
 ) -> Result<(), CodecError> {
-    lex.expect_lparen()?;
-    lex.expect_kw("values")?;
+    expect_head(lex, "values")?;
     let mut expected = 0u32;
     while !lex.peek_rparen() {
         lex.expect_lparen()?;
@@ -120,30 +117,23 @@ fn parse_values_section(
         if got != expected {
             return Err(lex.err(format!("expected value id v{expected}, got v{got}")));
         }
-        lex.expect_lparen()?;
-        lex.expect_kw("region")?;
+        expect_head(lex, "region")?;
         let region = RegionId(lex.parse_prefixed_id('r')?);
         lex.expect_rparen()?;
-
-        lex.expect_lparen()?;
-        lex.expect_kw("origin")?;
+        expect_head(lex, "origin")?;
         let origin = match lex.next_atom()? {
-            "param" => {
-                let r = RegionId(lex.parse_prefixed_id('r')?);
-                let index = lex.parse_u32()?;
-                ValueOrigin::RegionParam { region: r, index }
-            }
-            "output" => {
-                let n = NodeId(lex.parse_prefixed_id('n')?);
-                let index = lex.parse_u32()?;
-                ValueOrigin::NodeOutput { node: n, index }
-            }
+            "param" => ValueOrigin::RegionParam {
+                region: RegionId(lex.parse_prefixed_id('r')?),
+                index: lex.parse_u32()?,
+            },
+            "output" => ValueOrigin::NodeOutput {
+                node: NodeId(lex.parse_prefixed_id('n')?),
+                index: lex.parse_u32()?,
+            },
             other => return Err(lex.err(format!("unknown value origin `{other}`"))),
         };
         lex.expect_rparen()?;
-
-        lex.expect_lparen()?;
-        lex.expect_kw("name")?;
+        expect_head(lex, "name")?;
         let name = if lex.peek_byte() == Some(b'"') {
             let s = lex.next_string()?;
             Some(interner.intern(&s))
@@ -152,7 +142,6 @@ fn parse_values_section(
             None
         };
         lex.expect_rparen()?;
-
         let fact = parse_edge_fact(lex, interner)?;
         lex.expect_rparen()?;
         module.values.push(ValueDef {
@@ -170,8 +159,7 @@ fn parse_edge_fact(
     lex: &mut TextLexer<'_>,
     interner: &mut Interner,
 ) -> Result<EdgeFact, CodecError> {
-    lex.expect_lparen()?;
-    lex.expect_kw("fact")?;
+    expect_head(lex, "fact")?;
     let mut fact = EdgeFact::unknown();
     while !lex.peek_rparen() {
         lex.expect_lparen()?;
@@ -213,14 +201,16 @@ fn parse_domain_body(lex: &mut TextLexer<'_>) -> Result<DomainSummary, CodecErro
         lex.expect_lparen()?;
         match lex.next_atom()? {
             "interval" => {
-                let lo = parse_opt_int(lex)?;
-                let hi = parse_opt_int(lex)?;
-                dom.interval = Some(IntInterval { lo, hi });
+                dom.interval = Some(IntInterval {
+                    lo: parse_opt_int(lex)?,
+                    hi: parse_opt_int(lex)?,
+                })
             }
             "congruence" => {
-                let rem = lex.parse_int()?;
-                let modulus = lex.parse_int()?;
-                dom.congruence = Some(Congruence { rem, modulus });
+                dom.congruence = Some(Congruence {
+                    rem: lex.parse_int()?,
+                    modulus: lex.parse_int()?,
+                })
             }
             "set" => {
                 let mut items = Vec::new();
@@ -237,20 +227,17 @@ fn parse_domain_body(lex: &mut TextLexer<'_>) -> Result<DomainSummary, CodecErro
 }
 
 fn parse_opt_int(lex: &mut TextLexer<'_>) -> Result<Option<zed_num::Int>, CodecError> {
-    let tok = lex.next_atom()?;
-    if tok == "none" {
-        Ok(None)
-    } else {
-        parse_int_str(tok)
+    match lex.next_atom()? {
+        "none" => Ok(None),
+        tok => parse_int_str(tok)
             .map(Some)
-            .ok_or_else(|| lex.err(format!("invalid interval bound `{tok}`")))
+            .ok_or_else(|| lex.err(format!("invalid bound `{tok}`"))),
     }
 }
 
 fn parse_alias(lex: &mut TextLexer<'_>) -> Result<AliasClass, CodecError> {
     if lex.peek_lparen() {
-        lex.expect_lparen()?;
-        lex.expect_kw("region")?;
+        expect_head(lex, "region")?;
         let rid = RegionId(lex.parse_prefixed_id('r')?);
         lex.expect_rparen()?;
         return Ok(AliasClass::Region(rid));
@@ -269,10 +256,25 @@ fn parse_cost(lex: &mut TextLexer<'_>) -> Result<CostHint, CodecError> {
         lex.expect_lparen()?;
         let hint = match lex.next_atom()? {
             "const" => CostHint::Constant(lex.parse_u64()?),
-            "bounded" => {
-                let work = lex.parse_u64()?;
-                let alloc_bytes = lex.parse_u64()?;
-                CostHint::Bounded { work, alloc_bytes }
+            "bounded" => CostHint::Bounded {
+                work: lex.parse_u64()?,
+                alloc_bytes: lex.parse_u64()?,
+            },
+            "work-span" => {
+                let mut vs = [0u64; 5];
+                for v in &mut vs {
+                    *v = lex.parse_u64()?;
+                }
+                if vs[0] > vs[1] || vs[2] > vs[1] || vs[4] > 1 {
+                    return Err(lex.err("invalid work-span cost hint"));
+                }
+                CostHint::WorkSpan {
+                    work_lb: vs[0],
+                    work_ub: vs[1],
+                    depth_ub: vs[2],
+                    alloc_bytes_ub: vs[3],
+                    super_constant: vs[4] == 1,
+                }
             }
             other => return Err(lex.err(format!("unknown cost hint `{other}`"))),
         };
@@ -423,8 +425,7 @@ fn finish_rparen_frame(
         }
         TypeFrame::FnParams(params) => {
             lex.expect_rparen()?;
-            lex.expect_lparen()?;
-            lex.expect_kw("results")?;
+            expect_head(lex, "results")?;
             stack.push(TypeFrame::FnResults {
                 params,
                 results: Vec::new(),
@@ -487,8 +488,7 @@ fn parse_one_type_step(
         "union" => TypeFrame::Union(Vec::new()),
         "record" => TypeFrame::Record(Vec::new()),
         "fn" => {
-            lex.expect_lparen()?;
-            lex.expect_kw("params")?;
+            expect_head(lex, "params")?;
             TypeFrame::FnParams(Vec::new())
         }
         other => return Err(lex.err(format!("unknown compound type `{other}`"))),

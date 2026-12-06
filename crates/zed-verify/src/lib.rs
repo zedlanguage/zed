@@ -16,6 +16,7 @@ mod cert_error;
 mod cert_replay;
 mod cert_validate;
 mod codec;
+pub mod cost_cert;
 mod domain_fact;
 mod domain_fact_problems;
 mod farkas;
@@ -73,6 +74,15 @@ pub use cert_replay::{
     verify_combined_trace,
 };
 pub use cert_validate::{replay_linear_witnesses, validate_verify_cert, verify_linear_witness};
+pub use cost_cert::{
+    COST_CERT_HASH_TAG, CostBoundsSummary, CostCert, CostCertError, CostClaim, CostClaimKind,
+    CostExpr, CostMonomial, CostTerm, CostVerifyReport, ExpFactor, KIND_COST_CERT, MAX_COST_TERMS,
+    MAX_EXP_BASE_BITS, MAX_EXP_POWER, MAX_LOG_EXP, MAX_MONO_FACTORS, MAX_POLY_EXP,
+    MAX_REASON_BYTES, MemoryContract, SizeVar, check_claim_dominates_zero_alloc,
+    cost_at_most_dominates, cost_big_o_dominates, cost_cert_digest, cost_little_o_dominates,
+    decode_cost_cert, encode_cost_cert, monomial_big_o_dominates, monomial_little_o_dominates,
+    verify_cost_cert, verify_cost_cert_with_subject,
+};
 pub use domain_fact::{proved_nonzero_int_value, proved_positive_int_value, sound_int_bounds};
 pub use farkas::{FarkasConclusion, FarkasError, check_farkas_structure, verify_farkas};
 pub use fptaylor::{

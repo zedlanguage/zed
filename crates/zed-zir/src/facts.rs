@@ -274,6 +274,20 @@ pub enum CostHint {
         /// Heap allocation upper bound in bytes.
         alloc_bytes: u64,
     },
+    /// Proved `(W_lb, W_ub, D_ub)` work/span bounds and heap allocation ceiling
+    /// published for fork-quantum (`>= tau_fork`) planning (`R6-03/cost-plan`).
+    WorkSpan {
+        /// Proved lower bound on abstract CPU work units (`W_lb <= W_ub`).
+        work_lb: u64,
+        /// Proved upper bound on abstract CPU work units (`W_ub`).
+        work_ub: u64,
+        /// Proved upper bound on critical-path span/depth (`D_ub`).
+        depth_ub: u64,
+        /// Proved upper bound on heap allocation in bytes (`0` for `@noalloc`).
+        alloc_bytes_ub: u64,
+        /// `true` when symbolic work grows super-constantly (`O(n)`, `O(n log n)`, ...).
+        super_constant: bool,
+    },
 }
 
 /// Content-addressed BLAKE3 digest referencing an independently verifiable proof/fact record.

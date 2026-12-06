@@ -256,6 +256,27 @@ fn read_cost_hint(r: &mut BinReader<'_>) -> Result<CostHint, CodecError> {
             work: r.read_u64()?,
             alloc_bytes: r.read_u64()?,
         }),
+        5 => {
+            let work_lb = r.read_u64()?;
+            let work_ub = r.read_u64()?;
+            let depth_ub = r.read_u64()?;
+            let alloc_bytes_ub = r.read_u64()?;
+            let super_constant = r.read_bool()?;
+            if work_lb > work_ub || depth_ub > work_ub {
+                return Err(CodecError::UnknownTag {
+                    offset: cost_off,
+                    what: "cost work_lb/depth_ub > work_ub",
+                    tag: 5,
+                });
+            }
+            Ok(CostHint::WorkSpan {
+                work_lb,
+                work_ub,
+                depth_ub,
+                alloc_bytes_ub,
+                super_constant,
+            })
+        }
         tag => Err(CodecError::UnknownTag {
             offset: cost_off,
             what: "cost",

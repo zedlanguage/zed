@@ -22,6 +22,7 @@ mod coll_seq;
 pub mod compat;
 pub mod cone;
 mod cone_walk;
+pub mod cost_check;
 pub mod descent;
 pub mod diag;
 pub mod diag_constraints;
@@ -458,9 +459,7 @@ pub(crate) fn seed_prelude_func(
     );
 }
 
-/// End-to-end pure convenience pipeline: parses `source`, resolves names against
-/// the standard Zed prelude, and runs [`check_unit`], returning all three
-/// immutable outputs.
+/// Parses, resolves, and checks `source` against the standard Zed prelude.
 #[must_use]
 pub fn check_module_source(
     file: FileId,
@@ -470,7 +469,7 @@ pub fn check_module_source(
     check_module_source_with_config(file, source, interner, CheckConfig::default())
 }
 
-/// End-to-end pure convenience pipeline with explicit [`CheckConfig`].
+/// Parses, resolves, and checks `source` with explicit [`CheckConfig`].
 #[must_use]
 pub fn check_module_source_with_config(
     file: FileId,
@@ -490,11 +489,7 @@ pub fn check_module_source_with_config(
         config,
     );
     resolved.errors.retain(|err| {
-        !matches!(
-            err,
-            ResolveError::UnresolvedName { span, .. }
-                if typed.resolved_builtin_spans.contains(span)
-        )
+        !matches!(err, ResolveError::UnresolvedName { span, .. } if typed.resolved_builtin_spans.contains(span))
     });
     (parsed, resolved, typed)
 }

@@ -326,6 +326,20 @@ fn write_edge_fact(out: &mut Vec<u8>, fact: &EdgeFact, syms: &SymEncoder) {
             write_u64(out, work);
             write_u64(out, alloc_bytes);
         }
+        CostHint::WorkSpan {
+            work_lb,
+            work_ub,
+            depth_ub,
+            alloc_bytes_ub,
+            super_constant,
+        } => {
+            out.push(5);
+            write_u64(out, work_lb);
+            write_u64(out, work_ub);
+            write_u64(out, depth_ub);
+            write_u64(out, alloc_bytes_ub);
+            out.push(u8::from(super_constant));
+        }
     }
     match fact.fact_addr {
         None => out.push(0),
