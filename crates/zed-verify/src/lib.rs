@@ -30,6 +30,7 @@ pub mod proof_replay;
 pub mod rec_fuse_check;
 pub mod reuse_check;
 pub mod stream_fuse_check;
+pub mod tactics;
 pub mod termination;
 mod termination_check;
 mod termination_codec;
@@ -150,6 +151,14 @@ pub use stream_fuse_check::{
     StreamFuseStep, StreamFuseStepKind, compute_stream_fuse_cert_digest,
     compute_stream_fuse_step_digest, decode_stream_fuse_cert, encode_stream_fuse_cert,
     verify_stream_fuse_cert,
+};
+pub use tactics::{
+    BILINEAR_CATALOG_PACKAGE, BilinearCatalogError, BilinearCatalogKind, KernelOmegaOutcome,
+    OmegaRefusal, OmegaVerdict, OmegaWorkBudget, all_bilinear_catalog_certs, bilinear_catalog_cert,
+    build_bilinear_catalog_proof_artifact, de_groote_quat_8mul_cert, eval_bilinear_cert_exact,
+    gauss_complex_3mul_cert, karatsuba_2limb_cert, prove_omega_contradiction,
+    prove_presburger_linear, prove_presburger_with_kernel, strassen_winograd_2x2_cert,
+    toom_cook_3way_cert, verify_bilinear_catalog, verify_integer_assignment,
 };
 pub use termination::{
     AffineMeasure, CombinatorSiteWitness, ExternalCalleeObligation, FixHeightWitness,

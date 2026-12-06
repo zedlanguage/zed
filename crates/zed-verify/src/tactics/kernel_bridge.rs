@@ -1,0 +1,259 @@
+//! Sealed [`ProofKernel`] bridge wrapping Omega/Presburger [`FarkasCert`]
+//! witnesses into verified [`ProofTerm::Domain`] / [`ProofTerm::Implies`]
+//! derivations (`R6-03/tactics-audit`).
+
+#![forbid(unsafe_code)]
+
+use zed_hash::FastHashMap;
+use zed_intern::SymId;
+use zed_num::Int;
+
+use crate::linear::{LinearIneq, LinearProblem, LinearTerm, VarDomain};
+use crate::proof_kernel::{
+    BinOp, LawContext, ProofError, ProofExpr, ProofKernel, ProofTerm, ProofVal, UnOp,
+};
+
+use super::omega::prove_presburger_linear;
+use super::types::{KernelOmegaOutcome, OmegaRefusal, OmegaVerdict, OmegaWorkBudget};
+
+#[derive(Clone, Debug)]
+struct LinForm {
+    coeffs: FastHashMap<u32, Int>,
+    constant: Int,
+}
+
+impl LinForm {
+    fn constant(c: Int) -> Self {
+        Self {
+            coeffs: FastHashMap::default(),
+            constant: c,
+        }
+    }
+
+    fn var(idx: u32) -> Self {
+        let mut coeffs = FastHashMap::default();
+        coeffs.insert(idx, Int::one());
+        Self {
+            coeffs,
+            constant: Int::zero(),
+        }
+    }
+
+    fn neg(&self) -> Self {
+        let mut coeffs =
+            FastHashMap::with_capacity_and_hasher(self.coeffs.len(), Default::default());
+        for (&v, c) in &self.coeffs {
+            coeffs.insert(v, c.neg());
+        }
+        Self {
+            coeffs,
+            constant: self.constant.neg(),
+        }
+    }
+
+    fn scale(&self, factor: &Int) -> Self {
+        if factor.is_zero() {
+            return Self::constant(Int::zero());
+        }
+        let mut coeffs =
+            FastHashMap::with_capacity_and_hasher(self.coeffs.len(), Default::default());
+        for (&v, c) in &self.coeffs {
+            coeffs.insert(v, c.mul(factor));
+        }
+        Self {
+            coeffs,
+            constant: self.constant.mul(factor),
+        }
+    }
+
+    fn add(&self, other: &Self) -> Self {
+        let mut coeffs = self.coeffs.clone();
+        for (&v, c) in &other.coeffs {
+            let next = match coeffs.get(&v) {
+                Some(prev) => prev.add(c),
+                None => c.clone(),
+            };
+            if next.is_zero() {
+                coeffs.remove(&v);
+            } else {
+                coeffs.insert(v, next);
+            }
+        }
+        Self {
+            coeffs,
+            constant: self.constant.add(&other.constant),
+        }
+    }
+
+    fn into_le_zero(self) -> LinearIneq {
+        let mut pairs: Vec<(u32, Int)> = self.coeffs.into_iter().collect();
+        pairs.sort_unstable_by_key(|(v, _)| *v);
+        LinearIneq {
+            terms: pairs
+                .into_iter()
+                .map(|(var, coeff)| LinearTerm { var, coeff })
+                .collect(),
+            bound: self.constant.neg(),
+        }
+    }
+
+    fn into_lt_zero(self) -> LinearIneq {
+        let mut row = self.into_le_zero();
+        row.bound = row.bound.sub(&Int::one());
+        row
+    }
+}
+
+fn extract_lin_form(expr: &ProofExpr, map: &FastHashMap<SymId, u32>) -> Option<LinForm> {
+    enum Op {
+        Add,
+        Sub,
+        Mul,
+    }
+    enum Task<'a> {
+        Visit(&'a ProofExpr),
+        Neg,
+        Bin(Op),
+    }
+    let mut tasks = vec![Task::Visit(expr)];
+    let mut vals: Vec<LinForm> = Vec::new();
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Visit(node) => match node {
+                ProofExpr::Val(ProofVal::Int(n)) => vals.push(LinForm::constant(n.clone())),
+                ProofExpr::Var(sym) => vals.push(LinForm::var(*map.get(sym)?)),
+                ProofExpr::Unary { op: UnOp::Neg, arg } => {
+                    tasks.push(Task::Neg);
+                    tasks.push(Task::Visit(arg));
+                }
+                ProofExpr::Binary { op, lhs, rhs } => {
+                    let bop = match op {
+                        BinOp::Add => Op::Add,
+                        BinOp::Sub => Op::Sub,
+                        BinOp::Mul => Op::Mul,
+                        _ => return None,
+                    };
+                    tasks.push(Task::Bin(bop));
+                    tasks.push(Task::Visit(rhs));
+                    tasks.push(Task::Visit(lhs));
+                }
+                _ => return None,
+            },
+            Task::Neg => {
+                let a = vals.pop()?;
+                vals.push(a.neg());
+            }
+            Task::Bin(op) => {
+                let b = vals.pop()?;
+                let a = vals.pop()?;
+                let res = match op {
+                    Op::Add => a.add(&b),
+                    Op::Sub => a.add(&b.neg()),
+                    Op::Mul if a.coeffs.is_empty() => b.scale(&a.constant),
+                    Op::Mul if b.coeffs.is_empty() => a.scale(&b.constant),
+                    Op::Mul => return None,
+                };
+                vals.push(res);
+            }
+        }
+    }
+    vals.pop()
+}
+
+fn expr_to_linear_rows(expr: &ProofExpr, map: &FastHashMap<SymId, u32>) -> Option<Vec<LinearIneq>> {
+    let ProofExpr::Binary { op, lhs, rhs } = expr else {
+        return None;
+    };
+    let diff = extract_lin_form(lhs, map)?.add(&extract_lin_form(rhs, map)?.neg());
+    match op {
+        BinOp::Le => Some(vec![diff.into_le_zero()]),
+        BinOp::Lt => Some(vec![diff.into_lt_zero()]),
+        BinOp::Ge => Some(vec![diff.neg().into_le_zero()]),
+        BinOp::Gt => Some(vec![diff.neg().into_lt_zero()]),
+        BinOp::Eq => Some(vec![diff.clone().into_le_zero(), diff.neg().into_le_zero()]),
+        _ => None,
+    }
+}
+
+/// Solves a linear integer implication `hyps[0] => ... => hyps[k-1] => goal`
+/// using the Omega/Presburger tactic and, on proof, produces a sealed
+/// [`crate::Theorem`] independently verified through [`ProofKernel::verify`].
+///
+/// # Errors
+/// Returns [`ProofError`] if variable mapping, linear extraction, or sealed
+/// [`ProofKernel::verify`] rejects the proposition.
+pub fn prove_presburger_with_kernel(
+    ctx: &LawContext,
+    var_map: &[SymId],
+    hyps: &[ProofExpr],
+    goal: &ProofExpr,
+    budget: OmegaWorkBudget,
+) -> Result<KernelOmegaOutcome, ProofError> {
+    let mut map = FastHashMap::with_capacity_and_hasher(var_map.len(), Default::default());
+    for (idx, &sym) in var_map.iter().enumerate() {
+        if map.insert(sym, idx as u32).is_some() {
+            return Err(ProofError::DomainInvalidVarMap);
+        }
+    }
+    let mut premises = Vec::new();
+    let mut dropped_hyp = false;
+    for hyp in hyps {
+        let mut stack = vec![hyp];
+        while let Some(node) = stack.pop() {
+            if let ProofExpr::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+            } = node
+            {
+                stack.push(rhs);
+                stack.push(lhs);
+                continue;
+            }
+            if let Some(rows) = expr_to_linear_rows(node, &map) {
+                premises.extend(rows);
+            } else {
+                dropped_hyp = true;
+            }
+        }
+    }
+    let goal_rows = expr_to_linear_rows(goal, &map).ok_or(ProofError::DomainGoalMismatch)?;
+    if goal_rows.len() != 1 {
+        return Err(ProofError::DomainGoalMismatch);
+    }
+    let problem = LinearProblem {
+        domains: vec![VarDomain::Int; var_map.len()],
+        premises,
+        goal: goal_rows.into_iter().next(),
+    };
+    match prove_presburger_linear(&problem, budget) {
+        OmegaVerdict::Proved { cert, .. } => {
+            let mut prop = goal.clone();
+            let mut term = ProofTerm::Domain {
+                var_map: var_map.to_vec(),
+                problem: Box::new(problem),
+                cert: cert.clone(),
+            };
+            for hyp in hyps.iter().rev() {
+                prop = ProofExpr::binary(BinOp::Implies, hyp.clone(), prop);
+                term = ProofTerm::Implies {
+                    assume: Box::new(hyp.clone()),
+                    then: Box::new(term),
+                };
+            }
+            let theorem = ProofKernel::verify(ctx, &prop, &term)?;
+            Ok(KernelOmegaOutcome::Proved {
+                theorem,
+                proof_term: term,
+                cert,
+            })
+        }
+        OmegaVerdict::Counterexample { .. } if dropped_hyp => Ok(KernelOmegaOutcome::Refused(
+            OmegaRefusal::UnresolvedIntegerShadow,
+        )),
+        OmegaVerdict::Counterexample { assignment } => {
+            Ok(KernelOmegaOutcome::Counterexample { assignment })
+        }
+        OmegaVerdict::Refused(refusal) => Ok(KernelOmegaOutcome::Refused(refusal)),
+    }
+}
