@@ -1,6 +1,8 @@
 //! Exact Perceus live-RC early-exit cleanup for tripped `@fuel(n)` `Theta`
 //! back-edges and intra-SCC recursive/mutual calls (`0` `unsafe`).
 
+#![forbid(unsafe_code)]
+
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_module::Module;
@@ -185,6 +187,14 @@ fn finish_early_exit<M: Module>(
         for _ in 0..count {
             emit_unconditional_dec_rc(fl, vid);
         }
+    }
+    let extra_words = fl.rc_ledger.extra_owned_words().to_vec();
+    for (wt, wp) in extra_words {
+        let dec = fl
+            .mctx
+            .clif
+            .declare_func_in_func(fl.mctx.rt.dec_rc, fl.builder.func);
+        fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
     }
     if let Some(pmask) = fl.restitute_mask {
         for &(vid, p_idx) in guarded_skipped {

@@ -1,9 +1,9 @@
 //! Ring-`R4` Round-9 (`R4-R9-W1`) end-to-end 4-way differential fuel regressions:
 //! 1. `R4-R9-U1`: PE-pruned mutual `@fuel(3)` SCC parity (`FuelSccPlan` carry-through
 //!    across Post-PE JIT and standalone AOT ELF when a dead branch hides the back-edge).
-//! 2. `R4-R9-U2`: Remaining four `is_callback_join_prim` ops (`Reindex`, `Join3`,
-//!    `JoinDiff`, `JoinNWay`) with bounded non-hanging post-trip sentinels and
-//!    `live_objects() == 0`.
+//! 2. `R4-R9-U2`: Remaining `is_callback_join_prim` ops (`Reindex`, `Join3`) plus
+//!    non-callback fueled collection ops (`JoinDiff`, `JoinNWay`, excluded from
+//!    `is_callback_join_prim`) verified for 4-way parity and `live_objects() == 0`.
 //! 3. `R4-R9-U3`: `@fuel(4)` self-recursive and mutually recursive `&&&` / `|||`
 //!    4-way differential parity and zero-leak cleanup.
 

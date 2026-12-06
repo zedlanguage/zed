@@ -1,10 +1,14 @@
 //! `O(V + sum |live|)` incremental Perceus RC ledger with region-exit undo log
 //! for fueled early-exit cleanup (`R4-R3-U4`, `0` `unsafe`).
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
+use cranelift_codegen::ir::Value;
 use zed_zir::{ModuleRcPlan, NodeId, NodeKind, OwnershipMode, RcOp, RegionId, ValueId, ZirModule};
 
+use crate::abi_map::SsaVal;
 use crate::tail_call::value_needs_rc;
 
 pub(crate) type SimulatedDrops = (Vec<(ValueId, u32)>, Vec<(ValueId, u32)>);
@@ -20,7 +24,8 @@ pub(crate) struct FuelRcLedger {
     owned: BTreeMap<ValueId, u32>,
     undo_log: Vec<(ValueId, u32)>,
     guarded_skipped: Vec<(ValueId, u32)>,
-    scopes: Vec<(usize, usize)>,
+    extra_owned_words: Vec<(Value, Value)>,
+    scopes: Vec<(usize, usize, usize)>,
 }
 
 impl FuelRcLedger {
@@ -34,8 +39,11 @@ impl FuelRcLedger {
 
     pub(crate) fn push_scope(&mut self) {
         if self.active {
-            self.scopes
-                .push((self.undo_log.len(), self.guarded_skipped.len()));
+            self.scopes.push((
+                self.undo_log.len(),
+                self.guarded_skipped.len(),
+                self.extra_owned_words.len(),
+            ));
         }
     }
 
@@ -43,7 +51,7 @@ impl FuelRcLedger {
         if !self.active {
             return;
         }
-        if let Some((u_len, g_len)) = self.scopes.pop() {
+        if let Some((u_len, g_len, w_len)) = self.scopes.pop() {
             while self.undo_log.len() > u_len {
                 if let Some((vid, prev)) = self.undo_log.pop() {
                     if prev == 0 {
@@ -54,7 +62,27 @@ impl FuelRcLedger {
                 }
             }
             self.guarded_skipped.truncate(g_len);
+            self.extra_owned_words.truncate(w_len);
         }
+    }
+
+    /// Tracks an owned 16-byte `Word` temporary outside the `ValueId` map (such
+    /// as completed `full_scan` `ParBool` branch results waiting for
+    /// `zed_rt_par_bool_combine_full_scan`), avoiding any `ValueId` aliasing
+    /// with forwarded outer parameters while guaranteeing early-exit cleanup.
+    pub(crate) fn track_owned_word(&mut self, val: SsaVal) {
+        if self.active
+            && let SsaVal::Word(wt, wp) = val
+        {
+            self.extra_owned_words.push((wt, wp));
+        }
+    }
+
+    /// Returns scoped owned `Word` temporaries live at an early `#fuelExhausted`
+    /// exit point.
+    #[must_use]
+    pub(crate) fn extra_owned_words(&self) -> &[(Value, Value)] {
+        &self.extra_owned_words
     }
 
     pub(crate) fn enter_region(&mut self, zir: &ZirModule, rc: &ModuleRcPlan, rid: RegionId) {
@@ -238,12 +266,22 @@ mod tests {
         let zir = b.finish();
         let rc = plan_module_rc(&zir)?;
 
+        let mut inactive = FuelRcLedger::new(false);
+        let dummy_word = SsaVal::Word(Value::from_u32(1), Value::from_u32(2));
+        inactive.push_scope();
+        inactive.track_owned_word(dummy_word);
+        assert!(inactive.extra_owned_words().is_empty());
+        inactive.pop_scope();
+
         let mut l = FuelRcLedger::new(true);
         l.pop_scope();
         l.enter_region(&zir, &rc, RegionId(99));
         l.before_node(&zir, &rc, body, NodeId(99), false);
         l.after_node(&zir, &rc, RegionId(99), lp_nid, false);
         l.enter_region(&zir, &rc, body);
+        l.track_owned_word(SsaVal::Unit);
+        l.track_owned_word(dummy_word);
+        assert_eq!(l.extra_owned_words().len(), 1);
         l.dec(ValueId(999));
         l.set_count(ps[0], 1);
         l.before_node(&zir, &rc, body, lp_nid, false);
@@ -252,6 +290,7 @@ mod tests {
         assert_eq!(live, vec![(lp_out, 1)]);
         l.pop_scope();
         assert!(l.owned.is_empty());
+        assert!(l.extra_owned_words().is_empty());
         Ok(())
     }
 }

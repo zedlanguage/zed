@@ -35,16 +35,20 @@ pub(super) fn emit_par_bool_full_scan<M: Module>(
         .unwrap_or(&[])
         .to_vec();
     let fwd_vals = fl.vals(inputs);
+    fl.rc_ledger.push_scope();
     let mut vals = Vec::with_capacity(br_ids.len());
     for &br in &br_ids {
         bind_region_params(fl, br, &fwd_vals);
         let res = lower_region(fl, br)?;
-        vals.push(res.first().copied().unwrap_or(SsaVal::Unit));
+        let val = res.first().copied().unwrap_or(SsaVal::Unit);
+        fl.rc_ledger.track_owned_word(val);
+        vals.push(val);
     }
     if out_repr == ValRepr::UnboxedBool
         && vals.iter().all(|v| matches!(v, SsaVal::Bool(_)))
         && let Some(&SsaVal::Bool(first)) = vals.first()
     {
+        fl.rc_ledger.pop_scope();
         let mut acc = first;
         for &v in &vals[1..] {
             if let SsaVal::Bool(b) = v {
@@ -66,6 +70,7 @@ pub(super) fn emit_par_bool_full_scan<M: Module>(
         .builder
         .ins()
         .call(combine_fn, &[fl.ctx_val, op_val, words_ptr, words_len]);
+    fl.rc_ledger.pop_scope();
     let (rt, rp) = {
         let r = fl.builder.inst_results(call);
         (r[0], r[1])

@@ -1,18 +1,23 @@
 //! Call-graph collection and call-by-value Z-combinator lowering for self and
 //! mutually recursive functions in [`KernelLowerer`].
 
+#![forbid(unsafe_code)]
+
+mod callees;
+
 use zed_ds::{DiGraph, DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_kernel::{Prim, Term, TermId, Value};
 use zed_num::Int;
-use zed_resolve::{DefId, Resolution, ResolvedUnit};
+use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, BindTarget, CallArg, Decl, Expr, ExprId, Param, Stmt, StmtId};
+use zed_syntax::ast::{BindTarget, ExprId, Param};
 
+use crate::elab::ElabError;
 use crate::elab::kernel_bridge::{KTopBind, KernelLowerer, def_sym};
-use crate::elab::{ElabError, unwrap_annotated};
-use crate::env::TypedUnit;
+
+use self::callees::{CalleeDeps, collect_direct_callees};
 
 /// Emits all top-level bindings and functions in unified Tarjan SCC dependency
 /// order so top-level bindings calling pure functions and functions referencing
@@ -95,12 +100,6 @@ fn build_top_item_graph(ctx: &KernelLowerer<'_>, binds: &[Option<KTopBind>]) -> 
         }
     }
     gb.build()
-}
-
-#[derive(Default)]
-struct CalleeDeps {
-    defs: Vec<DefId>,
-    pun_syms: Vec<SymId>,
 }
 
 fn add_item_edges(
@@ -303,196 +302,4 @@ fn z_half(ctx: &mut KernelLowerer<'_>, f_sym: SymId, arity: Option<usize>, span:
     let f_ref = ctx.arena.alloc_spanned(Term::Var(f_sym), span);
     let call_f = alloc_app(ctx, f_ref, vec![wrapped], span);
     alloc_lam(ctx, vec![x_sym], call_f, span)
-}
-
-fn collect_direct_callees(
-    ast: &AstArena,
-    resolved: &ResolvedUnit,
-    typed: &TypedUnit,
-    root: ExprId,
-    out: &mut CalleeDeps,
-) {
-    let mut expr_work = vec![root];
-    let mut stmt_work: Vec<StmtId> = Vec::new();
-    while !expr_work.is_empty() || !stmt_work.is_empty() {
-        while let Some(sid) = stmt_work.pop() {
-            match ast.stmt(sid) {
-                Some(Stmt::Bind { value, .. } | Stmt::Expr(value) | Stmt::Push { value, .. }) => {
-                    expr_work.push(*value);
-                }
-                Some(Stmt::Return(es)) => expr_work.extend(es.iter().copied()),
-                Some(Stmt::Decl(did)) => push_nested_decl(ast, *did, &mut expr_work),
-                _ => {}
-            }
-        }
-        if let Some(eid) = expr_work.pop() {
-            if let Some(def_id) = typed.selected_call(eid) {
-                out.defs.push(def_id);
-                if let Some(sinfo) = typed.struct_info(def_id) {
-                    expr_work.extend(sinfo.fields.iter().filter_map(|f| f.default));
-                }
-            }
-            if let Some(plans) = typed.interp_holes(eid) {
-                out.defs.extend(plans.iter().filter_map(|p| p.callee));
-            }
-            if let Some(Resolution::Single(def_id)) = resolved.expr_resolution(eid) {
-                out.defs.push(*def_id);
-            }
-            push_expr_children(ast, eid, &mut expr_work, &mut stmt_work, &mut out.pun_syms);
-        }
-    }
-}
-
-fn push_nested_decl(ast: &AstArena, raw_id: zed_syntax::ast::DeclId, exprs: &mut Vec<ExprId>) {
-    let did = unwrap_annotated(ast, raw_id);
-    match ast.decl(did) {
-        Some(Decl::Function { params, body, .. } | Decl::Method { params, body, .. }) => {
-            exprs.extend(params.iter().filter_map(|p| p.default));
-            exprs.push(*body);
-        }
-        Some(Decl::Bind { value, .. } | Decl::Push { value, .. } | Decl::Expr(value)) => {
-            exprs.push(*value);
-        }
-        _ => {}
-    }
-}
-
-fn push_call_args(args: &[CallArg], exprs: &mut Vec<ExprId>, pun_syms: &mut Vec<SymId>) {
-    for a in args {
-        if let Some(v) = a.value {
-            exprs.push(v);
-        } else if let Some(sym) = a.label {
-            pun_syms.push(sym);
-        }
-    }
-}
-
-fn push_expr_children(
-    ast: &AstArena,
-    eid: ExprId,
-    exprs: &mut Vec<ExprId>,
-    stmts: &mut Vec<StmtId>,
-    pun_syms: &mut Vec<SymId>,
-) {
-    let Some(expr) = ast.expr(eid) else {
-        return;
-    };
-    match expr {
-        Expr::Unary { operand, .. }
-        | Expr::Is { expr: operand, .. }
-        | Expr::Field {
-            receiver: operand, ..
-        }
-        | Expr::SafeField {
-            receiver: operand, ..
-        } => exprs.push(*operand),
-        Expr::Binary { lhs, rhs, .. }
-        | Expr::InfixCall { lhs, rhs, .. }
-        | Expr::Index {
-            receiver: lhs,
-            index: rhs,
-        } => {
-            exprs.push(*lhs);
-            exprs.push(*rhs);
-        }
-        Expr::Range { start, end, .. } => {
-            exprs.push(*start);
-            if let Some(e) = end {
-                exprs.push(*e);
-            }
-        }
-        Expr::Tuple(items)
-        | Expr::Array(items)
-        | Expr::ParBool {
-            operands: items, ..
-        }
-        | Expr::Display(zed_syntax::ast::DisplayExpr::Set(items)) => {
-            exprs.extend(items.iter().copied());
-        }
-        Expr::StringInterp { parts, .. } => {
-            exprs.extend(parts.iter().filter_map(|p| match *p {
-                zed_syntax::ast::StringPart::Hole(h) => Some(h),
-                zed_syntax::ast::StringPart::Literal(_) => None,
-            }));
-        }
-        Expr::Display(zed_syntax::ast::DisplayExpr::Map(entries)) => {
-            for &(k, v) in entries {
-                exprs.push(k);
-                exprs.push(v);
-            }
-        }
-        Expr::Display(zed_syntax::ast::DisplayExpr::Empty) => {}
-        Expr::Record(fields) => {
-            for f in fields {
-                if let Some(v) = f.value {
-                    exprs.push(v);
-                } else {
-                    pun_syms.push(f.name);
-                }
-            }
-        }
-        Expr::With { base, updates } => {
-            exprs.push(*base);
-            exprs.extend(updates.iter().map(|u| u.value));
-        }
-        _ => push_ctrl_children(expr, exprs, stmts, pun_syms),
-    }
-}
-
-fn push_ctrl_children(
-    expr: &Expr,
-    exprs: &mut Vec<ExprId>,
-    stmts: &mut Vec<StmtId>,
-    pun_syms: &mut Vec<SymId>,
-) {
-    match expr {
-        Expr::Call { callee, args } => {
-            exprs.push(*callee);
-            push_call_args(args, exprs, pun_syms);
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            exprs.push(*receiver);
-            push_call_args(args, exprs, pun_syms);
-        }
-        Expr::Block {
-            stmts: bstmts,
-            tail,
-        } => {
-            stmts.extend(bstmts.iter().copied());
-            if let Some(t) = tail {
-                exprs.push(*t);
-            }
-        }
-        Expr::Lambda { params, body } => {
-            exprs.extend(params.iter().filter_map(|p| p.default));
-            exprs.push(*body);
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            exprs.push(*cond);
-            exprs.push(*then_branch);
-            if let Some(eb) = else_branch {
-                exprs.push(*eb);
-            }
-        }
-        Expr::Else { expr: base, arms } => {
-            exprs.push(*base);
-            for a in arms {
-                exprs.push(a.body);
-            }
-        }
-        Expr::Match { scrutinee, arms } => {
-            exprs.push(*scrutinee);
-            for a in arms {
-                if let Some(g) = a.guard {
-                    exprs.push(g);
-                }
-                exprs.push(a.body);
-            }
-        }
-        _ => {}
-    }
 }

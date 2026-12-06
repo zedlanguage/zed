@@ -585,3 +585,145 @@ main() -> int = g(5) else #fuelExhausted -> -2;
     }
     Ok(())
 }
+
+/// `R4-R11-U1` (`#1077` for `FuelRcLedger::track_owned_word` in
+/// `emit_par_bool_full_scan`): `@cryptosafe` + `taint(#secret)` lowers
+/// `NodeKind::ParBool { full_scan: true, .. }` inline inside `@fuel(2)`
+/// workers. Completed earlier branch results (`#badVec([..])`, both fresh and
+/// forwarded from an outer owned binding/parameter) must be tracked on
+/// `FuelRcLedger` until `zed_rt_par_bool_combine_full_scan` consumes them so
+/// fuel exhaustion in a later branch (recursive or `Theta`-loop) exits with
+/// `live_objects() == 0` and zero double-free.
+#[test]
+fn r4_r11_u1_cryptosafe_full_scan_fueled_heap_payload_zero_leak() -> TestRes {
+    let rec_exhaust = r#"
+@cryptosafe
+@fuel(2) f(n: int, s: bool with taint(#secret)) -> bool | #badVec([int]) | #fuelExhausted =
+    if n <= 0 { s } else {
+        (if n == 5 { #badVec([n, n + 1, n + 2]) } else { s }) &&& f(n - 1, s)
+    };
+main() -> int = match (f(5, true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+    true -> 1,
+    false -> 0,
+    k -> k,
+};
+"#;
+    let loop_exhaust = r#"
+@cryptosafe
+@fuel(2) g(s: bool with taint(#secret)) -> bool | #badVec([int]) | #fuelExhausted =
+    (#badVec([1, 2, 3]) &&& (if s { true } else { false }) &&& ({
+        local r = loop i { while i < 10; initial acc = 0; acc' = acc + i; };
+        r.acc >= 0
+    }));
+main() -> int = match (g(true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+    true -> 1,
+    false -> 0,
+    k -> k,
+};
+"#;
+    let forwarded_outer = r#"
+@cryptosafe
+@fuel(2) fwd_param(n: int, s: bool with taint(#secret), outer: bool | #badVec([int])) -> bool | #badVec([int]) | #fuelExhausted =
+    if n <= 0 { s } else {
+        outer &&& fwd_param(n - 1, s, outer)
+    };
+@cryptosafe
+@fuel(2) fwd_local(n: int, s: bool with taint(#secret)) -> bool | #badVec([int]) | #fuelExhausted =
+    if n <= 0 { s } else {
+        local box_v: bool | #badVec([int]) = #badVec([n, n + 1, n + 2]);
+        box_v &&& fwd_local(n - 1, s)
+    };
+main() -> (int, int, int, int) = (
+    match (fwd_param(1, true, #badVec([7, 8, 9])) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+        true -> 1,
+        false -> 0,
+        k -> k,
+    },
+    match (fwd_param(5, true, #badVec([7, 8, 9])) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+        true -> 1,
+        false -> 0,
+        k -> k,
+    },
+    match (fwd_local(1, true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+        true -> 1,
+        false -> 0,
+        k -> k,
+    },
+    match (fwd_local(5, true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+        true -> 1,
+        false -> 0,
+        k -> k,
+    },
+);
+"#;
+    let unboxed_bool_fast = r#"
+@cryptosafe
+@fuel(5) both_ok(n: int, s: bool with taint(#secret)) -> bool | #fuelExhausted =
+    if n <= 0 { s } else {
+        local _ = (s &&& !s);
+        s ||| both_ok(n - 1, s)
+    };
+main() -> int = if (both_ok(2, true) else #fuelExhausted -> false) { 1 } else { 0 };
+"#;
+
+    for (tag, src, want) in [
+        ("u1_full_scan_rec_exhaust", rec_exhaust, "int:-1"),
+        ("u1_full_scan_theta_exhaust", loop_exhaust, "int:-1"),
+        (
+            "u1_full_scan_forwarded_outer_owned",
+            forwarded_outer,
+            "tuple:(int:3,int:-1,int:3,int:-1)",
+        ),
+        ("u1_full_scan_unboxed_bool", unboxed_bool_fast, "int:1"),
+    ] {
+        let unit = assert_4way(tag, src, want)?;
+        let elab = unit.elaborated().ok_or("missing elaborated ZIR")?;
+        assert!(
+            elab.module.nodes.as_slice().iter().any(|n| matches!(
+                n.kind,
+                NodeKind::ParBool {
+                    full_scan: true,
+                    ..
+                }
+            )),
+            "{tag}: expected elaborated ZIR to contain NodeKind::ParBool {{ full_scan: true }}"
+        );
+    }
+    Ok(())
+}
+
+/// `R4-R11-U2` (`#1077` for `LowerExtState::prepare_root`): a closure *defined
+/// inside* an inline fueled `&&&` / `|||` lane captures an owned vector, so its
+/// frame slot must be prepared by `prepare_for_root(.., inline_par_bool = true, ..)`.
+/// Reverting `prepare_root` to `inline_par_bool = false` leaks 6 heap objects and
+/// fails the `live_objects() == 0` check here.
+#[test]
+fn r4_r10_u1_frame_callable_defined_inside_inline_par_bool_lane() -> TestRes {
+    let src = r#"
+@fuel(6) f(n: int) -> bool | #fuelExhausted =
+    if n <= 0 { false } else {
+        local live = [n, n + 1];
+        f(n - 1) &&& { local chk = (k: int) -> (live[0] else #outOfBounds -> 0) == k; chk(n) }
+    };
+@fuel(6) h(n: int) -> bool | #fuelExhausted =
+    if n <= 0 { false } else {
+        local live = [n, n + 1];
+        h(n - 1) ||| { local chk = (k: int) -> (live[0] else #outOfBounds -> 0) == k + 100; chk(n) }
+    };
+main() -> int =
+    (if (f(3) else #fuelExhausted -> true) { 1 } else { 0 })
+    + (if (h(3) else #fuelExhausted -> true) { 10 } else { 0 })
+    + (if (h(9) else #fuelExhausted -> true) { 100 } else { 0 });
+"#;
+    let unit = assert_4way("u1_frame_callable_defined_inside_lane", src, "int:100")?;
+    let elab = unit.elaborated().ok_or("missing elaborated ZIR")?;
+    assert!(
+        elab.module
+            .nodes
+            .as_slice()
+            .iter()
+            .any(|n| matches!(n.kind, NodeKind::ParBool { .. })),
+        "expected elaborated ZIR to contain a ParBool node"
+    );
+    Ok(())
+}

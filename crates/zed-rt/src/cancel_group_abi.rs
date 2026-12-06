@@ -148,8 +148,7 @@ unsafe fn run_par_bool_serial_fueled(
             return Word::atom(PAR_BOOL_CANCELLED_ATOM);
         }
         if let Some(b) = res.as_bool() {
-            // SAFETY: Active fuel slots on `c.fuel` remain live on the current thread stack.
-            if b == op.absorbing() || unsafe { any_active_fuel_tripped(c) } {
+            if b == op.absorbing() {
                 return Word::bool(b);
             }
         } else {
