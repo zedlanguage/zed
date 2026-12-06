@@ -48,7 +48,7 @@ impl CanonFmt<'_> {
                 fields,
             } => {
                 let end = span.map_or(u32::MAX, |s| s.end.0);
-                self.expand_struct(*local, *name, type_params, fields, end);
+                self.expand_struct(id, *local, *name, type_params, fields, end);
             }
             Decl::TypeAlias {
                 local,
@@ -258,6 +258,7 @@ impl CanonFmt<'_> {
 
     fn expand_struct(
         &mut self,
+        id: DeclId,
         local: bool,
         name: SymId,
         type_params: &[TypeParamDecl],
@@ -271,6 +272,13 @@ impl CanonFmt<'_> {
         self.push_static("struct ");
         self.push_sym(name);
         self.push_type_param_decls(type_params);
+        if let Some(grammar_body) = self.arena.struct_grammar(id) {
+            self.push_static(" grammar { ");
+            self.push_sym(grammar_body);
+            self.push_static(" }");
+            self.end_group();
+            return;
+        }
         if fields.is_empty() {
             self.push_static(" {}");
             self.end_group();

@@ -20,6 +20,9 @@ impl CanonFmt<'_> {
         if self.arena.type_bounds(id).is_some() || self.arena.type_facets(id).is_some() {
             return TPREC_BOUNDS;
         }
+        if self.arena.type_matching_grammar(id).is_some() {
+            return TPREC_POSTFIX;
+        }
         match self.arena.ty(id) {
             Some(Type::Arrow { .. }) => TPREC_ARROW,
             Some(Type::Or(_) | Type::Diff { .. }) => TPREC_UNION,
@@ -96,15 +99,24 @@ impl CanonFmt<'_> {
             } => self.expand_ty_arrow(id, params, *partial, *ret),
             Type::Error => self.push_static("/* error */"),
         }
+        self.expand_ty_suffixes(id);
+        if parens {
+            self.push_char(')');
+        }
+    }
+
+    fn expand_ty_suffixes(&mut self, id: TypeId) {
+        if let Some(grammar_body) = self.arena.type_matching_grammar(id) {
+            self.push_static(" matching grammar { ");
+            self.push_sym(grammar_body);
+            self.push_static(" }");
+        }
         if let Some(facets) = self.arena.type_facets(id) {
             let end = self.arena.type_span(id).map_or(u32::MAX, |s| s.end.0);
             self.expand_ty_facets(facets, end);
         }
         if let Some(bounds) = self.arena.type_bounds(id) {
             self.expand_ty_bounds(bounds);
-        }
-        if parens {
-            self.push_char(')');
         }
     }
 

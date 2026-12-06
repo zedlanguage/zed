@@ -47,7 +47,11 @@ impl EqCtx<'_> {
             (None, None) => true,
             _ => false,
         };
-        dims_ok && facets_ok && bounds_ok
+        let grammar_ok = self.opt_sym_eq(
+            self.a.type_matching_grammar(t1),
+            self.b.type_matching_grammar(t2),
+        );
+        dims_ok && facets_ok && bounds_ok && grammar_ok
     }
 
     fn push_ty_slice(&mut self, xs: &[TypeId], ys: &[TypeId]) -> bool {

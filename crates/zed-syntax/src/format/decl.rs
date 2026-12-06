@@ -21,7 +21,7 @@ impl Fmt<'_> {
                 name,
                 type_params,
                 fields,
-            } => self.expand_struct(*local, *name, type_params, fields, ind),
+            } => self.expand_struct(id, *local, *name, type_params, fields, ind),
             Decl::TypeAlias {
                 local,
                 name,
@@ -291,6 +291,7 @@ impl Fmt<'_> {
 
     fn expand_struct(
         &mut self,
+        id: DeclId,
         local: bool,
         name: SymId,
         type_params: &[TypeParamDecl],
@@ -303,6 +304,12 @@ impl Fmt<'_> {
         self.push_str("struct ");
         self.push_sym(name);
         self.push_type_param_decls(type_params);
+        if let Some(grammar_body) = self.arena.struct_grammar(id) {
+            self.push_str(" grammar { ");
+            self.push_sym(grammar_body);
+            self.push_str(" }");
+            return;
+        }
         self.push_str(" { ");
         for (i, field) in fields.iter().enumerate() {
             if i > 0 {

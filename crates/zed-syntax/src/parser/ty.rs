@@ -262,6 +262,7 @@ impl Parser<'_> {
                 span,
             );
         }
+        self.parse_matching_grammar_suffix(base);
         base
     }
 

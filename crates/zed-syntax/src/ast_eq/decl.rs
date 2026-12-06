@@ -204,6 +204,7 @@ impl EqCtx<'_> {
                     && self.push_type_param_decls(tp1, tp2)
                     && f1.len() == f2.len()
                     && f1.iter().zip(f2).all(|(x, y)| self.push_struct_field(x, y))
+                    && self.opt_sym_eq(self.a.struct_grammar(d1), self.b.struct_grammar(d2))
             }
             (
                 Some(Decl::TypeAlias {

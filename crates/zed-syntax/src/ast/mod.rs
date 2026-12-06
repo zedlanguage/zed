@@ -65,6 +65,8 @@ pub struct AstArena {
     decls: Vec<Decl>,
     decl_spans: Vec<Span>,
     import_pin_annots: Vec<(DeclId, SymId)>,
+    struct_grammars: Vec<(DeclId, SymId)>,
+    type_matching_grammars: Vec<(TypeId, SymId)>,
     array_type_dims: Vec<(TypeId, Vec<ShapeDim>)>,
     arrow_domain_upper: Vec<(TypeId, TypeId)>,
     any_tuple_types: Vec<TypeId>,
@@ -93,6 +95,8 @@ impl AstArena {
             decls: Vec::new(),
             decl_spans: Vec::new(),
             import_pin_annots: Vec::new(),
+            struct_grammars: Vec::new(),
+            type_matching_grammars: Vec::new(),
             array_type_dims: Vec::new(),
             arrow_domain_upper: Vec::new(),
             any_tuple_types: Vec::new(),
@@ -219,6 +223,34 @@ impl AstArena {
             .binary_search_by_key(&id, |&(decl_id, _)| decl_id)
             .ok()
             .map(|idx| self.import_pin_annots[idx].1)
+    }
+
+    /// Associates a normalized `L20` `struct Name grammar { GAlt }` body with `id`.
+    pub fn set_struct_grammar(&mut self, id: DeclId, body: SymId) {
+        insert_sorted_kv(&mut self.struct_grammars, id, body);
+    }
+
+    /// Returns the normalized `struct Name grammar { GAlt }` body for `id`, if recorded.
+    #[must_use]
+    pub fn struct_grammar(&self, id: DeclId) -> Option<SymId> {
+        self.struct_grammars
+            .binary_search_by_key(&id, |&(decl_id, _)| decl_id)
+            .ok()
+            .map(|idx| self.struct_grammars[idx].1)
+    }
+
+    /// Associates a normalized `L20` `T matching grammar { GAlt }` body with `id`.
+    pub fn set_type_matching_grammar(&mut self, id: TypeId, body: SymId) {
+        insert_sorted_kv(&mut self.type_matching_grammars, id, body);
+    }
+
+    /// Returns the normalized `T matching grammar { GAlt }` body for `id`, if recorded.
+    #[must_use]
+    pub fn type_matching_grammar(&self, id: TypeId) -> Option<SymId> {
+        self.type_matching_grammars
+            .binary_search_by_key(&id, |&(tid, _)| tid)
+            .ok()
+            .map(|idx| self.type_matching_grammars[idx].1)
     }
 
     /// Attaches fixed-shape dimension specifiers (`[T; N, ...]`) to a [`Type::Array`] node.

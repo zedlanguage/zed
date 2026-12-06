@@ -220,6 +220,23 @@ impl Parser<'_> {
         } else {
             Vec::new()
         };
+        if type_params.is_empty() && self.at_kw(Keyword::Grammar) {
+            let body = self.parse_grammar_block();
+            let span = start.merge(self.prev_span());
+            let id = self.arena.alloc_decl(
+                Decl::Struct {
+                    local,
+                    name,
+                    type_params,
+                    fields: Vec::new(),
+                },
+                span,
+            );
+            if let Some(sym) = body {
+                self.arena.set_struct_grammar(id, sym);
+            }
+            return id;
+        }
         let Some(open_tok) = self.expect(TokenKind::LBrace) else {
             let span = start.merge(self.prev_span());
             return self.arena.alloc_decl(
