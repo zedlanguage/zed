@@ -44,6 +44,8 @@ mod r3_cov_opt_tests;
 pub mod rec_fuse;
 /// Whole-loop/recursive Perceus reuse, Value-Hole TRMC, and `REFCOUNT_FRAME` pass (`R4-02b`).
 pub mod reuse;
+/// Executable LLVM & GCC middle-end/codegen pass survey catalog and fail-closed phase-ordering validator (`R7-00/survey-llvm-gcc`).
+pub mod strategy;
 /// `O(V + E)` DBSP push-pull stream fusion, shared indexed `Arrangement` CSE, and parity evaluator (`R5-02a/stream-fuse`).
 pub mod stream_fuse;
 /// Canonical symbolic expression algebra, graded-lex polynomial normalization, differentiation, and Boolean normal forms (`R6-02b/sym-expr`).
@@ -111,6 +113,16 @@ pub use reuse::{
     REUSE_OPT_CERT_HASH_TAG, ReuseOptCert, ReuseOptConfig, ReuseOptError, ReuseOptResult,
     ReuseOptStats, ReuseParityReport, compute_reuse_opt_cert_digest, optimize_reuse,
     verify_reuse_module_invariants, verify_reuse_opt_cert, verify_value_hole_parity,
+};
+pub use strategy::{
+    ALL_CLASSICAL_PASSES, CLASSICAL_PASS_COUNT, ClassicalPassEntry, ClassicalPassId,
+    CompilerOrigin, MiddleEndPhase, PIPELINE_DIGEST_DOMAIN, PassComplexity, PhaseValidationError,
+    PipelineComparison, PipelinePolicy, SURVEY_DIGEST_DOMAIN, ValidatedPhasePipeline,
+    ZedDisposition, compare_pipelines, gcc_o3_reference_pipeline, is_eliminated_by_zed,
+    llvm_o3_reference_pipeline, pass_entry, passes_eliminated_by_zed,
+    passes_rejected_for_soundness, passes_simplified_by_zed, phase_order_ok, survey_digest,
+    validate_catalog_acyclic, validate_dependency_graph, validate_phase_pipeline,
+    validate_phase_pipeline_with_deps, zed_debug_pipeline, zed_reduced_pipeline,
 };
 pub use stream_fuse::{
     DEFAULT_OVERFLOW_ATOM, RegionArrangementIndex, StreamEvalError, StreamEvalOutcome,
