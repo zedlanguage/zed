@@ -80,6 +80,16 @@ pub fn build_residual_zir_with_limits(
     build_residual_zir_with_limits_and_impure(pre_spec, settled_fn_consts, &[], interner, limits)
 }
 
+/// Builds a compact post-deduplication [`ResidualZir`] and
+/// [`crate::spec_dedup::DeduplicatedSpecUnit`] under explicit `limits`.
+pub fn build_deduplicated_residual_zir(
+    input: &crate::spec_dedup::SpecDedupInput<'_>,
+    limits: StageLimits,
+    interner: &mut zed_intern::Interner,
+) -> Result<(ResidualZir, crate::spec_dedup::DeduplicatedSpecUnit), StageError> {
+    crate::spec_dedup::deduplicate_specializations(input, limits, interner)
+}
+
 pub(crate) fn build_residual_zir_with_limits_and_impure(
     pre_spec: &ZirModule,
     settled_fn_consts: &FastHashMap<FuncId, ConstVal>,
@@ -112,7 +122,9 @@ pub(crate) fn build_residual_zir_with_limits_and_impure(
     })
 }
 
-fn plan_and_verify_rc(module: &mut ZirModule) -> Result<ModuleRcPlan, zed_zir::RcPlanError> {
+pub(crate) fn plan_and_verify_rc(
+    module: &mut ZirModule,
+) -> Result<ModuleRcPlan, zed_zir::RcPlanError> {
     let rc_plan = plan_module_rc(module)?;
     apply_alias_facts(module, &rc_plan);
     verify_rc_balance(module, &rc_plan)?;

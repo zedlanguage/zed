@@ -80,7 +80,7 @@ pub fn compile_parsed_unit_interleaved(
         &mut built.dag,
         &mut typed,
     );
-    let folded = elaborate_and_verify_folded(
+    let mut folded = elaborate_and_verify_folded(
         &parsed,
         &resolved,
         &mut typed,
@@ -103,6 +103,12 @@ pub fn compile_parsed_unit_interleaved(
         &dag_out.metrics.refused_cycles,
         limits,
     );
+    let spec_dedup = crate::spec_dedup::apply_staged(
+        (&parsed, &resolved, &typed, &spec),
+        (&dag_out.known, &active_pure_fns.settled_zero_arg, limits),
+        (&mut folded, &mut rec_effects),
+        interner,
+    )?;
 
     Ok(StagedUnit {
         parsed,
@@ -117,6 +123,7 @@ pub fn compile_parsed_unit_interleaved(
         pe_cache_misses: dag_out.pe_cache_misses,
         rec_effects,
         spec,
+        spec_dedup,
     })
 }
 

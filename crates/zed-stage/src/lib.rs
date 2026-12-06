@@ -33,6 +33,7 @@ mod residual_regions;
 mod residual_rewrite;
 mod residual_topo;
 pub mod spec;
+pub mod spec_dedup;
 mod stage_guard;
 mod unit_env;
 mod unit_env_prune;
@@ -62,13 +63,18 @@ pub use rec_effects::{
     publish_external_scc_cert, publish_rec_effects_from_typed,
 };
 pub use residual::{
-    ResidualZir, StageSideTable, StageTag, build_residual_zir, build_residual_zir_with_limits,
-    const_to_edge_fact, is_unboxed_scalar_fact,
+    ResidualZir, StageSideTable, StageTag, build_deduplicated_residual_zir, build_residual_zir,
+    build_residual_zir_with_limits, const_to_edge_fact, is_unboxed_scalar_fact,
 };
 pub use spec::{
     DEFAULT_D_SPEC, DEFAULT_K_SPEC, SpecArg, SpecConfig, SpecDeadBranches, SpecFallbackReason,
     SpecId, SpecKey, SpecMask, SpecOutcome, SpecializedUnit, compute_spec_key, compute_spec_masks,
     specialize_unit, specialize_unit_with_config,
+};
+pub use spec_dedup::{
+    CanonicalSpecHash, CanonicalSpecId, DOM_SPEC_RESIDUAL, DeduplicatedSpecUnit, SpecDedupEntry,
+    SpecDedupInput, SpecDedupTable, canonical_spec_changed, compute_canonical_spec_hash,
+    deduplicate_specializations, hash_canonical_facts, key_spec_changed, spec_changed,
 };
 
 /// Full output of [`compile_unit_interleaved`].
@@ -98,6 +104,8 @@ pub struct StagedUnit {
     pub rec_effects: RecEffectsTable,
     /// Call-site polyvariant specialization masks, clones, and per-callsite specialized facts.
     pub spec: SpecializedUnit,
+    /// Post-fold Level-2 canonical specialization sharing table and deduplicated call targets.
+    pub spec_dedup: DeduplicatedSpecUnit,
 }
 
 /// Default work limit `W = 10^8` steps for partial evaluation.
