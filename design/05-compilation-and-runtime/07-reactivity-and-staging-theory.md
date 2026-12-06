@@ -156,9 +156,92 @@ Zed's interactive breadth-first documentation site (`R9-01c`, `docs/site/`) dire
 
 ---
 
+## 7. Immediate-Mode, Stored-Mode, and Retained-Mode as Specializations of Reactive Staging
+
+Historically, graphics, UI, database, and systems engineering have treated **immediate-mode**, **stored-mode** (compiled display lists / pre-baked tables), and **retained-mode** (persistent object graphs / incremental handles) as competing architectural paradigms requiring completely different programmer APIs:
+
+- **Immediate-Mode** gives the programmer a clean, stateless, declarative function `f(state) -> commands` with zero manual dirty flags, zero stale-object desync, and zero manual lifecycle management — at the cost of naively rebuilding and re-submitting unchanged structure on every frame or wave.
+- **Stored-Mode** pre-compiles completely static artifacts (ROM tables, static display lists, immutable templates) once ahead of time, but breaks down as soon as any parameter becomes runtime-dynamic.
+- **Retained-Mode** achieves high incremental throughput by mutating persistent objects in place, but traditionally forces the programmer to manually synchronize shadow state, track invalidation cones, and debug resource leaks.
+
+Under Zed's `ChangeStratum` lattice and `ReactivityProfile` admission rules, **stored-mode and retained-mode are NOT separate programming models — they are compiler-derived specializations of an immediate-mode functional specification**:
+
+| `ChangeStratum` Tier | Classical Mode | Compiler / Runtime Lowering in Zed | Overhead per Subsequent Wave |
+|---|---|---|---|
+| $\mathbf{S}_0$ (`Static`) | **Stored-Mode** | Folded or compiled into `.rodata` / static ROM / static buffer / static template fragment (`FoldStatic`, `EmitStaticLut`) | **$0$ work** (pre-baked at compile time) |
+| $\mathbf{I}_1$ (`InitOnce`) | **One-Shot Retained-Mode** | Evaluated / retained **once** on first dynamic input arrival into a direct indexed slot or retained port handle (`HoistInitOnce`, `RetainPortInitOnce`) | **$O(1)$ slot read** ($0$ hash lookup, $0$ allocation) |
+| $\mathbf{L}_{d'}$ (`LoopInvariant`) | **Pass-/Frame-Hoisted Retained-Mode** | Evaluated / retained once per outer loop or frame pass above inner depth $d' + 1$ (`HoistLoopInvariant`, `RetainPortLoop`) | **$O(1)$ per inner iteration** |
+| $\mathbf{W}_D$ (`WaveReactive`, inside $\text{Reach}^+(\mathcal{R}_{\text{wave}})$) | **Incremental Retained-Mode with Early Cutoff** | Only the dirty cone from changed roots recomputes; narrow-waist checkpoints stop propagation when `v_new == v_old`, and retained ports emit minimal $\Delta$-patches (`MemoCheckpoint`, `RetainPortPatch`) | **$O(|\text{dirty cone}|)$** ($O(1)$ on early cutoff) |
+| $\mathbf{H}$ (`HotTransient`) | **Pure Immediate-Mode Streaming** | Computed inline and streamed directly with zero memoization or retention bookkeeping (`InlineRecompute`, `SubmitImmediate`) | **$0$ cache/handle overhead** |
+
+**Key Consequence:** The programmer writes clear, pure, immediate-mode Zed code. The compiler partitions every expression and port interaction across stored-mode ($\mathbf{S}_0$), one-shot retained-mode ($\mathbf{I}_1$), pass-hoisted retained-mode ($\mathbf{L}_{d'}$), incrementally patched retained-mode ($\mathbf{W}_D$), and pure immediate-mode streaming ($\mathbf{H}$) automatically according to the active `ReactivityProfile` — without sacrificing determinism, memory bounds, or observational equivalence.
+
+---
+
+## 8. Extending Reactivity Across Port Boundaries (`RetainedPort` Staging)
+
+Section 2 excluded raw arbitrary side effects from pure memoization because general external effects cannot be replayed or elided blindly. However, real external subsystems behind a **Port** (GPU drivers, browser DOM engines, SQL databases, audio DSP hosts, network/TLS stacks, hardware DMA engines) commonly expose **both** a stateless immediate submission API and a stateful **retained-mode handle API** for the static or slowly-changing portion of a computation.
+
+### 8.1 The `RetainedPort` Staging Algebra
+
+A capability port $P$ may declare an explicit **Retained Staging Adapter** consisting of four typed operations over a static/slowly-changing payload $S$, a wave-varying dynamic delta payload $D$, and a hot-transient per-invocation payload $H$:
+
+1. **`retain(s: S) -> Handle(P) [mustConsume]`** — Allocates and uploads/compiles the external retained resource for lower-stratum input $s$ (content-addressed by `(port_id, blake3(s))` when pure/deterministic).
+2. **`patch(h: &mut Handle(P), delta: Delta(D)) -> ()`** — Incrementally updates ONLY the wave-varying portion $D$ on an existing retained handle (skipped completely when narrow-waist early cutoff proves `d_new == d_old`).
+3. **`invoke(h: &Handle(P), hot: H) -> Out`** — Executes the port operation against the retained handle and hot-transient arguments at $O(1)$ dispatch cost.
+4. **`release(h: Handle(P)) -> ()`** — Deterministic Perceus teardown releasing the external handle immediately upon scope exit, upstream stratum invalidation, or bounded-pool eviction (zero leaked GPU buffers, DOM nodes, or prepared statements).
+
+### 8.2 The Retained Port Commutation Law
+
+A `RetainedPort` adapter is sound if and only if it satisfies the **Retained Port Commutation Law** (`@law` / `@equivalent`), guaranteeing that promoting an immediate-mode port submission to retained mode is strictly **observationally invisible**:
+
+$$\text{invoke}\big(\text{patch}(\text{retain}(s),\,\Delta d),\, h\big) \;\equiv_{\text{obs}}\; \text{submit}_{\text{imm}}(s,\, d \oplus \Delta d,\, h)$$
+
+for every valid sequence of waves $(s, d_0, h_0), (s, d_1, h_1), \dots, (s, d_T, h_T)$ where $s$ stays in a strictly lower `ChangeStratum` than $(d, h)$.
+
+### 8.3 Rule 6 — Resource-Bounded Cross-Port Retention Admission
+
+Retained port handles consume **external device/host resources** $M_{\text{port}}(h)$ (e.g., GPU VRAM bytes, live DOM node slots, DB prepared-statement cache entries, open file/socket descriptors) and incur one-time creation/upload cost $C_{\text{retain}}(s)$ plus incremental patch cost $C_{\text{patch}}(\Delta d)$ and invoke cost $C_{\text{invoke}}$, versus immediate re-submission cost $C_{\text{imm}}(s, d, h)$.
+
+We extend `ReactivityProfile` with an explicit per-port **External Retention Resource Budget** $M_{\text{port\_budget}}(P)$ (strictly bounded, zero unbounded external handle growth). An immediate port call `P.submit(s, d, h)` is promoted to `RetainPort` iff ALL four conditions hold:
+
+1. **Strict Stratum Separation:** $\text{Stratum}(s) \prec \max\big(\text{Stratum}(d), \text{Stratum}(h)\big)$ with $\text{Stratum}(s) \in \{\mathbf{S}_0, \mathbf{I}_1, \mathbf{L}_{d'}\}$, so $s$ is genuinely static, init-once, or loop-invariant across multiple invocations.
+2. **Verified Adapter & Safety Ceilings:** Port $P$ declares a verified `RetainedPort` adapter, `s` is **NOT** `@cryptosafe`/`#secret`-tainted (secrets MUST NEVER key retained caches or leak via handle reuse timing!), and `#untrusted` inputs bound their retained handle pool by `max_untrusted_entries` with deterministic eviction.
+3. **Closed-Form Port-Retention Profitability Inequality:** Over expected wave count $E_{\text{waves}}$ and dynamic-change probability $p_{\text{change}}(d)$:
+   $$E_{\text{waves}} \cdot \Big(C_{\text{imm}}(s, d, h) - C_{\text{invoke}} - p_{\text{change}}(d) \cdot C_{\text{patch}}(\Delta d)\Big) - C_{\text{retain}}(s) \;>\; \lambda_{\text{mem}} \cdot M_{\text{port}}(h)$$
+   *(Under `#tiny`, $M_{\text{port\_budget}}$ is small and $\lambda_{\text{mem}}$ is high, keeping low-reuse calls in immediate mode; under `#throughput` or `#playground`, high-reuse pipelines/templates/prepared plans retain immediately.)*
+4. **Hard External Capacity Knapsack & Deterministic Eviction:** Admissible retained port handles are ranked by savings density:
+   $$\text{Density}_{\text{port}}(h) = \frac{\text{NetPortCyclesSaved}(h)}{M_{\text{port}}(h)}$$
+   and retained up to $\sum_{h \in \mathcal{H}_P} M_{\text{port}}(h) \le M_{\text{port\_budget}}(P)$. Any evicted handle runs `release(h)` deterministically and falls back transparently to `submit_imm` (preserving exact observational equivalence!).
+
+---
+
+## 9. Universal Domain Unification Catalog
+
+Because the five-tier `ChangeStratum` lattice and Rules 1–6 operate generically on any pure RVSDG plus any `RetainedPort` adapter, **eleven major domain-specific optimizations unify automatically as instances of one mechanism**:
+
+| # | Domain | Immediate-Mode Authoring | $\mathbf{S}_0$ Stored-Mode | $\mathbf{I}_1$ / $\mathbf{L}_{d'}$ Retained Handle | $\mathbf{W}_D$ Incremental Patch & Cutoff | $\mathbf{H}$ Hot-Transient Stream |
+|---|---|---|---|---|---|---|
+| 1 | **UI & Browser DOM** | Pure `view(state) -> Tree` (ImGui style) | Static HTML/CSS skeleton & constant class tables | Hoisted theme, font metrics, viewport layout slots | Narrow-waist layout box cutoff + surgical DOM text/attr `patch` (no full Virtual-DOM diff) | Ephemeral hover/scroll/animation coordinates |
+| 2 | **GPU Graphics & Compute** | Immediate draw / dispatch calls | Compiled SPIR-V/WGSL/PTX shaders, static meshes & LUTs | Retained `VkPipeline`, persistent VBOs, captured CUDA Graphs | Per-frame uniform buffer `patch` only when transform/material changes | Streaming particle buffers & transient scratch |
+| 3 | **Databases & IVM** | Ad-hoc declarative query expressions | Static SQL/query AST + compiled query plan | `PREPARE` statement handle + schema bindings | Retained DBSP materialized views receiving $\Delta$-waves with early cutoff | Bound per-request query parameters & cursor rows |
+| 4 | **Audio / DSP & Robotics** | Stateless per-sample `step(cfg, ctrl, x)` | Filter topology & fixed CORDIC/trig ROM tables | Sample-rate filter coefficients (`sin`/`cos`/`exp`) hoisted out of 48 kHz loop | Control-rate (`L_d`) gain/cutoff parameter smoothing updates | Sample-rate PCM frames & sensor DMA streams |
+| 5 | **ML Inference & Autograd** | Eager tensor layer calls | Static quantized weight packing (`i4`/`t1_58`/`MXFP`) & BilinearCert plans | `InitOnce` disk-loaded model weights pre-swizzled into GPU/SIMD tiles | Prompt-prefix KV-cache narrow-waist checkpoints across decode tokens | Per-token activations & ephemeral softmax logits |
+| 6 | **Compilers, Builds & LSP** | Batch whole-program compile | Prelude & stdlib alpha-ZIR / grammar tables | Toolchain target profile & workspace dependency graph | Per-unit AST/type/ZIR checkpoints with alpha-hash early cutoff & `Patchable UnitImages` | Ephemeral cursor hover & completion probes |
+| 7 | **Networking & Serialization** | Stateless request/message builders | Pre-encoded static protocol headers & wire schemas | Retained TLS session tickets, connection pools, HTTP/2 HPACK tables | Incremental header/route delta framing | Per-message dynamic request/response bodies |
+| 8 | **Parsing & Regex / Grammars** | Interpret pattern/grammar per input | Compiled regex DFA / PEG bytecode (Corpus `#10`, `grammar_mix`) | Runtime config-loaded pattern compiled once via one-shot `rt_compile` | Incremental packrat dirty-span re-parse on edited buffer | Streaming input bytes / log lines |
+| 9 | **Physics & Scientific PDEs** | Reassemble matrix / spatial index each step | Static mesh topology & symbolic sparsity graph | Symbolic sparse LU/Cholesky factorization & static-collider BVH | Dynamic-body BVH leaf refit & incremental constraint updates | Per-substep forces, velocities & contact impulses |
+| 10 | **Hardware / FPGA Synthesis** | Functional cycle-step hardware description | Block-RAM / LUT ROM tables baked into bitstream | Boot-time configuration register banks | Clock-enable gated pipeline stages (hardware early cutoff) | Wire-speed streaming datapath samples |
+| 11 | **DataFrames & Spreadsheets** | Pure functional table transforms | Static schema projections & constant formula cells | Parsed file/columnar index & `InitOnce` lookup tables | Narrow-waist `groupby`/column checkpoints + incremental row-delta appends | Ephemeral interactive filter/sort previews |
+
+Every entry in this table obeys the exact same 5-tier `ChangeStratum` partition, the exact same 4-axis `ReactivityProfile` tradeoff knobs, the exact same `RetainedPort` commutation law, and the exact same safety ceilings (`@cryptosafe`/`#secret` isolation, trap-safe hoisting, hard memory/handle caps, and zero leaks).
+
+---
+
 ## Cross-References
 
 - Interleaved Check–PE `CompileDag`, `BindingTime`, `StageLimits`, and Jones's Trick: [5.2 Interleaved Check–PE DAG](./02-interleaved-check-pe-dag.md)
 - DBSP Incremental Waves and `@memoized` Dirty-Cone Cutoff: [3.5 Streams, Waves, and DBSP](../03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md)
 - Optimization Strategy and `CostCert`: [5.3 Optimization and Certificates](./03-optimization-and-certs.md)
 - `@cryptosafe` Constant-Time Isolation: [4.4 Facets, Units, and Security](../04-type-system-and-verification/04-facets-units-and-security.md)
+- Capability Ports and Linear Resource Handles: [3.6 Ports, Capabilities, and FFI](../03-core-calculus-and-semantics/06-ports-capabilities-and-ffi.md)
