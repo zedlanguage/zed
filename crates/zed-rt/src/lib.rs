@@ -41,6 +41,7 @@ mod dbsp_wave;
 mod dbsp_window;
 pub mod ffi_arena;
 pub mod ffi_handle;
+pub mod ffi_isolate;
 pub mod frame_ring;
 mod frame_ring_ops;
 pub mod fuel;

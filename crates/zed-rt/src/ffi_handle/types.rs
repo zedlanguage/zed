@@ -192,6 +192,10 @@ pub enum FailureAtom {
     Busy,
     /// Invalid or stale handle error (`#invalidHandle`).
     InvalidHandle,
+    /// Isolated foreign child terminated by an OS signal (`#signal`, e.g. `SIGSEGV`/`SIGABRT`).
+    Signal,
+    /// Isolated foreign child exited with a non-zero exit code (`#exit`).
+    Exit,
     /// Custom user-declared failure atom (`#<name>`).
     Custom(String),
 }
@@ -207,6 +211,8 @@ impl FailureAtom {
             Self::IoError => "ioError",
             Self::Busy => "busy",
             Self::InvalidHandle => "invalidHandle",
+            Self::Signal => "signal",
+            Self::Exit => "exit",
             Self::Custom(name) => name.as_str(),
         }
     }
@@ -222,6 +228,8 @@ impl FailureAtom {
             Self::Busy => 5,
             Self::InvalidHandle => 6,
             Self::Custom(_) => 7,
+            Self::Signal => 8,
+            Self::Exit => 9,
         }
     }
 
@@ -234,9 +242,13 @@ impl FailureAtom {
         match self {
             Self::Ok => Some(Word::atom(builtin_atom::OK)),
             Self::IoError => Some(Word::atom(builtin_atom::IO_ERROR)),
-            Self::CloseFailed | Self::Lost | Self::Busy | Self::InvalidHandle | Self::Custom(_) => {
-                None
-            }
+            Self::CloseFailed
+            | Self::Lost
+            | Self::Busy
+            | Self::InvalidHandle
+            | Self::Signal
+            | Self::Exit
+            | Self::Custom(_) => None,
         }
     }
 }
