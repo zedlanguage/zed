@@ -312,8 +312,8 @@ empty_blk() -> int {
         }
         let h_hits = h_def.map_or(0, |hd| deps.defs.iter().filter(|&&d| d == hd).count());
         assert_eq!(
-            h_hits, 16,
-            "expected exact 16 callees of h (incl. 6 from Stmt::IndexedDef), got {h_hits}"
+            h_hits, 24,
+            "expected exact 24 callees of h (incl. 9 from Stmt::IndexedDef), got {h_hits}"
         );
         let mut exprs = Vec::new();
         let mut stmts = Vec::new();
