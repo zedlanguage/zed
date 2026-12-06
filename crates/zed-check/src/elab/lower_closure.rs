@@ -355,6 +355,7 @@ fn visit_expr(
             }
         }
         Expr::Unary { operand, .. }
+        | Expr::Annotated { expr: operand, .. }
         | Expr::Is { expr: operand, .. }
         | Expr::Field {
             receiver: operand, ..

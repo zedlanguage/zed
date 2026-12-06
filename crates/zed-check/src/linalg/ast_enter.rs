@@ -58,6 +58,7 @@ impl LinalgEvalCtx<'_> {
             | Expr::SafeField { receiver: e, .. }
             | Expr::ReadFacet { receiver: e, .. }
             | Expr::Loop { body: e, .. }
+            | Expr::Annotated { expr: e, .. }
             | Expr::Is { expr: e, .. } => self.enter_discard(&[*e]),
             Expr::InfixCall { lhs, rhs, .. }
             | Expr::Index {
@@ -71,7 +72,7 @@ impl LinalgEvalCtx<'_> {
                 ..
             }
             | Expr::WithFacet { base, args, .. } => self.enter_base_args(*base, args),
-            Expr::Tuple(xs) => self.enter_discard(xs),
+            Expr::Tuple(xs) | Expr::ParBool { operands: xs, .. } => self.enter_discard(xs),
             Expr::Record(fs) => self.enter_record(fs),
             Expr::Display(disp) => self.enter_display(disp),
             Expr::StringInterp { parts, .. } => self.enter_interp(parts),

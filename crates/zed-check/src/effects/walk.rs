@@ -210,6 +210,7 @@ pub(super) fn push_all_expr_children_for_annotation(
 pub(crate) fn push_non_block_children(expr: &Expr, out: &mut Vec<ExprId>) {
     match expr {
         Expr::Unary { operand, .. }
+        | Expr::Annotated { expr: operand, .. }
         | Expr::Is { expr: operand, .. }
         | Expr::Field {
             receiver: operand, ..
@@ -236,7 +237,9 @@ pub(crate) fn push_non_block_children(expr: &Expr, out: &mut Vec<ExprId>) {
                 out.push(*e);
             }
         }
-        Expr::Tuple(xs) | Expr::Array(xs) => out.extend(xs.iter().copied()),
+        Expr::Tuple(xs) | Expr::Array(xs) | Expr::ParBool { operands: xs, .. } => {
+            out.extend(xs.iter().copied());
+        }
         Expr::Record(fs) => {
             for f in fs {
                 if let Some(v) = f.value {

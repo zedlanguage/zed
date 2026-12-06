@@ -42,6 +42,23 @@ pub(super) fn hash_step_expr_data(
                 }
             }
         }
+        Expr::ParBool { op, operands } => {
+            h.write_tag(0x86);
+            h.write_u8(*op as u8);
+            h.write_u64(u64::try_from(operands.len()).unwrap_or(u64::MAX));
+            for &e in operands.iter().rev() {
+                work.push(HashWork::Expr(e));
+            }
+        }
+        Expr::Annotated { annots, expr } => {
+            h.write_tag(0x87);
+            h.write_u64(u64::try_from(annots.len()).unwrap_or(u64::MAX));
+            work.push(HashWork::Expr(*expr));
+            for a in annots.iter().rev() {
+                h.write_str(interner.resolve_or_empty(a.name));
+                crate::export_hash_ty::hash_call_args(&a.args, interner, h, work);
+            }
+        }
         Expr::Display(display) => hash_display_expr(display, h, work),
         other => hash_step_expr_range_with(other, interner, h, work),
     }

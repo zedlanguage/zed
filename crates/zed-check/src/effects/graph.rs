@@ -16,12 +16,13 @@ use crate::env::TypeEnv;
 use crate::ports::PortDirection;
 
 use super::ExternalEffects;
-use super::annotate::{annotate_all_expr_effects, is_hof_call_expr};
-use super::collect::collect_nodes_and_ports;
+use super::annotate::{annotate_all_expr_effects, stmt_push_is_keypath};
+use super::collect::{add_call_effect_edges, collect_nodes_and_ports};
 use super::dead_branch::{DeadBranchTable, finalize_dead_branches};
-use super::direct::{classify_ast_type_is_port_struct, is_pure_hof_combinator};
+use super::direct::classify_ast_type_is_port_struct;
 use super::facts::{FactSummary, direct_expr_facts, extract_type_facts, stmt_direct_push_grant};
 use super::params::compute_called_params;
+use super::port_policy::{PortCommuteFacet, extract_type_port_policy, is_clock_name};
 use super::pruned_writes::compute_pruned_writes;
 use super::walk::{stmt_is_non_primed_push, walk_live_body_items};
 
@@ -58,6 +59,9 @@ pub(super) struct GraphBuild<'a> {
     pub(super) node_idx: FastHashMap<EffNodeKey, u32>,
     pub(super) param_owner: FastHashMap<DefId, (u32, usize)>,
     pub(super) port_dirs: FastHashMap<DefId, PortDirection>,
+    pub(super) order_independent_ports: FastHashSet<DefId>,
+    pub(super) port_commutes: FastHashMap<DefId, PortCommuteFacet>,
+    pub(super) port_commutes_by_name: FastHashMap<SymId, PortCommuteFacet>,
     pub(super) port_struct_defs: FastHashSet<DefId>,
     pub(super) pure_struct_defs: FastHashSet<DefId>,
     pub(super) def_var_facts: FastHashMap<DefId, FactSummary>,
@@ -83,6 +87,9 @@ impl<'a> GraphBuild<'a> {
             node_idx: FastHashMap::default(),
             param_owner: FastHashMap::default(),
             port_dirs: FastHashMap::default(),
+            order_independent_ports: FastHashSet::default(),
+            port_commutes: FastHashMap::default(),
+            port_commutes_by_name: FastHashMap::default(),
             port_struct_defs: FastHashSet::default(),
             pure_struct_defs: FastHashSet::default(),
             def_var_facts: FastHashMap::default(),
@@ -127,6 +134,16 @@ impl<'a> GraphBuild<'a> {
                     let tf = extract_type_facts(self.ast, ty_id, self.interner);
                     if !tf.is_empty() {
                         self.def_var_facts.entry(d).or_default().join_in_place(&tf);
+                    }
+                    let (ty_oi, ty_comm, ty_clock) =
+                        extract_type_port_policy(self.ast, ty_id, self.interner);
+                    let name_is_clock = self.interner.resolve(p.name).is_some_and(is_clock_name);
+                    if ty_oi && !ty_clock && !name_is_clock {
+                        self.order_independent_ports.insert(d);
+                    }
+                    if ty_comm != PortCommuteFacet::None {
+                        self.port_commutes.insert(d, ty_comm);
+                        self.port_commutes_by_name.insert(p.name, ty_comm);
                     }
                     match classify_ast_type_is_port_struct(self.ast, ty_id, self.interner) {
                         Some(true) => {
@@ -243,16 +260,20 @@ pub(crate) fn infer_unit_effects(
     interner: &Interner,
 ) {
     let mut dead = std::mem::take(&mut env.effects.dead_branches);
-    finalize_dead_branches(env, ast, top_decls, resolved, interner, &mut dead);
-    let (mut table, pruned_effectful) = {
+    let full_scan = finalize_dead_branches(env, ast, top_decls, resolved, interner, &mut dead);
+    let (mut table, pruned_effectful, port_commutes, port_commutes_by_name) = {
         let mut gb = GraphBuild::new(env, ast, resolved, interner, &dead);
         collect_nodes_and_ports(&mut gb, top_decls);
         let called_params = compute_called_params(&gb);
         let solved = solve_effect_scc_graph(&gb, &called_params);
-        annotate_all_expr_effects(&gb, &called_params, &solved, top_decls)
+        let (t, pe) = annotate_all_expr_effects(&gb, &called_params, &solved, top_decls);
+        (t, pe, gb.port_commutes, gb.port_commutes_by_name)
     };
     dead.pruned_effectful_exprs = pruned_effectful;
     table.dead_branches = dead;
+    table.cryptosafe_full_scan_par_bools = full_scan;
+    table.port_commutes = port_commutes;
+    table.port_commutes_by_name = port_commutes_by_name;
     env.effects = table;
 }
 
@@ -283,47 +304,17 @@ fn solve_effect_scc_graph(
             }
             continue;
         }
-        let mut eff = direct[nid];
-        let mut facts = std::mem::take(&mut direct_facts[nid]);
-        let mut has_push_write = false;
-        let mut push_grants = Vec::new();
-        walk_live_body_items(
-            gb.ast,
-            gb.dead,
+        scan_live_node_body(
+            gb,
             body,
-            |eid| {
-                let df = direct_expr_facts(gb, eid);
-                eff |= df.effects;
-                facts.join_in_place(&df);
-                add_call_effect_edges(
-                    gb,
-                    u,
-                    eid,
-                    called_params,
-                    &mut builder,
-                    &mut targets,
-                    &mut arg_targets,
-                );
-            },
-            |sid| {
-                if stmt_is_non_primed_push(gb.ast, sid, gb.interner) {
-                    has_push_write = true;
-                    if let Some(grant) = stmt_direct_push_grant(gb.ast, sid, gb.interner) {
-                        push_grants.push(grant);
-                    }
-                }
-            },
-            |dead_root| dead_roots[nid].push(dead_root),
+            u,
+            called_params,
+            &mut direct[nid],
+            &mut direct_facts[nid],
+            &mut dead_roots[nid],
+            &mut builder,
+            (&mut targets, &mut arg_targets),
         );
-        if has_push_write {
-            eff |= ExternalEffects::WRITES;
-            for grant in push_grants {
-                facts.insert_capability_grant(grant);
-            }
-        }
-        facts.effects |= eff;
-        direct[nid] = eff;
-        direct_facts[nid] = facts;
     }
 
     let graph = builder.build();
@@ -337,6 +328,57 @@ fn solve_effect_scc_graph(
         &dead_roots,
         called_params,
     )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "live-body scanner populates direct effects, facts, dead roots, and SCC graph edges in one pass"
+)]
+fn scan_live_node_body(
+    gb: &GraphBuild<'_>,
+    body: ExprId,
+    u: DsNodeId,
+    called_params: &FastHashSet<(u32, usize)>,
+    direct_eff: &mut ExternalEffects,
+    direct_facts: &mut FactSummary,
+    dead_roots: &mut Vec<ExprId>,
+    builder: &mut DiGraphBuilder,
+    scratch: (&mut Vec<u32>, &mut Vec<u32>),
+) {
+    let (targets, arg_targets) = scratch;
+    let mut eff = *direct_eff;
+    let (mut push_w, mut push_non_kp) = (false, false);
+    let mut push_grants = Vec::new();
+    walk_live_body_items(
+        gb.ast,
+        gb.dead,
+        body,
+        |eid| {
+            let df = direct_expr_facts(gb, eid);
+            eff |= df.effects;
+            direct_facts.join_in_place(&df);
+            add_call_effect_edges(gb, u, eid, called_params, builder, targets, arg_targets);
+        },
+        |sid| {
+            if stmt_is_non_primed_push(gb.ast, sid, gb.interner) {
+                push_w = true;
+                push_non_kp |= !stmt_push_is_keypath(gb, sid);
+                if let Some(grant) = stmt_direct_push_grant(gb.ast, sid, gb.interner) {
+                    push_grants.push(grant);
+                }
+            }
+        },
+        |dead_root| dead_roots.push(dead_root),
+    );
+    if push_w {
+        eff |= ExternalEffects::WRITES;
+        direct_facts.writes_non_keypath_external |= push_non_kp;
+        for grant in push_grants {
+            direct_facts.insert_capability_grant(grant);
+        }
+    }
+    direct_facts.effects |= eff;
+    *direct_eff = eff;
 }
 
 fn propagate_sccs(
@@ -375,102 +417,5 @@ fn propagate_sccs(
         effs,
         facts,
         pruned_writes,
-    }
-}
-
-fn add_call_effect_edges(
-    gb: &GraphBuild<'_>,
-    caller: DsNodeId,
-    eid: ExprId,
-    called_params: &FastHashSet<(u32, usize)>,
-    builder: &mut DiGraphBuilder,
-    targets: &mut Vec<u32>,
-    arg_targets: &mut Vec<u32>,
-) {
-    let Some(expr) = gb.ast.expr(eid) else {
-        return;
-    };
-    match expr {
-        Expr::Call { callee, args } => {
-            targets.clear();
-            gb.resolve_call_callees(eid, Some(*callee), targets);
-            let is_hof = is_hof_call_expr(gb, *callee);
-            wire_call_and_callbacks(
-                gb,
-                caller,
-                args,
-                0,
-                is_hof,
-                targets,
-                called_params,
-                builder,
-                arg_targets,
-            );
-        }
-        Expr::MethodCall { method, args, .. } | Expr::MutMethodCall { method, args, .. } => {
-            targets.clear();
-            gb.resolve_method_callees(eid, *method, targets);
-            let is_hof = gb
-                .interner
-                .resolve(*method)
-                .is_some_and(is_pure_hof_combinator);
-            wire_call_and_callbacks(
-                gb,
-                caller,
-                args,
-                1,
-                is_hof,
-                targets,
-                called_params,
-                builder,
-                arg_targets,
-            );
-        }
-        Expr::InfixCall { .. } => {
-            targets.clear();
-            gb.resolve_call_callees(eid, None, targets);
-            for &t in targets.iter() {
-                builder.add_edge(caller, DsNodeId(t));
-            }
-        }
-        _ => {}
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "call-edge connector threads graph context, caller, args, offset, hof flag, callees, mask, builder, and buffer"
-)]
-fn wire_call_and_callbacks(
-    gb: &GraphBuild<'_>,
-    caller: DsNodeId,
-    args: &[CallArg],
-    pos_offset: usize,
-    is_hof: bool,
-    callees: &[u32],
-    called_params: &FastHashSet<(u32, usize)>,
-    builder: &mut DiGraphBuilder,
-    arg_targets: &mut Vec<u32>,
-) {
-    for &t in callees {
-        builder.add_edge(caller, DsNodeId(t));
-    }
-    for (pos, arg) in args.iter().enumerate() {
-        let Some(val) = arg.value else {
-            continue;
-        };
-        let invokes_arg = is_hof
-            || callees.iter().any(|&cn| {
-                let pidx = gb.match_arg_param_idx(cn, arg, pos + pos_offset);
-                called_params.contains(&(cn, pidx))
-            });
-        if !invokes_arg {
-            continue;
-        }
-        arg_targets.clear();
-        gb.resolve_callable_targets(val, arg_targets);
-        for &at in arg_targets.iter() {
-            builder.add_edge(caller, DsNodeId(at));
-        }
     }
 }

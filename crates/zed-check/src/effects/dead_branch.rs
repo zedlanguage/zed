@@ -258,14 +258,15 @@ pub(super) fn finalize_dead_branches(
     resolved: &ResolvedUnit,
     interner: &Interner,
     dead: &mut DeadBranchTable,
-) {
+) -> FastHashSet<ExprId> {
     dead.dead_subtrees.clear();
     dead.pruned_effectful_exprs.clear();
-    if dead.entries.is_empty() {
-        return;
+    let full_scan =
+        unprune_cryptosafe_secret_branches(env, ast, top_decls, resolved, interner, dead);
+    if !dead.entries.is_empty() {
+        populate_dead_subtrees(ast, top_decls, dead);
     }
-    unprune_cryptosafe_secret_branches(env, ast, top_decls, resolved, interner, dead);
-    populate_dead_subtrees(ast, top_decls, dead);
+    full_scan
 }
 
 fn populate_dead_subtrees(ast: &AstArena, top_decls: &[DeclId], dead: &mut DeadBranchTable) {

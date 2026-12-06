@@ -13,6 +13,38 @@ use crate::elab::lower_expr_else::step_else_or_match;
 use crate::elab::lower_expr_step::{LowerStep, SavedLambdaEnv, ScopeMark, ZirLowerer, pop_val};
 use crate::elab::lower_ty::lower_type_to_edge_fact;
 
+pub(crate) fn exec_return_stmt(
+    ctx: &mut ZirLowerer<'_>,
+    exprs: &[ExprId],
+    span: Span,
+    work: &mut Vec<LowerStep>,
+) -> Result<(), ElabError> {
+    if ctx.non_tail_depth > 0 {
+        return Err(ElabError::UnsupportedExpr {
+            kind: "non-tail return inside value expression",
+            span,
+        });
+    }
+    let fact = match exprs {
+        [] => EdgeFact::typed(ZirType::Unit),
+        [only] => ctx.expr_fact(*only),
+        many => EdgeFact::typed(ZirType::Tuple(
+            many.iter().map(|&e| ctx.expr_fact(e).ty).collect(),
+        )),
+    };
+    work.extend([
+        LowerStep::FinishReturnStmt {
+            count: exprs.len(),
+            fact,
+            span,
+        },
+        LowerStep::PopNonTail,
+    ]);
+    ctx.non_tail_depth += 1;
+    work.extend(exprs.iter().rev().copied().map(LowerStep::EnterExpr));
+    Ok(())
+}
+
 pub(crate) fn step_control_flow(
     ctx: &mut ZirLowerer<'_>,
     step: LowerStep,

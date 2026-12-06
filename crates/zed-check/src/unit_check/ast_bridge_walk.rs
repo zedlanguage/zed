@@ -119,6 +119,7 @@ pub(super) fn push_expr_children(expr: &Expr, ast: &AstArena, q: &mut AstWorkQue
         Expr::WithFacet { base, args, .. } => push_callee_and_args(*base, args, &mut q.exprs),
         Expr::Block { stmts, tail } => push_block(stmts, *tail, ast, q),
         Expr::Unary { operand: e, .. }
+        | Expr::Annotated { expr: e, .. }
         | Expr::Field { receiver: e, .. }
         | Expr::SafeField { receiver: e, .. }
         | Expr::ReadFacet { receiver: e, .. }
@@ -147,7 +148,9 @@ pub(super) fn push_expr_children(expr: &Expr, ast: &AstArena, q: &mut AstWorkQue
         | Expr::MutMethodCall {
             receiver: c, args, ..
         } => push_callee_and_args(*c, args, &mut q.exprs),
-        Expr::Tuple(xs) | Expr::Array(xs) => q.exprs.extend(xs.iter().rev().copied()),
+        Expr::Tuple(xs) | Expr::Array(xs) | Expr::ParBool { operands: xs, .. } => {
+            q.exprs.extend(xs.iter().rev().copied());
+        }
         Expr::Record(fields) => push_record_fields(fields, &mut q.exprs),
         Expr::Display(disp) => push_display_expr(disp, &mut q.exprs),
         Expr::StringInterp { parts, .. } => push_string_parts(parts, &mut q.exprs),

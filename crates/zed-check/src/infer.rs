@@ -393,13 +393,29 @@ fn enter_op_or_coll(
             });
             push_synth_rev(items, work);
         }
+        Expr::ParBool { .. } | Expr::Index { .. } => enter_par_or_index(id, expr, span, work),
+        _ => return false,
+    }
+    true
+}
+
+fn enter_par_or_index(id: ExprId, expr: &Expr, span: Span, work: &mut Vec<Step>) {
+    match expr {
+        Expr::ParBool { op, operands } => {
+            work.push(Step::FinishParBool {
+                id,
+                op: *op,
+                operands: operands.clone(),
+                span,
+            });
+            push_synth_rev(operands, work);
+        }
         Expr::Index { receiver, index } => {
             work.push(Step::FinishIndex { id });
             push_synth_rev(&[*receiver, *index], work);
         }
-        _ => return false,
+        _ => {}
     }
-    true
 }
 
 fn enter_ctrl_or_call(
@@ -415,6 +431,10 @@ fn enter_ctrl_or_call(
         return;
     }
     match expr {
+        Expr::Annotated { expr: inner, .. } => {
+            work.push(Step::FinishAnnotated { id });
+            work.push(Step::EnterExpr { id: *inner, mode });
+        }
         Expr::Block { stmts, tail } => work.push(Step::EnterBlock {
             id,
             stmts: stmts.clone(),

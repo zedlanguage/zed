@@ -13,17 +13,27 @@ mod collect;
 mod cryptosafe;
 mod cryptosafe_bind;
 mod dead_branch;
+mod demand_cone;
+mod demand_cone_collect;
+mod demand_cone_eval;
+mod demand_cone_keys;
+mod demand_cone_own;
+mod demand_cone_par;
+mod demand_cone_state;
 mod direct;
 mod facts;
 mod graph;
+mod par_bool_diag;
 mod params;
+mod port_policy;
 mod pruned_writes;
 mod walk;
 
 use std::ops::{BitOr, BitOrAssign};
 
 use zed_ds::DenseMap;
-use zed_intern::Interner;
+use zed_hash::{FastHashMap, FastHashSet};
+use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_syntax::ast::{AstArena, DeclId, ExprId};
 
@@ -37,12 +47,16 @@ pub(crate) use self::dead_branch::{
     expr_type_contradicts_pol, is_else_arm_dead, record_pruned_if_branch,
     record_pruned_if_else_branch,
 };
+pub(crate) use self::demand_cone::check_unit_demand_cones;
 pub(crate) use self::direct::{is_builtin_or_unresolved_callee, is_builtin_write_sink_name};
 pub(crate) use self::graph::infer_unit_effects;
+pub(crate) use self::par_bool_diag::finish_par_bool;
 pub(crate) use self::walk::{push_non_block_children, push_stmt_body_exprs};
 
 static EMPTY_FACT_SUMMARY: FactSummary = FactSummary {
     effects: ExternalEffects::PURE,
+    reads_order_dependent_external: false,
+    writes_non_keypath_external: false,
     taints: Vec::new(),
     capability_grants: Vec::new(),
     facets: Vec::new(),
@@ -154,6 +168,13 @@ pub struct EffectTable {
     pub lambda_facts: DenseMap<u32, FactSummary>,
     /// Path-sensitive statically dead branches (`design/05-02 §2.5`).
     pub dead_branches: DeadBranchTable,
+    /// `@cryptosafe` `Expr::ParBool` nodes with secret-dependent operands that
+    /// must lower to branch-free full-scan evaluation (`design/03-02 §3`).
+    pub cryptosafe_full_scan_par_bools: FastHashSet<ExprId>,
+    /// Per-port commutation facets (`#all`, `#interchangeable`, `#keypath`, `#distinctKeys`).
+    pub(crate) port_commutes: FastHashMap<DefId, port_policy::PortCommuteFacet>,
+    /// Port commutation facets keyed by bound port name for push statements.
+    pub(crate) port_commutes_by_name: FastHashMap<SymId, port_policy::PortCommuteFacet>,
 }
 
 impl EffectTable {
@@ -247,6 +268,39 @@ impl EffectTable {
         self.dead_branches.dead_reason(expr)
     }
 
+    /// Returns `expr::readsOrderDependentExternal` in `O(1)` (`design/03-06 §6.1`).
+    #[must_use]
+    pub fn expr_reads_order_dependent_external(&self, expr: ExprId) -> bool {
+        self.expr_fact_summary(expr).reads_order_dependent_external
+    }
+
+    /// Returns `def::readsOrderDependentExternal` in `O(1)` (`design/03-06 §6.1`).
+    #[must_use]
+    pub fn def_reads_order_dependent_external(&self, def: DefId) -> bool {
+        self.def_fact_summary(def).reads_order_dependent_external
+    }
+
+    /// Returns `true` in `O(1)` iff `expr` performs only order-independent external reads.
+    #[must_use]
+    pub fn expr_is_order_independent_read(&self, expr: ExprId) -> bool {
+        let f = self.expr_fact_summary(expr);
+        f.effects.reads_external && !f.reads_order_dependent_external && !f.effects.writes_external
+    }
+
+    /// Returns `true` in `O(1)` iff `def` performs only order-independent external reads.
+    #[must_use]
+    pub fn def_is_order_independent_read(&self, def: DefId) -> bool {
+        let f = self.def_fact_summary(def);
+        f.effects.reads_external && !f.reads_order_dependent_external && !f.effects.writes_external
+    }
+
+    /// Returns `true` in `O(1)` iff `expr` is a `@cryptosafe` `ParBool` requiring
+    /// branch-free full-scan evaluation (`design/03-02 §3`).
+    #[must_use]
+    pub fn is_cryptosafe_full_scan_par_bool(&self, expr: ExprId) -> bool {
+        self.cryptosafe_full_scan_par_bools.contains(&expr)
+    }
+
     /// Returns the unit-wide [`DeadBranchTable`].
     #[must_use]
     pub fn dead_branches(&self) -> &DeadBranchTable {
@@ -326,6 +380,37 @@ impl TypedUnit {
     #[must_use]
     pub fn dead_branch_reason(&self, expr: ExprId) -> Option<DeadBranchReason> {
         self.effects.dead_branch_reason(expr)
+    }
+
+    /// Queries `expr::readsOrderDependentExternal` in `O(1)` (`design/03-06 §6.1`).
+    #[must_use]
+    pub fn expr_reads_order_dependent_external(&self, expr: ExprId) -> bool {
+        self.effects.expr_reads_order_dependent_external(expr)
+    }
+
+    /// Queries `def::readsOrderDependentExternal` in `O(1)` (`design/03-06 §6.1`).
+    #[must_use]
+    pub fn def_reads_order_dependent_external(&self, def: DefId) -> bool {
+        self.effects.def_reads_order_dependent_external(def)
+    }
+
+    /// Returns `true` in `O(1)` iff `expr` performs only order-independent external reads.
+    #[must_use]
+    pub fn expr_is_order_independent_read(&self, expr: ExprId) -> bool {
+        self.effects.expr_is_order_independent_read(expr)
+    }
+
+    /// Returns `true` in `O(1)` iff `def` performs only order-independent external reads.
+    #[must_use]
+    pub fn def_is_order_independent_read(&self, def: DefId) -> bool {
+        self.effects.def_is_order_independent_read(def)
+    }
+
+    /// Returns `true` in `O(1)` iff `expr` is a `@cryptosafe` `ParBool` requiring
+    /// branch-free full-scan evaluation (`design/03-02 §3`).
+    #[must_use]
+    pub fn is_cryptosafe_full_scan_par_bool(&self, expr: ExprId) -> bool {
+        self.effects.is_cryptosafe_full_scan_par_bool(expr)
     }
 
     /// Returns the unit-wide [`DeadBranchTable`] (`design/05-02 §2.5`).

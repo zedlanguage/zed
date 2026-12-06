@@ -29,6 +29,16 @@ pub(crate) fn step_else_and_match(
         Step::AfterShortCircuitLhs { .. } | Step::FinishShortCircuit { .. } => {
             step_short_circuit(env, inputs, step, work, vals);
         }
+        Step::FinishParBool {
+            id,
+            op,
+            operands,
+            span,
+        } => crate::effects::finish_par_bool(env, inputs, id, op, &operands, span, vals),
+        Step::FinishAnnotated { id } => {
+            let ty = vals.pop().unwrap_or(env.arena.never);
+            record(env, id, ty, vals);
+        }
         Step::EnterElse { .. }
         | Step::AfterElseBase { .. }
         | Step::NextElseArm { .. }

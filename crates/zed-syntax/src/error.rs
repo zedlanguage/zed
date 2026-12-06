@@ -61,6 +61,23 @@ pub enum SyntaxError {
         /// Source span of the chained operator.
         span: Span,
     },
+    /// Unparenthesized mixing of sequential (`&&`/`||`) and parallel (`&&&`/`|||`)
+    /// boolean operators at the same precedence level (`design/03-02 §2.6`).
+    #[error("cannot mix `{first_op}` and `{second_op}` without parentheses")]
+    MixedParSeqBool {
+        /// Preceding operator spelling (`"&&"`, `"&&&"`, `"||"`, or `"|||"`).
+        first_op: &'static str,
+        /// Conflicting operator spelling at the same precedence level.
+        second_op: &'static str,
+        /// Span covering the left chain `(a first_op b)` before `second_op`.
+        lhs_span: Span,
+        /// Span covering the middle operand `b` right before `second_op`.
+        mid_span: Span,
+        /// Span covering the right operand `c` right after `second_op`.
+        rhs_span: Span,
+        /// Span of the conflicting operator token.
+        span: Span,
+    },
     /// Unterminated string literal.
     #[error("unterminated string literal")]
     UnterminatedString {
@@ -208,6 +225,7 @@ impl SyntaxError {
             | Self::SourceTooLarge { span, .. }
             | Self::NestingTooDeep { span, .. }
             | Self::NonAssociativeOp { span, .. }
+            | Self::MixedParSeqBool { span, .. }
             | Self::UnterminatedString { span, .. }
             | Self::UnterminatedBlockComment { span, .. }
             | Self::InvalidStringIndent { span, .. }

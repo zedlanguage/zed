@@ -5,8 +5,8 @@ use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, BinOp, BindTarget, CallArg, ElseArm, ExprId, FieldUpdate, MatchArm, Param, RangeKind,
-    RecordField as AstRecordField, StmtId, UnaryOp,
+    Annot, BinOp, BindTarget, CallArg, ElseArm, ExprId, FieldUpdate, MatchArm, ParBoolOp, Param,
+    RangeKind, RecordField as AstRecordField, StmtId, UnaryOp,
 };
 use zed_types::TypeId;
 
@@ -189,6 +189,15 @@ pub(crate) enum Step {
         mark: TxMark,
         rhs_unreachable: bool,
         span: Span,
+    },
+    FinishParBool {
+        id: ExprId,
+        op: ParBoolOp,
+        operands: Vec<ExprId>,
+        span: Span,
+    },
+    FinishAnnotated {
+        id: ExprId,
     },
     EvalPunArg {
         name: SymId,

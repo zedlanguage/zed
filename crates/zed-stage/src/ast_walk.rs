@@ -43,7 +43,15 @@ pub(crate) fn push_expr_children(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId
         | E::WithFacet { base: c, args, .. } => {
             s.extend([*c].into_iter().chain(args.iter().filter_map(|a| a.value)));
         }
-        E::Tuple(xs) | E::Array(xs) => s.extend(xs.iter().copied()),
+        E::Tuple(xs) | E::Array(xs) | E::ParBool { operands: xs, .. } => {
+            s.extend(xs.iter().copied());
+        }
+        E::Annotated { annots, expr } => {
+            s.push(*expr);
+            for a in annots {
+                s.extend(a.args.iter().filter_map(|arg| arg.value));
+            }
+        }
         E::StringInterp { parts, .. } => push_interp_children(parts, s),
         E::Display(d) => push_display_children(d, s),
         E::Record(fs) => s.extend(fs.iter().filter_map(|f| f.value)),

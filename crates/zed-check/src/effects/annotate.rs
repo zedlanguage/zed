@@ -9,12 +9,13 @@ use zed_hash::FastHashSet;
 use zed_syntax::ast::{CallArg, Decl, DeclId, Expr, ExprId, Stmt, StmtId};
 
 use super::direct::{
-    builtin_call_effects, direct_facet_read_effects, direct_field_read_effects,
-    direct_method_effects, direct_name_or_index_read_effects, is_builtin_or_unresolved_callee,
+    builtin_call_effect_detail, direct_facet_read_detail, direct_field_read_detail,
+    direct_method_detail, direct_name_or_index_detail, is_builtin_or_unresolved_callee,
     is_primed_loop_push, is_pure_hof_combinator,
 };
 use super::facts::{FactSummary, direct_expr_facts, stmt_direct_push_grant};
 use super::graph::{EffNodeKey, GraphBuild, SolvedNodes};
+use super::port_policy::{DirectEffectDetail, PortCommuteFacet, is_builtin_keypath_push_target};
 use super::walk::{
     push_all_expr_children_for_annotation, push_decl_roots_for_annotation, push_non_block_children,
 };
@@ -365,6 +366,9 @@ fn record_push_stmt(
         if !parent_dead {
             out.eff |= ExternalEffects::WRITES;
             out.facts.effects |= ExternalEffects::WRITES;
+            if !push_target_is_keypath(gb, target) {
+                out.facts.writes_non_keypath_external = true;
+            }
             if let Some(grant) = stmt_direct_push_grant(gb.ast, sid, gb.interner) {
                 out.facts.insert_capability_grant(grant);
             }
@@ -376,9 +380,44 @@ fn record_push_stmt(
     }
 }
 
+pub(super) fn stmt_push_is_keypath(gb: &GraphBuild<'_>, sid: StmtId) -> bool {
+    match gb.ast.stmt(sid) {
+        Some(Stmt::Push { target, .. }) => push_target_is_keypath(gb, target),
+        Some(&Stmt::Decl(mut did)) => {
+            while let Some(Decl::Annotated { decl, .. }) = gb.ast.decl(did) {
+                did = *decl;
+            }
+            matches!(gb.ast.decl(did), Some(Decl::Push { target, .. }) if push_target_is_keypath(gb, target))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn push_target_is_keypath(
+    gb: &GraphBuild<'_>,
+    target: &zed_syntax::ast::PushTarget,
+) -> bool {
+    if is_builtin_keypath_push_target(target, gb.interner) {
+        return true;
+    }
+    if target.path.len() == 1
+        && target.port.is_none()
+        && let Some(&sym) = target.path.first()
+        && let Some(&comm) = gb.port_commutes_by_name.get(&sym)
+        && matches!(comm, PortCommuteFacet::All | PortCommuteFacet::Keypath)
+    {
+        return true;
+    }
+    false
+}
+
 pub(super) fn direct_expr_effect(gb: &GraphBuild<'_>, eid: ExprId) -> ExternalEffects {
+    direct_expr_effect_detail(gb, eid).effects
+}
+
+pub(super) fn direct_expr_effect_detail(gb: &GraphBuild<'_>, eid: ExprId) -> DirectEffectDetail {
     let Some(expr) = gb.ast.expr(eid) else {
-        return ExternalEffects::PURE;
+        return DirectEffectDetail::PURE;
     };
     match expr {
         Expr::Call { callee, .. } => {
@@ -386,22 +425,22 @@ pub(super) fn direct_expr_effect(gb: &GraphBuild<'_>, eid: ExprId) -> ExternalEf
                 && is_builtin_or_unresolved_callee(gb.resolved, *callee)
                 && let Some(name) = gb.interner.resolve(*sym)
             {
-                return builtin_call_effects(name);
+                return builtin_call_effect_detail(name);
             }
-            ExternalEffects::PURE
+            DirectEffectDetail::PURE
         }
         Expr::MethodCall {
             receiver, method, ..
         }
         | Expr::MutMethodCall {
             receiver, method, ..
-        } => direct_method_effects(gb, *receiver, *method),
+        } => direct_method_detail(gb, *receiver, *method),
         Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
-            direct_field_read_effects(gb, *receiver, *field)
+            direct_field_read_detail(gb, *receiver, *field)
         }
-        Expr::ReadFacet { receiver, facet } => direct_facet_read_effects(gb, *receiver, *facet),
-        Expr::Name(_) | Expr::Index { .. } => direct_name_or_index_read_effects(gb, eid),
-        _ => ExternalEffects::PURE,
+        Expr::ReadFacet { receiver, facet } => direct_facet_read_detail(gb, *receiver, *facet),
+        Expr::Name(_) | Expr::Index { .. } => direct_name_or_index_detail(gb, eid),
+        _ => DirectEffectDetail::PURE,
     }
 }
 

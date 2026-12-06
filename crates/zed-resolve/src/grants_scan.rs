@@ -210,6 +210,29 @@ fn push_scan_keys(keys: &[IndexKey], work: &mut Vec<ScanWork>) {
     }
 }
 
+fn resolve_expr_shadowing(
+    ctx: &ScanCtx<'_>,
+    id: ExprId,
+    expr: &Expr,
+    callees: &mut Vec<DefId>,
+) -> bool {
+    let (Some(ures), Some(ws)) = (ctx.unit_res, ctx.workspace) else {
+        return false;
+    };
+    let allow_method = matches!(expr, Expr::MethodCall { .. });
+    if let Some(set_id) = ures.expr_ufcs_set(id)
+        && let Some(set) = ws.overloads.get(set_id)
+    {
+        callees.extend(set.candidates.iter().copied());
+        return are_all_user_defs(set.candidates, ws, allow_method);
+    }
+    if let Some(res) = ures.expr_resolution(id) {
+        record_resolution_callees(res, ws, callees);
+        return is_shadowed_by_user(res, ws, allow_method);
+    }
+    false
+}
+
 fn step_scan_expr(
     ctx: &ScanCtx<'_>,
     id: ExprId,
@@ -221,20 +244,7 @@ fn step_scan_expr(
         return;
     };
     let span = ctx.arena.expr_span(id).unwrap_or_else(Span::synthetic);
-    let mut shadowed_by_user = false;
-    if let (Some(ures), Some(ws)) = (ctx.unit_res, ctx.workspace) {
-        if let Some(set_id) = ures.expr_ufcs_set(id)
-            && let Some(set) = ws.overloads.get(set_id)
-        {
-            callees.extend(set.candidates.iter().copied());
-            let allow_method = matches!(expr, Expr::MethodCall { .. });
-            shadowed_by_user = are_all_user_defs(set.candidates, ws, allow_method);
-        } else if let Some(res) = ures.expr_resolution(id) {
-            record_resolution_callees(res, ws, callees);
-            let allow_method = matches!(expr, Expr::MethodCall { .. });
-            shadowed_by_user = is_shadowed_by_user(res, ws, allow_method);
-        }
-    }
+    let shadowed_by_user = resolve_expr_shadowing(ctx, id, expr, callees);
     match expr {
         Expr::Name(sym) => {
             maybe_record_builtin_cap(*sym, shadowed_by_user, span, ctx.interner, caps);
@@ -282,6 +292,13 @@ fn step_scan_expr(
                 });
             }
             work.push(ScanWork::Expr(*receiver));
+        }
+        Expr::Annotated { annots, expr } => {
+            for a in annots {
+                collect_annot_caps(a, ctx.arena, ctx.interner, caps);
+                scan_call_args(ctx, id, &a.args, caps, callees, work);
+            }
+            work.push(ScanWork::Expr(*expr));
         }
         Expr::Record(fields) => scan_record_fields(ctx, id, fields, caps, callees, work),
         other => push_expr_children(other, work),
@@ -416,10 +433,11 @@ fn push_expr_children(expr: &Expr, work: &mut Vec<ScanWork>) {
         }
         Expr::Tuple(items)
         | Expr::Array(items)
+        | Expr::ParBool {
+            operands: items, ..
+        }
         | Expr::Display(zed_syntax::ast::DisplayExpr::Set(items)) => {
-            for &e in items {
-                work.push(ScanWork::Expr(e));
-            }
+            work.extend(items.iter().copied().map(ScanWork::Expr));
         }
         Expr::Display(zed_syntax::ast::DisplayExpr::Map(entries)) => {
             for &(k, v) in entries {
@@ -435,9 +453,7 @@ fn push_expr_children(expr: &Expr, work: &mut Vec<ScanWork>) {
 fn push_expr_ctrl_children(expr: &Expr, work: &mut Vec<ScanWork>) {
     match expr {
         Expr::Block { stmts, tail } => {
-            if let Some(t) = tail {
-                work.push(ScanWork::Expr(*t));
-            }
+            work.extend(tail.map(ScanWork::Expr));
             work.extend(stmts.iter().copied().map(ScanWork::Stmt));
         }
         Expr::Lambda { params, body } => {
@@ -449,11 +465,8 @@ fn push_expr_ctrl_children(expr: &Expr, work: &mut Vec<ScanWork>) {
             then_branch,
             else_branch,
         } => {
-            if let Some(e) = else_branch {
-                work.push(ScanWork::Expr(*e));
-            }
-            work.push(ScanWork::Expr(*then_branch));
-            work.push(ScanWork::Expr(*cond));
+            work.extend(else_branch.map(ScanWork::Expr));
+            work.extend([ScanWork::Expr(*then_branch), ScanWork::Expr(*cond)]);
         }
         Expr::With { base, updates } => {
             work.extend(updates.iter().map(|u| ScanWork::Expr(u.value)));
@@ -466,17 +479,13 @@ fn push_expr_ctrl_children(expr: &Expr, work: &mut Vec<ScanWork>) {
         Expr::Match { scrutinee, arms } => {
             for a in arms {
                 work.push(ScanWork::Expr(a.body));
-                if let Some(g) = a.guard {
-                    work.push(ScanWork::Expr(g));
-                }
+                work.extend(a.guard.map(ScanWork::Expr));
             }
             work.push(ScanWork::Expr(*scrutinee));
         }
         Expr::For { gens, guard, body } => {
             work.push(ScanWork::Expr(*body));
-            if let Some(g) = guard {
-                work.push(ScanWork::Expr(*g));
-            }
+            work.extend(guard.map(ScanWork::Expr));
             work.extend(gens.iter().map(|g| ScanWork::Expr(g.iter)));
         }
         Expr::Loop { body, .. } => work.push(ScanWork::Expr(*body)),

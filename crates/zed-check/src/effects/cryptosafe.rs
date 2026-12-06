@@ -51,7 +51,10 @@ impl CryptoScan {
 }
 
 /// Removes dead-branch entries inside `@cryptosafe` scopes whose controlling
-/// guard depends on secret-tainted data (`design/05-02 §2.5(4)`).
+/// guard depends on secret-tainted data (`design/05-02 §2.5(4)`), and returns
+/// all `@cryptosafe` `Expr::ParBool` nodes whose live operands depend on secret
+/// data and must therefore lower to branch-free full-scan evaluation
+/// (`design/03-02 §2.6`).
 pub(super) fn unprune_cryptosafe_secret_branches(
     env: &TypeEnv,
     ast: &AstArena,
@@ -59,7 +62,7 @@ pub(super) fn unprune_cryptosafe_secret_branches(
     resolved: &ResolvedUnit,
     interner: &Interner,
     dead: &mut DeadBranchTable,
-) {
+) -> FastHashSet<ExprId> {
     let ctx = CryptoCtx {
         env,
         ast,
@@ -69,7 +72,7 @@ pub(super) fn unprune_cryptosafe_secret_branches(
     let mut scan = CryptoScan::new();
     collect_cryptosafe_and_secrets(&ctx, top_decls, &mut scan);
     if scan.cryptosafe_exprs.is_empty() {
-        return;
+        return FastHashSet::default();
     }
     propagate_secret_defs(ast, resolved, &mut scan);
 
@@ -88,6 +91,39 @@ pub(super) fn unprune_cryptosafe_secret_branches(
     for branch in to_unprune {
         dead.entries.remove(&branch);
     }
+    collect_cryptosafe_full_scan_par_bools(ast, resolved, &scan, dead, &mut memo)
+}
+
+fn collect_cryptosafe_full_scan_par_bools(
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    scan: &CryptoScan,
+    dead: &DeadBranchTable,
+    memo: &mut DenseMap<u32, bool>,
+) -> FastHashSet<ExprId> {
+    let mut full_scan = FastHashSet::default();
+    for &eid in &scan.cryptosafe_exprs {
+        let Some(Expr::ParBool { operands, .. }) = ast.expr(eid) else {
+            continue;
+        };
+        // Non-secret compile-time constant folds remain statically folded.
+        let non_secret_folded = operands.iter().any(|op| {
+            dead.entries.get(op).is_some_and(|e| {
+                e.guard_expr
+                    .is_some_and(|g| !expr_depends_on_secret(ast, resolved, scan, g, memo))
+            })
+        });
+        if non_secret_folded {
+            continue;
+        }
+        if operands
+            .iter()
+            .any(|&op| expr_depends_on_secret(ast, resolved, scan, op, memo))
+        {
+            full_scan.insert(eid);
+        }
+    }
+    full_scan
 }
 
 fn collect_cryptosafe_and_secrets(
@@ -210,6 +246,10 @@ fn scan_expr_crypto(
         if facet_call_is_secret(ctx.ast, *facet, args, ctx.interner) {
             scan.direct_secret_exprs.insert(eid);
         }
+    } else if let Expr::Annotated { annots, .. } = expr
+        && annots_have_name(annots, ctx.interner, "cryptosafe")
+    {
+        in_cs = true;
     }
     if in_cs {
         scan.cryptosafe_exprs.insert(eid);

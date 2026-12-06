@@ -127,6 +127,7 @@ pub(super) fn push_expr_subexprs(
             }
         }
         Expr::Unary { operand, .. }
+        | Expr::Annotated { expr: operand, .. }
         | Expr::Is { expr: operand, .. }
         | Expr::Field {
             receiver: operand, ..
@@ -171,7 +172,7 @@ pub(super) fn push_expr_subexprs(
 
 fn push_compound_subexprs(ast: &AstArena, expr: &Expr, out: &mut Vec<(ExprId, Option<SymId>)>) {
     match expr {
-        Expr::Tuple(xs) | Expr::Array(xs) => {
+        Expr::Tuple(xs) | Expr::Array(xs) | Expr::ParBool { operands: xs, .. } => {
             for &x in xs.iter().rev() {
                 out.push((x, None));
             }

@@ -3,7 +3,7 @@
 use zed_intern::SymId;
 use zed_span::Span;
 
-use super::{BindTarget, ExprId, PatId, StmtId, TypeId};
+use super::{Annot, BindTarget, ExprId, PatId, StmtId, TypeId};
 
 /// Unary prefix operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -81,6 +81,35 @@ impl BinOp {
             Self::IntDiv => "div",
             Self::Mod => "mod",
             Self::Pow => "^",
+        }
+    }
+}
+
+/// Parallel short-circuit boolean operator (`&&&` or `|||`, `design/03-02 §2.6`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParBoolOp {
+    /// Parallel logical AND (`&&&`).
+    And,
+    /// Parallel logical OR (`|||`).
+    Or,
+}
+
+impl ParBoolOp {
+    /// Returns the canonical ASCII spelling of this parallel boolean operator.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::And => "&&&",
+            Self::Or => "|||",
+        }
+    }
+
+    /// Returns the corresponding sequential boolean operator spelling (`&&` or `||`).
+    #[must_use]
+    pub const fn seq_str(self) -> &'static str {
+        match self {
+            Self::And => "&&",
+            Self::Or => "||",
         }
     }
 }
@@ -431,6 +460,20 @@ pub enum Expr {
         step_var: Option<SymId>,
         /// Loop body block expression.
         body: ExprId,
+    },
+    /// Flat N-ary parallel short-circuit boolean expression (`a &&& b &&& c` or `a ||| b ||| c`).
+    ParBool {
+        /// Parallel operator (`&&&` or `|||`).
+        op: ParBoolOp,
+        /// Flat ordered list of operands (`len >= 2`).
+        operands: Vec<ExprId>,
+    },
+    /// Annotated prefix expression (`@after(x) readPort()`, `@after(y) (a &&& b)`).
+    Annotated {
+        /// Leading annotations applied to `expr`.
+        annots: Vec<Annot>,
+        /// Annotated expression.
+        expr: ExprId,
     },
     /// Operator-as-function value such as `(+)`, `(*)`, `(==)`.
     OpFunc(BinOp),

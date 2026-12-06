@@ -273,10 +273,14 @@ pub enum TokenKind {
     Amp,
     /// `&&`
     AmpAmp,
+    /// `&&&`
+    AmpAmpAmp,
     /// `|`
     Pipe,
     /// `||`
     PipePipe,
+    /// `|||`
+    PipePipePipe,
     /// `!`
     Bang,
     /// `\`
@@ -355,8 +359,10 @@ impl TokenKind {
             Self::PartialArrow => "->?",
             Self::Amp => "&",
             Self::AmpAmp => "&&",
+            Self::AmpAmpAmp => "&&&",
             Self::Pipe => "|",
             Self::PipePipe => "||",
+            Self::PipePipePipe => "|||",
             Self::Bang => "!",
             Self::Backslash => "\\",
             Self::Question => "?",

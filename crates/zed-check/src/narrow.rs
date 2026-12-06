@@ -8,7 +8,7 @@ use zed_domains::{CmpOp, ScalarDomain, VarId};
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
-use zed_syntax::ast::{AstArena, BinOp, Expr, ExprId, UnaryOp};
+use zed_syntax::ast::{AstArena, BinOp, Expr, ExprId, ParBoolOp, UnaryOp};
 use zed_types::{FloatDomain, TypeId, is_empty, is_subtype};
 
 use crate::effects::expr_type_contradicts_pol;
@@ -63,6 +63,12 @@ pub fn narrow_condition(
                 stack.push((*rhs, false));
                 stack.push((*lhs, false));
             }
+            Expr::ParBool { op, operands }
+                if (*op == ParBoolOp::And && pol) || (*op == ParBoolOp::Or && !pol) =>
+            {
+                stack.extend(operands.iter().rev().map(|&e| (e, pol)));
+            }
+            Expr::Annotated { expr, .. } => stack.push((*expr, pol)),
             Expr::Is {
                 expr: target,
                 negated,

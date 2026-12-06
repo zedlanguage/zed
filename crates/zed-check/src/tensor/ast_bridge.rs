@@ -210,6 +210,7 @@ impl<'a> AstTensorWalker<'a> {
             | Expr::Field { receiver: e, .. }
             | Expr::SafeField { receiver: e, .. }
             | Expr::ReadFacet { receiver: e, .. }
+            | Expr::Annotated { expr: e, .. }
             | Expr::Loop { body: e, .. } => self.expr_work.push(*e),
             Expr::Binary { lhs, rhs, .. }
             | Expr::InfixCall { lhs, rhs, .. }
@@ -233,7 +234,9 @@ impl<'a> AstTensorWalker<'a> {
                 receiver: c, args, ..
             }
             | Expr::WithFacet { base: c, args, .. } => push_call(*c, args, &mut self.expr_work),
-            Expr::Tuple(xs) | Expr::Array(xs) => self.expr_work.extend(xs.iter().rev().copied()),
+            Expr::Tuple(xs) | Expr::Array(xs) | Expr::ParBool { operands: xs, .. } => {
+                self.expr_work.extend(xs.iter().rev().copied());
+            }
             Expr::Record(fields) => push_rec(fields, &mut self.expr_work),
             Expr::Display(disp) => push_display(disp, &mut self.expr_work),
             Expr::StringInterp { parts, .. } => push_interp(parts, &mut self.expr_work),

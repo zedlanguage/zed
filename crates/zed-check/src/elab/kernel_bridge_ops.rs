@@ -58,10 +58,12 @@ pub(crate) fn lower_compound_kexpr(
     }
     match expr {
         Expr::Unary { op, operand } => {
-            work.push(KStep::FinishUnary { op, span });
-            work.push(KStep::PopNonTail);
-            work.push(KStep::EnterExpr(operand));
-            work.push(KStep::PushNonTail);
+            work.extend([
+                KStep::FinishUnary { op, span },
+                KStep::PopNonTail,
+                KStep::EnterExpr(operand),
+                KStep::PushNonTail,
+            ]);
             Ok(())
         }
         Expr::Binary {
@@ -69,14 +71,16 @@ pub(crate) fn lower_compound_kexpr(
             lhs,
             rhs,
         } => {
-            work.push(KStep::FinishShortCircuit {
-                is_and: op == BinOp::And,
-                span,
-            });
-            work.push(KStep::PopNonTail);
-            work.push(KStep::EnterExpr(rhs));
-            work.push(KStep::EnterExpr(lhs));
-            work.push(KStep::PushNonTail);
+            work.extend([
+                KStep::FinishShortCircuit {
+                    is_and: op == BinOp::And,
+                    span,
+                },
+                KStep::PopNonTail,
+                KStep::EnterExpr(rhs),
+                KStep::EnterExpr(lhs),
+                KStep::PushNonTail,
+            ]);
             Ok(())
         }
         Expr::Binary { op, lhs, rhs } => {
@@ -92,6 +96,13 @@ pub(crate) fn lower_compound_kexpr(
             work.push(KStep::EnterExpr(lhs));
             work.push(KStep::PushNonTail);
             Ok(())
+        }
+        Expr::Annotated { expr: inner, .. } => {
+            work.push(KStep::EnterExpr(inner));
+            Ok(())
+        }
+        Expr::ParBool { op, operands } => {
+            crate::elab::lower_par_bool::enter_kpar_bool(ctx, eid, op, operands, span, work, vals)
         }
         Expr::Tuple(_) | Expr::Array(_) | Expr::Range { .. } => {
             lower_kcoll_expr(ctx, expr, span, work, vals)
@@ -372,6 +383,7 @@ pub(crate) fn run_k_ctrl_step(
         KStep::FinishStringInterp(st) => {
             crate::elab::lower_interp::finish_kernel_string_interp(ctx, st, vals)
         }
+        KStep::ParBool(st) => crate::elab::lower_par_bool::step_kpar_bool(ctx, *st, vals),
         other => finish_kterm_step(ctx, other, vals),
     }
 }
@@ -397,45 +409,37 @@ fn finish_kterm_step(
     vals: &mut Vec<TermId>,
 ) -> Result<(), ElabError> {
     match step {
-        KStep::PushNonTail => {
-            ctx.non_tail_depth += 1;
-            Ok(())
-        }
-        KStep::PopNonTail => {
-            ctx.non_tail_depth = ctx.non_tail_depth.saturating_sub(1);
-            Ok(())
-        }
-        KStep::PushScopeMark => {
-            ctx.scope_marks.push(ctx.sym_undo.len());
-            Ok(())
-        }
+        KStep::PushNonTail => ctx.non_tail_depth += 1,
+        KStep::PopNonTail => ctx.non_tail_depth = ctx.non_tail_depth.saturating_sub(1),
+        KStep::PushScopeMark => ctx.scope_marks.push(ctx.sym_undo.len()),
         KStep::PopScopeMark => {
             if let Some(mark) = ctx.scope_marks.pop() {
                 ctx.rollback_scope(mark);
             }
-            Ok(())
         }
-        KStep::FinishUnary { op, span } => finish_kunary(ctx, op, span, vals),
-        KStep::FinishBinary { op, use_fdiv, span } => finish_kbinary(ctx, op, use_fdiv, span, vals),
-        KStep::FinishShortCircuit { is_and, span } => finish_kshort(ctx, is_and, span, vals),
+        KStep::FinishUnary { op, span } => return finish_kunary(ctx, op, span, vals),
+        KStep::FinishBinary { op, use_fdiv, span } => {
+            return finish_kbinary(ctx, op, use_fdiv, span, vals);
+        }
+        KStep::FinishShortCircuit { is_and, span } => {
+            return finish_kshort(ctx, is_and, span, vals);
+        }
         KStep::FinishIs {
             negated,
             atom_tag,
             const_bool,
             span,
-        } => finish_kis(ctx, negated, atom_tag, const_bool, span, vals),
+        } => return finish_kis(ctx, negated, atom_tag, const_bool, span, vals),
         KStep::FinishTuple { count, span } => {
             let items = drain_terms(vals, count);
             vals.push(ctx.arena.alloc_spanned(Term::Tuple(items), span));
-            Ok(())
         }
         KStep::FinishRange {
             inclusive,
             has_end,
             span,
         } => {
-            let end = if has_end { Some(pop_term(vals)) } else { None };
-            let start = pop_term(vals);
+            let (end, start) = (has_end.then(|| pop_term(vals)), pop_term(vals));
             vals.push(ctx.arena.alloc_spanned(
                 Term::Range {
                     start,
@@ -444,7 +448,6 @@ fn finish_kterm_step(
                 },
                 span,
             ));
-            Ok(())
         }
         KStep::FinishIf { has_else, span } => {
             let else_br = if has_else {
@@ -453,13 +456,14 @@ fn finish_kterm_step(
                 ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span)
             };
             let (then_br, cond) = (pop_term(vals), pop_term(vals));
-            let t = Term::If {
-                cond,
-                then_br,
-                else_br,
-            };
-            vals.push(ctx.arena.alloc_spanned(t, span));
-            Ok(())
+            vals.push(ctx.arena.alloc_spanned(
+                Term::If {
+                    cond,
+                    then_br,
+                    else_br,
+                },
+                span,
+            ));
         }
         KStep::FinishLambda {
             params,
@@ -467,9 +471,10 @@ fn finish_kterm_step(
             prev_non_tail,
             self_rec_sym,
             span,
-        } => finish_klambda(ctx, params, mark, prev_non_tail, self_rec_sym, span, vals),
-        _ => Ok(()),
+        } => return finish_klambda(ctx, params, mark, prev_non_tail, self_rec_sym, span, vals),
+        _ => {}
     }
+    Ok(())
 }
 
 fn finish_klambda(

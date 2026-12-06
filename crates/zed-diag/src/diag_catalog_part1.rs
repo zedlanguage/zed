@@ -1,4 +1,4 @@
-//! First half (rules 1–46, sorted by code) of the offline diagnostic catalog.
+//! First half (rules 1–48, sorted by code) of the offline diagnostic catalog.
 
 use crate::diag_catalog::RuleExplain;
 use crate::model::Severity;
@@ -11,7 +11,7 @@ const LOCAL: RepairSafety = RepairSafety::LocalControlOrFallback;
 const API: RepairSafety = RepairSafety::ApiChanging;
 const CAP: RepairSafety = RepairSafety::CapabilityOrTargetChanging;
 
-pub(crate) const RULES_PART1: [RuleExplain; 46] = [
+pub(crate) const RULES_PART1: [RuleExplain; 48] = [
     RuleExplain {
         code: "E_AMBIGUOUS_CALL",
         title: "Ambiguous overload call",
@@ -61,6 +61,16 @@ pub(crate) const RULES_PART1: [RuleExplain; 46] = [
         bad_example: "dep calls `now()` while root `zed.manifest` omits `grants = \"dep: clock;\"`",
         good_example: "Add `grants = \"dep: clock;\";` to `zed.manifest`.",
         typical_safety: CAP,
+    },
+    RuleExplain {
+        code: "E_CONCURRENT_EXTERNAL_EFFECT",
+        title: "Unordered concurrent conflicting external effects",
+        severity: ERR,
+        summary: "Unordered operands or sibling bindings reach conflicting external writes or order-dependent reads without an `@after(...)` edge, data dependency, or commuting port facet.",
+        spec_ref: "design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md §6.1",
+        bad_example: "local x = now(); local y = now(); x + y",
+        good_example: "local x = now(); local y = @after(x) now(); x + y",
+        typical_safety: PRES,
     },
     RuleExplain {
         code: "E_CONTRACT_NOT_BOOL",
@@ -411,6 +421,16 @@ pub(crate) const RULES_PART1: [RuleExplain; 46] = [
         bad_example: "struct Point { x: int, y: int } Point(x: 1)",
         good_example: "Point(x: 1, y: 2)",
         typical_safety: LOCAL,
+    },
+    RuleExplain {
+        code: "E_MIXED_PAR_SEQ_BOOL",
+        title: "Unparenthesized mixing of sequential and parallel boolean operators",
+        severity: ERR,
+        summary: "Sequential `&&`/`||` and parallel `&&&`/`|||` cannot be mixed at the same precedence level without explicit parentheses.",
+        spec_ref: "design/03-core-calculus-and-semantics/02-values-and-equality.md §2.6",
+        bad_example: "a && b &&& c",
+        good_example: "(a && b) &&& c",
+        typical_safety: FMT,
     },
     RuleExplain {
         code: "E_MULTIPLE_BARE_EXPRESSIONS",

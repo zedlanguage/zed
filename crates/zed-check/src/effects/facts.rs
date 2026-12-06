@@ -13,9 +13,10 @@ use zed_syntax::ast::{
 };
 
 use super::ExternalEffects;
-use super::annotate::direct_expr_effect;
+use super::annotate::direct_expr_effect_detail;
 use super::direct::is_primed_loop_push;
 use super::graph::GraphBuild;
+use super::port_policy::DirectEffectDetail;
 
 /// Unified path-sensitive compiler fact summary propagated strictly along live
 /// control-flow branches and live call-graph SCCs (`design/04-04 §7`,
@@ -26,6 +27,12 @@ use super::graph::GraphBuild;
 pub struct FactSummary {
     /// Compiler-inferred `readsExternal` / `writesExternal` external effects.
     pub effects: ExternalEffects,
+    /// `true` iff live code reaches an order-dependent external read
+    /// (`readsOrderDependentExternal`, `design/03-06 §6.1`).
+    pub reads_order_dependent_external: bool,
+    /// `true` iff live code performs an external write that does not commute
+    /// solely via deterministic `#keypath` stream ordering.
+    pub writes_non_keypath_external: bool,
     /// Sorted, deduplicated taint label symbols reachable along live paths.
     pub taints: Vec<SymId>,
     /// Sorted, deduplicated capability-grant symbols reachable along live paths.
@@ -48,6 +55,8 @@ impl FactSummary {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.effects.is_pure()
+            && !self.reads_order_dependent_external
+            && !self.writes_non_keypath_external
             && self.taints.is_empty()
             && self.capability_grants.is_empty()
             && self.facets.is_empty()
@@ -57,6 +66,8 @@ impl FactSummary {
     /// and avoiding allocation whenever `other` adds no new symbols.
     pub fn join_in_place(&mut self, other: &Self) {
         self.effects |= other.effects;
+        self.reads_order_dependent_external |= other.reads_order_dependent_external;
+        self.writes_non_keypath_external |= other.writes_non_keypath_external;
         merge_sorted_syms(&mut self.taints, &other.taints);
         merge_sorted_syms(&mut self.capability_grants, &other.capability_grants);
         merge_sorted_syms(&mut self.facets, &other.facets);
@@ -144,16 +155,18 @@ pub(super) fn extract_annot_facts(
     ast: &AstArena,
     annots: &[Annot],
     interner: &Interner,
-    foreign_eff: ExternalEffects,
+    foreign_detail: DirectEffectDetail,
 ) -> (FactSummary, bool) {
     let mut summary = FactSummary {
-        effects: foreign_eff,
+        effects: foreign_detail.effects,
+        reads_order_dependent_external: foreign_detail.reads_order_dep,
+        writes_non_keypath_external: foreign_detail.writes_non_keypath,
         ..FactSummary::default()
     };
     let mut is_sanitizer = false;
     for annot in annots {
         match interner.resolve(annot.name) {
-            Some("foreign") if !foreign_eff.is_pure() => {
+            Some("foreign") if !foreign_detail.effects.is_pure() => {
                 summary.insert_capability_grant(annot.name);
             }
             Some("sanitizer") => is_sanitizer = true,
@@ -246,9 +259,12 @@ pub(super) fn extract_expr_with_facet_facts(
 /// Computes the direct (non-recursive) [`FactSummary`] contributed by a single
 /// live expression `eid`.
 pub(super) fn direct_expr_facts(gb: &GraphBuild<'_>, eid: ExprId) -> FactSummary {
-    let eff = direct_expr_effect(gb, eid);
+    let detail = direct_expr_effect_detail(gb, eid);
+    let eff = detail.effects;
     let mut out = FactSummary {
         effects: eff,
+        reads_order_dependent_external: detail.reads_order_dep,
+        writes_non_keypath_external: detail.writes_non_keypath,
         ..FactSummary::default()
     };
     let Some(expr) = gb.ast.expr(eid) else {

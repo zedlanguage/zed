@@ -133,6 +133,49 @@ fn push_expr_eq(
             true
         }
         (
+            Some(Expr::ParBool {
+                op: o1,
+                operands: xs1,
+            }),
+            Some(Expr::ParBool {
+                op: o2,
+                operands: xs2,
+            }),
+        ) => {
+            if o1 != o2 || xs1.len() != xs2.len() {
+                return false;
+            }
+            for (&a, &b) in xs1.iter().zip(xs2) {
+                work.push(EqTask::Expr(a, b));
+            }
+            true
+        }
+        (
+            Some(Expr::Annotated {
+                annots: a1,
+                expr: e1,
+            }),
+            Some(Expr::Annotated {
+                annots: a2,
+                expr: e2,
+            }),
+        ) => {
+            if a1.len() != a2.len()
+                || !a1.iter().zip(a2).all(|(x, y)| {
+                    x.name == y.name
+                        && x.has_parens == y.has_parens
+                        && x.args.len() == y.args.len()
+                        && x.args.iter().zip(&y.args).all(|(u, v)| {
+                            u.label == v.label && push_opt_expr(u.value, v.value, work)
+                        })
+                })
+            {
+                return false;
+            }
+            work.push(EqTask::Expr(*e1, *e2));
+            true
+        }
+        (
             Some(Expr::Is {
                 expr: x,
                 negated: n1,

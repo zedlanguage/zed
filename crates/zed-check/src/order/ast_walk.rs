@@ -28,6 +28,7 @@ pub(crate) fn push_expr_children(expr: &Expr, stack: &mut Vec<ExprId>) {
         | Expr::Lambda { .. }
         | Expr::Block { .. } => {}
         Expr::Unary { operand, .. }
+        | Expr::Annotated { expr: operand, .. }
         | Expr::Is { expr: operand, .. }
         | Expr::Field {
             receiver: operand, ..
@@ -48,7 +49,13 @@ pub(crate) fn push_expr_children(expr: &Expr, stack: &mut Vec<ExprId>) {
             stack.push(*start);
             stack.extend(end.iter().copied());
         }
-        Expr::Tuple(elems) | Expr::Array(elems) => stack.extend(elems.iter().copied()),
+        Expr::Tuple(elems)
+        | Expr::Array(elems)
+        | Expr::ParBool {
+            operands: elems, ..
+        } => {
+            stack.extend(elems.iter().copied());
+        }
         Expr::StringInterp { parts, .. } => push_interp_children(parts, stack),
         Expr::Display(d) => push_display_children(d, stack),
         Expr::Call { callee, args } => {
@@ -426,32 +433,30 @@ mod tests {
     fn walks_loop_initial_indexed_push_and_interp_returns() {
         let src = "\
 f(n: int) -> int = {
-    w = loop t {
-        initial x = 0;
-        initial w::frames[t - 1].x = 1;
-        dp[k in 0..<n] = k with dp[0] = 0;
-        hist'[t] <- x;
-        msg = \"r=${{ return 7; }}\";
-        until t >= n;
-    };
-    0
+    r = { a: n, b: 1 }; r2 = r with { a = n }; e = (n div 1) else #divByZero -> 0;
+    fs = for k in 0..<n where k > 0 { k }; d0 = {}; d1 = {1, n}; d2 = { 1 -> n };
+    pb = (@after(r) (n > 0)) &&& (n < 10); mt = match n { k where k > 0 -> k, _ -> 0 };
+    rg = 0..=n; wf = n with unit(#m); sf = r?.a; l = (x: int) -> x + n;
+    w = loop t { initial x = 0; initial w::frames[t - 1].x = 1; dp[k in 0..<n] = k with dp[0] = 0; hist'[t] <- x; msg = \"r=${{ return 7; }}\"; until t >= n; };
+    if pb { return 1, 2; } else { 0 }
 };
+g1(u: int) -> int = f(u:); g2(u: int) -> int = 1.abs(u:); g3(u: int) -> int = { local h() -> int = 0; 0 };
 ";
         let mut interner = Interner::new();
         let (parsed, resolved, _) = crate::check_module_source(FileId(0), src, &mut interner);
         assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
-        let Some(Decl::Function { body, .. }) = parsed.arena.decl(parsed.top_decls[0]) else {
-            return;
-        };
-        let (rets, non_single) = collect_callable_returns(&parsed.arena, *body);
-        assert!(!non_single);
-        assert_eq!(rets.len(), 1);
-
+        let mut bodies = Vec::new();
+        for &d in &parsed.top_decls {
+            if let Some(Decl::Function { body, .. }) = parsed.arena.decl(d) {
+                bodies.push(*body);
+            }
+        }
+        let (rets, non_single) = collect_callable_returns(&parsed.arena, bodies[0]);
+        assert!(non_single && rets.len() == 1);
         let mut parts = Vec::new();
         push_top_level_tuple_parts("id,tuple:(field:a,field:b)", &mut parts);
         push_top_level_tuple_parts("", &mut parts);
         assert_eq!(parts, vec!["id", "tuple:(field:a,field:b)"]);
-
         assert!(!contains_control_or_discarded_stmt(
             &parsed.arena,
             ExprId(9999)
@@ -460,17 +465,36 @@ f(n: int) -> int = {
             collect_callable_returns(&parsed.arena, ExprId(9999)),
             (Vec::new(), false)
         );
-
-        let n_sym = interner.intern("n");
-        let unused_sym = interner.intern("never_used_sym");
+        let (n_sym, u_sym, no_sym) = (
+            interner.intern("n"),
+            interner.intern("u"),
+            interner.intern("no"),
+        );
         let inputs = CheckInputs {
             ast: &parsed.arena,
             resolved: &resolved,
             interner: &interner,
             source: Some(src),
         };
-        assert!(expr_uses_param(&inputs, *body, n_sym, None));
-        assert!(!expr_uses_param(&inputs, *body, unused_sym, None));
+        assert!(
+            expr_uses_param(&inputs, bodies[0], n_sym, None)
+                && !expr_uses_param(&inputs, bodies[0], no_sym, None)
+        );
         assert!(!expr_uses_param(&inputs, ExprId(9999), n_sym, None));
+        for &b in &bodies[1..] {
+            assert!(expr_uses_param(&inputs, b, u_sym, None));
+        }
+        assert!(!expr_uses_param(&inputs, bodies[1], no_sym, None));
+        assert!(!expr_uses_param(&inputs, bodies[2], no_sym, None));
+        let f_id = resolved.decl_def(parsed.top_decls[0]).map_or(0, |d| d.0);
+        assert!(
+            !is_closed_canonical_key(&resolved, "lambda:x")
+                && !is_closed_canonical_key(&resolved, "expr:1")
+        );
+        assert!(is_closed_canonical_key(
+            &resolved,
+            &format!("chunk(tuple:(id,fn:f#{f_id}))")
+        ));
+        assert!(!is_closed_canonical_key(&resolved, "fn:bad#9999"));
     }
 }

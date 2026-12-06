@@ -2,7 +2,9 @@
 
 use zed_span::Span;
 
-use crate::diag::{SyntaxDiag, SyntaxLabel, SyntaxRepair, SyntaxRepairSafety, SyntaxSeverity};
+use crate::diag::{
+    SyntaxDiag, SyntaxEdit, SyntaxLabel, SyntaxRepair, SyntaxRepairSafety, SyntaxSeverity,
+};
 use crate::error::{SyntaxError, format_diag_char};
 
 fn primary_err(
@@ -18,7 +20,7 @@ fn primary_err(
         severity: SyntaxSeverity::Error,
         headline: err.to_string(),
         labels: vec![SyntaxLabel::primary(span, msg)],
-        notes: note.map(|n| vec![n.to_owned()]).unwrap_or_default(),
+        notes: note.into_iter().map(str::to_owned).collect(),
         repairs,
     }
 }
@@ -33,6 +35,7 @@ pub fn syntax_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
             open_span,
             span,
         } => {
+            let at = Span::new(span.file, span.start, span.start);
             let mut doc = primary_err(
                 "E_SYN_UNCLOSED_DELIMITER",
                 err,
@@ -41,7 +44,7 @@ pub fn syntax_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
                 Some(&format!("match `{open}` with closing `{close}`")),
                 vec![SyntaxRepair::single(
                     format!("insert missing `{close}`"),
-                    Span::new(span.file, span.start, span.start),
+                    at,
                     *close,
                 )],
             );
@@ -59,6 +62,7 @@ pub fn syntax_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
         SyntaxError::BlockInHead { .. }
         | SyntaxError::DisplayInBody { .. }
         | SyntaxError::MixedDisplayEntries { .. } => brace_error_to_diag(err),
+        SyntaxError::MixedParSeqBool { .. } => mixed_par_seq_diag(err),
         SyntaxError::NestingTooDeep { limit, span } => primary_err(
             "E_SYN_NESTING_TOO_DEEP",
             err,
@@ -77,16 +81,15 @@ pub fn syntax_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
         ),
         SyntaxError::UnexpectedChar { ch, span } => {
             let shown = format_diag_char(*ch);
+            let fix = SyntaxRepair::single(format!("remove unexpected `{shown}`"), *span, "")
+                .with_safety(SyntaxRepairSafety::BehaviorPreserving);
             primary_err(
                 "E_LEX_UNEXPECTED_CHAR",
                 err,
                 *span,
                 format!("unexpected character `{shown}`"),
                 Some("remove or escape this character"),
-                vec![
-                    SyntaxRepair::single(format!("remove unexpected `{shown}`"), *span, "")
-                        .with_safety(SyntaxRepairSafety::BehaviorPreserving),
-                ],
+                vec![fix],
             )
         }
         _ => gen_error_to_diag(err),
@@ -107,34 +110,34 @@ fn gen_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
             err,
             *span,
             *delete_span,
-            GenDeleteText {
-                code: "E_SYN_LOCAL_INITIAL",
-                label: "`local` cannot precede `initial`",
-                note: "mark the primed update `local x' = ...;` to hide a generation variable from frames",
-                repair_title: "remove `local` prefix",
-            },
+            (
+                "E_SYN_LOCAL_INITIAL",
+                "`local` cannot precede `initial`",
+                "mark the primed update `local x' = ...;` to hide a generation variable from frames",
+                "remove `local` prefix",
+            ),
         ),
         SyntaxError::CarryForwardOnKeyedInitial { span, delete_span } => gen_delete_diag(
             err,
             *span,
             *delete_span,
-            GenDeleteText {
-                code: "E_SYN_CARRY_FORWARD_KEYED",
-                label: "`with carryForward` is forbidden on keyed or frame-boundary `initial` declarations",
-                note: "use `with carryForward` only on unkeyed `initial x = e;` or `initial x: T = e;`",
-                repair_title: "remove `with carryForward`",
-            },
+            (
+                "E_SYN_CARRY_FORWARD_KEYED",
+                "`with carryForward` is forbidden on keyed or frame-boundary `initial` declarations",
+                "use `with carryForward` only on unkeyed `initial x = e;` or `initial x: T = e;`",
+                "remove `with carryForward`",
+            ),
         ),
         SyntaxError::BreakWithValue { span, delete_span } => gen_delete_diag(
             err,
             *span,
             *delete_span,
-            GenDeleteText {
-                code: "E_SYN_BREAK_VALUE",
-                label: "remove this value expression after `break`",
-                note: "`break;` terminates the innermost `loop` or `for` without producing a value",
-                repair_title: "remove value expression from `break;`",
-            },
+            (
+                "E_SYN_BREAK_VALUE",
+                "remove this value expression after `break`",
+                "`break;` terminates the innermost `loop` or `for` without producing a value",
+                "remove value expression from `break;`",
+            ),
         ),
         _ => hygiene_error_to_diag(err),
     }
@@ -151,17 +154,57 @@ fn wrap_span_repair(
     SyntaxRepair {
         title: title.into(),
         edits: vec![
-            crate::diag::SyntaxEdit {
+            SyntaxEdit {
                 span: open,
                 replacement: prefix.to_owned(),
             },
-            crate::diag::SyntaxEdit {
+            SyntaxEdit {
                 span: close,
                 replacement: suffix.to_owned(),
             },
         ],
         safety: SyntaxRepairSafety::BehaviorPreserving,
     }
+}
+
+fn mixed_par_seq_diag(err: &SyntaxError) -> SyntaxDiag {
+    let SyntaxError::MixedParSeqBool {
+        first_op,
+        second_op,
+        lhs_span,
+        mid_span,
+        rhs_span,
+        span,
+    } = err
+    else {
+        return gen_error_to_diag(err);
+    };
+    let msg = format!(
+        "cannot mix `{first_op}` and `{second_op}` at the same precedence level without parentheses"
+    );
+    let note = format!(
+        "choose an explicit grouping: `(a {first_op} b) {second_op} c` or `a {first_op} (b {second_op} c)`"
+    );
+    let l = wrap_span_repair(
+        *lhs_span,
+        format!("group left: `(lhs) {second_op} rhs`"),
+        "(",
+        ")",
+    );
+    let r = wrap_span_repair(
+        mid_span.merge(*rhs_span),
+        format!("group right: `lhs {first_op} (mid {second_op} rhs)`"),
+        "(",
+        ")",
+    );
+    primary_err(
+        "E_MIXED_PAR_SEQ_BOOL",
+        err,
+        *span,
+        msg,
+        Some(&note),
+        vec![l, r],
+    )
 }
 
 fn brace_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
@@ -233,27 +276,20 @@ fn brace_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
     }
 }
 
-struct GenDeleteText {
-    code: &'static str,
-    label: &'static str,
-    note: &'static str,
-    repair_title: &'static str,
-}
-
 fn gen_delete_diag(
     err: &SyntaxError,
     span: Span,
     delete_span: Span,
-    text: GenDeleteText,
+    (code, label, note, repair_title): (&'static str, &'static str, &'static str, &'static str),
 ) -> SyntaxDiag {
     primary_err(
-        text.code,
+        code,
         err,
         span,
-        text.label,
-        Some(text.note),
+        label,
+        Some(note),
         vec![
-            SyntaxRepair::single(text.repair_title, delete_span, "")
+            SyntaxRepair::single(repair_title, delete_span, "")
                 .with_safety(SyntaxRepairSafety::BehaviorPreserving),
         ],
     )
@@ -307,17 +343,16 @@ fn unexpected_token_diag(
     found: &str,
     span: Span,
 ) -> SyntaxDiag {
-    let mut repairs = Vec::new();
     let insert_at = Span::new(span.file, span.start, span.start);
-    if expected == ";" {
-        repairs.push(SyntaxRepair::single("insert missing `;`", insert_at, ";"));
-    } else if expected == "->" {
-        repairs.push(SyntaxRepair::single(
+    let repairs = match expected {
+        ";" => vec![SyntaxRepair::single("insert missing `;`", insert_at, ";")],
+        "->" => vec![SyntaxRepair::single(
             "insert missing `->`",
             insert_at,
             " -> ",
-        ));
-    }
+        )],
+        _ => Vec::new(),
+    };
     primary_err(
         "E_SYN_UNEXPECTED_TOKEN",
         err,
@@ -333,11 +368,11 @@ fn lex_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
         SyntaxError::UnterminatedString { repair, span } => {
             let repairs = repair
                 .as_ref()
-                .map(|close| {
+                .map(|c| {
                     vec![SyntaxRepair::single(
-                        format!("insert closing `{close}`"),
+                        format!("insert closing `{c}`"),
                         Span::new(span.file, span.end, span.end),
-                        close,
+                        c,
                     )]
                 })
                 .unwrap_or_default();
@@ -397,21 +432,19 @@ fn lex_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
 }
 
 fn unterminated_comment_diag(err: &SyntaxError, unclosed_depth: u32, span: Span) -> SyntaxDiag {
-    let repairs = if unclosed_depth == 1 {
-        vec![SyntaxRepair::single(
+    let at = Span::new(span.file, span.end, span.end);
+    let repairs = match unclosed_depth {
+        0 => Vec::new(),
+        1 => vec![SyntaxRepair::single(
             "close block comment with `*/`",
-            Span::new(span.file, span.end, span.end),
+            at,
             " */",
-        )]
-    } else if unclosed_depth > 1 {
-        let closing = " */".repeat(unclosed_depth as usize);
-        vec![SyntaxRepair::single(
-            format!("close {unclosed_depth} nested block comments with `*/`"),
-            Span::new(span.file, span.end, span.end),
-            closing,
-        )]
-    } else {
-        Vec::new()
+        )],
+        d => vec![SyntaxRepair::single(
+            format!("close {d} nested block comments with `*/`"),
+            at,
+            " */".repeat(d as usize),
+        )],
     };
     primary_err(
         "E_LEX_UNTERMINATED_COMMENT",
@@ -429,14 +462,13 @@ fn invalid_number_diag(
     repair: Option<&str>,
     span: Span,
 ) -> SyntaxDiag {
-    let repairs = repair
+    let repairs: Vec<SyntaxRepair> = repair
+        .into_iter()
         .map(|fixed| {
-            vec![
-                SyntaxRepair::single(format!("replace with `{fixed}`"), span, fixed)
-                    .with_safety(SyntaxRepairSafety::BehaviorPreserving),
-            ]
+            SyntaxRepair::single(format!("replace with `{fixed}`"), span, fixed)
+                .with_safety(SyntaxRepairSafety::BehaviorPreserving)
         })
-        .unwrap_or_default();
+        .collect();
     primary_err(
         "E_LEX_INVALID_NUMBER",
         err,

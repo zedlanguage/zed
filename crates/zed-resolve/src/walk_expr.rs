@@ -134,7 +134,25 @@ impl WalkCtx<'_> {
             Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
                 self.step_field_access(id, *receiver, *field, span, work);
             }
-            Expr::Tuple(items) | Expr::Array(items) => push_exprs_rev(items, work),
+            _ => self.step_expr_compound(id, expr, span, work),
+        }
+    }
+
+    fn step_expr_compound(&mut self, id: ExprId, expr: &Expr, span: Span, work: &mut Vec<Work>) {
+        match expr {
+            Expr::Tuple(items)
+            | Expr::Array(items)
+            | Expr::ParBool {
+                operands: items, ..
+            } => {
+                push_exprs_rev(items, work);
+            }
+            Expr::Annotated { annots, expr } => {
+                work.push(Work::Expr(*expr));
+                for annot in annots.iter().rev() {
+                    push_annot_args(annot, work);
+                }
+            }
             Expr::Record(fields) => push_record_fields(id, fields, work),
             Expr::Display(display) => push_display_expr(display, work),
             Expr::Block { stmts, tail } => {
@@ -146,7 +164,9 @@ impl WalkCtx<'_> {
                 cond,
                 then_branch,
                 else_branch,
-            } => push_if(*cond, *then_branch, *else_branch, work),
+            } => {
+                push_if(*cond, *then_branch, *else_branch, work);
+            }
             Expr::With { base, updates } => push_with(*base, updates, work),
             Expr::WithFacet { base, args, .. } => {
                 push_call_args(Some(id), args, work);
@@ -156,6 +176,7 @@ impl WalkCtx<'_> {
             Expr::Match { scrutinee, arms } => push_match(*scrutinee, arms, work),
             Expr::For { gens, guard, body } => push_for(gens, *guard, *body, span, work),
             Expr::Loop { step_var, body } => self.step_loop_expr(*step_var, *body, span, work),
+            _ => {}
         }
     }
 

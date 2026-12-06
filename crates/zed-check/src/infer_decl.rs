@@ -88,6 +88,7 @@ pub fn check_unit_with_config(
     crate::run_unit_post_checks(&mut env, &inputs, top_decls, fuel_exhaust_sym);
     crate::ports_consume::check_unit_ports(&mut env, ast, top_decls, resolved, interner);
     crate::effects::infer_unit_effects(&mut env, ast, top_decls, resolved, interner);
+    crate::effects::check_unit_demand_cones(&mut env, ast, top_decls, resolved, interner, source);
     if config.enforce_uniform_blocks {
         crate::block_check::verify_unit_uniform_blocks(
             &mut env, ast, top_decls, resolved, interner, source,

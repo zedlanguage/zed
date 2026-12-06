@@ -24,6 +24,7 @@ fn push_children_rev(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId>) {
     let Some(expr) = ast.expr(eid) else { return };
     match expr {
         E::Unary { operand: e, .. }
+        | E::Annotated { expr: e, .. }
         | E::Is { expr: e, .. }
         | E::Field { receiver: e, .. }
         | E::SafeField { receiver: e, .. }
@@ -35,7 +36,10 @@ fn push_children_rev(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId>) {
             index: b,
         } => s.extend([*b, *a]),
         E::Range { start, end, .. } => s.extend(end.iter().copied().chain([*start])),
-        E::Tuple(xs) | E::Array(xs) | E::Display(DisplayExpr::Set(xs)) => {
+        E::Tuple(xs)
+        | E::Array(xs)
+        | E::ParBool { operands: xs, .. }
+        | E::Display(DisplayExpr::Set(xs)) => {
             s.extend(xs.iter().rev().copied());
         }
         E::StringInterp { parts, .. } => {

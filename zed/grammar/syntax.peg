@@ -122,9 +122,11 @@ ElseTail      = 'else' AtomPattern '->' (!HEAD Block | !'{' Or)                 
               | 'else' AtomUnion '->' (!HEAD Block | !'{' Or)                      L2
               | 'else' (!HEAD Block | !'{' Or)                                     L1
 AtomUnion     = '(' AtomPattern ('|' AtomPattern)+ ')'                             L2
-Or            = Or '||' And                                                        L1
+Or            = And ('||' And)+                                                    L1
+              | And ('|||' And)+                                                   L1
               | ~And                                                               L1
-And           = And '&&' Equality                                                  L1
+And           = Equality ('&&' Equality)+                                          L1
+              | Equality ('&&&' Equality)+                                         L1
               | ~Equality                                                          L1
 Equality      = ~EqChain                                                           L22
               | Relation ('==' | '!=') Relation                                    L1

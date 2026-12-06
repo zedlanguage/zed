@@ -1,6 +1,6 @@
 //! Block statement parsing, binding/push helpers, and `O(1)`-bracket lookahead.
 
-use crate::ast::{BindTarget, Expr, ExprId, PushTarget, Stmt, TestCase, TypeId};
+use crate::ast::{BindTarget, Decl, Expr, ExprId, PushTarget, Stmt, TestCase, TypeId};
 use crate::parser::Parser;
 use crate::parser::expr::BlockItem;
 use crate::token::{Keyword, TokenKind};
@@ -16,9 +16,12 @@ impl Parser<'_> {
         if let Some(stmt) = self.try_parse_leading_stmt(start, allow_omit_semi) {
             return BlockItem::Stmt(stmt);
         }
+        if matches!(self.peek(), TokenKind::Annot(_)) {
+            return self.parse_annotated_block_item(start);
+        }
         if matches!(
             self.peek(),
-            TokenKind::Annot(_) | TokenKind::Kw(Keyword::Import | Keyword::Struct | Keyword::Type)
+            TokenKind::Kw(Keyword::Import | Keyword::Struct | Keyword::Type)
         ) || self.looks_like_function_decl()
             || self.looks_like_method_decl()
             || self.looks_like_signature()
@@ -65,6 +68,76 @@ impl Parser<'_> {
             self.sync_to_stmt();
             let span = start.merge(self.prev_span());
             BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Expr(expr), span))
+        }
+    }
+
+    fn parse_annotated_block_item(&mut self, start: zed_span::Span) -> BlockItem {
+        let (first, first_dirs) = self.parse_annot();
+        if self.eat(TokenKind::Semi).is_some() {
+            let span = start.merge(self.prev_span());
+            let id = self.arena.alloc_decl(Decl::UnitAnnot(first), span);
+            self.attach_annot_sort_dirs(id, 0, &first_dirs);
+            return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Decl(id), span));
+        }
+        let mut annots = vec![first];
+        let mut annot_dirs = vec![first_dirs];
+        while matches!(self.peek(), TokenKind::Annot(_)) {
+            let (a, dirs) = self.parse_annot();
+            annots.push(a);
+            annot_dirs.push(dirs);
+        }
+        let is_non_expr_decl = matches!(
+            self.peek(),
+            TokenKind::Kw(Keyword::Local | Keyword::Import | Keyword::Struct | Keyword::Type)
+        ) || self.looks_like_method_decl()
+            || self.looks_like_function_decl()
+            || self.looks_like_indexed_def_at(self.pos)
+            || self.looks_like_push()
+            || self.looks_like_binding()
+            || self.looks_like_signature();
+        if is_non_expr_decl {
+            let inner = self.parse_decl_unannotated();
+            let span = start.merge(self.prev_span());
+            let id = self.arena.alloc_decl(
+                Decl::Annotated {
+                    annots,
+                    decl: inner,
+                },
+                span,
+            );
+            for (idx, dirs) in annot_dirs.iter().enumerate() {
+                self.attach_annot_sort_dirs(id, u32::try_from(idx).unwrap_or(u32::MAX), dirs);
+            }
+            return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Decl(id), span));
+        }
+        let expr = self.parse_expr();
+        if self.eat(TokenKind::Semi).is_some() {
+            let expr_span = self.arena.expr_span(expr).unwrap_or(start);
+            let inner = self.arena.alloc_decl(Decl::Expr(expr), expr_span);
+            let span = start.merge(self.prev_span());
+            let id = self.arena.alloc_decl(
+                Decl::Annotated {
+                    annots,
+                    decl: inner,
+                },
+                span,
+            );
+            for (idx, dirs) in annot_dirs.iter().enumerate() {
+                self.attach_annot_sort_dirs(id, u32::try_from(idx).unwrap_or(u32::MAX), dirs);
+            }
+            return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Decl(id), span));
+        }
+        let span = start.merge(self.prev_span());
+        let wrapped = self
+            .arena
+            .alloc_expr(Expr::Annotated { annots, expr }, span);
+        if self.at(TokenKind::RBrace) || self.at_eof() {
+            BlockItem::Tail(wrapped)
+        } else {
+            let found = self.current();
+            self.error_unexpected("`;` or `}`", found);
+            self.sync_to_stmt();
+            BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Expr(wrapped), span))
         }
     }
 

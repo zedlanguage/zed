@@ -4,17 +4,27 @@
 
 #![forbid(unsafe_code)]
 
+use zed_ds::{DiGraphBuilder, NodeId as DsNodeId};
+use zed_hash::FastHashSet;
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{
-    AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Stmt, StmtId, TypeId as AstTypeId,
+    AstArena, BindTarget, CallArg, Decl, DeclId, Expr, ExprId, Stmt, StmtId, TypeId as AstTypeId,
 };
 
+use super::ExternalEffects;
+use super::annotate::is_hof_call_expr;
 use super::direct::{
-    classify_ast_type_is_port_struct, extract_bound_port_direction, foreign_annot_effects,
+    classify_ast_type_is_port_struct, extract_bound_port_direction, is_pure_hof_combinator,
 };
-use super::facts::{extract_annot_facts, extract_expr_with_facet_facts, extract_type_facts};
+use super::facts::{
+    FactSummary, extract_annot_facts, extract_expr_with_facet_facts, extract_type_facts,
+};
 use super::graph::{EffNodeKey, GraphBuild};
+use super::port_policy::{
+    PortCommuteFacet, classify_foreign_annots, extract_expr_port_policy, extract_type_port_policy,
+    is_clock_name,
+};
 use super::walk::push_non_block_children;
 
 pub(super) fn collect_nodes_and_ports(gb: &mut GraphBuild<'_>, top_decls: &[DeclId]) {
@@ -39,27 +49,31 @@ fn collect_decl_node(gb: &mut GraphBuild<'_>, mut decl_id: DeclId, expr_work: &m
     let Some(decl) = gb.ast.decl(decl_id) else {
         return;
     };
-    let foreign_eff = foreign_annot_effects(gb.ast, &annots, gb.interner);
+    let decl_name = match decl {
+        Decl::Function { name, .. } | Decl::Method { name, .. } | Decl::Signature { name, .. } => {
+            Some(*name)
+        }
+        _ => None,
+    };
+    let (foreign_detail, foreign_commute) =
+        classify_foreign_annots(gb.ast, &annots, decl_name, gb.interner);
     let (annot_facts, is_sanitizer) =
-        extract_annot_facts(gb.ast, &annots, gb.interner, foreign_eff);
+        extract_annot_facts(gb.ast, &annots, gb.interner, foreign_detail);
     match decl {
         Decl::Function { params, body, .. } | Decl::Method { params, body, .. } => {
             let method_name = match decl {
                 Decl::Method { name, .. } => Some(*name),
                 _ => None,
             };
-            if let Some(def_id) = gb.resolved.decl_def(decl_id) {
-                let nid = gb.intern_node(EffNodeKey::Def(def_id), Some(*body));
-                gb.register_params(nid, params, method_name.is_some());
-                gb.nodes[nid as usize].direct |= foreign_eff;
-                gb.nodes[nid as usize]
-                    .direct_facts
-                    .join_in_place(&annot_facts);
-                gb.nodes[nid as usize].is_sanitizer |= is_sanitizer;
-                if let Some(mname) = method_name {
-                    gb.method_defs_by_name.entry(mname).or_default().push(nid);
-                }
-            }
+            register_callable_node(
+                gb,
+                decl_id,
+                Some((params, *body, method_name)),
+                foreign_detail.effects,
+                &annot_facts,
+                is_sanitizer,
+                foreign_commute,
+            );
             for p in params {
                 if let Some(d) = p.default {
                     expr_work.push(d);
@@ -68,14 +82,15 @@ fn collect_decl_node(gb: &mut GraphBuild<'_>, mut decl_id: DeclId, expr_work: &m
             expr_work.push(*body);
         }
         Decl::Signature { .. } => {
-            if let Some(def_id) = gb.resolved.decl_def(decl_id) {
-                let nid = gb.intern_node(EffNodeKey::Def(def_id), None);
-                gb.nodes[nid as usize].direct |= foreign_eff;
-                gb.nodes[nid as usize]
-                    .direct_facts
-                    .join_in_place(&annot_facts);
-                gb.nodes[nid as usize].is_sanitizer |= is_sanitizer;
-            }
+            register_callable_node(
+                gb,
+                decl_id,
+                None,
+                foreign_detail.effects,
+                &annot_facts,
+                is_sanitizer,
+                foreign_commute,
+            );
         }
         Decl::Bind {
             targets, ty, value, ..
@@ -106,6 +121,35 @@ fn collect_decl_node(gb: &mut GraphBuild<'_>, mut decl_id: DeclId, expr_work: &m
     }
 }
 
+fn register_callable_node(
+    gb: &mut GraphBuild<'_>,
+    decl_id: DeclId,
+    fn_info: Option<(&[zed_syntax::ast::Param], ExprId, Option<zed_intern::SymId>)>,
+    direct_eff: ExternalEffects,
+    annot_facts: &FactSummary,
+    is_sanitizer: bool,
+    foreign_commute: PortCommuteFacet,
+) {
+    let Some(def_id) = gb.resolved.decl_def(decl_id) else {
+        return;
+    };
+    let nid = gb.intern_node(EffNodeKey::Def(def_id), fn_info.map(|(_, b, _)| b));
+    if let Some((params, _, method_name)) = fn_info {
+        gb.register_params(nid, params, method_name.is_some());
+        if let Some(mname) = method_name {
+            gb.method_defs_by_name.entry(mname).or_default().push(nid);
+        }
+    }
+    gb.nodes[nid as usize].direct |= direct_eff;
+    gb.nodes[nid as usize]
+        .direct_facts
+        .join_in_place(annot_facts);
+    gb.nodes[nid as usize].is_sanitizer |= is_sanitizer;
+    if foreign_commute != PortCommuteFacet::None {
+        gb.port_commutes.insert(def_id, foreign_commute);
+    }
+}
+
 fn record_bind_port_or_alias(
     gb: &mut GraphBuild<'_>,
     targets: &[BindTarget],
@@ -121,8 +165,25 @@ fn record_bind_port_or_alias(
     let Some(def_id) = def_id else {
         return;
     };
+    let name_is_clock = gb.interner.resolve(sym).is_some_and(is_clock_name);
     if let Some(dir) = extract_bound_port_direction(gb.ast, value, sym, gb.interner) {
         gb.port_dirs.insert(def_id, dir);
+    }
+    let (expr_oi, expr_comm, expr_clock) = extract_expr_port_policy(gb.ast, value, gb.interner);
+    let (ty_oi, ty_comm, ty_clock) = ty.map_or((false, PortCommuteFacet::None, false), |tid| {
+        extract_type_port_policy(gb.ast, tid, gb.interner)
+    });
+    if (expr_oi || ty_oi) && !name_is_clock && !expr_clock && !ty_clock {
+        gb.order_independent_ports.insert(def_id);
+    }
+    let comm = if expr_comm != PortCommuteFacet::None {
+        expr_comm
+    } else {
+        ty_comm
+    };
+    if comm != PortCommuteFacet::None {
+        gb.port_commutes.insert(def_id, comm);
+        gb.port_commutes_by_name.insert(sym, comm);
     }
     if targets.len() != 1 {
         return;
@@ -232,5 +293,102 @@ fn collect_stmt_nodes(
         Stmt::Return(vs) => expr_work.extend(vs.iter().copied()),
         Stmt::Decl(did) => decl_work.push(*did),
         Stmt::Break | Stmt::Error => {}
+    }
+}
+
+pub(super) fn add_call_effect_edges(
+    gb: &GraphBuild<'_>,
+    caller: DsNodeId,
+    eid: ExprId,
+    called_params: &FastHashSet<(u32, usize)>,
+    builder: &mut DiGraphBuilder,
+    targets: &mut Vec<u32>,
+    arg_targets: &mut Vec<u32>,
+) {
+    let Some(expr) = gb.ast.expr(eid) else {
+        return;
+    };
+    match expr {
+        Expr::Call { callee, args } => {
+            targets.clear();
+            gb.resolve_call_callees(eid, Some(*callee), targets);
+            let is_hof = is_hof_call_expr(gb, *callee);
+            wire_call_and_callbacks(
+                gb,
+                caller,
+                args,
+                0,
+                is_hof,
+                targets,
+                called_params,
+                builder,
+                arg_targets,
+            );
+        }
+        Expr::MethodCall { method, args, .. } | Expr::MutMethodCall { method, args, .. } => {
+            targets.clear();
+            gb.resolve_method_callees(eid, *method, targets);
+            let is_hof = gb
+                .interner
+                .resolve(*method)
+                .is_some_and(is_pure_hof_combinator);
+            wire_call_and_callbacks(
+                gb,
+                caller,
+                args,
+                1,
+                is_hof,
+                targets,
+                called_params,
+                builder,
+                arg_targets,
+            );
+        }
+        Expr::InfixCall { .. } => {
+            targets.clear();
+            gb.resolve_call_callees(eid, None, targets);
+            for &t in targets.iter() {
+                builder.add_edge(caller, DsNodeId(t));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call-edge connector threads graph context, caller, args, offset, hof flag, callees, mask, builder, and buffer"
+)]
+fn wire_call_and_callbacks(
+    gb: &GraphBuild<'_>,
+    caller: DsNodeId,
+    args: &[CallArg],
+    pos_offset: usize,
+    is_hof: bool,
+    callees: &[u32],
+    called_params: &FastHashSet<(u32, usize)>,
+    builder: &mut DiGraphBuilder,
+    arg_targets: &mut Vec<u32>,
+) {
+    for &t in callees {
+        builder.add_edge(caller, DsNodeId(t));
+    }
+    for (pos, arg) in args.iter().enumerate() {
+        let Some(val) = arg.value else {
+            continue;
+        };
+        let invokes_arg = is_hof
+            || callees.iter().any(|&cn| {
+                let pidx = gb.match_arg_param_idx(cn, arg, pos + pos_offset);
+                called_params.contains(&(cn, pidx))
+            });
+        if !invokes_arg {
+            continue;
+        }
+        arg_targets.clear();
+        gb.resolve_callable_targets(val, arg_targets);
+        for &at in arg_targets.iter() {
+            builder.add_edge(caller, DsNodeId(at));
+        }
     }
 }

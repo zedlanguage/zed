@@ -95,6 +95,7 @@ pub(crate) enum KStep {
         is_and: bool,
         span: Span,
     },
+    ParBool(Box<crate::elab::lower_par_bool::KParBoolStep>),
     FinishTuple {
         count: usize,
         span: Span,

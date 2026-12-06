@@ -269,8 +269,17 @@ fn step_expr_ops(expr: &Expr, work: &mut Vec<ImpWork>) {
                 }
             }
         }
+        other => step_expr_colls(other, work),
+    }
+}
+
+fn step_expr_colls(expr: &Expr, work: &mut Vec<ImpWork>) {
+    match expr {
         Expr::Tuple(items)
         | Expr::Array(items)
+        | Expr::ParBool {
+            operands: items, ..
+        }
         | Expr::Display(zed_syntax::ast::DisplayExpr::Set(items)) => {
             for &e in items.iter().rev() {
                 work.push(ImpWork::Expr(e));
@@ -294,6 +303,12 @@ fn step_expr_ops(expr: &Expr, work: &mut Vec<ImpWork>) {
                 work.push(ImpWork::Expr(u.value));
             }
             work.push(ImpWork::Expr(*base));
+        }
+        Expr::Annotated { annots, expr } => {
+            work.push(ImpWork::Expr(*expr));
+            for a in annots.iter().rev() {
+                push_annot_args(a, work);
+            }
         }
         _ => {}
     }

@@ -166,6 +166,16 @@ fn enter_op_or_coll_expr(
             work.push(LowerStep::EnterExpr(lhs));
             Ok(())
         }
+        Expr::Annotated { expr: inner, .. } => {
+            work.push(LowerStep::EnterExpr(inner));
+            Ok(())
+        }
+        Expr::ParBool { op, operands } => crate::elab::lower_par_bool::enter_zir_par_bool(
+            ctx,
+            (eid, op, operands, fact, span),
+            work,
+            vals,
+        ),
         other => enter_coll_or_is_expr(ctx, eid, other, fact, span, work, vals),
     }
 }
@@ -441,41 +451,23 @@ pub(crate) fn exec_stmt(
     let span = ctx.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
     match stmt {
         Stmt::Bind { targets, value, .. } => {
-            work.push(LowerStep::FinishBindStmt { targets, span });
-            work.push(LowerStep::PopNonTail);
+            work.extend([
+                LowerStep::FinishBindStmt { targets, span },
+                LowerStep::PopNonTail,
+                LowerStep::EnterExpr(value),
+            ]);
             ctx.non_tail_depth += 1;
-            work.push(LowerStep::EnterExpr(value));
         }
         Stmt::Return(exprs) => {
-            if ctx.non_tail_depth > 0 {
-                return Err(ElabError::UnsupportedExpr {
-                    kind: "non-tail return inside value expression",
-                    span,
-                });
-            }
-            let fact = match exprs.as_slice() {
-                [] => EdgeFact::typed(ZirType::Unit),
-                [only] => ctx.expr_fact(*only),
-                many => EdgeFact::typed(ZirType::Tuple(
-                    many.iter().map(|&e| ctx.expr_fact(e).ty).collect(),
-                )),
-            };
-            work.push(LowerStep::FinishReturnStmt {
-                count: exprs.len(),
-                fact,
-                span,
-            });
-            work.push(LowerStep::PopNonTail);
-            ctx.non_tail_depth += 1;
-            for &e in exprs.iter().rev() {
-                work.push(LowerStep::EnterExpr(e));
-            }
+            crate::elab::lower_expr_ctrl::exec_return_stmt(ctx, &exprs, span, work)?;
         }
         Stmt::Expr(e) | Stmt::Push { value: e, .. } => {
-            work.push(LowerStep::PopDiscard);
-            work.push(LowerStep::PopNonTail);
+            work.extend([
+                LowerStep::PopDiscard,
+                LowerStep::PopNonTail,
+                LowerStep::EnterExpr(e),
+            ]);
             ctx.non_tail_depth += 1;
-            work.push(LowerStep::EnterExpr(e));
         }
         Stmt::Decl(did) => {
             crate::elab::lower_local_decl::exec_zir_local_decl(ctx, did, span, work)?;

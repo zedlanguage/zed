@@ -4,7 +4,7 @@
 
 use zed_span::Span;
 
-use crate::ast::{BinOp, ElseArm, Expr, ExprId, Param, RangeKind, UnaryOp};
+use crate::ast::{BinOp, ElseArm, Expr, ExprId, ParBoolOp, Param, RangeKind, UnaryOp};
 use crate::parser::Parser;
 use crate::token::{Keyword, SyntaxError, TokenKind};
 
@@ -183,7 +183,7 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_pratt(&mut self, min_bp: u8, in_head: bool) -> ExprId {
+    pub(crate) fn parse_pratt(&mut self, min_bp: u8, in_head: bool) -> ExprId {
         let start = self.current().span;
         let mut lhs = self.parse_prefix(in_head);
         if matches!(self.arena.expr(lhs), Some(Expr::Error)) {
@@ -191,8 +191,21 @@ impl Parser<'_> {
         }
         let mut max_next_bp = u8::MAX;
         let mut last_non_assoc: Option<u8> = None;
+        let mut last_bool: Option<(u8, bool, ExprId)> = None;
 
         loop {
+            if let Some((op, tier_bp)) = par_bool_op(self.peek())
+                && tier_bp >= min_bp
+                && tier_bp <= max_next_bp
+            {
+                let (next_lhs, last_rhs) =
+                    self.parse_par_bool_tail(start, lhs, op, tier_bp, in_head, last_bool);
+                lhs = next_lhs;
+                max_next_bp = tier_bp;
+                last_non_assoc = None;
+                last_bool = Some((tier_bp, true, last_rhs));
+                continue;
+            }
             if let Some((next_lhs, tier_bp, non_assoc)) = self.try_parse_special_infix(
                 start,
                 lhs,
@@ -204,6 +217,7 @@ impl Parser<'_> {
                 lhs = next_lhs;
                 max_next_bp = tier_bp;
                 last_non_assoc = non_assoc;
+                last_bool = None;
                 continue;
             }
             let Some((op, l_bp, r_bp)) = infix_bin_op(self.peek()) else {
@@ -221,6 +235,28 @@ impl Parser<'_> {
             }
             max_next_bp = l_bp;
             let rhs = self.parse_pratt(r_bp, in_head);
+            if matches!(l_bp, BP_OR | BP_AND) {
+                if let Some((prev_bp, true, prev_rhs)) = last_bool
+                    && prev_bp == l_bp
+                {
+                    let (combined, last_seq_rhs) = self.parse_mixed_seq_bool_tail(
+                        start,
+                        lhs,
+                        prev_rhs,
+                        rhs,
+                        op,
+                        r_bp,
+                        in_head,
+                        op_tok.span,
+                    );
+                    last_bool = Some((l_bp, false, last_seq_rhs));
+                    lhs = combined;
+                    continue;
+                }
+                last_bool = Some((l_bp, false, rhs));
+            } else {
+                last_bool = None;
+            }
             lhs = self
                 .arena
                 .alloc_expr(Expr::Binary { op, lhs, rhs }, start.merge(self.prev_span()));
@@ -344,6 +380,9 @@ impl Parser<'_> {
 
     fn parse_prefix(&mut self, in_head: bool) -> ExprId {
         let tok = self.current();
+        if matches!(tok.kind, TokenKind::Annot(_)) {
+            return self.parse_annot_expr(tok.span, BP_OR, in_head);
+        }
         let op = match tok.kind {
             TokenKind::Minus => UnaryOp::Neg,
             TokenKind::Bang => UnaryOp::Not,
@@ -389,6 +428,14 @@ impl Parser<'_> {
 pub(crate) enum BlockItem {
     Stmt(crate::ast::StmtId),
     Tail(ExprId),
+}
+
+pub(crate) fn par_bool_op(kind: TokenKind) -> Option<(ParBoolOp, u8)> {
+    match kind {
+        TokenKind::PipePipePipe => Some((ParBoolOp::Or, BP_OR)),
+        TokenKind::AmpAmpAmp => Some((ParBoolOp::And, BP_AND)),
+        _ => None,
+    }
 }
 
 fn infix_bin_op(kind: TokenKind) -> Option<(BinOp, u8, u8)> {

@@ -100,6 +100,7 @@ impl LoopWalker<'_> {
     pub(super) fn push_generic_expr_children(&mut self, expr: &Expr, in_nested_for: bool) {
         match expr {
             Expr::Unary { operand, .. }
+            | Expr::Annotated { expr: operand, .. }
             | Expr::Is { expr: operand, .. }
             | Expr::Field {
                 receiver: operand, ..
@@ -137,7 +138,12 @@ impl LoopWalker<'_> {
                 self.push_expr(*recv, in_nested_for);
                 self.push_call_arg_values(args, in_nested_for);
             }
-            Expr::Tuple(items) | Expr::Array(items) | Expr::Display(DisplayExpr::Set(items)) => {
+            Expr::Tuple(items)
+            | Expr::Array(items)
+            | Expr::ParBool {
+                operands: items, ..
+            }
+            | Expr::Display(DisplayExpr::Set(items)) => {
                 for &item in items {
                     self.push_expr(item, in_nested_for);
                 }

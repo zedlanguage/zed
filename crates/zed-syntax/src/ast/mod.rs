@@ -19,8 +19,8 @@ pub use decl::{
     Annot, BindTarget, Decl, ImportKind, PushTarget, Stmt, StructField, TestCase, TypeParamDecl,
 };
 pub use expr::{
-    BinOp, CallArg, DisplayExpr, ElseArm, Expr, FieldUpdate, ForGen, MatchArm, Param, RangeKind,
-    RecordField, SortDir, StringPart, UnaryOp,
+    BinOp, CallArg, DisplayExpr, ElseArm, Expr, FieldUpdate, ForGen, MatchArm, ParBoolOp, Param,
+    RangeKind, RecordField, SortDir, StringPart, UnaryOp,
 };
 pub use gen_ast::{
     BoundaryItem, FrameLookbackSite, GenVarUpdate, GenVarUpdateKind, IndexKey, InitTarget,

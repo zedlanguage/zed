@@ -2,9 +2,10 @@
 
 use zed_span::Span;
 
-use crate::ast::{Expr, ExprId, FieldUpdate};
+use crate::ast::{Expr, ExprId, FieldUpdate, ParBoolOp};
 use crate::parser::Parser;
-use crate::token::TokenKind;
+use crate::parser::expr::par_bool_op;
+use crate::token::{SyntaxError, TokenKind};
 
 impl Parser<'_> {
     pub(crate) fn parse_with_tail(&mut self, start: Span, base: ExprId) -> ExprId {
@@ -135,5 +136,127 @@ impl Parser<'_> {
             self.arena.alloc_expr(Expr::Field { receiver, field }, span)
         };
         Some(next)
+    }
+
+    pub(crate) fn emit_mixed_par_seq(
+        &mut self,
+        first_op: &'static str,
+        second_op: &'static str,
+        lhs: ExprId,
+        mid: ExprId,
+        rhs: ExprId,
+        span: Span,
+    ) {
+        let lhs_span = self.arena.expr_span(lhs).unwrap_or(span);
+        let mid_span = self.arena.expr_span(mid).unwrap_or(span);
+        let rhs_span = self.arena.expr_span(rhs).unwrap_or(span);
+        self.push_error(SyntaxError::MixedParSeqBool {
+            first_op,
+            second_op,
+            lhs_span,
+            mid_span,
+            rhs_span,
+            span,
+        });
+    }
+
+    pub(crate) fn parse_par_bool_tail(
+        &mut self,
+        start: Span,
+        lhs: ExprId,
+        op: ParBoolOp,
+        tier_bp: u8,
+        in_head: bool,
+        last_bool: Option<(u8, bool, ExprId)>,
+    ) -> (ExprId, ExprId) {
+        let op_tok = self.bump();
+        let first_rhs = self.parse_pratt(tier_bp + 1, in_head);
+        let mut operands = vec![lhs, first_rhs];
+        let mut last_rhs = first_rhs;
+        while par_bool_op(self.peek()).is_some_and(|(next_op, _)| next_op == op) {
+            self.bump();
+            let next_rhs = self.parse_pratt(tier_bp + 1, in_head);
+            operands.push(next_rhs);
+            last_rhs = next_rhs;
+        }
+        if let Some((prev_bp, false, prev_rhs)) = last_bool
+            && prev_bp == tier_bp
+        {
+            self.emit_mixed_par_seq(
+                op.seq_str(),
+                op.as_str(),
+                lhs,
+                prev_rhs,
+                last_rhs,
+                op_tok.span,
+            );
+        }
+        let id = self.arena.alloc_expr(
+            Expr::ParBool { op, operands },
+            start.merge(self.prev_span()),
+        );
+        (id, last_rhs)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mixed-bool repair helper threads Pratt state and full sequential suffix span"
+    )]
+    pub(crate) fn parse_mixed_seq_bool_tail(
+        &mut self,
+        start: Span,
+        lhs: ExprId,
+        prev_rhs: ExprId,
+        first_rhs: ExprId,
+        op: crate::ast::BinOp,
+        r_bp: u8,
+        in_head: bool,
+        op_span: Span,
+    ) -> (ExprId, ExprId) {
+        let (first_op, seq_tok) = if op == crate::ast::BinOp::And {
+            ("&&&", TokenKind::AmpAmp)
+        } else {
+            ("|||", TokenKind::PipePipe)
+        };
+        let mut combined = self.arena.alloc_expr(
+            Expr::Binary {
+                op,
+                lhs,
+                rhs: first_rhs,
+            },
+            start.merge(self.prev_span()),
+        );
+        let mut last_seq_rhs = first_rhs;
+        while self.peek() == seq_tok {
+            self.bump();
+            let next_rhs = self.parse_pratt(r_bp, in_head);
+            combined = self.arena.alloc_expr(
+                Expr::Binary {
+                    op,
+                    lhs: combined,
+                    rhs: next_rhs,
+                },
+                start.merge(self.prev_span()),
+            );
+            last_seq_rhs = next_rhs;
+        }
+        self.emit_mixed_par_seq(first_op, op.as_str(), lhs, prev_rhs, last_seq_rhs, op_span);
+        (combined, last_seq_rhs)
+    }
+
+    pub(crate) fn parse_annot_expr(&mut self, start: Span, or_bp: u8, in_head: bool) -> ExprId {
+        if !self.enter_depth() {
+            return self.arena.alloc_expr(Expr::Error, start);
+        }
+        let mut annots = Vec::new();
+        while matches!(self.peek(), TokenKind::Annot(_)) {
+            let (a, _) = self.parse_annot();
+            annots.push(a);
+        }
+        let expr = self.parse_pratt(or_bp, in_head);
+        self.leave_depth();
+        let span = start.merge(self.prev_span());
+        self.arena
+            .alloc_expr(Expr::Annotated { annots, expr }, span)
     }
 }

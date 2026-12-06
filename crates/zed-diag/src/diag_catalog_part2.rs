@@ -1,4 +1,4 @@
-//! Second half (rules 40–78, sorted by code) of the offline diagnostic catalog.
+//! Second half (rules 49–95, sorted by code) of the offline diagnostic catalog.
 
 use crate::diag_catalog::RuleExplain;
 use crate::model::Severity;
@@ -12,7 +12,7 @@ const LOCAL: RepairSafety = RepairSafety::LocalControlOrFallback;
 const API: RepairSafety = RepairSafety::ApiChanging;
 const CAP: RepairSafety = RepairSafety::CapabilityOrTargetChanging;
 
-pub(crate) const RULES_PART2: [RuleExplain; 45] = [
+pub(crate) const RULES_PART2: [RuleExplain; 47] = [
     RuleExplain {
         code: "E_OVERLOAD_OVERLAP",
         title: "Incomparable overlapping overloads",
@@ -22,6 +22,26 @@ pub(crate) const RULES_PART2: [RuleExplain; 45] = [
         bad_example: "f(x: int[0..=10]) -> int = 1; f(x: int[5..=15]) -> int = 2;",
         good_example: "Add a disambiguating overload `f(x: int[5..=10]) -> int` or make domains disjoint.",
         typical_safety: API,
+    },
+    RuleExplain {
+        code: "E_PAR_BOOL_ORDER_DEPENDENT_READ",
+        title: "Order-dependent external read inside cancellable `&&&`/`|||` operand",
+        severity: ERR,
+        summary: "An operand of `&&&`/`|||` (or an unforced binding in its backward demand cone) reads an order-dependent external port; parallel cancellation or concurrent pull order would make the read nondeterministic.",
+        spec_ref: "design/03-core-calculus-and-semantics/02-values-and-equality.md §2.6",
+        bad_example: "local x = now(); f(x) &&& pure()",
+        good_example: "local x = now(); @after(x) (f(x) &&& pure())",
+        typical_safety: LOCAL,
+    },
+    RuleExplain {
+        code: "E_PAR_BOOL_WRITES_EXTERNAL",
+        title: "External write inside cancellable `&&&`/`|||` operand",
+        severity: ERR,
+        summary: "An operand of `&&&`/`|||` (or an unforced binding in its backward demand cone) performs an external write, which short-circuit cancellation could suppress or leave partial.",
+        spec_ref: "design/03-core-calculus-and-semantics/02-values-and-equality.md §2.6",
+        bad_example: "writeLog(x) &&& pure()",
+        good_example: "writeLog(x) && pure()",
+        typical_safety: LOCAL,
     },
     RuleExplain {
         code: "E_PIN_BYTES_MISMATCH",

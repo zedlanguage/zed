@@ -127,6 +127,9 @@ fn run_step(
         LowerStep::FinishMustConsume(tag, span) => {
             crate::elab::lower_expr_with::finish_must_consume(ctx, tag, span, vals)
         }
+        LowerStep::ParBool(st) => {
+            crate::elab::lower_par_bool::step_zir_par_bool(ctx, *st, work, vals)
+        }
         other => step_control_flow(ctx, other, work, vals),
     }
 }

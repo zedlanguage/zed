@@ -210,6 +210,7 @@ pub(crate) enum LowerStep {
         fact: EdgeFact,
         span: Span,
     },
+    ParBool(Box<crate::elab::lower_par_bool::ZirParBoolStep>),
     AfterIfCond {
         then_br: BranchSpec,
         else_br: BranchSpec,

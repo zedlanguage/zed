@@ -71,6 +71,8 @@ impl Fmt<'_> {
             }
             Expr::For { gens, guard, body } => self.expand_for(gens, *guard, *body, ind),
             Expr::Loop { step_var, body } => self.expand_loop(*step_var, *body, ind),
+            Expr::ParBool { op, operands } => self.expand_par_bool(*op, operands, ind),
+            Expr::Annotated { annots, expr } => self.expand_annotated_expr(annots, *expr, ind),
             Expr::OpFunc(op) => {
                 self.push_char('(');
                 self.push_str(op.as_str());
@@ -149,7 +151,7 @@ impl Fmt<'_> {
 
     fn expand_binary(&mut self, op: BinOp, lhs: ExprId, rhs: ExprId, ind: usize) {
         let (lp, rp) = bin_prec_bounds(op);
-        self.push_expr(lhs, lp, ind, false);
+        self.push_expr(lhs, self.binary_lhs_min_prec(op, lhs, lp), ind, false);
         if op == BinOp::Pow {
             // Canonical tight exponentiation `a^b` (`design/02-03 §4`).
             self.push_char('^');

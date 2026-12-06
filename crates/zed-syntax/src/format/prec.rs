@@ -1,6 +1,6 @@
 //! Iterative precedence, head-safety, and open-`if` analysis helpers for [`super::Fmt`].
 
-use crate::ast::{AstArena, BinOp, Expr, ExprId, UnaryOp};
+use crate::ast::{Annot, AstArena, BinOp, Expr, ExprId, ParBoolOp, UnaryOp};
 
 use super::{
     Fmt, PREC_ADD, PREC_AND, PREC_ATOM, PREC_ELSE, PREC_EQ, PREC_INFIX, PREC_LAMBDA, PREC_MUL,
@@ -68,6 +68,13 @@ impl Fmt<'_> {
                     | Expr::With { base: lhs, .. }
                     | Expr::WithFacet { base: lhs, .. },
                 ) => id = *lhs,
+                Some(Expr::ParBool { operands, .. }) => {
+                    if let Some(&first) = operands.first() {
+                        id = first;
+                    } else {
+                        return false;
+                    }
+                }
                 _ => return false,
             }
         }
@@ -83,7 +90,10 @@ impl Fmt<'_> {
             };
             match e {
                 Expr::Block { .. } => return true,
-                Expr::Unary { operand, .. } => stack.push(*operand),
+                Expr::Unary { operand, .. } | Expr::Annotated { expr: operand, .. } => {
+                    stack.push(*operand);
+                }
+                Expr::ParBool { operands, .. } => stack.extend(operands.iter().copied()),
                 Expr::Binary { lhs, rhs, .. } | Expr::InfixCall { lhs, rhs, .. } => {
                     stack.push(*lhs);
                     stack.push(*rhs);
@@ -121,6 +131,8 @@ impl Fmt<'_> {
             Some(Expr::Lambda { .. }) => PREC_LAMBDA,
             Some(Expr::Else { .. }) => PREC_ELSE,
             Some(Expr::Binary { op, .. }) => bin_prec(*op),
+            Some(Expr::ParBool { op, .. }) => par_bool_prec(*op),
+            Some(Expr::Annotated { .. }) => PREC_OR,
             Some(Expr::Is { .. }) => PREC_REL,
             Some(Expr::With { .. } | Expr::WithFacet { .. }) => PREC_REDUCE,
             Some(Expr::Range { .. }) => PREC_RANGE,
@@ -176,9 +188,77 @@ impl Fmt<'_> {
                     }
                     id = *hi;
                 }
+                Some(Expr::ParBool { op, operands }) => {
+                    let Some(&last) = operands.last() else {
+                        return false;
+                    };
+                    if self.expr_prec(last) < par_bool_prec(*op) + 1 {
+                        return false;
+                    }
+                    id = last;
+                }
+                Some(Expr::Annotated { expr, .. }) => {
+                    if self.expr_prec(*expr) < PREC_OR {
+                        return false;
+                    }
+                    id = *expr;
+                }
                 _ => return false,
             }
         }
+    }
+    pub(super) fn expand_par_bool(&mut self, op: ParBoolOp, operands: &[ExprId], ind: usize) {
+        let child_prec = par_bool_prec(op) + 1;
+        for (i, &operand) in operands.iter().enumerate() {
+            if i > 0 {
+                self.push_char(' ');
+                self.push_str(op.as_str());
+                self.push_char(' ');
+            }
+            self.push_expr(operand, child_prec, ind, false);
+        }
+    }
+
+    pub(super) fn expand_annotated_expr(&mut self, annots: &[Annot], expr: ExprId, ind: usize) {
+        for a in annots {
+            self.push_char('@');
+            self.push_sym(a.name);
+            if a.has_parens || !a.args.is_empty() {
+                self.push_call_args_with(&a.args, ind, |_, _| None);
+            }
+            self.push_char(' ');
+        }
+        self.push_expr(expr, PREC_OR, ind, false);
+    }
+
+    pub(super) fn binary_lhs_min_prec(&self, op: BinOp, lhs: ExprId, base_lp: u8) -> u8 {
+        if matches!(
+            (op, self.arena.expr(lhs)),
+            (
+                BinOp::And,
+                Some(Expr::ParBool {
+                    op: ParBoolOp::And,
+                    ..
+                })
+            ) | (
+                BinOp::Or,
+                Some(Expr::ParBool {
+                    op: ParBoolOp::Or,
+                    ..
+                })
+            ) | (BinOp::Or, Some(Expr::Annotated { .. }))
+        ) {
+            base_lp + 1
+        } else {
+            base_lp
+        }
+    }
+}
+
+pub(super) const fn par_bool_prec(op: ParBoolOp) -> u8 {
+    match op {
+        ParBoolOp::Or => PREC_OR,
+        ParBoolOp::And => PREC_AND,
     }
 }
 

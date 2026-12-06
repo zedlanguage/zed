@@ -59,7 +59,7 @@ impl Parser<'_> {
         self.parse_decl_unannotated()
     }
 
-    fn parse_annot(&mut self) -> (Annot, Vec<(u32, SortDir)>) {
+    pub(crate) fn parse_annot(&mut self) -> (Annot, Vec<(u32, SortDir)>) {
         let tok = self.bump();
         let name = match tok.kind {
             TokenKind::Annot(sym) => sym,
@@ -83,7 +83,7 @@ impl Parser<'_> {
         )
     }
 
-    fn parse_decl_unannotated(&mut self) -> DeclId {
+    pub(crate) fn parse_decl_unannotated(&mut self) -> DeclId {
         let start = self.current().span;
         let local_tok = self.eat_kw(Keyword::Local);
         let local = local_tok.is_some();

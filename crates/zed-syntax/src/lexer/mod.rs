@@ -340,6 +340,8 @@ impl<'a> Scanner<'a> {
             (b'.', Some(b'.'), Some(b'.')) => Some(TokenKind::DotDotDot),
             (b'.', Some(b'.'), Some(b'<')) => Some(TokenKind::DotDotLt),
             (b'.', Some(b'.'), Some(b'=')) => Some(TokenKind::DotDotEq),
+            (b'&', Some(b'&'), Some(b'&')) => Some(TokenKind::AmpAmpAmp),
+            (b'|', Some(b'|'), Some(b'|')) => Some(TokenKind::PipePipePipe),
             _ => None,
         };
         if let Some(kind) = three {

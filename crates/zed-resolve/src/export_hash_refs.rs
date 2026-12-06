@@ -307,6 +307,12 @@ fn push_ref_expr(
                 }
             }
         }
+        Expr::Annotated { annots, expr } => {
+            work.push(RefWork::Expr(*expr));
+            for annot in annots.iter().rev() {
+                push_call_arg_refs(&annot.args, alpha, out, work);
+            }
+        }
         Expr::Block { stmts, tail } => {
             work.push(RefWork::PopScope);
             work.extend(tail.map(RefWork::Expr));
@@ -356,7 +362,12 @@ fn push_ref_expr_ctrl(expr: &Expr, work: &mut Vec<RefWork>) {
             work.extend(end.map(RefWork::Expr));
             work.push(RefWork::Expr(*start));
         }
-        Expr::Tuple(items) | Expr::Array(items) | Expr::Display(DisplayExpr::Set(items)) => {
+        Expr::Tuple(items)
+        | Expr::Array(items)
+        | Expr::ParBool {
+            operands: items, ..
+        }
+        | Expr::Display(DisplayExpr::Set(items)) => {
             work.extend(items.iter().rev().copied().map(RefWork::Expr));
         }
         Expr::Display(DisplayExpr::Map(entries)) => {
@@ -444,11 +455,7 @@ fn push_ref_type(ty: &Type, out: &mut Vec<SymId>, work: &mut Vec<RefWork>) {
 
 fn push_pat_field_refs(fields: &[PatField], work: &mut Vec<RefWork>) {
     for f in fields.iter().rev() {
-        if let Some(sub) = f.pat {
-            work.push(RefWork::Pat(sub));
-        } else {
-            work.push(RefWork::Bind(f.name));
-        }
+        work.push(f.pat.map_or(RefWork::Bind(f.name), RefWork::Pat));
     }
 }
 

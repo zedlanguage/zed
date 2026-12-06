@@ -36,6 +36,9 @@ pub(crate) fn visit_compound_expr(
         }
         Expr::Tuple(items)
         | Expr::Array(items)
+        | Expr::ParBool {
+            operands: items, ..
+        }
         | Expr::Display(zed_syntax::ast::DisplayExpr::Set(items)) => {
             for &it in items.iter().rev() {
                 scratch.push_work(CapWork::Expr(it));
