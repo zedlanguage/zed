@@ -93,6 +93,7 @@ pub mod ssa_prim;
 mod ssa_restitute;
 mod ssa_restitute_ops;
 pub mod ssa_share;
+pub mod strategy;
 pub mod tail_call;
 mod tail_lower;
 
