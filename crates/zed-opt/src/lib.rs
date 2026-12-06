@@ -32,6 +32,8 @@ pub mod fuse;
 pub mod laws;
 /// Newtonian semiring fixpoint acceleration and selective-superior best-first solvers (`R7-02a/cost-extract`).
 pub mod newton_fix;
+/// Static work-stealing fork planner, cheap-first `ParBool` filter, `SpeculativeSelect` admission, and bottom-up HEFT/LPT DAG coarsening (`R7-02b/par-fork-plan`).
+pub mod par_fork_plan;
 /// Strictly iterative `O(V + E)` `DdgEdgeRank`/`TraceOrderCert` antichain-guided multicore CPU & GPU placement solver (`R7-02b/place-solver`).
 pub mod placement;
 /// Proof-trivialized optimization catalog, safe niche unboxing classifier, and `DdgEdgeRank`/`TraceOrderCert` unlock analyzer (`R7-00/zed-trivial-proofs`).
@@ -120,6 +122,13 @@ pub use newton_fix::{
     NewtonReport, PolyExpr, PolySystem, PolyTerm, PolyVar, SelectiveSuperiorSemiring, TropicalI64,
     TropicalU64, TropicalWeighted, kleene_star_matrix, solve_kleene_naive, solve_newton,
     solve_selective_superior,
+};
+pub use par_fork_plan::{
+    CoarsenedChunk, CoarsenedDagSchedule, DEFAULT_SPEC_HEADROOM_PCT, DagTaskGraph, DagTaskNode,
+    ForkPlanConfig, ForkPlanError, ForkPlanReport, ForkPlanTarget, MAX_SPEC_HEADROOM_PCT,
+    MIN_TAU_FORK_US, ParBoolFilterPlan, ParForkDecision, SpecAdmitDecision, SpecAdmitReject,
+    SpecArmReject, admit_speculative_select, classify_fork_mode, coarsen_and_schedule_dag,
+    estimate_module_region_quanta, filter_par_bool_cheap_first, plan_module_par_forks,
 };
 pub use proof_catalog::{
     ALL_OPTIMIZATION_UNLOCKS, BoundedLookbackUnlock, CANON_F64_NAN_BITS, DDG_UNLOCK_DIGEST_DOMAIN,

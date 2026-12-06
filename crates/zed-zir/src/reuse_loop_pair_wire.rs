@@ -105,6 +105,8 @@ fn wire_node_uniqueness(
     match kind {
         NodeKind::Const(_)
         | NodeKind::ParBool { .. }
+        | NodeKind::ParFork { .. }
+        | NodeKind::DagSchedule { .. }
         | NodeKind::Apply {
             target: ApplyTarget::Indirect,
         } => mark_all_not_unique(outs, not_unique, queue),

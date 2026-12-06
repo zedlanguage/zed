@@ -397,7 +397,9 @@ fn push_term_children(term: &Term, stack: &mut Vec<TermId>) {
         | Term::KeyPath(xs)
         | Term::Atom { payload: xs, .. }
         | Term::Prim { args: xs, .. }
-        | Term::ParBool { operands: xs, .. } => stack.extend_from_slice(xs),
+        | Term::ParBool { operands: xs, .. }
+        | Term::ParFork { branches: xs, .. } => stack.extend_from_slice(xs),
+        Term::DagSchedule { chunks, .. } => stack.extend(chunks.iter().map(|c| c.body)),
         Term::Record(fs) => stack.extend(fs.iter().map(|&(_, v)| v)),
         Term::RecordWith { target, updates } => {
             stack.push(*target);
@@ -451,21 +453,18 @@ mod tests {
             params: vec![sym],
             body: tup_lit,
         });
-        let let_bad_pack = arena.alloc(Term::Let {
-            name: sym,
-            value: lit,
-            body: lit,
-        });
-        let let_bad_tup = arena.alloc(Term::Let {
-            name: sym,
-            value: lam_lit,
-            body: lit,
-        });
-        let let_bad_lam = arena.alloc(Term::Let {
-            name: sym,
-            value: lam_tup,
-            body: lit,
-        });
+        let mk_let = |a: &mut TermArena, v| {
+            a.alloc(Term::Let {
+                name: sym,
+                value: v,
+                body: lit,
+            })
+        };
+        let (let_bad_pack, let_bad_tup, let_bad_lam) = (
+            mk_let(&mut arena, lit),
+            mk_let(&mut arena, lam_lit),
+            mk_let(&mut arena, lam_tup),
+        );
         let (mut pre, mut stack, mut tbl) =
             (FastHashMap::default(), Vec::new(), FuncFuelTable::new());
         assert!(extract_fn_body_term(&arena, &pre, lit).is_none());

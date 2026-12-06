@@ -28,7 +28,7 @@ pub(super) struct Site {
     pub(super) nid: NodeId,
 }
 
-fn mark_once(
+pub(super) fn mark_once(
     ctx: &ReadCtx<'_>,
     site: Site,
     tok: ValueId,
@@ -49,7 +49,7 @@ fn mark_once(
     }
 }
 
-fn union_val_sets(dst: &mut FastHashSet<ValueId>, mut src: FastHashSet<ValueId>) {
+pub(super) fn union_val_sets(dst: &mut FastHashSet<ValueId>, mut src: FastHashSet<ValueId>) {
     if dst.is_empty() {
         *dst = src;
         return;
@@ -60,7 +60,7 @@ fn union_val_sets(dst: &mut FastHashSet<ValueId>, mut src: FastHashSet<ValueId>)
     dst.extend(src);
 }
 
-fn mark_all_once(
+pub(super) fn mark_all_once(
     ctx: &ReadCtx<'_>,
     site: Site,
     mut toks: FastHashSet<ValueId>,
@@ -149,7 +149,7 @@ pub(super) fn check_gamma(
     mark_all_once(ctx, site, all_moved, consumed, violations);
 }
 
-fn merge_gamma_branch_sets(
+pub(super) fn merge_gamma_branch_sets(
     ctx: &ReadCtx<'_>,
     site: Site,
     mut sets: Vec<FastHashSet<ValueId>>,
@@ -416,7 +416,7 @@ pub(super) fn check_lambda(
     }
 }
 
-fn child_consumed_and_returned(
+pub(super) fn child_consumed_and_returned(
     ctx: &ReadCtx<'_>,
     summaries: &mut [ConsumeRegionSummary],
     site: Site,

@@ -158,6 +158,9 @@ pub extern "C" fn zed_aot_rt_anchor(idx: usize) -> usize {
         20 => abi::zed_rt_par_bool_run as *const () as usize,
         21 => abi::zed_rt_par_bool_combine_full_scan as *const () as usize,
         22 => abi::zed_rt_ctx_is_cancelled as *const () as usize,
+        23 => abi::zed_rt_par_fork_all as *const () as usize,
+        24 => abi::zed_rt_par_fork_spec_select as *const () as usize,
+        25 => abi::zed_rt_dag_schedule_run as *const () as usize,
         _ => 0,
     }
 }

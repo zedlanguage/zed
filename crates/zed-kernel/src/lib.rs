@@ -26,6 +26,7 @@ mod eval_fold_trampoline;
 mod eval_frames;
 pub mod eval_fuel;
 mod eval_gen;
+mod eval_par_fork;
 mod eval_trampoline;
 pub mod family;
 mod family_demand;
@@ -89,8 +90,8 @@ pub use crate::port::{
 pub use crate::prim::{eval_prim_scalar, f64_pow_int};
 pub use crate::reduce::{CanonicalTreeFold, CompensatedSum, fold_values_prim};
 pub use crate::term::{
-    ClassesMode, DiscardMode, FixKind, FoldOp, FoldPolicy, GuardPos, MatchArm, ParBoolOp, Pattern,
-    PortOp, Prim, ReindexWitness, Term, TermArena, TermId,
+    ClassesMode, DiscardMode, FixKind, FoldOp, FoldPolicy, GuardPos, KernelDagChunk, MatchArm,
+    ParBoolOp, ParForkJoinMode, Pattern, PortOp, Prim, ReindexWitness, Term, TermArena, TermId,
 };
 pub use crate::value::{
     Closure, FamilyId, IntRange, SurfaceOrdering, Value, ieee_order, merge_failure_atoms,

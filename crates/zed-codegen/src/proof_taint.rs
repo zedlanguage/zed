@@ -89,9 +89,7 @@ fn build_consumer_graph(module: &ZirModule) -> ConsumerGraph {
     for (nid, node) in module.nodes.iter_enumerated() {
         record_node_edges(
             module,
-            nid,
-            node.region,
-            node.kind,
+            (nid, node.region, node.kind),
             &mut direct_calls,
             &mut input_uses,
             &mut region_parent,
@@ -107,15 +105,9 @@ fn build_consumer_graph(module: &ZirModule) -> ConsumerGraph {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "populates the five O(V+E) consumer adjacency tables in a single linear node pass"
-)]
 fn record_node_edges(
     module: &ZirModule,
-    nid: NodeId,
-    rid: RegionId,
-    kind: NodeKind,
+    (nid, rid, kind): (NodeId, RegionId, NodeKind),
     direct_calls: &mut [Vec<NodeId>],
     input_uses: &mut [Vec<(NodeId, u32)>],
     region_parent: &mut [Option<RegionParent>],
@@ -130,15 +122,19 @@ fn record_node_edges(
         NodeKind::Apply {
             target: ApplyTarget::Direct(fid),
         } => push_adj(direct_calls, fid.index(), nid),
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. } => {
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
                 set_parent(region_parent, br, RegionParent::GammaBranch(nid));
             }
         }
-        NodeKind::ParBool { branches, .. } => {
-            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
-                set_parent(region_parent, br, RegionParent::GammaBranch(nid));
-            }
+        NodeKind::DagSchedule { .. } => {
+            let ins = module.node_inputs(nid).unwrap_or(&[]);
+            let outs = module.node_outputs(nid).unwrap_or(&[]);
+            zed_zir::for_each_par_node_dataflow_edge(module, kind, ins, outs, |src, dst| {
+                push_adj(param_loads, src.index(), dst);
+            });
         }
         NodeKind::Theta { body } => set_parent(region_parent, body, RegionParent::ThetaBody(nid)),
         NodeKind::ElseHandle {
@@ -249,7 +245,16 @@ fn seed_tainted_nodes(
             }
             | NodeKind::ParBool {
                 full_scan: false, ..
-            } => mark_slice(module.node_outputs(nid).unwrap_or(&[]), boxed, work),
+            }
+            | NodeKind::ParFork { .. } => {
+                mark_slice(module.node_outputs(nid).unwrap_or(&[]), boxed, work)
+            }
+            NodeKind::DagSchedule { chunks, .. } => {
+                mark_slice(module.node_outputs(nid).unwrap_or(&[]), boxed, work);
+                crate::par_fork::for_each_tainted_dag_result(module, chunks, |v| {
+                    mark(v, boxed, work);
+                });
+            }
             NodeKind::Apply {
                 target: ApplyTarget::Direct(fid),
             } if func_guarded.get(fid.index()).copied().unwrap_or(true) => {
@@ -415,9 +420,19 @@ fn propagate_node_consumer(
                 }
             }
         }
-        NodeKind::ParBool { branches, .. } => {
-            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
-                mark_region_param(module, br, slot, boxed, work);
+        NodeKind::ParBool { branches, .. } | NodeKind::ParFork { branches, .. } => {
+            let guarded = matches!(
+                node.kind,
+                NodeKind::ParFork {
+                    fork_mode: zed_zir::ForkMode::Guarded,
+                    ..
+                }
+            );
+            if !guarded || slot > 0 {
+                let param_idx = slot - usize::from(guarded);
+                for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                    mark_region_param(module, br, param_idx, boxed, work);
+                }
             }
         }
         NodeKind::Theta { body } => mark_region_param(module, body, slot, boxed, work),

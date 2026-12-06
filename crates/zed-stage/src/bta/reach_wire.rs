@@ -23,8 +23,8 @@ pub(crate) struct WireData {
 }
 
 pub(crate) struct ValueWireState<'a> {
-    module: &'a ZirModule,
-    rmeta: &'a RegionTreeMeta,
+    pub(super) module: &'a ZirModule,
+    pub(super) rmeta: &'a RegionTreeMeta,
     funcs: &'a [FuncBtaSummary],
     seeds: &'a BtaSeeds,
     config: BtaConfig,
@@ -78,21 +78,28 @@ impl<'a> ValueWireState<'a> {
             self.seed_val(v, bta);
         }
     }
-    fn add_dep(&mut self, consumer: ValueId, producer: ValueId, work: &mut u64, mem: &mut usize) {
+    pub(super) fn add_dep(
+        &mut self,
+        consumer: ValueId,
+        producer: ValueId,
+        work: &mut u64,
+        mem: &mut usize,
+    ) {
         if self.limit_err.is_some() || self.is_clean_settled(consumer) {
             return;
         }
         *work = work.saturating_add(1);
         *mem = mem.saturating_add(size_of::<u32>());
-        if *work > self.config.limits.work_limit {
+        let lim = self.config.limits;
+        if *work > lim.work_limit {
             self.limit_err = Some(StageError::WorkLimitExceeded {
-                limit: self.config.limits.work_limit,
+                limit: lim.work_limit,
             });
             return;
         }
-        if *mem > self.config.limits.mem_limit_bytes {
+        if *mem > lim.mem_limit_bytes {
             self.limit_err = Some(StageError::MemoryLimitExceeded {
-                limit: self.config.limits.mem_limit_bytes,
+                limit: lim.mem_limit_bytes,
             });
             return;
         }
@@ -135,22 +142,14 @@ impl<'a> ValueWireState<'a> {
             vb.is_secret = self.seeds.secret_values.contains(&vid);
             vb.is_hint = self.seeds.hint_values.contains(&vid);
             vb.is_proof = self.seeds.proof_values.contains(&vid);
-            let from_pinned_read = matches!(
-                vdef.origin,
-                ValueOrigin::NodeOutput { node, .. }
-                    if matches!(
-                        self.module.nodes.get(node).map(|n| n.kind),
-                        Some(NodeKind::PortCall { port, op: PortOp::Read })
-                            if self.seeds.pinned_ports.contains(&port)
-                    )
-            );
+            let from_pinned_read = matches!(vdef.origin, ValueOrigin::NodeOutput { node, .. }
+                if matches!(self.module.nodes.get(node).map(|n| n.kind),
+                    Some(NodeKind::PortCall { port, op: PortOp::Read })
+                        if self.seeds.pinned_ports.contains(&port)));
             if let Some(ef) = self.module.edge_fact(vid) {
-                if ef.purity == Purity::Impure && !from_pinned_read {
-                    vb = vb.join(ValueBta::DYNAMIC);
-                }
-                if let ZirType::State(port) = ef.ty
-                    && !self.seeds.pinned_ports.contains(&port)
-                {
+                let unpinned_state =
+                    matches!(ef.ty, ZirType::State(p) if !self.seeds.pinned_ports.contains(&p));
+                if (ef.purity == Purity::Impure && !from_pinned_read) || unpinned_state {
                     vb = vb.join(ValueBta::DYNAMIC);
                 }
             }
@@ -193,12 +192,8 @@ impl<'a> ValueWireState<'a> {
 
     fn apply_node_seeds(&mut self, nid: NodeId, outs: &[ValueId]) {
         let mut extra = ValueBta::STATIC;
-        if self.seeds.hint_nodes.contains(&nid) {
-            extra.is_hint = true;
-        }
-        if self.seeds.proof_nodes.contains(&nid) {
-            extra.is_proof = true;
-        }
+        extra.is_hint = self.seeds.hint_nodes.contains(&nid);
+        extra.is_proof = self.seeds.proof_nodes.contains(&nid);
         if let Some(&lvl) = self.seeds.stage_lifts.get(&nid) {
             extra.stage = extra.stage.join(lvl);
         }
@@ -233,26 +228,12 @@ impl<'a> ValueWireState<'a> {
                 }
             }
             NodeKind::Prim(op) => {
-                let is_trmc = matches!(op, PrimOp::BoxAllocZeroed | PrimOp::WriteHoleSlot);
-                for &ov in outs {
-                    for &iv in ins {
-                        self.add_dep(ov, iv, work, mem);
-                    }
-                    if is_trmc {
-                        self.seed_if_unsettled(ov, ValueBta::DYNAMIC);
-                    }
-                }
+                let dyn_out = matches!(op, PrimOp::BoxAllocZeroed | PrimOp::WriteHoleSlot);
+                self.wire_leaf_deps(ins, outs, dyn_out, work, mem);
             }
             NodeKind::PortCall { port, op } => {
                 let pinned = op == PortOp::Read && self.seeds.pinned_ports.contains(&port);
-                for &ov in outs {
-                    for &iv in ins {
-                        self.add_dep(ov, iv, work, mem);
-                    }
-                    if !pinned {
-                        self.seed_if_unsettled(ov, ValueBta::DYNAMIC);
-                    }
-                }
+                self.wire_leaf_deps(ins, outs, !pinned, work, mem);
             }
             NodeKind::Apply {
                 target: ApplyTarget::Direct(callee),
@@ -260,10 +241,8 @@ impl<'a> ValueWireState<'a> {
             NodeKind::Apply {
                 target: ApplyTarget::Indirect,
             } => {
+                self.add_all_deps(ins, outs, work, mem);
                 for &ov in outs {
-                    for &iv in ins {
-                        self.add_dep(ov, iv, work, mem);
-                    }
                     if !self.is_clean_settled(ov) {
                         if let Some(&callee_val) = ins.first() {
                             self.data.indirect_apply_callee[ov.index()] = callee_val.0;
@@ -278,15 +257,43 @@ impl<'a> ValueWireState<'a> {
             } => self.wire_lambda(body, param_count as usize, ins, outs, work, mem),
             NodeKind::Gamma { branches } => self.wire_gamma(branches, ins, outs, work, mem),
             NodeKind::ParBool { branches, .. } => {
-                let brs = self.module.par_bool_branches(branches).unwrap_or(&[]);
+                let brs = self.module.gamma_branches(branches).unwrap_or(&[]);
                 self.wire_branch_list(brs, ins, outs, work, mem);
             }
+            NodeKind::ParFork { branches, .. }
+            | NodeKind::DagSchedule {
+                chunks: branches, ..
+            } => self.wire_par_or_dag(kind, branches, ins, outs, work, mem),
             NodeKind::Theta { body } => self.wire_theta(body, ins, outs, work, mem),
             NodeKind::ElseHandle {
                 body,
                 arms,
                 default_arm,
             } => self.wire_else(body, arms, default_arm, ins, outs, work, mem),
+        }
+    }
+
+    fn add_all_deps(&mut self, ins: &[ValueId], outs: &[ValueId], work: &mut u64, mem: &mut usize) {
+        for &ov in outs {
+            for &iv in ins {
+                self.add_dep(ov, iv, work, mem);
+            }
+        }
+    }
+
+    fn wire_leaf_deps(
+        &mut self,
+        ins: &[ValueId],
+        outs: &[ValueId],
+        make_dyn: bool,
+        work: &mut u64,
+        mem: &mut usize,
+    ) {
+        self.add_all_deps(ins, outs, work, mem);
+        if make_dyn {
+            for &ov in outs {
+                self.seed_if_unsettled(ov, ValueBta::DYNAMIC);
+            }
         }
     }
 
@@ -307,10 +314,8 @@ impl<'a> ValueWireState<'a> {
         extra.is_secret |= sum.introduces_secret;
         extra.is_hint |= sum.introduces_hint;
         let extra = extra.normalized();
+        self.add_all_deps(ins, outs, work, mem);
         for &ov in outs {
-            for &iv in ins {
-                self.add_dep(ov, iv, work, mem);
-            }
             self.seed_if_unsettled(ov, extra);
         }
     }
@@ -364,6 +369,10 @@ impl<'a> ValueWireState<'a> {
                 self.add_dep(ov, rv, work, mem);
             }
         }
+        self.seed_impure_outputs(sub_sum, outs);
+    }
+
+    pub(super) fn seed_impure_outputs(&mut self, sub_sum: RegionSubtreeSummary, outs: &[ValueId]) {
         if !sub_sum.is_pure {
             let eff = sub_sum.effects.join(ValueBta::DYNAMIC);
             for &ov in outs {
@@ -461,20 +470,14 @@ impl<'a> ValueWireState<'a> {
             self.add_dep(ov, rv, work, mem);
         }
         let arm_slice = self.module.else_arms(arms).unwrap_or(&[]);
-        let has_handlers = !arm_slice.is_empty() || default_arm.is_some();
         for h_rid in arm_slice.iter().map(|a| a.handler).chain(default_arm) {
             sub_sum = sub_sum.merge(self.rmeta.region_summary(h_rid));
             let Some(hreg) = self.module.regions.get(h_rid) else {
                 continue;
             };
-            if let Some(&atom_param) = hreg.params.first() {
-                for &rv in body_res {
-                    self.add_dep(atom_param, rv, work, mem);
-                }
-                if body_res.is_empty() {
-                    for &iv in ins {
-                        self.add_dep(atom_param, iv, work, mem);
-                    }
+            if let Some(&ap) = hreg.params.first() {
+                for &v in if body_res.is_empty() { ins } else { body_res } {
+                    self.add_dep(ap, v, work, mem);
                 }
             }
             for (&hp, &iv) in hreg.params.iter().skip(1).zip(ins) {
@@ -484,16 +487,13 @@ impl<'a> ValueWireState<'a> {
                 self.add_dep(ov, rv, work, mem);
             }
         }
-        if has_handlers && let Some(&first_res) = body_res.first() {
+        if (!arm_slice.is_empty() || default_arm.is_some())
+            && let Some(&first_res) = body_res.first()
+        {
             for &ov in outs {
                 self.add_dep(ov, first_res, work, mem);
             }
         }
-        if !sub_sum.is_pure {
-            let eff = sub_sum.effects.join(ValueBta::DYNAMIC);
-            for &ov in outs {
-                self.seed_if_unsettled(ov, eff);
-            }
-        }
+        self.seed_impure_outputs(sub_sum, outs);
     }
 }

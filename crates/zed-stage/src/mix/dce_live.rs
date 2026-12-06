@@ -232,4 +232,145 @@ mod tests {
             Ok(ConstVal::Bool(true))
         );
     }
+
+    fn add_par_fork_dce(
+        b: &mut ModuleBuilder,
+        body: RegionId,
+        fm: zed_zir::ForkMode,
+        g_opt: Option<ValueId>,
+        x: ValueId,
+    ) -> ValueId {
+        use zed_zir::{JoinMode, ParForkEmitSpec, ParamSpec, WorkQuantum};
+        let sp = Span::synthetic();
+        let ps = [ParamSpec::typed(None, ZirType::Int)];
+        let (b0, p0) = b
+            .create_region(RegionKind::ParForkBranch, &ps)
+            .unwrap_or((RegionId(0), Vec::new()));
+        let _ = b.set_region_results(b0, &[p0[0]]);
+        let (b1, p1) = b
+            .create_region(RegionKind::ParForkBranch, &ps)
+            .unwrap_or((RegionId(0), Vec::new()));
+        let _ = b.set_region_results(b1, &[p1[0]]);
+        let (_, outs) = b
+            .emit_par_fork(
+                body,
+                ParForkEmitSpec {
+                    join_mode: JoinMode::All,
+                    fork_mode: fm,
+                    spec_arm_mask: 0,
+                    guard: g_opt,
+                    forwarded_inputs: &[x],
+                    branches: &[b0, b1],
+                    branch_quanta: vec![WorkQuantum::constant(40, 60, 0); 2],
+                    out_facts: &[EdgeFact::typed(ZirType::Int), EdgeFact::typed(ZirType::Int)],
+                    spec_mem_headroom_pct: 0,
+                    cryptosafe: false,
+                },
+                sp,
+            )
+            .unwrap_or((NodeId(0), Vec::new()));
+        outs[0]
+    }
+
+    fn build_par_fork_dag_dce_module(interner: &mut Interner, guarded: bool) -> ZirModule {
+        use zed_zir::{
+            DagChunkEdge, DagChunkMeta, DagInputSource, DagScheduleEmitSpec, ForkMode, ParamSpec,
+            WorkQuantum,
+        };
+        let sp = Span::synthetic();
+        let mut b = ModuleBuilder::new();
+        let (fid, body, ps) = b
+            .begin_function(
+                interner.intern("pf_dag_dce"),
+                &[
+                    ParamSpec::typed(None, ZirType::Int),
+                    ParamSpec::typed(None, ZirType::Bool),
+                ],
+                true,
+                sp,
+            )
+            .unwrap_or((FuncId(0), RegionId(0), Vec::new()));
+        b.set_entry(fid);
+        let _ = b.emit_const(
+            body,
+            ConstVal::Int(Int::from(1234)),
+            EdgeFact::typed(ZirType::Int),
+            sp,
+        );
+        let fm = if guarded {
+            ForkMode::Guarded
+        } else {
+            ForkMode::Always
+        };
+        let g_opt = guarded.then_some(ps[1]);
+        let pf0 = add_par_fork_dce(&mut b, body, fm, g_opt, ps[0]);
+        let pi = [ParamSpec::typed(None, ZirType::Int)];
+        let (c0, c0p) = b
+            .create_region(RegionKind::DagChunk, &pi)
+            .unwrap_or((RegionId(0), Vec::new()));
+        let _ = b.set_region_results(c0, &[c0p[0]]);
+        let (c1, c1p) = b
+            .create_region(RegionKind::DagChunk, &pi)
+            .unwrap_or((RegionId(0), Vec::new()));
+        let _ = b.set_region_results(c1, &[c1p[0]]);
+        let (_, dag_outs) = b
+            .emit_dag_schedule(
+                body,
+                DagScheduleEmitSpec {
+                    fork_mode: fm,
+                    guard: g_opt,
+                    outer_inputs: &[pf0],
+                    chunks: vec![
+                        DagChunkMeta {
+                            region: c0,
+                            quantum: WorkQuantum::constant(40, 60, 0),
+                            heft_rank: 20,
+                            lpt_rank: 20,
+                            heft_lane: 0,
+                            input_sources: vec![DagInputSource::OuterInput(0)],
+                            result_count: 1,
+                        },
+                        DagChunkMeta {
+                            region: c1,
+                            quantum: WorkQuantum::constant(40, 60, 0),
+                            heft_rank: 10,
+                            lpt_rank: 10,
+                            heft_lane: 1,
+                            input_sources: vec![DagInputSource::ChunkOutput {
+                                chunk: 0,
+                                result_idx: 0,
+                            }],
+                            result_count: 1,
+                        },
+                    ],
+                    edges: vec![DagChunkEdge {
+                        from_chunk: 0,
+                        to_chunk: 1,
+                    }],
+                    output_sources: vec![(1, 0)],
+                    out_facts: &[EdgeFact::typed(ZirType::Int)],
+                },
+                sp,
+            )
+            .unwrap_or((NodeId(0), Vec::new()));
+        let _ = b.set_region_results(body, &dag_outs);
+        b.finish()
+    }
+
+    #[test]
+    fn par_fork_and_dag_dce_compaction_preserves_plans() {
+        let mut interner = Interner::new();
+        for guarded in [false, true] {
+            let m = build_par_fork_dag_dce_module(&mut interner, guarded);
+            assert!(zed_zir::validate_module(&m).is_ok());
+            let orig_nodes = m.nodes.len();
+            let compacted =
+                crate::mix::dce::compact_dead_pure_nodes(m).unwrap_or_else(|_| ZirModule::new());
+            assert!(zed_zir::validate_module(&compacted).is_ok());
+            assert!(compacted.nodes.len() < orig_nodes);
+            assert_eq!(compacted.par_fork_plans.len(), 1);
+            assert_eq!(compacted.dag_schedules.len(), 1);
+            assert_eq!(compacted.par_fork_plans[0].guard.is_some(), guarded);
+        }
+    }
 }

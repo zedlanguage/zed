@@ -44,15 +44,13 @@ struct LoopScanTables {
 fn push_child_regions(module: &ZirModule, kind: NodeKind, out: &mut Vec<RegionId>) {
     match kind {
         NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => out.push(body),
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             if let Some(bs) = module.gamma_branches(branches) {
-                for &b in bs.iter().rev() {
-                    out.push(b);
-                }
-            }
-        }
-        NodeKind::ParBool { branches, .. } => {
-            if let Some(bs) = module.par_bool_branches(branches) {
                 for &b in bs.iter().rev() {
                     out.push(b);
                 }
@@ -137,7 +135,9 @@ fn summarize_region_local(
                     NodeKind::Apply { .. }
                     | NodeKind::ElseHandle { .. }
                     | NodeKind::Lambda { .. }
-                    | NodeKind::ParBool { .. } => {
+                    | NodeKind::ParBool { .. }
+                    | NodeKind::ParFork { .. }
+                    | NodeKind::DagSchedule { .. } => {
                         sum.has_unsupported_ctrl = true;
                     }
                     NodeKind::Const(_)

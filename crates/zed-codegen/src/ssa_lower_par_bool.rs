@@ -60,6 +60,7 @@ pub(crate) struct ParBoolLowerState {
     pub(crate) by_node: FastHashMap<NodeId, usize>,
     pub(crate) has_par_bool: bool,
     pub(crate) active_cancel_flag: Option<Value>,
+    pub(crate) par_fork: crate::par_fork::ParForkLowerState,
 }
 
 /// Discovers every parallel (`full_scan == false`) `NodeKind::ParBool` in `zir`
@@ -120,6 +121,10 @@ pub(crate) fn declare_par_bool_thunks<M: Module>(
             fwd_len: fwd_ins.len(),
         });
     }
+    state.par_fork = crate::par_fork::declare_par_fork_thunks(zir, clif)?;
+    if !state.par_fork.forks.is_empty() || !state.par_fork.dags.is_empty() {
+        state.has_par_bool = true;
+    }
     Ok(state)
 }
 
@@ -135,6 +140,7 @@ pub(crate) fn define_par_bool_thunks<M: Module>(
             define_one_par_bool_thunk(mctx, meta, lane_idx, lane, fb_ctx)?;
         }
     }
+    crate::par_fork::define_par_fork_thunks(mctx, fb_ctx)?;
     Ok(())
 }
 
@@ -218,7 +224,7 @@ fn define_one_par_bool_thunk<M: Module>(
     Ok(())
 }
 
-fn emit_entry_cancel_check(builder: &mut FunctionBuilder<'_>, cancel_ptr: Value) {
+pub(crate) fn emit_entry_cancel_check(builder: &mut FunctionBuilder<'_>, cancel_ptr: Value) {
     let flag = builder
         .ins()
         .load(types::I8, MachMemFlags::trusted(), cancel_ptr, 0);

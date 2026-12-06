@@ -78,6 +78,11 @@ impl EvalSession<'_, '_> {
                 });
                 Ok(StepTarget::Eval(first))
             }
+            Term::ParFork {
+                join_mode,
+                branches,
+            } => self.start_par_fork(tid, *join_mode, branches, frames),
+            Term::DagSchedule { .. } => self.start_dag_schedule(tid, frames),
             _ => self.step_eval_generator(tid, term, frames),
         }
     }

@@ -254,6 +254,8 @@ fn write_regions_section(out: &mut String, module: &ZirModule) {
             RegionKind::ElseBody => "else-body",
             RegionKind::ElseHandler => "else-handler",
             RegionKind::ParBoolBranch => "par-bool-branch",
+            RegionKind::ParForkBranch => "par-fork-branch",
+            RegionKind::DagChunk => "dag-chunk",
         };
         let _ = write!(out, "\n    (r{} (kind {kind_name}) (params", rid.0);
         for &p in &reg.params {

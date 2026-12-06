@@ -131,6 +131,12 @@ pub struct RtSymbols {
     pub par_bool_combine_full_scan: ClifFuncId,
     /// `zed_rt_ctx_is_cancelled(ctx) -> u8`
     pub ctx_is_cancelled: ClifFuncId,
+    /// `zed_rt_par_fork_all(ctx, lanes_ptr, lane_count, env_ptr, env_len, out_ptr) -> Word`
+    pub par_fork_all: ClifFuncId,
+    /// `zed_rt_par_fork_spec_select(ctx, lanes_ptr, lane_count, mask, headroom, env_ptr, env_len) -> Word`
+    pub par_fork_spec_select: ClifFuncId,
+    /// `zed_rt_dag_schedule_run(ctx, desc_ptr, env_ptr, env_len, out_ptr, out_len) -> Word`
+    pub dag_schedule_run: ClifFuncId,
     /// `R3-01` persistent collection, `Bytes`, and `Range` runtime symbols.
     pub coll: CollRtSymbols,
     /// `R3-02b2` ordered `PamSeq`, prefix-scan, and join runtime symbols.
@@ -274,6 +280,17 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
         WORD,
     ),
     ("zed_rt_ctx_is_cancelled", &[I64], &[I8]),
+    ("zed_rt_par_fork_all", &[I64, I64, I64, I64, I64, I64], WORD),
+    (
+        "zed_rt_par_fork_spec_select",
+        &[I64, I64, I64, I32, I8, I64, I64],
+        WORD,
+    ),
+    (
+        "zed_rt_dag_schedule_run",
+        &[I64, I64, I64, I64, I64, I64],
+        WORD,
+    ),
 ];
 
 /// Registers every `zed_rt_*` and `zed_jit_*` symbol into `builder` for Cranelift JIT.
@@ -314,6 +331,9 @@ fn register_core_rt_symbols(builder: &mut JITBuilder) {
         zed_rt_par_bool_run,
         zed_rt_par_bool_combine_full_scan,
         zed_rt_ctx_is_cancelled,
+        zed_rt_par_fork_all,
+        zed_rt_par_fork_spec_select,
+        zed_rt_dag_schedule_run,
     ]);
 }
 
@@ -440,6 +460,9 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         par_bool_run: ids[55],
         par_bool_combine_full_scan: ids[56],
         ctx_is_cancelled: ids[57],
+        par_fork_all: ids[58],
+        par_fork_spec_select: ids[59],
+        dag_schedule_run: ids[60],
         coll: declare_coll_rt_symbols(module)?,
         join: declare_join_rt_symbols(module)?,
     })

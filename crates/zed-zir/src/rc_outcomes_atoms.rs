@@ -303,11 +303,13 @@ fn partition_regions_by_func(
 
 fn push_control_children(module: &ZirModule, kind: NodeKind, stack: &mut Vec<RegionId>) {
     match kind {
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
-        }
-        NodeKind::ParBool { branches, .. } => {
-            stack.extend_from_slice(module.par_bool_branches(branches).unwrap_or(&[]));
         }
         NodeKind::Theta { body } => stack.push(body),
         NodeKind::ElseHandle {
@@ -377,20 +379,14 @@ fn eval_region_atom_set(
             .get(fid)
             .cloned()
             .unwrap_or_else(AtomSet::unknown),
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             let mut acc = AtomSet::default();
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                if let Some(ba) = reg_atoms.get(br) {
-                    acc.merge_from(ba);
-                } else {
-                    acc.unknown = true;
-                }
-            }
-            acc
-        }
-        NodeKind::ParBool { branches, .. } => {
-            let mut acc = AtomSet::default();
-            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
                 if let Some(ba) = reg_atoms.get(br) {
                     acc.merge_from(ba);
                 } else {

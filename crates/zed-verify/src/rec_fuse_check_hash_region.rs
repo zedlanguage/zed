@@ -219,13 +219,17 @@ impl RegionTreeHasher {
             NodeKind::Apply {
                 target: ApplyTarget::Indirect,
             } => h.write_tag(5),
-            NodeKind::Gamma { branches } => {
-                let brs = module.gamma_branches(branches).unwrap_or(&[]);
-                h.write_tag(6);
-                h.write_u64(brs.len() as u64);
-                for &br in brs {
-                    h.write_digest(self.child_digest(br));
-                }
+            NodeKind::Gamma { branches }
+            | NodeKind::ParFork { branches, .. }
+            | NodeKind::DagSchedule {
+                chunks: branches, ..
+            } => {
+                let tag = match kind {
+                    NodeKind::Gamma { .. } => 6,
+                    NodeKind::ParFork { .. } => 14,
+                    _ => 15,
+                };
+                self.hash_branch_list(h, module, tag, branches);
             }
             NodeKind::Theta { body } => {
                 let bd = self.child_digest(body);
@@ -246,15 +250,26 @@ impl RegionTreeHasher {
                 full_scan,
                 branches,
             } => {
-                let brs = module.par_bool_branches(branches).unwrap_or(&[]);
                 h.write_tag(13);
                 h.write_tag(op.to_tag());
                 h.write_bool(full_scan);
-                h.write_u64(brs.len() as u64);
-                for &br in brs {
-                    h.write_digest(self.child_digest(br));
-                }
+                self.hash_branch_list(h, module, 13, branches);
             }
+        }
+    }
+
+    fn hash_branch_list(
+        &self,
+        h: &mut Hasher,
+        module: &ZirModule,
+        tag: u8,
+        branches: zed_zir::IdSpan,
+    ) {
+        let brs = module.gamma_branches(branches).unwrap_or(&[]);
+        h.write_tag(tag);
+        h.write_u64(brs.len() as u64);
+        for &br in brs {
+            h.write_digest(self.child_digest(br));
         }
     }
 

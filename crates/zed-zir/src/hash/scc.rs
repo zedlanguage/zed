@@ -201,21 +201,15 @@ impl LivePeerCollector<'_> {
             NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => {
                 self.scratch.stack.push(WalkTarget::Region(body));
             }
-            NodeKind::Gamma { branches } => {
+            NodeKind::Gamma { branches }
+            | NodeKind::ParBool { branches, .. }
+            | NodeKind::ParFork { branches, .. }
+            | NodeKind::DagSchedule {
+                chunks: branches, ..
+            } => {
                 for &br in self
                     .module
                     .gamma_branches(branches)
-                    .unwrap_or(&[])
-                    .iter()
-                    .rev()
-                {
-                    self.scratch.stack.push(WalkTarget::Region(br));
-                }
-            }
-            NodeKind::ParBool { branches, .. } => {
-                for &br in self
-                    .module
-                    .par_bool_branches(branches)
                     .unwrap_or(&[])
                     .iter()
                     .rev()

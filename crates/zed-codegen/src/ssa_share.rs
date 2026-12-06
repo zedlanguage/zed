@@ -74,6 +74,12 @@ pub fn has_no_sharing_roots(zir: &ZirModule, roots: &ShareRoots) -> bool {
                 NodeKind::ParBool {
                     full_scan: false,
                     ..
+                } | NodeKind::ParFork {
+                    fork_mode: zed_zir::ForkMode::Always | zed_zir::ForkMode::Guarded,
+                    ..
+                } | NodeKind::DagSchedule {
+                    fork_mode: zed_zir::ForkMode::Always | zed_zir::ForkMode::Guarded,
+                    ..
                 }
             )
         })

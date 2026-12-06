@@ -159,9 +159,13 @@ fn verify_node_modes(
             }
             Ok(())
         }
-        NodeKind::ParBool { branches, .. } => {
+        NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             expect_borrowed_range(rid, nid, in_modes, 0..in_modes.len())?;
-            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
+            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
                 let (_, bplan) = region_and_plan(module, plan, br)?;
                 expect_borrowed_range(br, nid, &bplan.param_modes, 0..bplan.param_modes.len())?;
             }

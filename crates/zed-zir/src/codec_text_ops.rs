@@ -213,11 +213,9 @@ pub(crate) fn write_node_kind(
             ApplyTarget::Indirect => out.push_str("(apply indirect)"),
         },
         NodeKind::Gamma { branches } => write_gamma_text(out, module, branches)?,
-        NodeKind::ParBool {
-            op,
-            full_scan,
-            branches,
-        } => crate::par_bool::write_par_bool_text(out, module, op, full_scan, branches)?,
+        NodeKind::ParBool { .. } | NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+            write_par_node_text(out, module, node.kind)?
+        }
         NodeKind::Theta { body } => {
             let _ = write!(out, "(theta r{})", body.0);
         }
@@ -242,6 +240,45 @@ pub(crate) fn write_node_kind(
         NodeKind::Return => out.push_str("(return)"),
     }
     Ok(())
+}
+
+fn write_par_node_text(
+    out: &mut String,
+    module: &ZirModule,
+    kind: NodeKind,
+) -> Result<(), CodecError> {
+    match kind {
+        NodeKind::ParBool {
+            op,
+            full_scan,
+            branches,
+        } => crate::par_bool::write_par_bool_text(out, module, op, full_scan, branches),
+        NodeKind::ParFork {
+            join_mode,
+            fork_mode,
+            spec_arm_mask,
+            branches,
+        } => crate::par_fork_codec::write_par_fork_text(
+            out,
+            module,
+            join_mode,
+            fork_mode,
+            spec_arm_mask,
+            branches,
+        ),
+        NodeKind::DagSchedule {
+            fork_mode,
+            chunks,
+            schedule_idx,
+        } => crate::par_fork_codec::write_dag_schedule_text(
+            out,
+            module,
+            fork_mode,
+            chunks,
+            schedule_idx,
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn write_gamma_text(

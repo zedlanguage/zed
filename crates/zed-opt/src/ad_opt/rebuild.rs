@@ -12,7 +12,7 @@ use zed_zir::{
     PortOp, PrimOp, RegionId, RegionKind, ValueId, ZirError, ZirModule,
 };
 
-struct CopyJob {
+pub(super) struct CopyJob {
     orig_rid: RegionId,
     dst_rid: RegionId,
     dst_params: Vec<ValueId>,
@@ -21,7 +21,7 @@ struct CopyJob {
 /// Latching wrapper over [`ModuleBuilder`] that records the first [`ZirError`]
 /// once and surfaces it cleanly from [`Self::finish`].
 pub(crate) struct AdBuilder {
-    inner: ModuleBuilder,
+    pub(super) inner: ModuleBuilder,
     err: Option<ZirError>,
 }
 
@@ -33,7 +33,7 @@ impl AdBuilder {
         }
     }
 
-    fn latch<T>(&mut self, res: Result<T, ZirError>, fallback: T) -> T {
+    pub(super) fn latch<T>(&mut self, res: Result<T, ZirError>, fallback: T) -> T {
         match res {
             Ok(v) => v,
             Err(e) => {
@@ -300,7 +300,7 @@ fn copy_region_filtered(
             src,
             b,
             job.dst_rid,
-            kind,
+            (nid, kind),
             &mapped_in,
             &out_facts,
             span,
@@ -342,7 +342,7 @@ fn emit_copied_node(
     src: &ZirModule,
     b: &mut AdBuilder,
     dst_rid: RegionId,
-    kind: NodeKind,
+    (orig_nid, kind): (NodeId, NodeKind),
     mapped_in: &[ValueId],
     out_facts: &[EdgeFact],
     span: Span,
@@ -367,10 +367,14 @@ fn emit_copied_node(
         NodeKind::Lambda { .. }
         | NodeKind::Gamma { .. }
         | NodeKind::Theta { .. }
-        | NodeKind::ElseHandle { .. }
-        | NodeKind::ParBool { .. } => emit_copied_compound(
+        | NodeKind::ElseHandle { .. } => emit_copied_compound(
             src, b, dst_rid, kind, mapped_in, out_facts, first, span, worklist,
         ),
+        NodeKind::ParBool { .. } | NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+            super::rebuild_par::emit_copied_par_or_dag(
+                src, b, dst_rid, orig_nid, kind, mapped_in, out_facts, span, worklist,
+            )
+        }
     }
 }
 
@@ -407,7 +411,12 @@ fn emit_copied_compound(
             )]
         }
         NodeKind::Gamma { branches } => {
-            let brs = alloc_branch_regions(src, b, src.gamma_branches(branches), worklist);
+            let brs = super::rebuild_par::alloc_branch_regions(
+                src,
+                b,
+                src.gamma_branches(branches),
+                worklist,
+            );
             b.emit_gamma(
                 dst_rid,
                 mapped_in[0],
@@ -441,35 +450,11 @@ fn emit_copied_compound(
                 dst_rid, dst_body, &dst_arms, dst_def, mapped_in, out_facts, span,
             )
         }
-        NodeKind::ParBool {
-            op,
-            full_scan,
-            branches,
-        } => {
-            let brs = alloc_branch_regions(src, b, src.par_bool_branches(branches), worklist);
-            let res = b
-                .inner
-                .emit_par_bool(dst_rid, op, full_scan, mapped_in, &brs, first, span)
-                .map(|(_, v)| v);
-            vec![b.latch(res, ValueId(0))]
-        }
         _ => Vec::new(),
     }
 }
 
-fn alloc_branch_regions(
-    src: &ZirModule,
-    b: &mut AdBuilder,
-    brs: Option<&[RegionId]>,
-    worklist: &mut Vec<CopyJob>,
-) -> Vec<RegionId> {
-    brs.unwrap_or(&[])
-        .iter()
-        .map(|&br| alloc_child_region(src, b, br, worklist))
-        .collect()
-}
-
-fn alloc_child_region(
+pub(super) fn alloc_child_region(
     src: &ZirModule,
     b: &mut AdBuilder,
     orig_rid: RegionId,

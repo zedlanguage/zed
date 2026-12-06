@@ -9,6 +9,7 @@
 
 mod cleanup;
 mod rebuild;
+mod rebuild_par;
 mod revolve;
 
 use thiserror::Error;

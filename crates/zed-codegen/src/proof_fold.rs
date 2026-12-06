@@ -341,11 +341,13 @@ fn node_has_calls(module: &ZirModule, kind: NodeKind, region_calls: &[bool]) -> 
     let reg_call = |r: RegionId| region_calls.get(r.index()).copied().unwrap_or(true);
     match kind {
         NodeKind::Apply { .. } => true,
-        NodeKind::Gamma { branches } => module
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => module
             .gamma_branches(branches)
-            .is_none_or(|brs| brs.iter().any(|&br| reg_call(br))),
-        NodeKind::ParBool { branches, .. } => module
-            .par_bool_branches(branches)
             .is_none_or(|brs| brs.iter().any(|&br| reg_call(br))),
         NodeKind::Theta { body } => reg_call(body),
         NodeKind::ElseHandle {
@@ -366,18 +368,13 @@ fn node_has_calls(module: &ZirModule, kind: NodeKind, region_calls: &[bool]) -> 
 fn push_child_regions(module: &ZirModule, kind: NodeKind, stack: &mut Vec<RegionId>) {
     match kind {
         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => stack.push(body),
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             for &br in module.gamma_branches(branches).unwrap_or(&[]).iter().rev() {
-                stack.push(br);
-            }
-        }
-        NodeKind::ParBool { branches, .. } => {
-            for &br in module
-                .par_bool_branches(branches)
-                .unwrap_or(&[])
-                .iter()
-                .rev()
-            {
                 stack.push(br);
             }
         }

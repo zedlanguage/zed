@@ -11,6 +11,7 @@
 
 mod dce;
 mod dce_live;
+mod dce_par;
 mod engine;
 mod env;
 mod equiv;

@@ -70,6 +70,12 @@ mod keypath_text;
 pub mod layout;
 /// Flat N-ary parallel temporal short-circuit boolean (`&&&` / `|||`) ZIR support (`R6-00b`).
 pub mod par_bool;
+/// Structured parallel fork-join, speculative select (`ParFork`), and coarsened `DagSchedule` ZIR metadata (`R7-02b`).
+pub mod par_fork;
+mod par_fork_codec;
+mod par_fork_hash;
+mod par_fork_io;
+mod par_fork_validate;
 /// Canonical RVSDG `patch` & `splice` plans, domain pruning, validation, α-hashing, codec, lowering, and parity evaluation (`R4-01b/patch-splice`).
 pub mod patch;
 mod patch_codec;
@@ -189,8 +195,9 @@ pub use ad_vjp::{
 };
 pub use builder::{ModuleBuilder, ParamSpec};
 pub use codec_bin::{
-    BINARY_FLAGS_DDG_RANKS, BINARY_FLAGS_FULL, BINARY_FLAGS_KEYPATHS, BINARY_FLAGS_PLANS,
-    BINARY_FLAGS_REMAPS, BINARY_MAGIC, BINARY_VERSION, decode_binary, encode_binary,
+    BINARY_FLAGS_DDG_RANKS, BINARY_FLAGS_FULL, BINARY_FLAGS_KEYPATHS, BINARY_FLAGS_PAR_FORK,
+    BINARY_FLAGS_PLANS, BINARY_FLAGS_REMAPS, BINARY_MAGIC, BINARY_VERSION, decode_binary,
+    encode_binary,
 };
 pub use codec_text::{TEXT_FORMAT_VERSION, decode_text, encode_text};
 pub use contify::{
@@ -213,9 +220,9 @@ pub use frames::{
 };
 pub use hash::{alpha_hash_cert, alpha_hash_func, alpha_hash_module, alpha_hash_region};
 pub use ir::{
-    ApplyTarget, ConstId, ConstVal, ElseArm, FuncDef, FuncId, IdSpan, Node, NodeId, NodeKind,
-    ParBoolOp, PortOp, PrimArity, PrimOp, Region, RegionId, RegionKind, ValueDef, ValueId,
-    ValueOrigin, ZirModule,
+    ApplyTarget, ConstId, ConstVal, ElseArm, ForkMode, FuncDef, FuncId, IdSpan, JoinMode, Node,
+    NodeId, NodeKind, ParBoolOp, PortOp, PrimArity, PrimOp, Region, RegionId, RegionKind, ValueDef,
+    ValueId, ValueOrigin, ZirModule,
 };
 pub use keypath::{FactAddr, KeyPath, KeyStep, LineageTransform, OriginDescriptor, ValueKeyPath};
 pub use keypath_lineage::{
@@ -230,6 +237,18 @@ pub use layout::{
     zipped_divide,
 };
 pub use par_bool::collect_branch_outer_captures;
+pub use par_fork::{
+    DagChunkEdge, DagChunkMeta, DagInputSource, DagScheduleEmitSpec, DagSchedulePlan,
+    ParForkEmitSpec, ParForkPlan, WorkQuantum,
+};
+pub use par_fork_codec::{
+    decode_dag_schedule_plan, decode_par_fork_plan, encode_dag_schedule_plan, encode_par_fork_plan,
+};
+pub use par_fork_hash::{compute_dag_schedule_plan_digest, compute_par_fork_plan_digest};
+pub use par_fork_io::{
+    MAX_TRANSITIVE_REDUCE_CHUNKS, for_each_par_node_dataflow_edge,
+    validate_dag_acyclic_and_transitive_reduced,
+};
 pub use patch::{
     DynamicDeltaEntry, DynamicPatchSpec, EvalFunctionOverlay, EvalFunctionSlot, PATCH_CODEC_MAGIC,
     PATCH_CODEC_VERSION, PATCH_EVAL_ATOM_EXISTS, PATCH_EVAL_ATOM_MISSING, PATCH_EVAL_ATOM_OOB,

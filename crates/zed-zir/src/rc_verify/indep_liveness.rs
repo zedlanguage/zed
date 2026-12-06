@@ -187,7 +187,12 @@ fn collect_region_outer_refs(
 pub(super) fn push_direct_children(module: &ZirModule, kind: NodeKind, out: &mut Vec<RegionId>) {
     match kind {
         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => out.push(body),
-        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             out.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
         }
         NodeKind::ElseHandle {

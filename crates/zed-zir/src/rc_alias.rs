@@ -213,6 +213,8 @@ fn node_produces_unique(
         }
         NodeKind::Apply { .. }
         | NodeKind::ParBool { .. }
+        | NodeKind::ParFork { .. }
+        | NodeKind::DagSchedule { .. }
         | NodeKind::Theta { .. }
         | NodeKind::PortCall {
             op: PortOp::Push, ..

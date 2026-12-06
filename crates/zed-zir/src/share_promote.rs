@@ -170,19 +170,9 @@ impl PromoteCtx<'_> {
         sites: &mut Vec<PromoteSite>,
     ) {
         if self.node_enters_parallel_region(kind) {
-            let (base, slice) = if matches!(kind, NodeKind::Gamma { .. }) {
-                (1, inputs.get(1..).unwrap_or(&[]))
-            } else {
-                (0, inputs)
-            };
-            self.push_slice(
-                rid,
-                nid,
-                base,
-                slice,
-                PromoteKind::ParallelRegionEntry,
-                sites,
-            );
+            let fwd = crate::par_fork_io::par_node_fwd_inputs(kind, inputs);
+            let base = inputs.len().saturating_sub(fwd.len());
+            self.push_slice(rid, nid, base, fwd, PromoteKind::ParallelRegionEntry, sites);
             return;
         }
         match kind {
@@ -227,6 +217,19 @@ impl PromoteCtx<'_> {
                 branches,
                 ..
             } => !full_scan || self.any_par_branch(self.module.par_bool_branches(branches)),
+            NodeKind::ParFork {
+                fork_mode,
+                branches,
+                ..
+            }
+            | NodeKind::DagSchedule {
+                fork_mode,
+                chunks: branches,
+                ..
+            } => {
+                !matches!(fork_mode, crate::ir::ForkMode::Inline)
+                    || self.any_par_branch(self.module.gamma_branches(branches))
+            }
             NodeKind::Theta { body } => self.roots.parallel_regions.contains(&body),
             NodeKind::ElseHandle {
                 body,

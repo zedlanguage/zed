@@ -259,6 +259,14 @@ pub(crate) fn hash_node_kind(
             full_scan,
             branches,
         )?,
+        NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+            crate::par_fork_hash::hash_par_fork_or_dag_node(
+                h,
+                module,
+                ctx.region_digests,
+                node.kind,
+            )?;
+        }
         NodeKind::Theta { body } => {
             let bd = get_child(module, ctx.region_digests, body)?;
             h.write_variant(7, |h| h.write_digest(bd));
@@ -440,6 +448,8 @@ pub fn hash_region_kind(h: &mut Hasher, kind: RegionKind) {
         RegionKind::Lambda => 1,
         RegionKind::GammaBranch => 2,
         RegionKind::ParBoolBranch => 6,
+        RegionKind::ParForkBranch => 7,
+        RegionKind::DagChunk => 8,
         RegionKind::ThetaBody => 3,
         RegionKind::ElseBody => 4,
         RegionKind::ElseHandler => 5,

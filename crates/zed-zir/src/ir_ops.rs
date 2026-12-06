@@ -5,6 +5,7 @@ use zed_num::{CanonF32, CanonF64, Int, Rat};
 
 use crate::ir::{ConstId, FuncId, IdSpan, RegionId};
 pub use crate::par_bool::ParBoolOp;
+pub use crate::par_fork::{ForkMode, JoinMode};
 
 /// Constant literal payload pooled in [`crate::ZirModule::consts`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -416,6 +417,28 @@ pub enum NodeKind {
         full_scan: bool,
         /// Slice of operand [`RegionId`]s (`len >= 2`) in [`crate::ZirModule::region_pool`].
         branches: IdSpan,
+    },
+    /// Structured dynamic parallel fork-join or idle-core speculative branch select
+    /// (`R7-02b/par-fork-plan`, `design/05-05 §3.5(2)`).
+    ParFork {
+        /// Join semantics (`All`, `CancelOnFalse`, `CancelOnTrue`, `SpeculativeSelect`).
+        join_mode: JoinMode,
+        /// Static work-quantum admission mode (`Always`, `Guarded`, `Inline`).
+        fork_mode: ForkMode,
+        /// Speculative arm eligibility bitmask (non-zero only for `SpeculativeSelect`).
+        spec_arm_mask: u32,
+        /// Slice of branch [`RegionId`]s (`len >= 2`, `>= 3` for `SpeculativeSelect`) in `region_pool`.
+        branches: IdSpan,
+    },
+    /// Statically carved, transitive-reduced partial-order chunk schedule
+    /// (`R7-02b/par-fork-plan`, `design/05-05 §3.5(2)`).
+    DagSchedule {
+        /// Static work-quantum admission mode (`Always`, `Guarded`, `Inline`).
+        fork_mode: ForkMode,
+        /// Slice of coarsened chunk [`RegionId`]s (`len >= 2`) in `region_pool`.
+        chunks: IdSpan,
+        /// Index into [`crate::ZirModule::dag_schedules`].
+        schedule_idx: u32,
     },
     /// Structured tail-controlled loop owning `body` (`RegionKind::ThetaBody`).
     Theta {

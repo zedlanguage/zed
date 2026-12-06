@@ -14,7 +14,7 @@ use crate::facts::ZirType;
 use crate::ir::{ApplyTarget, NodeId, NodeKind, Region, RegionId, ValueId, ZirModule};
 use crate::validate::for_each_child_region;
 
-struct HubLayout {
+pub(super) struct HubLayout {
     base: Vec<usize>,
     len: Vec<usize>,
     total_nodes: usize,
@@ -43,7 +43,7 @@ impl HubLayout {
         }
     }
 
-    fn slot(&self, rid: RegionId, idx: usize) -> Option<usize> {
+    pub(super) fn slot(&self, rid: RegionId, idx: usize) -> Option<usize> {
         let r = rid.index();
         (idx < self.len[r]).then_some(self.base[r] + idx)
     }
@@ -142,16 +142,14 @@ fn collect_node_tag_edges(
                 adj,
             );
         }
-        NodeKind::Gamma { branches } => {
-            let fwd = ins.get(1..).unwrap_or(&[]);
+        kind @ (NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. }) => {
+            let fwd = crate::par_fork_io::par_node_fwd_inputs(kind, ins);
             for &br in m.gamma_branches(branches).unwrap_or(&[]) {
                 add_tag_edges(m, br, fwd, outs, (0, 0, false, None), hubs, adj);
             }
         }
-        NodeKind::ParBool { branches, .. } => {
-            for &br in m.par_bool_branches(branches).unwrap_or(&[]) {
-                add_tag_edges(m, br, ins, outs, (0, 0, false, None), hubs, adj);
-            }
+        kind @ (NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. }) => {
+            super::par_fork_consume::add_par_or_dag_tag_edges(m, kind, ins, outs, hubs, adj);
         }
         NodeKind::Theta { body } => {
             add_tag_edges(m, body, ins, outs, (0, 1, true, None), hubs, adj);

@@ -11,6 +11,9 @@ use crate::ddg_rank::{DdgEdgeRank, ValueDdgRank, VersionRank};
 use crate::error::CodecError;
 use crate::frames_codec::{decode_frame_window_plan, encode_frame_window_plan};
 use crate::ir::{ValueId, ZirModule};
+use crate::par_fork_codec::{
+    decode_dag_schedule_plan, decode_par_fork_plan, encode_dag_schedule_plan, encode_par_fork_plan,
+};
 use crate::patch_codec::{
     decode_patch_plan, decode_splice_plan, encode_patch_plan, encode_splice_plan,
 };
@@ -158,7 +161,7 @@ pub(crate) fn write_attached_plans_section(
     module: &ZirModule,
     interner: &Interner,
 ) {
-    if !module.has_attached_plans() {
+    if !module.has_attached_plans() && !module.has_par_fork_plans() {
         return;
     }
     out.push_str("  (attached-plans");
@@ -176,6 +179,12 @@ pub(crate) fn write_attached_plans_section(
     }
     for p in &module.stream_plans {
         write_plan_entry(out, "stream", &encode_stream_plan(p));
+    }
+    for p in &module.par_fork_plans {
+        write_plan_entry(out, "par-fork", &encode_par_fork_plan(p));
+    }
+    for p in &module.dag_schedules {
+        write_plan_entry(out, "dag-schedule", &encode_dag_schedule_plan(p));
     }
     out.push_str(")\n");
 }
@@ -221,6 +230,14 @@ pub(crate) fn parse_attached_plans_body(
             "stream" => {
                 let p = decode_stream_plan(&raw)?;
                 module.stream_plans.push(p);
+            }
+            "par-fork" => {
+                let p = decode_par_fork_plan(&raw)?;
+                module.par_fork_plans.push(p);
+            }
+            "dag-schedule" => {
+                let p = decode_dag_schedule_plan(&raw)?;
+                module.dag_schedules.push(p);
             }
             other => return Err(lex.err(format!("unknown attached plan kind `{other}`"))),
         }

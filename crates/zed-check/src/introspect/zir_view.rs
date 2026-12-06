@@ -98,6 +98,10 @@ pub enum ZirNodeKindView {
     ElseHandle(RegionId),
     /// Flat N-ary parallel boolean (`&&&` / `|||`) region.
     ParBool,
+    /// Work-stealing parallel fork (`ParFork`) region.
+    ParFork,
+    /// Partial-order DAG schedule (`DagSchedule`) region.
+    DagSchedule,
     /// Ordered effectful port interaction.
     PortCall(PortOp),
     /// Region parameter load.
@@ -178,6 +182,8 @@ impl<'a> ZirView<'a> {
             NodeKind::Theta { body } => ZirNodeKindView::Theta(body),
             NodeKind::ElseHandle { body, .. } => ZirNodeKindView::ElseHandle(body),
             NodeKind::ParBool { .. } => ZirNodeKindView::ParBool,
+            NodeKind::ParFork { .. } => ZirNodeKindView::ParFork,
+            NodeKind::DagSchedule { .. } => ZirNodeKindView::DagSchedule,
             NodeKind::PortCall { op, .. } => ZirNodeKindView::PortCall(op),
             NodeKind::LoadParam { index } => ZirNodeKindView::LoadParam(index),
             NodeKind::Return => ZirNodeKindView::Return,
@@ -356,21 +362,15 @@ impl<'a> ZirView<'a> {
             NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => {
                 self.push_region_roots(body, stack);
             }
-            NodeKind::Gamma { branches } => {
+            NodeKind::Gamma { branches }
+            | NodeKind::ParBool { branches, .. }
+            | NodeKind::ParFork { branches, .. }
+            | NodeKind::DagSchedule {
+                chunks: branches, ..
+            } => {
                 for &br in self
                     .module
                     .gamma_branches(branches)
-                    .unwrap_or_default()
-                    .iter()
-                    .rev()
-                {
-                    self.push_region_roots(br, stack);
-                }
-            }
-            NodeKind::ParBool { branches, .. } => {
-                for &br in self
-                    .module
-                    .par_bool_branches(branches)
                     .unwrap_or_default()
                     .iter()
                     .rev()

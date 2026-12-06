@@ -158,7 +158,12 @@ fn non_result_node_spends(ctx: &RowEvalCtx<'_>, rid: RegionId, nid: NodeId, vid:
                 .copied()
                 == Some(vid)
         }
-        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             inputs.contains(&vid)
                 || ctx
                     .module

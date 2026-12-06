@@ -160,12 +160,12 @@ pub(crate) fn node_pure_total_with_tables(
     match kind {
         NodeKind::Return | NodeKind::Const(_) | NodeKind::LoadParam { .. } => true,
         NodeKind::Lambda { body, .. } => region_pure.get(body.index()).copied().unwrap_or(false),
-        NodeKind::Gamma { branches } => gamma_brs(module, branches)
-            .iter()
-            .all(|&br| region_pure.get(br.index()).copied().unwrap_or(false)),
-        NodeKind::ParBool { branches, .. } => module
-            .par_bool_branches(branches)
-            .unwrap_or(&[])
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => gamma_brs(module, branches)
             .iter()
             .all(|&br| region_pure.get(br.index()).copied().unwrap_or(false)),
         NodeKind::ElseHandle { .. } => {
@@ -310,12 +310,12 @@ fn node_plain_fuse_safe(
     match node.kind {
         NodeKind::Return | NodeKind::Const(_) | NodeKind::LoadParam { .. } => true,
         NodeKind::Lambda { body, .. } => plain_safe.get(body.index()).copied().unwrap_or(false),
-        NodeKind::Gamma { branches } => gamma_brs(module, branches)
-            .iter()
-            .all(|&br| plain_safe.get(br.index()).copied().unwrap_or(false)),
-        NodeKind::ParBool { branches, .. } => module
-            .par_bool_branches(branches)
-            .unwrap_or(&[])
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => gamma_brs(module, branches)
             .iter()
             .all(|&br| plain_safe.get(br.index()).copied().unwrap_or(false)),
         NodeKind::Apply { target } => match target {

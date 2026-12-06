@@ -356,7 +356,12 @@ fn check_node_kind_handles(module: &ZirModule, kind: NodeKind) -> Result<(), Zir
         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => {
             let _ = get_region(module, body)?;
         }
-        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             let slice = module
                 .gamma_branches(branches)
                 .ok_or(ZirError::PoolRangeOutOfBounds {
@@ -409,19 +414,20 @@ pub(crate) fn for_each_child_region(
     match kind {
         NodeKind::Lambda { body, .. } => f(body, RegionKind::Lambda),
         NodeKind::Theta { body } => f(body, RegionKind::ThetaBody),
-        NodeKind::Gamma { branches } => {
-            if let Some(slice) = module.gamma_branches(branches) {
-                for &br in slice {
-                    f(br, RegionKind::GammaBranch)?;
-                }
-            }
-            Ok(())
-        }
-        NodeKind::ParBool { branches, .. } => {
-            if let Some(slice) = module.par_bool_branches(branches) {
-                for &br in slice {
-                    f(br, RegionKind::ParBoolBranch)?;
-                }
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
+            let child_kind = match kind {
+                NodeKind::Gamma { .. } => RegionKind::GammaBranch,
+                NodeKind::ParBool { .. } => RegionKind::ParBoolBranch,
+                NodeKind::ParFork { .. } => RegionKind::ParForkBranch,
+                _ => RegionKind::DagChunk,
+            };
+            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                f(br, child_kind)?;
             }
             Ok(())
         }

@@ -36,6 +36,8 @@ pub use crate::cancel_group_abi::{
     PAR_BOOL_CANCELLED_ATOM, ParBoolLaneFn, zed_rt_ctx_is_cancelled,
     zed_rt_par_bool_combine_full_scan, zed_rt_par_bool_run,
 };
+pub use crate::dag_exec_abi::{zed_rt_par_fork_all, zed_rt_par_fork_spec_select};
+pub use crate::dag_exec_abi_dag::{DagChunkFn, RtDagScheduleDesc, zed_rt_dag_schedule_run};
 
 pub(crate) fn error_atom(err: &RtError) -> Word {
     let id = match err {

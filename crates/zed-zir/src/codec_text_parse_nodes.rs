@@ -105,6 +105,8 @@ fn parse_node_kind(
             }
         }
         "par-bool" => crate::par_bool::parse_par_bool_text(lex, module)?,
+        "par-fork" => crate::par_fork_codec::parse_par_fork_text(lex, module)?,
+        "dag-schedule" => crate::par_fork_codec::parse_dag_schedule_text(lex, module)?,
         "theta" => NodeKind::Theta {
             body: RegionId(lex.parse_prefixed_id('r')?),
         },
@@ -213,6 +215,8 @@ pub(crate) fn parse_regions_section(
             "else-body" => RegionKind::ElseBody,
             "else-handler" => RegionKind::ElseHandler,
             "par-bool-branch" => RegionKind::ParBoolBranch,
+            "par-fork-branch" => RegionKind::ParForkBranch,
+            "dag-chunk" => RegionKind::DagChunk,
             other => return Err(lex.err(format!("unknown region kind `{other}`"))),
         };
         lex.expect_rparen()?;

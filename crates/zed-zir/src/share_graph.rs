@@ -244,9 +244,23 @@ fn collect_node_child_regions(
             ..
         } => {
             let par_edge = !full_scan || par_node;
-            let pb_owner = par_edge.then_some(nid);
             for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
-                add(br, None, None, pb_owner, par_edge);
+                add(br, None, None, par_edge.then_some(nid), par_edge);
+            }
+        }
+        NodeKind::ParFork {
+            fork_mode,
+            branches,
+            ..
+        }
+        | NodeKind::DagSchedule {
+            fork_mode,
+            chunks: branches,
+            ..
+        } => {
+            let par_edge = fork_mode.is_parallel() || par_node;
+            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                add(br, None, None, par_edge.then_some(nid), par_edge);
             }
         }
         NodeKind::Theta { body } => add(body, None, None, None, par_node),

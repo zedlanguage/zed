@@ -224,8 +224,12 @@ impl ZirWalkState<'_> {
                     self.push_region(def_r, false, guards, neq_guards);
                 }
             }
-            NodeKind::ParBool { branches, .. } => {
-                for &br in self.module.par_bool_branches(branches).unwrap_or(&[]) {
+            NodeKind::ParBool { branches, .. }
+            | NodeKind::ParFork { branches, .. }
+            | NodeKind::DagSchedule {
+                chunks: branches, ..
+            } => {
+                for &br in self.module.gamma_branches(branches).unwrap_or(&[]) {
                     self.push_region(br, false, guards, neq_guards);
                 }
             }
@@ -466,31 +470,14 @@ impl ZirWalkState<'_> {
             return (None, None, None, None);
         };
         let (dm, dc) = sub_affine(lm, lc, rm, rc);
+        let (one, neg) = (Int::one(), dc.neg());
+        let le = |c| Some(affine_le(&dm, c));
+        let ge = |c| Some(affine_ge(&dm, c));
         match op {
-            PrimOp::Lt => (
-                Some(affine_le(&dm, dc.neg().sub(&Int::one()))),
-                Some(affine_ge(&dm, dc.neg())),
-                None,
-                None,
-            ),
-            PrimOp::Le => (
-                Some(affine_le(&dm, dc.neg())),
-                Some(affine_ge(&dm, dc.neg().add(&Int::one()))),
-                None,
-                None,
-            ),
-            PrimOp::Gt => (
-                Some(affine_ge(&dm, dc.neg().add(&Int::one()))),
-                Some(affine_le(&dm, dc.neg())),
-                None,
-                None,
-            ),
-            PrimOp::Ge => (
-                Some(affine_ge(&dm, dc.neg())),
-                Some(affine_le(&dm, dc.neg().sub(&Int::one()))),
-                None,
-                None,
-            ),
+            PrimOp::Lt => (le(neg.sub(&one)), ge(neg), None, None),
+            PrimOp::Le => (le(neg.clone()), ge(neg.add(&one)), None, None),
+            PrimOp::Gt => (ge(neg.add(&one)), le(neg), None, None),
+            PrimOp::Ge => (ge(neg.clone()), le(neg.sub(&one)), None, None),
             PrimOp::Eq => (None, None, None, extract_single_var_target(&dm, &dc)),
             PrimOp::Ne => (None, None, extract_single_var_target(&dm, &dc), None),
             _ => (None, None, None, None),

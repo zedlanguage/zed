@@ -276,7 +276,9 @@ fn collect_node_escape_constraints(
         NodeKind::Return
         | NodeKind::PortCall { .. }
         | NodeKind::Lambda { .. }
-        | NodeKind::ParBool { .. } => {
+        | NodeKind::ParBool { .. }
+        | NodeKind::ParFork { .. }
+        | NodeKind::DagSchedule { .. } => {
             for &iv in ins {
                 mark_escaping(iv, escapes, queue);
             }

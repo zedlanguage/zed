@@ -91,11 +91,13 @@ impl FrameLowerIndex {
 /// Appends every direct child region (`Gamma`, `Theta`, `ElseHandle`) of `kind` to `out`.
 pub(crate) fn push_child_regions(zir: &ZirModule, kind: NodeKind, out: &mut Vec<RegionId>) {
     match kind {
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             out.extend_from_slice(zir.gamma_branches(branches).unwrap_or(&[]));
-        }
-        NodeKind::ParBool { branches, .. } => {
-            out.extend_from_slice(zir.par_bool_branches(branches).unwrap_or(&[]));
         }
         NodeKind::Theta { body } => out.push(body),
         NodeKind::ElseHandle {
@@ -174,57 +176,37 @@ impl FuncFrameSlots {
                 };
                 match node.kind {
                     NodeKind::Lambda { .. } if frame_index.is_frame_callable(nid) => {
-                        let inputs = zir.node_inputs(nid).unwrap_or(&[]);
-                        let needs_drop = inputs
-                            .iter()
-                            .any(|&v| zir.edge_fact(v).is_none_or(EdgeFact::needs_rc));
-                        if needs_drop {
-                            let bytes = (32 + inputs.len() * 16) as u32;
-                            let slot = builder.create_sized_stack_slot(StackSlotData::new(
-                                StackSlotKind::ExplicitSlot,
-                                bytes,
-                                3,
-                            ));
-                            self.slot_by_node.insert(nid, (slot, inputs.len()));
-                            self.slots_by_scope
-                                .entry(scope_rid)
-                                .or_default()
-                                .push((slot, inputs.len()));
-                        }
+                        self.alloc_frame_slot_if_rc(zir, nid, scope_rid, builder);
                     }
-                    NodeKind::Gamma { branches } => {
-                        for &br in zir.gamma_branches(branches).unwrap_or(&[]) {
-                            work.push((br, scope_rid));
-                        }
-                    }
-                    NodeKind::ParBool {
-                        full_scan,
-                        branches,
-                        ..
-                    } if full_scan || inline_par_bool => {
-                        for &br in zir.par_bool_branches(branches).unwrap_or(&[]) {
-                            work.push((br, scope_rid));
-                        }
-                    }
-                    NodeKind::Theta { body } => {
-                        work.push((body, body));
-                    }
-                    NodeKind::ElseHandle {
-                        body,
-                        arms,
-                        default_arm,
-                    } => {
-                        work.push((body, scope_rid));
-                        for arm in zir.else_arms(arms).unwrap_or(&[]) {
-                            work.push((arm.handler, scope_rid));
-                        }
-                        if let Some(def) = default_arm {
-                            work.push((def, scope_rid));
-                        }
-                    }
-                    _ => {}
+                    other => push_frame_children(zir, other, scope_rid, inline_par_bool, &mut work),
                 }
             }
+        }
+    }
+
+    fn alloc_frame_slot_if_rc(
+        &mut self,
+        zir: &ZirModule,
+        nid: NodeId,
+        scope_rid: RegionId,
+        builder: &mut FunctionBuilder<'_>,
+    ) {
+        let inputs = zir.node_inputs(nid).unwrap_or(&[]);
+        if inputs
+            .iter()
+            .any(|&v| zir.edge_fact(v).is_none_or(EdgeFact::needs_rc))
+        {
+            let bytes = (32 + inputs.len() * 16) as u32;
+            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                bytes,
+                3,
+            ));
+            self.slot_by_node.insert(nid, (slot, inputs.len()));
+            self.slots_by_scope
+                .entry(scope_rid)
+                .or_default()
+                .push((slot, inputs.len()));
         }
     }
 
@@ -255,6 +237,62 @@ impl FuncFrameSlots {
             out.extend_from_slice(slots);
         }
         out
+    }
+}
+
+fn push_frame_children(
+    zir: &ZirModule,
+    kind: NodeKind,
+    scope_rid: RegionId,
+    inline_par_bool: bool,
+    work: &mut Vec<(RegionId, RegionId)>,
+) {
+    match kind {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParFork {
+            fork_mode: zed_zir::ForkMode::Inline | zed_zir::ForkMode::Guarded,
+            branches,
+            ..
+        }
+        | NodeKind::DagSchedule {
+            fork_mode: zed_zir::ForkMode::Inline | zed_zir::ForkMode::Guarded,
+            chunks: branches,
+            ..
+        } => {
+            work.extend(
+                zir.gamma_branches(branches)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|&br| (br, scope_rid)),
+            );
+        }
+        NodeKind::ParBool {
+            full_scan,
+            branches,
+            ..
+        } if full_scan || inline_par_bool => {
+            work.extend(
+                zir.par_bool_branches(branches)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|&br| (br, scope_rid)),
+            );
+        }
+        NodeKind::Theta { body } => work.push((body, body)),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            work.push((body, scope_rid));
+            for arm in zir.else_arms(arms).unwrap_or(&[]) {
+                work.push((arm.handler, scope_rid));
+            }
+            if let Some(def) = default_arm {
+                work.push((def, scope_rid));
+            }
+        }
+        _ => {}
     }
 }
 

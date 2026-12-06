@@ -7,8 +7,8 @@
 
 use zed_ds::Id;
 use zed_zir::{
-    AliasClass, EdgeFact, ElseArm, FuncDef, IdSpan, KeyPath, KeyStep, Node, NodeId, NodeKind,
-    Region, RegionId, ValueDef, ValueId, ValueKeyPath, ValueOrigin, ZirModule,
+    AliasClass, EdgeFact, FuncDef, IdSpan, KeyPath, KeyStep, Node, NodeId, NodeKind, Region,
+    RegionId, ValueDef, ValueId, ValueKeyPath, ValueOrigin, ZirModule,
 };
 
 use crate::OptError;
@@ -157,7 +157,13 @@ fn assign_reachable_ids(module: &ZirModule, batch: &RewriteBatch) -> CompactMaps
                     next_v += 1;
                 }
                 if let Some(kind) = module.nodes.get(nid).map(|n| n.kind) {
-                    enqueue_child_regions(module, kind, &mut region_map, &mut next_r, &mut queue);
+                    super::compact_plans::enqueue_child_regions(
+                        module,
+                        kind,
+                        &mut region_map,
+                        &mut next_r,
+                        &mut queue,
+                    );
                 }
             }
         }
@@ -171,7 +177,7 @@ fn assign_reachable_ids(module: &ZirModule, batch: &RewriteBatch) -> CompactMaps
     }
 }
 
-fn visit_region(
+pub(super) fn visit_region(
     child: RegionId,
     region_map: &mut [Option<RegionId>],
     next_r: &mut u32,
@@ -183,39 +189,6 @@ fn visit_region(
         *slot = Some(RegionId(*next_r));
         *next_r += 1;
         queue.push(child);
-    }
-}
-
-fn enqueue_child_regions(
-    module: &ZirModule,
-    kind: NodeKind,
-    region_map: &mut [Option<RegionId>],
-    next_r: &mut u32,
-    queue: &mut Vec<RegionId>,
-) {
-    match kind {
-        NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => {
-            visit_region(body, region_map, next_r, queue);
-        }
-        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
-            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                visit_region(br, region_map, next_r, queue);
-            }
-        }
-        NodeKind::ElseHandle {
-            body,
-            arms,
-            default_arm,
-        } => {
-            visit_region(body, region_map, next_r, queue);
-            for arm in module.else_arms(arms).unwrap_or(&[]) {
-                visit_region(arm.handler, region_map, next_r, queue);
-            }
-            if let Some(def) = default_arm {
-                visit_region(def, region_map, next_r, queue);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -310,7 +283,7 @@ fn materialize_regions_and_nodes(
                 if maps.node_map[old_nid.index()].is_some()
                     && let Some(old_node) = module.nodes.get(old_nid)
                 {
-                    let new_kind = remap_node_kind(module, old_node.kind, maps, out);
+                    let new_kind = remap_node_kind(module, old_nid, old_node.kind, maps, out);
                     let in_start = u32::try_from(out.value_pool.len()).unwrap_or(u32::MAX);
                     if matches!(new_kind, NodeKind::Return) {
                         out.value_pool.extend_from_slice(&new_results);
@@ -356,6 +329,7 @@ fn materialize_regions_and_nodes(
 
 fn remap_node_kind(
     module: &ZirModule,
+    old_nid: NodeId,
     kind: NodeKind,
     maps: &CompactMaps,
     out: &mut ZirModule,
@@ -395,22 +369,37 @@ fn remap_node_kind(
             body,
             arms,
             default_arm,
+        } => super::compact_plans::remap_else_handle_kind(
+            module,
+            body,
+            arms,
+            default_arm,
+            &maps.region_map,
+            out,
+        ),
+        NodeKind::ParFork {
+            join_mode,
+            fork_mode,
+            spec_arm_mask,
+            branches,
         } => {
-            let start = u32::try_from(out.else_arm_pool.len()).unwrap_or(u32::MAX);
-            for arm in module.else_arms(arms).unwrap_or(&[]) {
-                out.else_arm_pool.push(ElseArm {
-                    atom: arm.atom,
-                    handler: map_r(arm.handler),
-                });
-            }
-            let len = u32::try_from(out.else_arm_pool.len())
-                .unwrap_or(0)
-                .saturating_sub(start);
-            NodeKind::ElseHandle {
-                body: map_r(body),
-                arms: IdSpan::new(start, len),
-                default_arm: default_arm.map(map_r),
-            }
+            let s = (join_mode, fork_mode, spec_arm_mask, branches);
+            super::compact_plans::remap_par_fork_kind(module, s, &maps.region_map, out)
+        }
+        NodeKind::DagSchedule {
+            fork_mode,
+            chunks,
+            schedule_idx,
+        } => {
+            let s = (fork_mode, chunks, schedule_idx);
+            super::compact_plans::remap_dag_schedule_kind(
+                module,
+                old_nid,
+                s,
+                &maps.region_map,
+                &maps.node_map,
+                out,
+            )
         }
         other => other,
     }
@@ -474,6 +463,7 @@ fn remap_metadata(
             });
         }
     }
+    super::compact_plans::remap_par_fork_plans(module, &maps.node_map, map_live, out);
 }
 
 #[cfg(test)]

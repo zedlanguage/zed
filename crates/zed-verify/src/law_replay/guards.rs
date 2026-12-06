@@ -265,6 +265,8 @@ pub(crate) fn is_hard_bubbling_boundary(
         NodeKind::ElseHandle { .. }
         | NodeKind::Gamma { .. }
         | NodeKind::ParBool { .. }
+        | NodeKind::ParFork { .. }
+        | NodeKind::DagSchedule { .. }
         | NodeKind::Lambda { .. }
         | NodeKind::Theta { .. }
         | NodeKind::PortCall { .. }

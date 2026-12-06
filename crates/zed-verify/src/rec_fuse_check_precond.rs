@@ -196,6 +196,8 @@ pub(crate) fn classify_node_effect(
         | NodeKind::ElseHandle { .. } => EffectKind::TotalPure,
         NodeKind::Return
         | NodeKind::ParBool { .. }
+        | NodeKind::ParFork { .. }
+        | NodeKind::DagSchedule { .. }
         | NodeKind::PortCall { .. }
         | NodeKind::Apply {
             target: ApplyTarget::Indirect,

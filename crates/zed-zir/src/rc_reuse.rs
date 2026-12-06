@@ -224,6 +224,8 @@ const fn is_reuse_barrier(kind: NodeKind) -> bool {
             | NodeKind::Theta { .. }
             | NodeKind::ElseHandle { .. }
             | NodeKind::ParBool { .. }
+            | NodeKind::ParFork { .. }
+            | NodeKind::DagSchedule { .. }
             | NodeKind::PortCall { .. }
     )
 }

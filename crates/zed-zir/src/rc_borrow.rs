@@ -38,7 +38,6 @@ impl BorrowPlan {
     pub fn func_params(&self, func: FuncId) -> &[OwnershipMode] {
         self.func_param_modes.get(func).map_or(&[], Vec::as_slice)
     }
-
     /// Returns inferred parameter modes for `region`.
     #[must_use]
     pub fn region_params(&self, region: RegionId) -> &[OwnershipMode] {
@@ -46,7 +45,6 @@ impl BorrowPlan {
             .get(region)
             .map_or(&[], Vec::as_slice)
     }
-
     /// Returns inferred input operand modes for `node`.
     #[must_use]
     pub fn node_inputs(&self, node: NodeId) -> &[OwnershipMode] {
@@ -151,15 +149,12 @@ impl<'a> BorrowCtx<'a> {
     }
 
     fn wire_siblings(&mut self, outer_input: Option<ValueId>) {
-        let mut first: Option<ValueId> = None;
-        let mut prev: Option<ValueId> = None;
+        let (mut first, mut prev): (Option<ValueId>, Option<ValueId>) = (None, None);
         for &s in &self.siblings {
             if self.fixed_borrowed.contains(s.index()) {
                 continue;
             }
-            if first.is_none() {
-                first = Some(s);
-            }
+            first = first.or(Some(s));
             if let Some(p) = prev {
                 self.gb.add_edge(DsNodeId(p.0), DsNodeId(s.0));
             }
@@ -254,6 +249,8 @@ impl<'a> BorrowCtx<'a> {
             }
             NodeKind::Const(_)
             | NodeKind::ParBool { .. }
+            | NodeKind::ParFork { .. }
+            | NodeKind::DagSchedule { .. }
             | NodeKind::PortCall {
                 op: PortOp::Read, ..
             }
@@ -279,16 +276,11 @@ impl<'a> BorrowCtx<'a> {
         let br_ids = self.module.gamma_branches(branches).unwrap_or(&[]);
         for (slot, &fwd) in inputs.iter().skip(1).enumerate() {
             self.siblings.clear();
-            for &br_id in br_ids {
-                if let Some(&p) = self
-                    .module
-                    .regions
-                    .get(br_id)
-                    .and_then(|r| r.params.get(slot))
-                {
-                    self.siblings.push(p);
-                }
-            }
+            self.siblings.extend(
+                br_ids
+                    .iter()
+                    .filter_map(|&br_id| self.module.regions.get(br_id)?.params.get(slot).copied()),
+            );
             let outer = self.is_local_candidate(rid, fwd).then_some(fwd);
             self.wire_siblings(outer);
         }
@@ -378,15 +370,22 @@ fn collect_fixed_borrowed(module: &ZirModule) -> BitSet {
                 default_arm,
             } => {
                 fix_params(body, 0);
-                for arm in module.else_arms(arms).unwrap_or(&[]) {
-                    fix_params(arm.handler, 1);
-                }
-                if let Some(def_rid) = default_arm {
-                    fix_params(def_rid, 1);
+                for hr in module
+                    .else_arms(arms)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|a| a.handler)
+                    .chain(default_arm)
+                {
+                    fix_params(hr, 1);
                 }
             }
-            NodeKind::ParBool { branches, .. } => {
-                for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
+            NodeKind::ParBool { branches, .. }
+            | NodeKind::ParFork { branches, .. }
+            | NodeKind::DagSchedule {
+                chunks: branches, ..
+            } => {
+                for &br in module.gamma_branches(branches).unwrap_or(&[]) {
                     fix_params(br, 0);
                 }
             }
@@ -398,8 +397,8 @@ fn collect_fixed_borrowed(module: &ZirModule) -> BitSet {
 
 fn materialize_borrow_plan(module: &ZirModule, must_own: &BitSet) -> BorrowPlan {
     let mut region_param_modes = DenseMap::with_capacity(module.regions.len());
-    for (rid, region) in module.regions.iter_enumerated() {
-        let modes = region
+    for (rid, r) in module.regions.iter_enumerated() {
+        let modes = r
             .params
             .iter()
             .map(|&p| mode_of(must_own.contains(p.index())))
@@ -407,18 +406,19 @@ fn materialize_borrow_plan(module: &ZirModule, must_own: &BitSet) -> BorrowPlan 
         region_param_modes.insert(rid, modes);
     }
     let mut func_param_modes = DenseMap::with_capacity(module.funcs.len());
-    for (fid, func) in module.funcs.iter_enumerated() {
-        let modes = region_param_modes
-            .get(func.body)
-            .cloned()
-            .unwrap_or_default();
-        func_param_modes.insert(fid, modes);
+    for (fid, f) in module.funcs.iter_enumerated() {
+        func_param_modes.insert(
+            fid,
+            region_param_modes.get(f.body).cloned().unwrap_or_default(),
+        );
     }
     let mut node_input_modes = DenseMap::with_capacity(module.nodes.len());
     for (nid, node) in module.nodes.iter_enumerated() {
-        let inputs = module.node_inputs(nid).unwrap_or(&[]);
-        let modes = compute_node_input_modes(module, node.kind, inputs, &region_param_modes);
-        node_input_modes.insert(nid, modes);
+        let ins = module.node_inputs(nid).unwrap_or(&[]);
+        node_input_modes.insert(
+            nid,
+            compute_node_input_modes(module, node.kind, ins, &region_param_modes),
+        );
     }
     BorrowPlan {
         func_param_modes,
@@ -475,6 +475,8 @@ fn compute_node_input_modes(
                 NodeKind::Theta { body } => reg_mode(body, slot).unwrap_or(OwnershipMode::Owned),
                 NodeKind::Const(_)
                 | NodeKind::ParBool { .. }
+                | NodeKind::ParFork { .. }
+                | NodeKind::DagSchedule { .. }
                 | NodeKind::ElseHandle { .. }
                 | NodeKind::PortCall {
                     op: PortOp::Read, ..

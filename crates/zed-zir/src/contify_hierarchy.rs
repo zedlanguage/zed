@@ -216,6 +216,8 @@ fn propagate_hierarchy_attrs(
                     RegionKind::ElseBody
                     | RegionKind::ThetaBody
                     | RegionKind::ParBoolBranch
+                    | RegionKind::ParForkBranch
+                    | RegionKind::DagChunk
                     | RegionKind::Function => (callable, false),
                 };
                 stack.push((child, child_call, child_tail, d.saturating_add(1)));
@@ -294,6 +296,8 @@ const fn node_is_pure_total_leaf(kind: NodeKind) -> bool {
         NodeKind::Apply { .. }
         | NodeKind::Gamma { .. }
         | NodeKind::ParBool { .. }
+        | NodeKind::ParFork { .. }
+        | NodeKind::DagSchedule { .. }
         | NodeKind::Theta { .. }
         | NodeKind::ElseHandle { .. }
         | NodeKind::PortCall { .. }

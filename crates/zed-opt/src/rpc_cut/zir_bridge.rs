@@ -18,6 +18,7 @@ struct BridgeCtx<'a> {
     module: &'a ZirModule,
     kp_by_val: &'a FastHashMap<ValueId, String>,
     secret_values: &'a FastHashSet<ValueId>,
+    crypto_par_forks: &'a FastHashSet<NodeId>,
 }
 
 fn zir_type_contains_state(ty: &ZirType) -> bool {
@@ -242,9 +243,79 @@ fn wire_par_bool_edges(
     }
 }
 
+fn wire_par_fork_or_dag_edges(
+    graph: &mut RpcGraph,
+    ctx: &BridgeCtx<'_>,
+    nid: NodeId,
+    kind: NodeKind,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+) {
+    let (fork_mode, branches, crypto, sched_opt) = match kind {
+        NodeKind::ParFork {
+            fork_mode,
+            branches,
+            ..
+        } => (
+            fork_mode,
+            branches,
+            ctx.crypto_par_forks.contains(&nid),
+            None,
+        ),
+        NodeKind::DagSchedule {
+            fork_mode,
+            schedule_idx,
+            chunks,
+        } => (fork_mode, chunks, false, Some(schedule_idx)),
+        _ => return,
+    };
+    let (guard, fwd) = if matches!(fork_mode, zed_zir::ForkMode::Guarded) {
+        (inputs.first().copied(), inputs.get(1..).unwrap_or(&[]))
+    } else {
+        (None, inputs)
+    };
+    if let Some(g) = guard {
+        outputs
+            .iter()
+            .for_each(|&out| push_zir_edge(graph, ctx, g, out, crypto));
+    }
+    if let Some(plan) = sched_opt.and_then(|i| ctx.module.dag_schedules.get(i as usize)) {
+        let chunk_res = |ci: u32, ri: u32| -> Option<ValueId> {
+            let reg = ctx
+                .module
+                .regions
+                .get(plan.chunks.get(ci as usize)?.region)?;
+            reg.results.get(ri as usize).copied()
+        };
+        for ch in &plan.chunks {
+            let Some(reg) = ctx.module.regions.get(ch.region) else {
+                continue;
+            };
+            for (&src, &pv) in ch.input_sources.iter().zip(&reg.params) {
+                let s_val = match src {
+                    zed_zir::DagInputSource::OuterInput(k) => fwd.get(k as usize).copied(),
+                    zed_zir::DagInputSource::ChunkOutput { chunk, result_idx } => {
+                        chunk_res(chunk, result_idx)
+                    }
+                };
+                if let Some(sv) = s_val {
+                    push_zir_edge(graph, ctx, sv, pv, false);
+                }
+            }
+        }
+        for (&(cidx, ridx), &ov) in plan.output_sources.iter().zip(outputs) {
+            if let Some(rv) = chunk_res(cidx, ridx) {
+                push_zir_edge(graph, ctx, rv, ov, false);
+            }
+        }
+    }
+    wire_par_bool_edges(graph, ctx, crypto, branches, fwd, outputs);
+}
+
 fn wire_node_dataflow(
     graph: &mut RpcGraph,
     ctx: &BridgeCtx<'_>,
+    nid: NodeId,
     node: &Node,
     inputs: &[ValueId],
     outputs: &[ValueId],
@@ -266,6 +337,9 @@ fn wire_node_dataflow(
             branches,
             ..
         } => wire_par_bool_edges(graph, ctx, full_scan, branches, inputs, outputs),
+        NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+            wire_par_fork_or_dag_edges(graph, ctx, nid, node.kind, inputs, outputs);
+        }
         NodeKind::Theta { body } => wire_theta_edges(graph, ctx, body, inputs, outputs),
         NodeKind::Lambda {
             body, param_count, ..
@@ -285,23 +359,17 @@ fn wire_node_dataflow(
                 .regions
                 .get(body)
                 .and_then(|r| r.results.first().copied());
-            for arm in ctx.module.else_arms(arms).unwrap_or(&[]) {
-                wire_else_handler(graph, ctx, arm.handler, inputs, outputs, raised);
-            }
-            if let Some(def) = default_arm {
-                wire_else_handler(graph, ctx, def, inputs, outputs, raised);
+            let arms_s = ctx.module.else_arms(arms).unwrap_or(&[]);
+            for h in arms_s.iter().map(|a| a.handler).chain(default_arm) {
+                wire_else_handler(graph, ctx, h, inputs, outputs, raised);
             }
         }
         NodeKind::LoadParam { index } => {
-            if let Some(&pvid) = ctx
-                .module
-                .regions
-                .get(node.region)
-                .and_then(|r| r.params.get(index as usize))
-            {
-                for &out in outputs {
-                    push_zir_edge(graph, ctx, pvid, out, false);
-                }
+            let reg = ctx.module.regions.get(node.region);
+            if let Some(&pvid) = reg.and_then(|r| r.params.get(index as usize)) {
+                outputs
+                    .iter()
+                    .for_each(|&out| push_zir_edge(graph, ctx, pvid, out, false));
             }
         }
         NodeKind::Apply {
@@ -405,10 +473,17 @@ pub fn build_rpc_graph_from_zir(
         );
     }
 
+    let crypto_par_forks: FastHashSet<NodeId> = module
+        .par_fork_plans
+        .iter()
+        .filter(|p| p.cryptosafe)
+        .map(|p| p.node)
+        .collect();
     let ctx = BridgeCtx {
         module,
         kp_by_val: &kp_by_val,
         secret_values,
+        crypto_par_forks: &crypto_par_forks,
     };
     for node_idx in 0..module.nodes.len() {
         let nid = NodeId(u32::try_from(node_idx).unwrap_or(u32::MAX));
@@ -417,7 +492,7 @@ pub fn build_rpc_graph_from_zir(
         };
         let inputs = module.node_inputs(nid).unwrap_or(&[]);
         let outputs = module.node_outputs(nid).unwrap_or(&[]);
-        wire_node_dataflow(&mut graph, &ctx, node, inputs, outputs);
+        wire_node_dataflow(&mut graph, &ctx, nid, node, inputs, outputs);
     }
     propagate_secret_taint(&mut graph);
     Ok(graph)

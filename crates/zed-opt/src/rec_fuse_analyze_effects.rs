@@ -137,6 +137,8 @@ pub(crate) fn node_effect(
         NodeKind::Prim(op) => prim_effect(module, nid, op),
         NodeKind::Return
         | NodeKind::ParBool { .. }
+        | NodeKind::ParFork { .. }
+        | NodeKind::DagSchedule { .. }
         | NodeKind::PortCall { .. }
         | NodeKind::Apply {
             target: ApplyTarget::Indirect,

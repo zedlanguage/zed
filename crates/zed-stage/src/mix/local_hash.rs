@@ -155,6 +155,50 @@ fn hash_node_kind(
             full_scan,
             branches,
         } => hash_par_bool(h, module, op, full_scan, branches, rstack),
+        NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+            hash_par_fork_or_dag(h, module, kind, rstack);
+        }
+    }
+}
+
+fn hash_par_fork_or_dag(
+    h: &mut Hasher,
+    module: &ZirModule,
+    kind: NodeKind,
+    rstack: &mut Vec<RegionId>,
+) {
+    match kind {
+        NodeKind::ParFork {
+            join_mode,
+            fork_mode,
+            spec_arm_mask,
+            branches,
+        } => {
+            h.write_tag(12);
+            h.write_tag(join_mode as u8);
+            h.write_tag(fork_mode as u8);
+            h.write_u32(spec_arm_mask);
+            let brs = module.par_fork_branches(branches).unwrap_or(&[]);
+            h.write_u64(brs.len() as u64);
+            for &b in brs.iter().rev() {
+                rstack.push(b);
+            }
+        }
+        NodeKind::DagSchedule {
+            fork_mode,
+            chunks,
+            schedule_idx,
+        } => {
+            h.write_tag(13);
+            h.write_tag(fork_mode as u8);
+            h.write_u32(schedule_idx);
+            let chs = module.dag_schedule_chunks(chunks).unwrap_or(&[]);
+            h.write_u64(chs.len() as u64);
+            for &c in chs.iter().rev() {
+                rstack.push(c);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -336,4 +380,84 @@ pub(crate) fn project_spec_params(
         }
     }
     (specs, surviving, remap, static_binds)
+}
+
+#[cfg(test)]
+mod par_fork_hash_tests {
+    use super::*;
+    use zed_span::Span;
+    use zed_zir::{
+        DagChunkEdge, DagChunkMeta, DagInputSource, DagScheduleEmitSpec, EdgeFact, ForkMode,
+        JoinMode, ModuleBuilder, ParForkEmitSpec, ParamSpec, RegionKind, WorkQuantum, ZirType,
+    };
+
+    #[test]
+    fn local_hash_covers_par_fork_and_dag_schedule() {
+        let mut int = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let (sp, ef) = (Span::synthetic(), EdgeFact::typed(ZirType::Int));
+        let ps = [ParamSpec::typed(None, ZirType::Int)];
+        let (fid, body, p) = b.begin_function(int.intern("f"), &ps, true, sp).expect("f");
+        let (b0, p0) = b.create_region(RegionKind::ParForkBranch, &ps).expect("b0");
+        let (b1, p1) = b.create_region(RegionKind::ParForkBranch, &ps).expect("b1");
+        let _ = (b.set_region_results(b0, &p0), b.set_region_results(b1, &p1));
+        let pf_spec = ParForkEmitSpec {
+            join_mode: JoinMode::All,
+            fork_mode: ForkMode::Always,
+            spec_arm_mask: 0,
+            guard: None,
+            forwarded_inputs: &p,
+            branches: &[b0, b1],
+            branch_quanta: vec![WorkQuantum::constant(40, 50, 0); 2],
+            out_facts: &[ef.clone(), ef.clone()],
+            spec_mem_headroom_pct: 0,
+            cryptosafe: false,
+        };
+        let (_, pf) = b.emit_par_fork(body, pf_spec, sp).expect("pf");
+        let (c0, cp0) = b.create_region(RegionKind::DagChunk, &ps).expect("c0");
+        let (c1, cp1) = b.create_region(RegionKind::DagChunk, &ps).expect("c1");
+        let _ = (
+            b.set_region_results(c0, &cp0),
+            b.set_region_results(c1, &cp1),
+        );
+        let mk = |region, heft_rank, src| DagChunkMeta {
+            region,
+            quantum: WorkQuantum::constant(40, 50, 0),
+            heft_rank,
+            lpt_rank: 40,
+            heft_lane: 0,
+            input_sources: vec![src],
+            result_count: 1,
+        };
+        let ds_spec = DagScheduleEmitSpec {
+            fork_mode: ForkMode::Always,
+            guard: None,
+            outer_inputs: &[pf[0]],
+            chunks: vec![
+                mk(c0, 90, DagInputSource::OuterInput(0)),
+                mk(
+                    c1,
+                    40,
+                    DagInputSource::ChunkOutput {
+                        chunk: 0,
+                        result_idx: 0,
+                    },
+                ),
+            ],
+            edges: vec![DagChunkEdge {
+                from_chunk: 0,
+                to_chunk: 1,
+            }],
+            output_sources: vec![(1, 0)],
+            out_facts: &[ef],
+        };
+        let (_, ds) = b.emit_dag_schedule(body, ds_spec, sp).expect("ds");
+        b.set_region_results(body, &ds).expect("body");
+        let m = b.finish();
+        let h1 = hash_specialized_body(&m, fid, body, Digest::ZERO, &[0], &int);
+        assert_eq!(
+            h1,
+            hash_specialized_body(&m, fid, body, Digest::ZERO, &[0], &int)
+        );
+    }
 }

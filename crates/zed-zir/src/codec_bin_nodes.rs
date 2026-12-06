@@ -78,11 +78,9 @@ fn write_node_kind(
             ApplyTarget::Indirect => out.push(4),
         },
         NodeKind::Gamma { branches } => write_gamma_kind(out, module, branches)?,
-        NodeKind::ParBool {
-            op,
-            full_scan,
-            branches,
-        } => crate::par_bool::write_par_bool_bin(out, module, op, full_scan, branches)?,
+        NodeKind::ParBool { .. } | NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+            write_par_node_kind(out, module, kind)?
+        }
         NodeKind::Theta { body } => {
             out.push(6);
             write_u32(out, body.0);
@@ -108,6 +106,45 @@ fn write_node_kind(
         NodeKind::Return => out.push(10),
     }
     Ok(())
+}
+
+fn write_par_node_kind(
+    out: &mut Vec<u8>,
+    module: &ZirModule,
+    kind: NodeKind,
+) -> Result<(), CodecError> {
+    match kind {
+        NodeKind::ParBool {
+            op,
+            full_scan,
+            branches,
+        } => crate::par_bool::write_par_bool_bin(out, module, op, full_scan, branches),
+        NodeKind::ParFork {
+            join_mode,
+            fork_mode,
+            spec_arm_mask,
+            branches,
+        } => crate::par_fork_codec::write_par_fork_bin(
+            out,
+            module,
+            join_mode,
+            fork_mode,
+            spec_arm_mask,
+            branches,
+        ),
+        NodeKind::DagSchedule {
+            fork_mode,
+            chunks,
+            schedule_idx,
+        } => crate::par_fork_codec::write_dag_schedule_bin(
+            out,
+            module,
+            fork_mode,
+            chunks,
+            schedule_idx,
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn write_gamma_kind(
@@ -200,6 +237,8 @@ pub(crate) fn write_regions(out: &mut Vec<u8>, module: &ZirModule) {
             RegionKind::ElseBody => 4,
             RegionKind::ElseHandler => 5,
             RegionKind::ParBoolBranch => 6,
+            RegionKind::ParForkBranch => 7,
+            RegionKind::DagChunk => 8,
         });
         write_len(out, reg.params.len());
         for &p in &reg.params {

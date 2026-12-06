@@ -258,12 +258,11 @@ pub(crate) fn lower_module_inner<M: Module>(
     let (lambda_list, lambdas) = declare_lambdas(zir, clif)?;
     let par_bool = declare_par_bool_thunks(zir, clif)?;
     let has_lambdas = !lambda_list.is_empty();
-    let has_indirect_apply = zir.nodes.iter_enumerated().any(|(_, n)| {
-        n.kind
-            == NodeKind::Apply {
-                target: ApplyTarget::Indirect,
-            }
-    });
+    let target = ApplyTarget::Indirect;
+    let has_indirect_apply = zir
+        .nodes
+        .iter_enumerated()
+        .any(|(_, n)| n.kind == NodeKind::Apply { target });
     let mut mctx = Box::new(LowerModuleCtx {
         zir,
         rc,
@@ -351,11 +350,7 @@ pub(crate) fn lower_region_outcome<M: Module>(
         .map_or(&[][..], |r| &r.results)
         .to_vec();
     let tail_nid = in_tail
-        .then(|| {
-            fl.tail_loop
-                .as_ref()
-                .and_then(|tl| tl.plan.tail_node_of(rid))
-        })
+        .then(|| fl.tail_loop.as_ref()?.plan.tail_node_of(rid))
         .flatten();
     let is_lambda_root = enter_lambda_frame_scope(fl, rid);
     fl.rc_ledger.enter_region(fl.mctx.zir, fl.mctx.rc, rid);
@@ -419,6 +414,8 @@ fn lower_node<M: Module>(
             | NodeKind::Theta { .. }
             | NodeKind::ElseHandle { .. }
             | NodeKind::ParBool { .. }
+            | NodeKind::ParFork { .. }
+            | NodeKind::DagSchedule { .. }
     );
     fl.rc_ledger
         .before_node(fl.mctx.zir, fl.mctx.rc, rid, nid, is_compound);
@@ -486,6 +483,9 @@ fn lower_node_kind<M: Module>(
             full_scan,
             branches,
         } => emit_par_bool(fl, nid, op, full_scan, branches, inputs, outputs),
+        NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+            crate::par_fork::emit_par_fork_or_dag(fl, nid, kind, inputs, outputs)
+        }
         NodeKind::PortCall { port, op } => emit_port_call(fl, port, op, inputs, outputs),
         NodeKind::LoadParam { index } => {
             let r = fl.mctx.zir.regions.get(rid);

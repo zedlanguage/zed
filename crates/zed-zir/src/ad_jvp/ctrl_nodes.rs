@@ -91,11 +91,11 @@ pub(crate) fn translate_node(
             );
             Ok(())
         }
-        NodeKind::ParBool { .. } => {
-            // `ParBool` branch outputs are booleans / failure atoms (not differentiable).
-            Ok(())
-        }
-        NodeKind::PortCall { .. } | NodeKind::Return => Ok(()),
+        NodeKind::ParBool { .. }
+        | NodeKind::ParFork { .. }
+        | NodeKind::DagSchedule { .. }
+        | NodeKind::PortCall { .. }
+        | NodeKind::Return => Ok(()),
     }
 }
 

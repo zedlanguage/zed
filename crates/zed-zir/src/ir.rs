@@ -18,13 +18,15 @@ use crate::error::ZirError;
 use crate::facts::EdgeFact;
 use crate::frames::FrameWindowPlan;
 use crate::keypath::ValueKeyPath;
+use crate::par_fork::{DagSchedulePlan, ParForkPlan};
 use crate::patch::{PatchPlan, SplicePlan};
 use crate::remap::NodeRemapInfo;
 use crate::stream_ir::StreamPlan;
 use crate::theta::ThetaLoopPlan;
 
 pub use crate::ir_ops::{
-    ApplyTarget, ConstVal, ElseArm, NodeKind, ParBoolOp, PortOp, PrimArity, PrimOp,
+    ApplyTarget, ConstVal, ElseArm, ForkMode, JoinMode, NodeKind, ParBoolOp, PortOp, PrimArity,
+    PrimOp,
 };
 
 /// Converts a `usize` arena or pool index/length to `u32`, returning [`ZirError::CapacityOverflow`] on overflow.
@@ -193,6 +195,10 @@ pub enum RegionKind {
     GammaBranch,
     /// Operand branch of a [`NodeKind::ParBool`] node.
     ParBoolBranch,
+    /// Independent branch or speculative arm of a [`NodeKind::ParFork`] node.
+    ParForkBranch,
+    /// Coarsened sub-DAG chunk of a [`NodeKind::DagSchedule`] node.
+    DagChunk,
     /// Loop body of a [`NodeKind::Theta`] node.
     ThetaBody,
     /// Guarded body of an [`NodeKind::ElseHandle`] node.
@@ -268,6 +274,10 @@ pub struct ZirModule {
     pub splice_plans: Vec<SplicePlan>,
     /// Optional attached DBSP streaming dataflow plans validated by [`crate::validate_module`].
     pub stream_plans: Vec<StreamPlan>,
+    /// Optional attached `ParFork` work-quantum & policy plans (`R7-02b/par-fork-plan`).
+    pub par_fork_plans: Vec<ParForkPlan>,
+    /// Optional attached transitive-reduced `DagSchedule` chunk schedules (`R7-02b/par-fork-plan`).
+    pub dag_schedules: Vec<DagSchedulePlan>,
 }
 
 impl ZirModule {
@@ -294,6 +304,8 @@ impl ZirModule {
             patch_plans: Vec::new(),
             splice_plans: Vec::new(),
             stream_plans: Vec::new(),
+            par_fork_plans: Vec::new(),
+            dag_schedules: Vec::new(),
         }
     }
 
@@ -392,5 +404,11 @@ impl ZirModule {
             || !self.patch_plans.is_empty()
             || !self.splice_plans.is_empty()
             || !self.stream_plans.is_empty()
+    }
+
+    /// Returns `true` iff any `ParForkPlan` or `DagSchedulePlan` is attached to this module.
+    #[must_use]
+    pub const fn has_par_fork_plans(&self) -> bool {
+        !self.par_fork_plans.is_empty() || !self.dag_schedules.is_empty()
     }
 }

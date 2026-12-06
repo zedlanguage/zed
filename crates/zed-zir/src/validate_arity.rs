@@ -115,6 +115,11 @@ fn validate_node_arity(
         NodeKind::ParBool { branches, .. } => {
             crate::par_bool::check_par_bool_arity(module, rid, nid, branches, inputs, outputs)
         }
+        NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+            crate::par_fork_validate::check_par_fork_or_dag_arity(
+                module, rid, nid, node.kind, inputs, outputs,
+            )
+        }
         NodeKind::Theta { body } => check_theta(module, rid, nid, body, inputs, outputs),
         NodeKind::ElseHandle {
             body,

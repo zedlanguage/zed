@@ -72,13 +72,13 @@ fn node_is_pure(
             .first()
             .and_then(|c| closure_sums.get(c.index()))
             .is_some_and(|s| s.is_pure),
-        NodeKind::Gamma { branches } => module
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => module
             .gamma_branches(branches)
-            .unwrap_or(&[])
-            .iter()
-            .all(|&r| rmeta.region_is_pure(r)),
-        NodeKind::ParBool { branches, .. } => module
-            .par_bool_branches(branches)
             .unwrap_or(&[])
             .iter()
             .all(|&r| rmeta.region_is_pure(r)),

@@ -191,6 +191,9 @@ fn eval_node(
                 Ok(vec![EvalVal::Bool(acc)])
             }
         }
+        NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+            Err("par-fork / dag-schedule not evaluated in legacy test helper".to_string())
+        }
         NodeKind::Theta { body } => {
             let mut cur = ins.to_vec();
             let mut steps = 0usize;

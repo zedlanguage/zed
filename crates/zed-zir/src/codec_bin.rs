@@ -42,6 +42,9 @@ pub const BINARY_FLAGS_DDG_RANKS: u16 = 0x0020;
 /// Flags bit indicating full ZIR with an appended specialized ZIR plans section.
 pub const BINARY_FLAGS_PLANS: u16 = 0x0040;
 
+/// Flags bit indicating full ZIR with an appended `ParFork` / `DagSchedule` plans section.
+pub const BINARY_FLAGS_PAR_FORK: u16 = 0x0080;
+
 /// Encodes `module` into a self-contained versioned binary byte stream.
 pub fn encode_binary(module: &ZirModule, interner: &Interner) -> Result<Vec<u8>, CodecError> {
     if module.edge_facts.len() != module.values.len() {
@@ -73,6 +76,9 @@ pub fn encode_binary(module: &ZirModule, interner: &Interner) -> Result<Vec<u8>,
     if module.has_attached_plans() {
         flags |= BINARY_FLAGS_PLANS;
     }
+    if module.has_par_fork_plans() {
+        flags |= BINARY_FLAGS_PAR_FORK;
+    }
     let est = 64
         + module.nodes.len() * 24
         + module.values.len() * 20
@@ -103,6 +109,9 @@ pub fn encode_binary(module: &ZirModule, interner: &Interner) -> Result<Vec<u8>,
     }
     if module.has_attached_plans() {
         write_attached_plans(&mut out, module, interner);
+    }
+    if module.has_par_fork_plans() {
+        crate::par_fork_codec::write_par_fork_section_bin(&mut out, module);
     }
     Ok(out)
 }

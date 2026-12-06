@@ -25,6 +25,7 @@ pub mod fptaylor;
 mod fuse_check;
 mod law_replay;
 mod linear;
+pub mod par_fork_verify;
 pub mod proof_kernel;
 pub mod proof_replay;
 pub mod rec_fuse_check;
@@ -117,6 +118,7 @@ pub use linear::{
     Combine, FarkasCert, FarkasStep, LinearCert, LinearIneq, LinearProblem, LinearTerm, RowDefect,
     VarDomain,
 };
+pub use par_fork_verify::{ParForkVerifyError, ParForkVerifyReport, verify_par_fork_module};
 pub use proof_kernel::{
     BinOp, CaseArm, CaseDomain, ChainKind, EvalBinding, EvalDomain, KIND_PROOF_TERM, LawContext,
     LawId, MAX_CASE_ARMS, MAX_EVAL_POINTS, PROOF_TERM_HASH_TAG, PathStep, ProofError, ProofExpr,

@@ -383,6 +383,8 @@ impl FlowState {
             NodeKind::Const(_)
             | NodeKind::Prim(_)
             | NodeKind::ParBool { .. }
+            | NodeKind::ParFork { .. }
+            | NodeKind::DagSchedule { .. }
             | NodeKind::Apply {
                 target: ApplyTarget::Direct(_),
             }

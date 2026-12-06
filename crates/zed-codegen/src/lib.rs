@@ -37,6 +37,8 @@ pub mod match_gen;
 mod match_plan;
 pub mod obj_emit;
 pub mod opt_summary;
+/// Native Cranelift JIT/AOT lowering and `R7-00` policy bridge for `ParFork` and `DagSchedule` (`R7-02b/par-fork-plan`).
+pub mod par_fork;
 mod proof_fold;
 pub mod proof_opts;
 mod proof_taint;
@@ -152,6 +154,9 @@ pub use obj_emit::{
     inspect_elf_summary, list_elf_symbols,
 };
 pub use opt_summary::{FuncOptSummary, summarize_func_opt_stats};
+pub use par_fork::{
+    ParForkTargetDecision, validate_module_par_fork_policy, validate_speculative_select_for_target,
+};
 pub use proof_opts::{ConstScalar, ModuleOptPlan, NodeOptInfo, OptStats, analyze_module_opts};
 pub use rt_archive::{
     RuntimeArchive, RuntimeArchiveCache, RuntimeArchiveConfig, archive_cache_key,

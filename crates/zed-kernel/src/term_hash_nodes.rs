@@ -448,25 +448,25 @@ fn enter_term_hash_gen_io(
                 }
             }
         }
-        Term::ParBool {
-            op,
-            full_scan,
-            operands,
-        } => {
-            h.write_tag(24);
-            h.write_tag(match op {
-                crate::term::ParBoolOp::And => 0,
-                crate::term::ParBoolOp::Or => 1,
-            });
-            h.write_bool(*full_scan);
-            h.write_u32(operands.len() as u32);
-            finish_term(tid, h, operands.len(), entry_depth, work);
-            for &operand in operands.iter().rev() {
-                work.push(TermWork::Enter(operand));
-            }
+        Term::ParBool { .. } | Term::ParFork { .. } | Term::DagSchedule { .. } => {
+            crate::eval_par_fork::hash_par_term(tid, term, h, entry_depth, interner, work);
         }
         _ => {}
     }
+}
+
+pub(crate) fn finish_term_pub(
+    tid: TermId,
+    h: Hasher,
+    child_count: usize,
+    entry_depth: usize,
+    work: &mut Vec<TermWork>,
+) {
+    finish_term(tid, h, child_count, entry_depth, work);
+}
+
+pub(crate) fn hash_sym_pub(h: &mut Hasher, sym: zed_intern::SymId, interner: Option<&Interner>) {
+    hash_sym(h, sym, interner);
 }
 
 fn finish_term(

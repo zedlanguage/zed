@@ -94,6 +94,42 @@ pub enum ParBoolOp {
     Or,
 }
 
+/// Join / cancellation semantics for [`Term::ParFork`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParForkJoinMode {
+    /// Evaluate every branch and return a tuple of results in branch order.
+    All,
+    /// Conjunction short-circuit on `false` (or failure atom).
+    CancelOnFalse,
+    /// Disjunction short-circuit on `true` (or failure atom).
+    CancelOnTrue,
+    /// Evaluate `branches[0]` (condition), then select arm `branches[1 + idx]`
+    /// while suppressing non-taken arm failures.
+    SpeculativeSelect,
+}
+
+impl ParForkJoinMode {
+    /// Returns the canonical hash tag byte.
+    #[must_use]
+    pub const fn to_tag(self) -> u8 {
+        match self {
+            Self::All => 0,
+            Self::CancelOnFalse => 1,
+            Self::CancelOnTrue => 2,
+            Self::SpeculativeSelect => 3,
+        }
+    }
+}
+
+/// One topologically ordered coarsened chunk in [`Term::DagSchedule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KernelDagChunk {
+    /// Binding symbol receiving this chunk's output value for downstream chunks.
+    pub bind: SymId,
+    /// Body term evaluated for this chunk.
+    pub body: TermId,
+}
+
 /// Port boundary operation for [`Term::Port`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PortOp {
@@ -338,6 +374,20 @@ pub enum Term {
         full_scan: bool,
         /// Ordered operand terms.
         operands: Vec<TermId>,
+    },
+    /// Work-stealing parallel fork oracle (`ParFork`, `R7-02b`).
+    ParFork {
+        /// Join / cancellation / speculative-select semantics.
+        join_mode: ParForkJoinMode,
+        /// Ordered branch terms (`[cond, arm0, arm1, ...]` for `SpeculativeSelect`).
+        branches: Vec<TermId>,
+    },
+    /// Partial-order DAG schedule oracle (`DagSchedule`, `R7-02b`).
+    DagSchedule {
+        /// Topologically ordered chunks binding intermediate results by symbol.
+        chunks: Vec<KernelDagChunk>,
+        /// Output binding symbols returned (single value when len == 1, else tuple).
+        outputs: Vec<SymId>,
     },
 }
 

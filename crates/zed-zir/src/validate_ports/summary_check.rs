@@ -115,15 +115,17 @@ impl ParametricSolver<'_> {
             .is_some_and(|sf| state_slot_type_mismatch(vt, &sf.ty))
     }
 
-    fn check_fn_state_transfer(
+    pub(super) fn check_fn_state_transfer(
         &self,
         rid: RegionId,
         nid: NodeId,
         src: ValueId,
         dst: ValueId,
     ) -> Result<(), ZirError> {
-        let sa = self.m.edge_fact(src).map(|f| &f.ty);
-        let sb = self.m.edge_fact(dst).map(|f| &f.ty);
+        let (sa, sb) = (
+            self.m.edge_fact(src).map(|f| &f.ty),
+            self.m.edge_fact(dst).map(|f| &f.ty),
+        );
         if (sa.is_some_and(fn_type_has_state) || sb.is_some_and(fn_type_has_state))
             && !sa
                 .zip(sb)
@@ -134,12 +136,18 @@ impl ParametricSolver<'_> {
         Ok(())
     }
 
-    fn is_bad_concrete_val(&self, v: ValueId) -> bool {
+    pub(super) fn is_bad_concrete_val(&self, v: ValueId) -> bool {
         !self.idx.is_lambda_capture_val(self.m, v)
             && self
                 .m
                 .edge_fact(v)
                 .is_some_and(|f| is_concrete_non_state(&f.ty))
+    }
+
+    pub(super) fn is_pair_state_err(&self, a: ValueId, b: ValueId) -> bool {
+        ((self.state[a.index()] || self.state[b.index()])
+            && (self.is_bad_concrete_val(a) || self.is_bad_concrete_val(b)))
+            || self.is_slot_ty_mismatch(a, b)
     }
 
     fn check_region_state_types(&self, scc_idx: usize, rid: RegionId) -> Result<(), ZirError> {
@@ -165,19 +173,10 @@ impl ParametricSolver<'_> {
                 self.check_load_param_state(rid, nid, reg, index, outs)
             }
             NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
-                let is_g = matches!(kind, NodeKind::Gamma { .. });
-                if is_g && ins.first().is_some_and(|&p| self.state[p.index()]) {
-                    return Err(port_err(rid, nid, ins[0], MSG_GAMMA_PRED));
-                }
-                let (brs, fwd) = if is_g {
-                    (self.m.gamma_branches(branches).unwrap_or(&[]), &ins[1..])
-                } else {
-                    (self.m.par_bool_branches(branches).unwrap_or(&[]), ins)
-                };
-                for &br in brs {
-                    self.check_child_state_types(rid, nid, br, fwd, outs, (0, 0, false))?;
-                }
-                Ok(())
+                self.check_branch_state_types(rid, nid, kind, branches, ins, outs)
+            }
+            NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+                self.check_par_or_dag_state_types(rid, nid, kind, ins, outs)
             }
             NodeKind::Theta { body } => {
                 let breg = &self.m.regions.as_slice()[body.index()];
@@ -208,27 +207,49 @@ impl ParametricSolver<'_> {
                 body, param_count, ..
             } => {
                 let breg = &self.m.regions.as_slice()[body.index()];
-                for (&cap, &pv) in ins
-                    .iter()
-                    .zip(breg.params.iter().skip(param_count as usize))
-                {
+                for (&cap, &pv) in ins.iter().zip(&breg.params[param_count as usize..]) {
                     self.check_fn_state_transfer(rid, nid, cap, pv)?;
                 }
                 Ok(())
             }
             NodeKind::Prim(_) | NodeKind::PortCall { .. } | NodeKind::Const(_) => {
-                let bad = ins.iter().chain(outs).find(|&&v| {
-                    self.m
+                for &v in ins.iter().chain(outs) {
+                    if self
+                        .m
                         .edge_fact(v)
                         .is_some_and(|f| fn_type_has_state(&f.ty))
-                });
-                bad.map_or(Ok(()), |&v| Err(port_err(rid, nid, v, MSG_ESC_LAM_SIG)))
+                    {
+                        return Err(port_err(rid, nid, v, MSG_ESC_LAM_SIG));
+                    }
+                }
+                Ok(())
             }
             NodeKind::Apply { target } => {
                 self.check_apply_state_types(scc_idx, rid, nid, target, ins, outs)
             }
             NodeKind::Return => Ok(()),
         }
+    }
+
+    fn check_branch_state_types(
+        &self,
+        rid: RegionId,
+        nid: NodeId,
+        kind: NodeKind,
+        branches: crate::IdSpan,
+        ins: &[ValueId],
+        outs: &[ValueId],
+    ) -> Result<(), ZirError> {
+        if matches!(kind, NodeKind::Gamma { .. })
+            && ins.first().is_some_and(|&p| self.state[p.index()])
+        {
+            return Err(port_err(rid, nid, ins[0], MSG_GAMMA_PRED));
+        }
+        let fwd = crate::par_fork_io::par_node_fwd_inputs(kind, ins);
+        for &br in self.m.gamma_branches(branches).unwrap_or(&[]) {
+            self.check_child_state_types(rid, nid, br, fwd, outs, (0, 0, false))?;
+        }
+        Ok(())
     }
 
     fn check_load_param_state(
@@ -242,11 +263,7 @@ impl ParametricSolver<'_> {
         let Some((&pv, &ov)) = reg.params.get(index as usize).zip(outs.first()) else {
             return Ok(());
         };
-        let bad = ((self.state[pv.index()] || self.state[ov.index()])
-            && (self.is_bad_concrete_val(pv) || self.is_bad_concrete_val(ov)))
-            || self.is_slot_ty_mismatch(pv, ov)
-            || self.is_slot_ty_mismatch(ov, pv);
-        if bad {
+        if self.is_pair_state_err(pv, ov) || self.is_slot_ty_mismatch(ov, pv) {
             return Err(port_err(rid, nid, ov, MSG_BAD_OUT));
         }
         self.check_fn_state_transfer(rid, nid, pv, ov)
@@ -272,11 +289,7 @@ impl ParametricSolver<'_> {
                         .m
                         .edge_fact(pv)
                         .is_some_and(|f| f.ty == ZirType::Unknown);
-                if !skip_theta_unit
-                    && (((self.state[fv.index()] || self.state[pv.index()])
-                        && (self.is_bad_concrete_val(fv) || self.is_bad_concrete_val(pv)))
-                        || self.is_slot_ty_mismatch(fv, pv))
-                {
+                if !skip_theta_unit && self.is_pair_state_err(fv, pv) {
                     return Err(port_err(rid, nid, fv, MSG_BAD_IN));
                 }
             }
@@ -284,20 +297,14 @@ impl ParametricSolver<'_> {
         for (j, &rv) in creg.results.get(r_off..).unwrap_or(&[]).iter().enumerate() {
             if let Some(&ov) = outs.get(j) {
                 self.check_fn_state_transfer(rid, nid, rv, ov)?;
-                if ((self.state[rv.index()] || self.state[ov.index()])
-                    && (self.is_bad_concrete_val(rv) || self.is_bad_concrete_val(ov)))
-                    || self.is_slot_ty_mismatch(rv, ov)
-                {
+                if self.is_pair_state_err(rv, ov) {
                     let bad = if self.is_bad_concrete_val(ov) { ov } else { rv };
                     return Err(port_err(rid, nid, bad, MSG_BAD_OUT));
                 }
             }
             if back && let Some(&pv) = creg.params.get(j) {
                 self.check_fn_state_transfer(rid, nid, rv, pv)?;
-                if ((self.state[rv.index()] || self.state[pv.index()])
-                    && (self.is_bad_concrete_val(rv) || self.is_bad_concrete_val(pv)))
-                    || self.is_slot_ty_mismatch(rv, pv)
-                {
+                if self.is_pair_state_err(rv, pv) {
                     return Err(port_err(rid, nid, rv, MSG_BAD_OUT));
                 }
             }
@@ -367,19 +374,13 @@ impl ParametricSolver<'_> {
             .zip(creg.params.iter().take(cinfo.call_param_count))
         {
             self.check_fn_state_transfer(rid, nid, arg, pv)?;
-            if ((self.state[arg.index()] || self.state[pv.index()])
-                && (self.is_bad_concrete_val(arg) || self.is_bad_concrete_val(pv)))
-                || self.is_slot_ty_mismatch(arg, pv)
-            {
+            if self.is_pair_state_err(arg, pv) {
                 return Err(port_err(rid, nid, arg, MSG_BAD_IN));
             }
         }
         for (&rv, &ov) in creg.results.iter().take(cinfo.result_count).zip(outs) {
             self.check_fn_state_transfer(rid, nid, rv, ov)?;
-            if ((self.state[rv.index()] || self.state[ov.index()])
-                && (self.is_bad_concrete_val(rv) || self.is_bad_concrete_val(ov)))
-                || self.is_slot_ty_mismatch(rv, ov)
-            {
+            if self.is_pair_state_err(rv, ov) {
                 let bad = if self.is_bad_concrete_val(ov) { ov } else { rv };
                 return Err(port_err(rid, nid, bad, MSG_BAD_OUT));
             }

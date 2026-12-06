@@ -19,11 +19,13 @@ pub(crate) use super::builder::{VerifyCloneScratch, VerifyEmitter};
 pub(crate) fn collect_kind_children(module: &ZirModule, kind: NodeKind, out: &mut Vec<RegionId>) {
     match kind {
         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => out.push(body),
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             out.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
-        }
-        NodeKind::ParBool { branches, .. } => {
-            out.extend_from_slice(module.par_bool_branches(branches).unwrap_or(&[]));
         }
         NodeKind::ElseHandle {
             body,

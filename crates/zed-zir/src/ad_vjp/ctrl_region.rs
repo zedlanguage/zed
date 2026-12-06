@@ -296,19 +296,7 @@ fn run_forward_one(
             let pv = st.builder.emit_load_param(fwd.dst_rid, index, fact, span);
             fwd.record_primal(st, orig_out, pv);
         }
-        NodeKind::Prim(op) => {
-            validate_prim_supported(nid, op)?;
-            let [orig_out] = st.builder.expect_n(outputs, nid, "Prim expects 1 output");
-            let mut fact = st
-                .src
-                .edge_fact(orig_out)
-                .cloned()
-                .unwrap_or_else(EdgeFact::unknown);
-            fact.ty = vjp_primal_zir_type(&fact.ty, st.slice_has_kinks, nd);
-            let p_in: Vec<ValueId> = inputs.iter().map(|&v| fwd.primal(v)).collect();
-            let pv = st.builder.emit_prim(fwd.dst_rid, op, &p_in, fact, span);
-            fwd.record_primal(st, orig_out, pv);
-        }
+        NodeKind::Prim(op) => fwd_prim_node(st, fwd, nid, op, inputs, outputs, nd, span)?,
         NodeKind::Apply { target } => fwd_apply(st, fwd, nid, target, inputs, outputs, span)?,
         NodeKind::Lambda {
             body, param_count, ..
@@ -334,8 +322,37 @@ fn run_forward_one(
         } => {
             fwd_else_handle(st, fwd, nid, body, arms, default_arm, inputs, outputs, span);
         }
-        NodeKind::ParBool { .. } | NodeKind::PortCall { .. } | NodeKind::Return => {}
+        NodeKind::ParBool { .. }
+        | NodeKind::ParFork { .. }
+        | NodeKind::DagSchedule { .. }
+        | NodeKind::PortCall { .. }
+        | NodeKind::Return => {}
     }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments, reason = "single-prim forward emission")]
+fn fwd_prim_node(
+    st: &mut VjpState<'_>,
+    fwd: &mut FwdRegionState,
+    nid: NodeId,
+    op: crate::ir::PrimOp,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+    nd: Option<zed_intern::SymId>,
+    span: Span,
+) -> Result<(), VjpError> {
+    validate_prim_supported(nid, op)?;
+    let [orig_out] = st.builder.expect_n(outputs, nid, "Prim expects 1 output");
+    let mut fact = st
+        .src
+        .edge_fact(orig_out)
+        .cloned()
+        .unwrap_or_else(EdgeFact::unknown);
+    fact.ty = vjp_primal_zir_type(&fact.ty, st.slice_has_kinks, nd);
+    let p_in: Vec<ValueId> = inputs.iter().map(|&v| fwd.primal(v)).collect();
+    let pv = st.builder.emit_prim(fwd.dst_rid, op, &p_in, fact, span);
+    fwd.record_primal(st, orig_out, pv);
     Ok(())
 }
 
@@ -368,6 +385,8 @@ fn run_reverse_node(
         NodeKind::Const(_)
         | NodeKind::Lambda { .. }
         | NodeKind::ParBool { .. }
+        | NodeKind::ParFork { .. }
+        | NodeKind::DagSchedule { .. }
         | NodeKind::PortCall { .. }
         | NodeKind::Return => Ok(()),
         NodeKind::LoadParam { index } => {

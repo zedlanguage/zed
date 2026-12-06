@@ -373,12 +373,13 @@ fn node_is_fuse_safe(
                 false
             }
         }
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             child_stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
-            true
-        }
-        NodeKind::ParBool { branches, .. } => {
-            child_stack.extend_from_slice(module.par_bool_branches(branches).unwrap_or(&[]));
             true
         }
         NodeKind::ElseHandle { .. } => {

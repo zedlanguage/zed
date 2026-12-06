@@ -11,6 +11,7 @@ use zed_ds::{DenseMap, DiGraphBuilder, Id, NodeId as DsNodeId};
 use crate::ir::{
     ApplyTarget, FuncId, NodeId, NodeKind, PortOp, PrimOp, RegionId, ValueId, ZirModule,
 };
+use crate::par_fork_io::{try_for_each_par_boundary_val, try_for_each_par_or_dag_io_edge};
 use crate::share::{FuncShareSummary, ShareError, ShareMode, SharePlan, ShareRoots};
 use crate::share_graph::{RegionShareMeta, build_region_share_meta, crosses_parallel_boundary};
 use crate::share_lift::emit_lambda_nesting_edges;
@@ -82,13 +83,7 @@ impl<'a> ShareSolver<'a> {
             self.seed(v);
         }
         for (fid, func) in self.module.funcs.iter_enumerated() {
-            if self
-                .meta
-                .func_is_parallel_entry
-                .get(fid.index())
-                .copied()
-                .unwrap_or(false)
-            {
+            if self.meta.func_is_parallel_entry.get(fid.index()) == Some(&true) {
                 self.seed_region_boundary(func.body);
             }
         }
@@ -96,10 +91,9 @@ impl<'a> ShareSolver<'a> {
             self.seed_region_boundary(rid);
         }
         for &nid in &self.roots.parallel_nodes {
-            for &v in self.module.node_inputs(nid).unwrap_or(&[]) {
-                self.seed(v);
-            }
-            for &v in self.module.node_outputs(nid).unwrap_or(&[]) {
+            let ins = self.module.node_inputs(nid).unwrap_or(&[]);
+            let outs = self.module.node_outputs(nid).unwrap_or(&[]);
+            for &v in ins.iter().chain(outs) {
                 self.seed(v);
             }
         }
@@ -185,7 +179,26 @@ impl<'a> ShareSolver<'a> {
                 full_scan,
                 branches,
                 ..
-            } => self.wire_par_bool(full_scan, branches, inputs, outputs),
+            } => {
+                if !full_scan {
+                    for &v in inputs.iter().chain(outputs) {
+                        self.seed(v);
+                    }
+                }
+                self.wire_branch_io(branches, inputs, outputs);
+            }
+            NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+                let _ =
+                    try_for_each_par_boundary_val(self.module, kind, inputs, outputs, |v, _| {
+                        self.seed(v);
+                        Ok::<(), ()>(())
+                    });
+                let _ =
+                    try_for_each_par_or_dag_io_edge(self.module, kind, inputs, outputs, |a, b| {
+                        self.link_bi(a, b);
+                        Ok::<(), ()>(())
+                    });
+            }
             NodeKind::Theta { body } => self.wire_theta(body, inputs, outputs),
             NodeKind::ElseHandle {
                 body,
@@ -275,21 +288,6 @@ impl<'a> ShareSolver<'a> {
             }
         }
         self.wire_branch_io(branches, inputs.get(1..).unwrap_or(&[]), outputs);
-    }
-
-    fn wire_par_bool(
-        &mut self,
-        full_scan: bool,
-        branches: crate::ir::IdSpan,
-        inputs: &[ValueId],
-        outputs: &[ValueId],
-    ) {
-        if !full_scan {
-            for &v in inputs.iter().chain(outputs) {
-                self.seed(v);
-            }
-        }
-        self.wire_branch_io(branches, inputs, outputs);
     }
 
     fn wire_branch_io(
@@ -393,21 +391,13 @@ impl<'a> ShareSolver<'a> {
             return;
         }
         match op {
-            PortOp::Read => {
-                if let Some(&v) = outputs.first() {
-                    self.seed(v);
-                }
-            }
-            PortOp::Push => {
-                if let Some(&v) = inputs.get(1) {
-                    self.seed(v);
-                }
-            }
-            PortOp::Sync => {
-                for &v in inputs.iter().skip(1).chain(outputs.iter().skip(1)) {
-                    self.seed(v);
-                }
-            }
+            PortOp::Read => outputs.first().into_iter().for_each(|&v| self.seed(v)),
+            PortOp::Push => inputs.get(1).into_iter().for_each(|&v| self.seed(v)),
+            PortOp::Sync => inputs
+                .iter()
+                .skip(1)
+                .chain(outputs.iter().skip(1))
+                .for_each(|&v| self.seed(v)),
         }
     }
 
@@ -447,8 +437,9 @@ pub(crate) fn else_handler_regions(
     arms: crate::ir::IdSpan,
     default_arm: Option<RegionId>,
 ) -> Vec<RegionId> {
-    let arm_slice = module.else_arms(arms).unwrap_or(&[]);
-    arm_slice
+    module
+        .else_arms(arms)
+        .unwrap_or(&[])
         .iter()
         .map(|a| a.handler)
         .chain(default_arm)
@@ -462,26 +453,30 @@ fn materialize_plan(
     modes: &[ShareMode],
 ) -> SharePlan {
     let mut value_modes = DenseMap::with_capacity(module.values.len());
-    for (idx, &mode) in modes.iter().enumerate() {
-        value_modes.insert(ValueId(u32::try_from(idx).unwrap_or(u32::MAX)), mode);
+    for (idx, &m) in modes.iter().enumerate() {
+        value_modes.insert(ValueId(idx as u32), m);
     }
     let mut func_summaries = DenseMap::with_capacity(module.funcs.len());
     for &fid in meta.call_scc_order.iter().flatten() {
-        if let Some(func) = module.funcs.get(fid)
-            && let Some(breg) = module.regions.get(func.body)
+        if let Some(breg) = module
+            .funcs
+            .get(fid)
+            .and_then(|f| module.regions.get(f.body))
         {
-            let summary = FuncShareSummary {
-                param_modes: breg.params.iter().map(|v| modes[v.index()]).collect(),
-                result_modes: breg.results.iter().map(|v| modes[v.index()]).collect(),
-                may_run_in_parallel: meta.func_parallel[fid.index()],
-                call_scc: meta.func_scc[fid.index()],
-            };
-            func_summaries.insert(fid, summary);
+            func_summaries.insert(
+                fid,
+                FuncShareSummary {
+                    param_modes: breg.params.iter().map(|v| modes[v.index()]).collect(),
+                    result_modes: breg.results.iter().map(|v| modes[v.index()]).collect(),
+                    may_run_in_parallel: meta.func_parallel[fid.index()],
+                    call_scc: meta.func_scc[fid.index()],
+                },
+            );
         }
     }
     let mut region_parallel = DenseMap::with_capacity(module.regions.len());
     for (idx, &par) in meta.region_parallel.iter().enumerate() {
-        region_parallel.insert(RegionId(u32::try_from(idx).unwrap_or(u32::MAX)), par);
+        region_parallel.insert(RegionId(idx as u32), par);
     }
     let promote_to_atomic = collect_required_promote_sites(module, roots, meta, modes);
     let mut plan = SharePlan {

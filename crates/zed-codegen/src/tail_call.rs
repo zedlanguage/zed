@@ -96,11 +96,13 @@ fn count_contified_per_func(zir: &ZirModule, plan: &ContifyPlan) -> Vec<usize> {
                 }
                 if let Some(node) = zir.nodes.get(nid) {
                     match node.kind {
-                        NodeKind::Gamma { branches } => {
+                        NodeKind::Gamma { branches }
+                        | NodeKind::ParBool { branches, .. }
+                        | NodeKind::ParFork { branches, .. }
+                        | NodeKind::DagSchedule {
+                            chunks: branches, ..
+                        } => {
                             stack.extend_from_slice(zir.gamma_branches(branches).unwrap_or(&[]));
-                        }
-                        NodeKind::ParBool { branches, .. } => {
-                            stack.extend_from_slice(zir.par_bool_branches(branches).unwrap_or(&[]));
                         }
                         NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => {
                             stack.push(body);
@@ -458,8 +460,12 @@ fn region_has_non_tail_calls_inner(
                         let chosen = nopt.static_gamma_branch.and_then(|c| brs.get(c));
                         stack.extend_from_slice(chosen.map_or(brs, std::slice::from_ref));
                     }
-                    NodeKind::ParBool { branches, .. } => {
-                        let Some(brs) = zir.par_bool_branches(branches) else {
+                    NodeKind::ParBool { branches, .. }
+                    | NodeKind::ParFork { branches, .. }
+                    | NodeKind::DagSchedule {
+                        chunks: branches, ..
+                    } => {
+                        let Some(brs) = zir.gamma_branches(branches) else {
                             return true;
                         };
                         stack.extend_from_slice(brs);

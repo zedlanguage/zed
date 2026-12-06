@@ -46,6 +46,22 @@ impl VerifyCtx<'_> {
                 branches,
                 ..
             } => self.verify_par_bool(nid, rid, full_scan, branches, inputs, outputs),
+            NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+                crate::par_fork_io::try_for_each_par_boundary_val(
+                    self.module,
+                    kind,
+                    inputs,
+                    outputs,
+                    |v, role| self.require_shared(rid, Some(nid), v, role),
+                )?;
+                crate::par_fork_io::try_for_each_par_or_dag_io_edge(
+                    self.module,
+                    kind,
+                    inputs,
+                    outputs,
+                    |a, b| self.require_ctrl_eq(nid, rid, a, b),
+                )
+            }
             NodeKind::Theta { body } => self.verify_theta(nid, rid, body, inputs, outputs),
             NodeKind::ElseHandle {
                 body,

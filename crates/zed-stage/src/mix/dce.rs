@@ -11,11 +11,12 @@
 use zed_ds::Id;
 use zed_span::Span;
 use zed_zir::{
-    EdgeFact, ElseArm, ModuleBuilder, NodeId, NodeKind, ParBoolOp, RegionId, RegionKind, ValueId,
-    ZirError, ZirModule,
+    EdgeFact, ElseArm, ModuleBuilder, NodeId, NodeKind, RegionId, RegionKind, ValueId, ZirError,
+    ZirModule,
 };
 
 use crate::mix::dce_live::compute_live_nodes;
+use crate::mix::dce_par::ParDcePayload;
 use crate::residual_topo::param_specs_for;
 
 /// Compacts unreachable pure leaf nodes out of `module` in `O(V + E)` time.
@@ -75,18 +76,13 @@ enum StructuredPayload {
         default_arm: Option<RegionId>,
         fwd: Vec<ValueId>,
     },
-    ParBool {
-        op: ParBoolOp,
-        full_scan: bool,
-        fwd: Vec<ValueId>,
-        branches: Vec<RegionId>,
-    },
+    ParOrDag(ParDcePayload),
 }
 
-struct Compactor<'a> {
-    src: &'a ZirModule,
+pub(super) struct Compactor<'a> {
+    pub(super) src: &'a ZirModule,
     live: &'a [bool],
-    builder: ModuleBuilder,
+    pub(super) builder: ModuleBuilder,
     val_map: Vec<Option<ValueId>>,
     stack: Vec<CompactWork>,
     first_err: Option<ZirError>,
@@ -135,7 +131,7 @@ fn rebuild_live_module(src: &ZirModule, live: &[bool]) -> Result<ZirModule, ZirE
 }
 
 impl Compactor<'_> {
-    fn track<T>(&mut self, res: Result<T, ZirError>, fallback: T) -> T {
+    pub(super) fn track<T>(&mut self, res: Result<T, ZirError>, fallback: T) -> T {
         match res {
             Ok(v) => v,
             Err(e) => {
@@ -263,13 +259,18 @@ impl Compactor<'_> {
                 let res = self.builder.emit_return(dst, &ins, span);
                 let _ = self.track(res, NodeId(0));
             }
-            _ => self.enter_structured(dst, node.kind, ins, old_outs, out_facts, span),
+            _ => self.enter_structured(dst, nid, node.kind, ins, old_outs, out_facts, span),
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "queues structured RVSDG node child regions and finish frame"
+    )]
     fn enter_structured(
         &mut self,
         dst: RegionId,
+        orig_nid: NodeId,
         kind: NodeKind,
         ins: Vec<ValueId>,
         old_outs: &[ValueId],
@@ -315,11 +316,13 @@ impl Compactor<'_> {
                 arms,
                 default_arm,
             } => self.build_else_payload(body, arms, default_arm, ins, &mut children),
-            NodeKind::ParBool {
-                op,
-                full_scan,
-                branches,
-            } => self.build_par_bool_payload(op, full_scan, branches, ins, &mut children),
+            NodeKind::ParBool { .. } | NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+                let Some(p) = self.build_par_or_dag_payload(orig_nid, kind, ins, &mut children)
+                else {
+                    return;
+                };
+                StructuredPayload::ParOrDag(p)
+            }
             _ => return,
         };
         self.stack.push(CompactWork::FinishStructured {
@@ -338,7 +341,7 @@ impl Compactor<'_> {
         }
     }
 
-    fn map_branch_regions(
+    pub(super) fn map_branch_regions(
         &mut self,
         kind: RegionKind,
         old_brs: &[RegionId],
@@ -351,24 +354,6 @@ impl Compactor<'_> {
             children.push((obr, nbr));
         }
         new_brs
-    }
-
-    fn build_par_bool_payload(
-        &mut self,
-        op: ParBoolOp,
-        full_scan: bool,
-        branches: zed_zir::IdSpan,
-        ins: Vec<ValueId>,
-        children: &mut Vec<(RegionId, RegionId)>,
-    ) -> StructuredPayload {
-        let old_brs = self.src.par_bool_branches(branches).unwrap_or(&[]);
-        let new_brs = self.map_branch_regions(RegionKind::ParBoolBranch, old_brs, children);
-        StructuredPayload::ParBool {
-            op,
-            full_scan,
-            fwd: ins,
-            branches: new_brs,
-        }
     }
 
     fn build_else_payload(
@@ -461,22 +446,8 @@ impl Compactor<'_> {
                 );
                 self.track(res, (NodeId(0), Vec::new())).1
             }
-            StructuredPayload::ParBool {
-                op,
-                full_scan,
-                fwd,
-                branches,
-            } => {
-                let res = self.builder.emit_par_bool(
-                    dst,
-                    op,
-                    full_scan,
-                    &fwd,
-                    &branches,
-                    out_facts[0].clone(),
-                    span,
-                );
-                vec![self.track(res, (NodeId(0), ValueId(0))).1]
+            StructuredPayload::ParOrDag(payload) => {
+                self.finish_par_payload(dst, payload, out_facts, span)
             }
         };
         self.bind_params(old_outs, &outs);

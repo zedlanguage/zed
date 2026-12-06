@@ -101,6 +101,8 @@ impl EvalSession<'_, '_> {
             Frame::LatticeJoin(st) => {
                 break_to_frame_result(self.step_lattice_join(*st, val, frames))
             }
+            f @ Frame::ParFork { .. } => self.apply_par_fork_frame(f, val, frames),
+            f @ Frame::DagSchedule { .. } => self.apply_dag_schedule_frame(f, val, frames),
             other => self.step_apply_generator_frame(other, val, frames),
         }
     }

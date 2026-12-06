@@ -99,7 +99,9 @@ pub(crate) fn collect_term_children(term: &Term, out: &mut Vec<TermId>) {
         | Term::KeyPath(xs)
         | Term::Atom { payload: xs, .. }
         | Term::Prim { args: xs, .. }
-        | Term::ParBool { operands: xs, .. } => out.extend_from_slice(xs),
+        | Term::ParBool { operands: xs, .. }
+        | Term::ParFork { branches: xs, .. } => out.extend_from_slice(xs),
+        Term::DagSchedule { chunks, .. } => out.extend(chunks.iter().map(|c| c.body)),
         Term::Record(fields) => out.extend(fields.iter().map(|&(_, v)| v)),
         Term::RecordWith { target, updates } => {
             out.push(*target);
@@ -244,6 +246,18 @@ fn combine_term_fvs(term: &Term, memo: &FastHashMap<TermId, BTreeSet<SymId>>) ->
                 pat_syms.clear();
                 collect_pattern_bindings(&arm.pattern, &mut pat_syms);
                 union_fv(&mut out, memo, arm.body, &pat_syms);
+            }
+        }
+        Term::DagSchedule { chunks, outputs } => {
+            let mut bound = Vec::with_capacity(chunks.len());
+            for ch in chunks {
+                union_fv(&mut out, memo, ch.body, &bound);
+                bound.push(ch.bind);
+            }
+            for &sym in outputs {
+                if !bound.contains(&sym) {
+                    out.insert(sym);
+                }
             }
         }
         other => combine_gen_term_fvs(other, memo, &mut out),

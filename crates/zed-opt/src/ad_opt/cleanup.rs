@@ -98,7 +98,12 @@ fn regions_postorder(src: &ZirModule) -> Vec<RegionId> {
                 continue;
             };
             match kind {
-                NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+                NodeKind::Gamma { branches }
+                | NodeKind::ParBool { branches, .. }
+                | NodeKind::ParFork { branches, .. }
+                | NodeKind::DagSchedule {
+                    chunks: branches, ..
+                } => {
                     for &br in src.gamma_branches(branches).unwrap_or(&[]) {
                         stack.push((br, false));
                     }

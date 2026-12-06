@@ -73,13 +73,13 @@ fn push_hash_deps(
         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => {
             push_region_result_producers(module, body, visited, stack);
         }
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             for &br in module.gamma_branches(branches).unwrap_or_default() {
-                push_region_result_producers(module, br, visited, stack);
-            }
-        }
-        NodeKind::ParBool { branches, .. } => {
-            for &br in module.par_bool_branches(branches).unwrap_or_default() {
                 push_region_result_producers(module, br, visited, stack);
             }
         }
@@ -258,6 +258,50 @@ fn hash_structured_kind(
             h.write_u32(brs.len() as u32);
             for &br in brs {
                 hash_region_results(h, module, digests, br);
+            }
+        }
+        NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+            hash_par_fork_or_dag_kind(h, module, digests, kind);
+        }
+        _ => {}
+    }
+}
+
+fn hash_par_fork_or_dag_kind(
+    h: &mut Hasher,
+    module: &ZirModule,
+    digests: &[Digest],
+    kind: NodeKind,
+) {
+    match kind {
+        NodeKind::ParFork {
+            join_mode,
+            fork_mode,
+            spec_arm_mask,
+            branches,
+        } => {
+            h.write_tag(0x0C);
+            h.write_u8(join_mode.to_tag());
+            h.write_u8(fork_mode.to_tag());
+            h.write_u32(spec_arm_mask);
+            let brs = module.par_fork_branches(branches).unwrap_or_default();
+            h.write_u32(brs.len() as u32);
+            for &br in brs {
+                hash_region_results(h, module, digests, br);
+            }
+        }
+        NodeKind::DagSchedule {
+            fork_mode,
+            chunks,
+            schedule_idx,
+        } => {
+            h.write_tag(0x0D);
+            h.write_u8(fork_mode.to_tag());
+            h.write_u32(schedule_idx);
+            let chs = module.dag_schedule_chunks(chunks).unwrap_or_default();
+            h.write_u32(chs.len() as u32);
+            for &ch in chs {
+                hash_region_results(h, module, digests, ch);
             }
         }
         _ => {}

@@ -16,11 +16,11 @@ use crate::error::ZirError;
 use crate::ir::{ApplyTarget, IdSpan, NodeId, NodeKind, RegionId, ValueId, ZirModule};
 
 #[derive(Default)]
-struct RegionAccum {
-    consumed_fixed: FastHashSet<LinearToken>,
-    returned_fixed: FastHashSet<LinearToken>,
-    consumed_poly: FastHashSet<LinearToken>,
-    returned_poly: FastHashSet<LinearToken>,
+pub(super) struct RegionAccum {
+    pub(super) consumed_fixed: FastHashSet<LinearToken>,
+    pub(super) returned_fixed: FastHashSet<LinearToken>,
+    pub(super) consumed_poly: FastHashSet<LinearToken>,
+    pub(super) returned_poly: FastHashSet<LinearToken>,
 }
 
 #[expect(
@@ -72,7 +72,7 @@ pub(super) fn summarize_region(
     Ok(RegionStateSummary { fixed, poly })
 }
 
-fn child_used_owned(
+pub(super) fn child_used_owned(
     c: LinCtx<'_>,
     s: TokenSummary,
     include_ret: bool,
@@ -101,7 +101,7 @@ fn child_used_owned(
     Ok(used)
 }
 
-fn child_used_poly_owned(
+pub(super) fn child_used_poly_owned(
     c: LinCtx<'_>,
     s: TokenSummary,
     include_ret: bool,
@@ -173,49 +173,28 @@ fn check_node_linearity(
             c.consume(&mut acc.consumed_fixed, tok, ins[0], msg)?;
             check_no_prim_state(c, &ins[1..], poly_viols)?;
         }
-        NodeKind::Apply { target } => {
-            let args = if matches!(target, ApplyTarget::Indirect) {
-                ins.get(1..).unwrap_or(&[])
-            } else {
-                ins
-            };
-            for &v in args {
-                if state[v.index()] {
-                    c.consume(
-                        &mut acc.consumed_fixed,
-                        LinearToken::Val(canon_val(m, v)),
-                        v,
-                        MSG_FORK,
-                    )?;
-                } else if c.val_poly[v.index()] != u32::MAX {
-                    c.consume_poly(&mut acc.consumed_poly, poly_viols, v, MSG_FORK);
-                }
-            }
-            if let Some(callee_cid) = c.idx.resolve_apply_callable(m, target, ins) {
-                let err_v = ins.first().copied().unwrap_or(ValueId(u32::MAX));
-                let minted = &c.summaries[callee_cid].root_minted_ports;
-                if minted.len() > 1 {
-                    return Err(c.err(err_v, MSG_ROOT_MULTI));
-                }
-                for &port in minted {
-                    c.consume(
-                        &mut acc.consumed_fixed,
-                        LinearToken::RootPort(port),
-                        err_v,
-                        MSG_ROOT_DUP,
-                    )?;
-                }
-            }
-        }
+        NodeKind::Apply { target } => check_apply_lin(c, target, ins, acc, poly_viols)?,
         NodeKind::Gamma { branches } => check_gamma_lin(c, sums, branches, ins, acc, poly_viols)?,
         NodeKind::ParBool { branches, .. } => {
-            for &br in m.par_bool_branches(branches).unwrap_or(&[]) {
-                let sub = std::mem::take(&mut sums[br.index()]);
-                let used_f = child_used_owned(c, sub.fixed, true, ins, 0)?;
-                let used_p = child_used_poly_owned(c, sub.poly, true, ins, 0, poly_viols);
-                c.consume_all(&mut acc.consumed_fixed, used_f, MSG_FORK)?;
-                c.consume_poly_all(&mut acc.consumed_poly, used_p, poly_viols, MSG_FORK);
-            }
+            check_par_bool_lin(c, sums, branches, ins, acc, poly_viols)?
+        }
+        kind @ NodeKind::ParFork {
+            join_mode,
+            branches,
+            ..
+        } => super::par_fork::check_par_fork_lin(
+            c, sums, kind, join_mode, branches, ins, acc, poly_viols,
+        )?,
+        kind @ NodeKind::DagSchedule { schedule_idx, .. } => {
+            super::par_fork::check_dag_schedule_lin(
+                c,
+                sums,
+                kind,
+                schedule_idx,
+                ins,
+                acc,
+                poly_viols,
+            )?
         }
         NodeKind::ElseHandle {
             body,
@@ -229,6 +208,67 @@ fn check_node_linearity(
         NodeKind::Prim(_) => check_no_prim_state(c, ins, poly_viols)?,
         NodeKind::Return => check_exit_values(c, ins, acc, poly_viols)?,
         NodeKind::Const(_) | NodeKind::LoadParam { .. } => {}
+    }
+    Ok(())
+}
+
+fn check_apply_lin(
+    c: LinCtx<'_>,
+    target: ApplyTarget,
+    ins: &[ValueId],
+    acc: &mut RegionAccum,
+    poly_viols: &mut [Option<PortViolation>],
+) -> Result<(), ZirError> {
+    let (m, state) = (c.m, c.state);
+    let args = if matches!(target, ApplyTarget::Indirect) {
+        ins.get(1..).unwrap_or(&[])
+    } else {
+        ins
+    };
+    for &v in args {
+        if state[v.index()] {
+            c.consume(
+                &mut acc.consumed_fixed,
+                LinearToken::Val(canon_val(m, v)),
+                v,
+                MSG_FORK,
+            )?;
+        } else if c.val_poly[v.index()] != u32::MAX {
+            c.consume_poly(&mut acc.consumed_poly, poly_viols, v, MSG_FORK);
+        }
+    }
+    if let Some(callee_cid) = c.idx.resolve_apply_callable(m, target, ins) {
+        let err_v = ins.first().copied().unwrap_or(ValueId(u32::MAX));
+        let minted = &c.summaries[callee_cid].root_minted_ports;
+        if minted.len() > 1 {
+            return Err(c.err(err_v, MSG_ROOT_MULTI));
+        }
+        for &port in minted {
+            c.consume(
+                &mut acc.consumed_fixed,
+                LinearToken::RootPort(port),
+                err_v,
+                MSG_ROOT_DUP,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn check_par_bool_lin(
+    c: LinCtx<'_>,
+    sums: &mut [RegionStateSummary],
+    branches: IdSpan,
+    ins: &[ValueId],
+    acc: &mut RegionAccum,
+    poly_viols: &mut [Option<PortViolation>],
+) -> Result<(), ZirError> {
+    for &br in c.m.gamma_branches(branches).unwrap_or(&[]) {
+        let sub = std::mem::take(&mut sums[br.index()]);
+        let uf = child_used_owned(c, sub.fixed, true, ins, 0)?;
+        let up = child_used_poly_owned(c, sub.poly, true, ins, 0, poly_viols);
+        c.consume_all(&mut acc.consumed_fixed, uf, MSG_FORK)?;
+        c.consume_poly_all(&mut acc.consumed_poly, up, poly_viols, MSG_FORK);
     }
     Ok(())
 }

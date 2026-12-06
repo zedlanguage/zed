@@ -188,8 +188,10 @@ fn check_child_param_order(
         Ok(())
     };
     match kind {
-        NodeKind::Gamma { branches } => {
-            let fwd = inputs.get(1..).unwrap_or(&[]);
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. } => {
+            let fwd = crate::par_fork_io::par_node_fwd_inputs(kind, inputs);
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
                 check_slice(br, fwd, 0)?;
             }
@@ -238,7 +240,12 @@ fn max_child_result_rank(
         Ok(())
     };
     match kind {
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             if let Some(brs) = module.gamma_branches(branches) {
                 for &br in brs {
                     absorb_region(br)?;
@@ -356,6 +363,7 @@ pub(crate) fn check_attached_plans(
             detail: e.to_string(),
         })?;
     }
+    crate::par_fork_validate::check_par_fork_and_dag_plans(module, rank_by_val)?;
     Ok(())
 }
 

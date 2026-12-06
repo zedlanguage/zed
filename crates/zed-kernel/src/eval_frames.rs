@@ -10,8 +10,8 @@ use crate::eval::{EvalOutcome, EvalSession, FoldOpEval, FrameResult, StepTarget}
 use crate::eval_fold_trampoline::{FoldFlatState, FoldNestedState};
 use crate::eval_trampoline::{CursorPredState, GroupStepState, LatticeFixState};
 use crate::term::{
-    DiscardMode, FixKind, FoldOp, FoldPolicy, GuardPos, MatchArm, ParBoolOp, Pattern, Prim,
-    ReindexWitness, Term, TermArena, TermId,
+    DiscardMode, FixKind, FoldOp, FoldPolicy, GuardPos, MatchArm, ParBoolOp, ParForkJoinMode,
+    Pattern, Prim, ReindexWitness, Term, TermArena, TermId,
 };
 use crate::value::{FamilyId, IntRange, Value, merge_failure_atoms, surface_eq};
 
@@ -101,6 +101,17 @@ pub(crate) enum Frame {
         next_idx: usize,
         acc_bool: bool,
         first_atom: Option<Value>,
+    },
+    ParFork {
+        join_mode: ParForkJoinMode,
+        tid: TermId,
+        next_idx: usize,
+        results: Vec<Value>,
+    },
+    DagSchedule {
+        tid: TermId,
+        cur_idx: usize,
+        bind: SymId,
     },
     ElseExpr {
         tid: TermId,

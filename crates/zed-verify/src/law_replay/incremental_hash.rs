@@ -207,6 +207,8 @@ fn hash_node_kind(
         }
         | NodeKind::ElseHandle { .. }
         | NodeKind::ParBool { .. }
+        | NodeKind::ParFork { .. }
+        | NodeKind::DagSchedule { .. }
         | NodeKind::PortCall { .. } => return None,
     }
     Some(())

@@ -8,6 +8,8 @@ pub(crate) mod consume;
 mod consume_ctrl;
 mod consume_graph;
 mod linearity;
+mod par_fork;
+mod par_fork_consume;
 pub(crate) mod state_graph;
 mod summary;
 mod summary_check;

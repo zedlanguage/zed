@@ -90,6 +90,8 @@ fn read_node_kind(
         }),
         10 => Ok(NodeKind::Return),
         11 => crate::par_bool::read_par_bool_bin(r, module),
+        12 => crate::par_fork_codec::read_par_fork_bin(r, module),
+        13 => crate::par_fork_codec::read_dag_schedule_bin(r, module),
         tag => Err(CodecError::UnknownTag {
             offset,
             what: "node_kind",
@@ -169,6 +171,8 @@ pub(crate) fn read_regions(
             4 => RegionKind::ElseBody,
             5 => RegionKind::ElseHandler,
             6 => RegionKind::ParBoolBranch,
+            7 => RegionKind::ParForkBranch,
+            8 => RegionKind::DagChunk,
             tag => {
                 return Err(CodecError::UnknownTag {
                     offset: kind_off,

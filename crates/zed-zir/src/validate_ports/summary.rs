@@ -286,15 +286,19 @@ impl<'a> ParametricSolver<'a> {
                         self.union_vals(pv, ov);
                     }
                 }
-                NodeKind::Gamma { branches } => {
+                kind @ (NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. }) => {
+                    let fwd = crate::par_fork_io::par_node_fwd_inputs(kind, ins);
                     for &br in self.m.gamma_branches(branches).unwrap_or(&[]) {
-                        self.union_child_io(br, &ins[1..], outs, (0, 0, false));
+                        self.union_child_io(br, fwd, outs, (0, 0, false));
                     }
                 }
-                NodeKind::ParBool { branches, .. } => {
-                    for &br in self.m.par_bool_branches(branches).unwrap_or(&[]) {
-                        self.union_child_io(br, ins, outs, (0, 0, false));
-                    }
+                kind @ (NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. }) => {
+                    let _ = crate::par_fork_io::try_for_each_par_or_dag_io_edge::<
+                        std::convert::Infallible,
+                    >(self.m, kind, ins, outs, |a, b| {
+                        self.union_vals(a, b);
+                        Ok(())
+                    });
                 }
                 NodeKind::Theta { body } => self.union_child_io(body, ins, outs, (0, 1, true)),
                 NodeKind::ElseHandle {

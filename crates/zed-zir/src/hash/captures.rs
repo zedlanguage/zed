@@ -121,6 +121,8 @@ fn is_control_node(kind: NodeKind) -> bool {
         kind,
         NodeKind::Gamma { .. }
             | NodeKind::ParBool { .. }
+            | NodeKind::ParFork { .. }
+            | NodeKind::DagSchedule { .. }
             | NodeKind::Theta { .. }
             | NodeKind::ElseHandle { .. }
     )

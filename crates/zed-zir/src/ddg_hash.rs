@@ -99,42 +99,44 @@ pub(crate) fn mix_ddg_and_attached_plans_digest(
     func_digests: &DenseMap<FuncId, Digest>,
 ) -> Digest {
     let with_ranks = mix_ddg_ranks_digest(base_digest, module, value_digests);
-    if !module.has_attached_plans() {
-        return with_ranks;
-    }
-    let mut h = Hasher::new(Domain::Zir);
-    h.write_tag(TAG_MODULE_ATTACHED_PLANS);
-    h.write_digest(with_ranks);
+    let with_plans = if !module.has_attached_plans() {
+        with_ranks
+    } else {
+        let mut h = Hasher::new(Domain::Zir);
+        h.write_tag(TAG_MODULE_ATTACHED_PLANS);
+        h.write_digest(with_ranks);
 
-    h.write_u64(module.theta_plans.len() as u64);
-    for p in &module.theta_plans {
-        h.write_digest(compute_theta_plan_digest(p, interner));
-    }
-    h.write_u64(module.frame_plans.len() as u64);
-    for p in &module.frame_plans {
-        h.write_digest(compute_frame_window_digest(p, interner));
-    }
-    h.write_u64(module.patch_plans.len() as u64);
-    for p in &module.patch_plans {
-        h.write_digest(compute_patch_plan_alpha_digest(
-            p,
-            interner,
-            value_digests,
-            func_digests,
-        ));
-    }
-    h.write_u64(module.splice_plans.len() as u64);
-    for p in &module.splice_plans {
-        h.write_digest(compute_splice_plan_alpha_digest(
-            p,
-            interner,
-            value_digests,
-            func_digests,
-        ));
-    }
-    h.write_u64(module.stream_plans.len() as u64);
-    for p in &module.stream_plans {
-        h.write_digest(compute_stream_plan_digest(p));
-    }
-    h.finish()
+        h.write_u64(module.theta_plans.len() as u64);
+        for p in &module.theta_plans {
+            h.write_digest(compute_theta_plan_digest(p, interner));
+        }
+        h.write_u64(module.frame_plans.len() as u64);
+        for p in &module.frame_plans {
+            h.write_digest(compute_frame_window_digest(p, interner));
+        }
+        h.write_u64(module.patch_plans.len() as u64);
+        for p in &module.patch_plans {
+            h.write_digest(compute_patch_plan_alpha_digest(
+                p,
+                interner,
+                value_digests,
+                func_digests,
+            ));
+        }
+        h.write_u64(module.splice_plans.len() as u64);
+        for p in &module.splice_plans {
+            h.write_digest(compute_splice_plan_alpha_digest(
+                p,
+                interner,
+                value_digests,
+                func_digests,
+            ));
+        }
+        h.write_u64(module.stream_plans.len() as u64);
+        for p in &module.stream_plans {
+            h.write_digest(compute_stream_plan_digest(p));
+        }
+        h.finish()
+    };
+    crate::par_fork_hash::mix_par_fork_plans_digest(with_plans, module, value_digests)
 }

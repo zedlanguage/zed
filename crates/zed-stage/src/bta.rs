@@ -12,6 +12,7 @@
 mod digest;
 mod hints;
 mod reach;
+mod reach_par;
 mod reach_wire;
 mod shape;
 mod staged;

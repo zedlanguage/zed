@@ -33,6 +33,10 @@ mod cancel_group_clone;
 mod cancel_group_par;
 pub mod codec_bin;
 pub mod codec_text;
+pub mod dag_exec;
+pub mod dag_exec_abi;
+pub mod dag_exec_abi_dag;
+mod dag_exec_clone;
 pub mod dbsp;
 mod dbsp_delay;
 mod dbsp_fix;
@@ -184,6 +188,15 @@ pub use codec_text::{
     encode_csv_with_header, encode_escaped, encode_lines, encode_raw_lines, encode_text_delimited,
     encode_utf8, encode_utf16, encode_utf16_units, encode_utf32, needs_escape, utf8_resync_index,
 };
+pub use dag_exec::{
+    DagChunkOutcome, DagExecError, DagExecFailure, DagExecPlan, DagExecScratch, ParForkOutcome,
+    SpecBranchResult, SpecExecStats, SpecPolicyRuntime, SpecPortTx, eval_par_fork_all,
+    eval_par_fork_all_serial, eval_par_fork_cancel, eval_speculative_select,
+    eval_speculative_select_serial, execute_dag_parallel, execute_dag_serial,
+    execute_dag_serial_with_scratch,
+};
+pub use dag_exec_abi::{zed_rt_par_fork_all, zed_rt_par_fork_spec_select};
+pub use dag_exec_abi_dag::{DagChunkFn, RtDagScheduleDesc, zed_rt_dag_schedule_run};
 pub use dbsp::{
     ClosedWindow, DbspDistinctPipeline, DbspError, DbspKWayJoinCircuit, FirstArrivalDedupWindow,
     FixConfig, FixOutcome, FrontierAntichain, KeyedCoalescer, LatePolicy, LatestSignal,
