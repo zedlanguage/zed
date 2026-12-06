@@ -69,6 +69,9 @@ pub(crate) fn push_child_regions(module: &ZirModule, kind: NodeKind, out: &mut V
         NodeKind::Gamma { branches } => {
             out.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
         }
+        NodeKind::ParBool { branches, .. } => {
+            out.extend_from_slice(module.par_bool_branches(branches).unwrap_or(&[]));
+        }
         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => out.push(body),
         NodeKind::ElseHandle {
             body,

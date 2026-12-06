@@ -23,7 +23,9 @@ use crate::remap::NodeRemapInfo;
 use crate::stream_ir::StreamPlan;
 use crate::theta::ThetaLoopPlan;
 
-pub use crate::ir_ops::{ApplyTarget, ConstVal, ElseArm, NodeKind, PortOp, PrimArity, PrimOp};
+pub use crate::ir_ops::{
+    ApplyTarget, ConstVal, ElseArm, NodeKind, ParBoolOp, PortOp, PrimArity, PrimOp,
+};
 
 /// Converts a `usize` arena or pool index/length to `u32`, returning [`ZirError::CapacityOverflow`] on overflow.
 pub(crate) fn checked_u32(value: usize, what: &'static str) -> Result<u32, ZirError> {
@@ -189,6 +191,8 @@ pub enum RegionKind {
     Lambda,
     /// Branch arm of a [`NodeKind::Gamma`] node.
     GammaBranch,
+    /// Operand branch of a [`NodeKind::ParBool`] node.
+    ParBoolBranch,
     /// Loop body of a [`NodeKind::Theta`] node.
     ThetaBody,
     /// Guarded body of an [`NodeKind::ElseHandle`] node.

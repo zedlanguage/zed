@@ -396,7 +396,8 @@ fn push_term_children(term: &Term, stack: &mut Vec<TermId>) {
         Term::Tuple(xs)
         | Term::KeyPath(xs)
         | Term::Atom { payload: xs, .. }
-        | Term::Prim { args: xs, .. } => stack.extend_from_slice(xs),
+        | Term::Prim { args: xs, .. }
+        | Term::ParBool { operands: xs, .. } => stack.extend_from_slice(xs),
         Term::Record(fs) => stack.extend(fs.iter().map(|&(_, v)| v)),
         Term::RecordWith { target, updates } => {
             stack.push(*target);
@@ -465,7 +466,8 @@ mod tests {
             value: lam_tup,
             body: lit,
         });
-        let mut pre = FastHashMap::default();
+        let (mut pre, mut stack, mut tbl) =
+            (FastHashMap::default(), Vec::new(), FuncFuelTable::new());
         assert!(extract_fn_body_term(&arena, &pre, lit).is_none());
         assert!(extract_z_combinator_body(&arena, lit).is_none());
         assert!(extract_z_combinator_body(&arena, lam_lit).is_none());
@@ -474,7 +476,6 @@ mod tests {
             pre.insert(sym, bad_scc);
             assert!(extract_scc_tuple_member_body(&arena, &pre, var, lit).is_none());
         }
-        let mut stack = Vec::new();
         let reindex = Term::Reindex {
             source: lit,
             key_var: sym,
@@ -493,7 +494,6 @@ mod tests {
             guard: lam_lit,
             guard_pos: zed_kernel::GuardPos::Before,
         });
-        let mut tbl = FuncFuelTable::new();
         collect_nested_loop_step_bodies(&arena, gen_tid, 3, &mut tbl);
         assert_eq!(tbl.gen_terms.get(&var), Some(&3));
     }

@@ -291,6 +291,11 @@ impl<'a> ParametricSolver<'a> {
                         self.union_child_io(br, &ins[1..], outs, (0, 0, false));
                     }
                 }
+                NodeKind::ParBool { branches, .. } => {
+                    for &br in self.m.par_bool_branches(branches).unwrap_or(&[]) {
+                        self.union_child_io(br, ins, outs, (0, 0, false));
+                    }
+                }
                 NodeKind::Theta { body } => self.union_child_io(body, ins, outs, (0, 1, true)),
                 NodeKind::ElseHandle {
                     body,

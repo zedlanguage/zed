@@ -452,3 +452,121 @@ fn app_tail_unwind_lattice_join_and_port_atom_key_edges() {
         Ok(Value::atom(atoms.invalid))
     );
 }
+
+#[test]
+fn par_bool_eval_dispatch_edges_and_fix_pending() {
+    let mut interner = Interner::new();
+    let atoms = BuiltinAtoms::from_interner(&mut interner);
+    let e1 = interner.intern("e1");
+    let e2 = interner.intern("e2");
+    let self_v = interner.intern("f");
+    let k_var = interner.intern("k");
+    let mut arena = TermArena::new();
+    let t_true = arena.alloc(Term::Lit(Value::Bool(true)));
+    let t_false = arena.alloc(Term::Lit(Value::Bool(false)));
+    let t_int = arena.alloc(Term::Lit(Value::Int(Int::from(7))));
+    let t_a1 = arena.alloc(Term::Lit(Value::atom(e1)));
+    let t_a2 = arena.alloc(Term::Lit(Value::atom(e2)));
+    let mut env = std::collections::BTreeMap::new();
+
+    // Empty operand identities for And/Or.
+    let empty_and = arena.alloc(Term::ParBool {
+        op: zed_kernel::ParBoolOp::And,
+        full_scan: false,
+        operands: vec![],
+    });
+    let empty_or = arena.alloc(Term::ParBool {
+        op: zed_kernel::ParBoolOp::Or,
+        full_scan: false,
+        operands: vec![],
+    });
+    assert_eq!(
+        eval(&arena, empty_and, &mut env, atoms),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        eval(&arena, empty_or, &mut env, atoms),
+        Ok(Value::Bool(false))
+    );
+
+    // Short-circuit vs full_scan with multiple atoms (preserving leftmost atom) + non-bool error.
+    let sc_and = arena.alloc(Term::ParBool {
+        op: zed_kernel::ParBoolOp::And,
+        full_scan: false,
+        operands: vec![t_false, t_a1],
+    });
+    let sc_atom = arena.alloc(Term::ParBool {
+        op: zed_kernel::ParBoolOp::Or,
+        full_scan: false,
+        operands: vec![t_a1, t_true],
+    });
+    let fs_multi = arena.alloc(Term::ParBool {
+        op: zed_kernel::ParBoolOp::And,
+        full_scan: true,
+        operands: vec![t_true, t_a1, t_a2, t_false],
+    });
+    let fs_or = arena.alloc(Term::ParBool {
+        op: zed_kernel::ParBoolOp::Or,
+        full_scan: true,
+        operands: vec![t_false, t_true],
+    });
+    let bad_cond = arena.alloc(Term::ParBool {
+        op: zed_kernel::ParBoolOp::And,
+        full_scan: false,
+        operands: vec![t_int, t_true],
+    });
+    assert_eq!(
+        eval(&arena, sc_and, &mut env, atoms),
+        Ok(Value::Bool(false))
+    );
+    assert_eq!(eval(&arena, sc_atom, &mut env, atoms), Ok(Value::atom(e1)));
+    assert_eq!(eval(&arena, fs_multi, &mut env, atoms), Ok(Value::atom(e1)));
+    assert_eq!(eval(&arena, fs_or, &mut env, atoms), Ok(Value::Bool(true)));
+    assert_eq!(
+        eval(&arena, bad_cond, &mut env, atoms),
+        Err(KernelError::InvalidCondition {
+            context: "par_bool",
+        })
+    );
+
+    // `ParBool` evaluated during `Term::Fix` discovery handles `fix_pending` cleanly.
+    let z0 = arena.alloc(Term::Lit(Value::Int(Int::from(0))));
+    let z1 = arena.alloc(Term::Lit(Value::Int(Int::from(1))));
+    let dom = arena.alloc(Term::Range {
+        start: z0,
+        end: Some(z1),
+        inclusive: true,
+    });
+    let k_ref = arena.alloc(Term::Var(k_var));
+    let f_ref = arena.alloc(Term::Var(self_v));
+    let is_zero = arena.alloc(Term::Prim {
+        prim: Prim::Eq,
+        args: vec![k_ref, z0],
+    });
+    let lookup_0 = arena.alloc(Term::Prim {
+        prim: Prim::At,
+        args: vec![f_ref, z0],
+    });
+    let pb_in_fix = arena.alloc(Term::ParBool {
+        op: zed_kernel::ParBoolOp::And,
+        full_scan: false,
+        operands: vec![lookup_0, t_true],
+    });
+    let fam_body = arena.alloc(Term::If {
+        cond: is_zero,
+        then_br: t_true,
+        else_br: pb_in_fix,
+    });
+    let empty_fam = arena.alloc(Term::Lit(Value::Family(std::collections::BTreeMap::new())));
+    let fix_term = arena.alloc(Term::Fix {
+        self_var: self_v,
+        init: empty_fam,
+        step: fam_body,
+        kind: FixKind::Definedness {
+            key_var: k_var,
+            domain: Some(dom),
+        },
+    });
+    let out = eval(&arena, fix_term, &mut env, atoms).expect("fix par_bool");
+    assert!(matches!(out, Value::Family(ref m) if m.len() == 2));
+}

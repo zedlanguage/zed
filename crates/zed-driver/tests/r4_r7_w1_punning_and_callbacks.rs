@@ -552,91 +552,86 @@ main() -> int = g(500) else #fuelExhausted -> -1;
 }
 
 /// `R4-R8-U4`: Callback-invoking collection `PrimOp`s (`sortBy`, `chunkBy`,
-/// `scan`, `group`, `discardTopDown`) emit a post-call fuel-tripped check in
-/// native JIT & AOT so a tripped enclosing SCC aborts immediately without
-/// executing post-trip `spin(0)` and releases all owned heap values (`live_objects == 0`).
+/// `scan`, `group`, `discardTopDown`, `sliceByKey`) emit a post-call fuel-tripped
+/// check in native JIT & AOT so a tripped enclosing SCC aborts immediately without
+/// executing the bounded post-trip sentinel (`999 + live.len`) and releases all
+/// owned heap values (`live_objects == 0`).
 #[test]
 fn r4_r8_u4_callback_join_prims_post_trip_early_exit_4way() -> TestRes {
     let cases: &[(&str, &str, &str)] = &[
         (
-            "sort_by_post_trip_spin_and_owned_rc",
+            "sort_by_post_trip_bounded_and_owned_rc",
             r#"
-spin(n: int) -> int = loop t { while t >= 0; initial s = 0; s' = s + 1; }.s + n;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
         local live = [n, n + 1, n + 2];
         local _ = Seq(n - 1, n).sortBy((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
-        if n > 2 { spin(0) } else { live.len }
+        if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
 "#,
             "int:-2",
         ),
         (
-            "chunk_by_post_trip_spin_and_owned_rc",
+            "chunk_by_post_trip_bounded_and_owned_rc",
             r#"
-spin(n: int) -> int = loop t { while t >= 0; initial s = 0; s' = s + 1; }.s + n;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
         local live = [n, n + 1];
         local _ = Seq(n - 1, n).chunkBy((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
-        if n > 2 { spin(0) } else { live.len }
+        if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
 "#,
             "int:-2",
         ),
         (
-            "scan_post_trip_spin_and_owned_rc",
+            "scan_post_trip_bounded_and_owned_rc",
             r#"
-spin(n: int) -> int = loop t { while t >= 0; initial s = 0; s' = s + 1; }.s + n;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
         local live = [n, n + 1];
         local _ = [n - 1, n].scan(0, (a: int, x: int) -> a + (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0), #sequential);
-        if n > 2 { spin(0) } else { live.len }
+        if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
 "#,
             "int:-2",
         ),
         (
-            "group_post_trip_spin_and_owned_rc",
+            "group_post_trip_bounded_and_owned_rc",
             r#"
-spin(n: int) -> int = loop t { while t >= 0; initial s = 0; s' = s + 1; }.s + n;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
         local live = [n, n + 1];
         local _ = [n - 1, n].group((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
-        if n > 2 { spin(0) } else { live.len }
+        if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
 "#,
             "int:-2",
         ),
         (
-            "discard_post_trip_spin_and_owned_rc",
+            "discard_post_trip_bounded_and_owned_rc",
             r#"
-spin(n: int) -> int = loop t { while t >= 0; initial s = 0; s' = s + 1; }.s + n;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
         local live = [n, n + 1];
         local _ = Set(n - 1, n).discardTopDown((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0) >= 0).len;
-        if n > 2 { spin(0) } else { live.len }
+        if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
 "#,
             "int:-2",
         ),
         (
-            "slice_by_key_post_trip_spin_and_owned_rc",
+            "slice_by_key_post_trip_bounded_and_owned_rc",
             r#"
-spin(n: int) -> int = loop t { while t >= 0; initial s = 0; s' = s + 1; }.s + n;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
         local live = [n, n + 1];
         local _ = Seq(n - 1).sliceByKey((x: int) -> (g(x) else #fuelExhausted -> live[0]), 0..=100);
-        if n > 2 { spin(0) } else { live.len }
+        if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
 "#,

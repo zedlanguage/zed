@@ -68,6 +68,8 @@ pub mod keypath_lineage;
 mod keypath_text;
 /// Hierarchical mixed static/dynamic `(Shape, Stride)` layout descriptors, GF(2) swizzle algebra, and Witness Catalog certification (`R6-02a/layout-facet`).
 pub mod layout;
+/// Flat N-ary parallel temporal short-circuit boolean (`&&&` / `|||`) ZIR support (`R6-00b`).
+pub mod par_bool;
 /// Canonical RVSDG `patch` & `splice` plans, domain pruning, validation, α-hashing, codec, lowering, and parity evaluation (`R4-01b/patch-splice`).
 pub mod patch;
 mod patch_codec;
@@ -212,8 +214,8 @@ pub use frames::{
 pub use hash::{alpha_hash_cert, alpha_hash_func, alpha_hash_module, alpha_hash_region};
 pub use ir::{
     ApplyTarget, ConstId, ConstVal, ElseArm, FuncDef, FuncId, IdSpan, Node, NodeId, NodeKind,
-    PortOp, PrimArity, PrimOp, Region, RegionId, RegionKind, ValueDef, ValueId, ValueOrigin,
-    ZirModule,
+    ParBoolOp, PortOp, PrimArity, PrimOp, Region, RegionId, RegionKind, ValueDef, ValueId,
+    ValueOrigin, ZirModule,
 };
 pub use keypath::{FactAddr, KeyPath, KeyStep, LineageTransform, OriginDescriptor, ValueKeyPath};
 pub use keypath_lineage::{
@@ -227,6 +229,7 @@ pub use layout::{
     solve_layout_gf2_stack, tile, verify_grid_bijection_equiv, verify_grid_injective, width_mask,
     zipped_divide,
 };
+pub use par_bool::collect_branch_outer_captures;
 pub use patch::{
     DynamicDeltaEntry, DynamicPatchSpec, EvalFunctionOverlay, EvalFunctionSlot, PATCH_CODEC_MAGIC,
     PATCH_CODEC_VERSION, PATCH_EVAL_ATOM_EXISTS, PATCH_EVAL_ATOM_MISSING, PATCH_EVAL_ATOM_OOB,

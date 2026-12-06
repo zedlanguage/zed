@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
+use crate::cancel_group::TaskPriority;
 use crate::heartbeat_clock::{
     AtomicHeartbeatStats, HeartbeatClockHandle, HeartbeatConfig, HeartbeatError, HeartbeatMode,
     HeartbeatStats, SharedClock,
@@ -43,7 +44,9 @@ pub(crate) struct PoolState {
     pub(crate) stats: AtomicHeartbeatStats,
     stealers: Vec<RawWorkStealer>,
     injector: Mutex<VecDeque<QueuedJob>>,
+    speculative_injector: Mutex<VecDeque<QueuedJob>>,
     pending_tasks: AtomicIsize,
+    busy_workers: AtomicUsize,
     sleeping_workers: AtomicUsize,
     sleep_mu: Mutex<()>,
     wake_cv: Condvar,
@@ -65,7 +68,9 @@ impl PoolState {
             stats: AtomicHeartbeatStats::new(),
             stealers,
             injector: Mutex::new(VecDeque::with_capacity(injector_cap)),
+            speculative_injector: Mutex::new(VecDeque::with_capacity(injector_cap)),
             pending_tasks: AtomicIsize::new(0),
+            busy_workers: AtomicUsize::new(0),
             sleeping_workers: AtomicUsize::new(0),
             sleep_mu: Mutex::new(()),
             wake_cv: Condvar::new(),
@@ -109,21 +114,54 @@ impl PoolState {
         self.completion_cv.notify_all();
     }
 
+    /// Returns an `O(1)` lock-free count of spare idle background workers
+    /// (`0` on single-worker pools, saturated pools, or after shutdown).
+    #[inline]
+    pub(crate) fn idle_workers(&self) -> usize {
+        let bg = self.config.worker_count.saturating_sub(1);
+        if bg == 0 || self.shutdown.load(Ordering::Acquire) {
+            return 0;
+        }
+        let busy = self.busy_workers.load(Ordering::Acquire);
+        let pending = usize::try_from(self.pending_tasks.load(Ordering::Acquire)).unwrap_or(0);
+        bg.saturating_sub(busy.saturating_add(pending))
+    }
+
     pub(crate) fn push_injector(&self, ptr: NonNull<JobHeader>) {
+        self.push_injector_priority(ptr, TaskPriority::Mandatory);
+    }
+
+    pub(crate) fn push_injector_priority(&self, ptr: NonNull<JobHeader>, priority: TaskPriority) {
         self.reserve_pending_work();
-        let mut q = lock_unpoison(&self.injector);
-        q.push_back(QueuedJob(ptr));
-        drop(q);
+        match priority {
+            TaskPriority::Mandatory => {
+                let mut q = lock_unpoison(&self.injector);
+                q.push_back(QueuedJob(ptr));
+            }
+            TaskPriority::Speculative => {
+                let mut q = lock_unpoison(&self.speculative_injector);
+                q.push_back(QueuedJob(ptr));
+            }
+        }
         self.wake_one_if_sleeping();
     }
 
-    /// Removes `ptr` from the external injector if no worker has popped it yet.
+    /// Removes `ptr` from either injector queue if no worker has popped it yet.
     pub(crate) fn try_reclaim_injector(&self, ptr: NonNull<JobHeader>) -> bool {
-        let mut q = lock_unpoison(&self.injector);
         let target = QueuedJob(ptr);
-        if let Some(pos) = q.iter().rposition(|&item| item == target) {
-            let _ = q.remove(pos);
-            drop(q);
+        {
+            let mut q = lock_unpoison(&self.injector);
+            if let Some(pos) = q.iter().rposition(|&item| item == target) {
+                let _ = q.remove(pos);
+                drop(q);
+                self.record_work_taken();
+                return true;
+            }
+        }
+        let mut sq = lock_unpoison(&self.speculative_injector);
+        if let Some(pos) = sq.iter().rposition(|&item| item == target) {
+            let _ = sq.remove(pos);
+            drop(sq);
             self.record_work_taken();
             true
         } else {
@@ -139,8 +177,16 @@ impl PoolState {
         Some(job.0)
     }
 
-    /// Attempts to steal one task from the injector or any worker Chase–Lev deque
-    /// (excluding `skip_worker`), starting from rotating `start_idx`.
+    fn pop_speculative_injector(&self) -> Option<NonNull<JobHeader>> {
+        let mut q = lock_unpoison(&self.speculative_injector);
+        let job = q.pop_front()?;
+        drop(q);
+        self.record_work_taken();
+        Some(job.0)
+    }
+
+    /// Attempts to steal one task, strictly prioritizing mandatory injector and
+    /// worker Chase–Lev deques ahead of speculative tasks.
     pub(crate) fn steal_any(
         &self,
         skip_worker: Option<usize>,
@@ -166,7 +212,7 @@ impl PoolState {
                 }
             }
         }
-        None
+        self.pop_speculative_injector()
     }
 
     fn signal_shutdown(&self) {
@@ -188,8 +234,10 @@ fn worker_main(worker_id: usize, deque: RawWorkWorker, pool: Arc<PoolState>) {
     let mut cursor = worker_id.wrapping_add(1);
     while !pool.shutdown.load(Ordering::Acquire) {
         if let Some(stolen) = pool.steal_any(Some(worker_id), cursor) {
+            pool.busy_workers.fetch_add(1, Ordering::AcqRel);
             pool.stats.stolen_tasks.fetch_add(1, Ordering::Relaxed);
             JobHeader::execute(stolen, &ctx);
+            pool.busy_workers.fetch_sub(1, Ordering::AcqRel);
             cursor = cursor.wrapping_add(1);
             continue;
         }
@@ -290,6 +338,14 @@ impl HeartbeatScheduler {
     #[must_use]
     pub fn background_thread_count(&self) -> usize {
         self.handles.len()
+    }
+
+    /// Returns an `O(1)` atomic count of spare idle background workers
+    /// (`0` on single-worker pools, saturated pools, or after shutdown).
+    #[inline]
+    #[must_use]
+    pub fn idle_workers(&self) -> usize {
+        self.state.idle_workers()
     }
 
     /// Returns a point-in-time snapshot of scheduler and heartbeat counters.

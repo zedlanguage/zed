@@ -158,6 +158,7 @@ pub(crate) fn is_hard_bubbling_boundary(
     module.nodes.get(nid).is_none_or(|node| match node.kind {
         NodeKind::ElseHandle { .. }
         | NodeKind::Gamma { .. }
+        | NodeKind::ParBool { .. }
         | NodeKind::Lambda { .. }
         | NodeKind::Theta { .. }
         | NodeKind::PortCall { .. }

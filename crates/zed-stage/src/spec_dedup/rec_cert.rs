@@ -329,9 +329,10 @@ fn walk_region_nodes(module: &ZirModule, root: RegionId, mut visit: impl FnMut(N
                     }
                     match node.kind {
                         NodeKind::Gamma { branches } => {
-                            rstack
-                                .extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
+                            rstack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]))
                         }
+                        NodeKind::ParBool { branches, .. } => rstack
+                            .extend_from_slice(module.par_bool_branches(branches).unwrap_or(&[])),
                         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => {
                             rstack.push(body);
                         }

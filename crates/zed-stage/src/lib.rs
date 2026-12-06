@@ -17,6 +17,7 @@ mod eval_memo;
 mod eval_ops;
 pub mod eval_r1;
 mod eval_r1_call;
+pub mod fact_wave;
 pub mod pe_barrier;
 pub mod pipeline;
 mod pipeline_pe;

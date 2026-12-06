@@ -78,6 +78,11 @@ fn push_hash_deps(
                 push_region_result_producers(module, br, visited, stack);
             }
         }
+        NodeKind::ParBool { branches, .. } => {
+            for &br in module.par_bool_branches(branches).unwrap_or_default() {
+                push_region_result_producers(module, br, visited, stack);
+            }
+        }
         NodeKind::ElseHandle {
             body,
             arms,
@@ -239,6 +244,20 @@ fn hash_structured_kind(
             h.write_bool(default_arm.is_some());
             if let Some(def_reg) = default_arm {
                 hash_region_results(h, module, digests, def_reg);
+            }
+        }
+        NodeKind::ParBool {
+            op,
+            full_scan,
+            branches,
+        } => {
+            h.write_tag(0x0B);
+            h.write_u8(op as u8);
+            h.write_bool(full_scan);
+            let brs = module.par_bool_branches(branches).unwrap_or_default();
+            h.write_u32(brs.len() as u32);
+            for &br in brs {
+                hash_region_results(h, module, digests, br);
             }
         }
         _ => {}

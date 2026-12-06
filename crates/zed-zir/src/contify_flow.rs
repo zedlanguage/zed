@@ -382,6 +382,7 @@ impl FlowState {
             } => self.propagate_indirect_apply(module, lambdas, node_id, slot, cur),
             NodeKind::Const(_)
             | NodeKind::Prim(_)
+            | NodeKind::ParBool { .. }
             | NodeKind::Apply {
                 target: ApplyTarget::Direct(_),
             }

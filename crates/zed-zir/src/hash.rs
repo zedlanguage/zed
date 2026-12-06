@@ -433,7 +433,9 @@ pub(crate) fn module_fact(module: &ZirModule, vid: ValueId) -> Result<&EdgeFact,
 pub(crate) fn nth_child_region(module: &ZirModule, kind: NodeKind, idx: usize) -> Option<RegionId> {
     match kind {
         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => (idx == 0).then_some(body),
-        NodeKind::Gamma { branches } => module.gamma_branches(branches)?.get(idx).copied(),
+        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+            module.gamma_branches(branches)?.get(idx).copied()
+        }
         NodeKind::ElseHandle {
             body,
             arms,

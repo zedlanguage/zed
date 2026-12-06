@@ -8,6 +8,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use crate::cancel_group::TaskPriority;
 use crate::heartbeat_clock::LocalHeartbeat;
 use crate::heartbeat_deque::RawWorkWorker;
 use crate::heartbeat_job::{JobHeader, JobSlot};
@@ -69,6 +70,14 @@ impl<'a> WorkerCtx<'a> {
     #[must_use]
     pub fn worker_count(&self) -> usize {
         self.pool.config.worker_count
+    }
+
+    /// Returns an `O(1)` atomic count of spare idle background workers
+    /// (`0` when single-threaded or saturated).
+    #[inline]
+    #[must_use]
+    pub fn idle_workers(&self) -> usize {
+        self.pool.idle_workers()
     }
 
     /// Returns current active heartbeat unfolding depth on this thread.
@@ -349,6 +358,48 @@ impl<'a> WorkerCtx<'a> {
             }
         };
         (a, Some(b))
+    }
+
+    /// Publishes `fb` with explicit [`TaskPriority`] onto the pool injector
+    /// while executing `fa` inline, guaranteeing structured join teardown.
+    pub fn join_with_priority<A, B, FA, FB>(&self, priority: TaskPriority, fa: FA, fb: FB) -> (A, B)
+    where
+        FA: FnOnce(&WorkerCtx<'_>) -> A,
+        FB: FnOnce(&WorkerCtx<'_>) -> B + Send,
+        A: Send,
+        B: Send,
+    {
+        if self.pool.config.worker_count <= 1 {
+            self.pool.record_inline_join();
+            return (fa(self), fb(self));
+        }
+        let slot = JobSlot::new(fb);
+        let job_ptr = slot.header_ptr();
+        self.pool.stats.total_joins.fetch_add(1, Ordering::Relaxed);
+        self.pool.push_injector_priority(job_ptr, priority);
+        self.pool
+            .stats
+            .promoted_tasks
+            .fetch_add(1, Ordering::Relaxed);
+        self.heartbeat.inc_depth();
+        let res_a = catch_unwind(AssertUnwindSafe(|| fa(self)));
+        let reclaimed = self.finish_promoted(None, job_ptr);
+        let a = match res_a {
+            Ok(val) => val,
+            Err(pa) => {
+                drop(slot);
+                resume_unwind(pa);
+            }
+        };
+        let b = if reclaimed {
+            slot.take_unrun()(self)
+        } else {
+            match slot.take_result() {
+                Ok(val) => val,
+                Err(pb) => resume_unwind(pb),
+            }
+        };
+        (a, b)
     }
 }
 

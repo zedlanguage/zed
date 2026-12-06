@@ -155,6 +155,9 @@ pub extern "C" fn zed_aot_rt_anchor(idx: usize) -> usize {
         17 => abi::zed_rt_dec_rc_atomic as *const () as usize,
         18 => abi::zed_rt_fuel_enter as *const () as usize,
         19 => abi::zed_rt_fuel_exit as *const () as usize,
+        20 => abi::zed_rt_par_bool_run as *const () as usize,
+        21 => abi::zed_rt_par_bool_combine_full_scan as *const () as usize,
+        22 => abi::zed_rt_ctx_is_cancelled as *const () as usize,
         _ => 0,
     }
 }

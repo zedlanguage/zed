@@ -62,26 +62,22 @@ impl<'a> ValueWireState<'a> {
     pub(crate) fn finish(self) -> (DiGraph, WireData) {
         (self.gb.build(), self.data)
     }
-
     #[inline]
     fn is_clean_settled(&self, v: ValueId) -> bool {
         self.seeds.settled_values.contains_key(&v)
             && !self.seeds.untrusted_values.contains(&v)
             && !self.seeds.secret_values.contains(&v)
     }
-
     fn seed_val(&mut self, v: ValueId, bta: ValueBta) {
         if let Some(slot) = self.data.val_seeds.get_mut(v.index()) {
             *slot = slot.join(bta);
         }
     }
-
     fn seed_if_unsettled(&mut self, v: ValueId, bta: ValueBta) {
         if !self.is_clean_settled(v) {
             self.seed_val(v, bta);
         }
     }
-
     fn add_dep(&mut self, consumer: ValueId, producer: ValueId, work: &mut u64, mem: &mut usize) {
         if self.limit_err.is_some() || self.is_clean_settled(consumer) {
             return;
@@ -281,6 +277,10 @@ impl<'a> ValueWireState<'a> {
                 body, param_count, ..
             } => self.wire_lambda(body, param_count as usize, ins, outs, work, mem),
             NodeKind::Gamma { branches } => self.wire_gamma(branches, ins, outs, work, mem),
+            NodeKind::ParBool { branches, .. } => {
+                let brs = self.module.par_bool_branches(branches).unwrap_or(&[]);
+                self.wire_branch_list(brs, ins, outs, work, mem);
+            }
             NodeKind::Theta { body } => self.wire_theta(body, ins, outs, work, mem),
             NodeKind::ElseHandle {
                 body,
@@ -343,17 +343,14 @@ impl<'a> ValueWireState<'a> {
         }
     }
 
-    fn wire_gamma(
+    fn wire_branch_list(
         &mut self,
-        branches: IdSpan,
-        ins: &[ValueId],
+        brs: &[RegionId],
+        fwd: &[ValueId],
         outs: &[ValueId],
         work: &mut u64,
         mem: &mut usize,
     ) {
-        let scrut = ins.first().copied();
-        let fwd = ins.get(1..).unwrap_or(&[]);
-        let brs = self.module.gamma_branches(branches).unwrap_or(&[]);
         let mut sub_sum = RegionSubtreeSummary::PURE;
         for &br_rid in brs {
             sub_sum = sub_sum.merge(self.rmeta.region_summary(br_rid));
@@ -373,6 +370,20 @@ impl<'a> ValueWireState<'a> {
                 self.seed_if_unsettled(ov, eff);
             }
         }
+    }
+
+    fn wire_gamma(
+        &mut self,
+        branches: IdSpan,
+        ins: &[ValueId],
+        outs: &[ValueId],
+        work: &mut u64,
+        mem: &mut usize,
+    ) {
+        let scrut = ins.first().copied();
+        let fwd = ins.get(1..).unwrap_or(&[]);
+        let brs = self.module.gamma_branches(branches).unwrap_or(&[]);
+        self.wire_branch_list(brs, fwd, outs, work, mem);
         if let Some(s) = scrut {
             for (k, &ov) in outs.iter().enumerate() {
                 self.add_dep(ov, s, work, mem);

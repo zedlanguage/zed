@@ -212,6 +212,7 @@ fn node_produces_unique(
                 && default_arm.is_none_or(|d| region_result_unique(module, d, out_idx, aliases))
         }
         NodeKind::Apply { .. }
+        | NodeKind::ParBool { .. }
         | NodeKind::Theta { .. }
         | NodeKind::PortCall {
             op: PortOp::Push, ..

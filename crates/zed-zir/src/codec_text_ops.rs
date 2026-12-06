@@ -213,6 +213,11 @@ pub(crate) fn write_node_kind(
             ApplyTarget::Indirect => out.push_str("(apply indirect)"),
         },
         NodeKind::Gamma { branches } => write_gamma_text(out, module, branches)?,
+        NodeKind::ParBool {
+            op,
+            full_scan,
+            branches,
+        } => crate::par_bool::write_par_bool_text(out, module, op, full_scan, branches)?,
         NodeKind::Theta { body } => {
             let _ = write!(out, "(theta r{})", body.0);
         }

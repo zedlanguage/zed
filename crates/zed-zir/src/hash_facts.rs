@@ -247,6 +247,18 @@ pub(crate) fn hash_node_kind(
         }
         NodeKind::Apply { target } => hash_apply_target(h, ctx, target)?,
         NodeKind::Gamma { branches } => hash_gamma(h, module, ctx.region_digests, branches)?,
+        NodeKind::ParBool {
+            op,
+            full_scan,
+            branches,
+        } => crate::par_bool::hash_par_bool_node(
+            h,
+            module,
+            ctx.region_digests,
+            op,
+            full_scan,
+            branches,
+        )?,
         NodeKind::Theta { body } => {
             let bd = get_child(module, ctx.region_digests, body)?;
             h.write_variant(7, |h| h.write_digest(bd));
@@ -427,6 +439,7 @@ pub fn hash_region_kind(h: &mut Hasher, kind: RegionKind) {
         RegionKind::Function => 0,
         RegionKind::Lambda => 1,
         RegionKind::GammaBranch => 2,
+        RegionKind::ParBoolBranch => 6,
         RegionKind::ThetaBody => 3,
         RegionKind::ElseBody => 4,
         RegionKind::ElseHandler => 5,

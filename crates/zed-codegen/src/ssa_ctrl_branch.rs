@@ -190,7 +190,10 @@ fn emit_boxed_gamma_selector<M: Module>(
     let id_call = fl.builder.ins().call(check_fn, &[fl.ctx_val, wt, wp]);
     let atom_id = fl.builder.inst_results(id_call)[0];
     let neg1 = fl.builder.ins().iconst(types::I64, -1);
-    let is_atom = fl.builder.ins().icmp(IntCC::NotEqual, atom_id, neg1);
+    let is_user_atom = fl.builder.ins().icmp(IntCC::NotEqual, atom_id, neg1);
+    let atom_tag = fl.builder.ins().iconst(types::I64, tag::ATOM as i64);
+    let is_bare_atom = fl.builder.ins().icmp(IntCC::Equal, wt, atom_tag);
+    let is_atom = fl.builder.ins().bor(is_user_atom, is_bare_atom);
 
     let atom_blk = fl.builder.create_block();
     let check_blk = fl.builder.create_block();
@@ -345,7 +348,10 @@ fn emit_theta_err_exit<M: Module>(
     let id_call = fl.builder.ins().call(check_fn, &[fl.ctx_val, wt, wp]);
     let atom_id = fl.builder.inst_results(id_call)[0];
     let neg1 = fl.builder.ins().iconst(types::I64, -1);
-    let is_atom = fl.builder.ins().icmp(IntCC::NotEqual, atom_id, neg1);
+    let is_user_atom = fl.builder.ins().icmp(IntCC::NotEqual, atom_id, neg1);
+    let atom_tag = fl.builder.ins().iconst(types::I64, tag::ATOM as i64);
+    let is_bare_atom = fl.builder.ins().icmp(IntCC::Equal, wt, atom_tag);
+    let is_atom = fl.builder.ins().bor(is_user_atom, is_bare_atom);
 
     let atom_blk = fl.builder.create_block();
     let bad_blk = fl.builder.create_block();

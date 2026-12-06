@@ -377,6 +377,10 @@ fn node_is_fuse_safe(
             child_stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
             true
         }
+        NodeKind::ParBool { branches, .. } => {
+            child_stack.extend_from_slice(module.par_bool_branches(branches).unwrap_or(&[]));
+            true
+        }
         NodeKind::ElseHandle { .. } => {
             if !is_allowed_else {
                 return false;

@@ -76,6 +76,18 @@ impl RtHeap {
     }
 
     #[inline]
+    pub(crate) fn header_aux_raw(ptr: NonNull<RcHeader>) -> u8 {
+        #[expect(
+            unsafe_code,
+            reason = "reading immutable aux field at offset 9 via raw field pointer without forming &RcHeader"
+        )]
+        // SAFETY: `ptr` points to a live `RcHeader`; `aux` is immutable after allocation.
+        unsafe {
+            std::ptr::addr_of!((*ptr.as_ptr()).aux).read()
+        }
+    }
+
+    #[inline]
     pub(crate) fn header_len_raw(ptr: NonNull<RcHeader>) -> u32 {
         #[expect(
             unsafe_code,

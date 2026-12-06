@@ -135,6 +135,11 @@ fn record_node_edges(
                 set_parent(region_parent, br, RegionParent::GammaBranch(nid));
             }
         }
+        NodeKind::ParBool { branches, .. } => {
+            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
+                set_parent(region_parent, br, RegionParent::GammaBranch(nid));
+            }
+        }
         NodeKind::Theta { body } => set_parent(region_parent, body, RegionParent::ThetaBody(nid)),
         NodeKind::ElseHandle {
             body,
@@ -213,6 +218,16 @@ fn seed_tainted_values(
             }
         }
     }
+    seed_tainted_nodes(module, region_calls, func_guarded, boxed, work);
+}
+
+fn seed_tainted_nodes(
+    module: &ZirModule,
+    region_calls: &[bool],
+    func_guarded: &[bool],
+    boxed: &mut [bool],
+    work: &mut Vec<ValueId>,
+) {
     for (nid, node) in module.nodes.iter_enumerated() {
         match node.kind {
             NodeKind::Lambda {
@@ -231,6 +246,9 @@ fn seed_tainted_values(
             }
             NodeKind::Apply {
                 target: ApplyTarget::Indirect,
+            }
+            | NodeKind::ParBool {
+                full_scan: false, ..
             } => mark_slice(module.node_outputs(nid).unwrap_or(&[]), boxed, work),
             NodeKind::Apply {
                 target: ApplyTarget::Direct(fid),
@@ -239,10 +257,10 @@ fn seed_tainted_values(
             }
             NodeKind::PortCall { .. } => {
                 for &ovid in module.node_outputs(nid).unwrap_or(&[]) {
-                    let is_state = module
+                    if !module
                         .edge_fact(ovid)
-                        .is_some_and(|f| matches!(f.ty, ZirType::State(_)));
-                    if !is_state {
+                        .is_some_and(|f| matches!(f.ty, ZirType::State(_)))
+                    {
                         mark(ovid, boxed, work);
                     }
                 }
@@ -395,6 +413,11 @@ fn propagate_node_consumer(
                 for &br in module.gamma_branches(branches).unwrap_or(&[]) {
                     mark_region_param(module, br, param_idx, boxed, work);
                 }
+            }
+        }
+        NodeKind::ParBool { branches, .. } => {
+            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
+                mark_region_param(module, br, slot, boxed, work);
             }
         }
         NodeKind::Theta { body } => mark_region_param(module, body, slot, boxed, work),

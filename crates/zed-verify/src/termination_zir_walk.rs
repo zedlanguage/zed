@@ -224,6 +224,11 @@ impl ZirWalkState<'_> {
                     self.push_region(def_r, false, guards, neq_guards);
                 }
             }
+            NodeKind::ParBool { branches, .. } => {
+                for &br in self.module.par_bool_branches(branches).unwrap_or(&[]) {
+                    self.push_region(br, false, guards, neq_guards);
+                }
+            }
             NodeKind::PortCall { .. } | NodeKind::Return => {}
         }
     }

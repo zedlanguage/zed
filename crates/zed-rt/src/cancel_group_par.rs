@@ -1,0 +1,300 @@
+//! Priority lane dispatch and `ParBool` execution engines over [`CancelGroup`],
+//! [`HeartbeatScheduler`], and [`SerialScheduler`].
+
+#![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::SerialScheduler;
+use crate::cancel_group::{
+    CancelGroup, CancelToken, ParBoolLaneResult, ParBoolOutcome, RtParBoolOp, TaskPriority,
+    lock_unpoison,
+};
+use crate::heartbeat::{HeartbeatScheduler, WorkerCtx};
+
+const LANE_QUEUED: u8 = 0;
+const LANE_CLAIMED: u8 = 1;
+const LANE_DONE: u8 = 2;
+
+/// Active priority queue shared by workers executing a [`CancelGroup`].
+pub(crate) struct LaneDispatchState {
+    lane_states: Vec<AtomicU8>,
+    mandatory: Mutex<VecDeque<usize>>,
+    speculative: Mutex<VecDeque<usize>>,
+}
+
+impl LaneDispatchState {
+    pub(crate) fn new(lanes: &[CancelToken]) -> Self {
+        let mut mandatory = VecDeque::new();
+        let mut speculative = VecDeque::new();
+        let mut lane_states = Vec::with_capacity(lanes.len());
+        for (idx, tok) in lanes.iter().enumerate() {
+            lane_states.push(AtomicU8::new(LANE_QUEUED));
+            match tok.priority() {
+                TaskPriority::Mandatory => mandatory.push_back(idx),
+                TaskPriority::Speculative => speculative.push_back(idx),
+            }
+        }
+        Self {
+            lane_states,
+            mandatory: Mutex::new(mandatory),
+            speculative: Mutex::new(speculative),
+        }
+    }
+
+    fn claim_lane(&self, idx: usize) -> bool {
+        self.lane_states[idx]
+            .compare_exchange(
+                LANE_QUEUED,
+                LANE_CLAIMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn finish_lane(&self, idx: usize) {
+        self.lane_states[idx].store(LANE_DONE, Ordering::Release);
+    }
+
+    /// Pops the next unclaimed lane, strictly draining every [`TaskPriority::Mandatory`]
+    /// lane before touching any [`TaskPriority::Speculative`] lane.
+    pub(crate) fn pop_next_lane(&self) -> Option<usize> {
+        loop {
+            let cand = {
+                let mut mq = lock_unpoison(&self.mandatory);
+                mq.pop_front()
+            };
+            if let Some(idx) = cand {
+                if self.claim_lane(idx) {
+                    return Some(idx);
+                }
+                continue;
+            }
+            let spec_cand = {
+                let mut sq = lock_unpoison(&self.speculative);
+                sq.pop_front()
+            };
+            let idx = spec_cand?;
+            if self.claim_lane(idx) {
+                return Some(idx);
+            }
+        }
+    }
+
+    pub(crate) fn enqueue_promoted(&self, lane: usize) {
+        if self.lane_states[lane].load(Ordering::Acquire) == LANE_QUEUED {
+            let mut mq = lock_unpoison(&self.mandatory);
+            mq.push_front(lane);
+        }
+    }
+}
+
+impl CancelGroup {
+    /// Executes all uncancelled lanes cooperatively across `sched` respecting
+    /// [`TaskPriority`] and structured join teardown (zero dangling tasks).
+    ///
+    /// Returns one `Option<T>` per lane (`None` when a lane was cancelled before
+    /// starting).
+    pub fn run_parallel<T, F>(&self, sched: &HeartbeatScheduler, lane_fn: F) -> Vec<Option<T>>
+    where
+        T: Send,
+        F: Fn(usize, &CancelToken, &WorkerCtx<'_>) -> T + Sync,
+    {
+        let n = self.lanes.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let dispatch = Arc::new(LaneDispatchState::new(&self.lanes));
+        *lock_unpoison(&self.active_dispatch) = Some(Arc::clone(&dispatch));
+        let results: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        let driver_prio = if self
+            .lanes
+            .iter()
+            .any(|t| t.priority() == TaskPriority::Mandatory)
+        {
+            TaskPriority::Mandatory
+        } else {
+            TaskPriority::Speculative
+        };
+        let worker_budget = n.min(sched.worker_count());
+        sched.scope(|ctx| {
+            ctx.run_driver_swarm(worker_budget, driver_prio, &|wctx| {
+                while let Some(idx) = dispatch.pop_next_lane() {
+                    let tok = &self.lanes[idx];
+                    if !tok.is_cancelled() {
+                        let val = lane_fn(idx, tok, wctx);
+                        *lock_unpoison(&results[idx]) = Some(val);
+                    }
+                    dispatch.finish_lane(idx);
+                }
+            });
+        });
+        *lock_unpoison(&self.active_dispatch) = None;
+        results
+            .into_iter()
+            .map(|slot| lock_unpoison(&slot).take())
+            .collect()
+    }
+
+    /// Executes all uncancelled lanes cooperatively on a single thread under
+    /// [`SerialScheduler`], strictly draining [`TaskPriority::Mandatory`] lanes
+    /// before [`TaskPriority::Speculative`] lanes and skipping cancelled lanes.
+    pub fn run_serial<T, F>(&self, _sched: &SerialScheduler, mut lane_fn: F) -> Vec<Option<T>>
+    where
+        F: FnMut(usize, &CancelToken) -> T,
+    {
+        let n = self.lanes.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let dispatch = Arc::new(LaneDispatchState::new(&self.lanes));
+        *lock_unpoison(&self.active_dispatch) = Some(Arc::clone(&dispatch));
+        let mut results: Vec<Option<T>> = (0..n).map(|_| None).collect();
+        while let Some(idx) = dispatch.pop_next_lane() {
+            let tok = &self.lanes[idx];
+            if !tok.is_cancelled() {
+                results[idx] = Some(lane_fn(idx, tok));
+            }
+            dispatch.finish_lane(idx);
+        }
+        *lock_unpoison(&self.active_dispatch) = None;
+        results
+    }
+}
+
+/// Evaluates an N-ary `ParBool` expression across `sched` using a caller-owned
+/// [`CancelGroup`] (supporting nested parent tokens and custom priorities).
+pub fn eval_par_bool_with_group<E, F>(
+    op: RtParBoolOp,
+    full_scan: bool,
+    sched: &HeartbeatScheduler,
+    group: &CancelGroup,
+    lane_fn: F,
+) -> ParBoolOutcome<E>
+where
+    E: Send,
+    F: Fn(usize, &CancelToken, &WorkerCtx<'_>) -> ParBoolLaneResult<E> + Sync,
+{
+    if group.lane_count() == 0 {
+        return ParBoolOutcome::Bool(op.identity());
+    }
+    let raw = group.run_parallel(sched, |idx, tok, ctx| {
+        let res = lane_fn(idx, tok, ctx);
+        maybe_claim_winner(op, full_scan, group, idx, &res);
+        res
+    });
+    reduce_par_bool_results(op, full_scan, group, raw)
+}
+
+/// Evaluates an N-ary `ParBool` expression across `sched` using a fresh [`CancelGroup`].
+pub fn eval_par_bool_parallel<E, F>(
+    op: RtParBoolOp,
+    full_scan: bool,
+    sched: &HeartbeatScheduler,
+    lane_count: usize,
+    lane_fn: F,
+) -> ParBoolOutcome<E>
+where
+    E: Send,
+    F: Fn(usize, &CancelToken, &WorkerCtx<'_>) -> ParBoolLaneResult<E> + Sync,
+{
+    if lane_count == 0 {
+        return ParBoolOutcome::Bool(op.identity());
+    }
+    let group = CancelGroup::new(lane_count);
+    eval_par_bool_with_group(op, full_scan, sched, &group, lane_fn)
+}
+
+/// Evaluates an N-ary `ParBool` expression cooperatively on [`SerialScheduler`].
+pub fn eval_par_bool_serial<E, F>(
+    op: RtParBoolOp,
+    full_scan: bool,
+    sched: &SerialScheduler,
+    lane_count: usize,
+    mut lane_fn: F,
+) -> ParBoolOutcome<E>
+where
+    F: FnMut(usize, &CancelToken) -> ParBoolLaneResult<E>,
+{
+    if lane_count == 0 {
+        return ParBoolOutcome::Bool(op.identity());
+    }
+    let group = CancelGroup::new(lane_count);
+    let raw = group.run_serial(sched, |idx, tok| {
+        let res = lane_fn(idx, tok);
+        maybe_claim_winner(op, full_scan, &group, idx, &res);
+        res
+    });
+    reduce_par_bool_results(op, full_scan, &group, raw)
+}
+
+fn maybe_claim_winner<E>(
+    op: RtParBoolOp,
+    full_scan: bool,
+    group: &CancelGroup,
+    idx: usize,
+    res: &ParBoolLaneResult<E>,
+) {
+    if !full_scan
+        && match res {
+            ParBoolLaneResult::Bool(b) => *b == op.absorbing(),
+            ParBoolLaneResult::Failure(_) => true,
+            ParBoolLaneResult::Cancelled => false,
+        }
+    {
+        let _ = group.claim_winner(idx);
+    }
+}
+
+fn reduce_par_bool_results<E>(
+    op: RtParBoolOp,
+    full_scan: bool,
+    group: &CancelGroup,
+    mut raw: Vec<Option<ParBoolLaneResult<E>>>,
+) -> ParBoolOutcome<E> {
+    if !full_scan
+        && let Some(win_idx) = group.winner()
+        && let Some(Some(win_res)) = raw.get_mut(win_idx).map(Option::take)
+    {
+        return match win_res {
+            ParBoolLaneResult::Bool(b) => ParBoolOutcome::Bool(b),
+            ParBoolLaneResult::Failure(e) => ParBoolOutcome::Failure(e),
+            ParBoolLaneResult::Cancelled => ParBoolOutcome::Cancelled,
+        };
+    }
+    let mut acc = op.identity();
+    let mut first_err: Option<E> = None;
+    let mut saw_cancelled = false;
+    let mut saw_none = false;
+    for slot in raw {
+        match slot {
+            Some(ParBoolLaneResult::Bool(b)) => {
+                acc = match op {
+                    RtParBoolOp::And => acc && b,
+                    RtParBoolOp::Or => acc || b,
+                };
+            }
+            Some(ParBoolLaneResult::Failure(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Some(ParBoolLaneResult::Cancelled) => {
+                saw_cancelled = true;
+            }
+            None => {
+                saw_none = true;
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        ParBoolOutcome::Failure(e)
+    } else if (saw_cancelled || saw_none) && group.is_cancelled() {
+        ParBoolOutcome::Cancelled
+    } else {
+        ParBoolOutcome::Bool(acc)
+    }
+}

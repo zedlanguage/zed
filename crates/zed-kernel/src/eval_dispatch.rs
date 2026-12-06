@@ -10,7 +10,7 @@ use crate::eval_frames::Frame;
 use crate::family::is_contiguous_int_interval;
 use crate::fix_tx::{fix_pending_atom, value_contains_fix_pending};
 use crate::prim::eval_prim_scalar;
-use crate::term::{Prim, Term, TermId};
+use crate::term::{ParBoolOp, Prim, Term, TermId};
 use crate::value::Value;
 use crate::value_ord::value_has_lazy;
 
@@ -59,8 +59,91 @@ impl EvalSession<'_, '_> {
                 frames.push(Frame::MatchScrutinee { tid });
                 Ok(StepTarget::Eval(*scrutinee))
             }
+            Term::ParBool {
+                op,
+                full_scan,
+                operands,
+            } => {
+                let identity = *op == ParBoolOp::And;
+                let Some(&first) = operands.first() else {
+                    return Ok(StepTarget::Apply(Value::Bool(identity)));
+                };
+                frames.push(Frame::ParBool {
+                    op: *op,
+                    full_scan: *full_scan,
+                    tid,
+                    next_idx: 1,
+                    acc_bool: identity,
+                    first_atom: None,
+                });
+                Ok(StepTarget::Eval(first))
+            }
             _ => self.step_eval_generator(tid, term, frames),
         }
+    }
+
+    pub(crate) fn apply_par_bool_frame(
+        &mut self,
+        frame: Frame,
+        val: Value,
+        frames: &mut Vec<Frame>,
+    ) -> Result<FrameResult, KernelError> {
+        let Frame::ParBool {
+            op,
+            full_scan,
+            tid,
+            next_idx,
+            mut acc_bool,
+            mut first_atom,
+        } = frame
+        else {
+            return Err(KernelError::InvalidTerm(TermId(0)));
+        };
+        if self.in_fix_discovery() && value_contains_fix_pending(&val) {
+            return Ok(FrameResult::Next(StepTarget::Apply(fix_pending_atom())));
+        }
+        let absorbing = op == ParBoolOp::Or;
+        match val {
+            Value::Bool(b) => {
+                acc_bool = match op {
+                    ParBoolOp::And => acc_bool && b,
+                    ParBoolOp::Or => acc_bool || b,
+                };
+                if !full_scan && b == absorbing {
+                    return Ok(FrameResult::Next(StepTarget::Apply(Value::Bool(absorbing))));
+                }
+            }
+            Value::Atom { .. } => {
+                if !full_scan {
+                    return Ok(FrameResult::Next(StepTarget::Apply(val)));
+                }
+                if first_atom.is_none() {
+                    first_atom = Some(val);
+                }
+            }
+            _ => {
+                return Err(KernelError::InvalidCondition {
+                    context: "par_bool",
+                });
+            }
+        }
+        let next_term = match self.arena.get(tid) {
+            Some(Term::ParBool { operands, .. }) => operands.get(next_idx).copied(),
+            _ => return Err(KernelError::InvalidTerm(tid)),
+        };
+        if let Some(next_op) = next_term {
+            frames.push(Frame::ParBool {
+                op,
+                full_scan,
+                tid,
+                next_idx: next_idx + 1,
+                acc_bool,
+                first_atom,
+            });
+            return Ok(FrameResult::Next(StepTarget::Eval(next_op)));
+        }
+        let out = first_atom.unwrap_or(Value::Bool(acc_bool));
+        Ok(FrameResult::Next(StepTarget::Apply(out)))
     }
 
     pub(crate) fn eval_prim_dispatch(

@@ -112,6 +112,9 @@ fn validate_node_arity(
         ),
         NodeKind::Apply { target } => check_apply(module, rid, nid, target, inputs, outputs),
         NodeKind::Gamma { branches } => check_gamma(module, rid, nid, branches, inputs, outputs),
+        NodeKind::ParBool { branches, .. } => {
+            crate::par_bool::check_par_bool_arity(module, rid, nid, branches, inputs, outputs)
+        }
         NodeKind::Theta { body } => check_theta(module, rid, nid, body, inputs, outputs),
         NodeKind::ElseHandle {
             body,

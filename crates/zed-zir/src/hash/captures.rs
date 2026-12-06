@@ -119,7 +119,10 @@ fn record_capture(
 fn is_control_node(kind: NodeKind) -> bool {
     matches!(
         kind,
-        NodeKind::Gamma { .. } | NodeKind::Theta { .. } | NodeKind::ElseHandle { .. }
+        NodeKind::Gamma { .. }
+            | NodeKind::ParBool { .. }
+            | NodeKind::Theta { .. }
+            | NodeKind::ElseHandle { .. }
     )
 }
 

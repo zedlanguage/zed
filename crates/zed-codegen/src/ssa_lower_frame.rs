@@ -94,6 +94,9 @@ pub(crate) fn push_child_regions(zir: &ZirModule, kind: NodeKind, out: &mut Vec<
         NodeKind::Gamma { branches } => {
             out.extend_from_slice(zir.gamma_branches(branches).unwrap_or(&[]));
         }
+        NodeKind::ParBool { branches, .. } => {
+            out.extend_from_slice(zir.par_bool_branches(branches).unwrap_or(&[]));
+        }
         NodeKind::Theta { body } => out.push(body),
         NodeKind::ElseHandle {
             body,
@@ -190,6 +193,15 @@ impl FuncFrameSlots {
                     }
                     NodeKind::Gamma { branches } => {
                         for &br in zir.gamma_branches(branches).unwrap_or(&[]) {
+                            work.push((br, scope_rid));
+                        }
+                    }
+                    NodeKind::ParBool {
+                        full_scan: true,
+                        branches,
+                        ..
+                    } => {
+                        for &br in zir.par_bool_branches(branches).unwrap_or(&[]) {
                             work.push((br, scope_rid));
                         }
                     }

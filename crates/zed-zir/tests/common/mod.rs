@@ -154,6 +154,43 @@ fn eval_node(
             let chosen = brs.get(idx).copied().unwrap_or(brs[brs.len() - 1]);
             eval_region(module, liveness, chosen, &ins[1..], env)
         }
+        NodeKind::ParBool {
+            op,
+            full_scan,
+            branches,
+        } => {
+            let brs = module.par_bool_branches(branches).unwrap_or(&[]);
+            let absorb = op.absorbing_bool();
+            let mut acc = op.identity_bool();
+            let mut first_atom: Option<EvalVal> = None;
+            for &br in brs {
+                let b_res = eval_region(module, liveness, br, ins, env)?;
+                match b_res.first().cloned() {
+                    Some(EvalVal::Bool(b)) => {
+                        if b == absorb {
+                            acc = absorb;
+                            if !full_scan {
+                                return Ok(vec![EvalVal::Bool(absorb)]);
+                            }
+                        }
+                    }
+                    Some(a @ EvalVal::Atom(_, _)) => {
+                        if !full_scan {
+                            return Ok(vec![a]);
+                        }
+                        if first_atom.is_none() {
+                            first_atom = Some(a);
+                        }
+                    }
+                    _ => return Err("non-bool par_bool branch".to_string()),
+                }
+            }
+            if let Some(a) = first_atom {
+                Ok(vec![a])
+            } else {
+                Ok(vec![EvalVal::Bool(acc)])
+            }
+        }
         NodeKind::Theta { body } => {
             let mut cur = ins.to_vec();
             let mut steps = 0usize;

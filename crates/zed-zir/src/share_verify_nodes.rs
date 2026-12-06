@@ -41,6 +41,11 @@ impl VerifyCtx<'_> {
                 target: ApplyTarget::Indirect,
             } => self.verify_indirect_apply(nid, inputs, outputs),
             NodeKind::Gamma { branches } => self.verify_gamma(nid, rid, branches, inputs, outputs),
+            NodeKind::ParBool {
+                full_scan,
+                branches,
+                ..
+            } => self.verify_par_bool(nid, rid, full_scan, branches, inputs, outputs),
             NodeKind::Theta { body } => self.verify_theta(nid, rid, body, inputs, outputs),
             NodeKind::ElseHandle {
                 body,
@@ -251,6 +256,36 @@ impl VerifyCtx<'_> {
             if let Some(breg) = self.module.regions.get(br) {
                 for (&f_val, &bp) in fwd.iter().zip(&breg.params) {
                     self.require_ctrl_eq(nid, rid, f_val, bp)?;
+                }
+                for (&out, &bres) in outputs.iter().zip(&breg.results) {
+                    self.require_ctrl_eq(nid, rid, out, bres)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_par_bool(
+        &self,
+        nid: NodeId,
+        rid: RegionId,
+        full_scan: bool,
+        branches: crate::ir::IdSpan,
+        inputs: &[ValueId],
+        outputs: &[ValueId],
+    ) -> Result<(), ShareError> {
+        if !full_scan {
+            for &inp in inputs {
+                self.require_shared(rid, Some(nid), inp, "ParBool captured input")?;
+            }
+            for &out in outputs {
+                self.require_shared(rid, Some(nid), out, "ParBool parallel output")?;
+            }
+        }
+        for &br in self.module.par_bool_branches(branches).unwrap_or(&[]) {
+            if let Some(breg) = self.module.regions.get(br) {
+                for (&inp, &bp) in inputs.iter().zip(&breg.params) {
+                    self.require_ctrl_eq(nid, rid, inp, bp)?;
                 }
                 for (&out, &bres) in outputs.iter().zip(&breg.results) {
                     self.require_ctrl_eq(nid, rid, out, bres)?;

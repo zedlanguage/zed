@@ -403,6 +403,9 @@ fn push_expr_children(
         }
         Expr::Tuple(items)
         | Expr::Array(items)
+        | Expr::ParBool {
+            operands: items, ..
+        }
         | Expr::Display(zed_syntax::ast::DisplayExpr::Set(items)) => {
             exprs.extend(items.iter().copied());
         }

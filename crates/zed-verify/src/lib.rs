@@ -17,6 +17,7 @@ mod cert_replay;
 mod cert_validate;
 mod codec;
 pub mod cost_cert;
+pub mod discharge;
 mod domain_fact;
 mod domain_fact_problems;
 mod farkas;
@@ -83,6 +84,15 @@ pub use cost_cert::{
     cost_at_most_dominates, cost_big_o_dominates, cost_cert_digest, cost_little_o_dominates,
     decode_cost_cert, encode_cost_cert, monomial_big_o_dominates, monomial_little_o_dominates,
     verify_cost_cert, verify_cost_cert_with_subject,
+};
+pub use discharge::{
+    BinderDomain, BuildPolicy, BuildTier, CounterexampleWitness, DecisionClause, DecisionListClaim,
+    DecisionListSpec, DischargeConfig, DischargeRequest, DischargeVerdict, InductionHint,
+    OBLIGATION_HASH_TAG, ObligationBinder, ObligationCategory, ObligationGrade, OperatorSyms,
+    RefusalClass, RewriteLawSpec, RungId, StirlingCongruenceResult, StructuralRefusal, TierAction,
+    WaiverKind, WaiverRecord, build_witness_artifact, compute_obligation_digest,
+    decide_stirling_congruence, discharge_obligation, evaluate_tier_policy,
+    shrink_collection_halving, shrink_int_halving, stirling_second_kind,
 };
 pub use domain_fact::{proved_nonzero_int_value, proved_positive_int_value, sound_int_bounds};
 pub use farkas::{FarkasConclusion, FarkasError, check_farkas_structure, verify_farkas};

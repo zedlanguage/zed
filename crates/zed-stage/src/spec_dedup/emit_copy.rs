@@ -5,7 +5,9 @@
 
 use zed_ds::Id;
 use zed_span::Span;
-use zed_zir::{EdgeFact, ElseArm, IdSpan, NodeId, NodeKind, RegionId, RegionKind, ValueId};
+use zed_zir::{
+    EdgeFact, ElseArm, IdSpan, NodeId, NodeKind, ParBoolOp, RegionId, RegionKind, ValueId,
+};
 
 use crate::residual_topo::{param_specs_for, topo_order_region_nodes_with_deps};
 use crate::spec_dedup::emit::CompactEmitter;
@@ -65,6 +67,17 @@ pub(crate) enum CopyFinish {
         out_facts: Vec<EdgeFact>,
         span: Span,
     },
+    ParBool {
+        old_nid: NodeId,
+        dst_rid: RegionId,
+        op: ParBoolOp,
+        full_scan: bool,
+        new_fwd: Vec<ValueId>,
+        new_branches: Vec<RegionId>,
+        old_out: ValueId,
+        out_fact: EdgeFact,
+        span: Span,
+    },
 }
 
 impl CompactEmitter<'_> {
@@ -90,32 +103,20 @@ impl CompactEmitter<'_> {
                 body,
                 param_count,
                 result_count,
-            } => {
-                let dst_rid = cr.dst_rid;
-                let new_caps = self.map_vals(old_ins);
-                let new_body = self.create_child_region(RegionKind::Lambda, body);
-                let parent = std::mem::replace(cr, empty_copy_region());
-                self.stack.push(CopyItem::Region(parent));
-                self.stack
-                    .push(CopyItem::Finish(Box::new(CopyFinish::Lambda {
-                        old_nid: nid,
-                        dst_rid,
-                        new_body,
-                        param_count,
-                        result_count,
-                        new_caps,
-                        old_out: old_outs[0],
-                        out_fact: out_facts[0].clone(),
-                        span,
-                    })));
-                self.push_region_copy(body, new_body);
-            }
+            } => self.push_lambda_copy(
+                cr,
+                nid,
+                (body, param_count, result_count),
+                old_ins,
+                old_outs[0],
+                out_facts[0].clone(),
+                span,
+            ),
             NodeKind::Theta { body } => {
-                let dst_rid = cr.dst_rid;
-                let new_carried = self.map_vals(old_ins);
+                let (dst_rid, new_carried) = (cr.dst_rid, self.map_vals(old_ins));
                 let new_body = self.create_child_region(RegionKind::ThetaBody, body);
-                let parent = std::mem::replace(cr, empty_copy_region());
-                self.stack.push(CopyItem::Region(parent));
+                self.stack
+                    .push(CopyItem::Region(std::mem::replace(cr, empty_copy_region())));
                 self.stack
                     .push(CopyItem::Finish(Box::new(CopyFinish::Theta {
                         old_nid: nid,
@@ -145,9 +146,58 @@ impl CompactEmitter<'_> {
                     span,
                 );
             }
+            NodeKind::ParBool {
+                op,
+                full_scan,
+                branches,
+            } => {
+                self.push_par_bool_copy(
+                    cr,
+                    nid,
+                    (op, full_scan, branches),
+                    old_ins,
+                    old_outs[0],
+                    out_facts[0].clone(),
+                    span,
+                );
+            }
             _ => return false,
         }
         true
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "lambda copy threads frame, node, metadata, captures, output, fact, and span"
+    )]
+    fn push_lambda_copy(
+        &mut self,
+        cr: &mut CopyRegion,
+        nid: NodeId,
+        meta: (RegionId, u32, u32),
+        old_ins: &[ValueId],
+        old_out: ValueId,
+        out_fact: EdgeFact,
+        span: Span,
+    ) {
+        let (body, param_count, result_count) = meta;
+        let (dst_rid, new_caps) = (cr.dst_rid, self.map_vals(old_ins));
+        let new_body = self.create_child_region(RegionKind::Lambda, body);
+        self.stack
+            .push(CopyItem::Region(std::mem::replace(cr, empty_copy_region())));
+        self.stack
+            .push(CopyItem::Finish(Box::new(CopyFinish::Lambda {
+                old_nid: nid,
+                dst_rid,
+                new_body,
+                param_count,
+                result_count,
+                new_caps,
+                old_out,
+                out_fact,
+                span,
+            })));
+        self.push_region_copy(body, new_body);
     }
 
     #[expect(
@@ -239,6 +289,47 @@ impl CompactEmitter<'_> {
             span,
         })));
         for (src_r, dst_r) in children.into_iter().rev() {
+            self.push_region_copy(src_r, dst_r);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ParBool copy threads frame, node, metadata, inputs, output, fact, and span"
+    )]
+    fn push_par_bool_copy(
+        &mut self,
+        cr: &mut CopyRegion,
+        nid: NodeId,
+        meta: (ParBoolOp, bool, IdSpan),
+        old_ins: &[ValueId],
+        old_out: ValueId,
+        out_fact: EdgeFact,
+        span: Span,
+    ) {
+        let (op, full_scan, branches) = meta;
+        let dst_rid = cr.dst_rid;
+        let br_ids = self.src.par_bool_branches(branches).unwrap_or(&[]).to_vec();
+        let new_fwd = self.map_vals(old_ins);
+        let mut new_branches = Vec::with_capacity(br_ids.len());
+        for &br in &br_ids {
+            new_branches.push(self.create_child_region(RegionKind::ParBoolBranch, br));
+        }
+        let parent = std::mem::replace(cr, empty_copy_region());
+        self.stack.push(CopyItem::Region(parent));
+        self.stack
+            .push(CopyItem::Finish(Box::new(CopyFinish::ParBool {
+                old_nid: nid,
+                dst_rid,
+                op,
+                full_scan,
+                new_fwd,
+                new_branches: new_branches.clone(),
+                old_out,
+                out_fact,
+                span,
+            })));
+        for (&src_r, &dst_r) in br_ids.iter().zip(new_branches.iter()).rev() {
             self.push_region_copy(src_r, dst_r);
         }
     }
@@ -339,6 +430,29 @@ impl CompactEmitter<'_> {
                     span,
                 );
                 self.finish_multi_out(old_nid, &old_outs, res);
+            }
+            CopyFinish::ParBool {
+                old_nid,
+                dst_rid,
+                op,
+                full_scan,
+                new_fwd,
+                new_branches,
+                old_out,
+                out_fact,
+                span,
+            } => {
+                let res = self.builder.emit_par_bool(
+                    dst_rid,
+                    op,
+                    full_scan,
+                    &new_fwd,
+                    &new_branches,
+                    out_fact,
+                    span,
+                );
+                let (new_nid, out) = self.latch(res, (NodeId(0), ValueId(0)));
+                self.record_outs(old_nid, new_nid, &[old_out], &[out]);
             }
             CopyFinish::Gamma { .. } | CopyFinish::Lambda { .. } => {}
         }

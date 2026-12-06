@@ -125,18 +125,30 @@ impl CloneCtx<'_> {
             NodeKind::Theta { body } => NodeKind::Theta {
                 body: self.queue_child_clone(body, RegionKind::ThetaBody, val_map),
             },
-            NodeKind::Gamma { branches } => {
+            NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+                let rkind = if matches!(kind, NodeKind::Gamma { .. }) {
+                    RegionKind::GammaBranch
+                } else {
+                    RegionKind::ParBoolBranch
+                };
                 let old_brs = self.module.gamma_branches(branches).unwrap_or(&[]).to_vec();
                 let start = u32::try_from(self.module.region_pool.len()).unwrap_or(u32::MAX);
                 for br in old_brs {
-                    let nbr = self.queue_child_clone(br, RegionKind::GammaBranch, val_map);
+                    let nbr = self.queue_child_clone(br, rkind, val_map);
                     self.module.region_pool.push(nbr);
                 }
                 let len = u32::try_from(self.module.region_pool.len())
                     .unwrap_or(0)
                     .saturating_sub(start);
-                NodeKind::Gamma {
-                    branches: IdSpan::new(start, len),
+                let branches = IdSpan::new(start, len);
+                if let NodeKind::ParBool { op, full_scan, .. } = kind {
+                    NodeKind::ParBool {
+                        op,
+                        full_scan,
+                        branches,
+                    }
+                } else {
+                    NodeKind::Gamma { branches }
                 }
             }
             NodeKind::ElseHandle {
@@ -309,7 +321,7 @@ pub(crate) fn region_tree_uses_any_set(
             if let Some(node) = module.nodes.get(nid) {
                 match node.kind {
                     NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => stack.push(body),
-                    NodeKind::Gamma { branches } => {
+                    NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
                         stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
                     }
                     NodeKind::ElseHandle {

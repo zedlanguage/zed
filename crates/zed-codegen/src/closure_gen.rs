@@ -359,11 +359,11 @@ fn finish_lambda_body<M: Module>(
     Ok(())
 }
 
-fn emit_lambda_early_atom<M: Module>(
+fn emit_lambda_early_word<M: Module>(
     mctx: &mut LowerModuleCtx<'_, M>,
     builder: &mut FunctionBuilder<'_>,
     cond: Value,
-    atom_id: u32,
+    ret_word: (Value, Value),
     ctx_val: Value,
     args_ptr: Value,
     args_len: Value,
@@ -374,9 +374,7 @@ fn emit_lambda_early_atom<M: Module>(
     builder.switch_to_block(fail_blk);
     builder.seal_block(fail_blk);
     emit_drop_args(mctx, builder, ctx_val, args_ptr, args_len, false);
-    let et = builder.ins().iconst(types::I64, tag::ATOM as i64);
-    let ep = builder.ins().iconst(types::I64, i64::from(atom_id));
-    builder.ins().return_(&[et, ep]);
+    builder.ins().return_(&[ret_word.0, ret_word.1]);
     builder.switch_to_block(body_blk);
     builder.seal_block(body_blk);
 }
@@ -392,18 +390,21 @@ fn emit_lambda_stack_guard<M: Module>(
         .clif
         .declare_func_in_func(mctx.rt.stack_enter, builder.func);
     let call = builder.ins().call(enter_fn, &[ctx_val]);
-    let st = builder.inst_results(call)[0];
+    let (st, sp) = {
+        let r = builder.inst_results(call);
+        (r[0], r[1])
+    };
     let unit_tag = builder.ins().iconst(types::I64, tag::UNIT as i64);
     let ok = builder.ins().icmp(IntCC::Equal, st, unit_tag);
-    emit_lambda_early_atom(
-        mctx,
-        builder,
-        ok,
-        mctx.atoms.stack_overflow,
-        ctx_val,
-        args_ptr,
-        args_len,
-    );
+    let cancel_id = builder
+        .ins()
+        .iconst(types::I64, i64::from(zed_rt::abi::PAR_BOOL_CANCELLED_ATOM));
+    let is_cancel = builder.ins().icmp(IntCC::Equal, sp, cancel_id);
+    let ovf_id = builder
+        .ins()
+        .iconst(types::I64, i64::from(mctx.atoms.stack_overflow));
+    let ret_p = builder.ins().select(is_cancel, sp, ovf_id);
+    emit_lambda_early_word(mctx, builder, ok, (st, ret_p), ctx_val, args_ptr, args_len);
 }
 
 fn emit_lambda_arity_guard<M: Module>(
@@ -416,15 +417,11 @@ fn emit_lambda_arity_guard<M: Module>(
 ) {
     let expected = builder.ins().iconst(types::I64, i64::from(param_count));
     let ok = builder.ins().icmp(IntCC::Equal, args_len, expected);
-    emit_lambda_early_atom(
-        mctx,
-        builder,
-        ok,
-        mctx.atoms.arity_mismatch,
-        ctx_val,
-        args_ptr,
-        args_len,
-    );
+    let et = builder.ins().iconst(types::I64, tag::ATOM as i64);
+    let ep = builder
+        .ins()
+        .iconst(types::I64, i64::from(mctx.atoms.arity_mismatch));
+    emit_lambda_early_word(mctx, builder, ok, (et, ep), ctx_val, args_ptr, args_len);
 }
 
 #[expect(

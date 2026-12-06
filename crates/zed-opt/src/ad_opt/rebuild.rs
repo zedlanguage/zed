@@ -8,8 +8,8 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_zir::{
-    ApplyTarget, ConstVal, EdgeFact, ElseArm, FuncId, IdSpan, ModuleBuilder, NodeId, NodeKind,
-    ParamSpec, PortOp, PrimOp, RegionId, RegionKind, ValueId, ZirError, ZirModule,
+    ApplyTarget, ConstVal, EdgeFact, ElseArm, FuncId, ModuleBuilder, NodeId, NodeKind, ParamSpec,
+    PortOp, PrimOp, RegionId, RegionKind, ValueId, ZirError, ZirModule,
 };
 
 struct CopyJob {
@@ -104,10 +104,7 @@ impl AdBuilder {
         f: EdgeFact,
         sp: Span,
     ) -> ValueId {
-        let res = self
-            .inner
-            .emit_load_param(r, idx, f, sp)
-            .map(|(_, out)| out);
+        let res = self.inner.emit_load_param(r, idx, f, sp).map(|(_, v)| v);
         self.latch(res, ValueId(0))
     }
 
@@ -158,7 +155,7 @@ impl AdBuilder {
         let res = self
             .inner
             .emit_lambda(r, body, pc, rc, caps, f, sp)
-            .map(|(_, out)| out);
+            .map(|(_, v)| v);
         self.latch(res, ValueId(0))
     }
 
@@ -199,26 +196,23 @@ impl AdBuilder {
     )]
     pub(crate) fn emit_else_handle(
         &mut self,
-        region: RegionId,
+        r: RegionId,
         body: RegionId,
         arms: &[ElseArm],
-        default_arm: Option<RegionId>,
-        inputs: &[ValueId],
-        out_facts: &[EdgeFact],
-        span: Span,
+        def: Option<RegionId>,
+        ins: &[ValueId],
+        fs: &[EdgeFact],
+        sp: Span,
     ) -> Vec<ValueId> {
         let res = self
             .inner
-            .emit_else_handle(region, body, arms, default_arm, inputs, out_facts, span)
+            .emit_else_handle(r, body, arms, def, ins, fs, sp)
             .map(|(_, vs)| vs);
         self.latch(res, Vec::new())
     }
 
     pub(crate) fn finish(self) -> Result<ZirModule, ZirError> {
-        if let Some(e) = self.err {
-            return Err(e);
-        }
-        Ok(self.inner.finish())
+        self.err.map_or_else(|| Ok(self.inner.finish()), Err)
     }
 }
 
@@ -370,6 +364,32 @@ fn emit_copied_node(
         NodeKind::PortCall { port, op } => {
             b.emit_port_call(dst_rid, port, op, mapped_in, out_facts, span)
         }
+        NodeKind::Lambda { .. }
+        | NodeKind::Gamma { .. }
+        | NodeKind::Theta { .. }
+        | NodeKind::ElseHandle { .. }
+        | NodeKind::ParBool { .. } => emit_copied_compound(
+            src, b, dst_rid, kind, mapped_in, out_facts, first, span, worklist,
+        ),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "copies compound ZIR region node and schedules child regions"
+)]
+fn emit_copied_compound(
+    src: &ZirModule,
+    b: &mut AdBuilder,
+    dst_rid: RegionId,
+    kind: NodeKind,
+    mapped_in: &[ValueId],
+    out_facts: &[EdgeFact],
+    first: EdgeFact,
+    span: Span,
+    worklist: &mut Vec<CopyJob>,
+) -> Vec<ValueId> {
+    match kind {
         NodeKind::Lambda {
             body,
             param_count,
@@ -387,12 +407,7 @@ fn emit_copied_node(
             )]
         }
         NodeKind::Gamma { branches } => {
-            let brs: Vec<RegionId> = src
-                .gamma_branches(branches)
-                .unwrap_or(&[])
-                .iter()
-                .map(|&br| alloc_child_region(src, b, br, worklist))
-                .collect();
+            let brs = alloc_branch_regions(src, b, src.gamma_branches(branches), worklist);
             b.emit_gamma(
                 dst_rid,
                 mapped_in[0],
@@ -410,51 +425,48 @@ fn emit_copied_node(
             body,
             arms,
             default_arm,
-        } => emit_copied_else(
-            src,
-            b,
-            dst_rid,
-            body,
-            arms,
-            default_arm,
-            mapped_in,
-            out_facts,
-            span,
-            worklist,
-        ),
+        } => {
+            let dst_body = alloc_child_region(src, b, body, worklist);
+            let dst_arms: Vec<ElseArm> = src
+                .else_arms(arms)
+                .unwrap_or(&[])
+                .iter()
+                .map(|arm| ElseArm {
+                    atom: arm.atom,
+                    handler: alloc_child_region(src, b, arm.handler, worklist),
+                })
+                .collect();
+            let dst_def = default_arm.map(|d| alloc_child_region(src, b, d, worklist));
+            b.emit_else_handle(
+                dst_rid, dst_body, &dst_arms, dst_def, mapped_in, out_facts, span,
+            )
+        }
+        NodeKind::ParBool {
+            op,
+            full_scan,
+            branches,
+        } => {
+            let brs = alloc_branch_regions(src, b, src.par_bool_branches(branches), worklist);
+            let res = b
+                .inner
+                .emit_par_bool(dst_rid, op, full_scan, mapped_in, &brs, first, span)
+                .map(|(_, v)| v);
+            vec![b.latch(res, ValueId(0))]
+        }
+        _ => Vec::new(),
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "copies ElseHandle node and schedules handler regions"
-)]
-fn emit_copied_else(
+fn alloc_branch_regions(
     src: &ZirModule,
     b: &mut AdBuilder,
-    dst_rid: RegionId,
-    body: RegionId,
-    arms: IdSpan,
-    default_arm: Option<RegionId>,
-    mapped_in: &[ValueId],
-    out_facts: &[EdgeFact],
-    span: Span,
+    brs: Option<&[RegionId]>,
     worklist: &mut Vec<CopyJob>,
-) -> Vec<ValueId> {
-    let dst_body = alloc_child_region(src, b, body, worklist);
-    let dst_arms: Vec<ElseArm> = src
-        .else_arms(arms)
-        .unwrap_or(&[])
+) -> Vec<RegionId> {
+    brs.unwrap_or(&[])
         .iter()
-        .map(|arm| ElseArm {
-            atom: arm.atom,
-            handler: alloc_child_region(src, b, arm.handler, worklist),
-        })
-        .collect();
-    let dst_def = default_arm.map(|d| alloc_child_region(src, b, d, worklist));
-    b.emit_else_handle(
-        dst_rid, dst_body, &dst_arms, dst_def, mapped_in, out_facts, span,
-    )
+        .map(|&br| alloc_child_region(src, b, br, worklist))
+        .collect()
 }
 
 fn alloc_child_region(

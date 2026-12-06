@@ -85,6 +85,15 @@ pub enum GuardPos {
     After,
 }
 
+/// Parallel boolean operator kind for [`Term::ParBool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParBoolOp {
+    /// Flat N-ary parallel conjunction (`&&&`).
+    And,
+    /// Flat N-ary parallel disjunction (`|||`).
+    Or,
+}
+
 /// Port boundary operation for [`Term::Port`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PortOp {
@@ -321,6 +330,15 @@ pub enum Term {
     },
     /// Generator 7: named external port boundary operation.
     Port(PortOp),
+    /// Flat N-ary parallel boolean expression (`&&&` / `|||`).
+    ParBool {
+        /// Conjunction (`And`) or disjunction (`Or`).
+        op: ParBoolOp,
+        /// When `true` (`@cryptosafe`), evaluates all operands eagerly without short-circuiting.
+        full_scan: bool,
+        /// Ordered operand terms.
+        operands: Vec<TermId>,
+    },
 }
 
 /// Flat owning arena of kernel terms with parallel source spans.

@@ -77,6 +77,11 @@ fn node_is_pure(
             .unwrap_or(&[])
             .iter()
             .all(|&r| rmeta.region_is_pure(r)),
+        NodeKind::ParBool { branches, .. } => module
+            .par_bool_branches(branches)
+            .unwrap_or(&[])
+            .iter()
+            .all(|&r| rmeta.region_is_pure(r)),
         NodeKind::Theta { body } => rmeta.region_is_pure(body),
         NodeKind::ElseHandle {
             body,

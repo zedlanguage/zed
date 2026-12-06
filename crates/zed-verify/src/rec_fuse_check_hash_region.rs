@@ -241,6 +241,20 @@ impl RegionTreeHasher {
             }
             NodeKind::LoadParam { index } => self.hash_load_param(h, module, region, index),
             NodeKind::Return => h.write_tag(11),
+            NodeKind::ParBool {
+                op,
+                full_scan,
+                branches,
+            } => {
+                let brs = module.par_bool_branches(branches).unwrap_or(&[]);
+                h.write_tag(13);
+                h.write_tag(op.to_tag());
+                h.write_bool(full_scan);
+                h.write_u64(brs.len() as u64);
+                for &br in brs {
+                    h.write_digest(self.child_digest(br));
+                }
+            }
         }
     }
 

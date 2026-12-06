@@ -51,6 +51,13 @@ fn push_child_regions(module: &ZirModule, kind: NodeKind, out: &mut Vec<RegionId
                 }
             }
         }
+        NodeKind::ParBool { branches, .. } => {
+            if let Some(bs) = module.par_bool_branches(branches) {
+                for &b in bs.iter().rev() {
+                    out.push(b);
+                }
+            }
+        }
         NodeKind::ElseHandle {
             body,
             arms,
@@ -129,7 +136,8 @@ fn summarize_region_local(
                     }
                     NodeKind::Apply { .. }
                     | NodeKind::ElseHandle { .. }
-                    | NodeKind::Lambda { .. } => {
+                    | NodeKind::Lambda { .. }
+                    | NodeKind::ParBool { .. } => {
                         sum.has_unsupported_ctrl = true;
                     }
                     NodeKind::Const(_)

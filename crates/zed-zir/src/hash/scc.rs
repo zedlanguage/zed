@@ -212,6 +212,17 @@ impl LivePeerCollector<'_> {
                     self.scratch.stack.push(WalkTarget::Region(br));
                 }
             }
+            NodeKind::ParBool { branches, .. } => {
+                for &br in self
+                    .module
+                    .par_bool_branches(branches)
+                    .unwrap_or(&[])
+                    .iter()
+                    .rev()
+                {
+                    self.scratch.stack.push(WalkTarget::Region(br));
+                }
+            }
             NodeKind::ElseHandle {
                 body,
                 arms,

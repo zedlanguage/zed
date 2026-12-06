@@ -63,6 +63,8 @@ mod print_doc;
 mod print_mu;
 mod print_sort;
 mod print_tydoc;
+/// Canonical fixed-point (`Fixed`/`UFixed`) and quantization (`Quant`) type descriptors.
+pub mod quant;
 /// Canonical structural record types, width subtyping, projection, and `with` updates.
 pub mod record;
 mod record_ops;

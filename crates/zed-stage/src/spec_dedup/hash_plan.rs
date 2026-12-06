@@ -96,16 +96,18 @@ fn seed_base_entries(
         let Some(&cand_fid) = cand.base_cand_fids.get(base_fid.index()) else {
             continue;
         };
-        let arity = cand
-            .module
+        let (m, idx) = (&cand.module, cand_fid.index());
+        let arity = m
             .funcs
             .get(cand_fid)
-            .and_then(|f| cand.module.regions.get(f.body))
+            .and_then(|f| m.regions.get(f.body))
             .map_or(0, |r| r.params.len());
-        let (hash, fact_digest) = (
-            canon_hashes[cand_fid.index()],
-            fact_digests[cand_fid.index()],
-        );
+        let (hash, fact_digest) = (canon_hashes[idx], fact_digests[idx]);
+        let facts = input
+            .spec
+            .fn_facts(def)
+            .cloned()
+            .unwrap_or_else(FactSummary::empty);
         base_hash_by_def.insert(def, (hash, base_fid));
         table.base_entries.insert(
             def,
@@ -117,11 +119,7 @@ fn seed_base_entries(
                 zir_func: Some(base_fid),
                 surviving_params: (0..arity).collect(),
                 effects: input.spec.fn_effects(def),
-                facts: input
-                    .spec
-                    .fn_facts(def)
-                    .cloned()
-                    .unwrap_or_else(FactSummary::empty),
+                facts,
                 is_cryptosafe: cand.decl_meta.cryptosafe_defs.contains(&def),
                 merged_keys: Vec::new(),
                 merged_clones: Vec::new(),
@@ -239,7 +237,6 @@ pub(crate) fn hash_callee_bound_dataflow(ctx: &DataflowHashCtx<'_>, fid: FuncId)
         false,
         &mut vals,
     ))];
-
     while let Some(item) = stack.pop() {
         match item {
             DfWork::Region(mut frame) => {
@@ -252,9 +249,8 @@ pub(crate) fn hash_callee_bound_dataflow(ctx: &DataflowHashCtx<'_>, fid: FuncId)
                     let results = r_opt.map_or(&[][..], |r| r.results.as_slice());
                     frame.reg_h.write_u64(results.len() as u64);
                     for &rv in results {
-                        frame
-                            .reg_h
-                            .write_digest(vals.get(&rv).copied().unwrap_or(Digest::ZERO));
+                        let d = vals.get(&rv).copied().unwrap_or(Digest::ZERO);
+                        frame.reg_h.write_digest(d);
                     }
                     regs.insert(frame.rid, frame.reg_h.finish());
                 }
@@ -320,9 +316,19 @@ fn step_df_node(
     let ins = ctx.module.node_inputs(nid).unwrap_or(&[]);
     let mut children: Vec<(RegionId, &[ValueId], bool)> = Vec::new();
     match kind {
-        NodeKind::Gamma { branches } => {
-            let fwd = ins.get(1..).unwrap_or(&[]);
-            for &b in ctx.module.gamma_branches(branches).unwrap_or(&[]) {
+        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+            let is_g = matches!(kind, NodeKind::Gamma { .. });
+            let fwd = if is_g {
+                ins.get(1..).unwrap_or(&[])
+            } else {
+                ins
+            };
+            let bs = if is_g {
+                ctx.module.gamma_branches(branches)
+            } else {
+                ctx.module.par_bool_branches(branches)
+            };
+            for &b in bs.unwrap_or(&[]) {
                 children.push((b, fwd, false));
             }
         }
@@ -381,12 +387,10 @@ fn hash_df_node(
             h.write_u8(2);
             h.write_u32(index);
             let m = ctx.module;
-            let pd = m
-                .nodes
-                .get(nid)
-                .and_then(|n| m.regions.get(n.region))
+            let reg = m.nodes.get(nid).and_then(|n| m.regions.get(n.region));
+            let pd = reg
                 .and_then(|r| r.params.get(index as usize))
-                .and_then(|pv| vals.get(pv));
+                .and_then(|v| vals.get(v));
             h.write_digest(pd.copied().unwrap_or(Digest::ZERO));
         }
         NodeKind::Prim(op) => {
@@ -405,12 +409,13 @@ fn hash_df_node(
                 h.write_u32(ctx.scc_ranks.get(ci).copied().unwrap_or(0));
             } else {
                 h.write_tag(DF_TAGS[6]);
-                let d = ctx
-                    .canon_hashes
-                    .get(ci)
-                    .map_or(Digest::ZERO, |c| c.as_digest());
-                h.write_digest(d);
+                h.write_digest(ctx.canon_hashes.get(ci).map_or(Digest::ZERO, |c| c.0));
             }
+        }
+        NodeKind::ParBool { op, full_scan, .. } => {
+            h.write_u8(6);
+            h.write_u8(op as u8);
+            h.write_bool(full_scan);
         }
         _ => h.write_u8(5),
     }
@@ -449,10 +454,8 @@ mod tests {
     fn callee_bound_dataflow_covers_load_param_else_default_self_and_peer() {
         let mut interner = Interner::new();
         let (sp, int_f) = (Span::synthetic(), EdgeFact::typed(ZirType::Int));
-        let (atom_f, ps) = (
-            EdgeFact::typed(ZirType::Atom(None)),
-            [ParamSpec::new(int_f.clone())],
-        );
+        let ps = [ParamSpec::new(int_f.clone())];
+        let af = ParamSpec::new(EdgeFact::typed(ZirType::Atom(None)));
         let one = std::slice::from_ref(&int_f);
         let mut b = ModuleBuilder::new();
         if let Ok((f0, b0, _)) = b.begin_function(interner.intern("f0"), &ps, true, sp)
@@ -460,17 +463,19 @@ mod tests {
             && let Ok((_, lp0)) = b.emit_load_param(b0, 0, int_f.clone(), sp)
             && let Ok((eb, _)) = b.create_region(RegionKind::ElseBody, &[])
             && let Ok((_, sc)) = b.emit_apply(eb, ApplyTarget::Direct(f0), &[lp0], one, sp)
-            && let Ok((ed, _)) = b.create_region(RegionKind::ElseHandler, &[ParamSpec::new(atom_f)])
+            && let Ok((ed, _)) = b.create_region(RegionKind::ElseHandler, &[af])
             && let Ok((_, pc)) = b.emit_apply(ed, ApplyTarget::Direct(f1), &[lp0], one, sp)
             && let Ok((_, eo)) = b.emit_else_handle(b0, eb, &[], Some(ed), &[], one, sp)
         {
-            let _ = b.set_region_results(eb, &sc);
-            let _ = b.set_region_results(ed, &pc);
-            let _ = b.set_region_results(b0, &eo);
-            let _ = b.set_region_results(b1, &[p1[0]]);
+            for (r, vs) in [(eb, &sc[..]), (ed, &pc[..]), (b0, &eo[..]), (b1, &p1[..1])] {
+                let _ = b.set_region_results(r, vs);
+            }
+            let z = Digest::ZERO;
+            let (ev, er) = (FastHashMap::default(), FastHashMap::default());
             let mut m = b.finish();
             let _ = m.regions.get_mut(b1).map(|r| r.nodes.push(NodeId(999)));
             let topo = ModuleTopoDeps::build(&m);
+            let ch = [CanonicalSpecHash(z); 2];
             let ctx = DataflowHashCtx {
                 module: &m,
                 topo: &topo,
@@ -479,17 +484,13 @@ mod tests {
                 scc_stamp: &[1, 1],
                 cur_stamp: 1,
                 scc_ranks: &[0, 1],
-                canon_hashes: &[CanonicalSpecHash(Digest::ZERO); 2],
+                canon_hashes: &ch,
             };
-            let (ev, er) = (FastHashMap::default(), FastHashMap::default());
-            assert_eq!(hash_callee_bound_dataflow(&ctx, FuncId(99)), Digest::ZERO);
-            assert_ne!(hash_callee_bound_dataflow(&ctx, f0), Digest::ZERO);
-            assert_ne!(hash_callee_bound_dataflow(&ctx, f1), Digest::ZERO);
-            for kind in [NodeKind::Const(zed_zir::ConstId(99)), NodeKind::Return] {
-                assert_ne!(
-                    hash_df_node(&ctx, NodeId(0), kind, &[], &ev, &er),
-                    Digest::ZERO
-                );
+            assert_eq!(hash_callee_bound_dataflow(&ctx, FuncId(99)), z);
+            assert_ne!(hash_callee_bound_dataflow(&ctx, f0), z);
+            assert_ne!(hash_callee_bound_dataflow(&ctx, f1), z);
+            for k in [NodeKind::Const(zed_zir::ConstId(99)), NodeKind::Return] {
+                assert_ne!(hash_df_node(&ctx, NodeId(0), k, &[], &ev, &er), z);
             }
         }
     }

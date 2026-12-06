@@ -104,6 +104,7 @@ fn parse_node_kind(
                 branches: IdSpan::new(start, len),
             }
         }
+        "par-bool" => crate::par_bool::parse_par_bool_text(lex, module)?,
         "theta" => NodeKind::Theta {
             body: RegionId(lex.parse_prefixed_id('r')?),
         },
@@ -211,6 +212,7 @@ pub(crate) fn parse_regions_section(
             "theta-body" => RegionKind::ThetaBody,
             "else-body" => RegionKind::ElseBody,
             "else-handler" => RegionKind::ElseHandler,
+            "par-bool-branch" => RegionKind::ParBoolBranch,
             other => return Err(lex.err(format!("unknown region kind `{other}`"))),
         };
         lex.expect_rparen()?;

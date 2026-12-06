@@ -332,18 +332,16 @@ impl ResidualRewriter<'_> {
                 body,
                 param_count,
                 result_count,
-            } => {
-                self.step_lambda(
-                    rw,
-                    nid,
-                    body,
-                    (param_count, result_count),
-                    old_ins,
-                    old_outs[0],
-                    out_facts[0].clone(),
-                    span,
-                );
-            }
+            } => self.step_lambda(
+                rw,
+                nid,
+                body,
+                (param_count, result_count),
+                old_ins,
+                old_outs[0],
+                out_facts[0].clone(),
+                span,
+            ),
             NodeKind::Theta { body } => {
                 self.step_theta(rw, nid, body, old_ins, old_outs, out_facts, span);
             }
@@ -351,19 +349,30 @@ impl ResidualRewriter<'_> {
                 body,
                 arms,
                 default_arm,
-            } => {
-                self.step_else_handle(
-                    rw,
-                    nid,
-                    body,
-                    arms,
-                    default_arm,
-                    old_ins,
-                    old_outs,
-                    out_facts,
-                    span,
-                );
-            }
+            } => self.step_else_handle(
+                rw,
+                nid,
+                body,
+                arms,
+                default_arm,
+                old_ins,
+                old_outs,
+                out_facts,
+                span,
+            ),
+            NodeKind::ParBool {
+                op,
+                full_scan,
+                branches,
+            } => self.step_par_bool(
+                rw,
+                nid,
+                (op, full_scan, branches),
+                old_ins,
+                old_outs,
+                out_facts,
+                span,
+            ),
             _ => return false,
         }
         true
@@ -396,17 +405,15 @@ impl ResidualRewriter<'_> {
             NodeKind::Prim(op) => {
                 self.step_prim(rw.dst_region, nid, op, old_ins, old_outs, out_facts, span);
             }
-            NodeKind::Apply { target } => {
-                self.step_apply(
-                    rw.dst_region,
-                    nid,
-                    target,
-                    old_ins,
-                    old_outs,
-                    out_facts,
-                    span,
-                );
-            }
+            NodeKind::Apply { target } => self.step_apply(
+                rw.dst_region,
+                nid,
+                target,
+                old_ins,
+                old_outs,
+                out_facts,
+                span,
+            ),
             NodeKind::PortCall { port, op } => {
                 let new_ins = self.map_vals(old_ins);
                 let res =
@@ -433,15 +440,9 @@ impl ResidualRewriter<'_> {
     }
 
     pub(crate) fn map_val(&mut self, old: ValueId) -> ValueId {
-        let res =
-            self.val_map
-                .get(old.index())
-                .copied()
-                .flatten()
-                .ok_or(ZirError::ValueOutOfBounds {
-                    value: old,
-                    count: self.src.values.len(),
-                });
+        let count = self.src.values.len();
+        let res = self.val_map.get(old.index()).copied().flatten();
+        let res = res.ok_or(ZirError::ValueOutOfBounds { value: old, count });
         self.latch(res, ValueId(0))
     }
 
@@ -466,11 +467,12 @@ mod tests {
         let (fid, body, _) = b
             .begin_function(interner.intern("bad"), &[], true, Span::synthetic())
             .expect("fn");
+        let i_ty = EdgeFact::typed(zed_zir::ZirType::Int);
         let (_, c) = b
             .emit_const(
                 body,
                 ConstVal::Int(zed_num::Int::from(1)),
-                EdgeFact::typed(zed_zir::ZirType::Int),
+                i_ty,
                 Span::synthetic(),
             )
             .expect("c");
@@ -482,17 +484,13 @@ mod tests {
             f.body = RegionId(99);
         }
         let budget = ResidualBudget::new(StageLimits::default());
-        assert!(matches!(
-            rewrite_residual_module(&bad_reg, &empty, &interner, budget),
-            Err(ZirError::RegionOutOfBounds { .. })
-        ));
+        let r1 = rewrite_residual_module(&bad_reg, &empty, &interner, budget);
+        assert!(matches!(r1, Err(ZirError::RegionOutOfBounds { .. })));
         let mut bad_node = base;
         if let Some(reg) = bad_node.regions.get_mut(body) {
             reg.nodes.push(NodeId(99));
         }
-        assert!(matches!(
-            rewrite_residual_module(&bad_node, &empty, &interner, budget),
-            Err(ZirError::NodeOutOfBounds { .. })
-        ));
+        let r2 = rewrite_residual_module(&bad_node, &empty, &interner, budget);
+        assert!(matches!(r2, Err(ZirError::NodeOutOfBounds { .. })));
     }
 }

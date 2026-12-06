@@ -233,6 +233,19 @@ fn push_node_children(
                 });
             }
         }
+        NodeKind::ParBool { branches, .. } => {
+            for &br in module
+                .par_bool_branches(branches)
+                .unwrap_or(&[])
+                .iter()
+                .rev()
+            {
+                stack.push(EmitWork::EnterRegion {
+                    rid: br,
+                    param_sources: Some((nid, 0, 0)),
+                });
+            }
+        }
         NodeKind::Theta { body } => {
             stack.push(EmitWork::EnterRegion {
                 rid: body,
@@ -343,6 +356,11 @@ fn latest_dependency(
                 absorb(br);
             }
         }
+        NodeKind::ParBool { branches, .. } => {
+            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
+                absorb(br);
+            }
+        }
         NodeKind::Theta { body } => absorb(body),
         NodeKind::ElseHandle {
             body,
@@ -392,8 +410,10 @@ fn classify_node_edge(
             Some(coll_v),
         );
     }
-    if matches!(kind, NodeKind::Gamma { .. } | NodeKind::ElseHandle { .. })
-        || is_branch_region(reg_kind)
+    if matches!(
+        kind,
+        NodeKind::Gamma { .. } | NodeKind::ElseHandle { .. } | NodeKind::ParBool { .. }
+    ) || is_branch_region(reg_kind)
     {
         return (DdgEdgeRank::Tier2BranchInduced, max_dep.map(|(_, v)| v));
     }
@@ -403,7 +423,10 @@ fn classify_node_edge(
 const fn is_branch_region(kind: RegionKind) -> bool {
     matches!(
         kind,
-        RegionKind::GammaBranch | RegionKind::ElseBody | RegionKind::ElseHandler
+        RegionKind::GammaBranch
+            | RegionKind::ElseBody
+            | RegionKind::ElseHandler
+            | RegionKind::ParBoolBranch
     )
 }
 

@@ -306,6 +306,9 @@ fn push_control_children(module: &ZirModule, kind: NodeKind, stack: &mut Vec<Reg
         NodeKind::Gamma { branches } => {
             stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
         }
+        NodeKind::ParBool { branches, .. } => {
+            stack.extend_from_slice(module.par_bool_branches(branches).unwrap_or(&[]));
+        }
         NodeKind::Theta { body } => stack.push(body),
         NodeKind::ElseHandle {
             body,
@@ -377,6 +380,17 @@ fn eval_region_atom_set(
         NodeKind::Gamma { branches } => {
             let mut acc = AtomSet::default();
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                if let Some(ba) = reg_atoms.get(br) {
+                    acc.merge_from(ba);
+                } else {
+                    acc.unknown = true;
+                }
+            }
+            acc
+        }
+        NodeKind::ParBool { branches, .. } => {
+            let mut acc = AtomSet::default();
+            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
                 if let Some(ba) = reg_atoms.get(br) {
                     acc.merge_from(ba);
                 } else {

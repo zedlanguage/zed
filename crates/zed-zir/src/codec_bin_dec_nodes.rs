@@ -89,6 +89,7 @@ fn read_node_kind(
             index: r.read_u32()?,
         }),
         10 => Ok(NodeKind::Return),
+        11 => crate::par_bool::read_par_bool_bin(r, module),
         tag => Err(CodecError::UnknownTag {
             offset,
             what: "node_kind",
@@ -167,6 +168,7 @@ pub(crate) fn read_regions(
             3 => RegionKind::ThetaBody,
             4 => RegionKind::ElseBody,
             5 => RegionKind::ElseHandler,
+            6 => RegionKind::ParBoolBranch,
             tag => {
                 return Err(CodecError::UnknownTag {
                     offset: kind_off,

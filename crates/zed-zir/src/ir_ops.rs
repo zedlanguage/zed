@@ -4,6 +4,7 @@ use zed_intern::SymId;
 use zed_num::{CanonF32, CanonF64, Int, Rat};
 
 use crate::ir::{ConstId, FuncId, IdSpan, RegionId};
+pub use crate::par_bool::ParBoolOp;
 
 /// Constant literal payload pooled in [`crate::ZirModule::consts`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -404,6 +405,16 @@ pub enum NodeKind {
     /// Structured multi-way conditional/match branch owning regions in `region_pool[branches]`.
     Gamma {
         /// Slice of branch [`RegionId`]s in [`crate::ZirModule::region_pool`].
+        branches: IdSpan,
+    },
+    /// Flat N-ary parallel temporal short-circuit boolean (`&&&` / `|||`) owning
+    /// operand branch regions in `region_pool[branches]`.
+    ParBool {
+        /// Conjunction (`&&&`) or disjunction (`|||`).
+        op: ParBoolOp,
+        /// `true` under `@cryptosafe` full-scan (branch-free eager evaluation).
+        full_scan: bool,
+        /// Slice of operand [`RegionId`]s (`len >= 2`) in [`crate::ZirModule::region_pool`].
         branches: IdSpan,
     },
     /// Structured tail-controlled loop owning `body` (`RegionKind::ThetaBody`).

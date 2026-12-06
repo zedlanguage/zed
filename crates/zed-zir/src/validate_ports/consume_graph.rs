@@ -148,6 +148,11 @@ fn collect_node_tag_edges(
                 add_tag_edges(m, br, fwd, outs, (0, 0, false, None), hubs, adj);
             }
         }
+        NodeKind::ParBool { branches, .. } => {
+            for &br in m.par_bool_branches(branches).unwrap_or(&[]) {
+                add_tag_edges(m, br, ins, outs, (0, 0, false, None), hubs, adj);
+            }
+        }
         NodeKind::Theta { body } => {
             add_tag_edges(m, body, ins, outs, (0, 1, true, None), hubs, adj);
         }

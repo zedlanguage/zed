@@ -15,6 +15,10 @@
 //!   bit-identically across `1..=256` worker threads.
 
 use crate::Scheduler;
+pub use crate::cancel_group::{
+    CancelGroup, CancelToken, ParBoolLaneResult, ParBoolOutcome, RtParBoolOp, TaskPriority,
+    eval_par_bool_parallel, eval_par_bool_serial, eval_par_bool_with_group,
+};
 pub use crate::heartbeat_clock::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_INITIAL_DEQUE_CAP, DEFAULT_MAX_DEQUE_CAP,
     DEFAULT_MAX_UNFOLDING_DEPTH, DEFAULT_TIMED_CHECK_STRIDE, HeartbeatClockHandle, HeartbeatConfig,
@@ -60,6 +64,10 @@ impl Scheduler for HeartbeatScheduler {
         let ctx = WorkerCtx::external(self.state(), true);
         ctx.join_scoped(|_| fa(), |_| fb())
     }
+
+    fn idle_workers(&self) -> usize {
+        self.idle_workers()
+    }
 }
 
 /// Largest power of two strictly less than `n` (`n >= 2`), defining Zed's
@@ -89,6 +97,36 @@ impl WorkerCtx<'_> {
         B: Send,
     {
         self.join_scoped(fa, fb)
+    }
+
+    /// Launches `workers` cooperative driver invocations across the pool using
+    /// `O(log workers)` stack-pinned bisection (`<= 8` frames for `256` workers).
+    pub(crate) fn run_driver_swarm(
+        &self,
+        workers: usize,
+        priority: TaskPriority,
+        f: &(dyn Fn(&WorkerCtx<'_>) + Sync),
+    ) {
+        let active = workers.min(self.worker_count()).max(1);
+        self.run_driver_split(active, priority, f);
+    }
+
+    fn run_driver_split(
+        &self,
+        count: usize,
+        priority: TaskPriority,
+        f: &(dyn Fn(&WorkerCtx<'_>) + Sync),
+    ) {
+        if count <= 1 {
+            f(self);
+            return;
+        }
+        let mid = count / 2;
+        let _ = self.join_with_priority(
+            priority,
+            |ctx| ctx.run_driver_split(mid, priority, f),
+            |ctx| ctx.run_driver_split(count - mid, priority, f),
+        );
     }
 
     /// Executes a generic divide-and-conquer computation with heartbeat promotion.

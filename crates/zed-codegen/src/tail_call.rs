@@ -99,6 +99,9 @@ fn count_contified_per_func(zir: &ZirModule, plan: &ContifyPlan) -> Vec<usize> {
                         NodeKind::Gamma { branches } => {
                             stack.extend_from_slice(zir.gamma_branches(branches).unwrap_or(&[]));
                         }
+                        NodeKind::ParBool { branches, .. } => {
+                            stack.extend_from_slice(zir.par_bool_branches(branches).unwrap_or(&[]));
+                        }
                         NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => {
                             stack.push(body);
                         }
@@ -454,6 +457,12 @@ fn region_has_non_tail_calls_inner(
                         };
                         let chosen = nopt.static_gamma_branch.and_then(|c| brs.get(c));
                         stack.extend_from_slice(chosen.map_or(brs, std::slice::from_ref));
+                    }
+                    NodeKind::ParBool { branches, .. } => {
+                        let Some(brs) = zir.par_bool_branches(branches) else {
+                            return true;
+                        };
+                        stack.extend_from_slice(brs);
                     }
                     NodeKind::Theta { body } => stack.push(body),
                     NodeKind::ElseHandle {

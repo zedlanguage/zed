@@ -223,6 +223,7 @@ const fn is_reuse_barrier(kind: NodeKind) -> bool {
             | NodeKind::Gamma { .. }
             | NodeKind::Theta { .. }
             | NodeKind::ElseHandle { .. }
+            | NodeKind::ParBool { .. }
             | NodeKind::PortCall { .. }
     )
 }

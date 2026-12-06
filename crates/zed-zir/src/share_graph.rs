@@ -26,6 +26,8 @@ pub(crate) struct LambdaInfo {
 /// functions, and call SCCs.
 pub(crate) struct RegionShareMeta {
     pub(crate) nearest_par_boundary: Vec<Option<RegionId>>,
+    pub(crate) parent_par_boundary: Vec<Option<RegionId>>,
+    pub(crate) par_boundary_owner: Vec<Option<(RegionId, NodeId)>>,
     pub(crate) region_lambda: Vec<Option<u32>>,
     pub(crate) lambda_depth: Vec<u32>,
     pub(crate) lambdas: Vec<LambdaInfo>,
@@ -108,7 +110,14 @@ impl RegionShareMeta {
     }
 }
 
-type ChildRegionEdge = (RegionId, Option<NodeId>, Option<NodeId>, bool);
+#[derive(Clone, Copy)]
+struct ChildRegionEdge {
+    child: RegionId,
+    lam_owner: Option<NodeId>,
+    else_owner: Option<NodeId>,
+    par_bool_owner: Option<NodeId>,
+    is_par_edge: bool,
+}
 
 struct RegionForest {
     children: Vec<Vec<ChildRegionEdge>>,
@@ -132,6 +141,8 @@ pub(crate) fn build_region_share_meta(module: &ZirModule, roots: &ShareRoots) ->
     );
     RegionShareMeta {
         nearest_par_boundary: walk.nearest_par_boundary,
+        parent_par_boundary: walk.parent_par_boundary,
+        par_boundary_owner: walk.par_boundary_owner,
         region_lambda: walk.region_lambda,
         lambda_depth: walk.lambda_depth,
         lambdas: walk.lambdas,
@@ -201,23 +212,44 @@ fn collect_node_child_regions(
     has_parent: &mut [bool],
     is_par_boundary: &mut [bool],
 ) {
-    let mut add = |child: RegionId, lam: Option<NodeId>, eh: Option<NodeId>, par_edge: bool| {
+    let mut add = |child: RegionId,
+                   lam_owner: Option<NodeId>,
+                   else_owner: Option<NodeId>,
+                   par_bool_owner: Option<NodeId>,
+                   is_par_edge: bool| {
         if child.index() < has_parent.len() {
             has_parent[child.index()] = true;
-            if par_edge {
+            if is_par_edge {
                 is_par_boundary[child.index()] = true;
             }
-            out.push((child, lam, eh, par_edge));
+            out.push(ChildRegionEdge {
+                child,
+                lam_owner,
+                else_owner,
+                par_bool_owner,
+                is_par_edge,
+            });
         }
     };
     match kind {
-        NodeKind::Lambda { body, .. } => add(body, Some(nid), None, false),
+        NodeKind::Lambda { body, .. } => add(body, Some(nid), None, None, false),
         NodeKind::Gamma { branches } => {
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                add(br, None, None, par_node);
+                add(br, None, None, None, par_node);
             }
         }
-        NodeKind::Theta { body } => add(body, None, None, par_node),
+        NodeKind::ParBool {
+            full_scan,
+            branches,
+            ..
+        } => {
+            let par_edge = !full_scan || par_node;
+            let pb_owner = par_edge.then_some(nid);
+            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
+                add(br, None, None, pb_owner, par_edge);
+            }
+        }
+        NodeKind::Theta { body } => add(body, None, None, None, par_node),
         NodeKind::ElseHandle {
             body,
             arms,
@@ -225,12 +257,12 @@ fn collect_node_child_regions(
         } => {
             let has_handlers =
                 !module.else_arms(arms).unwrap_or(&[]).is_empty() || default_arm.is_some();
-            add(body, None, has_handlers.then_some(nid), par_node);
+            add(body, None, has_handlers.then_some(nid), None, par_node);
             for arm in module.else_arms(arms).unwrap_or(&[]) {
-                add(arm.handler, None, None, par_node);
+                add(arm.handler, None, None, None, par_node);
             }
             if let Some(def) = default_arm {
-                add(def, None, None, par_node);
+                add(def, None, None, None, par_node);
             }
         }
         _ => {}
@@ -239,6 +271,8 @@ fn collect_node_child_regions(
 
 struct WalkResult {
     nearest_par_boundary: Vec<Option<RegionId>>,
+    parent_par_boundary: Vec<Option<RegionId>>,
+    par_boundary_owner: Vec<Option<(RegionId, NodeId)>>,
     region_lambda: Vec<Option<u32>>,
     lambda_depth: Vec<u32>,
     lambdas: Vec<LambdaInfo>,
@@ -250,6 +284,8 @@ struct WalkResult {
 fn walk_region_forest(module: &ZirModule, forest: &RegionForest) -> WalkResult {
     let r_count = module.regions.len();
     let mut nearest_par_boundary: Vec<Option<RegionId>> = vec![None; r_count];
+    let mut parent_par_boundary: Vec<Option<RegionId>> = vec![None; r_count];
+    let mut par_boundary_owner: Vec<Option<(RegionId, NodeId)>> = vec![None; r_count];
     let mut region_lambda: Vec<Option<u32>> = vec![None; r_count];
     let mut lambda_depth = vec![0u32; r_count];
     let mut lambdas: Vec<LambdaInfo> = Vec::new();
@@ -271,19 +307,23 @@ fn walk_region_forest(module: &ZirModule, forest: &RegionForest) -> WalkResult {
     }
     while let Some(rid) = stack.pop() {
         let p_idx = rid.index();
-        for &(child, lam_owner, else_owner, is_par_edge) in &forest.children[p_idx] {
-            let c_idx = child.index();
+        for &edge in &forest.children[p_idx] {
+            let c_idx = edge.child.index();
             if c_idx >= r_count {
                 continue;
             }
-            let boundary = if forest.is_par_boundary[c_idx] || is_par_edge {
-                Some(child)
+            let boundary = if forest.is_par_boundary[c_idx] || edge.is_par_edge {
+                parent_par_boundary[c_idx] = nearest_par_boundary[p_idx];
+                if let Some(pb_nid) = edge.par_bool_owner {
+                    par_boundary_owner[c_idx] = Some((rid, pb_nid));
+                }
+                Some(edge.child)
             } else {
                 nearest_par_boundary[p_idx]
             };
             nearest_par_boundary[c_idx] = boundary;
             region_parallel[c_idx] = region_parallel[p_idx] || boundary.is_some();
-            if let Some(lam_nid) = lam_owner {
+            if let Some(lam_nid) = edge.lam_owner {
                 let id = u32::try_from(lambdas.len()).unwrap_or(u32::MAX);
                 let depth = lambda_depth[p_idx] + 1;
                 let val = module
@@ -302,13 +342,15 @@ fn walk_region_forest(module: &ZirModule, forest: &RegionForest) -> WalkResult {
                 region_lambda[c_idx] = region_lambda[p_idx];
                 lambda_depth[c_idx] = lambda_depth[p_idx];
             }
-            enclosing_else[c_idx] = else_owner.or(enclosing_else[p_idx]);
+            enclosing_else[c_idx] = edge.else_owner.or(enclosing_else[p_idx]);
             region_func[c_idx] = region_func[p_idx];
-            stack.push(child);
+            stack.push(edge.child);
         }
     }
     WalkResult {
         nearest_par_boundary,
+        parent_par_boundary,
+        par_boundary_owner,
         region_lambda,
         lambda_depth,
         lambdas,

@@ -127,7 +127,7 @@ fn map_regions_to_funcs(zir: &ZirModule) -> DenseMap<RegionId, Option<FuncId>> {
         for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
             if let Some(node) = zir.nodes.get(nid) {
                 match node.kind {
-                    NodeKind::Gamma { branches } => {
+                    NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
                         for &br in zir.gamma_branches(branches).unwrap_or(&[]) {
                             owner.insert(br, Some(fid));
                             stack.push((br, fid));

@@ -181,6 +181,11 @@ impl<'a> ShareSolver<'a> {
                 target: ApplyTarget::Indirect,
             } => self.wire_indirect_apply(inputs, outputs),
             NodeKind::Gamma { branches } => self.wire_gamma(branches, inputs, outputs),
+            NodeKind::ParBool {
+                full_scan,
+                branches,
+                ..
+            } => self.wire_par_bool(full_scan, branches, inputs, outputs),
             NodeKind::Theta { body } => self.wire_theta(body, inputs, outputs),
             NodeKind::ElseHandle {
                 body,
@@ -269,7 +274,30 @@ impl<'a> ShareSolver<'a> {
                 self.link_bi(sel, out);
             }
         }
-        let fwd = inputs.get(1..).unwrap_or(&[]);
+        self.wire_branch_io(branches, inputs.get(1..).unwrap_or(&[]), outputs);
+    }
+
+    fn wire_par_bool(
+        &mut self,
+        full_scan: bool,
+        branches: crate::ir::IdSpan,
+        inputs: &[ValueId],
+        outputs: &[ValueId],
+    ) {
+        if !full_scan {
+            for &v in inputs.iter().chain(outputs) {
+                self.seed(v);
+            }
+        }
+        self.wire_branch_io(branches, inputs, outputs);
+    }
+
+    fn wire_branch_io(
+        &mut self,
+        branches: crate::ir::IdSpan,
+        fwd: &[ValueId],
+        outputs: &[ValueId],
+    ) {
         for &br in self.module.gamma_branches(branches).unwrap_or(&[]) {
             if let Some(breg) = self.module.regions.get(br) {
                 for (&f_val, &bp) in fwd.iter().zip(&breg.params) {
@@ -366,20 +394,17 @@ impl<'a> ShareSolver<'a> {
         }
         match op {
             PortOp::Read => {
-                if let Some(&val) = outputs.first() {
-                    self.seed(val);
+                if let Some(&v) = outputs.first() {
+                    self.seed(v);
                 }
             }
             PortOp::Push => {
-                if let Some(&val) = inputs.get(1) {
-                    self.seed(val);
+                if let Some(&v) = inputs.get(1) {
+                    self.seed(v);
                 }
             }
             PortOp::Sync => {
-                for &v in inputs.iter().skip(1) {
-                    self.seed(v);
-                }
-                for &v in outputs.iter().skip(1) {
+                for &v in inputs.iter().skip(1).chain(outputs.iter().skip(1)) {
                     self.seed(v);
                 }
             }
@@ -423,14 +448,11 @@ pub(crate) fn else_handler_regions(
     default_arm: Option<RegionId>,
 ) -> Vec<RegionId> {
     let arm_slice = module.else_arms(arms).unwrap_or(&[]);
-    let mut out = Vec::with_capacity(arm_slice.len() + usize::from(default_arm.is_some()));
-    for arm in arm_slice {
-        out.push(arm.handler);
-    }
-    if let Some(def) = default_arm {
-        out.push(def);
-    }
-    out
+    arm_slice
+        .iter()
+        .map(|a| a.handler)
+        .chain(default_arm)
+        .collect()
 }
 
 fn materialize_plan(
@@ -443,32 +465,24 @@ fn materialize_plan(
     for (idx, &mode) in modes.iter().enumerate() {
         value_modes.insert(ValueId(u32::try_from(idx).unwrap_or(u32::MAX)), mode);
     }
-
     let mut func_summaries = DenseMap::with_capacity(module.funcs.len());
-    // Materialize function summaries in deterministic bottom-up Tarjan SCC order.
-    for comp in &meta.call_scc_order {
-        for &fid in comp {
-            if let Some(func) = module.funcs.get(fid)
-                && let Some(breg) = module.regions.get(func.body)
-            {
-                let param_modes = breg.params.iter().map(|v| modes[v.index()]).collect();
-                let result_modes = breg.results.iter().map(|v| modes[v.index()]).collect();
-                let summary = FuncShareSummary {
-                    param_modes,
-                    result_modes,
-                    may_run_in_parallel: meta.func_parallel[fid.index()],
-                    call_scc: meta.func_scc[fid.index()],
-                };
-                func_summaries.insert(fid, summary);
-            }
+    for &fid in meta.call_scc_order.iter().flatten() {
+        if let Some(func) = module.funcs.get(fid)
+            && let Some(breg) = module.regions.get(func.body)
+        {
+            let summary = FuncShareSummary {
+                param_modes: breg.params.iter().map(|v| modes[v.index()]).collect(),
+                result_modes: breg.results.iter().map(|v| modes[v.index()]).collect(),
+                may_run_in_parallel: meta.func_parallel[fid.index()],
+                call_scc: meta.func_scc[fid.index()],
+            };
+            func_summaries.insert(fid, summary);
         }
     }
-
     let mut region_parallel = DenseMap::with_capacity(module.regions.len());
     for (idx, &par) in meta.region_parallel.iter().enumerate() {
         region_parallel.insert(RegionId(u32::try_from(idx).unwrap_or(u32::MAX)), par);
     }
-
     let promote_to_atomic = collect_required_promote_sites(module, roots, meta, modes);
     let mut plan = SharePlan {
         value_modes,

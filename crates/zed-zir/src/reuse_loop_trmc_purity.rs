@@ -142,6 +142,7 @@ fn node_is_total_pure(module: &ZirModule, self_fid: FuncId, nid: NodeId) -> bool
         } => c == self_fid,
         NodeKind::Prim(op) => prim_is_total_pure(module, nid, op),
         NodeKind::Theta { .. }
+        | NodeKind::ParBool { .. }
         | NodeKind::Return
         | NodeKind::PortCall { .. }
         | NodeKind::Apply {

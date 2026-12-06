@@ -146,6 +146,7 @@ struct DeadFrame {
 #[derive(Clone, Copy)]
 enum ChildRole<'a> {
     Gamma(u32),
+    ParBool(u32),
     Theta,
     Lambda,
     ElseBody,
@@ -203,6 +204,7 @@ fn child_enclosing_sig(parent: Digest, ctrl_slot: Option<u32>, role: ChildRole<'
         ChildRole::ElseBody => h.write_tag(3),
         ChildRole::ElseDefault => h.write_tag(4),
         ChildRole::ElseArm(atom) => h.write_variant(5, |h| h.write_str(atom)),
+        ChildRole::ParBool(i) => h.write_variant(6, |h| h.write_u32(i)),
     }
     h.finish()
 }
@@ -369,6 +371,7 @@ impl<'b> DeadCollector<'_, 'b> {
             NodeKind::Lambda { .. } => ChildRole::Lambda,
             NodeKind::Theta { .. } => ChildRole::Theta,
             NodeKind::Gamma { .. } => ChildRole::Gamma(u32::try_from(idx).unwrap_or(u32::MAX)),
+            NodeKind::ParBool { .. } => ChildRole::ParBool(u32::try_from(idx).unwrap_or(u32::MAX)),
             NodeKind::ElseHandle { arms, .. } => {
                 if idx == 0 {
                     ChildRole::ElseBody

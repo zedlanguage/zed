@@ -4,13 +4,17 @@
 //! rather than touching hidden global or thread-local mutable state.
 
 use std::fmt;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use crate::cancel_group::CancelToken;
 use crate::fuel::FuelScopeStack;
 use crate::heap::RtHeap;
 use crate::limits::{LimitTracker, MainLimits};
 use crate::ports::RtPortHost;
 use crate::word::{Word, builtin_atom};
+
+static NEVER_CANCELLED_FLAG: AtomicBool = AtomicBool::new(false);
 
 /// Default maximum call-frame nesting depth before returning `#stackOverflow`.
 pub const DEFAULT_STACK_LIMIT: u32 = 4_096;
@@ -115,6 +119,7 @@ pub struct RtContext {
     pub limits: LimitTracker,
     /// Active `@fuel(n)` SCC scope stack for re-entrant closure/callback calls.
     pub fuel: FuelScopeStack,
+    cancel_token: Option<CancelToken>,
     ports: Option<Box<dyn RtPortHost>>,
     started: Instant,
 }
@@ -131,6 +136,7 @@ impl fmt::Debug for RtContext {
             .field("heap", &self.heap)
             .field("stack", &self.stack)
             .field("limits", &self.limits)
+            .field("has_cancel_token", &self.cancel_token.is_some())
             .field("has_ports", &self.ports.is_some())
             .finish()
     }
@@ -147,6 +153,7 @@ impl RtContext {
             stack: StackGuard::new(stack_limit),
             limits,
             fuel: FuelScopeStack::new(),
+            cancel_token: None,
             ports: None,
             started: Instant::now(),
         }
@@ -166,6 +173,7 @@ impl RtContext {
             stack: StackGuard::new(stack_limit),
             limits,
             fuel: FuelScopeStack::new(),
+            cancel_token: None,
             ports: None,
             started: Instant::now(),
         }
@@ -186,9 +194,43 @@ impl RtContext {
             stack: StackGuard::new(stack_limit),
             limits,
             fuel: FuelScopeStack::new(),
+            cancel_token: None,
             ports: None,
             started: Instant::now(),
         }
+    }
+
+    /// Returns the active cooperative [`CancelToken`] attached to this context, if any.
+    #[must_use]
+    pub fn cancel_token(&self) -> Option<&CancelToken> {
+        self.cancel_token.as_ref()
+    }
+
+    /// Replaces the active cooperative [`CancelToken`] attached to this context,
+    /// returning the previous token (if any).
+    pub fn set_cancel_token(&mut self, token: Option<CancelToken>) -> Option<CancelToken> {
+        std::mem::replace(&mut self.cancel_token, token)
+    }
+
+    /// Returns `true` iff an attached [`CancelToken`] has been cancelled (`O(1)`, lock-free).
+    #[inline]
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_token
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+    }
+
+    /// Returns a pointer to the active `AtomicBool` cancellation flag (`u8`),
+    /// or a static `false` flag when no cancel token is attached.
+    #[inline]
+    #[must_use]
+    pub(crate) fn cancel_flag_ptr(&self) -> *const u8 {
+        let flag = self
+            .cancel_token
+            .as_ref()
+            .map_or(&NEVER_CANCELLED_FLAG, CancelToken::atomic_flag);
+        std::ptr::from_ref(flag).cast::<u8>()
     }
 
     /// Attaches a capability-enforcing port host and anchors wall-clock limit tracking.

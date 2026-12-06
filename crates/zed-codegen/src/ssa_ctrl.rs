@@ -1,5 +1,8 @@
-//! Structured RVSDG control-flow (`Gamma`, `Theta`, `ElseHandle`), direct
+//! Structured RVSDG control-flow (`Gamma`, `Theta`, `ElseHandle`, `ParBool`), direct
 //! call (`ApplyTarget::Direct`), and port-call SSA CFG lowering (`R1-08a`).
+
+#[path = "ssa_lower_par_bool.rs"]
+pub(crate) mod ssa_lower_par_bool;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, InstBuilder, Value, types};
@@ -172,6 +175,7 @@ pub fn emit_theta<M: Module>(
     };
     let (&cond_val, next_carried) =
         crate::need(body_res.split_first(), "theta missing continue pred")?;
+    let cond_val = ssa_lower_par_bool::mask_theta_cond_for_cancel(fl, cond_val);
 
     let exit_blk = fl.builder.create_block();
     append_merge_params(&mut fl.builder, exit_blk, &out_reprs);

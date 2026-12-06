@@ -316,7 +316,7 @@ fn remap_node_kind(
             result_count,
         },
         NodeKind::Theta { body } => NodeKind::Theta { body: map_r(body) },
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
             let start = u32::try_from(out.region_pool.len()).unwrap_or(u32::MAX);
             for &br in gamma_brs(module, branches) {
                 out.region_pool.push(map_r(br));
@@ -324,8 +324,15 @@ fn remap_node_kind(
             let len = u32::try_from(out.region_pool.len())
                 .unwrap_or(0)
                 .saturating_sub(start);
-            NodeKind::Gamma {
-                branches: IdSpan::new(start, len),
+            let branches = IdSpan::new(start, len);
+            if let NodeKind::ParBool { op, full_scan, .. } = kind {
+                NodeKind::ParBool {
+                    op,
+                    full_scan,
+                    branches,
+                }
+            } else {
+                NodeKind::Gamma { branches }
             }
         }
         NodeKind::ElseHandle {

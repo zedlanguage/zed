@@ -10,8 +10,8 @@ use crate::eval::{EvalOutcome, EvalSession, FoldOpEval, FrameResult, StepTarget}
 use crate::eval_fold_trampoline::{FoldFlatState, FoldNestedState};
 use crate::eval_trampoline::{CursorPredState, GroupStepState, LatticeFixState};
 use crate::term::{
-    DiscardMode, FixKind, FoldOp, FoldPolicy, GuardPos, MatchArm, Pattern, Prim, ReindexWitness,
-    Term, TermArena, TermId,
+    DiscardMode, FixKind, FoldOp, FoldPolicy, GuardPos, MatchArm, ParBoolOp, Pattern, Prim,
+    ReindexWitness, Term, TermArena, TermId,
 };
 use crate::value::{FamilyId, IntRange, Value, merge_failure_atoms, surface_eq};
 
@@ -93,6 +93,14 @@ pub(crate) enum Frame {
     IfCond {
         then_br: TermId,
         else_br: TermId,
+    },
+    ParBool {
+        op: ParBoolOp,
+        full_scan: bool,
+        tid: TermId,
+        next_idx: usize,
+        acc_bool: bool,
+        first_atom: Option<Value>,
     },
     ElseExpr {
         tid: TermId,

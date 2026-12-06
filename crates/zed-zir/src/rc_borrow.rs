@@ -253,6 +253,7 @@ impl<'a> BorrowCtx<'a> {
                 }
             }
             NodeKind::Const(_)
+            | NodeKind::ParBool { .. }
             | NodeKind::PortCall {
                 op: PortOp::Read, ..
             }
@@ -384,6 +385,11 @@ fn collect_fixed_borrowed(module: &ZirModule) -> BitSet {
                     fix_params(def_rid, 1);
                 }
             }
+            NodeKind::ParBool { branches, .. } => {
+                for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
+                    fix_params(br, 0);
+                }
+            }
             _ => {}
         }
     }
@@ -468,6 +474,7 @@ fn compute_node_input_modes(
                 }
                 NodeKind::Theta { body } => reg_mode(body, slot).unwrap_or(OwnershipMode::Owned),
                 NodeKind::Const(_)
+                | NodeKind::ParBool { .. }
                 | NodeKind::ElseHandle { .. }
                 | NodeKind::PortCall {
                     op: PortOp::Read, ..

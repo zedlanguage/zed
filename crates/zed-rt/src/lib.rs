@@ -27,6 +27,10 @@ pub mod abi_maps;
 pub mod abi_objects;
 pub mod abi_ports;
 pub mod bytes;
+pub mod cancel_group;
+pub mod cancel_group_abi;
+mod cancel_group_clone;
+mod cancel_group_par;
 pub mod codec_bin;
 pub mod codec_text;
 pub mod dbsp;
@@ -149,6 +153,10 @@ mod zset_float_forest;
 mod zset_ops;
 mod zset_trace;
 
+pub use cancel_group::{
+    CancelGroup, CancelToken, ParBoolLaneResult, ParBoolOutcome, RtParBoolOp, TaskPriority,
+    eval_par_bool_parallel, eval_par_bool_serial, eval_par_bool_with_group,
+};
 pub use codec_bin::{
     Base64Decoder, BinCodecError, BinCursor, CANON_F32_NAN_BITS, DelimitedDecoder, Endian,
     FixedSizeDecoder, FrameSlice, HeapFrameSlice, HexDecoder, LengthPrefixedDecoder, LengthWidth,
@@ -295,6 +303,12 @@ pub trait Scheduler {
         FB: FnOnce() -> B + Send,
         A: Send,
         B: Send;
+
+    /// Returns an `O(1)` atomic count of spare idle background workers
+    /// (`0` on single-threaded or saturated schedulers).
+    fn idle_workers(&self) -> usize {
+        0
+    }
 }
 
 /// Deterministic single-threaded baseline scheduler.

@@ -234,6 +234,11 @@ pub(crate) fn node_pure_total_with_table(
             .unwrap_or(&[])
             .iter()
             .all(|&br| region_pure.get(br.index()).copied().unwrap_or(false)),
+        NodeKind::ParBool { branches, .. } => module
+            .par_bool_branches(branches)
+            .unwrap_or(&[])
+            .iter()
+            .all(|&br| region_pure.get(br.index()).copied().unwrap_or(false)),
         NodeKind::ElseHandle {
             body,
             arms,
@@ -343,6 +348,11 @@ fn node_plain_fuse_safe(
             .unwrap_or(&[])
             .iter()
             .all(|&br| plain_safe.get(br.index()).copied().unwrap_or(false)),
+        NodeKind::ParBool { branches, .. } => module
+            .par_bool_branches(branches)
+            .unwrap_or(&[])
+            .iter()
+            .all(|&br| plain_safe.get(br.index()).copied().unwrap_or(false)),
         NodeKind::Apply { target } => match target {
             ApplyTarget::Direct(fid) => func_no_fail.get(fid.index()).copied().unwrap_or(false),
             ApplyTarget::Indirect => module
@@ -408,6 +418,11 @@ pub(crate) fn for_each_child_region(module: &ZirModule, nid: NodeId, mut f: impl
         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => f(body),
         NodeKind::Gamma { branches } => {
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                f(br);
+            }
+        }
+        NodeKind::ParBool { branches, .. } => {
+            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
                 f(br);
             }
         }

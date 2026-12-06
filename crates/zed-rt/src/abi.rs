@@ -32,6 +32,10 @@ pub use crate::abi_ports::{
     zed_rt_port_file_write, zed_rt_port_stderr_write, zed_rt_port_stdin_read_line,
     zed_rt_port_stdout_write,
 };
+pub use crate::cancel_group_abi::{
+    PAR_BOOL_CANCELLED_ATOM, ParBoolLaneFn, zed_rt_ctx_is_cancelled,
+    zed_rt_par_bool_combine_full_scan, zed_rt_par_bool_run,
+};
 
 pub(crate) fn error_atom(err: &RtError) -> Word {
     let id = match err {
@@ -302,6 +306,9 @@ pub unsafe extern "C" fn zed_rt_stack_enter(ctx: *mut RtContext) -> Word {
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
+    if c.is_cancelled() {
+        return Word::atom(crate::cancel_group_abi::PAR_BOOL_CANCELLED_ATOM);
+    }
     match c.stack.enter() {
         Ok(()) => Word::unit(),
         Err(atom) => atom,

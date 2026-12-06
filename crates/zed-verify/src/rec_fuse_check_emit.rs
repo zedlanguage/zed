@@ -22,6 +22,9 @@ pub(crate) fn collect_kind_children(module: &ZirModule, kind: NodeKind, out: &mu
         NodeKind::Gamma { branches } => {
             out.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
         }
+        NodeKind::ParBool { branches, .. } => {
+            out.extend_from_slice(module.par_bool_branches(branches).unwrap_or(&[]));
+        }
         NodeKind::ElseHandle {
             body,
             arms,

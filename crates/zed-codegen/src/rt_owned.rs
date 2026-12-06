@@ -116,7 +116,7 @@ pub fn word_ref_to_rat(ctx: &RtContext, word: WordRef<'_>) -> Option<Rat> {
 #[must_use]
 pub fn user_atom_id_of_ref(ctx: &RtContext, word: WordRef<'_>) -> Option<u32> {
     if let Some(id) = word.as_atom() {
-        return Some(id);
+        return (id != zed_rt::abi::PAR_BOOL_CANCELLED_ATOM).then_some(id);
     }
     if let Ok((id, _)) = ctx.heap.inspect_atom_payload(word)
         && id != INTERNAL_RAT_TAG
@@ -167,7 +167,7 @@ pub fn decode_atom_payload_ref<'a>(
     word: WordRef<'a>,
 ) -> Option<(u32, Vec<WordRef<'a>>)> {
     if let Some(id) = word.as_atom() {
-        return Some((id, Vec::new()));
+        return (id != zed_rt::abi::PAR_BOOL_CANCELLED_ATOM).then_some((id, Vec::new()));
     }
     let id = user_atom_id_of_ref(ctx, word)?;
     let (_, pay) = ctx.heap.inspect_atom_payload(word).ok()?;

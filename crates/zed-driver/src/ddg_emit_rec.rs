@@ -222,6 +222,11 @@ fn scan_func_calls(
                         work.extend_from_slice(brs);
                     }
                 }
+                NodeKind::ParBool { branches, .. } => {
+                    if let Some(brs) = module.par_bool_branches(branches) {
+                        work.extend_from_slice(brs);
+                    }
+                }
                 NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => work.push(body),
                 NodeKind::ElseHandle {
                     body,

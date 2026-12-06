@@ -78,6 +78,11 @@ fn write_node_kind(
             ApplyTarget::Indirect => out.push(4),
         },
         NodeKind::Gamma { branches } => write_gamma_kind(out, module, branches)?,
+        NodeKind::ParBool {
+            op,
+            full_scan,
+            branches,
+        } => crate::par_bool::write_par_bool_bin(out, module, op, full_scan, branches)?,
         NodeKind::Theta { body } => {
             out.push(6);
             write_u32(out, body.0);
@@ -194,6 +199,7 @@ pub(crate) fn write_regions(out: &mut Vec<u8>, module: &ZirModule) {
             RegionKind::ThetaBody => 3,
             RegionKind::ElseBody => 4,
             RegionKind::ElseHandler => 5,
+            RegionKind::ParBoolBranch => 6,
         });
         write_len(out, reg.params.len());
         for &p in &reg.params {

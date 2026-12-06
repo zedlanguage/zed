@@ -159,6 +159,14 @@ fn verify_node_modes(
             }
             Ok(())
         }
+        NodeKind::ParBool { branches, .. } => {
+            expect_borrowed_range(rid, nid, in_modes, 0..in_modes.len())?;
+            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
+                let (_, bplan) = region_and_plan(module, plan, br)?;
+                expect_borrowed_range(br, nid, &bplan.param_modes, 0..bplan.param_modes.len())?;
+            }
+            Ok(())
+        }
         NodeKind::Theta { body } => {
             verify_theta_modes(module, plan, rid, nid, body, inputs, in_modes)
         }

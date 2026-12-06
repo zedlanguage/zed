@@ -53,7 +53,7 @@ pub unsafe fn encode_atom_payload(
 #[must_use]
 pub unsafe fn decode_atom_payload(ctx: &RtContext, word: Word) -> Option<(u32, Vec<Word>)> {
     if let Some(id) = word.as_atom() {
-        return Some((id, Vec::new()));
+        return (id != zed_rt::abi::PAR_BOOL_CANCELLED_ATOM).then_some((id, Vec::new()));
     }
     // SAFETY: Caller guarantees `word` is a live heap word in `ctx.heap`.
     unsafe {

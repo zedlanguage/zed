@@ -40,6 +40,7 @@ pub mod gen_check;
 pub mod group;
 mod group_as_into;
 mod group_parse;
+pub mod inexact;
 pub mod infer;
 mod infer_call;
 mod infer_ctrl;
@@ -63,11 +64,15 @@ mod match_sound_rec;
 pub mod narrow;
 mod narrow_arith;
 mod narrow_float;
+pub mod obligations;
 pub mod ops;
 mod ops_num;
 pub mod order;
+pub mod order_facet;
 pub mod ports;
 mod ports_consume;
+mod prelude_seed;
+pub mod quant;
 pub mod rec;
 pub mod rec_fold;
 pub mod record;
@@ -80,6 +85,7 @@ mod remap_ops;
 mod remap_topdown;
 pub mod repairs;
 pub mod scan;
+pub mod taint;
 pub mod tensor;
 pub mod tx;
 pub mod ty_lower;
@@ -90,13 +96,10 @@ pub mod unit_check;
 pub mod where_refine;
 pub mod witness;
 
-use zed_domains::Interval;
 use zed_intern::{Interner, SymId};
-use zed_num::Int;
-use zed_resolve::{DefId, DefKind, PreludeConfig, ResolveError, ResolvedUnit, resolve_unit};
-use zed_span::{FileId, Span};
+use zed_resolve::{ResolveError, ResolvedUnit, resolve_unit};
+use zed_span::FileId;
 use zed_syntax::{ParseOutput, parse_module};
-use zed_types::TypeId;
 
 pub use ad::{
     AdCheckError, AdShape, CheckedJvpSite, DiffClass, E_AD_ARITY_MISMATCH, E_AD_IMPURE_CALLEE,
@@ -348,117 +351,8 @@ pub use witness::{
     check_key_map_expr, collect_injective_annots, hash_witness_certificate, type_to_key_domain,
 };
 
-/// Builds the standard prelude augmented with built-in collection type names
-/// (`Map`, `Set`, `Range`, `Vec`), constructors (`Map`, `Set`, `Bytes`), and
-/// calculus-register remap/partition built-ins (`classes`, `reindex`, `discard`,
-/// `discardTopDown`).
-#[must_use]
-pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConfig {
-    let mut prelude = PreludeConfig::standard(interner);
-    for name in ["Map", "Set", "Range", "Vec", "Seq", "NaN"] {
-        prelude.types.push(interner.intern(name));
-    }
-    for name in [
-        "Map",
-        "Set",
-        "Bytes",
-        "Seq",
-        "classes",
-        "reindex",
-        "discard",
-        "discardTopDown",
-        "joinN",
-        "zipN",
-        "intervalJoin",
-        "rangeUnion",
-        "rangeIntersect",
-        "rangeDiff",
-        "join3",
-        "diff",
-        "bitXor",
-        "bitAnd",
-        "bitOr",
-        "shl",
-        "shr",
-    ] {
-        prelude.funcs.push(interner.intern(name));
-    }
-    prelude
-}
-
-pub(crate) fn index_resolved_defs(env: &mut TypeEnv, resolved: &ResolvedUnit, interner: &Interner) {
-    for (id, info) in resolved.defs.iter_enumerated() {
-        let _ = env.def_names.insert(id, info.name);
-        if matches!(info.kind, DefKind::Param | DefKind::Local | DefKind::Value) {
-            env.binder_defs.insert((info.name, info.span), id);
-        } else if matches!(info.kind, DefKind::Prelude { is_func: true })
-            && let Some(n) = interner.resolve(info.name)
-        {
-            seed_prelude_func(env, id, info.name, n, info.span);
-        }
-    }
-}
-
-pub(crate) fn seed_prelude_func(
-    env: &mut TypeEnv,
-    def_id: DefId,
-    sym: SymId,
-    name: &str,
-    span: Span,
-) {
-    let a = &mut env.arena;
-    let (int_ty, f64_ty, f32_ty, str_ty, any_ty, unit_ty) =
-        (a.int_ty, a.f64_ty, a.f32_ty, a.str_ty, a.any, a.unit);
-    let non_neg_int = a.int_interval(Interval::at_least(Int::zero()));
-    let num_ty = a.union([int_ty, a.rat_ty, f64_ty, f32_ty]);
-    let (arr_any, set_any, map_any, rng_any) = (
-        a.array(any_ty),
-        a.set(any_ty),
-        a.map(any_ty, any_ty),
-        a.range(any_ty),
-    );
-    let len_arg = a.union([arr_any, set_any, map_any, rng_any, str_ty, a.bytes_ty]);
-
-    let (param_tys, ret_ty): (Vec<TypeId>, TypeId) = match name {
-        "abs" => (vec![int_ty], non_neg_int),
-        "min" | "max" | "bitXor" | "bitAnd" | "bitOr" => (vec![int_ty, int_ty], int_ty),
-        "shl" | "shr" => (vec![int_ty, non_neg_int], int_ty),
-        "len" => (vec![len_arg], non_neg_int),
-        "round" | "floor" | "ceil" | "trunc" => (vec![f64_ty], int_ty),
-        "show" => (vec![any_ty], str_ty),
-        "print" => (vec![any_ty], unit_ty),
-        "int" => (vec![num_ty], int_ty),
-        "f64" => (vec![num_ty], f64_ty),
-        "f32" => (vec![num_ty], f32_ty),
-        "Utf8String" => (vec![str_ty], str_ty),
-        _ => return,
-    };
-    let fn_ty = env.arena.func(param_tys.iter().copied(), ret_ty);
-    let params: Vec<ParamSig> = param_tys
-        .into_iter()
-        .map(|ty| ParamSig {
-            name: sym,
-            positional: true,
-            ty,
-            has_default: false,
-            span,
-        })
-        .collect();
-    let _ = env.def_types.insert(def_id, fn_ty);
-    env.fn_sigs.insert(
-        def_id,
-        FnSig {
-            def_id,
-            name: sym,
-            params,
-            ret_ty,
-            is_method: false,
-            is_prelude: true,
-            span,
-            ret_span: None,
-        },
-    );
-}
+pub(crate) use prelude_seed::index_resolved_defs;
+pub use prelude_seed::standard_prelude_with_collections;
 
 /// Parses, resolves, and checks `source` against the standard Zed prelude.
 #[must_use]

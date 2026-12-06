@@ -208,6 +208,15 @@ fn check_node_linearity(
             }
         }
         NodeKind::Gamma { branches } => check_gamma_lin(c, sums, branches, ins, acc, poly_viols)?,
+        NodeKind::ParBool { branches, .. } => {
+            for &br in m.par_bool_branches(branches).unwrap_or(&[]) {
+                let sub = std::mem::take(&mut sums[br.index()]);
+                let used_f = child_used_owned(c, sub.fixed, true, ins, 0)?;
+                let used_p = child_used_poly_owned(c, sub.poly, true, ins, 0, poly_viols);
+                c.consume_all(&mut acc.consumed_fixed, used_f, MSG_FORK)?;
+                c.consume_poly_all(&mut acc.consumed_poly, used_p, poly_viols, MSG_FORK);
+            }
+        }
         NodeKind::ElseHandle {
             body,
             arms,

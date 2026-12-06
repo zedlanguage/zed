@@ -213,9 +213,10 @@ fn propagate_hierarchy_attrs(
                     RegionKind::GammaBranch | RegionKind::ElseHandler => {
                         (callable, tail_here && is_t)
                     }
-                    RegionKind::ElseBody | RegionKind::ThetaBody | RegionKind::Function => {
-                        (callable, false)
-                    }
+                    RegionKind::ElseBody
+                    | RegionKind::ThetaBody
+                    | RegionKind::ParBoolBranch
+                    | RegionKind::Function => (callable, false),
                 };
                 stack.push((child, child_call, child_tail, d.saturating_add(1)));
                 Ok(())
@@ -292,6 +293,7 @@ const fn node_is_pure_total_leaf(kind: NodeKind) -> bool {
         NodeKind::Prim(op) => prim_is_pure_total(op),
         NodeKind::Apply { .. }
         | NodeKind::Gamma { .. }
+        | NodeKind::ParBool { .. }
         | NodeKind::Theta { .. }
         | NodeKind::ElseHandle { .. }
         | NodeKind::PortCall { .. }

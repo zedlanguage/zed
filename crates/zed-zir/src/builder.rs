@@ -78,6 +78,10 @@ impl ModuleBuilder {
         &self.module
     }
 
+    pub(crate) fn module_mut(&mut self) -> &mut ZirModule {
+        &mut self.module
+    }
+
     /// Consumes the builder and returns the completed [`ZirModule`].
     #[must_use]
     pub fn finish(self) -> ZirModule {
@@ -178,9 +182,11 @@ impl ModuleBuilder {
         exported: bool,
         span: Span,
     ) -> Result<(FuncId, RegionId, Vec<ValueId>), ZirError> {
-        let (body, param_vals) = self.create_region(RegionKind::Function, params)?;
-        let fid = self.add_function(name, body, exported, span)?;
-        Ok((fid, body, param_vals))
+        self.create_region(RegionKind::Function, params)
+            .and_then(|(body, param_vals)| {
+                self.add_function(name, body, exported, span)
+                    .map(|fid| (fid, body, param_vals))
+            })
     }
 
     /// Updates the [`EdgeFact`] attached to `value`.
@@ -227,8 +233,8 @@ impl ModuleBuilder {
         fact: EdgeFact,
         span: Span,
     ) -> Result<(NodeId, ValueId), ZirError> {
-        let cid = self.add_const(val)?;
-        self.emit_single_out(region, NodeKind::Const(cid), &[], fact, span)
+        self.add_const(val)
+            .and_then(|cid| self.emit_single_out(region, NodeKind::Const(cid), &[], fact, span))
     }
 
     /// Emits a `Prim` node into `region` and returns `(node_id, output_value)`.
@@ -288,19 +294,21 @@ impl ModuleBuilder {
         out_facts: &[EdgeFact],
         span: Span,
     ) -> Result<(NodeId, Vec<ValueId>), ZirError> {
-        let branch_span = push_pool_slice(&mut self.module.region_pool, branches, "region_pool")?;
-        let mut inputs = Vec::with_capacity(1 + forwarded.len());
-        inputs.push(predicate);
-        inputs.extend_from_slice(forwarded);
-        self.emit_node(
-            region,
-            NodeKind::Gamma {
-                branches: branch_span,
-            },
-            &inputs,
-            out_facts,
-            span,
-        )
+        let branch_res = push_pool_slice(&mut self.module.region_pool, branches, "region_pool");
+        branch_res.and_then(|branch_span| {
+            let mut inputs = Vec::with_capacity(1 + forwarded.len());
+            inputs.push(predicate);
+            inputs.extend_from_slice(forwarded);
+            self.emit_node(
+                region,
+                NodeKind::Gamma {
+                    branches: branch_span,
+                },
+                &inputs,
+                out_facts,
+                span,
+            )
+        })
     }
 
     /// Emits a `Theta` structured loop node owning `body`.
@@ -336,13 +344,15 @@ impl ModuleBuilder {
         out_facts: &[EdgeFact],
         span: Span,
     ) -> Result<(NodeId, Vec<ValueId>), ZirError> {
-        let arm_span = push_pool_slice(&mut self.module.else_arm_pool, arms, "else_arm_pool")?;
-        let kind = NodeKind::ElseHandle {
-            body,
-            arms: arm_span,
-            default_arm,
-        };
-        self.emit_node(region, kind, inputs, out_facts, span)
+        let arm_res = push_pool_slice(&mut self.module.else_arm_pool, arms, "else_arm_pool");
+        arm_res.and_then(|arm_span| {
+            let kind = NodeKind::ElseHandle {
+                body,
+                arms: arm_span,
+                default_arm,
+            };
+            self.emit_node(region, kind, inputs, out_facts, span)
+        })
     }
 
     /// Emits a `PortCall` node into `region`.
@@ -456,9 +466,9 @@ impl ModuleBuilder {
     }
 
     fn push_value(&mut self, def: ValueDef, fact: EdgeFact) -> Result<ValueId, ZirError> {
-        let vid = arena_push(&mut self.module.values, def, "values")?;
-        self.module.edge_facts.push(fact);
-        Ok(vid)
+        arena_push(&mut self.module.values, def, "values").inspect(|_| {
+            self.module.edge_facts.push(fact);
+        })
     }
 }
 
@@ -467,8 +477,10 @@ fn push_pool_slice<T: Copy>(
     slice: &[T],
     what: &'static str,
 ) -> Result<IdSpan, ZirError> {
-    let start = checked_u32(pool.len(), what)?;
-    let len = checked_u32(slice.len(), what)?;
-    pool.extend_from_slice(slice);
-    Ok(IdSpan::new(start, len))
+    checked_u32(pool.len(), what).and_then(|start| {
+        checked_u32(slice.len(), what).map(|len| {
+            pool.extend_from_slice(slice);
+            IdSpan::new(start, len)
+        })
+    })
 }

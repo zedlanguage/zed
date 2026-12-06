@@ -45,13 +45,7 @@ impl PromoteCtx<'_> {
             return;
         }
         if crosses_parallel_boundary(self.module, self.meta, rid, val) {
-            sites.push(PromoteSite {
-                region: rid,
-                node,
-                slot,
-                value: val,
-                kind: PromoteKind::ParallelRegionEntry,
-            });
+            self.push_parallel_boundary_sites(rid, node, slot, val, sites);
         }
         if self
             .meta
@@ -65,6 +59,65 @@ impl PromoteCtx<'_> {
                 value: val,
                 kind: PromoteKind::SharedLambdaCapture,
             });
+        }
+    }
+
+    fn push_parallel_boundary_sites(
+        &self,
+        rid: RegionId,
+        node: Option<NodeId>,
+        slot: u32,
+        val: ValueId,
+        sites: &mut Vec<PromoteSite>,
+    ) {
+        let def_par = self.module.values.get(val).and_then(|def| {
+            self.meta
+                .nearest_par_boundary
+                .get(def.region.index())
+                .copied()
+                .flatten()
+        });
+        let mut cur = self
+            .meta
+            .nearest_par_boundary
+            .get(rid.index())
+            .copied()
+            .flatten();
+        let mut emitted_non_pb = false;
+        while let Some(b_rid) = cur {
+            if Some(b_rid) == def_par {
+                break;
+            }
+            if let Some((owner_rid, pb_nid)) = self
+                .meta
+                .par_boundary_owner
+                .get(b_rid.index())
+                .copied()
+                .flatten()
+            {
+                sites.push(PromoteSite {
+                    region: owner_rid,
+                    node: Some(pb_nid),
+                    slot: OUTER_REF_SLOT,
+                    value: val,
+                    kind: PromoteKind::ParallelRegionEntry,
+                });
+            } else if !emitted_non_pb {
+                emitted_non_pb = true;
+                sites.push(PromoteSite {
+                    region: rid,
+                    node,
+                    slot,
+                    value: val,
+                    kind: PromoteKind::ParallelRegionEntry,
+                });
+            }
+            cur = self
+                .meta
+                .parent_par_boundary
+                .get(b_rid.index())
+                .copied()
+                .flatten();
         }
     }
 
@@ -116,39 +169,23 @@ impl PromoteCtx<'_> {
         inputs: &[ValueId],
         sites: &mut Vec<PromoteSite>,
     ) {
+        if self.node_enters_parallel_region(kind) {
+            let (base, slice) = if matches!(kind, NodeKind::Gamma { .. }) {
+                (1, inputs.get(1..).unwrap_or(&[]))
+            } else {
+                (0, inputs)
+            };
+            self.push_slice(
+                rid,
+                nid,
+                base,
+                slice,
+                PromoteKind::ParallelRegionEntry,
+                sites,
+            );
+            return;
+        }
         match kind {
-            NodeKind::Gamma { branches } => {
-                let enters_par = self
-                    .module
-                    .gamma_branches(branches)
-                    .unwrap_or(&[])
-                    .iter()
-                    .any(|b| self.roots.parallel_regions.contains(b));
-                if enters_par {
-                    let fwd = inputs.get(1..).unwrap_or(&[]);
-                    self.push_slice(rid, nid, 1, fwd, PromoteKind::ParallelRegionEntry, sites);
-                }
-            }
-            NodeKind::Theta { body } if self.roots.parallel_regions.contains(&body) => {
-                self.push_slice(rid, nid, 0, inputs, PromoteKind::ParallelRegionEntry, sites);
-            }
-            NodeKind::ElseHandle {
-                body,
-                arms,
-                default_arm,
-            } => {
-                let enters_par = self.roots.parallel_regions.contains(&body)
-                    || self
-                        .module
-                        .else_arms(arms)
-                        .unwrap_or(&[])
-                        .iter()
-                        .any(|a| self.roots.parallel_regions.contains(&a.handler))
-                    || default_arm.is_some_and(|d| self.roots.parallel_regions.contains(&d));
-                if enters_par {
-                    self.push_slice(rid, nid, 0, inputs, PromoteKind::ParallelRegionEntry, sites);
-                }
-            }
             NodeKind::Lambda { .. } if self.lambda_is_shared(nid) => {
                 self.push_slice(rid, nid, 0, inputs, PromoteKind::SharedLambdaCapture, sites);
             }
@@ -167,11 +204,52 @@ impl PromoteCtx<'_> {
                 op: PortOp::Push | PortOp::Sync,
                 ..
             } if self.roots.ports_share_values => {
-                let payload = inputs.get(1..).unwrap_or(&[]);
-                self.push_slice(rid, nid, 1, payload, PromoteKind::PortChannelEscape, sites);
+                self.push_slice(
+                    rid,
+                    nid,
+                    1,
+                    inputs.get(1..).unwrap_or(&[]),
+                    PromoteKind::PortChannelEscape,
+                    sites,
+                );
             }
             _ => {}
         }
+    }
+
+    fn node_enters_parallel_region(&self, kind: NodeKind) -> bool {
+        match kind {
+            NodeKind::Gamma { branches } => {
+                self.any_par_branch(self.module.gamma_branches(branches))
+            }
+            NodeKind::ParBool {
+                full_scan,
+                branches,
+                ..
+            } => !full_scan || self.any_par_branch(self.module.par_bool_branches(branches)),
+            NodeKind::Theta { body } => self.roots.parallel_regions.contains(&body),
+            NodeKind::ElseHandle {
+                body,
+                arms,
+                default_arm,
+            } => {
+                self.roots.parallel_regions.contains(&body)
+                    || self
+                        .module
+                        .else_arms(arms)
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|a| self.roots.parallel_regions.contains(&a.handler))
+                    || default_arm.is_some_and(|d| self.roots.parallel_regions.contains(&d))
+            }
+            _ => false,
+        }
+    }
+
+    fn any_par_branch(&self, brs: Option<&[RegionId]>) -> bool {
+        brs.unwrap_or(&[])
+            .iter()
+            .any(|b| self.roots.parallel_regions.contains(b))
     }
 }
 

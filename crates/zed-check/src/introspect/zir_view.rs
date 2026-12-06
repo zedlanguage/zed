@@ -96,6 +96,8 @@ pub enum ZirNodeKindView {
     Theta(RegionId),
     /// Failure-atom `ElseHandle` region.
     ElseHandle(RegionId),
+    /// Flat N-ary parallel boolean (`&&&` / `|||`) region.
+    ParBool,
     /// Ordered effectful port interaction.
     PortCall(PortOp),
     /// Region parameter load.
@@ -175,6 +177,7 @@ impl<'a> ZirView<'a> {
             NodeKind::Gamma { .. } => ZirNodeKindView::Gamma,
             NodeKind::Theta { body } => ZirNodeKindView::Theta(body),
             NodeKind::ElseHandle { body, .. } => ZirNodeKindView::ElseHandle(body),
+            NodeKind::ParBool { .. } => ZirNodeKindView::ParBool,
             NodeKind::PortCall { op, .. } => ZirNodeKindView::PortCall(op),
             NodeKind::LoadParam { index } => ZirNodeKindView::LoadParam(index),
             NodeKind::Return => ZirNodeKindView::Return,
@@ -357,6 +360,17 @@ impl<'a> ZirView<'a> {
                 for &br in self
                     .module
                     .gamma_branches(branches)
+                    .unwrap_or_default()
+                    .iter()
+                    .rev()
+                {
+                    self.push_region_roots(br, stack);
+                }
+            }
+            NodeKind::ParBool { branches, .. } => {
+                for &br in self
+                    .module
+                    .par_bool_branches(branches)
                     .unwrap_or_default()
                     .iter()
                     .rev()

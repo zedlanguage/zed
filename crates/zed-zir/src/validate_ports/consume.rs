@@ -312,62 +312,58 @@ fn check_node(
 ) {
     let kind = ctx.m.nodes.as_slice()[nid.index()].kind;
     let ins = ctx.m.node_inputs(nid).unwrap_or(&[]);
+    let site = Site { rid, nid };
     match kind {
         NodeKind::Apply { target } => {
             check_apply(ctx, summaries, rid, nid, target, ins, consumed, violations);
         }
-        NodeKind::Gamma { branches } => check_gamma(
-            ctx,
-            summaries,
-            Site { rid, nid },
-            branches,
-            ins.get(1..).unwrap_or(&[]),
-            consumed,
-            violations,
-        ),
+        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+            let fwd = if matches!(kind, NodeKind::Gamma { .. }) {
+                ins.get(1..).unwrap_or(&[])
+            } else {
+                ins
+            };
+            check_gamma(ctx, summaries, site, branches, fwd, consumed, violations);
+        }
         NodeKind::ElseHandle {
             body,
             arms,
             default_arm,
-        } => check_else(
-            ctx,
-            summaries,
-            Site { rid, nid },
-            body,
-            arms,
-            default_arm,
-            ins,
-            consumed,
-            violations,
-        ),
-        NodeKind::Theta { body } => {
-            check_theta(
+        } => {
+            check_else(
                 ctx,
                 summaries,
-                Site { rid, nid },
+                site,
                 body,
+                arms,
+                default_arm,
                 ins,
                 consumed,
                 violations,
             );
         }
+        NodeKind::Theta { body } => {
+            check_theta(ctx, summaries, site, body, ins, consumed, violations);
+        }
         NodeKind::Lambda {
             body, param_count, ..
-        } => check_lambda(
-            ctx,
-            summaries,
-            Site { rid, nid },
-            body,
-            param_count as usize,
-            ins,
-            violations,
-        ),
+        } => {
+            check_lambda(
+                ctx,
+                summaries,
+                site,
+                body,
+                param_count as usize,
+                ins,
+                violations,
+            );
+        }
         NodeKind::Prim(_) | NodeKind::PortCall { .. } => {
             for &v in ins {
-                if let Some(spec_idx) = ctx.spec_of(v) {
+                if let Some(s) = ctx.spec_of(v) {
                     ctx.record(
                         violations,
-                        spec_idx,
+                        s,
                         ConsumeViolationKind::PackedIntoPrimitive,
                         rid,
                         nid,

@@ -390,6 +390,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 self.finish_seq(tid, callee, done, frames)
             }
             Frame::AppCallee { tid } => self.apply_app_callee(val, tid, frames),
+            f @ Frame::ParBool { .. } => self.apply_par_bool_frame(f, val, frames),
             other => self.step_apply_trampoline_frame(other, val, frames),
         }
     }

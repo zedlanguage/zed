@@ -253,6 +253,7 @@ fn write_regions_section(out: &mut String, module: &ZirModule) {
             RegionKind::ThetaBody => "theta-body",
             RegionKind::ElseBody => "else-body",
             RegionKind::ElseHandler => "else-handler",
+            RegionKind::ParBoolBranch => "par-bool-branch",
         };
         let _ = write!(out, "\n    (r{} (kind {kind_name}) (params", rid.0);
         for &p in &reg.params {

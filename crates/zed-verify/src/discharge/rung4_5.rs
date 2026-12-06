@@ -1,0 +1,364 @@
+//! Rung 4 (structural, Park fixpoint, Hoare loop `@invariant`, and functional
+//! induction) (`design/04-06 §3`).
+
+#![forbid(unsafe_code)]
+
+use zed_hash::{Digest, Domain, FastHashMap, Hasher};
+use zed_intern::SymId;
+use zed_num::Int;
+
+use crate::discharge::expr_util::{RungOutcome, collect_vars, combine_premises_goal, subst_expr};
+use crate::discharge::lattice::ObligationGrade;
+use crate::discharge::rung1::run_rung1;
+use crate::discharge::rung2::run_rung2;
+use crate::discharge::rung3::run_rung3;
+use crate::discharge::types::{
+    BinderDomain, DischargeConfig, InductionHint, ObligationBinder, RewriteLawSpec,
+};
+use crate::proof_kernel::{BinOp, ProofExpr, ProofVal, UnOp, expr_digest};
+
+/// Executes Rung 4: fail-closed structural, Park fixpoint, Hoare loop
+/// `@invariant`, or functional induction driven by `induction_hint`.
+pub(super) fn run_rung4(
+    binders: &[ObligationBinder],
+    premises: &[ProofExpr],
+    goal: &ProofExpr,
+    hint: Option<&InductionHint>,
+    rewrite_laws: &[RewriteLawSpec],
+    config: &DischargeConfig,
+) -> RungOutcome {
+    let Some(hint) = hint else {
+        return RungOutcome::Open;
+    };
+    let ctx = IndCtx {
+        binders,
+        premises,
+        goal,
+        config,
+    };
+    let Some((base_premises, base_goal, step_premises, step_goal)) =
+        build_validated_induction_subgoals(&ctx, hint)
+    else {
+        return RungOutcome::Open;
+    };
+
+    match discharge_subgoal(binders, &base_premises, &base_goal, rewrite_laws, config) {
+        RungOutcome::Proved { .. } => {}
+        _ => return RungOutcome::Open,
+    }
+
+    match discharge_subgoal(binders, &step_premises, &step_goal, rewrite_laws, config) {
+        RungOutcome::Proved { .. } => RungOutcome::Proved {
+            grade: ObligationGrade::Proved {
+                cert_digest: rung_cert("rung4_induction", &base_goal, &step_goal),
+            },
+            witness: None,
+        },
+        _ => RungOutcome::Open,
+    }
+}
+
+fn single_subst(var: SymId, expr: ProofExpr) -> FastHashMap<SymId, ProofExpr> {
+    let mut map = FastHashMap::default();
+    map.insert(var, expr);
+    map
+}
+
+fn split_premises(premises: &[ProofExpr], ind_var: SymId) -> (Vec<ProofExpr>, Vec<ProofExpr>) {
+    let mut global = Vec::new();
+    let mut dependent = Vec::new();
+    for p in premises {
+        if collect_vars(p).contains(&ind_var) {
+            dependent.push(p.clone());
+        } else {
+            global.push(p.clone());
+        }
+    }
+    (global, dependent)
+}
+
+fn is_exact_successor(var: SymId, expr: &ProofExpr) -> bool {
+    matches!(
+        expr,
+        ProofExpr::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } if (*lhs.as_ref() == ProofExpr::Var(var) && *rhs.as_ref() == ProofExpr::Val(ProofVal::Int(Int::one())))
+            || (*rhs.as_ref() == ProofExpr::Var(var) && *lhs.as_ref() == ProofExpr::Val(ProofVal::Int(Int::one())))
+    )
+}
+
+pub(super) fn negate_cond(cond: &ProofExpr) -> ProofExpr {
+    match cond {
+        ProofExpr::Binary { op, lhs, rhs } => {
+            let flipped = match op {
+                BinOp::Le => Some(BinOp::Gt),
+                BinOp::Lt => Some(BinOp::Ge),
+                BinOp::Ge => Some(BinOp::Lt),
+                BinOp::Gt => Some(BinOp::Le),
+                BinOp::Eq => Some(BinOp::Ne),
+                BinOp::Ne => Some(BinOp::Eq),
+                _ => None,
+            };
+            if let Some(fop) = flipped {
+                ProofExpr::binary(fop, (**lhs).clone(), (**rhs).clone())
+            } else {
+                ProofExpr::unary(UnOp::Not, cond.clone())
+            }
+        }
+        ProofExpr::Unary { op: UnOp::Not, arg } => (**arg).clone(),
+        other => ProofExpr::unary(UnOp::Not, other.clone()),
+    }
+}
+
+fn proves_all(
+    binders: &[ObligationBinder],
+    assumptions: &[ProofExpr],
+    targets: &[ProofExpr],
+    config: &DischargeConfig,
+) -> bool {
+    targets.iter().all(|t| {
+        matches!(
+            run_rung2(binders, assumptions, t, config),
+            RungOutcome::Proved { .. }
+        )
+    })
+}
+
+struct IndCtx<'a> {
+    binders: &'a [ObligationBinder],
+    premises: &'a [ProofExpr],
+    goal: &'a ProofExpr,
+    config: &'a DischargeConfig,
+}
+
+fn build_validated_induction_subgoals(
+    ctx: &IndCtx<'_>,
+    hint: &InductionHint,
+) -> Option<(Vec<ProofExpr>, ProofExpr, Vec<ProofExpr>, ProofExpr)> {
+    match hint {
+        InductionHint::Structural {
+            var,
+            base_val,
+            step_expr,
+        } => build_structural_subgoals(ctx, *var, base_val, step_expr),
+        InductionHint::ParkFixpoint {
+            state_var,
+            bottom,
+            step_expr,
+        } => build_reach_subgoals(ctx, *state_var, bottom, step_expr, None),
+        InductionHint::HoareLoop {
+            state_var,
+            init,
+            guard,
+            step_expr,
+            is_until,
+        } => {
+            let g = if *is_until {
+                negate_cond(guard)
+            } else {
+                guard.clone()
+            };
+            build_reach_subgoals(ctx, *state_var, init, step_expr, Some(g))
+        }
+        InductionHint::Functional {
+            var,
+            base_cond,
+            rec_arg,
+        } => build_functional_subgoals(ctx, *var, base_cond, rec_arg),
+    }
+}
+
+fn is_int_binder(binders: &[ObligationBinder], var: SymId) -> bool {
+    binders.iter().any(|b| {
+        b.var == var && matches!(b.domain, BinderDomain::Int | BinderDomain::IntRange { .. })
+    })
+}
+
+fn build_structural_subgoals(
+    ctx: &IndCtx<'_>,
+    var: SymId,
+    base_val: &ProofVal,
+    step_expr: &ProofExpr,
+) -> Option<(Vec<ProofExpr>, ProofExpr, Vec<ProofExpr>, ProofExpr)> {
+    let ProofVal::Int(b0) = base_val else {
+        return None;
+    };
+    if !is_int_binder(ctx.binders, var) || !is_exact_successor(var, step_expr) {
+        return None;
+    }
+    let lower_expr = ProofExpr::binary(
+        BinOp::Ge,
+        ProofExpr::Var(var),
+        ProofExpr::Val(ProofVal::Int(b0.clone())),
+    );
+    let domain_ok = ctx.binders.iter().any(|b| {
+        b.var == var && matches!(&b.domain, BinderDomain::IntRange { lo, .. } if lo >= b0)
+    }) || matches!(
+        run_rung2(ctx.binders, ctx.premises, &lower_expr, ctx.config),
+        RungOutcome::Proved { .. }
+    );
+    if !domain_ok {
+        return None;
+    }
+    let (global, dep) = split_premises(ctx.premises, var);
+    let sb = single_subst(var, ProofExpr::Val(base_val.clone()));
+    let ss = single_subst(var, step_expr.clone());
+    let mut sp = global;
+    sp.push(lower_expr);
+    for p in &dep {
+        sp.push(subst_expr(p, &ss));
+    }
+    let ih = if dep.is_empty() || proves_all(ctx.binders, &sp, &dep, ctx.config) {
+        ctx.goal.clone()
+    } else {
+        combine_premises_goal(&dep, ctx.goal)
+    };
+    sp.push(ih);
+    Some((
+        ctx.premises.iter().map(|p| subst_expr(p, &sb)).collect(),
+        subst_expr(ctx.goal, &sb),
+        sp,
+        subst_expr(ctx.goal, &ss),
+    ))
+}
+
+fn build_reach_subgoals(
+    ctx: &IndCtx<'_>,
+    state_var: SymId,
+    init: &ProofExpr,
+    step_expr: &ProofExpr,
+    step_guard: Option<ProofExpr>,
+) -> Option<(Vec<ProofExpr>, ProofExpr, Vec<ProofExpr>, ProofExpr)> {
+    if collect_vars(init).contains(&state_var) {
+        return None;
+    }
+    let (global, dep) = split_premises(ctx.premises, state_var);
+    let sb = single_subst(state_var, init.clone());
+    let ss = single_subst(state_var, step_expr.clone());
+    let mut sp = global;
+    if let Some(g) = step_guard {
+        sp.push(g);
+    }
+    for p in &dep {
+        sp.push(subst_expr(p, &ss));
+    }
+    let ih = if dep.is_empty() || proves_all(ctx.binders, &sp, &dep, ctx.config) {
+        ctx.goal.clone()
+    } else {
+        combine_premises_goal(&dep, ctx.goal)
+    };
+    sp.push(ih);
+    Some((
+        ctx.premises.iter().map(|p| subst_expr(p, &sb)).collect(),
+        subst_expr(ctx.goal, &sb),
+        sp,
+        subst_expr(ctx.goal, &ss),
+    ))
+}
+
+fn build_functional_subgoals(
+    ctx: &IndCtx<'_>,
+    var: SymId,
+    base_cond: &ProofExpr,
+    rec_arg: &ProofExpr,
+) -> Option<(Vec<ProofExpr>, ProofExpr, Vec<ProofExpr>, ProofExpr)> {
+    if !is_int_binder(ctx.binders, var) || !collect_vars(base_cond).contains(&var) {
+        return None;
+    }
+    let not_base = negate_cond(base_cond);
+    let strict_dec = ProofExpr::binary(BinOp::Lt, rec_arg.clone(), ProofExpr::Var(var));
+    let mut wf_assump = ctx.premises.to_vec();
+    wf_assump.push(not_base.clone());
+    if !matches!(
+        run_rung2(ctx.binders, &wf_assump, &strict_dec, ctx.config),
+        RungOutcome::Proved { .. }
+    ) {
+        return None;
+    }
+    let bounded_below = extract_lower_bound_from_base(var, base_cond).is_some_and(|lb| {
+        let ge_lb = ProofExpr::binary(
+            BinOp::Ge,
+            ProofExpr::Var(var),
+            ProofExpr::Val(ProofVal::Int(lb)),
+        );
+        matches!(
+            run_rung2(ctx.binders, &wf_assump, &ge_lb, ctx.config),
+            RungOutcome::Proved { .. }
+        )
+    });
+    if !bounded_below {
+        return None;
+    }
+    let (global, dep) = split_premises(ctx.premises, var);
+    let mut bp = ctx.premises.to_vec();
+    bp.push(base_cond.clone());
+    let sr = single_subst(var, rec_arg.clone());
+    let dep_rec: Vec<ProofExpr> = dep.iter().map(|p| subst_expr(p, &sr)).collect();
+    let mut sp = global;
+    sp.extend(dep.iter().cloned());
+    sp.push(not_base);
+    let ih = if dep_rec.is_empty() || proves_all(ctx.binders, &sp, &dep_rec, ctx.config) {
+        subst_expr(ctx.goal, &sr)
+    } else {
+        subst_expr(&combine_premises_goal(&dep, ctx.goal), &sr)
+    };
+    sp.push(ih);
+    Some((bp, ctx.goal.clone(), sp, ctx.goal.clone()))
+}
+
+fn extract_lower_bound_from_base(var: SymId, base_cond: &ProofExpr) -> Option<Int> {
+    let ProofExpr::Binary { op, lhs, rhs } = base_cond else {
+        return None;
+    };
+    match (op, lhs.as_ref(), rhs.as_ref()) {
+        (BinOp::Le | BinOp::Lt, ProofExpr::Var(v), ProofExpr::Val(ProofVal::Int(c)))
+            if *v == var =>
+        {
+            Some(c.clone())
+        }
+        (BinOp::Ge | BinOp::Gt, ProofExpr::Val(ProofVal::Int(c)), ProofExpr::Var(v))
+            if *v == var =>
+        {
+            Some(c.clone())
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn discharge_subgoal(
+    binders: &[ObligationBinder],
+    premises: &[ProofExpr],
+    goal: &ProofExpr,
+    rewrite_laws: &[RewriteLawSpec],
+    config: &DischargeConfig,
+) -> RungOutcome {
+    let mut vars = collect_vars(goal);
+    for p in premises {
+        vars.extend(collect_vars(p));
+    }
+    let sub_binders: Vec<ObligationBinder> = binders
+        .iter()
+        .filter(|b| vars.contains(&b.var))
+        .cloned()
+        .collect();
+    match run_rung1(&sub_binders, premises, goal, false, config) {
+        RungOutcome::Open => {}
+        done => return done,
+    }
+    match run_rung2(&sub_binders, premises, goal, config) {
+        RungOutcome::Open => {}
+        done => return done,
+    }
+    run_rung3(&sub_binders, premises, goal, rewrite_laws, config)
+}
+
+pub(super) fn rung_cert(tag: &str, a: &ProofExpr, b: &ProofExpr) -> Digest {
+    let mut h = Hasher::new(Domain::Cert);
+    h.write_str("zed.verify.discharge.");
+    h.write_str(tag);
+    h.write_digest(expr_digest(a));
+    h.write_digest(expr_digest(b));
+    h.finish()
+}

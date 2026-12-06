@@ -334,7 +334,7 @@ fn run_forward_one(
         } => {
             fwd_else_handle(st, fwd, nid, body, arms, default_arm, inputs, outputs, span);
         }
-        NodeKind::PortCall { .. } | NodeKind::Return => {}
+        NodeKind::ParBool { .. } | NodeKind::PortCall { .. } | NodeKind::Return => {}
     }
     Ok(())
 }
@@ -367,6 +367,7 @@ fn run_reverse_node(
     match kind {
         NodeKind::Const(_)
         | NodeKind::Lambda { .. }
+        | NodeKind::ParBool { .. }
         | NodeKind::PortCall { .. }
         | NodeKind::Return => Ok(()),
         NodeKind::LoadParam { index } => {

@@ -98,7 +98,8 @@ pub(crate) fn collect_term_children(term: &Term, out: &mut Vec<TermId>) {
         Term::Tuple(xs)
         | Term::KeyPath(xs)
         | Term::Atom { payload: xs, .. }
-        | Term::Prim { args: xs, .. } => out.extend_from_slice(xs),
+        | Term::Prim { args: xs, .. }
+        | Term::ParBool { operands: xs, .. } => out.extend_from_slice(xs),
         Term::Record(fields) => out.extend(fields.iter().map(|&(_, v)| v)),
         Term::RecordWith { target, updates } => {
             out.push(*target);

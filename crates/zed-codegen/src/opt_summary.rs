@@ -98,6 +98,9 @@ fn push_child_regions(zir: &ZirModule, kind: NodeKind, stack: &mut Vec<RegionId>
         NodeKind::Gamma { branches } => {
             stack.extend_from_slice(zir.gamma_branches(branches).unwrap_or(&[]));
         }
+        NodeKind::ParBool { branches, .. } => {
+            stack.extend_from_slice(zir.par_bool_branches(branches).unwrap_or(&[]));
+        }
         NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => stack.push(body),
         NodeKind::ElseHandle {
             body,

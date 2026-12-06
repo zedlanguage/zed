@@ -120,31 +120,37 @@ impl CloneCtx<'_> {
                 body,
                 param_count,
                 result_count,
-            } => {
-                let new_body = self.queue_child_clone(body, RegionKind::Lambda, val_map);
-                NodeKind::Lambda {
-                    body: new_body,
-                    param_count,
-                    result_count,
-                }
-            }
+            } => NodeKind::Lambda {
+                body: self.queue_child_clone(body, RegionKind::Lambda, val_map),
+                param_count,
+                result_count,
+            },
             NodeKind::Theta { body } => NodeKind::Theta {
                 body: self.queue_child_clone(body, RegionKind::ThetaBody, val_map),
             },
-            NodeKind::Gamma { branches } => {
-                let old_brs = self.module.gamma_branches(branches).unwrap_or(&[]).to_vec();
-                let start = u32::try_from(self.module.region_pool.len()).unwrap_or(u32::MAX);
-                for br in old_brs {
-                    let nbr = self.queue_child_clone(br, RegionKind::GammaBranch, val_map);
-                    self.module.region_pool.push(nbr);
-                }
-                let len = u32::try_from(self.module.region_pool.len())
-                    .unwrap_or(0)
-                    .saturating_sub(start);
-                NodeKind::Gamma {
-                    branches: IdSpan::new(start, len),
-                }
-            }
+            NodeKind::Gamma { branches } => NodeKind::Gamma {
+                branches: self.clone_branch_list(
+                    self.module.gamma_branches(branches).unwrap_or(&[]).to_vec(),
+                    RegionKind::GammaBranch,
+                    val_map,
+                ),
+            },
+            NodeKind::ParBool {
+                op,
+                full_scan,
+                branches,
+            } => NodeKind::ParBool {
+                op,
+                full_scan,
+                branches: self.clone_branch_list(
+                    self.module
+                        .par_bool_branches(branches)
+                        .unwrap_or(&[])
+                        .to_vec(),
+                    RegionKind::ParBoolBranch,
+                    val_map,
+                ),
+            },
             NodeKind::ElseHandle {
                 body,
                 arms,
@@ -152,6 +158,23 @@ impl CloneCtx<'_> {
             } => self.clone_else_handle_kind(body, arms, default_arm, val_map),
             other => other,
         }
+    }
+
+    fn clone_branch_list(
+        &mut self,
+        old_brs: Vec<RegionId>,
+        kind: RegionKind,
+        val_map: &FxHashMap<ValueId, ValueId>,
+    ) -> IdSpan {
+        let start = u32::try_from(self.module.region_pool.len()).unwrap_or(u32::MAX);
+        for br in old_brs {
+            let nbr = self.queue_child_clone(br, kind, val_map);
+            self.module.region_pool.push(nbr);
+        }
+        let len = u32::try_from(self.module.region_pool.len())
+            .unwrap_or(0)
+            .saturating_sub(start);
+        IdSpan::new(start, len)
     }
 
     fn clone_else_handle_kind(
@@ -220,51 +243,26 @@ pub(crate) fn inline_region_into(
     anchor: Option<NodeId>,
     arg_vals: &[ValueId],
 ) -> Vec<ValueId> {
-    let mut region_map = FxHashMap::default();
-    region_map.insert(src_region, dst_region);
-    let mut ctx = CloneCtx {
+    let mut val_map = FxHashMap::default();
+    inline_region_filtered_with_map(
         batch,
         module,
         idx,
-        worklist: Vec::new(),
-        region_map,
-    };
-    let mut val_map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
-    let src_params = ctx
-        .module
-        .regions
-        .get(src_region)
-        .map(|r| r.params.clone())
-        .unwrap_or_default();
-    for (&p, &arg) in src_params.iter().zip(arg_vals.iter()) {
-        val_map.insert(p, ctx.batch.resolve(arg));
-    }
-    let src_nodes = ctx
-        .module
-        .regions
-        .get(src_region)
-        .map(|r| r.nodes.clone())
-        .unwrap_or_default();
-    for src_nid in src_nodes {
-        if let Some(NodeKind::LoadParam { index }) = ctx.module.nodes.get(src_nid).map(|n| n.kind)
-            && let Some(&arg) = arg_vals.get(index as usize)
-            && let Some(&old_out) = ctx.module.node_outputs(src_nid).and_then(|o| o.first())
-        {
-            val_map.insert(old_out, ctx.batch.resolve(arg));
-            continue;
-        }
-        ctx.clone_node(src_nid, dst_region, anchor, &mut val_map);
-    }
-    ctx.drain();
-    let src_results = ctx
-        .module
+        src_region,
+        dst_region,
+        anchor,
+        arg_vals,
+        &[],
+        &[],
+        &mut val_map,
+    );
+    module
         .regions
         .get(src_region)
         .map(|r| r.results.clone())
-        .unwrap_or_default();
-    src_results
+        .unwrap_or_default()
         .into_iter()
-        .map(|v| ctx.map_or_resolve(&val_map, v))
+        .map(|v| val_map.get(&v).copied().unwrap_or_else(|| batch.resolve(v)))
         .collect()
 }
 
@@ -435,6 +433,9 @@ pub(crate) fn region_tree_uses_any_set(
                     NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => stack.push(body),
                     NodeKind::Gamma { branches } => {
                         stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
+                    }
+                    NodeKind::ParBool { branches, .. } => {
+                        stack.extend_from_slice(module.par_bool_branches(branches).unwrap_or(&[]));
                     }
                     NodeKind::ElseHandle {
                         body,

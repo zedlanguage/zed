@@ -206,6 +206,7 @@ fn hash_node_kind(
             target: ApplyTarget::Direct(_),
         }
         | NodeKind::ElseHandle { .. }
+        | NodeKind::ParBool { .. }
         | NodeKind::PortCall { .. } => return None,
     }
     Some(())

@@ -68,6 +68,15 @@ pub fn has_no_sharing_roots(zir: &ZirModule, roots: &ShareRoots) -> bool {
                 .nodes
                 .iter_enumerated()
                 .any(|(_, n)| matches!(n.kind, NodeKind::PortCall { .. })))
+        && !zir.nodes.iter_enumerated().any(|(_, n)| {
+            matches!(
+                n.kind,
+                NodeKind::ParBool {
+                    full_scan: false,
+                    ..
+                }
+            )
+        })
 }
 
 /// Runs [`analyze_share`] followed by independent [`verify_share_plan`] validation.

@@ -273,7 +273,10 @@ fn collect_node_escape_constraints(
                 add_flow_edge(pv, ov, rev_edges);
             }
         }
-        NodeKind::Return | NodeKind::PortCall { .. } | NodeKind::Lambda { .. } => {
+        NodeKind::Return
+        | NodeKind::PortCall { .. }
+        | NodeKind::Lambda { .. }
+        | NodeKind::ParBool { .. } => {
             for &iv in ins {
                 mark_escaping(iv, escapes, queue);
             }

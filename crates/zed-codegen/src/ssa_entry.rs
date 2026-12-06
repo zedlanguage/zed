@@ -9,6 +9,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, FuncId as ClifFuncId, Linkage, Module};
 use zed_ds::DenseMap;
 use zed_intern::SymId;
+use zed_rt::abi::PAR_BOOL_CANCELLED_ATOM;
 use zed_rt::tag;
 use zed_span::Span;
 use zed_zir::{OwnershipMode, RcOp, RegionId, ValueId, ZirModule};
@@ -164,11 +165,13 @@ pub(crate) fn func_specialized_sig<M: Module>(
 ) -> Signature {
     let mut sig = clif.make_signature();
     sig.params.push(AbiParam::new(types::I64));
-    for &pvid in zir.regions.get(body).map_or(&[][..], |r| &r.params) {
-        opt.repr(pvid).push_abi_params(&mut sig.params);
-    }
-    for &rvid in zir.regions.get(body).map_or(&[][..], |r| &r.results) {
-        opt.repr(rvid).push_abi_params(&mut sig.returns);
+    if let Some(reg) = zir.regions.get(body) {
+        for &pvid in &reg.params {
+            opt.repr(pvid).push_abi_params(&mut sig.params);
+        }
+        for &rvid in &reg.results {
+            opt.repr(rvid).push_abi_params(&mut sig.returns);
+        }
     }
     sig
 }
@@ -211,11 +214,12 @@ pub(crate) fn emit_stack_guard_prologue<M: Module>(
         .clif
         .declare_func_in_func(mctx.rt.stack_enter, builder.func);
     let call = builder.ins().call(enter_fn, &[ctx_val]);
-    let st = builder.inst_results(call)[0];
-    let unit_tag = builder.ins().iconst(types::I64, tag::UNIT as i64);
-    let ok = builder.ins().icmp(IntCC::Equal, st, unit_tag);
-    let body_blk = builder.create_block();
-    let ovf_blk = builder.create_block();
+    let (st, sp) = {
+        let r = builder.inst_results(call);
+        (r[0], r[1])
+    };
+    let ok = builder.ins().icmp_imm_s(IntCC::Equal, st, tag::UNIT as i64);
+    let (body_blk, ovf_blk) = (builder.create_block(), builder.create_block());
     builder.ins().brif(ok, body_blk, &[], ovf_blk, &[]);
 
     builder.switch_to_block(ovf_blk);
@@ -229,35 +233,34 @@ pub(crate) fn emit_stack_guard_prologue<M: Module>(
                     .filter(|&(_, ovf_mask)| idx < 64 && (ovf_mask & (1u64 << idx)) != 0)
                     .map(|(mask_val, _)| mask_val);
                 let dec_sym = mctx.share.rc_dec_sym(mctx.zir, &mctx.rt, pvid);
+                let (wt, wp) = box_to_word(builder, v);
+                let dec = mctx.clif.declare_func_in_func(dec_sym, builder.func);
                 if let Some(mask_val) = skip_on_rest {
                     let bit = builder.ins().iconst(types::I64, 1i64 << idx);
                     let masked = builder.ins().band(mask_val, bit);
-                    let zero = builder.ins().iconst(types::I64, 0);
-                    let should_drop = builder.ins().icmp(IntCC::Equal, masked, zero);
-                    let d_blk = builder.create_block();
-                    let n_blk = builder.create_block();
+                    let should_drop = builder.ins().icmp_imm_s(IntCC::Equal, masked, 0);
+                    let (d_blk, n_blk) = (builder.create_block(), builder.create_block());
                     builder.ins().brif(should_drop, d_blk, &[], n_blk, &[]);
                     builder.switch_to_block(d_blk);
                     builder.seal_block(d_blk);
-                    let (wt, wp) = box_to_word(builder, v);
-                    let dec = mctx.clif.declare_func_in_func(dec_sym, builder.func);
                     builder.ins().call(dec, &[ctx_val, wt, wp]);
                     builder.ins().jump(n_blk, &[]);
                     builder.switch_to_block(n_blk);
                     builder.seal_block(n_blk);
                 } else {
-                    let (wt, wp) = box_to_word(builder, v);
-                    let dec = mctx.clif.declare_func_in_func(dec_sym, builder.func);
                     builder.ins().call(dec, &[ctx_val, wt, wp]);
                 }
             }
         }
     }
-    let ot = builder.ins().iconst(types::I64, tag::ATOM as i64);
-    let op = builder
+    let is_cancel = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, sp, i64::from(PAR_BOOL_CANCELLED_ATOM));
+    let ovf_id = builder
         .ins()
         .iconst(types::I64, i64::from(mctx.atoms.stack_overflow));
-    builder.ins().return_(&[ot, op]);
+    let ret_p = builder.ins().select(is_cancel, sp, ovf_id);
+    builder.ins().return_(&[st, ret_p]);
 
     builder.switch_to_block(body_blk);
     builder.seal_block(body_blk);
@@ -307,22 +310,18 @@ fn emit_wrapper_tag_guard<M: Module>(
         let wt = builder.ins().load(types::I64, mf, args_ptr, off);
         let wp = builder.ins().load(types::I64, mf, args_ptr, off + 8);
         if let Some(want_tag) = expected_word_tag(repr) {
-            let want = builder.ins().iconst(types::I64, want_tag as i64);
-            let mut ok = builder.ins().icmp(IntCC::Equal, wt, want);
+            let mut ok = builder.ins().icmp_imm_s(IntCC::Equal, wt, want_tag as i64);
             if let Some((lo, hi)) = bounds {
-                let lo_v = builder.ins().iconst(types::I64, lo);
-                let hi_v = builder.ins().iconst(types::I64, hi);
                 let ge = builder
                     .ins()
-                    .icmp(IntCC::SignedGreaterThanOrEqual, wp, lo_v);
-                let le = builder.ins().icmp(IntCC::SignedLessThanOrEqual, wp, hi_v);
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, wp, lo);
+                let le = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedLessThanOrEqual, wp, hi);
                 let in_range = builder.ins().band(ge, le);
                 ok = builder.ins().band(ok, in_range);
             }
-            tag_ok = Some(match tag_ok {
-                Some(prev) => builder.ins().band(prev, ok),
-                None => ok,
-            });
+            tag_ok = Some(tag_ok.map_or(ok, |prev| builder.ins().band(prev, ok)));
         }
         loaded_args.push((repr, wt, wp));
     }
@@ -344,11 +343,11 @@ fn emit_wrapper_tag_guard<M: Module>(
                 builder.ins().call(dec, &[ctx_val, wt, wp]);
             }
         }
-        let mt = builder.ins().iconst(types::I64, tag::ATOM as i64);
-        let mp = builder
+        let ot = builder.ins().iconst(types::I64, tag::ATOM as i64);
+        let op = builder
             .ins()
             .iconst(types::I64, i64::from(mctx.atoms.type_mismatch));
-        builder.ins().return_(&[mt, mp]);
+        builder.ins().return_(&[ot, op]);
         builder.switch_to_block(call_blk);
         builder.seal_block(call_blk);
     }
@@ -365,8 +364,8 @@ pub(crate) fn define_entry_wrapper<M: Module>(
     let param_specs: Vec<(ValRepr, Option<(i64, i64)>)> = param_vids
         .iter()
         .map(|&p| {
-            let repr = mctx.opt.repr(p);
-            (repr, param_i64_bounds(mctx.zir, p, repr))
+            let r = mctx.opt.repr(p);
+            (r, param_i64_bounds(mctx.zir, p, r))
         })
         .collect();
     let param_modes: Vec<OwnershipMode> = mctx.rc.func_params(meta.zir_id).to_vec();
@@ -381,15 +380,12 @@ pub(crate) fn define_entry_wrapper<M: Module>(
         builder.append_block_params_for_function_params(entry);
         builder.switch_to_block(entry);
         builder.seal_block(entry);
-
         let params = builder.block_params(entry).to_vec();
         let (ctx_val, args_ptr, args_len) = (params[0], params[1], params[2]);
         let expected = builder.ins().iconst(types::I64, param_specs.len() as i64);
         let ok = builder.ins().icmp(IntCC::Equal, args_len, expected);
-        let check_blk = builder.create_block();
-        let bad_blk = builder.create_block();
+        let (bad_blk, check_blk) = (builder.create_block(), builder.create_block());
         builder.ins().brif(ok, check_blk, &[], bad_blk, &[]);
-
         builder.switch_to_block(bad_blk);
         builder.seal_block(bad_blk);
         let et = builder.ins().iconst(types::I64, tag::ATOM as i64);
@@ -397,7 +393,6 @@ pub(crate) fn define_entry_wrapper<M: Module>(
             .ins()
             .iconst(types::I64, i64::from(mctx.atoms.arity_mismatch));
         builder.ins().return_(&[et, ep]);
-
         builder.switch_to_block(check_blk);
         builder.seal_block(check_blk);
         let loaded = emit_wrapper_tag_guard(
@@ -410,20 +405,19 @@ pub(crate) fn define_entry_wrapper<M: Module>(
             &param_specs,
             &param_modes,
         );
-
         let mut call_args = vec![ctx_val];
         for (repr, wt, wp) in loaded {
             unbox_from_word(&mut builder, repr, wt, wp).push_values(&mut call_args);
         }
-
         let target_ref = mctx.clif.declare_func_in_func(meta.clif_id, builder.func);
         let call = builder.ins().call(target_ref, &call_args);
         let raw_res = builder.inst_results(call).to_vec();
-
         let (rt, rp) = if let Some(&first_r) = ret_reprs.first() {
             let mut pos = 0;
-            let val = SsaVal::from_slice(first_r, &raw_res, &mut pos)?;
-            box_to_word(&mut builder, val)
+            box_to_word(
+                &mut builder,
+                SsaVal::from_slice(first_r, &raw_res, &mut pos)?,
+            )
         } else {
             box_to_word(&mut builder, SsaVal::Unit)
         };
@@ -477,10 +471,8 @@ pub(crate) fn intern_blob_in_func<M: Module>(
     bytes: &[u8],
 ) -> Result<(Value, Value), CodegenError> {
     if bytes.is_empty() {
-        return Ok((
-            fl.builder.ins().iconst(types::I64, 0),
-            fl.builder.ins().iconst(types::I64, 0),
-        ));
+        let z = fl.builder.ins().iconst(types::I64, 0);
+        return Ok((z, z));
     }
     if fl.mctx.atoms_data.is_some() {
         let did = fl.mctx.clif.declare_anonymous_data(false, false)?;
@@ -493,8 +485,7 @@ pub(crate) fn intern_blob_in_func<M: Module>(
         return Ok((pv, lv));
     }
     let (ptr, len) = fl.mctx.blobs.intern_bytes(bytes);
-    Ok((
-        fl.builder.ins().iconst(types::I64, ptr),
-        fl.builder.ins().iconst(types::I64, len),
-    ))
+    let pv = fl.builder.ins().iconst(types::I64, ptr);
+    let lv = fl.builder.ins().iconst(types::I64, len);
+    Ok((pv, lv))
 }

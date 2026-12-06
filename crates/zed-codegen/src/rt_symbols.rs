@@ -125,6 +125,12 @@ pub struct RtSymbols {
     pub translate_port_word: ClifFuncId,
     /// `zed_jit_write_hole_slot_owned(ctx, atoms, cell, idx, child) -> Word` (§2.4.3)
     pub write_hole_slot: ClifFuncId,
+    /// `zed_rt_par_bool_run(ctx, op, lanes_ptr, lane_count, env_ptr, env_len) -> Word`
+    pub par_bool_run: ClifFuncId,
+    /// `zed_rt_par_bool_combine_full_scan(ctx, op, words_ptr, len) -> Word`
+    pub par_bool_combine_full_scan: ClifFuncId,
+    /// `zed_rt_ctx_is_cancelled(ctx) -> u8`
+    pub ctx_is_cancelled: ClifFuncId,
     /// `R3-01` persistent collection, `Bytes`, and `Range` runtime symbols.
     pub coll: CollRtSymbols,
     /// `R3-02b2` ordered `PamSeq`, prefix-scan, and join runtime symbols.
@@ -261,6 +267,13 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
         &[I64, I64, I64, I64, I64, I64, I64, I64],
         WORD,
     ),
+    ("zed_rt_par_bool_run", &[I64, I8, I64, I64, I64, I64], WORD),
+    (
+        "zed_rt_par_bool_combine_full_scan",
+        &[I64, I8, I64, I64],
+        WORD,
+    ),
+    ("zed_rt_ctx_is_cancelled", &[I64], &[I8]),
 ];
 
 /// Registers every `zed_rt_*` and `zed_jit_*` symbol into `builder` for Cranelift JIT.
@@ -298,6 +311,9 @@ fn register_core_rt_symbols(builder: &mut JITBuilder) {
         zed_rt_port_stderr_write,
         zed_rt_port_stdin_read_line,
         zed_rt_port_clock_monotonic_ns,
+        zed_rt_par_bool_run,
+        zed_rt_par_bool_combine_full_scan,
+        zed_rt_ctx_is_cancelled,
     ]);
 }
 
@@ -421,6 +437,9 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         pvec_pop_restitute: ids[52],
         translate_port_word: ids[53],
         write_hole_slot: ids[54],
+        par_bool_run: ids[55],
+        par_bool_combine_full_scan: ids[56],
+        ctx_is_cancelled: ids[57],
         coll: declare_coll_rt_symbols(module)?,
         join: declare_join_rt_symbols(module)?,
     })

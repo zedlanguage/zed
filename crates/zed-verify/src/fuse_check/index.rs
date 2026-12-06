@@ -179,7 +179,9 @@ pub(crate) fn collect_child_regions(module: &ZirModule, nid: NodeId, out: &mut V
 pub(crate) fn collect_kind_children(module: &ZirModule, kind: NodeKind, out: &mut Vec<RegionId>) {
     match kind {
         NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => out.push(body),
-        NodeKind::Gamma { branches } => out.extend_from_slice(gamma_brs(module, branches)),
+        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+            out.extend_from_slice(gamma_brs(module, branches));
+        }
         NodeKind::ElseHandle {
             body,
             arms,

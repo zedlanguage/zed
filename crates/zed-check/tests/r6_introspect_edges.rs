@@ -9,11 +9,11 @@
 use std::error::Error;
 
 use zed_check::{
-    CallableOperand, ConstraintsCell, E_INTROSPECT_DECL_REQUIRED, E_INTROSPECT_UNENUMERABLE,
-    EntailmentVerdict, EnumValue, EvalStage, FieldDesc, IntrospectMeta, IntrospectShape,
-    ZirNodeKindView, ZirRefReadability, ZirView, collect_regular_subterms,
-    extract_constraints_cell, read_callable_residual, read_callable_zir, read_level_names,
-    read_type_shape, read_type_values,
+    CallableOperand, ConstraintsCell, DeclRefMeta, E_INTROSPECT_DECL_REQUIRED,
+    E_INTROSPECT_UNENUMERABLE, EntailmentVerdict, EnumValue, EvalStage, FieldDesc, IntrospectMeta,
+    IntrospectShape, NotReadableReason, ZirNodeKindView, ZirRefReadability, ZirView,
+    collect_regular_subterms, extract_constraints_cell, read_callable_residual, read_callable_zir,
+    read_level_names, read_type_shape, read_type_values,
 };
 use zed_domains::{Congruence, FiniteSet, FloatInterval64, IntDomain, Interval};
 use zed_hash::Hasher;
@@ -23,8 +23,8 @@ use zed_span::Span;
 use zed_types::{FloatDomain, TypeArena, TypeId};
 use zed_zir::{
     ApplyTarget, ConstId, ConstVal, EdgeFact, ElseArm, FuncId, IdSpan, Node, NodeId, NodeKind,
-    PortOp, PrimOp, Region, RegionId, RegionKind, ValueDef, ValueId, ValueOrigin, ZirModule,
-    ZirType,
+    ParBoolOp, PortOp, PrimOp, Region, RegionId, RegionKind, ValueDef, ValueId, ValueOrigin,
+    ZirModule, ZirType,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -718,7 +718,25 @@ fn zir_view_all_consts_prims_and_nested_region_traversal() -> TestRes {
         r.nodes.extend([NodeId(0), NodeId(1), NodeId(2)]);
         r.results.push(v0);
     }
-    let rev_view = ZirView::build(&rev_m, &i, Vec::new());
+    let rev_view = ZirView::build(
+        &rev_m,
+        &i,
+        vec![DeclRefMeta {
+            func_id: FuncId(999),
+            unit_name: "u".into(),
+            decl_name: "missing_fn".into(),
+            written_pos: 0,
+            shape_ty: TypeId(0),
+            is_foreign_local: false,
+            is_bodyless_foreign: false,
+        }],
+    );
+    assert_eq!(
+        rev_view.decl_ref(FuncId(999)).map(|r| r.zir),
+        Some(ZirRefReadability::NotReadable(
+            NotReadableReason::BodylessForeign
+        ))
+    );
     assert_eq!(
         rev_view.reachable(rr),
         vec![NodeId(2), NodeId(1), NodeId(0)]
@@ -726,6 +744,118 @@ fn zir_view_all_consts_prims_and_nested_region_traversal() -> TestRes {
     assert_eq!(
         rev_view
             .address(NodeId(0), EvalStage::CompileTime, span)
+            .map_err(|d| format!("{d:?}"))?
+            .len(),
+        64
+    );
+
+    // ParBool node + branches in `ZirView` (`kind`, `reachable`, `address`).
+    let mut pb_m = ZirModule::new();
+    let _ = pb_m.consts.try_push(ConstVal::Bool(true));
+    let root_pb = pb_m
+        .regions
+        .try_push(Region {
+            kind: RegionKind::Function,
+            params: Vec::new(),
+            nodes: Vec::new(),
+            results: Vec::new(),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+    let b0 = pb_m
+        .regions
+        .try_push(Region {
+            kind: RegionKind::ParBoolBranch,
+            params: Vec::new(),
+            nodes: Vec::new(),
+            results: Vec::new(),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+    let b1 = pb_m
+        .regions
+        .try_push(Region {
+            kind: RegionKind::ParBoolBranch,
+            params: Vec::new(),
+            nodes: Vec::new(),
+            results: Vec::new(),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+    let vb0 = push_v(
+        &mut pb_m,
+        b0,
+        ValueOrigin::NodeOutput {
+            node: NodeId(0),
+            index: 0,
+        },
+        ZirType::Bool,
+    );
+    let vb1 = push_v(
+        &mut pb_m,
+        b1,
+        ValueOrigin::NodeOutput {
+            node: NodeId(1),
+            index: 0,
+        },
+        ZirType::Bool,
+    );
+    let vpb = push_v(
+        &mut pb_m,
+        root_pb,
+        ValueOrigin::NodeOutput {
+            node: NodeId(2),
+            index: 0,
+        },
+        ZirType::Bool,
+    );
+    let o0 = pb_m.value_pool.len() as u32;
+    pb_m.value_pool.push(vb0);
+    let _ = pb_m.nodes.try_push(Node {
+        region: b0,
+        kind: NodeKind::Const(ConstId(0)),
+        inputs: IdSpan::EMPTY,
+        outputs: IdSpan::new(o0, 1),
+    });
+    let o1 = pb_m.value_pool.len() as u32;
+    pb_m.value_pool.push(vb1);
+    let _ = pb_m.nodes.try_push(Node {
+        region: b1,
+        kind: NodeKind::Const(ConstId(0)),
+        inputs: IdSpan::EMPTY,
+        outputs: IdSpan::new(o1, 1),
+    });
+    let br_s = pb_m.region_pool.len() as u32;
+    pb_m.region_pool.extend_from_slice(&[b0, b1]);
+    let o2 = pb_m.value_pool.len() as u32;
+    pb_m.value_pool.push(vpb);
+    let _ = pb_m.nodes.try_push(Node {
+        region: root_pb,
+        kind: NodeKind::ParBool {
+            op: ParBoolOp::And,
+            full_scan: false,
+            branches: IdSpan::new(br_s, 2),
+        },
+        inputs: IdSpan::EMPTY,
+        outputs: IdSpan::new(o2, 1),
+    });
+    pb_m.node_spans.extend([span, span, span]);
+    if let Some(r) = pb_m.regions.get_mut(b0) {
+        r.nodes.push(NodeId(0));
+        r.results.push(vb0);
+    }
+    if let Some(r) = pb_m.regions.get_mut(b1) {
+        r.nodes.push(NodeId(1));
+        r.results.push(vb1);
+    }
+    if let Some(r) = pb_m.regions.get_mut(root_pb) {
+        r.nodes.push(NodeId(2));
+        r.results.push(vpb);
+    }
+    let pb_view = ZirView::build(&pb_m, &i, Vec::new());
+    assert_eq!(pb_view.kind(NodeId(2)), Some(ZirNodeKindView::ParBool));
+    let pb_reach = pb_view.reachable(root_pb);
+    assert!(pb_reach.contains(&NodeId(0)) && pb_reach.contains(&NodeId(1)));
+    assert_eq!(
+        pb_view
+            .address(NodeId(2), EvalStage::CompileTime, span)
             .map_err(|d| format!("{d:?}"))?
             .len(),
         64

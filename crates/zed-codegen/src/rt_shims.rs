@@ -106,7 +106,7 @@ pub(crate) unsafe fn slice_from_raw<'a, T>(ptr: *const T, len: usize) -> Option<
 #[must_use]
 pub unsafe fn user_atom_id_of(ctx: &RtContext, word: Word) -> Option<u32> {
     if let Some(id) = word.as_atom() {
-        return Some(id);
+        return (id != zed_rt::abi::PAR_BOOL_CANCELLED_ATOM).then_some(id);
     }
     // SAFETY: Caller guarantees `word` is a live heap word in `ctx.heap`.
     if let Ok((id, _)) = unsafe { ctx.heap.atom_payload_parts(word) }

@@ -398,7 +398,8 @@ fn collect_kterm_def_refs(ctx: &KernelLowerer<'_>, root: TermId, refs: &mut Fast
                 Term::Prim { args: xs, .. }
                 | Term::Tuple(xs)
                 | Term::Atom { payload: xs, .. }
-                | Term::KeyPath(xs),
+                | Term::KeyPath(xs)
+                | Term::ParBool { operands: xs, .. },
             ) => stack.extend(xs.iter().copied()),
             Some(Term::If {
                 cond,

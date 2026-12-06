@@ -18,6 +18,9 @@ use crate::closure_gen::{
     LambdaMeta, declare_lambdas, define_lambda_function, emit_indirect_apply,
 };
 use crate::proof_opts::{ModuleOptPlan, NodeOptInfo};
+use crate::ssa_ctrl::ssa_lower_par_bool::{
+    ParBoolLowerState, declare_par_bool_thunks, define_par_bool_thunks, emit_par_bool,
+};
 use crate::ssa_ctrl::{
     emit_direct_apply, emit_else_handle, emit_gamma, emit_gamma_outcome, emit_port_call, emit_theta,
 };
@@ -108,6 +111,8 @@ pub struct LowerModuleCtx<'a, M: Module> {
     pub(crate) val_map_scratch: FuncValMap,
     /// Per-module `FrameCallable` stack-slot and `@fuel(n)` lowering state.
     pub(crate) ext: LowerExtState,
+    /// Per-module flat N-ary `ParBool` thunk registry and active cancellation state.
+    pub(crate) par_bool: ParBoolLowerState,
 }
 
 impl<M: Module> LowerModuleCtx<'_, M> {
@@ -251,6 +256,7 @@ pub(crate) fn lower_module_inner<M: Module>(
     let rest_funcs = declare_restitute_funcs(zir, rc, opt, clif)?;
     let ext = LowerExtState::build(zir, rc, opt, &rest_funcs, opts.fuel_limits, atoms, clif)?;
     let (lambda_list, lambdas) = declare_lambdas(zir, clif)?;
+    let par_bool = declare_par_bool_thunks(zir, clif)?;
     let has_lambdas = !lambda_list.is_empty();
     let has_indirect_apply = zir.nodes.iter_enumerated().any(|(_, n)| {
         n.kind
@@ -283,6 +289,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         loop_gen_thetas_lowered: 0,
         val_map_scratch: FuncValMap::with_len(zir.values.len()),
         ext,
+        par_bool,
     });
     let mut fb_ctx = Box::new(FunctionBuilderContext::new());
     let func_metas: Vec<FuncMeta> = mctx.funcs.iter().map(|(_, &m)| m).collect();
@@ -296,6 +303,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         mctx.ext.clear_func();
         define_lambda_function(&mut mctx, lmeta, &mut fb_ctx)?;
     }
+    define_par_bool_thunks(&mut mctx, &mut fb_ctx)?;
     let (dump, inspect) = (mctx.clif_dump.unwrap_or_default(), mctx.inspect_capture);
     let (share_plan, share_stats) = mctx.share.into_plan_and_stats();
     let lowered = LoweredModule {
@@ -407,16 +415,21 @@ fn lower_node<M: Module>(
     let nops = fl.mctx.rc.node(nid).cloned().unwrap_or_default();
     let is_compound = matches!(
         kind,
-        NodeKind::Gamma { .. } | NodeKind::Theta { .. } | NodeKind::ElseHandle { .. }
+        NodeKind::Gamma { .. }
+            | NodeKind::Theta { .. }
+            | NodeKind::ElseHandle { .. }
+            | NodeKind::ParBool {
+                full_scan: true,
+                ..
+            }
     );
     fl.rc_ledger
         .before_node(fl.mctx.zir, fl.mctx.rc, rid, nid, is_compound);
-    emit_rc_ops(fl, rid, &nops.pre, opt.reuse_from);
     emit_node_promotions(fl, nid);
+    emit_rc_ops(fl, rid, &nops.pre, opt.reuse_from);
     let out_vals: Vec<SsaVal> = if let Some(alias) = opt.cse_alias {
-        let want = first_out_repr(fl, &outputs);
-        let alias_val = fl.val(alias);
-        vec![convert_repr(&mut fl.builder, alias_val, want)]
+        let (v, want) = (fl.val(alias), first_out_repr(fl, &outputs));
+        vec![convert_repr(&mut fl.builder, v, want)]
     } else if let Some(scalar) = opt.const_fold {
         let want = first_out_repr(fl, &outputs);
         vec![emit_const_scalar(fl, scalar, want)]
@@ -460,29 +473,26 @@ fn lower_node_kind<M: Module>(
         NodeKind::Apply {
             target: ApplyTarget::Indirect,
         } => emit_indirect_apply(fl, nid, inputs, outputs, first_repr).map(|v| vec![v]),
-        NodeKind::Gamma { branches } => {
-            if outputs.is_empty() {
-                emit_gamma_outcome(fl, Some(nid), branches, inputs, outputs, opt, false)
-                    .map(RegionOutcome::into_values)
-            } else {
-                emit_gamma(fl, branches, inputs, outputs, opt)
-            }
+        NodeKind::Gamma { branches } if outputs.is_empty() => {
+            emit_gamma_outcome(fl, Some(nid), branches, inputs, outputs, opt, false)
+                .map(RegionOutcome::into_values)
         }
+        NodeKind::Gamma { branches } => emit_gamma(fl, branches, inputs, outputs, opt),
         NodeKind::Theta { body } => emit_theta(fl, body, inputs, outputs),
         NodeKind::ElseHandle {
             body,
             arms,
             default_arm,
         } => emit_else_handle(fl, rid, body, arms, default_arm, inputs, outputs),
+        NodeKind::ParBool {
+            op,
+            full_scan,
+            branches,
+        } => emit_par_bool(fl, nid, op, full_scan, branches, inputs, outputs),
         NodeKind::PortCall { port, op } => emit_port_call(fl, port, op, inputs, outputs),
         NodeKind::LoadParam { index } => {
-            let pvid = fl
-                .mctx
-                .zir
-                .regions
-                .get(rid)
-                .and_then(|r| r.params.get(index as usize))
-                .copied();
+            let r = fl.mctx.zir.regions.get(rid);
+            let pvid = r.and_then(|r| r.params.get(index as usize)).copied();
             Ok(vec![pvid.map_or(SsaVal::Unit, |v| fl.val(v))])
         }
         NodeKind::Return => Ok(Vec::new()),

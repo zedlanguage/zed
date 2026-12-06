@@ -448,6 +448,23 @@ fn enter_term_hash_gen_io(
                 }
             }
         }
+        Term::ParBool {
+            op,
+            full_scan,
+            operands,
+        } => {
+            h.write_tag(24);
+            h.write_tag(match op {
+                crate::term::ParBoolOp::And => 0,
+                crate::term::ParBoolOp::Or => 1,
+            });
+            h.write_bool(*full_scan);
+            h.write_u32(operands.len() as u32);
+            finish_term(tid, h, operands.len(), entry_depth, work);
+            for &operand in operands.iter().rev() {
+                work.push(TermWork::Enter(operand));
+            }
+        }
         _ => {}
     }
 }

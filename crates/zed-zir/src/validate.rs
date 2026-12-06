@@ -356,7 +356,7 @@ fn check_node_kind_handles(module: &ZirModule, kind: NodeKind) -> Result<(), Zir
         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => {
             let _ = get_region(module, body)?;
         }
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
             let slice = module
                 .gamma_branches(branches)
                 .ok_or(ZirError::PoolRangeOutOfBounds {
@@ -413,6 +413,14 @@ pub(crate) fn for_each_child_region(
             if let Some(slice) = module.gamma_branches(branches) {
                 for &br in slice {
                     f(br, RegionKind::GammaBranch)?;
+                }
+            }
+            Ok(())
+        }
+        NodeKind::ParBool { branches, .. } => {
+            if let Some(slice) = module.par_bool_branches(branches) {
+                for &br in slice {
+                    f(br, RegionKind::ParBoolBranch)?;
                 }
             }
             Ok(())

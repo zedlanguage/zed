@@ -4,7 +4,7 @@
 use zed_ds::Id;
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, EdgeFact, ElseArm, IdSpan, NodeId, RegionId, RegionKind, ValueId, ZirError,
+    ConstVal, EdgeFact, ElseArm, IdSpan, NodeId, ParBoolOp, RegionId, RegionKind, ValueId, ZirError,
 };
 
 use crate::residual_rewrite::{RegionWork, ResidualRewriter, WorkItem, empty_region_work};
@@ -15,6 +15,19 @@ pub(crate) enum StructuredFinish {
     Lambda(LambdaFinish),
     Theta(ThetaFinish),
     Else(ElseFinish),
+    ParBool(ParBoolFinish),
+}
+
+pub(crate) struct ParBoolFinish {
+    old_nid: NodeId,
+    dst_region: RegionId,
+    op: ParBoolOp,
+    full_scan: bool,
+    new_fwd: Vec<ValueId>,
+    new_branches: Vec<RegionId>,
+    old_out: ValueId,
+    out_fact: EdgeFact,
+    span: Span,
 }
 
 pub(crate) struct GammaFinish {
@@ -113,6 +126,19 @@ impl ResidualRewriter<'_> {
                 );
                 let (new_nid, outs) = self.latch(res, (NodeId(0), Vec::new()));
                 self.record_node_outs(e.old_nid, new_nid, &e.old_outs, &outs);
+            }
+            StructuredFinish::ParBool(p) => {
+                let res = self.builder.emit_par_bool(
+                    p.dst_region,
+                    p.op,
+                    p.full_scan,
+                    &p.new_fwd,
+                    &p.new_branches,
+                    p.out_fact,
+                    p.span,
+                );
+                let (new_nid, out) = self.latch(res, (NodeId(0), ValueId(0)));
+                self.record_node_outs(p.old_nid, new_nid, &[p.old_out], &[out]);
             }
         }
     }
@@ -341,6 +367,52 @@ impl ResidualRewriter<'_> {
             let nodes = self.fold_cache.topo_vec(self.src, src_r);
             self.stack
                 .push(WorkItem::Region(RegionWork::normal(src_r, dst_r, nodes)));
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "par-bool rewrite threads frame, node, metadata, inputs, outputs, facts, and span"
+    )]
+    pub(crate) fn step_par_bool(
+        &mut self,
+        rw: &mut RegionWork,
+        nid: NodeId,
+        meta: (ParBoolOp, bool, IdSpan),
+        old_fwd: &[ValueId],
+        old_outs: &[ValueId],
+        out_facts: &[EdgeFact],
+        span: Span,
+    ) {
+        let (op, full_scan, branches) = meta;
+        let dst_region = rw.dst_region;
+        let new_fwd = self.map_vals(old_fwd);
+        let br_ids = self.src.par_bool_branches(branches).unwrap_or(&[]).to_vec();
+        let mut new_branches = Vec::with_capacity(br_ids.len());
+        let mut branch_frames = Vec::with_capacity(br_ids.len());
+        for &br_rid in &br_ids {
+            let new_br =
+                self.create_mapped_region(RegionKind::ParBoolBranch, br_rid, old_fwd, true);
+            new_branches.push(new_br);
+            let nodes = self.fold_cache.topo_vec(self.src, br_rid);
+            branch_frames.push(WorkItem::Region(RegionWork::normal(br_rid, new_br, nodes)));
+        }
+        let parent = std::mem::replace(rw, empty_region_work());
+        self.stack.push(WorkItem::Region(parent));
+        self.stack
+            .push(WorkItem::Finish(StructuredFinish::ParBool(ParBoolFinish {
+                old_nid: nid,
+                dst_region,
+                op,
+                full_scan,
+                new_fwd,
+                new_branches,
+                old_out: old_outs.first().copied().unwrap_or(ValueId(0)),
+                out_fact: out_facts.first().cloned().unwrap_or_default(),
+                span,
+            })));
+        for bf in branch_frames.into_iter().rev() {
+            self.stack.push(bf);
         }
     }
 

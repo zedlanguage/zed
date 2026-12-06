@@ -315,6 +315,11 @@ pub(crate) fn collect_func_regions_iter(module: &ZirModule, root: RegionId) -> V
                         stack.extend(list.iter().copied());
                     }
                 }
+                NodeKind::ParBool { branches, .. } => {
+                    if let Some(list) = module.par_bool_branches(branches) {
+                        stack.extend(list.iter().copied());
+                    }
+                }
                 NodeKind::ElseHandle {
                     body,
                     arms,

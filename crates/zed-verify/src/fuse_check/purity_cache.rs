@@ -163,6 +163,11 @@ pub(crate) fn node_pure_total_with_tables(
         NodeKind::Gamma { branches } => gamma_brs(module, branches)
             .iter()
             .all(|&br| region_pure.get(br.index()).copied().unwrap_or(false)),
+        NodeKind::ParBool { branches, .. } => module
+            .par_bool_branches(branches)
+            .unwrap_or(&[])
+            .iter()
+            .all(|&br| region_pure.get(br.index()).copied().unwrap_or(false)),
         NodeKind::ElseHandle { .. } => {
             let mut cs = Vec::new();
             collect_child_regions(module, nid, &mut cs);
@@ -306,6 +311,11 @@ fn node_plain_fuse_safe(
         NodeKind::Return | NodeKind::Const(_) | NodeKind::LoadParam { .. } => true,
         NodeKind::Lambda { body, .. } => plain_safe.get(body.index()).copied().unwrap_or(false),
         NodeKind::Gamma { branches } => gamma_brs(module, branches)
+            .iter()
+            .all(|&br| plain_safe.get(br.index()).copied().unwrap_or(false)),
+        NodeKind::ParBool { branches, .. } => module
+            .par_bool_branches(branches)
+            .unwrap_or(&[])
             .iter()
             .all(|&br| plain_safe.get(br.index()).copied().unwrap_or(false)),
         NodeKind::Apply { target } => match target {

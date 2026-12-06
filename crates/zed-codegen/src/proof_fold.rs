@@ -344,6 +344,9 @@ fn node_has_calls(module: &ZirModule, kind: NodeKind, region_calls: &[bool]) -> 
         NodeKind::Gamma { branches } => module
             .gamma_branches(branches)
             .is_none_or(|brs| brs.iter().any(|&br| reg_call(br))),
+        NodeKind::ParBool { branches, .. } => module
+            .par_bool_branches(branches)
+            .is_none_or(|brs| brs.iter().any(|&br| reg_call(br))),
         NodeKind::Theta { body } => reg_call(body),
         NodeKind::ElseHandle {
             body,
@@ -365,6 +368,16 @@ fn push_child_regions(module: &ZirModule, kind: NodeKind, stack: &mut Vec<Region
         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => stack.push(body),
         NodeKind::Gamma { branches } => {
             for &br in module.gamma_branches(branches).unwrap_or(&[]).iter().rev() {
+                stack.push(br);
+            }
+        }
+        NodeKind::ParBool { branches, .. } => {
+            for &br in module
+                .par_bool_branches(branches)
+                .unwrap_or(&[])
+                .iter()
+                .rev()
+            {
                 stack.push(br);
             }
         }
