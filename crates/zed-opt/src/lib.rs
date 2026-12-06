@@ -13,6 +13,8 @@
 pub mod ad_opt;
 /// Certified RVSDG formulation-convergence pass (`R4` Corpus `#27`).
 pub mod converge;
+/// Flat-arena e-graph congruence closure core with sorted AC multisets, framed BLAKE3 hashing, and `@cryptosafe` guards (`R7-02a/egraph-core`).
+pub mod egraph;
 /// Canonical fold plans, combiner classification, policy selection, and digests.
 pub mod fold_plan;
 mod fold_plan_exact;
@@ -55,6 +57,11 @@ pub use converge::{
     CONVERGE_CERT_TAG, ConvergeCert, ConvergeConfig, ConvergeError, ConvergeKind, ConvergeResult,
     ConvergeStats, ConvergeStep, R4ConvergedResult, compute_converge_cert_digest, converge_module,
     optimize_r4_converged, verify_converge_cert,
+};
+pub use egraph::{
+    CanonicalDigests, ConstLattice, EAcOp, EBinOp, EClassId, EGRAPH_HASH_DOMAIN, EGraph,
+    EGraphError, EGraphLimits, ENode, ENodeId, EUnaryOp, MergeReason, ProofEdge, ProofEdgeId,
+    ProofStep, RebuildStats, RewriteSafety, SecretViolationKind, compute_canonical_digests,
 };
 pub use fold_plan::{
     AccumulatorSide, AlgebraicProps, Determinism, FoldCarrier, FoldIdentity, FoldPlan,
