@@ -1,0 +1,366 @@
+// Hierarchical `ZirLayout` GPU shared-memory swizzle & MMA warp-tile distribution
+// (`R9-02b/mlir-llvm`, `design/04-05 §8.4`, `design/05-04 §4.3`, matching
+// `crates/zed-zir/src/layout/swizzle.rs`).
+//
+// Provides:
+// 1. Exact CuTe GF(2) `SwizzleSpec(bits, base, shift, width_bits)` validation & evaluation
+// 2. Fail-closed non-affine stride-step guard (`design/03-03 §3.2`)
+// 3. 32-bank GPU shared-memory conflict analyzer rejecting bank-conflicting tiles
+// 4. Target-specific MMA warp-tile planner (CUDA, ROCm CDNA3, Metal, Vulkan/SPIR-V)
+
+struct SmemTilePlan {
+    target_id: int = 10,
+    tile_m: int = 0,
+    tile_n: int = 0,
+    elem_bytes: int = 2,
+    smem_bytes: int = 0,
+    max_bank_conflicts: int = 1,
+    is_affine: bool = true,
+    swizzle_bits: int = 0,
+}
+
+struct MmaTilePlan {
+    target_id: int = 10,
+    mma_m: int = 16,
+    mma_n: int = 8,
+    mma_k: int = 16,
+    warp_width: int = 32,
+    warps_m: int = 1,
+    warps_n: int = 1,
+    k_steps: int = 1,
+    smem_bytes: int = 0,
+    isa_tag: int = 1,
+}
+
+local lay_get(v: Vec(int), idx: int, def: int) -> int =
+    v[idx] else #outOfBounds -> def;
+
+local lay_set(v: Vec(int), idx: int, val: int) -> Vec(int) =
+    v.set(idx, val) else #outOfBounds -> v;
+
+local lay_fill(n: int, val: int) -> Vec(int) =
+    loop i {
+        while i < n;
+        initial out: Vec(int) = [];
+        out' = out.push(val);
+    }.out;
+
+local lay_pow2(k: int) -> int =
+    loop i {
+        while i < k;
+        initial p = 1;
+        p' = p * 2;
+    }.p;
+
+// Pure-arithmetic non-negative bitwise XOR over `width_bits` low bits.
+swizzle_xor_bits(a: int, b: int, width_bits: int) -> int =
+    loop i {
+        while i < width_bits;
+        initial xa = a;
+        initial xb = b;
+        initial bit = 1;
+        initial acc = 0;
+        local ba = xa mod 2;
+        local bb = xb mod 2;
+        local xr = if ba != bb { 1 } else { 0 };
+        xa' = xa div 2;
+        xb' = xb div 2;
+        bit' = bit * 2;
+        acc' = acc + xr * bit;
+    }.acc;
+
+// Validates CuTe `SwizzleSpec(bits, base, shift, width_bits)` matching `zed-zir::layout::swizzle`.
+swizzle_spec_valid(bits: int, base: int, shift: int, width_bits: int) -> bool =
+    width_bits >= 1
+        && width_bits <= 64
+        && bits >= 1
+        && base >= 0
+        && shift >= bits
+        && base + bits <= width_bits
+        && base + shift + bits <= width_bits;
+
+// Evaluates exact `y = x ^ ((x >> shift) & (((1 << bits) - 1) << base))` over `0..<2^width_bits`.
+// When `bits == 0` (identity/unswizzled), returns `x` after checking bounds.
+swizzle_eval(x: int, bits: int, base: int, shift: int, width_bits: int) -> int | #invalidLayout {
+    if width_bits < 1 || width_bits > 64 || x < 0 {
+        #invalidLayout
+    } else {
+        local limit = lay_pow2(width_bits);
+        if x >= limit {
+            #invalidLayout
+        } else if bits == 0 {
+            x
+        } else if !swizzle_spec_valid(bits, base, shift, width_bits) {
+            #invalidLayout
+        } else {
+            local shift_div = lay_pow2(shift);
+            local base_pow = lay_pow2(base);
+            local field_mod = lay_pow2(bits);
+            if shift_div > 0 && base_pow > 0 && field_mod > 0 {
+                local shifted = x div shift_div;
+                local masked = ((shifted div base_pow) mod field_mod) * base_pow;
+                swizzle_xor_bits(x, masked, width_bits)
+            } else {
+                #invalidLayout
+            }
+        }
+    }
+}
+
+// Verifies GF(2) involution `swizzle(swizzle(x)) == x` across `0..<sample_count`.
+swizzle_verify_involution(
+    bits: int,
+    base: int,
+    shift: int,
+    width_bits: int,
+    sample_count: int,
+) -> bool {
+    if sample_count <= 0 || (bits != 0 && !swizzle_spec_valid(bits, base, shift, width_bits)) {
+        false
+    } else {
+        loop x {
+            while x < sample_count;
+            initial ok = true;
+            local y = swizzle_eval(x, bits, base, shift, width_bits) else #invalidLayout -> -1;
+            local z = if y >= 0 {
+                swizzle_eval(y, bits, base, shift, width_bits) else #invalidLayout -> -1
+            } else {
+                -1
+            };
+            ok' = ok && z == x;
+        }.ok
+    }
+}
+
+// Non-affine stride-stepping guard (`design/03-03 §3.2`): rejects `bits != 0`.
+layout_is_affine(swizzle_bits: int) -> bool = swizzle_bits == 0;
+
+layout_check_affine_stride(swizzle_bits: int) -> int | #nonAffineLayout {
+    if swizzle_bits == 0 {
+        1
+    } else {
+        #nonAffineLayout
+    }
+}
+
+// Hardware per-CTA shared-memory capacity in bytes for GPU targets `10..=13`.
+gpu_smem_limit_bytes(target_id: int) -> int | #targetBlocker {
+    if target_id == 10 || target_id == 11 {
+        65536
+    } else if target_id == 12 {
+        32768
+    } else if target_id == 13 {
+        49152
+    } else {
+        #targetBlocker
+    }
+}
+
+// Exact 32-bank shared-memory conflict degree for a 32-lane warp striding column `col_idx`
+// across `min(32, rows)` consecutive rows of a `(rows x cols)` tile with `elem_bytes` per element.
+smem_col_bank_conflicts(
+    rows: int,
+    cols: int,
+    elem_bytes: int,
+    col_idx: int,
+    bits: int,
+    base: int,
+    shift: int,
+    width_bits: int,
+) -> int | #invalidLayout {
+    if rows <= 0
+        || cols <= 0
+        || col_idx < 0
+        || col_idx >= cols
+        || (elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8)
+        || (bits != 0 && !swizzle_spec_valid(bits, base, shift, width_bits))
+    {
+        #invalidLayout
+    } else {
+        local lanes = if rows < 32 { rows } else { 32 };
+        local sim = loop r {
+            while r < lanes;
+            initial counts = lay_fill(32, 0);
+            initial max_c = 0;
+            initial bad = false;
+            local lin_elem = r * cols + col_idx;
+            local lin_byte = lin_elem * elem_bytes;
+            local sw_byte = if bits == 0 {
+                lin_byte
+            } else {
+                swizzle_eval(lin_byte, bits, base, shift, width_bits) else #invalidLayout -> -1
+            };
+            local bank = if sw_byte >= 0 { (sw_byte div 4) mod 32 } else { 0 };
+            local prev = lay_get(counts, bank, 0);
+            local nxt = prev + 1;
+            counts' = if sw_byte >= 0 { lay_set(counts, bank, nxt) } else { counts };
+            max_c' = if sw_byte >= 0 && nxt > max_c { nxt } else { max_c };
+            bad' = bad || sw_byte < 0;
+        };
+        if sim.bad {
+            #invalidLayout
+        } else {
+            sim.max_c
+        }
+    }
+}
+
+// Plans and certifies a bank-conflict-free GPU shared-memory tile; fails closed with
+// `#targetBlocker`, `#invalidLayout` (incl. OOB swizzle width), or `#bankConflict` (any column).
+smem_plan_tile(
+    target_id: int,
+    tile_m: int,
+    tile_n: int,
+    elem_bytes: int,
+    bits: int,
+    base: int,
+    shift: int,
+    width_bits: int,
+) -> SmemTilePlan | #invalidLayout | #bankConflict | #targetBlocker {
+    local limit = gpu_smem_limit_bytes(target_id) else #targetBlocker -> -1;
+    if limit < 0 {
+        #targetBlocker
+    } else if tile_m <= 0 || tile_n <= 0 || elem_bytes <= 0 {
+        #invalidLayout
+    } else {
+        local bytes = tile_m * tile_n * elem_bytes;
+        local bad_sw_span = bits != 0
+            && (!swizzle_spec_valid(bits, base, shift, width_bits) || bytes > lay_pow2(width_bits));
+        if bytes > limit || bad_sw_span {
+            #invalidLayout
+        } else {
+            local col_scan = loop {
+                initial col = 0;
+                initial max_c = 1;
+                initial bad = false;
+                while col < tile_n && !bad && max_c <= 1;
+                local c = smem_col_bank_conflicts(
+                    tile_m, tile_n, elem_bytes, col, bits, base, shift, width_bits,
+                ) else #invalidLayout -> -1;
+                col' = col + 1;
+                max_c' = if c > max_c { c } else { max_c };
+                bad' = bad || c < 0;
+            };
+            if col_scan.bad {
+                #invalidLayout
+            } else if col_scan.max_c > 1 {
+                #bankConflict
+            } else {
+                SmemTilePlan(
+                    target_id: target_id,
+                    tile_m: tile_m,
+                    tile_n: tile_n,
+                    elem_bytes: elem_bytes,
+                    smem_bytes: bytes,
+                    max_bank_conflicts: col_scan.max_c,
+                    is_affine: bits == 0,
+                    swizzle_bits: bits,
+                )
+            }
+        }
+    }
+}
+
+// Target-validated MMA warp-tile distribution (`dtype_tag`: 1=f16/bf16, 2=fp8/i8, 3=f64, 4=f32).
+// ISA tags: 1=cuda_mma_m16n8k16, 2=cuda_mma_m16n8k32, 3=cuda_mma_m8n8k4_f64,
+//           4=rocm_mfma_16x16x16, 5=rocm_mfma_16x16x32_fnuz, 6=rocm_mfma_16x16x4_f64,
+//           7=metal_simdgroup_8x8x8, 8=spirv_coopmat_16x16x16.
+mma_plan_warp_tile(
+    target_id: int,
+    dtype_tag: int,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    num_warps: int,
+) -> MmaTilePlan | #invalidLayout | #targetBlocker {
+    local limit = gpu_smem_limit_bytes(target_id) else #targetBlocker -> -1;
+    if limit < 0 || dtype_tag < 1 || dtype_tag > 4 {
+        #targetBlocker
+    } else if target_id == 12 && (dtype_tag == 2 || dtype_tag == 3) {
+        #targetBlocker
+    } else if target_id == 13 && (dtype_tag == 3 || dtype_tag == 4) {
+        #targetBlocker
+    } else if (target_id == 10 || target_id == 11) && dtype_tag == 4 {
+        #targetBlocker
+    } else if tile_m <= 0 || tile_n <= 0 || tile_k <= 0 || num_warps <= 0 {
+        #invalidLayout
+    } else {
+        local mma_m = if target_id == 10 && dtype_tag == 3 {
+            8
+        } else if target_id == 12 {
+            8
+        } else {
+            16
+        };
+        local mma_n = if target_id == 10 || target_id == 12 { 8 } else { 16 };
+        local mma_k = if dtype_tag == 3 {
+            4
+        } else if target_id == 12 {
+            8
+        } else if dtype_tag == 2 && (target_id == 10 || target_id == 11) {
+            32
+        } else {
+            16
+        };
+        local elem_b = if dtype_tag == 2 {
+            1
+        } else if dtype_tag == 1 {
+            2
+        } else if dtype_tag == 4 {
+            4
+        } else {
+            8
+        };
+        local warp_w = if target_id == 11 { 64 } else { 32 };
+        local isa = if target_id == 10 {
+            dtype_tag
+        } else if target_id == 11 {
+            dtype_tag + 3
+        } else if target_id == 12 {
+            7
+        } else {
+            8
+        };
+        local smem_req = (tile_m * tile_k + tile_k * tile_n) * elem_b;
+        if (tile_m mod mma_m) != 0
+            || (tile_n mod mma_n) != 0
+            || (tile_k mod mma_k) != 0
+            || smem_req > limit
+        {
+            #invalidLayout
+        } else {
+            local wm = tile_m div mma_m;
+            local wn = tile_n div mma_n;
+            if wm * wn < num_warps || ((wm * wn) mod num_warps) != 0 {
+                #invalidLayout
+            } else {
+                MmaTilePlan(
+                    target_id: target_id,
+                    mma_m: mma_m,
+                    mma_n: mma_n,
+                    mma_k: mma_k,
+                    warp_width: warp_w,
+                    warps_m: wm,
+                    warps_n: wn,
+                    k_steps: tile_k div mma_k,
+                    smem_bytes: smem_req,
+                    isa_tag: isa,
+                )
+            }
+        }
+    }
+}
+
+// Linear O(N) hierarchical swizzle + MMA tile batch driver for hardware-PMU scaling (`MustAllocate`).
+layout_gpu_bench_linear(n: int) -> int {
+    local out = loop i {
+        while i < n;
+        initial addrs: Vec(int) = [];
+        initial acc = 0;
+        local x = (i * 17) mod 4096;
+        local y = swizzle_eval(x, 3, 4, 3, 12) else #invalidLayout -> 0;
+        addrs' = addrs.push(y);
+        acc' = (acc + y + 1) mod 1000000007;
+    };
+    out.addrs.len + out.acc
+}

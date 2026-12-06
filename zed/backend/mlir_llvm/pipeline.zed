@@ -1,0 +1,203 @@
+// Vendor-abstracted asynchronous GPU `PipelineBackend` (`R9-02b/mlir-llvm`,
+// `design/05-04 §4.3`):
+// Lowers declarative SDF producer-consumer streams, generational stencils, and
+// hierarchical tiled pipelines without exposing imperative GPU threads or raw
+// barriers in surface Zed:
+//   - CUDA (`10`): Hopper/Blackwell `mbarrier` with warp-suspend wait ticks
+//   - ROCm (`11`): AMD CDNA atomic ring counter + `amdgpu.lds_barrier`
+//   - Metal (`12`): Apple MSL `threadgroup_barrier(mem_flags::mem_threadgroup)`
+//   - Vulkan/SPIR-V (`13`): `gpu.barrier` / `spirv.ControlBarrier` Workgroup AcquireRelease
+
+struct GpuPipelinePlan {
+    target_id: int = 10,
+    backend_kind: int = 1,
+    stages: int = 2,
+    ring_depth: int = 2,
+    prod_rate: int = 1,
+    cons_rate: int = 1,
+    init_tokens: int = 1,
+    wait_ticks: int = 1024,
+    smem_total_bytes: int = 0,
+    sync_op_count: int = 0,
+    deadlock_free: bool = true,
+    schedule_digest: int = 0,
+}
+
+local pipe_is_pow2(x: int) -> bool =
+    x == 2 || x == 4 || x == 8 || x == 16;
+
+local pipe_smem_cap(target_id: int) -> int =
+    if target_id == 10 || target_id == 11 {
+        65536
+    } else if target_id == 12 {
+        32768
+    } else if target_id == 13 {
+        49152
+    } else {
+        0
+    };
+
+local pipe_int_to_str(val: int) -> Utf8String {
+    if val == 0 {
+        "0"
+    } else {
+        local neg = val < 0;
+        local mag = if neg { -val } else { val };
+        local digits = loop {
+            initial cur = mag;
+            initial out: Utf8String = "";
+            while cur > 0;
+            local d = cur mod 10;
+            local ch = if d == 0 {
+                "0"
+            } else if d == 1 {
+                "1"
+            } else if d == 2 {
+                "2"
+            } else if d == 3 {
+                "3"
+            } else if d == 4 {
+                "4"
+            } else if d == 5 {
+                "5"
+            } else if d == 6 {
+                "6"
+            } else if d == 7 {
+                "7"
+            } else if d == 8 {
+                "8"
+            } else {
+                "9"
+            };
+            cur' = cur div 10;
+            out' = ch ++ out;
+        }.out;
+        if neg { "-" ++ digits } else { digits }
+    }
+}
+
+// Maps GPU target (`10..=13`) to `PipelineBackend` mechanism tag (`1..=4`);
+// fails closed with `#targetBlocker` on non-GPU targets (no silent fallback).
+pipeline_backend_kind(target_id: int) -> int | #targetBlocker {
+    if target_id == 10 {
+        1
+    } else if target_id == 11 {
+        2
+    } else if target_id == 12 {
+        3
+    } else if target_id == 13 {
+        4
+    } else {
+        #targetBlocker
+    }
+}
+
+// Solves and certifies a deadlock-free SDF asynchronous GPU pipeline schedule.
+// Fails closed with `#targetBlocker` (non-GPU) or `#pipelineRejected` (deadlock/capacity/rate/ticks).
+pipeline_verify_and_plan(
+    target_id: int,
+    stages: int,
+    ring_depth: int,
+    prod_rate: int,
+    cons_rate: int,
+    init_tokens: int,
+    tile_bytes: int,
+    wait_ticks: int,
+) -> GpuPipelinePlan | #pipelineRejected | #targetBlocker {
+    local bkind = pipeline_backend_kind(target_id) else #targetBlocker -> -1;
+    if bkind < 0 {
+        #targetBlocker
+    } else if stages < 2
+        || stages > 64
+        || ring_depth < 2
+        || ring_depth > 16
+        || prod_rate <= 0
+        || cons_rate <= 0
+        || init_tokens < 0
+        || tile_bytes < 64
+    {
+        #pipelineRejected
+    } else if bkind == 1 && (wait_ticks < 1 || wait_ticks > 1000000) {
+        // CUDA Hopper/Blackwell `mbarrier.try_wait.parity` requires bounded positive warp-suspend ticks.
+        #pipelineRejected
+    } else if bkind == 2 && !pipe_is_pow2(ring_depth) {
+        // ROCm atomic ring counters require power-of-two ring capacity for wrap-free bitmasking.
+        #pipelineRejected
+    } else {
+        local cap = pipe_smem_cap(target_id);
+        local total_smem = ring_depth * tile_bytes;
+        // Deadlock freedom by construction:
+        // 1. Producer firing cannot overflow ring while consumer holds initial delay tokens.
+        // 2. Buffer capacity `ring_depth >= prod_rate + cons_rate` (or prefilled `init_tokens >= cons_rate`
+        //    with headroom `ring_depth >= init_tokens + prod_rate`) guarantees live firing!
+        local capacity_live = (ring_depth >= prod_rate + cons_rate && init_tokens <= ring_depth - prod_rate)
+            || (init_tokens >= cons_rate && ring_depth >= init_tokens + prod_rate);
+        if total_smem > cap || !capacity_live {
+            #pipelineRejected
+        } else {
+            // Sync op counts: CUDA uses init+arrive+try_wait per stage; ROCm uses atomic+lds_barrier;
+            // Metal/SPIR-V use enter+exit workgroup barrier per stage transition.
+            local syncs = if bkind == 1 {
+                stages * 3
+            } else {
+                stages * 2
+            };
+            local dig = (target_id * 131
+                + bkind * 97
+                + stages * 37
+                + ring_depth * 29
+                + prod_rate * 19
+                + cons_rate * 13
+                + init_tokens * 7
+                + total_smem)
+                mod 1000000007;
+            GpuPipelinePlan(
+                target_id: target_id,
+                backend_kind: bkind,
+                stages: stages,
+                ring_depth: ring_depth,
+                prod_rate: prod_rate,
+                cons_rate: cons_rate,
+                init_tokens: init_tokens,
+                wait_ticks: if bkind == 1 { wait_ticks } else { 0 },
+                smem_total_bytes: total_smem,
+                sync_op_count: syncs,
+                deadlock_free: true,
+                schedule_digest: dig,
+            )
+        }
+    }
+}
+
+// Emits deterministic textual MLIR GPU `PipelineBackend` schedule for CUDA / ROCm / Metal / SPIR-V.
+pipeline_emit_mlir_schedule(plan: GpuPipelinePlan) -> Utf8String | #targetBlocker {
+    local r_str = pipe_int_to_str(plan.ring_depth);
+    local b_str = pipe_int_to_str(plan.smem_total_bytes);
+    local s_str = pipe_int_to_str(plan.stages);
+    if plan.backend_kind == 1 {
+        local t_str = pipe_int_to_str(plan.wait_ticks);
+        "  // PipelineBackend::CudaMbarrier (stages=" ++ s_str ++ ", ring=" ++ r_str ++ ", smem=" ++ b_str ++ "B)\n"
+            ++ "  %mb = nvgpu.mbarrier.create -> !nvgpu.mbarrier.group<memorySpace = #gpu.address_space<workgroup>, num_barriers = " ++ r_str ++ ">\n"
+            ++ "  nvgpu.mbarrier.init %mb[%c0], %c32 : !nvgpu.mbarrier.group<memorySpace = #gpu.address_space<workgroup>, num_barriers = " ++ r_str ++ ">\n"
+            ++ "  %tok = nvgpu.device_async_copy %gmem[%c0], %smem[%c0], 16 : memref<?xf16, 1> to memref<?xf16, 3>\n"
+            ++ "  nvgpu.mbarrier.arrive.expect_tx %mb[%c0], %tx_bytes : !nvgpu.mbarrier.group<memorySpace = #gpu.address_space<workgroup>, num_barriers = " ++ r_str ++ ">\n"
+            ++ "  nvgpu.mbarrier.try_wait.parity %mb[%c0], %parity, %c" ++ t_str ++ " : !nvgpu.mbarrier.group<memorySpace = #gpu.address_space<workgroup>, num_barriers = " ++ r_str ++ ">\n"
+    } else if plan.backend_kind == 2 {
+        local mask_str = pipe_int_to_str(plan.ring_depth - 1);
+        "  // PipelineBackend::RocmAtomicRing (stages=" ++ s_str ++ ", ring=" ++ r_str ++ ", mask=" ++ mask_str ++ ", smem=" ++ b_str ++ "B)\n"
+            ++ "  %val = amdgpu.raw_buffer_load %gmem[%c0] : memref<?xf16, 1>, i32 -> vector<4xf16>\n"
+            ++ "  %slot = arith.andi %head, %c" ++ mask_str ++ " : index\n"
+            ++ "  %prev = memref.atomic_rmw addi %c1, %ring_cnt[%c0] : (i32, memref<1xi32, 3>) -> i32\n"
+            ++ "  amdgpu.lds_barrier\n"
+    } else if plan.backend_kind == 3 {
+        "  // PipelineBackend::MetalThreadgroupBarrier (stages=" ++ s_str ++ ", ring=" ++ r_str ++ ", smem=" ++ b_str ++ "B)\n"
+            ++ "  %tg = memref.alloc() : memref<" ++ b_str ++ "xi8, #gpu.address_space<workgroup>>\n"
+            ++ "  gpu.barrier // metal::threadgroup_barrier(mem_flags::mem_threadgroup)\n"
+    } else if plan.backend_kind == 4 {
+        "  // PipelineBackend::SpirvWorkgroupBarrier (stages=" ++ s_str ++ ", ring=" ++ r_str ++ ", smem=" ++ b_str ++ "B)\n"
+            ++ "  %wg = memref.alloc() : memref<" ++ b_str ++ "xi8, #gpu.address_space<workgroup>>\n"
+            ++ "  gpu.barrier // spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease>\n"
+    } else {
+        #targetBlocker
+    }
+}

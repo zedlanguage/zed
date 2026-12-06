@@ -1,0 +1,305 @@
+// Exhaustive wildcard-free `TargetProfile` & `TargetHooks` manifest in pure Zed
+// (`R9-02b/mlir-llvm`, `design/05-04 §§4-5`, matching `crates/zed-codegen/src/strategy`).
+//
+// Targets `1..=12` match `zed_codegen::strategy::ALL_TARGETS` 1-to-1; target `13`
+// extends GPU coverage with Vulkan / SPIR-V (`GpuVulkanSpirv`).
+// Backends: 1 = Cranelift, 2 = MlirLlvm, 3 = Wami, 4 = PureZed.
+// Fp8Support: 0 = None, 1 = Emulated, 2 = E4m3E5m2, 3 = Cdna3Fnuz.
+// DitSupport: 1 = IntelDoit, 2 = ArmDit, 3 = RiscvZkt, 4 = SoftwareBranchless, 5 = HardwareClockedIso.
+// Scheduler: 1 = HeartbeatWorkStealing, 2 = SerialCooperative, 3 = GpuPipelineBarrier, 4 = StaticClockedPipeline.
+// Carriers: 1 = I64, 2 = F64, 3 = F32, 4 = Fp8, 5 = FixedPoint, 6 = QuantI4.
+// LowerSupport: 0 = Native, 1 = VerifiedEmulation, 2 = TargetBlocker.
+
+struct MlirTargetProfile {
+    target_id: int = 1,
+    primary_backend: int = 1,
+    simd_lane_bits: int = 256,
+    has_evl_predication: bool = false,
+    has_hw_fpu: bool = true,
+    supports_f64: bool = true,
+    flushes_subnormals: bool = false,
+    has_vnni_sdot: bool = false,
+    has_pshufb_tbl: bool = true,
+    fp8_support: int = 1,
+    has_cdna3_fp8_fnuz: bool = false,
+    has_generic_addrspace: bool = true,
+    has_hw_swizzle_addr: bool = true,
+    dit_support: int = 1,
+    scheduler: int = 1,
+    tau_fork_us: int = 30,
+    warp_width: int = 0,
+}
+
+target_count() -> int = 13;
+target_min_tau_fork_us() -> int = 30;
+target_is_gpu(tid: int) -> bool = tid >= 10 && tid <= 13;
+target_is_cpu(tid: int) -> bool = tid >= 1 && tid <= 4;
+
+// Exhaustive wildcard-free `TargetProfile` lookup (`1..=13`), failing closed with `#targetBlocker`.
+target_profile_of(tid: int) -> MlirTargetProfile | #targetBlocker {
+    if tid == 1 {
+        MlirTargetProfile(
+            target_id: 1, primary_backend: 1, simd_lane_bits: 256,
+            has_evl_predication: false, has_hw_fpu: true, supports_f64: true,
+            flushes_subnormals: false, has_vnni_sdot: false, has_pshufb_tbl: true,
+            fp8_support: 1, has_cdna3_fp8_fnuz: false, has_generic_addrspace: true,
+            has_hw_swizzle_addr: true, dit_support: 1, scheduler: 1,
+            tau_fork_us: 30, warp_width: 0,
+        )
+    } else if tid == 2 {
+        MlirTargetProfile(
+            target_id: 2, primary_backend: 2, simd_lane_bits: 512,
+            has_evl_predication: true, has_hw_fpu: true, supports_f64: true,
+            flushes_subnormals: false, has_vnni_sdot: true, has_pshufb_tbl: true,
+            fp8_support: 1, has_cdna3_fp8_fnuz: false, has_generic_addrspace: true,
+            has_hw_swizzle_addr: true, dit_support: 1, scheduler: 1,
+            tau_fork_us: 30, warp_width: 0,
+        )
+    } else if tid == 3 {
+        MlirTargetProfile(
+            target_id: 3, primary_backend: 1, simd_lane_bits: 128,
+            has_evl_predication: false, has_hw_fpu: true, supports_f64: true,
+            flushes_subnormals: false, has_vnni_sdot: true, has_pshufb_tbl: true,
+            fp8_support: 1, has_cdna3_fp8_fnuz: false, has_generic_addrspace: true,
+            has_hw_swizzle_addr: true, dit_support: 2, scheduler: 1,
+            tau_fork_us: 30, warp_width: 0,
+        )
+    } else if tid == 4 {
+        MlirTargetProfile(
+            target_id: 4, primary_backend: 2, simd_lane_bits: 256,
+            has_evl_predication: true, has_hw_fpu: true, supports_f64: true,
+            flushes_subnormals: false, has_vnni_sdot: true, has_pshufb_tbl: true,
+            fp8_support: 1, has_cdna3_fp8_fnuz: false, has_generic_addrspace: true,
+            has_hw_swizzle_addr: true, dit_support: 2, scheduler: 1,
+            tau_fork_us: 30, warp_width: 0,
+        )
+    } else if tid == 5 {
+        MlirTargetProfile(
+            target_id: 5, primary_backend: 3, simd_lane_bits: 128,
+            has_evl_predication: false, has_hw_fpu: true, supports_f64: true,
+            flushes_subnormals: false, has_vnni_sdot: false, has_pshufb_tbl: true,
+            fp8_support: 1, has_cdna3_fp8_fnuz: false, has_generic_addrspace: true,
+            has_hw_swizzle_addr: true, dit_support: 4, scheduler: 2,
+            tau_fork_us: 60, warp_width: 0,
+        )
+    } else if tid == 6 {
+        MlirTargetProfile(
+            target_id: 6, primary_backend: 3, simd_lane_bits: 0,
+            has_evl_predication: false, has_hw_fpu: true, supports_f64: true,
+            flushes_subnormals: false, has_vnni_sdot: false, has_pshufb_tbl: false,
+            fp8_support: 1, has_cdna3_fp8_fnuz: false, has_generic_addrspace: true,
+            has_hw_swizzle_addr: true, dit_support: 4, scheduler: 2,
+            tau_fork_us: 60, warp_width: 0,
+        )
+    } else if tid == 7 {
+        MlirTargetProfile(
+            target_id: 7, primary_backend: 4, simd_lane_bits: 0,
+            has_evl_predication: false, has_hw_fpu: false, supports_f64: false,
+            flushes_subnormals: false, has_vnni_sdot: false, has_pshufb_tbl: false,
+            fp8_support: 0, has_cdna3_fp8_fnuz: false, has_generic_addrspace: true,
+            has_hw_swizzle_addr: true, dit_support: 4, scheduler: 2,
+            tau_fork_us: 100, warp_width: 0,
+        )
+    } else if tid == 8 {
+        MlirTargetProfile(
+            target_id: 8, primary_backend: 4, simd_lane_bits: 0,
+            has_evl_predication: false, has_hw_fpu: false, supports_f64: false,
+            flushes_subnormals: false, has_vnni_sdot: false, has_pshufb_tbl: false,
+            fp8_support: 0, has_cdna3_fp8_fnuz: false, has_generic_addrspace: true,
+            has_hw_swizzle_addr: true, dit_support: 3, scheduler: 2,
+            tau_fork_us: 100, warp_width: 0,
+        )
+    } else if tid == 9 {
+        MlirTargetProfile(
+            target_id: 9, primary_backend: 4, simd_lane_bits: 0,
+            has_evl_predication: false, has_hw_fpu: false, supports_f64: false,
+            flushes_subnormals: false, has_vnni_sdot: false, has_pshufb_tbl: false,
+            fp8_support: 0, has_cdna3_fp8_fnuz: false, has_generic_addrspace: false,
+            has_hw_swizzle_addr: true, dit_support: 5, scheduler: 4,
+            tau_fork_us: 100, warp_width: 0,
+        )
+    } else if tid == 10 {
+        MlirTargetProfile(
+            target_id: 10, primary_backend: 2, simd_lane_bits: 1024,
+            has_evl_predication: true, has_hw_fpu: true, supports_f64: true,
+            flushes_subnormals: false, has_vnni_sdot: true, has_pshufb_tbl: true,
+            fp8_support: 2, has_cdna3_fp8_fnuz: false, has_generic_addrspace: true,
+            has_hw_swizzle_addr: true, dit_support: 4, scheduler: 3,
+            tau_fork_us: 50, warp_width: 32,
+        )
+    } else if tid == 11 {
+        MlirTargetProfile(
+            target_id: 11, primary_backend: 2, simd_lane_bits: 2048,
+            has_evl_predication: true, has_hw_fpu: true, supports_f64: true,
+            flushes_subnormals: false, has_vnni_sdot: true, has_pshufb_tbl: true,
+            fp8_support: 3, has_cdna3_fp8_fnuz: true, has_generic_addrspace: true,
+            has_hw_swizzle_addr: true, dit_support: 4, scheduler: 3,
+            tau_fork_us: 50, warp_width: 64,
+        )
+    } else if tid == 12 {
+        MlirTargetProfile(
+            target_id: 12, primary_backend: 2, simd_lane_bits: 1024,
+            has_evl_predication: true, has_hw_fpu: true, supports_f64: false,
+            flushes_subnormals: true, has_vnni_sdot: false, has_pshufb_tbl: true,
+            fp8_support: 1, has_cdna3_fp8_fnuz: false, has_generic_addrspace: false,
+            has_hw_swizzle_addr: true, dit_support: 4, scheduler: 3,
+            tau_fork_us: 50, warp_width: 32,
+        )
+    } else if tid == 13 {
+        MlirTargetProfile(
+            target_id: 13, primary_backend: 2, simd_lane_bits: 1024,
+            has_evl_predication: true, has_hw_fpu: true, supports_f64: true,
+            flushes_subnormals: false, has_vnni_sdot: false, has_pshufb_tbl: true,
+            fp8_support: 1, has_cdna3_fp8_fnuz: false, has_generic_addrspace: false,
+            has_hw_swizzle_addr: true, dit_support: 4, scheduler: 3,
+            tau_fork_us: 50, warp_width: 32,
+        )
+    } else {
+        #targetBlocker
+    }
+}
+
+// Exhaustive per-carrier `TargetHooks` disposition:
+// 0 = Native, 1 = VerifiedEmulation, 2 = TargetBlocker; fails closed on invalid target/carrier.
+target_hook_support(tid: int, carrier: int) -> int | #targetBlocker {
+    if tid < 1 || tid > 13 || carrier < 1 || carrier > 6 {
+        #targetBlocker
+    } else if carrier == 1 || carrier == 5 {
+        0
+    } else if tid <= 5 {
+        if carrier == 4 { 1 } else { 0 }
+    } else if tid == 6 {
+        if carrier == 4 || carrier == 6 { 1 } else { 0 }
+    } else if tid == 7 || tid == 8 {
+        if carrier == 6 { 1 } else { 2 }
+    } else if tid == 9 {
+        if carrier == 6 { 0 } else { 2 }
+    } else if tid == 10 || tid == 11 {
+        0
+    } else if tid == 12 {
+        if carrier == 2 || carrier == 4 { 1 } else { 0 }
+    } else {
+        if carrier == 4 { 1 } else { 0 }
+    }
+}
+
+target_name(tid: int) -> Utf8String | #targetBlocker {
+    if tid == 1 {
+        "x86_64-avx2"
+    } else if tid == 2 {
+        "x86_64-avx512"
+    } else if tid == 3 {
+        "aarch64-neon"
+    } else if tid == 4 {
+        "aarch64-sve"
+    } else if tid == 5 {
+        "wasm32-simd128"
+    } else if tid == 6 {
+        "wasm32-scalar"
+    } else if tid == 7 {
+        "mcu-cortex-m"
+    } else if tid == 8 {
+        "mcu-rv32im"
+    } else if tid == 9 {
+        "hdl-systemverilog"
+    } else if tid == 10 {
+        "gpu-cuda-ptx"
+    } else if tid == 11 {
+        "gpu-rocm-cdna"
+    } else if tid == 12 {
+        "gpu-metal-msl"
+    } else if tid == 13 {
+        "gpu-vulkan-spirv"
+    } else {
+        #targetBlocker
+    }
+}
+
+target_llvm_triple(tid: int) -> Utf8String | #targetBlocker {
+    if tid == 1 || tid == 2 {
+        "x86_64-unknown-linux-gnu"
+    } else if tid == 3 || tid == 4 {
+        "aarch64-unknown-linux-gnu"
+    } else if tid == 5 || tid == 6 {
+        "wasm32-unknown-wasi"
+    } else if tid == 7 {
+        "thumbv7em-none-eabi"
+    } else if tid == 8 {
+        "riscv32-unknown-none-elf"
+    } else if tid == 9 {
+        "firrtl-unknown-hdl"
+    } else if tid == 10 {
+        "nvptx64-nvidia-cuda"
+    } else if tid == 11 {
+        "amdgcn-amd-amdhsa"
+    } else if tid == 12 {
+        "air64-apple-metal"
+    } else if tid == 13 {
+        "spirv64-unknown-vulkan"
+    } else {
+        #targetBlocker
+    }
+}
+
+// Port capability matrix (`design/05-04 §5`):
+// Ports: 0=stdio, 1=fs, 2=clock, 3=net, 4=process, 5=foreign, 6=gpu_buffer, 7=fifo_pin.
+// Returns 1 if admitted, `#targetBlocker` on unsupported target/port (no silent fallback).
+target_check_port(tid: int, port_kind: int) -> int | #targetBlocker {
+    if tid < 1 || tid > 13 || port_kind < 0 || port_kind > 7 {
+        #targetBlocker
+    } else if tid <= 4 {
+        if port_kind == 7 { #targetBlocker } else { 1 }
+    } else if tid == 5 || tid == 6 {
+        if port_kind == 4 || port_kind == 7 { #targetBlocker } else { 1 }
+    } else if tid == 7 || tid == 8 {
+        if port_kind == 6 { #targetBlocker } else { 1 }
+    } else if tid == 9 {
+        if port_kind == 2 || port_kind == 7 { 1 } else { #targetBlocker }
+    } else {
+        if port_kind == 5 || port_kind == 6 { 1 } else { #targetBlocker }
+    }
+}
+
+// Fail-closed lowering-plan pass audit (mirrors `zed_codegen::strategy::validate`).
+// Pass kinds: 1=MlirZirToLinalg, 2=MlirTileVector, 3=MlirLinalgToGpu, 4=EmitHwFpu,
+//             5=EmitParFork, 6=EmitAffineStride, 7=EmitXorSwizzle,
+//             8=SecretBranchIfConvert, 9=SecretIndexedLookup, 10=CompileTimeRankSearch.
+target_validate_pass(
+    tid: int,
+    pass_kind: int,
+    is_cryptosafe: bool,
+    is_affine: bool,
+    est_us: int,
+) -> int | #targetBlocker {
+    local prof = target_profile_of(tid) else #targetBlocker -> MlirTargetProfile(target_id: -1);
+    if prof.target_id < 0 || pass_kind < 1 || pass_kind > 10 {
+        #targetBlocker
+    } else if pass_kind == 10 {
+        #targetBlocker
+    } else if is_cryptosafe && (pass_kind == 8 || pass_kind == 9) {
+        #targetBlocker
+    } else if pass_kind == 3 && !target_is_gpu(tid) {
+        #targetBlocker
+    } else if pass_kind == 4 && !prof.has_hw_fpu {
+        #targetBlocker
+    } else if pass_kind == 5 && (prof.scheduler == 2 || prof.scheduler == 4 || est_us < prof.tau_fork_us) {
+        #targetBlocker
+    } else if pass_kind == 6 && !is_affine {
+        #targetBlocker
+    } else if pass_kind == 7 && !prof.has_hw_swizzle_addr {
+        #targetBlocker
+    } else {
+        prof.target_id * 16 + pass_kind
+    }
+}
+
+// Constant-time O(1) zero-allocation `TargetHooks` + port + pass lookup kernel for PMU scaling.
+targets_bench_o1_lookup(n: int) -> int {
+    local base = if n < 0 { -n } else { n };
+    local tid = (base mod 13) + 1;
+    local carrier = (base mod 6) + 1;
+    local sup = target_hook_support(tid, carrier) else #targetBlocker -> -1;
+    local port_ok = target_check_port(tid, 6) else #targetBlocker -> 0;
+    local is_gpu_i = if target_is_gpu(tid) { 32 } else { 0 };
+    tid * 100 + carrier * 10 + sup + port_ok + is_gpu_i
+}

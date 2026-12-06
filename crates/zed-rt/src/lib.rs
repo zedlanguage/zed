@@ -103,6 +103,7 @@ mod patch_seq;
 mod patch_seq_apply;
 mod patch_seq_plan;
 mod patch_vec;
+pub mod persist_store;
 pub mod pmap;
 mod pmap_balance;
 mod pmap_ops;

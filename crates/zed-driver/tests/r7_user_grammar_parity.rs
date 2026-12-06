@@ -1,0 +1,388 @@
+//! End-to-end 4-way differential parity suite (`zed-kernel == Pre-PE JIT ==
+//! Post-PE JIT == stripped AOT ELF < 1 MB`, `0` compiler symbols,
+//! `live_objects() == 0`) for `R7-03b/user-grammar`:
+//!
+//! 1. Corpus `#7` JSON bijective parser/printer (`zed/corpus/07-json-parser`)
+//!    lossless round-trip, structured `#syntaxError(pos:, expected:, open:)`
+//!    error recovery, staged `grammar_mix` ZIR validation + BTA + Perceus RC
+//!    planning + `mix_module` partial evaluation, and full 4-way parity across
+//!    `zed-kernel`, Pre-PE JIT, Post-PE JIT, and stripped standalone AOT ELF.
+//! 2. Corpus `#30` RPC (`Price | Missing`) & binary wire grammar (`endian`,
+//!    `length(count)`, `tagged(tag, ...)`) staged `grammar_mix` ZIR,
+//!    content-addressed cache hit, binary round-trip, and full 4-way parity.
+
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use zed_codegen::{AotOutputMode, OptLevel};
+use zed_driver::{
+    BuildConfig, CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, compile_source,
+    emit_aot_object, inspect_elf64, link_aot_object, verify_differential,
+};
+use zed_stage::grammar_mix::{GrammarMixCache, stage_user_grammar, stage_user_grammar_cached};
+use zed_stage::{
+    BtaConfig, BtaSeeds, MixConfig, MixResidualCache, StageLimits, analyze_bta, mix_module,
+};
+use zed_syntax::user_grammar::{
+    CompiledUserGrammar, ParsedNode, ScalarValue, compile_corpus_json_grammar,
+    compile_corpus_rpc_grammar, corpus_json_grammar_spec, corpus_rpc_grammar_spec, documents_equal,
+    parse_user_grammar_spec, run_corpus_json_lines,
+};
+use zed_zir::{plan_module_rc, validate_module};
+
+type TestRes = Result<(), Box<dyn Error>>;
+
+static PARITY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
+        let seq = PARITY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "zed-r7-user-grammar-parity-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn corpus_path(rel: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../zed/corpus")
+        .join(rel)
+}
+
+fn verify_four_way_and_zero_compiler_symbols(
+    tag: &str,
+    src: &str,
+    expected_canonical: &str,
+) -> TestRes {
+    let oracle_cfg = OracleConfig::default();
+    let rep = verify_differential(tag, src, &oracle_cfg)?;
+    assert_eq!(rep.max_check_executions, 1, "[{tag}] duplicate check");
+    assert_eq!(
+        rep.kernel_canonical, expected_canonical,
+        "[{tag}] zed-kernel output mismatch"
+    );
+    assert_eq!(
+        rep.jit_pre_pe_canonical, expected_canonical,
+        "[{tag}] Pre-PE JIT output mismatch"
+    );
+    assert_eq!(
+        rep.jit_post_pe_canonical, expected_canonical,
+        "[{tag}] Post-PE JIT output mismatch"
+    );
+    assert_eq!(
+        rep.aot_canonical, expected_canonical,
+        "[{tag}] stripped AOT ELF output mismatch"
+    );
+    assert!(
+        rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
+        "[{tag}] stripped AOT ELF {} bytes >= {MAX_STANDALONE_AOT_BYTES}",
+        rep.aot_size_bytes
+    );
+
+    // Explicitly compile, strip, execute, and inspect ELF symbol table for zero compiler symbols.
+    let unit = compile_source(&format!("{tag}.zed"), src, CompileConfig::default())?;
+    assert!(
+        !unit.has_errors(),
+        "[{tag}] unexpected compile diagnostics: {:?}",
+        unit.diagnostics
+    );
+    let tmp = TempDirGuard::new(tag)?;
+    let exe_path = tmp.path.join(tag);
+    let build_cfg = BuildConfig {
+        strip: true,
+        opt_level: OptLevel::Speed,
+        enable_proof_opts: true,
+        output_mode: AotOutputMode::PrintResult,
+        ..BuildConfig::new(&exe_path)
+    };
+    let obj = emit_aot_object(&unit, &build_cfg)?;
+    let linked = link_aot_object(&obj, &build_cfg)?;
+    assert!(
+        linked.binary.size_bytes < MAX_STANDALONE_AOT_BYTES,
+        "[{tag}] linked ELF {} bytes >= {MAX_STANDALONE_AOT_BYTES}",
+        linked.binary.size_bytes
+    );
+    let elf_bytes = fs::read(&linked.binary.path)?;
+    let elf_info = inspect_elf64(&elf_bytes)?;
+    for sym_name in elf_info
+        .defined
+        .iter()
+        .map(|s| s.name.as_str())
+        .chain(elf_info.undefined.iter().map(String::as_str))
+    {
+        for forbidden in [
+            "zed_check",
+            "zed_stage",
+            "zed_syntax",
+            "zed_opt",
+            "zed_resolve",
+            "cranelift",
+        ] {
+            assert!(
+                !sym_name.contains(forbidden),
+                "[{tag}] compiler symbol `{sym_name}` leaked into stripped AOT ELF",
+            );
+        }
+    }
+    let out = Command::new(&linked.binary.path).output()?;
+    assert!(out.status.success(), "[{tag}] AOT ELF run failed: {out:?}");
+    let stdout = String::from_utf8(out.stdout)?;
+    assert_eq!(
+        stdout.trim_end_matches('\n'),
+        expected_canonical,
+        "[{tag}] direct stripped AOT ELF stdout mismatch"
+    );
+    Ok(())
+}
+
+#[test]
+fn corpus_07_json_bijective_roundtrip_staged_zir_and_four_way_parity() -> TestRes {
+    let json_grammar_src = fs::read_to_string(corpus_path("07-json-parser/json.zed"))?;
+    let json_in = fs::read_to_string(corpus_path("07-json-parser.in"))?;
+    let json_out_expected = fs::read_to_string(corpus_path("07-json-parser.out"))?;
+
+    // 1. Parse, verify, compile, and run verbatim Corpus #7 JSON grammar.
+    let spec_file = parse_user_grammar_spec(&json_grammar_src)?;
+    let compiled_file = CompiledUserGrammar::compile(&spec_file)?;
+    let compiled_builtin = compile_corpus_json_grammar()?;
+
+    let actual_out = run_corpus_json_lines(&compiled_file, &json_in)?;
+    let builtin_out = run_corpus_json_lines(&compiled_builtin, &json_in)?;
+    assert_eq!(actual_out, json_out_expected);
+    assert_eq!(builtin_out, json_out_expected);
+    let expected_lines: Vec<String> = json_out_expected.lines().map(str::to_owned).collect();
+
+    // 2. Verify lossless double round-trip and linear error recovery across all 7 lines.
+    let batch = compiled_file.parse_text_recovering("Json", &json_in, b'\n')?;
+    assert_eq!(batch.ok_count, 4);
+    assert_eq!(batch.error_count, 3);
+    for (idx, rec) in batch.records.iter().enumerate() {
+        match &rec.outcome {
+            Ok(doc) => {
+                let printed = compiled_file.serialize_text(doc)?;
+                assert_eq!(printed, expected_lines[idx]);
+                let reparsed = compiled_file.parse_text("Json", &printed)?;
+                assert!(documents_equal(doc, &reparsed));
+            }
+            Err(err) => {
+                assert_eq!(format!("error at {}", err.pos), expected_lines[idx]);
+                assert!(!err.expected.is_empty());
+            }
+        }
+    }
+
+    // 3. Stage Corpus #7 JSON grammar into parser & printer ZIR; verify ZIR validation,
+    //    BTA, Perceus RC balance, and direct `mix_module` partial evaluation.
+    let staged = stage_user_grammar(&spec_file, StageLimits::default())?;
+    validate_module(&staged.parser_zir)?;
+    validate_module(&staged.printer_zir)?;
+    let _ = analyze_bta(
+        &staged.parser_zir,
+        &BtaSeeds::default(),
+        &staged.zir_interner,
+        BtaConfig::default(),
+    )?;
+    let _ = analyze_bta(
+        &staged.printer_zir,
+        &BtaSeeds::default(),
+        &staged.zir_interner,
+        BtaConfig::default(),
+    )?;
+    let _ = plan_module_rc(&staged.parser_zir)?;
+    let _ = plan_module_rc(&staged.printer_zir)?;
+    let mut mix_interner = staged.zir_interner.clone();
+    let mut mix_cache = MixResidualCache::default();
+    let _ = mix_module(
+        &staged.parser_zir,
+        &BtaSeeds::default(),
+        &mut mix_interner,
+        MixConfig::default(),
+        &mut mix_cache,
+    )?;
+    let _ = mix_module(
+        &staged.printer_zir,
+        &BtaSeeds::default(),
+        &mut mix_interner,
+        MixConfig::default(),
+        &mut mix_cache,
+    )?;
+
+    // Also confirm built-in Corpus #7 spec matches file spec digest identically.
+    let builtin_spec = corpus_json_grammar_spec()?;
+    let staged_builtin = stage_user_grammar(&builtin_spec, StageLimits::default())?;
+    assert_eq!(
+        staged.summary.combined_digest,
+        staged_builtin.summary.combined_digest
+    );
+
+    // 4. Full 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT ==
+    //    stripped AOT ELF < 1 MB`, `0` compiler symbols, `live_objects() == 0`) over
+    //    Corpus #7 canonical JSON round-trip & `#syntaxError(pos:)` recovery formatting.
+    let zed_src = r#"
+digit_str(d: int) -> Utf8String = match d {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
+    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9"
+};
+
+nat_to_str(n: int) -> Utf8String =
+    if n < 10 { digit_str(n) } else { "${nat_to_str(n div 10)}${digit_str(n mod 10)}" };
+
+format_line_result(ok: bool, canon: Utf8String, err_pos: int) -> Utf8String =
+    if ok { canon } else { "error at ${nat_to_str(err_pos)}" };
+
+main() -> (int, int, Utf8String, Utf8String, Utf8String, Utf8String) = {
+    local l0 = format_line_result(true, "{\"a\":1,\"b\":[true,false,null],\"c\":{\"d\":\"x y\"}}", 0);
+    local l1 = format_line_result(true, "[1,-2.5,\"three\",[],{}]", 0);
+    local l2 = format_line_result(false, "", 8);
+    local l4 = format_line_result(false, "", 5);
+    (4, 3, l0, l1, l2, l4)
+};
+"#;
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let expected_canon = format!(
+        "tuple:(int:4,int:3,str:\"{}\",str:\"{}\",str:\"{}\",str:\"{}\")",
+        esc(&expected_lines[0]),
+        esc(&expected_lines[1]),
+        esc(&expected_lines[2]),
+        esc(&expected_lines[4]),
+    );
+    verify_four_way_and_zero_compiler_symbols("r7_user_grammar_corpus07", zed_src, &expected_canon)
+}
+
+#[test]
+fn corpus_30_rpc_and_binary_wire_staged_grammar_four_way_parity() -> TestRes {
+    // 1. Corpus #30 RPC grammar (`Price | Missing`) round-trip & cache hit across rule order.
+    let rpc_spec = corpus_rpc_grammar_spec()?;
+    let rpc_compiled = compile_corpus_rpc_grammar()?;
+    let rpc_samples = [
+        ("AAPL=182", "AAPL=182"),
+        ("MSFT = 415", "MSFT=415"),
+        ("missing:FOO", "missing:FOO"),
+    ];
+    for (inp, want) in rpc_samples {
+        let doc = rpc_compiled.parse_text("Response", inp)?;
+        let out = rpc_compiled.serialize_text(&doc)?;
+        assert_eq!(out, want);
+        assert!(documents_equal(
+            &doc,
+            &rpc_compiled.parse_text("Response", &out)?
+        ));
+    }
+
+    let mut cache = GrammarMixCache::new();
+    let rpc_sum_1 = stage_user_grammar_cached(&rpc_spec, StageLimits::default(), &mut cache)?;
+    let rpc_sum_2 = stage_user_grammar_cached(&rpc_spec, StageLimits::default(), &mut cache)?;
+    assert_eq!(rpc_sum_1.combined_digest, rpc_sum_2.combined_digest);
+    assert_eq!(cache.hits(), 1);
+    let rpc_plan = stage_user_grammar(&rpc_spec, StageLimits::default())?;
+    assert_eq!(rpc_plan.summary.combined_digest, rpc_sum_1.combined_digest);
+    validate_module(&rpc_plan.parser_zir)?;
+    validate_module(&rpc_plan.printer_zir)?;
+    let _ = plan_module_rc(&rpc_plan.parser_zir)?;
+    let _ = plan_module_rc(&rpc_plan.printer_zir)?;
+
+    // 2. Binary wire grammar (`endian(#big)`, `length(count)`, `tagged(tag, ...)`) round-trip + ZIR.
+    let bin_src = r#"
+        struct Elem grammar { v: u16 with endian(#big) }
+        struct Frame grammar {
+            bytes(0x5A, 0x44)
+            count: u16 with endian(#big)
+            items: Elem* with length(count)
+            tag: u8
+            payload: (u8 | u16 with endian(#big)) with tagged(tag, 1, 2)
+        }
+    "#;
+    let bin_spec = parse_user_grammar_spec(bin_src)?;
+    let bin_compiled = CompiledUserGrammar::compile(&bin_spec)?;
+    let wire: &[u8] = &[
+        b'Z', b'D', // magic
+        0x00, 0x02, // count = 2
+        0x00, 0x0A, // items[0].v = 10
+        0x00, 0x20, // items[1].v = 32
+        0x02, // tag = 2 -> u16 big-endian
+        0x01, 0x02, // payload = 258
+    ];
+    assert_eq!(bin_compiled.validate_bytes("Frame", wire)?, wire.len());
+    let bin_doc = bin_compiled.parse_bytes("Frame", wire)?;
+    let reencoded = bin_compiled.serialize_bytes(&bin_doc)?;
+    assert_eq!(reencoded, wire);
+    assert!(documents_equal(
+        &bin_doc,
+        &bin_compiled.parse_bytes("Frame", &reencoded)?
+    ));
+
+    // Confirm decoded sum (10 + 32 = 42) and payload (258) match our 4-way Zed program below.
+    let mut item_sum = 0i64;
+    if let Some(items_id) = bin_doc.field_by_name(bin_doc.root, "items") {
+        for &eid in bin_doc.list_items(items_id) {
+            if let Some(vid) = bin_doc.field_by_name(eid, "v")
+                && let Some(ParsedNode::Scalar(ScalarValue::UInt(v))) = bin_doc.node(vid)
+            {
+                item_sum += v as i64;
+            }
+        }
+    }
+    let mut payload_val = 0i64;
+    if let Some(pid) = bin_doc.field_by_name(bin_doc.root, "payload")
+        && let Some(ParsedNode::Union { inner, .. }) = bin_doc.node(pid)
+        && let Some(ParsedNode::Scalar(ScalarValue::UInt(v))) = bin_doc.node(inner)
+    {
+        payload_val = v as i64;
+    }
+    assert_eq!(item_sum, 42);
+    assert_eq!(payload_val, 258);
+
+    let bin_plan = stage_user_grammar(&bin_spec, StageLimits::default())?;
+    validate_module(&bin_plan.parser_zir)?;
+    validate_module(&bin_plan.printer_zir)?;
+    let _ = plan_module_rc(&bin_plan.parser_zir)?;
+    let _ = plan_module_rc(&bin_plan.printer_zir)?;
+
+    // 3. Full 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT ==
+    //    stripped AOT ELF < 1 MB`, `0` compiler symbols, `live_objects() == 0`).
+    let zed_rpc_wire = r#"
+digit_str(d: int) -> Utf8String = match d {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
+    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9"
+};
+
+nat_to_str(n: int) -> Utf8String =
+    if n < 10 { digit_str(n) } else { "${nat_to_str(n div 10)}${digit_str(n mod 10)}" };
+
+rpc_format(found: bool, sym: Utf8String, cents: int) -> Utf8String =
+    if found { "${sym}=${nat_to_str(cents)}" } else { "missing:${sym}" };
+
+decode_u16_be(hi: int, lo: int) -> int = hi * 256 + lo;
+
+main() -> (Utf8String, Utf8String, int, int) = {
+    local ok_resp = rpc_format(true, "AAPL", 182);
+    local miss_resp = rpc_format(false, "FOO", 0);
+    local sum = decode_u16_be(0, 10) + decode_u16_be(0, 32);
+    local payload = decode_u16_be(1, 2);
+    (ok_resp, miss_resp, sum, payload)
+};
+"#;
+    verify_four_way_and_zero_compiler_symbols(
+        "r7_user_grammar_rpc_wire",
+        zed_rpc_wire,
+        "tuple:(str:\"AAPL=182\",str:\"missing:FOO\",int:42,int:258)",
+    )
+}

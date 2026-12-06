@@ -17,6 +17,7 @@ pub mod lexer;
 pub mod parser;
 pub mod peg;
 pub mod token;
+pub mod user_grammar;
 
 // Root compatibility re-exports matching the Wave-0 (`a0f6e8d36`) public API
 // consumed by `zed-check` and `zed-driver`.

@@ -1,0 +1,379 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmarks and negative controls for
+//! `R7-03b/user-grammar` (`zed_syntax::user_grammar`).
+//!
+//! Compile in `zed-build` (`--profile bench-test --all-features --no-run`) and
+//! run under `ZED_BENCH_REQUIRE_PMU=1 --test-threads=1` on isolated CPUs.
+
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::fmt::Write;
+
+use zed_benchkit::{
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, black_box, check_scaling,
+};
+use zed_syntax::user_grammar::{
+    CompiledUserGrammar, compile_corpus_json_grammar, parse_user_grammar_spec,
+};
+
+#[global_allocator]
+static ALLOC: CountingAllocator = CountingAllocator;
+
+type TestRes = Result<(), Box<dyn Error>>;
+
+const RUNS: usize = 5;
+
+fn assert_linear_report(report: &ScalingReport) -> TestRes {
+    eprintln!(
+        "{}: work={:.2}x ({} -> {}) bytes={:?} ({} -> {}) metric={:?}",
+        report.name,
+        report.work_ratio,
+        report.work_small,
+        report.work_large,
+        report.bytes_ratio,
+        report.bytes_small,
+        report.bytes_large,
+        report.metric,
+    );
+    report.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
+    assert!(
+        report.work_ratio <= PREFERRED_RATIO,
+        "{} work_ratio {:.2}x exceeded preferred {:.1}x",
+        report.name,
+        report.work_ratio,
+        PREFERRED_RATIO,
+    );
+    report.assert_bytes(BytesExpectation::MustAllocate)?;
+    let br = report
+        .bytes_ratio
+        .ok_or("expected measurable bytes ratio")?;
+    assert!(
+        br <= PREFERRED_RATIO,
+        "{} bytes_ratio {:.2}x exceeded preferred {:.1}x",
+        report.name,
+        br,
+        PREFERRED_RATIO,
+    );
+    Ok(())
+}
+
+fn build_wide_json(n: usize) -> String {
+    let mut out = String::with_capacity(n * 44 + 4);
+    out.push('[');
+    for i in 0..n {
+        if i > 0 {
+            out.push(',');
+        }
+        let num = 1_000 + i;
+        let _ = write!(
+            out,
+            r#"{{"k{i:04}":{num},"v":[true,false,null],"s":"item {i:04}"}}"#
+        );
+    }
+    out.push(']');
+    out
+}
+
+fn build_deep_json(depth: usize) -> String {
+    let mut out = String::with_capacity(depth * 2 + 2);
+    for _ in 0..depth {
+        out.push('[');
+    }
+    out.push('0');
+    for _ in 0..depth {
+        out.push(']');
+    }
+    out
+}
+
+fn build_lr_sum(n: usize) -> String {
+    let mut out = String::with_capacity(n * 4);
+    out.push('1');
+    for i in 1..n {
+        out.push(if i % 2 == 0 { '+' } else { '-' });
+        let _ = write!(out, "{}", (i % 9) + 1);
+    }
+    out
+}
+
+fn build_mixed_recovery_stream(n: usize) -> String {
+    let mut out = String::with_capacity(n * 24);
+    for i in 0..n {
+        let num = 1_000 + i;
+        if i % 3 == 0 {
+            let _ = writeln!(out, r#"{{"a": {num},}}"#);
+        } else {
+            let _ = writeln!(out, r#"{{"a": {num}, "b": [1, true]}}"#);
+        }
+    }
+    out
+}
+
+#[test]
+fn json_parse_and_print_wide_linear_scaling() -> TestRes {
+    let json = compile_corpus_json_grammar()?;
+    let probe = build_wide_json(64);
+    assert_eq!(
+        json.serialize_text(&json.parse_text("Json", &probe)?)?,
+        probe
+    );
+    let report = check_scaling(
+        "user_grammar_json_wide_roundtrip",
+        64,
+        RUNS,
+        build_wide_json,
+        |src| {
+            let Ok(doc) = json.parse_text("Json", black_box(src.as_str())) else {
+                return None;
+            };
+            let Ok(printed) = json.serialize_text(&doc) else {
+                return None;
+            };
+            Some((doc, printed))
+        },
+    )?;
+    assert_linear_report(&report)
+}
+
+#[test]
+fn json_deep_nesting_linear_scaling() -> TestRes {
+    let json = compile_corpus_json_grammar()?;
+    let probe = build_deep_json(500);
+    assert_eq!(
+        json.serialize_text(&json.parse_text("Json", &probe)?)?,
+        probe
+    );
+    let report = check_scaling(
+        "user_grammar_json_deep_nesting",
+        500,
+        RUNS,
+        build_deep_json,
+        |src| {
+            let Ok(doc) = json.parse_text("Json", black_box(src.as_str())) else {
+                return None;
+            };
+            let Ok(printed) = json.serialize_text(&doc) else {
+                return None;
+            };
+            Some((doc, printed))
+        },
+    )?;
+    assert_linear_report(&report)
+}
+
+#[test]
+fn squirrel_lr_expr_linear_scaling() -> TestRes {
+    let src = r#"
+        type Num = Utf8String matching grammar { digit+ };
+        struct AddExpr grammar { lhs: Expr "+" rhs: Atom }
+        struct SubExpr grammar { lhs: Expr "-" rhs: Atom }
+        struct Atom    grammar { n: Num }
+        type Expr = AddExpr | SubExpr | Atom;
+    "#;
+    let compiled = CompiledUserGrammar::compile(&parse_user_grammar_spec(src)?)?;
+    let probe = build_lr_sum(128);
+    assert_eq!(
+        compiled.serialize_text(&compiled.parse_text("Expr", &probe)?)?,
+        probe
+    );
+    let report = check_scaling(
+        "user_grammar_squirrel_lr_roundtrip",
+        128,
+        RUNS,
+        build_lr_sum,
+        |inp| {
+            let Ok(doc) = compiled.parse_text("Expr", black_box(inp.as_str())) else {
+                return None;
+            };
+            let Ok(printed) = compiled.serialize_text(&doc) else {
+                return None;
+            };
+            Some((doc, printed))
+        },
+    )?;
+    assert_linear_report(&report)
+}
+
+#[test]
+fn error_recovery_stream_linear_scaling() -> TestRes {
+    let json = compile_corpus_json_grammar()?;
+    let probe = build_mixed_recovery_stream(64);
+    assert_eq!(
+        json.parse_text_recovering("Json", &probe, b'\n')?
+            .records
+            .len(),
+        64
+    );
+    let report = check_scaling(
+        "user_grammar_recovery_stream",
+        64,
+        RUNS,
+        build_mixed_recovery_stream,
+        |inp| {
+            json.parse_text_recovering("Json", black_box(inp.as_str()), b'\n')
+                .ok()
+        },
+    )?;
+    assert_linear_report(&report)
+}
+
+#[test]
+fn binary_length_valid_o1_zero_alloc_scaling() -> TestRes {
+    let src = r#"
+        struct Elem grammar { v: u32 with endian(#little) }
+        struct Frame grammar {
+            count: u32 with endian(#big)
+            items: Elem* with length(count)
+        }
+    "#;
+    let g = CompiledUserGrammar::compile(&parse_user_grammar_spec(src)?)?;
+    let report = check_scaling(
+        "user_grammar_binary_length_o1_zero_alloc",
+        1_024,
+        RUNS,
+        |n| {
+            let count = u32::try_from(n).unwrap_or(u32::MAX);
+            let mut buf = Vec::with_capacity(4 + n * 4);
+            buf.extend_from_slice(&count.to_be_bytes());
+            buf.resize(4 + n * 4, 0x11);
+            buf
+        },
+        |buf| {
+            let mut total = 0usize;
+            for _ in 0..256 {
+                let consumed = g
+                    .validate_bytes("Frame", black_box(buf.as_slice()))
+                    .unwrap_or(0);
+                total = total.wrapping_add(consumed);
+            }
+            black_box(total)
+        },
+    )?;
+    report.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
+    report.assert_bytes(BytesExpectation::ExpectZero)?;
+    Ok(())
+}
+
+#[test]
+fn binary_tagged_union_ologk_zero_alloc_scaling() -> TestRes {
+    let build_tagged = |k: usize| -> Result<CompiledUserGrammar, Box<dyn Error>> {
+        let mut src = String::from("struct Pkt grammar { tag: u16 with endian(#big) body: (");
+        for i in 0..k {
+            if i > 0 {
+                src.push_str(" | ");
+            }
+            src.push_str("u8");
+        }
+        src.push_str(") with tagged(tag");
+        for i in 0..k {
+            let _ = write!(src, ", {}", (i as i64) * 3 + 1);
+        }
+        src.push_str(") }");
+        Ok(CompiledUserGrammar::compile(&parse_user_grammar_spec(
+            &src,
+        )?)?)
+    };
+    let g_small = build_tagged(16)?;
+    let g_large = build_tagged(128)?;
+    let report = check_scaling(
+        "user_grammar_binary_tagged_ologk",
+        16,
+        RUNS,
+        |n| n,
+        |&n| {
+            let g = if n == 16 { &g_small } else { &g_large };
+            let mut acc = 0u32;
+            for i in 0..512usize {
+                let tag = ((i % n) as i64) * 3 + 1;
+                acc = acc.wrapping_add(
+                    g.lookup_tagged_alt("Pkt", "body", black_box(tag))
+                        .unwrap_or(0),
+                );
+            }
+            black_box(acc)
+        },
+    )?;
+    report.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })?;
+    report.assert_bytes(BytesExpectation::ExpectZero)?;
+    Ok(())
+}
+
+#[test]
+fn negative_controls_prove_every_scaling_and_bytes_check_can_fail() -> TestRes {
+    // 1. Quadratic workload MUST fail check_scaling (> 10.5x).
+    let quad = check_scaling(
+        "neg_quadratic",
+        64,
+        RUNS,
+        |n| n,
+        |&n| {
+            let mut acc = 0u64;
+            for i in 0..n {
+                for j in 0..n {
+                    acc = acc.wrapping_add(black_box((i ^ j) as u64));
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(matches!(quad, Err(BenchError::WorkLimitExceeded { .. })));
+
+    // 2. Constant workload MUST fail WorkExpectation::Linear.
+    let constant = check_scaling(
+        "neg_const_as_linear",
+        64,
+        RUNS,
+        |n| n,
+        |_| {
+            let mut acc = 0u64;
+            for i in 0..1_000u64 {
+                acc = acc.wrapping_add(black_box(i));
+            }
+            black_box(acc)
+        },
+    )?;
+    assert!(
+        constant
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_err()
+    );
+
+    // 3. Linear workload MUST fail WorkExpectation::Sublinear { max_ratio: 1.5 }.
+    let linear = check_scaling(
+        "neg_linear_as_sublinear",
+        1_000,
+        RUNS,
+        |n| n,
+        |&n| {
+            let mut acc = 0u64;
+            for i in 0..n {
+                acc = acc.wrapping_add(black_box(i as u64));
+            }
+            black_box(acc)
+        },
+    )?;
+    assert!(
+        linear
+            .assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })
+            .is_err()
+    );
+
+    // 4. Zero-alloc workload MUST fail BytesExpectation::MustAllocate.
+    assert!(linear.assert_bytes(BytesExpectation::MustAllocate).is_err());
+
+    // 5. Allocating workload MUST fail BytesExpectation::ExpectZero.
+    let alloc_rep = check_scaling(
+        "neg_alloc_as_zero",
+        64,
+        RUNS,
+        |n| n,
+        |&n| (0..n as u64).map(black_box).collect::<Vec<u64>>(),
+    )?;
+    assert!(
+        alloc_rep
+            .assert_bytes(BytesExpectation::ExpectZero)
+            .is_err()
+    );
+    Ok(())
+}
