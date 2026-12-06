@@ -2,6 +2,8 @@
 //! overflow/underflow short-circuiting, log-space evaluation, and bit-cap guards
 //! in `zed_domains::units_affine::{bigfloat, convert_log, float_exact}`.
 
+#![forbid(unsafe_code)]
+
 use std::error::Error;
 
 use zed_domains::units::{Unit, UnitDef, UnitRegistry, build_prelude_registry};
@@ -366,9 +368,57 @@ fn r6_r1_u4_affine_point_op_preserves_exact_scale_factors() -> TestRes {
     assert_eq!(
         check_point_op(&env.reg, &env.int, AffinePointOp::Sub, &deg_c, Some(&deg_c))?,
         PointOpOutcome {
-            result_unit: kelvin,
+            result_unit: kelvin.clone(),
             scale: Rat::one(),
         }
+    );
+
+    // Additional fail-closed checks on asymmetric MinMax, scaled shift Add/Sub, and incompatible point Cmp.
+    let milli_k = env.u("mK")?;
+    let mut def_len_pt = UnitDef::derived("°L", "m");
+    def_len_pt.offset = Rat::one();
+    env.reg.register_def(def_len_pt)?;
+    env.reg.ensure_expanded(&mut env.int)?;
+    let deg_l = env.u("°L")?;
+    assert!(
+        check_point_op(
+            &env.reg,
+            &env.int,
+            AffinePointOp::MinMax,
+            &kelvin,
+            Some(&deg_c)
+        )
+        .is_err()
+    );
+    assert!(
+        check_point_op(
+            &env.reg,
+            &env.int,
+            AffinePointOp::Add,
+            &milli_k,
+            Some(&deg_c)
+        )
+        .is_err()
+    );
+    assert!(
+        check_point_op(
+            &env.reg,
+            &env.int,
+            AffinePointOp::Sub,
+            &deg_c,
+            Some(&milli_k)
+        )
+        .is_err()
+    );
+    assert!(
+        check_point_op(
+            &env.reg,
+            &env.int,
+            AffinePointOp::Cmp(CmpKind::Lt),
+            &deg_c,
+            Some(&deg_l),
+        )
+        .is_err()
     );
     Ok(())
 }

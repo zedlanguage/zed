@@ -44,6 +44,7 @@ pub mod prelude;
 mod prelude_scan;
 pub mod remarks;
 mod replay_host;
+pub mod rt_compile_jit;
 pub mod skills;
 pub mod test_runner;
 pub mod unit_link;
@@ -149,6 +150,7 @@ pub use remarks::{
     remarks_from_opt_stats, render_inspect_report, render_unit_opt_remarks,
     render_workspace_diagnostics_with_remarks,
 };
+pub use rt_compile_jit::{RtJitCompileOutcome, RtJitEngine, RtJitError, RtJitTelemetry};
 pub use skills::{
     ACTIVE_RING, DocFence, DocFenceMode, EMBEDDED_SKILLS, SkillSlice, SkillTopic,
     extract_doc_fences, find_skill_topic, get_skill_topic, render_skill_slice, render_skills_list,

@@ -37,6 +37,7 @@ mod residual_nodes;
 mod residual_regions;
 mod residual_rewrite;
 mod residual_topo;
+pub mod rt_compile;
 pub mod spec;
 pub mod spec_dedup;
 mod stage_guard;
@@ -103,6 +104,16 @@ pub use rec_effects::{
 pub use residual::{
     ResidualZir, StageSideTable, StageTag, build_deduplicated_residual_zir, build_residual_zir,
     build_residual_zir_with_limits, const_to_edge_fact, is_unboxed_scalar_fact,
+};
+pub use rt_compile::{
+    CachedProjection, CompileCapabilityGrant, CompileTargetSpec, CompilerGeneratorHandle,
+    DOM_FUTAMURA_2, DOM_FUTAMURA_3, DOM_RT_COMPILE_CACHE_STATE, DOM_RT_COMPILE_KEY,
+    DOM_RT_COMPILE_OPT_POLICY, DOM_RT_COMPILE_TARGET, EvictionPolicy, FallbackPolicy,
+    FallbackReason, InputTaint, RtCompileCache, RtCompileCacheStats, RtCompileConfig,
+    RtCompileError, RtCompileKey, RtCompileOutcome, RtCompileRefusal, RtCompileRequest, RtOptLevel,
+    SanitizedInput, SecondProjectionRequest, StagedCompilerHandle, StaticInput, TargetArch,
+    TargetOs, compute_rt_compile_key, estimate_residual_bytes, project_rt_compile,
+    rt_compile_second_projection, rt_compile_third_projection,
 };
 pub use spec::{
     DEFAULT_D_SPEC, DEFAULT_K_SPEC, SpecArg, SpecConfig, SpecDeadBranches, SpecFallbackReason,

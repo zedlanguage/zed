@@ -599,7 +599,9 @@ fn scale_checkpointed_theta_binomial_revolve_and_online_64_to_512() -> TestRes {
     let (m, fid) = build_theta_loop_for_ckpt_pmu(sym)?;
     let atoms = AtomTable::from_interner(&mut interner);
 
-    // 1. Logarithmic-slot Revolve (`max_slots = ceil(log2 T)`, O(T log T)) asserted via `zed-benchkit` (< 10.5x).
+    // 1. Logarithmic-slot Revolve (`max_slots = ceil(log2 T)`, O(T log T)) asserted via `zed-benchkit` (< 10.5x):
+    //    theoretical O(T log T) factor at 64 -> 512 is 8 * 9/6 = 12.0x (measured ~8.96x-9.05x work / 9.93x bytes < 10.5x cap),
+    //    paired with the fixed-slot s=4 `RUST_STANDARDS.md §4` O(T^(1+1/s)) exception below.
     let r_log = check_scaling(
         "r6_theta_ckpt_revolve_log2_slots_64_to_512",
         64,

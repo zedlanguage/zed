@@ -14,10 +14,11 @@ use crate::bta::trick_domain::extract_finite_domain;
 use crate::mix::equiv::{EquivConfig, EquivalenceMismatch};
 use crate::residual_topo::push_child_regions;
 
-pub(crate) fn match_module_funcs(
+pub(crate) fn match_module_funcs_with_policy(
     before: &ZirModule,
     after: &ZirModule,
     scope_func: Option<&str>,
+    allow_mix_clones: bool,
     interner: &Interner,
 ) -> Result<Vec<(String, FuncId, FuncId)>, EquivalenceMismatch> {
     let b_map = index_unique_funcs("before", before, interner)?;
@@ -32,9 +33,20 @@ pub(crate) fn match_module_funcs(
         return Ok(vec![(target.to_owned(), bf, af)]);
     }
     let mut extra_after: Vec<String> = a_map
-        .keys()
-        .filter(|k| !b_map.contains_key(k.as_str()))
-        .cloned()
+        .iter()
+        .filter(|(k, af)| {
+            if b_map.contains_key(k.as_str()) {
+                return false;
+            }
+            if allow_mix_clones
+                && after.funcs.get(**af).is_some_and(|f| !f.exported)
+                && is_synthesized_mix_clone(k, &b_map)
+            {
+                return false;
+            }
+            true
+        })
+        .map(|(k, _)| k.clone())
         .collect();
     extra_after.sort();
     if let Some(func_name) = extra_after.into_iter().next() {
@@ -51,6 +63,56 @@ pub(crate) fn match_module_funcs(
         pairs.push((name, bf, af));
     }
     Ok(pairs)
+}
+
+fn is_synthesized_mix_clone(name: &str, orig_funcs: &FastHashMap<String, FuncId>) -> bool {
+    name.rsplit_once("__mix_").is_some_and(|(base, suffix)| {
+        orig_funcs.contains_key(base)
+            && (suffix == "fallback"
+                || (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())))
+    })
+}
+
+pub(crate) fn project_func_level_seeds(
+    before: &ZirModule,
+    before_seeds: &BtaSeeds,
+    after: &ZirModule,
+    interner: &Interner,
+) -> BtaSeeds {
+    let mut after_by_name: FastHashMap<&str, FuncId> = FastHashMap::default();
+    for (af, fdef) in after.funcs.iter_enumerated() {
+        if let Some(name) = interner.resolve(fdef.name) {
+            let _ = after_by_name.insert(name, af);
+        }
+    }
+    let mut mapped = BtaSeeds {
+        pinned_ports: before_seeds.pinned_ports.clone(),
+        ..BtaSeeds::default()
+    };
+    for (bf, fdef) in before.funcs.iter_enumerated() {
+        if let Some(&af) = interner
+            .resolve(fdef.name)
+            .and_then(|n| after_by_name.get(n))
+        {
+            if before_seeds.cryptosafe_funcs.contains(&bf) {
+                mapped.cryptosafe_funcs.insert(af);
+            }
+            if before_seeds.impure_funcs.contains(&bf) {
+                mapped.impure_funcs.insert(af);
+            }
+            for &(sf, slot) in &before_seeds.secret_params {
+                if sf == bf {
+                    mapped.secret_params.insert((af, slot));
+                }
+            }
+            for &(uf, slot) in &before_seeds.untrusted_params {
+                if uf == bf {
+                    mapped.untrusted_params.insert((af, slot));
+                }
+            }
+        }
+    }
+    mapped
 }
 
 fn missing_fn(func_name: &str, missing_side: &'static str) -> EquivalenceMismatch {

@@ -38,6 +38,7 @@ use crate::residual::{ResidualZir, plan_and_verify_rc};
 use crate::spec::{DEFAULT_K_SPEC, SpecArg};
 use crate::{StageError, StageLimits, StagedUnit};
 
+pub(crate) use self::equiv::verify_rt_projection_equivalence;
 pub use self::equiv::{
     DOM_EQUIV_CERT, EquivConfig, EquivStatus, EquivalenceCert, EquivalenceMismatch, FuncEquivProof,
     RewritePlan, apply_structural_rewrite, format_const_witness, verify_mix_equivalence,

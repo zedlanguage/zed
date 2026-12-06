@@ -148,16 +148,27 @@ impl ChildrenList {
 struct CancelNode {
     cancelled: AtomicBool,
     priority: AtomicU8,
+    parent: Option<Arc<CancelNode>>,
     children: Mutex<ChildrenList>,
 }
 
 impl CancelNode {
-    fn new(priority: TaskPriority, cancelled: bool) -> Arc<Self> {
+    fn new(priority: TaskPriority, cancelled: bool, parent: Option<Arc<CancelNode>>) -> Arc<Self> {
         Arc::new(Self {
             cancelled: AtomicBool::new(cancelled),
             priority: AtomicU8::new(priority.to_u8()),
+            parent,
             children: Mutex::new(ChildrenList::new()),
         })
+    }
+}
+
+impl Drop for CancelNode {
+    fn drop(&mut self) {
+        let mut cur = self.parent.take();
+        while let Some(mut inner) = cur.and_then(Arc::into_inner) {
+            cur = inner.parent.take();
+        }
     }
 }
 
@@ -189,7 +200,7 @@ impl CancelToken {
     #[must_use]
     pub fn with_priority(priority: TaskPriority) -> Self {
         Self {
-            node: CancelNode::new(priority, false),
+            node: CancelNode::new(priority, false, None),
         }
     }
 
@@ -206,7 +217,7 @@ impl CancelToken {
     #[must_use]
     pub fn child_with_priority(&self, priority: TaskPriority) -> Self {
         let already = self.node.cancelled.load(Ordering::Acquire);
-        let child = CancelNode::new(priority, already);
+        let child = CancelNode::new(priority, already, Some(Arc::clone(&self.node)));
         {
             let mut kids = lock_unpoison(&self.node.children);
             kids.push_and_compact(Arc::downgrade(&child));

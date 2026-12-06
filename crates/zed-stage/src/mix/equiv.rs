@@ -23,7 +23,7 @@ use crate::bta::{BtaSeeds, extract_staged_bta_seeds};
 use crate::memo::MixResidualCache;
 use crate::mix::equiv_domain::{
     build_probe_inputs, check_signatures, enumerate_exact_finite_domain, is_pure_func_tree,
-    match_module_funcs,
+    match_module_funcs_with_policy, project_func_level_seeds,
 };
 use crate::mix::eval_zir::eval_zir_func_metered;
 use crate::mix::{MixConfig, mix_module};
@@ -166,24 +166,66 @@ pub fn verify_mix_equivalence(
         after,
         &default_seeds,
         scope_func,
+        false,
+        None,
         interner,
         config,
     )
 }
 
+/// Certifies semantic equivalence of a runtime `compile` residual `after`
+/// against `before` under `before_seeds` and `mix_cfg`, permitting non-exported
+/// synthesized `__mix_*` clones while preserving fail-closed signature checks.
+pub(crate) fn verify_rt_projection_equivalence(
+    before: &ZirModule,
+    before_seeds: &BtaSeeds,
+    after: &ZirModule,
+    mix_cfg: MixConfig,
+    interner: &mut Interner,
+    config: EquivConfig,
+) -> Result<EquivalenceCert, EquivalenceMismatch> {
+    let after_seeds = project_func_level_seeds(before, before_seeds, after, interner);
+    verify_mix_equivalence_with_seeds(
+        before,
+        before_seeds,
+        after,
+        &after_seeds,
+        None,
+        true,
+        Some(mix_cfg),
+        interner,
+        config,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "equivalence verification takes both modules, seeds, optional scope, clone policy, mix config, interner, and config"
+)]
 fn verify_mix_equivalence_with_seeds(
     before: &ZirModule,
     before_seeds: &BtaSeeds,
     after: &ZirModule,
     after_seeds: &BtaSeeds,
     scope_func: Option<&str>,
+    allow_mix_clones: bool,
+    rt_before_mix_cfg: Option<MixConfig>,
     interner: &mut Interner,
     config: EquivConfig,
 ) -> Result<EquivalenceCert, EquivalenceMismatch> {
-    let sb = prepare_side("before", before, before_seeds, interner, &config)?;
-    let sa = prepare_side("after", after, after_seeds, interner, &config)?;
+    let before_cfg = rt_before_mix_cfg
+        .unwrap_or_else(|| MixConfig::default().with_limits(config.limits))
+        .with_limits(config.limits);
+    let after_cfg = if rt_before_mix_cfg.is_some() {
+        None
+    } else {
+        Some(MixConfig::default().with_limits(config.limits))
+    };
+    let sb = prepare_side("before", before, before_seeds, Some(before_cfg), interner)?;
+    let sa = prepare_side("after", after, after_seeds, after_cfg, interner)?;
 
-    let pairs = match_module_funcs(before, after, scope_func, interner)?;
+    let pairs =
+        match_module_funcs_with_policy(before, after, scope_func, allow_mix_clones, interner)?;
     let mut proofs = Vec::with_capacity(pairs.len());
     for (name, bf, af) in pairs {
         check_signatures(&name, before, before_seeds, bf, after, after_seeds, af)?;
@@ -238,8 +280,8 @@ fn prepare_side(
     side: &'static str,
     module: &ZirModule,
     seeds: &BtaSeeds,
+    mix_cfg: Option<MixConfig>,
     interner: &mut Interner,
-    config: &EquivConfig,
 ) -> Result<PreparedSide, EquivalenceMismatch> {
     if let Err(e) = validate_module(module) {
         return Err(compile_err(side, e));
@@ -248,9 +290,15 @@ fn prepare_side(
         Ok(r) => r,
         Err(e) => return Err(compile_err(side, e)),
     };
-    let mix_cfg = MixConfig::default().with_limits(config.limits);
-    let mut cache = MixResidualCache::with_limits(config.limits);
-    let mixed = match mix_module(module, seeds, interner, mix_cfg, &mut cache) {
+    let Some(mc) = mix_cfg else {
+        return Ok(PreparedSide {
+            res_hashes: raw.clone(),
+            raw,
+            residual: module.clone(),
+        });
+    };
+    let mut cache = MixResidualCache::with_limits(mc.limits);
+    let mixed = match mix_module(module, seeds, interner, mc, &mut cache) {
         Ok(m) => m,
         Err(e) => return Err(compile_err(side, e)),
     };
@@ -295,6 +343,8 @@ pub fn verify_source_rewrite_equivalence(
         after_mod,
         &after_seeds,
         scope_func,
+        false,
+        None,
         interner,
         config,
     )
