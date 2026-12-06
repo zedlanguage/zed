@@ -1654,4 +1654,641 @@ example : verifyTraceOrderCert t13bUnresolvedIndirectOmega = false := rfl
 example : verifyTraceOrderCert t13cResolvedLambdaCycle = false := rfl
 example : verifyTraceOrderCert t13dResolvedNonRecLambda = true := rfl
 
+/-!
+## Exact-Integer Sparse Bilinear Contraction Certificate (`sound_bilinear_cert`)
+
+Model correspondence (`crates/zed-verify/src/bilinear.rs` ↔ Lean):
+* `TensorEntry { i, j, k, coeff }` ↔ `TensorEntry` (`coeff != 0`, strictly ascending `(i, j, k)`).
+* `FactorEntry { axis, rank, coeff }` ↔ `FactorEntry` (`coeff != 0`, strictly ascending `(axis, rank)`).
+* `BilinearCert` (`dimM, dimN, dimP, rankR, scale = D > 0`) ↔ `BilinearCertModel`.
+* `verify_bilinear_cert` ↔ `verifyBilinearCert`: verifies exact integer identity
+  `D * T[i, j, k] = Σ_{r < R} U[i, r] * V[j, r] * W[k, r]` for all `i < M, j < N, k < P`,
+  proving `ExactContraction`, `D = 1` ring universality, and exact bilinear-form evaluation
+  for all integer vectors `a, b, d : Nat → Int`.
+-/
+
+/-- Sparse target tensor entry `(i, j, k) ↦ coeff`. -/
+structure TensorEntry where
+  i : Nat
+  j : Nat
+  k : Nat
+  coeff : Int
+  deriving Repr, DecidableEq
+
+/-- Sparse factor matrix entry `(rank, index) ↦ coeff` (canonical `(rank, index)` order). -/
+structure FactorEntry where
+  rank : Nat
+  index : Nat
+  coeff : Int
+  deriving Repr, DecidableEq
+
+/-- Exact-integer sparse bilinear contraction certificate model. -/
+structure BilinearCertModel where
+  dimM : Nat
+  dimN : Nat
+  dimP : Nat
+  rankR : Nat
+  scale : Int
+  target : List TensorEntry
+  u : List FactorEntry
+  v : List FactorEntry
+  w : List FactorEntry
+  deriving Repr, DecidableEq
+
+/-- Strict lexicographic ordering on `(i, j, k)` tensor coordinates. -/
+def tensorLt (a b : TensorEntry) : Bool :=
+  decide (a.i < b.i) ||
+    (a.i == b.i && (decide (a.j < b.j) || (a.j == b.j && decide (a.k < b.k))))
+
+/-- Structural validator for canonical strictly ascending nonzero target entries. -/
+def validTensorList (m n p : Nat) : List TensorEntry → Bool
+  | [] => true
+  | [e] => decide (e.i < m) && decide (e.j < n) && decide (e.k < p) && decide (e.coeff ≠ 0)
+  | e1 :: e2 :: rest =>
+      decide (e1.i < m) && decide (e1.j < n) && decide (e1.k < p) && decide (e1.coeff ≠ 0) &&
+      tensorLt e1 e2 && validTensorList m n p (e2 :: rest)
+
+/-- Strict lexicographic ordering on `(rank, index)` factor coordinates,
+    mirroring `zed_verify::FactorEntry` canonical order. -/
+def factorLt (a b : FactorEntry) : Bool :=
+  decide (a.rank < b.rank) || (a.rank == b.rank && decide (a.index < b.index))
+
+/-- Structural validator for canonical strictly ascending nonzero factor entries. -/
+def validFactorList (dim rankR : Nat) : List FactorEntry → Bool
+  | [] => true
+  | [e] => decide (e.rank < rankR) && decide (e.index < dim) && decide (e.coeff ≠ 0)
+  | e1 :: e2 :: rest =>
+      decide (e1.rank < rankR) && decide (e1.index < dim) && decide (e1.coeff ≠ 0) &&
+      factorLt e1 e2 && validFactorList dim rankR (e2 :: rest)
+
+/-- Exact sparse target lookup returning `0` for absent coordinates. -/
+def lookupTarget : List TensorEntry → Nat → Nat → Nat → Int
+  | [], _, _, _ => 0
+  | e :: es, i, j, k =>
+      if e.i == i && e.j == j && e.k == k then e.coeff else lookupTarget es i j k
+
+/-- Exact sparse factor lookup returning `0` for absent coordinates. -/
+def lookupFactor : List FactorEntry → Nat → Nat → Int
+  | [], _, _ => 0
+  | e :: es, axis, r =>
+      if e.rank == r && e.index == axis then e.coeff else lookupFactor es axis r
+
+/-- Finite integer sum `Σ_{x < n} f x`. -/
+def sumRange : Nat → (Nat → Int) → Int
+  | 0, _ => 0
+  | n + 1, f => sumRange n f + f n
+
+/-- Exact sparse bilinear contraction `Σ_{r < R} U[i,r] * V[j,r] * W[k,r]`. -/
+def contractAt (c : BilinearCertModel) (i j k : Nat) : Int :=
+  sumRange c.rankR (fun r =>
+    lookupFactor c.u i r * lookupFactor c.v j r * lookupFactor c.w k r)
+
+/-- Bounded boolean universal quantifier `∀ x < n, f x = true`. -/
+def forallNat : Nat → (Nat → Bool) → Bool
+  | 0, _ => true
+  | n + 1, f => forallNat n f && f n
+
+private theorem forallNat_eq_true :
+    ∀ {n : Nat} {f : Nat → Bool}, forallNat n f = true → ∀ x, x < n → f x = true
+  | 0, _, _, x, hx => absurd hx (Nat.not_lt_zero x)
+  | n + 1, f, h, x, hx => by
+      simp only [forallNat, Bool.and_eq_true] at h
+      by_cases hlt : x < n
+      · exact forallNat_eq_true h.1 x hlt
+      · have heq : x = n := by omega
+        rw [heq]
+        exact h.2
+
+/-- Executable bilinear certificate verifier mirroring `zed_verify::verify_bilinear_cert`. -/
+def verifyBilinearCert (c : BilinearCertModel) : Bool :=
+  decide (0 < c.dimM) && decide (0 < c.dimN) && decide (0 < c.dimP) &&
+  decide (0 < c.scale) &&
+  validTensorList c.dimM c.dimN c.dimP c.target &&
+  validFactorList c.dimM c.rankR c.u &&
+  validFactorList c.dimN c.rankR c.v &&
+  validFactorList c.dimP c.rankR c.w &&
+  forallNat c.dimM (fun i =>
+    forallNat c.dimN (fun j =>
+      forallNat c.dimP (fun k =>
+        c.scale * lookupTarget c.target i j k == contractAt c i j k)))
+
+/-- Semantic specification: `D > 0` and exact integer contraction at every coordinate. -/
+def ExactContraction (c : BilinearCertModel) : Prop :=
+  0 < c.scale ∧
+  ∀ i j k, i < c.dimM → j < c.dimN → k < c.dimP →
+    c.scale * lookupTarget c.target i j k = contractAt c i j k
+
+/-- Ring-universal exactness when `D = 1` (valid over every commutative ring with unity). -/
+def RingUniversal (c : BilinearCertModel) : Prop :=
+  ∀ i j k, i < c.dimM → j < c.dimN → k < c.dimP →
+    lookupTarget c.target i j k = contractAt c i j k
+
+/-- Direct trilinear evaluation of the target tensor on vectors `a, b, d`. -/
+def targetForm (c : BilinearCertModel) (a b d : Nat → Int) : Int :=
+  sumRange c.dimM (fun i =>
+    sumRange c.dimN (fun j =>
+      sumRange c.dimP (fun k =>
+        lookupTarget c.target i j k * a i * b j * d k)))
+
+/-- Factored rank-`R` evaluation `Σ_r (Σ_i U_{ir} a_i)(Σ_j V_{jr} b_j)(Σ_k W_{kr} d_k)`. -/
+def factoredForm (c : BilinearCertModel) (a b d : Nat → Int) : Int :=
+  sumRange c.rankR (fun r =>
+    sumRange c.dimM (fun i => lookupFactor c.u i r * a i) *
+    sumRange c.dimN (fun j => lookupFactor c.v j r * b j) *
+    sumRange c.dimP (fun k => lookupFactor c.w k r * d k))
+
+private theorem sumRange_congr :
+    ∀ {n : Nat} {f g : Nat → Int},
+      (∀ x, x < n → f x = g x) → sumRange n f = sumRange n g
+  | 0, _, _, _ => rfl
+  | n + 1, f, g, h => by
+      simp only [sumRange]
+      rw [sumRange_congr (fun x hx => h x (Nat.lt_succ_of_lt hx)), h n (Nat.lt_succ_self n)]
+
+private theorem sumRange_mul_left (s : Int) :
+    ∀ (n : Nat) (f : Nat → Int), s * sumRange n f = sumRange n (fun x => s * f x)
+  | 0, _ => by simp [sumRange]
+  | n + 1, f => by
+      simp only [sumRange, Int.mul_add, sumRange_mul_left s n f]
+
+private theorem sumRange_mul_right (s : Int) :
+    ∀ (n : Nat) (f : Nat → Int), sumRange n f * s = sumRange n (fun x => f x * s)
+  | 0, _ => by simp [sumRange]
+  | n + 1, f => by
+      simp only [sumRange, Int.add_mul, sumRange_mul_right s n f]
+
+private theorem sumRange_add :
+    ∀ (n : Nat) (f g : Nat → Int),
+      sumRange n (fun x => f x + g x) = sumRange n f + sumRange n g
+  | 0, _, _ => by simp [sumRange]
+  | n + 1, f, g => by
+      simp only [sumRange, sumRange_add n f g]
+      omega
+
+private theorem sumRange_zero : ∀ (n : Nat), sumRange n (fun _ => 0) = 0
+  | 0 => rfl
+  | n + 1 => by simp [sumRange, sumRange_zero n]
+
+private theorem sumRange_swap :
+    ∀ (m n : Nat) (f : Nat → Nat → Int),
+      sumRange m (fun i => sumRange n (fun j => f i j)) =
+      sumRange n (fun j => sumRange m (fun i => f i j))
+  | 0, n, _ => by simp [sumRange, sumRange_zero n]
+  | m + 1, n, f => by
+      simp only [sumRange]
+      rw [sumRange_swap m n f, ← sumRange_add n]
+
+private theorem bilinear_eval_of_contraction (c : BilinearCertModel)
+    (hc : ExactContraction c) (a b d : Nat → Int) :
+    c.scale * targetForm c a b d = factoredForm c a b d := by
+  unfold targetForm factoredForm
+  rw [sumRange_mul_left]
+  have h1 :
+      sumRange c.dimM (fun i =>
+        c.scale * sumRange c.dimN (fun j =>
+          sumRange c.dimP (fun k => lookupTarget c.target i j k * a i * b j * d k))) =
+      sumRange c.dimM (fun i =>
+        sumRange c.dimN (fun j =>
+          sumRange c.dimP (fun k =>
+            sumRange c.rankR (fun r =>
+              (lookupFactor c.u i r * a i) *
+              (lookupFactor c.v j r * b j) *
+              (lookupFactor c.w k r * d k))))) := by
+    apply sumRange_congr
+    intro i hi
+    rw [sumRange_mul_left]
+    apply sumRange_congr
+    intro j hj
+    rw [sumRange_mul_left]
+    apply sumRange_congr
+    intro k hk
+    have hcoord := hc.2 i j k hi hj hk
+    have hscale :
+        c.scale * (lookupTarget c.target i j k * a i * b j * d k) =
+        (c.scale * lookupTarget c.target i j k) * (a i * b j * d k) := by
+      ac_rfl
+    rw [hscale, hcoord]
+    unfold contractAt
+    rw [sumRange_mul_right]
+    apply sumRange_congr
+    intro r _
+    ac_rfl
+  rw [h1]
+  have hswap1 :
+      sumRange c.dimM (fun i =>
+        sumRange c.dimN (fun j =>
+          sumRange c.dimP (fun k =>
+            sumRange c.rankR (fun r =>
+              (lookupFactor c.u i r * a i) *
+              (lookupFactor c.v j r * b j) *
+              (lookupFactor c.w k r * d k))))) =
+      sumRange c.rankR (fun r =>
+        sumRange c.dimM (fun i =>
+          sumRange c.dimN (fun j =>
+            sumRange c.dimP (fun k =>
+              (lookupFactor c.u i r * a i) *
+              (lookupFactor c.v j r * b j) *
+              (lookupFactor c.w k r * d k))))) := by
+    have hinner : ∀ i,
+        sumRange c.dimN (fun j =>
+          sumRange c.dimP (fun k =>
+            sumRange c.rankR (fun r =>
+              (lookupFactor c.u i r * a i) *
+              (lookupFactor c.v j r * b j) *
+              (lookupFactor c.w k r * d k)))) =
+        sumRange c.rankR (fun r =>
+          sumRange c.dimN (fun j =>
+            sumRange c.dimP (fun k =>
+              (lookupFactor c.u i r * a i) *
+              (lookupFactor c.v j r * b j) *
+              (lookupFactor c.w k r * d k)))) := by
+      intro i
+      have hjk : ∀ j,
+          sumRange c.dimP (fun k =>
+            sumRange c.rankR (fun r =>
+              (lookupFactor c.u i r * a i) *
+              (lookupFactor c.v j r * b j) *
+              (lookupFactor c.w k r * d k))) =
+          sumRange c.rankR (fun r =>
+            sumRange c.dimP (fun k =>
+              (lookupFactor c.u i r * a i) *
+              (lookupFactor c.v j r * b j) *
+              (lookupFactor c.w k r * d k))) := by
+        intro j
+        exact sumRange_swap c.dimP c.rankR _
+      rw [sumRange_congr (fun j _ => hjk j)]
+      exact sumRange_swap c.dimN c.rankR _
+    rw [sumRange_congr (fun i _ => hinner i)]
+    exact sumRange_swap c.dimM c.rankR _
+  rw [hswap1]
+  apply sumRange_congr
+  intro r _
+  have hfactorP : ∀ i j,
+      sumRange c.dimP (fun k =>
+        (lookupFactor c.u i r * a i) *
+        (lookupFactor c.v j r * b j) *
+        (lookupFactor c.w k r * d k)) =
+      ((lookupFactor c.u i r * a i) * (lookupFactor c.v j r * b j)) *
+      sumRange c.dimP (fun k => lookupFactor c.w k r * d k) := by
+    intro i j
+    rw [sumRange_mul_left]
+  rw [sumRange_congr (fun i _ => sumRange_congr (fun j _ => hfactorP i j))]
+  have hfactorN : ∀ i,
+      sumRange c.dimN (fun j =>
+        ((lookupFactor c.u i r * a i) * (lookupFactor c.v j r * b j)) *
+        sumRange c.dimP (fun k => lookupFactor c.w k r * d k)) =
+      (lookupFactor c.u i r * a i) *
+      sumRange c.dimN (fun j => lookupFactor c.v j r * b j) *
+      sumRange c.dimP (fun k => lookupFactor c.w k r * d k) := by
+    intro i
+    rw [← sumRange_mul_right]
+    rw [← sumRange_mul_left]
+  rw [sumRange_congr (fun i _ => hfactorN i)]
+  rw [← sumRange_mul_right, ← sumRange_mul_right]
+
+/-- Soundness of the exact-integer sparse bilinear contraction verifier:
+    acceptance implies `ExactContraction`, `D = 1` ring universality, and
+    exact equivalence of target vs factored bilinear evaluation for all inputs. -/
+theorem sound_bilinear_cert (c : BilinearCertModel)
+    (h : verifyBilinearCert c = true) :
+    ExactContraction c ∧
+    (c.scale = 1 → RingUniversal c) ∧
+    (∀ a b d : Nat → Int, c.scale * targetForm c a b d = factoredForm c a b d) := by
+  unfold verifyBilinearCert at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  have hScale : 0 < c.scale := h.1.1.1.1.1.2
+  have hAll := h.2
+  have hExact : ExactContraction c := by
+    refine ⟨hScale, ?_⟩
+    intro i j k hi hj hk
+    have hi' := forallNat_eq_true hAll i hi
+    have hj' := forallNat_eq_true hi' j hj
+    have hk' := forallNat_eq_true hj' k hk
+    exact beq_iff_eq.mp hk'
+  refine ⟨hExact, ?_, ?_⟩
+  · intro hOne i j k hi hj hk
+    have hEq := hExact.2 i j k hi hj hk
+    rw [hOne, Int.one_mul] at hEq
+    exact hEq
+  · exact bilinear_eval_of_contraction c hExact
+
+/--
+info: 'ZedVerify.sound_bilinear_cert' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms sound_bilinear_cert
+
+/-! ### Conformance Vectors for `verifyBilinearCert` (`B1`–`B6`) -/
+
+/-- B1 (accept): full 2x2 Strassen matrix multiplication (`M=4, N=4, P=4, R=7, D=1`). -/
+def b1Strassen : BilinearCertModel :=
+  { dimM := 4, dimN := 4, dimP := 4, rankR := 7, scale := 1
+    target :=
+      [ ⟨0, 0, 0, 1⟩, ⟨0, 1, 1, 1⟩, ⟨1, 2, 0, 1⟩, ⟨1, 3, 1, 1⟩,
+        ⟨2, 0, 2, 1⟩, ⟨2, 1, 3, 1⟩, ⟨3, 2, 2, 1⟩, ⟨3, 3, 3, 1⟩ ]
+    u :=
+      [ ⟨0, 0, 1⟩, ⟨0, 3, 1⟩,
+        ⟨1, 2, 1⟩, ⟨1, 3, 1⟩,
+        ⟨2, 0, 1⟩,
+        ⟨3, 3, 1⟩,
+        ⟨4, 0, 1⟩, ⟨4, 1, 1⟩,
+        ⟨5, 0, -1⟩, ⟨5, 2, 1⟩,
+        ⟨6, 1, 1⟩, ⟨6, 3, -1⟩ ]
+    v :=
+      [ ⟨0, 0, 1⟩, ⟨0, 3, 1⟩,
+        ⟨1, 0, 1⟩,
+        ⟨2, 1, 1⟩, ⟨2, 3, -1⟩,
+        ⟨3, 0, -1⟩, ⟨3, 2, 1⟩,
+        ⟨4, 3, 1⟩,
+        ⟨5, 0, 1⟩, ⟨5, 1, 1⟩,
+        ⟨6, 2, 1⟩, ⟨6, 3, 1⟩ ]
+    w :=
+      [ ⟨0, 0, 1⟩, ⟨0, 3, 1⟩,
+        ⟨1, 2, 1⟩, ⟨1, 3, -1⟩,
+        ⟨2, 1, 1⟩, ⟨2, 3, 1⟩,
+        ⟨3, 0, 1⟩, ⟨3, 2, 1⟩,
+        ⟨4, 0, -1⟩, ⟨4, 1, 1⟩,
+        ⟨5, 3, 1⟩,
+        ⟨6, 0, 1⟩ ] }
+#guard verifyBilinearCert b1Strassen = true
+
+/-- B2 (accept): scaled polynomial multiplication identity (`M=2, N=2, P=3, R=3, D=2`). -/
+def b2ScaledPoly : BilinearCertModel :=
+  { dimM := 2, dimN := 2, dimP := 3, rankR := 3, scale := 2
+    target := [⟨0, 0, 0, 1⟩, ⟨0, 1, 1, 1⟩, ⟨1, 0, 1, 1⟩, ⟨1, 1, 2, 1⟩]
+    u := [⟨0, 0, 1⟩, ⟨1, 0, 1⟩, ⟨1, 1, 1⟩, ⟨2, 0, 1⟩, ⟨2, 1, -1⟩]
+    v := [⟨0, 0, 1⟩, ⟨1, 0, 1⟩, ⟨1, 1, 1⟩, ⟨2, 0, 1⟩, ⟨2, 1, -1⟩]
+    w := [⟨0, 0, 2⟩, ⟨0, 2, -2⟩, ⟨1, 1, 1⟩, ⟨1, 2, 1⟩, ⟨2, 1, -1⟩, ⟨2, 2, 1⟩] }
+#guard verifyBilinearCert b2ScaledPoly = true
+
+/-- B3 (reject): corrupted target coefficient. -/
+def b3CorruptTarget : BilinearCertModel :=
+  { b2ScaledPoly with target := [⟨0, 0, 0, 2⟩, ⟨0, 1, 1, 1⟩, ⟨1, 0, 1, 1⟩, ⟨1, 1, 2, 1⟩] }
+#guard verifyBilinearCert b3CorruptTarget = false
+
+/-- B4 (reject): non-positive scale (`D = 0`). -/
+def b4ZeroScale : BilinearCertModel :=
+  { b2ScaledPoly with scale := 0 }
+#guard verifyBilinearCert b4ZeroScale = false
+
+/-- B5 (reject): duplicate/unsorted factor entries. -/
+def b5UnsortedFactors : BilinearCertModel :=
+  { b2ScaledPoly with u := [⟨1, 0, 1⟩, ⟨0, 0, 1⟩, ⟨1, 1, 1⟩, ⟨2, 0, 1⟩, ⟨2, 1, -1⟩] }
+#guard verifyBilinearCert b5UnsortedFactors = false
+
+/-- B6 (reject): missing target term leaving nonzero contraction residual. -/
+def b6MissingTargetTerm : BilinearCertModel :=
+  { b2ScaledPoly with target := [⟨0, 0, 0, 1⟩, ⟨0, 1, 1, 1⟩, ⟨1, 0, 1, 1⟩] }
+#guard verifyBilinearCert b6MissingTargetTerm = false
+
+/-!
+## Canonical `zed.proof` Artifact & Interface-Pinned Reuse (`sound_proof_replay_artifact`)
+
+Model correspondence (`crates/zed-verify/src/proof_replay/` ↔ Lean):
+* `Digest` ↔ `HashVal := Nat` (exact equality and canonical `<` ordering).
+* `ProofCacheKey` ↔ `ProofCacheKeyModel` keyed strictly by `(obligationHash, kernelVersion,
+  decidesHashes, interfaceHashes)` — never the provider implementation digest.
+* `WitnessBlock` / `ProofSubjectBinding` / `ZedProofArtifact` ↔ `WitnessBlockModel` /
+  `SubjectBindingModel` / `ProofArtifactModel`.
+* `verify_proof_artifact_replay_only` ↔ `verifyProofArtifact`: enforces kernel version,
+  strictly ascending deduplicated witnesses and subjects, BLAKE3 witness digest binding,
+  canonical cache keys, zero dangling or unreferenced witnesses, and independent per-subject
+  witness replay.
+-/
+
+/-- Canonical content digest abstraction supporting equality and strict `<` ordering. -/
+abbrev HashVal := Nat
+
+/-- Interface-pinned cache key model (`design/04-06 §4.3(3)`). -/
+structure ProofCacheKeyModel where
+  obligationHash : HashVal
+  kernelVersion : Nat
+  decidesHashes : List HashVal
+  interfaceHashes : List HashVal
+  deriving Repr, DecidableEq
+
+/-- Constructs an interface-pinned cache key; `_providerImplHash` is ignored by construction. -/
+def mkInterfacePinnedKey
+    (obligationHash : HashVal)
+    (kernelVersion : Nat)
+    (decidesHashes : List HashVal)
+    (interfaceHashes : List HashVal)
+    (_providerImplHash : HashVal) : ProofCacheKeyModel :=
+  { obligationHash, kernelVersion, decidesHashes, interfaceHashes }
+
+/-- Content-addressed witness block model inside `zed.proof`. -/
+structure WitnessBlockModel where
+  witnessDigest : HashVal
+  kindTag : Nat
+  payloadDigest : HashVal
+  deriving Repr, DecidableEq
+
+/-- Subject-to-witness binding inside `zed.proof`. -/
+structure SubjectBindingModel where
+  subjectDigest : HashVal
+  cacheKey : ProofCacheKeyModel
+  witnessDigest : HashVal
+  deriving Repr, DecidableEq
+
+/-- Canonical `zed.proof` artifact decoupling subject digests from content-addressed witnesses. -/
+structure ProofArtifactModel where
+  kernelVersion : Nat
+  subjects : List SubjectBindingModel
+  witnesses : List WitnessBlockModel
+  deriving Repr, DecidableEq
+
+/-- Checks that `xs` is strictly ascending under `key` (sorted and duplicate-free). -/
+def strictlyAscBy {α : Type} (key : α → Nat) : List α → Bool
+  | [] => true
+  | [_] => true
+  | x :: y :: rest => decide (key x < key y) && strictlyAscBy key (y :: rest)
+
+private theorem strictlyAscBy_head_lt {α : Type} (key : α → Nat) :
+    ∀ {x : α} {xs : List α},
+      strictlyAscBy key (x :: xs) = true →
+      ∀ (j : Nat) (hj : j < xs.length), key x < key xs[j]
+  | _, [], _, j, hj => absurd hj (Nat.not_lt_zero j)
+  | x, y :: rest, h, 0, _ => by
+      simp only [strictlyAscBy, Bool.and_eq_true, decide_eq_true_eq] at h
+      exact h.1
+  | x, y :: rest, h, j + 1, hj => by
+      simp only [strictlyAscBy, Bool.and_eq_true, decide_eq_true_eq] at h
+      have hRest := strictlyAscBy_head_lt key h.2 j (Nat.lt_of_succ_lt_succ hj)
+      exact Nat.lt_trans h.1 hRest
+
+private theorem strictlyAscBy_index_lt {α : Type} (key : α → Nat) :
+    ∀ {xs : List α},
+      strictlyAscBy key xs = true →
+      ∀ (i j : Nat) (hi : i < xs.length) (hj : j < xs.length),
+        i < j → key xs[i] < key xs[j]
+  | [], _, i, _, hi, _, _ => absurd hi (Nat.not_lt_zero i)
+  | _ :: rest, h, 0, j + 1, _, hj, _ =>
+      strictlyAscBy_head_lt key h j (Nat.lt_of_succ_lt_succ hj)
+  | _ :: rest, h, i + 1, j + 1, hi, hj, hij => by
+      have hTail : strictlyAscBy key rest = true := by
+        cases rest with
+        | nil => rfl
+        | cons y ys =>
+            simp only [strictlyAscBy, Bool.and_eq_true] at h
+            exact h.2
+      exact strictlyAscBy_index_lt key hTail i j
+        (Nat.lt_of_succ_lt_succ hi) (Nat.lt_of_succ_lt_succ hj) (Nat.lt_of_succ_lt_succ hij)
+
+/-- Canonical ordering predicate for `ProofCacheKeyModel` digest lists. -/
+def cacheKeyCanonical (k : ProofCacheKeyModel) : Bool :=
+  strictlyAscBy id k.decidesHashes && strictlyAscBy id k.interfaceHashes
+
+/-- Lookup of a witness block by content digest. -/
+def findWitness (ws : List WitnessBlockModel) (d : HashVal) : Option WitnessBlockModel :=
+  ws.find? (fun w => w.witnessDigest == d)
+
+/-- Executable `--replay-only` artifact verifier parameterized over witness hashing and replay. -/
+def verifyProofArtifact
+    (expectedKernel : Nat)
+    (hashWitness : Nat → HashVal → HashVal)
+    (replayWitness : HashVal → WitnessBlockModel → Bool)
+    (a : ProofArtifactModel) : Bool :=
+  (a.kernelVersion == expectedKernel) &&
+  strictlyAscBy WitnessBlockModel.witnessDigest a.witnesses &&
+  strictlyAscBy SubjectBindingModel.subjectDigest a.subjects &&
+  a.witnesses.all (fun w => w.witnessDigest == hashWitness w.kindTag w.payloadDigest) &&
+  a.subjects.all (fun s =>
+    cacheKeyCanonical s.cacheKey &&
+    (s.cacheKey.obligationHash == s.subjectDigest) &&
+    (s.cacheKey.kernelVersion == expectedKernel) &&
+    match findWitness a.witnesses s.witnessDigest with
+    | none => false
+    | some w => replayWitness s.subjectDigest w) &&
+  a.witnesses.all (fun w => a.subjects.any (fun s => s.witnessDigest == w.witnessDigest))
+
+/-- Soundness of canonical `zed.proof` verification and interface-pinned reuse:
+    1. Kernel version matches `expectedKernel`.
+    2. Subjects are strictly ascending (pairwise distinct `subjectDigest`).
+    3. Every subject has a canonical cache key and binds to a digest-checked witness
+       accepted by `replayWitness`.
+    4. Every witness block is referenced by at least one subject (no smuggled payloads).
+    5. Swapping two distinct provider implementation hashes (`impl1 ≠ impl2`) yields an
+       identical `ProofCacheKeyModel` and reuses verified replay without re-checking. -/
+theorem sound_proof_replay_artifact
+    (expectedKernel : Nat)
+    (hashWitness : Nat → HashVal → HashVal)
+    (replayWitness : HashVal → WitnessBlockModel → Bool)
+    (a : ProofArtifactModel)
+    (h : verifyProofArtifact expectedKernel hashWitness replayWitness a = true) :
+    a.kernelVersion = expectedKernel ∧
+    (∀ i j (hi : i < a.subjects.length) (hj : j < a.subjects.length),
+      i < j → (a.subjects[i]).subjectDigest < (a.subjects[j]).subjectDigest) ∧
+    (∀ s, s ∈ a.subjects →
+      cacheKeyCanonical s.cacheKey = true ∧
+      s.cacheKey.obligationHash = s.subjectDigest ∧
+      s.cacheKey.kernelVersion = expectedKernel ∧
+      ∃ w, w ∈ a.witnesses ∧
+        w.witnessDigest = s.witnessDigest ∧
+        w.witnessDigest = hashWitness w.kindTag w.payloadDigest ∧
+        replayWitness s.subjectDigest w = true) ∧
+    (∀ w, w ∈ a.witnesses → ∃ s, s ∈ a.subjects ∧ s.witnessDigest = w.witnessDigest) ∧
+    (∀ obl kv dec iface impl1 impl2,
+      mkInterfacePinnedKey obl kv dec iface impl1 =
+      mkInterfacePinnedKey obl kv dec iface impl2) := by
+  unfold verifyProofArtifact at h
+  simp only [Bool.and_eq_true, beq_iff_eq] at h
+  have hKV : a.kernelVersion = expectedKernel := h.1.1.1.1.1
+  have hSubjAsc : strictlyAscBy SubjectBindingModel.subjectDigest a.subjects = true := h.1.1.1.2
+  have hWitHash := List.all_eq_true.mp h.1.1.2
+  have hSubjAll := List.all_eq_true.mp h.1.2
+  have hWitRef := List.all_eq_true.mp h.2
+  refine ⟨hKV, ?_, ?_, ?_, ?_⟩
+  · exact strictlyAscBy_index_lt SubjectBindingModel.subjectDigest hSubjAsc
+  · intro s hs
+    have hS := hSubjAll s hs
+    simp only [Bool.and_eq_true, beq_iff_eq] at hS
+    refine ⟨hS.1.1.1, hS.1.1.2, hS.1.2, ?_⟩
+    cases hFind : findWitness a.witnesses s.witnessDigest with
+    | none =>
+        rw [hFind] at hS
+        exact Bool.noConfusion hS.2
+    | some w =>
+        rw [hFind] at hS
+        unfold findWitness at hFind
+        have hwMem : w ∈ a.witnesses := List.mem_of_find?_eq_some hFind
+        have hwBeq : (w.witnessDigest == s.witnessDigest) = true :=
+          List.find?_some (p := fun (x : WitnessBlockModel) => x.witnessDigest == s.witnessDigest) hFind
+        have hwDig : w.witnessDigest = s.witnessDigest := beq_iff_eq.mp hwBeq
+        have hwHash : w.witnessDigest = hashWitness w.kindTag w.payloadDigest :=
+          beq_iff_eq.mp (hWitHash w hwMem)
+        exact ⟨w, hwMem, hwDig, hwHash, hS.2⟩
+  · intro w hw
+    have hAny := List.any_eq_true.mp (hWitRef w hw)
+    rcases hAny with ⟨s, hs, hEq⟩
+    exact ⟨s, hs, beq_iff_eq.mp hEq⟩
+  · intro obl kv dec iface impl1 impl2
+    rfl
+
+/--
+info: 'ZedVerify.sound_proof_replay_artifact' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms sound_proof_replay_artifact
+
+/-! ### Conformance Vectors for `verifyProofArtifact` (`P1`–`P6`) -/
+
+private def sampleHashWitness (kindTag : Nat) (payloadDigest : HashVal) : HashVal :=
+  kindTag * 1000 + payloadDigest
+
+private def sampleReplayWitness (_subject : HashVal) (w : WitnessBlockModel) : Bool :=
+  w.payloadDigest != 999
+
+/-- P1 (accept): 2 subjects sharing 1 deduplicated witness block + provider-swap key invariance. -/
+def p1SharedWitness : ProofArtifactModel :=
+  { kernelVersion := 1
+    witnesses := [⟨3042, 3, 42⟩]
+    subjects :=
+      [ ⟨10, mkInterfacePinnedKey 10 1 [11, 22] [100, 200] 1001, 3042⟩,
+        ⟨20, mkInterfacePinnedKey 20 1 [11, 22] [100, 200] 2002, 3042⟩ ] }
+#guard verifyProofArtifact 1 sampleHashWitness sampleReplayWitness p1SharedWitness = true
+#guard mkInterfacePinnedKey 10 1 [11, 22] [100, 200] 1001 ==
+       mkInterfacePinnedKey 10 1 [11, 22] [100, 200] 2002
+
+/-- P2 (reject): mismatched proof kernel version. -/
+def p2WrongKernel : ProofArtifactModel :=
+  { p1SharedWitness with kernelVersion := 2 }
+#guard verifyProofArtifact 1 sampleHashWitness sampleReplayWitness p2WrongKernel = false
+
+/-- P3 (reject): tampered witness digest (`3043 ≠ sampleHashWitness 3 42`). -/
+def p3TamperedWitness : ProofArtifactModel :=
+  { p1SharedWitness with witnesses := [⟨3043, 3, 42⟩] }
+#guard verifyProofArtifact 1 sampleHashWitness sampleReplayWitness p3TamperedWitness = false
+
+/-- P4 (reject): unsorted/duplicate subjects. -/
+def p4UnsortedSubjects : ProofArtifactModel :=
+  { p1SharedWitness with
+    subjects :=
+      [ ⟨20, mkInterfacePinnedKey 20 1 [11, 22] [100, 200] 1001, 3042⟩,
+        ⟨10, mkInterfacePinnedKey 10 1 [11, 22] [100, 200] 2002, 3042⟩ ] }
+#guard verifyProofArtifact 1 sampleHashWitness sampleReplayWitness p4UnsortedSubjects = false
+
+/-- P5 (reject): dangling missing witness reference. -/
+def p5MissingWitness : ProofArtifactModel :=
+  { p1SharedWitness with
+    subjects := [⟨10, mkInterfacePinnedKey 10 1 [11, 22] [100, 200] 1001, 7777⟩] }
+#guard verifyProofArtifact 1 sampleHashWitness sampleReplayWitness p5MissingWitness = false
+
+/-- P6 (reject): unreferenced witness block or rejected underlying replay. -/
+def p6UnreferencedWitness : ProofArtifactModel :=
+  { p1SharedWitness with witnesses := [⟨3042, 3, 42⟩, ⟨5099, 5, 99⟩] }
+#guard verifyProofArtifact 1 sampleHashWitness sampleReplayWitness p6UnreferencedWitness = false
+
+def p6bFailedReplay : ProofArtifactModel :=
+  { kernelVersion := 1
+    witnesses := [⟨3999, 3, 999⟩]
+    subjects := [⟨10, mkInterfacePinnedKey 10 1 [11] [100] 1001, 3999⟩] }
+#guard verifyProofArtifact 1 sampleHashWitness sampleReplayWitness p6bFailedReplay = false
+
+/-- P7 (reject): cache-poisoning / obligation-substitution (`obligationHash ≠ subjectDigest`). -/
+def p7CachePoisoning : ProofArtifactModel :=
+  { kernelVersion := 1
+    witnesses := [⟨3042, 3, 42⟩]
+    subjects := [⟨10, mkInterfacePinnedKey 999 1 [11] [100] 1001, 3042⟩] }
+#guard verifyProofArtifact 1 sampleHashWitness sampleReplayWitness p7CachePoisoning = false
+
 end ZedVerify

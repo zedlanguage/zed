@@ -29,6 +29,7 @@ pub mod diag_constraints;
 pub mod effects;
 pub mod elab;
 pub mod env;
+pub mod erased;
 pub mod error_bounds;
 pub mod facet;
 pub mod failure;

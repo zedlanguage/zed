@@ -25,6 +25,7 @@ mod fuse_check;
 mod law_replay;
 mod linear;
 pub mod proof_kernel;
+pub mod proof_replay;
 pub mod rec_fuse_check;
 pub mod reuse_check;
 pub mod stream_fuse_check;
@@ -111,6 +112,17 @@ pub use proof_kernel::{
     ProofKernel, ProofPath, ProofTerm, ProofVal, ReflectProc, RegisteredLaw, RewriteDir,
     THEOREM_HASH_TAG, Theorem, UnOp, decode_proof_term, encode_proof_term, expr_digest,
     proof_term_digest,
+};
+pub use proof_replay::{
+    CombinedOptReplayInput, KIND_PROOF_ARTIFACT, MAX_KEY_DIGESTS, MAX_PIN_PACKAGE_BYTES,
+    MAX_PROOF_SUBJECTS, MAX_PROOF_WITNESSES, MAX_WITNESS_PAYLOAD_BYTES, PROOF_ARTIFACT_HASH_TAG,
+    PROOF_ARTIFACT_TEXT_HEADER, PROOF_CACHE_KEY_HASH_TAG, PROOF_KERNEL_VERSION, ProofArtifactCache,
+    ProofCacheKey, ProofKernelReplayInput, ProofPinLine, ProofSubjectBinding, ReplayContext,
+    ReplayError, ReplayReport, TraceOrderReplayInput, VerifiedSubjectSummary,
+    WITNESS_BLOCK_HASH_TAG, WitnessBlock, WitnessKind, ZedProofArtifact, decode_proof_artifact,
+    decode_proof_artifact_text, encode_proof_artifact, encode_proof_artifact_text,
+    format_proof_pin, parse_proof_pin, proof_artifact_digest, verify_proof_artifact_replay_only,
+    verify_proof_pin, witness_block_digest,
 };
 pub use rec_fuse_check::{
     ContainerFuseSubKind, KIND_REC_FUSE_CERT, REC_FUSE_CERT_HASH_TAG, RecFuseAuditReport,
