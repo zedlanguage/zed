@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod ast_walk;
+pub mod bta;
 pub mod dag;
 mod dag_build;
 mod dag_build_if;
@@ -46,6 +47,17 @@ use zed_resolve::ResolvedUnit;
 use zed_syntax::ParseOutput;
 use zed_zir::{ZirGraph, ZirOp};
 
+pub use bta::{
+    BtaConfig, BtaError, BtaSeeds, BtaSummary, DEFAULT_MAX_FINITE_DOMAIN_CARD, DOM_BTA_SUMMARY,
+    FiniteDomainTrick, FuncBtaSummary, HintEscape, HintEscapeKind, HintFacetKind, HintFacetRead,
+    NodeBta, ShapeReadKind, ShapeTrigger, ShapeTriggerTable, StageLevel, SubtermCheckReport,
+    SubtermCheckRequest, SubtermViolation, TrickConsumerKind, TrickOutput, TrickRefusal,
+    TrickRefusalReason, ValueBta, admit_finite_domain_tricks, analyze_bta, analyze_staged_bta,
+    augment_spec_mask_with_shape_triggers, check_finite_subterm_instantiations,
+    check_introspective_scc_subterms, collect_regular_subterms_iterative,
+    collect_regular_subterms_readonly, compute_shape_spec_key, extract_staged_bta_seeds,
+    scan_shape_triggers,
+};
 pub use dag::{
     CompileDag, CompileNode, CompileNodeId, CompileNodeKind, CycleWitness, DagAnalysis, EdgeKind,
     NodeClass, NodeStatus,
