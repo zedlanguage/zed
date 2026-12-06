@@ -18,6 +18,7 @@ mod eval_ops;
 pub mod eval_r1;
 mod eval_r1_call;
 pub mod fact_wave;
+pub mod interleave;
 pub mod memo;
 pub mod mix;
 pub mod pe_barrier;
@@ -69,6 +70,18 @@ pub use eval_memo::eval_r1_expr_with_cache;
 pub use eval_r1::{
     PeCache, PeEvalOutcome, PureFnTable, ResidualReason, const_to_kernel_value,
     const_val_mem_bytes, eval_kernel_term_metered, eval_r1_expr, kernel_value_to_const,
+};
+pub use interleave::{
+    CallableResidualView, CanonicalNodeKey, DEFAULT_MAX_INTERLEAVE_WAVES, DOM_INTERLEAVE_DAG_V1,
+    DOM_INTERLEAVE_UNIT_V1, DOM_INTERLEAVE_WS_V1, DagSettleHooks, DisjointOnceBatch,
+    DynamicDemandReq, InterleaveConfig, InterleaveDagScheduler, InterleaveError, InterleaveOutcome,
+    InterleaveScheduleMetrics, InterleavedUnitOutput, InterleavedWorkspaceOutput, NoopSettleHooks,
+    ParallelConeRunner, ParallelDagExecutor, ReadyConeItem, ResidualQueryContext,
+    ResidualQueryError, SerialConeRunner, UnitSource, build_canonical_keys,
+    build_residual_zir_view, build_workspace_unit_dag, canonical_kind_def_key,
+    compute_unit_canonical_digest, inspect_ast_residual_reads, inspect_unit_residual_reads,
+    interleave_unit_source, interleave_workspace_units, query_callable_residual,
+    query_staged_callable_residual,
 };
 pub use memo::{
     CacheInsertRequest, CachedResidual, DOM_MIX_CACHE_STATE, DOM_MIX_L1_KEY, MixCacheTelemetry,
