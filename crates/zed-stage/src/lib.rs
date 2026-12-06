@@ -18,6 +18,8 @@ mod eval_ops;
 pub mod eval_r1;
 mod eval_r1_call;
 pub mod fact_wave;
+pub mod memo;
+pub mod mix;
 pub mod pe_barrier;
 pub mod pipeline;
 mod pipeline_pe;
@@ -67,6 +69,16 @@ pub use eval_memo::eval_r1_expr_with_cache;
 pub use eval_r1::{
     PeCache, PeEvalOutcome, PureFnTable, ResidualReason, const_to_kernel_value,
     const_val_mem_bytes, eval_kernel_term_metered, eval_r1_expr, kernel_value_to_const,
+};
+pub use memo::{
+    CacheInsertRequest, CachedResidual, DOM_MIX_CACHE_STATE, DOM_MIX_L1_KEY, MixCacheTelemetry,
+    MixL1Key, MixResidualCache,
+};
+pub use mix::{
+    DEFAULT_MIX_D_SPEC, DOM_EQUIV_CERT, EquivConfig, EquivStatus, EquivalenceCert,
+    EquivalenceMismatch, FuncEquivProof, MixBudgetPolicy, MixConfig, MixError, MixOutput, MixStats,
+    RewritePlan, apply_structural_rewrite, mix_function, mix_module, mix_staged_unit,
+    verify_mix_equivalence, verify_source_rewrite_equivalence,
 };
 pub use pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome, ScheduleMetrics};
 pub use pipeline::{compile_parsed_unit_interleaved, compile_unit_interleaved};
@@ -128,7 +140,7 @@ pub const DEFAULT_WORK_LIMIT: u64 = 100_000_000;
 pub const DEFAULT_MEM_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Explicit resource bounds governing partial evaluation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StageLimits {
     /// Maximum abstract evaluation steps (`W`).
     pub work_limit: u64,

@@ -16,6 +16,8 @@ anyhow.workspace = true
 clap.workspace = true
 zed-diag.workspace = true
 zed-driver.workspace = true
+zed-intern.workspace = true
+zed-stage = { path = "../zed-stage" }
 
 [dev-dependencies]
 zed-span.workspace = true

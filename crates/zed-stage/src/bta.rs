@@ -17,7 +17,7 @@ mod shape;
 mod staged;
 mod subterm;
 mod trick;
-mod trick_domain;
+pub(crate) mod trick_domain;
 
 use thiserror::Error;
 use zed_ds::Id;

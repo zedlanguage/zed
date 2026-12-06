@@ -1213,5 +1213,7 @@ dependencies = [
  "clap",
  "zed-diag",
  "zed-driver",
+ "zed-intern",
  "zed-span",
+ "zed-stage",
 ]

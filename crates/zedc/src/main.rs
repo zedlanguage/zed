@@ -15,6 +15,9 @@ mod commands;
 mod commands_tests;
 mod inspect_commands;
 mod pkg_commands;
+mod rewrite_commands;
+#[cfg(test)]
+mod rewrite_commands_tests;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -33,6 +36,7 @@ use crate::inspect_commands::{
     cmd_size, cmd_targets,
 };
 use crate::pkg_commands::{CheckOpts, cmd_build_pkg, cmd_check_pkg, cmd_pin, cmd_run_pkg};
+use crate::rewrite_commands::{RewriteArgs, cmd_rewrite};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum CliDiagFormat {
@@ -249,6 +253,8 @@ pub(crate) enum Command {
     Explain(ExplainArgs),
     /// Inspect per-function lowered Cranelift IR (`clif`) and native target `vcode`.
     Inspect(InspectArgs),
+    /// Structural `$A..$Z` AST rewrite-by-example with optional proof-backed `--verify-equiv`.
+    Rewrite(RewriteArgs),
     /// Print compiler version metadata.
     Info,
 }
@@ -308,6 +314,7 @@ pub(crate) fn execute(command: Command) -> Result<String> {
         Command::Targets(args) => cmd_targets(args),
         Command::Explain(args) => cmd_explain(args),
         Command::Inspect(args) => cmd_inspect(args),
+        Command::Rewrite(args) => cmd_rewrite(args),
         Command::Info => Ok(format!("zedc {}", env!("CARGO_PKG_VERSION"))),
     }
 }
@@ -374,6 +381,7 @@ pub(crate) fn command_wants_json(command: &Command) -> bool {
         Command::Targets(a) => a.json,
         Command::Explain(a) => a.json,
         Command::Inspect(a) => a.json,
+        Command::Rewrite(a) => a.json,
         Command::Run { .. }
         | Command::Pin { .. }
         | Command::Fmt { .. }
