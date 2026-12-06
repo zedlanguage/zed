@@ -14,6 +14,7 @@ pub mod jit;
 pub mod join_ops;
 #[cfg(test)]
 mod lib_tests;
+pub mod linalg;
 pub mod lld_link;
 pub mod loop_gen;
 mod loop_gen_body;
