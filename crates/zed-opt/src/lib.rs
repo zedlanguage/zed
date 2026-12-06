@@ -30,6 +30,8 @@ pub mod fuse;
 pub mod laws;
 /// Newtonian semiring fixpoint acceleration and selective-superior best-first solvers (`R7-02a/cost-extract`).
 pub mod newton_fix;
+/// Proof-trivialized optimization catalog, safe niche unboxing classifier, and `DdgEdgeRank`/`TraceOrderCert` unlock analyzer (`R7-00/zed-trivial-proofs`).
+pub mod proof_catalog;
 #[cfg(test)]
 mod r3_cov_opt2_tests;
 #[cfg(test)]
@@ -102,6 +104,15 @@ pub use newton_fix::{
     NewtonReport, PolyExpr, PolySystem, PolyTerm, PolyVar, SelectiveSuperiorSemiring, TropicalI64,
     TropicalU64, TropicalWeighted, kleene_star_matrix, solve_kleene_naive, solve_newton,
     solve_selective_superior,
+};
+pub use proof_catalog::{
+    ALL_OPTIMIZATION_UNLOCKS, BoundedLookbackUnlock, CANON_F64_NAN_BITS, DDG_UNLOCK_DIGEST_DOMAIN,
+    DdgUnlockError, DdgUnlockReport, HyperplaneWavefrontUnlock, MAX_NICHED_PTR_ATOMS, NicheContext,
+    NicheKind, NichePlan, OPTIMIZATION_UNLOCK_COUNT, OptimizationUnlockId,
+    PROOF_CATALOG_DIGEST_DOMAIN, ProofUnlockEntry, StaticProofSource, all_passes_backed_by_proofs,
+    all_strategy_eliminated_and_simplified_covered, analyze_ddg_proof_unlocks,
+    analyze_ddg_proof_unlocks_bound, classify_niche_unboxing, has_proof_unlock_for_pass,
+    proof_catalog_digest, unlock_entry, unlocks_for_classical_pass,
 };
 pub use rec_fuse::{
     RecFuseChainSpec, RecFuseConfig, RecFuseError, RecFuseEvalResult, RecFuseEvalStats,
