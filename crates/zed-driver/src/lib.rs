@@ -45,6 +45,7 @@ pub mod prelude;
 mod prelude_scan;
 pub mod remarks;
 mod replay_host;
+pub mod rpc_split;
 pub mod rt_compile_jit;
 pub mod skills;
 pub mod test_runner;
