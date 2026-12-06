@@ -5,11 +5,11 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 14b (6/10 Rings Complete: R0–R5 100% Done! 50/69 Macro Goals, 230/319 Tasks Done; Ring R6 active [R6-00, R6-01a, R6-02a, R6-02b 100% Done; R6-00b dead-branch-facts & callsite-spec Done, par-bool-syntax-check active, spec-dedup unlocked; R6-03 proof-kernel & fptaylor-bounds Done, discharge-ladder/cost-plan/proof-replay unlocked] + Ring R7 early tracks [R7-00/survey-mlir-clif & R7-02a/egraph-core Done, ematch-rules active]; off-DAG cross-review: R0–R3-02h, R3, AND R5 all unanimously converged VERDICT: READY, R4 R7-W1 active!)
+Current wave: Wave 14b (6/10 Rings Complete: R0–R5 100% Done! 50/69 Macro Goals, 231/319 Tasks Done; Ring R6 active [R6-00, R6-01a, R6-02a, R6-02b 100% Done; R6-00b dead-branch-facts & callsite-spec Done, par-bool-syntax-check & spec-dedup active; R6-03 proof-kernel & fptaylor-bounds Done, cost-plan active] + Ring R7 early tracks [R7-00/survey-mlir-clif, R7-02a/egraph-core & ematch-rules Done, cost-extract unlocked]; off-DAG cross-review: R0–R3-02h, R3, AND R5 all unanimously converged VERDICT: READY, R4 R7-W1 certifying!)
 
 ## Status
 
-### Wave 14b Active — `6/10` Rings (`R0`–`R5` 100% Complete), `50/69` Macro Goals, `230/319` Tasks Done (`R6-00`, `R6-01a`, `R6-02a`, `R6-02b` 100% Done; `R0–R3-02h`, `R3`, `R5` Cross-Review Unanimously Converged!)
+### Wave 14b Active — `6/10` Rings (`R0`–`R5` 100% Complete), `50/69` Macro Goals, `231/319` Tasks Done (`R6-00`, `R6-01a`, `R6-02a`, `R6-02b` 100% Done; `R0–R3-02h`, `R3`, `R5` Cross-Review Unanimously Converged!)
 
 - **Rings `R0`–`R3` (`37/63` macro goals) + Ring-`R4` foundations (`R4-01a/gen-ast`, `R4-02a/mu-types`) sealed and pushed (`f483117a2`, `b9cd12ec4` — full 22-crate workspace + `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
   - **`R3-03a1` (`fold-rt`, `2d3c1e281`) Done:** canonical balanced-tree and compensated float fold planner/runtime in `crates/zed-opt`.
@@ -395,7 +395,7 @@ Current wave: Wave 14b (6/10 Rings Complete: R0–R5 100% Done! 50/69 Macro Goal
 | R7-03a | proc-isolate | Process-isolated foreign library boundary (isolate: true) turning foreign crashes into failure values | foreign-call | `crates/zed-rt/src/ffi_isolate.rs` |
 | R7-03a | ffi-audit | C11 static_assert layout tests, Sealed Object Boundary and .note.zed.native closure checks, read-only DLPack v1.0 round-trips with live_objects() == 0, O(N) shared-DAG scaling, and ASan/UBSan interop suite | dag-export, proc-isolate | `crates/zed-driver/tests/r7_ffi.rs` |
 | R7-02a | egraph-core | Done: Flat-arena e-class/e-node congruence closure reusing zed-ds UnionFind with canonical sorted AC multisets, lossless deferred rebuild, Tarjan SCC + local WL BLAKE3 canonical hashing, @cryptosafe secret-bit invariance, and O(1) ProofForest recording | none | `crates/zed-opt/src/egraph/core.rs`, `crates/zed-opt/src/egraph/` |
-| R7-02a | ematch-rules | Pattern compiler and deterministic rule scheduler over algebraic and proof-enabled laws | egraph-core | `crates/zed-opt/src/egraph/rules.rs`, `crates/zed-opt/src/egraph/ematch.rs` |
+| R7-02a | ematch-rules | Done: Compiled flat-arena bytecode e-matcher (anti-DoS tree-size cap, non-linear CheckEq, bounded AC matching), static weak term-acyclicity checker (unconditional ancestor edges + Tarjan SCC), 19-rule algebraic/proof-gated catalog, deterministic backoff saturation with monotone upward float/Wipe taint propagation & secret-guard protection, 98.62% R / 100.00% F / 99.33% L coverage, and pinned PMU scaling | egraph-core | `crates/zed-opt/src/egraph/rules.rs`, `crates/zed-opt/src/egraph/ematch.rs`, `crates/zed-opt/src/egraph/` |
 | R7-02a | cost-extract | Cost-guided acyclic e-graph extraction and Newton fixpoint acceleration | ematch-rules | `crates/zed-opt/src/egraph/extract.rs`, `crates/zed-opt/src/newton_fix.rs` |
 | R7-02a | egraph-cert | Compact union-explanation proof certificate emitter and independent zed-verify replay checker verifying TraceOrderCert exact-version and trace-acyclicity preservation under rewrite | cost-extract | `crates/zed-opt/src/egraph/cert.rs`, `crates/zed-verify/src/egraph_verify.rs` |
 | R7-02a | egraph-scale | Multi-spelling ZIR convergence tests and strict 1x-vs-8x e-graph saturation scaling suite | egraph-cert | `crates/zed-opt/tests/egraph_scaling.rs` |

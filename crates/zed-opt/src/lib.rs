@@ -59,9 +59,15 @@ pub use converge::{
     optimize_r4_converged, verify_converge_cert,
 };
 pub use egraph::{
-    CanonicalDigests, ConstLattice, EAcOp, EBinOp, EClassId, EGRAPH_HASH_DOMAIN, EGraph,
-    EGraphError, EGraphLimits, ENode, ENodeId, EUnaryOp, MergeReason, ProofEdge, ProofEdgeId,
-    ProofStep, RebuildStats, RewriteSafety, SecretViolationKind, compute_canonical_digests,
+    AcyclicityReport, BackoffScheduler, CanonicalDigests, ConstLattice, ConstPat,
+    DEFAULT_MAX_PAT_NODES, EAcOp, EBinOp, EClassId, EGRAPH_HASH_DOMAIN, EGraph, EGraphError,
+    EGraphIndex, EGraphLimits, EGraphRewriteRule, ENode, ENodeId, EPat, EPatBuilder, EPatNode,
+    EUnaryOp, EmatchConfig, EmatchError, EmatchHit, EmatchInst, EmatchProgram, MergeReason, OpSym,
+    PatId, PatVar, PositionKey, ProofEdge, ProofEdgeId, ProofLawFlag, ProofLawSet, ProofStep,
+    RebuildStats, RewriteSafety, RuleAdmissionError, RuleGuard, SaturationError, SaturationReport,
+    SaturationStopReason, SchedulerConfig, SecretViolationKind, check_weak_term_acyclicity,
+    compute_canonical_digests, distributive_rule, run_ematch, run_ematch_indexed,
+    standard_algebraic_rules,
 };
 pub use fold_plan::{
     AccumulatorSide, AlgebraicProps, Determinism, FoldCarrier, FoldIdentity, FoldPlan,

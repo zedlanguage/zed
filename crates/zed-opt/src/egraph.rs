@@ -19,25 +19,53 @@
 
 #![forbid(unsafe_code)]
 
+/// Static weak term-acyclicity and non-growing rule-set admission check.
+pub mod acyclicity;
 /// Monotone e-class analysis lattice and `@cryptosafe` secret-bit guards.
 pub mod analysis;
 /// Flat-arena [`EGraph`] arena, hashconsing, queries, and AC flattening.
 pub mod core;
+/// Compiled bytecode pattern e-matcher with iterative explicit-stack VM.
+pub mod ematch;
+mod ematch_vm;
+mod fold;
 /// Framed BLAKE3 content-addressed canonical class and graph digests.
 pub mod hash;
 /// E-graph arena identifiers, canonical e-nodes, limits, and errors.
 pub mod node;
+/// Validated flat-arena pattern AST (`EPat`) and iterative RHS instantiation.
+pub mod pat;
 /// Flat spanning-forest proof edge log and iterative equivalence explanation.
 pub mod proof;
 /// Strictly iterative `O(n log n)` union and deferred congruence closure.
 pub mod rebuild;
+/// Algebraic and proof-enabled rewrite rules with `@cryptosafe` / IEEE guards.
+pub mod rules;
+mod rules_catalog;
+/// Deterministic backoff equality-saturation scheduler.
+pub mod scheduler;
 
+pub use acyclicity::{
+    AcyclicityReport, OpSym, PositionKey, RuleAdmissionError, check_weak_term_acyclicity,
+};
 pub use analysis::{ConstLattice, MergeReason, RewriteSafety};
 pub use core::EGraph;
+pub use ematch::{
+    ConstPat, EGraphIndex, EmatchConfig, EmatchHit, EmatchInst, EmatchProgram, run_ematch,
+    run_ematch_indexed,
+};
 pub use hash::{CanonicalDigests, EGRAPH_HASH_DOMAIN, compute_canonical_digests};
 pub use node::{
     EAcOp, EBinOp, EClassId, EGraphError, EGraphLimits, ENode, ENodeId, EUnaryOp,
     SecretViolationKind,
 };
+pub use pat::{DEFAULT_MAX_PAT_NODES, EPat, EPatBuilder, EPatNode, EmatchError, PatId, PatVar};
 pub use proof::{ProofEdge, ProofEdgeId, ProofStep};
 pub use rebuild::RebuildStats;
+pub use rules::{
+    EGraphRewriteRule, ProofLawFlag, ProofLawSet, RuleGuard, distributive_rule,
+    standard_algebraic_rules,
+};
+pub use scheduler::{
+    BackoffScheduler, SaturationError, SaturationReport, SaturationStopReason, SchedulerConfig,
+};
