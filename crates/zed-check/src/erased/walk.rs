@@ -12,20 +12,22 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, AstArena, BoundaryItem, DeclId, Expr, ExprId, IndexKey, Param, PatId, PushTarget, StmtId,
+    Annot, AstArena, BoundaryItem, CallArg, DeclId, ExprId, IndexKey, Param, PatId, PushTarget,
+    RecordField, StmtId,
 };
 
 use super::model::{ErasedRefusal, SpecContext};
-use super::purity::is_builtin_impure_name;
 pub(super) use super::recv::{
     RecvKind, infer_receiver_kind, infer_receiver_struct, resolve_index_kinds, resolve_type_kind,
     step_pat,
 };
 use super::walk_step::{step_expr, step_nested_decl, step_stmt};
+use super::{is_builtin_impure_name, supplied_struct_fields};
 
 pub(super) use self::call_purity::{
-    body_spec_context, check_impure_name_use, push_annot_tasks, push_call_arg, push_scoped_params,
-    step_bind_targets, step_call, step_method_call, step_record_fields,
+    audit_struct_defaults, body_spec_context, check_empty_struct_default, check_impure_name_use,
+    push_annot_tasks, push_call_arg, push_expr_with_target, push_scoped_params, step_bind_targets,
+    step_call, step_method_call, step_record_fields,
 };
 pub(super) use self::origin::{
     CallableOrigin, expr_callable_origin, nested_decl_origin, param_origin,
@@ -50,6 +52,10 @@ pub(super) struct ErasedIndex {
     pub(super) impure_nested_decls: FastHashSet<DeclId>,
     pub(super) expr_captured_vars: FastHashMap<ExprId, Vec<SymId>>,
     pub(super) decl_captured_vars: FastHashMap<DeclId, Vec<SymId>>,
+    pub(super) struct_field_order: FastHashMap<SymId, Vec<SymId>>,
+    pub(super) impure_struct_defaults: FastHashMap<SymId, FastHashSet<SymId>>,
+    pub(super) struct_declared_fields: FastHashSet<(SymId, SymId)>,
+    pub(super) arrow_fields: FastHashSet<(SymId, SymId)>,
 }
 
 impl ErasedIndex {
@@ -86,6 +92,43 @@ impl ErasedIndex {
         }
         !self.user_top_free_names.contains(&sym) && is_builtin_impure_name(interner, sym)
     }
+
+    /// Returns the first field name on `struct_sym` whose default expression is
+    /// impure and is NOT explicitly supplied by `args` (canonical named-before-positional).
+    pub(super) fn first_unsupplied_impure_default(
+        &self,
+        struct_sym: SymId,
+        args: &[CallArg],
+    ) -> Option<SymId> {
+        let impure = self.impure_struct_defaults.get(&struct_sym)?;
+        let order = self
+            .struct_field_order
+            .get(&struct_sym)
+            .map_or(&[][..], Vec::as_slice);
+        let supplied = supplied_struct_fields(order, args);
+        order
+            .iter()
+            .copied()
+            .find(|f| impure.contains(f) && !supplied.contains(f))
+    }
+
+    /// Returns the first field name on `struct_sym` whose default expression is
+    /// impure and is omitted from record literal `fields`.
+    pub(super) fn first_omitted_record_impure_default(
+        &self,
+        struct_sym: SymId,
+        fields: &[RecordField],
+    ) -> Option<SymId> {
+        let impure = self.impure_struct_defaults.get(&struct_sym)?;
+        let order = self
+            .struct_field_order
+            .get(&struct_sym)
+            .map_or(&[][..], Vec::as_slice);
+        order
+            .iter()
+            .copied()
+            .find(|f| impure.contains(f) && !fields.iter().any(|rf| rf.name == *f))
+    }
 }
 
 /// Mutable state threaded through the explicit-stack AST walk.
@@ -106,6 +149,7 @@ pub(super) struct WalkState<'a> {
     pub(super) origin_cache: FastHashMap<ExprId, (u64, CallableOrigin)>,
     pub(super) ret_origin_cache: FastHashMap<ExprId, (u64, CallableOrigin)>,
     pub(super) fn_ctx: SpecContext,
+    pub(super) fn_ret_struct: Option<SymId>,
     pub(super) this_struct: Option<SymId>,
     pub(super) spec_reads_verified: usize,
     pub(super) refusals: &'a mut Vec<ErasedRefusal>,
@@ -136,6 +180,7 @@ impl<'a> WalkState<'a> {
             origin_cache: FastHashMap::default(),
             ret_origin_cache: FastHashMap::default(),
             fn_ctx: SpecContext::Runtime,
+            fn_ret_struct: None,
             this_struct: None,
             spec_reads_verified,
             refusals,
@@ -241,7 +286,7 @@ impl<'a> WalkState<'a> {
 
 pub(super) enum WalkTask {
     Expr(ExprId, SpecContext),
-    Record(ExprId, SpecContext, Option<SymId>),
+    TargetExpr(ExprId, SpecContext, SymId),
     Stmt(StmtId, SpecContext),
     Pat(PatId, SpecContext, Option<RecvKind>),
     Decl(DeclId, SpecContext),
@@ -249,7 +294,7 @@ pub(super) enum WalkTask {
     BindForElem(SymId, ExprId),
     EnterScope,
     PopScope,
-    SetFnCtx(SpecContext),
+    SetFnCtx(SpecContext, Option<SymId>),
 }
 
 pub(super) fn walk_expr(state: &mut WalkState<'_>, root: ExprId, ctx: SpecContext) {
@@ -262,12 +307,8 @@ pub(super) fn walk_expr_with_target(
     ctx: SpecContext,
     target_struct: Option<SymId>,
 ) {
-    let task = if matches!(state.ast.expr(root), Some(Expr::Record(_))) {
-        WalkTask::Record(root, ctx, target_struct)
-    } else {
-        WalkTask::Expr(root, ctx)
-    };
-    let mut stack = vec![task];
+    let mut stack = Vec::new();
+    push_expr_with_target(&mut stack, root, ctx, target_struct);
     run_worklist(state, &mut stack);
 }
 
@@ -284,7 +325,14 @@ pub(super) fn walk_tasks(state: &mut WalkState<'_>, mut stack: Vec<WalkTask>) {
 pub(super) fn walk_param_defaults(state: &mut WalkState<'_>, params: &[Param], ctx: SpecContext) {
     for p in params {
         if let Some(def) = p.default {
-            walk_expr(state, def, ctx);
+            let tgt = match p
+                .ty
+                .and_then(|t| resolve_type_kind(state.ast, state.index, t))
+            {
+                Some(RecvKind::Struct(s)) => Some(s),
+                _ => None,
+            };
+            walk_expr_with_target(state, def, ctx, tgt);
         }
     }
 }
@@ -360,11 +408,9 @@ pub(super) fn push_push_stmt_tasks(
 fn run_worklist(state: &mut WalkState<'_>, stack: &mut Vec<WalkTask>) {
     while let Some(task) = stack.pop() {
         match task {
-            WalkTask::Expr(id, ctx) => step_expr(state, stack, id, ctx),
-            WalkTask::Record(id, ctx, target) => {
-                if let Some(Expr::Record(fields)) = state.ast.expr(id) {
-                    step_record_fields(state, stack, fields, ctx, target);
-                }
+            WalkTask::Expr(id, ctx) => step_expr(state, stack, id, ctx, None),
+            WalkTask::TargetExpr(id, ctx, target) => {
+                step_expr(state, stack, id, ctx, Some(target));
             }
             WalkTask::Stmt(id, ctx) => step_stmt(state, stack, id, ctx),
             WalkTask::Pat(id, ctx, recv_kind) => step_pat(state, stack, id, ctx, recv_kind),
@@ -382,7 +428,10 @@ fn run_worklist(state: &mut WalkState<'_>, stack: &mut Vec<WalkTask>) {
             }
             WalkTask::EnterScope => state.enter_scope(),
             WalkTask::PopScope => state.pop_scope(),
-            WalkTask::SetFnCtx(fc) => state.fn_ctx = fc,
+            WalkTask::SetFnCtx(fc, ret_s) => {
+                state.fn_ctx = fc;
+                state.fn_ret_struct = ret_s;
+            }
         }
     }
 }

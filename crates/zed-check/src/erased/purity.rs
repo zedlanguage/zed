@@ -13,13 +13,16 @@ mod scan;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::{
-    AstArena, BindTarget, BoundaryItem, Decl, DeclId, ExprId, IndexKey, Param, PatId, PushTarget,
-    StmtId,
+    AstArena, BindTarget, CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, PatId, PushTarget,
+    StmtId, StructField, Type, TypeId,
 };
 
-use crate::effects::is_builtin_write_sink_name;
+use super::{is_builtin_impure_name, supplied_struct_fields};
 
-use self::scan::{step_scan_expr, step_scan_pat, step_scan_stmt};
+use self::scan::{
+    collect_top_meta, push_fn_scan_tasks, push_indexed_def_tasks, step_scan_expr, step_scan_pat,
+    step_scan_stmt,
+};
 
 /// Unit-wide purity and captured-variable index produced in a single `O(V + E)` pass.
 #[derive(Default)]
@@ -30,6 +33,8 @@ pub(super) struct PuritySummary {
     pub(super) impure_nested_decls: FastHashSet<DeclId>,
     pub(super) expr_captured_vars: FastHashMap<ExprId, Vec<SymId>>,
     pub(super) decl_captured_vars: FastHashMap<DeclId, Vec<SymId>>,
+    pub(super) struct_field_order: FastHashMap<SymId, Vec<SymId>>,
+    pub(super) impure_struct_defaults: FastHashMap<SymId, FastHashSet<SymId>>,
 }
 
 #[derive(Clone, Copy)]
@@ -37,56 +42,30 @@ enum OwnerRef {
     Top(SymId),
     Lambda(ExprId),
     NestedDecl(DeclId),
+    StructDefault(SymId, SymId),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum WorkKey {
+    Top(SymId),
+    StructDefault(SymId, SymId),
 }
 
 struct ActiveFrame {
     owners: Vec<OwnerRef>,
     bind_depth: usize,
+    ret_ty: Option<TypeId>,
 }
 
 enum ScanTask {
     Expr(ExprId),
+    CheckStructLit(TypeId, ExprId),
     Stmt(StmtId),
     Pat(PatId),
     BindLocal(SymId),
     EnterScope,
     PopScope,
     PopFrame,
-}
-
-/// Returns `true` iff `sym` names an external-effect built-in (`readsExternal`
-/// or `writesExternal`) forbidden inside `@erased` specification expressions.
-pub(super) fn is_builtin_impure_name(interner: &Interner, sym: SymId) -> bool {
-    let name = interner.resolve(sym).unwrap_or("");
-    if is_builtin_write_sink_name(name) {
-        return true;
-    }
-    matches!(
-        name,
-        "readPort"
-            | "writePort"
-            | "send"
-            | "recv"
-            | "randomBytes"
-            | "rand"
-            | "random"
-            | "envVar"
-            | "getEnv"
-            | "now"
-            | "wallTime"
-            | "systemZone"
-            | "clock"
-            | "monoTime"
-            | "instant"
-            | "readFile"
-            | "readDir"
-            | "storeRead"
-            | "storeGet"
-            | "spawn"
-            | "run"
-            | "connect"
-            | "listen"
-    )
 }
 
 fn is_primed_loop_push(target: &PushTarget, interner: &Interner) -> bool {
@@ -104,9 +83,11 @@ struct PurityScanner<'a> {
     interner: &'a Interner,
     user_top_free_names: &'a FastHashSet<SymId>,
     user_top_all_names: &'a FastHashSet<SymId>,
+    struct_default_fields: &'a FastHashMap<SymId, Vec<SymId>>,
+    type_aliases: &'a FastHashMap<SymId, TypeId>,
     summary: PuritySummary,
-    callers_of: FastHashMap<SymId, Vec<OwnerRef>>,
-    worklist: Vec<SymId>,
+    callers_of: FastHashMap<WorkKey, Vec<OwnerRef>>,
+    worklist: Vec<WorkKey>,
     frames: Vec<ActiveFrame>,
     local_depth: FastHashMap<SymId, usize>,
     undo: Vec<(SymId, Option<usize>)>,
@@ -144,28 +125,141 @@ impl PurityScanner<'_> {
         self.undo.push((sym, prev));
     }
 
-    fn mark_active_impure(&mut self) {
-        for frame in &self.frames {
-            for &owner in &frame.owners {
-                match owner {
-                    OwnerRef::Top(sym) => {
-                        if self.summary.impure_callables.insert(sym) {
-                            self.worklist.push(sym);
-                        }
-                    }
-                    OwnerRef::Lambda(eid) => {
-                        self.summary.impure_exprs.insert(eid);
-                    }
-                    OwnerRef::NestedDecl(did) => {
-                        self.summary.impure_nested_decls.insert(did);
-                    }
+    fn mark_owner_impure(&mut self, owner: OwnerRef) {
+        match owner {
+            OwnerRef::Top(sym) => {
+                if self.summary.impure_callables.insert(sym) {
+                    self.worklist.push(WorkKey::Top(sym));
+                }
+            }
+            OwnerRef::Lambda(eid) => {
+                self.summary.impure_exprs.insert(eid);
+            }
+            OwnerRef::NestedDecl(did) => {
+                self.summary.impure_nested_decls.insert(did);
+            }
+            OwnerRef::StructDefault(s, f) => {
+                if self
+                    .summary
+                    .impure_struct_defaults
+                    .entry(s)
+                    .or_default()
+                    .insert(f)
+                {
+                    self.worklist.push(WorkKey::StructDefault(s, f));
                 }
             }
         }
     }
 
+    fn mark_active_impure(&mut self) {
+        let owners: Vec<OwnerRef> = self
+            .frames
+            .iter()
+            .flat_map(|f| f.owners.iter().copied())
+            .collect();
+        for owner in owners {
+            self.mark_owner_impure(owner);
+        }
+    }
+
+    fn record_omitted_struct_defaults(&mut self, struct_sym: SymId, supplied: &FastHashSet<SymId>) {
+        let Some(def_fields) = self.struct_default_fields.get(&struct_sym) else {
+            return;
+        };
+        for &fname in def_fields {
+            if !supplied.contains(&fname) {
+                let entry = self
+                    .callers_of
+                    .entry(WorkKey::StructDefault(struct_sym, fname))
+                    .or_default();
+                for frame in &self.frames {
+                    entry.extend(frame.owners.iter().copied());
+                }
+            }
+        }
+    }
+
+    fn record_struct_ctor_call(&mut self, struct_sym: SymId, args: &[CallArg]) {
+        if self.local_depth.contains_key(&struct_sym)
+            || !self.struct_default_fields.contains_key(&struct_sym)
+        {
+            return;
+        }
+        let order = self
+            .summary
+            .struct_field_order
+            .get(&struct_sym)
+            .map_or(&[][..], Vec::as_slice);
+        let supplied = supplied_struct_fields(order, args);
+        self.record_omitted_struct_defaults(struct_sym, &supplied);
+    }
+
+    fn resolve_struct_type(&self, mut tid: TypeId) -> Option<SymId> {
+        for _ in 0..32 {
+            let sym = match self.ast.ty(tid)? {
+                Type::Name(path) | Type::Apply { path, .. } => *path.last()?,
+                _ => return None,
+            };
+            if self.struct_default_fields.contains_key(&sym) {
+                return Some(sym);
+            }
+            tid = *self.type_aliases.get(&sym)?;
+        }
+        None
+    }
+
+    fn record_struct_record_lit(&mut self, ty: TypeId, value: ExprId) {
+        let Some(struct_sym) = self.resolve_struct_type(ty) else {
+            return;
+        };
+        let empty = FastHashSet::default();
+        let mut pending = vec![value];
+        while let Some(cur) = pending.pop() {
+            match self.ast.expr(cur) {
+                Some(Expr::Record(fields)) => {
+                    let supplied: FastHashSet<SymId> = fields.iter().map(|f| f.name).collect();
+                    self.record_omitted_struct_defaults(struct_sym, &supplied);
+                }
+                Some(Expr::Display(DisplayExpr::Empty)) => {
+                    self.record_omitted_struct_defaults(struct_sym, &empty);
+                }
+                Some(Expr::Block { stmts, tail }) => {
+                    if let Some(t) = tail {
+                        pending.push(*t);
+                    } else if stmts.is_empty() {
+                        self.record_omitted_struct_defaults(struct_sym, &empty);
+                    }
+                }
+                Some(Expr::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                }) => {
+                    pending.push(*then_branch);
+                    if let Some(el) = else_branch {
+                        pending.push(*el);
+                    }
+                }
+                Some(Expr::Match { arms, .. }) => {
+                    for arm in arms {
+                        pending.push(arm.body);
+                    }
+                }
+                Some(Expr::Else { expr, arms }) => {
+                    pending.push(*expr);
+                    for arm in arms {
+                        pending.push(arm.body);
+                    }
+                }
+                Some(Expr::Annotated { expr, .. }) => pending.push(*expr),
+                _ => {}
+            }
+        }
+    }
+
     fn record_symbol_ref(&mut self, sym: SymId, allow_local_shadow: bool) {
-        if allow_local_shadow && let Some(&depth) = self.local_depth.get(&sym) {
+        if let Some(&depth) = self.local_depth.get(&sym) {
             for frame in &self.frames {
                 if depth < frame.bind_depth {
                     for &owner in &frame.owners {
@@ -184,60 +278,25 @@ impl PurityScanner<'_> {
                                     .or_default()
                                     .push(sym);
                             }
-                            OwnerRef::Top(_) => {}
+                            OwnerRef::Top(_) | OwnerRef::StructDefault(_, _) => {}
                         }
                     }
                 }
             }
-            return;
+            if allow_local_shadow {
+                return;
+            }
         }
         if !self.user_top_free_names.contains(&sym) && is_builtin_impure_name(self.interner, sym) {
             self.mark_active_impure();
         }
         if self.user_top_all_names.contains(&sym) {
-            let entry = self.callers_of.entry(sym).or_default();
+            let entry = self.callers_of.entry(WorkKey::Top(sym)).or_default();
             for frame in &self.frames {
                 entry.extend(frame.owners.iter().copied());
             }
         }
     }
-}
-
-fn collect_top_name_sets(
-    ast: &AstArena,
-    top_decls: &[DeclId],
-) -> (FastHashSet<SymId>, FastHashSet<SymId>) {
-    let mut free_names = FastHashSet::default();
-    let mut all_names = FastHashSet::default();
-    for &raw_id in top_decls {
-        let mut cur = raw_id;
-        while let Some(Decl::Annotated { decl, .. }) = ast.decl(cur) {
-            cur = *decl;
-        }
-        match ast.decl(cur) {
-            Some(
-                Decl::Function { name, .. }
-                | Decl::IndexedDef { name, .. }
-                | Decl::Struct { name, .. },
-            ) => {
-                free_names.insert(*name);
-                all_names.insert(*name);
-            }
-            Some(Decl::Method { name, .. }) => {
-                all_names.insert(*name);
-            }
-            Some(Decl::Bind { targets, .. }) => {
-                for t in targets {
-                    if let BindTarget::Name(sym) = t {
-                        free_names.insert(*sym);
-                        all_names.insert(*sym);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    (free_names, all_names)
 }
 
 /// Computes the lexically scoped unit-wide [`PuritySummary`] in `O(V + E)` time.
@@ -246,14 +305,17 @@ pub(super) fn analyze_unit_purity(
     top_decls: &[DeclId],
     interner: &Interner,
 ) -> PuritySummary {
-    let (user_top_free_names, user_top_all_names) = collect_top_name_sets(ast, top_decls);
+    let meta = collect_top_meta(ast, top_decls);
     let mut scanner = PurityScanner {
         ast,
         interner,
-        user_top_free_names: &user_top_free_names,
-        user_top_all_names: &user_top_all_names,
+        user_top_free_names: &meta.free_names,
+        user_top_all_names: &meta.all_names,
+        struct_default_fields: &meta.struct_default_fields,
+        type_aliases: &meta.type_aliases,
         summary: PuritySummary {
-            user_top_free_names: user_top_free_names.clone(),
+            user_top_free_names: meta.free_names.clone(),
+            struct_field_order: meta.struct_field_order,
             ..PuritySummary::default()
         },
         callers_of: FastHashMap::default(),
@@ -272,23 +334,11 @@ pub(super) fn analyze_unit_purity(
     }
 
     while let Some(callee) = scanner.worklist.pop() {
-        let Some(callers) = scanner.callers_of.get(&callee) else {
+        let Some(callers) = scanner.callers_of.get(&callee).cloned() else {
             continue;
         };
-        for &owner in callers {
-            match owner {
-                OwnerRef::Top(sym) => {
-                    if scanner.summary.impure_callables.insert(sym) {
-                        scanner.worklist.push(sym);
-                    }
-                }
-                OwnerRef::Lambda(eid) => {
-                    scanner.summary.impure_exprs.insert(eid);
-                }
-                OwnerRef::NestedDecl(did) => {
-                    scanner.summary.impure_nested_decls.insert(did);
-                }
-            }
+        for owner in callers {
+            scanner.mark_owner_impure(owner);
         }
     }
     scanner.summary
@@ -306,26 +356,46 @@ fn scan_top_decl(
     let Some(decl) = scanner.ast.decl(cur) else {
         return;
     };
+    if let Decl::Struct { name, fields, .. } = decl {
+        scan_struct_defaults(scanner, *name, fields, stack, kids);
+        return;
+    }
     stack.clear();
-    let owners: Vec<OwnerRef> = match decl {
+    let (owners, frame_ret_ty): (Vec<OwnerRef>, Option<TypeId>) = match decl {
         Decl::Function {
-            name, params, body, ..
+            name,
+            params,
+            ret_ty,
+            body,
+            ..
         }
         | Decl::Method {
-            name, params, body, ..
+            name,
+            params,
+            ret_ty,
+            body,
+            ..
         } => {
-            push_fn_scan_tasks(stack, params, *body);
-            vec![OwnerRef::Top(*name)]
+            push_fn_scan_tasks(stack, params, *ret_ty, *body);
+            (vec![OwnerRef::Top(*name)], *ret_ty)
         }
-        Decl::Bind { targets, value, .. } => {
+        Decl::Bind {
+            targets, ty, value, ..
+        } => {
+            if let Some(t) = *ty {
+                stack.push(ScanTask::CheckStructLit(t, *value));
+            }
             stack.push(ScanTask::Expr(*value));
-            targets
-                .iter()
-                .filter_map(|t| match t {
-                    BindTarget::Name(s) => Some(OwnerRef::Top(*s)),
-                    _ => None,
-                })
-                .collect()
+            (
+                targets
+                    .iter()
+                    .filter_map(|t| match t {
+                        BindTarget::Name(s) => Some(OwnerRef::Top(*s)),
+                        _ => None,
+                    })
+                    .collect(),
+                None,
+            )
         }
         Decl::IndexedDef {
             name,
@@ -335,7 +405,7 @@ fn scan_top_decl(
             ..
         } => {
             push_indexed_def_tasks(stack, keys, *value, boundaries);
-            vec![OwnerRef::Top(*name)]
+            (vec![OwnerRef::Top(*name)], None)
         }
         _ => return,
     };
@@ -346,46 +416,40 @@ fn scan_top_decl(
     scanner.frames.push(ActiveFrame {
         owners,
         bind_depth: 0,
+        ret_ty: frame_ret_ty,
     });
     run_scan(scanner, stack, kids);
     scanner.frames.clear();
 }
 
-fn push_fn_scan_tasks(stack: &mut Vec<ScanTask>, params: &[Param], body: ExprId) {
-    stack.push(ScanTask::PopScope);
-    stack.push(ScanTask::Expr(body));
-    for p in params {
-        stack.push(ScanTask::BindLocal(p.name));
-    }
-    stack.push(ScanTask::EnterScope);
-    for p in params {
-        if let Some(def) = p.default {
-            stack.push(ScanTask::Expr(def));
-        }
-    }
-}
-
-fn push_index_key_tasks(stack: &mut Vec<ScanTask>, keys: &[IndexKey]) {
-    for k in keys {
-        match *k {
-            IndexKey::Bound { iter, .. } => stack.push(ScanTask::Expr(iter)),
-            IndexKey::Expr { expr, .. } => stack.push(ScanTask::Expr(expr)),
-        }
-    }
-}
-
-fn push_indexed_def_tasks(
+fn scan_struct_defaults(
+    scanner: &mut PurityScanner<'_>,
+    struct_name: SymId,
+    fields: &[StructField],
     stack: &mut Vec<ScanTask>,
-    keys: &[IndexKey],
-    value: ExprId,
-    boundaries: &[BoundaryItem],
+    kids: &mut Vec<ExprId>,
 ) {
-    for b in boundaries {
-        push_index_key_tasks(stack, &b.keys);
-        stack.push(ScanTask::Expr(b.value));
+    for f in fields {
+        if let StructField::Typed {
+            name: fname,
+            ty,
+            default: Some(def_expr),
+            ..
+        } = f
+        {
+            stack.clear();
+            stack.push(ScanTask::CheckStructLit(*ty, *def_expr));
+            stack.push(ScanTask::Expr(*def_expr));
+            scanner.frames.clear();
+            scanner.frames.push(ActiveFrame {
+                owners: vec![OwnerRef::StructDefault(struct_name, *fname)],
+                bind_depth: 0,
+                ret_ty: None,
+            });
+            run_scan(scanner, stack, kids);
+            scanner.frames.clear();
+        }
     }
-    push_index_key_tasks(stack, keys);
-    stack.push(ScanTask::Expr(value));
 }
 
 fn run_scan(scanner: &mut PurityScanner<'_>, stack: &mut Vec<ScanTask>, kids: &mut Vec<ExprId>) {
@@ -400,6 +464,7 @@ fn run_scan(scanner: &mut PurityScanner<'_>, stack: &mut Vec<ScanTask>, kids: &m
             ScanTask::Pat(pid) => step_scan_pat(scanner, pid, stack),
             ScanTask::Stmt(sid) => step_scan_stmt(scanner, sid, stack, kids),
             ScanTask::Expr(eid) => step_scan_expr(scanner, eid, stack, kids),
+            ScanTask::CheckStructLit(ty, eid) => scanner.record_struct_record_lit(ty, eid),
         }
     }
 }

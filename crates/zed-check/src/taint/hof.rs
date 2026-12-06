@@ -289,12 +289,14 @@ impl TaintBuilder<'_> {
         }
         self.apply_resolved_callees(
             &targets,
+            None,
             &synth_args,
             &arg_vals,
             0,
             Span::synthetic(),
             in_cs,
             summaries,
+            expr_vals,
             violations,
         )
     }
@@ -304,6 +306,15 @@ impl TaintBuilder<'_> {
             let Some(v) = arg.value else {
                 continue;
             };
+            if let Some(sink_name) = self.lookup_sink_for_callee(v, false) {
+                return (
+                    Some(idx),
+                    Some(HofCallback::Sink {
+                        name: sink_name,
+                        span: arg.span,
+                    }),
+                );
+            }
             if let Some(Expr::Lambda { .. }) = self.ast.expr(v)
                 && let Some(&lnid) = self.node_idx.get(&TaintNodeKey::Lambda(v))
             {
@@ -343,15 +354,6 @@ impl TaintBuilder<'_> {
                         }),
                     );
                 }
-            }
-            if let Some(sink_name) = self.lookup_sink_for_callee(v, false) {
-                return (
-                    Some(idx),
-                    Some(HofCallback::Sink {
-                        name: sink_name,
-                        span: arg.span,
-                    }),
-                );
             }
         }
         (None, None)

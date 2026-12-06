@@ -5,12 +5,15 @@
 
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
-use zed_syntax::ast::{Annot, BindTarget, CallArg, Expr, ExprId, Param, RecordField, TypeId};
+use zed_syntax::ast::{
+    Annot, BindTarget, CallArg, Expr, ExprId, Param, RecordField, StructField, TypeId,
+};
 
 use super::super::model::{ErasedRefusal, SpecContext};
 use super::origin::{CallableOrigin, expr_callable_origin, param_origin, type_contains_arrow};
 use super::{
-    RecvKind, WalkState, WalkTask, check_item_read, infer_receiver_kind, resolve_type_kind, sym_str,
+    RecvKind, WalkState, WalkTask, check_item_read, infer_receiver_kind, resolve_type_kind,
+    sym_str, walk_expr_with_target,
 };
 
 /// Checks a non-callee `Expr::Name(sym)` reference for impure callable escape.
@@ -57,6 +60,19 @@ pub(in super::super) fn step_call(
             let ctor_struct = (!state.var_structs.contains_key(sym)
                 && state.index.struct_names.contains(sym))
             .then_some(*sym);
+            if ctx.requires_pure_expr()
+                && let Some(s) = ctor_struct
+                && let Some(fname) = state.index.first_unsupplied_impure_default(s, args)
+            {
+                state.refusals.push(ErasedRefusal::ImpureExpr {
+                    span,
+                    construct: format!(
+                        "struct `{}` impure default for `{}`",
+                        sym_str(state.interner, s),
+                        sym_str(state.interner, fname)
+                    ),
+                });
+            }
             for arg in args {
                 let arg_ctx = match (ctor_struct, arg.label) {
                     (Some(s), Some(field)) if state.index.erased_fields.contains(&(s, field)) => {
@@ -95,7 +111,7 @@ fn step_iife_call(
     args: &[CallArg],
     ctx: SpecContext,
 ) {
-    stack.push(WalkTask::SetFnCtx(state.fn_ctx));
+    stack.push(WalkTask::SetFnCtx(state.fn_ctx, state.fn_ret_struct));
     stack.push(WalkTask::PopScope);
     stack.push(WalkTask::Expr(body, ctx));
     for (idx, p) in params.iter().enumerate() {
@@ -121,10 +137,17 @@ fn step_iife_call(
         stack.push(WalkTask::BindLocal(p.name, p_kind, false, origin));
     }
     stack.push(WalkTask::EnterScope);
-    stack.push(WalkTask::SetFnCtx(ctx));
+    stack.push(WalkTask::SetFnCtx(ctx, None));
     for p in params {
         if let Some(def) = p.default {
-            stack.push(WalkTask::Expr(def, ctx));
+            let p_struct = match p
+                .ty
+                .and_then(|t| resolve_type_kind(state.ast, state.index, t))
+            {
+                Some(RecvKind::Struct(s)) => Some(s),
+                _ => None,
+            };
+            push_expr_with_target(stack, def, ctx, p_struct);
         }
     }
     for arg in args {
@@ -278,9 +301,23 @@ pub(in super::super) fn step_record_fields(
     state: &mut WalkState<'_>,
     stack: &mut Vec<WalkTask>,
     fields: &[RecordField],
+    span: Span,
     ctx: SpecContext,
     target_struct: Option<SymId>,
 ) {
+    if ctx.requires_pure_expr()
+        && let Some(s) = target_struct
+        && let Some(fname) = state.index.first_omitted_record_impure_default(s, fields)
+    {
+        state.refusals.push(ErasedRefusal::ImpureExpr {
+            span,
+            construct: format!(
+                "struct `{}` impure default for `{}`",
+                sym_str(state.interner, s),
+                sym_str(state.interner, fname)
+            ),
+        });
+    }
     for f in fields {
         let fctx = if state.index.is_erased_record_field(target_struct, f.name) {
             SpecContext::ErasedExpr
@@ -293,6 +330,39 @@ pub(in super::super) fn step_record_fields(
             check_item_read(state, f.name, f.span, fctx);
             check_impure_name_use(state, f.name, f.span, fctx);
         }
+    }
+}
+
+pub(in super::super) fn push_expr_with_target(
+    stack: &mut Vec<WalkTask>,
+    value: ExprId,
+    ctx: SpecContext,
+    target_struct: Option<SymId>,
+) {
+    match target_struct {
+        Some(s) => stack.push(WalkTask::TargetExpr(value, ctx, s)),
+        None => stack.push(WalkTask::Expr(value, ctx)),
+    }
+}
+
+pub(in super::super) fn check_empty_struct_default(
+    state: &mut WalkState<'_>,
+    span: Span,
+    ctx: SpecContext,
+    target_struct: Option<SymId>,
+) {
+    if ctx.requires_pure_expr()
+        && let Some(s) = target_struct
+        && let Some(fname) = state.index.first_omitted_record_impure_default(s, &[])
+    {
+        state.refusals.push(ErasedRefusal::ImpureExpr {
+            span,
+            construct: format!(
+                "struct `{}` impure default for `{}`",
+                sym_str(state.interner, s),
+                sym_str(state.interner, fname)
+            ),
+        });
     }
 }
 
@@ -326,11 +396,7 @@ pub(in super::super) fn step_bind_targets(
             stack.push(WalkTask::BindLocal(*sym, bound, is_erased, rhs_origin));
         }
     }
-    if matches!(state.ast.expr(value), Some(Expr::Record(_))) {
-        stack.push(WalkTask::Record(value, ctx, explicit_struct));
-    } else {
-        stack.push(WalkTask::Expr(value, ctx));
-    }
+    push_expr_with_target(stack, value, ctx, explicit_struct);
 }
 
 pub(in super::super) fn push_scoped_params(
@@ -339,10 +405,11 @@ pub(in super::super) fn push_scoped_params(
     params: &[Param],
     body: ExprId,
     ctx: SpecContext,
+    ret_struct: Option<SymId>,
 ) {
-    stack.push(WalkTask::SetFnCtx(state.fn_ctx));
+    stack.push(WalkTask::SetFnCtx(state.fn_ctx, state.fn_ret_struct));
     stack.push(WalkTask::PopScope);
-    stack.push(WalkTask::Expr(body, ctx));
+    push_expr_with_target(stack, body, ctx, ret_struct);
     for p in params {
         let p_kind =
             p.ty.and_then(|t| resolve_type_kind(state.ast, state.index, t));
@@ -350,10 +417,64 @@ pub(in super::super) fn push_scoped_params(
         stack.push(WalkTask::BindLocal(p.name, p_kind, false, p_orig));
     }
     stack.push(WalkTask::EnterScope);
-    stack.push(WalkTask::SetFnCtx(ctx));
+    stack.push(WalkTask::SetFnCtx(ctx, ret_struct));
     for p in params {
         if let Some(def) = p.default {
-            stack.push(WalkTask::Expr(def, ctx));
+            let p_struct = match p
+                .ty
+                .and_then(|t| resolve_type_kind(state.ast, state.index, t))
+            {
+                Some(RecvKind::Struct(s)) => Some(s),
+                _ => None,
+            };
+            push_expr_with_target(stack, def, ctx, p_struct);
         }
     }
+}
+
+/// Audits struct field default expressions with sibling fields lexically bound
+/// so non-erased defaults reading `@erased` sibling fields fail closed while
+/// `@erased` defaults may read sibling ghost fields.
+pub(in super::super) fn audit_struct_defaults(
+    state: &mut WalkState<'_>,
+    struct_name: SymId,
+    fields: &[StructField],
+) {
+    state.enter_scope();
+    for f in fields {
+        if let StructField::Typed {
+            name: fname, ty, ..
+        } = f
+        {
+            let is_erased = state.index.erased_fields.contains(&(struct_name, *fname));
+            let kind = resolve_type_kind(state.ast, state.index, *ty);
+            let origin = if type_contains_arrow(state.ast, state.index, *ty) {
+                CallableOrigin::UnknownFn
+            } else {
+                CallableOrigin::UnknownParam
+            };
+            state.bind_local(*fname, kind, is_erased, origin);
+        }
+    }
+    for f in fields {
+        if let StructField::Typed {
+            name: fname,
+            ty,
+            default: Some(def_expr),
+            ..
+        } = f
+        {
+            let fctx = if state.index.erased_fields.contains(&(struct_name, *fname)) {
+                SpecContext::ErasedExpr
+            } else {
+                SpecContext::Runtime
+            };
+            let tgt = match resolve_type_kind(state.ast, state.index, *ty) {
+                Some(RecvKind::Struct(s)) => Some(s),
+                _ => None,
+            };
+            walk_expr_with_target(state, *def_expr, fctx, tgt);
+        }
+    }
+    state.pop_scope();
 }

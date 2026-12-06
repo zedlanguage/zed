@@ -12,12 +12,63 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::{AstArena, DeclId, Expr, ExprId, PushTarget};
 
+use crate::erased::is_builtin_impure_name;
+
 use super::super::call_loc_hash_ast::is_diagnostic_name;
 
 pub(in super::super) const CALL_LOCATION_IDENT: &str = "callLocation";
 
 pub(in super::super) fn sym_str(interner: &Interner, sym: SymId) -> &str {
     interner.resolve(sym).unwrap_or("_")
+}
+
+/// Returns `true` iff `name` is a higher-order collection combinator whose
+/// callback argument executes inside the call.
+pub(in super::super) fn is_hof_combinator_name(name: &str) -> bool {
+    matches!(
+        name,
+        "map"
+            | "where"
+            | "filter"
+            | "fold"
+            | "foldl"
+            | "foldr"
+            | "reduce"
+            | "scan"
+            | "flatMap"
+            | "forEach"
+            | "each"
+            | "any"
+            | "all"
+            | "find"
+            | "sortBy"
+            | "groupBy"
+            | "keyBy"
+            | "rekey"
+            | "remap"
+            | "zipWith"
+    )
+}
+
+/// Returns `true` iff `name` is a known pure built-in helper safe to erase
+/// inside a discarded diagnostic argument.
+pub(in super::super) fn is_known_pure_builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "min"
+            | "max"
+            | "abs"
+            | "len"
+            | "count"
+            | "isEmpty"
+            | "toString"
+            | "implies"
+            | "clamp"
+            | "sqrt"
+            | "floor"
+            | "ceil"
+            | "round"
+    )
 }
 
 /// Returns `true` iff `target` is a primed loop-state update (`x' = ...`),
@@ -54,6 +105,8 @@ pub(in super::super) struct DiagFnIndex {
     pub(in super::super) diag_fns: FastHashSet<SymId>,
     pub(in super::super) non_diag_top: FastHashSet<SymId>,
     pub(in super::super) plain_top: FastHashSet<SymId>,
+    pub(in super::super) all_top_fns: FastHashSet<SymId>,
+    pub(in super::super) user_top_free_names: FastHashSet<SymId>,
     pub(in super::super) effectful_fns: FastHashSet<SymId>,
     pub(in super::super) impure_diag_fns: FastHashSet<SymId>,
     pub(in super::super) diag_observes_call_loc: FastHashSet<SymId>,
@@ -97,6 +150,7 @@ struct LocalDiagFlags {
     is_diag: bool,
     leaks_loc: bool,
     is_impure: bool,
+    is_unknown_callee: bool,
 }
 
 /// Lexically scoped taint and diagnostic-sink overlay shared by the escape
@@ -164,7 +218,13 @@ impl<'a> ScopedDiagEnv<'a> {
         }
     }
 
-    pub(in super::super) fn set_taint(&mut self, sym: SymId, is_tainted: bool) {
+    pub(in super::super) fn set_local_var(
+        &mut self,
+        sym: SymId,
+        is_tainted: bool,
+        is_impure: bool,
+        is_unknown_callee: bool,
+    ) {
         let prev = self.tainted.contains(&sym);
         if is_tainted {
             self.tainted.insert(sym);
@@ -172,7 +232,7 @@ impl<'a> ScopedDiagEnv<'a> {
             self.tainted.remove(&sym);
         }
         self.taint_undo.push((sym, prev));
-        self.set_local_diag(sym, false, false, false);
+        self.set_local_flags(sym, false, false, is_impure, is_unknown_callee);
     }
 
     pub(in super::super) fn set_local_diag(
@@ -182,10 +242,22 @@ impl<'a> ScopedDiagEnv<'a> {
         leaks_loc: bool,
         is_impure: bool,
     ) {
+        self.set_local_flags(sym, is_diag, leaks_loc, is_impure, false);
+    }
+
+    fn set_local_flags(
+        &mut self,
+        sym: SymId,
+        is_diag: bool,
+        leaks_loc: bool,
+        is_impure: bool,
+        is_unknown_callee: bool,
+    ) {
         let flags = LocalDiagFlags {
             is_diag,
             leaks_loc,
             is_impure,
+            is_unknown_callee,
         };
         let prev = self.local_diag.insert(sym, flags);
         self.diag_undo.push((sym, prev));
@@ -228,38 +300,83 @@ impl<'a> ScopedDiagEnv<'a> {
         self.diag_index.is_top_leaking_diag(sym)
     }
 
-    /// Returns `true` iff `sym` refers to a local or top-level function that
-    /// directly or transitively performs a non-diagnostic external effect.
-    pub(in super::super) fn is_effectful_fn(&self, sym: SymId) -> bool {
+    /// Returns `true` iff `sym` refers to a local or top-level function or
+    /// unshadowed impure built-in that directly or transitively performs a
+    /// non-diagnostic external effect.
+    pub(in super::super) fn is_effectful_fn(&self, interner: &Interner, sym: SymId) -> bool {
         if let Some(&flags) = self.local_diag.get(&sym) {
             return flags.is_impure;
         }
-        self.diag_index.effectful_fns.contains(&sym)
+        if self.diag_index.effectful_fns.contains(&sym) {
+            return true;
+        }
+        !self.diag_index.user_top_free_names.contains(&sym)
+            && is_builtin_impure_name(interner, sym)
+            && !is_diagnostic_name(interner, sym)
+    }
+
+    /// Returns `true` iff invoking `sym` as a callee may perform a non-diagnostic
+    /// effect (including effectful functions, impure builtins, parameters, and
+    /// opaque local callable values). When `strict_unknown` is `true`, unresolved
+    /// free names outside known pure builtins/diagnostic sinks also fail closed.
+    pub(in super::super) fn is_effectful_callee(
+        &self,
+        interner: &Interner,
+        sym: SymId,
+        strict_unknown: bool,
+    ) -> bool {
+        if let Some(&flags) = self.local_diag.get(&sym) {
+            return flags.is_impure || flags.is_unknown_callee;
+        }
+        if self.diag_index.effectful_fns.contains(&sym) {
+            return true;
+        }
+        if !self.diag_index.user_top_free_names.contains(&sym)
+            && is_builtin_impure_name(interner, sym)
+            && !is_diagnostic_name(interner, sym)
+        {
+            return true;
+        }
+        if !strict_unknown {
+            return false;
+        }
+        if self.diag_index.all_top_fns.contains(&sym)
+            || self.diag_index.is_top_diagnostic(interner, sym)
+            || is_known_pure_builtin_name(sym_str(interner, sym))
+            || is_hof_combinator_name(sym_str(interner, sym))
+        {
+            return false;
+        }
+        true
     }
 
     /// Evaluates `(leaks_loc, is_impure)` for a pre-indexed nested function in
     /// `O(direct captures + direct local callees)` without rescanning its body.
     pub(in super::super) fn eval_nested_fn_flags(
         &self,
+        interner: &Interner,
         inner_id: DeclId,
         can_observe_loc: bool,
     ) -> (bool, bool) {
         let mut is_impure = self.diag_index.nested_effectful.contains(&inner_id);
         let mut leaks_loc =
             can_observe_loc && self.diag_index.nested_observes_call_loc.contains(&inner_id);
-        if can_observe_loc
-            && !leaks_loc
-            && let Some(vars) = self.diag_index.nested_captured_vars.get(&inner_id)
-            && vars.iter().any(|v| self.tainted.contains(v))
-        {
-            leaks_loc = true;
+        if let Some(vars) = self.diag_index.nested_captured_vars.get(&inner_id) {
+            for &v in vars {
+                if can_observe_loc && self.tainted.contains(&v) {
+                    leaks_loc = true;
+                }
+                if self.is_effectful_fn(interner, v) {
+                    is_impure = true;
+                }
+            }
         }
         if let Some(callees) = self.diag_index.nested_local_callees.get(&inner_id) {
             for &c in callees {
                 if can_observe_loc && self.is_leaking_diag_fn(c) {
                     leaks_loc = true;
                 }
-                if self.is_effectful_fn(c) {
+                if self.is_effectful_fn(interner, c) {
                     is_impure = true;
                 }
             }

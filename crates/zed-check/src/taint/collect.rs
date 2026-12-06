@@ -16,7 +16,8 @@ use super::lattice::TaintSet;
 use super::sinks::SanitizerAuditEntry;
 use super::transfer::{
     DeclTaintAnnots, TaintVal, extract_ast_type_taint, extract_decl_taint_annots,
-    extract_secret_subset, is_taint_label_builtin_port,
+    extract_secret_subset, is_domain_read_method, is_domain_taint_method, is_elem_transform_method,
+    is_taint_label_builtin_port,
 };
 
 impl TaintBuilder<'_> {
@@ -242,6 +243,8 @@ impl TaintBuilder<'_> {
         });
         if is_method {
             self.method_defs.entry(name).or_default().push(nid);
+        } else {
+            self.fn_defs.entry(name).or_default().push(nid);
         }
         if ann.is_sanitizer {
             let idx = self.sanitizers.len();
@@ -480,6 +483,11 @@ impl TaintBuilder<'_> {
             return;
         }
         if let Some(cands) = self.method_defs.get(&method) {
+            out.extend(cands.iter().copied());
+        } else if self.interner.resolve(method).is_none_or(|m| {
+            !is_domain_read_method(m) && !is_domain_taint_method(m) && !is_elem_transform_method(m)
+        }) && let Some(cands) = self.fn_defs.get(&method)
+        {
             out.extend(cands.iter().copied());
         }
     }

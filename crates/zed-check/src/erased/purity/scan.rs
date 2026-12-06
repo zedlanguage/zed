@@ -3,16 +3,137 @@
 
 #![forbid(unsafe_code)]
 
+use zed_hash::{FastHashMap, FastHashSet};
+use zed_intern::SymId;
 use zed_syntax::ast::{
-    BindTarget, CallArg, Decl, DeclId, Expr, ExprId, InitTarget, Pat, PatId, Stmt, StmtId,
+    AstArena, BindTarget, BoundaryItem, CallArg, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget,
+    Param, Pat, PatId, Stmt, StmtId, StructField, TypeId,
 };
 
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 
-use super::{
-    ActiveFrame, OwnerRef, PurityScanner, ScanTask, is_primed_loop_push, push_fn_scan_tasks,
-    push_index_key_tasks, push_indexed_def_tasks,
-};
+use super::{ActiveFrame, OwnerRef, PurityScanner, ScanTask, is_primed_loop_push};
+
+pub(super) struct TopMeta {
+    pub(super) free_names: FastHashSet<SymId>,
+    pub(super) all_names: FastHashSet<SymId>,
+    pub(super) struct_field_order: FastHashMap<SymId, Vec<SymId>>,
+    pub(super) struct_default_fields: FastHashMap<SymId, Vec<SymId>>,
+    pub(super) type_aliases: FastHashMap<SymId, TypeId>,
+}
+
+pub(super) fn collect_top_meta(ast: &AstArena, top_decls: &[DeclId]) -> TopMeta {
+    let mut free_names = FastHashSet::default();
+    let mut all_names = FastHashSet::default();
+    let mut struct_field_order: FastHashMap<SymId, Vec<SymId>> = FastHashMap::default();
+    let mut struct_default_fields: FastHashMap<SymId, Vec<SymId>> = FastHashMap::default();
+    let mut type_aliases: FastHashMap<SymId, TypeId> = FastHashMap::default();
+    for &raw_id in top_decls {
+        let mut cur = raw_id;
+        while let Some(Decl::Annotated { decl, .. }) = ast.decl(cur) {
+            cur = *decl;
+        }
+        match ast.decl(cur) {
+            Some(Decl::Struct { name, fields, .. }) => {
+                free_names.insert(*name);
+                all_names.insert(*name);
+                let mut order = Vec::new();
+                let mut defaults = Vec::new();
+                for f in fields {
+                    if let StructField::Typed {
+                        name: fname,
+                        default,
+                        ..
+                    } = f
+                    {
+                        order.push(*fname);
+                        if default.is_some() {
+                            defaults.push(*fname);
+                        }
+                    }
+                }
+                struct_field_order.insert(*name, order);
+                if !defaults.is_empty() {
+                    struct_default_fields.insert(*name, defaults);
+                }
+            }
+            Some(Decl::Function { name, .. } | Decl::IndexedDef { name, .. }) => {
+                free_names.insert(*name);
+                all_names.insert(*name);
+            }
+            Some(Decl::Method { name, .. }) => {
+                all_names.insert(*name);
+            }
+            Some(Decl::Bind { targets, .. }) => {
+                for t in targets {
+                    if let BindTarget::Name(sym) = t {
+                        free_names.insert(*sym);
+                        all_names.insert(*sym);
+                    }
+                }
+            }
+            Some(Decl::TypeAlias { name, ty, .. }) => {
+                type_aliases.insert(*name, *ty);
+            }
+            _ => {}
+        }
+    }
+    TopMeta {
+        free_names,
+        all_names,
+        struct_field_order,
+        struct_default_fields,
+        type_aliases,
+    }
+}
+
+pub(super) fn push_fn_scan_tasks(
+    stack: &mut Vec<ScanTask>,
+    params: &[Param],
+    ret_ty: Option<TypeId>,
+    body: ExprId,
+) {
+    stack.push(ScanTask::PopScope);
+    if let Some(rt) = ret_ty {
+        stack.push(ScanTask::CheckStructLit(rt, body));
+    }
+    stack.push(ScanTask::Expr(body));
+    for p in params {
+        stack.push(ScanTask::BindLocal(p.name));
+    }
+    stack.push(ScanTask::EnterScope);
+    for p in params {
+        if let Some(def) = p.default {
+            if let Some(t) = p.ty {
+                stack.push(ScanTask::CheckStructLit(t, def));
+            }
+            stack.push(ScanTask::Expr(def));
+        }
+    }
+}
+
+pub(super) fn push_index_key_tasks(stack: &mut Vec<ScanTask>, keys: &[IndexKey]) {
+    for k in keys {
+        match *k {
+            IndexKey::Bound { iter, .. } => stack.push(ScanTask::Expr(iter)),
+            IndexKey::Expr { expr, .. } => stack.push(ScanTask::Expr(expr)),
+        }
+    }
+}
+
+pub(super) fn push_indexed_def_tasks(
+    stack: &mut Vec<ScanTask>,
+    keys: &[IndexKey],
+    value: ExprId,
+    boundaries: &[BoundaryItem],
+) {
+    for b in boundaries {
+        push_index_key_tasks(stack, &b.keys);
+        stack.push(ScanTask::Expr(b.value));
+    }
+    push_index_key_tasks(stack, keys);
+    stack.push(ScanTask::Expr(value));
+}
 
 pub(super) fn step_scan_pat(scanner: &PurityScanner<'_>, pid: PatId, stack: &mut Vec<ScanTask>) {
     let Some(pat) = scanner.ast.pat(pid) else {
@@ -68,18 +189,26 @@ pub(super) fn step_scan_stmt(
     kids: &mut Vec<ExprId>,
 ) {
     match scanner.ast.stmt(sid) {
-        Some(Stmt::Bind { targets, value, .. }) => {
+        Some(Stmt::Bind {
+            targets, ty, value, ..
+        }) => {
             for t in targets {
                 if let BindTarget::Name(s) = t {
                     stack.push(ScanTask::BindLocal(*s));
                 }
+            }
+            if let Some(t) = *ty {
+                stack.push(ScanTask::CheckStructLit(t, *value));
             }
             stack.push(ScanTask::Expr(*value));
             return;
         }
         Some(Stmt::Initial { target, value, .. }) => {
             match target {
-                InitTarget::Typed { name, .. } => stack.push(ScanTask::BindLocal(*name)),
+                InitTarget::Typed { name, ty } => {
+                    stack.push(ScanTask::BindLocal(*name));
+                    stack.push(ScanTask::CheckStructLit(*ty, *value));
+                }
                 InitTarget::Names(ns) => {
                     for &n in ns {
                         stack.push(ScanTask::BindLocal(n));
@@ -106,6 +235,13 @@ pub(super) fn step_scan_stmt(
             push_indexed_def_tasks(stack, keys, *value, boundaries);
             return;
         }
+        Some(Stmt::Return(vals)) => {
+            if let Some(rt) = scanner.frames.last().and_then(|f| f.ret_ty)
+                && vals.len() == 1
+            {
+                stack.push(ScanTask::CheckStructLit(rt, vals[0]));
+            }
+        }
         Some(Stmt::Decl(did)) => {
             step_scan_nested_decl(scanner, *did, stack);
             return;
@@ -128,11 +264,16 @@ fn step_scan_nested_decl(
         cur = *decl;
     }
     match scanner.ast.decl(cur) {
-        Some(Decl::Bind { targets, value, .. }) => {
+        Some(Decl::Bind {
+            targets, ty, value, ..
+        }) => {
             for t in targets {
                 if let BindTarget::Name(s) = t {
                     stack.push(ScanTask::BindLocal(*s));
                 }
+            }
+            if let Some(t) = *ty {
+                stack.push(ScanTask::CheckStructLit(t, *value));
             }
             stack.push(ScanTask::Expr(*value));
         }
@@ -158,10 +299,18 @@ fn step_scan_nested_decl(
         }
         Some(
             Decl::Function {
-                name, params, body, ..
+                name,
+                params,
+                ret_ty,
+                body,
+                ..
             }
             | Decl::Method {
-                name, params, body, ..
+                name,
+                params,
+                ret_ty,
+                body,
+                ..
             },
         ) => {
             let next_depth = scanner.scope_depth + 1;
@@ -169,9 +318,10 @@ fn step_scan_nested_decl(
             scanner.frames.push(ActiveFrame {
                 owners: vec![OwnerRef::NestedDecl(cur)],
                 bind_depth: next_depth,
+                ret_ty: *ret_ty,
             });
             stack.push(ScanTask::PopFrame);
-            push_fn_scan_tasks(stack, params, *body);
+            push_fn_scan_tasks(stack, params, *ret_ty, *body);
         }
         _ => {}
     }
@@ -201,7 +351,13 @@ pub(super) fn step_scan_expr(
             scanner.record_symbol_ref(*sym, true);
             return;
         }
-        Expr::Call { args, .. } | Expr::WithFacet { args, .. } => {
+        Expr::Call { callee, args } => {
+            if let Some(Expr::Name(s)) = scanner.ast.expr(*callee) {
+                scanner.record_struct_ctor_call(*s, args);
+            }
+            record_punned_args(scanner, args);
+        }
+        Expr::WithFacet { args, .. } => {
             record_punned_args(scanner, args);
         }
         Expr::MethodCall { method, args, .. } => {
@@ -245,9 +401,10 @@ fn step_scan_expr_scoped(
             scanner.frames.push(ActiveFrame {
                 owners: vec![OwnerRef::Lambda(eid)],
                 bind_depth: next_depth,
+                ret_ty: None,
             });
             stack.push(ScanTask::PopFrame);
-            push_fn_scan_tasks(stack, params, *body);
+            push_fn_scan_tasks(stack, params, None, *body);
         }
         Expr::Block { stmts, tail } => {
             stack.push(ScanTask::PopScope);

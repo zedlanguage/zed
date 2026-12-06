@@ -8,6 +8,12 @@
 
 #![forbid(unsafe_code)]
 
+use zed_hash::FastHashSet;
+use zed_intern::{Interner, SymId};
+use zed_syntax::ast::CallArg;
+
+use crate::effects::is_builtin_write_sink_name;
+
 pub mod check;
 pub mod layout;
 pub mod model;
@@ -24,6 +30,77 @@ pub use model::{
     ErasedFieldSpec, ErasedInterfacePredicate, ErasedInterfaceSpec, ErasedLayoutField,
     ErasedLayoutPlan, ErasedProviderSpec, ErasedRefusal, SpecContext,
 };
+
+/// Returns `true` iff `sym` names an external-effect built-in (`readsExternal`
+/// or `writesExternal`) forbidden inside `@erased` specification expressions
+/// and non-erasable inside `@diagnostic` regions.
+pub(crate) fn is_builtin_impure_name(interner: &Interner, sym: SymId) -> bool {
+    let name = interner.resolve(sym).unwrap_or("");
+    if is_builtin_write_sink_name(name) {
+        return true;
+    }
+    matches!(
+        name,
+        "readPort"
+            | "writePort"
+            | "send"
+            | "recv"
+            | "randomBytes"
+            | "rand"
+            | "random"
+            | "envVar"
+            | "getEnv"
+            | "now"
+            | "wallTime"
+            | "systemZone"
+            | "clock"
+            | "monoTime"
+            | "instant"
+            | "readFile"
+            | "readLine"
+            | "readDir"
+            | "storeRead"
+            | "storeGet"
+            | "spawn"
+            | "run"
+            | "osSpawn"
+            | "osWrite"
+            | "osEntropy"
+            | "osMonotonicTime"
+            | "sleep"
+            | "connect"
+            | "listen"
+    )
+}
+
+/// Returns the set of struct fields explicitly supplied by `args`, applying
+/// canonical named-before-positional slot assignment against `field_order`.
+pub(super) fn supplied_struct_fields(
+    field_order: &[SymId],
+    args: &[CallArg],
+) -> FastHashSet<SymId> {
+    let mut supplied = FastHashSet::default();
+    let mut positional_count = 0usize;
+    for a in args {
+        if let Some(lbl) = a.label {
+            supplied.insert(lbl);
+        } else {
+            positional_count += 1;
+        }
+    }
+    if positional_count > 0 {
+        for &fname in field_order {
+            if positional_count == 0 {
+                break;
+            }
+            if !supplied.contains(&fname) {
+                supplied.insert(fname);
+                positional_count -= 1;
+            }
+        }
+    }
+    supplied
+}
 
 /// Permanent diagnostic code for reading an `@erased` field or declaration in runtime code.
 pub const E_ERASED_RUNTIME_READ: &str = "E_ERASED_RUNTIME_READ";

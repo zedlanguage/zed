@@ -86,15 +86,20 @@ async function evaluateExample(topic, code, outputEl, inlayEl) {
   const runner = getRunner();
   if (runner) {
     try {
-      const res = await runner.eval(code);
-      outputEl.textContent = res && res.ok ? String(res.output ?? '') : `Error: ${res?.error ?? 'evaluation failed'}`;
-      const inlays = Array.isArray(res?.inlays) ? res.inlays : [];
-      inlayEl.innerHTML = inlays.map((x) => `<span class="inlay-chip">${escapeHtml(x)}</span>`).join('');
+      const res = typeof runner.evaluateTopic === 'function'
+        ? await runner.evaluateTopic(topic, code)
+        : await runner.eval(code);
+      if (res && !res.unsupportedSubset) {
+        outputEl.textContent = res.ok ? String(res.output ?? '') : `Error: ${res?.error ?? 'evaluation failed'}`;
+        const inlays = Array.isArray(res?.inlays) ? res.inlays : [];
+        inlayEl.innerHTML = inlays.map((x) => `<span class="inlay-chip">${escapeHtml(x)}</span>`).join('');
+        return;
+      }
     } catch (err) {
       outputEl.textContent = `Error: ${String(err?.message || err)}`;
       inlayEl.innerHTML = '';
+      return;
     }
-    return;
   }
   if (code.trim() === topic.example.code.trim()) {
     outputEl.textContent = topic.example.expectedOutput;

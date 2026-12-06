@@ -10,14 +10,14 @@ use zed_syntax::ast::{
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 
 use super::super::call_loc_hash_ast::{has_annot, peel_annots};
-use super::env::is_primed_loop_push;
-use super::scan::{FnOwner, OwnerFrame, UnitScan, param_defaults_push};
+use super::env::{is_hof_combinator_name, is_primed_loop_push, sym_str};
+use super::scan::{FnOwner, LocalKind, OwnerFrame, UnitScan, param_defaults_push};
 
 pub(super) enum ScanTask {
     Expr(ExprId),
     Stmt(StmtId),
     Pat(PatId),
-    BindLocal(zed_intern::SymId, Option<DeclId>),
+    BindLocal(zed_intern::SymId, LocalKind),
     EnterScope,
     PopScope,
     PopFrame,
@@ -27,10 +27,17 @@ pub(super) fn push_fn_tasks(stack: &mut Vec<ScanTask>, params: &[Param], body: E
     stack.push(ScanTask::PopScope);
     stack.push(ScanTask::Expr(body));
     for p in params {
-        stack.push(ScanTask::BindLocal(p.name, None));
+        stack.push(ScanTask::BindLocal(p.name, LocalKind::UnknownCallable));
     }
     stack.push(ScanTask::EnterScope);
     param_defaults_push(stack, params);
+}
+
+fn local_kind_for_rhs(ast: &AstArena, value: ExprId) -> LocalKind {
+    match ast.expr(value) {
+        Some(Expr::Lambda { .. } | Expr::Name(_)) => LocalKind::KnownLocal,
+        _ => LocalKind::UnknownCallable,
+    }
 }
 
 pub(super) fn push_indexed_tasks(
@@ -64,7 +71,7 @@ pub(super) fn run_scan(sc: &mut UnitScan<'_>, stack: &mut Vec<ScanTask>, kids: &
             ScanTask::PopFrame => {
                 sc.frames.pop();
             }
-            ScanTask::BindLocal(sym, fn_decl) => sc.bind_local(sym, fn_decl),
+            ScanTask::BindLocal(sym, kind) => sc.bind_local(sym, kind),
             ScanTask::Pat(pid) => step_pat(sc.ast, pid, stack),
             ScanTask::Stmt(sid) => step_stmt(sc, sid, stack, kids),
             ScanTask::Expr(eid) => step_expr(sc, eid, stack, kids),
@@ -96,12 +103,38 @@ fn step_expr(
             sc.record_sym_ref(*s, true);
             return;
         }
-        Expr::Call { args, .. } | Expr::WithFacet { args, .. } => record_punned_args(sc, args),
+        Expr::Call { callee, args } => {
+            match sc.ast.expr(*callee) {
+                Some(Expr::Name(s)) => {
+                    if sc.is_local_unknown_callable(*s)
+                        || (is_hof_combinator_name(sym_str(sc.interner, *s))
+                            && args_have_unknown_callable(sc, args))
+                    {
+                        sc.mark_current_effectful();
+                    }
+                }
+                Some(Expr::Lambda { .. }) => {}
+                _ => sc.mark_current_effectful(),
+            }
+            record_punned_args(sc, args);
+        }
+        Expr::WithFacet { args, .. } => record_punned_args(sc, args),
         Expr::MethodCall { method, args, .. } => {
+            if sc.is_local_unknown_callable(*method)
+                || (is_hof_combinator_name(sym_str(sc.interner, *method))
+                    && args_have_unknown_callable(sc, args))
+            {
+                sc.mark_current_effectful();
+            }
             sc.record_sym_ref(*method, false);
             record_punned_args(sc, args);
         }
-        Expr::InfixCall { op, .. } => sc.record_sym_ref(*op, true),
+        Expr::InfixCall { op, .. } => {
+            if sc.is_local_unknown_callable(*op) {
+                sc.mark_current_effectful();
+            }
+            sc.record_sym_ref(*op, true);
+        }
         Expr::MutMethodCall { args, .. } => {
             sc.mark_current_effectful();
             record_punned_args(sc, args);
@@ -171,7 +204,7 @@ fn step_expr_scoped(expr: &Expr, stack: &mut Vec<ScanTask>) -> bool {
             for g in gens.iter().rev() {
                 for b in &g.binders {
                     if let BindTarget::Name(sym) = b {
-                        stack.push(ScanTask::BindLocal(*sym, None));
+                        stack.push(ScanTask::BindLocal(*sym, LocalKind::UnknownCallable));
                     }
                 }
                 stack.push(ScanTask::Expr(g.iter));
@@ -182,13 +215,25 @@ fn step_expr_scoped(expr: &Expr, stack: &mut Vec<ScanTask>) -> bool {
             stack.push(ScanTask::PopScope);
             stack.push(ScanTask::Expr(*body));
             if let Some(sv) = step_var {
-                stack.push(ScanTask::BindLocal(*sv, None));
+                stack.push(ScanTask::BindLocal(*sv, LocalKind::KnownLocal));
             }
             stack.push(ScanTask::EnterScope);
         }
         _ => return false,
     }
     true
+}
+
+fn args_have_unknown_callable(sc: &UnitScan<'_>, args: &[CallArg]) -> bool {
+    args.iter().any(|a| {
+        a.value
+            .and_then(|v| match sc.ast.expr(v) {
+                Some(Expr::Name(s)) => Some(*s),
+                _ => None,
+            })
+            .or_else(|| a.value.is_none().then_some(a.label).flatten())
+            .is_some_and(|s| sc.is_local_unknown_callable(s))
+    })
 }
 
 fn step_stmt(
@@ -199,20 +244,22 @@ fn step_stmt(
 ) {
     match sc.ast.stmt(sid) {
         Some(Stmt::Bind { targets, value, .. }) => {
+            let kind = local_kind_for_rhs(sc.ast, *value);
             for t in targets {
                 if let BindTarget::Name(s) = t {
-                    stack.push(ScanTask::BindLocal(*s, None));
+                    stack.push(ScanTask::BindLocal(*s, kind));
                 }
             }
             stack.push(ScanTask::Expr(*value));
             return;
         }
         Some(Stmt::Initial { target, value, .. }) => {
+            let kind = local_kind_for_rhs(sc.ast, *value);
             match target {
-                InitTarget::Typed { name, .. } => stack.push(ScanTask::BindLocal(*name, None)),
+                InitTarget::Typed { name, .. } => stack.push(ScanTask::BindLocal(*name, kind)),
                 InitTarget::Names(ns) => {
                     for &n in ns {
-                        stack.push(ScanTask::BindLocal(n, None));
+                        stack.push(ScanTask::BindLocal(n, kind));
                     }
                 }
                 InitTarget::FrameBoundary { keys, .. } | InitTarget::Indexed { keys, .. } => {
@@ -234,7 +281,7 @@ fn step_stmt(
             boundaries,
             ..
         }) => {
-            stack.push(ScanTask::BindLocal(*name, None));
+            stack.push(ScanTask::BindLocal(*name, LocalKind::KnownLocal));
             push_indexed_tasks(stack, keys, *value, boundaries);
             return;
         }
@@ -255,9 +302,10 @@ fn step_nested_decl(sc: &mut UnitScan<'_>, did: DeclId, stack: &mut Vec<ScanTask
     let (annots, inner) = peel_annots(sc.ast, did);
     match sc.ast.decl(inner) {
         Some(Decl::Bind { targets, value, .. }) => {
+            let kind = local_kind_for_rhs(sc.ast, *value);
             for t in targets {
                 if let BindTarget::Name(s) = t {
-                    stack.push(ScanTask::BindLocal(*s, None));
+                    stack.push(ScanTask::BindLocal(*s, kind));
                 }
             }
             stack.push(ScanTask::Expr(*value));
@@ -279,7 +327,7 @@ fn step_nested_decl(sc: &mut UnitScan<'_>, did: DeclId, stack: &mut Vec<ScanTask
             boundaries,
             ..
         }) => {
-            stack.push(ScanTask::BindLocal(*name, None));
+            stack.push(ScanTask::BindLocal(*name, LocalKind::KnownLocal));
             push_indexed_tasks(stack, keys, *value, boundaries);
         }
         Some(
@@ -293,7 +341,7 @@ fn step_nested_decl(sc: &mut UnitScan<'_>, did: DeclId, stack: &mut Vec<ScanTask
             let can_obs = has_annot(&annots, sc.interner, "diagnostic")
                 || has_annot(&annots, sc.interner, "log")
                 || has_annot(&annots, sc.interner, "law");
-            sc.bind_local(*name, Some(inner));
+            sc.bind_local(*name, LocalKind::NestedFn(inner));
             let next_depth = sc.scope_depth + 1;
             sc.frames.push(OwnerFrame {
                 owner: FnOwner::Nested(inner),
@@ -315,7 +363,7 @@ fn step_pat(ast: &AstArena, pid: PatId, stack: &mut Vec<ScanTask>) {
         Pat::Name(sym)
         | Pat::Is {
             binder: Some(sym), ..
-        } => stack.push(ScanTask::BindLocal(*sym, None)),
+        } => stack.push(ScanTask::BindLocal(*sym, LocalKind::UnknownCallable)),
         Pat::Tuple(ps) | Pat::Or(ps) => {
             for &p in ps {
                 stack.push(ScanTask::Pat(p));
@@ -325,7 +373,7 @@ fn step_pat(ast: &AstArena, pid: PatId, stack: &mut Vec<ScanTask>) {
             for f in fields {
                 match f.pat {
                     Some(sub) => stack.push(ScanTask::Pat(sub)),
-                    None => stack.push(ScanTask::BindLocal(f.name, None)),
+                    None => stack.push(ScanTask::BindLocal(f.name, LocalKind::UnknownCallable)),
                 }
             }
         }
@@ -335,7 +383,7 @@ fn step_pat(ast: &AstArena, pid: PatId, stack: &mut Vec<ScanTask>) {
             for f in fields {
                 match f.pat {
                     Some(sub) => stack.push(ScanTask::Pat(sub)),
-                    None => stack.push(ScanTask::BindLocal(f.name, None)),
+                    None => stack.push(ScanTask::BindLocal(f.name, LocalKind::UnknownCallable)),
                 }
             }
             for &p in positional {
@@ -347,7 +395,7 @@ fn step_pat(ast: &AstArena, pid: PatId, stack: &mut Vec<ScanTask>) {
                 stack.push(ScanTask::Pat(p));
             }
             if let Some(r) = rest {
-                stack.push(ScanTask::BindLocal(*r, None));
+                stack.push(ScanTask::BindLocal(*r, LocalKind::UnknownCallable));
             }
         }
         _ => {}

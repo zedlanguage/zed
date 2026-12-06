@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
     BindTarget, Decl, DeclId, DisplayExpr, Expr, ExprId, FieldUpdate, InitTarget, Stmt, StmtId,
@@ -11,11 +12,12 @@ use zed_syntax::ast::{
 
 use super::model::{ErasedRefusal, SpecContext};
 use super::walk::{
-    CallableOrigin, WalkState, WalkTask, body_spec_context, check_field_read,
-    check_impure_name_use, check_item_read, expr_callable_origin, infer_receiver_kind,
-    infer_receiver_struct, nested_decl_origin, push_annot_tasks, push_call_arg, push_index_keys,
-    push_indexed_def_tasks, push_push_stmt_tasks, push_scoped_params, resolve_type_kind,
-    step_bind_targets, step_call, step_method_call, step_record_fields, sym_str,
+    CallableOrigin, RecvKind, WalkState, WalkTask, body_spec_context, check_empty_struct_default,
+    check_field_read, check_impure_name_use, check_item_read, expr_callable_origin,
+    infer_receiver_kind, infer_receiver_struct, nested_decl_origin, push_annot_tasks,
+    push_call_arg, push_expr_with_target, push_index_keys, push_indexed_def_tasks,
+    push_push_stmt_tasks, push_scoped_params, resolve_type_kind, step_bind_targets, step_call,
+    step_method_call, step_record_fields, sym_str,
 };
 
 pub(super) fn step_expr(
@@ -23,6 +25,7 @@ pub(super) fn step_expr(
     stack: &mut Vec<WalkTask>,
     id: ExprId,
     ctx: SpecContext,
+    target: Option<SymId>,
 ) {
     let Some(expr) = state.ast.expr(id) else {
         return;
@@ -85,7 +88,7 @@ pub(super) fn step_expr(
             stack.push(WalkTask::Expr(*index, ctx));
             stack.push(WalkTask::Expr(*receiver, ctx));
         }
-        _ => step_expr_compound(state, stack, expr, ctx),
+        _ => step_expr_compound(state, stack, expr, span, ctx, target),
     }
 }
 
@@ -124,7 +127,9 @@ fn step_expr_compound(
     state: &mut WalkState<'_>,
     stack: &mut Vec<WalkTask>,
     expr: &Expr,
+    span: Span,
     ctx: SpecContext,
+    target: Option<SymId>,
 ) {
     match expr {
         Expr::Tuple(items)
@@ -136,7 +141,12 @@ fn step_expr_compound(
                 stack.push(WalkTask::Expr(item, ctx));
             }
         }
-        Expr::Record(fields) => step_record_fields(state, stack, fields, ctx, None),
+        Expr::Record(fields) => {
+            step_record_fields(state, stack, fields, span, ctx, target);
+        }
+        Expr::Display(DisplayExpr::Empty) => {
+            check_empty_struct_default(state, span, ctx, target);
+        }
         Expr::Display(DisplayExpr::Set(items)) => {
             for &e in items {
                 stack.push(WalkTask::Expr(e, ctx));
@@ -149,16 +159,20 @@ fn step_expr_compound(
             }
         }
         Expr::Block { stmts, tail } => {
+            if stmts.is_empty() && tail.is_none() {
+                check_empty_struct_default(state, span, ctx, target);
+                return;
+            }
             stack.push(WalkTask::PopScope);
             if let Some(t) = tail {
-                stack.push(WalkTask::Expr(*t, ctx));
+                push_expr_with_target(stack, *t, ctx, target);
             }
             for &s in stmts.iter().rev() {
                 stack.push(WalkTask::Stmt(s, ctx));
             }
             stack.push(WalkTask::EnterScope);
         }
-        Expr::Lambda { params, body } => push_scoped_params(state, stack, params, *body, ctx),
+        Expr::Lambda { params, body } => push_scoped_params(state, stack, params, *body, ctx, None),
         Expr::With { base, updates } => step_with_expr(state, stack, *base, updates, ctx),
         Expr::WithFacet { base, args, .. } => {
             for arg in args {
@@ -166,7 +180,7 @@ fn step_expr_compound(
             }
             stack.push(WalkTask::Expr(*base, ctx));
         }
-        _ => step_expr_control(state, stack, expr, ctx),
+        _ => step_expr_control(state, stack, expr, ctx, target),
     }
 }
 
@@ -175,6 +189,7 @@ fn step_expr_control(
     stack: &mut Vec<WalkTask>,
     expr: &Expr,
     ctx: SpecContext,
+    target: Option<SymId>,
 ) {
     match expr {
         Expr::If {
@@ -183,27 +198,27 @@ fn step_expr_control(
             else_branch,
         } => {
             if let Some(el) = else_branch {
-                stack.push(WalkTask::Expr(*el, ctx));
+                push_expr_with_target(stack, *el, ctx, target);
             }
-            stack.push(WalkTask::Expr(*then_branch, ctx));
+            push_expr_with_target(stack, *then_branch, ctx, target);
             stack.push(WalkTask::Expr(*cond, ctx));
         }
         Expr::Else { expr, arms } => {
             for arm in arms.iter().rev() {
                 stack.push(WalkTask::PopScope);
-                stack.push(WalkTask::Expr(arm.body, ctx));
+                push_expr_with_target(stack, arm.body, ctx, target);
                 if let Some(pat) = arm.pat {
                     stack.push(WalkTask::Pat(pat, ctx, None));
                 }
                 stack.push(WalkTask::EnterScope);
             }
-            stack.push(WalkTask::Expr(*expr, ctx));
+            push_expr_with_target(stack, *expr, ctx, target);
         }
         Expr::Match { scrutinee, arms } => {
             let scrut_kind = infer_receiver_kind(state, *scrutinee);
             for arm in arms.iter().rev() {
                 stack.push(WalkTask::PopScope);
-                stack.push(WalkTask::Expr(arm.body, ctx));
+                push_expr_with_target(stack, arm.body, ctx, target);
                 if let Some(g) = arm.guard {
                     stack.push(WalkTask::Expr(g, ctx));
                 }
@@ -235,7 +250,7 @@ fn step_expr_control(
                 ctx
             };
             push_annot_tasks(stack, annots, state.interner, ctx);
-            stack.push(WalkTask::Expr(*expr, inner_ctx));
+            push_expr_with_target(stack, *expr, inner_ctx, target);
         }
         _ => {}
     }
@@ -349,8 +364,9 @@ pub(super) fn step_stmt(
                 });
             }
             let ret_ctx = state.fn_ctx;
+            let ret_struct = (vals.len() == 1).then_some(state.fn_ret_struct).flatten();
             for &v in vals {
-                stack.push(WalkTask::Expr(v, ret_ctx));
+                push_expr_with_target(stack, v, ret_ctx, ret_struct);
             }
         }
         Stmt::Push { target, value } => {
@@ -369,9 +385,13 @@ fn step_initial_stmt(
     ctx: SpecContext,
 ) {
     let rhs_origin = expr_callable_origin(state, value);
+    let mut init_struct = None;
     match target {
         InitTarget::Typed { name, ty } => {
             let k = resolve_type_kind(state.ast, state.index, *ty);
+            if let Some(RecvKind::Struct(s)) = k {
+                init_struct = Some(s);
+            }
             let init_origin = if rhs_origin == CallableOrigin::UnknownParam
                 && super::walk::type_contains_arrow(state.ast, state.index, *ty)
             {
@@ -393,7 +413,7 @@ fn step_initial_stmt(
             push_index_keys(stack, keys, ctx);
         }
     }
-    stack.push(WalkTask::Expr(value, ctx));
+    push_expr_with_target(stack, value, ctx, init_struct);
 }
 
 pub(super) fn step_nested_decl(
@@ -443,13 +463,26 @@ pub(super) fn step_nested_decl(
             push_indexed_def_tasks(stack, keys, *value, boundaries, ctx);
         }
         Decl::Function {
-            name, params, body, ..
+            name,
+            params,
+            ret_ty,
+            body,
+            ..
         }
         | Decl::Method {
-            name, params, body, ..
+            name,
+            params,
+            ret_ty,
+            body,
+            ..
         } => {
             let origin = nested_decl_origin(state, id);
-            push_scoped_params(state, stack, params, *body, ctx);
+            let ret_struct = match ret_ty.and_then(|t| resolve_type_kind(state.ast, state.index, t))
+            {
+                Some(RecvKind::Struct(s)) => Some(s),
+                _ => None,
+            };
+            push_scoped_params(state, stack, params, *body, ctx, ret_struct);
             stack.push(WalkTask::BindLocal(
                 *name,
                 None,

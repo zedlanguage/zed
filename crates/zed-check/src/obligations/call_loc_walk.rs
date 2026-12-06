@@ -5,10 +5,12 @@
 
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, Decl, DeclId, DisplayExpr, Expr, IndexKey, InitTarget, Stmt, StmtId, StringPart,
+    BindTarget, Decl, DeclId, DisplayExpr, Expr, IndexKey, InitTarget, Pat, PatId, Stmt, StmtId,
+    StringPart,
 };
 
 use super::call_loc::{Task, UseRole, WalkCtx, push_annot_tasks, push_arg, seed_param_defaults};
+use super::call_loc_hash::effect::classify_local_rhs_callable;
 use super::call_loc_hash::{
     expr_is_tainted, has_annot, is_diag_push_target, is_primed_loop_push, peel_annots,
 };
@@ -32,10 +34,13 @@ pub(super) fn step_expr_compound(
             stack.push(Task::EnterScope);
         }
         Expr::Lambda { params, body } => {
+            let prev_nested = ctx.in_nested_callable;
+            stack.push(Task::SetNestedCallable(prev_nested));
             stack.push(Task::PopScope);
             stack.push(Task::Expr(*body, UseRole::ReturnValue));
             seed_param_defaults(ctx, stack, params);
             stack.push(Task::EnterScope);
+            stack.push(Task::SetNestedCallable(true));
         }
         Expr::Tuple(items)
         | Expr::Array(items)
@@ -160,11 +165,11 @@ fn step_expr_ctrl(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, expr: &Expr, rol
             }
             stack.push(Task::Expr(*base, val_role));
         }
-        _ => step_expr_scoped(stack, expr, role),
+        _ => step_expr_scoped(ctx, stack, expr, role),
     }
 }
 
-fn step_expr_scoped(stack: &mut Vec<Task>, expr: &Expr, role: UseRole) {
+fn step_expr_scoped(ctx: &WalkCtx<'_>, stack: &mut Vec<Task>, expr: &Expr, role: UseRole) {
     match expr {
         Expr::Match { scrutinee, arms } => {
             for arm in arms.iter().rev() {
@@ -179,12 +184,20 @@ fn step_expr_scoped(stack: &mut Vec<Task>, expr: &Expr, role: UseRole) {
             stack.push(Task::Expr(*scrutinee, UseRole::PureValue));
         }
         Expr::Loop { step_var, body } => {
+            let prev_d = ctx.diag_loop_depth;
+            let next_d = if ctx.in_diag_region {
+                prev_d + 1
+            } else {
+                prev_d
+            };
+            stack.push(Task::SetDiagLoopDepth(prev_d));
             stack.push(Task::PopScope);
             stack.push(Task::Expr(*body, role));
             if let Some(sv) = step_var {
-                stack.push(Task::BindTaint(*sv, false));
+                stack.push(Task::BindLocal(*sv, false, false, false));
             }
             stack.push(Task::EnterScope);
+            stack.push(Task::SetDiagLoopDepth(next_d));
         }
         Expr::For { gens, guard, body } => {
             stack.push(Task::PopScope);
@@ -195,7 +208,7 @@ fn step_expr_scoped(stack: &mut Vec<Task>, expr: &Expr, role: UseRole) {
             for g in gens.iter().rev() {
                 for b in &g.binders {
                     if let BindTarget::Name(sym) = b {
-                        stack.push(Task::BindTaint(*sym, false));
+                        stack.push(Task::BindLocal(*sym, false, false, true));
                     }
                 }
                 stack.push(Task::Expr(g.iter, UseRole::PureValue));
@@ -215,11 +228,15 @@ pub(super) fn step_stmt(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: StmtId
         Stmt::Bind { targets, value, .. } => bind_targets_and_rhs(ctx, stack, targets, *value),
         Stmt::Initial { target, value, .. } => {
             let rhs_tainted = expr_is_tainted(ctx.ast, *value, ctx.interner, &ctx.env.tainted);
+            let (is_impure, is_unk) =
+                classify_local_rhs_callable(ctx.ast, ctx.interner, &ctx.env, *value);
             match target {
-                InitTarget::Typed { name, .. } => stack.push(Task::BindTaint(*name, rhs_tainted)),
+                InitTarget::Typed { name, .. } => {
+                    stack.push(Task::BindLocal(*name, rhs_tainted, is_impure, is_unk));
+                }
                 InitTarget::Names(names) => {
                     for &n in names {
-                        stack.push(Task::BindTaint(n, rhs_tainted));
+                        stack.push(Task::BindLocal(n, rhs_tainted, is_impure, is_unk));
                     }
                 }
                 InitTarget::FrameBoundary { keys, .. } | InitTarget::Indexed { keys, .. } => {
@@ -229,6 +246,9 @@ pub(super) fn step_stmt(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: StmtId
             stack.push(Task::Expr(*value, UseRole::PureValue));
         }
         Stmt::Return(vals) => {
+            if ctx.in_diag_region && !ctx.in_nested_callable {
+                ctx.record_diag_effect(span, "early `return` inside `@diagnostic` / `@log` region");
+            }
             for &v in vals {
                 stack.push(Task::Expr(v, UseRole::ReturnValue));
             }
@@ -257,30 +277,44 @@ pub(super) fn step_stmt(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: StmtId
             stack.push(Task::Expr(*value, UseRole::PureValue));
             push_index_keys(stack, keys);
         }
-        Stmt::Push { target, value } => {
-            let is_primed = is_primed_loop_push(target, ctx.interner);
-            let is_diag_port = is_diag_push_target(target, &ctx.env, ctx.interner);
-            if ctx.in_diag_region && !is_primed && !is_diag_port {
-                ctx.record_diag_effect(
-                    span,
-                    "non-diagnostic external port write inside `@diagnostic` region",
-                );
-            }
-            let push_role = if is_diag_port {
-                UseRole::DiagnosticSink
-            } else if is_primed {
-                role.into_value_role()
-            } else {
-                UseRole::PureValue
-            };
-            for &k in &target.keys {
-                stack.push(Task::Expr(k, UseRole::PureValue));
-            }
-            stack.push(Task::Expr(*value, push_role));
-        }
+        Stmt::Push { target, value } => step_push_stmt(ctx, stack, target, *value, span, role),
         Stmt::Decl(did) => stack.push(Task::Decl(*did, role)),
-        Stmt::Break | Stmt::Error => {}
+        Stmt::Break => {
+            if ctx.in_diag_region && !ctx.in_nested_callable && ctx.diag_loop_depth == 0 {
+                ctx.record_diag_effect(span, "`break` escaping `@diagnostic` / `@log` region");
+            }
+        }
+        Stmt::Error => {}
     }
+}
+
+fn step_push_stmt(
+    ctx: &mut WalkCtx<'_>,
+    stack: &mut Vec<Task>,
+    target: &zed_syntax::ast::PushTarget,
+    value: zed_syntax::ast::ExprId,
+    span: Span,
+    role: UseRole,
+) {
+    let is_primed = is_primed_loop_push(target, ctx.interner);
+    let is_diag_port = is_diag_push_target(target, &ctx.env, ctx.interner);
+    if ctx.in_diag_region && !is_primed && !is_diag_port {
+        ctx.record_diag_effect(
+            span,
+            "non-diagnostic external port write inside `@diagnostic` region",
+        );
+    }
+    let push_role = if is_diag_port {
+        UseRole::DiagnosticSink
+    } else if is_primed {
+        role.into_value_role()
+    } else {
+        UseRole::PureValue
+    };
+    for &k in &target.keys {
+        stack.push(Task::Expr(k, UseRole::PureValue));
+    }
+    stack.push(Task::Expr(value, push_role));
 }
 
 pub(super) fn step_nested_decl(
@@ -356,22 +390,34 @@ fn step_nested_fn_decl(
     let prev_diag = ctx.in_diagnostic_fn;
     let prev_memo = ctx.in_memoized;
     let prev_region = ctx.in_diag_region;
+    let prev_nested = ctx.in_nested_callable;
+    let prev_loop_d = ctx.diag_loop_depth;
     let is_diag_sink =
         has_annot(annots, ctx.interner, "diagnostic") || has_annot(annots, ctx.interner, "log");
     let next_diag = is_diag_sink || has_annot(annots, ctx.interner, "law");
     let next_memo = prev_memo || has_annot(annots, ctx.interner, "memoized");
-    let (leaks_loc, is_impure) = ctx.env.eval_nested_fn_flags(inner_id, next_diag);
+    let (leaks_loc, is_impure) = ctx
+        .env
+        .eval_nested_fn_flags(ctx.interner, inner_id, next_diag);
     ctx.env
         .set_local_diag(name, is_diag_sink, leaks_loc, is_impure);
     ctx.in_diagnostic_fn = next_diag;
     ctx.in_memoized = next_memo;
-    ctx.in_diag_region = next_diag;
+    ctx.in_diag_region = is_diag_sink;
+    ctx.in_nested_callable = true;
+    ctx.diag_loop_depth = 0;
     let r = if next_diag {
         UseRole::DiagnosticSink
     } else {
         UseRole::ReturnValue
     };
-    stack.push(Task::RestoreFlags(prev_diag, prev_memo, prev_region));
+    stack.push(Task::RestoreFlags(
+        prev_diag,
+        prev_memo,
+        prev_region,
+        prev_nested,
+        prev_loop_d,
+    ));
     stack.push(Task::PopScope);
     stack.push(Task::Expr(body, r));
     seed_param_defaults(ctx, stack, params);
@@ -385,10 +431,11 @@ fn bind_targets_and_rhs(
     value: zed_syntax::ast::ExprId,
 ) {
     let rhs_tainted = expr_is_tainted(ctx.ast, value, ctx.interner, &ctx.env.tainted);
+    let (is_impure, is_unk) = classify_local_rhs_callable(ctx.ast, ctx.interner, &ctx.env, value);
     let is_direct_alias = matches!(ctx.ast.expr(value), Some(Expr::Name(_))) && rhs_tainted;
     for t in targets {
         if let BindTarget::Name(sym) = t {
-            stack.push(Task::BindTaint(*sym, rhs_tainted));
+            stack.push(Task::BindLocal(*sym, rhs_tainted, is_impure, is_unk));
         }
     }
     if ctx.in_memoized && rhs_tainted {
@@ -396,6 +443,48 @@ fn bind_targets_and_rhs(
         ctx.record_observation(sp, UseRole::PureValue);
     } else if !is_direct_alias {
         stack.push(Task::Expr(value, UseRole::PureValue));
+    }
+}
+
+pub(super) fn untaint_pattern(ctx: &mut WalkCtx<'_>, root: PatId) {
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        let Some(pat) = ctx.ast.pat(pid) else {
+            continue;
+        };
+        match pat {
+            Pat::Name(sym)
+            | Pat::Is {
+                binder: Some(sym), ..
+            } => ctx.env.set_local_var(*sym, false, false, true),
+            Pat::Tuple(ps) | Pat::Or(ps) => stack.extend(ps.iter().copied()),
+            Pat::Atom {
+                fields, positional, ..
+            } => {
+                stack.extend(positional.iter().copied());
+                for f in fields {
+                    match f.pat {
+                        Some(p) => stack.push(p),
+                        None => ctx.env.set_local_var(f.name, false, false, true),
+                    }
+                }
+            }
+            Pat::Ctor { fields, .. } | Pat::Record(fields) => {
+                for f in fields {
+                    match f.pat {
+                        Some(p) => stack.push(p),
+                        None => ctx.env.set_local_var(f.name, false, false, true),
+                    }
+                }
+            }
+            Pat::List { items, rest } => {
+                stack.extend(items.iter().copied());
+                if let Some(r) = rest {
+                    ctx.env.set_local_var(*r, false, false, true);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

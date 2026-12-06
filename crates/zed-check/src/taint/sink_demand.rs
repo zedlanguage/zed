@@ -10,6 +10,8 @@
 
 use zed_diag::DiagDoc;
 use zed_ds::DenseMap;
+use zed_hash::FastHashSet;
+use zed_intern::Interner;
 use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId};
 
@@ -43,12 +45,14 @@ impl TaintBuilder<'_> {
         expr_vals: &DenseMap<u32, TaintVal>,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
-        for (slot, arg) in args.iter().enumerate() {
+        let slots = map_sink_call_arg_slots(rule, self.interner, args, 0);
+        for (pos, arg) in args.iter().enumerate() {
+            let slot = slots[pos];
             let lbl = arg.label.and_then(|s| self.interner.resolve(s));
             if !rule.demands_clean_arg(slot, lbl) {
                 continue;
             }
-            let av = arg_vals.get(slot).copied().unwrap_or(TaintVal::CLEAN);
+            let av = arg_vals.get(pos).copied().unwrap_or(TaintVal::CLEAN);
             let (tv, span) = self.sink_slot_val(rule, arg.value, av, arg.span, expr_vals);
             self.record_and_report_sink(rule, slot, tv, span, violations.as_deref_mut());
         }
@@ -82,8 +86,9 @@ impl TaintBuilder<'_> {
             self.record_and_report_sink(rule, 0, tv, span, violations.as_deref_mut());
         }
         let slot_offset = usize::from(ufcs_free);
+        let slots = map_sink_call_arg_slots(rule, self.interner, args, slot_offset);
         for (pos, arg) in args.iter().enumerate() {
-            let slot = pos + slot_offset;
+            let slot = slots[pos];
             let lbl = arg.label.and_then(|s| self.interner.resolve(s));
             if !rule.demands_clean_arg(slot, lbl) {
                 continue;
@@ -94,7 +99,7 @@ impl TaintBuilder<'_> {
         }
     }
 
-    fn sink_slot_val(
+    pub(super) fn sink_slot_val(
         &self,
         rule: &TaintSinkRule,
         val_expr: Option<ExprId>,
@@ -118,7 +123,7 @@ impl TaintBuilder<'_> {
         }
     }
 
-    fn record_and_report_sink(
+    pub(super) fn record_and_report_sink(
         &mut self,
         rule: &TaintSinkRule,
         slot: usize,
@@ -161,8 +166,9 @@ impl TaintBuilder<'_> {
         for (idx, &tv) in arg_vals.iter().enumerate().take(param_offset) {
             slots.push((idx, tv, recv_span));
         }
+        let param_indices = map_call_arg_param_indices(&self.nodes[nid], args, param_offset);
         for (pos, arg) in args.iter().enumerate() {
-            let pidx = resolve_arg_param_index(&self.nodes[nid], arg, pos, param_offset);
+            let pidx = param_indices[pos];
             if let Some(&tv) = arg_vals.get(pos + param_offset) {
                 slots.push((pidx, tv, arg.span));
             }
@@ -233,24 +239,7 @@ impl TaintBuilder<'_> {
     }
 }
 
-/// Maps a call argument onto its callee parameter index (labels first, then position).
-pub(super) fn resolve_arg_param_index(
-    meta: &CallableMeta,
-    arg: &CallArg,
-    pos: usize,
-    param_offset: usize,
-) -> usize {
-    if let Some(lbl) = arg.label {
-        meta.params
-            .iter()
-            .position(|p| p.name == lbl)
-            .unwrap_or(pos + param_offset)
-    } else {
-        pos + param_offset
-    }
-}
-
-fn make_param_sink_violation(
+pub(super) fn make_param_sink_violation(
     callee_name: &str,
     param_idx: usize,
     actual: TaintSet,
@@ -279,4 +268,172 @@ fn make_param_sink_violation(
         boundary_span: Some(param_span),
         diag,
     }
+}
+
+/// Maps each explicit `CallArg` (`args[pos]`) to its canonical callee parameter
+/// index (`>= param_offset`), binding named arguments first and filling
+/// remaining unbound parameter slots left-to-right with unlabeled arguments.
+pub(super) fn map_call_arg_param_indices(
+    meta: &CallableMeta,
+    args: &[CallArg],
+    param_offset: usize,
+) -> Vec<usize> {
+    let slot_cap = meta.params.len().max(args.len() + param_offset);
+    let mut assigned = vec![false; slot_cap];
+    for slot in assigned.iter_mut().take(param_offset.min(slot_cap)) {
+        *slot = true;
+    }
+    let mut out = vec![usize::MAX; args.len()];
+    for (pos, arg) in args.iter().enumerate() {
+        if let Some(lbl) = arg.label
+            && let Some(idx) = meta
+                .params
+                .iter()
+                .enumerate()
+                .skip(param_offset)
+                .find_map(|(i, p)| (p.name == lbl).then_some(i))
+        {
+            out[pos] = idx;
+            if idx < assigned.len() {
+                assigned[idx] = true;
+            }
+        }
+    }
+    let mut next_free = param_offset;
+    for slot in &mut out {
+        if *slot != usize::MAX {
+            continue;
+        }
+        while next_free < assigned.len() && assigned[next_free] {
+            next_free += 1;
+        }
+        *slot = next_free;
+        if next_free < assigned.len() {
+            assigned[next_free] = true;
+        }
+        next_free += 1;
+    }
+    out
+}
+
+/// Maps each explicit `CallArg` at a `TaintSinkRule` call site to its canonical
+/// positional slot, skipping clean slots already claimed by clean-labeled args
+/// while preserving slot 0 for unlabeled args preceded by non-clean labels.
+pub(super) fn map_sink_call_arg_slots(
+    rule: &TaintSinkRule,
+    interner: &Interner,
+    args: &[CallArg],
+    slot_offset: usize,
+) -> Vec<usize> {
+    let mut claimed_clean: FastHashSet<usize> = FastHashSet::default();
+    for arg in args {
+        if let Some(lbl) = arg.label.and_then(|s| interner.resolve(s))
+            && rule.clean_arg_labels.iter().any(|c| c == lbl)
+            && let Some(&slot) = rule
+                .clean_arg_slots
+                .iter()
+                .find(|&&s| s >= slot_offset && !claimed_clean.contains(&s))
+        {
+            claimed_clean.insert(slot);
+        }
+    }
+    let mut out = Vec::with_capacity(args.len());
+    let mut next_pos = slot_offset;
+    for (pos, arg) in args.iter().enumerate() {
+        if arg.label.is_some() {
+            out.push(pos + slot_offset);
+        } else {
+            while claimed_clean.contains(&next_pos) {
+                next_pos += 1;
+            }
+            out.push(next_pos);
+            next_pos += 1;
+        }
+    }
+    out
+}
+
+/// Maps receiver and explicit arguments onto `meta`'s parameter slots and
+/// applies `sum` to compute the call's output [`TaintVal`] and per-slot taints.
+pub(super) fn apply_single_callee_mapped(
+    meta: &CallableMeta,
+    sum: &TaintSummary,
+    args: &[CallArg],
+    arg_vals: &[TaintVal],
+    param_offset: usize,
+    all_in_secret: TaintSet,
+) -> (TaintVal, Vec<TaintSet>) {
+    let param_indices = map_call_arg_param_indices(meta, args, param_offset);
+    let max_idx = param_indices.iter().copied().max().map_or(0, |m| m + 1);
+    let slot_count = meta.params.len().max(arg_vals.len()).max(max_idx);
+    let mut mapped_taints = vec![TaintSet::CLEAN; slot_count];
+    let mut mapped_pmasks = vec![0u64; slot_count];
+    for idx in 0..param_offset.min(arg_vals.len()) {
+        mapped_taints[idx] = mapped_taints[idx].join(arg_vals[idx].effective());
+        mapped_pmasks[idx] |= arg_vals[idx].param_mask;
+    }
+    for (pos, &pidx) in param_indices.iter().enumerate() {
+        if let Some(av) = arg_vals.get(pos + param_offset)
+            && pidx < slot_count
+        {
+            mapped_taints[pidx] = mapped_taints[pidx].join(av.effective());
+            mapped_pmasks[pidx] |= av.param_mask;
+        }
+    }
+    let res_t = sum.apply_to_args(&mapped_taints);
+    let mut res_pmask = 0u64;
+    for (idx, &pm) in mapped_pmasks.iter().enumerate() {
+        if sum.param_flows_to_return(idx) {
+            res_pmask |= pm;
+        }
+    }
+    let res_sec = sum.secret_taint.join(if sum.param_to_return_mask != 0 {
+        all_in_secret
+    } else {
+        TaintSet::CLEAN
+    });
+    let (res_outer_owner, res_outer_pmask) =
+        collect_mapped_outer_pmask(sum, &param_indices, arg_vals, param_offset);
+    (
+        TaintVal {
+            val: res_t,
+            domain: sum.domain_taint,
+            secret: res_sec,
+            param_mask: res_pmask,
+            outer_owner: res_outer_owner,
+            outer_pmask: res_outer_pmask,
+        },
+        mapped_taints,
+    )
+}
+
+fn collect_mapped_outer_pmask(
+    sum: &TaintSummary,
+    param_indices: &[usize],
+    arg_vals: &[TaintVal],
+    param_offset: usize,
+) -> (Option<u32>, u64) {
+    let mut owner: Option<u32> = None;
+    let mut pmask = 0u64;
+    let mut merge = |pidx: usize, av: &TaintVal| {
+        if sum.param_flows_to_return(pidx)
+            && let Some(o) = av.outer_owner
+        {
+            if owner == Some(o) {
+                pmask |= av.outer_pmask;
+            } else if owner.is_none() {
+                owner = Some(o);
+                pmask = av.outer_pmask;
+            }
+        }
+    };
+    for (idx, av) in arg_vals.iter().enumerate().take(param_offset) {
+        merge(idx, av);
+    }
+    for (pos, &pidx) in param_indices.iter().enumerate() {
+        if let Some(av) = arg_vals.get(pos + param_offset) {
+            merge(pidx, av);
+        }
+    }
+    (owner, pmask)
 }

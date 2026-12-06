@@ -6,8 +6,9 @@
 use zed_intern::SymId;
 use zed_syntax::ast::{AstArena, CallArg, DeclId, Expr, ExprId, Param, Type, TypeArg, TypeId};
 
+pub(in super::super) use super::block_origin::resolve_fn_type_aliases;
 use super::block_origin::{push_origin_children, step_block_origin, step_ret_origin};
-use super::{ErasedIndex, WalkState};
+use super::{ErasedIndex, RecvKind, WalkState};
 
 /// Static effect origin tracked per local binding and expression inside `@erased`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,30 +89,9 @@ pub(in super::super) fn type_contains_arrow(
     false
 }
 
-fn push_type_args(args: &[TypeArg], stack: &mut Vec<TypeId>) {
+pub(super) fn push_type_args(args: &[TypeArg], stack: &mut Vec<TypeId>) {
     for a in args {
         stack.push(a.ty);
-    }
-}
-
-/// Resolves chained top-level function type aliases to a fixpoint regardless
-/// of declaration order.
-pub(in super::super) fn resolve_fn_type_aliases(
-    ast: &AstArena,
-    index: &mut ErasedIndex,
-    aliases: &[(SymId, TypeId)],
-) {
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &(alias_name, ty_id) in aliases {
-            if !index.fn_type_aliases.contains(&alias_name)
-                && type_contains_arrow(ast, index, ty_id)
-            {
-                index.fn_type_aliases.insert(alias_name);
-                changed = true;
-            }
-        }
     }
 }
 
@@ -330,9 +310,25 @@ fn step_expr_origin_compound(
             }
             CallableOrigin::KnownPure
         }
+        Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
+            let recv_struct = match state.ast.expr(*receiver) {
+                Some(Expr::Name(sym)) => match state.var_structs.get(sym).copied().flatten() {
+                    Some(RecvKind::Struct(s)) => Some(s),
+                    _ => None,
+                },
+                Some(Expr::This) => state.this_struct,
+                _ => None,
+            };
+            if let Some(s) = recv_struct
+                && state.index.struct_declared_fields.contains(&(s, *field))
+                && !state.index.arrow_fields.contains(&(s, *field))
+            {
+                return CallableOrigin::UnknownParam;
+            }
+            kids.push(*receiver);
+            CallableOrigin::KnownPure
+        }
         Expr::Index { receiver, .. }
-        | Expr::Field { receiver, .. }
-        | Expr::SafeField { receiver, .. }
         | Expr::Annotated { expr: receiver, .. }
         | Expr::WithFacet { base: receiver, .. } => {
             kids.push(*receiver);

@@ -15,6 +15,7 @@ use zed_syntax::ast::{AstArena, DeclId, ExprId};
 use crate::effects::EffectTable;
 
 use super::lattice::{TaintLattice, TaintSet};
+use super::sink_val::ParamFnCallSite;
 use super::sinks::{SanitizerAuditEntry, TaintConfig, TaintViolation, make_return_violation};
 use super::transfer::{TaintVal, extract_secret_subset, untrusted_id};
 use super::{TaintSummary, TaintTable, compute_taint_summary_digest};
@@ -72,6 +73,7 @@ pub(super) struct TaintBuilder<'a> {
     pub(super) local_sink_aliases: FastHashMap<DefId, String>,
     pub(super) value_bind_nodes: FastHashMap<DefId, u32>,
     pub(super) method_defs: FastHashMap<SymId, Vec<u32>>,
+    pub(super) fn_defs: FastHashMap<SymId, Vec<u32>>,
     pub(super) sanitizer_by_def: FastHashMap<DefId, usize>,
     pub(super) sanitizer_by_prelude: FastHashMap<String, usize>,
     pub(super) sanitizers: Vec<SanitizerAuditEntry>,
@@ -80,6 +82,7 @@ pub(super) struct TaintBuilder<'a> {
     pub(super) dirty_nodes: Vec<usize>,
     pub(super) cur_sink_pmask: u64,
     pub(super) node_sink_pmask: Vec<u64>,
+    pub(super) node_param_fn_calls: Vec<Vec<ParamFnCallSite>>,
 }
 
 /// Runs dead-branch-excluded `O(|AST| + V + E)` taint analysis over a unit using
@@ -175,6 +178,7 @@ impl<'a> TaintBuilder<'a> {
             local_sink_aliases: FastHashMap::default(),
             value_bind_nodes: FastHashMap::default(),
             method_defs: FastHashMap::default(),
+            fn_defs: FastHashMap::default(),
             sanitizer_by_def: FastHashMap::default(),
             sanitizer_by_prelude: FastHashMap::default(),
             sanitizers: Vec::new(),
@@ -183,12 +187,14 @@ impl<'a> TaintBuilder<'a> {
             dirty_nodes: Vec::new(),
             cur_sink_pmask: 0,
             node_sink_pmask: Vec::new(),
+            node_param_fn_calls: Vec::new(),
         }
     }
 
     fn solve_callable_sccs(&mut self) -> (DiGraph, Vec<TaintSummary>) {
         self.node_captured_pmask = vec![None; self.nodes.len()];
         self.node_sink_pmask = vec![0; self.nodes.len()];
+        self.node_param_fn_calls = vec![Vec::new(); self.nodes.len()];
         let mut gb = DiGraphBuilder::with_nodes(self.nodes.len());
         let mut callees = Vec::new();
         for (nid, meta) in self.nodes.iter().enumerate() {

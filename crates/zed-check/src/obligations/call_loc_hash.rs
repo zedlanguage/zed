@@ -14,13 +14,17 @@ use zed_syntax::ast::{
     AstArena, BindTarget, Decl, DeclId, Expr, ExprId, InitTarget, Param, Stmt, StmtId,
 };
 
-use self::effect::expr_has_non_diag_effect;
+use self::effect::{classify_local_rhs_callable, expr_has_non_diag_effect};
 pub(super) use self::env::{
-    ScopedDiagEnv, expr_is_tainted, is_diag_push_target, is_primed_loop_push, sym_str,
+    ScopedDiagEnv, expr_is_tainted, is_diag_push_target, is_hof_combinator_name,
+    is_primed_loop_push, sym_str,
 };
 pub(super) use self::scan::collect_diag_fn_index;
-use super::call_loc_hash_ast::hash_expr_compound;
 pub(super) use super::call_loc_hash_ast::{has_annot, peel_annots};
+use super::call_loc_hash_ast::{
+    hash_expr_compound, hash_top_indexed_header, hash_top_push_header, hash_top_struct_header,
+    step_hash_nested_fn,
+};
 
 pub(super) fn write_sym_lit(h: &mut Hasher, tag: u8, s: SymId, interner: &Interner) {
     h.write_tag(tag);
@@ -30,7 +34,7 @@ pub(super) fn write_sym_lit(h: &mut Hasher, tag: u8, s: SymId, interner: &Intern
 pub(super) enum HashTask {
     Expr(ExprId),
     NestedFn(DeclId),
-    BindLocal(SymId, bool),
+    BindLocal(SymId, bool, bool, bool),
     BindNestedFn(SymId, bool, bool),
     EnterScope,
     PopScope,
@@ -43,7 +47,16 @@ struct HashCtx<'a> {
     effect_cache: FastHashMap<ExprId, (u64, bool)>,
 }
 
-impl HashCtx<'_> {
+impl<'a> HashCtx<'a> {
+    fn new(ast: &'a AstArena, interner: &'a Interner, diag_index: &'a env::DiagFnIndex) -> Self {
+        Self {
+            ast,
+            interner,
+            env: ScopedDiagEnv::new(diag_index),
+            effect_cache: FastHashMap::default(),
+        }
+    }
+
     fn has_non_diag_effect(&mut self, expr_id: ExprId) -> bool {
         expr_has_non_diag_effect(
             self.ast,
@@ -98,48 +111,74 @@ pub fn semantic_ast_digest_erasing_call_location(
     h.write_str("zed.check.obligations.call_loc_erased.v1");
     let empty = FastHashSet::default();
     for &did in top_decls {
-        let (annots, inner) = peel_annots(ast, did);
-        let is_diag =
-            has_annot(&annots, interner, "diagnostic") || has_annot(&annots, interner, "log");
-        match ast.decl(inner) {
-            Some(
-                Decl::Function {
-                    name, params, body, ..
-                }
-                | Decl::Method {
-                    name, params, body, ..
-                },
-            ) => {
-                if is_diag && !diag_index.impure_diag_fns.contains(name) {
-                    continue;
-                }
-                h.write_tag(1);
-                h.write_str(sym_str(interner, *name));
-                let mut hctx = HashCtx {
-                    ast,
-                    interner,
-                    env: ScopedDiagEnv::new(&diag_index),
-                    effect_cache: FastHashMap::default(),
-                };
-                hash_fn_params_and_body(&mut h, &mut hctx, params, *body, &empty);
-            }
-            Some(Decl::Bind { value, .. }) => {
-                if is_diag {
-                    continue;
-                }
-                h.write_tag(2);
-                let mut hctx = HashCtx {
-                    ast,
-                    interner,
-                    env: ScopedDiagEnv::new(&diag_index),
-                    effect_cache: FastHashMap::default(),
-                };
-                hash_expr_erasing_call_loc(&mut h, &mut hctx, *value);
-            }
-            _ => {}
-        }
+        hash_top_decl(&mut h, ast, interner, &diag_index, did, &empty);
     }
     h.finish()
+}
+
+fn hash_top_decl(
+    h: &mut Hasher,
+    ast: &AstArena,
+    interner: &Interner,
+    diag_index: &env::DiagFnIndex,
+    did: DeclId,
+    empty: &FastHashSet<SymId>,
+) {
+    let (annots, inner) = peel_annots(ast, did);
+    let is_diag = has_annot(&annots, interner, "diagnostic") || has_annot(&annots, interner, "log");
+    let mut hctx = HashCtx::new(ast, interner, diag_index);
+    match ast.decl(inner) {
+        Some(
+            Decl::Function {
+                name, params, body, ..
+            }
+            | Decl::Method {
+                name, params, body, ..
+            },
+        ) if !(is_diag && !diag_index.impure_diag_fns.contains(name)) => {
+            h.write_tag(1);
+            h.write_str(sym_str(interner, *name));
+            hash_fn_params_and_body(h, &mut hctx, params, *body, empty);
+        }
+        Some(Decl::Bind { value, .. }) if !is_diag => {
+            h.write_tag(2);
+            hash_expr_erasing_call_loc(h, &mut hctx, *value);
+        }
+        Some(Decl::Struct { name, fields, .. }) => {
+            let mut exprs = Vec::new();
+            hash_top_struct_header(h, *name, fields, interner, &mut exprs);
+            for e in exprs {
+                hash_expr_erasing_call_loc(h, &mut hctx, e);
+            }
+        }
+        Some(Decl::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+            ..
+        }) if !is_diag => {
+            let mut exprs = Vec::new();
+            hash_top_indexed_header(h, *name, keys, *value, boundaries, interner, &mut exprs);
+            for e in exprs {
+                hash_expr_erasing_call_loc(h, &mut hctx, e);
+            }
+        }
+        Some(Decl::Expr(e))
+            if hctx.has_non_diag_effect(*e) || (!is_diag && !hctx.is_erased_stmt(*e)) =>
+        {
+            h.write_tag(5);
+            hash_expr_erasing_call_loc(h, &mut hctx, *e);
+        }
+        Some(Decl::Push { target, value }) if !is_diag_push_target(target, &hctx.env, interner) => {
+            let mut exprs = Vec::new();
+            hash_top_push_header(h, target, *value, interner, &mut exprs);
+            for e in exprs {
+                hash_expr_erasing_call_loc(h, &mut hctx, e);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn hash_fn_params_and_body(
@@ -154,10 +193,10 @@ fn hash_fn_params_and_body(
         if p.default
             .is_some_and(|d| expr_is_tainted(hctx.ast, d, hctx.interner, outer_tainted))
         {
-            hctx.env.set_taint(p.name, true);
+            hctx.env.set_local_var(p.name, true, false, true);
             continue;
         }
-        hctx.env.set_taint(p.name, false);
+        hctx.env.set_local_var(p.name, false, false, true);
         h.write_str(sym_str(hctx.interner, p.name));
         if let Some(def) = p.default {
             default_exprs.push(def);
@@ -175,63 +214,21 @@ fn hash_expr_erasing_call_loc(h: &mut Hasher, hctx: &mut HashCtx<'_>, root: Expr
         match task {
             HashTask::EnterScope => hctx.env.push_scope(),
             HashTask::PopScope => hctx.env.pop_scope(),
-            HashTask::BindLocal(sym, is_tainted) => hctx.env.set_taint(sym, is_tainted),
+            HashTask::BindLocal(sym, is_tainted, is_impure, is_unk) => {
+                hctx.env.set_local_var(sym, is_tainted, is_impure, is_unk);
+            }
             HashTask::BindNestedFn(sym, is_diag, is_impure) => {
                 hctx.env.set_local_diag(sym, is_diag, false, is_impure);
             }
-            HashTask::NestedFn(inner_id) => step_hash_nested_fn(h, hctx, inner_id, &mut stack),
+            HashTask::NestedFn(inner_id) => step_hash_nested_fn(
+                h,
+                hctx.ast,
+                hctx.interner,
+                &hctx.env.tainted,
+                inner_id,
+                &mut stack,
+            ),
             HashTask::Expr(id) => step_hash_expr(h, hctx, id, &mut stack),
-        }
-    }
-}
-
-fn step_hash_nested_fn(
-    h: &mut Hasher,
-    hctx: &mut HashCtx<'_>,
-    inner_id: DeclId,
-    stack: &mut Vec<HashTask>,
-) {
-    let Some(
-        Decl::Function {
-            name, params, body, ..
-        }
-        | Decl::Method {
-            name, params, body, ..
-        },
-    ) = hctx.ast.decl(inner_id)
-    else {
-        return;
-    };
-    h.write_tag(46);
-    h.write_str(sym_str(hctx.interner, *name));
-    let mut kept_params: Vec<(SymId, Option<ExprId>)> = Vec::new();
-    let mut tainted_params: Vec<SymId> = Vec::new();
-    for p in params {
-        if p.default
-            .is_some_and(|d| expr_is_tainted(hctx.ast, d, hctx.interner, &hctx.env.tainted))
-        {
-            tainted_params.push(p.name);
-        } else {
-            kept_params.push((p.name, p.default));
-        }
-    }
-    h.write_u64(kept_params.len() as u64);
-    for &(pname, def) in &kept_params {
-        h.write_str(sym_str(hctx.interner, pname));
-        h.write_tag(u8::from(def.is_some()));
-    }
-    stack.push(HashTask::PopScope);
-    stack.push(HashTask::Expr(*body));
-    for &(pname, _) in &kept_params {
-        stack.push(HashTask::BindLocal(pname, false));
-    }
-    for tname in tainted_params {
-        stack.push(HashTask::BindLocal(tname, true));
-    }
-    stack.push(HashTask::EnterScope);
-    for &(_, def) in kept_params.iter().rev() {
-        if let Some(d) = def {
-            stack.push(HashTask::Expr(d));
         }
     }
 }
@@ -294,13 +291,33 @@ struct PlannedStmt {
     bind_first: bool,
 }
 
+impl PlannedStmt {
+    fn empty() -> Self {
+        Self {
+            tasks: Vec::new(),
+            binds: Vec::new(),
+            bind_first: false,
+        }
+    }
+
+    fn tasks(tasks: Vec<HashTask>) -> Self {
+        Self {
+            tasks,
+            binds: Vec::new(),
+            bind_first: false,
+        }
+    }
+}
+
 fn plan_bind_stmt(hctx: &mut HashCtx<'_>, targets: &[BindTarget], value: ExprId) -> PlannedStmt {
     let rhs_tainted = expr_is_tainted(hctx.ast, value, hctx.interner, &hctx.env.tainted);
+    let (is_impure, is_unk) =
+        classify_local_rhs_callable(hctx.ast, hctx.interner, &hctx.env, value);
     let mut binds = Vec::new();
     for t in targets {
         if let BindTarget::Name(sym) = t {
-            hctx.env.set_taint(*sym, rhs_tainted);
-            binds.push(HashTask::BindLocal(*sym, rhs_tainted));
+            hctx.env.set_local_var(*sym, rhs_tainted, is_impure, is_unk);
+            binds.push(HashTask::BindLocal(*sym, rhs_tainted, is_impure, is_unk));
         }
     }
     PlannedStmt {
@@ -318,27 +335,28 @@ fn plan_block_stmt(hctx: &mut HashCtx<'_>, sid: StmtId) -> PlannedStmt {
     match hctx.ast.stmt(sid) {
         Some(Stmt::Bind { targets, value, .. }) => plan_bind_stmt(hctx, targets, *value),
         Some(Stmt::Decl(did)) => plan_nested_decl_stmt(hctx, *did),
-        Some(Stmt::Expr(e)) => PlannedStmt {
-            tasks: if hctx.is_erased_stmt(*e) {
-                Vec::new()
+        Some(Stmt::Expr(e)) => {
+            if hctx.is_erased_stmt(*e) {
+                PlannedStmt::empty()
             } else {
-                vec![HashTask::Expr(*e)]
-            },
-            binds: Vec::new(),
-            bind_first: false,
-        },
+                PlannedStmt::tasks(vec![HashTask::Expr(*e)])
+            }
+        }
         Some(Stmt::Initial { target, value, .. }) => {
             let rhs_tainted = expr_is_tainted(hctx.ast, *value, hctx.interner, &hctx.env.tainted);
+            let (is_impure, is_unk) =
+                classify_local_rhs_callable(hctx.ast, hctx.interner, &hctx.env, *value);
             let mut binds = Vec::new();
             match target {
                 InitTarget::Typed { name, .. } => {
-                    hctx.env.set_taint(*name, rhs_tainted);
-                    binds.push(HashTask::BindLocal(*name, rhs_tainted));
+                    hctx.env
+                        .set_local_var(*name, rhs_tainted, is_impure, is_unk);
+                    binds.push(HashTask::BindLocal(*name, rhs_tainted, is_impure, is_unk));
                 }
                 InitTarget::Names(names) => {
                     for &n in names {
-                        hctx.env.set_taint(n, rhs_tainted);
-                        binds.push(HashTask::BindLocal(n, rhs_tainted));
+                        hctx.env.set_local_var(n, rhs_tainted, is_impure, is_unk);
+                        binds.push(HashTask::BindLocal(n, rhs_tainted, is_impure, is_unk));
                     }
                 }
                 InitTarget::FrameBoundary { .. } | InitTarget::Indexed { .. } => {}
@@ -349,21 +367,13 @@ fn plan_block_stmt(hctx: &mut HashCtx<'_>, sid: StmtId) -> PlannedStmt {
                 bind_first: false,
             }
         }
-        Some(Stmt::While(e) | Stmt::Until(e) | Stmt::Push { value: e, .. }) => PlannedStmt {
-            tasks: vec![HashTask::Expr(*e)],
-            binds: Vec::new(),
-            bind_first: false,
-        },
-        Some(Stmt::Return(es)) => PlannedStmt {
-            tasks: es.iter().copied().map(HashTask::Expr).collect(),
-            binds: Vec::new(),
-            bind_first: false,
-        },
-        _ => PlannedStmt {
-            tasks: Vec::new(),
-            binds: Vec::new(),
-            bind_first: false,
-        },
+        Some(Stmt::While(e) | Stmt::Until(e) | Stmt::Push { value: e, .. }) => {
+            PlannedStmt::tasks(vec![HashTask::Expr(*e)])
+        }
+        Some(Stmt::Return(es)) => {
+            PlannedStmt::tasks(es.iter().copied().map(HashTask::Expr).collect())
+        }
+        _ => PlannedStmt::empty(),
     }
 }
 
@@ -373,17 +383,17 @@ fn plan_nested_decl_stmt(hctx: &mut HashCtx<'_>, did: DeclId) -> PlannedStmt {
         has_annot(&annots, hctx.interner, "diagnostic") || has_annot(&annots, hctx.interner, "log");
     match hctx.ast.decl(inner) {
         Some(Decl::Bind { targets, value, .. }) => plan_bind_stmt(hctx, targets, *value),
-        Some(Decl::Expr(e)) => PlannedStmt {
-            tasks: if !hctx.has_non_diag_effect(*e) && (is_annot_diag || hctx.is_erased_stmt(*e)) {
-                Vec::new()
+        Some(Decl::Expr(e)) => {
+            if !hctx.has_non_diag_effect(*e) && (is_annot_diag || hctx.is_erased_stmt(*e)) {
+                PlannedStmt::empty()
             } else {
-                vec![HashTask::Expr(*e)]
-            },
-            binds: Vec::new(),
-            bind_first: false,
-        },
+                PlannedStmt::tasks(vec![HashTask::Expr(*e)])
+            }
+        }
         Some(Decl::Function { name, .. } | Decl::Method { name, .. }) => {
-            let (_, is_impure) = hctx.env.eval_nested_fn_flags(inner, is_annot_diag);
+            let (_, is_impure) = hctx
+                .env
+                .eval_nested_fn_flags(hctx.interner, inner, is_annot_diag);
             let erasable_diag = is_annot_diag && !is_impure;
             hctx.env
                 .set_local_diag(*name, is_annot_diag, false, is_impure);
@@ -397,11 +407,7 @@ fn plan_nested_decl_stmt(hctx: &mut HashCtx<'_>, did: DeclId) -> PlannedStmt {
                 bind_first: true,
             }
         }
-        _ => PlannedStmt {
-            tasks: Vec::new(),
-            binds: Vec::new(),
-            bind_first: false,
-        },
+        _ => PlannedStmt::empty(),
     }
 }
 

@@ -7,6 +7,8 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, ExprId, Param, PushTarget};
 
+use crate::erased::is_builtin_impure_name;
+
 use super::super::call_loc_hash_ast::{has_annot, is_diagnostic_name, peel_annots};
 use super::env::{CALL_LOCATION_IDENT, DiagFnIndex, sym_str};
 use super::scan_step::{ScanTask, push_fn_tasks, push_indexed_tasks, run_scan};
@@ -54,6 +56,8 @@ struct TopClass {
     non_diag_top: FastHashSet<SymId>,
     plain_top: FastHashSet<SymId>,
     all_top_fns: FastHashSet<SymId>,
+    all_top_callables: FastHashSet<SymId>,
+    user_top_free_names: FastHashSet<SymId>,
     top_can_observe_loc: FastHashSet<SymId>,
 }
 
@@ -94,6 +98,8 @@ fn build_index(scanner: UnitScan<'_>) -> DiagFnIndex {
         diag_fns: top.diag_fns,
         non_diag_top: top.non_diag_top,
         plain_top: top.plain_top,
+        all_top_fns: top.all_top_fns,
+        user_top_free_names: top.user_top_free_names,
         effectful_fns,
         impure_diag_fns,
         diag_observes_call_loc,
@@ -111,6 +117,10 @@ fn classify_top_decl(ast: &AstArena, did: DeclId, interner: &Interner, top: &mut
     match ast.decl(inner) {
         Some(Decl::Function { name, .. } | Decl::Method { name, .. }) => {
             top.all_top_fns.insert(*name);
+            top.all_top_callables.insert(*name);
+            if matches!(ast.decl(inner), Some(Decl::Function { .. })) {
+                top.user_top_free_names.insert(*name);
+            }
             if is_diag {
                 top.diag_fns.insert(*name);
                 top.top_can_observe_loc.insert(*name);
@@ -123,11 +133,15 @@ fn classify_top_decl(ast: &AstArena, did: DeclId, interner: &Interner, top: &mut
                 }
             }
         }
-        Some(Decl::Bind { targets, .. }) if !is_diag => {
+        Some(Decl::Bind { targets, .. }) => {
             for t in targets {
                 if let BindTarget::Name(sym) = t {
-                    top.non_diag_top.insert(*sym);
-                    top.plain_top.insert(*sym);
+                    top.all_top_callables.insert(*sym);
+                    top.user_top_free_names.insert(*sym);
+                    if !is_diag {
+                        top.non_diag_top.insert(*sym);
+                        top.plain_top.insert(*sym);
+                    }
                 }
             }
         }
@@ -135,9 +149,12 @@ fn classify_top_decl(ast: &AstArena, did: DeclId, interner: &Interner, top: &mut
             Decl::Struct { name, .. }
             | Decl::IndexedDef { name, .. }
             | Decl::Signature { name, .. },
-        ) if !is_diag => {
-            top.non_diag_top.insert(*name);
-            top.plain_top.insert(*name);
+        ) => {
+            top.user_top_free_names.insert(*name);
+            if !is_diag {
+                top.non_diag_top.insert(*name);
+                top.plain_top.insert(*name);
+            }
         }
         _ => {}
     }
@@ -159,10 +176,17 @@ fn propagate_owner_set(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LocalKind {
+    NestedFn(DeclId),
+    KnownLocal,
+    UnknownCallable,
+}
+
 #[derive(Clone, Copy)]
 struct LocalEntry {
     depth: usize,
-    fn_decl: Option<DeclId>,
+    kind: LocalKind,
 }
 
 pub(super) struct UnitScan<'a> {
@@ -223,10 +247,10 @@ impl<'a> UnitScan<'a> {
         }
     }
 
-    pub(super) fn bind_local(&mut self, sym: SymId, fn_decl: Option<DeclId>) {
+    pub(super) fn bind_local(&mut self, sym: SymId, kind: LocalKind) {
         let entry = LocalEntry {
             depth: self.scope_depth,
-            fn_decl,
+            kind,
         };
         let prev = self.local_depth.insert(sym, entry);
         self.undo.push((sym, prev));
@@ -238,6 +262,16 @@ impl<'a> UnitScan<'a> {
         }
     }
 
+    pub(super) fn is_local_unknown_callable(&self, sym: SymId) -> bool {
+        matches!(
+            self.local_depth.get(&sym),
+            Some(LocalEntry {
+                kind: LocalKind::UnknownCallable,
+                ..
+            })
+        )
+    }
+
     pub(super) fn is_top_diag_port(&self, target: &PushTarget) -> bool {
         let ok = |s: SymId| {
             !self.top.non_diag_top.contains(&s)
@@ -247,39 +281,42 @@ impl<'a> UnitScan<'a> {
     }
 
     pub(super) fn record_sym_ref(&mut self, sym: SymId, allow_local_var: bool) {
-        let Some(frame) = self.frames.last() else {
+        let Some(top_frame) = self.frames.last() else {
             return;
         };
-        let owner = frame.owner;
-        let can_obs = frame.can_observe_loc;
-        let bind_depth = frame.bind_depth;
+        let owner = top_frame.owner;
+        let can_obs = top_frame.can_observe_loc;
 
-        if let Some(&LocalEntry { depth, fn_decl }) = self.local_depth.get(&sym) {
-            if let Some(target_did) = fn_decl {
+        if let Some(&LocalEntry { depth, kind }) = self.local_depth.get(&sym) {
+            if let LocalKind::NestedFn(target_did) = kind {
                 let target = FnOwner::Nested(target_did);
                 self.all_callers_of.entry(target).or_default().push(owner);
                 if can_obs {
                     self.loc_callers_of.entry(target).or_default().push(owner);
                 }
-                if depth < bind_depth
-                    && let FnOwner::Nested(cur_did) = owner
-                {
-                    self.nested_local_callees
-                        .entry(cur_did)
-                        .or_default()
-                        .push(sym);
+                for frame in &self.frames {
+                    if depth < frame.bind_depth
+                        && let FnOwner::Nested(cur_did) = frame.owner
+                    {
+                        self.nested_local_callees
+                            .entry(cur_did)
+                            .or_default()
+                            .push(sym);
+                    }
                 }
                 return;
             }
-            if allow_local_var {
-                if depth < bind_depth
-                    && let FnOwner::Nested(cur_did) = owner
+            for frame in &self.frames {
+                if depth < frame.bind_depth
+                    && let FnOwner::Nested(cur_did) = frame.owner
                 {
                     self.nested_captured_vars
                         .entry(cur_did)
                         .or_default()
                         .push(sym);
                 }
+            }
+            if allow_local_var {
                 return;
             }
         }
@@ -289,7 +326,13 @@ impl<'a> UnitScan<'a> {
             }
             return;
         }
-        if self.top.all_top_fns.contains(&sym) {
+        if !self.top.user_top_free_names.contains(&sym)
+            && is_builtin_impure_name(self.interner, sym)
+            && !is_diagnostic_name(self.interner, sym)
+        {
+            self.mark_current_effectful();
+        }
+        if self.top.all_top_callables.contains(&sym) {
             let target = FnOwner::Top(sym);
             self.all_callers_of.entry(target).or_default().push(owner);
             if can_obs && self.top.top_can_observe_loc.contains(&sym) {
@@ -327,7 +370,24 @@ fn scan_top_decl(
             });
             push_fn_tasks(stack, params, *body);
         }
-        Some(Decl::Bind { value, .. } | Decl::Expr(value)) => stack.push(ScanTask::Expr(*value)),
+        Some(Decl::Bind { targets, value, .. }) => {
+            for t in targets {
+                if let BindTarget::Name(sym) = t {
+                    stack.clear();
+                    sc.frames.clear();
+                    sc.frames.push(OwnerFrame {
+                        owner: FnOwner::Top(*sym),
+                        can_observe_loc: can_obs,
+                        bind_depth: 1,
+                    });
+                    stack.push(ScanTask::Expr(*value));
+                    run_scan(sc, stack, kids);
+                    sc.frames.clear();
+                }
+            }
+            return;
+        }
+        Some(Decl::Expr(value)) => stack.push(ScanTask::Expr(*value)),
         Some(Decl::IndexedDef {
             keys,
             value,

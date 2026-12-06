@@ -3,13 +3,14 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::Hasher;
+use zed_hash::{FastHashSet, Hasher};
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::{
-    Annot, AstArena, BindTarget, Decl, DeclId, DisplayExpr, Expr, Pat, PatId, StringPart,
+    Annot, AstArena, BindTarget, BoundaryItem, Decl, DeclId, DisplayExpr, Expr, ExprId, IndexKey,
+    Pat, PatId, PushTarget, StringPart, StructField,
 };
 
-use super::call_loc_hash::{HashTask, sym_str, write_sym_lit};
+use super::call_loc_hash::{HashTask, expr_is_tainted, sym_str, write_sym_lit};
 
 pub(super) fn is_diagnostic_name(interner: &Interner, sym: SymId) -> bool {
     matches!(
@@ -50,12 +51,12 @@ fn push_pat_untaint_tasks(ast: &AstArena, root: PatId, out: &mut Vec<HashTask>) 
             Pat::Name(sym)
             | Pat::Is {
                 binder: Some(sym), ..
-            } => out.push(HashTask::BindLocal(*sym, false)),
+            } => out.push(HashTask::BindLocal(*sym, false, false, true)),
             Pat::Ctor { fields, .. } | Pat::Record(fields) => {
                 for f in fields {
                     match f.pat {
                         Some(sub) => pstack.push(sub),
-                        None => out.push(HashTask::BindLocal(f.name, false)),
+                        None => out.push(HashTask::BindLocal(f.name, false, false, true)),
                     }
                 }
             }
@@ -65,7 +66,7 @@ fn push_pat_untaint_tasks(ast: &AstArena, root: PatId, out: &mut Vec<HashTask>) 
                 for f in fields {
                     match f.pat {
                         Some(sub) => pstack.push(sub),
-                        None => out.push(HashTask::BindLocal(f.name, false)),
+                        None => out.push(HashTask::BindLocal(f.name, false, false, true)),
                     }
                 }
                 pstack.extend(positional.iter().copied());
@@ -73,7 +74,7 @@ fn push_pat_untaint_tasks(ast: &AstArena, root: PatId, out: &mut Vec<HashTask>) 
             Pat::Tuple(items) | Pat::Or(items) => pstack.extend(items.iter().copied()),
             Pat::List { items, rest } => {
                 if let Some(sym) = rest {
-                    out.push(HashTask::BindLocal(*sym, false));
+                    out.push(HashTask::BindLocal(*sym, false, false, true));
                 }
                 pstack.extend(items.iter().copied());
             }
@@ -220,7 +221,7 @@ fn hash_expr_loops(h: &mut Hasher, expr: &Expr, interner: &Interner, stack: &mut
             stack.push(HashTask::PopScope);
             stack.push(HashTask::Expr(*body));
             for p in params {
-                stack.push(HashTask::BindLocal(p.name, false));
+                stack.push(HashTask::BindLocal(p.name, false, false, true));
             }
             stack.push(HashTask::EnterScope);
         }
@@ -230,7 +231,7 @@ fn hash_expr_loops(h: &mut Hasher, expr: &Expr, interner: &Interner, stack: &mut
             stack.push(HashTask::Expr(*body));
             if let Some(sv) = step_var {
                 h.write_str(sym_str(interner, *sv));
-                stack.push(HashTask::BindLocal(*sv, false));
+                stack.push(HashTask::BindLocal(*sv, false, false, false));
             }
             stack.push(HashTask::EnterScope);
         }
@@ -246,7 +247,7 @@ fn hash_expr_loops(h: &mut Hasher, expr: &Expr, interner: &Interner, stack: &mut
                 for b in &g.binders {
                     if let BindTarget::Name(sym) = b {
                         h.write_str(sym_str(interner, *sym));
-                        stack.push(HashTask::BindLocal(*sym, false));
+                        stack.push(HashTask::BindLocal(*sym, false, false, true));
                     }
                 }
                 stack.push(HashTask::Expr(g.iter));
@@ -309,5 +310,162 @@ fn hash_expr_misc(h: &mut Hasher, expr: &Expr, interner: &Interner, stack: &mut 
             h.write_str(&format!("{op:?}"));
         }
         _ => h.write_tag(45),
+    }
+}
+
+/// Collects top-level `Decl::Struct` field headers and default expressions into
+/// `h` / `exprs` for [`super::call_loc_hash::semantic_ast_digest_erasing_call_location`].
+pub(super) fn hash_top_struct_header(
+    h: &mut Hasher,
+    name: SymId,
+    fields: &[StructField],
+    interner: &Interner,
+    exprs: &mut Vec<ExprId>,
+) {
+    h.write_tag(3);
+    h.write_str(sym_str(interner, name));
+    h.write_u64(fields.len() as u64);
+    for f in fields {
+        match f {
+            StructField::Typed {
+                name: fname,
+                default,
+                ..
+            } => {
+                h.write_tag(1);
+                h.write_str(sym_str(interner, *fname));
+                h.write_tag(u8::from(default.is_some()));
+                if let Some(d) = default {
+                    exprs.push(*d);
+                }
+            }
+            StructField::Import { path, .. } => {
+                h.write_tag(2);
+                h.write_u64(path.len() as u64);
+                for &sym in path {
+                    h.write_str(sym_str(interner, sym));
+                }
+            }
+        }
+    }
+}
+
+/// Collects top-level `Decl::IndexedDef` headers and expressions.
+pub(super) fn hash_top_indexed_header(
+    h: &mut Hasher,
+    name: SymId,
+    keys: &[IndexKey],
+    value: ExprId,
+    boundaries: &[BoundaryItem],
+    interner: &Interner,
+    exprs: &mut Vec<ExprId>,
+) {
+    h.write_tag(4);
+    h.write_str(sym_str(interner, name));
+    h.write_u64(keys.len() as u64);
+    push_index_keys_for_hash(h, keys, interner, exprs);
+    h.write_u64(boundaries.len() as u64);
+    for b in boundaries {
+        push_index_keys_for_hash(h, &b.keys, interner, exprs);
+        exprs.push(b.value);
+    }
+    exprs.push(value);
+}
+
+/// Collects top-level `Decl::Push` target metadata and expressions.
+pub(super) fn hash_top_push_header(
+    h: &mut Hasher,
+    target: &PushTarget,
+    value: ExprId,
+    interner: &Interner,
+    exprs: &mut Vec<ExprId>,
+) {
+    h.write_tag(6);
+    h.write_u64(target.path.len() as u64);
+    for &p in &target.path {
+        h.write_str(sym_str(interner, p));
+    }
+    h.write_tag(u8::from(target.port.is_some()));
+    if let Some(p) = target.port {
+        h.write_str(sym_str(interner, p));
+    }
+    h.write_u64(target.keys.len() as u64);
+    exprs.extend(target.keys.iter().copied());
+    exprs.push(value);
+}
+
+fn push_index_keys_for_hash(
+    h: &mut Hasher,
+    keys: &[IndexKey],
+    interner: &Interner,
+    exprs: &mut Vec<ExprId>,
+) {
+    for k in keys {
+        match k {
+            IndexKey::Bound { name, iter, .. } => {
+                h.write_tag(1);
+                h.write_str(sym_str(interner, *name));
+                exprs.push(*iter);
+            }
+            IndexKey::Expr { expr, .. } => {
+                h.write_tag(2);
+                exprs.push(*expr);
+            }
+        }
+    }
+}
+
+/// Hashes a nested non-erasable function or method declaration into `h`,
+/// stripping `callLocation`-defaulted parameters cleanly.
+pub(super) fn step_hash_nested_fn(
+    h: &mut Hasher,
+    ast: &AstArena,
+    interner: &Interner,
+    tainted: &FastHashSet<SymId>,
+    inner_id: DeclId,
+    stack: &mut Vec<HashTask>,
+) {
+    let Some(
+        Decl::Function {
+            name, params, body, ..
+        }
+        | Decl::Method {
+            name, params, body, ..
+        },
+    ) = ast.decl(inner_id)
+    else {
+        return;
+    };
+    h.write_tag(46);
+    h.write_str(sym_str(interner, *name));
+    let mut kept_params: Vec<(SymId, Option<ExprId>)> = Vec::new();
+    let mut tainted_params: Vec<SymId> = Vec::new();
+    for p in params {
+        if p.default
+            .is_some_and(|d| expr_is_tainted(ast, d, interner, tainted))
+        {
+            tainted_params.push(p.name);
+        } else {
+            kept_params.push((p.name, p.default));
+        }
+    }
+    h.write_u64(kept_params.len() as u64);
+    for &(pname, def) in &kept_params {
+        h.write_str(sym_str(interner, pname));
+        h.write_tag(u8::from(def.is_some()));
+    }
+    stack.push(HashTask::PopScope);
+    stack.push(HashTask::Expr(*body));
+    for &(pname, _) in &kept_params {
+        stack.push(HashTask::BindLocal(pname, false, false, true));
+    }
+    for tname in tainted_params {
+        stack.push(HashTask::BindLocal(tname, true, false, true));
+    }
+    stack.push(HashTask::EnterScope);
+    for &(_, def) in kept_params.iter().rev() {
+        if let Some(d) = def {
+            stack.push(HashTask::Expr(d));
+        }
     }
 }

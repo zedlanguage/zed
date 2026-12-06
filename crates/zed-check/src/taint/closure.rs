@@ -11,13 +11,12 @@ use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
 use zed_syntax::ast::{Expr, ExprId};
 
-use crate::effects::{
-    is_builtin_or_unresolved_callee, push_non_block_children, push_stmt_body_exprs,
-};
+use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 
 use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
 use super::lattice::TaintSet;
+use super::sink_val::expr_may_name_direct_sink;
 use super::transfer::TaintVal;
 
 impl TaintBuilder<'_> {
@@ -51,29 +50,28 @@ impl TaintBuilder<'_> {
                 }
             }
             Expr::Name(sym) => {
+                let mut changed = false;
                 if let Some(Resolution::Single(target_def)) = self.resolved.expr_resolution(value) {
                     if let Some(&nid) = self.node_idx.get(&TaintNodeKey::Def(*target_def))
                         && !self.nodes[nid as usize].is_value_bind
                     {
-                        return insert_fn_alias(&mut self.local_fn_aliases, def_id, &[nid]);
-                    }
-                    if let Some(aliased) = self.local_fn_aliases.get(target_def).cloned() {
-                        return insert_fn_alias(&mut self.local_fn_aliases, def_id, &aliased);
+                        changed |= insert_fn_alias(&mut self.local_fn_aliases, def_id, &[nid]);
+                    } else if let Some(aliased) = self.local_fn_aliases.get(target_def).cloned() {
+                        changed |= insert_fn_alias(&mut self.local_fn_aliases, def_id, &aliased);
                     }
                     if let Some(sink_name) = self.local_sink_aliases.get(target_def).cloned() {
-                        return insert_sink_alias(&mut self.local_sink_aliases, def_id, sink_name);
+                        changed |=
+                            insert_sink_alias(&mut self.local_sink_aliases, def_id, sink_name);
                     }
                 }
-                if is_builtin_or_unresolved_callee(self.resolved, value)
+                if expr_may_name_direct_sink(self.resolved, value)
                     && let Some(name) = self.interner.resolve(*sym)
                     && self.config.find_sink(name, false).is_some()
                 {
-                    return insert_sink_alias(
-                        &mut self.local_sink_aliases,
-                        def_id,
-                        name.to_owned(),
-                    );
+                    changed |=
+                        insert_sink_alias(&mut self.local_sink_aliases, def_id, name.to_owned());
                 }
+                return changed;
             }
             _ => {}
         }
@@ -105,9 +103,12 @@ impl TaintBuilder<'_> {
         while let Some(pos) = queue.pop_front() {
             in_q[pos] = false;
             let nid = comp[pos].index();
+            let prev_pfc_len = self.node_param_fn_calls[nid].len();
             let raw = self.compute_node_summary(nid, summaries, scratch_exprs);
             let joined = join_summary(&summaries[nid], &raw);
-            if summary_changed(&summaries[nid], &joined) {
+            if summary_changed(&summaries[nid], &joined)
+                || self.node_param_fn_calls[nid].len() != prev_pfc_len
+            {
                 summaries[nid] = joined;
                 for &pred_pos in &rev_in_comp[pos] {
                     if !in_q[pred_pos] {
@@ -153,9 +154,11 @@ impl TaintBuilder<'_> {
         while let Some(nid) = queue.pop_front() {
             in_q[nid] = false;
             let prev_cap = self.node_captured_pmask[nid];
+            let prev_pfc_len = self.node_param_fn_calls[nid].len();
             let raw = self.compute_node_summary(nid, &summaries, &mut scratch_exprs);
             let joined = join_summary(&summaries[nid], &raw);
-            let cap_changed = self.node_captured_pmask[nid] != prev_cap;
+            let cap_changed = self.node_captured_pmask[nid] != prev_cap
+                || self.node_param_fn_calls[nid].len() != prev_pfc_len;
             if summary_changed(&summaries[nid], &joined) || cap_changed {
                 summaries[nid] = joined;
                 for &pred in &rev[nid] {
@@ -270,7 +273,8 @@ impl TaintBuilder<'_> {
             {
                 return Some(alias.clone());
             }
-            if let Some(name) = self.interner.resolve(*sym)
+            if expr_may_name_direct_sink(self.resolved, callee)
+                && let Some(name) = self.interner.resolve(*sym)
                 && self.config.find_sink(name, is_method).is_some()
             {
                 return Some(name.to_owned());

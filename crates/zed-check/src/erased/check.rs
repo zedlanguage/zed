@@ -14,9 +14,10 @@ use super::layout::{build_erased_layout_plan, estimate_runtime_type_bytes, rende
 use super::model::{ErasedFieldSpec, ErasedLayoutPlan, ErasedRefusal, SpecContext};
 use super::purity::analyze_unit_purity;
 use super::walk::{
-    CallableOrigin, ErasedIndex, RecvKind, WalkState, body_spec_context, param_origin,
-    resolve_fn_type_aliases, resolve_index_kinds, resolve_type_kind, sym_str, walk_annots,
-    walk_expr, walk_expr_with_target, walk_param_defaults, walk_top_indexed_def, walk_top_push,
+    CallableOrigin, ErasedIndex, RecvKind, WalkState, audit_struct_defaults, body_spec_context,
+    param_origin, resolve_fn_type_aliases, resolve_index_kinds, resolve_type_kind, sym_str,
+    walk_annots, walk_expr, walk_expr_with_target, walk_param_defaults, walk_top_indexed_def,
+    walk_top_push,
 };
 
 /// Result of running [`check_unit_erased`] on a parsed Zed module.
@@ -138,7 +139,7 @@ fn collect_unit_index(
         );
     }
 
-    resolve_fn_type_aliases(ast, index, &pending.type_aliases);
+    resolve_fn_type_aliases(ast, index, &pending.type_aliases, &pending.struct_fields);
     resolve_index_kinds(
         ast,
         index,
@@ -153,6 +154,8 @@ fn collect_unit_index(
     index.impure_nested_decls = purity.impure_nested_decls;
     index.expr_captured_vars = purity.expr_captured_vars;
     index.decl_captured_vars = purity.decl_captured_vars;
+    index.struct_field_order = purity.struct_field_order;
+    index.impure_struct_defaults = purity.impure_struct_defaults;
 }
 
 #[derive(Default)]
@@ -366,24 +369,6 @@ fn resolve_struct_ty(ast: &AstArena, index: &ErasedIndex, ty: Option<TypeId>) ->
     }
 }
 
-fn audit_struct_defaults(state: &mut WalkState<'_>, struct_name: SymId, fields: &[StructField]) {
-    for f in fields {
-        if let StructField::Typed {
-            name: fname,
-            default: Some(def_expr),
-            ..
-        } = f
-        {
-            let fctx = if state.index.erased_fields.contains(&(struct_name, *fname)) {
-                SpecContext::ErasedExpr
-            } else {
-                SpecContext::Runtime
-            };
-            walk_expr(state, *def_expr, fctx);
-        }
-    }
-}
-
 fn audit_top_decl(
     ast: &AstArena,
     interner: &Interner,
@@ -432,6 +417,7 @@ fn audit_top_decl(
             );
             walk_annots(&mut state, &annots, SpecContext::Runtime);
             let tgt = resolve_struct_ty(ast, index, *ret_ty);
+            state.fn_ret_struct = tgt;
             walk_expr_with_target(&mut state, *body, body_ctx, tgt);
         }
         Some(Decl::Bind { ty, value, .. }) => {

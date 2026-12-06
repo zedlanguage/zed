@@ -13,9 +13,9 @@ use zed_syntax::ast::{BindTarget, CallArg, Decl, Expr, ExprId, Stmt, StmtId};
 use crate::effects::is_builtin_or_unresolved_callee;
 
 use super::TaintSummary;
-use super::analyze::{CallableMeta, TaintBuilder, TaintNodeKey};
+use super::analyze::{TaintBuilder, TaintNodeKey};
 use super::lattice::TaintSet;
-use super::sink_demand::resolve_arg_param_index;
+use super::sink_demand::{apply_single_callee_mapped, map_call_arg_param_indices};
 use super::sinks::{SanitizerAuditEntry, TaintViolation, make_param_violation};
 use super::transfer::{
     TaintVal, extract_secret_subset, is_domain_read_method, is_domain_taint_method,
@@ -71,12 +71,21 @@ impl TaintBuilder<'_> {
         }
 
         if targets.is_empty() {
-            return self.live_val(callee, expr_vals).join(joined_args);
+            let callee_val = self.live_val(callee, expr_vals);
+            self.record_param_fn_call(callee_val, args, &arg_vals);
+            self.check_unresolved_hof_sink_args(
+                None,
+                args,
+                &arg_vals,
+                expr_vals,
+                violations.as_deref_mut(),
+            );
+            return callee_val.join(joined_args);
         }
 
         let sp = Span::synthetic();
         self.apply_resolved_callees(
-            &targets, args, &arg_vals, 0, sp, in_cs, summaries, violations,
+            &targets, None, args, &arg_vals, 0, sp, in_cs, summaries, expr_vals, violations,
         )
     }
 
@@ -100,19 +109,15 @@ impl TaintBuilder<'_> {
         let arg_vals = self.collect_arg_vals(call_eid, args, locals, expr_vals);
         let mname = self.interner.resolve(method).unwrap_or("");
         let mut targets = Vec::new();
-        self.resolve_method_nodes(call_eid, method, &mut targets);
+        if self.is_param_ufcs_call(call_eid, method) {
+            self.record_param_ufcs_call(method, recv_val, args, &arg_vals);
+        } else {
+            self.resolve_method_nodes(call_eid, method, &mut targets);
+        }
 
-        let skip_user_run = mname == "run"
-            && self
-                .selected_calls
-                .and_then(|s| s.get(call_eid.0))
-                .is_some_and(|d| {
-                    !matches!(
-                        self.resolved.defs.get(*d).map(|i| i.kind),
-                        Some(DefKind::Prelude { .. })
-                    )
-                });
-        if !skip_user_run && let Some(sink) = self.config.find_sink(mname, true).cloned() {
+        if !self.is_user_run_method(mname, call_eid)
+            && let Some(sink) = self.config.find_sink(mname, true).cloned()
+        {
             self.check_method_sink_call(
                 &sink,
                 receiver,
@@ -130,10 +135,40 @@ impl TaintBuilder<'_> {
             full_args.extend(arg_vals);
             let recv_sp = self.ast.expr_span(receiver).unwrap_or_else(Span::synthetic);
             return self.apply_resolved_callees(
-                &targets, args, &full_args, 1, recv_sp, in_cs, summaries, violations,
+                &targets,
+                Some(receiver),
+                args,
+                &full_args,
+                1,
+                recv_sp,
+                in_cs,
+                summaries,
+                expr_vals,
+                violations,
             );
         }
 
+        self.eval_unresolved_method_taint(
+            mname, receiver, recv_val, args, &arg_vals, in_cs, summaries, expr_vals, violations,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "unresolved method taint handles domain reads, collection HOFs, and external UFCS HOFs"
+    )]
+    fn eval_unresolved_method_taint(
+        &mut self,
+        mname: &str,
+        receiver: ExprId,
+        recv_val: TaintVal,
+        args: &[CallArg],
+        arg_vals: &[TaintVal],
+        in_cs: bool,
+        summaries: &[TaintSummary],
+        expr_vals: &DenseMap<u32, TaintVal>,
+        violations: Option<&mut Vec<TaintViolation>>,
+    ) -> TaintVal {
         if is_domain_read_method(mname) {
             let arg_join = arg_vals
                 .iter()
@@ -151,11 +186,31 @@ impl TaintBuilder<'_> {
 
         if is_domain_taint_method(mname) || is_elem_transform_method(mname) {
             return self.eval_collection_hof(
-                mname, recv_val, args, &arg_vals, in_cs, summaries, violations,
+                mname, recv_val, args, arg_vals, in_cs, summaries, violations,
             );
         }
 
+        self.check_unresolved_hof_sink_args(
+            Some((receiver, recv_val)),
+            args,
+            arg_vals,
+            expr_vals,
+            violations,
+        );
         arg_vals.iter().copied().fold(recv_val, TaintVal::join)
+    }
+
+    fn is_user_run_method(&self, mname: &str, call_eid: ExprId) -> bool {
+        mname == "run"
+            && self
+                .selected_calls
+                .and_then(|s| s.get(call_eid.0))
+                .is_some_and(|d| {
+                    !matches!(
+                        self.resolved.defs.get(*d).map(|i| i.kind),
+                        Some(DefKind::Prelude { .. })
+                    )
+                })
     }
 
     #[expect(
@@ -165,12 +220,14 @@ impl TaintBuilder<'_> {
     pub(super) fn apply_resolved_callees(
         &mut self,
         targets: &[u32],
+        receiver_expr: Option<ExprId>,
         args: &[CallArg],
         arg_vals: &[TaintVal],
         param_offset: usize,
         recv_span: Span,
         in_cs: bool,
         summaries: &[TaintSummary],
+        expr_vals: &DenseMap<u32, TaintVal>,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let mut out = TaintVal::CLEAN;
@@ -184,7 +241,6 @@ impl TaintBuilder<'_> {
         for &cn in targets {
             let nid = cn as usize;
             let sum = summaries[nid];
-            let vs_demand = violations.as_deref_mut();
             self.apply_callee_sink_demands(
                 nid,
                 &sum,
@@ -192,7 +248,18 @@ impl TaintBuilder<'_> {
                 arg_vals,
                 param_offset,
                 recv_span,
-                vs_demand,
+                violations.as_deref_mut(),
+            );
+            self.apply_callee_param_fn_calls(
+                nid,
+                receiver_expr,
+                args,
+                arg_vals,
+                param_offset,
+                recv_span,
+                summaries,
+                expr_vals,
+                violations.as_deref_mut(),
             );
             if sum.is_sanitizer {
                 if violations.is_some() {
@@ -218,29 +285,36 @@ impl TaintBuilder<'_> {
                 param_offset,
                 all_in_secret,
             );
-            if let Some((cap_owner, cap_mask)) =
-                self.node_captured_pmask.get(nid).copied().flatten()
-            {
-                if self.cur_eval_nid == Some(cap_owner) {
-                    call_val.param_mask |= cap_mask;
-                } else {
-                    call_val = call_val.join(TaintVal {
-                        outer_owner: Some(cap_owner),
-                        outer_pmask: cap_mask,
-                        ..TaintVal::CLEAN
-                    });
-                }
-            }
-            if self.record_flows
-                && let TaintNodeKey::Lambda(lam_eid) = self.nodes[nid].key
-            {
-                for (slot, &t) in mapped_taints.iter().enumerate() {
-                    self.record_lambda_param_taint(lam_eid, slot, t);
-                }
-            }
+            self.apply_captured_and_lambda_flows(nid, &mut call_val, &mapped_taints);
             out = out.join(call_val);
         }
         out
+    }
+
+    fn apply_captured_and_lambda_flows(
+        &mut self,
+        nid: usize,
+        call_val: &mut TaintVal,
+        mapped_taints: &[TaintSet],
+    ) {
+        if let Some((cap_owner, cap_mask)) = self.node_captured_pmask.get(nid).copied().flatten() {
+            if self.cur_eval_nid == Some(cap_owner) {
+                call_val.param_mask |= cap_mask;
+            } else {
+                *call_val = call_val.join(TaintVal {
+                    outer_owner: Some(cap_owner),
+                    outer_pmask: cap_mask,
+                    ..TaintVal::CLEAN
+                });
+            }
+        }
+        if self.record_flows
+            && let TaintNodeKey::Lambda(lam_eid) = self.nodes[nid].key
+        {
+            for (slot, &t) in mapped_taints.iter().enumerate() {
+                self.record_lambda_param_taint(lam_eid, slot, t);
+            }
+        }
     }
 
     pub(super) fn record_user_sanitizer_use(&mut self, nid: usize, in_taint: TaintSet) {
@@ -304,8 +378,9 @@ impl TaintBuilder<'_> {
                 }
             }
         }
+        let param_indices = map_call_arg_param_indices(meta, args, param_offset);
         for (pos, arg) in args.iter().enumerate() {
-            let pidx = resolve_arg_param_index(meta, arg, pos, param_offset);
+            let pidx = param_indices[pos];
             let Some(param) = meta.params.get(pidx) else {
                 continue;
             };
@@ -410,76 +485,4 @@ impl TaintBuilder<'_> {
             )
         })
     }
-}
-
-fn apply_single_callee_mapped(
-    meta: &CallableMeta,
-    sum: &TaintSummary,
-    args: &[CallArg],
-    arg_vals: &[TaintVal],
-    param_offset: usize,
-    all_in_secret: TaintSet,
-) -> (TaintVal, Vec<TaintSet>) {
-    let slot_count = meta.params.len().max(arg_vals.len());
-    let mut mapped_taints = vec![TaintSet::CLEAN; slot_count];
-    let mut mapped_pmasks = vec![0u64; slot_count];
-    for idx in 0..param_offset.min(arg_vals.len()) {
-        mapped_taints[idx] = mapped_taints[idx].join(arg_vals[idx].effective());
-        mapped_pmasks[idx] |= arg_vals[idx].param_mask;
-    }
-    for (pos, arg) in args.iter().enumerate() {
-        let pidx = resolve_arg_param_index(meta, arg, pos, param_offset);
-        if let Some(av) = arg_vals.get(pos + param_offset)
-            && pidx < slot_count
-        {
-            mapped_taints[pidx] = mapped_taints[pidx].join(av.effective());
-            mapped_pmasks[pidx] |= av.param_mask;
-        }
-    }
-    let res_t = sum.apply_to_args(&mapped_taints);
-    let mut res_pmask = 0u64;
-    for (idx, &pm) in mapped_pmasks.iter().enumerate() {
-        if sum.param_flows_to_return(idx) {
-            res_pmask |= pm;
-        }
-    }
-    let res_sec = sum.secret_taint.join(if sum.param_to_return_mask != 0 {
-        all_in_secret
-    } else {
-        TaintSet::CLEAN
-    });
-    let mut res_outer_owner: Option<u32> = None;
-    let mut res_outer_pmask = 0u64;
-    let mut merge_outer = |pidx: usize, av: &TaintVal| {
-        if sum.param_flows_to_return(pidx)
-            && let Some(o) = av.outer_owner
-        {
-            if res_outer_owner == Some(o) {
-                res_outer_pmask |= av.outer_pmask;
-            } else if res_outer_owner.is_none() {
-                res_outer_owner = Some(o);
-                res_outer_pmask = av.outer_pmask;
-            }
-        }
-    };
-    for (idx, av) in arg_vals.iter().enumerate().take(param_offset) {
-        merge_outer(idx, av);
-    }
-    for (pos, arg) in args.iter().enumerate() {
-        let pidx = resolve_arg_param_index(meta, arg, pos, param_offset);
-        if let Some(av) = arg_vals.get(pos + param_offset) {
-            merge_outer(pidx, av);
-        }
-    }
-    (
-        TaintVal {
-            val: res_t,
-            domain: sum.domain_taint,
-            secret: res_sec,
-            param_mask: res_pmask,
-            outer_owner: res_outer_owner,
-            outer_pmask: res_outer_pmask,
-        },
-        mapped_taints,
-    )
 }
