@@ -3,13 +3,13 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashSet;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{Annot, AstArena, BinOp, CallArg, Decl, DeclId, Expr, ExprId, PatId, StmtId};
 
 use super::call_loc_hash::{
-    CALL_LOCATION_IDENT, has_annot, is_diagnostic_name, peel_annots, sym_str,
+    CALL_LOCATION_IDENT, DiagFnIndex, collect_diag_fn_index, has_annot, peel_annots, sym_str,
 };
 use super::call_loc_walk::{step_expr_compound, step_nested_decl, step_stmt};
 use super::model::{CallLocationEscapeKind, CallLocationViolation};
@@ -31,12 +31,15 @@ pub(super) enum UseRole {
 pub(super) struct WalkCtx<'a> {
     pub(super) ast: &'a AstArena,
     pub(super) interner: &'a Interner,
-    pub(super) diag_fns: &'a FastHashSet<SymId>,
+    pub(super) diag_index: &'a DiagFnIndex,
     pub(super) in_memoized: bool,
     pub(super) in_diagnostic_fn: bool,
     pub(super) tainted: FastHashSet<SymId>,
     pub(super) undo: Vec<(SymId, bool)>,
     pub(super) marks: Vec<usize>,
+    pub(super) local_diag: FastHashMap<SymId, bool>,
+    pub(super) diag_undo: Vec<(SymId, Option<bool>)>,
+    pub(super) diag_marks: Vec<usize>,
     pub(super) valid_uses: usize,
     pub(super) violations: Vec<CallLocationViolation>,
 }
@@ -44,18 +47,32 @@ pub(super) struct WalkCtx<'a> {
 impl WalkCtx<'_> {
     pub(super) fn push_scope(&mut self) {
         self.marks.push(self.undo.len());
+        self.diag_marks.push(self.diag_undo.len());
     }
 
     pub(super) fn pop_scope(&mut self) {
-        let Some(mark) = self.marks.pop() else {
-            return;
-        };
-        while self.undo.len() > mark {
-            if let Some((sym, prev)) = self.undo.pop() {
-                if prev {
-                    self.tainted.insert(sym);
-                } else {
-                    self.tainted.remove(&sym);
+        if let Some(mark) = self.marks.pop() {
+            while self.undo.len() > mark {
+                if let Some((sym, prev)) = self.undo.pop() {
+                    if prev {
+                        self.tainted.insert(sym);
+                    } else {
+                        self.tainted.remove(&sym);
+                    }
+                }
+            }
+        }
+        if let Some(mark) = self.diag_marks.pop() {
+            while self.diag_undo.len() > mark {
+                if let Some((sym, prev)) = self.diag_undo.pop() {
+                    match prev {
+                        Some(v) => {
+                            self.local_diag.insert(sym, v);
+                        }
+                        None => {
+                            self.local_diag.remove(&sym);
+                        }
+                    }
                 }
             }
         }
@@ -69,6 +86,19 @@ impl WalkCtx<'_> {
             self.tainted.remove(&sym);
         }
         self.undo.push((sym, prev));
+        self.set_local_diag(sym, false);
+    }
+
+    pub(super) fn set_local_diag(&mut self, sym: SymId, is_diag: bool) {
+        let prev = self.local_diag.insert(sym, is_diag);
+        self.diag_undo.push((sym, prev));
+    }
+
+    pub(super) fn is_effective_diagnostic_sink(&self, sym: SymId) -> bool {
+        if let Some(&ov) = self.local_diag.get(&sym) {
+            return ov;
+        }
+        self.diag_index.is_top_diagnostic(self.interner, sym)
     }
 
     pub(super) fn is_call_location_sym(&self, sym: SymId) -> bool {
@@ -132,7 +162,7 @@ pub(super) fn check_call_locations(
     top_decls: &[DeclId],
     interner: &Interner,
 ) -> CallLocationReport {
-    let diag_fns = collect_diagnostic_fns(ast, top_decls, interner);
+    let diag_index = collect_diag_fn_index(ast, top_decls, interner);
     let mut valid_uses = 0usize;
     let mut violations = Vec::new();
 
@@ -146,12 +176,15 @@ pub(super) fn check_call_locations(
         let mut ctx = WalkCtx {
             ast,
             interner,
-            diag_fns: &diag_fns,
+            diag_index: &diag_index,
             in_memoized,
             in_diagnostic_fn,
             tainted: FastHashSet::default(),
             undo: Vec::new(),
             marks: Vec::new(),
+            local_diag: FastHashMap::default(),
+            diag_undo: Vec::new(),
+            diag_marks: Vec::new(),
             valid_uses: 0,
             violations: Vec::new(),
         };
@@ -311,7 +344,7 @@ fn step_expr(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: ExprId, role: Use
             stack.push(Task::Expr(*lhs, child_role));
         }
         Expr::InfixCall { op, lhs, rhs } => {
-            let child_role = if is_diagnostic_name(ctx.interner, *op) || ctx.diag_fns.contains(op) {
+            let child_role = if ctx.is_effective_diagnostic_sink(*op) {
                 UseRole::DiagnosticSink
             } else {
                 UseRole::PureValue
@@ -340,12 +373,11 @@ fn step_expr(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: ExprId, role: Use
             method,
             args,
         } => {
-            let arg_role =
-                if is_diagnostic_name(ctx.interner, *method) || ctx.diag_fns.contains(method) {
-                    UseRole::DiagnosticSink
-                } else {
-                    UseRole::PureValue
-                };
+            let arg_role = if ctx.is_effective_diagnostic_sink(*method) {
+                UseRole::DiagnosticSink
+            } else {
+                UseRole::PureValue
+            };
             for arg in args {
                 push_arg(ctx, stack, arg, arg_role);
             }
@@ -381,28 +413,9 @@ pub(super) fn push_annot_tasks(stack: &mut Vec<Task>, annots: &[Annot], interner
     }
 }
 
-fn collect_diagnostic_fns(
-    ast: &AstArena,
-    top_decls: &[DeclId],
-    interner: &Interner,
-) -> FastHashSet<SymId> {
-    let mut out = FastHashSet::default();
-    for &did in top_decls {
-        let (annots, inner) = peel_annots(ast, did);
-        if (has_annot(&annots, interner, "diagnostic") || has_annot(&annots, interner, "log"))
-            && let Some(Decl::Function { name, .. } | Decl::Method { name, .. }) = ast.decl(inner)
-        {
-            out.insert(*name);
-        }
-    }
-    out
-}
-
 fn is_diagnostic_callee(ctx: &WalkCtx<'_>, callee: ExprId) -> bool {
     match ctx.ast.expr(callee) {
-        Some(Expr::Name(sym)) => {
-            is_diagnostic_name(ctx.interner, *sym) || ctx.diag_fns.contains(sym)
-        }
+        Some(Expr::Name(sym)) => ctx.is_effective_diagnostic_sink(*sym),
         _ => false,
     }
 }

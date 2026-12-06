@@ -5,7 +5,7 @@
 
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
-use zed_resolve::{DefId, Resolution, ResolvedUnit};
+use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
 use zed_syntax::ast::{AstArena, BinOp, CallArg, Expr, ExprId};
 
 use crate::lit::eval_const_int;
@@ -129,8 +129,21 @@ pub(super) fn lift_self_recursion(
         SelfCalls::Unbounded => return DerivedCost::unbounded(),
         SelfCalls::Direct(calls) => calls,
     };
-    let classified = classify_self_args(ast, interner, &self_calls, scope);
-    let (work_ub, depth_ub) = solve_recurrence(self_calls.len(), classified, &step);
+    let classified = classify_self_args(ast, interner, resolved, &self_calls, scope, &step);
+    let (work_ub, depth_ub) = match classified {
+        Some((sv, kind, sub_map)) => {
+            let (adj_work, adj_depth) = if sub_map.is_empty() {
+                (step.work_ub.clone(), step.depth_ub.clone())
+            } else {
+                (
+                    step.work_ub.substitute(&sub_map),
+                    step.depth_ub.substitute(&sub_map),
+                )
+            };
+            solve_recurrence(self_calls.len(), Some((sv, kind)), &adj_work, &adj_depth)
+        }
+        None => (CostExpr::Unbounded, CostExpr::Unbounded),
+    };
     if work_ub.is_unbounded() {
         return DerivedCost::unbounded();
     }
@@ -151,41 +164,156 @@ pub(super) fn lift_self_recursion(
     }
 }
 
+const fn size_var_param(sv: SizeVar) -> u16 {
+    match sv {
+        SizeVar::Param(p)
+        | SizeVar::Len(p)
+        | SizeVar::Card(p)
+        | SizeVar::ShapeDim(p, _)
+        | SizeVar::FieldSize(p, _) => p,
+    }
+}
+
+fn collect_cost_size_vars(expr: &CostExpr, out: &mut Vec<SizeVar>) {
+    let CostExpr::Sum(terms) = expr else {
+        return;
+    };
+    for t in terms {
+        out.extend(t.monomial.poly.iter().map(|&(v, _)| v));
+        out.extend(t.monomial.logs.iter().map(|&(v, _)| v));
+        out.extend(t.monomial.exps.iter().map(|ef| ef.var));
+    }
+}
+
+type SizeSubMap = Vec<(SizeVar, CostExpr)>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NonIncArg {
+    Direct,
+    Const(u64),
+    Growing,
+}
+
 fn classify_self_args(
     ast: &AstArena,
     interner: &Interner,
+    resolved: &ResolvedUnit,
     self_calls: &[&[CallArg]],
     scope: &SizeScope,
-) -> Option<(SizeVar, RecKind)> {
+    step: &DerivedCost,
+) -> Option<(SizeVar, RecKind, SizeSubMap)> {
+    if step.work_ub.is_unbounded() || step.depth_ub.is_unbounded() {
+        return None;
+    }
     let mut bound_calls: Vec<Vec<Option<BoundArg>>> = Vec::with_capacity(self_calls.len());
     for args in self_calls {
         bound_calls.push(bind_call_args_to_slots(None, args, &scope.param_names)?);
     }
+    let mut ref_vars = Vec::new();
+    collect_cost_size_vars(&step.work_ub, &mut ref_vars);
+    collect_cost_size_vars(&step.depth_ub, &mut ref_vars);
+    ref_vars.sort_unstable();
+    ref_vars.dedup();
+
     for (idx, &p_sym) in scope.param_names.iter().enumerate() {
         let u_idx = u16::try_from(idx).ok()?;
         if scope.param_is_coll.get(&u_idx).copied().unwrap_or(false) {
             continue;
         }
-        if bound_calls.iter().all(|slots| {
-            matches!(slots[idx], Some(BoundArg::Expr(e)) if is_param_dec(ast, interner, e, p_sym))
-        }) {
-            return Some((SizeVar::Param(u_idx), RecKind::Dec));
-        }
-        if bound_calls.iter().all(|slots| {
-            matches!(slots[idx], Some(BoundArg::Expr(e)) if is_param_halve(ast, interner, e, p_sym))
-        }) {
-            return Some((SizeVar::Param(u_idx), RecKind::Halve));
+        let rec_kind = match bound_calls.first().and_then(|s| s[idx]) {
+            Some(BoundArg::Expr(e)) => {
+                let Some(rk) = classify_dec_arg(ast, interner, resolved, e, p_sym) else {
+                    continue;
+                };
+                if bound_calls[1..].iter().all(|slots| {
+                    matches!(slots[idx], Some(BoundArg::Expr(ei)) if classify_dec_arg(ast, interner, resolved, ei, p_sym) == Some(rk))
+                }) {
+                    rk
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        if let Some(sub_map) = check_other_referenced_params(
+            ast,
+            interner,
+            resolved,
+            &bound_calls,
+            scope,
+            u_idx,
+            &ref_vars,
+        ) {
+            return Some((SizeVar::Param(u_idx), rec_kind, sub_map));
         }
     }
     None
 }
 
+fn check_other_referenced_params(
+    ast: &AstArena,
+    interner: &Interner,
+    resolved: &ResolvedUnit,
+    bound_calls: &[Vec<Option<BoundArg>>],
+    scope: &SizeScope,
+    dec_idx: u16,
+    ref_vars: &[SizeVar],
+) -> Option<SizeSubMap> {
+    let mut sub_map: SizeSubMap = Vec::with_capacity(ref_vars.len());
+    let mut has_const_shift = false;
+    for &sv in ref_vars {
+        let j = size_var_param(sv);
+        if j == dec_idx {
+            if !matches!(sv, SizeVar::Param(_)) {
+                return None;
+            }
+            sub_map.push((sv, CostExpr::var(sv)));
+            continue;
+        }
+        let j_usize = usize::from(j);
+        let &p_sym = scope.param_names.get(j_usize)?;
+        let exact_only = !matches!(sv, SizeVar::Param(_))
+            || scope.param_is_coll.get(&j).copied().unwrap_or(false);
+        let mut max_const = 0u64;
+        for slots in bound_calls {
+            let Some(BoundArg::Expr(e)) = slots.get(j_usize).copied().flatten() else {
+                return None;
+            };
+            if exact_only {
+                if !is_param_ident(ast, resolved, e, p_sym) {
+                    return None;
+                }
+            } else {
+                match classify_non_increasing_arg(ast, interner, resolved, e, p_sym) {
+                    NonIncArg::Direct => {}
+                    NonIncArg::Const(c) => {
+                        max_const = max_const.max(c);
+                    }
+                    NonIncArg::Growing => return None,
+                }
+            }
+        }
+        if max_const > 0 {
+            has_const_shift = true;
+            sub_map.push((sv, CostExpr::var(sv).add(&CostExpr::constant(max_const))));
+        } else {
+            sub_map.push((sv, CostExpr::var(sv)));
+        }
+    }
+    if has_const_shift {
+        Some(sub_map)
+    } else {
+        Some(Vec::new())
+    }
+}
+
 fn solve_recurrence(
     k: usize,
     classified: Option<(SizeVar, RecKind)>,
-    step: &DerivedCost,
+    step_work_ub: &CostExpr,
+    step_depth_ub: &CostExpr,
 ) -> (CostExpr, CostExpr) {
-    if step.work_ub.is_unbounded() || step.depth_ub.is_unbounded() {
+    if step_work_ub.is_unbounded() || step_depth_ub.is_unbounded() {
         return (CostExpr::Unbounded, CostExpr::Unbounded);
     }
     let one = CostExpr::constant(1);
@@ -193,27 +321,27 @@ fn solve_recurrence(
         (1, Some((sv, RecKind::Dec))) => {
             let n = CostExpr::var(sv);
             (
-                n.mul(&step.work_ub).add(&one),
-                n.mul(&step.depth_ub).add(&one),
+                n.mul(step_work_ub).add(&one),
+                n.mul(step_depth_ub).add(&one),
             )
         }
         (1, Some((sv, RecKind::Halve))) => {
             let lg1 = CostExpr::log_var(sv).add(&one);
             (
-                lg1.mul(&step.work_ub).add(&one),
-                lg1.mul(&step.depth_ub).add(&one),
+                lg1.mul(step_work_ub).add(&one),
+                lg1.mul(step_depth_ub).add(&one),
             )
         }
-        (2, Some((sv, RecKind::Halve))) => match &step.work_ub {
-            CostExpr::Sum(ts) => solve_binary_halve_recurrence(sv, ts, &step.depth_ub),
+        (2, Some((sv, RecKind::Halve))) => match step_work_ub {
+            CostExpr::Sum(ts) => solve_binary_halve_recurrence(sv, ts, step_depth_ub),
             CostExpr::Unbounded => (CostExpr::Unbounded, CostExpr::Unbounded),
         },
         (m, Some((sv, RecKind::Dec))) if m >= 2 => {
             let exp = CostExpr::exp_var(sv, Int::from(m as u64), 1);
             let n = CostExpr::var(sv);
             (
-                exp.mul(&step.work_ub).add(&one),
-                n.mul(&step.depth_ub).add(&one),
+                exp.mul(step_work_ub).add(&one),
+                n.mul(step_depth_ub).add(&one),
             )
         }
         _ => (CostExpr::Unbounded, CostExpr::Unbounded),
@@ -248,37 +376,122 @@ fn solve_binary_halve_recurrence(
     (work_ub, depth_ub)
 }
 
-fn is_param_dec(ast: &AstArena, interner: &Interner, eid: ExprId, p_sym: SymId) -> bool {
-    let Some(Expr::Binary {
-        op: BinOp::Sub,
-        lhs,
-        rhs,
-    }) = ast.expr(eid)
-    else {
+fn is_param_ident(ast: &AstArena, resolved: &ResolvedUnit, eid: ExprId, p_sym: SymId) -> bool {
+    let Some(Expr::Name(s)) = ast.expr(eid) else {
         return false;
     };
-    matches!(ast.expr(*lhs), Some(Expr::Name(s)) if *s == p_sym)
-        && eval_const_int(ast, interner, *rhs).is_some_and(|k| k >= Int::one())
+    if *s != p_sym {
+        return false;
+    }
+    match resolved.expr_resolution(eid) {
+        Some(Resolution::Single(d)) => resolved
+            .def(*d)
+            .is_some_and(|info| matches!(info.kind, DefKind::Param)),
+        _ => false,
+    }
 }
 
-fn is_param_halve(ast: &AstArena, interner: &Interner, eid: ExprId, p_sym: SymId) -> bool {
+fn classify_non_increasing_arg(
+    ast: &AstArena,
+    interner: &Interner,
+    resolved: &ResolvedUnit,
+    eid: ExprId,
+    p_sym: SymId,
+) -> NonIncArg {
+    if is_param_ident(ast, resolved, eid, p_sym) {
+        return NonIncArg::Direct;
+    }
+    if let Some(k) = eval_const_int(ast, interner, eid) {
+        if k == Int::zero() {
+            return NonIncArg::Direct;
+        }
+        if !k.is_negative()
+            && let Some(c) = k.to_u64()
+        {
+            return NonIncArg::Const(c);
+        }
+        return NonIncArg::Growing;
+    }
     match ast.expr(eid) {
-        Some(Expr::Binary {
-            op: BinOp::Div | BinOp::IntDiv,
-            lhs,
-            rhs,
-        }) => {
-            matches!(ast.expr(*lhs), Some(Expr::Name(s)) if *s == p_sym)
-                && eval_const_int(ast, interner, *rhs).is_some_and(|k| k >= Int::from(2))
-        }
-        Some(Expr::Call { callee, args }) if args.len() == 2 => {
-            let (Some(a0), Some(a1)) = (args[0].value, args[1].value) else {
-                return false;
+        Some(Expr::Binary { op, lhs, rhs }) if is_param_ident(ast, resolved, *lhs, p_sym) => {
+            let ok = match op {
+                BinOp::Sub => eval_const_int(ast, interner, *rhs).is_some_and(|k| !k.is_negative()),
+                BinOp::Div | BinOp::IntDiv => {
+                    eval_const_int(ast, interner, *rhs).is_some_and(|k| k >= Int::one())
+                }
+                _ => false,
             };
-            matches!(ast.expr(*callee), Some(Expr::Name(cn)) if interner.resolve(*cn) == Some("shr"))
-                && matches!(ast.expr(a0), Some(Expr::Name(s)) if *s == p_sym)
-                && eval_const_int(ast, interner, a1).is_some_and(|k| k >= Int::one())
+            if ok {
+                NonIncArg::Direct
+            } else {
+                NonIncArg::Growing
+            }
         }
-        _ => false,
+        Some(Expr::Call { callee, args })
+            if is_builtin_shr_shift(ast, interner, resolved, *callee, args, p_sym, 0) =>
+        {
+            NonIncArg::Direct
+        }
+        _ => NonIncArg::Growing,
+    }
+}
+
+fn is_builtin_shr_shift(
+    ast: &AstArena,
+    interner: &Interner,
+    resolved: &ResolvedUnit,
+    callee: ExprId,
+    args: &[CallArg],
+    p_sym: SymId,
+    min_shift: i64,
+) -> bool {
+    let [a0, a1] = args else { return false };
+    let (Some(e0), Some(e1)) = (a0.value, a1.value) else {
+        return false;
+    };
+    if !matches!(ast.expr(callee), Some(Expr::Name(cn)) if interner.resolve(*cn) == Some("shr")) {
+        return false;
+    }
+    let is_pre = |d: DefId| {
+        matches!(
+            resolved.def(d).map(|i| i.kind),
+            Some(DefKind::Prelude { .. })
+        )
+    };
+    let ok = match resolved.expr_resolution(callee) {
+        None => true,
+        Some(Resolution::Single(d)) => is_pre(*d),
+        Some(Resolution::Overload(s) | Resolution::Ufcs { candidates: s, .. }) => resolved
+            .overload_candidates(*s)
+            .into_iter()
+            .all(|&d| is_pre(d)),
+        Some(_) => false,
+    };
+    ok && is_param_ident(ast, resolved, e0, p_sym)
+        && eval_const_int(ast, interner, e1).is_some_and(|k| k >= Int::from(min_shift))
+}
+
+fn classify_dec_arg(
+    ast: &AstArena,
+    interner: &Interner,
+    resolved: &ResolvedUnit,
+    eid: ExprId,
+    p_sym: SymId,
+) -> Option<RecKind> {
+    match ast.expr(eid) {
+        Some(Expr::Binary { op, lhs, rhs }) if is_param_ident(ast, resolved, *lhs, p_sym) => {
+            let k = eval_const_int(ast, interner, *rhs)?;
+            match op {
+                BinOp::Sub if k >= Int::one() => Some(RecKind::Dec),
+                BinOp::Div | BinOp::IntDiv if k >= Int::from(2) => Some(RecKind::Halve),
+                _ => None,
+            }
+        }
+        Some(Expr::Call { callee, args })
+            if is_builtin_shr_shift(ast, interner, resolved, *callee, args, p_sym, 1) =>
+        {
+            Some(RecKind::Halve)
+        }
+        _ => None,
     }
 }

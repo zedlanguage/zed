@@ -367,7 +367,7 @@ fn seed_from_dedup_entry(
         local_facts,
         merged_keys: entry.merged_keys.clone(),
         is_cryptosafe: entry.is_cryptosafe,
-        clears_taints: false,
+        clears_taints: entry.is_sanitizer,
         has_pe_barrier,
         span: Span::synthetic(),
     }

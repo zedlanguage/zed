@@ -126,6 +126,18 @@ recursive boundaries.
     irreducible cases (for example, matrix-chain multiplication dynamic
     programming where `O(n^3)` cannot be avoided), and even then must carry an
     explicit bound and justification comment.
+  - **Fixed-budget binomial checkpointing (`O(T^{1 + 1/s})`):** When a caller
+    explicitly caps reverse-mode AD checkpoint storage to a constant `s` slots
+    (`VjpTapePolicy::Checkpointed { max_slots: s, .. }`), Griewank–Walther
+    Revolve and Stumm–Walther online binomial checkpointing achieve the
+    information-theoretically optimal `O(T^{1 + 1/s})` recomputation work
+    (for `s = 4` across an `8x` step increase, `8^{1 + 1/4} = 13.45x`, with
+    unknown-`T` online scheduling adding a bounded constant overhead factor).
+    Every benchmark suite covering this regime must: (a) verify the
+    logarithmic-slot `O(T log T)` regime (`max_slots = ceil(log2 T)`) through
+    `zed-benchkit` under the standard `< 10.5x` ceiling; and (b) assert tight
+    lower and upper bounds derived from `8^{1 + 1/s}` (rejecting `O(T^{1.5})`
+    and `O(T^2)` blowups) while citing this `§4` exception.
 - **Zero behavior-changing thresholds or heuristics:** Algorithm output,
   precision, completeness, ordering, and diagnostics must **never** change
   across any input-size threshold, iteration cap, round limit, or arbitrary

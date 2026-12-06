@@ -7,6 +7,7 @@
 
 mod call_loc;
 mod call_loc_hash;
+mod call_loc_hash_ast;
 mod call_loc_walk;
 mod check;
 mod check_diag;

@@ -220,6 +220,20 @@ fn compile_jit(m: &ZirModule, atoms: AtomTable) -> Result<JitModule, Box<dyn Err
     )?)
 }
 
+fn log_pmu(rep: &zed_benchkit::ScalingReport) {
+    eprintln!(
+        "[PMU] {}: metric={:?} work={:.3}x ({} -> {}) bytes={:?} ({} -> {} B)",
+        rep.name,
+        rep.metric,
+        rep.work_ratio,
+        rep.work_small,
+        rep.work_large,
+        rep.bytes_ratio,
+        rep.bytes_small,
+        rep.bytes_large
+    );
+}
+
 #[test]
 fn scale_symbolic_diff_and_simplify_linear() -> TestRes {
     let rep = check_scaling_allocating(
@@ -256,17 +270,7 @@ fn scale_symbolic_diff_and_simplify_linear() -> TestRes {
         "sym work {:.3}x > {PREFERRED_RATIO}x",
         rep.work_ratio
     );
-    eprintln!(
-        "[PMU] {}: metric={:?} work={:.3}x ({} -> {}) bytes={:?} ({} -> {} B)",
-        rep.name,
-        rep.metric,
-        rep.work_ratio,
-        rep.work_small,
-        rep.work_large,
-        rep.bytes_ratio,
-        rep.bytes_small,
-        rep.bytes_large
-    );
+    log_pmu(&rep);
     Ok(())
 }
 
@@ -294,17 +298,7 @@ fn scale_jvp_vjp_hvp_compile_linear() -> TestRes {
         "jvp work {:.3}x",
         r_jvp.work_ratio
     );
-    eprintln!(
-        "[PMU] {}: metric={:?} work={:.3}x ({} -> {}) bytes={:?} ({} -> {} B)",
-        r_jvp.name,
-        r_jvp.metric,
-        r_jvp.work_ratio,
-        r_jvp.work_small,
-        r_jvp.work_large,
-        r_jvp.bytes_ratio,
-        r_jvp.bytes_small,
-        r_jvp.bytes_large
-    );
+    log_pmu(&r_jvp);
 
     let r_vjp = check_scaling_allocating(
         "r6_ad_vjp_compile_64_to_512",
@@ -321,17 +315,7 @@ fn scale_jvp_vjp_hvp_compile_linear() -> TestRes {
         "vjp work {:.3}x",
         r_vjp.work_ratio
     );
-    eprintln!(
-        "[PMU] {}: metric={:?} work={:.3}x ({} -> {}) bytes={:?} ({} -> {} B)",
-        r_vjp.name,
-        r_vjp.metric,
-        r_vjp.work_ratio,
-        r_vjp.work_small,
-        r_vjp.work_large,
-        r_vjp.bytes_ratio,
-        r_vjp.bytes_small,
-        r_vjp.bytes_large
-    );
+    log_pmu(&r_vjp);
 
     let r_hvp = check_scaling_allocating(
         "r6_ad_hvp_compile_64_to_512",
@@ -348,17 +332,7 @@ fn scale_jvp_vjp_hvp_compile_linear() -> TestRes {
         "hvp work {:.3}x",
         r_hvp.work_ratio
     );
-    eprintln!(
-        "[PMU] {}: metric={:?} work={:.3}x ({} -> {}) bytes={:?} ({} -> {} B)",
-        r_hvp.name,
-        r_hvp.metric,
-        r_hvp.work_ratio,
-        r_hvp.work_small,
-        r_hvp.work_large,
-        r_hvp.bytes_ratio,
-        r_hvp.bytes_small,
-        r_hvp.bytes_large
-    );
+    log_pmu(&r_hvp);
     Ok(())
 }
 
@@ -850,6 +824,39 @@ fn run_hvp_pmu(jit: &JitModule, sym: SymId, steps: i64) -> Result<u64, Box<dyn E
     Ok(sample.work)
 }
 
+struct LogCkptState {
+    jit: Option<JitModule>,
+    ctx: RefCell<RtContext>,
+    xw: OwnedWord,
+    tw: OwnedWord,
+}
+
+impl Drop for LogCkptState {
+    fn drop(&mut self) {
+        let mut ctx = self.ctx.borrow_mut();
+        let xw = std::mem::replace(&mut self.xw, OwnedWord::f64(0.0));
+        let tw = std::mem::replace(&mut self.tw, OwnedWord::f64(0.0));
+        let _ = ctx.heap.release(xw);
+        let _ = ctx.heap.release(tw);
+    }
+}
+
+fn compile_ckpt_grad(
+    m: &ZirModule,
+    fid: FuncId,
+    nd: SymId,
+    atoms: AtomTable,
+    max_slots: usize,
+    step_hint: Option<usize>,
+) -> Result<JitModule, Box<dyn Error>> {
+    let policy = VjpTapePolicy::Checkpointed {
+        max_slots,
+        step_hint,
+    };
+    let gmod = gradient_function(m, fid, &VjpConfig::strict_ieee(nd).with_tape_policy(policy))?;
+    compile_jit(&gmod.module, atoms)
+}
+
 #[test]
 fn scale_checkpointed_theta_revolve_and_online_subquadratic() -> TestRes {
     let mut interner = Interner::new();
@@ -858,62 +865,75 @@ fn scale_checkpointed_theta_revolve_and_online_subquadratic() -> TestRes {
     let (m, fid) = build_theta_loop_module(sym)?;
     let atoms = AtomTable::from_interner(&mut interner);
 
-    let j_rev_64 = compile_jit(
-        &gradient_function(
-            &m,
-            fid,
-            &VjpConfig::strict_ieee(nd).with_tape_policy(VjpTapePolicy::Checkpointed {
-                max_slots: 4,
-                step_hint: Some(64),
-            }),
-        )?
-        .module,
-        atoms,
+    // 1. Logarithmic-slot Revolve (`max_slots = ceil(log2 T)`, O(T log T)) asserted via `zed-benchkit` (< 10.5x).
+    let r_log = check_scaling(
+        "r6_ad_theta_revolve_log2_slots_64_to_512",
+        64,
+        3,
+        |steps| {
+            let slots = (usize::BITS - (steps.max(2) - 1).leading_zeros()) as usize;
+            let jit = compile_ckpt_grad(&m, fid, nd, atoms, slots, Some(steps)).ok();
+            let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+            let xw = OwnedWord::f64(0.6);
+            let tw = kernel_to_word(&mut ctx, &Value::Int(Int::from(steps as i64)))
+                .unwrap_or_else(|_| OwnedWord::f64(0.0));
+            LogCkptState {
+                jit,
+                ctx: RefCell::new(ctx),
+                xw,
+                tw,
+            }
+        },
+        |st| {
+            let mut ctx = st.ctx.borrow_mut();
+            let refs = [&st.xw, &st.tw];
+            let live = match st
+                .jit
+                .as_ref()
+                .map(|j| j.call_by_name_owned(sym, &mut ctx, &refs))
+            {
+                Some(Ok(out)) => {
+                    let _ = ctx.heap.release(out);
+                    ctx.heap.live_objects()
+                }
+                _ => u64::MAX,
+            };
+            black_box(live)
+        },
     )?;
-    let j_rev_512 = compile_jit(
-        &gradient_function(
-            &m,
-            fid,
-            &VjpConfig::strict_ieee(nd).with_tape_policy(VjpTapePolicy::Checkpointed {
-                max_slots: 4,
-                step_hint: Some(512),
-            }),
-        )?
-        .module,
-        atoms,
-    )?;
+    assert_eq!(r_log.metric, WorkMetric::RetiredInstructions);
+    r_log.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    r_log.assert_bytes(BytesExpectation::MustAllocate)?;
+    log_pmu(&r_log);
+
+    // 2. Fixed-budget `s = 4` Revolve & online checkpointing (`RUST_STANDARDS.md §4`
+    //    fixed-budget binomial checkpointing exception: theoretical O(T^(1 + 1/s)), 8^1.25 = 13.45x).
+    let theory = 8.0_f64.powf(1.0 + 1.0 / 4.0);
+    let j_rev_64 = compile_ckpt_grad(&m, fid, nd, atoms, 4, Some(64))?;
+    let j_rev_512 = compile_ckpt_grad(&m, fid, nd, atoms, 4, Some(512))?;
     let w_r64 = run_grad_pmu(&j_rev_64, sym, 64)?;
     let w_r512 = run_grad_pmu(&j_rev_512, sym, 512)?;
     let rev_ratio = w_r512 as f64 / w_r64.max(1) as f64;
     eprintln!(
-        "[PMU] r6_ad_theta_revolve_c4_64_to_512: metric=RetiredInstructions work={rev_ratio:.3}x ({w_r64} -> {w_r512})"
+        "[PMU] r6_ad_theta_revolve_c4_64_to_512: metric=RetiredInstructions work={rev_ratio:.3}x ({w_r64} -> {w_r512}, theory={theory:.2}x)"
     );
     assert!(
-        rev_ratio < 20.0,
-        "Revolve expected << 64x (< 20x), got {rev_ratio:.3}x"
+        (8.0..=theory * 1.15).contains(&rev_ratio),
+        "RUST_STANDARDS.md §4 fixed-slot (s=4) Revolve expected in [8.0, {:.2}]x, got {rev_ratio:.3}x",
+        theory * 1.15
     );
 
-    let j_online = compile_jit(
-        &gradient_function(
-            &m,
-            fid,
-            &VjpConfig::strict_ieee(nd).with_tape_policy(VjpTapePolicy::Checkpointed {
-                max_slots: 4,
-                step_hint: None,
-            }),
-        )?
-        .module,
-        atoms,
-    )?;
+    let j_online = compile_ckpt_grad(&m, fid, nd, atoms, 4, None)?;
     let w_o64 = run_grad_pmu(&j_online, sym, 64)?;
     let w_o512 = run_grad_pmu(&j_online, sym, 512)?;
     let on_ratio = w_o512 as f64 / w_o64.max(1) as f64;
     eprintln!(
-        "[PMU] r6_ad_theta_online_c4_64_to_512: metric=RetiredInstructions work={on_ratio:.3}x ({w_o64} -> {w_o512})"
+        "[PMU] r6_ad_theta_online_c4_64_to_512: metric=RetiredInstructions work={on_ratio:.3}x ({w_o64} -> {w_o512}, theory={theory:.2}x)"
     );
     assert!(
-        on_ratio < 24.0,
-        "Online binomial expected << 64x (< 24x), got {on_ratio:.3}x"
+        (8.0..=theory * 1.25).contains(&on_ratio),
+        "RUST_STANDARDS.md §4 fixed-slot (s=4) online Revolve expected in [8.0, {:.2}]x, got {on_ratio:.3}x",
+        theory * 1.25
     );
     Ok(())
 }

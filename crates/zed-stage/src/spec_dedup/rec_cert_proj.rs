@@ -293,17 +293,19 @@ mod tests {
     use super::*;
 
     fn mk_entry(def: DefId, surviving_params: Vec<usize>) -> SpecDedupEntry {
+        let (z, empty) = (Digest::ZERO, Vec::new());
         SpecDedupEntry {
             id: CanonicalSpecId::Shared(0),
-            hash: CanonicalSpecHash(Digest::ZERO),
-            fact_digest: Digest::ZERO,
+            hash: CanonicalSpecHash(z),
+            fact_digest: z,
             source_def: def,
             zir_func: Some(FuncId(0)),
             surviving_params,
             effects: ExternalEffects::PURE,
             facts: FactSummary::empty(),
             is_cryptosafe: false,
-            merged_keys: Vec::new(),
+            is_sanitizer: false,
+            merged_keys: empty,
             merged_clones: Vec::new(),
         }
     }
@@ -467,14 +469,9 @@ mod tests {
             let ms = std::slice::from_ref(&src_m);
             let proj = build_projected_members(&module, &[f0], &[&e0], &[0], ms, &interner);
             assert_eq!(proj.map(|(m, _)| m[0].external_callees.len()), Some(1));
-            assert!(
-                build_projected_members(&module, &[FuncId(9)], &[&e0], &[0], ms, &interner)
-                    .is_none()
-            );
-            assert!(
-                build_projected_members(&module, &[f0], &[&e0], &[0], ms, &Interner::new())
-                    .is_none()
-            );
+            let b0 = build_projected_members(&module, &[FuncId(9)], &[&e0], &[0], ms, &interner);
+            let b1 = build_projected_members(&module, &[f0], &[&e0], &[0], ms, &Interner::new());
+            assert!(b0.is_none() && b1.is_none());
 
             let sccs = [mk_scc(None), mk_scc(None)];
             if let Ok(zctx) = ZirTerminationContext::new(&module, &interner) {

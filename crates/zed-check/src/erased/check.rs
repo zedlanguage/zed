@@ -12,9 +12,11 @@ use zed_syntax::ast::{
 
 use super::layout::build_erased_layout_plan;
 use super::model::{ErasedFieldSpec, ErasedLayoutPlan, ErasedRefusal, SpecContext};
+use super::purity::collect_impure_callables;
 use super::walk::{
-    ErasedIndex, WalkState, body_spec_context, named_type_sym, sym_str, walk_annots, walk_expr,
-    walk_expr_with_target,
+    ErasedIndex, RecvKind, WalkState, body_spec_context, resolve_index_kinds, resolve_type_kind,
+    sym_str, walk_annots, walk_expr, walk_expr_with_target, walk_param_defaults,
+    walk_top_indexed_def, walk_top_push,
 };
 
 /// Result of running [`check_unit_erased`] on a parsed Zed module.
@@ -121,8 +123,9 @@ fn collect_unit_index(
     erased_decls: &mut Vec<(SymId, Span)>,
     refusals: &mut Vec<ErasedRefusal>,
 ) {
-    let mut pending_fn_rets: Vec<(SymId, TypeId)> = Vec::new();
-    let mut pending_method_rets: Vec<(SymId, SymId, TypeId)> = Vec::new();
+    let mut pending_struct_fields: Vec<(SymId, SymId, TypeId)> = Vec::new();
+    let mut pending_fn_rets: Vec<(SymId, Option<TypeId>)> = Vec::new();
+    let mut pending_method_rets: Vec<(SymId, SymId, Option<TypeId>)> = Vec::new();
 
     for &decl_id in top_decls {
         let (annots, inner_id) = peel_annots(ast, decl_id);
@@ -137,15 +140,14 @@ fn collect_unit_index(
                     fields,
                     &annots,
                     index,
+                    &mut pending_struct_fields,
                     layouts,
                     erased_fields,
                     refusals,
                 );
             }
             Some(Decl::Function { name, ret_ty, .. }) => {
-                if let Some(rt) = ret_ty {
-                    pending_fn_rets.push((*name, *rt));
-                }
+                pending_fn_rets.push((*name, *ret_ty));
                 if has_erased_annot(&annots, interner) {
                     index.erased_items.insert(*name);
                     erased_decls.push((*name, inner_span));
@@ -157,9 +159,7 @@ fn collect_unit_index(
                 ret_ty,
                 ..
             }) => {
-                if let Some(rt) = ret_ty {
-                    pending_method_rets.push((*receiver, *name, *rt));
-                }
+                pending_method_rets.push((*receiver, *name, *ret_ty));
                 if has_erased_annot(&annots, interner) {
                     index.erased_items.insert(*name);
                     erased_decls.push((*name, inner_span));
@@ -177,32 +177,14 @@ fn collect_unit_index(
         }
     }
 
-    resolve_return_structs(ast, index, &pending_fn_rets, &pending_method_rets);
-}
-
-fn resolve_return_structs(
-    ast: &AstArena,
-    index: &mut ErasedIndex,
-    pending_fn_rets: &[(SymId, TypeId)],
-    pending_method_rets: &[(SymId, SymId, TypeId)],
-) {
-    for &(fn_name, rt) in pending_fn_rets {
-        if let Some(struct_sym) = named_type_sym(ast, rt)
-            && index.struct_names.contains(&struct_sym)
-        {
-            index.fn_return_structs.insert(fn_name, struct_sym);
-        }
-    }
-    for &(recv, method_name, rt) in pending_method_rets {
-        if index.struct_names.contains(&recv)
-            && let Some(struct_sym) = named_type_sym(ast, rt)
-            && index.struct_names.contains(&struct_sym)
-        {
-            index
-                .method_return_structs
-                .insert((recv, method_name), struct_sym);
-        }
-    }
+    resolve_index_kinds(
+        ast,
+        index,
+        &pending_struct_fields,
+        &pending_fn_rets,
+        &pending_method_rets,
+    );
+    index.impure_callables = collect_impure_callables(ast, top_decls, interner);
 }
 
 #[expect(
@@ -216,6 +198,7 @@ fn collect_struct_erased(
     fields: &[StructField],
     annots: &[Annot],
     index: &mut ErasedIndex,
+    pending_struct_fields: &mut Vec<(SymId, SymId, TypeId)>,
     layouts: &mut Vec<ErasedLayoutPlan>,
     erased_specs: &mut Vec<ErasedFieldSpec>,
     refusals: &mut Vec<ErasedRefusal>,
@@ -247,6 +230,7 @@ fn collect_struct_erased(
         else {
             continue;
         };
+        pending_struct_fields.push((struct_name, *name, *ty));
         let is_erased = erased_set.contains(name);
         if is_erased {
             index.erased_fields.insert((struct_name, *name));
@@ -261,8 +245,6 @@ fn collect_struct_erased(
                 ty_name: render_type_brief(ast, *ty, interner),
                 span: *span,
             });
-        } else {
-            index.non_erased_fields.insert(*name);
         }
         let runtime_size = estimate_runtime_type_bytes(ast, *ty, interner);
         typed_inputs.push((*name, is_erased, *local, runtime_size));
@@ -329,8 +311,10 @@ fn parse_struct_erased_fields(
 }
 
 fn resolve_struct_ty(ast: &AstArena, index: &ErasedIndex, ty: Option<TypeId>) -> Option<SymId> {
-    ty.and_then(|t| named_type_sym(ast, t))
-        .filter(|s| index.struct_names.contains(s))
+    match ty.and_then(|t| resolve_type_kind(ast, index, t)) {
+        Some(RecvKind::Struct(s)) => Some(s),
+        _ => None,
+    }
 }
 
 fn audit_struct_defaults(state: &mut WalkState<'_>, struct_name: SymId, fields: &[StructField]) {
@@ -367,38 +351,38 @@ fn audit_top_decl(
         index,
         var_structs: FastHashMap::default(),
         scope_undo: Vec::new(),
+        scope_marks: Vec::new(),
         this_struct: None,
         spec_reads_verified: *spec_reads_verified,
         refusals,
     };
 
+    if let Some(Decl::Method { receiver, .. }) = ast.decl(inner_id)
+        && index.struct_names.contains(receiver)
+    {
+        state.this_struct = Some(*receiver);
+    }
     match ast.decl(inner_id) {
         Some(Decl::Struct { name, fields, .. }) => {
             state.this_struct = Some(*name);
             walk_annots(&mut state, &annots, SpecContext::Runtime);
             audit_struct_defaults(&mut state, *name, fields);
         }
-        Some(Decl::Function {
-            params,
-            ret_ty,
-            body,
-            ..
-        }) => {
-            bind_param_structs(ast, index, params, &mut state.var_structs);
-            walk_annots(&mut state, &annots, SpecContext::Runtime);
-            let tgt = resolve_struct_ty(ast, index, *ret_ty);
-            walk_expr_with_target(&mut state, *body, body_ctx, tgt);
-        }
-        Some(Decl::Method {
-            receiver,
-            params,
-            ret_ty,
-            body,
-            ..
-        }) => {
-            if index.struct_names.contains(receiver) {
-                state.this_struct = Some(*receiver);
+        Some(
+            Decl::Function {
+                params,
+                ret_ty,
+                body,
+                ..
             }
+            | Decl::Method {
+                params,
+                ret_ty,
+                body,
+                ..
+            },
+        ) => {
+            walk_param_defaults(&mut state, params, body_ctx);
             bind_param_structs(ast, index, params, &mut state.var_structs);
             walk_annots(&mut state, &annots, SpecContext::Runtime);
             let tgt = resolve_struct_ty(ast, index, *ret_ty);
@@ -413,6 +397,20 @@ fn audit_top_decl(
             walk_annots(&mut state, &annots, SpecContext::Runtime);
             walk_expr(&mut state, *expr, SpecContext::Runtime);
         }
+        Some(Decl::Push { target, value }) => {
+            walk_annots(&mut state, &annots, SpecContext::Runtime);
+            let span = ast.decl_span(inner_id).unwrap_or_else(Span::synthetic);
+            walk_top_push(&mut state, target, *value, span, body_ctx);
+        }
+        Some(Decl::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => {
+            walk_annots(&mut state, &annots, SpecContext::Runtime);
+            walk_top_indexed_def(&mut state, keys, *value, boundaries, body_ctx);
+        }
         _ => {}
     }
     *spec_reads_verified = state.spec_reads_verified;
@@ -422,15 +420,11 @@ fn bind_param_structs(
     ast: &AstArena,
     index: &ErasedIndex,
     params: &[Param],
-    var_structs: &mut FastHashMap<SymId, SymId>,
+    var_structs: &mut FastHashMap<SymId, Option<RecvKind>>,
 ) {
     for p in params {
-        if let Some(ty_id) = p.ty
-            && let Some(sym) = named_type_sym(ast, ty_id)
-            && index.struct_names.contains(&sym)
-        {
-            var_structs.insert(p.name, sym);
-        }
+        let kind = p.ty.and_then(|t| resolve_type_kind(ast, index, t));
+        var_structs.insert(p.name, kind);
     }
 }
 

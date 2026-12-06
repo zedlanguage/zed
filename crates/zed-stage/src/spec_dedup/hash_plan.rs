@@ -121,6 +121,7 @@ fn seed_base_entries(
                 effects: input.spec.fn_effects(def),
                 facts,
                 is_cryptosafe: cand.decl_meta.cryptosafe_defs.contains(&def),
+                is_sanitizer: cand.decl_meta.sanitizer_defs.contains(&def),
                 merged_keys: Vec::new(),
                 merged_clones: Vec::new(),
             },
@@ -195,6 +196,7 @@ fn register_clone(
         effects: outcome.effects,
         facts: outcome.facts.clone(),
         is_cryptosafe: cand.decl_meta.cryptosafe_defs.contains(&outcome.def),
+        is_sanitizer: cand.decl_meta.sanitizer_defs.contains(&outcome.def),
         merged_keys: vec![outcome.key],
         merged_clones: vec![ci_u32],
     });

@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::error::Error;
 
 use zed_benchkit::{
@@ -573,6 +574,23 @@ fn run_ckpt_jit_pmu(jit: &JitModule, sym: SymId, steps: i64) -> Result<u64, Box<
     Ok(sample.work)
 }
 
+struct LogSlotCkptState {
+    jit: Option<JitModule>,
+    ctx: RefCell<RtContext>,
+    xw: OwnedWord,
+    tw: OwnedWord,
+}
+
+impl Drop for LogSlotCkptState {
+    fn drop(&mut self) {
+        let mut ctx = self.ctx.borrow_mut();
+        let xw = std::mem::replace(&mut self.xw, OwnedWord::f64(0.0));
+        let tw = std::mem::replace(&mut self.tw, OwnedWord::f64(0.0));
+        let _ = ctx.heap.release(xw);
+        let _ = ctx.heap.release(tw);
+    }
+}
+
 #[test]
 fn scale_checkpointed_theta_binomial_revolve_and_online_64_to_512() -> TestRes {
     let mut interner = Interner::new();
@@ -581,7 +599,66 @@ fn scale_checkpointed_theta_binomial_revolve_and_online_64_to_512() -> TestRes {
     let (m, fid) = build_theta_loop_for_ckpt_pmu(sym)?;
     let atoms = AtomTable::from_interner(&mut interner);
 
-    // 1. Offline binomial Revolve (step_hint = Some(T), max_slots = 4): O(T^(1+1/4)) ~15x << 64x!
+    // 1. Logarithmic-slot Revolve (`max_slots = ceil(log2 T)`, O(T log T)) asserted via `zed-benchkit` (< 10.5x).
+    let r_log = check_scaling(
+        "r6_theta_ckpt_revolve_log2_slots_64_to_512",
+        64,
+        3,
+        |steps| {
+            let slots = (usize::BITS - (steps.max(2) - 1).leading_zeros()) as usize;
+            let cfg = VjpConfig::strict_ieee(nd).with_tape_policy(VjpTapePolicy::Checkpointed {
+                max_slots: slots,
+                step_hint: Some(steps),
+            });
+            let jit = gradient_function(&m, fid, &cfg)
+                .ok()
+                .and_then(|g| compile_ckpt_jit(&g.module, atoms).ok());
+            let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+            let xw = OwnedWord::f64(2.5);
+            let tw = kernel_to_word(&mut ctx, &Value::Int(Int::from(steps as i64)))
+                .unwrap_or_else(|_| OwnedWord::f64(0.0));
+            LogSlotCkptState {
+                jit,
+                ctx: RefCell::new(ctx),
+                xw,
+                tw,
+            }
+        },
+        |st| {
+            let mut ctx = st.ctx.borrow_mut();
+            let refs = [&st.xw, &st.tw];
+            let live = match st
+                .jit
+                .as_ref()
+                .map(|j| j.call_by_name_owned(sym, &mut ctx, &refs))
+            {
+                Some(Ok(w)) => {
+                    let _ = ctx.heap.release(w);
+                    ctx.heap.live_objects()
+                }
+                _ => u64::MAX,
+            };
+            black_box(live)
+        },
+    )?;
+    assert_eq!(r_log.metric, WorkMetric::RetiredInstructions);
+    r_log.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    r_log.assert_bytes(BytesExpectation::MustAllocate)?;
+    eprintln!(
+        "[PMU] {}: metric={:?} work={:.3}x ({} -> {}) bytes={:?} ({} -> {} B)",
+        r_log.name,
+        r_log.metric,
+        r_log.work_ratio,
+        r_log.work_small,
+        r_log.work_large,
+        r_log.bytes_ratio,
+        r_log.bytes_small,
+        r_log.bytes_large
+    );
+
+    // 2. Offline binomial Revolve (`step_hint = Some(T)`, `max_slots = 4`):
+    //    `RUST_STANDARDS.md §4` fixed-budget binomial checkpointing exception (`O(T^(1 + 1/s))`, 8^1.25 = 13.45x).
+    let theory = 8.0_f64.powf(1.0 + 1.0 / 4.0);
     let j_hint_64 = compile_ckpt_jit(
         &gradient_function(
             &m,
@@ -610,14 +687,16 @@ fn scale_checkpointed_theta_binomial_revolve_and_online_64_to_512() -> TestRes {
     let w_h512 = run_ckpt_jit_pmu(&j_hint_512, sym, 512)?;
     let hint_ratio = w_h512 as f64 / w_h64.max(1) as f64;
     eprintln!(
-        "[PMU] r6_theta_ckpt_revolve_hint_c4_64_to_512: metric=RetiredInstructions work={hint_ratio:.3}x ({w_h64} -> {w_h512})"
+        "[PMU] r6_theta_ckpt_revolve_hint_c4_64_to_512: metric=RetiredInstructions work={hint_ratio:.3}x ({w_h64} -> {w_h512}, theory={theory:.2}x)"
     );
     assert!(
-        hint_ratio < 22.0,
-        "expected binomial Revolve O(T^1.25) < 22x (vs 64x quadratic), got {hint_ratio:.3}x"
+        (8.0..=theory * 1.15).contains(&hint_ratio),
+        "RUST_STANDARDS.md §4 fixed-slot (s=4) Revolve expected in [8.0, {:.2}]x, got {hint_ratio:.3}x",
+        theory * 1.15
     );
 
-    // 2. Online Stumm-Walther binomial checkpointing (step_hint = None, max_slots = 4): ~18x << 64x!
+    // 3. Online Stumm-Walther binomial checkpointing (`step_hint = None`, `max_slots = 4`):
+    //    `RUST_STANDARDS.md §4` fixed-budget binomial checkpointing exception (`O(T^(1 + 1/s))`).
     let j_online = compile_ckpt_jit(
         &gradient_function(
             &m,
@@ -634,11 +713,12 @@ fn scale_checkpointed_theta_binomial_revolve_and_online_64_to_512() -> TestRes {
     let w_o512 = run_ckpt_jit_pmu(&j_online, sym, 512)?;
     let online_ratio = w_o512 as f64 / w_o64.max(1) as f64;
     eprintln!(
-        "[PMU] r6_theta_ckpt_online_c4_64_to_512: metric=RetiredInstructions work={online_ratio:.3}x ({w_o64} -> {w_o512})"
+        "[PMU] r6_theta_ckpt_online_c4_64_to_512: metric=RetiredInstructions work={online_ratio:.3}x ({w_o64} -> {w_o512}, theory={theory:.2}x)"
     );
     assert!(
-        online_ratio < 26.0,
-        "expected online binomial Revolve < 26x (vs 64x quadratic), got {online_ratio:.3}x"
+        (8.0..=theory * 1.25).contains(&online_ratio),
+        "RUST_STANDARDS.md §4 fixed-slot (s=4) online Revolve expected in [8.0, {:.2}]x, got {online_ratio:.3}x",
+        theory * 1.25
     );
     Ok(())
 }

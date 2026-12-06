@@ -476,6 +476,7 @@ mod tests {
                 effects: ExternalEffects::PURE,
                 facts: FactSummary::empty(),
                 is_cryptosafe: false,
+                is_sanitizer: false,
                 merged_keys: Vec::new(),
                 merged_clones: vec![7],
             };
@@ -491,10 +492,9 @@ mod tests {
                 report: None,
                 verify_error: None,
             });
-            assert_eq!(
-                certify_specialized_rec_sccs(&DenseMap::new(), 1, &dedup, &m, &mut fx, &interner),
-                vec![7]
-            );
+            let bad =
+                certify_specialized_rec_sccs(&DenseMap::new(), 1, &dedup, &m, &mut fx, &interner);
+            assert_eq!(bad, vec![7]);
         }
     }
 }

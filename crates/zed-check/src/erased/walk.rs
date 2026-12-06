@@ -7,41 +7,45 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, AstArena, BindTarget, DeclId, Expr, ExprId, Param, PatId, RecordField, StmtId, Type,
-    TypeId,
+    Annot, AstArena, BindTarget, BoundaryItem, DeclId, Expr, ExprId, IndexKey, Param, PatId,
+    PushTarget, RecordField, StmtId, TypeId,
 };
 
 use super::model::{ErasedRefusal, SpecContext};
+use super::purity::is_builtin_impure_name;
+pub(super) use super::recv::{
+    RecvKind, infer_receiver_kind, infer_receiver_struct, resolve_index_kinds, resolve_type_kind,
+};
 use super::walk_step::{step_expr, step_nested_decl, step_pat, step_stmt};
 
-/// Read-only index of `@erased` declarations, struct fields, and return types.
+/// Read-only index of `@erased` declarations, struct fields, return shapes, and
+/// transitively impure callables.
 #[derive(Default)]
 pub(super) struct ErasedIndex {
     pub(super) erased_fields: FastHashSet<(SymId, SymId)>,
     pub(super) erased_field_any_owner: FastHashMap<SymId, SymId>,
-    pub(super) non_erased_fields: FastHashSet<SymId>,
     pub(super) erased_items: FastHashSet<SymId>,
     pub(super) struct_names: FastHashSet<SymId>,
-    pub(super) fn_return_structs: FastHashMap<SymId, SymId>,
-    pub(super) method_return_structs: FastHashMap<(SymId, SymId), SymId>,
+    pub(super) field_kinds: FastHashMap<(SymId, SymId), RecvKind>,
+    pub(super) fn_return_kinds: FastHashMap<SymId, Option<RecvKind>>,
+    pub(super) method_return_kinds: FastHashMap<(SymId, SymId), Option<RecvKind>>,
+    pub(super) impure_callables: FastHashSet<SymId>,
 }
 
 impl ErasedIndex {
     pub(super) fn owner_for_erased_field(
         &self,
-        receiver_struct: Option<SymId>,
+        receiver_kind: Option<RecvKind>,
         field: SymId,
     ) -> Option<SymId> {
-        if let Some(struct_sym) = receiver_struct {
-            return self
+        match receiver_kind {
+            Some(RecvKind::Struct(struct_sym)) => self
                 .erased_fields
                 .contains(&(struct_sym, field))
-                .then_some(struct_sym);
+                .then_some(struct_sym),
+            Some(RecvKind::AnonRecord) => None,
+            Some(RecvKind::ArrayOf(_)) | None => self.erased_field_any_owner.get(&field).copied(),
         }
-        if !self.non_erased_fields.contains(&field) {
-            return self.erased_field_any_owner.get(&field).copied();
-        }
-        None
     }
 
     /// Returns `true` iff `target_struct` is known and explicitly marks `field`
@@ -53,6 +57,12 @@ impl ErasedIndex {
     ) -> bool {
         target_struct.is_some_and(|s| self.erased_fields.contains(&(s, field)))
     }
+
+    /// Returns `true` iff calling `sym` directly or transitively performs an
+    /// external effect (`readsExternal || writesExternal`).
+    pub(super) fn is_impure_call(&self, interner: &Interner, sym: SymId) -> bool {
+        is_builtin_impure_name(interner, sym) || self.impure_callables.contains(&sym)
+    }
 }
 
 /// Mutable state threaded through the explicit-stack AST walk.
@@ -60,23 +70,28 @@ pub(super) struct WalkState<'a> {
     pub(super) ast: &'a AstArena,
     pub(super) interner: &'a Interner,
     pub(super) index: &'a ErasedIndex,
-    pub(super) var_structs: FastHashMap<SymId, SymId>,
-    pub(super) scope_undo: Vec<(SymId, Option<SymId>)>,
+    pub(super) var_structs: FastHashMap<SymId, Option<RecvKind>>,
+    pub(super) scope_undo: Vec<(SymId, Option<Option<RecvKind>>)>,
+    pub(super) scope_marks: Vec<usize>,
     pub(super) this_struct: Option<SymId>,
     pub(super) spec_reads_verified: usize,
     pub(super) refusals: &'a mut Vec<ErasedRefusal>,
 }
 
 impl WalkState<'_> {
-    pub(super) fn bind_var_struct(&mut self, sym: SymId, struct_ty: Option<SymId>) {
-        let prev = match struct_ty {
-            Some(s) => self.var_structs.insert(sym, s),
-            None => self.var_structs.remove(&sym),
-        };
+    pub(super) fn bind_var_struct(&mut self, sym: SymId, struct_ty: Option<RecvKind>) {
+        let prev = self.var_structs.insert(sym, struct_ty);
         self.scope_undo.push((sym, prev));
     }
 
-    pub(super) fn pop_scope(&mut self, mark: usize) {
+    pub(super) fn enter_scope(&mut self) {
+        self.scope_marks.push(self.scope_undo.len());
+    }
+
+    pub(super) fn pop_scope(&mut self) {
+        let Some(mark) = self.scope_marks.pop() else {
+            return;
+        };
         while self.scope_undo.len() > mark {
             if let Some((sym, prev)) = self.scope_undo.pop() {
                 match prev {
@@ -96,10 +111,12 @@ pub(super) enum WalkTask {
     Expr(ExprId, SpecContext),
     Record(ExprId, SpecContext, Option<SymId>),
     Stmt(StmtId, SpecContext),
-    Pat(PatId, SpecContext, Option<SymId>),
+    Pat(PatId, SpecContext, Option<RecvKind>),
     Decl(DeclId, SpecContext),
-    BindVar(SymId, Option<SymId>),
-    PopScope(usize),
+    BindVar(SymId, Option<RecvKind>),
+    BindForElem(SymId, ExprId),
+    EnterScope,
+    PopScope,
 }
 
 pub(super) fn walk_expr(state: &mut WalkState<'_>, root: ExprId, ctx: SpecContext) {
@@ -127,6 +144,86 @@ pub(super) fn walk_annots(state: &mut WalkState<'_>, annots: &[Annot], fallback:
     run_worklist(state, &mut stack);
 }
 
+pub(super) fn walk_tasks(state: &mut WalkState<'_>, mut stack: Vec<WalkTask>) {
+    run_worklist(state, &mut stack);
+}
+
+pub(super) fn walk_param_defaults(state: &mut WalkState<'_>, params: &[Param], ctx: SpecContext) {
+    for p in params {
+        if let Some(def) = p.default {
+            walk_expr(state, def, ctx);
+        }
+    }
+}
+
+pub(super) fn walk_top_push(
+    state: &mut WalkState<'_>,
+    target: &PushTarget,
+    value: ExprId,
+    span: Span,
+    ctx: SpecContext,
+) {
+    let mut stack = Vec::new();
+    push_push_stmt_tasks(state, &mut stack, target, value, span, ctx);
+    walk_tasks(state, stack);
+}
+
+pub(super) fn walk_top_indexed_def(
+    state: &mut WalkState<'_>,
+    keys: &[IndexKey],
+    value: ExprId,
+    boundaries: &[BoundaryItem],
+    ctx: SpecContext,
+) {
+    let mut stack = Vec::new();
+    push_indexed_def_tasks(&mut stack, keys, value, boundaries, ctx);
+    walk_tasks(state, stack);
+}
+
+pub(super) fn push_index_keys(stack: &mut Vec<WalkTask>, keys: &[IndexKey], ctx: SpecContext) {
+    for k in keys {
+        match *k {
+            IndexKey::Bound { iter, .. } => stack.push(WalkTask::Expr(iter, ctx)),
+            IndexKey::Expr { expr, .. } => stack.push(WalkTask::Expr(expr, ctx)),
+        }
+    }
+}
+
+pub(super) fn push_indexed_def_tasks(
+    stack: &mut Vec<WalkTask>,
+    keys: &[IndexKey],
+    value: ExprId,
+    boundaries: &[BoundaryItem],
+    ctx: SpecContext,
+) {
+    for b in boundaries {
+        push_index_keys(stack, &b.keys, ctx);
+        stack.push(WalkTask::Expr(b.value, ctx));
+    }
+    push_index_keys(stack, keys, ctx);
+    stack.push(WalkTask::Expr(value, ctx));
+}
+
+pub(super) fn push_push_stmt_tasks(
+    state: &mut WalkState<'_>,
+    stack: &mut Vec<WalkTask>,
+    target: &PushTarget,
+    value: ExprId,
+    span: Span,
+    ctx: SpecContext,
+) {
+    if ctx.requires_pure_expr() {
+        state.refusals.push(ErasedRefusal::ImpureExpr {
+            span,
+            construct: "port push `<-`".to_owned(),
+        });
+    }
+    for &k in &target.keys {
+        stack.push(WalkTask::Expr(k, ctx));
+    }
+    stack.push(WalkTask::Expr(value, ctx));
+}
+
 fn run_worklist(state: &mut WalkState<'_>, stack: &mut Vec<WalkTask>) {
     while let Some(task) = stack.pop() {
         match task {
@@ -137,22 +234,30 @@ fn run_worklist(state: &mut WalkState<'_>, stack: &mut Vec<WalkTask>) {
                 }
             }
             WalkTask::Stmt(id, ctx) => step_stmt(state, stack, id, ctx),
-            WalkTask::Pat(id, ctx, struct_ty) => step_pat(state, stack, id, ctx, struct_ty),
+            WalkTask::Pat(id, ctx, recv_kind) => step_pat(state, stack, id, ctx, recv_kind),
             WalkTask::Decl(id, ctx) => step_nested_decl(state, stack, id, ctx),
             WalkTask::BindVar(sym, struct_ty) => state.bind_var_struct(sym, struct_ty),
-            WalkTask::PopScope(mark) => state.pop_scope(mark),
+            WalkTask::BindForElem(sym, iter_expr) => {
+                let elem_kind = match infer_receiver_kind(state, iter_expr) {
+                    Some(RecvKind::ArrayOf(s)) => Some(RecvKind::Struct(s)),
+                    _ => None,
+                };
+                state.bind_var_struct(sym, elem_kind);
+            }
+            WalkTask::EnterScope => state.enter_scope(),
+            WalkTask::PopScope => state.pop_scope(),
         }
     }
 }
 
 pub(super) fn check_field_read(
     state: &mut WalkState<'_>,
-    receiver_struct: Option<SymId>,
+    receiver_kind: Option<RecvKind>,
     field: SymId,
     span: Span,
     ctx: SpecContext,
 ) {
-    let Some(owner) = state.index.owner_for_erased_field(receiver_struct, field) else {
+    let Some(owner) = state.index.owner_for_erased_field(receiver_kind, field) else {
         return;
     };
     if ctx.allows_erased_read() {
@@ -168,7 +273,7 @@ pub(super) fn check_field_read(
 }
 
 pub(super) fn check_item_read(state: &mut WalkState<'_>, sym: SymId, span: Span, ctx: SpecContext) {
-    if !state.index.erased_items.contains(&sym) {
+    if state.var_structs.contains_key(&sym) || !state.index.erased_items.contains(&sym) {
         return;
     }
     if ctx.allows_erased_read() {
@@ -181,65 +286,6 @@ pub(super) fn check_item_read(state: &mut WalkState<'_>, sym: SymId, span: Span,
         field: sym_str(state.interner, sym).to_owned(),
         is_field: false,
     });
-}
-
-pub(super) fn infer_receiver_struct(state: &WalkState<'_>, root: ExprId) -> Option<SymId> {
-    let mut pending: Vec<(ExprId, Vec<SymId>)> = vec![(root, Vec::new())];
-    let mut resolved: Option<SymId> = None;
-    while let Some((expr_id, mut methods)) = pending.pop() {
-        let leaf = match state.ast.expr(expr_id)? {
-            Expr::This => state.this_struct,
-            Expr::Name(sym) => state.var_structs.get(sym).copied(),
-            Expr::Call { callee, .. } => match state.ast.expr(*callee) {
-                Some(Expr::Name(sym)) if state.index.struct_names.contains(sym) => Some(*sym),
-                Some(Expr::Name(sym)) => state.index.fn_return_structs.get(sym).copied(),
-                _ => None,
-            },
-            Expr::MethodCall {
-                receiver, method, ..
-            } => {
-                methods.push(*method);
-                pending.push((*receiver, methods));
-                continue;
-            }
-            Expr::Block { tail: Some(t), .. }
-            | Expr::With { base: t, .. }
-            | Expr::WithFacet { base: t, .. }
-            | Expr::Annotated { expr: t, .. } => {
-                pending.push((*t, methods));
-                continue;
-            }
-            Expr::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                if let Some(el) = else_branch {
-                    pending.push((*el, methods.clone()));
-                }
-                pending.push((*then_branch, methods));
-                continue;
-            }
-            _ => None,
-        };
-        let mut sym = leaf?;
-        while let Some(method) = methods.pop() {
-            sym = *state.index.method_return_structs.get(&(sym, method))?;
-        }
-        match resolved {
-            None => resolved = Some(sym),
-            Some(prev) if prev != sym => return None,
-            Some(_) => {}
-        }
-    }
-    resolved
-}
-
-pub(super) fn named_type_sym(ast: &AstArena, ty_id: TypeId) -> Option<SymId> {
-    match ast.ty(ty_id)? {
-        Type::Name(path) | Type::Apply { path, .. } => path.last().copied(),
-        _ => None,
-    }
 }
 
 /// Returns a specification context ONLY for annotations whose annotated body
@@ -320,14 +366,16 @@ pub(super) fn step_bind_targets(
     value: ExprId,
     ctx: SpecContext,
 ) {
-    let explicit_struct = ty
-        .and_then(|t| named_type_sym(state.ast, t))
-        .filter(|s| state.index.struct_names.contains(s));
-    let single_struct = explicit_struct.or_else(|| infer_receiver_struct(state, value));
+    let explicit_kind = ty.and_then(|t| resolve_type_kind(state.ast, state.index, t));
+    let explicit_struct = match explicit_kind {
+        Some(RecvKind::Struct(s)) => Some(s),
+        _ => None,
+    };
+    let single_kind = explicit_kind.or_else(|| infer_receiver_kind(state, value));
     let is_single = targets.len() == 1;
     for target in targets {
         if let BindTarget::Name(sym) = target {
-            let bound = if is_single { single_struct } else { None };
+            let bound = if is_single { single_kind } else { None };
             stack.push(WalkTask::BindVar(*sym, bound));
         }
     }
@@ -345,26 +393,19 @@ pub(super) fn push_scoped_params(
     body: ExprId,
     ctx: SpecContext,
 ) {
-    stack.push(WalkTask::PopScope(state.scope_undo.len()));
+    stack.push(WalkTask::PopScope);
     stack.push(WalkTask::Expr(body, ctx));
     for p in params {
-        let p_struct =
-            p.ty.and_then(|t| named_type_sym(state.ast, t))
-                .filter(|s| state.index.struct_names.contains(s));
-        stack.push(WalkTask::BindVar(p.name, p_struct));
+        let p_kind =
+            p.ty.and_then(|t| resolve_type_kind(state.ast, state.index, t));
+        stack.push(WalkTask::BindVar(p.name, p_kind));
     }
+    stack.push(WalkTask::EnterScope);
     for p in params {
         if let Some(def) = p.default {
             stack.push(WalkTask::Expr(def, ctx));
         }
     }
-}
-
-pub(super) fn is_impure_io_name(interner: &Interner, sym: SymId) -> bool {
-    matches!(
-        interner.resolve(sym).unwrap_or(""),
-        "print" | "println" | "readPort" | "writePort" | "send" | "recv"
-    )
 }
 
 pub(super) fn sym_str(interner: &Interner, sym: SymId) -> &str {

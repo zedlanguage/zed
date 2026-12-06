@@ -142,11 +142,13 @@ fn scan_decl(
                 ..
             },
         ) => {
-            if let Some(rt) = ret_ty
-                && ast_type_is_secret(ast, *rt, interner)
-                && let Some(d) = decl_def
-            {
-                info.secret_defs.insert(d);
+            if let Some(d) = decl_def {
+                if let Some(rt) = ret_ty
+                    && ast_type_is_secret(ast, *rt, interner)
+                {
+                    info.secret_defs.insert(d);
+                }
+                bind_rhss.push((d, *body));
             }
             scan_params(ast, params, interner, binders, info, expr_work);
             expr_work.push(*body);

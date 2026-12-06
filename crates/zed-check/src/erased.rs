@@ -11,6 +11,8 @@
 pub mod check;
 pub mod layout;
 pub mod model;
+mod purity;
+mod recv;
 mod walk;
 mod walk_step;
 

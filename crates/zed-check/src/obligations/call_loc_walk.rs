@@ -9,7 +9,7 @@ use zed_syntax::ast::{
 };
 
 use super::call_loc::{Task, UseRole, WalkCtx, push_annot_tasks, push_arg, seed_param_defaults};
-use super::call_loc_hash::{expr_is_tainted, has_annot, is_diagnostic_name, peel_annots};
+use super::call_loc_hash::{expr_is_tainted, has_annot, peel_annots};
 
 pub(super) fn step_expr_compound(
     ctx: &mut WalkCtx<'_>,
@@ -121,8 +121,13 @@ fn step_expr_ctrl(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, expr: &Expr, rol
             stack.push(Task::Expr(*start, UseRole::PureValue));
         }
         Expr::Else { expr: inner, arms } => {
-            for arm in arms {
+            for arm in arms.iter().rev() {
+                stack.push(Task::PopScope);
                 stack.push(Task::Expr(arm.body, role));
+                if let Some(pat) = arm.pat {
+                    stack.push(Task::UntaintPat(pat));
+                }
+                stack.push(Task::EnterScope);
             }
             stack.push(Task::Expr(*inner, role));
         }
@@ -230,7 +235,7 @@ pub(super) fn step_stmt(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: StmtId
             let push_role = if target
                 .path
                 .iter()
-                .any(|&s| is_diagnostic_name(ctx.interner, s))
+                .any(|&s| ctx.is_effective_diagnostic_sink(s))
             {
                 UseRole::DiagnosticSink
             } else {
@@ -259,13 +264,21 @@ pub(super) fn step_nested_decl(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id:
             }
             stack.push(Task::Expr(*value, UseRole::PureValue));
         }
-        Some(Decl::Function { params, body, .. } | Decl::Method { params, body, .. }) => {
+        Some(
+            Decl::Function {
+                name, params, body, ..
+            }
+            | Decl::Method {
+                name, params, body, ..
+            },
+        ) => {
             let prev_diag = ctx.in_diagnostic_fn;
             let prev_memo = ctx.in_memoized;
-            let next_diag = has_annot(&annots, ctx.interner, "diagnostic")
-                || has_annot(&annots, ctx.interner, "log")
-                || has_annot(&annots, ctx.interner, "law");
+            let is_diag_sink = has_annot(&annots, ctx.interner, "diagnostic")
+                || has_annot(&annots, ctx.interner, "log");
+            let next_diag = is_diag_sink || has_annot(&annots, ctx.interner, "law");
             let next_memo = prev_memo || has_annot(&annots, ctx.interner, "memoized");
+            ctx.set_local_diag(*name, is_diag_sink);
             ctx.in_diagnostic_fn = next_diag;
             ctx.in_memoized = next_memo;
             let r = if next_diag {

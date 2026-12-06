@@ -98,6 +98,8 @@ pub struct SpecDedupEntry {
     pub facts: FactSummary,
     /// Whether the source definition is annotated `@cryptosafe`.
     pub is_cryptosafe: bool,
+    /// Whether the source definition is annotated `@sanitizer` (clears incoming taints).
+    pub is_sanitizer: bool,
     /// All Level-1 [`SpecKey`]s unified onto this canonical entry.
     pub merged_keys: Vec<SpecKey>,
     /// All pre-dedup [`SpecId::Clone`] indices unified onto this canonical entry.

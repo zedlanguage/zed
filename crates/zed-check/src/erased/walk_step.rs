@@ -6,14 +6,15 @@
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, FieldUpdate, Pat, PatId, Stmt, StmtId,
-    StringPart,
+    BindTarget, CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, FieldUpdate, InitTarget, Pat,
+    PatId, Stmt, StmtId, StringPart,
 };
 
 use super::model::{ErasedRefusal, SpecContext};
 use super::walk::{
-    WalkState, WalkTask, body_spec_context, check_field_read, check_item_read,
-    infer_receiver_struct, is_impure_io_name, push_annot_tasks, push_scoped_params,
+    RecvKind, WalkState, WalkTask, body_spec_context, check_field_read, check_item_read,
+    infer_receiver_kind, infer_receiver_struct, push_annot_tasks, push_index_keys,
+    push_indexed_def_tasks, push_push_stmt_tasks, push_scoped_params, resolve_type_kind,
     step_bind_targets, step_record_fields, sym_str,
 };
 
@@ -52,7 +53,7 @@ pub(super) fn step_expr(
         }
         Expr::InfixCall { op, lhs, rhs } => {
             check_item_read(state, *op, span, ctx);
-            if ctx.requires_pure_expr() && is_impure_io_name(state.interner, *op) {
+            if ctx.requires_pure_expr() && state.index.is_impure_call(state.interner, *op) {
                 state.refusals.push(ErasedRefusal::ImpureExpr {
                     span,
                     construct: format!("infix call `~{}~`", sym_str(state.interner, *op)),
@@ -80,8 +81,8 @@ pub(super) fn step_expr(
             args,
         } => step_method_call(state, stack, *receiver, *method, args, span, ctx, true),
         Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
-            let recv_struct = infer_receiver_struct(state, *receiver);
-            check_field_read(state, recv_struct, *field, span, ctx);
+            let recv_kind = infer_receiver_kind(state, *receiver);
+            check_field_read(state, recv_kind, *field, span, ctx);
             stack.push(WalkTask::Expr(*receiver, ctx));
         }
         Expr::ReadFacet { receiver, .. } => stack.push(WalkTask::Expr(*receiver, ctx)),
@@ -116,7 +117,7 @@ fn step_method_call(
         }
     } else {
         check_item_read(state, method, span, ctx);
-        if ctx.requires_pure_expr() && is_impure_io_name(state.interner, method) {
+        if ctx.requires_pure_expr() && state.index.is_impure_call(state.interner, method) {
             state.refusals.push(ErasedRefusal::ImpureExpr {
                 span,
                 construct: format!("method `{}`", sym_str(state.interner, method)),
@@ -158,13 +159,14 @@ fn step_expr_compound(
             }
         }
         Expr::Block { stmts, tail } => {
-            stack.push(WalkTask::PopScope(state.scope_undo.len()));
+            stack.push(WalkTask::PopScope);
             if let Some(t) = tail {
                 stack.push(WalkTask::Expr(*t, ctx));
             }
             for &s in stmts.iter().rev() {
                 stack.push(WalkTask::Stmt(s, ctx));
             }
+            stack.push(WalkTask::EnterScope);
         }
         Expr::Lambda { params, body } => push_scoped_params(state, stack, params, *body, ctx),
         Expr::With { base, updates } => step_with_expr(state, stack, *base, updates, ctx),
@@ -197,33 +199,50 @@ fn step_expr_control(
             stack.push(WalkTask::Expr(*cond, ctx));
         }
         Expr::Else { expr, arms } => {
-            for arm in arms {
+            for arm in arms.iter().rev() {
+                stack.push(WalkTask::PopScope);
                 stack.push(WalkTask::Expr(arm.body, ctx));
                 if let Some(pat) = arm.pat {
                     stack.push(WalkTask::Pat(pat, ctx, None));
                 }
+                stack.push(WalkTask::EnterScope);
             }
             stack.push(WalkTask::Expr(*expr, ctx));
         }
         Expr::Match { scrutinee, arms } => {
-            let scrut_struct = infer_receiver_struct(state, *scrutinee);
-            for arm in arms {
+            let scrut_kind = infer_receiver_kind(state, *scrutinee);
+            for arm in arms.iter().rev() {
+                stack.push(WalkTask::PopScope);
                 stack.push(WalkTask::Expr(arm.body, ctx));
                 if let Some(g) = arm.guard {
                     stack.push(WalkTask::Expr(g, ctx));
                 }
-                stack.push(WalkTask::Pat(arm.pat, ctx, scrut_struct));
+                stack.push(WalkTask::Pat(arm.pat, ctx, scrut_kind));
+                stack.push(WalkTask::EnterScope);
             }
             stack.push(WalkTask::Expr(*scrutinee, ctx));
         }
         Expr::For { gens, guard, body } => {
+            stack.push(WalkTask::PopScope);
             stack.push(WalkTask::Expr(*body, ctx));
             if let Some(g) = guard {
                 stack.push(WalkTask::Expr(*g, ctx));
             }
-            for g in gens {
+            for g in gens.iter().rev() {
+                if g.binders.len() == 1
+                    && let BindTarget::Name(sym) = g.binders[0]
+                {
+                    stack.push(WalkTask::BindForElem(sym, g.iter));
+                } else {
+                    for b in &g.binders {
+                        if let BindTarget::Name(sym) = b {
+                            stack.push(WalkTask::BindVar(*sym, None));
+                        }
+                    }
+                }
                 stack.push(WalkTask::Expr(g.iter, ctx));
             }
+            stack.push(WalkTask::EnterScope);
         }
         Expr::Loop { body, .. } => stack.push(WalkTask::Expr(*body, ctx)),
         Expr::Annotated { annots, expr } => {
@@ -266,13 +285,14 @@ fn step_call(
 ) {
     let ctor_struct = match state.ast.expr(callee) {
         Some(Expr::Name(sym)) => {
-            if ctx.requires_pure_expr() && is_impure_io_name(state.interner, *sym) {
+            if ctx.requires_pure_expr() && state.index.is_impure_call(state.interner, *sym) {
                 state.refusals.push(ErasedRefusal::ImpureExpr {
                     span,
                     construct: format!("call `{}`", sym_str(state.interner, *sym)),
                 });
             }
-            state.index.struct_names.contains(sym).then_some(*sym)
+            (!state.var_structs.contains_key(sym) && state.index.struct_names.contains(sym))
+                .then_some(*sym)
         }
         _ => None,
     };
@@ -315,33 +335,42 @@ pub(super) fn step_stmt(
         Stmt::Bind {
             targets, ty, value, ..
         } => step_bind_targets(state, stack, targets, *ty, *value, ctx),
-        Stmt::Initial { value, .. }
-        | Stmt::While(value)
-        | Stmt::Until(value)
-        | Stmt::Expr(value) => {
-            stack.push(WalkTask::Expr(*value, ctx));
-        }
-        Stmt::IndexedDef {
-            value, boundaries, ..
-        } => {
-            for b in boundaries {
-                stack.push(WalkTask::Expr(b.value, ctx));
+        Stmt::Initial { target, value, .. } => {
+            match target {
+                InitTarget::Typed { name, ty } => {
+                    let k = resolve_type_kind(state.ast, state.index, *ty);
+                    stack.push(WalkTask::BindVar(*name, k));
+                }
+                InitTarget::Names(names) => {
+                    let inferred = (names.len() == 1)
+                        .then(|| infer_receiver_kind(state, *value))
+                        .flatten();
+                    for &n in names {
+                        stack.push(WalkTask::BindVar(n, inferred));
+                    }
+                }
+                InitTarget::FrameBoundary { keys, .. } | InitTarget::Indexed { keys, .. } => {
+                    push_index_keys(stack, keys, ctx);
+                }
             }
             stack.push(WalkTask::Expr(*value, ctx));
         }
+        Stmt::While(value) | Stmt::Until(value) | Stmt::Expr(value) => {
+            stack.push(WalkTask::Expr(*value, ctx));
+        }
+        Stmt::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        } => push_indexed_def_tasks(stack, keys, *value, boundaries, ctx),
         Stmt::Return(vals) => {
             for &v in vals {
                 stack.push(WalkTask::Expr(v, ctx));
             }
         }
-        Stmt::Push { value, .. } => {
-            if ctx.requires_pure_expr() {
-                state.refusals.push(ErasedRefusal::ImpureExpr {
-                    span,
-                    construct: "port push `<-`".to_owned(),
-                });
-            }
-            stack.push(WalkTask::Expr(*value, ctx));
+        Stmt::Push { target, value } => {
+            push_push_stmt_tasks(state, stack, target, *value, span, ctx);
         }
         Stmt::Decl(decl_id) => stack.push(WalkTask::Decl(*decl_id, ctx)),
         Stmt::Break | Stmt::Error => {}
@@ -353,26 +382,43 @@ pub(super) fn step_pat(
     stack: &mut Vec<WalkTask>,
     id: PatId,
     ctx: SpecContext,
-    scrut_struct: Option<SymId>,
+    scrut_kind: Option<RecvKind>,
 ) {
     let Some(pat) = state.ast.pat(id) else {
         return;
     };
+    let scrut_struct = match scrut_kind {
+        Some(RecvKind::Struct(s)) => Some(s),
+        _ => None,
+    };
     match pat {
+        Pat::Name(sym) => stack.push(WalkTask::BindVar(*sym, scrut_kind)),
+        Pat::Is {
+            binder: Some(sym),
+            ty,
+        } => {
+            let k = resolve_type_kind(state.ast, state.index, *ty);
+            stack.push(WalkTask::BindVar(*sym, k));
+        }
         Pat::Ctor { path, fields } => {
-            let ctor = path.last().copied().or(scrut_struct);
+            let ctor_sym = path.last().copied().or(scrut_struct);
+            let ctor = ctor_sym.map(RecvKind::Struct);
             for f in fields {
                 check_field_read(state, ctor, f.name, f.span, ctx);
-                if let Some(sub) = f.pat {
-                    stack.push(WalkTask::Pat(sub, ctx, None));
+                let fk = ctor_sym.and_then(|s| state.index.field_kinds.get(&(s, f.name)).copied());
+                match f.pat {
+                    Some(sub) => stack.push(WalkTask::Pat(sub, ctx, fk)),
+                    None => stack.push(WalkTask::BindVar(f.name, fk)),
                 }
             }
         }
         Pat::Record(fields) => {
+            let recv = scrut_struct.map(RecvKind::Struct);
             for f in fields {
-                check_field_read(state, scrut_struct, f.name, f.span, ctx);
-                if let Some(sub) = f.pat {
-                    stack.push(WalkTask::Pat(sub, ctx, None));
+                check_field_read(state, recv, f.name, f.span, ctx);
+                match f.pat {
+                    Some(sub) => stack.push(WalkTask::Pat(sub, ctx, None)),
+                    None => stack.push(WalkTask::BindVar(f.name, None)),
                 }
             }
         }
@@ -381,17 +427,25 @@ pub(super) fn step_pat(
                 stack.push(WalkTask::Pat(p, ctx, None));
             }
         }
-        Pat::List { items, .. } => {
+        Pat::List { items, rest } => {
+            let elem_kind = match scrut_kind {
+                Some(RecvKind::ArrayOf(s)) => Some(RecvKind::Struct(s)),
+                _ => None,
+            };
             for &p in items {
-                stack.push(WalkTask::Pat(p, ctx, None));
+                stack.push(WalkTask::Pat(p, ctx, elem_kind));
+            }
+            if let Some(sym) = rest {
+                stack.push(WalkTask::BindVar(*sym, scrut_kind));
             }
         }
         Pat::Atom {
             fields, positional, ..
         } => {
             for f in fields {
-                if let Some(sub) = f.pat {
-                    stack.push(WalkTask::Pat(sub, ctx, None));
+                match f.pat {
+                    Some(sub) => stack.push(WalkTask::Pat(sub, ctx, None)),
+                    None => stack.push(WalkTask::BindVar(f.name, None)),
                 }
             }
             for &p in positional {
@@ -411,6 +465,7 @@ pub(super) fn step_nested_decl(
     let Some(decl) = state.ast.decl(id) else {
         return;
     };
+    let span = state.ast.decl_span(id).unwrap_or_else(Span::synthetic);
     match decl {
         Decl::Annotated { annots, decl } => {
             let inner = body_spec_context(annots, state.interner).unwrap_or(ctx);
@@ -421,8 +476,23 @@ pub(super) fn step_nested_decl(
             targets, ty, value, ..
         } => step_bind_targets(state, stack, targets, *ty, *value, ctx),
         Decl::Expr(value) => stack.push(WalkTask::Expr(*value, ctx)),
-        Decl::Function { params, body, .. } => {
+        Decl::Push { target, value } => {
+            push_push_stmt_tasks(state, stack, target, *value, span, ctx);
+        }
+        Decl::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        } => push_indexed_def_tasks(stack, keys, *value, boundaries, ctx),
+        Decl::Function {
+            name, params, body, ..
+        }
+        | Decl::Method {
+            name, params, body, ..
+        } => {
             push_scoped_params(state, stack, params, *body, ctx);
+            stack.push(WalkTask::BindVar(*name, None));
         }
         _ => {}
     }
