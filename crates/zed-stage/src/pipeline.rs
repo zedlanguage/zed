@@ -9,7 +9,7 @@ use zed_check::{
 };
 use zed_diag::Severity;
 use zed_hash::{FastHashMap, FastHashSet};
-use zed_intern::{Interner, SymId};
+use zed_intern::Interner;
 use zed_resolve::{DefId, ResolvedUnit, resolve_unit};
 use zed_span::FileId;
 use zed_syntax::ast::{Decl, DeclId, ExprId};
@@ -21,14 +21,14 @@ use crate::dag::{CompileDag, CompileNodeId, CompileNodeKind};
 use crate::dag_build::{BuiltUnitDag, IfJoinInfo, build_unit_compile_dag};
 use crate::eval_r1::{PeCache, PeEvalOutcome, PureFnTable};
 use crate::pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome};
+use crate::pipeline_pe::{elaborate_and_verify_folded, run_unit_specialization};
 use crate::rec_effects::{
     RecEffectsTable, enforce_verified_rec_effects, publish_rec_effects_from_typed,
-    reverify_rec_effects_against_zir,
 };
 use crate::stage_guard::{check_stage_limit_errors, emit_blocked_check_diag};
 use crate::unit_env::{
-    ElabFoldOut, bind_fn_params, check_top_bind_decl, elaborate_and_fold,
-    finalize_staged_if_join_blocks, fn_return_ctx, seed_unit_headers, verify_fn_return,
+    bind_fn_params, check_top_bind_decl, finalize_staged_if_join_blocks, fn_return_ctx,
+    seed_unit_headers, verify_fn_return,
 };
 use crate::unit_env_prune::prune_resolved_builtin_method_errors;
 use crate::{StageError, StageLimits};
@@ -58,30 +58,19 @@ pub fn compile_parsed_unit_interleaved(
     limits: StageLimits,
 ) -> Result<StagedUnit, StageError> {
     let mut built = build_unit_compile_dag(&parsed.arena, &parsed.top_decls, &resolved, interner);
-
-    let mut env = TypeEnv::new(&resolved, interner);
-    let fuel_exhaust_sym = interner.intern("fuelExhausted");
-    let inputs = CheckInputs {
-        ast: &parsed.arena,
-        resolved: &resolved,
-        interner,
-        source,
-    };
-    seed_unit_headers(&mut env, &inputs, &parsed.top_decls);
     let mut active_pure_fns = PureFnTable {
         purity: built.pure_fns.purity.clone(),
         ..PureFnTable::default()
     };
-    let dag_out = run_interleaved_dag(
+    let (mut typed, dag_out) = run_interleaved_dag(
         &built,
-        inputs,
-        &parsed.top_decls,
-        fuel_exhaust_sym,
-        &mut env,
+        &parsed,
+        &resolved,
+        source,
+        interner,
         &mut active_pure_fns,
         limits,
     )?;
-    let mut typed = env.into_typed_unit();
     let mut rec_effects = finalize_unit_effects(
         &parsed,
         &mut resolved,
@@ -91,25 +80,29 @@ pub fn compile_parsed_unit_interleaved(
         &mut built.dag,
         &mut typed,
     );
-    let can_elab = parsed.errors.is_empty()
-        && resolved.errors.is_empty()
-        && !typed.has_errors()
-        && dag_out.metrics.refused_cycles.is_empty();
-    let mut folded = if can_elab {
-        elaborate_and_fold(
-            &parsed,
-            &resolved,
-            &typed,
-            &dag_out.known,
-            &dag_out.pruned_if_arms,
-            &active_pure_fns.settled_zero_arg,
-            limits,
-            interner,
-        )?
-    } else {
-        ElabFoldOut::default()
-    };
-    reverify_folded_effects(&mut rec_effects, &mut folded, &mut typed, interner);
+    let folded = elaborate_and_verify_folded(
+        &parsed,
+        &resolved,
+        &mut typed,
+        &dag_out.known,
+        &dag_out.pruned_if_arms,
+        &active_pure_fns.settled_zero_arg,
+        &dag_out.metrics.refused_cycles,
+        &mut rec_effects,
+        limits,
+        interner,
+    )?;
+    let spec = run_unit_specialization(
+        &parsed,
+        &resolved,
+        &typed,
+        &dag_out.known,
+        &active_pure_fns,
+        interner,
+        &mut built,
+        &dag_out.metrics.refused_cycles,
+        limits,
+    );
 
     Ok(StagedUnit {
         parsed,
@@ -123,23 +116,8 @@ pub fn compile_parsed_unit_interleaved(
         pe_cache_hits: dag_out.pe_cache_hits,
         pe_cache_misses: dag_out.pe_cache_misses,
         rec_effects,
+        spec,
     })
-}
-
-fn reverify_folded_effects(
-    fx: &mut RecEffectsTable,
-    folded: &mut ElabFoldOut,
-    typed: &mut TypedUnit,
-    interner: &Interner,
-) {
-    let Some(elab) = folded.elaborated.as_ref() else {
-        return;
-    };
-    if reverify_rec_effects_against_zir(fx, &elab.module, &elab.func_ids, typed, interner) > 0
-        && typed.has_errors()
-    {
-        *folded = ElabFoldOut::default();
-    }
 }
 
 fn finalize_unit_effects(
@@ -189,13 +167,22 @@ struct InterleavedDagOut {
 
 fn run_interleaved_dag(
     built: &BuiltUnitDag,
-    inputs: CheckInputs<'_>,
-    top_decls: &[DeclId],
-    fuel_exhaust_sym: SymId,
-    env: &mut TypeEnv,
+    parsed: &ParseOutput,
+    resolved: &ResolvedUnit,
+    source: Option<&str>,
+    interner: &mut Interner,
     active_pure_fns: &mut PureFnTable,
     limits: StageLimits,
-) -> Result<InterleavedDagOut, StageError> {
+) -> Result<(TypedUnit, InterleavedDagOut), StageError> {
+    let mut env = TypeEnv::new(resolved, interner);
+    let fuel_exhaust_sym = interner.intern("fuelExhausted");
+    let inputs = CheckInputs {
+        ast: &parsed.arena,
+        resolved,
+        interner,
+        source,
+    };
+    seed_unit_headers(&mut env, &inputs, &parsed.top_decls);
     let mut barrier = PendingPeBarrier::new();
     for &(def_id, _) in &built.bind_defs {
         barrier.block_def(def_id);
@@ -204,7 +191,7 @@ fn run_interleaved_dag(
     known.fn_purity = built.pure_fns.purity.clone();
     let mut exec = InterleavedExecutor {
         inputs,
-        env,
+        env: &mut env,
         known,
         barrier,
         all_pure_fns: &built.pure_fns,
@@ -231,16 +218,21 @@ fn run_interleaved_dag(
         exec.deferred_limit_errors,
         &exec.errored_nodes,
     )?;
-    run_unit_post_checks(exec.env, &exec.inputs, top_decls, fuel_exhaust_sym);
-    zed_check::block_check::finalize_staged_unit_uniform_blocks(exec.env, &exec.inputs, top_decls);
-    Ok(InterleavedDagOut {
+    run_unit_post_checks(exec.env, &exec.inputs, &parsed.top_decls, fuel_exhaust_sym);
+    zed_check::block_check::finalize_staged_unit_uniform_blocks(
+        exec.env,
+        &exec.inputs,
+        &parsed.top_decls,
+    );
+    let out = InterleavedDagOut {
         metrics,
         known: exec.known,
         pruned_if_arms: exec.pruned_if_arms,
         pruned_dead_exprs: exec.pruned_dead_exprs,
         pe_cache_hits: exec.pe_cache.hits,
         pe_cache_misses: exec.pe_cache.misses,
-    })
+    };
+    Ok((env.into_typed_unit(), out))
 }
 
 pub(crate) struct InterleavedExecutor<'a> {
@@ -297,6 +289,9 @@ impl DagExecutor for InterleavedExecutor<'_> {
                 then_node,
                 else_node,
             }) => self.eval_guard_pe(node_id, *decl, *if_expr, *then_node, *else_node),
+            Some(CompileNodeKind::PeSpecialize { .. }) => {
+                PeOutcome::Evaluated(zed_zir::ConstVal::Unit)
+            }
             _ => PeOutcome::Residualized,
         };
         if matches!(out, PeOutcome::Poisoned) {

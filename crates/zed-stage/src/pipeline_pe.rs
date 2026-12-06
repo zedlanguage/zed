@@ -1,21 +1,117 @@
 //! PE binding evaluation, `GuardSelect` static pruning, and inherited
 //! narrowing propagation methods for [`InterleavedExecutor`].
 
-use zed_check::cone::{GuardDecision, check_guard_frontier, const_val_to_type};
+use zed_check::TypedUnit;
+use zed_check::cone::{GuardDecision, KnownFacts, check_guard_frontier, const_val_to_type};
 use zed_ds::Id;
-use zed_resolve::DefId;
+use zed_hash::FastHashMap;
+use zed_intern::Interner;
+use zed_resolve::{DefId, ResolvedUnit};
+use zed_syntax::ParseOutput;
 use zed_syntax::ast::{Decl, DeclId, Expr, ExprId};
 use zed_types::extract_atoms;
 use zed_zir::ConstVal;
 
-use crate::dag::{CompileDag, CompileNodeId};
-use crate::eval_r1::PeEvalOutcome;
+use crate::dag::{CompileDag, CompileNodeId, CycleWitness};
+use crate::dag_build::BuiltUnitDag;
+use crate::eval_r1::{PeEvalOutcome, PureFnTable};
 use crate::pe_barrier::PeOutcome;
 use crate::pipeline::InterleavedExecutor;
+use crate::rec_effects::{RecEffectsTable, reverify_rec_effects_against_zir};
+use crate::spec::{SpecConfig, SpecializedUnit, specialize_unit_with_config};
 use crate::stage_guard::{
     apply_guard_decision, compute_guard_feeders, eval_cached_expr, limit_err_from_reason,
 };
-use crate::unit_env::bind_fn_params;
+use crate::unit_env::{ElabFoldOut, bind_fn_params, elaborate_and_fold};
+use crate::{StageError, StageLimits};
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "elaborate-and-verify helper threads parsed, resolved, typed, known, pruned arms, settled zero-arg, refused cycles, effects, limits, and interner"
+)]
+pub(crate) fn elaborate_and_verify_folded(
+    parsed: &ParseOutput,
+    resolved: &ResolvedUnit,
+    typed: &mut TypedUnit,
+    known: &KnownFacts,
+    pruned_if_arms: &FastHashMap<ExprId, bool>,
+    settled_zero_arg: &FastHashMap<DefId, ConstVal>,
+    refused_cycles: &[CycleWitness],
+    rec_effects: &mut RecEffectsTable,
+    limits: StageLimits,
+    interner: &mut Interner,
+) -> Result<ElabFoldOut, StageError> {
+    let can_elab = parsed.errors.is_empty()
+        && resolved.errors.is_empty()
+        && !typed.has_errors()
+        && refused_cycles.is_empty();
+    let mut folded = if can_elab {
+        elaborate_and_fold(
+            parsed,
+            resolved,
+            typed,
+            known,
+            pruned_if_arms,
+            settled_zero_arg,
+            limits,
+            interner,
+        )?
+    } else {
+        ElabFoldOut::default()
+    };
+    if let Some(elab) = folded.elaborated.as_ref()
+        && reverify_rec_effects_against_zir(
+            rec_effects,
+            &elab.module,
+            &elab.func_ids,
+            typed,
+            interner,
+        ) > 0
+        && typed.has_errors()
+    {
+        folded = ElabFoldOut::default();
+    }
+    Ok(folded)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "unit specialization wrapper threads parsed, resolved, typed, known, pure table, interner, built DAG, refused cycles, and limits"
+)]
+pub(crate) fn run_unit_specialization(
+    parsed: &ParseOutput,
+    resolved: &ResolvedUnit,
+    typed: &TypedUnit,
+    known: &KnownFacts,
+    pure_fns: &PureFnTable,
+    interner: &Interner,
+    built: &mut BuiltUnitDag,
+    refused_cycles: &[CycleWitness],
+    limits: StageLimits,
+) -> SpecializedUnit {
+    if !refused_cycles.is_empty() {
+        return SpecializedUnit {
+            self_ref_cycles: refused_cycles.to_vec(),
+            ..SpecializedUnit::default()
+        };
+    }
+    let config = SpecConfig {
+        limits,
+        ..SpecConfig::default()
+    };
+    specialize_unit_with_config(
+        &parsed.arena,
+        &parsed.top_decls,
+        resolved,
+        typed,
+        &known.const_defs,
+        pure_fns,
+        interner,
+        &mut built.dag,
+        Some(&built.def_sig_nodes),
+        config,
+    )
+}
 
 impl InterleavedExecutor<'_> {
     pub(crate) fn eval_bind_pe(

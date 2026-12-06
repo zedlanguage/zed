@@ -32,6 +32,7 @@ mod residual_nodes;
 mod residual_regions;
 mod residual_rewrite;
 mod residual_topo;
+pub mod spec;
 mod stage_guard;
 mod unit_env;
 mod unit_env_prune;
@@ -64,6 +65,11 @@ pub use residual::{
     ResidualZir, StageSideTable, StageTag, build_residual_zir, build_residual_zir_with_limits,
     const_to_edge_fact, is_unboxed_scalar_fact,
 };
+pub use spec::{
+    DEFAULT_D_SPEC, DEFAULT_K_SPEC, SpecArg, SpecConfig, SpecDeadBranches, SpecFallbackReason,
+    SpecId, SpecKey, SpecMask, SpecOutcome, SpecializedUnit, compute_spec_key, compute_spec_masks,
+    specialize_unit, specialize_unit_with_config,
+};
 
 /// Full output of [`compile_unit_interleaved`].
 #[derive(Debug)]
@@ -90,6 +96,8 @@ pub struct StagedUnit {
     pub pe_cache_misses: usize,
     /// Independently `zed-verify`-checked termination, `@preallocated`, and Euler-tour effects.
     pub rec_effects: RecEffectsTable,
+    /// Call-site polyvariant specialization masks, clones, and per-callsite specialized facts.
+    pub spec: SpecializedUnit,
 }
 
 /// Default work limit `W = 10^8` steps for partial evaluation.

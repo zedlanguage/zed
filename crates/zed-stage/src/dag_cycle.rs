@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use zed_ds::{DiGraph, DiGraphBuilder, Id, NodeId, tarjan_scc};
 
-use crate::dag::{CompileDag, CompileNodeId, CycleWitness, DagAnalysis, NodeClass};
+use crate::dag::{CompileDag, CompileNodeId, CycleWitness, DagAnalysis, EdgeKind, NodeClass};
 
 struct BfsScratch {
     parent: Vec<usize>,
@@ -66,7 +66,7 @@ pub(crate) fn extract_once_cycle_witnesses(
         if has_external_pred {
             continue;
         }
-        let Some(anchor_loc) = comp
+        let anchor_loc = comp
             .iter()
             .map(|n| n.index())
             .filter(|&loc| {
@@ -74,7 +74,20 @@ pub(crate) fn extract_once_cycle_witnesses(
                     .is_some_and(|nd| nd.kind.class() == NodeClass::Once)
             })
             .min()
-        else {
+            .or_else(|| {
+                comp.iter()
+                    .map(|n| n.index())
+                    .filter(|&loc| {
+                        dag.outgoing(wait_nodes[loc]).iter().any(|&(v_glob, kind)| {
+                            matches!(kind, EdgeKind::PePrecondition | EdgeKind::PeOutcome)
+                                && to_local[v_glob.index()].is_some_and(|v_loc| {
+                                    scc.component_of[v_loc as usize] == comp_id
+                                })
+                        })
+                    })
+                    .min()
+            });
+        let Some(anchor_loc) = anchor_loc else {
             continue;
         };
         if let Some(path) = shortest_cycle_bfs(

@@ -4,11 +4,11 @@
 use zed_ds::{DiGraphBuilder, NodeId, tarjan_scc};
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
-use zed_resolve::{DefId, DefKind, ResolvedUnit};
+use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, ExprId};
+use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId};
 
-use crate::ast_walk::{collect_expr_def_refs, unwrap_decl_id};
+use crate::ast_walk::{collect_expr_def_refs, push_expr_children, unwrap_decl_id};
 use crate::dag::{CompileDag, CompileNodeId, CompileNodeKind, EdgeKind};
 pub(crate) use crate::dag_build_if::IfJoinInfo;
 use crate::dag_build_if::collect_if_chain;
@@ -18,6 +18,7 @@ pub(crate) struct BuiltUnitDag {
     pub(crate) dag: CompileDag,
     pub(crate) pure_fns: PureFnTable,
     pub(crate) bind_defs: Vec<(DefId, CompileNodeId)>,
+    pub(crate) def_sig_nodes: FastHashMap<DefId, CompileNodeId>,
     pub(crate) arm_parent_if: FastHashMap<CompileNodeId, ExprId>,
     pub(crate) if_join_nodes: FastHashMap<CompileNodeId, IfJoinInfo>,
     pub(crate) guard_prune_subtrees: FastHashMap<CompileNodeId, Vec<CompileNodeId>>,
@@ -95,6 +96,7 @@ pub(crate) fn build_unit_compile_dag(
         dag: st.dag,
         pure_fns,
         bind_defs: st.bind_defs,
+        def_sig_nodes: st.def_sig_node,
         arm_parent_if: st.arm_parent_if,
         if_join_nodes: st.if_join_nodes,
         guard_prune_subtrees: st.guard_prune_subtrees,
@@ -262,11 +264,22 @@ impl DagBuilderState<'_> {
         let mut call_b = DiGraphBuilder::with_nodes(self.fn_defs.len());
         let mut call_edges: Vec<(usize, usize)> = Vec::new();
 
+        let mut fact_reads: Vec<Vec<DefId>> = Vec::with_capacity(self.expr_nodes.len());
         for &(role, node_id, root_expr) in &self.expr_nodes {
             let mut refs = Vec::new();
             collect_expr_def_refs(self.ast, self.resolved, root_expr, &mut refs);
             refs.sort_unstable();
             refs.dedup();
+            let mut freads = Vec::new();
+            collect_fact_read_targets(
+                self.ast,
+                self.resolved,
+                self.interner,
+                root_expr,
+                &mut freads,
+            );
+            freads.sort_unstable();
+            freads.dedup();
             if let NodeRole::FnBody(caller_d) | NodeRole::FnGuard(caller_d) = role
                 && let Some(&ci) = self.fn_idx_by_def.get(&caller_d)
             {
@@ -278,6 +291,7 @@ impl DagBuilderState<'_> {
                 }
             }
             collected.push((role, node_id, refs));
+            fact_reads.push(freads);
         }
 
         let scc = tarjan_scc(&call_b.build());
@@ -306,9 +320,26 @@ impl DagBuilderState<'_> {
             }
         }
 
-        for (role, node_id, refs) in collected {
+        for ((role, node_id, refs), freads) in collected.into_iter().zip(fact_reads) {
+            self.wire_fact_read_edges(node_id, &freads, &scc.component_of, &pe_ready_scc);
             for dep in refs {
                 self.wire_single_dep(role, node_id, dep, &scc.component_of, &pe_ready_scc);
+            }
+        }
+    }
+
+    fn wire_fact_read_edges(
+        &mut self,
+        node_id: CompileNodeId,
+        freads: &[DefId],
+        fn_scc: &[u32],
+        pe_ready_scc: &[CompileNodeId],
+    ) {
+        for dep in freads {
+            if let Some(&target_idx) = self.fn_idx_by_def.get(dep) {
+                let target_scc = fn_scc[target_idx] as usize;
+                self.dag
+                    .add_edge(pe_ready_scc[target_scc], node_id, EdgeKind::PePrecondition);
             }
         }
     }
@@ -387,5 +418,45 @@ impl DagBuilderState<'_> {
         {
             self.dag.add_edge(anode, node_id, EdgeKind::HardDep);
         }
+    }
+}
+
+fn is_compile_time_fact_name(name: &str) -> bool {
+    matches!(
+        name,
+        "writesExternal"
+            | "readsExternal"
+            | "taint"
+            | "grants"
+            | "capability"
+            | "effects"
+            | "pure"
+            | "total"
+            | "cost"
+            | "depth"
+            | "plan"
+            | "zir"
+            | "residual"
+    )
+}
+
+fn collect_fact_read_targets(
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+    root: ExprId,
+    out: &mut Vec<DefId>,
+) {
+    let mut stack = vec![root];
+    while let Some(eid) = stack.pop() {
+        if let Some(Expr::ReadFacet { receiver, facet }) = ast.expr(eid)
+            && interner
+                .resolve(*facet)
+                .is_some_and(is_compile_time_fact_name)
+            && let Some(Resolution::Single(def_id)) = resolved.expr_resolution(*receiver)
+        {
+            out.push(*def_id);
+        }
+        push_expr_children(ast, eid, &mut stack);
     }
 }

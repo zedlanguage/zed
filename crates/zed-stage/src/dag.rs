@@ -83,6 +83,20 @@ pub enum CompileNodeKind {
         /// Canonical BLAKE3 content key for deduplication.
         key_hash: Digest,
     },
+    /// Call-site polyvariant specialization node keyed by `(DefId, SpecKey)` (Once, PE).
+    PeSpecialize {
+        /// Specialized callee definition.
+        def: DefId,
+        /// Canonical BLAKE3 digest of `SpecMask`-projected static arguments.
+        spec_key: Digest,
+    },
+    /// Computed compile-time type expression evaluation node (Once, PE).
+    EvalTypeExpr {
+        /// Owning type-alias or signature declaration.
+        decl: DeclId,
+        /// Optional resolved definition handle.
+        def: Option<DefId>,
+    },
     /// ZIR elaboration node for a settled declaration (Once).
     Elab(DeclId),
 }
@@ -99,6 +113,8 @@ impl CompileNodeKind {
             | Self::CheckExpr { .. }
             | Self::GuardSelect { .. }
             | Self::EvalPe { .. }
+            | Self::PeSpecialize { .. }
+            | Self::EvalTypeExpr { .. }
             | Self::Elab(_) => NodeClass::Once,
         }
     }
@@ -106,7 +122,13 @@ impl CompileNodeKind {
     /// Returns `true` when this node starts as a partial-evaluation / guard barrier node.
     #[must_use]
     pub const fn is_initial_pe(&self) -> bool {
-        matches!(self, Self::EvalPe { .. } | Self::GuardSelect { .. })
+        matches!(
+            self,
+            Self::EvalPe { .. }
+                | Self::PeSpecialize { .. }
+                | Self::EvalTypeExpr { .. }
+                | Self::GuardSelect { .. }
+        )
     }
 }
 
@@ -307,7 +329,8 @@ impl CompileDag {
             .iter()
             .map(|&c| comp_rank[c as usize])
             .collect();
-        let (iterable_sccs, node_iterable_scc) = self.collect_iterable_sccs(&scc.components);
+        let (iterable_sccs, node_iterable_scc) =
+            self.collect_iterable_sccs(&scc.components, &scc.component_of);
         DagAnalysis {
             topo_rank,
             iterable_sccs,
@@ -318,15 +341,27 @@ impl CompileDag {
     fn collect_iterable_sccs(
         &self,
         components: &[Vec<NodeId>],
+        component_of: &[u32],
     ) -> (Vec<Vec<CompileNodeId>>, Vec<Option<usize>>) {
         let mut iterable_sccs = Vec::new();
         let mut node_iterable_scc = vec![None; self.len()];
         for comp in components {
+            let Some(&first) = comp.first() else {
+                continue;
+            };
+            let cid = component_of[first.index()];
             let is_cyclic = comp.len() > 1
-                || comp
-                    .first()
-                    .is_some_and(|&u| self.out_edges[u.index()].iter().any(|&(v, _)| v.0 == u.0));
+                || self.out_edges[first.index()]
+                    .iter()
+                    .any(|&(v, _)| v.0 == first.0);
+            let has_pe_edge = comp.iter().any(|&u| {
+                self.out_edges[u.index()].iter().any(|&(v, kind)| {
+                    component_of[v.index()] == cid
+                        && matches!(kind, EdgeKind::PePrecondition | EdgeKind::PeOutcome)
+                })
+            });
             let all_iterable = is_cyclic
+                && !has_pe_edge
                 && comp.iter().all(|&u| {
                     self.node(CompileNodeId(u.0))
                         .is_some_and(|nd| nd.kind.class() == NodeClass::Iterable)
