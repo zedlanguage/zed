@@ -11,6 +11,8 @@
 /// Reverse-mode AD optimizer, Griewank-Walther Revolve checkpointing planner,
 /// and higher-order Hessian-vector product (`hvp`) composition (`R6-02b/rev-vjp`).
 pub mod ad_opt;
+/// Checked-in `BilinearCert`-verified exact-ring lowering and `@approx` + `FPTaylor` float Strassen (`R7-02b/approx-math`).
+pub mod bilinear_lower;
 /// Certified RVSDG formulation-convergence pass (`R4` Corpus `#27`).
 pub mod converge;
 /// Flat-arena e-graph congruence closure core with sorted AC multisets, framed BLAKE3 hashing, and `@cryptosafe` guards (`R7-02a/egraph-core`).
@@ -60,6 +62,14 @@ pub use ad_opt::{
     RevolvePlan, RevolveSimReport, TapeStrategy, hvp_function, hvp_module, optimize_ad_module,
     plan_revolve, plan_tape_strategy, revolve_beta, revolve_min_reps, revolve_num_forward_steps,
     simulate_revolve_plan,
+};
+pub use bilinear_lower::{
+    AlgebraicCarrier, BILINEAR_LOWER_DOMAIN, BilinearLowerError, BilinearLoweringDecision,
+    BilinearLoweringPolicy, BilinearSchemeKind, FLOAT_STRASSEN_DOMAIN, FloatStrassenCertBundle,
+    FloatStrassenSpec, MAX_ZED_COLLECTION_LEN, SchoolbookReason, build_strassen_winograd_entry_dag,
+    checked_in_template_cert, de_groote_quat_8mul_cert, eval_bilinear_cert_exact,
+    gauss_complex_cert, karatsuba_2limb_cert, strassen_winograd_2x2_cert, toom_cook_3way_cert,
+    verify_and_lower_bilinear, verify_custom_bilinear_cert, verify_float_strassen_fptaylor,
 };
 pub use converge::{
     CONVERGE_CERT_TAG, ConvergeCert, ConvergeConfig, ConvergeError, ConvergeKind, ConvergeResult,

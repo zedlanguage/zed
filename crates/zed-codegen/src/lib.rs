@@ -4,6 +4,8 @@
 //! spilling every intermediate value to a stack slot.
 
 pub mod abi_map;
+/// Vectorized Remez minimax, PWL LUT, Newton-Raphson `@approx` math, and bilinear kernels (`R7-02b/approx-math`).
+pub mod approx_math;
 mod atom_table;
 pub mod c_abi;
 pub mod closure_gen;
@@ -37,6 +39,9 @@ pub mod opt_summary;
 mod proof_fold;
 pub mod proof_opts;
 mod proof_taint;
+/// Native Cranelift CPU SIMD lowering for `i1` XNOR-popcnt, `t1_58`/`i2`/`i4`
+/// `PSHUFB`/`VPERMB`/`TBL` dynamic shuffle LUTs, `i8` VNNI/SDOT, and `Fixed(m, n)`.
+pub mod quant_simd;
 pub mod rt_archive;
 mod rt_archive_src;
 pub mod rt_arith;
@@ -446,10 +451,20 @@ pub fn emit_object(graph: &ZirGraph, opt: OptLevel) -> Result<Vec<u8>, CodegenEr
     module.finish().emit().map_err(backend_err)
 }
 
-/// Invokes a finalized [`simd::CompiledSimdKernel`] entrypoint under the uniform
+pub(crate) trait JitEntry6 {
+    fn entry_ptr(&self) -> *const u8;
+}
+
+impl JitEntry6 for simd::CompiledSimdKernel {
+    fn entry_ptr(&self) -> *const u8 {
+        simd::CompiledSimdKernel::entry_ptr(self)
+    }
+}
+
+/// Invokes a finalized JIT kernel entrypoint under the uniform
 /// 6-register C-ABI signature `extern "C" fn(*const u8, *const u8, *mut u8, *mut u8, i64, i64) -> i64`.
 pub(crate) fn invoke_simd_jit_6(
-    kernel: &simd::CompiledSimdKernel,
+    kernel: &impl JitEntry6,
     in0: *const u8,
     in1: *const u8,
     out0: *mut u8,
@@ -461,9 +476,9 @@ pub(crate) fn invoke_simd_jit_6(
         unsafe_code,
         reason = "Cranelift JIT returns a finalized function pointer matching init_simd_sig"
     )]
-    // SAFETY: `kernel` owns the live `JITModule` whose entrypoint was lowered via `init_simd_sig`
+    // SAFETY: `kernel` owns the live `JITModule` whose entrypoint was lowered via `init_simd_sig` / `init_quant_sig`
     // (`extern "C" fn(*const u8, *const u8, *mut u8, *mut u8, i64, i64) -> i64`); callers in
-    // `simd::exec` validate op variant, slice lengths, and non-aliasing borrows before invoking.
+    // `simd::exec`, `approx_math::exec`, and `quant_simd::exec` validate op variant, slice lengths, and non-aliasing borrows before invoking.
     unsafe {
         let entry: extern "C" fn(*const u8, *const u8, *mut u8, *mut u8, i64, i64) -> i64 =
             std::mem::transmute(kernel.entry_ptr());
