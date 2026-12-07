@@ -3,6 +3,7 @@
 type InvalidMode = #strict | #replace;
 type NewlineMode = #lf | #crlf;
 type CsvQuote = #rfc4180 | #strict;
+type TsvMode = #ianaStrict | #ianaEscaped | #quotedRfc4180;
 
 local text_endian_tag(e: Endian) -> Utf8String = match e { #big -> "be", #little -> "le" };
 
@@ -39,6 +40,9 @@ text_escape_needed(cp: int) -> bool =
 text_csv_needs_quote(cp: int, sep: int, quote: int) -> bool =
     cp == sep || cp == quote || cp == 10 || cp == 13;
 
+text_tsv_forbidden_strict(cp: int) -> bool = cp == 9 || cp == 10 || cp == 13;
+text_tsv_needs_escape(cp: int) -> bool = cp == 9 || cp == 10 || cp == 13 || cp == 92;
+
 utf8Text() -> CodecLayer = text_layer("utf8Text", #canonicalCodec, #bijective);
 utf8TextReplace() -> CodecLayer = text_layer("utf8TextReplace", #codec, #injective);
 utf16Text(endian: Endian, mode: InvalidMode) -> CodecLayer =
@@ -53,6 +57,11 @@ textLines() -> CodecLayer = codec_then_layer(utf8Text(), lines());
 csv(quote: CsvQuote) -> CodecLayer = match quote {
     #rfc4180 -> text_layer("csv_rfc4180", #codec, #injective),
     #strict -> text_layer("csv_strict", #canonicalCodec, #bijective),
+};
+tsv(mode: TsvMode) -> CodecLayer = match mode {
+    #ianaStrict -> text_layer("tsv_iana_strict", #canonicalCodec, #bijective),
+    #ianaEscaped -> text_layer("tsv_iana_escaped", #canonicalCodec, #bijective),
+    #quotedRfc4180 -> text_layer("tsv_quoted_rfc4180", #codec, #injective),
 };
 textDelimited(delim: int) -> CodecLayer =
     CodecLayer(name: "textDelimited", class: #canonicalCodec, tier: #bijective, base_offset: if delim < 0 { 0 } else { 0 });

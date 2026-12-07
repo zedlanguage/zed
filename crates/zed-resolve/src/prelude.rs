@@ -155,6 +155,7 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "StrResult",
     "Symmetric",
     "SyntaxError",
+    "TsvMode",
     "Unitary",
     "UpperTriangular",
     "abs_diff",
@@ -280,8 +281,11 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "text_escape_needed",
     "text_is_strict_invalid",
     "text_newline_bytes",
+    "text_tsv_forbidden_strict",
+    "text_tsv_needs_escape",
     "trace",
     "transpose",
+    "tsv",
     "unwrap_or",
     "utf16Text",
     "utf16Units",
@@ -317,6 +321,7 @@ pub const EMBEDDED_PRELUDE_TYPE_NAMES: &[&str] = &[
     "StrOption",
     "StrResult",
     "SyntaxError",
+    "TsvMode",
 ];
 
 /// Sorted canonical list of public struct names exposed by the embedded standard prelude.

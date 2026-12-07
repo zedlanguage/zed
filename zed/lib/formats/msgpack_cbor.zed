@@ -1,0 +1,394 @@
+// Pure-Zed MessagePack & RFC 8949 Canonical CBOR binary codecs with iterative
+// anti-OOM depth/item-capped decoders (`R9-02c/data-formats`).
+
+struct MpcbStats {
+    items: int = 0,
+    max_depth: int = 0,
+    bytes_read: int = 0,
+    checksum: int = 0,
+}
+
+struct MpcbStep {
+    pos: int = 0,
+    rem_st: [int] = [],
+    sp: int = 0,
+    items: int = 0,
+    peak: int = 0,
+    hash: int = 0,
+    err: int = 0,
+}
+
+local mc_empty() -> [int] = [];
+
+local mc_empty_stats() -> MpcbStats = { items: 0, max_depth: 0, bytes_read: 0, checksum: 0 };
+
+local mc_sentinel_stats(c: int) -> MpcbStats = { items: c, max_depth: 0, bytes_read: 0, checksum: 0 };
+
+local mc_step(
+    pos: int, rem_st: [int], sp: int, items: int, peak: int, hash: int, err: int,
+) -> MpcbStep = {
+    pos: pos, rem_st: rem_st, sp: sp, items: items, peak: peak, hash: hash, err: err,
+};
+
+local mc_b(buf: [int], i: int) -> int =
+    if i < 0 || i >= buf.len() { -1 } else { bitAnd(buf[i] else #outOfBounds -> 0, 0xFF) };
+
+local mc_get(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
+
+local mc_mix(h: int, x: int) -> int {
+    local r = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
+    if r < 0 { r + 2147483647 } else { r }
+}
+
+local mc_push_be(out: [int], val: int, width: int) -> [int] {
+    local lp = loop i {
+        initial acc = out;
+        while i < width;
+        local raw_shift = (width - 1 - i) * 8;
+        local shift = if raw_shift >= 0 { raw_shift } else { 0 };
+        acc' = acc.push(bitAnd(shr(val, shift), 0xFF));
+    };
+    lp.acc
+}
+
+local mc_read_be(buf: [int], off: int, width: int) -> int {
+    local lp = loop i {
+        initial acc = 0;
+        while i < width;
+        acc' = acc * 256 + mc_b(buf, off + i);
+    };
+    lp.acc
+}
+
+local mc_append(dst: [int], src: [int]) -> [int] {
+    local lp = loop i {
+        initial out = dst;
+        while i < src.len();
+        out' = out.push(bitAnd(src[i] else #outOfBounds -> 0, 0xFF));
+    };
+    lp.out
+}
+
+// --- 1. MessagePack Encoders (`fixint`/`int8..64`/`uint8..64`/`f32`/`f64`/`str`/`bin`/`array`/`map`/`ext`) ---
+
+mpcb_mp_enc_nil(out: [int]) -> [int] = out.push(0xC0);
+mpcb_mp_enc_bool(out: [int], v: bool) -> [int] = out.push(if v { 0xC3 } else { 0xC2 });
+
+mpcb_mp_enc_int(out: [int], v: int) -> [int] =
+    if v >= 0 {
+        if v <= 127 { out.push(v) }
+        else if v <= 255 { out.push(0xCC).push(v) }
+        else if v <= 65535 { mc_push_be(out.push(0xCD), v, 2) }
+        else if v <= 4294967295 { mc_push_be(out.push(0xCE), v, 4) }
+        else { mc_push_be(out.push(0xCF), v, 8) }
+    } else if v >= -32 {
+        out.push(bitAnd(v, 0xFF))
+    } else if v >= -128 {
+        out.push(0xD0).push(bitAnd(v, 0xFF))
+    } else if v >= -32768 {
+        mc_push_be(out.push(0xD1), v, 2)
+    } else if v >= -2147483648 {
+        mc_push_be(out.push(0xD2), v, 4)
+    } else {
+        mc_push_be(out.push(0xD3), v, 8)
+    };
+
+mpcb_mp_enc_f32_bits(out: [int], bits32: int) -> [int] = mc_push_be(out.push(0xCA), bits32, 4);
+mpcb_mp_enc_f64_bits(out: [int], bits64: int) -> [int] = mc_push_be(out.push(0xCB), bits64, 8);
+
+mpcb_mp_enc_str(out: [int], s: [int]) -> [int] {
+    local n = s.len();
+    local hdr = if n <= 31 { out.push(0xA0 + n) }
+                else if n <= 255 { out.push(0xD9).push(n) }
+                else if n <= 65535 { mc_push_be(out.push(0xDA), n, 2) }
+                else { mc_push_be(out.push(0xDB), n, 4) };
+    mc_append(hdr, s)
+}
+
+mpcb_mp_enc_bin(out: [int], raw: [int]) -> [int] {
+    local n = raw.len();
+    local hdr = if n <= 255 { out.push(0xC4).push(n) }
+                else if n <= 65535 { mc_push_be(out.push(0xC5), n, 2) }
+                else { mc_push_be(out.push(0xC6), n, 4) };
+    mc_append(hdr, raw)
+}
+
+mpcb_mp_enc_array_hdr(out: [int], count: int) -> [int] =
+    if count <= 15 { out.push(0x90 + count) }
+    else if count <= 65535 { mc_push_be(out.push(0xDC), count, 2) }
+    else { mc_push_be(out.push(0xDD), count, 4) };
+
+mpcb_mp_enc_map_hdr(out: [int], pairs: int) -> [int] =
+    if pairs <= 15 { out.push(0x80 + pairs) }
+    else if pairs <= 65535 { mc_push_be(out.push(0xDE), pairs, 2) }
+    else { mc_push_be(out.push(0xDF), pairs, 4) };
+
+mpcb_mp_enc_ext(out: [int], ext_type: int, raw: [int]) -> [int] {
+    local n = raw.len();
+    local ty = bitAnd(ext_type, 0xFF);
+    local hdr = if n == 1 { out.push(0xD4).push(ty) }
+                else if n == 2 { out.push(0xD5).push(ty) }
+                else if n == 4 { out.push(0xD6).push(ty) }
+                else if n == 8 { out.push(0xD7).push(ty) }
+                else if n == 16 { out.push(0xD8).push(ty) }
+                else if n <= 255 { out.push(0xC7).push(n).push(ty) }
+                else if n <= 65535 { mc_push_be(out.push(0xC8), n, 2).push(ty) }
+                else { mc_push_be(out.push(0xC9), n, 4).push(ty) };
+    mc_append(hdr, raw)
+}
+
+// --- 2. Iterative Anti-OOM MessagePack Validator / Decoder ---
+
+mpcb_mp_validate(
+    buf: [int], max_depth: int, max_items: int,
+) -> MpcbStats | #mpTruncated | #mpInvalidByte | #mpLimitExceeded | #mpTrailingBytes {
+    local n = buf.len();
+    if n == 0 {
+        #mpTruncated
+    } else {
+        // err: 1=trunc, 2=invalid(0xC1), 3=limit
+        local max_steps = n * 2 + max_items + 8;
+        local lp = loop step {
+            initial pos = 0;
+            initial rem_st: [int] = [1];
+            initial sp = 1;
+            initial items = 0;
+            initial peak = 1;
+            initial hash = 2166136261;
+            initial err = 0;
+            while sp > 0 && err == 0 && step < max_steps;
+            local top_rem = mc_get(rem_st, sp - 1, 0);
+            local ns = if top_rem == 0 {
+                mc_step(pos, rem_st, sp - 1, items, peak, hash, 0)
+            } else if items >= max_items {
+                mc_step(pos, rem_st, sp, items, peak, hash, 3)
+            } else if pos >= n {
+                mc_step(pos, rem_st, sp, items, peak, hash, 1)
+            } else {
+                local b = mc_b(buf, pos);
+                local dec_st = rem_st.set(sp - 1, top_rem - 1) else #outOfBounds -> rem_st;
+                local adv = if b <= 0x7F || b >= 0xE0 || b == 0xC0 || b == 0xC2 || b == 0xC3 { 1 }
+                            else if b == 0xC1 { -2 }
+                            else if b == 0xCC || b == 0xD0 { 2 }
+                            else if b == 0xCD || b == 0xD1 || b == 0xD4 { 3 }
+                            else if b == 0xD5 { 4 }
+                            else if b == 0xCA || b == 0xCE || b == 0xD2 { 5 }
+                            else if b == 0xD6 { 6 }
+                            else if b == 0xCB || b == 0xCF || b == 0xD3 { 9 }
+                            else if b == 0xD7 { 10 }
+                            else if b == 0xD8 { 18 }
+                            else if b >= 0xA0 && b <= 0xBF { 1 + (b - 0xA0) }
+                            else if b == 0xC4 || b == 0xD9 { if pos + 2 > n { -1 } else { 2 + mc_b(buf, pos + 1) } }
+                            else if b == 0xC5 || b == 0xDA { if pos + 3 > n { -1 } else { 3 + mc_read_be(buf, pos + 1, 2) } }
+                            else if b == 0xC6 || b == 0xDB { if pos + 5 > n { -1 } else { 5 + mc_read_be(buf, pos + 1, 4) } }
+                            else if b == 0xC7 { if pos + 3 > n { -1 } else { 3 + mc_b(buf, pos + 1) } }
+                            else if b == 0xC8 { if pos + 4 > n { -1 } else { 4 + mc_read_be(buf, pos + 1, 2) } }
+                            else if b == 0xC9 { if pos + 6 > n { -1 } else { 6 + mc_read_be(buf, pos + 1, 4) } }
+                            else if b >= 0x80 && b <= 0x9F { 1 }
+                            else if b == 0xDC || b == 0xDE { if pos + 3 > n { -1 } else { 3 } }
+                            else if b == 0xDD || b == 0xDF { if pos + 5 > n { -1 } else { 5 } }
+                            else { -2 };
+                local children = if b >= 0x90 && b <= 0x9F { b - 0x90 }
+                                 else if b >= 0x80 && b <= 0x8F { (b - 0x80) * 2 }
+                                 else if b == 0xDC && adv > 0 { mc_read_be(buf, pos + 1, 2) }
+                                 else if b == 0xDD && adv > 0 { mc_read_be(buf, pos + 1, 4) }
+                                 else if b == 0xDE && adv > 0 { mc_read_be(buf, pos + 1, 2) * 2 }
+                                 else if b == 0xDF && adv > 0 { mc_read_be(buf, pos + 1, 4) * 2 }
+                                 else { 0 };
+                if adv == -2 {
+                    mc_step(pos, rem_st, sp, items, peak, hash, 2)
+                } else if adv < 0 || pos + adv > n {
+                    mc_step(pos, rem_st, sp, items, peak, hash, 1)
+                } else if children > 0 && (sp >= max_depth || children > max_items) {
+                    mc_step(pos, rem_st, sp, items, peak, hash, 3)
+                } else {
+                    local nst = if children > 0 {
+                        if sp < dec_st.len() { dec_st.set(sp, children) else #outOfBounds -> dec_st } else { dec_st.push(children) }
+                    } else { dec_st };
+                    local nsp = if children > 0 { sp + 1 } else { sp };
+                    local npk = if nsp > peak { nsp } else { peak };
+                    mc_step(pos + adv, nst, nsp, items + 1, npk, mc_mix(mc_mix(hash, b), adv + children), 0)
+                }
+            };
+            pos' = ns.pos; rem_st' = ns.rem_st; sp' = ns.sp;
+            items' = ns.items; peak' = ns.peak; hash' = ns.hash; err' = ns.err;
+        };
+        if lp.err == 1 { #mpTruncated }
+        else if lp.err == 2 { #mpInvalidByte }
+        else if lp.err == 3 { #mpLimitExceeded }
+        else if lp.sp > 0 && lp.pos >= n { #mpTruncated }
+        else if lp.sp > 0 { #mpLimitExceeded }
+        else if lp.pos < n { #mpTrailingBytes }
+        else { { items: lp.items, max_depth: lp.peak, bytes_read: lp.pos, checksum: lp.hash } }
+    }
+}
+
+// --- 3. RFC 8949 Canonical Deterministic CBOR Encoders (Major Types 0..7) ---
+
+mpcb_cbor_enc_head(out: [int], major: int, arg: int) -> [int] {
+    local m = shl(bitAnd(major, 7), 5);
+    if arg < 24 { out.push(m + arg) }
+    else if arg <= 255 { out.push(m + 24).push(arg) }
+    else if arg <= 65535 { mc_push_be(out.push(m + 25), arg, 2) }
+    else if arg <= 4294967295 { mc_push_be(out.push(m + 26), arg, 4) }
+    else { mc_push_be(out.push(m + 27), arg, 8) }
+}
+
+mpcb_cbor_enc_int(out: [int], v: int) -> [int] =
+    if v >= 0 { mpcb_cbor_enc_head(out, 0, v) }
+    else { mpcb_cbor_enc_head(out, 1, -1 - v) };
+
+mpcb_cbor_enc_bytes(out: [int], raw: [int]) -> [int] = mc_append(mpcb_cbor_enc_head(out, 2, raw.len()), raw);
+mpcb_cbor_enc_text(out: [int], s: [int]) -> [int] = mc_append(mpcb_cbor_enc_head(out, 3, s.len()), s);
+mpcb_cbor_enc_array_hdr(out: [int], count: int) -> [int] = mpcb_cbor_enc_head(out, 4, count);
+mpcb_cbor_enc_map_hdr(out: [int], pairs: int) -> [int] = mpcb_cbor_enc_head(out, 5, pairs);
+mpcb_cbor_enc_tag(out: [int], tag: int) -> [int] = mpcb_cbor_enc_head(out, 6, tag);
+mpcb_cbor_enc_bool(out: [int], v: bool) -> [int] = out.push(if v { 0xF5 } else { 0xF4 });
+mpcb_cbor_enc_null(out: [int]) -> [int] = out.push(0xF6);
+mpcb_cbor_enc_f64_bits(out: [int], bits64: int) -> [int] = mc_push_be(out.push(0xFB), bits64, 8);
+
+// --- 4. Iterative Anti-OOM RFC 8949 CBOR Validator / Decoder (Canonical Enforcement) ---
+
+mpcb_cbor_validate(
+    buf: [int], canonical: bool, max_depth: int, max_items: int,
+) -> MpcbStats | #cborTruncated | #cborNonCanonical | #cborLimitExceeded | #cborTrailingBytes {
+    local n = buf.len();
+    if n == 0 {
+        #cborTruncated
+    } else {
+        // err: 1=trunc, 2=non_canonical, 3=limit
+        local max_steps = n * 2 + max_items + 8;
+        local lp = loop step {
+            initial pos = 0;
+            initial rem_st: [int] = [1];
+            initial sp = 1;
+            initial items = 0;
+            initial peak = 1;
+            initial hash = 2166136261;
+            initial err = 0;
+            while sp > 0 && err == 0 && step < max_steps;
+            // rem_st sentinel: >= 0 definite remaining, -1 indef array, -2/-3 indef map even/odd, -4 indef bytes, -5 indef text
+            local top_rem = mc_get(rem_st, sp - 1, 0);
+            local ns = if top_rem == 0 {
+                mc_step(pos, rem_st, sp - 1, items, peak, hash, 0)
+            } else if items >= max_items {
+                mc_step(pos, rem_st, sp, items, peak, hash, 3)
+            } else if pos >= n {
+                mc_step(pos, rem_st, sp, items, peak, hash, 1)
+            } else {
+                local ib = mc_b(buf, pos);
+                local maj = shr(ib, 5);
+                local ai = bitAnd(ib, 31);
+                if ib == 0xFF {
+                    if !canonical && (top_rem == -1 || top_rem == -2 || top_rem == -4 || top_rem == -5) {
+                        mc_step(pos + 1, rem_st, sp - 1, items, peak, mc_mix(hash, 0xFF), 0)
+                    } else {
+                        mc_step(pos, rem_st, sp, items, peak, hash, 2)
+                    }
+                } else if (top_rem == -4 && (maj != 2 || ai == 31)) || (top_rem == -5 && (maj != 3 || ai == 31)) {
+                    mc_step(pos, rem_st, sp, items, peak, hash, 2)
+                } else {
+                    local next_top: int = if top_rem > 0 { top_rem - 1 } else if top_rem == -2 { -3 } else if top_rem == -3 { -2 } else { top_rem };
+                    local dec_st: [int] = rem_st.set(sp - 1, next_top) else #outOfBounds -> rem_st;
+                    if ai == 31 && !canonical && (maj == 2 || maj == 3 || maj == 4 || maj == 5) {
+                        if sp >= max_depth {
+                            mc_step(pos, rem_st, sp, items, peak, hash, 3)
+                        } else {
+                            local indef_tag = if maj == 5 { -2 } else if maj == 2 { -4 } else if maj == 3 { -5 } else { -1 };
+                            local nst = if sp < dec_st.len() { dec_st.set(sp, indef_tag) else #outOfBounds -> dec_st } else { dec_st.push(indef_tag) };
+                            local npk = if sp + 1 > peak { sp + 1 } else { peak };
+                            mc_step(pos + 1, nst, sp + 1, items + 1, npk, mc_mix(hash, ib), 0)
+                        }
+                    } else if ai >= 28 {
+                        mc_step(pos, rem_st, sp, items, peak, hash, 2)
+                    } else {
+                        local extra = if ai < 24 { 0 } else if ai == 24 { 1 } else if ai == 25 { 2 } else if ai == 26 { 4 } else { 8 };
+                        if pos + 1 + extra > n {
+                            mc_step(pos, rem_st, sp, items, peak, hash, 1)
+                        } else {
+                            local arg = if extra == 0 { ai } else { mc_read_be(buf, pos + 1, extra) };
+                            local non_min = canonical && maj != 7 && (
+                                (ai == 24 && arg < 24)
+                                || (ai == 25 && arg <= 255)
+                                || (ai == 26 && arg <= 65535)
+                                || (ai == 27 && arg <= 4294967295)
+                            );
+                            if non_min || (maj == 7 && ai == 24 && arg < 32) {
+                                mc_step(pos, rem_st, sp, items, peak, hash, 2)
+                            } else {
+                                local pay = if maj == 2 || maj == 3 { arg } else { 0 };
+                                local adv = 1 + extra + pay;
+                                local children = if maj == 4 { arg } else if maj == 5 { arg * 2 } else if maj == 6 { 1 } else { 0 };
+                                if pos + adv > n {
+                                    mc_step(pos, rem_st, sp, items, peak, hash, 1)
+                                } else if children > 0 && (sp >= max_depth || children > max_items) {
+                                    mc_step(pos, rem_st, sp, items, peak, hash, 3)
+                                } else {
+                                    local nst = if children > 0 {
+                                        if sp < dec_st.len() { dec_st.set(sp, children) else #outOfBounds -> dec_st } else { dec_st.push(children) }
+                                    } else { dec_st };
+                                    local nsp = if children > 0 { sp + 1 } else { sp };
+                                    local npk = if nsp > peak { nsp } else { peak };
+                                    mc_step(pos + adv, nst, nsp, items + 1, npk, mc_mix(mc_mix(hash, ib), arg), 0)
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            pos' = ns.pos; rem_st' = ns.rem_st; sp' = ns.sp;
+            items' = ns.items; peak' = ns.peak; hash' = ns.hash; err' = ns.err;
+        };
+        if lp.err == 1 { #cborTruncated }
+        else if lp.err == 2 { #cborNonCanonical }
+        else if lp.err == 3 { #cborLimitExceeded }
+        else if lp.sp > 0 && lp.pos >= n { #cborTruncated }
+        else if lp.sp > 0 { #cborLimitExceeded }
+        else if lp.pos < n { #cborTrailingBytes }
+        else { { items: lp.items, max_depth: lp.peak, bytes_read: lp.pos, checksum: lp.hash } }
+    }
+}
+
+// --- 5. Linear O(N) Benchmark & Standalone 4-Way Parity Self-Check ---
+
+mpcb_bench_roundtrip_linear(n: int) -> int {
+    local mp_lp = loop i {
+        initial acc = mpcb_mp_enc_array_hdr(mc_empty(), n);
+        while i < n;
+        acc' = mpcb_mp_enc_int(acc, (i mod 128) * 7 - 200);
+    };
+    local cb_lp = loop i {
+        initial acc = mpcb_cbor_enc_array_hdr(mc_empty(), n);
+        while i < n;
+        acc' = mpcb_cbor_enc_int(acc, (i mod 128) * 7 - 200);
+    };
+    local s1 = mpcb_mp_validate(mp_lp.acc, 8, n + 16)
+        else (#mpTruncated | #mpInvalidByte | #mpLimitExceeded | #mpTrailingBytes) -> mc_empty_stats();
+    local s2 = mpcb_cbor_validate(cb_lp.acc, true, 8, n + 16)
+        else (#cborTruncated | #cborNonCanonical | #cborLimitExceeded | #cborTrailingBytes) -> mc_empty_stats();
+    s1.items + s2.items
+}
+
+mpcb_self_check() -> int {
+    // MessagePack spec vector: {"compact": true, "schema": 0} (18 bytes)
+    local m0 = mpcb_mp_enc_map_hdr(mc_empty(), 2);
+    local m1 = mpcb_mp_enc_bool(mpcb_mp_enc_str(m0, [99, 111, 109, 112, 97, 99, 116]), true);
+    local m2 = mpcb_mp_enc_int(mpcb_mp_enc_str(m1, [115, 99, 104, 101, 109, 97]), 0);
+    local s_mp = mpcb_mp_validate(m2, 8, 32)
+        else (#mpTruncated | #mpInvalidByte | #mpLimitExceeded | #mpTrailingBytes) -> mc_empty_stats();
+    local mp_ok = if s_mp.items == 5 && s_mp.bytes_read == 18 { 1 } else { 0 };
+    local s_bad = mpcb_mp_validate([0xC1], 4, 8)
+        else #mpInvalidByte -> mc_sentinel_stats(99)
+        else (#mpTruncated | #mpLimitExceeded | #mpTrailingBytes) -> mc_empty_stats();
+    // RFC 8949 CBOR canonical vector: tag(1, -100) + non-canonical `0x18 0x05` rejected!
+    local c0 = mpcb_cbor_enc_int(mpcb_cbor_enc_tag(mc_empty(), 1), -100);
+    local s_cb = mpcb_cbor_validate(c0, true, 8, 32)
+        else (#cborTruncated | #cborNonCanonical | #cborLimitExceeded | #cborTrailingBytes) -> mc_empty_stats();
+    local cb_ok = if s_cb.items == 2 && s_cb.bytes_read == 3 { 1 } else { 0 };
+    local s_nc = mpcb_cbor_validate([0x18, 5], true, 4, 8)
+        else #cborNonCanonical -> mc_sentinel_stats(99)
+        else (#cborTruncated | #cborLimitExceeded | #cborTrailingBytes) -> mc_empty_stats();
+    if mp_ok == 1 && s_bad.items == 99 && cb_ok == 1 && s_nc.items == 99 { 42 } else { 0 }
+}
+
+main() -> int = mpcb_self_check();

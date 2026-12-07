@@ -17,6 +17,7 @@ pub mod csv;
 pub mod escape;
 pub mod lines;
 pub mod lines_stream;
+pub mod tsv;
 pub mod unicode;
 pub mod unicode_stream;
 
@@ -31,6 +32,11 @@ pub use lines::{
     encode_raw_lines, encode_text_delimited,
 };
 pub use lines_stream::{DelimitedTextDecoder, LinesStreamDecoder, RawLinesStreamDecoder};
+pub use tsv::{
+    TsvConfig, TsvMode, TsvRow, TsvStreamDecoder, decode_tsv, decode_tsv_heap,
+    decode_tsv_strict_slice, decode_tsv_with_headers, encode_tsv, encode_tsv_row,
+    encode_tsv_with_header, tsv_strict_fields,
+};
 pub use unicode::{
     decode_utf8, decode_utf16, decode_utf16_units, decode_utf32, encode_utf8, encode_utf16,
     encode_utf16_units, encode_utf32, utf8_resync_index,
@@ -385,7 +391,7 @@ pub(crate) fn push_char_budgeted(
     Ok(())
 }
 
-fn release_all_owned(heap: &mut RtHeap, mut items: Vec<OwnedWord>) {
+pub(crate) fn release_all_owned(heap: &mut RtHeap, mut items: Vec<OwnedWord>) {
     for item in items.drain(..) {
         let _ = heap.release(item);
     }
@@ -429,6 +435,55 @@ pub fn decode_lines_heap(
     }
 }
 
+pub(crate) fn rows_to_heap(
+    heap: &mut RtHeap,
+    rows: &[CsvRow],
+    base_offset: u64,
+    layer: &'static str,
+) -> Result<OwnedWord, TextCodecError> {
+    let mut row_arrays = Vec::with_capacity(rows.len());
+    for row in rows {
+        let pos = TextPosition {
+            byte_offset: row.base_offset,
+            line: row.line,
+            col: 1,
+        };
+        let mut fields = Vec::with_capacity(row.fields.len());
+        for field in &row.fields {
+            let Ok(w) = heap.alloc_rope_str_owned(field) else {
+                release_all_owned(heap, fields);
+                release_all_owned(heap, row_arrays);
+                return Err(TextCodecError::BudgetExceeded {
+                    pos,
+                    layer,
+                    requested: field.len(),
+                });
+            };
+            fields.push(w);
+        }
+        let f_refs: Vec<&OwnedWord> = fields.iter().collect();
+        let row_res = heap.alloc_array_owned(&f_refs);
+        release_all_owned(heap, fields);
+        let Ok(arr) = row_res else {
+            release_all_owned(heap, row_arrays);
+            return Err(TextCodecError::BudgetExceeded {
+                pos,
+                layer,
+                requested: row.fields.len().saturating_mul(8),
+            });
+        };
+        row_arrays.push(arr);
+    }
+    let r_refs: Vec<&OwnedWord> = row_arrays.iter().collect();
+    let outer = heap.alloc_array_owned(&r_refs);
+    release_all_owned(heap, row_arrays);
+    outer.map_err(|_| TextCodecError::BudgetExceeded {
+        pos: TextPosition::start(base_offset),
+        layer,
+        requested: rows.len().saturating_mul(8),
+    })
+}
+
 /// Decodes RFC-4180 CSV rows from `input` into a reference-counted [`RtHeap`] `Array` of
 /// `Array`s of `Rope` strings, releasing all intermediate allocations on any error.
 pub fn decode_csv_heap(
@@ -439,55 +494,5 @@ pub fn decode_csv_heap(
 ) -> Result<OwnedWord, TextCodecError> {
     let mut rows = Vec::new();
     decode_csv(input, cfg, base_offset, Some(heap), &mut rows)?;
-    let mut row_arrays = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let mut fields = Vec::with_capacity(row.fields.len());
-        for field in &row.fields {
-            match heap.alloc_rope_str_owned(field) {
-                Ok(w) => fields.push(w),
-                Err(_) => {
-                    release_all_owned(heap, fields);
-                    release_all_owned(heap, row_arrays);
-                    return Err(TextCodecError::BudgetExceeded {
-                        pos: TextPosition {
-                            byte_offset: row.base_offset,
-                            line: row.line,
-                            col: 1,
-                        },
-                        layer: "csv",
-                        requested: field.len(),
-                    });
-                }
-            }
-        }
-        let f_refs: Vec<&OwnedWord> = fields.iter().collect();
-        let row_res = heap.alloc_array_owned(&f_refs);
-        release_all_owned(heap, fields);
-        match row_res {
-            Ok(arr) => row_arrays.push(arr),
-            Err(_) => {
-                release_all_owned(heap, row_arrays);
-                return Err(TextCodecError::BudgetExceeded {
-                    pos: TextPosition {
-                        byte_offset: row.base_offset,
-                        line: row.line,
-                        col: 1,
-                    },
-                    layer: "csv",
-                    requested: row.fields.len().saturating_mul(8),
-                });
-            }
-        }
-    }
-    let r_refs: Vec<&OwnedWord> = row_arrays.iter().collect();
-    let outer = heap.alloc_array_owned(&r_refs);
-    release_all_owned(heap, row_arrays);
-    match outer {
-        Ok(arr) => Ok(arr),
-        Err(_) => Err(TextCodecError::BudgetExceeded {
-            pos: TextPosition::start(base_offset),
-            layer: "csv",
-            requested: rows.len().saturating_mul(8),
-        }),
-    }
+    rows_to_heap(heap, &rows, base_offset, "csv")
 }

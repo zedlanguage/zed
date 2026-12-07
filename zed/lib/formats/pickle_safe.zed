@@ -1,0 +1,499 @@
+// Safe Data-Only Python Pickle VM (Protocols 0-5, ZERO CODE EXECUTION!)
+// (`R9-02c/data-formats`).
+//
+// Security invariant:
+// - Whitelisted pure-data constructors (`builtins.complex`, `builtins.bytearray`,
+//   `collections.OrderedDict`, `datetime.*`, `_codecs.encode`,
+//   `numpy.*._reconstruct`/`numpy.dtype`) decode into structured descriptors.
+// - ALL other callables (`GLOBAL`/`STACK_GLOBAL`/`REDUCE`/`NEWOBJ`/`NEWOBJ_EX`/
+//   `BUILD`/`INST`/`OBJ`, including `os.system`, `posix.system`, `subprocess.Popen`,
+//   `eval`, `types.CodeType`) are captured STRICTLY as inert `#pickleOpaqueRef`
+//   data records preserving module, qualname, and argument slices — NEVER executed!
+// - Strict anti-OOM limits (`max_stack`, `max_memo`, `max_ops`, `max_depth`).
+
+// Node kinds: 0=None,1=Bool,2=Int,3=Float,4=Str,5=Bytes,6=Tuple,7=List,8=Dict,9=Set,10=OpaqueRef,11=Whitelisted,12=Global
+struct PklResult {
+    protocol: int = 0,
+    root_kind: int = 0,
+    total_nodes: int = 0,
+    ops_executed: int = 0,
+    whitelisted_ctors: int = 0,
+    opaque_refs: int = 0,
+    first_opaque_mod_off: int = -1,
+    first_opaque_mod_len: int = 0,
+    first_opaque_name_off: int = -1,
+    first_opaque_name_len: int = 0,
+    first_opaque_arg_off: int = -1,
+    first_opaque_arg_len: int = 0,
+    checksum: int = 0,
+}
+
+struct PklVm {
+    pos: int = 0,
+    proto: int = 0,
+    ops: int = 0,
+    stopped: bool = false,
+    err: int = 0,
+    stack: [int] = [],
+    sp: int = 0,
+    marks: [int] = [],
+    mp: int = 0,
+    m_keys: [int] = [],
+    m_vals: [int] = [],
+    n_kind: [int] = [],
+    n_off: [int] = [],
+    n_len: [int] = [],
+    n_moff: [int] = [],
+    n_mlen: [int] = [],
+    n_wl: [int] = [],
+    wl_cnt: int = 0,
+    opq_cnt: int = 0,
+    opq_mo: int = -1,
+    opq_ml: int = 0,
+    opq_no: int = -1,
+    opq_nl: int = 0,
+    opq_ao: int = -1,
+    opq_al: int = 0,
+    hash: int = 2166136261,
+}
+
+local pk_empty() -> [int] = [];
+
+local pk_empty_res() -> PklResult = {
+    protocol: 0, root_kind: 0, total_nodes: 0, ops_executed: 0,
+    whitelisted_ctors: 0, opaque_refs: 0,
+    first_opaque_mod_off: -1, first_opaque_mod_len: 0,
+    first_opaque_name_off: -1, first_opaque_name_len: 0,
+    first_opaque_arg_off: -1, first_opaque_arg_len: 0, checksum: 0,
+};
+
+local pk_b(buf: [int], i: int) -> int =
+    if i < 0 || i >= buf.len() { -1 } else { bitAnd(buf[i] else #outOfBounds -> 0, 0xFF) };
+
+local pk_get(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
+
+local pk_set(v: [int], i: int, val: int) -> [int] =
+    if i < 0 { v }
+    else if i < v.len() { v.set(i, val) else #outOfBounds -> v }
+    else { v.push(val) };
+
+local pk_mix(h: int, x: int) -> int {
+    local r = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
+    if r < 0 { r + 2147483647 } else { r }
+}
+
+local pk_le_u(buf: [int], off: int, width: int) -> int {
+    local lp = loop i { initial acc = 0; while i < width; acc' = acc + shl(pk_b(buf, off + i), i * 8); };
+    lp.acc
+}
+
+local pk_find_nl(buf: [int], start: int, n: int) -> int {
+    local lp = loop { initial p = start; while p < n && pk_b(buf, p) != 10; p' = p + 1; };
+    lp.p
+}
+
+local pk_parse_dec(buf: [int], s: int, e: int) -> int {
+    if s >= e { -1 }
+    else {
+        local lp = loop {
+            initial p = s; initial acc = 0; initial ok = true;
+            while p < e && ok;
+            local b = pk_b(buf, p);
+            local dig = b >= 48 && b <= 57;
+            ok' = dig;
+            acc' = if dig { acc * 10 + (b - 48) } else { acc };
+            p' = p + 1;
+        };
+        if lp.ok { lp.acc } else { -1 }
+    }
+}
+
+local pk_eq_lit(buf: [int], off: int, len: int, lit: [int]) -> bool {
+    if len != lit.len() { false }
+    else {
+        local lp = loop i {
+            initial ok = true;
+            while i < len && ok;
+            ok' = pk_b(buf, off + i) == pk_get(lit, i, -1);
+        };
+        lp.ok
+    }
+}
+
+// Whitelist strictly limited to pure data constructors (zero code execution!).
+local pk_is_whitelisted_global(buf: [int], mo: int, ml: int, no: int, nl: int) -> bool {
+    if pk_eq_lit(buf, mo, ml, [98, 117, 105, 108, 116, 105, 110, 115]) {
+        pk_eq_lit(buf, no, nl, [99, 111, 109, 112, 108, 101, 120])
+            || pk_eq_lit(buf, no, nl, [98, 121, 116, 101, 97, 114, 114, 97, 121])
+    } else if pk_eq_lit(buf, mo, ml, [99, 111, 108, 108, 101, 99, 116, 105, 111, 110, 115]) {
+        pk_eq_lit(buf, no, nl, [79, 114, 100, 101, 114, 101, 100, 68, 105, 99, 116])
+    } else if pk_eq_lit(buf, mo, ml, [100, 97, 116, 101, 116, 105, 109, 101]) {
+        pk_eq_lit(buf, no, nl, [100, 97, 116, 101, 116, 105, 109, 101])
+            || pk_eq_lit(buf, no, nl, [100, 97, 116, 101])
+            || pk_eq_lit(buf, no, nl, [116, 105, 109, 101])
+            || pk_eq_lit(buf, no, nl, [116, 105, 109, 101, 100, 101, 108, 116, 97])
+    } else if pk_eq_lit(buf, mo, ml, [95, 99, 111, 100, 101, 99, 115]) {
+        pk_eq_lit(buf, no, nl, [101, 110, 99, 111, 100, 101])
+    } else if pk_eq_lit(buf, mo, ml, [110, 117, 109, 112, 121]) {
+        pk_eq_lit(buf, no, nl, [100, 116, 121, 112, 101])
+    } else if pk_eq_lit(buf, mo, ml, [110, 117, 109, 112, 121, 46, 99, 111, 114, 101, 46, 109, 117, 108, 116, 105, 97, 114, 114, 97, 121])
+        || pk_eq_lit(buf, mo, ml, [110, 117, 109, 112, 121, 46, 95, 99, 111, 114, 101, 46, 109, 117, 108, 116, 105, 97, 114, 114, 97, 121]) {
+        pk_eq_lit(buf, no, nl, [95, 114, 101, 99, 111, 110, 115, 116, 114, 117, 99, 116])
+    } else {
+        false
+    }
+}
+
+local pk_vm_err(v: PklVm, e: int) -> PklVm = {
+    pos: v.pos, proto: v.proto, ops: v.ops, stopped: v.stopped, err: e, stack: v.stack, sp: v.sp, marks: v.marks, mp: v.mp,
+    m_keys: v.m_keys, m_vals: v.m_vals, n_kind: v.n_kind, n_off: v.n_off, n_len: v.n_len, n_moff: v.n_moff, n_mlen: v.n_mlen, n_wl: v.n_wl,
+    wl_cnt: v.wl_cnt, opq_cnt: v.opq_cnt, opq_mo: v.opq_mo, opq_ml: v.opq_ml, opq_no: v.opq_no, opq_nl: v.opq_nl, opq_ao: v.opq_ao, opq_al: v.opq_al, hash: v.hash,
+};
+
+local pk_vm_push_node(
+    v: PklVm, next_pos: int, base_sp: int, new_mp: int, kind: int, off: int, len: int, mo: int, ml: int, wl: int,
+) -> PklVm {
+    local nid = v.n_kind.len();
+    {
+        pos: next_pos, proto: v.proto, ops: v.ops, stopped: v.stopped, err: 0,
+        stack: pk_set(v.stack, base_sp, nid), sp: base_sp + 1, marks: v.marks, mp: new_mp, m_keys: v.m_keys, m_vals: v.m_vals,
+        n_kind: v.n_kind.push(kind), n_off: v.n_off.push(off), n_len: v.n_len.push(len),
+        n_moff: v.n_moff.push(mo), n_mlen: v.n_mlen.push(ml), n_wl: v.n_wl.push(wl),
+        wl_cnt: v.wl_cnt, opq_cnt: v.opq_cnt, opq_mo: v.opq_mo, opq_ml: v.opq_ml, opq_no: v.opq_no, opq_nl: v.opq_nl, opq_ao: v.opq_ao, opq_al: v.opq_al, hash: v.hash,
+    }
+}
+
+local pk_vm_push_global(
+    v: PklVm, next_pos: int, base_sp: int, new_mp: int, wl: bool, mo: int, ml: int, no: int, nl_len: int,
+) -> PklVm {
+    local nid = v.n_kind.len();
+    local cap = !wl && v.opq_mo < 0;
+    {
+        pos: next_pos, proto: v.proto, ops: v.ops, stopped: v.stopped, err: 0,
+        stack: pk_set(v.stack, base_sp, nid), sp: base_sp + 1, marks: v.marks, mp: new_mp, m_keys: v.m_keys, m_vals: v.m_vals,
+        n_kind: v.n_kind.push(12), n_off: v.n_off.push(no), n_len: v.n_len.push(nl_len),
+        n_moff: v.n_moff.push(mo), n_mlen: v.n_mlen.push(ml), n_wl: v.n_wl.push(if wl { 1 } else { 0 }),
+        wl_cnt: v.wl_cnt, opq_cnt: if wl { v.opq_cnt } else { v.opq_cnt + 1 },
+        opq_mo: if cap { mo } else { v.opq_mo }, opq_ml: if cap { ml } else { v.opq_ml },
+        opq_no: if cap { no } else { v.opq_no }, opq_nl: if cap { nl_len } else { v.opq_nl },
+        opq_ao: v.opq_ao, opq_al: v.opq_al, hash: v.hash,
+    }
+}
+
+local pk_vm_record_call(
+    v: PklVm, next_pos: int, base_sp: int, new_mp: int, wl: bool,
+    mo: int, ml: int, no: int, nl_len: int, arg_id: int, cid: int,
+) -> PklVm {
+    local nid = v.n_kind.len();
+    local first_red = !wl && cid >= 0 && pk_get(v.n_kind, cid, 0) == 12 && pk_get(v.n_wl, cid, 0) == 0;
+    local nwl_base = if first_red { pk_set(v.n_wl, cid, 2) } else { v.n_wl };
+    local cap_mn = !wl && v.opq_mo < 0;
+    local cap_arg = !wl && arg_id >= 0 && v.opq_ao < 0 && (cap_mn || (first_red && v.opq_mo == mo && v.opq_no == no));
+    {
+        pos: next_pos, proto: v.proto, ops: v.ops, stopped: v.stopped, err: 0,
+        stack: pk_set(v.stack, base_sp, nid), sp: base_sp + 1, marks: v.marks, mp: new_mp, m_keys: v.m_keys, m_vals: v.m_vals,
+        n_kind: v.n_kind.push(if wl { 11 } else { 10 }), n_off: v.n_off.push(no), n_len: v.n_len.push(nl_len),
+        n_moff: v.n_moff.push(mo), n_mlen: v.n_mlen.push(ml), n_wl: nwl_base.push(if wl { 1 } else { 2 }),
+        wl_cnt: if wl { v.wl_cnt + 1 } else { v.wl_cnt },
+        opq_cnt: if wl || first_red { v.opq_cnt } else { v.opq_cnt + 1 },
+        opq_mo: if cap_mn { mo } else { v.opq_mo }, opq_ml: if cap_mn { ml } else { v.opq_ml },
+        opq_no: if cap_mn { no } else { v.opq_no }, opq_nl: if cap_mn { nl_len } else { v.opq_nl },
+        opq_ao: if cap_arg { pk_get(v.n_off, arg_id, -1) } else { v.opq_ao },
+        opq_al: if cap_arg { pk_get(v.n_len, arg_id, 0) } else { v.opq_al }, hash: v.hash,
+    }
+}
+
+local pk_vm_set_pos(v: PklVm, next_pos: int, proto: int, stopped: bool, sp: int, mp: int, stack: [int], marks: [int]) -> PklVm = {
+    pos: next_pos, proto: proto, ops: v.ops, stopped: stopped, err: 0, stack: stack, sp: sp, marks: marks, mp: mp,
+    m_keys: v.m_keys, m_vals: v.m_vals, n_kind: v.n_kind, n_off: v.n_off, n_len: v.n_len, n_moff: v.n_moff, n_mlen: v.n_mlen, n_wl: v.n_wl,
+    wl_cnt: v.wl_cnt, opq_cnt: v.opq_cnt, opq_mo: v.opq_mo, opq_ml: v.opq_ml, opq_no: v.opq_no, opq_nl: v.opq_nl, opq_ao: v.opq_ao, opq_al: v.opq_al, hash: v.hash,
+};
+
+local pk_vm_memo_put(v: PklVm, next_pos: int, mk: int, top_id: int) -> PklVm = {
+    pos: next_pos, proto: v.proto, ops: v.ops, stopped: v.stopped, err: 0, stack: v.stack, sp: v.sp, marks: v.marks, mp: v.mp,
+    m_keys: v.m_keys.push(mk), m_vals: v.m_vals.push(top_id),
+    n_kind: v.n_kind, n_off: v.n_off, n_len: v.n_len, n_moff: v.n_moff, n_mlen: v.n_mlen, n_wl: v.n_wl,
+    wl_cnt: v.wl_cnt, opq_cnt: v.opq_cnt, opq_mo: v.opq_mo, opq_ml: v.opq_ml, opq_no: v.opq_no, opq_nl: v.opq_nl, opq_ao: v.opq_ao, opq_al: v.opq_al, hash: v.hash,
+};
+
+local pk_step_op(v: PklVm, buf: [int], n: int, op: int, max_stack: int, max_memo: int, max_depth: int) -> PklVm {
+    local pos = v.pos;
+    // 1. Control & Framing: PROTO, FRAME, STOP, MARK, POP, POP_MARK, DUP
+    if op == 0x80 {
+        if pos + 2 > n { pk_vm_err(v, 1) }
+        else {
+            local pv = pk_b(buf, pos + 1);
+            if pv > 5 { pk_vm_err(v, 3) } else { pk_vm_set_pos(v, pos + 2, pv, false, v.sp, v.mp, v.stack, v.marks) }
+        }
+    } else if op == 0x95 {
+        if pos + 9 > n { pk_vm_err(v, 1) }
+        else {
+            local flen = pk_le_u(buf, pos + 1, 8);
+            if flen < 0 || pos + 9 + flen > n { pk_vm_err(v, 1) }
+            else { pk_vm_set_pos(v, pos + 9, v.proto, false, v.sp, v.mp, v.stack, v.marks) }
+        }
+    } else if op == 0x2E {
+        if v.sp < 1 { pk_vm_err(v, 2) } else { pk_vm_set_pos(v, pos + 1, v.proto, true, v.sp, v.mp, v.stack, v.marks) }
+    } else if op == 0x28 {
+        if v.mp >= max_depth { pk_vm_err(v, 4) }
+        else { pk_vm_set_pos(v, pos + 1, v.proto, false, v.sp, v.mp + 1, v.stack, pk_set(v.marks, v.mp, v.sp)) }
+    } else if op == 0x30 {
+        if v.sp < 1 { pk_vm_err(v, 2) } else { pk_vm_set_pos(v, pos + 1, v.proto, false, v.sp - 1, v.mp, v.stack, v.marks) }
+    } else if op == 0x31 {
+        if v.mp < 1 { pk_vm_err(v, 2) }
+        else { pk_vm_set_pos(v, pos + 1, v.proto, false, pk_get(v.marks, v.mp - 1, 0), v.mp - 1, v.stack, v.marks) }
+    } else if op == 0x32 {
+        if v.sp < 1 { pk_vm_err(v, 2) }
+        else if v.sp >= max_stack { pk_vm_err(v, 4) }
+        else { pk_vm_set_pos(v, pos + 1, v.proto, false, v.sp + 1, v.mp, pk_set(v.stack, v.sp, pk_get(v.stack, v.sp - 1, 0)), v.marks) }
+    // 2. Zero-operand pushes: NONE, NEWTRUE, NEWFALSE, EMPTY_TUPLE/LIST/DICT/SET
+    } else if op == 0x4E || op == 0x88 || op == 0x89 || op == 0x29 || op == 0x5D || op == 0x7D || op == 0x8F {
+        if v.sp >= max_stack { pk_vm_err(v, 4) }
+        else {
+            local k = if op == 0x4E { 0 } else if op == 0x88 || op == 0x89 { 1 }
+                      else if op == 0x29 { 6 } else if op == 0x5D { 7 } else if op == 0x7D { 8 } else { 9 };
+            pk_vm_push_node(v, pos + 1, v.sp, v.mp, k, 0, 0, 0, 0, 0)
+        }
+    // 3. Binary numbers: BININT1/2, BININT, BINFLOAT, LONG1, LONG4
+    } else if op == 0x4B || op == 0x4D || op == 0x4A || op == 0x47 || op == 0x8A || op == 0x8B {
+        local need = if op == 0x4B { 2 } else if op == 0x4D { 3 } else if op == 0x4A { 5 } else if op == 0x47 { 9 }
+                     else if op == 0x8A { if pos + 2 > n { -1 } else { 2 + pk_b(buf, pos + 1) } }
+                     else { if pos + 5 > n { -1 } else { 5 + pk_le_u(buf, pos + 1, 4) } };
+        if need < 0 || pos + need > n { pk_vm_err(v, 1) }
+        else if v.sp >= max_stack { pk_vm_err(v, 4) }
+        else { pk_vm_push_node(v, pos + need, v.sp, v.mp, if op == 0x47 { 3 } else { 2 }, pos + 1, need - 1, 0, 0, 0) }
+    // 4. ASCII line scalars: INT('I'), LONG('L'), FLOAT('F'), STRING('S'), UNICODE('V')
+    } else if op == 0x49 || op == 0x4C || op == 0x46 || op == 0x53 || op == 0x56 {
+        local nl = pk_find_nl(buf, pos + 1, n);
+        if nl >= n { pk_vm_err(v, 1) }
+        else if v.sp >= max_stack { pk_vm_err(v, 4) }
+        else {
+            local k = if op == 0x46 { 3 } else if op == 0x53 || op == 0x56 { 4 } else { 2 };
+            local is_q = op == 0x53 && nl - (pos + 1) >= 2 && ((pk_b(buf, pos + 1) == 39 && pk_b(buf, nl - 1) == 39) || (pk_b(buf, pos + 1) == 34 && pk_b(buf, nl - 1) == 34));
+            local so = if is_q { pos + 2 } else { pos + 1 };
+            local sl = if is_q { nl - (pos + 1) - 2 } else { nl - (pos + 1) };
+            pk_vm_push_node(v, nl + 1, v.sp, v.mp, k, so, sl, 0, 0, 0)
+        }
+    // 5. Length-prefixed strings & bytes (v1..v5, incl. BYTEARRAY8 `0x96`)
+    } else if op == 0x8C || op == 0x58 || op == 0x8D || op == 0x55 || op == 0x54 || op == 0x43 || op == 0x42 || op == 0x8E || op == 0x96 {
+        local hw = if op == 0x8C || op == 0x55 || op == 0x43 { 1 } else if op == 0x58 || op == 0x54 || op == 0x42 { 4 } else { 8 };
+        if pos + 1 + hw > n { pk_vm_err(v, 1) }
+        else {
+            local blen = pk_le_u(buf, pos + 1, hw);
+            if blen < 0 || pos + 1 + hw + blen > n { pk_vm_err(v, 1) }
+            else if v.sp >= max_stack { pk_vm_err(v, 4) }
+            else {
+                local is_b = op == 0x43 || op == 0x42 || op == 0x8E || op == 0x96;
+                pk_vm_push_node(v, pos + 1 + hw + blen, v.sp, v.mp, if is_b { 5 } else { 4 }, pos + 1 + hw, blen, 0, 0, 0)
+            }
+        }
+    // 6. TUPLE1/2/3 (`0x85..0x87`)
+    } else if op == 0x85 || op == 0x86 || op == 0x87 {
+        local ar = op - 0x84;
+        if v.sp < ar { pk_vm_err(v, 2) }
+        else {
+            local fid = pk_get(v.stack, v.sp - ar, 0);
+            pk_vm_push_node(v, pos + 1, v.sp - ar, v.mp, 6, pk_get(v.n_off, fid, 0), pk_get(v.n_len, fid, 0), 0, 0, 0)
+        }
+    // 7. Mark containers: TUPLE('t'), LIST('l'), DICT('d'), APPENDS('e'), SETITEMS('u'), ADDITEMS(0x90), FROZENSET(0x91)
+    } else if op == 0x74 || op == 0x6C || op == 0x64 || op == 0x65 || op == 0x75 || op == 0x90 || op == 0x91 {
+        if v.mp < 1 { pk_vm_err(v, 2) }
+        else {
+            local m = pk_get(v.marks, v.mp - 1, 0);
+            local is_mut = op == 0x65 || op == 0x75 || op == 0x90;
+            local odd_kv = (op == 0x75 || op == 0x64) && ((v.sp - m) mod 2) != 0;
+            if (is_mut && m < 1) || odd_kv { pk_vm_err(v, 2) }
+            else if is_mut { pk_vm_set_pos(v, pos + 1, v.proto, false, m, v.mp - 1, v.stack, v.marks) }
+            else {
+                local fid = if v.sp > m { pk_get(v.stack, m, 0) } else { -1 };
+                local k = if op == 0x74 { 6 } else if op == 0x6C { 7 } else if op == 0x64 { 8 } else { 9 };
+                local fo = if fid >= 0 { pk_get(v.n_off, fid, 0) } else { 0 };
+                local fl = if fid >= 0 { pk_get(v.n_len, fid, 0) } else { 0 };
+                pk_vm_push_node(v, pos + 1, m, v.mp - 1, k, fo, fl, 0, 0, 0)
+            }
+        }
+    // 8. APPEND('a'), SETITEM('s'), BUILD('b')
+    } else if op == 0x61 || op == 0x73 || op == 0x62 {
+        local pop_n = if op == 0x73 { 2 } else { 1 };
+        if v.sp < pop_n + 1 { pk_vm_err(v, 2) }
+        else { pk_vm_set_pos(v, pos + 1, v.proto, false, v.sp - pop_n, v.mp, v.stack, v.marks) }
+    // 9. Memo store: PUT('p'), BINPUT('q'), LONG_BINPUT('r'), MEMOIZE(0x94)
+    } else if op == 0x70 || op == 0x71 || op == 0x72 || op == 0x94 {
+        if v.sp < 1 { pk_vm_err(v, 2) }
+        else if v.m_keys.len() >= max_memo { pk_vm_err(v, 4) }
+        else {
+            local tid = pk_get(v.stack, v.sp - 1, 0);
+            if op == 0x94 { pk_vm_memo_put(v, pos + 1, v.m_keys.len(), tid) }
+            else if op == 0x71 { if pos + 2 > n { pk_vm_err(v, 1) } else { pk_vm_memo_put(v, pos + 2, pk_b(buf, pos + 1), tid) } }
+            else if op == 0x72 { if pos + 5 > n { pk_vm_err(v, 1) } else { pk_vm_memo_put(v, pos + 5, pk_le_u(buf, pos + 1, 4), tid) } }
+            else {
+                local nl = pk_find_nl(buf, pos + 1, n);
+                local mk = if nl < n { pk_parse_dec(buf, pos + 1, nl) } else { -1 };
+                if nl >= n { pk_vm_err(v, 1) } else if mk < 0 { pk_vm_err(v, 5) } else { pk_vm_memo_put(v, nl + 1, mk, tid) }
+            }
+        }
+    // 10. Memo load: GET('g'), BINGET('h'), LONG_BINGET('j')
+    } else if op == 0x67 || op == 0x68 || op == 0x6A {
+        local nl = if op == 0x67 { pk_find_nl(buf, pos + 1, n) } else { 0 };
+        local mk = if op == 0x68 { if pos + 2 > n { -2 } else { pk_b(buf, pos + 1) } }
+                   else if op == 0x6A { if pos + 5 > n { -2 } else { pk_le_u(buf, pos + 1, 4) } }
+                   else { if nl >= n { -2 } else { pk_parse_dec(buf, pos + 1, nl) } };
+        if mk == -2 { pk_vm_err(v, 1) }
+        else if mk < 0 { pk_vm_err(v, 5) }
+        else if v.sp >= max_stack { pk_vm_err(v, 4) }
+        else {
+            local m_lp = loop i {
+                initial found = -1;
+                while i < v.m_keys.len();
+                found' = if pk_get(v.m_keys, i, -1) == mk { pk_get(v.m_vals, i, -1) } else { found };
+            };
+            if m_lp.found < 0 { pk_vm_err(v, 5) }
+            else {
+                local np = if op == 0x68 { pos + 2 } else if op == 0x6A { pos + 5 } else { nl + 1 };
+                pk_vm_set_pos(v, np, v.proto, false, v.sp + 1, v.mp, pk_set(v.stack, v.sp, m_lp.found), v.marks)
+            }
+        }
+    // 11. SAFE DATA-ONLY CALLABLES (ZERO CODE EXECUTION!): GLOBAL('c'), INST('i'), STACK_GLOBAL(0x93), REDUCE('R'), NEWOBJ(0x81), NEWOBJ_EX(0x92), OBJ('o')
+    } else if op == 0x63 || op == 0x69 {
+        local nl1 = pk_find_nl(buf, pos + 1, n);
+        local nl2 = if nl1 < n { pk_find_nl(buf, nl1 + 1, n) } else { n };
+        if nl2 >= n { pk_vm_err(v, 1) }
+        else if op == 0x69 && v.mp < 1 { pk_vm_err(v, 2) }
+        else if op == 0x63 && v.sp >= max_stack { pk_vm_err(v, 4) }
+        else {
+            local mo = pos + 1; local ml = nl1 - mo;
+            local no = nl1 + 1; local nl_len = nl2 - no;
+            local wl = pk_is_whitelisted_global(buf, mo, ml, no, nl_len);
+            if op == 0x63 {
+                pk_vm_push_global(v, nl2 + 1, v.sp, v.mp, wl, mo, ml, no, nl_len)
+            } else {
+                local m = pk_get(v.marks, v.mp - 1, 0);
+                local aid = if v.sp > m { pk_get(v.stack, m, -1) } else { -1 };
+                pk_vm_record_call(v, nl2 + 1, m, v.mp - 1, wl, mo, ml, no, nl_len, aid, -1)
+            }
+        }
+    } else if op == 0x93 {
+        if v.sp < 2 { pk_vm_err(v, 2) }
+        else {
+            local mid = pk_get(v.stack, v.sp - 2, 0);
+            local nid = pk_get(v.stack, v.sp - 1, 0);
+            if pk_get(v.n_kind, mid, -1) != 4 || pk_get(v.n_kind, nid, -1) != 4 {
+                pk_vm_err(v, 3)
+            } else {
+                local mo = pk_get(v.n_off, mid, 0); local ml = pk_get(v.n_len, mid, 0);
+                local no = pk_get(v.n_off, nid, 0); local nl_len = pk_get(v.n_len, nid, 0);
+                local wl = pk_is_whitelisted_global(buf, mo, ml, no, nl_len);
+                pk_vm_push_global(v, pos + 1, v.sp - 2, v.mp, wl, mo, ml, no, nl_len)
+            }
+        }
+    } else if op == 0x52 || op == 0x81 || op == 0x92 || op == 0x6F {
+        local need_sp = if op == 0x92 { 3 } else if op == 0x6F { 1 } else { 2 };
+        if (op == 0x6F && v.mp < 1) || v.sp < need_sp { pk_vm_err(v, 2) }
+        else {
+            local m = if op == 0x6F { pk_get(v.marks, v.mp - 1, 0) } else { v.sp - need_sp };
+            if op == 0x6F && v.sp <= m { pk_vm_err(v, 2) }
+            else {
+                local cid = pk_get(v.stack, m, 0);
+                local aid = if op == 0x6F { if v.sp > m + 1 { pk_get(v.stack, m + 1, -1) } else { -1 } } else { pk_get(v.stack, m + 1, -1) };
+                local wl = pk_get(v.n_wl, cid, 0) == 1;
+                local nmp = if op == 0x6F { v.mp - 1 } else { v.mp };
+                pk_vm_record_call(v, pos + 1, m, nmp, wl, pk_get(v.n_moff, cid, 0), pk_get(v.n_mlen, cid, 0), pk_get(v.n_off, cid, 0), pk_get(v.n_len, cid, 0), aid, cid)
+            }
+        }
+    } else {
+        pk_vm_err(v, 3)
+    }
+}
+
+pkl_decode_safe(
+    buf: [int], max_stack: int, max_memo: int, max_ops: int, max_depth: int,
+) -> PklResult | #pickleTruncated | #pickleStackUnderflow | #pickleInvalidOpcode | #pickleLimitExceeded | #pickleMissingStop | #pickleBadMemo {
+    local n = buf.len();
+    if n == 0 {
+        #pickleTruncated
+    } else {
+        local init_vm: PklVm = {
+            pos: 0, proto: 0, ops: 0, stopped: false, err: 0,
+            stack: pk_empty(), sp: 0, marks: pk_empty(), mp: 0, m_keys: pk_empty(), m_vals: pk_empty(),
+            n_kind: pk_empty(), n_off: pk_empty(), n_len: pk_empty(), n_moff: pk_empty(), n_mlen: pk_empty(), n_wl: pk_empty(),
+            wl_cnt: 0, opq_cnt: 0, opq_mo: -1, opq_ml: 0, opq_no: -1, opq_nl: 0, opq_ao: -1, opq_al: 0,
+            hash: 2166136261,
+        };
+        local lp = loop {
+            initial vm = init_vm;
+            while !vm.stopped && vm.err == 0 && vm.pos < n;
+            vm' = if vm.ops >= max_ops {
+                pk_vm_err(vm, 4)
+            } else {
+                local op = pk_b(buf, vm.pos);
+                local stepped: PklVm = {
+                    pos: vm.pos, proto: vm.proto, ops: vm.ops + 1, stopped: vm.stopped, err: vm.err,
+                    stack: vm.stack, sp: vm.sp, marks: vm.marks, mp: vm.mp, m_keys: vm.m_keys, m_vals: vm.m_vals,
+                    n_kind: vm.n_kind, n_off: vm.n_off, n_len: vm.n_len, n_moff: vm.n_moff, n_mlen: vm.n_mlen, n_wl: vm.n_wl,
+                    wl_cnt: vm.wl_cnt, opq_cnt: vm.opq_cnt, opq_mo: vm.opq_mo, opq_ml: vm.opq_ml,
+                    opq_no: vm.opq_no, opq_nl: vm.opq_nl, opq_ao: vm.opq_ao, opq_al: vm.opq_al, hash: pk_mix(vm.hash, op),
+                };
+                pk_step_op(stepped, buf, n, op, max_stack, max_memo, max_depth)
+            };
+        };
+        local fv = lp.vm;
+        if fv.err == 1 { #pickleTruncated }
+        else if fv.err == 2 { #pickleStackUnderflow }
+        else if fv.err == 3 { #pickleInvalidOpcode }
+        else if fv.err == 4 { #pickleLimitExceeded }
+        else if fv.err == 5 { #pickleBadMemo }
+        else if !fv.stopped { #pickleMissingStop }
+        else {
+            local root_id = pk_get(fv.stack, fv.sp - 1, 0);
+            {
+                protocol: fv.proto, root_kind: pk_get(fv.n_kind, root_id, 0),
+                total_nodes: fv.n_kind.len(), ops_executed: fv.ops,
+                whitelisted_ctors: fv.wl_cnt, opaque_refs: fv.opq_cnt,
+                first_opaque_mod_off: fv.opq_mo, first_opaque_mod_len: fv.opq_ml,
+                first_opaque_name_off: fv.opq_no, first_opaque_name_len: fv.opq_nl,
+                first_opaque_arg_off: fv.opq_ao, first_opaque_arg_len: fv.opq_al,
+                checksum: fv.hash,
+            }
+        }
+    }
+}
+
+// --- Linear O(N) Benchmark & Standalone 4-Way Parity Self-Check ---
+
+pkl_build_proto4_list(n: int) -> [int] {
+    local lp = loop i {
+        initial acc: [int] = [0x80, 4, 0x5D, 0x94, 0x28];
+        while i < n;
+        acc' = acc.push(0x4B).push(bitAnd(i, 0xFF));
+    };
+    lp.acc.push(0x65).push(0x2E)
+}
+
+pkl_bench_decode_linear(buf: [int]) -> int {
+    local r = pkl_decode_safe(buf, buf.len() + 32, 64, buf.len() + 64, 16)
+        else (#pickleTruncated | #pickleStackUnderflow | #pickleInvalidOpcode | #pickleLimitExceeded | #pickleMissingStop | #pickleBadMemo) -> pk_empty_res();
+    r.total_nodes * 10 + r.protocol
+}
+
+pkl_self_check() -> int {
+    // Protocol 4 inert `os.system("echo pwn")` payload: NEVER executed, captured as `#pickleOpaqueRef` (kind=10)!
+    local rce = [
+        0x80, 4, 0x8C, 2, 111, 115, 0x94, 0x8C, 6, 115, 121, 115, 116, 101, 109, 0x94,
+        0x93, 0x94, 0x8C, 8, 101, 99, 104, 111, 32, 112, 119, 110, 0x94, 0x85, 0x94, 0x52, 0x94, 0x2E,
+    ];
+    local r1 = pkl_decode_safe(rce, 32, 32, 64, 8)
+        else (#pickleTruncated | #pickleStackUnderflow | #pickleInvalidOpcode | #pickleLimitExceeded | #pickleMissingStop | #pickleBadMemo) -> pk_empty_res();
+    local ok_rce = r1.protocol == 4 && r1.root_kind == 10 && r1.opaque_refs == 1 && r1.whitelisted_ctors == 0
+        && r1.first_opaque_mod_len == 2 && r1.first_opaque_name_len == 6 && r1.first_opaque_arg_len == 8;
+    // Whitelisted `builtins.complex(1, 2)` -> whitelisted pure data constructor (kind=11)!
+    local cpx = [
+        0x80, 4, 0x8C, 8, 98, 117, 105, 108, 116, 105, 110, 115, 0x8C, 7, 99, 111, 109, 112, 108, 101, 120,
+        0x93, 0x4B, 1, 0x4B, 2, 0x86, 0x52, 0x2E,
+    ];
+    local r2 = pkl_decode_safe(cpx, 32, 32, 64, 8)
+        else (#pickleTruncated | #pickleStackUnderflow | #pickleInvalidOpcode | #pickleLimitExceeded | #pickleMissingStop | #pickleBadMemo) -> pk_empty_res();
+    local ok_wl = r2.root_kind == 11 && r2.whitelisted_ctors == 1 && r2.opaque_refs == 0;
+    if ok_rce && ok_wl { 42 } else { 0 }
+}
+
+main() -> int = pkl_self_check();

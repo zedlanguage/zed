@@ -1,0 +1,327 @@
+// Unified `DataValue` flat-arena model, O(1) zero-alloc format magic sniffer,
+// and cross-format lossless transcoding facade (`R9-02c/data-formats`).
+
+// --- Format ID constants ---
+fmt_id_unknown() -> int = 0;
+fmt_id_csv() -> int = 1;
+fmt_id_tsv() -> int = 2;
+fmt_id_json() -> int = 3;
+fmt_id_ndjson() -> int = 4;
+fmt_id_bson() -> int = 5;
+fmt_id_msgpack() -> int = 6;
+fmt_id_cbor() -> int = 7;
+fmt_id_protobuf() -> int = 8;
+fmt_id_yaml() -> int = 9;
+fmt_id_toml() -> int = 10;
+fmt_id_ini() -> int = 11;
+fmt_id_pickle() -> int = 12;
+fmt_id_npy() -> int = 13;
+fmt_id_arrow() -> int = 14;
+fmt_id_parquet() -> int = 15;
+
+// --- DataValue kind tags ---
+// 0=Null, 1=Bool, 2=Int, 3=FloatBits, 4=String, 5=Bytes, 6=Array, 7=Map, 8=OpaqueRef
+fmt_val_null() -> int = 0;
+fmt_val_bool() -> int = 1;
+fmt_val_int() -> int = 2;
+fmt_val_float_bits() -> int = 3;
+fmt_val_string() -> int = 4;
+fmt_val_bytes() -> int = 5;
+fmt_val_array() -> int = 6;
+fmt_val_map() -> int = 7;
+fmt_val_opaque_ref() -> int = 8;
+
+struct FmtArena {
+    kinds: [int] = [],
+    ivals: [int] = [],
+    offs: [int] = [],
+    lens: [int] = [],
+    child_offs: [int] = [],
+    child_lens: [int] = [],
+    children: [int] = [],
+    payload: [int] = [],
+}
+
+struct FmtPushOut {
+    arena: FmtArena = {
+        kinds: [], ivals: [], offs: [], lens: [],
+        child_offs: [], child_lens: [], children: [], payload: [],
+    },
+    id: int = 0,
+}
+
+struct FmtTranscodePlan {
+    src_fmt: int = 0,
+    dst_fmt: int = 0,
+    node_count: int = 0,
+    lossless: bool = false,
+    digest: int = 0,
+}
+
+local fm_empty() -> [int] = [];
+
+local fm_b(buf: [int], i: int) -> int =
+    if i < 0 || i >= buf.len() { -1 } else { bitAnd(buf[i] else #outOfBounds -> 0, 0xFF) };
+
+local fm_get(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
+
+local fm_mix(h: int, x: int) -> int {
+    local r = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
+    if r < 0 { r + 2147483647 } else { r }
+}
+
+local fm_append(dst: [int], src: [int]) -> [int] {
+    local lp = loop i {
+        initial out = dst;
+        while i < src.len();
+        out' = out.push(bitAnd(src[i] else #outOfBounds -> 0, 0xFF));
+    };
+    lp.out
+}
+
+local fm_append_ids(dst: [int], src: [int]) -> [int] {
+    local lp = loop i {
+        initial out = dst;
+        while i < src.len();
+        out' = out.push(src[i] else #outOfBounds -> 0);
+    };
+    lp.out
+}
+
+// --- 1. Unified Flat-Arena DataValue Builders ---
+
+fmt_arena_new() -> FmtArena = {
+    kinds: fm_empty(), ivals: fm_empty(), offs: fm_empty(), lens: fm_empty(),
+    child_offs: fm_empty(), child_lens: fm_empty(), children: fm_empty(), payload: fm_empty(),
+};
+
+local fm_push_scalar(a: FmtArena, kind: int, ival: int) -> FmtPushOut {
+    local id = a.kinds.len();
+    local na: FmtArena = {
+        kinds: a.kinds.push(kind),
+        ivals: a.ivals.push(ival),
+        offs: a.offs.push(0),
+        lens: a.lens.push(0),
+        child_offs: a.child_offs.push(0),
+        child_lens: a.child_lens.push(0),
+        children: a.children,
+        payload: a.payload,
+    };
+    { arena: na, id: id }
+}
+
+fmt_push_null(a: FmtArena) -> FmtPushOut = fm_push_scalar(a, 0, 0);
+fmt_push_bool(a: FmtArena, v: bool) -> FmtPushOut = fm_push_scalar(a, 1, if v { 1 } else { 0 });
+fmt_push_int(a: FmtArena, v: int) -> FmtPushOut = fm_push_scalar(a, 2, v);
+fmt_push_float_bits(a: FmtArena, bits: int) -> FmtPushOut = fm_push_scalar(a, 3, bits);
+
+fmt_push_bytes_kind(a: FmtArena, kind: int, raw: [int]) -> FmtPushOut {
+    local id = a.kinds.len();
+    local off = a.payload.len();
+    local na: FmtArena = {
+        kinds: a.kinds.push(kind),
+        ivals: a.ivals.push(0),
+        offs: a.offs.push(off),
+        lens: a.lens.push(raw.len()),
+        child_offs: a.child_offs.push(0),
+        child_lens: a.child_lens.push(0),
+        children: a.children,
+        payload: fm_append(a.payload, raw),
+    };
+    { arena: na, id: id }
+}
+
+fmt_push_string(a: FmtArena, raw: [int]) -> FmtPushOut = fmt_push_bytes_kind(a, 4, raw);
+fmt_push_bytes(a: FmtArena, raw: [int]) -> FmtPushOut = fmt_push_bytes_kind(a, 5, raw);
+
+fmt_push_container(a: FmtArena, kind: int, items: [int]) -> FmtPushOut {
+    local id = a.kinds.len();
+    local coff = a.children.len();
+    local na: FmtArena = {
+        kinds: a.kinds.push(kind),
+        ivals: a.ivals.push(0),
+        offs: a.offs.push(0),
+        lens: a.lens.push(0),
+        child_offs: a.child_offs.push(coff),
+        child_lens: a.child_lens.push(items.len()),
+        children: fm_append_ids(a.children, items),
+        payload: a.payload,
+    };
+    { arena: na, id: id }
+}
+
+fmt_push_array(a: FmtArena, items: [int]) -> FmtPushOut = fmt_push_container(a, 6, items);
+fmt_push_map(a: FmtArena, kv_pairs: [int]) -> FmtPushOut = fmt_push_container(a, 7, kv_pairs);
+
+fmt_push_opaque_ref(a: FmtArena, mod_qual_bytes: [int], args_node: int) -> FmtPushOut {
+    local id = a.kinds.len();
+    local off = a.payload.len();
+    local coff = a.children.len();
+    local na: FmtArena = {
+        kinds: a.kinds.push(8),
+        ivals: a.ivals.push(args_node),
+        offs: a.offs.push(off),
+        lens: a.lens.push(mod_qual_bytes.len()),
+        child_offs: a.child_offs.push(coff),
+        child_lens: a.child_lens.push(if args_node >= 0 { 1 } else { 0 }),
+        children: if args_node >= 0 { a.children.push(args_node) } else { a.children },
+        payload: fm_append(a.payload, mod_qual_bytes),
+    };
+    { arena: na, id: id }
+}
+
+// Deterministic canonical structural digest over an entire `FmtArena`.
+fmt_arena_digest(a: FmtArena) -> int {
+    local l1 = loop i {
+        initial h = 2166136261;
+        while i < a.kinds.len();
+        local k = fm_get(a.kinds, i, 0);
+        local v = fm_get(a.ivals, i, 0);
+        local l = fm_get(a.lens, i, 0);
+        local cl = fm_get(a.child_lens, i, 0);
+        h' = fm_mix(fm_mix(fm_mix(fm_mix(h, k), v), l), cl);
+    };
+    local l2 = loop i {
+        initial h = l1.h;
+        while i < a.payload.len();
+        h' = fm_mix(h, fm_get(a.payload, i, 0));
+    };
+    local l3 = loop i {
+        initial h = l2.h;
+        while i < a.children.len();
+        h' = fm_mix(h, fm_get(a.children, i, 0));
+    };
+    l3.h
+}
+
+// --- 2. Cross-Format Transcoding Capability Matrix & Lossless Check ---
+
+fmt_supports_binary(fmt_id: int) -> bool =
+    fmt_id == 5 || fmt_id == 6 || fmt_id == 7 || fmt_id == 8 || fmt_id == 12 || fmt_id == 13 || fmt_id == 14 || fmt_id == 15;
+
+fmt_supports_nested(fmt_id: int) -> bool =
+    fmt_id == 3 || fmt_id == 4 || fmt_id == 5 || fmt_id == 6 || fmt_id == 7 || fmt_id == 8 || fmt_id == 9 || fmt_id == 10 || fmt_id == 12;
+
+local fm_empty_plan() -> FmtTranscodePlan = {
+    src_fmt: 0, dst_fmt: 0, node_count: 0, lossless: false, digest: 0,
+};
+
+fmt_plan_transcode(a: FmtArena, src_fmt: int, dst_fmt: int) -> FmtTranscodePlan | #unknownFormat {
+    if src_fmt < 1 || src_fmt > 15 || dst_fmt < 1 || dst_fmt > 15 {
+        #unknownFormat
+    } else {
+        local b_scan = loop i {
+            initial flag = false;
+            while i < a.kinds.len() && !flag;
+            local k = fm_get(a.kinds, i, 0);
+            flag' = k == 5 || k == 8;
+        };
+        local n_scan = loop i {
+            initial flag = false;
+            while i < a.kinds.len() && !flag;
+            local k = fm_get(a.kinds, i, 0);
+            flag' = k == 6 || k == 7;
+        };
+        local lossless = (!b_scan.flag || fmt_supports_binary(dst_fmt))
+            && (!n_scan.flag || fmt_supports_nested(dst_fmt));
+        {
+            src_fmt: src_fmt,
+            dst_fmt: dst_fmt,
+            node_count: a.kinds.len(),
+            lossless: lossless,
+            digest: fmt_arena_digest(a),
+        }
+    }
+}
+
+// --- 3. Strictly O(1) Zero-Allocation Format Magic / Header Sniffer ---
+
+// Inspects at most the first 8 bytes (plus last byte for BSON EOO) in O(1) with ZERO heap allocations!
+fmt_sniff_magic_o1(buf: [int]) -> int {
+    local n = buf.len();
+    if n == 0 {
+        0
+    } else {
+        local b0 = fm_b(buf, 0);
+        local b1 = fm_b(buf, 1);
+        local b2 = fm_b(buf, 2);
+        local b3 = fm_b(buf, 3);
+        local b4 = fm_b(buf, 4);
+        local b5 = fm_b(buf, 5);
+        // 1. NumPy `.npy`: `\x93NUMPY`
+        if n >= 6 && b0 == 0x93 && b1 == 78 && b2 == 85 && b3 == 77 && b4 == 80 && b5 == 89 {
+            13
+        // 2. Arrow IPC file magic: `ARROW1`
+        } else if n >= 6 && b0 == 65 && b1 == 82 && b2 == 82 && b3 == 79 && b4 == 87 && b5 == 49 {
+            14
+        // 3. Parquet magic: `PAR1`
+        } else if n >= 4 && b0 == 80 && b1 == 65 && b2 == 82 && b3 == 49 {
+            15
+        // 4. Python Pickle v2..v5 (`0x80`, protocol `2..=5`)
+        } else if n >= 2 && b0 == 0x80 && b1 >= 2 && b1 <= 5 {
+            12
+        // 5. BSON 1.1 document: 4-byte LE doc size == n (>= 5) and trailing 0x00 EOO byte
+        } else if n >= 5 && (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216) == n && fm_b(buf, n - 1) == 0 {
+            5
+        // 6. JSON object/array (`{` or `[`)
+        } else if b0 == 123 || b0 == 91 {
+            3
+        // 7. RFC 8949 CBOR self-describe tag `0xD9 0xD9 0xF7`
+        } else if n >= 3 && b0 == 0xD9 && b1 == 0xD9 && b2 == 0xF7 {
+            7
+        // 8. MessagePack fixmap/fixarray/map16/array16 (`0x81..0x9F`, `0xDC..0xDF`)
+        } else if (b0 >= 0x81 && b0 <= 0x9F) || (b0 >= 0xDC && b0 <= 0xDF) {
+            6
+        // 9. YAML document marker `---`
+        } else if n >= 3 && b0 == 45 && b1 == 45 && b2 == 45 {
+            9
+        // 10. Protobuf common field-1..15 tag (`(fnum<<3)|wt`, wt in {0,1,2,5})
+        } else if b0 >= 8 && b0 <= 125 && (bitAnd(b0, 7) == 0 || bitAnd(b0, 7) == 1 || bitAnd(b0, 7) == 2 || bitAnd(b0, 7) == 5) {
+            8
+        } else {
+            0
+        }
+    }
+}
+
+// Tail-recursive strictly O(1) & `0 -> 0 B` benchmark driver for format magic sniffing.
+local fm_bench_sniff_tail(buf: [int], rem: int, acc: int) -> int =
+    if rem <= 0 { acc }
+    else { fm_bench_sniff_tail(buf, rem - 1, acc + fmt_sniff_magic_o1(buf)) };
+
+fmt_bench_sniff_o1(buf: [int], reps: int) -> int = fm_bench_sniff_tail(buf, reps, 0);
+
+// Builds an N-byte buffer prefixed with NumPy `\x93NUMPY` magic (setup outside timed window!).
+fmt_build_magic_buf(n: int) -> [int] {
+    local base: [int] = [0x93, 78, 85, 77, 80, 89, 1, 0];
+    local lp = loop i {
+        initial out = base;
+        while i < n;
+        out' = out.push(bitAnd(i, 0xFF));
+    };
+    lp.out
+}
+
+// --- 4. Standalone 4-Way Parity Self-Check ---
+
+fmt_self_check() -> int {
+    local a0 = fmt_arena_new();
+    local r1 = fmt_push_int(a0, 42);
+    local r2 = fmt_push_string(r1.arena, [104, 105]);
+    local r3 = fmt_push_bytes(r2.arena, [1, 2, 3]);
+    local r4 = fmt_push_array(r3.arena, [r1.id, r2.id, r3.id]);
+    local p_bin = fmt_plan_transcode(r4.arena, 5, 7) else #unknownFormat -> fm_empty_plan();
+    local p_txt = fmt_plan_transcode(r4.arena, 5, 3) else #unknownFormat -> fm_empty_plan();
+    local ok_bin = if p_bin.lossless && p_bin.node_count == 4 && p_bin.digest > 0 { 1 } else { 0 };
+    local ok_txt = if !p_txt.lossless && p_txt.node_count == 4 && p_txt.digest == p_bin.digest { 1 } else { 0 };
+    local m_npy = fmt_sniff_magic_o1([0x93, 78, 85, 77, 80, 89, 1, 0]);
+    local m_arr = fmt_sniff_magic_o1([65, 82, 82, 79, 87, 49, 0, 0]);
+    local m_par = fmt_sniff_magic_o1([80, 65, 82, 49]);
+    local m_pkl = fmt_sniff_magic_o1([0x80, 4, 0x95, 0]);
+    local m_bson = fmt_sniff_magic_o1([5, 0, 0, 0, 0]);
+    local m_cbor = fmt_sniff_magic_o1([0xD9, 0xD9, 0xF7, 0xA0]);
+    local sniffs_ok = if m_npy == 13 && m_arr == 14 && m_par == 15 && m_pkl == 12 && m_bson == 5 && m_cbor == 7 { 1 } else { 0 };
+    if ok_bin == 1 && ok_txt == 1 && sniffs_ok == 1 { 42 } else { 0 }
+}
+
+main() -> int = fmt_self_check();

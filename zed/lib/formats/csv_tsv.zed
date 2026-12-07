@@ -1,0 +1,386 @@
+// Pure-Zed RFC-4180 CSV + 3-mode TSV (`#ianaStrict`, `#ianaEscaped`, `#quotedRfc4180`),
+// auto-delimiter detection, and header schema binding (`R9-02c/data-formats`).
+
+// Mode codes: 0 = IanaStrict TSV, 1 = IanaEscaped TSV, 2 = QuotedRfc4180 (TSV or CSV)
+csvt_mode_iana_strict() -> int = 0;
+csvt_mode_iana_escaped() -> int = 1;
+csvt_mode_quoted_rfc4180() -> int = 2;
+
+struct CsvtTable {
+    row_count: int = 0,
+    field_offs: [int] = [],
+    field_lens: [int] = [],
+    row_field_offs: [int] = [],
+    row_field_lens: [int] = [],
+    data: [int] = [],
+}
+
+struct CsvtHeaderBound {
+    col_count: int = 0,
+    data_rows: int = 0,
+    header_hash: int = 0,
+}
+
+struct CsvtStep {
+    p: int = 0,
+    st: int = 0,
+    err: bool = false,
+    data: [int] = [],
+    f_offs: [int] = [],
+    f_lens: [int] = [],
+    r_offs: [int] = [],
+    r_lens: [int] = [],
+    cur_f_off: int = 0,
+    cur_r_off: int = 0,
+}
+
+local ct_empty() -> [int] = [];
+
+local ct_empty_table() -> CsvtTable = {
+    row_count: 0, field_offs: ct_empty(), field_lens: ct_empty(),
+    row_field_offs: ct_empty(), row_field_lens: ct_empty(), data: ct_empty(),
+};
+
+local ct_err_table(code: int) -> CsvtTable = {
+    row_count: code, field_offs: ct_empty(), field_lens: ct_empty(),
+    row_field_offs: ct_empty(), row_field_lens: ct_empty(), data: ct_empty(),
+};
+
+local ct_empty_bound() -> CsvtHeaderBound = { col_count: 0, data_rows: 0, header_hash: 0 };
+
+local ct_step(
+    p: int, st: int, err: bool, data: [int], f_offs: [int], f_lens: [int],
+    r_offs: [int], r_lens: [int], cur_f_off: int, cur_r_off: int,
+) -> CsvtStep = {
+    p: p, st: st, err: err, data: data, f_offs: f_offs, f_lens: f_lens,
+    r_offs: r_offs, r_lens: r_lens, cur_f_off: cur_f_off, cur_r_off: cur_r_off,
+};
+
+local ct_b(buf: [int], i: int) -> int =
+    if i < 0 || i >= buf.len() { -1 } else { bitAnd(buf[i] else #outOfBounds -> 0, 0xFF) };
+
+local ct_get(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
+
+local ct_mix(h: int, x: int) -> int {
+    local r = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
+    if r < 0 { r + 2147483647 } else { r }
+}
+
+local ct_bom_offset(buf: [int]) -> int =
+    if buf.len() >= 3 && ct_b(buf, 0) == 0xEF && ct_b(buf, 1) == 0xBB && ct_b(buf, 2) == 0xBF { 3 } else { 0 };
+
+// --- 1. Auto-Delimiter Sniffer (Tab / Comma / Semicolon / Pipe, quote-aware) ---
+
+csvt_detect_delimiter(buf: [int]) -> int {
+    local n = buf.len();
+    local st = loop {
+        initial p = ct_bom_offset(buf); initial in_q = false;
+        initial c_tab = 0; initial c_com = 0; initial c_sem = 0; initial c_pip = 0;
+        while p < n;
+        local b = ct_b(buf, p);
+        local is_nl = !in_q && (b == 10 || b == 13);
+        in_q' = if b == 34 { !in_q } else { in_q };
+        c_tab' = if !in_q && b == 9 { c_tab + 1 } else { c_tab };
+        c_com' = if !in_q && b == 44 { c_com + 1 } else { c_com };
+        c_sem' = if !in_q && b == 59 { c_sem + 1 } else { c_sem };
+        c_pip' = if !in_q && b == 124 { c_pip + 1 } else { c_pip };
+        p' = if is_nl { n } else { p + 1 };
+    };
+    if st.c_tab >= st.c_com && st.c_tab >= st.c_sem && st.c_tab >= st.c_pip && st.c_tab > 0 { 9 }
+    else if st.c_com >= st.c_sem && st.c_com >= st.c_pip && st.c_com > 0 { 44 }
+    else if st.c_sem >= st.c_pip && st.c_sem > 0 { 59 }
+    else if st.c_pip > 0 { 124 }
+    else { 44 }
+}
+
+// --- 2. Encoder (CSV RFC-4180 + TSV IanaStrict / IanaEscaped / QuotedRfc4180) ---
+
+local ct_needs_quote(data: [int], off: int, len: int, sep: int) -> bool {
+    local lp = loop i {
+        initial q = false;
+        while i < len && !q;
+        local b = ct_b(data, off + i);
+        q' = b == sep || b == 34 || b == 10 || b == 13;
+    };
+    lp.q
+}
+
+local ct_has_tsv_forbidden(data: [int], off: int, len: int) -> bool {
+    local lp = loop i {
+        initial bad = false;
+        while i < len && !bad;
+        local b = ct_b(data, off + i);
+        bad' = b == 9 || b == 10 || b == 13;
+    };
+    lp.bad
+}
+
+local ct_push_field(out: [int], data: [int], off: int, len: int, mode: int, sep: int, force_quote: bool) -> [int] {
+    if mode == 0 {
+        local lp = loop i {
+            initial acc = out;
+            while i < len;
+            acc' = acc.push(ct_b(data, off + i));
+        };
+        lp.acc
+    } else if mode == 1 {
+        local lp = loop i {
+            initial acc = out;
+            while i < len;
+            local b = ct_b(data, off + i);
+            acc' = if b == 9 { acc.push(92).push(116) }
+                   else if b == 10 { acc.push(92).push(110) }
+                   else if b == 13 { acc.push(92).push(114) }
+                   else if b == 92 { acc.push(92).push(92) }
+                   else { acc.push(b) };
+        };
+        lp.acc
+    } else if force_quote || ct_needs_quote(data, off, len, sep) {
+        local lp = loop i {
+            initial acc = out.push(34);
+            while i < len;
+            local b = ct_b(data, off + i);
+            acc' = if b == 34 { acc.push(34).push(34) } else { acc.push(b) };
+        };
+        lp.acc.push(34)
+    } else {
+        local lp = loop i {
+            initial acc = out;
+            while i < len;
+            acc' = acc.push(ct_b(data, off + i));
+        };
+        lp.acc
+    }
+}
+
+csvt_encode_table(
+    tbl: CsvtTable, mode: int, sep: int, crlf: bool,
+) -> [int] | #tsvForbiddenChar | #invalidConfig {
+    if mode < 0 || mode > 2 || sep == 10 || sep == 13 || (mode == 2 && sep == 34) {
+        #invalidConfig
+    } else {
+        local enc = loop r {
+            initial out: [int] = [];
+            initial bad = false;
+            while r < tbl.row_count && !bad;
+            local r_off = ct_get(tbl.row_field_offs, r, 0);
+            local r_len = ct_get(tbl.row_field_lens, r, 0);
+            local row_st = loop c {
+                initial acc = out;
+                initial err = false;
+                while c < r_len && !err;
+                local fi = r_off + c;
+                local f_off = ct_get(tbl.field_offs, fi, 0);
+                local f_len = ct_get(tbl.field_lens, fi, 0);
+                local forbid = mode == 0 && ct_has_tsv_forbidden(tbl.data, f_off, f_len);
+                local sep_acc = if !forbid && c > 0 { acc.push(sep) } else { acc };
+                local fq = mode == 2 && r_len == 1 && f_len == 0;
+                err' = forbid;
+                acc' = if forbid { acc } else { ct_push_field(sep_acc, tbl.data, f_off, f_len, mode, sep, fq) };
+            };
+            bad' = row_st.err;
+            out' = if row_st.err { out } else if crlf { row_st.acc.push(13).push(10) } else { row_st.acc.push(10) };
+        };
+        if enc.bad { #tsvForbiddenChar } else { enc.out }
+    }
+}
+
+// --- 3. Iterative O(N) Decoder (TSV Strict / TSV Escaped / RFC-4180 CSV & Quoted TSV) ---
+
+local ct_decode_linear(buf: [int], escaped: bool) -> CsvtTable | #tsvInvalidEscape {
+    local n = buf.len();
+    // state: 0=RowStart, 1=InField, 2=InEscape
+    local lp = loop {
+        initial p = ct_bom_offset(buf); initial st = 0; initial err = false;
+        initial data: [int] = [];
+        initial f_offs: [int] = []; initial f_lens: [int] = [];
+        initial r_offs: [int] = []; initial r_lens: [int] = [];
+        initial cur_f_off = 0; initial cur_r_off = 0;
+        while p < n && !err;
+        local b = ct_b(buf, p);
+        local is_cr = b == 13;
+        local crlf = is_cr && p + 1 < n && ct_b(buf, p + 1) == 10;
+        local ns = if st == 2 {
+            local dec = if b == 116 { 9 } else if b == 110 { 10 } else if b == 114 { 13 } else if b == 92 { 92 } else { -1 };
+            local nd = if dec >= 0 { data.push(dec) } else { data };
+            ct_step(p + 1, 1, dec < 0, nd, f_offs, f_lens, r_offs, r_lens, cur_f_off, cur_r_off)
+        } else if escaped && b == 92 {
+            local rf = if st == 0 { f_offs.len() } else { cur_r_off };
+            local fo = if st == 0 { data.len() } else { cur_f_off };
+            ct_step(p + 1, 2, false, data, f_offs, f_lens, r_offs, r_lens, fo, rf)
+        } else if b == 9 {
+            local rf = if st == 0 { f_offs.len() } else { cur_r_off };
+            local fo = if st == 0 { data.len() } else { cur_f_off };
+            ct_step(p + 1, 1, false, data, f_offs.push(fo), f_lens.push(data.len() - fo), r_offs, r_lens, data.len(), rf)
+        } else if b == 10 || is_cr {
+            local rf = if st == 0 { f_offs.len() } else { cur_r_off };
+            local fo = if st == 0 { data.len() } else { cur_f_off };
+            local nf = f_offs.push(fo);
+            local np = if crlf { p + 2 } else { p + 1 };
+            ct_step(np, 0, false, data, nf, f_lens.push(data.len() - fo), r_offs.push(rf), r_lens.push(nf.len() - rf), data.len(), cur_r_off)
+        } else {
+            local rf = if st == 0 { f_offs.len() } else { cur_r_off };
+            local fo = if st == 0 { data.len() } else { cur_f_off };
+            ct_step(p + 1, 1, false, data.push(b), f_offs, f_lens, r_offs, r_lens, fo, rf)
+        };
+        p' = ns.p; st' = ns.st; err' = ns.err; data' = ns.data;
+        f_offs' = ns.f_offs; f_lens' = ns.f_lens; r_offs' = ns.r_offs; r_lens' = ns.r_lens;
+        cur_f_off' = ns.cur_f_off; cur_r_off' = ns.cur_r_off;
+    };
+    if lp.err || lp.st == 2 {
+        #tsvInvalidEscape
+    } else if lp.st == 1 {
+        local fo = lp.cur_f_off;
+        local nf = lp.f_offs.push(fo);
+        local nl = lp.f_lens.push(lp.data.len() - fo);
+        local nr = lp.r_offs.push(lp.cur_r_off);
+        local nrl = lp.r_lens.push(nf.len() - lp.cur_r_off);
+        { row_count: nr.len(), field_offs: nf, field_lens: nl, row_field_offs: nr, row_field_lens: nrl, data: lp.data }
+    } else {
+        { row_count: lp.r_offs.len(), field_offs: lp.f_offs, field_lens: lp.f_lens, row_field_offs: lp.r_offs, row_field_lens: lp.r_lens, data: lp.data }
+    }
+}
+
+local ct_decode_quoted(buf: [int], sep: int) -> CsvtTable | #malformedCsv {
+    local n = buf.len();
+    // st: 0=RowStart, 1=FieldStart, 2=InUnquoted, 3=InQuoted, 4=AfterQuote
+    local lp = loop {
+        initial p = ct_bom_offset(buf); initial st = 0; initial err = false;
+        initial data: [int] = [];
+        initial f_offs: [int] = []; initial f_lens: [int] = [];
+        initial r_offs: [int] = []; initial r_lens: [int] = [];
+        initial cur_f_off = 0; initial cur_r_off = 0;
+        while p < n && !err;
+        local b = ct_b(buf, p);
+        local is_cr = b == 13;
+        local crlf = is_cr && p + 1 < n && ct_b(buf, p + 1) == 10;
+        local ns = if st == 3 {
+            if b == 34 {
+                ct_step(p + 1, 4, false, data, f_offs, f_lens, r_offs, r_lens, cur_f_off, cur_r_off)
+            } else {
+                ct_step(p + 1, 3, false, data.push(b), f_offs, f_lens, r_offs, r_lens, cur_f_off, cur_r_off)
+            }
+        } else if st == 4 {
+            if b == 34 {
+                ct_step(p + 1, 3, false, data.push(34), f_offs, f_lens, r_offs, r_lens, cur_f_off, cur_r_off)
+            } else if b == sep {
+                ct_step(p + 1, 1, false, data, f_offs.push(cur_f_off), f_lens.push(data.len() - cur_f_off), r_offs, r_lens, data.len(), cur_r_off)
+            } else if b == 10 || is_cr {
+                local nf = f_offs.push(cur_f_off);
+                local np = if crlf { p + 2 } else { p + 1 };
+                ct_step(np, 0, false, data, nf, f_lens.push(data.len() - cur_f_off), r_offs.push(cur_r_off), r_lens.push(nf.len() - cur_r_off), data.len(), cur_r_off)
+            } else {
+                ct_step(p + 1, st, true, data, f_offs, f_lens, r_offs, r_lens, cur_f_off, cur_r_off)
+            }
+        } else {
+            local rf = if st == 0 { f_offs.len() } else { cur_r_off };
+            local fo = if st == 0 || st == 1 { data.len() } else { cur_f_off };
+            if (st == 0 || st == 1) && b == 34 {
+                ct_step(p + 1, 3, false, data, f_offs, f_lens, r_offs, r_lens, fo, rf)
+            } else if st == 2 && b == 34 {
+                ct_step(p + 1, st, true, data, f_offs, f_lens, r_offs, r_lens, cur_f_off, cur_r_off)
+            } else if b == sep {
+                ct_step(p + 1, 1, false, data, f_offs.push(fo), f_lens.push(data.len() - fo), r_offs, r_lens, data.len(), rf)
+            } else if b == 10 || is_cr {
+                local nf = f_offs.push(fo);
+                local np = if crlf { p + 2 } else { p + 1 };
+                ct_step(np, 0, false, data, nf, f_lens.push(data.len() - fo), r_offs.push(rf), r_lens.push(nf.len() - rf), data.len(), cur_r_off)
+            } else {
+                ct_step(p + 1, 2, false, data.push(b), f_offs, f_lens, r_offs, r_lens, fo, rf)
+            }
+        };
+        p' = ns.p; st' = ns.st; err' = ns.err; data' = ns.data;
+        f_offs' = ns.f_offs; f_lens' = ns.f_lens; r_offs' = ns.r_offs; r_lens' = ns.r_lens;
+        cur_f_off' = ns.cur_f_off; cur_r_off' = ns.cur_r_off;
+    };
+    if lp.err || lp.st == 3 {
+        #malformedCsv
+    } else if lp.st == 1 || lp.st == 2 || lp.st == 4 {
+        local fo = if lp.st == 1 { lp.data.len() } else { lp.cur_f_off };
+        local nf = lp.f_offs.push(fo);
+        local nl = lp.f_lens.push(lp.data.len() - fo);
+        local nr = lp.r_offs.push(lp.cur_r_off);
+        local nrl = lp.r_lens.push(nf.len() - lp.cur_r_off);
+        { row_count: nr.len(), field_offs: nf, field_lens: nl, row_field_offs: nr, row_field_lens: nrl, data: lp.data }
+    } else {
+        { row_count: lp.r_offs.len(), field_offs: lp.f_offs, field_lens: lp.f_lens, row_field_offs: lp.r_offs, row_field_lens: lp.r_lens, data: lp.data }
+    }
+}
+
+csvt_decode_table(buf: [int], mode: int, sep: int) -> CsvtTable | #tsvInvalidEscape | #malformedCsv | #invalidConfig {
+    if mode == 0 { ct_decode_linear(buf, false) }
+    else if mode == 1 { ct_decode_linear(buf, true) }
+    else if mode == 2 && sep != 34 && sep != 10 && sep != 13 { ct_decode_quoted(buf, sep) }
+    else { #invalidConfig }
+}
+
+// --- 4. Header Schema Binding ---
+
+csvt_bind_header(
+    buf: [int], mode: int, sep: int, expected_cols: int,
+) -> CsvtHeaderBound | #tsvInvalidEscape | #malformedCsv | #invalidConfig | #headerMismatch {
+    if expected_cols <= 0 {
+        #invalidConfig
+    } else {
+        local tbl = csvt_decode_table(buf, mode, sep)
+            else #tsvInvalidEscape -> ct_err_table(-1)
+            else #malformedCsv -> ct_err_table(-2)
+            else #invalidConfig -> ct_err_table(-3);
+        if tbl.row_count == -1 {
+            #tsvInvalidEscape
+        } else if tbl.row_count == -2 {
+            #malformedCsv
+        } else if tbl.row_count == -3 {
+            #invalidConfig
+        } else if tbl.row_count == 0 || ct_get(tbl.row_field_lens, 0, 0) != expected_cols {
+            #headerMismatch
+        } else {
+            local arity = loop r {
+                initial bad = false;
+                while r < tbl.row_count && !bad;
+                bad' = ct_get(tbl.row_field_lens, r, 0) != expected_cols;
+            };
+            if arity.bad {
+                #headerMismatch
+            } else {
+                local hh = loop c {
+                    initial h = 2166136261;
+                    while c < expected_cols;
+                    local fo = ct_get(tbl.field_offs, c, 0);
+                    local fl = ct_get(tbl.field_lens, c, 0);
+                    local inner = loop j {
+                        initial ih = ct_mix(h, fl);
+                        while j < fl;
+                        ih' = ct_mix(ih, ct_b(tbl.data, fo + j));
+                    };
+                    h' = inner.ih;
+                };
+                { col_count: expected_cols, data_rows: tbl.row_count - 1, header_hash: hh.h }
+            }
+        }
+    }
+}
+
+// --- 5. Standalone 4-Way Parity Self-Check ---
+
+csvt_self_check() -> int {
+    // Escaped TSV round-trip with tab, newline, quote, backslash: `a\tb` and `c\nd\e`
+    local tbl: CsvtTable = {
+        row_count: 1, field_offs: [0, 3], field_lens: [3, 5],
+        row_field_offs: [0], row_field_lens: [2],
+        data: [97, 9, 98, 99, 10, 100, 92, 101],
+    };
+    local strict_probe = csvt_encode_table(tbl, 0, 9, false) else #tsvForbiddenChar -> [99] else #invalidConfig -> ct_empty();
+    local strict_forbid = if strict_probe.len() == 1 && ct_get(strict_probe, 0, 0) == 99 { 1 } else { 0 };
+    local esc_bytes = csvt_encode_table(tbl, 1, 9, false) else (#tsvForbiddenChar | #invalidConfig) -> ct_empty();
+    local dt = csvt_decode_table(esc_bytes, 1, 9) else (#tsvInvalidEscape | #malformedCsv | #invalidConfig) -> ct_empty_table();
+    local esc_ok = if dt.row_count == 1 && dt.data.len() == 8 && ct_get(dt.data, 1, 0) == 9 && ct_get(dt.data, 6, 0) == 92 { 1 } else { 0 };
+    local csv_in = [97, 44, 34, 98, 44, 34, 34, 99, 34, 10, 49, 44, 50, 10]; // a,"b,""c"\n1,2\n
+    local delim = csvt_detect_delimiter(csv_in);
+    local bound = csvt_bind_header(csv_in, 2, delim, 2)
+        else (#tsvInvalidEscape | #malformedCsv | #invalidConfig | #headerMismatch) -> ct_empty_bound();
+    local bound_ok = if bound.col_count == 2 && bound.data_rows == 1 { 1 } else { 0 };
+    if strict_forbid == 1 && esc_ok == 1 && delim == 44 && bound_ok == 1 { 42 } else { 0 }
+}
+
+main() -> int = csvt_self_check();
