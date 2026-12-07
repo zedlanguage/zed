@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -21,6 +21,36 @@ pub struct DirView {
     by_path: BTreeMap<String, usize>,
 }
 
+enum ChildKind {
+    Dir { canon: PathBuf, descend: bool },
+    File(u64),
+}
+
+fn classify_child(
+    dir_path: &Path,
+    name: &str,
+    rel: &str,
+    root_canon: &Path,
+) -> Result<Option<ChildKind>, VfsError> {
+    let link_meta = fs::symlink_metadata(dir_path.join(name)).map_err(VfsError::from_io)?;
+    let canon = resolve_host_path_confined(root_canon, rel)?;
+    let meta = fs::metadata(&canon).map_err(VfsError::from_io)?;
+    if meta.is_dir() {
+        let is_symlink = link_meta.file_type().is_symlink();
+        if is_symlink && dir_path.starts_with(&canon) {
+            return Err(VfsError::UnsafePath {
+                path: rel.to_owned(),
+                reason: "directory symlink cycle detected inside mounted root".to_owned(),
+            });
+        }
+        return Ok(Some(ChildKind::Dir {
+            canon,
+            descend: !is_symlink,
+        }));
+    }
+    Ok(meta.is_file().then_some(ChildKind::File(meta.len())))
+}
+
 impl DirView {
     /// Mounts an existing host directory, indexing all entries iteratively in
     /// sorted canonical order while rejecting symlink escapes outside `root`.
@@ -32,8 +62,6 @@ impl DirView {
             });
         }
         let mut entries = Vec::new();
-        let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        visited_dirs.insert(root_canon.clone());
         let mut stack: Vec<(PathBuf, String)> = vec![(root_canon.clone(), String::new())];
         while let Some((dir_path, rel_prefix)) = stack.pop() {
             let mut children: Vec<String> = Vec::new();
@@ -46,12 +74,13 @@ impl DirView {
 
             for name in children {
                 let rel = if rel_prefix.is_empty() {
-                    name
+                    name.clone()
                 } else {
                     format!("{rel_prefix}/{name}")
                 };
-                let canon = resolve_host_path_confined(&root_canon, &rel)?;
-                let meta = fs::metadata(&canon).map_err(VfsError::from_io)?;
+                let Some(kind) = classify_child(&dir_path, &name, &rel, &root_canon)? else {
+                    continue;
+                };
                 if entries.len() >= max_entries {
                     return Err(VfsError::BudgetExceeded {
                         kind: "max_entries_per_container",
@@ -59,35 +88,32 @@ impl DirView {
                         attempted: (entries.len() + 1) as u64,
                     });
                 }
-                if meta.is_dir() {
-                    if !visited_dirs.insert(canon.clone()) {
-                        return Err(VfsError::UnsafePath {
+                match kind {
+                    ChildKind::Dir { canon, descend } => {
+                        entries.push(VfsEntryMeta {
+                            path: rel.clone(),
+                            kind: VfsEntryKind::Directory,
+                            uncompressed_size: 0,
+                            compressed_size: 0,
+                            compression: CompressionCodec::Stored,
+                            crc32: None,
+                            is_zero_copy_eligible: false,
+                        });
+                        if descend {
+                            stack.push((canon, rel));
+                        }
+                    }
+                    ChildKind::File(size) => {
+                        entries.push(VfsEntryMeta {
                             path: rel,
-                            reason: "directory symlink cycle detected inside mounted root"
-                                .to_owned(),
+                            kind: VfsEntryKind::File,
+                            uncompressed_size: size,
+                            compressed_size: size,
+                            compression: CompressionCodec::Stored,
+                            crc32: None,
+                            is_zero_copy_eligible: true,
                         });
                     }
-                    entries.push(VfsEntryMeta {
-                        path: rel.clone(),
-                        kind: VfsEntryKind::Directory,
-                        uncompressed_size: 0,
-                        compressed_size: 0,
-                        compression: CompressionCodec::Stored,
-                        crc32: None,
-                        is_zero_copy_eligible: false,
-                    });
-                    stack.push((canon, rel));
-                } else if meta.is_file() {
-                    let size = meta.len();
-                    entries.push(VfsEntryMeta {
-                        path: rel,
-                        kind: VfsEntryKind::File,
-                        uncompressed_size: size,
-                        compressed_size: size,
-                        compression: CompressionCodec::Stored,
-                        crc32: None,
-                        is_zero_copy_eligible: true,
-                    });
                 }
             }
         }
@@ -129,7 +155,12 @@ impl VfsMountedContainer for DirView {
             return Err(VfsError::NotAFile { path: norm });
         }
         let canon = resolve_host_path_confined(&self.root_canon, &norm)?;
-        let fd = TrackedFd::open(&canon, &ctx.tracker, ctx.allowance.config().max_open_fds)?;
+        let fd = TrackedFd::open_confined(
+            &self.root_canon,
+            &canon,
+            &ctx.tracker,
+            ctx.allowance.config().max_open_fds,
+        )?;
         ctx.tracker.record_zero_copy_slice();
         Ok(VfsSlice::from_file(fd))
     }

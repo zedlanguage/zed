@@ -251,9 +251,9 @@ fn tar_dir_pax_global_symlink_and_error_coverage() {
     }
     let mut misc = Vec::new();
     push_tar_blk(&mut misc, b"./", 0, b'5', &[]);
-    push_tar_blk(&mut misc, b"PaxHeaders/g", 9, b'g', b"9 size=2\n");
+    push_tar_blk(&mut misc, b"PaxHeaders/g", 9, b'g', b"9 size=9\n");
     push_tar_blk(&mut misc, b"lnk", 0, b'2', &[]);
-    push_tar_blk(&mut misc, b"g.txt", 0, b'0', b"hi");
+    push_tar_blk(&mut misc, b"g.txt", 2, b'0', b"hi");
     misc.resize(misc.len() + 1024, 0);
     assert_eq!(
         tar_decode_raw(&misc, &lim),

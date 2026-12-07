@@ -119,17 +119,17 @@ fn r9_perceus_close_once_and_policy_o1_expect_zero_pmu_scaling() -> TestRes {
             handles
         },
         |handles| {
-            let idx = handles.len() / 2;
-            let h = &handles[idx];
+            let idx = black_box(handles.len() - 1);
+            let h = black_box(&handles[idx]);
             let mut acc = 0u64;
             for _ in 0..128 {
-                let closed = u64::from(h.is_closed());
-                let noop = u64::from(!h.close());
-                let ok =
-                    u64::from(WriteIdempotencyPolicy::IDEMPOTENT_WRITE.allows_retry_or_hedge());
-                let bad = u64::from(
-                    !WriteIdempotencyPolicy::NON_IDEMPOTENT_WRITE.allows_retry_or_hedge(),
-                );
+                let cur = black_box(h);
+                let closed = u64::from(cur.is_closed());
+                let noop = u64::from(!cur.close());
+                let idemp = black_box(WriteIdempotencyPolicy::IDEMPOTENT_WRITE);
+                let non_idemp = black_box(WriteIdempotencyPolicy::NON_IDEMPOTENT_WRITE);
+                let ok = u64::from(idemp.allows_retry_or_hedge());
+                let bad = u64::from(!non_idemp.allows_retry_or_hedge());
                 acc = acc.wrapping_add(closed + noop + ok + bad);
             }
             black_box(acc)

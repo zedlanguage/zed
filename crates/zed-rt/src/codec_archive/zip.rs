@@ -354,7 +354,7 @@ pub(super) fn checked_zip_u16(val: usize, why: &'static str) -> Result<u16, Arch
 }
 
 pub(super) fn checked_zip_u32(val: usize, why: &'static str) -> Result<u32, ArchiveError> {
-    if val > u32::MAX as usize {
+    if val >= u32::MAX as usize {
         return Err(ArchiveError::corrupt(LAYER, val as u64, why));
     }
     Ok(val as u32)
@@ -362,6 +362,13 @@ pub(super) fn checked_zip_u32(val: usize, why: &'static str) -> Result<u32, Arch
 
 /// Builds a canonical deterministic PKZIP archive (`mtime=0`, UTF-8 flag set).
 pub fn zip_encode(entries: &[ArchiveEntry], method: ZipMethod) -> Result<Vec<u8>, ArchiveError> {
+    if entries.len() >= usize::from(u16::MAX) {
+        return Err(ArchiveError::corrupt(
+            LAYER,
+            entries.len() as u64,
+            "ZIP entry count reaches ZIP64 sentinel",
+        ));
+    }
     let count = checked_zip_u16(entries.len(), "ZIP entry count exceeds u16::MAX")?;
     let mut out = Vec::new();
     let mut cd_buf = Vec::new();

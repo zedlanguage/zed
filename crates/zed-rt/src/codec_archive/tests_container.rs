@@ -7,14 +7,16 @@ use super::ArchiveEntry;
 use super::crc::crc32_ieee;
 use super::limits::{ArchiveError, ArchiveLimits};
 use super::rar::{
-    RAR4_MAGIC, RAR5_MAGIC, RarMethod, rar_decode, rar5_encode, rar5_extra_has_encryption,
-    read_vint, write_vint,
+    RAR4_MAGIC, RAR5_MAGIC, RarMethod, parse_rar5_file_entry, rar_decode, rar5_encode,
+    rar5_extra_has_encryption, read_vint, write_vint,
 };
-use super::rar5_lzss::{RarBitWriter, RarBits, RarHuff, copy_match, rar5_decompress_lzss};
+use super::rar5_lzss::{
+    RarBitWriter, RarBits, RarHuff, copy_match, rar5_decompress_lzss, rar5_len_bonus,
+};
 use super::tar::{
     parse_gnu_longname, parse_pax_records, parse_tar_number, read_cstr, resolve_tar_name,
 };
-use super::zip::{ZipMethod, zip_decode, zip_encode};
+use super::zip::{ZipMethod, checked_zip_u32, zip_decode, zip_encode};
 
 fn build_zip64(name: &str, body: &[u8]) -> Vec<u8> {
     let (crc, bl, nl) = (crc32_ieee(body), body.len() as u32, name.len() as u16);
@@ -90,7 +92,7 @@ fn tar_internal_numeric_pax_and_prefix_paths() {
     th[257..263].copy_from_slice(b"ustar\0");
     th[345..348].copy_from_slice(b"pre");
     assert_eq!(
-        resolve_tar_name(&th, 0, &mut None, &mut None, None).as_deref(),
+        resolve_tar_name(&th, 0, &mut None, &mut None).as_deref(),
         Ok("pre/f.tx")
     );
 }
@@ -410,5 +412,230 @@ fn rar5_lzss_bitstream_bc_ldc_cache_and_errors() {
         wrap_r5_blk(0xc0, &[], 1),
     ] {
         assert!(rar5_decompress_lzss(&bad, 1, &lim).is_err());
+    }
+}
+
+fn write_rar5_zrun(w: &mut RarBitWriter, mut cnt: usize) {
+    while cnt >= 3 {
+        let take = cnt.min(10);
+        w.write_bits(0b11, 2);
+        w.write_bits((take - 3) as u32, 3);
+        cnt -= take;
+    }
+    while cnt > 0 {
+        w.write_bits(0b00, 2);
+        cnt -= 1;
+    }
+}
+
+fn build_rar5_sym257_fixture() -> (Vec<u8>, Vec<u8>) {
+    let mut bw = RarBitWriter::new();
+    for i in 0..20 {
+        bw.write_bits(if matches!(i, 0 | 4 | 9 | 18) { 2 } else { 0 }, 4);
+    }
+    for _ in 0..256 {
+        bw.write_bits(0b10, 2);
+    }
+    bw.write_bits(0b00, 2); // 256: 0
+    bw.write_bits(0b10, 2); // 257: 9 (code 256)
+    write_rar5_zrun(&mut bw, 4); // 258..261: 0
+    bw.write_bits(0b10, 2); // 262: 9 (code 257 -> base len 2)
+    bw.write_bits(0b10, 2); // 263: 9 (code 258 -> base len 3)
+    write_rar5_zrun(&mut bw, 42); // 264..305: 0
+    write_rar5_zrun(&mut bw, 16);
+    bw.write_bits(0b01, 2); // dslot 16 -> code 0000 (dbits=7, base=256)
+    bw.write_bits(0b01, 2); // dslot 17 -> code 0001
+    write_rar5_zrun(&mut bw, 46);
+    for _ in 0..16 {
+        bw.write_bits(0b01, 2);
+    }
+    write_rar5_zrun(&mut bw, 44);
+    bw.write_bits(256, 9); // sym 257 before prior match (last_len == 0 -> no-op)
+    for b in 0..256u32 {
+        bw.write_bits(b, 9);
+    }
+    bw.write_bits(0x42, 9);
+    bw.write_bits(257, 9);
+    bw.write_bits(0, 4);
+    bw.write_bits(0, 3);
+    bw.write_bits(0, 4);
+    bw.write_bits(256, 9);
+    let (body, lb) = bw.finish();
+    let lz = wrap_r5_blk(0xc0, &body, lb);
+    let mut expected: Vec<u8> = (0..=255u8).collect();
+    expected.push(0x42);
+    expected.extend_from_slice(&[0, 1, 2, 3, 4, 5]);
+    (lz, expected)
+}
+
+#[test]
+fn rar5_len_bonus_and_sym257_repeat_match_limits() {
+    let lim = ArchiveLimits::default();
+    assert_eq!(rar5_len_bonus(2, 0x100), 2);
+    assert_eq!(rar5_len_bonus(2, 0x101), 3);
+    assert_eq!(rar5_len_bonus(2, 0x2000), 3);
+    assert_eq!(rar5_len_bonus(2, 0x2001), 4);
+    assert_eq!(rar5_len_bonus(2, 0x40000), 4);
+    assert_eq!(rar5_len_bonus(2, 0x40001), 5);
+
+    let (lz, expected) = build_rar5_sym257_fixture();
+    assert_eq!(
+        rar5_decompress_lzss(&lz, expected.len(), &lim),
+        Ok(expected.clone())
+    );
+    assert!(rar5_decompress_lzss(&lz, expected.len() - 1, &lim).is_err());
+    let lit_lim = ArchiveLimits {
+        max_uncompressed_bytes: 1,
+        ..lim
+    };
+    assert!(rar5_decompress_lzss(&lz, expected.len(), &lit_lim).is_err());
+    let match_lim = ArchiveLimits {
+        max_uncompressed_bytes: 258,
+        ..lim
+    };
+    assert!(rar5_decompress_lzss(&lz, expected.len(), &match_lim).is_err());
+    for cut in 0..lz.len() {
+        assert!(rar5_decompress_lzss(&lz[..cut], expected.len(), &lim).is_err());
+    }
+}
+
+#[test]
+fn rar5_filter_symbol_and_table_repeat_branches() {
+    let lim = ArchiveLimits::default();
+    // Symbol 256 (RAR5 filter) must fail closed with UnsupportedMethod(256).
+    let mut fw = RarBitWriter::new();
+    for i in 0..20 {
+        fw.write_bits(if matches!(i, 0 | 1 | 18 | 19) { 2 } else { 0 }, 4);
+    }
+    for (v, b) in [
+        (0b11, 2),
+        (127, 7),
+        (0b11, 2),
+        (107, 7),
+        (0b01, 2),
+        (0b11, 2),
+        (127, 7),
+        (0b11, 2),
+        (24, 7),
+        (0, 1),
+    ] {
+        fw.write_bits(v, b);
+    }
+    let (fb, flb) = fw.finish();
+    assert!(matches!(
+        rar5_decompress_lzss(&wrap_r5_blk(0xc0, &fb, flb), 1, &lim),
+        Err(ArchiveError::UnsupportedMethod { method: 256, .. })
+    ));
+
+    // Repeat-previous-length symbol 16 at position 0 must fail closed.
+    let mut rw = RarBitWriter::new();
+    for i in 0..20 {
+        rw.write_bits(if i == 16 { 1 } else { 0 }, 4);
+    }
+    rw.write_bits(0, 1);
+    let (rb, rlb) = rw.finish();
+    assert!(matches!(
+        rar5_decompress_lzss(&wrap_r5_blk(0xc0, &rb, rlb), 1, &lim),
+        Err(ArchiveError::CorruptData {
+            why: "RAR5 repeat without previous length",
+            ..
+        })
+    ));
+
+    // Symbols 16 (3-bit) and 17 (7-bit) after a prior length exercise both repeat arms.
+    let mut r17 = RarBitWriter::new();
+    for i in 0..20 {
+        r17.write_bits(if matches!(i, 0 | 16 | 17 | 18) { 2 } else { 0 }, 4);
+    }
+    for (v, b) in [(0b00, 2), (0b01, 2), (0, 3), (0b10, 2), (0, 7)] {
+        r17.write_bits(v, b);
+    }
+    let (r17b, r17lb) = r17.finish();
+    assert!(rar5_decompress_lzss(&wrap_r5_blk(0xc0, &r17b, r17lb), 1, &lim).is_err());
+}
+
+#[test]
+fn rar5_multiblock_table_reuse_and_early_stop() {
+    let lim = ArchiveLimits::default();
+    let mut mb = RarBitWriter::new();
+    for i in 0..20 {
+        mb.write_bits(if matches!(i, 0 | 1 | 18 | 19) { 2 } else { 0 }, 4);
+    }
+    for (v, b) in [
+        (0b11, 2),
+        (54, 7),
+        (0b01, 2),
+        (0b11, 2),
+        (127, 7),
+        (0b11, 2),
+        (127, 7),
+        (0b11, 2),
+        (77, 7),
+        (0, 1),
+    ] {
+        mb.write_bits(v, b);
+    }
+    let (mb1, mlb1) = mb.finish();
+    let mut b2w = RarBitWriter::new();
+    b2w.write_bits(0, 1);
+    let (mb2, mlb2) = b2w.finish();
+    let mut two_blk = wrap_r5_blk(0x80, &mb1, mlb1);
+    two_blk.extend_from_slice(&wrap_r5_blk(0x40, &mb2, mlb2));
+    assert_eq!(
+        rar5_decompress_lzss(&two_blk, 2, &lim),
+        Ok(vec![b'A', b'A'])
+    );
+    assert_eq!(rar5_decompress_lzss(&two_blk, 1, &lim), Ok(vec![b'A']));
+}
+
+#[test]
+fn rar5_missing_crc_and_zip64_sentinels_fail_closed() {
+    let lim = ArchiveLimits::default();
+    // RAR5 file missing CRC flag (fflags = 0, unp_size = 2) fails closed.
+    let mut hdr = Vec::new();
+    for v in [0_u64, 2, 0, 0, 0, 1] {
+        write_vint(v, &mut hdr);
+    }
+    hdr.push(b'a');
+    let mut total_uncomp = 0_u64;
+    let err = parse_rar5_file_entry(&hdr, 10, 0, 0, b"hi", &mut total_uncomp, &lim);
+    assert!(matches!(
+        err,
+        Err(ArchiveError::CorruptData {
+            why: "RAR5 file has neither CRC32 nor a supported hash",
+            ..
+        })
+    ));
+    let mut empty_hdr = Vec::new();
+    for v in [0_u64, 0, 0, 0, 0, 1] {
+        write_vint(v, &mut empty_hdr);
+    }
+    empty_hdr.push(b'e');
+    assert!(parse_rar5_file_entry(&empty_hdr, 10, 0, 0, b"", &mut total_uncomp, &lim).is_ok());
+
+    assert!(checked_zip_u32(u32::MAX as usize, "sentinel").is_err());
+    assert_eq!(
+        checked_zip_u32(u32::MAX as usize - 1, "ok"),
+        Ok(u32::MAX - 1)
+    );
+    let max_entries: Vec<ArchiveEntry> = (0..usize::from(u16::MAX))
+        .map(|i| ArchiveEntry::file(format!("f{i}"), Vec::new()))
+        .collect();
+    assert!(matches!(
+        zip_encode(&max_entries, ZipMethod::Stored),
+        Err(ArchiveError::CorruptData {
+            why: "ZIP entry count reaches ZIP64 sentinel",
+            ..
+        })
+    ));
+    let ok_entries = &max_entries[..usize::from(u16::MAX) - 1];
+    let encoded_max = zip_encode(ok_entries, ZipMethod::Stored);
+    assert!(encoded_max.is_ok());
+    if let Ok(bytes) = encoded_max {
+        let big_lim = ArchiveLimits {
+            max_entry_count: 70_000,
+            ..lim
+        };
+        assert_eq!(zip_decode(&bytes, &big_lim).map(|v| v.len()), Ok(65_534));
     }
 }

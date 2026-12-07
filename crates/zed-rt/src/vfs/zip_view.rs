@@ -18,7 +18,7 @@ use super::path::normalize_entry_path;
 use super::slice::VfsSlice;
 use super::zip_parse::{
     MAX_CD_BYTES, SIG_EOCD, SIG_LFH, ZipRecord, find_eocd, parse_central_directory, read_u16,
-    read_u32, zip_err,
+    read_u32, reject_overlapping_spans, zip_err,
 };
 
 /// Built-in container driver recognizing `.zip` / `.jar` / `.whl` archives.
@@ -94,6 +94,7 @@ impl ZipView {
             }
             entries.push(rec.meta.clone());
         }
+        reject_overlapping_spans(&mut records, eocd.cd_offset)?;
         Ok(Self {
             backing: slice,
             entries,
@@ -115,6 +116,12 @@ impl ZipView {
             .saturating_add(30)
             .saturating_add(name_len)
             .saturating_add(extra_len);
+        let data_end = data_offset.saturating_add(rec.meta.compressed_size);
+        if data_end > rec.max_data_end {
+            return Err(zip_err(
+                "local entry data overlaps next entry or central directory",
+            ));
+        }
         self.backing.subslice(data_offset, rec.meta.compressed_size)
     }
 
@@ -151,6 +158,23 @@ impl ZipView {
         }
         Ok(slice)
     }
+    fn lookup_file(&self, path: &str) -> Result<&ZipRecord, VfsError> {
+        let norm = normalize_entry_path(path)?;
+        let Some(&idx) = self.by_path.get(&norm) else {
+            return Err(VfsError::EntryNotFound { path: norm });
+        };
+        let rec = &self.records[idx];
+        if rec.meta.kind != VfsEntryKind::File {
+            return Err(VfsError::NotAFile { path: norm });
+        }
+        if rec.encrypted {
+            return Err(VfsError::UnsupportedMethod {
+                format: "zip",
+                method: "encrypted".to_owned(),
+            });
+        }
+        Ok(rec)
+    }
 }
 
 impl VfsMountedContainer for ZipView {
@@ -168,20 +192,7 @@ impl VfsMountedContainer for ZipView {
         hint: AccessHint,
         ctx: &VfsMountContext,
     ) -> Result<VfsSlice, VfsError> {
-        let norm = normalize_entry_path(path)?;
-        let Some(&idx) = self.by_path.get(&norm) else {
-            return Err(VfsError::EntryNotFound { path: norm });
-        };
-        let rec = &self.records[idx];
-        if rec.meta.kind != VfsEntryKind::File {
-            return Err(VfsError::NotAFile { path: norm });
-        }
-        if rec.encrypted {
-            return Err(VfsError::UnsupportedMethod {
-                format: "zip",
-                method: "encrypted".to_owned(),
-            });
-        }
+        let rec = self.lookup_file(path)?;
         let raw_slice = self.locate_entry_data(rec)?;
         if rec.method == 0 {
             if rec.meta.compressed_size != rec.meta.uncompressed_size {
@@ -189,6 +200,8 @@ impl VfsMountedContainer for ZipView {
                     "stored entry compressed/uncompressed length mismatch",
                 ));
             }
+            // Verify stored entry CRC-32 on every open in O(len) I/O and O(1) stack memory.
+            verify_stored_crc(rec, &raw_slice)?;
             ctx.tracker.record_zero_copy_slice();
             return Ok(raw_slice);
         }
@@ -200,6 +213,63 @@ impl VfsMountedContainer for ZipView {
         )?;
         self.materialize_compressed(rec, &raw_slice, plan, ctx)
     }
+
+    fn stream_entry(
+        &self,
+        path: &str,
+        ctx: &VfsMountContext,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), VfsError>,
+    ) -> Result<u64, VfsError> {
+        let rec = self.lookup_file(path)?;
+        let raw_slice = self.locate_entry_data(rec)?;
+        if rec.method == 0 {
+            if rec.meta.compressed_size != rec.meta.uncompressed_size {
+                return Err(zip_err(
+                    "stored entry compressed/uncompressed length mismatch",
+                ));
+            }
+            let emitted = stream_stored_with_crc(rec, &raw_slice, sink)?;
+            ctx.tracker.record_zero_copy_slice();
+            return Ok(emitted);
+        }
+        ctx.allowance
+            .check_declared_ratio(rec.meta.uncompressed_size, rec.meta.compressed_size)?;
+        let mut crc = Crc32Hasher::new();
+        let emitted = {
+            let mut tee = |chunk: &[u8]| -> Result<(), VfsError> {
+                crc.update(chunk);
+                sink(chunk)
+            };
+            decompress_with_method(rec, &raw_slice, ctx, &mut tee)?
+        };
+        verify_entry_integrity(rec, emitted, crc.finalize())?;
+        Ok(emitted)
+    }
+}
+
+fn verify_stored_crc(rec: &ZipRecord, raw: &VfsSlice) -> Result<(), VfsError> {
+    let mut noop = |_: &[u8]| Ok(());
+    let _ = stream_stored_with_crc(rec, raw, &mut noop)?;
+    Ok(())
+}
+
+fn stream_stored_with_crc(
+    rec: &ZipRecord,
+    raw: &VfsSlice,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), VfsError>,
+) -> Result<u64, VfsError> {
+    let mut buf = [0u8; 8 * 1024];
+    let mut crc = Crc32Hasher::new();
+    let mut pos = 0u64;
+    while pos < raw.len() {
+        let take = (raw.len() - pos).min(buf.len() as u64) as usize;
+        raw.read_exact_at(pos, &mut buf[..take])?;
+        crc.update(&buf[..take]);
+        sink(&buf[..take])?;
+        pos += take as u64;
+    }
+    verify_entry_integrity(rec, pos, crc.finalize())?;
+    Ok(pos)
 }
 
 fn check_declared_bound(next: u64, declared: u64, entry: &str) -> Result<(), VfsError> {
@@ -248,7 +318,16 @@ fn decompress_with_method(
         emitted = next;
         Ok(())
     };
-    dec.decompress_stream(compressed, &mut guarded_sink)?;
+    let cfg = ctx.allowance.config();
+    let rem = cfg
+        .max_total_inflated_bytes
+        .saturating_sub(ctx.allowance.total_inflated_bytes());
+    dec.decompress_stream_bounded(
+        compressed,
+        rem.min(declared),
+        cfg.max_compression_ratio,
+        &mut guarded_sink,
+    )?;
     Ok(emitted)
 }
 

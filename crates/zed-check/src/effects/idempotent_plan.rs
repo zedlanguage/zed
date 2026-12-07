@@ -70,40 +70,47 @@ pub enum LivePatchTierDecision {
     },
 }
 
-struct PrefixOpState {
+struct PrefixOpState<'a> {
     all_distinct_keys: bool,
+    first_op: &'a str,
     first_key: Option<u64>,
     first_arg: [u8; 32],
     multiple_distinct: bool,
 }
 
+fn port_of(port_op: &str) -> &str {
+    port_op.rsplit_once('.').map_or("", |(port, _)| port)
+}
+
 fn check_executed_prefix_idempotent(
     executed_writes: &[FrameWriteRecord],
 ) -> Result<(), RewindRejectReason> {
-    let mut op_state: FastHashMap<&str, PrefixOpState> = FastHashMap::default();
-    let mut seen_keys: FastHashMap<(&str, u64), [u8; 32]> = FastHashMap::default();
+    let mut op_state: FastHashMap<&str, PrefixOpState<'_>> = FastHashMap::default();
+    let mut seen_keys: FastHashMap<(&str, u64), (&str, [u8; 32])> = FastHashMap::default();
     for ew in executed_writes {
         if !ew.idempotent_write {
             return Err(RewindRejectReason::NonIdempotentWriteExecuted {
                 port_op: ew.port_op.clone(),
             });
         }
-        if let Some(st) = op_state.get_mut(ew.port_op.as_str()) {
+        let port = port_of(ew.port_op.as_str());
+        if let Some(st) = op_state.get_mut(port) {
             if st.all_distinct_keys
                 && ew.has_distinct_keys_proof
                 && let Some(k) = ew.key_id
             {
-                if let Some(&prev_arg) = seen_keys.get(&(ew.port_op.as_str(), k)) {
-                    if prev_arg != ew.arg_digest {
+                if let Some(&(prev_op, prev_arg)) = seen_keys.get(&(port, k)) {
+                    if prev_op != ew.port_op.as_str() || prev_arg != ew.arg_digest {
                         return Err(RewindRejectReason::NonIdempotentExecutedPrefix {
                             port_op: ew.port_op.clone(),
                         });
                     }
                 } else {
-                    seen_keys.insert((ew.port_op.as_str(), k), ew.arg_digest);
+                    seen_keys.insert((port, k), (ew.port_op.as_str(), ew.arg_digest));
                     st.multiple_distinct = true;
                 }
             } else if st.multiple_distinct
+                || st.first_op != ew.port_op.as_str()
                 || st.first_key != ew.key_id
                 || st.first_arg != ew.arg_digest
             {
@@ -114,12 +121,13 @@ fn check_executed_prefix_idempotent(
         } else {
             let dk = ew.has_distinct_keys_proof && ew.key_id.is_some();
             if dk && let Some(k) = ew.key_id {
-                seen_keys.insert((ew.port_op.as_str(), k), ew.arg_digest);
+                seen_keys.insert((port, k), (ew.port_op.as_str(), ew.arg_digest));
             }
             op_state.insert(
-                ew.port_op.as_str(),
+                port,
                 PrefixOpState {
                     all_distinct_keys: dk,
+                    first_op: ew.port_op.as_str(),
                     first_key: ew.key_id,
                     first_arg: ew.arg_digest,
                     multiple_distinct: false,
@@ -134,7 +142,7 @@ fn check_executed_prefix_idempotent(
 ///
 /// Promotes from Tier 3 -> Tier 2 **iff**:
 /// 1. `executed_writes` itself is composite-idempotent (single write, identical
-///    duplicates, distinct `port_op`s, or statically disjoint keys under
+///    duplicates, distinct ports, or statically disjoint keys under
 ///    `has_distinct_keys_proof`), AND
 /// 2. `new_version_writes[..executed_writes.len()]` matches `executed_writes`
 ///    as an **exact strict prefix** with identical `(port_op, arg_digest)` and

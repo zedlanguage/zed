@@ -23,6 +23,7 @@ pub(crate) struct ZipRecord {
     pub(crate) method: u16,
     pub(crate) crc32: u32,
     pub(crate) lfh_offset: u64,
+    pub(crate) max_data_end: u64,
     pub(crate) encrypted: bool,
 }
 
@@ -142,7 +143,8 @@ pub(crate) fn parse_central_directory(
         if next_pos > cd.len() {
             return Err(zip_err("central directory entry extends past EOF"));
         }
-        let raw_name = String::from_utf8_lossy(&cd[name_start..extra_start]).into_owned();
+        let raw_name = std::str::from_utf8(&cd[name_start..extra_start])
+            .map_err(|_| zip_err("non-UTF-8 entry name"))?;
         apply_zip64_extra(
             &cd[extra_start..extra_start + extra_len],
             &mut uncomp,
@@ -150,7 +152,7 @@ pub(crate) fn parse_central_directory(
             &mut lfh_off,
         )?;
         let is_dir = raw_name.ends_with('/');
-        let norm = normalize_vfs_path(&raw_name)?;
+        let norm = normalize_vfs_path(raw_name)?;
         if !norm.is_empty() {
             if records.len() >= max_entries {
                 return Err(VfsError::BudgetExceeded {
@@ -210,6 +212,7 @@ fn build_zip_record(
         method,
         crc32,
         lfh_offset,
+        max_data_end: 0,
         encrypted,
     }
 }
@@ -226,7 +229,7 @@ fn apply_zip64_extra(
         let len = usize::from(read_u16(extra, pos + 2));
         let data_start = pos + 4;
         if data_start + len > extra.len() {
-            break;
+            return Err(zip_err("truncated ZIP64 extra field"));
         }
         if tag == 0x0001 {
             let mut cur = data_start;
@@ -250,6 +253,46 @@ fn apply_zip64_extra(
         return Err(zip_err(
             "unresolved ZIP64 0xFFFFFFFF sentinel in extra field",
         ));
+    }
+    Ok(())
+}
+
+/// Rejects overlapping local-file-header spans or spans extending past `cd_offset`
+/// in `O(N log N)` time without extra I/O, and records each entry's strict upper
+/// bound (`next_lfh_offset` or `cd_offset`) for local-header validation on open.
+pub(crate) fn reject_overlapping_spans(
+    records: &mut [ZipRecord],
+    cd_offset: u64,
+) -> Result<(), VfsError> {
+    let mut spans: Vec<(u64, u64, usize)> = records
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            (
+                r.lfh_offset,
+                r.lfh_offset
+                    .saturating_add(30)
+                    .saturating_add(r.meta.compressed_size),
+                idx,
+            )
+        })
+        .collect();
+    spans.sort_unstable();
+    let mut prev_end = 0u64;
+    for (k, &(start, end, idx)) in spans.iter().enumerate() {
+        if start < prev_end {
+            return Err(zip_err("overlapping local entry data ranges"));
+        }
+        prev_end = end;
+        let next_start = if k + 1 < spans.len() {
+            spans[k + 1].0
+        } else {
+            cd_offset
+        };
+        records[idx].max_data_end = next_start;
+    }
+    if prev_end > cd_offset {
+        return Err(zip_err("local entry data overlaps central directory"));
     }
     Ok(())
 }

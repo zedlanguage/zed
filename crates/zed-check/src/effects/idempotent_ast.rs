@@ -1,16 +1,22 @@
 //! Iterative unit-level AST inference for `idempotentWrite` (`design/05-09 §2`).
 //!
-//! Recognizes `@idempotent`, `@foreign(idempotentWrite: true)`,
-//! `ResourceSpec::close`, built-in idempotent vs non-idempotent operations,
-//! shadowed local functions/methods, loop-enclosed writes, and memoized
-//! evaluation-order read-modify-write dependencies in strictly `O(|AST| + V + E)` time.
+//! Verifies `@idempotent` and `@foreign(idempotentWrite: true)` declarations in
+//! two linear passes, resolves calls and UFCS/overload sets fail-closed against
+//! verified `DefId` sets, tracks loop-enclosed and indexed-family writes, and
+//! detects read-modify-write dependencies and external-read argument
+//! non-determinism in strictly `O(|AST| + V + E)` time.
+//!
+//! Note: `ResourceSpec::close` resolution requires receiver type information
+//! unavailable in this untyped pass, so bare `close` calls fail closed unless
+//! resolved exclusively to verified `@idempotent` / `@foreign(idempotentWrite: true)`
+//! definitions.
 
 #![forbid(unsafe_code)]
 
 mod walk;
 
 use zed_ds::DenseMap;
-use zed_hash::FastHashSet;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
@@ -81,11 +87,8 @@ fn has_foreign_annot(annots: &[Annot], interner: &Interner) -> bool {
 
 #[derive(Default)]
 struct TopDeclSets {
-    declared_idempotent: FastHashSet<DefId>,
-    defined_with_body: FastHashSet<DefId>,
-    non_idemp_user_methods: FastHashSet<SymId>,
-    idemp_user_methods: FastHashSet<SymId>,
-    fn_entries: Vec<(DefId, Option<ExprId>, bool)>,
+    verified_idempotent: FastHashSet<DefId>,
+    fn_entries: Vec<(DefId, Option<ExprId>, bool, bool)>,
 }
 
 /// Runs strictly iterative `O(|AST| + V + E)` unit-level `idempotentWrite`
@@ -101,6 +104,7 @@ pub fn analyze_unit_idempotent_writes(
 ) -> DenseMap<DefId, IdempotentWriteSummary> {
     let mut sets = TopDeclSets::default();
     collect_top_decl_idempotency(ast, top_decls, resolved, interner, &mut sets);
+    let failed_declared = verify_declared_bodies(ast, resolved, effects, interner, &mut sets);
 
     let ctx = IdempBodyCtx {
         ast,
@@ -110,29 +114,74 @@ pub fn analyze_unit_idempotent_writes(
         interner,
     };
     let mut out = DenseMap::new();
-    for &(def_id, body_opt, is_decl_idemp) in &sets.fn_entries {
+    for &(def_id, body_opt, is_decl_idemp, _is_foreign) in &sets.fn_entries {
         let eff = effects.def_effects(def_id);
         let summary = if !eff.writes_external {
             IdempotentWriteSummary::pure()
-        } else if is_decl_idemp {
+        } else if let Some(failed) = failed_declared.get(&def_id) {
+            failed.clone()
+        } else if is_decl_idemp && sets.verified_idempotent.contains(&def_id) {
             IdempotentWriteSummary {
                 writes_external: true,
                 idempotent_write: true,
                 reason: IdempotencyReason::ExplicitIdempotentContract,
             }
         } else if let Some(body) = body_opt {
-            let inferred = analyze_body_ops(&ctx, body);
-            if !inferred.writes_external {
-                IdempotentWriteSummary::unknown_non_idempotent()
-            } else {
-                inferred
-            }
+            infer_non_empty_write_body(&ctx, body)
         } else {
             IdempotentWriteSummary::non_idempotent("<extern>")
         };
         out.insert(def_id, summary);
     }
     out
+}
+
+fn infer_non_empty_write_body(ctx: &IdempBodyCtx<'_>, body: ExprId) -> IdempotentWriteSummary {
+    let inferred = analyze_body_ops(ctx, body);
+    if !inferred.writes_external {
+        IdempotentWriteSummary::unknown_non_idempotent()
+    } else {
+        inferred
+    }
+}
+
+fn verify_declared_bodies(
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    effects: &EffectTable,
+    interner: &Interner,
+    sets: &mut TopDeclSets,
+) -> FastHashMap<DefId, IdempotentWriteSummary> {
+    let mut newly_verified = Vec::new();
+    let mut failed_declared = FastHashMap::default();
+    {
+        let ctx = IdempBodyCtx {
+            ast,
+            resolved,
+            effects,
+            sets,
+            interner,
+        };
+        for &(def_id, body_opt, is_decl_idemp, is_foreign) in &sets.fn_entries {
+            if !is_decl_idemp || is_foreign {
+                continue;
+            }
+            let Some(body) = body_opt else {
+                continue;
+            };
+            if !effects.def_effects(def_id).writes_external {
+                continue;
+            }
+            let inferred = infer_non_empty_write_body(&ctx, body);
+            if inferred.idempotent_write {
+                newly_verified.push(def_id);
+            } else {
+                failed_declared.insert(def_id, inferred);
+            }
+        }
+    }
+    sets.verified_idempotent.extend(newly_verified);
+    failed_declared
 }
 
 fn collect_top_decl_idempotency(
@@ -157,28 +206,15 @@ fn collect_top_decl_idempotency(
         else {
             continue;
         };
-        if is_idemp {
-            sets.declared_idempotent.insert(def_id);
-        }
         let body = match ast.decl(did) {
-            Some(Decl::Function { body, .. }) => Some(*body),
-            Some(Decl::Method { name, body, .. }) => {
-                if !is_foreign {
-                    if is_idemp {
-                        sets.idemp_user_methods.insert(*name);
-                    } else {
-                        sets.non_idemp_user_methods.insert(*name);
-                    }
-                }
-                Some(*body)
-            }
+            Some(Decl::Function { body, .. } | Decl::Method { body, .. }) => Some(*body),
             Some(Decl::Bind { value, .. }) => Some(*value),
             _ => None,
         };
-        if !is_foreign && body.is_some() {
-            sets.defined_with_body.insert(def_id);
+        if is_idemp && (is_foreign || body.is_none()) {
+            sets.verified_idempotent.insert(def_id);
         }
-        sets.fn_entries.push((def_id, body, is_idemp));
+        sets.fn_entries.push((def_id, body, is_idemp, is_foreign));
     }
 }
 
@@ -216,6 +252,29 @@ fn record_push_op(
     ops.push(node);
 }
 
+fn resolution_all_verified(ctx: &IdempBodyCtx<'_>, eid: ExprId) -> bool {
+    match ctx.resolved.expr_resolution(eid) {
+        Some(Resolution::Single(d)) => ctx.sets.verified_idempotent.contains(d),
+        Some(Resolution::Overload(os) | Resolution::Ufcs { candidates: os, .. }) => {
+            ctx.resolved.overload_set(*os).is_some_and(|view| {
+                !view.candidates.is_empty()
+                    && view
+                        .candidates
+                        .iter()
+                        .all(|d| ctx.sets.verified_idempotent.contains(d))
+            })
+        }
+        _ => false,
+    }
+}
+
+fn args_read_external(ctx: &IdempBodyCtx<'_>, args: &[CallArg]) -> bool {
+    args.iter().any(|a| {
+        a.value
+            .is_some_and(|v| ctx.effects.expr_effects(v).reads_external)
+    })
+}
+
 fn record_call_op(
     ctx: &IdempBodyCtx<'_>,
     call_eid: ExprId,
@@ -241,39 +300,9 @@ fn record_call_op(
         Some(Expr::Name(s)) => ctx.interner.resolve(*s).unwrap_or("call"),
         _ => "call",
     };
-    let (is_decl_idemp, is_local_body_fn) = match ctx.resolved.expr_resolution(callee) {
-        Some(Resolution::Single(d)) => (
-            ctx.sets.declared_idempotent.contains(d),
-            ctx.sets.defined_with_body.contains(d),
-        ),
-        Some(Resolution::Overload(os) | Resolution::Ufcs { candidates: os, .. }) => {
-            if let Some(view) = ctx.resolved.overload_set(*os) {
-                (
-                    !view.candidates.is_empty()
-                        && view
-                            .candidates
-                            .iter()
-                            .all(|d| ctx.sets.declared_idempotent.contains(d)),
-                    view.candidates
-                        .iter()
-                        .any(|d| ctx.sets.defined_with_body.contains(d)),
-                )
-            } else {
-                (false, false)
-            }
-        }
-        _ => (false, false),
-    };
-    let is_idemp = state.loop_depth == 0
-        && (is_decl_idemp
-            || (!is_local_body_fn
-                && is_builtin_idempotent_write_name(name)
-                && !is_known_non_idempotent_write_name(name)));
-    let mut node = if name == "close" && is_idemp {
-        EffectOpNode::resource_close(0, None, span)
-    } else {
-        EffectOpNode::write(name, 0, None, is_idemp, span)
-    };
+    let is_idemp = state.loop_depth == 0 && resolution_all_verified(ctx, callee);
+    let mut node = EffectOpNode::write(name, 0, None, is_idemp, span);
+    node.args_deterministic = !args_read_external(ctx, args);
     node.args_depend_on_prior_read = args
         .iter()
         .any(|a| a.value.is_some_and(|v| state.tainted_exprs.contains(&v)));
@@ -292,12 +321,8 @@ fn record_method_op(
         .unwrap_or_else(Span::synthetic);
     let eff = ctx.effects.expr_effects(site.call_eid);
     let mname = ctx.interner.resolve(site.method).unwrap_or("method");
-    let port_id = match ctx.ast.expr(site.receiver) {
-        Some(Expr::Name(s)) => u64::from(s.0),
-        _ => 0,
-    };
-    let shadowed_non_idemp = ctx.sets.non_idemp_user_methods.contains(&site.method);
-    let explicit_idemp = ctx.sets.idemp_user_methods.contains(&site.method) && !shadowed_non_idemp;
+    // §2.4: receiver variable names never prove port disjointness.
+    let port_id = 0;
     let dep_read = state.tainted_exprs.contains(&site.receiver)
         || site
             .args
@@ -321,14 +346,11 @@ fn record_method_op(
         return;
     }
 
-    let can_be_idemp = state.loop_depth == 0
-        && !shadowed_non_idemp
-        && (explicit_idemp || (!site.is_mut && is_builtin_idempotent_write_name(mname)));
-    let mut node = if mname == "close" && can_be_idemp {
-        EffectOpNode::resource_close(port_id, Some(port_id), span)
-    } else {
-        EffectOpNode::write(mname, port_id, None, can_be_idemp, span)
-    };
+    let can_be_idemp =
+        state.loop_depth == 0 && !site.is_mut && resolution_all_verified(ctx, site.call_eid);
+    let mut node = EffectOpNode::write(mname, port_id, None, can_be_idemp, span);
+    node.args_deterministic = !(ctx.effects.expr_effects(site.receiver).reads_external
+        || args_read_external(ctx, site.args));
     node.args_depend_on_prior_read = dep_read;
     ops.push(node);
 }

@@ -826,14 +826,23 @@ spec_par_bool_idemp() -> bool = (kv_put(1, 2) > 0) &&& (pure_add(1, 2) > 0);
     }
     if let Some(d) = close_dir_id {
         assert!(typed.def_writes_external(d));
-        assert!(typed.def_idempotent_write(d));
+        assert!(!typed.def_idempotent_write(d));
         assert_eq!(
             typed.def_idempotency_summary(d).reason,
-            IdempotencyReason::ResourceCloseDefault
+            IdempotencyReason::NonIdempotentWriteCall {
+                op_name: "close".to_owned(),
+            }
         );
     }
     if let Some(d) = close_meth_id {
-        assert!(typed.def_idempotent_write(d));
+        assert!(typed.def_writes_external(d));
+        assert!(!typed.def_idempotent_write(d));
+        assert_eq!(
+            typed.def_idempotency_summary(d).reason,
+            IdempotencyReason::NonIdempotentWriteCall {
+                op_name: "close".to_owned(),
+            }
+        );
     }
     if let Some(d) = rmw_id {
         assert!(typed.def_writes_external(d));

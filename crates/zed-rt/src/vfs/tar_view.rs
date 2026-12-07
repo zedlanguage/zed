@@ -71,10 +71,12 @@ impl TarView {
         let mut records: Vec<TarRecord> = Vec::new();
         let mut pending = TarPending::default();
         let mut hdr = [0u8; 512];
+        let mut saw_zero = false;
 
         while pos.saturating_add(TAR_BLOCK) <= slice.len() {
             slice.read_exact_at(pos, &mut hdr)?;
             if is_zero_block(&hdr) {
+                saw_zero = true;
                 break;
             }
             verify_tar_checksum(&hdr)?;
@@ -104,6 +106,14 @@ impl TarView {
                 &mut records,
             )?;
             pos = next_pos;
+        }
+        if !saw_zero && pos < slice.len() {
+            let tail_len = (slice.len() - pos) as usize;
+            let mut tail = [0u8; 512];
+            slice.read_exact_at(pos, &mut tail[..tail_len])?;
+            if tail[..tail_len].iter().any(|&b| b != 0) {
+                return Err(tar_err("truncated tar archive"));
+            }
         }
 
         records.sort_by(|a, b| a.meta.path.cmp(&b.meta.path));
@@ -149,7 +159,7 @@ fn process_tar_entry(
         b'L' => {
             pending.long_name = Some(read_gnu_long_name(slice, data_offset, size)?);
         }
-        b'x' | b'g' => {
+        b'x' => {
             let (p, sz) = read_pax_header(slice, data_offset, size)?;
             if p.is_some() {
                 pending.pax_path = p;
@@ -158,12 +168,13 @@ fn process_tar_entry(
                 pending.pax_size = sz;
             }
         }
+        b'g' => {
+            let _ = read_pax_header(slice, data_offset, size)?;
+        }
         b'0' | 0 | b'5' => {
-            let raw_name = pending
-                .pax_path
-                .take()
-                .or_else(|| pending.long_name.take())
-                .unwrap_or_else(|| extract_ustar_name(hdr));
+            let pax = pending.pax_path.take();
+            let long = pending.long_name.take();
+            let raw_name = pax.or(long).unwrap_or_else(|| extract_ustar_name(hdr));
             let norm = normalize_vfs_path(&raw_name)?;
             if !norm.is_empty() {
                 if records.len() >= max_entries {

@@ -797,6 +797,7 @@ fn edge_cases_gzip_tar_rar_multiblock_and_wrappers() -> TestRes {
     tar_ex.extend_from_slice(&symh);
     let mut uh = [0_u8; 512];
     uh[..4].copy_from_slice(b"u.tx");
+    uh[124..136].copy_from_slice(b"00000000002\0");
     uh[156] = b'0';
     uh[257..263].copy_from_slice(b"ustar\0");
     uh[345..348].copy_from_slice(b"pre");
@@ -806,7 +807,8 @@ fn edge_cases_gzip_tar_rar_multiblock_and_wrappers() -> TestRes {
     tar_ex.extend_from_slice(&[0_u8; 1024]);
     let td = tar_decode_raw(&tar_ex, &lim)?;
     assert_eq!(td[0].path, "gnu/long.txt");
-    assert_eq!(td[1].path, "gp/a.txt");
+    assert!(td.iter().any(|e| e.path == "pre/u.tx" && e.data == b"ok"));
+    assert!(!td.iter().any(|e| e.path == "gp/a.txt"));
 
     // RAR5 multi-block (>16 KiB) LZSS + RAR4 dir/errors + invalid magic.
     let big_rar = vec![ArchiveEntry::file(

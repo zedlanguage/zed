@@ -930,10 +930,21 @@ fn vfs_edges_truncation_fuzz_and_deep_error_branches() -> TestRes {
         Err(VfsError::CorruptContainer { format: "zip", .. })
     ));
 
-    // Preceding extra tag + truncated extra tag inside CDH
+    // Preceding extra tag + truncated ZIP64 extra tag inside CDH fails closed!
     let mut ext_zip = build_synthetic_zip("e.txt", 0, b"e", 1, None, false);
     let eocd_tail = ext_zip.split_off(ext_zip.len() - 22);
     let cd_s = 30 + 5 + 1;
+    let valid_extra: [u8; 6] = [0x55, 0x54, 0x02, 0x00, 0x00, 0x00];
+    let mut ok_ext = ext_zip.clone();
+    ok_ext[cd_s + 30..cd_s + 32].copy_from_slice(&(valid_extra.len() as u16).to_le_bytes());
+    ok_ext.extend_from_slice(&valid_extra);
+    let ok_cd_sz = (ok_ext.len() - cd_s) as u32;
+    let mut ok_eocd = eocd_tail.clone();
+    ok_eocd[12..16].copy_from_slice(&ok_cd_sz.to_le_bytes());
+    ok_ext.extend_from_slice(&ok_eocd);
+    let ez = ZipView::open(VfsSlice::from_bytes(ok_ext), 16)?;
+    assert_eq!(ez.list_entries().len(), 1);
+
     let custom_extra: [u8; 10] = [0x55, 0x54, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0xFF, 0x00];
     ext_zip[cd_s + 30..cd_s + 32].copy_from_slice(&(custom_extra.len() as u16).to_le_bytes());
     ext_zip.extend_from_slice(&custom_extra);
@@ -941,8 +952,10 @@ fn vfs_edges_truncation_fuzz_and_deep_error_branches() -> TestRes {
     let mut new_eocd = eocd_tail;
     new_eocd[12..16].copy_from_slice(&new_cd_sz.to_le_bytes());
     ext_zip.extend_from_slice(&new_eocd);
-    let ez = ZipView::open(VfsSlice::from_bytes(ext_zip), 16)?;
-    assert_eq!(ez.list_entries().len(), 1);
+    assert!(matches!(
+        ZipView::open(VfsSlice::from_bytes(ext_zip), 16),
+        Err(VfsError::CorruptContainer { format: "zip", .. })
+    ));
 
     // Corrupt DEFLATE during SpillTempFile -> fails closed & unlinks partial spill!
     let spill_ctx = VfsMountContext::new(

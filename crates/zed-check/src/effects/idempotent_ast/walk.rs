@@ -6,7 +6,9 @@
 use zed_hash::FastHashSet;
 use zed_intern::SymId;
 use zed_span::Span;
-use zed_syntax::ast::{BindTarget, Decl, Expr, ExprId, InitTarget, PushTarget, Stmt, StmtId};
+use zed_syntax::ast::{
+    BindTarget, BoundaryItem, Decl, Expr, ExprId, IndexKey, InitTarget, PushTarget, Stmt, StmtId,
+};
 
 use super::{IdempBodyCtx, MethodCallSite, record_call_op, record_method_op, record_push_op};
 use crate::effects::direct::is_primed_loop_push;
@@ -111,12 +113,17 @@ fn push_stmt_walk_items(ctx: &IdempBodyCtx<'_>, sid: StmtId, stack: &mut Vec<Wal
             stack.push(WalkItem::BindTaint(sid));
             stack.push(WalkItem::Enter(*value));
         }
-        Some(
-            Stmt::While(value)
-            | Stmt::Until(value)
-            | Stmt::Expr(value)
-            | Stmt::IndexedDef { value, .. },
-        ) => stack.push(WalkItem::Enter(*value)),
+        Some(Stmt::While(value) | Stmt::Until(value) | Stmt::Expr(value)) => {
+            stack.push(WalkItem::Enter(*value));
+        }
+        Some(Stmt::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => {
+            push_indexed_def_items(keys, *value, boundaries, stack);
+        }
         Some(Stmt::Return(vs)) => {
             for &v in vs.iter().rev() {
                 stack.push(WalkItem::Enter(v));
@@ -137,6 +144,14 @@ fn push_stmt_walk_items(ctx: &IdempBodyCtx<'_>, sid: StmtId, stack: &mut Vec<Wal
                 Some(Decl::Push { target, value }) => {
                     push_push_walk_items(ctx, target, *value, stack);
                 }
+                Some(Decl::IndexedDef {
+                    keys,
+                    value,
+                    boundaries,
+                    ..
+                }) => {
+                    push_indexed_def_items(keys, *value, boundaries, stack);
+                }
                 _ => {
                     let mut sub = Vec::new();
                     crate::effects::walk::push_stmt_body_exprs(ctx.ast, sid, &mut sub);
@@ -148,6 +163,34 @@ fn push_stmt_walk_items(ctx: &IdempBodyCtx<'_>, sid: StmtId, stack: &mut Vec<Wal
         }
         _ => {}
     }
+}
+
+fn push_index_key_expr(key: IndexKey, stack: &mut Vec<WalkItem>) {
+    let eid = match key {
+        IndexKey::Bound { iter, .. } => iter,
+        IndexKey::Expr { expr, .. } => expr,
+    };
+    stack.push(WalkItem::Enter(eid));
+}
+
+fn push_indexed_def_items(
+    keys: &[IndexKey],
+    value: ExprId,
+    boundaries: &[BoundaryItem],
+    stack: &mut Vec<WalkItem>,
+) {
+    stack.push(WalkItem::LeaveLoop);
+    stack.push(WalkItem::Enter(value));
+    for boundary in boundaries.iter().rev() {
+        stack.push(WalkItem::Enter(boundary.value));
+        for &key in boundary.keys.iter().rev() {
+            push_index_key_expr(key, stack);
+        }
+    }
+    for &key in keys.iter().rev() {
+        push_index_key_expr(key, stack);
+    }
+    stack.push(WalkItem::EnterLoop);
 }
 
 fn push_push_walk_items(

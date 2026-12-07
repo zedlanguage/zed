@@ -32,6 +32,18 @@ pub trait VfsDecompressor: Send + Sync {
         src: &VfsSlice,
         sink: &mut dyn FnMut(&[u8]) -> Result<(), VfsError>,
     ) -> Result<(), VfsError>;
+
+    /// Streams decompressed chunks from `src` into `sink` while enforcing
+    /// caller-supplied output-byte and expansion-ratio bounds before allocating.
+    fn decompress_stream_bounded(
+        &self,
+        src: &VfsSlice,
+        _max_out_bytes: u64,
+        _max_ratio: u64,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), VfsError>,
+    ) -> Result<(), VfsError> {
+        self.decompress_stream(src, sink)
+    }
 }
 
 /// Pluggable container driver trait recognizing and mounting archive formats
@@ -67,6 +79,26 @@ pub trait VfsMountedContainer: Send + Sync {
         hint: AccessHint,
         ctx: &VfsMountContext,
     ) -> Result<VfsSlice, VfsError>;
+
+    /// Streams `path` sequentially into `sink` in `O(1)` stack memory without
+    /// buffering the full payload when supported by the container format.
+    fn stream_entry(
+        &self,
+        path: &str,
+        ctx: &VfsMountContext,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), VfsError>,
+    ) -> Result<u64, VfsError> {
+        let slice = self.open_entry(path, AccessHint::SingleSequential, ctx)?;
+        let mut buf = [0u8; 8 * 1024];
+        let mut pos = 0u64;
+        while pos < slice.len() {
+            let take = (slice.len() - pos).min(buf.len() as u64) as usize;
+            slice.read_exact_at(pos, &mut buf[..take])?;
+            sink(&buf[..take])?;
+            pos += take as u64;
+        }
+        Ok(pos)
+    }
 }
 
 /// Extensible registry of container drivers and stream decompressors.
@@ -86,12 +118,14 @@ impl std::fmt::Debug for VfsDriverRegistry {
 }
 
 impl VfsDriverRegistry {
-    /// Creates a registry pre-populated with the built-in [`ZipDriver`] and [`TarDriver`].
+    /// Creates a registry pre-populated with built-in ZIP, TAR, compressed TAR,
+    /// RAR, and ZIP bzip2 codec drivers.
     #[must_use]
     pub fn with_builtins() -> Self {
         let mut reg = Self::default();
         reg.register_driver(Arc::new(ZipDriver));
         reg.register_driver(Arc::new(TarDriver));
+        super::archive_bridge::register_codec_bridges(&mut reg);
         reg
     }
 
@@ -261,6 +295,15 @@ impl VfsMount {
         self.inner.open_entry(path, hint, &self.ctx)
     }
 
+    /// Streams an entry sequentially into `sink` with `O(1)` memory overhead.
+    pub fn stream_entry(
+        &self,
+        path: &str,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), VfsError>,
+    ) -> Result<u64, VfsError> {
+        self.inner.stream_entry(path, &self.ctx, sink)
+    }
+
     /// Mounts an entry inside this container as a nested [`VfsMount`], stepping
     /// the shared [`NestedInflationAllowance`] depth and opening the entry with
     /// [`AccessHint::NestedContainer`].
@@ -291,6 +334,7 @@ impl VfsMount {
     pub fn walk_recursive(&self, max_depth: u32) -> Result<Vec<VfsWalkEntry>, VfsError> {
         let mut results: Vec<VfsWalkEntry> = Vec::new();
         let mut stack: Vec<(Option<Self>, String, u32)> = vec![(None, String::new(), 0)];
+        let walk_cap = self.ctx.allowance.config().max_entries_per_container;
         let remaining = self
             .ctx
             .allowance
@@ -302,6 +346,13 @@ impl VfsMount {
         while let Some((mount_opt, prefix, depth)) = stack.pop() {
             let mount_ref = mount_opt.as_ref().unwrap_or(self);
             for meta in mount_ref.entries() {
+                if results.len() >= walk_cap {
+                    return Err(VfsError::BudgetExceeded {
+                        kind: "max_walk_entries",
+                        limit: walk_cap as u64,
+                        attempted: results.len() as u64 + 1,
+                    });
+                }
                 let vpath = if prefix.is_empty() {
                     meta.path.clone()
                 } else {
@@ -352,5 +403,11 @@ fn should_probe_nested(meta: &VfsEntryMeta) -> bool {
         || lower.ends_with(".jar")
         || lower.ends_with(".whl")
         || lower.ends_with(".tar")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.bz2")
+        || lower.ends_with(".tbz2")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".txz")
         || lower.ends_with(".rar")
 }

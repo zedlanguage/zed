@@ -20,7 +20,7 @@ Current wave: Wave 19c (`9/10` Rings `R0`–`R8` 100% COMPLETE!! `62/75` macro g
   - **`R9-04c` (`Needs: R9-04`):** Dense, succinct, unambiguous LLM authoring prompt at `design/ZED_AUTHORING_PROMPT.md` (all syntax variants, complete semantics, drill-down `design/` links, linked from `design/README.md` & `README.md`, with compiled-example verification) queued immediately after `R9-04` + bootstrap verification.
 - **Off-DAG Cross-Review & Blitz-P0 Remediation:**
   - **`R6-R5-W1` (`96d04e552`) and ALL `4/4` Ring-`R7` Round-1 waves (`W1` `9cd3ca082`, `W2` Batch 48, `W3` `15b3b2c2a`, `W4` `69542bcba`) sealed & pushed** (ready for `R6` Round-6 & `R7` Round-2 confirmatory!).
-  - **`BLITZ-P0-T2` (`b22566a25`) & `BLITZ-P0-T5` (Batch 50: DBSP wave frontier, in-place PVec chunk tree, `RetireQueue` wiring, `BinCodec`, `port_net`/`port_proc`) sealed & pushed**; `BLITZ-P0-T4` (`[gate2-pass]`) verifying in Batch 51; `BLITZ-P0-T1`, `T3`, `T6`–`T14` running in parallel.
+  - **`BLITZ-P0-T2` (`b22566a25`), `BLITZ-P0-T5` (`842eb3269`), & `BLITZ-P0-T4` (Batch 51: VFS ZIP overlap/bzip2 budget security, TSV/archive codecs, `idempotentWrite` checker) sealed & pushed**; `BLITZ-P0-T1` + `BLITZ-P0-T7` (`[gate2-pass]`) verifying in Batch 52; `BLITZ-P0-T3`, `T6`, `T8`–`T16` running in parallel.
 
 ## How to read it
 

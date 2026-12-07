@@ -4,9 +4,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -15,6 +16,10 @@ use super::budget::{TempDirCap, VfsResourceTracker};
 use super::error::VfsError;
 
 const SPILL_BUF_CAPACITY: usize = 16 * 1024;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK_FLAG: i32 = 0o4000;
+#[cfg(not(target_os = "linux"))]
+const O_NONBLOCK_FLAG: i32 = 0x0004;
 type SpillSink<'a> = &'a mut (dyn FnMut(&[u8]) -> Result<(), VfsError> + 'a);
 type SpillProducer<'a> = dyn FnMut(SpillSink<'_>) -> Result<(), VfsError> + 'a;
 
@@ -55,6 +60,47 @@ impl TrackedFd {
                 return Err(VfsError::from_io(err));
             }
         };
+        Ok(Self::finish_open(file, &meta, path, tracker))
+    }
+
+    /// Opens `path` non-blocking, verifies that the opened descriptor refers to a
+    /// regular file whose resolved kernel fd path remains strictly beneath `root_canon`,
+    /// and rolls back the FD budget on any violation.
+    pub fn open_confined(
+        root_canon: &Path,
+        path: &Path,
+        tracker: &VfsResourceTracker,
+        max_open_fds: u64,
+    ) -> Result<Arc<Self>, VfsError> {
+        tracker.try_reserve_fd(max_open_fds)?;
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK_FLAG)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(err) => {
+                tracker.rollback_fd_reservation();
+                return Err(VfsError::from_io(err));
+            }
+        };
+        let meta = match verify_confined_file(&file, root_canon, path) {
+            Ok(m) => m,
+            Err(err) => {
+                drop(file);
+                tracker.record_fd_close();
+                return Err(err);
+            }
+        };
+        Ok(Self::finish_open(file, &meta, path, tracker))
+    }
+
+    fn finish_open(
+        file: File,
+        meta: &Metadata,
+        path: &Path,
+        tracker: &VfsResourceTracker,
+    ) -> Arc<Self> {
         let len = meta.len();
         let mut h = blake3::Hasher::new();
         h.update(b"zed.vfs.fd.v1");
@@ -64,13 +110,13 @@ impl TrackedFd {
         h.update(&meta.ino().to_le_bytes());
         h.update(&meta.mtime().to_le_bytes());
         h.update(&meta.mtime_nsec().to_le_bytes());
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             file: RwLock::new(Some(file)),
             closed: AtomicBool::new(false),
             len,
             content_id: *h.finalize().as_bytes(),
             tracker: tracker.clone(),
-        }))
+        })
     }
 
     /// Returns total byte length of the underlying OS file.
@@ -197,17 +243,11 @@ impl TrackedSpillFd {
         producer: &mut SpillProducer<'_>,
     ) -> Result<Arc<Self>, VfsError> {
         tracker.try_reserve_fd(max_open_fds)?;
-        let spill_path = cap.next_spill_path();
-        let file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&spill_path)
-        {
-            Ok(f) => f,
+        let (file, spill_path) = match create_spill_file(cap) {
+            Ok(pair) => pair,
             Err(err) => {
                 tracker.rollback_fd_reservation();
-                return Err(VfsError::from_io(err));
+                return Err(err);
             }
         };
 
@@ -351,4 +391,43 @@ impl Drop for TrackedSpillFd {
     fn drop(&mut self) {
         let _ = self.close_once();
     }
+}
+
+fn verify_confined_file(file: &File, root_canon: &Path, path: &Path) -> Result<Metadata, VfsError> {
+    let meta = file.metadata().map_err(VfsError::from_io)?;
+    if !meta.file_type().is_file() {
+        return Err(VfsError::UnsafePath {
+            path: path.display().to_string(),
+            reason: "not a regular file".to_owned(),
+        });
+    }
+    let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let resolved = std::fs::read_link(&fd_link).map_err(VfsError::from_io)?;
+    if !resolved.starts_with(root_canon) {
+        return Err(VfsError::UnsafePath {
+            path: path.display().to_string(),
+            reason: "opened file escapes mounted root".to_owned(),
+        });
+    }
+    Ok(meta)
+}
+
+fn create_spill_file(cap: &TempDirCap) -> Result<(File, PathBuf), VfsError> {
+    for attempt in 0..8 {
+        let spill_path = cap.next_spill_path();
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&spill_path)
+        {
+            Ok(f) => return Ok((f, spill_path)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 7 => {}
+            Err(err) => return Err(VfsError::from_io(err)),
+        }
+    }
+    Err(VfsError::Io {
+        detail: "spill file creation retries exhausted".to_owned(),
+    })
 }

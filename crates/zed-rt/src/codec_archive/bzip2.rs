@@ -349,19 +349,19 @@ pub(super) fn inverse_bwt_and_rle1(
         .max_uncompressed_bytes
         .saturating_sub(out.len() as u64);
     let mut block_out = Vec::with_capacity(n.min(rem_cap.min(65_536) as usize));
-    let (mut idx, mut r_idx, mut r_cnt) =
-        (tt[orig_ptr] as usize, 0_usize, usize::from(BZ2_RNUMS[0]));
+    let (mut idx, mut r_idx, mut r_cnt) = (tt[orig_ptr] as usize, 0_usize, 0_usize);
     let (mut prev_b, mut run_len, mut expect_rep) = (0_u8, 0_u8, false);
     for _ in 0..n {
         let mut ch = bwt[idx];
         idx = tt[idx] as usize;
         if randomized {
+            if r_cnt == 0 {
+                r_cnt = usize::from(BZ2_RNUMS[r_idx]);
+                r_idx = (r_idx + 1) & 511;
+            }
+            r_cnt = r_cnt.saturating_sub(1);
             if r_cnt == 1 {
                 ch ^= 1;
-                r_idx = (r_idx + 1) & 511;
-                r_cnt = usize::from(BZ2_RNUMS[r_idx]);
-            } else {
-                r_cnt -= 1;
             }
         }
         if expect_rep {

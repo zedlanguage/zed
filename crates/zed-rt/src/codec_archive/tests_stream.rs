@@ -11,7 +11,7 @@ use super::bzip2::{
 };
 use super::bzip2_enc::bzip2_encode;
 use super::crc::{
-    CRC32_BZIP2_TABLE, CRC32_IEEE_TABLE, CRC64_XZ_TABLE, crc32_ieee, crc64_xz,
+    CRC32_BZIP2_TABLE, CRC32_IEEE_TABLE, CRC64_XZ_TABLE, crc32_bzip2, crc32_ieee, crc64_xz,
     make_crc32_bzip2_table, make_crc32_ieee_table, make_crc64_xz_table, sha256,
 };
 use super::deflate::{BitReader, HuffTable, inflate_raw};
@@ -122,7 +122,7 @@ fn bzip2_internal_truncation_and_randomized_paths() {
     assert!(inverse_bwt_and_rle1(&[], 0, false, 1, &mut out, &lim).is_ok());
     assert!(inverse_bwt_and_rle1(b"ab", 5, false, 2, &mut out, &lim).is_err());
     assert!(inverse_bwt_and_rle1(b"xxxx", 0, false, 4, &mut out, &lim).is_err());
-    assert!(inverse_bwt_and_rle1(&vec![b'x'; 700], 0, true, 700, &mut out, &lim).is_ok());
+    verify_bzip2_randomized_kat(&lim);
     assert!(bzip2_decode(&[], &lim).is_err());
     assert!(bzip2_decode(b"BZh9short", &lim).is_err());
     assert!(bzip2_decode(b"BZh000000000000", &lim).is_err());
@@ -150,6 +150,43 @@ fn bzip2_internal_truncation_and_randomized_paths() {
         0, 0x80, 0, 0x20, 0,
     ];
     assert!(bzip2_decode(&bad_grp, &lim).is_err());
+}
+
+fn verify_bzip2_randomized_kat(lim: &ArchiveLimits) {
+    let orig_rand: Vec<u8> = (0..1400_usize).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let mut pre_flipped = orig_rand.clone();
+    pre_flipped[617] ^= 1;
+    pre_flipped[1337] ^= 1;
+    let mut enc_rand = bzip2_encode(&pre_flipped);
+    let expected_crc = crc32_bzip2(&orig_rand);
+    enc_rand[10..14].copy_from_slice(&expected_crc.to_be_bytes());
+    enc_rand[14] |= 0x80;
+    let total_bits = enc_rand.len() * 8;
+    let mut patched = false;
+    for bit_off in 120..total_bits.saturating_sub(80) {
+        let mut window = 0_u64;
+        for b in 0..48 {
+            let p = bit_off + b;
+            let bit = (enc_rand[p >> 3] >> (7 - (p & 7))) & 1;
+            window = (window << 1) | u64::from(bit);
+        }
+        if window == 0x1772_4538_5090 {
+            for b in 0..32 {
+                let p = bit_off + 48 + b;
+                let want = ((expected_crc >> (31 - b)) & 1) as u8;
+                let mask = 1_u8 << (7 - (p & 7));
+                if want == 1 {
+                    enc_rand[p >> 3] |= mask;
+                } else {
+                    enc_rand[p >> 3] &= !mask;
+                }
+            }
+            patched = true;
+            break;
+        }
+    }
+    assert!(patched, "failed to locate bzip2 stream-end magic");
+    assert_eq!(bzip2_decode(&enc_rand, lim), Ok(orig_rand));
 }
 
 fn make_xz(

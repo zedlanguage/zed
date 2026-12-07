@@ -121,7 +121,7 @@ fn unpack_rar5_payload(
     Ok(unpacked)
 }
 
-fn parse_rar5_file_entry(
+pub(super) fn parse_rar5_file_entry(
     hdr: &[u8],
     total_in: u64,
     mut hpos: usize,
@@ -144,6 +144,12 @@ fn parse_rar5_file_entry(
     } else {
         None
     };
+    if expected_fcrc.is_none() && (fflags & 1) == 0 && unp_size > 0 {
+        return Err(rar_corrupt(
+            hpos,
+            "RAR5 file has neither CRC32 nor a supported hash",
+        ));
+    }
     let method = ((read_vint(hdr, &mut hpos)? >> 7) & 7) as u32;
     let _host_os = read_vint(hdr, &mut hpos)?;
     let name_len = read_vint(hdr, &mut hpos)? as usize;

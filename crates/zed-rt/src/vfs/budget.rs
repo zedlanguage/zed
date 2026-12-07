@@ -413,8 +413,9 @@ impl TempDirCap {
 
     pub(crate) fn next_spill_path(&self) -> PathBuf {
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
-        self.dir
-            .join(format!("zed-vfs-spill-{}-{n}.tmp", std::process::id()))
+        let id = Arc::as_ptr(&self.seq).addr();
+        let pid = std::process::id();
+        self.dir.join(format!("zed-vfs-spill-{pid}-{id:x}-{n}.tmp"))
     }
 }
 

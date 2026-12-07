@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod archive_bridge;
 pub mod budget;
 pub mod cache;
 pub mod container;

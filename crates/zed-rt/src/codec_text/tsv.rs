@@ -3,14 +3,15 @@
 
 #![forbid(unsafe_code)]
 
-use crate::codec_text::csv::{
-    CsvConfig, CsvHeaderSchema, CsvRow, CsvStreamDecoder, encode_csv_row,
-};
+mod encode;
+
+use crate::codec_text::csv::{CsvConfig, CsvHeaderSchema, CsvRow, CsvStreamDecoder};
 use crate::codec_text::lines::{LinesSliceIter, TextSlice, decode_lines_slice};
-use crate::codec_text::{
-    NewlineMode, PosTracker, TextCodecError, TextPosition, check_text_budget, rows_to_heap,
-};
+use crate::codec_text::{NewlineMode, PosTracker, TextCodecError, TextPosition, rows_to_heap};
 use crate::{heap::RtHeap, owned::OwnedWord};
+
+use self::encode::{DecodeBudget, FIELD_OVERHEAD};
+pub use self::encode::{encode_tsv, encode_tsv_row, encode_tsv_with_header};
 
 /// Decoded TSV record (identical layout to [`CsvRow`]).
 pub type TsvRow = CsvRow;
@@ -72,7 +73,7 @@ impl TsvConfig {
         }
         Ok(())
     }
-    const fn quoted_csv_cfg(&self) -> CsvConfig {
+    pub(super) const fn quoted_csv_cfg(&self) -> CsvConfig {
         CsvConfig {
             separator: '\t',
             quote: '"',
@@ -89,7 +90,7 @@ impl Default for TsvConfig {
     }
 }
 
-const fn cfg_err(why: &'static str) -> TextCodecError {
+pub(super) const fn cfg_err(why: &'static str) -> TextCodecError {
     TextCodecError::InvalidConfig { layer: "tsv", why }
 }
 const fn malformed(pos: TextPosition, why: &'static str) -> TextCodecError {
@@ -121,95 +122,12 @@ const fn row_pos(row: &TsvRow) -> TextPosition {
     }
 }
 
-fn remap_csv_err(err: TextCodecError) -> TextCodecError {
+pub(super) fn remap_csv_err(err: TextCodecError) -> TextCodecError {
     match err {
         TextCodecError::MalformedCsv { pos, why, .. } => malformed(pos, why),
         TextCodecError::BudgetExceeded { pos, requested, .. } => budget_err(pos, requested),
         other => other,
     }
-}
-
-/// Encodes one TSV record (`f.len() >= 1`) into `out`.
-pub fn encode_tsv_row(f: &[&str], cfg: &TsvConfig, out: &mut String) -> Result<(), TextCodecError> {
-    cfg.validate()?;
-    if f.is_empty() {
-        return Err(cfg_err("TSV record must contain at least one field"));
-    }
-    if cfg.mode == TsvMode::QuotedRfc4180 {
-        return encode_csv_row(f, &cfg.quoted_csv_cfg(), out).map_err(remap_csv_err);
-    }
-    if cfg.mode == TsvMode::IanaStrict {
-        let mut off = 0u64;
-        for (idx, &fld) in f.iter().enumerate() {
-            for (col, ch) in fld.chars().enumerate() {
-                if matches!(ch, '\t' | '\n' | '\r') {
-                    let pos = TextPosition {
-                        byte_offset: off,
-                        line: idx as u64 + 1,
-                        col: col as u64 + 1,
-                    };
-                    return Err(TextCodecError::BadEncoding {
-                        pos,
-                        layer: "tsv",
-                        why: "TSV strict mode forbids tab, CR, or LF (#tsvForbiddenChar)",
-                    });
-                }
-                off = off.saturating_add(ch.len_utf8() as u64);
-            }
-            off = off.saturating_add(1);
-        }
-    }
-    for (idx, &field) in f.iter().enumerate() {
-        if idx > 0 {
-            out.push('\t');
-        }
-        if cfg.mode == TsvMode::IanaEscaped {
-            for ch in field.chars() {
-                match ch {
-                    '\t' => out.push_str("\\t"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\\' => out.push_str("\\\\"),
-                    _ => out.push(ch),
-                }
-            }
-        } else {
-            out.push_str(field);
-        }
-    }
-    out.push_str(cfg.newline.as_str());
-    Ok(())
-}
-
-/// Encodes a slice of TSV records under `cfg`.
-pub fn encode_tsv(
-    rows: &[&[&str]],
-    cfg: &TsvConfig,
-    out: &mut String,
-) -> Result<(), TextCodecError> {
-    cfg.validate()?;
-    for row in rows {
-        encode_tsv_row(row, cfg, out)?;
-    }
-    Ok(())
-}
-
-/// Encodes a header row followed by data rows, checking every row matches header arity.
-pub fn encode_tsv_with_header(
-    schema: &CsvHeaderSchema<'_>,
-    rows: &[&[&str]],
-    cfg: &TsvConfig,
-    out: &mut String,
-) -> Result<(), TextCodecError> {
-    cfg.validate()?;
-    encode_tsv_row(schema.expected_names, cfg, out)?;
-    for row in rows {
-        if row.len() != schema.expected_names.len() {
-            return Err(cfg_err("TSV data row arity does not match header schema"));
-        }
-        encode_tsv_row(row, cfg, out)?;
-    }
-    Ok(())
 }
 
 /// Decodes whole-buffer TSV text via [`TsvStreamDecoder`].
@@ -273,8 +191,11 @@ pub fn decode_tsv_with_headers(
 
 /// Returns a zero-allocation borrowed iterator over IANA-strict TSV row slices (`0 -> 0 B`).
 #[must_use]
-pub const fn decode_tsv_strict_slice(input: &str, base_offset: u64) -> LinesSliceIter<'_> {
-    decode_lines_slice(input, base_offset)
+pub fn decode_tsv_strict_slice(input: &str, base_offset: u64) -> LinesSliceIter<'_> {
+    match input.strip_prefix('\u{FEFF}') {
+        Some(rest) => decode_lines_slice(rest, base_offset.saturating_add(3)),
+        None => decode_lines_slice(input, base_offset),
+    }
 }
 
 /// Returns a zero-allocation iterator over tab-delimited fields in a strict TSV row slice.
@@ -302,6 +223,7 @@ pub struct TsvStreamDecoder {
     cur_field: String,
     cur_fields: Vec<String>,
     record_bytes: usize,
+    budget: DecodeBudget,
     at_stream_start: bool,
     failed: bool,
 }
@@ -325,6 +247,7 @@ impl TsvStreamDecoder {
             cur_field: String::new(),
             cur_fields: Vec::new(),
             record_bytes: 0,
+            budget: DecodeBudget::default(),
             at_stream_start: true,
             failed: false,
         })
@@ -369,14 +292,44 @@ impl TsvStreamDecoder {
     ) -> Result<usize, TextCodecError> {
         self.check_latched()?;
         let chunk = self.strip_leading_bom(chunk);
-        if let Some(csv) = &mut self.quoted {
-            return csv
-                .push_chunk(chunk, heap, out)
-                .map_err(|e| self.latch(remap_csv_err(e)));
+        if self.quoted.is_some() {
+            return self.push_quoted_chunked(chunk, heap, out);
         }
         let before = out.len();
         for ch in chunk.chars() {
             self.step_linear(ch, heap, out).map_err(|e| self.latch(e))?;
+        }
+        Ok(out.len() - before)
+    }
+
+    fn push_quoted_chunked(
+        &mut self,
+        chunk: &str,
+        heap: Option<&RtHeap>,
+        out: &mut Vec<TsvRow>,
+    ) -> Result<usize, TextCodecError> {
+        let before = out.len();
+        let mut rest = chunk;
+        while !rest.is_empty() {
+            let split = utf8_chunk_split(rest, 4096);
+            let (part, tail) = rest.split_at(split);
+            let row_start = out.len();
+            if let Some(csv) = &mut self.quoted {
+                csv.push_chunk(part, heap, out)
+                    .map_err(|e| self.latch(remap_csv_err(e)))?;
+            }
+            for row in &out[row_start..] {
+                let bytes: usize = row
+                    .fields
+                    .iter()
+                    .map(|f| f.len().saturating_add(FIELD_OVERHEAD))
+                    .sum();
+                if let Err(err) = self.budget.charge(heap, bytes, row_pos(row), "tsv") {
+                    out.truncate(before);
+                    return Err(self.latch(err));
+                }
+            }
+            rest = tail;
         }
         Ok(out.len() - before)
     }
@@ -390,7 +343,7 @@ impl TsvStreamDecoder {
         match self.state {
             LinearState::RecordStart => Ok(0),
             LinearState::InField => {
-                self.finish_field(self.pos.current())
+                self.finish_field(self.pos.current(), None)
                     .map_err(|e| self.latch(e))?;
                 self.emit_row(out);
                 Ok(1)
@@ -432,10 +385,10 @@ impl TsvStreamDecoder {
             if self.cfg.mode == TsvMode::IanaEscaped && ch == '\\' {
                 self.state = LinearState::InEscape(ch_pos);
             } else if ch == '\t' {
-                self.finish_field(ch_pos)?;
+                self.finish_field(ch_pos, heap)?;
                 self.state = LinearState::InField;
             } else if ch == '\r' || ch == '\n' {
-                self.finish_field(ch_pos)?;
+                self.finish_field(ch_pos, heap)?;
                 self.emit_row(out);
                 self.swallow_lf = ch == '\r';
             } else {
@@ -457,16 +410,21 @@ impl TsvStreamDecoder {
         if next > self.cfg.max_record_bytes {
             return Err(budget_err(pos, next));
         }
-        check_text_budget(heap, next, pos, "tsv")?;
+        self.budget.charge(heap, ch.len_utf8(), pos, "tsv")?;
         self.record_bytes = next;
         self.cur_field.push(ch);
         Ok(())
     }
 
-    fn finish_field(&mut self, pos: TextPosition) -> Result<(), TextCodecError> {
+    fn finish_field(
+        &mut self,
+        pos: TextPosition,
+        heap: Option<&RtHeap>,
+    ) -> Result<(), TextCodecError> {
         if self.cur_fields.len() >= self.cfg.max_fields {
             return Err(budget_err(pos, self.cur_fields.len().saturating_add(1)));
         }
+        self.budget.charge(heap, FIELD_OVERHEAD, pos, "tsv")?;
         self.cur_fields.push(std::mem::take(&mut self.cur_field));
         Ok(())
     }
@@ -492,4 +450,15 @@ pub fn decode_tsv_heap(
     let mut rows = Vec::new();
     decode_tsv(input, cfg, base_offset, Some(heap), &mut rows)?;
     rows_to_heap(heap, &rows, base_offset, "tsv")
+}
+
+fn utf8_chunk_split(s: &str, max_bytes: usize) -> usize {
+    if s.len() <= max_bytes {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
 }

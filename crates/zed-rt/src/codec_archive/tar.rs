@@ -153,13 +153,10 @@ pub(super) fn resolve_tar_name(
     at: u64,
     pax_path: &mut Option<String>,
     gnu_long_name: &mut Option<String>,
-    global_pax_path: Option<&str>,
 ) -> Result<String, ArchiveError> {
-    if let Some(p) = pax_path.take().or_else(|| gnu_long_name.take()) {
+    let (pax, long) = (pax_path.take(), gnu_long_name.take());
+    if let Some(p) = pax.or(long) {
         return Ok(p);
-    }
-    if let Some(gp) = global_pax_path {
-        return Ok(gp.to_owned());
     }
     let name = read_cstr(&hdr[0..100], at)?;
     let prefix = if &hdr[257..262] == b"ustar" {
@@ -209,16 +206,11 @@ fn resolve_tar_size(
     at: u64,
     typeflag: u8,
     pax_size: Option<u64>,
-    global_size: Option<u64>,
 ) -> Result<u64, ArchiveError> {
     let override_size = if matches!(typeflag, b'L' | b'x' | b'g') {
         None
     } else {
-        pax_size.or(if matches!(typeflag, b'0' | 0) {
-            global_size
-        } else {
-            None
-        })
+        pax_size
     };
     match override_size {
         Some(v) => Ok(v),
@@ -267,7 +259,6 @@ pub fn tar_decode_raw(
 ) -> Result<Vec<ArchiveEntry>, ArchiveError> {
     let (mut pos, mut entries, mut total_uncomp) = (0_usize, Vec::new(), 0_u64);
     let (mut gnu_long, mut pax_path, mut pax_size) = (None, None, None);
-    let (mut global_path, mut global_size) = (None, None);
     let mut saw_eof = false;
     while pos + BLOCK_SIZE <= data.len() {
         let mut hdr = [0_u8; BLOCK_SIZE];
@@ -278,7 +269,7 @@ pub fn tar_decode_raw(
         }
         verify_tar_checksum(&hdr, pos as u64)?;
         let typeflag = hdr[156];
-        let eff_size = resolve_tar_size(&hdr, pos as u64, typeflag, pax_size, global_size)?;
+        let eff_size = resolve_tar_size(&hdr, pos as u64, typeflag, pax_size)?;
         let data_start = pos + BLOCK_SIZE;
         let (payload, next_pos) = slice_tar_payload(data, data_start, eff_size, limits)?;
         pos = next_pos;
@@ -292,23 +283,18 @@ pub fn tar_decode_raw(
                 continue;
             }
             b'g' => {
+                let (mut ignored_path, mut ignored_size) = (None, None);
                 parse_pax_records(
                     payload,
                     data_start as u64,
-                    &mut global_path,
-                    &mut global_size,
+                    &mut ignored_path,
+                    &mut ignored_size,
                 )?;
                 continue;
             }
             _ => {}
         }
-        let raw_name = resolve_tar_name(
-            &hdr,
-            data_start as u64,
-            &mut pax_path,
-            &mut gnu_long,
-            global_path.as_deref(),
-        )?;
+        let raw_name = resolve_tar_name(&hdr, data_start as u64, &mut pax_path, &mut gnu_long)?;
         pax_size = None;
         push_tar_entry(
             &raw_name,
