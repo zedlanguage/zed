@@ -80,11 +80,12 @@ The following 37 ASCII words are reserved outright and **MUST NOT** be used as i
 
 ### 3.3 Position-Sensitive Words (Not Reserved Outright)
 
-Five words have specialized syntactic roles only in specific grammatical positions and remain ordinary identifiers everywhere else:
+Six words have specialized syntactic roles only in specific grammatical positions and remain ordinary identifiers everywhere else:
 
 | Word | Special Syntactic Position | Elsewhere |
 |---|---|---|
 | `where` | `for` filter head, `match` arm guard, `law` clause, `TypeWhere` refinement | Ordinary identifier (e.g. `xs.where(p)`) |
+| `then` | Directly after an `if` condition to introduce brace-less expression-`if` (`if cond then expr1 else expr2`) | Ordinary identifier (e.g. `outer.then(inner)`) |
 | `carryForward` | Only after `with` at the end of an `initial` statement (`initial x = 0 with carryForward;`) | Ordinary identifier |
 | `tree`, `compensated` | Only directly after the binary operator of `><` (`ReducePolicy`) | Ordinary identifiers |
 | `sep` | Only inside `grammar { ... }` blocks (`p sep q`) | Ordinary identifier |

@@ -93,7 +93,14 @@ Zed permits **no user-defined operators** and **no custom precedence** (`P13(1)`
 
 ### 3.1 Keyword-Led Primaries and Block vs. Display Classification
 
-`if`, `match`, `for`, `loop`, and `{ ... }` are complete at their closing `}` (`if c { a } else { b } + 1` adds `1` to the conditional's result).
+`if`, `match`, `for`, `loop`, and `{ ... }` are keyword- or brace-led primaries. Block-form `if`, `match`, `for`, `loop`, and `{ ... }` are complete at their closing `}` (`if c { a } else { b } + 1` adds `1` to the conditional's result).
+
+**Two Symmetric Forms of `if` (Normative):**
+1. **Block form:** `if cond { ... } else { ... }` (plus chained `else if cond2 { ... }`, and one-armed `if cond { ... };` in statement position when the body performs effects or loop next-state updates). Single-expression braced branches `if cond { expr1 } else { expr2 }` remain valid.
+2. **Expression form (brace-less):** `if cond then expr1 else expr2` (plus chained `else if cond2 then expr2 else expr3`), where `then` is a position-sensitive keyword (`§3.3` of [II.1](./01-lexical-structure.md)). Semantics are identical to `if cond { expr1 } else { expr2 }` (Form 1/Form 3 union-of-return-types typing, narrowing, and dead-branch exclusion).
+   - **Strict symmetry (fail-closed):** Either **both** branches (and every branch of an `else if` chain) are blocks, or **both** are single non-block expressions. Mixing forms (`if cond then e1 else { ... }`, `if cond { e1 } else e2`, `if cond then { x = 1; x } else e2`, `if cond then e1 else if cond2 { ... } else { ... }`) is rejected fail-closed (`E_MIXED_IF_BRANCH_FORM`) with verified repairs.
+   - **Mandatory `else`:** Expression-form `if` **MUST** include `else expr2` (`E_IF_THEN_MISSING_ELSE` if omitted).
+   - **Precedence & disambiguation:** `cond` is `head(Expr12)`, and each expression branch parses as non-block `Or` (below `ElseTail`). Consequently `if c then a + b else c + d`, right-nested `if c1 then if c2 then a else b else c`, and outer error handling `if c then f() else g() else #err -> 0` parse unambiguously with zero dangling-`else` conflict; an error-fallback inside a branch is parenthesized (`if c then (f() else #err -> 0) else 1`). Display literals (`{ a: 1 }`, `{}`) remain valid expressions inside expression-`if`.
 
 **Brace Classification (Normative):**
 1. **Body position** — directly after a function/method signature, `if` condition, `if`'s `else`, `else #atom ->`, `loop`, `for`, a `match` arm's `->`, or a lambda's `->`: braces **ALWAYS** parse as `Block`. Writing a display `{ 1, 2 }` or a bare lambda `{ k -> v }` in body position parses via the diagnostic recovery arm of `Block` and is **rejected post-parse** with verified repairs (`({ 1, 2 })` for display, `{ (k -> v) }` for a block returning a lambda).
@@ -104,7 +111,7 @@ Zed permits **no user-defined operators** and **no custom precedence** (`P13(1)`
 
 ### 3.2 Expression Annotations (`AnnotExpr`)
 
-An expression annotation (`@timeout(d) fetch(u)`, `@approx(relErr: 1e-4) f(x)`, `@memoizationArena x - y`) attaches as a facet to the evaluation or value of its `Or` operand and **MUST** terminate at `AnnotEnd` (`)`, `]`, `}`, `,`, `;`, `else`, `{`, or `END`). Thus:
+An expression annotation (`@timeout(d) fetch(u)`, `@approx(relErr: 1e-4) f(x)`, `@memoizationArena x - y`) attaches as a facet to the evaluation or value of its `Or` operand and **MUST** terminate at `AnnotEnd` (`)`, `]`, `}`, `,`, `;`, `then`, `else`, `{`, or `END`). Thus:
 - `@timeout(d) fetch(u) else #timeout -> 0` parses as `(@timeout(d) fetch(u)) else #timeout -> 0`.
 - An annotation cannot cover only the left half of a binary operator (`into(@f a && ?b)` is rejected; write `into((@f a) && ?b)`).
 - Parentheses immediately following `@name` parse as annotation arguments only when another operand (not starting with `-`) follows; to pass a negated operand after arguments, parenthesize it (`@approx(relErr: 1e-4) (-f(x))`).

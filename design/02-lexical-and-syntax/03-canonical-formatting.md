@@ -112,6 +112,7 @@ Every canonical printer (formatter, type printer, diagnostic renderer) obeys the
 | **Ranges** | Tight endpoints: `0..<n`, `1..=10`, `0..`, `int[0..=255]` | Open type-range bounds print `_` (`int[_..<0]`). |
 | **Tuples** | `()`, `(a,)`, `(a, b)` | One-tuples always retain the trailing comma across expressions, types, and patterns. |
 | **Arrays & Displays** | `[a, b, c]`, `{ x: 1, y: 2 }`, `{}` | Non-empty inline braces carry one space inside `{ ... }`; empty block/display is `{}`; empty open record type is `{..}`. |
+| **Conditionals (`if`)** | Block form: `if cond { ... } else { ... }`; expression form: `if cond then e1 else e2` | Preserves the author's chosen valid form (`Block` vs `ThenElse`); wraps long expression-`if` cleanly across lines. |
 | **Lambdas** | Single simple param: `x -> x + 1`; otherwise: `(x: int) -> x + 1`, `(a, b) -> a + b`, `() -> 0` | Single parameter omits parens iff `!positional && ty.is_none() && default.is_none()`. |
 | **Function / Method bodies** | Block body: `f(x) {\n  ...\n}` (no `=`, no `;`); expr body: `f(x) = x + 1;` | If a `test { a -> b, ... }` trailer follows an expr body, the `;` before `test` is omitted. |
 | **Method with 0 extra params** | `T.m = e;` or `T.m { ... }` | Empty `()` parameter list omitted on zero-extra-argument methods. |

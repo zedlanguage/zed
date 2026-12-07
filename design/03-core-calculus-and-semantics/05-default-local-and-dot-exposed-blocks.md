@@ -28,7 +28,11 @@ control-flow semantics (`R9-04`):
    binding or value-producing expression has **zero downstream consumers**
    (conditional use on at least one reachable branch counts as a use), catching
    both forgotten leading `.` prefixes and dead computations.
-6. **End-to-end compiler, formatter, migration, and verification blueprint**
+6. **Brace-less expression-`if` syntax (`if cond then expr1 else expr2`)**
+   alongside braced block-`if` (`if cond { ... } else { ... }`), with strict
+   branch-form symmetry (either both branches are blocks or both are single
+   expressions — never mixed; `if cond { expr1 } else { expr2 }` remains valid).
+7. **End-to-end compiler, formatter, migration, and verification blueprint**
    for `R9-04/dot-assign-compiler` and `R9-04/dot-assign-migrate-tree`.
 
 > **Normative Status:** Upon ratification and activation in `R9-04`, this
@@ -330,7 +334,60 @@ SingleBind    = '.'? Name ':' Type '=' !'=' Expr                                
 BindTarget    = '.' Name | Name | WILD                                              L1
 RecBindField  = Name ':' BindTarget                                                 L2
               | '.'? Name                                                           L2
+
+# --- 5. Brace-less expression-`if` (`if cond then expr1 else expr2`) + `AnnotEnd` ---
+# `then` is a position-sensitive word (design/02-01 §3.3), not a globally reserved keyword.
+AnnotEnd      = ')' | ']' | '}' | ',' | ';' | 'then' | 'else' | '{' | END           L7
+If            = ~IfThenElse                                                         L1
+              | ~IfBlock                                                            L1
+IfThenElse    = 'if' head(Expr12) 'then' IfExprArm ('else' 'if' head(Expr12) 'then' IfExprArm)* 'else' IfExprArm  L1
+IfExprArm     = !(&('{' (Item | SingleBind))) Or                                    L1
+IfBlock       = 'if' head(Expr12) Block ('else' 'if' head(Expr12) Block)* 'else' Block  L1
 ```
+
+### 1.6 Brace-Less Expression-`if` (`if cond then expr1 else expr2`) (Normative)
+
+In addition to braced block-form conditionals (`if cond { ... } else { ... }`),
+whenever both branches are single expressions, an `if` expression **MAY** be
+written without braces using the position-sensitive word `then`:
+
+```zed
+// Equivalent single-expression forms (both valid; brace-less is cleaner for expression-ifs):
+sign_a = if x < 0 then -1 else if x > 0 then 1 else 0;
+sign_b = if x < 0 { -1 } else if x > 0 { 1 } else { 0 };
+```
+
+Normative rules:
+
+1. **Position-sensitive `then`:** `then` is recognized solely directly after
+   `'if' head(Expr12)` (and in `AnnotEnd`); it remains an ordinary identifier
+   and method/field name everywhere else (e.g. `outer.then(inner)`).
+2. **Strict branch-form symmetry (`E_MIXED_IF_BRANCH_FORM`):** Within any `if`
+   expression or `else if` chain, either **all** branches are braced `Block`s
+   (`IfStyle::Block`), or **all** branches are single non-block `Or`
+   expressions (`IfStyle::ThenElse`). Every mixed form — `if c then e1 else { ... }`,
+   `if c { e1 } else e2`, `if c then { x = 1; x } else e2`,
+   `if c1 then e1 else if c2 { ... } else { ... }`, or
+   `if c1 { ... } else if c2 then e2 else e3` — **MUST** fail closed with
+   `E_MIXED_IF_BRANCH_FORM` and verified repairs offering both-expression or
+   both-block syntax. Display expressions (`{ a: 1 }`, `{}`) are valid inside
+   `IfExprArm` because they are expressions rather than statement `Block`s.
+3. **Mandatory `else` (`E_IF_THEN_MISSING_ELSE`):** Expression-form `if` always
+   produces a value and **MUST** have an `else` branch. Writing `if c then e1;`
+   without `else` fails closed with `E_IF_THEN_MISSING_ELSE` (offering either
+   adding `else <expr>` or switching to one-armed block form `if c { ... };`).
+4. **`Or`-level branch precedence:** Each `IfExprArm` parses at `Or` (below
+   `ElseTail`), so `if c then a + b else c + d`, nested
+   `if c1 then if c2 then a else b else c`, and outer fallback
+   `if c then f() else g() else #err -> 0` parse unambiguously without stealing
+   `else`. Error fallbacks inside a branch are written parenthesized:
+   `if c then (f() else #err -> 0) else 1`.
+5. **Identical semantics & AST style preservation:** `if c then e1 else e2`
+   has identical type-checking, narrowing, dead-branch exclusion, union return
+   typing ($\bigcup_i T_i$), `W_UNUSED_VALUE`, and ZIR/kernel lowering semantics
+   to `if c { e1 } else { e2 }`. `Expr::If` records `style: IfStyle`
+   (`Block` vs `ThenElse`) so `zedc --format` preserves the author's chosen
+   valid form idempotently (`format(parse(format(src))) == format(src)`).
 
 ### 1.5 PEG Disambiguation & `O(1)` Lookahead Proofs (Normative)
 
@@ -1170,10 +1227,10 @@ zero downstream consumers**:
 
 | Crate | Exact Files / Components | Required Changes |
 |---|---|---|
-| `zed-grammar` | `zed/grammar/syntax.peg` | Apply exact PEG delta from Section 1.4 (`UnitItem`/`UnitDecl`/`UnitLocal` vs `BlockItem`/`RetiredLocal`, `.` targets on `Binding`, `SingleBind`, `IndexedDef`, `Initial`, tuple/record destructuring). |
-| `zed-syntax` | `ast/{decl,gen,gen_walk,gen_walk_expr}.rs`, `parser/{stmt,decl,display,display_lookahead,recover}.rs`, `format/{canon_decl,canon_items,decl,expr,gen}.rs` | Replace `local: bool` on `Stmt::Bind` / `Stmt::IndexedDef` / `Stmt::Push` ack-target with per-target `BindTarget::{LocalName, ExposedName, Wild}` + tuple/record destructuring AST nodes (`Stmt::DestructBind` or generalized `BindPattern`) + `exposed: bool` on `Stmt::IndexedDef` & `InitTarget`; parse `RetiredLocal` with `E_RETIRED_LOCAL_BINDING`; forbid top-level `.` with `E_TOP_LEVEL_DOT_BINDING`; update `analyze_loop_syntax` to track `exposed_gen_vars` and descend into nested `Expr::Loop` for outer-state conflict checks; update canonical formatter (`format_module`) so `format(parse(format(ast))) == format(ast)` emits bare `x = e;` for locals, `.x = e;` for exposed fields, and `initial .x = e;` for exposed loop vars. |
+| `zed-grammar` | `zed/grammar/syntax.peg` | Apply exact PEG delta from Section 1.4 (`UnitItem`/`UnitDecl`/`UnitLocal` vs `BlockItem`/`RetiredLocal`, `.` targets on `Binding`, `SingleBind`, `IndexedDef`, `Initial`, tuple/record destructuring, and `IfThenElse`/`IfBlock` + `'then'` in `AnnotEnd`). |
+| `zed-syntax` | `ast/{decl,expr,gen,gen_walk,gen_walk_expr}.rs`, `parser/{stmt,decl,expr_primary,display,display_lookahead,recover}.rs`, `format/{canon_decl,canon_items,decl,expr,gen}.rs` | Replace `local: bool` on `Stmt::Bind` / `Stmt::IndexedDef` / `Stmt::Push` ack-target with per-target `BindTarget::{LocalName, ExposedName, Wild}` + tuple/record destructuring AST nodes (`Stmt::DestructBind` or generalized `BindPattern`) + `exposed: bool` on `Stmt::IndexedDef` & `InitTarget`; add `style: IfStyle` (`Block`/`ThenElse`) on `Expr::If`, parse position-sensitive `if cond then expr1 else expr2` (and `else if ... then ...`) at `Or` branch precedence with fail-closed `E_MIXED_IF_BRANCH_FORM` & `E_IF_THEN_MISSING_ELSE`, and add `'then'` to `AnnotEnd`; parse `RetiredLocal` with `E_RETIRED_LOCAL_BINDING`; forbid top-level `.` with `E_TOP_LEVEL_DOT_BINDING`; update `analyze_loop_syntax` to track `exposed_gen_vars` and descend into nested `Expr::Loop` for outer-state conflict checks; update canonical formatter (`format_module`) so `format(parse(format(ast))) == format(ast)` emits bare `x = e;` for locals, `.x = e;` for exposed fields, `initial .x = e;` for exposed loop vars, canonical `name: name` → `name:` named-argument puns, and preserves `IfStyle::{Block, ThenElse}`. |
 | `zed-resolve` | `walk.rs`, `walk_expr.rs`, `walk_gen.rs`, `walk_unused.rs`, `export_hash*.rs`, `imports.rs` | Bind both bare and dot-exposed targets under their un-dotted `SymId` in block scope; enforce `E_DUPLICATE_DEF` across bare/exposed collisions in the same block; exempt dot-exposed bindings from `W_UNUSED_BINDING` while warning on unused bare locals; keep `UnitLocal` and `StructField::Typed { local: true }` unit-encapsulation semantics unchanged. |
-| `zed-diag` | Diagnostic catalog & repair helpers | Register `E_RETIRED_LOCAL_BINDING`, `E_TOP_LEVEL_DOT_BINDING`, `E_DOT_WILDCARD`, `E_REDUNDANT_DOT_EXPOSURE`, `E_EMPTY_DOT_EXPOSURE`, `E_LEADING_DOT_EXPR`, `E_DOT_ON_STATE_UPDATE`, `E_BLOCK_BARE_WITH_EXPOSED`, `E_BRANCH_EXPOSED_MISMATCH`, `E_DUPLICATE_NEXT_STATE_ASSIGN`, and warnings `W_UNUSED_VALUE` & `W_REDUNDANT_SELF_NEXT_ASSIGN` with verified closed repair menus. |
+| `zed-diag` | Diagnostic catalog & repair helpers | Register `E_RETIRED_LOCAL_BINDING`, `E_TOP_LEVEL_DOT_BINDING`, `E_DOT_WILDCARD`, `E_REDUNDANT_DOT_EXPOSURE`, `E_EMPTY_DOT_EXPOSURE`, `E_LEADING_DOT_EXPR`, `E_DOT_ON_STATE_UPDATE`, `E_BLOCK_BARE_WITH_EXPOSED`, `E_BRANCH_EXPOSED_MISMATCH`, `E_DUPLICATE_NEXT_STATE_ASSIGN`, `E_MIXED_IF_BRANCH_FORM`, `E_IF_THEN_MISSING_ELSE`, and warnings `W_UNUSED_VALUE` & `W_REDUNDANT_SELF_NEXT_ASSIGN` with verified closed repair menus. |
 | `zed-check` | `infer_ctrl.rs`, `block_check.rs`, `block_check/{analyze,branches,diags,post,prepass,unused_val}.rs`, `gen/{loop_check,must_assign,single_write}.rs`, `elab/block_elab.rs`, `elab/block_elab/block_norm.rs`, `elab/lower_gen_branch{,.rs,/deps.rs}`, `elab/kernel_bridge_flow/gen_loop_tree.rs` | Flip block polarity (`exposed` opt-in); close all 7 audit gaps from Section 4.1 (`Group`/`Annotated` unwrapping across `analyze.rs` & `block_check.rs::expr_branch_form`, `Stmt::Decl` annotated bindings, `Stmt::IndexedDef.exposed`, recursive leaf repair spans, `E_BRANCH_EXPOSED_MISMATCH` on one-armed `if`, `E_BLOCK_BARE_WITH_EXPOSED`, diverging Form 2 block `never` type); enforce the exact 3-form `if`-tree trichotomy & Form 3 $\bigcup_{i=1}^k T_i$ union typing; add iterative `O(V + E)` `W_UNUSED_VALUE` downstream-consumer warning pass (`block_check/unused_val.rs`: conditional use on any reachable branch counts as use, dead-branch-aware, warns on unused local bindings & discarded non-`Empty` expression statements, silent on `.x`, `_`, `_name`, and `Empty` effect statements); enable **universal automatic carry-forward** for all loop variables (`0` or `1` writes per reachable branch; unwritten vars implicitly carry `x' = x` in both ZIR and `zed-kernel` lowering, retiring per-branch must-assign failures; `x'` mutations excluded from `if`/`match` field-set agreement); add iterative 3-point single-mutation pass (`gen/single_write.rs`) integrated with `DeadBranchTable` emitting `E_DUPLICATE_NEXT_STATE_ASSIGN` AND `W_REDUNDANT_SELF_NEXT_ASSIGN` whenever `x' = x` (or `x' = (x)`) targets the same unshadowed loop-carried binding; extend `lower_gen_branch` and `gen_loop_tree` to lower `x' = ...` inside RHS of Form 2/Form 3 bindings cleanly. |
 | `zed-zir` / `zed-kernel` / `zed-driver` | Differential oracle, ZIR & kernel lowering | Prove 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`) for Form 0–3 dot-exposed blocks, destructuring, Form 3 bare-return blocks with `x' = f(x)`, and deep nested `if..else` `.x` lifting. |
 
@@ -1184,7 +1241,9 @@ identical specification before `R9-04/dot-assign-compiler` seals:
 
 - `syntax.zed`: remove block-level `tok_kw_local()` acceptance (emit
   `E_RETIRED_LOCAL_BINDING`), parse leading-dot `.x`, `.a, .b`, `(.a, .b)`,
-  `.(a, b)`, `.{ a, b }`, `{ .a, b }`, `initial .x`, and `.a[i] = ...`.
+  `.(a, b)`, `.{ a, b }`, `{ .a, b }`, `initial .x`, `.a[i] = ...`, and
+  position-sensitive brace-less `if cond then expr1 else expr2` (rejecting mixed
+  forms `E_MIXED_IF_BRANCH_FORM` and missing `else` `E_IF_THEN_MISSING_ELSE`).
 - `resolve.zed`: lexical binding of un-dotted names for `.x`, duplicate-def
   check across bare/exposed, unused-local exemption for `.x`.
 - `check.zed`: four-form block classifier, `E_BLOCK_BARE_WITH_EXPOSED`,
@@ -1251,7 +1310,7 @@ differential, and PMU scaling tests covering every cell below:
 
 | Category | Required Positive Tests | Required Negative Tests (Fail-Closed + Verified Repair) |
 |---|---|---|
-| **Syntax & Grammar** | Bare `x = e;`, `x: T = e;`, `.x = e;`, `.x: T = e;`, `.a, b = p;`, `(.a, .b) = p;`, `.(a, b) = p;`, `{ a, b } = r;`, `.{ a, b } = r;`, `{ .a, b } = r;`, `{ a: .x, b: y } = r;`, `{ .x = 1 }`, `initial .x = 0;`, `.dp[i in 0..<n] = ...;`, `format_module` idempotence | `local x = 1;` in block (`E_RETIRED_LOCAL_BINDING`), `local f() = 1;` in block, `.CONST = 1;` at unit top-level (`E_TOP_LEVEL_DOT_BINDING`), `._ = 1;` (`E_DOT_WILDCARD`), `.(.a, b) = p;` (`E_REDUNDANT_DOT_EXPOSURE`), `.(_, _) = p;` (`E_EMPTY_DOT_EXPOSURE`), `y = .x;` (`E_LEADING_DOT_EXPR`), `initial x = 0; .x' = x + 1;` (`E_DOT_ON_STATE_UPDATE`), missing `;` before `.x = 1;` |
+| **Syntax & Grammar** | Bare `x = e;`, `x: T = e;`, `.x = e;`, `.x: T = e;`, `.a, b = p;`, `(.a, .b) = p;`, `.(a, b) = p;`, `{ a, b } = r;`, `.{ a, b } = r;`, `{ .a, b } = r;`, `{ a: .x, b: y } = r;`, `{ .x = 1 }`, `initial .x = 0;`, `.dp[i in 0..<n] = ...;`, `if c then a else b`, `if c1 then e1 else if c2 then e2 else e3`, `if c1 then if c2 then a else b else c`, `if c then { a: 1 } else { a: 2 }`, `if c { a } else { b }`, `if c then f() else g() else #e -> 0`, `outer.then(inner)` (contextual `then`), `format_module` idempotence | `local x = 1;` in block (`E_RETIRED_LOCAL_BINDING`), `local f() = 1;` in block, `.CONST = 1;` at unit top-level (`E_TOP_LEVEL_DOT_BINDING`), `._ = 1;` (`E_DOT_WILDCARD`), `.(.a, b) = p;` (`E_REDUNDANT_DOT_EXPOSURE`), `.(_, _) = p;` (`E_EMPTY_DOT_EXPOSURE`), `y = .x;` (`E_LEADING_DOT_EXPR`), `initial x = 0; .x' = x + 1;` (`E_DOT_ON_STATE_UPDATE`), missing `;` before `.x = 1;`, `if c then e1;` (`E_IF_THEN_MISSING_ELSE`), `if c then e1 else { x = 1; x }`, `if c { e1 } else e2`, `if c then { x = 1; x } else e2`, `if c1 then e1 else if c2 { e2 } else { e3 }`, `if c1 { e1 } else if c2 then e2 else e3` (`E_MIXED_IF_BRANCH_FORM`) |
 | **Four-Form Blocks & `x'` Exception** | Form 0 with `writesExternal`/`x' =`, Form 1 pure return, Form 2 with mixed `.x` + bare local + `x' =`, Form 3 bare-return `loop` (`initial acc = 0; acc' = ...; acc`), Form 3 `if..else` RHS inside `loop` updating `acc'`, multi-target `tmp, x' = step(x);`, annotated `@checked .x = ...;` | `.x = 1; x` (`E_BLOCK_BARE_WITH_EXPOSED`), `initial .x = 0; x' = x + 1; x` (`E_BLOCK_BARE_WITH_EXPOSED`), `{ x = 1 }` (`E_DEAD_EFFECTLESS_BLOCK`), `r = { x = 1; };` (`E_EMPTY_BLOCK_VALUE`), `.x = 1; x = 2;` (`E_DUPLICATE_DEF`), two bare expressions (`E_MULTIPLE_BARE_EXPRESSIONS`) |
 | **Single-Mutation Lattice (`x'`) & Auto Carry-Forward** | `if c { x' = a; } else { x' = b; }`, partial-branch `if c { x' = a; };` (implicit `x' = x` on `else`), disjoint-subset `match` arms (`#a -> { err' = 1; i' = i + 1; }, #b -> { p' = p + 1; i' = i + 1; }`), shadowed local `x = f(); x' = x;` (zero warning), dead-branch `if false { x' = a; }; x' = b;`, `if bad { x' = a; break; }; x' = b;`, inner `loop` with own `y'`, inner `loop` shadowing `initial x`, injective `for j in 0..<n { grid[j]*.relax(); }` | `x' = a; x' = b;`, `if c { x' = a; }; x' = b;`, `if c { x' = a; } else { x' = b; }; x' = d;`, `v = if c { x' = a; 1 } else { 0 }; x' = b;`, `x' = { x' = 1; 2 };`, `x', x' = (1, 2);`, `if bad { x' = a; x' = b; break; };`, inner `loop j { while j < n; x' = x + 1; }` (`E_DUPLICATE_NEXT_STATE_ASSIGN`), `for` + trailing `grid' = ...;`; AND redundant `x' = x;` / `x' = (x);` emitting **`W_REDUNDANT_SELF_NEXT_ASSIGN`** (error under `--deny-warnings`) |
 | **Nested `if..else` Trichotomy, Lifting & Unions** | 3-level nested Form 1 effect-only `if..else` & one-armed `if c { effect(); }`; 3-level Form 2 `if..else` lifting `.a, .b` with union record type; 3-level Form 3 `if..else` returning heterogeneous union `int \| Utf8String \| bool` with bare locals & outer `acc' = ...` updates; diverging `return` arm contributing `never`; parenthesized/annotated `(@checked if c { .a = 1; } else { .a = 2; })`; `match` arm lifting; dead-branch exclusion on mismatched dead arm; occurrence narrowing on `{ a: 1, b: int } \| { a: 2, b: Utf8String }` | One-armed Form 3 `if c { 42 };` (`E_BRANCH_SHAPE_MISMATCH`), one-armed Form 2 `if c { .x = 1; };` (`E_BRANCH_EXPOSED_MISMATCH`), leaf extra `.c` or missing `.b` at depth 3 (`E_BRANCH_EXPOSED_MISMATCH` + verified strip-`.` repair), mixed Form 3 + Form 1 (`if c1 { if c2 { 1 } else { effect(); } } else { 2 }`, `E_BRANCH_SHAPE_MISMATCH`), mixed Form 2 + Form 3 (`if c { .a = 1; } else { 0 }`, `E_BRANCH_SHAPE_MISMATCH`), outer `.a = 1;` + nested Form 2 `if` (`E_BLOCK_BARE_WITH_EXPOSED`) |
