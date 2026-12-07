@@ -45,12 +45,15 @@ pub(crate) struct MuMeta {
     pub free_depth: u32,
     /// `true` iff this node is or transitively contains a [`TypeNode::Mu`].
     pub contains_mu: bool,
+    /// `true` iff this node is or transitively contains a non-contractive/raw [`TypeNode::Mu`].
+    pub has_raw_mu: bool,
 }
 
 impl MuMeta {
     const CLOSED: Self = Self {
         free_depth: 0,
         contains_mu: false,
+        has_raw_mu: false,
     };
 
     const fn join(self, other: Self) -> Self {
@@ -61,6 +64,7 @@ impl MuMeta {
                 other.free_depth
             },
             contains_mu: self.contains_mu || other.contains_mu,
+            has_raw_mu: self.has_raw_mu || other.has_raw_mu,
         }
     }
 }
@@ -71,12 +75,14 @@ pub(crate) fn compute_mu_meta(arena: &TypeArena, node: &TypeNode) -> MuMeta {
         TypeNode::MuVar(idx) => MuMeta {
             free_depth: idx.saturating_add(1),
             contains_mu: false,
+            has_raw_mu: false,
         },
         TypeNode::Mu { body, .. } => {
             let inner = arena.mu_meta_of(*body);
             MuMeta {
                 free_depth: inner.free_depth.saturating_sub(1),
                 contains_mu: true,
+                has_raw_mu: inner.has_raw_mu,
             }
         }
         TypeNode::AtomPayload { payload, .. }
@@ -371,14 +377,33 @@ impl TypeArena {
         self.mu_meta_of(id).contains_mu
     }
 
+    /// Returns `true` iff `id` contains an unbound `MuVar` or an un-unfolded/non-contractive raw `Mu`.
+    #[must_use]
+    pub(crate) fn has_invalid_mu(&self, id: TypeId) -> bool {
+        let m = self.mu_meta_of(id);
+        m.free_depth > 0
+            || m.has_raw_mu
+            || (matches!(self.get(id), Some(TypeNode::Mu { .. })) && self.unfolded_mu(id).is_none())
+    }
+
     /// Returns the precomputed 1-step unfolding of a closed contractive `Mu` node in `O(1)`.
     #[must_use]
     pub fn unfolded_mu(&self, id: TypeId) -> Option<TypeId> {
         self.mu_unfolded.get(&id).copied()
     }
 
-    pub(crate) fn mu_group_member(&self, id: TypeId) -> Option<(u32, u32)> {
+    /// Returns `(group_id, member_index)` iff `id` is a member of a mutually recursive `mu_group`.
+    #[must_use]
+    pub fn mu_group_member(&self, id: TypeId) -> Option<(u32, u32)> {
         self.mu_member_of.get(&id).copied()
+    }
+
+    /// Returns the number of members in mutually recursive group `group_id`.
+    #[must_use]
+    pub fn mu_group_len(&self, group_id: u32) -> Option<usize> {
+        self.mu_groups
+            .get(group_id as usize)
+            .map(|g| g.members.len())
     }
 
     pub(crate) fn mu_group_data(&self, group_id: u32) -> Option<&MuGroupData> {
@@ -405,6 +430,7 @@ impl TypeArena {
         self.mu_meta.push(MuMeta {
             free_depth: 0,
             contains_mu: true,
+            has_raw_mu: false,
         });
         Ok(id)
     }

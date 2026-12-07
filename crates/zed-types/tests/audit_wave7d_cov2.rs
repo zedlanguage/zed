@@ -178,12 +178,15 @@ fn final_edge_coverage_polish() -> TestRes {
         bt[d - 1] = a.bool_true;
         cov.push(a.tuple(bt));
     }
-    let mut all_f_last = vec![bool_ty; d];
-    all_f_last[d - 1] = a.bool_false;
-    let mut all_t_last = vec![bool_ty; d];
-    all_t_last[d - 1] = a.bool_true;
-    cov.push(a.tuple(all_f_last));
-    cov.push(a.tuple(all_t_last));
+    // Couple the last two coordinates inconsistently (all boxes constrain 2 coords; 0 unit boxes).
+    let mut opp_ft = vec![bool_ty; d];
+    opp_ft[d - 2] = a.bool_false;
+    opp_ft[d - 1] = a.bool_true;
+    let mut opp_tf = vec![bool_ty; d];
+    opp_tf[d - 2] = a.bool_true;
+    opp_tf[d - 1] = a.bool_false;
+    cov.push(a.tuple(opp_ft));
+    cov.push(a.tuple(opp_tf));
     let cov_u = a.union(cov);
     let d_budget = a.diff(cube, cov_u);
     let budget_err = find_witness(&mut a, &interner, d_budget)

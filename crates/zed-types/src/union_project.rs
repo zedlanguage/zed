@@ -1,6 +1,7 @@
 //! Iterative component projection helpers over narrowed unions, intersections,
 //! and diffs (tuples, atom payloads, and structural record fields).
 
+use zed_hash::FastHashMap;
 use zed_intern::SymId;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
@@ -148,5 +149,102 @@ fn project_leaf(arena: &TypeArena, node: &TypeNode, kind: ProjKind) -> TypeId {
             None => arena.never,
         },
         _ => arena.never,
+    }
+}
+
+/// Tag- and tuple-arity-indexed pattern-arm bucketing for [`crate::union::narrow_union_type`].
+///
+/// Complexity note (`RUST_STANDARDS.md` §4): for tagged atom unions and fixed-arity
+/// tuples, each scrutinee arm visits only its matching tag/arity bucket plus
+/// wildcard arms (`O(s + p)` for 1-to-1 tagged unions). In the degenerate all-wild
+/// case where every `(scrutinee, pattern)` pair can intersect, worst-case `O(s * p)`
+/// is output-sensitive.
+pub(crate) struct ArmBuckets {
+    by_tag: FastHashMap<SymId, Vec<TypeId>>,
+    by_tuple: FastHashMap<usize, Vec<TypeId>>,
+    wild: Vec<TypeId>,
+    all: Vec<TypeId>,
+}
+
+impl ArmBuckets {
+    pub(crate) fn build(arena: &TypeArena, pat_arms: &[TypeId]) -> Self {
+        let mut by_tag: FastHashMap<SymId, Vec<TypeId>> = FastHashMap::default();
+        let mut by_tuple: FastHashMap<usize, Vec<TypeId>> = FastHashMap::default();
+        let mut wild = Vec::new();
+        for &pa in pat_arms {
+            match arena.get(pa) {
+                Some(TypeNode::Atom(sym)) | Some(TypeNode::AtomPayload { tag: sym, .. }) => {
+                    by_tag.entry(*sym).or_default().push(pa);
+                }
+                Some(TypeNode::Tuple(elems)) => {
+                    by_tuple.entry(elems.len()).or_default().push(pa);
+                }
+                _ => wild.push(pa),
+            }
+        }
+        Self {
+            by_tag,
+            by_tuple,
+            wild,
+            all: pat_arms.to_vec(),
+        }
+    }
+
+    pub(crate) fn visit_matching(&self, arena: &TypeArena, sa: TypeId, mut f: impl FnMut(TypeId)) {
+        match arena.get(sa) {
+            Some(TypeNode::Atom(sym)) | Some(TypeNode::AtomPayload { tag: sym, .. }) => {
+                if let Some(bucket) = self.by_tag.get(sym) {
+                    for &pa in bucket {
+                        f(pa);
+                    }
+                }
+                for &pa in &self.wild {
+                    f(pa);
+                }
+            }
+            Some(TypeNode::Tuple(elems)) => {
+                if let Some(bucket) = self.by_tuple.get(&elems.len()) {
+                    for &pa in bucket {
+                        f(pa);
+                    }
+                }
+                for &pa in &self.wild {
+                    f(pa);
+                }
+            }
+            _ => {
+                for &pa in &self.all {
+                    f(pa);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_intern::Interner;
+
+    use crate::arena::TypeArena;
+    use crate::union_tracker_fast::subtract_flat_union;
+
+    #[test]
+    fn subtract_flat_union_has_no_64_arm_cutoff() {
+        for n in [64usize, 65usize] {
+            let mut interner = Interner::new();
+            let mut arena = TypeArena::new();
+            let int_ty = arena.int_ty;
+            let arms: Vec<_> = (0..n)
+                .map(|i| {
+                    let t = interner.intern(&format!("t_{i}"));
+                    arena.atom_payload(t, int_ty)
+                })
+                .collect();
+            let rem = arena.union(arms.iter().copied());
+            let cover = arms[0];
+            let expected = arena.union(arms[1..].iter().copied());
+            let got = subtract_flat_union(&mut arena, rem, cover);
+            assert_eq!(got, Ok(expected), "failed for n={n}");
+        }
     }
 }

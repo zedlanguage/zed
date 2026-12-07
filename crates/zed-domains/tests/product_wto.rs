@@ -5,7 +5,7 @@ use zed_ds::{DiGraphBuilder, NodeId};
 use zed_num::{CanonBf16, CanonF16, CanonF32, CanonF64, Int};
 
 use zed_domains::{
-    Congruence, DomainProduct, FiniteSet, FloatInterval16, FloatInterval32, FloatInterval64,
+    Bound, Congruence, DomainProduct, FiniteSet, FloatInterval16, FloatInterval32, FloatInterval64,
     FloatIntervalBf16, IntDomain, Interval, RefusalKind, ScalarDomain, WtoConfig, WtoLattice,
     solve_wto, solve_wto_all,
 };
@@ -308,4 +308,73 @@ fn wto_solver_converges_on_dag_and_nested_loops_with_narrowing() {
         s_rep.states[3],
         ScalarDomain::Int(IntDomain::singleton(Int::zero()))
     );
+}
+
+#[test]
+fn wto_narrowing_uses_synchronous_start_of_round_snapshot() {
+    // 2-node loop 0 -> 1 -> 2 -> 1 with monotone Interval transfer:
+    //   0: [0, 0]
+    //   1: join(s[0], s[2])
+    //   2: Empty if s[1] empty; [0, 10] if s[1].hi == +inf; [0, 5] if s[1] finite.
+    // Phase 1 converges to s[1] = [0, +inf], s[2] = [0, 10].
+    // In Phase 2 Round 1 (synchronous against start-of-round snapshot):
+    //   - node 1 narrows [0, +inf] Δ [0, 10] = [0, 10]
+    //   - node 2 evaluates against start-of-round s[1] = [0, +inf] -> [0, 10]
+    // In Phase 2 Round 2:
+    //   - node 2 evaluates against s[1] = [0, 10] -> [0, 5], and [0, 10] Δ [0, 5] = [0, 10].
+    // In-place Gauss-Seidel instead mutates s[1] = [0, 10] mid-round and overwrites
+    // s[2] = [0, 5], failing both assertions below.
+    let mut b = DiGraphBuilder::with_nodes(3);
+    b.add_edge(NodeId(0), NodeId(1));
+    b.add_edge(NodeId(1), NodeId(2));
+    b.add_edge(NodeId(2), NodeId(1));
+    let g = b.build();
+
+    let mut observed_s1_at_node2: Vec<Interval> = Vec::new();
+    let rep = solve_wto(
+        &g,
+        NodeId(0),
+        WtoConfig::default(),
+        |node, preds, states: &[Interval]| match node.0 {
+            0 => Interval::singleton(Int::zero()),
+            1 => {
+                let mut acc = Interval::empty();
+                for &p in preds {
+                    acc = acc.join(&states[p.index()]);
+                }
+                acc
+            }
+            2 => {
+                let s1 = &states[1];
+                observed_s1_at_node2.push(s1.clone());
+                if s1.is_empty() {
+                    Interval::empty()
+                } else if s1.hi() == Some(&Bound::PosInf) {
+                    Interval::from_i64(0, 10)
+                } else {
+                    Interval::from_i64(0, 5)
+                }
+            }
+            _ => Interval::empty(),
+        },
+    );
+    assert!(rep.is_ok(), "expected valid WTO solve, got {rep:?}");
+    if let Ok(report) = rep {
+        assert_eq!(report.states[0], Interval::singleton(Int::zero()));
+        assert_eq!(report.states[1], Interval::from_i64(0, 10));
+        assert_eq!(report.states[2], Interval::from_i64(0, 10));
+        // Evaluation trace at node 2:
+        //   [0]: Phase 1 visit 1 sees [0, 0]
+        //   [1]: Phase 1 visit 2 sees widened [0, +inf]
+        //   [2]: Phase 2 Round 1 MUST still see start-of-round [0, +inf] (not mutated [0, 10]!)
+        //   [3]: Phase 2 Round 2 sees committed [0, 10]
+        assert!(
+            observed_s1_at_node2.len() >= 4,
+            "expected >= 4 node-2 evaluations across Phase 1 + 2 synchronous narrowing rounds, got {observed_s1_at_node2:?}"
+        );
+        assert_eq!(observed_s1_at_node2[0], Interval::singleton(Int::zero()));
+        assert_eq!(observed_s1_at_node2[1], Interval::at_least(Int::zero()));
+        assert_eq!(observed_s1_at_node2[2], Interval::at_least(Int::zero()));
+        assert_eq!(observed_s1_at_node2[3], Interval::from_i64(0, 10));
+    }
 }

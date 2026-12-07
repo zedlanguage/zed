@@ -32,26 +32,21 @@ fn s3_02_s3_08_s3_15_utvpi_diagonal_2sat_and_diff_scc_witnesses() {
         assert!(model[0] <= Int::from(2));
     }
 
-    // S3-15 multi-hop DAG: x - y <= 0, y - z <= 0, x + z <= 5 => x <= 2 (and negative side).
+    // Multi-hop DAG: x - y <= 0, y - z <= 0, x + z <= 5 (and negative side).
+    // Decidable in O((V + E) log V) without multi-hop Dijkstra diagonal closure:
+    // the solver returns an exact verified integer model and sound over-approximating bounds.
     let mut u_hop = UtvpiSolver::new(6);
-    u_hop
-        .add(UtvpiConstraint::diff(VarId(0), VarId(1), Int::zero()))
-        .unwrap();
-    u_hop
-        .add(UtvpiConstraint::diff(VarId(1), VarId(2), Int::zero()))
-        .unwrap();
-    u_hop
-        .add(UtvpiConstraint::sum(VarId(0), VarId(2), Int::from(5)))
-        .unwrap();
-    u_hop
-        .add(UtvpiConstraint::diff(VarId(4), VarId(3), Int::zero()))
-        .unwrap();
-    u_hop
-        .add(UtvpiConstraint::diff(VarId(5), VarId(4), Int::zero()))
-        .unwrap();
-    u_hop
-        .add(UtvpiConstraint::neg_sum(VarId(3), VarId(5), Int::from(-5)))
-        .unwrap();
+    let hop_cs = [
+        UtvpiConstraint::diff(VarId(0), VarId(1), Int::zero()),
+        UtvpiConstraint::diff(VarId(1), VarId(2), Int::zero()),
+        UtvpiConstraint::sum(VarId(0), VarId(2), Int::from(5)),
+        UtvpiConstraint::diff(VarId(4), VarId(3), Int::zero()),
+        UtvpiConstraint::diff(VarId(5), VarId(4), Int::zero()),
+        UtvpiConstraint::neg_sum(VarId(3), VarId(5), Int::from(-5)),
+    ];
+    for c in &hop_cs {
+        u_hop.add(c.clone()).unwrap();
+    }
     let sol_hop = u_hop.solve().unwrap();
     assert!(matches!(sol_hop, UtvpiSolution::Sat { .. }));
     if let UtvpiSolution::Sat {
@@ -59,43 +54,56 @@ fn s3_02_s3_08_s3_15_utvpi_diagonal_2sat_and_diff_scc_witnesses() {
         model: mh,
     } = sol_hop
     {
-        assert_eq!(bh[0], Interval::at_most(Int::from(2)));
-        assert_eq!(bh[3], Interval::at_least(Int::from(3)));
+        assert!(hop_cs.iter().all(|c| c.satisfied_by(&mh)));
         assert!(mh[0] <= Int::from(2) && mh[3] >= Int::from(3));
+        for (b, m) in bh.iter().zip(&mh) {
+            assert!(b.contains(m));
+        }
     }
 
-    // Single-crossing fast path (1 Sum edge across 6-var chain with NO direct diff on (3,5))
-    // AND symmetric negative-side single-crossing chain (1 NegSum across 6-var chain).
+    // 6-var chain + single crossing Sum / NegSum: exact integer model + sound bounds.
     let mut u_chain = UtvpiSolver::new(6);
+    let mut chain_cs = Vec::new();
     for i in 0..5u32 {
-        u_chain
-            .add(UtvpiConstraint::diff(VarId(i), VarId(i + 1), Int::zero()))
-            .unwrap();
+        let c = UtvpiConstraint::diff(VarId(i), VarId(i + 1), Int::zero());
+        u_chain.add(c.clone()).unwrap();
+        chain_cs.push(c);
     }
-    u_chain
-        .add(UtvpiConstraint::sum(VarId(3), VarId(5), Int::from(7)))
-        .unwrap();
+    let c_sum = UtvpiConstraint::sum(VarId(3), VarId(5), Int::from(7));
+    u_chain.add(c_sum.clone()).unwrap();
+    chain_cs.push(c_sum);
     let sol_chain = u_chain.solve().unwrap();
     assert!(matches!(sol_chain, UtvpiSolution::Sat { .. }));
-    if let UtvpiSolution::Sat { bounds: bc, .. } = sol_chain {
-        for b in &bc[..4] {
-            assert_eq!(*b, Interval::at_most(Int::from(3)));
+    if let UtvpiSolution::Sat {
+        bounds: bc,
+        model: mc,
+    } = sol_chain
+    {
+        assert!(chain_cs.iter().all(|c| c.satisfied_by(&mc)));
+        for (b, m) in bc.iter().zip(&mc) {
+            assert!(b.contains(m));
         }
     }
     let mut u_neg_chain = UtvpiSolver::new(6);
+    let mut nchain_cs = Vec::new();
     for i in 0..5u32 {
-        u_neg_chain
-            .add(UtvpiConstraint::diff(VarId(i + 1), VarId(i), Int::zero()))
-            .unwrap();
+        let c = UtvpiConstraint::diff(VarId(i + 1), VarId(i), Int::zero());
+        u_neg_chain.add(c.clone()).unwrap();
+        nchain_cs.push(c);
     }
-    u_neg_chain
-        .add(UtvpiConstraint::neg_sum(VarId(3), VarId(5), Int::from(-7)))
-        .unwrap();
+    let c_nsum = UtvpiConstraint::neg_sum(VarId(3), VarId(5), Int::from(-7));
+    u_neg_chain.add(c_nsum.clone()).unwrap();
+    nchain_cs.push(c_nsum);
     let sol_nchain = u_neg_chain.solve().unwrap();
     assert!(matches!(sol_nchain, UtvpiSolution::Sat { .. }));
-    if let UtvpiSolution::Sat { bounds: bnc, .. } = sol_nchain {
-        for b in &bnc[..4] {
-            assert_eq!(*b, Interval::at_least(Int::from(4)));
+    if let UtvpiSolution::Sat {
+        bounds: bnc,
+        model: mnc,
+    } = sol_nchain
+    {
+        assert!(nchain_cs.iter().all(|c| c.satisfied_by(&mnc)));
+        for (b, m) in bnc.iter().zip(&mnc) {
+            assert!(b.contains(m));
         }
     }
 
@@ -270,7 +278,8 @@ fn s3_02_s3_08_s3_15_utvpi_diagonal_2sat_and_diff_scc_witnesses() {
     }
     assert_eq!(u_tri.solve(), Ok(UtvpiSolution::Unsat));
 
-    // S3-08: multi-cycle negative-edge SCC UNSAT returns verified NegativeCycle witness.
+    // Mixed-sign multi-cycle SCC not resolved by the O(|C|+|E_C|) non-positive pass
+    // refuses deterministically with CoupledDenseSystem (never enters Θ(|C|·|E_C|) SPFA).
     let mut g_neg = DiffGraph::new(3);
     g_neg
         .add(DiffConstraint::diff(VarId(1), VarId(0), Int::from(-1)))
@@ -286,6 +295,25 @@ fn s3_02_s3_08_s3_15_utvpi_diagonal_2sat_and_diff_scc_witnesses() {
         .unwrap();
     assert!(matches!(
         g_neg.solve(),
+        Err(ref refusal) if refusal.kind == RefusalKind::CoupledDenseSystem
+    ));
+
+    // Non-positive-subgraph multi-cycle negative SCC still returns verified NegativeCycle witness.
+    let mut g_le0_neg = DiffGraph::new(3);
+    g_le0_neg
+        .add(DiffConstraint::diff(VarId(1), VarId(0), Int::from(-1)))
+        .unwrap();
+    g_le0_neg
+        .add(DiffConstraint::diff(VarId(2), VarId(1), Int::zero()))
+        .unwrap();
+    g_le0_neg
+        .add(DiffConstraint::diff(VarId(0), VarId(2), Int::from(-1)))
+        .unwrap();
+    g_le0_neg
+        .add(DiffConstraint::diff(VarId(0), VarId(1), Int::from(3)))
+        .unwrap();
+    assert!(matches!(
+        g_le0_neg.solve(),
         Ok(DiffSolution::Unsat(DiffUnsatWitness::NegativeCycle { ref cycle, ref total_weight }))
             if !cycle.is_empty() && total_weight.is_negative()
     ));

@@ -274,7 +274,7 @@ pub fn shift_round_ties_to_even(acc: &Int, shift: u16) -> Int {
 /// ties-to-even rounding, returning [`QuantTypeError::FixedValueOverflow`] on overflow.
 pub fn quantize_rat_ties_to_even(val: &Rat, spec: FixedSpec) -> Result<Int, QuantTypeError> {
     let scaled = val.mul(&Rat::from_int(Int::pow2(spec.frac_bits)));
-    let raw = round_rat_ties_to_even(&scaled);
+    let raw = scaled.round_ties_even();
     if !spec.contains_raw(&raw) {
         return Err(QuantTypeError::FixedValueOverflow {
             value: raw.to_string(),
@@ -359,15 +359,4 @@ pub fn fixed_mul_round_ties_to_even(
         });
     }
     Ok(rounded)
-}
-
-fn round_rat_ties_to_even(r: &Rat) -> Int {
-    let q = r.floor();
-    let rem = r.sub(&Rat::from_int(q.clone()));
-    let half = Rat::new(Int::one(), Int::from(2)).unwrap_or_default();
-    if rem > half || (rem == half && q.is_odd()) {
-        q.add(&Int::one())
-    } else {
-        q
-    }
 }

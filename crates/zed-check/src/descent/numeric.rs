@@ -2,7 +2,7 @@
 //! `Interval`, `UtvpiSolver`, and `UtvpiConstraint`.
 
 use zed_domains::{Bound, Interval, UtvpiConstraint, UtvpiSolution, UtvpiSolver, VarId};
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_num::Int;
 
@@ -274,6 +274,7 @@ fn solve_numeric_site_with_min_vars(
         });
     }
 
+    let mut seen: FastHashSet<UtvpiConstraint> = constraints.iter().cloned().collect();
     let mut bounds = Vec::new();
     for iter in 0..=3 {
         match solve_utvpi_bounds(var_count, &constraints) {
@@ -288,6 +289,7 @@ fn solve_numeric_site_with_min_vars(
                 &div_sources,
                 &bounds,
                 &mut constraints,
+                &mut seen,
             )
         {
             break;
@@ -307,6 +309,7 @@ fn tighten_ne_and_div(
     div_sources: &FastHashMap<SymId, (SymId, i64)>,
     bounds: &[Interval],
     constraints: &mut Vec<UtvpiConstraint>,
+    seen: &mut FastHashSet<UtvpiConstraint>,
 ) -> bool {
     let mut added = false;
     for (vid, val) in ne_consts {
@@ -314,6 +317,7 @@ fn tighten_ne_and_div(
             if iv.lo() == Some(&Bound::Finite(val.clone())) {
                 push_unique(
                     constraints,
+                    seen,
                     UtvpiConstraint::lower(*vid, val.add(&Int::one())),
                     &mut added,
                 );
@@ -321,6 +325,7 @@ fn tighten_ne_and_div(
             if iv.hi() == Some(&Bound::Finite(val.clone())) {
                 push_unique(
                     constraints,
+                    seen,
                     UtvpiConstraint::upper(*vid, val.sub(&Int::one())),
                     &mut added,
                 );
@@ -335,11 +340,13 @@ fn tighten_ne_and_div(
             let step = if *lo >= Int::one() { -1 } else { 0 };
             push_unique(
                 constraints,
+                seen,
                 UtvpiConstraint::lower(dv, Int::zero()),
                 &mut added,
             );
             push_unique(
                 constraints,
+                seen,
                 UtvpiConstraint::diff(dv, sv, Int::from(step)),
                 &mut added,
             );
@@ -348,8 +355,13 @@ fn tighten_ne_and_div(
     added
 }
 
-fn push_unique(constraints: &mut Vec<UtvpiConstraint>, c: UtvpiConstraint, added: &mut bool) {
-    if !constraints.contains(&c) {
+fn push_unique(
+    constraints: &mut Vec<UtvpiConstraint>,
+    seen: &mut FastHashSet<UtvpiConstraint>,
+    c: UtvpiConstraint,
+    added: &mut bool,
+) {
+    if seen.insert(c.clone()) {
         constraints.push(c);
         *added = true;
     }

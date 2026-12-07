@@ -1,97 +1,39 @@
-//! Condensed non-negative reduced-weight Dijkstra and bound application helpers
-//! for [`crate::utvpi_tight`].
+//! Direct condensed-SCC cross-edge map construction and integer diagonal bound
+//! application helpers for [`crate::utvpi_tight`].
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-
-use zed_ds::NodeId;
+use zed_hash::FastHashMap;
 use zed_num::{Int, floor_div};
 
-use crate::bound::Bound;
-use crate::diff_graph::WeightedCsr;
 use crate::interval::Interval;
 
-pub(crate) struct DijkstraScratch {
-    pub(crate) dist: Vec<Option<Int>>,
-    touched: Vec<usize>,
+/// Builds an `O(|cross|)` minimum-reduced-weight map `(src_scc, dst_scc) -> min_rw`
+/// for direct condensed cross edges. Callers only perform keyed lookups in
+/// deterministic variable order (never iterating the map), preserving strict
+/// bit-for-bit determinism.
+pub(crate) fn build_direct_cross_map(
+    cross: &[(u32, u32, &Int)],
+    comp_of: &[u32],
+    potentials: &[Int],
+) -> FastHashMap<(u32, u32), Int> {
+    let mut map: FastHashMap<(u32, u32), Int> = FastHashMap::default();
+    map.reserve(cross.len());
+    for &(u, v, w) in cross {
+        let cu = comp_of[u as usize];
+        let cv = comp_of[v as usize];
+        let rw = w.add(&potentials[u as usize]).sub(&potentials[v as usize]);
+        map.entry((cu, cv))
+            .and_modify(|cur| {
+                if rw < *cur {
+                    *cur = rw.clone();
+                }
+            })
+            .or_insert(rw);
+    }
+    map
 }
 
-impl DijkstraScratch {
-    pub(crate) fn new(node_count: usize) -> Self {
-        Self {
-            dist: vec![None; node_count],
-            touched: Vec::new(),
-        }
-    }
-
-    pub(crate) fn reset(&mut self) {
-        for idx in self.touched.drain(..) {
-            self.dist[idx] = None;
-        }
-    }
-
-    pub(crate) fn set(&mut self, idx: usize, val: Int) {
-        if self.dist[idx].is_none() {
-            self.touched.push(idx);
-        }
-        self.dist[idx] = Some(val);
-    }
-}
-
-pub(crate) fn pair_search_cap(
-    q: &[Int],
-    two: &Int,
-    vars: &[usize],
-    for_upper: bool,
-    bounds: &[Interval],
-) -> Option<Int> {
-    let mut max_cap: Option<Int> = None;
-    for &i in vars {
-        let var_cap = if for_upper {
-            bounds[i]
-                .hi()
-                .and_then(Bound::as_finite)
-                .map(|hi| hi.mul(two).sub(&q[i]))
-        } else {
-            bounds[i]
-                .lo()
-                .and_then(Bound::as_finite)
-                .map(|lo| lo.neg().mul(two).add(&q[i]))
-        };
-        let c = var_cap?;
-        max_cap = Some(match max_cap {
-            Some(cur) if cur >= c => cur,
-            _ => c,
-        });
-    }
-    max_cap
-}
-
-pub(crate) fn bfs_mark(
-    csr: &WeightedCsr,
-    node_count: usize,
-    seeds: impl Iterator<Item = usize>,
-) -> Vec<bool> {
-    let mut seen = vec![false; node_count];
-    let mut stack = Vec::new();
-    for s in seeds {
-        if !seen[s] {
-            seen[s] = true;
-            stack.push(s);
-        }
-    }
-    while let Some(u) = stack.pop() {
-        for (v, _) in csr.outgoing(NodeId(u32::try_from(u).unwrap_or(u32::MAX))) {
-            let vi = v.index();
-            if !seen[vi] {
-                seen[vi] = true;
-                stack.push(vi);
-            }
-        }
-    }
-    seen
-}
-
+/// Applies a derived diagonal bound `2 * x_i <= dist` (`for_upper == true`) or
+/// `-2 * x_i <= dist` (`for_upper == false`) with exact integer floor tightening.
 pub(crate) fn apply_diag_bound(
     bounds: &mut [Interval],
     i: usize,
@@ -113,63 +55,34 @@ pub(crate) fn apply_diag_bound(
     }
 }
 
-pub(crate) fn target_dijkstra_rw(
-    fwd: &WeightedCsr,
-    scratch: &mut DijkstraScratch,
-    src: usize,
-    dst: usize,
-    cap: Option<&Int>,
-) -> Option<Int> {
-    scratch.reset();
-    scratch.set(src, Int::zero());
-    let mut heap: BinaryHeap<Reverse<(Int, usize)>> = BinaryHeap::new();
-    heap.push(Reverse((Int::zero(), src)));
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    while let Some(Reverse((d, u))) = heap.pop() {
-        if let Some(cur) = &scratch.dist[u]
-            && *cur < d
-        {
-            continue;
-        }
-        if u == dst {
-            return Some(d);
-        }
-        for (vn, rw) in fwd.outgoing(NodeId(u32::try_from(u).unwrap_or(u32::MAX))) {
-            let v = vn.index();
-            let cand = d.add(rw);
-            if let Some(c) = cap
-                && cand >= *c
-            {
-                continue;
-            }
-            if !matches!(&scratch.dist[v], Some(cur) if *cur <= cand) {
-                scratch.set(v, cand.clone());
-                heap.push(Reverse((cand, v)));
-            }
-        }
-    }
-    None
-}
+    #[test]
+    fn direct_cross_map_keeps_minimum_and_apply_diag_reports_changes() {
+        let w5 = Int::from(5);
+        let w2 = Int::from(2);
+        let w9 = Int::from(9);
+        let pots = [Int::zero(), Int::zero(), Int::zero(), Int::zero()];
+        let comp_of = [0u32, 1, 0, 1];
+        let cross = [(0u32, 1u32, &w5), (2, 3, &w2), (0, 3, &w9)];
+        let map = build_direct_cross_map(&cross, &comp_of, &pots);
+        assert_eq!(map.get(&(0, 1)), Some(&Int::from(2)));
+        assert_eq!(map.get(&(1, 0)), None);
 
-pub(crate) fn full_dijkstra_rw(csr: &WeightedCsr, src: usize, scratch: &mut DijkstraScratch) {
-    scratch.reset();
-    scratch.set(src, Int::zero());
-    let mut heap: BinaryHeap<Reverse<(Int, usize)>> = BinaryHeap::new();
-    heap.push(Reverse((Int::zero(), src)));
-
-    while let Some(Reverse((d, u))) = heap.pop() {
-        if let Some(cur) = &scratch.dist[u]
-            && *cur < d
-        {
-            continue;
-        }
-        for (vn, rw) in csr.outgoing(NodeId(u32::try_from(u).unwrap_or(u32::MAX))) {
-            let v = vn.index();
-            let cand = d.add(rw);
-            if !matches!(&scratch.dist[v], Some(cur) if *cur <= cand) {
-                scratch.set(v, cand.clone());
-                heap.push(Reverse((cand, v)));
-            }
-        }
+        let two = Int::from(2);
+        let mut bounds = vec![Interval::at_most(Int::from(3))];
+        assert!(apply_diag_bound(&mut bounds, 0, &Int::from(4), &two, true));
+        assert_eq!(bounds[0], Interval::at_most(Int::from(2)));
+        assert!(!apply_diag_bound(&mut bounds, 0, &Int::from(6), &two, true));
+        assert!(apply_diag_bound(
+            &mut bounds,
+            0,
+            &Int::from(-2),
+            &two,
+            false
+        ));
+        assert_eq!(bounds[0], Interval::from_i64(1, 2));
     }
 }

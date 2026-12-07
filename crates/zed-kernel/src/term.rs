@@ -57,6 +57,21 @@ pub enum FoldPolicy {
     CanonicalTree,
     /// Neumaier compensated summation on the canonical tree (for float addition).
     Compensated,
+    /// Opt-in reordering; the reference evaluator folds deterministically in key order.
+    Unordered,
+}
+
+impl FoldPolicy {
+    /// Returns the stable discriminant tag used in canonical term hashing.
+    #[must_use]
+    pub const fn to_tag(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::CanonicalTree => 1,
+            Self::Compensated => 2,
+            Self::Unordered => 3,
+        }
+    }
 }
 
 /// Kind of fixpoint represented by [`Term::Fix`].

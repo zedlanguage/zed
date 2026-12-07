@@ -5,10 +5,11 @@
 //! heap frame stack (`Vec<WtoFrame>`) with **zero empirical iteration budgets**:
 //! - Phase 1 (Ascending): joins on first component-head entry and widens on
 //!   subsequent growing revisits until post-fixpoint stability.
-//! - Phase 2 (Descending): narrows against finite landmarks until exact
-//!   fixpoint stability.
+//! - Phase 2 (Descending): synchronous double-buffered narrowing rounds over
+//!   each component against finite landmarks until exact fixpoint stability.
 
 use zed_ds::{DiGraph, DsError, NodeId, WtoElem, bourdoncle_wto, bourdoncle_wto_all};
+use zed_num::Int;
 
 use crate::float_interval::{CanonFloat, FloatInterval};
 use crate::interval::Interval;
@@ -24,6 +25,11 @@ pub trait WtoLattice: Clone + Eq {
     fn join(&self, other: &Self) -> Self;
     /// Widening operator `self ∇ next` ensuring finite ascending chains.
     fn widen(&self, next: &Self) -> Self;
+    /// Landmark-guided widening `self ∇_L next` using sorted ascending `landmarks`.
+    /// Defaults to [`Self::widen`] for lattices without integer landmarks.
+    fn widen_with(&self, next: &Self, _landmarks: &[Int]) -> Self {
+        self.widen(next)
+    }
     /// Descending finite-landmark narrowing operator `self Δ next` satisfying
     /// `(self ⊓ next) ⊑ (self Δ next) ⊑ self` with finite descending chains.
     fn narrow(&self, _next: &Self) -> Self {
@@ -46,6 +52,10 @@ impl WtoLattice for Interval {
 
     fn widen(&self, next: &Self) -> Self {
         Self::widen(self, next)
+    }
+
+    fn widen_with(&self, next: &Self, landmarks: &[Int]) -> Self {
+        Self::widen_with(self, next, landmarks)
     }
 
     fn narrow(&self, next: &Self) -> Self {
@@ -164,13 +174,17 @@ enum WtoFrame<'a> {
 enum ComponentPhase {
     AscendHead,
     AscendAfterBody,
-    NarrowHead,
-    NarrowAfterBody,
+    NarrowComponent,
 }
 
 struct WtoRunner<'a, L, F> {
+    graph: &'a DiGraph,
     rev: DiGraph,
     states: Vec<L>,
+    comp_stamp: Vec<u64>,
+    queued_stamp: Vec<u64>,
+    comp_gen: u64,
+    round_gen: u64,
     evaluations: u64,
     widenings: u64,
     narrowings: u64,
@@ -196,15 +210,7 @@ impl<'a, L: WtoLattice, F: FnMut(NodeId, &[NodeId], &[L]) -> L> WtoRunner<'a, L,
                     phase: ComponentPhase::AscendHead,
                 });
             }
-            ComponentPhase::NarrowHead => self.step_narrow_head(head, body),
-            ComponentPhase::NarrowAfterBody => {
-                self.stack.push(WtoFrame::Component {
-                    head,
-                    body,
-                    revisited: true,
-                    phase: ComponentPhase::NarrowHead,
-                });
-            }
+            ComponentPhase::NarrowComponent => self.step_narrow_component(head, body),
         }
     }
 
@@ -217,7 +223,7 @@ impl<'a, L: WtoLattice, F: FnMut(NodeId, &[NodeId], &[L]) -> L> WtoRunner<'a, L,
                 head,
                 body,
                 revisited: true,
-                phase: ComponentPhase::NarrowHead,
+                phase: ComponentPhase::NarrowComponent,
             });
             return;
         }
@@ -240,25 +246,102 @@ impl<'a, L: WtoLattice, F: FnMut(NodeId, &[NodeId], &[L]) -> L> WtoRunner<'a, L,
         });
     }
 
-    fn step_narrow_head(&mut self, head: NodeId, body: &'a [WtoElem]) {
-        let next = (self.transfer)(head, self.rev.successors(head), &self.states);
-        self.evaluations += 1;
-        let narrowed = self.states[head.index()].narrow(&next);
-        if narrowed != self.states[head.index()] {
-            self.states[head.index()] = narrowed;
-            self.narrowings += 1;
-            self.stack.push(WtoFrame::Component {
-                head,
-                body,
-                revisited: true,
-                phase: ComponentPhase::NarrowAfterBody,
-            });
-            self.stack.push(WtoFrame::Seq {
-                elems: body,
-                next_idx: 0,
-            });
+    /// Runs synchronous double-buffered Phase-2 narrowing rounds over component
+    /// `(head, body)` using a frontier of nodes whose inputs changed on the
+    /// preceding round: every transfer evaluates against the unmodified
+    /// start-of-round `&self.states` snapshot, all updates commit simultaneously,
+    /// and total work stays `O(H · (|C| + |E_C|))` (avoiding `Θ(|C|^2)` on long
+    /// single loops).
+    fn step_narrow_component(&mut self, head: NodeId, body: &'a [WtoElem]) {
+        let mut frontier = collect_component_nodes(head, body);
+        self.comp_gen += 1;
+        let comp_id = self.comp_gen;
+        for &node in &frontier {
+            self.comp_stamp[node.index()] = comp_id;
+        }
+
+        let mut updates: Vec<(NodeId, L)> = Vec::new();
+        let mut next_frontier: Vec<NodeId> = Vec::new();
+        loop {
+            updates.clear();
+            for &node in &frontier {
+                let next = (self.transfer)(node, self.rev.successors(node), &self.states);
+                self.evaluations += 1;
+                let narrowed = self.states[node.index()].narrow(&next);
+                if narrowed != self.states[node.index()] {
+                    updates.push((node, narrowed));
+                }
+            }
+            if updates.is_empty() {
+                break;
+            }
+            self.round_gen += 1;
+            let round_id = self.round_gen;
+            next_frontier.clear();
+            for (node, val) in updates.drain(..) {
+                self.states[node.index()] = val;
+                self.narrowings += 1;
+                enqueue_in_component(
+                    node,
+                    comp_id,
+                    round_id,
+                    &self.comp_stamp,
+                    &mut self.queued_stamp,
+                    &mut next_frontier,
+                );
+                for &succ in self.graph.successors(node) {
+                    enqueue_in_component(
+                        succ,
+                        comp_id,
+                        round_id,
+                        &self.comp_stamp,
+                        &mut self.queued_stamp,
+                        &mut next_frontier,
+                    );
+                }
+            }
+            std::mem::swap(&mut frontier, &mut next_frontier);
         }
     }
+}
+
+fn enqueue_in_component(
+    node: NodeId,
+    comp_id: u64,
+    round_id: u64,
+    comp_stamp: &[u64],
+    queued_stamp: &mut [u64],
+    next_frontier: &mut Vec<NodeId>,
+) {
+    let idx = node.index();
+    if comp_stamp[idx] == comp_id && queued_stamp[idx] != round_id {
+        queued_stamp[idx] = round_id;
+        next_frontier.push(node);
+    }
+}
+
+/// Iteratively collects all vertex ids in a WTO component `(head, body)` in
+/// deterministic Bourdoncle order without recursion.
+fn collect_component_nodes(head: NodeId, body: &[WtoElem]) -> Vec<NodeId> {
+    let mut nodes = vec![head];
+    let mut work: Vec<(&[WtoElem], usize)> = vec![(body, 0)];
+    while let Some((slice, idx)) = work.pop() {
+        if idx >= slice.len() {
+            continue;
+        }
+        work.push((slice, idx + 1));
+        match &slice[idx] {
+            WtoElem::Vertex(v) => nodes.push(*v),
+            WtoElem::Component {
+                head: inner_head,
+                body: inner_body,
+            } => {
+                nodes.push(*inner_head);
+                work.push((inner_body, 0));
+            }
+        }
+    }
+    nodes
 }
 
 fn run_wto<L, F>(graph: &DiGraph, wto: &[WtoElem], transfer: F) -> WtoSolveReport<L>
@@ -266,9 +349,15 @@ where
     L: WtoLattice,
     F: FnMut(NodeId, &[NodeId], &[L]) -> L,
 {
+    let n = graph.node_count();
     let mut runner = WtoRunner {
+        graph,
         rev: graph.reverse(),
-        states: vec![L::bottom(); graph.node_count()],
+        states: vec![L::bottom(); n],
+        comp_stamp: vec![0; n],
+        queued_stamp: vec![0; n],
+        comp_gen: 0,
+        round_gen: 0,
         evaluations: 0,
         widenings: 0,
         narrowings: 0,

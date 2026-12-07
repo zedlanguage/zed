@@ -50,8 +50,9 @@ impl<'a> SubtypeChecker<'a> {
 
     /// Decides semantic equivalence `a ≡ b` (`a <: b && b <: a`).
     pub fn is_equiv(&mut self, a: TypeId, b: TypeId) -> Result<bool, TypeRefusal> {
-        self.engine.arena().check_capacity()?;
-        if a == b {
+        let arena = self.engine.arena();
+        arena.check_capacity()?;
+        if a == b && !arena.has_invalid_mu(a) {
             return Ok(true);
         }
         if !self.engine.is_subtype(a, b)? {
@@ -64,11 +65,13 @@ impl<'a> SubtypeChecker<'a> {
     pub fn is_disjoint(&mut self, a: TypeId, b: TypeId) -> Result<bool, TypeRefusal> {
         let arena = self.engine.arena();
         arena.check_capacity()?;
-        if a == arena.never || b == arena.never {
-            return Ok(true);
-        }
-        if !arena.carriers(a).intersects(arena.carriers(b)) {
-            return Ok(true);
+        if !arena.has_invalid_mu(a) && !arena.has_invalid_mu(b) {
+            if a == arena.never || b == arena.never {
+                return Ok(true);
+            }
+            if !arena.carriers(a).intersects(arena.carriers(b)) {
+                return Ok(true);
+            }
         }
         self.engine.is_conj_diff_empty(vec![a, b], Vec::new())
     }
@@ -121,5 +124,147 @@ impl TypeArena {
     #[must_use]
     pub fn is_subtype(&self, sub: TypeId, sup: TypeId) -> bool {
         self.try_is_subtype(sub, sup).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_intern::Interner;
+
+    use crate::arena::{TypeArena, TypeId};
+    use crate::empty_mu::{CoindKey, CoindLookup, CoindState};
+
+    fn make_four_mus(interner: &mut Interner, arena: &mut TypeArena) -> [TypeId; 4] {
+        let x0 = arena.mu_var(0);
+        let nil = arena.atom(interner.intern("nil"));
+        let mut out = [arena.never; 4];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let tag = interner.intern(&format!("m{i}"));
+            let step = arena.atom_payload(tag, x0);
+            let body = arena.union([nil, step]);
+            let mu = arena.mu(None, body).ok();
+            assert!(mu.is_some());
+            if let Some(m) = mu {
+                *slot = m;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn subtype_subsumption_works_above_previous_16_pair_cutoff() {
+        let mut interner = Interner::new();
+        let mut arena = TypeArena::new();
+        let [s, t, _, _] = make_four_mus(&mut interner, &mut arena);
+
+        let mut p_extra = Vec::new();
+        let mut n_extra = Vec::new();
+        for i in 0..4 {
+            p_extra.push(arena.atom(interner.intern(&format!("p{i}"))));
+        }
+        for i in 0..3 {
+            n_extra.push(arena.atom(interner.intern(&format!("n{i}"))));
+        }
+        let mut pos = vec![s];
+        pos.extend_from_slice(&p_extra);
+        pos.sort_unstable();
+        let mut neg = vec![t];
+        neg.extend_from_slice(&n_extra);
+        neg.sort_unstable();
+        assert_eq!(pos.len() * neg.len(), 20);
+
+        let mut st = CoindState::new();
+        assert!(matches!(
+            st.enter(&arena, CoindKey::Subtype(s, t), 0),
+            Ok(CoindLookup::Pushed)
+        ));
+        st.guard_depth = 1;
+        assert!(matches!(
+            st.enter(
+                &arena,
+                CoindKey::ConjDiff {
+                    pos: pos.into_boxed_slice(),
+                    neg: neg.into_boxed_slice(),
+                },
+                0,
+            ),
+            Ok(CoindLookup::Resolved(true))
+        ));
+
+        let mut pos4 = vec![s, p_extra[0], p_extra[1], p_extra[2]];
+        pos4.sort_unstable();
+        let mut neg4 = vec![t, n_extra[0], n_extra[1], n_extra[2]];
+        neg4.sort_unstable();
+        let mut st2 = CoindState::new();
+        assert!(matches!(
+            st2.enter(&arena, CoindKey::Subtype(s, t), 0),
+            Ok(CoindLookup::Pushed)
+        ));
+        st2.guard_depth = 1;
+        assert!(matches!(
+            st2.enter(
+                &arena,
+                CoindKey::ConjDiff {
+                    pos: pos4.into_boxed_slice(),
+                    neg: neg4.into_boxed_slice(),
+                },
+                0,
+            ),
+            Ok(CoindLookup::Resolved(true))
+        ));
+    }
+
+    fn conj_key(pos: &[TypeId], neg: &[TypeId]) -> CoindKey {
+        CoindKey::ConjDiff {
+            pos: pos.to_vec().into_boxed_slice(),
+            neg: neg.to_vec().into_boxed_slice(),
+        }
+    }
+
+    #[test]
+    fn hyp_index_push_pop_and_poly_refusals() {
+        let mut interner = Interner::new();
+        let mut arena = TypeArena::new();
+        let [m0, m1, m2, m3] = make_four_mus(&mut interner, &mut arena);
+        let mut st = CoindState::new();
+        assert!(!st.has_active_hyps());
+        for key in [
+            CoindKey::Empty(m0),
+            CoindKey::Empty(m1),
+            CoindKey::Subtype(m0, m1),
+            CoindKey::Subtype(m0, m2),
+            CoindKey::Subtype(m1, m2),
+            conj_key(&[], &[m0, m1]),
+            conj_key(&[m0], &[m1, m2]),
+            conj_key(&[m0, m1], &[m2]),
+            conj_key(&[m0, m1], &[m3]),
+            conj_key(&[m1, m2], &[m0, m3]),
+        ] {
+            assert!(matches!(st.enter(&arena, key, 0), Ok(CoindLookup::Pushed)));
+        }
+        assert!(st.has_active_hyps());
+        assert!(!format!("{st:?}").is_empty());
+        for bad in [
+            conj_key(&[m0, m1, m2], &[]),
+            conj_key(&[], &[m0, m1, m2]),
+            conj_key(&[m1, m3], &[m0, m2]),
+        ] {
+            assert!(st.enter(&arena, bad, 0).is_err());
+        }
+        st.guard_depth = 1;
+        assert!(matches!(
+            st.enter(&arena, conj_key(&[m0, m1], &[m1, m2]), 0),
+            Ok(CoindLookup::Resolved(true))
+        ));
+        assert!(matches!(
+            st.enter(&arena, conj_key(&[m1, m2, m3], &[m0, m3]), 0),
+            Ok(CoindLookup::Resolved(true))
+        ));
+        for _ in 0..10 {
+            st.pop(false, true);
+        }
+        assert!(!st.has_active_hyps());
+        st.pop(false, false);
+        st.reset_query();
     }
 }

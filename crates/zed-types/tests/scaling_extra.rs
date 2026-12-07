@@ -404,12 +404,14 @@ fn zed_types_extended_o_n_log_n_scaling_suite() -> BenchRes {
                 bt[d - 1] = arena.bool_true;
                 cov.push(arena.tuple(bt));
             }
-            let mut all_f_last = vec![bool_ty; d];
-            all_f_last[d - 1] = arena.bool_false;
-            let mut all_t_last = vec![bool_ty; d];
-            all_t_last[d - 1] = arena.bool_true;
-            cov.push(arena.tuple(all_f_last));
-            cov.push(arena.tuple(all_t_last));
+            let mut cross_ft = vec![bool_ty; d];
+            cross_ft[d - 2] = arena.bool_false;
+            cross_ft[d - 1] = arena.bool_true;
+            let mut cross_tf = vec![bool_ty; d];
+            cross_tf[d - 2] = arena.bool_true;
+            cross_tf[d - 1] = arena.bool_false;
+            cov.push(arena.tuple(cross_ft));
+            cov.push(arena.tuple(cross_tf));
             let cov_u = arena.union(cov);
             let diff_ty = arena.diff(cube, cov_u);
             (arena, interner, diff_ty)

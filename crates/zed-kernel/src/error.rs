@@ -91,6 +91,14 @@ pub enum KernelError {
         /// Pure region kind where the operation was attempted.
         region: PureRegionKind,
     },
+    /// A committed port push returned an ack other than the `#ok` already observed in `fix`.
+    #[error("port {port:?} commit ack {ack:?} differs from observed #ok")]
+    PortAckMismatch {
+        /// Port symbol.
+        port: SymId,
+        /// Non-`#ok` acknowledgement returned at commit time.
+        ack: Value,
+    },
     /// Duplicate key written to a `#distinctKeys` port inside a pure region.
     #[error("duplicate key {key:?} written to #distinctKeys port {port:?}")]
     DistinctKeysCollision {

@@ -135,7 +135,7 @@ fn eval_dnf_ops(arena: &TypeArena, mut ops: Vec<DnfOp>) -> Result<Dnf, TypeRefus
                     }
                     ops.push(DnfOp::SaveMemo(id));
                 }
-                eval_type_leaf(arena, id, &mut ops, &mut vals);
+                eval_type_leaf(arena, id, &mut ops, &mut vals)?;
             }
             DnfOp::SaveMemo(id) => {
                 if let Some(rem) = remaining.get_mut(&id)
@@ -223,10 +223,21 @@ fn count_shared_bool_nodes(arena: &TypeArena, ops: &[DnfOp]) -> FastHashMap<Type
     counts
 }
 
-fn eval_type_leaf(arena: &TypeArena, id: TypeId, ops: &mut Vec<DnfOp>, vals: &mut Vec<Dnf>) {
+fn open_mu_refusal() -> TypeRefusal {
+    TypeRefusal::recursive_budget_exceeded(
+        "open or non-contractive recursive type has no set-theoretic meaning (design/04-01 §2.3)",
+    )
+}
+
+fn eval_type_leaf(
+    arena: &TypeArena,
+    id: TypeId,
+    ops: &mut Vec<DnfOp>,
+    vals: &mut Vec<Dnf>,
+) -> Result<(), TypeRefusal> {
     let Some(node) = arena.get(id) else {
         vals.push(Dnf::empty());
-        return;
+        return Ok(());
     };
     match node {
         TypeNode::Union(items) => {
@@ -251,21 +262,21 @@ fn eval_type_leaf(arena: &TypeArena, id: TypeId, ops: &mut Vec<DnfOp>, vals: &mu
             ops.push(DnfOp::Eval(*lhs));
         }
         TypeNode::Mu { .. } => {
-            if let Some(unfolded) = arena.unfolded_mu(id) {
-                ops.push(DnfOp::Eval(unfolded));
-            } else {
-                vals.push(Dnf::full());
-            }
+            let Some(unfolded) = arena.unfolded_mu(id) else {
+                return Err(open_mu_refusal());
+            };
+            ops.push(DnfOp::Eval(unfolded));
         }
-        _ => vals.push(leaf_node_to_dnf(arena, id, node)),
+        _ => vals.push(leaf_node_to_dnf(arena, id, node)?),
     }
+    Ok(())
 }
 
-fn leaf_node_to_dnf(arena: &TypeArena, id: TypeId, node: &TypeNode) -> Dnf {
+fn leaf_node_to_dnf(arena: &TypeArena, id: TypeId, node: &TypeNode) -> Result<Dnf, TypeRefusal> {
     let mut dnf = Dnf::empty();
     match node {
         TypeNode::Never => {}
-        TypeNode::Any => return Dnf::full(),
+        TypeNode::Any => return Ok(Dnf::full()),
         TypeNode::Unit => dnf.unit = true,
         TypeNode::Bool => dnf.bool_bits = 0b11,
         TypeNode::BoolLit(false) => dnf.bool_bits = 0b01,
@@ -311,12 +322,12 @@ fn leaf_node_to_dnf(arena: &TypeArena, id: TypeId, node: &TypeNode) -> Dnf {
             dnf.sets = CompoundDnf::single(id);
         }
         TypeNode::Range { .. } => dnf.ranges = CompoundDnf::single(id),
-        TypeNode::MuVar(_) => return Dnf::full(),
+        TypeNode::MuVar(_) => return Err(open_mu_refusal()),
         TypeNode::Union(_)
         | TypeNode::Inter(_)
         | TypeNode::Neg(_)
         | TypeNode::Diff(_, _)
         | TypeNode::Mu { .. } => {}
     }
-    dnf
+    Ok(dnf)
 }

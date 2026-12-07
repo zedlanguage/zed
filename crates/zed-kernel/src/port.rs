@@ -5,49 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use zed_intern::{Interner, SymId};
 
 use crate::error::{BuiltinAtoms, KernelError};
-pub use crate::port_policy::check_port_in_pure_regions;
 use crate::port_policy::derive_interchangeable_int;
+pub use crate::port_policy::{Commutes, PureRegionCtx, PureRegionKind, check_port_in_pure_regions};
 use crate::value::Value;
 use crate::value_ord::cmp_port_entry;
-
-/// Declared commutation class of a port.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Commutes {
-    /// Every pair of operations commutes regardless of order (`#all`).
-    All,
-    /// Operations may run in any order and draw results keyed by keypath (`#interchangeable`).
-    Interchangeable,
-    /// Output writes are ordered canonically by entry keypath (`#keypath`).
-    Keypath,
-    /// Reads commute; writes to distinct keys commute (`#distinctKeys`).
-    DistinctKeys,
-    /// No two operations commute (`#none`).
-    None,
-}
-
-/// Pure region kind enclosing a port operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PureRegionKind {
-    /// Family introduction (`fam`).
-    Fam,
-    /// Key/value reindex (`reindex`).
-    Reindex,
-    /// Domain filter (`discard`).
-    Discard,
-    /// Level reduction (`fold`).
-    Fold,
-    /// Fixpoint evaluation (`fix`).
-    Fix,
-}
-
-/// Active pure-region context tracked on the evaluator stack.
-#[derive(Clone, Debug)]
-pub struct PureRegionCtx {
-    /// Kind of enclosing pure region.
-    pub kind: PureRegionKind,
-    /// Entry keypath within this pure region (empty for `Fold` and `Fix`).
-    pub keypath: Vec<Value>,
-}
 
 /// A single committed entry written to an output port.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -199,8 +160,10 @@ impl MemoryPorts {
 
     /// Enqueues a scripted FIFO read value for `port` (consumed ahead of static `inputs`).
     pub fn enqueue_read(&mut self, port: SymId, value: Value) {
-        let queue = self.scripted_reads.entry(port).or_default();
-        queue.push_back(value);
+        self.scripted_reads
+            .entry(port)
+            .or_default()
+            .push_back(value);
     }
 
     /// Enqueues a scripted FIFO ack value (e.g. `#timeout`/`#ioError`) for `port` pushes.
@@ -238,14 +201,16 @@ impl MemoryPorts {
         capacity: Option<usize>,
     ) {
         self.commutes_map.insert(port, commutes);
-        let state = OutputPortState {
-            commutes,
-            is_log,
-            capacity,
-            entries: Vec::new(),
-            written_keys: BTreeSet::new(),
-        };
-        self.outputs.insert(port, state);
+        self.outputs.insert(
+            port,
+            OutputPortState {
+                commutes,
+                is_log,
+                capacity,
+                entries: Vec::new(),
+                written_keys: BTreeSet::new(),
+            },
+        );
     }
 
     /// Returns the committed entries written to `port` in recording order.
@@ -256,40 +221,33 @@ impl MemoryPorts {
             .map_or(&[], |s| s.entries.as_slice())
     }
 
-    /// Returns committed values written to `port` in canonical `(keypath, key, value)` order.
-    #[must_use]
-    pub fn canonical_values(&self, port: SymId) -> Vec<Value> {
+    fn sorted_values(&self, port: SymId, interner: Option<&Interner>) -> Vec<Value> {
         let Some(state) = self.outputs.get(&port) else {
             return Vec::new();
         };
         let mut sorted = state.entries.clone();
-        if matches!(state.commutes, Commutes::Keypath | Commutes::All) {
-            sorted.sort();
+        if matches!(
+            state.commutes,
+            Commutes::Keypath | Commutes::All | Commutes::DistinctKeys
+        ) {
+            match interner {
+                Some(i) => sorted.sort_by(|a, b| cmp_port_entry(a, b, i)),
+                None => sorted.sort(),
+            }
         }
         sorted.into_iter().map(|entry| entry.value).collect()
+    }
+
+    /// Returns committed values written to `port` in canonical `(keypath, key, value)` order.
+    #[must_use]
+    pub fn canonical_values(&self, port: SymId) -> Vec<Value> {
+        self.sorted_values(port, None)
     }
 
     /// Returns committed values for `port` canonically ordered via `interner`.
     #[must_use]
     pub fn canonical_values_with_interner(&self, port: SymId, interner: &Interner) -> Vec<Value> {
-        let Some(state) = self.outputs.get(&port) else {
-            return Vec::new();
-        };
-        let mut sorted = state.entries.clone();
-        if matches!(state.commutes, Commutes::Keypath | Commutes::All) {
-            sorted.sort_by(|a, b| cmp_port_entry(a, b, interner));
-        }
-        sorted.into_iter().map(|entry| entry.value).collect()
-    }
-
-    fn pending_count_for(&self, port: SymId) -> usize {
-        self.pending_counts.get(&port).copied().unwrap_or(0)
-    }
-
-    fn dec_pending_for(&mut self, port: SymId) {
-        if let Some(cnt) = self.pending_counts.get_mut(&port) {
-            *cnt = cnt.saturating_sub(1);
-        }
+        self.sorted_values(port, Some(interner))
     }
 
     fn commit_single(
@@ -420,7 +378,7 @@ impl PortHost for MemoryPorts {
         let Some(state) = self.outputs.get(&port) else {
             return Err(KernelError::UnknownPort(port));
         };
-        let pending = self.pending_count_for(port);
+        let pending = self.pending_counts.get(&port).copied().unwrap_or(0);
         if let Some(cap) = state.capacity
             && state.entries.len() + pending >= cap
         {
@@ -450,7 +408,9 @@ impl PortHost for MemoryPorts {
         while self.tx_stack.len() > mark.0 {
             if let Some(frame) = self.tx_stack.pop() {
                 for push in frame {
-                    self.dec_pending_for(push.port);
+                    if let Some(cnt) = self.pending_counts.get_mut(&push.port) {
+                        *cnt = cnt.saturating_sub(1);
+                    }
                 }
             }
         }
@@ -461,7 +421,9 @@ impl PortHost for MemoryPorts {
         while self.tx_stack.len() > mark.0 {
             if let Some(mut frame) = self.tx_stack.pop() {
                 for push in &frame {
-                    self.dec_pending_for(push.port);
+                    if let Some(cnt) = self.pending_counts.get_mut(&push.port) {
+                        *cnt = cnt.saturating_sub(1);
+                    }
                 }
                 frame.append(&mut collected);
                 collected = frame;
@@ -483,7 +445,11 @@ impl PortHost for MemoryPorts {
             return Ok(());
         }
         for push in pushes {
-            let _ = self.commit_single(push, atoms)?;
+            let port = push.port;
+            let ack = self.commit_single(push, atoms)?;
+            if ack != Value::atom(atoms.ok) {
+                return Err(KernelError::PortAckMismatch { port, ack });
+            }
         }
         Ok(())
     }
@@ -491,7 +457,7 @@ impl PortHost for MemoryPorts {
     fn remaining_capacity(&self, port: SymId) -> Option<usize> {
         let state = self.outputs.get(&port)?;
         let cap = state.capacity?;
-        let used = state.entries.len() + self.pending_count_for(port);
+        let used = state.entries.len() + self.pending_counts.get(&port).copied().unwrap_or(0);
         Some(cap.saturating_sub(used))
     }
 }

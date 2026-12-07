@@ -6,9 +6,9 @@ use zed_num::{Int, Rat};
 
 use zed_domains::{
     AcyclicLinearSolver, CatalogEntry, CmpOp, Congruence, DiffConstraint, DiffGraph, DiffSolution,
-    DiffUnsatWitness, FiniteSet, InjectivityOutcome, IntDomain, Interval, KeyDomain, KeyExpr,
-    LinearConstraint, LinearSolution, LinearTerm, PieceBranch, RefusalKind, UtvpiConstraint,
-    UtvpiSolution, UtvpiSolver, VarId, WitnessVal, check_injective,
+    FiniteSet, InjectivityOutcome, IntDomain, Interval, KeyDomain, KeyExpr, LinearConstraint,
+    LinearSolution, LinearTerm, PieceBranch, RefusalKind, UtvpiConstraint, UtvpiSolution,
+    UtvpiSolver, VarId, WitnessVal, check_injective,
 };
 
 fn term(v: u32, c: i64) -> LinearTerm {
@@ -207,9 +207,8 @@ fn a3_28_and_c3_17_diff_bfct_and_utvpi_condensation_edges() {
         .unwrap();
     assert!(matches!(g_zero_scc.solve(), Ok(DiffSolution::Sat { .. })));
 
-    // 2. DiffGraph: BFCT subtree disassembly of depth >= 3 & exact cycle extraction.
+    // 2. DiffGraph: mixed-sign SCC not resolved by O(|C|+|E_C|) G_{<=0} pass refuses cleanly.
     let mut g_deep = DiffGraph::new(6);
-    // Positive-weighted edges forcing BFCT Phase 2 (no negative edge in any G_{<=0} SCC).
     for (from, to, w) in [
         (0, 1, 1),
         (1, 2, -2),
@@ -224,19 +223,16 @@ fn a3_28_and_c3_17_diff_bfct_and_utvpi_condensation_edges() {
             .add(DiffConstraint::diff(VarId(to), VarId(from), Int::from(w)))
             .unwrap();
     }
-    let sol_deep = g_deep.solve().unwrap();
+    let sol_deep = g_deep.solve();
     assert!(
         matches!(
             sol_deep,
-            DiffSolution::Unsat(DiffUnsatWitness::NegativeCycle {
-                ref cycle,
-                ref total_weight,
-            }) if cycle.len() == 6 && *total_weight == Int::from(-3)
+            Err(ref refusal) if refusal.kind == RefusalKind::CoupledDenseSystem
         ),
-        "expected 6-node NegativeCycle, got {sol_deep:?}"
+        "expected CoupledDenseSystem refusal for unresolved mixed-sign SCC, got {sol_deep:?}"
     );
 
-    // 3. DiffGraph: satisfiable BFCT Phase 2 (mixed +1/-1 alternating with +2 return).
+    // 3. DiffGraph: unresolved mixed-sign alternating SCC refuses deterministically.
     let mut g_bfct_sat = DiffGraph::new(5);
     for (from, to, w) in [
         (0, 1, 1),
@@ -251,7 +247,10 @@ fn a3_28_and_c3_17_diff_bfct_and_utvpi_condensation_edges() {
             .add(DiffConstraint::diff(VarId(to), VarId(from), Int::from(w)))
             .unwrap();
     }
-    assert!(matches!(g_bfct_sat.solve(), Ok(DiffSolution::Sat { .. })));
+    assert!(matches!(
+        g_bfct_sat.solve(),
+        Err(ref refusal) if refusal.kind == RefusalKind::CoupledDenseSystem
+    ));
 
     // 4. UTVPI: zero-cost ring + single-chain mixed Sum+NegSum + same-0-rw-SCC cu == cv!
     let mut u_mix = UtvpiSolver::new(6);

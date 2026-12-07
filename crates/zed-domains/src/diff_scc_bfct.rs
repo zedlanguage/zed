@@ -1,15 +1,17 @@
 //! Mixed-weight SCC negative-cycle detection and Johnson potential computation
 //! for [`crate::diff_scc`].
 //!
-//! Two-phase solver avoiding quadratic Bellman–Ford blowup on sparse mixed-weight SCCs:
-//! 1. `O(|C| + |E_C|)` Tarjan SCC + topological pass on the non-positive subgraph
-//!    `G_{<=0}`: immediately extracts an exact simple negative cycle whenever any
-//!    `G_{<=0}` SCC contains a negative edge (e.g., negative-cycle-plus-chord),
-//!    and computes exact `G_{<=0}` distances in one topological pass (resolving
-//!    bidirectional ladders with `±1` opposite weights in `O(|C|)`).
-//! 2. FIFO SPFA with Tarjan parent-subtree disassembly (BFCT) seeded solely from
-//!    remaining violated edges, detecting mixed-sign negative cycles on first
-//!    tree closure with exact witness extraction.
+//! Strictly `O(|C| + |E_C|)` per mixed-weight SCC:
+//! 1. Tarjan SCC + topological pass on the non-positive subgraph `G_{<=0}`:
+//!    immediately extracts an exact simple negative cycle whenever any `G_{<=0}`
+//!    SCC contains a negative edge (e.g., negative-cycle-plus-chord), and
+//!    computes exact `G_{<=0}` potentials in one topological pass (resolving
+//!    bidirectional `±c` ladders and sparse mixed SCCs whose positive edges
+//!    remain satisfied).
+//! 2. Single `O(|C| + |E_C|)` verification pass over all internal edges: if any
+//!    internal edge remains violated (`dist[u] + w < dist[v]`), returns
+//!    [`DomainRefusal::coupled_dense_system`] deterministically instead of
+//!    entering `Θ(|C| · |E_C|)` Bellman–Ford / SPFA relaxation.
 
 use std::collections::VecDeque;
 
@@ -18,16 +20,18 @@ use zed_num::Int;
 
 use crate::constraint::VarId;
 use crate::diff_graph::{DiffUnsatWitness, WeightedCsr};
-
-const NONE: usize = usize::MAX;
+use crate::diff_scc::SccFailure;
+use crate::refusal::DomainRefusal;
 
 struct LocalAdj<'a> {
     adj: Vec<Vec<(usize, &'a Int)>>,
     le0_edges: Vec<(usize, usize, &'a Int)>,
 }
 
-/// Solves a mixed-weight SCC `comp` for either valid Johnson potentials `dist`
-/// (`dist[u] + w >= dist[v]` for every internal edge) or an exact negative cycle.
+/// Solves a mixed-weight SCC `comp` in strictly `O(|C| + |E_C|)` for either
+/// valid Johnson potentials `dist` (`dist[u] + w >= dist[v]` for every internal
+/// edge), an exact negative cycle in `G_{<=0}`, or a deterministic structural
+/// refusal [`DomainRefusal::coupled_dense_system`].
 pub(crate) fn solve_mixed_scc(
     csr: &WeightedCsr,
     comp_of: &[u32],
@@ -35,21 +39,37 @@ pub(crate) fn solve_mixed_scc(
     comp: &[NodeId],
     local_idx: &[usize],
     potentials: &mut [Int],
-) -> Result<(), DiffUnsatWitness> {
+) -> Result<(), SccFailure> {
     let k = comp.len();
     let local = build_local_adj(csr, comp_of, cid, comp, local_idx);
     let mut dist = vec![Int::zero(); k];
 
     // Phase 1: O(|C| + |E_C|) non-positive subgraph SCC check + DAG relaxation.
-    propagate_non_positive_phase(comp, &local.le0_edges, &mut dist)?;
+    propagate_non_positive_phase(comp, &local.le0_edges, &mut dist).map_err(SccFailure::Witness)?;
 
-    // Phase 2: BFCT (FIFO SPFA + Tarjan subtree disassembly) from violated edges.
-    run_bfct(comp, &local.adj, &mut dist)?;
+    // Single O(|C| + |E_C|) validation scan: refuse coupled mixed-sign SCCs
+    // that are not resolved by the linear non-positive-subgraph pass.
+    if has_violated_internal_edge(&local.adj, &dist) {
+        return Err(SccFailure::Refused(DomainRefusal::coupled_dense_system(
+            "mixed-sign SCC not resolved by non-positive-subgraph pass",
+        )));
+    }
 
     for (li, &u) in comp.iter().enumerate() {
         potentials[u.index()] = dist[li].clone();
     }
     Ok(())
+}
+
+fn has_violated_internal_edge(adj: &[Vec<(usize, &Int)>], dist: &[Int]) -> bool {
+    for (lu, edges) in adj.iter().enumerate() {
+        for &(lv, w) in edges {
+            if dist[lu].add(w) < dist[lv] {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn build_local_adj<'a>(
@@ -180,176 +200,6 @@ fn extract_le0_negative_cycle(
         cur = prev;
     }
     rev_nodes.push(VarId(comp[neg_v].0));
-    rev_nodes.reverse();
-    DiffUnsatWitness::NegativeCycle {
-        cycle: rev_nodes,
-        total_weight,
-    }
-}
-
-struct BfctForest<'a> {
-    parent: Vec<usize>,
-    parent_w: Vec<Option<&'a Int>>,
-    first_child: Vec<usize>,
-    prev_sib: Vec<usize>,
-    next_sib: Vec<usize>,
-    in_queue: Vec<bool>,
-    version: Vec<u64>,
-    stack: Vec<usize>,
-    visited: Vec<usize>,
-}
-
-impl<'a> BfctForest<'a> {
-    fn new(k: usize) -> Self {
-        Self {
-            parent: vec![NONE; k],
-            parent_w: vec![None; k],
-            first_child: vec![NONE; k],
-            prev_sib: vec![NONE; k],
-            next_sib: vec![NONE; k],
-            in_queue: vec![false; k],
-            version: vec![0; k],
-            stack: Vec::new(),
-            visited: Vec::new(),
-        }
-    }
-
-    fn detach(&mut self, node: usize) {
-        let p = self.parent[node];
-        if p == NONE {
-            return;
-        }
-        let prev = self.prev_sib[node];
-        let next = self.next_sib[node];
-        if prev != NONE {
-            self.next_sib[prev] = next;
-        } else {
-            self.first_child[p] = next;
-        }
-        if next != NONE {
-            self.prev_sib[next] = prev;
-        }
-        self.parent[node] = NONE;
-        self.parent_w[node] = None;
-        self.prev_sib[node] = NONE;
-        self.next_sib[node] = NONE;
-    }
-
-    fn attach(&mut self, node: usize, new_parent: usize, weight: &'a Int) {
-        self.detach(node);
-        self.parent[node] = new_parent;
-        self.parent_w[node] = Some(weight);
-        let head = self.first_child[new_parent];
-        self.prev_sib[node] = NONE;
-        self.next_sib[node] = head;
-        if head != NONE {
-            self.prev_sib[head] = node;
-        }
-        self.first_child[new_parent] = node;
-    }
-
-    /// Disassembles all proper descendants of `root`. Returns `true` if `target`
-    /// lies in `root`'s subtree without mutating `parent` pointers so the exact
-    /// cycle `root ->* target -> root` can be traced immediately.
-    fn disassemble_subtree(&mut self, root: usize, target: usize) -> bool {
-        self.stack.clear();
-        self.visited.clear();
-        let mut child = self.first_child[root];
-        while child != NONE {
-            self.stack.push(child);
-            child = self.next_sib[child];
-        }
-        while let Some(x) = self.stack.pop() {
-            if x == target {
-                return true;
-            }
-            self.visited.push(x);
-            let mut c = self.first_child[x];
-            while c != NONE {
-                self.stack.push(c);
-                c = self.next_sib[c];
-            }
-        }
-        let n = self.visited.len();
-        for i in 0..n {
-            let x = self.visited[i];
-            self.detach(x);
-            if self.in_queue[x] {
-                self.in_queue[x] = false;
-                self.version[x] = self.version[x].wrapping_add(1);
-            }
-        }
-        false
-    }
-
-    fn enqueue(&mut self, queue: &mut VecDeque<(usize, u64)>, node: usize) {
-        if !self.in_queue[node] {
-            self.in_queue[node] = true;
-            self.version[node] = self.version[node].wrapping_add(1);
-            queue.push_back((node, self.version[node]));
-        }
-    }
-}
-
-fn run_bfct(
-    comp: &[NodeId],
-    adj: &[Vec<(usize, &Int)>],
-    dist: &mut [Int],
-) -> Result<(), DiffUnsatWitness> {
-    let k = comp.len();
-    let mut forest = BfctForest::new(k);
-    let mut queue: VecDeque<(usize, u64)> = VecDeque::new();
-
-    for (lu, edges) in adj.iter().enumerate() {
-        if edges.iter().any(|&(lv, w)| dist[lu].add(w) < dist[lv]) {
-            forest.enqueue(&mut queue, lu);
-        }
-    }
-
-    while let Some((lu, ver)) = queue.pop_front() {
-        if !forest.in_queue[lu] || forest.version[lu] != ver {
-            continue;
-        }
-        forest.in_queue[lu] = false;
-        let du = dist[lu].clone();
-        for &(lv, w) in &adj[lu] {
-            let cand = du.add(w);
-            if cand >= dist[lv] {
-                continue;
-            }
-            if forest.disassemble_subtree(lv, lu) {
-                return Err(extract_bfct_cycle(comp, &forest, lu, lv, w));
-            }
-            forest.attach(lv, lu, w);
-            dist[lv] = cand;
-            forest.enqueue(&mut queue, lv);
-        }
-    }
-    Ok(())
-}
-
-fn extract_bfct_cycle(
-    comp: &[NodeId],
-    forest: &BfctForest<'_>,
-    closing_u: usize,
-    closing_v: usize,
-    closing_w: &Int,
-) -> DiffUnsatWitness {
-    let mut rev_nodes = Vec::new();
-    let mut total_weight = closing_w.clone();
-    let mut cur = closing_u;
-    while cur != closing_v {
-        rev_nodes.push(VarId(comp[cur].0));
-        if let Some(w) = forest.parent_w[cur] {
-            total_weight = total_weight.add(w);
-        }
-        let prev = forest.parent[cur];
-        if prev == NONE {
-            break;
-        }
-        cur = prev;
-    }
-    rev_nodes.push(VarId(comp[closing_v].0));
     rev_nodes.reverse();
     DiffUnsatWitness::NegativeCycle {
         cycle: rev_nodes,

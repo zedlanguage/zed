@@ -481,7 +481,18 @@ fn synth_int_arith(env: &mut TypeEnv, input: BinOpInput, lhs: TypeId, rhs: TypeI
                 env.arena.union([base, env.div_by_zero_ty])
             }
         }
-        BinOp::Pow => synth_int_pow(env, dl.interval(), dr.interval()),
+        BinOp::Pow => {
+            if let Some(exp) = dr
+                .interval()
+                .as_singleton()
+                .and_then(Int::as_small)
+                .and_then(|v| u32::try_from(v).ok())
+            {
+                env.arena.int_domain(dl.pow(exp))
+            } else {
+                synth_int_pow(env, dl.interval(), dr.interval())
+            }
+        }
         _ => env.arena.int_ty,
     }
 }

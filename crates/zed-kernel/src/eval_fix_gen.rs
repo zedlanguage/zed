@@ -9,6 +9,7 @@ use crate::eval_frames::Frame;
 use crate::family::LazyFamilyNode;
 use crate::keypath::{KeyPath, KeyStep, OriginKind};
 use crate::port::check_port_in_pure_regions;
+use crate::port_policy::check_port_push_in_pure_regions;
 use crate::term::{FixKind, GuardPos, PortOp, Prim, Term, TermId};
 use crate::value::{FamilyId, Value};
 use crate::value_ord::value_has_lazy;
@@ -327,7 +328,7 @@ impl EvalSession<'_, '_> {
                 Ok(StepTarget::Eval(key))
             }
             PortOp::Push { port, key, value } => {
-                check_port_in_pure_regions(&self.pure_stack, port, true, self.ports)?;
+                check_port_push_in_pure_regions(&self.pure_stack, port, key.is_some(), self.ports)?;
                 if let Some(key_term) = key {
                     frames.push(Frame::PortPushKey {
                         port,

@@ -114,7 +114,7 @@ fn rewrite_atom_filter(arena: &mut TypeArena, root: TypeId, mode: AtomFilter) ->
                     vals.push(direct);
                     continue;
                 }
-                schedule_compound(arena, id, &mut work);
+                schedule_compound(arena, id, &mut work, &mut vals);
             }
             RewriteStep::FinishUnion { orig, count } => {
                 let start = vals.len().saturating_sub(count);
@@ -139,6 +139,22 @@ fn rewrite_atom_filter(arena: &mut TypeArena, root: TypeId, mode: AtomFilter) ->
     vals.pop().unwrap_or(arena.never)
 }
 
+fn filter_opaque(arena: &mut TypeArena, id: TypeId, mode: AtomFilter) -> TypeId {
+    match mode {
+        AtomFilter::StripAll => {
+            let not_atom = arena.neg(arena.any_atom);
+            arena.inter([id, not_atom])
+        }
+        AtomFilter::KeepAll => arena.inter([id, arena.any_atom]),
+        AtomFilter::StripTag(target) => {
+            let bare = arena.atom(target);
+            let with_payload = arena.atom_any_payload(target);
+            let both = arena.union([bare, with_payload]);
+            arena.diff(id, both)
+        }
+    }
+}
+
 fn try_filter_leaf(arena: &mut TypeArena, id: TypeId, mode: AtomFilter) -> Option<TypeId> {
     let carriers = arena.carriers(id);
     if !carriers.contains(Carrier::Atom) {
@@ -148,40 +164,62 @@ fn try_filter_leaf(arena: &mut TypeArena, id: TypeId, mode: AtomFilter) -> Optio
         });
     }
     let node = arena.get(id)?;
+    if matches!(node, TypeNode::Mu { .. }) && arena.unfolded_mu(id).is_none() {
+        return Some(filter_opaque(arena, id, mode));
+    }
     match (mode, node) {
         (
             AtomFilter::StripAll,
             TypeNode::AnyAtom | TypeNode::Atom(_) | TypeNode::AtomPayload { .. },
         ) => Some(arena.never),
         (AtomFilter::StripAll, TypeNode::Any) => Some(arena.neg(arena.any_atom)),
-        (AtomFilter::StripAll, TypeNode::Neg(_)) => {
-            let not_atom = arena.neg(arena.any_atom);
-            Some(arena.inter([id, not_atom]))
-        }
         (
             AtomFilter::KeepAll,
             TypeNode::AnyAtom | TypeNode::Atom(_) | TypeNode::AtomPayload { .. },
         ) => Some(id),
         (AtomFilter::KeepAll, TypeNode::Any) => Some(arena.any_atom),
-        (AtomFilter::KeepAll, TypeNode::Neg(_)) => Some(arena.inter([id, arena.any_atom])),
         (AtomFilter::StripTag(target), TypeNode::Atom(sym)) => {
             Some(if *sym == target { arena.never } else { id })
         }
         (AtomFilter::StripTag(target), TypeNode::AtomPayload { tag, .. }) => {
             Some(if *tag == target { arena.never } else { id })
         }
-        (AtomFilter::StripTag(target), TypeNode::Any | TypeNode::AnyAtom | TypeNode::Neg(_)) => {
-            let bare = arena.atom(target);
-            let with_payload = arena.atom_any_payload(target);
-            let both = arena.union([bare, with_payload]);
-            Some(arena.diff(id, both))
-        }
-        _ => None,
+        (AtomFilter::StripTag(_), TypeNode::Any | TypeNode::AnyAtom)
+        | (_, TypeNode::Neg(_) | TypeNode::MuVar(_)) => Some(filter_opaque(arena, id, mode)),
+        (
+            _,
+            TypeNode::Union(_) | TypeNode::Inter(_) | TypeNode::Diff(_, _) | TypeNode::Mu { .. },
+        ) => None,
+        (
+            _,
+            TypeNode::Never
+            | TypeNode::Unit
+            | TypeNode::Bool
+            | TypeNode::BoolLit(_)
+            | TypeNode::Int(_)
+            | TypeNode::Rat
+            | TypeNode::Float(_)
+            | TypeNode::Utf8String
+            | TypeNode::Bytes
+            | TypeNode::Tuple(_)
+            | TypeNode::Record(_)
+            | TypeNode::Fn { .. }
+            | TypeNode::Array { .. }
+            | TypeNode::Set(_)
+            | TypeNode::Morphism { .. }
+            | TypeNode::Range { .. },
+        ) => None,
     }
 }
 
-fn schedule_compound(arena: &TypeArena, id: TypeId, work: &mut Vec<RewriteStep>) {
+fn schedule_compound(
+    arena: &TypeArena,
+    id: TypeId,
+    work: &mut Vec<RewriteStep>,
+    vals: &mut Vec<TypeId>,
+) {
     let Some(node) = arena.get(id) else {
+        vals.push(id);
         return;
     };
     match node {
@@ -213,8 +251,10 @@ fn schedule_compound(arena: &TypeArena, id: TypeId, work: &mut Vec<RewriteStep>)
         TypeNode::Mu { .. } => {
             if let Some(unfolded) = arena.unfolded_mu(id) {
                 work.push(RewriteStep::Enter(unfolded));
+            } else {
+                vals.push(id);
             }
         }
-        _ => {}
+        _ => vals.push(id),
     }
 }

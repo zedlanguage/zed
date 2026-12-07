@@ -205,8 +205,7 @@ impl EvalSession<'_, '_> {
         let Some(src_id) = self.families.ensure_family_id(val) else {
             return Err(KernelError::TypeMismatch { prim: Prim::At }.into());
         };
-        let is_id_key = witness == ReindexWitness::Identity
-            || matches!(self.arena.get(new_key), Some(Term::Var(sym)) if *sym == key_var);
+        let is_id_key = matches!(self.arena.get(new_key), Some(Term::Var(sym)) if *sym == key_var);
         let mut bound = vec![key_var];
         if let Some(vv) = val_var {
             bound.push(vv);

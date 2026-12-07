@@ -209,13 +209,53 @@ impl Interval {
     /// Cousot–Cousot widening `self ∇ next` ensuring convergence in at most 2 steps.
     #[must_use]
     pub fn widen(&self, next: &Self) -> Self {
+        self.widen_with(next, &[])
+    }
+
+    /// Landmark-guided widening `self ∇_L next` in `O(log |landmarks|)` per call.
+    ///
+    /// Precondition: `landmarks` is sorted ascending. When the upper bound grows
+    /// (`next.hi > self.hi`), it advances to the smallest landmark `>= next.hi`
+    /// (or `+∞` if none exists). Symmetrically, when the lower bound decreases
+    /// (`next.lo < self.lo`), it retreats to the largest landmark `<= next.lo`
+    /// (or `-∞` if none exists).
+    #[must_use]
+    pub fn widen_with(&self, next: &Self, landmarks: &[Int]) -> Self {
         match (self, next) {
-            (Self::Empty, x) => x.clone(),
-            (x, Self::Empty) => x.clone(),
-            (Self::Range { lo: l1, hi: h1 }, Self::Range { lo: l2, hi: h2 }) => Self::Range {
-                lo: if l2 < l1 { Bound::NegInf } else { l1.clone() },
-                hi: if h2 > h1 { Bound::PosInf } else { h1.clone() },
-            },
+            (Self::Empty, x) | (x, Self::Empty) => x.clone(),
+            (Self::Range { lo: l1, hi: h1 }, Self::Range { lo: l2, hi: h2 }) => {
+                let lo = if l2 < l1 {
+                    match l2 {
+                        Bound::Finite(v) => {
+                            let idx = landmarks.partition_point(|lm| lm <= v);
+                            if idx > 0 {
+                                Bound::Finite(landmarks[idx - 1].clone())
+                            } else {
+                                Bound::NegInf
+                            }
+                        }
+                        Bound::NegInf | Bound::PosInf => Bound::NegInf,
+                    }
+                } else {
+                    l1.clone()
+                };
+                let hi = if h2 > h1 {
+                    match h2 {
+                        Bound::Finite(v) => {
+                            let idx = landmarks.partition_point(|lm| lm < v);
+                            if idx < landmarks.len() {
+                                Bound::Finite(landmarks[idx].clone())
+                            } else {
+                                Bound::PosInf
+                            }
+                        }
+                        Bound::PosInf | Bound::NegInf => Bound::PosInf,
+                    }
+                } else {
+                    h1.clone()
+                };
+                Self::Range { lo, hi }
+            }
         }
     }
 

@@ -131,12 +131,6 @@ fn pair_entry(c: &UtvpiConstraint) -> Option<(usize, u32, PairEdgeKind, &Int)> {
     }
 }
 
-pub(crate) fn update_min(slot: &mut Option<Int>, val: &Int) {
-    if slot.as_ref().is_none_or(|cur| val < cur) {
-        *slot = Some(val.clone());
-    }
-}
-
 fn apply_pair_tightening(
     a: usize,
     b: usize,

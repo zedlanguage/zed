@@ -6,7 +6,7 @@ use zed_hash::FastHashMap;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
 pub(crate) use crate::empty_mu_steps::{
-    step_conj_diff_goal, step_empty_type_goal, step_subtype_goal,
+    HypIndex, step_conj_diff_goal, step_empty_type_goal, step_subtype_goal,
 };
 use crate::error::TypeRefusal;
 
@@ -34,11 +34,13 @@ pub(crate) enum CoindLookup {
 }
 
 #[derive(Debug)]
-struct ActiveHyp {
-    key: CoindKey,
-    guard_depth: usize,
-    fn_depth: usize,
-    neg_depth: usize,
+pub(crate) struct ActiveHyp {
+    pub(crate) key: CoindKey,
+    pub(crate) guard_depth: usize,
+    pub(crate) fn_depth: usize,
+    pub(crate) neg_depth: usize,
+    pos_mu_ge2: bool,
+    neg_mu_ge2: bool,
     /// Outermost active stack index (`< my_idx`) relied on via a `true` coinductive hit.
     min_dep_idx: usize,
     /// Outermost active stack index (`< my_idx`) relied on via a closure-cycle `false` hit.
@@ -57,7 +59,7 @@ pub(crate) struct CoindState {
     pub conj_memo: FastHashMap<ConjDiffKey, bool>,
     active_stack: Vec<ActiveHyp>,
     active_index: FastHashMap<CoindKey, usize>,
-    active_conj_indices: Vec<usize>,
+    hyp_index: HypIndex,
     provisional_true: Vec<CoindKey>,
     pub guard_depth: usize,
     pub fn_depth: usize,
@@ -71,7 +73,7 @@ impl CoindState {
             conj_memo: FastHashMap::default(),
             active_stack: Vec::new(),
             active_index: FastHashMap::default(),
-            active_conj_indices: Vec::new(),
+            hyp_index: HypIndex::default(),
             provisional_true: Vec::new(),
             guard_depth: 0,
             fn_depth: 0,
@@ -81,7 +83,7 @@ impl CoindState {
     pub(crate) fn reset_query(&mut self) {
         self.active_stack.clear();
         self.active_index.clear();
-        self.active_conj_indices.clear();
+        self.hyp_index.clear();
         self.provisional_true.clear();
         self.guard_depth = 0;
         self.fn_depth = 0;
@@ -112,31 +114,30 @@ impl CoindState {
         if let Some(&hit_idx) = self.active_index.get(&key) {
             return self.discharge_exact_hit(&key, hit_idx, neg_depth);
         }
-        if let CoindKey::ConjDiff { ref pos, ref neg } = key {
+        let (pos_mu_ge2, neg_mu_ge2) = if let CoindKey::ConjDiff { ref pos, ref neg } = key {
             if let Some(hit_idx) = self.find_subsuming_hyp(pos, neg, neg_depth) {
                 if let Some(top) = self.active_stack.last_mut() {
                     top.min_dep_idx = top.min_dep_idx.min(hit_idx);
                 }
                 return Ok(CoindLookup::Resolved(true));
             }
-            check_poly_conj_diff(
-                arena,
-                pos,
-                neg,
-                &self.active_stack,
-                &self.active_conj_indices,
-            )?;
-        }
+            let pos_mu = count_mu_heads(arena, pos);
+            let neg_mu = count_mu_heads(arena, neg);
+            self.hyp_index.check_poly(pos_mu, neg_mu, pos, neg)?;
+            (pos_mu >= 2, neg_mu >= 2)
+        } else {
+            (false, false)
+        };
         let idx = self.active_stack.len();
-        if matches!(key, CoindKey::ConjDiff { .. }) {
-            self.active_conj_indices.push(idx);
-        }
+        self.hyp_index.push(&key, idx, pos_mu_ge2, neg_mu_ge2);
         self.active_index.insert(key.clone(), idx);
         self.active_stack.push(ActiveHyp {
             key,
             guard_depth: self.guard_depth,
             fn_depth: self.fn_depth,
             neg_depth,
+            pos_mu_ge2,
+            neg_mu_ge2,
             min_dep_idx: usize::MAX,
             min_false_dep_idx: usize::MAX,
             provisional_base: self.provisional_true.len(),
@@ -173,7 +174,7 @@ impl CoindState {
         neg: &[TypeId],
         neg_depth: usize,
     ) -> Option<usize> {
-        let cur_pure = neg.is_empty();
+        let mut best: Option<usize> = None;
         for &p in pos {
             if let Some(&idx) = self.active_index.get(&CoindKey::Empty(p)) {
                 let hyp = &self.active_stack[idx];
@@ -181,38 +182,21 @@ impl CoindState {
                     && neg_depth == hyp.neg_depth
                     && self.fn_depth == hyp.fn_depth
                 {
-                    return Some(idx);
+                    best = Some(best.map_or(idx, |b| b.min(idx)));
                 }
             }
         }
-        if pos.len().saturating_mul(neg.len()) <= 16 {
-            for &p in pos {
-                for &n in neg {
-                    if let Some(&idx) = self.active_index.get(&CoindKey::Subtype(p, n)) {
-                        let hyp = &self.active_stack[idx];
-                        if self.guard_depth > hyp.guard_depth && neg_depth == hyp.neg_depth {
-                            return Some(idx);
-                        }
-                    }
-                }
-            }
+        if let Some(idx) = self.hyp_index.find_subsuming(
+            &self.active_stack,
+            self.guard_depth,
+            self.fn_depth,
+            pos,
+            neg,
+            neg_depth,
+        ) {
+            best = Some(best.map_or(idx, |b| b.min(idx)));
         }
-        for &idx in &self.active_conj_indices {
-            let hyp = &self.active_stack[idx];
-            if self.guard_depth > hyp.guard_depth
-                && neg_depth == hyp.neg_depth
-                && let CoindKey::ConjDiff {
-                    pos: hpos,
-                    neg: hneg,
-                } = &hyp.key
-                && !((cur_pure || hneg.is_empty()) && self.fn_depth > hyp.fn_depth)
-                && is_sorted_subset(hpos, pos)
-                && is_sorted_subset(hneg, neg)
-            {
-                return Some(idx);
-            }
-        }
-        None
+        best
     }
 
     /// Pops the topmost active coinductive hypothesis after its subgoal produces
@@ -224,9 +208,8 @@ impl CoindState {
             return;
         };
         let my_idx = self.active_stack.len();
-        if self.active_conj_indices.last() == Some(&my_idx) {
-            self.active_conj_indices.pop();
-        }
+        self.hyp_index
+            .pop(&frame.key, my_idx, frame.pos_mu_ge2, frame.neg_mu_ge2);
         self.active_index.remove(&frame.key);
 
         let outer_false_dep = frame.min_false_dep_idx < my_idx;
@@ -317,7 +300,7 @@ const fn key_is_pure_empty(key: &CoindKey) -> bool {
     }
 }
 
-fn is_sorted_subset(sub: &[TypeId], sup: &[TypeId]) -> bool {
+pub(crate) fn is_sorted_subset(sub: &[TypeId], sup: &[TypeId]) -> bool {
     if sub.len() > sup.len() {
         return false;
     }
@@ -338,39 +321,6 @@ fn count_mu_heads(arena: &TypeArena, ids: &[TypeId]) -> usize {
     ids.iter()
         .filter(|&&id| matches!(arena.get(id), Some(TypeNode::Mu { .. })))
         .count()
-}
-
-fn check_poly_conj_diff(
-    arena: &TypeArena,
-    pos: &[TypeId],
-    neg: &[TypeId],
-    active_stack: &[ActiveHyp],
-    active_conj_indices: &[usize],
-) -> Result<(), TypeRefusal> {
-    let pos_mu = count_mu_heads(arena, pos);
-    let neg_mu = count_mu_heads(arena, neg);
-    if pos_mu < 3 && neg_mu < 3 && (pos_mu < 2 || neg_mu < 2) {
-        return Ok(());
-    }
-    for &idx in active_conj_indices {
-        if let CoindKey::ConjDiff {
-            pos: hpos,
-            neg: hneg,
-        } = &active_stack[idx].key
-        {
-            let anc_pos_mu = count_mu_heads(arena, hpos);
-            let anc_neg_mu = count_mu_heads(arena, hneg);
-            let neg_grows = neg_mu >= 3 && anc_neg_mu >= 2 && hneg.as_ref() != neg;
-            let pos_grows = pos_mu >= 3 && anc_pos_mu >= 2 && hpos.as_ref() != pos;
-            let both_multi = pos_mu >= 2 && neg_mu >= 2 && anc_pos_mu >= 2 && anc_neg_mu >= 2;
-            if neg_grows || pos_grows || both_multi {
-                return Err(TypeRefusal::compound_dnf_cross_product(
-                    "multi-way recursive Boolean product exceeds polynomial core",
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn key_contains_mu(arena: &TypeArena, key: &CoindKey) -> bool {

@@ -6,8 +6,7 @@ use zed_intern::{Interner, SymId};
 use crate::analysis::collect_pattern_bindings;
 use crate::keypath_hash::hash_value_iter_opt;
 use crate::term::{
-    DiscardMode, FixKind, FoldOp, FoldPolicy, GuardPos, PortOp, ReindexWitness, Term, TermArena,
-    TermId,
+    DiscardMode, FixKind, FoldOp, GuardPos, PortOp, ReindexWitness, Term, TermArena, TermId,
 };
 use crate::term_hash::{TermWork, hash_pattern_iter, hash_sym};
 
@@ -311,11 +310,7 @@ fn enter_term_hash_gen_rec(
         } => {
             h.write_tag(18);
             h.write_u32(*depth);
-            h.write_tag(match policy {
-                FoldPolicy::Default => 0,
-                FoldPolicy::CanonicalTree => 1,
-                FoldPolicy::Compensated => 2,
-            });
+            h.write_tag(policy.to_tag());
             let op_children = match op {
                 FoldOp::Prim(p) => {
                     h.write_tag(0);

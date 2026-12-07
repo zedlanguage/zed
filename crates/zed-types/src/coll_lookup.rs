@@ -57,6 +57,7 @@ pub fn classify_lookup(arena: &mut TypeArena, recv_ty: TypeId, key_ty: TypeId) -
                 LookupOutcome::InvalidReceiver
             }
         }
+        TypeNode::Record(rec) => classify_record_lookup(arena, &rec, key_ty),
         TypeNode::Union(arms) => classify_union_lookup(arena, &arms, key_ty),
         TypeNode::Inter(arms) => classify_inter_lookup(arena, &arms, key_ty),
         TypeNode::Diff(lhs, rhs) => classify_diff_lookup(arena, lhs, rhs, key_ty),
@@ -65,6 +66,42 @@ pub fn classify_lookup(arena: &mut TypeArena, recv_ty: TypeId, key_ty: TypeId) -
             miss: MissAtomKind::OutOfBounds,
         },
         _ => LookupOutcome::InvalidReceiver,
+    }
+}
+
+fn classify_record_lookup(
+    arena: &mut TypeArena,
+    rec: &crate::record::RecordType,
+    key_ty: TypeId,
+) -> LookupOutcome {
+    if rec.fields.is_empty() {
+        return if rec.open {
+            LookupOutcome::Total(arena.any)
+        } else {
+            LookupOutcome::AlwaysMiss
+        };
+    }
+    let label_tys: Vec<TypeId> = rec.fields.iter().map(|f| arena.atom(f.name)).collect();
+    let labels = arena.union(label_tys.iter().copied());
+    let mut selected = Vec::new();
+    for (field, &label_ty) in rec.fields.iter().zip(&label_tys) {
+        if !is_disjoint(arena, key_ty, label_ty).unwrap_or(true) {
+            selected.push(field.ty);
+        }
+    }
+    if is_subtype(arena, key_ty, labels).unwrap_or(false) {
+        return LookupOutcome::Total(arena.union(selected));
+    }
+    if rec.open {
+        return LookupOutcome::Total(arena.any);
+    }
+    if selected.is_empty() {
+        LookupOutcome::AlwaysMiss
+    } else {
+        LookupOutcome::Fallible {
+            val: arena.union(selected),
+            miss: MissAtomKind::NotFound,
+        }
     }
 }
 
@@ -225,7 +262,7 @@ fn default_miss_kind(arena: &TypeArena, recv: TypeId) -> Option<MissAtomKind> {
                 MissAtomKind::NotFound
             })
         }
-        TypeNode::Set(_) => Some(MissAtomKind::NotFound),
+        TypeNode::Set(_) | TypeNode::Record(_) => Some(MissAtomKind::NotFound),
         _ => None,
     }
 }

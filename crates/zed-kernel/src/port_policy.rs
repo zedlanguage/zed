@@ -7,8 +7,47 @@ use zed_num::Int;
 
 use crate::error::KernelError;
 use crate::keypath_hash::hash_value_iter_opt;
-use crate::port::{Commutes, PortHost, PureRegionCtx, PureRegionKind};
+use crate::port::PortHost;
 use crate::value::Value;
+
+/// Declared commutation class of a port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Commutes {
+    /// Every pair of operations commutes regardless of order (`#all`).
+    All,
+    /// Operations may run in any order and draw results keyed by keypath (`#interchangeable`).
+    Interchangeable,
+    /// Output writes are ordered canonically by entry keypath (`#keypath`).
+    Keypath,
+    /// Reads commute; writes to distinct keys commute (`#distinctKeys`).
+    DistinctKeys,
+    /// No two operations commute (`#none`).
+    None,
+}
+
+/// Pure region kind enclosing a port operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PureRegionKind {
+    /// Family introduction (`fam`).
+    Fam,
+    /// Key/value reindex (`reindex`).
+    Reindex,
+    /// Domain filter (`discard`).
+    Discard,
+    /// Level reduction (`fold`).
+    Fold,
+    /// Fixpoint evaluation (`fix`).
+    Fix,
+}
+
+/// Active pure-region context tracked on the evaluator stack.
+#[derive(Clone, Debug)]
+pub struct PureRegionCtx {
+    /// Kind of enclosing pure region.
+    pub kind: PureRegionKind,
+    /// Entry keypath within this pure region (empty for `Fold` and `Fix`).
+    pub keypath: Vec<Value>,
+}
 
 /// Validates whether a port operation is permitted inside all enclosing pure
 /// regions in `pure_stack`.
@@ -66,6 +105,28 @@ pub fn check_port_in_pure_regions(
         }
     }
     Ok(())
+}
+
+/// Validates a port `push` inside pure regions, enforcing that `#distinctKeys`
+/// pushes carry an explicit key (`design/appendix/01-kernel §1.8(h)`).
+pub(crate) fn check_port_push_in_pure_regions(
+    pure_stack: &[PureRegionCtx],
+    port: SymId,
+    has_key: bool,
+    ports: &dyn PortHost,
+) -> Result<(), KernelError> {
+    check_port_in_pure_regions(pure_stack, port, true, ports)?;
+    if has_key || ports.is_log(port) || ports.commutes(port) != Some(Commutes::DistinctKeys) {
+        return Ok(());
+    }
+    match pure_stack.first() {
+        Some(ctx) => Err(KernelError::DisallowedPortInPureRegion {
+            port,
+            commutes: Commutes::DistinctKeys,
+            region: ctx.kind,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Derives a deterministic, interner-independent integer draw for an

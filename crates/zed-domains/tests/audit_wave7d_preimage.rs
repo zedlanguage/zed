@@ -3,11 +3,10 @@
 use zed_num::{CanonF64, Int, Rat};
 
 use zed_domains::{
-    AcyclicLinearSolver, CmpOp, Congruence, DiffConstraint, DiffGraph, DiffSolution,
-    FloatInterval64, Guard, InjectivityOutcome, IntDomain, Interval, KeyDomain, KeyExpr,
-    LinearConstraint, LinearSolution, LinearTerm, PieceBranch, PreimageOutcome, RefusalKind,
-    ScalarDomain, UtvpiConstraint, UtvpiSolution, UtvpiSolver, VarId, check_injective,
-    narrow_guard,
+    AcyclicLinearSolver, CmpOp, Congruence, DiffConstraint, DiffGraph, FloatInterval64, Guard,
+    InjectivityOutcome, IntDomain, Interval, KeyDomain, KeyExpr, LinearConstraint, LinearSolution,
+    LinearTerm, PieceBranch, PreimageOutcome, RefusalKind, ScalarDomain, UtvpiConstraint,
+    UtvpiSolution, UtvpiSolver, VarId, check_injective, narrow_guard,
 };
 
 #[test]
@@ -320,7 +319,7 @@ fn wave7d_targeted_branch_coverage_for_ops_acyclic_bfct_piecewise_and_utvpi() {
         .unwrap();
     assert_eq!(s_eq_lo.solve(), Ok(LinearSolution::Unsat));
 
-    // 3. diff_scc_bfct: multi-child sibling unlink/relink inside BFCT forest.
+    // 3. diff_scc_bfct: unresolved mixed-sign multi-child SCC refuses cleanly with CoupledDenseSystem.
     let mut g_sib = DiffGraph::new(6);
     for (from, to, w) in [
         (0, 1, 1),
@@ -339,7 +338,10 @@ fn wave7d_targeted_branch_coverage_for_ops_acyclic_bfct_piecewise_and_utvpi() {
             .add(DiffConstraint::diff(VarId(to), VarId(from), Int::from(w)))
             .unwrap();
     }
-    assert!(matches!(g_sib.solve(), Ok(DiffSolution::Sat { .. })));
+    assert!(matches!(
+        g_sib.solve(),
+        Err(ref refusal) if refusal.kind == RefusalKind::CoupledDenseSystem
+    ));
 
     // 4. piecewise_cover: left boundary gap + unbounded negative-slope overlap witness.
     let left_gap = KeyExpr::Piecewise {

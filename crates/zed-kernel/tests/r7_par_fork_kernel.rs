@@ -435,7 +435,12 @@ fn dag_schedule_eval_scoping_free_vars_and_hashing() {
             domain: Some(dom_rng),
         },
     });
-    let _ = run_term(&a, fix_pf, atoms);
+    assert_eq!(
+        run_term(&a, fix_pf, atoms),
+        Err(KernelError::UndefinedCycle {
+            keys: vec![vint(0), vint(1)]
+        })
+    );
 
     let dag_in_fix = a.alloc(Term::DagSchedule {
         chunks: vec![KernelDagChunk {
@@ -453,5 +458,173 @@ fn dag_schedule_eval_scoping_free_vars_and_hashing() {
             domain: Some(dom_rng),
         },
     });
-    let _ = run_term(&a, fix_dag, atoms);
+    assert_eq!(
+        run_term(&a, fix_dag, atoms),
+        Err(KernelError::UndefinedCycle {
+            keys: vec![vint(0), vint(1)]
+        })
+    );
+}
+
+#[test]
+fn dag_in_fam_keeps_capture() {
+    let mut interner = Interner::new();
+    let atoms = BuiltinAtoms::from_interner(&mut interner);
+    let c = interner.intern("c");
+    let k = interner.intern("k");
+    let ca = interner.intern("a");
+    let mut arena = TermArena::new();
+    let zero = arena.alloc(Term::Lit(vint(0)));
+    let one = arena.alloc(Term::Lit(vint(1)));
+    let two = arena.alloc(Term::Lit(vint(2)));
+    let five = arena.alloc(Term::Lit(vint(5)));
+    let c_ref = arena.alloc(Term::Var(c));
+    let dom = arena.alloc(Term::Range {
+        start: zero,
+        end: Some(two),
+        inclusive: false,
+    });
+    let dag = arena.alloc(Term::DagSchedule {
+        chunks: vec![KernelDagChunk {
+            bind: ca,
+            body: one,
+        }],
+        outputs: vec![ca],
+    });
+    let body = arena.alloc(Term::Prim {
+        prim: Prim::Add,
+        args: vec![dag, c_ref],
+    });
+    let fam = arena.alloc(Term::Fam {
+        domain: dom,
+        key_var: k,
+        body,
+    });
+    let root = arena.alloc(Term::Let {
+        name: c,
+        value: five,
+        body: fam,
+    });
+    let mut want = BTreeMap::new();
+    want.insert(vint(0), vint(6));
+    want.insert(vint(1), vint(6));
+    assert_eq!(run_term(&arena, root, atoms), Ok(Value::Family(want)));
+}
+
+#[test]
+fn dag_in_fix_step_keeps_capture() {
+    let mut interner = Interner::new();
+    let atoms = BuiltinAtoms::from_interner(&mut interner);
+    let c = interner.intern("c");
+    let f = interner.intern("f");
+    let k = interner.intern("k");
+    let ca = interner.intern("a");
+    let mut arena = TermArena::new();
+    let zero = arena.alloc(Term::Lit(vint(0)));
+    let one = arena.alloc(Term::Lit(vint(1)));
+    let two = arena.alloc(Term::Lit(vint(2)));
+    let five = arena.alloc(Term::Lit(vint(5)));
+    let init = arena.alloc(Term::Lit(Value::Family(BTreeMap::new())));
+    let c_ref = arena.alloc(Term::Var(c));
+    let dom = arena.alloc(Term::Range {
+        start: zero,
+        end: Some(two),
+        inclusive: false,
+    });
+    let dag = arena.alloc(Term::DagSchedule {
+        chunks: vec![KernelDagChunk {
+            bind: ca,
+            body: one,
+        }],
+        outputs: vec![ca],
+    });
+    let step = arena.alloc(Term::Prim {
+        prim: Prim::Add,
+        args: vec![dag, c_ref],
+    });
+    let fx = arena.alloc(Term::Fix {
+        self_var: f,
+        init,
+        step,
+        kind: zed_kernel::FixKind::Definedness {
+            key_var: k,
+            domain: Some(dom),
+        },
+    });
+    let root = arena.alloc(Term::Let {
+        name: c,
+        value: five,
+        body: fx,
+    });
+    let mut want = BTreeMap::new();
+    want.insert(vint(0), vint(6));
+    want.insert(vint(1), vint(6));
+    assert_eq!(run_term(&arena, root, atoms), Ok(Value::Family(want)));
+}
+
+#[test]
+fn dag_in_nested_fam_reads_inner_capture() {
+    let mut interner = Interner::new();
+    let atoms = BuiltinAtoms::from_interner(&mut interner);
+    let c = interner.intern("c");
+    let i = interner.intern("i");
+    let j = interner.intern("j");
+    let ca = interner.intern("a");
+    let mut arena = TermArena::new();
+    let zero = arena.alloc(Term::Lit(vint(0)));
+    let one = arena.alloc(Term::Lit(vint(1)));
+    let ten = arena.alloc(Term::Lit(vint(10)));
+    let twenty = arena.alloc(Term::Lit(vint(20)));
+    let c_ref = arena.alloc(Term::Var(c));
+    let dom = arena.alloc(Term::Range {
+        start: zero,
+        end: Some(one),
+        inclusive: false,
+    });
+    let dag = arena.alloc(Term::DagSchedule {
+        chunks: vec![KernelDagChunk {
+            bind: ca,
+            body: one,
+        }],
+        outputs: vec![ca],
+    });
+    let inner_body = arena.alloc(Term::Prim {
+        prim: Prim::Add,
+        args: vec![dag, c_ref],
+    });
+    let inner_fam = arena.alloc(Term::Fam {
+        domain: dom,
+        key_var: j,
+        body: inner_body,
+    });
+    let inner_let = arena.alloc(Term::Let {
+        name: c,
+        value: twenty,
+        body: inner_fam,
+    });
+    let inner_at = arena.alloc(Term::Prim {
+        prim: Prim::At,
+        args: vec![inner_let, zero],
+    });
+    let c_sub_c = arena.alloc(Term::Prim {
+        prim: Prim::Sub,
+        args: vec![c_ref, c_ref],
+    });
+    let outer_body = arena.alloc(Term::Prim {
+        prim: Prim::Add,
+        args: vec![c_sub_c, inner_at],
+    });
+    let outer_fam = arena.alloc(Term::Fam {
+        domain: dom,
+        key_var: i,
+        body: outer_body,
+    });
+    let root = arena.alloc(Term::Let {
+        name: c,
+        value: ten,
+        body: outer_fam,
+    });
+    let mut want = BTreeMap::new();
+    want.insert(vint(0), vint(21));
+    assert_eq!(run_term(&arena, root, atoms), Ok(Value::Family(want)));
 }

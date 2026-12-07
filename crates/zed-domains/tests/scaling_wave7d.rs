@@ -13,8 +13,8 @@ use zed_benchkit::{
 };
 use zed_domains::{
     AcyclicLinearSolver, CmpOp, DiffConstraint, DiffGraph, DiffSolution, DiffUnsatWitness,
-    Interval, LinearConstraint, LinearSolution, LinearTerm, UtvpiConstraint, UtvpiSolution,
-    UtvpiSolver, VarId,
+    Interval, LinearConstraint, LinearSolution, LinearTerm, RefusalKind, UtvpiConstraint,
+    UtvpiSolution, UtvpiSolver, VarId,
 };
 use zed_num::{Int, Rat};
 
@@ -151,9 +151,10 @@ fn wave7d_adversarial_o_n_log_n_scaling_suite() {
     .unwrap();
     assert_scaling(&chord_rep);
 
-    // 3. Mixed-sign BFCT negative cycle: alternating +1 / -2 around ring + chord.
+    // 3. Mixed-sign alternating +1 / -2 ring + chord: O(|C| + |E_C|) deterministic
+    //    CoupledDenseSystem refusal (never enters Θ(|C|·|E_C|) BFCT relaxation).
     let bfct_rep = check_scaling(
-        "diff_growing_single_scc_bfct_mixed_cycle",
+        "diff_growing_single_scc_mixed_refusal",
         256,
         3,
         |n| {
@@ -186,13 +187,12 @@ fn wave7d_adversarial_o_n_log_n_scaling_suite() {
             (g, n)
         },
         |(g, _)| {
-            let sol = g.solve().unwrap();
+            let res = g.solve();
             assert!(matches!(
-                sol,
-                DiffSolution::Unsat(DiffUnsatWitness::NegativeCycle { ref total_weight, .. })
-                    if total_weight.is_negative()
+                res,
+                Err(ref refusal) if refusal.kind == RefusalKind::CoupledDenseSystem
             ));
-            black_box(sol)
+            black_box(res)
         },
     )
     .unwrap();
@@ -302,7 +302,7 @@ fn wave7d_adversarial_o_n_log_n_scaling_suite() {
                             && bounds[0] == Interval::from_i64(0, 1)
                             && bounds[*n - 1] == Interval::from_i64(0, 1)
                 ),
-                "wide sum must be Sat, got {sol:?}"
+                "wide sum must return Narrowed, got {sol:?}"
             );
             black_box(sol)
         },

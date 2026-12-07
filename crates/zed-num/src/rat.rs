@@ -13,6 +13,8 @@ use crate::int::Int;
 mod float_conv;
 mod sort;
 
+pub use float_conv::RoundMode;
+
 /// Exact canonical rational number (`rat` in Zed).
 ///
 /// Invariant: `den > 0` and `gcd(|num|, den) == 1`. Equality, ordering, and

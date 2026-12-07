@@ -787,8 +787,8 @@ fn mu_edge_coverage_boolean_spines_open_subst_and_group_forms() {
         name: None,
         body: x0,
     });
-    assert!(zed_types::normalize_dnf(&arena, x0).is_ok());
-    assert!(zed_types::normalize_dnf(&arena, raw_bad_mu).is_ok());
+    assert!(zed_types::normalize_dnf(&arena, x0).is_err());
+    assert!(zed_types::normalize_dnf(&arena, raw_bad_mu).is_err());
     assert_eq!(record_field_type(&mut arena, raw_bad_mu, f1), None);
     assert_eq!(record_fields(&mut arena, raw_bad_mu), None);
     assert_eq!(record_with_field(&mut arena, raw_bad_mu, f1, int_ty), None);

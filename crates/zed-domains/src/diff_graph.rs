@@ -8,17 +8,18 @@
 //! - Simple single-cycle SCCs (`|E_C| == |C|`, including equality chains `x == y`):
 //!   exact `O(|C|)` cycle-sum check + 2-pass exact potential propagation.
 //! - Non-negative-weight SCCs: exact `O((|C| + |E_C|) log |C|)` Dijkstra.
-//! - Multi-cycle negative-weight SCCs: exact per-SCC Bellman–Ford (`O(|C| * |E_C|)`)
-//!   certifying negative-cycle freedom (or emitting a verified
+//! - Multi-cycle negative-weight SCCs: strictly `O(|C| + |E_C|)` non-positive-subgraph
+//!   pass certifying negative-cycle freedom (or emitting a verified
 //!   [`DiffUnsatWitness::NegativeCycle`]) and computing Johnson potentials so
-//!   bound/model passes run in `O((|C| + |E_C|) log |C|)` Dijkstra.
+//!   bound/model passes run in `O((|C| + |E_C|) log |C|)` Dijkstra, or returning
+//!   [`DomainRefusal::coupled_dense_system`] when mixed-sign edges remain violated.
 
 use zed_ds::{DiGraph, NodeId, SccResult, tarjan_scc};
 use zed_num::Int;
 
 use crate::bound::Bound;
 use crate::constraint::{DiffConstraint, VarId};
-use crate::diff_scc::{SccSchedule, prepare_sccs, propagate_scc_potentials};
+use crate::diff_scc::{SccFailure, SccSchedule, prepare_sccs, propagate_scc_potentials};
 use crate::interval::Interval;
 use crate::refusal::DomainRefusal;
 
@@ -147,7 +148,8 @@ impl DiffGraph {
         let scc = tarjan_scc(&fwd.graph);
         let schedule = match prepare_sccs(&fwd, &scc, self.var_count) {
             Ok(s) => s,
-            Err(witness) => return Ok(DiffSolution::Unsat(witness)),
+            Err(SccFailure::Witness(witness)) => return Ok(DiffSolution::Unsat(witness)),
+            Err(SccFailure::Refused(refusal)) => return Err(refusal),
         };
         let rev_edges: Vec<(u32, u32, Int)> = sys
             .edges

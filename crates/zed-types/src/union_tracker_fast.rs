@@ -452,27 +452,33 @@ pub(crate) fn subtract_flat_union(
     let Some(TypeNode::Union(arms)) = arena.get(rem).cloned() else {
         return Ok(arena.diff(rem, cover));
     };
-    if arms.len() > 64 {
-        return Ok(arena.diff(rem, cover));
-    }
     let cover_carriers = arena.carriers(cover);
-    let mut next = Vec::with_capacity(arms.len());
+    let mut pending: Vec<(TypeId, Option<(TypeId, TypeId)>)> = Vec::with_capacity(arms.len());
     for &arm in arms.iter() {
         if !arena.carriers(arm).intersects(cover_carriers) {
-            next.push(arm);
-            continue;
-        }
-        let d = arena.diff(arm, cover);
-        let mut engine = EmptyEngine::new(arena);
-        if engine.is_empty(d)? {
-            continue;
-        }
-        let inter = intersect_branch_structural(arena, arm, cover);
-        let mut e2 = EmptyEngine::new(arena);
-        if e2.is_empty(inter)? {
-            next.push(arm);
+            pending.push((arm, None));
         } else {
-            next.push(d);
+            let d = arena.diff(arm, cover);
+            let inter = intersect_branch_structural(arena, arm, cover);
+            pending.push((arm, Some((d, inter))));
+        }
+    }
+    let mut next = Vec::with_capacity(arms.len());
+    {
+        let mut engine = EmptyEngine::new(arena);
+        for (arm, pair) in pending {
+            let Some((d, inter)) = pair else {
+                next.push(arm);
+                continue;
+            };
+            if engine.is_empty(d)? {
+                continue;
+            }
+            if engine.is_empty(inter)? {
+                next.push(arm);
+            } else {
+                next.push(d);
+            }
         }
     }
     Ok(arena.union(next))

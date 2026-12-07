@@ -1,6 +1,6 @@
-//! Per-SCC classification, Bellman–Ford negative-cycle detection and Johnson
-//! potential computation, and Johnson-reweighted Dijkstra propagation for
-//! [`crate::diff_graph`].
+//! Per-SCC classification, linear `O(|C| + |E_C|)` non-positive-subgraph
+//! negative-cycle detection and Johnson potential computation, and
+//! Johnson-reweighted Dijkstra propagation for [`crate::diff_graph`].
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -11,6 +11,15 @@ use zed_num::Int;
 use crate::constraint::VarId;
 use crate::diff_graph::{DiffUnsatWitness, WeightedCsr, relax_edge};
 use crate::diff_scc_bfct::solve_mixed_scc;
+use crate::refusal::DomainRefusal;
+
+/// Failure mode returned by [`prepare_sccs`].
+pub(crate) enum SccFailure {
+    /// Verified negative-cycle unsatisfiability witness.
+    Witness(DiffUnsatWitness),
+    /// Deterministic structural refusal for a mixed-sign SCC outside `O(|C| + |E_C|)`.
+    Refused(DomainRefusal),
+}
 
 /// Structural solver dispatch class for a single Tarjan SCC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,15 +41,16 @@ pub(crate) struct SccSchedule {
 /// - Singleton SCCs: `O(1)`.
 /// - Simple cycles (`|E_C| == |C|`): `O(|C|)` exact cycle sum check + exact witness.
 /// - Non-negative multi-cycle SCCs: `O((|C| + |E_C|) log |C|)` Dijkstra.
-/// - Negative-edge multi-cycle SCCs: exact per-SCC Bellman–Ford (`O(|C| * |E_C|)`)
-///   producing either a verified [`DiffUnsatWitness::NegativeCycle`] or valid
-///   Johnson reweighting potentials `h` so all four bound/model passes run in
-///   `O((|C| + |E_C|) log |C|)` Dijkstra.
+/// - Negative-edge multi-cycle SCCs: strictly `O(|C| + |E_C|)` non-positive-subgraph
+///   Tarjan + topological pass producing either a verified
+///   [`DiffUnsatWitness::NegativeCycle`], valid Johnson reweighting potentials `h`
+///   so all four bound/model passes run in `O((|C| + |E_C|) log |C|)` Dijkstra, or
+///   [`DomainRefusal::coupled_dense_system`] when mixed-sign edges remain violated.
 pub(crate) fn prepare_sccs(
     csr: &WeightedCsr,
     scc: &SccResult,
     var_count: usize,
-) -> Result<SccSchedule, DiffUnsatWitness> {
+) -> Result<SccSchedule, SccFailure> {
     let mut kinds = Vec::with_capacity(scc.components.len());
     let mut local_idx: Option<Vec<usize>> = None;
     let mut potentials: Option<Vec<Int>> = None;
@@ -55,10 +65,10 @@ pub(crate) fn prepare_sccs(
         if is_simple_cycle {
             if cycle_sum.is_negative() {
                 let cycle = trace_simple_cycle_vars(csr, scc, cid, comp);
-                return Err(DiffUnsatWitness::NegativeCycle {
+                return Err(SccFailure::Witness(DiffUnsatWitness::NegativeCycle {
                     cycle,
                     total_weight: cycle_sum,
-                });
+                }));
             }
             kinds.push(SccKind::SimpleCycle);
         } else if all_non_neg {

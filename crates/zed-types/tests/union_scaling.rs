@@ -9,9 +9,10 @@ use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
     WorkExpectation, black_box, check_scaling, check_scaling_fresh,
 };
+use zed_domains::Interval;
 use zed_intern::Interner;
 use zed_num::Int;
-use zed_types::{MatchTracker, PatArena, PatNode, TypeArena, format_witness};
+use zed_types::{MatchTracker, PatArena, PatNode, TypeArena, format_witness, narrow_union_type};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -274,6 +275,43 @@ fn union_narrow_o_n_log_n_scaling_suite() {
     )
     .unwrap();
     assert_scaling(&recs_rep);
+
+    // 5. Tagged `narrow_union_type` across `n = 64 -> 512` arms proving `ArmBuckets`
+    //    eliminates the 64-arm cutoff without `O(n^2)` pairwise intersection blowup.
+    let narrow_rep = check_scaling_fresh(
+        "narrow_union_tagged_arm_buckets_64_to_512",
+        64,
+        3,
+        |n| {
+            let mut interner = Interner::new();
+            let mut arena = TypeArena::new();
+            let ii = arena.tuple([arena.int_ty, arena.int_ty]);
+            let iv = arena.int_interval(Interval::from_i64(0, 5));
+            let iv_any = arena.tuple([iv, arena.any]);
+            let mut scrut_arms = Vec::with_capacity(n);
+            let mut pat_arms = Vec::with_capacity(n);
+            for i in 0..n {
+                let tag = interner.intern(&format!("b{i}"));
+                scrut_arms.push(arena.atom_payload(tag, ii));
+                pat_arms.push(arena.atom_payload(tag, iv_any));
+            }
+            let scrut = arena.union(scrut_arms);
+            let pat = arena.union(pat_arms);
+            (arena, scrut, pat)
+        },
+        |(mut arena, scrut, pat)| {
+            let narrowed = narrow_union_type(&mut arena, scrut, pat);
+            assert!(matches!(narrowed, Ok(ty) if ty != arena.never));
+            black_box((arena, narrowed))
+        },
+    );
+    assert!(
+        narrow_rep.is_ok(),
+        "narrow_union_tagged_arm_buckets_64_to_512 failed: {narrow_rep:?}"
+    );
+    if let Ok(rep) = narrow_rep {
+        assert_scaling(&rep);
+    }
     assert_quadratic_negative_control();
 }
 

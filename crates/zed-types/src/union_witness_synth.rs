@@ -12,7 +12,7 @@ use crate::union::payload_expr_to_ty;
 use crate::union_witness::{TypeWitness, WitnessHints};
 use crate::union_witness_compound::{
     CompoundCandidate, NextBoxMode, collect_compound_candidates, expand_coord_at,
-    witness_to_exact_type,
+    reduce_unit_boxes, witness_to_exact_type,
 };
 use crate::union_witness_scalar::synth_scalar_witness;
 
@@ -297,6 +297,21 @@ fn push_compound_candidate(
                 results.push(res);
                 return Ok(());
             }
+            let Some((coords, boxes)) = reduce_unit_boxes(arena, coords, boxes)? else {
+                results.push(None);
+                return Ok(());
+            };
+            if boxes.is_empty() {
+                work.push(SynthFrame::StepCoords(Box::new(CoordState {
+                    field_names,
+                    coords,
+                    boxes,
+                    coord_idx: 0,
+                    chosen: Vec::new(),
+                    active_boxes: Vec::new(),
+                })));
+                return Ok(());
+            }
             if let Some(axis_idx) = find_single_falsifying_axis(arena, &coords, &boxes)? {
                 let mut narrowed = coords;
                 let neg_union = arena.union(boxes.iter().map(|b| b[axis_idx]));
@@ -330,9 +345,6 @@ fn find_single_falsifying_axis(
     coords: &[TypeId],
     boxes: &[Vec<TypeId>],
 ) -> Result<Option<usize>, TypeRefusal> {
-    if boxes.is_empty() {
-        return Ok(None);
-    }
     for (c, &base_ty) in coords.iter().enumerate() {
         let neg_union = arena.union(boxes.iter().map(|b| b[c]));
         let outside = arena.diff(base_ty, neg_union);

@@ -180,6 +180,14 @@ impl DoubleExp {
     }
 }
 
+/// Computes `base_abs ^ exp` (inverted when `invert` is true) in normalized
+/// double-double (`DoubleExp`, ~106 bits of precision) via binary exponentiation.
+///
+/// Error bound: assuming early squarings of `1 +/- j * 2^-53` stay exact in
+/// double-double, step `k` introduces relative error `<= 2^(2k - 157)`, which is
+/// amplified by at most `2^(62 - k)` over the remaining steps, giving total
+/// relative error `<= 2^-69` — well inside the `2^-54` budget required for
+/// faithful (`< 1 ulp`) rounding to `f64` across all `|exp| <= 2^62`.
 fn dd_pow_pos(base_abs: f64, mut exp: u64, invert: bool) -> f64 {
     let growing = base_abs > 1.0;
     let mut cur = DoubleExp::from_pos_f64(base_abs);

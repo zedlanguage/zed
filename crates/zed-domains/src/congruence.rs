@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use zed_num::{DEFAULT_CRT_MAX_BITS, Int, NumError, crt, gcd};
+use zed_num::{DEFAULT_CRT_MAX_BITS, DEFAULT_POW_MAX_BITS, Int, NumError, crt, gcd};
 
 use crate::refusal::DomainRefusal;
 
@@ -194,6 +194,47 @@ impl Congruence {
         let m2_r1 = other.modulus.mul(&self.residue).abs();
         let m = gcd(&gcd(&m1_m2, &m1_r2), &m2_r1);
         Self::new(m, self.residue.mul(&other.residue))
+    }
+
+    /// Sound forward integer power `self^exp` in `O(log exp)` modular steps.
+    ///
+    /// - `exp == 0` yields `{1}`.
+    /// - Singletons compute exact `residue^exp` bounded by [`DEFAULT_POW_MAX_BITS`],
+    ///   falling back soundly to `ℤ` on bit-width overflow.
+    /// - Non-trivial moduli preserve `modulus` via iterative binary exponentiation
+    ///   modulo `modulus` (`x ≡ r (mod m) => x^exp ≡ r^exp (mod m)`), keeping
+    ///   all intermediates strictly below `modulus`.
+    #[must_use]
+    pub fn pow(&self, exp: u32) -> Self {
+        if exp == 0 {
+            return Self::singleton(Int::one());
+        }
+        if self.is_singleton() {
+            return self
+                .residue
+                .pow_checked(&Int::from(u64::from(exp)), DEFAULT_POW_MAX_BITS)
+                .map_or_else(|_| Self::top(), Self::singleton);
+        }
+        if self.is_top() {
+            return Self::top();
+        }
+        let m = &self.modulus;
+        let mut result = Int::one();
+        let mut base = self.residue.clone();
+        let mut remaining = exp;
+        while remaining > 0 {
+            if (remaining & 1) == 1 {
+                result = result.mul(&base).rem_positive(m).unwrap_or_default();
+            }
+            remaining >>= 1;
+            if remaining > 0 {
+                base = base.mul(&base).rem_positive(m).unwrap_or_default();
+            }
+        }
+        Self {
+            modulus: m.clone(),
+            residue: result,
+        }
     }
 }
 

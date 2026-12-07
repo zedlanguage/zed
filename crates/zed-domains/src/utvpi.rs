@@ -4,7 +4,8 @@
 //! Combines:
 //! 1. Direct & same-pair integer tightening (`2x <= c => x <= floor(c / 2)`),
 //! 2. Exact [`DiffGraph`] shortest-path propagation over all SCCs,
-//! 3. Derived multi-hop diagonal `2x <= d(x-, x+)` closure back into `bounds`,
+//! 3. Zero-reduced-weight SCC and direct condensed cross diagonal `2x <= d(x-, x+)`
+//!    tightening back into `bounds` in `O(V + E)`,
 //! 4. Exact `O(V + E)` 2-SAT half-integral rounding (deciding integer `Sat` vs
 //!    `Unsat` cleanly without exponential splitting).
 
@@ -142,11 +143,7 @@ impl UtvpiSolver {
         else {
             return Ok(UtvpiSolution::Unsat);
         };
-        if self.satisfies_all(&model) {
-            Ok(UtvpiSolution::Sat { bounds, model })
-        } else {
-            Ok(UtvpiSolution::Unsat)
-        }
+        verify_model(&self.constraints, bounds, model)
     }
 
     fn build_doubled_diff(&self, self_bounds: &mut [Interval]) -> DiffGraph {
@@ -168,9 +165,19 @@ impl UtvpiSolver {
         }
         diff
     }
+}
 
-    fn satisfies_all(&self, model: &[Int]) -> bool {
-        self.constraints.iter().all(|c| c.satisfied_by(model))
+fn verify_model(
+    constraints: &[UtvpiConstraint],
+    bounds: Vec<Interval>,
+    model: Vec<Int>,
+) -> Result<UtvpiSolution, DomainRefusal> {
+    if constraints.iter().all(|c| c.satisfied_by(&model)) {
+        Ok(UtvpiSolution::Sat { bounds, model })
+    } else {
+        Err(DomainRefusal::invalid_constraint(
+            "internal: UTVPI model failed verification",
+        ))
     }
 }
 
@@ -252,4 +259,22 @@ const fn pos_var(v: VarId) -> VarId {
 
 const fn neg_var(v: VarId) -> VarId {
     VarId(v.0 * 2 + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::refusal::RefusalKind;
+
+    #[test]
+    fn verify_model_returns_refusal_instead_of_unsat_on_invalid_model() {
+        let cs = [UtvpiConstraint::upper(VarId(0), Int::zero())];
+        let bad = verify_model(&cs, vec![Interval::top()], vec![Int::one()]);
+        assert!(matches!(
+            bad,
+            Err(ref refusal) if refusal.kind == RefusalKind::InvalidConstraint
+        ));
+        let ok = verify_model(&cs, vec![Interval::at_most(Int::zero())], vec![Int::zero()]);
+        assert!(matches!(ok, Ok(UtvpiSolution::Sat { .. })));
+    }
 }

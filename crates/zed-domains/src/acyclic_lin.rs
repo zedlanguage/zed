@@ -1,10 +1,14 @@
 //! Tractable `O((V + E) log V)` acyclic / triangular linear equality and
-//! inequality propagation solver over exact [`Rat`] and integer [`Interval`]s.
+//! inequality sound narrowing solver over exact [`Rat`] and integer [`Interval`]s.
 //!
-//! Strictly separates tractable acyclic/triangular systems (solved via Kahn
-//! degree-1 peeling + topological interval substitution in `O((V + E) log V)`)
-//! from coupled multi-variable cyclic ILP cores, which are deterministically
-//! refused via [`DomainRefusal::coupled_dense_system`].
+//! Performs sound narrowing over acyclic/triangular systems (via Kahn degree-1
+//! peeling + topological interval/GCD substitution in `O((V + E) log V)`):
+//! [`LinearSolution::Unsat`] is mathematically exact over `ℤ^n`, whereas
+//! [`LinearSolution::Narrowed`] returns sound over-approximating integer
+//! intervals and does **not** guarantee integer feasibility (deciding integer
+//! feasibility of even a single acyclic linear equation is subset-sum hard).
+//! Coupled multi-variable cyclic ILP cores are deterministically refused via
+//! [`DomainRefusal::coupled_dense_system`].
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;

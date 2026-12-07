@@ -7,10 +7,11 @@
 //! 2. Values and committed `PortEntry` traces are identical across `Pull`,
 //!    `Rounds`, and `Chaotic` schedules.
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zed_hash::{FastHashMap, FastHashSet};
-use zed_intern::SymId;
+use zed_intern::{Interner, SymId};
 
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalSession};
@@ -19,6 +20,37 @@ use crate::fix_tx::AttemptResult;
 use crate::keypath::{KeyPath, OriginKind};
 use crate::port::BufferedPush;
 use crate::value::{FamilyId, Value};
+use crate::value_ord::canonical_value_cmp;
+
+struct CanonKey<'i> {
+    key: Value,
+    interner: Option<&'i Interner>,
+}
+
+impl Ord for CanonKey<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match self.interner {
+            Some(i) => {
+                canonical_value_cmp(&self.key, &other.key, i).then_with(|| self.key.cmp(&other.key))
+            }
+            None => self.key.cmp(&other.key),
+        }
+    }
+}
+
+impl PartialOrd for CanonKey<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for CanonKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for CanonKey<'_> {}
 
 impl EvalSession<'_, '_> {
     pub(crate) fn finalize_definedness_cone(
@@ -118,19 +150,19 @@ impl EvalSession<'_, '_> {
         spec: DefinednessSpec,
         target: Value,
     ) -> Result<Vec<Value>, EvalBreak> {
+        let interner = self.interner;
         let mut cone: FastHashSet<Value> = FastHashSet::default();
         let mut waiters: FastHashMap<Value, Vec<Value>> = FastHashMap::default();
         let mut remaining: FastHashMap<Value, usize> = FastHashMap::default();
-        let mut in_ready: FastHashSet<Value> = FastHashSet::default();
-        let mut ready: Vec<Value> = vec![target.clone()];
+        let mut ready: BTreeSet<CanonKey<'_>> = BTreeSet::new();
         let mut committed_keys: Vec<Value> = Vec::new();
         cone.insert(target.clone());
-        in_ready.insert(target);
+        ready.insert(CanonKey {
+            key: target,
+            interner,
+        });
 
-        while !ready.is_empty() {
-            let best_idx = self.pick_canonical_min_idx(&ready);
-            let key = ready.swap_remove(best_idx);
-            in_ready.remove(&key);
+        while let Some(CanonKey { key, .. }) = ready.pop_first() {
             match self.attempt_definedness_key(fix_id, spec, &key)? {
                 AttemptResult::Defined(val, pushes) => {
                     if !pushes.is_empty() {
@@ -146,11 +178,11 @@ impl EvalSession<'_, '_> {
                         for waiter in woken {
                             if let Some(rem) = remaining.get_mut(&waiter) {
                                 *rem = rem.saturating_sub(1);
-                                if *rem == 0
-                                    && cone.contains(&waiter)
-                                    && in_ready.insert(waiter.clone())
-                                {
-                                    ready.push(waiter);
+                                if *rem == 0 && cone.contains(&waiter) {
+                                    ready.insert(CanonKey {
+                                        key: waiter,
+                                        interner,
+                                    });
                                 }
                             }
                         }
@@ -169,8 +201,8 @@ impl EvalSession<'_, '_> {
                     remaining.insert(key.clone(), uniq.len());
                     for dep in uniq {
                         waiters.entry(dep.clone()).or_default().push(key.clone());
-                        if cone.insert(dep.clone()) && in_ready.insert(dep.clone()) {
-                            ready.push(dep);
+                        if cone.insert(dep.clone()) {
+                            ready.insert(CanonKey { key: dep, interner });
                         }
                     }
                 }
@@ -184,14 +216,58 @@ impl EvalSession<'_, '_> {
         }
         Ok(committed_keys)
     }
+}
 
-    fn pick_canonical_min_idx(&self, ready: &[Value]) -> usize {
-        let mut best = 0usize;
-        for idx in 1..ready.len() {
-            if self.cmp_keys(&ready[idx], &ready[best]).is_lt() {
-                best = idx;
-            }
-        }
-        best
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering;
+
+    use zed_intern::{Interner, SymId};
+    use zed_num::Int;
+
+    use super::CanonKey;
+    use crate::value::Value;
+
+    #[test]
+    fn canon_key_ordering_and_eq_consistent_with_and_without_interner() {
+        let mut interner = Interner::new();
+        let sym_b = interner.intern("beta");
+        let sym_a = interner.intern("alpha");
+        let ka = CanonKey {
+            key: Value::atom(sym_a),
+            interner: Some(&interner),
+        };
+        let kb = CanonKey {
+            key: Value::atom(sym_b),
+            interner: Some(&interner),
+        };
+        assert_eq!(ka.partial_cmp(&kb), Some(Ordering::Less));
+        assert_eq!(kb.partial_cmp(&ka), Some(Ordering::Greater));
+        assert!(ka == ka);
+        assert!(ka != kb);
+
+        // Distinct uninterned symbols tie-break by Value::cmp so Eq matches Value::Eq.
+        let u1 = CanonKey {
+            key: Value::atom(SymId(9001)),
+            interner: Some(&interner),
+        };
+        let u2 = CanonKey {
+            key: Value::atom(SymId(9002)),
+            interner: Some(&interner),
+        };
+        assert_eq!(u1.partial_cmp(&u2), Some(Ordering::Less));
+        assert!(u1 != u2);
+
+        let n1 = CanonKey {
+            key: Value::Int(Int::from(1)),
+            interner: None,
+        };
+        let n2 = CanonKey {
+            key: Value::Int(Int::from(2)),
+            interner: None,
+        };
+        assert_eq!(n1.partial_cmp(&n2), Some(Ordering::Less));
+        assert!(n1 != n2);
+        assert!(n1 == n1);
     }
 }

@@ -249,16 +249,14 @@ fn combine_term_fvs(term: &Term, memo: &FastHashMap<TermId, BTreeSet<SymId>>) ->
             }
         }
         Term::DagSchedule { chunks, outputs } => {
-            let mut bound = Vec::with_capacity(chunks.len());
+            let mut bound: FastHashSet<SymId> = FastHashSet::default();
             for ch in chunks {
-                union_fv(&mut out, memo, ch.body, &bound);
-                bound.push(ch.bind);
-            }
-            for &sym in outputs {
-                if !bound.contains(&sym) {
-                    out.insert(sym);
+                if let Some(src) = memo.get(&ch.body) {
+                    out.extend(src.iter().copied().filter(|s| !bound.contains(s)));
                 }
+                bound.insert(ch.bind);
             }
+            out.extend(outputs.iter().copied().filter(|s| !bound.contains(s)));
         }
         other => combine_gen_term_fvs(other, memo, &mut out),
     }

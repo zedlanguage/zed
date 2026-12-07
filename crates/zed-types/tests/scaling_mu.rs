@@ -291,7 +291,7 @@ fn r4_02a_mu_types_pmu_scaling_suite() {
             let neg = has_negative_recursive_occurrence(arena, *ast_mu);
             let fold = is_fold_eligible(arena, *ast_mu);
             assert!(!neg && fold);
-            (neg, fold)
+            black_box((neg, fold))
         },
     )
     .unwrap();
@@ -332,6 +332,52 @@ fn r4_02a_mu_types_pmu_scaling_suite() {
     )
     .unwrap();
     assert_linear_scaling(&repeated_hint_rep, 4.0);
+
+    // 6c. Two-group `ConjDiff` coinduction (`m = 64 -> 512`) proving indexed
+    //     active hypothesis lookup scales linearly (not `O(m^2)`).
+    let two_group_rep = check_scaling(
+        "mu_two_group_conj_diff_coinduction",
+        64,
+        5,
+        |m| {
+            let mut interner = Interner::new();
+            let mut arena = TypeArena::new();
+            let e_ty = arena.atom(interner.intern("e"));
+            let f_ty = arena.atom(interner.intern("f"));
+            let s = interner.intern("s");
+            let mut defs_a = Vec::with_capacity(m);
+            let mut defs_b = Vec::with_capacity(m);
+            for i in 0..m {
+                let next = arena.mu_var(((i + 1) % m) as u32);
+                let step = arena.atom_payload(s, next);
+                defs_a.push((None, arena.union([e_ty, step])));
+                defs_b.push((None, arena.union([f_ty, step])));
+            }
+            let Ok(a) = arena.mu_group(&defs_a) else {
+                assert!(arena.mu_group(&defs_a).is_ok());
+                return (arena, e_ty);
+            };
+            let Ok(b) = arena.mu_group(&defs_b) else {
+                assert!(arena.mu_group(&defs_b).is_ok());
+                return (arena, f_ty);
+            };
+            let q = arena.inter([a[0], b[0]]);
+            (arena, q)
+        },
+        |(arena, q)| {
+            let mut checker = SubtypeChecker::new(black_box(arena));
+            let empty = checker.is_empty(black_box(*q));
+            assert_eq!(empty, Ok(true));
+            black_box(empty)
+        },
+    );
+    assert!(
+        two_group_rep.is_ok(),
+        "two-group coinduction scaling failed: {two_group_rep:?}"
+    );
+    if let Ok(rep) = two_group_rep {
+        assert_linear_scaling(&rep, 4.0);
+    }
 
     // 7. Explicit quadratic negative control proving `zed-benchkit` catches superlinear blowup.
     let neg_res = check_scaling(

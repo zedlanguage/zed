@@ -180,8 +180,6 @@ impl EvalSession<'_, '_> {
             return Err(KernelError::InvalidTerm(tid));
         };
         if let Some(first) = chunks.first() {
-            let saved = self.env.clone();
-            frames.push(Frame::RestoreEnv(saved));
             frames.push(Frame::DagSchedule {
                 tid,
                 cur_idx: 0,
@@ -207,7 +205,8 @@ impl EvalSession<'_, '_> {
         if val.is_atom() {
             return Ok(FrameResult::Next(StepTarget::Apply(val)));
         }
-        self.env.insert(bind, val);
+        let prev = self.env.insert(bind, val);
+        frames.push(Frame::RestoreBind { name: bind, prev });
         let Some(Term::DagSchedule { chunks, outputs }) = self.arena.get(tid) else {
             return Err(KernelError::InvalidTerm(tid));
         };

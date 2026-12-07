@@ -28,7 +28,7 @@ pub use float::{
 };
 pub use float16::{CANON_BF16_NAN_BITS, CANON_F16_NAN_BITS, CanonBf16, CanonF16};
 pub use int::{DEFAULT_POW_MAX_BITS, Int};
-pub use rat::Rat;
+pub use rat::{Rat, RoundMode};
 
 /// Errors raised by partial or resource-bounded exact numeric operations.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]

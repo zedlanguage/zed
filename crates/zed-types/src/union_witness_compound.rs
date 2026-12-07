@@ -254,6 +254,71 @@ pub(crate) fn expand_coord_at(
     out
 }
 
+pub(crate) type ReducedCoordBoxes = (Vec<TypeId>, Vec<Vec<TypeId>>);
+
+/// Eliminates unit boxes (those covering `arity - 1` coordinates) to fixpoint
+/// before any coupled-cover backtracking, mirroring `empty_tuple.rs`.
+///
+/// Any uncoupled tuple cover of arbitrary arity or box count collapses to zero
+/// remaining boxes (or exposes a single falsifying axis) with zero branching.
+pub(crate) fn reduce_unit_boxes(
+    arena: &mut TypeArena,
+    mut coords: Vec<TypeId>,
+    mut boxes: Vec<Vec<TypeId>>,
+) -> Result<Option<ReducedCoordBoxes>, crate::error::TypeRefusal> {
+    while !boxes.is_empty() {
+        let mut next_boxes = Vec::with_capacity(boxes.len());
+        let mut unit_negs: Vec<Vec<TypeId>> = vec![Vec::new(); coords.len()];
+        let mut unit_applied = false;
+        for b in boxes {
+            let mut diffs = Vec::new();
+            for (r, &c_ty) in coords.iter().enumerate() {
+                if b[r] != c_ty {
+                    diffs.push((r, arena.diff(c_ty, b[r])));
+                }
+            }
+            let mut uncovered = Vec::new();
+            {
+                let mut engine = crate::empty::EmptyEngine::new(arena);
+                for (r, d) in diffs {
+                    if !engine.is_empty(d)? {
+                        uncovered.push(r);
+                        if uncovered.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+            match uncovered.as_slice() {
+                [] => return Ok(None),
+                [only_r] => {
+                    unit_negs[*only_r].push(b[*only_r]);
+                    unit_applied = true;
+                }
+                _ => next_boxes.push(b),
+            }
+        }
+        if !unit_applied {
+            boxes = next_boxes;
+            break;
+        }
+        for (r, negs) in unit_negs.into_iter().enumerate() {
+            if !negs.is_empty() {
+                let u = arena.union(negs);
+                coords[r] = arena.diff(coords[r], u);
+            }
+        }
+        let mut engine = crate::empty::EmptyEngine::new(arena);
+        for &c_ty in &coords {
+            if engine.is_empty(c_ty)? {
+                return Ok(None);
+            }
+        }
+        boxes = next_boxes;
+    }
+    Ok(Some((coords, boxes)))
+}
+
 /// Iteratively converts an exact [`TypeWitness`] into its singleton [`TypeId`].
 pub(crate) fn witness_to_exact_type(arena: &mut TypeArena, root: &TypeWitness) -> Option<TypeId> {
     enum Step<'a> {

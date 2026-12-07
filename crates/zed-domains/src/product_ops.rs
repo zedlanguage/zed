@@ -6,6 +6,7 @@ use crate::bound::Bound;
 use crate::congruence::Congruence;
 use crate::finite_set::FiniteSet;
 use crate::interval::Interval;
+use crate::product::IntDomain;
 
 /// Exact `O(|s2|)` subset check for a reduced `(interval, congruence)` pair
 /// (whose `finite` is `None`, so `modulus >= 1`) against a finite set `s2`.
@@ -75,4 +76,15 @@ pub(crate) fn congruences_disjoint(a: &Congruence, b: &Congruence) -> bool {
         .rem_positive(&g)
         .unwrap_or_default()
         .is_zero()
+}
+
+impl IntDomain {
+    /// Sound forward integer power `self^exp` preserving both interval and
+    /// modular congruence precision via reduced-product reduction.
+    #[must_use]
+    pub fn pow(&self, exp: u32) -> Self {
+        let interval = self.interval().pow(exp);
+        let congruence = self.congruence().pow(exp);
+        Self::reduce(interval, congruence, None).unwrap_or_else(Self::top)
+    }
 }

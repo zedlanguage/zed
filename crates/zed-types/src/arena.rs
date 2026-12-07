@@ -1,10 +1,11 @@
 //! Flat owning hash-consed [`TypeArena`], `Copy` [`TypeId`] handle, and
 //! canonical [`TypeNode`] representation.
 //!
-//! Each distinct [`TypeNode`] is stored exactly once in a `zed_ds::Arena` and
-//! deduplicated via `hashbrown::HashTable<TypeId>` with a deterministic
-//! `FxBuildHasher` (zero `.clone()` on interning, zero `Rc`/`Arc`, zero
-//! `thread_local!`).
+//! Each distinct [`TypeNode`] is stored in a `zed_ds::Arena` and deduplicated
+//! via `hashbrown::HashTable<TypeId>` with a deterministic `FxBuildHasher`
+//! (except mutually recursive `mu_group` member nodes, which are allocated
+//! directly without hash-consing so each member keeps a distinct [`TypeId`]).
+//! Zero `.clone()` on interning, zero `Rc`/`Arc`, zero `thread_local!`.
 
 use std::fmt;
 use std::hash::BuildHasher;
@@ -367,9 +368,13 @@ impl TypeArena {
             return Err(TypeRefusal::capacity_overflow("type arena"));
         }
         let (carriers, full) = compute_node_carriers(self, &node);
-        let meta = compute_mu_meta(self, &node);
+        let mut meta = compute_mu_meta(self, &node);
         let queue_unfold = match &node {
-            TypeNode::Mu { body, .. } => meta.free_depth == 0 && is_contractive_mu(self, *body),
+            TypeNode::Mu { body, .. } => {
+                let contractive = is_contractive_mu(self, *body);
+                meta.has_raw_mu |= !contractive;
+                meta.free_depth == 0 && contractive
+            }
             _ => false,
         };
         let id = self.nodes.try_push(node)?;

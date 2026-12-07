@@ -308,19 +308,24 @@ pub fn narrow_union_type(
     }
     let scrut_arms = split_union_arms(arena, scrutinee);
     let pat_arms = split_union_arms(arena, pat_ty);
-    let expand_pat = scrut_arms.len().saturating_mul(pat_arms.len()) <= 64;
+    let buckets =
+        (pat_arms.len() > 1).then(|| crate::union_project::ArmBuckets::build(arena, &pat_arms));
     let mut candidates = Vec::new();
     for &sa in &scrut_arms {
         if !arena.carriers(sa).intersects(arena.carriers(pat_ty)) {
             continue;
         }
-        if expand_pat && pat_arms.len() > 1 {
-            for &pa in &pat_arms {
+        if let Some(ref b) = buckets {
+            let mut pairs = Vec::new();
+            b.visit_matching(arena, sa, |pa| {
                 if arena.carriers(sa).intersects(arena.carriers(pa)) {
-                    let inter = intersect_branch_structural(arena, sa, pa);
-                    if inter != arena.never {
-                        candidates.push(inter);
-                    }
+                    pairs.push(pa);
+                }
+            });
+            for pa in pairs {
+                let inter = intersect_branch_structural(arena, sa, pa);
+                if inter != arena.never {
+                    candidates.push(inter);
                 }
             }
         } else {
