@@ -1,0 +1,476 @@
+//! Shared test harness, 4-way/ELF audit, V8 runner, and exact AArch64
+//! instruction-word verifier/simulator for `r9_match_switch_lut_selfhost`.
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use zed_codegen::ffi_call::extract_elf_rpaths;
+use zed_codegen::{
+    COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel, check_standalone_elf,
+    dump_module_clif,
+};
+use zed_driver::{
+    BuildConfig, CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
+    PackageConfig, RunConfig, build_aot, compile_source, emit_module_ddg_ranks, format_source,
+    format_source_verified, inspect_elf64, link_workspace_to_source, load_workspace_from_file,
+    render_diagnostics, run_jit, verify_differential, word_to_kernel,
+};
+use zed_intern::Interner;
+use zed_kernel::Value;
+use zed_rt::RtContext;
+use zed_span::FileId;
+use zed_stage::{executable_entry_roots, shake_residual_zir};
+use zed_syntax::ast_eq::ast_structurally_equal;
+use zed_syntax::parse_module;
+use zed_verify::{Grade, verify_trace_order_cert};
+
+pub type TestRes = Result<(), Box<dyn Error>>;
+
+pub const COMPILER_MS_FILES: [&str; 4] = [
+    "zed/compiler/match_switch/model.zed",
+    "zed/compiler/match_switch/lut.zed",
+    "zed/compiler/match_switch/plan.zed",
+    "zed/compiler/match_switch.zed",
+];
+
+pub const STANDALONE_MS_FILES: [&str; 4] = [
+    "zed/backend/x64/switch_lut.zed",
+    "zed/backend/arm64/switch_lut.zed",
+    "zed/backend/wasm/switch_br_table.zed",
+    "zed/bootstrap_full/compiler/match_switch.zed",
+];
+
+pub struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    pub fn new(label: &str) -> Result<Self, Box<dyn Error>> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "zed_r9_ms_selfhost_{label}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        Ok(Self(fs::canonicalize(&dir)?))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+pub fn read_rel(rel: &str) -> Result<String, Box<dyn Error>> {
+    Ok(fs::read_to_string(repo_root().join(rel))?)
+}
+
+pub fn strip_main(src: &str) -> String {
+    src.lines()
+        .filter(|l| !l.trim_start().starts_with("main()"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn link_match_switch_src() -> Result<String, Box<dyn Error>> {
+    let entry = repo_root().join("zed/compiler/match_switch.zed");
+    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    if ws.has_errors() {
+        return Err(
+            render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain).into(),
+        );
+    }
+    Ok(link_workspace_to_source(&ws))
+}
+
+pub fn compile_checked_unit(tag: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
+    let unit = compile_source(tag, src, CompileConfig::default())?;
+    assert!(
+        !unit.has_errors(),
+        "[{tag}] compile error:\n{}",
+        unit.render_diagnostics(DiagFormat::Plain)
+    );
+    Ok(unit)
+}
+
+pub fn compile_unit_jit(unit: &CompiledUnit) -> Result<JitModule, Box<dyn Error>> {
+    let res = unit.residual().ok_or("missing residual ZIR")?;
+    Ok(JitModule::compile(
+        &res.residual_module,
+        &res.residual_rc_plan,
+        JitConfig {
+            opt_level: OptLevel::Speed,
+            atoms: unit.atoms,
+            ..JitConfig::default()
+        },
+    )?)
+}
+
+pub fn run_jit_canonical(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
+    let unit = compile_checked_unit(tag, src)?;
+    let out = run_jit(&unit, &RunConfig::default(), None)?;
+    assert_eq!(out.live_objects, 0, "[{tag}] JIT leaked RC objects");
+    Ok(out.canonical)
+}
+
+pub fn call_jit_byte_vec(
+    unit: &CompiledUnit,
+    jit: &JitModule,
+    ctx: &mut RtContext,
+    fn_name: &str,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let sym = unit
+        .interner
+        .get(fn_name)
+        .ok_or_else(|| format!("missing symbol `{fn_name}`"))?;
+    let out = jit.call_by_name_owned(sym, ctx, &[])?;
+    let val = word_to_kernel(ctx, out.as_ref(&ctx.heap)?)?;
+    ctx.heap.release(out).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        ctx.heap.live_objects(),
+        0,
+        "[{fn_name}] leaked RtHeap objects"
+    );
+    let Value::Tuple(items) = &val else {
+        return Err(format!("[{fn_name}] expected byte array tuple, got {val:?}").into());
+    };
+    let mut bytes = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let Value::Int(n) = item else {
+            return Err(format!("[{fn_name}][{idx}] expected int byte").into());
+        };
+        let b = n
+            .to_i64()
+            .and_then(|v| u8::try_from(v).ok())
+            .ok_or_else(|| format!("[{fn_name}][{idx}] out-of-range byte {n}"))?;
+        bytes.push(b);
+    }
+    Ok(bytes)
+}
+
+pub fn dump_rust_clif(src: &str) -> Result<String, Box<dyn Error>> {
+    let unit = compile_checked_unit("rust_clif_ref", src)?;
+    let res = unit.residual().ok_or("missing residual ZIR")?;
+    Ok(dump_module_clif(
+        &res.residual_module,
+        &res.residual_rc_plan,
+        unit.atoms,
+        OptLevel::Speed,
+        true,
+    )?)
+}
+
+pub fn audit_stripped_elf_strict(tag: &str, elf_bytes: &[u8]) -> TestRes {
+    let audit = check_standalone_elf(
+        elf_bytes,
+        COMPILER_SYMBOL_DENYLIST,
+        Some(MAX_STANDALONE_AOT_BYTES),
+    )?;
+    assert!(
+        audit.total_bytes < MAX_STANDALONE_AOT_BYTES,
+        "[{tag}] stripped AOT ELF {} B >= 1 MB",
+        audit.total_bytes
+    );
+    assert_eq!(audit.debug_bytes, 0, "[{tag}] retained debug bytes");
+    assert!(
+        extract_elf_rpaths(elf_bytes)?.is_empty(),
+        "[{tag}] unexpected host RPATH/RUNPATH"
+    );
+    let info = inspect_elf64(elf_bytes)?;
+    for sym in info
+        .defined
+        .iter()
+        .map(|s| s.name.as_str())
+        .chain(info.undefined.iter().map(String::as_str))
+    {
+        for bad in COMPILER_SYMBOL_DENYLIST {
+            assert!(
+                !sym.to_ascii_lowercase().contains(&bad.to_ascii_lowercase()),
+                "[{tag}] disallowed compiler symbol `{sym}` matched `{bad}`"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn assert_4way_and_elf(tag: &str, src: &str, expected: &str) -> TestRes {
+    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
+    assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
+    assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
+    assert_eq!(rep.aot_canonical, expected, "[{tag}] output mismatch");
+    assert!(rep.max_check_executions <= 1 && rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
+    let unit = compile_checked_unit(tag, src)?;
+    let jit_out = run_jit(&unit, &RunConfig::default(), None)?;
+    assert_eq!(jit_out.canonical, expected, "[{tag}] JIT output mismatch");
+    assert_eq!(jit_out.live_objects, 0, "[{tag}] JIT leaked RC objects");
+    let tmp = TempDirGuard::new(tag)?;
+    let built = build_aot(&unit, &BuildConfig::new(tmp.path().join("aot_bin")))?;
+    audit_stripped_elf_strict(tag, &fs::read(&built.binary.path)?)
+}
+
+pub fn verify_zed_file_hygiene(rel: &str) -> TestRes {
+    let abs = repo_root().join(rel);
+    let src = fs::read_to_string(&abs)?;
+    let loc = src.lines().count();
+    assert!(loc <= 500, "{rel} exceeds 500 LOC ceiling ({loc})");
+    for (idx, line) in src.lines().enumerate() {
+        let cols = line.chars().count();
+        assert!(cols <= 110, "{rel}:{} exceeds 110 cols ({cols})", idx + 1);
+    }
+    let mut i1 = Interner::new();
+    let p1 = parse_module(FileId(0), &src, &mut i1);
+    assert!(p1.errors.is_empty(), "{rel} parse errors: {:?}", p1.errors);
+    let fmt1 = format_source_verified(rel, &src)?.formatted;
+    let fmt2 = format_source(rel, &fmt1)?.formatted;
+    assert_eq!(fmt1, fmt2, "{rel} formatter is not idempotent");
+    let mut i2 = Interner::new();
+    let p2 = parse_module(FileId(1), &fmt1, &mut i2);
+    assert!(p2.errors.is_empty(), "{rel} reparse errors");
+    assert!(
+        ast_structurally_equal(&p1.arena, &i1, &p1.top_decls, &p2.arena, &i2, &p2.top_decls),
+        "{rel} formatter altered AST"
+    );
+    Ok(())
+}
+
+pub fn verify_exec_trace_order_proved(tag: &str, src: &str) -> TestRes {
+    let unit = compile_checked_unit(tag, src)?;
+    let res = unit.residual().ok_or("missing residual")?;
+    let roots = executable_entry_roots(&res.residual_module, &[]);
+    let (mut exec_res, _) = shake_residual_zir(res, &roots)?;
+    let cert = emit_module_ddg_ranks(&mut exec_res.residual_module, &unit.interner)?;
+    let rep = verify_trace_order_cert(&exec_res.residual_module, &cert, &unit.interner)?;
+    assert_eq!(
+        rep.grade,
+        Grade::Proved,
+        "[{tag}] TraceOrderCert not Proved"
+    );
+    Ok(())
+}
+
+pub fn bytes_to_js_array(bytes: &[u8]) -> String {
+    let parts: Vec<String> = bytes.iter().map(u8::to_string).collect();
+    format!("new Uint8Array([{}])", parts.join(","))
+}
+
+pub fn run_node_script(script: &str) -> Result<String, Box<dyn Error>> {
+    let tmp = TempDirGuard::new("v8_switch")?;
+    let js_path = tmp.path().join("verify.js");
+    fs::write(&js_path, script)?;
+    let out = Command::new("/usr/bin/node").arg(&js_path).output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "node V8 verification failed: status={:?}\nstdout={}\nstderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+// --- Exact AArch64 (ARMv8.4-A) 32-Bit Word Decoder & Simulator ---
+
+#[derive(Default, Debug)]
+pub struct Arm64TraceStats {
+    pub adr: usize,
+    pub ldr_lut: usize,
+    pub ldrsw_jt: usize,
+    pub br_indirect: usize,
+    pub b_cond: usize,
+    pub b_uncond: usize,
+    pub csel: usize,
+    pub dit: usize,
+    pub eor_wipe: usize,
+}
+
+#[derive(Default)]
+struct Arm64Flags {
+    n: bool,
+    z: bool,
+    c: bool,
+    v: bool,
+}
+
+impl Arm64Flags {
+    fn set_sub(&mut self, a: u64, b: u64) {
+        let res = a.wrapping_sub(b);
+        self.n = (res >> 63) != 0;
+        self.z = res == 0;
+        self.c = a >= b;
+        let sa = a as i64;
+        let sb = b as i64;
+        let sr = res as i64;
+        self.v = ((sa ^ sb) & (sa ^ sr)) < 0;
+    }
+
+    fn holds(&self, cond: u32) -> bool {
+        match cond {
+            0 => self.z,            // EQ
+            1 => !self.z,           // NE
+            2 => self.c,            // HS (unsigned >=)
+            3 => !self.c,           // LO (unsigned <)
+            11 => self.n != self.v, // LT (signed <)
+            _ => false,
+        }
+    }
+}
+
+fn sign_ext(val: u32, bits: u32) -> i64 {
+    let shift = 64 - bits;
+    ((i64::from(val)) << shift) >> shift
+}
+
+fn read_u32_le(code: &[u8], off: usize) -> Result<u32, String> {
+    let sl = code
+        .get(off..off + 4)
+        .ok_or_else(|| format!("arm64 OOB read at {off}"))?;
+    Ok(u32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]]))
+}
+
+fn read_u64_le(code: &[u8], off: usize) -> Result<u64, String> {
+    let sl = code
+        .get(off..off + 8)
+        .ok_or_else(|| format!("arm64 OOB u64 read at {off}"))?;
+    Ok(u64::from_le_bytes([
+        sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7],
+    ]))
+}
+
+fn exec_arm64_alu_or_sys(
+    w: u32,
+    regs: &mut [u64; 32],
+    flags: &mut Arm64Flags,
+    stats: &mut Arm64TraceStats,
+) -> Result<bool, String> {
+    let rd = (w & 31) as usize;
+    let rn = ((w >> 5) & 31) as usize;
+    let rm = ((w >> 16) & 31) as usize;
+    if w == 0xD503_201F {
+        return Ok(true); // NOP
+    }
+    if w == 0xD503_415F || w == 0xD503_405F {
+        stats.dit += 1;
+        return Ok(true); // MSR DIT, #1 / #0
+    }
+    if (w & 0xFF80_0000) == 0xD280_0000 {
+        let hw = ((w >> 21) & 3) * 16;
+        let imm16 = u64::from((w >> 5) & 0xFFFF);
+        regs[rd] = imm16 << hw;
+    } else if (w & 0xFF80_0000) == 0xF280_0000 {
+        let hw = ((w >> 21) & 3) * 16;
+        let imm16 = u64::from((w >> 5) & 0xFFFF);
+        regs[rd] = (regs[rd] & !(0xFFFF_u64 << hw)) | (imm16 << hw);
+    } else if (w & 0xFFE0_FFE0) == 0xAA00_03E0 {
+        regs[rd] = regs[rm]; // MOV xd, xm
+    } else if (w & 0xFFE0_FC00) == 0x8B00_0000 {
+        regs[rd] = regs[rn].wrapping_add(regs[rm]); // ADD
+    } else if (w & 0xFFE0_FC00) == 0xCB00_0000 {
+        regs[rd] = regs[rn].wrapping_sub(regs[rm]); // SUB
+    } else if (w & 0xFFE0_FC00) == 0x8A00_0000 {
+        regs[rd] = regs[rn] & regs[rm]; // AND
+    } else if (w & 0xFFE0_FC00) == 0xCA00_0000 {
+        regs[rd] = regs[rn] ^ regs[rm]; // EOR
+        if rd == rn && rn == rm {
+            stats.eor_wipe += 1;
+        }
+    } else if (w & 0xFFE0_FC1F) == 0xEB00_001F {
+        flags.set_sub(regs[rn], regs[rm]); // CMP xn, xm
+    } else if (w & 0xFFFF_FC1F) == 0xF100_001F {
+        flags.set_sub(regs[rn], 0); // CMP xn, #0
+    } else if (w & 0xFFFF_FFE0) == 0x9A9F_17E0 {
+        regs[rd] = u64::from(flags.z); // CSET xd, EQ
+    } else if (w & 0xFFE0_0C00) == 0x9A80_0000 {
+        let cond = (w >> 12) & 0xF;
+        regs[rd] = if flags.holds(cond) {
+            regs[rn]
+        } else {
+            regs[rm]
+        };
+        stats.csel += 1;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Decodes and executes AArch64 32-bit machine code emitted by `zed/backend/arm64/switch_lut.zed`.
+pub fn decode_and_run_arm64_switch(
+    code: &[u8],
+    args: &[i64],
+) -> Result<(i64, Arm64TraceStats), String> {
+    if code.is_empty() || code.len() % 4 != 0 {
+        return Err(format!(
+            "arm64 byte length {} not 4-byte aligned",
+            code.len()
+        ));
+    }
+    let mut regs = [0u64; 32];
+    for (i, &v) in args.iter().enumerate() {
+        regs[i] = v as u64;
+    }
+    let mut flags = Arm64Flags::default();
+    let mut stats = Arm64TraceStats::default();
+    let mut pc: usize = 0;
+    for _ in 0..4096 {
+        let w = read_u32_le(code, pc)?;
+        if w == 0xD65F_03C0 {
+            return Ok((regs[0] as i64, stats)); // RET
+        }
+        if (w & 0x9F00_0000) == 0x1000_0000 {
+            let rd = (w & 31) as usize;
+            let immlo = (w >> 29) & 3;
+            let immhi = (w >> 5) & 0x7_FFFF;
+            let delta = sign_ext((immhi << 2) | immlo, 21);
+            regs[rd] = (pc as i64).wrapping_add(delta) as u64;
+            stats.adr += 1;
+            pc += 4;
+        } else if w == 0xF869_7940 {
+            let addr = regs[10].wrapping_add(regs[9].wrapping_shl(3)) as usize;
+            regs[0] = read_u64_le(code, addr)?;
+            stats.ldr_lut += 1;
+            pc += 4;
+        } else if w == 0xB8A9_794B {
+            let addr = regs[10].wrapping_add(regs[9].wrapping_shl(2)) as usize;
+            let disp = read_u32_le(code, addr)? as i32;
+            regs[11] = i64::from(disp) as u64;
+            stats.ldrsw_jt += 1;
+            pc += 4;
+        } else if w == 0xD61F_0140 {
+            pc = regs[10] as usize;
+            stats.br_indirect += 1;
+        } else if (w & 0xFF00_0010) == 0x5400_0000 {
+            stats.b_cond += 1;
+            let cond = w & 0xF;
+            let disp = sign_ext((w >> 5) & 0x7_FFFF, 19) * 4;
+            pc = if flags.holds(cond) {
+                (pc as i64).wrapping_add(disp) as usize
+            } else {
+                pc + 4
+            };
+        } else if (w & 0xFC00_0000) == 0x1400_0000 {
+            stats.b_uncond += 1;
+            let disp = sign_ext(w & 0x03FF_FFFF, 26) * 4;
+            pc = (pc as i64).wrapping_add(disp) as usize;
+        } else if exec_arm64_alu_or_sys(w, &mut regs, &mut flags, &mut stats)? {
+            pc += 4;
+        } else {
+            return Err(format!("unrecognized AArch64 word 0x{w:08X} at pc={pc}"));
+        }
+    }
+    Err("arm64 simulator exceeded step budget".to_owned())
+}
