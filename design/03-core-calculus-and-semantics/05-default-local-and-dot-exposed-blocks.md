@@ -19,7 +19,11 @@ control-flow semantics (`R9-04`):
    ($\bigcup_{i=1}^k T_i$, `E_BRANCH_SHAPE_MISMATCH`,
    `E_BRANCH_EXPOSED_MISMATCH`), grounded in a live audit of
    `crates/zed-check/`.
-5. **End-to-end compiler, formatter, migration, and verification blueprint**
+5. **Unused computed-value warning (`W_UNUSED_VALUE`)** whenever a computed
+   binding or value-producing expression has **zero downstream consumers**
+   (conditional use on at least one reachable branch counts as a use), catching
+   both forgotten leading `.` prefixes and dead computations.
+6. **End-to-end compiler, formatter, migration, and verification blueprint**
    for `R9-04/dot-assign-compiler` and `R9-04/dot-assign-migrate-tree`.
 
 > **Normative Status:** Upon ratification and activation in `R9-04`, this
@@ -1047,6 +1051,75 @@ classify_step(xs: [int]) -> int | Utf8String | bool = loop i {
 
 ---
 
+### 4.4 Unused Computed-Value Warning (`W_UNUSED_VALUE`)
+
+**Normative.** Because bare `x = expr;` is block-local by default, omitting a
+leading `.` on an intended exposed field (`.x = expr;`) or leaving behind a
+pure/value-producing expression whose result is discarded silently produces a
+value with zero downstream consumers. The compiler **SHALL** run an iterative
+`O(V + E)` downstream-use check across both `zed-resolve` (for named binders)
+and `zed-check` (for typed value-producing statements and dead-branch-aware
+reachability) and emit warning **`W_UNUSED_VALUE`** (`Severity::Warning`;
+promoted to error under `--deny-warnings`) whenever **any computed value has
+zero downstream consumers**:
+
+1. **What counts as a downstream consumer (conditional use counts as use):**
+   - A produced value or binding `v` is **used** if **at least one** reachable
+     downstream site consumes `v` — including:
+     - a read on **any single branch** of an `if`/`else`, `match` arm,
+       `else #atom ->` handler, short-circuit `&&`/`||`, or parallel
+       `&&&`/`|||` (conditional use counts as use — a value does NOT need to
+       be used on all branches);
+     - exposure as a dot-prefixed block field (`.x = expr;` or `initial .x = expr;`);
+     - return as the enclosing block's bare return expression, `return expr;`,
+       `emit expr;`, `break`, or next-state update `x' = expr;`;
+     - capture by a closure, nested function, or indexed family that is itself
+       used; or
+     - read in a subsequent iteration of its enclosing `loop` (including via
+       `::frames[-k]` or `while`/`until` guards).
+   - A consumer appearing **only** inside a statically unreachable dead branch
+     (marked unreachable by `R6-00b` `DeadBranchTable`, e.g., `if false { x }`)
+     does **not** count as a reachable downstream consumer.
+2. **Forms that trigger `W_UNUSED_VALUE` (zero downstream consumers):**
+   - **Unused bare local bindings:** `x = compute(a);`, `x: T = e;`,
+     destructuring elements (`a, b = pair();` where `b` has zero consumers),
+     unused private `initial x = e;` loop state (never read, never exposed,
+     and never referenced by a live `while`/`until` guard), unused local
+     indexed families `dp[i in 0..<n] = e;`, and unused local helper functions
+     inside a block.
+   - **Unused value-producing expression statements:** Any semicolon-terminated
+     expression statement `expr;` whose inferred type is non-`Empty` (including
+     pure computations `a + b;`, value-returning calls `parse(s);`, and
+     effectful calls `write_chunk(fd, buf);` that return a non-empty result or
+     failure-atom union `#ioError | int` without being bound or discarded via
+     `_ = ...;`).
+3. **Forms that SHALL NOT trigger `W_UNUSED_VALUE`:**
+   - Explicit wildcard discards (`_ = expr;`, `a, _ = pair();`, `{ a, b: _ } = r;`)
+     and `_`-prefixed local binders (`_debug_tmp = expr;`).
+   - Dot-exposed bindings (`.x = expr;`, `initial .x = expr;`, `.{ a, b } = r;`),
+     which are externally consumed as fields of the enclosing block's Form 2
+     record.
+   - Form 0 / `Empty`-typed effect statements (`m.stdout <- "hi";`,
+     `if c { m.stdout <- "hi"; };`, `x' = f(x);`, `while cond;`, `until cond;`,
+     `break;`, `return e;`, `emit e;`) that do not produce a value.
+   - Non-local unit top-level exported declarations (`pub`/default-exported
+     functions, constants, structs, types) and unit-level `@ensure`/`@invariant`
+     obligation declarations.
+4. **Verified closed repair menu for `W_UNUSED_VALUE`:**
+   - For an unused bare local `x = expr;` inside a block without a bare return
+     expression: offer **(a)** expose as block field `.x = expr;` (catches
+     forgotten leading `.` immediately!), **(b)** rename to `_x = expr;`, or
+     **(c)** remove the unused binding (when `expr` has no `writesExternal`
+     effect).
+   - For an unused non-`Empty` expression statement `expr;`: offer **(a)**
+     explicit discard `_ = expr;`, or **(b)** bind `res = expr;` / remove if
+     pure.
+   - Self-hosted parity: `zed/compiler/{resolve,check}.zed` **MUST** emit the
+     identical `W_UNUSED_VALUE` diagnostic and conditional-use semantics as
+     Rust `zed-resolve` / `zed-check`.
+
+---
+
 ## 5. Migration & Verification Blueprint (`R9-04`)
 
 ### 5.1 Rust Crate Implementation Checklist (`R9-04/dot-assign-compiler`)
@@ -1056,8 +1129,8 @@ classify_step(xs: [int]) -> int | Utf8String | bool = loop i {
 | `zed-grammar` | `zed/grammar/syntax.peg` | Apply exact PEG delta from Section 1.4 (`UnitItem`/`UnitDecl`/`UnitLocal` vs `BlockItem`/`RetiredLocal`, `.` targets on `Binding`, `SingleBind`, `IndexedDef`, `Initial`, tuple/record destructuring). |
 | `zed-syntax` | `ast/{decl,gen,gen_walk,gen_walk_expr}.rs`, `parser/{stmt,decl,display,display_lookahead,recover}.rs`, `format/{canon_decl,canon_items,decl,expr,gen}.rs` | Replace `local: bool` on `Stmt::Bind` / `Stmt::IndexedDef` / `Stmt::Push` ack-target with per-target `BindTarget::{LocalName, ExposedName, Wild}` + tuple/record destructuring AST nodes (`Stmt::DestructBind` or generalized `BindPattern`) + `exposed: bool` on `Stmt::IndexedDef` & `InitTarget`; parse `RetiredLocal` with `E_RETIRED_LOCAL_BINDING`; forbid top-level `.` with `E_TOP_LEVEL_DOT_BINDING`; update `analyze_loop_syntax` to track `exposed_gen_vars` and descend into nested `Expr::Loop` for outer-state conflict checks; update canonical formatter (`format_module`) so `format(parse(format(ast))) == format(ast)` emits bare `x = e;` for locals, `.x = e;` for exposed fields, and `initial .x = e;` for exposed loop vars. |
 | `zed-resolve` | `walk.rs`, `walk_expr.rs`, `walk_gen.rs`, `walk_unused.rs`, `export_hash*.rs`, `imports.rs` | Bind both bare and dot-exposed targets under their un-dotted `SymId` in block scope; enforce `E_DUPLICATE_DEF` across bare/exposed collisions in the same block; exempt dot-exposed bindings from `W_UNUSED_BINDING` while warning on unused bare locals; keep `UnitLocal` and `StructField::Typed { local: true }` unit-encapsulation semantics unchanged. |
-| `zed-diag` | Diagnostic catalog & repair helpers | Register `E_RETIRED_LOCAL_BINDING`, `E_TOP_LEVEL_DOT_BINDING`, `E_DOT_WILDCARD`, `E_REDUNDANT_DOT_EXPOSURE`, `E_EMPTY_DOT_EXPOSURE`, `E_LEADING_DOT_EXPR`, `E_DOT_ON_STATE_UPDATE`, `E_BLOCK_BARE_WITH_EXPOSED`, `E_BRANCH_EXPOSED_MISMATCH`, and `E_DUPLICATE_NEXT_STATE_ASSIGN` with verified closed repair menus. |
-| `zed-check` | `infer_ctrl.rs`, `block_check.rs`, `block_check/{analyze,branches,diags,post,prepass}.rs`, `gen/{loop_check,must_assign,single_write}.rs`, `elab/block_elab.rs`, `elab/block_elab/block_norm.rs`, `elab/lower_gen_branch{,.rs,/deps.rs}`, `elab/kernel_bridge_flow/gen_loop_tree.rs` | Flip block polarity (`exposed` opt-in); close all 7 audit gaps from Section 4.1 (`Group`/`Annotated` unwrapping across `analyze.rs` & `block_check.rs::expr_branch_form`, `Stmt::Decl` annotated bindings, `Stmt::IndexedDef.exposed`, recursive leaf repair spans, `E_BRANCH_EXPOSED_MISMATCH` on one-armed `if`, `E_BLOCK_BARE_WITH_EXPOSED`, diverging Form 2 block `never` type); enforce the exact 3-form `if`-tree trichotomy & Form 3 $\bigcup_{i=1}^k T_i$ union typing; add iterative 3-point single-mutation pass (`gen/single_write.rs`) integrated with `DeadBranchTable` emitting `E_DUPLICATE_NEXT_STATE_ASSIGN`; extend `lower_gen_branch` and `gen_loop_tree` to lower `x' = ...` inside RHS of Form 2/Form 3 bindings cleanly. |
+| `zed-diag` | Diagnostic catalog & repair helpers | Register `E_RETIRED_LOCAL_BINDING`, `E_TOP_LEVEL_DOT_BINDING`, `E_DOT_WILDCARD`, `E_REDUNDANT_DOT_EXPOSURE`, `E_EMPTY_DOT_EXPOSURE`, `E_LEADING_DOT_EXPR`, `E_DOT_ON_STATE_UPDATE`, `E_BLOCK_BARE_WITH_EXPOSED`, `E_BRANCH_EXPOSED_MISMATCH`, `E_DUPLICATE_NEXT_STATE_ASSIGN`, and warning `W_UNUSED_VALUE` with verified closed repair menus. |
+| `zed-check` | `infer_ctrl.rs`, `block_check.rs`, `block_check/{analyze,branches,diags,post,prepass,unused_val}.rs`, `gen/{loop_check,must_assign,single_write}.rs`, `elab/block_elab.rs`, `elab/block_elab/block_norm.rs`, `elab/lower_gen_branch{,.rs,/deps.rs}`, `elab/kernel_bridge_flow/gen_loop_tree.rs` | Flip block polarity (`exposed` opt-in); close all 7 audit gaps from Section 4.1 (`Group`/`Annotated` unwrapping across `analyze.rs` & `block_check.rs::expr_branch_form`, `Stmt::Decl` annotated bindings, `Stmt::IndexedDef.exposed`, recursive leaf repair spans, `E_BRANCH_EXPOSED_MISMATCH` on one-armed `if`, `E_BLOCK_BARE_WITH_EXPOSED`, diverging Form 2 block `never` type); enforce the exact 3-form `if`-tree trichotomy & Form 3 $\bigcup_{i=1}^k T_i$ union typing; add iterative `O(V + E)` `W_UNUSED_VALUE` downstream-consumer warning pass (`block_check/unused_val.rs`: conditional use on any reachable branch counts as use, dead-branch-aware, warns on unused local bindings & discarded non-`Empty` expression statements, silent on `.x`, `_`, `_name`, and `Empty` effect statements); add iterative 3-point single-mutation pass (`gen/single_write.rs`) integrated with `DeadBranchTable` emitting `E_DUPLICATE_NEXT_STATE_ASSIGN`; extend `lower_gen_branch` and `gen_loop_tree` to lower `x' = ...` inside RHS of Form 2/Form 3 bindings cleanly. |
 | `zed-zir` / `zed-kernel` / `zed-driver` | Differential oracle, ZIR & kernel lowering | Prove 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`) for Form 0–3 dot-exposed blocks, destructuring, Form 3 bare-return blocks with `x' = f(x)`, and deep nested `if..else` `.x` lifting. |
 
 ### 5.2 Self-Hosted Pure-Zed Compiler Checklist (`R9-04/dot-assign-compiler`)
@@ -1128,7 +1201,8 @@ differential, and PMU scaling tests covering every cell below:
 | **Four-Form Blocks & `x'` Exception** | Form 0 with `writesExternal`/`x' =`, Form 1 pure return, Form 2 with mixed `.x` + bare local + `x' =`, Form 3 bare-return `loop` (`initial acc = 0; acc' = ...; acc`), Form 3 `if..else` RHS inside `loop` updating `acc'`, multi-target `tmp, x' = step(x);`, annotated `@checked .x = ...;` | `.x = 1; x` (`E_BLOCK_BARE_WITH_EXPOSED`), `initial .x = 0; x' = x + 1; x` (`E_BLOCK_BARE_WITH_EXPOSED`), `{ x = 1 }` (`E_DEAD_EFFECTLESS_BLOCK`), `r = { x = 1; };` (`E_EMPTY_BLOCK_VALUE`), `.x = 1; x = 2;` (`E_DUPLICATE_DEF`), two bare expressions (`E_MULTIPLE_BARE_EXPRESSIONS`) |
 | **Single-Mutation Lattice (`x'`)** | `if c { x' = a; } else { x' = b; }`, disjoint `match` arms, dead-branch `if false { x' = a; }; x' = b;`, `if bad { x' = a; break; }; x' = b;`, inner `loop` with own `y'`, inner `loop` shadowing `initial x`, injective `for j in 0..<n { grid[j]*.relax(); }` | `x' = a; x' = b;`, `if c { x' = a; }; x' = b;`, `if c { x' = a; } else { x' = b; }; x' = d;`, `v = if c { x' = a; 1 } else { 0 }; x' = b;`, `x' = { x' = 1; 2 };`, `x', x' = (1, 2);`, `if bad { x' = a; x' = b; break; };`, inner `loop j { while j < n; x' = x + 1; }` (`E_DUPLICATE_NEXT_STATE_ASSIGN`), `for` + trailing `grid' = ...;` |
 | **Nested `if..else` Trichotomy, Lifting & Unions** | 3-level nested Form 1 effect-only `if..else` & one-armed `if c { effect(); }`; 3-level Form 2 `if..else` lifting `.a, .b` with union record type; 3-level Form 3 `if..else` returning heterogeneous union `int \| Utf8String \| bool` with bare locals & outer `acc' = ...` updates; diverging `return` arm contributing `never`; parenthesized/annotated `(@checked if c { .a = 1; } else { .a = 2; })`; `match` arm lifting; dead-branch exclusion on mismatched dead arm; occurrence narrowing on `{ a: 1, b: int } \| { a: 2, b: Utf8String }` | One-armed Form 3 `if c { 42 };` (`E_BRANCH_SHAPE_MISMATCH`), one-armed Form 2 `if c { .x = 1; };` (`E_BRANCH_EXPOSED_MISMATCH`), leaf extra `.c` or missing `.b` at depth 3 (`E_BRANCH_EXPOSED_MISMATCH` + verified strip-`.` repair), mixed Form 3 + Form 1 (`if c1 { if c2 { 1 } else { effect(); } } else { 2 }`, `E_BRANCH_SHAPE_MISMATCH`), mixed Form 2 + Form 3 (`if c { .a = 1; } else { 0 }`, `E_BRANCH_SHAPE_MISMATCH`), outer `.a = 1;` + nested Form 2 `if` (`E_BLOCK_BARE_WITH_EXPOSED`) |
-| **PMU Scaling (`1x -> 8x`)** | Linear `O(N)` parsing/formatting/checking of `N`-statement dot-exposed blocks, `N`-branch `if..else` trees, and `N`-variable single-mutation lattice loops (`RetiredInstructions` & heap bytes `<= 9.0x` preferred / `< 10.5x` hard cap, plus negative controls) | Quadratic regression negative control (`WorkLimitExceeded`) + allocation negative controls |
+| **Unused Computed-Value Warning (`W_UNUSED_VALUE`)** | Value read on only one branch of `if`/`match`/`&&`/`\|\|`/`&&&`/`\|\|\|` (conditional use -> zero warning); `.x = compute();` exposed field (zero warning); `_ = compute();` & `_tmp = compute();` explicit discard (zero warning); `Empty`-typed `m.stdout <- "hi";` (zero warning); value read only in next loop iteration or guard (zero warning) | Unused bare local `x = compute();` (`W_UNUSED_VALUE` + `.x`/remove/`_x` repair); unused destructured element `a, b = pair(); a` (`W_UNUSED_VALUE` on `b`); unused `initial acc = 0;` never read/exposed; discarded non-`Empty` expression stmt `compute(x);` & value-returning effect call `write_res();` without `_ = ...;` (`W_UNUSED_VALUE`); value referenced ONLY inside statically dead `if false { x }` branch (`W_UNUSED_VALUE`); `--deny-warnings` promotes `W_UNUSED_VALUE` to hard error |
+| **PMU Scaling (`1x -> 8x`)** | Linear `O(N)` parsing/formatting/checking of `N`-statement dot-exposed blocks, `N`-branch `if..else` trees, `N`-variable single-mutation lattice loops, and `N`-binding downstream-consumer `W_UNUSED_VALUE` analysis (`RetiredInstructions` & heap bytes `<= 9.0x` preferred / `< 10.5x` hard cap, plus negative controls) | Quadratic regression negative control (`WorkLimitExceeded`) + allocation negative controls |
 
 ### 5.6 Mandatory Testing, Benchmarking, Coverage & Hygiene Requirements (Downstream `R9-04`)
 
