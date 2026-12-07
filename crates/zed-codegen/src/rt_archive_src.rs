@@ -50,7 +50,7 @@ zed-num = {{ path = {:?} }}
 zed-rt = {{ path = {:?} }}
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "thin"
 codegen-units = 1
 panic = "abort"
