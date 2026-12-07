@@ -1,0 +1,5 @@
+# Temporary GitHub syntax highlighting fallback for Zed (.zed) files.
+# Remove once editors/textmate/zed.tmLanguage.json is submitted to GitHub Linguist
+# (requires >= 200 unique public repositories containing .zed files).
+*.zed linguist-detectable=true
+*.zed linguist-language=Rust
