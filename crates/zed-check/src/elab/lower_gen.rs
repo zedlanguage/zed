@@ -111,9 +111,10 @@ pub(crate) struct GenLowerState {
     pub(crate) frames_mode: FramesDemandMode,
     pub(crate) demand_ready: bool,
     pub(crate) demand: UnitFramesDemand,
-    /// Out-of-band `(steps, frames_map)` table keyed by loop result `ValueId`
-    /// so public `RecordMake` values carry zero internal metadata fields.
-    pub(crate) facet_slots: FastHashMap<ValueId, (ValueId, ValueId)>,
+    /// Out-of-band `(steps, optional_frames_map)` table keyed by loop result `ValueId`
+    /// so public `RecordMake` values carry zero internal metadata fields and loops with
+    /// `track_frames == false` never materialize a dummy `Unit` as a `Map`.
+    pub(crate) facet_slots: FastHashMap<ValueId, (ValueId, Option<ValueId>)>,
     pub(crate) active_loops: Vec<ActiveLoopCtx>,
 }
 

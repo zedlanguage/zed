@@ -166,6 +166,11 @@ fn emit_empty_guarded_discard(
     let br_start = u32::try_from(module.region_pool.len()).unwrap_or(u32::MAX);
     module.region_pool.push(false_br);
     module.region_pool.push(true_br);
+    let gamma_fact = if out_fact.value_repr() == zed_zir::ValueRepr::Mixed {
+        out_fact
+    } else {
+        EdgeFact::unknown()
+    };
     batch
         .emit_node(
             module,
@@ -175,7 +180,7 @@ fn emit_empty_guarded_discard(
                 branches: IdSpan::new(br_start, 2),
             },
             &[is_empty],
-            &[out_fact],
+            &[gamma_fact],
             span,
         )
         .1[0]

@@ -543,7 +543,7 @@ fn round2_scanner_indirect_for_combinator_tuple_and_mixed_lex_halving() -> TestR
     let pos_src = r#"
 @total @preallocated swap_pair(p: (int, int)) -> int {
     local a, b = p;
-    @custom s = a + b;
+    @custom local s = a + b;
     s
 }
 @total inc_one(x: int) -> int = x + 1;

@@ -314,9 +314,17 @@ where
     };
     let saved = ctx.cur_region;
     let mut frames: Vec<(RegionId, ValueId, RegionId, RegionId)> = Vec::new();
+    let mut guaranteed_err: Option<ValueId> = None;
     for (&val, policy) in args.iter().zip(policies.iter()) {
         if policy.is_none() {
             continue;
+        }
+        if matches!(
+            ctx.builder.module().edge_fact(val).map(|f| &f.ty),
+            Some(ZirType::Atom(Some(tag))) if policy.should_bubble_tag(*tag)
+        ) {
+            guaranteed_err = Some(val);
+            break;
         }
         let is_bad = emit_atom_bubble_pred(ctx, val, policy, span);
         let (ok_br, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
@@ -325,11 +333,19 @@ where
         frames.push((ctx.cur_region, is_bad, ok_br, err_br));
         ctx.cur_region = ok_br;
     }
-    let mut inner = emit_inner(ctx)?;
+    let mut inner = match guaranteed_err {
+        Some(v) => v,
+        None => emit_inner(ctx)?,
+    };
+    let gamma_fact = if ret_fact.value_repr() == zed_zir::ValueRepr::Mixed {
+        ret_fact
+    } else {
+        &EdgeFact::unknown()
+    };
     while let Some((parent, is_bad, ok_br, err_br)) = frames.pop() {
         ctx.set_region_results(ok_br, &[inner]);
         ctx.cur_region = parent;
-        inner = ctx.emit_gamma(parent, is_bad, &[], &[ok_br, err_br], ret_fact, span);
+        inner = ctx.emit_gamma(parent, is_bad, &[], &[ok_br, err_br], gamma_fact, span);
     }
     ctx.cur_region = saved;
     Ok(inner)
@@ -347,20 +363,15 @@ fn emit_prelude_call(
     let text = ctx.interner.resolve(name).unwrap_or("");
     match (text, args) {
         ("abs", [x]) => Ok(ctx.emit_prim(ctx.cur_region, PrimOp::Abs, &[*x], ret_fact, span)),
-        ("bitXor", [a, b]) => {
-            Ok(ctx.emit_prim(ctx.cur_region, PrimOp::BitXor, &[*a, *b], ret_fact, span))
-        }
-        ("bitAnd", [a, b]) => {
-            Ok(ctx.emit_prim(ctx.cur_region, PrimOp::BitAnd, &[*a, *b], ret_fact, span))
-        }
-        ("bitOr", [a, b]) => {
-            Ok(ctx.emit_prim(ctx.cur_region, PrimOp::BitOr, &[*a, *b], ret_fact, span))
-        }
-        ("shl", [a, b]) => {
-            Ok(ctx.emit_prim(ctx.cur_region, PrimOp::Shl, &[*a, *b], ret_fact, span))
-        }
-        ("shr", [a, b]) => {
-            Ok(ctx.emit_prim(ctx.cur_region, PrimOp::Shr, &[*a, *b], ret_fact, span))
+        ("bitXor" | "bitAnd" | "bitOr" | "shl" | "shr", [a, b]) => {
+            let op = match text {
+                "bitXor" => PrimOp::BitXor,
+                "bitAnd" => PrimOp::BitAnd,
+                "bitOr" => PrimOp::BitOr,
+                "shl" => PrimOp::Shl,
+                _ => PrimOp::Shr,
+            };
+            Ok(ctx.emit_prim(ctx.cur_region, op, &[*a, *b], ret_fact, span))
         }
         ("len", [x]) if arg_is_str => {
             Ok(ctx.emit_prim(ctx.cur_region, PrimOp::ArrayLen, &[*x], ret_fact, span))
@@ -463,13 +474,7 @@ pub(crate) fn bind_targets(
 }
 
 pub(crate) fn collect_pat_atoms(seen: &mut BTreeSet<SymId>, tags: &[SymId]) -> Vec<SymId> {
-    let mut out = Vec::new();
-    for &t in tags {
-        if seen.insert(t) {
-            out.push(t);
-        }
-    }
-    out
+    tags.iter().copied().filter(|t| seen.insert(*t)).collect()
 }
 
 fn raw_arg_sources(call_id: ExprId, arg_offset: usize, args: &[CallArg]) -> Vec<ArgSource> {

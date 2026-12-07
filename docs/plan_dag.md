@@ -20,7 +20,7 @@ Current wave: Wave 20 (`9/10` Rings `R0`–`R8` 100% COMPLETE + `9/13` `R9` MACR
   - **`R9-04c` (`Needs: R9-04`):** Dense, succinct, unambiguous LLM authoring prompt at `design/ZED_AUTHORING_PROMPT.md` + mechanical verification.
   - **`R9-05` (`bench-select-fetch` sealed on `zed-benchmarks@654d5da`, 8x7=56 bit-identical reference benchmarks + pinned PMU runner):** `bench-zed-ports` & `bench-run-report` ready immediately after `R9-04` & `R9-04b` close!
 - **Off-DAG Cross-Review & Hygiene:**
-  - **ALL `16/16` BLITZ-P0 tracks (`T1`–`T16`, Batches 48–60) AND ALL `10/10` confirmatory net-new verified P0s (`CONF-P0-W1` + `CONF-P0-W2`, Batch 62) 100% SEALED & PUSHED!** **`WS-TEST-RECONCILE`** (`@w-kernel`, 15 strict-invariant tests across 21 crates) running to hit `0` failed tests workspace-wide.
+  - **ALL `16/16` BLITZ-P0 tracks (`T1`–`T16`, Batches 48–60), ALL `10/10` confirmatory net-new verified P0s (`CONF-P0-W1` + `CONF-P0-W2`, Batch 62), AND `WS-TEST-RECONCILE` (all `15/15` strict-invariant baseline tests across 21 non-driver crates -> `882` suites `3,645/3,645` PASS, `0` failed, `0` ignored, `7/7` prod `96.49% R / 98.18% F / 97.38% L`, `18/18` PMU PASS) 100% SEALED & PUSHED on `main`!**
 
 ## How to read it
 

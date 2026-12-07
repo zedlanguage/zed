@@ -180,7 +180,7 @@ fn emit_read_facet(
     facet: SymId,
     fact: EdgeFact,
     span: Span,
-    facet_slots: &FastHashMap<ValueId, (ValueId, ValueId)>,
+    facet_slots: &FastHashMap<ValueId, (ValueId, Option<ValueId>)>,
 ) -> ValueId {
     let facet_name = ctx.interner.resolve(facet).unwrap_or("");
     match facet_name {
@@ -197,7 +197,7 @@ fn emit_read_facet(
             }
         }
         "frames" => {
-            if let Some(&(_, frames_v)) = facet_slots.get(&recv) {
+            if let Some(&(_, Some(frames_v))) = facet_slots.get(&recv) {
                 frames_v
             } else {
                 let map_f = EdgeFact::typed(ZirType::Map(

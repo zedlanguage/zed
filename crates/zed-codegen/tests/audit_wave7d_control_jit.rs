@@ -79,7 +79,7 @@ fn boxed_gamma_selector_propagates_atoms_rejects_wrong_tags_and_drops_owned_inpu
             b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(str_f.clone())])?;
         let (_, c1) = b.emit_prim(b1, PrimOp::Add, &[p[2], bp1[0]], str_f.clone(), sp)?;
         b.set_region_results(b1, &[c1])?;
-        let (_, g) = b.emit_gamma(rid, p[0], &[p[1]], &[b0, b1], &[bounded_i64(0, 10)], sp)?;
+        let (_, g) = b.emit_gamma(rid, p[0], &[p[1]], &[b0, b1], &[unk], sp)?;
         b.set_region_results(rid, &[g[0]])?;
 
         // Unboxed Atom and F64 selector short-circuit coverage.

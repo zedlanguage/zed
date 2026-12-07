@@ -246,7 +246,7 @@ fn distinct_ops_facts_cryptosafe_sanitizers_fuel_and_callees_never_merge() -> Te
 add_k(k: int, x: int) -> int = if k > 0 { x + k } else { print(x); x };
 
 @cryptosafe
-cs_pick(pub_flag: bool, s: int with taint(#secret)) -> int =
+cs_pick(pub_flag: bool, s: int[0..=65535] with taint(#secret)) -> int =
     if pub_flag { s + 1 } else { print(s); s };
 @sanitizer
 san_pick(pub_flag: bool, x: int with taint(#sql)) -> int =
@@ -268,7 +268,7 @@ f20(flag: bool, n: int) -> int | #fuelExhausted = if flag { n + 1 } else { f20(f
 
 u1(x: int) -> int = add_k(1, x);
 u2(x: int) -> int = add_k(2, x);
-u3(s: int with taint(#secret)) -> int = cs_pick(true, s);
+u3(s: int[0..=65535] with taint(#secret)) -> int = cs_pick(true, s);
 u3b(x: int with taint(#sql)) -> int = san_pick(true, x);
 u4(x: int) -> int = plain_pick(true, x);
 u5(x: int) -> int = wrap_net(true, x);

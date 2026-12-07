@@ -103,11 +103,15 @@ run_all(d_ok: int, d_zero: int) {
   local chosen_len = chosen::len;
   local chosen_fr = chosen::frames[0] is #notFound;
 
-  // Method-call loop inlining with argument atom-bubble guards (`ok` and `#divByZero`).
+  // Method-call loop inlining with argument atom-bubble guards (`ok`, `#divByZero`, and `::frames`).
   local st = Stepper(lim: 3);
   local m_ok = st.make_m(4 div d_ok);
   local m_ok_len = m_ok::len;
   local m_ok_x = (m_ok else #divByZero -> ({ x: -1 })).x;
+  local m_fr = st.make_m(4 div d_ok);
+  local m_fr0_miss = m_fr::frames[0] is #notFound;
+  local m_fr_err = st.make_m(4 div d_zero);
+  local m_fr_err_miss = m_fr_err::frames[0] is #notFound;
   local m_err = st.make_m(4 div d_zero);
   local m_err_is = m_err is #divByZero;
 
@@ -133,6 +137,22 @@ run_all(d_ok: int, d_zero: int) {
     p' = prev_f.p + u;
     local h' = h + 1;
     until h' < 0;
+  };
+
+  // Whole-frame lookback with external `::frames` tracking (`track_frames == true`) and unbounded self-frames.
+  local uf_tracked = loop t {
+    while t < 3;
+    initial p = 1;
+    local prev_f = uf_tracked::frames[t - 1];
+    p' = prev_f.p + t + 1;
+  };
+  local uf_tr0 = uf_tracked::frames[0] else #outOfBounds -> ({ p: -1 });
+  local uf_unb = loop t {
+    while t < 3;
+    initial p = 1;
+    local k: int[1..=1] = 1;
+    local prev_f = uf_unb::frames[t - k];
+    p' = prev_f.p + t + 1;
   };
 
   // Indexed initial syntax (`initial x[-1] = ...`) + wildcard bind inside loop body.
@@ -166,10 +186,14 @@ run_all(d_ok: int, d_zero: int) {
     chosen_fr,
     m_ok_x,
     m_ok_len,
+    m_fr0_miss,
+    m_fr_err_miss,
     m_err_is,
     dyn_walk.p,
     dyn_f0.p,
     uf_walk.p,
+    uf_tr0.p,
+    uf_unb.p,
     idx_loop.x,
     zb_zero,
   )
@@ -195,9 +219,13 @@ main() = run_all(2, 0);
             V::Bool(true),
             V::Int(6),
             V::Int(3),
+            V::Bool(false),
+            V::Bool(true),
             V::Bool(true),
             V::Int(81),
             V::Int(21),
+            V::Int(7),
+            V::Int(2),
             V::Int(7),
             V::Int(11),
             V::Bool(true),

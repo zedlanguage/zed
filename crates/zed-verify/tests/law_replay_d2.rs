@@ -425,7 +425,8 @@ fn replay_laws_24_25_lookup_through_fam_and_group() -> TestResult {
         sp(),
     )?;
     a25.set_region_results(tbr, &[nfv])?;
-    let (_, gouts) = a25.emit_gamma(ar25, is_emp, &[], &[fbr, tbr], &[f_map_int()], sp())?;
+    let (_, gouts) =
+        a25.emit_gamma(ar25, is_emp, &[], &[fbr, tbr], &[EdgeFact::unknown()], sp())?;
     a25.set_region_results(ar25, &[gouts[0]])?;
     let mut after25 = a25.finish();
     attach_discard(&mut after25, adn25);
@@ -437,7 +438,94 @@ fn replay_laws_24_25_lookup_through_fam_and_group() -> TestResult {
         None,
         &interner,
         &ctx_nf,
-    )
+    )?;
+    let mut before25_mixed = before25.clone();
+    if let Some(f) = before25_mixed.edge_fact_mut(mv25) {
+        *f = EdgeFact::unknown();
+    }
+    check_law(
+        &before25_mixed,
+        &after25,
+        AlgebraLawId::LookupThroughGroup,
+        vec![gn25.0, mn25.0],
+        None,
+        &interner,
+        &ctx_nf,
+    )?;
+
+    // Law 24 edge coverage: inclusive RangeMake lookup + empty RangeMake refusal + non-matching MapGet.
+    let mut b_inc = ModuleBuilder::new();
+    let (fi, ri, _) = b_inc.begin_function(interner.intern("l24_inc"), &[], true, sp())?;
+    b_inc.set_entry(fi);
+    let (_, c10) = b_inc.emit_const(ri, ConstVal::Int(Int::from(10)), f_int(), sp())?;
+    let (_, c12) = b_inc.emit_const(ri, ConstVal::Int(Int::from(12)), f_int(), sp())?;
+    let (_, ck1) = b_inc.emit_const(ri, ConstVal::Int(Int::from(1)), f_int(), sp())?;
+    let (_, rv_i) = b_inc.emit_prim(
+        ri,
+        PrimOp::RangeMake { inclusive: true },
+        &[c10, c12],
+        EdgeFact::typed(ZirType::Range(Box::new(ZirType::Int))),
+        sp(),
+    )?;
+    let (gn_i, gv_i) = b_inc.emit_prim(ri, PrimOp::RangeGet, &[rv_i, ck1], f_int(), sp())?;
+    b_inc.set_region_results(ri, &[gv_i])?;
+    let before_inc = b_inc.finish();
+    let mut a_inc = ModuleBuilder::new();
+    let (afi, ari, _) = a_inc.begin_function(interner.intern("l24_inc"), &[], true, sp())?;
+    a_inc.set_entry(afi);
+    let (_, ac10) = a_inc.emit_const(ari, ConstVal::Int(Int::from(10)), f_int(), sp())?;
+    let (_, ac12) = a_inc.emit_const(ari, ConstVal::Int(Int::from(12)), f_int(), sp())?;
+    let _ = a_inc.emit_const(ari, ConstVal::Int(Int::from(1)), f_int(), sp())?;
+    let _ = a_inc.emit_prim(
+        ari,
+        PrimOp::RangeMake { inclusive: true },
+        &[ac10, ac12],
+        f_rng_int(),
+        sp(),
+    )?;
+    let (_, c11) = a_inc.emit_const(ari, ConstVal::Int(Int::from(11)), f_int(), sp())?;
+    a_inc.set_region_results(ari, &[c11])?;
+    let after_inc = a_inc.finish();
+    check_law(
+        &before_inc,
+        &after_inc,
+        AlgebraLawId::LookupThroughFam,
+        vec![gn_i.0],
+        Some(range_witness(1, 0, 3)),
+        &interner,
+        &ctx,
+    )?;
+
+    let mut b_emp = ModuleBuilder::new();
+    let (fe, re, _) = b_emp.begin_function(interner.intern("l24_emp"), &[], true, sp())?;
+    b_emp.set_entry(fe);
+    let (_, c5) = b_emp.emit_const(re, ConstVal::Int(Int::from(5)), f_int(), sp())?;
+    let (_, c0) = b_emp.emit_const(re, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (_, rv_e) = b_emp.emit_prim(
+        re,
+        PrimOp::RangeMake { inclusive: false },
+        &[c5, c5],
+        EdgeFact::typed(ZirType::Range(Box::new(ZirType::Int))),
+        sp(),
+    )?;
+    let (gn_e, gv_e) = b_emp.emit_prim(re, PrimOp::RangeGet, &[rv_e, c0], f_int(), sp())?;
+    let (mg_n, mg_v) = b_emp.emit_prim(re, PrimOp::MapGet, &[c5, c0], f_int(), sp())?;
+    b_emp.set_region_results(re, &[gv_e])?;
+    let _ = mg_v;
+    let before_emp = b_emp.finish();
+    assert!(
+        check_law(
+            &before_emp,
+            &after_inc,
+            AlgebraLawId::LookupThroughFam,
+            vec![gn_e.0, mg_n.0],
+            None,
+            &interner,
+            &ctx,
+        )
+        .is_err()
+    );
+    Ok(())
 }
 
 #[test]

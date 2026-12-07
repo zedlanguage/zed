@@ -454,11 +454,13 @@ f(n: int) -> int = match n {
 
 #[test]
 fn witness_branch_budget_refusal_propagates_to_match_diagnostics() {
-    // 10-bool tuple with 18 oblique arms plus `(_, ..., false)`:
+    // 10-bool tuple with 19 width-2 oblique arms (zero unit boxes):
     // - every arm is reachable (no refusals during `check_arm`),
-    // - `is_exhaustive` unit-peels `coord[9] -> true` then `coord[0..9] -> false`
+    // - `is_exhaustive` factors `(_, ..., false, false)` + `(_, ..., true, false)`
+    //   into `(_, ..., false)`, then unit-peels `coord[9] -> true` and `coord[0..9] -> false`
     //   and proves `Ok(false)` (only `(false, ..., false, true)` remains),
-    // - witness synthesis searches `true` before `false` across coords `0..9`
+    // - witness synthesis runs `reduce_unit_boxes` (no-op: all boxes have width 2)
+    //   and searches `true` before `false` across coords `0..9`
     //   (511 failed branches > `MAX_COORD_BRANCHES = 256`), returning
     //   `Err(CoupledTupleCover)` which `match_check` must propagate as
     //   `E_TYPE_REFUSAL` instead of swallowing into `E_NON_EXHAUSTIVE`.
@@ -471,7 +473,7 @@ fn witness_branch_budget_refusal_propagates_to_match_diagnostics() {
             arms.push(format!("    ({}) -> 0,", pat.join(", ")));
         }
     }
-    arms.push("    (_, _, _, _, _, _, _, _, _, false) -> 0,".to_owned());
+    arms.push("    (_, _, _, _, _, _, _, _, true, false) -> 0,".to_owned());
     let src = format!(
         "f(x: (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool)) -> int = match x {{\n{}\n}};\n",
         arms.join("\n")

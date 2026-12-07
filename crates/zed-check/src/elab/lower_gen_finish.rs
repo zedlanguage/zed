@@ -227,7 +227,7 @@ pub(crate) fn finish_loop_theta(
     mut st: LoopLowerState,
     cont: ValueId,
     vals: &mut Vec<ValueId>,
-    facet_slots: &mut FastHashMap<ValueId, (ValueId, ValueId)>,
+    facet_slots: &mut FastHashMap<ValueId, (ValueId, Option<ValueId>)>,
 ) {
     let broke_false = ctx.emit_const(
         st.cur_reg,
@@ -270,7 +270,7 @@ pub(crate) fn finish_loop_theta(
         ctx, &st, final_6[4], final_6[0], final_6[1], final_6[2], final_6[3],
     );
     let out_val = emit_final_loop_value(ctx, &st, final_6[1], final_6[2], final_6[5]);
-    facet_slots.insert(out_val, (final_6[0], frames_map));
+    facet_slots.insert(out_val, (final_6[0], st.track_frames.then_some(frames_map)));
     vals.push(out_val);
 }
 

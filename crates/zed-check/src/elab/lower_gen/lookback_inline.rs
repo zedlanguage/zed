@@ -58,10 +58,11 @@ pub(crate) fn emit_self_lookback_frame(
     let (br_hit, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
     let rec = emit_reconstructed_self_frame(ctx, br_hit, &act, idx_val, span);
     ctx.set_region_results(br_hit, &[rec]);
-    let inner = ctx.emit_gamma(br_ok, in_win, &[], &[br_miss, br_hit], &fact, span);
+    let g_fact = EdgeFact::unknown();
+    let inner = ctx.emit_gamma(br_ok, in_win, &[], &[br_miss, br_hit], &g_fact, span);
     ctx.set_region_results(br_ok, &[inner]);
     ctx.cur_region = saved;
-    ctx.emit_gamma(saved, is_atom, &[], &[br_ok, br_err], &fact, span)
+    ctx.emit_gamma(saved, is_atom, &[], &[br_ok, br_err], &g_fact, span)
 }
 
 fn emit_self_frame_min_t(
@@ -296,7 +297,7 @@ pub(crate) fn finish_inline_loop_call(
     ret_fact: EdgeFact,
     span: Span,
     vals: &mut Vec<ValueId>,
-    facet_slots: &mut FastHashMap<ValueId, (ValueId, ValueId)>,
+    facet_slots: &mut FastHashMap<ValueId, (ValueId, Option<ValueId>)>,
 ) {
     let mut inner = pop_val(vals);
     ctx.rollback_scope(mark);
@@ -306,52 +307,57 @@ pub(crate) fn finish_inline_loop_call(
         vals.push(inner);
         return;
     }
+    let _ = ret_fact;
     let inner_facets = facet_slots.get(&inner).copied();
     let map_f = EdgeFact::typed(ZirType::Map(
         Box::new(ZirType::Int),
         Box::new(ZirType::Unknown),
     ));
     let int_f = EdgeFact::typed(ZirType::Int);
-    let triple_facts = [ret_fact, int_f.clone(), map_f.clone()];
-    let (mut steps_v, mut frames_v) = if let Some(pair) = inner_facets {
+    let mixed_f = EdgeFact::unknown();
+    let zero_i = ConstVal::Int(Int::from(0));
+    let (mut steps_v, mut opt_frames) = if let Some(pair) = inner_facets {
         pair
     } else {
-        emit_empty_facets(ctx, ctx.cur_region, &int_f, &map_f, span)
+        (
+            ctx.emit_const(ctx.cur_region, zero_i.clone(), int_f.clone(), span),
+            None,
+        )
     };
     while let Some((owner, is_bad, ok_rid, err_rid)) = guard_frames.pop() {
-        ctx.set_region_results(ok_rid, &[inner, steps_v, frames_v]);
-        let err_vals = ctx
+        let err_v = ctx
             .builder
             .module()
             .regions
             .get(err_rid)
-            .map(|r| r.results.clone())
-            .unwrap_or_default();
-        let err_v = err_vals.first().copied().unwrap_or(inner);
-        let (z_s, z_m) = emit_empty_facets(ctx, err_rid, &int_f, &map_f, span);
-        ctx.set_region_results(err_rid, &[err_v, z_s, z_m]);
+            .and_then(|r| r.results.first().copied())
+            .unwrap_or(inner);
+        let z_s = ctx.emit_const(err_rid, zero_i.clone(), int_f.clone(), span);
         ctx.cur_region = owner;
+        let (mut ok_res, mut err_res, mut facts) = (
+            vec![inner, steps_v],
+            vec![err_v, z_s],
+            vec![mixed_f.clone(), int_f.clone()],
+        );
+        if let Some(frames_v) = opt_frames {
+            let z_m = ctx.emit_prim(err_rid, PrimOp::MapMake, &[], map_f.clone(), span);
+            ok_res.push(frames_v);
+            err_res.push(z_m);
+            facts.push(map_f.clone());
+        }
+        ctx.set_region_results(ok_rid, &ok_res);
+        ctx.set_region_results(err_rid, &err_res);
         let g = ctx
             .builder
-            .emit_gamma(owner, is_bad, &[], &[ok_rid, err_rid], &triple_facts, span);
+            .emit_gamma(owner, is_bad, &[], &[ok_rid, err_rid], &facts, span);
         let outs = ctx.try_zir(g, (zed_zir::NodeId(0), Vec::new())).1;
         inner = outs.first().copied().unwrap_or(inner);
         steps_v = outs.get(1).copied().unwrap_or(steps_v);
-        frames_v = outs.get(2).copied().unwrap_or(frames_v);
+        if opt_frames.is_some() {
+            opt_frames = outs.get(2).copied().or(opt_frames);
+        }
     }
     ctx.cur_region = parent_reg;
-    facet_slots.insert(inner, (steps_v, frames_v));
+    facet_slots.insert(inner, (steps_v, opt_frames));
     vals.push(inner);
-}
-
-fn emit_empty_facets(
-    ctx: &mut ZirLowerer<'_>,
-    reg: RegionId,
-    int_f: &EdgeFact,
-    map_f: &EdgeFact,
-    span: Span,
-) -> (ValueId, ValueId) {
-    let z_s = ctx.emit_const(reg, ConstVal::Int(Int::from(0)), int_f.clone(), span);
-    let z_m = ctx.emit_prim(reg, PrimOp::MapMake, &[], map_f.clone(), span);
-    (z_s, z_m)
 }

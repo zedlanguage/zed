@@ -38,6 +38,7 @@ struct DdgFixture {
     module: ZirModule,
     interner: Interner,
     region: RegionId,
+    par_b_region: RegionId,
     v_root: ValueId,
     v_par_a: ValueId,
     v_par_b: ValueId,
@@ -49,30 +50,22 @@ struct DdgFixture {
     n_lag: NodeId,
 }
 
+fn dr(v: ValueId, s: Option<ValueId>, r: DdgEdgeRank, e: u64, st: u64) -> ValueDdgRank {
+    ValueDdgRank::new(v, s, r, VersionRank::new(e, st))
+}
+
 fn emit_place_theta(
     b: &mut ModuleBuilder,
     region: RegionId,
-    init: Option<ValueId>,
     out_fact: EdgeFact,
     ranks: &mut Vec<ValueDdgRank>,
 ) -> Result<(NodeId, ValueId), Box<dyn Error>> {
     let sp = Span::synthetic();
     let body_fact = EdgeFact::typed(out_fact.ty.clone()).with_cost(CostHint::Constant(1));
-    let init_v = match init {
-        Some(v) => v,
-        None => {
-            let v = b
-                .emit_const(region, ConstVal::Int(Int::from(6)), body_fact.clone(), sp)?
-                .1;
-            ranks.push(ValueDdgRank::new(
-                v,
-                None,
-                DdgEdgeRank::Tier1Static,
-                VersionRank::new(0, 1),
-            ));
-            v
-        }
-    };
+    let init_v = b
+        .emit_const(region, ConstVal::Int(Int::from(6)), body_fact.clone(), sp)?
+        .1;
+    ranks.push(dr(init_v, None, DdgEdgeRank::Tier1Static, 0, 1));
     let (body, bp) = b.create_region(
         RegionKind::ThetaBody,
         &[ParamSpec {
@@ -90,14 +83,10 @@ fn emit_place_theta(
         .1;
     b.set_region_results(body, &[cond, bp[0]])?;
     let (node, outs) = b.emit_theta(region, body, &[init_v], &[out_fact], sp)?;
-    for v in [bp[0], cond] {
-        ranks.push(ValueDdgRank::new(
-            v,
-            None,
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 2),
-        ));
-    }
+    ranks.extend([
+        dr(bp[0], None, DdgEdgeRank::Tier1Static, 0, 2),
+        dr(cond, None, DdgEdgeRank::Tier1Static, 0, 2),
+    ]);
     Ok((node, outs[0]))
 }
 
@@ -111,36 +100,68 @@ fn build_rich_ddg_fixture() -> Result<DdgFixture, Box<dyn Error>> {
         }],
     )?;
     let v_root = params[0];
-    let mut ranks = vec![ValueDdgRank::new(
-        v_root,
-        None,
-        DdgEdgeRank::Tier1Static,
-        VersionRank::new(0, 1),
-    )];
+    let mut ranks = vec![dr(v_root, None, DdgEdgeRank::Tier1Static, 0, 1)];
+    let int_f = EdgeFact::typed(ZirType::Int).with_cost(CostHint::Constant(1));
+    let arr_f =
+        EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int))).with_cost(CostHint::Constant(1));
     let v_par_a = b
         .emit_const(
             region,
             ConstVal::Int(Int::from(1)),
-            EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int))).with_cost(CostHint::Bounded {
+            arr_f.clone().with_cost(CostHint::Bounded {
                 work: 400,
                 alloc_bytes: 8_192,
             }),
             sp,
         )?
         .1;
-    let (_, v_par_b) = emit_place_theta(
-        &mut b,
-        region,
-        Some(v_root),
-        EdgeFact::typed(ZirType::Int).with_cost(CostHint::WorkSpan {
-            work_lb: 300,
-            work_ub: 400,
-            depth_ub: 40,
-            alloc_bytes_ub: 4_096,
-            super_constant: true,
-        }),
-        &mut ranks,
+    let arr_init = b
+        .emit_prim(region, PrimOp::ArrayMake, &[], arr_f.clone(), sp)?
+        .1;
+    ranks.push(dr(arr_init, None, DdgEdgeRank::Tier1Static, 0, 0));
+    let (par_b_region, pb_params) = b.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec {
+            fact: arr_f.clone(),
+            name: None,
+        }],
     )?;
+    let mut v_par_b = pb_params[0];
+    ranks.push(dr(v_par_b, None, DdgEdgeRank::Tier1Static, 0, 1));
+    let par_b_cost = CostHint::WorkSpan {
+        work_lb: 300,
+        work_ub: 400,
+        depth_ub: 40,
+        alloc_bytes_ub: 4_096,
+        super_constant: true,
+    };
+    for k in 0..3u64 {
+        let kv = b
+            .emit_const(par_b_region, ConstVal::Int(Int::from(k)), int_f.clone(), sp)?
+            .1;
+        ranks.push(dr(kv, None, DdgEdgeRank::Tier1Static, 0, 1));
+        let f = if k == 2 {
+            arr_f.clone().with_cost(par_b_cost)
+        } else {
+            arr_f.clone()
+        };
+        v_par_b = b
+            .emit_prim(par_b_region, PrimOp::ArraySet, &[v_par_b, kv, kv], f, sp)?
+            .1;
+        if k < 2 {
+            ranks.push(dr(v_par_b, None, DdgEdgeRank::Tier1Static, 0, k + 2));
+        }
+    }
+    let pb_cond = b
+        .emit_const(
+            par_b_region,
+            ConstVal::Bool(false),
+            EdgeFact::typed(ZirType::Bool).with_cost(CostHint::Constant(1)),
+            sp,
+        )?
+        .1;
+    b.set_region_results(par_b_region, &[pb_cond, v_par_b])?;
+    b.emit_theta(region, par_b_region, &[arr_init], &[arr_f], sp)?;
     let (n_swiz, v_swiz) = b.emit_prim(
         region,
         PrimOp::Reindex,
@@ -179,7 +200,6 @@ fn build_rich_ddg_fixture() -> Result<DdgFixture, Box<dyn Error>> {
     let (_, v_hp) = emit_place_theta(
         &mut b,
         region,
-        None,
         EdgeFact::typed(ZirType::F32).with_cost(CostHint::Bounded {
             work: 2_000,
             alloc_bytes: 4_096,
@@ -189,7 +209,6 @@ fn build_rich_ddg_fixture() -> Result<DdgFixture, Box<dyn Error>> {
     let (n_lag, v_lag) = emit_place_theta(
         &mut b,
         region,
-        None,
         EdgeFact::typed(ZirType::Union(vec![ZirType::Int, ZirType::Unit]))
             .with_cost(CostHint::Unknown),
         &mut ranks,
@@ -224,7 +243,6 @@ fn build_rich_ddg_fixture() -> Result<DdgFixture, Box<dyn Error>> {
         may_collide: false,
     });
 
-    let dr = |v, s, r, e, st| ValueDdgRank::new(v, s, r, VersionRank::new(e, st));
     ranks.extend([
         dr(v_par_a, Some(v_root), DdgEdgeRank::Tier1Static, 0, 2),
         dr(
@@ -232,11 +250,11 @@ fn build_rich_ddg_fixture() -> Result<DdgFixture, Box<dyn Error>> {
             Some(v_root),
             DdgEdgeRank::Tier2DisjointWrite { witness_id: 1 },
             0,
-            3,
+            4,
         ),
-        dr(v_swiz, Some(v_root), DdgEdgeRank::Tier1Static, 0, 4),
-        dr(v_f64_arr, Some(v_root), DdgEdgeRank::Tier1Static, 0, 5),
-        dr(v_impure, Some(v_root), DdgEdgeRank::Tier1Static, 0, 6),
+        dr(v_swiz, Some(v_root), DdgEdgeRank::Tier1Static, 0, 5),
+        dr(v_f64_arr, Some(v_root), DdgEdgeRank::Tier1Static, 0, 6),
+        dr(v_impure, Some(v_root), DdgEdgeRank::Tier1Static, 0, 7),
         dr(
             v_hp,
             Some(v_par_a),
@@ -280,6 +298,7 @@ fn build_rich_ddg_fixture() -> Result<DdgFixture, Box<dyn Error>> {
         module,
         interner,
         region,
+        par_b_region,
         v_root,
         v_par_a,
         v_par_b,
@@ -299,7 +318,7 @@ fn make_cert(fix: &DdgFixture) -> Result<TraceOrderCert, Box<dyn Error>> {
         vec![DisjointWriteWitness {
             witness_id: 1,
             target_value: fix.v_par_b,
-            region: fix.region,
+            region: fix.par_b_region,
             partition_keys: vec![0, 1, 2],
         }],
         vec![HyperplaneWitness {
@@ -595,31 +614,14 @@ fn placement_antichain_heft_gpu_hyperplane_metal_and_cryptosafe() -> TestRes {
     let mut i3 = Interner::new();
     let _ = b3.add_function(i3.intern("t3"), r3, true, Span::synthetic())?;
     let mut m_t3 = b3.finish();
+    let lag_rank = DdgEdgeRank::Tier3GenLag {
+        min_lag: 1,
+        max_window: 2,
+    };
     m_t3.ddg_ranks = vec![
-        ValueDdgRank::new(
-            p3[0],
-            None,
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 1),
-        ),
-        ValueDdgRank::new(
-            a3,
-            Some(p3[0]),
-            DdgEdgeRank::Tier3GenLag {
-                min_lag: 1,
-                max_window: 2,
-            },
-            VersionRank::new(1, 1),
-        ),
-        ValueDdgRank::new(
-            b3v,
-            Some(p3[0]),
-            DdgEdgeRank::Tier3GenLag {
-                min_lag: 1,
-                max_window: 2,
-            },
-            VersionRank::new(1, 2),
-        ),
+        dr(p3[0], None, DdgEdgeRank::Tier1Static, 0, 1),
+        dr(a3, Some(p3[0]), lag_rank, 1, 1),
+        dr(b3v, Some(p3[0]), lag_rank, 1, 2),
     ];
     let t3_cfg = PlacementConfig::new(PlacementProfile::multicore_cpu(2));
     let t3_plan = plan_placement(&m_t3, None, &t3_cfg)?;

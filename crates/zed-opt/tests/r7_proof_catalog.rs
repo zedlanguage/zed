@@ -328,6 +328,7 @@ struct SampleDdgFixture {
     module: ZirModule,
     interner: Interner,
     region: RegionId,
+    aff_region: RegionId,
     v_param: ValueId,
     v_aff: ValueId,
     v_swiz: ValueId,
@@ -372,8 +373,64 @@ fn build_sample_ddg_module() -> Result<SampleDdgFixture, Box<dyn Error>> {
         }],
     )?;
     let v_param = params[0];
-    let (_, v_aff, aff_bp, aff_cond) =
-        emit_sample_theta(&mut b, region, v_param, EdgeFact::typed(ZirType::Int))?;
+    let sp = Span::synthetic();
+    let dr = |v, s, r, e, st| ValueDdgRank::new(v, s, r, VersionRank::new(e, st));
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let arr_init = b
+        .emit_prim(region, zed_zir::PrimOp::ArrayMake, &[], arr_f.clone(), sp)?
+        .1;
+    let (aff_region, aff_params) = b.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec {
+            fact: arr_f.clone(),
+            name: None,
+        }],
+    )?;
+    let mut ranks = vec![
+        dr(v_param, None, DdgEdgeRank::Tier1Static, 0, 1),
+        dr(arr_init, None, DdgEdgeRank::Tier1Static, 0, 1),
+        dr(
+            aff_params[0],
+            Some(arr_init),
+            DdgEdgeRank::Tier1Static,
+            0,
+            2,
+        ),
+    ];
+    let mut v_aff = aff_params[0];
+    for k in 0..3u64 {
+        let kv = b
+            .emit_const(aff_region, ConstVal::Int(Int::from(k)), int_f.clone(), sp)?
+            .1;
+        ranks.push(dr(kv, None, DdgEdgeRank::Tier1Static, 0, 2));
+        let prev = v_aff;
+        v_aff = b
+            .emit_prim(
+                aff_region,
+                zed_zir::PrimOp::ArraySet,
+                &[prev, kv, kv],
+                arr_f.clone(),
+                sp,
+            )?
+            .1;
+        let er = if k == 2 {
+            DdgEdgeRank::Tier2DisjointWrite { witness_id: 1 }
+        } else {
+            DdgEdgeRank::Tier1Static
+        };
+        ranks.push(dr(v_aff, Some(prev), er, 0, k + 3));
+    }
+    let aff_cond = b
+        .emit_const(
+            aff_region,
+            ConstVal::Bool(false),
+            EdgeFact::typed(ZirType::Bool),
+            sp,
+        )?
+        .1;
+    b.set_region_results(aff_region, &[aff_cond, v_aff])?;
+    b.emit_theta(region, aff_region, &[arr_init], &[arr_f], sp)?;
     let (n_aff_reindex, _) = b.emit_prim(
         region,
         zed_zir::PrimOp::Reindex,
@@ -395,7 +452,7 @@ fn build_sample_ddg_module() -> Result<SampleDdgFixture, Box<dyn Error>> {
         Span::synthetic(),
     )?;
     let (_, v_hp, hp_bp, hp_cond) =
-        emit_sample_theta(&mut b, region, v_aff, EdgeFact::typed(ZirType::Int))?;
+        emit_sample_theta(&mut b, region, v_param, EdgeFact::typed(ZirType::Int))?;
     let (n_lag, v_lag, lag_bp, lag_cond) =
         emit_sample_theta(&mut b, region, v_hp, EdgeFact::typed(ZirType::Int))?;
     b.set_region_results(region, &[v_lag])?;
@@ -448,83 +505,32 @@ fn build_sample_ddg_module() -> Result<SampleDdgFixture, Box<dyn Error>> {
         may_collide: false,
     });
 
-    module.ddg_ranks = vec![
-        ValueDdgRank::new(
-            v_param,
-            None,
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 1),
-        ),
-        ValueDdgRank::new(
-            aff_bp,
-            Some(v_param),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 2),
-        ),
-        ValueDdgRank::new(
-            aff_cond,
-            None,
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 2),
-        ),
-        ValueDdgRank::new(
-            v_aff,
-            Some(aff_bp),
-            DdgEdgeRank::Tier2DisjointWrite { witness_id: 1 },
-            VersionRank::new(0, 3),
-        ),
-        ValueDdgRank::new(
-            v_swiz,
-            Some(v_param),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 4),
-        ),
-        ValueDdgRank::new(
-            v_impure,
-            Some(v_param),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 5),
-        ),
-        ValueDdgRank::new(
-            hp_bp,
-            Some(v_aff),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 6),
-        ),
-        ValueDdgRank::new(
-            hp_cond,
-            None,
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 6),
-        ),
-        ValueDdgRank::new(
+    ranks.extend([
+        dr(v_swiz, Some(v_param), DdgEdgeRank::Tier1Static, 0, 6),
+        dr(v_impure, Some(v_param), DdgEdgeRank::Tier1Static, 0, 7),
+        dr(hp_bp, Some(v_aff), DdgEdgeRank::Tier1Static, 0, 8),
+        dr(hp_cond, None, DdgEdgeRank::Tier1Static, 0, 8),
+        dr(
             v_hp,
             Some(hp_bp),
             DdgEdgeRank::Tier3Hyperplane { schedule_id: 7 },
-            VersionRank::new(1, 1),
+            1,
+            1,
         ),
-        ValueDdgRank::new(
-            lag_bp,
-            Some(v_hp),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(1, 2),
-        ),
-        ValueDdgRank::new(
-            lag_cond,
-            None,
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(1, 2),
-        ),
-        ValueDdgRank::new(
+        dr(lag_bp, Some(v_hp), DdgEdgeRank::Tier1Static, 1, 2),
+        dr(lag_cond, None, DdgEdgeRank::Tier1Static, 1, 2),
+        dr(
             v_lag,
             Some(lag_bp),
             DdgEdgeRank::Tier3GenLag {
                 min_lag: 1,
                 max_window: 4,
             },
-            VersionRank::new(2, 1),
+            2,
+            1,
         ),
-    ];
+    ]);
+    module.ddg_ranks = ranks;
 
     // Attach a valid FrameWindowPlan with 3 zero-check proven lookbacks + 3 fail-closed guarded sites.
     module.frame_plans.push(FrameWindowPlan {
@@ -606,6 +612,7 @@ fn build_sample_ddg_module() -> Result<SampleDdgFixture, Box<dyn Error>> {
         module,
         interner,
         region,
+        aff_region,
         v_param,
         v_aff,
         v_swiz,
@@ -619,10 +626,23 @@ fn build_sample_ddg_module() -> Result<SampleDdgFixture, Box<dyn Error>> {
 #[test]
 fn ddg_proof_unlocks_vectorize_hyperplane_lookback_and_fail_closed() -> TestRes {
     let fix = build_sample_ddg_module()?;
-    let (module, interner, region, v_param, v_aff, v_swiz, v_impure, v_hp, v_lag, n_lag) = (
+    let (
+        module,
+        interner,
+        region,
+        aff_region,
+        v_param,
+        v_aff,
+        v_swiz,
+        v_impure,
+        v_hp,
+        v_lag,
+        n_lag,
+    ) = (
         &fix.module,
         &fix.interner,
         fix.region,
+        fix.aff_region,
         fix.v_param,
         fix.v_aff,
         fix.v_swiz,
@@ -637,7 +657,7 @@ fn ddg_proof_unlocks_vectorize_hyperplane_lookback_and_fail_closed() -> TestRes 
         vec![DisjointWriteWitness {
             witness_id: 1,
             target_value: v_aff,
-            region,
+            region: aff_region,
             partition_keys: vec![0, 1, 2],
         }],
         vec![HyperplaneWitness {
@@ -658,7 +678,7 @@ fn ddg_proof_unlocks_vectorize_hyperplane_lookback_and_fail_closed() -> TestRes 
     );
 
     let rep = analyze_ddg_proof_unlocks_bound(module, &cert, interner)?;
-    assert_eq!(rep.tier1_count, 9);
+    assert_eq!(rep.tier1_count, 14);
     assert_eq!(rep.tier2_count, 1);
     assert_eq!(rep.tier3_count, 2);
     assert!(rep.alias_free_vectorize_eligible);
@@ -791,7 +811,7 @@ fn ddg_proof_unlocks_vectorize_hyperplane_lookback_and_fail_closed() -> TestRes 
     let dw_ok = DisjointWriteWitness {
         witness_id: 1,
         target_value: v_aff,
-        region,
+        region: aff_region,
         partition_keys: vec![0, 1],
     };
     let dup_dw_cert =
@@ -810,19 +830,19 @@ fn ddg_proof_unlocks_vectorize_hyperplane_lookback_and_fail_closed() -> TestRes 
         DisjointWriteWitness {
             witness_id: 1,
             target_value: v_aff,
-            region,
+            region: aff_region,
             partition_keys: vec![0],
         },
         DisjointWriteWitness {
             witness_id: 1,
             target_value: v_aff,
-            region,
+            region: aff_region,
             partition_keys: vec![1, 1],
         },
         DisjointWriteWitness {
             witness_id: 1,
             target_value: v_aff,
-            region,
+            region: aff_region,
             partition_keys: vec![2, 1],
         },
     ];

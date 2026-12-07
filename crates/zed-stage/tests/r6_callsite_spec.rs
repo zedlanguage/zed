@@ -767,12 +767,12 @@ push_and_init(flag: bool, x: int) -> int = {
     local sim = loop t { while t < 1; initial k: int = if flag { 0 } else { 1 }; initial sim::frames[-2].k = 0; initial m = Map(); m'[0] <- x; k' = k + 1; };
     local _ = sim; if flag { x } else { out::log <- x; x }
 };
-@cryptosafe cs_extra(k: int with taint("secret"), xs: [int], bx: Box2, x: int) -> int = {
-    local s1: int with secret() = x; local s2 = s1; local s3 = s2;
+@cryptosafe cs_extra(k: int[0..=65535] with taint("secret"), xs: [int], bx: Box2, x: int[0..=65535]) -> int = {
+    local s1: int[0..=65535] with secret() = x; local s2 = s1; local s3 = s2;
     local _ = match xs { [h, ..t] -> h + t.len(), [..a] -> a.len(), _ -> 0 };
     local _ = match bx { { a: av, b: _ } -> av };
     local _ = if (x with secret()) is int { 1 } else { 2 }; local _ = if s3 == 0 { 1 } else { 2 };
-    local _ = loop t { initial si: int with secret() = k; while t < 1; si' = si + 1; };
+    local _ = loop t { initial si: int[0..=65536] with secret() = k; while t < 1; si' = k + 1; };
     if k == 0 { 1 } else { 2 }
 };
 dup_facets(flag: bool, x: int) = if flag { 0 } else { local _ = ((x with taint(#dup)) with taint(#dup)) with taint(1); x };
