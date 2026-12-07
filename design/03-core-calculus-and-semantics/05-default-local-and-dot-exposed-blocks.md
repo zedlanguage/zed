@@ -11,9 +11,14 @@ control-flow semantics (`R9-04`):
 2. **Unified four-form block rules** (`Form 0`–`Form 3`) under default-local
    polarity, including the explicit **outer-scope state-update (`x' = f(x);`)
    exception** permitting loop next-state mutations inside bare-return blocks.
-3. **Path-sensitive single-mutation-per-loop-iteration enforcement**
-   (`E_DUPLICATE_NEXT_STATE_ASSIGN`) via a finite three-point control-flow
-   lattice integrated with `R6-00b` dead-branch exclusion.
+3. **Automatic loop state carry-forward (`0` or `1` writes per reachable branch),
+   path-sensitive single-mutation enforcement (`E_DUPLICATE_NEXT_STATE_ASSIGN`),
+   and redundant self-assignment warning (`W_REDUNDANT_SELF_NEXT_ASSIGN`)** via
+   a finite three-point control-flow lattice integrated with `R6-00b`
+   dead-branch exclusion: any loop variable not assigned on a reachable branch
+   implicitly carries forward (`x' = x`), outer-scope `x'` mutations NEVER
+   participate in `if`/`match` branch-field-set agreement, and writing an
+   explicit no-op `x' = x;` emits `W_REDUNDANT_SELF_NEXT_ASSIGN`.
 4. **Nested `if..else` tree branch-shape trichotomy, `.x` lifting, exact
    exposed-field-set agreement, and Form 3 union-of-return-types typing**
    ($\bigcup_{i=1}^k T_i$, `E_BRANCH_SHAPE_MISMATCH`,
@@ -482,7 +487,8 @@ sum_positive(xs: [int]) -> int = loop i {
     acc
 };
 
-// (b) Form 3 bare-return `if..else` inside a `loop` updating outer `acc'`:
+// (b) Form 3 bare-return `if..else` inside a `loop` updating outer `acc'` on one branch only
+//     (automatic carry-forward: unwritten `acc'` on `else` implicitly carries `acc' = acc`!):
 step_sum(xs: [int]) -> int = loop i {
     initial acc = 0;
     while i < xs.len();
@@ -491,26 +497,29 @@ step_sum(xs: [int]) -> int = loop i {
         acc' = acc + v;        // outer-scope state update permitted in Form 3!
         v - 10                 // bare final return value for `bonus`
     } else {
-        acc' = acc;            // outer-scope state update on the other branch
-        0                      // bare final return value for `bonus`
+        0                      // `acc` carries forward automatically — no `acc' = acc;` needed!
     };
     acc + bonus
 };
 
-// (c) Form 2 exposed-record `if..else` inside a `loop` updating outer `acc'`:
+// (c) Form 2 exposed-record `if..else` inside a `loop` updating outer `total'` on one branch only:
 run_trace(xs: [int]) -> { total: int, last_tag: int } = loop i {
     initial .total = 0;
     while i < xs.len();
     v = xs[i] else #outOfBounds -> 0;
     step = if v >= 0 {
-        total' = total + v;
+        total' = total + v;    // outer-scope `total'` is NOT an exposed field of `step`
         .tag = 1;
     } else {
-        total' = total;
-        .tag = -1;
+        .tag = -1;             // `total` carries forward automatically; only `.tag` must match!
     };
     .last_tag = step.tag;
 };
+
+// (d) Form 0 `match` inside a `loop` updating different subsets of loop variables per arm:
+//     outer-scope `x'` mutations do NOT need to match across arms; unwritten vars carry forward!
+//     #badZip -> { err' = 1; i' = i + 1; },            // `p` and `recs` carry forward implicitly
+//     #encryptedArchive -> { err' = 2; i' = i + 1; },  // writing `p' = p;` triggers W_REDUNDANT_SELF_NEXT_ASSIGN
 ```
 
 4. **Mixed multi-target bindings with `x'`:** In `tmp, x' = next_pair(x);`,
@@ -547,18 +556,43 @@ value `x'(t)` from committed earlier frames `<= t - 1`.
 silently accepts multiple writes along one path, and `lower_gen_branch.rs:163`
 silently overwrites `st.cur_val = val`.
 
-**Normative Upper-Bound Invariant (`E_DUPLICATE_NEXT_STATE_ASSIGN`):**
-For every `loop` `L` and every loop-bound state variable `x` in scope, **no
-statically reachable execution path through a single iteration of `L` SHALL
-execute a whole-variable next-state update to `x'` more than once** (whether
-written via `x' = expr;`, `x' <- expr;`, unkeyed `x*.m(...);`, or a
-multi-target binding containing `x'`).
+**Normative Zero-or-One-Write & Automatic Carry-Forward Invariant:**
+For every `loop` `L` and every loop-bound state variable `x` in scope:
 
-Combined with must-assign (`design/03-04 §4.1(3)`), every loop iteration obeys:
-- **Recurrence variable (default):** `== 1` write on every reachable
-  non-breaking path (`<= 1` on breaking paths).
-- **Carried variable (`with carryForward`):** `<= 1` write on every reachable
-  path (inserting `x' = x;` on paths with `0` writes).
+1. **At most one write per reachable path (`E_DUPLICATE_NEXT_STATE_ASSIGN`):**
+   No statically reachable execution path through a single iteration of `L`
+   **SHALL** execute a whole-variable next-state update to `x'` more than once
+   (whether written via `x' = expr;`, `x' <- expr;`, unkeyed `x*.m(...);`, or a
+   multi-target binding containing `x'`).
+2. **Automatic carry-forward on `0`-write paths (universal default):**
+   Every loop state variable `x` may have its next value `x'` set **either
+   exactly zero times OR exactly one time** (`<= 1`) on every reachable branch
+   or path through the loop body. Whenever a reachable path sets `x'` **zero**
+   times, the compiler **SHALL** implicitly carry forward `x' = x` (preserving
+   the previous iteration's value) along that path — **no `with carryForward`
+   annotation is required** (this supersedes the legacy must-assign recurrence
+   default in `design/03-04 §4.1(3)`).
+3. **Branch independence of `x'` mutations:**
+   The equal-exposed-field-set restriction across branches of an `if..else` or
+   `match` tree (`E_BRANCH_EXPOSED_MISMATCH`) applies **exclusively** to
+   dot-exposed block fields (`.x = expr;`) and **NEVER** to outer-scope
+   next-state updates (`x' = expr;`). Distinct branches of an `if..else` or
+   `match` inside a loop **MAY** update completely different subsets of loop
+   state variables (including an empty subset, e.g., a sibling no-op Form 0 arm
+   `_ -> {}` when another arm of the enclosing `if`/`match` updates loop state
+   or writes externally, carrying all state variables forward unchanged).
+4. **Redundant identity self-assignment warning (`W_REDUNDANT_SELF_NEXT_ASSIGN`):**
+   Because unwritten loop state variables carry forward automatically, writing
+   `x' = x;` (where the RHS, after stripping redundant parentheses, resolves to
+   the **same** loop-carried current-iteration binding `x`, NOT a shadowed inner
+   local binding named `x`) has no effect and **SHALL** emit warning
+   **`W_REDUNDANT_SELF_NEXT_ASSIGN`** (`Severity::Warning`; promoted to error
+   under `--deny-warnings`) with verified repair deleting the redundant
+   statement. *(Note: `x' = x;` STILL counts as a write in the single-mutation
+   lattice, so `x' = x; x' = expr;` remains `E_DUPLICATE_NEXT_STATE_ASSIGN`.)*
+   Writing the legacy suffix `with carryForward` on `initial x = e;` is likewise
+   now redundant and emits a migration warning with repair stripping
+   `with carryForward`.
 
 ### 3.2 Exact Control-Flow Lattice and Transfer Semantics
 
@@ -747,6 +781,11 @@ owner loop) and finalized `DeadBranchTable` `D`:
 | 13 | `loop j { while j < n; x' = x + 1; };` (`n` dynamic or `> 1`) | `Conflict(InnerLoopMultiTrip)` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
 | 14 | `for j in 0..<n { grid[j]*.relax(); };` (injective key `j`) | Single wave `WrittenOnce` on `grid` | **Accept** |
 | 15 | `for j in 0..<n { grid[j]*.relax(); }; grid' = reset;` | `WrittenOnce ⊕ WrittenOnce = Conflict` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
+| 16 | `if c { x' = a; };` (no trailing `x' = ...`) | `WrittenOnce ⊔ Unwritten = WrittenOnce` (implicit `x' = x` on `else`) | **Accept** (automatic carry-forward, zero warning) |
+| 17 | `match k { #a -> { err' = 1; i' = i + 1; }, #b -> { p' = p + 1; i' = i + 1; } };` | `err`: `1`/`0`, `p`: `0`/`1`, `i`: `1`/`1` (disjoint subsets per arm) | **Accept** (unwritten vars carry forward automatically) |
+| 18 | `if c { x' = a; } else { x' = x; };` | `x' = x;` resolves to loop-carried `x` | **Accept with Warning** `W_REDUNDANT_SELF_NEXT_ASSIGN` (repair: delete `x' = x;`) |
+| 19 | `if c { x = compute(); x' = x; };` | Inner local `x` shadows outer loop `x` | **Accept** (NOT a no-op — RHS is local `x`, zero warning) |
+| 20 | `x' = x; x' = a;` | `WrittenOnce ⊕ WrittenOnce = Conflict(Sequential)` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` (+ `W_REDUNDANT_SELF_NEXT_ASSIGN`) |
 
 ### 3.4 Complexity and Structured `DiagDoc` Contract
 
@@ -776,6 +815,13 @@ owner loop) and finalized `DeadBranchTable` `D`:
     3. *Inner loop (`loop j { ... x' = ...; }`):* Accumulate inside an inner
        loop-local `initial acc = x;` returning `acc` (Form 3), and commit once
        in the outer loop (`x' = loop j { initial acc = x; ...; acc };`).
+- **Structured `DiagDoc` (`W_REDUNDANT_SELF_NEXT_ASSIGN`):**
+  - **Code:** `W_REDUNDANT_SELF_NEXT_ASSIGN` (`Severity::Warning`; error under `--deny-warnings`)
+  - **Primary label** (on `x' = x;` span):
+    ``redundant self-assignment `x' = x` has no effect; loop state variables carry forward automatically``
+  - **Note:** ``any loop variable not assigned on a reachable branch implicitly carries forward its prior-iteration value; branch field-set equality applies only to dot-exposed `.field` bindings``
+  - **Verified closed repair (`RepairSafety::BehaviorPreserving`):**
+    delete the `x' = x;` statement.
 
 ---
 
@@ -897,7 +943,7 @@ enforce the following exact **three-form branch-shape trichotomy** (correspondin
 | Branch-Tree Form | `BranchShape` (Block Form Mapping) | Requirement on ALL Reachable Non-Diverging Leaf Blocks $B_1, \dots, B_k$ | One-Armed `if c { B }` Allowed? | Overall Type of the `if`-Tree |
 |---|---|---|---|---|
 | **Branch Form 1** (Effect-only) | `Empty` (Block Form 0) | Every $B_i$ has **zero** `.x` exposed bindings and **zero** bare return expressions (bare locals `y = ...;` and outer-scope `x' = ...;` permitted; must carry `writesExternal` or loop/stream effect). | **YES** (ONLY form where one-armed `if` is valid) | Unassignable effect-only (`E_EMPTY_BLOCK_VALUE` in value position) |
-| **Branch Form 2** (Dot-exposed `.x` record / morphism) | `ExposedRecord` (Block Form 2) | Every $B_i$ is Form 2 AND exposes the **EXACT SAME field set** $F_1 = F_2 = \dots = F_k = F \neq \emptyset$ (bare locals and outer-scope `x' = ...;` permitted in any $B_i$). | **NO** — fails closed (`E_BRANCH_EXPOSED_MISMATCH`, implicit `else {}` exposes $\emptyset \neq F$) | Set-theoretic union of closed records $\bigcup_{i=1}^k \{ f: T_{i,f} \mid f \in F \}$ (each field `f` has projected type $\bigcup_{i=1}^k T_{i,f}$, preserving cross-field correlations) |
+| **Branch Form 2** (Dot-exposed `.x` record / morphism) | `ExposedRecord` (Block Form 2) | Every $B_i$ is Form 2 AND exposes the **EXACT SAME field set** $F_1 = F_2 = \dots = F_k = F \neq \emptyset$ (bare locals and outer-scope `x' = ...;` permitted in any subset of $B_i$ — outer-scope `x'` mutations are **NOT** part of $F_i$ and unwritten loop variables carry forward automatically). | **NO** — fails closed (`E_BRANCH_EXPOSED_MISMATCH`, implicit `else {}` exposes $\emptyset \neq F$) | Set-theoretic union of closed records $\bigcup_{i=1}^k \{ f: T_{i,f} \mid f \in F \}$ (each field `f` has projected type $\bigcup_{i=1}^k T_{i,f}$, preserving cross-field correlations) |
 | **Branch Form 3** (Bare-expression return) | `BareExpr` (Block Forms 1 & 3) | If **ANY** reachable leaf block has a bare-expression return value, **ALL** reachable leaf blocks $B_1, \dots, B_k$ **MUST** have a bare-expression return value (zero `.x` exposed bindings; bare locals `y = ...;` and outer-scope `x' = f(x);` next-state mutations are explicitly permitted alongside the bare return expression!). | **NO** — fails closed (`E_BRANCH_SHAPE_MISMATCH`, implicit `else {}` returns no value) | **Set-theoretic union $\bigcup_{i=1}^k T_i$** of the return types $T_1, \dots, T_k$ of all reachable leaf blocks (plus any condition failure atoms; pruned `R6-00b` / diverging arms contribute `never`) |
 
 **Strict non-mixing rule:** Mixing Branch Form 1 (effect-only), Branch Form 2
@@ -1016,12 +1062,10 @@ classify_step(xs: [int]) -> int | Utf8String | bool = loop i {
             acc' = acc - 1;        // outer-scope state update permitted in Form 3!
             "severe"               // leaf B_1 : Utf8String
         } else {
-            acc' = acc;
-            false                  // leaf B_2 : bool
+            false                  // leaf B_2 : bool (`acc` carries forward automatically!)
         }
     } else if v == 0 {
-        acc' = acc;
-        true                       // leaf B_3 : bool
+        true                       // leaf B_3 : bool (`acc` carries forward automatically!)
     } else {
         delta = v * 2;             // bare local permitted in Form 3!
         acc' = acc + delta;
@@ -1129,8 +1173,8 @@ zero downstream consumers**:
 | `zed-grammar` | `zed/grammar/syntax.peg` | Apply exact PEG delta from Section 1.4 (`UnitItem`/`UnitDecl`/`UnitLocal` vs `BlockItem`/`RetiredLocal`, `.` targets on `Binding`, `SingleBind`, `IndexedDef`, `Initial`, tuple/record destructuring). |
 | `zed-syntax` | `ast/{decl,gen,gen_walk,gen_walk_expr}.rs`, `parser/{stmt,decl,display,display_lookahead,recover}.rs`, `format/{canon_decl,canon_items,decl,expr,gen}.rs` | Replace `local: bool` on `Stmt::Bind` / `Stmt::IndexedDef` / `Stmt::Push` ack-target with per-target `BindTarget::{LocalName, ExposedName, Wild}` + tuple/record destructuring AST nodes (`Stmt::DestructBind` or generalized `BindPattern`) + `exposed: bool` on `Stmt::IndexedDef` & `InitTarget`; parse `RetiredLocal` with `E_RETIRED_LOCAL_BINDING`; forbid top-level `.` with `E_TOP_LEVEL_DOT_BINDING`; update `analyze_loop_syntax` to track `exposed_gen_vars` and descend into nested `Expr::Loop` for outer-state conflict checks; update canonical formatter (`format_module`) so `format(parse(format(ast))) == format(ast)` emits bare `x = e;` for locals, `.x = e;` for exposed fields, and `initial .x = e;` for exposed loop vars. |
 | `zed-resolve` | `walk.rs`, `walk_expr.rs`, `walk_gen.rs`, `walk_unused.rs`, `export_hash*.rs`, `imports.rs` | Bind both bare and dot-exposed targets under their un-dotted `SymId` in block scope; enforce `E_DUPLICATE_DEF` across bare/exposed collisions in the same block; exempt dot-exposed bindings from `W_UNUSED_BINDING` while warning on unused bare locals; keep `UnitLocal` and `StructField::Typed { local: true }` unit-encapsulation semantics unchanged. |
-| `zed-diag` | Diagnostic catalog & repair helpers | Register `E_RETIRED_LOCAL_BINDING`, `E_TOP_LEVEL_DOT_BINDING`, `E_DOT_WILDCARD`, `E_REDUNDANT_DOT_EXPOSURE`, `E_EMPTY_DOT_EXPOSURE`, `E_LEADING_DOT_EXPR`, `E_DOT_ON_STATE_UPDATE`, `E_BLOCK_BARE_WITH_EXPOSED`, `E_BRANCH_EXPOSED_MISMATCH`, `E_DUPLICATE_NEXT_STATE_ASSIGN`, and warning `W_UNUSED_VALUE` with verified closed repair menus. |
-| `zed-check` | `infer_ctrl.rs`, `block_check.rs`, `block_check/{analyze,branches,diags,post,prepass,unused_val}.rs`, `gen/{loop_check,must_assign,single_write}.rs`, `elab/block_elab.rs`, `elab/block_elab/block_norm.rs`, `elab/lower_gen_branch{,.rs,/deps.rs}`, `elab/kernel_bridge_flow/gen_loop_tree.rs` | Flip block polarity (`exposed` opt-in); close all 7 audit gaps from Section 4.1 (`Group`/`Annotated` unwrapping across `analyze.rs` & `block_check.rs::expr_branch_form`, `Stmt::Decl` annotated bindings, `Stmt::IndexedDef.exposed`, recursive leaf repair spans, `E_BRANCH_EXPOSED_MISMATCH` on one-armed `if`, `E_BLOCK_BARE_WITH_EXPOSED`, diverging Form 2 block `never` type); enforce the exact 3-form `if`-tree trichotomy & Form 3 $\bigcup_{i=1}^k T_i$ union typing; add iterative `O(V + E)` `W_UNUSED_VALUE` downstream-consumer warning pass (`block_check/unused_val.rs`: conditional use on any reachable branch counts as use, dead-branch-aware, warns on unused local bindings & discarded non-`Empty` expression statements, silent on `.x`, `_`, `_name`, and `Empty` effect statements); add iterative 3-point single-mutation pass (`gen/single_write.rs`) integrated with `DeadBranchTable` emitting `E_DUPLICATE_NEXT_STATE_ASSIGN`; extend `lower_gen_branch` and `gen_loop_tree` to lower `x' = ...` inside RHS of Form 2/Form 3 bindings cleanly. |
+| `zed-diag` | Diagnostic catalog & repair helpers | Register `E_RETIRED_LOCAL_BINDING`, `E_TOP_LEVEL_DOT_BINDING`, `E_DOT_WILDCARD`, `E_REDUNDANT_DOT_EXPOSURE`, `E_EMPTY_DOT_EXPOSURE`, `E_LEADING_DOT_EXPR`, `E_DOT_ON_STATE_UPDATE`, `E_BLOCK_BARE_WITH_EXPOSED`, `E_BRANCH_EXPOSED_MISMATCH`, `E_DUPLICATE_NEXT_STATE_ASSIGN`, and warnings `W_UNUSED_VALUE` & `W_REDUNDANT_SELF_NEXT_ASSIGN` with verified closed repair menus. |
+| `zed-check` | `infer_ctrl.rs`, `block_check.rs`, `block_check/{analyze,branches,diags,post,prepass,unused_val}.rs`, `gen/{loop_check,must_assign,single_write}.rs`, `elab/block_elab.rs`, `elab/block_elab/block_norm.rs`, `elab/lower_gen_branch{,.rs,/deps.rs}`, `elab/kernel_bridge_flow/gen_loop_tree.rs` | Flip block polarity (`exposed` opt-in); close all 7 audit gaps from Section 4.1 (`Group`/`Annotated` unwrapping across `analyze.rs` & `block_check.rs::expr_branch_form`, `Stmt::Decl` annotated bindings, `Stmt::IndexedDef.exposed`, recursive leaf repair spans, `E_BRANCH_EXPOSED_MISMATCH` on one-armed `if`, `E_BLOCK_BARE_WITH_EXPOSED`, diverging Form 2 block `never` type); enforce the exact 3-form `if`-tree trichotomy & Form 3 $\bigcup_{i=1}^k T_i$ union typing; add iterative `O(V + E)` `W_UNUSED_VALUE` downstream-consumer warning pass (`block_check/unused_val.rs`: conditional use on any reachable branch counts as use, dead-branch-aware, warns on unused local bindings & discarded non-`Empty` expression statements, silent on `.x`, `_`, `_name`, and `Empty` effect statements); enable **universal automatic carry-forward** for all loop variables (`0` or `1` writes per reachable branch; unwritten vars implicitly carry `x' = x` in both ZIR and `zed-kernel` lowering, retiring per-branch must-assign failures; `x'` mutations excluded from `if`/`match` field-set agreement); add iterative 3-point single-mutation pass (`gen/single_write.rs`) integrated with `DeadBranchTable` emitting `E_DUPLICATE_NEXT_STATE_ASSIGN` AND `W_REDUNDANT_SELF_NEXT_ASSIGN` whenever `x' = x` (or `x' = (x)`) targets the same unshadowed loop-carried binding; extend `lower_gen_branch` and `gen_loop_tree` to lower `x' = ...` inside RHS of Form 2/Form 3 bindings cleanly. |
 | `zed-zir` / `zed-kernel` / `zed-driver` | Differential oracle, ZIR & kernel lowering | Prove 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`) for Form 0–3 dot-exposed blocks, destructuring, Form 3 bare-return blocks with `x' = f(x)`, and deep nested `if..else` `.x` lifting. |
 
 ### 5.2 Self-Hosted Pure-Zed Compiler Checklist (`R9-04/dot-assign-compiler`)
@@ -1144,8 +1188,10 @@ identical specification before `R9-04/dot-assign-compiler` seals:
 - `resolve.zed`: lexical binding of un-dotted names for `.x`, duplicate-def
   check across bare/exposed, unused-local exemption for `.x`.
 - `check.zed`: four-form block classifier, `E_BLOCK_BARE_WITH_EXPOSED`,
-  `E_BRANCH_EXPOSED_MISMATCH`, `Group`/`Annotated` lifting unwrapping, and
-  path-sensitive 3-point lattice pass (`E_DUPLICATE_NEXT_STATE_ASSIGN`).
+  `E_BRANCH_EXPOSED_MISMATCH`, `Group`/`Annotated` lifting unwrapping, universal
+  automatic loop carry-forward (`0` or `1` writes per branch), path-sensitive
+  3-point lattice pass (`E_DUPLICATE_NEXT_STATE_ASSIGN`), `W_UNUSED_VALUE`, and
+  `W_REDUNDANT_SELF_NEXT_ASSIGN`.
 - `zir.zed` / `kernel.zed` / `stage.zed` / `driver.zed`: matching Form 2
   record emission and RHS-nested `x' = ...` lowering so stage-2 and stage-3
   self-hosted binaries remain byte-for-byte identical.
@@ -1169,6 +1215,12 @@ identical specification before `R9-04/dot-assign-compiler` seals:
 5. Keep `local ` exclusively on unit-top-level private declarations
    (`local helper(...) = ...;`) and private `struct` fields
    (`local inner: Bytes`).
+6. Canonicalize redundant same-name named arguments (`pl: pl` → `pl:`) in call
+   and constructor argument lists (e.g.,
+   `EgRebuildStep(uf: uf, sl: slots, pl: pl, pr: pr, pk: pk, ch: false)` →
+   `EgRebuildStep(uf:, sl: slots, pl:, pr:, pk:, ch: false)` whenever the value
+   is the bare identifier matching the label with no intervening trivia), and
+   omit redundant no-op loop self-assignments (`x' = x;`).
 
 ### 5.4 Mechanical Tree Migration Rules (`R9-04/dot-assign-migrate-tree`)
 
@@ -1183,6 +1235,8 @@ fixtures is migrated by one exact semantics-preserving AST transform:
    - `local x' = e;` inside a `loop` → `x' = e;` (keeping `initial x = ...;` bare).
    - `initial x = e;` whose variable `x` was NOT in `local_hidden` → `initial .x = e;`.
    - `initial x = e;` whose variable `x` WAS in `local_hidden` → `initial x = e;` (bare).
+   - **Remove redundant no-op `x' = x;` loop self-assignments** (such as `p' = p; recs' = recs;` in `libzed/src/vfs/zip_view.zed` and across `zed/` / `libzed/src/` / `docs/site/`) and redundant `with carryForward` suffixes so the entire migrated codebase compiles with **zero `W_REDUNDANT_SELF_NEXT_ASSIGN` warnings AND zero `W_UNUSED_VALUE` warnings**!
+   - **Rewrite verbose same-name named arguments to idiomatic punned form (`pl: pl` → `pl:`):** e.g. `EgRebuildStep(uf: uf, sl: slots, pl: pl, pr: pr, pk: pk, ch: false)` → `EgRebuildStep(uf:, sl: slots, pl:, pr:, pk:, ch: false)` across `zed/`, `libzed/src/` (including `libzed/src/egraph.zed`), and `docs/site/` (and ensure `zedc --format` canonicalizes `name: name` → `name:` in argument lists!).
 2. **At unit top-level and inside `struct` definitions:**
    - Unchanged (`local helper(...)` and `struct S { local f: T }` stay intact).
 3. **AST-equivalence proof:** Every migrated file **MUST** pass a round-trip
@@ -1199,7 +1253,7 @@ differential, and PMU scaling tests covering every cell below:
 |---|---|---|
 | **Syntax & Grammar** | Bare `x = e;`, `x: T = e;`, `.x = e;`, `.x: T = e;`, `.a, b = p;`, `(.a, .b) = p;`, `.(a, b) = p;`, `{ a, b } = r;`, `.{ a, b } = r;`, `{ .a, b } = r;`, `{ a: .x, b: y } = r;`, `{ .x = 1 }`, `initial .x = 0;`, `.dp[i in 0..<n] = ...;`, `format_module` idempotence | `local x = 1;` in block (`E_RETIRED_LOCAL_BINDING`), `local f() = 1;` in block, `.CONST = 1;` at unit top-level (`E_TOP_LEVEL_DOT_BINDING`), `._ = 1;` (`E_DOT_WILDCARD`), `.(.a, b) = p;` (`E_REDUNDANT_DOT_EXPOSURE`), `.(_, _) = p;` (`E_EMPTY_DOT_EXPOSURE`), `y = .x;` (`E_LEADING_DOT_EXPR`), `initial x = 0; .x' = x + 1;` (`E_DOT_ON_STATE_UPDATE`), missing `;` before `.x = 1;` |
 | **Four-Form Blocks & `x'` Exception** | Form 0 with `writesExternal`/`x' =`, Form 1 pure return, Form 2 with mixed `.x` + bare local + `x' =`, Form 3 bare-return `loop` (`initial acc = 0; acc' = ...; acc`), Form 3 `if..else` RHS inside `loop` updating `acc'`, multi-target `tmp, x' = step(x);`, annotated `@checked .x = ...;` | `.x = 1; x` (`E_BLOCK_BARE_WITH_EXPOSED`), `initial .x = 0; x' = x + 1; x` (`E_BLOCK_BARE_WITH_EXPOSED`), `{ x = 1 }` (`E_DEAD_EFFECTLESS_BLOCK`), `r = { x = 1; };` (`E_EMPTY_BLOCK_VALUE`), `.x = 1; x = 2;` (`E_DUPLICATE_DEF`), two bare expressions (`E_MULTIPLE_BARE_EXPRESSIONS`) |
-| **Single-Mutation Lattice (`x'`)** | `if c { x' = a; } else { x' = b; }`, disjoint `match` arms, dead-branch `if false { x' = a; }; x' = b;`, `if bad { x' = a; break; }; x' = b;`, inner `loop` with own `y'`, inner `loop` shadowing `initial x`, injective `for j in 0..<n { grid[j]*.relax(); }` | `x' = a; x' = b;`, `if c { x' = a; }; x' = b;`, `if c { x' = a; } else { x' = b; }; x' = d;`, `v = if c { x' = a; 1 } else { 0 }; x' = b;`, `x' = { x' = 1; 2 };`, `x', x' = (1, 2);`, `if bad { x' = a; x' = b; break; };`, inner `loop j { while j < n; x' = x + 1; }` (`E_DUPLICATE_NEXT_STATE_ASSIGN`), `for` + trailing `grid' = ...;` |
+| **Single-Mutation Lattice (`x'`) & Auto Carry-Forward** | `if c { x' = a; } else { x' = b; }`, partial-branch `if c { x' = a; };` (implicit `x' = x` on `else`), disjoint-subset `match` arms (`#a -> { err' = 1; i' = i + 1; }, #b -> { p' = p + 1; i' = i + 1; }`), shadowed local `x = f(); x' = x;` (zero warning), dead-branch `if false { x' = a; }; x' = b;`, `if bad { x' = a; break; }; x' = b;`, inner `loop` with own `y'`, inner `loop` shadowing `initial x`, injective `for j in 0..<n { grid[j]*.relax(); }` | `x' = a; x' = b;`, `if c { x' = a; }; x' = b;`, `if c { x' = a; } else { x' = b; }; x' = d;`, `v = if c { x' = a; 1 } else { 0 }; x' = b;`, `x' = { x' = 1; 2 };`, `x', x' = (1, 2);`, `if bad { x' = a; x' = b; break; };`, inner `loop j { while j < n; x' = x + 1; }` (`E_DUPLICATE_NEXT_STATE_ASSIGN`), `for` + trailing `grid' = ...;`; AND redundant `x' = x;` / `x' = (x);` emitting **`W_REDUNDANT_SELF_NEXT_ASSIGN`** (error under `--deny-warnings`) |
 | **Nested `if..else` Trichotomy, Lifting & Unions** | 3-level nested Form 1 effect-only `if..else` & one-armed `if c { effect(); }`; 3-level Form 2 `if..else` lifting `.a, .b` with union record type; 3-level Form 3 `if..else` returning heterogeneous union `int \| Utf8String \| bool` with bare locals & outer `acc' = ...` updates; diverging `return` arm contributing `never`; parenthesized/annotated `(@checked if c { .a = 1; } else { .a = 2; })`; `match` arm lifting; dead-branch exclusion on mismatched dead arm; occurrence narrowing on `{ a: 1, b: int } \| { a: 2, b: Utf8String }` | One-armed Form 3 `if c { 42 };` (`E_BRANCH_SHAPE_MISMATCH`), one-armed Form 2 `if c { .x = 1; };` (`E_BRANCH_EXPOSED_MISMATCH`), leaf extra `.c` or missing `.b` at depth 3 (`E_BRANCH_EXPOSED_MISMATCH` + verified strip-`.` repair), mixed Form 3 + Form 1 (`if c1 { if c2 { 1 } else { effect(); } } else { 2 }`, `E_BRANCH_SHAPE_MISMATCH`), mixed Form 2 + Form 3 (`if c { .a = 1; } else { 0 }`, `E_BRANCH_SHAPE_MISMATCH`), outer `.a = 1;` + nested Form 2 `if` (`E_BLOCK_BARE_WITH_EXPOSED`) |
 | **Unused Computed-Value Warning (`W_UNUSED_VALUE`)** | Value read on only one branch of `if`/`match`/`&&`/`\|\|`/`&&&`/`\|\|\|` (conditional use -> zero warning); `.x = compute();` exposed field (zero warning); `_ = compute();` & `_tmp = compute();` explicit discard (zero warning); `Empty`-typed `m.stdout <- "hi";` (zero warning); value read only in next loop iteration or guard (zero warning) | Unused bare local `x = compute();` (`W_UNUSED_VALUE` + `.x`/remove/`_x` repair); unused destructured element `a, b = pair(); a` (`W_UNUSED_VALUE` on `b`); unused `initial acc = 0;` never read/exposed; discarded non-`Empty` expression stmt `compute(x);` & value-returning effect call `write_res();` without `_ = ...;` (`W_UNUSED_VALUE`); value referenced ONLY inside statically dead `if false { x }` branch (`W_UNUSED_VALUE`); `--deny-warnings` promotes `W_UNUSED_VALUE` to hard error |
 | **PMU Scaling (`1x -> 8x`)** | Linear `O(N)` parsing/formatting/checking of `N`-statement dot-exposed blocks, `N`-branch `if..else` trees, `N`-variable single-mutation lattice loops, and `N`-binding downstream-consumer `W_UNUSED_VALUE` analysis (`RetiredInstructions` & heap bytes `<= 9.0x` preferred / `< 10.5x` hard cap, plus negative controls) | Quadratic regression negative control (`WorkLimitExceeded`) + allocation negative controls |

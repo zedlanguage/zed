@@ -72,16 +72,17 @@ sim = loop {
    - `initial` outside a loop or under `local` (`local initial ...`) is
      rejected. Indexed definitions outside loops keep their `with` clause:
      `cdf[i in 0..<n] = cdf[i - 1] + p[i] with cdf[-1] = 0;`.
-3. **Recurrences (must-assign) vs `with carryForward`:**
-   - By default, every generation variable is a **recurrence** that must be
-     updated on **every path** through the step (paths ending in `break;` are
-     exempt because they terminate before committing updates). Leaving a
-     generation variable un-updated on any non-breaking path is a static
-     compile error.
-   - `initial x = e with carryForward;` (valid only on unkeyed `initial`
-     statements; `carryForward` is a contextual word after `with`) declares `x`
-     as **carried**: on any path of a step that does not update `x`, the
-     compiler inserts `x' = x;`.
+3. **Automatic carry-forward (`0` or `1` writes per reachable branch) — amended by [Chapter III.5b §3](./05-default-local-and-dot-exposed-blocks.md#3-path-sensitive-single-mutation-per-loop-iteration-enforcement):**
+   - Starting in `R9-04`, **every** loop state variable carries forward
+     automatically by default: any reachable branch in the loop body may assign
+     `x'` either **zero times** (implicitly `x' = x`) or **at most one time**
+     (`<= 1`; `>= 2` is rejected by `E_DUPLICATE_NEXT_STATE_ASSIGN`), and
+     outer-scope `x'` mutations are exempt from `if`/`match` exposed-field-set
+     agreement across branches. Writing an explicit no-op `x' = x;` emits
+     warning `W_REDUNDANT_SELF_NEXT_ASSIGN`.
+   - *(Pre-`R9-04` bootstrap compatibility)*: legacy `initial x = e with carryForward;`
+     was previously required to opt into implicit `x' = x;` carry-forward and
+     is now redundant (accepted with a migration warning to omit `with carryForward`).
    - Inside an indexed definition or `for` body over a domain of size `> 1`,
      a `*.` call whose receiver index does not carry a statically verified
      **algebraic injectivity witness** in the loop key (from the witness
