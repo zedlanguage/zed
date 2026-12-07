@@ -1,11 +1,6 @@
-// Distributed & heterogeneous execution runtime facade in pure Zed
-// (`zed/backend/dist_exec.zed`, `design/05-04 §§4.3-5`):
-// - Target capability catalog & `@cryptosafe`/`#secret` remote-export policy
-//   matching `zed/backend/mlir_llvm/targets.zed` (targets `1..=14`)
-// - 2-phase missing-hash worker session state machine (0 bytes shipped on warm
-//   hits, fail-closed capability/secrecy rejection, deterministic explicit GC)
-// - Partition-invariant cross-device wave reduction verifier proving bit-exact
-//   equality across `1 == 2 == 4 == 8` devices
+// `zed::backend::dist_exec` (`zed/backend/dist_exec.zed`, `PortCaps = []`).
+// Distributed & heterogeneous execution facade: target capability catalog (`1..=14`), `@cryptosafe`/
+// `#secret` remote-export policy, 2-phase worker session state machine, and `1==2==4==8` wave parity.
 
 local de_get(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
 local de_get_b(xs: [bool], i: int, def: bool) -> bool = xs[i] else #outOfBounds -> def;
@@ -52,6 +47,8 @@ dist_target_default_caps(target_id: int) -> int =
         #invalidTarget -> 0,
     };
 
+/// Checks capability subset `grant_mask <= worker_allowed_caps` and blocks `@cryptosafe` / `#secret`
+/// exports to GPU or remote cluster targets (`#grantEscalationDenied`, `#secretExportDenied`).
 dist_export_policy_check(
     grant_mask: int,
     worker_allowed_caps: int,
@@ -130,7 +127,7 @@ dist_worker_new(
         },
     };
 
-// Phase-1 `WantHashes`: returns indices in `closure_hashes` absent on `w`.
+/// Phase-1 `WantHashes`: returns indices in `closure_hashes` absent from `w.cached_sizes`.
 dist_worker_phase1_want(w: DistWorkerState, closure_hashes: [int]) -> [int] = loop {
     initial i = 0;
     initial out: [int] = [];
@@ -185,10 +182,8 @@ local de_cold_bytes(
     k' = k + 1;
 }.bytes;
 
-// Full 2-phase worker session: enforces ABI contract and capability/secrecy
-// policy on every requested closure before warm-hit short-circuiting. Cold
-// misses report bytes to ship (`installed_count == 0`); verified installation
-// occurs strictly via `dist_worker_install_frame`.
+/// Full 2-phase worker session: enforces ABI contract and capability/secrecy policy on every closure
+/// before warm-hit short-circuiting (`0 B` shipped on warm hits via `dist_worker_install_frame`).
 dist_worker_dispatch_session(
     w: DistWorkerState,
     closure_hashes: [int],
@@ -245,7 +240,7 @@ dist_worker_dispatch_session(
         }
     };
 
-// Deterministic explicit GC on worker state: keeps strictly `retain_hashes`.
+/// Deterministic explicit GC on worker state: compacts cache strictly to `retain_hashes`.
 dist_worker_gc_retain(w: DistWorkerState, retain_hashes: [int]) -> DistWorkerState = {
     local st = loop {
         initial i = 0;
@@ -367,8 +362,8 @@ local de_wave_offsets_valid(vals_len: int, wave_offsets: [int]) -> bool =
         }.ok
     };
 
-// Runs identical wave batches across `1`, `2`, `4`, and `8` devices and returns
-// the canonical bit-exact digest (or `#partitionDivergence` on invalid offsets or mismatch).
+/// Runs identical wave batches across `1`, `2`, `4`, and `8` devices and returns the canonical
+/// bit-exact digest (or `#partitionDivergence` on invalid offsets or mismatch).
 dist_verify_partition_invariance(
     payloads: [int],
     wave_offsets: [int],

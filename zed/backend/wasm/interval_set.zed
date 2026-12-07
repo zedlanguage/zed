@@ -1,11 +1,7 @@
-// Self-hosted pure-Zed WebAssembly 1.0 (Wasm32) binary interval-set module emitter
-// (`zed/backend/wasm/interval_set.zed`, `R9-04b/interval-sets-selfhost`):
-// 1. 64-bit single-word bitmask (`i64.sub + i64.lt_u 64 + i64.shr_u + i32.and`)
-// 2. Branchless inline linear unsigned subtraction (`(x - lo) <=u (hi - lo)`, `i64.le_u + i32.or`)
-// 3. Linear-memory `.rodata` compact bitset (`i32.load8_u` `0x2d` + bit shift)
-// 4. Dense-prefix `.rodata` bitset + sparse-tail hybrid (`text_escape_needed`)
-// 5. Strictly iterative balanced `O(log K)` binary-search structured `if/else` tree
-// 6. `@cryptosafe` zero-branch, zero-load, zero-shift CT (`i64.sub/i64.le_u/i32.or/select 0x1b`)
+// `zed::backend::wasm::interval_set` (`zed/backend/wasm/interval_set.zed`, `PortCaps = []`).
+// Wasm32 binary interval-set module emitters: 64-bit bitmask, branchless unsigned-sub linear,
+// linear-memory `i32.load8_u` `.rodata` bitset, dense-prefix hybrid, iterative O(log K) `if/else`
+// bsearch, and `@cryptosafe` zero-branch/zero-load/zero-shift `select` (`0x1b`) modules.
 
 local wsi_max() -> int = 9223372036854775807;
 local wsi_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
@@ -170,6 +166,8 @@ local wsi_wrap_tag_and_neg(raw_expr: [int], expected_tag: int, negated: bool) ->
 
 // --- 1. Single-Word 64-Bit Bitmask Wasm Module ---
 
+/// Emits a Wasm32 module exporting `test(x) -> i32` (or `test(tag, x) -> i32`) using a 64-bit
+/// single-word bitmask over `[base, base + 63]`; returns `[]` fail-closed on invalid mask/tag.
 wasm_emit_is_bitmask64_module(
     base: int,
     mask_lo: int,
@@ -195,6 +193,8 @@ wasm_emit_is_bitmask64_module(
 
 // --- 2. Branchless Linear Unsigned-Subtraction Wasm Module ---
 
+/// Emits a branchless linear unsigned-subtraction Wasm32 module over sorted disjoint `ivs`;
+/// returns `[]` fail-closed on malformed intervals or `expected_tag < -1`.
 wasm_emit_is_linear_module(ivs: [int], negated: bool, expected_tag: int) -> [int] =
     if expected_tag < -1 || !wsi_valid_ivs(ivs) {
         []
@@ -219,6 +219,8 @@ local wsi_emit_bitset_expr(x_loc: int, u_loc: int, base: int, span: int) -> [int
     e2
 };
 
+/// Emits a Wasm32 module storing a compact `.rodata` bitset in linear memory (`i32.load8_u` `0x2d`,
+/// `span <= 4096`); returns `[]` fail-closed on invalid byte lengths or tag.
 wasm_emit_is_rodata_bitset_module(
     base: int,
     span: int,
@@ -237,6 +239,8 @@ wasm_emit_is_rodata_bitset_module(
 
 // --- 4. Dense-Prefix `.rodata` Bitset + Sparse-Tail Hybrid Wasm Module ---
 
+/// Emits a dense-prefix `.rodata` bitset (`x <= split_hi`) + branchless linear `tail_ivs` hybrid
+/// Wasm32 module; returns `[]` fail-closed on malformed prefix bytes or tail intervals.
 wasm_emit_is_dense_prefix_hybrid_module(
     p_base: int,
     p_span: int,
@@ -264,7 +268,8 @@ local wsi_pop(xs: [int], d: int) -> ([int], int) = {
     xs.pop() else #empty -> (emp, d)
 };
 
-// Explicit-stack structured `if (result i32) ... else ... end` emitter (`kind: 0=emit, 1=else, 2=end`).
+/// Emits a strictly iterative balanced O(log K) structured `if (result i32) ... else ... end`
+/// Wasm32 binary-search module (`kind: 0=emit, 1=else, 2=end, 3=hit, 4=check_hi`).
 wasm_emit_is_bsearch_module(ivs: [int], negated: bool, expected_tag: int) -> [int] =
     if expected_tag < -1 || ivs.len < 2 || !wsi_valid_ivs(ivs) {
         []
@@ -330,6 +335,8 @@ wasm_emit_is_bsearch_module(ivs: [int], negated: bool, expected_tag: int) -> [in
 
 // --- 6. `@cryptosafe` Zero-Branch, Zero-Load, Zero-Shift `select` (`0x1b`) Wasm Module ---
 
+/// Emits a `@cryptosafe` Wasm32 module using branchless `select` (`0x1b`) with zero branches, zero
+/// memory loads, and zero secret-dependent shifts; returns `[]` fail-closed on invalid inputs.
 wasm_emit_is_cryptosafe_module(ivs: [int], negated: bool, expected_tag: int) -> [int] =
     if expected_tag < -1 || !wsi_valid_ivs(ivs) {
         []

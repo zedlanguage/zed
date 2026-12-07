@@ -1,6 +1,6 @@
-// Shared Low-ZIR validation and strictly iterative O(N) linear-scan register
-// allocation with spill-slot reuse for `native_x64.zed` and `native_arm64.zed`
-// (`design/04-04 §7.5`, `design/05-04 §§3, 6.4`).
+// `zed::backend::lowzir_common` (`zed/backend/lowzir_common.zed`, `PortCaps = []`).
+// Shared straight-line Low-ZIR validation (SSA bounds, `@cryptosafe` secret taint/wipe accounting)
+// and O(N) linear-scan register allocation with O(1)-amortized expiry-bucket spill-slot reuse.
 
 struct LzAlloc {
     vreg_pool: Vec(int),
@@ -74,8 +74,8 @@ local lz_reclaim_bucket(
     }
 }
 
-// Pass 2: strictly O(N) linear-scan register allocator over `k` callee-saved
-// pool slots with O(1)-amortized spill-slot reuse via expiry buckets.
+/// Pass 2: strictly O(N) linear-scan register allocator over `k` callee-saved
+/// pool slots with O(1)-amortized spill-slot reuse via expiry buckets.
 lz_linear_scan(
     ops: Vec(int),
     a0: Vec(int),
@@ -139,11 +139,9 @@ lz_linear_scan(
     )
 }
 
-// Fail-closed straight-line Low-ZIR validator enforcing:
-// - SSA bounds, parameter ordering, 64-bit const bounds, valid opcodes;
-// - Unconditional rejection of `BranchIf` (`op == 15`) under straight-line linear scan;
-// - Exact per-secret wipe accounting before `Ret`, zero ops after `Ret`, and zero
-//   secret arguments to external `Call` (`op == 9`) under `@cryptosafe`.
+/// Fail-closed straight-line Low-ZIR validator returning `0` on valid IR or `-1` on violation:
+/// - SSA bounds, parameter ordering, 64-bit const bounds, valid opcodes (`BranchIf` rejected);
+/// - Under `@cryptosafe`: rejects `Div`, secret external `Call` args, dummy wipes, and unwiped secrets.
 lz_validate_ir(
     ops: Vec(int),
     a0: Vec(int),
@@ -183,6 +181,7 @@ lz_validate_ir(
             local tw = if u0_in { lz_get(taint, u0, 0) } else { 0 };
             local u0_unwiped = u0_in && tw != 0 && lz_get(wiped, u0, 0) == 0;
             local wipe_new = op == 8 && u0_unwiped;
+            // Exclude the returned value from pre-`Ret` wipe accounting so callers receive it.
             local ret_excl = if op == 10 && u0_unwiped { 1 } else { 0 };
             local bad_op = !lz_op_is_valid(op) || op == 15;
             local bad_const = op == 0 && (u2 < -9223372036854775807 - 1 || u2 > 9223372036854775807);

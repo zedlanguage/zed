@@ -1,10 +1,7 @@
-// Self-hosted pure-Zed x86-64 SysV AMD64 machine-code switch emitter
-// (`zed/backend/x64/switch_lut.zed`, `R9-04b/match-switch-lut-selfhost`):
-// 1. Zero-relocation RIP-relative `.rodata` constant LUT (`lea + mov [rax+rdi*8]`)
-// 2. RIP-relative 32-bit signed offset indirect jump table (`lea + movsxd + add + jmp rax`)
-// 3. Strictly iterative balanced `O(log K)` binary-search decision tree (`cmp + jl + je`)
-// 4. `@cryptosafe` constant-time branchless `cmov` select with scratch wipe (zero branches!)
-// All emitters optionally emit a boxed `Unknown` tag check before range-sub / LUT indexing.
+// `zed::backend::x64::switch_lut` (`zed/backend/x64/switch_lut.zed`, `PortCaps = []`).
+// SysV AMD64 switch emitters: RIP-relative `.rodata` LUT, RIP-relative 32-bit indirect jump table,
+// iterative balanced O(log K) bsearch, and `@cryptosafe` zero-branch `cmov` select with scratch wipe.
+// All emitters optionally guard boxed `Unknown` scrutinees via `expected_tag >= 0`.
 
 local x64s_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 local x64s_si(v: [int], i: int, val: int) -> [int] =
@@ -57,8 +54,8 @@ local x64s_mov_r11_imm(buf: [int], imm: int) -> [int] = x64s_push_u64(buf.push(7
 
 // --- 1. Zero-Relocation RIP-Relative `.rodata` Constant LUT Emitter ---
 
-// Emits `int64_t fn(int64_t key)` (or `fn(int64_t tag, int64_t key)` when `expected_tag >= 0`)
-// using an embedded 8-byte-aligned RIP-relative `.rodata` LUT (`4` basic blocks).
+/// Emits `int64_t fn(int64_t key)` (or `fn(tag, key)` when `expected_tag >= 0`) using an embedded
+/// 8-byte-aligned RIP-relative `.rodata` LUT (`4` basic blocks); returns `[]` on invalid inputs.
 x64_emit_rodata_lut_fn(
     lo: int,
     lut_vals: [int],
@@ -111,8 +108,8 @@ x64_emit_rodata_lut_fn(
 
 // --- 2. RIP-Relative 32-Bit Signed Offset Indirect Jump-Table Emitter ---
 
-// Emits `int64_t fn(int64_t key, int64_t y)` (or `fn(tag, key, y)` when `expected_tag >= 0`)
-// where arm `a` computes `y + arm_addends[a]` via `lea + movsxd + add + jmp rax`.
+/// Emits `int64_t fn(int64_t key, int64_t y)` (or `fn(tag, key, y)` when `expected_tag >= 0`)
+/// where arm `a` computes `y + arm_addends[a]` via `lea + movsxd + add + jmp rax`.
 x64_emit_jump_table_fn(
     lo: int,
     arm_addends: [int],
@@ -201,8 +198,8 @@ local x64s_keys_strict_asc(keys: [int]) -> bool =
         ok' = x64s_gi(keys, i, 0) < x64s_gi(keys, i + 1, 0);
     }.ok;
 
-// Emits `int64_t fn(int64_t key)` (or `fn(tag, key)` when `expected_tag >= 0`)
-// over strictly ascending `(keys[i], vals[i])` using an iterative balanced split tree.
+/// Emits `int64_t fn(int64_t key)` (or `fn(tag, key)` when `expected_tag >= 0`)
+/// over strictly ascending `(keys[i], vals[i])` using an iterative balanced split tree.
 x64_emit_bsearch_fn(
     keys: [int],
     vals: [int],
@@ -287,8 +284,9 @@ x64_emit_bsearch_fn(
 
 // --- 4. `@cryptosafe` Constant-Time Branchless `cmov` Emitter (Zero Branches!) ---
 
-// Emits strictly branchless constant-time `cmove`/`cmovne` selection with zero
-// conditional/indirect jumps, zero `.rodata` LUT indexing, and caller-saved scratch wipe.
+/// Emits strictly branchless constant-time `cmove`/`cmovne` selection with zero conditional or
+/// indirect jumps, zero `.rodata` LUT loads, and caller-saved scratch wipe. Scans keys in reverse
+/// so earlier duplicate arms win on overwrite.
 x64_emit_cryptosafe_ct_fn(
     keys: [int],
     vals: [int],

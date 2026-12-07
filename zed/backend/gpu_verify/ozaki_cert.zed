@@ -1,13 +1,6 @@
-// Pre-emission `BilinearCert` & CRT verifier for ALL 4 Ozaki II `l`-limb table
-// classes (`INT8`, `FP8`, `FP6`, `FP4`) (`zed/backend/gpu_verify/ozaki_cert.zed`,
-// `design/04-05 §7`, `arXiv:2609.37693`):
-//   1. `INT8`  (alphabet 1): l=1, rank=1, D=1 (schoolbook), Q=16 primes <= 251, K_max=65536
-//   2. `FP8`   (alphabet 2): l=2, rank=3, D=1 (Karatsuba), Q=16 primes <= 251, K_max=32768
-//   3. `FP6`   (alphabet 3): l=3, rank=5, D=6 (Toom-Cook 3-way), blocked pending operand re-derivation
-//   4. `FP4`   (alphabet 4): l=3, rank=6, D=1 (subset rank-6), Q=23 prime powers <= 83, K_max=16384
-// Includes hardware accumulator admission (blocking Hopper `sm_90` FP8/FP6/FP4
-// with `#targetBlocker` while admitting INT8 & Blackwell/CDNA4) and an O(1)
-// zero-allocation pre-verified certificate digest lookup table.
+// `zed::backend::gpu_verify::ozaki_cert` (`zed/backend/gpu_verify/ozaki_cert.zed`, `PortCaps = []`).
+// Pre-emission `BilinearCert` & CRT verifier for all 4 Ozaki II alphabets (`1=INT8`, `2=FP8`,
+// `3=FP6` blocked, `4=FP4`), hardware accumulator checks, and an O(1) zero-alloc cert digest table.
 
 local oc_get(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
 local oc_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
@@ -57,7 +50,7 @@ ozaki_cert_mod_inv(a0: int, m: int) -> int =
         }
     };
 
-// Computes exact Garner mixed-radix inverse weights `(prod_{i<j} m_i)^{-1} mod m_j`.
+/// Computes exact Garner mixed-radix inverse weights `(prod_{i<j} m_i)^{-1} mod m_j`.
 ozaki_cert_garner_invs(moduli: [int]) -> [int] = loop {
     initial j = 0;
     initial invs: [int] = [];
@@ -165,8 +158,7 @@ ozaki_cert_hw_accum_bits(sku_id: int, alphabet_id: int) -> int | #targetBlocker 
         #targetBlocker
     };
 
-// --- Exact `BilinearCert` Tensor Identity Verifier ---
-// Checks `sum_{r=0}^{rank-1} U[i, r] * V[j, r] * W[k, r] == scale * (if i + j == k { 1 } else { 0 })`.
+/// Checks `sum_{r=0}^{rank-1} U[i,r]*V[j,r]*W[k,r] == scale * (i + j == k)` for `0 <= i,j < dim_l`.
 ozaki_cert_verify_bilinear(
     dim_l: int,
     rank: int,
@@ -334,6 +326,8 @@ local oc_check_moduli_and_invs(
     (chk.err, chk.prod)
 };
 
+/// Fail-closed pre-emission verifier checking SKU accumulator cap, bilinear tensor identity, operand
+/// growth, pairwise coprimality, Garner inverses, and dynamic range `P > 2 * k_max * 2^(2*ret_bits)`.
 ozaki_cert_verify_table(
     sku_id: int,
     alphabet_id: int,
@@ -395,7 +389,7 @@ ozaki_cert_verify_table(
         },
     };
 
-// Verifies the checked-in canonical Ozaki II table for `(sku_id, alphabet_id)`.
+/// Verifies the checked-in canonical Ozaki II table for `(sku_id, alphabet_id)`.
 ozaki_cert_verify_builtin(sku_id: int, alphabet_id: int) -> VerifiedOzakiCert | OzakiCertError = {
     local mods = ozaki_cert_moduli_for(alphabet_id);
     local invs = ozaki_cert_garner_invs(mods);
@@ -468,6 +462,7 @@ local oc_probe_step(keys: [int], vals: [int], mask: int, target: int, slot: int,
         }
     };
 
+/// O(1) zero-allocation probe into a pre-verified certificate digest table (`-1` miss, `-2` bad mask).
 ozaki_cert_lookup_o1(keys: [int], vals: [int], mask: int, cert_id: int, alpha: int) -> int =
     if mask <= 0 || bitAnd(mask + 1, mask) != 0 || keys.len != mask + 1 || vals.len != mask + 1 {
         -2

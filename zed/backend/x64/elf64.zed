@@ -1,8 +1,6 @@
-// Pure-Zed x86-64 Patchable `UnitImage` hot-patcher and real binary ELF64 `.o` emitter
-// (`R9-02c/pure-zed-be`, `design/05-04 §2.2`):
-// - `x64_patch_rel32`: O(1) single-function hot-patch of PC-relative 32-bit call/jump relocations
-// - `x64_emit_elf64`: emits standards-compliant relocatable ELF64 (`\x7fELF`, `EM_X86_64 = 62`)
-//   with `.text`, `.rela.text` (`R_X86_64_PLT32`), `.symtab`, `.strtab`, and `.shstrtab`
+// `zed::backend::x64::elf64` (`zed/backend/x64/elf64.zed`, `PortCaps = []`).
+// Patchable `UnitImage` rel32 hot-patcher (`x64_patch_rel32`) and relocatable ELF64 `.o` emitter
+// (`EM_X86_64 = 62`, `.text`, `.rela.text` `R_X86_64_PLT32`, `.symtab`, `.strtab`, `.shstrtab`).
 
 local elf_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 local elf_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
@@ -33,8 +31,8 @@ local elf_push_zeros(buf: Vec(int), count: int) -> Vec(int) =
         out' = out.push(0);
     }.out;
 
-// Patches a 32-bit little-endian PC-relative displacement directly inside a `UnitImage` code buffer
-// (`disp = target_off - reloc_off + addend`); returns `[]` fail-closed on OOB or signed 32-bit overflow.
+/// Patches a 32-bit LE PC-relative displacement (`disp = target_off - reloc_off + addend`) in-place
+/// inside a `UnitImage` code buffer; returns `[]` fail-closed on OOB or signed 32-bit overflow.
 x64_patch_rel32(code: Vec(int), reloc_off: int, target_off: int, addend: int) -> Vec(int) {
     local disp = target_off - reloc_off + addend;
     if reloc_off < 0 || reloc_off + 4 > code.len || disp < -2147483648 || disp > 2147483647 {
@@ -106,9 +104,9 @@ local elf_inputs_valid(
     }
 }
 
-// Emits a standards-compliant relocatable ELF64 `.o` (`EM_X86_64 = 62`) with `.text`, `.rela.text`,
-// `.symtab`, `.strtab`, and `.shstrtab` (up to 4 defined globals `zed_fn0..3` + external `zed_ext0`).
-// Returns `[]` fail-closed on malformed symbol/relocation/byte inputs.
+/// Emits a relocatable ELF64 `.o` (`EM_X86_64 = 62`) with `.text`, `.rela.text`, `.symtab`, `.strtab`,
+/// and `.shstrtab` (up to 4 defined globals `zed_fn0..3` + optional external `zed_ext0`).
+/// Returns `[]` fail-closed on malformed symbol, relocation, or byte inputs.
 x64_emit_elf64(
     code: Vec(int),
     fn_offs: Vec(int),

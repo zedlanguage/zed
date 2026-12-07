@@ -1,6 +1,6 @@
-// Typed SSA textual LLVM IR emission with checked signed arithmetic,
-// trap-guarded Euclidean division, per-target datalayouts, and complete
-// declarations (`zed/backend/mlir_llvm/llvm_text.zed`, `design/05-04 §§3-6`).
+// `zed::backend::mlir_llvm::llvm_text` (`zed/backend/mlir_llvm/llvm_text.zed`, `PortCaps = []`).
+// Typed SSA textual LLVM IR emitter with checked signed overflow arithmetic,
+// trap-guarded Euclidean division, per-target datalayouts, and complete external declarations.
 
 local lt_get(v: Vec(int), idx: int, def: int) -> int =
     v[idx] else #outOfBounds -> def;
@@ -85,6 +85,7 @@ local lt_target_triple_str(tid: int) -> Utf8String =
     else if tid == 12 { "air64-apple-metal" }
     else { "spirv64-unknown-vulkan" };
 
+/// Return LLVM `target datalayout` string for target IDs `1..=13` (excluding HDL target `9`).
 mlir_target_datalayout_str(tid: int) -> Utf8String =
     if tid == 1 || tid == 2 { "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128" }
     else if tid == 3 || tid == 4 { "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128" }
@@ -161,6 +162,8 @@ local lt_emit_ovf_op(
         ++ "  br i1 %f" ++ id_s ++ ", label %zed_trap, label %k" ++ id_s ++ "\n"
         ++ "k" ++ id_s ++ ":\n";
 
+// Emit trap-guarded Euclidean signed division: traps on `b == 0` or `i64::MIN / -1`,
+// then adjusts truncating `sdiv` quotient when `srem < 0` so remainder lies in `0..|b|`.
 local lt_emit_div_euclid(id_s: Utf8String, dst: Utf8String, s0: Utf8String, s1: Utf8String) -> Utf8String =
     "  %dz" ++ id_s ++ " = icmp eq i64 " ++ s1 ++ ", 0\n"
         ++ "  %im" ++ id_s ++ " = icmp eq i64 " ++ s0 ++ ", -9223372036854775808\n"
@@ -269,8 +272,8 @@ local lt_decls() -> Utf8String =
         ++ "declare i64 @zed.ct.wipe.barrier(i64)\n"
         ++ "declare i64 @zed.scf.for_i64(i64, i64)\n";
 
-// Emits typed SSA textual LLVM IR with checked integer arithmetic, Euclidean div,
-// complete declarations, and trap block. Blocks HDL target 9 (`#targetBlocker`).
+/// Emit typed SSA textual LLVM IR with checked integer arithmetic, Euclidean division,
+/// complete declarations, and trap block. Blocks HDL target `9` (`#targetBlocker`).
 llvm_emit_module_text(
     target_id: int,
     approx_mode: bool,
@@ -309,7 +312,7 @@ llvm_emit_module_text(
     }
 }
 
-// Linear O(N) textual LLVM IR emission benchmark (`MustAllocate`, balanced rope join).
+/// Linear O(N) textual LLVM IR emission benchmark (`MustAllocate`, balanced rope join).
 llvm_bench_emit_text_linear(n: int) -> Utf8String {
     local built = loop i {
         while i < n;

@@ -1,14 +1,6 @@
-// Opt-in `@approx` & quantized error-bound auditor (`zed/backend/gpu_verify/error_audit.zed`,
-// `design/04-05 §§3-6`):
-// Audits candidate outputs against exact IEEE-754 reference values across:
-//   1 = CDNA3 `#fp8_e4m3fnuz` (bias 8, 0x80=NaN)
-//   2 = CDNA3 `#fp8_e5m2fnuz` (bias 16, 0x80=NaN)
-//   3 = OCP `MXFP6` (`E2M3` + `E8M0` block scale)
-//   4 = `NVFP4` (`E2M1` + per-block scale)
-//   5 = `Fixed(m, n)` (constant-time exact integer scaling; ONLY carrier admitted in `@cryptosafe`)
-//   6 = `@approx(relErr:, absErr:)` fast-math (Newton-Raphson / Remez / PWL)
-// Fails closed on `#errorBoundExceeded`, `#silentPrecisionDowngrade`,
-// `#cryptosafeViolation`, `#nonFiniteSample`, or `#invalidAuditBudget`.
+// `zed::backend::gpu_verify::error_audit` (`zed/backend/gpu_verify/error_audit.zed`, `PortCaps = []`).
+// Fail-closed opt-in `@approx` and quantized error-bound auditor comparing candidate outputs against
+// exact IEEE-754 references across CDNA3 FP8 FNUZ (1,2), MXFP6 (3), NVFP4 (4), Fixed (5), fast-math (6).
 
 local ea_get_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> 0.0;
 local ea_abs(x: f64) -> f64 = if x < 0.0 { -x } else { x };
@@ -101,6 +93,8 @@ struct ErrorAuditReport {
     passed: bool,
 }
 
+/// Audits `approx_vals` against `exact_refs` under explicit opt-in, `@cryptosafe` (carrier `5` only),
+/// and `(max_rel_budget, max_abs_budget)`; fails closed on non-finite samples or exceeded bounds.
 audit_error_bounds(
     carrier_kind: int,
     explicit_opt_in: bool,
@@ -285,8 +279,8 @@ audit_fast_rcp_nr(x: f64, steps: int) -> f64 =
         y * ea_pow2_f64(-norm2.e)
     };
 
-// Linear O(N) scaling driver auditing `n` samples across CDNA3 FP8 FNUZ, NVFP4,
-// Fixed(16, 16), and `@approx` Newton-Raphson reciprocal.
+/// Linear O(N) scaling driver auditing `n` samples across CDNA3 FP8 FNUZ, Fixed(16, 16), and
+/// `@approx` Newton-Raphson reciprocal.
 audit_bench_error_bounds(n: int) -> int =
     if n < 4 {
         -1

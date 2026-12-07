@@ -1,7 +1,7 @@
-// `Fixed(m, n)` auto-integerization lowering and exact arithmetic in pure Zed (`R9-02a/mcu-fixed`).
-// Supports `Wrapping`, `Saturating`, and `Checked` overflow modes across 8/16/32-bit storage,
-// exact unbiased ties-to-even rounding shifts matching `zed-codegen::quant_simd::reference`,
-// fail-closed division by zero (`#divByZero`), rescaling, and un-annotated raw float rejection.
+// `zed::backend::mcu::fixed` (`zed/backend/mcu/fixed.zed`, `PortCaps = []`).
+// `Fixed(m, n)` auto-integerization lowering and exact arithmetic supporting `Wrapping`,
+// `Saturating`, and `Checked` overflow modes across 8/16/32-bit storage, unbiased ties-to-even
+// rounding shifts, fail-closed division by zero, rescaling, and un-annotated raw float rejection.
 
 // --- Overflow Mode Identifiers ---
 fixed_mode_wrapping() -> int = 1;
@@ -26,6 +26,7 @@ fixed_err_overflow() -> int = 13;
 fixed_err_div_by_zero() -> int = 14;
 fixed_err_unknown_op() -> int = 16;
 
+/// Fixed-point format descriptor (`m_bits` integer + `n_bits` fractional bits in 8/16/32-bit lanes).
 struct FixedFmt {
     m_bits: int,
     n_bits: int,
@@ -33,6 +34,7 @@ struct FixedFmt {
     mode: int,
 }
 
+/// Exact outcome of a `Fixed(m, n)` operation, tracking overflow/truncation flags and error code.
 struct FixedVal {
     ok: bool,
     value: int,
@@ -48,7 +50,7 @@ fixed_fmt_q8_8(mode: int) -> FixedFmt = FixedFmt(m_bits: 8, n_bits: 8, signed: t
 fixed_fmt_q1_15(mode: int) -> FixedFmt = FixedFmt(m_bits: 1, n_bits: 15, signed: true, mode: mode);
 fixed_fmt_q1_7(mode: int) -> FixedFmt = FixedFmt(m_bits: 1, n_bits: 7, signed: true, mode: mode);
 
-// Validates `Fixed(m, n)` descriptor: width in {8, 16, 32}, valid sign/frac split, valid mode.
+/// Validate `Fixed(m, n)` descriptor: width in `{8, 16, 32}`, valid sign/frac split, valid mode.
 fixed_fmt_valid(f: FixedFmt) -> bool = {
     local w = f.m_bits + f.n_bits;
     local ok_w = w == 8 || w == 16 || w == 32;
@@ -79,7 +81,7 @@ fixed_max_raw(f: FixedFmt) -> int =
         shl(1, fixed_nn(fixed_width(f) - 1)) - 1
     };
 
-// Exact unbiased ties-to-even arithmetic right shift for `shift >= 0` (`0 <= shift <= 62`).
+/// Exact unbiased ties-to-even arithmetic right shift for `0 <= shift <= 62`.
 fixed_round_shift_tte(acc: int, shift: int) -> int =
     if shift <= 0 {
         acc
@@ -90,7 +92,7 @@ fixed_round_shift_tte(acc: int, shift: int) -> int =
         shr(acc + bias + q_lsb, s)
     };
 
-// Two's-complement wrap into `[min_raw, max_raw]` for width `w in {8, 16, 32}`.
+/// Two's-complement wrap into `[min_raw, max_raw]` for width `w in {8, 16, 32}`.
 fixed_wrap_raw(f: FixedFmt, wide: int) -> int = {
     local w = fixed_nn(fixed_width(f));
     local mask = shl(1, w) - 1;
@@ -107,7 +109,7 @@ fixed_wrap_raw(f: FixedFmt, wide: int) -> int = {
     }
 };
 
-// Applies overflow policy (`Wrapping`, `Saturating`, or `Checked`) to a wide integer result.
+/// Apply overflow policy (`Wrapping`, `Saturating`, or `Checked`) to a wide integer result.
 fixed_apply_overflow(f: FixedFmt, wide: int, truncated: bool) -> FixedVal =
     if !fixed_fmt_valid(f) {
         FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: truncated)
@@ -138,7 +140,7 @@ fixed_apply_overflow(f: FixedFmt, wide: int, truncated: bool) -> FixedVal =
 fixed_in_range(f: FixedFmt, raw: int) -> bool =
     raw >= fixed_min_raw(f) && raw <= fixed_max_raw(f);
 
-// Exact `Fixed(m, n)` addition.
+/// Exact `Fixed(m, n)` addition under `f.mode` overflow policy.
 fixed_add(f: FixedFmt, a: int, b: int) -> FixedVal =
     if !fixed_fmt_valid(f) {
         FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: false)
@@ -146,7 +148,7 @@ fixed_add(f: FixedFmt, a: int, b: int) -> FixedVal =
         fixed_apply_overflow(f, a + b, false)
     };
 
-// Exact `Fixed(m, n)` subtraction.
+/// Exact `Fixed(m, n)` subtraction under `f.mode` overflow policy.
 fixed_sub(f: FixedFmt, a: int, b: int) -> FixedVal =
     if !fixed_fmt_valid(f) {
         FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: false)
@@ -154,7 +156,7 @@ fixed_sub(f: FixedFmt, a: int, b: int) -> FixedVal =
         fixed_apply_overflow(f, a - b, false)
     };
 
-// Exact `Fixed(m, n)` multiplication with unbiased ties-to-even rounding shift.
+/// Exact `Fixed(m, n)` multiplication with unbiased ties-to-even rounding shift.
 fixed_mul(f: FixedFmt, a: int, b: int) -> FixedVal =
     if !fixed_fmt_valid(f) {
         FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: false)
@@ -169,7 +171,7 @@ fixed_mul(f: FixedFmt, a: int, b: int) -> FixedVal =
         fixed_apply_overflow(f, shifted, trunc)
     };
 
-// Exact `Fixed(m, n)` division with fail-closed `#divByZero` and unbiased ties-to-even rounding.
+/// Exact `Fixed(m, n)` division with fail-closed `#divByZero` and unbiased ties-to-even rounding.
 fixed_div(f: FixedFmt, a: int, b: int) -> FixedVal =
     if !fixed_fmt_valid(f) {
         FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: false)
@@ -193,7 +195,7 @@ fixed_div(f: FixedFmt, a: int, b: int) -> FixedVal =
         }
     };
 
-// Exact `Fixed(m1, n1) -> Fixed(m2, n2)` rescaling / requantization.
+/// Exact `Fixed(m1, n1) -> Fixed(m2, n2)` rescaling / requantization with ties-to-even rounding.
 fixed_rescale(src: FixedFmt, dst: FixedFmt, raw: int) -> FixedVal =
     if !fixed_fmt_valid(src) || !fixed_fmt_valid(dst) {
         FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: false)
@@ -208,8 +210,8 @@ fixed_rescale(src: FixedFmt, dst: FixedFmt, raw: int) -> FixedVal =
         fixed_apply_overflow(dst, wide, trunc)
     };
 
-// Auto-integerization IR lowering pass: rejects un-annotated raw float ops fail-closed,
-// lowers annotated float/fixed IR ops onto integer `Fixed(m, n)` arithmetic.
+/// Auto-integerization IR lowering pass: rejects un-annotated raw float ops fail-closed,
+/// lowers annotated float/fixed IR ops onto integer `Fixed(m, n)` arithmetic.
 fixed_auto_integerize_op(
     ir_op: int,
     has_fixed_annot: bool,
@@ -258,7 +260,7 @@ fixed_qformat_frac_scalar(kind: int) -> int =
         7
     };
 
-// Strictly O(1), zero-allocation Q-format descriptor and ties-to-even multiply probe.
+/// Strictly O(1), zero-allocation Q-format descriptor and ties-to-even multiply probe.
 fixed_qformat_o1_probe(seed: int) -> int = {
     local kind = abs(seed) mod 5;
     local w = fixed_nn(fixed_qformat_width_scalar(kind));

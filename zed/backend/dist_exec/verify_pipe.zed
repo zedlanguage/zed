@@ -1,11 +1,6 @@
-// Fail-closed 5-check pre-execution ZIR closure verification pipeline
-// (`zed/backend/dist_exec/verify_pipe.zed`, `design/05-04 §4.4`):
-//   1. BLAKE3-256 content-hash match (`#hashMismatch`)
-//   2. `codec_bin` payload framing & anti-OOM bounds (`#corruptClosure`)
-//   3. `validate_module` DAG acyclicity + Perceus `rc_verify` balance (`#invalidZirOrRc`)
-//   4. `TraceOrderCert` Tier-1 pointstamp ranks & Tier-2/3 hyperplane causality (`#invalidTraceOrder`)
-//   5. Capability grant subset check (`#grantEscalationDenied`) + `@cryptosafe`/`#secret`
-//      non-exportable guard for GPU & remote cluster targets (`#secretExportDenied`)
+// `zed::backend::dist_exec::verify_pipe` (`zed/backend/dist_exec/verify_pipe.zed`, `PortCaps = []`).
+// Fail-closed 5-check pre-execution ZIR closure verifier: BLAKE3-256 content hash, wire bounds,
+// DAG acyclicity + Perceus RC balance, `TraceOrderCert` (Tier-1/hyperplane), and capability/secrecy.
 
 local vp_get(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
 local vp_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
@@ -111,6 +106,8 @@ verify_wire_bounds(
 //   8 = ReuseHeap   (repr 1, unique heap rc == 1) -> rc[in0] = 0, rc[i] = 1
 //   9 = ReturnNode  (repr 0|1, in0 < i)           -> transfers heap rc -= 1 or checks scalar
 
+/// Check 3: verifies topological SSA acyclicity (`in0, in1 < i`), representation types, exact Perceus
+/// reference-count balance (`live_total == 0`, zero leaked slots), and valid result node.
 verify_zir_and_rc(
     node_ops: [int],
     node_reprs: [int],
@@ -304,6 +301,8 @@ local vp_verify_hyperplane_cert(cw: [int]) -> #ok | #invalidTraceOrder =
         }
     };
 
+/// Check 4: verifies a `TraceOrderCert` payload (`1` = Tier-1 pointstamp DAG, `2` = affine hyperplane
+/// `w . d >= 1` causality); returns `#invalidTraceOrder` on malformed or non-causal witnesses.
 verify_trace_order_cert(cert_kind: int, cert_words: [int]) -> #ok | #invalidTraceOrder =
     if cert_kind == 1 {
         vp_verify_tier1_cert(cert_words)
@@ -317,6 +316,8 @@ verify_trace_order_cert(cert_kind: int, cert_words: [int]) -> #ok | #invalidTrac
 
 local vp_cryptosafe_target_ok(t: int) -> bool = (t >= 1 && t <= 6) || t == 8;
 
+/// Check 5: enforces `grant_mask <= worker_allowed_caps` and blocks `@cryptosafe` / `#secret`
+/// execution on disallowed or remote/GPU targets.
 verify_grants_and_secrecy(
     grant_mask: int,
     worker_allowed_caps: int,
@@ -342,6 +343,8 @@ verify_grants_and_secrecy(
 
 // --- Full Fail-Closed 5-Check Pipeline Over Decoded Closure ---
 
+/// Runs all 5 fail-closed verification checks in order over a decoded closure frame, returning a
+/// sealed `VerifiedClosure` witness or the first `VerifyClosureError` encountered.
 verify_decoded_closure(
     actual_hash: [int],
     claimed_hash: [int],

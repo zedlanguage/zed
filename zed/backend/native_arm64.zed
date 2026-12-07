@@ -1,8 +1,6 @@
-// Pure-Zed ARM64 (AArch64) native backend (`R9-02c/pure-zed-be`, `design/05-04 §§2.2, 3, 6`):
-// 1. Low-ZIR opcodes & AAPCS64 register/calling-convention tables (`x0..x7`, `x19..x28`, `x29`/`x30`)
-// 2. Strictly iterative linear-scan register allocator via `lowzir_common.zed`
-// 3. Deterministic 4-byte AArch64 emission: Div guards, `@cryptosafe` `MSR DIT`, `CSEL`, `Wipe`, scrub
-// 4. Patchable `UnitImage` `BL` relocations & real binary Mach-O 64-bit `.o` (`0xFEEDFACF`) emission
+// `zed::backend::native_arm64` (`zed/backend/native_arm64.zed`, `PortCaps = []`).
+// Pure-Zed AArch64 (ARMv8.4-A) AAPCS64 backend: Low-ZIR linear-scan regalloc (`lowzir_common`),
+// fixed 4-byte emission with `SDIV` guards, `@cryptosafe` `MSR DIT`/`CSEL`/`Wipe`/scrub, and `BL` relocs.
 
 // Low-ZIR opcodes (shared 1-to-1 with `zed/backend/native_x64.zed`):
 //  0=Const(imm), 1=Param(idx), 2=Add(a,b), 3=Sub(a,b), 4=Mul(a,b), 5=Div(a,b)[non-DIT, guarded],
@@ -37,8 +35,8 @@ local a64_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds
 
 // --- 1. AAPCS64 ABI & Opcode Tables (O(1) zero-alloc queries) ---
 
-// AAPCS64 argument registers: x0..x7 (0..7); allocatable callee-saved pool: x19..x26 (19..26).
-// Dedicated caller-saved scratch registers never allocated to SSA values: x9, x10, x11.
+/// AAPCS64 argument registers (`x0..x7`, `-1` for stack args) and callee-saved pool (`x19..x26`).
+/// Caller-saved scratch registers `x9, x10, x11` are reserved and never allocated to SSA values.
 arm64_arg_reg(idx: int) -> int = if idx >= 0 && idx <= 7 { idx } else { -1 };
 arm64_pool_reg(slot: int) -> int = if slot >= 0 && slot <= 7 { 19 + slot } else { -1 };
 arm64_op_is_valid(op: int) -> bool = op >= 0 && op <= 15;
@@ -136,6 +134,8 @@ local a64_emit_crypto_scrub(buf: Vec(int)) -> Vec(int) {
 
 // --- 3. Strictly Iterative Linear-Scan Register Allocator (`O(N)`) ---
 
+/// Runs O(N) linear-scan regalloc over `min(max_regs, 8)` callee-saved GPRs (`x19..x26`) and computes
+/// the 16-byte-aligned AAPCS64 frame size `[x29+0]=fp, [x29+8]=lr, [x29+16..]=saves & spills`.
 arm64_regalloc(
     ops: Vec(int),
     a0: Vec(int),
@@ -326,6 +326,8 @@ local a64_emit_body(
     )
 }
 
+/// Validates Low-ZIR, runs linear-scan regalloc, and emits fixed-width AArch64 code (`Arm64UnitImage`).
+/// Fails closed (`status: -1`) on invalid IR, `@cryptosafe` violations, or `frame_bytes > 496`.
 arm64_compile_fn(
     ops: Vec(int),
     a0: Vec(int),
@@ -340,7 +342,7 @@ arm64_compile_fn(
         a64_empty_err()
     } else {
         local ra = arm64_regalloc(ops, a0, a1, imm, max_regs);
-        // Frame must fit STP/LDP 7-bit signed scaled immediate (`<= 496` B, 16-byte aligned); fail closed otherwise.
+        // Frame must fit STP/LDP 7-bit signed scaled imm (<= 496 B, 16-byte aligned); else fail closed.
         if ra.frame_bytes > 496 {
             a64_empty_err()
         } else {
@@ -359,7 +361,7 @@ arm64_compile_fn(
 
 // --- 5. Linear Benchmark Entrypoint & End-to-End Self-Check ---
 
-// Strictly O(N) ARM64 isel + linear-scan regalloc + fixed 4-byte emission over `n` Low-ZIR ops.
+/// Strictly O(N) ARM64 isel + linear-scan regalloc + fixed 4-byte emission over `n` Low-ZIR ops.
 arm64_bench_compile(n: int) -> int {
     local count = if n < 4 { 4 } else { n };
     local ir = loop i {

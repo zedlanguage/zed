@@ -1,13 +1,12 @@
-// WebAssembly Fixed-Width SIMD128 i8x16.swizzle LUT emitters for BitNet #t1_58
-// ({-1, 0, +1}) ternary kernels matching crates/zed-codegen/src/quant_simd:
-//   1. T-MAC split-i16 2-bit-pair matvec (LutQuantFormat::T158Pair)
-//   2. Base-3 1.6-bit/elem (5 trits per byte, 0..243) ternary dot product.
+// `zed::backend::wasm_simd::lut_t158` (`zed/backend/wasm_simd/lut_t158.zed`, `PortCaps = []`).
+// WebAssembly Fixed-Width SIMD128 `i8x16.swizzle` LUT emitters for BitNet `#t1_58` (`{-1, 0, +1}`)
+// ternary kernels: T-MAC split-i16 2-bit-pair matvec and Base-3 (5 trits/byte, `0..243`) dot.
 
 WS_T158_TARGET_SIMD128() -> int = 5;
 WS_T158_TARGET_SCALAR() -> int = 6;
 WS_T158_SIMD() -> int = 253;
 
-// Decode one 2-bit ternary code (0=>0, 1=>+1, 2=>-1, 3=>0) matching LutQuantFormat::T158Pair.
+/// Decode one 2-bit ternary code (`0=>0, 1=>+1, 2=>-1, 3=>0`), failing closed on out-of-range input.
 ws_t158_decode_two_bit(code: int) -> int | #invalidTrit =
     if code == 0 || code == 3 {
         0
@@ -19,8 +18,8 @@ ws_t158_decode_two_bit(code: int) -> int | #invalidTrit =
         #invalidTrit
     };
 
-// Base-3 trit-digit lookup table for i8x16.swizzle:
-// digit 0 -> -1 (255), digit 1 -> 0, digit 2 -> +1, pad lane 3 -> 0.
+/// Base-3 trit-digit lookup table for `i8x16.swizzle`:
+/// digit `0 -> -1 (255)`, `1 -> 0`, `2 -> +1`, pad lane `3 -> 0`.
 ws_t158_base3_lut_bytes() -> Vec(int) =
     [255, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
@@ -57,9 +56,8 @@ ws_t158_section(sec_id: int, payload: Vec(int)) -> Vec(int) =
 ws_t158_simd_op(buf: Vec(int), sub_op: int) -> Vec(int) =
     ws_t158_push_uleb(buf.push(WS_T158_SIMD()), sub_op);
 
-// Emit one T-MAC split-i16 swizzle + widen + accumulate over 16 rows into out_ptr + r*4:
-// Uses lut_lo_local, lut_hi_local, nib_local -> reconstructs 16 i16 via i8x16.shuffle,
-// widens into 4 x i32x4 via extend_{low,high}_i16x8_s, adds into out_ptr[r..r+16].
+/// Emit one T-MAC split-i16 swizzle + widen + accumulate over 16 rows into `out_ptr + r * 4`:
+/// reconstructs 16 `i16` values from split lo/hi LUTs via `i8x16.shuffle` and accumulates 4 `i32x4`.
 ws_t158_emit_tmac16_step(
     buf: Vec(int),
     lut_lo_loc: int,
@@ -97,8 +95,8 @@ ws_t158_emit_tmac16_step(
     ws_t158_simd_op(b14, 11).push(0).push(48)
 };
 
-// Emit scalar tail lookup for one group `g` (lut base = luts_ptr + g * 32) and nibble `nib_i32`:
-// out[r] += sign_extend_i16(luts[base + nib] | (luts[base + 16 + nib] << 8))
+/// Emit scalar tail lookup for group `g` (`lut_base = luts_ptr + g * 32`) and nibble `nib_i32`:
+/// `out[r] += sign_extend_i16(luts[base + nib] | (luts[base + 16 + nib] << 8))`.
 ws_t158_emit_scalar_lut_add(buf: Vec(int), out_addr_loc: int, lut_base_loc: int, nib_i32_loc: int) -> Vec(int) =
     ws_t158_append(buf, [
         32, out_addr_loc,
@@ -110,10 +108,8 @@ ws_t158_emit_scalar_lut_add(buf: Vec(int), out_addr_loc: int, lut_base_loc: int,
         106, 54, 2, 0
     ]);
 
-// Emit a complete V8-executable Wasm SIMD128 T-MAC split-i16 ternary LUT matvec module:
-//   memory (min 4 pages, max 16 pages),
-//   t158_matvec(w_ptr: i32, luts_ptr: i32, out_ptr: i32, rows: i32, cols: i32) -> i32
-// Directly consumes pack_lut_matvec_weights(T158Pair) and build_lut_matvec_tables(T158Pair)!
+/// Emit a complete V8-executable Wasm SIMD128 T-MAC split-i16 ternary LUT matvec module
+/// exporting `memory` (4..16 pages) and `t158_matvec(w_ptr, luts_ptr, out_ptr, rows, cols) -> i32`.
 ws_emit_t158_matvec_module(
     target_id: int,
     is_cryptosafe: bool,
@@ -246,10 +242,9 @@ ws_emit_t158_matvec_module(
         ws_t158_append(m3, sec_code)
     };
 
-// Emit a V8-executable Wasm SIMD128 Base-3 (5 trits/byte, 0..243) ternary dot module:
-//   memory (2..16 pages), t158_base3_dot(w_ptr, a_ptr, n_elems) -> i64, last_err() -> i32.
-// Rejects any packed byte >= 243 fail-closed (sets last_err = 1, returns 0);
-// uses i8x16.swizzle on unpacked base-3 digits + i32x4.dot_i16x8_s across 15 trits/step!
+/// Emit a V8-executable Wasm SIMD128 Base-3 (5 trits/byte, `0..243`) ternary dot module
+/// exporting `memory` (2..16 pages), `t158_base3_dot(w_ptr, a_ptr, n_elems) -> i64`, `last_err() -> i32`.
+/// Fails closed (`last_err = 1`, returns `0`) if any packed byte is `>= 243`.
 ws_emit_t158_base3_dot_module(
     target_id: int,
     is_cryptosafe: bool,
@@ -281,8 +276,7 @@ ws_emit_t158_base3_dot_module(
         //         i64 (10): acc
         //         v128 (11..=14): 11=lut, 12=digits, 13=w_vec, 14=a_vec
         local b0 = [3, 7, 127, 1, 126, 4, 123];
-        // g0 = 0; if n_elems < 0 || w_ptr < 0 || a_ptr < 0 { g0 = 2; return 0 }; if n_elems == 0 return 0
-        // Also fail closed (g0 = 2; return 0) if w_ptr + ceil(n/5) or a_ptr + n exceeds linear memory (u64 math).
+        // Fail closed (`g0 = 2`, return `0`) on negative args or u64 linear-memory OOB.
         local b1 = ws_t158_append(b0, [
             65, 0, 36, 0,
             32, 2, 65, 0, 72, 32, 0, 65, 0, 72, 114, 32, 1, 65, 0, 72, 114,
@@ -304,14 +298,10 @@ ws_emit_t158_base3_dot_module(
             32, 5, 65, 1, 106, 33, 5, 12, 0,
             11, 11
         ]);
-        // lut = BASE3_LUT; process 15 elements (3 packed bytes) at a time while i + 16 <= n_elems
-        // using scratch bytes at out-of-band? Better: unpack 15 digits into v128 via scratch on lane
-        // by storing digits in local 12 (initialized to 3 in all lanes -> swizzle maps pad lane 15 to 0)
-        // using a 15-step byte loop or 3-byte decode + i8x16.swizzle + i32x4.dot_i16x8_s!
+        // Load BASE3_LUT; process 15 trits (3 packed bytes) per iteration while `i + 16 <= n_elems`.
+        // Unpack into `v128` lanes 0..14 via `i8x16.replace_lane` without touching caller memory,
+        // leaving lane 15 at pad value `3` so `i8x16.swizzle` maps lane 15 to weight `0`.
         local b3 = ws_t158_append(ws_t158_simd_op(b2, 12), ws_t158_base3_lut_bytes()).push(33).push(11);
-        // For clean zero-scratch SIMD: unpack 15 digits into 16-byte buffer at memory[0..16]?
-        // NO! Never clobber caller memory[0..16] — use exact scalar-to-SIMD lane extraction via
-        // unrolled 3-byte decode with i8x16.replace_lane (0xfd 23 <lane>)!
         local b4 = ws_t158_append(b3, [
             65, 0, 33, 5,
             2, 64, 3, 64,
@@ -328,7 +318,7 @@ ws_emit_t158_base3_dot_module(
             local inner = loop d {
                 initial o2 = s0;
                 while d < 5;
-                // q = (cur_b * 171) >> 9; r = cur_b - 3*q; digits = replace_lane(digits, k*5+d, r); cur_b = q
+                // Exact div3 for `0..=242`: `q = (cur_b * 171) >> 9`, `r = cur_b - 3*q`.
                 local p0 = ws_t158_append(o2, [
                     32, 6, 65, 171, 1, 108, 65, 9, 118, 34, 7,
                     65, 3, 108, 33, 9,
@@ -396,6 +386,7 @@ ws_emit_t158_base3_dot_module(
         ws_t158_append(m4, sec_code)
     };
 
+/// Self-check covering T-MAC matvec, Base-3 dot emission, policy blockers, and trit decode.
 ws_t158_self_check() -> int = {
     local mv = ws_emit_t158_matvec_module(WS_T158_TARGET_SIMD128(), false, false)
         else (#targetBlocker | #invalidTarget | #cryptosafeViolation) -> [];

@@ -1,10 +1,6 @@
-// Unified cross-target edge oracle, canonical workload reference semantics,
-// exhaustive O(1) zero-allocation capability/profile matrix, and fail-closed
-// cross-target admissibility contract (`R9-02a/edge-oracle`).
-//
-// Standalone-compilable (`zed/backend/edge_tests.zed`) and composed across all
-// four sealed edge backends (`wasm`, `wasm_simd`, `mcu`, `hdl`) via
-// `zed/backend/edge_tests/cross_bridge.zed`.
+// `zed::backend::edge_tests` (`zed/backend/edge_tests.zed`, `PortCaps = []`).
+// Cross-target edge oracle, canonical workload reference semantics (FIR, MAC, i4/t1.58 dot, Fixed16,
+// IIR, 2D systolic), O(1) capability matrix, and fail-closed admissibility across Wasm, MCU, and HDL.
 
 // --- Unified Edge Target Identifiers (1..=8) ---
 EDGE_TARGET_WASM_SIMD128() -> int = 1;
@@ -52,7 +48,7 @@ edge_is_hdl_target(t: int) -> bool =
 edge_target_valid(t: int) -> bool =
     edge_is_wasm_target(t) || edge_is_mcu_target(t) || edge_is_hdl_target(t);
 
-// Exhaustive O(1) zero-allocation capability matrix across all 8 edge targets.
+/// Exhaustive O(1) zero-allocation capability matrix across all 8 edge targets (`Wasm`, `MCU`, `HDL`).
 edge_target_capability(
     target_id: int,
     cap_id: int,
@@ -89,7 +85,9 @@ edge_target_capability(
         #invalidEdgeCap
     };
 
-// Fail-closed cross-target admissibility check unifying Wasm, MCU, and HDL rules.
+/// Fail-closed cross-target admissibility check unifying Wasm, MCU, and HDL target restrictions
+/// (`#nonTotalRejected`, `#dynamicAllocRejected`, `#unboundedLoopRejected`, `#floatOpRejected`,
+/// `#cryptosafeViolation`).
 edge_check_admissible(
     target_id: int,
     is_total: bool,
@@ -121,7 +119,7 @@ edge_check_admissible(
         target_id
     };
 
-// Strictly O(1), zero-allocation cross-target capability & admissibility probe.
+/// Strictly O(1), zero-allocation cross-target capability & admissibility probe.
 edge_o1_profile_probe(seed: int) -> int = {
     local tid = (abs(seed) mod 8) + 1;
     local cid = (abs(seed) mod 11) + 1;
@@ -142,7 +140,7 @@ edge_o1_profile_probe(seed: int) -> int = {
 
 // --- Shared Canonical Edge Workload Reference Oracles (zed-kernel ground truth) ---
 
-// Workload 1: 16-bit FIR/ALU filter shared across Kernel, WasmGC, MCU ISA, and HDL RTL.
+/// Workload 1: 16-bit FIR/ALU filter shared across Kernel, WasmGC, MCU ISA, and HDL RTL.
 edge_oracle_fir_mac(x0: int, x1: int, x2: int, x3: int, sel: int) -> int =
     if sel != 0 {
         local s = bitAnd(x0 + x1, 65535);
@@ -173,8 +171,8 @@ edge_oracle_i4_dot(weights: [int], acts: [int]) -> int = {
 edge_oracle_t158_dot(trits: [int], acts: [int]) -> int =
     edge_oracle_i4_dot(trits, acts);
 
-// Workload 4: Exact unbiased ties-to-even Fixed(16, 16) saturating MAC
-// (`clamp_i32(clamp_i32(round_tte(a * b, 16)) + c)`, matching sequential `fixed_mul` + `fixed_add`).
+/// Workload 4: Exact unbiased ties-to-even Fixed(16, 16) saturating MAC
+/// (`clamp_i32(clamp_i32(round_tte(a * b, 16)) + c)`, matching sequential `fixed_mul` + `fixed_add`).
 edge_oracle_fixed16_sat_mac(a: int, b: int, c: int) -> int = {
     local lo = -2147483648;
     local hi = 2147483647;
@@ -186,7 +184,7 @@ edge_oracle_fixed16_sat_mac(a: int, b: int, c: int) -> int = {
     if sum < lo { lo } else if sum > hi { hi } else { sum }
 };
 
-// Workload 5: Bounded-delay Delta(C)==1 IIR feedback trace matching HDL RTL & WasmGC.
+/// Workload 5: Bounded-delay Delta(C)==1 IIR feedback trace matching HDL RTL & WasmGC.
 edge_oracle_iir_trace(inputs: [int]) -> [int] =
     loop {
         initial i = 0;
@@ -200,8 +198,8 @@ edge_oracle_iir_trace(inputs: [int]) -> [int] =
         i' = i + 1;
     }.out;
 
-// Workload 6: Independent 2-PE 2D wavefront systolic stencil trace oracle
-// matching the delayed SDF-FIFO recurrence (`d_h = w0 * ii`, `d_v = w1 * ii`).
+/// Workload 6: Independent 2-PE 2D wavefront systolic stencil trace oracle
+/// matching the delayed SDF-FIFO recurrence (`d_h = w0 * ii`, `d_v = w1 * ii`).
 edge_oracle_systolic_trace(in_flat: [int], d_h: int, d_v: int) -> [int] = {
     local cycles = in_flat.len div 3;
     loop {
@@ -231,7 +229,7 @@ local edge_linear_scan_rec(i: int, acc: int) -> int =
 edge_bench_linear_scan_neg(n: int) -> int =
     if n <= 0 { 0 } else { edge_linear_scan_rec(n, 0) };
 
-// Standalone self-check exercising all canonical oracles, capability queries, and rejections.
+/// Standalone self-check exercising all canonical oracles, capability queries, and rejections.
 edge_tests_self_check() -> int = {
     local fir1 = edge_oracle_fir_mac(10, 20, 7, 15, 1);
     local fir0 = edge_oracle_fir_mac(10, 20, 7, 15, 0);

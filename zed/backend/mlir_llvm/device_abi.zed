@@ -1,13 +1,13 @@
+// `zed::backend::mlir_llvm::device_abi` (`zed/backend/mlir_llvm/device_abi.zed`, `PortCaps = []`).
 // Target-layout-aware host-to-GPU structural encoding (`DeviceTypeEncoder`) and
-// `DLPack` v1.0 (`DLManagedTensorVersioned`) device handoff descriptors
-// (`R9-02b/mlir-llvm`, `design/05-04 §4.3`, `design/05-06 §9.5`, matching
-// `crates/zed-rt/src/ffi_arena/dlpack.rs`).
+// `DLPack` v1.0 (`DLManagedTensorVersioned`) device handoff descriptors.
 //
 // Field kinds for `DeviceTypeEncoder`:
 //   1 = i8/bool, 2 = i32, 3 = i64, 4 = f32, 5 = f64, 6 = i128,
 //   7 = vec3_f32 (divergent align across CUDA=4, ROCm/Metal/Vulkan=16),
 //   8 = vec4_f32, 9 = generic_ptr (rejected on Metal/Vulkan), 10 = device_buf_handle.
 
+/// Computed target-device struct layout with field offsets, alignment, and padding totals.
 struct DeviceStructLayout {
     target_id: int = 10,
     field_count: int = 0,
@@ -18,6 +18,7 @@ struct DeviceStructLayout {
     field_offsets: Vec(int) = [],
 }
 
+/// Validated `DLPack` v1.0 read-only device tensor capsule descriptor and span bytes.
 struct DeviceDlPackDesc {
     version_major: int = 1,
     version_minor: int = 0,
@@ -47,8 +48,8 @@ local abi_max(a: int, b: int) -> int = if a > b { a } else { b };
 
 // --- 1. Target-layout-aware `DeviceTypeEncoder` ---
 
-// Returns target-device byte size of `field_kind`, failing closed with `#targetBlocker`
-// when the target device ABI lacks native support (e.g., Metal `f64`/`i128`/generic ptr).
+/// Return target-device byte size of `field_kind`, failing closed with `#targetBlocker`
+/// when the target device ABI lacks native support (e.g., Metal `f64`/`i128`/generic ptr).
 device_field_size(target_id: int, field_kind: int) -> int | #abiRejected | #targetBlocker {
     if target_id < 1 || target_id > 13 {
         #targetBlocker
@@ -96,7 +97,7 @@ device_field_size(target_id: int, field_kind: int) -> int | #abiRejected | #targ
     }
 }
 
-// Returns target-device alignment in bytes of `field_kind` (captures exact cross-target ABI divergence).
+/// Return target-device alignment in bytes of `field_kind` (captures cross-target divergence).
 device_field_align(target_id: int, field_kind: int) -> int | #abiRejected | #targetBlocker {
     local sz = device_field_size(target_id, field_kind)
         else #abiRejected -> -1
@@ -116,8 +117,8 @@ device_field_align(target_id: int, field_kind: int) -> int | #abiRejected | #tar
     }
 }
 
-// Computes exact target-device struct field offsets, alignment, padding, and single-field
-// capture flattening strictly against the target device ABI (never assuming host x86-64 C ABI).
+/// Compute target-device struct field offsets, alignment, padding, and single-field
+/// capture flattening strictly against the target device ABI (never assuming host C ABI).
 device_encode_struct(
     target_id: int,
     field_kinds: Vec(int),
@@ -185,7 +186,7 @@ dlpack_flag_read_only() -> int = 1;
 dlpack_flag_is_copied() -> int = 2;
 dlpack_flag_subbyte_padded() -> int = 4;
 
-// Maps Zed `TargetKind` (`1..=13`) to standard DLPack v1.0 `DLDeviceType` discriminant.
+/// Map Zed `TargetKind` (`1..=13`) to standard DLPack v1.0 `DLDeviceType` discriminant.
 dlpack_device_type_for_target(target_id: int) -> int | #targetBlocker {
     if target_id >= 1 && target_id <= 4 {
         1
@@ -202,7 +203,7 @@ dlpack_device_type_for_target(target_id: int) -> int | #targetBlocker {
     }
 }
 
-// Matches `DLDataType::item_bytes` in `crates/zed-rt/src/ffi_arena/dlpack.rs`.
+/// Compute byte width per vector item (`(bits * lanes) / 8`) matching `DLDataType::item_bytes`.
 dlpack_item_bytes(dtype_code: int, bits: int, lanes: int) -> int | #invalidDlPack {
     if dtype_code < 0
         || dtype_code > 6
@@ -218,7 +219,7 @@ dlpack_item_bytes(dtype_code: int, bits: int, lanes: int) -> int | #invalidDlPac
     }
 }
 
-// Matches `compute_checked_tensor_span` in `crates/zed-rt/src/ffi_arena/dlpack.rs`.
+/// Compute required backing byte span for a strided or contiguous row-major DLPack tensor.
 dlpack_checked_span(
     dtype_code: int,
     bits: int,
@@ -272,8 +273,8 @@ dlpack_checked_span(
     }
 }
 
-// Builds a read-only `DLPack` v1.0 device tensor descriptor (`DLPACK_FLAG_BITMASK_READ_ONLY = 1`).
-// Rejects Metal `f64` (`#targetBlocker`) and undersized/malformed geometry (`#invalidDlPack`).
+/// Build a read-only `DLPack` v1.0 device tensor descriptor (`DLPACK_FLAG_BITMASK_READ_ONLY = 1`).
+/// Rejects Metal `f64` (`#targetBlocker`) and undersized/malformed geometry (`#invalidDlPack`).
 dlpack_build_device_capsule(
     target_id: int,
     device_id: int,
@@ -322,11 +323,11 @@ dlpack_build_device_capsule(
     }
 }
 
-// Matches `DlPackImportMode`: 0 = ZeroCopyReadOnlyTransfer, 1 = CopiedImmutable.
+/// Classify import mode: `0` = ZeroCopyReadOnlyTransfer, `1` = CopiedImmutable.
 dlpack_import_mode(flags: int, exclusive_immutable: bool) -> int =
     if flags >= 0 && (flags mod 2) == 1 && exclusive_immutable { 0 } else { 1 };
 
-// Constant-time O(1) zero-allocation `DeviceTypeEncoder` + `DLPack` lookup for PMU scaling.
+/// Constant-time O(1) zero-allocation `DeviceTypeEncoder` + `DLPack` lookup for PMU scaling.
 device_abi_bench_o1_lookup(n: int) -> int {
     local base = if n < 0 { -n } else { n };
     local tid = 10 + (base mod 4);

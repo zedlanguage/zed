@@ -1,11 +1,7 @@
-// Self-hosted pure-Zed x86-64 SysV AMD64 machine-code interval-set emitter
-// (`zed/backend/x64/interval_set.zed`, `R9-04b/interval-sets-selfhost`):
-// 1. 64-bit single-word bitmask (`sub + cmp 64 + jae + mov imm64 + shr cl + and 1`)
-// 2. Branchless inline linear unsigned subtraction (`(x - lo) <=u (hi - lo)`, `setbe + or`)
-// 3. Zero-relocation RIP-relative `.rodata` compact bitset (`lea [rip+disp] + movzx byte`)
-// 4. Dense-prefix `.rodata` bitset + sparse-tail hybrid (`text_escape_needed`)
-// 5. Strictly iterative balanced `O(log K)` binary-search tree (`cmp + jl + jle + jmp`)
-// 6. `@cryptosafe` zero-branch, zero-`.rodata`, zero-shift CT (`sub/cmp/setbe/or` + scratch wipe)
+// `zed::backend::x64::interval_set` (`zed/backend/x64/interval_set.zed`, `PortCaps = []`).
+// SysV AMD64 machine-code interval-set emitters: 64-bit bitmask, branchless unsigned-sub linear,
+// RIP-relative `.rodata` bitset, dense-prefix hybrid, iterative O(log K) bsearch, and `@cryptosafe`
+// zero-branch/zero-`.rodata`/zero-shift constant-time checks with caller-saved scratch wipe.
 
 local x64i_max() -> int = 9223372036854775807;
 local x64i_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
@@ -134,6 +130,8 @@ local x64i_emit_linear_body(buf: [int], ivs: [int]) -> [int] = {
 
 // --- 1. Single-Word 64-Bit Bitmask Emitter ---
 
+/// Emits a 64-bit single-word bitmask membership test over `[base, base + 63]` (with optional boxed
+/// tag check when `expected_tag >= 0`); returns `[]` fail-closed on invalid mask halves or tag.
 x64_emit_is_bitmask64_fn(
     base: int,
     mask_lo: int,
@@ -165,6 +163,8 @@ x64_emit_is_bitmask64_fn(
 
 // --- 2. Branchless Linear Unsigned-Subtraction Emitter (`K <= 4`) ---
 
+/// Emits branchless linear unsigned-subtraction range checks over canonical sorted disjoint `ivs`;
+/// returns `[]` fail-closed on malformed intervals or `expected_tag < -1`.
 x64_emit_is_linear_fn(ivs: [int], negated: bool, expected_tag: int) -> [int] =
     if expected_tag < -1 || !x64i_valid_ivs(ivs) {
         []
@@ -224,6 +224,8 @@ local x64i_emit_rodata_bitset_core(
     }.out
 };
 
+/// Emits a zero-relocation RIP-relative `.rodata` compact bitset lookup (`span <= 4096`); returns
+/// `[]` fail-closed on invalid byte lengths, non-byte elements, or `expected_tag < -1`.
 x64_emit_is_rodata_bitset_fn(
     base: int,
     span: int,
@@ -240,6 +242,8 @@ x64_emit_is_rodata_bitset_fn(
 
 // --- 4. Dense-Prefix `.rodata` Bitset + Sparse-Tail Hybrid (`text_escape_needed`) ---
 
+/// Emits a dense-prefix `.rodata` bitset fast path (`x <= split_hi`) falling through to branchless
+/// linear checks on `tail_ivs` (`x > split_hi`); returns `[]` fail-closed on malformed inputs.
 x64_emit_is_dense_prefix_hybrid_fn(
     p_base: int,
     p_span: int,
@@ -271,6 +275,8 @@ local x64i_pop(xs: [int], d: int) -> ([int], int) = {
     xs.pop() else #empty -> (emp, d)
 };
 
+/// Emits a strictly iterative balanced O(log K) binary-search decision tree (`cmp/jl/jle/jmp`)
+/// over canonical disjoint `ivs`; returns `[]` fail-closed on empty/malformed intervals.
 x64_emit_is_bsearch_fn(ivs: [int], negated: bool, expected_tag: int) -> [int] =
     if expected_tag < -1 || ivs.len < 2 || !x64i_valid_ivs(ivs) {
         []
@@ -342,6 +348,8 @@ x64_emit_is_bsearch_fn(ivs: [int], negated: bool, expected_tag: int) -> [int] =
 
 // --- 6. `@cryptosafe` Zero-Branch, Zero-`.rodata`, Zero-Shift CT Emitter ---
 
+/// Emits a `@cryptosafe` constant-time membership check with zero branches, zero `.rodata` loads,
+/// zero secret-dependent shifts, optional branchless tag check, and scratch wipe (`rcx..r11`).
 x64_emit_is_cryptosafe_fn(ivs: [int], negated: bool, expected_tag: int) -> [int] =
     if expected_tag < -1 || !x64i_valid_ivs(ivs) {
         []

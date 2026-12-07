@@ -1,6 +1,6 @@
-// WASI Preview 2 capability-scoped imports, fail-closed capability & @cryptosafe
-// port-isolation matrix (design/05-04 Section 5), and compact Browser Runtime
-// Shim binary emitter (zed_browser_alloc, zed_browser_free, zed_browser_eval).
+// `zed::backend::wasm::wasi` (`zed/backend/wasm/wasi.zed`, `PortCaps = []`).
+// WASI Preview 2 capability-scoped imports, fail-closed capability & `@cryptosafe` port-isolation
+// matrix, and V8-instantiable Browser Runtime Shim binary emitter (`alloc`/`free`/`handle`/`eval`).
 
 WASI_CAP_STDIO() -> int = 0;
 WASI_CAP_FS() -> int = 1;
@@ -16,10 +16,9 @@ WASI_MASK_CLOCK() -> int = 4;
 WASI_MASK_RANDOM() -> int = 8;
 WASI_MASK_NET() -> int = 16;
 
-// Capability grant verification matching design/05-04 Section 5 port matrix:
-// - process/signals (5) & fifo_pin/MMIO (6) are hard TargetBlockers on #wasm
-// - any external WASI port inside @cryptosafe fails closed with #cryptosafeViolation
-// - any ungranted/ambient capability fails closed with #permissionDenied.
+/// Verifies a WASI capability grant against `granted_mask`: rejects `process`/`fifo_pin` with
+/// `#targetBlocker`, any port in `@cryptosafe` with `#cryptosafeViolation`, and ambient caps with
+/// `#permissionDenied`.
 wasm_wasi_check_grant(
     cap_id: int,
     granted_mask: int,
@@ -40,9 +39,8 @@ wasm_wasi_check_grant(
         }
     };
 
-// Browser runtime shim export descriptor manifest IDs (0..=4):
-// 0=memory, 1=zed_browser_alloc, 2=zed_browser_free,
-// 3=zed_browser_handle_count, 4=zed_browser_eval.
+/// Returns parameter arity for Browser Runtime Shim exports (`0=memory, 1=alloc, 2=free,
+/// 3=handle_count, 4=eval`); returns `#invalidExport` otherwise.
 wasm_wasi_browser_export_arity(export_id: int) -> int | #invalidExport =
     if export_id == 0 || export_id == 3 {
         0
@@ -168,9 +166,8 @@ wasm_wasi_import_entry(mod_bytes: Vec(int), fn_bytes: Vec(int), type_idx: int) -
     wasm_wasi_push_uleb(b0.push(0), type_idx)
 };
 
-// Emit a complete, V8-validatable Wasm module declaring capability-scoped WASI Preview 2
-// imports strictly for bits present in `granted_mask` (1..=31); refuses 0 or unknown bits
-// and refuses @cryptosafe regions.
+/// Emits a V8-validatable Wasm module declaring capability-scoped WASI Preview 2 imports strictly
+/// for bits in `granted_mask` (`1..=31`); fails closed on `0`/out-of-range masks or `@cryptosafe`.
 wasm_wasi_emit_import_module(
     granted_mask: int,
     is_cryptosafe: bool,
@@ -230,12 +227,9 @@ wasm_wasi_emit_import_module(
         wasm_wasi_append(m3, sec_code)
     };
 
-// Emit a complete, V8-instantiable Browser Runtime Shim Wasm module exporting:
-//   memory (min 1 page, max 16 pages),
-//   zed_browser_alloc(len: i32) -> i32,
-//   zed_browser_free(ptr: i32) -> i32,
-//   zed_browser_handle_count() -> i32,
-//   zed_browser_eval(ptr: i32, len: i32) -> i64 (sums bytes in linear memory [ptr..ptr+len)).
+/// Emits a V8-instantiable Browser Runtime Shim Wasm module exporting `memory` (1..16 pages),
+/// `zed_browser_alloc`, `zed_browser_free` (LIVE header `0x5A454431`), `zed_browser_handle_count`,
+/// and `zed_browser_eval(ptr, len) -> i64`.
 wasm_wasi_emit_browser_shim_module() -> Vec(int) = {
     // Types: 0: (i32) -> i32, 1: () -> i32, 2: (i32, i32) -> i64
     local sec_type = wasm_wasi_section(1, [3, 96, 1, 127, 1, 127, 96, 0, 1, 127, 96, 2, 127, 127, 1, 126]);
@@ -243,7 +237,7 @@ wasm_wasi_emit_browser_shim_module() -> Vec(int) = {
     local sec_func = wasm_wasi_section(3, [4, 0, 0, 1, 2]);
     // Memory 0: flags=1 (has max), min=1 page, max=16 pages
     local sec_mem = wasm_wasi_section(5, [1, 1, 1, 16]);
-    // Globals: 0=bump_ptr(mut i32 = 1016; first payload at 1024 after 8B LIVE header), 1=live_handles(mut i32 = 0)
+    // Globals: 0=bump_ptr (mut i32=1016; first payload at 1024 after 8B header), 1=live_handles (0)
     local sec_glob = wasm_wasi_section(6, [
         2,
         127, 1, 65, 248, 7, 11,

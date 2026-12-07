@@ -1,6 +1,7 @@
+// `zed::backend::hdl` (`zed/backend/hdl.zed`, `PortCaps = []`).
 // Top-level Hardware Synthesis (`#hdl` / `#fpga`) coordinator, cycle-accurate
 // bit-vector RTL reference simulator, end-to-end compile/emit/digest pipeline,
-// and pinned hardware-PMU scaling entrypoints (`zed/backend/hdl.zed`).
+// and pinned hardware-PMU scaling entrypoints.
 
 local hdl_bv_sub(a: int, b: int, w: int) -> int =
     if w <= 0 {
@@ -10,6 +11,7 @@ local hdl_bv_sub(a: int, b: int, w: int) -> int =
         bitAnd(a + m + 1 - b, m)
     };
 
+// Split 16x16 unsigned multiply keeping exact modulo-2^w bits without overflowing 32-bit lanes.
 local hdl_bv_mul(a: int, b: int, w: int) -> int = {
     local a0 = bitAnd(a, 65535);
     local a1 = shr(a, 16);
@@ -77,6 +79,8 @@ local hdl_sim_read_edge(
     };
 
 // Internal unchecked cycle-accurate RTL simulator (caller verifies schedule & bounds).
+// Per cycle: evaluate combinational nodes in `topo_zero_delay`, sample outputs, then latch
+// explicit D-flip-flops and shift multi-stage edge pipelines in reverse stage order (`k-1..0`).
 local hdl_sim_cycles_impl(
     g: HdlGraph,
     sched: HdlSchedule,
@@ -194,6 +198,8 @@ local hdl_sim_cycles_impl(
     }.wave
 };
 
+/// Unchecked cycle-accurate RTL simulator entrypoint (caller guarantees a verified schedule
+/// and `in_trace.len == num_cycles * num_inputs`).
 hdl_sim_cycles_raw(
     g: HdlGraph,
     sched: HdlSchedule,
@@ -203,7 +209,8 @@ hdl_sim_cycles_raw(
     in_trace: [int],
 ) -> [int] = hdl_sim_cycles_impl(g, sched, [num_inputs, num_outputs, num_cycles], in_trace);
 
-// Public verified cycle-accurate bit-vector RTL simulator.
+/// Verified cycle-accurate bit-vector RTL simulator returning `num_cycles * num_outputs` samples.
+/// Re-verifies the schedule, 32-bit simulation width limit, and trace dimensions before running.
 hdl_sim_cycles(
     g: HdlGraph,
     sched: HdlSchedule,
@@ -265,7 +272,7 @@ hdl_sim_cycles(
     }
 };
 
-// Convenience end-to-end helper: schedule -> verify -> emit RTL ASCII bytes.
+/// End-to-end hardware synthesis pipeline: schedule -> verify -> emit RTL ASCII bytes.
 hdl_compile_and_emit(
     g: HdlGraph,
     target_id: int,
@@ -302,15 +309,15 @@ hdl_compile_and_emit(
 
 // --- Pinned Hardware-PMU 1x -> 8x Scaling Benchmarks ---
 
-// Linear O(N) benchmark 1: build N-node DAG -> combinational-loop check ->
-// wavefront/pipeline schedule -> independent schedule verification -> SV2012 emission.
+/// Linear O(N) PMU benchmark: build N-node ALU chain, check combinational acyclicity,
+/// schedule/verify pipeline stages, and emit SystemVerilog-2012 bytes.
 hdl_bench_synth_pipeline(n_ops: int) -> [int] = {
     local g = hdl_build_linear_chain(n_ops);
     local r = hdl_schedule_pipeline_raw(g, HDL_TARGET_FPGA_LUT6(), 4);
     if r.err_code != 0 { hdl_empty_ints() } else { hdl_emit_rtl_raw(g, r.sched, HDL_DIALECT_SV2012()) }
 };
 
-// Linear O(N) benchmark 2: cycle-accurate bit-vector RTL simulation of IIR accumulator over N cycles.
+/// Linear O(N) PMU benchmark: cycle-accurate bit-vector simulation of the IIR accumulator.
 hdl_bench_sim_cycles(n_cycles: int) -> [int] = {
     local g = hdl_build_iir_feedback();
     local inp = loop {
@@ -328,12 +335,12 @@ hdl_bench_sim_cycles(n_cycles: int) -> [int] = {
     }
 };
 
-// O(1) ExpectZero benchmark 3: TargetHooks bit-width & port admissibility probe.
+/// O(1) ExpectZero PMU benchmark exercising TargetHooks bit-width and port admissibility probes.
 hdl_bench_o1_target_probe(seed: int) -> int = hdl_targets_bench_o1_probe(seed);
 
-// End-to-end self-check across all 4 canonical circuits (FIR/ALU, 2D systolic wavefront,
-// IIR Delta(C)=1 feedback, combinational loop Delta(C)=0 rejection), SV2012/V2001,
-// BLAKE3 digest, and cycle-accurate simulation.
+/// End-to-end self-check across all 4 canonical circuits (FIR/ALU, 2D systolic wavefront,
+/// IIR Delta(C)=1 feedback, combinational loop Delta(C)=0 rejection), SV2012/V2001,
+/// BLAKE3 digest, and cycle-accurate simulation.
 hdl_self_check() -> int = {
     local fir = hdl_build_fir_alu_dag();
     local rf = hdl_schedule_pipeline_raw(fir, 1, 2);

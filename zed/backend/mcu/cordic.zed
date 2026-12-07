@@ -1,7 +1,7 @@
-// Deterministic integer-only shift-add CORDIC engine in pure Zed (`R9-02a/mcu-fixed`).
-// Zero floating-point operations, zero hardware division inside CORDIC iteration loops,
-// zero heap allocation, fixed iteration counts (constant-time safe), and Q40 internal
-// guard precision achieving <= 1 ULP (< 2 ULP) vs IEEE-754 f64 across Q1.30 and Q16.16.
+// `zed::backend::mcu::cordic` (`zed/backend/mcu/cordic.zed`, `PortCaps = []`).
+// Deterministic integer-only shift-add CORDIC transcendental engine (`sin/cos`, `atan2/hypot`,
+// `sinh/cosh`, `exp`, `sqrt`, `ln`) with zero FPU/division/heap allocation, fixed iteration
+// counts, and Q40 guard precision achieving <= 1 ULP vs IEEE-754 f64 across Q1.30 and Q16.16.
 
 // --- Error Codes (aligned with `targets.zed`) ---
 cordic_err_ok() -> int = 0;
@@ -19,6 +19,7 @@ cordic_half_pi_q40() -> int = 1727108826179;
 cordic_two_pi_q40() -> int = 6908435304715;
 cordic_ln2_q40() -> int = 762123384786;
 
+/// Dual-output CORDIC result (e.g. `(sin, cos)`, `(atan2, hypot)`, or `(sinh, cosh)`).
 struct CordicPair {
     ok: bool,
     err: int,
@@ -26,13 +27,14 @@ struct CordicPair {
     second: int,
 }
 
+/// Single-output CORDIC result carrying `err == 0` on success or overflow/domain error codes.
 struct CordicScalar {
     ok: bool,
     err: int,
     value: int,
 }
 
-// Exact unbiased ties-to-even arithmetic right shift (zero allocation).
+/// Exact unbiased ties-to-even arithmetic right shift (zero allocation).
 cordic_round_shift(acc: int, s: int) -> int =
     if s <= 0 {
         shl(acc, -s)
@@ -43,7 +45,7 @@ cordic_round_shift(acc: int, s: int) -> int =
         shr(acc + bias + lsb, sh)
     };
 
-// Exact unboxed i64-safe Q40 * Q40 -> Q40 multiply via 20-bit limbs (ties-to-even, 0 alloc).
+/// Exact unboxed i64-safe Q40 * Q40 -> Q40 multiply via 20-bit limbs (ties-to-even, 0 alloc).
 cordic_mul_q40(a: int, b: int) -> int = {
     local neg = (a < 0 && b > 0) || (a > 0 && b < 0);
     local ua = abs(a);
@@ -67,8 +69,8 @@ cordic_mul_q40(a: int, b: int) -> int = {
     if neg { -q } else { q }
 };
 
-// Exact Q40 lookup for `atan(2^-i)` (`i = 0..37`, zero heap allocation).
-// For `i >= 14`, `round(atan(2^-i) * 2^40) == 2^(40 - i)` identically.
+/// Exact Q40 lookup for `atan(2^-i)` (`i = 0..37`, zero heap allocation).
+/// For `i >= 14`, `round(atan(2^-i) * 2^40) == 2^(40 - i)` identically.
 cordic_atan_q40(i: int) -> int =
     if i >= 14 {
         if i <= 40 { shl(1, 40 - i) } else { 0 }
@@ -102,8 +104,8 @@ cordic_atan_q40(i: int) -> int =
         }
     };
 
-// Exact Q40 lookup for `atanh(2^-i)` (`i = 1..37`, zero heap allocation).
-// For `i >= 14`, `round(atanh(2^-i) * 2^40) == 2^(40 - i)` identically.
+/// Exact Q40 lookup for `atanh(2^-i)` (`i = 1..37`, zero heap allocation).
+/// For `i >= 14`, `round(atanh(2^-i) * 2^40) == 2^(40 - i)` identically.
 cordic_atanh_q40(i: int) -> int =
     if i >= 14 {
         if i <= 40 { shl(1, 40 - i) } else { 0 }
@@ -141,7 +143,8 @@ cordic_atanh_q40(i: int) -> int =
         }
     };
 
-// Hyperbolic step schedule (`step = 0..38`, repeating `i = 4` and `i = 13` for convergence).
+/// Hyperbolic step schedule (`step = 0..38`), repeating `i = 4` and `i = 13` (3k+1 rule)
+/// so the hyperbolic CORDIC convergence theorem holds across the full domain.
 cordic_hyp_shift(step: int) -> int[0..] = {
     local raw = if step < 0 {
         1
@@ -160,6 +163,7 @@ cordic_hyp_shift(step: int) -> int[0..] = {
 };
 
 // --- 1. Circular Rotation Mode: `sin` & `cos` ---
+/// Circular rotation mode returning `(sin(z_in), cos(z_in))` in Q40 after `[-pi/2, pi/2]` reduction.
 cordic_sin_cos_q40(z_in: int) -> CordicPair = {
     local k = (z_in + cordic_pi_q40()) div 6908435304715;
     local z0 = z_in - k * cordic_two_pi_q40();
@@ -209,6 +213,8 @@ cordic_sin_cos_q16(angle_q16: int) -> CordicPair = {
 };
 
 // --- 2. Circular Vectoring Mode: `atan2` & `hypot` ---
+/// Circular vectoring mode returning `(atan2(y_in, x_in), hypot(x_in, y_in))` in Q40.
+/// Pre-rotates left-half-plane inputs (`x_in < 0`) by +/-pi/2 into the right half-plane.
 cordic_atan2_hypot_q40(y_in: int, x_in: int) -> CordicPair =
     if x_in == 0 && y_in == 0 {
         CordicPair(ok: true, err: cordic_err_ok(), first: 0, second: 0)
@@ -265,6 +271,7 @@ cordic_atan2_hypot_q16(y_q16: int, x_q16: int) -> CordicPair = {
 };
 
 // --- 3. Hyperbolic Rotation Mode: `sinh`, `cosh`, and Range-Reduced `exp` ---
+/// Hyperbolic rotation mode returning `(sinh(z_in), cosh(z_in))` in Q40.
 cordic_hyp_rot_q40(z_in: int) -> CordicPair = {
     local st = loop step {
         while step < 39;
@@ -295,6 +302,7 @@ cordic_sinh_cosh_q30(x_q30: int) -> CordicPair =
         )
     };
 
+/// Range-reduced `exp(x_q40) = 2^k * (sinh(r) + cosh(r))` where `r = x - k * ln(2)`.
 cordic_exp_scaled(x_q40: int, out_shift: int, max_out: int) -> CordicScalar = {
     local k = (x_q40 + shr(cordic_ln2_q40(), 1)) div 762123384786;
     if k > 20 {
@@ -322,6 +330,8 @@ cordic_exp_q16(x_q16: int) -> CordicScalar =
     cordic_exp_scaled(shl(x_q16, 24), 24, 2147483647);
 
 // --- 4. Hyperbolic Vectoring Mode: `sqrt` and `ln` ---
+/// Hyperbolic vectoring `sqrt` via `x = m + 1/4, y = m - 1/4` (`sqrt(x^2 - y^2) = sqrt(m)`),
+/// scaling `m` by powers of 4 into `[1/4, 1)` and rescaling the root by `2^k`.
 cordic_sqrt_scaled(x_raw: int, in_shift: int[0..]) -> CordicScalar =
     if x_raw < 0 {
         CordicScalar(ok: false, err: cordic_err_domain(), value: 0)
@@ -367,6 +377,7 @@ cordic_sqrt_scaled(x_raw: int, in_shift: int[0..]) -> CordicScalar =
 cordic_sqrt_q30(x_q30: int) -> CordicScalar = cordic_sqrt_scaled(x_q30, 10);
 cordic_sqrt_q16(x_q16: int) -> CordicScalar = cordic_sqrt_scaled(x_q16, 24);
 
+/// Hyperbolic vectoring `ln(x_q30)` using `2 * atanh((m - 1) / (m + 1)) = ln(m)` for `m in [1/2, 1)`.
 cordic_ln_q30(x_q30: int) -> CordicScalar =
     if x_q30 <= 0 {
         CordicScalar(ok: false, err: cordic_err_domain(), value: 0)
@@ -409,7 +420,8 @@ cordic_ln_q30(x_q30: int) -> CordicScalar =
         CordicScalar(ok: true, err: cordic_err_ok(), value: cordic_round_shift(ln_q40, 10))
     };
 
-// Tail-recursive zero-allocation circular CORDIC `sin(angle_q30)` in Q1.30 (bit-exact with `cordic_sin_cos_q30`).
+// Tail-recursive zero-allocation circular CORDIC `sin` in Q1.30
+// (bit-exact with `cordic_sin_cos_q30`).
 local cordic_circ_sin_tail(rem: int, i: int[0..], x: int, y: int, z: int) -> int =
     if rem <= 0 {
         y
@@ -421,6 +433,7 @@ local cordic_circ_sin_tail(rem: int, i: int[0..], x: int, y: int, z: int) -> int
         cordic_circ_sin_tail(rem - 1, i + 1, nx, ny, nz)
     };
 
+/// Zero-allocation Q1.30 `sin(angle_q30)` used by constant-heap CORDIC scaling benchmarks.
 cordic_sin_q30_zero_alloc(angle_q30: int) -> int = {
     local z_in = shl(angle_q30, 10);
     local k = (z_in + cordic_pi_q40()) div 6908435304715;
@@ -448,6 +461,6 @@ local cordic_batch_tail(rem: int, idx: int, acc: int) -> int =
         cordic_batch_tail(rem - 1, idx + 1, next_acc)
     };
 
-// Linear O(N), zero-allocation CORDIC batch kernel for pinned hardware-PMU scaling.
+/// Linear O(N), zero-allocation CORDIC batch kernel for pinned hardware-PMU scaling.
 cordic_batch_checksum_q30(n: int) -> int =
     if n <= 0 { 17 } else { cordic_batch_tail(n, 0, 17) };

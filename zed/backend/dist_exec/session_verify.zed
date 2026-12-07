@@ -1,10 +1,9 @@
-// Verified wire-frame installation into `DistWorkerState`
-// (`zed/backend/dist_exec/session_verify.zed`, `design/05-04 §4.4`):
-// Joins `closure_ship.zed`, `verify_pipe.zed`, and `dist_exec.zed` so every
-// cached closure on a worker has passed BLAKE3 framing, target/ABI contract
-// matching against the worker's own profile (never trusting sender hints),
-// and the full 5-check ZIR/RC/TraceOrder/capability/secrecy verifier.
+// `zed::backend::dist_exec::session_verify` (`zed/backend/dist_exec/session_verify.zed`, `PortCaps = []`).
+// Verified wire-frame installation into `DistWorkerState`, composing `closure_ship`, `verify_pipe`,
+// and `dist_exec` so every cached closure passes BLAKE3, ABI/target, and 5-check verification.
 
+/// Verifies a raw `"ZEDC"` wire frame against `w`'s own `(target_profile_id, rt_abi_hash, allowed_caps)`
+/// via the full 5-check pipeline and installs its cache key into `w` only on pass.
 dist_worker_install_frame(
     w: DistWorkerState,
     frame: [int],

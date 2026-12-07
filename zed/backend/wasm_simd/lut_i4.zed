@@ -1,6 +1,6 @@
-// WebAssembly Fixed-Width SIMD128 (0xfd prefix) i4 packed-nibble i8x16.swizzle
-// LUT dot-product kernel emitter, matching crates/zed-codegen/src/quant_simd
-// LutQuantFormat::I4 bit-for-bit, with fail-closed @cryptosafe & WasmScalar guards.
+// `zed::backend::wasm_simd::lut_i4` (`zed/backend/wasm_simd/lut_i4.zed`, `PortCaps = []`).
+// WebAssembly Fixed-Width SIMD128 (`0xfd` prefix) i4 packed-nibble `i8x16.swizzle` LUT
+// dot-product kernel emitter with fail-closed `@cryptosafe` & `WasmScalar` checks.
 
 WS_TARGET_SIMD128() -> int = 5;
 WS_TARGET_SCALAR() -> int = 6;
@@ -24,10 +24,10 @@ WS_SIMD_I32X4_EXT_HI_I16_S() -> int = 168;
 WS_SIMD_I32X4_ADD() -> int = 174;
 WS_SIMD_I32X4_DOT_I16_S() -> int = 186;
 
-// Fail-closed SIMD128 LUT admission policy:
-// - WasmScalar (6) -> #targetBlocker (no SIMD128 hardware extension)
-// - Unknown target -> #invalidTarget
-// - @cryptosafe with secret-indexed LUT -> #cryptosafeViolation (CT-Wasm rule)
+/// Fail-closed SIMD128 LUT admission policy:
+/// - `WasmScalar (6)` -> `#targetBlocker` (no SIMD128 hardware extension)
+/// - Unknown target -> `#invalidTarget`
+/// - `@cryptosafe` with secret-indexed LUT -> `#cryptosafeViolation` (CT-Wasm rule).
 ws_check_simd_lut_policy(
     target_id: int,
     is_cryptosafe: bool,
@@ -43,8 +43,7 @@ ws_check_simd_lut_policy(
         target_id
     };
 
-// Canonical 4-bit signed two's-complement nibble decoder matching LutQuantFormat::I4:
-// 0..=7 -> 0..=7, 8..=15 -> -8..=-1.
+/// Canonical 4-bit signed two's-complement nibble decoder: `0..=7 -> 0..=7`, `8..=15 -> -8..=-1`.
 ws_i4_decode_nibble(nib: int) -> int | #invalidNibble =
     if nib < 0 || nib > 15 {
         #invalidNibble
@@ -54,7 +53,7 @@ ws_i4_decode_nibble(nib: int) -> int | #invalidNibble =
         nib
     };
 
-// Canonical 16-byte i8x16.swizzle LUT table for signed i4 weights [-8..=7] as u8 bytes.
+/// Canonical 16-byte `i8x16.swizzle` LUT table for signed i4 weights `[-8..=7]` as `u8` bytes.
 ws_i4_swizzle_lut_bytes() -> Vec(int) =
     [0, 1, 2, 3, 4, 5, 6, 7, 248, 249, 250, 251, 252, 253, 254, 255];
 
@@ -91,8 +90,8 @@ ws_i4_section(sec_id: int, payload: Vec(int)) -> Vec(int) =
 ws_i4_emit_simd_op(buf: Vec(int), sub_op: int) -> Vec(int) =
     ws_i4_push_uleb(buf.push(WS_SIMD_PREFIX()), sub_op);
 
-// Emit one widening i8x16 x i8x16 -> i32x4 partial dot product added into top-of-stack v128:
-// expects `w_local` and `a_local` as v128 locals; emits both low-8 and high-8 halves.
+/// Emit one widening `i8x16 x i8x16 -> i32x4` partial dot product added into top-of-stack `v128`:
+/// expects `w_local` and `a_local` as `v128` locals; emits both low-8 and high-8 halves.
 ws_i4_emit_dot16_accum(buf: Vec(int), w_local: int, a_local: int) -> Vec(int) = {
     local b0 = ws_i4_emit_simd_op(buf.push(32).push(w_local), WS_SIMD_I16X8_EXT_LO_I8_S());
     local b1 = ws_i4_emit_simd_op(b0.push(32).push(a_local), WS_SIMD_I16X8_EXT_LO_I8_S());
@@ -102,7 +101,7 @@ ws_i4_emit_dot16_accum(buf: Vec(int), w_local: int, a_local: int) -> Vec(int) = 
     ws_i4_emit_simd_op(ws_i4_emit_simd_op(b4, WS_SIMD_I32X4_DOT_I16_S()), WS_SIMD_I32X4_ADD())
 };
 
-// Emit horizontal sum of 4 i32 lanes of `v_local` added into `acc_local` (i64).
+/// Emit horizontal sum of 4 `i32` lanes of `v_local` sign-extended and added into `acc_local` (`i64`).
 ws_i4_emit_horiz_v4_to_i64(buf: Vec(int), v_local: int, acc_local: int) -> Vec(int) = {
     local b0 = buf.push(32).push(acc_local);
     local b1 = ws_i4_emit_simd_op(b0.push(32).push(v_local), WS_SIMD_I32X4_EXTRACT()).push(0).push(172).push(124);
@@ -112,11 +111,9 @@ ws_i4_emit_horiz_v4_to_i64(buf: Vec(int), v_local: int, acc_local: int) -> Vec(i
     b4.push(33).push(acc_local)
 };
 
-// Emit a complete V8-executable Wasm SIMD128 module exporting:
-//   memory (min 2 pages, max 16 pages),
-//   i4_dot(w_ptr: i32, a_ptr: i32, n_elems: i32) -> i64
-// Uses i8x16.swizzle + i8x16.shuffle + i16x8.extend_s + i32x4.dot_i16x8_s
-// processing 32 packed i4 weights per SIMD iteration plus exact scalar tail.
+/// Emit a complete V8-executable Wasm SIMD128 module exporting `memory` (2..16 pages) and
+/// `i4_dot(w_ptr: i32, a_ptr: i32, n_elems: i32) -> i64`, processing 32 packed i4 weights per
+/// SIMD iteration via `i8x16.swizzle` + `i8x16.shuffle` + `i32x4.dot_i16x8_s` plus scalar tail.
 ws_emit_i4_dot_module(
     target_id: int,
     is_cryptosafe: bool,
@@ -213,7 +210,7 @@ ws_emit_i4_dot_module(
         ws_i4_append(m3, sec_code)
     };
 
-// Linear O(N) benchmark: emit `n` SIMD128 i8x16.swizzle + dot instruction groups.
+/// Linear O(N) benchmark emitting `n` SIMD128 `i8x16.swizzle` + `i32x4.add` instruction groups.
 ws_i4_bench_emit_ops(n: int) -> Vec(int) = {
     local w = loop t {
         initial out = ws_i4_append(ws_i4_emit_simd_op([], WS_SIMD_V128_CONST()), ws_i4_swizzle_lut_bytes());
@@ -224,6 +221,7 @@ ws_i4_bench_emit_ops(n: int) -> Vec(int) = {
     w.out.push(11)
 };
 
+/// Self-check covering `i4_dot` emission, fail-closed blockers, and signed nibble decode.
 ws_i4_self_check() -> int = {
     local mod_b = ws_emit_i4_dot_module(WS_TARGET_SIMD128(), false, false)
         else (#targetBlocker | #invalidTarget | #cryptosafeViolation) -> [];

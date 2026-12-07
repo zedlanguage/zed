@@ -1,7 +1,7 @@
-// Self-contained exact official BLAKE3-256 content digester for emitted RTL
-// byte streams (`zed/backend/hdl/digest.zed`), matching Rust `blake3::hash`
-// bit-for-bit across both single-chunk (<= 1024 B) and multi-chunk (> 1024 B)
-// inputs using strictly unboxed 32-bit word arithmetic.
+// `zed::backend::hdl::digest` (`zed/backend/hdl/digest.zed`, `PortCaps = []`).
+// Self-contained exact official BLAKE3-256 content digester for emitted RTL byte streams,
+// matching standard BLAKE3 bit-for-bit across both single-chunk (<= 1024 B) and multi-chunk
+// (> 1024 B) inputs using strictly unboxed 32-bit word arithmetic.
 
 local hdl_b3_fill(n: int, v: int) -> [int] = loop {
     initial i = 0;
@@ -137,7 +137,8 @@ local hdl_b3_words_from_slice(bs: [int], start: int, count: int) -> [int] = loop
     wi' = wi + 1;
 }.out;
 
-// Compress one chunk (`0..=1024` bytes) with optional `ROOT (8)` flag on its final block.
+// Compress one chunk (`0..=1024` bytes) with BLAKE3 domain flags:
+// 1 = CHUNK_START, 2 = CHUNK_END, 8 = ROOT (set only when the entire message fits in 1 chunk).
 local hdl_b3_chunk_cv(
     msg: [int],
     c_off: int,
@@ -169,6 +170,7 @@ local hdl_b3_chunk_cv(
 };
 
 // Core keyed/flagged BLAKE3-256 (`key_cfg` = 8 key words ++ `[base_flags]`).
+// Multi-chunk inputs fold a Merkle CV stack using PARENT (4) and final PARENT|ROOT (12).
 local hdl_b3_hash_keyed(msg: [int], key_cfg: [int]) -> [int] = {
     local base_flags = key_cfg[8] else #outOfBounds -> 0;
     local key_words = key_cfg.slice(0, 8);
@@ -233,14 +235,15 @@ local hdl_b3_words_to_bytes(ws: [int]) -> [int] = loop {
     wi' = wi + 1;
 }.out;
 
-// Compute the 8 little-endian 32-bit standard BLAKE3-256 digest words for `msg`.
+/// Compute the 8 little-endian 32-bit standard BLAKE3-256 digest words for `msg`.
 hdl_blake3_words(msg: [int]) -> [int] = hdl_b3_hash_keyed(msg, hdl_b3_iv().push(0));
 
-// Return the canonical 32-byte standard BLAKE3-256 digest (bytes 0..255).
+/// Return the canonical 32-byte standard BLAKE3-256 digest (bytes 0..255).
 hdl_blake3_bytes(msg: [int]) -> [int] = hdl_b3_words_to_bytes(hdl_blake3_words(msg));
 
-// Return the domain-separated framed BLAKE3-256 digest matching
-// `zed_hash::Hasher::new(Domain::Module)` with `write_bytes(rtl)` bit-for-bit.
+/// Return the domain-separated framed BLAKE3-256 digest matching
+/// `zed_hash::Hasher::new(Domain::Module)` with `write_bytes(rtl)` bit-for-bit
+/// (DERIVE_KEY_CONTEXT = 32 on `"zed.domain.module.v1"`, DERIVE_KEY_MATERIAL = 64 on tag 9 + len).
 hdl_blake3_framed_module(rtl: [int]) -> [int] = {
     // "zed.domain.module.v1" (20 ASCII bytes)
     local dom_ctx = [
@@ -267,6 +270,7 @@ hdl_blake3_framed_module(rtl: [int]) -> [int] = {
     hdl_b3_words_to_bytes(hdl_b3_hash_keyed(payload, key_ws.push(64)))
 };
 
+/// Smoke-check the BLAKE3-256 implementation against the known empty-input prefix.
 hdl_digest_self_check() -> int = {
     local d0 = hdl_blake3_bytes([]);
     local b0 = d0[0] else #outOfBounds -> 0;

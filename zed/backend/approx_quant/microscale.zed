@@ -1,6 +1,6 @@
-// OCP MX v1.0 (`MXFP4`/`MXFP6`/`MXFP8`/`MXINT8`, `block = 32`, shared `E8M0`)
-// and NVFP4 (`block = 16`, per-block `E4M3` + outer global scale) microscaling
-// (`R9-02b/approx-quant`, `design/04-05 §6.1`).
+// `zed::backend::approx_quant::microscale` (`zed/backend/approx_quant/microscale.zed`, `PortCaps = []`).
+// OCP MX v1.0 (`MXFP4`/`MXFP6`/`MXFP8`/`MXINT8`, `block = 32`, shared `E8M0`) and NVFP4 (`block = 16`,
+// per-block `E4M3` + outer global scale) microscaling codecs.
 
 struct MxBlock {
     elem_id: int = 8,
@@ -141,7 +141,7 @@ local mx_round_ties_even(u: f64, hi: int) -> int {
     else { fl }
 }
 
-// Positive-only E4M3 (bias 7, max 448.0) block scale encoder/decoder for NVFP4.
+/// Positive-only E4M3 (bias 7, max 448.0) block scale encoder for NVFP4; rejects `< 0`/NaN/Inf.
 nvfp4_encode_e4m3_scale(s: f64) -> int | #invalidScale {
     if !(s >= 0.0) || s == 1.0 / 0.0 {
         #invalidScale
@@ -183,7 +183,7 @@ nvfp4_decode_e4m3_scale(byte: int) -> f64 | #invalidScale {
     }
 }
 
-// Exact 6-bit OCP MX FP6 E2M3 (`1/2/3`, bias `1`, code `0..=63`, no NaN/Inf, max `±7.5`).
+/// Exact 6-bit OCP MX FP6 E2M3 (`1/2/3`, bias `1`, code `0..=63`, no NaN/Inf, max `±7.5`).
 mx_fp6_e2m3_decode(code: int) -> f64 | #invalidCode {
     if code < 0 || code > 63 {
         #invalidCode
@@ -223,7 +223,7 @@ mx_fp6_e2m3_encode(x: f64) -> int {
     }
 }
 
-// Exact 6-bit OCP MX FP6 E3M2 (`1/3/2`, bias `3`, code `0..=63`, no NaN/Inf, max `±28.0`).
+/// Exact 6-bit OCP MX FP6 E3M2 (`1/3/2`, bias `3`, code `0..=63`, no NaN/Inf, max `±28.0`).
 mx_fp6_e3m2_decode(code: int) -> f64 | #invalidCode {
     if code < 0 || code > 63 {
         #invalidCode
@@ -266,7 +266,8 @@ mx_fp6_e3m2_encode(x: f64) -> int {
     }
 }
 
-// Quantizes a 32-element OCP MX v1.0 block (`elem_id`: `6=MXINT8`, `8=MXFP4`, `9=MXFP6_E2M3`, `10=MXFP6_E3M2`, `11=MXFP8_E4M3`).
+/// Quantizes a 32-element OCP MX v1.0 block with shared `E8M0` exponent scale
+/// (`elem_id`: `6=MXINT8, 8=MXFP4, 9=MXFP6_E2M3, 10=MXFP6_E3M2, 11=MXFP8_E4M3`).
 mxfp_quantize_block(elem_id: int, vals: Vec(f64)) -> MxBlock | #invalidBlock {
     if vals.len != 32 || (elem_id != 6 && elem_id != 8 && elem_id != 9 && elem_id != 10 && elem_id != 11) {
         #invalidBlock
@@ -323,6 +324,7 @@ mxfp_quantize_block(elem_id: int, vals: Vec(f64)) -> MxBlock | #invalidBlock {
     }
 }
 
+/// Dequantizes a 32-element `MxBlock` back to `f64`, failing closed on bad length, scale, or code.
 mxfp_dequantize_block(blk: MxBlock) -> Vec(f64) | #invalidBlock {
     if blk.codes.len != 32
         || (blk.elem_id != 6 && blk.elem_id != 8 && blk.elem_id != 9 && blk.elem_id != 10 && blk.elem_id != 11)
@@ -373,7 +375,7 @@ mxfp_dequantize_block(blk: MxBlock) -> Vec(f64) | #invalidBlock {
     }
 }
 
-// Quantizes a 16-element NVFP4 block (`E4M3` block scale + global `tensor_scale`).
+/// Quantizes a 16-element NVFP4 block (`E4M3` per-block scale + global `tensor_scale`).
 nvfp4_quantize_block(vals: Vec(f64), tensor_scale: f64) -> NvFp4Block | #invalidBlock {
     if vals.len != 16 || !(tensor_scale > 0.0) || tensor_scale == 1.0 / 0.0 {
         #invalidBlock
@@ -409,6 +411,7 @@ nvfp4_quantize_block(vals: Vec(f64), tensor_scale: f64) -> NvFp4Block | #invalid
     }
 }
 
+/// Dequantizes a 16-element `NvFp4Block` back to `f64`, rejecting invalid scale or out-of-range codes.
 nvfp4_dequantize_block(blk: NvFp4Block) -> Vec(f64) | #invalidBlock {
     if blk.codes.len != 16 || !(blk.tensor_scale > 0.0) || blk.tensor_scale == 1.0 / 0.0 {
         #invalidBlock
@@ -432,7 +435,7 @@ nvfp4_dequantize_block(blk: NvFp4Block) -> Vec(f64) | #invalidBlock {
     }
 }
 
-// Linear O(N) streaming MXFP4 (32-elem) + MXFP6_E2M3 (32-elem) + NVFP4 (16-elem) PMU benchmark.
+/// Linear O(N) streaming MXFP4 (32-elem) + MXFP6_E2M3 (32-elem) + NVFP4 (16-elem) PMU benchmark.
 microscale_bench_linear(n: int) -> int {
     local b32 = loop j {
         while j < 32;

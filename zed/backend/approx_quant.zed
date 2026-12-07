@@ -1,13 +1,7 @@
-// Unified opt-in quantization, approximation, precision-contamination lattice,
-// and Ozaki II dispatch planner (`design/04-05 §§3-7`).
-//
-// Precision contamination lattice (`#exact < #ieee < #approx < #quantized`):
-//   0 = #exact, 1 = #ieee, 2 = #approx, 3 = #quantized.
-// Dispatch modes:
-//   0 = StrictIeee (default, zero silent precision downgrade)
-//   1 = ApproxOzaki2 (`@approx(..., strategy: #ozaki2)` -> `#approx`)
-//   2 = ExactEmulateOzaki2 (`@exactEmulate(#ozaki2)` with bounded `span_d` -> `#ieee`)
-//   3 = QuantizedBlock (`Quant(...)` -> `#quantized`)
+// `zed::backend::approx_quant` (`zed/backend/approx_quant.zed`, `PortCaps = []`).
+// Opt-in quantization, precision-contamination lattice (`#exact < #ieee < #approx < #quantized`),
+// and fail-closed Ozaki II / quantized block dispatch planner (`0=StrictIeee, 1=ApproxOzaki2,
+// 2=ExactEmulateOzaki2, 3=QuantizedBlock`).
 
 struct ApproxQuantPlan {
     mode: int = 0,
@@ -26,7 +20,7 @@ prec_ieee() -> int = 1;
 prec_approx() -> int = 2;
 prec_quantized() -> int = 3;
 
-// Monotone precision-contamination join (`#exact < #ieee < #approx < #quantized`).
+/// Monotone precision-contamination join (`#exact < #ieee < #approx < #quantized`).
 precision_join(a: int, b: int) -> int | #invalidPrecision {
     if a < 0 || a > 3 || b < 0 || b > 3 {
         #invalidPrecision
@@ -37,7 +31,7 @@ precision_join(a: int, b: int) -> int | #invalidPrecision {
     }
 }
 
-// Fail-closed assignment check preventing silent leaks from `#approx`/`#quantized` into `#ieee`/`#exact`.
+/// Fail-closed assignment check refusing silent leaks from `#approx`/`#quantized` to `#ieee`/`#exact`.
 precision_check_flow(
     src_prec: int,
     dst_prec: int,
@@ -180,7 +174,7 @@ local aq_plan_ozaki(
     }
 }
 
-// Target-calibrated crossover dimension for Ozaki II (`design/04-05 §7.2(3)`).
+/// Target-calibrated crossover dimension for Ozaki II (`16` on Metal without f64, `256` FP4, `128` else).
 aq_ozaki_min_dim(sku: int, alpha: int) -> int =
     if sku == 4 {
         // Metal lacks native fp64 entirely, so Ozaki II INT8 applies for all `k >= 16`.
@@ -191,8 +185,8 @@ aq_ozaki_min_dim(sku: int, alpha: int) -> int =
         128
     };
 
-// Unified fail-closed dispatch planner for strict IEEE, Ozaki II (`@approx` / `@exactEmulate`),
-// and opt-in quantized block lowering (`MXFP*`/`NVFP4`/CDNA3 FP8).
+/// Unified fail-closed dispatch planner for strict IEEE, Ozaki II (`@approx`/`@exactEmulate`),
+/// and quantized block lowering (`MXFP*`/`NVFP4`/CDNA3 FP8); enforces opt-in, SKU, and `@cryptosafe`.
 approx_quant_plan_dispatch(
     mode: int,
     target_sku: int,
@@ -239,8 +233,8 @@ approx_quant_plan_dispatch(
     }
 }
 
-// Standalone deterministic self-check exercising strict IEEE default, silent downgrade refusal,
-// `@cryptosafe` refusal, Hopper FP8 Ozaki II block, and `@exactEmulate(#ozaki2)` dynamic-range widening.
+/// Standalone self-check covering strict IEEE, silent-downgrade refusal, `@cryptosafe`, Hopper FP8,
+/// and `@exactEmulate(#ozaki2)` dynamic-range widening.
 approx_quant_self_check() -> int {
     local p_strict = approx_quant_plan_dispatch(0, 1, 1, false, false, 0.0, 256, 0)
         else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1)

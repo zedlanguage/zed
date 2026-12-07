@@ -1,6 +1,6 @@
-// Exhaustive wildcard-free MCU `TargetHooks` and static budget verifier (`R9-02a/mcu-fixed`).
-// Mirrors `design/05-04` §§4.7, 5 and `zed-codegen::strategy::profiles` for FPU-less
-// Cortex-M0, Cortex-M4-no-FPU, and RV32IM targets (`has_fpu == false`, `has_heap == false`).
+// `zed::backend::mcu::targets` (`zed/backend/mcu/targets.zed`, `PortCaps = []`).
+// Exhaustive wildcard-free MCU `TargetHooks` and static budget verifier for FPU-less
+// Cortex-M0, Cortex-M4-no-FPU, and RV32IM profiles (`has_fpu == false`, `has_heap == false`).
 
 // --- Target Identifiers ---
 mcu_target_cortex_m0() -> int = 1;
@@ -58,6 +58,7 @@ mcu_err_div_by_zero() -> int = 14;
 mcu_err_domain_error() -> int = 15;
 mcu_err_unknown_op() -> int = 16;
 
+/// Hardware capability descriptor, memory budgets, and per-carrier lowering dispositions.
 struct McuTargetHooks {
     target_id: int,
     valid: bool,
@@ -83,7 +84,7 @@ struct McuTargetHooks {
     cordic_ops: int,
 }
 
-// Exhaustive wildcard-free O(1) zero-allocation `TargetHooks` lookup for all 3 MCU profiles.
+/// Exhaustive wildcard-free O(1) `TargetHooks` lookup for Cortex-M0, Cortex-M4-no-FPU, and RV32IM.
 mcu_target_hooks(target_id: int) -> McuTargetHooks =
     if target_id == mcu_target_cortex_m0() {
         McuTargetHooks(
@@ -187,7 +188,7 @@ mcu_target_hooks(target_id: int) -> McuTargetHooks =
         )
     };
 
-// Exhaustive numeric carrier disposition query (O(1), zero allocation).
+/// Exhaustive numeric carrier disposition query (`native`, `emulated`, or `blocker`).
 mcu_carrier_disposition(target_id: int, carrier_id: int) -> int = {
     local h = mcu_target_hooks(target_id);
     if !h.valid {
@@ -213,7 +214,7 @@ mcu_carrier_disposition(target_id: int, carrier_id: int) -> int = {
     }
 };
 
-// Returns `mcu_err_ok()` when a carrier is allowed, or the exact `TargetBlocker` code.
+/// Return `mcu_err_ok()` when a carrier is allowed, or the exact `TargetBlocker` code.
 mcu_carrier_blocker(target_id: int, carrier_id: int) -> int = {
     local h = mcu_target_hooks(target_id);
     if !h.valid {
@@ -227,7 +228,7 @@ mcu_carrier_blocker(target_id: int, carrier_id: int) -> int = {
     }
 };
 
-// Exhaustive port-kind disposition check matching `design/05-04` §5 (`gpu_buffer` rejected).
+/// Exhaustive port-kind disposition check (`gpu_buffer` rejected on all MCU targets).
 mcu_port_disposition(target_id: int, port_kind: int) -> int = {
     local h = mcu_target_hooks(target_id);
     if !h.valid {
@@ -241,6 +242,7 @@ mcu_port_disposition(target_id: int, port_kind: int) -> int = {
     }
 };
 
+/// Return `mcu_err_ok()` for admissible MCU ports or the fail-closed port blocker code.
 mcu_port_blocker(target_id: int, port_kind: int) -> int = {
     local h = mcu_target_hooks(target_id);
     if !h.valid {
@@ -254,7 +256,7 @@ mcu_port_blocker(target_id: int, port_kind: int) -> int = {
     }
 };
 
-// Fail-closed static RAM, Flash, stack, no-heap, no-FPU, and no-unbounded-recursion verifier.
+/// Fail-closed static RAM, Flash, stack, no-heap, no-FPU, and no-unbounded-recursion verifier.
 mcu_check_budgets(
     target_id: int,
     bss_bytes: int,
@@ -350,7 +352,7 @@ mcu_port_disp_scalar(target_id: int, port_kind: int) -> int =
         mcu_disp_blocker()
     };
 
-// Strictly O(1), zero-allocation lookup summary across all target hook fields.
+/// Strictly O(1), zero-allocation lookup summary across all target hook fields.
 mcu_target_hooks_o1_probe(seed: int) -> int = {
     local tid = (abs(seed) mod 3) + 1;
     local cid = (abs(seed) mod 8) + 1;

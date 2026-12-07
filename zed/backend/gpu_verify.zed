@@ -1,12 +1,6 @@
-// Unified GPU & distributed numerical verification facade in pure Zed
-// (`zed/backend/gpu_verify.zed`, `design/04-05 §§3-8`, `design/05-04 §§4-5`):
-// - Pre-emission verification policy uniting hardware SKU accumulator limits
-//   (blocking Hopper `sm_90` FP8/FP6/FP4 `#targetBlocker` while admitting INT8
-//   and Blackwell/CDNA4), explicit opt-in (`#silentPrecisionDowngrade`),
-//   `@cryptosafe` isolation (`#cryptosafeViolation`), and device count checks
-// - Cross-device IEEE-754 floating-point canonical balanced-tree parity across
-//   `1 == 2 == 4 == 8` devices (bit-identical `f64` bit digest)
-// - O(1) zero-allocation disabled `--debug-nan-origin` fast-path verifier
+// `zed::backend::gpu_verify` (`zed/backend/gpu_verify.zed`, `PortCaps = []`).
+// Pre-emission GPU numerical verification facade: SKU accumulator policy (blocking Hopper FP8/FP6/FP4),
+// explicit opt-in & `@cryptosafe` checks, and bit-identical IEEE-754 `1 == 2 == 4 == 8` device parity.
 
 local gv_get_i(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
 local gv_get_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> 0.0;
@@ -91,8 +85,8 @@ type GpuVerifyError =
 
 local gv_valid_devices(d: int) -> bool = d == 1 || d == 2 || d == 4 || d == 8;
 
-// Verifies hardware accumulator capability across all 5 SKUs and 4 Ozaki alphabets.
-// FP6 (alphabet 3) is blocked until its bilinear operand growth is re-derived.
+/// Verifies hardware accumulator bit-width across all 5 SKUs and 4 Ozaki alphabets (`64` Fixed,
+/// `31` INT8, `24` Blackwell/CDNA4 FP8/FP4); blocks FP6 and Hopper/Metal FP8/FP4 (`#targetBlocker`).
 gpu_verify_sku_accum_bits(sku_id: int, alphabet_id: int) -> int | #targetBlocker =
     if sku_id < 1 || sku_id > 5 || alphabet_id < 0 || alphabet_id > 4 || alphabet_id == 3 {
         #targetBlocker
@@ -110,7 +104,8 @@ gpu_verify_sku_accum_bits(sku_id: int, alphabet_id: int) -> int | #targetBlocker
         #targetBlocker
     };
 
-// Unified fail-closed pre-emission GPU verification policy check.
+/// Unified fail-closed pre-emission GPU verification policy check enforcing SKU, budget, opt-in,
+/// `@cryptosafe`, and power-of-two device count (`1, 2, 4, 8`).
 gpu_verify_pre_emission_check(cfg: GpuVerifyConfig) -> GpuVerifyVerdict | GpuVerifyError =
     if cfg.target_sku < 1
         || cfg.target_sku > 5
@@ -144,8 +139,8 @@ gpu_verify_pre_emission_check(cfg: GpuVerifyConfig) -> GpuVerifyVerdict | GpuVer
         }
     };
 
-// Exhaustively checks the 5-SKU x 4-alphabet Ozaki II admission matrix:
-// returns exact admitted count (`9`: 5 INT8 + 2 Blackwell FP8/FP4 + 2 CDNA4 FP8/FP4).
+/// Exhaustively checks the 5-SKU x 4-alphabet Ozaki II admission matrix; returns exact admitted
+/// count (`9`: 5 INT8 + 2 Blackwell FP8/FP4 + 2 CDNA4 FP8/FP4).
 gpu_verify_sku_matrix_count() -> int = loop {
     initial sku = 1;
     initial admitted = 0;
@@ -264,8 +259,8 @@ local gv_wave_offsets_valid(vals_len: int, wave_offsets: [int]) -> bool =
         }.ok
     };
 
-// Executes identical floating-point tensor waves across `1`, `2`, `4`, and `8`
-// devices and verifies bit-identical IEEE-754 `f64` bit representation.
+/// Executes identical floating-point tensor waves across `1`, `2`, `4`, and `8` devices and verifies
+/// bit-identical IEEE-754 `f64` bit representation; fails closed with `#partitionDivergence`.
 gpu_verify_cross_device_f64_parity(
     vals: [f64],
     wave_offsets: [int],

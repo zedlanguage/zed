@@ -1,13 +1,9 @@
-// Vendor-abstracted asynchronous GPU `PipelineBackend` (`R9-02b/mlir-llvm`,
-// `design/05-04 §4.3`):
-// Lowers declarative SDF producer-consumer streams, generational stencils, and
-// hierarchical tiled pipelines without exposing imperative GPU threads or raw
-// barriers in surface Zed:
-//   - CUDA (`10`): Hopper/Blackwell `mbarrier` with warp-suspend wait ticks
-//   - ROCm (`11`): AMD CDNA atomic ring counter + `amdgpu.lds_barrier`
-//   - Metal (`12`): Apple MSL `threadgroup_barrier(mem_flags::mem_threadgroup)`
-//   - Vulkan/SPIR-V (`13`): `gpu.barrier` / `spirv.ControlBarrier` Workgroup AcquireRelease
+// `zed::backend::mlir_llvm::pipeline` (`zed/backend/mlir_llvm/pipeline.zed`, `PortCaps = []`).
+// Vendor-abstracted asynchronous GPU `PipelineBackend` lowering SDF producer-consumer streams
+// to CUDA Hopper/Blackwell `mbarrier`, ROCm CDNA atomic ring + `lds_barrier`, Metal
+// `threadgroup_barrier`, or Vulkan/SPIR-V `ControlBarrier` with deadlock-freedom verification.
 
+/// Verified asynchronous GPU pipeline schedule and shared-memory ring allocation plan.
 struct GpuPipelinePlan {
     target_id: int = 10,
     backend_kind: int = 1,
@@ -76,8 +72,8 @@ local pipe_int_to_str(val: int) -> Utf8String {
     }
 }
 
-// Maps GPU target (`10..=13`) to `PipelineBackend` mechanism tag (`1..=4`);
-// fails closed with `#targetBlocker` on non-GPU targets (no silent fallback).
+/// Map GPU target (`10..=13`) to `PipelineBackend` mechanism tag (`1..=4`);
+/// fails closed with `#targetBlocker` on non-GPU targets (no silent fallback).
 pipeline_backend_kind(target_id: int) -> int | #targetBlocker {
     if target_id == 10 {
         1
@@ -92,8 +88,8 @@ pipeline_backend_kind(target_id: int) -> int | #targetBlocker {
     }
 }
 
-// Solves and certifies a deadlock-free SDF asynchronous GPU pipeline schedule.
-// Fails closed with `#targetBlocker` (non-GPU) or `#pipelineRejected` (deadlock/capacity/rate/ticks).
+/// Solve and certify a deadlock-free SDF asynchronous GPU pipeline schedule.
+/// Fails closed with `#targetBlocker` (non-GPU) or `#pipelineRejected` (deadlock/capacity/rate).
 pipeline_verify_and_plan(
     target_id: int,
     stages: int,
@@ -128,8 +124,8 @@ pipeline_verify_and_plan(
         local total_smem = ring_depth * tile_bytes;
         // Deadlock freedom by construction:
         // 1. Producer firing cannot overflow ring while consumer holds initial delay tokens.
-        // 2. Buffer capacity `ring_depth >= prod_rate + cons_rate` (or prefilled `init_tokens >= cons_rate`
-        //    with headroom `ring_depth >= init_tokens + prod_rate`) guarantees live firing!
+        // 2. Buffer capacity `ring_depth >= prod_rate + cons_rate` (or prefilled `init_tokens`
+        //    with `ring_depth >= init_tokens + prod_rate`) guarantees live firing.
         local capacity_live = (ring_depth >= prod_rate + cons_rate && init_tokens <= ring_depth - prod_rate)
             || (init_tokens >= cons_rate && ring_depth >= init_tokens + prod_rate);
         if total_smem > cap || !capacity_live {
@@ -169,7 +165,7 @@ pipeline_verify_and_plan(
     }
 }
 
-// Emits deterministic textual MLIR GPU `PipelineBackend` schedule for CUDA / ROCm / Metal / SPIR-V.
+/// Emit deterministic textual MLIR GPU `PipelineBackend` schedule for CUDA/ROCm/Metal/SPIR-V.
 pipeline_emit_mlir_schedule(plan: GpuPipelinePlan) -> Utf8String | #targetBlocker {
     local r_str = pipe_int_to_str(plan.ring_depth);
     local b_str = pipe_int_to_str(plan.smem_total_bytes);

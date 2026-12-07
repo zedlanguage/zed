@@ -1,13 +1,13 @@
-// Canonical hardware synthesis benchmark and verification circuits
-// (`zed/backend/hdl/circuits.zed`):
+// `zed::backend::hdl::circuits` (`zed/backend/hdl/circuits.zed`, `PortCaps = []`).
+// Canonical hardware synthesis verification and PMU benchmark circuits:
 // 1. Pure combinational 4-tap FIR / ALU DAG with 3-input MUX
 // 2. Valid Delta(C) == 1 registered IIR feedback accumulator
 // 3. Invalid Delta(C) == 0 combinational loop (for fail-closed rejection)
 // 4. 2D Tier-2/3 TraceOrderCert wavefront systolic stencil pipeline
 // 5. Parameterized O(N) pipelined ALU chain for 1x -> 8x PMU scaling.
 
-// Canonical Circuit 1: pure combinational 4-tap FIR / ALU DAG (16-bit datapath + 1-bit MUX sel).
-// Inputs: 0=x0, 1=x1, 2=x2, 3=x3, 4=sel; Output: 12 = sel ? (((x0+x1)<<1) + x2*3) : (x0^x3).
+/// Canonical Circuit 1: pure combinational 4-tap FIR / ALU DAG (16-bit datapath + 1-bit MUX sel).
+/// Inputs: 0=x0, 1=x1, 2=x2, 3=x3, 4=sel; Output: 12 = sel ? (((x0+x1)<<1) + x2*3) : (x0^x3).
 hdl_build_fir_alu_dag() -> HdlGraph = HdlGraph(
     num_nodes: 13,
     node_op: [0, 0, 0, 0, 0, 1, 2, 8, 4, 2, 7, 10, 12],
@@ -19,8 +19,8 @@ hdl_build_fir_alu_dag() -> HdlGraph = HdlGraph(
     edge_delay: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
 );
 
-// Canonical Circuit 2: valid Delta(C) == 1 registered IIR feedback accumulator (16-bit).
-// acc_next = (acc + in_0) ^ (acc >> 1); reg(acc) resets to 0; out_0 = acc.
+/// Canonical Circuit 2: valid Delta(C) == 1 registered IIR feedback accumulator (16-bit).
+/// `acc_next = (acc + in_0) ^ (acc >> 1)`; `reg(acc)` resets to 0; `out_0 = acc`.
 hdl_build_iir_feedback() -> HdlGraph = HdlGraph(
     num_nodes: 6,
     node_op: [0, 11, 2, 9, 7, 12],
@@ -32,7 +32,7 @@ hdl_build_iir_feedback() -> HdlGraph = HdlGraph(
     edge_delay: [0, 0, 0, 0, 0, 1, 0],
 );
 
-// Canonical Circuit 3: INVALID Delta(C) == 0 combinational loop (nodes 2 -> 3 -> 4 -> 2).
+/// Canonical Circuit 3: invalid Delta(C) == 0 combinational loop (nodes 2 -> 3 -> 4 -> 2).
 hdl_build_comb_loop() -> HdlGraph = HdlGraph(
     num_nodes: 6,
     node_op: [0, 1, 2, 7, 2, 12],
@@ -44,8 +44,8 @@ hdl_build_comb_loop() -> HdlGraph = HdlGraph(
     edge_delay: [0, 0, 0, 0, 0, 0, 0],
 );
 
-// Canonical Circuit 4: lower a verified 2D Tier-2/3 `TraceOrderCert` wavefront hyperplane
-// (`w`, deps `[(1,0),(0,1)]`, `ii`) into a 2-PE clocked systolic stencil with SDF FIFOs.
+/// Canonical Circuit 4: lower a verified 2D Tier-2/3 `TraceOrderCert` wavefront hyperplane
+/// (`normal`, deps `[(1,0),(0,1)]`, `ii`) into a 2-PE clocked systolic stencil with SDF FIFOs.
 hdl_build_systolic_stencil_2d(
     target_id: int,
     normal: [int],
@@ -74,7 +74,8 @@ hdl_build_systolic_stencil_2d(
         },
     };
 
-// Canonical Circuit 5: parameterized O(N) pipelined ALU chain for 1x -> 8x scaling.
+/// Canonical Circuit 5: parameterized O(N) pipelined ALU chain for 1x -> 8x scaling.
+/// Inserts a synchronous REG every 4th op to keep combinational depth bounded.
 hdl_build_linear_chain(n_ops: int) -> HdlGraph = {
     local k = if n_ops < 2 { 2 } else { n_ops };
     local built = loop {

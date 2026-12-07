@@ -1,11 +1,7 @@
-// Self-hosted pure-Zed AArch64 (ARMv8.4-A) 4-byte machine-word interval-set emitter
-// (`zed/backend/arm64/interval_set.zed`, `R9-04b/interval-sets-selfhost`):
-// 1. 64-bit single-word bitmask (`SUB + CMP + B.HS + LSR + AND`)
-// 2. Branchless inline linear unsigned subtraction (`SUB + CMP + CSET LS + ORR`)
-// 3. PC-relative `.rodata` compact bitset (`ADR + LSR #3 + LDRB + AND #7 + LSR + AND #1`)
-// 4. Dense-prefix `.rodata` bitset + sparse-tail hybrid (`text_escape_needed`)
-// 5. Strictly iterative balanced `O(log K)` binary-search tree (`CMP + B.LT + CMP + B.LE + B`)
-// 6. `@cryptosafe` `MSR DIT, #1` + zero-branch, zero-`.rodata`, zero-shift CT + `EOR` wipe + `MSR DIT, #0`
+// `zed::backend::arm64::interval_set` (`zed/backend/arm64/interval_set.zed`, `PortCaps = []`).
+// ARMv8.4-A 4-byte machine-word interval-set emitters: 64-bit bitmask, branchless unsigned-sub linear,
+// PC-relative `ADR+LDRB` `.rodata` bitset, dense-prefix hybrid, iterative O(log K) bsearch, and
+// `@cryptosafe` `MSR DIT` + zero-branch/zero-`.rodata`/zero-shift CT with `EOR` scratch wipe.
 
 local a64i_max() -> int = 9223372036854775807;
 local a64i_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
@@ -160,6 +156,8 @@ local a64i_emit_linear_to_x9(buf: [int], ivs: [int]) -> [int] = {
 
 // --- 1. Single-Word 64-Bit Bitmask Emitter ---
 
+/// Emits an AArch64 64-bit bitmask check over `[base, base + 63]` (`SUB/CMP/B.HS/LSRV/AND`);
+/// returns `[]` fail-closed on out-of-range mask halves or `expected_tag < -1`.
 arm64_emit_is_bitmask64_fn(
     base: int,
     mask_lo: int,
@@ -187,6 +185,8 @@ arm64_emit_is_bitmask64_fn(
 
 // --- 2. Branchless Linear Unsigned-Subtraction Emitter (`K <= 4`) ---
 
+/// Emits branchless AArch64 linear unsigned-subtraction checks (`SUB/CMP/CSET LS/ORR`) over sorted
+/// disjoint `ivs`; returns `[]` fail-closed on malformed intervals or `expected_tag < -1`.
 arm64_emit_is_linear_fn(ivs: [int], negated: bool, expected_tag: int) -> [int] =
     if expected_tag < -1 || !a64i_valid_ivs(ivs) {
         []
@@ -247,6 +247,8 @@ local a64i_emit_rodata_bitset_core(
     a64i_pad4(b13)
 };
 
+/// Emits a PC-relative `ADR + LDRB` `.rodata` bitset lookup (`span <= 4096`, 4-byte padded);
+/// returns `[]` fail-closed on invalid bytes/span or `expected_tag < -1`.
 arm64_emit_is_rodata_bitset_fn(
     base: int,
     span: int,
@@ -263,6 +265,8 @@ arm64_emit_is_rodata_bitset_fn(
 
 // --- 4. Dense-Prefix `.rodata` Bitset + Sparse-Tail Hybrid (`text_escape_needed`) ---
 
+/// Emits a dense-prefix `.rodata` bitset (`x <= split_hi`) with branchless linear fallback on
+/// `tail_ivs` (`x > split_hi`); returns `[]` fail-closed on malformed prefix or tail inputs.
 arm64_emit_is_dense_prefix_hybrid_fn(
     p_base: int,
     p_span: int,
@@ -295,6 +299,8 @@ local a64i_pop(xs: [int], d: int) -> ([int], int) = {
     xs.pop() else #empty -> (emp, d)
 };
 
+/// Emits a strictly iterative balanced O(log K) AArch64 binary-search tree (`CMP/B.LT/B.LE/B`)
+/// over canonical disjoint `ivs`; returns `[]` fail-closed on empty/malformed intervals.
 arm64_emit_is_bsearch_fn(ivs: [int], negated: bool, expected_tag: int) -> [int] =
     if expected_tag < -1 || ivs.len < 2 || !a64i_valid_ivs(ivs) {
         []
@@ -381,6 +387,8 @@ arm64_emit_is_bsearch_fn(ivs: [int], negated: bool, expected_tag: int) -> [int] 
 
 // --- 6. `@cryptosafe` `MSR DIT` + Zero-Branch, Zero-`.rodata`, Zero-Shift CT Emitter ---
 
+/// Emits a `@cryptosafe` AArch64 check bracketed by `MSR DIT, #1`..`#0` with zero branches, zero
+/// `.rodata` loads, zero secret-dependent shifts, `CSEL` output select, and `EOR` wipe of `x9..x15`.
 arm64_emit_is_cryptosafe_fn(ivs: [int], negated: bool, expected_tag: int) -> [int] =
     if expected_tag < -1 || !a64i_valid_ivs(ivs) {
         []

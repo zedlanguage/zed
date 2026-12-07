@@ -1,11 +1,6 @@
-// Debug-only `--debug-nan-origin` numerical stage provenance tracker
-// (`zed/backend/gpu_verify/nan_provenance.zed`, `design/04-05 §§3, 5, 8`):
-// - Pinpoints the EXACT first originating stage `(stage_id, op_kind, lane_id,
-//   a_bits, b_bits)` introducing `NaN` or `±Inf` across GPU/distributed tensor
-//   pipelines (`0.0 / 0.0`, `inf - inf`, `sqrt(-1.0)`, `fp8_e4m3fnuz 0x80`, etc.)
-// - Exact IEEE-754 `f64 -> u64` bit conversion matching `f64::to_bits()`
-// - Bit-identical IEEE-754 output & zero allocation (`0 -> 0 B` `ExpectZero`)
-//   when `--debug-nan-origin` is disabled
+// `zed::backend::gpu_verify::nan_provenance` (`zed/backend/gpu_verify/nan_provenance.zed`, `PortCaps = []`).
+// Debug-only `--debug-nan-origin` provenance tracker pinpointing the exact first originating stage of
+// `NaN`/`±Inf`, with exact IEEE-754 `f64::to_bits()` serialization and zero-alloc disabled bypass.
 
 // --- Exact IEEE-754 `f64` Classification & Bit Serialization ---
 
@@ -43,8 +38,8 @@ local np_pow2_f64(exp: int) -> f64 = loop {
     v' = v * step.fac;
 }.v;
 
-// Exact pure-Zed IEEE-754 `f64 -> u64` bits matching Rust `f64::to_bits()` bit-for-bit
-// (including `-0.0`, `+0.0`, `+Inf`, `-Inf`, canonical quiet `NaN`, normals, and subnormals).
+/// Exact pure-Zed IEEE-754 `f64 -> u64` bit serialization matching `f64::to_bits()` bit-for-bit
+/// (including `±0.0`, `±Inf`, canonical quiet `NaN`, normals, and subnormals).
 nan_f64_to_ieee_bits(x: f64) -> int =
     if x != x {
         9221120237041090560
@@ -246,12 +241,8 @@ nan_eval_stage_ieee(prev: f64, st: NanStage) -> f64 =
         0.0 / 0.0
     };
 
-// Runs a multi-stage GPU/distributed numerical pipeline.
-// When `debug_nan_origin == false`, skips provenance bit-capture completely
-// while producing bit-identical IEEE-754 `f64` output.
-// When `debug_nan_origin == true`, captures the EXACT first stage introducing
-// a non-finite (`NaN` / `+Inf` / `-Inf`) value without overwriting on later
-// propagation stages.
+/// Runs a multi-stage numerical pipeline: skips provenance capture with bit-identical IEEE output when
+/// `debug_nan_origin` is false, or latches the first stage introducing `NaN`/`±Inf` when true.
 nan_run_pipeline(stages: [NanStage], debug_nan_origin: bool) -> (f64, NanOriginRecord) =
     if !debug_nan_origin {
         local val = loop {
@@ -305,9 +296,8 @@ nan_run_pipeline(stages: [NanStage], debug_nan_origin: bool) -> (f64, NanOriginR
 
 // --- Scaling Drivers (O(N) Provenance Scan & O(1) Disabled Zero-Alloc Bypass) ---
 
-// O(N) scaling driver: constructs an `n`-stage GPU pipeline whose final active
-// stage triggers a `NaN` (`0.0 / 0.0`, `inf - inf`, `sqrt(-1.0)`, or `fp8_e4m3fnuz 0x80`)
-// followed by propagation, and verifies exact first-origin capture.
+/// O(N) scaling driver running an `n`-stage pipeline whose penultimate stage triggers a `NaN`
+/// (`0/0`, `inf-inf`, `sqrt(-1)`, or `fp8_e4m3fnuz 0x80`) and verifying exact first-origin capture.
 nan_bench_provenance_scan(n: int) -> int =
     if n < 4 {
         -1
@@ -359,9 +349,7 @@ local np_disabled_kernel_step(rem: int, acc: f64) -> f64 =
         np_disabled_kernel_step(rem - 1, acc * 0.5 + 1.25)
     };
 
-// O(1) zero-allocation disabled `--debug-nan-origin` bypass: executes fixed-work
-// IEEE-754 evaluation with `0 -> 0 B` heap allocations regardless of pipeline
-// registry size `n` (`1,024 -> 8,192`).
+/// O(1) zero-allocation disabled `--debug-nan-origin` bypass (`0 -> 0 B` heap allocs across `n`).
 nan_bench_disabled_bypass_o1(n: int) -> int = {
     local debug_nan_origin = false;
     if debug_nan_origin || n < 1 {

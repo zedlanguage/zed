@@ -1,13 +1,6 @@
-// Exhaustive quantization, fixed-point, and CDNA3 FP8 FNUZ carrier catalog &
-// bit-exact codecs (`R9-02b/approx-quant`, `design/04-05 §§5-6`, matching
-// `crates/zed-types/src/quant/elem.rs` 1-to-1).
-//
-// Carrier IDs `0..=16` match `zed_types::quant::QuantElem` discriminants 1-to-1:
-//   0=I1, 1=T1_58, 2=I2, 3=U2, 4=I4, 5=U4, 6=I8, 7=U8,
-//   8=Fp4E2M1, 9=Fp6E2M3, 10=Fp6E3M2, 11=Fp8E4M3, 12=Fp8E5M2,
-//   13=Fp8E4M3Fnuz, 14=Fp8E5M2Fnuz, 15=Fp8E3M4, 16=E8M0.
-// Extended compute carriers: 17=Fp16, 18=Bf16, 19=Fixed.
-// NanEncoding: 0=None, 1=AllOnesPayload, 2=IeeeExpAllOnes, 3=NegativeZero0x80, 4=ScaleAllOnes0xFF.
+// `zed::backend::approx_quant::formats` (`zed/backend/approx_quant/formats.zed`, `PortCaps = []`).
+// Quantization, fixed-point, and CDNA3 FP8 FNUZ carrier catalog (`0..=19`) and bit-exact codecs:
+// `0..=16` match `QuantElem` (`I1..E8M0`), `17=Fp16, 18=Bf16, 19=Fixed`; `NanEncoding` `0..=4`.
 
 qfmt_count() -> int = 20;
 
@@ -80,12 +73,12 @@ qfmt_nan_encoding(elem: int) -> int | #unknownFormat {
     else { 4 }
 }
 
-// Strict CDNA3 non-aliasing: `#fp8_e4m3fnuz` (13) NEVER aliases `#fp8_e4m3` (11),
-// and `#fp8_e5m2fnuz` (14) NEVER aliases `#fp8_e5m2` (12).
+/// Strict CDNA3 non-aliasing: `#fp8_e4m3fnuz` (13) never aliases `#fp8_e4m3` (11), and
+/// `#fp8_e5m2fnuz` (14) never aliases `#fp8_e5m2` (12).
 qfmt_aliasing_compatible(a: int, b: int) -> bool =
     a >= 0 && a <= 19 && a == b;
 
-// Precision-lattice, storageOnly, and `@cryptosafe` admission policy (`design/04-05 §§3, 6.2`).
+/// Enforces explicit opt-in, storage-only carrier rules, and `@cryptosafe` isolation (`Fixed` only).
 qfmt_check_policy(
     elem: int,
     explicit_opt_in: bool,
@@ -323,7 +316,7 @@ fp4_e2m1_decode_f64(code: int) -> f64 | #invalidCode {
     }
 }
 
-// Ties-to-even nearest quantization onto FP4 E2M1 `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`.
+/// Ties-to-even nearest quantization onto FP4 E2M1 `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`.
 fp4_e2m1_encode_f64(x: f64) -> int {
     if x != x {
         0
@@ -342,7 +335,7 @@ fp4_e2m1_encode_f64(x: f64) -> int {
     }
 }
 
-// Exact integer pack/unpack for `#i1`, `#t1_58`, `#i2`, `#i4`, `#i8`.
+/// Exact symmetric integer saturation for `#i1` (0), `#t1_58` (1), `#i2` (2), `#i4` (4), `#i8` (6).
 qfmt_quant_int_sym(x: int, elem: int) -> int | #unknownFormat {
     if elem == 0 { if x < 0 { -1 } else { 1 } }
     else if elem == 1 { if x < 0 { -1 } else if x > 0 { 1 } else { 0 } }
@@ -352,8 +345,8 @@ qfmt_quant_int_sym(x: int, elem: int) -> int | #unknownFormat {
     else { #unknownFormat }
 }
 
-// Exact `Fixed(m, n)` unbiased ties-to-even quantization of rational `num / 2^shift` with
-// static overflow checking against `[-2^(m+n-1), 2^(m+n-1) - 1]`.
+/// Exact `Fixed(m, n)` unbiased ties-to-even quantization of rational `num / 2^shift_r` with
+/// overflow checking against `[-2^(m+n-1), 2^(m+n-1) - 1]`.
 fixed_quantize_ties_even(
     num: int,
     shift_r: int,
@@ -401,9 +394,8 @@ fixed_quantize_ties_even(
     }
 }
 
-// Deterministic seeded stochastic rounding (`rounding: #stochastic(seed:)`, `design/04-05 §6.2`):
-// requires explicit `seed >= 0`, mixes `(seed, keypath_idx)` via deterministic 32-bit LCG/Feistel
-// bijective mix so parallel/GPU evaluation is strictly order-independent and bit-exact.
+/// Deterministic seeded stochastic rounding (`seed >= 0`, `keypath_idx >= 0`) using a bijective LCG
+/// mix so parallel/GPU evaluation is strictly order-independent and bit-exact.
 qfmt_stochastic_round_i8(x: f64, seed: int, keypath_idx: int) -> int | #seedRequired {
     if seed < 0 || keypath_idx < 0 || x != x {
         #seedRequired
@@ -427,7 +419,7 @@ qfmt_stochastic_round_i8(x: f64, seed: int, keypath_idx: int) -> int | #seedRequ
     }
 }
 
-// Constant-time O(1) zero-allocation format descriptor & policy lookup for PMU scaling (`ExpectZero`).
+/// O(1) zero-allocation format descriptor & policy lookup for PMU scaling (`ExpectZero`).
 formats_bench_o1_lookup(n: int) -> int {
     local base = if n < 0 { -n } else { n };
     local elem = base mod 20;

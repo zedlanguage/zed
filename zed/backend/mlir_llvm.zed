@@ -1,12 +1,8 @@
-// MLIR optimizing backend and GPU dialect lowering in pure Zed
-// (`zed/backend/mlir_llvm.zed`, `design/05-04 §§3-6`).
-//
-// Emits typed SSA textual MLIR (`func`, `arith`, `scf`, `linalg`, `memref`,
-// `gpu`, `nvgpu`, `amdgpu`) using O(N) balanced rope join:
-//   1. Strict SSA type checking (`0=void, 1=i64, 2=f64`) across all operands (incl. 3-op aux)
-//   2. Strict IEEE-754 default (zero fast-math unless explicit `@approx`)
-//   3. Metal (`12`) strict `f64` blocked (`#targetBlocker`); `@approx` lowers via Ozaki II
-//   4. `@cryptosafe` isolation restricted to §6.3 targets `{1..=6, 8}`
+// `zed::backend::mlir_llvm` (`zed/backend/mlir_llvm.zed`, `PortCaps = []`).
+// MLIR optimizing backend and GPU dialect lowering emitting typed SSA textual MLIR
+// (`func`, `arith`, `scf`, `linalg`, `memref`, `gpu`, `nvgpu`, `amdgpu`) via O(N) balanced join.
+// Enforces strict SSA operand/result typing, strict IEEE-754 default (no fast-math unless
+// `@approx`), Metal strict-f64 blocking (Ozaki II under `@approx`), and `@cryptosafe` targets.
 //
 // ZIR opcodes:
 //   1=ConstInt(i64), 2=ConstF64(f64), 3=AddI, 4=SubI, 5=MulI, 6=DivI, 7=AddF,
@@ -100,8 +96,8 @@ local mlir_target_triple_str(tid: int) -> Utf8String =
     else if tid == 12 { "air64-apple-metal" }
     else { "spirv64-unknown-vulkan" };
 
-// Validates SSA types (`i64` vs `f64` vs `void`), 3-operand aux typing, i64 literal bounds,
-// Metal strict-f64 blocking, target legality, and `@cryptosafe` constant-time invariants.
+/// Validate SSA types (`i64` vs `f64` vs `void`), 3-operand aux typing, i64 literal bounds,
+/// Metal strict-f64 blocking, target legality, and `@cryptosafe` constant-time invariants.
 mlir_validate_zir_ops(
     target_id: int,
     approx_mode: bool,
@@ -255,8 +251,8 @@ local mlir_func_decls(ind: Utf8String, target_id: int) -> Utf8String {
     }
 }
 
-// Emits typed SSA textual MLIR (`func`/`arith`/`scf`/`linalg`/`gpu`/`memref`) with
-// complete declarations, preamble constants, and defined matrix/buffer parameters.
+/// Emit typed SSA textual MLIR (`func`/`arith`/`scf`/`linalg`/`gpu`/`memref`) with
+/// complete declarations, preamble constants, and defined matrix/buffer parameters.
 mlir_emit_module_text(
     target_id: int,
     approx_mode: bool,
@@ -316,7 +312,7 @@ mlir_emit_module_text(
     }
 }
 
-// Deterministic rolling integrity digest over validated lowered ops + target + flags.
+/// Deterministic rolling integrity digest over validated lowered ops, target, and flags.
 mlir_lower_digest(
     target_id: int,
     approx_mode: bool,
@@ -345,7 +341,7 @@ mlir_lower_digest(
     }
 }
 
-// Linear O(N) real textual MLIR IR emission benchmark (`MustAllocate`, balanced rope join).
+/// Linear O(N) textual MLIR IR emission benchmark (`MustAllocate`, balanced rope join).
 mlir_bench_emit_text_linear(n: int) -> Utf8String {
     local built = loop i {
         while i < n;
@@ -368,7 +364,7 @@ mlir_bench_emit_text_linear(n: int) -> Utf8String {
         else #targetBlocker -> ""
 }
 
-// Standalone deterministic self-check exercising strict IEEE, @cryptosafe, and MCU target blocker.
+/// Standalone deterministic self-check exercising strict IEEE, `@cryptosafe`, and MCU blocker.
 mlir_llvm_self_check() -> int {
     local d_strict = mlir_lower_digest(2, false, false, [2, 2, 7, 8], [0, 0, 0, 2], [0, 0, 1, 1], [3, 4, 0, 0])
         else #loweringRejected -> -1

@@ -1,5 +1,6 @@
+// `zed::backend::mcu::layout` (`zed/backend/mcu/layout.zed`, `PortCaps = []`).
 // Static arena/BSS/stack frame-offset layout and O(V + E) Kahn topological
-// call-graph stack-depth prover in pure Zed (`R9-02a/mcu-fixed`).
+// call-graph stack-depth prover enforcing zero dynamic heap allocation and bounded stack.
 
 // --- Error Codes (aligned with `targets.zed`) ---
 lay_err_ok() -> int = 0;
@@ -17,6 +18,7 @@ slot_kind_stack_local() -> int = 3;
 slot_kind_heap_dynamic() -> int = 4;
 slot_kind_gpu_buffer() -> int = 5;
 
+/// Static memory layout summary pairing aligned BSS/frame byte totals with per-slot offsets.
 struct McuLayoutReport {
     ok: bool,
     err: int,
@@ -26,6 +28,7 @@ struct McuLayoutReport {
     offsets: Vec(int),
 }
 
+/// Call-graph stack-depth proof outcome (`visited_funcs < n_fn` iff a recursion cycle exists).
 struct McuStackReport {
     ok: bool,
     err: int,
@@ -54,7 +57,8 @@ local lay_align_up(val: int, align: int) -> int =
     };
 
 // --- 1. O(N) Static Arena / BSS / Stack Frame-Offset Allocator ---
-// Input `slots_bs`: 4 bytes per slot = [kind, size_lo, size_hi, align_pow2].
+/// Pack static BSS/arena/stack slots (`slots_bs`: 4 bytes/slot = `[kind, size_lo, size_hi, align_p2]`).
+/// Rejects dynamic heap and GPU buffer slots fail-closed; aligns BSS to 4 B and stack frames to 8 B.
 mcu_layout_static_slots(slots_bs: Bytes) -> McuLayoutReport =
     if (slots_bs.len mod 4) != 0 {
         McuLayoutReport(ok: false, err: lay_err_invalid_encoding(), bss_bytes: 0, frame_bytes: 0, slot_count: 0, offsets: [])
@@ -117,8 +121,9 @@ mcu_layout_static_slots(slots_bs: Bytes) -> McuLayoutReport =
     };
 
 // --- 2. O(V + E) Kahn Topological Call-Graph Stack-Depth Prover ---
-// Input `edges_bs`: 2 bytes per directed call edge [caller, callee].
-// Rejects self-recursion, mutual recursion, any cycle, negative frames, or peak > max_stack.
+/// Prove acyclic call graph and exact peak stack bytes <= `max_stack` in O(V + E) time.
+/// Input `edges_bs`: 2 bytes per directed call edge `[caller, callee]`; peels leaf callees
+/// (`out_deg == 0`) upward through reverse CSR to compute peak depth and reject any cycle.
 mcu_check_call_stack_depth(frames: Vec(int), edges_bs: Bytes, max_stack: int) -> McuStackReport = {
     local n_fn = frames.len;
     if n_fn == 0 {

@@ -1,6 +1,7 @@
+// `zed::backend::hdl::graph` (`zed/backend/hdl/graph.zed`, `PortCaps = []`).
 // Static-shape hardware netlist IR, fail-closed structural validation, and
 // strictly iterative O(V + E) combinational-loop (Delta(C) == 0) detector with
-// exact cycle witness extraction (`zed/backend/hdl/graph.zed`).
+// exact cycle witness extraction.
 
 HDL_OP_INPUT() -> int = 0;
 HDL_OP_CONST() -> int = 1;
@@ -36,7 +37,7 @@ hdl_set_i(xs: [int], i: int, v: int) -> [int] =
         xs
     };
 
-// Combinational logic depth cost per hardware operator.
+/// Combinational logic depth cost per hardware operator (`MUL` = 2, ALU/MUX/CMP = 1, I/O/REG = 0).
 hdl_op_logic_depth(op: int) -> int | #invalidOp =
     if op == 0 || op == 1 || op == 11 || op == 12 {
         0
@@ -48,7 +49,7 @@ hdl_op_logic_depth(op: int) -> int | #invalidOp =
         #invalidOp
     };
 
-// Required incoming operand count for each hardware operator.
+/// Required incoming operand count for each hardware operator (`0..=3`).
 hdl_op_arity(op: int) -> int | #invalidOp =
     if op == 0 || op == 1 {
         0
@@ -62,6 +63,8 @@ hdl_op_arity(op: int) -> int | #invalidOp =
         #invalidOp
     };
 
+/// Structure-of-arrays hardware netlist with per-node opcode/width/param and directed edges
+/// carrying operand slot (`0..=2`) and explicit register delay `edge_delay`.
 struct HdlGraph {
     num_nodes: int,
     node_op: [int],
@@ -73,9 +76,9 @@ struct HdlGraph {
     edge_delay: [int],
 }
 
-// Effective clock-cycle register delay Delta(e) on edge `e`:
-// an explicit positive delay or an edge feeding a synchronous D-flip-flop (REG)
-// carries Delta(e) >= 1; zero-delay combinational wires carry Delta(e) == 0.
+/// Effective clock-cycle register delay Delta(e) on edge `e`:
+/// an explicit positive delay or an edge feeding a synchronous D-flip-flop (REG)
+/// carries Delta(e) >= 1; zero-delay combinational wires carry Delta(e) == 0.
 hdl_edge_clock_delay(g: HdlGraph, e: int) -> int = {
     local d = hdl_get_i(g.edge_delay, e, 0);
     if d > 0 {
@@ -191,10 +194,11 @@ local hdl_graph_validate_impl(g: HdlGraph, cfg: [int]) -> int = {
     }
 };
 
+/// Numeric validator returning `0` on success or `1..=11` for structured graph errors.
 hdl_graph_validate_code(g: HdlGraph, target_id: int) -> int =
     hdl_graph_validate_impl(g, [target_id]);
 
-// Shared graph error-code to fail-closed atom mapper (1..=11).
+/// Shared graph error-code to fail-closed atom mapper (`1..=11`).
 hdl_graph_err_atom(code: int) ->
     #invalidHdlTarget
     | #malformedGraph
@@ -220,7 +224,8 @@ hdl_graph_err_atom(code: int) ->
     _ -> #widthMismatch,
 };
 
-// Fail-closed O(V + E) structural, bit-width, FIFO-bound, and slot-arity validator.
+/// Fail-closed O(V + E) structural, bit-width, FIFO-bound, and slot-arity validator.
+/// Returns `g.num_nodes` when valid, or the first failing structural error atom.
 hdl_graph_validate(
     g: HdlGraph,
     target_id: int,
@@ -240,8 +245,8 @@ hdl_graph_validate(
     if code == 0 { g.num_nodes } else { hdl_graph_err_atom(code) }
 };
 
-// Shared O(V + E) zero-delay CSR builder (`from_arr[e] -> to_arr[e]` for `delays[e] == 0`),
-// reused for both forward Kahn adjacency and incoming pipeline-depth CSR!
+/// Compressed Sparse Row (CSR) adjacency over zero-delay edges (`delays[e] == 0`),
+/// reused for both forward Kahn topological sorting and incoming pipeline-depth DP.
 struct HdlZeroCsr {
     row_ptr: [int],
     cols: [int],
@@ -299,7 +304,7 @@ local hdl_build_zero_csr_impl(
 hdl_build_zero_csr(n: int, from_arr: [int], to_arr: [int], delays: [int]) -> HdlZeroCsr =
     hdl_build_zero_csr_impl(from_arr, to_arr, delays, [n]);
 
-// Shared O(V + E) CSR + Kahn topological peel over zero-delay edges (`delays[e] == 0`).
+/// Result of an O(V + E) Kahn topological peel over zero-delay edges (`visited < n` iff cyclic).
 struct HdlKahnResult {
     topo: [int],
     visited: int,
@@ -349,7 +354,7 @@ local hdl_kahn_zero_delay_impl(
 hdl_kahn_zero_delay(n: int, edge_src: [int], edge_dst: [int], delays: [int]) -> HdlKahnResult =
     hdl_kahn_zero_delay_impl(edge_src, edge_dst, delays, [n]);
 
-// Build effective clock-delay vector Delta(e) across all edges in O(E).
+/// Build effective clock-delay vector Delta(e) across all edges in O(E).
 hdl_compute_edge_delays(g: HdlGraph) -> [int] = loop {
     initial e = 0;
     initial out = [];
@@ -358,15 +363,15 @@ hdl_compute_edge_delays(g: HdlGraph) -> [int] = loop {
     e' = e + 1;
 }.out;
 
-// Strictly iterative O(V + E) combinational-loop check returning exact topological order
-// or fail-closed `#combinationalLoopRejected` when any Delta(C) == 0 cycle exists.
+/// Strictly iterative O(V + E) combinational-loop check returning exact topological order
+/// or fail-closed `#combinationalLoopRejected` when any Delta(C) == 0 cycle exists.
 hdl_comb_topo_order(g: HdlGraph) -> [int] | #combinationalLoopRejected = {
     local kr = hdl_kahn_zero_delay(g.num_nodes, g.edge_src, g.edge_dst, hdl_compute_edge_delays(g));
     if kr.visited < g.num_nodes { #combinationalLoopRejected } else { kr.topo }
 };
 
-// Strictly iterative O(V + E) exact directed cycle witness `[c_0, c_1, ..., c_k, c_0]`
-// where every edge `(c_i -> c_{i+1})` has `Delta == 0`.
+/// Strictly iterative O(V + E) exact directed cycle witness `[c_0, c_1, ..., c_k, c_0]`
+/// where every edge `(c_i -> c_{i+1})` has `Delta == 0`, or `#acyclic` when loop-free.
 hdl_find_comb_cycle_witness(g: HdlGraph) -> [int] | #acyclic = {
     local n = g.num_nodes;
     local delays = hdl_compute_edge_delays(g);
@@ -388,6 +393,8 @@ hdl_find_comb_cycle_witness(g: HdlGraph) -> [int] | #acyclic = {
             start' = if keep && start < 0 { t } else { start };
             e' = e + 1;
         };
+        // Every residual node (`rem_in_deg > 0`) has at least one zero-delay predecessor inside
+        // the residual set; walking `pr` back at most `n` steps must close a directed cycle.
         local walk = loop {
             initial cur = pr_st.start;
             initial step = 0;

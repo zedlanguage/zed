@@ -1,6 +1,6 @@
-// Canonical WebAssembly 2.0 binary codec, exact unsigned/signed LEB128,
-// section framing (IDs 0..=12), structured RVSDG Gamma/Theta lowering,
-// canonical quiet-NaN normalization, and @cryptosafe constant-time masking.
+// `zed::backend::wasm::binary` (`zed/backend/wasm/binary.zed`, `PortCaps = []`).
+// WebAssembly 2.0 binary codec: exact unsigned/signed LEB128, section framing (IDs 0..=12), direct
+// RVSDG Gamma/Theta structured lowering, canonical quiet-NaN normalization, and `@cryptosafe` select.
 
 WASM_SEC_CUSTOM() -> int = 0;
 WASM_SEC_TYPE() -> int = 1;
@@ -156,6 +156,7 @@ wasm_bin_encode_name_bytes(name_bytes: Vec(int)) -> Vec(int) | #wasmBoundsError 
     }
 };
 
+/// Frames a WebAssembly binary section (`sec_id` in `0..=12`) with its ULEB128 payload byte length.
 wasm_bin_emit_section(sec_id: int, payload: Vec(int)) -> Vec(int) | #wasmInvalidSection | #wasmBoundsError =
     if sec_id < 0 || sec_id > 12 {
         #wasmInvalidSection
@@ -166,8 +167,8 @@ wasm_bin_emit_section(sec_id: int, payload: Vec(int)) -> Vec(int) | #wasmInvalid
         wasm_bin_append_vec(head, payload)
     };
 
-// Lower structured RVSDG Gamma node directly to Wasm `if <rt> <then> else <else> end`
-// without CFG relooping; refuses secret conditions inside @cryptosafe regions.
+/// Lowers a structured RVSDG Gamma node directly to Wasm `if <rt> <then> else <else> end`
+/// without CFG relooping; fails closed with `#cryptosafeViolation` on secret conditions.
 wasm_bin_emit_gamma_if(
     result_type: int,
     then_ops: Vec(int),
@@ -185,7 +186,8 @@ wasm_bin_emit_gamma_if(
         b3.push(WASM_OP_END())
     };
 
-// Lower structured RVSDG Theta loop directly to Wasm `block loop <body> br_if 0 end end`.
+/// Lowers a structured RVSDG Theta loop directly to Wasm `block loop <body> br_if 0 end end`;
+/// fails closed with `#cryptosafeViolation` when `is_cryptosafe && cond_is_secret`.
 wasm_bin_emit_theta_loop(
     body_ops: Vec(int),
     cond_is_secret: bool,
@@ -200,8 +202,8 @@ wasm_bin_emit_theta_loop(
         b2.push(WASM_OP_END()).push(WASM_OP_END())
     };
 
-// Branchless @cryptosafe constant-time 64-bit select using bitwise masking:
-// expects stack (a: i64, b: i64) with local `mask_local` holding 0 or -1.
+/// Emits branchless `@cryptosafe` 64-bit select `(a & mask) | (b & ~mask)` over locals where
+/// `mask_local` holds `0` or `-1`; returns `#wasmBoundsError` on invalid local indices.
 wasm_bin_emit_ct_select_i64(a_local: int, b_local: int, mask_local: int) -> Vec(int) | #wasmBoundsError =
     if a_local < 0 || a_local > WASM_MAX_U32()
         || b_local < 0 || b_local > WASM_MAX_U32()
@@ -219,8 +221,8 @@ wasm_bin_emit_ct_select_i64(a_local: int, b_local: int, mask_local: int) -> Vec(
         b6.push(WASM_OP_I64_OR())
     };
 
-// Deterministic canonical quiet-NaN normalization for IEEE f64 (0x7ff8000000000000):
-// select(canon_nan, x, x != x) -> returns canon_nan when x is NaN, else x.
+/// Emits deterministic canonical quiet-NaN normalization (`0x7ff8000000000000`) for IEEE `f64`:
+/// `select(canon_nan, x, x != x)` returns `canon_nan` iff `x` is NaN, else `x`.
 wasm_bin_emit_canon_nan_f64(val_local: int) -> Vec(int) | #wasmBoundsError =
     if val_local < 0 || val_local > WASM_MAX_U32() {
         #wasmBoundsError
@@ -233,8 +235,8 @@ wasm_bin_emit_canon_nan_f64(val_local: int) -> Vec(int) | #wasmBoundsError =
         b4.push(WASM_OP_SELECT())
     };
 
-// Emit a complete core WebAssembly module with exported `sum_to(n: i64) -> i64`
-// using structured Theta (`block`/`loop`/`br_if`) + Gamma (`if`/`else`/`end`).
+/// Emits a complete core WebAssembly module exporting `sum_to(n: i64) -> i64` built with
+/// structured Theta (`block`/`loop`/`br_if`) and Gamma (`if`/`else`/`end`).
 wasm_bin_emit_structured_sum_module() -> Vec(int) = {
     // Type section (1): 1 func type (i64) -> i64
     local type_payload = [1, 96, 1, WASM_VAL_I64(), 1, WASM_VAL_I64()];
@@ -265,7 +267,7 @@ wasm_bin_emit_structured_sum_module() -> Vec(int) = {
     wasm_bin_append_vec(m2, sec_code)
 };
 
-// O(N) linear benchmark: encode `n` i64.const + i64.add instructions with LEB128 payloads.
+/// O(N) linear benchmark encoding `n` `i64.const` + `i64.add` instructions with SLEB128 payloads.
 wasm_bin_bench_encode_stream(n: int) -> Vec(int) = {
     local w = loop t {
         initial out = [WASM_OP_I64_CONST(), 0];

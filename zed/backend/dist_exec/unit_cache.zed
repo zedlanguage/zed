@@ -1,10 +1,6 @@
-// Content-addressed local native/GPU `UnitImage` cache
-// (`zed/backend/dist_exec/unit_cache.zed`, `design/05-04 §4.4`):
-// - Keyed by `(closure_hash, target_profile_id, rt_abi_hash)` with exact 3-field
-//   structural equality inside buckets (zero hash-collision false hits)
-// - Deterministic explicit GC (`unit_cache_gc_retain`, zero heuristic LRU)
-// - Flat open-addressed O(1) zero-allocation lookup over pre-built power-of-2
-//   tables (`0 -> 0 B` `ExpectZero` on warm workers)
+// `zed::backend::dist_exec::unit_cache` (`zed/backend/dist_exec/unit_cache.zed`, `PortCaps = []`).
+// Content-addressed local `UnitImage` cache keyed by `(closure_hash, target_profile_id, rt_abi_hash)`
+// with exact 3-field bucket checks, explicit GC (`unit_cache_gc_retain`), and O(1) flat lookup tables.
 
 // --- Unboxed 42-Bit Deterministic Key Digest ---
 
@@ -99,7 +95,7 @@ unit_cache_contains(c: UnitImageCache, key: UnitCacheKey) -> bool = {
     }
 };
 
-// Exact 3-field collision-checked lookup.
+/// Exact 3-field collision-checked lookup updating hit/miss counters on `c`.
 unit_cache_lookup(c: UnitImageCache, key: UnitCacheKey) -> (UnitImageCache, UnitLookupResult) = {
     local dg = unit_cache_key_digest(key);
     match c.buckets.get(dg) {
@@ -124,8 +120,8 @@ unit_cache_lookup(c: UnitImageCache, key: UnitCacheKey) -> (UnitImageCache, Unit
     }
 };
 
-// Installs a verified compiled `UnitImage` handle; fails closed on invalid
-// target profile (`1..=14`), non-positive code size, or negative entry offset.
+/// Installs a compiled `UnitImage` handle; fails closed (`#invalidUnitImage`) on invalid target
+/// (`1..=14`), non-positive `code_bytes`, out-of-range `entry_offset`, or `grant_mask > 63`.
 unit_cache_insert(
     c: UnitImageCache,
     key: UnitCacheKey,
@@ -194,8 +190,7 @@ unit_cache_insert(
         }
     };
 
-// Deterministic explicit GC (zero heuristic LRU): retains strictly entries
-// whose `closure_hash` appears in `retain_closure_hashes`.
+/// Deterministic explicit GC (no heuristic LRU): compacts `c` strictly to `retain_closure_hashes`.
 unit_cache_gc_retain(c: UnitImageCache, retain_closure_hashes: [int]) -> UnitImageCache = {
     local keep_map = loop {
         initial i = 0;
@@ -307,8 +302,8 @@ local uc_flat_key_digest(closure_hash: int, target_profile_id: int, rt_abi_hash:
     uc_mix(h1, rt_abi_hash) + 1
 };
 
-// Builds a flat power-of-2 open-addressed `UnitImage` lookup table storing full
-// 3-field keys; fails closed with `#tableFull` if any insert exceeds 32 probes.
+/// Builds a power-of-2 open-addressed `UnitFlatTable` storing full 3-field keys; returns `#tableFull`
+/// on invalid capacity/lengths or if any insert exceeds 32 linear probes.
 unit_flat_table_build_keys(
     cap_pow2: int,
     hashes: [int],
@@ -399,7 +394,7 @@ local uc_probe_o1_step(
         }
     };
 
-// O(1) zero-allocation warm `UnitImage` lookup checking digest and all 3 key fields.
+/// O(1) zero-allocation warm `UnitImage` lookup checking digest and all 3 full key fields.
 unit_flat_table_lookup_o1(
     tbl: UnitFlatTable,
     closure_hash: int,
@@ -419,7 +414,6 @@ local uc_probe_batch_o1(tbl: UnitFlatTable, count: int, rem: int, acc: int) -> i
         uc_probe_batch_o1(tbl, count, rem - 1, acc + v)
     };
 
-// Executes 256 O(1) zero-allocation `UnitImage` lookups against a pre-built
-// table of `count` entries (`1,024 -> 8,192`, `0 -> 0 B` `ExpectZero`).
+/// Executes 256 O(1) zero-allocation `UnitImage` lookups against a pre-built table (`ExpectZero`).
 unit_cache_bench_o1_probe_tbl(tbl: UnitFlatTable, count: int) -> int =
     uc_probe_batch_o1(tbl, count, 256, 0);

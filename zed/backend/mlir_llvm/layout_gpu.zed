@@ -1,13 +1,8 @@
-// Hierarchical `ZirLayout` GPU shared-memory swizzle & MMA warp-tile distribution
-// (`R9-02b/mlir-llvm`, `design/04-05 §8.4`, `design/05-04 §4.3`, matching
-// `crates/zed-zir/src/layout/swizzle.rs`).
-//
-// Provides:
-// 1. Exact CuTe GF(2) `SwizzleSpec(bits, base, shift, width_bits)` validation & evaluation
-// 2. Fail-closed non-affine stride-step guard (`design/03-03 §3.2`)
-// 3. 32-bank GPU shared-memory conflict analyzer rejecting bank-conflicting tiles
-// 4. Target-specific MMA warp-tile planner (CUDA, ROCm CDNA3, Metal, Vulkan/SPIR-V)
+// `zed::backend::mlir_llvm::layout_gpu` (`zed/backend/mlir_llvm/layout_gpu.zed`, `PortCaps = []`).
+// Hierarchical GPU shared-memory GF(2) swizzle (`SwizzleSpec`), non-affine stride guard,
+// 32-bank conflict analyzer, and target-specific MMA warp-tile planner (CUDA/ROCm/Metal/Vulkan).
 
+/// Certified shared-memory tile plan with byte footprint and worst-case 32-bank conflict degree.
 struct SmemTilePlan {
     target_id: int = 10,
     tile_m: int = 0,
@@ -19,6 +14,7 @@ struct SmemTilePlan {
     swizzle_bits: int = 0,
 }
 
+/// Validated MMA warp-tile distribution across CUDA, ROCm CDNA3, Metal, and Vulkan/SPIR-V.
 struct MmaTilePlan {
     target_id: int = 10,
     mma_m: int = 16,
@@ -52,7 +48,7 @@ local lay_pow2(k: int) -> int =
         p' = p * 2;
     }.p;
 
-// Pure-arithmetic non-negative bitwise XOR over `width_bits` low bits.
+/// Pure-arithmetic non-negative bitwise XOR over `width_bits` low bits.
 swizzle_xor_bits(a: int, b: int, width_bits: int) -> int =
     loop i {
         while i < width_bits;
@@ -69,7 +65,7 @@ swizzle_xor_bits(a: int, b: int, width_bits: int) -> int =
         acc' = acc + xr * bit;
     }.acc;
 
-// Validates CuTe `SwizzleSpec(bits, base, shift, width_bits)` matching `zed-zir::layout::swizzle`.
+/// Validate CuTe `SwizzleSpec(bits, base, shift, width_bits)` field disjointness and width bounds.
 swizzle_spec_valid(bits: int, base: int, shift: int, width_bits: int) -> bool =
     width_bits >= 1
         && width_bits <= 64
@@ -79,8 +75,8 @@ swizzle_spec_valid(bits: int, base: int, shift: int, width_bits: int) -> bool =
         && base + bits <= width_bits
         && base + shift + bits <= width_bits;
 
-// Evaluates exact `y = x ^ ((x >> shift) & (((1 << bits) - 1) << base))` over `0..<2^width_bits`.
-// When `bits == 0` (identity/unswizzled), returns `x` after checking bounds.
+/// Evaluate `y = x ^ ((x >> shift) & (((1 << bits) - 1) << base))` over `0..<2^width_bits`.
+/// Returns `x` unchanged when `bits == 0` (identity/unswizzled) after checking bounds.
 swizzle_eval(x: int, bits: int, base: int, shift: int, width_bits: int) -> int | #invalidLayout {
     if width_bits < 1 || width_bits > 64 || x < 0 {
         #invalidLayout
@@ -107,7 +103,7 @@ swizzle_eval(x: int, bits: int, base: int, shift: int, width_bits: int) -> int |
     }
 }
 
-// Verifies GF(2) involution `swizzle(swizzle(x)) == x` across `0..<sample_count`.
+/// Verify GF(2) involution `swizzle(swizzle(x)) == x` across `0..<sample_count`.
 swizzle_verify_involution(
     bits: int,
     base: int,
@@ -132,9 +128,10 @@ swizzle_verify_involution(
     }
 }
 
-// Non-affine stride-stepping guard (`design/03-03 §3.2`): rejects `bits != 0`.
+/// Non-affine stride-stepping predicate (`true` iff unswizzled `swizzle_bits == 0`).
 layout_is_affine(swizzle_bits: int) -> bool = swizzle_bits == 0;
 
+/// Fail-closed check rejecting non-affine swizzled layouts (`#nonAffineLayout`).
 layout_check_affine_stride(swizzle_bits: int) -> int | #nonAffineLayout {
     if swizzle_bits == 0 {
         1
@@ -143,7 +140,7 @@ layout_check_affine_stride(swizzle_bits: int) -> int | #nonAffineLayout {
     }
 }
 
-// Hardware per-CTA shared-memory capacity in bytes for GPU targets `10..=13`.
+/// Hardware per-CTA shared-memory capacity in bytes for GPU targets `10..=13`.
 gpu_smem_limit_bytes(target_id: int) -> int | #targetBlocker {
     if target_id == 10 || target_id == 11 {
         65536
@@ -156,8 +153,8 @@ gpu_smem_limit_bytes(target_id: int) -> int | #targetBlocker {
     }
 }
 
-// Exact 32-bank shared-memory conflict degree for a 32-lane warp striding column `col_idx`
-// across `min(32, rows)` consecutive rows of a `(rows x cols)` tile with `elem_bytes` per element.
+/// Compute exact 32-bank conflict degree for a 32-lane warp striding column `col_idx`
+/// across `min(32, rows)` consecutive rows of a `(rows x cols)` tile (`elem_bytes` per element).
 smem_col_bank_conflicts(
     rows: int,
     cols: int,
@@ -205,8 +202,8 @@ smem_col_bank_conflicts(
     }
 }
 
-// Plans and certifies a bank-conflict-free GPU shared-memory tile; fails closed with
-// `#targetBlocker`, `#invalidLayout` (incl. OOB swizzle width), or `#bankConflict` (any column).
+/// Plan and certify a bank-conflict-free GPU shared-memory tile; fails closed with
+/// `#targetBlocker`, `#invalidLayout` (incl. OOB swizzle width), or `#bankConflict`.
 smem_plan_tile(
     target_id: int,
     tile_m: int,
@@ -261,10 +258,9 @@ smem_plan_tile(
     }
 }
 
-// Target-validated MMA warp-tile distribution (`dtype_tag`: 1=f16/bf16, 2=fp8/i8, 3=f64, 4=f32).
-// ISA tags: 1=cuda_mma_m16n8k16, 2=cuda_mma_m16n8k32, 3=cuda_mma_m8n8k4_f64,
-//           4=rocm_mfma_16x16x16, 5=rocm_mfma_16x16x32_fnuz, 6=rocm_mfma_16x16x4_f64,
-//           7=metal_simdgroup_8x8x8, 8=spirv_coopmat_16x16x16.
+/// Target-validated MMA warp-tile distribution (`dtype_tag`: 1=f16/bf16, 2=fp8/i8, 3=f64, 4=f32).
+/// ISA tags: 1=cuda_m16n8k16, 2=cuda_m16n8k32, 3=cuda_m8n8k4_f64, 4=rocm_16x16x16,
+///           5=rocm_16x16x32_fnuz, 6=rocm_16x16x4_f64, 7=metal_8x8x8, 8=spirv_coopmat_16x16x16.
 mma_plan_warp_tile(
     target_id: int,
     dtype_tag: int,
@@ -351,7 +347,7 @@ mma_plan_warp_tile(
     }
 }
 
-// Linear O(N) hierarchical swizzle + MMA tile batch driver for hardware-PMU scaling (`MustAllocate`).
+/// Linear O(N) hierarchical swizzle + MMA tile batch driver for hardware-PMU scaling (`MustAllocate`).
 layout_gpu_bench_linear(n: int) -> int {
     local out = loop i {
         while i < n;

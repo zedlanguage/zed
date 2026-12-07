@@ -1,9 +1,7 @@
-// Deterministic synthesizable SystemVerilog-2012 & Verilog-2001 RTL emitter
-// (`zed/backend/hdl/verilog.zed`).
-//
-// Uses 7-byte packed scalar ASCII words (`hdl_v_p7`) for ultra-compact AOT
-// codegen with zero heap allocation per keyword, pure O(V + E) byte emission,
-// latch-free `always_comb`/`always @(*)`, synchronous `always_ff`, and zero `#delay`.
+// `zed::backend::hdl::verilog` (`zed/backend/hdl/verilog.zed`, `PortCaps = []`).
+// Deterministic synthesizable SystemVerilog-2012 & Verilog-2001 RTL emitter using 7-byte
+// packed scalar ASCII words (`hdl_v_p7`) for O(V + E) latch-free `always_comb`/`always @(*)`
+// and synchronous `always_ff` emission with zero `#delay` statements.
 
 HDL_DIALECT_SV2012() -> int = 0;
 HDL_DIALECT_V2001() -> int = 1;
@@ -55,7 +53,7 @@ local hdl_v_uint(buf: [int], val: int) -> [int] =
         }.out
     };
 
-// Mask value to unsigned bit-width `w` (fast unboxed <= 32b; exact BigInt up to 128b).
+/// Mask `val` to unsigned bit-width `w` (fast unboxed <= 32b; exact BigInt up to 128b).
 hdl_mask_u(val: int, w: int) -> int =
     if w <= 0 {
         0
@@ -89,7 +87,7 @@ local hdl_v_lit(buf: [int], w: int, val: int) -> [int] =
     hdl_v_uint(hdl_v_uint(buf, w).push(39).push(100), hdl_mask_u(val, w));
 local hdl_v_nba(buf: [int]) -> [int] = buf.push(32).push(60).push(61).push(32);
 
-// Precompute flat incoming edge table `in_edge[node * 3 + slot] -> edge_id` in O(V + E).
+/// Precompute flat incoming edge table `in_edge[node * 3 + slot] -> edge_id` in O(V + E).
 hdl_build_in_edge_table(g: HdlGraph) -> [int] = loop {
     initial e = 0;
     initial tbl = hdl_fill_ints(g.num_nodes * 3, -1);
@@ -100,7 +98,7 @@ hdl_build_in_edge_table(g: HdlGraph) -> [int] = loop {
     e' = e + 1;
 }.tbl;
 
-// Extra shift-register stages needed on edge `e` (excluding destination REG itself).
+/// Extra shift-register stages needed on edge `e` (excluding destination `REG` itself).
 hdl_edge_extra_regs(g: HdlGraph, sched: HdlSchedule, e: int) -> int = {
     local dr = hdl_get_i(sched.retimed_delay, e, 0);
     local dst = hdl_get_i(g.edge_dst, e, 0);
@@ -342,11 +340,12 @@ local hdl_emit_rtl_impl(g: HdlGraph, sched: HdlSchedule, cfg: [int]) -> [int] = 
     hdl_v_p7(hdl_v_p7(b2, 33043002014592613), 681324)
 };
 
-// Internal unchecked emitter (caller must verify schedule via `hdl_verify_schedule_code`).
+/// Unchecked RTL emitter (caller must verify `sched` via `hdl_verify_schedule_code`).
 hdl_emit_rtl_raw(g: HdlGraph, sched: HdlSchedule, dialect: int) -> [int] =
     hdl_emit_rtl_impl(g, sched, [dialect]);
 
-// Emit complete synthesizable SystemVerilog-2012 or Verilog-2001 RTL as ASCII bytes.
+/// Emit complete synthesizable SystemVerilog-2012 or Verilog-2001 RTL as ASCII bytes
+/// after verifying `dialect` and re-checking `sched` against `target_id` and `max_stage_depth`.
 hdl_emit_rtl_bytes(
     g: HdlGraph,
     sched: HdlSchedule,

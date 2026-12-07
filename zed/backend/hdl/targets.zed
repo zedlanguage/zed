@@ -1,9 +1,7 @@
-// Exhaustive wildcard-free Hardware Synthesis (HDL) TargetHooks, static-shape
-// --total admissibility checks, port-kind matrix, and exact interval bit-width
-// inference (`zed/backend/hdl/targets.zed`).
-//
-// All target, port, admissibility, and bit-width checks execute in strictly
-// O(1) time with zero heap allocation (ExpectZero).
+// `zed::backend::hdl::targets` (`zed/backend/hdl/targets.zed`, `PortCaps = []`).
+// Exhaustive wildcard-free Hardware Synthesis (HDL) TargetHooks, static-shape `--total`
+// admissibility checks, port-kind matrix, and exact interval bit-width inference.
+// All checks execute in strictly O(1) time with zero heap allocation (ExpectZero).
 
 HDL_TARGET_FPGA_LUT6() -> int = 1;
 HDL_TARGET_ASIC_STDCELL() -> int = 2;
@@ -18,7 +16,7 @@ HDL_PORT_PROCESS() -> int = 6;
 HDL_PORT_FOREIGN_C() -> int = 7;
 HDL_PORT_GPU_BUF() -> int = 8;
 
-// Maximum combinational logic depth per clock cycle by hardware target.
+/// Maximum combinational logic depth per clock cycle by hardware target.
 hdl_target_max_depth(target_id: int) -> int | #invalidHdlTarget =
     if target_id == HDL_TARGET_FPGA_LUT6() {
         6
@@ -30,7 +28,7 @@ hdl_target_max_depth(target_id: int) -> int | #invalidHdlTarget =
         #invalidHdlTarget
     };
 
-// Maximum wire bit-width permitted on each hardware target.
+/// Maximum wire bit-width permitted on each hardware target.
 hdl_target_max_width(target_id: int) -> int | #invalidHdlTarget =
     if target_id == HDL_TARGET_FPGA_LUT6() {
         64
@@ -42,7 +40,7 @@ hdl_target_max_width(target_id: int) -> int | #invalidHdlTarget =
         #invalidHdlTarget
     };
 
-// Maximum statically sized SDF elastic FIFO depth permitted on each target.
+/// Maximum statically sized SDF elastic FIFO depth permitted on each target.
 hdl_target_max_fifo(target_id: int) -> int | #invalidHdlTarget =
     if target_id == HDL_TARGET_FPGA_LUT6() {
         4096
@@ -54,7 +52,7 @@ hdl_target_max_fifo(target_id: int) -> int | #invalidHdlTarget =
         #invalidHdlTarget
     };
 
-// Native hardware multiplier (DSP slice / Booth cell) bit-width.
+/// Native hardware multiplier (DSP slice / Booth cell) bit-width.
 hdl_target_dsp_width(target_id: int) -> int | #invalidHdlTarget =
     if target_id == HDL_TARGET_FPGA_LUT6() {
         25
@@ -66,7 +64,7 @@ hdl_target_dsp_width(target_id: int) -> int | #invalidHdlTarget =
         #invalidHdlTarget
     };
 
-// Hardware synthesis targets are FPU-less; floats must lower to Fixed(m, n) first.
+/// Hardware synthesis targets are FPU-less; floats must lower to `Fixed(m, n)` first.
 hdl_target_supports_f64(target_id: int) -> bool | #invalidHdlTarget =
     if target_id == HDL_TARGET_FPGA_LUT6() {
         false
@@ -78,8 +76,8 @@ hdl_target_supports_f64(target_id: int) -> bool | #invalidHdlTarget =
         #invalidHdlTarget
     };
 
-// Exhaustive wildcard-free port-kind capability matrix for `#hdl`:
-// only native SDF `fifo_pin` and hardware cycle-counter `clock` ports are admissible.
+/// Exhaustive wildcard-free port-kind capability matrix for `#hdl`:
+/// only native SDF `fifo_pin` and hardware cycle-counter `clock` ports are admissible.
 hdl_check_port_kind(port_kind: int) -> int | #hostPortRejected | #invalidPortKind =
     if port_kind == HDL_PORT_FIFO_PIN() {
         port_kind
@@ -101,7 +99,8 @@ hdl_check_port_kind(port_kind: int) -> int | #hostPortRejected | #invalidPortKin
         #invalidPortKind
     };
 
-// Fail-closed static-shape `--total` bounded-queue hardware admissibility check.
+/// Fail-closed static-shape `--total` bounded-queue hardware admissibility check.
+/// Rejects dynamic allocation, unbounded loops, host I/O ports, floats, and limit overflows.
 hdl_check_admissible(
     target_id: int,
     is_total: bool,
@@ -170,10 +169,8 @@ local hdl_signed_bits(lo: int, hi: int, w: int[1..=128]) -> int | #bitWidthOverf
     }
 };
 
-// Exact minimal wire bit-width for an integer value domain [lo, hi] up to 128 bits
-// (zero-alloc tail-rec for unboxed ranges; fail-closed `#bitWidthOverflow` above 128):
-// - Unsigned [0..=hi] when lo >= 0
-// - Two's-complement signed [lo..=hi] when lo < 0.
+/// Exact minimal wire bit-width for integer domain `[lo, hi]` up to 128 bits
+/// (unsigned `[0..=hi]` when `lo >= 0`, two's-complement signed when `lo < 0`).
 hdl_min_bit_width(lo: int, hi: int) -> int | #invalidRange | #bitWidthOverflow =
     if lo > hi {
         #invalidRange
@@ -183,7 +180,7 @@ hdl_min_bit_width(lo: int, hi: int) -> int | #invalidRange | #bitWidthOverflow =
         hdl_signed_bits(lo, hi, 1)
     };
 
-// O(1) zero-allocation benchmark probe exercising TargetHooks + port + bit-width checks.
+/// O(1) zero-allocation benchmark probe exercising TargetHooks, port, and bit-width checks.
 hdl_targets_bench_o1_probe(seed: int) -> int = {
     local t_id = (seed mod 3) + 1;
     local depth = hdl_target_max_depth(t_id) else #invalidHdlTarget -> 0;
@@ -205,6 +202,7 @@ hdl_targets_bench_o1_probe(seed: int) -> int = {
     depth + dsp + p_ok + adm + bw
 };
 
+/// Self-check covering target probes and every fail-closed admissibility rejection atom.
 hdl_targets_self_check() -> int = {
     local p0 = hdl_targets_bench_o1_probe(17);
     local r_dyn = match hdl_check_admissible(1, true, true, false, 1, false, 16, 4) {

@@ -1,10 +1,6 @@
-// Opt-in non-matmul fast approximations: vectorizable Remez minimax polynomials
-// and Newton-Raphson `rcp`/`rsqrt`/`exp`/`log`/`tanh`/`silu`/`gelu` strictly
-// guarded by explicit `@approx(relErr:, absErr:)` budgets and `@cryptosafe`
-// isolation (`design/04-05 §§4, 8.2`).
-//
-// Op IDs: 1=rcp, 2=rsqrt, 3=exp, 4=log, 5=tanh, 6=silu, 7=gelu.
-// Tiers:  1=Fast (~5e-4..2e-3), 2=RemezMid (~5e-7..2e-6), 3=RemezHigh (~5e-11).
+// `zed::backend::approx_quant::fast_math` (`zed/backend/approx_quant/fast_math.zed`, `PortCaps = []`).
+// Opt-in Remez minimax & Newton-Raphson `rcp`/`rsqrt`/`exp`/`log`/`tanh`/`silu`/`gelu` (ops `1..=7`,
+// tiers `1=Fast, 2=RemezMid, 3=RemezHigh`) guarded by `@approx(relErr:, absErr:)` and `@cryptosafe`.
 
 struct FastMathCert {
     op_id: int = 1,
@@ -36,7 +32,7 @@ local fm_scale_pow2(v: f64, exp: int) -> f64 =
         cur' = cur * step.fac;
     }.cur;
 
-// Certified worst-case relative error bound for `(op_id, tier)`.
+/// Certified worst-case relative error bound for `(op_id, tier)`.
 fast_math_cert_rel_err(op_id: int, tier: int) -> f64 | #invalidApprox {
     if op_id < 1 || op_id > 7 || tier < 1 || tier > 3 {
         #invalidApprox
@@ -49,7 +45,7 @@ fast_math_cert_rel_err(op_id: int, tier: int) -> f64 | #invalidApprox {
     }
 }
 
-// Certified worst-case absolute error bound for `(op_id, tier)`.
+/// Certified worst-case absolute error bound for `(op_id, tier)`.
 fast_math_cert_abs_err(op_id: int, tier: int) -> f64 | #invalidApprox {
     if op_id < 1 || op_id > 7 || tier < 1 || tier > 3 {
         #invalidApprox
@@ -62,7 +58,7 @@ fast_math_cert_abs_err(op_id: int, tier: int) -> f64 | #invalidApprox {
     }
 }
 
-// Required Newton-Raphson refinement steps to satisfy certified tier bounds (`2, 3, 4` for rcp/rsqrt).
+/// Required Newton-Raphson refinement steps to meet certified tier bounds (`2, 3, 4` for rcp/rsqrt).
 fast_math_steps_for(op_id: int, tier: int) -> int =
     if (op_id == 1 || op_id == 2) && tier >= 1 && tier <= 3 { tier + 1 } else { 0 };
 
@@ -70,11 +66,8 @@ fast_math_steps_for(op_id: int, tier: int) -> int =
 local fm_strategy_tag(op_id: int, tier: int) -> int =
     if op_id <= 2 && tier >= 1 { 1 } else { 2 };
 
-// Fail-closed `@approx(relErr:, absErr:)` admission verifier:
-//   - Refuses unannotated lowering with `#silentPrecisionDowngrade`
-//   - Refuses `@cryptosafe` float approximations with `#cryptosafeViolation`
-//   - Refuses non-positive/NaN budgets or invalid op/tier with `#invalidApprox`
-//   - Refuses GELU tier >= 2 (tanh approx cannot certify <= 2e-6 vs erf) and any budget exceedance
+/// Fail-closed `@approx(relErr:, absErr:)` verifier: rejects unannotated calls, `@cryptosafe`,
+/// invalid/non-finite budgets, GELU tier >= 2 (tanh approx cannot meet <= 2e-6 vs erf), or over-budget.
 approx_admit_kernel(
     op_id: int,
     tier: int,
@@ -326,7 +319,7 @@ fast_gelu_approx(x: f64) -> f64 {
     }
 }
 
-// Evaluates an admitted `FastMathCert` at `x`, forwarding `cert.steps` to NR kernels.
+/// Evaluates an admitted `FastMathCert` at `x`, forwarding `cert.steps` to NR kernels.
 fast_math_eval(cert: FastMathCert, x: f64) -> f64 | #domainError | #invalidApprox {
     if !cert.admitted || cert.op_id < 1 || cert.op_id > 7 {
         #invalidApprox
@@ -347,7 +340,7 @@ fast_math_eval(cert: FastMathCert, x: f64) -> f64 | #domainError | #invalidAppro
     }
 }
 
-// Constant-time O(1) zero-allocation `@approx` budget & `@cryptosafe` admission benchmark (`ExpectZero`).
+/// Constant-time O(1) zero-allocation `@approx` budget admission benchmark (`ExpectZero`).
 fast_math_bench_o1_policy(n: int) -> int {
     local base = if n < 0 { -n } else { n };
     local op_id = (base mod 7) + 1;

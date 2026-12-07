@@ -1,7 +1,9 @@
+// `zed::backend::hdl::pipeline` (`zed/backend/hdl/pipeline.zed`, `PortCaps = []`).
 // Wavefront Hyperplane Retiming (`TraceOrderCert` t(x) = w . x, w . d_k >= 1),
-// clocked pipeline stage scheduler, and independent tiny-TCB O(V + E) schedule
-// verifier (`zed/backend/hdl/pipeline.zed`).
+// clocked pipeline stage scheduler, and independent tiny-TCB O(V + E) schedule verifier.
 
+/// Clocked pipeline schedule assigning stage indices, combinational depths, retimed edge delays,
+/// and a verified zero-delay topological evaluation order.
 struct HdlSchedule {
     stage: [int],
     comb_depth: [int],
@@ -13,6 +15,7 @@ struct HdlSchedule {
     total_pipe_regs: int,
 }
 
+/// Internal scheduler outcome pairing numeric error code (`0` = ok) with `HdlSchedule`.
 struct HdlSchedResult {
     err_code: int,
     sched: HdlSchedule,
@@ -85,8 +88,9 @@ local hdl_wf_impl(
     }
 };
 
-// Verify a Tier-2/3 `TraceOrderCert` d-D hyperplane wavefront normal `w` against
-// dependence vectors `deps_flat` (`m * dims` ints) and initiation interval `ii`.
+/// Verify a Tier-2/3 `TraceOrderCert` d-D hyperplane wavefront normal `normal` against
+/// dependence vectors `deps_flat` (`m * dims` ints) and initiation interval `ii`,
+/// returning exact per-dependence FIFO depths `w . d_k * ii`.
 hdl_verify_hyperplane_wavefront(
     target_id: int,
     dims: int,
@@ -96,7 +100,7 @@ hdl_verify_hyperplane_wavefront(
 ) -> [int] | #invalidHdlTarget | #invalidWavefront | #queueBoundExceeded =
     hdl_wf_impl(normal, deps_flat, [target_id, dims, ii]);
 
-// Map lattice coordinate `x` to wavefront schedule cycle `t(x) = w . x`.
+/// Map lattice coordinate `coord` to wavefront schedule cycle `t(x) = normal . coord`.
 hdl_wavefront_time(normal: [int], coord: [int]) -> int | #invalidWavefront =
     if normal.len == 0 || normal.len != coord.len {
         #invalidWavefront
@@ -156,6 +160,7 @@ local hdl_stage_dp_impl(
 };
 
 // Unified O(E) retimed-edge validator & builder (`cfg = [max_q, verify_flag]`).
+// Retiming law: `dr(s -> t) = stage[t] - stage[s] + Delta(e) >= 0` (and `>= 1` into REG).
 local hdl_retimed_edges_impl(
     g: HdlGraph,
     stage: [int],
@@ -262,10 +267,12 @@ local hdl_verify_schedule_impl(g: HdlGraph, sched: HdlSchedule, cfg: [int]) -> i
     }
 };
 
+/// Numeric schedule verifier returning `0` on success, `1..=10` for graph errors,
+/// or `11..=16` for schedule/depth/retiming violations.
 hdl_verify_schedule_code(g: HdlGraph, sched: HdlSchedule, target_id: int, max_stage_depth: int) -> int =
     hdl_verify_schedule_impl(g, sched, [target_id, max_stage_depth]);
 
-// Shared error-code to fail-closed atom mapper (delegating 1..=10 to `hdl_graph_err_atom`).
+/// Shared error-code to fail-closed atom mapper (delegating `1..=10` to `hdl_graph_err_atom`).
 hdl_sched_err_atom(code: int) ->
     #invalidHdlTarget
     | #malformedGraph
@@ -299,7 +306,7 @@ hdl_sched_err_atom(code: int) ->
         }
     };
 
-// Independent O(V + E) tiny-TCB schedule verifier returning `sched.num_stages` or fail-closed atom.
+/// Independent O(V + E) tiny-TCB schedule verifier returning `sched.num_stages` or fail-closed atom.
 hdl_verify_schedule(
     g: HdlGraph,
     sched: HdlSchedule,
@@ -381,10 +388,11 @@ local hdl_schedule_pipeline_impl(g: HdlGraph, cfg: [int]) -> HdlSchedResult = {
     }
 };
 
+/// Fast numeric-code pipeline scheduler returning `HdlSchedResult(err_code, sched)`.
 hdl_schedule_pipeline_raw(g: HdlGraph, target_id: int, max_stage_depth: int) -> HdlSchedResult =
     hdl_schedule_pipeline_impl(g, [target_id, max_stage_depth]);
 
-// Public clocked pipeline scheduler returning verified `HdlSchedule` or fail-closed atom.
+/// Public clocked pipeline scheduler returning verified `HdlSchedule` or fail-closed error atom.
 hdl_schedule_pipeline(
     g: HdlGraph,
     target_id: int,

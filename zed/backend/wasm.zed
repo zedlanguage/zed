@@ -1,6 +1,6 @@
-// Exhaustive wildcard-free TargetProfile & TargetHooks manifest for Wasm32/WasmGC
-// (matching crates/zed-codegen/src/strategy/profiles.rs:174-220 field-for-field),
-// end-to-end ZIR-to-WasmGC module lowering pipeline, and linear/O(1) benchmarks.
+// `zed::backend::wasm` (`zed/backend/wasm.zed`, `PortCaps = []`).
+// Exhaustive wildcard-free Wasm32/WasmGC `TargetProfile` & `TargetHooks` manifest, ZIR-to-WasmGC
+// module lowering pipeline (`wasm_emit_zir_module`), and linear/O(1) scaling drivers.
 
 // Canonical TargetKind tags from crates/zed-codegen/src/strategy/targets.rs:
 WASM_TARGET_SIMD128() -> int = 5;
@@ -87,9 +87,8 @@ wasm_target_scheduler(target_id: int) -> int | #invalidTarget =
         #invalidTarget
     };
 
-// Exhaustive wildcard-free TargetHooks carrier lowering table matching
-// crates/zed-codegen/src/strategy/profiles.rs (CPU_HOOKS for WasmSimd128,
-// WASM_SCALAR_HOOKS for WasmScalar). Zero heap allocation -> O(1) ExpectZero.
+/// Exhaustive wildcard-free TargetHooks carrier lowering table (`WasmSimd128` vs `WasmScalar`).
+/// Zero heap allocation (`O(1)` `ExpectZero`); returns `#invalidTarget` or `#invalidCarrier` on bad IDs.
 wasm_target_hook_support(
     target_id: int,
     carrier_id: int,
@@ -183,7 +182,8 @@ WASM_I31_MAX() -> int = 1073741823;
 WASM_I64_MIN() -> int = -9223372036854775807 - 1;
 WASM_I64_MAX() -> int = 9223372036854775807;
 
-// Lower one ZIR instruction `(op, arg)` into WasmGC bytecode preserving stack height = 1 (`i64`).
+/// Lowers one ZIR instruction `(op, arg)` into WasmGC bytecode preserving stack height = 1 (`i64`).
+/// Fails closed with `#cryptosafeViolation` on branches in `@cryptosafe` or `#invalidZirOp` on bad args.
 wasm_lower_one_zir_op(
     buf: Vec(int),
     op: int,
@@ -210,7 +210,7 @@ wasm_lower_one_zir_op(
             wasm_push_sleb64(b0, arg).push(5).push(32).push(0).push(11)
         }
     } else if op == ZIR_OP_GC_WORD_ROUNDTRIP() {
-        // Boxes top-of-stack i64 into WasmGC struct 0 ($ZedWord{tag=arg, payload=tos}) and reads field 1 back!
+        // Boxes top-of-stack i64 into WasmGC struct 0 ($ZedWord{tag=arg, payload=tos}) and reads field 1.
         // local.set 0; i64.const arg; local.get 0; struct.new 0; struct.get 0 1
         local b0 = wasm_push_sleb64(buf.push(33).push(0).push(66), arg);
         b0.push(32).push(0).push(251).push(0).push(0).push(251).push(2).push(0).push(1)
@@ -235,8 +235,8 @@ wasm_lower_one_zir_op(
         #invalidZirOp
     };
 
-// Lower an entire sequence of ZIR operations `(ops[i], args[i])` into a complete,
-// V8-validatable WasmGC binary module exporting `entry() -> i64`.
+/// Lowers a sequence of ZIR operations `(ops[i], args[i])` into a complete, V8-validatable WasmGC
+/// binary module exporting `entry() -> i64`.
 wasm_emit_zir_module(
     ops: Vec(int),
     args: Vec(int),
@@ -292,8 +292,7 @@ wasm_emit_zir_module(
         }
     };
 
-// Linear O(N) scaling benchmark: emit a valid WasmGC module through the real
-// `wasm_emit_zir_module` + `wasm_lower_one_zir_op` emitter for `n` ZIR ops.
+/// Linear O(N) scaling benchmark emitting a valid WasmGC module for `n` ZIR ops.
 wasm_bench_emit_zir_ops(n: int) -> Vec(int) = {
     local built = loop t {
         initial ops: Vec(int) = [];
@@ -307,7 +306,7 @@ wasm_bench_emit_zir_ops(n: int) -> Vec(int) = {
         else (#invalidTarget | #invalidZirOp | #cryptosafeViolation) -> []
 };
 
-// O(1) ExpectZero scaling benchmark: exhaustive TargetHooks lookup (0 heap allocation).
+/// O(1) ExpectZero scaling benchmark probing all 6 Wasm carrier hooks (zero heap allocation).
 wasm_bench_target_hooks_o1(seed: int) -> int = {
     local t_id = if (seed mod 2) == 0 { WASM_TARGET_SIMD128() } else { WASM_TARGET_SCALAR() };
     local c0 = wasm_target_hook_support(t_id, WASM_CARRIER_I64()) else (#invalidTarget | #invalidCarrier) -> 0;

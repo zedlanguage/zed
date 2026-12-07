@@ -1,7 +1,7 @@
-// Top-level Wasm SIMD128 quantized LUT & Browser Zed0 bundle coordinator:
-// exhaustive O(1) zero-allocation opcode & LUT lookup tables, fail-closed
-// WasmScalar/TargetBlocker & @cryptosafe secret-swizzle policy planner,
-// linear O(N) bundle/kernel emission benchmark, and self-check.
+// `zed::backend::wasm_simd` (`zed/backend/wasm_simd.zed`, `PortCaps = []`).
+// Top-level Wasm SIMD128 quantized LUT & Browser Zed0 bundle coordinator providing
+// O(1) opcode/LUT tables, fail-closed `WasmScalar`/`@cryptosafe` policy planning,
+// linear O(N) T-MAC binary emission benchmarks, and self-checks.
 
 WASM_SIMD_TARGET_SIMD128() -> int = 5;
 WASM_SIMD_TARGET_SCALAR() -> int = 6;
@@ -11,11 +11,11 @@ WASM_SIMD_KERNEL_T158_MATVEC() -> int = 2;
 WASM_SIMD_KERNEL_T158_BASE3_DOT() -> int = 3;
 WASM_SIMD_KERNEL_BROWSER_ZED0() -> int = 4;
 
-// Exhaustive wildcard-free O(1) zero-allocation Wasm SIMD128 opcode table (IDs 0..=14):
-// 0=v128.load, 1=v128.store, 2=v128.const, 3=i8x16.shuffle, 4=i8x16.swizzle,
-// 5=i8x16.splat, 6=i8x16.extract_lane_s, 7=i8x16.replace_lane, 8=i32x4.extract_lane,
-// 9=v128.and, 10=i8x16.shr_u, 11=i16x8.extend_low_i8x16_s, 12=i16x8.extend_high_i8x16_s,
-// 13=i32x4.add, 14=i32x4.dot_i16x8_s.
+/// Exhaustive wildcard-free O(1) zero-allocation Wasm SIMD128 opcode table (IDs `0..=14`):
+/// 0=v128.load, 1=v128.store, 2=v128.const, 3=i8x16.shuffle, 4=i8x16.swizzle,
+/// 5=i8x16.splat, 6=i8x16.extract_lane_s, 7=i8x16.replace_lane, 8=i32x4.extract_lane,
+/// 9=v128.and, 10=i8x16.shr_u, 11=i16x8.extend_low_i8x16_s, 12=i16x8.extend_high_i8x16_s,
+/// 13=i32x4.add, 14=i32x4.dot_i16x8_s.
 wasm_simd_opcode_code(op_id: int) -> int | #invalidSimdOp =
     if op_id == 0 {
         0
@@ -51,7 +51,7 @@ wasm_simd_opcode_code(op_id: int) -> int | #invalidSimdOp =
         #invalidSimdOp
     };
 
-// O(1) zero-allocation i4 signed weight LUT entry lookup (nibble 0..=15 -> -8..=7).
+/// O(1) zero-allocation signed i4 weight LUT entry lookup (nibble `0..=15` -> `-8..=7`).
 wasm_simd_i4_lut_entry(nib: int) -> int | #invalidNibble =
     if nib < 0 || nib > 15 {
         #invalidNibble
@@ -61,7 +61,7 @@ wasm_simd_i4_lut_entry(nib: int) -> int | #invalidNibble =
         nib
     };
 
-// O(1) zero-allocation t1_58 nibble pair decode (code 0..=15 -> w0 + 16*w1 packed or sum).
+/// O(1) zero-allocation `t1_58` 2-trit nibble pair decode returning `w0 * a0 + w1 * a1`.
 wasm_simd_t158_pair_decode_sum(nib: int, a0: int, a1: int) -> int | #invalidNibble =
     if nib < 0 || nib > 15 {
         #invalidNibble
@@ -73,10 +73,10 @@ wasm_simd_t158_pair_decode_sum(nib: int, a0: int, a1: int) -> int | #invalidNibb
         w0 * a0 + w1 * a1
     };
 
-// Fail-closed SIMD128 kernel planner:
-// - Browser Zed0 bundle runs on BOTH WasmSimd128 and WasmScalar (core Wasm MVP!)
-// - Quantized SIMD128 LUT kernels require WasmSimd128 (WasmScalar -> #targetBlocker)
-// - Secret-indexed LUT swizzles in @cryptosafe fail closed (#cryptosafeViolation).
+/// Fail-closed SIMD128 kernel planner:
+/// - Browser Zed0 bundle runs on BOTH `WasmSimd128` and `WasmScalar` (core Wasm MVP)
+/// - Quantized SIMD128 LUT kernels require `WasmSimd128` (`WasmScalar` -> `#targetBlocker`)
+/// - Secret-indexed LUT swizzles in `@cryptosafe` fail closed (`#cryptosafeViolation`).
 wasm_simd_plan_kernel(
     target_id: int,
     kernel_kind: int,
@@ -97,7 +97,7 @@ wasm_simd_plan_kernel(
         kernel_kind
     };
 
-// O(1) ExpectZero benchmark: queries SIMD128 opcode table + i4/t1_58 LUT decoders + planner.
+/// O(1) ExpectZero benchmark querying SIMD128 opcode table, i4/t1_58 LUT decoders, and planner.
 wasm_simd_bench_o1_lookup(seed: int) -> int = {
     local op = wasm_simd_opcode_code(seed mod 15) else #invalidSimdOp -> 0;
     local w4 = wasm_simd_i4_lut_entry(seed mod 16) else #invalidNibble -> 0;
@@ -135,8 +135,8 @@ local ws_append(dst: Vec(int), src: Vec(int)) -> Vec(int) = {
 local ws_section(sec_id: int, payload: Vec(int)) -> Vec(int) =
     ws_append(wasm_simd_push_uleb([sec_id], payload.len), payload);
 
-// Linear O(N) benchmark: emit a real V8-validatable Wasm SIMD128 binary module
-// executing `n_groups` T-MAC split-i16 LUT `v128.const` + `i8x16.swizzle` + `i32x4.add` steps.
+/// Linear O(N) benchmark emitting a validatable Wasm SIMD128 binary module executing
+/// `n_groups` T-MAC split-i16 LUT `v128.const` + `i8x16.swizzle` + `i32x4.add` steps.
 wasm_simd_bench_emit_lut_groups(n_groups: int) -> Vec(int) = {
     local body = loop g {
         initial out = [1, 1, 123];
@@ -172,6 +172,7 @@ wasm_simd_bench_emit_lut_groups(n_groups: int) -> Vec(int) = {
     ws_append(m2, sec_code)
 };
 
+/// Self-check covering target policy planning, opcode lookup, and T-MAC binary emission.
 wasm_simd_self_check() -> int = {
     local p_ok = wasm_simd_plan_kernel(WASM_SIMD_TARGET_SIMD128(), WASM_SIMD_KERNEL_I4_DOT(), false, false)
         else (#targetBlocker | #invalidTarget | #invalidKernel | #cryptosafeViolation) -> 0;

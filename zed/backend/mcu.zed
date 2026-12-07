@@ -1,11 +1,8 @@
-// Top-level FPU-less MCU backend facade in pure Zed (`R9-02a/mcu-fixed`).
-// Assembles directly on top of its five standalone submodules in topological order:
-//   1. `zed/backend/mcu/targets.zed` — exhaustive wildcard-free `TargetHooks` & static budgets
-//   2. `zed/backend/mcu/fixed.zed`   — `Fixed(m, n)` auto-integerization lowering & arithmetic
-//   3. `zed/backend/mcu/cordic.zed`  — integer-only shift-add CORDIC transcendental kernels
-//   4. `zed/backend/mcu/layout.zed`  — static arena/BSS/stack layout & call-graph stack proof
-//   5. `zed/backend/mcu/emit.zed`    — ARM Thumb-16/Thumb-2 & RV32IM encoder & code verifier
+// `zed::backend::mcu` (`zed/backend/mcu.zed`, `PortCaps = []`).
+// Top-level FPU-less MCU backend facade assembling target hooks, `Fixed(m, n)` auto-integerization,
+// shift-add CORDIC kernels, static BSS/stack call-graph layout, and Thumb/RV32IM machine emission.
 
+/// End-to-end MCU compilation summary including static memory/flash budgets and code digest.
 struct McuCompileResult {
     ok: bool,
     err: int,
@@ -17,6 +14,7 @@ struct McuCompileResult {
     code_digest: int,
 }
 
+/// Combined CORDIC + `Fixed(m, n)` DSP kernel output across Q1.30 and Q16.16 lanes.
 struct McuDspResult {
     ok: bool,
     err: int,
@@ -28,7 +26,7 @@ struct McuDspResult {
     scaled_q16: int,
 }
 
-// Rolling integrity digest over emitted machine-instruction words.
+/// Rolling integrity digest over emitted machine-instruction words.
 mcu_words_digest(words: Vec(int)) -> int =
     loop i {
         while i < words.len;
@@ -39,7 +37,9 @@ mcu_words_digest(words: Vec(int)) -> int =
         acc' = (acc * 131 + lo * 17 + hi * 31 + 7) mod 1000000007;
     }.acc;
 
-// Full end-to-end MCU lowering, static memory/stack verification, and instruction emission.
+/// Full end-to-end MCU lowering, static memory/stack verification, and instruction emission.
+/// Validates target hooks, lays out static slots, proves bounded call-graph stack depth, emits
+/// and re-verifies machine code, and checks RAM/stack/Flash budgets fail-closed.
 mcu_compile_program(
     target_id: int,
     slots_bs: Bytes,
@@ -144,7 +144,7 @@ mcu_compile_program(
     }
 };
 
-// End-to-end auto-integerized `Fixed(m, n)` + shift-add CORDIC DSP pipeline (zero FPU).
+/// End-to-end auto-integerized `Fixed(m, n)` + shift-add CORDIC DSP pipeline (zero FPU).
 mcu_eval_dsp_kernel(
     target_id: int,
     fixed_mode: int,
@@ -191,7 +191,7 @@ mcu_eval_dsp_kernel(
     }
 };
 
-// Linear O(N) MCU lowering + static layout + Thumb-2/RV32IM emission checksum for PMU scaling.
+/// Linear O(N) MCU lowering, static layout, and Thumb-2/RV32IM emission checksum for PMU scaling.
 mcu_lower_and_emit_checksum(target_id: int, slots_bs: Bytes, ir_bs: Bytes) -> int = {
     local empty_frames: Vec(int) = [];
     local res = mcu_compile_program(target_id, slots_bs, ir_bs, empty_frames, Bytes());
@@ -202,6 +202,6 @@ mcu_lower_and_emit_checksum(target_id: int, slots_bs: Bytes, ir_bs: Bytes) -> in
     }
 };
 
-// Strictly O(1), zero-allocation combined `TargetHooks` + `Fixed(m, n)` lookup probe.
+/// Strictly O(1), zero-allocation combined `TargetHooks` + `Fixed(m, n)` lookup probe.
 mcu_o1_hooks_and_fixed_probe(seed: int) -> int =
     mcu_target_hooks_o1_probe(seed) + fixed_qformat_o1_probe(seed);

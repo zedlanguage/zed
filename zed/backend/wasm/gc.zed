@@ -1,6 +1,6 @@
-// WasmGC 2.0 type definitions (rec, struct, array, i31ref), ZIR 16-byte Word
-// and unboxed niche ABI mapping matching zed-codegen::abi_map::ValRepr (0..=6),
-// 0xfb GC prefix instruction emitters, and executable WasmGC module builder.
+// `zed::backend::wasm::gc` (`zed/backend/wasm/gc.zed`, `PortCaps = []`).
+// WasmGC 2.0 type definitions (`rec`, `struct`, `array`, `i31ref`), ZIR `ValRepr` (0..=6) ABI
+// mapping, `0xfb` GC-prefix instruction emitters, and a V8-validatable WasmGC demo module builder.
 
 WASM_GC_PREFIX() -> int = 251;
 WASM_GC_REC() -> int = 78;
@@ -49,9 +49,8 @@ WASM_GC_OP_REF_I31() -> int = 28;
 WASM_GC_OP_I31_GET_S() -> int = 29;
 WASM_GC_OP_I31_GET_U() -> int = 30;
 
-// ZIR ValRepr IDs (0..=6) matching crates/zed-codegen/src/abi_map.rs:
-// 0=UnboxedUnit, 1=UnboxedBool, 2=UnboxedI64, 3=UnboxedF32,
-// 4=UnboxedF64, 5=UnboxedAtom, 6=BoxedWord.
+/// Maps ZIR `ValRepr` (`0=Unit, 1=Bool, 2=I64, 3=F32, 4=F64, 5=Atom, 6=BoxedWord`) to Wasm stack
+/// slot count (`BoxedWord` uses 1 `(ref $ZedWord)` slot in WasmGC mode or 2 `i64` slots in linear).
 wasm_gc_val_repr_stack_slots(repr: int, gc_enabled: bool) -> int | #invalidValRepr =
     if repr == 0 {
         0
@@ -63,9 +62,8 @@ wasm_gc_val_repr_stack_slots(repr: int, gc_enabled: bool) -> int | #invalidValRe
         #invalidValRepr
     };
 
-// Primary Wasm value type code for each ZIR ValRepr.
-// UnboxedAtom lowers to i31ref (0x6c) in WasmGC mode (0 heap allocation) and i64 in linear mode.
-// BoxedWord lowers to (ref $ZedWord) (0x64) in WasmGC mode and (i64, i64) pair in linear mode.
+/// Primary Wasm value type code for each ZIR `ValRepr` (`UnboxedAtom` -> `i31ref` `0x6c` in WasmGC
+/// mode with 0 heap alloc or `i64` in linear mode; `BoxedWord` -> `0x64` ref or `(i64, i64)`).
 wasm_gc_val_repr_wasm_type(repr: int, gc_enabled: bool) -> int | #invalidValRepr =
     if repr == 0 {
         64
@@ -85,7 +83,7 @@ wasm_gc_val_repr_wasm_type(repr: int, gc_enabled: bool) -> int | #invalidValRepr
         #invalidValRepr
     };
 
-// Linear memory byte size and alignment for 16-byte Word / niche carriers on Wasm32.
+/// Linear memory byte size for each ZIR `ValRepr` carrier on Wasm32 (`0`, `4`, `8`, or `16` bytes).
 wasm_gc_linear_word_bytes(repr: int) -> int | #invalidValRepr =
     if repr == 0 {
         0
@@ -126,7 +124,7 @@ wasm_gc_append(dst: Vec(int), src: Vec(int)) -> Vec(int) = {
     w.out
 };
 
-// Emit a canonical WasmGC `struct` type encoding `field_types` with mutability flags (0/1).
+/// Emits a canonical WasmGC `struct` type encoding `field_types` with mutability flags (`0`/`1`).
 wasm_gc_emit_struct_type(field_types: Vec(int), field_muts: Vec(int)) -> Vec(int) | #wasmGcMismatch = {
     local n = field_types.len;
     if n != field_muts.len {
@@ -144,11 +142,11 @@ wasm_gc_emit_struct_type(field_types: Vec(int), field_muts: Vec(int)) -> Vec(int
     }
 };
 
-// Emit a canonical WasmGC `array` type encoding one element storage type and mutability.
+/// Emits a canonical WasmGC `array` type encoding one element storage type and mutability flag.
 wasm_gc_emit_array_type(elem_type: int, is_mut: bool) -> Vec(int) =
     [WASM_GC_ARRAY(), elem_type, if is_mut { 1 } else { 0 }];
 
-// Wrap an array of concatenated subtype definitions in a canonical `rec` group (0x4e).
+/// Wraps concatenated subtype definitions in a canonical WasmGC `rec` group (`0x4e`).
 wasm_gc_emit_rec_group(member_count: int, members_bytes: Vec(int)) -> Vec(int) | #wasmGcMismatch =
     if member_count <= 0 {
         #wasmGcMismatch
@@ -221,11 +219,8 @@ wasm_gc_emit_ref_cast(type_idx: int) -> Vec(int) | #wasmGcMismatch =
         wasm_gc_push_uleb([WASM_GC_PREFIX(), WASM_GC_OP_REF_CAST()], type_idx)
     };
 
-// Build a complete, V8-validatable WasmGC binary module defining:
-//   rec { type 0 = struct { tag: i64 immut, payload: i64 mut }; type 1 = array (mut i8) }
-//   type 2 = func () -> i64
-//   export "run" -> allocates Word(2, 10), sets payload=25, allocates ByteArr(4), sets [2]=7,
-//   runs ref.test(1) + ref.cast.payload(25) + array.get_u(7) + array.len(4) + i31(5) == 42!
+/// Builds a complete V8-validatable WasmGC module defining `rec { $ZedWord, $ByteArr }` and
+/// exporting `run() -> i64` exercising `struct.new/set/get`, `array.*`, `ref.test/cast`, and `i31` (`42`).
 wasm_gc_emit_demo_module() -> Vec(int) = {
     local word_ty = wasm_gc_emit_struct_type([WASM_GC_TY_I64(), WASM_GC_TY_I64()], [0, 1]) else #wasmGcMismatch -> [];
     local arr_ty = wasm_gc_emit_array_type(WASM_GC_TY_I8_PACKED(), true);

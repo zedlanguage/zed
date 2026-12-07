@@ -1,11 +1,7 @@
-// Content-addressed 2-phase missing-hash ZIR closure shipping & `codec_bin`
-// wire framing with spec-exact BLAKE3-256 (`zed/backend/dist_exec/closure_ship.zed`,
-// `design/05-04 §4.4`):
-// - Phase 1 (`ship_want_hashes`): O(V + E) iterative transitive missing-hash diff
-//   using a flat stack buffer (zero `.slice` pops; 0 bytes shipped on warm hit)
-// - Phase 2 (`ship_encode_closure_frame` / `ship_decode_closure_frame`): canonical
-//   little-endian `codec_bin` framing ("ZEDC" v1) with anti-OOM bounds checks
-// - Cryptographic BLAKE3-256 (`dist_blake3_u8`) matching official vectors bit-for-bit
+// `zed::backend::dist_exec::closure_ship` (`zed/backend/dist_exec/closure_ship.zed`, `PortCaps = []`).
+// Content-addressed 2-phase ZIR closure shipping: O(V + E) iterative missing-hash diff
+// (`ship_want_missing_ids`), canonical LE `codec_bin` ("ZEDC" v1) wire framing with anti-OOM caps,
+// and spec-exact single/multi-chunk Merkle BLAKE3-256 (`dist_blake3_u8`).
 
 // --- Compact Helpers & Exact BLAKE3-256 Compression ---
 
@@ -112,7 +108,7 @@ local cs_b3_words(bs: [int], start: int, count: int) -> [int] = loop {
     wi' = wi + 1;
 }.out;
 
-// Full single-chunk and multi-chunk Merkle-tree BLAKE3-256 returning 8 `u32` words.
+/// Full single-chunk and multi-chunk Merkle-tree BLAKE3-256 returning 8 `u32` words.
 dist_blake3_u8(msg: [int]) -> [int] = {
     local iv = cs_b3_iv();
     local total = msg.len;
@@ -244,9 +240,8 @@ local cs_init_roots(
     ((st.stk, st.top), (st.vis, st.err))
 };
 
-// Given a CSR closure dependency graph `(node_hashes, dep_offsets, dep_targets)`,
-// requested `root_ids`, and the worker's already-cached `worker_have_hashes`,
-// returns missing transitive closure IDs in O(V + E), or `#malformedClosureGraph`.
+/// Given a CSR closure dependency graph `(node_hashes, dep_offsets, dep_targets)`, requested
+/// `root_ids`, and cached `worker_have_hashes`, returns missing transitive IDs in O(V + E).
 ship_want_missing_ids(
     root_ids: [int],
     node_hashes: [int],
@@ -327,11 +322,11 @@ local read_u32_le(bs: [int], off: int) -> int = {
     bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
 };
 
-// Zigzag encodes signed integers for portable `u32` wire serialization.
+/// Zigzag encodes signed integers for portable `u32` wire serialization.
 ship_zigzag_encode(x: int) -> int = if x >= 0 { x * 2 } else { (-x) * 2 - 1 };
 ship_zigzag_decode(u: int) -> int = if (u mod 2) == 0 { u div 2 } else { -((u + 1) div 2) };
 
-// Derives a deterministic 64-bit cache key from a BLAKE3-256 8-word digest.
+/// Derives a deterministic 64-bit cache key from a BLAKE3-256 8-word digest.
 ship_closure_key(digest: [int]) -> int =
     cs_get(digest, 0, 0) + cs_get(digest, 1, 0) * 4294967296;
 
@@ -353,7 +348,7 @@ struct DecodedClosureFrame {
     cert_words: [int],
 }
 
-// Encodes canonical `codec_bin` ZIR closure payload (36-byte fixed header) + 44-byte BLAKE3-256 header.
+/// Encodes a canonical `codec_bin` ZIR closure payload (36B header) + 44B `"ZEDC"` BLAKE3-256 frame.
 ship_encode_closure_frame(
     grant_mask: int,
     is_cryptosafe: bool,
@@ -417,7 +412,7 @@ local cs_read_digest(frame: [int]) -> [int] = loop {
     wi' = wi + 1;
 }.out;
 
-// Check 1 pre-decode framing & BLAKE3-256 content-hash verification.
+/// Check 1 pre-decode framing & BLAKE3-256 content-hash verification (`#corruptClosure`, `#hashMismatch`).
 ship_verify_frame_hash(frame: [int]) -> #ok | #corruptClosure | #hashMismatch =
     if frame.len < 44 || frame.len > 1048576 || !cs_has_magic(frame) {
         #corruptClosure
@@ -429,8 +424,8 @@ ship_verify_frame_hash(frame: [int]) -> #ok | #corruptClosure | #hashMismatch =
         #hashMismatch
     };
 
-// Decodes a `codec_bin` closure frame with strict magic/version, exact length,
-// zero trailing bytes, and anti-OOM caps (`<= 1 MiB`, `<= 65,536` nodes/cert words).
+/// Decodes a `codec_bin` closure frame with strict magic/version, exact length, zero trailing bytes,
+/// and anti-OOM caps (`<= 1 MiB`, `<= 65,536` nodes/cert words).
 ship_decode_closure_frame(frame: [int]) -> DecodedClosureFrame | #corruptClosure =
     if frame.len < 80 || frame.len > 1048576 || !cs_has_magic(frame) {
         #corruptClosure

@@ -1,15 +1,15 @@
-// Exhaustive wildcard-free `TargetProfile` & `TargetHooks` manifest in pure Zed
-// (`R9-02b/mlir-llvm`, `design/05-04 §§4-5`, matching `crates/zed-codegen/src/strategy`).
+// `zed::backend::mlir_llvm::targets` (`zed/backend/mlir_llvm/targets.zed`, `PortCaps = []`).
+// Exhaustive wildcard-free `TargetProfile` & `TargetHooks` manifest covering 13 targets:
+// CPUs (`1..=4`), Wasm (`5..=6`), MCUs (`7..=8`), HDL (`9`), and GPUs (`10..=13`, incl. Vulkan).
 //
-// Targets `1..=12` match `zed_codegen::strategy::ALL_TARGETS` 1-to-1; target `13`
-// extends GPU coverage with Vulkan / SPIR-V (`GpuVulkanSpirv`).
-// Backends: 1 = Cranelift, 2 = MlirLlvm, 3 = Wami, 4 = PureZed.
-// Fp8Support: 0 = None, 1 = Emulated, 2 = E4m3E5m2, 3 = Cdna3Fnuz.
-// DitSupport: 1 = IntelDoit, 2 = ArmDit, 3 = RiscvZkt, 4 = SoftwareBranchless, 5 = HardwareClockedIso.
-// Scheduler: 1 = HeartbeatWorkStealing, 2 = SerialCooperative, 3 = GpuPipelineBarrier, 4 = StaticClockedPipeline.
-// Carriers: 1 = I64, 2 = F64, 3 = F32, 4 = Fp8, 5 = FixedPoint, 6 = QuantI4.
-// LowerSupport: 0 = Native, 1 = VerifiedEmulation, 2 = TargetBlocker.
+// Backends: 1=Cranelift, 2=MlirLlvm, 3=Wami, 4=PureZed.
+// Fp8Support: 0=None, 1=Emulated, 2=E4m3E5m2, 3=Cdna3Fnuz.
+// DitSupport: 1=IntelDoit, 2=ArmDit, 3=RiscvZkt, 4=SoftwareBranchless, 5=HardwareClockedIso.
+// Scheduler: 1=HeartbeatWorkStealing, 2=SerialCooperative, 3=GpuPipelineBarrier, 4=StaticClocked.
+// Carriers: 1=I64, 2=F64, 3=F32, 4=Fp8, 5=FixedPoint, 6=QuantI4.
+// LowerSupport: 0=Native, 1=VerifiedEmulation, 2=TargetBlocker.
 
+/// Exhaustive per-target hardware capability, SIMD, FP8, DIT, and scheduler descriptor.
 struct MlirTargetProfile {
     target_id: int = 1,
     primary_backend: int = 1,
@@ -35,7 +35,7 @@ target_min_tau_fork_us() -> int = 30;
 target_is_gpu(tid: int) -> bool = tid >= 10 && tid <= 13;
 target_is_cpu(tid: int) -> bool = tid >= 1 && tid <= 4;
 
-// Exhaustive wildcard-free `TargetProfile` lookup (`1..=13`), failing closed with `#targetBlocker`.
+/// Exhaustive wildcard-free `TargetProfile` lookup (`1..=13`), failing closed with `#targetBlocker`.
 target_profile_of(tid: int) -> MlirTargetProfile | #targetBlocker {
     if tid == 1 {
         MlirTargetProfile(
@@ -159,8 +159,8 @@ target_profile_of(tid: int) -> MlirTargetProfile | #targetBlocker {
     }
 }
 
-// Exhaustive per-carrier `TargetHooks` disposition:
-// 0 = Native, 1 = VerifiedEmulation, 2 = TargetBlocker; fails closed on invalid target/carrier.
+/// Exhaustive per-carrier `TargetHooks` disposition:
+/// `0` = Native, `1` = VerifiedEmulation, `2` = TargetBlocker; fails closed on invalid IDs.
 target_hook_support(tid: int, carrier: int) -> int | #targetBlocker {
     if tid < 1 || tid > 13 || carrier < 1 || carrier > 6 {
         #targetBlocker
@@ -183,6 +183,7 @@ target_hook_support(tid: int, carrier: int) -> int | #targetBlocker {
     }
 }
 
+/// Canonical target profile name for target IDs `1..=13`, or `#targetBlocker`.
 target_name(tid: int) -> Utf8String | #targetBlocker {
     if tid == 1 {
         "x86_64-avx2"
@@ -215,6 +216,7 @@ target_name(tid: int) -> Utf8String | #targetBlocker {
     }
 }
 
+/// Canonical LLVM target triple for target IDs `1..=13`, or `#targetBlocker`.
 target_llvm_triple(tid: int) -> Utf8String | #targetBlocker {
     if tid == 1 || tid == 2 {
         "x86_64-unknown-linux-gnu"
@@ -241,9 +243,8 @@ target_llvm_triple(tid: int) -> Utf8String | #targetBlocker {
     }
 }
 
-// Port capability matrix (`design/05-04 §5`):
-// Ports: 0=stdio, 1=fs, 2=clock, 3=net, 4=process, 5=foreign, 6=gpu_buffer, 7=fifo_pin.
-// Returns 1 if admitted, `#targetBlocker` on unsupported target/port (no silent fallback).
+/// Port capability matrix (`0=stdio, 1=fs, 2=clock, 3=net, 4=process, 5=foreign, 6=gpu_buffer,
+/// 7=fifo_pin`). Returns `1` if admitted or `#targetBlocker` on unsupported target/port.
 target_check_port(tid: int, port_kind: int) -> int | #targetBlocker {
     if tid < 1 || tid > 13 || port_kind < 0 || port_kind > 7 {
         #targetBlocker
@@ -260,10 +261,8 @@ target_check_port(tid: int, port_kind: int) -> int | #targetBlocker {
     }
 }
 
-// Fail-closed lowering-plan pass audit (mirrors `zed_codegen::strategy::validate`).
-// Pass kinds: 1=MlirZirToLinalg, 2=MlirTileVector, 3=MlirLinalgToGpu, 4=EmitHwFpu,
-//             5=EmitParFork, 6=EmitAffineStride, 7=EmitXorSwizzle,
-//             8=SecretBranchIfConvert, 9=SecretIndexedLookup, 10=CompileTimeRankSearch.
+/// Fail-closed lowering-plan pass audit (`pass_kind`: 1=ZirToLinalg, 2=TileVector, 3=LinalgToGpu,
+/// 4=HwFpu, 5=ParFork, 6=AffineStride, 7=XorSwizzle, 8=SecretBranch, 9=SecretLut, 10=RankSearch).
 target_validate_pass(
     tid: int,
     pass_kind: int,
@@ -293,7 +292,7 @@ target_validate_pass(
     }
 }
 
-// Constant-time O(1) zero-allocation `TargetHooks` + port + pass lookup kernel for PMU scaling.
+/// Constant-time O(1) zero-allocation `TargetHooks` + port + pass lookup kernel for PMU scaling.
 targets_bench_o1_lookup(n: int) -> int {
     local base = if n < 0 { -n } else { n };
     local tid = (base mod 13) + 1;

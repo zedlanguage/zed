@@ -1,5 +1,6 @@
+// `zed::backend::mcu::emit` (`zed/backend/mcu/emit.zed`, `PortCaps = []`).
 // Bit-accurate ARM Thumb-16/Thumb-2 & RISC-V RV32IM instruction encoder,
-// packed MCU IR lowering, and post-emit machine-code verifier (`R9-02a/mcu-fixed`).
+// packed MCU IR lowering, and post-emit machine-code verifier (zero FPU/VFP opcodes).
 
 // --- Target & Error Codes (aligned with `targets.zed`) ---
 emit_target_cortex_m0() -> int = 1;
@@ -37,6 +38,7 @@ ir_op_heap_alloc() -> int = 24;
 ir_op_par_fork() -> int = 25;
 ir_op_gpu_dispatch() -> int = 26;
 
+/// Emitted machine-word stream and verified byte length for an MCU IR program.
 struct McuEmitReport {
     ok: bool,
     err: int,
@@ -48,6 +50,7 @@ local emit_w_get(v: Vec(int), idx: int, def: int) -> int =
     v[idx] else #outOfBounds -> def;
 
 // --- 1. RISC-V RV32IM Bit-Accurate 32-Bit Encoders ---
+/// Encode an RV32IM R-type instruction word (`funct7 | rs2 | rs1 | funct3 | rd | opcode`).
 rv32_enc_r(funct7: int, rs2: int, rs1: int, funct3: int, rd: int, opcode: int) -> int =
     bitOr(
         bitOr(shl(bitAnd(funct7, 127), 25), shl(bitAnd(rs2, 31), 20)),
@@ -106,7 +109,8 @@ thumb16_sub_sp(word_cnt: int) -> int = bitOr(45184, bitAnd(word_cnt, 127));
 thumb16_add_sp(word_cnt: int) -> int = bitOr(45056, bitAnd(word_cnt, 127));
 thumb16_bx_lr() -> int = 18288;
 
-// 32-bit Thumb-2 (Cortex-M4-no-FPU only): `MUL Rd, Rn, Rm`, `SMULL RdLo, RdHi, Rn, Rm`, and `ADD.W Rd, Rn, Rm`.
+// 32-bit Thumb-2 (Cortex-M4-no-FPU only): `MUL`, `SMULL`, and `ADD.W`.
+/// Encode 32-bit Thumb-2 `MUL Rd, Rn, Rm` packed as `(hw1 << 16) | hw2`.
 thumb2_mul(rd: int, rn: int, rm: int) -> int = {
     local hw1 = bitOr(64256, bitAnd(rn, 15));
     local hw2 = bitOr(61440, bitOr(shl(bitAnd(rd, 15), 8), bitAnd(rm, 15)));
@@ -126,12 +130,14 @@ thumb2_add_w(rd: int, rn: int, rm: int) -> int = {
 };
 
 // --- 3. Post-Emit Machine-Code Verifier (Zero FPU/VFP Opcodes, Flash Budget) ---
+/// Returns true iff RV32 low 7-bit opcode falls in FP space (LOAD/STORE-FP, FMA, OP-FP).
 rv32_word_is_fpu(w: int) -> bool = {
     local op = bitAnd(w, 127);
     op == 7 || op == 39 || op == 67 || op == 71 || op == 75 || op == 79 || op == 83
 };
 
-// ARMv7-M §A5.3.18: 32-bit coprocessor/VFP/FP space spans `hw1[15:10] in {111011, 111111}` (`(hw1 & 0xEC00) == 0xEC00`).
+/// ARMv7-M §A5.3.18: 32-bit coprocessor/VFP/FP space spans `hw1[15:10] in {111011, 111111}`
+/// (`(hw1 & 0xEC00) == 0xEC00`, decimal `60416`).
 thumb_word_is_vfp(w: int) -> bool =
     if w <= 65535 {
         false
@@ -140,6 +146,7 @@ thumb_word_is_vfp(w: int) -> bool =
         bitAnd(hw1, 60416) == 60416
     };
 
+/// Post-emit verifier enforcing zero FPU/VFP opcodes, zero Thumb-2 words on M0, and Flash cap.
 mcu_verify_emitted_words(target_id: int, words: Vec(int), flash_budget: int) -> int =
     if target_id < 1 || target_id > 3 {
         emit_err_unknown_target()
@@ -177,7 +184,9 @@ mcu_verify_emitted_words(target_id: int, words: Vec(int), flash_budget: int) -> 
     };
 
 // --- 4. Packed MCU IR Lowering & Machine-Word Emission ---
-// Input `ir_bs`: 4 bytes per IR op = [opcode, dst, src1, src2_or_imm].
+/// Lower packed MCU IR (`ir_bs`: 4 bytes/op = `[opcode, dst, src1, src2_or_imm]`) to verified
+/// ARM Thumb-16/Thumb-2 or RV32IM machine words; rejects FPU/heap/par/GPU ops fail-closed.
+/// Synthesizes 3-address Cortex-M0 multiply via MOV + 2-address Thumb-16 `MULS`.
 mcu_emit_ir_program(target_id: int, frame_bytes: int, ir_bs: Bytes, flash_budget: int) -> McuEmitReport =
     if target_id < 1 || target_id > 3 {
         McuEmitReport(ok: false, err: emit_err_unknown_target(), code_bytes: 0, words: [])

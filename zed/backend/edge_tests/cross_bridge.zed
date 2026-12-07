@@ -1,13 +1,11 @@
-// Cross-target lowering bridge composing `zed/backend/edge_tests.zed` with all
-// four sealed edge target stacks (`wasm`, `wasm_simd`, `mcu`, `hdl`) for unified
-// differential execution, adversarial TargetBlocker verification, and pinned
-// 3-way PMU scaling (`R9-02a/edge-oracle`).
+// `zed::backend::edge_tests::cross_bridge` (`zed/backend/edge_tests/cross_bridge.zed`, `PortCaps = []`).
+// Cross-target lowering bridge composing `edge_tests` with `wasm`, `wasm_simd`, `mcu`, and `hdl`
+// for unified differential execution, adversarial TargetBlocker checks, and 3-way PMU scaling.
 
 // --- 1. Target 1 (WasmGC & Wasm SIMD128) Cross-Target Lowering Bridge ---
 
-// Lower Workload 1 FIR/MAC for a given input vector into real WasmGC bytecode.
-// Fails closed with `#invalidZirOp` when inputs leave the exact non-wrapping
-// 16-bit equivalence domain (preventing silent 64-bit vs 16-bit divergence).
+/// Lowers Workload 1 FIR/MAC into WasmGC bytecode; fails closed with `#invalidZirOp` when inputs
+/// leave the exact non-wrapping 16-bit equivalence domain (preventing 64-bit vs 16-bit divergence).
 edge_lower_fir_wasm(
     x0: int,
     x1: int,
@@ -45,7 +43,7 @@ edge_lower_fir_wasm(
         wasm_emit_zir_module(ops, args, WASM_TARGET_SIMD128(), is_cryptosafe)
     };
 
-// Lower Workload 2 affine MAC chain `((x + a) * b - c)` into real WasmGC bytecode.
+/// Lowers Workload 2 affine MAC chain `((x + a) * b - c)` into `@cryptosafe` WasmGC bytecode.
 edge_lower_mac_wasm(
     x: int,
     a: int,
@@ -102,8 +100,8 @@ edge_wasm_adversarial_check() -> int = {
 
 // --- 2. Target 2 (FPU-less MCU RV32IM / Cortex-M4 / Cortex-M0) Bridge ---
 
-// Emit real RV32IM / Cortex-M4 / Cortex-M0 machine words for Workload 1 FIR true-branch:
-// Input regs: r4=x0, r5=x1, r6=x2, r7=3 -> output r3 = ((x0 + x1) << 1) + (x2 * 3).
+/// Emits RV32IM / Cortex-M4 / Cortex-M0 machine words for Workload 1 FIR true-branch
+/// (`r4=x0, r5=x1, r6=x2, r7=3` -> `r3 = ((x0 + x1) << 1) + (x2 * 3)`).
 edge_mcu_emit_fir_words(target_id: int) -> Vec(int) = {
     // 4-byte packed IR: [op, rd, r1, r2] (all rd in 3..=7, zero FPU, valid on M0/M4/RV32IM).
     local ir = Bytes(
@@ -117,10 +115,8 @@ edge_mcu_emit_fir_words(target_id: int) -> Vec(int) = {
     if em.ok { em.words } else { [] }
 };
 
-// Emit real RV32IM / Cortex-M4 machine words for Workload 2 Affine MAC + FixedMulHi +
-// Stack frame spill/reload + shift-add CORDIC_STEP:
-// Input regs: r4=x, r5=a, r6=b, r7=c -> r3 = ((x + a) * b - c), r6 = mul_hi(r3, r4),
-// spilled/reloaded via [sp+0], r4 = r6 + (r6 >> 2), r3 = r3 + r4.
+/// Emits RV32IM / Cortex-M4 words for Workload 2 Affine MAC + `FIXED_MUL_HI` + frame spill/reload
+/// + shift-add `CORDIC_STEP` (`r4=x, r5=a, r6=b, r7=c` -> `r3`).
 edge_mcu_emit_mac_fixed_words(target_id: int) -> Vec(int) = {
     local ir = Bytes(
         1, 3, 4, 5,  // ADD r3, r4, r5        -> r3 = x + a
@@ -137,7 +133,7 @@ edge_mcu_emit_mac_fixed_words(target_id: int) -> Vec(int) = {
     if em.ok { em.words } else { [] }
 };
 
-// Verify Fixed(16, 16) saturating MAC parity (including negative tie-to-even & saturation) + CORDIC DSP.
+/// Verifies Fixed(16, 16) saturating MAC parity (negative tie-to-even & saturation) + CORDIC DSP.
 edge_mcu_fixed_cordic_check() -> int = {
     local q16 = fixed_fmt_q16_16(fixed_mode_saturating());
     local p1 = fixed_mul(q16, 98304, 131072);
@@ -156,7 +152,7 @@ edge_mcu_fixed_cordic_check() -> int = {
         + (if dsp.ok { 1 } else { 0 })
 };
 
-// Verify fail-closed MCU rejections (FPU, heap, par_fork, GPU port, M0 Thumb-2, Fixed overflow/div0, cycle).
+/// Verifies fail-closed MCU rejections (FPU, heap, par_fork, GPU port, M0 Thumb-2, overflow, cycle).
 edge_mcu_adversarial_check() -> int = {
     local r1 = if mcu_emit_ir_program(3, 0, Bytes(20, 3, 4, 5), 65536).err == emit_err_fpu_rejected() { 1 } else { 0 };
     local r2 = if mcu_emit_ir_program(3, 0, Bytes(24, 3, 4, 5), 65536).err == emit_err_heap_alloc_rejected() { 1 } else { 0 };
@@ -254,7 +250,7 @@ edge_hdl_adversarial_check() -> int = {
 
 // --- 4. Unified Cross-Target PMU Scaling Drivers (3-Way Linear & O(1) ExpectZero) ---
 
-// Real O(N) 3-way compilation & oracle sweep across WasmGC + Wasm SIMD128 + MCU RV32IM + HDL SV2012.
+/// Runs an O(N) 3-way compilation sweep across WasmGC, Wasm SIMD128, MCU RV32IM, and HDL SV2012.
 edge_bench_3way_compile_sweep(n: int, slots_bs: Bytes, ir_bs: Bytes) -> int = {
     local w_len = wasm_bench_emit_zir_ops(n).len;
     local s_len = wasm_simd_bench_emit_lut_groups(n).len;
@@ -263,7 +259,7 @@ edge_bench_3way_compile_sweep(n: int, slots_bs: Bytes, ir_bs: Bytes) -> int = {
     if m_sum <= 0 { -1 } else { w_len + s_len + h_len + (if m_sum > 0 { n } else { 0 }) }
 };
 
-// Strictly O(1), zero-allocation cross-target capability & TargetHooks probe across ALL 4 backends!
+/// Strictly O(1), zero-allocation capability & TargetHooks probe across all 4 edge backends.
 edge_bench_all_targets_o1_probe(seed: int) -> int =
     edge_o1_profile_probe(seed)
         + wasm_bench_target_hooks_o1(seed)

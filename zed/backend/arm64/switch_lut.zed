@@ -1,10 +1,7 @@
-// Self-hosted pure-Zed AArch64 (ARMv8.4-A) 32-bit machine-code switch emitter
-// (`zed/backend/arm64/switch_lut.zed`, `R9-04b/match-switch-lut-selfhost`):
-// 1. Zero-relocation PC-relative `.rodata` LUT (`ADR + LDR x0, [x10, x9, LSL #3]`)
-// 2. Indirect jump table (`ADR + LDRSW x11, [x10, x9, LSL #2] + ADD x10, x10, x11 + BR x10`)
-// 3. Strictly iterative balanced `O(log K)` binary-search tree (`CMP + B.LT + B.EQ + B`)
-// 4. `@cryptosafe` `MSR DIT, #1` + branchless `CSEL` + `EOR` scrub + `MSR DIT, #0` (zero branches!)
-// All emitters optionally emit a boxed `Unknown` tag guard before range-sub / LUT indexing.
+// `zed::backend::arm64::switch_lut` (`zed/backend/arm64/switch_lut.zed`, `PortCaps = []`).
+// ARMv8.4-A 32-bit switch emitters: PC-relative `.rodata` LUT (`ADR+LDR`), indirect jump table
+// (`ADR+LDRSW+ADD+BR`), iterative O(log K) bsearch, and `@cryptosafe` `MSR DIT` + branchless `CSEL`
+// + `EOR` scrub. All emitters optionally guard boxed `Unknown` scrutinees via `expected_tag >= 0`.
 
 local a64s_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 local a64s_si(v: [int], i: int, val: int) -> [int] =
@@ -97,8 +94,8 @@ local a64s_emit_imm64(buf: [int], xd: int, imm: int) -> [int] = {
 
 // --- 1. Zero-Relocation PC-Relative `.rodata` LUT Emitter ---
 
-// Emits `int64_t fn(int64_t key)` (or `fn(tag, key)` when `expected_tag >= 0`)
-// via `ADR x10, #tbl; LDR x0, [x10, x9, LSL #3]; RET`.
+/// Emits `int64_t fn(int64_t key)` (or `fn(tag, key)` when `expected_tag >= 0`) via an 8-byte-aligned
+/// PC-relative `.rodata` LUT (`ADR x10, #tbl; LDR x0, [x10, x9, LSL #3]; RET`).
 arm64_emit_rodata_lut_fn(
     lo: int,
     lut_vals: [int],
@@ -148,8 +145,8 @@ arm64_emit_rodata_lut_fn(
 
 // --- 2. AArch64 Indirect Jump-Table Emitter (`ADR`/`LDRSW`/`ADD`/`BR`) ---
 
-// Emits `int64_t fn(int64_t key, int64_t y)` (or `fn(tag, key, y)` when `expected_tag >= 0`)
-// where arm `a` computes `y + arm_addends[a]` via `ADR + LDRSW + ADD + BR`.
+/// Emits `int64_t fn(int64_t key, int64_t y)` (or `fn(tag, key, y)` when `expected_tag >= 0`)
+/// where arm `a` computes `y + arm_addends[a]` via `ADR + LDRSW + ADD + BR`.
 arm64_emit_jump_table_fn(
     lo: int,
     arm_addends: [int],
@@ -240,6 +237,8 @@ local a64s_keys_strict_asc(keys: [int]) -> bool =
         ok' = a64s_gi(keys, i, 0) < a64s_gi(keys, i + 1, 0);
     }.ok;
 
+/// Emits an iterative balanced O(log K) AArch64 binary-search tree (`CMP/B.LT/B.NE/B`) over strictly
+/// ascending `(keys[i], vals[i])`; returns `[]` fail-closed on empty, unsorted, or mismatched input.
 arm64_emit_bsearch_fn(
     keys: [int],
     vals: [int],
@@ -329,6 +328,8 @@ arm64_emit_bsearch_fn(
 
 // --- 4. `@cryptosafe` `MSR DIT` + Branchless `CSEL` + Scratch Scrub (Zero Branches!) ---
 
+/// Emits `@cryptosafe` FEAT_DIT (`MSR DIT, #1`..`#0`) zero-branch `CSEL` selection with `EOR` scrub
+/// of `x9..x14`. Iterates keys in reverse (`n - 1 - i`) so earlier duplicate arms win.
 arm64_emit_cryptosafe_ct_fn(
     keys: [int],
     vals: [int],

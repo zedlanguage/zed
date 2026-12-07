@@ -1,13 +1,6 @@
-// Cross-device wave / GPU-barrier scheduler driven strictly by verified
-// `TraceOrderCert` Naiad pointstamp frontiers `(epoch, loop_iter)` and affine
-// hyperplane ranks `t(x) = w . x` (`zed/backend/dist_exec/frontier_sched.zed`,
-// `design/05-04 §4.3-4.5`):
-// - O(V + E) iterative schedule construction using 8-bit LSD radix sort by rank
-// - Fail-closed rejection on unverified barriers (`#unverifiedBarrier`) and
-//   frontier/rank regression (`#frontierRegression`)
-// - Antichain rank coalescing with minimal cross-device barriers
-// - Bit-exact partition-invariant execution across `1 == 2 == 4 == 8` devices
-//   using canonical balanced pairwise tree reduction with a non-associative combiner
+// `zed::backend::dist_exec::frontier_sched` (`zed/backend/dist_exec/frontier_sched.zed`, `PortCaps = []`).
+// Cross-device wave/barrier scheduler driven by `TraceOrderCert` Naiad frontiers `(epoch, loop_iter)`
+// and affine hyperplane ranks `t(x) = w . x`, with O(V + E) LSD radix sort and `1==2==4==8` parity.
 
 local fs_get(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
 local fs_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
@@ -73,7 +66,7 @@ local fs_empty_task() -> WaveTask = WaveTask(
 
 local fs_empty_barriers() -> [WaveBarrier] = [];
 
-// Computes affine hyperplane schedule rank `t(x) = w . x`.
+/// Computes affine hyperplane schedule rank `t(x) = w . x` (`1 <= dim <= 8`).
 sched_compute_hyperplane_rank(weights: [int], coords: [int]) -> int | #invalidTaskGraph =
     if weights.len < 1 || weights.len > 8 || weights.len != coords.len {
         #invalidTaskGraph
@@ -134,8 +127,8 @@ local fs_sort_indices_by_rank(ranks: [int], max_rank: int) -> [int] = {
 
 local fs_device_count_valid(d: int) -> bool = d == 1 || d == 2 || d == 4 || d == 8;
 
-// Validates `TraceOrderCert` monotonicity across all edges, coalesces equal-rank
-// antichain tasks in O(V + E), and emits minimal cross-device barriers.
+/// Validates `TraceOrderCert` monotonicity across all edges, coalesces equal-rank antichain tasks
+/// via O(V + E) LSD radix sort, and emits minimal cross-device barriers.
 sched_build_wave_schedule(
     tasks: [WaveTask],
     edge_srcs: [int],
@@ -245,9 +238,8 @@ sched_build_wave_schedule(
         }
     };
 
-// Verifies an observed execution replay trace: rejects rank regression
-// (`#frontierRegression`) and any rank advance missing a verified barrier
-// (`#unverifiedBarrier`).
+/// Verifies an observed execution replay trace, rejecting rank regression (`#frontierRegression`)
+/// and any rank advance missing a verified barrier (`#unverifiedBarrier`).
 sched_verify_replay_trace(
     replay_ranks: [int],
     replay_has_barrier_before: [bool],
@@ -346,9 +338,8 @@ sched_wave_device_partials(wvals: [int], num_devices: int) -> [int] = {
     }.out
 };
 
-// Executes each verified antichain wave partitioned across `sched.num_devices`
-// aligned blocks (`1`, `2`, `4`, or `8`), reduces per device, and combines device
-// partials via balanced pairwise binary tree for bit-exact `1 == 2 == 4 == 8` parity.
+/// Executes each verified antichain wave across `sched.num_devices` aligned blocks (`1, 2, 4, 8`)
+/// and combines per-device partials via balanced pairwise tree for bit-exact `1==2==4==8` parity.
 sched_execute_partition_invariant(sched: WaveSchedule, tasks: [WaveTask]) -> int = {
     local num_waves = sched.wave_ranks.len;
     local st = loop {
@@ -375,10 +366,8 @@ sched_execute_partition_invariant(sched: WaveSchedule, tasks: [WaveTask]) -> int
     if st.acc <= 0 { 1 } else { st.acc }
 };
 
-// Non-vacuous O(n) scaling driver: builds an `n`-task layered Naiad frontier DAG
-// with verified affine hyperplane ranks `t(ep, it) = 4 * ep + it` (`it in 0..4`,
-// strictly satisfying `w . [0, 1] = 1` and `w . [1, -3] = 1`), builds a 4-device
-// schedule, verifies the replay trace, and executes partition-invariant reduction.
+/// O(N) scaling driver building an `n`-task layered Naiad frontier DAG (`t(ep, it) = 4*ep + it`),
+/// scheduling across 4 devices, verifying the replay trace, and running partition-invariant reduction.
 sched_bench_frontier_waves(n: int) -> int = {
     local weights = [4, 1];
     local built = loop {

@@ -1,8 +1,7 @@
-// Browser Zed0 Compiler Bundle Builder: emits a compact standalone Wasm binary
-// combining a safe growing browser runtime shim (zed_browser_alloc/free/handles)
-// with an executable Zed0 lexer (zed_zed0_lex_count) and recursive-descent
-// expression parser + evaluator (zed_zed0_eval_expr, zed_zed0_last_err), ready
-// for direct browser embedding in R9-01c/docs-live-runner.
+// `zed::backend::wasm_simd::browser_zed0` (`zed/backend/wasm_simd/browser_zed0.zed`, `PortCaps = []`).
+// Browser Zed0 Compiler Bundle Builder emitting a compact core-Wasm MVP binary combining a
+// checked growing bump allocator (`zed_browser_alloc`/`free`/`handle_count`), Zed0 lexer
+// (`zed_zed0_lex_count`), and checked recursive-descent evaluator (`zed_zed0_eval_expr`).
 
 WS_ZED0_ABI_VERSION() -> int = 1;
 WS_ZED0_ERR_OK() -> int = 0;
@@ -62,9 +61,9 @@ ws_z0_section(sec_id: int, payload: Vec(int)) -> Vec(int) =
 ws_z0_name(bytes: Vec(int)) -> Vec(int) =
     ws_z0_append(ws_z0_push_uleb([], bytes.len), bytes);
 
-// Safe growing bump allocator (func 0): alloc(len: i32) -> i32, returns -1 on invalid/OOM.
-// Reserves an 8B LIVE header at ptr-8 (0x5A454431); g0 starts at 1016 so first payload is 1024.
-// Globals: g0=bump(1016), g1=live_handles(0), g2=pos(0), g3=end(0), g4=err(0), g5=depth(0).
+/// Safe growing bump allocator (func 0): `alloc(len: i32) -> i32`, returning `-1` on invalid/OOM.
+/// Reserves an 8B LIVE header at `ptr - 8` (`0x5A454431`); `g0` starts at 1016 (first ptr = 1024).
+/// Globals: `g0=bump(1016), g1=live_handles(0), g2=pos(0), g3=end(0), g4=err(0), g5=depth(0)`.
 ws_z0_body_alloc() -> Vec(int) = {
     local a0 = ws_z0_push_sleb([1, 3, 127, 32, 0, 65, 0, 72, 32, 0, 65], 1048576);
     local a1 = ws_z0_append(a0, [
@@ -93,7 +92,7 @@ ws_z0_body_alloc() -> Vec(int) = {
     ])
 };
 
-// Free (func 1): validates ptr & LIVE header 0x5A454431 once, decrements g1 without rewinding g0.
+/// Free (func 1): validates `ptr` & LIVE header `0x5A454431` once, decrements `g1` (no `g0` rewind).
 ws_z0_body_free() -> Vec(int) = {
     local bf0 = ws_z0_push_sleb([
         0,
@@ -109,7 +108,7 @@ ws_z0_body_free() -> Vec(int) = {
     ])
 };
 
-// Internal skip_ws (func 5): advances g2 past ASCII whitespace (<= 32) and `//...\n` comments.
+/// Internal `skip_ws` (func 5): advances `g2` past ASCII whitespace (`<= 32`) and `//...\n` comments.
 ws_z0_body_skip_ws() -> Vec(int) = [
     1, 1, 127,
     2, 64, 3, 64,
@@ -133,11 +132,11 @@ ws_z0_body_skip_ws() -> Vec(int) = [
     11, 11, 11
 ];
 
-// Zed0 lexer token counter (func 6): zed_zed0_lex_count(ptr: i32, len: i32) -> i32
-// Counts integer literals, identifiers, and core operators; returns -1 on invalid/OOB input.
+/// Zed0 lexer token counter (func 6): `zed_zed0_lex_count(ptr: i32, len: i32) -> i32`.
+/// Counts integer literals, identifiers, and core operators; returns `-1` on invalid/OOB input.
 ws_z0_body_lex_count() -> Vec(int) = [
     1, 3, 127,
-    // bounds check: ptr < 0 || len < 0 || ptr > 1048576 || len > 1048576 || ptr + len > mem_bytes -> return -1
+    // Fail-closed bounds check (`ptr`/`len` in `0..=1 MiB` and `ptr + len <= mem_bytes`) -> `-1`.
     32, 0, 65, 0, 72, 32, 1, 65, 0, 72, 114,
     32, 0, 65, 128, 128, 192, 0, 74, 114,
     32, 1, 65, 128, 128, 192, 0, 74, 114,
@@ -186,10 +185,10 @@ ws_z0_body_lex_count() -> Vec(int) = [
     32, 3, 11
 ];
 
-// Recursive-descent parser & evaluator:
-//   func 7 = parse_expr() -> i64 (checked additive + / -, overflow sets g4=3)
-//   func 8 = parse_term() -> i64 (checked * and Euclidean / with div-by-zero & overflow guards)
-//   func 9 = parse_factor() -> i64 (checked unary '-', '(expr)', checked integer literal, depth guard)
+/// Recursive-descent parser & evaluator:
+/// - func 7 = `parse_expr() -> i64` (checked `+` / `-`, overflow sets `g4 = 3`)
+/// - func 8 = `parse_term() -> i64` (checked `*` and Euclidean `/` with div-by-zero & overflow checks)
+/// - func 9 = `parse_factor() -> i64` (checked unary `-`, `(expr)`, integer literal, depth limit 64).
 ws_z0_body_parse_expr() -> Vec(int) = [
     2, 3, 126, 1, 127,
     16, 8, 33, 0,
@@ -320,7 +319,7 @@ ws_z0_body_parse_factor() -> Vec(int) = {
     ])
 };
 
-// Exported evaluator entrypoint (func 10): zed_zed0_eval_expr(ptr: i32, len: i32) -> i64
+/// Exported evaluator entrypoint (func 10): `zed_zed0_eval_expr(ptr: i32, len: i32) -> i64`.
 ws_z0_body_eval_expr() -> Vec(int) = [
     2, 1, 126, 1, 127,
     65, 0, 36, 4, 65, 0, 36, 5,
@@ -337,7 +336,7 @@ ws_z0_body_eval_expr() -> Vec(int) = [
     32, 2, 11
 ];
 
-// Build the complete V8-instantiable Browser Zed0 Compiler Bundle Wasm binary!
+/// Assemble the complete V8-instantiable Browser Zed0 Compiler Bundle Wasm binary.
 ws_emit_browser_zed0_bundle() -> Vec(int) = {
     // Types: 0:(i32)->i32, 1:()->i32, 2:()->(), 3:(i32,i32)->i32, 4:()->i64, 5:(i32,i32)->i64
     local sec_type = ws_z0_section(1, [
@@ -407,6 +406,7 @@ ws_emit_browser_zed0_bundle() -> Vec(int) = {
     ws_z0_append(m4, sec_code)
 };
 
+/// Smoke-check bundle emission returning `bundle.len + WS_ZED0_ABI_VERSION()`.
 ws_browser_zed0_self_check() -> int = {
     local b = ws_emit_browser_zed0_bundle();
     b.len + WS_ZED0_ABI_VERSION()

@@ -1,10 +1,7 @@
-// Self-hosted pure-Zed Wasm32 binary switch emitter (`zed/backend/wasm/switch_br_table.zed`,
-// `R9-04b/match-switch-lut-selfhost`), validated & executed live in V8:
-// 1. Linear-memory `.rodata` constant LUT (`i64.load align=3`) for scalar & packed UTF-8 strings
-// 2. Structured dense `br_table` (`0x0e`) jump-table dispatch for effectful/general arms
-// 3. Strictly iterative balanced `O(log K)` binary-search decision tree (`i64.lt_s` + `if/else`)
-// 4. `@cryptosafe` branchless constant-time `select` (`0x1b`) — zero `br_table`/`if`/`load`!
-// All emitters optionally emit a boxed `Unknown` tag guard before unsigned range-sub / dispatch.
+// `zed::backend::wasm::switch_br_table` (`zed/backend/wasm/switch_br_table.zed`, `PortCaps = []`).
+// V8-validatable Wasm32 switch emitters: linear-memory `.rodata` scalar/UTF-8 LUT (`i64.load`),
+// dense structured `br_table` (`0x0e`), iterative O(log K) `if/else` bsearch, and `@cryptosafe`
+// branchless `select` (`0x1b`). All emitters optionally guard boxed `Unknown` via `expected_tag`.
 
 local ws_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 local ws_pop(v: [int], d: int) -> ([int], int) = {
@@ -125,6 +122,9 @@ local ws_str_lut_valid(lut_vals: [int], str_blob: [int], def_val: int) -> bool =
     }.ok
 };
 
+/// Emits a Wasm32 `.rodata` LUT module (`dispatch(key)->i64` or `dispatch(tag,key)->i64`) storing
+/// `lut_vals` at memory offset `0` and optional UTF-8 `str_blob` at `lut_vals.len * 8` (shifting
+/// packed `(off << 32 | len)` descriptors by `span * 8` so callers read linear `memory` directly).
 wasm_emit_rodata_lut_module(
     lo: int,
     lut_vals: [int],
@@ -182,9 +182,8 @@ wasm_emit_rodata_lut_module(
 
 // --- 2. Structured Wasm `br_table` (`0x0e`) Jump-Table Emitter ---
 
-// Emits a V8-validatable Wasm32 `br_table` (`0x0e`) module exporting
-// `dispatch(key, y) -> i64` (or `dispatch(tag, key, y) -> i64` when `expected_tag >= 0`)
-// where arm `a` computes `y + arm_addends[a]` and default computes `y + default_addend`.
+/// Emits a V8-validatable Wasm32 `br_table` (`0x0e`) module exporting `dispatch(key, y) -> i64`
+/// (or `dispatch(tag, key, y)` when `expected_tag >= 0`) computing `y + arm_addends[a]`.
 wasm_emit_br_table_module(
     lo: int,
     arm_addends: [int],
@@ -261,6 +260,8 @@ local ws_keys_strict_asc(keys: [int]) -> bool =
         ok' = ws_gi(keys, i, 0) < ws_gi(keys, i + 1, 0);
     }.ok;
 
+/// Emits a structured Wasm32 balanced binary-search module (`dispatch(key)->i64` or `dispatch(tag,key)`)
+/// over strictly ascending `(keys, vals)`, built iteratively via an explicit frame stack.
 wasm_emit_bsearch_module(
     keys: [int],
     vals: [int],
@@ -327,8 +328,8 @@ wasm_emit_bsearch_module(
 
 // --- 4. `@cryptosafe` Constant-Time Branchless `select` (`0x1b`) Emitter ---
 
-// Emits a strictly branchless Wasm32 module using `select` (`0x1b`) across all arms
-// with ZERO `br_table` (`0x0e`), ZERO `if` (`0x04`), ZERO `br_if` (`0x0d`), ZERO `load` (`0x29`).
+/// Emits a strictly branchless `@cryptosafe` Wasm32 module using `select` (`0x1b`) across all arms
+/// (zero `br_table`/`if`/`br_if`/`load`); scans in reverse so earlier duplicate arms win.
 wasm_emit_cryptosafe_select_module(
     keys: [int],
     vals: [int],
