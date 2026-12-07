@@ -1,0 +1,362 @@
+// Self-hosted pure-Zed WebAssembly 1.0 (Wasm32) binary interval-set module emitter
+// (`zed/backend/wasm/interval_set.zed`, `R9-04b/interval-sets-selfhost`):
+// 1. 64-bit single-word bitmask (`i64.sub + i64.lt_u 64 + i64.shr_u + i32.and`)
+// 2. Branchless inline linear unsigned subtraction (`(x - lo) <=u (hi - lo)`, `i64.le_u + i32.or`)
+// 3. Linear-memory `.rodata` compact bitset (`i32.load8_u` `0x2d` + bit shift)
+// 4. Dense-prefix `.rodata` bitset + sparse-tail hybrid (`text_escape_needed`)
+// 5. Strictly iterative balanced `O(log K)` binary-search structured `if/else` tree
+// 6. `@cryptosafe` zero-branch, zero-load, zero-shift CT (`i64.sub/i64.le_u/i32.or/select 0x1b`)
+
+local wsi_max() -> int = 9223372036854775807;
+local wsi_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+
+local wsi_append(dst: [int], src: [int]) -> [int] =
+    loop i { while i < src.len; initial out = dst; out' = out.push(wsi_gi(src, i, 0)); }.out;
+
+local wsi_uleb(buf: [int], v: int) -> [int] =
+    if v <= 0 {
+        buf.push(0)
+    } else {
+        loop {
+            initial cur = v; initial out = buf; initial done = false;
+            while !done;
+            local b = bitAnd(cur, 127);
+            local nxt = shr(cur, 7);
+            out' = out.push(if nxt > 0 { bitOr(b, 128) } else { b });
+            cur' = nxt;
+            done' = nxt == 0;
+        }.out
+    };
+
+// Exact 64-bit SLEB128 for any signed `v in [i64::MIN, i64::MAX]` (zero overflow!).
+local wsi_sleb(buf: [int], v: int) -> [int] =
+    loop {
+        initial cur = v; initial out = buf; initial done = false;
+        while !done;
+        local b = bitAnd(cur, 127);
+        local nxt = shr(cur, 7);
+        local fin = (nxt == 0 && bitAnd(b, 64) == 0) || (nxt == -1 && bitAnd(b, 64) != 0);
+        out' = out.push(if fin { b } else { bitOr(b, 128) });
+        cur' = nxt;
+        done' = fin;
+    }.out;
+
+// Converts unsigned `(lo32, hi32)` to signed `i64` without overflow (`hi32` bit 31 = sign bit).
+local wsi_u64_pair_to_i64(lo32: int, hi32: int) -> int =
+    if bitAnd(hi32, 2147483648) != 0 {
+        (hi32 - 4294967296) * 4294967296 + lo32
+    } else {
+        hi32 * 4294967296 + lo32
+    };
+
+local wsi_u64_diff_i64(lo: int, hi: int) -> int = {
+    local ll = bitAnd(lo, 4294967295);
+    local lh = bitAnd(shr(lo, 32), 4294967295);
+    local hl = bitAnd(hi, 4294967295);
+    local hh = bitAnd(shr(hi, 32), 4294967295);
+    local dl = hl - ll;
+    local br = if dl < 0 { 1 } else { 0 };
+    local wl = if dl < 0 { dl + 4294967296 } else { dl };
+    local wh = bitAnd(hh - lh - br, 4294967295);
+    wsi_u64_pair_to_i64(wl, wh)
+};
+
+local wsi_valid_ivs(ivs: [int]) -> bool =
+    if bitAnd(ivs.len, 1) != 0 || ivs.len > 8192 {
+        false
+    } else {
+        local k = ivs.len div 2;
+        loop i {
+            while i < k;
+            initial ok = true; initial prev_hi = 0;
+            local lo = wsi_gi(ivs, i * 2, 0);
+            local hi = wsi_gi(ivs, i * 2 + 1, -1);
+            local sep = i == 0 || (prev_hi != wsi_max() && prev_hi + 1 < lo);
+            ok' = ok && lo <= hi && sep;
+            prev_hi' = hi;
+        }.ok
+    };
+
+local wsi_valid_bytes(bytes: [int], span: int) -> bool =
+    if span <= 0 || span > 4096 || bytes.len < (span + 7) div 8 {
+        false
+    } else {
+        loop i {
+            while i < bytes.len; initial ok = true;
+            local b = wsi_gi(bytes, i, -1);
+            ok' = ok && b >= 0 && b <= 255;
+        }.ok
+    };
+
+local wsi_sec(buf: [int], sec_id: int, body: [int]) -> [int] =
+    wsi_append(wsi_uleb(buf.push(sec_id), body.len), body);
+
+// Wraps function body exporting `test(x: i64) -> i32` (or `test(tag: i64, x: i64) -> i32`).
+local wsi_build_module(
+    n_params: int,
+    n_i64_locals: int,
+    n_i32_locals: int,
+    code_expr: [int],
+    mem_bytes: [int],
+) -> [int] = {
+    local hdr = [0, 97, 115, 109, 1, 0, 0, 0];
+    // Type section: 1 func type `(i64...) -> (i32)` (`0x7e = 126`, `0x7f = 127`)
+    local ty_body = if n_params == 2 {
+        [1, 96, 2, 126, 126, 1, 127]
+    } else {
+        [1, 96, 1, 126, 1, 127]
+    };
+    local m1 = wsi_sec(hdr, 1, ty_body);
+    local m2 = wsi_sec(m1, 3, [1, 0]);
+    local has_mem = mem_bytes.len > 0;
+    local m3 = if has_mem { wsi_sec(m2, 5, [1, 0, 1]) } else { m2 };
+    // Export section: `"test"` (`116, 101, 115, 116`) -> func 0
+    local m4 = wsi_sec(m3, 7, [1, 4, 116, 101, 115, 116, 0, 0]);
+    // Code section: local decls + body + `0x0b` (`end`)
+    local decl_cnt = (if n_i64_locals > 0 { 1 } else { 0 }) + (if n_i32_locals > 0 { 1 } else { 0 });
+    local l0: [int] = [decl_cnt];
+    local l1: [int] = if n_i64_locals > 0 { l0.push(n_i64_locals).push(126) } else { l0 };
+    local l2: [int] = if n_i32_locals > 0 { l1.push(n_i32_locals).push(127) } else { l1 };
+    local fn_body = wsi_append(l2, code_expr).push(11);
+    local code_sec = wsi_append(wsi_uleb([1], fn_body.len), fn_body);
+    local m5 = wsi_sec(m4, 10, code_sec);
+    if has_mem {
+        // Data section: 1 active segment at memory 0, offset `i32.const 0; end`
+        local d0 = wsi_uleb([1, 0, 65, 0, 11], mem_bytes.len);
+        wsi_sec(m5, 11, wsi_append(d0, mem_bytes))
+    } else {
+        m5
+    }
+};
+
+// Appends Wasm `i64.const v` (`0x42`).
+local wsi_i64_const(buf: [int], v: int) -> [int] = wsi_sleb(buf.push(66), v);
+
+// Branchless linear unsigned-subtraction expression leaving `i32` (`0` or `1`) on stack.
+// Uses ZERO branches, ZERO memory loads, and ZERO shifts!
+local wsi_emit_linear_expr(buf: [int], x_loc: int, ivs: [int]) -> [int] = {
+    local k = ivs.len div 2;
+    if k == 0 {
+        buf.push(65).push(0)
+    } else {
+        loop i {
+            while i < k;
+            initial cur = buf;
+            local lo = wsi_gi(ivs, i * 2, 0);
+            local hi = wsi_gi(ivs, i * 2 + 1, 0);
+            local c1 = if lo == hi {
+                // `local.get x; i64.const lo; i64.eq`
+                wsi_i64_const(cur.push(32).push(x_loc), lo).push(81)
+            } else {
+                // `local.get x; i64.const lo; i64.sub; i64.const (hi-lo)u64; i64.le_u`
+                local w = wsi_u64_diff_i64(lo, hi);
+                wsi_i64_const(wsi_i64_const(cur.push(32).push(x_loc), lo).push(125), w).push(88)
+            };
+            cur' = if i > 0 { c1.push(114) } else { c1 };
+        }.cur
+    }
+};
+
+// Wraps raw `i32` hit expression with optional boxed tag guard (`expected_tag >= 0`) and `negated`.
+local wsi_wrap_tag_and_neg(raw_expr: [int], expected_tag: int, negated: bool) -> [int] = {
+    local w1 = if expected_tag >= 0 {
+        // `(local.get 0 == expected_tag) & raw_expr` (branchless `i32.and`!)
+        wsi_append(wsi_i64_const([32, 0], expected_tag).push(81), raw_expr).push(113)
+    } else {
+        raw_expr
+    };
+    if negated { w1.push(65).push(1).push(115) } else { w1 }
+};
+
+// --- 1. Single-Word 64-Bit Bitmask Wasm Module ---
+
+wasm_emit_is_bitmask64_module(
+    base: int,
+    mask_lo: int,
+    mask_hi: int,
+    negated: bool,
+    expected_tag: int,
+) -> [int] =
+    if expected_tag < -1 || mask_lo < 0 || mask_lo > 4294967295
+        || mask_hi < 0 || mask_hi > 4294967295 {
+        []
+    } else {
+        local np = if expected_tag >= 0 { 2 } else { 1 };
+        local x_loc = if expected_tag >= 0 { 1 } else { 0 };
+        local u_loc = np;
+        local mask_i64 = wsi_u64_pair_to_i64(mask_lo, mask_hi);
+        // `u = x - base; (u <u 64) & i32.wrap_i64((mask >>u (u & 63)) & 1)`
+        local e0 = wsi_i64_const([32, x_loc], base).push(125).push(34).push(u_loc);
+        local e1 = wsi_i64_const(e0, 64).push(84);
+        local e2 = wsi_i64_const(e1, mask_i64).push(32).push(u_loc).push(66).push(63)
+            .push(131).push(136).push(66).push(1).push(131).push(167).push(113);
+        wsi_build_module(np, 1, 0, wsi_wrap_tag_and_neg(e2, expected_tag, negated), [])
+    };
+
+// --- 2. Branchless Linear Unsigned-Subtraction Wasm Module ---
+
+wasm_emit_is_linear_module(ivs: [int], negated: bool, expected_tag: int) -> [int] =
+    if expected_tag < -1 || !wsi_valid_ivs(ivs) {
+        []
+    } else {
+        local np = if expected_tag >= 0 { 2 } else { 1 };
+        local x_loc = if expected_tag >= 0 { 1 } else { 0 };
+        local e = wsi_emit_linear_expr([], x_loc, ivs);
+        wsi_build_module(np, 0, 0, wsi_wrap_tag_and_neg(e, expected_tag, negated), [])
+    };
+
+// --- 3. Linear-Memory `.rodata` Compact Bitset Wasm Module (`i32.load8_u` `0x2d`) ---
+
+local wsi_emit_bitset_expr(x_loc: int, u_loc: int, base: int, span: int) -> [int] = {
+    // `u = x - base; if (u <u span) { ((i32.load8_u(u >>u 3) >>u (u & 7)) & 1) } else { 0 }`
+    local e0 = wsi_i64_const([32, x_loc], base).push(125).push(34).push(u_loc);
+    local e1 = wsi_i64_const(e0, span).push(84).push(4).push(127);
+    local e2 = e1.push(32).push(u_loc).push(66).push(3).push(136).push(167)
+        .push(45).push(0).push(0)
+        .push(32).push(u_loc).push(167).push(65).push(7).push(113)
+        .push(118).push(65).push(1).push(113)
+        .push(5).push(65).push(0).push(11);
+    e2
+};
+
+wasm_emit_is_rodata_bitset_module(
+    base: int,
+    span: int,
+    bytes: [int],
+    negated: bool,
+    expected_tag: int,
+) -> [int] =
+    if expected_tag < -1 || !wsi_valid_bytes(bytes, span) {
+        []
+    } else {
+        local np = if expected_tag >= 0 { 2 } else { 1 };
+        local x_loc = if expected_tag >= 0 { 1 } else { 0 };
+        local e = wsi_emit_bitset_expr(x_loc, np, base, span);
+        wsi_build_module(np, 1, 0, wsi_wrap_tag_and_neg(e, expected_tag, negated), bytes)
+    };
+
+// --- 4. Dense-Prefix `.rodata` Bitset + Sparse-Tail Hybrid Wasm Module ---
+
+wasm_emit_is_dense_prefix_hybrid_module(
+    p_base: int,
+    p_span: int,
+    p_bytes: [int],
+    split_hi: int,
+    tail_ivs: [int],
+    negated: bool,
+    expected_tag: int,
+) -> [int] =
+    if expected_tag < -1 || !wsi_valid_bytes(p_bytes, p_span) || !wsi_valid_ivs(tail_ivs) {
+        []
+    } else {
+        local np = if expected_tag >= 0 { 2 } else { 1 };
+        local x_loc = if expected_tag >= 0 { 1 } else { 0 };
+        local e0 = wsi_i64_const([32, x_loc], split_hi).push(87).push(4).push(127);
+        local e1 = wsi_append(e0, wsi_emit_bitset_expr(x_loc, np, p_base, p_span)).push(5);
+        local e2 = wsi_emit_linear_expr(e1, x_loc, tail_ivs).push(11);
+        wsi_build_module(np, 1, 0, wsi_wrap_tag_and_neg(e2, expected_tag, negated), p_bytes)
+    };
+
+// --- 5. Strictly Iterative Balanced `O(log K)` Binary-Search Wasm Module ---
+
+local wsi_pop(xs: [int], d: int) -> ([int], int) = {
+    local emp: [int] = [];
+    xs.pop() else #empty -> (emp, d)
+};
+
+// Explicit-stack structured `if (result i32) ... else ... end` emitter (`kind: 0=emit, 1=else, 2=end`).
+wasm_emit_is_bsearch_module(ivs: [int], negated: bool, expected_tag: int) -> [int] =
+    if expected_tag < -1 || ivs.len < 2 || !wsi_valid_ivs(ivs) {
+        []
+    } else {
+        local np = if expected_tag >= 0 { 2 } else { 1 };
+        local x_loc = if expected_tag >= 0 { 1 } else { 0 };
+        local k = ivs.len div 2;
+        local expr = loop {
+            initial sk: [int] = [0];
+            initial slo: [int] = [0];
+            initial shi: [int] = [k];
+            initial out: [int] = [];
+            while sk.len > 0;
+            local p0 = wsi_pop(sk, 0);
+            local p1 = wsi_pop(slo, 0);
+            local p2 = wsi_pop(shi, 0);
+            local kind = p0[1]; local lo = p1[1]; local hi = p2[1];
+            local n = hi - lo;
+            local mid = lo + (n div 2);
+            local is_small = kind == 0 && n <= 2;
+            local is_split = kind == 0 && n > 2;
+            // Push frames in reverse execution order:
+            // `end_outer`, `end_inner`, `right`, `else_inner`, `hit_1`, `check_hi`, `else_outer`, `left`.
+            local k1 = if is_split {
+                p0[0].push(2).push(2).push(0).push(1).push(3).push(4).push(1).push(0)
+            } else {
+                p0[0]
+            };
+            local l1 = if is_split {
+                p1[0].push(0).push(0).push(mid + 1).push(0).push(0).push(mid).push(0).push(lo)
+            } else {
+                p1[0]
+            };
+            local h1 = if is_split {
+                p2[0].push(0).push(0).push(hi).push(0).push(0).push(0).push(0).push(mid)
+            } else {
+                p2[0]
+            };
+            out' = if kind == 3 {
+                out.push(65).push(1)
+            } else if kind == 4 {
+                wsi_i64_const(out.push(32).push(x_loc), wsi_gi(ivs, lo * 2 + 1, 0)).push(87).push(4).push(127)
+            } else if kind == 1 {
+                out.push(5)
+            } else if kind == 2 {
+                out.push(11)
+            } else if is_small {
+                local sub = loop i {
+                    while i < n; initial s: [int] = [];
+                    local idx = (lo + i) * 2;
+                    s' = s.push(wsi_gi(ivs, idx, 0)).push(wsi_gi(ivs, idx + 1, 0));
+                }.s;
+                wsi_emit_linear_expr(out, x_loc, sub)
+            } else {
+                wsi_i64_const(out.push(32).push(x_loc), wsi_gi(ivs, mid * 2, 0)).push(83).push(4).push(127)
+            };
+            sk' = k1;
+            slo' = l1;
+            shi' = h1;
+        }.out;
+        wsi_build_module(np, 0, 0, wsi_wrap_tag_and_neg(expr, expected_tag, negated), [])
+    };
+
+// --- 6. `@cryptosafe` Zero-Branch, Zero-Load, Zero-Shift `select` (`0x1b`) Wasm Module ---
+
+wasm_emit_is_cryptosafe_module(ivs: [int], negated: bool, expected_tag: int) -> [int] =
+    if expected_tag < -1 || !wsi_valid_ivs(ivs) {
+        []
+    } else {
+        local np = if expected_tag >= 0 { 2 } else { 1 };
+        local x_loc = if expected_tag >= 0 { 1 } else { 0 };
+        local lin = wsi_emit_linear_expr([], x_loc, ivs);
+        local hit = if expected_tag >= 0 {
+            wsi_append(wsi_i64_const([32, 0], expected_tag).push(81), lin).push(113)
+        } else {
+            lin
+        };
+        // Branchless `select` (`0x1b`): `i32.const (hit_val); i32.const (miss_val); <hit>; select`
+        local hv = if negated { 0 } else { 1 };
+        local mv = if negated { 1 } else { 0 };
+        local expr = wsi_append([65, hv, 65, mv], hit).push(27);
+        wsi_build_module(np, 0, 0, expr, [])
+    };
+
+wasm_interval_set_self_check() -> int = {
+    local m0 = wasm_emit_is_bitmask64_module(0, 15, 1, false, -1);
+    local m1 = wasm_emit_is_linear_module([0, 10, 1000, 1010], false, 2);
+    local m2 = wasm_emit_is_rodata_bitset_module(0, 16, [255, 1], false, -1);
+    local m3 = wasm_emit_is_dense_prefix_hybrid_module(0, 16, [255, 1], 15, [8234, 8238], false, -1);
+    local m4 = wasm_emit_is_bsearch_module([0, 5, 100, 105, 200, 205, 300, 305, 400, 405], false, -1);
+    local m5 = wasm_emit_is_cryptosafe_module([0, 31, 34, 34], false, 2);
+    local bad = wasm_emit_is_bsearch_module([10, 5], false, -1);
+    if m0.len > 20 && m1.len > 20 && m2.len > 20 && m3.len > 20
+        && m4.len > 20 && m5.len > 20 && bad.len == 0 { 1 } else { 0 }
+};

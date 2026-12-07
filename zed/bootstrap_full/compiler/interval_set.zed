@@ -1,0 +1,376 @@
+// Standalone zero-import bootstrap mirror of the self-hosted `IntervalSet`
+// compiler pipeline (`zed/bootstrap_full/compiler/interval_set.zed`,
+// `R9-04b/interval-sets-selfhost`, `design/05-04 §5c`).
+// Mirrors `zed/compiler/interval_set/{algebra,plan,pe_fold}.zed` standalone.
+
+local bis_min() -> int = -9223372036854775807 - 1;
+local bis_max() -> int = 9223372036854775807;
+
+local bis_gi(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> d;
+
+local bis_si(xs: [int], i: int, v: int) -> [int] =
+    if i >= 0 && i < xs.len { xs.set(i, v) else #outOfBounds -> [] } else { xs };
+
+local bis_fill(n: int, v: int) -> [int] =
+    loop i { while i < n; initial out: [int] = []; out' = out.push(v); }.out;
+
+local bis_touches(hi_a: int, lo_b: int) -> bool = hi_a == bis_max() || hi_a + 1 >= lo_b;
+
+local bis_span_le(lo: int, hi: int, max_s: int) -> int =
+    if max_s <= 0 || lo > hi { -1 } else {
+        local md = max_s - 1;
+        if lo < 0 && hi >= 0 {
+            if hi <= md && lo >= hi - md { (hi - lo) + 1 } else { -1 }
+        } else {
+            local d = hi - lo;
+            if d >= 0 && d <= md { d + 1 } else { -1 }
+        }
+    };
+
+local bis_gap_gt(phi: int, nlo: int, mg: int) -> bool =
+    if nlo <= phi { false }
+    else if phi < 0 && nlo >= 0 {
+        if nlo > mg { true } else if phi < nlo - mg { true } else { (nlo - phi) > mg }
+    } else { (nlo - phi) > mg };
+
+local bis_off_lt(x: int, base: int, lim: int) -> int =
+    if lim <= 0 || x < base { -1 } else {
+        local md = lim - 1;
+        if base < 0 && x >= 0 {
+            if x <= md && base >= x - md { x - base } else { -1 }
+        } else {
+            local d = x - base;
+            if d >= 0 && d <= md { d } else { -1 }
+        }
+    };
+
+local bis_push_coal(out: [int], lo: int, hi: int) -> [int] =
+    if out.len >= 2 {
+        local lhi = bis_gi(out, out.len - 1, 0);
+        if bis_touches(lhi, lo) {
+            if hi > lhi { bis_si(out, out.len - 1, hi) } else { out }
+        } else { out.push(lo).push(hi) }
+    } else { out.push(lo).push(hi) };
+
+local bis_ple(al: int, ah: int, bl: int, bh: int) -> bool = al < bl || (al == bl && ah <= bh);
+
+local bis_merge(src: [int], dst: [int], l0: int, mid: int, r0: int) -> [int] =
+    loop {
+        initial i = l0; initial j = mid; initial w = l0; initial out = dst;
+        while w < r0;
+        local tl = if i >= mid { false } else if j >= r0 { true } else {
+            bis_ple(bis_gi(src, i * 2, 0), bis_gi(src, i * 2 + 1, 0),
+                bis_gi(src, j * 2, 0), bis_gi(src, j * 2 + 1, 0))
+        };
+        local lo = if tl { bis_gi(src, i * 2, 0) } else { bis_gi(src, j * 2, 0) };
+        local hi = if tl { bis_gi(src, i * 2 + 1, 0) } else { bis_gi(src, j * 2 + 1, 0) };
+        out' = bis_si(bis_si(out, w * 2, lo), w * 2 + 1, hi);
+        i' = if tl { i + 1 } else { i };
+        j' = if tl { j } else { j + 1 };
+        w' = w + 1;
+    }.out;
+
+bs_is_from_half_open(lo: int, hi: int) -> [int] =
+    if hi == bis_min() || lo >= hi { [] } else { [lo, hi - 1] };
+
+bs_is_normalize(raw: [int]) -> [int] = {
+    local rk = raw.len div 2;
+    local flt = loop i {
+        while i < rk;
+        initial cl: [int] = []; initial sr = true;
+        initial pl = bis_min(); initial ph = bis_min(); initial hp = false;
+        local lo = bis_gi(raw, i * 2, 0); local hi = bis_gi(raw, i * 2 + 1, -1);
+        local kp = lo <= hi;
+        cl' = if kp { cl.push(lo).push(hi) } else { cl };
+        sr' = if kp && hp && !bis_ple(pl, ph, lo, hi) { false } else { sr };
+        pl' = if kp { lo } else { pl }; ph' = if kp { hi } else { ph }; hp' = hp || kp;
+    };
+    local k = flt.cl.len div 2;
+    local ord = if flt.sr || k <= 1 { flt.cl } else {
+        loop {
+            initial w = 1; initial cur = flt.cl; initial tmp = bis_fill(k * 2, 0);
+            while w < k;
+            local m = loop {
+                initial l = 0; initial dst = tmp; while l < k;
+                local mid = if l + w < k { l + w } else { k };
+                local r = if l + w * 2 < k { l + w * 2 } else { k };
+                dst' = bis_merge(cur, dst, l, mid, r);
+                l' = l + w * 2;
+            }.dst;
+            w' = w * 2; cur' = m; tmp' = cur;
+        }.cur
+    };
+    loop i {
+        while i < k;
+        initial out: [int] = [];
+        out' = bis_push_coal(out, bis_gi(ord, i * 2, 0), bis_gi(ord, i * 2 + 1, 0));
+    }.out
+};
+
+bs_is_union(a: [int], b: [int]) -> [int] = {
+    local ka = a.len div 2; local kb = b.len div 2;
+    loop {
+        initial i = 0; initial j = 0; initial out: [int] = [];
+        while i < ka || j < kb;
+        local ta = if i >= ka { false } else if j >= kb { true }
+            else { bis_gi(a, i * 2, 0) <= bis_gi(b, j * 2, 0) };
+        local lo = if ta { bis_gi(a, i * 2, 0) } else { bis_gi(b, j * 2, 0) };
+        local hi = if ta { bis_gi(a, i * 2 + 1, 0) } else { bis_gi(b, j * 2 + 1, 0) };
+        out' = bis_push_coal(out, lo, hi);
+        i' = if ta { i + 1 } else { i }; j' = if ta { j } else { j + 1 };
+    }.out
+};
+
+bs_is_intersect(a: [int], b: [int]) -> [int] = {
+    local ka = a.len div 2; local kb = b.len div 2;
+    loop {
+        initial i = 0; initial j = 0; initial out: [int] = [];
+        while i < ka && j < kb;
+        local al = bis_gi(a, i * 2, 0); local ah = bis_gi(a, i * 2 + 1, 0);
+        local bl = bis_gi(b, j * 2, 0); local bh = bis_gi(b, j * 2 + 1, 0);
+        local lo = if al > bl { al } else { bl };
+        local hi = if ah < bh { ah } else { bh };
+        out' = if lo <= hi { out.push(lo).push(hi) } else { out };
+        i' = if ah < bh { i + 1 } else { i }; j' = if ah < bh { j } else { j + 1 };
+    }.out
+};
+
+bs_is_diff(a: [int], b: [int]) -> [int] = {
+    local ka = a.len div 2; local kb = b.len div 2;
+    if ka == 0 || kb == 0 { a } else {
+        local imax = bis_max();
+        loop {
+            initial i = 0; initial j = 0; initial cl = 0; initial act = false; initial out: [int] = [];
+            while i < ka;
+            local al = if act { cl } else { bis_gi(a, i * 2, 0) };
+            local ah = bis_gi(a, i * 2 + 1, 0);
+            local sk = j < kb && bis_gi(b, j * 2 + 1, 0) < al;
+            local ov = !sk && j < kb && bis_gi(b, j * 2, 0) <= ah;
+            local bl = if ov { bis_gi(b, j * 2, 0) } else { 0 };
+            local bh = if ov { bis_gi(b, j * 2 + 1, 0) } else { 0 };
+            local ex = ov && (bh >= ah || bh == imax);
+            out' = if sk { out } else if ov {
+                if bl > al { out.push(al).push(bl - 1) } else { out }
+            } else { out.push(al).push(ah) };
+            i' = if sk { i } else if ov { if ex { i + 1 } else { i } } else { i + 1 };
+            j' = if sk { j + 1 } else if ov { if ex { j } else { j + 1 } } else { j };
+            cl' = if ov && !ex { bh + 1 } else { al };
+            act' = if sk { true } else if ov { !ex } else { false };
+        }.out
+    }
+};
+
+bs_is_contains(ivs: [int], x: int) -> bool = {
+    local k = ivs.len div 2;
+    if k == 0 { false } else {
+        loop {
+            initial lo = 0; initial hi = k; initial hit = false;
+            while lo < hi && !hit;
+            local mid = lo + shr(hi - lo, 1);
+            local ml = bis_gi(ivs, mid * 2, 0);
+            local mh = bis_gi(ivs, mid * 2 + 1, 0);
+            hit' = x >= ml && x <= mh;
+            lo' = if x > mh { mid + 1 } else { lo };
+            hi' = if x < ml { mid } else { hi };
+        }.hit
+    }
+};
+
+struct BsIsPlan {
+    strategy: int,
+    negated: bool,
+    constant_time: bool,
+    trivial_val: bool,
+    base: int,
+    mask_lo: int,
+    mask_hi: int,
+    span: int,
+    bitset_bytes: [int],
+    intervals: [int],
+    split_hi: int,
+    prefix_strat: int,
+    prefix_span: int,
+    prefix_bytes: [int],
+    tail_strat: int,
+    tail_intervals: [int],
+}
+
+local bis_empty_plan(s: int, neg: bool, ct: bool) -> BsIsPlan = BsIsPlan(
+    strategy: s, negated: neg, constant_time: ct, trivial_val: false,
+    base: 0, mask_lo: 0, mask_hi: 0, span: 0, bitset_bytes: [], intervals: [],
+    split_hi: 0, prefix_strat: 0, prefix_span: 0, prefix_bytes: [],
+    tail_strat: 0, tail_intervals: [],
+);
+
+local bis_bm64(ivs: [int], base: int) -> (int, int) = {
+    local k = ivs.len div 2;
+    local r = loop i {
+        while i < k; initial mlo = 0; initial mhi = 0;
+        local s = bis_gi(ivs, i * 2, base) - base;
+        local e = bis_gi(ivs, i * 2 + 1, base) - base;
+        local inn = loop {
+            initial b = s; initial lo = mlo; initial hi = mhi; while b <= e;
+            lo' = if b >= 0 && b < 32 { bitOr(lo, shl(1, b)) } else { lo };
+            hi' = if b >= 32 && b < 64 { bitOr(hi, shl(1, b - 32)) } else { hi };
+            b' = b + 1;
+        };
+        mlo' = inn.lo; mhi' = inn.hi;
+    };
+    (r.mlo, r.mhi)
+};
+
+local bis_bitset(ivs: [int], base: int, span: int) -> [int] = {
+    local nb = (span + 7) div 8; local k = ivs.len div 2;
+    loop i {
+        while i < k; initial bs = bis_fill(nb, 0);
+        local s = bis_gi(ivs, i * 2, base) - base;
+        local e = bis_gi(ivs, i * 2 + 1, base) - base;
+        bs' = loop {
+            initial b = s; initial cur = bs; while b <= e;
+            local bi = shr(b, 3); local bit = bitAnd(b, 7);
+            local msk = if bit >= 0 { shl(1, bit) } else { 0 };
+            cur' = bis_si(cur, bi, bitOr(bis_gi(cur, bi, 0), msk));
+            b' = b + 1;
+        }.cur;
+    }.bs
+};
+
+local bis_slice(ivs: [int], sk: int, ek: int) -> [int] =
+    loop i {
+        while i < ek - sk; initial out: [int] = [];
+        local id = (sk + i) * 2;
+        out' = out.push(bis_gi(ivs, id, 0)).push(bis_gi(ivs, id + 1, 0));
+    }.out;
+
+local bis_find_split(ivs: [int]) -> int = {
+    local k = ivs.len div 2;
+    if k <= 4 { -1 } else {
+        local base = bis_gi(ivs, 0, 0);
+        local lhi = bis_gi(ivs, (k - 1) * 2 + 1, 0);
+        if bis_span_le(base, lhi, 4096) > 0 { -1 } else {
+            loop {
+                initial p = 3; initial best = -1; initial stop = false;
+                while p < k && !stop;
+                local phi = bis_gi(ivs, (p - 1) * 2 + 1, 0);
+                local psp = bis_span_le(base, phi, 4096);
+                local tw = psp < 0;
+                local gg = !tw && bis_gap_gt(phi, bis_gi(ivs, p * 2, 0), 64);
+                best' = if gg { p } else { best };
+                stop' = tw;
+                p' = p + 1;
+            }.best
+        }
+    }
+};
+
+local bis_classify_nosplit(ivs: [int], neg: bool) -> BsIsPlan = {
+    local k = ivs.len div 2;
+    if k == 0 { bis_empty_plan(0, neg, false) with { trivial_val = neg } }
+    else if k == 1 && bis_gi(ivs, 0, 0) == bis_min() && bis_gi(ivs, 1, 0) == bis_max() {
+        bis_empty_plan(0, neg, false) with { trivial_val = !neg, intervals = ivs }
+    } else {
+        local base = bis_gi(ivs, 0, 0); local lhi = bis_gi(ivs, (k - 1) * 2 + 1, 0);
+        local bm = bis_span_le(base, lhi, 64);
+        if bm > 0 {
+            local m = bis_bm64(ivs, base);
+            bis_empty_plan(1, neg, false) with {
+                base = base, mask_lo = m[0], mask_hi = m[1], span = bm, intervals = ivs,
+            }
+        } else if k <= 4 {
+            bis_empty_plan(2, neg, false) with { base = base, intervals = ivs }
+        } else {
+            local rd = bis_span_le(base, lhi, 4096);
+            if rd > 0 {
+                bis_empty_plan(3, neg, false) with {
+                    base = base, span = rd, bitset_bytes = bis_bitset(ivs, base, rd), intervals = ivs,
+                }
+            } else {
+                bis_empty_plan(5, neg, false) with { base = base, intervals = ivs }
+            }
+        }
+    }
+};
+
+local bis_classify_root(ivs: [int], neg: bool) -> BsIsPlan = {
+    local sp = bis_find_split(ivs);
+    if sp > 0 {
+        local k = ivs.len div 2;
+        local pivs = bis_slice(ivs, 0, sp); local tivs = bis_slice(ivs, sp, k);
+        local shi = bis_gi(pivs, pivs.len - 1, 0); local pb = bis_gi(pivs, 0, 0);
+        local psp = bis_span_le(pb, shi, 4096);
+        local pbm = bis_span_le(pb, shi, 64) > 0;
+        local tp = bis_classify_nosplit(tivs, false);
+        bis_empty_plan(4, neg, false) with {
+            base = pb, intervals = ivs, split_hi = shi,
+            prefix_strat = if pbm { 1 } else { 3 }, prefix_span = psp,
+            prefix_bytes = if pbm { [] } else { bis_bitset(pivs, pb, psp) },
+            tail_strat = tp.strategy, tail_intervals = tivs,
+        }
+    } else {
+        bis_classify_nosplit(ivs, neg)
+    }
+};
+
+bs_is_plan(raw: [int], neg: bool, ct: bool) -> BsIsPlan = {
+    local ivs = bs_is_normalize(raw);
+    if ct {
+        if ivs.len == 0 { bis_empty_plan(0, neg, true) with { trivial_val = neg } }
+        else if ivs.len == 2 && bis_gi(ivs, 0, 0) == bis_min() && bis_gi(ivs, 1, 0) == bis_max() {
+            bis_empty_plan(0, neg, true) with { trivial_val = !neg, intervals = ivs }
+        } else {
+            bis_empty_plan(6, neg, true) with { base = bis_gi(ivs, 0, 0), intervals = ivs }
+        }
+    } else { bis_classify_root(ivs, neg) }
+};
+
+bs_is_eval(p: BsIsPlan, tag: int, x: int) -> bool =
+    if tag != 2 { p.negated } else {
+        local raw = if p.strategy == 0 {
+            if p.negated { !p.trivial_val } else { p.trivial_val }
+        } else if p.strategy == 1 {
+            local u = bis_off_lt(x, p.base, 64);
+            if u < 0 { false }
+            else if u < 32 { bitAnd(shr(p.mask_lo, u), 1) != 0 }
+            else { bitAnd(shr(p.mask_hi, u - 32), 1) != 0 }
+        } else if p.strategy == 3 {
+            local u = bis_off_lt(x, p.base, p.span);
+            if u < 0 { false } else {
+                local bit = bitAnd(u, 7);
+                if bit >= 0 { bitAnd(shr(bis_gi(p.bitset_bytes, shr(u, 3), 0), bit), 1) != 0 } else { false }
+            }
+        } else if p.strategy == 4 && x <= p.split_hi && p.prefix_strat == 3 {
+            local u = bis_off_lt(x, p.base, p.prefix_span);
+            if u < 0 { false } else {
+                local bit = bitAnd(u, 7);
+                if bit >= 0 { bitAnd(shr(bis_gi(p.prefix_bytes, shr(u, 3), 0), bit), 1) != 0 } else { false }
+            }
+        } else {
+            bs_is_contains(p.intervals, x)
+        };
+        if p.negated { !raw } else { raw }
+    };
+
+// Standalone PE-fold P0-1 guard check: folds iff static set + guaranteed `Int` scrutinee.
+bs_is_pe_may_fold_contains(is_static_set: bool, scrut_guaranteed_int: bool) -> bool =
+    is_static_set && scrut_guaranteed_int;
+
+bs_is_self_check() -> int = {
+    local esc = [0, 31, 92, 92, 127, 127, 128, 159, 8234, 8238, 8294, 8297, 64976, 65007];
+    local p_esc = bs_is_plan(esc, false, false);
+    local p_bm = bs_is_plan([0, 31, 34, 34, 60, 62], false, false);
+    local p_ct = bs_is_plan([0, 31, 34, 34, 60, 62], false, true);
+    local p_lin = bs_is_plan([0, 10, 1000, 1010, 50000, 50000], false, false);
+    local p_rd = bs_is_plan([0, 31, 34, 34, 92, 92, 127, 159, 200, 255], false, false);
+    local u = bs_is_union([0, 5, 10, 15], [4, 11]);
+    local d = bs_is_diff([0, 20], [5, 15]);
+    local ok = p_esc.strategy == 4 && p_esc.prefix_strat == 3 && p_esc.split_hi == 159
+        && p_esc.tail_strat == 2 && bs_is_eval(p_esc, 2, 92) && bs_is_eval(p_esc, 2, 65007)
+        && !bs_is_eval(p_esc, 2, 65) && !bs_is_eval(p_esc, 1, 92)
+        && p_bm.strategy == 1 && bs_is_eval(p_bm, 2, 34) && !bs_is_eval(p_bm, 2, 35)
+        && p_ct.strategy == 6 && p_lin.strategy == 2 && p_rd.strategy == 3
+        && u.len == 2 && bis_gi(u, 0, -1) == 0 && bis_gi(u, 1, -1) == 15
+        && d.len == 4 && bis_gi(d, 1, -1) == 4 && bis_gi(d, 2, -1) == 16
+        && bs_is_from_half_open(bis_min(), bis_min()).len == 0
+        && bs_is_pe_may_fold_contains(true, true) && !bs_is_pe_may_fold_contains(true, false);
+    if ok { 1 } else { 0 }
+};

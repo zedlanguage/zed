@@ -1,0 +1,377 @@
+// Self-hosted pure-Zed x86-64 SysV AMD64 machine-code interval-set emitter
+// (`zed/backend/x64/interval_set.zed`, `R9-04b/interval-sets-selfhost`):
+// 1. 64-bit single-word bitmask (`sub + cmp 64 + jae + mov imm64 + shr cl + and 1`)
+// 2. Branchless inline linear unsigned subtraction (`(x - lo) <=u (hi - lo)`, `setbe + or`)
+// 3. Zero-relocation RIP-relative `.rodata` compact bitset (`lea [rip+disp] + movzx byte`)
+// 4. Dense-prefix `.rodata` bitset + sparse-tail hybrid (`text_escape_needed`)
+// 5. Strictly iterative balanced `O(log K)` binary-search tree (`cmp + jl + jle + jmp`)
+// 6. `@cryptosafe` zero-branch, zero-`.rodata`, zero-shift CT (`sub/cmp/setbe/or` + scratch wipe)
+
+local x64i_max() -> int = 9223372036854775807;
+local x64i_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+
+local x64i_si(v: [int], i: int, val: int) -> [int] =
+    if i >= 0 && i < v.len { v.set(i, val) else #outOfBounds -> [] } else { v };
+
+local x64i_push_u32(buf: [int], v: int) -> [int] =
+    buf.push(bitAnd(v, 255))
+        .push(bitAnd(shr(v, 8), 255))
+        .push(bitAnd(shr(v, 16), 255))
+        .push(bitAnd(shr(v, 24), 255));
+
+local x64i_push_u64(buf: [int], v: int) -> [int] =
+    x64i_push_u32(x64i_push_u32(buf, v), shr(v, 32));
+
+local x64i_push_u64_pair(buf: [int], lo32: int, hi32: int) -> [int] =
+    x64i_push_u32(x64i_push_u32(buf, lo32), hi32);
+
+local x64i_patch_i32(buf: [int], off: int, v: int) -> [int] = {
+    local c0 = x64i_si(buf, off, bitAnd(v, 255));
+    local c1 = x64i_si(c0, off + 1, bitAnd(shr(v, 8), 255));
+    local c2 = x64i_si(c1, off + 2, bitAnd(shr(v, 16), 255));
+    x64i_si(c2, off + 3, bitAnd(shr(v, 24), 255))
+};
+
+// Overflow-free unsigned 64-bit difference `hi - lo` as two unsigned 32-bit halves.
+local x64i_u64_diff(lo: int, hi: int) -> (int, int) = {
+    local ll = bitAnd(lo, 4294967295);
+    local lh = bitAnd(shr(lo, 32), 4294967295);
+    local hl = bitAnd(hi, 4294967295);
+    local hh = bitAnd(shr(hi, 32), 4294967295);
+    local dl = hl - ll;
+    local br = if dl < 0 { 1 } else { 0 };
+    local wl = if dl < 0 { dl + 4294967296 } else { dl };
+    local wh = bitAnd(hh - lh - br, 4294967295);
+    (wl, wh)
+};
+
+local x64i_valid_ivs(ivs: [int]) -> bool =
+    if bitAnd(ivs.len, 1) != 0 || ivs.len > 8192 {
+        false
+    } else {
+        local k = ivs.len div 2;
+        loop i {
+            while i < k;
+            initial ok = true;
+            initial prev_hi = 0;
+            local lo = x64i_gi(ivs, i * 2, 0);
+            local hi = x64i_gi(ivs, i * 2 + 1, -1);
+            local sep = i == 0 || (prev_hi != x64i_max() && prev_hi + 1 < lo);
+            ok' = ok && lo <= hi && sep;
+            prev_hi' = hi;
+        }.ok
+    };
+
+local x64i_valid_bytes(bytes: [int], span: int) -> bool =
+    if span <= 0 || span > 4096 || bytes.len < (span + 7) div 8 {
+        false
+    } else {
+        loop i {
+            while i < bytes.len;
+            initial ok = true;
+            local b = x64i_gi(bytes, i, -1);
+            ok' = ok && b >= 0 && b <= 255;
+        }.ok
+    };
+
+local x64i_mov_r10(buf: [int], v: int) -> [int] = x64i_push_u64(buf.push(73).push(186), v);
+local x64i_mov_r11_pair(buf: [int], lo32: int, hi32: int) -> [int] =
+    x64i_push_u64_pair(buf.push(73).push(187), lo32, hi32);
+local x64i_mov_rax_pair(buf: [int], lo32: int, hi32: int) -> [int] =
+    x64i_push_u64_pair(buf.push(72).push(184), lo32, hi32);
+
+local x64i_epilogue(buf: [int], negated: bool) -> [int] =
+    if negated { buf.push(131).push(240).push(1).push(195) } else { buf.push(195) };
+
+// Optional non-CT boxed tag guard (`rdi = tag, rsi = x`). Returns `(buf, jne_patch_off)`.
+local x64i_tag_guard(expected_tag: int) -> ([int], int) =
+    if expected_tag >= 0 {
+        // `mov r10, expected_tag; cmp rdi, r10; jne rel32; mov rdi, rsi`
+        local b = x64i_mov_r10([], expected_tag).push(76).push(57).push(215);
+        local joff = b.len + 2;
+        local b2 = x64i_push_u32(b.push(15).push(133), 0).push(72).push(137).push(247);
+        (b2, joff)
+    } else {
+        ([], -1)
+    };
+
+local x64i_append_miss(buf: [int], joff: int, negated: bool) -> [int] =
+    if joff >= 0 {
+        local miss_lbl = buf.len;
+        local b1 = x64i_patch_i32(buf, joff, miss_lbl - (joff + 4));
+        local b2 = if negated { b1.push(184).push(1).push(0).push(0).push(0) } else { b1.push(49).push(192) };
+        b2.push(195)
+    } else {
+        buf
+    };
+
+// Appends branchless linear unsigned-subtraction checks accumulating hit in `al` (`0` or `1`).
+// Uses ZERO branches, ZERO `.rodata` loads, and ZERO shifts!
+local x64i_emit_linear_body(buf: [int], ivs: [int]) -> [int] = {
+    local k = ivs.len div 2;
+    // `xor eax, eax`
+    local b0 = buf.push(49).push(192);
+    local b1 = loop i {
+        while i < k;
+        initial cur = b0;
+        local lo = x64i_gi(ivs, i * 2, 0);
+        local hi = x64i_gi(ivs, i * 2 + 1, 0);
+        cur' = if lo == hi {
+            // `mov r10, lo; cmp rdi, r10; sete dl; or al, dl`
+            x64i_mov_r10(cur, lo).push(76).push(57).push(215)
+                .push(15).push(148).push(194).push(8).push(208)
+        } else {
+            // `mov r8, rdi; mov r10, lo; sub r8, r10; mov r11, (hi-lo)u64; cmp r8, r11; setbe dl; or al, dl`
+            local w = x64i_u64_diff(lo, hi);
+            local c1 = x64i_mov_r10(cur.push(73).push(137).push(248), lo).push(77).push(41).push(208);
+            x64i_mov_r11_pair(c1, w[0], w[1]).push(77).push(57).push(216)
+                .push(15).push(150).push(194).push(8).push(208)
+        };
+    }.cur;
+    // `movzx eax, al`
+    b1.push(15).push(182).push(192)
+};
+
+// --- 1. Single-Word 64-Bit Bitmask Emitter ---
+
+x64_emit_is_bitmask64_fn(
+    base: int,
+    mask_lo: int,
+    mask_hi: int,
+    negated: bool,
+    expected_tag: int,
+) -> [int] =
+    if expected_tag < -1 || mask_lo < 0 || mask_lo > 4294967295
+        || mask_hi < 0 || mask_hi > 4294967295 {
+        []
+    } else {
+        local tg = x64i_tag_guard(expected_tag);
+        // `mov rcx, rdi; mov r10, base; sub rcx, r10; cmp rcx, 64; jae .miss`
+        local b1 = x64i_mov_r10(tg[0].push(72).push(137).push(249), base)
+            .push(76).push(41).push(209).push(72).push(131).push(249).push(64);
+        local jae_off = b1.len + 2;
+        local b2 = x64i_push_u32(b1.push(15).push(131), 0);
+        // `mov rax, mask64; shr rax, cl; and eax, 1; [xor eax, 1]; ret`
+        local b3 = x64i_epilogue(
+            x64i_mov_rax_pair(b2, mask_lo, mask_hi).push(72).push(211).push(232).push(131).push(224).push(1),
+            negated,
+        );
+        local miss_lbl = b3.len;
+        local b4 = x64i_patch_i32(b3, jae_off, miss_lbl - (jae_off + 4));
+        local b5 = if tg[1] >= 0 { x64i_patch_i32(b4, tg[1], miss_lbl - (tg[1] + 4)) } else { b4 };
+        local b6 = if negated { b5.push(184).push(1).push(0).push(0).push(0) } else { b5.push(49).push(192) };
+        b6.push(195)
+    };
+
+// --- 2. Branchless Linear Unsigned-Subtraction Emitter (`K <= 4`) ---
+
+x64_emit_is_linear_fn(ivs: [int], negated: bool, expected_tag: int) -> [int] =
+    if expected_tag < -1 || !x64i_valid_ivs(ivs) {
+        []
+    } else {
+        local tg = x64i_tag_guard(expected_tag);
+        local b1 = x64i_epilogue(x64i_emit_linear_body(tg[0], ivs), negated);
+        x64i_append_miss(b1, tg[1], negated)
+    };
+
+// --- 3. RIP-Relative `.rodata` Compact Bitset Emitter (`span <= 4096`) ---
+
+local x64i_emit_rodata_bitset_core(
+    buf: [int],
+    base: int,
+    span: int,
+    bytes: [int],
+    negated: bool,
+    extra_miss_joff: int,
+) -> [int] = {
+    // `mov rcx, rdi; mov r10, base; sub rcx, r10; cmp rcx, span_u32; jae .miss`
+    local b1 = x64i_push_u32(
+        x64i_mov_r10(buf.push(72).push(137).push(249), base)
+            .push(76).push(41).push(209).push(72).push(129).push(249),
+        span,
+    );
+    local jae_off = b1.len + 2;
+    local b2 = x64i_push_u32(b1.push(15).push(131), 0);
+    // `lea r10, [rip + disp32]` (`4C 8D 15 disp32`)
+    local lea_off = b2.len + 3;
+    local b3 = x64i_push_u32(b2.push(76).push(141).push(21), 0);
+    // `mov rdx, rcx; shr rdx, 3; movzx r11d, byte [r10+rdx]; and ecx, 7; shr r11d, cl; and eax, 1`
+    local b4 = x64i_epilogue(
+        b3.push(72).push(137).push(202).push(72).push(193).push(234).push(3)
+            .push(69).push(15).push(182).push(28).push(18)
+            .push(131).push(225).push(7).push(65).push(211).push(235)
+            .push(68).push(137).push(216).push(131).push(224).push(1),
+        negated,
+    );
+    local miss_lbl = b4.len;
+    local b5 = x64i_patch_i32(b4, jae_off, miss_lbl - (jae_off + 4));
+    local b6 = if extra_miss_joff >= 0 {
+        x64i_patch_i32(b5, extra_miss_joff, miss_lbl - (extra_miss_joff + 4))
+    } else {
+        b5
+    };
+    local b7 = (if negated {
+        b6.push(184).push(1).push(0).push(0).push(0)
+    } else {
+        b6.push(49).push(192)
+    }).push(195);
+    local ro_lbl = b7.len;
+    local b8 = x64i_patch_i32(b7, lea_off, ro_lbl - (lea_off + 4));
+    loop i {
+        while i < bytes.len;
+        initial out = b8;
+        out' = out.push(x64i_gi(bytes, i, 0));
+    }.out
+};
+
+x64_emit_is_rodata_bitset_fn(
+    base: int,
+    span: int,
+    bytes: [int],
+    negated: bool,
+    expected_tag: int,
+) -> [int] =
+    if expected_tag < -1 || !x64i_valid_bytes(bytes, span) {
+        []
+    } else {
+        local tg = x64i_tag_guard(expected_tag);
+        x64i_emit_rodata_bitset_core(tg[0], base, span, bytes, negated, tg[1])
+    };
+
+// --- 4. Dense-Prefix `.rodata` Bitset + Sparse-Tail Hybrid (`text_escape_needed`) ---
+
+x64_emit_is_dense_prefix_hybrid_fn(
+    p_base: int,
+    p_span: int,
+    p_bytes: [int],
+    split_hi: int,
+    tail_ivs: [int],
+    negated: bool,
+    expected_tag: int,
+) -> [int] =
+    if expected_tag < -1 || !x64i_valid_bytes(p_bytes, p_span) || !x64i_valid_ivs(tail_ivs) {
+        []
+    } else {
+        local tg = x64i_tag_guard(expected_tag);
+        // `mov r10, split_hi; cmp rdi, r10; jg .tail`
+        local b1 = x64i_mov_r10(tg[0], split_hi).push(76).push(57).push(215);
+        local jg_off = b1.len + 2;
+        local b2 = x64i_push_u32(b1.push(15).push(143), 0);
+        // Prefix path (`.rodata` bitset) ends right after its embedded bytes; tail sits right after!
+        local b3 = x64i_emit_rodata_bitset_core(b2, p_base, p_span, p_bytes, negated, tg[1]);
+        local tail_lbl = b3.len;
+        local b4 = x64i_patch_i32(b3, jg_off, tail_lbl - (jg_off + 4));
+        x64i_epilogue(x64i_emit_linear_body(b4, tail_ivs), negated)
+    };
+
+// --- 5. Strictly Iterative Balanced `O(log K)` Binary-Search Emitter ---
+
+local x64i_pop(xs: [int], d: int) -> ([int], int) = {
+    local emp: [int] = [];
+    xs.pop() else #empty -> (emp, d)
+};
+
+x64_emit_is_bsearch_fn(ivs: [int], negated: bool, expected_tag: int) -> [int] =
+    if expected_tag < -1 || ivs.len < 2 || !x64i_valid_ivs(ivs) {
+        []
+    } else {
+        local k = ivs.len div 2;
+        local tg = x64i_tag_guard(expected_tag);
+        local st = loop {
+            initial s_lo: [int] = [0];
+            initial s_hi: [int] = [k];
+            initial s_patch: [int] = [-1];
+            initial buf = tg[0];
+            initial hit_ps: [int] = [];
+            initial miss_ps: [int] = [];
+            while s_lo.len > 0;
+            local p0 = x64i_pop(s_lo, 0);
+            local p1 = x64i_pop(s_hi, 0);
+            local p2 = x64i_pop(s_patch, -1);
+            local lo = p0[1]; local hi = p1[1]; local patch = p2[1];
+            local b0 = if patch >= 0 { x64i_patch_i32(buf, patch, buf.len - (patch + 4)) } else { buf };
+            local mid = lo + ((hi - lo) div 2);
+            local iv_lo = x64i_gi(ivs, mid * 2, 0);
+            local iv_hi = x64i_gi(ivs, mid * 2 + 1, 0);
+            // `mov r10, iv_lo; cmp rdi, r10; jl .left_or_miss`
+            local b1 = x64i_mov_r10(b0, iv_lo).push(76).push(57).push(215);
+            local jl_off = b1.len + 2;
+            local b2 = x64i_push_u32(b1.push(15).push(140), 0);
+            // `mov r10, iv_hi; cmp rdi, r10; jle .hit; jmp .right_or_miss`
+            local b3 = x64i_mov_r10(b2, iv_hi).push(76).push(57).push(215);
+            local jle_off = b3.len + 2;
+            local b4 = x64i_push_u32(b3.push(15).push(142), 0);
+            local jmp_off = b4.len + 1;
+            local b5 = x64i_push_u32(b4.push(233), 0);
+            local has_l = lo < mid;
+            local has_r = mid + 1 < hi;
+            local r0 = if has_r { p0[0].push(mid + 1) } else { p0[0] };
+            local r1 = if has_r { p1[0].push(hi) } else { p1[0] };
+            local r2 = if has_r { p2[0].push(jmp_off) } else { p2[0] };
+            s_lo' = if has_l { r0.push(lo) } else { r0 };
+            s_hi' = if has_l { r1.push(mid) } else { r1 };
+            s_patch' = if has_l { r2.push(jl_off) } else { r2 };
+            buf' = b5;
+            hit_ps' = hit_ps.push(jle_off);
+            local m1 = if has_l { miss_ps } else { miss_ps.push(jl_off) };
+            miss_ps' = if has_r { m1 } else { m1.push(jmp_off) };
+        };
+        local hit_lbl = st.buf.len;
+        local b_hit = loop i {
+            while i < st.hit_ps.len;
+            initial cur = st.buf;
+            local off = x64i_gi(st.hit_ps, i, 0);
+            cur' = x64i_patch_i32(cur, off, hit_lbl - (off + 4));
+        }.cur;
+        local b_hit_code = (if negated { b_hit.push(49).push(192) }
+            else { b_hit.push(184).push(1).push(0).push(0).push(0) }).push(195);
+        local miss_lbl = b_hit_code.len;
+        local b_m1 = loop i {
+            while i < st.miss_ps.len;
+            initial cur = b_hit_code;
+            local off = x64i_gi(st.miss_ps, i, 0);
+            cur' = x64i_patch_i32(cur, off, miss_lbl - (off + 4));
+        }.cur;
+        local b_m2 = if tg[1] >= 0 { x64i_patch_i32(b_m1, tg[1], miss_lbl - (tg[1] + 4)) } else { b_m1 };
+        (if negated {
+            b_m2.push(184).push(1).push(0).push(0).push(0)
+        } else {
+            b_m2.push(49).push(192)
+        }).push(195)
+    };
+
+// --- 6. `@cryptosafe` Zero-Branch, Zero-`.rodata`, Zero-Shift CT Emitter ---
+
+x64_emit_is_cryptosafe_fn(ivs: [int], negated: bool, expected_tag: int) -> [int] =
+    if expected_tag < -1 || !x64i_valid_ivs(ivs) {
+        []
+    } else {
+        // Branchless tag check: `mov r10, tag; cmp rdi, r10; sete r9b; movzx r9d, r9b; mov rdi, rsi`
+        local b0 = if expected_tag >= 0 {
+            x64i_mov_r10([], expected_tag).push(76).push(57).push(215)
+                .push(65).push(15).push(148).push(193)
+                .push(69).push(15).push(182).push(201)
+                .push(72).push(137).push(247)
+        } else {
+            []
+        };
+        local b1 = x64i_emit_linear_body(b0, ivs);
+        local b2 = if expected_tag >= 0 { b1.push(68).push(33).push(200) } else { b1 };
+        local b3 = if negated { b2.push(131).push(240).push(1) } else { b2 };
+        // Wipe caller-saved scratch registers (`rcx, rdx, r8, r9, r10, r11`) before `ret`.
+        b3.push(49).push(201).push(49).push(210)
+            .push(69).push(49).push(192).push(69).push(49).push(201)
+            .push(69).push(49).push(210).push(69).push(49).push(219).push(195)
+    };
+
+x64_interval_set_self_check() -> int = {
+    local f0 = x64_emit_is_bitmask64_fn(0, 15, 1, false, -1);
+    local f1 = x64_emit_is_linear_fn([0, 10, 1000, 1010], false, 2);
+    local f2 = x64_emit_is_rodata_bitset_fn(0, 16, [255, 1], false, -1);
+    local f3 = x64_emit_is_dense_prefix_hybrid_fn(0, 16, [255, 1], 15, [8234, 8238], false, -1);
+    local f4 = x64_emit_is_bsearch_fn([0, 5, 100, 105, 200, 205, 300, 305, 400, 405], false, -1);
+    local f5 = x64_emit_is_cryptosafe_fn([0, 31, 34, 34], false, 2);
+    local bad = x64_emit_is_bsearch_fn([10, 5], false, -1);
+    if f0.len > 16 && f1.len > 16 && f2.len > 16 && f3.len > 16
+        && f4.len > 16 && f5.len > 16 && bad.len == 0 { 1 } else { 0 }
+};
