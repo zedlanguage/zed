@@ -1280,6 +1280,11 @@ identical specification before `R9-04/dot-assign-compiler` seals:
    `EgRebuildStep(uf:, sl: slots, pl:, pr:, pk:, ch: false)` whenever the value
    is the bare identifier matching the label with no intervening trivia), and
    omit redundant no-op loop self-assignments (`x' = x;`).
+7. Use a canonical wrap width of **110 columns** (fitting GitHub's 114-column
+   Markdown viewport with 4 characters of leeway, updated across both Rust
+   `crates/zed-syntax/src/format/` and pure-Zed `zed/compiler/` +
+   `zed/bootstrap_full/compiler/format.zed`), and preserve valid `IfStyle`
+   (`if cond then e1 else e2` vs `if cond { ... } else { ... }`).
 
 ### 5.4 Mechanical Tree Migration Rules (`R9-04/dot-assign-migrate-tree`)
 
