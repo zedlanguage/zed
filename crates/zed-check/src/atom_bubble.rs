@@ -5,8 +5,12 @@
 use zed_hash::FastHashSet;
 use zed_intern::SymId;
 use zed_types::{
-    Carrier, TypeArena, TypeId, TypeNode, atom_tags, extract_atoms, has_atoms, is_empty,
-    is_subtype, without_atom_tag, without_atoms,
+    Carrier, TypeArena, TypeId, TypeNode, TypeRefusal, atom_tags, extract_atoms, has_atoms,
+    is_empty, is_subtype, without_atom_tag, without_atoms,
+};
+
+use crate::atom_split_policy::{
+    atom_tag_universe, conservative_bubble_all_atoms, has_any_atom_carrier, tag_present,
 };
 
 /// Runtime failure-atom bubbling policy for a single call or constructor
@@ -94,21 +98,23 @@ pub(crate) fn prelude_arg_flags(
 /// Tag-level atom split shared by typechecking, ZIR, and kernel lowering:
 /// tag `t` is kept iff every atom of tag `t` in `arg_ty` is accepted by
 /// `expected_ty`; otherwise the entire tag `t` bubbles out unchanged.
-pub(crate) fn split_arg_atoms(
+///
+/// Propagates solver [`TypeRefusal`] errors instead of silently dropping atoms.
+pub(crate) fn split_arg_atoms_checked(
     arena: &mut TypeArena,
     arg_ty: TypeId,
     expected_ty: TypeId,
-) -> Option<(TypeId, TypeId, AtomBubblePolicy)> {
+) -> Result<Option<(TypeId, TypeId, AtomBubblePolicy)>, TypeRefusal> {
     if !has_atoms(arena, arg_ty) {
-        return None;
+        return Ok(None);
     }
     let arg_atoms = extract_atoms(arena, arg_ty);
     if arg_atoms == arena.never {
-        return None;
+        return Ok(None);
     }
     let pure = without_atoms(arena, arg_ty);
-    if !is_subtype(arena, pure, expected_ty).unwrap_or(false) {
-        return None;
+    if !is_subtype(arena, pure, expected_ty)? {
+        return Ok(None);
     }
     let exp_atoms = extract_atoms(arena, expected_ty);
     let has_any = has_any_atom_carrier(arena, arg_atoms);
@@ -118,7 +124,7 @@ pub(crate) fn split_arg_atoms(
         } else {
             AtomBubblePolicy::OnlyTags(atom_tags(arena, arg_atoms))
         };
-        return Some((pure, arg_atoms, bubble));
+        return Ok(Some((pure, arg_atoms, bubble)));
     }
     if has_any {
         split_any_atom_arg(arena, pure, arg_atoms, exp_atoms, expected_ty)
@@ -127,29 +133,17 @@ pub(crate) fn split_arg_atoms(
     }
 }
 
-fn has_any_atom_carrier(arena: &TypeArena, ty: TypeId) -> bool {
-    let mut stack = vec![ty];
-    let mut seen: FastHashSet<TypeId> = FastHashSet::default();
-    while let Some(cur) = stack.pop() {
-        if !seen.insert(cur) || !arena.carriers(cur).contains(Carrier::Atom) {
-            continue;
-        }
-        match arena.get(cur) {
-            Some(TypeNode::AnyAtom | TypeNode::Any | TypeNode::Neg(_)) => return true,
-            Some(TypeNode::Union(items) | TypeNode::Inter(items)) => {
-                stack.extend(items.iter().copied());
-            }
-            Some(TypeNode::Diff(lhs, _)) => stack.push(*lhs),
-            _ => {}
-        }
+/// Fail-closed wrapper around [`split_arg_atoms_checked`] for call sites that
+/// cannot emit a diagnostic directly: on solver refusal, bubbles all atoms.
+pub(crate) fn split_arg_atoms(
+    arena: &mut TypeArena,
+    arg_ty: TypeId,
+    expected_ty: TypeId,
+) -> Option<(TypeId, TypeId, AtomBubblePolicy)> {
+    match split_arg_atoms_checked(arena, arg_ty, expected_ty) {
+        Ok(split) => split,
+        Err(_) => conservative_bubble_all_atoms(arena, arg_ty),
     }
-    false
-}
-
-fn atom_tag_universe(arena: &mut TypeArena, tag: SymId) -> TypeId {
-    let bare = arena.atom(tag);
-    let pay = arena.atom_any_payload(tag);
-    arena.union([bare, pay])
 }
 
 fn finish_atom_split(
@@ -159,16 +153,14 @@ fn finish_atom_split(
     disallowed: TypeId,
     expected_ty: TypeId,
     bubble: AtomBubblePolicy,
-) -> Option<(TypeId, TypeId, AtomBubblePolicy)> {
+) -> Result<Option<(TypeId, TypeId, AtomBubblePolicy)>, TypeRefusal> {
     let kept = if kept_atoms.is_empty() {
         pure
     } else {
         let ka = arena.union(kept_atoms);
         arena.union([pure, ka])
     };
-    is_subtype(arena, kept, expected_ty)
-        .unwrap_or(false)
-        .then_some((kept, disallowed, bubble))
+    Ok(is_subtype(arena, kept, expected_ty)?.then_some((kept, disallowed, bubble)))
 }
 
 fn split_any_atom_arg(
@@ -177,21 +169,19 @@ fn split_any_atom_arg(
     arg_atoms: TypeId,
     exp_atoms: TypeId,
     expected_ty: TypeId,
-) -> Option<(TypeId, TypeId, AtomBubblePolicy)> {
+) -> Result<Option<(TypeId, TypeId, AtomBubblePolicy)>, TypeRefusal> {
     let (mut allowed, mut kept_atoms, mut disallowed) = (Vec::new(), Vec::new(), arg_atoms);
     for tag in atom_tags(arena, exp_atoms) {
         let tag_all = atom_tag_universe(arena, tag);
         let at_tag = arena.inter([arg_atoms, tag_all]);
-        if !is_empty(arena, at_tag).unwrap_or(true)
-            && is_subtype(arena, at_tag, exp_atoms).unwrap_or(false)
-        {
+        if tag_present(arena, at_tag)? && is_subtype(arena, at_tag, exp_atoms)? {
             allowed.push(tag);
             kept_atoms.push(at_tag);
             disallowed = without_atom_tag(arena, disallowed, tag);
         }
     }
-    if is_empty(arena, disallowed).unwrap_or(true) {
-        return None;
+    if is_empty(arena, disallowed)? {
+        return Ok(None);
     }
     finish_atom_split(
         arena,
@@ -209,15 +199,15 @@ fn split_tagged_atom_arg(
     arg_atoms: TypeId,
     exp_atoms: TypeId,
     expected_ty: TypeId,
-) -> Option<(TypeId, TypeId, AtomBubblePolicy)> {
+) -> Result<Option<(TypeId, TypeId, AtomBubblePolicy)>, TypeRefusal> {
     let (mut kept_atoms, mut bad_atoms, mut bad_tags) = (Vec::new(), Vec::new(), Vec::new());
     for tag in atom_tags(arena, arg_atoms) {
         let tag_all = atom_tag_universe(arena, tag);
         let at_tag = arena.inter([arg_atoms, tag_all]);
-        if is_empty(arena, at_tag).unwrap_or(true) {
+        if !tag_present(arena, at_tag)? {
             continue;
         }
-        if is_subtype(arena, at_tag, exp_atoms).unwrap_or(false) {
+        if is_subtype(arena, at_tag, exp_atoms)? {
             kept_atoms.push(at_tag);
         } else {
             bad_atoms.push(at_tag);
@@ -225,7 +215,7 @@ fn split_tagged_atom_arg(
         }
     }
     if bad_tags.is_empty() {
-        return None;
+        return Ok(None);
     }
     let disallowed = arena.union(bad_atoms);
     finish_atom_split(

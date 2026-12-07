@@ -1,0 +1,225 @@
+//! Facet expression checking (`ReadFacet` and `WithFacet`) and
+//! display/index completion helpers shared with [`crate::infer`].
+
+use zed_span::Span;
+use zed_syntax::ast::{DisplayExpr, Expr, ExprId};
+use zed_types::{TypeId, is_disjoint, is_subtype};
+
+use crate::env::TypeEnv;
+use crate::infer::{CheckInputs, CheckMode, Step, record};
+use crate::infer_step::push_synth_rev;
+
+/// Enters `Expr::ReadFacet` or `Expr::WithFacet`, scheduling synthesis of the
+/// receiver/base and every explicit facet argument expression.
+pub(crate) fn enter_facet_expr(id: ExprId, expr: &Expr, work: &mut Vec<Step>) -> bool {
+    match expr {
+        Expr::ReadFacet { receiver, .. } => {
+            work.push(Step::FinishFacet {
+                id,
+                arg_count: 0,
+                keep_base: false,
+            });
+            push_synth_rev(&[*receiver], work);
+            true
+        }
+        Expr::WithFacet { base, args, .. } => {
+            let arg_exprs: Vec<ExprId> = args.iter().filter_map(|a| a.value).collect();
+            work.push(Step::FinishFacet {
+                id,
+                arg_count: arg_exprs.len(),
+                keep_base: true,
+            });
+            push_synth_rev(&arg_exprs, work);
+            push_synth_rev(&[*base], work);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Finishes `Step::FinishFacet`, consuming checked facet argument types and
+/// recording `base_ty` for `WithFacet` or `any` for `ReadFacet`.
+pub(crate) fn finish_facet_expr(
+    env: &mut TypeEnv,
+    id: ExprId,
+    arg_count: usize,
+    keep_base: bool,
+    vals: &mut Vec<TypeId>,
+) {
+    let arg_start = vals.len().saturating_sub(arg_count);
+    vals.truncate(arg_start);
+    let base_ty = vals.pop().unwrap_or(env.arena.never);
+    let res = if keep_base { base_ty } else { env.arena.any };
+    record(env, id, res, vals);
+}
+
+/// Schedules synthesis for `Expr::Display` (`{}`, `{ 1, 2 }`, `{ k -> v }`).
+pub(crate) fn enter_display_expr(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    id: ExprId,
+    display: &DisplayExpr,
+    mode: CheckMode,
+    work: &mut Vec<Step>,
+    vals: &mut Vec<TypeId>,
+) {
+    match display {
+        DisplayExpr::Empty => {
+            let empty_map = env.arena.map(env.arena.never, env.arena.never);
+            let empty_set = env.arena.set(env.arena.never);
+            let want_set = matches!(
+                mode,
+                CheckMode::Check(exp)
+                    if !is_subtype(&env.arena, empty_map, exp).unwrap_or(false)
+                        && is_subtype(&env.arena, empty_set, exp).unwrap_or(false)
+            );
+            let (op, ty) = if want_set {
+                (crate::coll_ops::CollectionOp::SetMake, empty_set)
+            } else {
+                (crate::coll_ops::CollectionOp::MapMake, empty_map)
+            };
+            env.coll_ops.insert(id, op);
+            env.set_expr_type(id, ty);
+            vals.push(ty);
+        }
+        DisplayExpr::Set(items) => {
+            let spans = items
+                .iter()
+                .map(|&e| inputs.ast.expr_span(e).unwrap_or_else(Span::synthetic))
+                .collect();
+            work.push(Step::FinishDisplay {
+                id,
+                is_map: false,
+                spans,
+            });
+            push_synth_rev(items, work);
+        }
+        DisplayExpr::Map(entries) => {
+            let spans = entries
+                .iter()
+                .map(|&(k, _)| inputs.ast.expr_span(k).unwrap_or_else(Span::synthetic))
+                .collect();
+            work.push(Step::FinishDisplay {
+                id,
+                is_map: true,
+                spans,
+            });
+            for &(k, v) in entries.iter().rev() {
+                work.push(Step::EnterExpr {
+                    id: v,
+                    mode: CheckMode::Synth,
+                });
+                work.push(Step::EnterExpr {
+                    id: k,
+                    mode: CheckMode::Synth,
+                });
+            }
+        }
+    }
+}
+
+/// Finishes synthesis for set and map display literals (`{ 1, 2 }`, `{ k -> v }`).
+pub(crate) fn finish_display_expr(
+    env: &mut TypeEnv,
+    interner: &zed_intern::Interner,
+    id: ExprId,
+    is_map: bool,
+    spans: &[Span],
+    vals: &mut Vec<TypeId>,
+) -> TypeId {
+    if !is_map {
+        let start = vals.len().saturating_sub(spans.len());
+        let elems: Vec<TypeId> = vals.drain(start..).collect();
+        for (&ty, &sp) in elems.iter().zip(spans) {
+            crate::coll_ops::check_key_type(env, interner, ty, sp);
+        }
+        env.coll_ops
+            .insert(id, crate::coll_ops::CollectionOp::SetMake);
+        let elem_ty = env.arena.union(elems);
+        return env.arena.set(elem_ty);
+    }
+    let start = vals.len().saturating_sub(spans.len() * 2);
+    let raw: Vec<TypeId> = vals.drain(start..).collect();
+    let mut keys = Vec::with_capacity(spans.len());
+    let mut vs = Vec::with_capacity(spans.len());
+    for (&[k, v], &sp) in raw.as_chunks::<2>().0.iter().zip(spans) {
+        crate::coll_ops::check_key_type(env, interner, k, sp);
+        keys.push(k);
+        vs.push(v);
+    }
+    env.coll_ops
+        .insert(id, crate::coll_ops::CollectionOp::MapMake);
+    let k_ty = env.arena.union(keys);
+    let v_ty = env.arena.union(vs);
+    env.arena.map(k_ty, v_ty)
+}
+
+/// Completes indexing synthesis for `receiver[index]`.
+pub(crate) fn finish_index_expr(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    id: ExprId,
+    vals: &mut Vec<TypeId>,
+) -> TypeId {
+    let idx_ty = vals.pop().unwrap_or(env.arena.never);
+    let recv_ty = vals.pop().unwrap_or(env.arena.never);
+    let span = inputs.ast.expr_span(id).unwrap_or_else(Span::synthetic);
+    crate::coll_ops::check_index_op(env, inputs.interner, id, recv_ty, idx_ty, span)
+}
+
+/// Completes `expr is [not] T` synthesis.
+pub(crate) fn finish_is(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    negated: bool,
+    ast_ty: zed_syntax::ast::TypeId,
+    vals: &mut Vec<TypeId>,
+) -> TypeId {
+    let expr_ty = vals.pop().unwrap_or(env.arena.never);
+    let test_ty = crate::narrow::lower_is_test_type(
+        env,
+        inputs.ast,
+        inputs.resolved,
+        inputs.interner,
+        ast_ty,
+    );
+    if is_subtype(&env.arena, expr_ty, test_ty).unwrap_or(false) {
+        env.arena.bool_lit(!negated)
+    } else if is_disjoint(&env.arena, expr_ty, test_ty).unwrap_or(false) {
+        env.arena.bool_lit(negated)
+    } else {
+        env.arena.bool_ty
+    }
+}
+
+/// Schedules synthesis for parallel boolean (`&&&`/`|||`) and indexing expressions.
+pub(crate) fn enter_par_or_index(id: ExprId, expr: &Expr, span: Span, work: &mut Vec<Step>) {
+    match expr {
+        Expr::ParBool { op, operands } => {
+            work.push(Step::FinishParBool {
+                id,
+                op: *op,
+                operands: operands.clone(),
+                span,
+            });
+            push_synth_rev(operands, work);
+        }
+        Expr::Index { receiver, index } => {
+            work.push(Step::FinishIndex { id });
+            push_synth_rev(&[*receiver, *index], work);
+        }
+        _ => {}
+    }
+}
+
+/// Expressions whose synthesis intentionally yields `any` without child typing.
+pub(crate) const fn is_any_synth_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::OpFunc(_)
+            | Expr::Error
+            | Expr::For { .. }
+            | Expr::Loop { .. }
+            | Expr::MutMethodCall { .. }
+    )
+}

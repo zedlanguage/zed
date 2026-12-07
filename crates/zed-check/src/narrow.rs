@@ -16,6 +16,9 @@ use crate::env::TypeEnv;
 use crate::narrow_arith::{
     ModGuardOutcome, NarrowCtx, extract_mod_guard, try_narrow_arith_cmp_const,
 };
+use crate::narrow_union::{
+    binop_to_raw_cmp, narrow_par_disj, narrow_short_circuit_disj, try_narrow_const_cmp,
+};
 use crate::ty_lower::{eval_const_int, lower_type};
 
 /// Applies all sound occurrence and domain narrowings implied by `cond == truthy`
@@ -28,6 +31,23 @@ pub fn narrow_condition(
     cond: ExprId,
     truthy: bool,
 ) {
+    narrow_condition_depth(env, ast, resolved, interner, cond, truthy, 0);
+}
+
+pub(crate) fn narrow_condition_depth(
+    env: &mut TypeEnv,
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+    cond: ExprId,
+    truthy: bool,
+    depth: usize,
+) {
+    let ctx = NarrowCtx {
+        ast,
+        resolved,
+        interner,
+    };
     let mut stack: Vec<(ExprId, bool)> = vec![(cond, truthy)];
     while let Some((expr_id, pol)) = stack.pop() {
         if expr_type_contradicts_pol(env, expr_id, pol) {
@@ -37,59 +57,85 @@ pub fn narrow_condition(
         let Some(expr) = ast.expr(expr_id) else {
             continue;
         };
-        match expr {
-            Expr::Bool(b) => {
-                if *b != pol {
-                    env.mark_unreachable();
-                }
+        narrow_expr_step(env, ctx, expr_id, expr, pol, depth, &mut stack);
+    }
+}
+
+fn narrow_expr_step(
+    env: &mut TypeEnv,
+    ctx: NarrowCtx<'_>,
+    expr_id: ExprId,
+    expr: &Expr,
+    pol: bool,
+    depth: usize,
+    stack: &mut Vec<(ExprId, bool)>,
+) {
+    match expr {
+        Expr::Bool(b) => {
+            if *b != pol {
+                env.mark_unreachable();
             }
-            Expr::Unary {
-                op: UnaryOp::Not,
-                operand,
-            } => stack.push((*operand, !pol)),
-            Expr::Binary {
-                op: BinOp::And,
-                lhs,
-                rhs,
-            } if pol => {
-                stack.push((*rhs, true));
-                stack.push((*lhs, true));
-            }
-            Expr::Binary {
-                op: BinOp::Or,
-                lhs,
-                rhs,
-            } if !pol => {
-                stack.push((*rhs, false));
-                stack.push((*lhs, false));
-            }
-            Expr::ParBool { op, operands }
-                if (*op == ParBoolOp::And && pol) || (*op == ParBoolOp::Or && !pol) =>
-            {
-                stack.extend(operands.iter().rev().map(|&e| (e, pol)));
-            }
-            Expr::Annotated { expr, .. } => stack.push((*expr, pol)),
-            Expr::Is {
-                expr: target,
-                negated,
-                ty,
-            } => {
-                let effective_pos = pol ^ *negated;
-                narrow_is_test(env, ast, resolved, interner, *target, *ty, effective_pos);
-            }
-            Expr::Name(_) => narrow_bool_var(env, ast, resolved, expr_id, pol),
-            Expr::Binary { op, lhs, rhs } => {
-                if let Some(raw_op) = binop_to_raw_cmp(*op) {
-                    let ctx = NarrowCtx {
-                        ast,
-                        resolved,
-                        interner,
-                    };
-                    narrow_comparison(env, ctx, raw_op, pol, *lhs, *rhs);
-                }
-            }
-            _ => {}
         }
+        Expr::Unary {
+            op: UnaryOp::Not,
+            operand,
+        } => stack.push((*operand, !pol)),
+        Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } if pol => {
+            stack.push((*rhs, true));
+            stack.push((*lhs, true));
+        }
+        Expr::Binary {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+        } if !pol => {
+            stack.push((*rhs, false));
+            stack.push((*lhs, false));
+        }
+        Expr::Binary {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+        } => narrow_short_circuit_disj(env, ctx, (*lhs, *rhs), true, depth),
+        Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => narrow_short_circuit_disj(env, ctx, (*lhs, *rhs), false, depth),
+        Expr::ParBool { op, operands }
+            if (*op == ParBoolOp::And && pol) || (*op == ParBoolOp::Or && !pol) =>
+        {
+            stack.extend(operands.iter().rev().map(|&e| (e, pol)));
+        }
+        Expr::ParBool { operands, .. } => narrow_par_disj(env, ctx, operands, pol, depth),
+        Expr::Annotated { expr, .. } => stack.push((*expr, pol)),
+        Expr::Is {
+            expr: target,
+            negated,
+            ty,
+        } => {
+            let effective_pos = pol ^ *negated;
+            narrow_is_test(
+                env,
+                ctx.ast,
+                ctx.resolved,
+                ctx.interner,
+                *target,
+                *ty,
+                effective_pos,
+            );
+        }
+        Expr::Name(_) => narrow_bool_var(env, ctx.ast, ctx.resolved, expr_id, pol),
+        Expr::Binary { op, lhs, rhs } => {
+            if let Some(raw_op) = binop_to_raw_cmp(*op) {
+                narrow_comparison(env, ctx, raw_op, pol, *lhs, *rhs);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -401,7 +447,7 @@ pub(crate) fn merge_narrowed_domain(env: &mut TypeEnv, def_id: DefId, dom: Scala
     apply_narrowed_type(env, def_id, narrowed);
 }
 
-fn apply_narrowed_type(env: &mut TypeEnv, def_id: DefId, narrowed: TypeId) {
+pub(crate) fn apply_narrowed_type(env: &mut TypeEnv, def_id: DefId, narrowed: TypeId) {
     let is_uninhabited = is_empty(&env.arena, narrowed).unwrap_or(false);
     if is_uninhabited {
         env.set_narrowed(def_id, env.arena.never);
@@ -421,18 +467,6 @@ pub(crate) fn resolve_single_var(
     }
     match resolved.expr_resolution(expr_id) {
         Some(Resolution::Single(def_id)) => Some(*def_id),
-        _ => None,
-    }
-}
-
-const fn binop_to_raw_cmp(op: BinOp) -> Option<CmpOp> {
-    match op {
-        BinOp::Eq => Some(CmpOp::Eq),
-        BinOp::Ne => Some(CmpOp::Ne),
-        BinOp::Lt => Some(CmpOp::Lt),
-        BinOp::Le => Some(CmpOp::Le),
-        BinOp::Gt => Some(CmpOp::Gt),
-        BinOp::Ge => Some(CmpOp::Ge),
         _ => None,
     }
 }
@@ -459,40 +493,4 @@ pub(crate) const fn flip_cmp(op: CmpOp) -> CmpOp {
         Gt => Lt,
         Ge => Le,
     }
-}
-
-fn try_narrow_const_cmp(
-    env: &mut TypeEnv,
-    ast: &AstArena,
-    interner: &Interner,
-    cmp: CmpOp,
-    lhs: ExprId,
-    rhs: ExprId,
-) -> bool {
-    if let (Some(lc), Some(rc)) = (
-        eval_const_int(ast, interner, lhs),
-        eval_const_int(ast, interner, rhs),
-    ) {
-        let holds = match cmp {
-            CmpOp::Eq => lc == rc,
-            CmpOp::Ne => lc != rc,
-            CmpOp::Lt => lc < rc,
-            CmpOp::Le => lc <= rc,
-            CmpOp::Gt => lc > rc,
-            CmpOp::Ge => lc >= rc,
-        };
-        if !holds {
-            env.mark_unreachable();
-        }
-        return true;
-    }
-    if matches!(cmp, CmpOp::Eq | CmpOp::Ne)
-        && let (Some(Expr::Bool(lb)), Some(Expr::Bool(rb))) = (ast.expr(lhs), ast.expr(rhs))
-    {
-        if (cmp == CmpOp::Eq) != (lb == rb) {
-            env.mark_unreachable();
-        }
-        return true;
-    }
-    false
 }

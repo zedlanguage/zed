@@ -12,7 +12,8 @@ use zed_types::{
     without_atoms,
 };
 
-use crate::atom_bubble::{AtomBubblePolicy, split_arg_atoms};
+use crate::atom_bubble::{AtomBubblePolicy, split_arg_atoms_checked};
+use crate::atom_split_policy::bubble_on_refusal;
 use crate::calls::{CallSite, ResolvedCallArg, assign_arg_slots, emit_no_match_diag};
 use crate::calls_match::{format_arg_list, format_sig, refine_prelude_return};
 use crate::diag::ambiguous_call_diag_with_repairs;
@@ -298,7 +299,7 @@ fn finalize_overload_selection(
         env.set_call_arg_bubbles(site.call_id, Vec::new());
         return ret;
     };
-    let (bubbles, bubbled) = compute_call_arg_bubbles(&mut env.arena, interner, &chosen, raw);
+    let (bubbles, bubbled) = compute_call_arg_bubbles(env, interner, &chosen, raw);
     env.set_call_arg_bubbles(site.call_id, bubbles);
     if bubbled == env.arena.never {
         ret
@@ -307,14 +308,14 @@ fn finalize_overload_selection(
     }
 }
 
-fn compute_call_arg_bubbles(
-    arena: &mut TypeArena,
+pub(crate) fn compute_call_arg_bubbles(
+    env: &mut TypeEnv,
     interner: &Interner,
     sig: &FnSig,
     raw_args: &[ResolvedCallArg],
 ) -> (Vec<AtomBubblePolicy>, TypeId) {
     let Ok(assigned) = assign_arg_slots(interner, sig, raw_args) else {
-        return (Vec::new(), arena.never);
+        return (Vec::new(), env.arena.never);
     };
     let mut bubbles = Vec::with_capacity(sig.params.len());
     let mut bubbled_atoms = Vec::new();
@@ -323,21 +324,23 @@ fn compute_call_arg_bubbles(
             bubbles.push(AtomBubblePolicy::None);
             continue;
         };
-        let raw_ty = raw_args[arg_idx].ty;
-        if is_subtype(arena, raw_ty, param.ty).unwrap_or(false) {
-            bubbles.push(AtomBubblePolicy::None);
-            continue;
+        let raw_arg = &raw_args[arg_idx];
+        let split_res = match is_subtype(&env.arena, raw_arg.ty, param.ty) {
+            Ok(true) => Ok(None),
+            Ok(false) => split_arg_atoms_checked(&mut env.arena, raw_arg.ty, param.ty),
+            Err(refusal) => Err(refusal),
+        };
+        let (disallowed, policy) = match split_res {
+            Ok(Some((_, dis, pol))) => (dis, pol),
+            Ok(None) => (env.arena.never, AtomBubblePolicy::None),
+            Err(refusal) => bubble_on_refusal(env, raw_arg.span, raw_arg.ty, &refusal),
+        };
+        if disallowed != env.arena.never {
+            bubbled_atoms.push(disallowed);
         }
-        if let Some((_, disallowed, policy)) = split_arg_atoms(arena, raw_ty, param.ty) {
-            if disallowed != arena.never {
-                bubbled_atoms.push(disallowed);
-            }
-            bubbles.push(policy);
-        } else {
-            bubbles.push(AtomBubblePolicy::None);
-        }
+        bubbles.push(policy);
     }
-    let bubbled = arena.union(bubbled_atoms);
+    let bubbled = env.arena.union(bubbled_atoms);
     (bubbles, bubbled)
 }
 

@@ -84,10 +84,11 @@ fn check_top_or_chain(
 ) {
     let leaves = flatten_ast_or_leaves(inputs.ast, arm.pat);
     let rem_ty = snap.remaining_type();
-    let Ok(mut leaf_tracker) = MatchTracker::new(&mut env.arena, rem_ty) else {
+    let tracker_res = MatchTracker::new(&mut env.arena, rem_ty);
+    let Some(mut leaf_tracker) = unwrap_leaf_tracker(env, tracker_res, arm.span) else {
         return;
     };
-    let check_overlap = arm.guard.is_some() && pat_binds_any_name(inputs.ast, arm.pat);
+    let check_overlap = arm.guard.is_some() && pat_has_binders(inputs.ast, arm.pat, false);
     let mut overlap_reported = false;
     let mut overlap_idx = GuardedOverlapIndex::default();
     for (idx, &leaf_pid) in leaves.iter().enumerate() {
@@ -97,16 +98,14 @@ fn check_top_or_chain(
         let leaf_span = inputs.ast.pat_span(leaf_pid).unwrap_or(arm.span);
         if check_overlap && !overlap_reported {
             let (leaf_acc, _) = pats.pat_types(&mut env.arena, leaf_pat_idx);
-            if let Some(hit) = overlap_idx.check_and_insert(&mut env.arena, rem_ty, leaf_acc) {
-                let wit = match find_witness(&mut env.arena, inputs.interner, hit) {
-                    Ok(Some(w)) => format_witness(&env.arena, inputs.interner, &w),
-                    _ => "_".to_owned(),
-                };
-                let repairs =
-                    synthesize_guarded_or_split_repair(inputs.ast, inputs.source, arm, top_alts);
-                env.push_diag(guarded_or_pat_overlap_diag(arm.span, &wit, repairs));
-                overlap_reported = true;
-            }
+            overlap_reported = step_guarded_overlap(
+                &mut overlap_idx,
+                env,
+                inputs,
+                (rem_ty, leaf_acc),
+                (arm.span, leaf_span),
+                Some((arm, top_alts)),
+            );
         }
         match leaf_tracker.check_arm(&mut env.arena, pats, idx, leaf_pat_idx, false) {
             Ok(out) if !out.reachable => {
@@ -147,15 +146,59 @@ fn check_guarded_or_disjoint(
             continue;
         };
         let (alt_acc, _) = pats.pat_types(&mut env.arena, alt_idx);
-        if let Some(overlap) =
-            overlap_idx.check_and_insert(&mut env.arena, site.local_ctx_ty, alt_acc)
-        {
-            let wit = match find_witness(&mut env.arena, inputs.interner, overlap) {
+        if step_guarded_overlap(
+            &mut overlap_idx,
+            env,
+            inputs,
+            (site.local_ctx_ty, alt_acc),
+            (site.span, site.span),
+            None,
+        ) {
+            return;
+        }
+    }
+}
+
+pub(crate) fn unwrap_leaf_tracker(
+    env: &mut TypeEnv,
+    res: Result<MatchTracker, zed_types::TypeRefusal>,
+    span: Span,
+) -> Option<MatchTracker> {
+    match res {
+        Ok(tracker) => Some(tracker),
+        Err(refusal) => {
+            env.push_diag(refusal_diag(span, &refusal));
+            None
+        }
+    }
+}
+
+pub(crate) fn step_guarded_overlap(
+    overlap_idx: &mut GuardedOverlapIndex,
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    tys: (TypeId, TypeId),
+    spans: (Span, Span),
+    split_ctx: Option<(MatchArm, &[PatId])>,
+) -> bool {
+    let (ctx_ty, acc) = tys;
+    let (diag_span, refusal_span) = spans;
+    match overlap_idx.check_and_insert(&mut env.arena, ctx_ty, acc) {
+        Ok(Some(hit)) => {
+            let wit = match find_witness(&mut env.arena, inputs.interner, hit) {
                 Ok(Some(w)) => format_witness(&env.arena, inputs.interner, &w),
                 _ => "_".to_owned(),
             };
-            env.push_diag(guarded_or_pat_overlap_diag(site.span, &wit, Vec::new()));
-            return;
+            let repairs = split_ctx.map_or_else(Vec::new, |(arm, alts)| {
+                synthesize_guarded_or_split_repair(inputs.ast, inputs.source, arm, alts)
+            });
+            env.push_diag(guarded_or_pat_overlap_diag(diag_span, &wit, repairs));
+            true
+        }
+        Ok(None) => false,
+        Err(refusal) => {
+            env.push_diag(refusal_diag(refusal_span, &refusal));
+            true
         }
     }
 }
@@ -167,7 +210,7 @@ fn check_guarded_or_disjoint(
 /// across disjoint atom, payload-atom, boolean, integer-interval, and
 /// atom-discriminated record alternatives.
 #[derive(Default)]
-struct GuardedOverlapIndex {
+pub(crate) struct GuardedOverlapIndex {
     bare_atoms: FastHashMap<SymId, Vec<TypeId>>,
     payload_atoms: FastHashMap<SymId, Vec<TypeId>>,
     bools: [Vec<TypeId>; 2],
@@ -195,18 +238,18 @@ impl GuardedOverlapIndex {
         arena: &mut TypeArena,
         ctx_ty: TypeId,
         acc: TypeId,
-    ) -> Option<TypeId> {
+    ) -> Result<Option<TypeId>, zed_types::TypeRefusal> {
         let bucket = self.classify(arena, acc);
         let cands = self.collect_candidates(&bucket);
         if !cands.is_empty() {
             let prev_u = arena.union(cands);
             let hit = arena.inter([ctx_ty, acc, prev_u]);
-            if !is_empty(arena, hit).unwrap_or(true) {
-                return Some(hit);
+            if !is_empty(arena, hit)? {
+                return Ok(Some(hit));
             }
         }
         self.insert(bucket, acc);
-        None
+        Ok(None)
     }
 
     fn classify(&self, arena: &TypeArena, acc: TypeId) -> OverlapBucket {
@@ -411,7 +454,7 @@ fn flatten_ast_or_leaves(ast: &AstArena, root: PatId) -> Vec<PatId> {
     out
 }
 
-fn pat_binds_any_name(ast: &AstArena, root: PatId) -> bool {
+pub(crate) fn pat_has_binders(ast: &AstArena, root: PatId, include_or: bool) -> bool {
     let mut stack = vec![root];
     while let Some(pid) = stack.pop() {
         let Some(pat) = ast.pat(pid) else {
@@ -423,6 +466,7 @@ fn pat_binds_any_name(ast: &AstArena, root: PatId) -> bool {
                 binder: Some(_), ..
             }
             | Pat::List { rest: Some(_), .. } => return true,
+            Pat::Or(_) if include_or => return true,
             Pat::Tuple(items) | Pat::Or(items) | Pat::List { items, .. } => {
                 stack.extend(items.iter().copied());
             }

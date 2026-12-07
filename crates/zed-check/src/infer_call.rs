@@ -9,7 +9,7 @@ use zed_types::{TypeId, TypeNode};
 use crate::calls::{CallSite, ResolvedCallArg, resolve_call_with_source, resolve_struct_ctor_def};
 use crate::env::TypeEnv;
 use crate::infer::{CallableFrame, CheckInputs, CheckMode, FnContext, Step, record};
-use crate::infer_step::PunSite;
+use crate::infer_step::{PunSite, unrouted_step};
 use crate::rec::peel_mu_head;
 use crate::ty_lower::lower_type;
 use crate::ufcs_buckets::{check_infix_precedence, expected_call_arg_types_labeled};
@@ -116,7 +116,7 @@ pub(crate) fn step_lambda_and_calls(
             };
             finish_call(env, inputs, state, vals);
         }
-        _ => {}
+        other => unrouted_step("step_lambda_and_calls", &other),
     }
 }
 

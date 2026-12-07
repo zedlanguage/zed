@@ -11,6 +11,7 @@ pub mod ad;
 pub mod algebras;
 pub mod approx;
 mod atom_bubble;
+mod atom_split_policy;
 pub mod block_check;
 pub mod call_bound;
 pub mod calls;
@@ -48,6 +49,8 @@ mod infer_call;
 mod infer_ctrl;
 pub mod infer_decl;
 mod infer_else;
+mod infer_facet;
+pub mod infer_lit;
 mod infer_local_decl;
 mod infer_step;
 pub mod interp;
@@ -66,6 +69,7 @@ mod match_sound_rec;
 pub mod narrow;
 mod narrow_arith;
 mod narrow_float;
+mod narrow_union;
 pub mod obligations;
 pub mod ops;
 mod ops_num;
@@ -213,6 +217,7 @@ pub use group::{
 };
 pub use infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
 pub use infer_ctrl::wild::{has_explicit_loose_atoms, tuple_slot_has_loose_atoms};
+pub use infer_lit::E_INEXACT_LITERAL;
 pub use introspect::{
     ArmCheckResult, CallableOperand, ConstraintsCell, DeclRefMeta, DoubleColonCategory,
     E_INTROSPECT_CYCLIC_CELL, E_INTROSPECT_DECL_REQUIRED, E_INTROSPECT_GENERIC_ARM_ERROR,

@@ -281,7 +281,7 @@ pub(crate) fn check_discard_op(
     pure_r: TypeId,
     shape: CollShape,
     rest: &[ResolvedCallArg],
-    arg_exprs: &[ExprId],
+    arg_exprs: &[Option<ExprId>],
     span: Span,
 ) -> TypeId {
     let op_name = if top_down { "discardTopDown" } else { "where" };
@@ -312,7 +312,9 @@ pub(crate) fn check_discard_op(
     } else {
         arg_exprs
             .first()
-            .and_then(|&pe| try_narrow_where_is(env, inputs, pe, shape.val))
+            .copied()
+            .flatten()
+            .and_then(|pe| try_narrow_where_is(env, inputs, pe, shape.val))
     };
     let narrowed_val = narrowed_opt.unwrap_or(shape.val);
     let pred_atom_ty = if narrowed_opt.is_some() {

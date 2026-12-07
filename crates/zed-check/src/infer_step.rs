@@ -116,6 +116,11 @@ pub(crate) enum Step {
     FinishIndex {
         id: ExprId,
     },
+    FinishFacet {
+        id: ExprId,
+        arg_count: usize,
+        keep_base: bool,
+    },
     EnterRecord {
         id: ExprId,
         fields: Vec<AstRecordField>,
@@ -347,131 +352,13 @@ impl Step {
             | Self::FinishBlock { id, .. }
             | Self::FinishField { id, .. }
             | Self::FinishCall { id, .. }
+            | Self::FinishFacet { id, .. }
             | Self::NextElseArm { id, .. } => Some(*id),
             Self::AfterIfElse(f) => Some(f.id),
             Self::NextMatchArm(st) => Some(st.id),
             _ => None,
         }
     }
-}
-
-/// Schedules synthesis for `Expr::Display` (`{}`, `{ 1, 2 }`, `{ k -> v }`).
-pub(crate) fn enter_display_expr(
-    env: &mut crate::env::TypeEnv,
-    inputs: &crate::infer::CheckInputs<'_>,
-    id: ExprId,
-    display: &zed_syntax::ast::DisplayExpr,
-    mode: CheckMode,
-    work: &mut Vec<Step>,
-    vals: &mut Vec<TypeId>,
-) {
-    match display {
-        zed_syntax::ast::DisplayExpr::Empty => {
-            let empty_map = env.arena.map(env.arena.never, env.arena.never);
-            let empty_set = env.arena.set(env.arena.never);
-            let want_set = matches!(
-                mode,
-                CheckMode::Check(exp)
-                    if !zed_types::is_subtype(&env.arena, empty_map, exp).unwrap_or(false)
-                        && zed_types::is_subtype(&env.arena, empty_set, exp).unwrap_or(false)
-            );
-            let (op, ty) = if want_set {
-                (crate::coll_ops::CollectionOp::SetMake, empty_set)
-            } else {
-                (crate::coll_ops::CollectionOp::MapMake, empty_map)
-            };
-            env.coll_ops.insert(id, op);
-            env.set_expr_type(id, ty);
-            vals.push(ty);
-        }
-        zed_syntax::ast::DisplayExpr::Set(items) => {
-            let spans = items
-                .iter()
-                .map(|&e| inputs.ast.expr_span(e).unwrap_or_else(Span::synthetic))
-                .collect();
-            work.push(Step::FinishDisplay {
-                id,
-                is_map: false,
-                spans,
-            });
-            for &e in items.iter().rev() {
-                work.push(Step::EnterExpr {
-                    id: e,
-                    mode: CheckMode::Synth,
-                });
-            }
-        }
-        zed_syntax::ast::DisplayExpr::Map(entries) => {
-            let spans = entries
-                .iter()
-                .map(|&(k, _)| inputs.ast.expr_span(k).unwrap_or_else(Span::synthetic))
-                .collect();
-            work.push(Step::FinishDisplay {
-                id,
-                is_map: true,
-                spans,
-            });
-            for &(k, v) in entries.iter().rev() {
-                work.push(Step::EnterExpr {
-                    id: v,
-                    mode: CheckMode::Synth,
-                });
-                work.push(Step::EnterExpr {
-                    id: k,
-                    mode: CheckMode::Synth,
-                });
-            }
-        }
-    }
-}
-
-/// Finishes synthesis for set and map display literals (`{ 1, 2 }`, `{ k -> v }`).
-pub(crate) fn finish_display_expr(
-    env: &mut crate::env::TypeEnv,
-    interner: &zed_intern::Interner,
-    id: ExprId,
-    is_map: bool,
-    spans: &[Span],
-    vals: &mut Vec<TypeId>,
-) -> TypeId {
-    if !is_map {
-        let start = vals.len().saturating_sub(spans.len());
-        let elems: Vec<TypeId> = vals.drain(start..).collect();
-        for (&ty, &sp) in elems.iter().zip(spans) {
-            crate::coll_ops::check_key_type(env, interner, ty, sp);
-        }
-        env.coll_ops
-            .insert(id, crate::coll_ops::CollectionOp::SetMake);
-        let elem_ty = env.arena.union(elems);
-        return env.arena.set(elem_ty);
-    }
-    let start = vals.len().saturating_sub(spans.len() * 2);
-    let raw: Vec<TypeId> = vals.drain(start..).collect();
-    let mut keys = Vec::with_capacity(spans.len());
-    let mut vs = Vec::with_capacity(spans.len());
-    for (&[k, v], &sp) in raw.as_chunks::<2>().0.iter().zip(spans) {
-        crate::coll_ops::check_key_type(env, interner, k, sp);
-        keys.push(k);
-        vs.push(v);
-    }
-    env.coll_ops
-        .insert(id, crate::coll_ops::CollectionOp::MapMake);
-    let k_ty = env.arena.union(keys);
-    let v_ty = env.arena.union(vs);
-    env.arena.map(k_ty, v_ty)
-}
-
-/// Completes indexing synthesis for `receiver[index]`.
-pub(crate) fn finish_index_expr(
-    env: &mut crate::env::TypeEnv,
-    inputs: &crate::infer::CheckInputs<'_>,
-    id: ExprId,
-    vals: &mut Vec<TypeId>,
-) -> TypeId {
-    let idx_ty = vals.pop().unwrap_or(env.arena.never);
-    let recv_ty = vals.pop().unwrap_or(env.arena.never);
-    let span = inputs.ast.expr_span(id).unwrap_or_else(Span::synthetic);
-    crate::coll_ops::check_index_op(env, inputs.interner, id, recv_ty, idx_ty, span)
 }
 
 pub(crate) fn push_synth_rev(items: &[ExprId], work: &mut Vec<Step>) {
@@ -483,15 +370,23 @@ pub(crate) fn push_synth_rev(items: &[ExprId], work: &mut Vec<Step>) {
     }
 }
 
-pub(crate) const fn is_any_synth_expr(expr: &zed_syntax::ast::Expr) -> bool {
-    matches!(
-        expr,
-        zed_syntax::ast::Expr::OpFunc(_)
-            | zed_syntax::ast::Expr::Error
-            | zed_syntax::ast::Expr::ReadFacet { .. }
-            | zed_syntax::ast::Expr::For { .. }
-            | zed_syntax::ast::Expr::Loop { .. }
-            | zed_syntax::ast::Expr::MutMethodCall { .. }
-            | zed_syntax::ast::Expr::WithFacet { .. }
-    )
+/// Fails loudly in debug/test builds if a `Step` sub-router ever receives an
+/// unexpected variant.
+pub(crate) fn unrouted_step(router: &'static str, step: &Step) {
+    debug_assert!(
+        false,
+        "unrouted Step variant {:?} reached {router}",
+        std::mem::discriminant(step)
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "unrouted Step variant")]
+    fn unrouted_step_panics_in_debug_builds() {
+        unrouted_step("test_router", &Step::PopDiscard);
+    }
 }

@@ -5,7 +5,8 @@ use zed_domains::{
     CatalogEntry, EdgeInvertibility, InjectivityOutcome, InjectivityRefusal, KeyExpr,
     WitnessDetail, check_injective,
 };
-use zed_intern::Interner;
+use zed_hash::FastHashMap;
+use zed_intern::{Interner, SymId};
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{Expr, ExprId};
@@ -26,8 +27,9 @@ use crate::remap_lit::{
     map_int_affine_guarantee, synthesize_identity_cert,
 };
 use crate::witness::{
-    InjectivityCertificate, KeyMapCheckResult, LambdaCheckInputs, build_collision_diag,
-    build_refusal_diag, check_key_lambda_indexed, resolved_expr_def, type_to_key_domain,
+    InjectiveFnInfo, InjectivityCertificate, KeyMapCheckResult, LambdaCheckInputs, UniqueFieldInfo,
+    build_collision_diag, build_refusal_diag, check_key_lambda_indexed, resolved_expr_def,
+    type_to_key_domain,
 };
 
 #[expect(
@@ -41,7 +43,7 @@ pub(crate) fn check_rekey_op(
     pure_r: TypeId,
     shape: CollShape,
     rest: &[ResolvedCallArg],
-    arg_exprs: &[ExprId],
+    arg_exprs: &[Option<ExprId>],
     span: Span,
 ) -> TypeId {
     if rest.is_empty() || rest.len() > 2 {
@@ -139,23 +141,33 @@ struct RekeyPlanArgs {
 fn check_rekey_arg_witness(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    key_expr: Option<ExprId>,
+    key_arg: Option<Option<ExprId>>,
     key_ty: TypeId,
     span: Span,
 ) -> ConservationOutcome {
-    if let Some(ke) = key_expr {
-        verify_rekey_witness(env, inputs, ke, key_ty, span)
-    } else {
-        let refusal = InjectivityRefusal {
-            nearest_entry: CatalogEntry::Identity,
-            domain_refusal: None,
-            reason: "missing key-mapping expression".to_string(),
-            repair_hint: "pass a key-mapping lambda `k -> ...`",
-        };
-        let diag = build_refusal_diag(span, &refusal, inputs.source);
-        crate::diag_constraints::push_constrained_diag(env, inputs.interner, diag);
-        ConservationOutcome::Rejected
+    if let Some(Some(ke)) = key_arg {
+        return verify_rekey_witness(env, inputs, ke, key_ty, span);
     }
+    let (reason, repair_hint) = if key_arg == Some(None) {
+        (
+            "punned key-mapping argument cannot be certified for injectivity",
+            "pass an inline catalog lambda `k -> ...` or a non-punned `@injective` function reference",
+        )
+    } else {
+        (
+            "missing key-mapping expression",
+            "pass a key-mapping lambda `k -> ...`",
+        )
+    };
+    let refusal = InjectivityRefusal {
+        nearest_entry: CatalogEntry::Identity,
+        domain_refusal: None,
+        reason: reason.to_string(),
+        repair_hint,
+    };
+    let diag = build_refusal_diag(span, &refusal, inputs.source);
+    crate::diag_constraints::push_constrained_diag(env, inputs.interner, diag);
+    ConservationOutcome::Rejected
 }
 
 fn finish_rekey_plan(
@@ -227,13 +239,15 @@ fn verify_rekey_witness(
     {
         return verify_named_fn_witness(env, inputs, def_id, key_ty, span);
     }
+    let (injective_fns, unique_fields) =
+        collect_scoped_witness_tables(env, inputs, key_expr, key_ty);
     let check_inputs = LambdaCheckInputs {
         ast: inputs.ast,
         resolved: inputs.resolved,
         interner: inputs.interner,
         arena: &env.arena,
-        injective_fns: env.remaps.injective_fns.clone(),
-        unique_fields: env.remaps.unique_fields.clone(),
+        injective_fns,
+        unique_fields,
         source: inputs.source,
     };
     match check_key_lambda_indexed(check_inputs, key_expr, key_ty, &env.binder_defs) {
@@ -243,6 +257,46 @@ fn verify_rekey_witness(
             ConservationOutcome::Rejected
         }
     }
+}
+
+/// Collects only the `@injective` function and `@unique` field witness entries
+/// actually referenced inside `key_expr` in `O(|key_expr|)` instead of cloning
+/// the module-wide witness tables on every `.rekey` call.
+fn collect_scoped_witness_tables(
+    env: &TypeEnv,
+    inputs: &CheckInputs<'_>,
+    key_expr: ExprId,
+    key_ty: TypeId,
+) -> (
+    FastHashMap<DefId, InjectiveFnInfo>,
+    FastHashMap<(TypeId, SymId), UniqueFieldInfo>,
+) {
+    let mut injective_fns = FastHashMap::default();
+    let mut unique_fields = FastHashMap::default();
+    if env.remaps.injective_fns.is_empty() && env.remaps.unique_fields.is_empty() {
+        return (injective_fns, unique_fields);
+    }
+    let mut stack = vec![key_expr];
+    while let Some(eid) = stack.pop() {
+        let Some(expr) = inputs.ast.expr(eid) else {
+            continue;
+        };
+        if let Some(def_id) = resolved_expr_def(inputs.resolved, eid)
+            && let Some(&info) = env.remaps.injective_fns.get(&def_id)
+        {
+            injective_fns.insert(def_id, info);
+        }
+        if let Expr::Field { field, .. } = expr
+            && let Some(&info) = env.remaps.unique_fields.get(&(key_ty, *field))
+        {
+            unique_fields.insert((key_ty, *field), info);
+        }
+        match expr {
+            Expr::Lambda { body, .. } | Expr::Annotated { expr: body, .. } => stack.push(*body),
+            _ => crate::gen_check::boundary_expr::push_expr_children(inputs.ast, expr, &mut stack),
+        }
+    }
+    (injective_fns, unique_fields)
 }
 
 fn verify_named_fn_witness(

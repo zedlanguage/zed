@@ -15,7 +15,7 @@ use crate::env::TypeEnv;
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
 use crate::infer::{CallableFrame, CheckInputs, CheckMode, FnContext, Step, record};
 use crate::infer_local_decl::{exec_local_decl, prepass_block_local_fns_at_entry};
-use crate::infer_step::IfElseFrame;
+use crate::infer_step::{IfElseFrame, unrouted_step};
 use crate::narrow::narrow_condition;
 use crate::tx::TxMark;
 use crate::ty_lower::lower_type;
@@ -109,7 +109,7 @@ fn step_block_stmt(
             env.rollback_branch_narrowings(mark);
             record(env, id, res, vals);
         }
-        _ => {}
+        other => unrouted_step("step_block_and_if", &other),
     }
 }
 
@@ -256,7 +256,7 @@ fn step_if(
             vals,
         ),
         Step::AfterIfElse(frame) => finish_if_else(env, inputs, *frame, vals),
-        _ => {}
+        other => unrouted_step("step_if", &other),
     }
 }
 

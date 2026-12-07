@@ -268,9 +268,14 @@ pub fn extract_collection_shape(arena: &mut TypeArena, ty: TypeId) -> Option<Col
             Some(CollShape::new(g, p, elem, true, true, false))
         }
         TypeNode::Set(elem) => Some(CollShape::new(arena.never, elem, elem, true, false, true)),
-        TypeNode::Range { elem, finite } => {
-            Some(CollShape::new(elem, elem, elem, finite, false, false))
-        }
+        TypeNode::Range { elem, finite } => Some(CollShape::new(
+            arena.never,
+            elem,
+            elem,
+            finite,
+            false,
+            false,
+        )),
         _ => None,
     }
 }
@@ -403,7 +408,7 @@ pub(crate) fn try_check_remap_method(
     let pure_r = without_atoms(&mut env.arena, recv_arg.ty);
     let shape = extract_collection_shape(&mut env.arena, pure_r)?;
 
-    let (recv_expr, arg_exprs) = extract_call_arg_exprs(inputs.ast, call_id);
+    let (recv_expr, arg_exprs) = extract_call_arg_exprs_aligned(inputs.ast, call_id);
     let core = match mname {
         "rekey" | "reindex" => {
             check_rekey_op(env, inputs, call_id, pure_r, shape, rest, &arg_exprs, span)
@@ -440,22 +445,33 @@ pub(crate) fn try_check_remap_method(
     Some(wrap_atoms(env, core, atoms_r))
 }
 
-pub(crate) fn extract_call_arg_exprs(
+/// Extracts the receiver expression (if non-punned) and positionally aligned
+/// `Option<ExprId>` slots for all trailing arguments (`None` marks a punned
+/// argument whose value is not an inline AST expression).
+pub(crate) fn extract_call_arg_exprs_aligned(
     ast: &zed_syntax::ast::AstArena,
     call_id: ExprId,
-) -> (Option<ExprId>, Vec<ExprId>) {
+) -> (Option<ExprId>, Vec<Option<ExprId>>) {
     match ast.expr(call_id) {
         Some(Expr::MethodCall { receiver, args, .. }) => {
-            let rest = args.iter().filter_map(|a| a.value).collect();
+            let rest = args.iter().map(|a| a.value).collect();
             (Some(*receiver), rest)
         }
         Some(Expr::Call { args, .. }) => {
-            let mut it = args.iter().filter_map(|a| a.value);
-            let recv = it.next();
+            let mut it = args.iter().map(|a| a.value);
+            let recv = it.next().flatten();
             (recv, it.collect())
         }
         _ => (None, Vec::new()),
     }
+}
+
+pub(crate) fn extract_call_arg_exprs(
+    ast: &zed_syntax::ast::AstArena,
+    call_id: ExprId,
+) -> (Option<ExprId>, Vec<ExprId>) {
+    let (recv, aligned) = extract_call_arg_exprs_aligned(ast, call_id);
+    (recv, aligned.into_iter().flatten().collect())
 }
 
 pub(crate) fn wrap_atoms(env: &mut TypeEnv, core: TypeId, atoms: TypeId) -> TypeId {

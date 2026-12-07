@@ -3,10 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use zed_domains::{Congruence, FiniteSet, IntDomain, Interval};
 use zed_intern::{Interner, SymId};
+use zed_num::Int;
 use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, Pat, PatField, PatId};
+use zed_syntax::ast::{Pat, PatField, PatId};
 use zed_types::{
     PatArena, PatIdx, TypeArena, TypeId, TypeNode, narrow_union_type, project_atom_payload,
     project_record_field, project_tuple_elem,
@@ -15,7 +17,7 @@ use zed_types::{
 use crate::diag::or_pat_binding_mismatch_diag;
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
-use crate::match_or::FlatAtomUnionIndex;
+use crate::match_or::{FlatAtomUnionIndex, pat_has_binders};
 use crate::match_pat::LoweredArmPat;
 use crate::narrow::lower_is_test_type;
 
@@ -151,7 +153,7 @@ fn start_or_alt_step(
 ) {
     scopes.push(BTreeMap::new());
     let is_nested_top_or = in_top_or_chain && matches!(inputs.ast.pat(alt_pid), Some(Pat::Or(_)));
-    let alt_ty = if !is_nested_top_or && pat_has_binders_or_nested_or(inputs.ast, alt_pid) {
+    let alt_ty = if !is_nested_top_or && pat_has_binders(inputs.ast, alt_pid, true) {
         let (accept_ty, _) = pat_arena.pat_types(&mut env.arena, alt_pat_idx);
         let fast = atom_index
             .filter(|idx| idx.source_ty() == parent_ty)
@@ -330,7 +332,8 @@ fn bind_list_in_pat(
             Span::new(pat_span.file, pat_span.end, pat_span.end)
         };
         let def_id = env.binder_defs.get(&(sym, rest_span)).copied();
-        record_binding(cur_scope, sym, def_id, ty);
+        let rest_ty = shift_array_rest_ty(&mut env.arena, ty, items.len());
+        record_binding(cur_scope, sym, def_id, rest_ty);
     }
     for &sub in items.iter().rev() {
         work.push(BindStep::Visit {
@@ -422,48 +425,76 @@ fn merge_or_bindings(
     true
 }
 
-fn pat_has_binders_or_nested_or(ast: &AstArena, root: PatId) -> bool {
-    let mut stack = vec![root];
-    while let Some(pid) = stack.pop() {
-        let Some(pat) = ast.pat(pid) else {
-            continue;
-        };
-        match pat {
-            Pat::Name(_)
-            | Pat::Or(_)
-            | Pat::Is {
-                binder: Some(_), ..
-            }
-            | Pat::List { rest: Some(_), .. } => return true,
-            Pat::Tuple(items) | Pat::List { items, .. } => stack.extend(items.iter().copied()),
-            Pat::Atom {
-                fields, positional, ..
-            } => {
-                for f in fields {
-                    match f.pat {
-                        Some(sub) => stack.push(sub),
-                        None => return true,
-                    }
-                }
-                stack.extend(positional.iter().copied());
-            }
-            Pat::Record(fields) | Pat::Ctor { fields, .. } => {
-                for f in fields {
-                    match f.pat {
-                        Some(sub) => stack.push(sub),
-                        None => return true,
-                    }
-                }
-            }
-            _ => {}
+fn shift_array_rest_ty(arena: &mut TypeArena, ty: TypeId, prefix_len: usize) -> TypeId {
+    if prefix_len == 0 {
+        return ty;
+    }
+    if let Some(shifted) = shift_single_seq(arena, ty, prefix_len) {
+        return shifted;
+    }
+    if let Some(TypeNode::Union(members)) = arena.get(ty).cloned() {
+        let shifted: Vec<TypeId> = members
+            .into_iter()
+            .filter_map(|m| shift_single_seq(arena, m, prefix_len))
+            .collect();
+        if !shifted.is_empty() {
+            return arena.union(shifted);
         }
     }
-    false
+    ty
+}
+
+fn shift_single_seq(arena: &mut TypeArena, ty: TypeId, prefix_len: usize) -> Option<TypeId> {
+    match arena.get(ty).cloned() {
+        Some(TypeNode::Array { elem, len }) => Some(match len {
+            Some(dom) => {
+                shift_int_dom(&dom, prefix_len).map_or(arena.never, |d| arena.array_len(elem, d))
+            }
+            None => arena.array(elem),
+        }),
+        Some(TypeNode::Morphism {
+            guarantee,
+            permission,
+            val,
+            finite,
+        }) => {
+            let g = shift_int_key(arena, guarantee, prefix_len);
+            let p = shift_int_key(arena, permission, prefix_len);
+            Some(arena.bounded_morphism(g, p, val, finite))
+        }
+        _ => None,
+    }
+}
+
+fn shift_int_key(arena: &mut TypeArena, key_ty: TypeId, prefix_len: usize) -> TypeId {
+    match arena.get(key_ty).cloned() {
+        Some(TypeNode::Int(dom)) => {
+            shift_int_dom(&dom, prefix_len).map_or(arena.never, |d| arena.int_domain(d))
+        }
+        _ => key_ty,
+    }
+}
+
+fn shift_int_dom(dom: &IntDomain, prefix_len: usize) -> Option<IntDomain> {
+    let k = Int::from(prefix_len as u64);
+    let clamped_iv = dom.interval().meet(&Interval::at_least(k.clone()));
+    let clamped = IntDomain::reduce(
+        clamped_iv,
+        dom.congruence().clone(),
+        dom.finite_set().cloned(),
+    )?;
+    let iv = clamped.interval().sub(&Interval::singleton(k.clone()));
+    let cong = clamped.congruence().sub(&Congruence::singleton(k.clone()));
+    let fin = clamped
+        .finite_set()
+        .map(|s| FiniteSet::from_elements(s.iter().map(|v| v.sub(&k))));
+    IntDomain::reduce(iv, cong, fin)
 }
 
 fn extract_array_elem_ty(arena: &TypeArena, ty: TypeId) -> TypeId {
     match arena.get(ty) {
         Some(TypeNode::Array { elem, .. }) => *elem,
+        Some(TypeNode::Morphism { val, .. }) => *val,
         _ => arena.any,
     }
 }

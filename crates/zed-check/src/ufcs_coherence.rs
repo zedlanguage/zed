@@ -6,6 +6,7 @@
 //! overlap detection, and strict-subtype codomain coherence (`ret(sub) <: ret(sup)`).
 
 mod multi_bucket;
+mod partition;
 
 use zed_diag::{DiagDoc, Label};
 use zed_hash::{FastHashMap, FastHashSet};
@@ -50,11 +51,68 @@ pub fn check_unit_overload_coherence(env: &mut TypeEnv, inputs: &CheckInputs<'_>
     }
 }
 
+struct SpecCache {
+    adj: Vec<Vec<usize>>,
+    doms: FastHashMap<(usize, usize), TypeId>,
+}
+
+impl SpecCache {
+    fn from_pairs(sig_count: usize, pairs: &[(usize, usize)]) -> Self {
+        let mut adj = vec![Vec::new(); sig_count];
+        for &(i, j) in pairs {
+            adj[i].push(j);
+            adj[j].push(i);
+        }
+        for nbrs in &mut adj {
+            nbrs.sort_unstable();
+        }
+        Self {
+            adj,
+            doms: FastHashMap::default(),
+        }
+    }
+
+    fn arity_dom(
+        &mut self,
+        arena: &mut TypeArena,
+        sigs: &[FnSig],
+        idx: usize,
+        arity: usize,
+    ) -> TypeId {
+        if let Some(&ty) = self.doms.get(&(idx, arity)) {
+            return ty;
+        }
+        let ps: Vec<TypeId> = sigs[idx].params[..arity].iter().map(|p| p.ty).collect();
+        let ty = arena.tuple(ps);
+        self.doms.insert((idx, arity), ty);
+        ty
+    }
+
+    fn common_neighbors(&self, i: usize, j: usize) -> Vec<usize> {
+        let (a, b) = (&self.adj[i], &self.adj[j]);
+        let (mut ia, mut ib) = (0, 0);
+        let mut out = Vec::new();
+        while ia < a.len() && ib < b.len() {
+            match a[ia].cmp(&b[ib]) {
+                std::cmp::Ordering::Less => ia += 1,
+                std::cmp::Ordering::Greater => ib += 1,
+                std::cmp::Ordering::Equal => {
+                    out.push(a[ia]);
+                    ia += 1;
+                    ib += 1;
+                }
+            }
+        }
+        out
+    }
+}
+
 fn check_overload_group(env: &mut TypeEnv, inputs: &CheckInputs<'_>, sigs: &[FnSig]) {
     let mut reported: FastHashSet<(usize, usize)> = FastHashSet::default();
     let pos_pairs = collect_positional_candidate_pairs(&env.arena, sigs);
+    let mut spec_cache = SpecCache::from_pairs(sigs.len(), &pos_pairs);
     for (i, j) in pos_pairs {
-        check_positional_pair(env, inputs, sigs, i, j, &mut reported);
+        check_positional_pair(env, inputs, sigs, (i, j), &mut spec_cache, &mut reported);
     }
     check_reordered_named_overloads(env, inputs, sigs, &mut reported);
 }
@@ -67,10 +125,11 @@ fn check_positional_pair(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     sigs: &[FnSig],
-    i: usize,
-    j: usize,
+    pair: (usize, usize),
+    spec_cache: &mut SpecCache,
     reported: &mut FastHashSet<(usize, usize)>,
 ) {
+    let (i, j) = pair;
     let (sa, sb) = (&sigs[i], &sigs[j]);
     let lo_k = min_arity(sa).max(min_arity(sb));
     let hi_k = sa.params.len().min(sb.params.len());
@@ -98,11 +157,12 @@ fn check_positional_pair(
         if identical && sa.params.len() != sb.params.len() {
             continue;
         }
-        let pa: Vec<TypeId> = sa.params[..k].iter().map(|p| p.ty).collect();
-        let pb: Vec<TypeId> = sb.params[..k].iter().map(|p| p.ty).collect();
-        let (da, db) = (env.arena.tuple(pa), env.arena.tuple(pb));
+        let da = spec_cache.arity_dom(&mut env.arena, sigs, i, k);
+        let db = spec_cache.arity_dom(&mut env.arena, sigs, j, k);
         let overlap = env.arena.inter([da, db]);
-        if !identical && is_covered_by_specialization(env, sigs, (i, j), (da, db), k, overlap) {
+        if !identical
+            && is_covered_by_specialization(env, sigs, (i, j), (da, db), k, overlap, spec_cache)
+        {
             continue;
         }
         emit_overlap_diag(env, inputs, sa, sb, identical, overlap);
@@ -372,17 +432,18 @@ fn is_covered_by_specialization(
     doms: (TypeId, TypeId),
     arity: usize,
     overlap: TypeId,
+    spec_cache: &mut SpecCache,
 ) -> bool {
     let (i, j) = pair;
     let (da, db) = doms;
-    let cand_doms: Vec<TypeId> = sigs
-        .iter()
-        .enumerate()
-        .filter(|&(k, sk)| k != i && k != j && min_arity(sk) <= arity && arity <= sk.params.len())
-        .map(|(_, sk)| {
-            let ps: Vec<TypeId> = sk.params[..arity].iter().map(|p| p.ty).collect();
-            env.arena.tuple(ps)
+    let common = spec_cache.common_neighbors(i, j);
+    let cand_doms: Vec<TypeId> = common
+        .into_iter()
+        .filter(|&k| {
+            let sk = &sigs[k];
+            k != i && k != j && min_arity(sk) <= arity && arity <= sk.params.len()
         })
+        .map(|k| spec_cache.arity_dom(&mut env.arena, sigs, k, arity))
         .collect();
     let mut specs: Vec<TypeId> = Vec::new();
     {

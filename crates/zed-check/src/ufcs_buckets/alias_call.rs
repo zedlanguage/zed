@@ -8,7 +8,8 @@ use zed_span::Span;
 use zed_syntax::ast::ExprId;
 use zed_types::{TypeId, TypeNode, is_disjoint, is_subtype, without_atoms};
 
-use crate::atom_bubble::{AtomBubblePolicy, split_arg_atoms};
+use crate::atom_bubble::{AtomBubblePolicy, split_arg_atoms_checked};
+use crate::atom_split_policy::bubble_on_refusal;
 use crate::calls::{CallSite, ResolvedCallArg, assign_arg_slots, resolve_overload_set_by_id};
 use crate::diag::{E_ARITY_MISMATCH, E_TYPE_MISMATCH, MismatchDiag, type_mismatch_diag};
 use crate::diag_constraints::push_constrained_diag;
@@ -161,14 +162,7 @@ fn prepare_alias_pre_dispatch(
         }
         // Strip excluded atoms from mixed arguments before overload selection so
         // excluded atoms cannot steer dispatch into a wider arm than the pure value.
-        let eff_ty = if !is_subtype(&env.arena, arg.ty, exp_param).unwrap_or(false)
-            && let Some((kept, _, _)) = split_arg_atoms(&mut env.arena, arg.ty, exp_param)
-            && kept != env.arena.never
-        {
-            kept
-        } else {
-            arg.ty
-        };
+        let eff_ty = strip_alias_arg_atoms(env, arg, exp_param).unwrap_or(arg.ty);
         dispatch.push(ResolvedCallArg {
             label: arg.label,
             ty: eff_ty,
@@ -256,19 +250,24 @@ fn check_alias_slots(
             clear_alias_call(env, site.call_id);
             return None;
         }
-        if !is_subtype(&env.arena, arg.ty, exp_param).unwrap_or(false)
-            && let Some((_, disallowed, policy)) =
-                split_arg_atoms(&mut env.arena, arg.ty, exp_param)
-        {
-            if disallowed != env.arena.never {
-                extra_disallowed.push(disallowed);
+        let split_res = match is_subtype(&env.arena, arg.ty, exp_param) {
+            Ok(true) => Ok(None),
+            Ok(false) => split_arg_atoms_checked(&mut env.arena, arg.ty, exp_param),
+            Err(refusal) => Err(refusal),
+        };
+        let (disallowed, policy) = match split_res {
+            Ok(Some((_, dis, pol))) => (dis, pol),
+            Ok(None) => (env.arena.never, AtomBubblePolicy::None),
+            Err(refusal) => bubble_on_refusal(env, arg.span, arg.ty, &refusal),
+        };
+        if disallowed != env.arena.never {
+            extra_disallowed.push(disallowed);
+        }
+        if !policy.is_none() {
+            if extra_bubbles.is_empty() {
+                extra_bubbles.resize(param_tys.len(), AtomBubblePolicy::None);
             }
-            if !policy.is_none() {
-                if extra_bubbles.is_empty() {
-                    extra_bubbles.resize(param_tys.len(), AtomBubblePolicy::None);
-                }
-                extra_bubbles[slot_idx] = extra_bubbles[slot_idx].union_with(&policy);
-            }
+            extra_bubbles[slot_idx] = extra_bubbles[slot_idx].union_with(&policy);
         }
     }
     Some((extra_bubbles, extra_disallowed))
@@ -319,11 +318,7 @@ fn strip_labeled_excluded_atoms(
         else {
             continue;
         };
-        let arg_ty = args[arg_idx].ty;
-        if !is_subtype(&env.arena, arg_ty, exp_param).unwrap_or(false)
-            && let Some((kept, _, _)) = split_arg_atoms(&mut env.arena, arg_ty, exp_param)
-            && kept != env.arena.never
-        {
+        if let Some(kept) = strip_alias_arg_atoms(env, &args[arg_idx], exp_param) {
             narrowed[arg_idx].ty = kept;
             changed = true;
         }
@@ -331,7 +326,90 @@ fn strip_labeled_excluded_atoms(
     changed.then_some(narrowed)
 }
 
+fn strip_alias_arg_atoms(
+    env: &mut TypeEnv,
+    arg: &ResolvedCallArg,
+    exp_param: TypeId,
+) -> Option<TypeId> {
+    if is_subtype(&env.arena, arg.ty, exp_param).unwrap_or(false) {
+        return None;
+    }
+    match split_arg_atoms_checked(&mut env.arena, arg.ty, exp_param) {
+        Ok(Some((kept, _, _))) if kept != env.arena.never => Some(kept),
+        Ok(_) => None,
+        Err(refusal) => {
+            let _ = bubble_on_refusal(env, arg.span, arg.ty, &refusal);
+            None
+        }
+    }
+}
+
 fn clear_alias_call(env: &mut TypeEnv, call_id: ExprId) {
     env.selected_calls.remove(call_id.0);
     env.set_call_arg_bubbles(call_id, Vec::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_resolve::{PreludeConfig, resolve_unit};
+    use zed_span::FileId;
+    use zed_syntax::parse_module;
+
+    #[test]
+    fn alias_slot_and_strip_propagate_solver_refusal_fail_closed() {
+        let mut interner = Interner::new();
+        let parsed = parse_module(FileId(0), "", &mut interner);
+        let resolved = resolve_unit(
+            &parsed.arena,
+            &parsed.top_decls,
+            &interner,
+            &PreludeConfig::default(),
+        );
+        let mut env = TypeEnv::new(&resolved, &mut interner);
+        let (int_ty, bool_ty) = (env.arena.int_ty, env.arena.bool_ty);
+        let t_ib = env.arena.tuple([int_ty, bool_ty]);
+        let t_bi = env.arena.tuple([bool_ty, int_ty]);
+        let t_ii = env.arena.tuple([int_ty, int_ty]);
+        let t_bb = env.arena.tuple([bool_ty, bool_ty]);
+        let u1 = env.arena.union([t_ib, t_bi]);
+        let u2 = env.arena.union([t_ii, t_bb]);
+        let cross = env.arena.inter([u1, u2]);
+        let tag = interner.intern("e");
+        let pay_cross = env.arena.atom_payload(tag, cross);
+        let arg_ty = env.arena.union([int_ty, pay_cross]);
+        let exp_pay = env.arena.atom_payload(tag, int_ty);
+        let exp_ty = env.arena.union([int_ty, exp_pay]);
+
+        let arg = ResolvedCallArg {
+            label: None,
+            ty: arg_ty,
+            span: Span::synthetic(),
+        };
+        assert!(strip_alias_arg_atoms(&mut env, &arg, exp_ty).is_none());
+        assert_eq!(env.diags.len(), 1);
+
+        let site = CallSite {
+            call_id: ExprId(0),
+            callee_expr: None,
+            callee_ty: None,
+            callee_name: tag,
+            span: Span::synthetic(),
+        };
+        let res = check_alias_slots(
+            &mut env,
+            &interner,
+            site,
+            &[arg],
+            &[Some(0)],
+            &[exp_ty],
+            &[exp_ty],
+        );
+        assert!(res.is_some());
+        if let Some((bubbles, dis)) = res {
+            assert_eq!(bubbles, vec![AtomBubblePolicy::AllExcept(Vec::new())]);
+            assert_eq!(dis, vec![pay_cross]);
+        }
+        assert_eq!(env.diags.len(), 2);
+    }
 }

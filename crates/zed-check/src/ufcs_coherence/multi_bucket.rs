@@ -9,22 +9,19 @@
 
 use std::collections::BTreeMap;
 
-use zed_domains::Bound;
-use zed_hash::FastHashMap;
-use zed_types::{Carrier, TypeArena, TypeId, TypeNode};
+use zed_types::{TypeArena, TypeId};
 
 use crate::env::FnSig;
-use crate::ufcs_buckets::{ParamBucket, classify_param_bucket};
+use crate::ufcs_buckets::ParamBucket;
 
-enum BucketWork {
+use super::partition::{
+    ColPartition, FLOAT_CARRIERS, partition_col, pick_record_disc_field, sweep_cross_floats,
+    sweep_cross_ints, sweep_same_floats, sweep_same_ints,
+};
+
+pub(super) enum BucketWork {
     Same(Vec<usize>, usize),
     Cross(Vec<usize>, Vec<usize>, usize),
-}
-
-struct ColPartition {
-    exact: FastHashMap<ParamBucket, Vec<usize>>,
-    ints: BTreeMap<(Bound, Bound), Vec<usize>>,
-    wide: Vec<usize>,
 }
 
 #[inline]
@@ -115,15 +112,13 @@ pub(super) fn collect_aligned_candidate_pairs(
     pairs
 }
 
-fn collect_matrix_pairs_into<F>(
+fn collect_matrix_pairs_into(
     arena: &TypeArena,
     initial: Vec<usize>,
     arity: usize,
-    get_ty: &F,
+    get_ty: &dyn Fn(usize, usize) -> TypeId,
     pairs: &mut Vec<(usize, usize)>,
-) where
-    F: Fn(usize, usize) -> TypeId,
-{
+) {
     let mut work = vec![BucketWork::Same(initial, 0)];
     while let Some(task) = work.pop() {
         match task {
@@ -137,17 +132,15 @@ fn collect_matrix_pairs_into<F>(
     }
 }
 
-fn step_same_bucket<F>(
+fn step_same_bucket(
     arena: &TypeArena,
     group: Vec<usize>,
     pos: usize,
     arity: usize,
-    get_ty: &F,
+    get_ty: &dyn Fn(usize, usize) -> TypeId,
     work: &mut Vec<BucketWork>,
     pairs: &mut Vec<(usize, usize)>,
-) where
-    F: Fn(usize, usize) -> TypeId,
-{
+) {
     if group.len() < 2 {
         return;
     }
@@ -159,7 +152,8 @@ fn step_same_bucket<F>(
         }
         return;
     }
-    let part = partition_col(arena, &group, pos, get_ty);
+    let disc = pick_record_disc_field(arena, &[&group], pos, get_ty);
+    let part = partition_col(arena, &group, pos, get_ty, disc);
     let next = pos + 1;
     for (key, idxs) in &part.exact {
         if idxs.len() >= 2 {
@@ -175,8 +169,37 @@ fn step_same_bucket<F>(
         }
     }
     sweep_same_ints(&part.ints, &part.wide, next, work);
+    for (k_idx, carrier) in FLOAT_CARRIERS.iter().enumerate() {
+        let c_wide = part.exact.get(&ParamBucket::SingleCarrier(*carrier));
+        sweep_same_floats(&part.floats[k_idx], c_wide, &part.wide, next, work);
+    }
+    push_same_records(&part, next, work);
     if part.wide.len() >= 2 {
         work.push(BucketWork::Same(part.wide, next));
+    }
+}
+
+fn push_same_records(part: &ColPartition, next: usize, work: &mut Vec<BucketWork>) {
+    for idxs in part.recs.values() {
+        if idxs.len() >= 2 {
+            work.push(BucketWork::Same(idxs.clone(), next));
+        }
+        if !part.rec_wide.is_empty() {
+            work.push(BucketWork::Cross(idxs.clone(), part.rec_wide.clone(), next));
+        }
+        if !part.wide.is_empty() {
+            work.push(BucketWork::Cross(idxs.clone(), part.wide.clone(), next));
+        }
+    }
+    if part.rec_wide.len() >= 2 {
+        work.push(BucketWork::Same(part.rec_wide.clone(), next));
+    }
+    if !part.rec_wide.is_empty() && !part.wide.is_empty() {
+        work.push(BucketWork::Cross(
+            part.rec_wide.clone(),
+            part.wide.clone(),
+            next,
+        ));
     }
 }
 
@@ -184,18 +207,16 @@ fn step_same_bucket<F>(
     clippy::too_many_arguments,
     reason = "iterative cross-bucket refinement needs arena, left/right slices, position, arity, accessor, work stack, and output"
 )]
-fn step_cross_buckets<F>(
+fn step_cross_buckets(
     arena: &TypeArena,
     left: Vec<usize>,
     right: Vec<usize>,
     pos: usize,
     arity: usize,
-    get_ty: &F,
+    get_ty: &dyn Fn(usize, usize) -> TypeId,
     work: &mut Vec<BucketWork>,
     pairs: &mut Vec<(usize, usize)>,
-) where
-    F: Fn(usize, usize) -> TypeId,
-{
+) {
     if left.is_empty() || right.is_empty() {
         return;
     }
@@ -209,11 +230,14 @@ fn step_cross_buckets<F>(
         }
         return;
     }
-    let pl = partition_col(arena, &left, pos, get_ty);
-    let pr = partition_col(arena, &right, pos, get_ty);
+    let disc = pick_record_disc_field(arena, &[&left, &right], pos, get_ty);
+    let pl = partition_col(arena, &left, pos, get_ty, disc);
+    let pr = partition_col(arena, &right, pos, get_ty, disc);
     let next = pos + 1;
     push_cross_exact(&pl, &pr, next, work);
     sweep_cross_ints(&pl.ints, &pr.ints, next, work);
+    push_cross_floats(&pl, &pr, next, work);
+    push_cross_records(&pl, &pr, next, work);
     if !pr.wide.is_empty() {
         for idxs in pl.ints.values() {
             work.push(BucketWork::Cross(idxs.clone(), pr.wide.clone(), next));
@@ -226,6 +250,83 @@ fn step_cross_buckets<F>(
     }
     if !pl.wide.is_empty() && !pr.wide.is_empty() {
         work.push(BucketWork::Cross(pl.wide, pr.wide, next));
+    }
+}
+
+fn push_cross_floats(
+    pl: &ColPartition,
+    pr: &ColPartition,
+    next: usize,
+    work: &mut Vec<BucketWork>,
+) {
+    for (k_idx, carrier) in FLOAT_CARRIERS.iter().enumerate() {
+        sweep_cross_floats(&pl.floats[k_idx], &pr.floats[k_idx], next, work);
+        let r_cw = pr.exact.get(&ParamBucket::SingleCarrier(*carrier));
+        for idxs in pl.floats[k_idx].values() {
+            if let Some(cw) = r_cw {
+                work.push(BucketWork::Cross(idxs.clone(), cw.clone(), next));
+            }
+            if !pr.wide.is_empty() {
+                work.push(BucketWork::Cross(idxs.clone(), pr.wide.clone(), next));
+            }
+        }
+        let l_cw = pl.exact.get(&ParamBucket::SingleCarrier(*carrier));
+        for idxs in pr.floats[k_idx].values() {
+            if let Some(cw) = l_cw {
+                work.push(BucketWork::Cross(cw.clone(), idxs.clone(), next));
+            }
+            if !pl.wide.is_empty() {
+                work.push(BucketWork::Cross(pl.wide.clone(), idxs.clone(), next));
+            }
+        }
+    }
+}
+
+fn push_cross_records(
+    pl: &ColPartition,
+    pr: &ColPartition,
+    next: usize,
+    work: &mut Vec<BucketWork>,
+) {
+    for (tag, l_idxs) in &pl.recs {
+        if let Some(r_idxs) = pr.recs.get(tag) {
+            work.push(BucketWork::Cross(l_idxs.clone(), r_idxs.clone(), next));
+        }
+        if !pr.rec_wide.is_empty() {
+            work.push(BucketWork::Cross(l_idxs.clone(), pr.rec_wide.clone(), next));
+        }
+        if !pr.wide.is_empty() {
+            work.push(BucketWork::Cross(l_idxs.clone(), pr.wide.clone(), next));
+        }
+    }
+    for r_idxs in pr.recs.values() {
+        if !pl.rec_wide.is_empty() {
+            work.push(BucketWork::Cross(pl.rec_wide.clone(), r_idxs.clone(), next));
+        }
+        if !pl.wide.is_empty() {
+            work.push(BucketWork::Cross(pl.wide.clone(), r_idxs.clone(), next));
+        }
+    }
+    if !pl.rec_wide.is_empty() && !pr.rec_wide.is_empty() {
+        work.push(BucketWork::Cross(
+            pl.rec_wide.clone(),
+            pr.rec_wide.clone(),
+            next,
+        ));
+    }
+    if !pl.rec_wide.is_empty() && !pr.wide.is_empty() {
+        work.push(BucketWork::Cross(
+            pl.rec_wide.clone(),
+            pr.wide.clone(),
+            next,
+        ));
+    }
+    if !pl.wide.is_empty() && !pr.rec_wide.is_empty() {
+        work.push(BucketWork::Cross(
+            pl.wide.clone(),
+            pr.rec_wide.clone(),
+            next,
+        ));
     }
 }
 
@@ -255,97 +356,10 @@ fn push_cross_exact(pl: &ColPartition, pr: &ColPartition, next: usize, work: &mu
     }
 }
 
-fn partition_col<F>(arena: &TypeArena, group: &[usize], pos: usize, get_ty: &F) -> ColPartition
-where
-    F: Fn(usize, usize) -> TypeId,
-{
-    let mut exact: FastHashMap<ParamBucket, Vec<usize>> = FastHashMap::default();
-    let mut ints: BTreeMap<(Bound, Bound), Vec<usize>> = BTreeMap::new();
-    let mut wide = Vec::new();
-    for &idx in group {
-        let ty = get_ty(idx, pos);
-        match classify_param_bucket(arena, ty) {
-            ParamBucket::Wide => wide.push(idx),
-            ParamBucket::IntLit(_) | ParamBucket::SingleCarrier(Carrier::Int) => {
-                ints.entry(int_interval_bounds(arena, ty))
-                    .or_default()
-                    .push(idx);
-            }
-            other => exact.entry(other).or_default().push(idx),
-        }
-    }
-    ColPartition { exact, ints, wide }
-}
-
-fn int_interval_bounds(arena: &TypeArena, ty: TypeId) -> (Bound, Bound) {
-    if let Some(TypeNode::Int(dom)) = arena.get(ty)
-        && let zed_domains::Interval::Range { lo, hi } = dom.interval()
-    {
-        return (lo.clone(), hi.clone());
-    }
-    (Bound::NegInf, Bound::PosInf)
-}
-
-fn sweep_same_ints(
-    ints: &BTreeMap<(Bound, Bound), Vec<usize>>,
-    wide: &[usize],
-    next: usize,
-    work: &mut Vec<BucketWork>,
-) {
-    let mut active: Vec<(&Bound, &[usize])> = Vec::new();
-    for ((lo, hi), idxs) in ints {
-        if idxs.len() >= 2 {
-            work.push(BucketWork::Same(idxs.clone(), next));
-        }
-        if !wide.is_empty() {
-            work.push(BucketWork::Cross(idxs.clone(), wide.to_vec(), next));
-        }
-        active.retain(|(prev_hi, _)| *prev_hi >= lo);
-        for &(_, prev_idxs) in &active {
-            work.push(BucketWork::Cross(prev_idxs.to_vec(), idxs.clone(), next));
-        }
-        active.push((hi, idxs.as_slice()));
-    }
-}
-
-fn sweep_cross_ints(
-    left: &BTreeMap<(Bound, Bound), Vec<usize>>,
-    right: &BTreeMap<(Bound, Bound), Vec<usize>>,
-    next: usize,
-    work: &mut Vec<BucketWork>,
-) {
-    let mut l_iter = left.iter().peekable();
-    let mut r_iter = right.iter().peekable();
-    let mut active_l: Vec<(&Bound, &[usize])> = Vec::new();
-    let mut active_r: Vec<(&Bound, &[usize])> = Vec::new();
-    while let Some(take_left) = match (l_iter.peek(), r_iter.peek()) {
-        (Some(((ll, _), _)), Some(((rl, _), _))) => Some(ll <= rl),
-        (Some(_), None) => Some(true),
-        (None, Some(_)) => Some(false),
-        (None, None) => None,
-    } {
-        if take_left {
-            if let Some(((lo, hi), idxs)) = l_iter.next() {
-                active_r.retain(|(r_hi, _)| *r_hi >= lo);
-                for &(_, r_idxs) in &active_r {
-                    work.push(BucketWork::Cross(idxs.clone(), r_idxs.to_vec(), next));
-                }
-                active_l.push((hi, idxs.as_slice()));
-            }
-        } else if let Some(((lo, hi), idxs)) = r_iter.next() {
-            active_l.retain(|(l_hi, _)| *l_hi >= lo);
-            for &(_, l_idxs) in &active_l {
-                work.push(BucketWork::Cross(l_idxs.to_vec(), idxs.clone(), next));
-            }
-            active_r.push((hi, idxs.as_slice()));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zed_domains::Interval;
+    use zed_domains::{Bound, Interval};
     use zed_intern::Interner;
     use zed_num::Int;
 

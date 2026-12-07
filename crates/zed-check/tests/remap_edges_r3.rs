@@ -78,36 +78,128 @@ c_atom() = Map((1, #x), (2, #x)).inverse;
 c_tup() = Map((1, (1, 2)), (2, (1, 2))).inverse;
 "#;
     let (_, _, ty_cols) = check_module_source(FileId(0), lit_cols, &mut interner);
-    assert!(ty_cols.diags.as_slice().len() >= 5);
+    let col_diags = ty_cols.diags.as_slice();
+    assert_eq!(
+        col_diags.len(),
+        5,
+        "expected exactly 5 literal collision diagnostics, got: {col_diags:?}"
+    );
+    let mut col_spans: Vec<(u32, u32)> = col_diags
+        .iter()
+        .map(|d| {
+            assert_eq!(d.code, "E_REMAP_COLLISION", "unexpected code: {d:?}");
+            let sp = d.labels.first().map(|l| l.span);
+            assert!(
+                sp.is_some_and(|s| s.start < s.end),
+                "non-empty primary span required: {d:?}"
+            );
+            sp.map_or((0, 0), |s| (s.start.0, s.end.0))
+        })
+        .collect();
+    col_spans.sort_unstable();
+    col_spans.dedup();
+    assert_eq!(
+        col_spans.len(),
+        5,
+        "each literal collision must point to its own distinct site"
+    );
 
-    // Exercise bad arity, non-fn args, unannotated named fn, and `classes` / `group` error edges.
-    let bad_src = r#"
+    // Positive edge cases that previously lived inside the bundled negative block.
+    let edge_ok_src = r#"
 @unique(id:)
 struct PunAttr { id: int }
-plain_fn(k: int) -> int = k + 1;
-bad_edges(m: Map(int, int), v: Vec(int)) = {
-    local f = (k: int) -> k + 1;
-    local a = m.rekey();
-    local a_pun = m.rekey(f:);
-    local b = m.rekey(42);
-    local c = m.rekey(plain_fn);
-    local d = m.group();
-    local e = m.where();
-    local f_m = m.map();
-    local g = classes();
-    local h = classes([1, 2]);
-    local i = classes([(1, 2, 3)]);
+ok_misc(v: Vec(int)) = {
     local j = classes([]);
     local k = classes(#err);
-    local l = reindex();
     local n = v.rekey(k -> k + 1);
     local g_single = [10, 20].group(x -> 0);
-    _ = (a, a_pun, b, c, d, e, f_m, g, h, i, j, k, l, n, g_single);
+    _ = (j, k, n, g_single);
     0
 };
 "#;
-    let (_, _, ty_bad) = check_module_source(FileId(0), bad_src, &mut interner);
-    assert!(ty_bad.has_errors());
+    let (_, _, ty_edge_ok) = check_module_source(FileId(0), edge_ok_src, &mut interner);
+    assert!(
+        !ty_edge_ok.has_errors(),
+        "positive edge cases must check cleanly: {:?}",
+        ty_edge_ok.diags.as_slice()
+    );
+
+    // Isolated negative edge cases: every single case asserts its exact diagnostic
+    // code and a non-empty span pointing into the failing expression.
+    let bad_cases: [(&str, &str, &str); 12] = [
+        (
+            "rekey_zero_args",
+            "f(m: Map(int, int)) = m.rekey();",
+            "E_ARITY_MISMATCH",
+        ),
+        (
+            "rekey_punned_fn",
+            "f(m: Map(int, int)) = { local g = (k: int) -> k + 1; m.rekey(g:) };",
+            "E_REMAP_UNPROVED_INJECTIVE",
+        ),
+        (
+            "rekey_non_fn_arg",
+            "f(m: Map(int, int)) = m.rekey(42);",
+            "E_INVALID_OPERATOR",
+        ),
+        (
+            "rekey_unannotated_named_fn",
+            "plain_fn(k: int) -> int = k + 1;\nf(m: Map(int, int)) = m.rekey(plain_fn);",
+            "E_REMAP_UNPROVED_INJECTIVE",
+        ),
+        (
+            "group_zero_args",
+            "f(m: Map(int, int)) = m.group();",
+            "E_ARITY_MISMATCH",
+        ),
+        (
+            "where_zero_args",
+            "f(m: Map(int, int)) = m.where();",
+            "E_ARITY_MISMATCH",
+        ),
+        (
+            "map_zero_args",
+            "f(m: Map(int, int)) = m.map();",
+            "E_ARITY_MISMATCH",
+        ),
+        ("classes_zero_args", "f() = classes();", "E_ARITY_MISMATCH"),
+        (
+            "classes_non_pair_elems",
+            "f() = classes([1, 2]);",
+            "E_INVALID_OPERATOR",
+        ),
+        (
+            "classes_triple_elems",
+            "f() = classes([(1, 2, 3)]);",
+            "E_INVALID_OPERATOR",
+        ),
+        ("reindex_zero_args", "f() = reindex();", "E_NOT_CALLABLE"),
+        (
+            "non_finite_range_rekey",
+            "f() = (0..).rekey(k -> k + 1);",
+            "E_NON_FINITE_OP",
+        ),
+    ];
+    for (label, src, expected_code) in bad_cases {
+        let (_, _, ty_case) = check_module_source(FileId(0), src, &mut interner);
+        let hit = ty_case
+            .diags
+            .as_slice()
+            .iter()
+            .find(|d| d.code == expected_code);
+        assert!(
+            hit.is_some(),
+            "case `{label}` expected `{expected_code}`, got: {:?}",
+            ty_case.diags.as_slice()
+        );
+        if let Some(d) = hit {
+            let sp = d.labels.first().map(|l| l.span);
+            assert!(
+                sp.is_some_and(|s| s.start < s.end && (s.end.0 as usize) <= src.len()),
+                "case `{label}` emitted invalid primary span {sp:?}"
+            );
+        }
+    }
 
     // `type_empty_level_filter` on scalar and flat map, plus `propagate_level_names` with `Explicit("_")`.
     let parsed = parse_module(FileId(0), "", &mut interner);

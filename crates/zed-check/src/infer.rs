@@ -7,17 +7,21 @@ use zed_intern::Interner;
 use zed_resolve::{DefId, OverloadSetId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, Expr, ExprId};
-use zed_types::{TypeId, is_disjoint, is_subtype};
+use zed_types::TypeId;
 
 use crate::env::TypeEnv;
 use crate::infer_call::{enter_infix_call, step_lambda_and_calls};
 use crate::infer_ctrl::step_block_and_if;
 use crate::infer_else::step_else_and_match;
+use crate::infer_facet::{
+    enter_display_expr, enter_facet_expr, enter_par_or_index, finish_display_expr,
+    finish_facet_expr, finish_index_expr, finish_is, is_any_synth_expr,
+};
+use crate::infer_lit::{check_float_lit, check_int_lit, try_enter_neg_lit};
 use crate::infer_local_decl::step_local_decl;
 pub(crate) use crate::infer_step::{CallableFrame, Step};
-use crate::infer_step::{enter_display_expr, is_any_synth_expr, push_synth_rev};
+use crate::infer_step::{push_synth_rev, unrouted_step};
 use crate::interp::enter_string_interp;
-use crate::lit::{parse_float_singleton, parse_int_lexeme};
 use crate::ops::{BinOpInput, synth_binary, synth_range, synth_unary};
 use crate::record_expr::{step_record_expr, try_enter_record_or_with};
 use crate::ufcs_buckets::{enter_name_expr, eval_pun_arg, try_finish_alias_call};
@@ -90,6 +94,11 @@ pub fn check_expr_iter(
         }
     }
     let body_ty = vals.pop().unwrap_or(env.arena.never);
+    debug_assert!(
+        vals.is_empty(),
+        "check_expr_iter left {} unconsumed values on stack",
+        vals.len()
+    );
     if let Some(mut base) = callables.pop()
         && base.ctx.ret_ty.is_none()
         && !base.return_tys.is_empty()
@@ -111,6 +120,23 @@ fn step_engine(
 ) {
     let post_id = step.order_expr_id();
     crate::gen_check::track_block_step(env, inputs, &step);
+    route_step(env, inputs, callables, aliases, step, work, vals);
+    if let Some(eid) = post_id
+        && let Some(ty) = env.expr_types.get(eid.0).copied()
+    {
+        crate::order::propagate_expr_order(env, inputs, eid, ty);
+    }
+}
+
+fn route_step(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    callables: &mut Vec<CallableFrame>,
+    aliases: &mut FastHashMap<DefId, OverloadSetId>,
+    step: Step,
+    work: &mut Vec<Step>,
+    vals: &mut Vec<TypeId>,
+) {
     match step {
         Step::EnterExpr { id, mode } => {
             let fn_ctx = callables.last().map_or_else(FnContext::default, |f| f.ctx);
@@ -124,6 +150,11 @@ fn step_engine(
         | Step::FinishArray { .. }
         | Step::FinishDisplay { .. }
         | Step::FinishIndex { .. } => step_finish_op(env, inputs, step, vals),
+        Step::FinishFacet {
+            id,
+            arg_count,
+            keep_base,
+        } => finish_facet_expr(env, id, arg_count, keep_base, vals),
         Step::PopDiscard => drop(vals.pop()),
         Step::EnterBlock { .. }
         | Step::ExecStmt(_)
@@ -161,12 +192,20 @@ fn step_engine(
         | Step::FinishCall { .. } => {
             step_lambda_and_calls(env, inputs, callables, step, work, vals);
         }
-        other => step_else_and_match(env, inputs, other, work, vals),
-    }
-    if let Some(eid) = post_id
-        && let Some(ty) = env.expr_types.get(eid.0).copied()
-    {
-        crate::order::propagate_expr_order(env, inputs, eid, ty);
+        Step::FinishStringInterp { .. }
+        | Step::AfterShortCircuitLhs { .. }
+        | Step::FinishShortCircuit { .. }
+        | Step::FinishParBool { .. }
+        | Step::FinishAnnotated { .. }
+        | Step::EnterElse { .. }
+        | Step::AfterElseBase { .. }
+        | Step::NextElseArm { .. }
+        | Step::AfterElseArm { .. }
+        | Step::EnterMatch { .. }
+        | Step::AfterMatchScrutinee { .. }
+        | Step::NextMatchArm(_)
+        | Step::AfterMatchGuard { .. }
+        | Step::AfterMatchArm { .. } => step_else_and_match(env, inputs, step, work, vals),
     }
 }
 
@@ -226,39 +265,15 @@ fn step_finish_op(env: &mut TypeEnv, inputs: &CheckInputs<'_>, step: Step, vals:
         }
         Step::FinishDisplay { id, is_map, spans } => (
             id,
-            crate::infer_step::finish_display_expr(env, inputs.interner, id, is_map, &spans, vals),
+            finish_display_expr(env, inputs.interner, id, is_map, &spans, vals),
         ),
-        Step::FinishIndex { id } => (
-            id,
-            crate::infer_step::finish_index_expr(env, inputs, id, vals),
-        ),
-        _ => return,
+        Step::FinishIndex { id } => (id, finish_index_expr(env, inputs, id, vals)),
+        other => {
+            unrouted_step("step_finish_op", &other);
+            return;
+        }
     };
     record(env, id, res, vals);
-}
-
-fn finish_is(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    negated: bool,
-    ast_ty: zed_syntax::ast::TypeId,
-    vals: &mut Vec<TypeId>,
-) -> TypeId {
-    let expr_ty = vals.pop().unwrap_or(env.arena.never);
-    let test_ty = crate::narrow::lower_is_test_type(
-        env,
-        inputs.ast,
-        inputs.resolved,
-        inputs.interner,
-        ast_ty,
-    );
-    if is_subtype(&env.arena, expr_ty, test_ty).unwrap_or(false) {
-        env.arena.bool_lit(!negated)
-    } else if is_disjoint(&env.arena, expr_ty, test_ty).unwrap_or(false) {
-        env.arena.bool_lit(negated)
-    } else {
-        env.arena.bool_ty
-    }
 }
 
 #[expect(
@@ -285,22 +300,18 @@ fn enter_expr(
     }
     match expr {
         Expr::Int(sym) => {
-            let ty = inputs
-                .interner
-                .resolve(*sym)
-                .and_then(|s| parse_int_lexeme(s, false))
-                .map_or(env.arena.int_ty, |v| env.arena.int_singleton(v));
+            let ty = check_int_lit(env, inputs, *sym, mode, span);
             record(env, id, ty, vals);
         }
         Expr::Rat(_) => record(env, id, env.arena.rat_ty, vals),
         Expr::Float(sym) => {
-            let ty = inputs
-                .interner
-                .resolve(*sym)
-                .and_then(|s| parse_float_singleton(&mut env.arena, s, false))
-                .unwrap_or(env.arena.f64_ty);
+            let ty = check_float_lit(env, inputs, *sym, mode);
             record(env, id, ty, vals);
         }
+        Expr::Unary {
+            op: zed_syntax::ast::UnaryOp::Neg,
+            operand,
+        } if try_enter_neg_lit(env, inputs, (id, *operand, mode, span), vals) => {}
         Expr::String(_) => record(env, id, env.arena.str_ty, vals),
         Expr::StringInterp { parts, .. } => enter_string_interp(id, parts, span, work),
         Expr::Bool(b) => record(env, id, env.arena.bool_lit(*b), vals),
@@ -316,6 +327,7 @@ fn enter_expr(
             enter_name_expr(env, inputs, aliases, (id, *sym, mode, span), work, vals);
         }
         Expr::Display(d) => enter_display_expr(env, inputs, id, d, mode, work, vals),
+        e if enter_facet_expr(id, e, work) => {}
         e if is_any_synth_expr(e) => record(env, id, env.arena.any, vals),
         _ if !enter_op_or_coll(inputs, id, expr, span, work) => {
             enter_ctrl_or_call(env, inputs, id, expr, mode, span, work);
@@ -397,25 +409,6 @@ fn enter_op_or_coll(
         _ => return false,
     }
     true
-}
-
-fn enter_par_or_index(id: ExprId, expr: &Expr, span: Span, work: &mut Vec<Step>) {
-    match expr {
-        Expr::ParBool { op, operands } => {
-            work.push(Step::FinishParBool {
-                id,
-                op: *op,
-                operands: operands.clone(),
-                span,
-            });
-            push_synth_rev(operands, work);
-        }
-        Expr::Index { receiver, index } => {
-            work.push(Step::FinishIndex { id });
-            push_synth_rev(&[*receiver, *index], work);
-        }
-        _ => {}
-    }
 }
 
 fn enter_ctrl_or_call(
