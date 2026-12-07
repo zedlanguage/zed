@@ -15,8 +15,9 @@ partial-evaluation staging, and reactive incrementality over a 7-generator core
 
 ## Naming style guide:
 
-* **The name of this language is Zed, not ZedLang.** "ZedLang" should only be used where necessary, to differentiate this Zed from any other Zeds (yes, I'm aware). "ZedLang" has only been used to claim the name under the normal pattern for X/Twitter handle ([@ZedLang](https://twitter.com/ZedLang)) and domains ([zedlang.org](https://zedlang.org)).
-* The name may be styled ℤed for fun, using the Unicode character `ℤ` for the set of all integers.
+* **The name of this language is Zed, not ZedLang.** Please simply refer to this language as "Zed".
+* "ZedLang" should only be used where necessary to differentiate the Zed programming language from any other Zeds (yes, I'm aware).
+* "ZedLang" is used in the official X/Twitter handle ([@ZedLang](https://twitter.com/ZedLang)) and domain ([zedlang.org](https://zedlang.org)) only to follow the *de facto* naming pattern for handles and domains of programming languages.
 
 # The purpose of Zed:
 
