@@ -12,7 +12,7 @@ pub use crate::abi_collections::{
     zed_rt_range_get, zed_rt_range_len, zed_rt_range_len_word, zed_rt_range_new, zed_rt_range_open,
     zed_rt_range_slice, zed_rt_word_cmp,
 };
-pub use crate::abi_fuel::{zed_rt_fuel_enter, zed_rt_fuel_exit};
+pub use crate::abi_fuel::{zed_rt_cpu_features_mask, zed_rt_fuel_enter, zed_rt_fuel_exit};
 pub use crate::abi_maps::{
     zed_rt_pmap_contains, zed_rt_pmap_diff, zed_rt_pmap_empty, zed_rt_pmap_get, zed_rt_pmap_insert,
     zed_rt_pmap_intersect, zed_rt_pmap_len, zed_rt_pmap_remove, zed_rt_pmap_union,

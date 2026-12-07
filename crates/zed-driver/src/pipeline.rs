@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use zed_check::ElaboratedUnit;
+use zed_check::{ElaboratedUnit, IntrinsicCheckConfig};
 use zed_codegen::{
     AotObject, AotOutputMode, AtomTable, DwarfSummary, JitConfig, LinkConfig, LinkedBinary,
     LinkerKind, OptLevel, OptStats, RuntimeArchiveConfig, link_executable,
@@ -19,7 +19,9 @@ use zed_intern::Interner;
 use zed_kernel::BuiltinAtoms;
 use zed_rt::{DEFAULT_STACK_LIMIT, PortCaps, ReplayLog, RtContext, RtPortHost};
 use zed_span::{FileId, SourceMap};
-use zed_stage::{ResidualZir, ScheduleMetrics, StageLimits, StagedUnit, compile_unit_interleaved};
+use zed_stage::{
+    ResidualZir, ScheduleMetrics, StageLimits, StagedUnit, compile_unit_interleaved_with_intrinsics,
+};
 use zed_verify::TraceOrderCert;
 use zed_zir::{ModuleRcPlan, ZirModule};
 
@@ -134,9 +136,21 @@ pub fn compile_source(
     let atoms = AtomTable::from_interner(&mut interner);
     let _kernel_atoms = BuiltinAtoms::from_interner(&mut interner);
 
-    let mut staged =
-        compile_unit_interleaved(file_id, effective, &mut interner, config.stage_limits)?;
+    let icfg = IntrinsicCheckConfig {
+        allow_intrinsic_decls: false,
+        trusted_prelude_start: prepared.trusted_prelude_start,
+    };
+    let mut staged = compile_unit_interleaved_with_intrinsics(
+        file_id,
+        effective,
+        icfg,
+        &mut interner,
+        config.stage_limits,
+    )?;
     let diagnostics = collect_unit_diagnostics(&staged, &interner);
+    if !diagnostics.has_errors() {
+        crate::intrinsics_driver::stage_unit_default_intrinsics(&mut staged)?;
+    }
     let (pre_spec_trace_order_cert, trace_order_cert) =
         attach_compiled_ddg_certs(&mut staged, &diagnostics, &interner)?;
     Ok(CompiledUnit {

@@ -403,6 +403,9 @@ pub(crate) fn define_top_function<M: Module>(
     meta: FuncMeta,
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), CodegenError> {
+    if crate::intrinsics_emit::try_define_tier_dispatcher(mctx, meta, fb_ctx)? {
+        return Ok(());
+    }
     let param_vids: Vec<ValueId> = mctx
         .zir
         .regions

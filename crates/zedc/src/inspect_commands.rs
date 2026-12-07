@@ -7,9 +7,10 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::Args;
 use zed_driver::{
-    EmitKind, InspectConfig, explain_rule, inspect_compiled_file, mem_report_file,
-    render_inspect_report, render_mem_report, render_size_report, render_target_blocker,
-    render_targets_report, size_path, validate_target_request,
+    EmitKind, InspectConfig, explain_rule, inspect_compiled_file, inspect_file_with_cpu_tiers,
+    mem_report_file, parse_cpu_tiers_flag, render_inspect_report, render_mem_report,
+    render_size_report, render_target_blocker, render_targets_report, size_path,
+    validate_target_request,
 };
 
 use crate::CliOptLevel;
@@ -78,6 +79,9 @@ pub(crate) struct InspectArgs {
     /// Emit deterministic JSON instead of concise plain text.
     #[arg(long)]
     pub(crate) json: bool,
+    /// Optional comma-separated CPU tiers (`baseline,v3`, `baseline,v3,v4`, `multi`).
+    #[arg(long)]
+    pub(crate) cpu_tiers: Option<String>,
 }
 
 pub(crate) fn cmd_mem(args: MemArgs) -> Result<String> {
@@ -124,6 +128,11 @@ pub(crate) fn cmd_inspect(args: InspectArgs) -> Result<String> {
         enable_proof_opts: !args.no_proof_opts,
         emit,
     };
-    let items = inspect_compiled_file(&args.file, args.func.as_deref(), &cfg)?;
+    let items = if let Some(tier_spec) = args.cpu_tiers.as_deref() {
+        let tiers = parse_cpu_tiers_flag(tier_spec)?;
+        inspect_file_with_cpu_tiers(&args.file, &tiers, args.func.as_deref(), &cfg)?
+    } else {
+        inspect_compiled_file(&args.file, args.func.as_deref(), &cfg)?
+    };
     Ok(render_inspect_report(&items, emit, args.json))
 }

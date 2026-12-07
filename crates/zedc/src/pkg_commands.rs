@@ -6,9 +6,10 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use zed_driver::{
     BuildConfig, DiagFormat, OptLevel, PackageConfig, RemarkFilter, RepairSafety, RunConfig,
-    StdPortHost, build_aot, compile_workspace_file, fix_plan_workspace, parse_max_safety,
-    pin_workspace, render_target_blocker, render_unit_opt_remarks,
-    render_workspace_diagnostics_with_remarks, run_jit, run_jit_recorded, validate_target_request,
+    StdPortHost, build_aot, build_aot_with_cpu_tiers, compile_workspace_file, fix_plan_workspace,
+    parse_cpu_tiers_flag, parse_max_safety, pin_workspace, render_target_blocker,
+    render_unit_opt_remarks, render_workspace_diagnostics_with_remarks, run_jit, run_jit_recorded,
+    validate_target_request,
 };
 
 use crate::commands::{BuildArgs, RunArgs, default_cli_caps, write_bytes};
@@ -214,7 +215,13 @@ pub(crate) fn cmd_build_pkg(
     bcfg.stack_limit = args.stack_limit;
     bcfg.port_caps = default_cli_caps();
     bcfg.output_mode = args.output_mode;
-    let built = build_aot(unit, &bcfg)?;
+    let built = if let Some(tier_spec) = args.cpu_tiers {
+        let tiers = parse_cpu_tiers_flag(tier_spec)?;
+        let (fname, src) = crate::commands::read_source(args.file)?;
+        build_aot_with_cpu_tiers(&fname, &src, &tiers, &bcfg)?.0
+    } else {
+        build_aot(unit, &bcfg)?
+    };
     let summary = format!(
         "built {} ({} bytes, stripped={}, dwarf_lines={})",
         built.binary.path.display(),

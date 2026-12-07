@@ -157,6 +157,15 @@ fn validate_equiv_site(
         });
         return;
     };
+    if crate::intrinsics::is_target_intrinsic_cond_expr(ast, interner, *cond) {
+        if require_inputs && !has_inputs {
+            refusals.push(CostRefusal::EquivalentInvalid {
+                span: annot.span,
+                detail: "`@equivalent` requires `inputs: <generator>` under `--strict` or `@cost(#required);`".to_owned(),
+            });
+        }
+        return;
+    }
     let Some(threshold) = parse_size_threshold(ast, interner, *cond) else {
         refusals.push(CostRefusal::EquivalentInvalid {
             span: ast.expr_span(*cond).unwrap_or(annot.span),

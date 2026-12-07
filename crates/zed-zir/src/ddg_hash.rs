@@ -138,5 +138,7 @@ pub(crate) fn mix_ddg_and_attached_plans_digest(
         }
         h.finish()
     };
-    crate::par_fork_hash::mix_par_fork_plans_digest(with_plans, module, value_digests)
+    let with_pf =
+        crate::par_fork_hash::mix_par_fork_plans_digest(with_plans, module, value_digests);
+    crate::intrinsics_tiers::mix_intrinsics_digest(with_pf, module)
 }

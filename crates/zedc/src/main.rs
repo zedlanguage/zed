@@ -168,6 +168,9 @@ pub(crate) enum Command {
         /// Treat `Severity::Warning` diagnostics as fatal errors (never triggered by `Severity::Remark`).
         #[arg(long)]
         deny_warnings: bool,
+        /// Optional comma-separated CPU tiers (`baseline,v3`, `baseline,v3,v4`, `multi`).
+        #[arg(long)]
+        cpu_tiers: Option<String>,
     },
     /// Run multi-unit loading, grant/pin verification, and interleaved checking.
     Check {
@@ -278,6 +281,7 @@ pub(crate) fn execute(command: Command) -> Result<String> {
             verify_pins,
             remarks,
             deny_warnings,
+            cpu_tiers,
         } => {
             let args = BuildArgs {
                 file: &file,
@@ -289,6 +293,7 @@ pub(crate) fn execute(command: Command) -> Result<String> {
                 output_mode: output_mode.into(),
                 remarks: remarks.as_deref(),
                 deny_warnings,
+                cpu_tiers: cpu_tiers.as_deref(),
             };
             cmd_build_pkg(
                 &args,

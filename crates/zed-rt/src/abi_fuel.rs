@@ -44,6 +44,16 @@ pub unsafe extern "C" fn zed_rt_fuel_exit(ctx: *mut RtContext, scc_id: u32) {
     }
 }
 
+/// Returns the active startup-probed CPU ISA feature bitmask in `O(1)` (`R9-04b`).
+#[expect(
+    unsafe_code,
+    reason = "exporting unmangled C-ABI CPU feature bitmask read"
+)]
+#[unsafe(no_mangle)]
+pub extern "C" fn zed_rt_cpu_features_mask() -> u64 {
+    crate::cpu_features::active_cpu_feature_mask()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,5 +75,9 @@ mod tests {
             zed_rt_fuel_exit(ptr, 5);
         }
         assert!(ctx.fuel.is_empty());
+        assert_eq!(
+            zed_rt_cpu_features_mask(),
+            crate::cpu_features::active_cpu_feature_mask()
+        );
     }
 }

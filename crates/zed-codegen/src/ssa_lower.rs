@@ -252,8 +252,8 @@ pub(crate) fn lower_module_inner<M: Module>(
     opts: LowerOpts<'_>,
 ) -> Result<LowerInnerOut, CodegenError> {
     let share = ShareLowerIndex::build(zir, opts.share_roots, opts.strict_share)?;
-    let funcs = declare_top_funcs(zir, opt, clif)?;
     let rest_funcs = declare_restitute_funcs(zir, rc, opt, clif)?;
+    let funcs = declare_top_funcs(zir, opt, &rest_funcs, clif)?;
     let ext = LowerExtState::build(zir, rc, opt, &rest_funcs, opts.fuel_limits, atoms, clif)?;
     let (lambda_list, lambdas) = declare_lambdas(zir, clif)?;
     let par_bool = declare_par_bool_thunks(zir, clif)?;

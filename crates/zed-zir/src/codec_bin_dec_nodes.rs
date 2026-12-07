@@ -148,6 +148,18 @@ fn read_prim_op(r: &mut BinReader<'_>, syms: &[SymId]) -> Result<PrimOp, CodecEr
         33 => Ok(PrimOp::AtomIs(r.read_sym(syms)?)),
         35 => Ok(PrimOp::RecordGet(r.read_sym(syms)?)),
         36 => Ok(PrimOp::RecordWith(r.read_sym(syms)?)),
+        90 => {
+            let raw = r.read_u32()?;
+            u16::try_from(raw)
+                .ok()
+                .and_then(crate::intrinsics::IntrinsicId::from_u16)
+                .map(PrimOp::TargetHasIntrinsic)
+                .ok_or(CodecError::UnknownTag {
+                    offset,
+                    what: "intrinsic_id",
+                    tag: 90,
+                })
+        }
         other => Err(CodecError::UnknownTag {
             offset,
             what: "prim_op",

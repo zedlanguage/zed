@@ -34,6 +34,7 @@ pub mod diag_bridge;
 pub mod dirty_cone;
 pub mod format_tree;
 pub mod interleave_rt;
+pub mod intrinsics_driver;
 pub mod live_eval;
 pub mod live_patch;
 pub mod oracle;
@@ -129,6 +130,11 @@ pub use format_tree::{
 pub use interleave_rt::{
     DOM_DRIVER_PARALLEL_WS_V1, HeartbeatConeRunner, InterleavedDirtyBridge, ParallelCompiledUnit,
     ParallelWorkspaceReport, compile_units_interleaved_parallel,
+};
+pub use intrinsics_driver::{
+    MultiTierCompileOutput, MultiTierOracleReport, TierParityEntry, build_aot_with_cpu_tiers,
+    compile_source_with_cpu_tiers, inspect_file_with_cpu_tiers, inspect_source_with_cpu_tiers,
+    parse_cpu_tiers_flag, verify_multi_tier_differential,
 };
 pub use live_eval::{
     EpochPin, EvalCap, ExecutionTier, FnSlotId, LiveCodeTable, LiveEvalError, LiveFnHandle,

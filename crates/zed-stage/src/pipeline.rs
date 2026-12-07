@@ -4,22 +4,22 @@
 
 use zed_check::cone::{KnownFacts, PendingPeBarrier, check_expr_frontier};
 use zed_check::{
-    CheckInputs, CheckMode, FnContext, TypeEnv, TypedUnit, check_struct_defaults,
-    check_top_level_indexed_defs_unit, run_unit_post_checks, standard_prelude_with_collections,
+    CheckInputs, CheckMode, FnContext, IntrinsicCheckConfig, TypeEnv, TypedUnit,
+    check_struct_defaults, check_top_level_indexed_defs_unit, run_unit_post_checks,
 };
 use zed_diag::Severity;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
-use zed_resolve::{DefId, ResolvedUnit, resolve_unit};
-use zed_span::FileId;
+use zed_resolve::{DefId, ResolvedUnit};
+use zed_syntax::ParseOutput;
 use zed_syntax::ast::{Decl, DeclId, ExprId};
-use zed_syntax::{ParseOutput, parse_module};
 use zed_types::TypeId;
 
 pub use crate::StagedUnit;
 use crate::dag::{CompileDag, CompileNodeId, CompileNodeKind};
 use crate::dag_build::{BuiltUnitDag, IfJoinInfo, build_unit_compile_dag};
 use crate::eval_r1::{PeCache, PeEvalOutcome, PureFnTable};
+pub use crate::intrinsics_stage::compile_unit_interleaved;
 use crate::pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome};
 use crate::pipeline_pe::{elaborate_and_verify_folded, run_unit_specialization};
 use crate::rec_effects::{
@@ -33,27 +33,13 @@ use crate::unit_env::{
 use crate::unit_env_prune::prune_resolved_builtin_method_errors;
 use crate::{StageError, StageLimits};
 
-/// Compiles `source` through the interleaved `Check <-> PE` compilation DAG,
-/// enforcing the Zero-Duplication Barrier (`check_executions[v] <= 1`) and
-/// producing both `PreSpecZir` and [`crate::ResidualZir`].
-pub fn compile_unit_interleaved(
-    file: FileId,
-    source: &str,
-    interner: &mut Interner,
-    limits: StageLimits,
-) -> Result<StagedUnit, StageError> {
-    let parsed = parse_module(file, source, interner);
-    let prelude = standard_prelude_with_collections(interner);
-    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
-    compile_parsed_unit_interleaved(parsed, resolved, Some(source), interner, limits)
-}
-
 /// Runs the interleaved `Check <-> PE` compilation DAG and residual ZIR builder
-/// over an already-parsed and already-resolved unit.
-pub fn compile_parsed_unit_interleaved(
+/// over an already-parsed and already-resolved unit with explicit intrinsic config.
+pub(crate) fn compile_parsed_unit_with_intrinsics(
     parsed: ParseOutput,
     mut resolved: ResolvedUnit,
     source: Option<&str>,
+    intrinsic_cfg: IntrinsicCheckConfig,
     interner: &mut Interner,
     limits: StageLimits,
 ) -> Result<StagedUnit, StageError> {
@@ -67,6 +53,7 @@ pub fn compile_parsed_unit_interleaved(
         &parsed,
         &resolved,
         source,
+        intrinsic_cfg,
         interner,
         &mut active_pure_fns,
         limits,
@@ -172,16 +159,22 @@ struct InterleavedDagOut {
     pe_cache_misses: usize,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "interleaved DAG runner threads unit inputs and intrinsic authority config"
+)]
 fn run_interleaved_dag(
     built: &BuiltUnitDag,
     parsed: &ParseOutput,
     resolved: &ResolvedUnit,
     source: Option<&str>,
+    intrinsic_cfg: IntrinsicCheckConfig,
     interner: &mut Interner,
     active_pure_fns: &mut PureFnTable,
     limits: StageLimits,
 ) -> Result<(TypedUnit, InterleavedDagOut), StageError> {
     let mut env = TypeEnv::new(resolved, interner);
+    env.intrinsic_config = intrinsic_cfg;
     let fuel_exhaust_sym = interner.intern("fuelExhausted");
     let inputs = CheckInputs {
         ast: &parsed.arena,

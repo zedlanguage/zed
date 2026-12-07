@@ -37,6 +37,8 @@ pub struct PreparedPreludeSource<'a> {
     pub prelude_used: bool,
     /// Number of embedded prelude declarations appended.
     pub included_decls: usize,
+    /// Byte offset where compiler-linked embedded prelude declarations begin (`None` if unused).
+    pub trusted_prelude_start: Option<u32>,
 }
 
 /// Returns the deterministic framed BLAKE3 content hash (`Domain::Module`) of
@@ -74,6 +76,7 @@ pub fn prepare_source_with_prelude<'a>(
             source: Cow::Borrowed(source),
             prelude_used: false,
             included_decls: 0,
+            trusted_prelude_start: None,
         };
     }
 
@@ -99,6 +102,7 @@ pub fn prepare_source_with_prelude<'a>(
             source: Cow::Borrowed(source),
             prelude_used: false,
             included_decls: 0,
+            trusted_prelude_start: None,
         };
     }
 
@@ -122,6 +126,7 @@ pub fn prepare_source_with_prelude<'a>(
         source: Cow::Owned(combined),
         prelude_used: true,
         included_decls,
+        trusted_prelude_start: Some(u32::try_from(source.len()).unwrap_or(u32::MAX)),
     }
 }
 

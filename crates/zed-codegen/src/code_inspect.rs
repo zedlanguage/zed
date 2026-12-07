@@ -19,7 +19,7 @@ use crate::rt_symbols::declare_rt_symbols;
 use crate::ssa_entry::FuncMeta;
 use crate::ssa_lower::{LowerModuleCtx, LowerOpts, lower_module_inner};
 use crate::tail_call::prepare_module_for_codegen;
-use crate::{CodegenError, OptLevel, host_isa};
+use crate::{CodegenError, OptLevel};
 
 /// Requested compiler inspection output tier.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -136,7 +136,7 @@ pub(crate) fn define_and_capture_top<M: Module>(
         }
         (want_vcode, ctx.func.display().to_string())
     });
-    mctx.clif.define_function(meta.clif_id, ctx)?;
+    crate::intrinsics::define_func_for_tier(mctx.clif, mctx.zir, meta.zir_id, meta.clif_id, ctx)?;
     let dbg_name = mctx.func_debug_name(meta);
     if let (Some((want_vcode, clif)), Some(cap), Some(cc)) = (
         captured_clif,
@@ -200,7 +200,7 @@ fn inspect_codegen_inner(
     let p_zir = prepared.zir();
     let p_rc = prepared.rc();
     let opt_plan = analyze_module_opts(p_zir, p_rc, config.enable_proof_opts);
-    let isa = host_isa(config.opt_level)?;
+    let isa = crate::intrinsics::isa_for_module(config.opt_level, false, p_zir, false)?;
     let builder = ObjectBuilder::new(isa, "zed_inspect", default_libcall_names())?;
     let mut obj = ObjectModule::new(builder);
     let rt = declare_rt_symbols(&mut obj)?;

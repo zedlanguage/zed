@@ -129,3 +129,94 @@ err_message(v: IntResult, default_msg: Utf8String) -> Utf8String = match v {
 checked_div(a: int, b: int) -> int | #divByZero = a div b;
 div_or(a: int, b: int, fallback: int) -> int = (a div b) else #divByZero -> fallback;
 mod_or(a: int, b: int, fallback: int) -> int = (a mod b) else #divByZero -> fallback;
+
+// --- Bitwise 64-Bit Target-Overridable Intrinsics (`design/05-04 §5b`) ---
+
+local bit_lo32(x: int) -> int = bitAnd(x, 4294967295);
+local bit_hi32(x: int) -> int = bitAnd(shr(x, 32), 4294967295);
+local bit_join64(hi: int, lo: int) -> int = if hi >= 2147483648 {
+    shl(hi - 4294967296, 32) + lo
+} else {
+    shl(hi, 32) + lo
+};
+
+local bit_pop32(v: int, acc: int) -> int = if v <= 0 {
+    acc
+} else {
+    bit_pop32(bitAnd(v, v - 1), acc + 1)
+};
+
+@intrinsic("bit.popcount")
+popcount(x: int) -> int = bit_pop32(bit_lo32(x), 0) + bit_pop32(bit_hi32(x), 0);
+
+local bit_clz32(v: int, n: int[0..=32]) -> int = if n <= 0 {
+    32
+} else if v == 0 {
+    32
+} else if bitAnd(v, shl(1, n - 1)) != 0 {
+    32 - n
+} else {
+    bit_clz32(v, n - 1)
+};
+
+@intrinsic("bit.clz")
+clz(x: int) -> int = {
+    local hi = bit_hi32(x);
+    if hi != 0 { bit_clz32(hi, 32) } else { 32 + bit_clz32(bit_lo32(x), 32) }
+};
+
+local bit_ctz32(v: int, n: int[0..=32]) -> int = if n >= 32 {
+    32
+} else if v == 0 {
+    32
+} else if bitAnd(shr(v, n), 1) != 0 {
+    n
+} else {
+    bit_ctz32(v, n + 1)
+};
+
+@intrinsic("bit.ctz")
+ctz(x: int) -> int = {
+    local lo = bit_lo32(x);
+    if lo != 0 { bit_ctz32(lo, 0) } else { 32 + bit_ctz32(bit_hi32(x), 0) }
+};
+
+local bit_shl(v: int, k: int) -> int = if k <= 0 { v } else { shl(v, k) };
+local bit_shr(v: int, k: int) -> int = if k <= 0 { v } else { shr(v, k) };
+
+local bit_rotl_norm(hi: int, lo: int, k: int) -> int = if k <= 0 {
+    bit_join64(hi, lo)
+} else if k >= 32 {
+    bit_rotl_norm(lo, hi, k - 32)
+} else {
+    local nh = bitOr(bitAnd(bit_shl(hi, k), 4294967295), bit_shr(lo, 32 - k));
+    local nl = bitOr(bitAnd(bit_shl(lo, k), 4294967295), bit_shr(hi, 32 - k));
+    bit_join64(nh, nl)
+};
+
+@intrinsic("bit.rotl")
+rotl(x: int, n: int) -> int = bit_rotl_norm(bit_hi32(x), bit_lo32(x), n mod 64);
+
+@intrinsic("bit.rotr")
+rotr(x: int, n: int) -> int = {
+    local k = n mod 64;
+    bit_rotl_norm(bit_hi32(x), bit_lo32(x), if k == 0 { 0 } else { 64 - k })
+};
+
+local bit_bswap32(v: int) -> int = bitOr(
+    bitOr(shl(bitAnd(v, 255), 24), shl(bitAnd(shr(v, 8), 255), 16)),
+    bitOr(shl(bitAnd(shr(v, 16), 255), 8), bitAnd(shr(v, 24), 255)),
+);
+
+@intrinsic("bit.bswap")
+bswap(x: int) -> int = bit_join64(bit_bswap32(bit_lo32(x)), bit_bswap32(bit_hi32(x)));
+
+local bit_rev32(v: int, i: int, acc: int) -> int = if i >= 32 {
+    acc
+} else {
+    bit_rev32(shr(v, 1), i + 1, bitOr(shl(acc, 1), bitAnd(v, 1)))
+};
+
+@intrinsic("bit.bitreverse")
+bitreverse(x: int) -> int =
+    bit_join64(bit_rev32(bit_lo32(x), 0, 0), bit_rev32(bit_hi32(x), 0, 0));

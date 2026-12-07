@@ -22,7 +22,7 @@ use crate::tail_call::tree_shake_cg::{
     ParamExpectation, build_param_expectations, invert_func_remap, remap_jit_overrides,
     share_roots_has_raw_ids,
 };
-use crate::{CodegenError, OptLevel, host_isa};
+use crate::{CodegenError, OptLevel};
 
 /// Configuration for [`JitModule::compile`].
 #[derive(Clone, Copy, Debug)]
@@ -424,7 +424,8 @@ fn prepare_jit_inputs<'a>(
         .map(|f| widen_zir_for_fuel(prepared.zir(), f, config.atoms.fuel_exhausted));
     let zir = widened_zir.as_ref().unwrap_or_else(|| prepared.zir());
     let opt_plan = analyze_module_opts(zir, prepared.rc(), config.enable_proof_opts);
-    let mut builder = JITBuilder::with_isa(host_isa(config.opt_level)?, default_libcall_names());
+    let isa = crate::intrinsics::isa_for_module(config.opt_level, false, zir, true)?;
+    let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
     register_rt_symbols(&mut builder);
     let mut jit = Box::new(JITModule::new(builder));
     let rt = declare_rt_symbols(&mut *jit)?;

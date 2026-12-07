@@ -55,6 +55,7 @@ mod lower_gen_parse;
 pub mod lower_gen_plan;
 mod lower_gen_tree;
 mod lower_interp;
+mod lower_intrinsic;
 mod lower_local_decl;
 mod lower_par_bool;
 mod lower_r3_finish;

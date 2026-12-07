@@ -16,6 +16,8 @@ pub mod dwarf5;
 mod dwarf5_read;
 pub mod ffi_call;
 pub mod ffi_export;
+pub mod intrinsics;
+mod intrinsics_emit;
 pub mod jit;
 pub mod join_ops;
 #[cfg(test)]

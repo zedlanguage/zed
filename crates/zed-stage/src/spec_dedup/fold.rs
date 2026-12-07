@@ -169,6 +169,7 @@ pub(crate) fn build_candidate_module(
     folder.preregister_clone_funcs(&decl_meta, &policy.preserve_base)?;
     folder.lower_base_funcs(&policy.protected_base_fids);
     folder.lower_clone_funcs();
+    folder.propagate_intrinsic_and_cryptosafe_tags();
     if let Some(err) = folder.first_err {
         return Err(err);
     }
@@ -185,6 +186,28 @@ pub(crate) fn build_candidate_module(
 }
 
 impl CandidateFolder<'_> {
+    fn propagate_intrinsic_and_cryptosafe_tags(&mut self) {
+        for tag in &self.src.intrinsics {
+            if let Some(&cfid) = self.base_cand_fids.get(tag.func.index()) {
+                self.builder.record_intrinsic(cfid, tag.id);
+            }
+        }
+        let crypto_fids: zed_hash::FastHashSet<FuncId> =
+            self.src.cryptosafe_funcs.iter().copied().collect();
+        for &fid in &self.src.cryptosafe_funcs {
+            if let Some(&cfid) = self.base_cand_fids.get(fid.index()) {
+                self.builder.record_cryptosafe(cfid);
+            }
+        }
+        for (ci, outcome) in self.input.spec.specs.iter().enumerate() {
+            if let Some(cfid) = self.clone_cand_fids[ci]
+                && let Some(&base_fid) = self.input.func_ids.get(outcome.def)
+                && crypto_fids.contains(&base_fid)
+            {
+                self.builder.record_cryptosafe(cfid);
+            }
+        }
+    }
     pub(crate) fn latch_zir<T>(&mut self, res: Result<T, ZirError>, fallback: T) -> T {
         match res {
             Ok(v) => v,

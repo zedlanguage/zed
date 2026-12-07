@@ -14,6 +14,7 @@ use zed_zir::{
 use crate::atom_bubble::{AtomBubblePolicy, prelude_arg_flags};
 use crate::elab::lower_expr_record::{emit_atom_bubble_pred, enter_struct_ctor};
 use crate::elab::lower_expr_step::{CallFinishKind, LowerStep, ZirLowerer, drain_vals, pop_val};
+use crate::elab::lower_intrinsic::try_enter_target_has_intrinsic_zir;
 use crate::elab::{ArgSource, ElabError, match_call_args_at};
 use crate::infer_step::PunSite;
 
@@ -26,6 +27,9 @@ pub(crate) fn enter_call(
     span: Span,
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
+    if let Some(r) = try_enter_target_has_intrinsic_zir(ctx, call_id, callee, args, span, work) {
+        return r;
+    }
     if let Some(Expr::Atom(tag)) = ctx.ast.expr(callee) {
         let sources = raw_arg_sources(call_id, 0, args);
         work.push(LowerStep::FinishCall {
@@ -255,6 +259,13 @@ pub(crate) fn finish_call(
             let callee = pop_val(vals);
             emit_indirect_call(ctx, callee, &args, bubbles, &ret_fact, span)?
         }
+        CallFinishKind::TargetHasIntrinsic(id) => ctx.emit_prim(
+            ctx.cur_region,
+            PrimOp::TargetHasIntrinsic(id),
+            &[],
+            ret_fact,
+            span,
+        ),
         CallFinishKind::AtomWrap(tag) => {
             if args.is_empty() {
                 ctx.emit_const(ctx.cur_region, ConstVal::Atom(tag), ret_fact, span)
@@ -380,12 +391,8 @@ fn emit_prelude_call(
         ("print" | "println" | "eprint" | "eprintln", [_])
             if !ctx.typed.blocks.block_forms.is_empty() =>
         {
-            Ok(ctx.emit_const(
-                ctx.cur_region,
-                ConstVal::Unit,
-                EdgeFact::typed(ZirType::Unit),
-                span,
-            ))
+            let uf = EdgeFact::typed(ZirType::Unit);
+            Ok(ctx.emit_const(ctx.cur_region, ConstVal::Unit, uf, span))
         }
         ("min" | "max", [a, b]) => {
             let op = if text == "min" {
@@ -393,25 +400,13 @@ fn emit_prelude_call(
             } else {
                 PrimOp::Gt
             };
-            let pred = ctx.emit_prim(
-                ctx.cur_region,
-                op,
-                &[*a, *b],
-                EdgeFact::typed(ZirType::Bool),
-                span,
-            );
-            let (br_false, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-            ctx.set_region_results(br_false, &[*b]);
-            let (br_true, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-            ctx.set_region_results(br_true, &[*a]);
-            Ok(ctx.emit_gamma(
-                ctx.cur_region,
-                pred,
-                &[],
-                &[br_false, br_true],
-                &ret_fact,
-                span,
-            ))
+            let r = ctx.cur_region;
+            let pred = ctx.emit_prim(r, op, &[*a, *b], EdgeFact::typed(ZirType::Bool), span);
+            let (br_f, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+            ctx.set_region_results(br_f, &[*b]);
+            let (br_t, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+            ctx.set_region_results(br_t, &[*a]);
+            Ok(ctx.emit_gamma(r, pred, &[], &[br_f, br_t], &ret_fact, span))
         }
         _ => Err(ElabError::UnsupportedExpr {
             kind: "unsupported prelude function",
@@ -480,19 +475,15 @@ pub(crate) fn collect_pat_atoms(seen: &mut BTreeSet<SymId>, tags: &[SymId]) -> V
 fn raw_arg_sources(call_id: ExprId, arg_offset: usize, args: &[CallArg]) -> Vec<ArgSource> {
     args.iter()
         .enumerate()
-        .filter_map(|(idx, a)| {
-            if let Some(e) = a.value {
-                Some(ArgSource::Expr(e))
-            } else {
+        .filter_map(|(i, a)| {
+            a.value.map(ArgSource::Expr).or_else(|| {
+                let idx = u32::try_from(i + arg_offset).unwrap_or(u32::MAX);
                 a.label.map(|sym| ArgSource::Pun {
                     sym,
                     span: a.span,
-                    site: Some(PunSite::CallArg(
-                        call_id,
-                        u32::try_from(idx + arg_offset).unwrap_or(u32::MAX),
-                    )),
+                    site: Some(PunSite::CallArg(call_id, idx)),
                 })
-            }
+            })
         })
         .collect()
 }

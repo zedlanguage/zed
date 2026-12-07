@@ -388,6 +388,22 @@ impl CompactEmitter<'_> {
     }
 
     fn copy_metadata(&mut self) {
+        let mut seen_intr: FastHashSet<FuncId> = FastHashSet::default();
+        for tag in &self.src.intrinsics {
+            if let Some(&new_fid) = self.cand_to_final_fid.get(tag.func.index())
+                && seen_intr.insert(new_fid)
+            {
+                self.builder.record_intrinsic(new_fid, tag.id);
+            }
+        }
+        let mut seen_crypto: FastHashSet<FuncId> = FastHashSet::default();
+        for &fid in &self.src.cryptosafe_funcs {
+            if let Some(&new_fid) = self.cand_to_final_fid.get(fid.index())
+                && seen_crypto.insert(new_fid)
+            {
+                self.builder.record_cryptosafe(new_fid);
+            }
+        }
         for info in &self.src.remaps {
             if let Some(new_nid) = self.node_map.get(info.node.index()).copied().flatten() {
                 let mut cloned = info.clone();

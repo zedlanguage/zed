@@ -17,6 +17,8 @@ use crate::ddg_rank::{ValueDdgRank, VersionRank};
 use crate::error::ZirError;
 use crate::facts::EdgeFact;
 use crate::frames::FrameWindowPlan;
+use crate::intrinsics::IntrinsicId;
+use crate::intrinsics_tiers::{CpuTierSpec, IntrinsicTag, TierVariantEntry};
 use crate::keypath::ValueKeyPath;
 use crate::par_fork::{DagSchedulePlan, ParForkPlan};
 use crate::patch::{PatchPlan, SplicePlan};
@@ -278,6 +280,14 @@ pub struct ZirModule {
     pub par_fork_plans: Vec<ParForkPlan>,
     /// Optional attached transitive-reduced `DagSchedule` chunk schedules (`R7-02b/par-fork-plan`).
     pub dag_schedules: Vec<DagSchedulePlan>,
+    /// Optional `@intrinsic("<id>")` function tags (`R9-04b/target-intrinsics-rust`).
+    pub intrinsics: Vec<IntrinsicTag>,
+    /// Optional `@cryptosafe` function tags enforced during intrinsic lowering (`R9-04b`).
+    pub cryptosafe_funcs: Vec<FuncId>,
+    /// Optional requested `--cpu-tiers` specifications for multi-target builds (`R9-04b`).
+    pub cpu_tiers: Vec<CpuTierSpec>,
+    /// Optional multi-target per-tier specialized variant dispatch entries (`R9-04b`).
+    pub tier_variants: Vec<TierVariantEntry>,
 }
 
 impl ZirModule {
@@ -306,6 +316,10 @@ impl ZirModule {
             stream_plans: Vec::new(),
             par_fork_plans: Vec::new(),
             dag_schedules: Vec::new(),
+            intrinsics: Vec::new(),
+            cryptosafe_funcs: Vec::new(),
+            cpu_tiers: Vec::new(),
+            tier_variants: Vec::new(),
         }
     }
 
@@ -410,5 +424,20 @@ impl ZirModule {
     #[must_use]
     pub const fn has_par_fork_plans(&self) -> bool {
         !self.par_fork_plans.is_empty() || !self.dag_schedules.is_empty()
+    }
+
+    /// Returns the canonical [`IntrinsicId`] attached to `func`, if any.
+    #[must_use]
+    pub fn intrinsic_of(&self, func: FuncId) -> Option<IntrinsicId> {
+        self.intrinsics
+            .iter()
+            .find(|t| t.func == func)
+            .map(|t| t.id)
+    }
+
+    /// Returns `true` iff `func` is tagged `@cryptosafe`.
+    #[must_use]
+    pub fn is_cryptosafe_func(&self, func: FuncId) -> bool {
+        self.cryptosafe_funcs.contains(&func)
     }
 }

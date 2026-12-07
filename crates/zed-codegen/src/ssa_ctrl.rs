@@ -457,31 +457,35 @@ pub fn emit_direct_apply<M: Module>(
     inputs: &[ValueId],
     outputs: &[ValueId],
 ) -> Result<Vec<SsaVal>, CodegenError> {
-    let fmeta = *crate::need(fl.mctx.funcs.get(fid), "missing func meta")?;
-    let callee_reg = crate::need(fl.mctx.zir.regions.get(fmeta.body), "missing func body")?;
-    let param_reprs: Vec<ValRepr> = callee_reg
-        .params
-        .iter()
-        .map(|&p| fl.mctx.opt.repr(p))
-        .collect();
-    let ret_reprs: Vec<ValRepr> = callee_reg
-        .results
-        .iter()
-        .map(|&r| fl.mctx.opt.repr(r))
-        .collect();
+    if let Some(res) =
+        crate::intrinsics_emit::try_emit_intrinsic_apply(fl, nid, fid, inputs, outputs)?
+    {
+        return Ok(res);
+    }
+    emit_direct_apply_call(fl, nid, fid, inputs, outputs)
+}
 
+pub(crate) fn emit_direct_apply_call<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
+    fid: FuncId,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+) -> Result<Vec<SsaVal>, CodegenError> {
+    let fmeta = *crate::need(fl.mctx.funcs.get(fid), "missing func meta")?;
+    let reg = crate::need(fl.mctx.zir.regions.get(fmeta.body), "missing func body")?;
+    let opt = fl.mctx.opt;
+    let p_reprs: Vec<ValRepr> = reg.params.iter().map(|&p| opt.repr(p)).collect();
+    let r_reprs: Vec<ValRepr> = reg.results.iter().map(|&r| opt.repr(r)).collect();
     let mut call_args = vec![fl.ctx_val];
-    for (&inp, &prepr) in inputs.iter().zip(param_reprs.iter()) {
+    for (&inp, &prepr) in inputs.iter().zip(p_reprs.iter()) {
         let v = fl.val(inp);
         convert_repr(&mut fl.builder, v, prepr).push_values(&mut call_args);
     }
-
-    let raw_res = emit_direct_call_or_fueled(fl, nid, fid, fmeta, inputs, call_args, &ret_reprs)?;
-
-    let mut pos = 0;
-    let mut out = Vec::with_capacity(outputs.len());
+    let raw_res = emit_direct_call_or_fueled(fl, nid, fid, fmeta, inputs, call_args, &r_reprs)?;
+    let (mut pos, mut out) = (0, Vec::with_capacity(outputs.len()));
     for (idx, &out_vid) in outputs.iter().enumerate() {
-        let rr = ret_reprs.get(idx).copied().unwrap_or(ValRepr::BoxedWord);
+        let rr = r_reprs.get(idx).copied().unwrap_or(ValRepr::BoxedWord);
         let raw_val = SsaVal::from_slice(rr, &raw_res, &mut pos)?;
         let want = fl.mctx.opt.repr(out_vid);
         out.push(convert_repr(&mut fl.builder, raw_val, want));

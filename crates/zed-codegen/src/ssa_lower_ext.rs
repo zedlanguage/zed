@@ -15,6 +15,7 @@ use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr};
 use crate::atom_table::AtomTable;
 use crate::closure_gen::emit_lambda_alloc;
+use crate::intrinsics::define_func_for_tier;
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_ctrl_branch::emit_theta_cond_branch;
 use crate::ssa_entry::{
@@ -44,6 +45,7 @@ pub(crate) struct LowerExtState {
     pub(crate) fueled_workers: FastHashMap<FuncId, ClifFuncId>,
     pub(crate) fueled_rest_workers: FastHashMap<FuncId, ClifFuncId>,
     pub(crate) active_fuel: Option<ActiveFuelCtx>,
+    pub(crate) active_func_id: Option<FuncId>,
 }
 
 impl LowerExtState {
@@ -56,26 +58,28 @@ impl LowerExtState {
         _atoms: AtomTable,
         clif: &mut M,
     ) -> Result<Self, CodegenError> {
-        let frame_index = FrameLowerIndex::build(zir);
-        let raw_fuel = fuel_limits.cloned().unwrap_or_default();
-        let fuel_scc = FuelSccPlan::build(zir, &raw_fuel);
+        let fuel_scc = FuelSccPlan::build(zir, &fuel_limits.cloned().unwrap_or_default());
         let fuel_limits = fuel_scc.effective.clone();
-        let fueled_workers = declare_fueled_workers(zir, opt, &fuel_limits, clif)?;
-        let fueled_rest_workers =
-            declare_fueled_rest_workers(zir, opt, rest_funcs, &fuel_limits, clif)?;
         Ok(Self {
-            frame_index,
+            frame_index: FrameLowerIndex::build(zir),
             active_frame_slots: FuncFrameSlots::default(),
+            fueled_workers: declare_fueled_workers(zir, opt, &fuel_limits, clif)?,
+            fueled_rest_workers: declare_fueled_rest_workers(
+                zir,
+                opt,
+                rest_funcs,
+                &fuel_limits,
+                clif,
+            )?,
             fuel_limits,
             fuel_scc,
-            fueled_workers,
-            fueled_rest_workers,
             active_fuel: None,
+            active_func_id: None,
         })
     }
 
     pub(crate) fn clear_func(&mut self) {
-        self.active_fuel = None;
+        (self.active_fuel, self.active_func_id) = (None, None);
         self.active_frame_slots.clear();
     }
 
@@ -95,14 +99,17 @@ pub(crate) fn enter_lambda_frame_scope<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     rid: RegionId,
 ) -> bool {
-    let regions = &fl.mctx.zir.regions;
-    let is_lambda = regions
+    let is_lambda = fl
+        .mctx
+        .zir
+        .regions
         .get(rid)
         .is_some_and(|r| r.kind == RegionKind::Lambda);
     if is_lambda {
-        let ext = &mut fl.mctx.ext;
-        ext.prepare_root(fl.mctx.zir, rid, &mut fl.builder);
-        ext.active_frame_slots
+        fl.mctx.ext.prepare_root(fl.mctx.zir, rid, &mut fl.builder);
+        fl.mctx
+            .ext
+            .active_frame_slots
             .init_scope_slots(&mut fl.builder, rid);
     }
     is_lambda
@@ -148,31 +155,26 @@ pub(crate) fn emit_theta_branch_with_fuel<M: Module>(
     exit_blk: Block,
 ) -> Result<(), CodegenError> {
     drop_frame_scope_slots(fl, body);
-    if fl.mctx.ext.active_fuel.is_some() {
+    let has_fuel = fl.mctx.ext.active_fuel.is_some();
+    let target_blk = if has_fuel {
         let backedge_blk = fl.builder.create_block();
         append_merge_params(&mut fl.builder, backedge_blk, param_reprs);
-        emit_theta_cond_branch(
-            fl,
-            body,
-            cond_val,
-            next_carried,
-            param_reprs,
-            out_reprs,
-            backedge_blk,
-            exit_blk,
-        );
-        emit_theta_fuel_backedge(fl, body, backedge_blk, header_blk, body_params, param_reprs)?;
+        backedge_blk
     } else {
-        emit_theta_cond_branch(
-            fl,
-            body,
-            cond_val,
-            next_carried,
-            param_reprs,
-            out_reprs,
-            header_blk,
-            exit_blk,
-        );
+        header_blk
+    };
+    emit_theta_cond_branch(
+        fl,
+        body,
+        cond_val,
+        next_carried,
+        param_reprs,
+        out_reprs,
+        target_blk,
+        exit_blk,
+    );
+    if has_fuel {
+        emit_theta_fuel_backedge(fl, body, target_blk, header_blk, body_params, param_reprs)?;
     }
     Ok(())
 }
@@ -234,16 +236,14 @@ pub(crate) fn emit_tail_jump_frame_and_fuel<M: Module>(
 ) {
     drop_frame_scope_slots(fl, body_rid);
     if fl.mctx.ext.active_fuel.is_some() {
-        let res_reprs: Vec<ValRepr> = fl
+        let res = fl
             .mctx
             .zir
             .regions
             .get(body_rid)
-            .map_or(&[][..], |r| &r.results)
-            .iter()
-            .map(|&r| fl.mctx.opt.repr(r))
-            .collect();
-        emit_fuel_tail_jump_check(fl, param_count, jump_vals, borrowed_slots, &res_reprs);
+            .map_or(&[][..], |r| &r.results);
+        let reprs: Vec<ValRepr> = res.iter().map(|&r| fl.mctx.opt.repr(r)).collect();
+        emit_fuel_tail_jump_check(fl, param_count, jump_vals, borrowed_slots, &reprs);
     }
 }
 
@@ -269,6 +269,7 @@ pub(crate) fn init_top_func_ext<M: Module>(
     pos: usize,
     builder: &mut FunctionBuilder<'_>,
 ) {
+    mctx.ext.active_func_id = Some(meta.zir_id);
     mctx.ext.active_fuel = fuel_worker.map(|_| ActiveFuelCtx {
         func_id: meta.zir_id,
         fuel_ptr: raw_params[pos],
@@ -367,7 +368,7 @@ pub(crate) fn finish_top_func_define<M: Module>(
     mctx.ext.clear_func();
     if let Some(worker_id) = fuel_worker {
         let limit = mctx.ext.fuel_limits.limit_of(meta.zir_id).unwrap_or(0);
-        mctx.clif.define_function(worker_id, ctx)?;
+        define_func_for_tier(mctx.clif, mctx.zir, meta.zir_id, worker_id, ctx)?;
         mctx.clif.clear_context(ctx);
         let sig = func_specialized_sig(mctx.zir, mctx.opt, mctx.clif, meta.body);
         define_fuel_trampoline_sig(
@@ -391,12 +392,9 @@ pub(crate) fn disable_self_tail_arg_lambdas(zir: &ZirModule, is_frame: &mut [boo
     if !is_frame.iter().any(|&b| b) {
         return;
     }
-    let mut reg_work = Vec::new();
-    let mut child_buf = Vec::new();
+    let (mut reg_work, mut child_buf, mut val_work) = (Vec::new(), Vec::new(), Vec::new());
     let mut parent_node: FastHashMap<RegionId, NodeId> = FastHashMap::default();
-    let mut val_work = Vec::new();
-    let mut visited_gen = vec![0u32; zir.values.len()];
-    let mut gen_stamp = 0u32;
+    let (mut visited_gen, mut gen_stamp) = (vec![0u32; zir.values.len()], 0u32);
     for (fid, fdef) in zir.funcs.iter_enumerated() {
         parent_node.clear();
         val_work.clear();
@@ -447,49 +445,53 @@ fn mark_reaching_lambdas(
     is_frame: &mut [bool],
 ) {
     while let Some(vid) = val_work.pop() {
-        if let Some(seen) = visited_gen.get_mut(vid.index())
-            && *seen != gen_stamp
-        {
-            *seen = gen_stamp;
-            if let Some(vd) = zir.values.get(vid) {
-                match vd.origin {
-                    ValueOrigin::NodeOutput { node, .. } => {
-                        if let Some(nd) = zir.nodes.get(node) {
-                            if matches!(nd.kind, NodeKind::Lambda { .. }) {
-                                if let Some(slot) = is_frame.get_mut(node.index()) {
-                                    *slot = false;
-                                }
-                            } else {
-                                val_work.extend_from_slice(zir.node_inputs(node).unwrap_or(&[]));
-                                if let NodeKind::LoadParam { index } = nd.kind
-                                    && let Some(&pv) = zir
-                                        .regions
-                                        .get(nd.region)
-                                        .and_then(|r| r.params.get(index as usize))
-                                {
-                                    val_work.push(pv);
-                                }
-                                child_buf.clear();
-                                push_child_regions(zir, nd.kind, child_buf);
-                                for &child in child_buf.iter() {
-                                    if let Some(creg) = zir.regions.get(child) {
-                                        val_work.extend_from_slice(&creg.results);
-                                    }
-                                }
-                            }
-                        }
+        let Some(seen) = visited_gen
+            .get_mut(vid.index())
+            .filter(|s| **s != gen_stamp)
+        else {
+            continue;
+        };
+        *seen = gen_stamp;
+        let Some(vd) = zir.values.get(vid) else {
+            continue;
+        };
+        match vd.origin {
+            ValueOrigin::NodeOutput { node, .. } => {
+                let Some(nd) = zir.nodes.get(node) else {
+                    continue;
+                };
+                if matches!(nd.kind, NodeKind::Lambda { .. }) {
+                    if let Some(slot) = is_frame.get_mut(node.index()) {
+                        *slot = false;
                     }
-                    ValueOrigin::RegionParam { region, .. } => {
-                        if let Some(&pnode) = parent_node.get(&region) {
-                            val_work.extend_from_slice(zir.node_inputs(pnode).unwrap_or(&[]));
-                            if matches!(
-                                zir.nodes.get(pnode).map(|n| n.kind),
-                                Some(NodeKind::Theta { .. })
-                            ) && let Some(treg) = zir.regions.get(region)
-                            {
-                                val_work.extend_from_slice(&treg.results);
-                            }
-                        }
+                    continue;
+                }
+                val_work.extend_from_slice(zir.node_inputs(node).unwrap_or(&[]));
+                if let NodeKind::LoadParam { index } = nd.kind
+                    && let Some(&pv) = zir
+                        .regions
+                        .get(nd.region)
+                        .and_then(|r| r.params.get(index as usize))
+                {
+                    val_work.push(pv);
+                }
+                child_buf.clear();
+                push_child_regions(zir, nd.kind, child_buf);
+                for &child in child_buf.iter() {
+                    if let Some(creg) = zir.regions.get(child) {
+                        val_work.extend_from_slice(&creg.results);
+                    }
+                }
+            }
+            ValueOrigin::RegionParam { region, .. } => {
+                if let Some(&pnode) = parent_node.get(&region) {
+                    val_work.extend_from_slice(zir.node_inputs(pnode).unwrap_or(&[]));
+                    if matches!(
+                        zir.nodes.get(pnode).map(|n| n.kind),
+                        Some(NodeKind::Theta { .. })
+                    ) && let Some(treg) = zir.regions.get(region)
+                    {
+                        val_work.extend_from_slice(&treg.results);
                     }
                 }
             }

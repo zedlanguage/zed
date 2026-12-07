@@ -318,6 +318,16 @@ impl ResidualRewriter<'_> {
     }
 
     pub(crate) fn copy_metadata(&mut self) {
+        for tag in &self.src.intrinsics {
+            if let Some(&new_fid) = self.func_map.get(tag.func.index()) {
+                self.builder.record_intrinsic(new_fid, tag.id);
+            }
+        }
+        for &fid in &self.src.cryptosafe_funcs {
+            if let Some(&new_fid) = self.func_map.get(fid.index()) {
+                self.builder.record_cryptosafe(new_fid);
+            }
+        }
         for info in &self.src.remaps {
             if let Some(new_nid) = self.node_map.get(info.node.index()).copied().flatten() {
                 let mut cloned = info.clone();

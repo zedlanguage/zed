@@ -137,6 +137,8 @@ pub struct RtSymbols {
     pub par_fork_spec_select: ClifFuncId,
     /// `zed_rt_dag_schedule_run(ctx, desc_ptr, env_ptr, env_len, out_ptr, out_len) -> Word`
     pub dag_schedule_run: ClifFuncId,
+    /// `zed_rt_cpu_features_mask() -> u64`
+    pub cpu_features_mask: ClifFuncId,
     /// `R3-01` persistent collection, `Bytes`, and `Range` runtime symbols.
     pub coll: CollRtSymbols,
     /// `R3-02b2` ordered `PamSeq`, prefix-scan, and join runtime symbols.
@@ -291,6 +293,7 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
         &[I64, I64, I64, I64, I64, I64],
         WORD,
     ),
+    ("zed_rt_cpu_features_mask", &[], &[I64]),
 ];
 
 /// Registers every `zed_rt_*` and `zed_jit_*` symbol into `builder` for Cranelift JIT.
@@ -334,6 +337,7 @@ fn register_core_rt_symbols(builder: &mut JITBuilder) {
         zed_rt_par_fork_all,
         zed_rt_par_fork_spec_select,
         zed_rt_dag_schedule_run,
+        zed_rt_cpu_features_mask,
     ]);
 }
 
@@ -463,6 +467,7 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         par_fork_all: ids[58],
         par_fork_spec_select: ids[59],
         dag_schedule_run: ids[60],
+        cpu_features_mask: ids[61],
         coll: declare_coll_rt_symbols(module)?,
         join: declare_join_rt_symbols(module)?,
     })

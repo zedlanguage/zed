@@ -99,11 +99,22 @@ impl WalkCtx<'_> {
                 let _ = self.expr_res.insert(id.0, res);
             }
             Expr::This => self.step_this(id, span),
-            Expr::Unary { operand, .. }
-            | Expr::ReadFacet {
-                receiver: operand, ..
-            } => {
+            Expr::Unary { operand, .. } => {
                 work.push(Work::Expr(*operand));
+            }
+            Expr::ReadFacet { receiver, facet } => {
+                let is_target_query = matches!(
+                    self.interner.resolve(*facet),
+                    Some("has_intrinsic" | "intrinsics")
+                ) && matches!(
+                    self.arena.expr(*receiver),
+                    Some(Expr::Name(sym))
+                        if self.interner.resolve(*sym) == Some("target")
+                            && self.env.lookup_value(*sym).is_none()
+                );
+                if !is_target_query {
+                    work.push(Work::Expr(*receiver));
+                }
             }
             Expr::Binary { lhs, rhs, .. }
             | Expr::Index {

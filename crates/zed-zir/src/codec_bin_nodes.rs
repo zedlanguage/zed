@@ -222,6 +222,10 @@ fn write_prim_op(out: &mut Vec<u8>, op: PrimOp, syms: &SymEncoder) {
             out.push(36);
             write_u32(out, syms.lookup(s));
         }
+        PrimOp::TargetHasIntrinsic(id) => {
+            out.push(90);
+            write_u32(out, u32::from(id.to_u16()));
+        }
         _ => {}
     }
 }

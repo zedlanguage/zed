@@ -327,7 +327,7 @@ fn enter_expr(
             enter_name_expr(env, inputs, aliases, (id, *sym, mode, span), work, vals);
         }
         Expr::Display(d) => enter_display_expr(env, inputs, id, d, mode, work, vals),
-        e if enter_facet_expr(id, e, work) => {}
+        e if enter_facet_expr(env, inputs, id, e, work, vals) => {}
         e if is_any_synth_expr(e) => record(env, id, env.arena.any, vals),
         _ if !enter_op_or_coll(inputs, id, expr, span, work) => {
             enter_ctrl_or_call(env, inputs, id, expr, mode, span, work);

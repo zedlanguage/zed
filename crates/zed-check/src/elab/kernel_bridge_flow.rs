@@ -318,6 +318,11 @@ pub(crate) fn enter_kcall(
     span: Span,
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
+    if let Some(r) = crate::elab::lower_intrinsic::try_enter_target_has_intrinsic_kernel(
+        ctx, call_id, callee, args, span, work,
+    ) {
+        return r;
+    }
     if let Some(Expr::Atom(tag)) = ctx.ast.expr(callee) {
         let sources = raw_karg_sources(call_id, 0, args);
         work.push(KStep::FinishCall {
@@ -465,6 +470,9 @@ pub(crate) fn finish_kcall(
                     span,
                 ))
             })?
+        }
+        KCallKind::TargetHasIntrinsic => {
+            ctx.arena.alloc_spanned(Term::Lit(Value::Bool(false)), span)
         }
         KCallKind::Atom(name) => {
             let payload = if args.len() > 1 {

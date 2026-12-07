@@ -11,9 +11,20 @@ use crate::infer_step::push_synth_rev;
 
 /// Enters `Expr::ReadFacet` or `Expr::WithFacet`, scheduling synthesis of the
 /// receiver/base and every explicit facet argument expression.
-pub(crate) fn enter_facet_expr(id: ExprId, expr: &Expr, work: &mut Vec<Step>) -> bool {
+pub(crate) fn enter_facet_expr(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    id: ExprId,
+    expr: &Expr,
+    work: &mut Vec<Step>,
+    vals: &mut Vec<TypeId>,
+) -> bool {
     match expr {
         Expr::ReadFacet { receiver, .. } => {
+            if crate::intrinsics::is_target_intrinsics_expr(inputs.ast, inputs.interner, id) {
+                record(env, id, env.arena.any, vals);
+                return true;
+            }
             work.push(Step::FinishFacet {
                 id,
                 arg_count: 0,

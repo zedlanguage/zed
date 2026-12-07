@@ -188,6 +188,12 @@ fn parse_prim_op(lex: &mut TextLexer<'_>, interner: &mut Interner) -> Result<Pri
         "atom-is" => Ok(PrimOp::AtomIs(interner.intern(&lex.next_string()?))),
         "record-get" => Ok(PrimOp::RecordGet(interner.intern(&lex.next_string()?))),
         "record-with" => Ok(PrimOp::RecordWith(interner.intern(&lex.next_string()?))),
+        "target-has-intrinsic" => {
+            let name = lex.next_string()?;
+            crate::intrinsics::IntrinsicId::from_canonical(&name)
+                .map(PrimOp::TargetHasIntrinsic)
+                .ok_or_else(|| lex.err(format!("unknown intrinsic `{name}`")))
+        }
         other => Err(lex.err(format!("unknown primitive op `{other}`"))),
     }
 }

@@ -22,7 +22,7 @@ use crate::ssa_entry::extract_compiled_debug;
 use crate::ssa_lower::{FuncDebugInfo, LowerOpts, lower_module_inner};
 use crate::ssa_lower_fuel::FuelLimits;
 use crate::tail_call::prepare_module_with_overrides;
-use crate::{CodegenError, OptLevel, backend_err, host_isa_pic};
+use crate::{CodegenError, OptLevel, backend_err};
 
 /// Execution output protocol for AOT-compiled standalone executables.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -330,7 +330,7 @@ fn emit_module_object_inner(
     let (zir, rc) = (prep.zir(), prep.rc());
     let mut opt_plan = analyze_module_opts(zir, rc, config.enable_proof_opts);
 
-    let isa = host_isa_pic(config.opt_level)?;
+    let isa = crate::intrinsics::isa_for_module(config.opt_level, true, zir, true)?;
     let mut builder = ObjectBuilder::new(isa, config.module_name.clone(), default_libcall_names())?;
     builder.per_function_section(true);
     let mut obj_mod = UnwindObjectModule::new(ObjectModule::new(builder), config.emit_dwarf);

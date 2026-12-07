@@ -82,6 +82,18 @@ impl ModuleBuilder {
         &mut self.module
     }
 
+    /// Records an `@intrinsic("<id>")` tag for top-level function `func`.
+    pub fn record_intrinsic(&mut self, func: FuncId, id: crate::IntrinsicId) {
+        self.module
+            .intrinsics
+            .push(crate::IntrinsicTag { func, id });
+    }
+
+    /// Marks top-level function `func` as `@cryptosafe` for constant-time intrinsic gating.
+    pub fn record_cryptosafe(&mut self, func: FuncId) {
+        self.module.cryptosafe_funcs.push(func);
+    }
+
     /// Consumes the builder and returns the completed [`ZirModule`].
     #[must_use]
     pub fn finish(self) -> ZirModule {

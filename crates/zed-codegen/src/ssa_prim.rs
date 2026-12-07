@@ -12,6 +12,7 @@ use crate::abi_map::{
     convert_repr, unbox_from_word,
 };
 use crate::coll_ops::try_emit_r3_coll_prim;
+use crate::intrinsics_emit::emit_target_has_intrinsic;
 use crate::join_ops::try_emit_r3_join_prim;
 use crate::match_gen::interval_set::is_interval_set_unit_const;
 use crate::proof_opts::{ConstScalar, NodeOptInfo};
@@ -74,7 +75,8 @@ pub fn prim_opcode(op: PrimOp) -> Result<u32, CodegenError> {
         | P::JoinDiff
         | P::JoinNWay
         | P::BoxAllocZeroed
-        | P::WriteHoleSlot => None,
+        | P::WriteHoleSlot
+        | P::TargetHasIntrinsic(_) => None,
     };
     code.ok_or_else(|| {
         CodegenError::Backend(format!(
@@ -192,7 +194,7 @@ pub fn emit_prim<M: Module>(
     out_repr: ValRepr,
     opt: NodeOptInfo,
 ) -> Result<SsaVal, CodegenError> {
-    let res = match op {
+    Ok(match op {
         PrimOp::TupleMake => emit_word_seq_alloc(fl, inputs, opt.reuse_from, true),
         PrimOp::ArrayMake => emit_word_seq_alloc(fl, inputs, opt.reuse_from, false),
         PrimOp::TupleGet(idx) => {
@@ -213,15 +215,14 @@ pub fn emit_prim<M: Module>(
         PrimOp::RecordWith(sym) => emit_record_with(fl, inputs, sym.0, out_repr),
         PrimOp::BoxAllocZeroed => emit_box_alloc_zeroed(fl, inputs, opt.reuse_from)?,
         PrimOp::WriteHoleSlot => emit_write_hole_slot(fl, inputs, out_repr)?,
-        _ => match try_emit_r3_coll_prim(fl, nid, op, inputs, out_repr, opt.reuse_from)? {
+        PrimOp::TargetHasIntrinsic(id) => emit_target_has_intrinsic(fl, id, out_repr),
+        _ => match try_emit_r3_coll_prim(fl, nid, op, inputs, out_repr, opt.reuse_from)?
+            .or_else(|| try_emit_r3_join_prim(fl, nid, op, inputs, out_repr))
+        {
             Some(res) => res,
-            None => match try_emit_r3_join_prim(fl, nid, op, inputs, out_repr) {
-                Some(res) => res,
-                None => emit_scalar_or_boxed_prim(fl, nid, op, inputs, out_repr, opt)?,
-            },
+            None => emit_scalar_or_boxed_prim(fl, nid, op, inputs, out_repr, opt)?,
         },
-    };
-    Ok(res)
+    })
 }
 
 fn is_f32_boxed_op<M: Module>(

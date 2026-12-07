@@ -70,6 +70,7 @@ pub(crate) enum CallFinishKind {
     LocalClosure(ValueId),
     Indirect,
     AtomWrap(SymId),
+    TargetHasIntrinsic(zed_zir::IntrinsicId),
     Prelude {
         name: SymId,
         arg_is_str: bool,

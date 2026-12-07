@@ -43,6 +43,7 @@ fn build_cmd(
         verify_pins,
         remarks: None,
         deny_warnings: false,
+        cpu_tiers: None,
     }
 }
 
@@ -593,6 +594,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         verify_pins: false,
         remarks: Some("all".to_owned()),
         deny_warnings: true,
+        cpu_tiers: None,
     })?;
     assert!(built.contains("remark[R_OPT_TAILCALL]:") && built.contains("built "));
     let built_no_rem = execute(Command::Build {
@@ -609,6 +611,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         verify_pins: false,
         remarks: Some("reuse".to_owned()),
         deny_warnings: true,
+        cpu_tiers: None,
     })?;
     assert!(!built_no_rem.contains("remark[") && built_no_rem.contains("built "));
     assert!(
@@ -626,6 +629,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             verify_pins: false,
             remarks: Some("bogus".to_owned()),
             deny_warnings: false,
+            cpu_tiers: None,
         })
         .is_err()
     );
@@ -646,6 +650,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             verify_pins: false,
             remarks: None,
             deny_warnings: false,
+            cpu_tiers: None,
         })
         .is_err()
     );
@@ -665,12 +670,13 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
                 verify_pins: false,
                 remarks: None,
                 deny_warnings: true,
+                cpu_tiers: None,
             })
             .is_err()
         );
     }
 
-    // Inspect subcommand happy + error paths (clif, vcode, json, bogus emit, missing fn).
+    // Inspect subcommand happy + error paths (clif, vcode, json, --cpu-tiers, bogus emit, missing fn).
     let clif_out = execute(Command::Inspect(InspectArgs {
         emit: "clif".to_owned(),
         file: tail_file.clone(),
@@ -678,6 +684,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         opt: CliOptLevel::Speed,
         no_proof_opts: false,
         json: false,
+        cpu_tiers: None,
     }))?;
     assert!(clif_out.contains("; fn sum_tail (emit=clif") && clif_out.contains("jump block"));
     let vcode_json = execute(Command::Inspect(InspectArgs {
@@ -687,8 +694,55 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         opt: CliOptLevel::Speed,
         no_proof_opts: false,
         json: true,
+        cpu_tiers: None,
     }))?;
     assert!(vcode_json.contains("\"schema\":\"zedc.inspect.v1\""));
+    let tiers_inspect = execute(Command::Inspect(InspectArgs {
+        emit: "clif".to_owned(),
+        file: tail_file.clone(),
+        func: Some("sum_tail".to_owned()),
+        opt: CliOptLevel::Speed,
+        no_proof_opts: false,
+        json: false,
+        cpu_tiers: Some("baseline,v3".to_owned()),
+    }))?;
+    assert!(tiers_inspect.contains("; fn sum_tail"));
+    let tiers_build = execute(Command::Build {
+        file: tail_file.clone(),
+        output: dir.join("tiers_bin"),
+        strip: true,
+        no_dwarf: true,
+        opt: CliOptLevel::Speed,
+        stack_limit: 64,
+        output_mode: CliOutputMode::Print,
+        target: None,
+        backend: None,
+        json: false,
+        verify_pins: false,
+        remarks: None,
+        deny_warnings: false,
+        cpu_tiers: Some("baseline,v3".to_owned()),
+    })?;
+    assert!(tiers_build.contains("built "));
+    assert!(
+        execute(Command::Build {
+            file: tail_file.clone(),
+            output: dir.join("tiers_bad_bin"),
+            strip: true,
+            no_dwarf: true,
+            opt: CliOptLevel::Speed,
+            stack_limit: 64,
+            output_mode: CliOutputMode::Print,
+            target: None,
+            backend: None,
+            json: false,
+            verify_pins: false,
+            remarks: None,
+            deny_warnings: false,
+            cpu_tiers: Some("bogus_tier_name".to_owned()),
+        })
+        .is_err()
+    );
     assert!(
         execute(Command::Inspect(InspectArgs {
             emit: "bogus".to_owned(),
@@ -697,6 +751,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             opt: CliOptLevel::Fast,
             no_proof_opts: true,
             json: false,
+            cpu_tiers: None,
         }))
         .is_err()
     );
@@ -708,6 +763,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             opt: CliOptLevel::Speed,
             no_proof_opts: false,
             json: false,
+            cpu_tiers: None,
         }))
         .is_err()
     );

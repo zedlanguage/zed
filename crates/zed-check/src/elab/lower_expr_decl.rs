@@ -49,24 +49,22 @@ pub(crate) fn register_top_decls_filtered(
                     if live_defs.is_some_and(|live| !live.contains(&def_id)) {
                         continue;
                     }
-                    let implicit_exit0 = is_implicit_exit0_main(
-                        ctx.typed,
-                        ctx.interner,
-                        *name,
-                        ret_ty.is_some(),
-                        *body,
-                    );
+                    let (exported, implicit_exit0) =
+                        top_fn_flags(ctx, *local, *name, ret_ty.is_some(), *body);
                     let fid = register_callable(
                         ctx,
                         def_id,
                         *name,
                         params,
                         false,
-                        !*local,
+                        exported,
                         implicit_exit0,
                         *body,
                         span,
                     )?;
+                    crate::elab::lower_intrinsic::record_decl_intrinsic_and_cryptosafe(
+                        ctx, raw_id, fid,
+                    );
                     if Some(*name) == main_sym || entry_candidate.is_none() {
                         entry_candidate = Some(fid);
                     }
@@ -101,6 +99,22 @@ pub(crate) fn register_top_decls_filtered(
         ctx.builder.set_entry(fid);
     }
     Ok(())
+}
+
+fn top_fn_flags(
+    ctx: &ZirLowerer<'_>,
+    local: bool,
+    name: SymId,
+    has_ret_ty: bool,
+    body: ExprId,
+) -> (bool, bool) {
+    let implicit_exit0 = is_implicit_exit0_main(ctx.typed, ctx.interner, name, has_ret_ty, body);
+    let exported = !local
+        && !ctx
+            .interner
+            .resolve_or_empty(name)
+            .starts_with("__zed_prel_");
+    (exported, implicit_exit0)
 }
 
 #[expect(

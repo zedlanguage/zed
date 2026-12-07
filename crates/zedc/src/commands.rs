@@ -30,6 +30,7 @@ pub(crate) struct BuildArgs<'a> {
     pub(crate) output_mode: AotOutputMode,
     pub(crate) remarks: Option<&'a str>,
     pub(crate) deny_warnings: bool,
+    pub(crate) cpu_tiers: Option<&'a str>,
 }
 
 pub(crate) fn read_source(file: &Path) -> Result<(String, String)> {

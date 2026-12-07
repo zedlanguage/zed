@@ -14,6 +14,7 @@ use zed_zir::{ApplyTarget, FuncId, ModuleRcPlan, NodeId, NodeKind, RegionId, Val
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
+use crate::intrinsics::define_func_for_tier;
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_entry::{
     FuncMeta, emit_stack_guard_prologue, finish_top_func_body, func_specialized_sig,
@@ -299,6 +300,7 @@ fn build_restitute_body<M: Module>(
     } else {
         0
     };
+    mctx.ext.active_func_id = Some(meta.zir_id);
     mctx.ext.active_fuel = has_fuel_ptr.then(|| ActiveFuelCtx {
         func_id: meta.zir_id,
         fuel_ptr: raw_params[pos + 1],
@@ -345,7 +347,7 @@ fn finish_restitute_define<M: Module>(
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), CodegenError> {
     if let Some(worker_id) = fuel_worker {
-        mctx.clif.define_function(worker_id, ctx)?;
+        define_func_for_tier(mctx.clif, mctx.zir, meta.zir_id, worker_id, ctx)?;
         let dbg_name = format!("{}_rest_fueled", mctx.func_debug_name(meta));
         mctx.record_compiled_debug(worker_id, dbg_name, meta.span, ctx);
         mctx.clif.clear_context(ctx);
@@ -363,7 +365,7 @@ fn finish_restitute_define<M: Module>(
             fb_ctx,
         )
     } else {
-        mctx.clif.define_function(rest_clif_id, ctx)?;
+        define_func_for_tier(mctx.clif, mctx.zir, meta.zir_id, rest_clif_id, ctx)?;
         let dbg_name = format!("{}_rest", mctx.func_debug_name(meta));
         mctx.record_compiled_debug(rest_clif_id, dbg_name, meta.span, ctx);
         mctx.clif.clear_context(ctx);

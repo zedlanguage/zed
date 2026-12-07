@@ -35,6 +35,7 @@ mod cancel_group_par;
 pub mod codec_archive;
 pub mod codec_bin;
 pub mod codec_text;
+pub mod cpu_features;
 pub mod dag_exec;
 pub mod dag_exec_abi;
 pub mod dag_exec_abi_dag;
@@ -204,6 +205,10 @@ pub use codec_text::{
     decode_utf16, decode_utf16_units, decode_utf32, encode_csv, encode_csv_row,
     encode_csv_with_header, encode_escaped, encode_lines, encode_raw_lines, encode_text_delimited,
     encode_utf8, encode_utf16, encode_utf16_units, encode_utf32, needs_escape, utf8_resync_index,
+};
+pub use cpu_features::{
+    CPU_FEATURE_OVERRIDE_ENV, CpuFeatureOverride, active_cpu_feature_mask, cpu_feat,
+    detect_native_host_features, host_cpu_feature_mask, parse_feature_mask_str, select_tier_index,
 };
 pub use dag_exec::{
     DagChunkOutcome, DagExecError, DagExecFailure, DagExecPlan, DagExecScratch, ParForkOutcome,

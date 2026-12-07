@@ -70,15 +70,15 @@ pub(crate) fn step_lambda_and_calls(
             callee,
             args,
             span,
-        } => enter_call(env, inputs, id, callee, args, span, work),
+        } => enter_call(env, inputs, (id, callee, span), args, work, vals),
         Step::AfterCallCallee {
             id,
             callee,
             args,
             span,
         } => {
-            let callee_ty = vals.last().copied();
-            after_call_callee(env, inputs, (id, callee, span), &args, callee_ty, work);
+            let ct = vals.last().copied();
+            after_call_callee(env, inputs, (id, callee, span), &args, ct, work);
         }
         Step::EnterMethodCall {
             id,
@@ -94,9 +94,8 @@ pub(crate) fn step_lambda_and_calls(
             recv_span,
             span,
         } => {
-            let recv_ty = vals.last().copied();
-            let site = (id, method, recv_span, span);
-            after_method_recv(env, inputs, site, recv_ty, &args, work);
+            let rt = vals.last().copied();
+            after_method_recv(env, inputs, (id, method, recv_span, span), rt, &args, work);
         }
         Step::FinishCall {
             id,
@@ -105,17 +104,19 @@ pub(crate) fn step_lambda_and_calls(
             arg_meta,
             has_callee_ty,
             span,
-        } => {
-            let state = FinishCallState {
+        } => finish_call(
+            env,
+            inputs,
+            FinishCallState {
                 id,
                 callee,
                 callee_name,
                 arg_meta,
                 has_callee_ty,
                 span,
-            };
-            finish_call(env, inputs, state, vals);
-        }
+            },
+            vals,
+        ),
         other => unrouted_step("step_lambda_and_calls", &other),
     }
 }
@@ -199,12 +200,16 @@ fn enter_lambda(
 fn enter_call(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    id: ExprId,
-    callee: ExprId,
+    site: (ExprId, ExprId, Span),
     args: Vec<CallArg>,
-    span: Span,
     work: &mut Vec<Step>,
+    vals: &mut Vec<TypeId>,
 ) {
+    let (id, callee, span) = site;
+    if crate::intrinsics::is_target_has_intrinsic_callee(inputs.ast, inputs.interner, callee) {
+        record(env, id, env.arena.bool_ty, vals);
+        return;
+    }
     if let Some(Expr::Atom(tag)) = inputs.ast.expr(callee) {
         push_direct_call_steps(id, callee, *tag, &args, None, span, work);
     } else if let Some(struct_def) = resolve_struct_ctor_def(env, inputs, Some(callee)) {

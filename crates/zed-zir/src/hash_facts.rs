@@ -486,6 +486,9 @@ pub fn hash_prim_op(h: &mut Hasher, op: PrimOp, interner: &Interner) {
         PrimOp::RecordWith(sym) => {
             h.write_variant(36, |h| h.write_str(interner.resolve_or_empty(sym)));
         }
+        PrimOp::TargetHasIntrinsic(id) => {
+            h.write_variant(90, |h| h.write_u32(u32::from(id.to_u16())));
+        }
         _ => {}
     }
 }

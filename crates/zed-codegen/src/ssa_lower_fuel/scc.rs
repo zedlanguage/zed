@@ -87,6 +87,7 @@ impl FuelSccPlan {
                 }
             }
         }
+        propagate_tier_variants(zir, &mut effective, &mut scc_of);
         Self { effective, scc_of }
     }
 
@@ -113,6 +114,7 @@ impl FuelSccPlan {
                 effective.insert_if_absent(fid, scc_limit);
             }
         }
+        propagate_tier_variants(zir, &mut effective, &mut scc_of);
         Self { effective, scc_of }
     }
 
@@ -143,6 +145,21 @@ impl FuelSccPlan {
         match (self.scc_of.get(&caller), self.scc_of.get(&callee)) {
             (Some(&a), Some(&b)) => a == b,
             _ => false,
+        }
+    }
+}
+
+fn propagate_tier_variants(
+    zir: &ZirModule,
+    effective: &mut FuelLimits,
+    scc_of: &mut FastHashMap<FuncId, u32>,
+) {
+    for tv in &zir.tier_variants {
+        if let Some(lim) = effective.limit_of(tv.base_func) {
+            let scc_id = scc_of.get(&tv.base_func).copied().unwrap_or(tv.base_func.0);
+            scc_of.entry(tv.base_func).or_insert(scc_id);
+            scc_of.insert(tv.variant_func, scc_id);
+            effective.insert_if_absent(tv.variant_func, lim);
         }
     }
 }

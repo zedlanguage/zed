@@ -162,6 +162,7 @@ pub extern "C" fn zed_aot_rt_anchor(idx: usize) -> usize {
         23 => abi::zed_rt_par_fork_all as *const () as usize,
         24 => abi::zed_rt_par_fork_spec_select as *const () as usize,
         25 => abi::zed_rt_dag_schedule_run as *const () as usize,
+        26 => abi::zed_rt_cpu_features_mask as *const () as usize,
         _ => 0,
     }
 }

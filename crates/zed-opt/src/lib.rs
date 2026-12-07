@@ -30,6 +30,12 @@ mod fold_plan_zir_map;
 pub mod fuse;
 /// Soft-reactive trap-safe RVSDG hoisting pass lifting `InitOnce` and `LoopInvariant` subgraphs (`R9-01c/reactive-engine`).
 pub mod hoist;
+/// Tier-aware auto-vectorization and wrapper unroll/tiling planner over per-tier RVSDGs (`R9-04b`).
+pub mod intrinsic_vec;
+pub use intrinsic_vec::{
+    TierVectorPlan, plan_multi_tier_vectorization, plan_tier_vectorization, simd_target_for_tier,
+    tier_wrapper_tile_and_unroll,
+};
 /// 28-law algebraic RVSDG rewrite engine with `zed-verify` certificate emission.
 pub mod laws;
 /// Newtonian semiring fixpoint acceleration and selective-superior best-first solvers (`R7-02a/cost-extract`).

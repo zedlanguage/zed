@@ -55,6 +55,8 @@ mod infer_local_decl;
 mod infer_step;
 pub mod interp;
 pub mod interval_set;
+/// Fail-closed validation of `@intrinsic` and `@equivalent`-gated target intrinsic queries (`R9-04b`).
+pub mod intrinsics;
 pub mod introspect;
 pub mod join;
 pub mod layout;
@@ -304,6 +306,7 @@ pub fn run_unit_post_checks(
     fix_check::classify_unit_loops(env, inputs, top_decls);
     descent::analyze_unit_termination(env, inputs, top_decls, fuel_exhaust_sym);
     check_unit_overload_coherence(env, inputs);
+    intrinsics::check_unit_intrinsics_into_env(env, inputs, top_decls, env.intrinsic_config);
 }
 
 /// Checks top-level indexed definitions (`arr[i in ...] = ...`) and refreshes
@@ -318,6 +321,13 @@ pub fn check_top_level_indexed_defs_unit(
 ) {
     gen_check::check_top_level_indexed_defs(typed, ast, top_decls, resolved, interner, source);
 }
+pub use intrinsics::{
+    E_INTRINSIC_RESTRICTED, E_INTRINSIC_SIGNATURE_MISMATCH, E_TARGET_QUERY_REQUIRES_EQUIVALENT,
+    IntrinsicCheckConfig, check_unit_intrinsics, check_unit_intrinsics_into_env,
+    decl_has_cryptosafe_annot, extract_decl_intrinsic_annot, is_target_has_intrinsic_callee,
+    is_target_intrinsic_cond_expr, is_target_intrinsics_expr, parse_intrinsic_annot_id,
+    parse_target_has_intrinsic_call,
+};
 pub use order::{
     ChunkByCertificate, ChunkByGrouping, E_UNPROVED_KEY_ORDER, Monotonicity, OrderDir, OrderKeyId,
     OrderRelation, RangeSliceKind, RangeSlicePlan, SeqOrderFact, SeqOrderPlan, SliceByKeyCheck,

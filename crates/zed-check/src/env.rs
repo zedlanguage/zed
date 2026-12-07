@@ -16,6 +16,7 @@ use zed_types::{TypeArena, TypeId};
 
 use crate::block_check::{BlockTable, CheckConfig};
 use crate::effects::EffectTable;
+use crate::intrinsics::IntrinsicCheckConfig;
 use crate::tx::{TrialTx, UndoEntry};
 use crate::ufcs_buckets::{BucketCacheKey, OverloadBuckets};
 pub use crate::{atom_bubble::AtomBubblePolicy, ops_num::type_to_scalar_domain};
@@ -218,6 +219,8 @@ pub struct TypeEnv {
     pub(crate) effects: EffectTable,
     pub(crate) blocks: BlockTable,
     pub(crate) config: CheckConfig,
+    /// Authority settings for `@intrinsic(...)` declaration checking (`R9-04b`).
+    pub intrinsic_config: IntrinsicCheckConfig,
     /// Cycle guard while lowering mutually importing `struct` declarations.
     pub active_structs: FastHashSet<DefId>,
     /// AST type-alias definitions (`DefId -> AstTypeId`) for lazy alias expansion.
@@ -315,6 +318,7 @@ impl TypeEnv {
             effects: EffectTable::default(),
             blocks: BlockTable::default(),
             config: CheckConfig::default(),
+            intrinsic_config: IntrinsicCheckConfig::default(),
             active_structs: FastHashSet::default(),
             type_aliases: FastHashMap::default(),
             type_alias_by_name: FastHashMap::default(),

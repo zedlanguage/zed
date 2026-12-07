@@ -22,6 +22,7 @@ pub mod fact_wave;
 pub mod grammar_mix;
 pub mod interleave;
 pub mod interval_set_pe;
+pub mod intrinsics_stage;
 pub mod memo;
 pub mod mix;
 pub mod pe_barrier;
@@ -90,6 +91,11 @@ pub use interleave::{
     query_staged_callable_residual,
 };
 pub use interval_set_pe::fold_static_interval_sets;
+pub use intrinsics_stage::{
+    IntrinsicStageReport, compile_parsed_unit_interleaved,
+    compile_unit_interleaved_with_intrinsics, stage_intrinsics_multi_tier,
+    stage_intrinsics_single_target, tier_lowers_intrinsic_natively,
+};
 pub use memo::{
     CacheInsertRequest, CachedResidual, DOM_MIX_CACHE_STATE, DOM_MIX_L1_KEY, MixCacheTelemetry,
     MixL1Key, MixResidualCache,
@@ -101,7 +107,7 @@ pub use mix::{
     verify_mix_equivalence, verify_source_rewrite_equivalence,
 };
 pub use pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome, ScheduleMetrics};
-pub use pipeline::{compile_parsed_unit_interleaved, compile_unit_interleaved};
+pub use pipeline::compile_unit_interleaved;
 pub use rec_effects::{
     CompiledRecEffect, PublishedEndingVerdict, PublishedEulerKind, PublishedEulerOp,
     RecEffectsTable, StagedRecEffects, VerifiedSccEffects, compile_and_publish_rec_effects,

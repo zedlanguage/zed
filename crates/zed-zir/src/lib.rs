@@ -59,6 +59,10 @@ mod hash_region;
 /// Canonical static interval-set ZIR descriptors and 5-tier adaptive lowering classifier.
 pub mod interval_set;
 mod interval_set_ops;
+/// Canonical `@intrinsic` registry and CPU ISA feature bitmasks (`R9-04b`).
+pub mod intrinsics;
+/// Multi-target `--cpu-tiers` specs and ZIR intrinsic side-table helpers (`R9-04b`).
+pub mod intrinsics_tiers;
 /// Compact `Copy` handles and flat-arena RVSDG IR types.
 pub mod ir;
 mod ir_ops;
@@ -233,6 +237,10 @@ pub use interval_set::{
     decode_test_interval_set_value, emit_test_interval_set, is_interval_set_make_marker,
     is_interval_set_make_value, is_interval_set_spec_bytes, normalize_zir_intervals,
     zir_intervals_diff, zir_intervals_intersect, zir_intervals_union,
+};
+pub use intrinsics::{IntrinsicCategory, IntrinsicId, IntrinsicSig, IntrinsicTy, cpu_feat};
+pub use intrinsics_tiers::{
+    CpuTierSpec, IntrinsicTag, TargetArch, TierVariantEntry, required_feature_mask,
 };
 pub use ir::{
     ApplyTarget, ConstId, ConstVal, ElseArm, ForkMode, FuncDef, FuncId, IdSpan, JoinMode, Node,

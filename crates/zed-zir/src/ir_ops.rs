@@ -3,6 +3,7 @@
 use zed_intern::SymId;
 use zed_num::{CanonF32, CanonF64, Int, Rat};
 
+use crate::intrinsics::IntrinsicId;
 use crate::ir::{ConstId, FuncId, IdSpan, RegionId};
 pub use crate::par_bool::ParBoolOp;
 pub use crate::par_fork::{ForkMode, JoinMode};
@@ -246,6 +247,9 @@ pub enum PrimOp {
     /// borrowing `hole_cell` and transferring one owned reference of `child_val` into the unfilled
     /// `Unit` slot (`design/05-01 §2.4.3`).
     WriteHoleSlot,
+    /// Stage-time / startup-feature-mask query `target::has_intrinsic("<id>") -> bool`
+    /// (`design/05-04 §5b.5`, `R9-04b/target-intrinsics-rust`).
+    TargetHasIntrinsic(IntrinsicId),
 }
 
 impl PrimOp {
@@ -256,6 +260,7 @@ impl PrimOp {
             return PrimArity::Exact(2);
         }
         match self {
+            Self::TargetHasIntrinsic(_) => PrimArity::Exact(0),
             Self::Neg
             | Self::Abs
             | Self::Not

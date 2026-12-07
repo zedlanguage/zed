@@ -192,6 +192,7 @@ fn compute_reachability(
     let mut func_queue: Vec<FuncId> = Vec::new();
     seed_root_funcs(module, roots, &mut reach, &mut func_queue)?;
     let patch_callees = build_region_patch_callees(module)?;
+    let tier_callees = build_tier_variant_callees(module)?;
 
     let mut region_stack: Vec<RegionId> = Vec::new();
     while let Some(fid) = func_queue.pop() {
@@ -199,6 +200,11 @@ fn compute_reachability(
             func: fid,
             count: f_count,
         })?;
+        if let Some(variants) = tier_callees.get(fid.index()) {
+            for &vfid in variants {
+                enqueue_func(vfid, f_count, &mut reach, &mut func_queue)?;
+            }
+        }
         region_stack.push(fdef.body);
         walk_region_worklist(
             module,
@@ -280,6 +286,30 @@ fn enqueue_func(
         func_queue.push(fid);
     }
     Ok(())
+}
+
+fn build_tier_variant_callees(module: &ZirModule) -> Result<Vec<Vec<FuncId>>, ZirError> {
+    if module.tier_variants.is_empty() {
+        return Ok(Vec::new());
+    }
+    let f_count = module.funcs.len();
+    let mut by_base = vec![Vec::new(); f_count];
+    for tv in &module.tier_variants {
+        if tv.base_func.index() >= f_count {
+            return Err(ZirError::FuncOutOfBounds {
+                func: tv.base_func,
+                count: f_count,
+            });
+        }
+        if tv.variant_func.index() >= f_count {
+            return Err(ZirError::FuncOutOfBounds {
+                func: tv.variant_func,
+                count: f_count,
+            });
+        }
+        by_base[tv.base_func.index()].push(tv.variant_func);
+    }
+    Ok(by_base)
 }
 
 fn build_region_patch_callees(module: &ZirModule) -> Result<Vec<Vec<FuncId>>, ZirError> {

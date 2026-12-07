@@ -73,6 +73,7 @@ pub(super) fn remap_metadata_and_plans(
     shaken.theta_plans = module.theta_plans.clone();
     shaken.frame_plans = module.frame_plans.clone();
     shaken.stream_plans = module.stream_plans.clone();
+    crate::intrinsics_tiers::remap_intrinsics_metadata(module, &maps.funcs, shaken);
     Ok(())
 }
 

@@ -239,6 +239,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         verify_pins: false,
         remarks: None,
         deny_warnings: false,
+        cpu_tiers: None,
     });
     let Err(blocked_err) = blocked_res else {
         return Err(anyhow!("expected TargetBlocker error for --target gpu"));
@@ -258,6 +259,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         verify_pins: false,
         remarks: None,
         deny_warnings: false,
+        cpu_tiers: None,
     })?;
     assert!(cpu_ok.contains("built "));
 

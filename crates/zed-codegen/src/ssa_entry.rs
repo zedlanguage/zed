@@ -44,11 +44,17 @@ pub struct FuncMeta {
 pub(crate) fn declare_top_funcs<M: Module>(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
+    rest_funcs: &zed_hash::FastHashMap<zed_zir::FuncId, ClifFuncId>,
     clif: &mut M,
 ) -> Result<DenseMap<zed_zir::FuncId, FuncMeta>, CodegenError> {
     let mut funcs = DenseMap::with_capacity(zir.funcs.len());
     let wrap_sig = entry_wrapper_sig(clif);
+    let live_funcs =
+        crate::intrinsics_emit::compute_live_top_funcs(zir, opt, rest_funcs, clif.isa());
     for (fid, fdef) in zir.funcs.iter_enumerated() {
+        if !live_funcs[fid.0 as usize] {
+            continue;
+        }
         let sig = func_specialized_sig(zir, opt, clif, fdef.body);
         let clif_id = clif.declare_function(&format!("zed_fn_{}", fid.0), Linkage::Local, &sig)?;
         let wrapper_id =

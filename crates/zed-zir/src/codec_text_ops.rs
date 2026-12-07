@@ -385,6 +385,10 @@ fn write_prim_op(out: &mut String, op: PrimOp, interner: &Interner) {
             out.push_str("record-with ");
             write_escaped_str(out, interner.resolve_or_empty(sym));
         }
+        PrimOp::TargetHasIntrinsic(id) => {
+            out.push_str("target-has-intrinsic ");
+            write_escaped_str(out, id.canonical_name());
+        }
         _ => {}
     }
 }
