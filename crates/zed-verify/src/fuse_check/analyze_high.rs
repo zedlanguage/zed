@@ -1,10 +1,10 @@
 //! High-ZIR morphism and scan combinator analyzer (`Reindex`, `Discard`,
 //! `Group`, `PrefixScan`) backing [`super::analyze`].
 
-use zed_zir::{EdgeFact, NodeId, PrimOp, RegionId, ValueId, ZirModule, ZirRemapOp};
+use zed_zir::{EdgeFact, NodeId, PrimOp, RegionId, ValueId, ZirModule, ZirRemapOp, ZirType};
 
 use super::analyze::{HighNode, HighOp};
-use super::guards::{is_pure_total_lambda_val, lambda_arity, value_non_atom_pure};
+use super::guards::{is_pure_total_lambda_val, lambda_arity, lambda_body_of, value_non_atom_pure};
 use super::guards_algebra::check_prefix_scan_sound;
 use super::index::{VerifyIndex, node_ins, node_outs};
 use super::{FuseCheckContext, FuseCheckError};
@@ -120,13 +120,19 @@ fn analyze_high_discard(
     let Some((arity, res_c)) = lambda_arity(module, idx, ins[1]) else {
         return Err(replay_err(step_idx, "Discard predicate is not a lambda"));
     };
+    let body_is_bool = lambda_body_of(module, idx, ins[1])
+        .and_then(|b| module.regions.get(b))
+        .and_then(|r| r.results.first().copied())
+        .and_then(|v| module.edge_fact(v))
+        .is_some_and(|f| matches!(f.ty, ZirType::Bool));
     if res_c != 1
         || !(arity == 1 || arity == 2)
         || !lambda_pure_non_failing(module, idx, ins[1], arity)
+        || !body_is_bool
     {
         return Err(replay_err(
             step_idx,
-            "Discard predicate is not a pure total 1/2-arg lambda",
+            "Discard predicate is not a pure total bool 1/2-arg lambda",
         ));
     }
     Ok(HighOp::Discard {

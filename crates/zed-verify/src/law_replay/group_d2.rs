@@ -12,7 +12,7 @@ use zed_zir::{
 
 use super::clone::{clone_region_tree, is_key_only_binary_pred};
 use super::guards::{
-    POLICY_DROP, POLICY_KEEP, decode_join3_flags, is_pure_total_lambda_val, lambda_arity,
+    POLICY_DROP, POLICY_KEEP, decode_join3_flags, is_bool_selector_lambda, lambda_arity,
 };
 use super::index::{EmitSite, ReplayBatch, ReplayIndex, collect_prim_nodes, node_span};
 use super::monoid::{check_port_commutation, const_i64, port_const_int_key};
@@ -198,9 +198,9 @@ fn match_pushdown(
     rid: RegionId,
     n_disc: NodeId,
 ) -> Option<PushdownMatch> {
-    let d_in = module.node_inputs(n_disc)?.to_vec();
-    let d_out = module.node_outputs(n_disc)?.to_vec();
-    if d_in.len() != 2 || d_out.len() != 1 || !is_pure_total_lambda_val(module, idx, d_in[1]) {
+    let d_in = module.node_inputs(n_disc).unwrap_or(&[]).to_vec();
+    let d_out = module.node_outputs(n_disc).unwrap_or(&[]).to_vec();
+    if d_in.len() != 2 || d_out.len() != 1 || !is_bool_selector_lambda(module, idx, d_in[1]) {
         return None;
     }
     let d_info = idx.remap_of(module, n_disc)?.clone();

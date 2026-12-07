@@ -53,7 +53,7 @@ fn fam_of(pairs: Vec<(Value, Value)>) -> Value {
 #[test]
 fn rekey_reindex_map_where_inverse_image_zir_and_kernel_parity() -> TestRes {
     let src = r#"
-@bijective
+@injective
 encode(k: int) -> int = k * 3 + 1;
 
 test_rekey_affine() -> int = {
@@ -183,14 +183,11 @@ main() -> int = {
 #[test]
 fn unique_field_transactional_collision_and_set_inverse_and_where_narrowing() -> TestRes {
     let src = r#"
-@unique(id)
 @unique(email, #transactional)
 struct User {
     id: int,
     email: String,
 }
-
-rekey_by_id(users: Set(User)) -> Map(int, User) = users.rekey(u -> u.id);
 
 rekey_by_email(users: Set(User)) -> Map(String, User) | #collision =
     users.rekey(u -> u.email);
@@ -214,6 +211,24 @@ top_down_filter(nested: Map(int, Map(int, int | #err))) -> Map(int, Map(int, int
         !typed.has_errors(),
         "unexpected type errors: {:?}",
         typed.diags.as_slice()
+    );
+
+    // Bare non-transactional `@unique(id)` on a multi-field struct must be refused (cannot omit `#collision`).
+    let bare_uniq = r#"
+@unique(id)
+struct User { id: int, email: String }
+bad_rekey(users: Set(User)) -> Map(int, User) = users.rekey(u -> u.id);
+"#;
+    let (_, r_bare, t_bare) = check_module_source(FileId(0), bare_uniq, &mut interner);
+    assert!(r_bare.errors.is_empty());
+    assert!(
+        t_bare
+            .diags
+            .as_slice()
+            .iter()
+            .any(|d| d.code == E_REMAP_UNPROVED_INJECTIVE),
+        "bare @unique must emit E_REMAP_UNPROVED_INJECTIVE: {:?}",
+        t_bare.diags.as_slice()
     );
 
     // Also verify `v is int` positive narrowing on `Map(int, int | String)`.

@@ -12,7 +12,9 @@ use zed_types::{TypeId, TypeNode, unfold_head, without_atoms};
 use crate::env::TypeEnv;
 use crate::gen_check::boundary_expr::extract_const_range_interval;
 use crate::gen_check::checkpoint::{check_break_checkpoint_acyclicity, compute_break_checkpoints};
-use crate::gen_check::disjoint_ast::{E_GEN_NON_INJECTIVE_MUT_KEY, find_non_injective_mut_calls};
+use crate::gen_check::disjoint_ast::{
+    E_GEN_NON_INJECTIVE_MUT_KEY, MASKED_KEY_DEF, MASKED_KEY_SYM, find_non_injective_mut_calls,
+};
 use crate::gen_check::flow::analyze_loop_flow;
 use crate::gen_check::loop_check::{check_loop_guards, validate_guard_bool};
 use crate::gen_check::presburger::{ClosedFormLen, StepCountKind, StepCountPlan};
@@ -130,13 +132,18 @@ fn bind_for_gen_vars(
             .filter(|&(lo, hi)| lo <= hi)
             .map(|(lo, hi)| env.arena.int_interval(Interval::from_i64(lo, hi)));
         for (b, &bty) in g.binders.iter().zip(&slot_tys) {
-            if let BindTarget::Name(sym) = *b {
-                let def_id = env.binder_def(sym, g.span);
-                let eff_ty = const_range_ty.unwrap_or(bty);
-                bound_keys.push((sym, def_id, eff_ty));
-                if let Some(d) = def_id {
-                    env.set_def_type(d, bty);
-                    env.bind_scope_sym(sym, d);
+            let eff_ty = const_range_ty.unwrap_or(bty);
+            match *b {
+                BindTarget::Name(sym) => {
+                    let def_id = env.binder_def(sym, g.span);
+                    bound_keys.push((sym, def_id, eff_ty));
+                    if let Some(d) = def_id {
+                        env.set_def_type(d, bty);
+                        env.bind_scope_sym(sym, d);
+                    }
+                }
+                BindTarget::Wild => {
+                    bound_keys.push((MASKED_KEY_SYM, Some(MASKED_KEY_DEF), eff_ty));
                 }
             }
         }

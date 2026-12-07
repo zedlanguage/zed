@@ -12,8 +12,8 @@ use super::clone::{is_key_only_binary_pred, node_span, set_region_results};
 use super::group_a1::collect_prim_nodes;
 use super::group_a3::emit_composed_unary_lambda;
 use super::guards::{
-    debug_filter_allows, is_pure_total_lambda_val, is_pure_total_region, lambda_arity,
-    lambda_body_of, region_cannot_fail,
+    debug_filter_allows, is_bool_selector_lambda, is_pure_total_lambda_val, is_pure_total_region,
+    lambda_arity, lambda_body_of, region_cannot_fail,
 };
 use super::index::{ModuleIndex, RewriteBatch};
 use super::{LawConfig, LawWitnessDetail};
@@ -90,7 +90,7 @@ fn try_commute_discard_reindex(
     let d_in = module.node_inputs(n_disc).unwrap_or(&[]).to_vec();
     let d_out = module.node_outputs(n_disc).unwrap_or(&[]).to_vec();
     let Some((n_reidx, r_info, d_info)) =
-        (d_in.len() == 2 && d_out.len() == 1 && is_pure_total_lambda_val(module, idx, d_in[1]))
+        (d_in.len() == 2 && d_out.len() == 1 && is_bool_selector_lambda(module, idx, d_in[1]))
             .then(|| {
                 let nr = idx.producer(d_in[0])?;
                 Some((
@@ -302,8 +302,8 @@ fn match_discard_pair(
         && !info2.may_collide
         && info1.op == info2.op
         && info1.empty_level_policy == info2.empty_level_policy
-        && is_pure_total_lambda_val(module, idx, in1[1])
-        && is_pure_total_lambda_val(module, idx, q_fn)
+        && is_bool_selector_lambda(module, idx, in1[1])
+        && is_bool_selector_lambda(module, idx, q_fn)
         && debug_filter_allows(AlgebraLawId::DiscardIdentityFusion, &[sp1, sp2], config);
     ok.then_some((n1, in1, info2, arity, sp1))
 }

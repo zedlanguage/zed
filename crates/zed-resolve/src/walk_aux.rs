@@ -63,6 +63,9 @@ impl WalkCtx<'_> {
             }
             Type::Arrow { params, ret, .. } => {
                 work.push(Work::Type(*ret));
+                if let Some(upper) = self.arena.arrow_domain_upper(id) {
+                    work.push(Work::Type(upper));
+                }
                 for p in params.iter().rev() {
                     work.push(Work::Type(p.ty));
                 }

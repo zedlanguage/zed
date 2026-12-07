@@ -379,7 +379,7 @@ fn bare_theta_commuted_step_right_acc_map_scatter_and_map_source() -> TestResult
             &[disc, glam],
             EdgeFact::typed(ZirType::Map(
                 Box::new(ZirType::Str),
-                Box::new(ZirType::Array(Box::new(ZirType::Int))),
+                Box::new(ZirType::Map(Box::new(ZirType::Str), Box::new(ZirType::Int))),
             )),
             sp(),
         )?;

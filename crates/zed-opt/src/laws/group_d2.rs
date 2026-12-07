@@ -13,7 +13,7 @@ use zed_zir::{
 use super::clone::{clone_region_tree, is_key_only_binary_pred, node_span};
 use super::group_a1::collect_prim_nodes;
 use super::group_b2::const_i64;
-use super::guards::{debug_filter_allows, is_pure_total_lambda_val, lambda_arity};
+use super::guards::{debug_filter_allows, is_bool_selector_lambda, lambda_arity};
 use super::index::{ModuleIndex, RewriteBatch};
 use super::linear::{POLICY_DROP, POLICY_KEEP, decode_join3_flags};
 use super::{LawConfig, LawWitnessDetail};
@@ -47,7 +47,7 @@ fn try_pushdown_one(
     let d_in = module.node_inputs(n_disc).unwrap_or(&[]).to_vec();
     let d_out = module.node_outputs(n_disc).unwrap_or(&[]).to_vec();
     let Some((d_info, n_join, j_in, left_semi, sp_d, sp_j)) =
-        (d_in.len() == 2 && d_out.len() == 1 && is_pure_total_lambda_val(module, idx, d_in[1]))
+        (d_in.len() == 2 && d_out.len() == 1 && is_bool_selector_lambda(module, idx, d_in[1]))
             .then(|| {
                 let d_info = idx.remap_of(module, n_disc)?.clone();
                 let n_join = idx.producer(d_in[0])?;

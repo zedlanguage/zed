@@ -16,6 +16,31 @@ mod range;
 
 pub(crate) use self::range::{RangeSpec, lower_range_refinement, seed_const_bind_defs};
 
+/// Validates and lowers a bounded morphism arrow `L .. U -> R` into
+/// `TypeNode::Morphism { guarantee: L, permission: U, val: R, finite: false }`.
+pub(crate) fn lower_bounded_arrow(
+    env: &mut crate::env::TypeEnv,
+    interner: &Interner,
+    lower: TypeId,
+    upper: TypeId,
+    ret: TypeId,
+    span: zed_span::Span,
+) -> TypeId {
+    if upper != env.arena.any {
+        crate::coll_ops::check_annotation_key_type(env, interner, upper, span);
+    }
+    if zed_types::is_subtype(&env.arena, lower, upper).unwrap_or(false) {
+        env.arena.bounded_morphism(lower, upper, ret, false)
+    } else {
+        env.push_diag(zed_diag::DiagDoc::error(
+            crate::diag::E_INVALID_RANGE,
+            span,
+            "bounded morphism lower domain bound must be a subtype of upper domain bound",
+        ));
+        env.arena.never
+    }
+}
+
 /// Evaluates a constant integer literal expression (including unary `-`).
 #[must_use]
 pub fn eval_const_int(ast: &AstArena, interner: &Interner, mut id: ExprId) -> Option<Int> {

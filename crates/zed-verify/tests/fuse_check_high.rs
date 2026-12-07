@@ -50,7 +50,7 @@ fn f_map_int_u() -> EdgeFact {
 fn f_map_grp() -> EdgeFact {
     EdgeFact::typed(ZirType::Map(
         Box::new(ZirType::Int),
-        Box::new(ZirType::Array(Box::new(ZirType::Int))),
+        Box::new(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int))),
     ))
 }
 fn f_map_grp_u() -> EdgeFact {
@@ -500,10 +500,10 @@ fn verifies_high_zir_reindex_discard_group_and_prefix_scan() -> TestResult {
             RegionKind::ElseHandler,
             &[ParamSpec::new(EdgeFact::default())],
         )?;
-        let (_, eb_arr) = a.emit_prim(def_h, PrimOp::ArrayMake, &[], f_arr_int(), sp())?;
-        a.set_region_results(def_h, &[eb_arr])?;
-        let (_, bkt) = a.emit_else_handle(tb, el_b, &[], Some(def_h), &[], &[f_arr_int()], sp())?;
-        let (_, nbkt) = a.emit_prim(tb, PrimOp::ArrayPush, &[bkt[0], el], f_arr_int(), sp())?;
+        let (_, eb_map) = a.emit_prim(def_h, PrimOp::MapMake, &[], f_map_int(), sp())?;
+        a.set_region_results(def_h, &[eb_map])?;
+        let (_, bkt) = a.emit_else_handle(tb, el_b, &[], Some(def_h), &[], &[f_map_int()], sp())?;
+        let (_, nbkt) = a.emit_prim(tb, PrimOp::MapSet, &[bkt[0], tp[0], el], f_map_int(), sp())?;
         let (_, nm) = a.emit_prim(tb, PrimOp::MapSet, &[tp[1], gk, nbkt], f_map_grp_u(), sp())?;
         let (_, one) = a.emit_const(tb, ConstVal::Int(Int::one()), f_int(), sp())?;
         let (_, ni) = a.emit_prim(tb, PrimOp::Add, &[tp[0], one], f_int(), sp())?;

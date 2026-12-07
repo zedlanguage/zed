@@ -10,8 +10,8 @@ use zed_zir::{
 use super::clone::is_key_only_binary_pred;
 use super::group_a1::{emit_composed_key_only_pred, emit_composed_unary_lambda};
 use super::guards::{
-    is_pure_total_lambda_val, is_pure_total_node, is_pure_total_region, lambda_arity,
-    lambda_body_of, region_cannot_fail,
+    is_bool_selector_lambda, is_pure_total_lambda_val, is_pure_total_node, is_pure_total_region,
+    lambda_arity, lambda_body_of, region_cannot_fail,
 };
 use super::index::{
     EmitSite, ReplayBatch, ReplayIndex, collect_prim_nodes, node_span, set_region_results,
@@ -148,9 +148,9 @@ fn match_discard_reindex(
     rid: RegionId,
     n_disc: NodeId,
 ) -> Option<CommuteMatch> {
-    let d_in = module.node_inputs(n_disc)?.to_vec();
-    let d_out = module.node_outputs(n_disc)?.to_vec();
-    if d_in.len() != 2 || d_out.len() != 1 || !is_pure_total_lambda_val(module, idx, d_in[1]) {
+    let d_in = module.node_inputs(n_disc).unwrap_or(&[]).to_vec();
+    let d_out = module.node_outputs(n_disc).unwrap_or(&[]).to_vec();
+    if d_in.len() != 2 || d_out.len() != 1 || !is_bool_selector_lambda(module, idx, d_in[1]) {
         return None;
     }
     let n_reidx = idx.producer(d_in[0])?;
@@ -322,8 +322,8 @@ fn match_discard_pair(
         && !info2.may_collide
         && info1.op == info2.op
         && info1.empty_level_policy == info2.empty_level_policy
-        && is_pure_total_lambda_val(module, idx, in1[1])
-        && is_pure_total_lambda_val(module, idx, q_fn);
+        && is_bool_selector_lambda(module, idx, in1[1])
+        && is_bool_selector_lambda(module, idx, q_fn);
     ok.then(|| DiscardPairMatch {
         n1,
         in1,

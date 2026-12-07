@@ -16,6 +16,7 @@ use zed_syntax::ast::{
 
 use crate::export_hash_gen::{
     push_ref_for, push_ref_indexed_def, push_ref_initial, push_ref_loop, push_ref_push,
+    push_ref_type_side_tables,
 };
 use crate::export_hash_ty::AlphaScope;
 
@@ -74,6 +75,7 @@ pub(crate) fn collect_decl_referenced_syms(
             }
             RefWork::Type(id) => {
                 if let Some(t) = arena.ty(id) {
+                    push_ref_type_side_tables(arena, id, &alpha, out, &mut work);
                     push_ref_type(t, out, &mut work);
                 }
             }

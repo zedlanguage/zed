@@ -25,7 +25,7 @@ type TestRes = Result<(), Box<dyn Error>>;
 #[test]
 fn a3_11_closed_displays_ctors_width_subtyping_and_surface_set_user() -> TestRes {
     let src = r#"
-@unique(id)
+@unique(id, #transactional)
 struct User {
     id: int,
     email: Utf8String,
@@ -43,7 +43,7 @@ struct ColoredPoint {
 
 sum_point(p: Point) -> int = p.x + p.y;
 
-rekey_users(users: Set(User)) -> Map(int, User) = users.rekey(u -> u.id);
+rekey_users(users: Set(User)) -> Map(int, User) | #collision = users.rekey(u -> u.id);
 
 sort_points(ps: [Point]) -> [Point] = ps.sortBy(p -> p.x);
 
@@ -57,7 +57,7 @@ main() -> (int, int, int, int, int) = {
     local eq_cp = if cp == ColoredPoint(x: 3, y: 4, color: #blue) { 1 } else { 0 };
     local u = User(id: 7, email: "a@b.c");
     local us = Set(u);
-    local by_id = rekey_users(us);
+    local by_id = rekey_users(us) else #collision -> Map();
     local found_id = (by_id[7] else #notFound -> u).id;
     local sorted = sort_points([Point(x: 5, y: 0), p1]);
     local first_x = (sorted[0] else #outOfBounds -> p1).x;

@@ -31,6 +31,14 @@ pub fn prune_uniform_excused_resolve_errors(
     interner: &Interner,
     resolved: &mut ResolvedUnit,
 ) {
+    if !typed.resolved_builtin_spans.is_empty() {
+        resolved.errors.retain(|err| match err {
+            ResolveError::UnresolvedName { span, .. } => {
+                !typed.resolved_builtin_spans.contains(span)
+            }
+            _ => true,
+        });
+    }
     if typed.blocks.block_forms.is_empty()
         || !resolved
             .errors

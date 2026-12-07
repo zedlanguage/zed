@@ -91,9 +91,15 @@ fn analyze_high_discard(
         return None;
     }
     let (arity, res_c) = lambda_arity(module, idx, ins[1])?;
+    let body_is_bool = lambda_body_of(module, idx, ins[1])
+        .and_then(|b| module.regions.get(b))
+        .and_then(|r| r.results.first().copied())
+        .and_then(|v| module.edge_fact(v))
+        .is_some_and(|f| matches!(f.ty, ZirType::Bool));
     if res_c != 1
         || !(arity == 1 || arity == 2)
         || !lambda_pure_non_failing(module, idx, ins[1], arity)
+        || !body_is_bool
     {
         return None;
     }

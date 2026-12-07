@@ -44,10 +44,10 @@ fn f_arr_f64() -> EdgeFact {
 fn f_map_int() -> EdgeFact {
     EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)))
 }
-fn f_map_arr() -> EdgeFact {
+fn f_map_map() -> EdgeFact {
     EdgeFact::typed(ZirType::Map(
         Box::new(ZirType::Int),
-        Box::new(ZirType::Array(Box::new(ZirType::Int))),
+        Box::new(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int))),
     ))
 }
 
@@ -377,7 +377,7 @@ fn high_zir_group_range_source_and_scalar_scan_fusion() -> TestResult {
             }),
             sp(),
         )?;
-        let (gn, grp) = b.emit_prim(rid, PrimOp::Group, &[r_out, k_lam], f_map_arr(), sp())?;
+        let (gn, grp) = b.emit_prim(rid, PrimOp::Group, &[r_out, k_lam], f_map_map(), sp())?;
         b.set_region_results(rid, &[grp])?;
         let mut m = b.finish();
         m.remaps.push(NodeRemapInfo {

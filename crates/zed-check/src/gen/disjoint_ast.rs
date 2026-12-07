@@ -18,6 +18,7 @@ use crate::gen_check::disjoint::{ExclusiveArm, PiecewiseDomain};
 pub use self::disjoint_mut::{
     E_GEN_NON_INJECTIVE_MUT_KEY, NonInjectiveMutViolation, find_non_injective_mut_calls,
 };
+pub(crate) use self::disjoint_mut::{MASKED_KEY_DEF, MASKED_KEY_SYM};
 
 /// Extracts a [`PiecewiseDomain`] from a single [`IndexKey`] (interval, residue,
 /// symbolic split `0..<warm` / `warm..<n`, or arbitrary).

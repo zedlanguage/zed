@@ -142,9 +142,15 @@ fn emit_krekey(
     } else {
         (None, None)
     };
+    let (reindex_src, src_sym) = if plan.may_collide {
+        let s = ctx.fresh_sym();
+        (ctx.arena.alloc_spanned(Term::Var(s), span), Some(s))
+    } else {
+        (source, None)
+    };
     let mut body = ctx.arena.alloc_spanned(
         Term::Reindex {
-            source,
+            source: reindex_src,
             key_var,
             val_var: Some(val_var),
             new_key,
@@ -153,6 +159,9 @@ fn emit_krekey(
         },
         span,
     );
+    if let Some(s) = src_sym {
+        body = wrap_may_collide_check(ctx, source, s, kf_sym, key_two_arg, body, span);
+    }
     if let Some((vf_sym, vf_term)) = vf_bind {
         body = guard_atom_operand(ctx, vf_sym, body, span);
         body = ctx.arena.alloc_spanned(
@@ -170,6 +179,58 @@ fn emit_krekey(
             name: kf_sym,
             value: kf_term,
             body,
+        },
+        span,
+    )
+}
+
+fn wrap_may_collide_check(
+    ctx: &mut KernelLowerer<'_>,
+    source: TermId,
+    src_sym: SymId,
+    kf_sym: SymId,
+    key_two_arg: bool,
+    reindex_body: TermId,
+    span: Span,
+) -> TermId {
+    let ck = ctx.fresh_sym();
+    let cv = ctx.fresh_sym();
+    let check_src = ctx.arena.alloc_spanned(Term::Var(src_sym), span);
+    let check_nk = ctx.arena.alloc_spanned(Term::Var(ck), span);
+    let check_nv = make_closure_call(ctx, kf_sym, ck, cv, key_two_arg, true, span);
+    let key_map = ctx.arena.alloc_spanned(
+        Term::Reindex {
+            source: check_src,
+            key_var: ck,
+            val_var: Some(cv),
+            new_key: check_nk,
+            new_val: Some(check_nv),
+            witness: ReindexWitness::Identity,
+        },
+        span,
+    );
+    let inv = ctx.arena.alloc_spanned(
+        Term::Prim {
+            prim: Prim::MapInverse,
+            args: vec![key_map],
+        },
+        span,
+    );
+    let inv_sym = ctx.fresh_sym();
+    let guarded = guard_atom_operand(ctx, inv_sym, reindex_body, span);
+    let with_inv = ctx.arena.alloc_spanned(
+        Term::Let {
+            name: inv_sym,
+            value: inv,
+            body: guarded,
+        },
+        span,
+    );
+    ctx.arena.alloc_spanned(
+        Term::Let {
+            name: src_sym,
+            value: source,
+            body: with_inv,
         },
         span,
     )

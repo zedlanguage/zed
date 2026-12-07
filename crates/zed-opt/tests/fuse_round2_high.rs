@@ -57,10 +57,10 @@ fn f_map_int() -> EdgeFact {
 fn f_map_str_int() -> EdgeFact {
     EdgeFact::typed(ZirType::Map(Box::new(ZirType::Str), Box::new(ZirType::Int)))
 }
-fn f_map_arr() -> EdgeFact {
+fn f_map_map() -> EdgeFact {
     EdgeFact::typed(ZirType::Map(
         Box::new(ZirType::Int),
-        Box::new(ZirType::Array(Box::new(ZirType::Int))),
+        Box::new(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int))),
     ))
 }
 
@@ -493,7 +493,7 @@ fn audit_f7_scan_associativity_flags_reindex_order_and_discard() -> TestResult {
             }
             "group" => {
                 let gfn = emit_unary_int_lambda(&mut b, rid, PrimOp::Mod, 2)?;
-                let (gn, g) = b.emit_prim(rid, PrimOp::Group, &[reidx, gfn], f_map_arr(), sp())?;
+                let (gn, g) = b.emit_prim(rid, PrimOp::Group, &[reidx, gfn], f_map_map(), sp())?;
                 extra_remap = Some((gn, ZirRemapOp::Group));
                 g
             }

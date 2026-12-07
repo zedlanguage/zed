@@ -71,7 +71,7 @@ fn f_map_int() -> EdgeFact {
 fn f_map_grp_u() -> EdgeFact {
     let mut f = EdgeFact::typed(ZirType::Map(
         Box::new(ZirType::Int),
-        Box::new(ZirType::Array(Box::new(ZirType::Int))),
+        Box::new(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int))),
     ));
     f.alias = AliasClass::Unique;
     f
@@ -427,10 +427,10 @@ fn verifies_map_source_high_discard_producer_to_2arg_group_and_range_to_reindex_
             RegionKind::ElseHandler,
             &[ParamSpec::new(EdgeFact::default())],
         )?;
-        let (_, ea) = a.emit_prim(def_h, PrimOp::ArrayMake, &[], f_arr_int(), sp())?;
+        let (_, ea) = a.emit_prim(def_h, PrimOp::MapMake, &[], f_map_int(), sp())?;
         a.set_region_results(def_h, &[ea])?;
-        let (_, bkt) = a.emit_else_handle(kb, el_b, &[], Some(def_h), &[], &[f_arr_int()], sp())?;
-        let (_, nbkt) = a.emit_prim(kb, PrimOp::ArrayPush, &[bkt[0], cv], f_arr_int(), sp())?;
+        let (_, bkt) = a.emit_else_handle(kb, el_b, &[], Some(def_h), &[], &[f_map_int()], sp())?;
+        let (_, nbkt) = a.emit_prim(kb, PrimOp::MapSet, &[bkt[0], ck, cv], f_map_int(), sp())?;
         let (_, nm) = a.emit_prim(kb, PrimOp::MapSet, &[tp[1], gk, nbkt], f_map_grp_u(), sp())?;
         a.set_region_results(kb, &[nm])?;
         let (_, upd) = a.emit_gamma(tb, keep, &[], &[sb, kb], &[f_map_grp_u()], sp())?;

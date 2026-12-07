@@ -46,10 +46,10 @@ fn f_rng_int() -> EdgeFact {
 fn f_map_int() -> EdgeFact {
     EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)))
 }
-fn f_map_arr() -> EdgeFact {
+fn f_map_map() -> EdgeFact {
     EdgeFact::typed(ZirType::Map(
         Box::new(ZirType::Int),
-        Box::new(ZirType::Array(Box::new(ZirType::Int))),
+        Box::new(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int))),
     ))
 }
 
@@ -419,8 +419,9 @@ fn round3_b_c_filter_and_flat_map_key_validity_guards() -> TestResult {
         assert_eq!(res.plans[0].builder, BuilderKind::Appender);
     }
 
-    // (c) FlatMap -> HighDiscard(Map) / HighReindex / HighGroup(2-arg) REFUSED;
-    //     FlatMap -> HighGroup(1-arg) and FlatMap -> PrefixScan FUSE!
+    // (c) FlatMap -> HighDiscard(Map) / HighReindex / HighGroup(1-arg or 2-arg) REFUSED
+    //     (Group preserves original source keys in nested Map(K2, Map(K1, V)) buckets);
+    //     FlatMap -> PrefixScan FUSES!
     let id_cert = make_cert(
         &interner,
         ZirCatalogEntry::Identity,
@@ -430,7 +431,7 @@ fn round3_b_c_filter_and_flat_map_key_validity_guards() -> TestResult {
         ("disc_map", 0usize),
         ("reindex", 0usize),
         ("group_2", 0usize),
-        ("group_1", 1usize),
+        ("group_1", 0usize),
         ("scan", 1usize),
     ] {
         let mut b = ModuleBuilder::new();
@@ -490,7 +491,7 @@ fn round3_b_c_filter_and_flat_map_key_validity_guards() -> TestResult {
                     }),
                     sp(),
                 )?;
-                let (gn, g) = b.emit_prim(rid, PrimOp::Group, &[fm, kl], f_map_arr(), sp())?;
+                let (gn, g) = b.emit_prim(rid, PrimOp::Group, &[fm, kl], f_map_map(), sp())?;
                 remap = Some((gn, ZirRemapOp::Group, None));
                 g
             }

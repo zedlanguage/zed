@@ -15,7 +15,7 @@ use zed_types::TypeId;
 use crate::coll_ops::check_annotation_key_type;
 use crate::diag::E_UNKNOWN_TYPE;
 use crate::env::TypeEnv;
-use crate::lit::{RangeSpec, lower_range_refinement};
+use crate::lit::{RangeSpec, lower_bounded_arrow, lower_range_refinement};
 pub use crate::lit::{
     eval_const_f64, eval_const_int, lower_builtin_type_name, parse_float_lexeme,
     parse_float_singleton, parse_int_lexeme,
@@ -43,6 +43,7 @@ enum LowerStep {
         partial: bool,
         span: Span,
     },
+    FinishBoundedArrow(Span),
     FinishRange {
         low: Option<ExprId>,
         kind: RangeKind,
@@ -200,75 +201,67 @@ fn step_lower(ctx: &mut LowerCtx<'_>, step: LowerStep) {
 }
 
 fn step_lower_combinator(ctx: &mut LowerCtx<'_>, step: LowerStep) {
-    match step {
-        LowerStep::FinishArray => {
-            let elem = ctx.out.pop().unwrap_or(ctx.env.arena.never);
-            let ty = ctx.env.arena.array(elem);
-            ctx.out.push(ty);
+    let nev = ctx.env.arena.never;
+    let ty = match step {
+        LowerStep::FinishArray | LowerStep::FinishRangeType | LowerStep::FinishNot => {
+            let elem = ctx.out.pop().unwrap_or(nev);
+            match step {
+                LowerStep::FinishArray => ctx.env.arena.array(elem),
+                LowerStep::FinishRangeType => ctx.env.arena.range(elem),
+                _ => ctx.env.arena.neg(elem),
+            }
         }
         LowerStep::FinishSizedArray(tid) => {
-            let elem = ctx.out.pop().unwrap_or(ctx.env.arena.never);
-            let ty =
-                crate::tensor::lower_sized_array_type(ctx.env, ctx.ast, ctx.interner, tid, elem);
-            ctx.out.push(ty);
+            let elem = ctx.out.pop().unwrap_or(nev);
+            crate::tensor::lower_sized_array_type(ctx.env, ctx.ast, ctx.interner, tid, elem)
         }
         LowerStep::FinishSet(span) => {
-            let elem = ctx.out.pop().unwrap_or(ctx.env.arena.never);
+            let elem = ctx.out.pop().unwrap_or(nev);
             check_annotation_key_type(ctx.env, ctx.interner, elem, span);
-            let ty = ctx.env.arena.set(elem);
-            ctx.out.push(ty);
+            ctx.env.arena.set(elem)
         }
         LowerStep::FinishMap(span) => {
-            let val = ctx.out.pop().unwrap_or(ctx.env.arena.never);
-            let key = ctx.out.pop().unwrap_or(ctx.env.arena.never);
+            let (val, key) = (ctx.out.pop().unwrap_or(nev), ctx.out.pop().unwrap_or(nev));
             check_annotation_key_type(ctx.env, ctx.interner, key, span);
-            let ty = ctx.env.arena.map(key, val);
-            ctx.out.push(ty);
-        }
-        LowerStep::FinishRangeType => {
-            let elem = ctx.out.pop().unwrap_or(ctx.env.arena.never);
-            let ty = ctx.env.arena.range(elem);
-            ctx.out.push(ty);
+            ctx.env.arena.map(key, val)
         }
         LowerStep::FinishTuple(n) | LowerStep::FinishAnd(n) | LowerStep::FinishOr(n) => {
             let start = ctx.out.len().saturating_sub(n);
             let items: Vec<TypeId> = ctx.out.drain(start..).collect();
-            let ty = match step {
+            match step {
                 LowerStep::FinishTuple(_) => ctx.env.arena.tuple(items),
                 LowerStep::FinishAnd(_) => ctx.env.arena.inter(items),
                 _ => ctx.env.arena.union(items),
-            };
-            ctx.out.push(ty);
-        }
-        LowerStep::FinishNot => {
-            let inner = ctx.out.pop().unwrap_or(ctx.env.arena.never);
-            let ty = ctx.env.arena.neg(inner);
-            ctx.out.push(ty);
+            }
         }
         LowerStep::FinishDiff => {
-            let without = ctx.out.pop().unwrap_or(ctx.env.arena.never);
-            let base = ctx.out.pop().unwrap_or(ctx.env.arena.never);
-            let ty = ctx.env.arena.diff(base, without);
-            ctx.out.push(ty);
+            let (without, base) = (ctx.out.pop().unwrap_or(nev), ctx.out.pop().unwrap_or(nev));
+            ctx.env.arena.diff(base, without)
+        }
+        LowerStep::FinishBoundedArrow(span) => {
+            let ret = ctx.out.pop().unwrap_or(nev);
+            let upper = ctx.out.pop().unwrap_or(nev);
+            let lower = ctx.out.pop().unwrap_or(nev);
+            lower_bounded_arrow(ctx.env, ctx.interner, lower, upper, ret, span)
         }
         LowerStep::FinishArrow {
             param_count,
             partial,
             span,
         } => {
-            let ret = ctx.out.pop().unwrap_or(ctx.env.arena.never);
+            let ret = ctx.out.pop().unwrap_or(nev);
             let start = ctx.out.len().saturating_sub(param_count);
             let params: Vec<TypeId> = ctx.out.drain(start..).collect();
-            let ty = if partial && params.len() == 1 {
+            if partial && params.len() == 1 {
                 check_annotation_key_type(ctx.env, ctx.interner, params[0], span);
                 ctx.env.arena.morphism(params[0], ret, true)
             } else {
                 ctx.env.arena.func(params, ret)
-            };
-            ctx.out.push(ty);
+            }
         }
-        _ => {}
-    }
+        _ => return,
+    };
+    ctx.out.push(ty);
 }
 
 fn enter_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId) {
@@ -381,18 +374,13 @@ fn enter_compound_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, ty: &AstType,
         AstType::Not(inner) => ctx
             .work
             .extend([LowerStep::FinishNot, LowerStep::Enter(*inner)]),
-        AstType::Tuple(items) => {
-            ctx.work.push(LowerStep::FinishTuple(items.len()));
-            ctx.work
-                .extend(items.iter().rev().copied().map(LowerStep::Enter));
-        }
-        AstType::And(items) => {
-            ctx.work.push(LowerStep::FinishAnd(items.len()));
-            ctx.work
-                .extend(items.iter().rev().copied().map(LowerStep::Enter));
-        }
-        AstType::Or(items) => {
-            ctx.work.push(LowerStep::FinishOr(items.len()));
+        AstType::Tuple(items) | AstType::And(items) | AstType::Or(items) => {
+            let step = match ty {
+                AstType::Tuple(_) => LowerStep::FinishTuple(items.len()),
+                AstType::And(_) => LowerStep::FinishAnd(items.len()),
+                _ => LowerStep::FinishOr(items.len()),
+            };
+            ctx.work.push(step);
             ctx.work
                 .extend(items.iter().rev().copied().map(LowerStep::Enter));
         }
@@ -406,6 +394,17 @@ fn enter_compound_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, ty: &AstType,
             partial,
             ret,
         } => {
+            if let Some(upper) = ctx.ast.arrow_domain_upper(tid)
+                && params.len() == 1
+            {
+                ctx.work.extend([
+                    LowerStep::FinishBoundedArrow(span),
+                    LowerStep::Enter(*ret),
+                    LowerStep::Enter(upper),
+                    LowerStep::Enter(params[0].ty),
+                ]);
+                return;
+            }
             ctx.work.push(LowerStep::FinishArrow {
                 param_count: params.len(),
                 partial: *partial,

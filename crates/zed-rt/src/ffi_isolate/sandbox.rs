@@ -205,7 +205,8 @@ pub fn compile_landlock_plan(
 /// Compiles the full [`CompiledSandboxPolicy`] for `config` and `detected_landlock_abi`.
 ///
 /// Under [`SandboxEnforcement::Strict`], fails closed with [`IsolateFailure::SandboxViolation`]
-/// when `detected_landlock_abi == 0` or when `allowed_tcp_ports` requires Landlock ABI `>= 4`.
+/// when `detected_landlock_abi == 0`, when `read_paths`/`write_paths` require Landlock ABI `>= 3`
+/// (`LANDLOCK_ACCESS_FS_TRUNCATE`), or when `allowed_tcp_ports` requires Landlock ABI `>= 4`.
 pub fn compile_sandbox_policy(
     config: &IsolateConfig,
     detected_landlock_abi: u32,
@@ -217,6 +218,17 @@ pub fn compile_sandbox_policy(
                 mechanism: "landlock",
                 detail: "Landlock LSM unavailable in kernel (abi 0) under Strict enforcement"
                     .to_owned(),
+                atom: FailureAtom::Lost,
+            });
+        }
+        let has_fs_paths =
+            !config.restrict.read_paths.is_empty() || !config.restrict.write_paths.is_empty();
+        if has_fs_paths && detected_landlock_abi < 3 {
+            return Err(IsolateFailure::SandboxViolation {
+                mechanism: "landlock",
+                detail: format!(
+                    "Landlock ABI {detected_landlock_abi} (< 3) cannot enforce LANDLOCK_ACCESS_FS_TRUNCATE under Strict enforcement"
+                ),
                 atom: FailureAtom::Lost,
             });
         }

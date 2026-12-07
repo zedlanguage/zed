@@ -36,6 +36,13 @@ pub fn seed_staged_empty_callables(
     inputs: &crate::CheckInputs<'_>,
     top_decls: &[zed_syntax::ast::DeclId],
 ) {
+    crate::remap::collect_unit_remap_annots(
+        env,
+        inputs.ast,
+        top_decls,
+        inputs.resolved,
+        inputs.interner,
+    );
     precollect_empty_callables(env, inputs.ast, top_decls, inputs.resolved, inputs.interner);
 }
 

@@ -292,14 +292,15 @@ fn extract_nonzero_var(
 
 fn is_definitely_non_bool(ast: &AstArena, root: ExprId) -> bool {
     let mut cur = root;
-    while let Some(
-        Expr::Annotated { expr, .. }
-        | Expr::Block {
-            tail: Some(expr), ..
-        },
-    ) = ast.expr(cur)
-    {
-        cur = *expr;
+    while let Some(next) = match ast.expr(cur) {
+        Some(Expr::Annotated { expr, .. }) => Some(*expr),
+        Some(Expr::Block {
+            stmts,
+            tail: Some(expr),
+        }) if stmts.is_empty() => Some(*expr),
+        _ => None,
+    } {
+        cur = next;
     }
     matches!(
         ast.expr(cur),

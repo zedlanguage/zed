@@ -254,6 +254,26 @@ pub(crate) fn region_cannot_fail(module: &ZirModule, idx: &ReplayIndex, root: Re
     region_cannot_fail_cached(module, idx, root)
 }
 
+/// Returns `true` iff `val` is a pure, total, atom-free `Lambda` whose single
+/// body result edge fact is strictly `ZirType::Bool` (rejecting `#boundary` and
+/// arbitrary atom-returning discard selectors).
+pub(crate) fn is_bool_selector_lambda(module: &ZirModule, idx: &ReplayIndex, val: ValueId) -> bool {
+    let Some(body) = lambda_body_of(module, idx, val) else {
+        return false;
+    };
+    if !region_cannot_fail(module, idx, body) {
+        return false;
+    }
+    let Some(reg) = module.regions.get(body) else {
+        return false;
+    };
+    reg.results.len() == 1
+        && static_failure_atom(module, idx, reg.results[0]).is_none()
+        && module
+            .edge_fact(reg.results[0])
+            .is_some_and(|f| matches!(f.ty, ZirType::Bool))
+}
+
 /// Enforces ALL 10 hard failure-bubbling boundaries of `design/03-02 §2.6` (Law 16).
 pub(crate) fn is_hard_bubbling_boundary(
     module: &ZirModule,

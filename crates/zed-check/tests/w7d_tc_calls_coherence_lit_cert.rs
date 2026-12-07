@@ -334,8 +334,8 @@ fn a4_10_c4_13_c4_23_cert_digests_are_interner_independent_and_limb_hashed() -> 
     assert_eq!(cn1, cn2);
     assert_eq!(mn1, mn2);
 
-    // 3. `@unique` struct field remap: interner-independent and field-name sensitive.
-    let uniq_a = "@unique(email)\nstruct User { email: Utf8String, age: int }\ntarget(u: Set(User)) -> Map(Utf8String, User) = u.rekey(x -> x.email);\n";
+    // 3. `@unique(..., #transactional)` struct field remap: interner-independent and field-name sensitive.
+    let uniq_a = "@unique(email, #transactional)\nstruct User { email: Utf8String, age: int }\ntarget(u: Set(User)) -> Map(Utf8String, User) | #collision = u.rekey(x -> x.email);\n";
     let (cu1, mu1) = check_and_elab_remap_digest(uniq_a, &[])?;
     let (cu2, mu2) = check_and_elab_remap_digest(uniq_a, &["pad1", "pad2", "pad3"])?;
     assert_eq!(
@@ -347,7 +347,7 @@ fn a4_10_c4_13_c4_23_cert_digests_are_interner_independent_and_limb_hashed() -> 
         "UniqueField ZIR hash must be interner-independent"
     );
 
-    let uniq_b = "@unique(handle)\nstruct User { handle: Utf8String, age: int }\ntarget(u: Set(User)) -> Map(Utf8String, User) = u.rekey(x -> x.handle);\n";
+    let uniq_b = "@unique(handle, #transactional)\nstruct User { handle: Utf8String, age: int }\ntarget(u: Set(User)) -> Map(Utf8String, User) | #collision = u.rekey(x -> x.handle);\n";
     let (cu_b, _) = check_and_elab_remap_digest(uniq_b, &[])?;
     assert_ne!(
         cu1, cu_b,

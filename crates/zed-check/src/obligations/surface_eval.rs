@@ -195,9 +195,10 @@ pub(super) fn check_algebraic_claim(
             AlgebraicClaimKind::Idempotent if !is_float => {
                 SurfaceEvalOutcome::Proved(SurfaceGrade::Proved)
             }
-            AlgebraicClaimKind::Idempotent | AlgebraicClaimKind::Commutative => {
-                SurfaceEvalOutcome::Open
-            }
+            AlgebraicClaimKind::Idempotent
+            | AlgebraicClaimKind::Commutative
+            | AlgebraicClaimKind::Injective
+            | AlgebraicClaimKind::Bijective => SurfaceEvalOutcome::Open,
         },
         Some(Expr::Binary { op, lhs, rhs }) if is_param_pair(*lhs, *rhs) => {
             if is_float
@@ -374,10 +375,11 @@ fn push_eval_visit(
             stack.push(EvalStep::AfterImpliesLhs(args[0].value?));
             stack.push(EvalStep::Visit(*receiver));
         }
-        Expr::Annotated { expr, .. }
-        | Expr::Block {
-            tail: Some(expr), ..
-        } => {
+        Expr::Annotated { expr, .. } => stack.push(EvalStep::Visit(*expr)),
+        Expr::Block {
+            stmts,
+            tail: Some(expr),
+        } if stmts.is_empty() => {
             stack.push(EvalStep::Visit(*expr));
         }
         _ => return None,

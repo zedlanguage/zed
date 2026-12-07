@@ -14,6 +14,7 @@ use zed_syntax::ast::{
 
 use crate::export_hash::{HashWork, LocalHashEnv};
 use crate::export_hash_expr::hash_local_ref;
+use crate::export_hash_gen::{hash_arrow_type, hash_type_side_tables_prefix};
 
 /// `O(1)`-lookup alpha-renaming environment backed by per-symbol slot stacks
 /// and a scope undo trail (lookup-only hash map; never iterated).
@@ -140,6 +141,7 @@ pub(crate) fn hash_step_type(
     let Some(ty) = arena.ty(id) else {
         return;
     };
+    hash_type_side_tables_prefix(arena, id, interner, h, work);
     match ty {
         Type::Name(path) => {
             h.write_tag(0x70);
@@ -166,11 +168,13 @@ pub(crate) fn hash_step_type(
             h.write_bool(*b);
         }
         Type::LitString(s) => hash_lit(0x7A, *s, interner, h),
-        other => hash_step_type_compound(other, interner, h, work),
+        other => hash_step_type_compound(arena, id, other, interner, h, work),
     }
 }
 
 fn hash_step_type_compound(
+    arena: &AstArena,
+    id: TypeId,
     ty: &Type,
     interner: &StringInterner,
     h: &mut Hasher,
@@ -196,7 +200,24 @@ fn hash_step_type_compound(
             work.push(HashWork::Type(*base));
         }
         Type::Array(inner) => {
-            h.write_tag(0x7C);
+            if let Some(dims) = arena.array_type_dims(id) {
+                h.write_tag(0x85);
+                h.write_u64(u64::try_from(dims.len()).unwrap_or(u64::MAX));
+                for d in dims {
+                    h.write_bool(d.name.is_some());
+                    if let Some(name) = d.name {
+                        h.write_str(interner.resolve_or_empty(name));
+                    }
+                    h.write_bool(d.extent.is_some());
+                }
+                for d in dims.iter().rev() {
+                    if let Some(ext) = d.extent {
+                        work.push(HashWork::Expr(ext));
+                    }
+                }
+            } else {
+                h.write_tag(0x7C);
+            }
             work.push(HashWork::Type(*inner));
         }
         Type::Tuple(items) => hash_type_list(0x7D, items, h, work),
@@ -225,20 +246,7 @@ fn hash_step_type_compound(
             params,
             partial,
             ret,
-        } => {
-            h.write_tag(0x83);
-            h.write_bool(*partial);
-            h.write_u64(u64::try_from(params.len()).unwrap_or(u64::MAX));
-            for p in params {
-                h.write_bool(p.positional);
-                h.write_bool(p.name.is_some());
-                if let Some(name) = p.name {
-                    h.write_str(interner.resolve_or_empty(name));
-                }
-            }
-            work.push(HashWork::Type(*ret));
-            work.extend(params.iter().rev().map(|p| HashWork::Type(p.ty)));
-        }
+        } => hash_arrow_type(arena, id, (params, *partial, *ret), interner, h, work),
         Type::Error => h.write_tag(0x84),
         _ => {}
     }

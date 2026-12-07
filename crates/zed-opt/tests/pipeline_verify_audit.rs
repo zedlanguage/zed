@@ -56,10 +56,10 @@ fn f_arr_unique() -> EdgeFact {
 fn f_map_int() -> EdgeFact {
     EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)))
 }
-fn f_map_arr() -> EdgeFact {
+fn f_map_map() -> EdgeFact {
     EdgeFact::typed(ZirType::Map(
         Box::new(ZirType::Int),
-        Box::new(ZirType::Array(Box::new(ZirType::Int))),
+        Box::new(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int))),
     ))
 }
 
@@ -427,7 +427,7 @@ fn end_to_end_real_optimize_laws_fuse_all_5_builders_and_optimize_module() -> Te
         let (_, rem) = b.emit_prim(klb, PrimOp::Mod, &[klp[0], c2], f_int(), sp())?;
         b.set_region_results(klb, &[rem])?;
         let (_, kf) = b.emit_lambda(rid, klb, 1, 1, &[], EdgeFact::default(), sp())?;
-        let (gn, grp) = b.emit_prim(rid, PrimOp::Group, &[mid, kf], f_map_arr(), sp())?;
+        let (gn, grp) = b.emit_prim(rid, PrimOp::Group, &[mid, kf], f_map_map(), sp())?;
         b.set_region_results(rid, &[grp])?;
         let mut before = b.finish();
         before.remaps.push(NodeRemapInfo {

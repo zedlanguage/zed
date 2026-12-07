@@ -141,7 +141,7 @@ fn collect_struct_unique_fields(
         let grade = if transactional {
             FacetProofGrade::Obligated
         } else {
-            FacetProofGrade::Proved
+            FacetProofGrade::Assumed
         };
         env.remaps.unique_fields.insert(
             (record_ty, field),

@@ -132,10 +132,10 @@ inj_a(k: int) -> int = k + 10;
 @injective
 inj_b(k: int) -> int = k * 2 + 1;
 
-@unique(id)
+@unique(id, #transactional)
 struct User { id: int, name: Utf8String }
 
-@unique(code)
+@unique(code, #transactional)
 struct Other { code: int }
 
 ok_scoped(m: Map(int, int), users: Map(User, int)) -> int = {
@@ -144,7 +144,7 @@ ok_scoped(m: Map(int, int), users: Map(User, int)) -> int = {
         local t = inj_b(k);
         t
     });
-    local r3 = users.rekey(u -> u.id);
+    local r3 = users.rekey(u -> u.id) else #collision -> Map();
     _ = (r1, r2, r3);
     0
 };
@@ -152,7 +152,21 @@ ok_scoped(m: Map(int, int), users: Map(User, int)) -> int = {
     let ok_diags = check_diags(ok_src);
     assert!(
         ok_diags.is_empty(),
-        "scoped witness extraction must certify @injective and @unique: {ok_diags:?}"
+        "scoped witness extraction must certify @injective and @unique(#transactional): {ok_diags:?}"
+    );
+
+    // Negative control: bare non-transactional `@unique` cannot silently drop `#collision`.
+    let bare_unique_src = r#"
+@unique(id)
+struct User { id: int, name: Utf8String }
+bad_unique(users: Map(User, int)) = users.rekey(u -> u.id);
+"#;
+    let bare_diags = check_diags(bare_unique_src);
+    assert!(
+        bare_diags
+            .iter()
+            .any(|(c, _)| c == "E_REMAP_UNPROVED_INJECTIVE"),
+        "bare non-transactional @unique must be refused: {bare_diags:?}"
     );
 
     // Negative control: unannotated helper is still refused.

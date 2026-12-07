@@ -57,7 +57,8 @@ impl CheckBuildPolicy {
     }
 }
 
-/// Algebraic property claimed via `@associative`, `@commutative`, or `@idempotent`.
+/// Algebraic property claimed via `@associative`, `@commutative`, `@idempotent`,
+/// `@injective`, or `@bijective`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AlgebraicClaimKind {
     /// `@associative`
@@ -66,6 +67,10 @@ pub enum AlgebraicClaimKind {
     Commutative,
     /// `@idempotent`
     Idempotent,
+    /// `@injective`
+    Injective,
+    /// `@bijective`
+    Bijective,
 }
 
 impl AlgebraicClaimKind {
@@ -76,6 +81,8 @@ impl AlgebraicClaimKind {
             Self::Associative => "associative",
             Self::Commutative => "commutative",
             Self::Idempotent => "idempotent",
+            Self::Injective => "injective",
+            Self::Bijective => "bijective",
         }
     }
 }

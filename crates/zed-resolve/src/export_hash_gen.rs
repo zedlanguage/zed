@@ -5,7 +5,8 @@
 use zed_hash::Hasher;
 use zed_intern::{StringInterner, SymId};
 use zed_syntax::ast::{
-    BindTarget, BoundaryItem, CallArg, Expr, ExprId, ForGen, IndexKey, InitTarget, PushTarget,
+    ArrowParam, AstArena, BindTarget, BoundaryItem, CallArg, Expr, ExprId, ForGen, IndexKey,
+    InitTarget, PushTarget, TypeId,
 };
 
 use crate::export_hash::{HashWork, LocalHashEnv};
@@ -371,4 +372,113 @@ fn push_ref_scoped_index(keys: &[IndexKey], value: ExprId, work: &mut Vec<RefWor
         }
     }
     work.push(RefWork::PushScope);
+}
+
+/// Hashes optional type side-table metadata (`type_facets`, `type_bounds`,
+/// `type_matching_grammar`, `is_any_tuple_type`, `is_any_payload_atom`) before
+/// the base `Type` tag. Emits zero bytes when none is present.
+pub(crate) fn hash_type_side_tables_prefix(
+    arena: &AstArena,
+    id: TypeId,
+    interner: &StringInterner,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    let facets = arena.type_facets(id);
+    let bounds = arena.type_bounds(id);
+    let grammar = arena.type_matching_grammar(id);
+    let any_tuple = arena.is_any_tuple_type(id);
+    let any_payload = arena.is_any_payload_atom(id);
+    if facets.is_none() && bounds.is_none() && grammar.is_none() && !any_tuple && !any_payload {
+        return;
+    }
+    h.write_tag(0x87);
+    h.write_bool(any_tuple);
+    h.write_bool(any_payload);
+    h.write_bool(grammar.is_some());
+    if let Some(g) = grammar {
+        h.write_str(interner.resolve_or_empty(g));
+    }
+    let facets_slice = facets.unwrap_or(&[]);
+    h.write_u64(u64::try_from(facets_slice.len()).unwrap_or(u64::MAX));
+    for f in facets_slice {
+        h.write_str(interner.resolve_or_empty(f.facet));
+        hash_call_args(&f.args, interner, h, work);
+    }
+    let bounds_slice = bounds.unwrap_or(&[]);
+    h.write_u64(u64::try_from(bounds_slice.len()).unwrap_or(u64::MAX));
+    for b in bounds_slice {
+        h.write_str(interner.resolve_or_empty(b.name));
+    }
+    for b in bounds_slice.iter().rev() {
+        work.push(HashWork::Type(b.bound));
+    }
+}
+
+/// Hashes `Type::Arrow`, preserving tag `0x83` for ordinary arrows and using
+/// tag `0x86` plus `arrow_domain_upper` for bounded morphism `L .. U -> R`.
+pub(crate) fn hash_arrow_type(
+    arena: &AstArena,
+    id: TypeId,
+    sig: (&[ArrowParam], bool, TypeId),
+    interner: &StringInterner,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    let (params, partial, ret) = sig;
+    let upper = arena.arrow_domain_upper(id);
+    h.write_tag(if upper.is_some() { 0x86 } else { 0x83 });
+    h.write_bool(partial);
+    h.write_u64(u64::try_from(params.len()).unwrap_or(u64::MAX));
+    for p in params {
+        h.write_bool(p.positional);
+        h.write_bool(p.name.is_some());
+        if let Some(name) = p.name {
+            h.write_str(interner.resolve_or_empty(name));
+        }
+    }
+    work.push(HashWork::Type(ret));
+    if let Some(u) = upper {
+        work.push(HashWork::Type(u));
+    }
+    for p in params.iter().rev() {
+        work.push(HashWork::Type(p.ty));
+    }
+}
+
+/// Collects symbol references from parser type side tables (`array_type_dims`,
+/// `arrow_domain_upper`, `type_bounds`, `type_facets`, `type_matching_grammar`).
+pub(crate) fn push_ref_type_side_tables(
+    arena: &AstArena,
+    id: TypeId,
+    alpha: &AlphaScope,
+    out: &mut Vec<SymId>,
+    work: &mut Vec<RefWork>,
+) {
+    if let Some(dims) = arena.array_type_dims(id) {
+        for d in dims.iter().rev() {
+            if let Some(ext) = d.extent {
+                work.push(RefWork::Expr(ext));
+            }
+        }
+    }
+    if let Some(upper) = arena.arrow_domain_upper(id) {
+        work.push(RefWork::Type(upper));
+    }
+    if let Some(bounds) = arena.type_bounds(id) {
+        for b in bounds.iter().rev() {
+            work.push(RefWork::Type(b.bound));
+        }
+    }
+    if let Some(facets) = arena.type_facets(id) {
+        for f in facets.iter().rev() {
+            for a in f.args.iter().rev() {
+                if let Some(v) = a.value {
+                    work.push(RefWork::Expr(v));
+                } else if let Some(lbl) = a.label {
+                    push_unshadowed(lbl, alpha, out);
+                }
+            }
+        }
+    }
 }

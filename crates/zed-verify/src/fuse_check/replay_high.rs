@@ -154,10 +154,10 @@ fn prepare_high_group_checked<'a>(
             consumer: hn.node,
         });
     }
-    if key_arity == 2 && !chain.key_valid {
+    if !chain.key_valid {
         return Err(FuseCheckError::KeyValidityViolation {
             node: hn.node,
-            reason: "2-arg Group key_fn requires valid logical keys",
+            reason: "Group consumer requires valid logical keys for inner bucket maps",
         });
     }
     prepare_high_group(module, batch, hn, key_fn, key_arity, span, step_idx)
@@ -291,6 +291,12 @@ fn prepare_high_group<'a>(
             reason: "Group consumer must produce Map output",
         });
     };
+    if !matches!(v.as_ref(), ZirType::Map(_, _)) {
+        return Err(FuseCheckError::ReplayMismatch {
+            step: step_idx,
+            reason: "Group consumer must produce nested Map(K2, Map(K1, V)) output",
+        });
+    }
     let (key_fact, bucket_fact) = (
         EdgeFact::typed((**k).clone()),
         EdgeFact::typed((**v).clone()),

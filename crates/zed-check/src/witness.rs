@@ -12,10 +12,11 @@ use zed_hash::{ContentAddress, FastHashMap};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId};
+use zed_syntax::ast::{AstArena, DeclId, Expr, ExprId};
 use zed_types::{TypeArena, TypeId};
 
 mod algebra;
+mod body_verify;
 mod cert;
 mod diag;
 mod domain;
@@ -24,6 +25,10 @@ mod extract_opaque;
 mod piecewise_ast;
 mod swizzle;
 mod swizzle_ops;
+
+pub(crate) use body_verify::{
+    BodyInjectiveVerdict, scan_single_decl_injective, verify_ast_injective_claim,
+};
 
 pub(crate) use cert::{
     canonical_verified_call_key, collect_canonical_tables, hash_witness_with_interner_and_targets,
@@ -407,6 +412,10 @@ fn evaluate_extracted(
 
 /// Scans top-level declarations for `@injective` / `@bijective` / `@assume(#injective)`
 /// annotations and builds an explicit lookup map keyed by [`DefId`].
+///
+/// Bare `@injective` / `@bijective` annotations are graded [`FacetProofGrade::Assumed`]
+/// unless the declaration's body is mechanically verified injective (or bijective) by
+/// the catalog verifier (`design/03-03 §3.2(9)`).
 #[must_use]
 pub fn collect_injective_annots(
     ast: &AstArena,
@@ -415,66 +424,14 @@ pub fn collect_injective_annots(
     interner: &Interner,
 ) -> FastHashMap<DefId, InjectiveFnInfo> {
     let mut out = FastHashMap::default();
+    let mut binder_defs: Option<FastHashMap<(SymId, Span), DefId>> = None;
+    let mut arena: Option<TypeArena> = None;
     for &root in top_decls {
-        if let Some(info) = scan_single_decl_injective(ast, root, resolved, interner) {
+        if let Some(info) =
+            scan_single_decl_injective(ast, root, resolved, interner, &mut binder_defs, &mut arena)
+        {
             out.insert(info.def_id, info);
         }
     }
     out
-}
-
-fn scan_single_decl_injective(
-    ast: &AstArena,
-    root: DeclId,
-    resolved: &ResolvedUnit,
-    interner: &Interner,
-) -> Option<InjectiveFnInfo> {
-    let mut cur = root;
-    let mut proved = false;
-    let mut assumed = false;
-    let mut bijective = false;
-    while let Some(Decl::Annotated { annots, decl }) = ast.decl(cur) {
-        for a in annots {
-            match interner.resolve(a.name) {
-                Some("injective") => proved = true,
-                Some("bijective") => {
-                    proved = true;
-                    bijective = true;
-                }
-                Some("assume") => {
-                    for arg in &a.args {
-                        if let Some(e) = arg.value
-                            && let Some(Expr::Atom(sym) | Expr::Name(sym)) = ast.expr(e)
-                            && interner.resolve(*sym) == Some("injective")
-                        {
-                            assumed = true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        cur = *decl;
-    }
-    if !proved && !assumed {
-        return None;
-    }
-    let grade = if assumed {
-        FacetProofGrade::Assumed
-    } else {
-        FacetProofGrade::Proved
-    };
-    let def_id = match resolved.decl_def(cur) {
-        Some(d) => d,
-        None => resolved.decl_def(root)?,
-    };
-    let (Decl::Function { name, .. } | Decl::Method { name, .. }) = ast.decl(cur)? else {
-        return None;
-    };
-    Some(InjectiveFnInfo {
-        def_id,
-        name: *name,
-        grade,
-        bijective,
-    })
 }

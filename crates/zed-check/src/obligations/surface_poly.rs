@@ -251,14 +251,15 @@ pub(super) fn build_param_intervals(
 /// `bool` arm and returns `Open` for non-matches or incomplete patterns).
 pub(super) fn check_exhaustive_expr(ast: &AstArena, root: ExprId) -> SurfaceEvalOutcome {
     let mut cur = root;
-    while let Some(
-        Expr::Annotated { expr, .. }
-        | Expr::Block {
-            tail: Some(expr), ..
-        },
-    ) = ast.expr(cur)
-    {
-        cur = *expr;
+    while let Some(next) = match ast.expr(cur) {
+        Some(Expr::Annotated { expr, .. }) => Some(*expr),
+        Some(Expr::Block {
+            stmts,
+            tail: Some(expr),
+        }) if stmts.is_empty() => Some(*expr),
+        _ => None,
+    } {
+        cur = next;
     }
     let Some(Expr::Match { arms, .. }) = ast.expr(cur) else {
         return SurfaceEvalOutcome::Open;

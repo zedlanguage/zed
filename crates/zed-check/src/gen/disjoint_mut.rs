@@ -18,8 +18,8 @@ use crate::witness::{
     KeyMapCheckResult, WitnessContext, check_key_map_expr, extract_key_expr, type_to_key_domain,
 };
 
-const MASKED_KEY_SYM: SymId = SymId(u32::MAX);
-const MASKED_KEY_DEF: DefId = DefId(u32::MAX);
+pub(crate) const MASKED_KEY_SYM: SymId = SymId(u32::MAX);
+pub(crate) const MASKED_KEY_DEF: DefId = DefId(u32::MAX);
 
 /// Diagnostic code: keyed `*.` mutating call inside a `for` or `IndexedDef`
 /// uses a non-injective or unverified index expression (`design/03-04 §4.1`).
@@ -67,9 +67,6 @@ pub fn find_non_injective_mut_calls(
     body: ExprId,
     key_params: &[(SymId, Option<DefId>, TypeId)],
 ) -> Vec<NonInjectiveMutViolation> {
-    if key_params.is_empty() {
-        return Vec::new();
-    }
     let mut state = MutScanState {
         base_ctx: WitnessContext {
             ast: inputs.ast,
@@ -85,7 +82,11 @@ pub fn find_non_injective_mut_calls(
             .iter()
             .map(|&(_, _, ty)| type_to_key_domain(&env.arena, ty))
             .collect(),
-        key_syms: key_params.iter().map(|&(s, _, _)| s).collect(),
+        key_syms: key_params
+            .iter()
+            .filter(|&&(s, _, _)| s != MASKED_KEY_SYM)
+            .map(|&(s, _, _)| s)
+            .collect(),
         shadowed: FastHashMap::default(),
         shadow_count: 0,
         source: inputs.source,
@@ -365,7 +366,7 @@ fn check_mut_receiver_injective(state: &mut MutScanState<'_>, call_eid: ExprId, 
         .expr_span(call_eid)
         .unwrap_or_else(Span::synthetic);
     let indices = collect_receiver_indices(state.base_ctx.ast, receiver);
-    if indices.is_empty() {
+    if state.base_ctx.key_params.is_empty() || indices.is_empty() {
         state.violations.push(NonInjectiveMutViolation {
             expr: call_eid,
             span,

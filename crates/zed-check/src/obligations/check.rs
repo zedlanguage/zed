@@ -230,8 +230,53 @@ fn dispatch_decl_annot(col: &mut Collector<'_>, annot: &Annot, idx: usize, ctx: 
                 dispatch_algebraic_annot(col, aname, annot.span, body, ctx);
             }
         }
+        "injective" | "bijective" => {
+            if let Some(body) = ctx.body_expr {
+                dispatch_injective_annot(col, aname, annot.span, body, ctx);
+            }
+        }
         _ => {}
     }
+}
+
+fn dispatch_injective_annot(
+    col: &mut Collector<'_>,
+    aname: &str,
+    span: Span,
+    body: ExprId,
+    ctx: &DeclAnnotCtx<'_>,
+) {
+    let require_bijective = aname == "bijective";
+    let claim = if require_bijective {
+        AlgebraicClaimKind::Bijective
+    } else {
+        AlgebraicClaimKind::Injective
+    };
+    let outcome = match crate::witness::verify_ast_injective_claim(
+        col.ast,
+        ctx.params,
+        body,
+        col.interner,
+        require_bijective,
+    ) {
+        crate::witness::BodyInjectiveVerdict::Proved => {
+            SurfaceEvalOutcome::Proved(super::model::SurfaceGrade::Proved)
+        }
+        crate::witness::BodyInjectiveVerdict::Refuted { witness } => {
+            SurfaceEvalOutcome::Refuted { witness }
+        }
+        crate::witness::BodyInjectiveVerdict::Unproved => SurfaceEvalOutcome::Open,
+    };
+    let waiver = waiver_for(col.ast, col.interner, ctx.annots, aname)
+        .or_else(|| waiver_for(col.ast, col.interner, ctx.annots, "injective"));
+    col.record_outcome(
+        format!("{}::{}", ctx.decl_name, claim.as_str()),
+        SurfaceObligationKind::AlgebraicClaim(claim),
+        span,
+        Some(body),
+        waiver,
+        outcome,
+    );
 }
 
 fn dispatch_algebraic_annot(

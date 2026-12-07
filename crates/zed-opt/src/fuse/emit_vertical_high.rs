@@ -120,8 +120,9 @@ fn prepare_high_consumer<'a>(
         HighOp::Group {
             key_fn, key_arity, ..
         } => {
-            // Group preserves per-bucket element order; 2-arg key_fn also reads `cur.key`.
-            if !chain.order_preserving || (*key_arity == 2 && !chain.key_valid) {
+            // Group builds nested `Map(K2, Map(K1, V))` buckets keyed by `cur.key`,
+            // so valid logical keys and element order are required for every arity.
+            if !chain.order_preserving || !chain.key_valid {
                 return None;
             }
             prepare_high_group(module, batch, hn, *key_fn, *key_arity, span)
@@ -257,6 +258,9 @@ fn prepare_high_group<'a>(
     let ZirType::Map(k, v) = &hn.out_fact.ty else {
         return None;
     };
+    if !matches!(v.as_ref(), ZirType::Map(_, _)) {
+        return None;
+    }
     let (key_fact, bucket_fact) = (
         EdgeFact::typed((**k).clone()),
         EdgeFact::typed((**v).clone()),

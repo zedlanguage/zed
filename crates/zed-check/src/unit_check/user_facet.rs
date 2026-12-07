@@ -12,7 +12,7 @@ use zed_hash::FastHashMap;
 use zed_span::Span;
 use zed_types::{
     AttachOutcome, FacetArg, FacetAttachment, FacetId, FacetKind, FacetRegistry, FacetSet,
-    FacetTarget, ReductionDef, ReductionId, TypeArena, TypeId,
+    FacetTarget, ReductionDef, ReductionId, TypeArena, TypeId, prelude_facet_defs,
 };
 
 use crate::facet::{
@@ -62,39 +62,14 @@ pub struct UserFacetChecker {
 }
 
 impl UserFacetChecker {
-    /// Seeds a [`UserFacetChecker`] with verified records for all registered
-    /// prelude facets in `reg` (`design/04-04 §2.4`).
+    /// Seeds a [`UserFacetChecker`] with verified records for all canonical
+    /// prelude facets present by content-addressed [`FacetId`] in `reg`
+    /// (`design/04-04 §2.4`).
     #[must_use]
     pub fn with_prelude(reg: &FacetRegistry) -> Self {
         let mut checker = Self::default();
-        const PRELUDE_NAMES: &[&str] = &[
-            "units",
-            "assumedUnits",
-            "taint",
-            "inexact",
-            "precision",
-            "order",
-            "names",
-            "reducer",
-            "bits",
-            "endian",
-            "layout",
-            "store",
-            "mustConsume",
-            "associative",
-            "commutative",
-            "idempotent",
-            "injective",
-            "cost",
-            "fused",
-            "memoized",
-            "memoizationArena",
-            "noalloc",
-            "preallocated",
-            "stack",
-        ];
-        for &name in PRELUDE_NAMES {
-            if let Some(def) = reg.get_by_name(name) {
+        for canonical in prelude_facet_defs() {
+            if let Some(def) = reg.get_by_id(canonical.id) {
                 let rec = build_record(def, ProofGrade::Proved);
                 checker.records.insert(def.id, rec);
             }
