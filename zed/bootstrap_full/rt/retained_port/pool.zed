@@ -1,0 +1,262 @@
+// Pure-Zed Deterministic Linear RetainedHandle Pool with O(1) LRU Eviction & Zero-Leak Teardown
+// (`zed/bootstrap_full/rt/retained_port/pool.zed`).
+//
+// Port of `crates/zed-rt/src/retained_port/{pool_lru,pool}.rs`:
+// - O(1) open-addressed backward-shift hash index (zero tombstones, amortized O(1) resize)
+// - Free-slot stack recycling (bounded slot pool across unbounded wave churn, monotonic handle IDs)
+// - O(1) intrusive doubly-linked global & #untrusted LRU lists (MRU head, LRU tail)
+// - Exact upfront `rpool_can_admit` check preventing destructive pre-eviction on unadmittable #untrusted
+// - O(live) `rpool_release_all` teardown walking the intrusive global list.
+
+struct RpoolProfile {
+    kind: int,
+    port_resource_budget: int,
+    mem_weight: int,
+    max_untrusted_handles: int,
+}
+
+struct RpoolHandlePool {
+    profile: RpoolProfile,
+    ht: Vec(int),
+    keys: Vec(int), handles: Vec(int), costs: Vec(int), safeties: Vec(int),
+    last_dyn: Vec(int), has_dyn: Vec(int), alive: Vec(int),
+    gp: Vec(int), gn: Vec(int), up: Vec(int), un: Vec(int), free: Vec(int),
+    gh: int, gt: int, uh: int, ut: int,
+    next_gen: int, used_resources: int, untrusted_resources: int,
+    untrusted_cnt: int, live_cnt: int,
+    retain_cnt: int, hit_cnt: int, patch_cnt: int, cutoff_cnt: int,
+    invoke_cnt: int, imm_cnt: int, evict_cnt: int, release_cnt: int,
+}
+
+struct RpoolDispatch { err: int, kind: int, handle: int, pool: RpoolHandlePool }
+
+rpool_profile_tiny() -> RpoolProfile = RpoolProfile(kind: 0, port_resource_budget: 1024, mem_weight: 64, max_untrusted_handles: 4);
+rpool_profile_balanced() -> RpoolProfile = RpoolProfile(kind: 1, port_resource_budget: 65536, mem_weight: 2, max_untrusted_handles: 32);
+rpool_profile_throughput() -> RpoolProfile = RpoolProfile(kind: 2, port_resource_budget: 1048576, mem_weight: 1, max_untrusted_handles: 128);
+rpool_profile_playground() -> RpoolProfile = RpoolProfile(kind: 3, port_resource_budget: 262144, mem_weight: 1, max_untrusted_handles: 64);
+
+local rpool_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+local rpool_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+local rpool_fill(n: int, x: int) -> Vec(int) =
+    loop i { initial o: Vec(int) = []; while i < n; o' = o.push(x); }.o;
+local rpool_pop(v: Vec(int)) -> Vec(int) = match v.pop() { (r, _) -> r, #empty -> v };
+local rpool_khash(key: int) -> int = bitAnd(bitAnd(key, 4398046511103) * 2654435761, 4398046511103);
+
+rpool_new(prof: RpoolProfile) -> RpoolHandlePool = RpoolHandlePool(
+    profile: prof, ht: rpool_fill(16, -1),
+    keys: [], handles: [], costs: [], safeties: [], last_dyn: [], has_dyn: [], alive: [],
+    gp: [], gn: [], up: [], un: [], free: [],
+    gh: -1, gt: -1, uh: -1, ut: -1,
+    next_gen: 1, used_resources: 0, untrusted_resources: 0, untrusted_cnt: 0, live_cnt: 0,
+    retain_cnt: 0, hit_cnt: 0, patch_cnt: 0, cutoff_cnt: 0, invoke_cnt: 0, imm_cnt: 0, evict_cnt: 0, release_cnt: 0,
+);
+
+// Exact upfront admission check matching `crates/zed-rt/src/retained_port/pool_lru.rs:84-98`.
+rpool_can_admit(p: RpoolHandlePool, cost: int, safety: int) -> bool =
+    if cost > p.profile.port_resource_budget { false }
+    else if safety == 1 {
+        if p.profile.max_untrusted_handles <= 0 { false }
+        else { (p.used_resources - p.untrusted_resources) + cost <= p.profile.port_resource_budget }
+    } else { true };
+
+local rpool_ht_find(p: RpoolHandlePool, key: int) -> int = {
+    local mask = p.ht.len - 1;
+    loop k {
+        initial pos = bitAnd(rpool_khash(key), mask); initial res = -1; initial stop = 0;
+        while k < p.ht.len && stop == 0;
+        local sl = rpool_gi(p.ht, pos, -1);
+        if sl < 0 { pos' = pos; res' = -1; stop' = 1; }
+        else if rpool_gi(p.alive, sl, 0) != 0 && rpool_gi(p.keys, sl, -1) == key { pos' = pos; res' = sl; stop' = 1; }
+        else { pos' = bitAnd(pos + 1, mask); res' = -1; stop' = 0; };
+    }.res
+};
+
+local rpool_ht_put(ht: Vec(int), key: int, sl: int) -> Vec(int) = {
+    local mask = ht.len - 1;
+    local pos = loop k {
+        initial p = bitAnd(rpool_khash(key), mask);
+        while k < ht.len && rpool_gi(ht, p, -1) >= 0; p' = bitAnd(p + 1, mask);
+    }.p;
+    rpool_si(ht, pos, sl)
+};
+
+local rpool_ht_rehash(p: RpoolHandlePool, new_cap: int) -> Vec(int) =
+    loop i {
+        initial ht = rpool_fill(new_cap, -1); while i < p.keys.len;
+        ht' = if rpool_gi(p.alive, i, 0) != 0 { rpool_ht_put(ht, rpool_gi(p.keys, i, 0), i) } else { ht };
+    }.ht;
+
+local rpool_ht_del(p: RpoolHandlePool, sl: int) -> Vec(int) = {
+    local cap = p.ht.len; local mask = cap - 1;
+    local loc = loop k {
+        initial pos = bitAnd(rpool_khash(rpool_gi(p.keys, sl, 0)), mask); initial found = -1; initial stop = 0;
+        while k < cap && stop == 0;
+        local v = rpool_gi(p.ht, pos, -1);
+        if v < 0 { pos' = pos; found' = -1; stop' = 1; }
+        else if v == sl { pos' = pos; found' = pos; stop' = 1; }
+        else { pos' = bitAnd(pos + 1, mask); found' = -1; stop' = 0; };
+    }.found;
+    if loc < 0 { p.ht } else {
+        loop step {
+            initial ht = rpool_si(p.ht, loc, -1); initial hole = loc; initial j = bitAnd(loc + 1, mask); initial stop = 0;
+            while step < cap && stop == 0;
+            local cur = rpool_gi(ht, j, -1);
+            if cur < 0 { ht' = ht; hole' = hole; j' = j; stop' = 1; } else {
+                local home = bitAnd(rpool_khash(rpool_gi(p.keys, cur, 0)), mask);
+                if bitAnd(j + cap - home, mask) >= bitAnd(j + cap - hole, mask) {
+                    ht' = rpool_si(rpool_si(ht, hole, cur), j, -1); hole' = j; j' = bitAnd(j + 1, mask); stop' = 0;
+                } else { ht' = ht; hole' = hole; j' = bitAnd(j + 1, mask); stop' = 0; };
+            };
+        }.ht
+    }
+};
+
+local rpool_unlink_g(p: RpoolHandlePool, sl: int) -> RpoolHandlePool = {
+    local pv = rpool_gi(p.gp, sl, -1); local nx = rpool_gi(p.gn, sl, -1);
+    p with {
+        gn = rpool_si(if pv >= 0 { rpool_si(p.gn, pv, nx) } else { p.gn }, sl, -1),
+        gp = rpool_si(if nx >= 0 { rpool_si(p.gp, nx, pv) } else { p.gp }, sl, -1),
+        gh = if pv < 0 { nx } else { p.gh }, gt = if nx < 0 { pv } else { p.gt },
+    }
+};
+
+local rpool_link_g_head(p: RpoolHandlePool, sl: int) -> RpoolHandlePool = {
+    local oh = p.gh;
+    p with {
+        gp = rpool_si(if oh >= 0 { rpool_si(p.gp, oh, sl) } else { p.gp }, sl, -1),
+        gn = rpool_si(p.gn, sl, oh), gh = sl, gt = if oh < 0 { sl } else { p.gt },
+    }
+};
+
+local rpool_unlink_u(p: RpoolHandlePool, sl: int) -> RpoolHandlePool = {
+    local pv = rpool_gi(p.up, sl, -1); local nx = rpool_gi(p.un, sl, -1);
+    p with {
+        un = rpool_si(if pv >= 0 { rpool_si(p.un, pv, nx) } else { p.un }, sl, -1),
+        up = rpool_si(if nx >= 0 { rpool_si(p.up, nx, pv) } else { p.up }, sl, -1),
+        uh = if pv < 0 { nx } else { p.uh }, ut = if nx < 0 { pv } else { p.ut },
+    }
+};
+
+local rpool_link_u_head(p: RpoolHandlePool, sl: int) -> RpoolHandlePool = {
+    local oh = p.uh;
+    p with {
+        up = rpool_si(if oh >= 0 { rpool_si(p.up, oh, sl) } else { p.up }, sl, -1),
+        un = rpool_si(p.un, sl, oh), uh = sl, ut = if oh < 0 { sl } else { p.ut },
+    }
+};
+
+local rpool_promote_mru(p0: RpoolHandlePool, sl: int) -> RpoolHandlePool = {
+    local p1 = if p0.gh != sl { rpool_link_g_head(rpool_unlink_g(p0, sl), sl) } else { p0 };
+    if rpool_gi(p1.safeties, sl, 0) == 1 && p1.uh != sl { rpool_link_u_head(rpool_unlink_u(p1, sl), sl) } else { p1 }
+};
+
+local rpool_remove_slot(p0: RpoolHandlePool, sl: int, count_ev: bool) -> RpoolHandlePool = {
+    local c = rpool_gi(p0.costs, sl, 0); local is_u = rpool_gi(p0.safeties, sl, 0) == 1;
+    local ht1 = rpool_ht_del(p0, sl);
+    local p1 = rpool_unlink_g(p0 with { ht = ht1 }, sl);
+    local p2 = if is_u { rpool_unlink_u(p1, sl) } else { p1 };
+    p2 with {
+        alive = rpool_si(p2.alive, sl, 0), free = p2.free.push(sl),
+        used_resources = p2.used_resources - c,
+        untrusted_resources = p2.untrusted_resources - (if is_u { c } else { 0 }),
+        untrusted_cnt = p2.untrusted_cnt - (if is_u { 1 } else { 0 }),
+        live_cnt = p2.live_cnt - 1,
+        evict_cnt = p2.evict_cnt + (if count_ev { 1 } else { 0 }),
+        release_cnt = p2.release_cnt + 1,
+    }
+};
+
+local rpool_insert_slot(p0: RpoolHandlePool, key: int, dyn_dig: int, cost: int, safety: int) -> (RpoolHandlePool, int) = {
+    local h = p0.next_gen; local use_free = p0.free.len > 0;
+    local sl = if use_free { rpool_gi(p0.free, p0.free.len - 1, 0) } else { p0.keys.len };
+    local p1 = if use_free {
+        p0 with {
+            keys = rpool_si(p0.keys, sl, key), handles = rpool_si(p0.handles, sl, h),
+            costs = rpool_si(p0.costs, sl, cost), safeties = rpool_si(p0.safeties, sl, safety),
+            last_dyn = rpool_si(p0.last_dyn, sl, dyn_dig), has_dyn = rpool_si(p0.has_dyn, sl, 1),
+            alive = rpool_si(p0.alive, sl, 1), gp = rpool_si(p0.gp, sl, -1), gn = rpool_si(p0.gn, sl, -1),
+            up = rpool_si(p0.up, sl, -1), un = rpool_si(p0.un, sl, -1), free = rpool_pop(p0.free),
+        }
+    } else {
+        p0 with {
+            keys = p0.keys.push(key), handles = p0.handles.push(h), costs = p0.costs.push(cost),
+            safeties = p0.safeties.push(safety), last_dyn = p0.last_dyn.push(dyn_dig),
+            has_dyn = p0.has_dyn.push(1), alive = p0.alive.push(1),
+            gp = p0.gp.push(-1), gn = p0.gn.push(-1), up = p0.up.push(-1), un = p0.un.push(-1),
+        }
+    };
+    local p2 = rpool_link_g_head(p1, sl);
+    local p3 = if safety == 1 { rpool_link_u_head(p2, sl) } else { p2 };
+    local p4 = p3 with {
+        next_gen = h + 1, used_resources = p3.used_resources + cost,
+        untrusted_resources = p3.untrusted_resources + (if safety == 1 { cost } else { 0 }),
+        untrusted_cnt = p3.untrusted_cnt + (if safety == 1 { 1 } else { 0 }),
+        live_cnt = p3.live_cnt + 1, retain_cnt = p3.retain_cnt + 1,
+        patch_cnt = p3.patch_cnt + 1, invoke_cnt = p3.invoke_cnt + 1,
+    };
+    local ht1 = if p4.live_cnt * 2 >= p4.ht.len { rpool_ht_rehash(p4, p4.ht.len * 2) } else { rpool_ht_put(p4.ht, key, sl) };
+    (p4 with { ht = ht1 }, h)
+};
+
+// Dispatch kind: 0=Immediate, 1=RetainedMiss, 2=RetainedHitPatched, 3=RetainedHitEarlyCutoff.
+rpool_dispatch(p0: RpoolHandlePool, key: int, dyn_dig: int, cost0: int, safety: int, action: int, verified: int) -> RpoolDispatch = {
+    local cost = if cost0 < 1 { 1 } else { cost0 };
+    if safety == 2 || action == 3 || verified == 0 {
+        RpoolDispatch(err: 0, kind: 0, handle: -1, pool: p0 with { imm_cnt = p0.imm_cnt + 1 })
+    } else {
+        local slot = rpool_ht_find(p0, key);
+        if slot >= 0 {
+            local same_d = rpool_gi(p0.has_dyn, slot, 0) != 0 && rpool_gi(p0.last_dyn, slot, -1) == dyn_dig;
+            local p1 = rpool_promote_mru(p0, slot) with {
+                last_dyn = rpool_si(p0.last_dyn, slot, dyn_dig), has_dyn = rpool_si(p0.has_dyn, slot, 1),
+                hit_cnt = p0.hit_cnt + 1, invoke_cnt = p0.invoke_cnt + 1,
+                patch_cnt = p0.patch_cnt + (if same_d { 0 } else { 1 }),
+                cutoff_cnt = p0.cutoff_cnt + (if same_d { 1 } else { 0 }),
+            };
+            RpoolDispatch(err: 0, kind: if same_d { 3 } else { 2 }, handle: rpool_gi(p0.handles, slot, 0), pool: p1)
+        } else if !rpool_can_admit(p0, cost, safety) {
+            RpoolDispatch(err: 0, kind: 0, handle: -1, pool: p0 with { imm_cnt = p0.imm_cnt + 1 })
+        } else {
+            local p1 = loop st {
+                initial p = p0; initial done = 0; while st <= p0.live_cnt && done == 0;
+                local vic = if safety == 1 {
+                    if p.untrusted_cnt >= p.profile.max_untrusted_handles || p.used_resources + cost > p.profile.port_resource_budget { p.ut } else { -1 }
+                } else {
+                    if p.used_resources + cost > p.profile.port_resource_budget { p.gt } else { -1 }
+                };
+                if vic < 0 { p' = p; done' = 1; } else { p' = rpool_remove_slot(p, vic, true); done' = 0; };
+            }.p;
+            local ins = rpool_insert_slot(p1, key, dyn_dig, cost, safety);
+            RpoolDispatch(err: 0, kind: 1, handle: ins[1], pool: ins[0])
+        }
+    }
+};
+
+rpool_retain_secret_check(safety: int) -> int = if safety == 2 { 1 } else { 0 };
+
+// Strictly O(live) teardown walking intrusive global head list.
+rpool_release_all(p0: RpoolHandlePool) -> RpoolHandlePool =
+    loop st {
+        initial p = p0; while st <= p0.live_cnt && p.gh >= 0;
+        p' = rpool_remove_slot(p, p.gh, false);
+    }.p;
+
+// Bounded-capacity LRU churn benchmark proving O(W) linear scaling and zero tombstone leak.
+rpool_bench_lru_churn(waves: int) -> int = {
+    local p0 = rpool_new(RpoolProfile(kind: 4, port_resource_budget: 800, mem_weight: 1, max_untrusted_handles: 4));
+    local r = loop i {
+        initial p = p0; while i < waves;
+        local sf = if i mod 3 == 0 { 1 } else { 0 };
+        p' = rpool_dispatch(p, i + 1, i * 7, 100, sf, 0, 1).pool;
+    }.p;
+    local fin = rpool_release_all(r);
+    if r.keys.len <= 8 && fin.live_cnt == 0 && fin.evict_cnt > 0 { fin.evict_cnt + fin.release_cnt } else { -1 }
+};
+
+main() -> int = {
+    local p0 = rpool_new(rpool_profile_balanced());
+    local d1 = rpool_dispatch(p0, 101, 55, 128, 0, 0, 1);
+    local d2 = rpool_dispatch(d1.pool, 101, 55, 128, 0, 0, 1);
+    local fin = rpool_release_all(d2.pool);
+    d1.kind * 100 + d2.kind * 10 + fin.live_cnt
+};

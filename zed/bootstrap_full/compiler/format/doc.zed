@@ -1,0 +1,410 @@
+// Pure-Zed Canonical Wadler-Lindig 100-Column Layout Engine
+// (`zed/bootstrap_full/compiler/format/doc.zed`).
+//
+// Direct iterative flat-arena port of `crates/zed-syntax/src/format/doc.rs`:
+// supports Empty, Text, Line, SoftLine, HardLine, BlankLine, IfBreak, Nest,
+// Group, and Concat with O(1) flat-width caching, exact lookahead `fits`,
+// blank-line collapsing (<= 1 blank line), and trailing-newline normalization.
+
+struct FdocArena {
+    kinds: Vec(int),
+    a: Vec(int),
+    b: Vec(int),
+    flat_w: Vec(int),
+    text_buf: Vec(int),
+    children: Vec(int),
+}
+
+struct FdocAddRes {
+    arena: FdocArena,
+    id: int,
+}
+
+struct FdocRender {
+    out: Vec(int),
+    col: int,
+    pending_indent: int,
+    trailing_nl: int,
+}
+
+local fdoc_canon_width() -> int = 100;
+local fdoc_canon_indent() -> int = 2;
+local fdoc_broken() -> int = -1;
+
+local fdoc_k_text() -> int = 1;
+local fdoc_k_ifbreak() -> int = 6;
+local fdoc_k_nest() -> int = 7;
+local fdoc_k_group() -> int = 8;
+local fdoc_k_concat() -> int = 9;
+
+local fdoc_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+
+local fdoc_pop(v: Vec(int)) -> Vec(int) =
+    match v.pop() {
+        (r, _) -> r,
+        #empty -> v,
+    };
+
+fdoc_new_arena() -> FdocArena =
+    FdocArena(
+        kinds: [0, 2, 3, 4, 5],
+        a: [0, 0, 0, 0, 0],
+        b: [0, 0, 0, 0, 0],
+        flat_w: [0, 1, 0, -1, -1],
+        text_buf: [],
+        children: [],
+    );
+
+fdoc_empty_id() -> int = 0;
+fdoc_line_id() -> int = 1;
+fdoc_softline_id() -> int = 2;
+fdoc_hardline_id() -> int = 3;
+fdoc_blankline_id() -> int = 4;
+
+local fdoc_push_node(ar: FdocArena, kind: int, a: int, b: int, fw: int) -> FdocAddRes = {
+    local id = ar.kinds.len;
+    local na = FdocArena(
+        kinds: ar.kinds.push(kind),
+        a: ar.a.push(a),
+        b: ar.b.push(b),
+        flat_w: ar.flat_w.push(fw),
+        text_buf: ar.text_buf,
+        children: ar.children,
+    );
+    FdocAddRes(arena: na, id: id)
+};
+
+fdoc_text_bytes(ar: FdocArena, bs: Vec(int)) -> FdocAddRes =
+    if bs.len == 0 {
+        FdocAddRes(arena: ar, id: fdoc_empty_id())
+    } else {
+        local s0 = ar.text_buf.len;
+        local lp = loop i {
+            initial tb = ar.text_buf;
+            initial has_nl = false;
+            while i < bs.len;
+            local ch = fdoc_gi(bs, i, 32);
+            tb' = tb.push(ch);
+            has_nl' = has_nl || ch == 10;
+        };
+        local fw = if lp.has_nl { fdoc_broken() } else { bs.len };
+        local na = FdocArena(
+            kinds: ar.kinds,
+            a: ar.a,
+            b: ar.b,
+            flat_w: ar.flat_w,
+            text_buf: lp.tb,
+            children: ar.children,
+        );
+        fdoc_push_node(na, fdoc_k_text(), s0, lp.tb.len, fw)
+    };
+
+fdoc_text_slice(ar: FdocArena, src: Vec(int), lo: int, hi: int) -> FdocAddRes =
+    if hi <= lo {
+        FdocAddRes(arena: ar, id: fdoc_empty_id())
+    } else {
+        local s0 = ar.text_buf.len;
+        local lp = loop i {
+            initial tb = ar.text_buf;
+            initial has_nl = false;
+            while i < hi - lo;
+            local ch = fdoc_gi(src, lo + i, 32);
+            tb' = tb.push(ch);
+            has_nl' = has_nl || ch == 10;
+        };
+        local fw = if lp.has_nl { fdoc_broken() } else { hi - lo };
+        local na = FdocArena(
+            kinds: ar.kinds,
+            a: ar.a,
+            b: ar.b,
+            flat_w: ar.flat_w,
+            text_buf: lp.tb,
+            children: ar.children,
+        );
+        fdoc_push_node(na, fdoc_k_text(), s0, lp.tb.len, fw)
+    };
+
+fdoc_if_break(ar: FdocArena, broken_id: int, flat_id: int) -> FdocAddRes =
+    fdoc_push_node(ar, fdoc_k_ifbreak(), broken_id, flat_id, fdoc_gi(ar.flat_w, flat_id, 0));
+
+fdoc_nest(ar: FdocArena, indent: int, inner_id: int) -> FdocAddRes =
+    if inner_id == 0 || indent == 0 {
+        FdocAddRes(arena: ar, id: inner_id)
+    } else {
+        fdoc_push_node(ar, fdoc_k_nest(), indent, inner_id, fdoc_gi(ar.flat_w, inner_id, 0))
+    };
+
+fdoc_group(ar: FdocArena, inner_id: int) -> FdocAddRes =
+    if inner_id == 0 {
+        FdocAddRes(arena: ar, id: 0)
+    } else {
+        fdoc_push_node(ar, fdoc_k_group(), inner_id, 0, fdoc_gi(ar.flat_w, inner_id, 0))
+    };
+
+fdoc_concat(ar: FdocArena, items: Vec(int)) -> FdocAddRes = {
+    local start = ar.children.len;
+    local lp = loop i {
+        initial ch = ar.children;
+        initial cnt = 0;
+        initial fw = 0;
+        initial last_id = 0;
+        while i < items.len;
+        local cid = fdoc_gi(items, i, 0);
+        if cid == 0 {
+            ch' = ch;
+            cnt' = cnt;
+            fw' = fw;
+            last_id' = last_id;
+        } else {
+            local cw = fdoc_gi(ar.flat_w, cid, 0);
+            ch' = ch.push(cid);
+            cnt' = cnt + 1;
+            fw' = if fw < 0 || cw < 0 { -1 } else { fw + cw };
+            last_id' = cid;
+        };
+    };
+    if lp.cnt == 0 {
+        FdocAddRes(arena: ar, id: 0)
+    } else if lp.cnt == 1 {
+        FdocAddRes(arena: ar, id: lp.last_id)
+    } else {
+        local na = FdocArena(
+            kinds: ar.kinds,
+            a: ar.a,
+            b: ar.b,
+            flat_w: ar.flat_w,
+            text_buf: ar.text_buf,
+            children: lp.ch,
+        );
+        fdoc_push_node(na, fdoc_k_concat(), start, lp.cnt, lp.fw)
+    }
+};
+
+local fdoc_first_line_len(tb: Vec(int), s: int, e: int) -> int =
+    loop i {
+        initial acc = 0;
+        while i < e - s && fdoc_gi(tb, s + i, 10) != 10;
+        acc' = acc + 1;
+    }.acc;
+
+local fdoc_fits(
+    ar: FdocArena,
+    rem0: int,
+    inner: int,
+    st_mode: Vec(int),
+    st_doc: Vec(int),
+) -> bool = {
+    local iw = fdoc_gi(ar.flat_w, inner, 0);
+    if iw < 0 || iw > rem0 {
+        false
+    } else {
+        local lp = loop step {
+            initial rem = rem0 - iw;
+            initial r_idx = st_doc.len;
+            initial pm: Vec(int) = [];
+            initial pd: Vec(int) = [];
+            initial done = 0;
+            while step < 262144 && done == 0;
+            local has_p = pd.len > 0;
+            if !has_p && r_idx <= 0 {
+                rem' = rem; r_idx' = r_idx; pm' = pm; pd' = pd; done' = 1;
+            } else {
+                local mode = if has_p { fdoc_gi(pm, pm.len - 1, 1) } else { fdoc_gi(st_mode, r_idx - 1, 1) };
+                local doc = if has_p { fdoc_gi(pd, pd.len - 1, 0) } else { fdoc_gi(st_doc, r_idx - 1, 0) };
+                local pm1 = if has_p { fdoc_pop(pm) } else { pm };
+                local pd1 = if has_p { fdoc_pop(pd) } else { pd };
+                local r1 = if has_p { r_idx } else { r_idx - 1 };
+                if mode == 0 {
+                    local w = fdoc_gi(ar.flat_w, doc, 0);
+                    if w < 0 || w > rem {
+                        rem' = rem; r_idx' = r1; pm' = pm1; pd' = pd1; done' = -1;
+                    } else {
+                        rem' = rem - w; r_idx' = r1; pm' = pm1; pd' = pd1; done' = 0;
+                    };
+                } else {
+                    local k = fdoc_gi(ar.kinds, doc, 0);
+                    if k == 0 {
+                        rem' = rem; r_idx' = r1; pm' = pm1; pd' = pd1; done' = 0;
+                    } else if k == 2 || k == 3 || k == 4 || k == 5 {
+                        rem' = rem; r_idx' = r1; pm' = pm1; pd' = pd1; done' = 1;
+                    } else if k == 1 {
+                        local w = fdoc_gi(ar.flat_w, doc, 0);
+                        if w < 0 {
+                            local fl = fdoc_first_line_len(ar.text_buf, fdoc_gi(ar.a, doc, 0), fdoc_gi(ar.b, doc, 0));
+                            rem' = rem; r_idx' = r1; pm' = pm1; pd' = pd1; done' = if fl <= rem { 1 } else { -1 };
+                        } else if w > rem {
+                            rem' = rem; r_idx' = r1; pm' = pm1; pd' = pd1; done' = -1;
+                        } else {
+                            rem' = rem - w; r_idx' = r1; pm' = pm1; pd' = pd1; done' = 0;
+                        };
+                    } else if k == 6 {
+                        rem' = rem; r_idx' = r1; pm' = pm1.push(1); pd' = pd1.push(fdoc_gi(ar.a, doc, 0)); done' = 0;
+                    } else if k == 7 {
+                        rem' = rem; r_idx' = r1; pm' = pm1.push(1); pd' = pd1.push(fdoc_gi(ar.b, doc, 0)); done' = 0;
+                    } else if k == 8 {
+                        rem' = rem; r_idx' = r1; pm' = pm1.push(1); pd' = pd1.push(fdoc_gi(ar.a, doc, 0)); done' = 0;
+                    } else {
+                        local cs = fdoc_gi(ar.a, doc, 0);
+                        local cl = fdoc_gi(ar.b, doc, 0);
+                        local pushed = loop j {
+                            initial qm = pm1; initial qd = pd1;
+                            while j < cl;
+                            qm' = qm.push(1);
+                            qd' = qd.push(fdoc_gi(ar.children, cs + cl - 1 - j, 0));
+                        };
+                        rem' = rem; r_idx' = r1; pm' = pushed.qm; pd' = pushed.qd; done' = 0;
+                    };
+                };
+            };
+        };
+        lp.done == 1
+    }
+};
+
+local fdoc_emit_spaces(out: Vec(int), n: int) -> Vec(int) =
+    loop i { initial o = out; while i < n; o' = o.push(32); }.o;
+
+local fdoc_emit_text(rs: FdocRender, tb: Vec(int), s: int, e: int) -> FdocRender =
+    if e <= s {
+        rs
+    } else {
+        local o0 = if rs.col == 0 && rs.pending_indent > 0 { fdoc_emit_spaces(rs.out, rs.pending_indent) } else { rs.out };
+        local c0 = if rs.col == 0 && rs.pending_indent > 0 { rs.pending_indent } else { rs.col };
+        local lp = loop i {
+            initial o = o0;
+            initial c = c0;
+            initial last_was_nl = false;
+            while i < e - s;
+            local b = fdoc_gi(tb, s + i, 32);
+            o' = o.push(b);
+            c' = if b == 10 { 0 } else { c + 1 };
+            last_was_nl' = b == 10;
+        };
+        FdocRender(
+            out: lp.o,
+            col: lp.c,
+            pending_indent: 0,
+            trailing_nl: if lp.last_was_nl { 1 } else { 0 },
+        )
+    };
+
+local fdoc_emit_space(rs: FdocRender) -> FdocRender = {
+    local o0 = if rs.col == 0 && rs.pending_indent > 0 { fdoc_emit_spaces(rs.out, rs.pending_indent) } else { rs.out };
+    local c0 = if rs.col == 0 && rs.pending_indent > 0 { rs.pending_indent } else { rs.col };
+    FdocRender(out: o0.push(32), col: c0 + 1, pending_indent: 0, trailing_nl: 0)
+};
+
+local fdoc_emit_nl(rs: FdocRender, ind: int) -> FdocRender =
+    if rs.out.len == 0 {
+        FdocRender(out: rs.out, col: rs.col, pending_indent: ind, trailing_nl: rs.trailing_nl)
+    } else if rs.trailing_nl == 0 {
+        FdocRender(out: rs.out.push(10), col: 0, pending_indent: ind, trailing_nl: 1)
+    } else {
+        FdocRender(out: rs.out, col: 0, pending_indent: ind, trailing_nl: rs.trailing_nl)
+    };
+
+local fdoc_emit_blank(rs: FdocRender, ind: int) -> FdocRender =
+    if rs.out.len == 0 {
+        FdocRender(out: rs.out, col: rs.col, pending_indent: ind, trailing_nl: rs.trailing_nl)
+    } else {
+        local o1 = if rs.trailing_nl < 1 { rs.out.push(10) } else { rs.out };
+        local t1 = if rs.trailing_nl < 1 { 1 } else { rs.trailing_nl };
+        local o2 = if t1 < 2 { o1.push(10) } else { o1 };
+        FdocRender(out: o2, col: 0, pending_indent: ind, trailing_nl: 2)
+    };
+
+local fdoc_finalize(out: Vec(int)) -> Vec(int) = {
+    local end_i = loop step {
+        initial k = out.len;
+        while step < out.len && k > 0 && (fdoc_gi(out, k - 1, 0) == 10 || fdoc_gi(out, k - 1, 0) == 32 || fdoc_gi(out, k - 1, 0) == 9);
+        k' = k - 1;
+    }.k;
+    local clean = loop i {
+        initial o: Vec(int) = [];
+        while i < end_i;
+        o' = o.push(fdoc_gi(out, i, 0));
+    }.o;
+    if clean.len > 0 { clean.push(10) } else { clean }
+};
+
+fdoc_render(ar: FdocArena, root: int, max_width: int) -> Vec(int) = {
+    local lp = loop step {
+        initial si: Vec(int) = [0];
+        initial sm: Vec(int) = [1];
+        initial sd: Vec(int) = [root];
+        initial rs = FdocRender(out: [], col: 0, pending_indent: 0, trailing_nl: 0);
+        while step < 262144 && sd.len > 0;
+        local ind = fdoc_gi(si, si.len - 1, 0);
+        local mode = fdoc_gi(sm, sm.len - 1, 1);
+        local doc = fdoc_gi(sd, sd.len - 1, 0);
+        local si1 = fdoc_pop(si);
+        local sm1 = fdoc_pop(sm);
+        local sd1 = fdoc_pop(sd);
+        local k = fdoc_gi(ar.kinds, doc, 0);
+        if k == 0 {
+            si' = si1; sm' = sm1; sd' = sd1; rs' = rs;
+        } else if k == 1 {
+            si' = si1; sm' = sm1; sd' = sd1;
+            rs' = fdoc_emit_text(rs, ar.text_buf, fdoc_gi(ar.a, doc, 0), fdoc_gi(ar.b, doc, 0));
+        } else if k == 2 {
+            si' = si1; sm' = sm1; sd' = sd1;
+            rs' = if mode == 0 { fdoc_emit_space(rs) } else { fdoc_emit_nl(rs, ind) };
+        } else if k == 3 {
+            si' = si1; sm' = sm1; sd' = sd1;
+            rs' = if mode == 1 { fdoc_emit_nl(rs, ind) } else { rs };
+        } else if k == 4 {
+            si' = si1; sm' = sm1; sd' = sd1; rs' = fdoc_emit_nl(rs, ind);
+        } else if k == 5 {
+            si' = si1; sm' = sm1; sd' = sd1; rs' = fdoc_emit_blank(rs, ind);
+        } else if k == 6 {
+            local chosen = if mode == 0 { fdoc_gi(ar.b, doc, 0) } else { fdoc_gi(ar.a, doc, 0) };
+            si' = si1.push(ind); sm' = sm1.push(mode); sd' = sd1.push(chosen); rs' = rs;
+        } else if k == 7 {
+            si' = si1.push(ind + fdoc_gi(ar.a, doc, 0)); sm' = sm1.push(mode); sd' = sd1.push(fdoc_gi(ar.b, doc, 0)); rs' = rs;
+        } else if k == 8 {
+            local inner = fdoc_gi(ar.a, doc, 0);
+            local eff_col = if rs.col == 0 { rs.pending_indent } else { rs.col };
+            local rem = if max_width > eff_col { max_width - eff_col } else { 0 };
+            local ch_m = if mode == 0 { 0 } else if fdoc_fits(ar, rem, inner, sm1, sd1) { 0 } else { 1 };
+            si' = si1.push(ind); sm' = sm1.push(ch_m); sd' = sd1.push(inner); rs' = rs;
+        } else {
+            local cs = fdoc_gi(ar.a, doc, 0);
+            local cl = fdoc_gi(ar.b, doc, 0);
+            local pushed = loop j {
+                initial qi = si1; initial qm = sm1; initial qd = sd1;
+                while j < cl;
+                qi' = qi.push(ind);
+                qm' = qm.push(mode);
+                qd' = qd.push(fdoc_gi(ar.children, cs + cl - 1 - j, 0));
+            };
+            si' = pushed.qi; sm' = pushed.qm; sd' = pushed.qd; rs' = rs;
+        };
+    };
+    fdoc_finalize(lp.rs.out)
+};
+
+// Linear O(N) scaling driver rendering N grouped statements at CANON_LINE_WIDTH = 100.
+fdoc_bench_layout(n: int) -> int = {
+    local a0 = fdoc_new_arena();
+    local r_fn = fdoc_text_bytes(a0, [102, 40, 120, 41, 32, 61, 32, 123]);
+    local r_stmt = fdoc_text_bytes(r_fn.arena, [108, 111, 99, 97, 108, 32, 118, 32, 61, 32, 120, 32, 43, 32, 49, 59]);
+    local r_end = fdoc_text_bytes(r_stmt.arena, [125, 59]);
+    local r_comma = fdoc_text_bytes(r_end.arena, [44]);
+    local r_trail = fdoc_if_break(r_comma.arena, r_comma.id, fdoc_empty_id());
+    local built = loop i {
+        initial ar = r_trail.arena;
+        initial docs: Vec(int) = [];
+        while i < n;
+        local body = fdoc_concat(ar, [fdoc_line_id(), r_stmt.id, r_trail.id]);
+        local nst = fdoc_nest(body.arena, fdoc_canon_indent(), body.id);
+        local all = fdoc_concat(nst.arena, [r_fn.id, nst.id, fdoc_line_id(), r_end.id]);
+        local grp = fdoc_group(all.arena, all.id);
+        ar' = grp.arena;
+        docs' = docs.push(grp.id).push(fdoc_hardline_id());
+    };
+    local root = fdoc_concat(built.ar, built.docs);
+    local rendered = fdoc_render(root.arena, root.id, fdoc_canon_width());
+    rendered.len
+};
+
+main() -> int = fdoc_bench_layout(8);

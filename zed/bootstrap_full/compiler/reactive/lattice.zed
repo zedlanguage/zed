@@ -1,0 +1,398 @@
+// Pure-Zed Five-Tier ChangeStratum Lattice & O(V + E) Hot-Path Partitioner
+// (`zed/bootstrap_full/compiler/reactive/lattice.zed`).
+//
+// Exact iterative O(V + E) port of `crates/zed-stage/src/reactive/{model,cost,seed,lattice}.rs`:
+// - Five-tier ChangeStratum total order: Static < InitOnce < LoopInvariant(d) < WaveReactive(D) < HotTransient
+// - O(V + E) region hierarchy (loop_depth, in_cond, in_crypto, enclosing_theta)
+// - True O(V + E) CSR value-consumer & region-node FIFO worklist monotone propagation
+//   (no pass-count cap; handles arbitrary-length reverse-ordered DAG chains in linear time)
+// - O(V + E) reverse-topological downstream eval cost DP.
+
+struct RlatRegionMeta {
+    loop_depth: Vec(int), in_cond: Vec(int), in_crypto: Vec(int), enclosing_theta: Vec(int),
+}
+
+struct RlatGraph {
+    n_len: int, v_len: int, r_len: int, in_cryptosafe: int,
+    reg_kind: Vec(int), reg_parent: Vec(int), reg_owner: Vec(int),
+    rp_s: Vec(int), rp_l: Vec(int), reg_params: Vec(int),
+    rr_s: Vec(int), rr_l: Vec(int), reg_results: Vec(int),
+    node_kind: Vec(int), node_region: Vec(int), node_param_idx: Vec(int),
+    in_s: Vec(int), in_l: Vec(int), node_in: Vec(int),
+    out_s: Vec(int), out_l: Vec(int), node_out: Vec(int),
+    cr_s: Vec(int), cr_l: Vec(int), node_cr: Vec(int),
+    val_seed_s: Vec(int), val_seed_sec: Vec(int), val_seed_unt: Vec(int),
+    node_seed_sec: Vec(int), node_seed_unt: Vec(int), node_seed_imp: Vec(int),
+    node_costs: Vec(int),
+}
+
+struct RlatAdj {
+    vc_s: Vec(int), vc_l: Vec(int), vc_nodes: Vec(int),
+    rn_s: Vec(int), rn_l: Vec(int), rn_nodes: Vec(int),
+}
+
+struct RlatState {
+    vs: Vec(int), vsec: Vec(int), vunt: Vec(int),
+    ns: Vec(int), nsec: Vec(int), nunt: Vec(int), nimp: Vec(int),
+    cs: Vec(int), csec: Vec(int), cunt: Vec(int),
+    inq: Vec(int), queue: Vec(int),
+}
+
+struct RlatResult {
+    node_strata: Vec(int), value_strata: Vec(int),
+    node_secret: Vec(int), node_untrusted: Vec(int), node_impure: Vec(int),
+    downstream_costs: Vec(int), loop_depth: Vec(int), in_cond: Vec(int),
+    enclosing_theta: Vec(int),
+}
+
+rlat_static() -> int = 0;
+rlat_init_once() -> int = 65536;
+rlat_loop_inv(d: int) -> int = 131072 + d;
+rlat_wave(d: int) -> int = 196608 + d;
+rlat_hot() -> int = 262144;
+
+rlat_tier(s: int) -> int = s div 65536;
+rlat_depth(s: int) -> int = s mod 65536;
+rlat_join(a: int, b: int) -> int = if a >= b { a } else { b };
+rlat_is_hot_path(s: int, wave_depth: int) -> bool = s >= rlat_wave(wave_depth);
+
+local rlat_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+local rlat_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+local rlat_fill(n: int, x: int) -> Vec(int) =
+    loop i { initial o: Vec(int) = []; while i < n; o' = o.push(x); }.o;
+
+rlat_compute_region_meta(g: RlatGraph) -> RlatRegionMeta = {
+    local lp = loop r {
+        initial dep: Vec(int) = []; initial cond: Vec(int) = [];
+        initial cry: Vec(int) = []; initial th: Vec(int) = [];
+        while r < g.r_len;
+        local walk = loop st {
+            initial cur = r; initial d = 0; initial c = 0;
+            initial cr = g.in_cryptosafe; initial enc = -1; initial hit_lam = 0;
+            while st < g.r_len + 1 && cur >= 0;
+            local rk = rlat_gi(g.reg_kind, cur, 0);
+            local ow = rlat_gi(g.reg_owner, cur, -1);
+            local ok = if ow >= 0 { rlat_gi(g.node_kind, ow, 0) } else { 0 };
+            d' = d + (if hit_lam == 0 && rk == 2 { 1 } else { 0 });
+            c' = if c != 0 || rk == 1 || (rk >= 3 && rk <= 7) { 1 } else { 0 };
+            cr' = if cr != 0 || ok == 9 { 1 } else { 0 };
+            enc' = if hit_lam == 0 && enc < 0 && rk == 2 { ow } else { enc };
+            hit_lam' = if hit_lam != 0 || rk == 1 { 1 } else { 0 };
+            cur' = rlat_gi(g.reg_parent, cur, -1);
+        };
+        dep' = dep.push(walk.d); cond' = cond.push(walk.c);
+        cry' = cry.push(walk.cr); th' = th.push(walk.enc);
+    };
+    RlatRegionMeta(loop_depth: lp.dep, in_cond: lp.cond, in_crypto: lp.cry, enclosing_theta: lp.th)
+};
+
+local rlat_build_csr(buckets: int, keys: Vec(int), vals: Vec(int)) -> (Vec(int), Vec(int), Vec(int)) = {
+    local cnt = loop i {
+        initial c = rlat_fill(buckets, 0); while i < keys.len;
+        local k = rlat_gi(keys, i, -1);
+        c' = if k >= 0 && k < buckets { rlat_si(c, k, rlat_gi(c, k, 0) + 1) } else { c };
+    }.c;
+    local offs = loop i { initial s: Vec(int) = []; initial tot = 0; while i < buckets; s' = s.push(tot); tot' = tot + rlat_gi(cnt, i, 0); };
+    local filled = loop i {
+        initial cur = offs.s; initial out = rlat_fill(offs.tot, 0); while i < keys.len;
+        local k = rlat_gi(keys, i, -1);
+        if k >= 0 && k < buckets {
+            local p = rlat_gi(cur, k, 0);
+            out' = rlat_si(out, p, rlat_gi(vals, i, 0)); cur' = rlat_si(cur, k, p + 1);
+        } else { out' = out; cur' = cur; };
+    };
+    (offs.s, cnt, filled.out)
+};
+
+local rlat_build_adj(g: RlatGraph) -> RlatAdj = {
+    local edges = loop i {
+        initial vk: Vec(int) = []; initial vv: Vec(int) = [];
+        initial rk: Vec(int) = []; initial rv: Vec(int) = [];
+        while i < g.n_len;
+        local nr = rlat_gi(g.node_region, i, 0);
+        local rk1 = rk.push(nr); local rv1 = rv.push(i);
+        local is0 = rlat_gi(g.in_s, i, 0); local il0 = rlat_gi(g.in_l, i, 0);
+        local e1 = loop j {
+            initial a = vk; initial b = vv; while j < il0;
+            a' = a.push(rlat_gi(g.node_in, is0 + j, 0)); b' = b.push(i);
+        };
+        local pv = if rlat_gi(g.node_kind, i, 0) == 4 && rlat_gi(g.node_param_idx, i, 0) < rlat_gi(g.rp_l, nr, 0) {
+            rlat_gi(g.reg_params, rlat_gi(g.rp_s, nr, 0) + rlat_gi(g.node_param_idx, i, 0), -1)
+        } else { -1 };
+        local a2 = if pv >= 0 { e1.a.push(pv) } else { e1.a };
+        local b2 = if pv >= 0 { e1.b.push(i) } else { e1.b };
+        local crs = rlat_gi(g.cr_s, i, 0); local crl = rlat_gi(g.cr_l, i, 0);
+        local e3 = loop bi {
+            initial a = a2; initial b = b2; while bi < crl;
+            local cr = rlat_gi(g.node_cr, crs + bi, 0);
+            local rrs = rlat_gi(g.rr_s, cr, 0); local rrl = rlat_gi(g.rr_l, cr, 0);
+            local inner = loop k {
+                initial xa = a; initial xb = b; while k < rrl;
+                xa' = xa.push(rlat_gi(g.reg_results, rrs + k, 0)); xb' = xb.push(i);
+            };
+            a' = inner.xa; b' = inner.xb;
+        };
+        vk' = e3.a; vv' = e3.b; rk' = rk1; rv' = rv1;
+    };
+    local vc = rlat_build_csr(g.v_len, edges.vk, edges.vv);
+    local rn = rlat_build_csr(g.r_len, edges.rk, edges.rv);
+    RlatAdj(vc_s: vc[0], vc_l: vc[1], vc_nodes: vc[2], rn_s: rn[0], rn_l: rn[1], rn_nodes: rn[2])
+};
+
+local rlat_enq_slice(st: RlatState, nodes: Vec(int), s0: int, cnt: int) -> RlatState = {
+    local lp = loop k {
+        initial inq = st.inq; initial q = st.queue; while k < cnt;
+        local dst = rlat_gi(nodes, s0 + k, 0);
+        if rlat_gi(inq, dst, 1) == 0 { inq' = rlat_si(inq, dst, 1); q' = q.push(dst); }
+        else { inq' = inq; q' = q; };
+    };
+    st with { inq = lp.inq, queue = lp.q }
+};
+
+local rlat_bump_val(st: RlatState, adj: RlatAdj, vid: int, s: int, sec: int, unt: int) -> RlatState = {
+    local os = rlat_gi(st.vs, vid, 0); local osc = rlat_gi(st.vsec, vid, 0); local oun = rlat_gi(st.vunt, vid, 0);
+    local ns = if sec != 0 { rlat_hot() } else { rlat_join(os, s) };
+    local nsc = if osc != 0 || sec != 0 { 1 } else { 0 };
+    local nun = if oun != 0 || unt != 0 { 1 } else { 0 };
+    if ns != os || nsc != osc || nun != oun {
+        local s1 = st with { vs = rlat_si(st.vs, vid, ns), vsec = rlat_si(st.vsec, vid, nsc), vunt = rlat_si(st.vunt, vid, nun) };
+        rlat_enq_slice(s1, adj.vc_nodes, rlat_gi(adj.vc_s, vid, 0), rlat_gi(adj.vc_l, vid, 0))
+    } else { st }
+};
+
+local rlat_bump_region(st: RlatState, adj: RlatAdj, br: int, s: int, sec: int, unt: int) -> RlatState = {
+    local ns = if sec != 0 { rlat_hot() } else { rlat_join(rlat_gi(st.cs, br, 0), s) };
+    local nsc = if rlat_gi(st.csec, br, 0) != 0 || sec != 0 { 1 } else { 0 };
+    local nun = if rlat_gi(st.cunt, br, 0) != 0 || unt != 0 { 1 } else { 0 };
+    if ns != rlat_gi(st.cs, br, 0) || nsc != rlat_gi(st.csec, br, 0) || nun != rlat_gi(st.cunt, br, 0) {
+        local s1 = st with { cs = rlat_si(st.cs, br, ns), csec = rlat_si(st.csec, br, nsc), cunt = rlat_si(st.cunt, br, nun) };
+        rlat_enq_slice(s1, adj.rn_nodes, rlat_gi(adj.rn_s, br, 0), rlat_gi(adj.rn_l, br, 0))
+    } else { st }
+};
+
+local rlat_seed_state(g: RlatGraph, meta: RlatRegionMeta) -> RlatState = {
+    local v0 = loop v {
+        initial vs: Vec(int) = []; initial vsec: Vec(int) = []; initial vunt: Vec(int) = []; while v < g.v_len;
+        local sec = if g.in_cryptosafe != 0 || rlat_gi(g.val_seed_sec, v, 0) != 0 { 1 } else { 0 };
+        vs' = vs.push(if sec != 0 { rlat_hot() } else { rlat_gi(g.val_seed_s, v, 0) });
+        vsec' = vsec.push(sec); vunt' = vunt.push(if rlat_gi(g.val_seed_unt, v, 0) != 0 { 1 } else { 0 });
+    };
+    local v1 = loop r {
+        initial vs = v0.vs; while r < g.r_len;
+        local rk = rlat_gi(g.reg_kind, r, 0);
+        if rk == 0 || rk == 1 {
+            local ps = rlat_gi(g.rp_s, r, 0); local pl = rlat_gi(g.rp_l, r, 0);
+            vs' = loop k {
+                initial a = vs; while k < pl; local pv = rlat_gi(g.reg_params, ps + k, 0);
+                a' = rlat_si(a, pv, rlat_join(rlat_gi(a, pv, 0), rlat_init_once()));
+            }.a;
+        } else { vs' = vs; };
+    }.vs;
+    local sn = loop i {
+        initial ns: Vec(int) = []; initial nsec: Vec(int) = []; initial nunt: Vec(int) = [];
+        initial nimp: Vec(int) = []; initial vs = v1; initial q: Vec(int) = [];
+        while i < g.n_len;
+        local nk = rlat_gi(g.node_kind, i, 0); local nr = rlat_gi(g.node_region, i, 0);
+        local imp = if nk == 3 || rlat_gi(g.node_seed_imp, i, 0) != 0 { 1 } else { 0 };
+        local sec = if g.in_cryptosafe != 0 || rlat_gi(g.node_seed_sec, i, 0) != 0 || rlat_gi(meta.in_crypto, nr, 0) != 0 { 1 } else { 0 };
+        local unt = if rlat_gi(g.node_seed_unt, i, 0) != 0 { 1 } else { 0 };
+        ns' = ns.push(if sec != 0 || imp != 0 { rlat_hot() } else { 0 });
+        nsec' = nsec.push(sec); nunt' = nunt.push(unt); nimp' = nimp.push(imp); q' = q.push(i);
+        if nk == 5 && rlat_gi(g.cr_l, i, 0) > 0 {
+            local br = rlat_gi(g.node_cr, rlat_gi(g.cr_s, i, 0), 0);
+            local dep = rlat_gi(meta.loop_depth, br, 1); local d1 = if dep < 1 { 1 } else { dep };
+            local ps = rlat_gi(g.rp_s, br, 0); local pl = rlat_gi(g.rp_l, br, 0);
+            local rs = rlat_gi(g.rr_s, br, 0); local rl = rlat_gi(g.rr_l, br, 0);
+            vs' = loop k {
+                initial a = vs; while k < pl; local pv = rlat_gi(g.reg_params, ps + k, 0);
+                local rv = if k + 1 < rl { rlat_gi(g.reg_results, rs + k + 1, -1) } else { -1 };
+                a' = if rv != pv { rlat_si(a, pv, rlat_join(rlat_gi(a, pv, 0), rlat_loop_inv(d1))) } else { a };
+            }.a;
+        } else { vs' = vs; };
+    };
+    RlatState(
+        vs: sn.vs, vsec: v0.vsec, vunt: v0.vunt, ns: sn.ns, nsec: sn.nsec, nunt: sn.nunt, nimp: sn.nimp,
+        cs: rlat_fill(g.r_len, 0), csec: rlat_fill(g.r_len, 0), cunt: rlat_fill(g.r_len, 0),
+        inq: rlat_fill(g.n_len, 1), queue: sn.q,
+    )
+};
+
+local rlat_prop_theta(g: RlatGraph, adj: RlatAdj, st: RlatState, i: int, ctrl_s: int, sc1: int, un1: int) -> RlatState = {
+    local br = rlat_gi(g.node_cr, rlat_gi(g.cr_s, i, 0), 0);
+    local rr0 = rlat_gi(g.rr_s, br, 0); local rrl = rlat_gi(g.rr_l, br, 0);
+    local pv0 = if rrl > 0 { rlat_gi(g.reg_results, rr0, -1) } else { -1 };
+    local pred_s = if pv0 >= 0 { rlat_gi(st.vs, pv0, 0) } else { 0 };
+    local pred_sc = if sc1 != 0 || (pv0 >= 0 && rlat_gi(st.vsec, pv0, 0) != 0) { 1 } else { 0 };
+    local pred_un = if un1 != 0 || (pv0 >= 0 && rlat_gi(st.vunt, pv0, 0) != 0) { 1 } else { 0 };
+    local s1 = rlat_bump_region(st, adj, br, ctrl_s, pred_sc, pred_un);
+    local is0 = rlat_gi(g.in_s, i, 0); local il0 = rlat_gi(g.in_l, i, 0);
+    local os = rlat_gi(g.out_s, i, 0); local ol = rlat_gi(g.out_l, i, 0);
+    local rps = rlat_gi(g.rp_s, br, 0); local rpl = rlat_gi(g.rp_l, br, 0);
+    loop k {
+        initial s = s1; while k < rpl;
+        local pv = rlat_gi(g.reg_params, rps + k, 0);
+        local s2 = if k < il0 {
+            local iv = rlat_gi(g.node_in, is0 + k, 0);
+            rlat_bump_val(s, adj, pv, rlat_gi(s.vs, iv, 0), if rlat_gi(s.vsec, iv, 0) != 0 || pred_sc != 0 { 1 } else { 0 }, if rlat_gi(s.vunt, iv, 0) != 0 || pred_un != 0 { 1 } else { 0 })
+        } else { s };
+        local s3 = if k + 1 < rrl {
+            local rv = rlat_gi(g.reg_results, rr0 + k + 1, 0);
+            rlat_bump_val(s2, adj, pv, rlat_gi(s2.vs, rv, 0), if rlat_gi(s2.vsec, rv, 0) != 0 || pred_sc != 0 { 1 } else { 0 }, if rlat_gi(s2.vunt, rv, 0) != 0 || pred_un != 0 { 1 } else { 0 })
+        } else { s2 };
+        s' = if k + 1 < rrl && k < ol {
+            local rv = rlat_gi(g.reg_results, rr0 + k + 1, 0);
+            rlat_bump_val(s3, adj, rlat_gi(g.node_out, os + k, 0), rlat_join(rlat_gi(s3.vs, rv, 0), pred_s), if rlat_gi(s3.vsec, rv, 0) != 0 || pred_sc != 0 { 1 } else { 0 }, if rlat_gi(s3.vunt, rv, 0) != 0 || pred_un != 0 { 1 } else { 0 })
+        } else { s3 };
+    }.s
+};
+
+local rlat_prop_gamma(g: RlatGraph, adj: RlatAdj, st: RlatState, i: int, ctrl_s: int, sc1: int, un1: int) -> RlatState = {
+    local is0 = rlat_gi(g.in_s, i, 0); local il0 = rlat_gi(g.in_l, i, 0);
+    local os = rlat_gi(g.out_s, i, 0); local ol = rlat_gi(g.out_l, i, 0);
+    local crs = rlat_gi(g.cr_s, i, 0); local crl = rlat_gi(g.cr_l, i, 0);
+    local sv = if il0 > 0 { rlat_gi(g.node_in, is0, -1) } else { -1 };
+    local sel_s = rlat_join(if sv >= 0 { rlat_gi(st.vs, sv, 0) } else { 0 }, ctrl_s);
+    local sel_sc = if sc1 != 0 || (sv >= 0 && rlat_gi(st.vsec, sv, 0) != 0) { 1 } else { 0 };
+    local sel_un = if un1 != 0 || (sv >= 0 && rlat_gi(st.vunt, sv, 0) != 0) { 1 } else { 0 };
+    loop bi {
+        initial s = st; while bi < crl;
+        local br = rlat_gi(g.node_cr, crs + bi, 0);
+        local s1 = rlat_bump_region(s, adj, br, sel_s, sel_sc, sel_un);
+        local rps = rlat_gi(g.rp_s, br, 0); local rpl = rlat_gi(g.rp_l, br, 0);
+        local s2 = loop k {
+            initial x = s1; while k < rpl;
+            local iv = if k + 1 < il0 { rlat_gi(g.node_in, is0 + k + 1, -1) } else { -1 };
+            local is_s = if iv >= 0 { rlat_gi(x.vs, iv, 0) } else { 0 };
+            local is_sc = if iv >= 0 && rlat_gi(x.vsec, iv, 0) != 0 { 1 } else { 0 };
+            local is_un = if iv >= 0 && rlat_gi(x.vunt, iv, 0) != 0 { 1 } else { 0 };
+            x' = rlat_bump_val(x, adj, rlat_gi(g.reg_params, rps + k, 0), rlat_join(is_s, sel_s), if is_sc != 0 || sel_sc != 0 { 1 } else { 0 }, if is_un != 0 || sel_un != 0 { 1 } else { 0 });
+        }.x;
+        local rrs = rlat_gi(g.rr_s, br, 0); local rrl = rlat_gi(g.rr_l, br, 0);
+        s' = loop k {
+            initial x = s2; while k < rrl && k < ol;
+            local rv = rlat_gi(g.reg_results, rrs + k, 0);
+            x' = rlat_bump_val(x, adj, rlat_gi(g.node_out, os + k, 0), rlat_join(rlat_gi(x.vs, rv, 0), sel_s), if rlat_gi(x.vsec, rv, 0) != 0 || sel_sc != 0 { 1 } else { 0 }, if rlat_gi(x.vunt, rv, 0) != 0 || sel_un != 0 { 1 } else { 0 });
+        }.x;
+    }.s
+};
+
+local rlat_prop_lambda(g: RlatGraph, adj: RlatAdj, st: RlatState, i: int, s2: int, sc1: int, un1: int) -> RlatState = {
+    local br = rlat_gi(g.node_cr, rlat_gi(g.cr_s, i, 0), 0);
+    local s_r = rlat_bump_region(st, adj, br, 0, sc1, un1);
+    local rps = rlat_gi(g.rp_s, br, 0); local rpl = rlat_gi(g.rp_l, br, 0);
+    local ps = rlat_join(s2, rlat_init_once());
+    local s_p = loop k {
+        initial x = s_r; while k < rpl;
+        x' = rlat_bump_val(x, adj, rlat_gi(g.reg_params, rps + k, 0), ps, sc1, un1);
+    }.x;
+    local os = rlat_gi(g.out_s, i, 0); local ol = rlat_gi(g.out_l, i, 0);
+    loop k { initial x = s_p; while k < ol; x' = rlat_bump_val(x, adj, rlat_gi(g.node_out, os + k, 0), s2, sc1, un1); }.x
+};
+
+local rlat_prop_node(g: RlatGraph, adj: RlatAdj, st: RlatState, i: int) -> RlatState = {
+    local nk = rlat_gi(g.node_kind, i, 0); local nr = rlat_gi(g.node_region, i, 0);
+    local ctrl_s = rlat_gi(st.cs, nr, 0);
+    local il = loop j {
+        initial s = rlat_join(rlat_gi(st.ns, i, 0), ctrl_s);
+        initial sc = if rlat_gi(st.nsec, i, 0) != 0 || rlat_gi(st.csec, nr, 0) != 0 { 1 } else { 0 };
+        initial un = if rlat_gi(st.nunt, i, 0) != 0 || rlat_gi(st.cunt, nr, 0) != 0 { 1 } else { 0 };
+        while j < rlat_gi(g.in_l, i, 0);
+        local iv = rlat_gi(g.node_in, rlat_gi(g.in_s, i, 0) + j, 0);
+        s' = rlat_join(s, rlat_gi(st.vs, iv, 0));
+        sc' = if sc != 0 || rlat_gi(st.vsec, iv, 0) != 0 { 1 } else { 0 };
+        un' = if un != 0 || rlat_gi(st.vunt, iv, 0) != 0 { 1 } else { 0 };
+    };
+    local pv = if nk == 4 && rlat_gi(g.node_param_idx, i, 0) < rlat_gi(g.rp_l, nr, 0) {
+        rlat_gi(g.reg_params, rlat_gi(g.rp_s, nr, 0) + rlat_gi(g.node_param_idx, i, 0), -1)
+    } else { -1 };
+    local s1 = if pv >= 0 { rlat_join(il.s, rlat_gi(st.vs, pv, 0)) } else { il.s };
+    local sc1 = if pv >= 0 && rlat_gi(st.vsec, pv, 0) != 0 { 1 } else { il.sc };
+    local un1 = if pv >= 0 && rlat_gi(st.vunt, pv, 0) != 0 { 1 } else { il.un };
+    local s2 = if sc1 != 0 || rlat_gi(st.nimp, i, 0) != 0 { rlat_hot() } else { s1 };
+    local st1 = st with { ns = rlat_si(st.ns, i, s2), nsec = rlat_si(st.nsec, i, sc1), nunt = rlat_si(st.nunt, i, un1) };
+    if nk == 5 && rlat_gi(g.cr_l, i, 0) > 0 { rlat_prop_theta(g, adj, st1, i, ctrl_s, sc1, un1) }
+    else if nk == 6 && rlat_gi(g.cr_l, i, 0) > 0 { rlat_prop_gamma(g, adj, st1, i, ctrl_s, sc1, un1) }
+    else if nk == 7 && rlat_gi(g.cr_l, i, 0) > 0 { rlat_prop_lambda(g, adj, st1, i, s2, sc1, un1) }
+    else {
+        local os = rlat_gi(g.out_s, i, 0); local ol = rlat_gi(g.out_l, i, 0);
+        loop k { initial x = st1; while k < ol; x' = rlat_bump_val(x, adj, rlat_gi(g.node_out, os + k, 0), s2, sc1, un1); }.x
+    }
+};
+
+local rlat_downstream_costs(g: RlatGraph) -> Vec(int) = {
+    local vdef = loop i {
+        initial dm = rlat_fill(g.v_len, -1); while i < g.n_len;
+        local os = rlat_gi(g.out_s, i, 0); local ol = rlat_gi(g.out_l, i, 0);
+        dm' = loop k { initial a = dm; while k < ol; a' = rlat_si(a, rlat_gi(g.node_out, os + k, 0), i); }.a;
+    }.dm;
+    loop rev {
+        initial d = rlat_fill(g.n_len, 0); while rev < g.n_len;
+        local i = g.n_len - 1 - rev;
+        local contrib = rlat_gi(g.node_costs, i, 0) + rlat_gi(d, i, 0);
+        local nr = rlat_gi(g.node_region, i, 0);
+        d' = loop j {
+            initial a = d; while j < rlat_gi(g.in_l, i, 0);
+            local src_n = rlat_gi(vdef, rlat_gi(g.node_in, rlat_gi(g.in_s, i, 0) + j, 0), -1);
+            a' = if src_n >= 0 && rlat_gi(g.node_region, src_n, -1) == nr { rlat_si(a, src_n, rlat_gi(a, src_n, 0) + contrib) } else { a };
+        }.a;
+    }.d
+};
+
+rlat_analyze(g: RlatGraph) -> RlatResult = {
+    local meta = rlat_compute_region_meta(g);
+    local adj = rlat_build_adj(g);
+    local init = rlat_seed_state(g, meta);
+    local cap = (g.n_len + 1) * (g.r_len + 8);
+    local fp = loop step {
+        initial st = init; initial qh = 0;
+        while step < cap && qh < st.queue.len;
+        local nid = rlat_gi(st.queue, qh, 0);
+        local s0 = st with { inq = rlat_si(st.inq, nid, 0) };
+        st' = rlat_prop_node(g, adj, s0, nid);
+        qh' = qh + 1;
+    }.st;
+    RlatResult(
+        node_strata: fp.ns, value_strata: fp.vs, node_secret: fp.nsec,
+        node_untrusted: fp.nunt, node_impure: fp.nimp,
+        downstream_costs: rlat_downstream_costs(g),
+        loop_depth: meta.loop_depth, in_cond: meta.in_cond, enclosing_theta: meta.enclosing_theta,
+    )
+};
+
+// Pre-built real N-node RVSDG graph fixture for O(V + E) `rlat_analyze` hardware-PMU scaling.
+rlat_build_bench_graph(n: int) -> RlatGraph = {
+    local v_len = n + 2; // val 0 = init_once root, val 1 = wave root, val i+2 = output of node i
+    local lp = loop i {
+        initial nk: Vec(int) = []; initial ins: Vec(int) = []; initial inl: Vec(int) = []; initial nin: Vec(int) = [];
+        initial ous: Vec(int) = []; initial oul: Vec(int) = []; initial nou: Vec(int) = []; initial costs: Vec(int) = [];
+        while i < n;
+        local src0 = if i == 0 { 0 } else if i == 1 { 1 } else { i };
+        local src1 = if i mod 4 == 0 { 0 } else { 1 };
+        nk' = nk.push(1); ins' = ins.push(nin.len); inl' = inl.push(2); nin' = nin.push(src0).push(src1);
+        ous' = ous.push(nou.len); oul' = oul.push(1); nou' = nou.push(i + 2);
+        costs' = costs.push(if i mod 8 == 0 { 300 } else { 40 });
+    };
+    local vss = rlat_si(rlat_si(rlat_fill(v_len, 0), 0, rlat_init_once()), 1, rlat_wave(0));
+    RlatGraph(
+        n_len: n, v_len: v_len, r_len: 1, in_cryptosafe: 0,
+        reg_kind: [0], reg_parent: [-1], reg_owner: [-1],
+        rp_s: [0], rp_l: [2], reg_params: [0, 1], rr_s: [0], rr_l: [1], reg_results: [v_len - 1],
+        node_kind: lp.nk, node_region: rlat_fill(n, 0), node_param_idx: rlat_fill(n, 0),
+        in_s: lp.ins, in_l: lp.inl, node_in: lp.nin, out_s: lp.ous, out_l: lp.oul, node_out: lp.nou,
+        cr_s: rlat_fill(n, 0), cr_l: rlat_fill(n, 0), node_cr: [],
+        val_seed_s: vss, val_seed_sec: rlat_fill(v_len, 0), val_seed_unt: rlat_fill(v_len, 0),
+        node_seed_sec: rlat_fill(n, 0), node_seed_unt: rlat_fill(n, 0), node_seed_imp: rlat_fill(n, 0),
+        node_costs: lp.costs,
+    )
+};
+
+rlat_bench_analyze(g: RlatGraph) -> int = {
+    local r = rlat_analyze(g);
+    r.node_strata.len + rlat_gi(r.downstream_costs, 0, 0)
+};
+
+main() -> int = {
+    local j = rlat_join(rlat_init_once(), rlat_loop_inv(2));
+    local hot = if rlat_is_hot_path(rlat_wave(1), 1) { 1 } else { 0 };
+    rlat_tier(j) * 10 + rlat_depth(j) + hot
+};

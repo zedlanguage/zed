@@ -1,0 +1,321 @@
+// Pure-Zed Minimal-Parentheses Precedence & Inter-Token Trivia Engine
+// (`zed/bootstrap_full/compiler/format/prec.zed`).
+//
+// Exact port of `crates/zed-syntax/src/format/prec.rs` and `trivia.rs`:
+// precedence table (`PREC_LAMBDA..PREC_ATOM`), non-transitive `~infix~`
+// parenthesization, block-head / open-if ambiguity guards, and O(N) inter-token
+// gap comment extraction (`//`, `///`, nested `/* ... */`, blank lines).
+
+struct FprecTrivia {
+    starts: Vec(int),
+    ends: Vec(int),
+    is_line: Vec(int),
+    trailing_same_line: Vec(int),
+    prev_tok_end: Vec(int),
+    after_comma: Vec(int),
+    blank_before: Vec(int),
+    blank_after: Vec(int),
+    text_starts: Vec(int),
+    text_ends: Vec(int),
+    text_buf: Vec(int),
+    newlines: Vec(int),
+}
+
+// --- Exact Precedence Table (`design/02-03`) ---
+fprec_lambda() -> int = 0;
+fprec_else() -> int = 1;
+fprec_or() -> int = 2;
+fprec_and() -> int = 4;
+fprec_eq() -> int = 6;
+fprec_rel() -> int = 8;
+fprec_reduce() -> int = 10;
+fprec_range() -> int = 12;
+fprec_infix() -> int = 14;
+fprec_add() -> int = 16;
+fprec_mul() -> int = 18;
+fprec_prefix() -> int = 20;
+fprec_pow() -> int = 22;
+fprec_postfix() -> int = 24;
+fprec_atom() -> int = 26;
+
+// --- Binary Operator Tag Codes ---
+// 1=Or, 2=And, 3=Eq/Ne, 4=Rel(<,<=,>,>=,in), 5=Add(+,-,++,|,&),
+// 6=Mul(*,/,div,mod), 7=Pow(^), 8=Infix(~op~)
+fprec_binop_prec(op_tag: int) -> int = match op_tag {
+    1 -> fprec_or(),
+    2 -> fprec_and(),
+    3 -> fprec_eq(),
+    4 -> fprec_rel(),
+    5 -> fprec_add(),
+    6 -> fprec_mul(),
+    7 -> fprec_pow(),
+    8 -> fprec_infix(),
+    _ -> fprec_atom(),
+};
+
+fprec_binop_is_right_assoc(op_tag: int) -> bool = op_tag == 7;
+
+// --- Expression Kind Tag Codes ---
+// 1=Atom/Lit/Ident/Call/Tuple/Array/Paren, 2=Block, 3=If, 4=Match, 5=Loop,
+// 6=UnaryNeg, 7=UnaryNot, 8=Binary, 9=Lambda, 10=ElseHandle, 11=Range,
+// 12=Reduce, 13=Postfix(Field/Index/Try/With), 14=StructLit
+fprec_expr_prec(kind: int, bin_op: int) -> int = match kind {
+    9 -> fprec_lambda(),
+    10 -> fprec_else(),
+    12 -> fprec_reduce(),
+    11 -> fprec_range(),
+    8 -> fprec_binop_prec(bin_op),
+    6 -> fprec_prefix(),
+    7 -> fprec_prefix(),
+    13 -> fprec_postfix(),
+    _ -> fprec_atom(),
+};
+
+fprec_starts_with_block(kind: int, child_starts_block: bool) -> bool =
+    if kind == 2 { true }
+    else if kind == 8 || kind == 10 || kind == 11 || kind == 13 { child_starts_block }
+    else { false };
+
+fprec_head_unsafe(kind: int, child_head_unsafe: bool) -> bool =
+    if kind == 2 || kind == 14 { true }
+    else if kind == 6 || kind == 7 || kind == 8 || kind == 10 || kind == 11 || kind == 13 { child_head_unsafe }
+    else { false };
+
+fprec_ends_with_open_if(kind: int, has_else: bool, rhs_ends_open_if: bool) -> bool =
+    if kind == 3 { !has_else || rhs_ends_open_if }
+    else if kind == 6 || kind == 7 || kind == 8 || kind == 9 || kind == 10 || kind == 11 { rhs_ends_open_if }
+    else { false };
+
+fprec_binary_lhs_min_prec(parent_op: int, lhs_kind: int, lhs_op: int) -> int = {
+    local p = fprec_binop_prec(parent_op);
+    if fprec_binop_is_right_assoc(parent_op) {
+        p + 1
+    } else if parent_op == 6 && lhs_kind == 8 && lhs_op == 6 {
+        p
+    } else if parent_op == 3 && lhs_kind == 8 && lhs_op == 3 {
+        p + 1
+    } else if parent_op == 4 && lhs_kind == 8 && lhs_op == 4 {
+        p + 1
+    } else if parent_op == 8 {
+        p + 1
+    } else {
+        p
+    }
+};
+
+fprec_binary_rhs_min_prec(parent_op: int) -> int = {
+    local p = fprec_binop_prec(parent_op);
+    if fprec_binop_is_right_assoc(parent_op) { p } else { p + 1 }
+};
+
+// Exact port of `prec.rs::infix_operand_needs_parens`.
+fprec_infix_operand_needs_parens(
+    parent_is_infix: bool,
+    side_is_rhs: bool,
+    child_kind: int,
+    child_op: int,
+    unary_inner_is_num_lit: bool,
+) -> bool =
+    if !parent_is_infix {
+        false
+    } else if child_kind == 8 {
+        child_op == 5 || child_op == 6 || child_op == 7
+    } else if child_kind == 6 {
+        if !side_is_rhs { true } else { !unary_inner_is_num_lit }
+    } else if child_kind == 7 {
+        true
+    } else {
+        false
+    };
+
+fprec_needs_brace_body_parens(kind: int, expr_starts_block: bool, expr_head_unsafe: bool) -> bool =
+    kind == 2 || expr_starts_block || expr_head_unsafe;
+
+fprec_expr_needs_parens(
+    min_prec: int,
+    in_head: bool,
+    expr_prec: int,
+    expr_starts_block: bool,
+    expr_head_unsafe: bool,
+) -> bool =
+    expr_prec < min_prec
+        || (in_head && expr_head_unsafe)
+        || (min_prec > fprec_lambda() && expr_starts_block);
+
+// --- Single-Pass O(N) Inter-Token Comment & Blank-Line Trivia Extractor ---
+
+local fprec_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+local fprec_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+
+local fprec_scan_line_end(src: Vec(int), pos0: int, gap_end: int) -> int =
+    loop step {
+        initial p = pos0;
+        while step < gap_end - pos0 && p < gap_end && fprec_gi(src, p, 10) != 10 && fprec_gi(src, p, 10) != 13;
+        p' = p + 1;
+    }.p;
+
+local fprec_scan_block_end(src: Vec(int), pos0: int, gap_end: int) -> int =
+    loop step {
+        initial p = pos0;
+        initial depth = 1;
+        while step < gap_end - pos0 && p < gap_end && depth > 0;
+        local b0 = fprec_gi(src, p, 0);
+        local b1 = if p + 1 < gap_end { fprec_gi(src, p + 1, 0) } else { 0 };
+        if b0 == 47 && b1 == 42 {
+            p' = p + 2; depth' = depth + 1;
+        } else if b0 == 42 && b1 == 47 {
+            p' = p + 2; depth' = depth - 1;
+        } else {
+            p' = p + 1; depth' = depth;
+        };
+    }.p;
+
+// Normalizes CRLF->LF and trims trailing spaces/tabs on each line of a comment.
+local fprec_norm_comment(tb: Vec(int), src: Vec(int), s: int, e: int) -> Vec(int) = {
+    local lp = loop step {
+        initial p = s;
+        initial out = tb;
+        while step <= e - s && p < e;
+        local le = loop j {
+            initial q = p;
+            while j < e - p && q < e && fprec_gi(src, q, 10) != 10;
+            q' = q + 1;
+        }.q;
+        local trim_e = loop j {
+            initial q = le;
+            while j < le - p && q > p && (fprec_gi(src, q - 1, 0) == 13 || fprec_gi(src, q - 1, 0) == 32 || fprec_gi(src, q - 1, 0) == 9);
+            q' = q - 1;
+        }.q;
+        local o1 = loop k {
+            initial acc = out;
+            while k < trim_e - p;
+            acc' = acc.push(fprec_gi(src, p + k, 32));
+        }.acc;
+        out' = if le < e { o1.push(10) } else { o1 };
+        p' = if le < e { le + 1 } else { e };
+    };
+    lp.out
+};
+
+local fprec_scan_gap(
+    tr: FprecTrivia,
+    src: Vec(int),
+    gap_start: int,
+    gap_end: int,
+    has_prev_tok: bool,
+    prev_is_comma: bool,
+) -> FprecTrivia = {
+    local first_idx = tr.starts.len;
+    local lp = loop step {
+        initial p = gap_start;
+        initial nls = 0;
+        initial first = true;
+        initial t = tr;
+        while step <= gap_end - gap_start && p < gap_end;
+        local b = fprec_gi(src, p, 0);
+        local b1 = if p + 1 < gap_end { fprec_gi(src, p + 1, 0) } else { 0 };
+        if b == 10 {
+            p' = p + 1; nls' = nls + 1; first' = first; t' = t;
+        } else if b == 32 || b == 9 || b == 13 {
+            p' = p + 1; nls' = nls; first' = first; t' = t;
+        } else if b == 47 && (b1 == 47 || b1 == 42) {
+            local is_ln = if b1 == 47 { 1 } else { 0 };
+            local c_end = if is_ln == 1 { fprec_scan_line_end(src, p + 2, gap_end) } else { fprec_scan_block_end(src, p + 2, gap_end) };
+            local ts = t.text_buf.len;
+            local tb1 = fprec_norm_comment(t.text_buf, src, p, c_end);
+            local te = tb1.len;
+            local bb = if nls >= 2 { 1 } else { 0 };
+            local ba1 = if t.starts.len > first_idx && bb == 1 { fprec_si(t.blank_after, t.starts.len - 1, 1) } else { t.blank_after };
+            local tsl = if has_prev_tok && first && nls == 0 { 1 } else { 0 };
+            t' = FprecTrivia(
+                starts: t.starts.push(p),
+                ends: t.ends.push(c_end),
+                is_line: t.is_line.push(is_ln),
+                trailing_same_line: t.trailing_same_line.push(tsl),
+                prev_tok_end: t.prev_tok_end.push(gap_start),
+                after_comma: t.after_comma.push(if prev_is_comma { 1 } else { 0 }),
+                blank_before: t.blank_before.push(bb),
+                blank_after: ba1.push(0),
+                text_starts: t.text_starts.push(ts),
+                text_ends: t.text_ends.push(te),
+                text_buf: tb1,
+                newlines: t.newlines,
+            );
+            p' = c_end; nls' = 0; first' = false;
+        } else {
+            p' = p + 1; nls' = nls; first' = first; t' = t;
+        };
+    };
+    if lp.t.starts.len > first_idx && lp.nls >= 2 {
+        local ba2 = fprec_si(lp.t.blank_after, lp.t.starts.len - 1, 1);
+        FprecTrivia(
+            starts: lp.t.starts, ends: lp.t.ends, is_line: lp.t.is_line,
+            trailing_same_line: lp.t.trailing_same_line, prev_tok_end: lp.t.prev_tok_end,
+            after_comma: lp.t.after_comma, blank_before: lp.t.blank_before, blank_after: ba2,
+            text_starts: lp.t.text_starts, text_ends: lp.t.text_ends,
+            text_buf: lp.t.text_buf, newlines: lp.t.newlines,
+        )
+    } else {
+        lp.t
+    }
+};
+
+fprec_extract_trivia(
+    src: Vec(int),
+    tok_starts: Vec(int),
+    tok_ends: Vec(int),
+    tok_is_comma: Vec(int),
+) -> FprecTrivia = {
+    local nls = loop i {
+        initial o: Vec(int) = [];
+        while i < src.len;
+        o' = if fprec_gi(src, i, 0) == 10 { o.push(i) } else { o };
+    }.o;
+    local init = FprecTrivia(
+        starts: [], ends: [], is_line: [], trailing_same_line: [],
+        prev_tok_end: [], after_comma: [], blank_before: [], blank_after: [],
+        text_starts: [], text_ends: [], text_buf: [], newlines: nls,
+    );
+    local lp = loop i {
+        initial t = init;
+        initial prev_end = 0;
+        initial has_prev = false;
+        initial prev_comma = false;
+        while i < tok_starts.len;
+        local gs = fprec_gi(tok_starts, i, src.len);
+        local ge = fprec_gi(tok_ends, i, src.len);
+        local ic = fprec_gi(tok_is_comma, i, 0) != 0;
+        t' = if prev_end < gs { fprec_scan_gap(t, src, prev_end, gs, has_prev, prev_comma) } else { t };
+        prev_end' = ge;
+        has_prev' = true;
+        prev_comma' = ic;
+    };
+    if lp.prev_end < src.len {
+        fprec_scan_gap(lp.t, src, lp.prev_end, src.len, lp.has_prev, lp.prev_comma)
+    } else {
+        lp.t
+    }
+};
+
+local fprec_lower_bound(arr: Vec(int), target: int) -> int =
+    loop step {
+        initial lo = 0;
+        initial hi = arr.len;
+        while step < 64 && lo < hi;
+        local mid = lo + ((hi - lo) div 2);
+        if fprec_gi(arr, mid, 0) < target { lo' = mid + 1; hi' = hi; } else { lo' = lo; hi' = mid; };
+    }.lo;
+
+fprec_has_blank_line_between(tr: FprecTrivia, s: int, e: int) -> bool =
+    if s >= e { false } else { fprec_lower_bound(tr.newlines, e) - fprec_lower_bound(tr.newlines, s) >= 2 };
+
+fprec_same_line(tr: FprecTrivia, s: int, e: int) -> bool =
+    if s >= e { true } else { fprec_lower_bound(tr.newlines, s) == fprec_lower_bound(tr.newlines, e) };
+
+main() -> int = {
+    local p1 = if fprec_infix_operand_needs_parens(true, false, 8, 5, false) { 1 } else { 0 };
+    local p2 = if fprec_infix_operand_needs_parens(true, true, 6, 0, true) { 0 } else { 1 };
+    local p3 = if fprec_infix_operand_needs_parens(true, true, 7, 0, false) { 1 } else { 0 };
+    local p4 = if fprec_expr_needs_parens(fprec_mul(), false, fprec_add(), false, false) { 1 } else { 0 };
+    p1 + p2 + p3 + p4
+};

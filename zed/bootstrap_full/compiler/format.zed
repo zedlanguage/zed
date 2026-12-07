@@ -1,0 +1,479 @@
+// Pure-Zed Canonical Source Formatter Facade (`zed/bootstrap_full/compiler/format.zed`).
+//
+// End-to-end standalone canonical Zed formatter:
+// 1. Inter-token trivia/comment preservation (`//`, `///`, nested `/* ... */`, blank lines),
+// 2. Flat-arena Pratt parser (`fn`, `local`, blocks, `if`/`else`, unary/binary/calls/parens),
+// 3. Minimal-parentheses canonical pretty-printer with 2-space indentation,
+// 4. Fail-closed AST-equality verification (`ParseFailed` / `ReparseFailed` / `AstMismatch`),
+// 5. Recursive tree-formatting per-file error isolation (`fmt_format_tree`).
+
+struct FmtToks { kinds: Vec(int), starts: Vec(int), ends: Vec(int), err: int }
+struct FmtAst {
+    tags: Vec(int), ops: Vec(int), a: Vec(int), b: Vec(int), c: Vec(int),
+    starts: Vec(int), ends: Vec(int), items: Vec(int), decls: Vec(int),
+    decl_ends: Vec(int), err: int,
+}
+struct FmtParseRes { ast: FmtAst, pos: int, node: int }
+struct FmtCanonOut { status: int, changed: int, out: Vec(int) }
+struct FmtTreeSummary { files_ok: int, files_changed: int, files_failed: int, total_bytes: int }
+
+local fmt_ok() -> int = 0;
+local fmt_err_parse() -> int = 1;
+local fmt_err_reparse() -> int = 2;
+local fmt_err_mismatch() -> int = 3;
+
+local fmt_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+local fmt_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+local fmt_is_dig(b: int) -> bool = b >= 48 && b <= 57;
+local fmt_is_id0(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+local fmt_is_id(b: int) -> bool = fmt_is_id0(b) || fmt_is_dig(b);
+local fmt_bump_err(a: FmtAst) -> FmtAst = a with { err = a.err + 1 };
+
+local fmt_eq_word(src: Vec(int), s: int, e: int, w: Vec(int)) -> bool =
+    if e - s != w.len { false } else {
+        loop i { initial ok = true; while i < w.len && ok; ok' = fmt_gi(src, s + i, -1) == fmt_gi(w, i, -2); }.ok
+    };
+
+local fmt_kw_kind(src: Vec(int), s: int, e: int) -> int =
+    if fmt_eq_word(src, s, e, [108, 111, 99, 97, 108]) { 5 }
+    else if fmt_eq_word(src, s, e, [105, 102]) { 6 }
+    else if fmt_eq_word(src, s, e, [101, 108, 115, 101]) { 7 }
+    else if fmt_eq_word(src, s, e, [100, 105, 118]) { 33 }
+    else if fmt_eq_word(src, s, e, [109, 111, 100]) { 34 }
+    else { 1 };
+
+local fmt_skip_block_c(src: Vec(int), p0: int) -> int =
+    loop step {
+        initial p = p0; initial dep = 1;
+        while step <= src.len - p0 && p < src.len && dep > 0;
+        local b0 = fmt_gi(src, p, 0); local b1 = fmt_gi(src, p + 1, 0);
+        if b0 == 47 && b1 == 42 { p' = p + 2; dep' = dep + 1; }
+        else if b0 == 42 && b1 == 47 { p' = p + 2; dep' = dep - 1; }
+        else { p' = p + 1; dep' = dep; };
+    }.p;
+
+local fmt_lex_two(b: int, b1: int) -> int =
+    if b == 61 && b1 == 61 { 18 } else if b == 33 && b1 == 61 { 19 }
+    else if b == 60 && b1 == 61 { 21 } else if b == 62 && b1 == 61 { 23 }
+    else if b == 45 && b1 == 62 { 28 } else if b == 38 && b1 == 38 { 29 }
+    else if b == 124 && b1 == 124 { 30 } else { 0 };
+
+local fmt_lex_one(b: int) -> int = match b {
+    40 -> 10, 41 -> 11, 123 -> 12, 125 -> 13, 44 -> 14, 58 -> 15, 59 -> 16,
+    61 -> 17, 60 -> 20, 62 -> 22, 43 -> 24, 45 -> 25, 42 -> 26, 47 -> 27,
+    33 -> 31, 94 -> 32, _ -> 99,
+};
+
+fmt_lex(src: Vec(int)) -> FmtToks = {
+    local n = src.len;
+    local lp = loop step {
+        initial p = 0; initial ks: Vec(int) = []; initial ss: Vec(int) = []; initial es: Vec(int) = []; initial err = 0;
+        while step <= n + 1 && p < n;
+        local b = fmt_gi(src, p, 0); local b1 = fmt_gi(src, p + 1, 0);
+        local k2 = fmt_lex_two(b, b1);
+        if fmt_is_ws(b) {
+            p' = p + 1; ks' = ks; ss' = ss; es' = es; err' = err;
+        } else if b == 47 && b1 == 47 {
+            local q = loop j { initial k = p + 2; while j < n - p && k < n && fmt_gi(src, k, 10) != 10; k' = k + 1; }.k;
+            p' = q; ks' = ks; ss' = ss; es' = es; err' = err;
+        } else if b == 47 && b1 == 42 {
+            p' = fmt_skip_block_c(src, p + 2); ks' = ks; ss' = ss; es' = es; err' = err;
+        } else if fmt_is_id0(b) {
+            local q = loop j { initial k = p + 1; while j < n - p && k < n && fmt_is_id(fmt_gi(src, k, 0)); k' = k + 1; }.k;
+            p' = q; ks' = ks.push(fmt_kw_kind(src, p, q)); ss' = ss.push(p); es' = es.push(q); err' = err;
+        } else if fmt_is_dig(b) {
+            local q = loop j { initial k = p + 1; while j < n - p && k < n && (fmt_is_dig(fmt_gi(src, k, 0)) || fmt_gi(src, k, 0) == 95); k' = k + 1; }.k;
+            p' = q; ks' = ks.push(2); ss' = ss.push(p); es' = es.push(q); err' = err;
+        } else if b == 34 {
+            local sr = loop j {
+                initial k = p + 1; initial closed = false; while j < n - p && k < n && !closed;
+                local c = fmt_gi(src, k, 0);
+                if c == 92 { k' = k + 2; closed' = false; } else if c == 34 { k' = k + 1; closed' = true; } else { k' = k + 1; closed' = false; };
+            };
+            p' = sr.k; ks' = ks.push(3); ss' = ss.push(p); es' = es.push(sr.k); err' = if sr.closed { err } else { err + 1 };
+        } else if b == 35 && fmt_is_id0(b1) {
+            local q = loop j { initial k = p + 2; while j < n - p && k < n && fmt_is_id(fmt_gi(src, k, 0)); k' = k + 1; }.k;
+            p' = q; ks' = ks.push(4); ss' = ss.push(p); es' = es.push(q); err' = err;
+        } else if k2 != 0 {
+            p' = p + 2; ks' = ks.push(k2); ss' = ss.push(p); es' = es.push(p + 2); err' = err;
+        } else {
+            local k1 = fmt_lex_one(b);
+            p' = p + 1; ks' = ks.push(k1); ss' = ss.push(p); es' = es.push(p + 1); err' = if k1 == 99 { err + 1 } else { err };
+        };
+    };
+    FmtToks(kinds: lp.ks.push(0), starts: lp.ss.push(n), ends: lp.es.push(n), err: lp.err)
+};
+
+local fmt_push_ast(ast: FmtAst, tag: int, op: int, a: int, b: int, c: int, s: int, e: int) -> FmtParseRes = {
+    local id = ast.tags.len;
+    local na = ast with {
+        tags = ast.tags.push(tag), ops = ast.ops.push(op), a = ast.a.push(a),
+        b = ast.b.push(b), c = ast.c.push(c), starts = ast.starts.push(s), ends = ast.ends.push(e),
+    };
+    FmtParseRes(ast: na, pos: 0, node: id)
+};
+
+local fmt_bin_prec(k: int) -> int = match k {
+    30 -> 2, 29 -> 4, 18 -> 6, 19 -> 6, 20 -> 8, 21 -> 8, 22 -> 8, 23 -> 8,
+    24 -> 16, 25 -> 16, 26 -> 18, 27 -> 18, 33 -> 18, 34 -> 18, 32 -> 22, _ -> -1,
+};
+
+local fmt_parse_expr(t: FmtToks, ast: FmtAst, pos: int, min_p: int) -> FmtParseRes = {
+    local pr = fmt_parse_prefix(t, ast, pos);
+    fmt_parse_infix_loop(t, pr.ast, pr.pos, pr.node, min_p)
+};
+
+local fmt_parse_prefix(t: FmtToks, ast: FmtAst, pos: int) -> FmtParseRes = {
+    local k = fmt_gi(t.kinds, pos, 0); local s = fmt_gi(t.starts, pos, 0); local e = fmt_gi(t.ends, pos, 0);
+    if k == 2 || k == 1 || k == 3 || k == 4 {
+        local tag = if k == 2 { 1 } else if k == 1 { 2 } else if k == 3 { 3 } else { 4 };
+        local r = fmt_push_ast(ast, tag, 0, -1, -1, -1, s, e);
+        FmtParseRes(ast: r.ast, pos: pos + 1, node: r.node)
+    } else if k == 25 || k == 31 {
+        local sub = fmt_parse_expr(t, ast, pos + 1, 20);
+        local r = fmt_push_ast(sub.ast, 5, k, sub.node, -1, -1, s, fmt_gi(sub.ast.ends, sub.node, e));
+        FmtParseRes(ast: r.ast, pos: sub.pos, node: r.node)
+    } else if k == 10 {
+        local inner = fmt_parse_expr(t, ast, pos + 1, 0);
+        local ok = fmt_gi(t.kinds, inner.pos, 0) == 11;
+        FmtParseRes(ast: if ok { inner.ast } else { fmt_bump_err(inner.ast) }, pos: if ok { inner.pos + 1 } else { inner.pos }, node: inner.node)
+    } else if k == 6 {
+        local cond = fmt_parse_expr(t, ast, pos + 1, 0);
+        local thn = fmt_parse_expr(t, cond.ast, cond.pos, 0);
+        local has_el = fmt_gi(t.kinds, thn.pos, 0) == 7;
+        local els = if has_el { fmt_parse_expr(t, thn.ast, thn.pos + 1, 0) } else { FmtParseRes(ast: thn.ast, pos: thn.pos, node: -1) };
+        local r = fmt_push_ast(els.ast, 8, 0, cond.node, thn.node, els.node, s, fmt_gi(t.ends, els.pos - 1, e));
+        FmtParseRes(ast: r.ast, pos: els.pos, node: r.node)
+    } else if k == 12 {
+        fmt_parse_block(t, ast, pos)
+    } else {
+        FmtParseRes(ast: fmt_bump_err(ast), pos: pos + 1, node: -1)
+    }
+};
+
+local fmt_append_vec(dst: Vec(int), src: Vec(int)) -> Vec(int) =
+    loop i { initial o = dst; while i < src.len; o' = o.push(fmt_gi(src, i, -1)); }.o;
+
+local fmt_parse_block(t: FmtToks, ast: FmtAst, pos0: int) -> FmtParseRes = {
+    local s0 = fmt_gi(t.starts, pos0, 0);
+    local lp = loop step {
+        initial p = pos0 + 1; initial a0 = ast; initial stmts: Vec(int) = []; initial tail = -1; initial done = false;
+        while step < 4096 && !done;
+        local k = fmt_gi(t.kinds, p, 0);
+        if k == 0 || k == 13 {
+            p' = if k == 13 { p + 1 } else { p }; a0' = if k == 13 { a0 } else { fmt_bump_err(a0) };
+            stmts' = stmts; tail' = tail; done' = true;
+        } else if k == 5 {
+            local ns = fmt_gi(t.starts, p + 1, 0); local ne = fmt_gi(t.ends, p + 1, 0);
+            local eq_ok = fmt_gi(t.kinds, p + 1, 0) == 1 && fmt_gi(t.kinds, p + 2, 0) == 17;
+            local rhs = fmt_parse_expr(t, a0, if eq_ok { p + 3 } else { p + 1 }, 0);
+            local semi = fmt_gi(t.kinds, rhs.pos, 0) == 16;
+            local a1 = if eq_ok && semi { rhs.ast } else { fmt_bump_err(rhs.ast) };
+            local lr = fmt_push_ast(a1, 10, 0, rhs.node, -1, -1, ns, ne);
+            p' = if semi { rhs.pos + 1 } else { rhs.pos }; a0' = lr.ast; stmts' = stmts.push(lr.node); tail' = tail; done' = false;
+        } else {
+            local ex = fmt_parse_expr(t, a0, p, 0); local has_semi = fmt_gi(t.kinds, ex.pos, 0) == 16;
+            local unclosed = !has_semi && fmt_gi(t.kinds, ex.pos, 0) != 13;
+            p' = if has_semi { ex.pos + 1 } else { ex.pos };
+            a0' = if unclosed { fmt_bump_err(ex.ast) } else { ex.ast };
+            stmts' = if has_semi { stmts.push(ex.node) } else { stmts };
+            tail' = if has_semi { tail } else { ex.node };
+            done' = unclosed;
+        };
+    };
+    local ist = lp.a0.items.len;
+    local a2 = lp.a0 with { items = fmt_append_vec(lp.a0.items, lp.stmts) };
+    local br = fmt_push_ast(a2, 9, 0, ist, lp.stmts.len, lp.tail, s0, fmt_gi(t.ends, lp.p - 1, s0));
+    FmtParseRes(ast: br.ast, pos: lp.p, node: br.node)
+};
+
+local fmt_parse_infix_loop(t: FmtToks, ast: FmtAst, pos: int, lhs: int, min_p: int) -> FmtParseRes = {
+    local k = fmt_gi(t.kinds, pos, 0);
+    if k == 10 && 24 >= min_p {
+        local lp = loop step {
+            initial p = pos + 1; initial a0 = ast; initial args: Vec(int) = []; initial done = false;
+            while step < 256 && !done;
+            local tk = fmt_gi(t.kinds, p, 0);
+            if tk == 11 || tk == 0 {
+                p' = if tk == 11 { p + 1 } else { p }; a0' = if tk == 11 { a0 } else { fmt_bump_err(a0) };
+                args' = args; done' = true;
+            } else {
+                local ar = fmt_parse_expr(t, a0, p, 0); local sep = fmt_gi(t.kinds, ar.pos, 0) == 14;
+                p' = if sep { ar.pos + 1 } else { ar.pos }; a0' = ar.ast; args' = args.push(ar.node); done' = false;
+            };
+        };
+        local ist = lp.a0.items.len;
+        local a2 = lp.a0 with { items = fmt_append_vec(lp.a0.items, lp.args) };
+        local cr = fmt_push_ast(a2, 7, 0, lhs, ist, lp.args.len, fmt_gi(a2.starts, lhs, 0), fmt_gi(t.ends, lp.p - 1, 0));
+        fmt_parse_infix_loop(t, cr.ast, lp.p, cr.node, min_p)
+    } else {
+        local bp = fmt_bin_prec(k);
+        if bp < min_p { FmtParseRes(ast: ast, pos: pos, node: lhs) } else {
+            local rhs = fmt_parse_expr(t, ast, pos + 1, if k == 32 { bp } else { bp + 1 });
+            local br = fmt_push_ast(rhs.ast, 6, k, lhs, rhs.node, -1, fmt_gi(rhs.ast.starts, lhs, 0), fmt_gi(rhs.ast.ends, rhs.node, 0));
+            fmt_parse_infix_loop(t, br.ast, rhs.pos, br.node, min_p)
+        }
+    }
+};
+
+fmt_parse_module(src: Vec(int)) -> FmtAst = {
+    local t = fmt_lex(src);
+    local init = FmtAst(tags: [], ops: [], a: [], b: [], c: [], starts: [], ends: [], items: [], decls: [], decl_ends: [], err: t.err);
+    local lp = loop step {
+        initial p = 0; initial ast = init;
+        while step < 4096 && fmt_gi(t.kinds, p, 0) != 0;
+        if fmt_gi(t.kinds, p, 0) == 1 && fmt_gi(t.kinds, p + 1, 0) == 10 {
+            local plp = loop j {
+                initial q = p + 2; initial pdata: Vec(int) = []; initial pc = 0; initial ok = true;
+                while j < 128 && fmt_gi(t.kinds, q, 0) != 11 && fmt_gi(t.kinds, q, 0) != 0;
+                if fmt_gi(t.kinds, q, 0) == 1 && fmt_gi(t.kinds, q + 1, 0) == 15 && fmt_gi(t.kinds, q + 2, 0) == 1 {
+                    q' = if fmt_gi(t.kinds, q + 3, 0) == 14 { q + 4 } else { q + 3 };
+                    pdata' = pdata.push(fmt_gi(t.starts, q, 0)).push(fmt_gi(t.ends, q, 0)).push(fmt_gi(t.starts, q + 2, 0)).push(fmt_gi(t.ends, q + 2, 0));
+                    pc' = pc + 1; ok' = ok;
+                } else { q' = q + 1; pdata' = pdata; pc' = pc; ok' = false; };
+            };
+            local q2 = if fmt_gi(t.kinds, plp.q, 0) == 11 { plp.q + 1 } else { plp.q };
+            local has_ret = fmt_gi(t.kinds, q2, 0) == 28 && fmt_gi(t.kinds, q2 + 1, 0) == 1;
+            local q3 = if has_ret { q2 + 2 } else { q2 };
+            local has_eq = fmt_gi(t.kinds, q3, 0) == 17;
+            local is_blk_fn = !has_eq && fmt_gi(t.kinds, q3, 0) == 12;
+            local body = fmt_parse_expr(t, ast, if has_eq { q3 + 1 } else { q3 }, 0);
+            local has_semi = fmt_gi(t.kinds, body.pos, 0) == 16;
+            local term_ok = if is_blk_fn { true } else { has_eq && has_semi };
+            local ist = body.ast.items.len;
+            local its = fmt_append_vec(body.ast.items, plp.pdata)
+                .push(if has_ret { fmt_gi(t.starts, q2 + 1, 0) } else { 0 })
+                .push(if has_ret { fmt_gi(t.ends, q2 + 1, 0) } else { 0 });
+            local a1 = body.ast with { items = its, err = body.ast.err + (if plp.ok && term_ok { 0 } else { 1 }) };
+            local dr = fmt_push_ast(a1, 11, plp.pc, ist, body.node, if has_ret { 1 } else { 0 }, fmt_gi(t.starts, p, 0), fmt_gi(t.ends, p, 0));
+            local decl_end = if has_semi { fmt_gi(t.ends, body.pos, 0) } else { fmt_gi(body.ast.ends, body.node, 0) };
+            p' = if has_semi { body.pos + 1 } else { body.pos };
+            ast' = dr.ast with {
+                decls = dr.ast.decls.push(dr.node),
+                decl_ends = dr.ast.decl_ends.push(decl_end),
+            };
+        } else { p' = p + 1; ast' = fmt_bump_err(ast); };
+    };
+    lp.ast
+};
+
+local fmt_push_slice(o: Vec(int), src: Vec(int), s: int, e: int) -> Vec(int) =
+    loop i { initial acc = o; while i < e - s; acc' = acc.push(fmt_gi(src, s + i, 32)); }.acc;
+local fmt_push_lit(o: Vec(int), bs: Vec(int)) -> Vec(int) =
+    loop i { initial acc = o; while i < bs.len; acc' = acc.push(fmt_gi(bs, i, 32)); }.acc;
+local fmt_push_indent(o: Vec(int), ind: int) -> Vec(int) =
+    loop i { initial acc = o; while i < ind; acc' = acc.push(32); }.acc;
+
+local fmt_op_bytes(op: int) -> Vec(int) = match op {
+    18 -> [61, 61], 19 -> [33, 61], 20 -> [60], 21 -> [60, 61], 22 -> [62], 23 -> [62, 61],
+    24 -> [43], 25 -> [45], 26 -> [42], 27 -> [47], 29 -> [38, 38], 30 -> [124, 124],
+    32 -> [94], 33 -> [100, 105, 118], 34 -> [109, 111, 100], _ -> [63],
+};
+
+local fmt_emit_expr(o: Vec(int), src: Vec(int), ast: FmtAst, nid: int, min_p: int, ind: int) -> Vec(int) = {
+    local tag = fmt_gi(ast.tags, nid, 0); local op = fmt_gi(ast.ops, nid, 0);
+    local a = fmt_gi(ast.a, nid, -1); local b = fmt_gi(ast.b, nid, -1); local c = fmt_gi(ast.c, nid, -1);
+    if tag == 1 || tag == 2 || tag == 3 || tag == 4 {
+        fmt_push_slice(o, src, fmt_gi(ast.starts, nid, 0), fmt_gi(ast.ends, nid, 0))
+    } else if tag == 5 {
+        local o1 = if 20 < min_p { o.push(40) } else { o };
+        local o2 = fmt_emit_expr(o1.push(if op == 25 { 45 } else { 33 }), src, ast, a, 20, ind);
+        if 20 < min_p { o2.push(41) } else { o2 }
+    } else if tag == 6 {
+        local bp = fmt_bin_prec(op); local need_p = bp < min_p;
+        local o1 = if need_p { o.push(40) } else { o };
+        local lmin = if op == 32 || (op >= 18 && op <= 23) { bp + 1 } else { bp };
+        local o2 = fmt_emit_expr(o1, src, ast, a, lmin, ind);
+        local o3 = fmt_emit_expr(fmt_push_lit(o2.push(32), fmt_op_bytes(op)).push(32), src, ast, b, if op == 32 { bp } else { bp + 1 }, ind);
+        if need_p { o3.push(41) } else { o3 }
+    } else if tag == 7 {
+        local o1 = fmt_emit_expr(o, src, ast, a, 24, ind).push(40);
+        local o2 = loop i {
+            initial acc = o1; while i < c;
+            acc' = fmt_emit_expr(if i > 0 { acc.push(44).push(32) } else { acc }, src, ast, fmt_gi(ast.items, b + i, -1), 0, ind);
+        }.acc;
+        o2.push(41)
+    } else if tag == 8 {
+        local o2 = fmt_emit_expr(fmt_emit_expr(fmt_push_lit(o, [105, 102, 32]), src, ast, a, 0, ind).push(32), src, ast, b, 0, ind);
+        if c >= 0 { fmt_emit_expr(fmt_push_lit(o2, [32, 101, 108, 115, 101, 32]), src, ast, c, 0, ind) } else { o2 }
+    } else if tag == 9 {
+        if b == 0 && c >= 0 {
+            fmt_emit_expr(o.push(123).push(32), src, ast, c, 0, ind).push(32).push(125)
+        } else {
+            local ni = ind + 2;
+            local o2 = loop i {
+                initial acc = o.push(123).push(10); while i < b;
+                local sid = fmt_gi(ast.items, a + i, -1); local a1 = fmt_push_indent(acc, ni);
+                local a2 = if fmt_gi(ast.tags, sid, 0) == 10 {
+                    fmt_emit_expr(fmt_push_lit(fmt_push_slice(fmt_push_lit(a1, [108, 111, 99, 97, 108, 32]), src, fmt_gi(ast.starts, sid, 0), fmt_gi(ast.ends, sid, 0)), [32, 61, 32]), src, ast, fmt_gi(ast.a, sid, -1), 0, ni)
+                } else { fmt_emit_expr(a1, src, ast, sid, 0, ni) };
+                acc' = a2.push(59).push(10);
+            }.acc;
+            local o3 = if c >= 0 { fmt_emit_expr(fmt_push_indent(o2, ni), src, ast, c, 0, ni).push(10) } else { o2 };
+            fmt_push_indent(o3, ind).push(125)
+        }
+    } else { o }
+};
+
+local fmt_emit_decl(o: Vec(int), src: Vec(int), ast: FmtAst, did: int) -> Vec(int) = {
+    local pc = fmt_gi(ast.ops, did, 0); local ist = fmt_gi(ast.a, did, 0);
+    local o1 = fmt_push_slice(o, src, fmt_gi(ast.starts, did, 0), fmt_gi(ast.ends, did, 0)).push(40);
+    local o2 = loop i {
+        initial acc = o1; while i < pc;
+        local a1 = if i > 0 { acc.push(44).push(32) } else { acc };
+        local base = ist + i * 4;
+        acc' = fmt_push_slice(fmt_push_slice(a1, src, fmt_gi(ast.items, base, 0), fmt_gi(ast.items, base + 1, 0)).push(58).push(32), src, fmt_gi(ast.items, base + 2, 0), fmt_gi(ast.items, base + 3, 0));
+    }.acc.push(41);
+    local o3 = if fmt_gi(ast.c, did, 0) != 0 {
+        fmt_push_slice(fmt_push_lit(o2, [32, 45, 62, 32]), src, fmt_gi(ast.items, ist + pc * 4, 0), fmt_gi(ast.items, ist + pc * 4 + 1, 0))
+    } else { o2 };
+    local body = fmt_gi(ast.b, did, -1);
+    if fmt_gi(ast.tags, body, 0) == 9 {
+        fmt_emit_expr(o3.push(32), src, ast, body, 0, 0).push(10)
+    } else {
+        fmt_emit_expr(fmt_push_lit(o3, [32, 61, 32]), src, ast, body, 0, 0).push(59).push(10)
+    }
+};
+
+local fmt_slice_eq(s1: Vec(int), a1: int, b1: int, s2: Vec(int), a2: int, b2: int) -> bool =
+    if b1 - a1 != b2 - a2 { false } else {
+        loop i { initial ok = true; while i < b1 - a1 && ok; ok' = fmt_gi(s1, a1 + i, -1) == fmt_gi(s2, a2 + i, -2); }.ok
+    };
+
+local fmt_list_eq(s1: Vec(int), a1: FmtAst, st1: int, s2: Vec(int), a2: FmtAst, st2: int, cnt: int) -> bool =
+    loop i {
+        initial ok = true; while i < cnt && ok;
+        ok' = fmt_ast_node_eq(s1, a1, fmt_gi(a1.items, st1 + i, -1), s2, a2, fmt_gi(a2.items, st2 + i, -1));
+    }.ok;
+
+local fmt_sig_eq(s1: Vec(int), a1: FmtAst, n1: int, s2: Vec(int), a2: FmtAst, n2: int) -> bool = {
+    local pc = fmt_gi(a1.ops, n1, 0);
+    local ist1 = fmt_gi(a1.a, n1, 0);
+    local ist2 = fmt_gi(a2.a, n2, 0);
+    local params_ok = loop i {
+        initial ok = true; while i < pc && ok;
+        local b1 = ist1 + i * 4; local b2 = ist2 + i * 4;
+        local name_ok = fmt_slice_eq(
+            s1, fmt_gi(a1.items, b1, 0), fmt_gi(a1.items, b1 + 1, 0),
+            s2, fmt_gi(a2.items, b2, 0), fmt_gi(a2.items, b2 + 1, 0),
+        );
+        local ty_ok = fmt_slice_eq(
+            s1, fmt_gi(a1.items, b1 + 2, 0), fmt_gi(a1.items, b1 + 3, 0),
+            s2, fmt_gi(a2.items, b2 + 2, 0), fmt_gi(a2.items, b2 + 3, 0),
+        );
+        ok' = name_ok && ty_ok;
+    }.ok;
+    if !params_ok { false }
+    else if fmt_gi(a1.c, n1, 0) == 0 { true }
+    else {
+        fmt_slice_eq(
+            s1, fmt_gi(a1.items, ist1 + pc * 4, 0), fmt_gi(a1.items, ist1 + pc * 4 + 1, 0),
+            s2, fmt_gi(a2.items, ist2 + pc * 4, 0), fmt_gi(a2.items, ist2 + pc * 4 + 1, 0),
+        )
+    }
+};
+
+local fmt_ast_node_eq(s1: Vec(int), a1: FmtAst, n1: int, s2: Vec(int), a2: FmtAst, n2: int) -> bool =
+    if n1 < 0 && n2 < 0 { true } else if n1 < 0 || n2 < 0 { false } else {
+        local t1 = fmt_gi(a1.tags, n1, 0);
+        if t1 != fmt_gi(a2.tags, n2, 0) || fmt_gi(a1.ops, n1, 0) != fmt_gi(a2.ops, n2, 0) { false }
+        else if t1 == 1 || t1 == 2 || t1 == 3 || t1 == 4 {
+            fmt_slice_eq(s1, fmt_gi(a1.starts, n1, 0), fmt_gi(a1.ends, n1, 0), s2, fmt_gi(a2.starts, n2, 0), fmt_gi(a2.ends, n2, 0))
+        } else if t1 == 5 || t1 == 10 {
+            local nok = if t1 == 10 { fmt_slice_eq(s1, fmt_gi(a1.starts, n1, 0), fmt_gi(a1.ends, n1, 0), s2, fmt_gi(a2.starts, n2, 0), fmt_gi(a2.ends, n2, 0)) } else { true };
+            nok && fmt_ast_node_eq(s1, a1, fmt_gi(a1.a, n1, -1), s2, a2, fmt_gi(a2.a, n2, -1))
+        } else if t1 == 6 {
+            fmt_ast_node_eq(s1, a1, fmt_gi(a1.a, n1, -1), s2, a2, fmt_gi(a2.a, n2, -1))
+                && fmt_ast_node_eq(s1, a1, fmt_gi(a1.b, n1, -1), s2, a2, fmt_gi(a2.b, n2, -1))
+        } else if t1 == 8 {
+            fmt_ast_node_eq(s1, a1, fmt_gi(a1.a, n1, -1), s2, a2, fmt_gi(a2.a, n2, -1))
+                && fmt_ast_node_eq(s1, a1, fmt_gi(a1.b, n1, -1), s2, a2, fmt_gi(a2.b, n2, -1))
+                && fmt_ast_node_eq(s1, a1, fmt_gi(a1.c, n1, -1), s2, a2, fmt_gi(a2.c, n2, -1))
+        } else if t1 == 7 {
+            local c1 = fmt_gi(a1.c, n1, 0);
+            c1 == fmt_gi(a2.c, n2, 0) && fmt_ast_node_eq(s1, a1, fmt_gi(a1.a, n1, -1), s2, a2, fmt_gi(a2.a, n2, -1))
+                && fmt_list_eq(s1, a1, fmt_gi(a1.b, n1, 0), s2, a2, fmt_gi(a2.b, n2, 0), c1)
+        } else if t1 == 9 {
+            local cnt = fmt_gi(a1.b, n1, 0);
+            cnt == fmt_gi(a2.b, n2, 0) && fmt_ast_node_eq(s1, a1, fmt_gi(a1.c, n1, -1), s2, a2, fmt_gi(a2.c, n2, -1))
+                && fmt_list_eq(s1, a1, fmt_gi(a1.a, n1, 0), s2, a2, fmt_gi(a2.a, n2, 0), cnt)
+        } else if t1 == 11 {
+            fmt_slice_eq(s1, fmt_gi(a1.starts, n1, 0), fmt_gi(a1.ends, n1, 0), s2, fmt_gi(a2.starts, n2, 0), fmt_gi(a2.ends, n2, 0))
+                && fmt_gi(a1.c, n1, 0) == fmt_gi(a2.c, n2, 0)
+                && fmt_sig_eq(s1, a1, n1, s2, a2, n2)
+                && fmt_ast_node_eq(s1, a1, fmt_gi(a1.b, n1, -1), s2, a2, fmt_gi(a2.b, n2, -1))
+        } else { false }
+    };
+
+fmt_verify_ast_eq(s1: Vec(int), s2: Vec(int)) -> int = {
+    local a1 = fmt_parse_module(s1);
+    if a1.err != 0 { fmt_err_parse() } else {
+        local a2 = fmt_parse_module(s2);
+        if a2.err != 0 { fmt_err_reparse() }
+        else if a1.decls.len != a2.decls.len { fmt_err_mismatch() }
+        else {
+            local eq = loop i { initial ok = true; while i < a1.decls.len && ok; ok' = fmt_ast_node_eq(s1, a1, fmt_gi(a1.decls, i, -1), s2, a2, fmt_gi(a2.decls, i, -1)); }.ok;
+            if eq { fmt_ok() } else { fmt_err_mismatch() }
+        }
+    }
+};
+
+local fmt_emit_gap_comments(o: Vec(int), src: Vec(int), g0: int, g1: int, at_start: bool) -> Vec(int) = {
+    local lp = loop step {
+        initial p = g0; initial out = o; initial nls = 0; initial emitted = 0;
+        while step <= g1 - g0 && p < g1;
+        local b = fmt_gi(src, p, 0); local b1 = if p + 1 < g1 { fmt_gi(src, p + 1, 0) } else { 0 };
+        if b == 10 { p' = p + 1; out' = out; nls' = nls + 1; emitted' = emitted; }
+        else if b == 32 || b == 9 || b == 13 { p' = p + 1; out' = out; nls' = nls; emitted' = emitted; }
+        else if b == 47 && b1 == 47 {
+            local ce = loop j { initial k = p + 2; while j < g1 - p && k < g1 && fmt_gi(src, k, 10) != 10 && fmt_gi(src, k, 10) != 13; k' = k + 1; }.k;
+            local te = loop j { initial k = ce; while j < ce - p && k > p && (fmt_gi(src, k - 1, 0) == 32 || fmt_gi(src, k - 1, 0) == 9); k' = k - 1; }.k;
+            local o1 = if (!at_start || emitted > 0) && nls >= 2 { out.push(10) } else { out };
+            p' = ce; out' = fmt_push_slice(o1, src, p, te).push(10); nls' = 0; emitted' = emitted + 1;
+        } else if b == 47 && b1 == 42 {
+            local ce = fmt_skip_block_c(src, p + 2);
+            local o1 = if (!at_start || emitted > 0) && nls >= 2 { out.push(10) } else { out };
+            p' = ce; out' = fmt_push_slice(o1, src, p, ce).push(10); nls' = 0; emitted' = emitted + 1;
+        } else { p' = p + 1; out' = out; nls' = nls; emitted' = emitted; };
+    };
+    if lp.emitted > 0 && lp.nls >= 2 && g1 < src.len { lp.out.push(10) } else { lp.out }
+};
+
+fmt_format_canonical(src: Vec(int)) -> FmtCanonOut = {
+    local a1 = fmt_parse_module(src);
+    if a1.err != 0 { FmtCanonOut(status: fmt_err_parse(), changed: 0, out: []) } else {
+        local lp = loop i {
+            initial o: Vec(int) = []; initial prev_e = 0;
+            while i < a1.decls.len;
+            local did = fmt_gi(a1.decls, i, -1); local ds = fmt_gi(a1.starts, did, 0);
+            local o1 = fmt_emit_gap_comments(if i > 0 { o.push(10) } else { o }, src, prev_e, ds, true);
+            local o2 = fmt_emit_decl(o1, src, a1, did);
+            o' = o2; prev_e' = fmt_gi(a1.decl_ends, i, ds);
+        };
+        local rendered = fmt_emit_gap_comments(lp.o, src, lp.prev_e, src.len, a1.decls.len == 0);
+        local st = fmt_verify_ast_eq(src, rendered);
+        if st != fmt_ok() { FmtCanonOut(status: st, changed: 0, out: []) } else {
+            local same = fmt_slice_eq(src, 0, src.len, rendered, 0, rendered.len);
+            FmtCanonOut(status: fmt_ok(), changed: if same { 0 } else { 1 }, out: rendered)
+        }
+    }
+};
+
+fmt_format_tree(buf: Vec(int), starts: Vec(int), ends: Vec(int)) -> FmtTreeSummary = {
+    local lp = loop i {
+        initial ok = 0; initial chg = 0; initial fail = 0; initial bytes = 0;
+        while i < starts.len;
+        local s = fmt_gi(starts, i, 0); local e = fmt_gi(ends, i, s);
+        local res = fmt_format_canonical(fmt_push_slice([], buf, s, e));
+        if res.status == fmt_ok() { ok' = ok + 1; chg' = chg + res.changed; fail' = fail; bytes' = bytes + res.out.len; }
+        else { ok' = ok; chg' = chg; fail' = fail + 1; bytes' = bytes; };
+    };
+    FmtTreeSummary(files_ok: lp.ok, files_changed: lp.chg, files_failed: lp.fail, total_bytes: lp.bytes)
+};
+
+main() -> int = {
+    local src = [102, 40, 120, 58, 32, 105, 110, 116, 41, 32, 45, 62, 32, 105, 110, 116, 32, 61, 32, 40, 40, 120, 32, 43, 32, 49, 41, 32, 42, 32, 50, 41, 59];
+    local r1 = fmt_format_canonical(src);
+    local r2 = fmt_format_canonical(r1.out);
+    if r1.status == 0 && r2.status == 0 && r2.changed == 0 { r1.out.len } else { -1 }
+};
