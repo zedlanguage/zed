@@ -2,7 +2,7 @@
 //! Dedicated Round-7 (`R7-CONV-DRV`) regression suite covering:
 //! - `R7-A02` + `R7-O-N1`: per-path oracle exactness for `(Any, #errs(Map(#e, #e)))`
 //!   and all composite carriers + lossless multi-byte UTF-8 canonical normalization.
-//! - `R7-04` (Carbon): parenthesized `({ local Utf8String... })` multi-unit
+//! - `R7-04`: parenthesized `({ local Utf8String... })` multi-unit
 //!   interpolation shims inside `if` heads, `match` scrutinees, `match` arm
 //!   binary expressions, and nested interpolations (4-way differential parity).
 //! - `R7-A05` / `R7-O1`: cached punned call-arg & record-field cross-unit linking

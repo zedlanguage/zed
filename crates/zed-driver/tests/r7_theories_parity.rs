@@ -31,17 +31,18 @@ use zed_hash::{Digest, Domain, FastHashMap, Hasher};
 use zed_intern::{Interner, SymId};
 use zed_span::{FileId, Span};
 use zed_stage::decides::{
-    DecidesNormalizerKind, DecidesRegistry, DecidesSpec, MixQuiescenceProof, ReflectRequest,
-    SoundnessLawSpec, register_theory_laws_in_kernel, run_decides_reflection,
+    DecidesError, DecidesNormalizerKind, DecidesRegistry, DecidesSpec, MixQuiescenceProof,
+    ReflectRequest, SoundnessLawSpec, register_theory_laws_in_kernel, run_decides_reflection,
     verify_chain_in_proof_kernel,
 };
 use zed_stage::{StageLimits, compile_unit_interleaved};
 use zed_types::{TypeArena, TypeId, TypeNode};
 use zed_verify::{
     BinOp, Grade, LawContext, LawId, PROOF_KERNEL_VERSION, ProofArtifactCache, ProofExpr,
-    ProofKernelReplayInput, ReflectProc, ReplayContext, WitnessBlock, WitnessKind,
-    ZedProofArtifact, decode_proof_artifact, decode_proof_artifact_text, encode_proof_artifact,
-    encode_proof_artifact_text, encode_proof_term, expr_digest, verify_proof_artifact_replay_only,
+    ProofKernel, ProofKernelReplayInput, ProofTerm, ReflectProc, ReplayContext, WitnessBlock,
+    WitnessKind, ZedProofArtifact, decode_proof_artifact, decode_proof_artifact_text,
+    encode_proof_artifact, encode_proof_artifact_text, encode_proof_term, expr_digest,
+    verify_proof_artifact_replay_only,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -137,10 +138,22 @@ fn reg_soundness(
             vec![ProofExpr::var(f_var), ProofExpr::var(env_var)],
         ),
     );
-    let law_id = ctx.register_axiom(vec![f_var, env_var], prop)?;
-    if let Some(p) = proc_opt {
-        ctx.bind_reflect_proc(law_id, p)?;
-    }
+    let ax_id = ctx.register_axiom(vec![f_var, env_var], prop.clone())?;
+    let law_id = if let Some(p) = proc_opt {
+        ctx.bind_reflect_proc(ax_id, p)?;
+        ax_id
+    } else {
+        let thm = ProofKernel::verify(
+            ctx,
+            &prop,
+            &ProofTerm::Use {
+                rule: ax_id,
+                args: vec![ProofExpr::var(f_var), ProofExpr::var(env_var)],
+            },
+        )?;
+        assert_eq!(thm.grade(), Grade::Proved);
+        ctx.register_theorem(vec![f_var, env_var], &thm)?
+    };
     Ok(SoundnessLawSpec {
         law_id,
         decide_sym,
@@ -389,6 +402,47 @@ fn chain_and_post_mix_decides_bridge_to_replay_only_artifact_and_provider_swap()
         &law_ctx,
         &interner,
     )?;
+    // Negative check: raw `Grade::Axiom` soundness law MUST be rejected for `CommMonoidSort`.
+    let raw_dec = interner.intern("rawAcDec");
+    let raw_ev = interner.intern("rawAcEv");
+    let raw_f = interner.intern("f");
+    let raw_env = interner.intern("env");
+    let raw_prop = ProofExpr::implies(
+        ProofExpr::call(raw_dec, vec![ProofExpr::var(raw_f)]),
+        ProofExpr::call(raw_ev, vec![ProofExpr::var(raw_f), ProofExpr::var(raw_env)]),
+    );
+    let raw_ax_id = law_ctx.register_axiom(vec![raw_f, raw_env], raw_prop)?;
+    let raw_ac_reject = dec_reg.register(
+        DecidesSpec {
+            name: interner.intern("ringAddAcRawAxiom"),
+            theory_interface_digest: cr_exp.interface_digest,
+            soundness: SoundnessLawSpec {
+                law_id: raw_ax_id,
+                decide_sym: raw_dec,
+                eval_sym: raw_ev,
+                formula_var: raw_f,
+                env_var: raw_env,
+            },
+            stage_profile: clean_stage_profile("ringAddAcRawAxiom"),
+            kind: DecidesNormalizerKind::CommMonoidSort {
+                op: add,
+                identity: Some(zero),
+                assoc_law: cr_laws[&interner.intern("add_assoc")],
+                comm_law: cr_laws[&interner.intern("add_comm")],
+                left_id_law: Some(cr_laws[&interner.intern("add_zero")]),
+                right_id_law: None,
+                tautology_law: Some(taut_sound.law_id),
+            },
+            span: sp,
+        },
+        &law_ctx,
+        &interner,
+    );
+    assert!(matches!(
+        raw_ac_reject,
+        Err(DecidesError::SoundnessLawInvalid { .. })
+    ));
+
     let ac_id = dec_reg.register(
         DecidesSpec {
             name: interner.intern("ringAddAc"),

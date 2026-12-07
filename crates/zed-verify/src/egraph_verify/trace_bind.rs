@@ -11,6 +11,8 @@ use zed_zir::{
 
 use super::codec::compute_term_dag_digest;
 use super::error::{EGraphVerifyError, EGraphVerifyReport};
+use super::policy::VerifyPolicy;
+use super::replay::verify_egraph_cert;
 use super::term::{CertAcOp, CertBinOp, CertNode, CertSort, CertTermId, CertUnaryOp};
 use super::types::EGraphCert;
 
@@ -28,6 +30,7 @@ struct LoweredFuncDag {
     flat_terms: Vec<CertNode>,
     flat_root: CertTermId,
     param_sorts: Vec<CertSort>,
+    result_sort: CertSort,
 }
 
 impl LoweredFuncDag {
@@ -291,13 +294,14 @@ fn lower_region_to_cert_dag(module: &ZirModule, region: &Region) -> Option<Lower
         val_map.insert(out_vid, (r_id, f_id, out_sort));
     }
 
-    let &(raw_root, flat_root, _) = val_map.get(&region.results[0])?;
+    let &(raw_root, flat_root, result_sort) = val_map.get(&region.results[0])?;
     Some(LoweredFuncDag {
         raw_terms,
         raw_root,
         flat_terms,
         flat_root,
         param_sorts,
+        result_sort,
     })
 }
 
@@ -367,11 +371,31 @@ fn check_var_sorts_against_params(cert: &EGraphCert, param_sorts: &[CertSort]) -
     true
 }
 
+fn reverify_cert_with_param_sorts(
+    cert: &EGraphCert,
+    policy: &VerifyPolicy,
+    param_sorts: &[CertSort],
+) -> Result<(), EGraphVerifyError> {
+    let mut bound_policy = policy.clone();
+    for (idx, &ps) in param_sorts.iter().enumerate() {
+        if let Ok(slot) = u32::try_from(idx) {
+            bound_policy.required_var_sorts.push((slot, ps));
+        }
+    }
+    let _ = verify_egraph_cert(cert, &bound_policy)?;
+    Ok(())
+}
+
+fn bind_err(reason: &'static str) -> EGraphVerifyError {
+    EGraphVerifyError::ModuleBindingMismatch { reason }
+}
+
 /// Structurally binds `before_module` and `after_module` to
 /// `(cert.initial_root, cert.final_root)`, failing closed if any changed function
 /// is not justified by the verified [`EGraphCert`] endpoints.
 pub(crate) fn verify_module_cert_binding(
     cert: &EGraphCert,
+    policy: &VerifyPolicy,
     egraph: &EGraphVerifyReport,
     before_module: &ZirModule,
     after_module: &ZirModule,
@@ -379,12 +403,11 @@ pub(crate) fn verify_module_cert_binding(
     if before_module.funcs.len() != after_module.funcs.len()
         || before_module.entry != after_module.entry
     {
-        return Err(EGraphVerifyError::ModuleBindingMismatch {
-            reason: "before and after modules differ in function count or entry point",
-        });
+        return Err(bind_err(
+            "before and after modules differ in function count or entry point",
+        ));
     }
-    let init_d = egraph.initial_term_digest;
-    let fin_d = egraph.final_term_digest;
+    let (init_d, fin_d) = (egraph.initial_term_digest, egraph.final_term_digest);
     let mut matched_cert_fn = false;
 
     for ((_, bf), (_, af)) in before_module
@@ -392,53 +415,57 @@ pub(crate) fn verify_module_cert_binding(
         .iter_enumerated()
         .zip(after_module.funcs.iter_enumerated())
     {
+        if bf.name != af.name || bf.exported != af.exported {
+            return Err(bind_err(
+                "function name or export visibility changed across rewrite",
+            ));
+        }
         let (Some(breg), Some(areg)) = (
             before_module.regions.get(bf.body),
             after_module.regions.get(af.body),
         ) else {
-            return Err(EGraphVerifyError::ModuleBindingMismatch {
-                reason: "missing function body region",
-            });
+            return Err(bind_err("missing function body region"));
         };
         let (Some(b_dag), Some(a_dag)) = (
             lower_region_to_cert_dag(before_module, breg),
             lower_region_to_cert_dag(after_module, areg),
         ) else {
-            return Err(EGraphVerifyError::ModuleBindingMismatch {
-                reason: "function body could not be lowered to pure CertNode DAG",
-            });
+            return Err(bind_err(
+                "function body could not be lowered to pure CertNode DAG",
+            ));
         };
-        if b_dag.param_sorts != a_dag.param_sorts {
-            return Err(EGraphVerifyError::ModuleBindingMismatch {
-                reason: "function parameter sorts changed across rewrite",
-            });
+        if b_dag.param_sorts != a_dag.param_sorts || b_dag.result_sort != a_dag.result_sort {
+            return Err(bind_err(
+                "function parameter or result sorts changed across rewrite",
+            ));
         }
-        let unchanged = b_dag.raw_digest().is_some() && b_dag.raw_digest() == a_dag.raw_digest();
-        if unchanged {
+        if b_dag.raw_digest().is_some() && b_dag.raw_digest() == a_dag.raw_digest() {
             if check_apply_frame_match(&b_dag, &a_dag, init_d, fin_d)
                 && check_var_sorts_against_params(cert, &b_dag.param_sorts)
+                && reverify_cert_with_param_sorts(cert, policy, &b_dag.param_sorts).is_ok()
             {
                 matched_cert_fn = true;
             }
             continue;
         }
         if !check_apply_frame_match(&b_dag, &a_dag, init_d, fin_d) {
-            return Err(EGraphVerifyError::ModuleBindingMismatch {
-                reason: "rewritten function does not match cert initial_root/final_root",
-            });
+            return Err(bind_err(
+                "rewritten function does not match cert initial_root/final_root",
+            ));
         }
         if !check_var_sorts_against_params(cert, &b_dag.param_sorts) {
-            return Err(EGraphVerifyError::ModuleBindingMismatch {
-                reason: "cert var_sorts disagrees with rewritten function parameter types",
-            });
+            return Err(bind_err(
+                "cert var_sorts disagrees with rewritten function parameter types",
+            ));
         }
+        reverify_cert_with_param_sorts(cert, policy, &b_dag.param_sorts)?;
         matched_cert_fn = true;
     }
 
     if !matched_cert_fn {
-        return Err(EGraphVerifyError::ModuleBindingMismatch {
-            reason: "no function in (before_module, after_module) binds cert endpoints",
-        });
+        return Err(bind_err(
+            "no function in (before_module, after_module) binds cert endpoints",
+        ));
     }
     Ok(())
 }

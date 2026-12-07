@@ -906,5 +906,50 @@ fn disjointness_signed_bits_and_packrat_repeat_memo_regressions() -> TestRes {
         verify_user_grammar(&sep_spec),
         Err(GrammarVerifyError::OverlappingChoice { .. })
     ));
+
+    // 8. Non-prefix-free `RuleRef`s (OneOrMore `Tok+`, Optional `"b"?`, non-prefix-free
+    //    Choice, whitespace-consuming Token, cyclic/LR-wrapping StructPhrase, and colliding/
+    //    non-prefix-free LR extensions) MUST fail closed with `OverlappingChoice`.
+    for non_pf in [
+        "type Tok = Utf8String matching grammar { alpha+ }; struct Inner grammar { xs: Tok+ } struct ArmA grammar { p: Inner \":\" } struct ArmB grammar { p: Inner \"k\" \":\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
+        "struct Inner grammar { head: \"a\" tail: \"b\"? } struct ArmA grammar { p: Inner \":\" } struct ArmB grammar { p: Inner \"b\" \":\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
+        "struct Inner grammar { mid: (\"a\" x: int) | (\"ab\" y: int with alt(ab_arm)) } struct ArmA grammar { p: Inner \":\" } struct ArmB grammar { p: Inner \";\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
+        "type WsTok = Utf8String matching grammar { (alpha | space)+ }; struct Inner grammar { t: WsTok } struct ArmA grammar { p: Inner \":\" } struct ArmB grammar { p: Inner \"k\" \":\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
+        "type WsTok = Utf8String matching grammar { (alpha | space)+ }; struct ArmA grammar { t: WsTok \":\" } struct ArmB grammar { t: WsTok \"k\" \":\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
+        "struct Rec grammar { (\"(\" r: Rec \")\") | \"0\" } struct ArmA grammar { x: Rec \":\" } struct ArmB grammar { x: Rec \";\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
+        "type Num = Utf8String matching grammar { digit+ }; struct Add grammar { a: E \"+\" b: Atom } struct Atom grammar { n: Num } type E = Add | Atom; struct BadA grammar { e: E \";\" } struct BadB grammar { e: E \"+\" n: Num \";\" } struct BadRoot grammar { x: BadA | y: BadB with alt(w) }",
+        "type Num = Utf8String matching grammar { digit+ }; struct Add grammar { a: E \"+\" b: Atom } struct Atom grammar { n: Num } type E = Add | Atom; struct Wrap grammar { e: E } struct BadA grammar { w: Wrap \";\" } struct BadB grammar { w: Wrap \"!\" } struct BadRoot grammar { x: BadA | y: BadB with alt(w) }",
+        "type Num = Utf8String matching grammar { digit+ }; struct Add grammar { a: E \"+\" b: Atom } struct Atom grammar { n: Num } type E = Add | Atom; struct BadA grammar { e: E } struct BadB grammar { e: E \"!\" } struct BadRoot grammar { x: BadA | y: BadB with alt(w) }",
+        "type Num = Utf8String matching grammar { digit+ }; struct Add grammar { a: E \"+\" b: Atom } struct Atom grammar { ns: Num+ } type E = Add | Atom; struct BadA grammar { e: E \";\" } struct BadB grammar { e: E \"!\" } struct BadRoot grammar { x: BadA | y: BadB with alt(w) }",
+        "type Num = Utf8String matching grammar { digit+ }; struct Add grammar { a: E \"+\" b: Num+ } struct Atom grammar { n: Num } type E = Add | Atom; struct BadA grammar { e: E \";\" } struct BadB grammar { e: E \"!\" } struct BadRoot grammar { x: BadA | y: BadB with alt(w) }",
+        "type OptB = Utf8String matching grammar { \"b\"? }; struct ArmA grammar { t: OptB \":\" } struct ArmB grammar { t: OptB \"b\" \":\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
+        "type OptB = Utf8String matching grammar { \"b\"? }; struct Inner grammar { head: \"a\" tail: OptB } struct ArmA grammar { p: Inner \":\" } struct ArmB grammar { p: Inner \"b\" \":\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
+        "type OptTok = Utf8String matching grammar { alpha* }; struct ArmA grammar { t: OptTok \":\" } struct ArmB grammar { t: OptTok \"k\" \":\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
+    ] {
+        let spec = parse_user_grammar_spec(non_pf)?;
+        assert!(
+            matches!(
+                verify_user_grammar(&spec),
+                Err(GrammarVerifyError::OverlappingChoice { .. })
+            ),
+            "non-prefix-free shared RuleRef must fail closed: {non_pf}"
+        );
+    }
+
+    // Valid prefix-free fixed-arity StructPhrase (Scalar + disjoint Choice + Token) round-trips!
+    let pf_ok_src = r#"
+        type Tok = Utf8String matching grammar { alpha+ };
+        struct Inner grammar { head: "a" n: int tag: ("x" | "y") t: Tok }
+        struct ArmA grammar { p: Inner ":" }
+        struct ArmB grammar { p: Inner ";" }
+        struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }
+    "#;
+    let pf_g = CompiledUserGrammar::compile(&parse_user_grammar_spec(pf_ok_src)?)?;
+    for sample in ["a 7 x foo:", "a 9 y bar;"] {
+        let doc = pf_g.parse_text("Root", sample)?;
+        let out = pf_g.serialize_text(&doc)?;
+        let reparsed = pf_g.parse_text("Root", &out)?;
+        assert!(documents_equal(&doc, &reparsed));
+    }
     Ok(())
 }

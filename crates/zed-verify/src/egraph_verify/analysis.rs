@@ -67,19 +67,13 @@ fn validate_tables(
     let mut secret_vars: FastHashSet<u32> = cert.secret_vars.iter().copied().collect();
     secret_vars.extend(policy.required_secret_vars.iter().copied());
 
-    let mut var_sorts: FastHashMap<u32, CertSort> = FastHashMap::default();
-    for &(v, s) in &cert.var_sorts {
-        var_sorts.insert(v, s);
-    }
+    let mut var_sorts: FastHashMap<u32, CertSort> = cert.var_sorts.iter().copied().collect();
     for &(v, req) in &policy.required_var_sorts {
-        if let Some(&prev) = var_sorts.get(&v)
-            && unify_sorts(prev, req).is_none()
+        if var_sorts
+            .get(&v)
+            .is_some_and(|&prev| unify_sorts(prev, req).is_none())
         {
-            return Err(EGraphVerifyError::SortMismatch {
-                step: 0,
-                lhs: CertTermId(0),
-                rhs: CertTermId(0),
-            });
+            return Err(sort_err(CertTermId(0), CertTermId(0)));
         }
         if req != CertSort::Opaque {
             var_sorts.insert(v, req);
@@ -88,237 +82,272 @@ fn validate_tables(
     Ok((secret_vars, var_sorts))
 }
 
-fn validate_node_arity(idx: usize, node: &CertNode) -> Result<(), EGraphVerifyError> {
-    let bad = match node {
-        CertNode::AcMulti(_, args) => args.is_empty() || args.len() > MAX_CERT_ARITY,
-        CertNode::Op { args, .. } => args.len() > MAX_CERT_ARITY,
-        _ => false,
-    };
-    if bad {
-        return Err(EGraphVerifyError::MalformedTermArena {
-            term: CertTermId(idx as u32),
-        });
-    }
-    Ok(())
-}
-
-fn constrain_var_sort(
-    terms: &[CertNode],
-    tid: CertTermId,
-    req: CertSort,
-    var_sorts: &mut FastHashMap<u32, CertSort>,
-) -> Result<(), EGraphVerifyError> {
-    if req == CertSort::Opaque {
-        return Ok(());
-    }
-    if let CertNode::Var(v) = terms[tid.0 as usize] {
-        if let Some(&cur) = var_sorts.get(&v) {
-            if unify_sorts(cur, req).is_none() {
-                return Err(EGraphVerifyError::SortMismatch {
-                    step: 0,
-                    lhs: tid,
-                    rhs: tid,
-                });
-            }
-            if cur == CertSort::Opaque {
-                var_sorts.insert(v, req);
-            }
-        } else {
-            var_sorts.insert(v, req);
-        }
-    }
-    Ok(())
-}
-
 #[inline]
 fn sort_err(lhs: CertTermId, rhs: CertTermId) -> EGraphVerifyError {
     EGraphVerifyError::SortMismatch { step: 0, lhs, rhs }
 }
 
-fn require_sort(
-    me: CertTermId,
-    child: CertTermId,
-    req: CertSort,
-    terms: &[CertNode],
-    sorts: &[CertSort],
-    var_sorts: &mut FastHashMap<u32, CertSort>,
-) -> Result<(), EGraphVerifyError> {
-    if unify_sorts(sorts[child.0 as usize], req).is_none() {
-        return Err(sort_err(me, child));
-    }
-    constrain_var_sort(terms, child, req, var_sorts)
+/// Strictly `O(|terms| α(|terms|))` iterative union-find propagating carrier
+/// sort equality, numeric, and IEEE float constraints across compound `Opaque`
+/// nodes and variable slots before fact derivation.
+struct SortUnionFind {
+    parent: Vec<usize>,
+    rank: Vec<u8>,
+    sort: Vec<CertSort>,
+    must_be_numeric: Vec<bool>,
+    must_be_float: Vec<bool>,
 }
 
-fn unify_pair(
-    me: CertTermId,
-    a: CertTermId,
-    b: CertTermId,
-    must_be_numeric: bool,
-    terms: &[CertNode],
-    sorts: &[CertSort],
-    var_sorts: &mut FastHashMap<u32, CertSort>,
-) -> Result<CertSort, EGraphVerifyError> {
-    let Some(u) = unify_sorts(sorts[a.0 as usize], sorts[b.0 as usize]) else {
-        return Err(sort_err(me, b));
-    };
-    if must_be_numeric && u != CertSort::Opaque && !u.is_numeric() {
-        return Err(sort_err(me, a));
+impl SortUnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+            rank: vec![0; n],
+            sort: vec![CertSort::Opaque; n],
+            must_be_numeric: vec![false; n],
+            must_be_float: vec![false; n],
+        }
     }
-    constrain_var_sort(terms, a, u, var_sorts)?;
-    constrain_var_sort(terms, b, u, var_sorts)?;
-    Ok(u)
+
+    fn push_slot(&mut self, sort: CertSort) -> usize {
+        let idx = self.parent.len();
+        self.parent.push(idx);
+        self.rank.push(0);
+        self.sort.push(sort);
+        self.must_be_numeric.push(false);
+        self.must_be_float.push(false);
+        idx
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        let mut root = x;
+        while self.parent[root] != root {
+            root = self.parent[root];
+        }
+        while self.parent[x] != root {
+            let next = self.parent[x];
+            self.parent[x] = root;
+            x = next;
+        }
+        root
+    }
+
+    fn apply_root(
+        &mut self,
+        root: usize,
+        merged: Option<CertSort>,
+        (num, flt): (bool, bool),
+        pair: (CertTermId, CertTermId),
+    ) -> Result<(), EGraphVerifyError> {
+        let s = merged.ok_or_else(|| sort_err(pair.0, pair.1))?;
+        let ok =
+            matches!(s, CertSort::Opaque) || ((!flt || s.is_float()) && (!num || s.is_numeric()));
+        if !ok {
+            return Err(sort_err(pair.0, pair.1));
+        }
+        self.sort[root] = s;
+        self.must_be_numeric[root] = num;
+        self.must_be_float[root] = flt;
+        Ok(())
+    }
+
+    fn set_class(
+        &mut self,
+        x: usize,
+        req: CertSort,
+        flags: (bool, bool),
+        pair: (CertTermId, CertTermId),
+    ) -> Result<(), EGraphVerifyError> {
+        let r = self.find(x);
+        let nf = (
+            self.must_be_numeric[r] || flags.0,
+            self.must_be_float[r] || flags.1,
+        );
+        self.apply_root(r, unify_sorts(self.sort[r], req), nf, pair)
+    }
+
+    fn set_exact(
+        &mut self,
+        x: usize,
+        req: CertSort,
+        me: CertTermId,
+        peer: CertTermId,
+    ) -> Result<(), EGraphVerifyError> {
+        self.set_class(x, req, (false, false), (me, peer))
+    }
+
+    fn set_exact_all(
+        &mut self,
+        idx: usize,
+        args: &[CertTermId],
+        req: CertSort,
+        me: CertTermId,
+    ) -> Result<(), EGraphVerifyError> {
+        self.set_exact(idx, req, me, me)?;
+        for &c in args {
+            self.set_exact(c.0 as usize, req, me, c)?;
+        }
+        Ok(())
+    }
+
+    fn union(
+        &mut self,
+        a: usize,
+        b: usize,
+        me: CertTermId,
+        peer: CertTermId,
+    ) -> Result<(), EGraphVerifyError> {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra == rb {
+            return Ok(());
+        }
+        let nf = (
+            self.must_be_numeric[ra] || self.must_be_numeric[rb],
+            self.must_be_float[ra] || self.must_be_float[rb],
+        );
+        let (keep, drop) = if self.rank[ra] < self.rank[rb] {
+            (rb, ra)
+        } else {
+            if self.rank[ra] == self.rank[rb] {
+                self.rank[ra] = self.rank[ra].saturating_add(1);
+            }
+            (ra, rb)
+        };
+        self.apply_root(
+            keep,
+            unify_sorts(self.sort[ra], self.sort[rb]),
+            nf,
+            (me, peer),
+        )?;
+        self.parent[drop] = keep;
+        Ok(())
+    }
+
+    fn resolve_sort(&mut self, x: usize) -> CertSort {
+        let r = self.find(x);
+        if self.sort[r] != CertSort::Opaque {
+            self.sort[r]
+        } else if self.must_be_float[r] {
+            CertSort::F64
+        } else {
+            CertSort::Opaque
+        }
+    }
 }
 
-fn infer_node_sort(
+fn constrain_node_sorts(
     idx: usize,
-    terms: &[CertNode],
-    sorts: &[CertSort],
-    var_sorts: &mut FastHashMap<u32, CertSort>,
-) -> Result<CertSort, EGraphVerifyError> {
+    node: &CertNode,
+    suf: &mut SortUnionFind,
+    var_slots: &mut FastHashMap<u32, usize>,
+) -> Result<(), EGraphVerifyError> {
     let me = CertTermId(idx as u32);
-    match &terms[idx] {
-        CertNode::ConstInt(_) => Ok(CertSort::Int),
-        CertNode::ConstRat(_) => Ok(CertSort::Rat),
-        CertNode::ConstF64(_) => Ok(CertSort::F64),
-        CertNode::ConstF32(_) => Ok(CertSort::F32),
-        CertNode::ConstBool(_) => Ok(CertSort::Bool),
-        CertNode::Var(v) => Ok(var_sorts.get(v).copied().unwrap_or(CertSort::Opaque)),
-        CertNode::Unary(op, a) => infer_unary_sort(me, *op, *a, terms, sorts, var_sorts),
-        CertNode::Binary(op, a, b) => infer_binary_sort(me, *op, *a, *b, terms, sorts, var_sorts),
-        CertNode::AcMulti(op, args) => infer_ac_sort(me, *op, args, terms, sorts, var_sorts),
+    match node {
+        CertNode::ConstInt(_) => suf.set_exact(idx, CertSort::Int, me, me),
+        CertNode::ConstRat(_) => suf.set_exact(idx, CertSort::Rat, me, me),
+        CertNode::ConstF64(_) => suf.set_exact(idx, CertSort::F64, me, me),
+        CertNode::ConstF32(_) => suf.set_exact(idx, CertSort::F32, me, me),
+        CertNode::ConstBool(_) => suf.set_exact(idx, CertSort::Bool, me, me),
+        CertNode::Var(v) => {
+            let slot = *var_slots
+                .entry(*v)
+                .or_insert_with(|| suf.push_slot(CertSort::Opaque));
+            suf.union(idx, slot, me, me)
+        }
+        CertNode::Unary(op, a) => {
+            let ai = a.0 as usize;
+            match op {
+                CertUnaryOp::Not => suf.set_exact_all(idx, &[*a], CertSort::Bool, me),
+                CertUnaryOp::BitNot => suf.set_exact_all(idx, &[*a], CertSort::Int, me),
+                CertUnaryOp::Neg | CertUnaryOp::Abs => {
+                    suf.set_class(idx, CertSort::Opaque, (true, false), (me, *a))?;
+                    suf.union(idx, ai, me, *a)
+                }
+                CertUnaryOp::Exp | CertUnaryOp::Log | CertUnaryOp::Sin | CertUnaryOp::Cos => {
+                    suf.set_class(idx, CertSort::Opaque, (false, true), (me, *a))?;
+                    suf.union(idx, ai, me, *a)
+                }
+                CertUnaryOp::Wipe => suf.union(idx, ai, me, *a),
+            }
+        }
+        CertNode::Binary(op, a, b) => constrain_binary_sort(idx, me, *op, *a, *b, suf),
+        CertNode::AcMulti(op, args) => constrain_ac_sort(idx, me, *op, args, suf),
         CertNode::CtSelect {
             cond,
             then_val,
             else_val,
         } => {
-            require_sort(me, *cond, CertSort::Bool, terms, sorts, var_sorts)?;
-            unify_pair(me, *then_val, *else_val, false, terms, sorts, var_sorts)
+            suf.set_exact(cond.0 as usize, CertSort::Bool, me, *cond)?;
+            suf.union(idx, then_val.0 as usize, me, *then_val)?;
+            suf.union(idx, else_val.0 as usize, me, *else_val)
         }
         CertNode::Op { tag, args } if is_ieee_op_tag(*tag) => {
-            let mut acc = CertSort::Opaque;
+            suf.set_class(idx, CertSort::Opaque, (false, true), (me, me))?;
             for &c in args {
-                let cs = sorts[c.0 as usize];
-                if cs != CertSort::Opaque && !cs.is_float() {
-                    return Err(sort_err(me, c));
-                }
-                let Some(next) = unify_sorts(acc, cs) else {
-                    return Err(sort_err(me, c));
-                };
-                acc = next;
+                suf.union(idx, c.0 as usize, me, c)?;
             }
-            let target = if acc == CertSort::F32 {
-                CertSort::F32
-            } else {
-                CertSort::F64
-            };
-            for &c in args {
-                constrain_var_sort(terms, c, target, var_sorts)?;
-            }
-            Ok(target)
+            Ok(())
         }
-        CertNode::Op { .. } => Ok(CertSort::Opaque),
+        CertNode::Op { .. } => Ok(()),
     }
 }
 
-fn infer_unary_sort(
-    me: CertTermId,
-    op: CertUnaryOp,
-    a: CertTermId,
-    terms: &[CertNode],
-    sorts: &[CertSort],
-    var_sorts: &mut FastHashMap<u32, CertSort>,
-) -> Result<CertSort, EGraphVerifyError> {
-    let sa = sorts[a.0 as usize];
-    match op {
-        CertUnaryOp::Not => {
-            require_sort(me, a, CertSort::Bool, terms, sorts, var_sorts)?;
-            Ok(CertSort::Bool)
-        }
-        CertUnaryOp::BitNot => {
-            require_sort(me, a, CertSort::Int, terms, sorts, var_sorts)?;
-            Ok(CertSort::Int)
-        }
-        CertUnaryOp::Neg | CertUnaryOp::Abs => {
-            if sa != CertSort::Opaque && !sa.is_numeric() {
-                return Err(sort_err(me, a));
-            }
-            Ok(sa)
-        }
-        CertUnaryOp::Exp | CertUnaryOp::Log | CertUnaryOp::Sin | CertUnaryOp::Cos => {
-            if sa != CertSort::Opaque && !sa.is_float() {
-                return Err(sort_err(me, a));
-            }
-            let target = if sa == CertSort::F32 {
-                CertSort::F32
-            } else {
-                CertSort::F64
-            };
-            constrain_var_sort(terms, a, target, var_sorts)?;
-            Ok(target)
-        }
-        CertUnaryOp::Wipe => Ok(sa),
-    }
-}
-
-fn infer_binary_sort(
+fn constrain_binary_sort(
+    idx: usize,
     me: CertTermId,
     op: CertBinOp,
     a: CertTermId,
     b: CertTermId,
-    terms: &[CertNode],
-    sorts: &[CertSort],
-    var_sorts: &mut FastHashMap<u32, CertSort>,
-) -> Result<CertSort, EGraphVerifyError> {
+    suf: &mut SortUnionFind,
+) -> Result<(), EGraphVerifyError> {
+    let (ai, bi) = (a.0 as usize, b.0 as usize);
     match op {
         CertBinOp::Mod | CertBinOp::Pow | CertBinOp::Shl | CertBinOp::Shr => {
-            require_sort(me, a, CertSort::Int, terms, sorts, var_sorts)?;
-            require_sort(me, b, CertSort::Int, terms, sorts, var_sorts)?;
-            Ok(CertSort::Int)
+            suf.set_exact_all(idx, &[a, b], CertSort::Int, me)
         }
-        CertBinOp::Sub | CertBinOp::Div => unify_pair(me, a, b, true, terms, sorts, var_sorts),
+        CertBinOp::Sub | CertBinOp::Div => {
+            suf.set_class(idx, CertSort::Opaque, (true, false), (me, a))?;
+            suf.union(idx, ai, me, a)?;
+            suf.union(idx, bi, me, b)
+        }
         CertBinOp::Eq | CertBinOp::Ne => {
-            unify_pair(me, a, b, false, terms, sorts, var_sorts)?;
-            Ok(CertSort::Bool)
+            suf.set_exact(idx, CertSort::Bool, me, me)?;
+            suf.union(ai, bi, me, b)
         }
         CertBinOp::Lt | CertBinOp::Le | CertBinOp::Gt | CertBinOp::Ge => {
-            unify_pair(me, a, b, true, terms, sorts, var_sorts)?;
-            Ok(CertSort::Bool)
+            suf.set_exact(idx, CertSort::Bool, me, me)?;
+            suf.set_class(ai, CertSort::Opaque, (true, false), (me, a))?;
+            suf.union(ai, bi, me, b)
         }
     }
 }
 
-fn infer_ac_sort(
+fn constrain_ac_sort(
+    idx: usize,
     me: CertTermId,
     op: CertAcOp,
     args: &[CertTermId],
-    terms: &[CertNode],
-    sorts: &[CertSort],
-    var_sorts: &mut FastHashMap<u32, CertSort>,
-) -> Result<CertSort, EGraphVerifyError> {
-    let mut acc = match op {
-        CertAcOp::BitAnd | CertAcOp::BitOr | CertAcOp::BitXor => CertSort::Int,
-        CertAcOp::And | CertAcOp::Or => CertSort::Bool,
-        _ => CertSort::Opaque,
-    };
-    for &c in args {
-        let cs = sorts[c.0 as usize];
-        let Some(next) = unify_sorts(acc, cs) else {
-            return Err(sort_err(me, c));
-        };
-        acc = next;
+    suf: &mut SortUnionFind,
+) -> Result<(), EGraphVerifyError> {
+    match op {
+        CertAcOp::BitAnd | CertAcOp::BitOr | CertAcOp::BitXor => {
+            suf.set_exact_all(idx, args, CertSort::Int, me)
+        }
+        CertAcOp::And | CertAcOp::Or => suf.set_exact_all(idx, args, CertSort::Bool, me),
+        CertAcOp::Add | CertAcOp::Mul | CertAcOp::Min | CertAcOp::Max => {
+            suf.set_class(idx, CertSort::Opaque, (true, false), (me, args[0]))?;
+            for &c in args {
+                suf.union(idx, c.0 as usize, me, c)?;
+            }
+            Ok(())
+        }
+        CertAcOp::SetUnion | CertAcOp::SetInter => {
+            for &c in args {
+                suf.union(idx, c.0 as usize, me, c)?;
+            }
+            Ok(())
+        }
     }
-    if matches!(
-        op,
-        CertAcOp::Add | CertAcOp::Mul | CertAcOp::Min | CertAcOp::Max
-    ) && acc != CertSort::Opaque
-        && !acc.is_numeric()
-    {
-        return Err(sort_err(me, args[0]));
-    }
-    for &c in args {
-        constrain_var_sort(terms, c, acc, var_sorts)?;
-    }
-    Ok(acc)
 }
 
 fn node_totality(
@@ -363,9 +392,8 @@ fn node_totality(
 fn derive_term_facts(
     cert: &EGraphCert,
     secret_var_set: &FastHashSet<u32>,
-    sort: &mut [CertSort],
-    var_sorts: &mut FastHashMap<u32, CertSort>,
-) -> Result<TermAnalysis, EGraphVerifyError> {
+    sort: Vec<CertSort>,
+) -> TermAnalysis {
     let n = cert.terms.len();
     let mut secret = vec![SecretTaint::Public; n];
     for &sr in &cert.secret_roots {
@@ -377,7 +405,6 @@ fn derive_term_facts(
     let mut has_wipe = vec![false; n];
 
     for (idx, node) in cert.terms.iter().enumerate() {
-        sort[idx] = infer_node_sort(idx, &cert.terms, sort, var_sorts)?;
         let mut c_sec = if matches!(node, CertNode::Var(v) if secret_var_set.contains(v)) {
             SecretTaint::Secret
         } else {
@@ -422,44 +449,48 @@ fn derive_term_facts(
         has_wipe[idx] = c_wipe;
     }
 
-    Ok(TermAnalysis {
-        sort: sort.to_vec(),
+    TermAnalysis {
+        sort,
         totality,
         secret,
         float_tainted,
         may_be_nan_or_inf,
         has_wipe,
-    })
+    }
 }
 
 /// Validates term arena post-ordering, arities, carrier sort consistency,
 /// fault totality, `@cryptosafe` secret taint, IEEE float taint, finite-float
-/// safety, and `Wipe` barriers in strictly `O(|terms|)` time.
+/// safety, and `Wipe` barriers in strictly `O(|terms| α(|terms|))` time.
 pub(crate) fn analyze_and_validate_terms(
     cert: &EGraphCert,
     policy: &VerifyPolicy,
 ) -> Result<TermAnalysis, EGraphVerifyError> {
-    let (secret_var_set, mut var_sorts) = validate_tables(cert, policy)?;
+    let (secret_var_set, var_sorts) = validate_tables(cert, policy)?;
     let n = cert.terms.len();
-    let mut sort = vec![CertSort::Opaque; n];
+    let mut suf = SortUnionFind::new(n);
+    let mut var_slots: FastHashMap<u32, usize> = FastHashMap::default();
+    for (&v, &s) in &var_sorts {
+        var_slots.insert(v, suf.push_slot(s));
+    }
 
-    // Pass 1: validate strict post-order acyclicity, arity, and infer/check sorts.
+    // Pass 1: validate strict post-order acyclicity, arity, and unify carrier sorts.
     for (idx, node) in cert.terms.iter().enumerate() {
-        validate_node_arity(idx, node)?;
-        let mut child_bad = false;
-        node.for_each_child(|c| {
-            if (c.0 as usize) >= idx {
-                child_bad = true;
-            }
-        });
-        if child_bad {
+        let mut bad = match node {
+            CertNode::AcMulti(_, args) => args.is_empty() || args.len() > MAX_CERT_ARITY,
+            CertNode::Op { args, .. } => args.len() > MAX_CERT_ARITY,
+            _ => false,
+        };
+        node.for_each_child(|c| bad |= (c.0 as usize) >= idx);
+        if bad {
             return Err(EGraphVerifyError::MalformedTermArena {
                 term: CertTermId(idx as u32),
             });
         }
-        sort[idx] = infer_node_sort(idx, &cert.terms, &sort, &mut var_sorts)?;
+        constrain_node_sorts(idx, node, &mut suf, &mut var_slots)?;
     }
 
-    // Pass 2: re-check sorts with finalized var_sorts and derive totality/taint/finiteness.
-    derive_term_facts(cert, &secret_var_set, &mut sort, &mut var_sorts)
+    // Pass 2: resolve finalized component sorts and derive totality/taint/finiteness.
+    let sort: Vec<CertSort> = (0..n).map(|idx| suf.resolve_sort(idx)).collect();
+    Ok(derive_term_facts(cert, &secret_var_set, sort))
 }

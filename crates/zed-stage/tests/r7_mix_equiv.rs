@@ -680,3 +680,81 @@ fn equiv_domain_eval_zir_local_hash_and_rewrite_extended_coverage() -> TestRes {
     assert_eq!(p_if.match_count, 1);
     Ok(())
 }
+
+fn build_module_with_dead_unexported_helper(
+    interner: &mut Interner,
+    invert_branch: bool,
+    true_val: i64,
+) -> Result<ZirModule, Box<dyn Error>> {
+    let sp = Span::synthetic();
+    let mut b = ModuleBuilder::new();
+    let h_name = interner.intern("dead_helper");
+    let (_, h_rid, h_params) =
+        b.begin_function(h_name, &[ParamSpec::new(bool_fact())], false, sp)?;
+    let cond = if invert_branch {
+        b.emit_prim(h_rid, PrimOp::Not, &[h_params[0]], bool_fact(), sp)?
+            .1
+    } else {
+        h_params[0]
+    };
+    let (bf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, fv) = b.emit_const(
+        bf,
+        ConstVal::Int(Int::from(if invert_branch { true_val } else { 20 })),
+        int_fact(),
+        sp,
+    )?;
+    b.set_region_results(bf, &[fv])?;
+    let (bt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, tv) = b.emit_const(
+        bt,
+        ConstVal::Int(Int::from(if invert_branch { 20 } else { true_val })),
+        int_fact(),
+        sp,
+    )?;
+    b.set_region_results(bt, &[tv])?;
+    let (_, gr) = b.emit_gamma(h_rid, cond, &[], &[bf, bt], &[int_fact()], sp)?;
+    b.set_region_results(h_rid, &gr)?;
+
+    let m_name = interner.intern("main_entry");
+    let (m_fid, m_rid, m_params) =
+        b.begin_function(m_name, &[ParamSpec::new(int_fact())], true, sp)?;
+    let (_, c1) = b.emit_const(m_rid, ConstVal::Int(Int::from(1)), int_fact(), sp)?;
+    let (_, sum) = b.emit_prim(m_rid, PrimOp::Add, &[m_params[0], c1], int_fact(), sp)?;
+    b.set_region_results(m_rid, &[sum])?;
+    b.set_entry(m_fid);
+    Ok(b.finish())
+}
+
+#[test]
+fn verify_mix_equivalence_covers_tree_shaken_unexported_helper_fallbacks() -> TestRes {
+    let mut interner = Interner::new();
+    let before = build_module_with_dead_unexported_helper(&mut interner, false, 10)?;
+    let after = build_module_with_dead_unexported_helper(&mut interner, true, 10)?;
+    let cert =
+        verify_mix_equivalence(&before, &after, None, &mut interner, EquivConfig::default())?;
+    assert_eq!(cert.proofs.len(), 2);
+    assert!(cert.proofs.iter().any(|p| {
+        p.func_name == "dead_helper"
+            && p.status == EquivStatus::ExhaustiveDomainVerified { points_checked: 2 }
+    }));
+    assert!(
+        cert.proofs
+            .iter()
+            .any(|p| p.func_name == "main_entry" && p.status == EquivStatus::AlphaIdentical)
+    );
+
+    let bad_after = build_module_with_dead_unexported_helper(&mut interner, true, 11)?;
+    assert!(matches!(
+        verify_mix_equivalence(
+            &before,
+            &bad_after,
+            None,
+            &mut interner,
+            EquivConfig::default()
+        ),
+        Err(EquivalenceMismatch::ValueDivergence { ref func_name, .. })
+            if func_name == "dead_helper"
+    ));
+    Ok(())
+}

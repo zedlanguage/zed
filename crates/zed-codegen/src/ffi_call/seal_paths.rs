@@ -82,14 +82,29 @@ fn audit_wl_subtokens(wl_rest: &str, full_arg: &str) -> Result<(), FfiCallError>
     Ok(())
 }
 
+fn strip_linker_path_prefixes(mut raw: &str) -> &str {
+    loop {
+        if let Some(rest) = raw
+            .strip_prefix(':')
+            .or_else(|| raw.strip_prefix('='))
+            .or_else(|| raw.strip_prefix("$SYSROOT"))
+            .or_else(|| raw.strip_prefix("${SYSROOT}"))
+        {
+            raw = rest;
+        } else {
+            return raw;
+        }
+    }
+}
+
 fn audit_pending_value(kind: ValueKind, val: &str, full_arg: &str) -> Result<(), FfiCallError> {
     match kind {
         ValueKind::Path => {
-            let cleaned = val.strip_prefix(':').unwrap_or(val);
-            if cleaned.is_empty() {
+            let cleaned = strip_linker_path_prefixes(val);
+            if cleaned.is_empty() || cleaned == "/" {
                 return Err(FfiCallError::HostPathLeak {
                     arg: full_arg.to_owned(),
-                    reason: "empty linker path flag value forbidden",
+                    reason: "empty or root-only linker path flag value forbidden",
                 });
             }
             check_host_path_token(cleaned, full_arg)
@@ -134,26 +149,28 @@ fn audit_single_token<'a>(
     }
     if matches!(
         tok,
-        "-rpath" | "--rpath" | "-R" | "-rpath-link" | "--rpath-link"
+        "-rpath" | "--rpath" | "-R" | "--just-symbols" | "-rpath-link" | "--rpath-link"
     ) {
         *pending = PendingArg::Value(ValueKind::RpathList);
         *pending_flag = tok;
         return Ok(());
     }
+    if let Some(rest) = tok.strip_prefix("-R") {
+        return audit_rpath_list(rest, full_arg);
+    }
     if let Some((flag, val)) = tok.split_once('=') {
-        if matches!(flag, "-rpath" | "--rpath" | "-rpath-link" | "--rpath-link") {
+        if matches!(
+            flag,
+            "-rpath" | "--rpath" | "--just-symbols" | "-rpath-link" | "--rpath-link"
+        ) {
             return audit_rpath_list(val, full_arg);
         }
         return audit_pending_value(ValueKind::Path, val, full_arg);
     }
     for short_path in ["-L", "-B", "-F", "-T", "-l:"] {
         if let Some(rest) = tok.strip_prefix(short_path) {
-            let trimmed = rest.strip_prefix('=').unwrap_or(rest);
-            return audit_pending_value(ValueKind::Path, trimmed, full_arg);
+            return audit_pending_value(ValueKind::Path, rest, full_arg);
         }
-    }
-    if let Some(rest) = tok.strip_prefix("-R") {
-        return audit_rpath_list(rest, full_arg);
     }
     if inside_wl && tok.is_empty() {
         return Err(FfiCallError::HostPathLeak {
@@ -220,19 +237,26 @@ pub(super) fn audit_rpath_list(raw: &str, full_arg: &str) -> Result<(), FfiCallE
 }
 
 pub(super) fn check_host_path_token(path: &str, full_arg: &str) -> Result<(), FfiCallError> {
-    if contains_windows_drive_path(path) {
+    let cleaned = strip_linker_path_prefixes(path);
+    if !path.is_empty() && (cleaned.is_empty() || cleaned == "/") {
+        return Err(FfiCallError::HostPathLeak {
+            arg: full_arg.to_owned(),
+            reason: "empty or root-only sysroot-prefixed linker path forbidden",
+        });
+    }
+    if contains_windows_drive_path(cleaned) {
         return Err(FfiCallError::HostPathLeak {
             arg: full_arg.to_owned(),
             reason: "Windows drive path leaked into link plan",
         });
     }
-    if has_dotdot_segment(path) {
+    if has_dotdot_segment(cleaned) {
         return Err(FfiCallError::HostPathLeak {
             arg: full_arg.to_owned(),
             reason: "path traversal segment `..` forbidden in link plan",
         });
     }
-    if path.starts_with('/') && !is_allowed_system_lib_path(path) {
+    if cleaned.starts_with('/') && !is_allowed_system_lib_path(cleaned) {
         return Err(FfiCallError::HostPathLeak {
             arg: full_arg.to_owned(),
             reason: "absolute host filesystem path leaked into link plan",

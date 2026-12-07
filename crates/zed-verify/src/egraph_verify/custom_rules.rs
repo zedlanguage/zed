@@ -6,18 +6,23 @@
 use zed_hash::{FastHashMap, FastHashSet};
 
 use super::MAX_CERT_ARITY;
+use super::analysis::TermAnalysis;
 use super::policy::{CertPat, CertPatNode, VerifiedCustomRule};
-use super::term::{CertNode, CertTermId, CertUnaryOp};
+use super::term::{CertNode, CertTermId, CertUnaryOp, TotalityFact};
 
 const MAX_CUSTOM_MATCH_FRAMES: usize = 64;
 
 /// Result of attempting to match a caller-authorized [`VerifiedCustomRule`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CustomMatchOutcome {
-    /// Both sides matched without discarding any `Wipe`-bearing operand.
+    /// Both sides matched without discarding any `Wipe`, non-total, or non-finite operand.
     Matched,
     /// Structural match existed only by discarding/introducing a `Wipe` barrier.
     WipeElided,
+    /// Structural match existed only by discarding/introducing a potentially faulting operand.
+    NonTotalElided,
+    /// Structural match existed only by discarding/introducing a potentially non-finite float operand.
+    NonFiniteElided,
     /// Pattern did not match `(src, dst)`.
     NoMatch,
 }
@@ -29,10 +34,10 @@ struct MatchFrame {
 
 /// Strictly iterative matcher checking `(rule.lhs, rule.rhs)` against `(src, dst)`
 /// under a shared pattern-variable substitution, with bounded explicit-stack
-/// backtracking for 2-operand `AcMulti` symmetry and `Wipe`-preservation checks.
+/// backtracking for 2-operand `AcMulti` symmetry and `Wipe`/totality/finiteness checks.
 pub(crate) fn match_custom_rule(
     terms: &[CertNode],
-    has_wipe: &[bool],
+    ta: &TermAnalysis,
     rule: &VerifiedCustomRule,
     src: CertTermId,
     dst: CertTermId,
@@ -47,33 +52,51 @@ pub(crate) fn match_custom_rule(
         env: FastHashMap::default(),
     }];
     let mut spawned = 1usize;
-    let mut saw_wipe_elision = false;
+    let mut saw_wipe = false;
+    let mut saw_non_total = false;
+    let mut saw_non_finite = false;
     while let Some(mut frame) = frames.pop() {
         if run_match_frame(terms, rule, &mut frame, &mut frames, &mut spawned) {
             if lhs_wipes != rhs_wipes
-                || match_drops_wipe_var(&frame.env, &lhs_vars, &rhs_vars, has_wipe)
+                || sym_diff_var_matches(&frame.env, &lhs_vars, &rhs_vars, |i| ta.has_wipe[i])
             {
-                saw_wipe_elision = true;
+                saw_wipe = true;
+                continue;
+            }
+            if sym_diff_var_matches(&frame.env, &lhs_vars, &rhs_vars, |i| {
+                ta.totality[i] == TotalityFact::MayFault
+            }) {
+                saw_non_total = true;
+                continue;
+            }
+            if sym_diff_var_matches(&frame.env, &lhs_vars, &rhs_vars, |i| {
+                ta.may_be_nan_or_inf[i]
+            }) {
+                saw_non_finite = true;
                 continue;
             }
             return CustomMatchOutcome::Matched;
         }
     }
-    if saw_wipe_elision {
+    if saw_wipe {
         CustomMatchOutcome::WipeElided
+    } else if saw_non_total {
+        CustomMatchOutcome::NonTotalElided
+    } else if saw_non_finite {
+        CustomMatchOutcome::NonFiniteElided
     } else {
         CustomMatchOutcome::NoMatch
     }
 }
 
-fn match_drops_wipe_var(
+fn sym_diff_var_matches(
     env: &FastHashMap<u32, CertTermId>,
     lhs_vars: &FastHashSet<u32>,
     rhs_vars: &FastHashSet<u32>,
-    has_wipe: &[bool],
+    pred: impl Fn(usize) -> bool,
 ) -> bool {
     env.iter()
-        .any(|(v, &tid)| lhs_vars.contains(v) != rhs_vars.contains(v) && has_wipe[tid.0 as usize])
+        .any(|(v, &tid)| lhs_vars.contains(v) != rhs_vars.contains(v) && pred(tid.0 as usize))
 }
 
 fn collect_pat_vars_and_wipes(pat: &CertPat) -> (FastHashSet<u32>, usize) {

@@ -265,19 +265,21 @@ fn absorbing_prim_folds_preserve_trapping_div_and_deep_chains() -> TestRes {
         let (_, kt) = b.emit_const(r, ConstVal::Bool(true), bool_f.clone(), sp)?;
         let (_, q) = b.emit_prim(r, PrimOp::Div, &[k1, p[0]], int_f.clone(), sp)?;
         let (_, eq0) = b.emit_prim(r, PrimOp::Eq, &[q, k0], bool_f.clone(), sp)?;
-        let (_, out) = match case {
-            0 => b.emit_prim(r, PrimOp::Mul, &[k0, q], int_f.clone(), sp)?,
-            1 => b.emit_prim(r, PrimOp::Mul, &[q, k0], int_f.clone(), sp)?,
-            2 => b.emit_prim(r, PrimOp::Sub, &[q, q], int_f.clone(), sp)?,
-            3 => b.emit_prim(r, PrimOp::And, &[kf, eq0], bool_f.clone(), sp)?,
-            4 => b.emit_prim(r, PrimOp::And, &[eq0, kf], bool_f.clone(), sp)?,
-            5 => b.emit_prim(r, PrimOp::Or, &[kt, eq0], bool_f.clone(), sp)?,
-            _ => b.emit_prim(r, PrimOp::Or, &[eq0, kt], bool_f.clone(), sp)?,
+        let (abs_op, lhs, rhs, out_f) = match case {
+            0 => (PrimOp::Mul, k0, q, int_f.clone()),
+            1 => (PrimOp::Mul, q, k0, int_f.clone()),
+            2 => (PrimOp::Sub, q, q, int_f.clone()),
+            3 => (PrimOp::And, kf, eq0, bool_f.clone()),
+            4 => (PrimOp::And, eq0, kf, bool_f.clone()),
+            5 => (PrimOp::Or, kt, eq0, bool_f.clone()),
+            _ => (PrimOp::Or, eq0, kt, bool_f.clone()),
         };
+        let (_, out) = b.emit_prim(r, abs_op, &[lhs, rhs], out_f, sp)?;
         b.set_region_results(r, &[out])?;
         b.set_entry(f);
         let rm = mix_default(&b.finish(), &mut interner)?;
         assert_eq!(count_prim(&rm, PrimOp::Div), 1);
+        assert_eq!(count_prim(&rm, abs_op), 1);
     }
 
     let mut b_deep = ModuleBuilder::new();

@@ -537,22 +537,16 @@ fn sealed_object_boundary_on_real_elf_and_link_paths() -> Result<(), Box<dyn Err
     // Also cover `extract_elf_dt_needed` on ELF32, non-ELF Mach-O, corrupt bytes, and non-UTF-8 `.dynstr`.
     let elf32_obj = WriteObject::new(BinaryFormat::Elf, Architecture::I386, Endianness::Little);
     assert!(extract_elf_dt_needed(&elf32_obj.write()?)?.is_empty());
-    assert!(matches!(
-        extract_elf_dt_needed(&macho_bytes),
-        Err(FfiCallError::ElfFormat(_))
-    ));
-    assert!(matches!(
-        extract_elf_dt_needed(b"not-elf"),
-        Err(FfiCallError::ElfFormat(_))
-    ));
     let mut bad_utf8_elf = build_minimal_elf64_dynamic(&["libbad.so"], None);
     if let Some(pos) = bad_utf8_elf.windows(9).position(|w| w == b"libbad.so") {
         bad_utf8_elf[pos] = 0xFF;
     }
-    assert!(matches!(
-        extract_elf_dt_needed(&bad_utf8_elf),
-        Err(FfiCallError::ElfFormat(_))
-    ));
+    for bad in [macho_bytes.as_slice(), b"not-elf", bad_utf8_elf.as_slice()] {
+        assert!(matches!(
+            extract_elf_dt_needed(bad),
+            Err(FfiCallError::ElfFormat(_))
+        ));
+    }
 
     // Host-path leak audit on linker command arguments (clean + all P0-3 bypass vectors).
     let to_args = |xs: &[&str]| -> Vec<String> { xs.iter().map(|s| (*s).to_owned()).collect() };
@@ -566,14 +560,23 @@ fn sealed_object_boundary_on_real_elf_and_link_paths() -> Result<(), Box<dyn Err
         "-Xlinker",
         "$ORIGIN",
         "-L/usr/lib",
+        "-L=/usr/lib",
+        "-L",
+        "=/usr/lib",
+        "-L$SYSROOT/usr/lib",
         "-L/lib64",
         "-B/usr/lib64/gcc",
+        "-R/usr/lib",
         "build/unit.o",
     ]))?;
     let bad_arg_cases: &[&[&str]] = &[
         &["-L", "/tmp/build"],
         &["-L"],
         &["-L", ""],
+        &["-L", "="],
+        &["-L", "=/"],
+        &["-L", "$SYSROOT"],
+        &["$SYSROOT"],
         &["-L/Users/alice/libs"],
         &["-L/lib_evil/x"],
         &["-L/lib/../home/alice"],
@@ -588,6 +591,22 @@ fn sealed_object_boundary_on_real_elf_and_link_paths() -> Result<(), Box<dyn Err
         &["-Wl,--rpath=/home/alice"],
         &["-Wl,-R,/home/alice"],
         &["-Wl,-R/home/alice"],
+        &["-Wl,-R=."],
+        &["-Wl,-R=:/usr/lib"],
+        &["-Wl,-R=.:/home/alice/lib"],
+        &["-R=./attacker"],
+        &["-Wl,-R=$ORIGIN_evil"],
+        &["--just-symbols=/home/alice/syms"],
+        &["--just-symbols", ".:/home/alice/syms"],
+        &["-L", "=/home/alice/lib"],
+        &["-Wl,-L,=/home/alice/lib"],
+        &["--library-path", "=/home/alice/lib"],
+        &["--library-path==/home/alice/lib"],
+        &["-L==/home/alice/lib"],
+        &["-L$SYSROOT/home/alice/lib"],
+        &["-L${SYSROOT}/home/alice/lib"],
+        &["-B", "=/home/alice/bin"],
+        &["-T", "=/home/alice/link.ld"],
         &["-Wl,-rpath-link=/tmp/x"],
         &["-Wl,-L/home/alice"],
         &["-Wl,--sysroot=/home/alice"],
@@ -855,33 +874,25 @@ fn native_bundle_lock_dt_needed_closure_and_elf_note_roundtrip() -> Result<(), B
     ));
 
     // Lockfile parse error edges: wrong token count, bad target/lib, uppercase hex, duplicate.
-    assert!(matches!(
-        parse_native_bundle_lock("native x86_64-linux only_three\n"),
-        Err(FfiCallError::MalformedNativePin { line: 1, .. })
-    ));
-    assert!(matches!(
-        parse_native_bundle_lock(&format!("native ../bad liba.so {}\n", d_app.to_hex())),
-        Err(FfiCallError::MalformedNativePin { line: 1, .. })
-    ));
-    assert!(matches!(
-        parse_native_bundle_lock(&format!("native x86_64-linux /abs.so {}\n", d_app.to_hex())),
-        Err(FfiCallError::MalformedNativePin { line: 1, .. })
-    ));
-    assert!(matches!(
-        parse_native_bundle_lock(&format!(
+    let hex_a = d_app.to_hex();
+    for bad_pin in [
+        "native x86_64-linux only_three\n".to_owned(),
+        format!("native ../bad liba.so {hex_a}\n"),
+        format!("native x86_64-linux /abs.so {hex_a}\n"),
+        format!(
             "native x86_64-linux liba.so {}\n",
-            d_app.to_hex().to_ascii_uppercase()
-        )),
-        Err(FfiCallError::MalformedNativePin { line: 1, .. })
-    ));
-    assert!(matches!(
-        parse_native_bundle_lock(&format!("native x86_64-linux . {}\n", d_app.to_hex())),
-        Err(FfiCallError::MalformedNativePin { line: 1, .. })
-    ));
+            hex_a.to_ascii_uppercase()
+        ),
+        format!("native x86_64-linux . {hex_a}\n"),
+    ] {
+        assert!(matches!(
+            parse_native_bundle_lock(&bad_pin),
+            Err(FfiCallError::MalformedNativePin { line: 1, .. })
+        ));
+    }
     assert!(matches!(
         parse_native_bundle_lock(&format!(
-            "native x86_64-linux liba.so {}\nnative x86_64-linux liba.so {}\n",
-            d_app.to_hex(),
+            "native x86_64-linux liba.so {hex_a}\nnative x86_64-linux liba.so {}\n",
             d_mid.to_hex()
         )),
         Err(FfiCallError::DuplicateNativePin { .. })
@@ -954,42 +965,32 @@ fn native_bundle_lock_dt_needed_closure_and_elf_note_roundtrip() -> Result<(), B
 
     // Malformed `PT_DYNAMIC` edge cases fail closed with `ElfFormat`.
     let no_strtab = build_stripped_elf64_pt_dynamic(&["libx.so"], None, 0x40_0000, false, None);
-    assert!(matches!(
-        extract_elf_dt_needed(&no_strtab),
-        Err(FfiCallError::ElfFormat(_))
-    ));
     let huge_strsz =
         build_stripped_elf64_pt_dynamic(&["libx.so"], None, 0x40_0000, true, Some(99_999));
-    assert!(matches!(
-        extract_elf_dt_needed(&huge_strsz),
-        Err(FfiCallError::ElfFormat(_))
-    ));
     let mut unmapped_vaddr = stripped_ok.clone();
     // Corrupt PT_LOAD p_vaddr (`64 + 16..64 + 24`) to 0x90_0000 so DT_STRTAB is unmapped.
     unmapped_vaddr[80..88].copy_from_slice(&0x90_0000u64.to_le_bytes());
-    assert!(matches!(
-        extract_elf_dt_needed(&unmapped_vaddr),
-        Err(FfiCallError::ElfFormat(_))
-    ));
     let mut bad_utf8_pt = stripped_ok.clone();
     if let Some(pos) = bad_utf8_pt.windows(14).position(|w| w == b"libsecret.so.1") {
         bad_utf8_pt[pos] = 0xFF;
     }
-    assert!(matches!(
-        extract_elf_dt_needed(&bad_utf8_pt),
-        Err(FfiCallError::ElfFormat(_))
-    ));
-    let mut trunc_strtab =
+    let trunc_strtab =
         build_stripped_elf64_pt_dynamic(&["libx.so"], None, 0x40_0000, true, Some(4));
-    assert!(matches!(
-        extract_elf_dt_needed(&trunc_strtab),
-        Err(FfiCallError::ElfFormat(_))
-    ));
+    let mut bad_filesz = trunc_strtab.clone();
     // Corrupt PT_DYNAMIC p_filesz (`120 + 32..120 + 40`) to exceed file bounds.
-    trunc_strtab[152..160].copy_from_slice(&0xFFFFu64.to_le_bytes());
-    assert!(matches!(
-        extract_elf_dt_needed(&trunc_strtab),
-        Err(FfiCallError::ElfFormat(_))
-    ));
+    bad_filesz[152..160].copy_from_slice(&0xFFFFu64.to_le_bytes());
+    for bad_elf in [
+        no_strtab,
+        huge_strsz,
+        unmapped_vaddr,
+        bad_utf8_pt,
+        trunc_strtab,
+        bad_filesz,
+    ] {
+        assert!(matches!(
+            extract_elf_dt_needed(&bad_elf),
+            Err(FfiCallError::ElfFormat(_))
+        ));
+    }
     Ok(())
 }

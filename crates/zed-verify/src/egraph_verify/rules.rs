@@ -87,9 +87,19 @@ pub(crate) fn verify_rule_step(
         required_flag_bit: custom.required_flag_bit,
     };
     verify_rule_guards(ctx, args, meta)?;
-    match match_custom_rule(ctx.terms, &ctx.ta.has_wipe, custom, src, dst) {
+    match match_custom_rule(ctx.terms, ctx.ta, custom, src, dst) {
         CustomMatchOutcome::Matched => Ok(()),
         CustomMatchOutcome::WipeElided => Err(EGraphVerifyError::WipeElisionViolation {
+            step: args.step_idx,
+            lhs: args.lhs,
+            rhs: args.rhs,
+        }),
+        CustomMatchOutcome::NonTotalElided => Err(EGraphVerifyError::TotalityViolation {
+            step: args.step_idx,
+            lhs: args.lhs,
+            rhs: args.rhs,
+        }),
+        CustomMatchOutcome::NonFiniteElided => Err(EGraphVerifyError::NonFiniteFloatViolation {
             step: args.step_idx,
             lhs: args.lhs,
             rhs: args.rhs,

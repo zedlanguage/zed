@@ -362,17 +362,29 @@ fn r7_persist_store_pmu_scaling_and_negative_controls() -> TestRes {
     Ok(())
 }
 
+fn prep_pipeline_inputs(n: usize) -> (Vec<String>, Vec<String>, Vec<StoreRow>) {
+    let put = (0..n).map(|i| format!("p{i:06}")).collect();
+    let del = (0..n.saturating_sub(2))
+        .map(|i| format!("p{i:06}"))
+        .collect();
+    let rows = (0..n).map(|i| make_row((i as i64) + 1)).collect();
+    (put, del, rows)
+}
+
 fn run_overlapping_pipeline(
     store: &mut PersistStore,
     reg: &mut ResourceFinalizerRegistry<PersistStore>,
-    n: usize,
+    (put_keys, del_keys, rows): (Vec<String>, Vec<String>, Vec<StoreRow>),
 ) -> (u64, usize) {
     let mut gens = 0u64;
     if let Ok(mut cur_tx) = PersistTxn::begin(store, reg) {
-        for i in 0..n {
-            cur_tx.put(format!("p{i:06}"), make_row((i as i64) + 1));
-            if i >= 2 {
-                cur_tx.delete(format!("p{:06}", i - 2));
+        let mut del_it = del_keys.into_iter();
+        for (i, (key, row)) in put_keys.into_iter().zip(rows).enumerate() {
+            cur_tx.put(key, row);
+            if i >= 2
+                && let Some(del_key) = del_it.next()
+            {
+                cur_tx.delete(del_key);
             }
             if let Ok(next_tx) = PersistTxn::begin(store, reg) {
                 if let Ok(g) = cur_tx.commit(store, reg) {
@@ -399,12 +411,12 @@ fn persist_overlapping_txn_churn_64_to_512() -> TestRes {
                 .and_then(|s| PersistStore::open_memory(s, PersistConfig::default()))
                 .ok();
             let reg: ResourceFinalizerRegistry<PersistStore> = ResourceFinalizerRegistry::new();
-            (store, reg, n)
+            (store, reg, prep_pipeline_inputs(n))
         },
-        |(mut store_opt, mut reg, n)| {
+        |(mut store_opt, mut reg, inputs)| {
             let mut gens = 0u64;
             if let Some(store) = store_opt.as_mut() {
-                let (g, retained) = run_overlapping_pipeline(store, &mut reg, n);
+                let (g, retained) = run_overlapping_pipeline(store, &mut reg, inputs);
                 assert!(g > 0 && retained <= 8);
                 gens = g;
             }
@@ -426,7 +438,7 @@ fn persist_overlapping_txn_churn_64_to_512() -> TestRes {
         } else {
             None
         };
-        let (gens, retained) = run_overlapping_pipeline(&mut st, &mut reg, n);
+        let (gens, retained) = run_overlapping_pipeline(&mut st, &mut reg, prep_pipeline_inputs(n));
         assert!(gens > 0);
         if let Some(h) = held {
             h.rollback(&mut st, &mut reg)?;
