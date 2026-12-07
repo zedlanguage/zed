@@ -55,7 +55,8 @@ t ::= b                             // base: int, rat, f16, bf16, f32, f64, bool
 5. **Closed bracket-refinement vocabulary:** The identifiers permitted inside `t[r]` are strictly closed:
    - measures `len`, `card`, `num`, `den` paired with a range or comparison (e.g., `Utf8String[len 1..=80]`, `rat[num 0.., den 1..=16]`);
    - float class keyword `finite` (`f64[finite]`);
-   - a binder name standing for the refined value itself (`int[x <= 5]`).
+   - a binder name standing for the refined value itself (`int[x <= 5]`);
+   - comma-separated multi-interval integer unions (`int[0..<32, 92, 127, 128..=159, 8234..=8238]`), equivalent to `int[0..<32] | 92 | 127 | int[128..=159] | int[8234..=8238]`, eagerly sorted and coalesced into minimal disjoint closed intervals (e.g., `127` and `128..=159` coalesce to `127..=159`). Runtime membership is tested via `x is T` / `x is not T` (which also narrows `x` in branches) or via the first-class prelude type `IntervalSet` with `x in s` / `x not in s` ([Code Generation and Targets §5c](../05-compilation-and-runtime/04-codegen-and-targets.md#5c-interval-sets-range-membership-and-switch-lowering)).
 
    Any other identifier inside `[r]` is a compile error listing these valid forms; general predicates are written with `where`.
 

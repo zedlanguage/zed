@@ -223,6 +223,35 @@ Normative compilation and runtime dispatch rules:
 
 ---
 
+## 5c. Interval Sets, Range Membership, and Switch Lowering
+
+**Normative:** Multi-interval integer membership tests (`x is int[0..<32, 92, 127, 128..=159, ...]`, `x is (int[0..<32] | 92 | ...)`, `match x { (0..<32 | 92 | 128..=159) -> ... }`, and first-class `IntervalSet` tests `x in s` / `x not in s`) lower through one unified, canonical sorted-disjoint-interval representation and adaptive backend strategy:
+
+### 5c.1 Canonical Normalization & First-Class `IntervalSet`
+
+1. **Canonical sorted coalesced form:** Every static interval union (in `zed-types` for `is` / `match`, or statically known `IntervalSet` folded by `zed-stage` partial evaluation) and every dynamic runtime `IntervalSet` value is normalized to a sorted, strictly disjoint, non-adjacent sequence of closed integer intervals `[lo_0, hi_0], ..., [lo_{K-1}, hi_{K-1}]` (`hi_i + 1 < lo_{i+1}`; e.g., `127` and `128..=159` merge into `127..=159`).
+2. **First-class prelude `IntervalSet` (`in` / `not in`):**
+   - Constructed from any combination of integer ranges (`lo..<hi`, `lo..=hi`) and singleton integers (`IntervalSet([0..<32, 92, 127, 128..=159, ...])`, `IntervalSet.empty()`, `IntervalSet.fromRange(r)`, or range `.union(...)`).
+   - Supports `x in s`, `x not in s`, `s.contains(x)`, and `O(K_1 + K_2)` merge-pass `.union`, `.intersect`, and `.diff`; dynamic construction sorts and coalesces in `O(K log K)`.
+   - **Compile-time PE folding:** Whenever `s` is statically known at `x in s`, `zed-stage` partial evaluation normalizes `s` at compile time and replaces the runtime `IntervalSet` lookup with the zero-allocation static lowering (§5c.2).
+   - **Dynamic runtime membership:** For a dynamic `IntervalSet` with `K` disjoint intervals, `x in s` uses inline linear range checks for small `K` (`K <= 4`) and iterative `O(log K)` binary search over the sorted `[lo, hi]` array for `K > 4`.
+
+### 5c.2 Adaptive Static Lowering (`is`, PE-Folded `in`, and `match`)
+
+For any statically normalized set of `K` disjoint integer intervals (or constant-value / multi-arm `match` switches), `zed-codegen` and the self-hosted backends select the optimal lowering automatically (preserving bit-exact 4-way differential parity against `zed-kernel`):
+
+| Case | Condition (after sorting & coalescing) | Lowered Codegen Strategy |
+|---|---|---|
+| **Trivial** | `K == 0` or universal | Constant `false` / `true` |
+| **Single-word bitmask** | Membership test with total span `hi_{K-1} - lo_0 < 64` | Unsigned range guard `u = x - lo_0; u < 64 && ((MASK >> u) & 1) != 0` (zero internal branches) |
+| **Small linear** | `K <= 4` disjoint intervals (not covered by single-word bitmask) | Inline unsigned-subtraction range checks `(x - lo_i) <=u (hi_i - lo_i)` |
+| **Dense bounded LUT / bitset** | Bounded span `<= 4096` (or a dense low prefix such as `0..=159` split from sparse high ranges) | Zero-relocation `.rodata` compact bitset (`(LUT[u >> 3] >> (u & 7)) & 1`) for membership, `.rodata` scalar / packed `(off << 32 \| len)` string LUT for constant-arm `match`, or hardware `br_table` jump table for effectful/general `match` arms |
+| **Sparse multi-range** | `K > 4` disjoint intervals | Iterative balanced `O(log K)` binary search decision tree over sorted `[lo_i, hi_i]` intervals |
+
+**`@cryptosafe` / `#secret` exclusion:** Inside `@cryptosafe` regions or whenever the tested integer is `#secret`-tainted, `.rodata` bitset/LUT indexing, indirect `br_table` jump tables, and data-dependent binary-search branches are **forbidden**; membership lowers exclusively to constant-time branchless comparisons and `ctselect` (§6.1).
+
+---
+
 ## 6. `@cryptosafe` Constant-Time Lowering and Security Verification
 
 **Normative:** Programs carrying `#secret` facets or entering `@cryptosafe` regions (see [04-facets-units-and-security.md](../04-type-system-and-verification/04-facets-units-and-security.md)) must satisfy a formal **constant-time leakage model** (following FaCT, CT-Wasm, and `ct-verif`): observable execution traces (instruction addresses, branch outcomes, memory addresses, and data-dependent instruction latencies) must be **strictly independent** of `#secret` inputs.
