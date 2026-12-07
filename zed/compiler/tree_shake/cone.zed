@@ -1,0 +1,281 @@
+// Sparse root-seeded `O(V_live + E_live)` live-cone reachability tracer
+// (`zed/compiler/tree_shake/cone.zed`), bound onto `libzed.core.ds` and
+// `tree_shake.model`.
+//
+// Uses dynamically-resized open-addressed linear-probing hash sets sized
+// strictly to `O(V_live + R_live)` with an odd-multiplier bijection hash, and
+// CSR `equiv_off` lookup (`O(deg(g))`) so disconnected dead functions and dead
+// `@equivalent` arms are never scanned or allocated over.
+
+import libzed.core.ds as lds;
+import tree_shake.model.{
+    TsConeResult,
+    TsModule,
+    ts_check_module_bounds,
+    ts_empty_equiv,
+    ts_empty_func,
+    ts_empty_node,
+    ts_empty_region,
+    ts_equiv_group_count,
+    ts_err_equiv_oob,
+    ts_err_func_oob,
+    ts_err_node_oob,
+    ts_err_ok,
+    ts_err_region_oob,
+    ts_gb,
+    ts_gi,
+    ts_nk_apply_direct,
+    ts_nk_equiv_dispatch,
+    ts_nk_patch_dynamic,
+    ts_push_child_regions,
+    ts_si,
+};
+
+struct TsIntSet {
+    keys: [int],
+    cap: int,
+    count: int,
+}
+
+struct TsConeState {
+    err_code: int,
+    bad_id: int,
+    f_seen: TsIntSet,
+    r_seen: TsIntSet,
+    f_queue: [int],
+    f_head: int,
+    r_count: int,
+    n_count: int,
+}
+
+local cone_set_new() -> TsIntSet =
+    TsIntSet(keys: lds.fill_ints(32, -1), cap: 32, count: 0);
+
+local cone_set_rehash(s: TsIntSet) -> TsIntSet = {
+    local new_cap = s.cap * 2;
+    local mask = new_cap - 1;
+    local filled = loop i {
+        while i < s.cap;
+        initial ks = lds.fill_ints(new_cap, -1);
+        local k = ts_gi(s.keys, i, -1);
+        ks' = if k < 0 {
+            ks
+        } else {
+            local slot = loop step {
+                initial idx = bitAnd(k * 2654435761, mask);
+                initial placed = -1;
+                while step < new_cap && placed < 0;
+                placed' = if ts_gi(ks, idx, -1) == -1 { idx } else { -1 };
+                idx' = bitAnd(idx + 1, mask);
+            }.placed;
+            ts_si(ks, slot, k)
+        };
+    }.ks;
+    TsIntSet(keys: filled, cap: new_cap, count: s.count)
+};
+
+// Inserts non-negative `key`; returns `(next_set, was_new)` in amortized `O(1)`.
+local cone_set_insert(s0: TsIntSet, key: int) -> (TsIntSet, bool) = {
+    local s = if (s0.count + 1) * 2 >= s0.cap { cone_set_rehash(s0) } else { s0 };
+    local mask = s.cap - 1;
+    local lp = loop step {
+        initial idx = bitAnd(key * 2654435761, mask);
+        initial found = false;
+        initial done = false;
+        initial slot = -1;
+        while step < s.cap && !done;
+        local cur = ts_gi(s.keys, idx, -1);
+        found' = cur == key;
+        done' = cur == key || cur == -1;
+        slot' = if cur == -1 { idx } else { slot };
+        idx' = bitAnd(idx + 1, mask);
+    };
+    if lp.found {
+        (s, false)
+    } else {
+        (TsIntSet(keys: ts_si(s.keys, lp.slot, key), cap: s.cap, count: s.count + 1), true)
+    }
+};
+
+local cone_mark_func(st: TsConeState, fid: int, f_len: int) -> TsConeState =
+    if st.err_code != 0 {
+        st
+    } else if fid < 0 || fid >= f_len {
+        st with { err_code = ts_err_func_oob(), bad_id = fid }
+    } else {
+        local ins = cone_set_insert(st.f_seen, fid);
+        if ins[1] {
+            st with { f_seen = ins[0], f_queue = st.f_queue.push(fid) }
+        } else {
+            st with { f_seen = ins[0] }
+        }
+    };
+
+// Strictly `O(deg(group_id))` CSR-indexed `@equivalent` lookup (never scans dead arms).
+local cone_mark_equiv(
+    m: TsModule,
+    group_id: int,
+    keep_all: bool,
+    st0: TsConeState,
+) -> TsConeState = {
+    local g_count = ts_equiv_group_count(m);
+    if group_id < 0 || group_id >= g_count {
+        st0 with { err_code = ts_err_equiv_oob(), bad_id = group_id }
+    } else {
+        local lo = ts_gi(m.equiv_off, group_id, -1);
+        local hi = ts_gi(m.equiv_off, group_id + 1, -1);
+        if lo < 0 || hi <= lo || hi > m.equiv_arms.len {
+            st0 with { err_code = ts_err_equiv_oob(), bad_id = group_id }
+        } else {
+            local f_len = m.funcs.len;
+            local lp = loop {
+                initial idx = lo;
+                initial st = st0;
+                initial taken_any = false;
+                while idx < hi && st.err_code == 0;
+                local arm = m.equiv_arms[idx] else #outOfBounds -> ts_empty_equiv();
+                local take = keep_all || arm.live_selected;
+                taken_any' = taken_any || take;
+                st' = if take {
+                    cone_mark_func(st, arm.arm_func, f_len)
+                } else {
+                    st
+                };
+                idx' = idx + 1;
+            };
+            if lp.st.err_code == 0 && !lp.taken_any {
+                lp.st with { err_code = ts_err_equiv_oob(), bad_id = group_id }
+            } else {
+                lp.st
+            }
+        }
+    }
+};
+
+local cone_walk_func(
+    m: TsModule,
+    body_reg: int,
+    in_crypto: bool,
+    st0: TsConeState,
+) -> TsConeState = {
+    local r_len = m.regions.len;
+    local n_len = m.nodes.len;
+    local f_len = m.funcs.len;
+    loop {
+        initial st = st0;
+        initial rs: [int] = [body_reg];
+        initial rp: [bool] = [in_crypto];
+        initial rh = 0;
+        while st.err_code == 0 && rh < rs.len;
+        local rid = ts_gi(rs, rh, -1);
+        local cur_pres = ts_gb(rp, rh, in_crypto);
+        local step_out = if rid < 0 || rid >= r_len {
+            (st with { err_code = ts_err_region_oob(), bad_id = rid }, rs, rp)
+        } else {
+            local reg = m.regions[rid] else #outOfBounds -> ts_empty_region();
+            if reg.pruned_branch && !cur_pres {
+                (st, rs, rp)
+            } else {
+                local ins = cone_set_insert(st.r_seen, rid);
+                if !ins[1] {
+                    (st with { r_seen = ins[0] }, rs, rp)
+                } else if reg.node_start < 0
+                    || reg.node_end < reg.node_start
+                    || reg.node_end > n_len
+                {
+                    (
+                        st with { r_seen = ins[0], err_code = ts_err_node_oob(), bad_id = reg.node_start },
+                        rs,
+                        rp,
+                    )
+                } else {
+                    local st1 = st with { r_seen = ins[0], r_count = st.r_count + 1 };
+                    local inner = loop {
+                        initial nid = reg.node_start;
+                        initial cs = st1;
+                        initial crs = rs;
+                        initial crp = rp;
+                        while cs.err_code == 0 && nid < reg.node_end;
+                        local nd = m.nodes[nid] else #outOfBounds -> ts_empty_node();
+                        local step_n = if nd.region != rid {
+                            (
+                                cs with { err_code = ts_err_region_oob(), bad_id = nd.region },
+                                crs,
+                                crp,
+                            )
+                        } else {
+                            local cs1 = cs with { n_count = cs.n_count + 1 };
+                            local cs2 = if nd.kind == ts_nk_apply_direct()
+                                || nd.kind == ts_nk_patch_dynamic()
+                            {
+                                cone_mark_func(cs1, nd.target, f_len)
+                            } else if nd.kind == ts_nk_equiv_dispatch() {
+                                cone_mark_equiv(m, nd.target, cur_pres || nd.full_scan, cs1)
+                            } else {
+                                cs1
+                            };
+                            if cs2.err_code != 0 {
+                                (cs2, crs, crp)
+                            } else {
+                                local ch = ts_push_child_regions(m, nd, cur_pres, crs, crp);
+                                if ch[0] != 0 {
+                                    (cs2 with { err_code = ch[0], bad_id = ch[1] }, ch[2], ch[3])
+                                } else {
+                                    (cs2, ch[2], ch[3])
+                                }
+                            }
+                        };
+                        cs' = step_n[0];
+                        crs' = step_n[1];
+                        crp' = step_n[2];
+                        nid' = nid + 1;
+                    };
+                    (inner.cs, inner.crs, inner.crp)
+                }
+            }
+        };
+        rh' = rh + 1;
+        st' = step_out[0];
+        rs' = step_out[1];
+        rp' = step_out[2];
+    }.st
+};
+
+// Strictly `O(V_live + E_live)` root-seeded live-cone reachability.
+ts_trace_live_cone(m: TsModule, explicit_roots: [int]) -> TsConeResult = {
+    local bnd = ts_check_module_bounds(m);
+    if bnd[0] != 0 {
+        TsConeResult(
+            ok: false, err_code: bnd[0], bad_id: bnd[1],
+            live_funcs: [], live_regions_count: 0, live_nodes_count: 0,
+        )
+    } else {
+        local st0 = TsConeState(
+            err_code: ts_err_ok(), bad_id: -1,
+            f_seen: cone_set_new(), r_seen: cone_set_new(),
+            f_queue: [], f_head: 0, r_count: 0, n_count: 0,
+        );
+        local seeded = loop i {
+            initial st = st0;
+            while i < explicit_roots.len && st.err_code == 0;
+            st' = cone_mark_func(st, ts_gi(explicit_roots, i, -1), m.funcs.len);
+        }.st;
+        local fin = loop {
+            initial st = seeded;
+            while st.err_code == 0 && st.f_head < st.f_queue.len;
+            local fid = ts_gi(st.f_queue, st.f_head, -1);
+            local fd = m.funcs[fid] else #outOfBounds -> ts_empty_func();
+            st' = cone_walk_func(
+                m, fd.body_region, fd.cryptosafe, st with { f_head = st.f_head + 1 },
+            );
+        }.st;
+        TsConeResult(
+            ok: fin.err_code == 0,
+            err_code: fin.err_code,
+            bad_id: fin.bad_id,
+            live_funcs: if fin.err_code == 0 { fin.f_queue } else { [] },
+            live_regions_count: fin.r_count,
+            live_nodes_count: fin.n_count,
+        )
+    }
+};

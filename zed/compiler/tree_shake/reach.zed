@@ -1,0 +1,373 @@
+// Strictly iterative `O(V + E)` full-module interprocedural reachability
+// worklist for self-hosted IR tree-shaking (`zed/compiler/tree_shake/reach.zed`),
+// bound onto external `libzed.core.ds` and `tree_shake.model`.
+//
+// Mirrors Rust `crates/zed-zir/src/tree_shake.rs` and
+// `crates/zed-check/src/elab/reach.rs`:
+// - Root policies (`EntryAndExported`, `EntryAndExplicitExports`, `Explicit`)
+//   plus rootless pure-`local` library fallback.
+// - Traces direct calls, nested structured regions, dynamic patch lambdas,
+//   constant/string pools, and CSR-indexed `@equivalent` groups in `O(deg(g))`.
+// - Propagates per-region `preserve_dead` (`fd.cryptosafe || nd.full_scan`)
+//   so `full_scan` branches and `@equivalent` arms survive even in non-crypto fns.
+
+import libzed.core.ds as lds;
+import tree_shake.model.{
+    TsModule,
+    TsReach,
+    ts_check_module_bounds,
+    ts_empty_equiv,
+    ts_empty_func,
+    ts_empty_node,
+    ts_empty_region,
+    ts_equiv_group_count,
+    ts_err_bad_policy,
+    ts_err_const_oob,
+    ts_err_equiv_oob,
+    ts_err_func_oob,
+    ts_err_node_oob,
+    ts_err_ok,
+    ts_err_region_oob,
+    ts_err_str_oob,
+    ts_gb,
+    ts_gi,
+    ts_nk_apply_direct,
+    ts_nk_const,
+    ts_nk_equiv_dispatch,
+    ts_nk_patch_dynamic,
+    ts_nk_str,
+    ts_push_child_regions,
+    ts_root_entry_and_explicit_exports,
+    ts_root_entry_and_exported,
+    ts_root_explicit,
+    ts_sb,
+};
+
+struct TsWorkState {
+    err_code: int,
+    bad_id: int,
+    f_live: [bool],
+    r_live: [bool],
+    n_live: [bool],
+    c_live: [bool],
+    s_live: [bool],
+    eg_live: [bool],
+    e_live: [bool],
+    live_funcs: int,
+    live_regions: int,
+    live_nodes: int,
+    live_consts: int,
+    live_strs: int,
+    live_equiv_groups: int,
+    live_equivs: int,
+    skipped_dead_edges: int,
+    saw_pruned_region: bool,
+    f_queue: [int],
+    f_head: int,
+}
+
+local ts_err_reach(code: int, bad: int) -> TsReach = TsReach(
+    ok: false, err_code: code, bad_id: bad, kept_all_fallback: false,
+    funcs: [], regions: [], nodes: [], consts: [], strs: [],
+    equiv_groups: [], equivs: [],
+    live_funcs: 0, live_regions: 0, live_nodes: 0,
+    live_consts: 0, live_strs: 0, live_equiv_groups: 0, live_equivs: 0,
+    skipped_dead_edges: 0, saw_pruned_region: false,
+);
+
+local ts_mark_func(st: TsWorkState, fid: int, f_count: int) -> TsWorkState =
+    if st.err_code != 0 {
+        st
+    } else if fid < 0 || fid >= f_count {
+        st with { err_code = ts_err_func_oob(), bad_id = fid }
+    } else if ts_gb(st.f_live, fid, false) {
+        st
+    } else {
+        st with {
+            f_live = ts_sb(st.f_live, fid, true),
+            live_funcs = st.live_funcs + 1,
+            f_queue = st.f_queue.push(fid),
+        }
+    };
+
+local ts_seed_roots(
+    m: TsModule,
+    policy: int,
+    explicit_roots: [int],
+    strict_roots: bool,
+    st0: TsWorkState,
+) -> (TsWorkState, bool) = {
+    local f_count = m.funcs.len;
+    if policy == ts_root_explicit() {
+        local seeded = loop i {
+            initial st = st0;
+            while i < explicit_roots.len && st.err_code == 0;
+            st' = ts_mark_func(st, ts_gi(explicit_roots, i, -1), f_count);
+        }.st;
+        (seeded, false)
+    } else if policy == ts_root_entry_and_exported()
+        || policy == ts_root_entry_and_explicit_exports()
+    {
+        local st1 = if m.entry >= 0 {
+            ts_mark_func(st0, m.entry, f_count)
+        } else {
+            st0
+        };
+        local only_exp = policy == ts_root_entry_and_explicit_exports();
+        local seeded = loop i {
+            initial st = st1;
+            while i < f_count && st.err_code == 0;
+            local fd = m.funcs[i] else #outOfBounds -> ts_empty_func();
+            local keep = if only_exp {
+                fd.explicit_export || (m.entry < 0 && fd.exported)
+            } else {
+                fd.exported
+            };
+            st' = if keep { ts_mark_func(st, i, f_count) } else { st };
+        }.st;
+        if seeded.err_code == 0 && seeded.live_funcs == 0 && !strict_roots && f_count > 0 {
+            local all_st = loop i {
+                initial st = seeded;
+                while i < f_count && st.err_code == 0;
+                st' = ts_mark_func(st, i, f_count);
+            }.st;
+            (all_st, true)
+        } else {
+            (seeded, false)
+        }
+    } else {
+        (st0 with { err_code = ts_err_bad_policy(), bad_id = policy }, false)
+    }
+};
+
+// Strictly `O(deg(group_id))` CSR-indexed `@equivalent` arm traversal.
+local ts_mark_equiv_group(
+    m: TsModule,
+    group_id: int,
+    keep_all_arms: bool,
+    st0: TsWorkState,
+) -> TsWorkState = {
+    local g_count = ts_equiv_group_count(m);
+    if group_id < 0 || group_id >= g_count {
+        st0 with { err_code = ts_err_equiv_oob(), bad_id = group_id }
+    } else {
+        local lo = ts_gi(m.equiv_off, group_id, -1);
+        local hi = ts_gi(m.equiv_off, group_id + 1, -1);
+        if lo < 0 || hi <= lo || hi > m.equiv_arms.len {
+            st0 with { err_code = ts_err_equiv_oob(), bad_id = group_id }
+        } else {
+            local st1 = if ts_gb(st0.eg_live, group_id, false) {
+                st0
+            } else {
+                st0 with {
+                    eg_live = ts_sb(st0.eg_live, group_id, true),
+                    live_equiv_groups = st0.live_equiv_groups + 1,
+                }
+            };
+            local f_count = m.funcs.len;
+            local lp = loop {
+                initial idx = lo;
+                initial st = st1;
+                initial taken_any = false;
+                while idx < hi && st.err_code == 0;
+                local arm = m.equiv_arms[idx] else #outOfBounds -> ts_empty_equiv();
+                local take = keep_all_arms || arm.live_selected;
+                taken_any' = taken_any || take;
+                local already = ts_gb(st.e_live, idx, false);
+                local st_a = if take && !already {
+                    st with {
+                        e_live = ts_sb(st.e_live, idx, true),
+                        live_equivs = st.live_equivs + 1,
+                    }
+                } else {
+                    st
+                };
+                st' = if take { ts_mark_func(st_a, arm.arm_func, f_count) } else { st_a };
+                idx' = idx + 1;
+            };
+            if lp.st.err_code == 0 && !lp.taken_any {
+                lp.st with { err_code = ts_err_equiv_oob(), bad_id = group_id }
+            } else {
+                lp.st
+            }
+        }
+    }
+};
+
+local ts_visit_node(
+    m: TsModule,
+    owner_rid: int,
+    nid: int,
+    preserve_dead: bool,
+    st0: TsWorkState,
+    r_stack0: [int],
+    r_pres0: [bool],
+) -> (TsWorkState, [int], [bool]) =
+    if nid < 0 || nid >= m.nodes.len {
+        (st0 with { err_code = ts_err_node_oob(), bad_id = nid }, r_stack0, r_pres0)
+    } else {
+        local nd = m.nodes[nid] else #outOfBounds -> ts_empty_node();
+        if nd.region != owner_rid {
+            (st0 with { err_code = ts_err_region_oob(), bad_id = nd.region }, r_stack0, r_pres0)
+        } else {
+            local st1 = if ts_gb(st0.n_live, nid, false) {
+                st0
+            } else {
+                st0 with {
+                    n_live = ts_sb(st0.n_live, nid, true),
+                    live_nodes = st0.live_nodes + 1,
+                }
+            };
+            local st2 = if nd.kind == ts_nk_apply_direct() || nd.kind == ts_nk_patch_dynamic() {
+                ts_mark_func(st1, nd.target, m.funcs.len)
+            } else if nd.kind == ts_nk_const() {
+                if nd.target < 0 || nd.target >= m.const_pool.len {
+                    st1 with { err_code = ts_err_const_oob(), bad_id = nd.target }
+                } else if ts_gb(st1.c_live, nd.target, false) {
+                    st1
+                } else {
+                    st1 with {
+                        c_live = ts_sb(st1.c_live, nd.target, true),
+                        live_consts = st1.live_consts + 1,
+                    }
+                }
+            } else if nd.kind == ts_nk_str() {
+                if nd.target < 0 || nd.target >= m.str_pool.len {
+                    st1 with { err_code = ts_err_str_oob(), bad_id = nd.target }
+                } else if ts_gb(st1.s_live, nd.target, false) {
+                    st1
+                } else {
+                    st1 with {
+                        s_live = ts_sb(st1.s_live, nd.target, true),
+                        live_strs = st1.live_strs + 1,
+                    }
+                }
+            } else if nd.kind == ts_nk_equiv_dispatch() {
+                ts_mark_equiv_group(m, nd.target, preserve_dead || nd.full_scan, st1)
+            } else {
+                st1
+            };
+            if st2.err_code != 0 {
+                (st2, r_stack0, r_pres0)
+            } else {
+                local ch = ts_push_child_regions(m, nd, preserve_dead, r_stack0, r_pres0);
+                if ch[0] != 0 {
+                    (st2 with { err_code = ch[0], bad_id = ch[1] }, ch[2], ch[3])
+                } else {
+                    local st3 = if ch[4] > 0 {
+                        st2 with { skipped_dead_edges = st2.skipped_dead_edges + ch[4] }
+                    } else {
+                        st2
+                    };
+                    (st3, ch[2], ch[3])
+                }
+            }
+        }
+    };
+
+local ts_walk_regions(
+    m: TsModule,
+    body_reg: int,
+    in_cryptosafe: bool,
+    st0: TsWorkState,
+) -> TsWorkState = {
+    local r_count = m.regions.len;
+    local n_count = m.nodes.len;
+    loop {
+        initial st = st0;
+        initial r_stack: [int] = [body_reg];
+        initial r_pres: [bool] = [in_cryptosafe];
+        initial r_head = 0;
+        while st.err_code == 0 && r_head < r_stack.len;
+        local rid = ts_gi(r_stack, r_head, -1);
+        local cur_pres = ts_gb(r_pres, r_head, in_cryptosafe);
+        local step_out = if rid < 0 || rid >= r_count {
+            (st with { err_code = ts_err_region_oob(), bad_id = rid }, r_stack, r_pres)
+        } else if ts_gb(st.r_live, rid, false) {
+            (st, r_stack, r_pres)
+        } else {
+            local reg = m.regions[rid] else #outOfBounds -> ts_empty_region();
+            if reg.pruned_branch && !cur_pres {
+                (st with { skipped_dead_edges = st.skipped_dead_edges + 1 }, r_stack, r_pres)
+            } else if reg.node_start < 0 || reg.node_end < reg.node_start || reg.node_end > n_count {
+                (st with { err_code = ts_err_node_oob(), bad_id = reg.node_start }, r_stack, r_pres)
+            } else {
+                local st1 = st with {
+                    r_live = ts_sb(st.r_live, rid, true),
+                    live_regions = st.live_regions + 1,
+                    saw_pruned_region = st.saw_pruned_region || reg.pruned_branch,
+                };
+                local walked = loop {
+                    initial nid = reg.node_start;
+                    initial cur_st = st1;
+                    initial cur_rs = r_stack;
+                    initial cur_rp = r_pres;
+                    while cur_st.err_code == 0 && nid < reg.node_end;
+                    local vis = ts_visit_node(m, rid, nid, cur_pres, cur_st, cur_rs, cur_rp);
+                    cur_st' = vis[0];
+                    cur_rs' = vis[1];
+                    cur_rp' = vis[2];
+                    nid' = nid + 1;
+                };
+                (walked.cur_st, walked.cur_rs, walked.cur_rp)
+            }
+        };
+        r_head' = r_head + 1;
+        st' = step_out[0];
+        r_stack' = step_out[1];
+        r_pres' = step_out[2];
+    }.st
+};
+
+// Computes exact iterative `O(V + E)` transitive reachability over `m`.
+ts_compute_reachability(
+    m: TsModule,
+    policy: int,
+    explicit_roots: [int],
+    strict_roots: bool,
+) -> TsReach = {
+    local bnd = ts_check_module_bounds(m);
+    if bnd[0] != 0 {
+        ts_err_reach(bnd[0], bnd[1])
+    } else {
+        local st0 = TsWorkState(
+            err_code: ts_err_ok(), bad_id: -1,
+            f_live: lds.fill_bools(m.funcs.len, false),
+            r_live: lds.fill_bools(m.regions.len, false),
+            n_live: lds.fill_bools(m.nodes.len, false),
+            c_live: lds.fill_bools(m.const_pool.len, false),
+            s_live: lds.fill_bools(m.str_pool.len, false),
+            eg_live: lds.fill_bools(ts_equiv_group_count(m), false),
+            e_live: lds.fill_bools(m.equiv_arms.len, false),
+            live_funcs: 0, live_regions: 0, live_nodes: 0,
+            live_consts: 0, live_strs: 0, live_equiv_groups: 0, live_equivs: 0,
+            skipped_dead_edges: 0, saw_pruned_region: false,
+            f_queue: [], f_head: 0,
+        );
+        local seeded = ts_seed_roots(m, policy, explicit_roots, strict_roots, st0);
+        local fin = loop {
+            initial st = seeded[0];
+            while st.err_code == 0 && st.f_head < st.f_queue.len;
+            local fid = ts_gi(st.f_queue, st.f_head, -1);
+            local fd = m.funcs[fid] else #outOfBounds -> ts_empty_func();
+            st' = ts_walk_regions(
+                m, fd.body_region, fd.cryptosafe, st with { f_head = st.f_head + 1 },
+            );
+        }.st;
+        if fin.err_code != 0 {
+            ts_err_reach(fin.err_code, fin.bad_id)
+        } else {
+            TsReach(
+                ok: true, err_code: ts_err_ok(), bad_id: -1, kept_all_fallback: seeded[1],
+                funcs: fin.f_live, regions: fin.r_live, nodes: fin.n_live,
+                consts: fin.c_live, strs: fin.s_live,
+                equiv_groups: fin.eg_live, equivs: fin.e_live,
+                live_funcs: fin.live_funcs, live_regions: fin.live_regions,
+                live_nodes: fin.live_nodes, live_consts: fin.live_consts,
+                live_strs: fin.live_strs, live_equiv_groups: fin.live_equiv_groups,
+                live_equivs: fin.live_equivs, skipped_dead_edges: fin.skipped_dead_edges,
+                saw_pruned_region: fin.saw_pruned_region,
+            )
+        }
+    }
+};

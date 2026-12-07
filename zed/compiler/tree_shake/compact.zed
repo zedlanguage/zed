@@ -1,0 +1,470 @@
+// Self-hosted dense arena compaction, deterministic index remapping, and
+// structural validation for IR tree-shaking (`zed/compiler/tree_shake/compact.zed`),
+// bound onto external `libzed.core.ds` and `tree_shake.model`.
+
+import libzed.core.ds as lds;
+import tree_shake.model.{
+    TsEquivArm,
+    TsFunc,
+    TsModule,
+    TsNode,
+    TsReach,
+    TsRegion,
+    TsShakeResult,
+    TsStats,
+    ts_empty_equiv,
+    ts_empty_func,
+    ts_empty_module,
+    ts_empty_node,
+    ts_empty_region,
+    ts_equiv_group_count,
+    ts_err_const_oob,
+    ts_err_entry_oob,
+    ts_err_equiv_oob,
+    ts_err_func_oob,
+    ts_err_node_oob,
+    ts_err_ok,
+    ts_err_pool_oob,
+    ts_err_region_oob,
+    ts_err_str_oob,
+    ts_gb,
+    ts_gi,
+    ts_nk_apply_direct,
+    ts_nk_const,
+    ts_nk_equiv_dispatch,
+    ts_nk_patch_dynamic,
+    ts_nk_str,
+    ts_si,
+};
+
+local cmp_mix(h: int, x: int) -> int =
+    bitAnd((bitXor(h, x) * 16777619) + 1469598103, 2147483647);
+
+// --- O(1) Zero-Allocation Queries & O(N) Remap Algebra ---
+
+ts_is_reachable(func_remap: [int], fid: int) -> bool =
+    if fid < 0 || fid >= func_remap.len {
+        false
+    } else {
+        ts_gi(func_remap, fid, -1) >= 0
+    };
+
+ts_remapped_func(func_remap: [int], fid: int) -> int =
+    if fid < 0 || fid >= func_remap.len {
+        -1
+    } else {
+        ts_gi(func_remap, fid, -1)
+    };
+
+ts_compose_func_remap(first: [int], second: [int]) -> [int] =
+    loop i {
+        while i < first.len;
+        initial out: [int] = [];
+        local mid = ts_gi(first, i, -1);
+        local dst = if mid >= 0 && mid < second.len {
+            ts_gi(second, mid, -1)
+        } else {
+            -1
+        };
+        out' = out.push(dst);
+    }.out;
+
+ts_invert_func_remap(func_remap: [int], new_len: int) -> [int] = {
+    local safe_len = if new_len < 0 { 0 } else { new_len };
+    loop i {
+        while i < func_remap.len;
+        initial inv = lds.fill_ints(safe_len, -1);
+        local dst = ts_gi(func_remap, i, -1);
+        inv' = if dst >= 0 && dst < safe_len { ts_si(inv, dst, i) } else { inv };
+    }.inv
+};
+
+ts_compose_stats(first: TsStats, second: TsStats) -> TsStats = {
+    local rem = first.funcs_before - second.funcs_after;
+    TsStats(
+        funcs_before: first.funcs_before,
+        funcs_after: second.funcs_after,
+        funcs_removed: if rem < 0 { 0 } else { rem },
+        regions_removed: first.regions_removed + second.regions_removed,
+        nodes_removed: first.nodes_removed + second.nodes_removed,
+        consts_removed: first.consts_removed + second.consts_removed,
+        strs_removed: first.strs_removed + second.strs_removed,
+        equivs_removed: first.equivs_removed + second.equivs_removed,
+        kept_all_fallback: first.kept_all_fallback && second.kept_all_fallback,
+        func_remap: ts_compose_func_remap(first.func_remap, second.func_remap),
+        region_remap: ts_compose_func_remap(first.region_remap, second.region_remap),
+        node_remap: ts_compose_func_remap(first.node_remap, second.node_remap),
+        const_remap: ts_compose_func_remap(first.const_remap, second.const_remap),
+        str_remap: ts_compose_func_remap(first.str_remap, second.str_remap),
+        equiv_remap: ts_compose_func_remap(first.equiv_remap, second.equiv_remap),
+    )
+};
+
+// --- Dense Remap Construction, Hashing & Independent Validation ---
+
+local cmp_build_remap(live: [bool]) -> [int] =
+    loop i {
+        while i < live.len;
+        initial out: [int] = [];
+        initial nxt = 0;
+        local keep = ts_gb(live, i, false);
+        out' = out.push(if keep { nxt } else { -1 });
+        nxt' = if keep { nxt + 1 } else { nxt };
+    }.out;
+
+ts_identity_stats(m: TsModule, kept_fallback: bool) -> TsStats = TsStats(
+    funcs_before: m.funcs.len, funcs_after: m.funcs.len,
+    funcs_removed: 0, regions_removed: 0, nodes_removed: 0,
+    consts_removed: 0, strs_removed: 0, equivs_removed: 0,
+    kept_all_fallback: kept_fallback,
+    func_remap: lds.iota_ints(m.funcs.len), region_remap: lds.iota_ints(m.regions.len),
+    node_remap: lds.iota_ints(m.nodes.len), const_remap: lds.iota_ints(m.const_pool.len),
+    str_remap: lds.iota_ints(m.str_pool.len), equiv_remap: lds.iota_ints(m.equiv_arms.len),
+);
+
+ts_module_digest(m: TsModule) -> int = {
+    local h1 = loop i {
+        while i < m.funcs.len;
+        initial h = cmp_mix(cmp_mix(216613626, m.entry + 17), m.funcs.len);
+        local f = m.funcs[i] else #outOfBounds -> ts_empty_func();
+        local fl = (if f.exported { 1 } else { 0 }) + (if f.explicit_export { 2 } else { 0 })
+            + (if f.cryptosafe { 4 } else { 0 }) + (if f.is_spec_clone { 8 } else { 0 });
+        h' = cmp_mix(cmp_mix(cmp_mix(h, f.name_id), f.body_region), fl);
+    }.h;
+    local h2 = loop i {
+        while i < m.nodes.len; initial h = cmp_mix(h1, m.nodes.len);
+        local n = m.nodes[i] else #outOfBounds -> ts_empty_node();
+        h' = cmp_mix(cmp_mix(cmp_mix(h, n.region), n.kind), n.target);
+    }.h;
+    local h3 = loop i {
+        while i < m.const_pool.len; initial h = cmp_mix(h2, m.const_pool.len);
+        h' = cmp_mix(h, ts_gi(m.const_pool, i, 0));
+    }.h;
+    local h4 = loop i {
+        while i < m.str_pool.len; initial h = cmp_mix(h3, m.str_pool.len);
+        h' = cmp_mix(h, ts_gi(m.str_pool, i, 0));
+    }.h;
+    loop i {
+        while i < m.equiv_arms.len; initial h = cmp_mix(h4, m.equiv_arms.len);
+        local ea = m.equiv_arms[i] else #outOfBounds -> ts_empty_equiv();
+        h' = cmp_mix(cmp_mix(h, ea.equiv_id), ea.arm_func);
+    }.h
+};
+
+local cmp_validate_equivs(m: TsModule) -> int =
+    if m.equiv_off.len == 0 && m.equiv_arms.len != 0 {
+        ts_err_equiv_oob()
+    } else if m.equiv_off.len == 1 && m.equiv_arms.len != 0 {
+        ts_err_equiv_oob()
+    } else if m.equiv_off.len > 0
+        && (ts_gi(m.equiv_off, 0, -1) != 0
+            || ts_gi(m.equiv_off, m.equiv_off.len - 1, -1) != m.equiv_arms.len)
+    {
+        ts_err_equiv_oob()
+    } else {
+        local oerr = loop i {
+            initial err = ts_err_ok();
+            while i + 1 < m.equiv_off.len && err == 0;
+            local a = ts_gi(m.equiv_off, i, -1);
+            local b = ts_gi(m.equiv_off, i + 1, -1);
+            err' = if a < 0 || b <= a || b > m.equiv_arms.len {
+                ts_err_equiv_oob()
+            } else {
+                ts_err_ok()
+            };
+        }.err;
+        if oerr != 0 {
+            oerr
+        } else {
+            loop i {
+                initial err = ts_err_ok();
+                while i < m.equiv_arms.len && err == 0;
+                local ea = m.equiv_arms[i] else #outOfBounds -> ts_empty_equiv();
+                err' = if ea.arm_func < 0 || ea.arm_func >= m.funcs.len {
+                    ts_err_equiv_oob()
+                } else {
+                    ts_err_ok()
+                };
+            }.err
+        }
+    };
+
+local cmp_validate_nodes_and_pools(m: TsModule) -> int = {
+    local g_count = ts_equiv_group_count(m);
+    local nerr = loop i {
+        initial err = ts_err_ok();
+        while i < m.nodes.len && err == 0;
+        local n = m.nodes[i] else #outOfBounds -> ts_empty_node();
+        local bad_reg = n.region < 0 || n.region >= m.regions.len;
+        local bad_ch = n.child_start < 0
+            || n.child_len < 0
+            || n.child_start + n.child_len > m.child_regions.len;
+        local tgt_err = if n.kind == ts_nk_apply_direct() || n.kind == ts_nk_patch_dynamic() {
+            if n.target < 0 || n.target >= m.funcs.len { ts_err_func_oob() } else { ts_err_ok() }
+        } else if n.kind == ts_nk_const() {
+            if n.target < 0 || n.target >= m.const_pool.len { ts_err_const_oob() } else { ts_err_ok() }
+        } else if n.kind == ts_nk_str() {
+            if n.target < 0 || n.target >= m.str_pool.len { ts_err_str_oob() } else { ts_err_ok() }
+        } else if n.kind == ts_nk_equiv_dispatch() {
+            if n.target < 0 || n.target >= g_count { ts_err_equiv_oob() } else { ts_err_ok() }
+        } else {
+            ts_err_ok()
+        };
+        err' = if bad_reg {
+            ts_err_region_oob()
+        } else if bad_ch {
+            ts_err_pool_oob()
+        } else {
+            tgt_err
+        };
+    }.err;
+    if nerr != 0 {
+        nerr
+    } else {
+        local cerr = loop i {
+            initial err = ts_err_ok();
+            while i < m.child_regions.len && err == 0;
+            local cr = ts_gi(m.child_regions, i, -1);
+            err' = if cr < 0 || cr >= m.regions.len { ts_err_region_oob() } else { ts_err_ok() };
+        }.err;
+        if cerr != 0 { cerr } else { cmp_validate_equivs(m) }
+    }
+};
+
+// Independent structural validator checking every handle stays dense and in-bounds.
+ts_validate_module(m: TsModule) -> int =
+    if m.entry != -1 && (m.entry < 0 || m.entry >= m.funcs.len) {
+        ts_err_entry_oob()
+    } else if m.child_dead.len != 0 && m.child_dead.len != m.child_regions.len {
+        ts_err_pool_oob()
+    } else {
+        local ferr = loop i {
+            initial err = ts_err_ok();
+            while i < m.funcs.len && err == 0;
+            local f = m.funcs[i] else #outOfBounds -> ts_empty_func();
+            err' = if f.body_region < 0 || f.body_region >= m.regions.len {
+                ts_err_region_oob()
+            } else {
+                ts_err_ok()
+            };
+        }.err;
+        if ferr != 0 {
+            ferr
+        } else {
+            local rerr = loop i {
+                initial err = ts_err_ok();
+                while i < m.regions.len && err == 0;
+                local r = m.regions[i] else #outOfBounds -> ts_empty_region();
+                err' = if r.node_start < 0 || r.node_end < r.node_start || r.node_end > m.nodes.len {
+                    ts_err_node_oob()
+                } else {
+                    loop {
+                        initial nid = r.node_start;
+                        initial oerr = ts_err_ok();
+                        while nid < r.node_end && oerr == 0;
+                        local nd = m.nodes[nid] else #outOfBounds -> ts_empty_node();
+                        oerr' = if nd.region != i { ts_err_region_oob() } else { ts_err_ok() };
+                        nid' = nid + 1;
+                    }.oerr
+                };
+            }.err;
+            if rerr != 0 { rerr } else { cmp_validate_nodes_and_pools(m) }
+        }
+    };
+
+// --- Dense Arena Reconstruction (Source Order Preserved) ---
+
+local cmp_rebuild_funcs(m: TsModule, f_remap: [int], r_remap: [int]) -> [TsFunc] =
+    loop i {
+        while i < m.funcs.len;
+        initial out: [TsFunc] = [];
+        local fd = m.funcs[i] else #outOfBounds -> ts_empty_func();
+        out' = if ts_gi(f_remap, i, -1) >= 0 {
+            out.push(fd with { body_region = ts_gi(r_remap, fd.body_region, -1) })
+        } else {
+            out
+        };
+    }.out;
+
+local cmp_rebuild_regions(m: TsModule, r_remap: [int], n_remap: [int]) -> [TsRegion] =
+    loop i {
+        while i < m.regions.len;
+        initial out: [TsRegion] = [];
+        local rg = m.regions[i] else #outOfBounds -> ts_empty_region();
+        out' = if ts_gi(r_remap, i, -1) >= 0 {
+            local sl = rg.node_end - rg.node_start;
+            local ns = if sl > 0 { ts_gi(n_remap, rg.node_start, 0) } else { 0 };
+            out.push(rg with { node_start = ns, node_end = ns + sl, pruned_branch = false })
+        } else {
+            out
+        };
+    }.out;
+
+local cmp_rebuild_nodes_and_children(
+    m: TsModule,
+    f_remap: [int],
+    r_remap: [int],
+    n_remap: [int],
+    c_remap: [int],
+    s_remap: [int],
+    eg_remap: [int],
+) -> ([TsNode], [int], [bool]) = {
+    local res = loop i {
+        while i < m.nodes.len;
+        initial out_n: [TsNode] = [];
+        initial out_ch: [int] = [];
+        initial out_dead: [bool] = [];
+        local step = if ts_gi(n_remap, i, -1) < 0 {
+            (out_n, out_ch, out_dead)
+        } else {
+            local nd = m.nodes[i] else #outOfBounds -> ts_empty_node();
+            local new_tgt = if nd.kind == ts_nk_apply_direct() || nd.kind == ts_nk_patch_dynamic() {
+                ts_gi(f_remap, nd.target, -1)
+            } else if nd.kind == ts_nk_const() {
+                ts_gi(c_remap, nd.target, -1)
+            } else if nd.kind == ts_nk_str() {
+                ts_gi(s_remap, nd.target, -1)
+            } else if nd.kind == ts_nk_equiv_dispatch() {
+                ts_gi(eg_remap, nd.target, -1)
+            } else {
+                nd.target
+            };
+            local ch_start = out_ch.len;
+            local cp = loop off {
+                while off < nd.child_len;
+                initial chs = out_ch;
+                initial cds = out_dead;
+                local old_r = ts_gi(m.child_regions, nd.child_start + off, -1);
+                local mapped_r = ts_gi(r_remap, old_r, -1);
+                chs' = if mapped_r >= 0 { chs.push(mapped_r) } else { chs };
+                cds' = if mapped_r >= 0 { cds.push(false) } else { cds };
+            };
+            local nxt_n = out_n.push(TsNode(
+                region: ts_gi(r_remap, nd.region, -1), kind: nd.kind, target: new_tgt,
+                child_start: ch_start, child_len: cp.chs.len - ch_start, full_scan: nd.full_scan,
+            ));
+            (nxt_n, cp.chs, cp.cds)
+        };
+        out_n' = step[0];
+        out_ch' = step[1];
+        out_dead' = step[2];
+    };
+    (res.out_n, res.out_ch, res.out_dead)
+};
+
+local cmp_rebuild_pool(pool: [int], remap: [int]) -> [int] =
+    loop i {
+        while i < pool.len;
+        initial out: [int] = [];
+        out' = if ts_gi(remap, i, -1) >= 0 { out.push(ts_gi(pool, i, 0)) } else { out };
+    }.out;
+
+// Compacts live `@equivalent` CSR groups and arms in strictly `O(G + A)` time.
+local cmp_rebuild_equiv_csr(
+    m: TsModule,
+    eg_remap: [int],
+    e_remap: [int],
+    f_remap: [int],
+) -> ([int], [TsEquivArm]) = {
+    local g_count = ts_equiv_group_count(m);
+    if g_count == 0 {
+        ([], [])
+    } else {
+        local built = loop g {
+            while g < g_count;
+            initial offs: [int] = [0];
+            initial arms: [TsEquivArm] = [];
+            local new_g = ts_gi(eg_remap, g, -1);
+            local step = if new_g < 0 {
+                (offs, arms)
+            } else {
+                local lo = ts_gi(m.equiv_off, g, 0);
+                local hi = ts_gi(m.equiv_off, g + 1, lo);
+                local added = loop {
+                    initial idx = lo;
+                    initial cur_a = arms;
+                    while idx < hi;
+                    local ea = m.equiv_arms[idx] else #outOfBounds -> ts_empty_equiv();
+                    cur_a' = if ts_gi(e_remap, idx, -1) >= 0 {
+                        cur_a.push(TsEquivArm(
+                            equiv_id: new_g,
+                            arm_func: ts_gi(f_remap, ea.arm_func, -1),
+                            live_selected: ea.live_selected,
+                        ))
+                    } else {
+                        cur_a
+                    };
+                    idx' = idx + 1;
+                }.cur_a;
+                (offs.push(added.len), added)
+            };
+            offs' = step[0];
+            arms' = step[1];
+        };
+        if built.arms.len == 0 { ([], []) } else { (built.offs, built.arms) }
+    }
+};
+
+// Densely compacts `m` using `reach`, validating both fast and slow paths identically.
+ts_compact_module(m: TsModule, reach: TsReach) -> TsShakeResult =
+    if !reach.ok {
+        TsShakeResult(
+            ok: false, err_code: reach.err_code, bad_id: reach.bad_id,
+            module: ts_empty_module(), stats: ts_identity_stats(ts_empty_module(), false),
+            digest: 0,
+        )
+    } else if reach.live_funcs == m.funcs.len
+        && reach.live_regions == m.regions.len
+        && reach.live_nodes == m.nodes.len
+        && reach.live_consts == m.const_pool.len
+        && reach.live_strs == m.str_pool.len
+        && reach.live_equiv_groups == ts_equiv_group_count(m)
+        && reach.live_equivs == m.equiv_arms.len
+        && reach.skipped_dead_edges == 0
+        && !reach.saw_pruned_region
+    {
+        local verr = ts_validate_module(m);
+        TsShakeResult(
+            ok: verr == 0, err_code: verr, bad_id: -1,
+            module: m, stats: ts_identity_stats(m, reach.kept_all_fallback),
+            digest: if verr == 0 { ts_module_digest(m) } else { 0 },
+        )
+    } else {
+        local f_remap = cmp_build_remap(reach.funcs);
+        local r_remap = cmp_build_remap(reach.regions);
+        local n_remap = cmp_build_remap(reach.nodes);
+        local c_remap = cmp_build_remap(reach.consts);
+        local s_remap = cmp_build_remap(reach.strs);
+        local eg_remap = cmp_build_remap(reach.equiv_groups);
+        local e_remap = cmp_build_remap(reach.equivs);
+        local nc = cmp_rebuild_nodes_and_children(
+            m, f_remap, r_remap, n_remap, c_remap, s_remap, eg_remap,
+        );
+        local eq = cmp_rebuild_equiv_csr(m, eg_remap, e_remap, f_remap);
+        local shaken = TsModule(
+            entry: if m.entry >= 0 { ts_gi(f_remap, m.entry, -1) } else { -1 },
+            funcs: cmp_rebuild_funcs(m, f_remap, r_remap),
+            regions: cmp_rebuild_regions(m, r_remap, n_remap),
+            nodes: nc[0], child_regions: nc[1], child_dead: nc[2],
+            const_pool: cmp_rebuild_pool(m.const_pool, c_remap),
+            str_pool: cmp_rebuild_pool(m.str_pool, s_remap),
+            equiv_off: eq[0], equiv_arms: eq[1],
+        );
+        local verr = ts_validate_module(shaken);
+        TsShakeResult(
+            ok: verr == 0, err_code: verr, bad_id: -1, module: shaken,
+            stats: TsStats(
+                funcs_before: m.funcs.len, funcs_after: shaken.funcs.len,
+                funcs_removed: m.funcs.len - shaken.funcs.len,
+                regions_removed: m.regions.len - shaken.regions.len,
+                nodes_removed: m.nodes.len - shaken.nodes.len,
+                consts_removed: m.const_pool.len - shaken.const_pool.len,
+                strs_removed: m.str_pool.len - shaken.str_pool.len,
+                equivs_removed: m.equiv_arms.len - shaken.equiv_arms.len,
+                kept_all_fallback: reach.kept_all_fallback,
+                func_remap: f_remap, region_remap: r_remap, node_remap: n_remap,
+                const_remap: c_remap, str_remap: s_remap, equiv_remap: e_remap,
+            ),
+            digest: if verr == 0 { ts_module_digest(shaken) } else { 0 },
+        )
+    };
