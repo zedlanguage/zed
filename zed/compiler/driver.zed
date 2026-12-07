@@ -1,7 +1,9 @@
 // Self-hosted compiler driver configuration, 5-layer stage pipeline
 // (`L0 -> L1 -> L2 -> L3 -> RT/Codegen`), deterministic exit-code policy
 // preserving `P13(2)` remark exclusion, and plain/JSON result rendering
-// (`zed/compiler/driver.zed`).
+// (`zed/compiler/driver.zed`), bound onto external `libzed.text`.
+
+import libzed.text as lt;
 
 // --- Driver Configuration & Validation ---
 
@@ -156,43 +158,7 @@ driver_build_result(
 
 // --- Deterministic Summary Formatting ---
 
-local drv_digit_str(d: int) -> Utf8String = match d {
-    0 -> "0",
-    1 -> "1",
-    2 -> "2",
-    3 -> "3",
-    4 -> "4",
-    5 -> "5",
-    6 -> "6",
-    7 -> "7",
-    8 -> "8",
-    _ -> "9",
-};
-
-local drv_int_to_dec(n: int) -> Utf8String =
-    if n == 0 {
-        "0"
-    } else if n == -9223372036854775807 - 1 {
-        "-9223372036854775808"
-    } else if n < 0 {
-        "-" ++ drv_int_to_dec(-n)
-    } else {
-        local digits = loop {
-            initial rem = n;
-            initial rev: [int] = [];
-            while rem > 0;
-            rev' = rev.push(rem mod 10);
-            rem' = rem div 10;
-        };
-        local out = loop {
-            initial i = digits.rev.len - 1;
-            initial s = "";
-            while i >= 0;
-            s' = s ++ drv_digit_str(digits.rev[i] else #outOfBounds -> 0);
-            i' = i - 1;
-        };
-        out.s
-    };
+local drv_int_to_dec(n: int) -> Utf8String = lt.int_to_dec(n);
 
 driver_summary_plain(res: DriverPipelineResult) -> Utf8String =
     "driver exit="

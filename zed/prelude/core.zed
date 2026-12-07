@@ -24,6 +24,8 @@ always(x: Utf8String, _ignored: Utf8String) -> Utf8String = x;
 
 bool_not(b: bool) -> bool = !b;
 
+// --- Ordering & Comparison ---
+
 compare(a: int, b: int) -> Ordering = if a < b {
     #lt
 } else if a > b {
@@ -64,6 +66,7 @@ flip_ordering(o: Ordering) -> Ordering = match o {
     #gt -> #lt,
 };
 
+// Maps `#lt -> -1`, `#eq -> 0`, `#gt -> 1`.
 ordering_to_int(o: Ordering) -> int = match o {
     #lt -> -1,
     #eq -> 0,
@@ -71,6 +74,8 @@ ordering_to_int(o: Ordering) -> int = match o {
 };
 
 swap_pair(p: Pair) -> Pair = Pair(first: p.second, second: p.first);
+
+// --- Option & Result Combinators ---
 
 is_some(v: IntOption) -> bool = match v {
     #none -> false,
@@ -118,6 +123,8 @@ err_message(v: IntResult, default_msg: Utf8String) -> Utf8String = match v {
     #err(msg) -> msg,
     _ -> default_msg,
 };
+
+// --- Checked Euclidean Integer Division (`#divByZero` when `b == 0`) ---
 
 checked_div(a: int, b: int) -> int | #divByZero = a div b;
 div_or(a: int, b: int, fallback: int) -> int = (a div b) else #divByZero -> fallback;

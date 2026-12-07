@@ -93,12 +93,12 @@ le_format_slot_inlay_label(sess: LiveEvolveSession, slot_id: int) -> Utf8String 
 // 1. O(1) single-function body-only `didChange -> zed/livePatch` on pre-built N-slot workspace.
 le_bench_body_only_did_change_o1(sess: LiveEvolveSession, new_alpha: int) -> int = {
     local sig0 = ler_get(sess.slots.sig_hash, 0, 101);
-    local z0 = le_expected_zir_hash(new_alpha, sig0, lsp_cap_live_patch());
+    local z0 = fzir_build_affine_fn(3, 1, lsp_cap_live_patch());
+    local empty_r: [int] = [];
     local req = LivePatchReq(
-        slot_id: 0, new_alpha_hash: new_alpha, new_sig_hash: sig0, new_zir_hash: z0,
-        zir_grants: lsp_cap_live_patch(), rc_verified: true, trace_order_ok: true,
+        slot_id: 0, new_alpha_hash: new_alpha, new_sig_hash: sig0, zir: z0,
         is_untrusted: false, reads_secret: false, new_code_size: 52, force_native: true,
-        dirty_root_ids: [0], has_schema_change: false, allow_rewind_on_incompat: false,
+        dirty_root_ids: empty_r, has_schema_change: false, allow_rewind_on_incompat: false,
         old_schema: le_empty_schema(), new_schema: le_empty_schema(),
     );
     local out = le_handle_did_change_live(sess, 0, 2, new_alpha, 0, 0, req, le_idle_snapshot());
@@ -109,48 +109,39 @@ le_bench_body_only_did_change_o1(sess: LiveEvolveSession, new_alpha: int) -> int
     }
 };
 
-// 2. O(N) linear full dirty-cone interface migration & ReconcileState sweep.
+// 2. O(N) linear production-path interface migration via `le_handle_live_patch`.
 le_bench_interface_migration_linear(n_slots: int) -> int = {
-    local dag0 = dag_build_workspace_linear(n_slots);
-    local n = dag0.node_count;
-    local vals0 = ler_build_value_table(n * 2, n);
-    local ep = 2;
-    local lp = loop i {
-        while i < n;
-        initial dep: [int] = [];
-        initial tomb: [int] = [];
-        initial schg: [int] = [];
-        initial nsig: [int] = [];
-        local b = (i div 4) * 4;
-        local r = (i mod 4) + 1;
-        dep' = dep.push(ep);
-        tomb' = tomb.push(0);
-        schg' = schg.push(1);
-        nsig' = nsig.push(if (i mod 4) == 0 { b + 501 } else { b + r * 101 });
-    };
+    local cap = lsp_cap_live_patch() + lsp_cap_eval();
+    local s0 = le_build_session(n_slots, cap, true);
     local sc_v = loop i {
-        while i < vals0.root_count;
+        while i < s0.vals.root_count;
         initial v: [int] = [];
         v' = v.push(if (i mod 4) == 0 { 1 } else { 0 });
     }.v;
-    local tbl1 = LiveValueTable(
-        root_count: vals0.root_count, live_root_count: vals0.live_root_count,
-        live_objects_total: vals0.live_objects_total, live_handles_total: vals0.live_handles_total,
-        val_kind: vals0.val_kind, producer_slot: vals0.producer_slot, producer_alpha: vals0.producer_alpha,
-        val_content_hash: vals0.val_content_hash, next_content_hash: vals0.next_content_hash,
-        closure_sig_hash: vals0.closure_sig_hash, schema_compat: sc_v,
-        handle_diffable: vals0.handle_diffable, rc_live: vals0.rc_live,
-        state_tag: vals0.state_tag, reconciled_epoch: vals0.reconciled_epoch,
-    );
+    local s1 = s0 with { vals = s0.vals with { schema_compat = sc_v } };
     local old_s = SchemaSpec(field_name_hash: [11, 22, 33], field_type_tag: [ler_ty_narrow_int(), ler_ty_int(), ler_ty_bool()], field_has_default: [0, 0, 0]);
     local new_s = SchemaSpec(field_name_hash: [22, 11, 44], field_type_tag: [ler_ty_int(), ler_ty_int(), ler_ty_str()], field_has_default: [0, 0, 1]);
-    local mp = ler_plan_record_migration(old_s, new_s);
-    local rec = ler_reconcile_full_sweep(tbl1, lp.dep, lp.tomb, lp.schg, lp.nsig, ep, mp.added_default_fields, mp.dropped_fields);
-    if !mp.ok || !rec.ok || rec.leaked_objects != 0 || rec.leaked_handles != 0 {
-        -1
-    } else {
-        rec.values_migrated + rec.values_early_cutoff + rec.values_recomputed + rec.values_dropped_perceus + 1
-    }
+    local z_mod = fzir_build_affine_fn(3, 1, lsp_cap_live_patch());
+    local idle = le_idle_snapshot();
+    local empty_r: [int] = [];
+    local groups = s1.slots.count div 4;
+    local st = loop g {
+        while g < groups;
+        initial cur = s1;
+        initial acc = 1;
+        local req = LivePatchReq(
+            slot_id: g * 4, new_alpha_hash: 90000 + g, new_sig_hash: 80000 + g, zir: z_mod,
+            is_untrusted: false, reads_secret: false, new_code_size: 52, force_native: true,
+            dirty_root_ids: empty_r, has_schema_change: true, allow_rewind_on_incompat: false,
+            old_schema: old_s, new_schema: new_s,
+        );
+        local po = le_handle_live_patch(cur, req, idle);
+        cur' = po.sess;
+        acc' = if acc > 0 && po.ok && po.report.leaked_objects == 0 && po.report.retired_code_pages == 0 {
+            acc + po.report.values_migrated + po.report.values_dropped_perceus + 1
+        } else { -1 };
+    };
+    st.acc
 };
 
 // 3. Linear full-slot scan negative control (must fail Sublinear { max_ratio: 1.5 }).

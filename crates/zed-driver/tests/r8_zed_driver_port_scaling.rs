@@ -10,13 +10,17 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
     WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{
+    CompileConfig, DiagFormat, PackageConfig, compile_source, link_workspace_to_source,
+    load_workspace_from_file, render_diagnostics,
+};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -33,8 +37,45 @@ fn read_rel(rel: &str) -> Result<String, Box<dyn Error>> {
     Ok(fs::read_to_string(repo_root().join(rel))?)
 }
 
+fn link_driver_bench_source(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
+    if !src.contains("import libzed.") {
+        return Ok(src.to_owned());
+    }
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut imports: Vec<&str> = Vec::new();
+    let mut body = String::with_capacity(src.len());
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("import libzed.") {
+            if !imports.contains(&trimmed) {
+                imports.push(trimmed);
+            }
+        } else {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    let dir =
+        std::env::temp_dir().join(format!("zed-r8-drv-sc-{tag}-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    let entry = dir.join("entry.zed");
+    fs::write(&entry, format!("{}\n{body}", imports.join("\n")))?;
+    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        !ws.has_errors(),
+        "bench workspace load error for {tag}:\n{}",
+        render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
+    );
+    Ok(link_workspace_to_source(&ws))
+}
+
 fn compile_zed_jit(tag: &str, src: &str) -> Result<(JitModule, FuncId), Box<dyn Error>> {
-    let mut unit = compile_source(tag, src, CompileConfig::default())?;
+    let linked = link_driver_bench_source(tag, src)?;
+    let mut unit = compile_source(tag, &linked, CompileConfig::default())?;
     assert!(
         !unit.has_errors(),
         "bench compile error for {tag}:\n{}",
@@ -61,7 +102,8 @@ fn compile_zed_jit_named(
     src: &str,
     names: &[&str],
 ) -> Result<(JitModule, Vec<FuncId>), Box<dyn Error>> {
-    let mut unit = compile_source(tag, src, CompileConfig::default())?;
+    let linked = link_driver_bench_source(tag, src)?;
+    let mut unit = compile_source(tag, &linked, CompileConfig::default())?;
     assert!(
         !unit.has_errors(),
         "bench compile error for {tag}:\n{}",

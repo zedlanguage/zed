@@ -1,6 +1,8 @@
 // Self-hosted Layer-1 Zed syntax module: byte-level lexer, flat-arena AstArena,
 // Pratt expression + statement/declaration parser, and canonical round-trip
-// formatter written in pure Zed.
+// formatter (`zed/compiler/syntax.zed`), bound onto external `libzed.text`.
+
+import libzed.text as lt;
 
 // --- Token & AST tags ---
 tok_eof() -> int = 0;
@@ -70,10 +72,10 @@ struct BlockParse { st: ParseState, stmts: [int], tail: int }
 byte_at(src: Bytes, pos: int) -> int =
     if pos < 0 || pos >= src.len { -1 } else { src.get(pos) else #outOfBounds -> -1 };
 
-is_space(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
-is_digit(b: int) -> bool = b >= 48 && b <= 57;
-is_ident_start(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
-is_ident_cont(b: int) -> bool = is_ident_start(b) || is_digit(b);
+is_space(b: int) -> bool = lt.is_ascii_space(b);
+is_digit(b: int) -> bool = lt.is_ascii_digit(b);
+is_ident_start(b: int) -> bool = lt.is_ascii_ident_start(b);
+is_ident_cont(b: int) -> bool = lt.is_ascii_ident_continue(b);
 
 skip_line_comment(src: Bytes, pos: int, n: int) -> int =
     if pos >= n { pos } else if byte_at(src, pos) == 10 { pos + 1 } else { skip_line_comment(src, pos + 1, n) };
@@ -385,20 +387,7 @@ parse_bytes(src: Bytes) -> AstArena = {
 };
 
 // --- Canonical round-trip formatter & O(N) structural checksum ---
-ascii_byte_str(b: int) -> Utf8String = match b {
-    32 -> " ", 33 -> "!", 34 -> "\"", 35 -> "#", 40 -> "(", 41 -> ")", 42 -> "*",
-    43 -> "+", 44 -> ",", 45 -> "-", 47 -> "/", 48 -> "0", 49 -> "1", 50 -> "2",
-    51 -> "3", 52 -> "4", 53 -> "5", 54 -> "6", 55 -> "7", 56 -> "8", 57 -> "9",
-    58 -> ":", 59 -> ";", 60 -> "<", 61 -> "=", 62 -> ">", 95 -> "_",
-    65 -> "A", 66 -> "B", 67 -> "C", 68 -> "D", 69 -> "E", 70 -> "F", 71 -> "G",
-    72 -> "H", 73 -> "I", 74 -> "J", 75 -> "K", 76 -> "L", 77 -> "M", 78 -> "N",
-    79 -> "O", 80 -> "P", 81 -> "Q", 82 -> "R", 83 -> "S", 84 -> "T", 85 -> "U",
-    86 -> "V", 87 -> "W", 88 -> "X", 89 -> "Y", 90 -> "Z",
-    97 -> "a", 98 -> "b", 99 -> "c", 100 -> "d", 101 -> "e", 102 -> "f", 103 -> "g",
-    104 -> "h", 105 -> "i", 106 -> "j", 107 -> "k", 108 -> "l", 109 -> "m", 110 -> "n",
-    111 -> "o", 112 -> "p", 113 -> "q", 114 -> "r", 115 -> "s", 116 -> "t", 117 -> "u",
-    118 -> "v", 119 -> "w", 120 -> "x", 121 -> "y", 122 -> "z", _ -> "?",
-};
+ascii_byte_str(b: int) -> Utf8String = lt.ascii_byte_str(b);
 
 slice_to_str(src: Bytes, pos: int, end_pos: int, acc: Utf8String) -> Utf8String =
     if pos >= end_pos { acc } else { slice_to_str(src, pos + 1, end_pos, acc ++ ascii_byte_str(byte_at(src, pos))) };
@@ -421,15 +410,7 @@ format_list(src: Bytes, a: AstArena, start: int, count: int, idx: int, sep: Utf8
         format_list(src, a, start, count, idx + 1, sep, if idx == 0 { item_s } else { acc ++ sep ++ item_s })
     };
 
-digit_str(d: int) -> Utf8String = match d {
-    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
-};
-
-nat_to_str(n: int, acc: Utf8String) -> Utf8String =
-    if n < 10 { digit_str(n) ++ acc } else { nat_to_str(n div 10, digit_str(n mod 10) ++ acc) };
-
-int_to_str(n: int) -> Utf8String =
-    if n < 0 { "-" ++ nat_to_str(-n, "") } else { nat_to_str(n, "") };
+int_to_str(n: int) -> Utf8String = lt.int_to_dec(n);
 
 format_node(src: Bytes, a: AstArena, nid: int, parent_bp: int) -> Utf8String = {
     local nd = node_at(a, nid);

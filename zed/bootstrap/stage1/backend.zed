@@ -3,7 +3,7 @@
 //   5. Elaboration -> flat SSA `S1ZirModule` + fail-closed `s1_validate_zir`
 //   6. Trap-safe algebraic optimizer (`s1_opt_zir`: const-folding + pure identities + Euclidean `div`/`mod`)
 //   7. Independent sealed certificate verifier (`s1_verify_zir_cert`: SSA rank, types, control flow, RC)
-//   8. CLIF instruction emission + stripped ELF64 layout plan (`< 1 MB`, `0` compiler symbols) + canonical bytes
+//   8. CLIF emission + stripped ELF64 layout plan (`< 1 MB`, `0` compiler symbols) + canonical bytes
 //   9. Step-bounded exact ZIR evaluator (`s1_eval_zir`) with lazy `if` control flow matching `zed-kernel`
 
 // --- 1. Flat SSA ZIR Data Model & Elaboration (Stage 5) ---
@@ -49,6 +49,7 @@ local s1_zero_fn() -> S1ZirFunc = S1ZirFunc(param_count: -1, p0_ty: 0, p1_ty: 0,
 local mget(m: Map(int, int), k: int, lo: int) -> (bool, int) =
     if k >= lo && (k in m) { (true, mv(m, k)) } else { (false, 0) };
 
+// Lowers flat typed AST (`ast_flat`) to SSA `S1ZirNode`s, backpatching `BR_FALSE`/`JMP` via `stk`.
 s1_elab_to_zir(fn_count: int, fn_meta: [int], ast_flat: [int], main_fn_id: int) -> S1ZirModule = {
     local outer = loop fi {
         while fi < fn_count;
@@ -111,6 +112,7 @@ s1_elab_to_zir(fn_count: int, fn_meta: [int], ast_flat: [int], main_fn_id: int) 
     S1ZirModule(funcs: outer.funcs, nodes: outer.nodes, main_fn_id: main_fn_id)
 };
 
+// Checks SSA dominance (`in* < i`), arity, branch target pairing (`BR_FALSE`/`JMP`), and operand types.
 local s1_check_zir_node(m: S1ZirModule, i: int) -> bool = {
     local nd = bn(m.nodes, i);
     local f = bf(m.funcs, nd.func_id);
@@ -195,6 +197,7 @@ s1_validate_zir(m: S1ZirModule) -> int = s1_check_zir_all(m)[0];
 
 // --- 2. Optimizer (Stage 6: Trap-Safe Constant Folding + Pure Identities + Euclidean `div`/`mod`) ---
 
+// Folds arithmetic/comparison ops; refuses `div`/`mod` by 0 or `INT64_MIN / -1` to preserve traps.
 local s1_fold_binop(op: int, a: int, b: int) -> (bool, int, int) = {
     local i64_min = -9223372036854775807 - 1;
     if op == 5 { (true, 1, a + b) }
@@ -277,6 +280,7 @@ local s1_zir_to_clif_code(op: int) -> int =
     else if op == 17 { 76 } else if op == 18 { 80 }
     else if op == 20 { 136 } else if op == 21 { 140 } else { 0 };
 
+// Lowers ZIR to framed `"S1AR"` CLIF bytes and aligned stripped ELF64 layout (`< 1 MB`, `0` leaks).
 s1_codegen_clif_and_elf(m: S1ZirModule, compiler_sym_leaks: int, extra_code_bytes: int) -> S1CodegenOut =
     if compiler_sym_leaks != 0 {
         S1CodegenOut(ok: false, error_code: 10, clif_inst_count: 0, elf_planned_bytes: 0, artifact_bytes: [])
@@ -316,6 +320,7 @@ s1_codegen_clif_and_elf(m: S1ZirModule, compiler_sym_leaks: int, extra_code_byte
 
 // --- 5. Step-Bounded Exact ZIR Reference Evaluator (Stage 9) ---
 
+// Executes ZIR with call-depth cap 32 and lazy branching; traps on `div`/`mod` 0 or `INT64_MIN` overflow.
 local s1_eval_fn_bounded(m: S1ZirModule, frame: [int]) -> (bool, int) = {
     local fid = bg(frame, 0);
     local arg0 = bg(frame, 1);

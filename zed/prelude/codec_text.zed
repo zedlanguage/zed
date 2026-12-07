@@ -1,4 +1,5 @@
-// Text codec descriptors and pure UTF/line/CSV/escape helpers (`design/03-03 §§455-497`).
+// Text codec descriptors and pure UTF/line/CSV/TSV/escape helpers (`design/03-03 §§455-497`).
+// Exports code-point escaping/quoting predicates and canonical vs. injective text codec layers.
 
 type InvalidMode = #strict | #replace;
 type NewlineMode = #lf | #crlf;
@@ -23,6 +24,8 @@ local text_layer(n: Utf8String, c: CodecClass, t: InvertibilityTier) -> CodecLay
 text_newline_bytes(m: NewlineMode) -> int = match m { #lf -> 1, #crlf -> 2 };
 text_is_strict_invalid(m: InvalidMode) -> bool = match m { #strict -> true, #replace -> false };
 
+// True when Unicode scalar `cp` requires escaping: `\` (92), C0 (<32), DEL (127), C1 (128..159),
+// bidi controls (U+202A..202E, U+2066..2069), and Unicode noncharacters (U+FDD0..FDEF, xFFFE/xFFFF).
 text_escape_needed(cp: int) -> bool =
     if cp < 0 {
         false
@@ -37,12 +40,15 @@ text_escape_needed(cp: int) -> bool =
             || ((cp mod 65536) >= 65534)
     };
 
+// True when a CSV field containing `cp` must be quoted (separator, quote, LF=10, or CR=13).
 text_csv_needs_quote(cp: int, sep: int, quote: int) -> bool =
     cp == sep || cp == quote || cp == 10 || cp == 13;
 
+// Strict TSV forbids raw TAB (9), LF (10), CR (13); escaped TSV additionally escapes `\` (92).
 text_tsv_forbidden_strict(cp: int) -> bool = cp == 9 || cp == 10 || cp == 13;
 text_tsv_needs_escape(cp: int) -> bool = cp == 9 || cp == 10 || cp == 13 || cp == 92;
 
+// --- Text Codec Layer Constructors (strict layers are `#bijective`; lossy/normalizing `#injective`) ---
 utf8Text() -> CodecLayer = text_layer("utf8Text", #canonicalCodec, #bijective);
 utf8TextReplace() -> CodecLayer = text_layer("utf8TextReplace", #codec, #injective);
 utf16Text(endian: Endian, mode: InvalidMode) -> CodecLayer =

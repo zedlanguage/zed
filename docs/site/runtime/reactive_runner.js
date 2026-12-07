@@ -4,7 +4,8 @@
 // `Reach+(R_wave)` incremental wave execution, Adapton early cutoff, and Wasm Browser
 // Runtime Shim integration (`zed/backend/wasm/wasi.zed`). Zero external CDNs.
 
-import { evalAst, evaluateTopicForUi, formatZedCanonical, isFullModuleSyntax, parseProgram } from './reactive_parser.js';
+import { MinHeap } from './min_heap.js';
+import { checkAnnotation, evalAst, evaluateTopicForUi, formatValue, formatZedCanonical, isFullModuleSyntax, parseProgram } from './reactive_parser.js';
 
 const STRATA = Object.freeze(['Static', 'InitOnce', 'LoopInvariant', 'WaveReactive', 'HotTransient']);
 const ACTIONS = Object.freeze([
@@ -34,19 +35,22 @@ export const DEFAULT_BROWSER_SHIM_WASM = new Uint8Array([
   0, 97, 115, 109, 1, 0, 0, 0,
   1, 16, 3, 96, 1, 127, 1, 127, 96, 0, 1, 127, 96, 2, 127, 127, 1, 126,
   3, 5, 4, 0, 0, 1, 2, 5, 4, 1, 1, 1, 16,
-  6, 12, 2, 127, 1, 65, 128, 8, 11, 127, 1, 65, 0, 11,
+  6, 12, 2, 127, 1, 65, 248, 7, 11, 127, 1, 65, 0, 11,
   7, 95, 5,
   6, 109, 101, 109, 111, 114, 121, 2, 0,
   17, 122, 101, 100, 95, 98, 114, 111, 119, 115, 101, 114, 95, 97, 108, 108, 111, 99, 0, 0,
   16, 122, 101, 100, 95, 98, 114, 111, 119, 115, 101, 114, 95, 102, 114, 101, 101, 0, 1,
   24, 122, 101, 100, 95, 98, 114, 111, 119, 115, 101, 114, 95, 104, 97, 110, 100, 108, 101, 95, 99, 111, 117, 110, 116, 0, 2,
   16, 122, 101, 100, 95, 98, 114, 111, 119, 115, 101, 114, 95, 101, 118, 97, 108, 0, 3,
-  10, 186, 1, 4,
-  103, 1, 3, 127, 32, 0, 65, 0, 72, 32, 0, 65, 128, 128, 192, 0, 74, 114, 4, 64, 65, 127, 15, 11,
-  35, 0, 34, 1, 32, 0, 106, 65, 7, 106, 65, 120, 113, 34, 2, 65, 128, 128, 192, 0, 74, 4, 64, 65, 127, 15, 11,
+  10, 234, 1, 4,
+  120, 1, 3, 127, 32, 0, 65, 0, 72, 32, 0, 65, 128, 128, 192, 0, 74, 114, 4, 64, 65, 127, 15, 11,
+  35, 0, 65, 8, 106, 34, 1, 32, 0, 106, 65, 7, 106, 65, 120, 113, 34, 2, 65, 128, 128, 192, 0, 74, 4, 64, 65, 127, 15, 11,
   63, 0, 65, 16, 116, 33, 3, 32, 2, 32, 3, 74, 4, 64, 32, 2, 32, 3, 107, 65, 255, 255, 3, 106, 65, 16, 118, 64, 0,
-  65, 127, 70, 4, 64, 65, 127, 15, 11, 11, 32, 2, 36, 0, 35, 1, 65, 1, 106, 36, 1, 32, 1, 11,
-  30, 0, 35, 1, 65, 0, 74, 4, 64, 35, 1, 65, 1, 107, 36, 1, 35, 1, 69, 4, 64, 65, 128, 8, 36, 0, 11, 11, 35, 1, 11,
+  65, 127, 70, 4, 64, 65, 127, 15, 11, 11, 32, 1, 65, 8, 107, 65, 177, 136, 149, 210, 5, 54, 2, 0, 32, 2, 36, 0,
+  35, 1, 65, 1, 106, 36, 1, 32, 1, 11,
+  61, 0, 32, 0, 65, 128, 8, 78, 32, 0, 35, 0, 76, 113, 32, 0, 65, 7, 113, 69, 113, 4, 64,
+  32, 0, 65, 8, 107, 40, 2, 0, 65, 177, 136, 149, 210, 5, 70, 4, 64,
+  32, 0, 65, 8, 107, 65, 0, 54, 2, 0, 35, 1, 65, 1, 107, 36, 1, 11, 11, 35, 1, 11,
   4, 0, 35, 1, 11,
   44, 2, 1, 127, 1, 126, 2, 64, 3, 64, 32, 2, 32, 1, 78, 13, 1, 32, 3, 32, 0, 32, 2, 106, 45, 0, 0, 173, 124, 33, 3,
   32, 2, 65, 1, 106, 33, 2, 12, 0, 11, 11, 32, 3, 11,
@@ -89,53 +93,31 @@ function planNodes(parsed, profile) {
     for (const ch of adj[i]) acc = Math.min(1000000, acc + dsCost[ch]);
     dsCost[i] = acc;
   }
-
   const actions = new Array(n).fill('InlineRecompute');
   const lutUsedPer = new Array(n).fill(0);
   const memoUsedPer = new Array(n).fill(0);
-  let remWork = profile.wCompile;
-  let remLut = profile.mLut;
-  let lutBytesUsed = 0;
+  let remWork = profile.wCompile; let remLut = profile.mLut; let lutBytesUsed = 0;
   const r4Cands = [];
-
   for (let i = 0; i < n; i += 1) {
-    const nd = parsed.nodes[i];
-    const st = strata[i];
-    const sec = taintedSecret[i];
-    const imp = nd.isImpure;
+    const nd = parsed.nodes[i]; const st = strata[i]; const sec = taintedSecret[i]; const imp = nd.isImpure;
     const elemB = Math.max(8, nd.sVal);
     const hasFallible = nd.rhs.includes('/') || /\b(div|mod)\b/.test(nd.rhs);
-    if (st === 0 && !sec && !imp && nd.cEval <= 64 && nd.sVal <= 16) {
-      actions[i] = 'FoldStatic';
-      continue;
-    }
-    let lutNeed = -1;
-    let lutWork = 0;
+    if (st === 0 && !sec && !imp && nd.cEval <= 64 && nd.sVal <= 16) { actions[i] = 'FoldStatic'; continue; }
+    let lutNeed = -1; let lutWork = 0;
     if (!sec && !imp && nd.cEval > 0 && nd.sVal > 0) {
       if (st === 0) {
         const ex = Math.max(0, nd.sVal - 16);
-        if (nd.cEval <= remWork && nd.sVal <= remLut && 100 * (nd.cEval - 2) > profile.cw * nd.cEval + profile.codeW * ex) {
-          lutNeed = nd.sVal; lutWork = nd.cEval;
-        }
+        if (nd.cEval <= remWork && nd.sVal <= remLut && 100 * (nd.cEval - 2) > profile.cw * nd.cEval + profile.codeW * ex) { lutNeed = nd.sVal; lutWork = nd.cEval; }
       } else if (nd.domK > 0) {
         const sb = nd.domK * elemB;
-        if (nd.domK * nd.cEval <= remWork && sb <= remLut && 100 * (nd.cEval - 4) > profile.codeW * sb) {
-          lutNeed = sb; lutWork = nd.domK * nd.cEval;
-        }
+        if (nd.domK * nd.cEval <= remWork && sb <= remLut && 100 * (nd.cEval - 4) > profile.codeW * sb) { lutNeed = sb; lutWork = nd.domK * nd.cEval; }
       }
     }
-    if (lutNeed > 0) {
-      actions[i] = 'EmitStaticLut';
-      remWork -= lutWork; remLut -= lutNeed; lutBytesUsed += lutNeed; lutUsedPer[i] = lutNeed;
-      continue;
-    }
+    if (lutNeed > 0) { actions[i] = 'EmitStaticLut'; remWork -= lutWork; remLut -= lutNeed; lutBytesUsed += lutNeed; lutUsedPer[i] = lutNeed; continue; }
     const trapSafe = !hasFallible || nd.isTotal || nd.minTrips >= 1 || nd.isLazyGuard;
     if ((st === 1 || st === 2) && !sec && !imp && trapSafe && nd.cEval > 0) {
-      const regFree = nd.sVal <= 32 && nd.minTrips >= 2;
-      const reuse = Math.max(1, nd.minTrips - 1);
-      if (regFree || reuse * nd.cEval > 4 + profile.memW * nd.sVal) {
-        actions[i] = st === 1 ? 'HoistInitOnce' : 'HoistLoopInvariant';
-        continue;
+      if ((nd.sVal <= 32 && nd.minTrips >= 2) || Math.max(1, nd.minTrips - 1) * nd.cEval > 4 + profile.memW * nd.sVal) {
+        actions[i] = st === 1 ? 'HoistInitOnce' : 'HoistLoopInvariant'; continue;
       }
     }
     if (profile.mMemo > 0 && st === 3 && !nd.isWaveRoot && !sec && !imp && nd.cEval >= 48) {
@@ -148,22 +130,18 @@ function planNodes(parsed, profile) {
       }
     }
   }
-
   r4Cands.sort((a, b) => (b.dens !== a.dens ? b.dens - a.dens : b.id - a.id));
-  let memoBytesUsed = 0;
-  let untrustedUsed = 0;
+  let memoBytesUsed = 0; let untrustedUsed = 0;
   for (const c of r4Cands) {
     if (memoBytesUsed + c.se <= profile.mMemo && (!c.untrusted || untrustedUsed < profile.maxUntrusted)) {
-      actions[c.id] = 'MemoCheckpoint';
-      memoBytesUsed += c.se;
-      memoUsedPer[c.id] = c.se;
+      actions[c.id] = 'MemoCheckpoint'; memoBytesUsed += c.se; memoUsedPer[c.id] = c.se;
       if (c.untrusted) untrustedUsed += 1;
     }
   }
   return { strata, taintedSecret, adj, actions, lutUsedPer, memoUsedPer, lutBytesUsed, memoBytesUsed, untrustedUsed };
 }
 
-function buildDagViz(parsed, plan, values, unitEnv, evalStatuses, profile, waveIndex, evalCount, earlyCutoffHits) {
+function buildDagViz(parsed, plan, values, unitEnv, evalStatuses, profile, waveIndex, evalCount, earlyCutoffHits, schedulerOps = 0) {
   const counts = new Map(ACTIONS.map((a) => [a, 0]));
   let skippedColdCount = 0;
   let cyclesSaved = 0;
@@ -178,11 +156,14 @@ function buildDagViz(parsed, plan, values, unitEnv, evalStatuses, profile, waveI
     const paletteKey = plan.taintedSecret[i] ? 'SecretIsolated' : (status === 'cutoff_hit' ? 'EarlyCutoffHit' : act);
     const colors = ACTION_COLORS.get(paletteKey) ?? { fill: '#1a2538', stroke: '#7aa2f7' };
     const unit = unitEnv.get(nd.name);
-    const ty = plan.taintedSecret[i] ? '#secret int' : (unit ? `f64[${unit}]` : (Number.isInteger(values.get(nd.name)) ? 'int' : 'f64'));
+    const v = values.get(nd.name);
+    const ty = plan.taintedSecret[i]
+      ? '#secret int'
+      : (unit ? `f64[${unit}]` : (typeof v === 'bigint' ? 'int' : (v && typeof v === 'object' && v.atom ? v.atom : 'f64')));
     return {
       id: i, name: nd.name, stratum: plan.strata[i], stratumLabel: STRATA[plan.strata[i]],
       action: act, fill: colors.fill, stroke: colors.stroke, evalStatus: status,
-      value: values.get(nd.name), typeInlay: `${nd.name}: ${ty} (${STRATA[plan.strata[i]]} -> ${act})`,
+      value: v, typeInlay: `${nd.name}: ${ty} (${STRATA[plan.strata[i]]} -> ${act})`,
       cEval: nd.cEval, sVal: nd.sVal, lutBytes: plan.lutUsedPer[i], memoBytes: plan.memoUsedPer[i],
       isSecret: plan.taintedSecret[i], isUntrusted: nd.isUntrusted,
     };
@@ -194,7 +175,7 @@ function buildDagViz(parsed, plan, values, unitEnv, evalStatuses, profile, waveI
   return {
     nodes, edges,
     summary: {
-      profile: profile.name, totalNodes: nodes.length, evalCount, skippedColdCount, earlyCutoffHits,
+      profile: profile.name, totalNodes: nodes.length, evalCount, skippedColdCount, earlyCutoffHits, schedulerOps,
       foldCount: counts.get('FoldStatic') ?? 0, lutCount: counts.get('EmitStaticLut') ?? 0,
       hoistCount: (counts.get('HoistInitOnce') ?? 0) + (counts.get('HoistLoopInvariant') ?? 0),
       memoCount: counts.get('MemoCheckpoint') ?? 0, inlineCount: counts.get('InlineRecompute') ?? 0,
@@ -205,7 +186,7 @@ function buildDagViz(parsed, plan, values, unitEnv, evalStatuses, profile, waveI
 }
 
 function sameNodeShape(a, b) {
-  return a.name === b.name && a.isWaveRoot === b.isWaveRoot && a.baseStratum === b.baseStratum
+  return a.name === b.name && a.annot === b.annot && a.isWaveRoot === b.isWaveRoot && a.baseStratum === b.baseStratum
     && a.isSecret === b.isSecret && a.isImpure === b.isImpure && a.isUntrusted === b.isUntrusted
     && a.isNarrow === b.isNarrow && a.isTotal === b.isTotal && a.isLazyGuard === b.isLazyGuard
     && a.domK === b.domK && a.cEval === b.cEval && a.sVal === b.sVal && a.minTrips === b.minTrips
@@ -263,8 +244,7 @@ export function createReactiveRunner() {
     if (!profile) return { ok: false, unsupportedSubset: false, error: `Unknown ReactivityProfile \`${profileName}\``, repairs: [{ label: 'Use `#playground`', kind: 'profile', replacement: '#playground', hint: 'Valid: #tiny, #balanced, #throughput, #playground.' }] };
     const parsed = parseProgram(code);
     if (!parsed.ok) {
-      const unsupportedSubset = isFullModuleSyntax(code);
-      return { ok: false, unsupportedSubset, error: parsed.error, diagnostics: [parsed.error], repairs: parsed.repairs ?? [], inlays: [] };
+      return { ok: false, unsupportedSubset: isFullModuleSyntax(code), error: parsed.error, diagnostics: [parsed.error], repairs: parsed.repairs ?? [], inlays: [] };
     }
     const plan = planNodes(parsed, profile);
     const values = new Map();
@@ -274,20 +254,21 @@ export function createReactiveRunner() {
       const nd = parsed.nodes[i];
       const r = evalAst(nd.ast, values, unitEnv);
       if (!r.ok) return { ok: false, unsupportedSubset: false, error: `${nd.name}: ${r.error}`, diagnostics: [`${nd.name}: ${r.error}`], repairs: r.repairs ?? [], inlays: [] };
+      const ann = checkAnnotation(nd.annot, r.val);
+      if (!ann.ok) return { ok: false, unsupportedSubset: false, error: `${nd.name}: ${ann.error}`, diagnostics: [`${nd.name}: ${ann.error}`], repairs: ann.repairs ?? [], inlays: [] };
       values.set(nd.name, r.val);
       if (r.unit) unitEnv.set(nd.name, r.unit);
     }
-    let outVal = parsed.nodes.length > 0 ? values.get(parsed.nodes[parsed.nodes.length - 1].name) : 0;
+    let outVal = parsed.nodes.length > 0 ? values.get(parsed.nodes[parsed.nodes.length - 1].name) : 0n;
     let outUnit = parsed.nodes.length > 0 ? (unitEnv.get(parsed.nodes[parsed.nodes.length - 1].name) ?? null) : null;
     if (parsed.returnExpr) {
       const rr = evalAst(parsed.returnExpr.ast, values, unitEnv);
       if (!rr.ok) return { ok: false, unsupportedSubset: false, error: rr.error, diagnostics: [rr.error], repairs: rr.repairs ?? [], inlays: [] };
       outVal = rr.val; outUnit = rr.unit;
     }
-    const dagViz = buildDagViz(parsed, plan, values, unitEnv, evalStatuses, profile, 0, parsed.nodes.length, 0);
-    const output = outUnit ? `${outVal} ${outUnit}` : (typeof outVal === 'number' && Number.isInteger(outVal) ? `int:${outVal}` : String(outVal));
+    const dagViz = buildDagViz(parsed, plan, values, unitEnv, evalStatuses, profile, 0, parsed.nodes.length, 0, parsed.schedulerOps);
     return {
-      ok: true, unsupportedSubset: false, output, value: outVal, unit: outUnit, profile: profile.name,
+      ok: true, unsupportedSubset: false, output: formatValue(outVal, outUnit), value: outVal, unit: outUnit, profile: profile.name,
       inlays: dagViz.nodes.map((n) => n.typeInlay), diagnostics: [], repairs: [],
       plan: plan.actions, strata: plan.strata, dagViz, wasmDigest: runWasmDigest(code),
       _internal: { parsed, plan, values, unitEnv, profile, waveIndex: 0, code },
@@ -301,7 +282,7 @@ export function createReactiveRunner() {
     const stagedUnits = new Map(session.unitEnv);
     const evalStatuses = new Array(parsed.nodes.length).fill('cached_cold');
     const inQueue = new Set();
-    const queue = [];
+    const queue = new MinHeap();
     let evalCount = 0;
     let earlyCutoffHits = 0;
 
@@ -310,6 +291,8 @@ export function createReactiveRunner() {
       const nextEntry = nextRootMap.get(cid);
       const nextV = nextEntry.val;
       const nextU = nextEntry.unit ?? null;
+      const ann = checkAnnotation(nd.annot, nextV);
+      if (!ann.ok) return { ok: false, unsupportedSubset: false, error: `${nd.name}: ${ann.error}`, diagnostics: [`${nd.name}: ${ann.error}`], repairs: ann.repairs ?? [], inlays: [] };
       const prevU = stagedUnits.get(nd.name) ?? null;
       if (stagedVals.get(nd.name) === nextV && prevU === nextU) {
         earlyCutoffHits += 1;
@@ -326,14 +309,15 @@ export function createReactiveRunner() {
         if (!inQueue.has(nb)) { inQueue.add(nb); queue.push(nb); }
       }
     }
-    while (queue.length > 0) {
-      queue.sort((a, b) => a - b);
-      const id = queue.shift();
+    while (queue.size > 0) {
+      const id = queue.pop();
       const nd = parsed.nodes[id];
       const oldVal = stagedVals.get(nd.name);
       const oldUnit = stagedUnits.get(nd.name) ?? null;
       const r = evalAst(nd.ast, stagedVals, stagedUnits);
       if (!r.ok) return { ok: false, unsupportedSubset: false, error: `${nd.name}: ${r.error}`, diagnostics: [`${nd.name}: ${r.error}`], repairs: r.repairs ?? [], inlays: [] };
+      const ann = checkAnnotation(nd.annot, r.val);
+      if (!ann.ok) return { ok: false, unsupportedSubset: false, error: `${nd.name}: ${ann.error}`, diagnostics: [`${nd.name}: ${ann.error}`], repairs: ann.repairs ?? [], inlays: [] };
       evalCount += 1;
       const nextUnit = r.unit ?? null;
       if (plan.actions[id] === 'MemoCheckpoint' && r.val === oldVal && nextUnit === oldUnit) {
@@ -350,7 +334,7 @@ export function createReactiveRunner() {
         if (!inQueue.has(nb)) { inQueue.add(nb); queue.push(nb); }
       }
     }
-    let outVal = parsed.nodes.length > 0 ? stagedVals.get(parsed.nodes[parsed.nodes.length - 1].name) : 0;
+    let outVal = parsed.nodes.length > 0 ? stagedVals.get(parsed.nodes[parsed.nodes.length - 1].name) : 0n;
     let outUnit = parsed.nodes.length > 0 ? (stagedUnits.get(parsed.nodes[parsed.nodes.length - 1].name) ?? null) : null;
     if (parsed.returnExpr) {
       const rr = evalAst(parsed.returnExpr.ast, stagedVals, stagedUnits);
@@ -363,10 +347,9 @@ export function createReactiveRunner() {
     session.profile = profile;
     session.waveIndex += 1;
     if (typeof nextCode === 'string') session.code = nextCode;
-    const dagViz = buildDagViz(parsed, plan, stagedVals, stagedUnits, evalStatuses, profile, session.waveIndex, evalCount, earlyCutoffHits);
-    const output = outUnit ? `${outVal} ${outUnit}` : (typeof outVal === 'number' && Number.isInteger(outVal) ? `int:${outVal}` : String(outVal));
+    const dagViz = buildDagViz(parsed, plan, stagedVals, stagedUnits, evalStatuses, profile, session.waveIndex, evalCount, earlyCutoffHits, queue.ops);
     return {
-      ok: true, unsupportedSubset: false, output, value: outVal, unit: outUnit, profile: profile.name,
+      ok: true, unsupportedSubset: false, output: formatValue(outVal, outUnit), value: outVal, unit: outUnit, profile: profile.name,
       inlays: dagViz.nodes.map((n) => n.typeInlay), diagnostics: [], repairs: [],
       plan: plan.actions, strata: plan.strata, dagViz, wasmDigest: runWasmDigest(session.code),
     };
@@ -377,8 +360,8 @@ export function createReactiveRunner() {
     getWasmShim: () => wasmShim,
     evalBatchFresh,
     supportsReactiveSubset: (code) => parseProgram(code).ok,
-    evaluateTopic(topic, code) {
-      return evaluateTopicForUi(this, topic, code);
+    evaluateTopic(topic, code, opts = {}) {
+      return evaluateTopicForUi(this, topic, code, opts);
     },
     eval(code, opts = {}) {
       const profileName = opts && Object.hasOwn(opts, 'profile') ? opts.profile : '#playground';
@@ -404,9 +387,7 @@ export function createReactiveRunner() {
         const nextParsed = parseProgram(patch);
         if (!nextParsed.ok) return { ok: false, unsupportedSubset: isFullModuleSyntax(patch), error: nextParsed.error, diagnostics: [nextParsed.error], repairs: nextParsed.repairs ?? [], inlays: [] };
         if (prev.parsed.canonicalHash !== null && nextParsed.canonicalHash === prev.parsed.canonicalHash) {
-          const res = applyWave(prev, [], new Map(), profile, patch);
-          if (res.ok) res.dagViz.summary.earlyCutoffHits = Math.max(1, res.dagViz.summary.earlyCutoffHits);
-          return res;
+          return applyWave(prev, [], new Map(), profile, patch);
         }
         const sameRet = (nextParsed.returnExpr?.exprText ?? null) === (prev.parsed.returnExpr?.exprText ?? null);
         const sameTopo = sameRet && nextParsed.nodes.length === prev.parsed.nodes.length
@@ -429,7 +410,6 @@ export function createReactiveRunner() {
           }
           const res = applyWave(prev, changed, nextRoots, profile, patch);
           if (res.ok) {
-            if (changed.length === 0) res.dagViz.summary.earlyCutoffHits = Math.max(1, res.dagViz.summary.earlyCutoffHits);
             for (let i = 0; i < nextParsed.nodes.length; i += 1) {
               if (nextParsed.nodes[i].isWaveRoot) {
                 prev.parsed.nodes[i].rhs = nextParsed.nodes[i].rhs;
@@ -456,17 +436,27 @@ export function createReactiveRunner() {
         if (!prev.parsed.nameToId.has(name)) return { ok: false, unsupportedSubset: false, error: `Unknown wave input \`${name}\``, repairs: [] };
         const id = prev.parsed.nameToId.get(name);
         if (!prev.parsed.nodes[id].isWaveRoot) return { ok: false, unsupportedSubset: false, error: `Binding \`${name}\` is not a @reactive wave input`, repairs: [] };
-        const num = Number(rawVal);
-        if (!Number.isFinite(num)) return { ok: false, unsupportedSubset: false, error: `Non-finite wave value for \`${name}\``, repairs: [] };
+        const prevVal = prev.values.get(name);
+        const prevU = prev.unitEnv.get(name) ?? null;
+        let val;
+        if (typeof prevVal === 'bigint') {
+          if (typeof rawVal === 'bigint') val = rawVal;
+          else if (typeof rawVal === 'number' && Number.isSafeInteger(rawVal)) val = BigInt(rawVal);
+          else return { ok: false, unsupportedSubset: false, error: `Invalid int wave value for \`${name}\``, repairs: [] };
+        } else if (typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+          val = rawVal;
+        } else {
+          return { ok: false, unsupportedSubset: false, error: `Invalid f64 wave value for \`${name}\``, repairs: [] };
+        }
         changed.push(id);
-        nextRoots.set(id, { val: num, unit: null });
+        nextRoots.set(id, { val, unit: prevU });
       }
       const res = applyWave(prev, changed, nextRoots, profile);
       if (res.ok) {
         for (const id of changed) {
           const entry = nextRoots.get(id);
-          prev.parsed.nodes[id].rhs = String(entry.val);
-          prev.parsed.nodes[id].ast = { kind: 'num', val: entry.val, unit: null };
+          prev.parsed.nodes[id].rhs = entry.unit ? `${entry.val} ${entry.unit}` : String(entry.val);
+          prev.parsed.nodes[id].ast = { kind: 'num', val: entry.val, unit: entry.unit };
         }
         prev.parsed.canonicalHash = null;
       }

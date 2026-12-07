@@ -907,15 +907,16 @@ assert.equal(ptr, 1024);
 assert.equal(shimInst.exports.zed_browser_handle_count(), 1);
 new Uint8Array(shimInst.exports.memory.buffer, ptr, 3).set([10, 20, 12]);
 assert.equal(shimInst.exports.zed_browser_eval(ptr, 3), 42n);
-assert.equal(shimInst.exports.zed_browser_free(ptr), 1);
-assert.equal(shimInst.exports.zed_browser_handle_count(), 1);
+assert.equal(shimInst.exports.zed_browser_free(ptr), 0);
+assert.equal(shimInst.exports.zed_browser_free(ptr), 0); // idempotent double-free
+assert.equal(shimInst.exports.zed_browser_handle_count(), 0);
 // Arena bump pointer advances monotonically without overlapping prior allocations and grows linear memory cleanly!
 const bigPtr = shimInst.exports.zed_browser_alloc(70000);
 assert.ok(bigPtr >= ptr + 16);
 assert.ok(shimInst.exports.memory.buffer.byteLength >= 131072);
 new Uint8Array(shimInst.exports.memory.buffer, bigPtr + 69998, 2).set([11, 31]);
 assert.equal(shimInst.exports.zed_browser_eval(bigPtr + 69998, 2), 42n);
-assert.equal(shimInst.exports.zed_browser_free(bigPtr), 2);
+assert.equal(shimInst.exports.zed_browser_free(bigPtr), 0);
 assert.ok(shimInst.exports.zed_browser_alloc(8) >= bigPtr + 70000);
 
 assert.equal(new WebAssembly.Instance(new WebAssembly.Module(zirBytes)).exports.entry(), 42n);

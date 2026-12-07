@@ -59,6 +59,7 @@ pub mod value_codec;
 mod value_codec_typed;
 mod workspace_atomic;
 pub mod workspace_diags;
+pub mod workspace_ext;
 mod workspace_fs;
 pub mod workspace_loader;
 
@@ -184,6 +185,7 @@ pub use workspace_diags::{
     grant_violation_to_doc, import_cycle_to_doc, manifest_error_to_doc, missing_manifest_doc,
     missing_unit_file_doc, pin_mismatch_to_doc, pin_parse_error_to_doc,
 };
+pub use workspace_ext::{LIBZED_PKG_NAME, discover_libzed_root};
 pub use workspace_fs::atomic_write_file;
 pub use workspace_loader::{
     LoadedUnit, LoadedWorkspace, PackageConfig, discover_package_root, load_workspace_from_file,

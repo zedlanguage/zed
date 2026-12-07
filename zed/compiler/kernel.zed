@@ -130,7 +130,7 @@ apply_kop(op: int, lhs: int, rhs: int) -> KopRes =
         if rhs == 0 {
             KopRes(val: 0, atom: katom_div_by_zero())
         } else {
-            KopRes(val: (lhs div rhs) else #divByZero -> 0, atom: katom_none())
+            KopRes(val: lhs div rhs, atom: katom_none())
         }
     } else if op == kop_mod() {
         if rhs == 0 {

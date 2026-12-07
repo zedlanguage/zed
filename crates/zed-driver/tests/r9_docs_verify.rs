@@ -918,8 +918,8 @@ fn docs_verify_adversarial_tamper_suite_fails_closed() -> TestRes {
          local bad_prm = dv_verify_toc_curriculum([0, 1], [0, 1], [11, 22], [0, 1], [1, 0], [-1, -1], [], []);\n\
          local bad_dir = dv_verify_directives([\"a\"], [\"sigA\"], [\"srcA\"], [1], [\"int\"], [0, 1, 2, 3, 4], [\"missing\", \"BadT\", \"a\", \"a\", \"e\"], [\"\", \"\", \"stale\", \"stale\", \"1\"], [\"\", \"\", \"\", \"\", \"2\"], [1, 1, 1, 1, 1]);\n\
          local bad_col = dv_verify_colspan_grid(2, 4, [0, 2, 5], [2, 1, 1, 1, 1], [1, 1, 1, 1, 1]);\n\
-         local bad_dig = dv_verify_profile_commutation([42, 45], [767, 767, 767, 767, 767, 767, 767, 767], 12345);\n\
-         local bad_prf = dv_verify_profile_commutation([42, 45], [767, 767, 767, 768, 767, 767, 767, 767], 0);\n\
+         local bad_dig = dv_verify_profile_commutation([42, 45], [767, 767, 767, 767, 767, 767, 767, 767], 12345, [0, 1, 1, 1]);\n\
+         local bad_prf = dv_verify_profile_commutation([42, 45], [767, 767, 767, 768, 767, 767, 767, 767], 0, [0, 1, 1, 1]);\n\
          local bad_msk = dv_lookup_anchor_o1([1, 2, 3], [1, 2, 3], 2, 1);\n\
          if bad_bfs.status == -2 && bad_anc.status == -3 && bad_orp.status == -4 && bad_lnk.status == -5\n\
             && bad_prm.status == -6 && bad_dir.failed == 5 && bad_col == -7\n\

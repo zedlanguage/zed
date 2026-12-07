@@ -81,6 +81,7 @@ local pr_bytes_eq32(raw: Vec(int), a: int, b: int) -> bool = loop {
     k' = k + 1;
 }.ok;
 
+// Skips a uvarint-counted list of 32-byte digests (bounded by `max_items`); returns next pos or `-1`.
 local pr_skip_digest_list(raw: Vec(int), pos: int, max_items: int) -> int {
     local cnt = pr_read_uvarint(raw, pos);
     if cnt.next_pos < 0 || cnt.val < 0 || cnt.val > max_items {
@@ -187,6 +188,7 @@ pr_decode_proof_wire(raw: Vec(int)) -> ProofWireHeader {
     }
 }
 
+// Binary search over strictly ascending digest IDs; returns matching index or `-1`.
 local pr_bsearch(arr: Vec(int), key: int) -> int {
     local st = loop {
         initial lo = 0;
@@ -288,6 +290,7 @@ pr_verify_proof_bundle_replay(
     }
 }
 
+// Exercises wire header decode, valid 2-subject replay, and smuggled witness rejection (`-64`).
 pr_self_check() -> int {
     local wire = [90, 69, 68, 86, 67, 69, 82, 84, 1, 0, 11, 1, 0, 0];
     local hdr = pr_decode_proof_wire(wire);

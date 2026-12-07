@@ -29,9 +29,9 @@ use zed_codegen::{
     emit_module_object, link_executable,
 };
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
     compile_source, format_source, format_word_canonical, format_word_surface, inspect_elf64,
-    verify_differential,
+    link_workspace_to_source, load_workspace_from_file, render_diagnostics, verify_differential,
 };
 use zed_rt::{
     DEFAULT_STACK_LIMIT, ObjTag, OwnedWord, RcHeader, RtContext, Word, builtin_atom, object_layout,
@@ -77,6 +77,37 @@ fn read_zed_file(rel: &str) -> Result<String, Box<dyn Error>> {
     Ok(fs::read_to_string(&path)?)
 }
 
+fn link_rt_source(tag_name: &str, src: &str) -> Result<String, Box<dyn Error>> {
+    if !src.contains("import libzed.") {
+        return Ok(src.to_owned());
+    }
+    let mut imports: Vec<&str> = Vec::new();
+    let mut body = String::with_capacity(src.len());
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("import libzed.") {
+            if !imports.contains(&trimmed) {
+                imports.push(trimmed);
+            }
+        } else {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    let assembled = format!("{}\n{body}", imports.join("\n"));
+    let tmp = TempDirGuard::new(tag_name)?;
+    fs::write(tmp.path().join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    let entry = tmp.path().join("entry.zed");
+    fs::write(&entry, assembled)?;
+    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    assert!(
+        !ws.has_errors(),
+        "[{tag_name}] workspace load errors:\n{}",
+        render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
+    );
+    Ok(link_workspace_to_source(&ws))
+}
+
 fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
     assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
     let mut interner = zed_intern::Interner::new();
@@ -93,7 +124,8 @@ fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dy
         "[{name}] formatter not idempotent"
     );
 
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let linked = link_rt_source("compile", src)?;
+    let unit = compile_source(name, &linked, CompileConfig::default())?;
     assert!(
         !unit.has_errors() && unit.diagnostics.as_slice().is_empty(),
         "[{name}] zed-check diagnostics:\n{}",
@@ -104,7 +136,8 @@ fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dy
 
 fn verify_four_way_and_elf_audit(tag_name: &str, src: &str, expected: &str) -> TestRes {
     let unit = compile_checked_default(&format!("{tag_name}.zed"), src)?;
-    let rep = verify_differential(tag_name, src, &OracleConfig::default())?;
+    let linked = link_rt_source(tag_name, src)?;
+    let rep = verify_differential(tag_name, &linked, &OracleConfig::default())?;
     assert_eq!(rep.max_check_executions, 1, "[{tag_name}] duplicated check");
     assert_eq!(rep.kernel_canonical, expected, "[{tag_name}] kernel");
     assert_eq!(rep.jit_pre_pe_canonical, expected, "[{tag_name}] pre-PE");
@@ -591,7 +624,10 @@ fn clif_shim_zed_jit_matches_rust_rt_manifest_and_fail_closed() -> TestRes {
 #[test]
 fn combined_libzed_and_clif_shim_compose_with_four_way_parity() -> TestRes {
     let libzed = read_zed_file("zed/rt/libzed.zed")?;
-    let clif = read_zed_file("zed/compiler/clif_shim.zed")?;
+    let clif = link_rt_source(
+        "r8_combined_clif",
+        &read_zed_file("zed/compiler/clif_shim.zed")?,
+    )?;
     let strip_main = |src: &str| -> String {
         src.lines()
             .filter(|l| !l.trim_start().starts_with("main()"))

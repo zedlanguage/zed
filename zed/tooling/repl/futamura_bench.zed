@@ -1,0 +1,85 @@
+// Scaling drivers and self-check for the self-hosted inverse-Futamura REPL
+// session (`zed/tooling/repl/futamura_bench.zed`).
+
+rfut_build_sized_session(n: int) -> FutamuraSession = {
+    local s0 = match rfut_session_new(n + 4, 1, 0, 768) { #invalidConfig -> rfut_dummy_sess(), st -> st };
+    loop i {
+        while i < n;
+        initial cur = s0;
+        local d1 = match rfut_define_fn(cur, i, 1000 + i, 500 + (i mod 7), 3, i + 1, 0) {
+            #invalidSlot -> cur, #invalidConfig -> cur, #capDenied -> cur, st -> st,
+        };
+        cur' = match rfut_add_binding(d1, i, i * 3 + 1) { #invalidSlot -> d1, st -> st };
+    }.cur
+};
+
+rfut_bench_cold_and_redef_o1(s: FutamuraSession, target_slot: int, reps: int) -> int = {
+    local st = loop i {
+        while i < reps;
+        initial cur = s;
+        initial acc = 1;
+        local c0 = rfut_eval_slot_zir(cur, target_slot, 7);
+        local s1 = match c0 { #invalidSlot -> cur, #fnRemoved -> cur, #capDenied -> cur, #invalidZir -> cur, #divByZero -> cur, o -> o.session };
+        local v0 = match c0 { #invalidSlot -> 0, #fnRemoved -> 0, #capDenied -> 0, #invalidZir -> 0, #divByZero -> 0, o -> o.val };
+        local rd = rfut_redef_fn(s1, target_slot, 90000 + i, 500 + (target_slot mod 7), 4, i + 2, 0);
+        local s2 = match rd { #invalidSlot -> s1, #fnRemoved -> s1, #capDenied -> s1, o -> o.session };
+        local ok_cp = match rd { #invalidSlot -> 0, #fnRemoved -> 0, #capDenied -> 0, o -> if o.checkpoint == 2 && o.session.retired_code_pages == 0 { 1 } else { 0 } };
+        local s3 = match rfut_undo_redef(s2) { #emptyHistory -> s2, #capDenied -> s2, u -> u };
+        cur' = s3;
+        acc' = if ok_cp == 1 { ((acc + v0 + 1) mod 1000000007) + 1 } else { -1 };
+    };
+    if st.cur.retired_code_pages == 0 && st.cur.live_bindings == s.live_bindings { st.acc } else { -1 }
+};
+
+rfut_bench_sig_redef_undo_o1(s: FutamuraSession, target_slot: int, reps: int) -> int = {
+    local st = loop i {
+        while i < reps;
+        initial cur = s;
+        initial acc = 1;
+        local rd = rfut_redef_fn(cur, target_slot, 80000 + i, 600 + i, 4, i + 1, 0);
+        local s1 = match rd { #invalidSlot -> cur, #fnRemoved -> cur, #capDenied -> cur, o -> o.session };
+        local ok_rd = match rd { #invalidSlot -> 0, #fnRemoved -> 0, #capDenied -> 0, o -> if o.checkpoint == 3 && o.dropped == 1 { 1 } else { 0 } };
+        local s2 = match rfut_undo_redef(s1) { #emptyHistory -> s1, #capDenied -> s1, u -> u };
+        cur' = s2;
+        acc' = if ok_rd == 1 && s2.live_bindings == s.live_bindings && s2.dropped_bindings == s.dropped_bindings {
+            ((acc + s2.sig_invalidations + 1) mod 1000000007) + 1
+        } else { -1 };
+    };
+    if st.cur.retired_code_pages == 0 && st.cur.live_bindings == s.live_bindings { st.acc } else { -1 }
+};
+
+rfut_bench_binding_scan_neg(s: FutamuraSession) -> int =
+    loop i {
+        while i < s.bind_state.len;
+        initial acc = 1;
+        local st = s.bind_state[i] else #outOfBounds -> 0;
+        local sl = s.bind_slot[i] else #outOfBounds -> 0;
+        acc' = ((acc + st + sl + 1) mod 1000000007) + 1;
+    }.acc;
+
+rfut_bench_multi_cell_eval(n: int) -> int = {
+    local s0 = rfut_build_sized_session(n);
+    local st = loop i {
+        while i < n;
+        initial cur = s0;
+        initial acc = 1;
+        local c = rfut_call_slot(cur, i, i + 2);
+        cur' = match c { #invalidSlot -> cur, #fnRemoved -> cur, #capDenied -> cur, #invalidZir -> cur, #divByZero -> cur, o -> o.session };
+        local v = match c { #invalidSlot -> 0, #fnRemoved -> 0, #capDenied -> 0, #invalidZir -> 0, #divByZero -> 0, o -> o.val };
+        acc' = ((acc + v) mod 1000000007) + 1;
+    };
+    if st.cur.retired_code_pages == 0 { st.acc } else { -1 }
+};
+
+rfut_self_check() -> int = {
+    local th = match rfut_jit_threshold(1, 30, 11, 1) { #invalidConfig -> -1, v -> v };
+    local s0 = match rfut_session_new(8, 1, 0, 768) { #invalidConfig -> rfut_dummy_sess(), st -> st };
+    local s1 = match rfut_define_fn(s0, 0, 111, 222, 6, 6, 0) { #invalidSlot -> s0, #invalidConfig -> s0, #capDenied -> s0, st -> st };
+    local s2 = match rfut_add_binding(s1, 0, 42) { #invalidSlot -> s1, st -> st };
+    local c1 = rfut_call_slot(s2, 0, 6);
+    local s3 = match c1 { #invalidSlot -> s2, #fnRemoved -> s2, #capDenied -> s2, #invalidZir -> s2, #divByZero -> s2, o -> o.session };
+    local v1 = match c1 { #invalidSlot -> 0, #fnRemoved -> 0, #capDenied -> 0, #invalidZir -> 0, #divByZero -> 0, o -> o.val };
+    local rd = rfut_redef_fn(s3, 0, 333, 222, 7, 0, 0);
+    local ok_r = match rd { #invalidSlot -> false, #fnRemoved -> false, #capDenied -> false, o -> o.checkpoint == 2 && rfut_verify_reconciled(o.session) };
+    if th == 3 && v1 == 42 && ok_r { 42 } else { 0 }
+};

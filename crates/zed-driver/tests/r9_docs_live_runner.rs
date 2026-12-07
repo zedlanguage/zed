@@ -462,6 +462,32 @@ fn reactive_playground_cross_validates_wasm_shim_and_node_browser_runner() -> Te
     assert_eq!(&shim_bytes[0..4], b"\0asm", "expected Wasm magic");
     assert!(shim_bytes.len() > 250, "unexpectedly tiny browser shim");
 
+    // P1-5: Verify embedded `DEFAULT_BROWSER_SHIM_WASM` bytes in `reactive_runner.js` match `wasi.zed` byte-for-byte.
+    let runner_js = read_repo_file("docs/site/runtime/reactive_runner.js")?;
+    let start_marker = "DEFAULT_BROWSER_SHIM_WASM = new Uint8Array([";
+    let start_idx = runner_js
+        .find(start_marker)
+        .ok_or("missing DEFAULT_BROWSER_SHIM_WASM in reactive_runner.js")?
+        + start_marker.len();
+    let rest = &runner_js[start_idx..];
+    let end_idx = rest
+        .find("]);")
+        .ok_or("unterminated DEFAULT_BROWSER_SHIM_WASM array")?;
+    let mut js_bytes = Vec::with_capacity(shim_bytes.len());
+    for tok in rest[..end_idx].split(',') {
+        let t = tok.trim();
+        if !t.is_empty() {
+            js_bytes.push(
+                t.parse::<u8>()
+                    .map_err(|e| format!("bad shim byte `{t}`: {e}"))?,
+            );
+        }
+    }
+    assert_eq!(
+        js_bytes, shim_bytes,
+        "DEFAULT_BROWSER_SHIM_WASM drifted from wasi.zed"
+    );
+
     let tmp = TempDirGuard::new("wasm_shim")?;
     let wasm_path = tmp.path().join("browser_shim.wasm");
     fs::write(&wasm_path, &shim_bytes)?;
@@ -532,10 +558,17 @@ fn docs_runtime_assets_satisfy_loc_and_offline_hygiene() -> TestRes {
     let https_scheme = ["ht", "tps://"].concat();
     let private_home = ["/", "home", "/"].concat();
     for rel in [
+        "docs/site/runtime/unit_algebra.js",
+        "docs/site/runtime/min_heap.js",
         "docs/site/runtime/reactive_parser.js",
         "docs/site/runtime/reactive_runner.js",
         "docs/site/runtime/zed0_runner.js",
         "docs/site/runtime/test_reactive_runner.mjs",
+        "docs/site/runtime/test_reactive_regressions.mjs",
+        "docs/site/runtime/diff_driver.mjs",
+        "docs/site/runtime/bench_wave_scaling.mjs",
+        "docs/site/workbench.js",
+        "docs/site/test_workbench.mjs",
     ] {
         let text = read_repo_file(rel)?;
         let loc = text.lines().count();

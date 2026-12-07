@@ -16,6 +16,7 @@ import {
   renderDbspWaveSvg,
   renderDdgSvg,
   renderFrameRingSvg,
+  renderReactiveDagSvg,
   renderWavefrontSvg,
 } from './dag_viz.js';
 import {
@@ -288,6 +289,21 @@ function testDagVisualizers() {
   const dbsp = renderDbspWaveSvg({ waveIndex: 4 });
   assertValidSvg(dbsp, 'dbsp');
   assert.ok(dbsp.includes('data-wave="4"') && dbsp.includes('data-stage="join"'));
+
+  const rdag = renderReactiveDagSvg({
+    nodes: [
+      { id: 0, name: 'a', stratum: 0, action: 'FoldStatic', evalStatus: 'cached_cold', fill: '#182b23', stroke: '#9ece6a' },
+      { id: 1, name: '<b>', stratum: 3, action: 'MemoCheckpoint', evalStatus: 'cutoff_hit', fill: '#1d2d22', stroke: '#9ece6a' },
+      { id: 2, name: 'c', stratum: 3, action: 'InlineRecompute', evalStatus: 'cutoff_skipped', fill: '#2a2419', stroke: '#e0af68' },
+    ],
+    edges: [{ from: 0, to: 1 }, { from: 1, to: 2 }],
+    summary: { profile: '#balanced', waveIndex: 2, evalCount: 1, earlyCutoffHits: 1 },
+  });
+  assertValidSvg(rdag, 'reactive_dag');
+  assert.equal((rdag.match(/data-node-id="/g) || []).length, 3);
+  assert.equal((rdag.match(/<line /g) || []).length, 2);
+  assert.ok(rdag.includes('&lt;b&gt;') && !rdag.includes('><b><'));
+  assert.ok(rdag.includes('data-eval-status="cutoff_hit"'));
 }
 
 function testDataVisualizers() {
@@ -295,8 +311,10 @@ function testDataVisualizers() {
   const leftTree = renderPersistentTreeSvg({ insertKey: 3 });
   assertValidSvg(rightTree, 'persistent_tree');
   assertValidSvg(leftTree, 'persistent_tree');
-  assert.ok(rightTree.includes('data-copied-count="3"') && rightTree.includes('data-node-id="new-14"'));
-  assert.ok(leftTree.includes('data-copied-count="3"') && leftTree.includes('data-node-id="new-3"'));
+  assert.ok(rightTree.includes('data-copied-count="4"') && rightTree.includes('data-node-id="new-14"'));
+  assert.ok(rightTree.includes('data-node-id="v2-15"') && rightTree.includes('data-node-id="v1-15" data-node-role="v1"'));
+  assert.ok(leftTree.includes('data-copied-count="4"') && leftTree.includes('data-node-id="new-3"'));
+  assert.ok(leftTree.includes('data-node-id="v2-2"') && leftTree.includes('data-node-id="v1-2" data-node-role="v1"'));
 
   const narrowLat = renderTypeLatticeSvg({ focus: 'narrow' });
   const domainLat = renderTypeLatticeSvg({ focus: 'domain' });

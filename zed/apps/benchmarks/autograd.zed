@@ -25,6 +25,7 @@ ad_d_mul(a: AdDual, b: AdDual) -> AdDual = {
     tan: a.tan * b.val + a.val * b.tan,
 };
 
+// Dual-number quotient rule: `(a/b)' = (a'*b - a*b') / b^2`.
 ad_d_div(a: AdDual, b: AdDual) -> AdDual {
     local inv = 1.0 / b.val;
     {
@@ -139,6 +140,7 @@ local ad_tape_scale(t: AdTape, l: int, s: f64) -> AdTape {
 }
 
 // Records the coupled MLP energy graph onto an `AdTape` in `O(D)` nodes.
+// Tape layout invariant: slot 0 = `0.0`, slot 1 = `1.0`, slots `2 .. 2+n-1` = parameters `theta`.
 local ad_record_tape(theta: [f64], xs: [f64], v: [f64], with_tan: bool) {
     local n = theta.len();
     local t0 = ad_tape_const(AdTape(), 0.0);
@@ -206,6 +208,7 @@ struct AdVjpResult {
 }
 
 // Mode 2: Reverse-mode VJP returning exact loss and full gradient vector in `O(D)`.
+// Sweeps adjoints backward from `m-1` to `0` (`op 2=ADD, 3=MUL, 4=DIV, 5=SCALE`) and reads `theta` at `2+i`.
 ad_vjp(theta: [f64], xs: [f64]) -> AdVjpResult {
     local n = theta.len();
     local rec = ad_record_tape(theta, xs, [], false);
@@ -255,6 +258,7 @@ struct AdHvpResult {
 }
 
 // Mode 3: Forward-over-Reverse HVP (dual-lifted reverse adjoint tape) in `O(D)`.
+// Propagates `(av, at)` dual adjoints backward so `av[2+i] = grad` and `at[2+i] = (H * v)[i]`.
 ad_hvp(theta: [f64], xs: [f64], v: [f64]) -> AdHvpResult {
     local n = theta.len();
     local rec = ad_record_tape(theta, xs, v, true);

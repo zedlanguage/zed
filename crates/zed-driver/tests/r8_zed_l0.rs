@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, find_disallowed_symbols};
 use zed_driver::{
     BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
-    RunConfig, compile_source, compile_workspace_file, emit_aot_object, run_jit,
-    verify_differential,
+    RunConfig, compile_source, compile_workspace_file, emit_aot_object, link_workspace_to_source,
+    load_workspace_from_file, render_diagnostics, run_jit, verify_differential,
 };
 use zed_hash::{Hasher as RustHasher, SplitMix64, fnv1a_64};
 
@@ -61,12 +61,22 @@ impl Drop for TempDir {
     }
 }
 
-fn with_main(module_src: &str, main_src: &str) -> String {
+fn with_main(module_src: &str, main_src: &str) -> Result<String, Box<dyn Error>> {
+    let tmp = TempDir::new("entry")?;
+    fs::write(tmp.dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
     let mut out = String::with_capacity(module_src.len() + main_src.len() + 2);
     out.push_str(module_src);
     out.push('\n');
     out.push_str(main_src);
-    out
+    let entry = tmp.dir.join("entry.zed");
+    fs::write(&entry, &out)?;
+    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    assert!(
+        !ws.has_errors(),
+        "workspace load failed:\n{}",
+        render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
+    );
+    Ok(link_workspace_to_source(&ws))
 }
 
 fn assert_4way_and_aot_hygiene(tag: &str, src: &str, expected: &str) -> TestRes {
@@ -122,7 +132,7 @@ fn all_six_l0_modules_parse_and_check_cleanly_under_default_uniform_blocks() -> 
         ("zed/compiler/hash.zed", HASH_SRC),
     ];
     for (name, src) in modules {
-        let probe = with_main(src, "main() -> int = 1;\n");
+        let probe = with_main(src, "main() -> int = 1;\n")?;
         let unit = compile_source(name, &probe, CompileConfig::default())?;
         assert!(
             !unit.has_errors(),
@@ -199,7 +209,7 @@ main() -> int = {
     if ok { 101 } else { 0 }
 };
 "#;
-    assert_4way_and_aot_hygiene("r8_l0_span", &with_main(SPAN_SRC, main), "int:101")
+    assert_4way_and_aot_hygiene("r8_l0_span", &with_main(SPAN_SRC, main)?, "int:101")
 }
 
 #[test]
@@ -264,7 +274,7 @@ main() -> int = {
     if av == 402 && oob_ok && str_ok && bs_ok && uf_ok && radix_ok { 202 } else { 0 }
 };
 "#;
-    assert_4way_and_aot_hygiene("r8_l0_ds_ctr", &with_main(DS_SRC, main), "int:202")
+    assert_4way_and_aot_hygiene("r8_l0_ds_ctr", &with_main(DS_SRC, main)?, "int:202")
 }
 
 #[test]
@@ -327,7 +337,7 @@ main() -> int = {
     if topo_ok && cyc_topo_ok && scc_ok && wto_ok && dom_ok { 203 } else { 0 }
 };
 "#;
-    assert_4way_and_aot_hygiene("r8_l0_ds_graph", &with_main(DS_SRC, main), "int:203")
+    assert_4way_and_aot_hygiene("r8_l0_ds_graph", &with_main(DS_SRC, main)?, "int:203")
 }
 
 #[test]
@@ -404,7 +414,7 @@ main() -> int = {
     if ok { 303 } else { 0 }
 };
 "#;
-    assert_4way_and_aot_hygiene("r8_l0_num", &with_main(NUM_SRC, main), "int:303")
+    assert_4way_and_aot_hygiene("r8_l0_num", &with_main(NUM_SRC, main)?, "int:303")
 }
 
 #[test]
@@ -556,7 +566,7 @@ main() -> int = {
     if ok { 404 } else { 0 }
 };
 "#;
-    assert_4way_and_aot_hygiene("r8_l0_diag", &with_main(DIAG_SRC, main), "int:404")
+    assert_4way_and_aot_hygiene("r8_l0_diag", &with_main(DIAG_SRC, main)?, "int:404")
 }
 
 #[test]
@@ -612,7 +622,7 @@ main() -> int = {
     if ok { 505 } else { 0 }
 };
 "#;
-    assert_4way_and_aot_hygiene("r8_l0_intern", &with_main(INTERN_SRC, main), "int:505")
+    assert_4way_and_aot_hygiene("r8_l0_intern", &with_main(INTERN_SRC, main)?, "int:505")
 }
 
 #[test]
@@ -683,7 +693,7 @@ main() -> int = {{
 }};
 "#
     );
-    assert_4way_and_aot_hygiene("r8_l0_hash", &with_main(HASH_SRC, &main), "int:606")
+    assert_4way_and_aot_hygiene("r8_l0_hash", &with_main(HASH_SRC, &main)?, "int:606")
 }
 
 #[test]

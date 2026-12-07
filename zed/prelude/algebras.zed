@@ -514,7 +514,7 @@ alg_eq(p: QuatInt, q: QuatInt) -> bool = alg_eq(p.q_lo, q.q_lo) && alg_eq(p.q_hi
 
 alg_eq(p: OctInt, q: OctInt) -> bool = alg_eq(p.o_lo, q.o_lo) && alg_eq(p.o_hi, q.o_hi);
 
-// --- Cayley-Dickson Arithmetic (`alg_add`, `alg_sub`, `alg_neg`, `alg_scale`, `conj`, `alg_mul`, `alg_div`, `normSq`, `alg_abs`, `inv`, `alg_pow`) ---
+// --- Cayley-Dickson Arithmetic (add/sub/neg/scale/conj/mul/div/normSq/abs/inv/pow) ---
 
 alg_add(x: ComplexInt, y: ComplexInt) -> ComplexInt =
     ComplexInt(c_re: x.c_re + y.c_re, c_im: x.c_im + y.c_im);
@@ -623,7 +623,7 @@ inv(z: ComplexF64) -> ComplexF64 = alg_scale(conj(z), 1.0 / normSq(z));
 inv(q: QuatF64) -> QuatF64 = alg_scale(conj(q), 1.0 / normSq(q));
 inv(o: OctF64) -> OctF64 = alg_scale(conj(o), 1.0 / normSq(o));
 
-// Division defined on commutative fields (`f64`, `complex(f64)`); on `quat`/`oct` write `alg_mul(a, inv(b))` or `alg_mul(inv(b), a)`.
+// Field division (`complex(f64)`); for `quat`/`oct` use `alg_mul(a, inv(b))` or `alg_mul(inv(b), a)`.
 alg_div(x: ComplexF64, y: ComplexF64) -> ComplexF64 = alg_mul(x, inv(y));
 
 // Norm magnitude (`abs` on floats & division algebras; avoids shadowing builtin `abs(int)`).

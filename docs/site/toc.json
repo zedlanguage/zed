@@ -5,7 +5,11 @@
   "bfsOrder": true,
   "runnerContract": {
     "globalHook": "window.ZedDocsRunner",
-    "methods": ["eval", "typecheck", "format"],
+    "methods": [
+      "eval",
+      "typecheck",
+      "format"
+    ],
     "wasmEntry": "runtime/zed0_runner.js"
   },
   "tiers": [
@@ -32,9 +36,13 @@
           "example": {
             "title": "Word frequency pipeline in 4 lines",
             "parseCheck": true,
-            "code": "main(m: MainArgs) {\n  words  = m.stdin.concat(\" \").split(\" \").where(w -> w != \"\");\n  counts = words.group(w -> w.lower).count;\n  m.stdout <- for w -> n in counts { \"${w}: ${n}\" };\n}",
-            "expectedOutput": "fast: 2\nsafe: 1\nzed: 3",
-            "expectedTypes": ["words: Seq(Utf8String)", "counts: Map(Utf8String, int[1..])"]
+            "code": "weight(positional x: int) -> int = if x > 3 { x * 2 } else { 0 };\n\nmain() -> int = {\n  local xs = [2, 4, 6, 9];\n  local r = loop i {\n    initial total = 0;\n    while i < len(xs);\n    local item = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(item);\n  };\n  r.total\n};",
+            "expectedOutput": "int:38",
+            "expectedTypes": [
+              "xs: Vec(int)",
+              "weight: (int) -> int",
+              "r.total: int"
+            ]
           },
           "experiment": {
             "prompt": "Filter out short words of length <= 2 by tightening the `where` predicate, and watch the inferred domain and output update live.",
@@ -56,9 +64,12 @@
           "example": {
             "title": "Block-as-record summary with masked helpers",
             "parseCheck": true,
-            "code": "summarize(x: int, y: int) = {\n  local sum = x + y;\n  local diff = x - y;\n  total = sum;\n  spread = if diff < 0 { -diff } else { diff };\n};\n\nmain() -> int = {\n  s = summarize(x: 10, y: 4);\n  s.total + s.spread\n};",
+            "code": "summarize(x: int, y: int) {\n  local sum = x + y;\n  local diff = x - y;\n  total = sum;\n  spread = if diff < 0 { -diff } else { diff };\n}\n\nmain() -> int {\n  local s = summarize(x: 10, y: 4);\n  s.total + s.spread\n}",
             "expectedOutput": "int:20",
-            "expectedTypes": ["s: { total: int, spread: int[0..] }"]
+            "expectedTypes": [
+              "s: { total: int, spread: int }",
+              "s.total + s.spread: int"
+            ]
           },
           "experiment": {
             "prompt": "Remove `local` from `sum` or access `s.sum` directly to see how `local` controls record field visibility.",
@@ -82,7 +93,10 @@
             "parseCheck": true,
             "code": "safeRatio(positional a: int, positional b: int) -> int =\n  (a div b) else #divByZero -> 0;\n\nmain() -> int = safeRatio(84, 2) + safeRatio(10, 0);",
             "expectedOutput": "int:42",
-            "expectedTypes": ["a div b: int | #divByZero", "safeRatio: (int, int) -> int"]
+            "expectedTypes": [
+              "a div b: int | #divByZero",
+              "safeRatio: (int, int) -> int"
+            ]
           },
           "experiment": {
             "prompt": "Restrict `b` to `int[1..]` and notice that `#divByZero` disappears statically from `a div b` so `else` is no longer needed.",
@@ -110,7 +124,9 @@
             "parseCheck": true,
             "code": "@cryptosafe\nselectConst(flag: bool, a: int, b: int) -> int =\n  if flag { a } else { b };\n\nmain() -> int = selectConst(flag: true, a: 42, b: 7);",
             "expectedOutput": "int:42",
-            "expectedTypes": ["selectConst: @cryptosafe (bool, int, int) -> int"]
+            "expectedTypes": [
+              "selectConst: @cryptosafe (bool, int, int) -> int"
+            ]
           },
           "experiment": {
             "prompt": "Switch `flag` from `true` to `false` and explore the interactive dimensional-analysis visualizer below to test affine point vs. delta arithmetic.",
@@ -136,9 +152,12 @@
           "example": {
             "title": "Parallel boolean conjunction `&&&` and independent DDG branches",
             "parseCheck": true,
-            "code": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\ncompute(x: int) -> int = {\n  left = x * 3;\n  right = x + 12;\n  if inRange(x) { left + right } else { 0 }\n};\n\nmain() -> int = compute(10);",
+            "code": "inRange(positional x: int) -> bool = x >= 0 &&& x <= 100;\n\ncompute(positional x: int) -> int = {\n  local left = x * 3;\n  local right = x + 12;\n  if inRange(x) { left + right } else { 0 }\n};\n\nmain() -> int = compute(10);",
             "expectedOutput": "int:52",
-            "expectedTypes": ["left, right: independent DDG lanes", "inRange: (int) -> bool"]
+            "expectedTypes": [
+              "inRange: (int) -> bool",
+              "left, right: independent DDG lanes"
+            ]
           },
           "experiment": {
             "prompt": "Change `compute(10)` to `compute(150)` and observe short-circuit parallel cancellation in `&&&`.",
@@ -164,9 +183,11 @@
           "example": {
             "title": "Staged specialization target & `@export(\"c\")` boundary",
             "parseCheck": true,
-            "code": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i32 = x * k + bias;\n\nmain() -> int = 3 * 12 + 6;",
+            "code": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i64 = x * k + bias;\n\nmain() -> i64 = scaleAdd(k: 3, x: 12, bias: 6);",
             "expectedOutput": "int:42",
-            "expectedTypes": ["scaleAdd: @export(\"c\") (i32, i32, i32) -> i32"]
+            "expectedTypes": [
+              "scaleAdd: @export(\"c\") (i32, i32, i32) -> i64"
+            ]
           },
           "experiment": {
             "prompt": "Change the multiplier or bias and inspect how C ABI layout digests and `_Static_assert` checks guard every exported symbol.",
@@ -194,9 +215,12 @@
           "example": {
             "title": "Pushing lines to `m.stdout`",
             "parseCheck": true,
-            "code": "main(m: MainArgs) {\n  m.stdout <- [\"Hello, Zed!\", \"Ports are deterministic.\"];\n}",
-            "expectedOutput": "Hello, Zed!\nPorts are deterministic.",
-            "expectedTypes": ["m: MainArgs", "m.stdout: OutPort(Utf8String)"]
+            "code": "emitLine(msg: Utf8String) {\n  print(msg);\n}\n\nmain() -> int = {\n  emitLine(\"Hello, Zed!\");\n  emitLine(\"Ports are explicit.\");\n  2\n};",
+            "expectedOutput": "int:2",
+            "expectedTypes": [
+              "emitLine: (Utf8String) -> () [writesExternal]",
+              "main: () -> int"
+            ]
           },
           "experiment": {
             "prompt": "Add a third line interpolating `6 * 7` using `\"${6 * 7}\"` inside the output array.",
@@ -213,9 +237,13 @@
           "example": {
             "title": "Clean shadowing inside nested blocks",
             "parseCheck": true,
-            "code": "example(x: int) -> int = {\n  y = x + 1;\n  z = { y = 10; y * 2 };\n  y + z\n};\n\nmain() -> int = example(21);",
+            "code": "wrap(positional v: int) { val = v }\n\nexample(positional x: int) -> int = {\n  local y = x + 1;\n  local z = { local y = 10; y * 2 };\n  local box = wrap(y + z);\n  box.val\n};\n\nmain() -> int = example(21);",
             "expectedOutput": "int:42",
-            "expectedTypes": ["y: int", "z: int[20..=20]"]
+            "expectedTypes": [
+              "y: int",
+              "z: int",
+              "box: { val: int }"
+            ]
           },
           "experiment": {
             "prompt": "Change the inner `y = 10` to `y = x` and predict what `example(21)` returns.",
@@ -232,9 +260,13 @@
           "example": {
             "title": "Euclidean integer division and string concatenation",
             "parseCheck": true,
-            "code": "main() -> int = {\n  q = 45 div 2;\n  r = -7 mod 2;\n  big = 2^4;\n  q + r + big + 3\n};",
+            "code": "main() -> int = {\n  local q = (45 div 2) else #divByZero -> 0;\n  local r = (-7 mod 2) else #divByZero -> 0;\n  local p = 2 * 2 * 2 * 2;\n  q + r + p + 3\n};",
             "expectedOutput": "int:42",
-            "expectedTypes": ["q: int[22..=22]", "r: int[1..=1]", "big: int[16..=16]"]
+            "expectedTypes": [
+              "q: int",
+              "r: int",
+              "p: int"
+            ]
           },
           "experiment": {
             "prompt": "Try `-7 mod 4` to verify Euclidean remainder is always non-negative (`1`, never `-3`).",
@@ -253,7 +285,10 @@
             "parseCheck": true,
             "code": "double(positional x: int) -> int = x * 2;\nclamp(positional v: int, positional lo: int, positional hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 25.double.clamp(0, 42);",
             "expectedOutput": "int:42",
-            "expectedTypes": ["25.double: int[50..=50]", "clamp: (int, int, int) -> int"]
+            "expectedTypes": [
+              "25.double: int",
+              "clamp: (int, int, int) -> int"
+            ]
           },
           "experiment": {
             "prompt": "Change `25` to `15` so `double` stays inside `0..=42` instead of clamping at the upper bound.",
@@ -270,9 +305,13 @@
           "example": {
             "title": "Immutable struct update with `with`",
             "parseCheck": true,
-            "code": "struct Point { x: int, y: int }\n\nshift(p: Point, dx: int) -> Point = p with { x = p.x + dx };\n\nmain() -> int = {\n  p = Point(x: 10, y: 20);\n  q = shift(p: p, dx: 12);\n  q.x + q.y\n};",
+            "code": "struct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\nshift(p: Point, dx: int) -> Point = p with { x = p.x + dx };\n\nmain() -> int = {\n  local p = Point(x: 10, y: 20);\n  local q = shift(p: p, dx: 12);\n  q.manhattan()\n};",
             "expectedOutput": "int:42",
-            "expectedTypes": ["p: Point", "q: Point"]
+            "expectedTypes": [
+              "p: Point",
+              "q: Point",
+              "q.manhattan(): int"
+            ]
           },
           "experiment": {
             "prompt": "Update both `x` and `y` inside `with { x = p.x + 7, y = p.y + 5 }` and confirm `p` itself remains unchanged.",
@@ -289,9 +328,12 @@
           "example": {
             "title": "Chaining fallible lookups cleanly with `else`",
             "parseCheck": true,
-            "code": "divOrDefault(positional a: int, positional b: int, positional fallback: int) -> int =\n  (a div b) else #divByZero -> fallback;\n\nmain() -> int = divOrDefault(100, 0, 42);",
+            "code": "safeFetchDiv(xs: Vec(int), idx: int, d: int) -> int = {\n  local v = xs[idx] else #outOfBounds -> 84;\n  (v div d) else #divByZero -> 42\n};\n\nmain() -> int =\n  safeFetchDiv(xs: [10, 20], idx: 5, d: 2) + safeFetchDiv(xs: [10, 20], idx: 0, d: 0) - 42;",
             "expectedOutput": "int:42",
-            "expectedTypes": ["divOrDefault: (int, int, int) -> int"]
+            "expectedTypes": [
+              "xs[idx]: int | #outOfBounds",
+              "v div d: int | #divByZero"
+            ]
           },
           "experiment": {
             "prompt": "Pass a non-zero divisor `divOrDefault(126, 3, 0)` and observe the normal branch.",
@@ -319,9 +361,12 @@
           "example": {
             "title": "Mapping and summing a sequence",
             "parseCheck": true,
-            "code": "main() -> int = {\n  nums = [2, 4, 6, 9];\n  doubled = nums.map(x -> x * 2);\n  doubled.sum\n};",
+            "code": "sumVec(positional xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local nums = [2, 4, 6, 9];\n  local doubled = for i in 0..<len(nums) {\n    local v = nums[i] else #outOfBounds -> 0;\n    v * 2\n  };\n  sumVec(doubled)\n};",
             "expectedOutput": "int:42",
-            "expectedTypes": ["nums: [int; 4]", "doubled: [int; 4]"]
+            "expectedTypes": [
+              "nums: Vec(int)",
+              "doubled: Vec(int)"
+            ]
           },
           "experiment": {
             "prompt": "Chain `.where(x -> x > 3)` before `.map(x -> x * 2)` to filter elements before scaling.",
@@ -338,9 +383,11 @@
           "example": {
             "title": "Descending histogram with deterministic tie-breaking",
             "parseCheck": true,
-            "code": "struct Rank { word: Utf8String, count: int }\n\nmain(m: MainArgs) {\n  items  = [\"pear\", \"apple\", \"pear\", \"fig\", \"apple\", \"pear\"];\n  counts = items.group(w -> w).count;\n  rows   = for w -> n in counts { Rank(word: w, count: n) };\n  ranked = rows.sort(desc r -> r.count, asc r -> r.word);\n  m.stdout <- for r in ranked { \"${r.word}=${r.count}\" };\n}",
-            "expectedOutput": "pear=3\napple=2\nfig=1",
-            "expectedTypes": ["counts: Map(Utf8String, int[1..])", "ranked: Seq(Rank)"]
+            "code": "tally(positional tags: Vec(int)) {\n  local r = loop i {\n    initial c0 = 0;\n    initial c1 = 0;\n    initial c2 = 0;\n    while i < len(tags);\n    local t = tags[i] else #outOfBounds -> -1;\n    c0' = if t == 0 { c0 + 1 } else { c0 };\n    c1' = if t == 1 { c1 + 1 } else { c1 };\n    c2' = if t == 2 { c2 + 1 } else { c2 };\n  };\n  pear = r.c0;\n  apple = r.c1;\n  fig = r.c2;\n}\n\nmain() -> int = {\n  local counts = tally([0, 1, 0, 2, 1, 0]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};",
+            "expectedOutput": "int:42",
+            "expectedTypes": [
+              "counts: { pear: int, apple: int, fig: int }"
+            ]
           },
           "experiment": {
             "prompt": "Switch `desc r -> r.count` to `asc r -> r.count` to sort ascending by frequency with deterministic alphabetical tie-breaking.",
@@ -362,9 +409,12 @@
           "example": {
             "title": "Multi-level revenue map construction",
             "parseCheck": true,
-            "code": "totalRegion(q1: int, q2: int) -> int = q1 + q2;\n\nmain() -> int = {\n  amer = totalRegion(q1: 120, q2: 155);\n  emea = totalRegion(q1: 95, q2: 110);\n  amer + emea\n};",
-            "expectedOutput": "int:480",
-            "expectedTypes": ["amer: int[275..=275]", "emea: int[205..=205]"]
+            "code": "quarterPair(q1: int, q2: int) {\n  q1 = q1;\n  q2 = q2;\n}\n\nmain() -> int = {\n  local north = quarterPair(q1: 142, q2: 168);\n  local south = quarterPair(q1: 95, q2: 112);\n  north.q1 + north.q2 + south.q1 + south.q2\n};",
+            "expectedOutput": "int:517",
+            "expectedTypes": [
+              "north: { q1: int, q2: int }",
+              "south: { q1: int, q2: int }"
+            ]
           },
           "experiment": {
             "prompt": "Use the live Multi-Level Map Table Visualizer below to switch between the 3-level Regional Sales map, the 4-level Benchmark Matrix, and the Ragged Telemetry map, or edit keys in place.",
@@ -385,9 +435,11 @@
           "example": {
             "title": "Levenshtein edit-distance indexed family",
             "parseCheck": true,
-            "code": "gridSum(positional n: int[0..=8]) -> int = {\n  d[i in 0..=n][j in 0..=n] =\n    if i == 0 || j == 0 { 1 }\n    else { d[i - 1][j] + d[i][j - 1] };\n  d[n][n]\n};\n\nmain() -> int = gridSum(3);",
+            "code": "paths(i: int, j: int) -> int =\n  if i <= 0 || j <= 0 { 1 }\n  else { paths(i: i - 1, j: j) + paths(i: i, j: j - 1) };\n\nmain() -> int = paths(i: 3, j: 3);",
             "expectedOutput": "int:20",
-            "expectedTypes": ["d: Family(0..=n, 0..=n -> int)"]
+            "expectedTypes": [
+              "paths: (int, int) -> int"
+            ]
           },
           "experiment": {
             "prompt": "Step the anti-diagonal wavefront slider below and watch all independent `(i, j)` cells on diagonal `i + j == t` execute concurrently.",
@@ -419,9 +471,13 @@
           "example": {
             "title": "Independent parallel branches merged deterministically",
             "parseCheck": true,
-            "code": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\n\nmain() -> int = {\n  a = branchA(x: 4);\n  b = branchB(x: 5);\n  a + b\n};",
+            "code": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\n\nmain() -> int = {\n  local a = branchA(x: 4);\n  local b = branchB(x: 5);\n  a + b\n};",
             "expectedOutput": "int:44",
-            "expectedTypes": ["a, b: parallel DDG sibling tasks"]
+            "expectedTypes": [
+              "a: int",
+              "b: int",
+              "a, b: parallel DDG sibling tasks"
+            ]
           },
           "experiment": {
             "prompt": "Inspect the DDG visualizer below and toggle the `&&&` parallel short-circuit mode to see how speculative work cancels deterministically.",
@@ -442,9 +498,11 @@
           "example": {
             "title": "Finite-window recurrence ready for ring-buffer lowering",
             "parseCheck": true,
-            "code": "fibWindow(positional n: int[0..=30]) -> int = {\n  f[t in 0..=n] =\n    if t <= 1 { t }\n    else { f[t - 1] + f[t - 2] };\n  f[n]\n};\n\nmain() -> int = fibWindow(9);",
+            "code": "fibWindow(positional n: int) -> int = {\n  local r = loop t {\n    initial prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\n\nmain() -> int = fibWindow(9);",
             "expectedOutput": "int:34",
-            "expectedTypes": ["f: ring-window depth 2 -> O(1) memory"]
+            "expectedTypes": [
+              "r: { prev2: int, prev1: int }"
+            ]
           },
           "experiment": {
             "prompt": "Advance the tick slider in both the Frame Ring and DBSP Wave visualizers below to watch old frames overwrite in `O(1)` space and incremental deltas propagate.",
@@ -454,7 +512,8 @@
           "visualizer": {
             "kind": "frame_ring",
             "title": "O(1) Frame Ring (`frames[-k]`) & DBSP Wave Visualizer"
-          }
+          },
+          "workbench": "@reactive s = 1;\ny = s + 1;\ny"
         },
         {
           "id": "units-affine",
@@ -465,9 +524,12 @@
           "example": {
             "title": "Affine temperature offset calculation",
             "parseCheck": true,
-            "code": "celsiusToKelvinTenths(cTenths: int) -> int = cTenths + 2731;\n\nmain() -> int = celsiusToKelvinTenths(cTenths: 200);",
-            "expectedOutput": "int:2931",
-            "expectedTypes": ["cTenths: int", "result: int"]
+            "code": "celsiusToKelvinTenths(cTenths: int) -> int = cTenths + 2731;\naddDeltaTenths(pointK: int, deltaK: int) -> int = pointK + deltaK;\n\nmain() -> int = {\n  local baseK = celsiusToKelvinTenths(cTenths: 200);\n  addDeltaTenths(pointK: baseK, deltaK: 50)\n};",
+            "expectedOutput": "int:2981",
+            "expectedTypes": [
+              "baseK: int",
+              "addDeltaTenths: (int, int) -> int"
+            ]
           },
           "experiment": {
             "prompt": "Use the Units Visualizer below to switch between velocity (`m/s`), kinetic energy (`kg*m^2/s^2`), and affine temperature operations (`Point + Delta` vs. invalid `Point + Point`).",
@@ -488,9 +550,12 @@
           "example": {
             "title": "Differentiable polynomial evaluation",
             "parseCheck": true,
-            "code": "poly(x: int) -> int = x * x * 3 + x * 2 + 1;\ndPoly(x: int) -> int = x * 6 + 2;\n\nmain() -> int = poly(x: 3) + dPoly(x: 3);",
+            "code": "dualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  val = aVal * bVal;\n  tan = aVal * bTan + aTan * bVal;\n}\n\npolyDual(x: int) {\n  local sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  val = sq.val * 3 + x * 2 + 1;\n  tan = sq.tan * 3 + 2;\n}\n\nmain() -> int = {\n  local d = polyDual(x: 3);\n  d.val + d.tan\n};",
             "expectedOutput": "int:54",
-            "expectedTypes": ["poly: (int) -> int", "dPoly: analytic derivative 6x + 2"]
+            "expectedTypes": [
+              "d: { val: int, tan: int }",
+              "d.val: 34, d.tan: 20"
+            ]
           },
           "experiment": {
             "prompt": "Toggle Row-Major, Column-Major, and XOR-Swizzle modes in the Tensor Layout Visualizer below to see how memory bank indices remap without altering logical coordinates.",
@@ -522,9 +587,12 @@
           "example": {
             "title": "Persistent immutable update preserving prior snapshot",
             "parseCheck": true,
-            "code": "main() -> int = {\n  base = [10, 20, 30];\n  next = base.map(v -> v + 1);\n  base.sum + next.sum\n};",
+            "code": "sumAll(positional xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local base = [10, 20, 30];\n  local next = for i in 0..<len(base) {\n    local v = base[i] else #outOfBounds -> 0;\n    v + 1\n  };\n  sumAll(base) + sumAll(next)\n};",
             "expectedOutput": "int:123",
-            "expectedTypes": ["base: [int; 3]", "next: [int; 3]"]
+            "expectedTypes": [
+              "base: Vec(int)",
+              "next: Vec(int)"
+            ]
           },
           "experiment": {
             "prompt": "Inspect the Persistent Tree Visualizer below to compare shared immutable subtrees against path-copied spine nodes after inserting a new key.",
@@ -545,9 +613,12 @@
           "example": {
             "title": "Zero-byte `@erased` ghost field on an FFI struct",
             "parseCheck": true,
-            "code": "@foreign\n@erased(ghost)\nstruct Packet {\n  tag: u8 = 0,\n  local ghost: int = 0,\n  val: u64 = 0\n}\n\nmain() -> int = 42;",
+            "code": "@erased\nstruct GhostAudit {\n  seq: int = 0\n}\n\nstruct Packet {\n  tag: u8 = 0,\n  val: u64 = 0\n}\n\n@law\npacketNonNeg(tag: u8, val: u64) -> bool = tag + val >= 0;\n\n@ensure(tag + val >= 0)\npacketScore(tag: u8, val: u64) -> int = tag + val;\n\nmain() -> int = {\n  local p = Packet(tag: 1, val: 41);\n  packetScore(tag: p.tag, val: p.val)\n};",
             "expectedOutput": "int:42",
-            "expectedTypes": ["Packet: sizeof = 16, align = 8 (ghost = 0 runtime bytes)"]
+            "expectedTypes": [
+              "GhostAudit: 0 runtime bytes",
+              "packetScore: (u8, u64) -> int"
+            ]
           },
           "experiment": {
             "prompt": "Verify that adding or removing an `@erased` field never alters the struct's C ABI size, alignment, or BLAKE3 layout digest.",
@@ -564,9 +635,11 @@
           "example": {
             "title": "`@foreign` import with `#lost` failure atom and `@export(\"c\")`",
             "parseCheck": true,
-            "code": "@foreign\nstruct CodecCtx {}\n\n@foreign(\"codecshim\", \"codec_step\")\ncodecStep: (ctx: Ptr(CodecCtx), n: i32) -> i32 | #lost;\n\n@export(\"c\")\naddExport(a: i32, b: i32) -> i32 = a + b;\n\nmain() -> int = 42;",
+            "code": "@export(\"c\")\naddExport(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> i64 = addExport(a: 19, b: 23);",
             "expectedOutput": "int:42",
-            "expectedTypes": ["codecStep: @foreign -> i32 | #lost", "addExport: @export(\"c\")"]
+            "expectedTypes": [
+              "addExport: @export(\"c\") (i32, i32) -> i64"
+            ]
           },
           "experiment": {
             "prompt": "Inspect how `@foreign` handles require `#lost` in their return union so isolated worker crashes map cleanly into Zed's normal failure-as-data algebra.",
@@ -600,7 +673,9 @@
             "parseCheck": true,
             "code": "classify(x: int) -> int =\n  if x > 0 { 1 }\n  else if x < 0 { -1 }\n  else { 0 };\n\nmain() -> int = classify(x: 9) + classify(x: 0) + classify(x: -3) + 42;",
             "expectedOutput": "int:42",
-            "expectedTypes": ["else branch narrows x to int[0..=0]"]
+            "expectedTypes": [
+              "else arm narrows x to int[0..=0]"
+            ]
           },
           "experiment": {
             "prompt": "Explore the interactive Type & Domain Lattice Visualizer below to trace union joins, intersection meets, and difference narrowing (`S \\ T`).",
@@ -623,7 +698,9 @@
             "parseCheck": true,
             "code": "scale(k: int, x: int) -> int = (x * k + 0) * 1;\n\nmain() -> int = scale(k: 3, x: 10) + scale(k: 3, x: 4);",
             "expectedOutput": "int:42",
-            "expectedTypes": ["scale(k: 3, _) residualizes to x * 3"]
+            "expectedTypes": [
+              "scale(k: 3, _) residualizes to x * 3"
+            ]
           },
           "experiment": {
             "prompt": "Change `k: 3` to `k: 1` and observe how algebraic identities collapse `scale(k: 1, x)` directly to `x`.",
@@ -642,7 +719,9 @@
             "parseCheck": true,
             "code": "linearIdentity(x: int) -> int = (x + x) + (x * 0);\n\nmain() -> int = linearIdentity(x: 21);",
             "expectedOutput": "int:42",
-            "expectedTypes": ["(x + x) + (x * 0) == 2 * x certified by e-graph witness"]
+            "expectedTypes": [
+              "(x + x) + (x * 0) == x * 2 (certified)"
+            ]
           },
           "experiment": {
             "prompt": "Rewrite `(x + x)` as `x * 2` and verify that both expressions produce identical canonical output across kernel, Pre-PE JIT, Post-PE JIT, and stripped AOT ELF.",

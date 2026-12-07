@@ -105,6 +105,7 @@ local rp_b3_words(bs: Vec(int), start: int, count: int) -> Vec(int) = loop {
     wi' = wi + 1;
 }.out;
 
+// Computes official single-chunk or Merkle-tree BLAKE3-256 returning 8 little-endian `u32` words.
 rp_blake3_256(msg: Vec(int)) -> Vec(int) {
     local iv = rp_b3_iv();
     local total = msg.len;
@@ -207,6 +208,7 @@ local rp_match_at(buf: Vec(int), pos: int, end_p: int, pat: Vec(int)) -> bool {
     }
 }
 
+// Matches all 16 ASCII lowercase denylist substrings (`cranelift`, `emit_dwarf5`, `gimli*`, `zed_*`).
 local rp_is_denied_at(buf: Vec(int), pos: int, end_p: int) -> bool {
     local c0 = rp_lower(rp_get(buf, pos, 0));
     if c0 == 99 {
@@ -275,6 +277,7 @@ rp_check_symbols_clean(sym_off: Vec(int), sym_bytes: Vec(int)) -> int {
 //         -73 compiler symbol leakage (defined OR undefined), -74 non-reproducible mtime/uid/gid/perm,
 //         -75 zed.pins digest mismatch, -76 zed.release.json manifest BLAKE3 digest mismatch.
 
+// Validates ELF64 LE (`\x7fELF`, class=2, data=1, ver=1) or Mach-O 64 magic and zero RPATH tags.
 rp_verify_container_header(hdr: Vec(int), dyn_tags: Vec(int)) -> int {
     local is_elf64 = hdr.len >= 7 && rp_get(hdr, 0, 0) == 127 && rp_get(hdr, 1, 0) == 69
         && rp_get(hdr, 2, 0) == 76 && rp_get(hdr, 3, 0) == 70
@@ -298,6 +301,8 @@ rp_verify_container_header(hdr: Vec(int), dyn_tags: Vec(int)) -> int {
     }
 }
 
+// Full fail-closed release check: container, `< 1 MB`, 0 rpaths, clean symbols, reproducible
+// metadata (`mtime/uid/gid == 0`, mode `0755=493` or `0644=420`), `zed.pins`, and manifest BLAKE3.
 rp_verify_release_pkg(
     hdr_bytes: Vec(int), dyn_tags: Vec(int), rpath_count: int, binary_size: int,
     def_off: Vec(int), def_bytes: Vec(int), undef_off: Vec(int), undef_bytes: Vec(int),
@@ -352,7 +357,7 @@ local rp_o1_probe_manifest(
         }
     };
 
-// Returns 0 when confirmed clean (empty sentinel reached), -73 on denylist hit, -70 on probe overflow (fail-closed).
+// Returns `0` if clean (empty sentinel), `-73` on denylist hit, `-70` on probe overflow (fail-closed).
 local rp_o1_probe_deny(
     deny_keys: Vec(int), mask: int, slot0: int, key: int, step: int,
 ) -> int =
@@ -370,6 +375,7 @@ local rp_o1_probe_deny(
         }
     };
 
+// `O(1)` zero-allocation manifest digest lookup + symbol denylist check (max 8 linear probes).
 rp_o1_lookup_manifest_and_denylist(
     tbl_keys: Vec(int), tbl_vals: Vec(int), deny_keys: Vec(int),
     mask: int, manifest_key: int, sym_key: int,

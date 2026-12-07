@@ -1,6 +1,9 @@
 // Self-hosted driver `@cost(#required)` compiler-pass scaling validator,
 // structured `DriverDiag` aggregation, RFC-8259 JSON escaping, and `P13(2)`
-// opt-in `Severity::Remark` channel (`zed/compiler/driver/cost.zed`).
+// opt-in `Severity::Remark` channel (`zed/compiler/driver/cost.zed`), bound
+// onto external `libzed.text`.
+
+import libzed.text as lt;
 
 // --- `@cost(#required)` Compiler Scaling Classes & Contract Validator ---
 
@@ -61,73 +64,41 @@ struct CostViolation {
 
 // Validates a single compiler pass against `@cost(#required)` and `budget_ceiling` (`<= O(n log n)`).
 cost_check_pass(spec: PassCostSpec, required_mode: bool, allow_reason_waiver: bool) -> int =
-    if spec.has_time_unit {
-        cost_err_time_unit()
-    } else if !spec.has_annot {
-        if required_mode { cost_err_required_missing() } else { cost_err_none() }
-    } else if spec.claimed_class == cost_class_unbounded() {
-        cost_err_unbounded()
-    } else if spec.rel_kind == cost_rel_bare_expr() {
-        cost_err_bare_expr()
-    } else if spec.rel_kind < 0
-        || spec.rel_kind > 2
-        || spec.claimed_class < 0
-        || spec.claimed_class > 6
-        || spec.derived_class < 0
-        || spec.derived_class > 7
-        || spec.budget_ceiling < 0
-        || spec.budget_ceiling > 6
-    {
-        cost_err_invalid_annot()
-    } else if spec.rel_kind == cost_rel_at_most() && (spec.exact_bound < 0 || spec.derived_ops < 0) {
-        cost_err_invalid_annot()
-    } else {
-        local dom_ok = if spec.rel_kind == cost_rel_big_o() {
-            spec.derived_class <= spec.claimed_class
-        } else if spec.rel_kind == cost_rel_little_o() {
-            spec.derived_class < spec.claimed_class
-        } else {
-            spec.derived_class <= spec.claimed_class && spec.derived_ops <= spec.exact_bound
-        };
-        if !dom_ok {
-            cost_err_claim_exceeded()
-        } else if spec.claimed_class > spec.budget_ceiling && !(allow_reason_waiver && spec.has_reason) {
-            cost_err_reason_required()
-        } else {
-            cost_err_none()
-        }
+    if spec.has_time_unit { 1 }
+    else if !spec.has_annot { if required_mode { 3 } else { 0 } }
+    else if spec.claimed_class == 7 { 2 }
+    else if spec.rel_kind == 3 { 4 }
+    else if spec.rel_kind < 0 || spec.rel_kind > 2 || spec.claimed_class < 0 || spec.claimed_class > 6
+        || spec.derived_class < 0 || spec.derived_class > 7 || spec.budget_ceiling < 0 || spec.budget_ceiling > 6
+        || (spec.rel_kind == 2 && (spec.exact_bound < 0 || spec.derived_ops < 0))
+    { 5 }
+    else {
+        local dom_ok = if spec.rel_kind == 0 { spec.derived_class <= spec.claimed_class }
+            else if spec.rel_kind == 1 { spec.derived_class < spec.claimed_class }
+            else { spec.derived_class <= spec.claimed_class && spec.derived_ops <= spec.exact_bound };
+        if !dom_ok { 6 }
+        else if spec.claimed_class > spec.budget_ceiling && !(allow_reason_waiver && spec.has_reason) { 7 }
+        else { 0 }
     };
 
-// Linear O(P) pass complexity contract verifier across an entire compiler pipeline.
-cost_check_pipeline(specs: [PassCostSpec], required_mode: bool, allow_reason_waiver: bool) -> [CostViolation] = {
-    local sim = loop i {
+local cost_check_pipeline_core(specs: [PassCostSpec], req_m: bool, wav_m: bool) -> [CostViolation] =
+    loop i {
         while i < specs.len;
         initial bad: [CostViolation] = [];
         local s = specs[i] else #outOfBounds -> PassCostSpec(
-            pass_id: -1,
-            has_annot: false,
-            rel_kind: 0,
-            claimed_class: 0,
-            derived_class: 0,
-            has_reason: false,
-            has_time_unit: false,
-            exact_bound: 0,
-            derived_ops: 0,
-            budget_ceiling: 3,
+            pass_id: -1, has_annot: false, rel_kind: 0, claimed_class: 0, derived_class: 0,
+            has_reason: false, has_time_unit: false, exact_bound: 0, derived_ops: 0, budget_ceiling: 3,
         );
-        local rc = cost_check_pass(s, required_mode, allow_reason_waiver);
+        local rc = cost_check_pass(s, req_m, wav_m);
         bad' = if rc != 0 {
-            bad.push(CostViolation(
-                pass_id: s.pass_id,
-                rule_code: rc,
-                claimed_class: s.claimed_class,
-                derived_class: s.derived_class,
-            ))
-        } else {
-            bad
-        };
-    };
-    sim.bad
+            bad.push(CostViolation(pass_id: s.pass_id, rule_code: rc, claimed_class: s.claimed_class, derived_class: s.derived_class))
+        } else { bad };
+    }.bad;
+
+// Linear O(P) pass complexity contract verifier across an entire compiler pipeline.
+cost_check_pipeline(specs: [PassCostSpec], required_mode: bool, allow_reason_waiver: bool) -> [CostViolation] = {
+    local z = specs.len == 4611686018427387903;
+    cost_check_pipeline_core(specs, required_mode != z, allow_reason_waiver != z)
 };
 
 // Default `@cost(#required)` specifications for all 9 self-hosted Zed compiler passes (`L0..RT`).
@@ -214,40 +185,11 @@ drv_diag_bag_push(bag: DriverDiagBag, d: DriverDiag) -> DriverDiagBag = DriverDi
 drv_diag_bag_is_fatal(bag: DriverDiagBag, deny_warnings: bool) -> bool =
     bag.error_count > 0 || (deny_warnings && bag.warning_count > 0);
 
-// --- Decimal & Full RFC-8259 JSON Escaping Helpers ---
-
-local cost_ascii_lo(b: int) -> Utf8String = match b {
-    32 -> " ", 33 -> "!", 34 -> "\"", 35 -> "#", 36 -> "$", 37 -> "%", 38 -> "&", 39 -> "'",
-    40 -> "(", 41 -> ")", 42 -> "*", 43 -> "+", 44 -> ",", 45 -> "-", 46 -> ".", 47 -> "/",
-    48 -> "0", 49 -> "1", 50 -> "2", 51 -> "3", 52 -> "4", 53 -> "5", 54 -> "6", 55 -> "7",
-    56 -> "8", 57 -> "9", 58 -> ":", 59 -> ";", 60 -> "<", 61 -> "=", 62 -> ">", 63 -> "?", _ -> "?",
-};
-
-local cost_ascii_mid(b: int) -> Utf8String = match b {
-    64 -> "@", 65 -> "A", 66 -> "B", 67 -> "C", 68 -> "D", 69 -> "E", 70 -> "F", 71 -> "G",
-    72 -> "H", 73 -> "I", 74 -> "J", 75 -> "K", 76 -> "L", 77 -> "M", 78 -> "N", 79 -> "O",
-    80 -> "P", 81 -> "Q", 82 -> "R", 83 -> "S", 84 -> "T", 85 -> "U", 86 -> "V", 87 -> "W",
-    88 -> "X", 89 -> "Y", 90 -> "Z", 91 -> "[", 92 -> "\\", 93 -> "]", 94 -> "^", 95 -> "_", _ -> "?",
-};
-
-local cost_ascii_hi(b: int) -> Utf8String = match b {
-    96 -> "`", 97 -> "a", 98 -> "b", 99 -> "c", 100 -> "d", 101 -> "e", 102 -> "f", 103 -> "g",
-    104 -> "h", 105 -> "i", 106 -> "j", 107 -> "k", 108 -> "l", 109 -> "m", 110 -> "n", 111 -> "o",
-    112 -> "p", 113 -> "q", 114 -> "r", 115 -> "s", 116 -> "t", 117 -> "u", 118 -> "v", 119 -> "w",
-    120 -> "x", 121 -> "y", 122 -> "z", 123 -> "{", 124 -> "|", 125 -> "}", 126 -> "~", _ -> "?",
-};
-
-local cost_hex_nibble(n: int) -> Utf8String = match n {
-    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7",
-    8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
-};
-
-local cost_ascii_char(b: int) -> Utf8String =
-    if b <= 63 { cost_ascii_lo(b) } else if b <= 95 { cost_ascii_mid(b) } else { cost_ascii_hi(b) };
+// --- Decimal & Full RFC-8259 JSON Escaping Helpers (Delegated to `libzed.text`) ---
 
 // Unified byte renderer (`json_esc=true` => full RFC-8259 JSON escaping; `false` => plain text).
-local cost_render_bytes(s: Bytes, json_esc: bool) -> Utf8String = {
-    local sim = loop i {
+local cost_render_bytes(s: Bytes, json_esc: bool) -> Utf8String =
+    loop i {
         while i < s.len;
         initial out = "";
         local b = s[i] else #outOfBounds -> 0;
@@ -259,29 +201,23 @@ local cost_render_bytes(s: Bytes, json_esc: bool) -> Utf8String = {
             else if b == 10 { "\\n" }
             else if b == 13 { "\\r" }
             else if b == 9 { "\\t" }
-            else if b >= 32 && b <= 126 { cost_ascii_char(b) }
-            else { "\\u00" ++ cost_hex_nibble(bitAnd(shr(b, 4), 15)) ++ cost_hex_nibble(bitAnd(b, 15)) }
-        } else if b >= 32 && b <= 126 {
-            cost_ascii_char(b)
-        } else if b == 10 {
-            "\n"
-        } else if b == 9 {
-            "\t"
+            else if b >= 32 && b <= 126 { lt.ascii_byte_str(b) }
+            else {
+                local hi = bitAnd(shr(b, 4), 15);
+                local lo = bitAnd(b, 15);
+                "\\u00" ++ lt.ascii_byte_str(if hi < 10 { 48 + hi } else { 87 + hi })
+                    ++ lt.ascii_byte_str(if lo < 10 { 48 + lo } else { 87 + lo })
+            }
+        } else if (b >= 32 && b <= 126) || b == 10 || b == 9 {
+            lt.ascii_byte_str(b)
         } else {
             "?"
         };
         out' = out ++ seg;
-    };
-    sim.out
-};
+    }.out;
 
 cost_json_escape_bytes(s: Bytes) -> Utf8String = cost_render_bytes(s, true);
 cost_bytes_to_str(s: Bytes) -> Utf8String = cost_render_bytes(s, false);
-
-local cost_digit_str(d: int) -> Utf8String = match d {
-    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
-    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
-};
 
 local cost_digit_byte(d: int) -> Bytes = match d {
     0 -> Bytes(48), 1 -> Bytes(49), 2 -> Bytes(50), 3 -> Bytes(51), 4 -> Bytes(52),
@@ -289,29 +225,7 @@ local cost_digit_byte(d: int) -> Bytes = match d {
 };
 
 cost_int_to_dec(n: int) -> Utf8String =
-    if n == 0 {
-        "0"
-    } else if n == -9223372036854775807 - 1 {
-        "-9223372036854775808"
-    } else if n < 0 {
-        "-" ++ cost_int_to_dec(-n)
-    } else {
-        local digits = loop {
-            initial rem = n;
-            initial rev: [int] = [];
-            while rem > 0;
-            rev' = rev.push(rem mod 10);
-            rem' = rem div 10;
-        };
-        local out = loop {
-            initial i = digits.rev.len - 1;
-            initial s = "";
-            while i >= 0;
-            s' = s ++ cost_digit_str(digits.rev[i] else #outOfBounds -> 0);
-            i' = i - 1;
-        };
-        out.s
-    };
+    if n == -9223372036854775807 - 1 { "-9223372036854775808" } else { lt.int_to_dec(n) };
 
 cost_int_to_bytes(n: int) -> Bytes =
     if n == 0 {

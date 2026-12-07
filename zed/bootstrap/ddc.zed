@@ -8,6 +8,7 @@
 local ddc_g(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
 local ddc_gb(s: Bytes, i: int) -> int = s[i] else #outOfBounds -> 0;
 
+// True iff `s` is 64 lowercase ASCII hex bytes (`0-9a-f`).
 ddc_is_hex64(s: Bytes) -> bool =
     if s.len != 64 { false }
     else {
@@ -102,6 +103,7 @@ struct DdcTcbReport {
     scope: DdcTcbScope,
 }
 
+// Verifies 8-crate TCB scope, Lean trust=0 clean axioms, valid TraceOrderCert, and 0 waivers.
 local ddc_scope_proof_ok(s: DdcTcbScope) -> bool =
     s.tcb_crate_count == 8
         && s.lean_trust_level == 0
@@ -114,6 +116,7 @@ local ddc_scope_proof_ok(s: DdcTcbScope) -> bool =
         && ddc_is_hex64(s.trace_order_res_digest)
         && s.assumed_waivers == 0;
 
+// Verifies clean post-link ELF64 W^X audit (no RWX segments, non-writable `.text`, TCB checked).
 local ddc_scope_elf_ok(s: DdcTcbScope) -> bool =
     s.elf_audit_code == 0
         && s.pt_load_count > 0
@@ -121,6 +124,7 @@ local ddc_scope_elf_ok(s: DdcTcbScope) -> bool =
         && !s.text_writable
         && s.tcb_routines_verified > 0;
 
+// Verifies full 31/31 corpus parity (39 units) and valid 64-hex manifest digest.
 local ddc_scope_corpus_ok(s: DdcTcbScope) -> bool =
     s.corpus_total == 31
         && s.corpus_passed == 31
@@ -210,6 +214,7 @@ struct DdcDigestIndex {
     lens: [int],
 }
 
+// Populates a deterministic 4x64-bit SoA digest index of size `n` for `O(1)` lookup benchmarks.
 ddc_build_digest_index(n: int) -> DdcDigestIndex = {
     local sim = loop i {
         while i < n;
@@ -311,6 +316,7 @@ local ddc_render_scope_json(s: DdcTcbScope) -> Utf8String =
         ++ ",\"total_units\":" ++ ddc_int_to_dec(s.corpus_units)
         ++ ",\"manifest_digest\":\"" ++ ddc_json_escape_bytes(s.corpus_digest_hex) ++ "\"}}";
 
+// Serializes a `DdcTcbReport` into strict RFC-8259 `zed.tcb.ddc.v1` JSON with escaped digests.
 ddc_render_tcb_json(r: DdcTcbReport) -> Utf8String =
     "{\"schema\":\"zed.tcb.ddc.v1\",\"ok\":" ++ ddc_bool_str(r.ok)
         ++ ",\"error_code\":" ++ ddc_int_to_dec(r.error_code)

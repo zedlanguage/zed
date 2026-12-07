@@ -15,6 +15,7 @@ pub use crate::workspace_atomic::atomic_write_file;
 #[cfg(test)]
 pub(crate) use crate::workspace_atomic::create_unique_sibling_temp_with;
 use crate::workspace_diags::manifest_error_to_doc;
+use crate::workspace_ext::{LIBZED_PKG_NAME, prefix_external_manifest};
 use crate::{DriverError, io_err};
 
 /// Advisory exclusive file lock guard backed by a canonical-path-keyed lockfile
@@ -172,6 +173,7 @@ pub(crate) fn load_root_manifest(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn record_dependency_package(
     root_pkg: Option<&Path>,
     unit_pkg_root: &Path,
@@ -180,6 +182,28 @@ pub(crate) fn record_dependency_package(
     sources: &mut SourceMap,
     diagnostics: &mut DiagBag,
 ) -> Result<(), DriverError> {
+    record_dependency_package_with_ext(
+        root_pkg,
+        unit_pkg_root,
+        None,
+        dep_roots,
+        dep_manifests,
+        sources,
+        diagnostics,
+    )
+}
+
+pub(crate) fn record_dependency_package_with_ext(
+    root_pkg: Option<&Path>,
+    unit_pkg_root: &Path,
+    external_pkg_name: Option<&str>,
+    dep_roots: &mut BTreeMap<String, PathBuf>,
+    dep_manifests: &mut BTreeMap<PathBuf, PackageManifest>,
+    sources: &mut SourceMap,
+    diagnostics: &mut DiagBag,
+) -> Result<(), DriverError> {
+    let mut external_prefix: Option<&str> =
+        (external_pkg_name == Some(LIBZED_PKG_NAME)).then_some(LIBZED_PKG_NAME);
     if let Some(root) = root_pkg
         && let Ok(rel_pkg) = unit_pkg_root.strip_prefix(root)
     {
@@ -191,6 +215,11 @@ pub(crate) fn record_dependency_package(
         if !dep_key.is_empty() {
             dep_roots.insert(dep_key, unit_pkg_root.to_path_buf());
         }
+    } else if let Some(ext_name) = external_pkg_name
+        && !ext_name.is_empty()
+    {
+        dep_roots.insert(ext_name.to_owned(), unit_pkg_root.to_path_buf());
+        external_prefix = Some(ext_name);
     }
     if !dep_manifests.contains_key(unit_pkg_root) {
         let dep_mpath = unit_pkg_root.join("zed.manifest");
@@ -200,6 +229,10 @@ pub(crate) fn record_dependency_package(
             .map_err(io_err)?;
         match parse_manifest(dfid, &dsrc) {
             Ok(dm) => {
+                let dm = match external_prefix {
+                    Some(prefix) => prefix_external_manifest(prefix, dm),
+                    None => dm,
+                };
                 dep_manifests.insert(unit_pkg_root.to_path_buf(), dm);
             }
             Err(errs) => {

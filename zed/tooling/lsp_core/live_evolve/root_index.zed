@@ -1,0 +1,42 @@
+// CSR slot-to-roots inverted index builder (`zed/tooling/lsp_core/live_evolve/root_index.zed`).
+// Builds `off[0..=n_slots]` and `ids[0..root_count]` in O(R + S) via three-pass
+// iterative counting sort with zero recursion.
+
+struct LerRootIndex {
+    off: [int],
+    ids: [int],
+}
+
+local lri_get(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
+local lri_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+
+local lri_zeros(n: int) -> [int] = loop i { while i < n; initial v: [int] = []; v' = v.push(0); }.v;
+
+local lri_count(ps: [int], ns: int) -> [int] =
+    loop i {
+        while i < ps.len; initial c = lri_zeros(ns);
+        local sid = lri_get(ps, i, -1);
+        c' = if sid >= 0 && sid < ns { lri_set(c, sid, lri_get(c, sid, 0) + 1) } else { c };
+    }.c;
+
+local lri_prefix(counts: [int], ns: int) -> [int] =
+    loop s {
+        while s < ns; initial off: [int] = [0]; initial acc = 0;
+        local nxt = acc + lri_get(counts, s, 0);
+        off' = off.push(nxt); acc' = nxt;
+    }.off;
+
+local lri_place(ps: [int], ns: int, off: [int]) -> [int] =
+    loop i {
+        while i < ps.len; initial ids = lri_zeros(lri_get(off, ns, 0)); initial cur = off;
+        local sid = lri_get(ps, i, -1);
+        local pos = if sid >= 0 && sid < ns { lri_get(cur, sid, -1) } else { -1 };
+        ids' = if pos >= 0 { lri_set(ids, pos, i) } else { ids };
+        cur' = if pos >= 0 { lri_set(cur, sid, pos + 1) } else { cur };
+    }.ids;
+
+ler_build_root_index(producer_slot: [int], n_slots: int) -> LerRootIndex = {
+    local ns = if n_slots < 1 { 1 } else { n_slots };
+    local off = lri_prefix(lri_count(producer_slot, ns), ns);
+    LerRootIndex(off: off, ids: lri_place(producer_slot, ns, off))
+};

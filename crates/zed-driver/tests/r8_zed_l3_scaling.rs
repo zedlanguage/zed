@@ -15,6 +15,7 @@
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
@@ -22,6 +23,10 @@ use zed_benchkit::{
 };
 use zed_check::{check_module_source, elaborate_unit_checked};
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
+use zed_driver::{
+    DiagFormat, PackageConfig, link_workspace_to_source, load_workspace_from_file,
+    render_diagnostics,
+};
 use zed_intern::Interner;
 use zed_opt::{PipelineOptConfig, optimize_module};
 use zed_rt::{DEFAULT_STACK_LIMIT, RtContext};
@@ -41,8 +46,24 @@ fn read_l3_module(name: &str) -> Result<String, Box<dyn Error>> {
 }
 
 fn compile_opt_jit(src: &str) -> Result<JitModule, Box<dyn Error>> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("zed-r8-l3-sc-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    let entry = dir.join("entry.zed");
+    fs::write(&entry, src)?;
+    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        !ws.has_errors(),
+        "workspace load errors:\n{}",
+        render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
+    );
+    let linked = link_workspace_to_source(&ws);
     let mut interner = Interner::new();
-    let (parsed, resolved, typed) = check_module_source(FileId(0), src, &mut interner);
+    let (parsed, resolved, typed) = check_module_source(FileId(0), &linked, &mut interner);
     assert!(
         parsed.errors.is_empty(),
         "parse errors: {:?}",

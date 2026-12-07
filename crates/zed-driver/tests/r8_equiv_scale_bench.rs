@@ -214,7 +214,26 @@ fn compile_and_hash_checked_unit(
     } else {
         format!("{src}\nmain() -> int = 1;\n")
     };
-    let compiled = compile_source(label, &probe, CompileConfig::default())?;
+    let linked = if probe.contains("import libzed.") {
+        let dir = temp_dir(&format!("esb_u{unit_id}"))?;
+        fs::write(dir.0.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+        let entry = dir.0.join("entry.zed");
+        fs::write(&entry, &probe)?;
+        let ws = zed_driver::load_workspace_from_file(&entry, &PackageConfig::default())?;
+        assert!(
+            !ws.has_errors(),
+            "[{label}] workspace load failed:\n{}",
+            zed_driver::render_diagnostics(
+                ws.diagnostics.as_slice(),
+                &ws.sources,
+                DiagFormat::Plain
+            )
+        );
+        zed_driver::link_workspace_to_source(&ws)
+    } else {
+        probe
+    };
+    let compiled = compile_source(label, &linked, CompileConfig::default())?;
     assert!(
         !compiled.has_errors() && compiled.residual().is_some(),
         "[{label}] compile_source failed (errs={}):\n{}",

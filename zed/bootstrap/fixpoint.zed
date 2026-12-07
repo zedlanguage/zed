@@ -9,6 +9,7 @@
 local fp_g(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
 local fp_gb(s: Bytes, i: int) -> int = s[i] else #outOfBounds -> 0;
 
+// True iff `s` is 64 lowercase ASCII hex bytes (`0-9a-f`).
 fp_is_hex64(s: Bytes) -> bool =
     if s.len != 64 { false }
     else {
@@ -166,6 +167,7 @@ struct FixpointDigestIndex {
     lens: [int],
 }
 
+// Populates a deterministic 4x64-bit SoA digest index of size `n` for `O(1)` comparison benchmarks.
 fp_build_digest_index(n: int) -> FixpointDigestIndex = {
     local sim = loop i {
         while i < n;
@@ -234,6 +236,7 @@ fp_json_escape_bytes(s: Bytes) -> Utf8String = {
     sim.out
 };
 
+// Serializes a `FixpointReport` into strict RFC-8259 `zed.fixpoint.stage23.v1` JSON.
 fp_render_fixpoint_json(r: FixpointReport) -> Utf8String =
     "{\"schema\":\"zed.fixpoint.stage23.v1\",\"ok\":" ++ (if r.ok { "true" } else { "false" })
         ++ ",\"error_code\":" ++ fp_int_to_dec(r.error_code)

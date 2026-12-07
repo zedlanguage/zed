@@ -1,300 +1,65 @@
 // Self-hosted Layer-0 exact unbounded integer arithmetic, canonical rationals,
-// exact gcd/lcm/crt, interval & congruence helpers, and IEEE 754 totalOrder
-// (`zed/compiler/num.zed`).
-//
-// Builds directly atop embedded prelude `math.zed` (`gcd`, `lcm`, `clamp`,
-// `abs_diff`, `pow_int`, `sat_sub`) and `core.zed` (`Ordering`, `compare`).
+// exact gcd/lcm/crt, interval helpers, and IEEE 754 totalOrder (`zed/compiler/num.zed`),
+// bound directly onto external `libzed.num`.
+
+import libzed.num as ln;
+import libzed.num.{Bound, EgcdResult, IntInterval, Rat};
+
+CrtResult(rem: int, modulus: int) -> ln.CrtResult = ln.CrtResult(rem: rem, modulus: modulus);
 
 // --- Exact Unbounded Integer Division & Number Theory ---
 
-floor_div(a: int, b: int) -> int | #divByZero =
-    if b == 0 {
-        #divByZero
-    } else {
-        local q = a div b;
-        local rem = a - q * b;
-        if rem == 0 {
-            q
-        } else if (rem > 0) == (b > 0) {
-            q
-        } else {
-            q - 1
-        }
-    };
-
-ceil_div(a: int, b: int) -> int | #divByZero =
-    if b == 0 {
-        #divByZero
-    } else {
-        local q = a div b;
-        local rem = a - q * b;
-        if rem == 0 {
-            q
-        } else if (rem > 0) == (b > 0) {
-            q + 1
-        } else {
-            q
-        }
-    };
-
-rem_euclid(a: int, m: int) -> int | #divByZero =
-    if m <= 0 {
-        #divByZero
-    } else {
-        local q = floor_div(a, m) else #divByZero -> 0;
-        a - q * m
-    };
-
-// Extended Euclidean algorithm result: `a * x + b * y == g` with `g >= 0`.
-struct EgcdResult {
-    g: int,
-    x: int,
-    y: int,
-}
-
-// Strictly iterative extended GCD in O(log min(|a|, |b|)).
-egcd(a: int, b: int) -> EgcdResult = {
-    local st = loop {
-        initial old_r = a;
-        initial r = b;
-        initial old_s = 1;
-        initial s = 0;
-        initial old_t = 0;
-        initial t = 1;
-        while r != 0;
-        local q = (old_r div r) else #divByZero -> 0;
-        old_r' = r;
-        r' = old_r - q * r;
-        old_s' = s;
-        s' = old_s - q * s;
-        old_t' = t;
-        t' = old_t - q * t;
-    };
-    if st.old_r < 0 {
-        EgcdResult(g: -st.old_r, x: -st.old_s, y: -st.old_t)
-    } else {
-        EgcdResult(g: st.old_r, x: st.old_s, y: st.old_t)
-    }
-};
-
-// Canonical non-negative greatest common divisor and least common multiple.
+floor_div(a: int, b: int) -> int | #divByZero = ln.floor_div(a, b);
+ceil_div(a: int, b: int) -> int | #divByZero = ln.ceil_div(a, b);
+rem_euclid(a: int, m: int) -> int | #divByZero = ln.rem_euclid(a, m);
+egcd(a: int, b: int) -> EgcdResult = ln.egcd(a, b);
 gcd_canon(a: int, b: int) -> int = gcd(a, b);
 lcm_canon(a: int, b: int) -> int = lcm(a, b);
-
-// Modular multiplicative inverse `x in 0..<m` satisfying `(a * x) mod m == 1`.
-mod_inv(a: int, m: int) -> int | #noInverse =
-    if m <= 0 {
-        #noInverse
-    } else {
-        local res = egcd(a, m);
-        if res.g != 1 {
-            #noInverse
-        } else {
-            rem_euclid(res.x, m) else #divByZero -> #noInverse
-        }
-    };
-
-// Refusal-safe Chinese Remainder Theorem solution: `x == rem (mod modulus)`.
-struct CrtResult {
-    rem: int,
-    modulus: int,
-}
-
-// Solves `x == r1 (mod m1)` and `x == r2 (mod m2)` for `m1, m2 > 0`, returning
-// `#incompatibleModuli` whenever `(r2 - r1) mod gcd(m1, m2) != 0`.
-crt(r1: int, m1: int, r2: int, m2: int) -> CrtResult | #incompatibleModuli =
-    if m1 <= 0 || m2 <= 0 {
-        #incompatibleModuli
-    } else {
-        local e = egcd(m1, m2);
-        local diff = r2 - r1;
-        local rem_check = (diff mod e.g) else #divByZero -> 1;
-        if rem_check != 0 {
-            #incompatibleModuli
-        } else {
-            local m2_red = (m2 div e.g) else #divByZero -> 1;
-            local k_raw = ((diff div e.g) else #divByZero -> 0) * e.x;
-            local k = rem_euclid(k_raw, m2_red) else #divByZero -> 0;
-            local lcm_m = m1 * m2_red;
-            local x = rem_euclid(r1 + m1 * k, lcm_m) else #divByZero -> 0;
-            CrtResult(rem: x, modulus: lcm_m)
-        }
-    };
-
-// Iterative binary modular exponentiation `(base^exp) mod modulus` in O(log exp).
+mod_inv(a: int, m: int) -> int | #noInverse = ln.mod_inv(a, m);
+crt(r1: int, m1: int, r2: int, m2: int) -> ln.CrtResult | #incompatibleModuli =
+    ln.crt(r1, m1, r2, m2);
 pow_mod(base: int, exp: int, modulus: int) -> int | #divByZero | #negativeExponent =
-    if modulus <= 0 {
-        #divByZero
-    } else if exp < 0 {
-        #negativeExponent
-    } else if modulus == 1 {
-        0
-    } else {
-        local b0 = rem_euclid(base, modulus) else #divByZero -> 0;
-        loop {
-            initial b = b0;
-            initial e = exp;
-            initial acc = 1;
-            while e > 0;
-            acc' = if (e mod 2) != 0 {
-                rem_euclid(acc * b, modulus) else #divByZero -> 0
-            } else {
-                acc
-            };
-            b' = rem_euclid(b * b, modulus) else #divByZero -> 0;
-            e' = e div 2;
-        }.acc
-    };
+    ln.pow_mod(base, exp, modulus);
 
-// --- Exact Canonical Rationals (`den > 0`, `gcd(|num|, den) == 1`) ---
+// --- Exact Canonical Rationals ---
 
-struct Rat {
-    local _norm: #canonicalRat = #canonicalRat,
-    num: int,
-    den: int,
-}
+rat_from_int(n: int) -> Rat = ln.rat_from_int(n);
+rat_zero() -> Rat = ln.rat_from_int(0);
+rat_one() -> Rat = ln.rat_from_int(1);
+rat_new(num: int, den: int) -> Rat | #divByZero = ln.rat_new(num, den);
+rat_neg(a: Rat) -> Rat = ln.rat_neg(a);
+rat_abs(a: Rat) -> Rat = ln.rat_abs(a);
+rat_eq(a: Rat, b: Rat) -> bool = ln.rat_eq(a, b);
+rat_cmp(a: Rat, b: Rat) -> Ordering = ln.rat_cmp(a, b);
+rat_min(a: Rat, b: Rat) -> Rat = if is_gt(ln.rat_cmp(a, b)) { b } else { a };
+rat_max(a: Rat, b: Rat) -> Rat = if is_lt(ln.rat_cmp(a, b)) { b } else { a };
+rat_add(a: Rat, b: Rat) -> Rat = ln.rat_add(a, b);
+rat_sub(a: Rat, b: Rat) -> Rat = ln.rat_sub(a, b);
+rat_mul(a: Rat, b: Rat) -> Rat = ln.rat_mul(a, b);
+rat_div(a: Rat, b: Rat) -> Rat | #divByZero = ln.rat_div(a, b);
+rat_inv(a: Rat) -> Rat | #divByZero = ln.rat_div(ln.rat_from_int(1), a);
 
-rat_from_int(n: int) -> Rat = Rat(num: n, den: 1);
-rat_zero() -> Rat = Rat(num: 0, den: 1);
-rat_one() -> Rat = Rat(num: 1, den: 1);
+// --- Exact Integer Intervals ---
 
-rat_new(num: int, den: int) -> Rat | #divByZero =
-    if den == 0 {
-        #divByZero
-    } else if num == 0 {
-        Rat(num: 0, den: 1)
-    } else {
-        local n = if den < 0 { -num } else { num };
-        local d = if den < 0 { -den } else { den };
-        local g = gcd(n, d);
-        local rn = (n div g) else #divByZero -> n;
-        local rd = (d div g) else #divByZero -> d;
-        Rat(num: rn, den: rd)
-    };
-
-rat_neg(a: Rat) -> Rat = Rat(num: -a.num, den: a.den);
-rat_abs(a: Rat) -> Rat = Rat(num: abs(a.num), den: a.den);
-rat_eq(a: Rat, b: Rat) -> bool = a.num == b.num && a.den == b.den;
-rat_cmp(a: Rat, b: Rat) -> Ordering = compare(a.num * b.den, b.num * a.den);
-
-rat_min(a: Rat, b: Rat) -> Rat = if is_gt(rat_cmp(a, b)) { b } else { a };
-rat_max(a: Rat, b: Rat) -> Rat = if is_lt(rat_cmp(a, b)) { b } else { a };
-
-rat_add(a: Rat, b: Rat) -> Rat =
-    rat_new(a.num * b.den + b.num * a.den, a.den * b.den) else #divByZero -> rat_zero();
-
-rat_sub(a: Rat, b: Rat) -> Rat =
-    rat_new(a.num * b.den - b.num * a.den, a.den * b.den) else #divByZero -> rat_zero();
-
-rat_mul(a: Rat, b: Rat) -> Rat =
-    rat_new(a.num * b.num, a.den * b.den) else #divByZero -> rat_zero();
-
-rat_div(a: Rat, b: Rat) -> Rat | #divByZero =
-    if b.num == 0 {
-        #divByZero
-    } else {
-        rat_new(a.num * b.den, a.den * b.num)
-    };
-
-rat_inv(a: Rat) -> Rat | #divByZero = rat_div(rat_one(), a);
-
-// --- Exact Integer Interval & Congruence Helpers ---
-
-type Bound = #negInf | #finite(v: int) | #posInf;
-
-local bound_min(a: Bound, b: Bound) -> Bound = match a {
-    #negInf -> #negInf,
-    #posInf -> b,
-    #finite(va) -> match b {
-        #negInf -> #negInf,
-        #posInf -> #finite(v: va),
-        #finite(vb) -> #finite(v: min(va, vb)),
-    },
-};
-
-local bound_max(a: Bound, b: Bound) -> Bound = match a {
-    #posInf -> #posInf,
-    #negInf -> b,
-    #finite(va) -> match b {
-        #posInf -> #posInf,
-        #negInf -> #finite(v: va),
-        #finite(vb) -> #finite(v: max(va, vb)),
-    },
-};
-
-local bound_le(a: Bound, b: Bound) -> bool = match a {
-    #negInf -> true,
-    #posInf -> match b { #posInf -> true, _ -> false },
-    #finite(va) -> match b {
-        #negInf -> false,
-        #posInf -> true,
-        #finite(vb) -> va <= vb,
-    },
-};
-
-struct IntInterval {
-    lo: Bound,
-    hi: Bound,
-}
-
-iv_empty() -> IntInterval = IntInterval(lo: #finite(v: 1), hi: #finite(v: 0));
-iv_range(lo: int, hi: int) -> IntInterval = IntInterval(lo: #finite(v: lo), hi: #finite(v: hi));
-iv_is_empty(iv: IntInterval) -> bool = !bound_le(iv.lo, iv.hi);
-
-iv_contains(iv: IntInterval, x: int) -> bool =
-    !iv_is_empty(iv) && bound_le(iv.lo, #finite(v: x)) && bound_le(#finite(v: x), iv.hi);
-
-iv_join(a: IntInterval, b: IntInterval) -> IntInterval =
-    if iv_is_empty(a) {
-        b
-    } else if iv_is_empty(b) {
-        a
-    } else {
-        IntInterval(lo: bound_min(a.lo, b.lo), hi: bound_max(a.hi, b.hi))
-    };
-
-iv_meet(a: IntInterval, b: IntInterval) -> IntInterval =
-    if iv_is_empty(a) || iv_is_empty(b) {
-        iv_empty()
-    } else {
-        IntInterval(lo: bound_max(a.lo, b.lo), hi: bound_min(a.hi, b.hi))
-    };
+iv_empty() -> IntInterval = ln.iv_empty();
+iv_range(lo: int, hi: int) -> IntInterval = ln.iv_range(lo, hi);
+iv_is_empty(iv: IntInterval) -> bool = ln.iv_is_empty(iv);
+iv_contains(iv: IntInterval, x: int) -> bool = ln.iv_contains(iv, x);
+iv_join(a: IntInterval, b: IntInterval) -> IntInterval = ln.iv_join(a, b);
+iv_meet(a: IntInterval, b: IntInterval) -> IntInterval = ln.iv_meet(a, b);
 
 // --- IEEE 754 Canonical totalOrder Helpers ---
 
-f64_is_nan(x: f64) -> bool = x != x;
+f64_is_nan(x: f64) -> bool = ln.f64_is_nan(x);
 f64_is_pos_inf(x: f64) -> bool = x == (1.0 / 0.0);
 f64_is_neg_inf(x: f64) -> bool = x == (-1.0 / 0.0);
-f64_is_inf(x: f64) -> bool = f64_is_pos_inf(x) || f64_is_neg_inf(x);
+f64_is_inf(x: f64) -> bool = ln.f64_is_inf(x);
 f64_is_neg_zero(x: f64) -> bool = x == 0.0 && (1.0 / x) < 0.0;
-
-// Canonical IEEE 754 total order:
-// `-inf < negative < -0.0 < +0.0 < positive < +inf < NaN`.
-f64_total_cmp(a: f64, b: f64) -> Ordering =
-    if f64_is_nan(a) {
-        if f64_is_nan(b) { #eq } else { #gt }
-    } else if f64_is_nan(b) {
-        #lt
-    } else if a == 0.0 && b == 0.0 {
-        local na = f64_is_neg_zero(a);
-        local nb = f64_is_neg_zero(b);
-        if na == nb {
-            #eq
-        } else if na {
-            #lt
-        } else {
-            #gt
-        }
-    } else {
-        compare(a, b)
-    };
-
-f64_total_eq(a: f64, b: f64) -> bool = is_eq(f64_total_cmp(a, b));
-f64_total_min(a: f64, b: f64) -> f64 = if is_gt(f64_total_cmp(a, b)) { b } else { a };
-f64_total_max(a: f64, b: f64) -> f64 = if is_lt(f64_total_cmp(a, b)) { b } else { a };
-
-f64_approx_eq(a: f64, b: f64, eps: f64) -> bool =
-    !f64_is_nan(a) && !f64_is_nan(b) && abs_diff(a, b) <= eps;
+f64_total_cmp(a: f64, b: f64) -> Ordering = ln.f64_total_cmp(a, b);
+f64_total_eq(a: f64, b: f64) -> bool = is_eq(ln.f64_total_cmp(a, b));
+f64_total_min(a: f64, b: f64) -> f64 = if is_gt(ln.f64_total_cmp(a, b)) { b } else { a };
+f64_total_max(a: f64, b: f64) -> f64 = if is_lt(ln.f64_total_cmp(a, b)) { b } else { a };
+f64_approx_eq(a: f64, b: f64, eps: f64) -> bool = ln.f64_approx_eq(a, b, eps);
 
 // Exact binary `int -> f64` conversion for `|n| <= 2^53` in O(log |n|).
 int_to_f64(n: int) -> f64 =

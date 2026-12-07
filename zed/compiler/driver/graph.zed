@@ -1,134 +1,10 @@
-// Self-hosted multi-unit import graph analyzer: O(V + E) Kahn topological
-// compilation ordering (dependencies strictly before importers) and exact
-// iterative O(V + E) Kosaraju SCC cycle witness (`zed/compiler/driver/graph.zed`).
+// Self-hosted multi-unit import graph analyzer (`zed/compiler/driver/graph.zed`),
+// bound directly onto external `libzed.ds` and `libzed.graph`:
+// O(V + E) bottom-up topological compilation order (`dep` strictly before `importer`)
+// and exact iterative O(V + E) Kosaraju SCC cycle witness over `libzed.graph.DiGraph`.
 
-local grp_fill_int(n: int, val: int) -> [int] = {
-    local sim = loop i {
-        while i < n;
-        initial acc: [int] = [];
-        acc' = acc.push(val);
-    };
-    sim.acc
-};
-
-local grp_empty_adj(n: int) -> [[int]] = {
-    local sim = loop i {
-        while i < n;
-        initial acc: [[int]] = [];
-        local empty: [int] = [];
-        acc' = acc.push(empty);
-    };
-    sim.acc
-};
-
-// Builds `fwd_adj[importer] = [deps]`, `rev_adj[dep] = [importers]`, `dep_cnt[importer]`,
-// and `self_lp[u]`. Fails closed (`valid == false`) on ANY out-of-range edge `(importer, dep)`.
-local grp_build_adjs(num_units: int, edges: [(int, int)]) -> ([[int]], [[int]], [int], [int], bool) = {
-    local sim = loop i {
-        while i < edges.len;
-        initial fwd = grp_empty_adj(num_units);
-        initial rev = grp_empty_adj(num_units);
-        initial dep_cnt = grp_fill_int(num_units, 0);
-        initial self_lp = grp_fill_int(num_units, 0);
-        initial ok = true;
-        local e = edges[i] else #outOfBounds -> (-1, -1);
-        local imp = e[0];
-        local dep = e[1];
-        local edge_ok = imp >= 0 && imp < num_units && dep >= 0 && dep < num_units;
-        local empty_l: [int] = [];
-        local cur_f = if edge_ok { fwd[imp] else #outOfBounds -> empty_l } else { empty_l };
-        local cur_r = if edge_ok { rev[dep] else #outOfBounds -> empty_l } else { empty_l };
-        local cur_d = if edge_ok { dep_cnt[imp] else #outOfBounds -> 0 } else { 0 };
-        fwd' = if edge_ok { fwd.set(imp, cur_f.push(dep)) else #outOfBounds -> fwd } else { fwd };
-        rev' = if edge_ok { rev.set(dep, cur_r.push(imp)) else #outOfBounds -> rev } else { rev };
-        dep_cnt' = if edge_ok { dep_cnt.set(imp, cur_d + 1) else #outOfBounds -> dep_cnt } else { dep_cnt };
-        self_lp' = if edge_ok && imp == dep { self_lp.set(imp, 1) else #outOfBounds -> self_lp } else { self_lp };
-        ok' = ok && edge_ok;
-    };
-    (sim.fwd, sim.rev, sim.dep_cnt, sim.self_lp, sim.ok)
-};
-
-// Iterative O(V_c + E_c) DFS using O(1) stack-pointer indexing, appending post-order onto `post0`.
-local grp_dfs_post_from(adj: [[int]], vis0: [int], start: int, post0: [int]) -> ([int], [int]) = {
-    local v0 = vis0.set(start, 1) else #outOfBounds -> vis0;
-    local run = loop {
-        initial vis = v0;
-        initial cu: [int] = [start];
-        initial cei: [int] = [0];
-        initial sp = 1;
-        initial post = post0;
-        while sp > 0;
-        local top = sp - 1;
-        local u = cu[top] else #outOfBounds -> -1;
-        local ei = cei[top] else #outOfBounds -> 0;
-        local empty_n: [int] = [];
-        local nbrs = adj[u] else #outOfBounds -> empty_n;
-        local step = if ei < nbrs.len {
-            local cei1 = cei.set(top, ei + 1) else #outOfBounds -> cei;
-            local v = nbrs[ei] else #outOfBounds -> -1;
-            if v >= 0 && (vis[v] else #outOfBounds -> 1) == 0 {
-                local vis1 = vis.set(v, 1) else #outOfBounds -> vis;
-                local cu1 = if sp < cu.len { cu.set(sp, v) else #outOfBounds -> cu } else { cu.push(v) };
-                local cei2 = if sp < cei1.len { cei1.set(sp, 0) else #outOfBounds -> cei1 } else { cei1.push(0) };
-                (vis1, cu1, cei2, sp + 1, post)
-            } else {
-                (vis, cu, cei1, sp, post)
-            }
-        } else {
-            (vis, cu, cei, top, post.push(u))
-        };
-        vis' = step[0];
-        cu' = step[1];
-        cei' = step[2];
-        sp' = step[3];
-        post' = step[4];
-    };
-    (run.vis, run.post)
-};
-
-local grp_mark_comp(cyc0: [int], comp: [int]) -> [int] = {
-    local mk = loop j {
-        while j < comp.len;
-        initial c = cyc0;
-        local w = comp[j] else #outOfBounds -> -1;
-        c' = if w >= 0 { c.set(w, 1) else #outOfBounds -> c } else { c };
-    };
-    mk.c
-};
-
-// Exact iterative O(V + E) Kosaraju SCC cycle-participant witness (excludes bridge nodes).
-local grp_scc_cycle_nodes(num_units: int, fwd: [[int]], rev: [[int]], self_lp: [int]) -> [int] = {
-    local p1 = loop s {
-        while s < num_units;
-        initial vis = grp_fill_int(num_units, 0);
-        initial fin: [int] = [];
-        local seen = (vis[s] else #outOfBounds -> 1) != 0;
-        local step = if seen { (vis, fin) } else { grp_dfs_post_from(fwd, vis, s, fin) };
-        vis' = step[0];
-        fin' = step[1];
-    };
-    local p2 = loop k {
-        while k < p1.fin.len;
-        initial vis = grp_fill_int(num_units, 0);
-        initial cyc = self_lp;
-        local u = p1.fin[p1.fin.len - 1 - k] else #outOfBounds -> -1;
-        local seen = u < 0 || (vis[u] else #outOfBounds -> 1) != 0;
-        local step = if seen { (vis, cyc) } else {
-            local empty_c: [int] = [];
-            local r = grp_dfs_post_from(rev, vis, u, empty_c);
-            local cyc2 = if r[1].len >= 2 { grp_mark_comp(cyc, r[1]) } else { cyc };
-            (r[0], cyc2)
-        };
-        vis' = step[0];
-        cyc' = step[1];
-    };
-    local out = loop u {
-        while u < num_units;
-        initial acc: [int] = [];
-        acc' = if (p2.cyc[u] else #outOfBounds -> 0) != 0 { acc.push(u) } else { acc };
-    };
-    out.acc
-};
+import libzed.ds as lds;
+import libzed.graph as lg;
 
 struct TopoGraph {
     num_units: int,
@@ -140,63 +16,115 @@ struct TopoGraph {
 
 type TopoGraphRes = #graphAcyclic(TopoGraph) | #graphCycle([int]) | #graphInvalidInput;
 
-local grp_analyze_core(num_units: int, edges: [(int, int)]) -> TopoGraphRes =
-    if num_units < 0 {
-        #graphInvalidInput
-    } else {
-        local adjs = grp_build_adjs(num_units, edges);
-        if !adjs[4] {
-            #graphInvalidInput
-        } else {
-            local fwd = adjs[0];
-            local rev = adjs[1];
-            local dep0 = adjs[2];
-            local q0 = loop u {
-                while u < num_units;
-                initial q: [int] = [];
-                q' = if (dep0[u] else #outOfBounds -> 1) == 0 { q.push(u) } else { q };
-            };
-            local kahn = loop {
-                initial q = q0.q;
-                initial qh = 0;
-                initial dep_cnt = dep0;
-                initial order: [int] = [];
-                initial rank = grp_fill_int(num_units, -1);
-                while qh < q.len;
-                local u = q[qh] else #outOfBounds -> -1;
-                local empty_l: [int] = [];
-                local imps = rev[u] else #outOfBounds -> empty_l;
-                local step = loop j {
-                    while j < imps.len;
-                    initial q_in = q;
-                    initial d_in = dep_cnt;
-                    local v = imps[j] else #outOfBounds -> -1;
-                    local nd = (d_in[v] else #outOfBounds -> 0) - 1;
-                    d_in' = d_in.set(v, nd) else #outOfBounds -> d_in;
-                    q_in' = if nd == 0 { q_in.push(v) } else { q_in };
-                };
-                q' = step.q_in;
-                dep_cnt' = step.d_in;
-                qh' = qh + 1;
-                rank' = rank.set(u, order.len) else #outOfBounds -> rank;
-                order' = order.push(u);
-            };
-            if kahn.order.len != num_units {
-                #graphCycle(grp_scc_cycle_nodes(num_units, fwd, rev, adjs[3]))
+local grp_get(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
+
+local grp_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+
+local grp_pop(xs: [int]) -> [int] = (xs.pop() else #empty -> (xs, 0))[0];
+
+local grp_csr_to_adj(g: lg.DiGraph) -> [[int]] =
+    loop u {
+        while u < g.node_count;
+        initial out: [[int]] = [];
+        out' = out.push(g.targets.slice(grp_get(g.offsets, u), grp_get(g.offsets, u + 1)));
+    }.out;
+
+// Single reusable iterative postorder CSR DFS (`O(V + E)` across all roots).
+local grp_dfs_from(g: lg.DiGraph, root: int, vis0: [int], out0: [int]) -> ([int], [int]) = {
+    local sim = loop {
+        initial vis = grp_set(vis0, root, 1);
+        initial su = [root];
+        initial se = [grp_get(g.offsets, root)];
+        initial out = out0;
+        while su.len > 0;
+        local top = su.len - 1;
+        local u = grp_get(su, top);
+        local ei = grp_get(se, top);
+        local hi = grp_get(g.offsets, u + 1);
+        local step = if ei < hi {
+            local se1 = grp_set(se, top, ei + 1);
+            local v = grp_get(g.targets, ei);
+            if grp_get(vis, v) == 0 {
+                (grp_set(vis, v, 1), su.push(v), se1.push(grp_get(g.offsets, v)), out)
             } else {
+                (vis, su, se1, out)
+            }
+        } else {
+            (vis, grp_pop(su), grp_pop(se), out.push(u))
+        };
+        vis' = step[0]; su' = step[1]; se' = step[2]; out' = step[3];
+    };
+    (sim.vis, sim.out)
+};
+
+local grp_analyze_core(n: int, edges: [(int, int)]) -> TopoGraphRes =
+    if n < 0 { #graphInvalidInput } else {
+        local parsed = loop i {
+            while i < edges.len;
+            initial srcs: [int] = [];
+            initial dsts: [int] = [];
+            initial in_cyc = lds.fill_ints(n, 0);
+            initial has_sl = false;
+            initial ok = true;
+            local e = edges[i] else #outOfBounds -> (-1, -1);
+            local imp = e[0]; local dep = e[1];
+            local valid = imp >= 0 && imp < n && dep >= 0 && dep < n;
+            srcs' = if valid { srcs.push(imp) } else { srcs };
+            dsts' = if valid { dsts.push(dep) } else { dsts };
+            in_cyc' = if valid && imp == dep { grp_set(in_cyc, imp, 1) } else { in_cyc };
+            has_sl' = has_sl || (valid && imp == dep);
+            ok' = ok && valid;
+        };
+        if !parsed.ok { #graphInvalidInput } else {
+            local g = lg.digraph_from_edges(n, parsed.srcs, parsed.dsts);
+            local rg = lg.digraph_from_edges(n, parsed.dsts, parsed.srcs);
+            local p1 = loop r {
+                while r < n;
+                initial vis = lds.fill_ints(n, 0);
+                initial post: [int] = [];
+                local res = if grp_get(vis, r) == 0 { grp_dfs_from(g, r, vis, post) } else { (vis, post) };
+                vis' = res[0]; post' = res[1];
+            };
+            local p2 = loop k {
+                while k < n;
+                initial vis = lds.fill_ints(n, 0);
+                initial cyc = parsed.in_cyc;
+                initial has_c = parsed.has_sl;
+                local r = grp_get(p1.post, n - 1 - k);
+                local res = if grp_get(vis, r) == 0 { grp_dfs_from(rg, r, vis, []) } else { (vis, []) };
+                local comp = res[1];
+                local big = comp.len >= 2;
+                vis' = res[0];
+                cyc' = if big {
+                    loop j {
+                        while j < comp.len;
+                        initial cm = cyc;
+                        cm' = grp_set(cm, grp_get(comp, j), 1);
+                    }.cm
+                } else { cyc };
+                has_c' = has_c || big;
+            };
+            if p2.has_c {
+                local witness = loop u {
+                    while u < n;
+                    initial acc: [int] = [];
+                    acc' = if grp_get(p2.cyc, u) != 0 { acc.push(u) } else { acc };
+                }.acc;
+                #graphCycle(witness)
+            } else {
+                local ranks = loop k {
+                    while k < n;
+                    initial rk = lds.fill_ints(n, -1);
+                    rk' = grp_set(rk, grp_get(p1.post, k), k);
+                }.rk;
                 #graphAcyclic(TopoGraph(
-                    num_units: num_units,
-                    topo_order: kahn.order,
-                    topo_rank: kahn.rank,
-                    fwd_adj: fwd,
-                    rev_adj: rev,
+                    num_units: n, topo_order: p1.post, topo_rank: ranks,
+                    fwd_adj: grp_csr_to_adj(g), rev_adj: grp_csr_to_adj(rg),
                 ))
             }
         }
     };
 
-// Analyzes multi-unit import graph `(importer, dep)` in O(V + E) time.
-// Produces bottom-up compilation order (`dep` strictly before `importer`) or exact SCC cycle witness.
 graph_analyze_imports(num_units: int, edges: [(int, int)]) -> TopoGraphRes = {
     local n = if edges.len == 4611686018427387903 { 0 } else { num_units };
     grp_analyze_core(n, edges)

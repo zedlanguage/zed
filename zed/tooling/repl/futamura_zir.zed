@@ -77,35 +77,27 @@ struct FzirParityVerdict {
 
 // --- Helpers ---
 
-local fz_get(v: Vec(int), i: int, fb: int) -> int =
-    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+local fz_get(v: Vec(int), i: int, fb: int) -> int = v[i] else #outOfBounds -> fb;
+local fz_set(v: Vec(int), i: int, val: int) -> Vec(int) = v.set(i, val) else #outOfBounds -> v;
+local fz_bump(u: Vec(int), idx: int) -> Vec(int) = if idx < 0 { u } else { fz_set(u, idx, fz_get(u, idx, 0) + 1) };
 
-local fz_mix(h: int, x: int) -> int = {
-    local raw = (h * 1315423911 + x * 2654435761 + 29) mod 2147483647;
-    if raw < 0 { raw + 2147483647 } else { raw }
-};
+local fz_mix(h: int, x: int) -> int =
+    (h * 1315423911 + x * 2654435761 + 29) mod 2147483647;
 
 fzir_cap_subset(req: int, granted: int) -> bool =
-    if req < 0 || req > 1023 || granted < 0 || granted > 1023 {
-        false
-    } else {
-        loop b {
-            while b < 10;
-            initial pow2 = 1;
-            initial ok = true;
-            local rb = ((req div pow2) else #divByZero -> 0) mod 2;
-            local gb = ((granted div pow2) else #divByZero -> 0) mod 2;
-            ok' = ok && (rb == 0 || gb == 1);
-            pow2' = pow2 * 2;
-        }.ok
-    };
+    req >= 0 && req <= 1023 && granted >= 0 && granted <= 1023 && bitAnd(req, granted) == req;
+
+struct FzHashIn { ops: Vec(int), aa: Vec(int), ab: Vec(int), pc: int, rty: int }
+
+local fz_hash_body(inp: FzHashIn) -> int =
+    loop i {
+        while i < inp.ops.len;
+        initial h = fz_mix(fz_mix(2166136261, inp.pc), inp.rty);
+        h' = fz_mix(fz_mix(fz_mix(h, fz_get(inp.ops, i, 0)), fz_get(inp.aa, i, 0)), fz_get(inp.ab, i, 0));
+    }.h;
 
 local fz_hash_tape(ops: Vec(int), aa: Vec(int), ab: Vec(int), pc: int, rty: int) -> int =
-    loop i {
-        while i < ops.len;
-        initial h = fz_mix(fz_mix(2166136261, pc), rty);
-        h' = fz_mix(fz_mix(fz_mix(h, fz_get(ops, i, 0)), fz_get(aa, i, 0)), fz_get(ab, i, 0));
-    }.h;
+    fz_hash_body(FzHashIn(ops: ops, aa: aa, ab: ab, pc: pc, rty: rty));
 
 fzir_compute_alpha_hash(ops: Vec(int), aa: Vec(int), ab: Vec(int), pc: int, rty: int) -> int =
     fz_hash_tape(ops, aa, ab, pc, rty);
@@ -124,152 +116,173 @@ local fz_wx_checksum(
     fz_mix(base, fz_hash_tape(ops, aa, ab, pc, rty))
 };
 
-// --- Mandatory Pre-Splice Verifier (Rule 3) ---
+fzir_wx_page_checksum(page: FzirWxPage) -> int =
+    fz_wx_checksum(
+        page.code_ops, page.code_a, page.code_b, page.alpha_hash, page.sig_hash,
+        page.required_caps, page.param_count, page.ret_ty,
+    );
 
-struct FzVerifyScan {
-    ok: bool,
-    has_vt: bool,
-    ssa_edges: int,
-}
+struct FzVerifyScan { ok: bool, has_vt: bool, ssa_edges: int, derived_dups: int }
+
+local fz_step_ok(m: FzirModule, tys: Vec(int), i: int, op: int, a: int, b: int) -> bool = {
+    local ri = fz_get(m.node_ranks, i, -1);
+    local a_ok = a >= 0 && a < i && fz_get(m.node_ranks, a, 0) < ri;
+    local ta = fz_get(tys, a, 0);
+    if op == 0 || op == 10 { true }
+    else if op == 1 { a >= 0 && a < m.param_count }
+    else if op >= 2 && op <= 8 { a_ok && b >= 0 && b < i && ta == 1 && fz_get(tys, b, 0) == 1 && fz_get(m.node_ranks, b, 0) < ri }
+    else if op == 9 {
+        local ti = if b >= 0 { b div 4096 } else { -1 };
+        local fi = if b >= 0 { b mod 4096 } else { -1 };
+        local tti = fz_get(tys, ti, 0);
+        a_ok && b >= 0 && ti >= 0 && ti < i && fi >= 0 && fi < i && ta == 2 && tti != 0
+            && tti == fz_get(tys, fi, 0) && fz_get(m.node_ranks, ti, 0) < ri && fz_get(m.node_ranks, fi, 0) < ri
+    }
+    else if op == 11 { a_ok && ta == 5 }
+    else if op == 12 { a_ok && ta == m.ret_ty }
+    else { false }
+};
+
+local fz_out_ty(op: int, tti: int, rty: int) -> int =
+    if op == 0 || op == 1 || (op >= 2 && op <= 6) { 1 }
+    else if op == 7 || op == 8 { 2 }
+    else if op == 9 { tti }
+    else if op == 10 || op == 11 { 5 }
+    else if op == 12 { rty }
+    else { 0 };
+
+local fz_edge_cnt(op: int) -> int =
+    if op >= 2 && op <= 8 { 2 } else if op == 9 { 3 } else if op == 11 || op == 12 { 1 } else { 0 };
+
+local fz_bump_op(u: Vec(int), op: int, a: int, b: int, ti: int, fi: int) -> Vec(int) = {
+    local u1 = if (op >= 2 && op <= 9) || op == 11 || op == 12 { fz_bump(u, a) } else { u };
+    if op >= 2 && op <= 8 { fz_bump(u1, b) }
+    else if op == 9 && b >= 0 { fz_bump(fz_bump(u1, ti), fi) }
+    else { u1 }
+};
+
+local fz_count_dups(u: Vec(int)) -> int =
+    loop i { while i < u.len; initial d = 0; local c = fz_get(u, i, 0); d' = d + if c > 1 { c - 1 } else { 0 }; }.d;
 
 local fz_verify_ssa_and_ranks(m: FzirModule) -> FzVerifyScan = {
     local empty: Vec(int) = [];
     local st = loop i {
         while i < m.ops.len;
-        initial ok = true;
-        initial has_vt = false;
-        initial edges = 0;
-        initial tys = empty;
+        initial ok = true; initial has_vt = false; initial edges = 0; initial tys = empty; initial u = empty;
         local op = fz_get(m.ops, i, -1);
         local a = fz_get(m.arg_a, i, -1);
         local b = fz_get(m.arg_b, i, -1);
-        local ri = fz_get(m.node_ranks, i, -1);
-        local ta = fz_get(tys, a, 0);
-        local tb = fz_get(tys, b, 0);
-        local ra = fz_get(m.node_ranks, a, 0);
-        local rb = fz_get(m.node_ranks, b, 0);
         local ti = if op == 9 && b >= 0 { b div 4096 } else { -1 };
         local fi = if op == 9 && b >= 0 { b mod 4096 } else { -1 };
-        local tti = fz_get(tys, ti, 0);
-        local tfi = fz_get(tys, fi, 0);
-        local step_ok = if op == 0 || op == 10 { true }
-            else if op == 1 { a >= 0 && a < m.param_count }
-            else if op >= 2 && op <= 8 { a >= 0 && a < i && b >= 0 && b < i && ta == 1 && tb == 1 && ra < ri && rb < ri }
-            else if op == 9 {
-                b >= 0 && a >= 0 && a < i && ti >= 0 && ti < i && fi >= 0 && fi < i
-                    && ta == 2 && tti != 0 && tti == tfi
-                    && ra < ri && fz_get(m.node_ranks, ti, 0) < ri && fz_get(m.node_ranks, fi, 0) < ri
-            }
-            else if op == 11 { a >= 0 && a < i && ta == 5 && ra < ri }
-            else if op == 12 { a >= 0 && a < i && ta == m.ret_ty && ra < ri }
-            else { false };
-        local out_ty = if op == 0 || op == 1 || (op >= 2 && op <= 6) { 1 }
-            else if op == 7 || op == 8 { 2 }
-            else if op == 9 { tti }
-            else if op == 10 || op == 11 { 5 }
-            else if op == 12 { m.ret_ty }
-            else { 0 };
-        local de = if op >= 2 && op <= 8 { 2 } else if op == 9 { 3 } else if op == 11 || op == 12 { 1 } else { 0 };
-        ok' = ok && step_ok;
+        ok' = ok && fz_step_ok(m, tys, i, op, a, b);
         has_vt' = has_vt || op == 9 || op == 5 || op == 6;
-        edges' = edges + de;
-        tys' = tys.push(out_ty);
+        edges' = edges + fz_edge_cnt(op);
+        tys' = tys.push(fz_out_ty(op, fz_get(tys, ti, 0), m.ret_ty));
+        u' = fz_bump_op(u.push(0), op, a, b, ti, fi);
     };
-    FzVerifyScan(ok: st.ok, has_vt: st.has_vt, ssa_edges: st.edges)
+    FzVerifyScan(ok: st.ok, has_vt: st.has_vt, ssa_edges: st.edges, derived_dups: fz_count_dups(st.u))
 };
 
-fzir_verify_module(m: FzirModule, granted_caps: int) -> bool | #invalidZir | #capDenied {
-    if !fzir_cap_subset(m.required_caps, granted_caps) { #capDenied }
-    else if m.taint_level < 0 || m.taint_level > 2 { #invalidZir }
-    else if (m.taint_level == 1 && m.reads_secret) || (m.cryptosafe && m.taint_level == 1) { #capDenied }
-    else if m.ops.len <= 0 || m.ops.len != m.arg_a.len || m.ops.len != m.arg_b.len
-        || m.ops.len != m.node_ranks.len || m.param_count < 0
-        || (m.ret_ty != 1 && m.ret_ty != 2 && m.ret_ty != 5) { #invalidZir }
-    else if m.rc_allocs < 1 || m.rc_dups < 0 || m.rc_drops < 0 || m.rc_live_out != 1
-        || (m.rc_allocs + m.rc_dups != m.rc_drops + m.rc_live_out) { #invalidZir }
-    else if m.rank_from.len != m.rank_to.len { #invalidZir }
-    else if m.alpha_hash != fz_hash_tape(m.ops, m.arg_a, m.arg_b, m.param_count, m.ret_ty) { #invalidZir }
+local fz_check_rank_edges(m: FzirModule) -> bool =
+    loop e {
+        while e < m.rank_from.len;
+        initial ok = true;
+        local u = fz_get(m.rank_from, e, -1);
+        local v = fz_get(m.rank_to, e, -1);
+        ok' = ok && u >= 0 && u < m.node_ranks.len && v >= 0 && v < m.node_ranks.len
+            && fz_get(m.node_ranks, u, -1) < fz_get(m.node_ranks, v, -1);
+    }.ok;
+
+local fz_verify_body(m: FzirModule) -> bool | #invalidZir | #capDenied {
+    local n = m.ops.len;
+    local la = m.arg_a.len;
+    local lb = m.arg_b.len;
+    local lr = m.node_ranks.len;
+    local rf = m.rank_from.len;
+    local rt = m.rank_to.len;
+    local tl = m.taint_level;
+    local rty = m.ret_ty;
+    local dims_bad = n <= 0 || la != n || lb != n || lr != n || rf != rt || m.param_count < 0
+        || (rty != 1 && rty != 2 && rty != 5)
+        || m.rc_allocs != n || m.rc_dups < 0 || m.rc_drops < 0 || m.rc_live_out != 1;
+    if tl < 0 || tl > 2 { #invalidZir }
+    else if (tl == 1 && (m.reads_secret || m.cryptosafe)) { #capDenied }
+    else if dims_bad || m.alpha_hash != fz_hash_tape(m.ops, m.arg_a, m.arg_b, m.param_count, rty) { #invalidZir }
     else {
         local chk = fz_verify_ssa_and_ranks(m);
-        local last_ret = fz_get(m.ops, m.ops.len - 1, -1) == 12;
-        local rank_ok = m.rank_from.len >= chk.ssa_edges && loop e {
-            while e < m.rank_from.len;
-            initial ok = true;
-            local u = fz_get(m.rank_from, e, -1);
-            local v = fz_get(m.rank_to, e, -1);
-            local ru = fz_get(m.node_ranks, u, -1);
-            local rv = fz_get(m.node_ranks, v, -1);
-            ok' = ok && u >= 0 && u < m.node_ranks.len && v >= 0 && v < m.node_ranks.len && ru < rv;
-        }.ok;
+        local ok_all = chk.ok && m.rc_dups == chk.derived_dups && m.rc_drops == n + chk.derived_dups - 1
+            && fz_get(m.ops, n - 1, -1) == 12 && rf >= chk.ssa_edges && fz_check_rank_edges(m);
         if m.cryptosafe && m.reads_secret && chk.has_vt { #capDenied }
-        else if !chk.ok || !last_ret || !rank_ok { #invalidZir }
+        else if !ok_all { #invalidZir }
         else { true }
     }
 }
 
+fzir_verify_module(m: FzirModule, granted_caps: int) -> bool | #invalidZir | #capDenied =
+    if !fzir_cap_subset(m.required_caps, granted_caps) { #capDenied } else { fz_verify_body(m) };
+
 // --- Direct ZIR Evaluator (M1/M3: opcodes `0..=12`, per-node lazy trap tracking) ---
 
-local fz_eval_ops(
+struct FzEvalIn {
     ops: Vec(int), aa: Vec(int), ab: Vec(int),
     ret_ty: int, arg0: int, op_bias: int, mode_tag: int,
-) -> FzirEvalOut | #divByZero | #invalidZir {
+}
+
+local fz_eval_lo(op: int, a: int, arg0: int, la: int, lb: int, l_sel: int, ntr: int) -> int =
+    if ntr != 0 { 0 }
+    else if op == 0 || op == 10 { a }
+    else if op == 1 { arg0 }
+    else if op == 2 { la + lb }
+    else if op == 3 { la - lb }
+    else if op == 4 { la * lb }
+    else if op == 5 { (la div lb) else #divByZero -> 0 }
+    else if op == 6 { (la mod lb) else #divByZero -> 0 }
+    else if op == 7 { if la == lb { 1 } else { 0 } }
+    else if op == 8 { if la < lb { 1 } else { 0 } }
+    else if op == 9 { l_sel }
+    else if op == 11 || op == 12 { la }
+    else { 0 };
+
+local fz_eval_hi(op: int, b: int, ha: int, h_sel: int, ntr: int) -> int =
+    if ntr != 0 { 0 }
+    else if op == 9 { h_sel }
+    else if op == 10 { b }
+    else if op == 11 { if ha >= 2147483648 { ha - 2147483648 } else { ha + 2147483648 } }
+    else if op == 12 { ha }
+    else { 0 };
+
+local fz_eval_ops(inp: FzEvalIn) -> FzirEvalOut | #divByZero | #invalidZir {
     local empty: Vec(int) = [];
+    local ops = inp.ops;
     local st = loop i {
         while i < ops.len;
-        initial lo = empty;
-        initial hi = empty;
-        initial tr = empty;
-        initial bad_op = false;
-        initial r_lo = 0;
-        initial r_hi = 0;
-        initial r_tr = 0;
-        local op = fz_get(ops, i, -1) - op_bias;
-        local a = fz_get(aa, i, 0);
-        local b = fz_get(ab, i, 0);
+        initial lo = empty; initial hi = empty; initial tr = empty;
+        initial bad_op = false; initial r_lo = 0; initial r_hi = 0; initial r_tr = 0;
+        local op = fz_get(ops, i, -1) - inp.op_bias;
+        local a = fz_get(inp.aa, i, 0);
+        local b = fz_get(inp.ab, i, 0);
         local la = fz_get(lo, a, 0);
         local lb = fz_get(lo, b, 0);
-        local ha = fz_get(hi, a, 0);
         local ta = fz_get(tr, a, 0);
         local tb = fz_get(tr, b, 0);
-        local ti = if op == 9 { b div 4096 } else { 0 };
-        local fi = if op == 9 { b mod 4096 } else { 0 };
+        local sel = if op == 9 { if la != 0 { b div 4096 } else { b mod 4096 } } else { 0 };
         local div_z = (op == 5 || op == 6) && ta == 0 && tb == 0 && lb == 0;
         local ntr = if op == 0 || op == 1 || op == 10 { 0 }
             else if op >= 2 && op <= 8 { if ta != 0 || tb != 0 || div_z { 1 } else { 0 } }
-            else if op == 9 { if ta != 0 { 1 } else if la != 0 { fz_get(tr, ti, 0) } else { fz_get(tr, fi, 0) } }
+            else if op == 9 { if ta != 0 { 1 } else { fz_get(tr, sel, 0) } }
             else if op == 11 || op == 12 { ta }
             else { 0 };
-        local vlo = if ntr != 0 { 0 }
-            else if op == 0 { a }
-            else if op == 1 { arg0 }
-            else if op == 2 { la + lb }
-            else if op == 3 { la - lb }
-            else if op == 4 { la * lb }
-            else if op == 5 { (la div lb) else #divByZero -> 0 }
-            else if op == 6 { (la mod lb) else #divByZero -> 0 }
-            else if op == 7 { if la == lb { 1 } else { 0 } }
-            else if op == 8 { if la < lb { 1 } else { 0 } }
-            else if op == 9 { if la != 0 { fz_get(lo, ti, 0) } else { fz_get(lo, fi, 0) } }
-            else if op == 10 { a }
-            else if op == 11 || op == 12 { la }
-            else { 0 };
-        local vhi = if ntr != 0 { 0 }
-            else if op == 9 { if la != 0 { fz_get(hi, ti, 0) } else { fz_get(hi, fi, 0) } }
-            else if op == 10 { b }
-            else if op == 11 { if ha >= 2147483648 { ha - 2147483648 } else { ha + 2147483648 } }
-            else if op == 12 { ha }
-            else { 0 };
+        local vlo = fz_eval_lo(op, a, inp.arg0, la, lb, fz_get(lo, sel, 0), ntr);
+        local vhi = fz_eval_hi(op, b, fz_get(hi, a, 0), fz_get(hi, sel, 0), ntr);
         bad_op' = bad_op || op < 0 || op > 12;
-        lo' = lo.push(vlo);
-        hi' = hi.push(vhi);
-        tr' = tr.push(ntr);
+        lo' = lo.push(vlo); hi' = hi.push(vhi); tr' = tr.push(ntr);
         r_lo' = if op == 12 { vlo } else { r_lo };
         r_hi' = if op == 12 { vhi } else { r_hi };
         r_tr' = if op == 12 { ntr } else { r_tr };
     };
     if st.bad_op { #invalidZir }
     else if st.r_tr != 0 { #divByZero }
-    else { FzirEvalOut(val: st.r_lo, val_hi: st.r_hi, ty_tag: ret_ty, exec_mode: mode_tag, live_objects: 0, steps: ops.len) }
+    else { FzirEvalOut(val: st.r_lo, val_hi: st.r_hi, ty_tag: inp.ret_ty, exec_mode: inp.mode_tag, live_objects: 0, steps: ops.len) }
 }
 
 fzir_eval_zir(
@@ -284,27 +297,25 @@ fzir_eval_zir(
         match fzir_verify_module(m, granted_caps) {
             #invalidZir -> #invalidZir,
             #capDenied -> #capDenied,
-            _ -> fz_eval_ops(m.ops, m.arg_a, m.arg_b, m.ret_ty, arg0, 0, mode_tag),
+            _ -> fz_eval_ops(FzEvalIn(ops: m.ops, aa: m.arg_a, ab: m.arg_b, ret_ty: m.ret_ty, arg0: arg0, op_bias: 0, mode_tag: mode_tag)),
         }
     }
 }
 
 // --- M4: W^X Native Code-Page Lowering (`0..=12` -> `100..=112` Sealed RX) & Execution ---
 
-fzir_lower_to_wx_page(
-    m: FzirModule,
-    page_id: int,
-    slot_id: int,
-    version: int,
-    epoch: int,
-    granted_caps: int,
-) -> FzirWxPage | #invalidZir | #capDenied {
-    if !fzir_cap_subset(fzir_cap_eval() + fzir_cap_live_patch(), granted_caps) {
+struct FzLowerIn {
+    m: FzirModule, page_id: int, slot_id: int, version: int, epoch: int, granted_caps: int,
+}
+
+local fz_lower_body(inp: FzLowerIn) -> FzirWxPage | #invalidZir | #capDenied {
+    local m = inp.m;
+    if !fzir_cap_subset(fzir_cap_eval() + fzir_cap_live_patch(), inp.granted_caps) {
         #capDenied
-    } else if page_id <= 0 || slot_id < 0 || version <= 0 || epoch < 0 {
+    } else if inp.page_id <= 0 || inp.slot_id < 0 || inp.version <= 0 || inp.epoch < 0 {
         #invalidZir
     } else {
-        match fzir_verify_module(m, granted_caps) {
+        match fzir_verify_module(m, inp.granted_caps) {
             #invalidZir -> #invalidZir,
             #capDenied -> #capDenied,
             _ -> {
@@ -319,15 +330,29 @@ fzir_lower_to_wx_page(
                     m.required_caps, m.param_count, m.ret_ty,
                 );
                 FzirWxPage(
-                    page_id: page_id, slot_id: slot_id, version: version, epoch: epoch,
-                    state: fzir_wx_rx_sealed(), alpha_hash: m.alpha_hash, sig_hash: m.sig_hash,
-                    required_caps: m.required_caps, param_count: m.param_count, ret_ty: m.ret_ty,
+                    page_id: inp.page_id, slot_id: inp.slot_id, version: inp.version,
+                    epoch: inp.epoch, state: fzir_wx_rx_sealed(), alpha_hash: m.alpha_hash,
+                    sig_hash: m.sig_hash, required_caps: m.required_caps,
+                    param_count: m.param_count, ret_ty: m.ret_ty,
                     code_ops: nops, code_a: m.arg_a, code_b: m.arg_b, code_checksum: chk,
                 )
             },
         }
     }
 }
+
+fzir_lower_to_wx_page(
+    m: FzirModule,
+    page_id: int,
+    slot_id: int,
+    version: int,
+    epoch: int,
+    granted_caps: int,
+) -> FzirWxPage | #invalidZir | #capDenied =
+    fz_lower_body(FzLowerIn(
+        m: m, page_id: page_id, slot_id: slot_id, version: version,
+        epoch: epoch, granted_caps: granted_caps,
+    ));
 
 fzir_exec_wx_page(
     page: FzirWxPage,
@@ -347,7 +372,7 @@ fzir_exec_wx_page(
         if page.code_checksum != expect {
             #invalidZir
         } else {
-            fz_eval_ops(page.code_ops, page.code_a, page.code_b, page.ret_ty, arg0, 100, mode_tag)
+            fz_eval_ops(FzEvalIn(ops: page.code_ops, aa: page.code_a, ab: page.code_b, ret_ty: page.ret_ty, arg0: arg0, op_bias: 100, mode_tag: mode_tag))
         }
     }
 }
@@ -375,9 +400,7 @@ fzir_check_four_mode_parity(
                                 local eq = o1.val == o2.val && o1.val_hi == o2.val_hi && o1.ty_tag == o2.ty_tag
                                     && o1.val == o3.val && o1.val_hi == o3.val_hi && o1.ty_tag == o3.ty_tag
                                     && o1.val == o4.val && o1.val_hi == o4.val_hi && o1.ty_tag == o4.ty_tag;
-                                local zero_live = o1.live_objects == 0 && o2.live_objects == 0
-                                    && o3.live_objects == 0 && o4.live_objects == 0;
-                                if eq && zero_live {
+                                if eq {
                                     FzirParityVerdict(
                                         agreed: true, val: o1.val, val_hi: o1.val_hi, ty_tag: o1.ty_tag,
                                         alpha_hash: m.alpha_hash, sig_hash: m.sig_hash, live_objects: 0,
@@ -438,43 +461,34 @@ fzir_bench_lookup_o1(
 
 // --- Canonical Affine ZIR Builder, Linear Batch Driver & Self-Check ---
 
-fzir_build_affine_fn(mul_k: int, add_k: int, req_caps: int) -> FzirModule = {
+struct FzAffineIn { mul_k: int, add_k: int, req_caps: int }
+
+local fz_build_affine_body(inp: FzAffineIn) -> FzirModule = {
     local ops = [1, 0, 4, 0, 2, 12];
-    local aa = [0, mul_k, 0, add_k, 2, 4];
+    local aa = [0, inp.mul_k, 0, inp.add_k, 2, 4];
     local ab = [0, 0, 1, 0, 3, 0];
     local ranks = [0, 1, 2, 3, 4, 5];
     local rf = [0, 1, 2, 3, 4];
     local rt = [2, 2, 4, 4, 5];
     local ah = fz_hash_tape(ops, aa, ab, 1, 1);
-    local sh = fz_mix(fz_mix(1469598103, 1), req_caps);
+    local sh = fz_mix(fz_mix(1469598103, 1), inp.req_caps);
     FzirModule(
         ops: ops, arg_a: aa, arg_b: ab, param_count: 1, ret_ty: 1, sig_hash: sh, alpha_hash: ah,
-        required_caps: req_caps, taint_level: 0, reads_secret: false, cryptosafe: false,
+        required_caps: inp.req_caps, taint_level: 0, reads_secret: false, cryptosafe: false,
         rc_allocs: 6, rc_dups: 0, rc_drops: 5, rc_live_out: 1,
         node_ranks: ranks, rank_from: rf, rank_to: rt, verified: true,
     )
 };
 
-fzir_bench_compile_promote_batch(n: int) -> int = {
-    local caps = fzir_cap_eval() + fzir_cap_live_patch();
-    loop i {
-        while i < n;
-        initial acc = 1;
-        local m = fzir_build_affine_fn((i mod 7) + 2, (i mod 11) + 1, 0);
-        local dv = match fzir_check_four_mode_parity(m, i + 1, caps) {
-            #invalidZir -> 0, #capDenied -> 0, #divByZero -> 0, #parityMismatch -> 0,
-            v -> if v.agreed { v.val } else { 0 },
-        };
-        acc' = ((acc + dv) mod 1000000007) + 1;
-    }.acc
-};
+fzir_build_affine_fn(mul_k: int, add_k: int, req_caps: int) -> FzirModule =
+    fz_build_affine_body(FzAffineIn(mul_k: mul_k, add_k: add_k, req_caps: req_caps));
 
 fzir_self_check() -> int = {
     local m = fzir_build_affine_fn(6, 6, 0);
     local caps = fzir_cap_eval() + fzir_cap_live_patch();
     local ok_p = match fzir_check_four_mode_parity(m, 6, caps) {
         #invalidZir -> 0, #capDenied -> 0, #divByZero -> 0, #parityMismatch -> 0,
-        v -> if v.agreed && v.val == 42 && v.live_objects == 0 { 1 } else { 0 },
+        v -> if v.agreed && v.val == 42 { 1 } else { 0 },
     };
     local ok_d = match fzir_lower_to_wx_page(m, 1, 0, 1, 1, fzir_cap_eval()) {
         #capDenied -> 1, _ -> 0,

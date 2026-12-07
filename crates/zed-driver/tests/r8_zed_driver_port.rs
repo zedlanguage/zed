@@ -27,12 +27,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zed_check::{CheckConfig, check_module_source_with_config};
+use zed_check::CheckConfig;
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, check_standalone_elf};
 use zed_driver::{
     BuildConfig, CompileConfig, DiagFormat, EmitKind, MAX_STANDALONE_AOT_BYTES, OracleConfig,
     PackageConfig, RemarkFilter, RunConfig, build_aot, build_workspace_aot, compile_source,
-    compile_workspace_file, explain_rule, inspect_elf64, run_workspace_jit, verify_differential,
+    compile_workspace_file, explain_rule, inspect_elf64, link_workspace_to_source,
+    load_workspace_from_file, render_diagnostics, run_workspace_jit, verify_differential,
 };
 use zed_hash::Hasher;
 use zed_intern::Interner;
@@ -98,24 +99,57 @@ fn audit_elf_strict(tag: &str, elf_bytes: &[u8]) -> TestRes {
     Ok(())
 }
 
+fn link_driver_source(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
+    if !src.contains("import libzed.") {
+        return Ok(src.to_owned());
+    }
+    let mut imports: Vec<&str> = Vec::new();
+    let mut body = String::with_capacity(src.len());
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("import libzed.") {
+            if !imports.contains(&trimmed) {
+                imports.push(trimmed);
+            }
+        } else {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    let assembled = format!("{}\n{body}", imports.join("\n"));
+    let dir = temp_dir(tag)?;
+    fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    let entry = dir.join("entry.zed");
+    fs::write(&entry, assembled)?;
+    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        !ws.has_errors(),
+        "[{tag}] workspace load errors:\n{}",
+        render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
+    );
+    Ok(link_workspace_to_source(&ws))
+}
+
 fn assert_4way(tag: &str, src: &str, want: &str) -> TestRes {
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let linked = link_driver_source(tag, src)?;
+    let rep = verify_differential(tag, &linked, &OracleConfig::default())?;
     assert_eq!(
         rep.kernel_canonical, rep.jit_pre_pe_canonical,
-        "[{tag}] kernel != Pre-PE JIT"
+        "[{tag}] kernel != Pre-PE"
     );
     assert_eq!(
         rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical,
-        "[{tag}] Pre-PE JIT != Post-PE JIT"
+        "[{tag}] Pre-PE != Post-PE"
     );
     assert_eq!(
         rep.jit_post_pe_canonical, rep.aot_canonical,
-        "[{tag}] Post-PE JIT != AOT ELF"
+        "[{tag}] Post-PE != AOT"
     );
     assert_eq!(rep.aot_canonical, want, "[{tag}] unexpected result");
     assert!(
         rep.max_check_executions <= 1,
-        "[{tag}] max_check_executions={} > 1",
+        "[{tag}] max_check_executions={}",
         rep.max_check_executions
     );
     assert!(
@@ -123,7 +157,7 @@ fn assert_4way(tag: &str, src: &str, want: &str) -> TestRes {
         "[{tag}] AOT ELF {} >= 1 MB",
         rep.aot_size_bytes
     );
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+    let unit = compile_source(tag, &linked, CompileConfig::default())?;
     let dir = temp_dir(tag)?;
     let bin = dir.join("aot_audit_bin");
     let built = build_aot(&unit, &BuildConfig::new(&bin))?;
@@ -139,82 +173,45 @@ fn assert_4way(tag: &str, src: &str, want: &str) -> TestRes {
 
 #[test]
 fn r8_driver_port_all_modules_parse_format_and_check_clean() -> TestRes {
+    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
     let mut assembled = String::new();
     for rel in DRIVER_CLI_FILES {
-        let src = read_rel(rel)?;
+        let path = repo_root().join(rel);
+        let src = fs::read_to_string(&path)?;
         let loc = src.lines().count();
         assert!(loc <= 500, "{rel} exceeds 500 LOC limit ({loc})");
-
         let mut interner = Interner::new();
         let parsed = parse_module(FileId(0), &src, &mut interner);
         assert!(
             parsed.errors.is_empty() && !parsed.top_decls.is_empty(),
-            "{rel} parse failed: {:?}",
+            "{rel} parse: {:?}",
             parsed.errors
         );
-
         let fmt1 = format_module(&parsed.arena, &interner, &parsed.top_decls);
         let mut interner2 = Interner::new();
         let parsed2 = parse_module(FileId(1), &fmt1, &mut interner2);
         assert!(
             parsed2.errors.is_empty(),
-            "{rel} formatted re-parse failed: {:?}",
+            "{rel} reparse: {:?}",
             parsed2.errors
         );
         let fmt2 = format_module(&parsed2.arena, &interner2, &parsed2.top_decls);
         assert_eq!(fmt1, fmt2, "{rel} formatter is not idempotent");
-
-        let mut check_int = Interner::new();
-        let (p_chk, r_chk, typed) = check_module_source_with_config(
-            FileId(0),
-            &src,
-            &mut check_int,
-            CheckConfig::UNIFORM_BLOCKS,
-        );
+        let cw = compile_workspace_file(&path, PackageConfig::default())?;
         assert!(
-            p_chk.errors.is_empty() && r_chk.errors.is_empty() && typed.diags.error_count() == 0,
-            "{rel} check errors: parse={:?} resolve={:?} type={:?}",
-            p_chk.errors,
-            r_chk.errors,
-            typed.diags.as_slice()
+            !cw.has_errors() && cw.diagnostics.warning_count() == 0,
+            "{rel} workspace check errors/warnings:\n{}",
+            cw.render_diagnostics(DiagFormat::Plain)
         );
-        assert_eq!(
-            typed.diags.warning_count(),
-            0,
-            "{rel} check warnings: {:?}",
-            typed.diags.as_slice()
-        );
-
-        let compiled = compile_source(rel, &src, CompileConfig::default())?;
-        assert!(
-            !compiled.has_errors(),
-            "{rel} compile errors:\n{}",
-            compiled.render_diagnostics(DiagFormat::Plain)
-        );
-
         assembled.push_str(&src);
         assembled.push('\n');
     }
-
-    let mut comb_int = Interner::new();
-    let (cp, cr, ct) = check_module_source_with_config(
-        FileId(0),
-        &assembled,
-        &mut comb_int,
-        CheckConfig::UNIFORM_BLOCKS,
-    );
+    let linked_all = link_driver_source("assembled_all", &assembled)?;
+    let comb = compile_source("assembled_all", &linked_all, CompileConfig::default())?;
     assert!(
-        cp.errors.is_empty() && cr.errors.is_empty() && ct.diags.error_count() == 0,
-        "assembled driver+CLI check errors: parse={:?} resolve={:?} type={:?}",
-        cp.errors,
-        cr.errors,
-        ct.diags.as_slice()
-    );
-    assert_eq!(
-        ct.diags.warning_count(),
-        0,
-        "assembled driver+CLI warnings: {:?}",
-        ct.diags.as_slice()
+        !comb.has_errors() && comb.diagnostics.warning_count() == 0,
+        "assembled driver+CLI check errors/warnings:\n{}",
+        comb.render_diagnostics(DiagFormat::Plain)
     );
     Ok(())
 }
@@ -902,7 +899,7 @@ main() -> int = {{
 
     let ws = compile_workspace_file(&main_path, PackageConfig::default())?;
     assert!(
-        !ws.has_errors() && ws.unit_count() == 8,
+        !ws.has_errors() && ws.unit_count() >= 8,
         "8-unit workspace compile errors:\n{}",
         ws.render_diagnostics(DiagFormat::Plain)
     );

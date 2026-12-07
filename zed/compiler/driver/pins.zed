@@ -1,189 +1,17 @@
 // Self-hosted driver BLAKE3-256 content digests, `@hash`/`zed.pins` lockfile
 // verification, and O(V + E) transitive capability-grant hooks
-// (`zed/compiler/driver/pins.zed`).
-//
-// Zero global state; full single-chunk and multi-chunk Merkle-tree BLAKE3-256
-// matching official BLAKE3 test vectors bit-for-bit using unboxed 32-bit words.
+// (`zed/compiler/driver/pins.zed`), bound directly onto external `libzed.hash`
+// and `libzed.ds`.
 
-// --- Modular 32-Bit Helpers & Official BLAKE3-256 ---
+import libzed.ds as lds;
+import libzed.hash as lh;
 
 local pin_u32_mask() -> int = 4294967295;
 
-local pin_u32_add(a: int, b: int) -> int = bitAnd(a + b, pin_u32_mask());
+// --- BLAKE3-256 Content Hashing (Delegated to `libzed.hash`) ---
 
-local pin_u32_rotr(x: int, r: int[0..=32]) -> int = {
-    local m = pin_u32_mask();
-    local u = bitAnd(x, m);
-    bitAnd(bitOr(shr(u, r), shl(u, 32 - r)), m)
-};
+b3_hash_bytes(data: [int]) -> [int] = lh.blake3_u8(data).words;
 
-local pin_b3_iv() -> [int] = [
-    1779033703,
-    3144134277,
-    1013904242,
-    2773480762,
-    1359893119,
-    2600822924,
-    528734635,
-    1541459225,
-];
-
-local pin_b3_perm() -> [int] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-
-local pin_b3_g(st: [int], a: int, b: int, c: int, d: int, mx: int, my: int) -> [int] = {
-    local va0 = st[a] else #outOfBounds -> 0;
-    local vb0 = st[b] else #outOfBounds -> 0;
-    local vc0 = st[c] else #outOfBounds -> 0;
-    local vd0 = st[d] else #outOfBounds -> 0;
-    local va1 = pin_u32_add(pin_u32_add(va0, vb0), mx);
-    local vd1 = pin_u32_rotr(bitXor(vd0, va1), 16);
-    local vc1 = pin_u32_add(vc0, vd1);
-    local vb1 = pin_u32_rotr(bitXor(vb0, vc1), 12);
-    local va2 = pin_u32_add(pin_u32_add(va1, vb1), my);
-    local vd2 = pin_u32_rotr(bitXor(vd1, va2), 8);
-    local vc2 = pin_u32_add(vc1, vd2);
-    local vb2 = pin_u32_rotr(bitXor(vb1, vc2), 7);
-    local s1 = st.set(a, va2) else #outOfBounds -> st;
-    local s2 = s1.set(b, vb2) else #outOfBounds -> s1;
-    local s3 = s2.set(c, vc2) else #outOfBounds -> s2;
-    s3.set(d, vd2) else #outOfBounds -> s3
-};
-
-local pin_b3_round(st0: [int], m: [int]) -> [int] = {
-    local ga = [0, 1, 2, 3, 0, 1, 2, 3];
-    local gb = [4, 5, 6, 7, 5, 6, 7, 4];
-    local gc = [8, 9, 10, 11, 10, 11, 8, 9];
-    local gd = [12, 13, 14, 15, 15, 12, 13, 14];
-    local sim = loop k {
-        while k < 8;
-        initial st = st0;
-        local a = ga[k] else #outOfBounds -> 0;
-        local b = gb[k] else #outOfBounds -> 0;
-        local c = gc[k] else #outOfBounds -> 0;
-        local d = gd[k] else #outOfBounds -> 0;
-        local mx = m[k * 2] else #outOfBounds -> 0;
-        local my = m[k * 2 + 1] else #outOfBounds -> 0;
-        st' = pin_b3_g(st, a, b, c, d, mx, my);
-    };
-    sim.st
-};
-
-local pin_b3_permute(m: [int]) -> [int] = {
-    local perm = pin_b3_perm();
-    local sim = loop i {
-        while i < 16;
-        initial out: [int] = [];
-        local p = perm[i] else #outOfBounds -> 0;
-        out' = out.push(m[p] else #outOfBounds -> 0);
-    };
-    sim.out
-};
-
-local pin_b3_compress(cv: [int], block_words: [int], counter: int, block_len: int, flags: int) -> [int] = {
-    local iv = pin_b3_iv();
-    local m32 = pin_u32_mask();
-    local st0 = cv ++ [
-        iv[0] else #outOfBounds -> 0,
-        iv[1] else #outOfBounds -> 0,
-        iv[2] else #outOfBounds -> 0,
-        iv[3] else #outOfBounds -> 0,
-        bitAnd(counter, m32),
-        bitAnd(shr(counter, 32), m32),
-        bitAnd(block_len, m32),
-        bitAnd(flags, m32),
-    ];
-    local rounds = loop r {
-        while r < 7;
-        initial st = st0;
-        initial m = block_words;
-        st' = pin_b3_round(st, m);
-        m' = if r < 6 { pin_b3_permute(m) } else { m };
-    };
-    local out = loop i {
-        while i < 8;
-        initial acc: [int] = [];
-        local lo = rounds.st[i] else #outOfBounds -> 0;
-        local hi = rounds.st[i + 8] else #outOfBounds -> 0;
-        acc' = acc.push(bitAnd(bitXor(lo, hi), pin_u32_mask()));
-    };
-    out.acc
-};
-
-local pin_b3_pack_block(data: [int], base: int, blen: int) -> [int] = {
-    local sim = loop w {
-        while w < 16;
-        initial out: [int] = [];
-        local off = w * 4;
-        local b0 = if off < blen { bitAnd(data[base + off] else #outOfBounds -> 0, 255) } else { 0 };
-        local b1 = if off + 1 < blen { bitAnd(data[base + off + 1] else #outOfBounds -> 0, 255) } else { 0 };
-        local b2 = if off + 2 < blen { bitAnd(data[base + off + 2] else #outOfBounds -> 0, 255) } else { 0 };
-        local b3 = if off + 3 < blen { bitAnd(data[base + off + 3] else #outOfBounds -> 0, 255) } else { 0 };
-        out' = out.push(bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))));
-    };
-    sim.out
-};
-
-local pin_b3_chunk_cv(data: [int], offset: int, chunk_len: int, counter: int, is_root: bool) -> [int] = {
-    local nblocks = if chunk_len == 0 { 1 } else { (chunk_len + 63) div 64 };
-    local sim = loop bi {
-        while bi < nblocks;
-        initial cv = pin_b3_iv();
-        local bstart = offset + bi * 64;
-        local rem = chunk_len - bi * 64;
-        local blen = if rem > 64 { 64 } else if rem < 0 { 0 } else { rem };
-        local bw = pin_b3_pack_block(data, bstart, blen);
-        local f0 = if bi == 0 { 1 } else { 0 };
-        local f1 = if bi == nblocks - 1 { bitOr(f0, 2) } else { f0 };
-        local flags = if is_root && bi == nblocks - 1 { bitOr(f1, 8) } else { f1 };
-        cv' = pin_b3_compress(cv, bw, counter, blen, flags);
-    };
-    sim.cv
-};
-
-local pin_b3_parent_cv(left_cv: [int], right_cv: [int], is_root: bool) -> [int] = {
-    local bw = left_cv ++ right_cv;
-    local flags = if is_root { 12 } else { 4 };
-    pin_b3_compress(pin_b3_iv(), bw, 0, 64, flags)
-};
-
-// Official BLAKE3-256 over arbitrary-length byte arrays -> 8 canonical u32 words.
-b3_hash_bytes(data: [int]) -> [int] = {
-    local nchunks = if data.len == 0 { 1 } else { (data.len + 1023) div 1024 };
-    local chunks = loop ci {
-        while ci < nchunks;
-        initial stack: [[int]] = [];
-        local off = ci * 1024;
-        local rem = data.len - off;
-        local clen = if rem > 1024 { 1024 } else if rem < 0 { 0 } else { rem };
-        local is_single = nchunks == 1;
-        local cv0 = pin_b3_chunk_cv(data, off, clen, ci, is_single);
-        local is_last = ci == nchunks - 1;
-        local merged = loop {
-            initial tc = ci + 1;
-            initial cur = cv0;
-            initial stk = stack;
-            while !is_last && bitAnd(tc, 1) == 0 && stk.len > 0;
-            local popped = stk.pop() else #empty -> (stk, cur);
-            cur' = pin_b3_parent_cv(popped[1], cur, false);
-            stk' = popped[0];
-            tc' = shr(tc, 1);
-        };
-        stack' = merged.stk.push(merged.cur);
-    };
-    local fin_pop = chunks.stack.pop() else #empty -> (chunks.stack, pin_b3_iv());
-    local fin = loop {
-        initial stk = fin_pop[0];
-        initial cur = fin_pop[1];
-        while stk.len > 0;
-        local popped = stk.pop() else #empty -> (stk, cur);
-        local rem_stk = popped[0];
-        cur' = pin_b3_parent_cv(popped[1], cur, rem_stk.len == 0);
-        stk' = rem_stk;
-    };
-    fin.cur
-};
-
-// Domain-separated framed BLAKE3-256 (`domain_le4 || len_le4 || payload`).
 b3_framed_words(domain_tag: int, payload: [int]) -> [int] = {
     local hdr = [
         bitAnd(domain_tag, 255),
@@ -195,68 +23,24 @@ b3_framed_words(domain_tag: int, payload: [int]) -> [int] = {
         bitAnd(shr(payload.len, 16), 255),
         bitAnd(shr(payload.len, 24), 255),
     ];
-    b3_hash_bytes(hdr ++ payload)
+    lh.blake3_u8(hdr ++ payload).words
 };
 
-// Packs the first 128 bits of an 8-word BLAKE3 digest into `(lo64, hi64)` for O(1) DAG checks.
 b3_words_to_pair(words: [int]) -> (int, int) = {
-    local w0 = bitAnd(words[0] else #outOfBounds -> 0, pin_u32_mask());
-    local w1 = bitAnd(words[1] else #outOfBounds -> 0, pin_u32_mask());
-    local w2 = bitAnd(words[2] else #outOfBounds -> 0, pin_u32_mask());
-    local w3 = bitAnd(words[3] else #outOfBounds -> 0, pin_u32_mask());
+    local m = pin_u32_mask();
+    local w0 = bitAnd(words[0] else #outOfBounds -> 0, m);
+    local w1 = bitAnd(words[1] else #outOfBounds -> 0, m);
+    local w2 = bitAnd(words[2] else #outOfBounds -> 0, m);
+    local w3 = bitAnd(words[3] else #outOfBounds -> 0, m);
     (bitOr(w0, shl(w1, 32)), bitOr(w2, shl(w3, 32)))
 };
 
-local pin_hex_nibble(n: int) -> Utf8String = match n {
-    0 -> "0",
-    1 -> "1",
-    2 -> "2",
-    3 -> "3",
-    4 -> "4",
-    5 -> "5",
-    6 -> "6",
-    7 -> "7",
-    8 -> "8",
-    9 -> "9",
-    10 -> "a",
-    11 -> "b",
-    12 -> "c",
-    13 -> "d",
-    14 -> "e",
-    _ -> "f",
-};
+b3_words_to_hex(words: [int]) -> Utf8String = lh.digest_to_hex(lh.Digest256(words: words));
 
-local pin_hex_byte(b: int) -> Utf8String =
-    pin_hex_nibble(bitAnd(shr(b, 4), 15)) ++ pin_hex_nibble(bitAnd(b, 15));
+b3_hash_raw_bytes_hex(s: Bytes) -> Utf8String = lh.digest_to_hex(lh.blake3_bytes(s));
 
-// Renders 8 canonical little-endian BLAKE3 u32 words as a 64-char lowercase hex digest.
-b3_words_to_hex(words: [int]) -> Utf8String = {
-    local sim = loop i {
-        while i < 8;
-        initial out = "";
-        local w = words[i] else #outOfBounds -> 0;
-        local b0 = bitAnd(w, 255);
-        local b1 = bitAnd(shr(w, 8), 255);
-        local b2 = bitAnd(shr(w, 16), 255);
-        local b3 = bitAnd(shr(w, 24), 255);
-        out' = out ++ pin_hex_byte(b0) ++ pin_hex_byte(b1) ++ pin_hex_byte(b2) ++ pin_hex_byte(b3);
-    };
-    sim.out
-};
-
-// Hashes a raw `Bytes` payload directly into canonical 64-char lowercase BLAKE3 hex.
-b3_hash_raw_bytes_hex(s: Bytes) -> Utf8String = {
-    local bs = loop i {
-        while i < s.len;
-        initial out: [int] = [];
-        out' = out.push(s[i] else #outOfBounds -> 0);
-    };
-    b3_words_to_hex(b3_hash_bytes(bs.out))
-};
-
-// Renders 8 canonical little-endian BLAKE3 u32 words as 64 lowercase ASCII hex bytes (`[int]`).
-b3_words_to_hex_u8(words: [int]) -> [int] = {
-    local hex_byte = loop i {
+b3_words_to_hex_u8(words: [int]) -> [int] =
+    loop i {
         while i < 8;
         initial out: [int] = [];
         local w = words[i] else #outOfBounds -> 0;
@@ -281,73 +65,41 @@ b3_words_to_hex_u8(words: [int]) -> [int] = {
             .push(if d5 < 10 { 48 + d5 } else { 87 + d5 })
             .push(if d6 < 10 { 48 + d6 } else { 87 + d6 })
             .push(if d7 < 10 { 48 + d7 } else { 87 + d7 });
-    };
-    hex_byte.out
-};
+    }.out;
 
 // --- `@hash` Import Pin & `zed.pins` Lockfile Verification ---
 
 pin_is_valid_hex64(s: [int]) -> bool =
-    if s.len != 64 {
-        false
-    } else {
-        local sim = loop i {
+    if s.len != 64 { false } else {
+        loop i {
             while i < 64;
             initial ok = true;
             local b = s[i] else #outOfBounds -> 0;
-            local is_hex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102);
-            ok' = ok && is_hex;
-        };
-        sim.ok
+            ok' = ok && ((b >= 48 && b <= 57) || (b >= 97 && b <= 102));
+        }.ok
     };
 
-struct PinEntry {
-    key: int,
-    has_expected: bool,
-    expected_hex: [int],
-    actual_hex: [int],
-}
-
-// Mismatch kinds: 1 = missing expected pin, 2 = digest mismatch, 3 = malformed hex64.
-struct PinMismatch {
-    key: int,
-    kind: int,
-    expected_hex: [int],
-    actual_hex: [int],
-}
-
+struct PinEntry { key: int, has_expected: bool, expected_hex: [int], actual_hex: [int] }
+struct PinMismatch { key: int, kind: int, expected_hex: [int], actual_hex: [int] }
 type PinVerifyRes = #pinsOk(int) | #pinsFailed([PinMismatch]) | #pinsConflict;
 
 pin_verify_all(entries: [PinEntry], check_only: bool, repin: bool) -> PinVerifyRes =
-    if check_only && repin {
-        #pinsConflict
-    } else {
-        local sim = loop i {
+    if check_only && repin { #pinsConflict } else {
+        local bad = loop i {
             while i < entries.len;
-            initial bad: [PinMismatch] = [];
+            initial acc: [PinMismatch] = [];
             local e = entries[i] else #outOfBounds -> PinEntry(key: -1, has_expected: false, expected_hex: [], actual_hex: []);
-            local act_ok = pin_is_valid_hex64(e.actual_hex);
-            local exp_ok = e.has_expected && pin_is_valid_hex64(e.expected_hex);
-            local kind = if !act_ok {
-                3
-            } else if repin {
-                0
-            } else if !e.has_expected {
-                1
-            } else if !exp_ok {
-                3
-            } else if e.expected_hex != e.actual_hex {
-                2
-            } else {
-                0
-            };
-            bad' = if kind != 0 {
-                bad.push(PinMismatch(key: e.key, kind: kind, expected_hex: e.expected_hex, actual_hex: e.actual_hex))
-            } else {
-                bad
-            };
-        };
-        if sim.bad.len == 0 { #pinsOk(entries.len) } else { #pinsFailed(sim.bad) }
+            local kind = if !pin_is_valid_hex64(e.actual_hex) { 3 }
+                else if repin { 0 }
+                else if !e.has_expected { 1 }
+                else if !pin_is_valid_hex64(e.expected_hex) { 3 }
+                else if e.expected_hex != e.actual_hex { 2 }
+                else { 0 };
+            acc' = if kind != 0 {
+                acc.push(PinMismatch(key: e.key, kind: kind, expected_hex: e.expected_hex, actual_hex: e.actual_hex))
+            } else { acc };
+        }.acc;
+        if bad.len == 0 { #pinsOk(entries.len) } else { #pinsFailed(bad) }
     };
 
 // --- O(V + E) Transitive Capability-Grant Driver Hook ---
@@ -360,97 +112,69 @@ drv_cap_net() -> int = 16;
 drv_cap_log() -> int = 32;
 drv_cap_all() -> int = 63;
 
-struct DriverGrantViolation {
-    unit_id: int,
-    required_mask: int,
-    granted_mask: int,
-    missing_mask: int,
-}
+struct DriverGrantViolation { unit_id: int, required_mask: int, granted_mask: int, missing_mask: int }
+type DriverGrantRes = #grantsOk([int]) | #grantsRefused([DriverGrantViolation]) | #grantsInvalidInput;
 
-type DriverGrantRes = #grantsOk([int])
-                    | #grantsRefused([DriverGrantViolation])
-                    | #grantsInvalidInput;
+local pin_get_m1(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> -1;
+local pin_get(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
+local pin_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
 
-local pin_fill_int(n: int, val: int) -> [int] = {
-    local sim = loop i {
-        while i < n;
-        initial acc: [int] = [];
-        acc' = acc.push(val);
+local drv_verify_grants_core(
+    n: int, topo_order: [int], fwd_adj: [[int]], direct_caps: [int], granted_caps: [int],
+) -> DriverGrantRes = {
+    local rank_chk = loop k {
+        while k < n;
+        initial ranks = lds.fill_ints(n, -1);
+        initial ok = true;
+        local u = pin_get_m1(topo_order, k);
+        local d = pin_get_m1(direct_caps, k);
+        local g = pin_get_m1(granted_caps, k);
+        local fresh = u >= 0 && u < n && pin_get_m1(ranks, u) == -1;
+        ranks' = if fresh { pin_set(ranks, u, k) } else { ranks };
+        ok' = ok && fresh && d >= 0 && d <= 63 && g >= 0 && g <= 63;
     };
-    sim.acc
+    if !rank_chk.ok { #grantsInvalidInput } else {
+        local prop = loop k {
+            while k < n;
+            initial req = direct_caps;
+            initial valid = true;
+            local u = pin_get_m1(topo_order, k);
+            local ru = pin_get_m1(rank_chk.ranks, u);
+            local deps = fwd_adj[u] else #outOfBounds -> [];
+            local merged = loop j {
+                while j < deps.len;
+                initial acc = pin_get(req, u);
+                initial dep_ok = true;
+                local v = pin_get_m1(deps, j);
+                local rv = pin_get_m1(rank_chk.ranks, v);
+                local ord_ok = rv >= 0 && rv < ru;
+                acc' = bitOr(acc, if ord_ok { pin_get(req, v) } else { 0 });
+                dep_ok' = dep_ok && ord_ok;
+            };
+            req' = pin_set(req, u, merged.acc);
+            valid' = valid && merged.dep_ok;
+        };
+        if !prop.valid { #grantsInvalidInput } else {
+            local bad = loop u {
+                while u < n;
+                initial acc: [DriverGrantViolation] = [];
+                local r = pin_get(prop.req, u);
+                local gr = pin_get(granted_caps, u);
+                local miss = bitAnd(r, bitXor(63, gr));
+                acc' = if miss != 0 {
+                    acc.push(DriverGrantViolation(unit_id: u, required_mask: r, granted_mask: gr, missing_mask: miss))
+                } else { acc };
+            }.acc;
+            if bad.len == 0 { #grantsOk(prop.req) } else { #grantsRefused(bad) }
+        }
+    }
 };
 
-// Verifies capability grants along a validated bottom-up topological order (`dep` before `importer`).
-// `fwd_adj[importer]` lists direct imported dependencies of `importer`.
 drv_verify_grants_topo(
-    num_units: int,
-    topo_order: [int],
-    fwd_adj: [[int]],
-    direct_caps: [int],
-    granted_caps: [int],
+    num_units: int, topo_order: [int], fwd_adj: [[int]], direct_caps: [int], granted_caps: [int],
 ) -> DriverGrantRes =
-    if num_units < 0
-        || topo_order.len != num_units
-        || fwd_adj.len != num_units
-        || direct_caps.len != num_units
-        || granted_caps.len != num_units
-    {
-        #grantsInvalidInput
-    } else {
-        local rank_chk = loop k {
-            while k < num_units;
-            initial ranks = pin_fill_int(num_units, -1);
-            initial ok = true;
-            local u = topo_order[k] else #outOfBounds -> -1;
-            local d = direct_caps[k] else #outOfBounds -> -1;
-            local g = granted_caps[k] else #outOfBounds -> -1;
-            local in_rng = u >= 0 && u < num_units;
-            local fresh = in_rng && (ranks[u] else #outOfBounds -> 0) == -1;
-            local caps_ok = d >= 0 && d <= 63 && g >= 0 && g <= 63;
-            ranks' = if fresh { ranks.set(u, k) else #outOfBounds -> ranks } else { ranks };
-            ok' = ok && fresh && caps_ok;
-        };
-        if !rank_chk.ok {
-            #grantsInvalidInput
-        } else {
-            local prop = loop k {
-                while k < num_units;
-                initial req = direct_caps;
-                initial valid = true;
-                local u = topo_order[k] else #outOfBounds -> -1;
-                local ru = rank_chk.ranks[u] else #outOfBounds -> -1;
-                local empty_deps: [int] = [];
-                local deps = fwd_adj[u] else #outOfBounds -> empty_deps;
-                local merged = loop j {
-                    while j < deps.len;
-                    initial acc = req[u] else #outOfBounds -> 0;
-                    initial dep_ok = true;
-                    local v = deps[j] else #outOfBounds -> -1;
-                    local rv = if v >= 0 && v < num_units { rank_chk.ranks[v] else #outOfBounds -> -1 } else { -1 };
-                    local order_ok = rv >= 0 && rv < ru;
-                    local v_req = if order_ok { req[v] else #outOfBounds -> 0 } else { 0 };
-                    acc' = bitOr(acc, v_req);
-                    dep_ok' = dep_ok && order_ok;
-                };
-                req' = req.set(u, merged.acc) else #outOfBounds -> req;
-                valid' = valid && merged.dep_ok;
-            };
-            if !prop.valid {
-                #grantsInvalidInput
-            } else {
-                local audit = loop u {
-                    while u < num_units;
-                    initial bad: [DriverGrantViolation] = [];
-                    local r = prop.req[u] else #outOfBounds -> 0;
-                    local gr = granted_caps[u] else #outOfBounds -> 0;
-                    local miss = bitAnd(r, bitXor(63, gr));
-                    bad' = if miss != 0 {
-                        bad.push(DriverGrantViolation(unit_id: u, required_mask: r, granted_mask: gr, missing_mask: miss))
-                    } else {
-                        bad
-                    };
-                };
-                if audit.bad.len == 0 { #grantsOk(prop.req) } else { #grantsRefused(audit.bad) }
-            }
-        }
+    if num_units < 0 || topo_order.len != num_units || fwd_adj.len != num_units
+        || direct_caps.len != num_units || granted_caps.len != num_units
+    { #grantsInvalidInput } else {
+        drv_verify_grants_core(topo_order.len, topo_order, fwd_adj, direct_caps, granted_caps)
     };

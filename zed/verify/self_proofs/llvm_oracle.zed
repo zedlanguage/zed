@@ -38,6 +38,7 @@ local lo_fill(n: int, val: int) -> Vec(int) = loop {
     i' = i + 1;
 }.out;
 
+// Maps negative oracle status codes (`-80..-86`) to typed failure atoms.
 lo_status_to_atom(
     status: int,
 ) -> int | #oracleMalformed | #oracleTraceLengthMismatch | #oracleExitMismatch | #oracleDivergence | #oracleTrapMismatch | #oracleFloatBitMismatch | #oracleDigestMismatch =
@@ -128,6 +129,7 @@ local lo_b3_words(bs: Vec(int), start: int, count: int) -> Vec(int) = loop {
     wi' = wi + 1;
 }.out;
 
+// Computes official single-chunk or Merkle-tree BLAKE3-256 returning 8 little-endian `u32` words.
 lo_blake3_256(msg: Vec(int)) -> Vec(int) {
     local iv = lo_b3_iv();
     local total = msg.len;
@@ -198,7 +200,7 @@ lo_blake3_256(msg: Vec(int)) -> Vec(int) {
 }
 
 // --- 2. Canonical Framed Trace Encoding & Exact Bit-for-Bit Differential Comparator ---
-// Step kinds: 0=Int64(lo,hi), 1=F64Bits(lo,hi), 2=Trap(fail_atom), 3=FailAtom(fail_atom), 4=BackendDigest(lo,hi).
+// Step kinds: 0=Int64, 1=F64Bits, 2=Trap(atom), 3=FailAtom(atom), 4=BackendDigest(lo,hi).
 
 local lo_push_u32_le(buf: Vec(int), w: int) -> Vec(int) =
     buf.push(bitAnd(w, 255))
@@ -240,7 +242,7 @@ local lo_dig_eq(a: Vec(int), b: Vec(int)) -> bool {
 
 // Compares Pure-Zed native backend execution trace against LLVM/Cranelift/kernel reference trace.
 // Errors: -80 malformed/empty, -81 length mismatch, -82 exit mismatch, -83 int/kind divergence,
-//         -84 trap/fail-atom mismatch, -85 IEEE-754 float bit divergence (`-0.0`/`NaN`), -86 BLAKE3 digest mismatch.
+//         -84 trap/atom mismatch, -85 float bit divergence (`-0.0`/`NaN`), -86 BLAKE3 digest mismatch.
 lo_compare_traces(
     pz_exit: int, pz_k: Vec(int), pz_lo: Vec(int), pz_hi: Vec(int), pz_fa: Vec(int),
     ref_exit: int, ref_k: Vec(int), ref_lo: Vec(int), ref_hi: Vec(int), ref_fa: Vec(int),
@@ -339,6 +341,7 @@ local lo_op_operands_ok(op: int, i: int, u0: int, u1: int, im: int, param_len: i
         false
     };
 
+// Evaluates Low-ZIR opcodes `0..14` with exact 64-bit wrapping and traps (`101=div0`, `102=MIN/-1`).
 lo_eval_low_zir_trace(
     ops: Vec(int), a0: Vec(int), a1: Vec(int), imm: Vec(int), params: Vec(int),
 ) -> LowZirTrace {

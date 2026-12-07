@@ -2,6 +2,7 @@
 // operator's transfer is monotone in the lattice #unknown < #int, #bool <
 // #error: an #error operand gives #error, else an #unknown operand gives
 // #unknown, else the rule decides, so the fix in main converges.
+// Collects all free variable references in `e` in left-to-right AST order.
 fv(positional e) = match e {
   #var(name:) -> [name],
   #add(l:, r:) -> fv(l) ++ fv(r),
@@ -10,6 +11,7 @@ fv(positional e) = match e {
   _ -> [],
 };
 
+// Monotone lattice lift: `#error` dominates `#unknown`, which dominates concrete `ok`.
 lift(positional a, positional b, positional ok) =
   if a == #error || b == #error { #error }
   else if a == #unknown || b == #unknown { #unknown }
@@ -20,6 +22,7 @@ same(positional a, positional b)  = lift(a, b, if a == b { #bool } else { #error
 cond(positional c, positional a, positional b) =
   lift(c, lift(a, b, a), if c == #bool && a == b { a } else { #error });
 
+// Infers the lattice type of `e` under symbol map `ty` (`#notFound` -> `#error`).
 infer(positional e, positional ty) = match e {
   #num(n:) -> #int,
   #bool(b:) -> #bool,

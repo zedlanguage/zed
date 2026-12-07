@@ -1,4 +1,5 @@
 // Binary codec descriptors and lossless scalar/varint/framing helpers (`design/03-03 §§3.7-3.8`).
+// Integer/varint/framing layers are canonical (`#bijective`); IEEE floats are `#injective`.
 
 type Endian = #big | #little;
 type BinWidth = #w1 | #w2 | #w4 | #w8;
@@ -23,13 +24,16 @@ local bin_canon(n: Utf8String, off: int) -> CodecLayer =
 
 local bin_int(p: Utf8String, e: Endian) -> CodecLayer = bin_canon(p ++ bin_endian_label(e), 0);
 
+// Floats are `#injective` (not `#bijective`) because NaN payloads and `-0.0` are non-canonical.
 local bin_flt(p: Utf8String, e: Endian) -> CodecLayer =
     CodecLayer(name: p ++ bin_endian_label(e), class: #codec, tier: #injective, base_offset: 0);
 
 bin_is_big_endian(e: Endian) -> bool = match e { #big -> true, #little -> false };
 bin_length_prefix_width(w: BinWidth) -> int = bin_width_bytes(w);
+// ZigZag bijection mapping signed integers `0, -1, 1, -2, ...` to unsigned `0, 1, 2, 3, ...`.
 bin_zigzag_encode(v: int) -> int = if v >= 0 { v * 2 } else { -(v * 2) - 1 };
 bin_zigzag_decode(u: int) -> int = if (u mod 2) == 0 { u div 2 } else { -((u + 1) div 2) };
+// Unsigned LEB128 byte length (7 payload bits per byte; returns 1 for `u <= 0`).
 bin_uleb128_size(u: int) -> int = if u <= 0 { 1 } else { bin_uleb128_steps(u, 1) };
 
 bin_u8() -> CodecLayer = bin_canon("u8", 0);
@@ -45,6 +49,7 @@ bin_f64(endian: Endian) -> CodecLayer = bin_flt("f64", endian);
 bin_uleb128() -> CodecLayer = bin_canon("uleb128", 0);
 bin_sleb128() -> CodecLayer = bin_canon("sleb128", 0);
 bin_fixed_size(n: int) -> CodecLayer = bin_canon("fixedSize", if n < 0 { 0 } else { 0 });
+// Stores the length-prefix header width in `base_offset` so inner decode errors rebase cleanly.
 bin_length_prefixed(width: BinWidth, endian: Endian) -> CodecLayer =
     bin_canon("lengthPrefixed_" ++ bin_endian_label(endian), bin_width_bytes(width));
 bin_delimited(byte: int) -> CodecLayer = bin_canon("delimited", if byte < 0 { 0 } else { 0 });

@@ -38,6 +38,7 @@ local bm_limb_to_hex16(v: int) -> Utf8String = {
     sim.out
 };
 
+// Encodes all four 64-bit limbs as 64 lowercase little-endian hex characters.
 bm_dig_to_hex(d: BmDigest256) -> Utf8String =
     bm_limb_to_hex16(d.d0) ++ bm_limb_to_hex16(d.d1)
         ++ bm_limb_to_hex16(d.d2) ++ bm_limb_to_hex16(d.d3);
@@ -51,6 +52,7 @@ local bm_mix(a: int, b: int) -> int = {
     bitAnd(m1, 2147483647) + shl(bitAnd(bitXor(shr(a, 31), shr(b, 17)), 2147483647), 31)
 };
 
+// Combines two 256-bit digests with rotated limb mixing for append-only chain sealing.
 bm_seal_combine(a: BmDigest256, b: BmDigest256) -> BmDigest256 = BmDigest256(
     d0: bm_mix(a.d0, b.d1),
     d1: bm_mix(a.d1, b.d2),
@@ -71,6 +73,7 @@ local bm_prefix_eq(s: Bytes, pat: [int]) -> bool =
         sim.ok
     };
 
+// Parses `<major>.<minor>` decimal version tail (`1..5` digits each); returns `(ok, major, minor)`.
 local bm_parse_ver_tail(s: Bytes, start: int) -> (bool, int, int) =
     if start >= s.len || s.len - start > 15 { (false, 0, 0) }
     else {
@@ -348,6 +351,7 @@ bm_json_escape_bytes(s: Bytes) -> Utf8String = {
     sim.out
 };
 
+// Serializes a `Zed0SealVerdict` into strict RFC-8259 `zed.bootstrap.zed0.v1` JSON.
 bm_render_zed0_manifest_json(v: Zed0SealVerdict) -> Utf8String =
     "{\"schema\":\"zed.bootstrap.zed0.v1\",\"ok\":" ++ bm_bool_str(v.ok)
         ++ ",\"error_code\":" ++ bm_int_to_dec(v.error_code)

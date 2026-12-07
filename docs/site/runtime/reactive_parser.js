@@ -1,17 +1,72 @@
 // Pure-JS Zed Playground Parser, Unit Checker, Evaluator, Topological Scheduler & Formatter
 // (`R9-01c/docs-live-runner`, zero external dependencies, 100% Map/Object.hasOwn prototype-safe).
 
+import { MinHeap } from './min_heap.js';
+import { combineUnits } from './unit_algebra.js';
+
 export function ediv(a, b) {
-  if (b === 0) return 0;
-  const q = Math.trunc(a / b);
+  if (b === 0n) return 0n;
+  const q = a / b;
   const r = a - q * b;
-  return r < 0 ? (b > 0 ? q - 1 : q + 1) : q;
+  return r < 0n ? (b > 0n ? q - 1n : q + 1n) : q;
 }
 
 export function emod(a, b) {
-  if (b === 0) return 0;
+  if (b === 0n) return 0n;
   const r = a % b;
-  return r < 0 ? r + Math.abs(b) : r;
+  return r < 0n ? r + (b < 0n ? -b : b) : r;
+}
+
+const INT_BOUNDS = new Map([
+  ['u8', [0n, 255n]],
+  ['u16', [0n, 65535n]],
+  ['u32', [0n, 4294967295n]],
+  ['u64', [0n, 18446744073709551615n]],
+  ['i8', [-128n, 127n]],
+  ['i16', [-32768n, 32767n]],
+  ['i32', [-2147483648n, 2147483647n]],
+  ['i64', [-9223372036854775808n, 9223372036854775807n]],
+]);
+
+export function checkAnnotation(annot, val) {
+  if (!annot) return { ok: true };
+  const t = String(annot).trim();
+  if (t === 'int') {
+    return typeof val === 'bigint'
+      ? { ok: true }
+      : { ok: false, error: 'Annotation `int` requires an int value', repairs: [] };
+  }
+  if (t === 'f64') {
+    return typeof val === 'number'
+      ? { ok: true }
+      : { ok: false, error: 'Annotation `f64` requires an f64 value', repairs: [] };
+  }
+  if (INT_BOUNDS.has(t)) {
+    const [lo, hi] = INT_BOUNDS.get(t);
+    if (typeof val !== 'bigint' || val < lo || val > hi) {
+      return { ok: false, error: `Value ${val} out of range for \`${t}\` ([${lo}..=${hi}])`, repairs: [] };
+    }
+    return { ok: true };
+  }
+  return { ok: false, error: `Unsupported annotation in browser subset: \`${t}\``, repairs: [] };
+}
+
+export function formatValue(val, unit) {
+  if (val && typeof val === 'object' && typeof val.atom === 'string') return val.atom;
+  if (unit) return `${val} ${unit}`;
+  if (typeof val === 'bigint') return `int:${val.toString()}`;
+  if (typeof val === 'number') {
+    if (Object.is(val, -0)) return 'f64:-0.0';
+    return `f64:${Number.isInteger(val) ? `${val}.0` : String(val)}`;
+  }
+  return String(val);
+}
+
+function kindOf(v) {
+  if (typeof v === 'bigint') return 'int';
+  if (typeof v === 'number') return 'f64';
+  if (v && typeof v === 'object' && typeof v.atom === 'string') return 'atom';
+  return 'unknown';
 }
 
 export function stripComments(src) {
@@ -69,14 +124,28 @@ function tokenizeExpr(expr) {
     if (/[0-9]/.test(ch)) {
       let j = i;
       while (j < expr.length && /[0-9._]/.test(expr[j])) j += 1;
-      const num = Number(expr.slice(i, j).replaceAll('_', ''));
-      if (!Number.isFinite(num)) return { ok: false, error: `Invalid numeric literal "${expr.slice(i, j)}"` };
+      const raw = expr.slice(i, j);
       let unit = null;
       let k = j;
       while (k < expr.length && expr[k] === ' ') k += 1;
       const um = /^(degC|m\/s|kg|m|s|K)\b/.exec(expr.slice(k));
       if (um) { unit = um[1]; j = k + um[1].length; }
-      toks.push({ kind: 'num', val: num, unit }); i = j; continue;
+      const cleaned = raw.replaceAll('_', '');
+      let val;
+      if (/^\d[\d_]*\.\d[\d_]*$/.test(raw)) {
+        val = Number(cleaned);
+        if (!Number.isFinite(val)) return { ok: false, error: `Invalid numeric literal "${raw}"` };
+      } else if (/^\d[\d_]*$/.test(raw)) {
+        if (unit !== null) {
+          val = Number(cleaned);
+          if (!Number.isFinite(val)) return { ok: false, error: `Invalid numeric literal "${raw}"` };
+        } else {
+          val = BigInt(cleaned);
+        }
+      } else {
+        return { ok: false, error: `Invalid numeric literal "${raw}"` };
+      }
+      toks.push({ kind: 'num', val, unit }); i = j; continue;
     }
     if (/[A-Za-z_]/.test(ch)) {
       let j = i;
@@ -89,32 +158,6 @@ function tokenizeExpr(expr) {
     return { ok: false, error: `Unexpected character "${ch}" in expression` };
   }
   return { ok: true, toks };
-}
-
-function combineUnits(op, lu, ru) {
-  if (!lu && !ru) return { ok: true, unit: null };
-  if (op === '+') {
-    if (lu === 'degC' && ru === 'degC') {
-      return {
-        ok: false,
-        error: 'Affine unit error: cannot add two absolute Point(degC) values',
-        repairs: [{ label: 'Convert RHS to Delta(K)', kind: 'unit_fix', replacement: 'K', hint: 'Add a temperature delta (K) to an absolute point (degC).' }],
-      };
-    }
-    if ((lu === 'degC' && ru === 'K') || (lu === 'K' && ru === 'degC')) return { ok: true, unit: 'degC' };
-    if (lu === ru) return { ok: true, unit: lu };
-    return { ok: false, error: `Incompatible unit addition: ${lu ?? '1'} + ${ru ?? '1'}`, repairs: [{ label: 'Align operand units', kind: 'unit_fix', replacement: lu ?? ru, hint: 'Operands of + must have matching physical dimensions.' }] };
-  }
-  if (op === '-') {
-    if (lu === 'degC' && ru === 'degC') return { ok: true, unit: 'K' };
-    if (lu === 'degC' && ru === 'K') return { ok: true, unit: 'degC' };
-    if (lu === ru) return { ok: true, unit: lu };
-    return { ok: false, error: `Incompatible unit subtraction: ${lu ?? '1'} - ${ru ?? '1'}`, repairs: [] };
-  }
-  if (op === '/' && lu === 'm' && ru === 's') return { ok: true, unit: 'm/s' };
-  if (op === '*' && !lu) return { ok: true, unit: ru };
-  if (op === '*' && !ru) return { ok: true, unit: lu };
-  return { ok: true, unit: lu ?? ru };
 }
 
 function parseExpressionAst(expr) {
@@ -209,16 +252,19 @@ function parseExpressionAst(expr) {
 }
 
 function collectDeps(ast, out) {
-  if (!ast) return;
-  if (ast.kind === 'var') { out.add(ast.name); return; }
-  if (ast.kind === 'neg') { collectDeps(ast.inner, out); return; }
-  if (ast.kind === 'bin') { collectDeps(ast.left, out); collectDeps(ast.right, out); return; }
-  if (ast.kind === 'call') { for (const a of ast.args) collectDeps(a, out); }
+  const stack = ast ? [ast] : [];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (cur.kind === 'var') out.add(cur.name);
+    else if (cur.kind === 'neg') stack.push(cur.inner);
+    else if (cur.kind === 'bin') { stack.push(cur.left); stack.push(cur.right); }
+    else if (cur.kind === 'call') { for (const a of cur.args) stack.push(a); }
+  }
 }
 
 export function evalAst(ast, env, unitEnv) {
   if (ast.kind === 'num') return { ok: true, val: ast.val, unit: ast.unit };
-  if (ast.kind === 'atom') return { ok: true, val: ast.text, unit: null };
+  if (ast.kind === 'atom') return { ok: true, val: { atom: ast.text }, unit: null };
   if (ast.kind === 'var') {
     if (!env.has(ast.name)) {
       const repairs = [...env.keys()].slice(0, 3).map((k) => ({
@@ -230,44 +276,72 @@ export function evalAst(ast, env, unitEnv) {
   }
   if (ast.kind === 'neg') {
     const r = evalAst(ast.inner, env, unitEnv);
-    return r.ok ? { ok: true, val: -r.val, unit: r.unit } : r;
+    if (!r.ok) return r;
+    if (kindOf(r.val) === 'atom') {
+      return { ok: false, error: `Arithmetic on atom ${r.val.atom} is ill-typed`, repairs: [] };
+    }
+    return { ok: true, val: -r.val, unit: r.unit };
   }
   if (ast.kind === 'bin') {
     const l = evalAst(ast.left, env, unitEnv);
     if (!l.ok) return l;
     const r = evalAst(ast.right, env, unitEnv);
     if (!r.ok) return r;
-    const u = combineUnits(ast.op, l.unit, r.unit);
-    if (!u.ok) return u;
-    if ((ast.op === '/' || ast.op === 'div' || ast.op === 'mod') && r.val === 0) {
+    const lk = kindOf(l.val);
+    const rk = kindOf(r.val);
+    if (lk === 'atom' || rk === 'atom') {
+      if ((ast.op === '==' || ast.op === '!=') && lk === 'atom' && rk === 'atom') {
+        const eq = l.val.atom === r.val.atom;
+        return { ok: true, val: (ast.op === '==' ? eq : !eq) ? 1n : 0n, unit: null };
+      }
+      const atomName = lk === 'atom' ? l.val.atom : r.val.atom;
+      return { ok: false, error: `Arithmetic on atom ${atomName} is ill-typed`, repairs: [] };
+    }
+    if (lk !== rk) {
       return {
-        ok: false, error: '#divByZero: division or modulo by zero',
-        repairs: [{ label: 'Guard with `div_safe(a, b, 0)`', kind: 'div_guard', replacement: 'div_safe(a, b, 0)', hint: 'Narrow divisor to `!= 0` or handle `#divByZero`.' }],
+        ok: false,
+        error: 'Mixed int/f64 operands: Zed has no implicit numeric coercion',
+        repairs: [{ label: 'Align numeric types', kind: 'type_fix', replacement: 'use 2.0 / to_f64(x)', hint: 'use 2.0 / to_f64(x)' }],
       };
     }
-    let val = 0;
+    const u = combineUnits(ast.op, l.unit, r.unit);
+    if (!u.ok) return u;
+    if ((ast.op === 'div' || ast.op === 'mod') && lk !== 'int') {
+      return { ok: false, error: `Operator \`${ast.op}\` requires int operands`, repairs: [] };
+    }
+    if (((ast.op === '/' || ast.op === 'div') && (r.val === 0n || r.val === 0)) || (ast.op === 'mod' && r.val <= 0n)) {
+      const msg = ast.op === 'mod' && r.val < 0n ? '#divByZero: modulo requires a strictly positive modulus' : '#divByZero: division or modulo by zero';
+      return {
+        ok: false, error: msg,
+        repairs: [{ label: 'Guard with `div_safe(a, b, 0)`', kind: 'div_guard', replacement: 'div_safe(a, b, 0)', hint: 'Narrow divisor to `!= 0` (or `> 0` for `mod`) or handle `#divByZero`.' }],
+      };
+    }
+    let val = 0n;
     if (ast.op === '+') val = l.val + r.val;
     else if (ast.op === '-') val = l.val - r.val;
     else if (ast.op === '*') val = l.val * r.val;
-    else if (ast.op === '/') val = Number.isInteger(l.val) && Number.isInteger(r.val) && !l.unit && !r.unit ? ediv(l.val, r.val) : l.val / r.val;
+    else if (ast.op === '/') val = lk === 'int' ? ediv(l.val, r.val) : l.val / r.val;
     else if (ast.op === 'div') val = ediv(l.val, r.val);
     else if (ast.op === 'mod') val = emod(l.val, r.val);
-    else if (ast.op === '==') val = l.val === r.val ? 1 : 0;
-    else if (ast.op === '!=') val = l.val !== r.val ? 1 : 0;
-    else if (ast.op === '<') val = l.val < r.val ? 1 : 0;
-    else if (ast.op === '>') val = l.val > r.val ? 1 : 0;
-    else if (ast.op === '<=') val = l.val <= r.val ? 1 : 0;
-    else if (ast.op === '>=') val = l.val >= r.val ? 1 : 0;
+    else if (ast.op === '==') val = l.val === r.val ? 1n : 0n;
+    else if (ast.op === '!=') val = l.val !== r.val ? 1n : 0n;
+    else if (ast.op === '<') val = l.val < r.val ? 1n : 0n;
+    else if (ast.op === '>') val = l.val > r.val ? 1n : 0n;
+    else if (ast.op === '<=') val = l.val <= r.val ? 1n : 0n;
+    else if (ast.op === '>=') val = l.val >= r.val ? 1n : 0n;
     return { ok: true, val, unit: u.unit };
   }
   if (ast.kind === 'call') {
     const evs = [];
     for (const a of ast.args) { const r = evalAst(a, env, unitEnv); if (!r.ok) return r; evs.push(r); }
-    if (ast.fn === 'threshold' && evs.length === 2) return { ok: true, val: evs[0].val > evs[1].val ? 1 : 0, unit: null };
-    if (ast.fn === 'bucket' && evs.length === 2) return { ok: true, val: ediv(evs[0].val, Math.max(1, evs[1].val)), unit: null };
-    if ((ast.fn === 'lut' || ast.fn === 'lut_mix') && evs.length === 2) return { ok: true, val: emod(evs[0].val * evs[0].val + evs[1].val * 17, 997), unit: null };
-    if (ast.fn === 'secret_mix' && evs.length === 2) return { ok: true, val: (Math.trunc(evs[0].val) ^ Math.trunc(evs[1].val)) + 7, unit: null };
-    if (ast.fn === 'div_safe' && evs.length === 3) return { ok: true, val: evs[1].val === 0 ? evs[2].val : ediv(evs[0].val, evs[1].val), unit: null };
+    if (!evs.every((e) => typeof e.val === 'bigint')) {
+      return { ok: false, error: `Helper \`${ast.fn}\` requires int arguments`, repairs: [] };
+    }
+    if (ast.fn === 'threshold' && evs.length === 2) return { ok: true, val: evs[0].val > evs[1].val ? 1n : 0n, unit: null };
+    if (ast.fn === 'bucket' && evs.length === 2) return { ok: true, val: ediv(evs[0].val, evs[1].val < 1n ? 1n : evs[1].val), unit: null };
+    if ((ast.fn === 'lut' || ast.fn === 'lut_mix') && evs.length === 2) return { ok: true, val: emod(evs[0].val * evs[0].val + evs[1].val * 17n, 997n), unit: null };
+    if (ast.fn === 'secret_mix' && evs.length === 2) return { ok: true, val: (evs[0].val ^ evs[1].val) + 7n, unit: null };
+    if (ast.fn === 'div_safe' && evs.length === 3) return { ok: true, val: evs[1].val === 0n ? evs[2].val : ediv(evs[0].val, evs[1].val), unit: null };
     return { ok: false, error: `Unknown function \`${ast.fn}\` (arity ${evs.length})`, repairs: [{ label: 'Use reactive helper', kind: 'fn_fix', replacement: 'threshold(x, 10)', hint: 'Available: threshold, bucket, lut_mix, secret_mix, div_safe.' }] };
   }
   return { ok: false, error: 'Unsupported AST node', repairs: [] };
@@ -300,20 +374,21 @@ export function parseProgram(code) {
     const bm = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*([^=]+))?\s*=\s*(.+)$/.exec(line);
     if (!bm) {
       const exprText = line.endsWith(';') ? line.slice(0, -1).trim() : line;
-      if (exprText.includes('=')) return { ok: false, error: `Malformed binding on line ${idx + 1}`, repairs: [{ label: 'Fix `name = expr;`', kind: 'syntax', replacement: 'x = 1;', hint: 'Bindings use `name = expr;`.' }] };
+      if (exprText.includes('=')) return { ok: false, error: `Line ${idx + 1}: Malformed binding`, repairs: [{ label: 'Fix `name = expr;`', kind: 'syntax', replacement: 'x = 1;', hint: 'Bindings use `name = expr;`.' }] };
       const parsed = parseExpressionAst(exprText);
       if (!parsed.ok) return { ok: false, error: `Line ${idx + 1}: ${parsed.error}`, repairs: parsed.repairs ?? [] };
       returnExpr = { exprText, ast: parsed.node };
       continue;
     }
     const name = bm[1];
+    const annot = bm[2] ? bm[2].trim() : null;
     let rhs = bm[3].trim();
     if (!rhs.endsWith(';')) {
-      return { ok: false, error: `Missing trailing ';' on line ${idx + 1} for \`${name}\``, repairs: [{ label: `Append ';' to \`${name}\``, kind: 'semicolon', replacement: `${line};`, hint: 'Statements end with `;`.' }] };
+      return { ok: false, error: `Line ${idx + 1}: Missing trailing ';' for \`${name}\``, repairs: [{ label: `Append ';' to \`${name}\``, kind: 'semicolon', replacement: `${line};`, hint: 'Statements end with `;`.' }] };
     }
     rhs = rhs.slice(0, -1).trim();
     if (rawByName.has(name)) {
-      return { ok: false, error: `Duplicate binding \`${name}\` on line ${idx + 1}`, repairs: [{ label: `Rename \`${name}\``, kind: 'rename', replacement: `${name}_2`, hint: 'Bindings in a Zed block must be unique.' }] };
+      return { ok: false, error: `Line ${idx + 1}: Duplicate binding \`${name}\``, repairs: [{ label: `Rename \`${name}\``, kind: 'rename', replacement: `${name}_2`, hint: 'Bindings in a Zed block must be unique.' }] };
     }
     const parsed = parseExpressionAst(rhs);
     if (!parsed.ok) return { ok: false, error: `Line ${idx + 1} (${name}): ${parsed.error}`, repairs: parsed.repairs ?? [] };
@@ -333,7 +408,7 @@ export function parseProgram(code) {
     const estCost = cEval !== null ? cEval : (isNarrow ? 160 : isLutCall ? 180 : baseStratum === 1 ? 80 : deps.size === 0 ? 10 : 64);
     rawByName.set(name, rawNodes.length);
     rawNodes.push({
-      rawIdx: rawNodes.length, name, rhs, ast: parsed.node, deps: [...deps], isLocal,
+      rawIdx: rawNodes.length, name, annot, rhs, ast: parsed.node, deps: [...deps], isLocal,
       baseStratum, isWaveRoot, isNarrow, isSecret, isImpure, isUntrusted,
       isLazyGuard: annots.has('@lazyGuard'), isTotal: annots.has('@total'),
       domK: domK > 0 ? domK : (isLutCall ? 16 : 0), cEval: estCost, sVal, minTrips,
@@ -342,7 +417,6 @@ export function parseProgram(code) {
   if (rawNodes.length === 0 && !returnExpr) {
     return { ok: false, error: 'Empty program: add at least one binding or expression', repairs: [{ label: 'Insert sample binding', kind: 'snippet', replacement: '@reactive x = 42;\nx', hint: 'Add a binding or expression.' }] };
   }
-  // Kahn topological sort over defined bindings (supports Zed block-as-record out-of-order bindings & rejects cycles!).
   const indeg = new Array(rawNodes.length).fill(0);
   const outAdj = Array.from({ length: rawNodes.length }, () => []);
   for (const nd of rawNodes) {
@@ -354,13 +428,12 @@ export function parseProgram(code) {
       }
     }
   }
-  const ready = [];
+  const ready = new MinHeap();
   for (let i = 0; i < rawNodes.length; i += 1) if (indeg[i] === 0) ready.push(i);
   const nodes = [];
   const nameToId = new Map();
-  while (ready.length > 0) {
-    ready.sort((a, b) => a - b);
-    const rIdx = ready.shift();
+  while (ready.size > 0) {
+    const rIdx = ready.pop();
     const nd = { ...rawNodes[rIdx], id: nodes.length };
     nameToId.set(nd.name, nd.id);
     nodes.push(nd);
@@ -372,7 +445,7 @@ export function parseProgram(code) {
   if (nodes.length !== rawNodes.length) {
     return { ok: false, error: '#cyclicDependency: bindings form a dependency cycle', repairs: [{ label: 'Break cycle with explicit base value', kind: 'cycle_fix', replacement: 'x = 0;', hint: 'Pure Zed bindings must form an acyclic DAG.' }] };
   }
-  return { ok: true, nodes, nameToId, returnExpr, canonicalHash: cleaned.replace(/\s+/g, ' ').trim() };
+  return { ok: true, nodes, nameToId, returnExpr, canonicalHash: cleaned.replace(/\s+/g, ' ').trim(), schedulerOps: ready.ops };
 }
 
 export function isFullModuleSyntax(code) {
@@ -382,22 +455,25 @@ export function isFullModuleSyntax(code) {
     || /^\s*[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)\s*(?:->|=|\{)/m.test(s);
 }
 
-export function evaluateTopicForUi(runner, topic, code) {
-  const res = runner.eval(code);
+export function evaluateTopicForUi(runner, topic, code, opts = {}) {
+  const res = runner.eval(code, opts);
   if (res && res.ok) {
-    return { ok: true, mode: 'live', output: String(res.output ?? ''), inlays: Array.isArray(res.inlays) ? res.inlays : [], repairs: [], error: null };
+    return {
+      ok: true, mode: 'live', output: String(res.output ?? ''),
+      inlays: Array.isArray(res.inlays) ? res.inlays : [], repairs: [], error: null, dagViz: res.dagViz ?? null,
+    };
   }
   if (res && res.unsupportedSubset) {
     if (topic && code.trim() === topic.example.code.trim()) {
-      return { ok: true, mode: 'verified_example', output: topic.example.expectedOutput, inlays: topic.example.expectedTypes ?? [], repairs: [], error: null };
+      return { ok: true, mode: 'verified_offline', output: topic.example.expectedOutput, inlays: topic.example.expectedTypes ?? [], repairs: [], error: null, dagViz: null };
     }
     if (topic?.experiment && code.trim() === topic.experiment.tryCode.trim()) {
-      return { ok: true, mode: 'verified_experiment', output: '(Full-module Zed experiment loaded — edit reactive bindings or run via zedc)', inlays: topic.example.expectedTypes ?? [], repairs: [], error: null };
+      return { ok: true, mode: 'verified_offline_experiment', output: '(Full-module Zed experiment loaded — verified offline via zedc)', inlays: topic.example.expectedTypes ?? [], repairs: [], error: null, dagViz: null };
     }
-    return { ok: true, mode: 'full_module_preview', output: '(Full-module Zed code — live reactive subset runs bindings, units, and @reactive expressions)', inlays: topic?.example?.expectedTypes ?? [], repairs: [], error: null };
   }
   const errMsg = res?.error ?? 'evaluation failed';
-  return { ok: false, mode: 'error', error: errMsg, output: `Error: ${errMsg}`, inlays: [], repairs: Array.isArray(res?.repairs) ? res.repairs : [] };
+  const mode = res?.unsupportedSubset ? 'unsupported_subset' : 'error';
+  return { ok: false, mode, error: errMsg, output: `Error: ${errMsg}`, inlays: [], repairs: Array.isArray(res?.repairs) ? res.repairs : [], dagViz: null };
 }
 
 export function formatZedCanonical(code) {

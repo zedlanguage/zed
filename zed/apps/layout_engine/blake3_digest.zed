@@ -26,6 +26,7 @@ local b3_perm_idx() -> [int] = [
     2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8,
 ];
 
+// BLAKE3 quarter-round `G` mixing state indices `(a, b, c, d)` with rotations 16, 12, 8, 7.
 local b3_g(st: [int], a: int, b: int, c: int, d: int, mx: int, my: int) -> [int] {
     local va0 = b3_get(st, a);
     local vb0 = b3_get(st, b);
@@ -61,6 +62,7 @@ local b3_permute(m: [int]) -> [int] {
     for i in 0..<16 { b3_get(m, b3_get(p, i)) }
 }
 
+// 7-round BLAKE3 compression over `[cv0..7, iv0..3, ctr_lo, ctr_hi, blen, flags]` returning 8 words.
 b3_compress(cv: [int], m: [int], counter: int, block_len: int, flags: int) -> [int] {
     local iv = b3_iv();
     local st0: [int] = [
@@ -93,6 +95,7 @@ local b3_block_words(msg: [int], start: int, end_pos: int) -> [int] {
     }
 }
 
+// Hashes one <=1024-byte chunk (flags: `1=CHUNK_START`, `2=CHUNK_END`, `8=ROOT`).
 local b3_hash_chunk(msg: [int], chunk_start: int, chunk_end: int, chunk_idx: int, is_root: bool) -> [int] {
     local clen = chunk_end - chunk_start;
     local n_blocks = if clen == 0 { 1 } else { (clen + 63) div 64 };
@@ -148,6 +151,7 @@ local b3_words_to_bytes(words: [int]) -> [int] {
 }
 
 // Official BLAKE3-256 hash over an arbitrary byte slice `[int]` (`0..255` per element).
+// Multi-chunk inputs reduce right-to-left via parent CV stack (`4=PARENT`, `12=PARENT|ROOT`).
 b3_hash_bytes(msg: [int]) -> [int] {
     local n = msg.len();
     if n <= 1024 {

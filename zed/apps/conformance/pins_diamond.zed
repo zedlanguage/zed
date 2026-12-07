@@ -43,6 +43,7 @@ local cp_b3_round(st: [int], m: [int]) -> [int] {
     cp_b3_g(s6, 3, 4, 9, 14, cp_get(m, 14), cp_get(m, 15))
 }
 
+// BLAKE3 7-round block compression (`flags`: 1=CHUNK_START, 2=CHUNK_END, 4=PARENT, 8=ROOT, 32/64=KDF).
 local cp_b3_compress(cv: [int], m: [int], ctr: int, blen: int, flags: int) -> [int] {
     local iv = cp_b3_iv();
     local st0: [int] = [
@@ -101,6 +102,7 @@ local cp_b3_stack_push(stack: [int], depth: int, cv: [int]) -> [int] {
     }.st
 }
 
+// Single-chunk or Merkle-tree BLAKE3-256 returning 8 little-endian 32-bit digest words.
 local cp_b3_hash_words(msg: [int], key_cv: [int], base_flags: int) -> [int] {
     local n = msg.len();
     if n <= 1024 {
@@ -225,6 +227,7 @@ local cp_ht_slot(kh: int, keyh: int, mask: int) -> int =
 
 struct CpLineRes { status: int, has_at: bool, kh: int, keyh: int, k_start: int, hex_start: int, key_len: int }
 
+// Parses `<kind> <hex64> <key[@hash8]>`: `-11` malformed, `-12` bad hex64, `-14` qualifier mismatch.
 local cp_parse_one_line(raw: [int], pos: int, line_end: int) -> CpLineRes {
     local sp1 = cp_find_byte(raw, pos, line_end, 32);
     local sp2 = if sp1 + 1 <= line_end { cp_find_byte(raw, sp1 + 1, line_end, 32) } else { line_end };
@@ -349,6 +352,7 @@ struct CpDiamondVerdict { status: int, entries: int, qualified: int, coexisting:
 
 // Verifies a diamond dependency lockfile where two distinct pure versions of
 // a transitive package (`pkg@hashA`, `pkg@hashB`) coexist in one `zed.pins`.
+// Status: `0=OK`, `-15` digest tamper, `-16` unpinned dep, `-17` FFI conflict, `-18` identical hashes.
 cp_verify_diamond_pins(
     pins_raw: [int], key_a: [int], rel_a: [int], bytes_a: [int], ffi_a: bool,
     key_b: [int], rel_b: [int], bytes_b: [int], ffi_b: bool,
@@ -420,6 +424,7 @@ local cp_o1_batch_tail(ks: [int], vs: [int], mask: int, count: int, r: int, acc:
         cp_o1_batch_tail(ks, vs, mask, count, r - 1, bitAnd(acc + v, cp_mask42()))
     };
 
+// `O(1)` lookup batch over the open-addressed pin table (used for PMU scaling checks).
 cp_pin_table_lookup_o1(ks: [int], vs: [int], mask: int, count: int, reps: int) -> int =
     if count <= 0 { 0 } else { cp_o1_batch_tail(ks, vs, mask, count, reps, 0) };
 
@@ -428,6 +433,7 @@ local cp_lin_scan_tail(ks: [int], target: int, i: int, n: int, acc: int) -> int 
         cp_lin_scan_tail(ks, target, i + 1, n, if cp_get(ks, i) == target { acc + 1 } else { acc })
     };
 
+// Deliberate `O(N)` linear scan negative control contrasting with `cp_pin_table_lookup_o1`.
 cp_pin_linear_scan_neg(ks: [int], target: int) -> int = cp_lin_scan_tail(ks, target, 0, ks.len(), 0);
 
 cp_bench_parse_pins(raw: [int]) -> int {

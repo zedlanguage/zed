@@ -1,10 +1,10 @@
 // Top-level self-hosted verification, release packaging & differential oracle suite
 // (`R9-02c/self-proofs`, `zed/verify/self_proofs.zed`):
-// Coordinates self-proof attestation across all four verification pillars:
-//   1. `self_proofs/trace_order_self.zed` — Pure-Zed `TraceOrderCert` (1-to-1 with Lean `sound_trace_order_cert`)
+// Coordinates self-proof attestation across all five verification modules:
+//   1. `self_proofs/trace_order_self.zed` — `TraceOrderCert` (1-to-1 with Lean `sound_trace_order_cert`)
 //   2. `self_proofs/checker_invariants.zed` — Tarjan SCC termination, Perceus RC balance, `@cryptosafe` NI
 //   3. `self_proofs/proof_replay_self.zed` — `zed.proof --replay-only` binary wire & schema parity
-//   4. `self_proofs/release_pkg.zed` — Static single-binary `< 1 MB` release packaging, BLAKE3 manifest & `O(1)` lookup
+//   4. `self_proofs/release_pkg.zed` — Static `< 1 MB` release packaging, BLAKE3 manifest & `O(1)` lookup
 //   5. `self_proofs/llvm_oracle.zed` — Pure-Zed native backend vs. LLVM/Cranelift/kernel differential oracle
 
 struct SelfProofAttestation {
@@ -19,6 +19,7 @@ local sp_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds 
 
 // Fail-closed unified attestation check: ALL 7 subsystem verdicts MUST be strictly valid (`>= 0`,
 // and `trace_order_status == 0`, `release_status == 0`, `oracle_status == 0`).
+// Returns `0` on full pass, or `-101..-107` identifying the first failing pillar.
 sp_attest_all_pillars(
     trace_order_status: int,
     scc_status: int,
@@ -55,6 +56,7 @@ sp_attest_all_pillars(
     }
 }
 
+// Maps negative attestation status codes (`-101..-107`) to typed failure atoms.
 sp_attest_to_atom(
     status: int,
 ) -> int | #traceOrderFailed | #sccTerminationFailed | #rcConservationFailed | #cryptosafeFailed | #proofReplayFailed | #releasePkgFailed | #oracleDivergence =

@@ -184,6 +184,8 @@ function verifyTocPagesAndAnchors() {
   }
 
   return {
+    toc,
+    tocTopics,
     pageRecords,
     topicIds,
     anchors,
@@ -240,22 +242,40 @@ function verifyDocDirectives(siteInfo) {
     return { ok: false, err: 'unknownKind' };
   }
 
-  // Positive verification over ALL 26 pages ({@link}, {@type}, {@sig}, {@source}, {@eval}).
-  let checked = 0;
-  for (const page of siteInfo.pageRecords) {
-    const d = decls.get(page.id);
-    for (const dir of [
-      { kind: 'link', target: page.anchor },
-      { kind: 'type', target: 'Map(Utf8String, int[1..])' },
-      { kind: 'sig', target: page.id, expected: d.sig },
-      { kind: 'source', target: page.id, expected: d.source },
-      { kind: 'eval', target: page.id, pure: true, expected: d.expectedOutput, actual: d.expectedOutput },
-    ]) {
-      const res = checkDirective(dir);
-      assert.equal(res.ok, true, `Directive ${dir.kind}@${page.id} failed: ${res.err}`);
-      checked += 1;
+  function runTocDirectives(tocObj) {
+    let okCount = 0;
+    const errs = [];
+    for (const tier of tocObj.tiers) {
+      for (const topic of tier.topics) {
+        const ex = topic.example;
+        const sig = (ex.expectedTypes && ex.expectedTypes[0]) || `${topic.id}: () -> int`;
+        for (const dir of [
+          { kind: 'link', target: topic.anchor },
+          { kind: 'type', target: 'Map(Utf8String, int[1..])' },
+          { kind: 'sig', target: topic.id, expected: sig },
+          { kind: 'source', target: topic.id, expected: ex.code },
+          { kind: 'eval', target: topic.id, pure: true, expected: decls.get(topic.id).expectedOutput, actual: ex.expectedOutput },
+        ]) {
+          const res = checkDirective(dir);
+          if (res.ok) okCount += 1;
+          else errs.push({ topic: topic.id, kind: dir.kind, err: res.err });
+        }
+      }
     }
+    return { okCount, errs };
   }
+
+  // Positive verification over ALL 26 topics comparing user-visible `toc.json` against `pages/*.json`.
+  const pos = runTocDirectives(siteInfo.toc);
+  assert.equal(pos.errs.length, 0, `Directive failures: ${JSON.stringify(pos.errs)}`);
+  const checked = pos.okCount;
+
+  // In-memory tamper test: mutating `toc.tiers[0].topics[0].example.code` must trigger exactly one `staleSource`.
+  const tamperedToc = JSON.parse(JSON.stringify(siteInfo.toc));
+  tamperedToc.tiers[0].topics[0].example.code += 'x';
+  const tamRes = runTocDirectives(tamperedToc);
+  assert.equal(tamRes.errs.length, 1, `expected 1 staleSource tamper error, got ${JSON.stringify(tamRes.errs)}`);
+  assert.equal(tamRes.errs[0].err, 'staleSource');
 
   // Negative tamper checks MUST fail closed.
   assert.equal(checkDirective({ kind: 'link', target: '#nonexistent-topic' }).err, 'brokenLink');
@@ -367,7 +387,13 @@ async function verifyReactivePlaygroundAndWasm() {
     if (wasmDigestFirst === null) wasmDigestFirst = init.wasmDigest.digest;
     else assert.equal(init.wasmDigest.digest, wasmDigestFirst, 'Wasm digest must be profile-invariant');
 
-    const values = [init.value];
+    const toSafeNum = (v) => {
+      assert.equal(typeof v, 'bigint', `expected bigint wave value, got ${typeof v}`);
+      const n = Number(v);
+      assert.equal(Number.isSafeInteger(n), true, `unsafe integer ${v}`);
+      return n;
+    };
+    const values = [toSafeNum(init.value)];
     let totalCutoffs = 0;
     for (let i = 1; i < SHARED_WAVES.length; i += 1) {
       const v = SHARED_WAVES[i];
@@ -387,7 +413,7 @@ async function verifyReactivePlaygroundAndWasm() {
         assert.equal(wave.dagViz.nodes.find((n) => n.name === 'base_factor').evalStatus, 'cached_cold');
         assert.equal(wave.dagViz.nodes.find((n) => n.name === 'pre_table').evalStatus, 'cached_cold');
       }
-      values.push(wave.value);
+      values.push(toSafeNum(wave.value));
     }
 
     // Verify stratum coloring & security ceiling (`key_sched` is always SecretIsolated + InlineRecompute).

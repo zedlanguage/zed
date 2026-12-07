@@ -20,6 +20,7 @@ pow(positional a, positional b) = if b <= 0 { 1 } else { wrap(a * pow(a, b - 1))
 apply(positional o, positional a, positional b) = wrap(
   if o == "+" { a + b } else if o == "-" { a - b } else if o == "*" { a * b } else { pow(a, b) });
 
+// Pops the top operator and its two operands, pushing the mod-65536 wrapped result.
 reduce1(positional s) = {
   b = s.vals.last else #none -> 0;
   a = s.vals[s.vals::len - 2] else #outOfBounds -> 0;
@@ -27,6 +28,7 @@ reduce1(positional s) = {
   Stacks(vals: s.vals.take(s.vals::len - 2) ++ [apply(o, a, b)], ops: s.ops.take(s.ops::len - 1))
 };
 
+// Left-associative ops pop on `>=` precedence; right-associative `^` pops only on `>`.
 pops(positional s, positional o) =
   if s.ops::len == 0 { false }
   else if prec(s.ops.last else #none -> "+") > prec(o) { true }
@@ -40,6 +42,7 @@ step(positional s, positional tok) =
   if isOp(tok) { r = reduceFor(s, tok); Stacks(vals: r.vals, ops: r.ops ++ [tok]) }
   else { Stacks(vals: s.vals ++ [wrap(int(tok) else #invalid -> 0)], ops: s.ops) };
 
+// Runs `t in 0..=toks::len` so the final step `t == toks::len` flushes pending operators.
 evalLine(positional l) = {
   toks = l.split(" ");
   run = loop t {

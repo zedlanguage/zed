@@ -2,6 +2,7 @@
 // Defines the Stage-1 bootstrap contract, hermetic environment checks, TCB scope/premises
 // budget invariants, and reproducible binary identity verification helpers.
 
+// Four pinned Stage-1 TCB premises: `os_kernel`, `dynamic_loader`, `cpu_isa`, `pinned_clif_shim`.
 s1_expected_tcb_premises() -> int = 4;
 
 struct Stage1HermeticCheck {

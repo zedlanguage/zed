@@ -255,21 +255,21 @@ local dv_check_one_dir(
         match d_idx.get(tgt) {
             #notFound -> 1,
             idx -> if dv_get(decl_public, idx, 0) == 0 { 2 }
-                   else if exp != "" && exp != dv_get_s(decl_sigs, idx, "") { 4 }
+                   else if exp == "" || exp != dv_get_s(decl_sigs, idx, "") { 4 }
                    else { 0 },
         }
     } else if kind == 3 {
         match d_idx.get(tgt) {
             #notFound -> 1,
             idx -> if dv_get(decl_public, idx, 0) == 0 { 2 }
-                   else if exp != "" && exp != dv_get_s(decl_srcs, idx, "") { 5 }
+                   else if exp == "" || exp != dv_get_s(decl_srcs, idx, "") { 5 }
                    else { 0 },
         }
     } else if kind == 4 {
         // flg bit 0 = is_pure, bit 1 = eval_failed
         if bitAnd(flg, 1) == 0 { 6 }
         else if bitAnd(flg, 2) != 0 { 7 }
-        else if exp != "" && exp != act { 8 }
+        else if exp == "" || exp != act { 8 }
         else { 0 }
     } else {
         9
@@ -352,9 +352,10 @@ dv_verify_profile_commutation(
     waves: Vec(int),
     profile_outputs: Vec(int),
     expected_digest: int,
+    observed_cutoffs: Vec(int),
 ) -> DvCommuteReport {
     local w_len = waves.len;
-    if w_len <= 0 || profile_outputs.len != w_len * 4 {
+    if w_len <= 0 || profile_outputs.len != w_len * 4 || observed_cutoffs.len != 4 {
         DvCommuteReport(status: -8, waves_checked: 0, cutoffs: 0, digest: 0)
     } else {
         local st = loop i {
@@ -377,11 +378,15 @@ dv_verify_profile_commutation(
             dig' = dv_mix(dig, oracle * 17 + i);
         };
         local dig_ok = expected_digest == 0 || expected_digest == st.dig;
+        local obs_ok = dv_get(observed_cutoffs, 0, -1) == 0
+            && dv_get(observed_cutoffs, 1, -1) == st.cuts
+            && dv_get(observed_cutoffs, 2, -1) == st.cuts
+            && dv_get(observed_cutoffs, 3, -1) == st.cuts;
         DvCommuteReport(
-            status: if st.err != 0 || !dig_ok { -8 } else { 0 },
+            status: if st.err != 0 || !dig_ok || !obs_ok { -8 } else { 0 },
             waves_checked: w_len,
             cutoffs: st.cuts,
-            digest: if st.err == 0 && dig_ok { st.dig } else { 0 },
+            digest: if st.err == 0 && dig_ok && obs_ok { st.dig } else { 0 },
         )
     }
 }
@@ -442,7 +447,7 @@ main() -> int = {
         767, 767, 800, 800, 752,
         767, 767, 800, 800, 752,
     ];
-    local com = dv_verify_profile_commutation(waves, outs, 0);
+    local com = dv_verify_profile_commutation(waves, outs, 0, [0, 2, 2, 2]);
     local grid_ok = dv_verify_colspan_grid(2, 4, [0, 2, 6], [2, 2, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1]);
     local grid_bad = dv_verify_colspan_grid(2, 4, [0, 2, 5], [2, 1, 1, 1, 1], [1, 1, 1, 1, 1]);
     local sweep = dv_bench_toc_directive_sweep(26);

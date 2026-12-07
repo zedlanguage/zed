@@ -38,10 +38,12 @@ static ALLOC: CountingAllocator = CountingAllocator;
 type BenchRes = Result<(), Box<dyn Error>>;
 
 const LIVE_EVOLVE_BUNDLE: &[&str] = &[
+    "zed/tooling/repl/futamura_zir.zed",
     "zed/tooling/lsp_core/dag.zed",
     "zed/tooling/lsp_core/unit_image.zed",
     "zed/tooling/lsp_core.zed",
     "zed/tooling/lsp_handlers/hover_inlay.zed",
+    "zed/tooling/lsp_core/live_evolve/root_index.zed",
     "zed/tooling/lsp_core/live_evolve/reconcile.zed",
     "zed/tooling/lsp_core/live_evolve/stack_patch.zed",
     "zed/tooling/lsp_core/live_evolve.zed",

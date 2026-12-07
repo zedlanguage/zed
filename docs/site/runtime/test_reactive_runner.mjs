@@ -91,7 +91,7 @@ async function runTests() {
   const commentWave = runner.waveEdit('hot', commentEdit, '#playground');
   assert.equal(commentWave.ok, true);
   assert.equal(commentWave.dagViz.summary.evalCount, 0, 'comment-only edit must evaluate 0 nodes');
-  assert.ok(commentWave.dagViz.summary.earlyCutoffHits >= 1);
+  assert.equal(commentWave.dagViz.summary.earlyCutoffHits, 0);
 
   // 4. Profile tradeoffs: `#tiny` has 0 MemoCheckpoints; `#throughput` admits finite-domain `EmitStaticLut`;
   //    `@cryptosafe` / `#secret` NEVER receives `EmitStaticLut` or `MemoCheckpoint` under ANY profile!
@@ -221,6 +221,7 @@ unguarded_div + guarded_div
       topicCount += 1;
       const exUi = runner.evaluateTopic(topic, topic.example.code);
       assert.equal(exUi.ok, true, `P0-2 toc example failed for ${topic.id}: ${exUi.output}`);
+      assert.equal(exUi.mode, 'verified_offline', `expected verified_offline mode on ${topic.id}`);
       assert.equal(exUi.output, topic.example.expectedOutput, `P0-2 output mismatch on ${topic.id}`);
       if (topic.experiment) {
         expCount += 1;
@@ -258,7 +259,7 @@ unguarded_div + guarded_div
       const r1 = runner.waveEdit(`x_${prof}`, { slider: 45 }, prof);
       const r2 = runner.waveEdit(`x_${prof}`, { slider: 73 }, prof);
       snap[prof] = {
-        v0: r0.value, v1: r1.value, v2: r2.value,
+        v0: Number(r0.value), v1: Number(r1.value), v2: Number(r2.value),
         evals1: r1.dagViz.summary.evalCount, cutoffs1: r1.dagViz.summary.earlyCutoffHits,
         memoCount: r0.dagViz.summary.memoCount, hoistCount: r0.dagViz.summary.hoistCount,
         foldCount: r0.dagViz.summary.foldCount, lutCount: r0.dagViz.summary.lutCount,

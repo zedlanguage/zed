@@ -24,6 +24,7 @@ local ci_fill(n: int, val: int) -> Vec(int) = loop {
 // (`edge_strict_drop[e] == 0`) MUST be acyclic (proved via iterative Tarjan SCC).
 // Errors: -20 malformed CSR, -21 unranked cycle in zero-drop subgraph, -22 rank-drop violation.
 
+// Validates CSR structure: `fwd_off[0] == 0`, `fwd_off[n] == E`, monotonic offsets, `0 <= dst < n`.
 local ci_csr_ok(n: int, fwd_off: Vec(int), fwd_dst: Vec(int)) -> int {
     if ci_get(fwd_off, 0, -1) != 0 || ci_get(fwd_off, n, -1) != fwd_dst.len {
         -20
@@ -51,6 +52,7 @@ local ci_csr_ok(n: int, fwd_off: Vec(int), fwd_dst: Vec(int)) -> int {
     }
 }
 
+// Iterative Tarjan SCC over zero-drop edges; returns SCC count or `-21` on self-loop / SCC size >= 2.
 local ci_tarjan_zero_drop_acyclic(
     n: int, fwd_off: Vec(int), fwd_dst: Vec(int), edge_strict_drop: Vec(int),
 ) -> int {
@@ -133,6 +135,7 @@ local ci_tarjan_zero_drop_acyclic(
     if st.has_cyc { -21 } else { st.scc_cnt }
 }
 
+// Verifies non-negative ranks, edge drop bounds (`0 => rv<=ru`, `1 => rv<ru`), and zero-drop acyclicity.
 ci_verify_scc_termination(
     n: int, fwd_off: Vec(int), fwd_dst: Vec(int),
     edge_strict_drop: Vec(int), node_rank: Vec(int),
@@ -179,6 +182,7 @@ ci_verify_scc_termination(
 // Errors: -30 malformed, -31 overwrite leak, -32 dup-after-free, -33 double-free,
 //         -34 use-after-free, -35 premature reuse, -36 unfreed leak, -37 conservation mismatch.
 
+// Replays RC operations enforcing unique-owner reuse, zero leaks, and `alloc + dup == drop + live_out`.
 ci_verify_rc_conservation(num_vars: int, op_kind: Vec(int), op_var: Vec(int), op_live_after: Vec(int)) -> int {
     local nops = op_kind.len;
     if num_vars < 0 || op_var.len != nops || op_live_after.len != nops {
@@ -244,6 +248,7 @@ ci_verify_rc_conservation(num_vars: int, op_kind: Vec(int), op_var: Vec(int), op
 //      5=DivMod(a0,a1), 6=LutIndex(a0=base,a1=idx), 7=Wipe(a0), 8=ApproxOp.
 // Errors: -40 malformed, -41 secret branch, -42 secret div/mod, -43 secret index, -44 approx forbidden.
 
+// Single-pass SSA taint propagation (`1 = secret`); returns secret node count or `-40..-44`.
 ci_verify_cryptosafe_ni(
     num_nodes: int, op_kind: Vec(int), a0: Vec(int), a1: Vec(int),
     a2: Vec(int), init_secret: Vec(int), is_approx: int,
@@ -308,6 +313,7 @@ ci_verify_cryptosafe_ni(
     }
 }
 
+// Linear `O(N)` scaling driver constructing valid SCC, RC, and constant-time instances of size `n`.
 ci_bench_self_proofs_linear(n: int) -> int {
     local count = if n < 4 { 4 } else { n };
     local scc_g = loop {

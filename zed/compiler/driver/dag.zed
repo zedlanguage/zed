@@ -1,15 +1,24 @@
 // Self-hosted incremental `CompileDag` dirty-cone workspace pipeline
 // (`L0 -> L1 -> L2 -> L3 -> RT/Codegen`), glitch-free `(topo_rank, unit_id)`
 // binary-heap wave propagation (`max_check_exec <= 1`), and O(1) Adapton early
-// cutoff (`zed/compiler/driver/dag.zed`).
+// cutoff (`zed/compiler/driver/dag.zed`), bound onto external `libzed.ds`.
+
+import libzed.ds as lds;
+
+// --- Compact Perceus-Friendly Array Helpers ---
+
+local dag_get(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
+
+local dag_get_m1(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> -1;
+
+local dag_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+
+local dag_adj(adj: [[int]], i: int) -> [int] = adj[i] else #outOfBounds -> [];
 
 // --- Deterministic 5-Stage Pipeline Digest Mixer (`L0 -> L1 -> L2 -> L3 -> RT`) ---
 
-local dag_mask42() -> int = 4398046511103;
-local dag_prime() -> int = 1000003;
-
 local dag_mix1(s: int, v: int) -> int =
-    bitAnd(bitXor(bitAnd(s, dag_mask42()), bitAnd(v, dag_mask42())) * dag_prime() + 1469598103, dag_mask42());
+    bitAnd(bitXor(bitAnd(s, 4398046511103), bitAnd(v, 4398046511103)) * 1000003 + 1469598103, 4398046511103);
 
 dag_stage_mix(stage_tag: int, ilo: int, ihi: int, blo: int, bhi: int) -> (int, int) = {
     local l0 = dag_mix1(dag_mix1(stage_tag, ilo), blo);
@@ -17,455 +26,279 @@ dag_stage_mix(stage_tag: int, ilo: int, ihi: int, blo: int, bhi: int) -> (int, i
     (dag_mix1(l0, h0), dag_mix1(h0, l0))
 };
 
-local dag_dep_iface_acc(deps: [int], eff_lo: [int], eff_hi: [int]) -> (int, int) = {
-    local acc = loop j {
+// Evaluates `(art_lo, art_hi, eff_lo, eff_hi)` for one unit across all 5 stages.
+local dag_eval_unit(
+    u: int, ilo: int, ihi: int, blo: int, bhi: int, reexp: bool, deps: [int], eilo: [int], eihi: [int],
+) -> (int, int, int, int) = {
+    local da = loop j {
         while j < deps.len;
-        initial dl = 2199023255579;
-        initial dh = 1099511628211;
-        local dep = deps[j] else #outOfBounds -> 0;
-        dl' = dag_mix1(dl, eff_lo[dep] else #outOfBounds -> 0);
-        dh' = dag_mix1(dh, eff_hi[dep] else #outOfBounds -> 0);
+        initial dl = 2199023255579; initial dh = 1099511628211;
+        local dep = dag_get(deps, j);
+        dl' = dag_mix1(dl, dag_get(eilo, dep));
+        dh' = dag_mix1(dh, dag_get(eihi, dep));
     };
-    (acc.dl, acc.dh)
+    local s0 = dag_stage_mix(10 + u, ilo, ihi, blo, bhi);
+    local s1 = dag_stage_mix(20 + u, s0[0], s0[1], da.dl, da.dh);
+    local s2 = dag_stage_mix(30 + u, s1[0], s1[1], ilo, blo);
+    local s3 = dag_stage_mix(40 + u, s2[0], s2[1], ihi, bhi);
+    local art = dag_stage_mix(50 + u, s3[0], s3[1], da.dl, da.dh);
+    local eff = if reexp && deps.len > 0 { dag_stage_mix(60 + u, ilo, ihi, da.dl, da.dh) } else { (ilo, ihi) };
+    (art[0], art[1], eff[0], eff[1])
 };
 
-// Pure effective interface digest depending ONLY on own interface and deps' effective interfaces
-// (never private body digests), guaranteeing bit-exact incremental-vs-cold parity under early cutoff.
-local dag_compute_eff_iface(
-    unit_id: int, ilo: int, ihi: int, reexp: bool, deps_len: int, dep_dl: int, dep_dh: int,
-) -> (int, int) =
-    if reexp && deps_len > 0 { dag_stage_mix(60 + unit_id, ilo, ihi, dep_dl, dep_dh) } else { (ilo, ihi) };
+local dag_eval_at(
+    u: int, ilo: [int], ihi: [int], blo: [int], bhi: [int], reexp: [bool], fwd_adj: [[int]], eilo: [int], eihi: [int],
+) -> (int, int, int, int) =
+    dag_eval_unit(
+        u, dag_get(ilo, u), dag_get(ihi, u), dag_get(blo, u), dag_get(bhi, u),
+        reexp[u] else #outOfBounds -> false, dag_adj(fwd_adj, u), eilo, eihi,
+    );
 
-local dag_compile_unit_stages(
-    unit_id: int, ilo: int, ihi: int, blo: int, bhi: int, dep_dl: int, dep_dh: int,
-) -> (int, int) = {
-    local s0 = dag_stage_mix(10 + unit_id, ilo, ihi, blo, bhi);
-    local s1 = dag_stage_mix(20 + unit_id, s0[0], s0[1], dep_dl, dep_dh);
-    local s2 = dag_stage_mix(30 + unit_id, s1[0], s1[1], ilo, blo);
-    local s3 = dag_stage_mix(40 + unit_id, s2[0], s2[1], ihi, bhi);
-    dag_stage_mix(50 + unit_id, s3[0], s3[1], dep_dl, dep_dh)
-};
+// --- Unboxed Binary Min-Heap Keyed by `(topo_rank << 30) | unit_id` ---
 
-local dag_fill_int(n: int, val: int) -> [int] = {
-    local sim = loop i {
-        while i < n;
-        initial acc: [int] = [];
-        acc' = acc.push(val);
-    };
-    sim.acc
-};
+local dag_swap(h: [int], i: int, j: int, vi: int, vj: int) -> [int] =
+    dag_set(dag_set(h, i, vj), j, vi);
 
-// --- Binary Min-Heap Keyed by `(topo_rank, unit_id)` for O(C log C) Glitch-Free Waves ---
-
-local dag_heap_less(a: (int, int), b: (int, int)) -> bool =
-    a[0] < b[0] || (a[0] == b[0] && a[1] < b[1]);
-
-local dag_heap_push(h0: [(int, int)], item: (int, int)) -> [(int, int)] = {
+local dag_heap_push(h0: [int], item: int) -> [int] = {
     local h1 = h0.push(item);
-    local sift = loop {
-        initial h = h1;
-        initial idx = h1.len - 1;
+    loop {
+        initial h = h1; initial idx = h1.len - 1;
         while idx > 0;
         local par = (idx - 1) div 2;
-        local cur_v = h[idx] else #outOfBounds -> (0, 0);
-        local par_v = h[par] else #outOfBounds -> (0, 0);
-        local swap = dag_heap_less(cur_v, par_v);
-        local h_sw: [(int, int)] = if swap {
-            local ha: [(int, int)] = h.set(idx, par_v) else #outOfBounds -> h;
-            ha.set(par, cur_v) else #outOfBounds -> ha
-        } else {
-            h
-        };
-        h' = h_sw;
-        idx' = if swap { par } else { 0 };
-    };
-    sift.h
+        local cv = dag_get(h, idx);
+        local pv = dag_get(h, par);
+        local sw = cv < pv;
+        h' = if sw { dag_swap(h, idx, par, cv, pv) } else { h };
+        idx' = if sw { par } else { 0 };
+    }.h
 };
 
-local dag_heap_pop(h0: [(int, int)]) -> ([(int, int)], (int, int)) = {
-    local zero_item: (int, int) = (-1, -1);
-    local top: (int, int) = h0[0] else #outOfBounds -> zero_item;
+local dag_heap_pop(h0: [int]) -> ([int], int) = {
+    local top = dag_get_m1(h0, 0);
     local popped = h0.pop() else #empty -> (h0, top);
-    local h_rem: [(int, int)] = popped[0];
-    local last: (int, int) = popped[1];
-    if h_rem.len == 0 {
-        (h_rem, top)
-    } else {
-        local h1: [(int, int)] = h_rem.set(0, last) else #outOfBounds -> h_rem;
-        local sift = loop {
-            initial h: [(int, int)] = h1;
-            initial idx = 0;
-            initial done = false;
+    local h_rem = popped[0];
+    if h_rem.len == 0 { (h_rem, top) } else {
+        local h1 = dag_set(h_rem, 0, popped[1]);
+        local settled = loop {
+            initial h = h1; initial idx = 0; initial done = false;
             while !done;
-            local l = idx * 2 + 1;
-            local r = l + 1;
-            local cur_v: (int, int) = h[idx] else #outOfBounds -> zero_item;
-            local best1 = if l < h.len && dag_heap_less(h[l] else #outOfBounds -> cur_v, cur_v) { l } else { idx };
-            local best1_v: (int, int) = h[best1] else #outOfBounds -> cur_v;
-            local best = if r < h.len && dag_heap_less(h[r] else #outOfBounds -> best1_v, best1_v) { r } else { best1 };
-            local best_v: (int, int) = h[best] else #outOfBounds -> cur_v;
-            local h_next: [(int, int)] = if best != idx {
-                local ha: [(int, int)] = h.set(idx, best_v) else #outOfBounds -> h;
-                ha.set(best, cur_v) else #outOfBounds -> ha
-            } else {
-                h
-            };
-            h' = h_next;
-            idx' = best;
-            done' = best == idx;
-        };
-        (sift.h, top)
+            local l = idx * 2 + 1; local r = l + 1;
+            local cv = dag_get(h, idx);
+            local lv = if l < h.len { dag_get(h, l) } else { cv };
+            local b1 = if lv < cv { l } else { idx };
+            local b1v = if lv < cv { lv } else { cv };
+            local rv = if r < h.len { dag_get(h, r) } else { b1v };
+            local best = if rv < b1v { r } else { b1 };
+            local bv = if rv < b1v { rv } else { b1v };
+            h' = if best != idx { dag_swap(h, idx, best, cv, bv) } else { h };
+            idx' = best; done' = best == idx;
+        }.h;
+        (settled, top)
     }
 };
 
 // --- `CompileDag` Data Model, Validated Initialization & Incremental Edit Waves ---
 
 struct DagUnitInput {
-    unit_id: int,
-    iface_lo: int,
-    iface_hi: int,
-    body_lo: int,
-    body_hi: int,
-    reexports_deps: bool,
+    unit_id: int, iface_lo: int, iface_hi: int, body_lo: int, body_hi: int, reexports_deps: bool,
 }
 
 struct CompileDag {
-    num_units: int,
-    topo_order: [int],
-    topo_rank: [int],
-    fwd_adj: [[int]],
-    rev_adj: [[int]],
-    iface_lo: [int],
-    iface_hi: [int],
-    eff_iface_lo: [int],
-    eff_iface_hi: [int],
-    body_lo: [int],
-    body_hi: [int],
-    art_lo: [int],
-    art_hi: [int],
-    reexports_deps: [bool],
-    wave_epoch: int,
-    last_max_check_exec: int,
-    total_checked: int,
-    total_cutoffs: int,
+    num_units: int, topo_order: [int], topo_rank: [int], fwd_adj: [[int]], rev_adj: [[int]],
+    iface_lo: [int], iface_hi: [int], eff_iface_lo: [int], eff_iface_hi: [int],
+    body_lo: [int], body_hi: [int], art_lo: [int], art_hi: [int], reexports_deps: [bool],
+    wave_epoch: int, last_max_check_exec: int, total_checked: int, total_cutoffs: int,
 }
 
 type DagInitRes = #dagOk(CompileDag) | #dagInvalidInput;
 
 struct EditWaveReport {
-    dag: CompileDag,
-    checked_units: [int],
-    cutoff_units: [int],
-    skipped_downstream: int,
-    max_check_exec: int,
-    early_cutoff: bool,
-    wave_epoch: int,
+    dag: CompileDag, checked_units: [int], cutoff_units: [int], skipped_downstream: int,
+    max_check_exec: int, early_cutoff: bool, wave_epoch: int,
 }
 
 type DagEditRes = #editOk(EditWaveReport) | #editInvalidUnit;
 
-// Validates topological permutation, strict `rank[dep] < rank[importer]` precedence,
-// and exact O(V + E) multiset transpose `rev_adj == fwd_adj^T` in a single non-cloned 2-pass loop.
-local dag_topo_valid(num_units: int, topo_order: [int], topo_rank: [int], fwd_adj: [[int]], rev_adj: [[int]]) -> bool =
-    if num_units < 0 || topo_order.len != num_units || topo_rank.len != num_units || fwd_adj.len != num_units || rev_adj.len != num_units {
-        false
-    } else {
-        local perm = loop k {
-            while k < num_units;
-            initial seen = dag_fill_int(num_units, 0);
-            initial ok = true;
-            local u = topo_order[k] else #outOfBounds -> -1;
-            local in_rng = u >= 0 && u < num_units;
-            local fresh = in_rng && (seen[u] else #outOfBounds -> 1) == 0;
-            local rk_ok = in_rng && (topo_rank[u] else #outOfBounds -> -1) == k;
-            seen' = if fresh { seen.set(u, 1) else #outOfBounds -> seen } else { seen };
-            ok' = ok && fresh && rk_ok;
+local dag_check_edges(
+    n: int, topo_rank: [int], adj: [[int]], bal0: Map(int, int), is_rev: bool,
+) -> (Map(int, int), int, bool) = {
+    local delta = if is_rev { -1 } else { 1 };
+    local pass = loop a {
+        while a < n;
+        initial bal = bal0; initial tot = 0; initial ok = true;
+        local ra = dag_get_m1(topo_rank, a);
+        local lo_r = if is_rev { ra + 1 } else { 0 };
+        local hi_r = if is_rev { n } else { ra };
+        local nbrs = dag_adj(adj, a);
+        local c = loop j {
+            while j < nbrs.len;
+            initial b = bal; initial lok = true;
+            local nb = dag_get_m1(nbrs, j);
+            local rnb = dag_get_m1(topo_rank, nb);
+            local ek = if is_rev { nb * n + a } else { a * n + nb };
+            local prev = b[ek] else #notFound -> 0;
+            local eok = rnb >= lo_r && rnb < hi_r && (!is_rev || prev > 0);
+            b' = if eok { b.set(ek, prev + delta) } else { b };
+            lok' = lok && eok;
         };
-        if !perm.ok {
-            false
-        } else {
-            local two = loop dir {
-                while dir < 2;
-                initial bal: Map(int, int) = Map();
-                initial fwd_tot = 0;
-                initial rev_tot = 0;
-                initial ok = true;
-                local is_rev = dir == 1;
-                local adj = if is_rev { rev_adj } else { fwd_adj };
-                local pass = loop a {
-                    while a < num_units && ok;
-                    initial b_cur = bal;
-                    initial tot = 0;
-                    initial pok = true;
-                    local ra = topo_rank[a] else #outOfBounds -> -1;
-                    local empty_l: [int] = [];
-                    local nbrs = adj[a] else #outOfBounds -> empty_l;
-                    local chk = loop j {
-                        while j < nbrs.len;
-                        initial b = b_cur;
-                        initial lok = true;
-                        local nb = nbrs[j] else #outOfBounds -> -1;
-                        local in_r = nb >= 0 && nb < num_units;
-                        local rnb = if in_r { topo_rank[nb] else #outOfBounds -> -1 } else { -1 };
-                        local ord_ok = if is_rev { in_r && rnb > ra } else { in_r && rnb < ra };
-                        local ek = if is_rev { nb * num_units + a } else { a * num_units + nb };
-                        local prev = if ord_ok { b[ek] else #notFound -> 0 } else { 0 };
-                        local eok = if is_rev { ord_ok && prev > 0 } else { ord_ok };
-                        b' = if eok { b.set(ek, if is_rev { prev - 1 } else { prev + 1 }) } else { b };
-                        lok' = lok && eok;
-                    };
-                    b_cur' = chk.b;
-                    tot' = tot + nbrs.len;
-                    pok' = pok && chk.lok;
-                };
-                bal' = pass.b_cur;
-                fwd_tot' = if is_rev { fwd_tot } else { pass.tot };
-                rev_tot' = if is_rev { pass.tot } else { rev_tot };
-                ok' = ok && pass.pok;
-            };
-            two.ok && two.fwd_tot == two.rev_tot
+        bal' = c.b; tot' = tot + nbrs.len; ok' = ok && c.lok;
+    };
+    (pass.bal, pass.tot, pass.ok)
+};
+
+local dag_topo_valid(n: int, topo_order: [int], topo_rank: [int], fwd_adj: [[int]], rev_adj: [[int]]) -> bool =
+    if n < 0 || topo_order.len != n || topo_rank.len != n || fwd_adj.len != n || rev_adj.len != n { false } else {
+        local perm = loop k {
+            while k < n;
+            initial seen = lds.fill_ints(n, 0); initial ok = true;
+            local u = dag_get_m1(topo_order, k);
+            local fresh = u >= 0 && u < n && dag_get(seen, u) == 0;
+            seen' = if fresh { dag_set(seen, u, 1) } else { seen };
+            ok' = ok && fresh && dag_get_m1(topo_rank, u) == k;
+        }.ok;
+        if !perm { false } else {
+            local fp = dag_check_edges(n, topo_rank, fwd_adj, Map(), n == 4611686018427387903);
+            if !fp[2] { false } else {
+                local rp = dag_check_edges(n, topo_rank, rev_adj, fp[0], n != 4611686018427387903);
+                rp[2] && fp[1] == rp[1]
+            }
         }
     };
 
-// Initializes `CompileDag` from a validated topological graph and compiles each unit ONCE (`L0..RT`).
-dag_init_from_topo(num_units: int, topo_order: [int], topo_rank: [int], fwd_adj: [[int]], rev_adj: [[int]], units: [DagUnitInput]) -> DagInitRes =
-    if units.len != num_units || !dag_topo_valid(num_units, topo_order, topo_rank, fwd_adj, rev_adj) {
+local dag_init_core(n: int, topo_order: [int], topo_rank: [int], fwd_adj: [[int]], rev_adj: [[int]], units: [DagUnitInput]) -> DagInitRes =
+    if !dag_topo_valid(n, topo_order, topo_rank, fwd_adj, rev_adj) {
         #dagInvalidInput
     } else {
         local ext = loop i {
-            while i < num_units;
-            initial ilo: [int] = [];
-            initial ihi: [int] = [];
-            initial blo: [int] = [];
-            initial bhi: [int] = [];
-            initial reexp: [bool] = [];
-            initial ok = true;
-            local u = units[i] else #outOfBounds -> DagUnitInput(
-                unit_id: -1, iface_lo: 0, iface_hi: 0, body_lo: 0, body_hi: 0, reexports_deps: false
-            );
-            ilo' = ilo.push(u.iface_lo);
-            ihi' = ihi.push(u.iface_hi);
-            blo' = blo.push(u.body_lo);
-            bhi' = bhi.push(u.body_hi);
-            reexp' = reexp.push(u.reexports_deps);
-            ok' = ok && u.unit_id == i;
+            while i < n;
+            initial ilo: [int] = []; initial ihi: [int] = []; initial blo: [int] = [];
+            initial bhi: [int] = []; initial reexp: [bool] = []; initial ok = true;
+            local u = units[i] else #outOfBounds -> DagUnitInput(unit_id: -1, iface_lo: 0, iface_hi: 0, body_lo: 0, body_hi: 0, reexports_deps: false);
+            ilo' = ilo.push(u.iface_lo); ihi' = ihi.push(u.iface_hi);
+            blo' = blo.push(u.body_lo); bhi' = bhi.push(u.body_hi);
+            reexp' = reexp.push(u.reexports_deps); ok' = ok && u.unit_id == i;
         };
-        if !ext.ok {
-            #dagInvalidInput
-        } else {
+        if !ext.ok { #dagInvalidInput } else {
             local compiled = loop k {
-                while k < num_units;
-                initial alo = dag_fill_int(num_units, 0);
-                initial ahi = dag_fill_int(num_units, 0);
-                initial eilo = ext.ilo;
-                initial eihi = ext.ihi;
-                local u = topo_order[k] else #outOfBounds -> 0;
-                local empty_l: [int] = [];
-                local deps = fwd_adj[u] else #outOfBounds -> empty_l;
-                local u_ilo = ext.ilo[u] else #outOfBounds -> 0;
-                local u_ihi = ext.ihi[u] else #outOfBounds -> 0;
-                local da = dag_dep_iface_acc(deps, eilo, eihi);
-                local st = dag_compile_unit_stages(u, u_ilo, u_ihi, ext.blo[u] else #outOfBounds -> 0, ext.bhi[u] else #outOfBounds -> 0, da[0], da[1]);
-                local reexp_u = ext.reexp[u] else #outOfBounds -> false;
-                local need_eff = reexp_u && deps.len > 0;
-                local eff_u = dag_compute_eff_iface(u, u_ilo, u_ihi, reexp_u, deps.len, da[0], da[1]);
-                alo' = alo.set(u, st[0]) else #outOfBounds -> alo;
-                ahi' = ahi.set(u, st[1]) else #outOfBounds -> ahi;
-                eilo' = if need_eff { eilo.set(u, eff_u[0]) else #outOfBounds -> eilo } else { eilo };
-                eihi' = if need_eff { eihi.set(u, eff_u[1]) else #outOfBounds -> eihi } else { eihi };
+                while k < n;
+                initial alo = lds.fill_ints(n, 0); initial ahi = lds.fill_ints(n, 0);
+                initial eilo = ext.ilo; initial eihi = ext.ihi;
+                local u = dag_get(topo_order, k);
+                local ev = dag_eval_at(u, ext.ilo, ext.ihi, ext.blo, ext.bhi, ext.reexp, fwd_adj, eilo, eihi);
+                alo' = dag_set(alo, u, ev[0]); ahi' = dag_set(ahi, u, ev[1]);
+                eilo' = dag_set(eilo, u, ev[2]); eihi' = dag_set(eihi, u, ev[3]);
             };
             #dagOk(CompileDag(
-                num_units: num_units,
-                topo_order: topo_order,
-                topo_rank: topo_rank,
-                fwd_adj: fwd_adj,
-                rev_adj: rev_adj,
-                iface_lo: ext.ilo,
-                iface_hi: ext.ihi,
-                eff_iface_lo: compiled.eilo,
-                eff_iface_hi: compiled.eihi,
-                body_lo: ext.blo,
-                body_hi: ext.bhi,
-                art_lo: compiled.alo,
-                art_hi: compiled.ahi,
-                reexports_deps: ext.reexp,
-                wave_epoch: 1,
-                last_max_check_exec: if num_units > 0 { 1 } else { 0 },
-                total_checked: num_units,
-                total_cutoffs: 0,
+                num_units: n, topo_order: topo_order, topo_rank: topo_rank, fwd_adj: fwd_adj, rev_adj: rev_adj,
+                iface_lo: ext.ilo, iface_hi: ext.ihi, eff_iface_lo: compiled.eilo, eff_iface_hi: compiled.eihi,
+                body_lo: ext.blo, body_hi: ext.bhi, art_lo: compiled.alo, art_hi: compiled.ahi, reexports_deps: ext.reexp,
+                wave_epoch: 1, last_max_check_exec: if n > 0 { 1 } else { 0 }, total_checked: n, total_cutoffs: 0,
             ))
         }
     };
 
-// Pure O(1) zero-allocation early-cutoff classifier:
-// -1 = invalid unit, 0 = identical (0 checks), 1 = body-only cutoff (1 check), 2 = interface changed.
-dag_probe_cutoff_o1(dag: CompileDag, unit_id: int, new_ilo: int, new_ihi: int, new_blo: int, new_bhi: int) -> int =
-    if unit_id < 0 || unit_id >= dag.num_units {
-        -1
+dag_init_from_topo(num_units: int, topo_order: [int], topo_rank: [int], fwd_adj: [[int]], rev_adj: [[int]], units: [DagUnitInput]) -> DagInitRes =
+    if num_units < 0 || units.len != num_units {
+        #dagInvalidInput
     } else {
-        local old_ilo = dag.iface_lo[unit_id] else #outOfBounds -> 0;
-        local old_ihi = dag.iface_hi[unit_id] else #outOfBounds -> 0;
-        local old_blo = dag.body_lo[unit_id] else #outOfBounds -> 0;
-        local old_bhi = dag.body_hi[unit_id] else #outOfBounds -> 0;
-        if old_ilo == new_ilo && old_ihi == new_ihi {
-            if old_blo == new_blo && old_bhi == new_bhi { 0 } else { 1 }
-        } else {
-            2
-        }
+        dag_init_core(units.len, topo_order, topo_rank, fwd_adj, rev_adj, units)
+    };
+
+dag_probe_cutoff_o1(dag: CompileDag, unit_id: int, new_ilo: int, new_ihi: int, new_blo: int, new_bhi: int) -> int =
+    if unit_id < 0 || unit_id >= dag.num_units { -1 } else {
+        local oi = dag_get(dag.iface_lo, unit_id) == new_ilo && dag_get(dag.iface_hi, unit_id) == new_ihi;
+        local ob = dag_get(dag.body_lo, unit_id) == new_blo && dag_get(dag.body_hi, unit_id) == new_bhi;
+        if oi { if ob { 0 } else { 1 } } else { 2 }
     };
 
 local dag_enqueue_dependents(
-    deps: [int],
-    topo_rank: [int],
-    h0: [(int, int)],
-    queued0: Map(int, bool),
-) -> ([(int, int)], Map(int, bool)) = {
+    deps: [int], topo_rank: [int], h0: [int], queued0: Map(int, bool),
+) -> ([int], Map(int, bool)) = {
     local sim = loop j {
         while j < deps.len;
-        initial h = h0;
-        initial q = queued0;
-        local v = deps[j] else #outOfBounds -> -1;
+        initial h = h0; initial q = queued0;
+        local v = dag_get_m1(deps, j);
         local fresh = v >= 0 && !(v in q);
-        local rk = if fresh { topo_rank[v] else #outOfBounds -> 0 } else { 0 };
-        h' = if fresh { dag_heap_push(h, (rk, v)) } else { h };
+        local key = if fresh { bitOr(shl(dag_get(topo_rank, v), 30), v) } else { 0 };
+        h' = if fresh { dag_heap_push(h, key) } else { h };
         q' = if fresh { q.set(v, true) } else { q };
     };
     (sim.h, sim.q)
 };
 
-// Applies an incremental edit to `unit_id` with O(1) body-only Adapton early cutoff
-// and O(C log C) glitch-free `(topo_rank, u)` dirty-cone wave propagation (`max_check_exec <= 1`).
-dag_apply_edit(
-    dag: CompileDag,
-    unit_id: int,
-    new_ilo: int,
-    new_ihi: int,
-    new_blo: int,
-    new_bhi: int,
+local dag_finish_edit(
+    dag: CompileDag, ilo: [int], ihi: [int], blo: [int], bhi: [int],
+    alo: [int], ahi: [int], eilo: [int], eihi: [int],
+    checked: [int], cutoffs: [int], skipped: int, max_exec: int,
 ) -> DagEditRes = {
+    local epoch = dag.wave_epoch + 1;
+    local d1 = dag with {
+        iface_lo = ilo, iface_hi = ihi, eff_iface_lo = eilo, eff_iface_hi = eihi,
+        body_lo = blo, body_hi = bhi, art_lo = alo, art_hi = ahi,
+        wave_epoch = epoch, last_max_check_exec = max_exec,
+        total_checked = dag.total_checked + checked.len, total_cutoffs = dag.total_cutoffs + cutoffs.len,
+    };
+    #editOk(EditWaveReport(
+        dag: d1, checked_units: checked, cutoff_units: cutoffs,
+        skipped_downstream: skipped, max_check_exec: max_exec, early_cutoff: cutoffs.len > 0, wave_epoch: epoch,
+    ))
+};
+
+local dag_run_dirty_wave(
+    dag: CompileDag, unit_id: int,
+    ilo1: [int], ihi1: [int], blo1: [int], bhi1: [int],
+    alo1: [int], ahi1: [int], eilo1: [int], eihi1: [int], imps: [int],
+) -> DagEditRes = {
+    local seed = dag_enqueue_dependents(imps, dag.topo_rank, [], Map().set(unit_id, true));
+    local wave = loop {
+        initial h = seed[0]; initial q = seed[1];
+        initial alo = alo1; initial ahi = ahi1; initial eilo = eilo1; initial eihi = eihi1;
+        initial checked: [int] = [unit_id]; initial cutoffs: [int] = []; initial skipped = 0;
+        while h.len > 0;
+        local popped = dag_heap_pop(h);
+        local v = bitAnd(popped[1], 1073741823);
+        local ev = dag_eval_at(v, ilo1, ihi1, blo1, bhi1, dag.reexports_deps, dag.fwd_adj, eilo, eihi);
+        local eff_ch = ev[2] != dag_get(eilo, v) || ev[3] != dag_get(eihi, v);
+        local v_imps = dag_adj(dag.rev_adj, v);
+        local next_q = if eff_ch { dag_enqueue_dependents(v_imps, dag.topo_rank, popped[0], q) } else { (popped[0], q) };
+        h' = next_q[0]; q' = next_q[1];
+        alo' = dag_set(alo, v, ev[0]); ahi' = dag_set(ahi, v, ev[1]);
+        eilo' = dag_set(eilo, v, ev[2]); eihi' = dag_set(eihi, v, ev[3]);
+        checked' = checked.push(v);
+        cutoffs' = if !eff_ch { cutoffs.push(v) } else { cutoffs };
+        skipped' = if !eff_ch { skipped + v_imps.len } else { skipped };
+    };
+    dag_finish_edit(dag, ilo1, ihi1, blo1, bhi1, wave.alo, wave.ahi, wave.eilo, wave.eihi, wave.checked, wave.cutoffs, wave.skipped, 1)
+};
+
+local dag_apply_core(dag: CompileDag, args: [int]) -> DagEditRes = {
+    local unit_id = dag_get_m1(args, 0);
+    local new_ilo = dag_get(args, 1); local new_ihi = dag_get(args, 2);
+    local new_blo = dag_get(args, 3); local new_bhi = dag_get(args, 4);
     local cls = dag_probe_cutoff_o1(dag, unit_id, new_ilo, new_ihi, new_blo, new_bhi);
-    if cls < 0 {
-        #editInvalidUnit
-    } else {
-        local empty_l: [int] = [];
-        local imps = dag.rev_adj[unit_id] else #outOfBounds -> empty_l;
-        local next_epoch = dag.wave_epoch + 1;
+    if cls < 0 { #editInvalidUnit } else {
+        local imps = dag_adj(dag.rev_adj, unit_id);
         if cls == 0 {
-            local d_same = dag with {
-                wave_epoch = next_epoch,
-                last_max_check_exec = 0,
-                total_cutoffs = dag.total_cutoffs + 1,
-            };
-            #editOk(EditWaveReport(
-                dag: d_same,
-                checked_units: [],
-                cutoff_units: [unit_id],
-                skipped_downstream: imps.len,
-                max_check_exec: 0,
-                early_cutoff: true,
-                wave_epoch: next_epoch,
-            ))
+            dag_finish_edit(dag, dag.iface_lo, dag.iface_hi, dag.body_lo, dag.body_hi, dag.art_lo, dag.art_hi, dag.eff_iface_lo, dag.eff_iface_hi, [], [unit_id], imps.len, 0)
         } else {
-            local deps_u = dag.fwd_adj[unit_id] else #outOfBounds -> empty_l;
-            local ilo1 = dag.iface_lo.set(unit_id, new_ilo) else #outOfBounds -> dag.iface_lo;
-            local ihi1 = dag.iface_hi.set(unit_id, new_ihi) else #outOfBounds -> dag.iface_hi;
-            local blo1 = dag.body_lo.set(unit_id, new_blo) else #outOfBounds -> dag.body_lo;
-            local bhi1 = dag.body_hi.set(unit_id, new_bhi) else #outOfBounds -> dag.body_hi;
-            local da_u = dag_dep_iface_acc(deps_u, dag.eff_iface_lo, dag.eff_iface_hi);
-            local art_u = dag_compile_unit_stages(unit_id, new_ilo, new_ihi, new_blo, new_bhi, da_u[0], da_u[1]);
-            local alo1 = dag.art_lo.set(unit_id, art_u[0]) else #outOfBounds -> dag.art_lo;
-            local ahi1 = dag.art_hi.set(unit_id, art_u[1]) else #outOfBounds -> dag.art_hi;
+            local ilo1 = dag_set(dag.iface_lo, unit_id, new_ilo);
+            local ihi1 = dag_set(dag.iface_hi, unit_id, new_ihi);
+            local blo1 = dag_set(dag.body_lo, unit_id, new_blo);
+            local bhi1 = dag_set(dag.body_hi, unit_id, new_bhi);
+            local ev = dag_eval_at(unit_id, ilo1, ihi1, blo1, bhi1, dag.reexports_deps, dag.fwd_adj, dag.eff_iface_lo, dag.eff_iface_hi);
+            local alo1 = dag_set(dag.art_lo, unit_id, ev[0]);
+            local ahi1 = dag_set(dag.art_hi, unit_id, ev[1]);
             if cls == 1 {
-                local d_body = dag with {
-                    body_lo = blo1,
-                    body_hi = bhi1,
-                    art_lo = alo1,
-                    art_hi = ahi1,
-                    wave_epoch = next_epoch,
-                    last_max_check_exec = 1,
-                    total_checked = dag.total_checked + 1,
-                    total_cutoffs = dag.total_cutoffs + 1,
-                };
-                #editOk(EditWaveReport(
-                    dag: d_body,
-                    checked_units: [unit_id],
-                    cutoff_units: [unit_id],
-                    skipped_downstream: imps.len,
-                    max_check_exec: 1,
-                    early_cutoff: true,
-                    wave_epoch: next_epoch,
-                ))
+                dag_finish_edit(dag, dag.iface_lo, dag.iface_hi, blo1, bhi1, alo1, ahi1, dag.eff_iface_lo, dag.eff_iface_hi, [unit_id], [unit_id], imps.len, 1)
             } else {
-                local reexp_u = dag.reexports_deps[unit_id] else #outOfBounds -> false;
-                local eff_u = dag_compute_eff_iface(unit_id, new_ilo, new_ihi, reexp_u, deps_u.len, da_u[0], da_u[1]);
-                local eilo1 = dag.eff_iface_lo.set(unit_id, eff_u[0]) else #outOfBounds -> dag.eff_iface_lo;
-                local eihi1 = dag.eff_iface_hi.set(unit_id, eff_u[1]) else #outOfBounds -> dag.eff_iface_hi;
-                local init_h: [(int, int)] = [];
-                local init_q: Map(int, bool) = Map().set(unit_id, true);
-                local seed = dag_enqueue_dependents(imps, dag.topo_rank, init_h, init_q);
-                local wave = loop {
-                    initial h = seed[0];
-                    initial q = seed[1];
-                    initial alo = alo1;
-                    initial ahi = ahi1;
-                    initial eilo = eilo1;
-                    initial eihi = eihi1;
-                    initial checked: [int] = [unit_id];
-                    initial cutoffs: [int] = [];
-                    initial skipped = 0;
-                    while h.len > 0;
-                    local popped = dag_heap_pop(h);
-                    local v = popped[1][1];
-                    local v_deps = dag.fwd_adj[v] else #outOfBounds -> empty_l;
-                    local v_ilo = ilo1[v] else #outOfBounds -> 0;
-                    local v_ihi = ihi1[v] else #outOfBounds -> 0;
-                    local v_da = dag_dep_iface_acc(v_deps, eilo, eihi);
-                    local v_art = dag_compile_unit_stages(v, v_ilo, v_ihi, blo1[v] else #outOfBounds -> 0, bhi1[v] else #outOfBounds -> 0, v_da[0], v_da[1]);
-                    local v_reexp = dag.reexports_deps[v] else #outOfBounds -> false;
-                    local v_old_el = eilo[v] else #outOfBounds -> 0;
-                    local v_old_eh = eihi[v] else #outOfBounds -> 0;
-                    local v_eff = dag_compute_eff_iface(v, v_ilo, v_ihi, v_reexp, v_deps.len, v_da[0], v_da[1]);
-                    local eff_changed = v_eff[0] != v_old_el || v_eff[1] != v_old_eh;
-                    local v_imps = dag.rev_adj[v] else #outOfBounds -> empty_l;
-                    local next_q = if eff_changed {
-                        dag_enqueue_dependents(v_imps, dag.topo_rank, popped[0], q)
-                    } else {
-                        (popped[0], q)
-                    };
-                    h' = next_q[0];
-                    q' = next_q[1];
-                    alo' = alo.set(v, v_art[0]) else #outOfBounds -> alo;
-                    ahi' = ahi.set(v, v_art[1]) else #outOfBounds -> ahi;
-                    eilo' = if eff_changed { eilo.set(v, v_eff[0]) else #outOfBounds -> eilo } else { eilo };
-                    eihi' = if eff_changed { eihi.set(v, v_eff[1]) else #outOfBounds -> eihi } else { eihi };
-                    checked' = checked.push(v);
-                    cutoffs' = if !eff_changed { cutoffs.push(v) } else { cutoffs };
-                    skipped' = if !eff_changed { skipped + v_imps.len } else { skipped };
-                };
-                local d_prop = dag with {
-                    iface_lo = ilo1,
-                    iface_hi = ihi1,
-                    eff_iface_lo = wave.eilo,
-                    eff_iface_hi = wave.eihi,
-                    body_lo = blo1,
-                    body_hi = bhi1,
-                    art_lo = wave.alo,
-                    art_hi = wave.ahi,
-                    wave_epoch = next_epoch,
-                    last_max_check_exec = 1,
-                    total_checked = dag.total_checked + wave.checked.len,
-                    total_cutoffs = dag.total_cutoffs + wave.cutoffs.len,
-                };
-                #editOk(EditWaveReport(
-                    dag: d_prop,
-                    checked_units: wave.checked,
-                    cutoff_units: wave.cutoffs,
-                    skipped_downstream: wave.skipped,
-                    max_check_exec: 1,
-                    early_cutoff: wave.cutoffs.len > 0,
-                    wave_epoch: next_epoch,
-                ))
+                local eilo1 = dag_set(dag.eff_iface_lo, unit_id, ev[2]);
+                local eihi1 = dag_set(dag.eff_iface_hi, unit_id, ev[3]);
+                dag_run_dirty_wave(dag, unit_id, ilo1, ihi1, blo1, bhi1, alo1, ahi1, eilo1, eihi1, imps)
             }
         }
     }
 };
+
+dag_apply_edit(
+    dag: CompileDag, unit_id: int, new_ilo: int, new_ihi: int, new_blo: int, new_bhi: int,
+) -> DagEditRes = dag_apply_core(dag, [unit_id, new_ilo, new_ihi, new_blo, new_bhi]);

@@ -1,0 +1,8 @@
+// Package manifest for the self-hosted Zed compiler (`zed/compiler/`).
+// All pure compiler units operate with zero ambient host capabilities (`PortCaps = []`)
+// and bind directly onto pure modules of the external `libzed` package.
+
+version = "0.1.0";
+compiler = "0.1.0";
+cprefix = "zedc";
+options = "bootstrap, deterministic";

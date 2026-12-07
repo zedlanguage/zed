@@ -243,10 +243,10 @@ wasm_wasi_emit_browser_shim_module() -> Vec(int) = {
     local sec_func = wasm_wasi_section(3, [4, 0, 0, 1, 2]);
     // Memory 0: flags=1 (has max), min=1 page, max=16 pages
     local sec_mem = wasm_wasi_section(5, [1, 1, 1, 16]);
-    // Globals: 0=bump_ptr(mut i32 = 1024), 1=live_handles(mut i32 = 0)
+    // Globals: 0=bump_ptr(mut i32 = 1016; first payload at 1024 after 8B LIVE header), 1=live_handles(mut i32 = 0)
     local sec_glob = wasm_wasi_section(6, [
         2,
-        127, 1, 65, 128, 8, 11,
+        127, 1, 65, 248, 7, 11,
         127, 1, 65, 0, 11
     ]);
     // Export names in ASCII:
@@ -261,12 +261,12 @@ wasm_wasi_emit_browser_shim_module() -> Vec(int) = {
     local sec_exp = wasm_wasi_section(7, exp_all);
 
     // Body 0: alloc(len: i32) -> i32 (returns -1 fail-closed on len < 0, overflow, or OOM;
-    // grows linear memory up to max=16 pages = 1048576 bytes before committing g0/g1).
+    // reserves an 8B LIVE header at ptr-8 stamped with 0x5A454431, advances g0 monotonically).
     // Locals: 1=ptr(i32), 2=end(i32), 3=cur_bytes(i32)
     local a0 = wasm_wasi_push_sleb([1, 3, 127, 32, 0, 65, 0, 72, 32, 0, 65], 1048576);
     local a1 = wasm_wasi_append(a0, [
         74, 114, 4, 64, 65, 127, 15, 11,
-        35, 0, 34, 1, 32, 0, 106, 65, 7, 106, 65, 120, 113, 34, 2, 65
+        35, 0, 65, 8, 106, 34, 1, 32, 0, 106, 65, 7, 106, 65, 120, 113, 34, 2, 65
     ]);
     local a2 = wasm_wasi_push_sleb(a1, 1048576);
     local a3 = wasm_wasi_append(a2, [
@@ -276,15 +276,32 @@ wasm_wasi_emit_browser_shim_module() -> Vec(int) = {
         32, 2, 32, 3, 107, 65
     ]);
     local a4 = wasm_wasi_push_sleb(a3, 65535);
-    local b_alloc = wasm_wasi_append(a4, [
+    local a5 = wasm_wasi_append(a4, [
         106, 65, 16, 118, 64, 0, 65, 127, 70, 4, 64, 65, 127, 15, 11,
         11,
+        32, 1, 65, 8, 107, 65
+    ]);
+    local a6 = wasm_wasi_push_sleb(a5, 1514488881);
+    local b_alloc = wasm_wasi_append(a6, [
+        54, 2, 0,
         32, 2, 36, 0,
         35, 1, 65, 1, 106, 36, 1,
         32, 1, 11
     ]);
-    // Body 1: free(ptr: i32) -> i32: arena no-op returning current handle count g1.
-    local b_free = [0, 35, 1, 11];
+    // Body 1: free(ptr: i32) -> i32: validates ptr & LIVE header 0x5A454431, clears it once, decrements g1.
+    // g0 never rewinds, preventing UAF overlap while keeping double-free idempotent.
+    local bf0 = wasm_wasi_push_sleb([
+        0,
+        32, 0, 65, 128, 8, 78, 32, 0, 35, 0, 76, 113,
+        32, 0, 65, 7, 113, 69, 113, 4, 64,
+        32, 0, 65, 8, 107, 40, 2, 0, 65
+    ], 1514488881);
+    local b_free = wasm_wasi_append(bf0, [
+        70, 4, 64,
+        32, 0, 65, 8, 107, 65, 0, 54, 2, 0,
+        35, 1, 65, 1, 107, 36, 1,
+        11, 11, 35, 1, 11
+    ]);
     // Body 2: handle_count() -> i32: return g1
     local b_count = [0, 35, 1, 11];
     // Body 3: eval(ptr: i32, len: i32) -> i64: sum bytes memory[ptr + i] for i in 0..<len

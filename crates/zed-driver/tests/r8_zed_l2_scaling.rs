@@ -11,13 +11,17 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
     WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{
+    CompileConfig, DiagFormat, PackageConfig, compile_source, link_workspace_to_source,
+    load_workspace_from_file, render_diagnostics,
+};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -35,7 +39,23 @@ fn read_l2_module(name: &str) -> Result<String, Box<dyn Error>> {
 }
 
 fn compile_zed_jit(tag: &str, src: &str) -> Result<(JitModule, FuncId), Box<dyn Error>> {
-    let mut unit = compile_source(tag, src, CompileConfig::default())?;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("zed-r8-l2-scale-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    let entry_path = dir.join("entry.zed");
+    fs::write(&entry_path, src)?;
+    let ws = load_workspace_from_file(&entry_path, &PackageConfig::default())?;
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        !ws.has_errors(),
+        "workspace load error for {tag}:\n{}",
+        render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
+    );
+    let linked = link_workspace_to_source(&ws);
+    let mut unit = compile_source(tag, &linked, CompileConfig::default())?;
     assert!(
         !unit.has_errors(),
         "bench compile error for {tag}:\n{}",

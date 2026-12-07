@@ -6,6 +6,7 @@ local s1_hex_nibble(n: int) -> Utf8String = match n {
     8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
 };
 
+// Exact decimal formatter handling `INT64_MIN` without signed negation overflow.
 s1_int_to_dec(n: int) -> Utf8String =
     if n == 0 { "0" }
     else if n == -9223372036854775807 - 1 { "-9223372036854775808" }
@@ -34,6 +35,7 @@ s1_json_escape_bytes(s: Bytes) -> Utf8String = {
     sim.out
 };
 
+// Formats status code as `"OK"` (`0`) or `"E_STAGE1_<code>"`.
 s1_error_tag(code: int) -> Utf8String =
     if code == 0 { "OK" } else { "E_STAGE1_" ++ s1_int_to_dec(code) };
 

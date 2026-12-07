@@ -17,6 +17,7 @@ struct CbCorpusAudit {
 
 // Verifies all 31 falsification corpus entries (`1..=31`, 25 single-file +
 // 6 multi-unit packages = 39 `.zed` files, zero gaps, zero duplicates, all passing).
+// Status: `0=OK`, `-31` wrong length, `-32` bad/dup id, `-33` failed/0 units, `-34` topology mismatch.
 cb_audit_corpus_31(
     ids: [int],
     is_pkg: [int],
@@ -86,6 +87,7 @@ struct CbPushdownAudit {
 
 // Audits `libzed` push-down coverage (14 bootstrap-core + 8 Ring-9 push-down
 // modules, zero compiler imports, zero capability leaks) and reference software targets.
+// Status: `0=OK`, `-41` core<14, `-42` pushdown<8, `-43` compiler import leak, `-44` no ref targets.
 cb_audit_pushdown(
     core_present: int,
     pushdown_present: int,
@@ -116,6 +118,8 @@ struct CbBackendSignoff {
 // Compares pure-Zed native backend traces against Cranelift/LLVM reference traces
 // bit-for-bit on `(kind, val_lo, val_hi, trap)` (distinguishing `-0.0` vs `+0.0`)
 // and enforces standalone binary and performance budgets.
+// Status: `0=OK`, `-51` malformed, `-52` kind/trap/int mismatch, `-53` float bit mismatch (`kind==2`),
+// `-54` ELF/symbol/rpath/live_objs failure, `-55/-56` invalid work or perf ratio > `max_ratio_pct`.
 cb_verify_backend_signoff(
     ref_kinds: [int],
     ref_lo: [int],

@@ -33,6 +33,7 @@ local s1_b3_g(st: [int], a: int, b: int, c: int, d: int, mx: int, my: int) -> [i
     ms(ms(ms(ms(st, a, va2), b, vb2), c, vc2), d, vd2)
 };
 
+// 7-round BLAKE3 compression (`pw` packs the 16-nibble message-word permutation table).
 local s1_b3_compress(cv: [int], bw: [int], params: [int]) -> [int] = {
     local m32 = 4294967295;
     local counter = params[0] else #outOfBounds -> 0;
@@ -101,6 +102,7 @@ local s1_b3_chunk_cv(data: [int], offset: int, chunk_len: int, counter: int, is_
     sim.cv
 };
 
+// Computes single-chunk or Merkle-tree BLAKE3-256 returning 8 little-endian `u32` words.
 s1_b3_hash_bytes(data: [int]) -> [int] = {
     local nchunks = if data.len == 0 { 1 } else { (data.len + 1023) div 1024 };
     local chunks = loop ci {
@@ -148,6 +150,7 @@ s1_b3_words_to_hex_bytes(words: [int]) -> Bytes = {
     sim.out
 };
 
+// Decodes 7-bytes-per-word packed byte arrays (`ws[0]` = byte length, `ws[1..]` = 56-bit chunks).
 s1_unpack_bytes7(ws: [int]) -> Bytes = {
     local nbytes = ws[0] else #outOfBounds -> 0;
     local sim = loop i {
@@ -197,6 +200,7 @@ s1_compiler_dep_edges() -> [(int, int)] = {
 
 type S1GraphRes = #s1GraphOk([int]) | #s1GraphInvalid(int);
 
+// Builds reverse adjacency + importer indegrees, checking `layer(dep) <= layer(imp)` and no dups.
 local s1_build_unit_adj(num_units: int, layers: [int], edges: [(int, int)]) -> ([[int]], [int], int) = {
     local empty_l: [int] = [];
     local init = loop i {

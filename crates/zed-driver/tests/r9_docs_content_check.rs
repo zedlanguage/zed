@@ -346,6 +346,7 @@ fn docs_pages_dir() -> PathBuf {
     docs_site_dir().join("pages")
 }
 
+#[derive(Clone)]
 struct TocTopicMeta {
     id: String,
     tier_id: String,
@@ -356,6 +357,9 @@ struct TocTopicMeta {
     highlights: Vec<String>,
     viz_kind: Option<String>,
     viz_title: Option<String>,
+    example_code: String,
+    example_expected: String,
+    example_types: Vec<String>,
 }
 
 fn load_toc_topics() -> Result<Vec<TocTopicMeta>, String> {
@@ -388,6 +392,7 @@ fn load_toc_topics() -> Result<Vec<TocTopicMeta>, String> {
                 Some(v) => v.str_vec(&format!("{id}.highlights"))?,
                 None => Vec::new(),
             };
+            let ex = topic.field("example", &id)?;
             out.push(TocTopicMeta {
                 id: id.clone(),
                 tier_id: tier_id.clone(),
@@ -398,6 +403,9 @@ fn load_toc_topics() -> Result<Vec<TocTopicMeta>, String> {
                 highlights,
                 viz_kind,
                 viz_title,
+                example_code: ex.str_field("code", &id)?.to_owned(),
+                example_expected: ex.str_field("expectedOutput", &id)?.to_owned(),
+                example_types: ex.field("expectedTypes", &id)?.str_vec("expectedTypes")?,
             });
         }
     }
@@ -552,6 +560,19 @@ fn validate_page_structure(
     if examples.is_empty() || experiments.is_empty() {
         return Err(format!("{}: empty examples or experiments", toc.id));
     }
+    let ex0 = &examples[0];
+    if ex0.str_field("code", &toc.id)? != toc.example_code
+        || ex0.str_field("expectedOutput", &toc.id)? != toc.example_expected
+        || ex0
+            .field("expectedTypes", &toc.id)?
+            .str_vec("expectedTypes")?
+            != toc.example_types
+    {
+        return Err(format!(
+            "{}: toc example diverges from verified page",
+            toc.id
+        ));
+    }
     for ex in examples {
         let id = ex.str_field("id", &toc.id)?;
         if !seen_ids.insert(id.to_owned()) {
@@ -703,20 +724,17 @@ fn audit_standalone_elf(topic_id: &str, sid: &str, tag: &str, code: &str) -> Res
         Some(MAX_STANDALONE_AOT_BYTES),
     )
     .map_err(|e| format!("[{topic_id}/{sid}] check_standalone_elf failed: {e}"))?;
-    let info = inspect_elf64(&elf_bytes)
-        .map_err(|e| format!("[{topic_id}/{sid}] inspect_elf64 failed: {e}"))?;
-    let all_syms = info
+    let info = inspect_elf64(&elf_bytes).map_err(|e| format!("[{topic_id}/{sid}] elf: {e}"))?;
+    let syms = info
         .defined
         .iter()
         .map(|s| s.name.as_str())
         .chain(info.undefined.iter().map(String::as_str));
-    for sym in all_syms {
-        if COMPILER_SYMBOL_DENYLIST
-            .iter()
-            .any(|deny| sym.contains(deny))
-        {
-            return Err(format!("[{topic_id}/{sid}] leaked compiler symbol `{sym}`"));
-        }
+    if let Some(sym) = syms
+        .into_iter()
+        .find(|s| COMPILER_SYMBOL_DENYLIST.iter().any(|d| s.contains(d)))
+    {
+        return Err(format!("[{topic_id}/{sid}] leaked compiler symbol `{sym}`"));
     }
     Ok(())
 }
@@ -734,7 +752,6 @@ fn docs_content_manifest_schema_crosslinks_and_hygiene() -> Result<(), String> {
         .iter()
         .map(|t| (t.id.as_str(), t.bfs_level))
         .collect();
-
     let index_raw =
         fs::read_to_string(docs_pages_dir().join("index.json")).map_err(|e| e.to_string())?;
     check_public_hygiene("pages/index.json", &index_raw)?;
@@ -750,7 +767,7 @@ fn docs_content_manifest_schema_crosslinks_and_hygiene() -> Result<(), String> {
     let manifest_pages = index_root.field("pages", "index")?.as_arr("index.pages")?;
     if manifest_pages.len() != toc_topics.len() {
         return Err(format!(
-            "index.json count {} != toc.json {}",
+            "index {} != toc {}",
             manifest_pages.len(),
             toc_topics.len()
         ));
@@ -776,20 +793,36 @@ fn docs_content_manifest_schema_crosslinks_and_hygiene() -> Result<(), String> {
         validate_page_structure(toc, &page, &levels, &mut seen_ids)?;
     }
 
-    let mut actual_files = BTreeSet::new();
-    for entry in fs::read_dir(docs_pages_dir()).map_err(|e| e.to_string())? {
-        actual_files.insert(
-            entry
-                .map_err(|e| e.to_string())?
-                .file_name()
-                .to_string_lossy()
-                .into_owned(),
-        );
-    }
+    let actual_files: BTreeSet<String> = fs::read_dir(docs_pages_dir())
+        .map_err(|e| e.to_string())?
+        .map(|e| {
+            e.map(|x| x.file_name().to_string_lossy().into_owned())
+                .map_err(|x| x.to_string())
+        })
+        .collect::<Result<_, _>>()?;
     if actual_files != expected_files {
         return Err(format!(
-            "docs/site/pages mismatch: expected={expected_files:?}, actual={actual_files:?}"
+            "pages mismatch: {expected_files:?} != {actual_files:?}"
         ));
+    }
+    if let Some(base) = toc_topics.iter().find(|t| t.id == "numbers-strings") {
+        let (_, page) = load_page_json(&base.id)?;
+        for (code, exp) in [
+            (
+                format!("{}x", base.example_code),
+                base.example_expected.clone(),
+            ),
+            (
+                base.example_code.clone(),
+                format!("{}x", base.example_expected),
+            ),
+        ] {
+            let mut t = base.clone();
+            (t.example_code, t.example_expected) = (code, exp);
+            if validate_page_structure(&t, &page, &levels, &mut BTreeSet::new()).is_ok() {
+                return Err("tampered toc example must fail".to_owned());
+            }
+        }
     }
     Ok(())
 }

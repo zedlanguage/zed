@@ -3,9 +3,11 @@
 // the compiler must memoize (memo-pull), and bottom-up as an indexed family
 // whose dependencies give an anti-diagonal wavefront. The two must converge
 // and print the same number; an unmemoized top-down plan is exponential.
+// Substitution cost (0 if characters match, 1 otherwise) for 1-based prefix lengths i, j.
 cost(positional a, positional b, positional i, positional j) =
   if a[i - 1] == b[j - 1] { 0 } else { 1 };
 
+// Recursive Levenshtein distance over prefixes a[0..<i], b[0..<j] (memoized by planner).
 topDown(positional a, positional b) = {
   go(positional i, positional j) =
     if i == 0 { j }
@@ -14,6 +16,7 @@ topDown(positional a, positional b) = {
   go(a::len, b::len)
 };
 
+// Indexed-family Levenshtein table scheduled along anti-diagonals of (i, j).
 bottomUp(positional a, positional b) = {
   d[i in 0..=a::len][j in 0..=b::len] =
     if i == 0 { j }

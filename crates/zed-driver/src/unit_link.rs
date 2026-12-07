@@ -32,6 +32,10 @@ use crate::unit_link_ufcs::{
     decl_header_parts, find_member_ident_span, resolve_field_ufcs_rewrites,
     resolve_mangled_or_shim_cached,
 };
+use crate::workspace_ext::{
+    apply_erased_decl_spans, compute_erased_decl_spans, compute_reachable_libzed_defs,
+    span_in_erased,
+};
 use crate::workspace_fs::{find_ident_offset, push_valid_edit, source_has_imports};
 use crate::workspace_loader::{
     LoadedUnit, LoadedWorkspace, PackageConfig, discover_package_root,
@@ -123,15 +127,20 @@ fn ok_ws(
     diagnostics: DiagBag,
     span_map: Option<LinkedSpanMap>,
 ) -> Result<(CompiledWorkspace, Option<LinkedSpanMap>), DriverError> {
-    Ok((
-        CompiledWorkspace {
-            workspace,
-            linked_source,
-            compiled,
-            diagnostics,
-        },
-        span_map,
-    ))
+    let cw = CompiledWorkspace {
+        workspace,
+        linked_source,
+        compiled,
+        diagnostics,
+    };
+    Ok((cw, span_map))
+}
+
+fn ws_uses_prelude(ws: &LoadedWorkspace) -> bool {
+    ws.manifest
+        .as_ref()
+        .and_then(|m| m.prelude.as_ref())
+        .is_none()
 }
 
 pub(crate) fn compile_workspace_with_overlays_opts(
@@ -146,14 +155,14 @@ pub(crate) fn compile_workspace_with_overlays_opts(
         None => fs::read_to_string(entry_file).map_err(io_err)?,
     };
     let name = entry_file.display().to_string();
+    let mut cfg = CompileConfig {
+        stage_limits: config.stage_limits,
+        use_prelude: true,
+    };
     if discover_package_root(entry_file).is_none()
         && !config.verify_pins
         && !source_has_imports(&source)
     {
-        let cfg = CompileConfig {
-            stage_limits: config.stage_limits,
-            use_prelude: true,
-        };
         let unit = compile_source(&name, &source, cfg)?;
         let diags = unit.diagnostics.clone();
         return ok_ws(None, None, Some(unit), diags, None);
@@ -164,15 +173,7 @@ pub(crate) fn compile_workspace_with_overlays_opts(
         return ok_ws(Some(ws), None, None, diags, None);
     }
     let (linked, mut span_map) = link_workspace_to_source_mapped(&ws);
-    let use_prel = ws
-        .manifest
-        .as_ref()
-        .and_then(|m| m.prelude.as_ref())
-        .is_none();
-    let cfg = CompileConfig {
-        stage_limits: config.stage_limits,
-        use_prelude: use_prel,
-    };
+    cfg.use_prelude = ws_uses_prelude(&ws);
     let mut unit = compile_source(&name, &linked, cfg)?;
     remap_compiled_unit_spans(&mut span_map, &ws, &mut unit);
     let diags = unit.diagnostics.clone();
@@ -227,19 +228,25 @@ pub(crate) fn link_workspace_to_source_mapped(ws: &LoadedWorkspace) -> (String, 
         used_names,
         ..LinkAccum::default()
     };
+    let reachable = compute_reachable_libzed_defs(ws, resolved);
     let mut drafts: Vec<UnitDraftSpec<'_>> = Vec::with_capacity(ws.compile_order.len());
     for &uid in &ws.compile_order {
-        if let (Some(unit), Some(unit_res)) = (ws.units.get(uid.index()), resolved.units.get(uid)) {
+        if let (Some(unit), Some(ures)) = (ws.units.get(uid.index()), resolved.units.get(uid)) {
             let entry = uid == ws.entry_unit;
+            let er = if entry {
+                Vec::new()
+            } else {
+                compute_erased_decl_spans(unit, ures, reachable.as_ref())
+            };
+            let idx = drafts.len();
             let base_edits =
-                collect_unit_edits(ws, unit, entry, unit_res, &ctx, drafts.len(), &mut accum);
-            let spec = UnitDraftSpec {
+                collect_unit_edits(ws, unit, entry, (ures, &ctx, &er), idx, &mut accum);
+            drafts.push(UnitDraftSpec {
                 unit_id: uid,
                 file_id: unit.file_id,
                 source: &unit.source,
                 base_edits,
-            };
-            drafts.push(spec);
+            });
         }
     }
     if !accum.interp_shims.is_empty()
@@ -250,19 +257,8 @@ pub(crate) fn link_workspace_to_source_mapped(ws: &LoadedWorkspace) -> (String, 
             .push((len, len, accum.interp_shims.render()));
     }
     if !accum.field_cands.is_empty() {
-        let use_prel = ws
-            .manifest
-            .as_ref()
-            .and_then(|m| m.prelude.as_ref())
-            .is_none();
-        return resolve_field_ufcs_rewrites(
-            ws,
-            &ctx,
-            &drafts,
-            &accum.field_cands,
-            &accum.shims,
-            use_prel,
-        );
+        let (fc, sh, up) = (&accum.field_cands, &accum.shims, ws_uses_prelude(ws));
+        return resolve_field_ufcs_rewrites(ws, &ctx, &drafts, fc, sh, up);
     }
     let (out, _, map) = assemble_draft_mapped(ws, &ctx, &drafts, &[], &[], &[], &accum.shims);
     (out, map)
@@ -272,22 +268,26 @@ fn collect_unit_edits(
     ws: &LoadedWorkspace,
     unit: &LoadedUnit,
     is_entry: bool,
-    unit_res: &UnitResolution,
-    ctx: &LinkCtx<'_>,
+    (ures, ctx, er): (&UnitResolution, &LinkCtx<'_>, &[(usize, usize)]),
     draft_idx: usize,
     accum: &mut LinkAccum,
 ) -> Vec<(usize, usize, String)> {
-    let (source, arena, mut edits) = (&unit.source, &unit.parsed.arena, Vec::new());
-    collect_import_erasure_edits(source, arena, &unit.parsed.top_decls, &mut edits);
-    for &raw_id in &unit.parsed.top_decls {
+    let (src, arena, mut edits) = (&unit.source, &unit.parsed.arena, Vec::new());
+    collect_import_erasure_edits(src, arena, &unit.parsed.top_decls, &mut edits);
+    for &did in &unit.parsed.top_decls {
+        if arena
+            .decl_span(did)
+            .is_some_and(|sp| span_in_erased(er, sp.start.as_usize(), sp.end.as_usize()))
+        {
+            continue;
+        }
         let rc = &mut accum.recv_cache;
-        collect_decl_edits_cached(unit, raw_id, is_entry, (unit_res, ctx), rc, &mut edits);
+        collect_decl_edits_cached(unit, did, is_entry, (ures, ctx), rc, &mut edits);
     }
-    collect_expr_edits_cached(source, arena, unit_res, ctx, draft_idx, accum, &mut edits);
-    collect_unit_string_interp_edits(
-        ws, source, arena, is_entry, unit_res, ctx, accum, &mut edits,
-    );
-    collect_type_and_pat_edits(source, arena, unit_res, ctx, &mut edits);
+    collect_expr_edits_cached(src, arena, (ures, ctx, er), draft_idx, accum, &mut edits);
+    collect_unit_string_interp_edits(ws, src, arena, is_entry, ures, ctx, er, accum, &mut edits);
+    collect_type_and_pat_edits(src, arena, ures, ctx, &mut edits);
+    apply_erased_decl_spans(er, &mut edits);
     edits
 }
 
@@ -310,15 +310,14 @@ fn collect_expr_edits(
         field_cands: std::mem::take(fc),
         ..LinkAccum::default()
     };
-    collect_expr_edits_cached(s, a, r, c, d, &mut ac, ed);
+    collect_expr_edits_cached(s, a, (r, c, &[]), d, &mut ac, ed);
     (*sh, *u, *fc) = (ac.shims, ac.used_names, ac.field_cands);
 }
 
 fn collect_expr_edits_cached(
     source: &str,
     arena: &AstArena,
-    unit_res: &UnitResolution,
-    ctx: &LinkCtx<'_>,
+    (unit_res, ctx, erased): (&UnitResolution, &LinkCtx<'_>, &[(usize, usize)]),
     draft_idx: usize,
     accum: &mut LinkAccum,
     edits: &mut Vec<(usize, usize, String)>,
@@ -328,6 +327,10 @@ fn collect_expr_edits_cached(
         let Some(span) = arena.expr_span(eid) else {
             continue;
         };
+        let (s, e) = (span.start.as_usize(), span.end.as_usize());
+        if span_in_erased(erased, s, e) {
+            continue;
+        }
         collect_pun_edits(eid, source, arena, unit_res, ctx, accum, edits);
         let Some(res) = unit_res.expr_resolution(eid) else {
             continue;
@@ -344,7 +347,6 @@ fn collect_expr_edits_cached(
         ) else {
             continue;
         };
-        let (s, e) = (span.start.as_usize(), span.end.as_usize());
         match arena.expr(eid) {
             Some(Expr::Name(_)) => push_valid_edit(source, s, e, target, edits),
             Some(Expr::Field { receiver, field }) => collect_field_link_edit(

@@ -228,7 +228,13 @@ struct ScaleBaseline {
 fn collect_parallel_zed_units() -> Result<Vec<(String, String)>, Box<dyn Error>> {
     let root = repo_root();
     let mut paths = Vec::new();
-    for dir in ["zed/bootstrap_full", "zed/bootstrap", "zed/compiler"] {
+    for dir in [
+        "zed/bootstrap_full",
+        "zed/bootstrap",
+        "zed/compiler",
+        "zed/backend",
+        "zed/lib",
+    ] {
         walk_ext(&root.join(dir), &root, "zed", &mut paths)?;
     }
     paths.sort();

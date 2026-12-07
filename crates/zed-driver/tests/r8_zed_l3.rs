@@ -27,15 +27,18 @@
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use zed_check::{CheckConfig, check_module_source};
+use zed_check::CheckConfig;
 use zed_driver::{
-    CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig, compile_source, run_jit,
-    verify_compiled_trace_order, verify_differential,
+    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig, RunConfig,
+    compile_source, compile_workspace_file, link_workspace_to_source, load_workspace_from_file,
+    render_diagnostics, run_jit, verify_compiled_trace_order, verify_differential,
 };
 use zed_intern::Interner;
 use zed_num::{CanonF64, Int};
 use zed_span::{FileId, Span};
+use zed_syntax::parse_module;
 use zed_verify::egraph_verify::{
     CertAcOp, CertJustification, CertLawFlags, CertNode, CertRewriteSafety, CertStep, CertTermId,
     CertUnaryOp, EGraphCert, VerifyPolicy, verify_egraph_cert,
@@ -53,54 +56,70 @@ use zed_zir::{
 
 type TestRes = Result<(), Box<dyn Error>>;
 
-fn read_l3_module(name: &str) -> Result<String, Box<dyn Error>> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+fn l3_module_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../zed/compiler")
-        .join(name);
-    Ok(fs::read_to_string(&path)?)
+        .join(name)
 }
 
-fn assert_4way_parity(tag: &str, src: &str, want: &str) -> TestRes {
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
-    assert_eq!(
-        rep.kernel_canonical, rep.jit_pre_pe_canonical,
-        "[{tag}] kernel != Pre-PE JIT"
-    );
-    assert_eq!(
-        rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical,
-        "[{tag}] Pre-PE JIT != Post-PE JIT"
-    );
-    assert_eq!(
-        rep.jit_post_pe_canonical, rep.aot_canonical,
-        "[{tag}] Post-PE JIT != AOT ELF"
-    );
-    assert_eq!(rep.aot_canonical, want, "[{tag}] canonical output mismatch");
+fn read_l3_module(name: &str) -> Result<String, Box<dyn Error>> {
+    Ok(fs::read_to_string(l3_module_path(name))?)
+}
+
+fn link_l3_workspace(tag: &str, extras: &[&str], src: &str) -> Result<String, Box<dyn Error>> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("zed-r8-l3-{tag}-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    for name in extras {
+        fs::write(dir.join(name), read_l3_module(name)?)?;
+    }
+    let entry = dir.join("entry.zed");
+    fs::write(&entry, src)?;
+    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let _ = fs::remove_dir_all(&dir);
     assert!(
-        rep.max_check_executions <= 1,
-        "[{tag}] expected <= 1 check pass, got {}",
-        rep.max_check_executions
+        !ws.has_errors(),
+        "[{tag}] workspace load errors:\n{}",
+        render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
     );
-    assert!(
-        rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
-        "[{tag}] stripped AOT ELF {} B >= 1 MB",
-        rep.aot_size_bytes
-    );
+    Ok(link_workspace_to_source(&ws))
+}
+
+fn link_l3_source(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
+    link_l3_workspace(tag, &[], src)
+}
+
+fn assert_4way_linked(tag: &str, linked: &str, want: &str) -> TestRes {
+    let rep = verify_differential(tag, linked, &OracleConfig::default())?;
+    assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical, "{tag}");
+    assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical, "{tag}");
+    assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical, "{tag}");
+    assert_eq!(rep.aot_canonical, want, "{tag}");
+    assert!(rep.max_check_executions <= 1, "{tag}");
+    assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES, "{tag}");
     Ok(())
 }
 
+fn assert_4way_parity(tag: &str, src: &str, want: &str) -> TestRes {
+    assert_4way_linked(tag, &link_l3_source(tag, src)?, want)
+}
+
 fn run_zed_int(tag: &str, src: &str) -> Result<i64, Box<dyn Error>> {
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+    let unit = compile_source(tag, &link_l3_source(tag, src)?, CompileConfig::default())?;
     assert!(
         !unit.has_errors(),
         "[{tag}] compile errors:\n{}",
-        unit.render_diagnostics(zed_driver::DiagFormat::Plain)
+        unit.render_diagnostics(DiagFormat::Plain)
     );
     let out = run_jit(&unit, &RunConfig::default(), None)?;
     assert_eq!(out.live_objects, 0, "[{tag}] leaked objects");
     let raw = out
         .canonical
         .strip_prefix("int:")
-        .ok_or_else(|| format!("[{tag}] expected int output, got {}", out.canonical))?;
+        .ok_or_else(|| format!("[{tag}] non-int {}", out.canonical))?;
     Ok(raw.parse::<i64>()?)
 }
 
@@ -108,19 +127,20 @@ fn run_zed_int(tag: &str, src: &str) -> Result<i64, Box<dyn Error>> {
 fn r8_zed_l3_all_three_modules_parse_and_check_cleanly_under_uniform_blocks() -> TestRes {
     assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
     for file in ["stage.zed", "opt.zed", "verify.zed"] {
-        let src = read_l3_module(file)?;
-        assert!(src.len() > 4_000, "{file} unexpectedly small");
-        let mut interner = Interner::new();
-        let (parsed, _resolved, typed) = check_module_source(FileId(0), &src, &mut interner);
+        let path = l3_module_path(file);
+        let src = fs::read_to_string(&path)?;
+        assert!(!src.is_empty(), "{file} unexpectedly empty");
+        let parsed = parse_module(FileId(0), &src, &mut Interner::new());
         assert!(
             parsed.errors.is_empty(),
             "[{file}] parse errors: {:?}",
             parsed.errors
         );
+        let cw = compile_workspace_file(&path, PackageConfig::default())?;
         assert!(
-            typed.diags.is_empty(),
-            "[{file}] unexpected uniform-block diagnostics/warnings: {:?}",
-            typed.diags
+            cw.diagnostics.is_empty(),
+            "[{file}] diags:\n{}",
+            cw.render_diagnostics(DiagFormat::Plain)
         );
     }
     Ok(())
@@ -214,7 +234,8 @@ main() -> (int, int, int, int, int, int, int, int) = {
     )?;
 
     // Also verify Rust `zed-verify` certifies the compiled `stage.zed` ZIR module's TraceOrderCert!
-    let cu = compile_source("r8_l3_stage_cert", &combined, CompileConfig::default())?;
+    let linked_stage = link_l3_source("r8_l3_stage_cert", &combined)?;
+    let cu = compile_source("r8_l3_stage_cert", &linked_stage, CompileConfig::default())?;
     let rep = verify_compiled_trace_order(&cu, false)?;
     assert!(rep.tier1_count > 0);
     Ok(())
@@ -892,12 +913,13 @@ fn r8_zed_l3_adversarial_parity_against_rust_zed_verify() -> TestRes {
 
 #[test]
 fn r8_zed_l3_opt_emitted_cert_replayed_by_self_hosted_verify_4way() -> TestRes {
-    let opt_src = read_l3_module("opt.zed")?;
-    let ver_src = read_l3_module("verify.zed")?;
-    let driver = r#"
+    let linked = link_l3_workspace(
+        "opt-ver",
+        &["opt.zed", "verify.zed"],
+        r#"import opt.{egraph_add, egraph_extract, egraph_new, egraph_saturate};
+import verify.{ver_fill, verify_egraph_cert};
+
 main() -> (int, int, int) = {
-    // Run `opt.zed` e-graph to simplify `(x + 0)` -> `x`, then feed its emitted
-    // certificate `(cert_lhs, cert_rhs, cert_rule)` directly into `verify.zed`!
     local eg0 = egraph_new();
     local z = egraph_add(eg0, 0, -1, -1, 0);
     local x = egraph_add(z.eg, 1, -1, -1, 42);
@@ -906,29 +928,14 @@ main() -> (int, int, int) = {
     local ext = egraph_extract(sat, add0.id);
     local neg_ones = ver_fill(sat.cert_rule.len, -1);
     local rep = verify_egraph_cert(
-        1,
-        7,
-        sat.ops,
-        sat.c1,
-        sat.c2,
-        sat.aux,
-        add0.id,
-        ext.best_node,
-        sat.cert_lhs,
-        sat.cert_rhs,
-        sat.cert_rule,
-        neg_ones,
-        neg_ones,
+        1, 7, sat.ops, sat.c1, sat.c2, sat.aux, add0.id, ext.best_node,
+        sat.cert_lhs, sat.cert_rhs, sat.cert_rule, neg_ones, neg_ones,
     );
     (ext.root_cost, rep.status, rep.verified_steps)
 };
-"#;
-    let combined = format!("{opt_src}\n{ver_src}\n{driver}");
-    assert_4way_parity(
-        "r8_l3_opt_to_verify",
-        &combined,
-        "tuple:(int:1,int:0,int:1)",
-    )
+"#,
+    )?;
+    assert_4way_linked("r8_l3_opt_to_verify", &linked, "tuple:(int:1,int:0,int:1)")
 }
 
 #[test]

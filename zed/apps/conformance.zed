@@ -7,6 +7,7 @@
 //   5. Pure-Zed native backend vs. Cranelift/LLVM parity & performance sign-off
 
 local ec_get(v: [int], idx: int) -> int = v[idx] else #outOfBounds -> 0;
+// 42-bit mask (`2^42 - 1`) keeps rolling hash products unboxed inside 64-bit ints.
 local ec_mask42() -> int = 4398046511103;
 
 struct EcosysAuditReport {
@@ -20,6 +21,7 @@ struct EcosysAuditReport {
     commitment: int,
 }
 
+// Deterministic 42-bit FNV-style commitment over the aggregated sign-off metrics.
 ec_commit_verdicts(items: [int]) -> int {
     loop i {
         initial h = 2199023255579;
@@ -30,6 +32,8 @@ ec_commit_verdicts(items: [int]) -> int {
 }
 
 // Fail-closed unified ecosystem sign-off: ALL five dimensions MUST succeed.
+// Status codes: `0=OK`, `-201` pillars<6, `-202` diamond pins, `-203` corpus!=31,
+// `-204` pushdown<22, `-205` backend/ELF (`>= 1 MB` or missing traces).
 ec_signoff_all(
     pillars_passed: int,
     diamond_status: int,
@@ -74,6 +78,7 @@ ec_signoff_all(
     }
 }
 
+// Maps negative sign-off status codes (`-201..-205`) to typed failure atoms.
 ec_report_to_atom(
     status: int,
 ) -> int | #pillarFailed | #diamondPinFailed | #corpusRegression | #pushdownAuditFailed | #backendSignoffFailed =

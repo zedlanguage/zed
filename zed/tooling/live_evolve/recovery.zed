@@ -1,0 +1,129 @@
+// 4-Tier Stack Recovery + Ch. 5.9 `idempotentWrite` Tier-2 Promotion (`zed/tooling/live_evolve/recovery.zed`).
+// Extracted from `zed/tooling/live_evolve.zed` for modular composition (`<= 500` LOC budget).
+
+local levr_get(v: [int], i: int, fb: int) -> int =
+    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+
+local lev_validate_stack(snap: LevStackSnap, n_slots: int) -> bool = {
+    local d = snap.depth;
+    local dims = d >= 0 && n_slots > 0 && snap.wave_checkpoint_depth >= 0 && snap.wave_checkpoint_depth <= d
+        && snap.frame_slot.len == d && snap.frame_local_rcs.len == d && snap.frame_must_consume.len == d
+        && snap.frame_uncommitted_txn.len == d && snap.frame_port_log_cursor.len == d && snap.frame_osr_ready.len == d
+        && snap.frame_schema_compat.len == d && snap.frame_stale_closure.len == d && snap.frame_port_reads_logged.len == d
+        && snap.frame_ext_write_count.len == d && snap.frame_ext_write_idemp.len == d && snap.frame_ext_write_preserved.len == d;
+    if !dims { false } else {
+        loop k {
+            while k < d;
+            initial ok = true;
+            initial prev_cur = 0;
+            local sl = levr_get(snap.frame_slot, k, -1);
+            local cur = levr_get(snap.frame_port_log_cursor, k, -1);
+            ok' = ok && sl >= 0 && sl < n_slots && levr_get(snap.frame_local_rcs, k, -1) >= 0
+                && levr_get(snap.frame_must_consume, k, -1) >= 0 && levr_get(snap.frame_ext_write_count, k, -1) >= 0
+                && cur >= prev_cur;
+            prev_cur' = if cur >= prev_cur { cur } else { prev_cur };
+        }.ok
+    }
+};
+
+local lev_sum_range(xs: [int], start: int, end_ex: int) -> int =
+    loop off {
+        while off < end_ex - start;
+        initial s = 0;
+        s' = s + levr_get(xs, start + off, 0);
+    }.s;
+
+local lev_dup_ext_writes(snap: LevStackSnap, base: int) -> int =
+    loop off {
+        while off < snap.depth - base;
+        initial dups = 0;
+        local k = base + off;
+        local wc = levr_get(snap.frame_ext_write_count, k, 0);
+        local pres = levr_get(snap.frame_ext_write_idemp, k, 0) == 1
+            && levr_get(snap.frame_ext_write_preserved, k, 0) == 1;
+        dups' = dups + (wc - (if pres { wc } else { 0 }));
+    }.dups;
+
+local lev_stack_static(ok: bool, err: int, tier: int, k_star: int, osr: int, def: int) -> LevStackOut =
+    LevStackOut(
+        ok: ok, err_code: err, recovery_tier: tier, overlap_k_star: k_star, frames_unwound: 0,
+        frames_osr_migrated: osr, rcs_dropped: 0, handles_released: 0, txns_rolled_back: 0,
+        restored_port_cursor: 0, idempotent_tier2_promotions: 0, deferred_epochs: def,
+        duplicated_external_writes: 0, leaked_objects: 0,
+    );
+
+local lev_unwind_out(snap: LevStackSnap, tier: int, k_star: int, base: int, idemp_prom: int) -> LevStackOut =
+    LevStackOut(
+        ok: true, err_code: lev_ok(), recovery_tier: tier, overlap_k_star: k_star,
+        frames_unwound: snap.depth - base, frames_osr_migrated: 0,
+        rcs_dropped: lev_sum_range(snap.frame_local_rcs, base, snap.depth),
+        handles_released: lev_sum_range(snap.frame_must_consume, base, snap.depth),
+        txns_rolled_back: lev_sum_range(snap.frame_uncommitted_txn, base, snap.depth),
+        restored_port_cursor: levr_get(snap.frame_port_log_cursor, base, 0),
+        idempotent_tier2_promotions: idemp_prom, deferred_epochs: 0,
+        duplicated_external_writes: lev_dup_ext_writes(snap, base), leaked_objects: 0,
+    );
+
+lev_idle_stack() -> LevStackSnap = {
+    local e: [int] = [];
+    LevStackSnap(
+        depth: 0, sandbox_mode: false, wave_checkpoint_depth: 0, frame_slot: e, frame_local_rcs: e,
+        frame_must_consume: e, frame_uncommitted_txn: e, frame_port_log_cursor: e, frame_osr_ready: e,
+        frame_schema_compat: e, frame_stale_closure: e, frame_port_reads_logged: e,
+        frame_ext_write_count: e, frame_ext_write_idemp: e, frame_ext_write_preserved: e,
+    )
+};
+
+local lev_select_recovery_tier(snap: LevStackSnap, slot_tomb: [int], k_star: int, cap_mask: int) -> LevStackOut = {
+    local sc = loop off {
+        while off < snap.depth - k_star;
+        initial osr_ok = true;
+        initial all_logged = true;
+        initial t2_ok = true;
+        initial idemp_prom = 0;
+        local k = k_star + off;
+        local tomb = levr_get(slot_tomb, levr_get(snap.frame_slot, k, -1), 0) != 0;
+        local wc = levr_get(snap.frame_ext_write_count, k, 0);
+        local idemp_ok = wc > 0 && levr_get(snap.frame_ext_write_idemp, k, 0) == 1
+            && levr_get(snap.frame_ext_write_preserved, k, 0) == 1;
+        osr_ok' = osr_ok && !tomb && levr_get(snap.frame_osr_ready, k, 0) == 1
+            && levr_get(snap.frame_schema_compat, k, 0) >= 0 && levr_get(snap.frame_stale_closure, k, 0) == 0;
+        all_logged' = all_logged && levr_get(snap.frame_port_reads_logged, k, 0) != 0;
+        t2_ok' = t2_ok && (wc == 0 || idemp_ok);
+        idemp_prom' = idemp_prom + (if idemp_ok { 1 } else { 0 });
+    };
+    local k_tomb = levr_get(slot_tomb, levr_get(snap.frame_slot, k_star, -1), 0) != 0;
+    local wcd = snap.wave_checkpoint_depth;
+    local cp_logged = loop off {
+        while off < snap.depth - wcd;
+        initial ok = true;
+        ok' = ok && levr_get(snap.frame_port_reads_logged, wcd + off, 0) != 0;
+    }.ok;
+    local cp_ok = snap.sandbox_mode && lev_cap_subset(lev_cap_eval() + lev_cap_sandbox_replay(), cap_mask)
+        && wcd <= k_star && wcd < snap.depth && cp_logged
+        && levr_get(slot_tomb, levr_get(snap.frame_slot, wcd, -1), 0) == 0;
+    if sc.osr_ok { lev_stack_static(true, lev_ok(), lev_rec_tier1_osr(), k_star, snap.depth - k_star, 0) }
+    else if !k_tomb && sc.t2_ok && sc.all_logged { lev_unwind_out(snap, lev_rec_tier2_rewind(), k_star, k_star, sc.idemp_prom) }
+    else if cp_ok { lev_unwind_out(snap, lev_rec_tier3_checkpoint(), k_star, wcd, 0) }
+    else { lev_stack_static(true, lev_ok(), lev_rec_tier3_defer(), k_star, 0, 1) }
+};
+
+lev_decide_stack_recovery(
+    snap: LevStackSnap, slot_dirty_epoch: [int], slot_tombstoned: [int], patch_epoch: int, cap_mask: int,
+) -> LevStackOut = {
+    local ns = slot_dirty_epoch.len;
+    if slot_tombstoned.len != ns || patch_epoch <= 0 || !lev_validate_stack(snap, ns) {
+        lev_stack_static(false, lev_err_bad_snapshot(), -1, -1, 0, 0)
+    } else {
+        local k_star = loop k {
+            while k < snap.depth;
+            initial found = -1;
+            local sl = levr_get(snap.frame_slot, k, -1);
+            local ov = levr_get(slot_dirty_epoch, sl, 0) == patch_epoch || levr_get(slot_tombstoned, sl, 0) != 0
+                || levr_get(snap.frame_schema_compat, k, 0) != 0 || levr_get(snap.frame_stale_closure, k, 0) != 0;
+            found' = if found < 0 && ov { k } else { found };
+        }.found;
+        if k_star < 0 { lev_stack_static(true, lev_ok(), lev_rec_tier0(), -1, 0, 0) }
+        else { lev_select_recovery_tier(snap, slot_tombstoned, k_star, cap_mask) }
+    }
+};

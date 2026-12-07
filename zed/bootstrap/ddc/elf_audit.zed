@@ -52,6 +52,7 @@ struct DdcElfAuditResult {
     debug_sections: int,
 }
 
+// Scans ELF64 program headers: `PT_LOAD (1)` bounds & W^X (`PF_W=2, PF_X=1`), `PT_GNU_STACK` NX.
 local ea_scan_phdrs(img: Bytes, phoff: int, phentsize: int, phnum: int) -> (bool, int, int, bool) = {
     local sim = loop i {
         while i < phnum;
@@ -76,6 +77,7 @@ local ea_scan_phdrs(img: Bytes, phoff: int, phentsize: int, phnum: int) -> (bool
     (sim.valid, sim.loads, sim.rwx, sim.xstack)
 };
 
+// Scans section headers for `.text` (`SHF_WRITE=1`, `SHF_EXECINSTR=4`) and `.debug_*` sections.
 local ea_scan_shdrs(
     img: Bytes,
     shoff: int,
@@ -164,6 +166,7 @@ struct DdcCodeAuditResult {
     bad_branch_target: int,
 }
 
+// x86-64 legacy prefixes: segment overrides, `0x66` op-size, `0x67` addr-size, `LOCK`, `REP/REPNE`.
 local ea_is_legacy_prefix(b: int) -> bool =
     b == 38 || b == 46 || b == 54 || b == 62 || b == 100 || b == 101
         || b == 102 || b == 103 || b == 240 || b == 242 || b == 243;
@@ -191,11 +194,13 @@ local ea_modrm_len(code: Bytes, pos: int) -> int =
         }
     };
 
+// Rejects privileged/syscall `0x0F` opcodes (`SYSCALL=05`, `SYSRET=07`, `CR/DR`, `RDMSR/WRMSR`, `RSM`).
 local ea_is_0f_forbidden(op2: int) -> bool =
     op2 == 0 || op2 == 1 || op2 == 5 || op2 == 6 || op2 == 7 || op2 == 8 || op2 == 9
         || (op2 >= 32 && op2 <= 35) || op2 == 48 || op2 == 50 || op2 == 51
         || op2 == 52 || op2 == 53 || op2 == 170;
 
+// Rejects unallocated or 64-bit-invalid `0x0F` opcodes.
 local ea_is_0f_invalid(op2: int) -> bool =
     op2 == 4 || op2 == 10 || op2 == 12 || op2 == 14 || op2 == 15
         || (op2 >= 36 && op2 <= 39) || op2 == 54 || op2 == 55 || op2 == 57
@@ -263,16 +268,19 @@ local ea_decode_modrm_op(
     }
 };
 
+// Rejects privileged/trap/I/O 1-byte opcodes (`RETF`, `INT`, `IRET`, `HLT`, `CLI/STI`, `IN/OUT`).
 local ea_is_1b_forbidden(op: int) -> bool =
     op == 202 || op == 203 || op == 205 || op == 207 || op == 241 || op == 244
         || op == 250 || op == 251 || (op >= 228 && op <= 231) || (op >= 236 && op <= 239);
 
+// Rejects 1-byte opcodes invalid in 64-bit long mode (legacy BCD, segment push/pop, far call/jmp).
 local ea_is_1b_invalid64(op: int) -> bool =
     op == 6 || op == 7 || op == 14 || op == 22 || op == 23 || op == 30 || op == 31
         || op == 39 || op == 47 || op == 55 || op == 63 || op == 96 || op == 97
         || op == 98 || op == 130 || op == 154 || op == 206 || op == 212 || op == 213
         || op == 214 || op == 234;
 
+// Decodes 3-byte (`0xC4 = 196`) and 2-byte (`0xC5 = 197`) VEX-prefixed AVX instructions.
 local ea_decode_vex(code: Bytes, pos: int, op: int) -> (int, int, int, int) =
     if op == 196 {
         if pos + 4 >= code.len { (-1, 7, 0, 0) }
@@ -345,6 +353,7 @@ local ea_decode_1byte(
     }
 };
 
+// Strips legacy prefixes & optional REX byte (`0x40..0x4F`, `REX.W = bit 3`), then decodes opcode.
 local ea_decode_insn(code: Bytes, start: int) -> (int, int, int, int) = {
     local pref = loop {
         initial p = start;
@@ -378,6 +387,7 @@ local ea_mark_boundary(b: [int], span: int) -> [int] =
         sim.acc
     };
 
+// Verifies every intra-function branch target lands on an instruction start (`boundary[t] == 1`).
 local ea_check_targets(boundary: [int], tgts: [int]) -> int = {
     local sim = loop i {
         while i < tgts.len;

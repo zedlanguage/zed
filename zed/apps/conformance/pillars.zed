@@ -111,6 +111,7 @@ cf_neumaier_sum_masked(vals: [f64], valid: [int]) -> f64 {
 
 // --- Pillar 4: Archive Codecs (CRC-32 IEEE/Bzip2, ZipSlip) & Perceus VFS ---
 
+// Reflected IEEE 802.3 CRC-32 (LSB-first polynomial `0xEDB88320 = 3988292384`).
 cf_crc32_ieee(bs: [int]) -> int {
     local c = loop i {
         initial crc = 4294967295;
@@ -126,6 +127,7 @@ cf_crc32_ieee(bs: [int]) -> int {
     cf_u32(bitXor(c, 4294967295))
 }
 
+// Unreflected Bzip2 CRC-32 (MSB-first polynomial `0x04C11DB7 = 79764919`).
 cf_crc32_bzip2(bs: [int]) -> int {
     local c = loop i {
         initial crc = 4294967295;
@@ -177,6 +179,7 @@ cf_archive_path_safe(bs: [int]) -> int | #unsafeArchivePath {
 cf_vfs_plan(is_stored: bool, wants_reuse: bool, uncomp_len: int, threshold: int) -> int =
     if is_stored { 0 } else if !wants_reuse { 1 } else if uncomp_len <= threshold { 2 } else { 3 };
 
+// Checked subslice base offset (`base_off + rel_off`), or `-1` on out-of-bounds range.
 cf_vfs_subslice_offset(base_off: int, base_len: int, rel_off: int, sub_len: int) -> int =
     if rel_off >= 0 && sub_len >= 0 && rel_off + sub_len <= base_len { base_off + rel_off } else { -1 };
 
@@ -189,6 +192,7 @@ struct CfResState {
     on_error_calls: int,
 }
 
+// Idempotent physical close ensuring at-most-once teardown (`phys_closes <= 1`).
 cf_res_close_once(r: CfResState) -> CfResState =
     if r.closed {
         r
@@ -201,6 +205,7 @@ local cf_set(v: [int], idx: int, val: int) -> [int] = v.set(idx, val) else #outO
 local cf_next_pow2(n: int) -> int =
     loop { initial p = 8; while p < n; p' = p * 2; }.p;
 
+// Linear-probing lookup in the open-addressed port state table (halts on empty, match, or full wrap).
 local cf_port_slot(ht_state: [int], ht_port: [int], mask: int, p: int, slot: int, steps: int) -> int {
     local st = cf_get(ht_state, slot);
     if st == 0 || cf_get(ht_port, slot) == p || steps > mask {

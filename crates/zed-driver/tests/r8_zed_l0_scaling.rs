@@ -9,14 +9,19 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
+use std::fs;
 use std::hint::black_box;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
     ScalingReport, WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{
+    CompileConfig, DiagFormat, PackageConfig, compile_source, link_workspace_to_source,
+    load_workspace_from_file, render_diagnostics,
+};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -37,10 +42,26 @@ fn compile_l0_jit(
     mod_src: &str,
     entry_src: &str,
 ) -> Result<(JitModule, FuncId), Box<dyn Error>> {
-    let mut full = String::with_capacity(mod_src.len() + entry_src.len() + 2);
-    full.push_str(mod_src);
-    full.push('\n');
-    full.push_str(entry_src);
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("zed-r8-l0-scale-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    let mut raw = String::with_capacity(mod_src.len() + entry_src.len() + 2);
+    raw.push_str(mod_src);
+    raw.push('\n');
+    raw.push_str(entry_src);
+    let entry_path = dir.join("entry.zed");
+    fs::write(&entry_path, &raw)?;
+    let ws = load_workspace_from_file(&entry_path, &PackageConfig::default())?;
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        !ws.has_errors(),
+        "{tag} workspace error:\n{}",
+        render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
+    );
+    let full = link_workspace_to_source(&ws);
     let mut unit = compile_source(tag, &full, CompileConfig::default())?;
     assert!(
         !unit.has_errors(),

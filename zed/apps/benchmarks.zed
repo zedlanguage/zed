@@ -42,7 +42,8 @@ bm_gen_f64_vec(n: int, seed0: int) -> [f64] {
     lp.out
 }
 
-// Deterministic structured byte corpus generator (runs + repeated phrases) for LZ+RLE benchmarking.
+// Deterministic structured byte corpus generator for LZ+RLE benchmarking.
+// Repeats 32-byte blocks: 8B run + 12B ASCII `"zed_flagship"` phrase + 12B pseudo-random ASCII.
 bm_gen_lz_corpus(n: int) -> [int] {
     local count = if n < 16 { 16 } else { n };
     local phrase: [int] = [122, 101, 100, 95, 102, 108, 97, 103, 115, 104, 105, 112];
@@ -120,6 +121,7 @@ bm_gen_dbsp_batch(n: int, n_groups: int) -> BmDbspDim {
     { prices: lp.prices, groups: lp.groups, delta_prods: lp.dp, delta_weights: lp.dw }
 }
 
+// Verifies generator output shapes; returns `151` (`ok*100 + 5*10 + schema_v1`) on pass.
 bm_self_check() -> int {
     local v = bm_gen_f64_vec(16, 42);
     local lz = bm_gen_lz_corpus(64);

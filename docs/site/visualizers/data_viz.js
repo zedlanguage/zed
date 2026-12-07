@@ -27,28 +27,32 @@ export function tensorOffset(row, col, rows, cols, mode = 'row_major') {
 export function renderPersistentTreeSvg({ insertKey = 14 } = {}) {
   const key = Number.isFinite(Number(insertKey)) ? Math.trunc(Number(insertKey)) : 14;
   const goLeft = key < 8;
-  const copiedIds = goLeft ? ['v2-8', 'v2-4', `new-${key}`] : ['v2-8', 'v2-12', `new-${key}`];
+  const copiedIds = goLeft
+    ? ['v2-8', 'v2-4', 'v2-2', `new-${key}`]
+    : ['v2-8', 'v2-12', 'v2-15', `new-${key}`];
 
   const v1Nodes = [
     { id: 'v1-8', x: 150, y: 48, label: '8', rc: 'rc=1', role: 'v1' },
     { id: 'v1-4', x: 86, y: 112, label: '4', rc: goLeft ? 'rc=1' : 'rc=2', role: goLeft ? 'v1' : 'shared' },
     { id: 'v1-12', x: 214, y: 112, label: '12', rc: goLeft ? 'rc=2' : 'rc=1', role: goLeft ? 'shared' : 'v1' },
-    { id: 'v1-2', x: 52, y: 176, label: '2', rc: 'rc=2', role: 'shared' },
-    { id: 'v1-6', x: 118, y: 176, label: '6', rc: 'rc=2', role: 'shared' },
-    { id: 'v1-10', x: 182, y: 176, label: '10', rc: 'rc=2', role: 'shared' },
-    { id: 'v1-15', x: 248, y: 176, label: '15', rc: 'rc=2', role: 'shared' },
+    { id: 'v1-2', x: 52, y: 176, label: '2', rc: 'rc=1', role: goLeft ? 'v1' : 'shared' },
+    { id: 'v1-6', x: 118, y: 176, label: '6', rc: goLeft ? 'rc=2' : 'rc=1', role: 'shared' },
+    { id: 'v1-10', x: 182, y: 176, label: '10', rc: goLeft ? 'rc=1' : 'rc=2', role: 'shared' },
+    { id: 'v1-15', x: 248, y: 176, label: '15', rc: 'rc=1', role: goLeft ? 'shared' : 'v1' },
   ];
 
   const v2Nodes = goLeft
     ? [
         { id: 'v2-8', x: 460, y: 48, label: "8'", rc: 'rc=1', role: 'copied' },
         { id: 'v2-4', x: 396, y: 112, label: "4'", rc: 'rc=1', role: 'copied' },
-        { id: `new-${key}`, x: 356, y: 176, label: String(key), rc: 'rc=1', role: 'copied' },
+        { id: 'v2-2', x: 332, y: 176, label: "2'", rc: 'rc=1', role: 'copied' },
+        { id: `new-${key}`, x: 364, y: 240, label: String(key), rc: 'rc=1', role: 'copied' },
       ]
     : [
         { id: 'v2-8', x: 460, y: 48, label: "8'", rc: 'rc=1', role: 'copied' },
         { id: 'v2-12', x: 524, y: 112, label: "12'", rc: 'rc=1', role: 'copied' },
-        { id: `new-${key}`, x: 564, y: 176, label: String(key), rc: 'rc=1', role: 'copied' },
+        { id: 'v2-15', x: 588, y: 176, label: "15'", rc: 'rc=1', role: 'copied' },
+        { id: `new-${key}`, x: 556, y: 240, label: String(key), rc: 'rc=1', role: 'copied' },
       ];
 
   const edges = [
@@ -63,14 +67,16 @@ export function renderPersistentTreeSvg({ insertKey = 14 } = {}) {
   if (goLeft) {
     edges.push(
       '<line x1="460" y1="68" x2="396" y2="94" stroke="#7aa2f7" stroke-width="1.8"/>',
-      '<line x1="396" y1="132" x2="356" y2="158" stroke="#7aa2f7" stroke-width="1.8"/>',
+      '<line x1="396" y1="132" x2="332" y2="158" stroke="#7aa2f7" stroke-width="1.8"/>',
+      '<line x1="332" y1="196" x2="364" y2="220" stroke="#7aa2f7" stroke-width="1.8"/>',
       '<path d="M 444 60 C 360 72, 290 92, 234 108" fill="none" stroke="#4fd1c5" stroke-width="1.6" stroke-dasharray="5 3"/>',
       '<path d="M 380 124 C 280 144, 180 156, 138 172" fill="none" stroke="#4fd1c5" stroke-width="1.5" stroke-dasharray="5 3"/>',
     );
   } else {
     edges.push(
       '<line x1="460" y1="68" x2="524" y2="94" stroke="#7aa2f7" stroke-width="1.8"/>',
-      '<line x1="524" y1="132" x2="564" y2="158" stroke="#7aa2f7" stroke-width="1.8"/>',
+      '<line x1="524" y1="132" x2="588" y2="158" stroke="#7aa2f7" stroke-width="1.8"/>',
+      '<line x1="588" y1="196" x2="556" y2="220" stroke="#7aa2f7" stroke-width="1.8"/>',
       '<path d="M 440 58 C 310 68, 190 88, 106 108" fill="none" stroke="#4fd1c5" stroke-width="1.6" stroke-dasharray="5 3"/>',
       '<path d="M 504 124 C 410 144, 286 156, 202 172" fill="none" stroke="#4fd1c5" stroke-width="1.5" stroke-dasharray="5 3"/>',
     );
@@ -91,14 +97,14 @@ export function renderPersistentTreeSvg({ insertKey = 14 } = {}) {
   };
 
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 242" role="img" aria-label="Persistent tree path copying and structural sharing" data-viz="persistent_tree" data-insert-key="${key}" data-copied-count="${copiedIds.length}">` +
-    `<rect x="0" y="0" width="640" height="242" rx="10" fill="#101520"/>` +
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 300" role="img" aria-label="Persistent tree path copying and structural sharing" data-viz="persistent_tree" data-insert-key="${key}" data-copied-count="${copiedIds.length}">` +
+    `<rect x="0" y="0" width="640" height="300" rx="10" fill="#101520"/>` +
     `<text x="150" y="22" text-anchor="middle" fill="#9fb0c8" font-size="11.5" font-weight="600" font-family="sans-serif">Version v1 (retained)</text>` +
     `<text x="460" y="22" text-anchor="middle" fill="#7aa2f7" font-size="11.5" font-weight="600" font-family="sans-serif">${escapeXml(`Version v2 = insert(v1, ${key})`)}</text>` +
     edges.join('') +
     v1Nodes.map(renderNode).join('') +
     v2Nodes.map(renderNode).join('') +
-    `<text x="20" y="228" fill="#9fb0c8" font-size="10.5" font-family="sans-serif">Solid blue: O(log n) copied spine (${copiedIds.length} nodes). Dashed teal: O(1) shared subtrees (Perceus RC drops when rc == 0).</text>` +
+    `<text x="20" y="288" fill="#9fb0c8" font-size="10.5" font-family="sans-serif">Solid blue: O(log n) copied spine (${copiedIds.length} nodes). Dashed teal: O(1) shared subtrees (Perceus RC drops when rc == 0).</text>` +
     `</svg>`
   );
 }

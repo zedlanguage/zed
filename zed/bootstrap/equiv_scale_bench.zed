@@ -153,6 +153,7 @@ esb_verify_equiv_batch(
         )
     };
 
+// Unpacks flat 16-int records and runs batch equivalence (`error_code = 8` on malformed packing).
 esb_verify_packed_batch(flat: [int], exp_c: int, exp_l: int, exp_k: int) -> EquivBatchSummary = {
     local unp = esb_unpack_records(flat);
     if !unp[1] { esb_fail_summary(8, 0) } else { esb_verify_equiv_batch(unp[0], exp_c, exp_l, exp_k) }
@@ -341,6 +342,7 @@ esb_verify_baseline_status(eq: EquivBatchSummary, sc: CoreScaleSummary, hermetic
     if !hermetic_ok { 1 } else if !eq.ok { 2 } else if !sc.ok { 3 }
     else if !sc.digests_invariant { 4 } else { 0 };
 
+// Serializes equivalence and 1-to-16 core scaling metrics into `zed.bootstrap.equiv_scale.v1` JSON.
 esb_render_baseline_json(
     eq: EquivBatchSummary, sc: CoreScaleSummary, hermetic_ok: bool, baseline_digest_hex: Bytes,
 ) -> Utf8String = {
@@ -423,6 +425,7 @@ esb_bench_equiv_and_scale_linear(inp: EquivBenchInput) -> int = {
     if eq.ok && sc.ok && js.len > 100 { eq.matched_units } else { -1 }
 };
 
+// Deliberate `O(N)` full-table scan negative control contrasting with `esb_o1_check_slot`.
 esb_bench_linear_scan_neg(tbl: EquivDigestTable) -> int = {
     local sim = loop i {
         while i < tbl.count;

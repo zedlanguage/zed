@@ -95,6 +95,7 @@ pub(crate) fn collect_unit_string_interp_edits(
     is_entry: bool,
     unit_res: &zed_resolve::UnitResolution,
     ctx: &LinkCtx<'_>,
+    erased: &[(usize, usize)],
     accum: &mut LinkAccum,
     edits: &mut Vec<(usize, usize, String)>,
 ) {
@@ -105,6 +106,9 @@ pub(crate) fn collect_unit_string_interp_edits(
         };
         if let (Some(span), Some(res)) = (arena.expr_span(eid), unit_res.expr_resolution(eid)) {
             let (s, e) = (span.start.as_usize(), span.end.as_usize());
+            if crate::workspace_ext::span_in_erased(erased, s, e) {
+                continue;
+            }
             let (has_builtin, all_builtin) = accum.interp_ty_idx.builtin_utf8_status(res, ctx);
             if let Some(mangled) = resolve_mangled_or_shim_cached(
                 res,

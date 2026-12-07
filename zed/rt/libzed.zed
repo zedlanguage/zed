@@ -179,6 +179,7 @@ rope_leaf_coalesce_bytes() -> int = 512;
 rope_max_leaf_bytes() -> int = 1024;
 rope_max_depth() -> int = 128;
 
+// UTF-8 sequence width (1..4) from lead byte, or 0 for continuation (`10xxxxxx`) / invalid bytes.
 utf8_char_width(lead_byte: int) -> int =
     if lead_byte < 0 || lead_byte > 255 {
         0
@@ -196,6 +197,7 @@ utf8_char_width(lead_byte: int) -> int =
         0
     };
 
+// True on UTF-8 char boundaries (excludes `10xxxxxx` continuation bytes where `byte div 64 == 2`).
 utf8_is_boundary(byte: int) -> bool =
     byte >= 0 && byte <= 255 && (byte div 64) != 2;
 
@@ -286,6 +288,7 @@ pvec_tree_depth(len: int) -> int {
     }
 }
 
+// Extracts the 5-bit radix-32 branch slot for `idx` at tree `level` (`(idx >> 5*level) & 31`).
 pvec_radix_slot(idx: int, level: int) -> int {
     local lp = loop i {
         while i < level;
@@ -298,6 +301,7 @@ pvec_radix_slot(idx: int, level: int) -> int {
 pam_weight_alpha() -> int = 3;
 pam_weight_beta() -> int = 2;
 
+// PAM `WB(3, 2)` balance predicate: neither subtree exceeds 3x the sibling weight (+1).
 pam_is_weight_balanced(left_sz: int, right_sz: int) -> bool =
     (left_sz + 1) <= 3 * (right_sz + 1) && (right_sz + 1) <= 3 * (left_sz + 1);
 

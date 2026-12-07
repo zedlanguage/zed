@@ -42,6 +42,7 @@ to_status_to_atom(
 
 // --- 1. Tier 1 & Tier 2: VersionRank Edges (`verifyRankEdges`) ---
 
+// Checks strict lexicographic `(epoch, step)` increase across every edge (`-4` OOB, `-5` violation).
 to_verify_rank_edges(rank_epochs: Vec(int), rank_steps: Vec(int), edge_src: Vec(int), edge_dst: Vec(int)) -> int {
     local nr = rank_epochs.len;
     local ne = edge_src.len;
@@ -71,6 +72,7 @@ to_verify_rank_edges(rank_epochs: Vec(int), rank_steps: Vec(int), edge_src: Vec(
 
 // --- 2. Tier 2: Versioned Snapshot Reads (`verifyVersionedRead`) ---
 
+// Checks snapshot read invariants: `src.epoch == ep <= dst.epoch` and `rank(src) < rank(dst)` (`-6`).
 to_verify_versioned_reads(rank_epochs: Vec(int), rank_steps: Vec(int), vr_src: Vec(int), vr_dst: Vec(int), vr_epoch: Vec(int)) -> int {
     local nr = rank_epochs.len;
     local nv = vr_src.len;
@@ -101,6 +103,7 @@ to_verify_versioned_reads(rank_epochs: Vec(int), rank_steps: Vec(int), vr_src: V
 
 // --- 3. Tier 2: Disjoint-Write Partition Keys (`verifyDisjointKeys`) ---
 
+// Verifies each disjoint-write partition has `>= 2` strictly ascending keys (`-7` on dup/short).
 to_verify_disjoint_sets(disj_off: Vec(int), disj_keys: Vec(int)) -> int {
     local nsets = disj_off.len - 1;
     if disj_off.len == 0 {
@@ -134,6 +137,7 @@ to_verify_disjoint_sets(disj_off: Vec(int), disj_keys: Vec(int)) -> int {
 
 // --- 4. Tier 3A: Hyperplane Wavefront Schedules (`verifyHyperplane`) ---
 
+// Verifies every `d`-D dependence vector satisfies `normal . dep >= 1` (`-8` on non-positive progress).
 to_verify_hyperplanes(hp_dim_off: Vec(int), hp_normal: Vec(int), hp_dep_cnt: Vec(int), hp_deps: Vec(int)) -> int {
     if hp_dim_off.len == 0 {
         if hp_normal.len == 0 && hp_dep_cnt.len == 0 && hp_deps.len == 0 { 0 } else { -2 }
@@ -180,6 +184,7 @@ to_verify_hyperplanes(hp_dim_off: Vec(int), hp_normal: Vec(int), hp_dep_cnt: Vec
 
 // --- 5. Tier 3B: Recursive SCC & Global Call-Graph (`verifyRecScc`, `verifyCallGraph`) ---
 
+// Verifies every intra-SCC recursive call strictly decreases the non-negative measure (`-9`).
 to_verify_rec_sccs(rec_rank_off: Vec(int), rec_ranks: Vec(int), rec_edge_off: Vec(int), rec_caller: Vec(int), rec_callee: Vec(int)) -> int {
     if rec_rank_off.len == 0 && rec_edge_off.len == 0 {
         if rec_ranks.len == 0 && rec_caller.len == 0 && rec_callee.len == 0 { 0 } else { -2 }
@@ -228,6 +233,7 @@ to_verify_rec_sccs(rec_rank_off: Vec(int), rec_ranks: Vec(int), rec_edge_off: Ve
     }
 }
 
+// Rejects unresolved indirect calls (`-10`) and checks strict lexicographic `(scc, inner)` drop (`-11`).
 to_verify_call_graph(call_scc: Vec(int), call_inner: Vec(int), call_u: Vec(int), call_v: Vec(int), has_unres: int) -> int {
     if has_unres != 0 {
         -10
@@ -260,6 +266,7 @@ to_verify_call_graph(call_scc: Vec(int), call_inner: Vec(int), call_u: Vec(int),
 // --- 6. Tier 3C: Scoped StreamPlan Top-Down Peeling (`verifyScopedStream`) ---
 // Edge kinds: 0 = sameScope, 1 = enterScope, 2 = leaveScope; `delay_at`: -1 = none, >= 0 = some s.
 
+// Validates Enter/Leave scope edges (`-12`) and top-down scope peeling (`ru < rv` at `lvl==ss`, `-13`).
 to_verify_scoped_stream(
     max_scope: int, sp_src: Vec(int), sp_dst: Vec(int), sp_kind: Vec(int),
     sp_ss: Vec(int), sp_ds: Vec(int), sp_del: Vec(int), stride: int, layer_ranks: Vec(int),
@@ -355,6 +362,7 @@ to_verify_trace_order_cert(
 
 // --- 8. Exact Lean `ZedVerify.lean` `T1`..`T13d` Conformance Suite & Linear Benchmark ---
 
+// Runs all 18 positive/negative Lean `T1..T13d` conformance vectors; returns count of passing checks.
 to_run_lean_vectors() -> int {
     local re = [0, 0, 1, 1];
     local rs = [0, 1, 0, 2];

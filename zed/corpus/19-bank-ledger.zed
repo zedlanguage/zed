@@ -23,6 +23,8 @@ parse(positional l) = {
   else { #bad }
 };
 
+// Maps transaction `tx` at step `t` to a ledger patch; `#withdraw` guards on `b is int`
+// so an existing `#insufficient` balance passes through `+`/`-` unchanged.
 edits(positional tx, positional t) = match tx {
   #open(id:) -> ({ id -> #insert(0) }),
   #deposit(id:, amt:) -> ({ id -> #update(b -> b + amt) }),

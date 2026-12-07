@@ -1,340 +1,72 @@
-// Self-hosted Layer-0 contiguous string interner, dense symbol side tables,
-// O(L) Mersenne-prime (2^31 - 1) rolling prefix hash, and SymSpell distance-1/2
-// typo suggestion index (`zed/compiler/intern.zed`).
-//
-// Zero global state; deterministic `SymId` assignment and `(dist, sym_id)`
-// lexicographic tie-breaking across all typo suggestions.
+// Self-hosted Layer-0 string interner, dense SymMap/SymSet, rolling hashes,
+// and distance-1/2 SymSpell typo suggestions (`zed/compiler/intern.zed`), bound
+// directly onto external `libzed.brand` and `libzed.intern`.
 
-type SymId = int with brand(#symId);
+import libzed.brand as lb;
+import libzed.brand.{SymIdx};
+import libzed.intern as li;
+import libzed.intern.{RollingHash, SpellingEntry, StringInterner, SymMap, SymSet};
 
-sym_id(raw: int) -> SymId = raw;
-sym_id_raw(id: SymId) -> int = id;
-sym_id_cmp(a: SymId, b: SymId) -> Ordering = compare(a, b);
+// --- Branded Symbol Handles & Interner ---
 
-// --- Contiguous Arena String Interner ---
+type SymId = SymIdx;
 
-struct StringInterner {
-    local _tag: #stringInterner = #stringInterner,
-    strings: [Utf8String],
-    lookup: Utf8String ->? int,
-}
+sym_id(raw: int) -> SymId = lb.sym_idx(raw);
+sym_id_raw(id: SymId) -> int = lb.sym_raw(id);
+sym_id_cmp(a: SymId, b: SymId) -> Ordering = lb.sym_cmp(a, b);
 
-interner_new() -> StringInterner = StringInterner(strings: [], lookup: Map());
-interner_len(it: StringInterner) -> int = it.strings.len;
+Suggestion(sym: SymId, dist: int) -> li.Suggestion = li.Suggestion(sym: sym, dist: dist);
 
-interner_lookup(it: StringInterner, s: Utf8String) -> SymId | #notFound =
-    match it.lookup.get(s) {
-        #notFound -> #notFound,
-        raw -> sym_id(raw),
-    };
-
+interner_new() -> StringInterner = li.interner_new();
+interner_len(it: StringInterner) -> int = li.interner_len(it);
+interner_lookup(it: StringInterner, s: Utf8String) -> SymId | #notFound = li.interner_lookup(it, s);
 interner_intern(it: StringInterner, s: Utf8String) -> (StringInterner, SymId) =
-    match it.lookup.get(s) {
-        #notFound -> {
-            local id = it.strings.len;
-            local next = it with {
-                strings = it.strings.push(s),
-                lookup = it.lookup.set(s, id),
-            };
-            (next, sym_id(id))
-        },
-        raw -> (it, sym_id(raw)),
-    };
+    li.interner_intern(it, s);
+interner_resolve(it: StringInterner, id: SymId) -> Utf8String | #outOfBounds =
+    li.interner_resolve(it, id);
 
-interner_resolve(it: StringInterner, id: SymId) -> Utf8String | #outOfBounds = {
-    local i = sym_id_raw(id);
-    if i < 0 || i >= it.strings.len { #outOfBounds } else { it.strings[i] }
-};
+// --- Dense SymMap & SymSet ---
 
-// --- Dense O(1) Symbol Map & Word-Packed 60-Bit Symbol Set ---
+sym_map_new(capacity: int) -> SymMap = li.sym_map_new(capacity);
+sym_map_len(m: SymMap) -> int = li.sym_map_len(m);
+sym_map_set(m: SymMap, k: SymId, val: int) -> SymMap = li.sym_map_set(m, k, val);
+sym_map_get(m: SymMap, k: SymId) -> int | #notFound = li.sym_map_get(m, k);
 
-local intern_fill_ints(n: int, v: int) -> [int] = loop {
-    initial i = 0;
-    initial out = [];
-    while i < n;
-    out' = out.push(v);
-    i' = i + 1;
-}.out;
+sym_set_new(capacity: int) -> SymSet = li.sym_set_new(capacity);
+sym_set_insert(s: SymSet, k: SymId) -> SymSet = li.sym_set_insert(s, k);
+sym_set_contains(s: SymSet, k: SymId) -> bool = li.sym_set_contains(s, k);
+sym_set_remove(s: SymSet, k: SymId) -> SymSet = li.sym_set_remove(s, k);
 
-local intern_fill_bools(n: int, v: bool) -> [bool] = loop {
-    initial i = 0;
-    initial out = [];
-    while i < n;
-    out' = out.push(v);
-    i' = i + 1;
-}.out;
+// --- Rolling Hash + Exact Distance-2 Extension ---
 
-struct SymMap {
-    local _tag: #symMap = #symMap,
-    present: [bool],
-    values: [int],
-    count: int,
-}
-
-sym_map_new(capacity: int) -> SymMap = {
-    local cap = if capacity < 0 { 0 } else { capacity };
-    SymMap(present: intern_fill_bools(cap, false), values: intern_fill_ints(cap, 0), count: 0)
-};
-
-sym_map_len(m: SymMap) -> int = m.count;
-
-local sym_map_ensure(m: SymMap, need_len: int) -> SymMap =
-    if m.present.len >= need_len {
-        m
-    } else {
-        local st = loop {
-            initial p = m.present;
-            initial v = m.values;
-            while p.len < need_len;
-            p' = p.push(false);
-            v' = v.push(0);
-        };
-        m with { present = st.p, values = st.v }
-    };
-
-sym_map_set(m: SymMap, k: SymId, val: int) -> SymMap = {
-    local key = sym_id_raw(k);
-    if key < 0 {
-        m
-    } else {
-        local grown = sym_map_ensure(m, key + 1);
-        local was = grown.present[key] else #outOfBounds -> false;
-        local p2 = grown.present.set(key, true) else #outOfBounds -> grown.present;
-        local v2 = grown.values.set(key, val) else #outOfBounds -> grown.values;
-        local cnt = if was { grown.count } else { grown.count + 1 };
-        grown with { present = p2, values = v2, count = cnt }
-    }
-};
-
-sym_map_get(m: SymMap, k: SymId) -> int | #notFound = {
-    local key = sym_id_raw(k);
-    if key < 0 || key >= m.present.len {
-        #notFound
-    } else if m.present[key] else #outOfBounds -> false {
-        m.values[key] else #outOfBounds -> #notFound
-    } else {
-        #notFound
-    }
-};
-
-local sym_word_mask() -> int = 1152921504606846975;
-
-local sym_word_bit(offset: int) -> int = {
-    local s = offset mod 60;
-    if s < 0 { 1 } else { shl(1, s) }
-};
-
-struct SymSet {
-    local _tag: #symSet = #symSet,
-    words: [int],
-}
-
-sym_set_new(capacity: int) -> SymSet = {
-    local bits = if capacity < 0 { 0 } else { capacity };
-    local nw = if bits == 0 { 0 } else { (bits + 59) div 60 };
-    SymSet(words: intern_fill_ints(nw, 0))
-};
-
-local sym_set_grow(s: SymSet, need: int) -> SymSet =
-    if s.words.len >= need {
-        s
-    } else {
-        local ws = loop {
-            initial acc = s.words;
-            while acc.len < need;
-            acc' = acc.push(0);
-        }.acc;
-        s with { words = ws }
-    };
-
-sym_set_insert(s: SymSet, k: SymId) -> SymSet = {
-    local idx = sym_id_raw(k);
-    if idx < 0 {
-        s
-    } else {
-        local wi = idx div 60;
-        local g = sym_set_grow(s, wi + 1);
-        local cur = g.words[wi] else #outOfBounds -> 0;
-        local ws = g.words.set(wi, bitOr(cur, sym_word_bit(idx))) else #outOfBounds -> g.words;
-        g with { words = ws }
-    }
-};
-
-sym_set_contains(s: SymSet, k: SymId) -> bool = {
-    local idx = sym_id_raw(k);
-    if idx < 0 {
-        false
-    } else {
-        local wi = idx div 60;
-        if wi >= s.words.len {
-            false
-        } else {
-            bitAnd(s.words[wi] else #outOfBounds -> 0, sym_word_bit(idx)) != 0
-        }
-    }
-};
-
-sym_set_remove(s: SymSet, k: SymId) -> SymSet = {
-    local idx = sym_id_raw(k);
-    if idx < 0 {
-        s
-    } else {
-        local wi = idx div 60;
-        if wi >= s.words.len {
-            s
-        } else {
-            local cur = s.words[wi] else #outOfBounds -> 0;
-            local mask = bitXor(sym_word_mask(), sym_word_bit(idx));
-            local ws = s.words.set(wi, bitAnd(cur, mask)) else #outOfBounds -> s.words;
-            s with { words = ws }
-        }
-    }
-};
-
-// --- O(L) Mersenne-Prime (2^31 - 1) Unboxed Rolling Prefix Hash ---
-
-local m31_mod() -> int = 2147483647;
-local m31_base() -> int = 1315423911;
-
-local m31_mul(a: int, b: int) -> int = (a * b) mod 2147483647;
-
-local m31_add(a: int, b: int) -> int = {
+local m61() -> int = 2305843009213693951;
+local m61_add(a: int, b: int) -> int = {
     local s = a + b;
-    local m = m31_mod();
-    if s >= m { s - m } else { s }
+    if s >= m61() { s - m61() } else { s }
 };
+local m61_mul(a: int, b: int) -> int = (a * b) mod m61() else #divByZero -> 0;
 
-local m31_sub(a: int, b: int) -> int = {
-    local d = a - b;
-    if d < 0 { d + m31_mod() } else { d }
-};
+rolling_build(bs: [int]) -> RollingHash = li.rolling_build(bs);
+rolling_slice(rh: RollingHash, lo: int, hi: int) -> int = li.rolling_slice(rh, lo, hi);
+rolling_delete_hash(rh: RollingHash, del_idx: int) -> int = li.rolling_delete_hash(rh, del_idx);
+damerau_levenshtein(a: [int], b: [int], max_dist: int) -> int =
+    li.damerau_levenshtein(a, b, max_dist);
 
-struct RollingHash {
-    local _tag: #rollingHash = #rollingHash,
-    prefix: [int],
-    pows: [int],
-    len: int,
-}
-
-rolling_build(bs: [int]) -> RollingHash = {
-    local base = m31_base();
-    local st = loop {
-        initial i = 0;
-        initial pref = [0];
-        initial pw = [1];
-        while i < bs.len;
-        local prev_h = pref[i] else #outOfBounds -> 0;
-        local prev_p = pw[i] else #outOfBounds -> 1;
-        local bv = bitAnd(bs[i] else #outOfBounds -> 0, 255) + 1;
-        pref' = pref.push(m31_add(m31_mul(prev_h, base), bv));
-        pw' = pw.push(m31_mul(prev_p, base));
-        i' = i + 1;
-    };
-    RollingHash(prefix: st.pref, pows: st.pw, len: bs.len)
-};
-
-rolling_slice(rh: RollingHash, lo: int, hi: int) -> int = {
-    local s = clamp(lo, 0, rh.len);
-    local e = clamp(hi, s, rh.len);
-    local h_hi = rh.prefix[e] else #outOfBounds -> 0;
-    local h_lo = rh.prefix[s] else #outOfBounds -> 0;
-    local pw = rh.pows[e - s] else #outOfBounds -> 1;
-    m31_sub(h_hi, m31_mul(h_lo, pw))
-};
-
-// Exact O(1) hash with byte `del_idx` deleted.
-rolling_delete_hash(rh: RollingHash, del_idx: int) -> int =
-    if del_idx < 0 || del_idx >= rh.len {
-        rolling_slice(rh, 0, rh.len)
-    } else {
-        local left = rolling_slice(rh, 0, del_idx);
-        local right_len = rh.len - (del_idx + 1);
-        local right = rolling_slice(rh, del_idx + 1, rh.len);
-        local pw = rh.pows[right_len] else #outOfBounds -> 1;
-        m31_add(m31_mul(left, pw), right)
-    };
-
-// Exact O(1) hash with bytes `i < j` both deleted (for full distance-2 SymSpell recall).
+// Exact `O(1)` 2-delete rolling hash removing indices `i < j` for complete d2 SymSpell recall.
 rolling_delete2_hash(rh: RollingHash, i: int, j: int) -> int =
     if i < 0 || j <= i || j >= rh.len {
-        rolling_slice(rh, 0, rh.len)
+        li.rolling_slice(rh, 0, rh.len)
     } else {
-        local left = rolling_slice(rh, 0, i);
-        local mid_len = j - (i + 1);
-        local mid = rolling_slice(rh, i + 1, j);
-        local right_len = rh.len - (j + 1);
-        local right = rolling_slice(rh, j + 1, rh.len);
-        local pw_m = rh.pows[mid_len] else #outOfBounds -> 1;
-        local pw_r = rh.pows[right_len] else #outOfBounds -> 1;
-        local lm = m31_add(m31_mul(left, pw_m), mid);
-        m31_add(m31_mul(lm, pw_r), right)
+        local left = li.rolling_slice(rh, 0, i);
+        local mid = li.rolling_slice(rh, i + 1, j);
+        local right = li.rolling_slice(rh, j + 1, rh.len);
+        local mid_len = j - i - 1;
+        local right_len = rh.len - j - 1;
+        local lm = m61_add(m61_mul(left, rh.pows[mid_len] else #outOfBounds -> 1), mid);
+        m61_add(m61_mul(lm, rh.pows[right_len] else #outOfBounds -> 1), right)
     };
 
-// --- Bounded Optimal String Alignment (Damerau-Levenshtein) Distance ---
-
-damerau_levenshtein(a: [int], b: [int], max_dist: int) -> int = {
-    local la = a.len;
-    local lb = b.len;
-    if abs_diff(la, lb) > max_dist {
-        max_dist + 1
-    } else if la == 0 {
-        lb
-    } else if lb == 0 {
-        la
-    } else {
-        local row0 = loop {
-            initial j = 0;
-            initial r = [];
-            while j <= lb;
-            r' = r.push(j);
-            j' = j + 1;
-        }.r;
-        local final_st = loop {
-            initial i = 1;
-            initial prev2 = row0;
-            initial prev1 = row0;
-            while i <= la;
-            local ca = a[i - 1] else #outOfBounds -> -1;
-            local pa = if i >= 2 { a[i - 2] else #outOfBounds -> -2 } else { -2 };
-            local cur_row = loop {
-                initial j = 1;
-                initial cur = [i];
-                while j <= lb;
-                local cb = b[j - 1] else #outOfBounds -> -3;
-                local pb = if j >= 2 { b[j - 2] else #outOfBounds -> -4 } else { -4 };
-                local cost = if ca == cb { 0 } else { 1 };
-                local del_c = (prev1[j] else #outOfBounds -> max_dist + 1) + 1;
-                local ins_c = (cur[j - 1] else #outOfBounds -> max_dist + 1) + 1;
-                local sub_c = (prev1[j - 1] else #outOfBounds -> max_dist + 1) + cost;
-                local best0 = min(min(del_c, ins_c), sub_c);
-                local best1 = if i >= 2 && j >= 2 && ca == pb && pa == cb {
-                    min(best0, (prev2[j - 2] else #outOfBounds -> max_dist + 1) + 1)
-                } else {
-                    best0
-                };
-                cur' = cur.push(best1);
-                j' = j + 1;
-            }.cur;
-            prev2' = prev1;
-            prev1' = cur_row;
-            i' = i + 1;
-        };
-        local ans = final_st.prev1[lb] else #outOfBounds -> max_dist + 1;
-        if ans > max_dist { max_dist + 1 } else { ans }
-    }
-};
-
-// --- SymSpell Distance-1 and Distance-2 Spelling Index ---
-
-struct SpellingEntry {
-    sym: SymId,
-    bytes: [int],
-}
-
-struct Suggestion {
-    sym: SymId,
-    dist: int,
-}
+// --- Distance-1 & Distance-2 SymSpell Compiler Index ---
 
 struct SpellingIndex {
     local _tag: #spellingIndex = #spellingIndex,
@@ -348,24 +80,22 @@ spelling_len(idx: SpellingIndex) -> int = idx.entries.len;
 local bucket_push(buckets: int ->? [int], key: int, eid: int) -> int ->? [int] =
     match buckets.get(key) {
         #notFound -> buckets.set(key, [eid]),
-        cur -> {
-            local already = cur.len > 0 && (cur[cur.len - 1] else #outOfBounds -> -1) == eid;
-            if already { buckets } else { buckets.set(key, cur.push(eid)) }
+        cur -> if cur.len > 0 && (cur[cur.len - 1] else #outOfBounds -> -1) == eid {
+            buckets
+        } else {
+            buckets.set(key, cur.push(eid))
         },
     };
 
-// Indexes exact hash, all 1-delete hashes, and (for identifiers up to 20 bytes)
-// all 2-delete hashes for complete distance-1 and distance-2 SymSpell recall.
 spelling_insert(idx: SpellingIndex, sym: SymId, word_bytes: [int]) -> SpellingIndex = {
     local eid = idx.entries.len;
-    local rh = rolling_build(word_bytes);
-    local full_h = rolling_slice(rh, 0, rh.len);
-    local b0 = bucket_push(idx.buckets, full_h, eid);
+    local rh = li.rolling_build(word_bytes);
+    local b0 = bucket_push(idx.buckets, li.rolling_slice(rh, 0, rh.len), eid);
     local b1 = loop {
         initial i = 0;
         initial bk = b0;
         while i < word_bytes.len;
-        bk' = bucket_push(bk, rolling_delete_hash(rh, i), eid);
+        bk' = bucket_push(bk, li.rolling_delete_hash(rh, i), eid);
         i' = i + 1;
     }.bk;
     local b2 = if word_bytes.len <= 20 && word_bytes.len >= 2 {
@@ -373,14 +103,13 @@ spelling_insert(idx: SpellingIndex, sym: SymId, word_bytes: [int]) -> SpellingIn
             initial i = 0;
             initial bk = b1;
             while i < word_bytes.len;
-            local inner = loop {
+            bk' = loop {
                 initial j = i + 1;
                 initial b_in = bk;
                 while j < word_bytes.len;
                 b_in' = bucket_push(b_in, rolling_delete2_hash(rh, i, j), eid);
                 j' = j + 1;
             }.b_in;
-            bk' = inner;
             i' = i + 1;
         }.bk
     } else {
@@ -406,8 +135,8 @@ local collect_bucket(
             initial cs = cands;
             while i < list.len;
             local eid = list[i] else #outOfBounds -> -1;
-            local fresh = eid >= 0 && !sym_set_contains(sn, sym_id(eid));
-            sn' = if fresh { sym_set_insert(sn, sym_id(eid)) } else { sn };
+            local fresh = eid >= 0 && !li.sym_set_contains(sn, lb.sym_idx(eid));
+            sn' = if fresh { li.sym_set_insert(sn, lb.sym_idx(eid)) } else { sn };
             cs' = if fresh { cs.push(eid) } else { cs };
             i' = i + 1;
         };
@@ -415,27 +144,65 @@ local collect_bucket(
     },
 };
 
-// Probes exact, 1-delete, and (when `max_dist >= 2`) 2-delete rolling hashes,
-// verifies exact Damerau-Levenshtein distance, and returns deterministic top-`limit`.
+local rank_candidates(
+    entries: [SpellingEntry],
+    cands: [int],
+    query: [int],
+    max_dist: int,
+    limit: int,
+) -> [li.Suggestion] = loop {
+    initial i = 0;
+    initial ranked = [];
+    while i < cands.len;
+    local eid = cands[i] else #outOfBounds -> -1;
+    local entry = entries[eid] else #outOfBounds -> SpellingEntry(sym: lb.sym_idx(-1), bytes: []);
+    local d = li.damerau_levenshtein(query, entry.bytes, max_dist);
+    ranked' = if d <= max_dist && lb.sym_raw(entry.sym) >= 0 {
+        local cand = li.Suggestion(sym: entry.sym, dist: d);
+        local ins = loop {
+            initial j = 0;
+            initial out = [];
+            initial placed = false;
+            while j < ranked.len;
+            local cur = ranked[j] else #outOfBounds -> cand;
+            local before = !placed
+                && (cand.dist < cur.dist
+                    || (cand.dist == cur.dist && lb.sym_raw(cand.sym) < lb.sym_raw(cur.sym)));
+            out' = if before { out.push(cand).push(cur) } else { out.push(cur) };
+            placed' = placed || before;
+            j' = j + 1;
+        };
+        local full = if ins.placed { ins.out } else { ins.out.push(cand) };
+        if full.len > limit { full.slice(0, limit) } else { full }
+    } else {
+        ranked
+    };
+    i' = i + 1;
+}.ranked;
+
 spelling_suggest(
     idx: SpellingIndex,
     query_bytes: [int],
     max_dist: int,
     limit: int,
-) -> [Suggestion] =
+) -> [li.Suggestion] =
     if limit <= 0 || max_dist < 0 || idx.entries.len == 0 {
         []
     } else {
-        local rh = rolling_build(query_bytes);
-        local full_h = rolling_slice(rh, 0, rh.len);
-        local p0 = collect_bucket(idx.buckets, full_h, sym_set_new(idx.entries.len), []);
+        local rh = li.rolling_build(query_bytes);
+        local p0 = collect_bucket(
+            idx.buckets,
+            li.rolling_slice(rh, 0, rh.len),
+            li.sym_set_new(idx.entries.len),
+            [],
+        );
         local p1 = if max_dist >= 1 {
             loop {
                 initial i = 0;
                 initial sn = p0[0];
                 initial cs = p0[1];
                 while i < query_bytes.len;
-                local step = collect_bucket(idx.buckets, rolling_delete_hash(rh, i), sn, cs);
+                local step = collect_bucket(idx.buckets, li.rolling_delete_hash(rh, i), sn, cs);
                 sn' = step[0];
                 cs' = step[1];
                 i' = i + 1;
@@ -471,34 +238,5 @@ spelling_suggest(
         } else {
             p1
         };
-        loop {
-            initial i = 0;
-            initial ranked = [];
-            while i < p2.cs.len;
-            local eid = p2.cs[i] else #outOfBounds -> -1;
-            local entry = idx.entries[eid] else #outOfBounds -> SpellingEntry(sym: sym_id(-1), bytes: []);
-            local d = damerau_levenshtein(query_bytes, entry.bytes, max_dist);
-            local next_ranked = if d <= max_dist && sym_id_raw(entry.sym) >= 0 {
-                local cand = Suggestion(sym: entry.sym, dist: d);
-                local ins = loop {
-                    initial j = 0;
-                    initial out = [];
-                    initial placed = false;
-                    while j < ranked.len;
-                    local cur = ranked[j] else #outOfBounds -> cand;
-                    local before = !placed
-                        && (cand.dist < cur.dist
-                            || (cand.dist == cur.dist && sym_id_raw(cand.sym) < sym_id_raw(cur.sym)));
-                    out' = if before { out.push(cand).push(cur) } else { out.push(cur) };
-                    placed' = placed || before;
-                    j' = j + 1;
-                };
-                local full = if ins.placed { ins.out } else { ins.out.push(cand) };
-                if full.len > limit { full.slice(0, limit) } else { full }
-            } else {
-                ranked
-            };
-            ranked' = next_ranked;
-            i' = i + 1;
-        }.ranked
+        rank_candidates(idx.entries, p2.cs, query_bytes, max_dist, limit)
     };

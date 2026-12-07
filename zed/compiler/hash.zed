@@ -1,473 +1,55 @@
-// Self-hosted Layer-0 domain-separated framed BLAKE3-256 content digests,
-// deterministic DetHash / FNV-1a 64-bit, and reproducible SplitMix64 PRNG
-// (`zed/compiler/hash.zed`).
-//
-// Zero global state; full single-chunk and multi-chunk Merkle-tree BLAKE3-256
-// matching official BLAKE3 test vectors bit-for-bit using unboxed 32-bit words.
+// Self-hosted Layer-0 cryptographic BLAKE3-256 hashing, domain-separated framed
+// hashing, FNV-1a 64-bit, SplitMix64 PRNG, and deterministic DetHash
+// (`zed/compiler/hash.zed`), bound directly onto external `libzed.hash`.
 
-local hash_fill_ints(n: int, v: int) -> [int] = loop {
-    initial i = 0;
-    initial out = [];
-    while i < n;
-    out' = out.push(v);
-    i' = i + 1;
-}.out;
+import libzed.hash as lh;
+import libzed.hash.{Digest256, FramedHasher, HashDomain, SplitMix64};
 
-// --- Modular 32-Bit and 64-Bit Bitwise Helpers ---
+// --- BLAKE3-256 Digests & Domain-Separated Framed Hasher ---
 
-local u32_mask() -> int = 4294967295;
-local u64_mask() -> int = bitOr(shl(4294967295, 32), 4294967295);
+digest_to_hex(d: Digest256) -> Utf8String = lh.digest_to_hex(d);
+digest_eq(a: Digest256, b: Digest256) -> bool = lh.digest_eq(a, b);
+digest_cmp(a: Digest256, b: Digest256) -> Ordering = lh.digest_cmp(a, b);
+blake3_u8(msg: [int]) -> Digest256 = lh.blake3_u8(msg);
+blake3_bytes(bs: Bytes) -> Digest256 = lh.blake3_bytes(bs);
 
-local u32_add(a: int, b: int) -> int = bitAnd(a + b, u32_mask());
+hash_domain_tag(d: HashDomain) -> int = lh.hash_domain_tag(d);
+hasher_new(domain: HashDomain) -> FramedHasher = lh.hasher_new(domain);
+hasher_write_bool(h: FramedHasher, v: bool) -> FramedHasher = lh.hasher_write_bool(h, v);
+hasher_write_int(h: FramedHasher, v: int) -> FramedHasher = lh.hasher_write_int(h, v);
+hasher_write_list_len(h: FramedHasher, n: int) -> FramedHasher = lh.hasher_write_list_len(h, n);
+hasher_write_u8_slice(h: FramedHasher, data: [int]) -> FramedHasher =
+    lh.hasher_write_u8_slice(h, data);
+hasher_write_digest(h: FramedHasher, d: Digest256) -> FramedHasher = lh.hasher_write_digest(h, d);
+hasher_finalize(h: FramedHasher) -> Digest256 = lh.hasher_finalize(h);
 
-local u32_rotr(x: int, r: int[0..=32]) -> int = {
-    local m = u32_mask();
-    local u = bitAnd(x, m);
-    bitAnd(bitOr(shr(u, r), shl(u, 32 - r)), m)
-};
+// --- FNV-1a 64-bit & Deterministic SplitMix64 PRNG ---
 
-local u64_add(a: int, b: int) -> int = bitAnd(a + b, u64_mask());
-local u64_mul(a: int, b: int) -> int = bitAnd(a * b, u64_mask());
+fnv1a_64_u8(data: [int]) -> int = lh.fnv1a_64_u8(data);
+prng_new(seed: int) -> SplitMix64 = lh.prng_new(seed);
+prng_next(rng: SplitMix64) -> (SplitMix64, int) = lh.prng_next(rng);
+prng_split(rng: SplitMix64, lane: int) -> SplitMix64 = lh.prng_split(rng, lane);
 
-// --- Official BLAKE3-256 Constants & Compression Function ---
+// --- Compiler-Internal Unboxed DetHash Mixer (60-bit Immediate Domain) ---
 
-local b3_iv() -> [int] = [
-    1779033703,
-    3144134277,
-    1013904242,
-    2773480762,
-    1359893119,
-    2600822924,
-    528734635,
-    1541459225,
-];
-
-local b3_perm() -> [int] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-
-local b3_g(st: [int], a: int, b: int, c: int, d: int, mx: int, my: int) -> [int] = {
-    local va0 = st[a] else #outOfBounds -> 0;
-    local vb0 = st[b] else #outOfBounds -> 0;
-    local vc0 = st[c] else #outOfBounds -> 0;
-    local vd0 = st[d] else #outOfBounds -> 0;
-
-    local va1 = u32_add(u32_add(va0, vb0), mx);
-    local vd1 = u32_rotr(bitXor(vd0, va1), 16);
-    local vc1 = u32_add(vc0, vd1);
-    local vb1 = u32_rotr(bitXor(vb0, vc1), 12);
-
-    local va2 = u32_add(u32_add(va1, vb1), my);
-    local vd2 = u32_rotr(bitXor(vd1, va2), 8);
-    local vc2 = u32_add(vc1, vd2);
-    local vb2 = u32_rotr(bitXor(vb1, vc2), 7);
-
-    local s1 = st.set(a, va2) else #outOfBounds -> st;
-    local s2 = s1.set(b, vb2) else #outOfBounds -> s1;
-    local s3 = s2.set(c, vc2) else #outOfBounds -> s2;
-    s3.set(d, vd2) else #outOfBounds -> s3
-};
-
-local b3_round(st: [int], m: [int]) -> [int] = {
-    local m0 = m[0] else #outOfBounds -> 0;
-    local m1 = m[1] else #outOfBounds -> 0;
-    local m2 = m[2] else #outOfBounds -> 0;
-    local m3 = m[3] else #outOfBounds -> 0;
-    local m4 = m[4] else #outOfBounds -> 0;
-    local m5 = m[5] else #outOfBounds -> 0;
-    local m6 = m[6] else #outOfBounds -> 0;
-    local m7 = m[7] else #outOfBounds -> 0;
-    local m8 = m[8] else #outOfBounds -> 0;
-    local m9 = m[9] else #outOfBounds -> 0;
-    local m10 = m[10] else #outOfBounds -> 0;
-    local m11 = m[11] else #outOfBounds -> 0;
-    local m12 = m[12] else #outOfBounds -> 0;
-    local m13 = m[13] else #outOfBounds -> 0;
-    local m14 = m[14] else #outOfBounds -> 0;
-    local m15 = m[15] else #outOfBounds -> 0;
-
-    local s1 = b3_g(st, 0, 4, 8, 12, m0, m1);
-    local s2 = b3_g(s1, 1, 5, 9, 13, m2, m3);
-    local s3 = b3_g(s2, 2, 6, 10, 14, m4, m5);
-    local s4 = b3_g(s3, 3, 7, 11, 15, m6, m7);
-    local s5 = b3_g(s4, 0, 5, 10, 15, m8, m9);
-    local s6 = b3_g(s5, 1, 6, 11, 12, m10, m11);
-    local s7 = b3_g(s6, 2, 7, 8, 13, m12, m13);
-    b3_g(s7, 3, 4, 9, 14, m14, m15)
-};
-
-local b3_permute_msg(m: [int]) -> [int] = {
-    local perm = b3_perm();
-    loop {
-        initial i = 0;
-        initial out = hash_fill_ints(16, 0);
-        while i < 16;
-        local p = perm[i] else #outOfBounds -> 0;
-        local v = m[p] else #outOfBounds -> 0;
-        out' = out.set(i, v) else #outOfBounds -> out;
-        i' = i + 1;
-    }.out
-};
-
-local b3_compress(cv: [int], block_words: [int], counter: int, block_len: int, flags: int) -> [int] = {
-    local iv = b3_iv();
-    local st0 = [
-        cv[0] else #outOfBounds -> 0,
-        cv[1] else #outOfBounds -> 0,
-        cv[2] else #outOfBounds -> 0,
-        cv[3] else #outOfBounds -> 0,
-        cv[4] else #outOfBounds -> 0,
-        cv[5] else #outOfBounds -> 0,
-        cv[6] else #outOfBounds -> 0,
-        cv[7] else #outOfBounds -> 0,
-        iv[0] else #outOfBounds -> 0,
-        iv[1] else #outOfBounds -> 0,
-        iv[2] else #outOfBounds -> 0,
-        iv[3] else #outOfBounds -> 0,
-        bitAnd(counter, u32_mask()),
-        bitAnd(shr(counter, 32), u32_mask()),
-        block_len,
-        flags,
-    ];
-    local looped = loop {
-        initial r = 0;
-        initial st = st0;
-        initial mw = block_words;
-        while r < 7;
-        st' = b3_round(st, mw);
-        mw' = if r < 6 { b3_permute_msg(mw) } else { mw };
-        r' = r + 1;
-    };
-    loop {
-        initial i = 0;
-        initial out = looped.st;
-        while i < 8;
-        local a = out[i] else #outOfBounds -> 0;
-        local b = out[i + 8] else #outOfBounds -> 0;
-        local c = cv[i] else #outOfBounds -> 0;
-        local o1 = out.set(i, bitXor(a, b)) else #outOfBounds -> out;
-        out' = o1.set(i + 8, bitXor(b, c)) else #outOfBounds -> o1;
-        i' = i + 1;
-    }.out
-};
-
-local b3_words_from_slice(bs: [int], start: int, count: int) -> [int] = loop {
-    initial wi = 0;
-    initial out = hash_fill_ints(16, 0);
-    while wi < 16;
-    local base = wi * 4;
-    local b0 = if base < count { bitAnd(bs[start + base] else #outOfBounds -> 0, 255) } else { 0 };
-    local b1 = if base + 1 < count { bitAnd(bs[start + base + 1] else #outOfBounds -> 0, 255) } else { 0 };
-    local b2 = if base + 2 < count { bitAnd(bs[start + base + 2] else #outOfBounds -> 0, 255) } else { 0 };
-    local b3 = if base + 3 < count { bitAnd(bs[start + base + 3] else #outOfBounds -> 0, 255) } else { 0 };
-    local w = bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)));
-    out' = out.set(wi, w) else #outOfBounds -> out;
-    wi' = wi + 1;
-}.out;
-
-local b3_parent_cv(left_cv: [int], right_cv: [int], key_words: [int], flags: int) -> [int] = {
-    local block = left_cv.concat(right_cv);
-    b3_compress(key_words, block, 0, 64, bitOr(flags, 4)).slice(0, 8)
-};
-
-local b3_hash_with_key(msg: [int], key_words: [int], base_flags: int) -> [int] = {
-    local total = msg.len;
-    if total <= 1024 {
-        local num_blocks = if total == 0 { 1 } else { (total + 63) div 64 };
-        loop {
-            initial bi = 0;
-            initial cv = key_words;
-            while bi < num_blocks;
-            local off = bi * 64;
-            local blen = if total == 0 { 0 } else { min(64, total - off) };
-            local words = b3_words_from_slice(msg, off, blen);
-            local f1 = if bi == 0 { bitOr(base_flags, 1) } else { base_flags };
-            local f2 = if bi + 1 == num_blocks { bitOr(bitOr(f1, 2), 8) } else { f1 };
-            cv' = b3_compress(cv, words, 0, blen, f2).slice(0, 8);
-            bi' = bi + 1;
-        }.cv
-    } else {
-        local num_chunks = (total + 1023) div 1024;
-        local st = loop {
-            initial ci = 0;
-            initial stack = [];
-            while ci < num_chunks;
-            local c_off = ci * 1024;
-            local c_len = min(1024, total - c_off);
-            local nblk = (c_len + 63) div 64;
-            local chunk_cv = loop {
-                initial bi = 0;
-                initial cv = key_words;
-                while bi < nblk;
-                local boff = c_off + bi * 64;
-                local blen = min(64, (c_off + c_len) - boff);
-                local words = b3_words_from_slice(msg, boff, blen);
-                local f1 = if bi == 0 { bitOr(base_flags, 1) } else { base_flags };
-                local f2 = if bi + 1 == nblk { bitOr(f1, 2) } else { f1 };
-                cv' = b3_compress(cv, words, ci, blen, f2).slice(0, 8);
-                bi' = bi + 1;
-            }.cv;
-            local is_last = ci + 1 == num_chunks;
-            local next_stack = if is_last {
-                stack.push(chunk_cv)
-            } else {
-                local r = loop {
-                    initial cur_cv = chunk_cv;
-                    initial tc = ci + 1;
-                    initial stk = stack;
-                    while (tc mod 2) == 0 && stk.len > 0;
-                    local top_i = stk.len - 1;
-                    local left = stk[top_i] else #outOfBounds -> key_words;
-                    cur_cv' = b3_parent_cv(left, cur_cv, key_words, base_flags);
-                    stk' = stk.slice(0, top_i);
-                    tc' = tc div 2;
-                };
-                r.stk.push(r.cur_cv)
-            };
-            stack' = next_stack;
-            ci' = ci + 1;
-        };
-        local final_stk = st.stack;
-        local right0 = final_stk[final_stk.len - 1] else #outOfBounds -> key_words;
-        loop {
-            initial idx = final_stk.len - 2;
-            initial right = right0;
-            while idx >= 0;
-            local left = final_stk[idx] else #outOfBounds -> key_words;
-            local block = left.concat(right);
-            local fl = if idx == 0 { bitOr(bitOr(base_flags, 4), 8) } else { bitOr(base_flags, 4) };
-            right' = b3_compress(key_words, block, 0, 64, fl).slice(0, 8);
-            idx' = idx - 1;
-        }.right
-    }
-};
-
-// --- 256-Bit Digest & Canonical Lowercase Hex Formatting ---
-
-struct Digest256 {
-    local _tag: #digest256 = #digest256,
-    words: [int],
-}
-
-local hex_nibble(n: int) -> Utf8String = match bitAnd(n, 15) {
-    0 -> "0",
-    1 -> "1",
-    2 -> "2",
-    3 -> "3",
-    4 -> "4",
-    5 -> "5",
-    6 -> "6",
-    7 -> "7",
-    8 -> "8",
-    9 -> "9",
-    10 -> "a",
-    11 -> "b",
-    12 -> "c",
-    13 -> "d",
-    14 -> "e",
-    _ -> "f",
-};
-
-local byte_to_hex(b: int) -> Utf8String =
-    hex_nibble(shr(bitAnd(b, 255), 4)) ++ hex_nibble(bitAnd(b, 15));
-
-digest_to_hex(d: Digest256) -> Utf8String = loop {
-    initial wi = 0;
-    initial out = "";
-    while wi < 8;
-    local w = d.words[wi] else #outOfBounds -> 0;
-    local b0 = bitAnd(w, 255);
-    local b1 = bitAnd(shr(w, 8), 255);
-    local b2 = bitAnd(shr(w, 16), 255);
-    local b3 = bitAnd(shr(w, 24), 255);
-    out' = out ++ byte_to_hex(b0) ++ byte_to_hex(b1) ++ byte_to_hex(b2) ++ byte_to_hex(b3);
-    wi' = wi + 1;
-}.out;
-
-digest_eq(a: Digest256, b: Digest256) -> bool = loop {
-    initial i = 0;
-    initial eq = true;
-    while i < 8 && eq;
-    eq' = (a.words[i] else #outOfBounds -> 0) == (b.words[i] else #outOfBounds -> 0);
-    i' = i + 1;
-}.eq;
-
-digest_cmp(a: Digest256, b: Digest256) -> Ordering = loop {
-    initial i = 0;
-    initial ord = #eq;
-    while i < 8 && is_eq(ord);
-    ord' = compare(a.words[i] else #outOfBounds -> 0, b.words[i] else #outOfBounds -> 0);
-    i' = i + 1;
-}.ord;
-
-blake3_u8(msg: [int]) -> Digest256 = Digest256(words: b3_hash_with_key(msg, b3_iv(), 0));
-
-blake3_bytes(bs: Bytes) -> Digest256 = {
-    local arr = loop {
-        initial i = 0;
-        initial out = [];
-        while i < bs.len;
-        out' = out.push(bs.get(i) else #outOfBounds -> 0);
-        i' = i + 1;
-    }.out;
-    blake3_u8(arr)
-};
-
-// --- Domain-Separated Length-Framed Content Hasher ---
-
-type HashDomain =
-    #source
-    | #ast
-    | #type
-    | #value
-    | #kernelTerm
-    | #zir
-    | #module
-    | #cert
-    | #tensor;
-
-hash_domain_tag(d: HashDomain) -> int = match d {
-    #source -> 1,
-    #ast -> 2,
-    #type -> 3,
-    #value -> 4,
-    #kernelTerm -> 5,
-    #zir -> 6,
-    #module -> 7,
-    #cert -> 8,
-    #tensor -> 9,
-};
-
-struct FramedHasher {
-    local _tag: #framedHasher = #framedHasher,
-    domain: HashDomain,
-    buf: [int],
-}
-
-local push_u64_le(buf: [int], val: int) -> [int] = loop {
-    initial i = 0;
-    initial cur = bitAnd(val, u64_mask());
-    initial out = buf;
-    while i < 8;
-    out' = out.push(bitAnd(cur, 255));
-    cur' = shr(cur, 8);
-    i' = i + 1;
-}.out;
-
-hasher_new(domain: HashDomain) -> FramedHasher =
-    FramedHasher(domain: domain, buf: [90, 69, 68, 72, 1, hash_domain_tag(domain)]);
-
-hasher_write_bool(h: FramedHasher, v: bool) -> FramedHasher =
-    h with { buf = h.buf.push(1).push(if v { 1 } else { 0 }) };
-
-hasher_write_int(h: FramedHasher, v: int) -> FramedHasher = {
-    local sign_b = if v < 0 { 1 } else { 0 };
-    local mag = if v < 0 { -v } else { v };
-    local limbs = loop {
-        initial cur = mag;
-        initial out = [];
-        while cur > 0;
-        out' = out.push(bitAnd(cur, 255));
-        cur' = shr(cur, 8);
-    }.out;
-    local b1 = push_u64_le(h.buf.push(2).push(sign_b), limbs.len);
-    local b2 = loop {
-        initial i = 0;
-        initial acc = b1;
-        while i < limbs.len;
-        acc' = acc.push(limbs[i] else #outOfBounds -> 0);
-        i' = i + 1;
-    }.acc;
-    h with { buf = b2 }
-};
-
-hasher_write_list_len(h: FramedHasher, n: int) -> FramedHasher =
-    h with { buf = push_u64_le(h.buf.push(4), n) };
-
-hasher_write_u8_slice(h: FramedHasher, data: [int]) -> FramedHasher = {
-    local b1 = push_u64_le(h.buf.push(3), data.len);
-    local b2 = loop {
-        initial i = 0;
-        initial acc = b1;
-        while i < data.len;
-        acc' = acc.push(bitAnd(data[i] else #outOfBounds -> 0, 255));
-        i' = i + 1;
-    }.acc;
-    h with { buf = b2 }
-};
-
-hasher_write_digest(h: FramedHasher, d: Digest256) -> FramedHasher = {
-    local b1 = h.buf.push(6);
-    local b2 = loop {
-        initial wi = 0;
-        initial acc = b1;
-        while wi < 8;
-        local w = d.words[wi] else #outOfBounds -> 0;
-        acc' = acc
-            .push(bitAnd(w, 255))
-            .push(bitAnd(shr(w, 8), 255))
-            .push(bitAnd(shr(w, 16), 255))
-            .push(bitAnd(shr(w, 24), 255));
-        wi' = wi + 1;
-    }.acc;
-    h with { buf = b2 }
-};
-
-hasher_finalize(h: FramedHasher) -> Digest256 = blake3_u8(h.buf);
-
-// --- Deterministic DetHash & FNV-1a 64-Bit + SplitMix64 ---
-
-local fnv1a_offset() -> int = bitOr(shl(3421674724, 32), 2216829733);
-local fnv1a_prime() -> int = 1099511628211;
-
-fnv1a_64_u8(data: [int]) -> int = loop {
-    initial i = 0;
-    initial h = fnv1a_offset();
-    while i < data.len;
-    local b = bitAnd(data[i] else #outOfBounds -> 0, 255);
-    h' = u64_mul(bitXor(h, b), fnv1a_prime());
-    i' = i + 1;
-}.h;
-
-// Unboxed 42-bit deterministic compiler table hash (`DetHash`) with zero BigInt promotion
-// (`(2^42 - 1) * 1_000_003 < 2^62 < i64::MAX`).
-local det_mask42() -> int = 4398046511103;
-local det_prime() -> int = 1000003;
+local det_mask60() -> int = 1152921504606846975;
 
 det_hash_init(domain_tag: int) -> int =
-    bitAnd(bitXor(2199023255579, bitAnd(domain_tag, 16777215) * 2654435761), det_mask42());
+    bitAnd(bitXor(576460752303423487, bitAnd(domain_tag, det_mask60()) * 2654435761), det_mask60());
 
-det_hash_mix_int(state: int, val: int) -> int =
-    bitAnd(bitXor(bitAnd(state, det_mask42()), bitAnd(val, det_mask42())) * det_prime() + 1469598103, det_mask42());
+det_hash_mix_int(state: int, val: int) -> int = {
+    local x0 = bitAnd(bitXor(state, bitAnd(val, det_mask60())), det_mask60());
+    local x1 = bitAnd(x0 * 1099511628211, det_mask60());
+    bitAnd(bitXor(x1, shr(x1, 29)), det_mask60())
+};
 
 det_hash_u8(domain_tag: int, data: [int]) -> int = loop {
     initial i = 0;
-    initial h = det_hash_init(domain_tag);
+    initial h = det_hash_mix_int(det_hash_init(domain_tag), data.len);
     while i < data.len;
-    h' = det_hash_mix_int(h, bitAnd(data[i] else #outOfBounds -> 0, 255));
+    local b = bitAnd(data[i] else #outOfBounds -> 0, 255);
+    h' = det_hash_mix_int(h, b);
     i' = i + 1;
 }.h;
 
 det_hash_combine(a: int, b: int) -> int = det_hash_mix_int(a, b);
-
-// Reproducible keyed SplitMix64 PRNG (zero global state).
-struct SplitMix64 {
-    local _tag: #splitMix64 = #splitMix64,
-    state: int,
-}
-
-prng_new(seed: int) -> SplitMix64 = SplitMix64(state: bitAnd(seed, u64_mask()));
-
-prng_next(rng: SplitMix64) -> (SplitMix64, int) = {
-    local gamma = bitOr(shl(2654435769, 32), 2135587861);
-    local mul1 = bitOr(shl(3210233709, 32), 484763065);
-    local mul2 = bitOr(shl(2496678331, 32), 321982955);
-    local s1 = u64_add(rng.state, gamma);
-    local z1 = u64_mul(bitXor(s1, shr(s1, 30)), mul1);
-    local z2 = u64_mul(bitXor(z1, shr(z1, 27)), mul2);
-    local out = bitAnd(bitXor(z2, shr(z2, 31)), u64_mask());
-    (SplitMix64(state: s1), out)
-};
-
-prng_split(rng: SplitMix64, lane: int) -> SplitMix64 = {
-    local step = prng_next(rng);
-    prng_new(bitXor(step[1], u64_mul(lane + 1, fnv1a_prime())))
-};

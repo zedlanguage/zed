@@ -17,6 +17,7 @@ import {
   renderTypeLatticeSvg,
   renderUnitsSvg,
 } from './visualizers/data_viz.js';
+import { evaluateWorkbench, formatWorkbenchOutput, resetWorkbenchSession } from './workbench.js';
 
 const state = {
   toc: null,
@@ -35,7 +36,7 @@ function getRunner() {
 function updateRunnerBadge() {
   const el = document.getElementById('runner-badge');
   if (!el) return;
-  el.textContent = getRunner() ? 'Wasm Zed0 Live' : 'Preview Mode (Wasm Ready)';
+  el.textContent = getRunner() ? 'JS Reactive Subset (Wasm shim: byte-sum only)' : 'Preview Mode (Wasm Ready)';
 }
 
 function buildFlatTopics(toc) {
@@ -82,34 +83,33 @@ function renderTree(filterText = '') {
   nav.innerHTML = html || '<p class="topic-summary">No matching topics.</p>';
 }
 
-async function evaluateExample(topic, code, outputEl, inlayEl) {
+async function evaluateExample(topic, code, outputEl, inlayEl, dagEl, profile = '#playground') {
   const runner = getRunner();
   if (runner) {
     try {
-      const res = typeof runner.evaluateTopic === 'function'
-        ? await runner.evaluateTopic(topic, code)
-        : await runner.eval(code);
-      if (res && !res.unsupportedSubset) {
-        outputEl.textContent = res.ok ? String(res.output ?? '') : `Error: ${res?.error ?? 'evaluation failed'}`;
-        const inlays = Array.isArray(res?.inlays) ? res.inlays : [];
-        inlayEl.innerHTML = inlays.map((x) => `<span class="inlay-chip">${escapeHtml(x)}</span>`).join('');
-        return;
-      }
+      const { res, svg } = await evaluateWorkbench(runner, topic, code, profile);
+      outputEl.textContent = formatWorkbenchOutput(res);
+      const inlays = Array.isArray(res?.inlays) ? res.inlays : [];
+      inlayEl.innerHTML = inlays.map((x) => `<span class="inlay-chip">${escapeHtml(x)}</span>`).join('');
+      if (dagEl) dagEl.innerHTML = svg;
+      return;
     } catch (err) {
       outputEl.textContent = `Error: ${String(err?.message || err)}`;
       inlayEl.innerHTML = '';
+      if (dagEl) dagEl.innerHTML = '';
       return;
     }
   }
   if (code.trim() === topic.example.code.trim()) {
-    outputEl.textContent = topic.example.expectedOutput;
+    outputEl.textContent = `[verified offline · zedc] ${topic.example.expectedOutput}`;
   } else if (topic.experiment && code.trim() === topic.experiment.tryCode.trim()) {
-    outputEl.textContent = '(Experiment loaded — connect R9-01c Wasm Zed0 runner for live evaluation)';
+    outputEl.textContent = '[verified offline · zedc] (Experiment loaded)';
   } else {
-    outputEl.textContent = '(Edited locally — connect R9-01c Wasm Zed0 runner for live evaluation)';
+    outputEl.textContent = 'Error: runner unavailable for live reactive evaluation';
   }
   const types = topic.example.expectedTypes ?? [];
   inlayEl.innerHTML = types.map((t) => `<span class="inlay-chip">${escapeHtml(t)}</span>`).join('');
+  if (dagEl) dagEl.innerHTML = '';
 }
 
 function wireMapTableHover(stageEl, readoutEl) {
@@ -354,6 +354,7 @@ function renderTopic(index) {
       <div class="card-head">
         <h2>Live Example: ${escapeHtml(topic.example.title)}</h2>
         <div class="viz-toolbar">
+          <select class="mini-btn" data-profile aria-label="ReactivityProfile"><option value="#tiny">#tiny</option><option value="#balanced">#balanced</option><option value="#throughput">#throughput</option><option value="#playground" selected>#playground</option></select>
           <button class="mini-btn" type="button" data-run>Run</button>
           <button class="mini-btn" type="button" data-reset>Reset</button>
         </div>
@@ -363,6 +364,7 @@ function renderTopic(index) {
         <div class="output-label">Output</div>
         <pre data-output></pre>
         <div class="inlay-strip" data-inlays></div>
+        <div class="viz-stage" data-reactive-dag></div>
       </div>
     </section>
     <section class="card experiment-card">
@@ -378,17 +380,23 @@ function renderTopic(index) {
   const editor = view.querySelector('.code-editor');
   const outputEl = view.querySelector('[data-output]');
   const inlayEl = view.querySelector('[data-inlays]');
-  evaluateExample(topic, editor.value, outputEl, inlayEl);
+  const dagEl = view.querySelector('[data-reactive-dag]');
+  const profEl = view.querySelector('[data-profile]');
+  const runEval = () => evaluateExample(topic, editor.value, outputEl, inlayEl, dagEl, profEl?.value ?? '#playground');
+  runEval();
 
-  editor.addEventListener('input', () => evaluateExample(topic, editor.value, outputEl, inlayEl));
-  view.querySelector('[data-run]').addEventListener('click', () => evaluateExample(topic, editor.value, outputEl, inlayEl));
+  editor.addEventListener('input', runEval);
+  view.querySelector('[data-run]').addEventListener('click', runEval);
+  profEl?.addEventListener('change', () => { resetWorkbenchSession(getRunner(), topic); runEval(); });
   view.querySelector('[data-reset]').addEventListener('click', () => {
+    resetWorkbenchSession(getRunner(), topic);
     editor.value = topic.example.code;
-    evaluateExample(topic, editor.value, outputEl, inlayEl);
+    runEval();
   });
   view.querySelector('[data-load-exp]').addEventListener('click', () => {
+    resetWorkbenchSession(getRunner(), topic);
     editor.value = topic.experiment.tryCode;
-    evaluateExample(topic, editor.value, outputEl, inlayEl);
+    runEval();
     editor.focus();
   });
 

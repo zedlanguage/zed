@@ -7,6 +7,7 @@ type Expr = #num(n: int) | #bool(b: bool) | #var(name: Utf8String)
 
 struct Decl { line: int, name: Utf8String, expr: Expr }
 
+// RPN stack step: `+`/`==` pop 2 operands, `?` pops 3; stack underflow yields `#bad`.
 push(positional st, positional tok) =
   if tok == "+" || tok == "==" {
     a = st[st::len - 2] else #outOfBounds -> #bad;
@@ -22,6 +23,7 @@ push(positional st, positional tok) =
   else if tok == "true" || tok == "false" { st ++ [#bool(b: tok == "true")] }
   else { match int(tok) { #invalid -> st ++ [#var(name: tok)], n -> st ++ [#num(n:)] } };
 
+// Parses `"name = <rpn>"`; non-`=` separator or non-singleton final stack yields `#bad`.
 parseDecl(positional line, positional l) = {
   w  = l.split(" ");
   st = w.drop(2).foldl([], (s, tok) -> push(s, tok));

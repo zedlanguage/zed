@@ -50,6 +50,8 @@ struct FparseBuild {
     node: int,
     ty: int,
     err: int,
+    param_h: int,
+    depth: int,
 }
 
 struct FparseZirPacket {
@@ -75,11 +77,26 @@ struct FparseZirPacket {
 
 // --- Primitive Byte & Hash Helpers ---
 
-local fp_byte(src: Bytes, pos: int) -> int =
-    if pos < 0 || pos >= src.len { -1 } else { src.get(pos) else #outOfBounds -> -1 };
+local fp_byte(src: Bytes, pos: int) -> int = src.get(pos) else #outOfBounds -> -1;
+local fp_get(v: Vec(int), i: int, fb: int) -> int = v[i] else #outOfBounds -> fb;
+local fp_set(v: Vec(int), i: int, val: int) -> Vec(int) = v.set(i, val) else #outOfBounds -> v;
+local fp_bump(u: Vec(int), idx: int) -> Vec(int) = if idx < 0 { u } else { fp_set(u, idx, fp_get(u, idx, 0) + 1) };
 
-local fp_get(v: Vec(int), i: int, fb: int) -> int =
-    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+local fp_derive_rc_dups(ops: Vec(int), aa: Vec(int), ab: Vec(int)) -> int = {
+    local uses = loop i {
+        while i < ops.len;
+        initial u: Vec(int) = [];
+        local u0 = u.push(0);
+        local op = fp_get(ops, i, -1);
+        local a = fp_get(aa, i, -1);
+        local b = fp_get(ab, i, -1);
+        local u1 = if (op >= 2 && op <= 9) || op == 11 || op == 12 { fp_bump(u0, a) } else { u0 };
+        u' = if op >= 2 && op <= 8 { fp_bump(u1, b) }
+            else if op == 9 && b >= 0 { fp_bump(fp_bump(u1, b div 4096), b mod 4096) }
+            else { u1 };
+    }.u;
+    loop i { while i < uses.len; initial d = 0; local c = fp_get(uses, i, 0); d' = d + if c > 1 { c - 1 } else { 0 }; }.d
+};
 
 local fp_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
 local fp_is_dig(b: int) -> bool = b >= 48 && b <= 57;
@@ -252,28 +269,28 @@ local fp_word_kind(src: Bytes, s: int, e: int) -> FpWord =
     else if fp_eq(src, s, e, Bytes(115, 101, 99, 114, 101, 116)) { FpWord(kind: 21, val: 0) }
     else { FpWord(kind: 2, val: fp_id_hash(src, s, e)) };
 
-local fp_tokenize(src: Bytes) -> FparseTokStream = {
+local fp_tokenize_range(src: Bytes, start_p: int, end_p: int) -> FparseTokStream = {
     local empty: Vec(int) = [];
-    if fp_has_nul(src) {
+    if fp_has_nul(src) || start_p < 0 || end_p < start_p || end_p > src.len {
         FparseTokStream(kinds: empty, vals: empty, reads_secret: false, err: 1)
     } else {
         local st = loop {
-            initial p = 0;
+            initial p = start_p;
             initial ks = empty;
             initial vs = empty;
             initial sec = false;
             initial err = 0;
-            while p < src.len && err == 0;
+            while p < end_p && err == 0;
             local b0 = fp_byte(src, p);
-            local b1 = fp_byte(src, p + 1);
+            local b1 = if p + 1 < end_p { fp_byte(src, p + 1) } else { -1 };
             local ws = fp_is_ws(b0);
             local lc = b0 == 47 && b1 == 47;
             local bc = b0 == 47 && b1 == 42;
             local bc_e = if bc { fp_skip_bc(src, p + 2) } else { 0 };
             local is_n = fp_is_dig(b0);
-            local n_e = if is_n { loop { initial q = p + 1; while q < src.len && fp_is_dig(fp_byte(src, q)); q' = q + 1; }.q } else { 0 };
+            local n_e = if is_n { loop { initial q = p + 1; while q < end_p && fp_is_dig(fp_byte(src, q)); q' = q + 1; }.q } else { 0 };
             local is_i = fp_is_id0(b0);
-            local i_e = if is_i { loop { initial q = p + 1; while q < src.len && fp_is_idc(fp_byte(src, q)); q' = q + 1; }.q } else { 0 };
+            local i_e = if is_i { loop { initial q = p + 1; while q < end_p && fp_is_idc(fp_byte(src, q)); q' = q + 1; }.q } else { 0 };
             local wd = if is_i { fp_word_kind(src, p, i_e) } else { FpWord(kind: 0, val: 0) };
             local two = (b0 == 61 && b1 == 61) || (b0 == 45 && b1 == 62);
             local sk = if b0 == 43 { 3 } else if b0 == 45 && b1 == 62 { 15 } else if b0 == 45 { 4 }
@@ -281,7 +298,7 @@ local fp_tokenize(src: Bytes) -> FparseTokStream = {
                 else if b0 == 61 && b1 == 61 { 8 } else if b0 == 61 { 16 } else if b0 == 60 { 9 }
                 else if b0 == 40 { 10 } else if b0 == 41 { 11 } else if b0 == 59 { 22 } else { -1 };
             local n_val = if is_n { fp_parse_nonneg(src, p, n_e) } else { 0 };
-            local e_now = if bc && bc_e < 0 { 2 }
+            local e_now = if bc && (bc_e < 0 || bc_e > end_p) { 2 }
                 else if is_n && n_val < 0 { 4 }
                 else if !ws && !lc && !bc && !is_n && !is_i && sk < 0 { 3 }
                 else { 0 };
@@ -293,14 +310,17 @@ local fp_tokenize(src: Bytes) -> FparseTokStream = {
             ks' = if do_emit { ks.push(tk) } else { ks };
             vs' = if do_emit { vs.push(tv) } else { vs };
             p' = if ws { p + 1 } else if lc { fp_skip_lc(src, p + 2) }
-                else if bc { if bc_e < 0 { src.len } else { bc_e } }
+                else if bc { if bc_e < 0 || bc_e > end_p { end_p } else { bc_e } }
                 else if is_n { n_e } else if is_i { i_e } else if two { p + 2 } else { p + 1 };
         };
         FparseTokStream(kinds: st.ks, vals: st.vs, reads_secret: st.sec, err: st.err)
     }
 };
 
-local fp_emit(b: FparseBuild, op: int, a: int, rhs: int, ty: int) -> FparseBuild = {
+struct FpEmitIn { b: FparseBuild, op: int, a: int, rhs: int, ty: int }
+
+local fp_emit_body(inp: FpEmitIn) -> FparseBuild = {
+    local b = inp.b; local op = inp.op; local a = inp.a; local rhs = inp.rhs;
     local idx = b.ops.len;
     local rf1 = if op >= 2 && op <= 8 { b.rank_from.push(a).push(rhs) }
         else if op == 9 { b.rank_from.push(a).push(rhs div 4096).push(rhs mod 4096) }
@@ -310,21 +330,25 @@ local fp_emit(b: FparseBuild, op: int, a: int, rhs: int, ty: int) -> FparseBuild
         else if op == 11 || op == 12 { b.rank_to.push(idx) } else { b.rank_to };
     b with {
         ops = b.ops.push(op), arg_a = b.arg_a.push(a), arg_b = b.arg_b.push(rhs),
-        node_ranks = b.node_ranks.push(idx), rank_from = rf1, rank_to = rt1, node = idx, ty = ty,
+        node_ranks = b.node_ranks.push(idx), rank_from = rf1, rank_to = rt1, node = idx, ty = inp.ty,
     }
 };
 
-local fp_parse_atom(ts: FparseTokStream, b: FparseBuild, param_h: int, depth: int) -> FparseBuild =
-    if depth > 64 {
+local fp_emit(b: FparseBuild, op: int, a: int, rhs: int, ty: int) -> FparseBuild =
+    fp_emit_body(FpEmitIn(b: b, op: op, a: a, rhs: rhs, ty: ty));
+
+local fp_parse_atom(ts: FparseTokStream, b: FparseBuild) -> FparseBuild =
+    if b.depth > 64 {
         b with { err = 10 }
     } else if b.err != 0 || b.pos >= ts.kinds.len {
         b with { err = if b.err != 0 { b.err } else { 4 } }
     } else {
+        local d0 = b.depth;
         local tk = fp_get(ts.kinds, b.pos, -1);
         local tv = fp_get(ts.vals, b.pos, 0);
         if tk == 1 { fp_emit(b with { pos = b.pos + 1 }, 0, tv, 0, 1) }
         else if tk == 2 {
-            if param_h != 0 && tv == param_h { fp_emit(b with { pos = b.pos + 1 }, 1, 0, 0, 1) }
+            if b.param_h != 0 && tv == b.param_h { fp_emit(b with { pos = b.pos + 1 }, 1, 0, 0, 1) }
             else { b with { err = 5 } }
         } else if tk == 21 { fp_emit(b with { pos = b.pos + 1 }, 0, 777, 0, 1) }
         else if tk == 18 { fp_emit(b with { pos = b.pos + 1 }, 10, 0, 2147483648, 5) }
@@ -332,29 +356,29 @@ local fp_parse_atom(ts: FparseTokStream, b: FparseBuild, param_h: int, depth: in
         else if tk == 20 {
             if fp_get(ts.kinds, b.pos + 1, -1) != 10 { b with { err = 6 } }
             else {
-                local inn = fp_parse_expr(ts, b with { pos = b.pos + 2 }, param_h, depth + 1);
+                local inn = fp_parse_expr(ts, b with { pos = b.pos + 2, depth = d0 + 1 }) with { depth = d0 };
                 if inn.err != 0 || fp_get(ts.kinds, inn.pos, -1) != 11 { inn with { err = if inn.err != 0 { inn.err } else { 6 } } }
                 else if inn.ty != 5 { inn with { err = 8 } }
                 else { fp_emit(inn with { pos = inn.pos + 1 }, 11, inn.node, 0, 5) }
             }
         } else if tk == 4 {
-            local sub = fp_parse_atom(ts, b with { pos = b.pos + 1 }, param_h, depth + 1);
+            local sub = fp_parse_atom(ts, b with { pos = b.pos + 1, depth = d0 + 1 }) with { depth = d0 };
             if sub.err != 0 { sub }
             else if sub.ty != 1 { sub with { err = 8 } }
             else { local z = fp_emit(sub, 0, 0, 0, 1); fp_emit(z, 3, z.node, sub.node, 1) }
         } else if tk == 10 {
-            local inn = fp_parse_expr(ts, b with { pos = b.pos + 1 }, param_h, depth + 1);
+            local inn = fp_parse_expr(ts, b with { pos = b.pos + 1, depth = d0 + 1 }) with { depth = d0 };
             if inn.err != 0 || fp_get(ts.kinds, inn.pos, -1) != 11 { inn with { err = if inn.err != 0 { inn.err } else { 6 } } }
             else { inn with { pos = inn.pos + 1 } }
         } else if tk == 12 {
-            local c = fp_parse_expr(ts, b with { pos = b.pos + 1 }, param_h, depth + 1);
+            local c = fp_parse_expr(ts, b with { pos = b.pos + 1, depth = d0 + 1 }) with { depth = d0 };
             if c.err != 0 || fp_get(ts.kinds, c.pos, -1) != 13 { c with { err = if c.err != 0 { c.err } else { 7 } } }
             else if c.ty != 2 { c with { err = 8 } }
             else {
-                local t = fp_parse_expr(ts, c with { pos = c.pos + 1 }, param_h, depth + 1);
+                local t = fp_parse_expr(ts, c with { pos = c.pos + 1, depth = d0 + 1 }) with { depth = d0 };
                 if t.err != 0 || fp_get(ts.kinds, t.pos, -1) != 14 { t with { err = if t.err != 0 { t.err } else { 7 } } }
                 else {
-                    local f = fp_parse_expr(ts, t with { pos = t.pos + 1 }, param_h, depth + 1);
+                    local f = fp_parse_expr(ts, t with { pos = t.pos + 1, depth = d0 + 1 }) with { depth = d0 };
                     if f.err != 0 { f }
                     else if t.ty != f.ty { f with { err = 8 } }
                     else if t.node >= 4096 || f.node >= 4096 { f with { err = 9 } }
@@ -364,43 +388,46 @@ local fp_parse_atom(ts: FparseTokStream, b: FparseBuild, param_h: int, depth: in
         } else { b with { err = 4 } }
     };
 
-local fp_parse_mul(ts: FparseTokStream, b: FparseBuild, param_h: int, depth: int) -> FparseBuild = {
-    local b0 = fp_parse_atom(ts, b, param_h, depth);
+local fp_parse_mul(ts: FparseTokStream, b: FparseBuild) -> FparseBuild = {
+    local d0 = b.depth;
+    local b0 = fp_parse_atom(ts, b);
     loop {
         initial cur = b0;
         while cur.err == 0 && cur.pos < ts.kinds.len && (fp_get(ts.kinds, cur.pos, 0) == 5 || fp_get(ts.kinds, cur.pos, 0) == 6 || fp_get(ts.kinds, cur.pos, 0) == 7);
         local op_tk = fp_get(ts.kinds, cur.pos, 0);
         local lhs = cur.node;
         local l_ty = cur.ty;
-        local rhs = fp_parse_atom(ts, cur with { pos = cur.pos + 1 }, param_h, depth + 1);
+        local rhs = fp_parse_atom(ts, cur with { pos = cur.pos + 1, depth = d0 + 1 }) with { depth = d0 };
         cur' = if rhs.err != 0 { rhs }
             else if l_ty != 1 || rhs.ty != 1 { rhs with { err = 8 } }
             else { fp_emit(rhs, if op_tk == 5 { 4 } else if op_tk == 6 { 5 } else { 6 }, lhs, rhs.node, 1) };
     }.cur
 };
 
-local fp_parse_add(ts: FparseTokStream, b: FparseBuild, param_h: int, depth: int) -> FparseBuild = {
-    local b0 = fp_parse_mul(ts, b, param_h, depth);
+local fp_parse_add(ts: FparseTokStream, b: FparseBuild) -> FparseBuild = {
+    local d0 = b.depth;
+    local b0 = fp_parse_mul(ts, b);
     loop {
         initial cur = b0;
         while cur.err == 0 && cur.pos < ts.kinds.len && (fp_get(ts.kinds, cur.pos, 0) == 3 || fp_get(ts.kinds, cur.pos, 0) == 4);
         local op_tk = fp_get(ts.kinds, cur.pos, 0);
         local lhs = cur.node;
         local l_ty = cur.ty;
-        local rhs = fp_parse_mul(ts, cur with { pos = cur.pos + 1 }, param_h, depth + 1);
+        local rhs = fp_parse_mul(ts, cur with { pos = cur.pos + 1, depth = d0 + 1 }) with { depth = d0 };
         cur' = if rhs.err != 0 { rhs }
             else if l_ty != 1 || rhs.ty != 1 { rhs with { err = 8 } }
             else { fp_emit(rhs, if op_tk == 3 { 2 } else { 3 }, lhs, rhs.node, 1) };
     }.cur
 };
 
-local fp_parse_expr(ts: FparseTokStream, b: FparseBuild, param_h: int, depth: int) -> FparseBuild = {
-    local b0 = fp_parse_add(ts, b, param_h, depth);
+local fp_parse_expr(ts: FparseTokStream, b: FparseBuild) -> FparseBuild = {
+    local d0 = b.depth;
+    local b0 = fp_parse_add(ts, b);
     if b0.err != 0 || b0.pos >= ts.kinds.len { b0 }
     else {
         local tk = fp_get(ts.kinds, b0.pos, 0);
         if tk == 8 || tk == 9 {
-            local rhs = fp_parse_add(ts, b0 with { pos = b0.pos + 1 }, param_h, depth + 1);
+            local rhs = fp_parse_add(ts, b0 with { pos = b0.pos + 1, depth = d0 + 1 }) with { depth = d0 };
             if rhs.err != 0 { rhs }
             else if b0.ty != 1 || rhs.ty != 1 { rhs with { err = 8 } }
             else { fp_emit(rhs, if tk == 8 { 7 } else { 8 }, b0.node, rhs.node, 2) }
@@ -408,13 +435,10 @@ local fp_parse_expr(ts: FparseTokStream, b: FparseBuild, param_h: int, depth: in
     }
 };
 
-fparse_compile_source(
-    src: Bytes,
-    required_caps: int,
-    taint_level: int,
-    cryptosafe: bool,
-) -> FparseZirPacket | #invalidZir {
-    local ts = fp_tokenize(src);
+struct FparseRangeIn { src: Bytes, start_p: int, end_p: int, required_caps: int, taint_level: int, cryptosafe: bool }
+
+local fp_compile_range_body(inp: FparseRangeIn) -> FparseZirPacket | #invalidZir {
+    local ts = fp_tokenize_range(inp.src, inp.start_p, inp.end_p);
     if ts.err != 0 || ts.kinds.len == 0 {
         #invalidZir
     } else {
@@ -427,9 +451,9 @@ fparse_compile_source(
         local empty: Vec(int) = [];
         local b0 = FparseBuild(
             ops: empty, arg_a: empty, arg_b: empty, node_ranks: empty, rank_from: empty, rank_to: empty,
-            pos: spos, node: -1, ty: 1, err: 0,
+            pos: spos, node: -1, ty: 1, err: 0, param_h: ph, depth: 0,
         );
-        local p = fp_parse_expr(ts, b0, ph, 0);
+        local p = fp_parse_expr(ts, b0);
         if p.err != 0 || p.pos != ts.kinds.len || p.node < 0 {
             #invalidZir
         } else {
@@ -439,17 +463,29 @@ fparse_compile_source(
                 initial h = fp_mix(fp_mix(2166136261, pc), fin.ty);
                 h' = fp_mix(fp_mix(fp_mix(h, fp_get(fin.ops, i, 0)), fp_get(fin.arg_a, i, 0)), fp_get(fin.arg_b, i, 0));
             }.h;
-            local sh = fp_mix(fp_mix(fp_mix(fp_mix(1469598103, pc), fin.ty), required_caps), taint_level * 4 + if cryptosafe { 1 } else { 0 });
+            local sh = fp_mix(fp_mix(fp_mix(fp_mix(1469598103, pc), fin.ty), inp.required_caps), inp.taint_level * 4 + if inp.cryptosafe { 1 } else { 0 });
+            local dups = fp_derive_rc_dups(fin.ops, fin.arg_a, fin.arg_b);
             FparseZirPacket(
                 ops: fin.ops, arg_a: fin.arg_a, arg_b: fin.arg_b, param_count: pc, ret_ty: fin.ty,
-                sig_hash: sh, alpha_hash: ah, required_caps: required_caps, taint_level: taint_level,
-                reads_secret: ts.reads_secret, cryptosafe: cryptosafe,
-                rc_allocs: fin.ops.len, rc_dups: 0, rc_drops: fin.ops.len - 1, rc_live_out: 1,
+                sig_hash: sh, alpha_hash: ah, required_caps: inp.required_caps, taint_level: inp.taint_level,
+                reads_secret: ts.reads_secret, cryptosafe: inp.cryptosafe,
+                rc_allocs: fin.ops.len, rc_dups: dups, rc_drops: fin.ops.len + dups - 1, rc_live_out: 1,
                 node_ranks: fin.node_ranks, rank_from: fin.rank_from, rank_to: fin.rank_to,
             )
         }
     }
 }
+
+fparse_compile_source_range(src: Bytes, start_p: int, end_p: int, required_caps: int, taint_level: int, cryptosafe: bool) -> FparseZirPacket | #invalidZir =
+    fp_compile_range_body(FparseRangeIn(src: src, start_p: start_p, end_p: end_p, required_caps: required_caps, taint_level: taint_level, cryptosafe: cryptosafe));
+
+fparse_compile_source(
+    src: Bytes,
+    required_caps: int,
+    taint_level: int,
+    cryptosafe: bool,
+) -> FparseZirPacket | #invalidZir =
+    fparse_compile_source_range(src, 0, src.len, required_caps, taint_level, cryptosafe);
 
 fparse_self_check() -> int = {
     local c1 = fparse_command(Bytes(58, 101, 118, 97, 108, 45, 122, 105, 114, 32, 55));

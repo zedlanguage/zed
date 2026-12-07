@@ -9,6 +9,7 @@
 // cluster as its least point index followed by its members.
 struct Pt { x: int, y: int }
 
+// Squared Euclidean distance between two grid points.
 d2(positional p, positional q) = (p.x - q.x)^2 + (p.y - q.y)^2;
 
 closest(positional pts, positional label) =      // (distance², cluster, cluster), least first
@@ -16,6 +17,7 @@ closest(positional pts, positional label) =      // (distance², cluster, cluste
     (d2(p, q), min(label[i], label[j]), max(label[i], label[j]))
   }) >< min else #empty -> #none;
 
+// Relabels every point in cluster `b` into the smaller canonical cluster id `a`.
 merge(positional label, positional link) = match link {
   #none -> label,
   (_, a, b) -> label.map(l -> if l == b { a } else { l }),

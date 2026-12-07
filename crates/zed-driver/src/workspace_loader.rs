@@ -10,10 +10,9 @@ use zed_diag::DiagBag;
 use zed_hash::Digest;
 use zed_intern::{Interner, SymId};
 use zed_resolve::{
-    GrantPolicy, PackageManifest, PinMismatch, PreludeConfig, ResolvedWorkspace, UnitGrantInput,
-    UnitGraph, UnitId, WorkspaceUnitInput, canonical_import_cycles, check_package_grants,
-    compute_unit_export_address, extract_all_imports_from_ast, extract_imports_from_ast,
-    resolve_workspace_with_prelude,
+    GrantPolicy, PackageManifest, PinMismatch, PreludeConfig, ResolvedWorkspace, UnitGraph, UnitId,
+    WorkspaceUnitInput, canonical_import_cycles, compute_unit_export_address,
+    extract_all_imports_from_ast, extract_imports_from_ast, resolve_workspace_with_prelude,
 };
 use zed_span::{FileId, SourceMap, Span};
 use zed_stage::StageLimits;
@@ -25,8 +24,13 @@ use crate::workspace_diags::{
     check_reserved_user_decls, grant_violation_to_doc, import_cycle_to_doc, missing_manifest_doc,
     missing_unit_file_doc,
 };
+use crate::workspace_ext::{
+    WorkspaceGrantCtx, canonicalize_import_segs, check_workspace_all_grants, expected_dep_display,
+    resolve_dep_unit_file, rewrite_import_spec,
+};
 use crate::workspace_fs::{
-    compute_entry_unit_path, discover_all_zed_units, load_root_manifest, record_dependency_package,
+    compute_entry_unit_path, discover_all_zed_units, load_root_manifest,
+    record_dependency_package_with_ext,
 };
 pub use crate::workspace_fs::{discover_package_root, resolve_unit_file, unit_path_from_file};
 use crate::{DriverError, io_err};
@@ -233,9 +237,11 @@ fn populate_import_graphs(st: &mut LoaderState<'_>, entry_unit: UnitId) -> UnitG
         let syms: Vec<_> = u.path.iter().map(|s| st.interner.intern(s)).collect();
         let cid = cycle_graph.add_unit(syms);
         for spec in extract_imports_from_ast(&u.parsed.arena, &u.parsed.top_decls) {
+            let spec = rewrite_import_spec(&u.path, spec, &mut st.interner);
             st.graph.add_import(u.id, spec);
         }
         for spec in extract_all_imports_from_ast(&u.parsed.arena, &u.parsed.top_decls) {
+            let spec = rewrite_import_spec(&u.path, spec, &mut st.interner);
             cycle_graph.add_import(cid, spec);
         }
         check_reserved_user_decls(
@@ -299,11 +305,12 @@ fn discover_transitive_units(
             &st.units[cur_uid.index()].parsed.top_decls,
         );
         for spec in all_imports {
-            let dep_segs: Vec<String> = spec
+            let raw_segs: Vec<String> = spec
                 .path
                 .iter()
                 .map(|&s| st.interner.resolve_or_empty(s).to_owned())
                 .collect();
+            let dep_segs = canonicalize_import_segs(&cur_segs, &raw_segs);
             let dep_dotted = dep_segs.join(".");
             let Some(root) = st.package_root.clone() else {
                 st.diagnostics
@@ -314,20 +321,20 @@ fn discover_transitive_units(
             if st.loaded_by_dotted.contains_key(&dep_dotted) {
                 continue;
             }
-            let dep_file = resolve_unit_file(&root, &dep_segs);
-            if !dep_file.is_file() {
+            let Some(dep_file) = resolve_dep_unit_file(&root, &dep_segs) else {
                 if missing_reported.insert((dep_dotted.clone(), spec.span)) {
                     let avail =
                         available_cache.get_or_insert_with(|| discover_all_zed_units(&root));
+                    let expected = expected_dep_display(&root, &dep_segs);
                     st.diagnostics.push(missing_unit_file_doc(
                         &dep_dotted,
-                        &dep_file.display().to_string(),
+                        &expected,
                         spec.span,
                         avail,
                     ));
                 }
                 continue;
-            }
+            };
             let _ = register_and_load_unit(&dep_segs, &dep_file, is_prelude, st)?;
             queue.push_back((dep_segs, is_prelude));
         }
@@ -386,38 +393,17 @@ fn resolve_and_check_grants(
     }
 
     if let Some(root_pkg) = st.package_root.as_deref() {
-        let mut pkg_ids: BTreeMap<&Path, u32> = BTreeMap::new();
-        pkg_ids.insert(root_pkg, 0);
-        let mut next_pkg_id = 1u32;
-        for u in &st.units {
-            if !pkg_ids.contains_key(u.package_root.as_path()) {
-                pkg_ids.insert(u.package_root.as_path(), next_pkg_id);
-                next_pkg_id = next_pkg_id.saturating_add(1);
-            }
-        }
-        let grant_inputs: Vec<UnitGrantInput<'_>> = st
-            .units
-            .iter()
-            .map(|u| UnitGrantInput {
-                unit: u.id,
-                path: &u.path,
-                arena: &u.parsed.arena,
-                top_decls: &u.parsed.top_decls,
-                package_id: pkg_ids.get(u.package_root.as_path()).copied().unwrap_or(0),
-                own_manifest: st.dep_manifests.get(&u.package_root),
-                is_dependency: u.is_dependency,
-                is_prelude: u.is_prelude,
-            })
-            .collect();
-        let violations = check_package_grants(
+        let violations = check_workspace_all_grants(&WorkspaceGrantCtx {
             entry_unit,
+            root_pkg,
             manifest,
             grant_policy,
             cycle_graph,
-            &ws_res,
-            &grant_inputs,
-            &st.interner,
-        );
+            ws_res: &ws_res,
+            units: &st.units,
+            dep_manifests: &st.dep_manifests,
+            interner: &st.interner,
+        });
         for v in &violations {
             st.diagnostics.push(grant_violation_to_doc(
                 v,
@@ -470,9 +456,10 @@ fn register_and_load_unit(
         });
     let is_dependency = root_pkg.is_some_and(|r| unit_pkg_root != r);
     if is_dependency {
-        record_dependency_package(
+        record_dependency_package_with_ext(
             root_pkg,
             &unit_pkg_root,
+            segs.first().map(String::as_str),
             &mut st.dep_roots,
             &mut st.dep_manifests,
             &mut st.sources,

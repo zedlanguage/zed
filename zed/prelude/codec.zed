@@ -56,6 +56,7 @@ codec_class_rank(c: CodecClass) -> int = match c {
     #lossyCodec -> 0,
 };
 
+// Lattice meet over `CodecClass`: sequential composition inherits the weaker class.
 codec_class_meet(a: CodecClass, b: CodecClass) -> CodecClass = {
     local r = codec_rank_min(codec_class_rank(a), codec_class_rank(b));
     if r == 2 {
@@ -90,6 +91,7 @@ invertibility_rank(t: InvertibilityTier) -> int = match t {
     #backlinked -> 0,
 };
 
+// Lattice meet over `InvertibilityTier`: sequential composition inherits the weaker tier.
 invertibility_meet(a: InvertibilityTier, b: InvertibilityTier) -> InvertibilityTier = {
     local r = codec_rank_min(invertibility_rank(a), invertibility_rank(b));
     if r == 3 {
@@ -105,6 +107,8 @@ invertibility_meet(a: InvertibilityTier, b: InvertibilityTier) -> InvertibilityT
 
 codec_compose_offset(base_byte: int, local_byte: int) -> int = base_byte + local_byte;
 
+// Composes two codec layers sequentially (`first` then `second`), meeting class/tier
+// and accumulating base byte offsets.
 codec_then_layer(first: CodecLayer, second: CodecLayer) -> CodecLayer = CodecLayer(
     name: first.name ++ "." ++ second.name,
     class: codec_class_meet(first.class, second.class),
@@ -115,12 +119,14 @@ codec_then_layer(first: CodecLayer, second: CodecLayer) -> CodecLayer = CodecLay
 codec_bad_encoding(at: int, layer: Utf8String, why: Utf8String) -> BadEncoding =
     #badEncoding(at, layer, why);
 
+// Extracts the base-stream byte offset from any `CodecError` variant.
 codec_error_pos(err: CodecError) -> int = match err {
     #badEncoding(at, _, _) -> at,
     #syntaxError(pos, _, _) -> pos,
     #parseError(pos, _, _, _) -> pos,
 };
 
+// Shifts a layer-local `#badEncoding` offset by `base_byte` into root stream coordinates.
 codec_rebase_bad_encoding(err: BadEncoding, base_byte: int) -> BadEncoding = match err {
     #badEncoding(at, layer, why) -> #badEncoding(base_byte + at, layer, why),
 };

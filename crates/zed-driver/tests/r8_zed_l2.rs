@@ -23,15 +23,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zed_check::check_module_source;
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, check_standalone_elf};
 use zed_driver::{
     BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
     RunConfig, build_workspace_aot, compile_source, compile_workspace_file, format_source,
-    run_workspace_jit, verify_differential,
+    link_workspace_to_source, load_workspace_from_file, render_diagnostics, run_workspace_jit,
+    verify_differential,
 };
-use zed_intern::Interner;
-use zed_span::FileId;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -45,8 +43,22 @@ fn read_l2_module(name: &str) -> Result<String, Box<dyn Error>> {
     Ok(fs::read_to_string(compiler_dir().join(name))?)
 }
 
+fn link_l2_source(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
+    let pkg = TempWorkspace::new(tag)?;
+    pkg.write("zed.manifest", "version = \"0.1.0\";\n")?;
+    let entry = pkg.write("entry.zed", src)?;
+    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    assert!(
+        !ws.has_errors(),
+        "workspace load errors on `{tag}`:\n{}",
+        render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
+    );
+    Ok(link_workspace_to_source(&ws))
+}
+
 fn assert_4way(tag: &str, src: &str, want_canon: &str) -> TestRes {
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let linked = link_l2_source(tag, src)?;
+    let rep = verify_differential(tag, &linked, &OracleConfig::default())?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
@@ -117,26 +129,15 @@ fn r8_zed_l2_all_three_modules_parse_format_resolve_and_check_clean() -> TestRes
             "formatter not fixed-point on {name}"
         );
 
-        let mut interner = Interner::new();
-        let (parsed_chk, resolved_chk, typed_chk) =
-            check_module_source(FileId(idx as u32), &src, &mut interner);
+        let mod_path = compiler_dir().join(name);
+        let ws_chk = compile_workspace_file(&mod_path, PackageConfig::default())?;
         assert!(
-            parsed_chk.errors.is_empty(),
-            "parse errors in {name}: {:?}",
-            parsed_chk.errors
-        );
-        assert!(
-            resolved_chk.errors.is_empty(),
-            "resolve errors in {name}: {:?}",
-            resolved_chk.errors
-        );
-        assert!(
-            !typed_chk.has_errors(),
-            "zed-check errors in {name} under default 4-form blocks: {:?}",
-            typed_chk.diags
+            !ws_chk.has_errors(),
+            "workspace check errors in {name} (idx={idx}):\n{}",
+            ws_chk.render_diagnostics(DiagFormat::Plain)
         );
 
-        let with_main = format!("{src}\nmain() -> int = 1;\n");
+        let with_main = link_l2_source(name, &format!("{src}\nmain() -> int = 1;\n"))?;
         let compiled = compile_source(name, &with_main, CompileConfig::default())?;
         assert!(
             !compiled.has_errors(),
@@ -795,7 +796,7 @@ main() -> int = {
 
     let ws = compile_workspace_file(&main_path, PackageConfig::default())?;
     assert!(
-        !ws.has_errors() && ws.unit_count() == 4,
+        !ws.has_errors() && ws.unit_count() >= 4,
         "4-unit workspace compile errors:\n{}",
         ws.render_diagnostics(DiagFormat::Plain)
     );

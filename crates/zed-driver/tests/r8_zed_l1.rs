@@ -25,10 +25,12 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_driver::{
-    CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, compile_source, format_source,
-    verify_differential,
+    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
+    compile_source, format_source, link_workspace_to_source, load_workspace_from_file,
+    render_diagnostics, verify_differential,
 };
 use zed_intern::Interner;
 use zed_span::FileId;
@@ -58,8 +60,31 @@ fn bytes_literal_expr(raw: &[u8]) -> String {
     s
 }
 
+fn link_l1_source(
+    tag: &str,
+    module_src: &str,
+    driver_main: &str,
+) -> Result<String, Box<dyn Error>> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("zed-r8-l1-{tag}-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    let entry = dir.join("entry.zed");
+    fs::write(&entry, format!("{module_src}\n\n{driver_main}\n"))?;
+    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        !ws.has_errors(),
+        "workspace load errors in `{tag}`:\n{}",
+        render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
+    );
+    Ok(link_workspace_to_source(&ws))
+}
+
 fn assert_4way_l1(tag: &str, module_src: &str, driver_main: &str, expected: &str) -> TestRes {
-    let full = format!("{module_src}\n\n{driver_main}\n");
+    let full = link_l1_source(tag, module_src, driver_main)?;
     let compiled = compile_source(tag, &full, CompileConfig::default())?;
     assert!(
         !compiled.has_errors(),
@@ -103,8 +128,8 @@ fn r8_zed_l1_all_4_modules_parse_format_and_check_cleanly() -> TestRes {
             fmt1.formatted, fmt2.formatted,
             "formatter not idempotent on `{name}`"
         );
-        // Standalone module passes zed-check under default uniform 4-form blocks.
-        let with_stub = format!("{src}\n\nmain() -> int = 0;\n");
+        // Rebound module passes zed-check under default uniform 4-form blocks via workspace linker.
+        let with_stub = link_l1_source(name, &src, "main() -> int = 0;")?;
         let cu = compile_source(name, &with_stub, CompileConfig::default())?;
         assert!(
             !cu.has_errors(),
@@ -159,7 +184,7 @@ main() -> (int, int, bool) = {{
 }};
 "#
     );
-    let full_rt = format!("{syntax_src}\n\n{rt_driver}\n");
+    let full_rt = link_l1_source("r8_l1_syntax_rt", &syntax_src, &rt_driver)?;
     let rep_rt = verify_differential("r8_l1_syntax_roundtrip", &full_rt, &OracleConfig::default())?;
     assert_eq!(rep_rt.kernel_canonical, rep_rt.aot_canonical);
     assert!(

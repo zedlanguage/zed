@@ -269,3 +269,65 @@ export function renderDbspWaveSvg({ waveIndex = 1 } = {}) {
     `</svg>`
   );
 }
+
+const MAX_REACTIVE_NODES = 256;
+
+export function renderReactiveDagSvg(dagViz) {
+  const rawNodes = Array.isArray(dagViz?.nodes) ? dagViz.nodes : [];
+  const rawEdges = Array.isArray(dagViz?.edges) ? dagViz.edges : [];
+  const count = Math.min(rawNodes.length, MAX_REACTIVE_NODES);
+  const colRows = [0, 0, 0, 0, 0];
+  const posById = new Map();
+  const colW = 148;
+  const colGap = 18;
+  const boxW = 136;
+  const boxH = 48;
+  const rowGap = 16;
+  const padX = 16;
+  const padY = 40;
+  const nodeParts = [];
+
+  for (let i = 0; i < count; i += 1) {
+    const nd = rawNodes[i];
+    const stratum = clamp(nd.stratum ?? 0, 0, 4);
+    const row = colRows[stratum];
+    colRows[stratum] = row + 1;
+    const x = padX + stratum * (colW + colGap);
+    const y = padY + row * (boxH + rowGap);
+    posById.set(nd.id, { x, y });
+    const fill = escapeXml(nd.fill ?? '#1a2538');
+    const stroke = escapeXml(nd.stroke ?? '#7aa2f7');
+    const action = escapeXml(nd.action ?? 'InlineRecompute');
+    const evalStatus = escapeXml(nd.evalStatus ?? 'evaluated');
+    const attrs = ` data-node-id="${escapeXml(nd.id)}" data-stratum="${stratum}" data-action="${action}" data-eval-status="${evalStatus}"`;
+    nodeParts.push(box(x, y, boxW, boxH, String(nd.name ?? ''), `${nd.action ?? ''} · ${nd.evalStatus ?? ''}`, stroke, fill, attrs));
+  }
+
+  const edgeParts = [];
+  for (let i = 0; i < rawEdges.length; i += 1) {
+    const e = rawEdges[i];
+    const a = posById.get(e.from);
+    const b = posById.get(e.to);
+    if (!a || !b) continue;
+    edgeParts.push(
+      `<line x1="${a.x + boxW}" y1="${a.y + boxH / 2}" x2="${b.x}" y2="${b.y + boxH / 2}" stroke="#5c6c88" stroke-width="1.5" marker-end="url(#rdag-arrow)"/>`,
+    );
+  }
+
+  let maxRows = 1;
+  for (let c = 0; c < 5; c += 1) if (colRows[c] > maxRows) maxRows = colRows[c];
+  const width = padX * 2 + 5 * colW + 4 * colGap;
+  const height = padY + maxRows * (boxH + rowGap) + 28;
+  const s = dagViz?.summary ?? {};
+  const banner = `Profile: ${s.profile ?? '#playground'} | Wave #${s.waveIndex ?? 0} | Evals: ${s.evalCount ?? 0} | Cutoffs: ${s.earlyCutoffHits ?? 0}`;
+
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Live reactive stratum DAG" data-viz="reactive_dag" data-profile="${escapeXml(s.profile ?? '#playground')}" data-wave="${s.waveIndex ?? 0}">` +
+    svgDefs('rdag') +
+    `<rect x="0" y="0" width="${width}" height="${height}" rx="10" fill="#101520"/>` +
+    `<text x="${padX}" y="24" fill="#e6edf6" font-size="11.5" font-weight="600" font-family="sans-serif">${escapeXml(banner)}</text>` +
+    edgeParts.join('') +
+    nodeParts.join('') +
+    `</svg>`
+  );
+}

@@ -19,6 +19,7 @@ local gb(s: Bytes, i: int) -> int = s[i] else #outOfBounds -> 0;
 local si(a: [int], i: int, v: int) -> [int] = a.set(i, v) else #outOfBounds -> a;
 local s1_alnum(b: int) -> bool = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
 
+// Classifies Stage-1 keywords (`if/else/local/true/false/int/bool/div/mod`; `main` -> 30, else 2).
 local s1_kw_kind(src: Bytes, lo: int, n: int) -> int = {
     local b0 = gb(src, lo);
     local b1 = gb(src, lo + 1);
@@ -50,6 +51,7 @@ struct S1LexOut {
     toks: [S1Tok],
 }
 
+// Scans `//` comments, `< 18`-digit ints, 42-bit FNV-1a hashed idents (`main` -> `val=1`), and ops.
 local s1_lex_step(src: Bytes, i: int) -> (int, int, int, bool) = {
     local b = gb(src, i);
     local b1 = if i + 1 < src.len { gb(src, i + 1) } else { 0 };
@@ -148,6 +150,7 @@ local s1_expect(toks: [S1Tok], st: S1PState, want: int) -> S1PState =
     else if s1_tok(toks, st.pos).kind == want { s1_padv1(st) }
     else { s1_pfail(st, st.pos) };
 
+// Maps operator token kind to `(ast_op, binding_power)`: `* / mod` = 30, `+ -` = 20, cmp = 10.
 local s1_binop_info(tk: int) -> (int, int) = match tk {
     23 -> (3, 30), 10 -> (4, 30), 11 -> (5, 30),
     21 -> (1, 20), 22 -> (2, 20),
@@ -226,6 +229,7 @@ local s1_parse_atom(toks: [S1Tok], st: S1PState) -> S1PState =
         }
     };
 
+// Pratt precedence-climbing loop (`min_bp`) emitting left-associative bottom-up AST nodes.
 local s1_parse_expr(toks: [S1Tok], st0: S1PState) -> S1PState = {
     local min_bp = st0.bp;
     local lhs0 = s1_parse_atom(toks, st0);
@@ -319,6 +323,7 @@ local s1_check_expr_node(
     }
 };
 
+// Single-pass scope & type resolution: `env` packs `(def_id + 10) * 4 + ty` (`def_id = -2/-1` for params).
 local s1_resolve_step(
     ast: [int], fn_meta: [int], fn_map: Map(int, int),
     env: Map(int, int), estk: [Map(int, int)], nid: int,
@@ -399,6 +404,7 @@ local s1_fe_err(ec: int, ep: int) -> S1FrontendOut =
     S1FrontendOut(ok: false, error_code: ec, error_pos: ep, fn_count: 0, fn_meta: [], ast_flat: [], main_fn_id: -1);
 
 // Full Stages 1-4 entrypoint (`lex -> parse -> resolve -> typecheck`).
+// Error codes: `0=OK`, `1=lex`, `2=parse`, `3=resolve/dup/missing-main`, `4=typecheck`.
 s1_frontend_compile(src: Bytes) -> S1FrontendOut = {
     local lexed = s1_lex(src);
     if !lexed.ok {

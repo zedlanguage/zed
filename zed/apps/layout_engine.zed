@@ -114,6 +114,7 @@ lay_build_dom(panel_count: int) -> LayDom {
     lp.d
 }
 
+// Computes node `(w, h)` from display mode (`4=Leaf, 1=FlexRow, 3=Grid2, 0/2=Block/Col`) & style rule.
 local lay_node_size(dom: LayDom, vp: LayViewport, ws: [int], hs: [int], u: int) {
     local disp = lay_get(dom.display, u);
     local rule = lay_rule_static(lay_get(dom.class_id, u));
@@ -183,6 +184,7 @@ local lay_node_size(dom: LayDom, vp: LayViewport, ws: [int], hs: [int], u: int) 
     h = if rule.fixed_h > 0 { rule.fixed_h } else { raw.h };
 }
 
+// Places all direct children of container `u` according to `u`'s display mode and padding/border/gap.
 local lay_position_children(dom: LayDom, xs: [int], ys: [int], ws: [int], hs: [int], u: int) {
     local disp = lay_get(dom.display, u);
     local rule = lay_rule_static(lay_get(dom.class_id, u));
@@ -297,6 +299,7 @@ lay_full_batch(dom: LayDom, vp: LayViewport) -> LayState {
 local lay_in_chain(chain: [int], target: int) -> bool =
     loop i { initial found = false; while i < chain.len() && !found; found' = lay_get(chain, i) == target; }.found;
 
+// Top-down dirty-cone reposition from `root_u`, descending only into shifted or ancestor-chain subtrees.
 local lay_reposition_dirty(dom: LayDom, xs0: [int], ys0: [int], ws: [int], hs: [int], root_u: int, chain: [int]) {
     local lp = loop {
         initial q: [int] = [root_u];
@@ -328,6 +331,7 @@ local lay_reposition_dirty(dom: LayDom, xs0: [int], ys0: [int], ws: [int], hs: [
     touched = lp.touched;
 }
 
+// Detaches `target` from `par`'s intrusive child list (`first_child`/`last_child`/`next_sibling`).
 local lay_unlink_child(dom: LayDom, par: int, target: int) -> LayDom {
     local head = lay_get(dom.first_child, par);
     local nxt = lay_get(dom.next_sibling, target);
@@ -374,6 +378,7 @@ local lay_remove_subtree(dom0: LayDom, xs0: [int], ys0: [int], ws0: [int], hs0: 
     hs = lp.hs;
 }
 
+// Bottom-up size propagation with narrow-waist early cutoff when a node's `(w, h)` is unchanged.
 local lay_propagate_from(
     dom: LayDom, vp: LayViewport, xs0: [int], ys0: [int], ws0: [int], hs0: [int],
     start_u: int, force_children: bool, cutoffs0: int, next_wave: int,
@@ -452,6 +457,7 @@ lay_apply_edit(state: LayState, kind: int, node_id: int, a0: int, a1: int, a2: i
     }
 }
 
+// Returns `1` iff every node matches on `alive`, `(x, y, w, h)`, and `color_tag`, `0` otherwise.
 lay_states_equal(a: LayState, b: LayState) -> int {
     local n = a.dom.alive.len();
     if n != b.dom.alive.len() {

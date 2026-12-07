@@ -11,11 +11,14 @@ struct Cell { s: bool, t: bool, l: bool, r: bool }
 
 noCell = Cell(s: false, t: false, l: false, r: false);
 leaf(positional c) = Cell(s: false, t: false, l: c == char32("("), r: c == char32(")"));
+// Applies CNF binary rules: S -> L R | L T | S S and T -> S R.
 join2(positional x, positional y) =
   Cell(s: x.l && (y.r || y.t) || x.s && y.s, t: x.s && y.r, l: false, r: false);
+// Pointwise union of nonterminal sets across split points.
 orCell(positional x, positional y) =
   Cell(s: x.s || y.s, t: x.t || y.t, l: x.l || y.l, r: x.r || y.r);
 
+// Builds CYK table `cyk[w][i]` for substrings `s[i..<i+w]` by increasing width `w`.
 table(positional s) = {
   n = s::len;
   cyk[w in 1..=n][i in 0..=n - w] =

@@ -447,7 +447,12 @@ repl_dispatch_futamura_command(
             local is_comp_zir = rf_eq_lit(line, ws, we, Bytes(99, 111, 109, 112, 105, 108, 101, 45, 122, 105, 114));
             local is_parity = rf_eq_lit(line, ws, we, Bytes(112, 97, 114, 105, 116, 121));
             local is_redef = rf_eq_lit(line, ws, we, Bytes(114, 101, 100, 101, 102));
-            if is_mode || is_zir || is_eval_zir || is_comp_zir || is_parity || is_redef {
+            local is_undo = rf_eq_lit(line, ws, we, Bytes(117, 110, 100, 111));
+            if is_undo {
+                if !sep_ok { #invalidScript }
+                else if !repl_cap_subset_futamura(768, granted_caps) { #capDenied }
+                else { ReplCommandReply(status: 3, cmd_kind: 6, val: 0, ty_tag: 4, elapsed_ticks: 0, cache_hit: false, doc_code: 0) }
+            } else if is_mode || is_zir || is_eval_zir || is_comp_zir || is_parity || is_redef {
                 if !sep_ok { #invalidScript }
                 else if !has_arg { #missingArg }
                 else {
