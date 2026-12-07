@@ -1,6 +1,6 @@
-// Self-hosted R9-01a Semantic Type-Directed Search (`zedc query --type`),
-// O(1) flat open-addressed `--by-hash` alpha-ZIR index, and O(N) `--duplicates`
-// alpha-equivalent declaration grouping in pure Zed (`design/06-01` §1.5).
+// Semantic type-directed search (`--type`), O(1) flat open-addressed `--by-hash` alpha-ZIR index,
+// and O(N) `--duplicates` grouping (`zed/tooling/lsp_handlers/semantic_query.zed`, `PortCaps = []`).
+// Implements `design/06-01` §1.5 with contravariant args, covariant return/failure, and exact units.
 
 // --- Carrier Bitmasks (`0..=255`) ---
 sq_mask_int() -> int = 1;
@@ -94,6 +94,7 @@ local sq_is_id_char(b: int) -> bool = sq_is_id_start(b) || (b >= 48 && b <= 57);
 // and failure atoms (`F.fail <= Q.fail`), exact physical unit matching, and effect filters.
 local sq_valid_mask(m: int) -> bool = m >= 0 && m <= sq_mask_any();
 
+/// Checks `d <: q`: contravariant arg masks, covariant return/failure masks, exact units, and purity.
 sq_sig_matches_query(d: DeclSig, q: QuerySig) -> bool =
     if d.arg_count != q.arg_count || d.arg_count < 0 || d.arg_count > 2 {
         false
@@ -177,6 +178,7 @@ local sq_alpha_hash_tail(bs: Bytes, pos: int, n: int, p0_h: int, p1_h: int, acc:
         }
     };
 
+/// Hashes expression `bs` ignoring whitespace/comments and alpha-normalizing parameter hashes `p0_h`/`p1_h`.
 sq_alpha_hash_expr(bs: Bytes, p0_h: int, p1_h: int) -> int =
     sq_alpha_hash_tail(bs, 0, bs.len, p0_h, p1_h, 2166136261);
 
@@ -216,7 +218,7 @@ local sq_probe_insert_slot(slots_hash: Vec(int), key: int, pos: int, mask: int, 
         }
     };
 
-// Builds flat open-addressed alpha-hash index in O(N) (load factor <= 0.5, sentinel -1).
+/// Builds a flat open-addressed alpha-hash index in O(N) (load factor <= 0.5, sentinel `-1`).
 sq_build_hash_index(decl_ids: Vec(int), alpha_hashes: Vec(int)) -> AlphaHashIndex =
     if decl_ids.len != alpha_hashes.len {
         AlphaHashIndex(ok: false, cap: 0, mask: 0, count: 0, slots_hash: [], slots_head: [], slots_count: [], decl_ids: [], next_idx: [])
@@ -264,7 +266,7 @@ sq_build_hash_index(decl_ids: Vec(int), alpha_hashes: Vec(int)) -> AlphaHashInde
         }
     };
 
-// Zero-allocation O(1) `--by-hash` scalar probe for pinned PMU scaling (`> 0` on hit).
+/// Zero-allocation O(1) `--by-hash` scalar probe for pinned PMU scaling (`> 0` on hit).
 sq_lookup_by_hash_scalar(idx: AlphaHashIndex, target_hash: int) -> int =
     if !idx.ok || target_hash < 0 || idx.cap <= 0 {
         0
@@ -289,7 +291,7 @@ local sq_collect_chain(decl_ids: Vec(int), next_idx: Vec(int), cur: int, acc: Ve
         sq_collect_chain(decl_ids, next_idx, nxt, acc.push(did), fuel - 1)
     };
 
-// Full `--by-hash` lookup returning every matching declaration ID across the workspace.
+/// Full `--by-hash` lookup returning every matching declaration ID across the workspace.
 sq_lookup_by_hash_all(idx: AlphaHashIndex, target_hash: int) -> Vec(int) =
     if !idx.ok || target_hash < 0 || idx.cap <= 0 {
         []
@@ -303,6 +305,7 @@ sq_lookup_by_hash_all(idx: AlphaHashIndex, target_hash: int) -> Vec(int) =
     };
 
 // --- 4. Linear O(N) `--duplicates` Alpha-Hash Grouping ---
+/// Groups declarations with identical `alpha_hashes` in O(N), reporting all groups of size `>= 2`.
 sq_find_duplicates(decl_ids: Vec(int), alpha_hashes: Vec(int)) -> DupReport = {
     local idx = sq_build_hash_index(decl_ids, alpha_hashes);
     if !idx.ok {
@@ -331,7 +334,7 @@ sq_find_duplicates(decl_ids: Vec(int), alpha_hashes: Vec(int)) -> DupReport = {
     }
 };
 
-// Deterministic O(N) AlphaHashIndex fixture builder for tests & pinned PMU scaling.
+/// Deterministic O(N) `AlphaHashIndex` fixture builder for tests and pinned PMU scaling.
 sq_build_synthetic_hash_index(n: int) -> AlphaHashIndex = {
     local st = loop i {
         while i < n;

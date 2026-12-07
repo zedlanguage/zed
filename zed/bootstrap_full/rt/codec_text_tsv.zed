@@ -1,6 +1,6 @@
-// Self-hosted pure-Zed 3-mode Postel TSV codec (`IanaStrict`, `IanaEscaped`,
-// `QuotedRfc4180`), matching `crates/zed-rt/src/codec_text/tsv.rs` and
-// `zed/prelude/codec_text.zed` with exact UTF-8 scalar `(offset, line, col)` errors.
+// Pure-Zed 3-mode Postel TSV codec (`zed/bootstrap_full/rt/codec_text_tsv.zed`, `PortCaps = []`).
+// Supports `IanaStrict`, `IanaEscaped`, and `QuotedRfc4180` matching `crates/zed-rt/src/codec_text/tsv.rs`
+// and `zed/prelude/codec_text.zed` with exact UTF-8 scalar `(offset, line, col)` error reporting.
 tsv_mode_iana_strict() -> int = 0;
 tsv_mode_iana_escaped() -> int = 1;
 tsv_mode_quoted_rfc4180() -> int = 2;

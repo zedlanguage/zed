@@ -1,5 +1,6 @@
-// Self-hosted R9-00b Live Value Reconciliation (ReconcileState & MigratePlan) in pure Zed.
-// Implements design/05-compilation-and-runtime/08-inverse-futamura-and-live-evolution.md section 3.
+// Live value reconciliation (`zed/tooling/lsp_core/live_evolve/reconcile.zed`,
+// `PortCaps = []`). Implements structural field-name record migration and leak-checked provenance-coned
+// Perceus root reconciliation (inverse-Futamura live-evolution design §3).
 
 // --- Value kinds, reconcile states, type tags & error codes ---
 ler_kind_heap_dag() -> int = 1;
@@ -78,6 +79,7 @@ local ler_repeat_body(inp: LerRepIn) -> [int] =
 ler_repeat(n: int, v: int) -> [int] = ler_repeat_body(LerRepIn(n: n, v: v));
 
 // --- 1. Structural Field-Name Record Migration Planner (MigratePlan, section 3.2) ---
+/// Returns true iff tag `o` widens losslessly to `n` (id, narrow/nonneg->int, scalar->any, union v1->v2).
 ler_subtype_ok(o: int, n: int) -> bool =
     o > 0 && n > 0 && (o == n
         || ((o == 10 || o == 11) && n == 1)
@@ -112,6 +114,7 @@ ler_schema_valid(s: SchemaSpec) -> int = {
 local ler_mp_err(e: int) -> MigratePlanResult =
     MigratePlanResult(ok: false, err: e, moved_fields: 0, reordered_fields: 0, added_default_fields: 0, dropped_fields: 0);
 
+/// Plans record migration from `old_s` to `new_s` by field hash, checking subtyping and defaults.
 ler_plan_record_migration(old_s: SchemaSpec, new_s: SchemaSpec) -> MigratePlanResult = {
     local e1 = ler_schema_valid(old_s);
     local e2 = ler_schema_valid(new_s);
@@ -339,6 +342,7 @@ local ler_reconcile_cone_body(inp: LerConeIn) -> ReconcileResult = {
     }
 };
 
+/// Reconciles live roots for `dirty_slots` and `extra_root_ids` in O(|cone|), checking Perceus counts.
 ler_reconcile_cone(
     tbl: LiveValueTable, slot_dirty_epoch: [int], slot_tombstoned: [int],
     slot_sig_changed: [int], slot_new_sig: [int], dirty_slots: [int], extra_root_ids: [int],
@@ -399,6 +403,7 @@ ler_build_value_table(n_roots: int, n_slots: int) -> LiveValueTable = {
     ler_build_value_table_for_slots(n_roots, s_init.al, s_init.sg)
 };
 
+/// Verifies that live root count, total refcounts, and live handle count match exact table sums.
 ler_verify_table_conservation(tbl: LiveValueTable) -> bool =
     if !ler_validate_value_table(tbl) {
         false

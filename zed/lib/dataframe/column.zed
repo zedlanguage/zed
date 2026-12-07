@@ -1,7 +1,6 @@
-// Typed Contiguous Nullable Columnar Vectors (`R9-02c/dataframe`):
-// `ColInt64(0)`, `ColFloat64(1)`, `ColBool(2)`, `ColStr(3)`, `ColBytes(4)`, `ColTimestamp(5)`
-// with packed 60-bit `NullMask` validity bitsets, exact checked `astype` (zero silent lossy
-// precision leaks), Kleene 3-valued logic, IEEE-754 `NaN`/`-0.0` handling, and Neumaier reductions.
+// Typed contiguous nullable columnar vectors (`zed/lib/dataframe/column.zed`, `PortCaps = []`):
+// 6 dtypes (`0..5`), packed 60-bit `NullMask` bitsets, checked exact `astype`, Kleene 3-valued logic,
+// IEEE-754 `NaN`/`-0.0` handling, and Neumaier / quantile reductions.
 
 COL_DTYPE_INT64() -> int = 0;
 COL_DTYPE_FLOAT64() -> int = 1;
@@ -56,7 +55,7 @@ col_int_to_f64(n: int) -> f64 {
     if neg { 0.0 - v } else { v }
 }
 
-// Exact integral `f64 -> int` (only valid when `col_is_finite(x)` and `|x| <= 2^53`; returns `0` & `ok=false` otherwise).
+// Exact integral `f64 -> int` truncation toward zero (precondition: finite `x` with `|x| <= 2^53`).
 local col_f64_floor_int(x: f64) -> int {
     local neg = x < 0.0;
     local mag = if neg { 0.0 - x } else { x };
@@ -157,6 +156,7 @@ local col_err(code: int) -> ColVec {
     ColVec(status: code, dtype: -1, len: 0, mask: zi, iv: zi, fv: zf)
 }
 
+/// Builds an integer-backed column (`dtype` in `{0,2,3,4,5}`); `status`: `0=ok, -1=args, -2=bad bool`.
 col_make_int(dtype: int, vals: Vec(int), flags: Vec(int)) -> ColVec {
     local zf: Vec(f64) = [];
     if dtype < 0 || dtype > 5 || dtype == 1 || vals.len != flags.len {
@@ -180,7 +180,7 @@ col_make_f64(vals: Vec(f64), flags: Vec(int)) -> ColVec {
     if vals.len != flags.len {
         col_err(-1)
     } else {
-        // Treat NaN entries as null in validity mask? No: preserve IEEE-754 NaN distinctly from NullMask!
+        // Preserve IEEE-754 NaN payload distinctly from the packed NullMask validity bitset.
         ColVec(status: 0, dtype: 1, len: vals.len, mask: col_mask_from_flags(flags), iv: zi, fv: vals)
     }
 }
@@ -206,6 +206,7 @@ col_kleene_and(a: int, b: int) -> int = if a == 0 || b == 0 { 0 } else if a == 1
 col_kleene_or(a: int, b: int) -> int = if a == 1 || b == 1 { 1 } else if a == 0 && b == 0 { 0 } else { 2 };
 col_kleene_not(a: int) -> int = if a == 0 { 1 } else if a == 1 { 0 } else { 2 };
 
+/// Replaces masked nulls and IEEE-754 NaNs in a float column with `fill` (all-valid result).
 col_fillna_f(c: ColVec, fill: f64) -> ColVec {
     if c.status != 0 || c.dtype != 1 {
         col_err(-2)
@@ -221,6 +222,7 @@ col_fillna_f(c: ColVec, fill: f64) -> ColVec {
     }
 }
 
+/// Compacts `c` to non-null (and non-NaN for floats) elements in original order.
 col_dropna(c: ColVec) -> ColVec {
     if c.status != 0 {
         col_err(-1)
@@ -410,6 +412,7 @@ col_reduce_stats_f(c: ColVec, ddof: int) -> ColStats {
     }
 }
 
+/// Counts distinct non-null integer values in O(N log N) via mergesort + adjacent dedup.
 col_nunique_i(c: ColVec) -> int {
     local clean = col_dropna(c);
     local n = clean.len;

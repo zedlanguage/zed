@@ -1,9 +1,6 @@
-// Self-hosted pure-Zed zero-copy TAR container view & slice format detector
-// (composing with `vfs/slice.zed`), matching `crates/zed-rt/src/vfs/tar_view.rs`.
-//
-// Supports POSIX `ustar` (magic-guarded prefix), PAX `'x'`/`'g'` (`path=`/`size=`),
-// GNU `'L'` long names, safe 63-bit base-256 & octal sizes, `>= 512` B checksum
-// format sniffing, `is_dir -> NotAFile`, benign `"./"` skipping, and zero-copy sub-slicing.
+// Zero-copy TAR container view & slice format detector (`zed/bootstrap_full/rt/vfs/tar_view.zed`,
+// `PortCaps = []`; composes `vfs/slice.zed`, matches `crates/zed-rt/src/vfs/tar_view.rs`). Supports
+// `ustar` prefix, PAX `'x'`/`'g'`, GNU `'L'` long names, 63-bit base-256/octal sizes, and magic sniffing.
 
 local vft_get(v: Vec(int), i: int, fb: int) -> int =
     if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
@@ -53,6 +50,7 @@ local vft_octal(s: VfsSlice, rel: int, len: int) -> (int, int) = {
     (lp.err, lp.acc)
 };
 
+// Parses a 12-byte TAR size field: GNU base-256 when high bit `0x80` is set, else ASCII octal.
 local vft_size(s: VfsSlice, rel: int, len: int) -> (int, int) = {
     local b0 = vft_get(s.data, s.offset + rel, 0);
     if bitAnd(b0, 128) != 0 {
@@ -94,6 +92,7 @@ local vft_verify_csum(s: VfsSlice, pos: int) -> bool = {
     }
 };
 
+/// Sniffs container magic from `s`: GZIP (`1f 8b`), ZIP (`PK\x03\x04`/`PK\x05\x06`), or checksummed `ustar`.
 vfs_detect_slice_format(s: VfsSlice) -> int =
     if s.len >= 2 && vfs_slice_read_byte(s, 0) == 31 && vfs_slice_read_byte(s, 1) == 139 {
         vfs_fmt_gzip()
@@ -224,6 +223,7 @@ local vft_step(s: VfsSlice, st: VfTarWalk, nt: Vec(int), max_entries: int) -> Vf
     } else if !vft_verify_csum(s, st.pos) {
         vft_fail(st, vfs_err_corrupt())
     } else {
+        // Typeflags: 'L'(76)=GNU longname, 'x'(120)/'g'(103)=PAX headers, '0'(48)/NUL=file, '5'(53)=dir.
         local tf = vft_get(s.data, s.offset + st.pos + 156, 0);
         local is_meta = tf == 76 || tf == 120 || tf == 103;
         local raw_sz = vft_size(s, st.pos + 124, 12);
@@ -246,6 +246,8 @@ local vft_step(s: VfsSlice, st: VfTarWalk, nt: Vec(int), max_entries: int) -> Vf
         }
     };
 
+/// Scans a TAR archive in `s` and opens `raw_target` as a zero-copy `VfsSlice`, rejecting
+/// checksum errors, duplicate normalized paths, directory hits (`vfs_err_not_a_file`), and entry overflow.
 vfs_tar_open_entry(s: VfsSlice, raw_target: Vec(int), max_entries: int) -> (int, VfsSlice) = {
     local nt = vfs_normalize_entry_path(raw_target);
     if s.closed { (vfs_err_closed(), s) }

@@ -1,6 +1,6 @@
-// Pure-Zed R7-03b Persistent Store WAL, Crash Recovery & Tombstone Compaction
-// (`zed/bootstrap_full/rt/persist_store.zed`).
-// Reconciles `crates/zed-rt/src/persist_store*`.
+// Persistent-store WAL replay, crash recovery & tombstone compaction
+// (`zed/bootstrap_full/rt/persist_store.zed`, `PortCaps = []`).
+// Matches `crates/zed-rt/src/persist_store*` with fail-closed PK and opcode checks.
 
 local ps7_g(a: [int], i: int, dflt: int) -> int = a[i] else #outOfBounds -> dflt;
 
@@ -46,10 +46,9 @@ local ps7_compact_live(ks: [int], vs: [int], al: [int]) -> ([int], [int], [int])
     (lp.nks, lp.nvs, lp.nal)
 };
 
-// Replays a WAL stream enforcing primary-key uniqueness on Insert, atomic skip
-// of uncommitted frames, physical tombstone compaction on CheckpointCompact,
-// and fail-closed rejection of unknown operations.
-// Error codes: 0=OK, 1=duplicate live PK, 2=delete missing key, 3=invalid key, 4=unknown op.
+/// Replays a WAL stream, enforcing primary-key uniqueness on Insert, skipping uncommitted
+/// frames, compacting tombstones on CheckpointCompact, and rejecting unknown opcodes.
+/// Error codes: `0=OK`, `1=duplicate live PK`, `2=delete missing key`, `3=invalid key`, `4=unknown op`.
 ps7_replay_wal(frames: [Ps7WalFrame]) -> Ps7StoreState = {
     local dflt = Ps7WalFrame(tx_id: 0, op: 0, key: -1, val: 0, committed: false);
     local lp = loop i {

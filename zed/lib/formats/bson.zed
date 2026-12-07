@@ -1,5 +1,5 @@
-// Pure-Zed BSON 1.1 binary document encoder and depth/size-capped iterative
-// validator & decoder covering all 17 element types (`R9-02c/data-formats`).
+// Pure-Zed BSON 1.1 binary document encoder and iterative depth/size-capped validator covering
+// all 17 element types (`zed/lib/formats/bson.zed`, `PortCaps = []`). Pure, zero recursion.
 //
 // Supported BSON 1.1 types:
 //   0x01 double (8B), 0x02 string (i32 len + bytes + 0x00), 0x03 document,
@@ -115,6 +115,7 @@ local bs_push_key_raw(out: [int], tag: int, key: [int]) -> [int] =
 
 // --- 1. BSON 1.1 Element & Document Encoders ---
 
+/// Wraps an encoded element body with its 4-byte LE total size (`body + 5`) and trailing `0x00` EOO.
 bson_finish_doc(body: [int]) -> [int] {
     local total = body.len() + 5;
     bs_append(bs_push_le32(bs_empty(), total), body).push(0)
@@ -176,6 +177,7 @@ local bs_find_nul(buf: [int], start: int, end_pos: int) -> int {
     lp.p
 }
 
+// Validates one BSON element at `pos`; `err`: `1=truncated, 2=bad type, 3=bad len, 4=bad bool, 5=depth`.
 local bs_step_elem(
     buf: [int], pos: int, cur_end: int, end_stack: [int], sp: int,
     elems: int, docs: int, peak: int, hash: int, max_depth: int,
@@ -250,6 +252,7 @@ local bs_step_elem(
     }
 }
 
+/// Iteratively validates BSON 1.1 within `max_depth` and `max_doc_bytes` (O(N), zero recursion).
 bson_validate_doc(
     buf: [int], max_depth: int, max_doc_bytes: int,
 ) -> BsonStats | #bsonTruncated | #bsonInvalidType | #bsonBadLength | #bsonBadBool | #bsonDepthExceeded | #bsonTrailingBytes {

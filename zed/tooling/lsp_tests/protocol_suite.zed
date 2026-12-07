@@ -1,7 +1,8 @@
-// Self-hosted R9-01a LSP protocol lifecycle, incremental dirty-cone, and feature
-// handler test suite in pure Zed (`zed/tooling/lsp_tests/protocol_suite.zed`).
-// Assembles directly on top of `zed/tooling/lsp_core*` and `zed/tooling/lsp_handlers*`.
+// LSP protocol lifecycle, incremental dirty-cone, and feature handler test suite
+// (`zed/tooling/lsp_tests/protocol_suite.zed`, `PortCaps = []`).
+// Composes on top of `zed/tooling/lsp_core*` and `zed/tooling/lsp_handlers*`.
 
+/// Verifies LSP framing, manifest pins, body/interface dirty cones, hot patching, and shutdown.
 lspt_verify_lsp_lifecycle_and_dirty_cone() -> (bool, int, int, int, int) = {
     // Frame parser checks: valid Content-Length frame + fail-closed malformed frame (-32700).
     local ok_frame = lsp_parse_frame_header(Bytes(
@@ -12,7 +13,7 @@ lspt_verify_lsp_lifecycle_and_dirty_cone() -> (bool, int, int, int, int) = {
     local frame_ok = ok_frame.ok && ok_frame.declared_len == 2 && ok_frame.body_start == 21
         && !bad_frame.ok && bad_frame.err == jsonrpc_parse_error();
 
-    // Server lifecycle: pre-init refusal (-32002), manifest mismatch (-32010), valid init, double-init (-32600).
+    // Server lifecycle: pre-init (-32002), manifest mismatch (-32010), init, double-init (-32600).
     local s0 = lsp_server_new(1, 0, 0, 16);
     local pre_open = lsp_handle_did_open(s0, 0, 1, 100, 101, 0, 0);
     local ver_bad = lsp_handle_initialize(s0, 2, 0, 0);
@@ -81,6 +82,7 @@ lspt_verify_lsp_lifecycle_and_dirty_cone() -> (bool, int, int, int, int) = {
     (all_ok, ed_body.evaluated, ed_iface.evaluated, pub_ok.error_count, dag0.node_count)
 };
 
+/// Verifies alpha-invariant hashing, hover, go-to-definition, inlay hints, and semantic tokens.
 lspt_verify_lsp_features_and_alpha_noop() -> (bool, int, int, int) = {
     // Comment/alpha-only edit preserves alpha-equivalent expression hash bit-for-bit.
     local alpha_a = sq_alpha_hash_expr(

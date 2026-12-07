@@ -1,6 +1,6 @@
-// Self-hosted pure-Zed container-agnostic Perceus VFS Stored ZIP view &
-// nested `!/` chain resolver (composing with `vfs/slice.zed` & `vfs/tar_view.zed`),
-// matching `crates/zed-rt/src/vfs/{container,zip_parse,zip_view}.rs`.
+// Container-agnostic Perceus VFS stored-ZIP view & nested `!/` chain resolver
+// (`zed/bootstrap_full/rt/vfs.zed`, `PortCaps = []`; composes `vfs/slice.zed` & `vfs/tar_view.zed`).
+// Matches `crates/zed-rt/src/vfs/{container,zip_parse,zip_view}.rs` with ZIP64 and strict path checks.
 
 local vf_get(v: Vec(int), i: int, fb: int) -> int =
     if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
@@ -60,6 +60,7 @@ local vf_zip_z64_extra(s: VfsSlice, ex_s: int, ex_e: int, u0: int, c0: int, o0: 
 local vf_zip_locate_eocd(s: VfsSlice) -> (int, int, int, int, int) =
     if s.len < 22 { (vfs_err_truncated(), 0, 0, 0, 0) }
     else {
+        // Scan back <= 64 KiB + 22B for EOCD (`0x06054B50`) and optional ZIP64 locator (`0x07064B50`).
         local min_s = if s.len > 65557 { s.len - 65557 } else { 0 };
         local eocd = loop {
             initial p = s.len - 22; initial found = -1;
@@ -111,6 +112,8 @@ local vf_zip_open_match(s: VfsSlice, is_dir: bool, gp_cd: int, meth: int, z64: (
         }
     };
 
+/// Opens a stored (method 0) ZIP entry as a zero-copy `VfsSlice`, validating EOCD/ZIP64,
+/// duplicate normalized paths, entry budget, encryption bits, and local file header bounds.
 vfs_zip_open_stored_entry(s: VfsSlice, raw_target: Vec(int), max_entries: int) -> (int, VfsSlice) = {
     local nt = vfs_normalize_entry_path(raw_target);
     if s.closed { (vfs_err_closed(), s) }
@@ -187,6 +190,8 @@ vfs_zip_open_stored_entry(s: VfsSlice, raw_target: Vec(int), max_entries: int) -
 
 // --- 2. Iterative Zero-Copy Nested `!/` Chain Resolver ---
 
+/// Resolves a nested `!/` container path across stored ZIP and TAR slices with zero-copy subslicing
+/// at every hop, enforcing `max_depth` and `max_entries` fail-closed.
 vfs_resolve_nested_stored(root: VfsSlice, chain_spec: Vec(int), max_depth: int, max_entries: int) -> VfsMountRes = {
     local sp = vfs_split_chain(chain_spec);
     if sp[0] != 0 {

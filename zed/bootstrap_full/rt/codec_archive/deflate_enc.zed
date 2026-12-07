@@ -1,5 +1,5 @@
-// Self-hosted pure-Zed canonical RFC 1951 DEFLATE (fixed Huffman) & RFC 1952
-// gzip encoder, matching `crates/zed-rt/src/codec_archive/{deflate_enc,gzip}.rs`.
+// Canonical RFC 1951 DEFLATE (fixed Huffman) & RFC 1952 gzip encoder
+// (`zed/bootstrap_full/rt/codec_archive/deflate_enc.zed`, `PortCaps = []`). Pure, zero I/O.
 
 struct ArcCdBw { out: Vec(int), buf: int, cnt: int }
 
@@ -55,6 +55,7 @@ local de_bw_fixed_lit(bw: ArcCdBw, sym: int) -> ArcCdBw =
     else if sym <= 279 { de_bw_write(bw, de_rev_bits(sym - 256, 7), 7) }
     else { de_bw_write(bw, de_rev_bits(192 + (sym - 280), 8), 8) };
 
+/// Encodes `raw` as a single final RFC 1951 fixed-Huffman DEFLATE block (`BFINAL=1, BTYPE=1`).
 arc_cd_deflate_raw(raw: Vec(int)) -> Vec(int) = {
     local bw0 = de_bw_write(de_bw_write(ArcCdBw(out: [], buf: 0, cnt: 0), 1, 1), 1, 2);
     local bw1 = loop i {
@@ -66,6 +67,7 @@ arc_cd_deflate_raw(raw: Vec(int)) -> Vec(int) = {
     if bw2.cnt > 0 { bw2.out.push(bitAnd(bw2.buf, 255)) } else { bw2.out }
 };
 
+/// Wraps `raw` in a canonical RFC 1952 gzip member (10-B header + DEFLATE + LE CRC-32 & ISIZE).
 arc_cd_gzip_encode(raw: Vec(int)) -> Vec(int) = {
     local defl = arc_cd_deflate_raw(raw);
     local crc = de_crc32(raw);

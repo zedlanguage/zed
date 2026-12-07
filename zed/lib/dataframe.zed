@@ -1,7 +1,6 @@
-// Unified Pandas-Style DataFrame Public Facade (`R9-02c/dataframe`):
-// Canonical dtype/join/agg/codec catalog, O(C) pipeline contract validation,
-// exact IEEE-754 decimal-to-f64 parser (Clinger fast path + BigInt RNE slow path),
-// and schema-key-bound JSON5/NDJSON `df_read_json`/`df_read_ndjson` + canonical RFC 8259 writers.
+// DataFrame public facade (`zed/lib/dataframe.zed`, `PortCaps = []`): canonical dtype/join/agg/codec
+// catalog, O(C) pipeline validator, exact IEEE-754 decimal-to-f64 parser (Clinger + BigInt RNE),
+// and schema-key-bound JSON5/NDJSON readers & canonical RFC 8259 writers.
 
 DF_DTYPE_INT64() -> int = 0; DF_DTYPE_FLOAT64() -> int = 1; DF_DTYPE_BOOL() -> int = 2;
 DF_DTYPE_STR() -> int = 3; DF_DTYPE_BYTES() -> int = 4; DF_DTYPE_TIMESTAMP() -> int = 5;
@@ -111,6 +110,7 @@ df_dtype_info(dt: int) -> DfCatalogEntry =
     if dt >= 0 && dt <= 5 { DfCatalogEntry(dtype_id: dt, width_bytes: if dt == 2 { 1 } else { 8 }, numeric: dt == 0 || dt == 1, nullable: true) }
     else { DfCatalogEntry(dtype_id: -1, width_bytes: 0, numeric: false, nullable: false) };
 
+/// Validates pipeline schema/column lengths/unique names in O(C); `status`: `0=ok, -1=args, -2=schema`.
 df_validate_pipeline(
     col_names: Vec(int), col_dtypes: Vec(int), col_lens: Vec(int),
     join_mode: int, window_size: int, wire_fmt: int,
@@ -331,7 +331,7 @@ local df_schema_insert(sc: DfSchema, key: Vec(int)) -> DfSchema {
     DfSchema(kbuf: nb, koffs: sc.koffs.push(off), klens: sc.klens.push(key.len), next: sc.next.push(head), heads: sc.heads.set(hk, id))
 }
 
-// Parses one `{ k: v, ... }` object binding keys by exact name (Row 0 defines schema; later rows reorder/reject mismatch).
+// Parses `{ k: v, ... }` binding keys by name (row 0 fixes schema; later rows reorder/fail-closed).
 local df_parse_obj_row(
     bs: Vec(int), lo: int, hi: int, exp_cols: int, is_first: bool, sc0: DfSchema, fv0: Vec(f64), val0: Vec(int),
 ) -> DfRowOut {
@@ -379,6 +379,7 @@ local df_parse_obj_row(
     }
 }
 
+/// Parses a JSON5 array of flat objects into row-major `(fv, valid)`; `status`: `0=ok, -1=syntax, -2=schema`.
 df_read_json(raw_bytes: Vec(int), exp_cols: int) -> DfJsonTable {
     if raw_bytes.len == 0 || exp_cols <= 0 { DfJsonTable(status: -1, n_rows: 0, n_cols: 0, fv: [], valid: []) }
     else {
@@ -448,6 +449,7 @@ df_write_ndjson_i(n_rows: int, n_cols: int, vals: Vec(int), valid: Vec(int)) -> 
     }
 }
 
+/// Parses NDJSON5 objects into row-major `(fv, valid)`; `status`: `0=ok, -1=syntax, -2=schema`.
 df_read_ndjson(raw_bytes: Vec(int), exp_cols: int) -> DfJsonTable {
     if raw_bytes.len == 0 || exp_cols <= 0 { DfJsonTable(status: -1, n_rows: 0, n_cols: 0, fv: [], valid: []) }
     else {

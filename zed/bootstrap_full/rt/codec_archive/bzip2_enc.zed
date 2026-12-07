@@ -1,9 +1,6 @@
-// Self-hosted pure-Zed canonical `bzip2` (`BZh9`) encoder
-//, wire-compatible with
-// `crates/zed-rt/src/codec_archive/bzip2_enc.rs` and `bzip2.zed`.
-//
-// Uses deterministic RLE1, prefix-doubling cyclic BWT, MTF + RUNA/RUNB,
-// complete canonical Huffman codes (Kraft sum = 1), and MSB-first CRC-32.
+// Canonical `bzip2` (`BZh9`) encoder (`zed/bootstrap_full/rt/codec_archive/bzip2_enc.zed`,
+// `PortCaps = []`), wire-compatible with `bzip2.zed`: RLE1, prefix-doubling cyclic BWT, MTF +
+// RUNA/RUNB, complete canonical Huffman codes (Kraft sum = 1), and MSB-first CRC-32.
 
 struct ArcBzeBw { out: Vec(int), buf: int, bits: int }
 
@@ -86,6 +83,7 @@ local bze_rle1_enc(raw: Vec(int)) -> Vec(int) =
 local bze_wrap(x: int, n: int) -> int =
     (x mod n) else #divByZero -> 0;
 
+// Prefix-doubling cyclic BWT via counting-sort passes; returns `(last_col, orig_ptr)`.
 local bze_bwt_fwd(blk: Vec(int)) -> (Vec(int), int) =
     if blk.len <= 1 { (blk, 0) }
     else {
@@ -187,6 +185,7 @@ local bze_write_block(bw0: ArcBzeBw, raw: Vec(int)) -> (ArcBzeBw, int) = {
     (bw5, bcrc)
 };
 
+/// Encodes `raw` into a canonical `BZh9` stream (4 KiB blocks + rotated combined CRC-32 trailer).
 arc_bze_encode(raw: Vec(int)) -> Vec(int) = {
     local bw0 = ArcBzeBw(out: [66, 90, 104, 57], buf: 0, bits: 0);
     local st = if raw.len == 0 {

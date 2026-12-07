@@ -1,14 +1,7 @@
-// Self-hosted pure-Zed Git 3-way semantic `zedc merge-driver` engine
-// (`zed/tooling/tooling_tests/merge_driver.zed`, `design/06-01 §1.1, §1.5`).
-//
-// Performs O(N log N) declaration-level 3-way structural merges keyed by
-// canonical `(decl_id, sig_hash, alpha_zir_hash, canon_text_hash)`:
-// - Resolves non-overlapping edits, comment/formatting/local-rename noise,
-//   convergent semantic edits, and clean additions/deletions commutatively;
-// - Fails closed (`exit_code = 1`, `#mergeConflict`) with explicit
-//   `MergeConflictHunk` records on true `mod-mod`, `del-mod`, and `add-add`
-//   semantic conflicts (zero silent overwrites);
-// - Provides a tail-recursive zero-allocation O(1) flat clean-merge lookup table.
+// `zed/tooling/tooling_tests/merge_driver.zed` — Pure-Zed Git 3-way semantic `merge-driver` engine.
+// Runs O(N log N) declaration-level merges keyed by `(decl_id, sig_hash, alpha_zir_hash)`, resolves
+// formatting/rename noise commutatively, fails closed on true conflicts (`exit_code = 1`), and
+// exposes an O(1) zero-allocation clean-merge lookup table. Pure (`PortCaps = []`).
 
 md_exit_clean() -> int = 0;
 md_exit_conflict() -> int = 1;
@@ -258,6 +251,8 @@ local md_resolve_one(
         md_conf_dec(id, md_conflict_add_add(), -1, o.sig_hash, t.sig_hash, -1, o.alpha_zir_hash, t.alpha_zir_hash)
     };
 
+/// Performs a commutative 3-way semantic merge of `base`, `ours`, and `theirs` in O(N log N).
+/// Returns exit code `0` (clean), `1` (semantic conflict hunks), or `2` (invalid/duplicate input).
 md_merge_units(base: [MergeItem], ours: [MergeItem], theirs: [MergeItem]) -> MergeResult = {
     local bi = md_index_unit(base);
     local oi = md_index_unit(ours);
@@ -332,6 +327,7 @@ local md_int_str(n: int) -> Utf8String =
         if neg { "-" ++ s } else { s }
     };
 
+/// Serializes a `MergeResult` to a `zed.merge_driver.v1` RFC-8259 JSON summary report.
 md_result_to_json(res: MergeResult) -> Utf8String = {
     local conf_js = loop {
         initial i = 0;
@@ -416,6 +412,8 @@ local md_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) ->
     (st.ks, st.vs)
 };
 
+/// Builds a power-of-two open-addressed clean-merge lookup table `(keys, vals, mask)` with
+/// `count` synthetic entries for O(1) zero-allocation probe benchmarks.
 md_clean_table_build(cap_pow2: int, count: int) -> ([int], [int], int) = {
     local cap = loop {
         initial p = 2; while p < cap_pow2; p' = p * 2;
@@ -440,6 +438,8 @@ local md_probe_o1_step(keys: [int], vals: [int], mask: int, target: int, slot: i
         else { md_probe_o1_step(keys, vals, mask, target, bitAnd(slot + 1, mask), steps + 1) }
     };
 
+/// Performs an O(1) tail-recursive zero-allocation probe for `merge_id` in `(keys, vals, mask)`.
+/// Returns the stored outcome code, `-1` on miss, or `-2` when the table geometry is invalid.
 md_clean_table_lookup_o1(keys: [int], vals: [int], mask: int, merge_id: int) -> int =
     if mask < 1 || bitAnd(mask + 1, mask) != 0 || keys.len != mask + 1 || vals.len != mask + 1 {
         -2
@@ -475,7 +475,8 @@ md_merge_self_check() -> (bool, int, int, int, int, int) = {
     local r_clean = md_merge_units([b0, b1, b2, b3], [o1, b1, b3, o_add], [b0, t2, b2, t3_noise, t_add]);
     local r_comm = md_merge_units([b0, b1, b2, b3], [b0, t2, b2, t3_noise, t_add], [o1, b1, b3, o_add]);
     local r_conv = md_merge_units([b1], [o2_conv], [t2]);
-    // Conflict & invalid suite: mod-mod (decl 1), del-mod (decl 2), add-add (decl 9), dup decl, negative decl, bad table lookup.
+    // Conflict & invalid cases: mod-mod (decl 1), del-mod (decl 2), add-add (decl 9),
+    // duplicate decl, negative decl, and malformed clean-table lookup.
     local t1_div = MergeItem(decl_id: 1, order_rank: 0, sig_hash: 10, alpha_zir_hash: 199, canon_text_hash: 1998, body_id: 19);
     local o9 = MergeItem(
         decl_id: 9, order_rank: 5, sig_hash: 90, alpha_zir_hash: 901, canon_text_hash: 9001, body_id: 91,

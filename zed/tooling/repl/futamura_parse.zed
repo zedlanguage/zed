@@ -1,14 +1,7 @@
-// Inverse-Futamura REPL command parser and canonical alpha-invariant source
-// front-end (`R9-00b/repl-futamura`).
-//
-// Provides:
-// - Structured command parsing for `:mode auto|interp|jit`, `:zir <expr_or_fn>`,
-//   `:eval-zir <slot_or_hash>`, `:compile-zir <slot_or_hash>`, `:parity <expr>`,
-//   `:redef <slot> <body_or_sig>`, `:undo`, and plain expressions (accepting `-`
-//   in hyphenated command words).
-// - Comment/whitespace-insensitive, De Bruijn alpha-invariant source-to-ZIR
-//   lowering emitting flat SSA ops (`0..=12`), `TraceOrderCert` edges/ranks,
-//   canonical `alpha_hash` and `sig_hash`, and `#secret` access detection.
+// Inverse-Futamura REPL command parser and alpha-invariant source-to-ZIR frontend
+// (`zed/tooling/repl/futamura_parse.zed`, `PortCaps = []`). Parses `:mode`, `:zir`, `:eval-zir`,
+// `:compile-zir`, `:parity`, `:redef`, `:undo`, and lowers comments/whitespace-stripped expressions
+// to flat SSA ZIR ops (`0..=12`), `TraceOrderCert` edges/ranks, and canonical `alpha_hash`/`sig_hash`.
 
 fparse_cmd_cell() -> int = 0;
 fparse_cmd_undo() -> int = 6;
@@ -158,6 +151,7 @@ local fp_parse_nonneg(src: Bytes, s: int, e: int) -> int =
 
 // --- 1. Inverse-Futamura REPL Command Parser ---
 
+/// Parses one inverse-Futamura colon command line (or plain expression cell); rejects NUL bytes.
 fparse_command(
     line: Bytes,
 ) -> FparseCommand | #invalidScript | #unknownCommand | #missingArg | #invalidMode | #invalidArg {
@@ -476,9 +470,11 @@ local fp_compile_range_body(inp: FparseRangeIn) -> FparseZirPacket | #invalidZir
     }
 }
 
+/// Compiles `src[start_p..end_p)` into an alpha-invariant flat SSA `FparseZirPacket` or `#invalidZir`.
 fparse_compile_source_range(src: Bytes, start_p: int, end_p: int, required_caps: int, taint_level: int, cryptosafe: bool) -> FparseZirPacket | #invalidZir =
     fp_compile_range_body(FparseRangeIn(src: src, start_p: start_p, end_p: end_p, required_caps: required_caps, taint_level: taint_level, cryptosafe: cryptosafe));
 
+/// Compiles the full `src` buffer into an alpha-invariant `FparseZirPacket` or `#invalidZir`.
 fparse_compile_source(
     src: Bytes,
     required_caps: int,

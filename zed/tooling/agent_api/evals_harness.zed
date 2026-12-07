@@ -1,6 +1,6 @@
-// Self-hosted R9-01a zero-shot `zed-evals` learnability harness across the 31-program
-// falsification corpus in pure Zed. Produces deterministic basis-point scorecards and
-// RFC-8259 JSON reports with fail-closed validation on malformed/duplicate task records.
+// Zero-shot `zed-evals` learnability harness across the 31-program falsification corpus
+// (`zed/tooling/agent_api/evals_harness.zed`, `PortCaps = []`). Computes deterministic basis-point
+// scorecards and RFC-8259 JSON reports, failing closed on duplicate or inconsistent task records.
 
 evals_corpus_size() -> int = 31;
 evals_ok() -> int = 0;
@@ -47,7 +47,7 @@ evals_mix(a: int, b: int) -> int = {
     abs(bitXor(m, shr(abs(m), 13))) mod 1000000007
 };
 
-// Canonical 31-program falsification corpus registry (design/06-03 section 3.3).
+/// Returns difficulty tier `1..=7` for corpus task `1..=31` (`design/06-03` §3.3), or `-1` if OOB.
 evals_corpus_task_tier(task_id: int) -> int =
     if task_id < 1 || task_id > 31 { -1 }
     else if task_id <= 5 { 1 }
@@ -79,6 +79,8 @@ evals_seen_get(xs: [int], i: int) -> int =
 evals_seen_set(xs: [int], i: int, v: int) -> [int] =
     if i < 0 || i >= xs.len { xs } else { xs.set(i, v) else #outOfBounds -> xs };
 
+/// Aggregates task outcomes into basis-point `pass_at_1_bps` and `repair_conv_bps` over 31 tasks.
+/// Rejects bad/duplicate IDs, invalid repair rounds, and broken stage ordering (`checked => parsed`).
 evals_score_corpus(outcomes: [EvalTaskOutcome], max_repair_rounds: int) -> EvalScorecard =
     if max_repair_rounds < 0 || outcomes.len == 0 {
         EvalScorecard(ok: false, err: evals_err_bad_rounds(), total_tasks: 0, parse_pass: 0, check_pass: 0, oracle_pass: 0, repair_converged: 0, pass_at_1_bps: 0, repair_conv_bps: 0, digest: 0)
@@ -153,6 +155,7 @@ evals_build_31_corpus_run(first_try_count: int) -> [EvalTaskOutcome] = {
     lp.out
 };
 
+/// Serializes an `EvalScorecard` into a canonical RFC-8259 JSON object string.
 evals_scorecard_json(sc: EvalScorecard) -> Utf8String =
     "{\"schema_version\":1,\"corpus_size\":31,\"ok\":" ++ (if sc.ok { "true" } else { "false" })
         ++ ",\"total_tasks\":" ++ evals_int_str(sc.total_tasks)

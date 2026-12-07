@@ -1,11 +1,6 @@
-// Pure-Zed Generation-Checked O(1) Handle Slot Table
-// (`zed/bootstrap_full/rt/retained_port/handle_table.zed`).
-//
-// Exact port of `crates/zed-rt/src/retained_port/handle_table.rs` (`SlotTableCore`):
-// - Tracks per-slot 32-bit `gens`, `occupied` bit, LIFO `free` stack, and `live` count
-// - Packs `(generation << 32) | index` identically to `pack_handle` / `unpack_handle`
-// - Fails closed with `UnknownHandle` (`-1`) on `gen == 0`, OOB, or future/unallocated
-//   generations, and `HandleAlreadyReleased` (`-2`) when `slot_gen > req_gen`.
+// Generation-checked O(1) handle slot table (`zed/bootstrap_full/rt/retained_port/handle_table.zed`,
+// `PortCaps = []`; ports `crates/zed-rt/src/retained_port/handle_table.rs`). Packs `(gen << 32) | idx`
+// and distinguishes stale (`-2`) from unknown/zero/future (`-1`) handle IDs.
 
 struct RportHandleTable {
     gens: Vec(int),
@@ -44,12 +39,14 @@ rport_ht_err_overflow() -> int = -3;
 
 rport_ht_new() -> RportHandleTable = RportHandleTable(gens: [], occupied: [], free: [], live: 0);
 
+/// Packs 32-bit generation and slot index into `(gen << 32) | idx`; `gen == 0` is reserved as invalid.
 rport_ht_pack(gen: int, idx: int) -> int =
     bitOr(shl(bitAnd(gen, 4294967295), 32), bitAnd(idx, 4294967295));
 
 rport_ht_unpack_gen(id: int) -> int = bitAnd(shr(id, 32), 4294967295);
 rport_ht_unpack_idx(id: int) -> int = bitAnd(id, 4294967295);
 
+/// Allocates a handle in O(1), reusing the LIFO free stack when non-empty; returns `status=-3` on overflow.
 rport_ht_alloc(t: RportHandleTable) -> RportHtAlloc =
     if t.free.len > 0 {
         local slot_idx = rpht_gi(t.free, t.free.len - 1, 0);
@@ -72,6 +69,7 @@ rport_ht_alloc(t: RportHandleTable) -> RportHtAlloc =
         RportHtAlloc(table: nt, slot_idx: idx, handle_id: rport_ht_pack(1, idx), reused: 0, status: 0)
     };
 
+/// Validates `id` against slot occupancy and generation: `0=live`, `-2=stale/released`, `-1=unknown`.
 rport_ht_check_live(t: RportHandleTable, id: int) -> RportHtCheck = {
     local req_gen = rport_ht_unpack_gen(id);
     local idx = rport_ht_unpack_idx(id);
@@ -90,6 +88,7 @@ rport_ht_check_live(t: RportHandleTable, id: int) -> RportHtCheck = {
     }
 };
 
+/// Releases a live handle, advancing its 32-bit generation (skipping 0 on wrap) and pushing onto `free`.
 rport_ht_release(t: RportHandleTable, id: int) -> RportHtRel = {
     local chk = rport_ht_check_live(t, id);
     if chk.status != 0 {

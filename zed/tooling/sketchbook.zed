@@ -1,16 +1,12 @@
-// Self-hosted R9-01b unified Sketchbook IDE facade in pure Zed.
-//
-// Independently compilable and cleanly composable with:
-// - `zed/tooling/sketchbook/notebook.zed`
-// - `zed/tooling/sketchbook/dag_margin.zed`
-// - `zed/tooling/sketchbook/live_doc.zed`
-// - `zed/tooling/sketchbook/vscode_proto.zed`
+// Unified Sketchbook IDE facade (`zed/tooling/sketchbook.zed`, `PortCaps = []`).
+// Composes `sketchbook/{notebook,dag_margin,live_doc,vscode_proto}.zed` with shared profile
+// budgets, stratum labels, watch-probe detection, and IDE status JSON helpers.
 
 sketch_schema_version() -> int = 1;
 sketch_notification_count() -> int = 4;
 sketch_profile_count() -> int = 4;
 
-// Built-in named ReactivityProfile IDs matching `design/05-compilation-and-runtime/07-reactivity-and-staging-theory.md`.
+// Built-in named ReactivityProfile IDs (`07-reactivity-and-staging-theory.md`).
 sketch_profile_tiny() -> int = 1;
 sketch_profile_balanced() -> int = 2;
 sketch_profile_throughput() -> int = 3;
@@ -62,8 +58,8 @@ sketch_nat_str(n: int, acc: Utf8String) -> Utf8String =
 sketch_int_str(n: int) -> Utf8String =
     if n < 0 { "-" ++ sketch_nat_str(-n, "") } else { sketch_nat_str(n, "") };
 
-// Tool-only pure watch probe comment detector (`//> <expr>` after leading spaces/tabs).
-// Returns the starting byte offset of `<expr>`, or `-1` if the line is not a watch probe.
+/// Tool-only pure watch-probe detector (`//> <expr>` after leading spaces/tabs).
+/// Returns the starting byte offset of `<expr>`, or `-1` if the line is not a watch probe.
 sketch_watch_probe_expr_offset(line: Bytes) -> int = {
     local lp = loop {
         initial i = 0;
@@ -87,6 +83,7 @@ sketch_watch_probe_expr_offset(line: Bytes) -> int = {
     }
 };
 
+/// Formats a deterministic RFC-8259 Sketchbook IDE status JSON envelope.
 sketch_ide_status_json(profile_id: int, cell_count: int, cutoff_count: int, digest: int) -> Utf8String =
     "{\"schema_version\":" ++ sketch_int_str(sketch_schema_version())
         ++ ",\"profile\":\"" ++ sketch_profile_name(profile_id)

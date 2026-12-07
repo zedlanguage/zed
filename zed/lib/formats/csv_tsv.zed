@@ -1,5 +1,5 @@
-// Pure-Zed RFC-4180 CSV + 3-mode TSV (`#ianaStrict`, `#ianaEscaped`, `#quotedRfc4180`),
-// auto-delimiter detection, and header schema binding (`R9-02c/data-formats`).
+// RFC-4180 CSV + 3-mode TSV (`#ianaStrict`, `#ianaEscaped`, `#quotedRfc4180`), auto-delimiter
+// detection, and header schema binding (`zed/lib/formats/csv_tsv.zed`, `PortCaps = []`). Pure.
 
 // Mode codes: 0 = IanaStrict TSV, 1 = IanaEscaped TSV, 2 = QuotedRfc4180 (TSV or CSV)
 csvt_mode_iana_strict() -> int = 0;
@@ -71,6 +71,7 @@ local ct_bom_offset(buf: [int]) -> int =
 
 // --- 1. Auto-Delimiter Sniffer (Tab / Comma / Semicolon / Pipe, quote-aware) ---
 
+/// Quote-aware first-line delimiter sniffer over `\t`, `,`, `;`, `|` (defaults to `,` if none seen).
 csvt_detect_delimiter(buf: [int]) -> int {
     local n = buf.len();
     local st = loop {
@@ -153,6 +154,7 @@ local ct_push_field(out: [int], data: [int], off: int, len: int, mode: int, sep:
     }
 }
 
+/// Encodes `tbl` in mode 0/1 (`sep == 9` required; mode 0 fails closed with `#tsvForbiddenChar`) or mode 2.
 csvt_encode_table(
     tbl: CsvtTable, mode: int, sep: int, crlf: bool,
 ) -> [int] | #tsvForbiddenChar | #invalidConfig {
@@ -307,6 +309,7 @@ local ct_decode_quoted(buf: [int], sep: int) -> CsvtTable | #malformedCsv {
     }
 }
 
+/// Decodes BOM-stripped CSV/TSV bytes under mode 0 (strict TSV), 1 (escaped TSV), or 2 (RFC-4180 quoted).
 csvt_decode_table(buf: [int], mode: int, sep: int) -> CsvtTable | #tsvInvalidEscape | #malformedCsv | #invalidConfig {
     if mode == 0 && sep == 9 { ct_decode_linear(buf, false) }
     else if mode == 1 && sep == 9 { ct_decode_linear(buf, true) }
@@ -316,6 +319,7 @@ csvt_decode_table(buf: [int], mode: int, sep: int) -> CsvtTable | #tsvInvalidEsc
 
 // --- 4. Header Schema Binding ---
 
+/// Decodes and verifies uniform row arity == `expected_cols` (`#headerMismatch`), hashing header fields.
 csvt_bind_header(
     buf: [int], mode: int, sep: int, expected_cols: int,
 ) -> CsvtHeaderBound | #tsvInvalidEscape | #malformedCsv | #invalidConfig | #headerMismatch {

@@ -1,8 +1,6 @@
-// Self-hosted R9-01a Adapton dirty-cone CompileDag engine in pure Zed.
-// Provides O(V + E) structural validation, O(c log c + c log_32 N) glitch-free
-// topological dirty-cone propagation with Adapton early cutoff, per-domain-layer
-// isolation masks, deterministic refcounted zero-threshold memo eviction, and
-// O(1) zero-allocation dirty-flag / unit-slot lookups.
+// Adapton dirty-cone CompileDag engine (`zed/tooling/lsp_core/dag.zed`, `PortCaps = []`).
+// Provides O(V + E) acyclicity validation, O(c log c + c log_32 N) glitch-free min-heap propagation
+// with early cutoff and domain-layer isolation masks, refcounted memo eviction, and O(1) lookups.
 
 // --- Domain-layer bitmasks (design/06-01 section 1.5(4)) ---
 dom_types() -> int = 1;
@@ -84,6 +82,7 @@ dag_validate_nodes(dag: LspDag, u: int) -> int =
         }
     };
 
+/// Validates dimensions, CSR bounds, memo-refcount invariants, domain masks, and strict rank acyclicity.
 dag_validate(dag: LspDag) -> int =
     if dag.node_count < 0 || dag.edge_count < 0 || dag.epoch < 0
         || dag.ranks.len != dag.node_count
@@ -304,6 +303,8 @@ dag_propagate_wave(
     }
 };
 
+/// Applies a unit edit and propagates changes in rank-min-heap order across edges matching `dom_mask`,
+/// stopping early whenever a node's exported `iface_hash` is unchanged.
 dag_apply_edit(dag: LspDag, unit_id: int, new_body: int, new_iface: int, dom_mask: int) -> DagEditResult =
     if unit_id < 0 || unit_id >= dag.node_count {
         DagEditResult(ok: false, err: dag_err_oob_unit(), dag: dag, evaluated: 0, cutoffs: 0, cone_size: 0)
@@ -373,6 +374,7 @@ dag_apply_edit(dag: LspDag, unit_id: int, new_body: int, new_iface: int, dom_mas
     };
 
 // --- 4. Refcounted Zero-Threshold Memo Eviction & O(1) Zero-Alloc Lookups ---
+/// Increments `memo_refcount[unit_id]` and marks its memo entry live.
 dag_retain_unit(dag: LspDag, unit_id: int) -> DagRefResult =
     if unit_id < 0 || unit_id >= dag.node_count {
         DagRefResult(ok: false, err: dag_err_oob_unit(), dag: dag, evicted: false)
@@ -392,6 +394,7 @@ dag_retain_unit(dag: LspDag, unit_id: int) -> DagRefResult =
         DagRefResult(ok: true, err: dag_ok(), dag: d1, evicted: false)
     };
 
+/// Decrements `memo_refcount[unit_id]` and deterministically evicts its memo entry when reaching `0`.
 dag_release_unit(dag: LspDag, unit_id: int) -> DagRefResult =
     if unit_id < 0 || unit_id >= dag.node_count {
         DagRefResult(ok: false, err: dag_err_oob_unit(), dag: dag, evicted: false)
@@ -417,7 +420,7 @@ dag_release_unit(dag: LspDag, unit_id: int) -> DagRefResult =
         }
     };
 
-// O(1) zero-allocation lookup returning 1 if dirty in current epoch, 0 if clean, -1 if OOB.
+/// O(1) zero-allocation lookup returning `1` if dirty in current epoch, `0` if clean, `-1` if OOB.
 dag_lookup_dirty_flag(dag: LspDag, unit_id: int) -> int =
     if unit_id < 0 || unit_id >= dag.node_count {
         -1
@@ -431,6 +434,7 @@ dag_lookup_eval_count(dag: LspDag, unit_id: int) -> int =
     if unit_id < 0 || unit_id >= dag.node_count { -1 } else { dag_get(dag.eval_count, unit_id, 0) };
 
 // --- 5. O(N) Disjoint-Diamond Workspace Builder (N units = N/4 4-unit diamonds) ---
+/// Builds an `N`-unit workspace of `N/4` disjoint 4-unit diamonds in O(N) time for scaling benchmarks.
 dag_build_workspace_linear(n_units: int) -> LspDag = {
     local groups = if n_units < 4 { 1 } else { n_units div 4 };
     local total = groups * 4;

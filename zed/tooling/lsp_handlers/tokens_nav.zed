@@ -1,5 +1,6 @@
-// Self-hosted R9-01a LSP Go-To-Definition (`textDocument/definition`) and
-// Semantic Tokens (`textDocument/semanticTokens/full`) delta encoder & validator.
+// LSP go-to-definition (`textDocument/definition`) and LSP 3.17 semantic-token delta encoder
+// (`zed/tooling/lsp_handlers/tokens_nav.zed`, `PortCaps = []`). Provides O(log N) binary-search
+// definition resolution on sealed indices and strict non-overlapping token-stream verification.
 
 // --- Definition Target Kinds ---
 def_kind_local() -> int = 1;
@@ -109,7 +110,7 @@ local def_bsearch_tail(starts: Vec(int), ends: Vec(int), pos: int, lo: int, hi: 
         }
     };
 
-// Zero-allocation O(log N) scalar definition query for pinned hardware-PMU scaling (`val > 0` on hit).
+/// Zero-allocation O(log N) scalar definition query for pinned hardware-PMU scaling (`> 0` on hit).
 def_query_scalar(idx: DefIndex, pos: int) -> int =
     if pos < 0 || idx.ref_start.len == 0 || idx.ref_start.len != idx.ref_end.len {
         0
@@ -136,10 +137,11 @@ struct SealedDefIndex {
     idx: DefIndex,
 }
 
+/// Validates `idx` once in O(N) and returns a `SealedDefIndex` capability, or `#badIndex`.
 def_seal_index(idx: DefIndex) -> SealedDefIndex | #badIndex =
     if !def_validate_index(idx) { #badIndex } else { SealedDefIndex(_tag: DefSealToken(v: 1), idx: idx) };
 
-// O(log N) `textDocument/definition` resolver on a pre-validated `SealedDefIndex`.
+/// O(log N) `textDocument/definition` resolver on a pre-validated `SealedDefIndex`.
 lsp_handle_definition_sealed(s: SealedDefIndex, req_file: int, pos: int) -> DefLocation = {
     local idx = s.idx;
     if req_file != idx.file_id || pos < 0 {
@@ -176,7 +178,7 @@ lsp_handle_definition_sealed(s: SealedDefIndex, req_file: int, pos: int) -> DefL
     }
 };
 
-// Full `textDocument/definition` resolver (fail-closed `#unresolvedSymbol` on invalid/missing refs).
+/// Full `textDocument/definition` resolver (fail-closed `#unresolvedSymbol` on invalid/missing refs).
 lsp_handle_definition(idx: DefIndex, req_file: int, pos: int) -> DefLocation =
     if req_file != idx.file_id || pos < 0 {
         DefLocation(
@@ -192,8 +194,7 @@ lsp_handle_definition(idx: DefIndex, req_file: int, pos: int) -> DefLocation =
     };
 
 // --- 2. LSP 3.17 `textDocument/semanticTokens/full` Delta Encoder & Stream Verifier ---
-// Enforces strict non-overlapping document order (`line > prev_line || col >= prev_col + prev_len`)
-// and zero negative deltas.
+/// Encodes tokens as LSP 3.17 5-tuples `(deltaLine, deltaStart, len, kind, mod)`, rejecting overlap.
 lsp_encode_semantic_tokens(
     lines: Vec(int),
     cols: Vec(int),
@@ -247,8 +248,8 @@ lsp_encode_semantic_tokens(
     }
 };
 
-// Independent stream verifier: checks 5-tuple framing, non-negative deltas, valid kinds/mods,
-// and non-overlapping same-line tokens (`deltaLine == 0 => deltaStart >= prev_len`).
+/// Independent stream verifier: checks 5-tuple framing, non-negative deltas, valid kinds/mods,
+/// and non-overlapping same-line tokens (`deltaLine == 0 => deltaStart >= prev_len`).
 lsp_verify_semantic_token_stream(data: Vec(int)) -> bool =
     if (data.len mod 5) != 0 {
         false
@@ -273,7 +274,7 @@ lsp_verify_semantic_token_stream(data: Vec(int)) -> bool =
         }.ok
     };
 
-// Deterministic linear O(N) DefIndex builder for tests and pinned PMU scaling.
+/// Deterministic linear O(N) `DefIndex` builder for tests and pinned PMU scaling.
 def_build_synthetic_index(n: int) -> DefIndex = {
     local st = loop i {
         while i < n;

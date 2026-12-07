@@ -1,6 +1,6 @@
-// Deterministic ZEDRLOG1-compatible event-log timeline, official BLAKE3-256
-// content-addressed checkpoint hashing, and O(1) zero-allocation checkpoint seek
-// (`zed/tooling/live_debug/timeline.zed`).
+// Deterministic ZEDRLOG1 event-log codec, official BLAKE3-256 content-addressed checkpoint
+// hashing, and O(1) zero-allocation seek (`zed/tooling/live_debug/timeline.zed`, `PortCaps = []`).
+// Matches `crates/zed-rt/src/replay_codec.rs` and `zed_hash::Hasher::with_domain` bit-for-bit.
 
 tl_ok() -> int = 0;
 tl_err_invalid_tick() -> int = -1;
@@ -183,7 +183,7 @@ local tl_b3_parent_cv(left: [int], right: [int], is_root: bool) -> [int] = {
     tl_b3_compress(tl_b3_iv(), blk, 0, 64, if is_root { 12 } else { 4 })
 };
 
-// Computes exact official BLAKE3-256 (8 little-endian u32 words) over `bs`.
+/// Computes exact official BLAKE3-256 (8 little-endian u32 words) over `bs`.
 tl_blake3_words(bs: [int]) -> [int] =
     if bs.len <= 1024 {
         tl_b3_chunk_cv(bs, 0, bs.len, 0, true)
@@ -236,7 +236,7 @@ local tl_hex_nib(v: int) -> Utf8String = match bitAnd(v, 15) {
     8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
 };
 
-// Formats 8 BLAKE3 u32 words as canonical 64-character lowercase hex matching Digest::to_hex().
+/// Formats 8 BLAKE3 u32 words as canonical 64-character lowercase hex matching `Digest::to_hex()`.
 tl_blake3_hex(words: [int]) -> Utf8String = loop {
     initial i = 0;
     initial out = "";
@@ -251,7 +251,7 @@ tl_blake3_hex(words: [int]) -> Utf8String = loop {
     i' = i + 1;
 }.out;
 
-// Safe non-negative 60-bit digest limbs identical across arbitrary-precision kernel & i64 native.
+/// Safe non-negative 60-bit digest limbs identical across arbitrary-precision kernel & i64 native.
 tl_digest_lo60(words: [int]) -> int =
     bitOr(bitAnd(tl_get(words, 0, 0), 1073741823), shl(bitAnd(tl_get(words, 1, 0), 1073741823), 30));
 
@@ -433,7 +433,7 @@ tl_decode_zedrlog1(raw: [int]) -> TlDecodedLog = {
 
 // --- Domain-Separated BLAKE3-256 Checkpoint Hashing & O(1) Zero-Alloc Seek ---
 
-// Matches zed_hash::Hasher::with_domain("zed.live_debug.snap.v1") + 5 write_u64 calls bit-for-bit.
+/// Matches `zed_hash::Hasher::with_domain("zed.live_debug.snap.v1")` + 5 `write_u64` calls bit-for-bit.
 tl_snapshot_blake3(tick: int, unit_hash: int, state_val: int, out_val: int, port_val: int) -> [int] = {
     local hdr = [
         0, 22, 0, 0, 0, 0, 0, 0, 0,
@@ -446,7 +446,7 @@ tl_snapshot_blake3(tick: int, unit_hash: int, state_val: int, out_val: int, port
     tl_blake3_words(tl_push_u64_le(b4.push(5), port_val))
 };
 
-// Strictly O(1), zero heap allocations (`0 -> 0 B` ExpectZero) checkpoint lookup by tick.
+/// Strictly O(1), zero heap allocations (`ExpectZero`) checkpoint lookup by tick.
 tl_seek_checkpoint_o1(tl: TlTimeline, target_tick: int) -> int =
     if target_tick < 0 || target_tick >= tl.tick_count {
         tl_err_invalid_tick()
@@ -463,7 +463,7 @@ tl_step_forward_tick(tl: TlTimeline) -> int =
 tl_verify_port_match(recorded_val: int, observed_val: int) -> int =
     if recorded_val == observed_val { tl_ok() } else { tl_err_divergent_port() };
 
-// Builds a deterministic `n`-tick timeline fixture with BLAKE3 checkpoints.
+/// Builds a deterministic `n`-tick timeline fixture with BLAKE3 checkpoints.
 tl_build_fixture_timeline(n: int) -> TlTimeline = {
     local lp = loop {
         initial t = 0;

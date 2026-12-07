@@ -1,6 +1,5 @@
-// Ring-2 `@cryptosafe` constant-time primitives, memory wipe helpers,
-// FIPS 180-4 SHA-256, RFC 4231 HMAC-SHA256, and RFC 5869 HKDF-SHA256
-// (`R9-02c/ring2-crypto`, `design/04-04 §7`).
+// `@cryptosafe` constant-time primitives, memory wipe helpers, FIPS 180-4 SHA-256,
+// RFC 4231 HMAC-SHA256, and RFC 5869 HKDF-SHA256 (`zed/lib/crypto.zed`, `PortCaps = []`).
 
 // --- 1. `@cryptosafe` Constant-Time Primitives & Wipe Helpers ---
 
@@ -200,6 +199,7 @@ sha256_compress(st: [int], padded: [int], ktbl: [int], base: int) -> [int] {
     ]
 }
 
+/// Computes the 32-byte FIPS 180-4 SHA-256 digest of `msg`.
 @cryptosafe
 sha256_bytes(msg: [int]) -> [int] {
     local padded = sha256_pad(msg);
@@ -233,6 +233,7 @@ concat_bytes(a: [int], b: [int]) -> [int] {
     }
 }
 
+/// Computes the 32-byte RFC 4231 HMAC-SHA256 tag (pre-hashes keys longer than 64 bytes).
 @cryptosafe
 hmac_sha256(key: [int], msg: [int]) -> [int] {
     local k_norm = if key.len() > 64 { sha256_bytes(key) } else { key };
@@ -249,6 +250,7 @@ hmac_sha256(key: [int], msg: [int]) -> [int] {
     sha256_bytes(concat_bytes(o_pad, inner))
 }
 
+/// RFC 5869 §2.2 HKDF-Extract: derives a 32-byte PRK (empty `salt` defaults to 32 zero bytes).
 @cryptosafe
 hkdf_extract(salt: [int], ikm: [int]) -> [int] {
     local eff_salt = if salt.len() == 0 {
@@ -259,6 +261,8 @@ hkdf_extract(salt: [int], ikm: [int]) -> [int] {
     hmac_sha256(eff_salt, ikm)
 }
 
+/// RFC 5869 §2.3 HKDF-Expand: produces `out_len` bytes (`0..=8160`, max 255 blocks).
+/// Returns `#invalidLength` if `out_len` is out of range or `prk.len() < 32`.
 @cryptosafe
 hkdf_expand(prk: [int], info: [int], out_len: int) -> [int] | #invalidLength {
     if out_len < 0 || out_len > 8160 || prk.len() < 32 {

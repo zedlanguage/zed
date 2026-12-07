@@ -1,9 +1,9 @@
-// Self-hosted R9-01a LSP Feature Handlers Facade in pure Zed (`zed/tooling/lsp_handlers.zed`).
-// Assembles cleanly on top of its four standalone submodules in topological order:
-//   1. `zed/tooling/lsp_handlers/hover_inlay.zed`    — O(log N) hover, inlay hints, diag sync
-//   2. `zed/tooling/lsp_handlers/tokens_nav.zed`     — O(log N) definition, semanticTokens delta
-//   3. `zed/tooling/lsp_handlers/watch_probes.zed`   — pure `//> expr` watch probes & promote-to-test
-//   4. `zed/tooling/lsp_handlers/semantic_query.zed` — `--type`, O(1) `--by-hash`, O(N) `--duplicates`
+// LSP feature handlers facade (`zed/tooling/lsp_handlers.zed`, `PortCaps = []`).
+// Composes four standalone submodules in topological order:
+//   1. `lsp_handlers/hover_inlay.zed`    - O(log N) hover, inlay hints, diag sync
+//   2. `lsp_handlers/tokens_nav.zed`     - O(log N) definition, semanticTokens delta
+//   3. `lsp_handlers/watch_probes.zed`   - pure `//> expr` watch probes & promote-to-test
+//   4. `lsp_handlers/semantic_query.zed` - `--type`, O(1) `--by-hash`, O(N) `--duplicates`
 
 struct LspFeatureSessionSummary {
     ok: bool,
@@ -31,7 +31,7 @@ struct LhBatchFixture {
     alpha_hashes: Vec(int),
 }
 
-// End-to-end LSP feature session exercising all handlers in one deterministic pass.
+/// End-to-end LSP feature session exercising all handlers in one deterministic pass.
 lsp_run_feature_session(
     spans: SpanFactIndex,
     defs: DefIndex,
@@ -88,7 +88,7 @@ lsp_run_feature_session(
     )
 };
 
-// Pre-builds semantic-token & alpha-hash input fixture OUTSIDE measured scaling closures.
+/// Pre-builds semantic-token and alpha-hash fixtures outside measured scaling closures.
 lh_build_batch_fixture(n: int) -> LhBatchFixture = {
     local gen = loop i {
         while i < n;
@@ -120,7 +120,7 @@ lh_build_batch_fixture(n: int) -> LhBatchFixture = {
 
 // --- Pinned Hardware-PMU Scaling Drivers (ALL return strictly > 0 on valid runs) ---
 
-// 1. Linear O(N) semantic token delta encoding + stream verify + `--duplicates` alpha-hash grouping.
+/// Linear O(N) semantic-token delta encoding, stream verify, and `--duplicates` alpha-hash grouping.
 lh_bench_tokens_and_dups_linear(fix: LhBatchFixture) -> int = {
     local sem = lsp_encode_semantic_tokens(fix.lines, fix.cols, fix.lens, fix.kinds, fix.mods);
     local ok_s = sem.ok && lsp_verify_semantic_token_stream(sem.data);
@@ -132,7 +132,7 @@ lh_bench_tokens_and_dups_linear(fix: LhBatchFixture) -> int = {
     }
 };
 
-// 2. Linear O(N) batch watch-probe purity check + deterministic evaluation.
+/// Linear O(N) batch watch-probe purity check and deterministic evaluation.
 lh_bench_watch_probes_linear(src: Bytes, vh: Vec(int), vv: Vec(int)) -> int =
     wp_eval_all_probes_checksum(src, vh, vv);
 
@@ -147,6 +147,7 @@ local lh_by_hash_tail(idx: AlphaHashIndex, n: int[1..], rem: int, seed: int, acc
         lh_by_hash_tail(idx, n, rem - 1, seed, (acc + hit + 1) mod 1000000007)
     };
 
+/// Strictly O(1) zero-allocation (`ExpectZero`) `--by-hash` probe over 256 fixed queries.
 lh_bench_by_hash_o1_zero_alloc(idx: AlphaHashIndex, seed: int) -> int = {
     local n = idx.count;
     if !idx.ok || n <= 0 { -1 } else { lh_by_hash_tail(idx, n, 256, seed, 1) }
@@ -175,6 +176,7 @@ local lh_hover_def_sealed_tail(
         lh_hover_def_sealed_tail(spans, defs, n, rem - 1, seed, (acc + hv + dv + 1) mod 1000000007)
     };
 
+/// Strictly O(log N) sealed hover + definition benchmark over 256 queries.
 lh_bench_hover_def_sealed(spans: SealedSpanIndex, defs: SealedDefIndex, seed: int) -> int = {
     local n = spans.idx.start_off.len;
     if n <= 0 || defs.idx.ref_start.len != n {
@@ -184,7 +186,7 @@ lh_bench_hover_def_sealed(spans: SealedSpanIndex, defs: SealedDefIndex, seed: in
     }
 };
 
-// Negative-control driver: 256 unsealed `lsp_handle_hover` calls (re-validates O(N) per query).
+/// Negative-control driver: 256 unsealed `lsp_handle_hover` calls (re-validates O(N) per query).
 lh_bench_hover_unsealed(spans: SpanFactIndex, seed: int) -> int = {
     local n = spans.start_off.len;
     if n <= 0 {

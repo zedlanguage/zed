@@ -1,14 +1,7 @@
-// Unified R9-01b end-to-end cross-tooling verification suite & hardware-PMU
-// scaling drivers (`zed/tooling/tooling_tests.zed`).
-//
-// Composes cleanly directly on top of ALL 18 sealed R9-01b modules:
-//   - `zed/tooling/repl/{parse,session}.zed`, `zed/tooling/repl.zed`
-//   - `zed/tooling/doc_cover/{doc_gen,verdict_cache,test_shrink,cover_mutate}.zed`, `zed/tooling/doc_cover.zed`
-//   - `zed/tooling/sketchbook/{notebook,dag_margin,live_doc,vscode_proto}.zed`, `zed/tooling/sketchbook.zed`
-//   - `zed/tooling/live_debug/{timeline,replay_edit,provenance,nan_origin}.zed`, `zed/tooling/live_debug.zed`
-// plus its two submodules:
-//   - `zed/tooling/tooling_tests/merge_driver.zed`
-//   - `zed/tooling/tooling_tests/cross_compose.zed`
+// `zed/tooling/tooling_tests.zed` — Unified cross-tooling verification suite and PMU scaling drivers.
+// Composes `repl`, `doc_cover`, `sketchbook`, `live_debug`, `tooling_tests/merge_driver.zed`, and
+// `tooling_tests/cross_compose.zed` into end-to-end checks and O(N)/O(1) scaling harnesses.
+// Pure (`PortCaps = []`).
 
 // --- 1. Deep End-to-End Track Verifiers ---
 
@@ -139,6 +132,8 @@ ts_verify_live_debug_deep() -> bool = {
         && !rel_n.first_nan.recorded && dbg_n.first_nan.recorded
 };
 
+/// Runs deep end-to-end verifiers across all six tooling tracks and returns a 6-tuple of
+/// pass flags: `(repl, doc_cover, sketchbook, live_debug, merge_driver, cross_compose)`.
 ts_verify_all_r9_01b_tracks() -> (bool, bool, bool, bool, bool, bool) = {
     local r_ok = ts_verify_repl_deep();
     local d_ok = ts_verify_doc_cover_deep();
@@ -151,8 +146,8 @@ ts_verify_all_r9_01b_tracks() -> (bool, bool, bool, bool, bool, bool) = {
 
 // --- 2. Pinned Hardware-PMU Scaling Drivers (Return Strictly > 0 on Valid Runs) ---
 
-// Linear 1x -> 8x unified tooling regression sweep:
-// script lex/scan + doc-directive check/Markdown + alpha-ZIR verdict-cache build + 3-way semantic merge.
+/// Linear 1x -> 8x unified tooling regression sweep:
+/// script lex/scan + doc-directive check/Markdown + alpha-ZIR verdict-cache build + 3-way semantic merge.
 ts_bench_unified_sweep_linear(n: int) -> int = {
     local cnt = if n < 8 { 8 } else { n };
     local sbuf = rparse_build_script_buf(cnt);
@@ -184,6 +179,8 @@ local ts_o1_batch_step(
         ts_o1_batch_step(vc_k, vc_v, vc_m, vc_cnt, md_k, md_v, md_m, md_cnt, rem - 1, acc + vv + mv)
     };
 
+/// Executes 128 zero-allocation O(1) lookups across pre-built verdict-cache and clean-merge
+/// tables; returns `-1` when either table count is non-positive.
 ts_bench_o1_cache_and_merge_lookup(
     vc_k: [int], vc_v: [int], vc_m: int, vc_cnt: int,
     md_k: [int], md_v: [int], md_m: int, md_cnt: int,
@@ -199,5 +196,7 @@ local ts_linear_scan_step(xs: [int], i: int, n: int, acc: int) -> int =
         ts_linear_scan_step(xs, i + 1, n, (acc + abs(v) + 1) mod 1000000007)
     };
 
+/// Runs an intentional O(N) linear scan over `xs` as a negative control proving sublinear PMU
+/// scaling checks reject linear-time workloads; returns `-1` on empty input.
 ts_bench_linear_scan_neg(xs: [int]) -> int =
     if xs.len <= 0 { -1 } else { ts_linear_scan_step(xs, 0, xs.len, 1) };

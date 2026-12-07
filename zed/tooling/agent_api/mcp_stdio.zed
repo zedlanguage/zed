@@ -1,7 +1,6 @@
-// Self-hosted R9-01a thin stdio `zedc mcp` JSON-RPC 2.0 server dispatcher in pure Zed.
-// Supports both Content-Length and single-line NDJSON framing over stdio, canonical
-// initialize / tools/list / tools/call / shutdown lifecycle, O(1) zero-allocation
-// dispatch lookup, and strict fail-closed JSON-RPC 2.0 error codes.
+// Thin stdio `zedc mcp` JSON-RPC 2.0 server dispatcher (`zed/tooling/agent_api/mcp_stdio.zed`,
+// `PortCaps = []`). Supports Content-Length and NDJSON framing, initialize/tools-list/tools-call/shutdown
+// lifecycle, O(1) zero-allocation dispatch validation, and fail-closed JSON-RPC 2.0 error codes.
 
 // --- MCP method IDs, tool IDs & JSON-RPC 2.0 error codes ---
 mcp_m_initialize() -> int = 1;
@@ -98,7 +97,7 @@ mcp_scan_digits(bs: Bytes, pos: int, acc: int, seen: int) -> McpDigits =
         }
     };
 
-// Verifies single JSON object `{ ... }` balance, string quoting, and rejects raw controls (< 0x20).
+/// Verifies single JSON object `{ ... }` balance, string quoting, and rejects raw controls (`< 0x20`).
 mcp_body_well_formed(bs: Bytes, start: int, blen: int) -> bool =
     if blen < 2 || start < 0 || start + blen > bs.len {
         false
@@ -127,6 +126,8 @@ mcp_body_well_formed(bs: Bytes, start: int, blen: int) -> bool =
         lp.ok && lp.depth == 0 && !lp.in_str && !lp.esc
     };
 
+/// Parses one stdio frame in either `Content-Length: N\r\n\r\n{...}` or single-line NDJSON format,
+/// enforcing `mcp_max_frame_bytes()` (16 MiB) and exact JSON object well-formedness.
 mcp_parse_stdio_frame(bs: Bytes) -> McpFrame =
     if bs.len == 0 {
         McpFrame(ok: false, err_code: mcp_err_parse(), mode: 0, body_start: 0, body_len: 0)
@@ -176,7 +177,7 @@ mcp_tool_name(tool_id: int) -> Utf8String = match tool_id {
     _ -> "",
 };
 
-// Returns required arity mask (>0) for valid MCP tools 1..=6, or -1 if unknown (O(1), 0 alloc).
+/// Returns required arity (`> 0`) for valid MCP tools `1..=6`, or `-1` if unknown (O(1), 0 alloc).
 mcp_lookup_tool_arity(tool_id: int) -> int =
     if tool_id == 1 { 1 }
     else if tool_id == 2 { 2 }
@@ -186,7 +187,7 @@ mcp_lookup_tool_arity(tool_id: int) -> int =
     else if tool_id == 6 { 1 }
     else { -1 };
 
-// Pure O(1) zero-allocation dispatch validity probe for PMU ExpectZero benchmarking.
+/// Pure O(1) zero-allocation dispatch validity probe (`ExpectZero`); returns `>= 0` or JSON-RPC error code.
 mcp_dispatch_status_o1(initialized: bool, is_shutdown: bool, method_id: int, tool_id: int, arg_count: int) -> int =
     if is_shutdown {
         mcp_err_invalid_request()
@@ -227,6 +228,7 @@ mcp_tools_list_json(req_id: int) -> Utf8String =
         ++ "{\"name\":\"zed_diff_impact\"},"
         ++ "{\"name\":\"zed_evals_run\"}]}}";
 
+/// Advances `McpServer` state for one JSON-RPC 2.0 request and emits its canonical response envelope.
 mcp_handle_request(
     srv: McpServer,
     req_id: int,

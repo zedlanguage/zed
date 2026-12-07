@@ -1,5 +1,5 @@
-// Ring-2 Protobuf wire-format encoder/decoder (`varint`, ZigZag, `fixed32/64`,
-// length-delimited) and single-pass O(N) field scanner (`R9-02c/ring2-crypto`).
+// Protobuf wire-format encoder/decoder (`varint`, ZigZag, `fixed32/64`, length-delimited) and
+// single-pass O(N) field scanner (`zed/lib/net/protobuf.zed`, `PortCaps = []`). Pure, zero I/O.
 
 // --- 1. ZigZag & Tag Validation ---
 
@@ -7,6 +7,8 @@ proto_zigzag_encode(v: int) -> int = if v >= 0 { v * 2 } else { 0 - (v * 2) - 1 
 
 proto_zigzag_decode(u: int) -> int = if (u mod 2) == 0 { u div 2 } else { 0 - ((u + 1) div 2) };
 
+/// Encodes `(field_num << 3) | wire_type`; rejects field numbers outside `1..=536870911` or
+/// reserved `19000..=19999` (`#protoInvalidTag`) or non-`{0,1,2,5}` wire (`#protoInvalidWireType`).
 proto_make_tag(field_num: int, wire_type: int) -> int | #protoInvalidTag | #protoInvalidWireType {
     if field_num <= 0 || field_num > 536870911 || (field_num >= 19000 && field_num <= 19999) {
         #protoInvalidTag
@@ -34,6 +36,7 @@ proto_varint_err(code: int) -> ProtoVarint = {
     next_off: code,
 };
 
+/// Encodes an unsigned 64-bit integer (`0 <= val < 2^64`) as base-128 varint (`#protoVarintOverflow`).
 proto_encode_varint(val: int) -> [int] | #protoVarintOverflow {
     if val < 0 || val >= shl(1, 64) {
         #protoVarintOverflow
@@ -53,6 +56,8 @@ proto_encode_varint(val: int) -> [int] | #protoVarintOverflow {
     }
 }
 
+/// Decodes a base-128 varint (at most 10 bytes, 10th byte `<= 1`) starting at `off`.
+/// Returns `#protoTruncated` on EOF or `#protoVarintOverflow` on >64-bit encoding.
 proto_decode_varint(buf: [int], off: int) -> ProtoVarint | #protoTruncated | #protoVarintOverflow {
     local n = buf.len();
     if off < 0 || off >= n {
@@ -160,6 +165,8 @@ pstep(next: int, e: int) -> ProtoScanStep = { next: next, e: e };
 proto_decode_varint_tagged(buf: [int], off: int) -> ProtoVarint =
     proto_decode_varint(buf, off) else #protoTruncated -> proto_varint_err(-1) else #protoVarintOverflow -> proto_varint_err(-2);
 
+// Iteratively skips nested Protobuf groups (depth cap 64); returns `ProtoScanStep.e`:
+// `0=ok, 1=truncated, 2=invalid/mismatched tag, 3=bad wire type, 4=varint overflow, 5=depth exceeded`.
 local proto_skip_group(buf: [int], start_pos: int, open_fnum: int, n: int) -> ProtoScanStep {
     local lp = loop step {
         initial p = start_pos; initial stk: [int] = [open_fnum]; initial sp = 1; initial err = 0;
@@ -203,7 +210,8 @@ local proto_skip_group(buf: [int], start_pos: int, open_fnum: int, n: int) -> Pr
     if lp.err != 0 { pstep(lp.p, lp.err) } else if lp.sp > 0 { pstep(lp.p, 1) } else { pstep(lp.p, 0) }
 }
 
-// Single-pass O(N) Protobuf message field scanner validating tags, varints, fixed32/64, length-delimited slices, and groups (depth cap 64).
+/// Single-pass O(N) Protobuf message field scanner validating tags, varints, fixed32/64,
+/// length-delimited slices, and nested groups (depth cap 64); returns top-level field count.
 proto_scan_fields(
     buf: [int],
 ) -> int | #protoTruncated | #protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow | #protoDepthExceeded {

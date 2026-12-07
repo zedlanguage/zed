@@ -1,13 +1,7 @@
-// Inverse-Futamura canonical ZIR verifier (Rule 3), direct ZIR evaluator
-// (M1/M3), W^X native code-page lowerer/executor (M2/M4), and bit-exact
-// four-mode parity oracle (`R9-00b/repl-futamura`).
-//
-// Enforces:
-// - Explicit capability checks (`EvalCap = 256`, `LivePatchCap = 512`, 10-bit mask)
-// - Mandatory pre-splice verification (`validate_module`, Perceus `rc_verify`,
-//   `TraceOrderCert` strict rank acyclicity, `#untrusted -> #secret` & `@cryptosafe`)
-// - Distinct ZIR opcodes (`0..=12`) lowered to sealed W^X native tape (`100..=112`)
-//   with integrity `code_checksum`, proving bit-exact M1 == M2_native == M3 == M4.
+// Inverse-Futamura canonical ZIR verifier, direct ZIR evaluator (M1/M3), W^X native page lowerer/
+// executor (M2/M4), and 4-mode parity oracle (`zed/tooling/repl/futamura_zir.zed`, `PortCaps = []`).
+// Enforces capability subsets (`EvalCap=256`, `LivePatchCap=512`), Perceus `rc_verify`, rank acyclicity,
+// `#untrusted -> #secret`/`@cryptosafe` isolation, and checksummed RX native opcodes `100..=112`.
 
 fzir_cap_eval() -> int = 256;
 fzir_cap_live_patch() -> int = 512;
@@ -218,6 +212,7 @@ local fz_verify_body(m: FzirModule) -> bool | #invalidZir | #capDenied {
     }
 }
 
+/// Verifies capability containment, alpha hash, SSA types, Perceus RC conservation, and rank acyclicity.
 fzir_verify_module(m: FzirModule, granted_caps: int) -> bool | #invalidZir | #capDenied =
     if !fzir_cap_subset(m.required_caps, granted_caps) { #capDenied } else { fz_verify_body(m) };
 
@@ -285,6 +280,7 @@ local fz_eval_ops(inp: FzEvalIn) -> FzirEvalOut | #divByZero | #invalidZir {
     else { FzirEvalOut(val: st.r_lo, val_hi: st.r_hi, ty_tag: inp.ret_ty, exec_mode: inp.mode_tag, live_objects: 0, steps: ops.len) }
 }
 
+/// Verifies `m` under `EvalCap` and directly interprets ZIR opcodes `0..=12` with lazy trap tracking.
 fzir_eval_zir(
     m: FzirModule,
     arg0: int,
@@ -341,6 +337,7 @@ local fz_lower_body(inp: FzLowerIn) -> FzirWxPage | #invalidZir | #capDenied {
     }
 }
 
+/// Verifies `m` under `EvalCap + LivePatchCap`, lowers opcodes to `100..=112`, and seals an RX page.
 fzir_lower_to_wx_page(
     m: FzirModule,
     page_id: int,
@@ -354,6 +351,7 @@ fzir_lower_to_wx_page(
         epoch: epoch, granted_caps: granted_caps,
     ));
 
+/// Executes a sealed RX `FzirWxPage` after verifying `required_caps` and `code_checksum`.
 fzir_exec_wx_page(
     page: FzirWxPage,
     arg0: int,
@@ -379,6 +377,7 @@ fzir_exec_wx_page(
 
 // --- Four-Mode Bit-Exact Parity Oracle (M1 == M2_native == M3 == M4) ---
 
+/// Checks bit-exact four-mode agreement (`M1 == M2_native == M3 == M4`) on `m` with input `arg0`.
 fzir_check_four_mode_parity(
     m: FzirModule,
     arg0: int,
@@ -428,6 +427,7 @@ local fz_probe_step(keys: Vec(int), vals: Vec(int), mask: int, key: int, idx: in
         else { fz_probe_step(keys, vals, mask, key, bitAnd(idx + 1, mask), step + 1) }
     };
 
+/// Zero-alloc O(1) linear-probe lookup for `slot_key` in a power-of-2 table (`-1` miss, `-2` bad/full).
 fzir_lookup_slot_o1(keys: Vec(int), vals: Vec(int), mask: int, slot_key: int) -> int =
     if mask <= 0 || bitAnd(mask + 1, mask) != 0 || slot_key < 0 || keys.len != mask + 1 || vals.len != mask + 1 { -2 }
     else {
@@ -480,6 +480,7 @@ local fz_build_affine_body(inp: FzAffineIn) -> FzirModule = {
     )
 };
 
+/// Constructs a pre-verified affine ZIR module computing `arg0 * mul_k + add_k`.
 fzir_build_affine_fn(mul_k: int, add_k: int, req_caps: int) -> FzirModule =
     fz_build_affine_body(FzAffineIn(mul_k: mul_k, add_k: add_k, req_caps: req_caps));
 

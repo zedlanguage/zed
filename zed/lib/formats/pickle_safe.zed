@@ -1,17 +1,11 @@
-// Safe Data-Only Python Pickle VM (Protocols 0-5, ZERO CODE EXECUTION!)
-// (`R9-02c/data-formats`).
-//
-// Security invariant:
-// - Whitelisted pure-data constructors (`builtins.complex`, `builtins.bytearray`,
-//   `collections.OrderedDict`, `datetime.*`, `_codecs.encode`,
-//   `numpy.*._reconstruct`/`numpy.dtype`) decode into structured descriptors.
-// - ALL other callables (`GLOBAL`/`STACK_GLOBAL`/`REDUCE`/`NEWOBJ`/`NEWOBJ_EX`/
-//   `BUILD`/`INST`/`OBJ`, including `os.system`, `posix.system`, `subprocess.Popen`,
-//   `eval`, `types.CodeType`) are captured STRICTLY as inert `#pickleOpaqueRef`
-//   data records preserving module, qualname, and argument slices — NEVER executed!
-// - Strict anti-OOM limits (`max_stack`, `max_memo`, `max_ops`, `max_depth`).
+// Safe data-only Python Pickle VM (protocols 0-5, zero code execution)
+// (`zed/lib/formats/pickle_safe.zed`, `PortCaps = []`). Pure, bounded by stack/memo/op/depth caps:
+// whitelisted pure-data ctors (`builtins.{complex,bytearray}`, `collections.OrderedDict`,
+// `datetime.*`, `_codecs.encode`, `numpy.{dtype,*._reconstruct}`) decode as descriptors; all other
+// callables (`GLOBAL`/`REDUCE`/`NEWOBJ`/`BUILD`/`INST`/`OBJ`) become inert `#pickleOpaqueRef` nodes.
 
-// Node kinds: 0=None,1=Bool,2=Int,3=Float,4=Str,5=Bytes,6=Tuple,7=List,8=Dict,9=Set,10=OpaqueRef,11=Whitelisted,12=Global
+// Node kinds: 0=None, 1=Bool, 2=Int, 3=Float, 4=Str, 5=Bytes, 6=Tuple,
+// 7=List, 8=Dict, 9=Set, 10=OpaqueRef, 11=Whitelisted, 12=Global.
 struct PklResult {
     protocol: int = 0,
     root_kind: int = 0,
@@ -280,7 +274,7 @@ local pk_step_op(v: PklVm, buf: [int], n: int, op: int, max_stack: int, max_memo
             local fid = pk_get(v.stack, v.sp - ar, 0);
             pk_vm_push_node(v, pos + 1, v.sp - ar, v.mp, 6, pk_get(v.n_off, fid, 0), pk_get(v.n_len, fid, 0), 0, 0, 0)
         }
-    // 7. Mark containers: TUPLE('t'), LIST('l'), DICT('d'), APPENDS('e'), SETITEMS('u'), ADDITEMS(0x90), FROZENSET(0x91)
+    // 7. Mark containers: TUPLE('t'), LIST('l'), DICT('d'), APPENDS('e'), SETITEMS('u'), ADDITEMS, FROZENSET
     } else if op == 0x74 || op == 0x6C || op == 0x64 || op == 0x65 || op == 0x75 || op == 0x90 || op == 0x91 {
         if v.mp < 1 { pk_vm_err(v, 2) }
         else {
@@ -340,7 +334,7 @@ local pk_step_op(v: PklVm, buf: [int], n: int, op: int, max_stack: int, max_memo
                 pk_vm_set_pos(v, np, v.proto, false, v.sp + 1, v.mp, pk_set(v.stack, v.sp, found), v.marks)
             }
         }
-    // 11. SAFE DATA-ONLY CALLABLES (ZERO CODE EXECUTION!): GLOBAL('c'), INST('i'), STACK_GLOBAL(0x93), REDUCE('R'), NEWOBJ(0x81), NEWOBJ_EX(0x92), OBJ('o')
+    // 11. Inert data-only callables (zero execution): GLOBAL, INST, STACK_GLOBAL, REDUCE, NEWOBJ[_EX], OBJ
     } else if op == 0x63 || op == 0x69 {
         local nl1 = pk_find_nl(buf, pos + 1, n);
         local nl2 = if nl1 < n { pk_find_nl(buf, nl1 + 1, n) } else { n };
@@ -392,6 +386,8 @@ local pk_step_op(v: PklVm, buf: [int], n: int, op: int, max_stack: int, max_memo
     }
 }
 
+/// Safely decodes Pickle protocols 0–5 without code execution under `max_stack`/`max_memo`/
+/// `max_ops`/`max_depth` caps; non-whitelisted callables are recorded strictly as inert opaque refs.
 pkl_decode_safe(
     buf: [int], max_stack: int, max_memo: int, max_ops: int, max_depth: int,
 ) -> PklResult | #pickleTruncated | #pickleStackUnderflow | #pickleInvalidOpcode | #pickleLimitExceeded | #pickleMissingStop | #pickleBadMemo {
@@ -463,7 +459,7 @@ pkl_bench_decode_linear(buf: [int]) -> int {
 }
 
 pkl_self_check() -> int {
-    // Protocol 4 inert `os.system("echo pwn")` payload: NEVER executed, captured as `#pickleOpaqueRef` (kind=10)!
+    // Protocol 4 inert `os.system("echo pwn")` payload: never executed, captured as kind=10 opaque ref.
     local rce = [
         0x80, 4, 0x8C, 2, 111, 115, 0x94, 0x8C, 6, 115, 121, 115, 116, 101, 109, 0x94,
         0x93, 0x94, 0x8C, 8, 101, 99, 104, 111, 32, 112, 119, 110, 0x94, 0x85, 0x94, 0x52, 0x94, 0x2E,

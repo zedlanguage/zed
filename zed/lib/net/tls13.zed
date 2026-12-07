@@ -1,5 +1,6 @@
-// Ring-2 capability-checked TLS 1.3 record framing, RFC 8446 §7.1 HKDF-SHA256 key schedule,
-// §4.4.4 constant-time Finished verification, and §5.3 stateful AEAD record protection (`R9-02c`).
+// Capability-checked TLS 1.3 record framing, RFC 8446 §7.1 HKDF-SHA256 key schedule, §4.4.4
+// constant-time Finished verification, and §5.3 stateful AEAD record protection
+// (`zed/lib/net/tls13.zed`, `PortCaps = []`, explicit `TlsNetCap` tokens, zero ambient host I/O).
 
 struct TlsNetCap { can_send: bool = false, can_recv: bool = false, peer_bound: bool = false }
 struct TlsRecord { content_type: int = 23, legacy_version: int = 0x0303, payload_len: int = 0, payload: [int] = [] }
@@ -188,6 +189,8 @@ tls_hkdf_expand(prk: [int], info: [int], out_len: int) -> [int] {
 
 // --- 2. Capability-Checked TLS 1.3 Record Framing & `@cryptosafe` Nonce ---
 
+/// Frames a TLS 1.3 record after checking `can_send && peer_bound`, content type (`20..=23`),
+/// legacy version (`0x0303`, or `0x0301` for handshake), non-empty alert/handshake, and `<= 16640` B.
 tls_encode_record(
     cap: TlsNetCap, content_type: int, legacy_version: int, payload: [int],
 ) -> [int] | #capabilityDenied | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord {
@@ -203,6 +206,7 @@ tls_encode_record(
     }
 }
 
+/// Parses and validates a 5-byte TLS record header + exact payload after checking `can_recv && peer_bound`.
 tls_decode_record(
     cap: TlsNetCap, frame: [int],
 ) -> TlsRecord | #capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord {
@@ -265,7 +269,8 @@ tls_verify_finished(base_secret: [int], transcript: [int], verify_data: [int]) -
 
 local tls_zero32() -> [int] = for _i in 0..<32 { 0 };
 
-// Strictly monotone TLS 1.3 handshake state machine (0=Init, 1=CH, 2=SH, 3=HSKeys, 4=SrvFin, 5=AppData, 6=Closed).
+/// Strictly monotone TLS 1.3 handshake state machine (`0=Init, 1=CH, 2=SH, 3=HSKeys, 4=SrvFin,
+/// 5=AppData, 6=Closed`); rejects out-of-order phases (`#tlsUnexpectedMessage`) and bad MACs.
 tls_handshake_step(
     st: TlsSession, next_phase: int, msg: [int], key_or_verify: [int],
 ) -> TlsSession | #tlsUnexpectedMessage | #tlsBadRecordMac {
@@ -331,6 +336,7 @@ local tls_stream_xor(key: [int], nonce: [int], data: [int]) -> [int] {
 local tls_record_mac(key: [int], nonce: [int], aad: [int], ct: [int]) -> [int] =
     tls_hmac_sha256(key, tls_append_bytes(tls_append_bytes(nonce, aad), ct));
 
+/// Encrypts and authenticates up to 16,384 bytes of plaintext, advancing `st.send_seq` by 1.
 tls_seal(
     st: TlsSession, cap: TlsNetCap, key: [int], iv12: [int], aad: [int], plaintext: [int],
 ) -> TlsSealed | #capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow {
@@ -354,6 +360,7 @@ tls_seal(
     }
 }
 
+/// Verifies a TLS application record MAC in constant time before decrypting and advancing `st.recv_seq`.
 tls_open(
     st: TlsSession, cap: TlsNetCap, key: [int], iv12: [int], aad: [int], frame: [int],
 ) -> TlsOpened | #capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord | #tlsSeqOverflow | #tlsBadRecordMac {

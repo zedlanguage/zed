@@ -1,5 +1,6 @@
-// Self-hosted R9-01a LSP JSON-RPC 2.0 protocol core, strict manifest compiler version
-// check, document lifecycle state machine, and keyed virtual-DOM diagnostic diff in pure Zed.
+// LSP JSON-RPC 2.0 protocol core, manifest compiler version check, document lifecycle state machine,
+// and keyed diagnostic diff (`zed/tooling/lsp_core.zed`, `PortCaps = []`).
+// Also defines live-evolution JSON-RPC method codes and capability checks for `lsp_core/live_evolve.zed`.
 
 // --- LSP method codes & JSON-RPC 2.0 error codes ---
 lsp_m_initialize() -> int = 1;
@@ -102,6 +103,7 @@ lsp_scan_cl_digits(bs: Bytes, pos: int, acc: int, seen: int) -> LspDigits =
         }
     };
 
+/// Validates `Content-Length: N\r\n\r\n` framing and exact payload length (`<= 16 MiB`).
 lsp_parse_frame_header(bs: Bytes) -> LspFrameCheck =
     if !lsp_has_cl_prefix(bs) {
         LspFrameCheck(ok: false, err: jsonrpc_parse_error(), declared_len: 0, body_start: 0)
@@ -154,7 +156,7 @@ lsp_server_new(major: int, minor: int, patch: int, max_docs: int) -> LspServer =
     )
 };
 
-// design/06-01 section 1.5(1): exact major/minor manifest pin verification.
+/// Exact major/minor manifest pin verification (`design/06-01` §1.5(1)); rejects negative patch.
 lsp_check_manifest_version(srv_maj: int, srv_min: int, req_maj: int, req_min: int, req_pat: int) -> bool =
     req_maj == srv_maj && req_min == srv_min && req_pat >= 0;
 
@@ -231,6 +233,8 @@ lsp_handle_did_open(
         LspStepResult(ok: true, err_code: jsonrpc_ok(), srv: s1, published_diags: true, needs_iface_recheck: true, needs_hot_patch: false, evicted_memo: false)
     };
 
+/// Applies a monotonic `didChange` version bump; signals `needs_hot_patch` on text change and
+/// `needs_iface_recheck` only when `new_iface_hash` differs (body-only early cutoff).
 lsp_handle_did_change(
     srv: LspServer,
     doc_id: int,
@@ -375,6 +379,7 @@ lsp_diff_diag_loop(
         }
     };
 
+/// Two-pointer O(N1 + N2) keyed diagnostic diff over strictly sorted `(keys, hashes)` pairs.
 lsp_diff_diag_keys(old_keys: [int], old_hashes: [int], new_keys: [int], new_hashes: [int]) -> DiagDiff =
     if old_keys.len != old_hashes.len
         || new_keys.len != new_hashes.len
@@ -423,7 +428,7 @@ lsp_format_jsonrpc_err(req_id: int, code: int) -> Utf8String =
     "{\"jsonrpc\":\"2.0\",\"id\":" ++ lsp_int_str(req_id)
         ++ ",\"error\":{\"code\":" ++ lsp_int_str(code) ++ "}}";
 
-// Frames raw UTF-8 wire bytes with an exact byte-length LSP Content-Length header.
+/// Frames raw UTF-8 wire bytes with an exact byte-length LSP `Content-Length` header.
 lsp_frame_envelope(body: Bytes) -> Bytes =
     Bytes(67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32)
         ++ lsp_int_bytes(body.len)
@@ -461,6 +466,7 @@ lsp_live_method_name(method_code: int) -> Utf8String =
         ""
     };
 
+/// Verifies server lifecycle and `lsp_cap_live_patch()` authority before dispatching `zed/live*` methods.
 lsp_check_live_dispatch(srv: LspServer, method_code: int, cap_mask: int, requires_mut_cap: bool) -> int =
     if srv.is_shutdown {
         jsonrpc_invalid_request()

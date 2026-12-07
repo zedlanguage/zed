@@ -1,6 +1,6 @@
-// Self-hosted R9-01a unified Agent API facade: schema versioning, canonical CLI
-// command contracts, closed 7-variant RepairSafety mapping matching zed-diag,
-// and deterministic JSON envelope helpers in pure Zed.
+// Unified Agent API facade (`zed/tooling/agent_api.zed`, `PortCaps = []`): schema versioning,
+// canonical CLI command/exit-code contracts, closed 7-variant RepairSafety mapping matching
+// `crates/zed-diag/src/repair.rs`, and deterministic JSON status envelopes.
 
 agent_api_schema_version() -> int = 1;
 agent_api_tool_count() -> int = 6;
@@ -14,7 +14,7 @@ agent_exit_stale_hash() -> int = 3;
 agent_exit_repair_rejected() -> int = 4;
 agent_exit_cycle_detected() -> int = 5;
 
-// Closed 7-variant RepairSafety kebab-case identifiers matching crates/zed-diag/src/repair.rs.
+/// Closed 7-variant RepairSafety kebab-case identifiers matching `crates/zed-diag/src/repair.rs`.
 agent_diag_safety_name(variant_id: int) -> Utf8String = match variant_id {
     0 -> "format-only",
     1 -> "behavior-preserving",
@@ -26,14 +26,15 @@ agent_diag_safety_name(variant_id: int) -> Utf8String = match variant_id {
     _ -> "",
 };
 
-// Maps the 7-variant zed-diag RepairSafety to the 3-tier Agent RPC policy
-// (1 = BehaviorPreserving, 2 = SemanticChoice, 3 = Draft, -1 = invalid).
+/// Maps the 7-variant `zed-diag` RepairSafety to the 3-tier Agent RPC policy
+/// (`1 = BehaviorPreserving`, `2 = SemanticChoice`, `3 = Draft`, `-1 = invalid`).
 agent_safety_to_rpc_tier(variant_id: int) -> int =
     if variant_id == 0 || variant_id == 1 { 1 }
     else if variant_id >= 2 && variant_id <= 5 { 2 }
     else if variant_id == 6 { 3 }
     else { -1 };
 
+/// Returns true iff `variant_id` is permitted in strict mode (excludes `6 = proof-waiver` / Draft).
 agent_safety_allowed_strict(variant_id: int) -> bool =
     variant_id >= 0 && variant_id <= 5;
 
@@ -61,6 +62,7 @@ agent_command_name(cmd_id: int) -> Utf8String = match cmd_id {
 
 agent_command_is_valid(cmd_id: int) -> bool = cmd_id >= 1 && cmd_id <= 7;
 
+/// Emits a deterministic RFC-8259 JSON status envelope for command `cmd_id`.
 agent_status_json(cmd_id: int, exit_code: int, digest: int, items: int) -> Utf8String =
     "{\"schema_version\":" ++ agent_int_str(agent_api_schema_version())
         ++ ",\"command\":\"" ++ agent_command_name(cmd_id)

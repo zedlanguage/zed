@@ -1,7 +1,6 @@
-// Visual Keypath Provenance Inspector: KeyPath / KeyStep / FactAddr backward
-// lineage walker (remap / group / join / witness / nan_origin) with iterative
-// 3-color cycle detection and strict RFC-8259 provenance-graph JSON emission
-// (`zed/tooling/live_debug/provenance.zed`).
+// Visual KeyPath provenance inspector (`zed/tooling/live_debug/provenance.zed`, `PortCaps = []`).
+// Walks KeyPath/KeyStep/FactAddr backward lineage (`remap`/`group`/`join`/`witness`/`nan_origin`)
+// with iterative 3-color cycle detection and strict RFC-8259 provenance-graph JSON emission.
 
 prov_ok() -> int = 0;
 prov_err_invalid_node() -> int = -1;
@@ -186,7 +185,7 @@ local prov_format_keypath(steps: [ProvStep]) -> Utf8String = {
     "[" ++ inner ++ "]"
 };
 
-// Matches crates/zed-kernel/src/keypath.rs::FactAddr::show ("<12-hex>@[...]").
+/// Formats `node`'s canonical FactAddr (`<12-hex>@[...]`) matching `zed-kernel::keypath::FactAddr::show`.
 prov_format_fact_addr(node: ProvNode) -> Utf8String = {
     local pref_len = if node.static_hex_bytes.len < 12 { node.static_hex_bytes.len } else { 12 };
     local pref = loop {
@@ -201,6 +200,7 @@ prov_format_fact_addr(node: ProvNode) -> Utf8String = {
 
 // --- Iterative O(V + E) Structural Validation & 3-Color Backward Lineage Walker ---
 
+/// Validates CSR offsets, node origin kinds (`0..=8`), and edge targets/kinds (`0..=5`) in O(V + E).
 prov_validate_graph(g: ProvGraph) -> int = {
     local n = g.nodes.len;
     local e_cnt = g.parent_src.len;
@@ -245,8 +245,8 @@ local prov_fail_trace(err: int, target_id: int) -> ProvTrace = {
     )
 };
 
-// Iterative 3-color DFS walking backward from `target_id` in O(V_cone + E_cone),
-// failing closed on cycles/self-loops and emitting topological source-to-target order.
+/// Iterative 3-color DFS walking backward from `target_id` in O(V_cone + E_cone),
+/// failing closed on cycles/self-loops and emitting topological source-to-target order.
 prov_trace_backward(g: ProvGraph, target_id: int) -> ProvTrace = {
     local v = prov_validate_graph(g);
     if v != prov_ok() {
@@ -329,6 +329,7 @@ local prov_err_name(err: int) -> Utf8String =
     else if err == prov_err_cycle() { "cyclic_provenance" }
     else { "ok" };
 
+/// Serializes a `ProvTrace` (or its error status) to strict RFC-8259 `zed.provenance.v1` JSON.
 prov_trace_to_json(g: ProvGraph, tr: ProvTrace) -> Utf8String =
     if !tr.ok {
         "{\"schema\":\"zed.provenance.v1\",\"ok\":false,\"acyclic\":"
@@ -373,8 +374,7 @@ prov_trace_to_json(g: ProvGraph, tr: ProvTrace) -> Utf8String =
             ++ ",\"nodes\":[" ++ nodes_js ++ "],\"edges\":[" ++ edges_js ++ "]}"
     };
 
-// O(N) scaling driver: builds an `n`-node remap/group/join provenance DAG,
-// walks backward lineage from the terminal cell, and emits RFC-8259 JSON.
+/// O(N) scaling driver building an `n`-node provenance DAG, tracing backward, and emitting JSON.
 bench_provenance_trace_json(n: int) -> int = {
     local hex_b = [97, 49, 98, 50, 99, 51, 100, 52, 101, 53, 102, 54];
     local val_b = [118, 97, 108];

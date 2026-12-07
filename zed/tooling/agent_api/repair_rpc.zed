@@ -1,5 +1,6 @@
-// Self-hosted R9-01a structured JSON diagnostics, verified closed repair menus,
-// and fail-closed automated patch-apply RPC in pure Zed.
+// Structured JSON diagnostics, verified closed repair menus, and fail-closed patch-apply RPC
+// (`zed/tooling/agent_api/repair_rpc.zed`, `PortCaps = []`). Emits RFC-8259 JSON with UTF-16
+// surrogate escaping and checks expect-hash, safety tier, bounds, and non-overlap in O(E log E).
 
 // --- Severity, diagnostic codes, repair safety & patch RPC error codes ---
 diag_sev_error() -> int = 1;
@@ -146,8 +147,8 @@ local rpc_utf8_at(bs: Bytes, i: int) -> (int, int) = {
     } else { (65533, 1) }
 };
 
-// RFC-8259 compliant UTF-8 escaping: preserves printable ASCII, escapes controls,
-// quotes, backslashes, 0x7F, and all non-ASCII code points (with surrogate pairs).
+/// RFC-8259 UTF-8 JSON string escaper: preserves printable ASCII and escapes controls, quotes,
+/// backslashes, `0x7F`, and all non-ASCII scalars (emitting UTF-16 surrogate pairs above `U+FFFF`).
 rpc_escape_json_bytes(bs: Bytes) -> Utf8String = {
     local lp = loop {
         initial i = 0;
@@ -230,6 +231,7 @@ emit_repairs_json(rs: [RepairMenuEntry]) -> Utf8String = {
     "[" ++ lp.out ++ "]"
 };
 
+/// Serializes an `AgentDiagDoc` (code, severity, span, active constraints, repairs) to JSON.
 emit_diag_doc_json(doc: AgentDiagDoc) -> Utf8String =
     "{\"code\":\"" ++ diag_code_str(doc.code_id)
         ++ "\",\"severity\":\"" ++ diag_sev_str(doc.severity)
@@ -280,6 +282,7 @@ sort_edits_loop(xs: [EditSpan], width: int, n: int) -> [EditSpan] =
         sort_edits_loop(merge_pass(xs, width, 0, n, empty), width * 2, n)
     };
 
+/// Bottom-up O(E log E) stable merge sort ordering `EditSpan`s by `(start, end_pos)`.
 sort_edits(xs: [EditSpan]) -> [EditSpan] =
     if xs.len <= 1 { xs } else { sort_edits_loop(xs, 1, xs.len) };
 
@@ -298,6 +301,8 @@ check_sorted_edits(sorted: [EditSpan], doc_len: int, i: int, prev_start: int, pr
         }
     };
 
+/// Fail-closed patch-apply RPC: validates `doc_len`, `expect_hash == current_hash`, `verified`,
+/// strict-mode draft ban, and sorted non-overlapping spans, returning a mixed `new_hash` on success.
 apply_verified_patch_rpc(
     doc_len: int,
     current_hash: int,
@@ -322,7 +327,7 @@ apply_verified_patch_rpc(
         check_sorted_edits(sorted, doc_len, 0, -1, -1, rpc_mix(current_hash, sorted.len))
     };
 
-// O(N) scaling benchmark helper: emits N structured DiagDoc JSON records + applies N verified patch RPCs.
+/// O(N) scaling benchmark emitting `n` structured `AgentDiagDoc` records and applying `n` patch RPCs.
 bench_repair_diag_batch(n: int) -> int = {
     local count = if n < 1 { 1 } else { n };
     local lp = loop i {

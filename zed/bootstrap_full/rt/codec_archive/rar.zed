@@ -1,9 +1,6 @@
-// Self-hosted pure-Zed RAR4 (`Rar!\x1a\x07\x00`) & RAR5 (`Rar!\x1a\x07\x01\x00`)
-// container parser and canonical RAR5 stored encoder,
-// wire-compatible with `crates/zed-rt/src/codec_archive/rar.rs`.
-//
-// Enforces header CRC-16/CRC-32, strict 10-byte vints, encrypted/split/solid/LHD_LARGE
-// rejection, mandatory end-of-archive blocks (`0x7b` / `htype=5`), ZipSlip, and limits.
+// RAR4 & RAR5 container parser and canonical RAR5 stored encoder
+// (`zed/bootstrap_full/rt/codec_archive/rar.zed`, `PortCaps = []`): header CRC-16/32, strict
+// 10-byte vints, encrypted/split/solid/LHD_LARGE rejection, mandatory EOA, ZipSlip, and bomb caps.
 
 arc_rar_err_ok() -> int = 0;
 arc_rar_err_corrupt() -> int = 1;
@@ -382,6 +379,7 @@ local rr_decode_rar4(data: Vec(int), max_out: int, max_entries: int, max_ratio: 
     ArcRarRes(err: ferr, entries: if ferr == 0 { lp.out } else { empty })
 };
 
+/// Decodes a RAR4 or RAR5 stored archive, enforcing header/file CRCs, mandatory EOA, ZipSlip, and caps.
 arc_rar_decode(data: Vec(int), max_out: int, max_entries: int, max_ratio: int) -> ArcRarRes = {
     local is_base = data.len >= 7 && rr_get(data, 0, 0) == 82 && rr_get(data, 1, 0) == 97
         && rr_get(data, 2, 0) == 114 && rr_get(data, 3, 0) == 33 && rr_get(data, 4, 0) == 26 && rr_get(data, 5, 0) == 7;
@@ -407,6 +405,7 @@ local rr_push_rar5_block(
     rr_append(rr_append(rr_push_u32(out, crc), sized), pl)
 };
 
+/// Encodes canonical stored RAR5 archive (`kinds`: `0=file, 1=dir`); fails closed on unsafe ZipSlip paths.
 arc_rar5_encode_stored(paths: Vec(Vec(int)), kinds: Vec(int), payloads: Vec(Vec(int))) -> (int, Vec(int)) = {
     local empty: Vec(int) = [];
     local tbl = rr_crc_tbl();

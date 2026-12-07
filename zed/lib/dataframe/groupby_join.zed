@@ -1,10 +1,6 @@
-// Multi-Key GroupBy Aggregations, 6-Mode Relational Merge/Join & Schema-Reconciled Concat
-// (`R9-02c/dataframe`):
-// 1. Strictly O(N log N) multi-key `groupby(k1, k2).agg(...)`: count, sum (Neumaier), mean,
-//    min, max, var, std, median, first, last, nunique
-// 2. Strictly O((N + M) log(N + M)) 3-region relational `merge`/`join`:
-//    0=INNER, 1=LEFT, 2=RIGHT, 3=OUTER, 4=SEMI, 5=ANTI (SQL/pandas NULL != NULL!)
-// 3. Vertical & horizontal `concat` with explicit schema reconciliation
+// Multi-key GroupBy, 6-mode relational merge/join & schema-reconciled concat
+// (`zed/lib/dataframe/groupby_join.zed`, `PortCaps = []`): 11 Neumaier/quantile aggs, SQL
+// `NULL != NULL` 3-region join (`0..5`), and vertical/horizontal schema reconciliation.
 
 GJ_JOIN_INNER() -> int = 0;
 GJ_JOIN_LEFT() -> int = 1;
@@ -105,7 +101,8 @@ local gj_radix_pass8(ids: Vec(int), keys: Vec(int), min_k: int, div_step: int) -
 local gj_radix_5(ids: Vec(int), keys: Vec(int), min_k: int) -> Vec(int) =
     gj_radix_pass8(gj_radix_pass8(gj_radix_pass8(gj_radix_pass8(gj_radix_pass8(ids, keys, min_k, 1), keys, min_k, 8), keys, min_k, 64), keys, min_k, 512), keys, min_k, 4096);
 
-// Strictly O(N) base-8 LSD radix sort for bounded key spans (`< 32768`), with O(N log N) stable mergesort for arbitrary 64-bit keys.
+// Base-8 LSD radix sort in O(N) for bounded key spans (`< 32768`), falling back to O(N log N)
+// bottom-up stable mergesort for arbitrary 64-bit integer keys.
 local gj_sort_valid_pairs(k1: Vec(int), k2: Vec(int), kvalid: Vec(int)) -> Vec(int) {
     local ids = loop i {
         initial out: Vec(int) = [];
@@ -193,6 +190,7 @@ local gj_sort_f64(xs: Vec(f64)) -> Vec(f64) {
 
 // --- 1. Strictly O(N log N) Multi-Key `groupby(k1, k2).agg(...)` (All 11 Aggregations) ---
 
+/// Groups non-null `(k1, k2)` pairs and computes all 11 float aggregations (`status: -1` on mismatch).
 gj_groupby_agg(k1: Vec(int), k2: Vec(int), kvalid: Vec(int), fv: Vec(f64), fvalid: Vec(int)) -> GjGroupAgg {
     local n = k1.len;
     local zi: Vec(int) = [];
@@ -279,6 +277,7 @@ gj_groupby_agg(k1: Vec(int), k2: Vec(int), kvalid: Vec(int), fv: Vec(f64), fvali
 
 // --- 2. Strictly O((N + M) log(N + M)) 6-Mode Relational Merge/Join (3-Region Sweep) ---
 
+/// 2-key relational merge (`mode`: `0=INNER..5=ANTI`); uses `-1` for unmatched indices (`NULL != NULL`).
 gj_merge(
     lk1: Vec(int), lk2: Vec(int), lvalid: Vec(int),
     rk1: Vec(int), rk2: Vec(int), rvalid: Vec(int),
@@ -389,6 +388,8 @@ local gj_has_dup_col(names: Vec(int)) -> bool =
         bad' = loop j { initial d = false; while j < i && !d; d' = gj_gi(names, j, -1) == nm; }.d;
     }.bad;
 
+/// Plans vertical (`axis=0`, inner/outer) or horizontal (`axis=1`) concat (`status`: `0=ok, -1=shape,
+/// -2=dup col, -3=dtype conflict`; `-1` in `left_src`/`right_src` marks null-filled columns).
 gj_concat_schema(
     l_names: Vec(int), l_dtypes: Vec(int), l_rows: int,
     r_names: Vec(int), r_dtypes: Vec(int), r_rows: int,

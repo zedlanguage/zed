@@ -1,7 +1,6 @@
-// Self-hosted pure-Zed Perceus VFS path/`!/` chain normalization, zero-copy
-// immutable `VfsSlice` windows, idempotent `close_once` / non-closing `on_error`,
-// and honest public-API O(1) read & zero-copy subslice PMU benchmarks,
-// matching `crates/zed-rt/src/vfs/{path,slice}.rs`.
+// Perceus VFS path/`!/` chain normalization & zero-copy `VfsSlice` windows
+// (`zed/bootstrap_full/rt/vfs/slice.zed`, `PortCaps = []`; matches `crates/zed-rt/src/vfs/{path,slice}.rs`).
+// Enforces fail-closed traversal/NUL checks, overflow-proof subslicing, and idempotent `close_once`.
 
 vfs_err_ok() -> int = 0;
 vfs_err_unsafe_path() -> int = 1;
@@ -48,6 +47,8 @@ local vfs_s_slice_vec(v: Vec(int), s: int, e: int) -> Vec(int) =
 
 // --- 1. Fail-Closed VFS Path & `!/` Chain Normalization ---
 
+/// Normalizes a relative VFS path: rejects leading slashes, NUL bytes, `..`, and drive letters (`C:`),
+/// collapses `.` and repeated separators to `/`, and returns `(err, normalized_bytes)`.
 vfs_normalize_path(raw: Vec(int)) -> (int, Vec(int)) = {
     local bad0 = raw.len > 0 && (vfs_s_get(raw, 0, 0) == 47 || vfs_s_get(raw, 0, 0) == 92);
     local has_nul = loop i { while i < raw.len; initial n = false; n' = n || vfs_s_get(raw, i, 1) == 0; }.n;
@@ -85,6 +86,7 @@ vfs_normalize_entry_path(raw: Vec(int)) -> (int, Vec(int)) = {
     if r[0] != 0 { r } else if r[1].len == 0 { (vfs_err_unsafe_path(), []) } else { r }
 };
 
+/// Splits a nested `!/` container specification into non-empty path segments; rejects NUL or empty parts.
 vfs_split_chain(spec: Vec(int)) -> (int, Vec(Vec(int))) = {
     local empty_s: Vec(Vec(int)) = [];
     local has_nul = loop i { while i < spec.len; initial n = false; n' = n || vfs_s_get(spec, i, 1) == 0; }.n;
@@ -122,6 +124,7 @@ vfs_split_chain(spec: Vec(int)) -> (int, Vec(Vec(int))) = {
 vfs_slice_from_bytes(data: Vec(int), backing_id: int) -> VfsSlice =
     VfsSlice(data: data, offset: 0, len: data.len, backing_kind: vfs_backing_bytes(), closed: false, backing_id: backing_id);
 
+/// Returns a zero-copy subwindow `[rel_off, rel_off + sub_len)` with overflow-proof bounds checking.
 vfs_slice_subslice(s: VfsSlice, rel_off: int, sub_len: int) -> (int, VfsSlice) =
     if rel_off < 0 || sub_len < 0 || rel_off > s.len || sub_len > s.len - rel_off {
         (vfs_err_oob(), s)
@@ -157,7 +160,7 @@ local vf_bench_read_step(s: VfsSlice, mid: int, i: int, reps: int, acc: int) -> 
         vf_bench_read_step(s, mid, i + 1, reps, acc + b0 + b1 + id_b + 1)
     };
 
-// Zero-alloc O(1) harness invoking actual public `vfs_slice_read_byte` + `vfs_slice_identity`.
+/// Zero-alloc O(1) harness invoking actual public `vfs_slice_read_byte` + `vfs_slice_identity`.
 vfs_bench_read_byte_o1(s: VfsSlice, reps: int) -> int =
     vf_bench_read_step(s, if s.len >= 4096 { s.len div 4 } else { 0 }, 0, reps, 0);
 
@@ -171,8 +174,8 @@ local vf_bench_subslice_step(s: VfsSlice, base: int, win: int, i: int, reps: int
         vf_bench_subslice_step(s, base, win, i + 1, reps, acc + b0 + b1 + 1)
     };
 
-// O(1) zero-copy subslice harness calling actual `vfs_slice_subslice` + `vfs_slice_read_byte`
-// on an 8x-growing window (`s.len div 4`), proving constant tiny struct bytes & zero buffer copy.
+/// O(1) zero-copy subslice harness calling actual `vfs_slice_subslice` + `vfs_slice_read_byte`
+/// on an 8x-growing window (`s.len div 4`), proving constant tiny struct bytes and zero buffer copy.
 vfs_bench_zero_copy_subslice_o1(s: VfsSlice, reps: int) -> int = {
     local base = if s.len >= 4096 { s.len div 4 } else { 0 };
     local win = if s.len >= 4096 { s.len div 4 } else { s.len };

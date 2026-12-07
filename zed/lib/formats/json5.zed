@@ -1,6 +1,6 @@
-// Pure-Zed Codec Robustness Principle ("Be Liberal in What You Accept, Strict in What You Send Out"):
-// Full JSON5 resilient decoder + canonical RFC 8259 strict JSON encoder & opt-in RFC 8259 validator
-// (`R9-02c/data-formats`).
+// Resilient JSON5 decoder -> canonical RFC 8259 JSON transcoder & opt-in strict RFC 8259 validator
+// (`zed/lib/formats/json5.zed`, `PortCaps = []`): liberal input (comments, quotes, hex, trailing
+// commas), strict canonical RFC 8259 output. Pure, iterative, depth-capped.
 
 struct J5StrRes { next_pos: int = 0, out: [int] = [], err: int = 0 }
 
@@ -245,7 +245,8 @@ local j5_transcode_number(buf: [int], start: int, dst: [int], allow_nonfinite_nu
 
 // --- 4. Resilient JSON5 -> Strictly Canonical RFC 8259 JSON Transcoder ---
 
-// Decodes ANY valid JSON5 document iteratively (depth-capped) and emits strictly canonical RFC 8259 JSON!
+/// Decodes valid JSON5 iteratively (depth-capped) and emits strictly canonical RFC 8259 JSON;
+/// maps non-finite `Infinity`/`NaN` to `null` iff `allow_nonfinite_null`, else `#json5NonFinite`.
 json5_transcode_to_rfc8259(
     buf: [int], max_depth: int, allow_nonfinite_null: bool,
 ) -> [int] | #json5SyntaxError | #json5DepthExceeded | #json5UnterminatedComment | #json5TrailingBytes | #json5NonFinite {
@@ -402,6 +403,7 @@ local j5_strict_scan_num(buf: [int], start: int) -> int {
     }
 }
 
+/// Validates strict RFC 8259 JSON (rejecting all JSON5 relaxations); returns value count on success.
 json5_validate_rfc8259_strict(buf: [int], max_depth: int) -> int | #jsonStrictError | #jsonDepthExceeded {
     local n = buf.len();
     local lp = loop step {
@@ -462,7 +464,7 @@ json5_validate_rfc8259_strict(buf: [int], max_depth: int) -> int | #jsonStrictEr
 // --- 6. Linear O(N) Benchmark & Standalone 4-Way Parity Self-Check ---
 
 json5_bench_linear(n: int) -> int {
-    // Build JSON5 array of `n` objects `{k:0x1a,s:'hi',},` (comments, unquoted keys, hex, single quotes, trailing commas)
+    // Build JSON5 array of `n` objects `{k:0x1a,s:'hi',},` (unquoted keys, hex, single quotes, commas).
     local b_lp = loop i {
         initial acc: [int] = [91];
         while i < n;

@@ -1,7 +1,9 @@
-// Self-hosted R9-00b Dynamic Function Slot Operations (`zed/tooling/lsp_core/live_evolve/slot_ops.zed`).
+// Dynamic function slot operations (`zed/tooling/lsp_core/live_evolve/slot_ops.zed`, `PortCaps = []`).
 // Implements `zed/liveAddFn`, `zed/liveRemoveFn`, adaptive-tier `le_invoke_slot`,
 // `zed/liveStatus`, and O(1) zero-allocation status/alpha-cutoff probing.
 
+/// Handles `zed/liveAddFn`: validates ZIR and capability caps, appends a new atom/DAG/slot entry,
+/// and advances `live_epoch` without disturbing existing live values.
 le_handle_live_add_fn(sess: LiveEvolveSession, req: LiveAddReq) -> LiveEvolveResult = {
     local d_err = lsp_check_live_dispatch(sess.srv, lsp_m_live_add_fn(), sess.cap_mask, true);
     if d_err != jsonrpc_ok() {
@@ -69,6 +71,8 @@ le_handle_live_add_fn(sess: LiveEvolveSession, req: LiveAddReq) -> LiveEvolveRes
     }
 };
 
+/// Handles `zed/liveRemoveFn`: tombstones `slot_id`, reconciles owned roots/handles, runs 4-tier
+/// stack recovery, and retires or immediately reclaims the removed native code page.
 le_handle_live_remove_fn(sess: LiveEvolveSession, slot_id: int, dirty_root_ids: [int], snap: LiveStackSnapshot) -> LiveEvolveResult = {
     local d_err = lsp_check_live_dispatch(sess.srv, lsp_m_live_remove_fn(), sess.cap_mask, true);
     if d_err != jsonrpc_ok() {
@@ -125,6 +129,7 @@ le_handle_live_remove_fn(sess: LiveEvolveSession, slot_id: int, dirty_root_ids: 
     }
 };
 
+/// Invokes live slot `slot_id` under `lsp_cap_eval()`, promoting interpreted -> native at `jit_threshold`.
 le_invoke_slot(sess: LiveEvolveSession, slot_id: int) -> LiveInvokeResult =
     if sess.srv.is_shutdown {
         LiveInvokeResult(ok: false, err_code: jsonrpc_invalid_request(), sess: sess, promoted_to_native: false, tier: -1, version: 0)
@@ -154,6 +159,7 @@ le_invoke_slot(sess: LiveEvolveSession, slot_id: int) -> LiveInvokeResult =
         LiveInvokeResult(ok: true, err_code: jsonrpc_ok(), sess: s1, promoted_to_native: promote, tier: next_t, version: ler_get(sl.version, slot_id, 1))
     };
 
+/// Handles `zed/liveStatus`, returning version, tier, epochs, retired pages, and reuse basis points.
 le_handle_live_status(sess: LiveEvolveSession, slot_id: int) -> LiveSlotStatus = {
     local d_err = lsp_check_live_dispatch(sess.srv, lsp_m_live_status(), sess.cap_mask, false);
     if d_err != jsonrpc_ok() {
@@ -175,6 +181,7 @@ le_handle_live_status(sess: LiveEvolveSession, slot_id: int) -> LiveSlotStatus =
     }
 };
 
+/// O(1) zero-allocation (`ExpectZero`) slot status and alpha-cutoff probe (`-1` OOB, `-2` tombstoned).
 le_status_and_alpha_cutoff_o1(sess: LiveEvolveSession, slot_id: int, probe_alpha: int, probe_sig: int) -> int =
     if slot_id < 0 || slot_id >= sess.slots.count || !sess.srv.initialized || sess.srv.is_shutdown {
         -1

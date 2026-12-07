@@ -1,12 +1,6 @@
-// Pure-Zed Deterministic Linear RetainedHandle Pool with O(1) LRU Eviction & Zero-Leak Teardown
-// (`zed/bootstrap_full/rt/retained_port/pool.zed`).
-//
-// Port of `crates/zed-rt/src/retained_port/{pool_lru,pool}.rs`:
-// - O(1) open-addressed backward-shift hash index (zero tombstones, amortized O(1) resize)
-// - Free-slot stack recycling (bounded slot pool across unbounded wave churn, monotonic handle IDs)
-// - O(1) intrusive doubly-linked global & #untrusted LRU lists (MRU head, LRU tail)
-// - Exact upfront `rpool_can_admit` check preventing destructive pre-eviction on unadmittable #untrusted
-// - O(live) `rpool_release_all` teardown walking the intrusive global list.
+// Deterministic linear RetainedHandle pool with O(1) LRU eviction & teardown
+// (`zed/bootstrap_full/rt/retained_port/pool.zed`, `PortCaps = []`; matches `retained_port/pool*.rs`).
+// Combines backward-shift hashing, slot recycling, dual global/#untrusted LRU lists, and safe pre-admission.
 
 struct RpoolProfile {
     kind: int,
@@ -51,7 +45,7 @@ rpool_new(prof: RpoolProfile) -> RpoolHandlePool = RpoolHandlePool(
     retain_cnt: 0, hit_cnt: 0, patch_cnt: 0, cutoff_cnt: 0, invoke_cnt: 0, imm_cnt: 0, evict_cnt: 0, release_cnt: 0,
 );
 
-// Exact upfront admission check matching `crates/zed-rt/src/retained_port/pool_lru.rs:84-98`.
+/// Admission check ensuring `#untrusted` (`safety == 1`) entries never evict trusted entries.
 rpool_can_admit(p: RpoolHandlePool, cost: int, safety: int) -> bool =
     if cost > p.profile.port_resource_budget { false }
     else if safety == 1 {
@@ -103,6 +97,7 @@ local rpool_ht_del(p: RpoolHandlePool, sl: int) -> Vec(int) = {
             local cur = rpool_gi(ht, j, -1);
             if cur < 0 { ht' = ht; hole' = hole; j' = j; stop' = 1; } else {
                 local home = bitAnd(rpool_khash(rpool_gi(p.keys, cur, 0)), mask);
+                // Backward-shift `cur` into `hole` when its circular probe distance covers `hole`.
                 if bitAnd(j + cap - home, mask) >= bitAnd(j + cap - hole, mask) {
                     ht' = rpool_si(rpool_si(ht, hole, cur), j, -1); hole' = j; j' = bitAnd(j + 1, mask); stop' = 0;
                 } else { ht' = ht; hole' = hole; j' = bitAnd(j + 1, mask); stop' = 0; };
@@ -198,7 +193,8 @@ local rpool_insert_slot(p0: RpoolHandlePool, key: int, dyn_dig: int, cost: int, 
     (p4 with { ht = ht1 }, h)
 };
 
-// Dispatch kind: 0=Immediate, 1=RetainedMiss, 2=RetainedHitPatched, 3=RetainedHitEarlyCutoff.
+/// Dispatches a port call: `kind` is `0=Immediate`, `1=RetainedMiss`, `2=RetainedHitPatched`,
+/// or `3=RetainedHitEarlyCutoff` (unchanged `dyn_dig`). Never retains secret or unverified calls.
 rpool_dispatch(p0: RpoolHandlePool, key: int, dyn_dig: int, cost0: int, safety: int, action: int, verified: int) -> RpoolDispatch = {
     local cost = if cost0 < 1 { 1 } else { cost0 };
     if safety == 2 || action == 3 || verified == 0 {
@@ -234,14 +230,14 @@ rpool_dispatch(p0: RpoolHandlePool, key: int, dyn_dig: int, cost0: int, safety: 
 
 rpool_retain_secret_check(safety: int) -> int = if safety == 2 { 1 } else { 0 };
 
-// Strictly O(live) teardown walking intrusive global head list.
+/// Strictly O(live) teardown releasing every handle by walking the intrusive global list head.
 rpool_release_all(p0: RpoolHandlePool) -> RpoolHandlePool =
     loop st {
         initial p = p0; while st <= p0.live_cnt && p.gh >= 0;
         p' = rpool_remove_slot(p, p.gh, false);
     }.p;
 
-// Bounded-capacity LRU churn benchmark proving O(W) linear scaling and zero tombstone leak.
+/// Bounded-capacity LRU churn benchmark verifying O(W) linear scaling and zero tombstone growth.
 rpool_bench_lru_churn(waves: int) -> int = {
     local p0 = rpool_new(RpoolProfile(kind: 4, port_resource_budget: 800, mem_weight: 1, max_untrusted_handles: 4));
     local r = loop i {

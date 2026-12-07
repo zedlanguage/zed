@@ -1,9 +1,6 @@
-// Self-hosted pure-Zed PKZIP archive container codec,
-// wire-compatible with `crates/zed-rt/src/codec_archive/zip.rs`.
-//
-// Supports EOCD, ZIP64 EOCD Locator/Record, Central Directory, ZIP64 `0x0001` extra,
-// Local File Headers, Stored (`0`) extraction, DEFLATE (`8`) range parsing for
-// composition with `crc_deflate.zed`, canonical encode, ZipSlip, and cumulative limits.
+// PKZIP archive container codec (`zed/bootstrap_full/rt/codec_archive/zip.zed`, `PortCaps = []`):
+// EOCD + ZIP64 locator/extra (`0x0001`), Central Directory & LFH validation, Stored (0) decode/encode,
+// DEFLATE (8) range extraction for `zip_deflate.zed`, ZipSlip rejection, and anti-bomb caps.
 
 arc_zip_err_ok() -> int = 0;
 arc_zip_err_corrupt() -> int = 1;
@@ -240,6 +237,7 @@ local zp_parse_cd_and_lfh(data: Vec(int), pos: int, cd_end: int) -> ArcZipCdStep
 
 // --- 2. Public ZIP Metadata Parser, Stored Decoder & Canonical Encoder ---
 
+/// Parses EOCD/ZIP64 + Central Directory + LFHs, enforcing encryption, ZipSlip, entry, and ratio caps.
 arc_zip_parse_entries(data: Vec(int), max_out: int, max_entries: int, max_ratio: int) -> ArcZipParsed = {
     local empty: Vec(ArcZipMeta) = [];
     local eo = zp_locate_eocd(data);
@@ -275,6 +273,7 @@ arc_zip_parse_entries(data: Vec(int), max_out: int, max_entries: int, max_ratio:
     }
 };
 
+/// Extracts Stored (method 0) ZIP entries, verifying exact sizes and IEEE CRC-32 checksums.
 arc_zip_decode_stored(data: Vec(int), max_out: int, max_entries: int, max_ratio: int) -> ArcZipRes = {
     local empty: Vec(ArcZipEntry) = [];
     local p = arc_zip_parse_entries(data, max_out, max_entries, max_ratio);
@@ -368,6 +367,7 @@ arc_zip_encode_with_payloads(
     }
 };
 
+/// Encodes canonical Stored (method 0) PKZIP archive (`kinds`: `0=file, 1=dir`) with ZipSlip checks.
 arc_zip_encode_stored(paths: Vec(Vec(int)), kinds: Vec(int), payloads: Vec(Vec(int))) -> (int, Vec(int)) = {
     local empty: Vec(int) = [];
     local meta = loop i {

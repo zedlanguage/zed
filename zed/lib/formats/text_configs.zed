@@ -1,6 +1,6 @@
-// Pure-Zed text & configuration codecs: NDJSON, safe YAML 1.2 Core Schema
-// (with exact O(1) chained anchor table & anti-billion-laughs caps), and INI
-// (`R9-02c/data-formats`; TOML 1.0 lives in `formats/toml.zed`).
+// Text & configuration codecs (`zed/lib/formats/text_configs.zed`, `PortCaps = []`): strict NDJSON,
+// safe YAML 1.2 Core Schema (O(1) chained anchor table + anti-billion-laughs caps), and INI
+// (TOML 1.0 lives in `zed/lib/formats/toml.zed`). Pure, zero ambient capabilities.
 
 struct TcfgStats { records: int = 0, entries: int = 0, sections: int = 0, alias_expansions: int = 0, checksum: int = 0 }
 struct TcJsonStep { p: int = 0, mode: int = 0, stack: [int] = [], sp: int = 0, toks: int = 0, done: bool = false, err: int = 0 }
@@ -217,6 +217,7 @@ local tc_validate_json_line(buf: [int], s: int, e: int, max_depth: int) -> int {
     if st.err != 0 { st.err } else if !st.done || st.sp != 0 || st.toks == 0 { -1 } else { st.toks }
 }
 
+/// Validates BOM-stripped NDJSON where each non-blank line is strict RFC 8259 JSON capped at `max_depth`.
 tcfg_parse_ndjson(buf: [int], max_depth: int) -> TcfgStats | #ndjsonSyntaxError | #ndjsonDepthExceeded {
     local n = buf.len();
     local lp = loop {
@@ -380,6 +381,7 @@ local tc_yaml_commit_line(
     tc_ystep(np, docs, nodes + lw, aliases + la, nao, nal, ins_ht[0], ins_ht[1], naw, n_idx, n_ind, n_map, line_hash, 0)
 }
 
+/// Validates safe YAML 1.2 with O(1) chained anchors, enforcing `max_alias_expansions` and `max_nodes`.
 tcfg_parse_yaml_safe(
     buf: [int], max_alias_expansions: int, max_nodes: int,
 ) -> TcfgStats | #yamlSyntaxError | #yamlAliasBomb | #yamlUnknownAlias {
@@ -440,6 +442,7 @@ tcfg_parse_yaml_safe(
 
 // --- 3. INI Parser (`[section]`, `key = value` / `key: value`, `#`/`;` comments) ---
 
+/// Validates BOM-stripped UTF-8 INI files (`[section]`, `key = value` / `key: value`, `#`/`;` comments).
 tcfg_parse_ini(buf: [int]) -> TcfgStats | #iniSyntaxError {
     local n = buf.len();
     local lp = loop {

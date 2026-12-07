@@ -1,7 +1,6 @@
-// Tabular Delimited & Binary I/O Codecs (Postel-resilient CSV/TSV with BOM/CRLF/CR,
-// scientific floats & verbatim Infinity; canonical `\n` output; overflow-proof 64-bit
-// `ZDF1` wire; fail-closed tagged tables) & Zero-Copy Matrix Bridge (`zscore`, `cov`,
-// `corr`, `matmul`, Cholesky `ols_fit`). (JSON5 & NDJSON codecs live in `dataframe.zed`.)
+// Tabular I/O codecs & zero-copy matrix bridge (`zed/lib/dataframe/io_tensor.zed`, `PortCaps = []`):
+// Postel CSV/TSV with BOM/CRLF/scientific floats, overflow-proof 64-bit `ZDF1` wire, tagged tables,
+// and `zscore`, `cov`, `corr`, `matmul`, Cholesky `ols_fit` (JSON5/NDJSON live in `dataframe.zed`).
 
 struct IotTok { ok: int, is_null: int, val: f64 }
 struct IotNorm { ok: int, out: Vec(int) }
@@ -132,7 +131,7 @@ local iot_push_int_ascii(buf: Vec(int), n: int) -> Vec(int) =
         loop i { initial o = b0; while i < rev.len; o' = o.push(iot_gi(rev, rev.len - 1 - i, 48)); }.o
     };
 
-// Strips optional UTF-8 BOM and normalizes `\r\n` / standalone `\r` -> `\n` while validating CSV quote balance.
+// Strips optional UTF-8 BOM and normalizes `\r\n` / `\r` -> `\n` while checking CSV quote balance.
 local iot_norm_delim(bs: Vec(int)) -> IotNorm {
     local n = bs.len;
     local start = if n >= 3 && iot_gi(bs, 0, 0) == 239 && iot_gi(bs, 1, 0) == 187 && iot_gi(bs, 2, 0) == 191 { 3 } else { 0 };
@@ -212,6 +211,7 @@ local iot_parse_token_f64(bs: Vec(int), lo: int, hi: int) -> IotTok {
 
 // --- 1. Strictly O(N) CSV (`delim=44`) & TSV (`delim=9`) Reader (Postel) / Canonical Writer ---
 
+/// Parses CSV (`44`) or TSV (`9`) into row-major `(fv, valid)`; `status`: `0=ok, -1=args, -2=malformed`.
 iot_read_delim(raw_bytes: Vec(int), delim: int, has_header: bool) -> IotTable {
     if raw_bytes.len == 0 || (delim != 44 && delim != 9) { iot_err_tbl(-1) } else {
         local nm = iot_norm_delim(raw_bytes);
@@ -289,6 +289,7 @@ iot_to_columnar_wire(n_rows: int, n_cols: int, dtypes: Vec(int), iv: Vec(int), v
     }
 }
 
+/// Decodes a `ZDF1\x01` columnar wire buffer, verifying magic, byte layout, FNV-1a checksum, and dtypes.
 iot_read_columnar_wire(wire: Vec(int)) -> IotWireTable {
     local wlen = wire.len;
     local bytes_ok = loop i { initial g = 1; while i < wlen && g != 0; local b = iot_gi(wire, i, -1); g' = if b < 0 || b > 255 { 0 } else { 1 }; }.g;
@@ -313,6 +314,7 @@ iot_read_columnar_wire(wire: Vec(int)) -> IotWireTable {
     }
 }
 
+/// Imports a tagged table (`0=null,1=bool,2=int<=2^53,3=f64`), enforcing column homogeneity (`-2`).
 iot_import_tagged_table(tags: Vec(int), iv: Vec(int), fv: Vec(f64), n_rows: int, n_cols: int) -> IotTable {
     local total = n_rows * n_cols;
     if n_rows <= 0 || n_cols <= 0 || tags.len != total || iv.len != total || fv.len != total { iot_err_tbl(-1) } else {
@@ -341,7 +343,7 @@ iot_import_tagged_table(tags: Vec(int), iv: Vec(int), fv: Vec(f64), n_rows: int,
     }
 }
 
-// --- 3. Zero-Copy Numeric Matrix Bridge (`to_matrix`, `zscore`, `cov`, `corr`, `matmul`, Cholesky `ols_fit`) ---
+// --- 3. Zero-Copy Numeric Matrix Bridge (to_matrix, zscore, cov/corr, matmul, Cholesky OLS) ---
 
 iot_df_to_matrix(fv: Vec(f64), valid: Vec(int), n_rows: int, n_cols: int) -> IotMatrix {
     local total = n_rows * n_cols;
@@ -396,6 +398,7 @@ iot_matmul(a: IotMatrix, b: IotMatrix) -> IotMatrix {
     }
 }
 
+/// Solves OLS normal equations `X^T X beta = X^T y` via Cholesky; returns `status: -3` if rank-deficient.
 iot_ols_fit(x: IotMatrix, y: Vec(f64)) -> IotOlsFit {
     local nr = x.rows; local p = x.cols;
     local y_ok = loop r { initial g = 1; while r < y.len && g != 0; g' = if iot_is_finite(iot_gf(y, r, 0.0)) { 1 } else { 0 }; }.g;

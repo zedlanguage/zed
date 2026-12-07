@@ -1,5 +1,5 @@
-// Unified `DataValue` flat-arena model, O(1) zero-alloc format magic sniffer,
-// and cross-format lossless transcoding facade (`R9-02c/data-formats`).
+// Unified `DataValue` flat-arena model, O(1) zero-alloc format magic sniffer, and cross-format
+// lossless transcoding facade (`zed/lib/formats.zed`, `PortCaps = []`). Pure, zero host I/O.
 
 // --- Format ID constants ---
 fmt_id_unknown() -> int = 0;
@@ -153,6 +153,7 @@ fmt_push_container(a: FmtArena, kind: int, items: [int]) -> FmtPushOut {
 fmt_push_array(a: FmtArena, items: [int]) -> FmtPushOut = fmt_push_container(a, 6, items);
 fmt_push_map(a: FmtArena, kv_pairs: [int]) -> FmtPushOut = fmt_push_container(a, 7, kv_pairs);
 
+/// Stores a data-only opaque global/reduce reference (e.g. safe Pickle) with zero code execution.
 fmt_push_opaque_ref(a: FmtArena, mod_qual_bytes: [int], args_node: int) -> FmtPushOut {
     local id = a.kinds.len();
     local off = a.payload.len();
@@ -206,6 +207,7 @@ local fm_empty_plan() -> FmtTranscodePlan = {
     src_fmt: 0, dst_fmt: 0, node_count: 0, lossless: false, digest: 0,
 };
 
+/// Plans cross-format transcoding (`1..=15`) and checks binary/nesting losslessness (`#unknownFormat`).
 fmt_plan_transcode(a: FmtArena, src_fmt: int, dst_fmt: int) -> FmtTranscodePlan | #unknownFormat {
     if src_fmt < 1 || src_fmt > 15 || dst_fmt < 1 || dst_fmt > 15 {
         #unknownFormat
@@ -236,7 +238,7 @@ fmt_plan_transcode(a: FmtArena, src_fmt: int, dst_fmt: int) -> FmtTranscodePlan 
 
 // --- 3. Strictly O(1) Zero-Allocation Format Magic / Header Sniffer ---
 
-// Inspects at most the first 8 bytes (plus last byte for BSON EOO) in O(1) with ZERO heap allocations!
+/// O(1) zero-alloc format sniffer inspecting <= 8 header bytes (+ BSON EOO); returns ID `0..15`.
 fmt_sniff_magic_o1(buf: [int]) -> int {
     local n = buf.len();
     if n == 0 {

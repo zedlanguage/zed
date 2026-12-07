@@ -1,12 +1,7 @@
-// Self-hosted incremental JIT REPL and single-file script runner facade
-// in pure Zed (`R9-01b/repl-script`, `design/06-01 §1.5`).
-//
-// Coordinates:
-// - Structured `:type`, `:doc`, `:reset`, `:time`, `:quit`, `:undo` REPL commands
-// - Single-file `#!/usr/bin/env zedc` script runner with explicit capability
-//   enforcement (zero ambient I/O), deterministic arg passing, and line offsets
-// - Alpha-invariant comment-insensitive `CompileDag` query-cache keys and
-//   per-cell dependency invalidation with atomic rollback on errors
+// Incremental JIT REPL & single-file script runner facade (`zed/tooling/repl.zed`, `PortCaps = []`).
+// Plans `#!/usr/bin/env zedc` scripts with capability checks and comment-invariant alpha hashes,
+// and dispatches core (`:type`, `:doc`, `:reset`, `:time`, `:quit`, `:undo`) plus inverse-Futamura
+// (`:mode`, `:zir`, `:eval-zir`, `:compile-zir`, `:parity`, `:redef`) commands.
 
 // --- Public status & capability constants ---
 repl_status_ok() -> int = 0;
@@ -55,7 +50,7 @@ repl_type_name(ty_tag: int) -> Utf8String | #invalidTypeTag =
     else if ty_tag == 4 { "()" }
     else { #invalidTypeTag };
 
-// Deterministic `:doc <sym>` lookup over core REPL/script builtins (fail-closed `#notFound`).
+/// Deterministic `:doc <sym>` lookup over core REPL/script builtins (fail-closed `#notFound`).
 repl_doc_summary(sym_code: int) -> Utf8String | #notFound =
     if sym_code == 1 { "int: exact unbounded signed integer" }
     else if sym_code == 2 { "bool: boolean truth value (true | false)" }
@@ -166,6 +161,8 @@ local rf_hash_slice(src: Bytes, s: int, e: int) -> int =
 
 // --- 1. Single-File Script Runner Planning & Capability Enforcement ---
 
+/// Validates NUL-free script source and capability subset containment, strips optional `#!`
+/// shebang (recording `line_offset = 1`), and computes a comment/whitespace-invariant token hash.
 repl_plan_script(
     script_src: Bytes,
     required_caps: int,
@@ -260,6 +257,8 @@ repl_plan_script(
 
 // --- 2. Structured REPL Command Dispatch (`:type`, `:doc`, `:reset`, `:time`, `:quit`, `:undo`) ---
 
+/// Dispatches core REPL colon commands (`:type`, `:doc`, `:reset`, `:time`, `:quit`, `:undo`),
+/// treating non-colon input as a regular expression evaluation reply.
 repl_dispatch_command(
     line: Bytes,
     eval_val: int,
@@ -415,6 +414,8 @@ repl_cap_subset_futamura(req: int, granted: int) -> bool =
 
 local rf_is_cmd_char(b: int) -> bool = rf_is_id_cont(b) || b == 45;
 
+/// Dispatches inverse-Futamura commands (`:mode`, `:zir`, `:eval-zir`, `:compile-zir`, `:parity`,
+/// `:redef`, `:undo`) with capability enforcement, delegating core commands to `repl_dispatch_command`.
 repl_dispatch_futamura_command(
     line: Bytes,
     granted_caps: int,

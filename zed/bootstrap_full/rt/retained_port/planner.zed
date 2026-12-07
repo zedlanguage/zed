@@ -1,11 +1,6 @@
-// Pure-Zed Cross-Port Rule-6 Retention Admission Knapsack
-// (`zed/bootstrap_full/rt/retained_port/planner.zed`).
-//
-// Port of `crates/zed-rt/src/retained_port/{types,planner}.rs`:
-// - Five-tier PortStratum lattice & PortSafety (@cryptosafe/#secret refusal, #untrusted caps)
-// - All 4 PortRetentionProfile presets (#tiny, #balanced, #throughput, #playground) + custom
-// - Exact Rule-6 PPM profitability inequality & cross-multiplied rational density mergesort
-// - O(1) open-addressed per-port accumulator table guaranteeing true O(N log N) across N ports.
+// Cross-port Rule-6 retention admission knapsack (`zed/bootstrap_full/rt/retained_port/planner.zed`,
+// `PortCaps = []`; ports `crates/zed-rt/src/retained_port/{types,planner}.rs`). Enforces safety/stratum
+// checks, PPM profitability, rational density mergesort, and O(1) open-addressed per-port budgets.
 
 struct RpknProfile {
     kind: int,
@@ -52,6 +47,7 @@ rpkn_profile_by_id(pid: int) -> RpknProfile = match pid {
     _ -> rpkn_profile_playground(),
 };
 
+/// Packs `(tier, depth)` into a monotonically ordered stratum key (`tier * 65536 + depth`).
 rpkn_stratum(tier: int, depth: int) -> int = tier * 65536 + depth;
 
 local rpkn_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
@@ -97,6 +93,7 @@ local rpkn_eval_cand(c: RpknCand, prof: RpknProfile) -> (int, int, int, int, int
         }
     };
 
+// Compares exact rational densities `a_lhs / a_rc > b_lhs / b_rc` via quotient + remainder to avoid overflow.
 local rpkn_better_elig(
     a_lhs: int, a_rc: int, a_site: int, a_idx: int,
     b_lhs: int, b_rc: int, b_site: int, b_idx: int,
@@ -152,7 +149,8 @@ local rpkn_port_lookup(p_ht: Vec(int), p_ids: Vec(int), port_id: int) -> (int, i
     (lp.found, lp.pos)
 };
 
-// Solves Rule-6 cross-port retention admission deterministically in strictly O(N log N).
+/// Solves Rule-6 cross-port retention admission deterministically in O(N log N), refusing
+/// unverified/secret candidates and enforcing per-port resource and untrusted handle budgets.
 rpkn_plan_retention(cands: Vec(RpknCand), prof: RpknProfile) -> RpknPlanOut = {
     local p1 = loop i {
         initial acts: Vec(int) = []; initial rejs: Vec(int) = []; initial savs: Vec(int) = []; initial rall: Vec(int) = [];
@@ -202,7 +200,7 @@ rpkn_plan_retention(cands: Vec(RpknCand), prof: RpknProfile) -> RpknPlanOut = {
     RpknPlanOut(actions: kn.acts, rejects: kn.rejs, net_saved: p1.savs, res_alloc: kn.rall, total_resources: kn.tot_r, retained_count: kn.ret_c)
 };
 
-// Pre-built N-distinct-port fixture for O(N log N) hardware-PMU scaling (proving zero O(N^2) port scan).
+/// Pre-builds an N-distinct-port fixture for O(N log N) hardware-PMU scaling benchmarks.
 rpkn_build_distinct_ports(n: int) -> Vec(RpknCand) =
     loop i {
         initial cs: Vec(RpknCand) = []; while i < n;

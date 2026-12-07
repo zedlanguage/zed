@@ -1,5 +1,5 @@
-// Pure-Zed MessagePack & RFC 8949 Canonical CBOR binary codecs with iterative
-// anti-OOM depth/item-capped decoders (`R9-02c/data-formats`).
+// MessagePack & RFC 8949 Canonical CBOR binary codecs (`zed/lib/formats/msgpack_cbor.zed`,
+// `PortCaps = []`): encoders + iterative anti-OOM depth/item-capped decoders. Pure, zero I/O.
 
 struct MpcbStats {
     items: int = 0,
@@ -69,7 +69,7 @@ local mc_append(dst: [int], src: [int]) -> [int] {
     lp.out
 }
 
-// --- 1. MessagePack Encoders (`fixint`/`int8..64`/`uint8..64`/`f32`/`f64`/`str`/`bin`/`array`/`map`/`ext`) ---
+// --- 1. MessagePack Encoders (fixint, int/uint 8..64, f32/f64, str, bin, array, map, ext) ---
 
 mpcb_mp_enc_nil(out: [int]) -> [int] = out.push(0xC0);
 mpcb_mp_enc_bool(out: [int], v: bool) -> [int] = out.push(if v { 0xC3 } else { 0xC2 });
@@ -139,6 +139,8 @@ mpcb_mp_enc_ext(out: [int], ext_type: int, raw: [int]) -> [int] {
 
 // --- 2. Iterative Anti-OOM MessagePack Validator / Decoder ---
 
+/// Iteratively validates a MessagePack value bounded by `max_depth` and `max_items`; rejects
+/// reserved byte `0xC1` (`#mpInvalidByte`), truncation, cap overflow, and trailing bytes.
 mpcb_mp_validate(
     buf: [int], max_depth: int, max_items: int,
 ) -> MpcbStats | #mpTruncated | #mpInvalidByte | #mpLimitExceeded | #mpTrailingBytes {
@@ -336,6 +338,8 @@ local mc_cbor_step_item(
     }
 }
 
+/// Iteratively validates RFC 8949 CBOR bounded by `max_depth`/`max_items`. When `canonical == true`,
+/// rejects indefinite lengths, non-minimal arg widths, and unsorted/duplicate map keys (§4.2).
 mpcb_cbor_validate(
     buf: [int], canonical: bool, max_depth: int, max_items: int,
 ) -> MpcbStats | #cborTruncated | #cborNonCanonical | #cborLimitExceeded | #cborTrailingBytes {

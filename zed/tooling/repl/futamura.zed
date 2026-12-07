@@ -1,5 +1,5 @@
-// Self-hosted inverse-Futamura four-mode REPL engine, adaptive tiering,
-// chunked `LiveCodeTable`, and leak-free live `:redef`/`:undo` (`zed/tooling/repl/futamura.zed`).
+// Inverse-Futamura four-mode REPL engine, adaptive tiering, chunked `LiveCodeTable`, and
+// leak-free live `:redef`/`:undo` (`zed/tooling/repl/futamura.zed`, `PortCaps = []`).
 // Implements `design/05-compilation-and-runtime/08-inverse-futamura-and-live-evolution.md`.
 
 rfut_mode_auto() -> int = 0;
@@ -41,6 +41,7 @@ struct FutamuraRedefOut { session: FutamuraSession, checkpoint: int, swapped: bo
 rfut_cap_subset(req: int, granted: int) -> bool =
     req >= 0 && req <= 1023 && granted >= 0 && granted <= 1023 && bitAnd(req, granted) == req;
 
+/// Computes the profile-scaled adaptive JIT promotion call threshold from codegen/interp/native costs.
 rfut_jit_threshold(profile: int, codegen_cost: int, interp_cost: int, native_cost: int) -> int | #invalidConfig {
     if profile < 0 || profile > 3 || codegen_cost <= 0 || native_cost < 0 || interp_cost <= native_cost { #invalidConfig }
     else {
@@ -146,6 +147,7 @@ local rf_undo_slot_bindings(
 
 // --- 1. Session Lifecycle, Mode Switching, Define, Call & Adaptive Promotion ---
 
+/// Allocates a chunked 32-slot-per-leaf `FutamuraSession` (`max_slots in 1..=4096`).
 rfut_session_new(max_slots: int, profile: int, mode: int, granted_caps: int) -> FutamuraSession | #invalidConfig {
     if max_slots <= 0 || max_slots > 4096 || profile < 0 || profile > 3 || mode < 0 || mode > 2 || granted_caps < 0 || granted_caps > 1023 {
         #invalidConfig
@@ -221,6 +223,7 @@ rfut_define_fn(
     }
 }
 
+/// Verifies `m` against `granted_caps` and installs it into `slot_id`, retiring any replaced page.
 rfut_define_zir(
     s: FutamuraSession, slot_id: int, m: FzirModule,
 ) -> FutamuraSession | #invalidSlot | #invalidZir | #invalidConfig | #capDenied {
@@ -273,6 +276,7 @@ local rf_eval_tier(
     }
 }
 
+/// Invokes `slot_id` on `arg`, promoting from ZIR interpretation to a W^X native page at `threshold`.
 rfut_call_slot(
     s: FutamuraSession, slot_id: int, arg: int,
 ) -> FutamuraCallOut | #invalidSlot | #fnRemoved | #capDenied | #invalidZir | #divByZero {
@@ -388,6 +392,7 @@ local rf_commit_redef_body(inp: RfRedefIn) -> FutamuraRedefOut = {
 local rf_commit_redef(s: FutamuraSession, slot_id: int, old: FutamuraSlot, new_alpha: int, new_sig: int, new_mul: int, new_add: int, req_caps: int, m: FzirModule) -> FutamuraRedefOut =
     rf_commit_redef_body(RfRedefIn(s: s, slot_id: slot_id, old: old, new_alpha: new_alpha, new_sig: new_sig, new_mul: new_mul, new_add: new_add, req_caps: req_caps, m: m));
 
+/// Live-redefines `slot_id` (Checkpoint 1 alpha cutoff, 2 body swap, 3 sig drop) with single-step undo.
 rfut_redef_fn(
     s: FutamuraSession, slot_id: int, new_alpha: int, new_sig: int,
     new_mul: int, new_add: int, req_caps: int,
@@ -420,6 +425,7 @@ rfut_redef_zir(
     }
 }
 
+/// Atomically reverts the last `:redef`, restoring invalidated bindings and draining retired pages.
 rfut_undo_redef(s: FutamuraSession) -> FutamuraSession | #emptyHistory | #capDenied {
     if !rfut_cap_subset(768, s.granted_caps) { #capDenied }
     else if !s.undo.valid || rfut_get_slot(s, s.undo.slot_id).tombstoned { #emptyHistory }
@@ -446,6 +452,7 @@ rfut_undo_redef(s: FutamuraSession) -> FutamuraSession | #emptyHistory | #capDen
     }
 }
 
+/// Tombstones `slot_id`, drops dependent bindings, clears matching undo history, and reclaims pages.
 rfut_remove_fn(s: FutamuraSession, slot_id: int) -> FutamuraSession | #invalidSlot | #capDenied {
     if slot_id < 0 || slot_id >= s.slots_cap { #invalidSlot }
     else if !rfut_cap_subset(768, s.granted_caps) { #capDenied }
@@ -467,6 +474,7 @@ rfut_remove_fn(s: FutamuraSession, slot_id: int) -> FutamuraSession | #invalidSl
     }
 }
 
+/// Conservation check: asserts zero retired pages, exact binding counts, and exact active page accounting.
 rfut_verify_reconciled(s: FutamuraSession) -> bool = {
     local eq_lens = s.bind_slot.len == s.bind_val.len && s.bind_slot.len == s.bind_state.len && s.bind_slot.len == s.bind_ver.len;
     local bc = loop i {

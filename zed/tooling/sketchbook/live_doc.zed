@@ -1,12 +1,6 @@
-// Self-hosted R9-01b reactive Live Documents engine (`Markdown + Zed cells + {@eval}`)
-// in pure Zed (`design/06-tooling-and-architecture/01-tooling-and-ide.md §1.6`).
-//
-// Invariants:
-// - Prose-edit ZIR invariance: adding, removing, or editing Markdown prose blocks leaves
-//   `ldoc_compiled_zir_digest` bit-for-bit unchanged (only Zed code cells hash into ZIR).
-// - Deterministic O(B) stale-cell detection across all `{@eval}` inline output slots.
-// - Atomic incremental sync & fail-closed RFC-8259 JSON snapshot export refusing missing
-//   cell references (`#invalidCellRef`) and unsynced stale slots when `require_fresh` is set.
+// `zed/tooling/sketchbook/live_doc.zed` — Reactive Live Documents (`Markdown + Zed + {@eval}`).
+// Preserves prose-invariant ZIR digests across Markdown edits, detects stale `{@eval}` slots in
+// O(B), and performs atomic sync and fail-closed RFC-8259 JSON snapshot export (`PortCaps = []`).
 
 // --- Block kinds & error codes ---
 ldoc_ok() -> int = 0;
@@ -89,8 +83,8 @@ ldoc_validate_dims(doc: LiveDoc) -> bool = {
 };
 
 // --- 1. Prose-Invariant Compiled ZIR Digest ---
-// Hashes ONLY `ldoc_kind_code()` blocks in document order; Markdown prose additions,
-// deletions, and edits leave this digest bit-for-bit identical.
+/// Hashes ONLY `ldoc_kind_code()` blocks in document order; Markdown prose additions,
+/// deletions, and edits leave this digest bit-for-bit identical.
 ldoc_compiled_zir_digest(doc: LiveDoc) -> int =
     if !ldoc_validate_dims(doc) {
         -1
@@ -113,7 +107,7 @@ ldoc_compiled_zir_digest(doc: LiveDoc) -> int =
         lp.h
     };
 
-// Appends a Markdown prose block without affecting any code cell or ZIR digest.
+/// Appends a Markdown prose block without affecting any code cell or ZIR digest.
 ldoc_append_prose(doc: LiveDoc, prose_hash: int) -> LiveDoc = LiveDoc(
     block_kinds: doc.block_kinds.push(ldoc_kind_prose()),
     cell_refs: doc.cell_refs.push(-1),
@@ -124,6 +118,8 @@ ldoc_append_prose(doc: LiveDoc, prose_hash: int) -> LiveDoc = LiveDoc(
 );
 
 // --- 2. Deterministic O(B) Stale `{@eval}` Detection ---
+/// Scans all `{@eval}` blocks in O(B) and reports indices whose cached digest differs from
+/// `live_digests`; returns `ldoc_err_invalid_cell_ref()` on any out-of-range cell reference.
 ldoc_detect_stale(doc: LiveDoc, live_digests: [int]) -> LiveDocStaleReport =
     if !ldoc_validate_dims(doc) {
         LiveDocStaleReport(ok: false, err: ldoc_err_bad_dims(), stale_count: 0, stale_blocks: [], eval_total: 0)
@@ -158,6 +154,8 @@ ldoc_detect_stale(doc: LiveDoc, live_digests: [int]) -> LiveDocStaleReport =
     };
 
 // --- 3. Atomic Incremental Sync of `{@eval}` Outputs ---
+/// Atomically refreshes stale `{@eval}` cached values and digests in one pass, advancing
+/// `doc.revision` when at least one slot updates or returning `doc` unmodified on invalid refs.
 ldoc_sync_outputs(doc: LiveDoc, live_vals: [int], live_digests: [int]) -> LiveDocSyncResult =
     if !ldoc_validate_dims(doc) || live_vals.len != live_digests.len {
         LiveDocSyncResult(ok: false, err: ldoc_err_bad_dims(), doc: doc, synced_count: 0, zir_digest: -1)
@@ -204,6 +202,8 @@ ldoc_sync_outputs(doc: LiveDoc, live_vals: [int], live_digests: [int]) -> LiveDo
     };
 
 // --- 4. Atomic Snapshot Export (Strict RFC-8259 JSON, Fail-Closed on Stale) ---
+/// Exports a `zmd-snapshot` RFC-8259 JSON document, failing closed with `ldoc_err_stale_snapshot()`
+/// when `require_fresh` is true and any `{@eval}` slot remains unsynced.
 ldoc_export_snapshot_json(doc: LiveDoc, live_digests: [int], require_fresh: bool) -> LiveDocExport = {
     local rep = ldoc_detect_stale(doc, live_digests);
     if !rep.ok {

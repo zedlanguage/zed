@@ -1,5 +1,5 @@
-// Ring-2 fail-closed HTTP/1.1 parser & serializer (RFC 9112 anti-smuggling / anti-CRLF)
-// (`R9-02c/ring2-crypto`).
+// Fail-closed RFC 9112 HTTP/1.1 parser & serializer (`zed/lib/net.zed`, `PortCaps = []`):
+// pure anti-smuggling / anti-CRLF wire codec with zero host socket dependencies.
 
 // --- 1. Strict HTTP/1.1 Byte Classification & Early-Stopping Scanners ---
 
@@ -107,6 +107,7 @@ http_trim_right(raw: [int], start: int, end: int) -> int {
     lp.cur
 }
 
+/// Parses trimmed ASCII decimal unsigned int (`0..=1_000_000_000`); returns `#httpInvalidHeader`.
 http_parse_uint_strict(raw: [int], start: int, end: int) -> int | #httpInvalidHeader {
     local s = http_trim_left(raw, start, end);
     local e = http_trim_right(raw, s, end);
@@ -133,6 +134,7 @@ http_hex_val(b: int) -> int =
     else if b >= 97 && b <= 102 { b - 87 }
     else { -1 };
 
+/// Parses a chunk-size hex prefix (1..=7 hex digits, capped at 16 MiB); returns `-1` on error.
 http_parse_hex_chunk_size(raw: [int], start: int, end: int) -> int {
     if start >= end || end - start > 7 {
         -1
@@ -340,6 +342,8 @@ http_parse_header_line(raw: [int], start: int, end: int) -> HttpHeaderInfo {
 http_make_req(ml: int, tl: int, hc: int, cl: int, has_cl: bool, bo: int, bl: int, dl: int) -> HttpRequest =
     { method_len: ml, target_len: tl, header_count: hc, content_length: cl, has_content_length: has_cl, body_offset: bo, body_len: bl, decoded_len: dl };
 
+// Scans up to 256 CRLF-delimited header lines; `err_code`: 1=CRLF/CTL, 2=smuggling/obs-fold/
+// dup Host/CL/TE, 3=invalid header syntax, 4=unexpected EOF before blank terminator line.
 local http_scan_headers(raw: [int], start_pos: int) -> HttpHdrScan {
     local lp = loop step {
         initial pos = start_pos; initial done = false; initial err_code = 0;
@@ -432,6 +436,8 @@ http_uint_ascii(n: int) -> [int] {
     }
 }
 
+/// Serializes an HTTP/1.1 request with `Host` and `Content-Length`, rejecting control/CRLF
+/// injection (`#httpCrlfInjection`) and non-tchar methods (`#httpInvalidHeader`).
 http_serialize_request(method: [int], target: [int], host: [int], body: [int]) -> [int] | #httpCrlfInjection | #httpInvalidHeader {
     if method.len() == 0 || target.len() == 0 || host.len() == 0
         || http_has_forbidden_ctl(method, false) || http_has_forbidden_ctl(target, false) || http_has_forbidden_ctl(host, false)

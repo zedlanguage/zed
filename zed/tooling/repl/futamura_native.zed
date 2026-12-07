@@ -1,7 +1,8 @@
-// Independent M2/M4 W^X native code-page executor and source-to-native
-// four-mode parity verifier (`zed/tooling/repl/futamura_native.zed`).
-// Decodes sealed native opcodes `100..=112` directly without calling `fz_eval_ops`.
+// Independent M2/M4 W^X native code-page executor and source-to-native four-mode parity verifier
+// (`zed/tooling/repl/futamura_native.zed`, `PortCaps = []`). Decodes sealed native opcodes `100..=112`
+// directly without calling `fz_eval_ops`.
 
+/// Converts a parsed `FparseZirPacket` into an unverified `FzirModule` ready for `fzir_verify_module`.
 fzir_from_packet(p: FparseZirPacket) -> FzirModule =
     FzirModule(
         ops: p.ops, arg_a: p.arg_a, arg_b: p.arg_b, param_count: p.param_count, ret_ty: p.ret_ty,
@@ -110,6 +111,7 @@ local fzn_exec_body(inp: FznExecIn) -> FzirEvalOut | #invalidZir | #divByZero {
     }
 }
 
+/// Executes a sealed RX `FzirWxPage` on `arg0` after verifying capability subset and code checksum.
 fzn_exec_page(
     page: FzirWxPage,
     arg0: int,
@@ -160,6 +162,7 @@ local fzn_parity_body(inp: FznParityIn) -> FzirParityVerdict | #invalidZir | #ca
     }
 }
 
+/// Verifies four-mode parity (`M1_zir == M2_native == M3_zir == M4_native`) over `src[start_p..end_p)`.
 fzir_check_four_mode_parity_src_range(src: Bytes, start_p: int, end_p: int, m3: FzirModule, arg0: int, granted_caps: int) -> FzirParityVerdict | #invalidZir | #capDenied | #divByZero | #parityMismatch =
     fzn_parity_body(FznParityIn(src: src, start_p: start_p, end_p: end_p, m3: m3, arg0: arg0, granted_caps: granted_caps));
 
@@ -171,9 +174,10 @@ fzir_check_four_mode_parity_src(
 ) -> FzirParityVerdict | #invalidZir | #capDenied | #divByZero | #parityMismatch =
     fzir_check_four_mode_parity_src_range(src, 0, src.len, m3, arg0, granted_caps);
 
+/// Linear O(N) scaling driver running 4-mode parity across `n` compiled affine source functions.
 fzir_bench_compile_promote_batch(n: int) -> int = {
     local caps = fzir_cap_eval() + fzir_cap_live_patch();
-    // Pre-built source strings: `fn(p) = p * 2 + 1`, `fn(p) = p * 3 + 2`, `fn(p) = p * 5 + 3`, `fn(p) = p * 7 + 4`
+    // Pre-built sources: `fn(p) = p * {2,3,5,7} + {1,2,3,4}`.
     local s0 = Bytes(102, 110, 40, 112, 41, 32, 61, 32, 112, 32, 42, 32, 50, 32, 43, 32, 49);
     local s1 = Bytes(102, 110, 40, 112, 41, 32, 61, 32, 112, 32, 42, 32, 51, 32, 43, 32, 50);
     local s2 = Bytes(102, 110, 40, 112, 41, 32, 61, 32, 112, 32, 42, 32, 53, 32, 43, 32, 51);
@@ -193,6 +197,7 @@ fzir_bench_compile_promote_batch(n: int) -> int = {
     }.acc
 };
 
+/// Linear O(N) scaling driver verifying an `n`-op SSA ZIR module via `fzir_verify_module`.
 fzir_bench_verify_linear(n: int) -> int = {
     local b = loop i {
         while i < n;

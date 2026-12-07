@@ -1,6 +1,5 @@
-// CSR slot-to-roots inverted index builder (`zed/tooling/lsp_core/live_evolve/root_index.zed`).
-// Builds `off[0..=n_slots]` and `ids[0..root_count]` in O(R + S) via three-pass
-// iterative counting sort with zero recursion.
+// CSR slot-to-roots index builder (`zed/tooling/lsp_core/live_evolve/root_index.zed`, `PortCaps = []`).
+// Builds `off[0..=n_slots]` and `ids[0..root_count]` in O(R + S) via three-pass iterative counting sort.
 
 struct LerRootIndex {
     off: [int],
@@ -35,6 +34,7 @@ local lri_place(ps: [int], ns: int, off: [int]) -> [int] =
         cur' = if pos >= 0 { lri_set(cur, sid, pos + 1) } else { cur };
     }.ids;
 
+/// Builds a CSR index mapping each slot `s in 0..n_slots` to root indices with `producer_slot[r] == s`.
 ler_build_root_index(producer_slot: [int], n_slots: int) -> LerRootIndex = {
     local ns = if n_slots < 1 { 1 } else { n_slots };
     local off = lri_prefix(lri_count(producer_slot, ns), ns);

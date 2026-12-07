@@ -1,6 +1,6 @@
 // Time-travel Replay / Seek / StepBack / Continue live-edit debugger engine
-// with unit-DAG dirty-cone reuse and Adapton early cutoff
-// (`zed/tooling/live_debug/replay_edit.zed`).
+// (`zed/tooling/live_debug/replay_edit.zed`, `PortCaps = []`). Validates acyclic unit DAGs,
+// computes dirty cones, reuses pre-edit checkpoints, and applies Adapton early cutoff.
 
 re_ok() -> int = 0;
 re_err_invalid_tick() -> int = -1;
@@ -73,6 +73,7 @@ re_compute_log_checksum(ports: [int]) -> int = loop {
 
 // --- 1. Iterative O(V + E) Graph Validator (Acyclicity & Determinism) ---
 
+/// Validates CSR transpose symmetry, strict topological ordering (`dst > u`), opcodes, and determinism.
 re_validate_graph(g: ReUnitGraph) -> int = {
     local u_cnt = g.unit_count;
     local e_cnt = g.succ_dst.len;
@@ -143,6 +144,7 @@ local re_apply_edit_to_graph(g: ReUnitGraph, req: ReEditRequest) -> ReUnitGraph 
         deterministic: g.deterministic,
     );
 
+/// Returns a `0/1` reachability mask of all downstream units reachable from `seed_unit` via BFS.
 re_compute_dirty_cone(g: ReUnitGraph, seed_unit: int) -> [int] = {
     local dirty0 = re_set(re_fill(g.unit_count, 0), seed_unit, 1);
     loop {
@@ -234,11 +236,13 @@ local re_run_fresh_core(
     )
 };
 
+/// Executes `g` from scratch over `ports` starting at `init_carry`, recording per-tick checkpoints.
 re_run_fresh(g: ReUnitGraph, ports: [int], init_carry: int) -> ReSession = {
     local v = re_validate_graph(g);
     if v != re_ok() { re_empty_session(v) } else { re_run_fresh_core(g, g, ports, init_carry, ports.len) }
 };
 
+/// Reference from-scratch execution switching from `g` to the edited graph at `req.edit_tick`.
 re_run_fresh_with_edit(g: ReUnitGraph, ports: [int], init_carry: int, req: ReEditRequest) -> ReSession = {
     local v = re_validate_graph(g);
     if v != re_ok() {
@@ -336,6 +340,8 @@ local re_fail_outcome(err: int) -> ReReplayOutcome =
         reused_checkpoints: 0, reused_unit_evals: 0, recomputed_unit_evals: 0, early_cutoffs: 0, dirty_cone_size: 0,
     );
 
+/// Replays a live edit from `req.edit_tick`, reusing pre-edit checkpoints and skipping unchanged units
+/// via early cutoff; fails closed on corrupt log checksums, port divergence, or non-deterministic edits.
 re_replay_continue(
     g: ReUnitGraph, sess: ReSession, observed_ports: [int], req: ReEditRequest,
 ) -> ReReplayOutcome = {
@@ -426,6 +432,7 @@ re_replay_continue(
     }
 };
 
+/// Compares two completed sessions for bit-exact equality across ticks, digests, and unit memos.
 re_sessions_equal(a: ReSession, b: ReSession) -> bool =
     if !a.ok || !b.ok || a.tick_count != b.tick_count || a.unit_count != b.unit_count
         || a.log_checksum != b.log_checksum || a.unit_memo.len != b.unit_memo.len
@@ -457,7 +464,7 @@ re_default_pipeline_graph() -> ReUnitGraph =
         deterministic: [1, 1, 1, 1, 1, 1],
     );
 
-// O(N) scaling driver: full timeline build + midpoint live-edit Replay/Continue.
+/// O(N) scaling driver: full timeline build + midpoint live-edit Replay/Continue.
 bench_replay_continue_linear(n_ticks: int) -> int = {
     local g = re_default_pipeline_graph();
     local ports = loop {

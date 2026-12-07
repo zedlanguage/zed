@@ -1,8 +1,7 @@
-// Self-hosted Unified Live-Evolution Verification Coordinator (`zed/tooling/live_evolve.zed`).
-// Composes with `repl/futamura_zir.zed`, `live_evolve/recovery.zed`, `lsp_core/live_evolve*`, and `repl/futamura*`.
-// Coordinates 3-checkpoint live evolution, dynamic add/remove, adaptive promotion, QSBR epochs,
-// Perceus conservation, 4-tier stack recovery, fail-closed ZIR/security/envelope checks,
-// RFC-8259 JSON (`"schema":"zed.live_evolve.verify.v1"`), and hardware-PMU scaling drivers.
+// Unified Live-Evolution verification coordinator (`zed/tooling/live_evolve.zed`, `PortCaps = []`).
+// Composes `repl/futamura_zir`, `live_evolve/recovery`, `lsp_core/live_evolve*`, and `repl/futamura*`.
+// Coordinates 3-checkpoint live evolution, dynamic add/remove, adaptive JIT promotion, QSBR epochs,
+// Perceus conservation, 4-tier stack recovery, security checks, JSON reporting, and PMU scaling drivers.
 
 lev_cap_eval() -> int = 256;
 lev_cap_live_patch() -> int = 512;
@@ -92,6 +91,7 @@ lev_expected_env_digest(flags: int, alpha: int, sig: int, payload_len: int) -> i
 lev_verify_envelope(magic: int, ver: int, flags: int, reserved: int, alpha: int, sig: int, payload_len: int, digest: int) -> int =
     if magic != lev_env_magic() || ver != 1 || reserved != 0 || flags < 0 || flags > 3 || payload_len <= 0 || digest != lev_expected_env_digest(flags, alpha, sig, payload_len) { lev_err_envelope() } else { lev_ok() };
 
+/// Verifies ZIR validity, capability subset containment, secret-taint isolation, and untrusted-write ban.
 lev_check_security(cap_mask: int, req_caps: int, mul: int, add: int, zir: FzirModule, uses_secret: bool, is_untrusted: bool, writes_ext: bool) -> int =
     if cap_mask < 0 || cap_mask > 4095 { lev_err_cap_denied() } else {
         match fzir_verify_module(zir, bitAnd(cap_mask, fzir_cap_max())) {
@@ -118,7 +118,8 @@ lev_validate_coord(c: LevCoord) -> bool = {
         && c.root_active.len == r && c.root_hash.len == r && c.root_sig.len == r && c.root_diffable.len == r && c.root_epoch.len == r
 };
 
-// Non-tautological Perceus RC, handle, and closure-signature conservation verifier (returns 0 iff strictly conserved).
+/// Non-tautological Perceus RC, handle, and closure-signature conservation verifier.
+/// Returns `0` iff live object/root/handle totals match root sums with zero tombstoned/stale closures.
 lev_verify_conservation(c: LevCoord) -> int =
     if !lev_validate_coord(c) { 1 } else {
         local st = loop i {
@@ -201,6 +202,7 @@ local lev_patch_simple(ok: bool, err: int, c: LevCoord, cp: int, ver: int, tier:
         handles_released: rel_h, retired_code_pages: c.retired_code_pages, duplicated_external_writes: 0,
     );
 
+/// Dynamically appends a verified function slot requiring `eval + live_patch` caps; advances `live_epoch`.
 lev_add_fn(
     c: LevCoord, alpha: int, sig: int, mul: int, add: int, req_caps: int, zir: FzirModule,
     uses_secret: bool, is_untrusted: bool, writes_ext: bool, force_native: bool,
@@ -223,6 +225,7 @@ lev_add_fn(
     }
 };
 
+/// Evaluates slot `slot_id` on `arg` and promotes from interpreted to native once `calls >= threshold`.
 lev_invoke_slot(c: LevCoord, slot_id: int, arg: int) -> LevInvokeOut =
     if !lev_validate_coord(c) || slot_id < 0 || slot_id >= c.slot_count {
         LevInvokeOut(ok: false, err_code: lev_err_invalid_params(), coord: c, value: 0, tier: 0, promoted: false, live_objects: c.live_objects_total)
@@ -243,6 +246,7 @@ lev_invoke_slot(c: LevCoord, slot_id: int, arg: int) -> LevInvokeOut =
         LevInvokeOut(ok: true, err_code: lev_ok(), coord: c1, value: val, tier: tier1, promoted: promote, live_objects: c1.live_objects_total)
     };
 
+/// Tombstones `slot_id`, releases owned roots/handles, runs 4-tier stack recovery, and retires native pages.
 lev_remove_fn(c: LevCoord, slot_id: int, snap: LevStackSnap) -> LevPatchOut =
     if !lev_validate_coord(c) || slot_id < 0 || slot_id >= c.slot_count { lev_patch_simple(false, lev_err_invalid_params(), c, 0, 0, 0, 0, 0, 0, 0) }
     else if !lev_cap_subset(lev_cap_live_patch(), c.cap_mask) { lev_patch_simple(false, lev_err_cap_denied(), c, 0, 0, 0, 0, 0, 0, 0) }
@@ -380,6 +384,7 @@ local lev_commit_wave(c: LevCoord, req: LevPatchReq, snap: LevStackSnap, sig_chg
     }
 };
 
+/// Applies one live-evolution patch wave with 3-checkpoint cutoff (alpha -> body-only -> interface cone).
 lev_patch_wave(c: LevCoord, req: LevPatchReq, snap: LevStackSnap) -> LevPatchOut = {
     local sid = req.slot_id;
     local sec = lev_check_security(c.cap_mask, req.req_caps, req.new_mul, req.new_add, req.zir, req.uses_secret, req.is_untrusted, req.writes_ext);
@@ -415,6 +420,7 @@ lev_recovery_name(rt: int) -> Utf8String =
     else if rt == lev_rec_tier2_rewind() { "Tier2PureRewindReplay" } else if rt == lev_rec_tier3_defer() { "Tier3DeferToBoundary" }
     else if rt == lev_rec_tier3_checkpoint() { "Tier3WaveCheckpoint" } else { "Unknown" };
 
+/// Emits the canonical RFC-8259 `"schema":"zed.live_evolve.verify.v1"` verification report.
 lev_format_verify_report_json(c: LevCoord, last_cp: int, last_tier: int, last_rec: int, dup_writes: int) -> Utf8String = {
     local leaked = lev_verify_conservation(c);
     local ok = leaked == 0 && c.retired_code_pages == 0 && dup_writes == 0;

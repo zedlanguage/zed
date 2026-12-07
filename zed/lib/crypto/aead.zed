@@ -1,5 +1,5 @@
-// Ring-2 `@cryptosafe` ChaCha20 (RFC 8439 §2.3.2), Poly1305 (RFC 8439 §2.5.2),
-// and ChaCha20-Poly1305 AEAD (RFC 8439 §2.8.2) (`R9-02c/ring2-crypto`).
+// `@cryptosafe` ChaCha20 (RFC 8439 §2.3.2), Poly1305 (§2.5.2), and ChaCha20-Poly1305 AEAD
+// (§2.8.2) (`zed/lib/crypto/aead.zed`, `PortCaps = []`). Pure, zero ambient capabilities.
 
 // --- 1. Constant-Time Bitwise & Little-Endian Helpers ---
 
@@ -75,6 +75,8 @@ chacha20_double_round(st: [int]) -> [int] {
     chacha20_qr(s7, 3, 4, 9, 14)
 }
 
+/// Generates one 64-byte RFC 8439 ChaCha20 keystream block from 32-B `key32`, 32-bit `counter`,
+/// and 12-B `nonce12` (10 double rounds + feed-forward addition).
 @cryptosafe
 chacha20_block(key32: [int], counter: int, nonce12: [int]) -> [int] {
     local init = [
@@ -108,6 +110,8 @@ chacha20_block(key32: [int], counter: int, nonce12: [int]) -> [int] {
     }
 }
 
+/// XORs `input` with the ChaCha20 keystream starting at `counter`.
+/// Rejects wrong key/nonce sizes (`#invalidKey`) or 32-bit counter wrap (`#counterOverflow`).
 @cryptosafe
 chacha20_xor(
     key32: [int],
@@ -222,6 +226,8 @@ local poly_mul_reduce(h: PolyState, blk: [int], r: PolyState) -> PolyState {
     PolyState(h0: bitAnd(u0, m26), h1: n1 + c0b, h2: n2, h3: n3, h4: n4)
 }
 
+// Final carry chain, branchless conditional subtract of `p = 2^130 - 5` (via `h + 5` carry bit
+// `ge`), and addition of the one-time pad `key32[16..32]` modulo `2^128`.
 @cryptosafe
 local poly_finish(h: PolyState, key32: [int]) -> [int] {
     local m26 = 0x3FF_FFFF;
@@ -260,6 +266,8 @@ local poly_finish(h: PolyState, key32: [int]) -> [int] {
     ]
 }
 
+/// Computes the 16-byte RFC 8439 §2.5 Poly1305 MAC using clamped `r = key32[0..16]` and
+/// one-time pad `s = key32[16..32]`.
 @cryptosafe
 poly1305_mac(key32: [int], msg: [int]) -> [int] {
     local m26 = 0x3FF_FFFF;
@@ -334,6 +342,8 @@ struct AeadSealed {
     tag: [int] = [],
 }
 
+/// Seals `plaintext` + `aad` under RFC 8439 §2.8 ChaCha20-Poly1305 (block 0 = OTK, blocks 1+ =
+/// keystream). Returns `#invalidKey` on bad key/nonce size or `#counterOverflow` on wrap.
 @cryptosafe
 aead_chacha20_poly1305_seal(
     key32: [int],

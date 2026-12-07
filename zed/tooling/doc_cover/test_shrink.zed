@@ -1,9 +1,6 @@
-// Self-hosted `zedc test --only/--skip` deterministic filter and
-// `SplitMix64`-seeded O(log |x|) / O(n log n) property shrinker
-// (`zed/tooling/doc_cover/test_shrink.zed`).
-//
-// Zero global state; iterative non-exponential pattern matching and strictly
-// monotone shrinking converging deterministically to minimal counterexamples.
+// `zedc test --only/--skip` filter and `SplitMix64`-seeded O(log |x|) / O(n log n) property shrinker
+// (`zed/tooling/doc_cover/test_shrink.zed`, `PortCaps = []`). Uses iterative wildcard matching
+// (zero exponential backtracking) and strictly monotone binary + ddmin counterexample shrinking.
 
 // --- Deterministic `--only` / `--skip` Test Selection Filter ---
 
@@ -18,7 +15,7 @@ local pat_has_wildcard(pat: [int]) -> bool = loop {
     i' = i + 1;
 }.found;
 
-// Iterative wildcard glob matcher (`*` = 42, `?` = 63), zero exponential recursion.
+/// Iterative wildcard glob matcher (`*` = 42, `?` = 63), avoiding exponential recursion.
 pat_glob_match_u8(text: [int], pat: [int]) -> bool = {
     local tlen = text.len;
     local plen = pat.len;
@@ -67,7 +64,7 @@ pat_glob_match_u8(text: [int], pat: [int]) -> bool = {
     }
 };
 
-// Exact substring matcher for non-wildcard `--only` / `--skip` filters.
+/// Exact substring matcher for non-wildcard `--only` / `--skip` filters.
 pat_substr_match_u8(text: [int], needle: [int]) -> bool =
     if needle.len == 0 {
         true
@@ -98,8 +95,8 @@ pat_matches_u8(text: [int], pat: [int]) -> bool =
         pat_substr_match_u8(text, pat)
     };
 
-// Selects indices of tests matching `only_pat` (when non-empty) and not matching
-// `skip_pat` (when non-empty), preserving exact declaration order.
+/// Selects indices of tests matching `only_pat` (when non-empty) and not matching
+/// `skip_pat` (when non-empty), preserving exact declaration order.
 test_filter_select(names: [[int]], only_pat: [int], skip_pat: [int]) -> [int] = loop {
     initial i = 0;
     initial out = [];
@@ -124,6 +121,7 @@ struct PropRng {
 
 prop_rng_new(seed: int) -> PropRng = PropRng(state: bitAnd(seed, sm_u64_mask()));
 
+/// Advances SplitMix64 state and returns `(next_rng, next_u64)` matching `zed_hash::SplitMix64`.
 prop_rng_next(rng: PropRng) -> (PropRng, int) = {
     local gamma = bitOr(shl(2654435769, 32), 2135587861);
     local mul1 = bitOr(shl(3210233709, 32), 484763065);
@@ -135,7 +133,7 @@ prop_rng_next(rng: PropRng) -> (PropRng, int) = {
     (PropRng(state: s1), out)
 };
 
-// Generates a deterministic integer uniformly in `[lo, hi]`.
+/// Generates a deterministic integer uniformly in `[lo, hi]`.
 prop_gen_int(rng: PropRng, lo: int, hi: int) -> (PropRng, int) =
     if hi <= lo {
         (rng, lo)
@@ -146,7 +144,7 @@ prop_gen_int(rng: PropRng, lo: int, hi: int) -> (PropRng, int) =
         (step[0], lo + off)
     };
 
-// Generates a deterministic list of `count` integers in `[lo, hi]`.
+/// Generates a deterministic list of `count` integers in `[lo, hi]`.
 prop_gen_int_list(rng: PropRng, count: int, lo: int, hi: int) -> (PropRng, [int]) = {
     local n = if count < 0 { 0 } else { count };
     local st = loop {
@@ -182,7 +180,7 @@ local eval_int_fail(x: int, mode: int, bound: int) -> bool =
         x != 0 && ((bound mod x) else #divByZero -> 1) == 0
     };
 
-// Binary-searches failing integer `x` strictly toward `0` under caller predicate `fails`.
+/// Binary-searches failing integer `x` strictly toward `0` under caller predicate `fails`.
 shrink_int_by(x: int, fails: (int) -> bool) -> ShrinkIntResult =
     if !fails(x) {
         ShrinkIntResult(original: x, minimal: x, steps: 0, failed: false)
@@ -203,7 +201,7 @@ shrink_int_by(x: int, fails: (int) -> bool) -> ShrinkIntResult =
         ShrinkIntResult(original: x, minimal: st.bad, steps: st.steps, failed: true)
     };
 
-// Binary-searches failing integer `x` strictly toward `0` in O(log |x|) steps.
+/// Binary-searches failing integer `x` strictly toward `0` in O(log |x|) steps.
 shrink_int_to_min(x: int, mode: int, bound: int) -> ShrinkIntResult =
     shrink_int_by(x, v -> eval_int_fail(v, mode, bound));
 
@@ -216,8 +214,8 @@ struct ShrinkPairResult {
     failed: bool,
 }
 
-// Deterministically shrinks failing pair `(a, b)` where `a + b > sum_limit`
-// toward `(0, 0)` by binary-shrinking `a`, then `b`, in O(log |a| + log |b|).
+/// Deterministically shrinks failing pair `(a, b)` where `a + b > sum_limit`
+/// toward `(0, 0)` by binary-shrinking `a`, then `b`, in O(log |a| + log |b|).
 shrink_pair_sum_gt(a: int, b: int, sum_limit: int) -> ShrinkPairResult =
     if a + b <= sum_limit {
         ShrinkPairResult(orig_a: a, orig_b: b, min_a: a, min_b: b, steps: 0, failed: false)
@@ -295,8 +293,7 @@ local ddmin_complements(p2b: [int], steps0: int, fails: ([int]) -> bool) -> ([in
     (st.cur, st.steps)
 };
 
-// O(n log n) delta-debugging (`ddmin`) + element-wise binary shrinking under
-// an arbitrary caller-supplied failure predicate `fails`.
+/// O(n log n) delta-debugging (`ddmin`) + element-wise binary shrinking under caller predicate `fails`.
 shrink_list_by(xs: [int], fails: ([int]) -> bool) -> ShrinkListResult =
     if !fails(xs) {
         ShrinkListResult(original_len: xs.len, minimal: xs, steps: 0, failed: false)
@@ -363,7 +360,6 @@ shrink_list_by(xs: [int], fails: ([int]) -> bool) -> ShrinkListResult =
         )
     };
 
-// O(n log n) delta-debugging (`ddmin`) + element-wise binary shrinking for
-// failing list predicate `sum(xs) > sum_limit` (zero quadratic single-element deletion).
+/// O(n log n) delta-debugging (`ddmin`) + element-wise binary shrinking for `sum(xs) > sum_limit`.
 shrink_list_sum_gt(xs: [int], sum_limit: int) -> ShrinkListResult =
     shrink_list_by(xs, ys -> list_sum_i(ys) > sum_limit);

@@ -1,10 +1,6 @@
-// Cross-tooling facade composition & RFC-8259 summary emitter for `R9-01b/tooling-suite`
-// (`zed/tooling/tooling_tests/cross_compose.zed`).
-//
-// Composes directly atop the lightweight facades (`repl.zed`, `doc_cover/verdict_cache.zed`,
-// `sketchbook.zed`, `live_debug.zed`, and `tooling_tests/merge_driver.zed`) so a single
-// standalone stripped AOT ELF (< 1 MB) proves 4-way differential parity across every
-// R9-01b tooling pillar simultaneously.
+// `zed/tooling/tooling_tests/cross_compose.zed` — Cross-tooling facade composition and JSON summary.
+// Composes `repl`, `doc_cover/verdict_cache`, `sketchbook`, `live_debug`, and `merge_driver` so a
+// single standalone AOT binary verifies all tooling pillars together. Pure (`PortCaps = []`).
 
 local cc_digit(d: int) -> Utf8String = match d {
     0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
@@ -29,6 +25,8 @@ local cc_int_str(n: int) -> Utf8String =
         if neg { "-" ++ s } else { s }
     };
 
+/// Formats the unified `zed.r9_01b_tooling_suite.v1` RFC-8259 JSON summary embedding the
+/// pass flags for each tooling pillar, merged digest, and serialized merge-driver report.
 ts_cross_compose_json(
     repl_ok: bool,
     cache_ok: bool,
@@ -45,8 +43,8 @@ ts_cross_compose_json(
         ++ ",\"merged_digest\":" ++ cc_int_str(merged_digest)
         ++ ",\"merge_driver\":" ++ merge_json ++ "}";
 
-// Exercises REPL script/command/caps + alpha-ZIR verdict cache + Sketchbook facade +
-// Live-Debug facade + 3-way semantic merge driver in one composable 4-way check.
+/// Exercises REPL script/command/caps + alpha-ZIR verdict cache + Sketchbook facade +
+/// Live-Debug facade + 3-way semantic merge driver in one composable 4-way check.
 ts_cross_compose_self_check() -> (bool, int, int, int, int, int) = {
     // 1. REPL & Script Runner (`repl.zed`): comment-insensitive alpha_hash, `:type`/`:doc`, cap denial.
     local repl_chk = repl_facade_self_check();

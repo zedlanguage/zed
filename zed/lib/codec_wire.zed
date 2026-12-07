@@ -1,5 +1,5 @@
-// Ring-2 strict RFC 8259 iterative O(N) depth-capped JSON parser & encoder
-// (`R9-02c/ring2-crypto`).
+// Strict RFC 8259 iterative O(N) depth-capped JSON validator & UTF-8 string encoder
+// (`zed/lib/codec_wire.zed`, `PortCaps = []`). Pure, zero recursion, zero host I/O.
 
 // --- 1. Lexical Classifiers & Early-Stopping O(N) Scanners ---
 
@@ -58,7 +58,8 @@ local cw_utf8_step(raw: [int], p: int, n: int) -> int {
     }
 }
 
-// Scans an RFC 8259 string starting at `"`; returns next offset, `-1` on syntax/UTF-8 error, `-2` on bad escape/surrogate.
+/// Scans an RFC 8259 string starting at `"`; returns next byte offset, `-1` on syntax or
+/// UTF-8 error, or `-2` on invalid escape, unescaped control byte (`< 0x20`), or bad surrogate.
 json_scan_string(raw: [int], start: int) -> int {
     local n = raw.len();
     if start >= n || (raw[start] else #outOfBounds -> 0) != 34 {
@@ -215,6 +216,9 @@ json_stack_push(stack: [int], sp: int, kind: int) -> [int] =
         stack.push(kind)
     };
 
+/// Validates RFC 8259 JSON bytes with an explicit iterative container stack (`1=arr`, `2=obj`)
+/// capped at `max_depth`. Returns `JsonStats` or `#jsonSyntaxError` / `#jsonDepthExceeded` /
+/// `#jsonInvalidEscape` / `#jsonTrailingBytes` (internal `err`: 1=syntax, 2=depth, 3=escape, 4=trail).
 json_validate_bytes(
     raw: [int],
     max_depth: int,
@@ -336,6 +340,8 @@ local cw_push_span(out: [int], raw: [int], p: int, len: int) -> [int] =
     else if len == 3 { out.push(raw[p] else #outOfBounds -> 0).push(raw[p + 1] else #outOfBounds -> 0).push(raw[p + 2] else #outOfBounds -> 0) }
     else { out.push(raw[p] else #outOfBounds -> 0).push(raw[p + 1] else #outOfBounds -> 0).push(raw[p + 2] else #outOfBounds -> 0).push(raw[p + 3] else #outOfBounds -> 0) };
 
+/// Encodes UTF-8 bytes as a quoted RFC 8259 JSON string, escaping controls `< 0x20` as `\u00xx`.
+/// Fails closed with `#jsonSyntaxError` on ill-formed UTF-8.
 json_encode_string(raw: [int]) -> [int] | #jsonSyntaxError {
     local n = raw.len();
     local lp = loop {

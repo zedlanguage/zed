@@ -1,11 +1,6 @@
-// Pure-Zed Cross-Port Retained-Mode Adapters: DOM/Scene Patcher, GPU Pipeline/Uniform
-// Buffer, and SQL Prepared Statement (`zed/bootstrap_full/rt/retained_port.zed`).
-//
-// Exact port of `crates/zed-rt/src/retained_port/{dom,gpu,sql}.rs`:
-// - Proves immediate-vs-retained commutation (`submit_immediate == invoke(patch(retain(s), d), hot)`)
-//   across all 3 capability ports with bit-exact observational outputs
-// - Provides a strictly O(1) iterative warm-wave patch/invoke driver calling real
-//   `rport_{dom,gpu,sql}_{patch,invoke}` (`MustAllocate`, `<= 1.5x` across `1,024 -> 8,192` items).
+// Cross-port retained-mode adapters: DOM/Scene patcher, GPU uniform pipeline, and SQL prepared
+// statement (`zed/bootstrap_full/rt/retained_port.zed`, `PortCaps = []`; ports `zed-rt` retained_port).
+// Proves bit-exact commutation (`submit_immediate == invoke(patch(retain(s), d), hot)`) and O(1) warm waves.
 
 // --- 1. Retained DOM / Scene Patcher (`design/05-07 §9 #1`) ---
 
@@ -104,6 +99,7 @@ local rport_u64_add(a: int, b: int) -> int = {
 local rport_u64_xor(a: int, b: int) -> int =
     rport_u64_pack(bitXor(rport_u64_hi(a), rport_u64_hi(b)), bitXor(rport_u64_lo(a), rport_u64_lo(b)));
 
+// Schoolbook 4x16-bit wrapping multiply mod 2^64 using inline i64 intermediates (no BigInt).
 local rport_u64_mul(a: int, b: int) -> int = {
     local a0 = bitAnd(a, 65535); local a1 = bitAnd(shr(a, 16), 65535);
     local a2 = bitAnd(shr(a, 32), 65535); local a3 = bitAnd(shr(a, 48), 65535);
@@ -153,6 +149,7 @@ local rport_sql_span_k(min_k: int, max_k: int) -> int = if max_k >= min_k { (max
 
 // --- DOM Adapter: retain / patch / invoke / submit_immediate ---
 
+/// Retains static DOM layout geometry once in O(N), computing aggregate bounds and tree fingerprint.
 rport_dom_retain(template_id: int, tags: Vec(int), widths: Vec(int), heights: Vec(int), styles: Vec(int)) -> RportDomMount = {
     local n = widths.len;
     local lp = loop i {
@@ -197,6 +194,7 @@ rport_dom_immediate(
 
 // --- GPU Adapter: retain / patch / invoke / submit_immediate ---
 
+/// Retains static GPU vertex buffers once in O(N), pre-summing vertex axes and VBO fingerprint.
 rport_gpu_retain(shader_id: int, vx: Vec(int), vy: Vec(int), vz: Vec(int)) -> RportGpuPipe = {
     local n = vx.len;
     local lp = loop i {
@@ -259,6 +257,7 @@ rport_gpu_immediate(
 
 // --- SQL Adapter: retain / patch / invoke / submit_immediate ---
 
+/// Retains static SQL column weights once in O(N), precomputing `weight_sum` and plan fingerprint.
 rport_sql_retain(table_id: int, weights: Vec(int), base_off: int) -> RportSqlPlan = {
     local n = weights.len;
     local lp = loop i {
@@ -319,7 +318,7 @@ rport_build_o1_fixture(n: int) -> RportO1Fixture = {
     )
 };
 
-// Strictly O(1)-per-wave iterative benchmark invoking real DOM + GPU + SQL patch/invoke adapters.
+/// Strictly O(1)-per-wave iterative benchmark invoking real DOM + GPU + SQL patch/invoke adapters.
 rport_bench_warm_wave_o1(fx: RportO1Fixture, iters: int) -> int =
     loop k {
         initial dm = fx.dom; initial gp = fx.gpu; initial sp = fx.sql; initial acc = 1;

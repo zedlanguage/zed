@@ -1,11 +1,6 @@
-// Self-hosted pure-Zed `.xz` Stream Format v1.0.4 framing codec
-//, matching `crates/zed-rt/src/codec_archive/xz.rs`.
-//
-// Enforces:
-// - Multi-stream & 4-byte zero stream padding, header/block/index/footer CRC-32s
-// - Exact Block Header optional Compressed/Uncompressed Size VLIs & zero header/block/index padding
-// - Exact Check verification (`None=0x00`, `CRC32=0x01`, `CRC64=0x04`, `SHA256=0x0a`)
-// - Canonical `.xz` encoder (`CRC-64` check + LZMA2 filter `0x21`, 100% compatible with Rust `xz_decode`).
+// `.xz` Stream Format v1.0.4 framing codec (`zed/bootstrap_full/rt/codec_archive/xz.zed`,
+// `PortCaps = []`): VLI, header/block/index/footer CRC-32, Check verification (`None`/`CRC32`/
+// `CRC64`/`SHA256`), and canonical `.xz` CRC-64 uncompressed-LZMA2 encoder.
 
 arc_xz_err_ok() -> int = 0;
 arc_xz_err_corrupt() -> int = 1;
@@ -83,6 +78,7 @@ local xz_crc64(data: Vec(int)) -> ArcXzCrc64 = {
     ArcXzCrc64(lo: bitXor(fin.lo, 4294967295), hi: bitXor(fin.hi, 4294967295))
 };
 
+/// Decodes a 1..9-byte `.xz` variable-length integer from `data[pos..end_pos)`.
 arc_xz_decode_vli(data: Vec(int), pos: int, end_pos: int) -> ArcXzVli = {
     local lp = loop k {
         while k < 9;
@@ -213,6 +209,7 @@ arc_xz_check_size(chk_type: int) -> int =
     if chk_type == 0 { 0 } else if chk_type == 1 { 4 } else if chk_type == 4 { 8 }
     else if chk_type == 10 { 32 } else { -1 };
 
+/// Verifies block integrity Check (`0=None, 1=CRC32, 4=CRC64, 10=SHA256`) at `data[c_start..]`.
 arc_xz_verify_check(chk_type: int, payload: Vec(int), data: Vec(int), c_start: int) -> int = {
     local csz = arc_xz_check_size(chk_type);
     if csz < 0 { arc_xz_err_unsupported() }
@@ -231,6 +228,7 @@ arc_xz_verify_check(chk_type: int, payload: Vec(int), data: Vec(int), c_start: i
     }
 };
 
+/// Parses and CRC-checks an `.xz` Block Header, requiring single LZMA2 filter (`0x21`) and zero padding.
 arc_xz_parse_block_hdr(data: Vec(int), start: int) -> ArcXzBlkHdr = {
     local hsz = (xz_get(data, start, 0) + 1) * 4;
     if start + hsz > data.len || hsz < 8 {
@@ -266,6 +264,7 @@ arc_xz_parse_block_hdr(data: Vec(int), start: int) -> ArcXzBlkHdr = {
     }
 };
 
+/// Verifies `.xz` Index record sizes/CRC-32 and Stream Footer backward size, flags, CRC-32, and `YZ`.
 arc_xz_verify_index_footer(data: Vec(int), idx_start: int, f0: int, f1: int, rec_unpad: Vec(int), rec_uncomp: Vec(int)) -> (int, int) = {
     local rcnt = arc_xz_decode_vli(data, idx_start + 1, data.len);
     if rcnt.err != 0 { (rcnt.err, idx_start) }
@@ -323,6 +322,7 @@ local xz_decode_uncomp_lzma2(data: Vec(int), start: int, max_out: int) -> (int, 
     (lp.err, lp.p - start, lp.o)
 };
 
+/// Encodes `raw` into a canonical `.xz` v1.0.4 stream (CRC-64 check + uncompressed LZMA2 chunks).
 arc_xz_encode(raw: Vec(int)) -> Vec(int) = {
     local flags = [0, 4];
     local out0 = xz_push_u32([253, 55, 122, 88, 90, 0, 0, 4], xz_crc32(flags));

@@ -1,10 +1,6 @@
-// Self-hosted pure-Zed LZMA1/LZMA2 range decoder,
-// matching `crates/zed-rt/src/codec_archive/lzma.rs` bit-for-bit.
-//
-// Enforces:
-// - Strict `props < 225` and `lc + lp <= 4` validation BEFORE allocating `lit_probs`
-// - Exact 32-bit unsigned range coder with end-of-chunk `code == 0 && pos == comp_end`
-// - Streaming `max_out` and `max_ratio` anti-zip-bomb enforcement on every literal/match.
+// LZMA1/LZMA2 range decoder (`zed/bootstrap_full/rt/codec_archive/lzma2.zed`, `PortCaps = []`),
+// matching `crates/zed-rt/src/codec_archive/lzma.rs`: validates `props < 225` and `lc + lp <= 4`
+// before `lit_probs` alloc, enforces `code == 0 && pos == comp_end`, and caps output/ratio live.
 
 arc_lz_err_ok() -> int = 0;
 arc_lz_err_corrupt() -> int = 1;
@@ -30,7 +26,7 @@ struct ArcLzState {
 //   432..688 : pos_slot[4*64]
 //   688..803 : pos_special[115]
 //   803..819 : pos_align[16]
-//   819..1333: len_dec (choice=819, choice2=820, low[16*8]=821..949, mid[16*8]=949..1077, high[256]=1077..1333)
+//   819..1333: len_dec (choice=819, choice2=820, low=821..949, mid=949..1077, high=1077..1333)
 //   1333..1847: rep_len_dec (same 514-slot layout starting at 1333)
 
 struct ArcLzOut { err: int, consumed: int, out: Vec(int) }
@@ -276,6 +272,7 @@ local lz_decode_chunk(
 
 // --- 3. Public LZMA2 Stream Decoder (`0x00`, `0x01`/`0x02`, `>= 0x80` with `lc+lp <= 4`) ---
 
+/// Decodes an LZMA2 stream from `data[start..)` up to EOPM (`0x00`), enforcing output/ratio caps.
 arc_lz_decode_slice(data: Vec(int), start: int, total_in: int, max_out: int, max_ratio: int) -> ArcLzOut = {
     local empty: Vec(int) = [];
     if start < 0 || start > data.len || max_out < 0 {
@@ -344,7 +341,7 @@ arc_lz_decode_slice(data: Vec(int), start: int, total_in: int, max_out: int, max
 };
 
 arc_lz_self_check() -> int = {
-    // Uncompressed LZMA2 chunk (`0x01`, len-1=3, "Zed!") + EOPM (`0x00`), plus `lc+lp > 4` refusal (props=44).
+    // Uncompressed chunk (`0x01`, len-1=3, "Zed!") + EOPM (`0x00`), plus `lc+lp > 4` refusal (props=44).
     local ok_s = [1, 0, 3, 90, 101, 100, 33, 0];
     local d1 = arc_lz_decode_slice(ok_s, 0, ok_s.len, 1024, 100);
     local bad_p = [224, 0, 0, 0, 5, 44, 0, 0, 0, 0, 0, 0];

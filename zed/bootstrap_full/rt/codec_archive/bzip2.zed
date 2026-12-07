@@ -1,10 +1,6 @@
-// Self-hosted pure-Zed `bzip2` (`BZh1`..`BZh9`) multi-stream decoder
-//, wire-compatible with
-// `crates/zed-rt/src/codec_archive/bzip2.rs`.
-//
-// Implements MSB-first bit I/O, 16x16 symbol map, selector MTF, multi-table
-// canonical Huffman with Kraft oversubscription checks, RUNA/RUNB, O(N) inverse
-// BWT, RLE1 expansion with streaming output & ratio limits, and MSB-first CRC-32.
+// Multi-stream `bzip2` (`BZh1`..`BZh9`) decoder (`zed/bootstrap_full/rt/codec_archive/bzip2.zed`,
+// `PortCaps = []`), wire-compatible with `crates/zed-rt/src/codec_archive/bzip2.rs`: MSB-first bit
+// I/O, 16x16 symbol map, MTF/RUNA/RUNB, canonical Huffman (Kraft check), O(N) inverse BWT, RLE1, CRC.
 
 arc_bz_err_ok() -> int = 0;
 arc_bz_err_corrupt() -> int = 1;
@@ -42,6 +38,7 @@ local bz_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> i
         if out_len > d * max_ratio { arc_bz_err_ratio() } else { 0 }
     } else { 0 };
 
+/// Computes bzip2 MSB-first CRC-32 (polynomial `0x04C11DB7`).
 arc_bz_crc32(data: Vec(int)) -> int = {
     local tbl = loop i {
         while i < 256;
@@ -94,6 +91,7 @@ local bz_read_u32(data: Vec(int), br: ArcBzBits) -> ArcBzBits = {
     lo with { val = hi.val * 65536 + lo.val }
 };
 
+// Builds canonical bzip2 Huffman tables (lengths `1..=20`) with Kraft oversubscription validation.
 local bz_build_huff(lens: Vec(int)) -> ArcBzHuff = {
     local mm = loop i {
         while i < lens.len;
@@ -311,6 +309,7 @@ local bz_decode_mtf_bwt(
     ArcBzVecRes(err: lp.err, br: lp.cur, vals: lp.bwt)
 };
 
+// O(N) inverse BWT via transformation vector `tt` + RLE1 run expansion with streaming output/ratio caps.
 local bz_inv_bwt_rle1(bwt: Vec(int), orig_ptr: int, base_len: int, in_len: int, max_out: int, max_ratio: int) -> ArcBzOut =
     if bwt.len == 0 {
         ArcBzOut(err: 0, out: [])
@@ -360,6 +359,7 @@ local bz_inv_bwt_rle1(bwt: Vec(int), orig_ptr: int, base_len: int, in_len: int, 
 
 // --- 3. Public Multi-Stream Bzip2 Decoder ---
 
+/// Decodes one or more concatenated `BZh1..9` streams, verifying block/combined CRCs and output caps.
 arc_bz_decode(data: Vec(int), max_out: int, max_ratio: int) -> ArcBzOut = {
     local empty: Vec(int) = [];
     if data.len < 14 {

@@ -1,6 +1,5 @@
-// Self-hosted pure-Zed RFC 1952 gzip multi-member decoder,
-// composing atop `codec_archive/crc_deflate.zed`,
-// matching `crates/zed-rt/src/codec_archive/gzip.rs`.
+// RFC 1952 multi-member gzip decoder (`zed/bootstrap_full/rt/codec_archive/gzip_dec.zed`,
+// `PortCaps = []`), composing atop `codec_archive/crc_deflate.zed` with CRC-32/ISIZE/ratio checks.
 
 local gz_get(v: Vec(int), i: int, fb: int) -> int =
     if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
@@ -29,6 +28,7 @@ local gz_skip_cstr(data: Vec(int), pos: int) -> int = {
     if st.hit { st.p } else { -1 }
 };
 
+// Parses a 10+ byte RFC 1952 member header (FEXTRA, FNAME, FCOMMENT, FHCRC; rejects reserved FLG bits).
 local gz_parse_hdr(data: Vec(int), start: int) -> (int, int) =
     if data.len - start < 10 { (arc_cd_err_truncated(), start) }
     else if gz_get(data, start, 0) != 31 || gz_get(data, start + 1, 0) != 139 { (arc_cd_err_corrupt(), start) }
@@ -55,6 +55,7 @@ local gz_parse_hdr(data: Vec(int), start: int) -> (int, int) =
         }
     };
 
+/// Decodes one or more concatenated RFC 1952 gzip members, checking CRC-32, ISIZE, and output/ratio caps.
 arc_cd_gzip_decode(data: Vec(int), max_out: int, max_ratio: int) -> ArcCdInflateOut = {
     local empty: Vec(int) = [];
     if data.len == 0 {

@@ -1,6 +1,7 @@
-// Scaling drivers and self-check for the self-hosted inverse-Futamura REPL
-// session (`zed/tooling/repl/futamura_bench.zed`).
+// Scaling drivers and self-check for the inverse-Futamura REPL session
+// (`zed/tooling/repl/futamura_bench.zed`, `PortCaps = []`).
 
+/// Pre-builds an `n`-slot session with one live binding per slot outside measured closures.
 rfut_build_sized_session(n: int) -> FutamuraSession = {
     local s0 = match rfut_session_new(n + 4, 1, 0, 768) { #invalidConfig -> rfut_dummy_sess(), st -> st };
     loop i {
@@ -13,6 +14,7 @@ rfut_build_sized_session(n: int) -> FutamuraSession = {
     }.cur
 };
 
+/// O(1) cold ZIR eval + body-only `:redef` + `:undo` loop over `reps` iterations.
 rfut_bench_cold_and_redef_o1(s: FutamuraSession, target_slot: int, reps: int) -> int = {
     local st = loop i {
         while i < reps;
@@ -31,6 +33,7 @@ rfut_bench_cold_and_redef_o1(s: FutamuraSession, target_slot: int, reps: int) ->
     if st.cur.retired_code_pages == 0 && st.cur.live_bindings == s.live_bindings { st.acc } else { -1 }
 };
 
+/// O(1) signature-changing `:redef` + `:undo` loop verifying binding drop/restore conservation.
 rfut_bench_sig_redef_undo_o1(s: FutamuraSession, target_slot: int, reps: int) -> int = {
     local st = loop i {
         while i < reps;
@@ -48,6 +51,7 @@ rfut_bench_sig_redef_undo_o1(s: FutamuraSession, target_slot: int, reps: int) ->
     if st.cur.retired_code_pages == 0 && st.cur.live_bindings == s.live_bindings { st.acc } else { -1 }
 };
 
+/// Intentional O(N) full binding scan negative control for sublinear scaling assertions.
 rfut_bench_binding_scan_neg(s: FutamuraSession) -> int =
     loop i {
         while i < s.bind_state.len;
@@ -57,6 +61,7 @@ rfut_bench_binding_scan_neg(s: FutamuraSession) -> int =
         acc' = ((acc + st + sl + 1) mod 1000000007) + 1;
     }.acc;
 
+/// Linear O(N) multi-cell session build and slot evaluation benchmark.
 rfut_bench_multi_cell_eval(n: int) -> int = {
     local s0 = rfut_build_sized_session(n);
     local st = loop i {

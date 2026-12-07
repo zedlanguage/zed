@@ -1,7 +1,6 @@
-// Unified Live-Debug Facade: schema contract, ZEDRLOG1/Continue 3-tier compatibility
-// classifier, canonical failure-atom & exit-code mapping, and RFC-8259 live-debug
-// session envelope combining Replay/Continue, KeyPath provenance, and `--debug-nan-origin`
-// (`zed/tooling/live_debug.zed`).
+// Unified Live-Debug facade (`zed/tooling/live_debug.zed`, `PortCaps = []`): schema contract,
+// ZEDRLOG1/Continue 3-tier compatibility classifier, canonical failure-atom & exit-code mapping,
+// and RFC-8259 session envelope combining Replay/Continue, KeyPath provenance, and NaN origin.
 
 live_debug_schema_version() -> Utf8String = "zed.live_debug.v1";
 live_debug_replay_magic() -> Utf8String = "ZEDRLOG1";
@@ -17,6 +16,8 @@ ld_tier_exact_reuse() -> int = 0;
 ld_tier_recompute_downstream() -> int = 1;
 ld_tier_requires_migration() -> int = 2;
 
+/// Classifies a live-edit Continue transition: `2=requires-migration` if schema changed,
+/// `1=recompute-downstream` if upstream hash changed, else `0=exact-reuse`.
 ld_classify_continue_tier(
     old_upstream_hash: int,
     new_upstream_hash: int,
@@ -38,7 +39,7 @@ ld_continue_tier_name(tier: int) -> Utf8String = match tier {
     _ -> "unknown",
 };
 
-// Canonical failure atom labels for live-debug diagnostics.
+/// Maps internal live-debug status codes (`0`, `-1..-5`) to canonical failure atom labels.
 ld_failure_atom_name(code: int) -> Utf8String = match code {
     0 -> "#ok",
     -1 -> "#invalidTick",
@@ -58,7 +59,7 @@ ld_exit_code_for_status(code: int) -> int =
         ld_exit_invalid()
     };
 
-// Debug-mode contract check (`P13(2)`): debug instrumentation must never alter release bits.
+/// Debug-mode contract check (`P13(2)`): debug instrumentation must never alter release output bits.
 ld_verify_release_bit_invariance(
     release_hi: int,
     release_lo: int,
@@ -87,8 +88,8 @@ local ld_int_str(n: int) -> Utf8String =
         if neg { "-" ++ s } else { s }
     };
 
-// Combines Replay/Continue telemetry, KeyPath provenance JSON, and `--debug-nan-origin`
-// attribution JSON into one strict RFC-8259 session document.
+/// Combines Replay/Continue telemetry, KeyPath provenance JSON, and `--debug-nan-origin`
+/// attribution JSON into one strict RFC-8259 session document.
 ld_session_envelope_json(
     replay_ok: bool,
     err_code: int,

@@ -1,10 +1,6 @@
-// Self-hosted pure-Zed POSIX `ustar` / PAX (`x`/`g`) / GNU (`L`) / legacy V7 TAR
-// container codec, wire-compatible with
-// `crates/zed-rt/src/codec_archive/tar.rs`.
-//
-// Enforces unsigned/signed header checksums, safe 63-bit base-256 & octal sizes,
-// strict PAX `len key=value\n`, ZipSlip rejection, metadata & cumulative limits,
-// and fail-closed rejection of trailing non-zero truncation & dangling metadata.
+// POSIX `ustar` / PAX (`x`/`g`) / GNU (`L`) / legacy V7 TAR container codec
+// (`zed/bootstrap_full/rt/codec_archive/tar.zed`, `PortCaps = []`): unsigned/signed header checksums,
+// 63-bit base-256 & octal sizes, strict PAX `len key=value\n`, ZipSlip, and truncation rejection.
 
 arc_tar_err_ok() -> int = 0;
 arc_tar_err_corrupt() -> int = 1;
@@ -289,6 +285,7 @@ local tar_step_entry(data: Vec(int), st: ArcTarDecSt, max_out: int, max_entries:
     }
 };
 
+/// Decodes an uncompressed TAR archive (V7/`ustar`/PAX/GNU), rejecting dangling metadata and truncation.
 arc_tar_decode_raw(data: Vec(int), max_out: int, max_entries: int, max_ratio: int) -> ArcTarRes = {
     local empty_p = ArcTarPax(err: 0, has_path: false, path: [], has_size: false, size: 0);
     local empty_e: Vec(ArcTarEntry) = [];
@@ -357,6 +354,7 @@ local tar_pad512(out: Vec(int), sz: int) -> Vec(int) = {
     loop i { while i < pad; initial o = out; o' = o.push(0); }.o
 };
 
+/// Encodes canonical `ustar` TAR (`kinds`: `0=file, 1=dir`), emitting PAX `x` headers for paths > 100 B.
 arc_tar_encode(paths: Vec(Vec(int)), kinds: Vec(int), payloads: Vec(Vec(int))) -> (int, Vec(int)) = {
     local empty: Vec(int) = [];
     local lp = loop i {

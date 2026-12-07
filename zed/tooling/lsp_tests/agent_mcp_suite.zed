@@ -1,8 +1,9 @@
-// Self-hosted R9-01a watch probes, semantic query, repair RPC, semantic diff,
-// 31-program evals, and MCP stdio lifecycle test suite in pure Zed
-// (`zed/tooling/lsp_tests/agent_mcp_suite.zed`).
-// Assembles directly on top of `zed/tooling/lsp_handlers*` and `zed/tooling/agent_api*`.
+// Watch-probe, semantic-query, repair-RPC, semantic-diff, 31-program evals, and MCP stdio
+// verification suite (`zed/tooling/lsp_tests/agent_mcp_suite.zed`, `PortCaps = []`).
+// Composes on top of `zed/tooling/lsp_handlers*` and `zed/tooling/agent_api*`.
 
+/// Runs end-to-end assertions across watch probes, semantic query, repair RPC, semantic diff,
+/// 31-program evals, and MCP framing/lifecycle; returns `(all_ok, eval_val, cone_size, tasks, calls)`.
 lspt_verify_watch_query_and_mcp_lifecycle() -> (bool, int, int, int, int) = {
     // Watch probes: pure `//> x + 2` == 42, semantic-noop prod_hash, impure rejected (-4),
     // promote_watch_to_test_row succeeds on exact hash & rejects stale hash (-8).

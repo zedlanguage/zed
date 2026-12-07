@@ -1,5 +1,5 @@
-// Self-hosted R9-00b LSP Live-Evolution Protocol Engine (`zed/tooling/lsp_core/live_evolve.zed`).
-// Wires LspServer + LspDag + UnitImage + ReconcileState + 4-Tier Stack Patching into
+// LSP Live-Evolution protocol engine (`zed/tooling/lsp_core/live_evolve.zed`, `PortCaps = []`).
+// Wires `LspServer`, `LspDag`, `UnitImage`, `ReconcileState`, and 4-tier stack patching into
 // reactive 3-checkpoint live binary evolution (`zed/livePatch` and `didChange` auto-dispatch).
 
 // --- Execution tiers & reactive 3-checkpoint codes ---
@@ -87,6 +87,7 @@ struct LeConeSync {
     vers: [int], code_ep: [int], pe_ep: [int], atom_ep: [int], swapped: int,
 }
 
+/// Verifies `zir` against `cap_mask` and refuses untrusted code reading secret data.
 le_verify_zir_req(
     cap_mask: int, zir: FzirModule, is_untrusted: bool, reads_secret: bool,
 ) -> int =
@@ -158,9 +159,11 @@ local le_build_session_body(inp: LeBuildIn) -> LiveEvolveSession = {
     )
 };
 
+/// Initializes a synchronized `LspServer` + `LspDag` + `UnitImage` + `LiveValueTable` session.
 le_build_session(n_slots: int, cap_mask: int, live_attached: bool) -> LiveEvolveSession =
     le_build_session_body(LeBuildIn(n_slots: n_slots, cap_mask: cap_mask, live_attached: live_attached));
 
+/// Reclaims retired code pages older than `min(min_active_epoch, min_pinned_epoch)`.
 le_drain_retired_epochs(sess: LiveEvolveSession, min_active_epoch: int) -> LiveEvolveSession =
     if !le_validate_session(sess) || min_active_epoch <= 0 {
         sess
@@ -176,6 +179,7 @@ le_drain_retired_epochs(sess: LiveEvolveSession, min_active_epoch: int) -> LiveE
         sess with { ep = e with { retired_code_pages = kept.len, retired_epochs = kept } }
     };
 
+/// Releases one deferred-frame epoch pin and drains all retired code pages once pins reach `0`.
 le_complete_deferred_frame(sess: LiveEvolveSession) -> LiveEvolveSession =
     if !le_validate_session(sess) || sess.ep.pinned_epoch_refs <= 0 {
         sess
@@ -351,6 +355,7 @@ local le_commit_patch_body(inp: LeCommitIn) -> LiveEvolveResult = {
     }
 };
 
+/// Executes `zed/livePatch` with alpha/body/interface cutoffs, schema migration, and stack patching.
 le_handle_live_patch(sess: LiveEvolveSession, req: LivePatchReq, snap: LiveStackSnapshot) -> LiveEvolveResult = {
     local d_err = lsp_check_live_dispatch(sess.srv, lsp_m_live_patch(), sess.cap_mask, true);
     if d_err != jsonrpc_ok() {
@@ -413,6 +418,7 @@ local le_did_change_body(inp: LeDidChangeIn) -> LiveEvolveResult = {
     }
 };
 
+/// Processes LSP `didChange` and auto-dispatches `le_handle_live_patch` when attached with live-patch cap.
 le_handle_did_change_live(
     sess: LiveEvolveSession, doc_id: int, new_doc_ver: int, new_text_hash: int, diag_count: int, diag_digest: int,
     req: LivePatchReq, snap: LiveStackSnapshot,

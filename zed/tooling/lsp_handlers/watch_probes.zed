@@ -1,6 +1,6 @@
-// Self-hosted R9-01a Tool-Only Pure Watch Probes (`//> expr`), semantic-noop hash proof,
-// strict fail-closed purity enforcement (`#impureWatchProbe`), deterministic expression
-// evaluation, and 1-click CodeAction (`promote_watch_to_test_row`) with `expect_hash` guard.
+// Tool-only pure watch probes (`//> expr`), semantic-noop hash proof, purity enforcement, and
+// 1-click promote-to-test CodeAction (`zed/tooling/lsp_handlers/watch_probes.zed`, `PortCaps = []`).
+// Strips `//>` lines outside strings/block-comments before hashing and rejects impure expressions.
 
 // --- Error Codes ---
 wp_ok() -> int = 0;
@@ -162,11 +162,12 @@ local wp_scan_lines_tail(
         wp_scan_lines_tail(src, next_pos, n, line_no + 1, next_hash, pl2, ps2, pe2, nxt_st[0], nxt_st[1])
     };
 
+/// Scans `src` in O(N), collecting `//> expr` probe spans while hashing only non-probe production lines.
 wp_scan_and_hash_prod(src: Bytes) -> WatchStripResult =
     wp_scan_lines_tail(src, 0, src.len, 0, 2166136261, [], [], [], 0, false);
 
 // --- 2. Strictly O(L) Fail-Closed Purity Checker for Watch Probe Expressions ---
-// Injective base-256 identifier key (zero collisions; identifier bytes are always non-zero).
+/// Injective base-256 identifier key (zero collisions; identifier bytes are always non-zero).
 wp_ident_key(bs: Bytes, s: int, e: int) -> int =
     loop k {
         while k < e - s;
@@ -250,6 +251,7 @@ local wp_purity_tail(bs: Bytes, pos: int, end: int) -> bool =
         }
     };
 
+/// Fail-closed lexical purity check rejecting `@`, `!`, `.` and effect/IO identifiers (`fs`, `io`, etc.).
 wp_check_expr_purity(bs: Bytes, s: int, e: int) -> bool =
     if s < 0 || e <= s || e > bs.len { false } else { wp_purity_tail(bs, s, e) };
 
@@ -397,6 +399,7 @@ local wp_eval_factor(bs: Bytes, pos: int, end: int, vh: Vec(int), vv: Vec(int), 
         }
     };
 
+/// Verifies purity and evaluates a pure arithmetic/binding probe slice `[s, e)` against `(vh, vv)`.
 wp_eval_probe_slice(bs: Bytes, s: int, e: int, vh: Vec(int), vv: Vec(int)) -> WatchEvalResult =
     if s < 0 || e <= s || e > bs.len {
         WatchEvalResult(ok: false, err: wp_err_malformed(), value: 0, is_pure: false)
@@ -417,6 +420,7 @@ wp_eval_probe_slice(bs: Bytes, s: int, e: int, vh: Vec(int), vv: Vec(int)) -> Wa
     };
 
 // --- 4. 1-Click CodeAction: `promote_watch_to_test_row` with `expect_hash` Precondition ---
+/// Produces a `PromoteTestAction` for `probe_idx` iff `prod_hash == expect_hash` and the probe is pure.
 promote_watch_to_test_row(
     src: Bytes,
     probe_idx: int,
@@ -451,7 +455,7 @@ promote_watch_to_test_row(
     }
 };
 
-// Linear O(N) batch watch-probe purity check + evaluation checksum for pinned PMU scaling.
+/// Linear O(N) batch watch-probe purity check and evaluation checksum for pinned PMU scaling.
 wp_eval_all_probes_checksum(src: Bytes, vh: Vec(int), vv: Vec(int)) -> int = {
     local scan = wp_scan_and_hash_prod(src);
     local st = loop i {

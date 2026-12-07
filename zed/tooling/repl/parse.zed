@@ -1,6 +1,6 @@
-// Self-hosted REPL and single-file script parser, shebang stripper,
-// comment-insensitive alpha-invariant query hasher, and capability-safe CLI
-// argument validator in pure Zed (`R9-01b/repl-script`).
+// REPL and single-file script parser, shebang stripper, comment-insensitive alpha-invariant query
+// hasher, and capability-safe CLI argument validator (`zed/tooling/repl/parse.zed`, `PortCaps = []`).
+// Strictly iterative tokenization supporting nested block comments and interpolated strings.
 
 // --- Capability bitmask constants (matching `design/05-04 §5`) ---
 rparse_cap_none() -> int = 0;
@@ -101,6 +101,7 @@ local rp_has_nul(src: Bytes) -> bool =
         bad' = bad || rp_byte(src, i) == 0;
     }.bad;
 
+/// Strips an optional leading `#!...` shebang line (recording `line_offset = 1`); rejects NUL bytes.
 rparse_strip_shebang(src: Bytes) -> ShebangInfo | #invalidScript {
     if rp_has_nul(src) {
         #invalidScript
@@ -151,6 +152,7 @@ rparse_cap_union(a: int, b: int) -> int =
         pow2' = pow2 * 2;
     }.acc;
 
+/// Validates 8-bit capability masks (`0..=255`) and enforces `req <= granted` (zero ambient I/O).
 rparse_check_caps(req: int, granted: int) -> int | #invalidCapability | #permissionDenied {
     if req < 0 || req > 255 || granted < 0 || granted > 255 {
         #invalidCapability
@@ -186,6 +188,7 @@ local rp_match_cmd_word(src: Bytes, s: int, e: int) -> int =
     else if rp_slice_eq_lit(src, s, e, Bytes(117, 110, 100, 111)) { 6 }
     else { -1 };
 
+/// Parses `:type`, `:doc`, `:reset`, `:time`, `:quit`, `:undo`, or a plain cell (`kind = 0`).
 rparse_command(src: Bytes) -> ReplCmd | #invalidScript | #unknownCommand | #missingArg {
     if rp_has_nul(src) {
         #invalidScript
@@ -233,6 +236,7 @@ local rp_match_allow_flag(src: Bytes, s: int, e: int) -> int =
     else if rp_slice_eq_lit(src, s, e, Bytes(45, 45, 97, 108, 108, 111, 119, 45, 114, 97, 110, 100, 111, 109)) { 128 }
     else { -1 };
 
+/// Parses `--allow-*` capability flags, `--` separator, and positional script arguments deterministically.
 rparse_script_cli_args(raw: Bytes) -> ScriptCliArgs | #invalidArg {
     local res = loop {
         initial p = 0;
@@ -326,9 +330,8 @@ local rp_scan_int_end(src: Bytes, pos: int) -> int =
         p' = p + 1;
     }.p;
 
-// Scans tokens strictly iteratively, strips comments/whitespace, normalizes
-// single-param lambda `p -> body` binder `p` for alpha-invariance, and returns
-// `CellLexInfo` or `#unclosedComment` / `#unclosedString` / `#invalidScript`.
+/// Scans tokens iteratively, strips comments/whitespace, normalizes single-param lambda `p -> body`
+/// binders for alpha-invariance, and returns `CellLexInfo` or `#unclosedComment`/`#unclosedString`.
 rparse_cell_bytes(src: Bytes, start: int) -> CellLexInfo | #unclosedComment | #unclosedString | #invalidScript {
     if rp_has_nul(src) {
         #invalidScript
@@ -471,10 +474,11 @@ local rp_scan_tail(buf: Vec(int), pos: int, rem: int, mode: int, h: int, toks: i
         rp_scan_tail(buf, pos + 1, rem - 1, next_mode, next_h, next_toks)
     };
 
+/// Zero-allocation O(N) single-pass token/hash scan over a pre-built script byte buffer.
 rparse_scan_script_buf(buf: Vec(int)) -> int =
     rp_scan_tail(buf, 0, buf.len, 0, 2166136261, 0);
 
-// Standalone 4-way differential parity self-check for `parse.zed`.
+/// Standalone 4-way differential parity self-check for `zed/tooling/repl/parse.zed`.
 rparse_self_check() -> int = {
     // `f = x -> x + 1` vs `f = y -> /* note */ y + 1` must yield identical alpha_hash.
     local c1 = rparse_cell_bytes(Bytes(102, 32, 61, 32, 120, 32, 45, 62, 32, 120, 32, 43, 32, 49), 0);

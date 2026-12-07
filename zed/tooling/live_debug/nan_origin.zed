@@ -1,6 +1,6 @@
-// Debug-only `--debug-nan-origin` numerical stage provenance tracker and
-// exact pure-Zed IEEE-754 binary64 bit-pattern extractor (`P13(2)` release bit-invariance)
-// (`zed/tooling/live_debug/nan_origin.zed`).
+// Debug-only `--debug-nan-origin` numerical stage provenance tracker and pure-Zed IEEE-754
+// binary64 bit extractor (`zed/tooling/live_debug/nan_origin.zed`, `PortCaps = []`).
+// Preserves `P13(2)` release bit-invariance and records the first NaN and first anomaly stage.
 
 // IEEE-754 value classifications.
 nan_class_normal() -> int = 0;
@@ -87,6 +87,7 @@ local nan_abs_f64(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
 
 local nan_min_normal_f64() -> f64 = 2.2250738585072014e-308;
 
+/// Classifies `x` into `0=normal`, `1=zero`, `2=subnormal`, `3=inf`, or `4=nan`.
 nan_classify_f64(x: f64) -> int =
     if !(x == x) {
         nan_class_nan()
@@ -147,7 +148,7 @@ local nan_extract_frac_bits(frac: f64, count: int) -> NanFracBits = {
     NanFracBits(bits: lp.acc, rem: lp.cur)
 };
 
-// Exact 64-bit IEEE-754 binary64 decomposition across all normal, subnormal, zero, Inf, and NaN values.
+/// Exact 64-bit IEEE-754 binary64 decomposition across normal, subnormal, zero, Inf, and NaN values.
 nan_f64_to_bits(x: f64) -> NanF64Bits =
     if !(x == x) {
         NanF64Bits(hi: 2146959360, lo: 0)
@@ -223,7 +224,7 @@ local nan_u32_hex(w: int) -> Utf8String =
 nan_bits_to_hex(b: NanF64Bits) -> Utf8String =
     "0x" ++ nan_u32_hex(b.hi) ++ nan_u32_hex(b.lo);
 
-// Deterministic IEEE-754 sqrt producing quiet NaN on negative inputs (`sqrt(-1.0)`).
+/// Deterministic IEEE-754 sqrt producing quiet NaN on negative inputs (`sqrt(-1.0)`).
 nan_sqrt_f64(x: f64) -> f64 =
     if !(x == x) {
         x
@@ -283,7 +284,7 @@ local nan_empty_record() -> NanOriginRecord = {
     )
 };
 
-// Release execution path: zero debug metadata allocation, pure IEEE-754 arithmetic.
+/// Release execution path: zero debug metadata allocation, pure IEEE-754 arithmetic.
 nan_run_release(stages: [NanStage], init_regs: [f64]) -> f64 = {
     local empty_b: [int] = [];
     local dflt_st = NanStage(
@@ -307,7 +308,7 @@ nan_run_release(stages: [NanStage], init_regs: [f64]) -> f64 = {
     lp.last
 };
 
-// Unified release/debug runner guaranteeing bit-identical final_val under both modes (`P13(2)`).
+/// Unified release/debug runner guaranteeing bit-identical `final_val` under both modes (`P13(2)`).
 nan_run_pipeline(stages: [NanStage], init_regs: [f64], debug_nan_origin: bool) -> NanPipelineResult =
     if !debug_nan_origin {
         local v = nan_run_release(stages, init_regs);
@@ -389,8 +390,7 @@ nan_run_pipeline(stages: [NanStage], init_regs: [f64], debug_nan_origin: bool) -
         )
     };
 
-// Strictly O(1) zero-allocation (`0 -> 0 B` ExpectZero) bypass when `--debug-nan-origin` is off.
-// Returns `1` (disabled bypass active, zero overhead) when `!debug_enabled`.
+/// Strictly O(1) zero-allocation (`ExpectZero`) bypass when `--debug-nan-origin` is off; returns `1`.
 nan_disabled_bypass_o1(debug_enabled: bool, stage_count: int, probe_stage: int) -> int =
     if !debug_enabled {
         1
@@ -483,6 +483,7 @@ local nan_record_json(r: NanOriginRecord) -> Utf8String =
             ++ "\",\"stage_label\":\"" ++ nan_escape_label_bytes(r.stage_label_bytes) ++ "\"}"
     };
 
+/// Emits a strict RFC-8259 JSON attribution document for `res` (`zed.nan_origin.v1`).
 nan_origin_to_json(res: NanPipelineResult) -> Utf8String =
     "{\"schema\":\"zed.nan_origin.v1\",\"debug_enabled\":"
         ++ (if res.debug_enabled { "true" } else { "false" })

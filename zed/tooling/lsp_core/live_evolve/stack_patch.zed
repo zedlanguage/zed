@@ -1,5 +1,6 @@
-// Self-hosted R9-00b Cooperative Perceus Safepoint & 4-Tier Stack Patching Ladder in pure Zed.
-// Implements design/05-compilation-and-runtime/08-inverse-futamura-and-live-evolution.md section 4.
+// Cooperative Perceus safepoint & 4-tier stack patching ladder
+// (`zed/tooling/lsp_core/live_evolve/stack_patch.zed`, `PortCaps = []`).
+// Implements `design/05-compilation-and-runtime/08-inverse-futamura-and-live-evolution.md` §4.
 
 ler_tier0_zero_rewind() -> int = 0;
 ler_tier1_osr() -> int = 1;
@@ -44,6 +45,7 @@ local ler_check_frames(snap: LiveStackSnapshot, n_slots: int) -> bool =
         prev_cur' = if cur >= prev_cur { cur } else { prev_cur };
     }.ok;
 
+/// Validates all 15 per-frame arrays, bounds, monotonic port-log cursors, and checkpoint depth.
 ler_validate_snapshot(snap: LiveStackSnapshot, n_slots: int) -> bool = {
     local d = snap.depth;
     local d1 = ler_dims_ok_5(d, snap.frame_slot.len, snap.frame_alpha.len, snap.frame_pc.len, snap.frame_local_rcs.len, snap.frame_must_consume.len);
@@ -167,6 +169,8 @@ local ler_patch_stack_body(inp: LerStackIn) -> StackPatchResult = {
     }
 };
 
+/// Selects Tier 0 (no overlap), Tier 1 (OSR), Tier 2 (pure logged rewind), Tier 3 (sandbox
+/// wave checkpoint), or Tier 3 (defer & pin old epoch) so committed external writes never duplicate.
 ler_patch_stack(
     snap: LiveStackSnapshot, slot_dirty_epoch: [int], slot_tombstoned: [int],
     patch_epoch: int, cap_mask: int, sandbox_req_mask: int, cur_code_epoch: int, clean_memo_hits: int,

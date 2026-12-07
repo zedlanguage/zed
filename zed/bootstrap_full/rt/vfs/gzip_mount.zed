@@ -1,6 +1,6 @@
-// Self-hosted pure-Zed composed VFS `.tar.gz` opener, composing
-// `codec_archive/crc_deflate.zed`, `vfs/cache_budget.zed`, `vfs/slice.zed`,
-// and `vfs/tar_view.zed`, matching `crates/zed-rt/src/vfs/{container,budget}.rs`.
+// Composed VFS `.tar.gz` opener (`zed/bootstrap_full/rt/vfs/gzip_mount.zed`, `PortCaps = []`).
+// Composes `codec_archive/crc_deflate.zed`, `vfs/cache_budget.zed`, `vfs/slice.zed`, and
+// `vfs/tar_view.zed`, matching `crates/zed-rt/src/vfs/{container,budget}.rs`.
 
 struct VfsGzipBudgetRes {
     err: int,
@@ -56,8 +56,8 @@ local vfg_open_core(
         }
     };
 
-// Opens `target` inside a gzip-wrapped `.tar.gz` `VfsSlice`, enforcing the
-// tracker's nesting depth, remaining total inflated bytes, and ratio budgets.
+/// Opens `target` inside a gzip-wrapped `.tar.gz` `VfsSlice`, enforcing the
+/// tracker's nesting depth, remaining total inflated bytes, and ratio budgets.
 vfs_open_tar_gz_entry_budgeted(
     root: VfsSlice, target: Vec(int), a: VfsAllowance, tr: VfsTracker, max_entries: int,
 ) -> VfsGzipBudgetRes = {
@@ -66,7 +66,7 @@ vfs_open_tar_gz_entry_budgeted(
     VfsGzipBudgetRes(err: r[0], slice: r[1], allowance: r[2], tracker: tr2)
 };
 
-// Opens `target` inside a gzip-wrapped `.tar.gz` `VfsSlice` under inflation limits.
+/// Opens `target` inside a gzip-wrapped `.tar.gz` `VfsSlice` under inflation limits.
 vfs_open_tar_gz_entry(
     root: VfsSlice, target: Vec(int), max_out: int, max_entries: int, max_ratio: int,
 ) -> (int, VfsSlice) = {

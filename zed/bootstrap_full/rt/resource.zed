@@ -1,16 +1,7 @@
-// Self-hosted pure-Zed Universal Perceus-Managed Resource Lifecycle Engine &
-// Idempotency-Checked Resilience Policies (`zed/bootstrap_full/rt/resource.zed`).
-//
-// Ports `crates/zed-rt/src/{resource*, port_policy*}`:
-// - Universal three-hook `ResSpec` lifecycle (`init`, non-closing default `on_error`,
-//   idempotent `close_once` latch at `rc == 0` or explicit early close).
-// - Re-entrant `active_borrows` counter with deferred physical close when `close()`
-//   fires inside an active borrow (`with_ref` / `notify_error`), guaranteeing zero
-//   deadlocks and strictly-once physical close (`physical_close_count == init_count`).
-// - Constant-stack iterative `DropQueue` draining arbitrarily deep dependency chains
-//   in strictly O(N) work and O(1) call-stack space.
-// - Idempotency-checked deterministic `RetryPolicy` and `HedgePolicy` combinators
-//   rejecting non-idempotent external writes without an explicit idempotency key.
+// Perceus-managed resource lifecycle & idempotency-checked resilience policies
+// (`zed/bootstrap_full/rt/resource.zed`, `PortCaps = []`; ports `zed-rt/src/{resource*,port_policy*}`).
+// Implements `init`/`on_error`/`close_once` with borrow-deferred close, an O(1)-stack iterative
+// DropQueue, and retry/hedge policies rejecting unkeyed non-idempotent external writes.
 
 // --- 1. Status, Failure Atom & Policy Constants ---
 
@@ -136,6 +127,7 @@ res_is_conserved(p: ResPool) -> bool =
 
 // --- 4. Perceus Acquire, Clone, Re-Entrant Borrow, on_error & Idempotent close_once ---
 
+/// Acquires a new resource (`rc = 1`) and increments `rc` on each valid live dependency in `dep_ids`.
 res_acquire_with_deps(p: ResPool, spec: ResSpec, payload: int, dep_ids: [int]) -> (ResPool, int) = {
     local nid = p.nodes.len;
     local dstart = p.deps_flat.len;
@@ -189,6 +181,8 @@ local res_try_finalize_physical(p: ResPool, id: int) -> (ResPool, bool) = {
     }
 };
 
+/// Latches `closed = true` once; physically closes immediately if `active_borrows == 0`, else defers
+/// finalization until the last `res_end_borrow`. Returns `(pool, true)` only on the first close.
 res_close_once(p: ResPool, id: int) -> (ResPool, bool) = {
     local n = res_get_node(p.nodes, id);
     if n.id < 0 {
@@ -256,6 +250,8 @@ local res_stack_push(stack: [int], sp: int, val: int) -> ([int], int) =
         (stack.push(val), sp + 1)
     };
 
+/// Decrements `rc` for `id`; when `rc` reaches 0, iteratively drains all newly zero-refcount
+/// dependencies via an explicit heap stack in O(V + E) time and O(1) call-stack depth.
 res_release(p: ResPool, id: int) -> ResPool = {
     local n0 = res_get_node(p.nodes, id);
     if n0.id < 0 || n0.rc <= 0 {
@@ -332,6 +328,8 @@ local res_backoff_delay(kind: int, base_ns: int, step_ns: int, cap_ns: int, retr
         if cap_ns > 0 && raw > cap_ns { cap_ns } else { raw }
     };
 
+/// Evaluates a bounded retry schedule against `attempt_codes`; fails closed with
+/// `res_err_non_idempotent_retry()` when `pol` forbids retrying an unkeyed external write.
 res_retry_checked(
     pol: ResWritePolicy,
     max_attempts: int,
@@ -372,6 +370,8 @@ res_retry_checked(
         ResRetryOutcome(ok: lp.ok, err: lp.err, val: lp.val, attempts: lp.a, elapsed_ns: lp.elapsed)
     };
 
+/// Evaluates a hedged primary/secondary race with deadline enforcement and loser cancellation;
+/// fails closed with `res_err_non_idempotent_hedge()` on unkeyed non-idempotent external writes.
 res_hedge_checked(
     pol: ResWritePolicy,
     hedge_after_ns: int,

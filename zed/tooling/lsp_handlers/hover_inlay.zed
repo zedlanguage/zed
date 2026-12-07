@@ -1,7 +1,6 @@
-// Self-hosted R9-01a LSP Hover (`textDocument/hover`), Inlay Hints (`textDocument/inlayHint`),
-// and `CompileDag`-synchronized `textDocument/publishDiagnostics` in pure Zed.
-// Provides O(log N) zero-allocation tail-recursive span binary search returning canonical
-// `TyDoc`, inferred domain intervals (`[lo..hi]`), physical units, and active facet masks.
+// LSP hover, inlay hints, and `CompileDag`-synced `publishDiagnostics`
+// (`zed/tooling/lsp_handlers/hover_inlay.zed`, `PortCaps = []`). Provides O(log N) zero-alloc
+// span binary search returning `TyDoc`, intervals, physical units, facets, and live telemetry.
 
 // --- Canonical Type Tags (`TyDoc`) ---
 hov_ty_int() -> int = 1;
@@ -219,7 +218,7 @@ hov_find_span_idx(starts: Vec(int), ends: Vec(int), pos: int) -> int =
         hov_bsearch_tail(starts, ends, pos, 0, starts.len - 1, 64)
     };
 
-// Zero-allocation O(log N) scalar hover probe for pinned hardware-PMU scaling (`val > 0` on hit).
+/// Zero-allocation O(log N) scalar hover probe for pinned hardware-PMU scaling (`> 0` on hit).
 hov_query_scalar(idx: SpanFactIndex, pos: int) -> int = {
     local i = hov_find_span_idx(idx.start_off, idx.end_off, pos);
     if i < 0 {
@@ -237,6 +236,7 @@ hov_query_scalar(idx: SpanFactIndex, pos: int) -> int = {
 local struct HovSealToken { v: int }
 struct SealedSpanIndex { local _tag: HovSealToken, idx: SpanFactIndex }
 
+/// Validates `idx` once in O(N) and returns a `SealedSpanIndex` capability, or `#badIndex`.
 hov_seal_index(idx: SpanFactIndex) -> SealedSpanIndex | #badIndex =
     if !hov_validate_index(idx) { #badIndex } else { SealedSpanIndex(_tag: HovSealToken(v: 1), idx: idx) };
 
@@ -246,6 +246,7 @@ local hov_fail_resp(err: int) -> HoverResponse = HoverResponse(
     unit_id: 0, facet_mask: 0, stratum: 0, fail_atom_mask: 0, sym_id: -1, ty_name: "", unit_name: "",
 );
 
+/// O(log N) `textDocument/hover` on a pre-validated `SealedSpanIndex`.
 lsp_handle_hover_sealed(s: SealedSpanIndex, req_file: int, pos: int) -> HoverResponse = {
     local idx = s.idx;
     if req_file != idx.file_id {
@@ -270,7 +271,7 @@ lsp_handle_hover_sealed(s: SealedSpanIndex, req_file: int, pos: int) -> HoverRes
     }
 };
 
-// Full `textDocument/hover` response with `TyDoc`, domain bounds, units, and facets.
+/// Full `textDocument/hover` response with `TyDoc`, domain bounds, units, and facets.
 lsp_handle_hover(idx: SpanFactIndex, req_file: int, pos: int) -> HoverResponse =
     if req_file != idx.file_id {
         hov_fail_resp(hov_err_wrong_file())
@@ -287,6 +288,7 @@ local hov_bad_inlay() -> InlayBatch = InlayBatch(
     hint_lines: [], hint_cols: [], hint_kinds: [], hint_payloads: [],
 );
 
+/// Collects type, bound/unit, stratum, and failure-propagation inlay hints in `[start_line, end_line]`.
 lsp_collect_inlay_hints_sealed(s: SealedSpanIndex, start_line: int, end_line: int) -> InlayBatch = {
     local idx = s.idx;
     if start_line < 0 || end_line < start_line {
@@ -340,6 +342,7 @@ lsp_collect_inlay_hints(idx: SpanFactIndex, start_line: int, end_line: int) -> I
     };
 
 // --- 4. `CompileDag`-Synchronized `textDocument/publishDiagnostics` ---
+/// Publishes diagnostics iff `doc_rev > prev_published_rev` and `dag_epoch >= doc_rev` (rejects stale).
 lsp_publish_diagnostics_sync(
     doc_id: int,
     doc_rev: int,
@@ -384,7 +387,7 @@ lsp_publish_diagnostics_sync(
         }
     };
 
-// Deterministic linear O(N) SpanFactIndex builder for tests and pinned PMU scaling.
+/// Deterministic linear O(N) `SpanFactIndex` builder for tests and pinned PMU scaling.
 hov_build_synthetic_index(n: int) -> SpanFactIndex = {
     local st = loop i {
         while i < n;

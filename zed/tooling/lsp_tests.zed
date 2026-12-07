@@ -1,11 +1,9 @@
-// Self-hosted R9-01a end-to-end LSP + Agent API + MCP verification facade and
-// pinned hardware-PMU scaling drivers in pure Zed (`zed/tooling/lsp_tests.zed`).
-// Assembles cleanly directly on top of all 13 sealed R9-01a modules and its
-// two protocol submodules:
-//   - `zed/tooling/lsp_tests/protocol_suite.zed`
-//   - `zed/tooling/lsp_tests/agent_mcp_suite.zed`
+// End-to-end LSP, Agent API, and MCP verification facade plus hardware-PMU scaling drivers
+// (`zed/tooling/lsp_tests.zed`, `PortCaps = []`). Composes `lsp_tests/protocol_suite.zed`
+// and `lsp_tests/agent_mcp_suite.zed` on top of `lsp_core*`, `lsp_handlers*`, and `agent_api*`.
 
 // --- 1. Strict RFC-8259 JSON Envelope Emitter Across LSP, MCP & Agent API ---
+/// Emits one strict RFC-8259 JSON envelope selected by `kind` (`0..=7`: LSP/MCP/Agent/Evals).
 lspt_emit_json_envelope(kind: int) -> Utf8String =
     if kind == 0 {
         lsp_format_jsonrpc_ok(1, 2, 1)
@@ -44,8 +42,8 @@ lspt_emit_json_envelope(kind: int) -> Utf8String =
 
 // --- 2. Pinned Hardware-PMU Scaling Drivers (ALL return strictly > 0 on valid runs) ---
 
-// (a) Unrelated-unit body edit on pre-built N-unit workspace (`128 -> 1,024`, sublinear <= 2.0x).
-// Exercises full CompileDag early-cutoff + single-atom hot patch with zero full relink.
+/// Unrelated-unit body edit benchmark (`128 -> 1,024`, sublinear <= 2.0x):
+/// exercises `CompileDag` early cutoff and single-atom hot patch with zero full relink.
 lspt_bench_unrelated_body_edit(dag: LspDag, img: UnitImage, host: HostBaseImage, unit_id: int) -> int = {
     local expected_iface = unit_id + 101;
     local ed = dag_apply_edit(dag, unit_id, 99123, expected_iface, dom_all());
@@ -57,7 +55,7 @@ lspt_bench_unrelated_body_edit(dag: LspDag, img: UnitImage, host: HostBaseImage,
     }
 };
 
-// (b) Full cold workspace open + fast dev link + span/def semantic index + `--duplicates` (`128 -> 1,024`).
+/// Full cold workspace open, fast dev link, span/def indexing, and `--duplicates` (`128 -> 1,024`).
 lspt_bench_cold_open_and_index(n: int) -> int = {
     local dag = dag_build_workspace_linear(n);
     local img = unit_image_build_table(n);
@@ -96,6 +94,7 @@ local lspt_hot_queries_tail(
         lspt_hot_queries_tail(spans, defs, hidx, n, rem - 1, seed, (acc + h + d + q + 1) mod 1000000007)
     };
 
+/// Hot-path hover, definition, and `--by-hash` zero-alloc probe (`1,024 -> 8,192`, `ExpectZero`).
 lspt_bench_hot_queries_zero_alloc(spans: SpanFactIndex, defs: DefIndex, hidx: AlphaHashIndex, seed: int) -> int = {
     local n = spans.start_off.len;
     if n <= 0 || defs.ref_start.len != n || !hidx.ok || hidx.count != n {
@@ -115,6 +114,7 @@ local lspt_full_scan_tail(spans: SpanFactIndex, i: int, n: int, acc: int) -> int
         lspt_full_scan_tail(spans, i + 1, n, (acc + st + ty + 1) mod 1000000007)
     };
 
+/// Linear full-span scan negative control verifying `SublinearLimitExceeded` triggers on O(N) work.
 lspt_bench_linear_full_scan_neg(spans: SpanFactIndex) -> int = {
     local n = spans.start_off.len;
     if n <= 0 { -1 } else { lspt_full_scan_tail(spans, 0, n, 1) }

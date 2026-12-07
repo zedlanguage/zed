@@ -1,8 +1,6 @@
-// Self-hosted `zedc doc` & `zedc doc --test` engine (`zed/tooling/doc_cover/doc_gen.zed`):
-// - `@docHidden` public documentation filtering (without altering module visibility)
-// - Checked inline Markdown doc directives (`{@link}`, `{@type}`, `{@sig}`, `{@source}`, `{@eval}`)
-// - Executable doc code fences (`zed`, `zed,no-run`, `zed,pseudo`, and `✗` expected-rejection fences)
-// - Balanced O(N log N) pairwise Markdown rendering (zero quadratic string concatenation)
+// `zedc doc` & `zedc doc --test` engine (`zed/tooling/doc_cover/doc_gen.zed`, `PortCaps = []`).
+// Filters `@docHidden` items, validates inline `{@link}`/`{@type}`/`{@sig}`/`{@source}`/`{@eval}`
+// directives and code fences (`run`/`noRun`/`pseudo`/`expectReject`), and joins Markdown in O(N log N).
 
 // --- Structured Documentation Declarations, Directives & Code Fences ---
 
@@ -104,6 +102,7 @@ local empty_str_list() -> [Utf8String] = [];
 
 // --- Balanced O(N log N) String Join (Avoids O(N^2) Linear Concatenation) ---
 
+/// Joins `parts` with `sep` via pairwise reduction in O(N log N) to avoid quadratic string copying.
 doc_join_balanced(parts: [Utf8String], sep: Utf8String) -> Utf8String =
     if parts.len == 0 {
         ""
@@ -133,8 +132,8 @@ doc_join_balanced(parts: [Utf8String], sep: Utf8String) -> Utf8String =
 
 // --- @docHidden Public Documentation Filtering ---
 
-// Excludes non-public and `@docHidden` declarations from generated public API docs
-// while leaving all declarations intact for resolution and type-checking.
+/// Excludes non-public and `@docHidden` declarations from generated public API docs
+/// while leaving all declarations intact for resolution and type-checking.
 doc_filter_public_decls(decls: [DocDecl]) -> [DocDecl] = loop {
     initial i = 0;
     initial out = empty_doc_decls();
@@ -146,9 +145,8 @@ doc_filter_public_decls(decls: [DocDecl]) -> [DocDecl] = loop {
 
 // --- Checked Inline Markdown Doc Directive Validator (`{@link}`..`{@eval}`) ---
 
-// Pre-indexes declarations and known types once in O(D + T), then verifies every
-// directive in O(M) with fail-closed rejection on broken links, hidden targets,
-// unknown types, stale signatures/sources, and impure or mismatched `{@eval}`.
+/// Pre-indexes declarations and known types once in O(D + T), then verifies every directive
+/// fail-closed against broken links, hidden targets, unknown types, stale sigs/sources, and impure evals.
 doc_verify_directives(
     decls: [DocDecl],
     known_types: [Utf8String],
@@ -264,6 +262,7 @@ doc_verify_directives(
 
 // --- Executable Documentation Code Fence Verifier (`zedc doc --test`) ---
 
+/// Verifies documentation code fences (`#run`, `#noRun`, `#pseudo` skipped, `#expectReject`).
 doc_check_fences(fences: [DocFence]) -> DocFenceReport = {
     local st = loop {
         initial i = 0;
@@ -311,6 +310,7 @@ doc_check_fences(fences: [DocFence]) -> DocFenceReport = {
 
 // --- Public API Markdown Renderer (`@docHidden`-aware, O(N log N) balanced join) ---
 
+/// Renders visible (public, non-`@docHidden`) declarations to Markdown using balanced O(N log N) joins.
 doc_render_markdown(module_name: Utf8String, decls: [DocDecl]) -> Utf8String = {
     local visible = doc_filter_public_decls(decls);
     local header = "# Module `" ++ module_name ++ "`";

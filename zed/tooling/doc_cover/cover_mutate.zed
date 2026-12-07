@@ -1,10 +1,7 @@
-// Self-hosted `zedc cover` branch/region/line coverage aggregator and
-// `zedc test --mutate` boundary-condition & formal-spec mutation engine (`H1`–`H13`)
-// (`zed/tooling/doc_cover/cover_mutate.zed`).
-//
-// Zero global state; exact unrounded integer basis-point threshold checks
-// (`reached * 10000 >= feasible * min_bps`), deterministic witness synthesis,
-// all 13 normative mutation operators, and O(S + M) suppression-hash checking.
+// `zedc cover` branch/region/line coverage aggregator and `zedc test --mutate` boundary & formal-spec
+// mutation engine (`H1`-`H13`) (`zed/tooling/doc_cover/cover_mutate.zed`, `PortCaps = []`).
+// Uses exact integer basis-point checks (`reached * 10000 >= feasible * min_bps`), witness synthesis,
+// and O(S + M) map-indexed suppression-hash scoring.
 
 // --- `zedc cover` Site Model, Witness Synthesis & Exact Threshold Aggregator ---
 
@@ -52,8 +49,8 @@ local dummy_cover_site() -> CoverSite = CoverSite(
     has_excl: false,
 );
 
-// Deterministically synthesizes the minimal integer witness closest to `0`
-// inside `[lo, hi]` avoiding `excl` when `has_excl == true`, failing closed with `#unsat`.
+/// Deterministically synthesizes the integer witness closest to `0` inside `[lo, hi]`,
+/// avoiding `excl` when `has_excl == true`, or fails closed with `#unsat`.
 cover_synthesize_witness(lo: int, hi: int, excl: int, has_excl: bool) -> int | #unsat =
     if lo > hi {
         #unsat
@@ -84,8 +81,8 @@ local exact_bps(reached: int, feasible: int) -> int =
 local meets_bps(reached: int, feasible: int, min_bps: int) -> bool =
     if feasible <= 0 { true } else { reached * 10000 >= feasible * min_bps };
 
-// Aggregates branch, region, line, match-arm, and failure-atom exit sites in a
-// single O(N) pass with exact unrounded threshold verification.
+/// Aggregates branch, region, line, match-arm, and failure-exit sites in a single O(N) pass
+/// with exact basis-point threshold checks (`#invalidThreshold` / `#invalidSite` on bad input).
 cover_aggregate(
     sites: [CoverSite],
     min_branch_bps: int,
@@ -232,8 +229,8 @@ local mut_mix(st: int, v: int) -> int = loop {
     first' = false;
 }.h;
 
-// Stable suppression hash binding rule ID, canonical AST site ID, original op,
-// mutant operator code, canonical subtree hash, and witness digest.
+/// Computes a stable 42-bit suppression hash binding rule ID, AST site ID, original/mutant opcodes,
+/// canonical subtree hash, and witness digest.
 mutant_suppression_hash(
     rule_id: int,
     site_id: int,
@@ -366,7 +363,7 @@ local emit_site_mutants(acc: [Mutant], s: AstMutSite) -> [Mutant] = {
     }
 };
 
-// Generates deterministic single-site mutants in a single O(N) pass.
+/// Generates deterministic single-site H1-H13 mutants in O(N), skipping law clauses unless requested.
 mutate_generate(sites: [AstMutSite], include_laws: bool) -> [Mutant] = loop {
     initial i = 0;
     initial acc = empty_mutants();
@@ -376,8 +373,7 @@ mutate_generate(sites: [AstMutSite], include_laws: bool) -> [Mutant] = loop {
     i' = i + 1;
 }.acc;
 
-// Aggregates mutant outcomes in O(S + M) with pre-indexed suppression-hash lookup
-// and exact unrounded basis-point score checking.
+/// Aggregates mutant outcomes in O(S + M) using a map of `suppressed_hashes` and exact basis-point scoring.
 mutate_score(
     mutants: [Mutant],
     outcomes: [MutantOutcome],

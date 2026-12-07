@@ -1,5 +1,6 @@
-// Self-hosted R9-01a alpha-invariant semantic `zedc diff` & strictly iterative O(V + E)
-// reverse-dependency BFS + Kahn topological `--impact` worklist in pure Zed.
+// Alpha-invariant semantic `zedc diff` and iterative O(V + E) reverse-dependency BFS + Kahn
+// topological `--impact` worklist (`zed/tooling/agent_api/semantic_diff.zed`, `PortCaps = []`).
+// Ignores binder renames, raw node IDs, and unreachable nodes; rejects unsorted snapshots and cycles.
 
 // --- Semantic diff error codes ---
 sdiff_ok() -> int = 0;
@@ -98,6 +99,8 @@ sdiff_alpha_dfs(nodes: [AlphaIrNode], stack: [int], rank: [int], order: [int], n
         }
     };
 
+/// Computes a canonical alpha-invariant unit digest via preorder DFS from `root_id`, renumbering
+/// reachable nodes `0..K-1` so binder names, raw node IDs, and dead nodes do not alter the digest.
 sdiff_alpha_unit_digest(nodes: [AlphaIrNode], root_id: int, param_count: int) -> int =
     if root_id < 0 || root_id >= nodes.len {
         -1
@@ -118,7 +121,7 @@ sdiff_alpha_unit_digest(nodes: [AlphaIrNode], root_id: int, param_count: int) ->
         lp.h
     };
 
-// O(1) zero-allocation alpha-unchanged fast-path early cutoff probe.
+/// O(1) zero-allocation early-cutoff probe checking if unit `slot` kept identical ID, sig, and body hashes.
 sdiff_alpha_unchanged_fast(old_snap: UnitSnapshot, new_snap: UnitSnapshot, slot: int) -> int =
     if slot < 0 || slot >= old_snap.unit_ids.len || slot >= new_snap.unit_ids.len {
         -1
@@ -179,6 +182,7 @@ sdiff_merge_snaps(
         }
     };
 
+/// Two-pointer O(N1 + N2) diff over strictly sorted `UnitSnapshot`s, collecting signature-changed seed IDs.
 sdiff_compare_snapshots(a: UnitSnapshot, b: UnitSnapshot) -> SemanticDiffReport = {
     local empty: [int] = [];
     if a.unit_ids.len != a.sig_hashes.len || a.unit_ids.len != a.body_hashes.len
@@ -281,6 +285,8 @@ sdiff_kahn_drain(g: ImpactGraph, in_cone: [int], head: int, st: KahnState) -> Ka
         sdiff_kahn_drain(g, in_cone, head + 1, KahnState(indeg: lp.ind, queue: lp.q, order: ord2))
     };
 
+/// Computes the transitive reverse-dependency cone from `seeds` in O(V + E) and topologically
+/// orders it via Kahn's algorithm; fails closed on invalid CSR bounds, OOB seeds, or graph cycles.
 sdiff_compute_impact_worklist(g: ImpactGraph, seeds: [int]) -> ImpactWorklist = {
     local empty: [int] = [];
     local vg = sdiff_validate_graph(g);
@@ -320,7 +326,7 @@ sdiff_compute_impact_worklist(g: ImpactGraph, seeds: [int]) -> ImpactWorklist = 
     }
 };
 
-// O(N) scaling benchmark helper: diffs N units & computes topological --impact worklist over N-node DAG.
+/// O(N) benchmark diffing `n` units and building a topological `--impact` worklist over an N-node DAG.
 bench_semantic_diff_impact(n: int) -> int = {
     local count = if n < 4 { 4 } else { n };
     local lp = loop i {

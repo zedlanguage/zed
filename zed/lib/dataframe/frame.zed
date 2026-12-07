@@ -1,9 +1,6 @@
-// Immutable Pandas-Style DataFrame Core (`R9-02c/dataframe`):
-// 1. Flat open-addressed O(1) column-name index (`0 -> 0 B` tail-recursive `ExpectZero` probe!)
-// 2. Fail-closed schema validation (`#columnLengthMismatch`, `#duplicateColumn`, `#columnNotFound`)
-// 3. `head`/`tail`/`slice`, `select`/`drop`/`rename`/`with_col`, `filter`/`iloc`/`loc`
-// 4. Strictly O(N log N) iterative stable multi-key `sort_values` (`ascending`, `na_position`),
-//    `drop_duplicates`, `nlargest`/`nsmallest`, `value_counts`, and `describe`
+// Immutable DataFrame core (`zed/lib/dataframe/frame.zed`, `PortCaps = []`): O(1) zero-alloc
+// open-addressed column index, fail-closed schema ops (`select`/`drop`/`rename`/`with_col`), and
+// iterative O(N log N) stable multi-key `sort_values`, `drop_duplicates`, `value_counts`, `describe`.
 
 struct FrColIndex { status: int, cap: int, mask: int, col_count: int, keys: Vec(int), slots: Vec(int) }
 struct FrSchema { status: int, row_count: int, col_count: int, names: Vec(int), dtypes: Vec(int), index: FrColIndex }
@@ -78,7 +75,7 @@ fr_col_lookup_o1(idx: FrColIndex, name_id: int) -> int =
         fr_probe_o1(idx.keys, idx.slots, idx.mask, fr_hash_slot(name_id, idx.mask), name_id, idx.cap)
     };
 
-// Builds flat O(1) column-name index; rejects negative IDs or duplicate names (`#duplicateColumn` -> `status: -2`).
+/// Builds an O(1) column-name index; rejects negative IDs or duplicates (`status: -2`).
 fr_build_col_index(names: Vec(int)) -> FrColIndex {
     local n = names.len;
     local cap = fr_next_pow2_double(n);
@@ -120,6 +117,7 @@ fr_build_col_index(names: Vec(int)) -> FrColIndex {
 
 // --- 2. Schema Validation, Select, Drop, Rename, WithCol, Slice & Filter ---
 
+/// Validates schema lengths, dtypes (`0..=5`), and uniqueness (`status`: `0=ok, -1=shape/dtype, -2=dup`).
 fr_make_schema(names: Vec(int), dtypes: Vec(int), col_lens: Vec(int)) -> FrSchema {
     local nc = names.len;
     if nc == 0 || dtypes.len != nc || col_lens.len != nc {
@@ -146,6 +144,7 @@ fr_make_schema(names: Vec(int), dtypes: Vec(int), col_lens: Vec(int)) -> FrSchem
     }
 }
 
+/// Projects `sc` to `keep_names` (`status`: `-3=missing col`, `-2=duplicate col`).
 fr_select(sc: FrSchema, keep_names: Vec(int)) -> FrSchema {
     if sc.status != 0 || keep_names.len == 0 {
         FrSchema(status: -3, row_count: 0, col_count: 0, names: [], dtypes: [], index: fr_build_col_index([]))
@@ -235,10 +234,10 @@ fr_filter_indices(mask_flags: Vec(int)) -> Vec(int) =
         out' = if fr_gi(mask_flags, i, 0) != 0 { out.push(i) } else { out };
     }.out;
 
-// --- 3. Strictly O(N log N) Stable Multi-Key `sort_values`, `drop_duplicates`, `nlargest`, `value_counts`, `describe` ---
+// --- 3. Iterative O(N log N) Sort, Dedup, Top-K, Value Counts & Describe ---
 
-// Compare two rows `ia`, `ib` by `(k1, k2)` with `asc1`, `asc2`, and `na_first` (`true`: nulls first, `false`: nulls last).
-// Returns `-1` if `ia < ib`, `0` if equal, `1` if `ia > ib`.
+// Compares `(va, ok_a)` vs `(vb, ok_b)` using `is_asc` and `na_first` (`true`: nulls first).
+// Returns `-1` if `a < b`, `0` if equal, `1` if `a > b`.
 local fr_cmp_key(va: int, ok_a: int, vb: int, ok_b: int, is_asc: bool, na_first: bool) -> int =
     if ok_a == 0 && ok_b == 0 {
         0
@@ -254,7 +253,7 @@ local fr_cmp_key(va: int, ok_a: int, vb: int, ok_b: int, is_asc: bool, na_first:
         if is_asc { 1 } else { -1 }
     };
 
-// Strictly O(N log N) iterative bottom-up stable multi-key `sort_values` returning row permutation `Vec(int)`.
+/// Iterative O(N log N) bottom-up stable 2-key `sort_values` returning row permutation `Vec(int)`.
 fr_sort_values_2k(
     k1: Vec(int),
     v1: Vec(int),
@@ -341,7 +340,7 @@ fr_nsmallest_indices(keys: Vec(int), valid: Vec(int), k: int) -> Vec(int) {
     }.out
 }
 
-// O(N log N) `value_counts`: returns distinct non-null values sorted by descending frequency (ties ascending by value).
+/// O(N log N) `value_counts`: distinct non-null values sorted by descending count (ties ascending).
 fr_value_counts_i(keys: Vec(int), valid: Vec(int)) -> FrValueCounts {
     local perm = fr_sort_values_2k(keys, valid, keys, valid, true, true, false);
     local runs = loop i {

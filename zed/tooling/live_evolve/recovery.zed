@@ -1,5 +1,5 @@
-// 4-Tier Stack Recovery + Ch. 5.9 `idempotentWrite` Tier-2 Promotion (`zed/tooling/live_evolve/recovery.zed`).
-// Extracted from `zed/tooling/live_evolve.zed` for modular composition (`<= 500` LOC budget).
+// 4-tier stack recovery and `idempotentWrite` Tier-2 promotion
+// (`zed/tooling/live_evolve/recovery.zed`, `PortCaps = []`; composed by `live_evolve.zed`).
 
 local levr_get(v: [int], i: int, fb: int) -> int =
     if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
@@ -108,6 +108,8 @@ local lev_select_recovery_tier(snap: LevStackSnap, slot_tomb: [int], k_star: int
     else { lev_stack_static(true, lev_ok(), lev_rec_tier3_defer(), k_star, 0, 1) }
 };
 
+/// Selects the lowest-disruption safe stack recovery tier for `snap` at `patch_epoch`:
+/// Tier 0 (no overlap), Tier 1 (OSR), Tier 2 (pure/idempotent rewind), Tier 3 (sandbox checkpoint or defer).
 lev_decide_stack_recovery(
     snap: LevStackSnap, slot_dirty_epoch: [int], slot_tombstoned: [int], patch_epoch: int, cap_mask: int,
 ) -> LevStackOut = {

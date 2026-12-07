@@ -1,6 +1,5 @@
-// Self-hosted pure-Zed composed PKZIP Stored + RFC 1951 DEFLATE decoder,
-// composing `codec_archive/zip.zed` with `codec_archive/crc_deflate.zed`,
-// matching `crates/zed-rt/src/codec_archive/zip.rs`.
+// Composed PKZIP Stored + RFC 1951 DEFLATE decoder (`zed/bootstrap_full/rt/codec_archive/zip_deflate.zed`,
+// `PortCaps = []`), composing `codec_archive/zip.zed` with `codec_archive/crc_deflate.zed`.
 
 local zd_get(v: Vec(int), i: int, fb: int) -> int =
     if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
@@ -16,8 +15,8 @@ local zd_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> i
         if d <= cap_d && out_len > d * max_ratio { arc_zip_err_ratio() } else { 0 }
     } else { 0 };
 
-// Decodes both Stored (method 0) and DEFLATE (method 8) ZIP entries with
-// fail-closed CRC-32, exact size match, and cumulative anti-zip-bomb limits.
+/// Decodes Stored (method 0) and DEFLATE (method 8) ZIP entries with fail-closed CRC-32, exact size
+/// checks, and cumulative anti-zip-bomb limits.
 arc_zip_decode(data: Vec(int), max_out: int, max_entries: int, max_ratio: int) -> ArcZipRes = {
     local empty: Vec(ArcZipEntry) = [];
     local empty_b: Vec(int) = [];

@@ -1,6 +1,5 @@
-// Pure-Zed NumPy `.npy` v1.0/v2.0 codec and Arrow-IPC / Parquet-style columnar
-// batch wire codec supporting Plain, Dictionary, and RLE page encodings
-// (`R9-02c/data-formats`).
+// NumPy `.npy` v1.0/v2.0 codec and Arrow-IPC / Parquet-style columnar batch wire codec
+// (`zed/lib/formats/columnar_wire.zed`, `PortCaps = []`): Plain (0), Dictionary (1), and RLE (2).
 
 // NumPy dtype codes: 1='<i4', 2='<i8', 3='<f4', 4='<f8', 5='|u1'
 colw_npy_i4() -> int = 1;
@@ -180,6 +179,7 @@ colw_encode_npy(
     }
 }
 
+/// Validates `\x93NUMPY` v1..3 header, checks shape overflow against `max_elems`, and hashes payload.
 colw_decode_npy(
     buf: [int], max_elems: int,
 ) -> NpyInfo | #npyInvalidMagic | #npyInvalidHeader | #npyTruncated | #npyShapeOverflow {
@@ -321,6 +321,7 @@ local cw_dict_build(values: [int]) -> ColDictBuild {
     { dict: d.dict, idxs: d.idxs, ovf: d.ovf }
 }
 
+/// Encodes Arrow (`ARROW1`) or Parquet (`PAR1..PAR1`) int32 batches in Plain(0), Dict(1), or RLE(2).
 colw_encode_batch(
     use_parquet_magic: bool, enc: int, values: [int], valid: [int],
 ) -> [int] | #colwBadEncoding {
@@ -362,6 +363,7 @@ colw_encode_batch(
     }
 }
 
+/// Decodes an Arrow/Parquet batch, enforcing `max_rows`, bitmap size, dict bounds, and exact RLE row sum.
 colw_decode_batch(
     buf: [int], max_rows: int,
 ) -> ColBatchDecoded | #colwInvalidMagic | #colwTruncated | #colwBadEncoding | #colwDictOutOfBounds | #colwLimitExceeded {

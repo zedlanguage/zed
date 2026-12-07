@@ -1,7 +1,6 @@
-// Self-hosted R9-00b RFC-8259 JSON Live-Evolution Telemetry & PMU Scaling Drivers
-// (`zed/tooling/lsp_core/live_evolve/telemetry.zed`).
-// Formats strictly RFC-8259 `zed/livePatchReport` notifications, `zed/liveStatus` responses,
-// and live hover/inlay telemetry cards via `zed/tooling/lsp_handlers/hover_inlay.zed`.
+// RFC-8259 JSON live-evolution telemetry & PMU scaling drivers
+// (`zed/tooling/lsp_core/live_evolve/telemetry.zed`, `PortCaps = []`).
+// Formats `zed/livePatchReport`, `zed/liveStatus`, and live hover/inlay telemetry via `hover_inlay.zed`.
 
 le_bool_json(b: bool) -> Utf8String = if b { "true" } else { "false" };
 
@@ -20,6 +19,7 @@ le_checkpoint_name(cp: int) -> Utf8String =
         "None"
     };
 
+/// Serializes `rep` as a `zed/livePatchReport` JSON-RPC 2.0 notification.
 le_format_live_patch_report_json(rep: LivePatchReport) -> Utf8String = {
     local p1 = "{\"ok\":" ++ le_bool_json(rep.ok)
         ++ ",\"err_code\":" ++ lsp_int_str(rep.err_code)
@@ -53,6 +53,7 @@ le_format_live_patch_report_json(rep: LivePatchReport) -> Utf8String = {
     lsp_format_live_notification("zed/livePatchReport", p1 ++ p2 ++ p3)
 };
 
+/// Serializes `st` as a `zed/liveStatus` JSON-RPC 2.0 response or error envelope.
 le_format_live_status_json(req_id: int, st: LiveSlotStatus) -> Utf8String =
     if !st.ok {
         lsp_format_jsonrpc_err(req_id, st.err_code)
@@ -90,7 +91,7 @@ le_format_slot_inlay_label(sess: LiveEvolveSession, slot_id: int) -> Utf8String 
 };
 
 // --- Pinned Hardware-PMU Scaling Drivers (all return strictly > 0 on valid runs) ---
-// 1. O(1) single-function body-only `didChange -> zed/livePatch` on pre-built N-slot workspace.
+/// O(1) single-function body-only `didChange -> zed/livePatch` benchmark on an N-slot workspace.
 le_bench_body_only_did_change_o1(sess: LiveEvolveSession, new_alpha: int) -> int = {
     local sig0 = ler_get(sess.slots.sig_hash, 0, 101);
     local z0 = fzir_build_affine_fn(3, 1, lsp_cap_live_patch());
@@ -109,7 +110,7 @@ le_bench_body_only_did_change_o1(sess: LiveEvolveSession, new_alpha: int) -> int
     }
 };
 
-// 2. O(N) linear production-path interface migration via `le_handle_live_patch`.
+/// O(N) linear production-path interface migration benchmark via `le_handle_live_patch`.
 le_bench_interface_migration_linear(n_slots: int) -> int = {
     local cap = lsp_cap_live_patch() + lsp_cap_eval();
     local s0 = le_build_session(n_slots, cap, true);
@@ -144,7 +145,7 @@ le_bench_interface_migration_linear(n_slots: int) -> int = {
     st.acc
 };
 
-// 3. Linear full-slot scan negative control (must fail Sublinear { max_ratio: 1.5 }).
+/// Linear full-slot scan negative control (must fail `Sublinear { max_ratio: 1.5 }`).
 le_bench_linear_scan_neg(sess: LiveEvolveSession) -> int =
     loop i {
         while i < sess.slots.count;

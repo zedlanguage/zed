@@ -1,8 +1,6 @@
 // Unified `zedc doc` / `zedc test` / `zedc cover` / `zedc mutate` tooling facade
-// (`zed/tooling/doc_cover.zed`).
-//
-// Integrates `doc_gen.zed`, `verdict_cache.zed`, `test_shrink.zed`, and
-// `cover_mutate.zed` into deterministic CLI workflows and compiled scaling drivers.
+// (`zed/tooling/doc_cover.zed`, `PortCaps = []`). Integrates `doc_gen.zed`, `verdict_cache.zed`,
+// `test_shrink.zed`, and `cover_mutate.zed` into deterministic CLI helpers and scaling drivers.
 
 // --- Cached Test / Doc / Exhaustive / Mutant Execution Driver ---
 
@@ -14,10 +12,8 @@ struct CachedEvalOutcome {
     detail_code: int,
 }
 
-// Consults `cache` under `purity` and `no_cache`; on miss or bypass, records the
-// freshly evaluated `(fresh_passed, fresh_detail)` verdict iff cacheable and
-// `!no_cache`. Guarantees impure or `--no-cache` runs are never read from or
-// written into the persistent verdict cache.
+/// Consults `cache` under `purity` and `no_cache`; on miss or bypass, stores `(fresh_passed, fresh_detail)`
+/// iff cacheable and `!no_cache`. Impure or `--no-cache` runs never read from or write to `cache`.
 run_cached_verdict(
     cache: VerdictCache,
     key: VerdictKey,
@@ -87,8 +83,7 @@ local dc_name_for(i: int) -> Utf8String =
         ++ dc_digit((i div 10) mod 10)
         ++ dc_digit(i mod 10);
 
-// 1. O(N) / O(N log N) real doc-directive checking + balanced Markdown rendering
-// over `n` distinct declaration names and `n` checked directives.
+/// O(N log N) doc-directive checking and balanced Markdown rendering over `n` declarations.
 doc_cover_bench_doc_pipeline(n: int) -> int = {
     local decls = loop {
         initial i = 0;
@@ -125,7 +120,7 @@ doc_cover_bench_doc_pipeline(n: int) -> int = {
     rep.passed + len(md)
 };
 
-// 2. O(N) branch/region/line/failure-exit coverage aggregation + witness synthesis.
+/// O(N) branch/region/line/failure-exit coverage aggregation with witness synthesis.
 doc_cover_bench_cover_aggregate(n: int) -> int = {
     local sites = loop {
         initial i = 0;
@@ -159,7 +154,7 @@ doc_cover_bench_cover_aggregate(n: int) -> int = {
     }
 };
 
-// 3. O(N) H1-H13 deterministic mutant generation + O(S + M) suppression-hash scoring.
+/// O(N) H1-H13 deterministic mutant generation and O(S + M) suppression-hash scoring.
 doc_cover_bench_mutate_pipeline(n: int) -> int = {
     local sites = loop {
         initial i = 0;
@@ -198,7 +193,7 @@ doc_cover_bench_mutate_pipeline(n: int) -> int = {
     }
 };
 
-// 4. O(n) / O(n log n) delta-debugging list shrinker (`sum(xs) > 25`) from n=128 -> 1,024.
+/// O(n log n) delta-debugging list shrinker (`sum(xs) > 25`) scaling from `n = 128` to `1,024`.
 doc_cover_bench_shrink_ddmin(n: int) -> int = {
     local xs = loop {
         initial i = 0;

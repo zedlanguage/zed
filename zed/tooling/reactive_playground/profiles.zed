@@ -1,6 +1,6 @@
-// Pure-Zed Reactivity & Staging Theory: 5-Tier `ChangeStratum` Lattice,
-// 4-Axis `ReactivityProfile` (`#tiny`, `#balanced`, `#throughput`, `#playground`),
-// and Five Closed-Form Admission Rules (`design/05-compilation-and-runtime/07-reactivity-and-staging-theory.md`).
+// Reactivity & staging theory: 5-tier `ChangeStratum` lattice, 4-axis `ReactivityProfile`
+// (`#tiny`, `#balanced`, `#throughput`, `#playground`), and Rules 1..5 admission predicates
+// (`zed/tooling/reactive_playground/profiles.zed`, `PortCaps = []`; `07-reactivity-and-staging-theory.md`).
 
 // 5-tier totally ordered ChangeStratum lattice: S0 < I1 < L_d < W_D < H_inf
 PROF_STRATUM_STATIC() -> int = 0;
@@ -59,7 +59,8 @@ prof_stratum_in_hot_path(s: int) -> bool = s >= 3;
 
 prof_is_valid_id(id: int) -> bool = id >= 0 && id <= 3;
 
-// Exact built-in 4-axis named profiles from `design/05-compilation-and-runtime/07-reactivity-and-staging-theory.md` §3.1.
+/// Built-in 4-axis named profiles (`#tiny`, `#balanced`, `#throughput`, `#playground`, §3.1).
+/// Returns `status: -1` fail-closed on unknown profile IDs.
 prof_by_id(id: int) -> ProfSpec =
     if id == 0 {
         // #tiny: W_compile=1e5, M_lut=4 KiB, lambda_code=16, M_memo=0, lambda_mem=inf (1e9)
@@ -107,8 +108,7 @@ prof_by_id(id: int) -> ProfSpec =
         )
     };
 
-// Applies explicit user `@reactive(profile: ..., memoBytes: ..., lutBytes: ..., memWeight: ...)` overrides.
-// Pass `-1` for any field to keep the base profile value; fails closed (`status: -1`) on invalid inputs.
+/// Applies `@reactive(...)` overrides (`-1` keeps a base field); fails closed (`status: -1`) if bad.
 prof_override(
     base_id: int,
     memo_bytes: int,
@@ -140,12 +140,12 @@ prof_override(
     }
 }
 
-// Rule 1: Constant Folding ("soft partial evaluation", always on when S0, pure, non-secret, compact).
+/// Rule 1: constant folding (always on when `S0`, pure, non-secret, compact).
 prof_rule_fold(stratum: int, is_secret: bool, is_impure: bool, c_eval: int, s_val: int) -> bool =
     stratum == 0 && !is_secret && !is_impure && c_eval >= 0 && c_eval <= PROF_W_FOLD() && s_val >= 0 && s_val <= PROF_S_CODE_DEFAULT();
 
-// Rule 2A/2B: Compile-time PE / Static LUT emission via Jones's Trick.
-// Non-overridable Axis 4 ceiling: NEVER admits `#secret` / `@cryptosafe` or impure nodes!
+/// Rule 2A/2B: compile-time PE / static LUT emission via Jones's Trick.
+/// Non-overridable Axis 4 ceiling: never admits `#secret` / `@cryptosafe` or impure nodes.
 prof_rule_lut_bytes(
     p: ProfSpec,
     stratum: int,
@@ -177,7 +177,7 @@ prof_rule_lut_bytes(
     }
 }
 
-// Rule 3: Soft-Reactive Hoisting (`InitOnce` / `LoopInvariant`) with Trap-Safe Hoisting Invariant.
+/// Rule 3: soft-reactive hoisting (`InitOnce` / `LoopInvariant`) with trap-safe hoisting check.
 prof_rule_hoist(
     p: ProfSpec,
     stratum: int,
@@ -202,8 +202,8 @@ prof_rule_hoist(
     }
 }
 
-// Rule 4: Selective Wave-Reactive Memoization (`MemoWorthwhile` + narrow-waist density score).
-// Returns clamped positive integer density score (`1..=1048575`), or `0` if NOT worthwhile.
+/// Rule 4: selective wave-reactive memoization (`MemoWorthwhile` + narrow-waist density score).
+/// Returns clamped positive integer density score (`1..=1048575`), or `0` if not worthwhile.
 prof_rule_memo_density(
     p: ProfSpec,
     reactive_on: bool,
@@ -235,7 +235,7 @@ prof_rule_memo_density(
     }
 }
 
-// O(1) zero-allocation profile & InitOnce metadata lookup (verified under `ExpectZero` PMU scaling).
+/// O(1) zero-allocation profile & InitOnce metadata lookup (`ExpectZero` PMU scaling).
 prof_o1_lookup(n: int) -> int {
     local k = (if n < 0 { -n } else { n }) mod 4;
     local lut_b = if k == 0 { 4096 } else if k == 1 { 65536 } else if k == 2 { 1048576 } else { 32768 };

@@ -1,14 +1,7 @@
-// Self-hosted R9-01b VS Code / LSP custom-notification protocol bridge in pure Zed.
-//
-// Encodes and validates strict RFC-8259 JSON-RPC 2.0 notifications for:
-// - `zed/dagMargin`          (method_id = 1)
-// - `zed/liveDocSync`        (method_id = 2)
-// - `zed/notebookCellResult` (method_id = 3)
-// - `zed/watchProbe`         (method_id = 4)
-//
-// Escapes all RFC-8259 control bytes (`0x00..=0x1F`, `"`, `\`), rejects malformed
-// JSON (`-32700`), unknown methods (`-32601`), and malformed/missing params (`-32602`)
-// fail-closed, and exposes an O(1) zero-allocation method/param dispatcher.
+// `zed/tooling/sketchbook/vscode_proto.zed` — VS Code / LSP JSON-RPC 2.0 custom notification bridge.
+// Encodes and validates `zed/dagMargin` (1), `zed/liveDocSync` (2), `zed/notebookCellResult` (3),
+// and `zed/watchProbe` (4) with RFC-8259 escaping, fail-closed error codes, and O(1) dispatch.
+// Pure (`PortCaps = []`).
 
 // --- JSON-RPC 2.0 status & method IDs ---
 vsp_ok() -> int = 0;
@@ -124,7 +117,7 @@ local vsp_utf8_at(bs: Bytes, i: int) -> (int, int) = {
     } else { (65533, 1) }
 };
 
-// RFC-8259 UTF-8 string escaper returning a quoted JSON string literal.
+/// RFC-8259 UTF-8 string escaper returning a quoted JSON string literal.
 vsp_escape_json_bytes(bs: Bytes) -> Utf8String = {
     local lp = loop {
         initial i = 0;
@@ -157,6 +150,7 @@ vsp_error_json(err_code: int) -> Utf8String = {
 };
 
 // --- 2. O(1) Zero-Allocation Method & Parameter Validator ---
+/// Validates method ID (`1..=4`) and parameter bounds in O(1), returning JSON-RPC error codes on error.
 vsp_dispatch_method_o1(method_id: int, uri_len: int, primary_arg: int, secondary_arg: int) -> int =
     if method_id < 1 || method_id > 4 {
         vsp_err_method_not_found()
@@ -169,6 +163,7 @@ vsp_dispatch_method_o1(method_id: int, uri_len: int, primary_arg: int, secondary
     };
 
 // --- 3. Fail-Closed JSON-RPC 2.0 Custom Notification Encoders ---
+/// Encodes a `zed/dagMargin` notification or a `-32602` error response on invalid arguments.
 vsp_encode_dag_margin(
     uri: Bytes,
     rev: int,
@@ -190,6 +185,7 @@ vsp_encode_dag_margin(
         VspNotifOut(ok: true, err: vsp_ok(), method_id: vsp_m_dag_margin(), json: js)
     };
 
+/// Encodes a `zed/liveDocSync` notification or a `-32602` error response on invalid arguments.
 vsp_encode_live_doc_sync(
     uri: Bytes,
     rev: int,
@@ -209,6 +205,7 @@ vsp_encode_live_doc_sync(
         VspNotifOut(ok: true, err: vsp_ok(), method_id: vsp_m_live_doc_sync(), json: js)
     };
 
+/// Encodes a `zed/notebookCellResult` notification or a `-32602` error response on invalid arguments.
 vsp_encode_cell_result(
     uri: Bytes,
     cell_id: int,
@@ -230,6 +227,7 @@ vsp_encode_cell_result(
         VspNotifOut(ok: true, err: vsp_ok(), method_id: vsp_m_cell_result(), json: js)
     };
 
+/// Encodes a `zed/watchProbe` notification or a `-32602` error response on invalid arguments.
 vsp_encode_watch_probe(
     uri: Bytes,
     line: int,
@@ -263,7 +261,7 @@ vsp_match_seq(bs: Bytes, pos: int, pat: [int]) -> bool =
         lp.ok
     };
 
-// Recognizes `"zed/dagMargin"`, `"zed/liveDocSync"`, `"zed/notebookCellResult"`, `"zed/watchProbe"`.
+/// Recognizes `"zed/dagMargin"`, `"zed/liveDocSync"`, `"zed/notebookCellResult"`, `"zed/watchProbe"`.
 vsp_detect_method_at(bs: Bytes, pos: int) -> int =
     if vsp_match_seq(bs, pos, [34, 122, 101, 100, 47, 100, 97, 103, 77, 97, 114, 103, 105, 110, 34]) {
         vsp_m_dag_margin()
@@ -277,9 +275,9 @@ vsp_detect_method_at(bs: Bytes, pos: int) -> int =
         0
     };
 
-// Validates JSON syntax (balanced braces/brackets/strings, zero unescaped controls),
-// top-level `"jsonrpc":"2.0"`, single known top-level `"method"`, and single non-empty
-// top-level `"params":{...}` object (depth-guarded with `stack.len == 1` and first-key latches).
+/// Validates JSON syntax (balanced braces/brackets/strings, zero unescaped controls),
+/// top-level `"jsonrpc":"2.0"`, single known top-level `"method"`, and single non-empty
+/// top-level `"params":{...}` object (depth-guarded with `stack.len == 1` and first-key latches).
 vsp_decode_notification(bs: Bytes) -> VspDecodeResult =
     if bs.len < 24 || vsp_byte(bs, 0) != 123 || vsp_byte(bs, bs.len - 1) != 125 {
         VspDecodeResult(ok: false, err: vsp_err_parse(), method_id: 0, has_params: false)

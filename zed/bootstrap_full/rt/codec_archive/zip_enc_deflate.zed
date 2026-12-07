@@ -1,11 +1,10 @@
-// Self-hosted pure-Zed composed PKZIP RFC 1951 DEFLATE encoder,
-// composing `codec_archive/zip.zed` with `codec_archive/deflate_enc.zed`,
-// matching `crates/zed-rt/src/codec_archive/zip.rs`.
+// Composed PKZIP RFC 1951 DEFLATE encoder (`zed/bootstrap_full/rt/codec_archive/zip_enc_deflate.zed`,
+// `PortCaps = []`), composing `codec_archive/zip.zed` with `codec_archive/deflate_enc.zed`.
 
 local ze_get(v: Vec(int), i: int, fb: int) -> int =
     if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
 
-// Encodes canonical PKZIP entries using RFC 1951 DEFLATE (method 8) for files.
+/// Encodes canonical PKZIP entries (`kinds`: `0=file, 1=dir`) using RFC 1951 DEFLATE (method 8) for files.
 arc_zip_encode_deflate(paths: Vec(Vec(int)), kinds: Vec(int), raws: Vec(Vec(int))) -> (int, Vec(int)) = {
     local empty: Vec(int) = [];
     local prep = loop i {

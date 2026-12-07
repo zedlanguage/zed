@@ -1,6 +1,6 @@
-// Self-hosted pure-Zed archive limits, error taxonomy, ZipSlip path normalizer,
-// O(1) magic detectors, exact 64-bit FNV-1a, and exact-match O(1) `ArchiveIndex`
-//, matching `crates/zed-rt/src/codec_archive.rs`.
+// Archive limits, error taxonomy, ZipSlip path normalizer, O(1) magic detectors, exact 64-bit
+// FNV-1a / ECMA-182 CRC-64, and O(log K) Map `ArchiveIndex` (`zed/bootstrap_full/rt/codec_archive.zed`,
+// `PortCaps = []`), matching `crates/zed-rt/src/codec_archive.rs`.
 
 arc_err_ok() -> int = 0;
 arc_err_corrupt() -> int = 1;
@@ -45,6 +45,7 @@ local ar_is_alpha(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122
 arc_limits_default() -> ArcLimits =
     ArcLimits(max_uncompressed_bytes: 67108864, max_entry_count: 65536, max_compression_ratio: 100);
 
+/// Enforces `max_uncompressed_bytes` and `max_compression_ratio` (applied above 16 KiB); `0` = ok.
 arc_check_output(lim: ArcLimits, comp_len: int, uncomp_len: int) -> int =
     if uncomp_len > lim.max_uncompressed_bytes {
         arc_err_output_limit()
@@ -59,6 +60,7 @@ arc_check_entries(lim: ArcLimits, count: int) -> int =
 
 // --- 1. ZipSlip Path Normalization & Exact 64-Bit FNV-1a ---
 
+/// ZipSlip path normalizer: rejects empty, leading `/`, NUL, `\`, `..`, and Windows drive prefixes.
 arc_normalize_path(raw: Vec(int)) -> ArcNormPath = {
     local bad0 = raw.len == 0 || ar_get(raw, 0, 0) == 47;
     local bad_ch = loop i {
@@ -142,6 +144,7 @@ arc_cd_crc64_xz(data: Vec(int)) -> ArcCdCrc64 = {
 
 // --- 2. O(1) Zero-Alloc Magic Detectors ---
 
+/// O(1) zero-alloc compression magic sniffer returning `0=none, 1=gzip, 2=bzip2, 3=xz`.
 arc_detect_compression(data: Vec(int)) -> int =
     if data.len >= 2 && ar_get(data, 0, 0) == 31 && ar_get(data, 1, 0) == 139 {
         arc_comp_gzip()
@@ -157,6 +160,7 @@ arc_detect_compression(data: Vec(int)) -> int =
         arc_comp_none()
     };
 
+/// O(1) zero-alloc archive/wrapper sniffer (`0=unknown, 1=tar, 2=zip, 3=rar4, 4=rar5, 5..7=tar.*`).
 arc_detect_archive(data: Vec(int)) -> int =
     if data.len >= 8 && ar_get(data, 0, 0) == 82 && ar_get(data, 1, 0) == 97 && ar_get(data, 2, 0) == 114
         && ar_get(data, 3, 0) == 33 && ar_get(data, 4, 0) == 26 && ar_get(data, 5, 0) == 7

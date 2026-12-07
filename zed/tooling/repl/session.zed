@@ -1,13 +1,7 @@
-// Self-hosted incremental `CompileDag` REPL session engine in pure Zed
-// (`R9-01b/repl-script`, `design/06-01 §1.5`).
-//
-// - Flat-arena cell history (`RsCells`) with `O(1)` symbol-to-cell lookup
-// - Open-addressed power-of-2 `CompileDag` query cache (`RsCache`) with
-//   deterministic zero-threshold refcount eviction & amortized `O(1)` rehash
-// - Flat reverse-dependency graph (`RsGraph`) with generation-stamped
-//   `O(|cone|)` Kahn topological dirty-cone invalidation (diamond & cycle safe)
-// - Atomic rollback on failed typecheck/eval/capability/cycle checks
-// - `O(1)` `Vec.pop()` undo/rewind and `:reset` session cleanup
+// Incremental `CompileDag` REPL session engine (`zed/tooling/repl/session.zed`, `PortCaps = []`).
+// Combines a flat-arena cell log (`RsCells`), open-addressed refcounted query cache (`RsCache`),
+// generation-stamped O(|cone|) Kahn topological invalidation (`RsGraph`), atomic error rollback,
+// and O(1) `Vec.pop()` `:undo` / `:reset` cleanup.
 
 // Type tags: 1 = int, 2 = bool, 3 = Utf8String, 4 = ()
 rsess_ty_int() -> int = 1;
@@ -92,11 +86,13 @@ local rs_empty_state(sym_cap: int, ccap: int, hits: int, misses: int, evictions:
 
 // --- 1. Session Initialization & `:reset` ---
 
+/// Initializes an empty session with `sym_cap` symbols and a `2^cache_bits` query cache (`4..=20`).
 rsess_new(sym_cap: int, cache_bits: int) -> RsessState | #invalidConfig {
     if sym_cap <= 0 || cache_bits < 4 || cache_bits > 20 { #invalidConfig }
     else { rs_empty_state(sym_cap, rs_pow2(cache_bits), 0, 0, 0, 0) }
 }
 
+/// Clears all live cells/edges/undo history, evicts live cache entries, and increments `session_ver`.
 rsess_reset(s: RsessState) -> RsessState =
     rs_empty_state(
         s.sym_cap, s.cache.cap, s.cache.hits, s.cache.misses,
@@ -130,6 +126,7 @@ rsess_probe_cached_val(s: RsessState, key: int) -> int = {
     if slot >= 0 { rs_get(s.cache.val, slot, -1) } else { -1 }
 };
 
+/// Zero-alloc O(1) lookup of a live cell's cached value (`-1` if dead or absent).
 rsess_eval_cached_cell_o1(s: RsessState, cell_id: int) -> int =
     if rs_get(s.cells.alive, cell_id, 0) != 1 { -1 }
     else { rsess_probe_cached_val(s, rs_get(s.cells.ckey, cell_id, 0)) };
@@ -354,6 +351,7 @@ local rs_collect_and_recompute_cone(s: RsessState, root_sym: int) -> RsessState 
 
 // --- 5. Incremental Commit + Atomic Rollback + `O(1)` Undo ---
 
+/// Commits one cell atomically, reusing cached values and recomputing its dirty cone in Kahn order.
 rsess_commit_cell(
     s: RsessState, sym_id: int, alpha_hash: int, op: int, rhs: int,
     dep0: int, dep1: int, ty_hint: int, req_caps: int, granted_caps: int,
@@ -419,6 +417,7 @@ rsess_commit_cell(
     }
 }
 
+/// Pops the last committed cell, restores the previous symbol binding, and recomputes its dirty cone.
 rsess_undo(s: RsessState) -> RsessState | #emptyHistory | #unboundSymbol | #typeError | #divByZero | #cyclicDependency {
     if s.undo_cell.len == 0 { #emptyHistory }
     else {
@@ -476,7 +475,7 @@ local rs_bench_hit_tail(s: RsessState, key: int, target_cell: int, rem: int, acc
 rsess_bench_cache_hit_o1(s: RsessState, target_cell: int, reps: int) -> int =
     rs_bench_hit_tail(s, rs_get(s.cells.ckey, target_cell, 0), target_cell, reps, 0);
 
-// Standalone 4-way parity self-check: diamond invalidation + cache hit + rollback + undo.
+/// Standalone 4-way parity self-check: diamond invalidation, cache hit, rollback, and undo.
 rsess_self_check() -> int = {
     local s0 = rs_empty_state(16, 32, 0, 0, 0, 0);
     local syms = [0, 1, 2, 3, 4, 0]; local alphas = [101, 102, 103, 104, 105, 201];

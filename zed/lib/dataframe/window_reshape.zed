@@ -1,9 +1,6 @@
-// Strictly O(N) Sliding Windows, EWM, Prefix Scans, Pivot Tables, Melt & Explode
-// (`R9-02c/dataframe`):
-// 1. O(N) `rolling(W)` sum/mean/std + O(N) monotonic-deque min/max (zero O(N * W) blowup!)
-// 2. Null-aware `ewm`, `shift`, `diff`, `pct_change`, `cumsum`, `cumprod`, `cummin`, `cummax`
-// 3. `pivot_table` (hierarchical multi-level keypath grid compatible with colspan visualizer),
-//    `melt`/`unpivot`, and `explode`
+// O(N) sliding windows, EWM, prefix scans, pivot tables, melt & explode
+// (`zed/lib/dataframe/window_reshape.zed`, `PortCaps = []`): two-stack SWAG `rolling(W)` stats,
+// circular monotonic-deque min/max, null-aware scans, hierarchical `pivot_table`, `melt`, `explode`.
 
 struct WrRollingStats {
     status: int,
@@ -93,7 +90,7 @@ local wr_sqrt_f64(x: f64) -> f64 {
     }
 }
 
-// --- 1. Strictly O(N) Two-Stack SWAG Chan-Parallel `rolling(W)` Sum / Mean / Std & Circular Deque Min / Max ---
+// --- 1. O(N) Two-Stack SWAG Chan-Parallel rolling(W) Stats & Circular Deque Min/Max ---
 
 local wr_chan_merge(a: WrAgg, b: WrAgg) -> WrAgg =
     if a.cnt == 0 {
@@ -165,7 +162,7 @@ wr_rolling_sum_mean_std(fv: Vec(f64), valid: Vec(int), w: int) -> WrRollingStats
     }
 }
 
-// Strictly O(N) circular monotonic-deque sliding `rolling(W)` min and max (O(W) deque space, amortized O(1) per row!).
+/// O(N) circular monotonic-deque sliding `rolling(W)` min and max (O(W) space, amortized O(1)/row).
 wr_rolling_minmax_deque(fv: Vec(f64), valid: Vec(int), w: int) -> WrRollingMinMax {
     local n = fv.len;
     if w <= 0 || valid.len != n {
@@ -226,6 +223,7 @@ wr_rolling_minmax_deque(fv: Vec(f64), valid: Vec(int), w: int) -> WrRollingMinMa
 
 // --- 2. EWM, Shift, Diff, Pct-Change & Prefix Scans (All Strictly O(N)) ---
 
+/// Null-aware exponentially weighted moving mean (`0 < alpha <= 1`, carries forward across nulls).
 wr_ewm_mean(fv: Vec(f64), valid: Vec(int), alpha: f64) -> WrSeriesF {
     local n = fv.len;
     if valid.len != n || !(alpha > 0.0 && alpha <= 1.0) {
@@ -367,7 +365,7 @@ local wr_bsearch_i(sorted: Vec(int), target: int) -> int =
         hi' = if mv > target { mid } else { hi };
     }.found;
 
-// `pivot_table`: `agg_mode`: `0=sum, 1=mean, 2=count`. Emits dense grid + hierarchical `(row_key, col_key)` keypaths!
+/// Pivot table (`agg_mode`: `0=sum, 1=mean, 2=count`) emitting dense grid + `(row, col)` keypaths.
 wr_pivot_table(row_keys: Vec(int), col_keys: Vec(int), vals: Vec(f64), valid: Vec(int), agg_mode: int) -> WrPivotTable {
     local n = row_keys.len;
     if col_keys.len != n || vals.len != n || valid.len != n || agg_mode < 0 || agg_mode > 2 {
@@ -408,6 +406,7 @@ wr_pivot_table(row_keys: Vec(int), col_keys: Vec(int), vals: Vec(f64), valid: Ve
     }
 }
 
+/// Unpivots column-major `val_cols_flat` (`id_col.len * n_val_cols`) into long `(id, var_col, value)` rows.
 wr_melt(id_col: Vec(int), val_cols_flat: Vec(f64), n_val_cols: int) -> WrMeltOut {
     local nr = id_col.len;
     if n_val_cols <= 0 || val_cols_flat.len != nr * n_val_cols {
@@ -429,7 +428,7 @@ wr_melt(id_col: Vec(int), val_cols_flat: Vec(f64), n_val_cols: int) -> WrMeltOut
     }
 }
 
-// `explode`: flattens validated CSR list-valued column (empty list preserves one null row matching pandas `explode`!).
+/// Flattens a CSR list column (empty lists emit one null row matching pandas `explode`).
 wr_explode(row_ids: Vec(int), elem_offs: Vec(int), elem_vals: Vec(int)) -> WrExplodeOut {
     local nr = row_ids.len;
     local csr_ok = if elem_offs.len != nr + 1 || wr_gi(elem_offs, 0, -1) < 0 || wr_gi(elem_offs, nr, elem_vals.len + 1) > elem_vals.len {

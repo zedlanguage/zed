@@ -1,6 +1,6 @@
-// Live inverse-Futamura REPL command router (`zed/tooling/repl/futamura_dispatch.zed`).
-// Parses structured commands via `fparse_command` and executes `:mode`, `:zir`,
-// `:eval-zir`, `:compile-zir`, `:parity`, `:redef`, and `:undo` against a live `FutamuraSession`.
+// Live inverse-Futamura REPL command router (`zed/tooling/repl/futamura_dispatch.zed`, `PortCaps = []`).
+// Parses structured commands via `fparse_command` and executes `:mode`, `:zir`, `:eval-zir`,
+// `:compile-zir`, `:parity`, `:redef`, and `:undo` against a live `FutamuraSession`.
 
 struct ReplFutOut {
     session: FutamuraSession,
@@ -103,6 +103,7 @@ local rf_exec_body(inp: RfExecIn) -> ReplFutOut | #invalidScript | #unknownComma
     }
 }
 
+/// Parses `line` and dispatches the corresponding inverse-Futamura REPL operation on `(s, cur_slot)`.
 repl_exec_futamura(
     s: FutamuraSession,
     cur_slot: int,

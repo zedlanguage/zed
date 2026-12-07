@@ -1,14 +1,7 @@
-// Self-hosted R9-01b interactive reactive Sketchbook notebook DAG engine in pure Zed.
-//
-// Features:
-// - Out-of-order cell definitions resolved via iterative O(V + E) Kahn topological sort
-//   with fail-closed `#cellCycle` and `#invalidCellId` validation.
-// - Monotone `ChangeStratum` (`Static`, `InitOnce`, `WaveReactive`) propagation matching
-//   `design/05-compilation-and-runtime/07-reactivity-and-staging-theory.md`.
-// - Glitch-free topological-priority dirty-cone incremental re-evaluation (`nb_eval_cell_edit`)
-//   with Adapton narrow-waist early cutoff: untouched downstream cones are never traversed
-//   (true O(1) work when early cutoff halts propagation on an 8x larger notebook DAG).
-// - Deterministic `.znb` RFC-8259 JSON serialization & fail-closed byte-stream validation.
+// `zed/tooling/sketchbook/notebook.zed` — Interactive reactive Sketchbook notebook DAG engine.
+// Performs O(V + E) Kahn topological sort with cycle rejection, monotone `ChangeStratum`
+// propagation, glitch-free dirty-cone edits with early cutoff, and `.znb` JSON I/O.
+// Pure (`PortCaps = []`).
 
 nb_ok() -> int = 0;
 nb_err_cycle() -> int = -1;
@@ -106,6 +99,8 @@ nb_validate_graph(g: NbGraph) -> int =
         lp.status
     };
 
+/// Validates `g`, builds forward CSR adjacency and Kahn topological order in O(V + E), and
+/// evaluates all cells with monotone `ChangeStratum` joins; fails closed on cycles or bad IDs.
 nb_eval_full(g: NbGraph) -> NbState = {
     local vstat = nb_validate_graph(g);
     if vstat != nb_ok() {
@@ -281,7 +276,7 @@ nb_push_children(st: NbState, u: int, gen: int, seen: [int], hrk: [int], hid: [i
     (lp.sg, lp.rk, lp.id)
 };
 
-// Incremental cell edit with glitch-free topological-priority dirty cone + Adapton early cutoff.
+/// Incremental cell edit with glitch-free topological-priority dirty cone + Adapton early cutoff.
 nb_eval_cell_edit(st: NbState, cell_id: int, new_const: int) -> NbEditOut =
     if !st.ok {
         NbEditOut(ok: false, err: st.err, state: st, recomputed: 0, cutoffs: 0)
@@ -350,7 +345,7 @@ nb_eval_cell_edit(st: NbState, cell_id: int, new_const: int) -> NbEditOut =
         }
     };
 
-// O(1) zero-allocation cell digest lookup for pinned PMU ExpectZero verification.
+/// O(1) zero-allocation cell digest lookup for pinned PMU ExpectZero verification.
 nb_lookup_digest_o1(st: NbState, cell_id: int) -> int =
     if !st.ok || cell_id < 0 || cell_id >= st.out_digests.len { -1 } else { st.out_digests[cell_id] else #outOfBounds -> -1 };
 
@@ -366,6 +361,7 @@ nb_nat_str(n: int, acc: Utf8String) -> Utf8String =
 nb_int_str(n: int) -> Utf8String =
     if n < 0 { "-" ++ nb_nat_str(-n, "") } else { nb_nat_str(n, "") };
 
+/// Serializes evaluated notebook state to a deterministic `.znb` RFC-8259 JSON envelope.
 nb_serialize_znb(st: NbState) -> Utf8String =
     if !st.ok {
         "{\"schema_version\":1,\"format\":\"znb\",\"ok\":false,\"err\":" ++ nb_int_str(st.err) ++ "}"
@@ -411,6 +407,8 @@ nb_has_znb_tag(bs: Bytes, pos: int) -> bool =
         && nb_byte(bs, pos + 9) == 34 && nb_byte(bs, pos + 10) == 122 && nb_byte(bs, pos + 11) == 110
         && nb_byte(bs, pos + 12) == 98 && nb_byte(bs, pos + 13) == 34;
 
+/// Validates `.znb` JSON framing, balanced containers, control-byte hygiene, and a single
+/// top-level `"format":"znb"` tag in O(N) bytes; fails closed with `nb_err_malformed_znb()`.
 nb_validate_znb_bytes(bs: Bytes) -> NbZnbCheck =
     if bs.len < 20 || nb_byte(bs, 0) != 123 || nb_byte(bs, bs.len - 1) != 125 {
         NbZnbCheck(ok: false, err: nb_err_malformed_znb(), schema_ver: 0, cell_count: 0)
@@ -454,6 +452,8 @@ nb_validate_znb_bytes(bs: Bytes) -> NbZnbCheck =
     };
 
 // --- 4. Benchmark Builder for Linear Build & O(1) Early-Cutoff Scaling ---
+/// Constructs an `n`-cell chain behind a narrow-waist clamp at cell 1 so edits above the
+/// threshold trigger O(1) early cutoff across the remaining downstream affine cells.
 nb_build_narrow_waist_chain(n: int) -> NbGraph = {
     local cnt = if n < 4 { 4 } else { n };
     local lp = loop i {

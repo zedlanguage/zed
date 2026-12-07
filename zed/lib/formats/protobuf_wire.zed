@@ -1,7 +1,6 @@
-// Pure-Zed Protobuf v2/v3 wire codec: varint, ZigZag sint32/sint64, fixed32/64,
-// length-delimited strings/bytes, packed repeated fields, embedded sub-messages,
-// lossless unknown-field preservation, and canonical field-number ordering
-// (`R9-02c/data-formats`).
+// Protobuf v2/v3 wire codec (`zed/lib/formats/protobuf_wire.zed`, `PortCaps = []`): varint, ZigZag
+// sint32/64, fixed32/64, length-delimited & packed fields, lossless unknown-field preservation,
+// and O(F log F) canonical ascending field-number re-encoding. Pure, zero host I/O.
 
 struct PbwVarint {
     val: int = 0,
@@ -73,6 +72,7 @@ pbw_zigzag_encode(v: int) -> int = if v >= 0 { v * 2 } else { 0 - (v * 2) - 1 };
 
 pbw_zigzag_decode(u: int) -> int = if (u mod 2) == 0 { u div 2 } else { 0 - ((u + 1) div 2) };
 
+/// Encodes `(fnum << 3) | wt`; rejects `fnum` outside `1..=536870911` or `19000..=19999` (`#pbwInvalidTag`).
 pbw_make_tag(fnum: int, wt: int) -> int | #pbwInvalidTag | #pbwInvalidWireType {
     if fnum <= 0 || fnum > 536870911 || (fnum >= 19000 && fnum <= 19999) { #pbwInvalidTag }
     else if wt != 0 && wt != 1 && wt != 2 && wt != 5 { #pbwInvalidWireType }
@@ -225,6 +225,7 @@ pbw_encode_packed_varints(out: [int], fnum: int, vals: [int]) -> [int] | #pbwInv
     else { pbw_encode_len_field(out, fnum, body.acc) }
 }
 
+/// Decodes a packed repeated varint slice `[off .. off + len)`; fails closed on truncation or >64-bit varint.
 pbw_decode_packed_varints(buf: [int], off: int, len: int) -> [int] | #pbwTruncated | #pbwVarintOverflow {
     local end_pos = off + len;
     if off < 0 || len < 0 || end_pos > buf.len() {
@@ -294,6 +295,7 @@ local pw_skip_group(buf: [int], start_pos: int, open_fnum: int, n: int) -> (int,
     if lp.err != 0 { (lp.p, lp.err) } else if lp.sp > 0 { (lp.p, 1) } else { (lp.p, 0) }
 }
 
+/// Decodes up to `max_fields` Protobuf wire fields, preserving raw slices for unknown/delimited/group fields.
 pbw_decode_message(
     buf: [int], max_fields: int,
 ) -> PbwFieldList | #pbwTruncated | #pbwInvalidTag | #pbwInvalidWireType | #pbwVarintOverflow | #pbwLimitExceeded {
@@ -443,7 +445,7 @@ pbw_bench_roundtrip_linear(n: int) -> int {
 }
 
 pbw_self_check() -> int {
-    // Out-of-order message: field 99 (unknown fixed32), field 3 (packed [3,270,86942]), field 1 (sint -42), field 2 (submessage)
+    // Out-of-order: f99 (unknown fixed32), f3 (packed [3,270,86942]), f1 (sint -42), f2 (submessage).
     local sub = pbw_encode_varint_field(pw_empty(), 1, 150) else (#pbwInvalidTag | #pbwVarintOverflow) -> pw_empty();
     local m0 = pbw_encode_fixed32_field(pw_empty(), 99, 0x12345678) else #pbwInvalidTag -> pw_empty();
     local m1 = pbw_encode_packed_varints(m0, 3, [3, 270, 86942]) else (#pbwInvalidTag | #pbwVarintOverflow) -> m0;

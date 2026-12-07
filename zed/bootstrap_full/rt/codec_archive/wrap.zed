@@ -1,7 +1,6 @@
-// Self-hosted pure-Zed composed wrapping compression & archive auto-unwrap
-// codecs (`arc_xz_decode`, `arc_unwrap_compressed`, `arc_tar_decode_auto`),
-// composing `codec_archive.zed`, `crc_deflate.zed`, `bzip2.zed`, `lzma2.zed`,
-// `xz.zed`, and `tar.zed`, matching `crates/zed-rt/src/codec_archive/{xz,wrap}.rs`.
+// Composed wrapping compression & archive auto-unwrap codecs (`arc_xz_decode`, `arc_unwrap_compressed`,
+// `arc_tar_decode_auto`) (`zed/bootstrap_full/rt/codec_archive/wrap.zed`, `PortCaps = []`), composing
+// `codec_archive.zed`, `crc_deflate.zed`, `bzip2.zed`, `lzma2.zed`, `xz.zed`, and `tar.zed`.
 
 local wr_get(v: Vec(int), i: int, fb: int) -> int =
     if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
@@ -96,8 +95,7 @@ local wr_decode_xz_stream(
     }
 };
 
-// Full `.xz` Stream Format v1.0.4 decoder supporting multi-stream concatenation,
-// 4-byte zero stream padding, None/CRC32/CRC64/SHA256 checks, and cumulative limits.
+/// Decodes multi-stream `.xz` v1.0.4 streams with 4-byte zero padding, Check verification, and caps.
 arc_xz_decode(data: Vec(int), max_out: int, max_ratio: int) -> ArcXzOut = {
     local empty: Vec(int) = [];
     if data.len == 0 {
@@ -113,7 +111,7 @@ arc_xz_decode(data: Vec(int), max_out: int, max_ratio: int) -> ArcXzOut = {
     }
 };
 
-// Auto-detects and unwraps `gzip`, `bzip2`, or `xz` compression under limits.
+/// Auto-detects and decompresses `gzip`, `bzip2`, or `xz` streams under `max_out` and `max_ratio`.
 arc_unwrap_compressed(data: Vec(int), max_out: int, max_ratio: int) -> (int, Vec(int)) = {
     local ck = arc_detect_compression(data);
     if ck == arc_comp_gzip() {
@@ -132,7 +130,7 @@ arc_unwrap_compressed(data: Vec(int), max_out: int, max_ratio: int) -> (int, Vec
     }
 };
 
-// Auto-unwraps raw `.tar`, `.tar.gz`, `.tar.bz2`, or `.tar.xz` archives.
+/// Auto-unwraps raw `.tar`, `.tar.gz`, `.tar.bz2`, or `.tar.xz` archives under entry/output/ratio caps.
 arc_tar_decode_auto(data: Vec(int), max_out: int, max_entries: int, max_ratio: int) -> ArcTarRes = {
     local empty: Vec(ArcTarEntry) = [];
     local raw = arc_unwrap_compressed(data, max_out, max_ratio);

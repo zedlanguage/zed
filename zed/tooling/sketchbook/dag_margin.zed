@@ -1,15 +1,6 @@
-// Self-hosted R9-01b visual DAG margin renderer & cone-folding engine in pure Zed.
-//
-// Directly implements `design/06-tooling-and-architecture/01-tooling-and-ide.md §1.5`:
-// - O(V + E) greedy interval lane assignment for forward data edges, reactive wave
-//   edges, and loop/recursion back-edges (`dst <= src`) with zero crossing OOB or hangs.
-// - Per-line margin tracks carrying `lane_id`, `edge_kind`, `stratum_color`,
-//   `dirty_flag`, and `early_cutoff_flag` (rendered to ASCII gutter AND SVG-ready JSON).
-// - Strictly iterative O(V + E) upstream/downstream cone selection & folding with
-//   visited set (safe on cyclic back-edges).
-// - Partial-order drag validation rejecting drags crossing rank-sensitive regions
-//   (match arms, overloads, grammar alternatives, return components, generators, emits)
-//   or inverting dependency edges (`#rankOrderViolation`).
+// `zed/tooling/sketchbook/dag_margin.zed` — Visual DAG margin renderer and cone-folding engine.
+// O(V + E) greedy interval lane assignment, iterative cyclic-safe upstream/downstream cone BFS,
+// rank-sensitive partial-order drag validation, and ASCII/JSON renderers. Pure (`PortCaps = []`).
 
 // --- Status codes, edge kinds, and stratum color hex codes ---
 dagm_ok() -> int = 0;
@@ -151,7 +142,7 @@ dagm_validate(inp: DagMarginInput) -> int =
         lp.st
     };
 
-// Picks the lowest-index free lane in O(max_track_cap) = O(1) bounded tracks.
+/// Picks the lowest-index free lane in O(max_track_cap) = O(1) bounded tracks.
 dagm_pick_lane(lane_end: [int], lo: int) -> int = {
     local cap = dagm_max_track_cap();
     local lp = loop l {
@@ -163,6 +154,8 @@ dagm_pick_lane(lane_end: [int], lo: int) -> int = {
     if lp.found >= 0 { lp.found } else { (lo mod 16) }
 };
 
+/// Validates inputs and assigns bounded margin lanes and effective edge kinds in O(V + E).
+/// Marks edges with `dst <= src` as back-edges and tallies dirty and early-cutoff lines.
 dagm_layout(inp: DagMarginInput) -> DagMarginLayout = {
     local vstat = dagm_validate(inp);
     if vstat != dagm_ok() {
@@ -285,6 +278,8 @@ dagm_bfs_reach(n: int, off: [int], dst: [int], seed: int) -> ([bool], int) = {
     (bfs.vis, bfs.reached)
 };
 
+/// Computes the combined upstream and downstream reachability cone of `line` in O(V + E).
+/// Uses iterative CSR BFS with visited bitsets so cyclic back-edges terminate cleanly.
 dagm_select_cone(inp: DagMarginInput, line: int) -> DagConeResult = {
     local vstat = dagm_validate(inp);
     if vstat != dagm_ok() || line < 0 || line >= inp.num_lines {
@@ -323,8 +318,8 @@ dagm_select_cone(inp: DagMarginInput, line: int) -> DagConeResult = {
 };
 
 // --- 3. Rank-Sensitive Partial-Order Drag Guard ---
-// Rejects dragging `src_line` to `dst_line` if it crosses a rank-sensitive group
-// (`line_rank_group > 0`) or inverts any non-back dependency edge.
+/// Rejects dragging `src_line` to `dst_line` if it crosses a rank-sensitive group
+/// (`line_rank_group > 0`) or inverts any non-back dependency edge.
 dagm_can_drag_line(inp: DagMarginInput, src_line: int, dst_line: int) -> DagDragCheck = {
     local vstat = dagm_validate(inp);
     if vstat != dagm_ok() || src_line < 0 || src_line >= inp.num_lines || dst_line < 0 || dst_line >= inp.num_lines {
@@ -367,6 +362,7 @@ dagm_can_drag_line(inp: DagMarginInput, src_line: int, dst_line: int) -> DagDrag
 };
 
 // --- 4. Deterministic ASCII Gutter & SVG-Ready RFC-8259 JSON Renderers ---
+/// Renders a `DagMarginLayout` as deterministic `L<line>:T<lane>:<mark>` ASCII gutter rows.
 dagm_render_ascii(lay: DagMarginLayout) -> Utf8String =
     if !lay.ok {
         "ERR:" ++ dagm_int_str(lay.err)
@@ -386,6 +382,7 @@ dagm_render_ascii(lay: DagMarginLayout) -> Utf8String =
         lp.out
     };
 
+/// Serializes a `DagMarginLayout` to an SVG-ready RFC-8259 JSON summary object.
 dagm_render_json(lay: DagMarginLayout) -> Utf8String =
     if !lay.ok {
         "{\"ok\":false,\"err\":" ++ dagm_int_str(lay.err) ++ "}"
@@ -411,7 +408,7 @@ dagm_render_json(lay: DagMarginLayout) -> Utf8String =
             ++ ",\"lines\":[" ++ lines_lp.out ++ "]}"
     };
 
-// Linear O(V + E) benchmark helper building and laying out an n-line margin DAG.
+/// Linear O(V + E) benchmark helper building and laying out an n-line margin DAG.
 dagm_bench_layout_linear(n: int) -> int = {
     local cnt = if n < 4 { 4 } else { n };
     local lines = loop i {

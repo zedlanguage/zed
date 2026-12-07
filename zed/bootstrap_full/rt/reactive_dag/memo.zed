@@ -1,11 +1,6 @@
-// Pure-Zed Bounded Reactive Memo Store (`zed/bootstrap_full/rt/reactive_dag/memo.zed`).
-//
-// Port of `crates/zed-rt/src/reactive_dag/memo.rs`:
-// - Open-addressed backward-shift hash table (amortized O(1) lookup/insert/delete, zero tombstones)
-// - Free-slot stack recycling (bounded slot pool across unbounded wave churn, zero O(W^2) leak)
-// - Separate intrusive doubly-linked FIFO queues for #untrusted, trusted, and per-node entries
-// - Exact eviction priority: per-node cap, #untrusted cap, then global budget evicting ALL
-//   #untrusted entries before any trusted entry (never allowing #untrusted to evict trusted).
+// Bounded reactive memo store (`zed/bootstrap_full/rt/reactive_dag/memo.zed`, `PortCaps = []`;
+// ports `crates/zed-rt/src/reactive_dag/memo.rs`). Uses backward-shift hashing (zero tombstones),
+// recycled free slots, and intrusive FIFO queues evicting #untrusted entries before trusted ones.
 
 struct RdagVal { tag: int, data: int }
 
@@ -25,6 +20,7 @@ local rmem_pop(v: Vec(int)) -> Vec(int) = match v.pop() { (r, _) -> r, #empty ->
 local rmem_hash(nid: int, key: int) -> int =
     bitAnd(bitXor(bitAnd(nid, 4398046511103) * 2654435761, bitAnd(key, 4398046511103) * 1000003), 4398046511103);
 
+/// Allocates an empty memo store sized for `n_len` DAG nodes with a 16-bucket open-addressed table.
 rdag_memo_new(n_len: int) -> RdagMemo = RdagMemo(
     ht: rmem_fill(16, -1), nid: [], key: [], tag: [], data: [], unt: [],
     iv: [], ioff: [], ilen: [], iv_live: 0,
@@ -52,6 +48,7 @@ local rmem_tup_eq_inputs(
 ) -> bool =
     if ln != il * 2 { false } else { rmem_tup_eq_in_tail(iv, off, sp_inputs, is0, il, ct, cd, 0) };
 
+/// Looks up `(nid, key)` verifying full input-tuple equality; returns slot index or `-1`.
 rdag_ht_find(m: RdagMemo, nid: int, key: int, tup: Vec(int)) -> int = {
     local mask = m.ht.len - 1;
     loop k {
@@ -81,7 +78,7 @@ local rmem_ht_find_in_tail(
         }
     };
 
-// Zero-allocation exact-tuple lookup against live node input arrays (`ExpectZero` on hit).
+/// Zero-allocation exact-tuple lookup against live node input arrays (`ExpectZero` on hit).
 rdag_ht_find_inputs(
     m: RdagMemo, nid: int, key: int, sp_inputs: Vec(int), is0: int, il: int, ct: Vec(int), cd: Vec(int),
 ) -> int = {
@@ -122,6 +119,7 @@ local rmem_ht_del(m: RdagMemo, sl: int) -> Vec(int) = {
             local cur = rmem_gi(ht, j, -1);
             if cur < 0 { ht' = ht; hole' = hole; j' = j; stop' = 1; } else {
                 local home = bitAnd(rmem_hash(rmem_gi(m.nid, cur, 0), rmem_gi(m.key, cur, 0)), mask);
+                // Shift `cur` back into `hole` whenever its probe distance from `home` covers `hole`.
                 if bitAnd(j + cap - home, mask) >= bitAnd(j + cap - hole, mask) {
                     ht' = rmem_si(rmem_si(ht, hole, cur), j, -1); hole' = j; j' = bitAnd(j + 1, mask); stop' = 0;
                 } else { ht' = ht; hole' = hole; j' = bitAnd(j + 1, mask); stop' = 0; };
@@ -130,6 +128,7 @@ local rmem_ht_del(m: RdagMemo, sl: int) -> Vec(int) = {
     }
 };
 
+/// Unlinks slot `sl` from global/per-node FIFO lists, deletes it via backward-shift, and recycles `sl`.
 rdag_memo_evict(m: RdagMemo, sl: int, ov: int) -> RdagMemo = {
     local nid = rmem_gi(m.nid, sl, -1); local unt = rmem_gi(m.unt, sl, 0);
     local gp = rmem_gi(m.gp, sl, -1); local gn = rmem_gi(m.gn, sl, -1);
@@ -221,6 +220,8 @@ local rmem_link(m_in: RdagMemo, nid: int, key: int, tup: Vec(int), v: RdagVal, u
     m2 with { ht = ht1 }
 };
 
+/// Inserts `(nid, key, tup) -> v` enforcing untrusted cap, per-node cap, and global byte budget;
+/// never allows an untrusted insert (`unt != 0`) to evict trusted entries. Returns `(memo, evictions)`.
 rdag_memo_insert_bounded(
     m0: RdagMemo, nid: int, key: int, tup: Vec(int), v: RdagVal, unt: int, cap: int, ov0: int, budget: int, max_unt: int,
 ) -> (RdagMemo, int) = {

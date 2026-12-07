@@ -1,7 +1,6 @@
-// Pure-Zed TOML 1.0 Parser (`R9-02c/data-formats`):
-// Exact O(1) chained byte-compared key & table hash tables, canonical dotted/quoted
-// key normalization, multi-line strings/arrays, strict TOML 1.0 value validation,
-// and RFC 3629 §4 UTF-8 enforcement.
+// Pure-Zed TOML 1.0 parser (`zed/lib/formats/toml.zed`, `PortCaps = []`): O(1) chained byte-compared
+// key/table hash tables, canonical dotted/quoted key normalization, multi-line strings/arrays,
+// strict TOML 1.0 scalar/RFC 3339 validation, and RFC 3629 §4 UTF-8 enforcement.
 
 struct TomlStats { records: int = 0, entries: int = 0, sections: int = 0, alias_expansions: int = 0, checksum: int = 0, last_val: [int] = [] }
 struct TmRes { p: int = 0, bytes: [int] = [], err: int = 0 }
@@ -411,7 +410,7 @@ local tm_parse_value(buf: [int], start: int, n: int) -> TmRes {
     }
 }
 
-// Verifies optional horizontal whitespace + optional `# comment` (valid UTF-8) up to EOL/EOF, returning next line start or -1.
+// Checks trailing horizontal whitespace + optional UTF-8 `# comment` to EOL/EOF; returns next line or -1.
 local tm_finish_line(buf: [int], start: int, n: int) -> int {
     local q = tm_skip_hws(buf, start, n);
     if q >= n { n }
@@ -431,6 +430,7 @@ local tm_finish_line(buf: [int], start: int, n: int) -> int {
 
 // --- 4. Top-Level TOML 1.0 Document Parser ---
 
+/// Parses a TOML 1.0 document, failing closed on `#tomlSyntaxError` or `#tomlDuplicateKey`.
 tcfg_parse_toml(buf: [int]) -> TomlStats | #tomlSyntaxError | #tomlDuplicateKey {
     local n = buf.len();
     local lp = loop {

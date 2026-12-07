@@ -1,7 +1,6 @@
-// Self-hosted R9-01a Patchable UnitImage & Prelinked-Host Fast Dev Link in pure Zed.
-// Models format-neutral relocatable UnitImage atoms, structured relocations,
-// out-of-hash CodeLocations, single-function hot-patch relocations with zero full relink,
-// and Prelinked-Host Fast Dev Link (zero external LLD) with strict fail-closed validation.
+// Patchable UnitImage & prelinked dev linker (`zed/tooling/lsp_core/unit_image.zed`, `PortCaps = []`).
+// Models relocatable code/data atoms, x86/ARM relocations, out-of-hash CodeLocations, O(k) single-atom
+// hot patching, and zero-LLD fast dev linking against the 20-symbol `libzed_rt` manifest.
 
 // --- Magic constants, atom kinds, relocation kinds & error codes ---
 uimg_magic() -> int = 1514488917;
@@ -77,7 +76,7 @@ host_rt_sym_addr(host: HostBaseImage, sym_id: int) -> int =
         host.base_addr + sym_id * 64
     };
 
-// Exact canonical C-ABI runtime symbol names matching crates/zed-codegen/src/rt_symbols.rs.
+/// Exact canonical C-ABI runtime symbol names matching `crates/zed-codegen/src/rt_symbols.rs`.
 host_rt_sym_name(sym_id: int) -> Utf8String =
     if sym_id == 0 { "zed_rt_inc_rc" }
     else if sym_id == 1 { "zed_rt_dec_rc" }
@@ -207,6 +206,7 @@ uimg_validate_atoms(img: UnitImage, host: HostBaseImage, a: int, prev_end: int) 
         }
     };
 
+/// Validates host ABI, image magic, non-overlapping atom slots, CSR offsets, and every relocation range.
 unit_image_validate(img: UnitImage, host: HostBaseImage) -> int = {
     local h_err = uimg_validate_host(host);
     if h_err != uimg_ok() {
@@ -242,6 +242,7 @@ unit_image_validate(img: UnitImage, host: HostBaseImage) -> int = {
 };
 
 // --- 3. Content Hash (Strictly Excludes Out-of-Hash CodeLocations) ---
+/// Hashes atom layout and relocations while strictly excluding `loc_line`/`loc_col` debug metadata.
 unit_image_content_hash(img: UnitImage) -> int = {
     local lp = loop a {
         while a < img.atom_count;
@@ -258,7 +259,7 @@ unit_image_content_hash(img: UnitImage) -> int = {
     lr.h
 };
 
-// Updating DWARF/source CodeLocations leaves unit_image_content_hash byte-identical.
+/// Updating DWARF/source CodeLocations leaves `unit_image_content_hash` byte-identical.
 unit_image_update_code_loc(img: UnitImage, atom_id: int, new_line: int, new_col: int) -> UnitImage =
     if atom_id < 0 || atom_id >= img.atom_count {
         img
@@ -299,6 +300,7 @@ uimg_patch_reloc_digest(img: UnitImage, host: HostBaseImage, a: int, new_size: i
         }
     };
 
+/// Hot-patches one atom in-place (`new_size <= atom_cap`), re-applying only its CSR relocs (`0` LLD).
 unit_image_hot_patch(
     img: UnitImage,
     host: HostBaseImage,
@@ -351,6 +353,7 @@ unit_image_hot_patch(
 };
 
 // --- 5. Prelinked-Host Fast Dev Link (Zero LLD) & O(1) Lookup + O(N) Table Builder ---
+/// Validates and resolves all atoms/relocations against `host` with zero external LLD invocations.
 fast_dev_link_manifest(img: UnitImage, host: HostBaseImage) -> FastLinkResult = {
     local v = unit_image_validate(img, host);
     if v != uimg_ok() {
@@ -377,7 +380,7 @@ fast_dev_link_manifest(img: UnitImage, host: HostBaseImage) -> FastLinkResult = 
     }
 };
 
-// O(1) zero-allocation atom address lookup inside the prelinked host patch window.
+/// O(1) zero-allocation atom address lookup inside the prelinked host patch window.
 unit_image_lookup_atom_addr(img: UnitImage, host: HostBaseImage, atom_id: int) -> int =
     if atom_id < 0 || atom_id >= img.atom_count {
         -1
@@ -385,7 +388,7 @@ unit_image_lookup_atom_addr(img: UnitImage, host: HostBaseImage, atom_id: int) -
         host.base_addr + 4096 + uimg_get(img.atom_offset, atom_id, 0)
     };
 
-// O(N) Patchable UnitImage builder (64 B aligned slots, 2 relocations per atom: 1 local + 1 host rt).
+/// O(N) Patchable UnitImage builder (64 B aligned slots, 2 relocations per atom: 1 local + 1 host rt).
 unit_image_build_table(n_atoms: int) -> UnitImage = {
     local n = if n_atoms < 1 { 1 } else { n_atoms };
     local lp = loop a {
