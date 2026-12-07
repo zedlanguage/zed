@@ -150,6 +150,7 @@ pub mod store;
 mod store_handshake;
 mod store_schema;
 mod store_txn;
+pub mod vfs;
 pub mod wavefront;
 mod wavefront_grid;
 mod wavefront_stencil;

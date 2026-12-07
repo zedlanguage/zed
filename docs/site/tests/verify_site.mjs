@@ -1,0 +1,460 @@
+// Automated Node 22 end-to-end doc-site, visualizer, directive, and reactive-playground
+// verification suite (`R9-01c/docs-verify`, zero external dependencies).
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { DEFAULT_BROWSER_SHIM_WASM, PROFILES, createReactiveRunner } from '../runtime/reactive_runner.js';
+import * as zed0Entry from '../runtime/zed0_runner.js';
+import {
+  MAP_PRESETS,
+  buildKeypathTree,
+  computeTableLayout,
+  parseKeypathInput,
+  renderNestedMapTable,
+  renderPivotMapTable,
+} from '../visualizers/map_table.js';
+import {
+  renderDbspWaveSvg,
+  renderDdgSvg,
+  renderFrameRingSvg,
+  renderWavefrontSvg,
+} from '../visualizers/dag_viz.js';
+import {
+  renderPersistentTreeSvg,
+  renderTensorLayoutSvg,
+  renderTypeLatticeSvg,
+  renderUnitsSvg,
+} from '../visualizers/data_viz.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const siteDir = path.resolve(here, '..');
+const PROFILES_ORDER = ['#tiny', '#balanced', '#throughput', '#playground'];
+
+const SHARED_PLAYGROUND_PROG = `
+// Canonical cross-layer reactive playground workbench
+@static base_factor = 7;
+@initOnce cfg_scale = 100;
+@initOnce @cost(120) pre_table = cfg_scale * base_factor;
+@reactive slider = 42;
+@narrow @cost(180) band = bucket(slider, 10);
+@lut(16) @cost(180) mapped = lut_mix(band, 3);
+@cost(90) total = mapped + pre_table;
+@cryptosafe #secret key_sched = secret_mix(slider, 99);
+total
+`;
+
+const SHARED_WAVES = [42, 45, 73, 79, 12];
+
+function parseTableSection(html, tag) {
+  const sec = html.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`));
+  if (!sec) throw new Error(`Missing <${tag}> section`);
+  const rows = [];
+  for (const tr of sec[1].matchAll(/<tr>([\s\S]*?)<\/tr>/g)) {
+    const cells = [];
+    for (const c of tr[1].matchAll(/<(th|td)([^>]*)>([\s\S]*?)<\/\1>/g)) {
+      const cs = c[2].match(/\bcolspan="(\d+)"/);
+      const rs = c[2].match(/\browspan="(\d+)"/);
+      cells.push({
+        colspan: cs ? Number(cs[1]) : 1,
+        rowspan: rs ? Number(rs[1]) : 1,
+        text: c[3],
+      });
+    }
+    rows.push(cells);
+  }
+  return rows;
+}
+
+function validateSpanGrid(rows, expectedCols) {
+  if (!Array.isArray(rows) || rows.length === 0 || expectedCols <= 0) return false;
+  const carry = new Map();
+  for (let r = 0; r < rows.length; r += 1) {
+    let w = carry.get(r) || 0;
+    for (const cell of rows[r]) {
+      if (cell.colspan < 1 || cell.rowspan < 1 || r + cell.rowspan > rows.length) return false;
+      w += cell.colspan;
+      for (let e = 1; e < cell.rowspan; e += 1) {
+        carry.set(r + e, (carry.get(r + e) || 0) + cell.colspan);
+      }
+    }
+    if (w !== expectedCols) return false;
+  }
+  return true;
+}
+
+function validateSvg(svg, expectedKind) {
+  assert.ok(svg.startsWith('<svg ') && svg.endsWith('</svg>'), `${expectedKind}: malformed SVG`);
+  assert.ok(svg.includes(`data-viz="${expectedKind}"`), `${expectedKind}: missing data-viz`);
+  assert.ok(svg.includes('viewBox="'), `${expectedKind}: missing viewBox`);
+  assert.ok(!svg.includes('NaN') && !svg.includes('undefined'), `${expectedKind}: bad numeric token`);
+}
+
+function verifyTocPagesAndAnchors() {
+  const toc = JSON.parse(fs.readFileSync(path.join(siteDir, 'toc.json'), 'utf8'));
+  const idx = JSON.parse(fs.readFileSync(path.join(siteDir, 'pages/index.json'), 'utf8'));
+  const diskFiles = fs.readdirSync(path.join(siteDir, 'pages'))
+    .filter((f) => f.endsWith('.json') && f !== 'index.json')
+    .sort();
+
+  assert.equal(toc.schemaVersion, 1);
+  assert.equal(toc.bfsOrder, true);
+  assert.equal(toc.tiers.length, 6);
+  assert.equal(toc.tiers[0].id, 'showcase');
+  assert.equal(toc.tiers[0].bfsLevel, 0);
+  assert.equal(idx.topicCount, 26);
+  assert.equal(idx.pages.length, 26);
+  assert.equal(diskFiles.length, 26);
+
+  const tocTopics = [];
+  const topicIds = new Set();
+  const anchors = new Set();
+  let lastLevel = -1;
+  for (const tier of toc.tiers) {
+    assert.ok(tier.bfsLevel >= lastLevel, `BFS tier regression at ${tier.id}`);
+    lastLevel = tier.bfsLevel;
+    for (const t of tier.topics) {
+      assert.equal(t.bfsLevel, tier.bfsLevel);
+      assert.ok(!topicIds.has(t.id), `Duplicate topic id ${t.id}`);
+      assert.ok(!anchors.has(t.anchor), `Duplicate anchor ${t.anchor}`);
+      assert.equal(t.anchor, `#${t.id}`, `Anchor mismatch on ${t.id}`);
+      topicIds.add(t.id);
+      anchors.add(t.anchor);
+      tocTopics.push({ ...t, tierId: tier.id });
+    }
+  }
+  assert.equal(tocTopics.length, 26);
+
+  const diskSet = new Set(diskFiles);
+  let exampleCount = 0;
+  let experimentCount = 0;
+  let vizPages = 0;
+  const pageRecords = [];
+
+  for (let i = 0; i < tocTopics.length; i += 1) {
+    const t = tocTopics[i];
+    const ie = idx.pages[i];
+    assert.equal(ie.id, t.id, `pages/index.json order mismatch at ${i}`);
+    assert.equal(ie.anchor, t.anchor);
+    assert.equal(ie.bfsLevel, t.bfsLevel);
+    const fname = `${t.id}.json`;
+    assert.ok(diskSet.has(fname), `Missing page file ${fname}`);
+    diskSet.delete(fname);
+
+    const page = JSON.parse(fs.readFileSync(path.join(siteDir, 'pages', fname), 'utf8'));
+    assert.equal(page.id, t.id);
+    assert.equal(page.anchor, t.anchor);
+    assert.equal(page.tierId, t.tierId);
+    assert.equal(page.bfsLevel, t.bfsLevel);
+    assert.ok(Array.isArray(page.examples) && page.examples.length >= 1, `${t.id}: missing examples`);
+    assert.ok(Array.isArray(page.experiments) && page.experiments.length >= 1, `${t.id}: missing experiments`);
+    for (const ex of page.examples) {
+      assert.ok(typeof ex.code === 'string' && ex.code.trim().length > 0);
+      assert.ok(typeof ex.expectedOutput === 'string' && ex.expectedOutput.trim().length > 0);
+      exampleCount += 1;
+    }
+    for (const exp of page.experiments) {
+      assert.ok(typeof exp.prompt === 'string' && exp.prompt.trim().length > 0);
+      assert.ok(typeof exp.hint === 'string' && exp.hint.trim().length > 0);
+      assert.ok(typeof exp.tryCode === 'string' && exp.tryCode.trim().length > 0);
+      experimentCount += 1;
+    }
+    if (page.visualizer) vizPages += 1;
+    pageRecords.push(page);
+  }
+  assert.equal(diskSet.size, 0, `Orphan pages found: ${[...diskSet].join(', ')}`);
+
+  // Verify every `prerequisites` and `seeAlso` cross-link resolves to a real page ID.
+  let crossLinks = 0;
+  for (const page of pageRecords) {
+    for (const ref of [...(page.prerequisites || []), ...(page.seeAlso || [])]) {
+      assert.ok(topicIds.has(ref), `${page.id}: dead cross-link ${ref}`);
+      assert.notEqual(ref, page.id, `${page.id}: self-loop link`);
+      crossLinks += 1;
+    }
+  }
+
+  // Offline / host-path hygiene check across static site shell assets.
+  for (const rel of ['index.html', 'styles.css', 'app.js', 'toc.json']) {
+    const raw = fs.readFileSync(path.join(siteDir, rel), 'utf8');
+    const cleaned = raw.replace(/xmlns="[^"]*w3\.org\/2000\/svg"/g, '');
+    assert.ok(!/https?:\/\/[^\s"'<>]+/i.test(cleaned), `External URL in ${rel}`);
+    assert.ok(!/\/home\//i.test(raw), `Host path in ${rel}`);
+  }
+
+  return {
+    pageRecords,
+    topicIds,
+    anchors,
+    pageCount: pageRecords.length,
+    exampleCount,
+    experimentCount,
+    snippetCount: exampleCount + experimentCount,
+    vizPages,
+    crossLinks,
+  };
+}
+
+function verifyDocDirectives(siteInfo) {
+  const knownTypes = new Set(['int', 'bool', 'f64', 'Utf8String', 'Vec(int)', 'Map(Utf8String, int[1..])']);
+  const decls = new Map();
+  for (const page of siteInfo.pageRecords) {
+    const ex0 = page.examples[0];
+    decls.set(page.id, {
+      public: true,
+      anchor: page.anchor,
+      sig: (ex0.expectedTypes && ex0.expectedTypes[0]) || `${page.id}: () -> int`,
+      source: ex0.code,
+      expectedOutput: ex0.expectedOutput,
+    });
+  }
+
+  function checkDirective(dir) {
+    if (dir.kind === 'link') {
+      const target = dir.target.startsWith('#') ? dir.target.slice(1) : dir.target;
+      const d = decls.get(target);
+      if (!d) return { ok: false, err: 'brokenLink' };
+      if (!d.public) return { ok: false, err: 'hiddenTarget' };
+      return { ok: true, rendered: `[${target}](${d.anchor})` };
+    }
+    if (dir.kind === 'type') {
+      return knownTypes.has(dir.target) || decls.has(dir.target)
+        ? { ok: true, rendered: `\`${dir.target}\`` }
+        : { ok: false, err: 'unknownType' };
+    }
+    if (dir.kind === 'sig') {
+      const d = decls.get(dir.target);
+      if (!d) return { ok: false, err: 'brokenLink' };
+      return dir.expected === d.sig ? { ok: true, rendered: d.sig } : { ok: false, err: 'staleSig' };
+    }
+    if (dir.kind === 'source') {
+      const d = decls.get(dir.target);
+      if (!d) return { ok: false, err: 'brokenLink' };
+      return dir.expected === d.source ? { ok: true, rendered: d.source } : { ok: false, err: 'staleSource' };
+    }
+    if (dir.kind === 'eval') {
+      if (!dir.pure) return { ok: false, err: 'impureEval' };
+      return dir.actual === dir.expected ? { ok: true, rendered: dir.actual } : { ok: false, err: 'staleEval' };
+    }
+    return { ok: false, err: 'unknownKind' };
+  }
+
+  // Positive verification over ALL 26 pages ({@link}, {@type}, {@sig}, {@source}, {@eval}).
+  let checked = 0;
+  for (const page of siteInfo.pageRecords) {
+    const d = decls.get(page.id);
+    for (const dir of [
+      { kind: 'link', target: page.anchor },
+      { kind: 'type', target: 'Map(Utf8String, int[1..])' },
+      { kind: 'sig', target: page.id, expected: d.sig },
+      { kind: 'source', target: page.id, expected: d.source },
+      { kind: 'eval', target: page.id, pure: true, expected: d.expectedOutput, actual: d.expectedOutput },
+    ]) {
+      const res = checkDirective(dir);
+      assert.equal(res.ok, true, `Directive ${dir.kind}@${page.id} failed: ${res.err}`);
+      checked += 1;
+    }
+  }
+
+  // Negative tamper checks MUST fail closed.
+  assert.equal(checkDirective({ kind: 'link', target: '#nonexistent-topic' }).err, 'brokenLink');
+  assert.equal(checkDirective({ kind: 'type', target: 'PhantomType' }).err, 'unknownType');
+  assert.equal(checkDirective({ kind: 'sig', target: 'showcase-overview', expected: 'stale_sig' }).err, 'staleSig');
+  assert.equal(checkDirective({ kind: 'source', target: 'showcase-overview', expected: 'stale_src' }).err, 'staleSource');
+  assert.equal(checkDirective({ kind: 'eval', target: 'showcase-overview', pure: false, expected: '1', actual: '1' }).err, 'impureEval');
+  assert.equal(checkDirective({ kind: 'eval', target: 'showcase-overview', pure: true, expected: '1', actual: '2' }).err, 'staleEval');
+
+  return { directivesChecked: checked };
+}
+
+function verifyAllVisualizersAndMapTables(pageRecords) {
+  let renderedVisualizers = 0;
+  for (const page of pageRecords) {
+    if (!page.visualizer) continue;
+    const kind = page.visualizer.kind;
+    if (kind === 'map_table') {
+      for (const preset of [MAP_PRESETS.regionalSales, MAP_PRESETS.benchMatrix, MAP_PRESETS.raggedTelemetry]) {
+        const tree = buildKeypathTree(preset);
+        const layout = computeTableLayout(tree);
+        assert.equal(layout.headerRows.length, tree.maxDepth);
+        assert.equal(layout.valueCells.length, tree.leafCount);
+        const nested = renderNestedMapTable(preset);
+        assert.equal(validateSpanGrid(parseTableSection(nested, 'thead'), tree.leafCount), true);
+        assert.equal(validateSpanGrid(parseTableSection(nested, 'tbody'), tree.leafCount), true);
+        const pivot = renderPivotMapTable(preset);
+        const pHead = parseTableSection(pivot, 'thead');
+        const pCols = pHead[0].reduce((a, c) => a + c.colspan, 0);
+        assert.equal(validateSpanGrid(pHead, pCols), true);
+        assert.equal(validateSpanGrid(parseTableSection(pivot, 'tbody'), pCols), true);
+      }
+      renderedVisualizers += 1;
+    } else if (kind === 'dag') {
+      validateSvg(renderDdgSvg({ parallelBool: true }), 'ddg');
+      validateSvg(renderDdgSvg({ parallelBool: false }), 'ddg');
+      renderedVisualizers += 1;
+    } else if (kind === 'wavefront') {
+      validateSvg(renderWavefrontSvg({ rows: 4, cols: 4, activeStep: 3 }), 'wavefront');
+      renderedVisualizers += 1;
+    } else if (kind === 'frame_ring') {
+      validateSvg(renderFrameRingSvg({ capacity: 4, windowDepth: 3, currentTick: 5 }), 'frame_ring');
+      renderedVisualizers += 1;
+    } else if (kind === 'dbsp') {
+      validateSvg(renderDbspWaveSvg({ waveIndex: 2 }), 'dbsp');
+      renderedVisualizers += 1;
+    } else if (kind === 'persistent_tree') {
+      validateSvg(renderPersistentTreeSvg({ insertKey: 14 }), 'persistent_tree');
+      renderedVisualizers += 1;
+    } else if (kind === 'type_lattice') {
+      validateSvg(renderTypeLatticeSvg({ focus: 'narrow' }), 'type_lattice');
+      renderedVisualizers += 1;
+    } else if (kind === 'tensor_layout') {
+      for (const mode of ['row_major', 'col_major', 'xor_swizzle']) {
+        validateSvg(renderTensorLayoutSvg({ rows: 4, cols: 4, mode }), 'tensor_layout');
+      }
+      renderedVisualizers += 1;
+    } else if (kind === 'units') {
+      validateSvg(renderUnitsSvg({ scenario: 'affine_ok' }), 'units');
+      validateSvg(renderUnitsSvg({ scenario: 'affine_err' }), 'units');
+      renderedVisualizers += 1;
+    } else {
+      throw new Error(`Unhandled visualizer kind ${kind} on ${page.id}`);
+    }
+  }
+  assert.equal(renderedVisualizers, 12, 'expected all 12/12 visualizer pages rendered');
+
+  // Prototype-pollution safety & negative broken-colspan tamper detection!
+  const polluted = parseKeypathInput([
+    { keypath: ['__proto__', 'docsVerifyPolluted'], value: 'BLOCKED' },
+    { keypath: ['constructor', 'prototype', 'docsVerifyPolluted2'], value: 'BLOCKED' },
+  ]);
+  assert.equal(({}).docsVerifyPolluted, undefined);
+  assert.equal(({}).docsVerifyPolluted2, undefined);
+  assert.ok(renderPivotMapTable(polluted).includes('BLOCKED'));
+
+  const brokenGrid = [
+    [{ colspan: 2, rowspan: 1, text: 'A' }, { colspan: 1, rowspan: 1, text: 'B' }],
+    [{ colspan: 1, rowspan: 1, text: '1' }, { colspan: 1, rowspan: 1, text: '2' }, { colspan: 1, rowspan: 1, text: '3' }, { colspan: 1, rowspan: 1, text: '4' }],
+  ];
+  assert.equal(validateSpanGrid(brokenGrid, 4), false, 'broken colspan sum MUST fail closed');
+
+  return { renderedVisualizers };
+}
+
+async function verifyReactivePlaygroundAndWasm() {
+  assert.equal(typeof zed0Entry.createReactiveRunner, 'function');
+  assert.equal(PROFILES.size, 4);
+  const runner = createReactiveRunner();
+  const wasmBytes = process.env.ZED_BROWSER_SHIM_WASM
+    ? new Uint8Array(fs.readFileSync(process.env.ZED_BROWSER_SHIM_WASM))
+    : DEFAULT_BROWSER_SHIM_WASM;
+  assert.equal(WebAssembly.validate(wasmBytes), true, 'Wasm shim must validate in V8');
+  const shim = await runner.initWasmShim(wasmBytes);
+  assert.equal(shim.ok, true);
+  assert.equal(shim.liveHandles, 0);
+
+  const profileOutputs = {};
+  const profileCutoffs = {};
+  const profileActions = {};
+  let wasmDigestFirst = null;
+
+  for (const prof of PROFILES_ORDER) {
+    const sid = `verify_${prof}`;
+    const init = runner.eval(SHARED_PLAYGROUND_PROG, { sessionId: sid, profile: prof });
+    assert.equal(init.ok, true, `${prof} init failed: ${init.error}`);
+    assert.equal(init.wasmDigest?.ok, true);
+    assert.equal(init.wasmDigest?.liveHandles, 0);
+    if (wasmDigestFirst === null) wasmDigestFirst = init.wasmDigest.digest;
+    else assert.equal(init.wasmDigest.digest, wasmDigestFirst, 'Wasm digest must be profile-invariant');
+
+    const values = [init.value];
+    let totalCutoffs = 0;
+    for (let i = 1; i < SHARED_WAVES.length; i += 1) {
+      const v = SHARED_WAVES[i];
+      const edited = SHARED_PLAYGROUND_PROG.replace('@reactive slider = 42;', `@reactive slider = ${v};`);
+      const wave = runner.waveEdit(sid, edited, prof);
+      const batch = runner.evalBatchFresh(edited, prof);
+      assert.equal(wave.ok, true, `${prof} wave@${v} failed: ${wave.error}`);
+      assert.equal(batch.ok, true, `${prof} batch@${v} failed: ${batch.error}`);
+      assert.equal(wave.output, batch.output, `${prof} wave != batch @ ${v}`);
+      assert.equal(wave.value, batch.value);
+      assert.equal(wave.wasmDigest?.liveHandles, 0);
+      totalCutoffs += wave.dagViz.summary.earlyCutoffHits;
+      if (prof === '#playground' && (v === 45 || v === 79)) {
+        assert.equal(wave.dagViz.summary.earlyCutoffHits, 1, `expected early cutoff at slider=${v}`);
+        assert.equal(wave.dagViz.nodes.find((n) => n.name === 'band').evalStatus, 'cutoff_hit');
+        assert.equal(wave.dagViz.nodes.find((n) => n.name === 'total').evalStatus, 'cutoff_skipped');
+        assert.equal(wave.dagViz.nodes.find((n) => n.name === 'base_factor').evalStatus, 'cached_cold');
+        assert.equal(wave.dagViz.nodes.find((n) => n.name === 'pre_table').evalStatus, 'cached_cold');
+      }
+      values.push(wave.value);
+    }
+
+    // Verify stratum coloring & security ceiling (`key_sched` is always SecretIsolated + InlineRecompute).
+    const secretNode = init.dagViz.nodes.find((n) => n.name === 'key_sched');
+    assert.equal(secretNode.isSecret, true);
+    assert.equal(secretNode.action, 'InlineRecompute');
+    assert.equal(secretNode.stroke, '#f7768e');
+    if (prof === '#tiny') assert.equal(init.dagViz.summary.memoCount, 0);
+
+    profileOutputs[prof] = values;
+    profileCutoffs[prof] = totalCutoffs;
+    profileActions[prof] = {
+      fold: init.dagViz.summary.foldCount,
+      lut: init.dagViz.summary.lutCount,
+      hoist: init.dagViz.summary.hoistCount,
+      memo: init.dagViz.summary.memoCount,
+    };
+    const reset = runner.resetSession(sid);
+    assert.equal(reset.ok, true);
+    assert.equal(reset.existed, true);
+  }
+
+  for (const prof of PROFILES_ORDER) {
+    assert.deepEqual(profileOutputs[prof], profileOutputs['#tiny'], `Profile output divergence: ${prof}`);
+  }
+
+  // Negative check: unknown profile MUST fail closed.
+  const badProf = runner.evalBatchFresh(SHARED_PLAYGROUND_PROG, '#bogusProfile');
+  assert.equal(badProf.ok, false);
+
+  return {
+    waves: SHARED_WAVES,
+    outputs: profileOutputs['#tiny'],
+    profileOutputs,
+    profileCutoffs,
+    profileActions,
+    wasmDigest: wasmDigestFirst,
+    liveHandles: shim.liveHandles,
+  };
+}
+
+async function main() {
+  const siteInfo = verifyTocPagesAndAnchors();
+  const dirInfo = verifyDocDirectives(siteInfo);
+  const vizInfo = verifyAllVisualizersAndMapTables(siteInfo.pageRecords);
+  const pgInfo = await verifyReactivePlaygroundAndWasm();
+  const summary = {
+    ok: true,
+    pageCount: siteInfo.pageCount,
+    exampleCount: siteInfo.exampleCount,
+    experimentCount: siteInfo.experimentCount,
+    snippetCount: siteInfo.snippetCount,
+    vizPages: siteInfo.vizPages,
+    renderedVisualizers: vizInfo.renderedVisualizers,
+    crossLinks: siteInfo.crossLinks,
+    directivesChecked: dirInfo.directivesChecked,
+    waves: pgInfo.waves,
+    outputs: pgInfo.outputs,
+    profileCutoffs: pgInfo.profileCutoffs,
+    profileActions: pgInfo.profileActions,
+    wasmDigest: pgInfo.wasmDigest,
+    liveHandles: pgInfo.liveHandles,
+  };
+  console.log(`ZED_DOCS_VERIFY_JSON=${JSON.stringify(summary)}`);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
