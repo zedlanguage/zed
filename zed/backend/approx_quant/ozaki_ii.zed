@@ -1,6 +1,5 @@
 // `BilinearCert`-verified Ozaki II `l`-limb GPU `fp64` emulation over low-precision
-// tensor cores (`INT8`, `FP8`, `FP6`, `FP4`) (`R9-02b/approx-quant`, `design/04-05 §7`,
-// `arXiv:2609.37693`).
+// tensor cores (`INT8`, `FP8`, `FP6`, `FP4`) (`design/04-05 §7`, `arXiv:2609.37693`).
 //
 // Provides:
 // 1. Checked-in pairwise-coprime CRT moduli tables (`Q = 16` primes <= 251 covering
@@ -81,7 +80,7 @@ local oz_center_mod(x: int, m: int) -> int {
     }
 }
 
-// Checked-in `Q = 16` pairwise-coprime INT8/FP8-2-limb CRT moduli (`P ≈ 2^123.5 > 2 * 2^16 * 2^106`).
+// Checked-in `Q = 16` pairwise-coprime INT8/FP8-2-limb CRT moduli (`P ≈ 2^123.07 > 2 * 2^16 * 2^106`).
 ozaki_int8_moduli_16() -> Vec(int) =
     [251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179, 173, 167];
 
@@ -273,17 +272,38 @@ ozaki_garner_reconstruct(
     }
 }
 
+// Shared iterative input-range & length guard: enforces `n <= 65536` and `|a_i|, |b_i| < 2^53`.
+local oz_inputs_in_range(a: Vec(int), b: Vec(int)) -> bool {
+    local n = a.len;
+    local lim = shl(1, 53);
+    if n > 65536 || n != b.len {
+        false
+    } else {
+        loop k {
+            while k < n;
+            initial ok = true;
+            local ak = oz_get(a, k, 0);
+            local bk = oz_get(b, k, 0);
+            local aa = if ak < 0 { -ak } else { ak };
+            local ab = if bk < 0 { -bk } else { bk };
+            ok' = ok && aa < lim && ab < lim;
+        }.ok
+    }
+}
+
 // Bit-exact Ozaki II INT8 CRT dot product over verified `moduli` (`a_i, b_i` exact 53-bit ints).
 ozaki_dot_int8_exact(
     a: Vec(int),
     b: Vec(int),
     moduli: Vec(int),
     garner_invs: Vec(int),
-) -> int | #invalidOzakiTable {
+) -> int | #invalidOzakiTable | #ozakiInputOutOfRange {
     local n = a.len;
     local q = moduli.len;
     if n != b.len || q < 1 || garner_invs.len != q {
         #invalidOzakiTable
+    } else if !oz_inputs_in_range(a, b) {
+        #ozakiInputOutOfRange
     } else {
         local res_v = loop s {
             while s < q;
@@ -314,11 +334,13 @@ ozaki_dot_fp8_karatsuba_exact(
     b: Vec(int),
     moduli: Vec(int),
     garner_invs: Vec(int),
-) -> int | #invalidOzakiTable {
+) -> int | #invalidOzakiTable | #ozakiInputOutOfRange {
     local n = a.len;
     local q = moduli.len;
     if n != b.len || q < 1 || garner_invs.len != q {
         #invalidOzakiTable
+    } else if !oz_inputs_in_range(a, b) {
+        #ozakiInputOutOfRange
     } else {
         local res_v = loop s {
             while s < q;
@@ -367,7 +389,8 @@ ozaki_bench_dot_linear(n: int) -> int {
         vb' = vb.push((i * 97 - 29) * 1000003);
     };
     local exact_dot = ozaki_dot_int8_exact(vecs.va, vecs.vb, moduli, invs)
-        else #invalidOzakiTable -> -1;
+        else #invalidOzakiTable -> -1
+        else #ozakiInputOutOfRange -> -1;
     if exact_dot == -1 {
         -1
     } else {

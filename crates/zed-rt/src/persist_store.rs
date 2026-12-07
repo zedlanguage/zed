@@ -6,14 +6,17 @@
 
 #![forbid(unsafe_code)]
 
+mod accessors;
 mod backend;
 mod error;
 mod format;
 mod format_codec;
 #[cfg(test)]
 mod format_tests;
+mod format_wal;
 mod migrate;
 mod migrate_checks;
+mod poison;
 mod recover;
 mod schema;
 mod table;
@@ -111,6 +114,7 @@ pub struct PersistStore {
     checkpoints: u64,
     wal_frames_replayed: u64,
     migrations_applied: u64,
+    poisoned: Option<(String, String)>,
 }
 
 impl PersistStore {
@@ -181,6 +185,7 @@ impl PersistStore {
             checkpoints: 0,
             wal_frames_replayed: state.wal_frames_replayed,
             migrations_applied: 0,
+            poisoned: None,
         })
     }
 
@@ -254,61 +259,10 @@ impl PersistStore {
         self.txns.audit_unconsumed()
     }
 
-    /// Returns a snapshot of store telemetry counters.
-    #[must_use]
-    pub fn stats(&self) -> PersistStoreStats {
-        PersistStoreStats {
-            schema_version: self.schema.version(),
-            generation: self.generation,
-            live_rows: self.table.live_row_count(),
-            active_txns: self.txns.active_count(),
-            committed_txns: self.txns.committed_count(),
-            rolled_back_txns: self.txns.rolled_back_count(),
-            aborted_txns: self.txns.aborted_count(),
-            checkpoints: self.checkpoints,
-            wal_frames_replayed: self.wal_frames_replayed,
-            migrations_applied: self.migrations_applied,
-            backend_syncs: self.backend.sync_count(),
-            retained_mvcc_history: self.table.history_len(),
-        }
-    }
-
-    /// Borrows the underlying [`MemoryJournal`] when backed by the deterministic test double.
-    #[must_use]
-    pub const fn memory_journal(&self) -> Option<&MemoryJournal> {
-        match &self.backend {
-            StorageBackend::Memory(j) => Some(j),
-            StorageBackend::File(_) => None,
-        }
-    }
-
-    /// Mutably borrows the underlying [`MemoryJournal`] (e.g. for fault injection in tests).
-    #[must_use]
-    pub fn memory_journal_mut(&mut self) -> Option<&mut MemoryJournal> {
-        match &mut self.backend {
-            StorageBackend::Memory(j) => Some(j),
-            StorageBackend::File(_) => None,
-        }
-    }
-
-    /// Consumes this store and returns its [`MemoryJournal`] after verifying zero open txns.
-    pub fn into_memory_journal(self) -> Result<MemoryJournal, PersistError> {
-        if self.txns.active_count() != 0 {
-            return Err(PersistError::ActiveTransactionsPresent {
-                active_count: self.txns.active_count(),
-            });
-        }
-        match self.backend {
-            StorageBackend::Memory(j) => Ok(j),
-            StorageBackend::File(_) => Err(PersistError::Store(StoreError::ContractMismatch {
-                detail: "cannot extract MemoryJournal from a file-backed PersistStore".to_owned(),
-            })),
-        }
-    }
-
     /// Atomically compacts all live rows into a fresh BLAKE3-paged snapshot and
     /// resets the WAL cleanly to `self.generation`.
     pub fn checkpoint(&mut self) -> Result<u32, PersistError> {
+        self.ensure_writable()?;
         if self.txns.active_count() != 0 {
             return Err(PersistError::ActiveTransactionsPresent {
                 active_count: self.txns.active_count(),
@@ -328,8 +282,10 @@ impl PersistStore {
             self.generation,
             self.schema.schema_hash(),
         );
-        self.backend
-            .write_snapshot_and_reset_wal(snap_bytes, wal_hdr)?;
+        let write_res = self
+            .backend
+            .write_snapshot_and_reset_wal(snap_bytes, wal_hdr);
+        self.poison_on_err("checkpoint", write_res)?;
         self.wal_tail_hash = wal_hash;
         self.checkpoints = self.checkpoints.saturating_add(1);
         Ok(pages)
@@ -342,6 +298,7 @@ impl PersistStore {
         target_schema: VersionedSchema,
         plan: &RuntimeMigrationPlan,
     ) -> Result<RuntimeMigrationReport, PersistError> {
+        self.ensure_writable()?;
         if self.txns.active_count() != 0 {
             return Err(PersistError::ActiveTransactionsPresent {
                 active_count: self.txns.active_count(),
@@ -360,8 +317,10 @@ impl PersistStore {
             next_gen,
             target_schema.schema_hash(),
         );
-        self.backend
-            .write_snapshot_and_reset_wal(snap_bytes, wal_hdr)?;
+        let write_res = self
+            .backend
+            .write_snapshot_and_reset_wal(snap_bytes, wal_hdr);
+        self.poison_on_err("apply_migration", write_res)?;
 
         let from_version = self.schema.version();
         let to_version = target_schema.version();
@@ -428,7 +387,7 @@ impl PersistStore {
     ) -> Result<(), PersistError> {
         self.txns.mark_rolled_back(slot_idx, txn_id)?;
         if self.txns.active_count() == 0 {
-            self.table.reclaim_history_zero_alloc();
+            self.table.reclaim_idle();
         }
         Ok(())
     }
@@ -437,7 +396,7 @@ impl PersistStore {
         if self.store_id == store_id {
             self.txns.on_abort(slot_idx, txn_id);
             if self.txns.active_count() == 0 {
-                self.table.reclaim_history_zero_alloc();
+                self.table.reclaim_idle();
             }
         }
     }
@@ -450,6 +409,10 @@ impl PersistStore {
         writes: BTreeMap<String, WalOp>,
     ) -> Result<u64, PersistError> {
         self.txns.check_active(slot_idx, txn_id)?;
+        if let Err(err) = self.ensure_writable() {
+            let _ = self.mark_rolled_back(slot_idx, txn_id);
+            return Err(err);
+        }
         let Some(next_gen) = self.generation.checked_add(1) else {
             let _ = self.mark_rolled_back(slot_idx, txn_id);
             return Err(PersistError::Store(StoreError::GenerationOverflow));
@@ -465,7 +428,7 @@ impl PersistStore {
             encode_wal_commit_frame(next_gen, self.schema.version(), self.wal_tail_hash, &writes);
         if let Err(err) = self.backend.append_wal_frame(&frame_bytes) {
             let _ = self.mark_rolled_back(slot_idx, txn_id);
-            return Err(err);
+            return self.poison_on_err("append_wal", Err(err));
         }
         let preserve_history = self.txns.active_count() > 1;
         self.table.apply_batch(
@@ -478,9 +441,8 @@ impl PersistStore {
         self.generation = next_gen;
         self.wal_tail_hash = frame_hash;
         self.txns.finish_commit(slot_idx, txn_id);
-        if self.txns.active_count() == 0 {
-            self.table.reclaim_history_zero_alloc();
-        }
+        self.table
+            .maybe_gc_after_commit(self.txns.oldest_active_base_gen());
         Ok(next_gen)
     }
 }

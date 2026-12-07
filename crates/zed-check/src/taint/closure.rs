@@ -19,7 +19,7 @@ use super::lattice::TaintSet;
 use super::sinks::TaintViolation;
 use super::transfer::TaintVal;
 
-impl TaintBuilder<'_> {
+impl<'a> TaintBuilder<'a> {
     /// Resolves all Phase-1 local/top-level callable and sink value flows to fixed point
     /// BEFORE call-graph edge wiring (`P0-B2`).
     pub(super) fn resolve_collected_aliases(&mut self) {
@@ -75,13 +75,17 @@ impl TaintBuilder<'_> {
         graph: &DiGraph,
         mut summaries: Vec<TaintSummary>,
     ) -> Vec<TaintSummary> {
-        let lambda_nids: Vec<usize> = self
+        let nested_nids: Vec<usize> = self
             .nodes
             .iter()
             .enumerate()
-            .filter_map(|(i, m)| matches!(m.key, TaintNodeKey::Lambda(_)).then_some(i))
+            .filter_map(|(i, m)| {
+                (matches!(m.key, TaintNodeKey::Lambda(_))
+                    || self.node_parent.get(i).copied().flatten().is_some())
+                .then_some(i)
+            })
             .collect();
-        if lambda_nids.is_empty() {
+        if nested_nids.is_empty() && self.dirty_nodes.is_empty() {
             return summaries;
         }
         let n = self.nodes.len();
@@ -93,7 +97,7 @@ impl TaintBuilder<'_> {
         }
         let mut in_q = vec![false; n];
         let mut queue = VecDeque::new();
-        for nid in lambda_nids {
+        for nid in nested_nids {
             in_q[nid] = true;
             queue.push_back(nid);
         }
@@ -103,7 +107,12 @@ impl TaintBuilder<'_> {
                 queue.push_back(nid);
             }
         }
-        self.dirty_nodes.clear();
+        for dirty in self.dirty_nodes.drain(..) {
+            if dirty < n && !in_q[dirty] {
+                in_q[dirty] = true;
+                queue.push_back(dirty);
+            }
+        }
         let mut scratch_exprs = DenseMap::new();
         while let Some(nid) = queue.pop_front() {
             in_q[nid] = false;
@@ -270,29 +279,13 @@ impl TaintBuilder<'_> {
             return;
         }
         self.record_def_var_taint(def_id, tv.strip_param_masks());
-        if let Some(cur) = self.cur_eval_nid {
-            if tv.param_mask != 0 {
-                self.def_outer_pmask
-                    .entry(def_id)
-                    .and_modify(|(o, m)| {
-                        if *o == cur {
-                            *m |= tv.param_mask;
-                        }
-                    })
-                    .or_insert((cur, tv.param_mask));
-            } else if let Some(o) = tv.outer_owner
-                && tv.outer_pmask != 0
-            {
-                self.def_outer_pmask
-                    .entry(def_id)
-                    .and_modify(|(eo, m)| {
-                        if *eo == o {
-                            *m |= tv.outer_pmask;
-                        }
-                    })
-                    .or_insert((o, tv.outer_pmask));
-            }
+        let mut cap = tv.outer;
+        if let Some(cur) = self.cur_eval_nid
+            && tv.param_mask != 0
+        {
+            cap = cap.add_owner(cur, tv.param_mask);
         }
+        self.record_def_outer_capture(def_id, cap);
     }
 
     pub(super) fn record_lambda_param_taint(&mut self, lam_eid: ExprId, slot: usize, t: TaintSet) {
@@ -324,11 +317,13 @@ impl TaintBuilder<'_> {
         if let Some(&lv) = locals.get(def_id) {
             return lv;
         }
-        if let Some(cur) = self.cur_eval_nid {
-            let readers = self.def_readers.entry(*def_id).or_default();
-            if !readers.contains(&(cur as usize)) {
-                readers.push(cur as usize);
-            }
+        if let Some(cur) = self.cur_eval_nid
+            && self.def_reader_seen.insert((*def_id, cur as usize))
+        {
+            self.def_readers
+                .entry(*def_id)
+                .or_default()
+                .push(cur as usize);
         }
         let mut tv = self
             .def_var_taint
@@ -336,11 +331,10 @@ impl TaintBuilder<'_> {
             .copied()
             .unwrap_or(TaintVal::CLEAN)
             .strip_param_masks();
-        if let Some(&(owner, mask)) = self.def_outer_pmask.get(def_id)
-            && self.cur_eval_nid != Some(owner)
-        {
-            tv.outer_owner = Some(owner);
-            tv.outer_pmask = mask;
+        if let Some(&cap) = self.def_outer_pmask.get(def_id) {
+            let (matched, rem) = cap.split_for_caller(self.cur_eval_nid);
+            tv.param_mask |= matched;
+            tv.outer = tv.outer.join(rem);
         }
         tv
     }
@@ -350,21 +344,20 @@ impl TaintBuilder<'_> {
         sym: SymId,
         tv: TaintVal,
         locals: &mut FastHashMap<DefId, TaintVal>,
+        local_by_name: &FastHashMap<&'a str, Vec<DefId>>,
     ) {
-        let Some(raw) = self.interner.resolve(sym) else {
+        let Some(base) = self
+            .interner
+            .resolve(sym)
+            .and_then(|r| r.strip_suffix('\''))
+        else {
             return;
         };
-        let Some(base) = raw.strip_suffix('\'') else {
-            return;
-        };
-        for (&d, cur) in locals.iter_mut() {
-            if self
-                .resolved
-                .def(d)
-                .and_then(|info| self.interner.resolve(info.name))
-                == Some(base)
-            {
-                *cur = cur.join(tv);
+        if let Some(defs) = local_by_name.get(base) {
+            for &d in defs {
+                if let Some(cur) = locals.get_mut(&d) {
+                    *cur = cur.join(tv);
+                }
             }
         }
     }

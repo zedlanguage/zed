@@ -328,6 +328,7 @@ pub(crate) fn finish_par_bool(
     let mut absorbing_idx: Option<usize> = None;
     let mut all_identity = true;
     let mut any_never = false;
+    let mut can_absorb = false;
     let mut bubbled_atoms = Vec::new();
     for (idx, (&opnd, &ty)) in operands.iter().zip(&op_tys).enumerate() {
         let atoms = extract_atoms(&mut env.arena, ty);
@@ -350,6 +351,7 @@ pub(crate) fn finish_par_bool(
             }
             if pure != identity {
                 all_identity = false;
+                can_absorb = true;
             }
         }
         if atoms != env.arena.never {
@@ -360,22 +362,49 @@ pub(crate) fn finish_par_bool(
         prune_absorbing_par_bool(env, id, operands, abs_i, absorbing, vals);
         return;
     }
-    let bubbled = env.arena.union(bubbled_atoms);
-    let res = if any_never {
-        bubbled
-    } else {
-        let core = if all_identity {
-            identity
-        } else {
-            env.arena.bool_ty
-        };
-        if bubbled == env.arena.never {
-            core
-        } else {
-            env.arena.union([core, bubbled])
+    if !env.unreachable && !env.effects.dead_branches.is_empty() {
+        for &opnd in operands {
+            env.clear_dead_branch(opnd);
         }
-    };
+    }
+    let bubbled = env.arena.union(bubbled_atoms);
+    let res = finalize_par_bool_type(
+        &mut env.arena,
+        any_never,
+        can_absorb,
+        all_identity,
+        absorbing,
+        identity,
+        bubbled,
+    );
     record(env, id, res, vals);
+}
+
+fn finalize_par_bool_type(
+    arena: &mut zed_types::TypeArena,
+    any_never: bool,
+    can_absorb: bool,
+    all_identity: bool,
+    absorbing: TypeId,
+    identity: TypeId,
+    bubbled: TypeId,
+) -> TypeId {
+    let core = if any_never {
+        if can_absorb {
+            absorbing
+        } else {
+            return bubbled;
+        }
+    } else if all_identity {
+        identity
+    } else {
+        arena.bool_ty
+    };
+    if bubbled == arena.never {
+        core
+    } else {
+        arena.union([core, bubbled])
+    }
 }
 
 fn prune_absorbing_par_bool(
@@ -389,11 +418,7 @@ fn prune_absorbing_par_bool(
     let guard = operands[abs_i];
     for (i, &opnd) in operands.iter().enumerate() {
         if i != abs_i {
-            env.effects.dead_branches.record_dead_branch(
-                opnd,
-                DeadBranchReason::ShortCircuitPruned,
-                Some(guard),
-            );
+            env.record_dead_branch(opnd, DeadBranchReason::ShortCircuitPruned, Some(guard));
         }
     }
     record(env, id, absorbing, vals);

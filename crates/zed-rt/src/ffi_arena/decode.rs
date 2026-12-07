@@ -4,8 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::cmp::Ordering;
-
 use crate::heap::RtHeap;
 use crate::heap_coll::{RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN};
 use crate::owned::OwnedWord;
@@ -14,6 +12,7 @@ use super::codec::{
     ARENA_HEADER_BYTES, ARENA_MAGIC, ARENA_NODE_BYTES, ARENA_VERSION, ArenaKind, ArenaNode,
     FfiArenaError, FfiArenaLimits, compute_arena_digest,
 };
+use super::decode_keyed::{KeyOrderBudget, decode_pmap_node, decode_pset_node, decode_record_node};
 
 struct DecodedHeader {
     node_count: u32,
@@ -40,7 +39,8 @@ pub fn decode_dag_arena(
     let payload = &bytes[hdr.payload_offset..];
 
     let mut nodes: Vec<OwnedWord> = Vec::with_capacity(hdr.node_count as usize);
-    let mut depths: Vec<usize> = Vec::with_capacity(hdr.node_count as usize);
+    let mut meta: Vec<(usize, u64)> = Vec::with_capacity(hdr.node_count as usize);
+    let mut key_budget = KeyOrderBudget::new(limits);
     let mut decoded_bytes: usize = ARENA_HEADER_BYTES;
     for cur_id in 0..hdr.node_count {
         let off = (cur_id as usize) * ARENA_NODE_BYTES;
@@ -56,12 +56,22 @@ pub fn decode_dag_arena(
                     });
                 }
                 decoded_bytes = next_bytes;
-                decode_one_node(heap, cur_id, node, payload, &nodes, &depths, limits)
+                decode_one_node(
+                    heap,
+                    cur_id,
+                    node,
+                    charge as u64,
+                    payload,
+                    &nodes,
+                    &meta,
+                    limits,
+                    &mut key_budget,
+                )
             });
         match step_res {
-            Ok((w, d)) => {
+            Ok((w, d, wt)) => {
                 nodes.push(w);
-                depths.push(d);
+                meta.push((d, wt));
             }
             Err(err) => {
                 release_all(heap, nodes);
@@ -91,7 +101,10 @@ fn estimate_node_decoded_bytes(node: ArenaNode) -> usize {
     ARENA_NODE_BYTES.saturating_add(payload_bytes)
 }
 
-fn check_node_depth(depth: usize, limits: &FfiArenaLimits) -> Result<usize, FfiArenaError> {
+pub(super) fn check_node_depth(
+    depth: usize,
+    limits: &FfiArenaLimits,
+) -> Result<usize, FfiArenaError> {
     if depth > limits.max_depth {
         return Err(FfiArenaError::LimitExceeded {
             kind: "max_depth",
@@ -174,7 +187,7 @@ fn parse_and_verify_header(
     })
 }
 
-fn payload_slice(payload: &[u8], offset: u64, len: u64) -> Result<&[u8], FfiArenaError> {
+pub(super) fn payload_slice(payload: &[u8], offset: u64, len: u64) -> Result<&[u8], FfiArenaError> {
     let Some(end) = offset.checked_add(len) else {
         return Err(FfiArenaError::PayloadOutOfBounds {
             offset,
@@ -192,7 +205,7 @@ fn payload_slice(payload: &[u8], offset: u64, len: u64) -> Result<&[u8], FfiAren
     Ok(&payload[offset as usize..end as usize])
 }
 
-fn check_child_budget(count: u32, limits: &FfiArenaLimits) -> Result<(), FfiArenaError> {
+pub(super) fn check_child_budget(count: u32, limits: &FfiArenaLimits) -> Result<(), FfiArenaError> {
     if count > limits.max_children_per_node {
         return Err(FfiArenaError::LimitExceeded {
             kind: "max_children_per_node",
@@ -203,7 +216,7 @@ fn check_child_budget(count: u32, limits: &FfiArenaLimits) -> Result<(), FfiAren
     Ok(())
 }
 
-fn check_child_id(cur_id: u32, child_id: u32) -> Result<usize, FfiArenaError> {
+pub(super) fn check_child_id(cur_id: u32, child_id: u32) -> Result<usize, FfiArenaError> {
     if child_id >= cur_id {
         return Err(FfiArenaError::CycleOrForwardRef {
             child_id,
@@ -213,83 +226,111 @@ fn check_child_id(cur_id: u32, child_id: u32) -> Result<usize, FfiArenaError> {
     Ok(child_id as usize)
 }
 
-fn read_child_refs<'a>(
+pub(super) fn read_child_indices(
     cur_id: u32,
     node: ArenaNode,
     payload: &[u8],
-    nodes: &'a [OwnedWord],
-    depths: &[usize],
+    meta: &[(usize, u64)],
     limits: &FfiArenaLimits,
-) -> Result<(Vec<&'a OwnedWord>, usize), FfiArenaError> {
+) -> Result<(Vec<usize>, usize, u64), FfiArenaError> {
     check_child_budget(node.meta, limits)?;
     let byte_len = u64::from(node.meta) * 4;
     let slice = payload_slice(payload, node.data_a, byte_len)?;
     let mut out = Vec::with_capacity(node.meta as usize);
     let mut max_child_depth = 0usize;
+    let mut weight = ARENA_NODE_BYTES as u64;
     for &chunk in slice.as_chunks::<4>().0 {
         let cid = u32::from_le_bytes(chunk);
         let idx = check_child_id(cur_id, cid)?;
-        max_child_depth = max_child_depth.max(depths[idx]);
-        out.push(&nodes[idx]);
+        max_child_depth = max_child_depth.max(meta[idx].0);
+        weight = weight.saturating_add(meta[idx].1);
+        out.push(idx);
     }
     let depth = if out.is_empty() {
         0
     } else {
         check_node_depth(max_child_depth.saturating_add(1), limits)?
     };
-    Ok((out, depth))
+    Ok((out, depth, weight))
 }
 
-fn wrap_rt(res: Result<OwnedWord, crate::heap::RtError>) -> Result<OwnedWord, FfiArenaError> {
+fn read_child_refs<'a>(
+    cur_id: u32,
+    node: ArenaNode,
+    payload: &[u8],
+    nodes: &'a [OwnedWord],
+    meta: &[(usize, u64)],
+    limits: &FfiArenaLimits,
+) -> Result<(Vec<&'a OwnedWord>, usize, u64), FfiArenaError> {
+    let (indices, depth, weight) = read_child_indices(cur_id, node, payload, meta, limits)?;
+    let refs = indices.into_iter().map(|idx| &nodes[idx]).collect();
+    Ok((refs, depth, weight))
+}
+
+pub(super) fn wrap_rt(
+    res: Result<OwnedWord, crate::heap::RtError>,
+) -> Result<OwnedWord, FfiArenaError> {
     res.map_err(FfiArenaError::Runtime)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decodes one flat-arena node with heap, id, record, leaf weight, payload, prior nodes/meta, limits, and comparison budget"
+)]
 fn decode_one_node(
     heap: &mut RtHeap,
     cur_id: u32,
     node: ArenaNode,
+    leaf_weight: u64,
     payload: &[u8],
     nodes: &[OwnedWord],
-    depths: &[usize],
+    meta: &[(usize, u64)],
     limits: &FfiArenaLimits,
-) -> Result<(OwnedWord, usize), FfiArenaError> {
+    key_budget: &mut KeyOrderBudget,
+) -> Result<(OwnedWord, usize, u64), FfiArenaError> {
     match node.kind {
-        ArenaKind::Unit => Ok((OwnedWord::unit(), 0)),
+        ArenaKind::Unit => Ok((OwnedWord::unit(), 0, leaf_weight)),
         ArenaKind::Bool => match node.flags {
-            0 => Ok((OwnedWord::bool(false), 0)),
-            1 => Ok((OwnedWord::bool(true), 0)),
+            0 => Ok((OwnedWord::bool(false), 0, leaf_weight)),
+            1 => Ok((OwnedWord::bool(true), 0, leaf_weight)),
             _ => Err(FfiArenaError::InvalidNodePayload {
                 node_id: cur_id,
                 reason: "bool flags must be 0 or 1",
             }),
         },
-        ArenaKind::Int => Ok((OwnedWord::int(node.data_a as i64), 0)),
-        ArenaKind::F64 => Ok((OwnedWord::f64(f64::from_bits(node.data_a)), 0)),
-        ArenaKind::Atom => Ok((OwnedWord::atom(node.meta), 0)),
-        ArenaKind::Str => decode_str_node(heap, cur_id, node, payload).map(|w| (w, 0)),
+        ArenaKind::Int => Ok((OwnedWord::int(node.data_a as i64), 0, leaf_weight)),
+        ArenaKind::F64 => Ok((OwnedWord::f64(f64::from_bits(node.data_a)), 0, leaf_weight)),
+        ArenaKind::Atom => Ok((OwnedWord::atom(node.meta), 0, leaf_weight)),
+        ArenaKind::Str => decode_str_node(heap, cur_id, node, payload).map(|w| (w, 0, leaf_weight)),
         ArenaKind::Bytes => {
             let slice = payload_slice(payload, node.data_a, u64::from(node.meta))?;
-            wrap_rt(heap.alloc_bytes_owned(slice)).map(|w| (w, 0))
+            wrap_rt(heap.alloc_bytes_owned(slice)).map(|w| (w, 0, leaf_weight))
         }
         ArenaKind::BigInt => {
-            decode_bigint_node(heap, cur_id, node, payload, limits).map(|w| (w, 0))
+            decode_bigint_node(heap, cur_id, node, payload, limits).map(|w| (w, 0, leaf_weight))
         }
-        ArenaKind::Range => decode_range_node(heap, cur_id, node, payload).map(|w| (w, 0)),
+        ArenaKind::Range => {
+            decode_range_node(heap, cur_id, node, payload).map(|w| (w, 0, leaf_weight))
+        }
         ArenaKind::Tuple => {
-            let (refs, depth) = read_child_refs(cur_id, node, payload, nodes, depths, limits)?;
-            wrap_rt(heap.alloc_tuple_owned(&refs)).map(|w| (w, depth))
+            let (refs, depth, wt) = read_child_refs(cur_id, node, payload, nodes, meta, limits)?;
+            wrap_rt(heap.alloc_tuple_owned(&refs)).map(|w| (w, depth, wt))
         }
         ArenaKind::Array => {
-            let (refs, depth) = read_child_refs(cur_id, node, payload, nodes, depths, limits)?;
-            wrap_rt(heap.alloc_array_owned(&refs)).map(|w| (w, depth))
+            let (refs, depth, wt) = read_child_refs(cur_id, node, payload, nodes, meta, limits)?;
+            wrap_rt(heap.alloc_array_owned(&refs)).map(|w| (w, depth, wt))
         }
         ArenaKind::PVec => {
-            let (refs, depth) = read_child_refs(cur_id, node, payload, nodes, depths, limits)?;
-            wrap_rt(heap.alloc_pvec_owned(&refs)).map(|w| (w, depth))
+            let (refs, depth, wt) = read_child_refs(cur_id, node, payload, nodes, meta, limits)?;
+            wrap_rt(heap.alloc_pvec_owned(&refs)).map(|w| (w, depth, wt))
         }
-        ArenaKind::PSet => decode_pset_node(heap, cur_id, node, payload, nodes, depths, limits),
-        ArenaKind::PMap => decode_pmap_node(heap, cur_id, node, payload, nodes, depths, limits),
-        ArenaKind::Record => decode_record_node(heap, cur_id, node, payload, nodes, depths, limits),
+        ArenaKind::PSet => {
+            decode_pset_node(heap, cur_id, node, payload, nodes, meta, limits, key_budget)
+        }
+        ArenaKind::PMap => {
+            decode_pmap_node(heap, cur_id, node, payload, nodes, meta, limits, key_budget)
+        }
+        ArenaKind::Record => decode_record_node(heap, cur_id, node, payload, nodes, meta, limits),
         ArenaKind::AtomPayload => {
             if node.data_a >= u64::from(cur_id) {
                 return Err(FfiArenaError::CycleOrForwardRef {
@@ -298,8 +339,9 @@ fn decode_one_node(
                 });
             }
             let idx = node.data_a as usize;
-            let depth = check_node_depth(depths[idx].saturating_add(1), limits)?;
-            wrap_rt(heap.alloc_atom_payload_owned(node.meta, &nodes[idx])).map(|w| (w, depth))
+            let depth = check_node_depth(meta[idx].0.saturating_add(1), limits)?;
+            let wt = (ARENA_NODE_BYTES as u64).saturating_add(meta[idx].1);
+            wrap_rt(heap.alloc_atom_payload_owned(node.meta, &nodes[idx])).map(|w| (w, depth, wt))
         }
     }
 }
@@ -393,95 +435,4 @@ fn decode_range_node(
     } else {
         wrap_rt(heap.alloc_range_owned(start, end, step, (flags & RANGE_FLAG_INCLUSIVE) != 0))
     }
-}
-
-fn decode_pset_node(
-    heap: &mut RtHeap,
-    cur_id: u32,
-    node: ArenaNode,
-    payload: &[u8],
-    nodes: &[OwnedWord],
-    depths: &[usize],
-    limits: &FfiArenaLimits,
-) -> Result<(OwnedWord, usize), FfiArenaError> {
-    let (refs, depth) = read_child_refs(cur_id, node, payload, nodes, depths, limits)?;
-    for pair in refs.windows(2) {
-        if let (Ok(a), Ok(b)) = (pair[0].as_ref(heap), pair[1].as_ref(heap))
-            && heap.inspect_cmp_words(a, b) != Ok(Ordering::Less)
-        {
-            return Err(FfiArenaError::UnsortedOrDuplicateKey(cur_id));
-        }
-    }
-    wrap_rt(heap.alloc_pset_owned(&refs)).map(|w| (w, depth))
-}
-
-fn decode_pmap_node(
-    heap: &mut RtHeap,
-    cur_id: u32,
-    node: ArenaNode,
-    payload: &[u8],
-    nodes: &[OwnedWord],
-    depths: &[usize],
-    limits: &FfiArenaLimits,
-) -> Result<(OwnedWord, usize), FfiArenaError> {
-    check_child_budget(node.meta, limits)?;
-    let slice = payload_slice(payload, node.data_a, u64::from(node.meta) * 8)?;
-    let mut entries = Vec::with_capacity(node.meta as usize);
-    let mut max_child_depth = 0usize;
-    for &c in slice.as_chunks::<8>().0 {
-        let kid = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        let vid = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-        let kidx = check_child_id(cur_id, kid)?;
-        let vidx = check_child_id(cur_id, vid)?;
-        max_child_depth = max_child_depth.max(depths[kidx]).max(depths[vidx]);
-        entries.push((&nodes[kidx], &nodes[vidx]));
-    }
-    let depth = if entries.is_empty() {
-        0
-    } else {
-        check_node_depth(max_child_depth.saturating_add(1), limits)?
-    };
-    for pair in entries.windows(2) {
-        if let (Ok(ka), Ok(kb)) = (pair[0].0.as_ref(heap), pair[1].0.as_ref(heap))
-            && heap.inspect_cmp_words(ka, kb) != Ok(Ordering::Less)
-        {
-            return Err(FfiArenaError::UnsortedOrDuplicateKey(cur_id));
-        }
-    }
-    wrap_rt(heap.alloc_pmap_owned(&entries)).map(|w| (w, depth))
-}
-
-fn decode_record_node(
-    heap: &mut RtHeap,
-    cur_id: u32,
-    node: ArenaNode,
-    payload: &[u8],
-    nodes: &[OwnedWord],
-    depths: &[usize],
-    limits: &FfiArenaLimits,
-) -> Result<(OwnedWord, usize), FfiArenaError> {
-    check_child_budget(node.meta, limits)?;
-    let slice = payload_slice(payload, node.data_a, u64::from(node.meta) * 8)?;
-    let mut fields = Vec::with_capacity(node.meta as usize);
-    let mut prev_sym: Option<u32> = None;
-    let mut max_child_depth = 0usize;
-    for &c in slice.as_chunks::<8>().0 {
-        let sym = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        let vid = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-        if let Some(prev) = prev_sym
-            && sym <= prev
-        {
-            return Err(FfiArenaError::UnsortedOrDuplicateKey(cur_id));
-        }
-        prev_sym = Some(sym);
-        let vidx = check_child_id(cur_id, vid)?;
-        max_child_depth = max_child_depth.max(depths[vidx]);
-        fields.push((sym, &nodes[vidx]));
-    }
-    let depth = if fields.is_empty() {
-        0
-    } else {
-        check_node_depth(max_child_depth.saturating_add(1), limits)?
-    };
-    wrap_rt(heap.alloc_record_owned(&fields)).map(|w| (w, depth))
 }

@@ -12,10 +12,12 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{CallArg, Expr, ExprId};
+use zed_syntax::ast::{CallArg, ExprId};
 
 use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
+pub(super) use super::hof_carry::is_non_flow_leaf;
+use super::hof_carry::{gather_call_arg, param_bit};
 use super::lattice::TaintSet;
 use super::sink_demand::{
     make_param_sink_violation, map_labels_to_meta_indices, map_sink_or_meta_slots,
@@ -27,7 +29,7 @@ use super::sinks::{TaintViolation, make_param_violation};
 use super::transfer::TaintVal;
 
 /// Single argument inside a recorded call through a function-typed parameter.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ParamFnCallArg {
     pub(super) label: Option<SymId>,
     pub(super) param_mask: u64,
@@ -38,7 +40,7 @@ pub(super) struct ParamFnCallArg {
 /// `field_path` is empty, or via nested struct fields `(h.f)` / `(o.inner.f)`
 /// when non-empty) with argument list `args`, preserving labels for canonical
 /// slot assignment at caller sites (`O-B6`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ParamFnCall {
     pub(super) fn_param: usize,
     pub(super) field_path: Vec<SymId>,
@@ -150,8 +152,9 @@ impl TaintBuilder<'_> {
     }
 
     fn push_param_fn_call(&mut self, nid: usize, call: ParamFnCall) {
-        if let Some(list) = self.node_param_fn_calls.get_mut(nid)
-            && !list.contains(&call)
+        if let Some(seen) = self.node_param_fn_seen.get_mut(nid)
+            && seen.insert(call.clone())
+            && let Some(list) = self.node_param_fn_calls.get_mut(nid)
         {
             list.push(call);
         }
@@ -216,9 +219,40 @@ impl TaintBuilder<'_> {
         expr_vals: &DenseMap<u32, TaintVal>,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
-        let Some(&fn_slot) = slots.get(call.fn_param) else {
+        let range = if call.fn_param == 63 {
+            63..slots.len()
+        } else if call.fn_param < slots.len() {
+            call.fn_param..(call.fn_param + 1)
+        } else {
             return;
         };
+        for &fn_slot in &slots[range] {
+            self.dispatch_param_fn_slot(
+                call,
+                fn_slot,
+                slots,
+                summaries,
+                param_paths,
+                expr_vals,
+                violations.as_deref_mut(),
+            );
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches a concrete mapped callee slot against sinks, wrappers, and forwarded HOF chains"
+    )]
+    fn dispatch_param_fn_slot(
+        &mut self,
+        call: &ParamFnCall,
+        fn_slot: MappedArgSlot,
+        slots: &[MappedArgSlot],
+        summaries: &[TaintSummary],
+        param_paths: &FastHashMap<DefId, (u64, Vec<SymId>)>,
+        expr_vals: &DenseMap<u32, TaintVal>,
+        mut violations: Option<&mut Vec<TaintViolation>>,
+    ) {
         let resolved_args: Vec<(Option<SymId>, TaintVal, Option<ExprId>, Span)> = call
             .args
             .iter()
@@ -400,7 +434,7 @@ impl TaintBuilder<'_> {
         data_span: Span,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
-        if pidx < 64 && (sum.param_sink_mask >> pidx) & 1 != 0 {
+        if (sum.param_sink_mask & param_bit(pidx)) != 0 {
             self.record_sink_demand(data_tv);
             let actual = data_tv.effective();
             if !is_lambda
@@ -437,49 +471,4 @@ impl TaintBuilder<'_> {
             }
         }
     }
-}
-
-fn gather_call_arg(
-    arg: &ParamFnCallArg,
-    slots: &[MappedArgSlot],
-    default_span: Span,
-) -> (Option<SymId>, TaintVal, Option<ExprId>, Span) {
-    let mut tv = TaintVal::from_set(arg.taint, TaintSet::CLEAN);
-    let mut expr = None;
-    let mut span = default_span;
-    for p in 0..64 {
-        if (arg.param_mask >> p) & 1 != 0
-            && let Some(&slot) = slots.get(p)
-        {
-            tv = tv.join(slot.val);
-            if expr.is_none() {
-                expr = slot.expr;
-                span = slot.span;
-            }
-        }
-    }
-    (arg.label, tv, expr, span)
-}
-
-pub(super) fn is_non_flow_leaf(expr: Option<&Expr>) -> bool {
-    matches!(
-        expr,
-        None | Some(
-            Expr::Int(_)
-                | Expr::Rat(_)
-                | Expr::Float(_)
-                | Expr::String(_)
-                | Expr::Bool(_)
-                | Expr::Atom(_)
-                | Expr::This
-                | Expr::Unary { .. }
-                | Expr::Binary { .. }
-                | Expr::Range { .. }
-                | Expr::StringInterp { .. }
-                | Expr::Is { .. }
-                | Expr::ParBool { .. }
-                | Expr::Display(_)
-                | Expr::Error
-        )
-    )
 }

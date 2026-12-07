@@ -34,7 +34,9 @@ use zed_stage::{
 use zed_syntax::user_grammar::{
     CORPUS_JSON_GRAMMAR_SOURCE, CORPUS_RPC_GRAMMAR_SOURCE, parse_user_grammar_spec,
 };
-use zed_verify::{BinOp, Grade, LawContext, ProofExpr, ProofVal, expr_digest};
+use zed_verify::{
+    BinOp, Grade, LawContext, ProofExpr, ProofKernel, ProofTerm, ProofVal, expr_digest,
+};
 use zed_zir::{
     ApplyTarget, Congruence, ConstVal, DagChunkEdge, DagChunkMeta, DagInputSource,
     DagScheduleEmitSpec, DomainSummary, EdgeFact, ForkMode, IntInterval, JoinMode, ModuleBuilder,
@@ -812,17 +814,13 @@ struct DecidesFixture {
 }
 
 fn setup_always_true_decides(interner: &mut Interner) -> Result<DecidesFixture, Box<dyn Error>> {
-    let staged = compile_unit_interleaved(
-        FileId(0),
-        "c = 1 + 2;\nmain() -> int = c;\n",
-        interner,
-        StageLimits::default(),
-    )?;
+    let src = "c = 1 + 2;\nmain() -> int = c;\n";
+    let staged = compile_unit_interleaved(FileId(0), src, interner, StageLimits::default())?;
     let post_mix = MixQuiescenceProof::from_staged_unit(&staged)?;
     let mut th_h = Hasher::new(Domain::Cert);
     th_h.write_str("theory.AlwaysTrueReg");
-    let (dec_true, eval_sym, f_var, env_var) = (
-        interner.intern("always_true_dec"),
+    let dec_true = interner.intern("always_true_dec");
+    let (eval_sym, f_var, env_var) = (
         interner.intern("ev"),
         interner.intern("f"),
         interner.intern("env"),
@@ -835,7 +833,10 @@ fn setup_always_true_decides(interner: &mut Interner) -> Result<DecidesFixture, 
             vec![ProofExpr::var(f_var), ProofExpr::var(env_var)],
         ),
     );
-    let law_id = law_ctx.register_axiom(vec![f_var, env_var], prop)?;
+    let ax_id = law_ctx.register_axiom(vec![f_var, env_var], prop.clone())?;
+    let args = vec![ProofExpr::var(f_var), ProofExpr::var(env_var)];
+    let thm = ProofKernel::verify(&law_ctx, &prop, &ProofTerm::Use { rule: ax_id, args })?;
+    let law_id = law_ctx.register_theorem(vec![f_var, env_var], &thm)?;
     let sound = SoundnessLawSpec {
         law_id,
         decide_sym: dec_true,

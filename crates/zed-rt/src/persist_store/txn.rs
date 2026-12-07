@@ -69,6 +69,19 @@ impl PersistTxnSlots {
         self.aborted_count
     }
 
+    pub(crate) fn oldest_active_base_gen(&self) -> Option<u64> {
+        let mut oldest: Option<u64> = None;
+        for slot in &self.slots {
+            if slot.state == TxnLifecycleState::Active {
+                oldest = Some(match oldest {
+                    Some(cur) => cur.min(slot.base_gen),
+                    None => slot.base_gen,
+                });
+            }
+        }
+        oldest
+    }
+
     pub(crate) fn state_of(&self, txn_id: u64) -> Option<TxnLifecycleState> {
         self.slots
             .iter()

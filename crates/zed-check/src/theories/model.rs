@@ -344,7 +344,7 @@ pub struct ModelDecl {
     pub span: Span,
 }
 
-/// Model conformance cache key `(model_impl_digest, theory_interface_digest, carrier_name)`.
+/// Model conformance cache key `(model_impl_digest, theory_interface_digest, carrier_name, law_proofs_digest)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ModelConformanceKey {
     /// Model implementation content digest.
@@ -353,6 +353,8 @@ pub struct ModelConformanceKey {
     pub theory_interface_digest: Digest,
     /// Carrier type arguments digest.
     pub type_args_digest: Digest,
+    /// Canonical BLAKE3 digest over the model's sorted law-proof records.
+    pub law_proofs_digest: Digest,
 }
 
 impl ModelConformanceKey {
@@ -364,6 +366,7 @@ impl ModelConformanceKey {
         h.write_digest(self.model_impl_digest);
         h.write_digest(self.theory_interface_digest);
         h.write_digest(self.type_args_digest);
+        h.write_digest(self.law_proofs_digest);
         h.finish()
     }
 }

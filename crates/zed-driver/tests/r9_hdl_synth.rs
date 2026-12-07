@@ -509,12 +509,11 @@ fn simulate_parsed_rtl(
                 }
                 VExpr::Shift(left, a, amt) => {
                     let av = get_v(&state, a)?;
-                    if *amt >= w {
-                        0
-                    } else if *left {
-                        av.wrapping_shl(*amt)
+                    if *left {
+                        if *amt >= w { 0 } else { av.wrapping_shl(*amt) }
                     } else {
-                        av.wrapping_shr(*amt)
+                        let aw = width_of(a);
+                        if *amt >= aw { 0 } else { av.wrapping_shr(*amt) }
                     }
                 }
                 VExpr::Mux(sel, tv, fv) => {

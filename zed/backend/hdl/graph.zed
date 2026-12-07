@@ -38,11 +38,11 @@ hdl_set_i(xs: [int], i: int, v: int) -> [int] =
 
 // Combinational logic depth cost per hardware operator.
 hdl_op_logic_depth(op: int) -> int | #invalidOp =
-    if op == HDL_OP_INPUT() || op == HDL_OP_CONST() || op == HDL_OP_REG() || op == HDL_OP_OUTPUT() {
+    if op == 0 || op == 1 || op == 11 || op == 12 {
         0
-    } else if op == HDL_OP_MUL() {
+    } else if op == 4 {
         2
-    } else if op >= HDL_OP_ADD() && op <= HDL_OP_CMP_LT() {
+    } else if op >= 2 && op <= 13 {
         1
     } else {
         #invalidOp
@@ -50,13 +50,13 @@ hdl_op_logic_depth(op: int) -> int | #invalidOp =
 
 // Required incoming operand count for each hardware operator.
 hdl_op_arity(op: int) -> int | #invalidOp =
-    if op == HDL_OP_INPUT() || op == HDL_OP_CONST() {
+    if op == 0 || op == 1 {
         0
-    } else if op == HDL_OP_SHL() || op == HDL_OP_SHR() || op == HDL_OP_REG() || op == HDL_OP_OUTPUT() {
+    } else if op == 8 || op == 9 || op == 11 || op == 12 {
         1
-    } else if op == HDL_OP_MUX() {
+    } else if op == 10 {
         3
-    } else if op >= HDL_OP_ADD() && op <= HDL_OP_CMP_LT() {
+    } else if op >= 2 && op <= 13 {
         2
     } else {
         #invalidOp
@@ -80,14 +80,69 @@ hdl_edge_clock_delay(g: HdlGraph, e: int) -> int = {
     local d = hdl_get_i(g.edge_delay, e, 0);
     if d > 0 {
         d
+    } else if hdl_get_i(g.node_op, hdl_get_i(g.edge_dst, e, -1), -1) == 11 {
+        1
     } else {
-        local dst = hdl_get_i(g.edge_dst, e, -1);
-        local op = hdl_get_i(g.node_op, dst, -1);
-        if op == HDL_OP_REG() { 1 } else { 0 }
+        0
     }
 };
 
-// Internal numeric validation code (0 = ok, 1..=10 = specific error) for O(V + E) callers.
+// Validates all edges (bounds, delays, slot arity, duplicates, SHR width) and missing slots.
+local hdl_validate_edges_impl(g: HdlGraph, cfg: [int]) -> int = {
+    local max_q = hdl_get_i(cfg, 0, 0);
+    local n = g.num_nodes;
+    local m = g.edge_src.len;
+    local ev = loop {
+        initial e = 0;
+        initial seen = hdl_fill_ints(n * 3, 0);
+        initial err = 0;
+        while e < m && err == 0;
+        local src = hdl_get_i(g.edge_src, e, -1);
+        local dst = hdl_get_i(g.edge_dst, e, -1);
+        local slot = hdl_get_i(g.edge_slot, e, -1);
+        local del = hdl_get_i(g.edge_delay, e, -1);
+        local dop = hdl_get_i(g.node_op, dst, -1);
+        local ar = hdl_op_arity(dop) else #invalidOp -> -1;
+        local key = dst * 3 + slot;
+        local ne = if src < 0 || src >= n || dst < 0 || dst >= n {
+            5
+        } else if del < 0 {
+            6
+        } else if del > max_q {
+            7
+        } else if slot < 0 || slot >= ar {
+            8
+        } else if dop == 9 && slot == 0
+            && hdl_get_i(g.node_width, src, -1) != hdl_get_i(g.node_width, dst, -2)
+        {
+            11
+        } else if hdl_get_i(seen, key, 0) != 0 {
+            9
+        } else {
+            0
+        };
+        err' = ne;
+        seen' = if ne == 0 { hdl_set_i(seen, key, 1) } else { seen };
+        e' = e + 1;
+    };
+    if ev.err != 0 {
+        ev.err
+    } else {
+        local miss = loop {
+            initial u = 0;
+            initial bad = false;
+            while u < n && !bad;
+            local ar = hdl_op_arity(hdl_get_i(g.node_op, u, -1)) else #invalidOp -> 0;
+            bad' = (ar >= 1 && hdl_get_i(ev.seen, u * 3, 0) != 1)
+                || (ar >= 2 && hdl_get_i(ev.seen, u * 3 + 1, 0) != 1)
+                || (ar >= 3 && hdl_get_i(ev.seen, u * 3 + 2, 0) != 1);
+            u' = u + 1;
+        }.bad;
+        if miss { 10 } else { 0 }
+    }
+};
+
+// Internal numeric validation code (0 = ok, 1..=11 = specific error) for O(V + E) callers.
 local hdl_graph_validate_impl(g: HdlGraph, cfg: [int]) -> int = {
     local target_id = hdl_get_i(cfg, 0, 0);
     local max_w = hdl_target_max_width(target_id) else #invalidHdlTarget -> -1;
@@ -96,102 +151,50 @@ local hdl_graph_validate_impl(g: HdlGraph, cfg: [int]) -> int = {
     local m = g.edge_src.len;
     if max_w < 0 || max_q < 0 {
         1
-    } else if n <= 0 || g.node_op.len != n || g.node_width.len != n || g.node_param.len != n {
-        2
-    } else if g.edge_dst.len != m || g.edge_slot.len != m || g.edge_delay.len != m {
+    } else if n <= 0
+        || g.node_op.len != n
+        || g.node_width.len != n
+        || g.node_param.len != n
+        || g.edge_dst.len != m
+        || g.edge_slot.len != m
+        || g.edge_delay.len != m
+    {
         2
     } else {
         local nv = loop {
             initial u = 0;
-            initial seen_in = hdl_fill_ints(n, 0);
-            initial seen_out = hdl_fill_ints(n, 0);
+            initial seen_io = hdl_fill_ints(n * 2, 0);
             initial err = 0;
             while u < n && err == 0;
             local op = hdl_get_i(g.node_op, u, -1);
             local w = hdl_get_i(g.node_width, u, 0);
             local p = hdl_get_i(g.node_param, u, 0);
             local ar = hdl_op_arity(op) else #invalidOp -> -1;
-            local is_in = op == HDL_OP_INPUT();
-            local is_out = op == HDL_OP_OUTPUT();
-            local bad_sh = (op == HDL_OP_SHL() || op == HDL_OP_SHR()) && p < 0;
-            local bad_in = is_in && (p < 0 || p >= n || hdl_get_i(seen_in, p, 0) != 0);
-            local bad_out = is_out && (p < 0 || p >= n || hdl_get_i(seen_out, p, 0) != 0);
-            err' = if ar < 0 {
+            local is_io = op == 0 || op == 12;
+            local io_key = p * 2 + (if op == 12 { 1 } else { 0 });
+            local bad_sh = (op == 8 || op == 9) && p < 0;
+            local bad_io = is_io && (p < 0 || p >= n || hdl_get_i(seen_io, io_key, 0) != 0);
+            local ne = if ar < 0 {
                 3
             } else if w <= 0 || w > max_w {
                 4
-            } else if bad_sh || bad_in || bad_out {
+            } else if bad_sh || bad_io {
                 2
             } else {
                 0
             };
-            seen_in' = if is_in && !bad_in { hdl_set_i(seen_in, p, 1) } else { seen_in };
-            seen_out' = if is_out && !bad_out { hdl_set_i(seen_out, p, 1) } else { seen_out };
+            err' = ne;
+            seen_io' = if ne == 0 && is_io { hdl_set_i(seen_io, io_key, 1) } else { seen_io };
             u' = u + 1;
         };
-        if nv.err != 0 {
-            nv.err
-        } else {
-            local ev = loop {
-                initial e = 0;
-                initial seen = hdl_fill_ints(n * 3, 0);
-                initial err = 0;
-                while e < m && err == 0;
-                local src = hdl_get_i(g.edge_src, e, -1);
-                local dst = hdl_get_i(g.edge_dst, e, -1);
-                local slot = hdl_get_i(g.edge_slot, e, -1);
-                local del = hdl_get_i(g.edge_delay, e, -1);
-                if src < 0 || src >= n || dst < 0 || dst >= n {
-                    err' = 5;
-                    seen' = seen;
-                } else if del < 0 {
-                    err' = 6;
-                    seen' = seen;
-                } else if del > max_q {
-                    err' = 7;
-                    seen' = seen;
-                } else {
-                    local ar = hdl_op_arity(hdl_get_i(g.node_op, dst, -1)) else #invalidOp -> -1;
-                    if slot < 0 || slot >= ar {
-                        err' = 8;
-                        seen' = seen;
-                    } else {
-                        local key = dst * 3 + slot;
-                        if hdl_get_i(seen, key, 0) != 0 {
-                            err' = 9;
-                            seen' = seen;
-                        } else {
-                            err' = 0;
-                            seen' = hdl_set_i(seen, key, 1);
-                        }
-                    }
-                };
-                e' = e + 1;
-            };
-            if ev.err != 0 {
-                ev.err
-            } else {
-                local av = loop {
-                    initial u = 0;
-                    initial missing = false;
-                    while u < n && !missing;
-                    local ar = hdl_op_arity(hdl_get_i(g.node_op, u, -1)) else #invalidOp -> 0;
-                    local ok0 = ar < 1 || hdl_get_i(ev.seen, u * 3, 0) == 1;
-                    local ok1 = ar < 2 || hdl_get_i(ev.seen, u * 3 + 1, 0) == 1;
-                    local ok2 = ar < 3 || hdl_get_i(ev.seen, u * 3 + 2, 0) == 1;
-                    missing' = !(ok0 && ok1 && ok2);
-                    u' = u + 1;
-                };
-                if av.missing { 10 } else { 0 }
-            }
-        }
+        if nv.err != 0 { nv.err } else { hdl_validate_edges_impl(g, [max_q]) }
     }
 };
 
 hdl_graph_validate_code(g: HdlGraph, target_id: int) -> int =
     hdl_graph_validate_impl(g, [target_id]);
 
-// Shared graph error-code to fail-closed atom mapper (1..=10).
+// Shared graph error-code to fail-closed atom mapper (1..=11).
 hdl_graph_err_atom(code: int) ->
     #invalidHdlTarget
     | #malformedGraph
@@ -202,7 +205,8 @@ hdl_graph_err_atom(code: int) ->
     | #queueBoundExceeded
     | #invalidSlot
     | #duplicateSlot
-    | #missingOperand = match code {
+    | #missingOperand
+    | #widthMismatch = match code {
     1 -> #invalidHdlTarget,
     2 -> #malformedGraph,
     3 -> #invalidOp,
@@ -212,7 +216,8 @@ hdl_graph_err_atom(code: int) ->
     7 -> #queueBoundExceeded,
     8 -> #invalidSlot,
     9 -> #duplicateSlot,
-    _ -> #missingOperand,
+    10 -> #missingOperand,
+    _ -> #widthMismatch,
 };
 
 // Fail-closed O(V + E) structural, bit-width, FIFO-bound, and slot-arity validator.
@@ -229,7 +234,8 @@ hdl_graph_validate(
     | #queueBoundExceeded
     | #invalidSlot
     | #duplicateSlot
-    | #missingOperand = {
+    | #missingOperand
+    | #widthMismatch = {
     local code = hdl_graph_validate_code(g, target_id);
     if code == 0 { g.num_nodes } else { hdl_graph_err_atom(code) }
 };
@@ -242,7 +248,13 @@ struct HdlZeroCsr {
     in_deg: [int],
 }
 
-hdl_build_zero_csr(n: int, from_arr: [int], to_arr: [int], delays: [int]) -> HdlZeroCsr = {
+local hdl_build_zero_csr_impl(
+    from_arr: [int],
+    to_arr: [int],
+    delays: [int],
+    cfg: [int],
+) -> HdlZeroCsr = {
+    local n = hdl_get_i(cfg, 0, 0);
     local m = from_arr.len;
     local deg = loop {
         initial e = 0;
@@ -250,27 +262,21 @@ hdl_build_zero_csr(n: int, from_arr: [int], to_arr: [int], delays: [int]) -> Hdl
         initial in_d = hdl_fill_ints(n, 0);
         initial c_cnt = 0;
         while e < m;
-        if hdl_get_i(delays, e, 0) == 0 {
-            local s = hdl_get_i(from_arr, e, 0);
-            local t = hdl_get_i(to_arr, e, 0);
-            out_d' = hdl_set_i(out_d, s, hdl_get_i(out_d, s, 0) + 1);
-            in_d' = hdl_set_i(in_d, t, hdl_get_i(in_d, t, 0) + 1);
-            c_cnt' = c_cnt + 1;
-        } else {
-            out_d' = out_d;
-            in_d' = in_d;
-            c_cnt' = c_cnt;
-        };
+        local z = hdl_get_i(delays, e, 0) == 0;
+        local s = hdl_get_i(from_arr, e, 0);
+        local t = hdl_get_i(to_arr, e, 0);
+        out_d' = if z { hdl_set_i(out_d, s, hdl_get_i(out_d, s, 0) + 1) } else { out_d };
+        in_d' = if z { hdl_set_i(in_d, t, hdl_get_i(in_d, t, 0) + 1) } else { in_d };
+        c_cnt' = if z { c_cnt + 1 } else { c_cnt };
         e' = e + 1;
     };
     local rp = loop {
         initial u = 0;
         initial acc = 0;
-        initial ptr = hdl_fill_ints(n + 1, 0);
+        initial ptr = [0];
         while u < n;
-        local p1 = hdl_set_i(ptr, u, acc);
         local nxt = acc + hdl_get_i(deg.out_d, u, 0);
-        ptr' = hdl_set_i(p1, u + 1, nxt);
+        ptr' = ptr.push(nxt);
         acc' = nxt;
         u' = u + 1;
     }.ptr;
@@ -279,20 +285,19 @@ hdl_build_zero_csr(n: int, from_arr: [int], to_arr: [int], delays: [int]) -> Hdl
         initial cur = rp;
         initial buf = hdl_fill_ints(deg.c_cnt, 0);
         while e < m;
-        if hdl_get_i(delays, e, 0) == 0 {
-            local s = hdl_get_i(from_arr, e, 0);
-            local t = hdl_get_i(to_arr, e, 0);
-            local pos = hdl_get_i(cur, s, 0);
-            buf' = hdl_set_i(buf, pos, t);
-            cur' = hdl_set_i(cur, s, pos + 1);
-        } else {
-            buf' = buf;
-            cur' = cur;
-        };
+        local z = hdl_get_i(delays, e, 0) == 0;
+        local s = hdl_get_i(from_arr, e, 0);
+        local t = hdl_get_i(to_arr, e, 0);
+        local pos = hdl_get_i(cur, s, 0);
+        buf' = if z { hdl_set_i(buf, pos, t) } else { buf };
+        cur' = if z { hdl_set_i(cur, s, pos + 1) } else { cur };
         e' = e + 1;
     }.buf;
     HdlZeroCsr(row_ptr: rp, cols: cols, in_deg: deg.in_d)
 };
+
+hdl_build_zero_csr(n: int, from_arr: [int], to_arr: [int], delays: [int]) -> HdlZeroCsr =
+    hdl_build_zero_csr_impl(from_arr, to_arr, delays, [n]);
 
 // Shared O(V + E) CSR + Kahn topological peel over zero-delay edges (`delays[e] == 0`).
 struct HdlKahnResult {
@@ -301,56 +306,48 @@ struct HdlKahnResult {
     rem_in_deg: [int],
 }
 
-hdl_kahn_zero_delay(n: int, edge_src: [int], edge_dst: [int], delays: [int]) -> HdlKahnResult = {
-    local zc = hdl_build_zero_csr(n, edge_src, edge_dst, delays);
+local hdl_kahn_zero_delay_impl(
+    edge_src: [int],
+    edge_dst: [int],
+    delays: [int],
+    cfg: [int],
+) -> HdlKahnResult = {
+    local n = hdl_get_i(cfg, 0, 0);
+    local zc = hdl_build_zero_csr_impl(edge_src, edge_dst, delays, cfg);
     local init_q = loop {
         initial u = 0;
-        initial q = hdl_fill_ints(n, 0);
-        initial tail = 0;
+        initial q = hdl_empty_ints();
         while u < n;
-        if hdl_get_i(zc.in_deg, u, 0) == 0 {
-            q' = hdl_set_i(q, tail, u);
-            tail' = tail + 1;
-        } else {
-            q' = q;
-            tail' = tail;
-        };
+        q' = if hdl_get_i(zc.in_deg, u, 0) == 0 { q.push(u) } else { q };
         u' = u + 1;
-    };
+    }.q;
     local run = loop {
         initial head = 0;
-        initial tail = init_q.tail;
-        initial q = init_q.q;
+        initial q = init_q;
         initial ind = zc.in_deg;
-        while head < tail;
+        while head < q.len;
         local u = hdl_get_i(q, head, 0);
-        local start = hdl_get_i(zc.row_ptr, u, 0);
         local stop = hdl_get_i(zc.row_ptr, u + 1, 0);
         local inner = loop {
-            initial idx = start;
-            initial t2 = tail;
+            initial idx = hdl_get_i(zc.row_ptr, u, 0);
             initial q2 = q;
             initial ind2 = ind;
             while idx < stop;
             local v = hdl_get_i(zc.cols, idx, 0);
             local nv = hdl_get_i(ind2, v, 0) - 1;
             ind2' = hdl_set_i(ind2, v, nv);
-            if nv == 0 {
-                q2' = hdl_set_i(q2, t2, v);
-                t2' = t2 + 1;
-            } else {
-                q2' = q2;
-                t2' = t2;
-            };
+            q2' = if nv == 0 { q2.push(v) } else { q2 };
             idx' = idx + 1;
         };
         q' = inner.q2;
         ind' = inner.ind2;
-        tail' = inner.t2;
         head' = head + 1;
     };
-    HdlKahnResult(topo: run.q, visited: run.tail, rem_in_deg: run.ind)
+    HdlKahnResult(topo: run.q, visited: run.q.len, rem_in_deg: run.ind)
 };
+
+hdl_kahn_zero_delay(n: int, edge_src: [int], edge_dst: [int], delays: [int]) -> HdlKahnResult =
+    hdl_kahn_zero_delay_impl(edge_src, edge_dst, delays, [n]);
 
 // Build effective clock-delay vector Delta(e) across all edges in O(E).
 hdl_compute_edge_delays(g: HdlGraph) -> [int] = loop {
@@ -364,81 +361,54 @@ hdl_compute_edge_delays(g: HdlGraph) -> [int] = loop {
 // Strictly iterative O(V + E) combinational-loop check returning exact topological order
 // or fail-closed `#combinationalLoopRejected` when any Delta(C) == 0 cycle exists.
 hdl_comb_topo_order(g: HdlGraph) -> [int] | #combinationalLoopRejected = {
-    local delays = hdl_compute_edge_delays(g);
-    local kr = hdl_kahn_zero_delay(g.num_nodes, g.edge_src, g.edge_dst, delays);
-    if kr.visited < g.num_nodes {
-        #combinationalLoopRejected
-    } else {
-        kr.topo
-    }
+    local kr = hdl_kahn_zero_delay(g.num_nodes, g.edge_src, g.edge_dst, hdl_compute_edge_delays(g));
+    if kr.visited < g.num_nodes { #combinationalLoopRejected } else { kr.topo }
 };
 
 // Strictly iterative O(V + E) exact directed cycle witness `[c_0, c_1, ..., c_k, c_0]`
 // where every edge `(c_i -> c_{i+1})` has `Delta == 0`.
 hdl_find_comb_cycle_witness(g: HdlGraph) -> [int] | #acyclic = {
     local n = g.num_nodes;
-    local m = g.edge_src.len;
     local delays = hdl_compute_edge_delays(g);
     local kr = hdl_kahn_zero_delay(n, g.edge_src, g.edge_dst, delays);
     if kr.visited == n {
         #acyclic
     } else {
-        // Every node in the remaining core (rem_in_deg > 0) has a core predecessor.
-        local preds = loop {
+        local pr_st = loop {
             initial e = 0;
             initial pr = hdl_fill_ints(n, -1);
-            while e < m;
-            if hdl_get_i(delays, e, 0) == 0 {
-                local s = hdl_get_i(g.edge_src, e, 0);
-                local t = hdl_get_i(g.edge_dst, e, 0);
-                if hdl_get_i(kr.rem_in_deg, s, 0) > 0 && hdl_get_i(kr.rem_in_deg, t, 0) > 0 {
-                    pr' = hdl_set_i(pr, t, s);
-                } else {
-                    pr' = pr;
-                };
-            } else {
-                pr' = pr;
-            };
+            initial start = -1;
+            while e < g.edge_src.len;
+            local s = hdl_get_i(g.edge_src, e, 0);
+            local t = hdl_get_i(g.edge_dst, e, 0);
+            local keep = hdl_get_i(delays, e, 0) == 0
+                && hdl_get_i(kr.rem_in_deg, s, 0) > 0
+                && hdl_get_i(kr.rem_in_deg, t, 0) > 0;
+            pr' = if keep { hdl_set_i(pr, t, s) } else { pr };
+            start' = if keep && start < 0 { t } else { start };
             e' = e + 1;
-        }.pr;
-        local start = loop {
-            initial u = 0;
-            initial s = -1;
-            while u < n && s < 0;
-            s' = if hdl_get_i(kr.rem_in_deg, u, 0) > 0 { u } else { -1 };
-            u' = u + 1;
-        }.s;
+        };
         local walk = loop {
-            initial cur = start;
+            initial cur = pr_st.start;
             initial step = 0;
             initial pos = hdl_fill_ints(n, -1);
             initial seq = [];
             initial hit = -1;
             while hit < 0 && step <= n;
-            local prev_pos = hdl_get_i(pos, cur, -1);
-            if prev_pos >= 0 {
-                hit' = cur;
-                pos' = pos;
-                seq' = seq;
-                cur' = cur;
-                step' = step;
-            } else {
-                pos' = hdl_set_i(pos, cur, step);
-                seq' = seq.push(cur);
-                cur' = hdl_get_i(preds, cur, start);
-                step' = step + 1;
-                hit' = -1;
-            };
+            local done = hdl_get_i(pos, cur, -1) >= 0;
+            hit' = if done { cur } else { -1 };
+            pos' = if done { pos } else { hdl_set_i(pos, cur, step) };
+            seq' = if done { seq } else { seq.push(cur) };
+            cur' = if done { cur } else { hdl_get_i(pr_st.pr, cur, pr_st.start) };
+            step' = if done { step } else { step + 1 };
         };
         local start_idx = hdl_get_i(walk.pos, walk.hit, 0);
-        // Reverse backward segment `[start_idx .. walk.seq.len)` to obtain forward cycle `hit -> ... -> hit`.
-        local cyc = loop {
+        loop {
             initial idx = walk.seq.len - 1;
             initial out = [walk.hit];
             while idx >= start_idx;
             out' = out.push(hdl_get_i(walk.seq, idx, 0));
             idx' = idx - 1;
-        }.out;
-        cyc
+        }.out
     }
 };

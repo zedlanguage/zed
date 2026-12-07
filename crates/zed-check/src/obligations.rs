@@ -14,6 +14,7 @@ mod check_diag;
 mod deprecated;
 mod deprecated_repair;
 mod model;
+mod nested_walk;
 mod surface_eval;
 mod surface_poly;
 mod surface_wf;

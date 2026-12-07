@@ -118,16 +118,24 @@ wasm_wasi_fn_get_stdout() -> Vec(int) =
 wasm_wasi_mod_streams() -> Vec(int) =
     [119, 97, 115, 105, 58, 105, 111, 47, 115, 116, 114, 101, 97, 109, 115, 64, 48, 46, 50, 46, 48];
 
-// "blocking-write-and-flush"
-wasm_wasi_fn_write_flush() -> Vec(int) =
-    [98, 108, 111, 99, 107, 105, 110, 103, 45, 119, 114, 105, 116, 101, 45, 97, 110, 100, 45, 102, 108, 117, 115, 104];
+// "[method]output-stream.blocking-write-and-flush"
+wasm_wasi_fn_write_flush() -> Vec(int) = [
+    91, 109, 101, 116, 104, 111, 100, 93,
+    111, 117, 116, 112, 117, 116, 45, 115, 116, 114, 101, 97, 109, 46,
+    98, 108, 111, 99, 107, 105, 110, 103, 45, 119, 114, 105, 116, 101,
+    45, 97, 110, 100, 45, 102, 108, 117, 115, 104
+];
 
 // "wasi:filesystem/types@0.2.0"
 wasm_wasi_mod_fs() -> Vec(int) =
     [119, 97, 115, 105, 58, 102, 105, 108, 101, 115, 121, 115, 116, 101, 109, 47, 116, 121, 112, 101, 115, 64, 48, 46, 50, 46, 48];
 
-// "open-at"
-wasm_wasi_fn_open_at() -> Vec(int) = [111, 112, 101, 110, 45, 97, 116];
+// "[method]descriptor.open-at"
+wasm_wasi_fn_open_at() -> Vec(int) = [
+    91, 109, 101, 116, 104, 111, 100, 93,
+    100, 101, 115, 99, 114, 105, 112, 116, 111, 114, 46,
+    111, 112, 101, 110, 45, 97, 116
+];
 
 // "wasi:clocks/monotonic-clock@0.2.0"
 wasm_wasi_mod_clock() -> Vec(int) =
@@ -148,8 +156,12 @@ wasm_wasi_fn_random_bytes() -> Vec(int) =
 wasm_wasi_mod_net() -> Vec(int) =
     [119, 97, 115, 105, 58, 115, 111, 99, 107, 101, 116, 115, 47, 116, 99, 112, 64, 48, 46, 50, 46, 48];
 
-// "connect"
-wasm_wasi_fn_connect() -> Vec(int) = [99, 111, 110, 110, 101, 99, 116];
+// "[method]tcp-socket.start-connect"
+wasm_wasi_fn_connect() -> Vec(int) = [
+    91, 109, 101, 116, 104, 111, 100, 93,
+    116, 99, 112, 45, 115, 111, 99, 107, 101, 116, 46,
+    115, 116, 97, 114, 116, 45, 99, 111, 110, 110, 101, 99, 116
+];
 
 wasm_wasi_import_entry(mod_bytes: Vec(int), fn_bytes: Vec(int), type_idx: int) -> Vec(int) = {
     local b0 = wasm_wasi_append(wasm_wasi_name(mod_bytes), wasm_wasi_name(fn_bytes));
@@ -168,61 +180,40 @@ wasm_wasi_emit_import_module(
     } else if granted_mask <= 0 || granted_mask > 31 {
         #permissionDenied
     } else {
-        // Types:
-        // 0: () -> i32, 1: (i32, i32, i32) -> i32, 2: () -> i64, 3: (i64) -> i64
+        // WASI 0.2.0 Canonical ABI types:
+        // 0:()->i32, 1:(i32x4)->(), 2:()->i64, 3:(i64,i32)->(), 4:(i32x7)->(), 5:(i32x15)->().
         local type_payload = [
-            4,
-            96, 0, 1, 127,
-            96, 3, 127, 127, 127, 1, 127,
-            96, 0, 1, 126,
-            96, 1, 126, 1, 126
+            6, 96, 0, 1, 127, 96, 4, 127, 127, 127, 127, 0, 96, 0, 1, 126, 96, 2, 126, 127, 0,
+            96, 7, 127, 127, 127, 127, 127, 127, 127, 0,
+            96, 15, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 0
         ];
         local sec_type = wasm_wasi_section(1, type_payload);
-
         local has_stdio = bitAnd(granted_mask, WASI_MASK_STDIO()) != 0;
         local has_fs = bitAnd(granted_mask, WASI_MASK_FS()) != 0;
         local has_clock = bitAnd(granted_mask, WASI_MASK_CLOCK()) != 0;
         local has_rand = bitAnd(granted_mask, WASI_MASK_RANDOM()) != 0;
         local has_net = bitAnd(granted_mask, WASI_MASK_NET()) != 0;
-
         local i0 = if has_stdio {
             wasm_wasi_append(
                 wasm_wasi_import_entry(wasm_wasi_mod_stdout(), wasm_wasi_fn_get_stdout(), 0),
                 wasm_wasi_import_entry(wasm_wasi_mod_streams(), wasm_wasi_fn_write_flush(), 1)
             )
-        } else {
-            []
-        };
+        } else { [] };
         local c0 = if has_stdio { 2 } else { 0 };
-        local ifs = if has_fs {
-            wasm_wasi_append(i0, wasm_wasi_import_entry(wasm_wasi_mod_fs(), wasm_wasi_fn_open_at(), 1))
-        } else {
-            i0
-        };
+        local e_fs = wasm_wasi_import_entry(wasm_wasi_mod_fs(), wasm_wasi_fn_open_at(), 4);
+        local ifs = if has_fs { wasm_wasi_append(i0, e_fs) } else { i0 };
         local cfs = if has_fs { c0 + 1 } else { c0 };
-        local i1 = if has_clock {
-            wasm_wasi_append(ifs, wasm_wasi_import_entry(wasm_wasi_mod_clock(), wasm_wasi_fn_now(), 2))
-        } else {
-            ifs
-        };
+        local e_clk = wasm_wasi_import_entry(wasm_wasi_mod_clock(), wasm_wasi_fn_now(), 2);
+        local i1 = if has_clock { wasm_wasi_append(ifs, e_clk) } else { ifs };
         local c1 = if has_clock { cfs + 1 } else { cfs };
-        local i2 = if has_rand {
-            wasm_wasi_append(i1, wasm_wasi_import_entry(wasm_wasi_mod_random(), wasm_wasi_fn_random_bytes(), 3))
-        } else {
-            i1
-        };
+        local e_rnd = wasm_wasi_import_entry(wasm_wasi_mod_random(), wasm_wasi_fn_random_bytes(), 3);
+        local i2 = if has_rand { wasm_wasi_append(i1, e_rnd) } else { i1 };
         local c2 = if has_rand { c1 + 1 } else { c1 };
-        local i3 = if has_net {
-            wasm_wasi_append(i2, wasm_wasi_import_entry(wasm_wasi_mod_net(), wasm_wasi_fn_connect(), 1))
-        } else {
-            i2
-        };
+        local e_net = wasm_wasi_import_entry(wasm_wasi_mod_net(), wasm_wasi_fn_connect(), 5);
+        local i3 = if has_net { wasm_wasi_append(i2, e_net) } else { i2 };
         local imp_count = if has_net { c2 + 1 } else { c2 };
-        local sec_imp = if imp_count > 0 {
-            wasm_wasi_section(2, wasm_wasi_append(wasm_wasi_push_uleb([], imp_count), i3))
-        } else {
-            []
-        };
+        local imp_pl = wasm_wasi_append(wasm_wasi_push_uleb([], imp_count), i3);
+        local sec_imp = if imp_count > 0 { wasm_wasi_section(2, imp_pl) } else { [] };
 
         // Defined function index = imp_count: export "wasi_probe" () -> i32 returning granted_mask
         local sec_func = wasm_wasi_section(3, [1, 0]);
@@ -247,12 +238,7 @@ wasm_wasi_emit_import_module(
 //   zed_browser_eval(ptr: i32, len: i32) -> i64 (sums bytes in linear memory [ptr..ptr+len)).
 wasm_wasi_emit_browser_shim_module() -> Vec(int) = {
     // Types: 0: (i32) -> i32, 1: () -> i32, 2: (i32, i32) -> i64
-    local sec_type = wasm_wasi_section(1, [
-        3,
-        96, 1, 127, 1, 127,
-        96, 0, 1, 127,
-        96, 2, 127, 127, 1, 126
-    ]);
+    local sec_type = wasm_wasi_section(1, [3, 96, 1, 127, 1, 127, 96, 0, 1, 127, 96, 2, 127, 127, 1, 126]);
     // Functions: 0=alloc(ty 0), 1=free(ty 0), 2=handle_count(ty 1), 3=eval(ty 2)
     local sec_func = wasm_wasi_section(3, [4, 0, 0, 1, 2]);
     // Memory 0: flags=1 (has max), min=1 page, max=16 pages
@@ -297,14 +283,8 @@ wasm_wasi_emit_browser_shim_module() -> Vec(int) = {
         35, 1, 65, 1, 106, 36, 1,
         32, 1, 11
     ]);
-    // Body 1: free(ptr: i32) -> i32: if g1 > 0 { g1 -= 1; if g1 == 0 { g0 = 1024 } }; return g1
-    local b_free = [
-        0,
-        35, 1, 65, 0, 74, 4, 64,
-        35, 1, 65, 1, 107, 36, 1,
-        35, 1, 69, 4, 64, 65, 128, 8, 36, 0, 11,
-        11, 35, 1, 11
-    ];
+    // Body 1: free(ptr: i32) -> i32: arena no-op returning current handle count g1.
+    local b_free = [0, 35, 1, 11];
     // Body 2: handle_count() -> i32: return g1
     local b_count = [0, 35, 1, 11];
     // Body 3: eval(ptr: i32, len: i32) -> i64: sum bytes memory[ptr + i] for i in 0..<len

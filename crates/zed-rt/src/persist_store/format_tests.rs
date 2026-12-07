@@ -157,9 +157,9 @@ fn snapshot_and_wal_signed_tamper_branches_covered() -> TestRes {
     assert!(decode_wal(&bad_wal_magic, false).is_err());
 
     let (hdr, hdr_hash) = encode_wal_header(1, 0, schema.schema_hash());
-    // Bad frame magic with full frame length.
+    // Bad frame magic with full frame length (non-zero so it is not treated as an all-zero torn tail).
     let mut wal_bad_fmagic = hdr.clone();
-    wal_bad_fmagic.extend_from_slice(&[0u8; 100]);
+    wal_bad_fmagic.extend_from_slice(&[0xBBu8; 100]);
     assert!(matches!(
         decode_wal(&wal_bad_fmagic, false),
         Err(PersistError::CorruptWalFrame { .. })
@@ -174,6 +174,8 @@ fn snapshot_and_wal_signed_tamper_branches_covered() -> TestRes {
         f.extend_from_slice(&1u64.to_le_bytes());
         f.extend_from_slice(&prev);
         f.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        let hdr_check = super::format::compute_frame_hdr_check(&f[0..57]);
+        f.extend_from_slice(&hdr_check);
         f.extend_from_slice(payload);
         let h = *blake3::hash(&f).as_bytes();
         f.extend_from_slice(&h);
@@ -493,8 +495,8 @@ fn file_torn_tail_mvcc_chain_txn_guards_and_migration_errors() -> TestRes {
         }),
     )?;
     assert_eq!(rep.migrated_rows, 1);
-    assert_eq!(s2.get("r1")?.get("d_bool"), Some(&StoreValue::Bool(false)));
-    assert_eq!(s2.get("r1")?.get("d_ts"), Some(&StoreValue::Timestamp(0)));
+    assert_eq!(s2.get("r1")?.get("d_bool"), None);
+    assert_eq!(s2.get("r1")?.get("d_ts"), None);
     assert_eq!(s2.get("r1")?.get("opt"), Some(&StoreValue::Null));
 
     // Active txn refuses apply_migration and into_memory_journal.
@@ -514,10 +516,23 @@ fn remaining_edge_branches_for_error_format_backend_migrate_and_recover() -> Tes
     use crate::store_schema::StoreError;
     use crate::word::{Word, builtin_atom};
 
-    // 1. error.rs: PersistError::Store(_).to_atom_word()
+    // 1. error.rs: PersistError::Store(_), Poisoned & backend::rollback_append_op
     assert_eq!(
         PersistError::Store(StoreError::NotFound { key: "k".into() }).to_atom_word(),
         Word::atom(builtin_atom::NOT_FOUND)
+    );
+    assert_eq!(
+        PersistError::Poisoned {
+            op: "checkpoint".into(),
+            detail: "disk full".into(),
+        }
+        .to_atom_word(),
+        Word::atom(builtin_atom::IO_ERROR)
+    );
+    assert_eq!(super::backend::rollback_append_op(true), "append_wal");
+    assert_eq!(
+        super::backend::rollback_append_op(false),
+        "append_wal_rollback_failed"
     );
 
     let schema = all_types_schema(StoreKind::Kv, CommitStrength::Transactional)?;
@@ -868,7 +883,7 @@ fn remaining_edge_branches_for_error_format_backend_migrate_and_recover() -> Tes
     }
 
     // Re-sign WAL frame over every truncated prefix of a real WAL op payload (hits decode_wal_ops `?`).
-    let wf_payload = &r_wf[57..r_wf.len() - 32];
+    let wf_payload = &r_wf[61..r_wf.len() - 32];
     for cut in 0..wf_payload.len() {
         let sub = &wf_payload[..cut];
         let mut frame = Vec::new();
@@ -878,6 +893,8 @@ fn remaining_edge_branches_for_error_format_backend_migrate_and_recover() -> Tes
         frame.extend_from_slice(&1u64.to_le_bytes());
         frame.extend_from_slice(&r_wh_hash);
         frame.extend_from_slice(&(sub.len() as u32).to_le_bytes());
+        let hc = super::format::compute_frame_hdr_check(&frame[0..57]);
+        frame.extend_from_slice(&hc);
         frame.extend_from_slice(sub);
         let fh = *blake3::hash(&frame).as_bytes();
         frame.extend_from_slice(&fh);

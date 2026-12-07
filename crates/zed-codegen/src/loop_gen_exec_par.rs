@@ -37,9 +37,9 @@ pub fn exec_stencil_2d_jit(
             reason: "exec_stencil_2d_jit requires Unswitched1DStencil kernel",
         });
     };
-    if kernel.plan().body.is_none() && (weights != [1, 2, 1] || divisor != 1) {
+    if kernel.plan().body.is_some() || weights != [1, 2, 1] || divisor != 1 {
         return Err(LoopGenError::InvalidSpec {
-            reason: "exec_stencil_2d_jit requires horizontal kernel weights=[1, 2, 1] and divisor=1",
+            reason: "exec_stencil_2d_jit requires body-less horizontal kernel weights=[1, 2, 1] and divisor=1",
         });
     }
     let Some(total) = rows.checked_mul(cols) else {

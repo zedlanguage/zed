@@ -10,15 +10,6 @@
 
 local gv_get_i(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
 local gv_get_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> 0.0;
-local gv_set_i(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
-
-local gv_fill_ints(n: int, v: int) -> [int] = loop {
-    initial i = 0;
-    initial out: [int] = [];
-    while i < n;
-    out' = out.push(v);
-    i' = i + 1;
-}.out;
 
 local gv_is_non_finite(x: f64) -> bool = x != x || x == (1.0 / 0.0) || x == (-1.0 / 0.0);
 
@@ -101,8 +92,9 @@ type GpuVerifyError =
 local gv_valid_devices(d: int) -> bool = d == 1 || d == 2 || d == 4 || d == 8;
 
 // Verifies hardware accumulator capability across all 5 SKUs and 4 Ozaki alphabets.
+// FP6 (alphabet 3) is blocked until its bilinear operand growth is re-derived.
 gpu_verify_sku_accum_bits(sku_id: int, alphabet_id: int) -> int | #targetBlocker =
-    if sku_id < 1 || sku_id > 5 || alphabet_id < 0 || alphabet_id > 4 {
+    if sku_id < 1 || sku_id > 5 || alphabet_id < 0 || alphabet_id > 4 || alphabet_id == 3 {
         #targetBlocker
     } else if alphabet_id == 0 {
         // Exact integer Fixed(m, n) requires no float tensor-core accumulator.
@@ -134,7 +126,7 @@ gpu_verify_pre_emission_check(cfg: GpuVerifyConfig) -> GpuVerifyVerdict | GpuVer
         #invalidDeviceCount
     } else if !cfg.explicit_opt_in {
         #silentPrecisionDowngrade
-    } else if cfg.is_cryptosafe && cfg.alphabet_id != 0 {
+    } else if cfg.is_cryptosafe {
         #cryptosafeViolation
     } else {
         match gpu_verify_sku_accum_bits(cfg.target_sku, cfg.alphabet_id) {
@@ -153,7 +145,7 @@ gpu_verify_pre_emission_check(cfg: GpuVerifyConfig) -> GpuVerifyVerdict | GpuVer
     };
 
 // Exhaustively checks the 5-SKU x 4-alphabet Ozaki II admission matrix:
-// returns exact admitted count (`11`: 5 INT8 + 3 Blackwell FP8/FP6/FP4 + 3 CDNA4 FP8/FP6/FP4).
+// returns exact admitted count (`9`: 5 INT8 + 2 Blackwell FP8/FP4 + 2 CDNA4 FP8/FP4).
 gpu_verify_sku_matrix_count() -> int = loop {
     initial sku = 1;
     initial admitted = 0;
@@ -199,31 +191,56 @@ local gv_balanced_tree_f64(vals: [f64]) -> f64 =
         gv_get_f(out, 0)
     };
 
+local gv_next_pow2(n: int) -> int = loop {
+    initial p = 1;
+    while p < n;
+    p' = p * 2;
+}.p;
+
+gpu_verify_combine_f64(a: f64, b: f64) -> f64 = gv_combine_f64(a, b);
+gpu_verify_tree_f64(vals: [f64]) -> f64 = gv_balanced_tree_f64(vals);
+gpu_verify_f64_bits(x: f64) -> int = gv_f64_to_bits(x);
+
+// Device `d` reduces aligned block `[d*blk, d*blk+blk)` of the canonical padded tree.
+gpu_verify_wave_device_partials_f64(wvals: [f64], num_devices: int) -> [f64] = {
+    local nd = if num_devices < 1 { 1 } else { num_devices };
+    local cap = gv_next_pow2(wvals.len);
+    local blk = if cap >= nd { cap div nd } else { 1 };
+    loop {
+        initial d = 0;
+        initial out: [f64] = [];
+        while d < nd;
+        local lo = d * blk;
+        local hi = if lo + blk < wvals.len { lo + blk } else { wvals.len };
+        out' = if lo < wvals.len {
+            out.push(gv_balanced_tree_f64(wvals.slice(lo, hi)))
+        } else {
+            out
+        };
+        d' = d + 1;
+    }.out
+};
+
 local gv_eval_waves_f64(vals: [f64], wave_offsets: [int], num_devices: int) -> f64 = {
-    local mask = num_devices - 1;
     local num_waves = if wave_offsets.len > 1 { wave_offsets.len - 1 } else { 0 };
     loop {
         initial w = 0;
         initial acc = 0.0;
-        initial loads = gv_fill_ints(num_devices, 0);
         while w < num_waves;
         local lo = gv_get_i(wave_offsets, w, 0);
         local hi = gv_get_i(wave_offsets, w + 1, lo);
         local wlen = hi - lo;
-        local step = loop {
+        local wvals = loop {
             initial pos = 0;
-            initial wvals: [f64] = [];
-            initial ls = loads;
+            initial out: [f64] = [];
             while pos < wlen;
-            local lane = bitAnd(pos, mask);
-            ls' = gv_set_i(ls, lane, gv_get_i(ls, lane, 0) + 1);
             local x = gv_get_f(vals, lo + pos);
-            wvals' = wvals.push(x * 1.125 + 0.0625);
+            out' = out.push(x * 1.125 + 0.0625);
             pos' = pos + 1;
-        };
-        local wd = gv_balanced_tree_f64(step.wvals);
+        }.out;
+        local partials = gpu_verify_wave_device_partials_f64(wvals, num_devices);
+        local wd = gv_balanced_tree_f64(partials);
         acc' = if w == 0 { wd } else { gv_combine_f64(acc, wd) };
-        loads' = step.ls;
         w' = w + 1;
     }.acc
 };

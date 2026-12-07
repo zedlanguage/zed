@@ -16,6 +16,7 @@ use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId};
 
 use super::analyze::{CallableMeta, TaintBuilder, TaintNodeKey};
+use super::hof_carry::param_bit;
 use super::lattice::{TaintLattice, TaintSet};
 use super::sinks::{TaintSinkRule, TaintViolation, TaintViolationKind, make_sink_violation};
 use super::transfer::TaintVal;
@@ -23,15 +24,20 @@ use super::{E_TAINT_PARAM_VIOLATION, TaintSummary};
 
 impl TaintBuilder<'_> {
     /// Records that every parameter bit carried by `tv` reaches a clean-only sink,
-    /// including outer parameters captured by an enclosing callable.
+    /// including all outer parameters captured across nested callables (failing closed
+    /// across all ancestors when outer capture slots saturate).
     pub(super) fn record_sink_demand(&mut self, tv: TaintVal) {
         self.cur_sink_pmask |= tv.param_mask;
-        if let Some(owner) = tv.outer_owner
-            && let Some(mask) = self.node_sink_pmask.get_mut(owner as usize)
-            && (*mask | tv.outer_pmask) != *mask
-        {
-            *mask |= tv.outer_pmask;
-            self.dirty_nodes.push(owner as usize);
+        for (owner, pm) in tv.outer.slots.into_iter().flatten() {
+            if let Some(mask) = self.node_sink_pmask.get_mut(owner as usize)
+                && (*mask | pm) != *mask
+            {
+                *mask |= pm;
+                self.dirty_nodes.push(owner as usize);
+            }
+        }
+        if tv.outer.saturated {
+            self.saturate_ancestor_sink_masks();
         }
     }
 
@@ -217,7 +223,7 @@ impl TaintBuilder<'_> {
             }
         }
         for (pidx, tv, span) in slots {
-            if pidx >= 64 || mask & (1u64 << pidx) == 0 {
+            if mask & param_bit(pidx) == 0 {
                 continue;
             }
             self.record_sink_demand(tv);
@@ -266,8 +272,8 @@ impl TaintBuilder<'_> {
             return;
         }
         let meta = &self.nodes[nid];
-        for (pidx, &actual) in cb_arg_taints.iter().enumerate().take(64) {
-            if mask & (1u64 << pidx) != 0 && !self.lattice.le(actual, TaintSet::CLEAN) {
+        for (pidx, &actual) in cb_arg_taints.iter().enumerate() {
+            if mask & param_bit(pidx) != 0 && !self.lattice.le(actual, TaintSet::CLEAN) {
                 let param_span = meta.params.get(pidx).map_or(meta.span, |p| p.span);
                 vs.push(make_param_sink_violation(
                     &meta.name,

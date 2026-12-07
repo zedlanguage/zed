@@ -748,11 +748,11 @@ fn abi_classification_across_all_six_targets() -> TestRes {
     assert_eq!(rv_plan.ret, dret(&[AbiRegClass::Integer; 2]));
     assert_eq!(
         rv_plan.params[1].passing,
-        dreg(&[AbiRegClass::Integer; 2], &[2, 3])
+        dreg(&[AbiRegClass::Integer; 2], &[1, 2])
     );
     assert_eq!(
         rv_plan.params[2].passing,
-        ParamPassing::IndirectByPtr { reg_index: Some(4) }
+        ParamPassing::IndirectByPtr { reg_index: Some(3) }
     );
 
     let mut cm = LayoutCache::new(CAbiTarget::CortexM, AbiStandard::C11);

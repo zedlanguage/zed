@@ -13,6 +13,7 @@
 pub mod codec;
 /// Strictly iterative `O(N)` bounds-checked, cycle-rejecting arena decoder.
 pub mod decode;
+mod decode_keyed;
 /// Safe-Rust `DLPack` v1.0 `DLManagedTensorVersioned` descriptors and geometry.
 pub mod dlpack;
 /// Safe-Rust `held(by:)` refcount-pin registry for `DLPack` v1.0 capsules.

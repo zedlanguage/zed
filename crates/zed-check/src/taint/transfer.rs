@@ -13,6 +13,7 @@ use zed_syntax::ast::{
 
 use crate::effects::{EffectTable, is_builtin_or_unresolved_callee};
 
+use super::hof_carry::{OuterCaptures, param_bit};
 use super::lattice::{TaintLabelId, TaintLattice, TaintSet};
 
 /// Compact `Copy` abstract taint state propagated bottom-up over live expressions.
@@ -24,12 +25,10 @@ pub(super) struct TaintVal {
     pub(super) domain: TaintSet,
     /// Secret labels preserved across `@sanitizer` inside `@cryptosafe` (`§7.1`).
     pub(super) secret: TaintSet,
-    /// Bitmask of enclosing callable parameters (`0..64`) flowing into this value.
+    /// Bitmask of enclosing callable parameters (`0..63`, bit 63 saturates `>= 63`).
     pub(super) param_mask: u64,
-    /// Enclosing callable node owning captured outer parameter bits (`P0-A`).
-    pub(super) outer_owner: Option<u32>,
-    /// Bitmask of captured outer callable parameters (`0..64`) flowing into this value.
-    pub(super) outer_pmask: u64,
+    /// Captured parameter masks of enclosing outer callables (up to 4 exact owners + saturation).
+    pub(super) outer: OuterCaptures,
 }
 
 impl TaintVal {
@@ -38,8 +37,7 @@ impl TaintVal {
         domain: TaintSet::CLEAN,
         secret: TaintSet::CLEAN,
         param_mask: 0,
-        outer_owner: None,
-        outer_pmask: 0,
+        outer: OuterCaptures::EMPTY,
     };
 
     #[must_use]
@@ -49,26 +47,18 @@ impl TaintVal {
             domain: TaintSet::CLEAN,
             secret,
             param_mask: 0,
-            outer_owner: None,
-            outer_pmask: 0,
+            outer: OuterCaptures::EMPTY,
         }
     }
 
     #[must_use]
     pub(super) const fn join(self, other: Self) -> Self {
-        let (outer_owner, outer_pmask) = match (self.outer_owner, other.outer_owner) {
-            (Some(a), Some(b)) if a == b => (Some(a), self.outer_pmask | other.outer_pmask),
-            (Some(a), _) => (Some(a), self.outer_pmask),
-            (None, Some(b)) => (Some(b), other.outer_pmask),
-            (None, None) => (None, 0),
-        };
         Self {
             val: self.val.join(other.val),
             domain: self.domain.join(other.domain),
             secret: self.secret.join(other.secret),
             param_mask: self.param_mask | other.param_mask,
-            outer_owner,
-            outer_pmask,
+            outer: self.outer.join(other.outer),
         }
     }
 
@@ -79,8 +69,7 @@ impl TaintVal {
             domain: self.domain,
             secret: self.secret,
             param_mask: 0,
-            outer_owner: None,
-            outer_pmask: 0,
+            outer: OuterCaptures::EMPTY,
         }
     }
 
@@ -91,9 +80,7 @@ impl TaintVal {
 
     #[must_use]
     pub(super) const fn with_param_bit(mut self, idx: usize) -> Self {
-        if idx < 64 {
-            self.param_mask |= 1u64 << idx;
-        }
+        self.param_mask |= param_bit(idx);
         self
     }
 }
@@ -125,10 +112,8 @@ pub(super) fn extract_decl_taint_annots(
             Some("pure") => has_pure = true,
             Some("foreign") => has_foreign = true,
             Some("secret") => {
-                if let Ok(id) = lattice.register_label("secret") {
-                    let s = lattice.singleton(id);
-                    out.declared_taint = Some(out.declared_taint.map_or(s, |p| p.join(s)));
-                }
+                let s = lattice.label_set_or_top("secret");
+                out.declared_taint = Some(out.declared_taint.map_or(s, |p| p.join(s)));
             }
             Some("taint") => {
                 if let Some(s) = parse_taint_call_args(ast, &annot.args, interner, lattice) {
@@ -162,10 +147,8 @@ pub(super) fn extract_ast_type_taint(
                         }
                     }
                     Some("secret") => {
-                        if let Ok(id) = lattice.register_label("secret") {
-                            let s = lattice.singleton(id);
-                            found = Some(found.map_or(s, |p| p.join(s)));
-                        }
+                        let s = lattice.label_set_or_top("secret");
+                        found = Some(found.map_or(s, |p| p.join(s)));
                     }
                     _ => {}
                 }
@@ -223,17 +206,15 @@ pub(super) fn parse_taint_call_args(
             Some(Expr::String(s)) => interner.resolve(*s).map(|t| t.trim_matches('"')),
             _ => None,
         };
-        if let Some(name) = raw
-            && let Ok(id) = lattice.register_label(name)
-        {
-            let elem = lattice.singleton(id);
+        if let Some(name) = raw {
+            let elem = lattice.label_set_or_top(name);
             joined = Some(joined.map_or(elem, |p| p.join(elem)));
         }
     }
     joined
 }
 
-/// Returns `true` when `set` includes the `#secret` label (if registered).
+/// Returns the `#secret` component of `set` (or [`TaintSet::TOP`] on overflow).
 #[must_use]
 pub(super) fn extract_secret_subset(set: TaintSet, lattice: &TaintLattice) -> TaintSet {
     if let Some(id) = lattice.lookup_name("secret") {
@@ -241,6 +222,8 @@ pub(super) fn extract_secret_subset(set: TaintSet, lattice: &TaintLattice) -> Ta
         if lattice.le(sec, set) {
             return sec;
         }
+    } else if set == TaintSet::TOP {
+        return TaintSet::TOP;
     }
     TaintSet::CLEAN
 }
@@ -410,6 +393,7 @@ pub(super) fn is_elem_transform_method(name: &str) -> bool {
             | "any"
             | "all"
             | "find"
+            | "sort"
             | "sortBy"
     )
 }
@@ -451,11 +435,9 @@ pub(super) fn apply_with_facet_taint(
             }
         }
         Some("secret") => {
-            if let Ok(id) = lattice.register_label("secret") {
-                let s = lattice.singleton(id);
-                tv.val = tv.val.join(s);
-                tv.secret = tv.secret.join(s);
-            }
+            let s = lattice.label_set_or_top("secret");
+            tv.val = tv.val.join(s);
+            tv.secret = tv.secret.join(s);
         }
         _ => {}
     }
@@ -471,8 +453,7 @@ pub(super) fn apply_read_facet_taint(rv: TaintVal, facet: SymId, interner: &Inte
             domain: rv.domain,
             secret: rv.secret,
             param_mask: rv.param_mask,
-            outer_owner: rv.outer_owner,
-            outer_pmask: rv.outer_pmask,
+            outer: rv.outer,
         }
     } else {
         rv

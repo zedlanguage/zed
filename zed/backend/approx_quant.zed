@@ -1,5 +1,5 @@
 // Unified opt-in quantization, approximation, precision-contamination lattice,
-// and Ozaki II dispatch planner (`R9-02b/approx-quant`, `design/04-05 §§3-7`).
+// and Ozaki II dispatch planner (`design/04-05 §§3-7`).
 //
 // Precision contamination lattice (`#exact < #ieee < #approx < #quantized`):
 //   0 = #exact, 1 = #ieee, 2 = #approx, 3 = #quantized.
@@ -67,15 +67,118 @@ local aq_ceil_log2(x: int) -> int =
 
 // Verified Ozaki II SKU accumulator check (`design/04-05 §7.2(2)`):
 // SKUs: 1=Blackwell_SM100, 2=Hopper_SM90, 3=Cdna4, 4=Metal_GPU, 5=Unverified.
-// Alphabets: 1=INT8, 2=FP8_E4M3, 3=FP6_E2M3, 4=FP4_E2M1.
+// Alphabets: 1=INT8, 2=FP8_E4M3, 3=FP6_E2M3 (blocked), 4=FP4_E2M1.
 local aq_sku_allows_alphabet(sku: int, alpha: int) -> bool =
-    if sku < 1 || sku > 5 || alpha < 1 || alpha > 4 {
+    if sku < 1 || sku > 5 || alpha < 1 || alpha > 4 || alpha == 3 {
         false
     } else if alpha == 1 {
         true
     } else {
         sku == 1 || sku == 3
     };
+
+local aq_kmax(alpha: int) -> int =
+    if alpha == 4 { 16384 } else if alpha == 2 { 32768 } else { 65536 };
+
+// Exact `floor(log2(lcm(1..=max_m)))`: maximum CRT bit capacity over pairwise-coprime
+// moduli `<= max_m` (`251` for INT8/FP8 -> 368 bits; `83` for 3-limb FP4 -> 122 bits).
+local aq_max_crt_bits(alpha: int) -> int {
+    local max_m = if alpha == 4 { 83 } else { 251 };
+    local prod = loop {
+        initial n = 2;
+        initial p = 1;
+        while n <= max_m;
+        local is_prime = loop {
+            initial d = 2;
+            initial ok = true;
+            while d * d <= n && ok;
+            ok' = (n mod d) != 0;
+            d' = d + 1;
+        }.ok;
+        local pp = if is_prime {
+            loop {
+                initial q = n;
+                while q * n <= max_m;
+                q' = q * n;
+            }.q
+        } else {
+            1
+        };
+        p' = p * pp;
+        n' = n + 1;
+    }.p;
+    loop {
+        initial cur = prod;
+        initial bits = 0;
+        while cur > 1;
+        cur' = cur div 2;
+        bits' = bits + 1;
+    }.bits
+}
+
+local aq_strict_plan(target_sku: int, k_dim: int) -> ApproxQuantPlan =
+    ApproxQuantPlan(
+        mode: 0,
+        precision_level: 1,
+        target_sku: target_sku,
+        alphabet_id: 0,
+        retention_bits: 53,
+        required_crt_bits: 0,
+        min_moduli_int8: 0,
+        crossover_ok: true,
+        plan_digest: (target_sku * 97 + k_dim * 13 + 53) mod 1000000007,
+    );
+
+local aq_plan_ozaki(
+    mode: int,
+    target_sku: int,
+    alphabet_id: int,
+    rel_budget: f64,
+    k_dim: int,
+    span_d: int,
+) -> ApproxQuantPlan | #targetBlocker | #invalidPlan {
+    if !aq_sku_allows_alphabet(target_sku, alphabet_id) {
+        #targetBlocker
+    } else if (mode == 1 && !(rel_budget > 0.0))
+        || (mode == 2 && span_d > 128)
+        || k_dim > aq_kmax(alphabet_id)
+    {
+        #invalidPlan
+    } else {
+        local ret_bits = if mode == 2 { 53 + span_d } else { 53 };
+        local crt_bits = 2 * ret_bits + aq_ceil_log2(k_dim) + 2;
+        if crt_bits > aq_max_crt_bits(alphabet_id) {
+            #invalidPlan
+        } else {
+            local cross_ok = k_dim >= aq_ozaki_min_dim(target_sku, alphabet_id);
+            if !cross_ok && target_sku != 4 {
+                // Below target-calibrated crossover on native-f64 SKUs: fall back to strict IEEE.
+                aq_strict_plan(target_sku, k_dim)
+            } else {
+                local min_q = (crt_bits + 6) div 7;
+                local prec = if mode == 2 { 1 } else { 2 };
+                local dig = (mode * 131
+                    + target_sku * 97
+                    + alphabet_id * 37
+                    + ret_bits * 19
+                    + crt_bits * 7
+                    + min_q)
+                    mod 1000000007;
+                ApproxQuantPlan(
+                    mode: mode,
+                    precision_level: prec,
+                    target_sku: target_sku,
+                    alphabet_id: alphabet_id,
+                    retention_bits: ret_bits,
+                    required_crt_bits: crt_bits,
+                    min_moduli_int8: min_q,
+                    crossover_ok: cross_ok,
+                    plan_digest: dig,
+                )
+            }
+        }
+    }
+}
 
 // Target-calibrated crossover dimension for Ozaki II (`design/04-05 §7.2(3)`).
 aq_ozaki_min_dim(sku: int, alpha: int) -> int =
@@ -110,51 +213,16 @@ approx_quant_plan_dispatch(
             // Metal has zero native f64: strict unannotated f64 must use `@exactEmulate(#ozaki2)`.
             #targetBlocker
         } else {
-            ApproxQuantPlan(
-                mode: 0,
-                precision_level: 1,
-                target_sku: target_sku,
-                alphabet_id: 0,
-                retention_bits: 53,
-                required_crt_bits: 0,
-                min_moduli_int8: 0,
-                crossover_ok: true,
-                plan_digest: (target_sku * 97 + k_dim * 13 + 53) mod 1000000007,
-            )
+            aq_strict_plan(target_sku, k_dim)
         }
     } else if !explicit_opt_in {
         #silentPrecisionDowngrade
     } else if is_cryptosafe {
         #cryptosafeViolation
     } else if mode == 1 || mode == 2 {
-        if !aq_sku_allows_alphabet(target_sku, alphabet_id) {
-            #targetBlocker
-        } else if mode == 1 && !(rel_budget > 0.0) {
-            #invalidPlan
-        } else if mode == 2 && span_d > 128 {
-            #invalidPlan
-        } else {
-            // `@exactEmulate(#ozaki2)` widens retention to `53 + span_d` and CRT bits by `2 * span_d`.
-            local ret_bits = if mode == 2 { 53 + span_d } else { 53 };
-            local crt_bits = 2 * ret_bits + aq_ceil_log2(k_dim) + 2;
-            // Each INT8 prime `<= 251` contributes >= 7.38 bits; conservative `ceil(crt_bits / 7)` moduli.
-            local min_q = (crt_bits + 6) div 7;
-            local cross_ok = k_dim >= aq_ozaki_min_dim(target_sku, alphabet_id);
-            local prec = if mode == 2 { 1 } else { 2 };
-            local dig = (mode * 131 + target_sku * 97 + alphabet_id * 37 + ret_bits * 19 + crt_bits * 7 + min_q)
-                mod 1000000007;
-            ApproxQuantPlan(
-                mode: mode,
-                precision_level: prec,
-                target_sku: target_sku,
-                alphabet_id: alphabet_id,
-                retention_bits: ret_bits,
-                required_crt_bits: crt_bits,
-                min_moduli_int8: min_q,
-                crossover_ok: cross_ok,
-                plan_digest: dig,
-            )
-        }
+        aq_plan_ozaki(mode, target_sku, alphabet_id, rel_budget, k_dim, span_d)
+    } else if !aq_sku_allows_alphabet(target_sku, alphabet_id) {
+        #targetBlocker
     } else {
         // Mode 3: Opt-in quantized block lowering (`MXFP*`/`NVFP4`/CDNA3 FP8).
         ApproxQuantPlan(

@@ -13,6 +13,10 @@ use crate::effects::is_builtin_or_unresolved_callee;
 
 use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
+use super::hof_carry::{
+    OuterCaptures, carried_for_sanitizer_hof, combine_hof_value, hof_callback_arg_taints,
+    hof_callback_pmask,
+};
 use super::lattice::TaintSet;
 use super::sink_unresolved::resolve_pun_def;
 use super::sinks::{TaintViolation, make_param_violation, make_sink_violation};
@@ -122,8 +126,7 @@ impl TaintBuilder<'_> {
             domain: recv_val.domain.join(extra_val.domain),
             secret: carried_secret,
             param_mask: recv_val.param_mask | extra_val.param_mask,
-            outer_owner: recv_val.outer_owner.or(extra_val.outer_owner),
-            outer_pmask: recv_val.outer_pmask | extra_val.outer_pmask,
+            outer: recv_val.outer.join(extra_val.outer),
         }
     }
 
@@ -159,10 +162,19 @@ impl TaintBuilder<'_> {
         let vs_demand = violations.as_deref_mut();
         self.apply_hof_callback_sink_demands(nid, &cb, flows, cb_arg_taints, arg_span, vs_demand);
         if cb.is_sanitizer {
+            let carry = carried_for_sanitizer_hof(
+                mname,
+                arg_pos,
+                arg_label,
+                self.interner,
+                recv_val,
+                extra_val,
+            );
             return self.eval_hof_sanitizer_cb(
                 nid,
                 cb,
                 recv_val,
+                carry,
                 cb_arg_taints,
                 carried_secret,
                 in_cs,
@@ -173,19 +185,10 @@ impl TaintBuilder<'_> {
             self.check_hof_fn_param_bounds(nid, cb_arg_taints, arg_span, vs);
         }
         let cb_out_taint = cb.apply_to_args(cb_arg_taints);
-        let mut cb_pmask = hof_callback_pmask(mname, &cb, recv_val, extra_val);
-        let mut outer_owner = recv_val.outer_owner.or(extra_val.outer_owner);
-        let mut outer_pmask = recv_val.outer_pmask | extra_val.outer_pmask;
-        if let Some((cap_owner, cap_mask)) = self.node_captured_pmask.get(nid).copied().flatten() {
-            if self.cur_eval_nid == Some(cap_owner) {
-                cb_pmask |= cap_mask;
-            } else if outer_owner.is_none() || outer_owner == Some(cap_owner) {
-                outer_owner = Some(cap_owner);
-                outer_pmask |= cap_mask;
-            }
-        }
-        if is_domain_taint_method(mname) {
-            return self.finish_domain_hof_val(
+        let cb_pmask = hof_callback_pmask(mname, &cb, recv_val, extra_val);
+        let outer = recv_val.outer.join(extra_val.outer);
+        let mut out = if is_domain_taint_method(mname) {
+            self.finish_domain_hof_val(
                 mname,
                 arg_pos,
                 arg_label,
@@ -194,18 +197,22 @@ impl TaintBuilder<'_> {
                 cb_out_taint,
                 carried_secret,
                 cb_pmask,
-                outer_owner,
-                outer_pmask,
-            );
-        }
-        TaintVal {
-            val: cb_out_taint,
-            domain: recv_val.domain.join(cb.domain_taint).join(extra_val.domain),
-            secret: carried_secret.join(cb.secret_taint),
-            param_mask: cb_pmask,
-            outer_owner,
-            outer_pmask,
-        }
+                outer,
+            )
+        } else {
+            combine_hof_value(
+                mname,
+                recv_val,
+                extra_val,
+                &cb,
+                cb_out_taint,
+                carried_secret,
+                cb_pmask,
+                outer,
+            )
+        };
+        self.apply_captured_outer(nid, &mut out);
+        out
     }
 
     #[expect(
@@ -222,8 +229,7 @@ impl TaintBuilder<'_> {
         cb_out_taint: TaintSet,
         carried_secret: TaintSet,
         cb_pmask: u64,
-        outer_owner: Option<u32>,
-        outer_pmask: u64,
+        outer: OuterCaptures,
     ) -> TaintVal {
         let is_rekey_val_cb = matches!(mname, "rekey" | "reindex")
             && match arg_label.and_then(|s| self.interner.resolve(s)) {
@@ -247,8 +253,7 @@ impl TaintBuilder<'_> {
             domain,
             secret: carried_secret.join(cb.secret_taint),
             param_mask: recv_val.param_mask | cb_pmask,
-            outer_owner,
-            outer_pmask,
+            outer,
         }
     }
 
@@ -261,6 +266,7 @@ impl TaintBuilder<'_> {
         nid: usize,
         cb: TaintSummary,
         recv_val: TaintVal,
+        carry: TaintVal,
         cb_arg_taints: &[TaintSet],
         carried_secret: TaintSet,
         in_cs: bool,
@@ -280,12 +286,11 @@ impl TaintBuilder<'_> {
             extract_secret_subset(out_t, &self.lattice)
         };
         TaintVal {
-            val: out_t,
-            domain: recv_val.domain,
-            secret: sec,
-            param_mask: 0,
-            outer_owner: None,
-            outer_pmask: 0,
+            val: out_t.join(carry.val),
+            domain: recv_val.domain.join(carry.domain),
+            secret: sec.join(carry.secret),
+            param_mask: carry.param_mask,
+            outer: carry.outer,
         }
     }
 
@@ -458,42 +463,4 @@ enum HofCallback {
         name: String,
         span: Span,
     },
-}
-
-fn hof_callback_arg_taints(mname: &str, recv: TaintSet, extra: TaintSet) -> Vec<TaintSet> {
-    match mname {
-        "fold" | "foldl" | "scan" => vec![extra, recv, recv],
-        "foldr" => vec![recv, extra, recv.join(extra)],
-        _ => vec![recv, recv],
-    }
-}
-
-fn hof_callback_pmask(
-    mname: &str,
-    cb: &TaintSummary,
-    recv_val: TaintVal,
-    extra_val: TaintVal,
-) -> u64 {
-    let pick = |flag: bool, mask: u64| if flag { mask } else { 0 };
-    match mname {
-        "fold" | "foldl" | "scan" => {
-            pick(cb.param_flows_to_return(0), extra_val.param_mask)
-                | pick(
-                    cb.param_flows_to_return(1) || cb.param_flows_to_return(2),
-                    recv_val.param_mask,
-                )
-        }
-        "foldr" => {
-            pick(cb.param_flows_to_return(0), recv_val.param_mask)
-                | pick(cb.param_flows_to_return(1), extra_val.param_mask)
-                | pick(
-                    cb.param_flows_to_return(2),
-                    recv_val.param_mask | extra_val.param_mask,
-                )
-        }
-        _ => pick(
-            cb.param_flows_to_return(0) || cb.param_flows_to_return(1),
-            recv_val.param_mask,
-        ),
-    }
 }

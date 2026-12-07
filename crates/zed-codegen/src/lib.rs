@@ -225,6 +225,9 @@ pub enum CodegenError {
     /// Runtime archive build or native LLD link failure.
     #[error("native link error: {0}")]
     Link(String),
+    /// AOT entry shim cannot encode capability grants outside `stdin`/`stdout`/`stderr`/`clock`.
+    #[error("AOT cannot encode capability grants beyond stdin/stdout/stderr/clock")]
+    UnencodableCaps,
 }
 
 impl From<cranelift_module::ModuleError> for CodegenError {

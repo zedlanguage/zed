@@ -672,7 +672,7 @@ const runExpr = (src) => {{
   const lex = z0.zed_zed0_lex_count(p, bytes.length);
   const val = z0.zed_zed0_eval_expr(p, bytes.length);
   const err = z0.zed_zed0_last_err();
-  assert.equal(z0.zed_browser_free(p), 0);
+  assert.equal(z0.zed_browser_free(p), z0.zed_browser_handle_count());
   return {{ lex, val, err }};
 }};
 assert.deepEqual(runExpr('(10 + 4) * 3'), {{ lex: 7, val: 42n, err: 0 }});
@@ -687,12 +687,13 @@ assert.deepEqual(runExpr('10 20'), {{ lex: 2, val: 0n, err: 1 }});
 assert.equal(runExpr('foo_1 + Bar_2 = 42; // zed0 ident lex\n').lex, 6);
 assert.equal(runExpr('@bad').lex, -1);
 assert.equal(runExpr('('.repeat(70) + '1' + ')'.repeat(70)).err, 1);
-// Memory grow + reclaim check
+// Memory grow + arena monotonicity check (free is a no-op; alloc never overlaps prior handles)
+const prevHandles = z0.zed_browser_handle_count();
 const big = z0.zed_browser_alloc(70000);
-assert.equal(big, 1024);
+assert.ok(big >= 1024);
 assert.ok(z0.memory.buffer.byteLength >= 131072);
-assert.equal(z0.zed_browser_free(big), 0);
-assert.equal(z0.zed_browser_alloc(8), 1024);
+assert.equal(z0.zed_browser_free(big), prevHandles + 1);
+assert.ok(z0.zed_browser_alloc(8) >= big + 70000);
 console.log('V8_WASM_SIMD128_AND_ZED0_ALL_PASS');
 "#,
         i4_mod = u8_js(&i4_mod),

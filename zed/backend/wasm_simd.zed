@@ -123,25 +123,53 @@ wasm_simd_push_uleb(buf: Vec(int), val: int) -> Vec(int) = {
     w.out
 };
 
-// Linear O(N) benchmark: build `n` split-i16 T-MAC LUT groups (32 bytes each) + SIMD128 swizzle ops.
+local ws_append(dst: Vec(int), src: Vec(int)) -> Vec(int) = {
+    local n = src.len;
+    loop t {
+        initial out = dst;
+        while t < n;
+        out' = out.push(src[t] else #outOfBounds -> 0);
+    }.out
+};
+
+local ws_section(sec_id: int, payload: Vec(int)) -> Vec(int) =
+    ws_append(wasm_simd_push_uleb([sec_id], payload.len), payload);
+
+// Linear O(N) benchmark: emit a real V8-validatable Wasm SIMD128 binary module
+// executing `n_groups` T-MAC split-i16 LUT `v128.const` + `i8x16.swizzle` + `i32x4.add` steps.
 wasm_simd_bench_emit_lut_groups(n_groups: int) -> Vec(int) = {
-    local w = loop g {
-        initial out = [0, 97, 115, 109, 1, 0, 0, 0];
+    local body = loop g {
+        initial out = [1, 1, 123];
         while g < n_groups;
         local a0 = ((g * 7) mod 19) - 9;
         local a1 = ((g * 11) mod 17) - 8;
-        local inner = loop nib {
-            initial buf = out;
+        local lo_vec = loop nib {
+            initial buf = out.push(253).push(12);
             while nib < 16;
             local sum = wasm_simd_t158_pair_decode_sum(nib, a0, a1) else #invalidNibble -> 0;
             local u16_val = if sum < 0 { sum + 65536 } else { sum };
-            local lo = u16_val mod 256;
-            local hi = (u16_val div 256) mod 256;
-            buf' = buf.push(lo).push(hi);
-        };
-        out' = wasm_simd_push_uleb(inner.buf.push(253), 14);
-    };
-    w.out
+            buf' = buf.push(u16_val mod 256);
+        }.buf;
+        local hi_vec = loop nib {
+            initial buf = lo_vec.push(253).push(12);
+            while nib < 16;
+            local sum = wasm_simd_t158_pair_decode_sum(nib, a0, a1) else #invalidNibble -> 0;
+            local u16_val = if sum < 0 { sum + 65536 } else { sum };
+            buf' = buf.push(((u16_val div 256) mod 256) mod 16);
+        }.buf;
+        local swz = wasm_simd_push_uleb(hi_vec.push(253), 14).push(32).push(0);
+        out' = wasm_simd_push_uleb(swz.push(253), 174).push(33).push(0);
+    }.out;
+    local fin_body = ws_append(body, [32, 0, 253, 27, 0, 11]);
+    local sec_type = ws_section(1, [1, 96, 0, 1, 127]);
+    local sec_func = ws_section(3, [1, 0]);
+    // Export "lut_eval" = [108, 117, 116, 95, 101, 118, 97, 108]
+    local sec_exp = ws_section(7, [1, 8, 108, 117, 116, 95, 101, 118, 97, 108, 0, 0]);
+    local sec_code = ws_section(10, ws_append(wasm_simd_push_uleb([1], fin_body.len), fin_body));
+    local m0 = ws_append([0, 97, 115, 109, 1, 0, 0, 0], sec_type);
+    local m1 = ws_append(m0, sec_func);
+    local m2 = ws_append(m1, sec_exp);
+    ws_append(m2, sec_code)
 };
 
 wasm_simd_self_check() -> int = {

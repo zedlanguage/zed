@@ -198,8 +198,7 @@ impl TaintBuilder<'_> {
                 domain: recv_val.domain,
                 secret: recv_val.secret.join(arg_join.secret),
                 param_mask: recv_val.param_mask | arg_join.param_mask,
-                outer_owner: recv_val.outer_owner.or(arg_join.outer_owner),
-                outer_pmask: recv_val.outer_pmask | arg_join.outer_pmask,
+                outer: recv_val.outer.join(arg_join.outer),
             };
         }
 
@@ -354,17 +353,7 @@ impl TaintBuilder<'_> {
         call_val: &mut TaintVal,
         mapped_taints: &[TaintSet],
     ) {
-        if let Some((cap_owner, cap_mask)) = self.node_captured_pmask.get(nid).copied().flatten() {
-            if self.cur_eval_nid == Some(cap_owner) {
-                call_val.param_mask |= cap_mask;
-            } else {
-                *call_val = call_val.join(TaintVal {
-                    outer_owner: Some(cap_owner),
-                    outer_pmask: cap_mask,
-                    ..TaintVal::CLEAN
-                });
-            }
-        }
+        self.apply_captured_outer(nid, call_val);
         if self.record_flows
             && let TaintNodeKey::Lambda(lam_eid) = self.nodes[nid].key
         {

@@ -202,6 +202,10 @@ fn foreign_call_lowering_across_targets_marshaling_and_cache() -> Result<(), Box
     let tx_plan = lower_foreign_call(&arena, &mut sysv, &begin_tx_decl)?;
     assert_eq!(
         tx_plan.epilogue.first(),
+        Some(&CallEpilogueOp::RestoreZedFpEnv(FpControlReg::Mxcsr))
+    );
+    assert_eq!(
+        tx_plan.epilogue.get(1),
         Some(&CallEpilogueOp::PropagateLostAtom)
     );
     let _ = plan_cache.insert(tx_plan)?;
@@ -238,7 +242,7 @@ fn foreign_call_lowering_across_targets_marshaling_and_cache() -> Result<(), Box
     };
     let submit_plan = lower_foreign_call(&arena, &mut sysv, &submit_decl)?;
     assert_eq!(submit_plan.dispatch, CallDispatchKind::MainThreadDispatch);
-    assert_eq!(submit_plan.fp_isolation_reg, None);
+    assert_eq!(submit_plan.fp_isolation_reg, Some(FpControlReg::Mxcsr));
     assert!(
         submit_plan
             .prologue
@@ -255,6 +259,10 @@ fn foreign_call_lowering_across_targets_marshaling_and_cache() -> Result<(), Box
     );
     assert_eq!(
         submit_plan.epilogue.first(),
+        Some(&CallEpilogueOp::RestoreZedFpEnv(FpControlReg::Mxcsr))
+    );
+    assert_eq!(
+        submit_plan.epilogue.get(1),
         Some(&CallEpilogueOp::PropagateLostAtom)
     );
     assert!(

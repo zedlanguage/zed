@@ -284,7 +284,8 @@ mxfp_quantize_block(elem_id: int, vals: Vec(f64)) -> MxBlock | #invalidBlock {
             #invalidBlock
         } else {
             // OCP MX v1.0 shared exponent: `floor(log2(max_abs)) - elem_max_exp`.
-            local elem_max_exp = if elem_id == 6 { 6 }
+            // MXINT8 (`elem_id == 6`) has `elem_max_exp = 0` with an implicit `2^-6` factor.
+            local elem_max_exp = if elem_id == 6 { 0 }
                 else if elem_id == 10 { 4 }
                 else if elem_id == 11 { 8 }
                 else { 2 };
@@ -292,7 +293,7 @@ mxfp_quantize_block(elem_id: int, vals: Vec(f64)) -> MxBlock | #invalidBlock {
             local clamped_exp = if raw_exp < -127 { -127 } else if raw_exp > 127 { 127 } else { raw_exp };
             local e8m0_b = clamped_exp + 127;
             local scale = mx_pow2_f64(clamped_exp);
-            local inv_s = 1.0 / scale;
+            local inv_s = if elem_id == 6 { mx_pow2_f64(6 - clamped_exp) } else { 1.0 / scale };
             local codes = loop i {
                 while i < 32;
                 initial out: Vec(int) = [];
@@ -342,7 +343,7 @@ mxfp_dequantize_block(blk: MxBlock) -> Vec(f64) | #invalidBlock {
                     else { { val = mx_fp4_decode(c) * scale; err = false; } }
                 } else if blk.elem_id == 6 {
                     if c < -128 || c > 127 { { val = 0.0; err = true; } }
-                    else { { val = mx_int_to_f64(c) * scale; err = false; } }
+                    else { { val = mx_int_to_f64(c) * scale * 0.015625; err = false; } }
                 } else if blk.elem_id == 9 {
                     if c < 0 || c > 63 { { val = 0.0; err = true; } }
                     else {

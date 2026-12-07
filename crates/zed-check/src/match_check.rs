@@ -1,6 +1,8 @@
 //! Exhaustiveness, unreachable-arm, guard checking, and occurrence-narrowing
 //! driver for `match` expressions (`R2-02` `exhaust`).
 
+#![forbid(unsafe_code)]
+
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{ExprId, MatchArm};
@@ -119,21 +121,7 @@ pub(crate) fn step_next_match_arm(
         }
     };
 
-    if !outcome.reachable {
-        report_unreachable_arm(env, inputs, &st.arms, arm, &outcome.covering_arms);
-        env.effects.dead_branches.record_dead_branch(
-            arm.body,
-            DeadBranchReason::MatchArmUnreachable,
-            Some(st.scrutinee_expr),
-        );
-        if let Some(g) = arm.guard {
-            env.effects.dead_branches.record_dead_branch(
-                g,
-                DeadBranchReason::MatchArmUnreachable,
-                Some(st.scrutinee_expr),
-            );
-        }
-    }
+    sync_arm_dead_state(env, inputs, &st, arm, &outcome);
 
     let mark = env.begin_tx();
     if !outcome.reachable {
@@ -158,6 +146,28 @@ pub(crate) fn step_next_match_arm(
 
     st.current_arm_reachable = outcome.reachable;
     schedule_arm_eval(st, arm, mark, work);
+}
+
+fn sync_arm_dead_state(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    st: &MatchCheckState,
+    arm: MatchArm,
+    outcome: &ArmCheckOutcome,
+) {
+    if !outcome.reachable {
+        report_unreachable_arm(env, inputs, &st.arms, arm, &outcome.covering_arms);
+        let guard = Some(st.scrutinee_expr);
+        env.record_dead_branch(arm.body, DeadBranchReason::MatchArmUnreachable, guard);
+        if let Some(g) = arm.guard {
+            env.record_dead_branch(g, DeadBranchReason::MatchArmUnreachable, guard);
+        }
+    } else if !env.unreachable {
+        env.clear_dead_branch(arm.body);
+        if let Some(g) = arm.guard {
+            env.clear_dead_branch(g);
+        }
+    }
 }
 
 fn report_unreachable_arm(
@@ -244,11 +254,13 @@ pub(crate) fn step_after_match_guard(
                 && guard_atoms != env.arena.never);
         if guard_dead {
             env.mark_unreachable();
-            env.effects.dead_branches.record_dead_branch(
+            env.record_dead_branch(
                 arm_body,
                 DeadBranchReason::MatchArmUnreachable,
                 Some(guard_expr),
             );
+        } else if !env.unreachable {
+            env.clear_dead_branch(arm_body);
         }
     }
     work.push(Step::EnterExpr { id: arm_body, mode });

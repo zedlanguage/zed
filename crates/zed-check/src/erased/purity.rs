@@ -303,9 +303,10 @@ impl PurityScanner<'_> {
 pub(super) fn analyze_unit_purity(
     ast: &AstArena,
     top_decls: &[DeclId],
+    nested_types: &[DeclId],
     interner: &Interner,
 ) -> PuritySummary {
-    let meta = collect_top_meta(ast, top_decls);
+    let meta = collect_top_meta(ast, top_decls, nested_types);
     let mut scanner = PurityScanner {
         ast,
         interner,
@@ -337,7 +338,7 @@ pub(super) fn analyze_unit_purity(
 
     let mut stack = Vec::new();
     let mut kids = Vec::new();
-    for &raw_id in top_decls {
+    for &raw_id in top_decls.iter().chain(nested_types.iter()) {
         scan_top_decl(&mut scanner, raw_id, &mut stack, &mut kids);
     }
 

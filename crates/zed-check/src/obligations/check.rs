@@ -17,6 +17,7 @@ use super::deprecated::check_deprecated_uses;
 use super::model::{
     AlgebraicClaimKind, CheckBuildPolicy, ObligationsReport, SurfaceObligationKind,
 };
+use super::nested_walk::{push_decl_expr_roots, waiver_for};
 use super::surface_eval::{SurfaceEvalOutcome, check_algebraic_claim};
 use super::surface_poly::{check_exhaustive_expr, type_name};
 
@@ -39,8 +40,9 @@ pub fn check_unit_obligations(
         diagnostics: Vec::new(),
     };
 
-    for &decl_id in top_decls {
-        collect_decl_obligations(&mut col, decl_id);
+    let mut decl_work: Vec<DeclId> = top_decls.iter().rev().copied().collect();
+    while let Some(decl_id) = decl_work.pop() {
+        collect_decl_obligations(&mut col, decl_id, &mut decl_work);
     }
 
     let call_loc = check_call_locations(ast, top_decls, interner);
@@ -62,12 +64,8 @@ pub fn check_unit_obligations(
     )
 }
 
-fn collect_decl_obligations(col: &mut Collector<'_>, decl_id: DeclId) {
+fn collect_decl_obligations(col: &mut Collector<'_>, decl_id: DeclId, decl_work: &mut Vec<DeclId>) {
     let (annots, inner_id) = peel_annots(col.ast, decl_id);
-    let waiver_span = annots
-        .iter()
-        .find(|a| sym_str(col.interner, a.name) == "assume")
-        .map(|a| a.span);
 
     let (decl_name, params, ret_ty, body_expr, is_struct) = match col.ast.decl(inner_id) {
         Some(Decl::Function {
@@ -98,6 +96,15 @@ fn collect_decl_obligations(col: &mut Collector<'_>, decl_id: DeclId) {
             true,
         ),
         Some(Decl::Expr(e)) => ("expr".to_owned(), &[][..], None, Some(*e), false),
+        Some(Decl::Bind { value, .. }) => ("bind".to_owned(), &[][..], None, Some(*value), false),
+        Some(Decl::IndexedDef { name, value, .. }) => (
+            sym_str(col.interner, *name).to_owned(),
+            &[][..],
+            None,
+            Some(*value),
+            false,
+        ),
+        Some(Decl::Push { value, .. }) => ("push".to_owned(), &[][..], None, Some(*value), false),
         _ => return,
     };
 
@@ -107,14 +114,20 @@ fn collect_decl_obligations(col: &mut Collector<'_>, decl_id: DeclId) {
         ret_ty,
         body_expr,
         is_struct,
-        waiver_span,
+        annots: &annots,
     };
     for (idx, annot) in annots.iter().enumerate() {
         dispatch_decl_annot(col, annot, idx, &dctx);
     }
 
-    if let Some(body) = body_expr {
-        col.collect_nested_expr(&decl_name, body, params);
+    let mut roots = Vec::new();
+    push_decl_expr_roots(col.ast, inner_id, &mut roots);
+    let mut found_decls = Vec::new();
+    for root in roots {
+        col.collect_nested_expr(&decl_name, root, params, &mut found_decls);
+    }
+    for child_decl in found_decls.into_iter().rev() {
+        decl_work.push(child_decl);
     }
 }
 
@@ -124,10 +137,11 @@ struct DeclAnnotCtx<'a> {
     ret_ty: Option<TypeId>,
     body_expr: Option<ExprId>,
     is_struct: bool,
-    waiver_span: Option<Span>,
+    annots: &'a [Annot],
 }
 
 fn dispatch_law_annot(col: &mut Collector<'_>, annot: &Annot, idx: usize, ctx: &DeclAnnotCtx<'_>) {
+    let waiver = waiver_for(col.ast, col.interner, ctx.annots, "law");
     if let Some(eid) = annot.args.first().and_then(|a| a.value) {
         col.process_prop(
             format!("{}::law#{idx}", ctx.decl_name),
@@ -135,7 +149,7 @@ fn dispatch_law_annot(col: &mut Collector<'_>, annot: &Annot, idx: usize, ctx: &
             annot.span,
             eid,
             ctx.params,
-            ctx.waiver_span,
+            waiver,
         );
     } else if let Some(eid) = ctx.body_expr {
         if let Some(rt) = ctx.ret_ty
@@ -157,7 +171,7 @@ fn dispatch_law_annot(col: &mut Collector<'_>, annot: &Annot, idx: usize, ctx: &
             annot.span,
             eid,
             ctx.params,
-            ctx.waiver_span,
+            waiver,
         );
     }
 }
@@ -168,13 +182,14 @@ fn dispatch_decl_annot(col: &mut Collector<'_>, annot: &Annot, idx: usize, ctx: 
         "law" => dispatch_law_annot(col, annot, idx, ctx),
         "ensure" => {
             if let Some(eid) = annot.args.first().and_then(|a| a.value) {
+                let waiver = waiver_for(col.ast, col.interner, ctx.annots, "ensure");
                 col.process_prop(
                     format!("{}::ensure#{idx}", ctx.decl_name),
                     SurfaceObligationKind::Ensure,
                     annot.span,
                     eid,
                     ctx.params,
-                    ctx.waiver_span,
+                    waiver,
                 );
             }
         }
@@ -185,13 +200,14 @@ fn dispatch_decl_annot(col: &mut Collector<'_>, annot: &Annot, idx: usize, ctx: 
                 } else {
                     SurfaceObligationKind::LoopInvariant
                 };
+                let waiver = waiver_for(col.ast, col.interner, ctx.annots, "invariant");
                 col.process_prop(
                     format!("{}::invariant#{idx}", ctx.decl_name),
                     kind,
                     annot.span,
                     eid,
                     ctx.params,
-                    ctx.waiver_span,
+                    waiver,
                 );
             }
         }
@@ -199,12 +215,13 @@ fn dispatch_decl_annot(col: &mut Collector<'_>, annot: &Annot, idx: usize, ctx: 
             let outcome = ctx.body_expr.map_or(SurfaceEvalOutcome::Open, |b| {
                 check_exhaustive_expr(col.ast, b)
             });
+            let waiver = waiver_for(col.ast, col.interner, ctx.annots, "exhaustive");
             col.record_outcome(
                 format!("{}::exhaustive#{idx}", ctx.decl_name),
                 SurfaceObligationKind::Exhaustive,
                 annot.span,
                 ctx.body_expr,
-                ctx.waiver_span,
+                waiver,
                 outcome,
             );
         }
@@ -230,12 +247,13 @@ fn dispatch_algebraic_annot(
         _ => AlgebraicClaimKind::Idempotent,
     };
     let outcome = check_algebraic_claim(claim, col.ast, ctx.params, ctx.ret_ty, body, col.interner);
+    let waiver = waiver_for(col.ast, col.interner, ctx.annots, aname);
     col.record_outcome(
         format!("{}::@{aname}", ctx.decl_name),
         SurfaceObligationKind::AlgebraicClaim(claim),
         span,
         Some(body),
-        ctx.waiver_span,
+        waiver,
         outcome,
     );
 }

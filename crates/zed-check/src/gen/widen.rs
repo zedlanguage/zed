@@ -2,12 +2,15 @@
 //! self-referencing `IndexedDef` families, plus iterative piecewise morphism
 //! domain merge (`design/03-04 §4.1–§4.2`, `design/04-01 §3.2`).
 
+#![forbid(unsafe_code)]
+
 use zed_domains::Interval;
 use zed_intern::SymId;
 use zed_num::Int;
 use zed_resolve::DefId;
 use zed_syntax::ast::{
-    BindTarget, Decl, Expr, ExprId, GenVarUpdate, GenVarUpdateKind, IndexKey, RangeKind, Stmt,
+    AstArena, BindTarget, Decl, DeclId, Expr, ExprId, GenVarUpdate, GenVarUpdateKind, IndexKey,
+    RangeKind, Stmt,
 };
 use zed_types::{
     Carrier, CarrierMask, TypeArena, TypeId, TypeNode, extract_atoms, is_subtype,
@@ -23,8 +26,9 @@ use crate::gen_check::state::{FamilyTypeInfo, GenUndo, LoopBodyState};
 use crate::infer::CheckInputs;
 
 /// Monotone carrier widening (`prev <: out && next <: out`, `<= 3` rounds):
-/// Round `0` joins `prev | next` with scalar-singleton lifting; Round `1` widens
-/// numeric intervals and lifts compound carriers; Round `>= 2` returns `any`.
+/// Rounds `0..=1` join `prev | next` structurally with scalar-singleton lifting
+/// (preserving container element types across multi-step branch discovery);
+/// Round `2` lifts compound carriers; Round `>= 3` returns `any`.
 pub(crate) fn widen_gen_carrier(
     arena: &mut TypeArena,
     prev: TypeId,
@@ -37,10 +41,10 @@ pub(crate) fn widen_gen_carrier(
     if is_subtype(arena, next, prev).unwrap_or(false) {
         return prev;
     }
-    if round == 0 {
+    if round <= 1 {
         return join_compound_round0(arena, prev, next);
     }
-    if round >= 2 {
+    if round >= 3 {
         return arena.any;
     }
 
@@ -49,7 +53,8 @@ pub(crate) fn widen_gen_carrier(
     let pure_p = without_atoms(arena, prev);
     let pure_n = without_atoms(arena, next);
 
-    let widened_pure = widen_pure_step_one(arena, pure_p, pure_n);
+    let widened_pure =
+        carrier_mask_top(arena, arena.carriers(pure_p).union(arena.carriers(pure_n)));
     let widened_atoms = widen_atom_step_one(arena, atoms_p, atoms_n);
     arena.union([widened_pure, widened_atoms])
 }
@@ -118,11 +123,6 @@ fn join_pair_round0(arena: &mut TypeArena, prev: TypeId, next: TypeId) -> TypeId
     leaf
 }
 
-fn widen_pure_step_one(arena: &mut TypeArena, prev: TypeId, next: TypeId) -> TypeId {
-    let mask = arena.carriers(prev).union(arena.carriers(next));
-    carrier_mask_top(arena, mask)
-}
-
 fn widen_atom_step_one(arena: &mut TypeArena, prev: TypeId, next: TypeId) -> TypeId {
     if prev == arena.never {
         return next;
@@ -130,11 +130,10 @@ fn widen_atom_step_one(arena: &mut TypeArena, prev: TypeId, next: TypeId) -> Typ
     if next == arena.never || is_subtype(arena, next, prev).unwrap_or(false) {
         return prev;
     }
-    let mut parts = Vec::new();
-    let mut stack = vec![prev, next];
+    let (mut parts, mut stack) = (Vec::new(), vec![prev, next]);
     while let Some(id) = stack.pop() {
         match arena.get(id).cloned() {
-            Some(TypeNode::Union(items)) => stack.extend(items.iter().copied()),
+            Some(TypeNode::Union(items)) => stack.extend(items),
             Some(TypeNode::Atom(sym)) => parts.push(arena.atom(sym)),
             Some(TypeNode::AtomPayload { tag, .. }) => parts.push(arena.atom_any_payload(tag)),
             Some(TypeNode::Never) | None => {}
@@ -148,9 +147,9 @@ fn carrier_mask_top(arena: &mut TypeArena, mask: CarrierMask) -> TypeId {
     if mask.is_empty() {
         return arena.never;
     }
-    let mut parts = Vec::new();
-    for carrier in mask.iter() {
-        let ty = match carrier {
+    let parts: Vec<TypeId> = mask
+        .iter()
+        .map(|carrier| match carrier {
             Carrier::Unit => arena.unit,
             Carrier::Bool => arena.bool_ty,
             Carrier::Int => arena.int_ty,
@@ -167,19 +166,15 @@ fn carrier_mask_top(arena: &mut TypeArena, mask: CarrierMask) -> TypeId {
             Carrier::Map => arena.morphism(arena.any, arena.any, true),
             Carrier::Range => arena.range(arena.any),
             Carrier::Tuple | Carrier::Fn | Carrier::Atom => arena.any,
-        };
-        parts.push(ty);
-    }
+        })
+        .collect();
     arena.union(parts)
 }
 
 /// Iteratively merges two disjoint piecewise morphism types `a ⊎ b` along their
-/// shared nested `Morphism` axis spine (`(L_1 | L_2) .. (U_1 | U_2) -> (V_1 | V_2)`,
-/// `finite = f_1 && f_2`; `design/04-01 §3.2`).
+/// shared nested `Morphism` axis spine (`design/04-01 §3.2`).
 pub(crate) fn join_piecewise_morphism(arena: &mut TypeArena, lhs: TypeId, rhs: TypeId) -> TypeId {
-    let mut spine: Vec<(TypeId, TypeId, bool, TypeId, TypeId, bool)> = Vec::new();
-    let mut cur_l = lhs;
-    let mut cur_r = rhs;
+    let (mut spine, mut cur_l, mut cur_r) = (Vec::new(), lhs, rhs);
     while let (
         Some(TypeNode::Morphism {
             guarantee: g1,
@@ -199,28 +194,44 @@ pub(crate) fn join_piecewise_morphism(arena: &mut TypeArena, lhs: TypeId, rhs: T
         cur_l = v1;
         cur_r = v2;
     }
-    let mut acc = arena.union([cur_l, cur_r]);
+    let mut acc = join_morphism_leaf(arena, cur_l, cur_r);
     while let Some((g1, p1, f1, g2, p2, f2)) = spine.pop() {
-        let g = arena.union([g1, g2]);
-        let p = arena.union([p1, p2]);
+        let (g, p) = (arena.union([g1, g2]), arena.union([p1, p2]));
         acc = arena.bounded_morphism(g, p, acc, f1 && f2);
     }
     acc
 }
 
-/// Synthesizes the exact nested `(guarantee .. permission) -> val` morphism
-/// and outer key domain type for an `IndexedDef` over `keys` (`design/04-01 §3.2`).
+fn join_morphism_leaf(arena: &mut TypeArena, lhs: TypeId, rhs: TypeId) -> TypeId {
+    let (mut elems, mut stack) = (Vec::new(), vec![lhs, rhs]);
+    while let Some(ty) = stack.pop() {
+        match (ty == arena.never, arena.get(ty).cloned()) {
+            (true, _) => {}
+            (_, Some(TypeNode::Union(items))) => stack.extend(items),
+            (_, Some(TypeNode::Array { elem, .. })) => elems.push(elem),
+            _ => return arena.union([lhs, rhs]),
+        }
+    }
+    if elems.is_empty() {
+        arena.never
+    } else {
+        let e = arena.union(elems);
+        arena.array(e)
+    }
+}
+
+/// Synthesizes nested `(guarantee .. permission) -> val` morphism for `IndexedDef`.
 pub(crate) fn synthesize_indexed_morphism(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     keys: &[IndexKey],
     val_ty: TypeId,
 ) -> (TypeId, TypeId) {
-    let mut axes: Vec<(TypeId, TypeId, bool)> = Vec::with_capacity(keys.len());
-    for &key in keys {
-        axes.push(classify_indexed_axis(env, inputs, key));
-    }
-    let outer_key_ty = if axes[0].0 != env.arena.never {
+    let axes: Vec<(TypeId, TypeId, bool)> = keys
+        .iter()
+        .map(|&k| classify_indexed_axis(env, inputs, k))
+        .collect();
+    let outer = if axes[0].0 != env.arena.never {
         axes[0].0
     } else {
         axes[0].1
@@ -229,7 +240,7 @@ pub(crate) fn synthesize_indexed_morphism(
     for &(guar, perm, fin) in axes.iter().rev() {
         cur = env.arena.bounded_morphism(guar, perm, cur, fin);
     }
-    (outer_key_ty, cur)
+    (outer, cur)
 }
 
 fn classify_indexed_axis(
@@ -238,22 +249,22 @@ fn classify_indexed_axis(
     key: IndexKey,
 ) -> (TypeId, TypeId, bool) {
     if let Some((lo, hi)) = extract_index_key_const_interval(inputs.ast, inputs.interner, key) {
-        if lo <= hi {
-            let dom = env.arena.int_interval(Interval::from_i64(lo, hi));
-            return (dom, dom, true);
-        }
-        return (env.arena.never, env.arena.never, true);
+        let dom = if lo <= hi {
+            env.arena.int_interval(Interval::from_i64(lo, hi))
+        } else {
+            env.arena.never
+        };
+        return (dom, dom, true);
     }
     let expr_id = match key {
         IndexKey::Bound { iter, .. } => iter,
         IndexKey::Expr { expr, .. } => expr,
     };
     if let Some(Expr::Range { start, kind, .. }) = inputs.ast.expr(expr_id) {
-        let perm = if let Some(lo) = extract_const_i64(inputs.ast, inputs.interner, *start) {
-            env.arena.int_interval(Interval::at_least(Int::from(lo)))
-        } else {
-            env.arena.int_ty
-        };
+        let perm = extract_const_i64(inputs.ast, inputs.interner, *start)
+            .map_or(env.arena.int_ty, |lo| {
+                env.arena.int_interval(Interval::at_least(Int::from(lo)))
+            });
         return (env.arena.never, perm, *kind != RangeKind::Open);
     }
     (env.arena.never, env.arena.int_ty, false)
@@ -315,6 +326,28 @@ pub(crate) fn publish_family_morphism(
     cur_morph
 }
 
+fn peel_annot_decl(ast: &AstArena, mut cur: DeclId) -> DeclId {
+    while let Some(Decl::Annotated { decl, .. }) = ast.decl(cur) {
+        cur = *decl;
+    }
+    cur
+}
+
+fn bind_update_source(
+    env: &TypeEnv,
+    targets: &[BindTarget],
+    value: ExprId,
+    sym: SymId,
+) -> Option<(Option<ExprId>, TypeId, usize, usize)> {
+    let idx = targets
+        .iter()
+        .position(|t| *t == BindTarget::Name(sym))
+        .unwrap_or(0);
+    env.expr_types
+        .get(value.0)
+        .map(|&ty| (Some(value), ty, targets.len(), idx))
+}
+
 pub(crate) fn resolve_gen_update_source(
     env: &TypeEnv,
     inputs: &CheckInputs<'_>,
@@ -322,41 +355,19 @@ pub(crate) fn resolve_gen_update_source(
 ) -> Option<(Option<ExprId>, TypeId, usize, usize)> {
     let sid = upd.stmt?;
     match inputs.ast.stmt(sid)? {
-        Stmt::Bind { targets, value, .. } => {
-            let idx = targets
-                .iter()
-                .position(|t| *t == BindTarget::Name(upd.sym))
-                .unwrap_or(0);
-            env.expr_types
-                .get(value.0)
-                .map(|&ty| (Some(*value), ty, targets.len(), idx))
-        }
+        Stmt::Bind { targets, value, .. } => bind_update_source(env, targets, *value, upd.sym),
         Stmt::Push { target, value } if target.keys.is_empty() => env
             .expr_types
             .get(value.0)
             .map(|&ty| (Some(*value), ty, 1, 0)),
-        Stmt::Decl(did) => {
-            let mut cur = *did;
-            while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(cur) {
-                cur = *decl;
-            }
-            match inputs.ast.decl(cur)? {
-                Decl::Bind { targets, value, .. } => {
-                    let idx = targets
-                        .iter()
-                        .position(|t| *t == BindTarget::Name(upd.sym))
-                        .unwrap_or(0);
-                    env.expr_types
-                        .get(value.0)
-                        .map(|&ty| (Some(*value), ty, targets.len(), idx))
-                }
-                Decl::Push { target, value } if target.keys.is_empty() => env
-                    .expr_types
-                    .get(value.0)
-                    .map(|&ty| (Some(*value), ty, 1, 0)),
-                _ => None,
-            }
-        }
+        Stmt::Decl(did) => match inputs.ast.decl(peel_annot_decl(inputs.ast, *did))? {
+            Decl::Bind { targets, value, .. } => bind_update_source(env, targets, *value, upd.sym),
+            Decl::Push { target, value } if target.keys.is_empty() => env
+                .expr_types
+                .get(value.0)
+                .map(|&ty| (Some(*value), ty, 1, 0)),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -404,16 +415,11 @@ fn resolve_primed_bind_or_indexed_type(
             .indexed_defs
             .get(&IndexedDefKey::Stmt(sid))
             .map(|p| p.morphism_ty),
-        Stmt::Decl(did) => {
-            let mut cur = *did;
-            while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(cur) {
-                cur = *decl;
-            }
-            env.gen_plans
-                .indexed_defs
-                .get(&IndexedDefKey::Decl(cur))
-                .map(|p| p.morphism_ty)
-        }
+        Stmt::Decl(did) => env
+            .gen_plans
+            .indexed_defs
+            .get(&IndexedDefKey::Decl(peel_annot_decl(inputs.ast, *did)))
+            .map(|p| p.morphism_ty),
         _ => None,
     }
 }
@@ -427,11 +433,9 @@ fn resolve_keyed_push_type(
     let (keys, val_id) = match inputs.ast.stmt(sid)? {
         Stmt::Push { target, value } => (&target.keys, *value),
         Stmt::Decl(did) => {
-            let mut cur = *did;
-            while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(cur) {
-                cur = *decl;
-            }
-            let Decl::Push { target, value } = inputs.ast.decl(cur)? else {
+            let Decl::Push { target, value } =
+                inputs.ast.decl(peel_annot_decl(inputs.ast, *did))?
+            else {
                 return None;
             };
             (&target.keys, *value)

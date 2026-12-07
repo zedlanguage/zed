@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use zed_hash::Digest;
 
-use crate::c_abi::{CTypeArena, LayoutCache, classify_call_abi, compute_call_abi_digest};
+use crate::c_abi::{CType, CTypeArena, LayoutCache, classify_call_abi, compute_call_abi_digest};
 
 use super::error::FfiCallError;
 pub use super::plan_digest::{
@@ -27,7 +27,7 @@ pub fn lower_foreign_call(
     cache: &mut LayoutCache,
     decl: &ForeignImportDecl,
 ) -> Result<ForeignCallLoweringPlan, FfiCallError> {
-    validate_import_decl(decl)?;
+    validate_import_decl(arena, decl)?;
     let abi = classify_call_abi(arena, cache, &decl.sig)?;
     let abi_digest = compute_call_abi_digest(arena, cache, decl.sig.ret, &abi)?;
 
@@ -43,11 +43,7 @@ pub fn lower_foreign_call(
     };
 
     let fp_reg = FpControlReg::for_target(abi.target);
-    let fp_isolation_reg = if decl.requires_fp_isolation && fp_reg != FpControlReg::CanonicalNone {
-        Some(fp_reg)
-    } else {
-        None
-    };
+    let fp_isolation_reg = (fp_reg != FpControlReg::CanonicalNone).then_some(fp_reg);
 
     let mut prologue = Vec::with_capacity(decl.param_marshaling.len() + 1);
     let mut epilogue = Vec::with_capacity(decl.param_marshaling.len() + 3);
@@ -80,7 +76,7 @@ pub fn lower_foreign_call(
     Ok(plan)
 }
 
-fn validate_import_decl(decl: &ForeignImportDecl) -> Result<(), FfiCallError> {
+fn validate_import_decl(arena: &CTypeArena, decl: &ForeignImportDecl) -> Result<(), FfiCallError> {
     if !is_valid_c_ident(&decl.library, true) {
         return Err(FfiCallError::InvalidIdentifier {
             field: "library",
@@ -109,7 +105,12 @@ fn validate_import_decl(decl: &ForeignImportDecl) -> Result<(), FfiCallError> {
             got: decl.param_marshaling.len(),
         });
     }
-    let mut crosses_handle = decl.return_marshaling.involves_handle();
+    let mut crosses_handle = decl.return_marshaling.involves_handle()
+        || decl
+            .sig
+            .params
+            .iter()
+            .any(|&pid| matches!(arena.get(pid), Some(CType::FnPtr(_))));
     for (idx, pm) in decl.param_marshaling.iter().enumerate() {
         if pm.involves_handle() {
             crosses_handle = true;

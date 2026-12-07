@@ -23,8 +23,8 @@ use zed_check::order_facet::{
     check_order_without, check_typed_unit_order_cap,
 };
 use zed_check::taint::{
-    E_TAINT_PARAM_VIOLATION, TaintConfig, TaintLabelId, TaintLattice, TaintTable,
-    TaintViolationKind, analyze_unit_taint_with_config, check_typed_unit_taint,
+    E_TAINT_INVALID_FACET, E_TAINT_PARAM_VIOLATION, TaintConfig, TaintLabelId, TaintLattice,
+    TaintTable, TaintViolationKind, analyze_unit_taint_with_config, check_typed_unit_taint,
 };
 use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_intern::Interner;
@@ -111,6 +111,7 @@ fn violation_pairs(table: &TaintTable, src: &str) -> Vec<(&'static str, String)>
             }
             TaintViolationKind::Return { fn_name } => out.push(("return", fn_name.clone())),
             TaintViolationKind::NonRemovableWithout => out.push(("without", String::new())),
+            TaintViolationKind::InvalidFacet => out.push(("invalid_facet", String::new())),
         }
     }
     out
@@ -340,13 +341,17 @@ fn taint_param_sink_demands_rest_binders_block_decls_and_surface_forms() -> Test
 }
 
 #[test]
-fn taint_wide_params_and_full_lattice_fall_back_without_panicking() -> TestRes {
-    // 65 parameters: slot 64 exceeds the `u64` parameter masks and stays untracked.
+fn taint_wide_params_and_full_lattice_fail_closed() -> TestRes {
+    // 65 parameters: slot 64 saturates bit 63 so wide callables fail closed without dropping taint.
     let mut params = String::new();
     let mut args = String::new();
     for i in 0..65 {
         let _ = write!(params, "p{i}: Utf8String, ");
-        let _ = write!(args, "u, ");
+        if i == 0 || i == 64 {
+            let _ = write!(args, "u, ");
+        } else {
+            let _ = write!(args, "\"clean\", ");
+        }
     }
     let src = format!(
         "wide({params}) -> Utf8String = sqlQuery(p0) ++ sqlQuery(p64);\n\
@@ -364,12 +369,15 @@ fn taint_wide_params_and_full_lattice_fall_back_without_panicking() -> TestRes {
         table
             .def_summary(def_by_name(&bundle, "wide")?)
             .param_sink_mask,
-        1
+        1 | (1u64 << 63)
     );
     let pairs = violation_pairs(&table, &src);
-    assert_eq!(pairs, vec![("param", "wide".to_owned())]);
+    assert_eq!(
+        pairs,
+        vec![("param", "wide".to_owned()), ("param", "wide".to_owned())]
+    );
 
-    // A saturated lattice refuses further labels (including `#secret`) gracefully.
+    // A saturated lattice fails closed to TOP taint and emits `E_TAINT_INVALID_FACET`.
     let mut lat = TaintLattice::standard();
     let mut i = 0usize;
     while lat.register_label(&format!("fill{i}")).is_ok() {
@@ -382,8 +390,19 @@ fn taint_wide_params_and_full_lattice_fall_back_without_panicking() -> TestRes {
     let b2 = check_src(src2);
     let t2 = run_taint(&b2, &cfg, true);
     for name in ["sec_ann", "sec_ty", "sec_expr"] {
-        assert!(t2.def_is_clean(def_by_name(&b2, name)?), "{name}");
+        assert!(
+            !t2.def_is_clean(def_by_name(&b2, name)?),
+            "{name} must fail closed to TOP taint on saturated lattice"
+        );
     }
+    assert!(
+        t2.diags
+            .as_slice()
+            .iter()
+            .any(|d| d.code.as_str() == E_TAINT_INVALID_FACET),
+        "saturated lattice must emit E_TAINT_INVALID_FACET: {:?}",
+        t2.diags.as_slice()
+    );
     Ok(())
 }
 

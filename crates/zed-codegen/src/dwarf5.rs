@@ -2,10 +2,14 @@
 //! `.debug_line`, `.debug_str`, `.debug_line_str`) and programmatic ELF/DWARF5
 //! line-table inspection (`R1-08b` `dwarf5`).
 
+pub(crate) mod frame;
+
+use cranelift_codegen::isa::unwind::systemv::UnwindInfo as SysVUnwindInfo;
+use cranelift_module::FuncId as ClifFuncId;
 use cranelift_object::ObjectProduct;
 use gimli::write::{
-    Address, AttributeValue, DwarfUnit, EndianVec, FileId as DwarfFileId, LineProgram, LineString,
-    Sections, Writer,
+    Address, AttributeValue, CommonInformationEntry, DwarfUnit, EndianVec, FileId as DwarfFileId,
+    FrameTable, LineProgram, LineString, Sections, Writer,
 };
 use gimli::{Encoding, Format, LineEncoding, LittleEndian, SectionId as GimliSection};
 use object::SectionKind;
@@ -156,6 +160,28 @@ pub fn emit_dwarf5_sections(
     comp_dir: &str,
     module_name: &str,
 ) -> Result<DwarfSummary, CodegenError> {
+    emit_dwarf5_sections_with_cfi(
+        product,
+        funcs,
+        sources,
+        comp_dir,
+        module_name,
+        None,
+        &FastHashMap::default(),
+    )
+}
+
+/// Emits DWARF5 debug sections plus optional `.debug_frame` Call Frame
+/// Information from `cie` and per-function System V unwind records.
+pub fn emit_dwarf5_sections_with_cfi(
+    product: &mut ObjectProduct,
+    funcs: &[FuncDebugInfo],
+    sources: Option<&SourceMap>,
+    comp_dir: &str,
+    module_name: &str,
+    cie: Option<CommonInformationEntry>,
+    unwinds: &FastHashMap<ClifFuncId, SysVUnwindInfo>,
+) -> Result<DwarfSummary, CodegenError> {
     let encoding = Encoding {
         format: Format::Dwarf32,
         version: 5,
@@ -173,6 +199,7 @@ pub fn emit_dwarf5_sections(
         register_dwarf_files(&mut dwarf, encoding, sources, &file_clean);
 
     let mut sym_table: Vec<SymbolId> = Vec::with_capacity(funcs.len());
+    let mut frame_entries: Vec<(ClifFuncId, usize)> = Vec::with_capacity(funcs.len());
     let mut summary = DwarfSummary {
         functions: 0,
         line_rows: 0,
@@ -185,6 +212,7 @@ pub fn emit_dwarf5_sections(
         }
         let sym_idx = sym_table.len();
         sym_table.push(product.function_symbol(fdbg.clif_id));
+        frame_entries.push((fdbg.clif_id, sym_idx));
         emit_subprogram_and_lines(
             &mut dwarf,
             root,
@@ -197,7 +225,8 @@ pub fn emit_dwarf5_sections(
         );
     }
 
-    write_sections_to_object(product, &mut dwarf, &sym_table)?;
+    let frames = frame::build_frame_table(cie, &frame_entries, unwinds);
+    write_sections_to_object(product, &mut dwarf, frames.as_ref(), &sym_table)?;
     Ok(summary)
 }
 
@@ -281,6 +310,10 @@ fn emit_subprogram_and_lines(
         gimli::DW_AT_high_pc,
         AttributeValue::Udata(u64::from(fdbg.code_size)),
     );
+    sub.set(
+        gimli::DW_AT_frame_base,
+        AttributeValue::Exprloc(frame::frame_base_cfa_expr()),
+    );
     if let Some((dfid, line, _)) = resolve_span(fdbg.span, sources, file_map) {
         sub.set(
             gimli::DW_AT_decl_file,
@@ -347,10 +380,15 @@ fn resolve_span(
 fn write_sections_to_object(
     product: &mut ObjectProduct,
     dwarf: &mut DwarfUnit,
+    frames: Option<&FrameTable>,
     sym_table: &[SymbolId],
 ) -> Result<(), CodegenError> {
     let mut sections = Sections::new(ElfDwarfWriter::new());
     dwarf.write(&mut sections).map_err(dwarf_err)?;
+    if let Some(ft) = frames {
+        ft.write_debug_frame(&mut sections.debug_frame)
+            .map_err(dwarf_err)?;
+    }
 
     let mut sec_syms: FastHashMap<GimliSection, SymbolId> = FastHashMap::default();
     let mut pending: Vec<(object::write::SectionId, Vec<DwarfReloc>)> = Vec::new();

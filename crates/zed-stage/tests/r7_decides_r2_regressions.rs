@@ -30,7 +30,9 @@ use zed_stage::decides::{
 };
 use zed_stage::{StageLimits, compile_unit_interleaved};
 use zed_types::TypeArena;
-use zed_verify::{BinOp, Grade, LawContext, ProofExpr, ProofVal, UnOp, expr_digest};
+use zed_verify::{
+    BinOp, Grade, LawContext, ProofExpr, ProofKernel, ProofTerm, ProofVal, UnOp, expr_digest,
+};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -81,7 +83,17 @@ fn reg_soundness(
             vec![ProofExpr::var(f_var), ProofExpr::var(env_var)],
         ),
     );
-    let law_id = ctx.register_axiom(vec![f_var, env_var], prop)?;
+    let ax_id = ctx.register_axiom(vec![f_var, env_var], prop.clone())?;
+    let thm = ProofKernel::verify(
+        ctx,
+        &prop,
+        &ProofTerm::Use {
+            rule: ax_id,
+            args: vec![ProofExpr::var(f_var), ProofExpr::var(env_var)],
+        },
+    )?;
+    assert_eq!(thm.grade(), Grade::Proved);
+    let law_id = ctx.register_theorem(vec![f_var, env_var], &thm)?;
     Ok(SoundnessLawSpec {
         law_id,
         decide_sym,

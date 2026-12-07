@@ -1,0 +1,61 @@
+// Verified wire-frame installation into `DistWorkerState`
+// (`zed/backend/dist_exec/session_verify.zed`, `design/05-04 §4.4`):
+// Joins `closure_ship.zed`, `verify_pipe.zed`, and `dist_exec.zed` so every
+// cached closure on a worker has passed BLAKE3 framing, target/ABI contract
+// matching against the worker's own profile (never trusting sender hints),
+// and the full 5-check ZIR/RC/TraceOrder/capability/secrecy verifier.
+
+dist_worker_install_frame(
+    w: DistWorkerState,
+    frame: [int],
+) -> (DistWorkerState, VerifiedClosure) | VerifyClosureError | #contractMismatch =
+    match ship_verify_frame_hash(frame) {
+        #corruptClosure -> #corruptClosure,
+        #hashMismatch -> #hashMismatch,
+        #ok -> match ship_decode_closure_frame(frame) {
+            #corruptClosure -> #corruptClosure,
+            dec -> if dec.target_hint != w.target_profile_id || dec.abi_hash != w.rt_abi_hash {
+                #contractMismatch
+            } else {
+                local actual = dist_blake3_u8(dec.payload_bytes);
+                match verify_decoded_closure(
+                    actual,
+                    dec.claimed_hash,
+                    dec.payload_bytes.len,
+                    dec.grant_mask,
+                    w.allowed_caps,
+                    dec.is_cryptosafe,
+                    dec.has_secret,
+                    w.target_profile_id,
+                    dec.result_node,
+                    dec.node_ops,
+                    dec.node_reprs,
+                    dec.node_in0,
+                    dec.node_in1,
+                    dec.cert_kind,
+                    dec.cert_words,
+                ) {
+                    #hashMismatch -> #hashMismatch,
+                    #corruptClosure -> #corruptClosure,
+                    #invalidZirOrRc -> #invalidZirOrRc,
+                    #invalidTraceOrder -> #invalidTraceOrder,
+                    #grantEscalationDenied -> #grantEscalationDenied,
+                    #secretExportDenied -> #secretExportDenied,
+                    vc -> {
+                        local key = ship_closure_key(dec.claimed_hash);
+                        local plen = dec.payload_bytes.len;
+                        local already = match w.cached_sizes.get(key) {
+                            #notFound -> false,
+                            _ -> true,
+                        };
+                        local next_w = w with {
+                            cached_sizes = w.cached_sizes.set(key, plen),
+                            cached_count = if already { w.cached_count } else { w.cached_count + 1 },
+                            total_bytes_received = w.total_bytes_received + plen,
+                        };
+                        (next_w, vc)
+                    },
+                }
+            },
+        },
+    };

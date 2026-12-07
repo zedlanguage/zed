@@ -27,7 +27,10 @@ use zed_stage::{
     CompileDag, CompileNodeKind, CycleWitness, EdgeKind, StageLimits, compile_unit_interleaved,
 };
 use zed_types::TypeArena;
-use zed_verify::{BinOp, LawContext, LawId, ProofExpr, ProofVal, ReflectProc, expr_digest};
+use zed_verify::{
+    BinOp, Grade, LawContext, LawId, ProofExpr, ProofKernel, ProofTerm, ProofVal, ReflectProc,
+    expr_digest,
+};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -69,10 +72,22 @@ fn reg_sound(
             vec![ProofExpr::var(f_var), ProofExpr::var(env_var)],
         ),
     );
-    let law_id = ctx.register_axiom(vec![f_var, env_var], prop)?;
-    if let Some(p) = proc {
-        ctx.bind_reflect_proc(law_id, p)?;
-    }
+    let ax_id = ctx.register_axiom(vec![f_var, env_var], prop.clone())?;
+    let law_id = if let Some(p) = proc {
+        ctx.bind_reflect_proc(ax_id, p)?;
+        ax_id
+    } else {
+        let thm = ProofKernel::verify(
+            ctx,
+            &prop,
+            &ProofTerm::Use {
+                rule: ax_id,
+                args: vec![ProofExpr::var(f_var), ProofExpr::var(env_var)],
+            },
+        )?;
+        assert_eq!(thm.grade(), Grade::Proved);
+        ctx.register_theorem(vec![f_var, env_var], &thm)?
+    };
     Ok(SoundnessLawSpec {
         law_id,
         decide_sym,
@@ -526,7 +541,17 @@ fn kernel_exec_monoid_phase_and_registry_error_edges() -> TestRes {
             ProofExpr::call(name_sym, vec![ProofExpr::var(f_var)]),
             ProofExpr::call(ev_sym, vec![ProofExpr::var(f_var), ProofExpr::var(env_var)]),
         );
-        let law_id = law_ctx.register_axiom(vec![f_var, env_var], prop)?;
+        let ax_id = law_ctx.register_axiom(vec![f_var, env_var], prop.clone())?;
+        let thm = ProofKernel::verify(
+            law_ctx,
+            &prop,
+            &ProofTerm::Use {
+                rule: ax_id,
+                args: vec![ProofExpr::var(f_var), ProofExpr::var(env_var)],
+            },
+        )?;
+        assert_eq!(thm.grade(), Grade::Proved);
+        let law_id = law_ctx.register_theorem(vec![f_var, env_var], &thm)?;
         let sound = SoundnessLawSpec {
             law_id,
             decide_sym: name_sym,

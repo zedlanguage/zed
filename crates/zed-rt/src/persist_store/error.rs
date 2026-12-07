@@ -98,6 +98,14 @@ pub enum PersistError {
         /// OS or mock fault error text.
         detail: String,
     },
+    /// Store entered a fail-closed poisoned state after a durable write failure; reopen required.
+    #[error("store poisoned after durable-write failure in `{op}`; reopen required: {detail}")]
+    Poisoned {
+        /// Durable write operation that failed and poisoned the store.
+        op: String,
+        /// Underlying failure detail recorded when the store was poisoned.
+        detail: String,
+    },
     /// Resource finalizer registry error during transaction lifecycle management.
     #[error("resource finalizer error: {0}")]
     ResourceRegistry(#[from] ResourceError),
@@ -114,7 +122,7 @@ impl PersistError {
             | Self::CorruptPage { .. }
             | Self::CorruptWalFrame { .. }
             | Self::TruncatedWalFrame { .. } => Word::atom(builtin_atom::IO_DEVICE_ERROR),
-            Self::Io { .. } => Word::atom(builtin_atom::IO_ERROR),
+            Self::Io { .. } | Self::Poisoned { .. } => Word::atom(builtin_atom::IO_ERROR),
             Self::InvalidSchema { .. }
             | Self::SchemaMismatch { .. }
             | Self::MigrationRejected { .. }

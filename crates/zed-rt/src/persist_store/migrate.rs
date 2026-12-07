@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::store_schema::{StoreColType, StoreRow, StoreValue};
+use crate::store_schema::{StoreRow, StoreValue};
 
 use super::error::PersistError;
 use super::migrate_checks::{
@@ -200,8 +200,11 @@ fn transform_row(
     for (name, tcol) in target.schema().columns() {
         let key = name.as_str();
         if let Some(&(src_col, transform)) = idx.converts_by_to.get(key) {
-            let val = transform.apply(old_row.get(src_col))?;
-            new_row.set(name.clone(), val);
+            let src_val = old_row.get(src_col);
+            let val = transform.apply(src_val)?;
+            if src_val.is_some() || !val.is_null() || tcol.nullable || !tcol.has_default {
+                new_row.set(name.clone(), val);
+            }
             continue;
         }
         if let Some(&src_col) = idx.archive_sources.get(key) {
@@ -224,20 +227,7 @@ fn transform_row(
             new_row.set(name.clone(), existing.clone());
         } else if tcol.nullable {
             new_row.set(name.clone(), StoreValue::Null);
-        } else if tcol.has_default {
-            new_row.set(name.clone(), default_sentinel_for(tcol.col_type));
         }
     }
     Ok(new_row)
-}
-
-fn default_sentinel_for(ty: StoreColType) -> StoreValue {
-    match ty {
-        StoreColType::Bool => StoreValue::Bool(false),
-        StoreColType::Int | StoreColType::Int32 | StoreColType::Int64 => StoreValue::Int(0),
-        StoreColType::F64 => StoreValue::f64(0.0),
-        StoreColType::Utf8String { .. } => StoreValue::Utf8(String::new()),
-        StoreColType::Bytes { .. } => StoreValue::Bytes(Vec::new()),
-        StoreColType::Timestamp => StoreValue::Timestamp(0),
-    }
 }

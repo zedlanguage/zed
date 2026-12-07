@@ -41,6 +41,8 @@ impl TaintSet {
     pub const CLEAN: Self = Self(0);
     /// Prelude `#untrusted` element (`bit 0`).
     pub const UNTRUSTED: Self = Self(1u128 << 0);
+    /// Fail-closed top element covering every lattice label (used on capacity overflow).
+    pub const TOP: Self = Self(u128::MAX);
 
     /// Returns `true` iff this element is `#clean` (lattice bottom).
     #[must_use]
@@ -121,6 +123,7 @@ pub struct TaintLattice {
     names: Vec<String>,
     by_name: FastHashMap<String, TaintLabelId>,
     down_closure: Vec<u128>,
+    overflowed: bool,
 }
 
 impl Default for TaintLattice {
@@ -140,6 +143,25 @@ impl TaintLattice {
             names: vec!["clean".to_owned(), "untrusted".to_owned()],
             by_name,
             down_closure: vec![0, 1u128 << 0],
+            overflowed: false,
+        }
+    }
+
+    /// Returns `true` iff a label registration overflowed capacity or failed validation.
+    #[must_use]
+    pub const fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    /// Registers `raw_name` or fails closed to [`TaintSet::TOP`] while recording
+    /// [`TaintLattice::overflowed`] when the lattice is at capacity or the name is empty.
+    pub fn label_set_or_top(&mut self, raw_name: &str) -> TaintSet {
+        match self.register_label(raw_name) {
+            Ok(id) => self.singleton(id),
+            Err(_) => {
+                self.overflowed = true;
+                TaintSet::TOP
+            }
         }
     }
 
@@ -307,6 +329,9 @@ impl TaintLattice {
         h.write_u64(names.len() as u64);
         for name in names {
             h.write_str(name);
+        }
+        if self.overflowed && set == TaintSet::TOP {
+            h.write_str("<overflow>");
         }
     }
 

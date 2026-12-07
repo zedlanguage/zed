@@ -40,12 +40,13 @@ type TestRes = Result<(), Box<dyn Error>>;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const MODULE_PATHS: [&str; 5] = [
+const MODULE_PATHS: [&str; 6] = [
     "zed/backend/mlir_llvm/targets.zed",
     "zed/backend/mlir_llvm/layout_gpu.zed",
     "zed/backend/mlir_llvm/device_abi.zed",
     "zed/backend/mlir_llvm/pipeline.zed",
     "zed/backend/mlir_llvm.zed",
+    "zed/backend/mlir_llvm/llvm_text.zed",
 ];
 
 struct TempDirGuard(PathBuf);
@@ -501,6 +502,7 @@ fn r9_mlir_llvm_device_abi_and_dlpack_exact_rust_parity() -> TestRes {
 fn r9_mlir_llvm_pipeline_and_textual_ir_emission() -> TestRes {
     let pipe_src = read_zed_file("zed/backend/mlir_llvm/pipeline.zed")?;
     let mlir_src = read_zed_file("zed/backend/mlir_llvm.zed")?;
+    let llvm_src = read_zed_file("zed/backend/mlir_llvm/llvm_text.zed")?;
 
     // 1. Verify vendor-abstracted GPU `PipelineBackend` emits vendor-specific schedules & fails closed.
     for (tid, ring, want_substr) in [
@@ -576,7 +578,7 @@ fn r9_mlir_llvm_pipeline_and_textual_ir_emission() -> TestRes {
     let mlir_approx = eval_jit_surface(
         "r9_mlir_approx",
         &format!(
-            "{mlir_src}\nmain() -> Utf8String = mlir_emit_module_text(10, true, false, [2, 2, 7, 1, 15, 16, 17], [0, 0, 0, 0, 3, 4, 3], [0, 0, 1, 0, 0, 3, 4], [3, 4, 0, 5, 0, 0, 0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"E3\";\n"
+            "{mlir_src}\nmain() -> Utf8String = mlir_emit_module_text(10, true, false, [2, 2, 7, 1, 15, 16], [0, 0, 0, 0, 3, 4], [0, 0, 1, 0, 0, 3], [3, 4, 0, 5, 0, 0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"E3\";\n"
         ),
     )?;
     assert!(mlir_approx.contains("gpu.module @zed_gpu_mod"));
@@ -584,13 +586,28 @@ fn r9_mlir_llvm_pipeline_and_textual_ir_emission() -> TestRes {
     assert!(mlir_approx.contains("arith.index_cast"));
     assert!(mlir_approx.contains("memref.load"));
     assert!(mlir_approx.contains("memref.store"));
-    assert!(mlir_approx.contains("gpu.launch_func"));
-    assert!(mlir_approx.contains("nvgpu"));
+    assert!(mlir_approx.contains("nvptx64-nvidia-cuda"));
+
+    let mlir_gpu_launch_blocked = eval_jit_surface(
+        "r9_mlir_gpu_launch_blocked",
+        &format!(
+            "{mlir_src}\nmain() -> Utf8String = mlir_emit_module_text(10, true, false, [1, 1, 17], [0, 0, 0], [0, 0, 1], [1, 2, 0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"E3\";\n"
+        ),
+    )?;
+    assert_eq!(mlir_gpu_launch_blocked, "\"E3\"");
+
+    let mlir_metal_strict_blocked = eval_jit_surface(
+        "r9_mlir_metal_strict_blocked",
+        &format!(
+            "{mlir_src}\nmain() -> Utf8String = mlir_emit_module_text(12, false, false, [2, 2, 7, 14], [0, 0, 0, 0], [0, 0, 1, 0], [3, 4, 0, 0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"E3\";\n"
+        ),
+    )?;
+    assert_eq!(mlir_metal_strict_blocked, "\"E3\"");
 
     let mlir_metal_f64 = eval_jit_surface(
         "r9_mlir_metal_f64",
         &format!(
-            "{mlir_src}\nmain() -> Utf8String = mlir_emit_module_text(12, false, false, [2, 2, 7, 14], [0, 0, 0, 0], [0, 0, 1, 0], [3, 4, 0, 0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"E3\";\n"
+            "{mlir_src}\nmain() -> Utf8String = mlir_emit_module_text(12, true, false, [2, 2, 7, 14], [0, 0, 0, 0], [0, 0, 1, 0], [3, 4, 0, 0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"E3\";\n"
         ),
     )?;
     assert!(mlir_metal_f64.contains("@zed.ozaki2.add_f64"));
@@ -601,21 +618,21 @@ fn r9_mlir_llvm_pipeline_and_textual_ir_emission() -> TestRes {
     let llvm_ct = eval_jit_surface(
         "r9_llvm_ct",
         &format!(
-            "{mlir_src}\nmain() -> Utf8String = llvm_emit_module_text(2, false, true, [1, 1, 11, 12], [0, 0, 0, 2], [0, 0, 1, 0], [7, 9, 0, 0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"E3\";\n"
+            "{mlir_src}\n{llvm_src}\nmain() -> Utf8String = llvm_emit_module_text(2, false, true, [1, 1, 11, 12], [0, 0, 0, 2], [0, 0, 1, 0], [7, 9, 0, 0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"E3\";\n"
         ),
     )?;
     assert!(llvm_ct.contains("target triple ="));
     assert!(llvm_ct.contains("x86_64-unknown-linux-gnu"));
     assert!(llvm_ct.contains("define i64 @zed_entry"));
     assert!(llvm_ct.contains("ret i64 %t3"));
-    assert!(llvm_ct.contains("@zed.ct.select.spectre_guard"));
+    assert!(llvm_ct.contains("@zed.ct.select.spectre_guard(i64 %t0, i64 %t0, i64 %t1)"));
     assert!(llvm_ct.contains("@zed.ct.wipe.barrier"));
     assert!(!llvm_ct.contains("contract afn"));
 
     let llvm_strict_cpu = eval_jit_surface(
         "r9_llvm_strict_cpu",
         &format!(
-            "{mlir_src}\nmain() -> Utf8String = llvm_emit_module_text(2, false, false, [2, 2, 7, 8], [0, 0, 0, 2], [0, 0, 1, 1], [3, 4, 0, 0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"E3\";\n"
+            "{mlir_src}\n{llvm_src}\nmain() -> Utf8String = llvm_emit_module_text(2, false, false, [2, 2, 7, 8], [0, 0, 0, 2], [0, 0, 1, 1], [3, 4, 0, 0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"E3\";\n"
         ),
     )?;
     assert!(llvm_strict_cpu.contains("define double @zed_entry"));
@@ -626,7 +643,7 @@ fn r9_mlir_llvm_pipeline_and_textual_ir_emission() -> TestRes {
     let llvm_strict_gpu = eval_jit_surface(
         "r9_llvm_strict_gpu",
         &format!(
-            "{mlir_src}\nmain() -> Utf8String = llvm_emit_module_text(10, false, false, [2, 2, 7, 8], [0, 0, 0, 2], [0, 0, 1, 1], [3, 4, 0, 0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"E3\";\n"
+            "{mlir_src}\n{llvm_src}\nmain() -> Utf8String = llvm_emit_module_text(10, false, false, [2, 2, 7, 8], [0, 0, 0, 2], [0, 0, 1, 1], [3, 4, 0, 0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"E3\";\n"
         ),
     )?;
     assert!(llvm_strict_gpu.contains("nvptx64-nvidia-cuda"));

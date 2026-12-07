@@ -212,7 +212,7 @@ impl IsolatedWorker {
     ) -> Result<Vec<u8>, IsolateFailure> {
         if !self.alive {
             if let Some(r) = reg {
-                let _ = self.owned_handles.mark_all_lost(r, heap);
+                self.owned_handles.mark_all_lost(r, heap)?;
             }
             return Err(IsolateFailure::Lost {
                 reason: "isolated worker already terminated".to_owned(),
@@ -324,7 +324,8 @@ impl IsolatedWorker {
             Ok(payload) => Ok(payload),
             Err((err, fatal)) => {
                 if fatal {
-                    let _ = self.kill_reap_and_mark_lost(reg, heap);
+                    let (_, loss_res) = self.kill_reap_and_mark_lost(reg, heap);
+                    loss_res?;
                 }
                 Err(err)
             }
@@ -382,12 +383,13 @@ impl IsolatedWorker {
         &mut self,
         reg: Option<&mut FfiHandleRegistry>,
         heap: Option<&mut RtHeap>,
-    ) -> WaitTermination {
+    ) -> (WaitTermination, Result<usize, IsolateFailure>) {
         let term = self.kill_and_reap();
-        if let Some(r) = reg {
-            let _ = self.owned_handles.mark_all_lost(r, heap);
-        }
-        term
+        let loss_res = match reg {
+            Some(r) => self.owned_handles.mark_all_lost(r, heap),
+            None => Ok(0),
+        };
+        (term, loss_res)
     }
 
     fn reap_and_classify_failure(
@@ -396,11 +398,13 @@ impl IsolatedWorker {
         reg: Option<&mut FfiHandleRegistry>,
         heap: Option<&mut RtHeap>,
     ) -> IsolateFailure {
+        let (term, loss_res) = self.kill_reap_and_mark_lost(reg, heap);
+        if let Err(loss_err) = loss_res {
+            return loss_err;
+        }
         if matches!(transport_err, IsolateFailure::Timeout { .. }) {
-            let _ = self.kill_reap_and_mark_lost(reg, heap);
             return transport_err;
         }
-        let term = self.kill_reap_and_mark_lost(reg, heap);
         classify_termination(term, transport_err)
     }
 }

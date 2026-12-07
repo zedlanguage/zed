@@ -12,7 +12,9 @@ use crate::c_abi::{
     compute_type_abi_digest, solve_all_layouts,
 };
 
-use super::plan_wrapper::{classify_all_wrapper_abis, compute_manifest_digest};
+use super::plan_wrapper::{
+    classify_all_wrapper_abis, collect_nested_struct_checks, compute_manifest_digest,
+};
 
 use super::spec::{
     ExportFnSpec, ExportKind, ExportModuleSpec, ExportParamContract, ExportReturnMode,
@@ -109,6 +111,8 @@ pub struct BoundaryCheckStep {
     pub param_index: u32,
     /// Parameter identifier.
     pub param_name: String,
+    /// Nested field path inside a by-value struct parameter (empty for top-level params).
+    pub field_path: Vec<String>,
     /// Invariant enforced before entering compiled Zed code.
     pub kind: BoundaryCheckKind,
 }
@@ -203,7 +207,7 @@ pub fn plan_c_exports(
     let mut uses_dlpack = false;
 
     for (f, (w_entry, call_abi, call_digest)) in spec.functions.iter().zip(wrapper_abis) {
-        let boundary_checks = build_boundary_checks(f);
+        let boundary_checks = build_boundary_checks(arena, &spec.prefix, f);
         let needs_arena_return = matches!(f.ret_mode, ExportReturnMode::ContiguousDagArena);
         let needs_dlpack = f.kind == ExportKind::DlPack
             || matches!(f.ret_mode, ExportReturnMode::DlPackReadOnlyTensor { .. })
@@ -240,11 +244,21 @@ pub fn plan_c_exports(
     Ok((cache, manifest))
 }
 
-fn build_boundary_checks(f: &ExportFnSpec) -> Vec<BoundaryCheckStep> {
+fn build_boundary_checks(
+    arena: &CTypeArena,
+    prefix: &str,
+    f: &ExportFnSpec,
+) -> Vec<BoundaryCheckStep> {
+    let str_name = format!("{prefix}_str");
     let mut out = Vec::new();
     for (idx, p) in f.params.iter().enumerate() {
         let kind = match &p.contract {
-            ExportParamContract::ByValueScalarOrStruct => continue,
+            ExportParamContract::ByValueScalarOrStruct => {
+                collect_nested_struct_checks(
+                    arena, &str_name, idx as u32, &p.name, p.c_ty, &mut out,
+                );
+                continue;
+            }
             ExportParamContract::LentUtf8String => BoundaryCheckKind::Utf8AndTrailingNul,
             ExportParamContract::LentSlice => BoundaryCheckKind::NonNullIfNonEmpty,
             ExportParamContract::LentSet => BoundaryCheckKind::NonNullAndAscendingKeys,
@@ -266,6 +280,7 @@ fn build_boundary_checks(f: &ExportFnSpec) -> Vec<BoundaryCheckStep> {
         out.push(BoundaryCheckStep {
             param_index: idx as u32,
             param_name: p.name.clone(),
+            field_path: Vec::new(),
             kind,
         });
     }

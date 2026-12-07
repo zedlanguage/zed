@@ -15,7 +15,8 @@ use zed_span::{SourceMap, Span};
 use zed_zir::{ModuleRcPlan, ShareRoots, ShareStats, ZirModule};
 
 use crate::abi_map::{AtomTable, aot_run_sig, declare_rt_symbols, make_sig};
-use crate::dwarf5::{DwarfSummary, emit_dwarf5_sections};
+use crate::dwarf5::frame::UnwindObjectModule;
+use crate::dwarf5::{DwarfSummary, emit_dwarf5_sections_with_cfi};
 use crate::proof_opts::{OptStats, analyze_module_opts};
 use crate::ssa_entry::extract_compiled_debug;
 use crate::ssa_lower::{FuncDebugInfo, LowerOpts, lower_module_inner};
@@ -335,7 +336,7 @@ fn emit_module_object_inner(
     let isa = host_isa_pic(config.opt_level)?;
     let mut builder = ObjectBuilder::new(isa, config.module_name.clone(), default_libcall_names())?;
     builder.per_function_section(true);
-    let mut obj_mod = ObjectModule::new(builder);
+    let mut obj_mod = UnwindObjectModule::new(ObjectModule::new(builder), config.emit_dwarf);
     let rt = declare_rt_symbols(&mut obj_mod)?;
 
     let atoms_did = define_atoms_rodata(&mut obj_mod, config.atoms)?;
@@ -373,18 +374,15 @@ fn emit_module_object_inner(
         }
     }
 
-    let mut product = obj_mod.finish();
-    let debug_summary = if config.emit_dwarf {
-        emit_dwarf5_sections(
-            &mut product,
-            &lowered.debug_funcs,
-            sources,
-            &config.comp_dir,
-            &config.module_name,
-        )?
-    } else {
-        DwarfSummary::default()
-    };
+    let (mut product, cie, unwinds) = obj_mod.finish();
+    let debug_summary = emit_dwarf_if_enabled(
+        &mut product,
+        &lowered.debug_funcs,
+        sources,
+        config,
+        cie,
+        &unwinds,
+    )?;
 
     let bytes = product.emit().map_err(backend_err)?;
     Ok(AotObject {
@@ -395,8 +393,33 @@ fn emit_module_object_inner(
     })
 }
 
-fn define_atoms_rodata(
-    obj_mod: &mut ObjectModule,
+fn emit_dwarf_if_enabled(
+    product: &mut cranelift_object::ObjectProduct,
+    debug_funcs: &[crate::ssa_lower::FuncDebugInfo],
+    sources: Option<&SourceMap>,
+    config: &AotConfig,
+    cie: Option<gimli::write::CommonInformationEntry>,
+    unwinds: &zed_hash::FastHashMap<
+        cranelift_module::FuncId,
+        cranelift_codegen::isa::unwind::systemv::UnwindInfo,
+    >,
+) -> Result<DwarfSummary, CodegenError> {
+    if !config.emit_dwarf {
+        return Ok(DwarfSummary::default());
+    }
+    emit_dwarf5_sections_with_cfi(
+        product,
+        debug_funcs,
+        sources,
+        &config.comp_dir,
+        &config.module_name,
+        cie,
+        unwinds,
+    )
+}
+
+fn define_atoms_rodata<M: Module>(
+    obj_mod: &mut M,
     atoms: AtomTable,
 ) -> Result<cranelift_module::DataId, CodegenError> {
     let atoms_did = obj_mod.declare_data("zed_atoms_table", Linkage::Local, false, false)?;
@@ -407,12 +430,15 @@ fn define_atoms_rodata(
     Ok(atoms_did)
 }
 
-fn emit_main_shim(
-    obj_mod: &mut ObjectModule,
+fn emit_main_shim<M: Module>(
+    obj_mod: &mut M,
     entry_wrapper: cranelift_module::FuncId,
     entry_span: Span,
     config: &AotConfig,
 ) -> Result<Option<FuncDebugInfo>, CodegenError> {
+    if decode_port_caps(encode_port_caps(&config.port_caps)) != config.port_caps {
+        return Err(CodegenError::UnencodableCaps);
+    }
     let run_sig = aot_run_sig(obj_mod);
     let run_id = obj_mod.declare_function("zed_aot_run", Linkage::Import, &run_sig)?;
 

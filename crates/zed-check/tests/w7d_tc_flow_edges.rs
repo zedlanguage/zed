@@ -246,7 +246,7 @@ run_all(n: int) -> int = {
     type Pair = (int, int);
     struct LocalBox { x: int = 1 }
     sig: int -> int;
-    @note 1 + 2;
+    @log 1 + 2;
     @ensure(true);
     @ensure(x >= 0)
     @invariant(true)
@@ -262,7 +262,7 @@ run_all(n: int) -> int = {
 closure_captures_local_decls(outer: int) -> int = {
     local f: int -> int = (y: int) -> {
         local k = outer + y;
-        @note k + 1;
+        @log k + 1;
         helper(z: int = outer) -> int = k + z;
         type T = int;
         helper(1)
@@ -283,7 +283,7 @@ closure_captures_local_decls(outer: int) -> int = {
 fact_local(n: int) -> int = {
     local base = 1;
     local p, q = (2, 3);
-    @note base + p;
+    @log base + p;
     @ensure(true);
     type MyInt = int;
     add_outer(x: MyInt) -> int = x + base + p + q;
@@ -293,7 +293,7 @@ fact_local(n: int) -> int = {
 nested_closure(outer: int) -> int = {
     local f: int -> int = (y: int) -> {
         local k = outer + y;
-        @note k + 1;
+        @log k + 1;
         type T = int;
         helper(z: int = outer) -> int = k + z;
         helper(10)

@@ -91,46 +91,66 @@ fn child_env_for_test(write_paths: &mut Vec<String>) -> BTreeMap<String, String>
     env
 }
 
+fn dispatch_echo_arena(payload: &[u8]) -> WorkerDispatchResult {
+    let mut heap = RtHeap::new();
+    let decoded = match decode_dag_arena(&mut heap, payload, &FfiArenaLimits::DEFAULT) {
+        Ok(w) => w,
+        Err(err) => return WorkerDispatchResult::Fault(format!("decode: {err}")),
+    };
+    let dec_ref = match decoded.as_ref(&heap) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = heap.release(decoded);
+            return WorkerDispatchResult::Fault(format!("ref: {err}"));
+        }
+    };
+    let encoded = match encode_dag_arena(&heap, dec_ref, &FfiArenaLimits::DEFAULT) {
+        Ok(buf) => buf,
+        Err(err) => {
+            let _ = heap.release(decoded);
+            return WorkerDispatchResult::Fault(format!("encode: {err}"));
+        }
+    };
+    let _ = heap.release(decoded);
+    if heap.live_objects() != 0 {
+        return WorkerDispatchResult::Fault("child heap leak".to_owned());
+    }
+    WorkerDispatchResult::Ok(encoded.into_bytes())
+}
+
+fn dispatch_sandbox_probes(payload: &[u8]) -> WorkerDispatchResult {
+    let Ok(spec) = std::str::from_utf8(payload) else {
+        return WorkerDispatchResult::Fault("bad probe payload".to_owned());
+    };
+    let Some((allowed_read, denied_write)) = spec.split_once('\n') else {
+        return WorkerDispatchResult::Fault("missing probe separator".to_owned());
+    };
+    let tcp_blocked = u8::from(TcpListener::bind("127.0.0.1:0").is_err());
+    let write_blocked = u8::from(fs::write(denied_write, b"escape").is_err());
+    let read_ok = u8::from(fs::read(allowed_read).is_ok_and(|b| b == b"hello-landlock"));
+    // Live kernel check: `clone`/`clone3` process/thread creation blocked with `EPERM`.
+    let clone_blocked = u8::from(
+        thread::Builder::new()
+            .spawn(|| {})
+            .is_err_and(|e| e.raw_os_error() == Some(1)),
+    );
+    let spawn_blocked = u8::from(std::process::Command::new("/bin/true").spawn().is_err());
+    WorkerDispatchResult::Ok(vec![
+        tcp_blocked,
+        write_blocked,
+        read_ok,
+        clone_blocked,
+        spawn_blocked,
+    ])
+}
+
 fn child_dispatch(opcode: u32, _handles: &[HandleId], payload: &[u8]) -> WorkerDispatchResult {
     match opcode {
-        OP_ECHO_ARENA => {
-            let mut heap = RtHeap::new();
-            let decoded = match decode_dag_arena(&mut heap, payload, &FfiArenaLimits::DEFAULT) {
-                Ok(w) => w,
-                Err(err) => return WorkerDispatchResult::Fault(format!("decode: {err}")),
-            };
-            let dec_ref = match decoded.as_ref(&heap) {
-                Ok(r) => r,
-                Err(err) => {
-                    let _ = heap.release(decoded);
-                    return WorkerDispatchResult::Fault(format!("ref: {err}"));
-                }
-            };
-            let encoded = match encode_dag_arena(&heap, dec_ref, &FfiArenaLimits::DEFAULT) {
-                Ok(buf) => buf,
-                Err(err) => {
-                    let _ = heap.release(decoded);
-                    return WorkerDispatchResult::Fault(format!("encode: {err}"));
-                }
-            };
-            let _ = heap.release(decoded);
-            if heap.live_objects() != 0 {
-                return WorkerDispatchResult::Fault("child heap leak".to_owned());
-            }
-            WorkerDispatchResult::Ok(encoded.into_bytes())
-        }
+        OP_ECHO_ARENA => dispatch_echo_arena(payload),
         OP_FAULT_REPLY => WorkerDispatchResult::Fault("contained_codec_fault".to_owned()),
-        OP_CRASH_SIGSEGV => {
-            let _ = trigger_child_fault_signal(11);
-            WorkerDispatchResult::Fault("sigsegv_unreachable".to_owned())
-        }
-        OP_CRASH_SIGABRT => {
-            let _ = trigger_child_fault_signal(6);
-            WorkerDispatchResult::Fault("sigabrt_unreachable".to_owned())
-        }
-        OP_CRASH_SIGILL => {
-            let _ = trigger_child_fault_signal(4);
-            WorkerDispatchResult::Fault("sigill_unreachable".to_owned())
+        OP_CRASH_SIGSEGV | OP_CRASH_SIGABRT | OP_CRASH_SIGILL => {
+            let _ = trigger_child_fault_signal(opcode as i32);
+            WorkerDispatchResult::Fault("signal_unreachable".to_owned())
         }
         OP_EXIT_42 => std::process::exit(42),
         OP_CLEAN_EOF => std::process::exit(0),
@@ -145,31 +165,7 @@ fn child_dispatch(opcode: u32, _handles: &[HandleId], payload: &[u8]) -> WorkerD
                 Ok(()) => WorkerDispatchResult::Fault("rlimit_as_did_not_block".to_owned()),
             }
         }
-        OP_SANDBOX_PROBES => {
-            let Ok(spec) = std::str::from_utf8(payload) else {
-                return WorkerDispatchResult::Fault("bad probe payload".to_owned());
-            };
-            let Some((allowed_read, denied_write)) = spec.split_once('\n') else {
-                return WorkerDispatchResult::Fault("missing probe separator".to_owned());
-            };
-            let tcp_blocked = u8::from(TcpListener::bind("127.0.0.1:0").is_err());
-            let write_blocked = u8::from(fs::write(denied_write, b"escape").is_err());
-            let read_ok = u8::from(fs::read(allowed_read).is_ok_and(|b| b == b"hello-landlock"));
-            // P0-5 live kernel check: `clone`/`clone3` process/thread creation blocked with `EPERM`.
-            let clone_blocked = u8::from(
-                thread::Builder::new()
-                    .spawn(|| {})
-                    .is_err_and(|e| e.raw_os_error() == Some(1)),
-            );
-            let spawn_blocked = u8::from(std::process::Command::new("/bin/true").spawn().is_err());
-            WorkerDispatchResult::Ok(vec![
-                tcp_blocked,
-                write_blocked,
-                read_ok,
-                clone_blocked,
-                spawn_blocked,
-            ])
-        }
+        OP_SANDBOX_PROBES => dispatch_sandbox_probes(payload),
         OP_WRITE_ALLOWED => {
             let Ok(path) = std::str::from_utf8(payload) else {
                 return WorkerDispatchResult::Fault("bad path".to_owned());
@@ -207,8 +203,23 @@ fn build_shared_diamond_dag(heap: &mut RtHeap) -> Result<OwnedWord, Box<dyn Erro
     Ok(top)
 }
 
-#[test]
-fn isolated_worker_live_arena_dag_sandbox_and_memfd_launcher() -> Result<(), Box<dyn Error>> {
+fn fd_spec(raw_fd: i64) -> HandleSpec {
+    HandleSpec {
+        kind: HandleKind::IntegerFd {
+            raw_fd,
+            min_valid: 0,
+        },
+        policy: HandleConsumePolicy::AutoRelease {
+            release_fn: "close".to_owned(),
+        },
+        keeps: Vec::new(),
+        not_passed_during_stop: false,
+    }
+}
+
+type SandboxFixture = (TempDirGuard, PathBuf, PathBuf, PathBuf, IsolatedWorker);
+
+fn spawn_sandbox_fixture() -> Result<SandboxFixture, Box<dyn Error>> {
     let tmp = TempDirGuard::new("sandbox")?;
     let read_dir = tmp.path().join("ro");
     let write_dir = tmp.path().join("rw");
@@ -238,17 +249,14 @@ fn isolated_worker_live_arena_dag_sandbox_and_memfd_launcher() -> Result<(), Box
         SandboxEnforcement::BestEffort
     };
     let env = child_env_for_test(&mut cfg.restrict.write_paths);
+    let worker = IsolatedWorker::spawn(cfg, None, &child_args(), &env)?;
+    Ok((tmp, read_file, allowed_out, denied_out, worker))
+}
 
-    let mut worker = IsolatedWorker::spawn(cfg, None, &child_args(), &env)?;
-    assert!(worker.pid() > 0);
-    assert!(worker.is_alive());
-    assert!(!worker.is_reaped());
-    assert!(worker.pgroup_alive());
-    assert_eq!(worker.config().library, "libcodec");
-    assert_ne!(worker.compiled_policy().policy_digest, [0u8; 32]);
-    assert!(!format!("{worker:?}").is_empty());
-
-    // Invalid config and NUL extra_child_args rejected before spawning child.
+#[test]
+fn isolated_worker_spawn_validation_and_tiny_init_rejected() -> Result<(), Box<dyn Error>> {
+    let mut env_paths = Vec::new();
+    let env = child_env_for_test(&mut env_paths);
     let mut bad_cfg = IsolateConfig::new("libbad");
     bad_cfg.limits.cpu_secs = 0;
     assert!(matches!(
@@ -263,7 +271,6 @@ fn isolated_worker_live_arena_dag_sandbox_and_memfd_launcher() -> Result<(), Box
             ..
         })
     ));
-    // `max_payload_bytes` too small for `Init` policy fails closed and cleans up child.
     let mut tiny_init_cfg = IsolateConfig::new("libtiny");
     tiny_init_cfg.launcher = LauncherMode::SelfExeFallback;
     tiny_init_cfg.limits.max_payload_bytes = 64;
@@ -275,19 +282,25 @@ fn isolated_worker_live_arena_dag_sandbox_and_memfd_launcher() -> Result<(), Box
             ..
         })
     ));
+    Ok(())
+}
+
+#[test]
+fn isolated_worker_live_arena_dag_and_sandbox_probes() -> Result<(), Box<dyn Error>> {
+    let abi = probe_kernel_landlock_abi();
+    let (_tmp, read_file, allowed_out, denied_out, mut worker) = spawn_sandbox_fixture()?;
+    assert!(worker.pid() > 0 && worker.is_alive() && !worker.is_reaped() && worker.pgroup_alive());
+    assert_eq!(worker.config().library, "libcodec");
+    assert_ne!(worker.compiled_policy().policy_digest, [0u8; 32]);
+    assert!(!format!("{worker:?}").is_empty());
 
     let rep = worker.sandbox_report();
-    assert!(rep.dumpable_disabled);
-    assert!(rep.rlimits_applied);
-    assert!(rep.no_new_privs_applied);
-    assert!(rep.seccomp_enforced);
-    assert_eq!(rep.launcher_used, LauncherMode::SelfExeFallback);
+    assert!(rep.dumpable_disabled && rep.rlimits_applied && rep.no_new_privs_applied);
+    assert!(rep.seccomp_enforced && rep.launcher_used == LauncherMode::SelfExeFallback);
     if abi > 0 {
-        assert!(rep.landlock_enforced);
-        assert_eq!(rep.landlock_abi_detected, abi);
+        assert!(rep.landlock_enforced && rep.landlock_abi_detected == abi);
     }
 
-    // 1. Live end-to-end `O(N)` DAG-preserving `ffi_arena` round-trip over OS IPC pipes.
     let mut heap = RtHeap::new();
     let dag = build_shared_diamond_dag(&mut heap)?;
     let returned = worker.call_word(
@@ -305,7 +318,6 @@ fn isolated_worker_live_arena_dag_sandbox_and_memfd_launcher() -> Result<(), Box
     heap.release(dag).map_err(|e| e.to_string())?;
     assert_eq!(heap.live_objects(), 0);
 
-    // 2. Live kernel sandbox probes inside child: TCP blocked (seccomp), denied write blocked (Landlock), allowed read/write OK.
     let probe_payload = format!("{}\n{}", read_file.display(), denied_out.display());
     let probe_res =
         worker.call_raw(OP_SANDBOX_PROBES, &[], probe_payload.as_bytes(), None, None)?;
@@ -314,15 +326,7 @@ fn isolated_worker_live_arena_dag_sandbox_and_memfd_launcher() -> Result<(), Box
         assert_eq!(probe_res[1], 1, "Landlock must block denied write path");
         assert!(!denied_out.exists());
     }
-    assert_eq!(probe_res[2], 1, "Landlock must allow granted read path");
-    assert_eq!(
-        probe_res[3], 1,
-        "seccomp must block clone/clone3 with EPERM when allow_processes == false"
-    );
-    assert_eq!(
-        probe_res[4], 1,
-        "seccomp must block child process spawning when allow_processes == false"
-    );
+    assert_eq!((probe_res[2], probe_res[3], probe_res[4]), (1, 1, 1));
     let wr_res = worker.call_raw(
         OP_WRITE_ALLOWED,
         &[],
@@ -332,46 +336,32 @@ fn isolated_worker_live_arena_dag_sandbox_and_memfd_launcher() -> Result<(), Box
     )?;
     assert_eq!(wr_res, vec![1]);
     assert_eq!(fs::read(&allowed_out)?, b"allowed-output");
+    assert_eq!(
+        worker.call_raw(OP_OOM_ALLOC, &[], &[], None, None)?,
+        vec![1]
+    );
 
-    // 3. Live `RLIMIT_AS` enforcement blocks 2 GiB allocation cleanly inside child.
-    let oom_res = worker.call_raw(OP_OOM_ALLOC, &[], &[], None, None)?;
-    assert_eq!(oom_res, vec![1]);
+    worker.shutdown()?;
+    assert!(worker.is_reaped() && !worker.is_alive() && !worker.pgroup_alive());
+    worker.shutdown()?;
+    Ok(())
+}
 
-    // 4. Direct worker handle tracking, untracking, and manual `#lost` cleanup on live worker.
+#[test]
+fn isolated_worker_manual_handles_and_contained_faults() -> Result<(), Box<dyn Error>> {
+    let (_tmp, _rf, _ao, _do, mut worker) = spawn_sandbox_fixture()?;
     let mut manual_reg = FfiHandleRegistry::new();
-    let h1 = manual_reg.register(HandleSpec {
-        kind: HandleKind::IntegerFd {
-            raw_fd: 9,
-            min_valid: 0,
-        },
-        policy: HandleConsumePolicy::AutoRelease {
-            release_fn: "close".to_owned(),
-        },
-        keeps: Vec::new(),
-        not_passed_during_stop: false,
-    })?;
-    let h2 = manual_reg.register(HandleSpec {
-        kind: HandleKind::IntegerFd {
-            raw_fd: 10,
-            min_valid: 0,
-        },
-        policy: HandleConsumePolicy::AutoRelease {
-            release_fn: "close".to_owned(),
-        },
-        keeps: Vec::new(),
-        not_passed_during_stop: false,
-    })?;
+    let h1 = manual_reg.register(fd_spec(9))?;
+    let h2 = manual_reg.register(fd_spec(10))?;
     worker.track_handle(h1);
     worker.track_handle(h2);
-    assert!(worker.untrack_handle(h1));
-    assert!(!worker.untrack_handle(h1));
+    assert!(worker.untrack_handle(h1) && !worker.untrack_handle(h1));
     assert_eq!(worker.tracked_handle_count(), 1);
     assert_eq!(worker.mark_tracked_handles_lost(&mut manual_reg, None)?, 1);
     assert_eq!(manual_reg.state(h2), Some(HandleState::Lost));
     let _ = manual_reg.mark_lost(h1, None);
     manual_reg.audit_scope_exit()?;
 
-    // 5. Contained logical fault, empty OK reply, & `call_word` error paths without killing worker.
     assert!(
         worker
             .call_raw(OP_EMPTY_OK, &[], &[], None, None)?
@@ -383,6 +373,8 @@ fn isolated_worker_live_arena_dag_sandbox_and_memfd_launcher() -> Result<(), Box
         Err(IsolateFailure::Lost { ref reason, atom: FailureAtom::Lost })
             if reason == "contained_codec_fault"
     ));
+
+    let mut heap = RtHeap::new();
     let small_word = OwnedWord::int(9);
     let tiny_limits = FfiArenaLimits {
         max_bytes: 8,
@@ -427,17 +419,17 @@ fn isolated_worker_live_arena_dag_sandbox_and_memfd_launcher() -> Result<(), Box
     heap.release(small_word).map_err(|e| e.to_string())?;
     assert_eq!(heap.live_objects(), 0);
     assert!(worker.is_alive());
-    let ping = worker.call_raw(OP_OOM_ALLOC, &[], &[], None, None)?;
-    assert_eq!(ping, vec![1]);
-
-    // 6. Orderly shutdown reaps child cleanly with zero zombies.
+    assert_eq!(
+        worker.call_raw(OP_OOM_ALLOC, &[], &[], None, None)?,
+        vec![1]
+    );
     worker.shutdown()?;
-    assert!(worker.is_reaped());
-    assert!(!worker.is_alive());
-    assert!(!worker.pgroup_alive());
-    worker.shutdown()?; // idempotent
+    Ok(())
+}
 
-    // 7. Live kernel Landlock ABI >= 4 `LANDLOCK_RULE_NET_PORT` rule installation + oversized send check.
+#[test]
+fn isolated_worker_landlock_net_port_and_presend_limit() -> Result<(), Box<dyn Error>> {
+    let abi = probe_kernel_landlock_abi();
     let mut net_cfg = IsolateConfig::new("libnet");
     net_cfg.launcher = LauncherMode::SelfExeFallback;
     net_cfg.limits.max_payload_bytes = 2048;
@@ -457,20 +449,9 @@ fn isolated_worker_live_arena_dag_sandbox_and_memfd_launcher() -> Result<(), Box
         net_worker.call_raw(OP_OOM_ALLOC, &[], &[], None, None)?,
         vec![1]
     );
-    // P0-4 regression: local pre-send `ResourceLimit` fails cleanly WITHOUT killing
-    // the healthy worker or invalidating its tracked live handles!
+
     let mut alive_reg = FfiHandleRegistry::new();
-    let keep_h = alive_reg.register(HandleSpec {
-        kind: HandleKind::IntegerFd {
-            raw_fd: 11,
-            min_valid: 0,
-        },
-        policy: HandleConsumePolicy::AutoRelease {
-            release_fn: "close".to_owned(),
-        },
-        keeps: Vec::new(),
-        not_passed_during_stop: false,
-    })?;
+    let keep_h = alive_reg.register(fd_spec(11))?;
     net_worker.track_handle(keep_h);
     let big_payload = vec![0u8; 4096];
     assert!(matches!(
@@ -486,11 +467,7 @@ fn isolated_worker_live_arena_dag_sandbox_and_memfd_launcher() -> Result<(), Box
             ..
         })
     ));
-    assert!(
-        net_worker.is_alive(),
-        "pre-send limit error must not kill worker"
-    );
-    assert!(!net_worker.is_reaped());
+    assert!(net_worker.is_alive() && !net_worker.is_reaped());
     assert_eq!(alive_reg.state(keep_h), Some(HandleState::Live));
     assert_eq!(
         net_worker.call_raw(OP_OOM_ALLOC, &[], &[], Some(&mut alive_reg), None)?,
@@ -503,8 +480,11 @@ fn isolated_worker_live_arena_dag_sandbox_and_memfd_launcher() -> Result<(), Box
     alive_reg.audit_scope_exit()?;
     net_worker.shutdown()?;
     assert!(!net_worker.pgroup_alive());
+    Ok(())
+}
 
-    // 8. Real sealed RAM `memfd_create` + `F_SEAL_*` launcher execution (`design/05-06 §7.1(1)`).
+#[test]
+fn isolated_worker_memfd_sealed_ram_launcher() -> Result<(), Box<dyn Error>> {
     let exe_bytes = fs::read(std::env::current_exe()?)?;
     let mut memfd_cfg = IsolateConfig::new("libmemfd");
     memfd_cfg.launcher = LauncherMode::MemfdExecveat;
@@ -517,6 +497,7 @@ fn isolated_worker_live_arena_dag_sandbox_and_memfd_launcher() -> Result<(), Box
             LauncherMode::MemfdExecveat
         );
     }
+    let mut heap = RtHeap::new();
     let word = heap.alloc_rope_str_owned("sealed-memfd-echo")?;
     let echoed = memfd_worker.call_word(
         OP_ECHO_ARENA,
@@ -601,9 +582,74 @@ fn register_worker_handle_dag(
     Ok((vec![db, stmt, held], vec![w_db, w_stmt, w_dma]))
 }
 
+fn assert_fault_matches(opcode: u32, err: &IsolateFailure) -> Result<(), Box<dyn Error>> {
+    match opcode {
+        OP_CRASH_SIGSEGV => {
+            assert!(matches!(
+                err,
+                IsolateFailure::Signal {
+                    sig: 11,
+                    atom: FailureAtom::Signal
+                }
+            ));
+            assert_eq!(err.failure_atom(), FailureAtom::Signal);
+        }
+        OP_CRASH_SIGABRT => {
+            assert!(matches!(
+                err,
+                IsolateFailure::Signal {
+                    sig: 6,
+                    atom: FailureAtom::Signal
+                }
+            ));
+        }
+        OP_CRASH_SIGILL => {
+            assert!(matches!(
+                err,
+                IsolateFailure::Signal {
+                    sig: 4,
+                    atom: FailureAtom::Signal
+                }
+            ));
+        }
+        OP_EXIT_42 => {
+            assert!(matches!(
+                err,
+                IsolateFailure::Exit {
+                    code: 42,
+                    atom: FailureAtom::Exit
+                }
+            ));
+            assert_eq!(err.failure_atom(), FailureAtom::Exit);
+        }
+        OP_CLEAN_EOF => {
+            assert!(matches!(
+                err,
+                IsolateFailure::Lost {
+                    atom: FailureAtom::Lost,
+                    ..
+                }
+            ));
+            assert_eq!(err.failure_atom(), FailureAtom::Lost);
+        }
+        OP_HANG_TIMEOUT => {
+            assert!(matches!(
+                err,
+                IsolateFailure::Timeout {
+                    timeout_ms: 120,
+                    atom: FailureAtom::Lost
+                }
+            ));
+            assert_eq!(err.failure_atom(), FailureAtom::Lost);
+        }
+        other => return Err(format!("unexpected test opcode {other}").into()),
+    }
+    Ok(())
+}
+
 #[test]
-fn real_os_fault_containment_sigsegv_sigabrt_sigill_exit_eof_timeout_and_handle_loss()
--> Result<(), Box<dyn Error>> {
+fn real_os_fault_containment_signals_exit_eof_timeout_and_handle_loss() -> Result<(), Box<dyn Error>>
+{
     let cases = [
         ("sigsegv", OP_CRASH_SIGSEGV, 1_500u64),
         ("sigabrt", OP_CRASH_SIGABRT, 1_500),
@@ -618,7 +664,6 @@ fn real_os_fault_containment_sigsegv_sigabrt_sigill_exit_eof_timeout_and_handle_
         cfg.limits.call_timeout_ms = timeout_ms;
         let env = child_env_for_test(&mut cfg.restrict.write_paths);
         let mut worker = IsolatedWorker::spawn(cfg, None, &child_args(), &env)?;
-
         let mut heap = RtHeap::new();
         let mut reg = FfiHandleRegistry::new();
         let (ids, caller_words) = register_worker_handle_dag(&mut worker, &mut reg, &mut heap)?;
@@ -628,80 +673,14 @@ fn real_os_fault_containment_sigsegv_sigabrt_sigill_exit_eof_timeout_and_handle_
             Err(e) => e,
             Ok(_) => return Err(format!("expected fault for {label}").into()),
         };
-        match opcode {
-            OP_CRASH_SIGSEGV => {
-                assert!(matches!(
-                    err,
-                    IsolateFailure::Signal {
-                        sig: 11,
-                        atom: FailureAtom::Signal
-                    }
-                ));
-                assert_eq!(err.failure_atom(), FailureAtom::Signal);
-            }
-            OP_CRASH_SIGABRT => {
-                assert!(matches!(
-                    err,
-                    IsolateFailure::Signal {
-                        sig: 6,
-                        atom: FailureAtom::Signal
-                    }
-                ));
-            }
-            OP_CRASH_SIGILL => {
-                assert!(matches!(
-                    err,
-                    IsolateFailure::Signal {
-                        sig: 4,
-                        atom: FailureAtom::Signal
-                    }
-                ));
-            }
-            OP_EXIT_42 => {
-                assert!(matches!(
-                    err,
-                    IsolateFailure::Exit {
-                        code: 42,
-                        atom: FailureAtom::Exit
-                    }
-                ));
-                assert_eq!(err.failure_atom(), FailureAtom::Exit);
-            }
-            OP_CLEAN_EOF => {
-                assert!(matches!(
-                    err,
-                    IsolateFailure::Lost {
-                        atom: FailureAtom::Lost,
-                        ..
-                    }
-                ));
-                assert_eq!(err.failure_atom(), FailureAtom::Lost);
-            }
-            OP_HANG_TIMEOUT => {
-                assert!(matches!(
-                    err,
-                    IsolateFailure::Timeout {
-                        timeout_ms: 120,
-                        atom: FailureAtom::Lost
-                    }
-                ));
-                assert_eq!(err.failure_atom(), FailureAtom::Lost);
-            }
-            other => return Err(format!("unexpected test opcode {other}").into()),
-        }
-
-        // Child reaped with zero zombies; all tracked handles marked `#lost` & pinned words freed!
-        assert!(worker.is_reaped(), "{label} worker must be reaped");
-        assert!(!worker.is_alive());
-        assert!(!worker.pgroup_alive(), "{label} pgroup must be gone");
+        assert_fault_matches(opcode, &err)?;
+        assert!(worker.is_reaped() && !worker.is_alive() && !worker.pgroup_alive());
         assert_eq!(worker.tracked_handle_count(), 0);
         for id in ids {
             assert_eq!(reg.state(id), Some(HandleState::Lost));
         }
         reg.audit_scope_exit()?;
         assert_eq!(reg.pinned_word_count(), 0);
-
-        // Subsequent call on dead worker immediately returns `#lost` (both with and without `reg`).
         assert!(matches!(
             worker.call_raw(OP_OOM_ALLOC, &[], &[], Some(&mut reg), Some(&mut heap)),
             Err(IsolateFailure::Lost {
@@ -716,23 +695,23 @@ fn real_os_fault_containment_sigsegv_sigabrt_sigill_exit_eof_timeout_and_handle_
                 ..
             })
         ));
-
         for w in caller_words {
             heap.release(w).map_err(|e| e.to_string())?;
         }
         assert_eq!(heap.live_objects(), 0);
     }
+    Ok(())
+}
 
-    // Dropping a live worker without `shutdown()` kills & reaps its pgroup automatically.
+#[test]
+fn real_os_worker_drop_reaps_and_init_crash_exits() -> Result<(), Box<dyn Error>> {
     let mut drop_cfg = IsolateConfig::new("lib_drop");
     drop_cfg.launcher = LauncherMode::SelfExeFallback;
     let drop_env = child_env_for_test(&mut drop_cfg.restrict.write_paths);
     let drop_worker = IsolatedWorker::spawn(drop_cfg, None, &child_args(), &drop_env)?;
-    let drop_pid = drop_worker.pid();
-    assert!(drop_pid > 0);
+    assert!(drop_worker.pid() > 0);
     drop(drop_worker);
 
-    // Child exiting before handshake is reaped cleanly and classified as `#exit(77)`.
     let mut init_crash_cfg = IsolateConfig::new("lib_init_crash");
     init_crash_cfg.launcher = LauncherMode::SelfExeFallback;
     let mut init_crash_env = child_env_for_test(&mut init_crash_cfg.restrict.write_paths);
@@ -744,37 +723,42 @@ fn real_os_fault_containment_sigsegv_sigabrt_sigill_exit_eof_timeout_and_handle_
             atom: FailureAtom::Exit
         })
     ));
+    Ok(())
+}
 
-    // Strict Landlock enforcement fails closed when a granted path does not exist on disk;
-    // BestEffort reports `landlock_enforced == false` while still enforcing seccomp-bpf and rlimits.
-    if probe_kernel_landlock_abi() > 0 {
-        let mut bad_ll = IsolateConfig::new("lib_bad_ll");
-        bad_ll.launcher = LauncherMode::SelfExeFallback;
-        bad_ll.restrict.read_paths = vec!["/nonexistent_zed_landlock_path_9999".to_owned()];
-        bad_ll.restrict.enforcement = SandboxEnforcement::Strict;
-        let bad_env = child_env_for_test(&mut bad_ll.restrict.write_paths);
-        let res = IsolatedWorker::spawn(bad_ll, None, &child_args(), &bad_env);
-        assert!(matches!(res, Err(IsolateFailure::SandboxViolation { .. })));
-
-        let mut be_ll = IsolateConfig::new("lib_be_ll");
-        be_ll.launcher = LauncherMode::SelfExeFallback;
-        be_ll.restrict.read_paths = vec!["/nonexistent_zed_landlock_path_9999".to_owned()];
-        be_ll.restrict.allow_network = true; // handled_access_net == 0 (unrestricted ports)
-        be_ll.restrict.enforcement = SandboxEnforcement::BestEffort;
-        let be_env = child_env_for_test(&mut be_ll.restrict.write_paths);
-        let mut be_worker = IsolatedWorker::spawn(be_ll, None, &child_args(), &be_env)?;
-        assert!(!be_worker.sandbox_report().landlock_enforced);
-        assert!(be_worker.sandbox_report().seccomp_enforced);
-        be_worker.shutdown()?;
-
-        let mut open_net = IsolateConfig::new("lib_open_net");
-        open_net.launcher = LauncherMode::SelfExeFallback;
-        open_net.restrict.allow_network = true; // handled_access_net == 0 with valid Landlock FS
-        open_net.restrict.enforcement = SandboxEnforcement::Strict;
-        let open_env = child_env_for_test(&mut open_net.restrict.write_paths);
-        let mut open_worker = IsolatedWorker::spawn(open_net, None, &child_args(), &open_env)?;
-        assert!(open_worker.sandbox_report().landlock_enforced);
-        open_worker.shutdown()?;
+#[test]
+fn real_os_landlock_strict_fails_closed_and_best_effort_skips_enoent() -> Result<(), Box<dyn Error>>
+{
+    if probe_kernel_landlock_abi() == 0 {
+        return Ok(());
     }
+    let mut bad_ll = IsolateConfig::new("lib_bad_ll");
+    bad_ll.launcher = LauncherMode::SelfExeFallback;
+    bad_ll.restrict.read_paths = vec!["/nonexistent_zed_landlock_path_9999".to_owned()];
+    bad_ll.restrict.enforcement = SandboxEnforcement::Strict;
+    let bad_env = child_env_for_test(&mut bad_ll.restrict.write_paths);
+    let res = IsolatedWorker::spawn(bad_ll, None, &child_args(), &bad_env);
+    assert!(matches!(res, Err(IsolateFailure::SandboxViolation { .. })));
+
+    // BestEffort skips ENOENT path rules while STILL enforcing the Landlock ruleset!
+    let mut be_ll = IsolateConfig::new("lib_be_ll");
+    be_ll.launcher = LauncherMode::SelfExeFallback;
+    be_ll.restrict.read_paths = vec!["/nonexistent_zed_landlock_path_9999".to_owned()];
+    be_ll.restrict.allow_network = true;
+    be_ll.restrict.enforcement = SandboxEnforcement::BestEffort;
+    let be_env = child_env_for_test(&mut be_ll.restrict.write_paths);
+    let mut be_worker = IsolatedWorker::spawn(be_ll, None, &child_args(), &be_env)?;
+    assert!(be_worker.sandbox_report().landlock_enforced);
+    assert!(be_worker.sandbox_report().seccomp_enforced);
+    be_worker.shutdown()?;
+
+    let mut open_net = IsolateConfig::new("lib_open_net");
+    open_net.launcher = LauncherMode::SelfExeFallback;
+    open_net.restrict.allow_network = true;
+    open_net.restrict.enforcement = SandboxEnforcement::Strict;
+    let open_env = child_env_for_test(&mut open_net.restrict.write_paths);
+    let mut open_worker = IsolatedWorker::spawn(open_net, None, &child_args(), &open_env)?;
+    assert!(open_worker.sandbox_report().landlock_enforced);
+    open_worker.shutdown()?;
     Ok(())
 }

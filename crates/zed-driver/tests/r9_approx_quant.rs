@@ -911,9 +911,11 @@ main() -> int {
     local mods = ozaki_int8_moduli_16();
     local invs = ozaki_compute_garner_invs(mods);
     local d1 = ozaki_dot_int8_exact([1000003, -2000007], [3000011, 4000013], mods, invs)
-        else #invalidOzakiTable -> 0;
+        else #invalidOzakiTable -> 0
+        else #ozakiInputOutOfRange -> -2;
     local d2 = ozaki_dot_fp8_karatsuba_exact([1000003, -2000007], [3000011, 4000013], mods, invs)
-        else #invalidOzakiTable -> -1;
+        else #invalidOzakiTable -> -1
+        else #ozakiInputOutOfRange -> -3;
     local eq = if d1 == d2 { 1 } else { 0 };
     sc + fnuz_nan + fnuz_nz + fp4_tie + fx + mx_s + fm_r + eq * 100
 }

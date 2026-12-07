@@ -217,6 +217,8 @@ pub enum TaintViolationKind {
     },
     /// Attempted to strip `taint` via `without taint(...)` (`design/04-04 §2.3.5`).
     NonRemovableWithout,
+    /// Malformed or capacity-exceeding `taint(...)` / `@secret` lattice facet.
+    InvalidFacet,
 }
 
 /// Structured taint safety violation paired with its formatted [`DiagDoc`].

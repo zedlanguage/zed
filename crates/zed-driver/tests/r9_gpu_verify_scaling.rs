@@ -10,12 +10,11 @@
 
 use std::error::Error;
 use std::fs;
-use std::hint::black_box;
 use std::path::PathBuf;
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
-    ScalingReport, WorkExpectation, WorkMetric, check_scaling, check_scaling_fresh,
+    ScalingReport, WorkExpectation, WorkMetric, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
 use zed_driver::{CompileConfig, CompiledUnit, compile_source};
@@ -44,7 +43,8 @@ gpu_bench_ozaki_and_error_batch(n: int) -> int =
             initial ok = true;
             initial acc = 0;
             while k < n && ok;
-            local alpha = (k mod 4) + 1;
+            local r3 = k mod 3;
+            local alpha = if r3 == 0 { 1 } else if r3 == 1 { 2 } else { 4 };
             local step = match ozaki_cert_verify_builtin(1, alpha) {
                 #targetBlocker -> -1,
                 #invalidTableShape -> -2,
@@ -60,6 +60,33 @@ gpu_bench_ozaki_and_error_batch(n: int) -> int =
         };
         local ea = audit_bench_error_bounds(n * 4);
         if oz.ok && ea > 0 { oz.acc + ea } else { -7 }
+    };
+
+gpu_bench_mk_f64_fx(n: int) -> ([f64], [int]) = {
+    local vs = loop {
+        initial i = 0;
+        initial cur = 0.5;
+        initial out: [f64] = [];
+        while i < n;
+        out' = out.push(cur);
+        cur' = if cur >= 4.5 { 0.5 } else { cur + 0.25 };
+        i' = i + 1;
+    }.out;
+    local offs = loop {
+        initial i = 0;
+        initial out: [int] = [0];
+        while i < n;
+        local nxt = i + 8;
+        out' = out.push(if nxt < n { nxt } else { n });
+        i' = nxt;
+    }.out;
+    (vs, offs)
+};
+
+gpu_bench_run_f64_fx(fx: ([f64], [int])) -> int =
+    match gpu_verify_cross_device_f64_parity(fx[0], fx[1]) {
+        #partitionDivergence -> -1,
+        bits -> bits,
     };
 "#;
 
@@ -238,19 +265,42 @@ fn assert_report(
     Ok(())
 }
 
-#[test]
-fn r9_gpu_verify_pmu_scaling_and_negative_controls() -> TestRes {
-    let oz_src = read_zed_file("zed/backend/gpu_verify/ozaki_cert.zed")?;
-    let ea_src = read_zed_file("zed/backend/gpu_verify/error_audit.zed")?;
-    let batch_src = format!("{oz_src}\n{ea_src}\n{OZAKI_ERROR_BENCH_DRIVER}");
-    let batch_jit = CompiledUnitJit::compile_src("gpu_verify_ozaki_error_batch.zed", &batch_src)?;
-    let nan_jit = CompiledUnitJit::compile_file("zed/backend/gpu_verify/nan_provenance.zed")?;
-    let oz_jit = CompiledUnitJit::compile_file("zed/backend/gpu_verify/ozaki_cert.zed")?;
+fn run_gpu_prebuilt_entry(
+    jit: &JitModule,
+    sym: SymId,
+    with_count: bool,
+    mut tbl: PrebuiltCertTable,
+) -> (i64, PrebuiltCertTable) {
+    let val = if let Some(ref handle) = tbl.table {
+        let res = if with_count {
+            jit.call_by_name_owned(sym, &mut tbl.ctx, &[handle, &tbl.count])
+        } else {
+            jit.call_by_name_owned(sym, &mut tbl.ctx, &[handle])
+        };
+        assert!(res.is_ok(), "prebuilt GPU scaling call failed");
+        if let Ok(out) = res {
+            let v = out
+                .as_ref(&tbl.ctx.heap)
+                .ok()
+                .and_then(|w| w.as_int())
+                .unwrap_or(-1);
+            assert!(tbl.ctx.heap.release(out).is_ok(), "scalar release failed");
+            assert_eq!(tbl.ctx.heap.live_objects(), tbl.live_before);
+            v
+        } else {
+            -1
+        }
+    } else {
+        -1
+    };
+    assert!(val > 0, "prebuilt GPU bench returned `{val}`");
+    (black_box(val), tbl)
+}
 
-    // 1. O(N) Ozaki II INT8/FP8/FP6/FP4 table audit + error-bound verification batch (16 -> 128).
+fn run_gpu_linear_benches(batch_jit: &CompiledUnitJit, nan_jit: &CompiledUnitJit) -> TestRes {
     let sym_batch = batch_jit.sym("gpu_bench_ozaki_and_error_batch")?;
     let r_batch = check_scaling_fresh(
-        "r9_gpu_ozaki_four_tables_and_error_audit_16_to_128",
+        "r9_gpu_ozaki_tables_and_error_audit_16_to_128",
         16,
         5,
         ScalarBenchFixture::new,
@@ -264,7 +314,37 @@ fn r9_gpu_verify_pmu_scaling_and_negative_controls() -> TestRes {
         LINEAR_WORK_CAP,
     )?;
 
-    // 2. O(N) `--debug-nan-origin` numerical pipeline provenance scan (128 -> 1024).
+    let sym_mk_f64 = batch_jit.sym("gpu_bench_mk_f64_fx")?;
+    let sym_run_f64 = batch_jit.sym("gpu_bench_run_f64_fx")?;
+    let r_f64 = check_scaling_fresh(
+        "r9_gpu_cross_device_f64_parity_128_to_1024",
+        128,
+        5,
+        |n| {
+            let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+            let arg = OwnedWord::int(n as i64);
+            let built = batch_jit
+                .jit
+                .call_by_name_owned(sym_mk_f64, &mut ctx, &[&arg]);
+            assert!(built.is_ok(), "gpu_bench_mk_f64_fx failed");
+            let live_before = ctx.heap.live_objects();
+            PrebuiltCertTable {
+                ctx,
+                table: built.ok(),
+                count: arg,
+                live_before,
+            }
+        },
+        |fx| run_gpu_prebuilt_entry(&batch_jit.jit, sym_run_f64, false, fx),
+    )?;
+    r_f64.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
+    assert_report(
+        &r_f64,
+        BytesExpectation::MustAllocate,
+        LINEAR_WORK_CAP,
+        LINEAR_WORK_CAP,
+    )?;
+
     let sym_nan = nan_jit.sym("nan_bench_provenance_scan")?;
     let r_nan = check_scaling_fresh(
         "r9_gpu_nan_origin_provenance_scan_128_to_1024",
@@ -279,9 +359,10 @@ fn r9_gpu_verify_pmu_scaling_and_negative_controls() -> TestRes {
         BytesExpectation::MustAllocate,
         LINEAR_WORK_CAP,
         LINEAR_WORK_CAP,
-    )?;
+    )
+}
 
-    // 3. O(1) disabled `--debug-nan-origin` zero-overhead bypass (1,024 -> 8,192, 0 -> 0 B ExpectZero).
+fn run_gpu_o1_benches(nan_jit: &CompiledUnitJit, oz_jit: &CompiledUnitJit) -> TestRes {
     let sym_bypass = nan_jit.sym("nan_bench_disabled_bypass_o1")?;
     let r_bypass = check_scaling_fresh(
         "r9_gpu_nan_disabled_bypass_o1_1024_to_8192",
@@ -293,7 +374,6 @@ fn r9_gpu_verify_pmu_scaling_and_negative_controls() -> TestRes {
     r_bypass.assert_work(WorkExpectation::Sublinear { max_ratio: O1_CAP })?;
     assert_report(&r_bypass, BytesExpectation::ExpectZero, O1_CAP, O1_CAP)?;
 
-    // 4. O(1) pre-verified Ozaki II certificate digest lookup over pre-built 1,024 -> 8,192 tables.
     let sym_build = oz_jit.sym("ozaki_cert_table_build")?;
     let sym_probe = oz_jit.sym("ozaki_cert_bench_o1_lookup_tbl")?;
     let r_cert = check_scaling_fresh(
@@ -301,37 +381,13 @@ fn r9_gpu_verify_pmu_scaling_and_negative_controls() -> TestRes {
         1024,
         5,
         |n| PrebuiltCertTable::build(&oz_jit.jit, sym_build, n),
-        |mut tbl| {
-            let val = if let Some(ref handle) = tbl.table {
-                let refs = [handle, &tbl.count];
-                let res = oz_jit
-                    .jit
-                    .call_by_name_owned(sym_probe, &mut tbl.ctx, &refs);
-                assert!(res.is_ok(), "O(1) Ozaki cert lookup failed");
-                if let Ok(out) = res {
-                    let v = out
-                        .as_ref(&tbl.ctx.heap)
-                        .ok()
-                        .and_then(|w| w.as_int())
-                        .unwrap_or(-1);
-                    let rel = tbl.ctx.heap.release(out);
-                    assert!(rel.is_ok(), "probe scalar release failed");
-                    assert_eq!(tbl.ctx.heap.live_objects(), tbl.live_before);
-                    v
-                } else {
-                    -1
-                }
-            } else {
-                -1
-            };
-            assert!(val > 0, "O(1) Ozaki cert probe returned `{val}`");
-            (black_box(val), tbl)
-        },
+        |tbl| run_gpu_prebuilt_entry(&oz_jit.jit, sym_probe, true, tbl),
     )?;
     r_cert.assert_work(WorkExpectation::Sublinear { max_ratio: O1_CAP })?;
-    assert_report(&r_cert, BytesExpectation::ExpectZero, O1_CAP, O1_CAP)?;
+    assert_report(&r_cert, BytesExpectation::ExpectZero, O1_CAP, O1_CAP)
+}
 
-    // 5. Negative controls: WorkLimitExceeded (O(N^2)), UnexpectedAllocation, SublinearLimitExceeded.
+fn run_gpu_negative_controls() -> TestRes {
     let quad = check_scaling(
         "r9_gpu_neg_quadratic_64_to_512",
         64,
@@ -347,10 +403,7 @@ fn r9_gpu_verify_pmu_scaling_and_negative_controls() -> TestRes {
             black_box(acc)
         },
     );
-    assert!(
-        matches!(quad, Err(BenchError::WorkLimitExceeded { .. })),
-        "expected WorkLimitExceeded on O(N^2) control, got {quad:?}"
-    );
+    assert!(matches!(quad, Err(BenchError::WorkLimitExceeded { .. })));
 
     let alloc_rep = check_scaling(
         "r9_gpu_neg_alloc_control_64_to_512",
@@ -362,13 +415,10 @@ fn r9_gpu_verify_pmu_scaling_and_negative_controls() -> TestRes {
             black_box(buf.iter().sum::<u64>())
         },
     )?;
-    assert!(
-        matches!(
-            alloc_rep.assert_bytes(BytesExpectation::ExpectZero),
-            Err(BenchError::UnexpectedAllocation { .. })
-        ),
-        "expected UnexpectedAllocation under ExpectZero"
-    );
+    assert!(matches!(
+        alloc_rep.assert_bytes(BytesExpectation::ExpectZero),
+        Err(BenchError::UnexpectedAllocation { .. })
+    ));
 
     let lin_rep = check_scaling(
         "r9_gpu_neg_sublinear_control_1024_to_8192",
@@ -385,13 +435,24 @@ fn r9_gpu_verify_pmu_scaling_and_negative_controls() -> TestRes {
             black_box(acc)
         },
     )?;
-    assert!(
-        matches!(
-            lin_rep.assert_work(WorkExpectation::Sublinear { max_ratio: O1_CAP }),
-            Err(BenchError::SublinearLimitExceeded { .. })
-        ),
-        "expected SublinearLimitExceeded on O(N) loop claimed as O(1), got ratio={:.2}x",
-        lin_rep.work_ratio
-    );
+    assert!(matches!(
+        lin_rep.assert_work(WorkExpectation::Sublinear { max_ratio: O1_CAP }),
+        Err(BenchError::SublinearLimitExceeded { .. })
+    ));
     Ok(())
+}
+
+#[test]
+fn r9_gpu_verify_pmu_scaling_and_negative_controls() -> TestRes {
+    let oz_src = read_zed_file("zed/backend/gpu_verify/ozaki_cert.zed")?;
+    let ea_src = read_zed_file("zed/backend/gpu_verify/error_audit.zed")?;
+    let gv_src = read_zed_file("zed/backend/gpu_verify.zed")?;
+    let batch_src = format!("{oz_src}\n{ea_src}\n{gv_src}\n{OZAKI_ERROR_BENCH_DRIVER}");
+    let batch_jit = CompiledUnitJit::compile_src("gpu_verify_ozaki_error_batch.zed", &batch_src)?;
+    let nan_jit = CompiledUnitJit::compile_file("zed/backend/gpu_verify/nan_provenance.zed")?;
+    let oz_jit = CompiledUnitJit::compile_file("zed/backend/gpu_verify/ozaki_cert.zed")?;
+
+    run_gpu_linear_benches(&batch_jit, &nan_jit)?;
+    run_gpu_o1_benches(&nan_jit, &oz_jit)?;
+    run_gpu_negative_controls()
 }

@@ -9,7 +9,7 @@ use super::model::FfiViolation;
 use super::unit::UnitAuditState;
 use super::unit_helpers::{
     AstLayoutCtx, ast_type_c_layout, ast_type_has_atom, ast_type_has_secret_iter,
-    ast_type_is_ptr_or_handle, extract_string_arg,
+    ast_type_is_ptr_or_handle, extract_bool_named_arg, extract_string_arg,
 };
 
 pub(super) fn audit_foreign_decl(
@@ -49,8 +49,10 @@ pub(super) fn audit_foreign_decl(
         return;
     };
 
+    let is_isolated =
+        extract_bool_named_arg(st.ast, &annot.args, "isolate", st.interner) == Some(true);
     let mut touches_handle =
-        ast_type_is_ptr_or_handle(st.ast, *ret, st.interner, &st.opaque_structs);
+        is_isolated || ast_type_is_ptr_or_handle(st.ast, *ret, st.interner, &st.opaque_structs);
     if audit_foreign_params(st, fn_name, params, annot.span, is_declassified) {
         touches_handle = true;
     }

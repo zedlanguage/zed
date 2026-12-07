@@ -1,5 +1,9 @@
 //! Flat `DenseMap`-backed typing environment ([`TypeEnv`]) and immutable [`TypedUnit`].
 
+#![forbid(unsafe_code)]
+
+mod tx_ops;
+
 use zed_diag::{DiagBag, DiagDoc};
 use zed_domains::ScalarDomain;
 use zed_ds::DenseMap;
@@ -12,7 +16,7 @@ use zed_types::{TypeArena, TypeId};
 
 use crate::block_check::{BlockTable, CheckConfig};
 use crate::effects::EffectTable;
-use crate::tx::{TrialTx, TxMark, TxTables, UndoEntry};
+use crate::tx::{TrialTx, UndoEntry};
 use crate::ufcs_buckets::{BucketCacheKey, OverloadBuckets};
 pub use crate::{atom_bubble::AtomBubblePolicy, ops_num::type_to_scalar_domain};
 use crate::{
@@ -360,96 +364,6 @@ impl TypeEnv {
                 type_to_scalar_domain(&self.arena, ty)
             })
         })
-    }
-
-    /// Begins a nested undo-log transaction covering all mutable tables and diagnostics.
-    #[must_use]
-    pub fn begin_tx(&mut self) -> TxMark {
-        let (n, r) = (self.narrowed_stack.len(), self.refined_local_stack.len());
-        self.tx.begin(self.diags.len()).with_stack_lens(n, r)
-    }
-
-    /// Commits changes made since `mark`.
-    pub fn commit_tx(&mut self, mark: TxMark) {
-        self.tx.commit(mark);
-    }
-
-    /// Rolls back every table edit and diagnostic emitted since `mark`.
-    pub fn rollback_tx(&mut self, mark: TxMark) {
-        self.run_tx_rollback(mark, true);
-    }
-
-    /// Reverts branch-local narrowings since `mark` while keeping `expr_types`, `selected_calls`, and `diags`.
-    pub fn rollback_branch_narrowings(&mut self, mark: TxMark) {
-        self.run_tx_rollback(mark, false);
-    }
-
-    fn run_tx_rollback(&mut self, mark: TxMark, full: bool) {
-        let mut tables = TxTables {
-            def_types: &mut self.def_types,
-            narrowed: &mut self.narrowed,
-            domains: &mut self.domains,
-            expr_types: &mut self.expr_types,
-            selected_calls: &mut self.selected_calls,
-            scope_syms: &mut self.scope_syms,
-            unreachable: &mut self.unreachable,
-        };
-        if full {
-            self.diags.truncate(self.tx.rollback(mark, &mut tables));
-        } else {
-            self.tx.rollback_narrowings(mark, &mut tables);
-        }
-        self.narrowed_stack.truncate(mark.narrowed_stack_len());
-        self.refined_local_stack.truncate(mark.refined_stack_len());
-    }
-
-    /// Returns `true` when inside a speculative transaction.
-    #[must_use]
-    pub const fn in_tx(&self) -> bool {
-        self.tx.is_active()
-    }
-
-    /// Sets a base definition type (undo-tracked).
-    pub fn set_def_type(&mut self, def: DefId, ty: TypeId) {
-        let prev = self.def_types.insert(def, ty);
-        self.tx.record(UndoEntry::DefType { def, prev });
-    }
-
-    /// Applies a branch-local occurrence narrowing override on `def` (undo-tracked).
-    pub fn set_narrowed(&mut self, def: DefId, ty: TypeId) {
-        let prev = self.narrowed.insert(def, ty);
-        self.tx.record(UndoEntry::NarrowedType { def, prev });
-        if prev.is_none() {
-            self.narrowed_stack.push(def);
-        }
-        self.set_scalar_domain(def, type_to_scalar_domain(&self.arena, ty));
-    }
-
-    /// Sets the active scalar domain refinement on `def` (undo-tracked).
-    pub fn set_scalar_domain(&mut self, def: DefId, dom: ScalarDomain) {
-        let prev = self.domains.insert(def, dom);
-        self.tx.record(UndoEntry::ScalarDom { def, prev });
-    }
-
-    /// Records the synthesized/checked type of `expr` (undo-tracked).
-    pub fn set_expr_type(&mut self, expr: ExprId, ty: TypeId) {
-        let prev = self.expr_types.insert(expr.0, ty);
-        self.tx.record(UndoEntry::ExprType { expr: expr.0, prev });
-    }
-
-    /// Records the uniquely selected callee for call/UFCS expression `expr` (undo-tracked).
-    pub fn set_selected_call(&mut self, expr: ExprId, def: DefId) {
-        let prev = self.selected_calls.insert(expr.0, def);
-        self.tx
-            .record(UndoEntry::SelectedCall { expr: expr.0, prev });
-    }
-
-    /// Marks the active branch as statically unreachable (undo-tracked).
-    pub fn mark_unreachable(&mut self) {
-        if !self.unreachable {
-            self.tx.record(UndoEntry::UnreachableFlag { prev: false });
-            self.unreachable = true;
-        }
     }
 
     /// Pushes a structured diagnostic into the bag.

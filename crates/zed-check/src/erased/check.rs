@@ -12,6 +12,7 @@ use crate::struct_import::{FlattenedStructField, UnitStructTable};
 
 use super::layout::{build_erased_layout_plan, estimate_runtime_type_bytes, render_type_brief};
 use super::model::{ErasedFieldSpec, ErasedLayoutPlan, ErasedRefusal, SpecContext};
+use super::nested_decls::collect_nested_struct_and_type_decls;
 use super::purity::analyze_unit_purity;
 use super::walk::{
     CallableOrigin, ErasedIndex, RecvKind, WalkState, audit_struct_defaults, body_spec_context,
@@ -125,10 +126,16 @@ fn collect_unit_index(
     refusals: &mut Vec<ErasedRefusal>,
 ) {
     let mut pending = PendingKinds::default();
-    let struct_table = UnitStructTable::from_top_decls(ast, top_decls);
+    let nested_types = collect_nested_struct_and_type_decls(ast, top_decls);
+    let all_struct_decls: Vec<DeclId> = top_decls
+        .iter()
+        .chain(nested_types.iter())
+        .copied()
+        .collect();
+    let struct_table = UnitStructTable::from_top_decls(ast, &all_struct_decls);
     let mut struct_order: Vec<(SymId, Vec<FlattenedStructField>)> = Vec::new();
     let mut own_erased: FastHashMap<SymId, FastHashSet<SymId>> = FastHashMap::default();
-    for &decl_id in top_decls {
+    for &decl_id in &all_struct_decls {
         index_top_decl(
             ast,
             interner,
@@ -164,7 +171,7 @@ fn collect_unit_index(
         &pending.fn_rets,
         &pending.method_rets,
     );
-    let purity = analyze_unit_purity(ast, top_decls, interner);
+    let purity = analyze_unit_purity(ast, top_decls, &nested_types, interner);
     index.user_top_free_names = purity.user_top_free_names;
     index.impure_callables = purity.impure_callables;
     index.impure_exprs = purity.impure_exprs;

@@ -365,3 +365,93 @@ pub(super) fn type_name<'a>(ast: &AstArena, ty: TypeId, interner: &'a Interner) 
         _ => None,
     }
 }
+
+/// Returns `true` iff `root` is guaranteed total and reflexive under `==`
+/// (every leaf is an exact non-float literal or a parameter whose type cannot
+/// contain IEEE floating-point `NaN`, and every operator is exact total).
+pub(super) fn reflexive_safe(
+    ast: &AstArena,
+    root: ExprId,
+    params: &[Param],
+    interner: &Interner,
+) -> bool {
+    let safe_params: FastHashSet<SymId> = params
+        .iter()
+        .filter(|p| {
+            p.ty.is_some_and(|tid| type_is_exact_reflexive(ast, tid, interner))
+        })
+        .map(|p| p.name)
+        .collect();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let Some(expr) = ast.expr(id) else {
+            return false;
+        };
+        match expr {
+            Expr::Int(_) | Expr::Rat(_) | Expr::Bool(_) | Expr::String(_) | Expr::Atom(_) => {}
+            Expr::Name(sym) => {
+                if !safe_params.contains(sym) {
+                    return false;
+                }
+            }
+            Expr::Unary {
+                op: UnaryOp::Neg | UnaryOp::Not,
+                operand,
+            } => stack.push(*operand),
+            Expr::Binary {
+                op:
+                    BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::IntDiv
+                    | BinOp::Mod
+                    | BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or,
+                lhs,
+                rhs,
+            } => {
+                stack.push(*rhs);
+                stack.push(*lhs);
+            }
+            Expr::Tuple(xs) | Expr::Array(xs) => stack.extend(xs.iter().copied()),
+            Expr::Annotated { expr: inner, .. } => stack.push(*inner),
+            Expr::Block {
+                stmts,
+                tail: Some(t),
+            } if stmts.is_empty() => stack.push(*t),
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn type_is_exact_reflexive(ast: &AstArena, root: TypeId, interner: &Interner) -> bool {
+    let mut stack = vec![root];
+    while let Some(tid) = stack.pop() {
+        let Some(ty) = ast.ty(tid) else {
+            return false;
+        };
+        match ty {
+            Type::Name(path) => {
+                let Some(name) = path.last().and_then(|s| interner.resolve(*s)) else {
+                    return false;
+                };
+                if !is_exact_int_type_name(name)
+                    && !matches!(name, "bool" | "rat" | "Utf8String" | "char" | "byte")
+                {
+                    return false;
+                }
+            }
+            Type::Array(elem) | Type::Range { base: elem, .. } => stack.push(*elem),
+            Type::Tuple(xs) => stack.extend(xs.iter().copied()),
+            _ => return false,
+        }
+    }
+    true
+}

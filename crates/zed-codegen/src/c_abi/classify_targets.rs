@@ -63,7 +63,7 @@ pub(super) fn classify_param(
         CAbiTarget::Aarch64Aapcs64 => classify_aapcs64_param(arena.get(pid), layout, regs),
         CAbiTarget::Win64 => classify_win64_param(arena.get(pid), is_agg, layout, regs),
         CAbiTarget::Wasm32 => {
-            if is_agg {
+            if is_agg && !is_wasm_single_scalar_agg(arena, cache, pid) {
                 Ok(ParamPassing::IndirectByPtr { reg_index: None })
             } else {
                 Ok(ParamPassing::WasmScalar)
@@ -247,9 +247,6 @@ fn classify_rv32_param(
         };
         return Ok(ParamPassing::IndirectByPtr { reg_index });
     }
-    if layout.align >= 8 && regs.int_used % 2 == 1 {
-        regs.int_used += 1;
-    }
     let need = if layout.size <= 4 { 1 } else { 2 };
     if regs.int_used + need <= 8 {
         let start = regs.int_used;
@@ -257,6 +254,16 @@ fn classify_rv32_param(
         return Ok(ParamPassing::DirectRegs {
             classes: vec![AbiRegClass::Integer; usize::from(need)],
             reg_indices: (start..start + need).collect(),
+        });
+    }
+    if need == 2 && regs.int_used == 7 {
+        regs.int_used = 8;
+        let stack_offset = regs.alloc_stack(4, 4, 4)?;
+        return Ok(ParamPassing::SplitRegStack {
+            classes: vec![AbiRegClass::Integer],
+            reg_indices: vec![7],
+            stack_offset,
+            stack_bytes: 4,
         });
     }
     regs.int_used = 8;
@@ -276,13 +283,27 @@ fn classify_cortex_m_param(
         regs.int_used += 1;
     }
     let words = layout.size.div_ceil(4);
-    if words <= 4 && regs.int_used + (words as u8) <= 4 {
+    let avail = u64::from(4u8.saturating_sub(regs.int_used));
+    if words <= avail {
         let count = words as u8;
         let start = regs.int_used;
         regs.int_used += count;
         return Ok(ParamPassing::DirectRegs {
             classes: vec![AbiRegClass::Integer; usize::from(count)],
             reg_indices: (start..start + count).collect(),
+        });
+    }
+    if regs.int_used < 4 && regs.stack_offset == 0 {
+        let start = regs.int_used;
+        let reg_words = 4 - start;
+        regs.int_used = 4;
+        let stack_bytes = layout.size.saturating_sub(u64::from(reg_words) * 4);
+        let stack_offset = regs.alloc_stack(stack_bytes, 4, 4)?;
+        return Ok(ParamPassing::SplitRegStack {
+            classes: vec![AbiRegClass::Integer; usize::from(reg_words)],
+            reg_indices: (start..4).collect(),
+            stack_offset,
+            stack_bytes,
         });
     }
     regs.int_used = 4;
@@ -292,6 +313,52 @@ fn classify_cortex_m_param(
         size: layout.size,
         align: layout.align.max(4),
     })
+}
+
+/// Returns `true` iff `root` is a WebAssembly single-element struct (iteratively
+/// unwrapping single non-zero-sized non-bitfield struct fields or 1-element arrays
+/// to one non-zero-sized scalar leaf per Clang `WebAssemblyABIInfo`).
+pub(super) fn is_wasm_single_scalar_agg(
+    arena: &CTypeArena,
+    cache: &LayoutCache,
+    root: CTypeId,
+) -> bool {
+    let mut cur = root;
+    loop {
+        let Some(ty) = arena.get(cur) else {
+            return false;
+        };
+        match ty {
+            CType::Struct(def) => {
+                let mut single: Option<CTypeId> = None;
+                for f in &def.fields {
+                    if f.bit_width.is_some() {
+                        return false;
+                    }
+                    let Some(flay) = cache.get(f.ty) else {
+                        return false;
+                    };
+                    if flay.is_zero_sized {
+                        continue;
+                    }
+                    if single.is_some() {
+                        return false;
+                    }
+                    single = Some(f.ty);
+                }
+                let Some(next) = single else {
+                    return false;
+                };
+                cur = next;
+            }
+            CType::Array { elem, len } if *len == 1 => cur = *elem,
+            CType::Array { .. } | CType::Union(_) | CType::TaggedUnion(_) => return false,
+            CType::Prim(_) | CType::Pointer { .. } | CType::FnPtr(_) | CType::Enum(_) => {
+                return true;
+            }
+            CType::Opaque { .. } => return false,
+        }
+    }
 }
 
 /// Returns `true` iff `root` has System V AMD64 psABI §3.2.3 return class `X87` / `X87UP`
@@ -337,9 +404,6 @@ pub(super) fn classify_sysv_eightbytes(
 ) -> Vec<AbiRegClass> {
     if root_layout.size > 16 || root_layout.has_unaligned_field {
         return vec![AbiRegClass::Memory];
-    }
-    if root_layout.size == 0 {
-        return Vec::new();
     }
     let num_eightbytes = if root_layout.size <= 8 { 1 } else { 2 };
     let mut classes = vec![AbiRegClass::NoClass; num_eightbytes];
@@ -407,10 +471,8 @@ fn mark_eightbytes(classes: &mut [AbiRegClass], start: u64, size: u64, cls: AbiR
         return;
     }
     let first = (start / 8) as usize;
-    let last = ((start + size - 1) / 8) as usize;
-    for slot in first..=last {
-        if let Some(entry) = classes.get_mut(slot) {
-            *entry = entry.merge_sysv(cls);
-        }
+    let end = start.saturating_add(size).div_ceil(8) as usize;
+    for entry in classes.iter_mut().take(end).skip(first) {
+        *entry = entry.merge_sysv(cls);
     }
 }

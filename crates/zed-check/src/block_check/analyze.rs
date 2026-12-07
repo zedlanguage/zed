@@ -6,14 +6,14 @@ use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{BindTarget, Expr, ExprId, Stmt, StmtId, primed_base_name};
+use zed_syntax::ast::{BindTarget, Decl, DeclId, Expr, ExprId, Stmt, StmtId, primed_base_name};
 use zed_types::TypeId;
 
 use crate::effects::{is_builtin_or_unresolved_callee, is_builtin_write_sink_name};
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
 
-use super::branches::block_always_diverges;
+use super::branches::{block_always_diverges, expr_has_loop_or_stream_effect};
 use super::diags::{
     BareExprInfo, UnmaskedBindingInfo, emit_multiple_bare_expressions, emit_unmasked_block_binding,
 };
@@ -272,7 +272,65 @@ fn scan_stmt(env: &mut TypeEnv, inputs: &CheckInputs<'_>, sid: StmtId, scan: &mu
         Stmt::Break | Stmt::While(_) | Stmt::Until(_) | Stmt::Error => {
             scan.has_loop_or_stream_effect = true;
         }
-        Stmt::Decl(_) | Stmt::Initial { .. } => {}
+        Stmt::Decl(did) => scan_decl_stmt(env, inputs, *did, sspan, scan),
+        Stmt::Initial { .. } => {}
+    }
+}
+
+fn scan_decl_stmt(
+    env: &TypeEnv,
+    inputs: &CheckInputs<'_>,
+    mut did: DeclId,
+    sspan: Span,
+    scan: &mut BlockScan,
+) {
+    let mut is_log_stmt = false;
+    while let Some(Decl::Annotated { annots, decl }) = inputs.ast.decl(did) {
+        if annots
+            .iter()
+            .any(|a| inputs.interner.resolve(a.name) == Some("log"))
+        {
+            is_log_stmt = true;
+        }
+        did = *decl;
+    }
+    let dspan = inputs.ast.decl_span(did).unwrap_or(sspan);
+    match inputs.ast.decl(did) {
+        Some(Decl::Bind {
+            local,
+            targets,
+            value,
+            ..
+        }) => {
+            scan_bind_targets(env, inputs.interner, *local, targets, dspan, true, scan);
+            if expr_has_loop_or_stream_effect(env, inputs, *value) {
+                scan.has_loop_or_stream_effect = true;
+            }
+        }
+        Some(Decl::Expr(e)) => {
+            if is_log_stmt {
+                scan.has_loop_or_stream_effect |= expr_has_loop_or_stream_effect(env, inputs, *e);
+            } else {
+                scan_expr_stmt(env, inputs, *e, sspan, scan);
+            }
+        }
+        Some(Decl::IndexedDef { local, name, .. }) => {
+            if *local {
+                scan.has_local_bind = true;
+            } else {
+                let ty = lookup_local_binding_type(env, *name, dspan);
+                scan.exposed.push((*name, dspan, ty, true));
+            }
+        }
+        Some(Decl::Push { target, .. })
+            if target
+                .path
+                .first()
+                .is_some_and(|&s| primed_base_name(inputs.interner, s).is_some()) =>
+        {
+            scan.has_loop_or_stream_effect = true;
+        }
+        _ => {}
     }
 }
 
@@ -426,53 +484,6 @@ fn is_builtin_void_sink_call(inputs: &CheckInputs<'_>, callee: ExprId) -> bool {
             .interner
             .resolve(*sym)
             .is_some_and(|n| is_builtin_write_sink_name(n) || n == "emit")
-}
-
-fn expr_has_loop_or_stream_effect(env: &TypeEnv, inputs: &CheckInputs<'_>, eid: ExprId) -> bool {
-    let mut stack = vec![eid];
-    while let Some(cur) = stack.pop() {
-        if let Some(chk) = env.blocks.deferred_empty_blocks.get(&cur)
-            && chk.has_loop_or_stream_effect
-        {
-            return true;
-        }
-        let Some(expr) = inputs.ast.expr(cur) else {
-            continue;
-        };
-        match expr {
-            Expr::MutMethodCall { .. } => return true,
-            Expr::Call { callee, .. } => {
-                if is_builtin_or_unresolved_callee(inputs.resolved, *callee)
-                    && matches!(inputs.ast.expr(*callee), Some(Expr::Name(s)) if inputs.interner.resolve(*s) == Some("emit"))
-                {
-                    return true;
-                }
-            }
-            Expr::MethodCall { method, .. } => {
-                if inputs.interner.resolve(*method) == Some("emit") {
-                    return true;
-                }
-            }
-            Expr::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                stack.push(*then_branch);
-                if let Some(eb) = else_branch {
-                    stack.push(*eb);
-                }
-            }
-            Expr::Match { arms, .. } => {
-                for arm in arms {
-                    stack.push(arm.body);
-                }
-            }
-            Expr::For { body, .. } | Expr::Loop { body, .. } => stack.push(*body),
-            _ => {}
-        }
-    }
-    false
 }
 
 fn single_bare_value_type(

@@ -16,9 +16,9 @@ pub(crate) fn check_primary_key_evolution(
     from: &ValidatedStoreSchema,
     to: &ValidatedStoreSchema,
     indexed: &IndexedPlan,
-    mode: MigrationMode,
+    _mode: MigrationMode,
     interner: &Interner,
-    changes: &mut Vec<MigrationChange>,
+    _changes: &mut Vec<MigrationChange>,
     diags: &mut Vec<DiagDoc>,
 ) {
     let from_pks: Vec<SymId> = from
@@ -35,12 +35,12 @@ pub(crate) fn check_primary_key_evolution(
         return;
     }
     match indexed.pk_rebuild {
-        Some((injective, _)) => {
-            changes.push(MigrationChange {
-                kind: MigrationChangeKind::PrimaryKeyRebuilt,
-                subject: to.raw.name,
-                lossless: injective || mode == MigrationMode::StrictLossless,
-            });
+        Some(_) => {
+            diags.push(DiagDoc::error(
+                E_STORE_MIGRATION_BREAKING,
+                to.raw.span,
+                "primary-key rebuild is not supported by the R7-03b runtime (`RuntimeMigrationStep` has no RebuildPrimaryKey)",
+            ));
         }
         None => {
             let sname = sym_name(interner, to.raw.name);

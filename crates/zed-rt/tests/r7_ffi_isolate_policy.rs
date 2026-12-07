@@ -11,6 +11,7 @@ use std::io::{self, Cursor, Read, Write};
 use zed_rt::ffi_arena::FfiArenaLimits;
 use zed_rt::ffi_handle::{
     FailureAtom, FfiHandleRegistry, HandleConsumePolicy, HandleId, HandleKind, HandleSpec,
+    HandleState,
 };
 use zed_rt::ffi_isolate::{
     AUDIT_ARCH_AARCH64, AUDIT_ARCH_X86_64, BPF_MAX_INSNS, BpfInsn, CompiledSeccompFilter,
@@ -28,9 +29,56 @@ use zed_rt::{OwnedWord, RtHeap};
 const OP_ECHO_ARENA: u32 = 1;
 const OP_FAULT_REPLY: u32 = 2;
 
+fn mk_fd(raw_fd: i64, keeps: Vec<HandleId>) -> HandleSpec {
+    HandleSpec {
+        kind: HandleKind::IntegerFd {
+            raw_fd,
+            min_valid: 0,
+        },
+        policy: HandleConsumePolicy::AutoRelease {
+            release_fn: "close".to_owned(),
+        },
+        keeps,
+        not_passed_during_stop: false,
+    }
+}
+
+struct ScriptedReader {
+    eintr_once: bool,
+    err_kind: Option<io::ErrorKind>,
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for ScriptedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.eintr_once {
+            self.eintr_once = false;
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"));
+        }
+        if let Some(kind) = self.err_kind {
+            return Err(io::Error::new(kind, "read err"));
+        }
+        let n = (self.data.len() - self.pos).min(buf.len());
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+struct ErrWriter(io::ErrorKind);
+
+impl Write for ErrWriter {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(self.0, "write err"))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
-fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(), Box<dyn Error>> {
-    // 1. FailureAtom::Signal & FailureAtom::Exit checks.
+fn failure_atoms_and_config_scalar_validation() -> Result<(), Box<dyn Error>> {
     assert_eq!(FailureAtom::Signal.atom_name(), "signal");
     assert_eq!(FailureAtom::Signal.tag(), 8);
     assert_eq!(FailureAtom::Signal.builtin_word(), None);
@@ -38,72 +86,49 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
     assert_eq!(FailureAtom::Exit.tag(), 9);
     assert_eq!(FailureAtom::Exit.builtin_word(), None);
 
-    // 2. IsolateConfig / IsolateLimits / RestrictPolicy fail-closed validation.
     let base = IsolateConfig::new("libpng16");
     base.validate()?;
-    let mut c = base.clone();
-    c.library = "/tmp/lib.so".to_owned();
-    assert!(matches!(
-        c.validate(),
-        Err(IsolateFailure::InvalidConfig {
-            field: "library",
-            ..
-        })
-    ));
-    let mut c = base.clone();
-    c.library = ".".to_owned();
-    assert!(matches!(
-        c.validate(),
-        Err(IsolateFailure::InvalidConfig {
-            field: "library",
-            ..
-        })
-    ));
-    let mut c = base.clone();
-    c.worker_dispatch_arg = "../evil".to_owned();
-    assert!(matches!(
-        c.validate(),
-        Err(IsolateFailure::InvalidConfig {
-            field: "worker_dispatch_arg",
-            ..
-        })
-    ));
-    let mut c = base.clone();
-    c.limits.memory_bytes = 1024;
-    assert!(matches!(
-        c.validate(),
-        Err(IsolateFailure::InvalidConfig {
-            field: "memory_bytes",
-            ..
-        })
-    ));
-    let mut c = base.clone();
-    c.limits.cpu_secs = 0;
-    assert!(matches!(
-        c.validate(),
-        Err(IsolateFailure::InvalidConfig {
-            field: "cpu_secs",
-            ..
-        })
-    ));
-    let mut c = base.clone();
-    c.limits.call_timeout_ms = 0;
-    assert!(matches!(
-        c.validate(),
-        Err(IsolateFailure::InvalidConfig {
-            field: "call_timeout_ms",
-            ..
-        })
-    ));
-    let mut c = base.clone();
-    c.limits.max_payload_bytes = 8;
-    assert!(matches!(
-        c.validate(),
-        Err(IsolateFailure::InvalidConfig {
-            field: "max_payload_bytes",
-            ..
-        })
-    ));
+    for (mutator, exp_field) in [
+        (
+            |c: &mut IsolateConfig| c.library = "/tmp/lib.so".to_owned(),
+            "library",
+        ),
+        (
+            |c: &mut IsolateConfig| c.library = ".".to_owned(),
+            "library",
+        ),
+        (
+            |c: &mut IsolateConfig| c.worker_dispatch_arg = "../evil".to_owned(),
+            "worker_dispatch_arg",
+        ),
+        (
+            |c: &mut IsolateConfig| c.limits.memory_bytes = 1024,
+            "memory_bytes",
+        ),
+        (|c: &mut IsolateConfig| c.limits.cpu_secs = 0, "cpu_secs"),
+        (
+            |c: &mut IsolateConfig| c.limits.call_timeout_ms = 0,
+            "call_timeout_ms",
+        ),
+        (
+            |c: &mut IsolateConfig| c.limits.max_payload_bytes = 8,
+            "max_payload_bytes",
+        ),
+    ] as [(fn(&mut IsolateConfig), &str); 7]
+    {
+        let mut c = base.clone();
+        mutator(&mut c);
+        assert!(matches!(
+            c.validate(),
+            Err(IsolateFailure::InvalidConfig { field, .. }) if field == exp_field
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn config_paths_ports_env_and_digest_canonicalization() -> Result<(), Box<dyn Error>> {
+    let base = IsolateConfig::new("libpng16");
     for bad_path in ["relative/path", "/a/../b", "/a\\b", "/a\0b", "/a\nb"] {
         let mut c = base.clone();
         c.restrict.read_paths = vec![bad_path.to_owned()];
@@ -145,7 +170,6 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
         })
     ));
 
-    // Config digest canonicalizes path/port order & duplicates.
     let mut c1 = base.clone();
     c1.restrict.read_paths = vec!["/b".to_owned(), "/a".to_owned(), "/a".to_owned()];
     c1.restrict.write_paths = vec!["/w2".to_owned(), "/w1".to_owned()];
@@ -164,8 +188,12 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
         compute_isolate_config_digest(&c1),
         compute_isolate_config_digest(&base)
     );
+    Ok(())
+}
 
-    // 3. Landlock ABI 0..=6 compilation, overlapping read+write merge, attr sizes, & wire codec.
+#[test]
+fn landlock_abi_compilation_and_policy_wire_codec() -> Result<(), Box<dyn Error>> {
+    let base = IsolateConfig::new("libpng16");
     let mut ll_cfg = base.clone();
     ll_cfg.restrict.read_paths = vec!["/data".to_owned(), "/shared".to_owned()];
     ll_cfg.restrict.write_paths = vec!["/shared".to_owned()];
@@ -182,13 +210,13 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
         (99, 24),
     ] {
         let plan = compile_landlock_plan(&ll_cfg, abi)?;
-        assert_eq!(plan.abi, abi.min(6));
-        assert_eq!(plan.ruleset_attr_size(), exp_sz);
-        assert_eq!(plan.path_rules.len(), 2);
+        assert_eq!(
+            (plan.abi, plan.ruleset_attr_size(), plan.path_rules.len()),
+            (abi.min(6), exp_sz, 2)
+        );
         assert_eq!(plan.net_port_rules.len(), if abi >= 4 { 2 } else { 0 });
         assert_eq!(plan.scoped != 0, abi >= 6);
     }
-    // P0-1 regression: `compile_sandbox_policy` MUST fail closed on `Strict` + `abi == 0`.
     let mut strict_no_ll = base.clone();
     strict_no_ll.restrict.enforcement = SandboxEnforcement::Strict;
     assert!(matches!(
@@ -210,44 +238,42 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
         bad_pol[idx] = val;
         assert!(decode_sandbox_policy_bytes(&bad_pol).is_err());
     }
-    let mut wire_cfg = base.clone();
+    let mut trailing_pol = pol_bytes;
+    trailing_pol.push(0);
+    assert!(decode_sandbox_policy_bytes(&trailing_pol).is_err());
+    Ok(())
+}
+
+#[test]
+fn policy_wire_decoder_rejects_corrupt_fields() -> Result<(), Box<dyn Error>> {
+    let mut wire_cfg = IsolateConfig::new("libpng16");
     wire_cfg.restrict.read_paths = vec!["/abc".to_owned()];
     wire_cfg.restrict.allow_network = true;
     wire_cfg.restrict.allowed_tcp_ports = vec![443];
     let w_encoded = encode_sandbox_policy_bytes(&compile_sandbox_policy(&wire_cfg, 6)?);
-    // P0-5 wire regressions: abi > LANDLOCK_MAX_ABI, traversal path, port == 0, invalid BPF.
-    let mut bad_abi = w_encoded.clone();
-    bad_abi[20..24].copy_from_slice(&99u32.to_le_bytes());
-    assert!(decode_sandbox_policy_bytes(&bad_abi).is_err());
-    let mut bad_path_trav = w_encoded.clone();
-    bad_path_trav[56..60].copy_from_slice(b"/../");
-    assert!(decode_sandbox_policy_bytes(&bad_path_trav).is_err());
-    let mut zero_port = w_encoded.clone();
-    zero_port[72..74].copy_from_slice(&0u16.to_le_bytes());
-    assert!(decode_sandbox_policy_bytes(&zero_port).is_err());
-    let mut bad_bpf_wire = w_encoded.clone();
-    bad_bpf_wire[86..88].copy_from_slice(&0x9999u16.to_le_bytes());
-    assert!(decode_sandbox_policy_bytes(&bad_bpf_wire).is_err());
-    let mut bad_pc = w_encoded.clone();
-    bad_pc[48..52].copy_from_slice(&5000u32.to_le_bytes());
-    assert!(decode_sandbox_policy_bytes(&bad_pc).is_err());
-    let mut bad_utf8 = w_encoded.clone();
-    bad_utf8[56] = 0xFF;
-    assert!(decode_sandbox_policy_bytes(&bad_utf8).is_err());
-    let mut bad_nc = w_encoded.clone();
-    bad_nc[68..72].copy_from_slice(&5000u32.to_le_bytes());
-    assert!(decode_sandbox_policy_bytes(&bad_nc).is_err());
-    let mut zero_insns = w_encoded.clone();
-    zero_insns[82..86].copy_from_slice(&0u32.to_le_bytes());
-    assert!(decode_sandbox_policy_bytes(&zero_insns).is_err());
-    let mut huge_insns = w_encoded;
-    huge_insns[82..86].copy_from_slice(&((BPF_MAX_INSNS as u32) + 1).to_le_bytes());
-    assert!(decode_sandbox_policy_bytes(&huge_insns).is_err());
-    let mut trailing_pol = pol_bytes;
-    trailing_pol.push(0);
-    assert!(decode_sandbox_policy_bytes(&trailing_pol).is_err());
 
-    // 4. Seccomp-bpf compilation & full-program BPF verification on x86_64 and aarch64.
+    let mutations: [(usize, &[u8]); 9] = [
+        (20, &99u32.to_le_bytes()),
+        (56, b"/../"),
+        (72, &0u16.to_le_bytes()),
+        (86, &0x9999u16.to_le_bytes()),
+        (48, &5000u32.to_le_bytes()),
+        (56, &[0xFF]),
+        (68, &5000u32.to_le_bytes()),
+        (82, &0u32.to_le_bytes()),
+        (82, &((BPF_MAX_INSNS as u32) + 1).to_le_bytes()),
+    ];
+    for (off, patch) in mutations {
+        let mut corrupted = w_encoded.clone();
+        corrupted[off..off + patch.len()].copy_from_slice(patch);
+        assert!(decode_sandbox_policy_bytes(&corrupted).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn seccomp_bpf_arch_policies_and_verifier_edges() -> Result<(), Box<dyn Error>> {
+    let base = IsolateConfig::new("libpng16");
     for (arch, audit, ptrace_nr, exec_nr, clone_nr, clone3_nr, sock_nr, benign_nr) in [
         (
             SeccompArch::X86_64,
@@ -305,84 +331,23 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
             );
         }
     }
-    // P0-5 full-program BPF verification: untaken invalid opcode, untaken OOB jump,
-    // non-zero jt/jf on LD/RET, LD falling off end, and non-RET final instruction MUST all fail!
+    Ok(())
+}
+
+#[test]
+fn seccomp_bpf_verifier_rejects_malformed_programs_and_sandbox_report_codec()
+-> Result<(), Box<dyn Error>> {
+    let i = |code, jt, jf, k| BpfInsn { code, jt, jf, k };
     let bad_bpf_cases = [
         vec![],
-        vec![BpfInsn {
-            code: 0x20,
-            jt: 0,
-            jf: 0,
-            k: 99,
-        }],
-        vec![
-            BpfInsn {
-                code: 0x20,
-                jt: 1,
-                jf: 0,
-                k: 0,
-            },
-            BpfInsn {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-        ],
-        vec![BpfInsn {
-            code: 0x20,
-            jt: 0,
-            jf: 0,
-            k: 0,
-        }],
-        vec![BpfInsn {
-            code: 0x06,
-            jt: 1,
-            jf: 0,
-            k: 0,
-        }],
-        vec![BpfInsn {
-            code: 0x99,
-            jt: 0,
-            jf: 0,
-            k: 0,
-        }],
-        vec![BpfInsn {
-            code: 0x15,
-            jt: 10,
-            jf: 10,
-            k: 0,
-        }],
-        // Untaken branch carries invalid opcode `0x99` (pc 0 returns immediately on taken path!).
-        vec![
-            BpfInsn {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: SECCOMP_RET_ALLOW,
-            },
-            BpfInsn {
-                code: 0x99,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-        ],
-        // Non-RET final instruction (jump whose targets are in-bounds? No, final instruction is jump).
-        vec![
-            BpfInsn {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: SECCOMP_RET_ALLOW,
-            },
-            BpfInsn {
-                code: 0x15,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-        ],
+        vec![i(0x20, 0, 0, 99)],
+        vec![i(0x20, 1, 0, 0), i(0x06, 0, 0, 0)],
+        vec![i(0x20, 0, 0, 0)],
+        vec![i(0x06, 1, 0, 0)],
+        vec![i(0x99, 0, 0, 0)],
+        vec![i(0x15, 10, 10, 0)],
+        vec![i(0x06, 0, 0, SECCOMP_RET_ALLOW), i(0x99, 0, 0, 0)],
+        vec![i(0x06, 0, 0, SECCOMP_RET_ALLOW), i(0x15, 0, 0, 0)],
     ];
     for insns in bad_bpf_cases {
         let f = CompiledSeccompFilter {
@@ -396,7 +361,6 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
         ));
     }
 
-    // 5. SandboxReport wire round-trip & error paths.
     let sr = SandboxReport {
         dumpable_disabled: true,
         rlimits_applied: true,
@@ -414,8 +378,11 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
         m[idx] = val;
         assert!(SandboxReport::from_wire_bytes(&m).is_err());
     }
+    Ok(())
+}
 
-    // 6. Framed IPC wire round-trip, anti-OOM limits, digest check, & in-process `serve_worker_io`.
+#[test]
+fn framed_ipc_codec_limits_and_scripted_io_errors() -> Result<(), Box<dyn Error>> {
     let mut heap = RtHeap::new();
     let w = OwnedWord::int(123_456);
     let req = encode_call_request(
@@ -437,7 +404,7 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
             &heap,
             w.as_ref(&heap)?,
             &FfiArenaLimits::DEFAULT,
-            8,
+            8
         ),
         Err(IsolateFailure::ResourceLimit {
             kind: "max_payload_bytes",
@@ -464,42 +431,10 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
         read_frame(&mut Cursor::new(&wire[..IPC_FRAME_HEADER_BYTES + 1]), 4096),
         Err(IsolateFailure::Lost { .. })
     ));
-
-    // Scripted `Read` / `Write` exercising EINTR retry, BrokenPipe -> Lost, and Other -> Io.
-    struct ScriptedReader {
-        eintr_once: bool,
-        err_kind: Option<io::ErrorKind>,
-        data: Vec<u8>,
-        pos: usize,
-    }
-    impl Read for ScriptedReader {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.eintr_once {
-                self.eintr_once = false;
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"));
-            }
-            if let Some(kind) = self.err_kind {
-                return Err(io::Error::new(kind, "read err"));
-            }
-            let n = (self.data.len() - self.pos).min(buf.len());
-            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-            self.pos += n;
-            Ok(n)
-        }
-    }
-    struct ErrWriter(io::ErrorKind);
-    impl Write for ErrWriter {
-        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::new(self.0, "write err"))
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
     let mut eintr_r = ScriptedReader {
         eintr_once: true,
         err_kind: None,
-        data: wire.clone(),
+        data: wire,
         pos: 0,
     };
     assert_eq!(read_frame(&mut eintr_r, 4096)?, req);
@@ -534,6 +469,25 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
             ..
         })
     ));
+    Ok(())
+}
+
+#[test]
+fn framed_ipc_corrupt_slices_and_serve_worker_io() -> Result<(), Box<dyn Error>> {
+    let mut heap = RtHeap::new();
+    let w = OwnedWord::int(7);
+    let req = encode_call_request(
+        7,
+        OP_ECHO_ARENA,
+        vec![HandleId::new(1, 2)],
+        &heap,
+        w.as_ref(&heap)?,
+        &FfiArenaLimits::DEFAULT,
+        4096,
+    )?;
+    heap.release(w).map_err(|e| e.to_string())?;
+    let mut wire = Vec::new();
+    encode_frame_into(&req, 4096, &mut wire)?;
     assert!(decode_frame_slice(&wire[..10], 4096).is_err());
     assert!(decode_frame_slice(&wire[..wire.len() - 1], 4096).is_err());
     assert!(matches!(
@@ -548,7 +502,7 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
         m[off] = byte;
         assert!(decode_frame_slice(&m, 4096).is_err());
     }
-    let too_many_handles = IsolateFrame::new(
+    let too_many = IsolateFrame::new(
         IsolateFrameKind::Request,
         1,
         1,
@@ -556,23 +510,25 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
         Vec::new(),
     );
     assert!(matches!(
-        encode_frame_into(&too_many_handles, 4096, &mut wire),
+        encode_frame_into(&too_many, 4096, &mut wire),
         Err(IsolateFailure::ResourceLimit {
             kind: "frame_handles",
             ..
         })
     ));
-    let too_big_payload =
-        IsolateFrame::new(IsolateFrameKind::Request, 1, 1, Vec::new(), vec![0; 128]);
+    let too_big = IsolateFrame::new(IsolateFrameKind::Request, 1, 1, Vec::new(), vec![0; 128]);
     assert!(matches!(
-        encode_frame_into(&too_big_payload, 64, &mut wire),
+        encode_frame_into(&too_big, 64, &mut wire),
         Err(IsolateFailure::ResourceLimit {
             kind: "max_payload_bytes",
             ..
         })
     ));
+    Ok(())
+}
 
-    // In-process `serve_worker_io` covering Request->Ok, Request->Fault, unexpected kind, and Shutdown.
+#[test]
+fn serve_worker_io_handles_requests_faults_and_broken_pipes() -> Result<(), Box<dyn Error>> {
     let mut in_stream = Vec::new();
     let f1 = IsolateFrame::new(
         IsolateFrameKind::Request,
@@ -624,33 +580,19 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
         read_frame(&mut out_cur, 4096),
         Err(IsolateFailure::Lost { .. })
     ));
-    // Corrupt frame and write-error propagation in `serve_worker_io`.
-    struct BrokenWriter;
-    impl Write for BrokenWriter {
-        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken"))
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let bad_hdr = [0u8; 64];
+
     let mut scratch_out = Vec::new();
+    let noop = |_: u32, _: &[HandleId], _: &[u8]| WorkerDispatchResult::Ok(Vec::new());
     assert!(matches!(
-        serve_worker_io(
-            &mut Cursor::new(&bad_hdr),
-            &mut scratch_out,
-            4096,
-            |_, _, _| { WorkerDispatchResult::Ok(Vec::new()) }
-        ),
+        serve_worker_io(&mut Cursor::new(&[0u8; 64]), &mut scratch_out, 4096, noop),
         Err(IsolateFailure::ProtocolError { .. })
     ));
     assert!(matches!(
         serve_worker_io(
             &mut Cursor::new(&in_stream),
-            &mut BrokenWriter,
+            &mut ErrWriter(io::ErrorKind::BrokenPipe),
             4096,
-            |_, _, _| { WorkerDispatchResult::Ok(Vec::new()) }
+            noop
         ),
         Err(IsolateFailure::Lost { .. })
     ));
@@ -659,123 +601,67 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
     assert!(matches!(
         serve_worker_io(
             &mut Cursor::new(&hs_only),
-            &mut BrokenWriter,
+            &mut ErrWriter(io::ErrorKind::BrokenPipe),
             4096,
-            |_, _, _| { WorkerDispatchResult::Ok(Vec::new()) }
+            noop
         ),
         Err(IsolateFailure::Lost { .. })
     ));
+    Ok(())
+}
 
-    // 7. HandleLossTracker out-of-order tracking, middle+last untrack, dead skip, & pinned-word error.
+#[test]
+fn handle_loss_tracker_cascade_untracked_dead_and_pinned_atomicity() -> Result<(), Box<dyn Error>> {
     let mut reg = FfiHandleRegistry::new();
-    let h_parent = reg.register(HandleSpec {
-        kind: HandleKind::IntegerFd {
-            raw_fd: 3,
-            min_valid: 0,
-        },
-        policy: HandleConsumePolicy::AutoRelease {
-            release_fn: "close".to_owned(),
-        },
-        keeps: Vec::new(),
-        not_passed_during_stop: false,
-    })?;
-    let h_child = reg.register(HandleSpec {
-        kind: HandleKind::IntegerFd {
-            raw_fd: 4,
-            min_valid: 0,
-        },
-        policy: HandleConsumePolicy::AutoRelease {
-            release_fn: "close".to_owned(),
-        },
-        keeps: vec![h_parent],
-        not_passed_during_stop: false,
-    })?;
+    let h_parent = reg.register(mk_fd(3, Vec::new()))?;
+    let h_child = reg.register(mk_fd(4, vec![h_parent]))?;
     let mut tracker = HandleLossTracker::new();
     assert!(tracker.is_empty());
     tracker.track(h_child);
     tracker.track(h_parent);
-    tracker.track(h_parent); // idempotent
+    tracker.track(h_parent);
     assert!(tracker.contains(h_parent));
-    assert!(tracker.untrack(h_child));
-    assert!(!tracker.untrack(h_child));
-    // External (untracked) `h_child` still depends on `h_parent` -> fails closed!
-    assert!(matches!(
-        tracker.mark_all_lost(&mut reg, None),
-        Err(IsolateFailure::Handle(_))
-    ));
-    // Tracking `h_child` too lets reverse+retry sweep mark both `#lost` cleanly!
-    tracker.track(h_child);
+    assert!(tracker.untrack(h_child) && !tracker.untrack(h_child));
+    // Untracked live dependent `h_child` cascades cleanly to `Lost` alongside `h_parent`!
     assert_eq!(tracker.mark_all_lost(&mut reg, None)?, 2);
+    assert_eq!(reg.state(h_parent), Some(HandleState::Lost));
+    assert_eq!(reg.state(h_child), Some(HandleState::Lost));
 
-    // Dead-handle skip, last-element untrack, clone/debug, and missing-heap pinned-word error.
-    let h_dead = reg.register(HandleSpec {
-        kind: HandleKind::IntegerFd {
-            raw_fd: 5,
-            min_valid: 0,
-        },
-        policy: HandleConsumePolicy::AutoRelease {
-            release_fn: "close".to_owned(),
-        },
-        keeps: Vec::new(),
-        not_passed_during_stop: false,
-    })?;
+    let h_dead = reg.register(mk_fd(5, Vec::new()))?;
     reg.mark_lost(h_dead, None)?;
     let mut t2 = HandleLossTracker::new();
     t2.track(h_dead);
-    assert!(t2.untrack(h_dead)); // untracks the LAST element (`pos == order.len()`)
+    assert!(t2.untrack(h_dead));
     t2.track(h_dead);
     let t2_clone = t2.clone();
     assert_eq!(t2_clone.len(), 1);
     assert!(!format!("{t2_clone:?}").is_empty());
     assert_eq!(t2.mark_all_lost(&mut reg, None)?, 0);
 
+    let mut heap = RtHeap::new();
     let pin_w = heap.alloc_bytes_owned(b"pin-policy")?;
-    let h_pin = reg.register_with_pinned_word(
-        HandleSpec {
-            kind: HandleKind::IntegerFd {
-                raw_fd: 6,
-                min_valid: 0,
-            },
-            policy: HandleConsumePolicy::AutoRelease {
-                release_fn: "close".to_owned(),
-            },
-            keeps: Vec::new(),
-            not_passed_during_stop: false,
-        },
-        &pin_w,
-        &mut heap,
-    )?;
-    // P0-3 atomic pre-check regression: `MissingHeapForPinnedWord` MUST leave tracker AND
-    // registry 100% intact (zero dropped handles!) so a subsequent call with `Some(&mut heap)` succeeds.
-    let h_extra = reg.register(HandleSpec {
-        kind: HandleKind::IntegerFd {
-            raw_fd: 7,
-            min_valid: 0,
-        },
-        policy: HandleConsumePolicy::AutoRelease {
-            release_fn: "close".to_owned(),
-        },
-        keeps: Vec::new(),
-        not_passed_during_stop: false,
-    })?;
+    let h_pin = reg.register_with_pinned_word(mk_fd(6, Vec::new()), &pin_w, &mut heap)?;
+    let h_extra = reg.register(mk_fd(7, Vec::new()))?;
     t2.track(h_pin);
     t2.track(h_extra);
     assert!(matches!(
         t2.mark_all_lost(&mut reg, None),
         Err(IsolateFailure::Handle(_))
     ));
-    assert_eq!(
-        t2.len(),
-        2,
-        "failed mark_all_lost must preserve all tracked handles"
-    );
+    assert_eq!(t2.len(), 2);
     assert!(t2.contains(h_pin) && t2.contains(h_extra));
     assert!(reg.is_live(h_pin) && reg.is_live(h_extra));
     assert_eq!(t2.mark_all_lost(&mut reg, Some(&mut heap))?, 2);
     heap.release(pin_w).map_err(|e| e.to_string())?;
     assert_eq!(heap.live_objects(), 0);
+    reg.audit_scope_exit()?;
+    Ok(())
+}
 
-    // P0-3 reverse-tracked + untrack-swapped chain with `keeps` AND `HeldBuffer` edges.
+#[test]
+fn handle_loss_tracker_reverse_chain_slot_collisions_and_failure_atoms()
+-> Result<(), Box<dyn Error>> {
+    let mut reg = FfiHandleRegistry::new();
     let mut chain_ids = Vec::new();
     for i in 0..16u64 {
         let (kind, keeps) = if i == 15 {
@@ -820,28 +706,19 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
     chain_tr.track(chain_ids[5]);
     assert_eq!(chain_tr.mark_all_lost(&mut reg, None)?, 16);
     reg.audit_scope_exit()?;
+    Ok(())
+}
 
-    // Deterministic `SlotIdxMap` collision (`slot 1` vs `slot 9` in `cap = 8` table),
-    // untracked external `keeps`/`HeldBuffer` parents, and non-first blocked handle.
+#[test]
+fn handle_loss_tracker_slot_collisions_cascade_and_failure_atoms() -> Result<(), Box<dyn Error>> {
     let mut probe_reg = FfiHandleRegistry::new();
-    let mk_fd = |fd: i64, keeps: Vec<_>| HandleSpec {
-        kind: HandleKind::IntegerFd {
-            raw_fd: fd,
-            min_valid: 0,
-        },
-        policy: HandleConsumePolicy::AutoRelease {
-            release_fn: "close".to_owned(),
-        },
-        keeps,
-        not_passed_during_stop: false,
-    };
-    let ext_parent = probe_reg.register(mk_fd(10, Vec::new()))?; // slot 0 (untracked)
-    let h_a = probe_reg.register(mk_fd(11, vec![ext_parent]))?; // slot 1
+    let ext_parent = probe_reg.register(mk_fd(10, Vec::new()))?;
+    let h_a = probe_reg.register(mk_fd(11, vec![ext_parent]))?;
     for i in 0..7i64 {
-        let _ = probe_reg.register(mk_fd(20 + i, Vec::new()))?; // slots 2..=8
+        let _ = probe_reg.register(mk_fd(20 + i, Vec::new()))?;
     }
-    let h_b = probe_reg.register(mk_fd(30, vec![h_a]))?; // slot 9 (collides with slot 1 mod 8)
-    let h_c = probe_reg.register(mk_fd(31, vec![h_b]))?; // slot 10 (probes slot 9)
+    let h_b = probe_reg.register(mk_fd(30, vec![h_a]))?;
+    let h_c = probe_reg.register(mk_fd(31, vec![h_b]))?;
     let h_ext_buf = probe_reg.register(HandleSpec {
         kind: HandleKind::HeldBuffer {
             raw_addr: 0x9000,
@@ -854,22 +731,23 @@ fn config_landlock_abi1_to_6_seccomp_bpf_ipc_and_handle_loss_edges() -> Result<(
         },
         keeps: Vec::new(),
         not_passed_during_stop: false,
-    })?; // slot 11
+    })?;
     let mut probe_tr = HandleLossTracker::new();
     for id in [h_a, h_b, h_c, h_ext_buf] {
         probe_tr.track(id);
     }
     assert_eq!(probe_tr.mark_all_lost(&mut probe_reg, None)?, 4);
+
     let h_free = probe_reg.register(mk_fd(40, Vec::new()))?;
     let h_blk_parent = probe_reg.register(mk_fd(41, Vec::new()))?;
-    let _h_blk_child = probe_reg.register(mk_fd(42, vec![h_blk_parent]))?;
+    let h_blk_child = probe_reg.register(mk_fd(42, vec![h_blk_parent]))?;
     probe_tr.track(h_free);
     probe_tr.track(h_blk_parent);
-    assert!(matches!(
-        probe_tr.mark_all_lost(&mut probe_reg, None),
-        Err(IsolateFailure::Handle(_))
-    ));
-    assert!(probe_reg.is_live(h_free) && probe_reg.is_live(h_blk_parent));
+    assert_eq!(probe_tr.mark_all_lost(&mut probe_reg, None)?, 3);
+    assert_eq!(probe_reg.state(h_free), Some(HandleState::Lost));
+    assert_eq!(probe_reg.state(h_blk_parent), Some(HandleState::Lost));
+    assert_eq!(probe_reg.state(h_blk_child), Some(HandleState::Lost));
+
     assert_eq!(
         IsolateFailure::Io {
             op: "x",

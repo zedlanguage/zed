@@ -14,12 +14,13 @@ use zed_syntax::ast::{AstArena, DeclId, ExprId};
 
 use crate::effects::EffectTable;
 
+use super::hof_carry::{OuterCaptures, make_invalid_facet_violation, param_bit};
 use super::lattice::{TaintLattice, TaintSet};
 use super::sink_flow::SinkFlowState;
 use super::sink_val::ParamFnCall;
 use super::sinks::{SanitizerAuditEntry, TaintConfig, TaintViolation, make_return_violation};
 use super::transfer::{TaintVal, extract_secret_subset, untrusted_id};
-use super::{TaintSummary, TaintTable, compute_taint_summary_digest};
+use super::{TaintSummary, TaintTable, compute_taint_summary_digest, tv_to_summary};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum TaintNodeKey {
@@ -65,18 +66,21 @@ pub(super) struct TaintBuilder<'a> {
     pub(super) config: &'a TaintConfig,
     pub(super) lattice: TaintLattice,
     pub(super) nodes: Vec<CallableMeta>,
+    pub(super) node_parent: Vec<Option<u32>>,
     pub(super) node_idx: FastHashMap<TaintNodeKey, u32>,
     pub(super) binder_defs: FastHashMap<(SymId, Span), DefId>,
     pub(super) port_defs: FastHashSet<DefId>,
     pub(super) def_var_taint: FastHashMap<DefId, TaintVal>,
-    pub(super) def_outer_pmask: FastHashMap<DefId, (u32, u64)>,
+    pub(super) def_outer_pmask: FastHashMap<DefId, OuterCaptures>,
     pub(super) def_readers: FastHashMap<DefId, Vec<usize>>,
-    pub(super) node_captured_pmask: Vec<Option<(u32, u64)>>,
+    pub(super) def_reader_seen: FastHashSet<(DefId, usize)>,
+    pub(super) node_captured_pmask: Vec<OuterCaptures>,
     pub(super) lambda_param_taint: FastHashMap<(ExprId, usize), TaintSet>,
     pub(super) raw_alias_binds: Vec<(DefId, ExprId)>,
     pub(super) local_fn_aliases: FastHashMap<DefId, Vec<u32>>,
     pub(super) flows: SinkFlowState,
     pub(super) value_bind_nodes: FastHashMap<DefId, u32>,
+    pub(super) bind_alias_defs: FastHashMap<DefId, Vec<DefId>>,
     pub(super) method_defs: FastHashMap<SymId, Vec<u32>>,
     pub(super) fn_defs: FastHashMap<SymId, Vec<u32>>,
     pub(super) sanitizer_by_def: FastHashMap<DefId, usize>,
@@ -88,6 +92,7 @@ pub(super) struct TaintBuilder<'a> {
     pub(super) cur_sink_pmask: u64,
     pub(super) node_sink_pmask: Vec<u64>,
     pub(super) node_param_fn_calls: Vec<Vec<ParamFnCall>>,
+    pub(super) node_param_fn_seen: Vec<FastHashSet<ParamFnCall>>,
 }
 
 /// Runs dead-branch-excluded `O(|AST| + V + E)` taint analysis over a unit using
@@ -138,6 +143,10 @@ pub fn analyze_unit_taint_with_config(
 
     b.record_flows = false;
     b.check_all_callables(&summaries, &mut expr_vals, &mut violations);
+    if b.lattice.overflowed() {
+        let span = b.nodes.first().map_or_else(Span::synthetic, |n| n.span);
+        violations.push(make_invalid_facet_violation(span));
+    }
 
     violations.sort_by_key(|v| (v.span.file.0, v.span.start, v.span.end));
     for v in &violations {
@@ -170,18 +179,21 @@ impl<'a> TaintBuilder<'a> {
             config,
             lattice: config.base_lattice.clone(),
             nodes: Vec::new(),
+            node_parent: Vec::new(),
             node_idx: FastHashMap::default(),
             binder_defs,
             port_defs: FastHashSet::default(),
             def_var_taint: FastHashMap::default(),
             def_outer_pmask: FastHashMap::default(),
             def_readers: FastHashMap::default(),
+            def_reader_seen: FastHashSet::default(),
             node_captured_pmask: Vec::new(),
             lambda_param_taint: FastHashMap::default(),
             raw_alias_binds: Vec::new(),
             local_fn_aliases: FastHashMap::default(),
             flows: SinkFlowState::default(),
             value_bind_nodes: FastHashMap::default(),
+            bind_alias_defs: FastHashMap::default(),
             method_defs: FastHashMap::default(),
             fn_defs: FastHashMap::default(),
             sanitizer_by_def: FastHashMap::default(),
@@ -193,13 +205,15 @@ impl<'a> TaintBuilder<'a> {
             cur_sink_pmask: 0,
             node_sink_pmask: Vec::new(),
             node_param_fn_calls: Vec::new(),
+            node_param_fn_seen: Vec::new(),
         }
     }
 
     fn solve_callable_sccs(&mut self) -> (DiGraph, Vec<TaintSummary>) {
-        self.node_captured_pmask = vec![None; self.nodes.len()];
+        self.node_captured_pmask = vec![OuterCaptures::EMPTY; self.nodes.len()];
         self.node_sink_pmask = vec![0; self.nodes.len()];
         self.node_param_fn_calls = vec![Vec::new(); self.nodes.len()];
+        self.node_param_fn_seen = vec![FastHashSet::default(); self.nodes.len()];
         let mut gb = DiGraphBuilder::with_nodes(self.nodes.len());
         let mut callees = Vec::new();
         for (nid, meta) in self.nodes.iter().enumerate() {
@@ -278,21 +292,23 @@ impl<'a> TaintBuilder<'a> {
         self.cur_eval_nid = Some(nid as u32);
         let prev_sink = std::mem::replace(&mut self.cur_sink_pmask, 0);
         let mut locals = self.seed_param_locals(nid);
-        let body_val = self.eval_expr_tree(body, in_cs, summaries, &mut locals, expr_vals, None);
+        let mut body_val =
+            self.eval_expr_tree(body, in_cs, summaries, &mut locals, expr_vals, None);
+        if is_val_bind && !self.nodes[nid].extra_exprs.is_empty() {
+            let extras = self.nodes[nid].extra_exprs.clone();
+            for ex in extras {
+                let ev = self.eval_expr_tree(ex, in_cs, summaries, &mut locals, expr_vals, None);
+                body_val = body_val.join(ev);
+            }
+        }
         self.cur_eval_nid = prev_nid;
         let sink_mask = std::mem::replace(&mut self.cur_sink_pmask, prev_sink)
             | self.node_sink_pmask.get(nid).copied().unwrap_or(0);
-        if let Some(owner) = body_val.outer_owner
-            && body_val.outer_pmask != 0
-        {
-            self.node_captured_pmask[nid] = match self.node_captured_pmask[nid] {
-                Some((o, m)) if o == owner => Some((o, m | body_val.outer_pmask)),
-                Some(existing) => Some(existing),
-                None => Some((owner, body_val.outer_pmask)),
-            };
+        if !body_val.outer.is_empty() {
+            self.node_captured_pmask[nid] = self.node_captured_pmask[nid].join(body_val.outer);
         }
         if is_val_bind && let TaintNodeKey::Def(d) = self.nodes[nid].key {
-            self.record_def_var_taint(d, body_val.strip_param_masks());
+            self.record_value_bind_taint(d, body_val.strip_param_masks());
         }
         if is_san {
             let out_t = declared_ret.unwrap_or(TaintSet::CLEAN);
@@ -349,9 +365,10 @@ impl<'a> TaintBuilder<'a> {
                 let tv = TaintVal::from_set(base, sec).with_param_bit(idx);
                 locals.insert(d, tv);
                 if self.record_flows {
-                    if idx < 64 {
-                        self.def_outer_pmask.insert(d, (nid as u32, 1u64 << idx));
-                    }
+                    self.record_def_outer_capture(
+                        d,
+                        OuterCaptures::single(nid as u32, param_bit(idx)),
+                    );
                     if !base.is_clean() {
                         self.record_def_var_taint(d, tv.strip_param_masks());
                     }
@@ -476,20 +493,4 @@ impl<'a> TaintBuilder<'a> {
             diags,
         }
     }
-}
-
-fn tv_to_summary(tv: TaintVal, lattice: &TaintLattice) -> TaintSummary {
-    let mut sum = TaintSummary {
-        value_taint: tv.val,
-        domain_taint: tv.domain,
-        secret_taint: tv.secret,
-        param_to_return_mask: tv.param_mask,
-        param_sink_mask: 0,
-        is_sanitizer: false,
-        in_cryptosafe: false,
-        declared_return_taint: None,
-        digest: zed_hash::Digest::ZERO,
-    };
-    sum.digest = compute_taint_summary_digest(&sum, lattice);
-    sum
 }

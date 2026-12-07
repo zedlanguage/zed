@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
-//! Pinned hardware-PMU `1x -> 8x` scaling verification for `R9-02a/wasm-simd`
+//! Pinned hardware-PMU `1x -> 8x` scaling verification for Wasm SIMD128 & Browser Zed0
 //! (`ZED_BENCH_REQUIRE_PMU=1 --profile bench-test --all-features -- --test-threads=1`).
 //!
 //! Pre-compiles the pure-Zed Wasm SIMD128 + Browser Zed0 `JitModule` once outside
 //! all measured closures:
-//! 1. `r9_ws_lut_groups_linear`: `O(N)` split-`i16` T-MAC LUT group + swizzle
-//!    emission (`32 -> 256` groups, `MustAllocate`, `<= 9.0x`, `live_objects == 0`).
+//! 1. `r9_ws_lut_groups_linear`: `O(N)` split-`i16` T-MAC LUT SIMD128 binary emission
+//!    (`32 -> 256` groups, `MustAllocate`, `<= 9.0x`, `live_objects == 0`).
 //! 2. `r9_ws_simd_ops_linear`: `O(N)` SIMD128 `i8x16.swizzle` + `i32x4.add` stream
 //!    emission (`256 -> 2_048` ops, `MustAllocate`, `<= 9.0x`, `live_objects == 0`).
 //! 3. `r9_ws_lut_opcode_o1`: `O(1)` zero-allocation opcode & LUT lookup
@@ -15,15 +15,15 @@
 
 use std::error::Error;
 use std::fs;
-use std::hint::black_box;
 use std::path::Path;
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
-    ScalingReport, WorkExpectation, check_scaling, check_scaling_fresh,
+    ScalingReport, WorkExpectation, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
 use zed_driver::{CompileConfig, CompiledUnit, compile_source};
+use zed_intern::SymId;
 use zed_rt::{OwnedWord, RtContext, Word};
 
 #[global_allocator]
@@ -106,9 +106,33 @@ fn assert_linear_alloc(rep: &ScalingReport) -> TestRes {
     Ok(())
 }
 
-#[test]
-fn r9_wasm_simd_lut_and_stream_scale_linearly() -> TestRes {
-    let (unit, jit) = build_precompiled_simd_jit()?;
+fn call_vec_entry(jit: &JitModule, sym: SymId, n: usize, mut ctx: RtContext) -> u64 {
+    let n_i64 = i64::try_from(n);
+    assert!(n_i64.is_ok(), "n overflow");
+    let arg_res = OwnedWord::from_scalar(Word::int(n_i64.unwrap_or(0)));
+    assert!(arg_res.is_ok(), "arg word creation failed");
+    let tag = if let Ok(arg) = arg_res {
+        let out_res = jit.call_by_name_owned(sym, &mut ctx, &[&arg]);
+        assert!(out_res.is_ok(), "JIT Wasm SIMD scaling call failed");
+        let t = if let Ok(out) = out_res {
+            let raw = out.as_raw_word();
+            assert!(raw.is_heap_ptr(), "expected emitted byte Vec heap result");
+            let tag = raw.tag();
+            assert!(ctx.heap.release(out).is_ok(), "output release failed");
+            tag
+        } else {
+            0
+        };
+        assert!(ctx.heap.release(arg).is_ok(), "arg release failed");
+        t
+    } else {
+        0
+    };
+    assert_eq!(ctx.heap.live_objects(), 0, "heap leak during scaling");
+    black_box(tag)
+}
+
+fn run_linear_simd_benches(unit: &CompiledUnit, jit: &JitModule) -> TestRes {
     let lut_sym = unit
         .interner
         .get("wasm_simd_bench_emit_lut_groups")
@@ -123,20 +147,7 @@ fn r9_wasm_simd_lut_and_stream_scale_linearly() -> TestRes {
         32,
         5,
         |n| (n, RtContext::default()),
-        |(n, mut ctx)| {
-            let n_i64 = i64::try_from(n).unwrap_or(0);
-            let Ok(arg) = OwnedWord::from_scalar(Word::int(n_i64)) else {
-                return 0_u64;
-            };
-            let Ok(out) = jit.call_by_name_owned(lut_sym, &mut ctx, &[&arg]) else {
-                return 0_u64;
-            };
-            let tag = out.as_raw_word().tag();
-            let _ = ctx.heap.release(out);
-            let _ = ctx.heap.release(arg);
-            assert_eq!(ctx.heap.live_objects(), 0);
-            black_box(tag)
-        },
+        |(n, ctx)| call_vec_entry(jit, lut_sym, n, ctx),
     )?;
     assert_linear_alloc(&rep_lut)?;
 
@@ -145,27 +156,12 @@ fn r9_wasm_simd_lut_and_stream_scale_linearly() -> TestRes {
         256,
         5,
         |n| (n, RtContext::default()),
-        |(n, mut ctx)| {
-            let n_i64 = i64::try_from(n).unwrap_or(0);
-            let Ok(arg) = OwnedWord::from_scalar(Word::int(n_i64)) else {
-                return 0_u64;
-            };
-            let Ok(out) = jit.call_by_name_owned(ops_sym, &mut ctx, &[&arg]) else {
-                return 0_u64;
-            };
-            let tag = out.as_raw_word().tag();
-            let _ = ctx.heap.release(out);
-            let _ = ctx.heap.release(arg);
-            assert_eq!(ctx.heap.live_objects(), 0);
-            black_box(tag)
-        },
+        |(n, ctx)| call_vec_entry(jit, ops_sym, n, ctx),
     )?;
     assert_linear_alloc(&rep_ops)
 }
 
-#[test]
-fn r9_wasm_simd_lut_opcode_lookup_o1_zero_alloc() -> TestRes {
-    let (unit, jit) = build_precompiled_simd_jit()?;
+fn run_o1_simd_bench(unit: &CompiledUnit, jit: &JitModule) -> TestRes {
     let o1_sym = unit
         .interner
         .get("wasm_simd_bench_o1_lookup")
@@ -180,15 +176,17 @@ fn r9_wasm_simd_lut_opcode_lookup_o1_zero_alloc() -> TestRes {
             let mut acc = 0_u64;
             let base = i64::try_from(n).unwrap_or(0);
             for k in 0..64_i64 {
-                let Ok(arg) = OwnedWord::from_scalar(Word::int(base + k)) else {
-                    return 0_u64;
-                };
-                let Ok(out) = jit.call_by_name_owned(o1_sym, &mut ctx, &[&arg]) else {
-                    return 0_u64;
-                };
-                acc = acc.wrapping_add(out.as_raw_word().payload());
-                let _ = ctx.heap.release(out);
-                let _ = ctx.heap.release(arg);
+                let arg_res = OwnedWord::from_scalar(Word::int(base + k));
+                assert!(arg_res.is_ok(), "scalar arg failed");
+                if let Ok(arg) = arg_res {
+                    let out_res = jit.call_by_name_owned(o1_sym, &mut ctx, &[&arg]);
+                    assert!(out_res.is_ok(), "O(1) SIMD lookup failed");
+                    if let Ok(out) = out_res {
+                        acc = acc.wrapping_add(out.as_raw_word().payload());
+                        assert!(ctx.heap.release(out).is_ok(), "out release failed");
+                    }
+                    assert!(ctx.heap.release(arg).is_ok(), "arg release failed");
+                }
             }
             assert_eq!(ctx.heap.live_objects(), 0);
             black_box(acc)
@@ -209,8 +207,7 @@ fn r9_wasm_simd_lut_opcode_lookup_o1_zero_alloc() -> TestRes {
     Ok(())
 }
 
-#[test]
-fn r9_wasm_simd_scaling_negative_controls() -> TestRes {
+fn run_negative_controls() -> TestRes {
     let quad_err = check_scaling(
         "r9_ws_neg_quadratic",
         64,
@@ -247,4 +244,12 @@ fn r9_wasm_simd_scaling_negative_controls() -> TestRes {
         "expected UnexpectedAllocation on ExpectZero control, got {bytes_err:?}"
     );
     Ok(())
+}
+
+#[test]
+fn r9_wasm_simd_pmu_scaling_and_negative_controls() -> TestRes {
+    let (unit, jit) = build_precompiled_simd_jit()?;
+    run_linear_simd_benches(&unit, &jit)?;
+    run_o1_simd_bench(&unit, &jit)?;
+    run_negative_controls()
 }

@@ -33,8 +33,8 @@ use zed_stage::{
 use zed_types::{TypeArena, TypeNode};
 use zed_verify::{
     BinOp, Grade, LawContext, LawId, PROOF_KERNEL_VERSION, ProofArtifactCache, ProofExpr,
-    ProofKernelReplayInput, ReflectProc, ReplayContext, WitnessBlock, WitnessKind,
-    ZedProofArtifact, encode_proof_term, expr_digest,
+    ProofKernel, ProofKernelReplayInput, ProofTerm, ReflectProc, ReplayContext, WitnessBlock,
+    WitnessKind, ZedProofArtifact, encode_proof_term, expr_digest,
 };
 use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, ParamSpec, ZirType};
 
@@ -78,10 +78,22 @@ fn register_soundness_axiom(
             vec![ProofExpr::var(f_var), ProofExpr::var(env_var)],
         ),
     );
-    let law_id = ctx.register_axiom(vec![f_var, env_var], prop)?;
-    if let Some(proc) = bind_proc {
-        ctx.bind_reflect_proc(law_id, proc)?;
-    }
+    let ax_id = ctx.register_axiom(vec![f_var, env_var], prop.clone())?;
+    let law_id = if let Some(proc) = bind_proc {
+        ctx.bind_reflect_proc(ax_id, proc)?;
+        ax_id
+    } else {
+        let thm = ProofKernel::verify(
+            ctx,
+            &prop,
+            &ProofTerm::Use {
+                rule: ax_id,
+                args: vec![ProofExpr::var(f_var), ProofExpr::var(env_var)],
+            },
+        )?;
+        assert_eq!(thm.grade(), Grade::Proved);
+        ctx.register_theorem(vec![f_var, env_var], &thm)?
+    };
     Ok(SoundnessLawSpec {
         law_id,
         decide_sym,

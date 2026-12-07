@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+mod gc;
+
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,6 +43,8 @@ pub(crate) struct VersionedTable {
     history_keys: Vec<String>,
     unique_indexes: Vec<UniqueIndexMap>,
     live_row_count: usize,
+    next_history_gc: usize,
+    next_tombstone_gc: usize,
 }
 
 impl VersionedTable {
@@ -51,6 +55,8 @@ impl VersionedTable {
             history_keys: Vec::new(),
             unique_indexes: (0..unique_count).map(|_| UniqueIndexMap::new()).collect(),
             live_row_count: 0,
+            next_history_gc: gc::MIN_HISTORY_GC,
+            next_tombstone_gc: gc::MIN_TOMBSTONE_GC,
         }
     }
 

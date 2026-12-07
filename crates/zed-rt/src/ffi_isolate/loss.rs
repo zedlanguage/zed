@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::ffi_handle::{FfiHandleError, FfiHandleRegistry, HandleId, HandleKind};
+use crate::ffi_handle::{FfiHandleError, FfiHandleRegistry, HandleId, HandleKind, HandleState};
 use crate::heap::RtHeap;
 
 use super::error::IsolateFailure;
@@ -71,12 +71,16 @@ impl HandleLossTracker {
         true
     }
 
-    /// Marks every still-live tracked handle as [`crate::ffi_handle::HandleState::Lost`]
-    /// in strictly `O(K + E)` topological leaf-first order without invoking dead C
-    /// finalizers, releasing all pinned [`crate::OwnedWord`]s (`heap.live_objects() == 0`).
+    /// Marks every still-live tracked handle and any live transitive dependents
+    /// in `reg` as [`crate::ffi_handle::HandleState::Lost`] in topological
+    /// leaf-first order without invoking dead C finalizers, releasing all pinned
+    /// [`crate::OwnedWord`]s (`heap.live_objects() == 0`).
     ///
-    /// Fails atomically (preserving `self` and `reg` untouched) if any tracked live handle
-    /// holds a pinned word while `heap.is_none()` or has an untracked live dependent.
+    /// Fast path runs in `O(K + E)` when all dependents are tracked; when live
+    /// untracked dependents exist, an iterative `O(S + E)` closure over `reg`
+    /// folds them into the loss plan so no handle remains `Live` referencing a
+    /// dead worker. Fails atomically (preserving `self` and `reg` untouched) if
+    /// any live handle in the loss closure holds a pinned word while `heap.is_none()`.
     pub fn mark_all_lost(
         &mut self,
         reg: &mut FfiHandleRegistry,
@@ -131,10 +135,27 @@ impl SlotIdxMap {
     }
 }
 
-/// Validates pinned-word heap availability and computes a strictly `O(K + E)`
-/// leaf-first Kahn topological order over the tracked live subset without mutating
-/// either `HandleLossTracker` or `FfiHandleRegistry`.
+/// Validates pinned-word heap availability and computes a leaf-first Kahn
+/// topological order over the tracked live subset plus any live transitive
+/// dependents in `reg` without mutating either `HandleLossTracker` or
+/// `FfiHandleRegistry`.
 fn plan_topological_loss(
+    tracked: &[HandleId],
+    reg: &FfiHandleRegistry,
+    has_heap: bool,
+) -> Result<Vec<HandleId>, IsolateFailure> {
+    let mut live_ids = collect_tracked_live(tracked, reg, has_heap)?;
+    if live_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(out) = run_kahn(&live_ids, reg) {
+        return Ok(out);
+    }
+    expand_untracked_dependents(&mut live_ids, reg, has_heap)?;
+    run_kahn(&live_ids, reg)
+}
+
+fn collect_tracked_live(
     tracked: &[HandleId],
     reg: &FfiHandleRegistry,
     has_heap: bool,
@@ -152,17 +173,20 @@ fn plan_topological_loss(
         }
         live_ids.push(id);
     }
-    let m = live_ids.len();
-    if m == 0 {
-        return Ok(Vec::new());
-    }
+    Ok(live_ids)
+}
 
+fn run_kahn(
+    live_ids: &[HandleId],
+    reg: &FfiHandleRegistry,
+) -> Result<Vec<HandleId>, IsolateFailure> {
+    let m = live_ids.len();
     let mut slot_map = SlotIdxMap::with_capacity(m);
     for (i, &id) in live_ids.iter().enumerate() {
         slot_map.insert(id.slot, i);
     }
 
-    let (mut rem_deps, edge_targets, edge_ranges) = build_parent_csr(&live_ids, reg, &slot_map);
+    let (mut rem_deps, edge_targets, edge_ranges) = build_parent_csr(live_ids, reg, &slot_map);
     let mut ready = Vec::with_capacity(m);
     for i in (0..m).rev() {
         if rem_deps[i] == 0 {
@@ -198,6 +222,95 @@ fn plan_topological_loss(
         ));
     }
     Ok(out)
+}
+
+/// Iterative `O(S + E)` reverse-adjacency closure over `reg.slots` folding all
+/// live transitive dependents (`keeps` and `HeldBuffer { holder }`) of
+/// `live_ids` into the loss plan and validating pinned-word heap availability.
+fn expand_untracked_dependents(
+    live_ids: &mut Vec<HandleId>,
+    reg: &FfiHandleRegistry,
+    has_heap: bool,
+) -> Result<(), IsolateFailure> {
+    let n_slots = reg.slots.len();
+    let (offsets, adj) = build_reverse_csr(reg);
+    let mut in_set = vec![false; n_slots];
+    let mut queue = Vec::with_capacity(live_ids.len());
+    for &id in live_ids.iter() {
+        let idx = id.slot as usize;
+        if idx < n_slots && !in_set[idx] {
+            in_set[idx] = true;
+            queue.push(idx);
+        }
+    }
+
+    let mut head = 0usize;
+    while head < queue.len() {
+        let u = queue[head];
+        head += 1;
+        for &dep in &adj[offsets[u]..offsets[u + 1]] {
+            if !in_set[dep] {
+                in_set[dep] = true;
+                let dep_slot = &reg.slots[dep];
+                let dep_id = HandleId::new(dep as u32, dep_slot.generation);
+                if !has_heap && dep_slot.pinned_word.is_some() {
+                    return Err(IsolateFailure::Handle(
+                        FfiHandleError::MissingHeapForPinnedWord { id: dep_id },
+                    ));
+                }
+                live_ids.push(dep_id);
+                queue.push(dep);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_reverse_csr(reg: &FfiHandleRegistry) -> (Vec<usize>, Vec<usize>) {
+    let n_slots = reg.slots.len();
+    let mut counts = vec![0usize; n_slots];
+    for slot in &reg.slots {
+        if slot.state != HandleState::Live {
+            continue;
+        }
+        for &parent in &slot.keeps {
+            if reg.is_live(parent) {
+                counts[parent.slot as usize] += 1;
+            }
+        }
+        if let HandleKind::HeldBuffer { holder, .. } = slot.kind
+            && reg.is_live(holder)
+        {
+            counts[holder.slot as usize] += 1;
+        }
+    }
+
+    let mut offsets = vec![0usize; n_slots + 1];
+    for i in 0..n_slots {
+        offsets[i + 1] = offsets[i] + counts[i];
+    }
+    let mut cursor = offsets[..n_slots].to_vec();
+    let mut adj = vec![0usize; offsets[n_slots]];
+    for (dep_idx, slot) in reg.slots.iter().enumerate() {
+        if slot.state != HandleState::Live {
+            continue;
+        }
+        for &parent in &slot.keeps {
+            if reg.is_live(parent) {
+                let p = parent.slot as usize;
+                adj[cursor[p]] = dep_idx;
+                cursor[p] += 1;
+            }
+        }
+        if let HandleKind::HeldBuffer { holder, .. } = slot.kind
+            && reg.is_live(holder)
+        {
+            let p = holder.slot as usize;
+            adj[cursor[p]] = dep_idx;
+            cursor[p] += 1;
+        }
+    }
+    (offsets, adj)
 }
 
 fn build_parent_csr(

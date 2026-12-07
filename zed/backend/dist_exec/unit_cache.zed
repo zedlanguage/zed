@@ -57,7 +57,7 @@ struct UnitImageCache {
 
 local empty_unit_handles() -> [UnitImageHandle] = [];
 
-local dummy_unit_handle() -> UnitImageHandle = UnitImageHandle(
+local empty_unit_handle() -> UnitImageHandle = UnitImageHandle(
     image_id: -1,
     key: UnitCacheKey(closure_hash: 0, target_profile_id: 0, rt_abi_hash: 0),
     code_bytes: 0,
@@ -82,7 +82,7 @@ local unit_bucket_find(entries: [UnitImageHandle], ids: [int], key: UnitCacheKey
     while i < ids.len && found < 0;
     local eid = ids[i] else #outOfBounds -> -1;
     local matched = if eid >= 0 && eid < entries.len {
-        local ent = entries[eid] else #outOfBounds -> dummy_unit_handle();
+        local ent = entries[eid] else #outOfBounds -> empty_unit_handle();
         ent.live && unit_cache_key_eq(ent.key, key)
     } else {
         false
@@ -109,7 +109,7 @@ unit_cache_lookup(c: UnitImageCache, key: UnitCacheKey) -> (UnitImageCache, Unit
             if eid < 0 {
                 (c with { misses = c.misses + 1 }, #miss)
             } else {
-                local ent = c.entries[eid] else #outOfBounds -> dummy_unit_handle();
+                local ent = c.entries[eid] else #outOfBounds -> empty_unit_handle();
                 (
                     c with { hits = c.hits + 1 },
                     #hit(
@@ -211,7 +211,7 @@ unit_cache_gc_retain(c: UnitImageCache, retain_closure_hashes: [int]) -> UnitIma
         initial out_buckets: int ->? [int] = Map();
         initial dropped = 0;
         while i < c.entries.len;
-        local ent = c.entries[i] else #outOfBounds -> dummy_unit_handle();
+        local ent = c.entries[i] else #outOfBounds -> empty_unit_handle();
         local keep = ent.live && match keep_map.get(ent.key.closure_hash) { #notFound -> false, v -> v };
         local dg = unit_cache_key_digest(ent.key);
         local next_eid = out_entries.len;
@@ -244,24 +244,61 @@ local uc_fill_ints(n: int, v: int) -> [int] = loop {
     i' = i + 1;
 }.out;
 
-local uc_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) -> ([int], [int]) = {
-    local start = bitAnd(key, mask);
+struct UnitFlatTable {
+    digests: [int],
+    hashes: [int],
+    targets: [int],
+    abis: [int],
+    vals: [int],
+    mask: int,
+}
+
+local uc_insert_slot(
+    tbl: UnitFlatTable,
+    digest: int,
+    h: int,
+    tgt: int,
+    abi: int,
+    val: int,
+) -> UnitFlatTable | #tableFull = {
+    local start = bitAnd(digest, tbl.mask);
     local st = loop {
         initial slot = start;
         initial steps = 0;
-        initial ks = keys;
-        initial vs = vals;
+        initial ds = tbl.digests;
+        initial hs = tbl.hashes;
+        initial ts = tbl.targets;
+        initial ab = tbl.abis;
+        initial vs = tbl.vals;
         initial done = false;
         while !done && steps < 32;
-        local cur = ks[slot] else #outOfBounds -> 0;
-        local place = cur == 0 || cur == key;
-        ks' = if place { ks.set(slot, key) else #outOfBounds -> ks } else { ks };
+        local cur_d = ds[slot] else #outOfBounds -> 0;
+        local same_key = cur_d == digest
+            && (hs[slot] else #outOfBounds -> 0) == h
+            && (ts[slot] else #outOfBounds -> 0) == tgt
+            && (ab[slot] else #outOfBounds -> 0) == abi;
+        local place = cur_d == 0 || same_key;
+        ds' = if place { ds.set(slot, digest) else #outOfBounds -> ds } else { ds };
+        hs' = if place { hs.set(slot, h) else #outOfBounds -> hs } else { hs };
+        ts' = if place { ts.set(slot, tgt) else #outOfBounds -> ts } else { ts };
+        ab' = if place { ab.set(slot, abi) else #outOfBounds -> ab } else { ab };
         vs' = if place { vs.set(slot, val) else #outOfBounds -> vs } else { vs };
-        slot' = bitAnd(slot + 1, mask);
+        slot' = bitAnd(slot + 1, tbl.mask);
         steps' = steps + 1;
         done' = place;
     };
-    (st.ks, st.vs)
+    if !st.done {
+        #tableFull
+    } else {
+        UnitFlatTable(
+            digests: st.ds,
+            hashes: st.hs,
+            targets: st.ts,
+            abis: st.ab,
+            vals: st.vs,
+            mask: tbl.mask,
+        )
+    }
 };
 
 local uc_flat_key_digest(closure_hash: int, target_profile_id: int, rt_abi_hash: int) -> int = {
@@ -270,80 +307,119 @@ local uc_flat_key_digest(closure_hash: int, target_profile_id: int, rt_abi_hash:
     uc_mix(h1, rt_abi_hash) + 1
 };
 
-// Builds a flat power-of-2 open-addressed `UnitImage` lookup table (`cap_pow2 = 2 * count`).
-unit_flat_table_build(cap_pow2: int, count: int) -> ([int], [int], int) = {
-    local cap = if cap_pow2 < 2 { 2 } else { cap_pow2 };
-    local mask = cap - 1;
-    local st = loop {
+// Builds a flat power-of-2 open-addressed `UnitImage` lookup table storing full
+// 3-field keys; fails closed with `#tableFull` if any insert exceeds 32 probes.
+unit_flat_table_build_keys(
+    cap_pow2: int,
+    hashes: [int],
+    targets: [int],
+    abis: [int],
+) -> UnitFlatTable | #tableFull =
+    if cap_pow2 < 2
+        || bitAnd(cap_pow2, cap_pow2 - 1) != 0
+        || hashes.len != targets.len
+        || hashes.len != abis.len
+    {
+        #tableFull
+    } else {
+        local mask = cap_pow2 - 1;
+        local empty_tbl = UnitFlatTable(
+            digests: uc_fill_ints(cap_pow2, 0),
+            hashes: uc_fill_ints(cap_pow2, 0),
+            targets: uc_fill_ints(cap_pow2, 0),
+            abis: uc_fill_ints(cap_pow2, 0),
+            vals: uc_fill_ints(cap_pow2, -1),
+            mask: mask,
+        );
+        local st = loop {
+            initial i = 0;
+            initial tbl = empty_tbl;
+            initial full = false;
+            while i < hashes.len && !full;
+            local h = hashes[i] else #outOfBounds -> 0;
+            local tgt = targets[i] else #outOfBounds -> 0;
+            local abi = abis[i] else #outOfBounds -> 0;
+            local dg = uc_flat_key_digest(h, tgt, abi);
+            local step_ok = match uc_insert_slot(tbl, dg, h, tgt, abi, i + 1) {
+                #tableFull -> (tbl, true),
+                next_t -> (next_t, false),
+            };
+            tbl' = step_ok[0];
+            full' = step_ok[1];
+            i' = i + 1;
+        };
+        if st.full { #tableFull } else { st.tbl }
+    };
+
+// Convenience wrapper building `count` sequential entries `(1..=count, 10, 9001)`.
+unit_flat_table_build(cap_pow2: int, count: int) -> UnitFlatTable | #tableFull = {
+    local keys = loop {
         initial i = 0;
-        initial ks = uc_fill_ints(cap, 0);
-        initial vs = uc_fill_ints(cap, -1);
+        initial hs: [int] = [];
+        initial ts: [int] = [];
+        initial ab: [int] = [];
         while i < count;
-        local k = uc_flat_key_digest(i + 1, 10, 9001);
-        local ins = uc_insert_slot(ks, vs, mask, k, i + 1);
-        ks' = ins[0];
-        vs' = ins[1];
+        hs' = hs.push(i + 1);
+        ts' = ts.push(10);
+        ab' = ab.push(9001);
         i' = i + 1;
     };
-    (st.ks, st.vs, mask)
+    unit_flat_table_build_keys(cap_pow2, keys.hs, keys.ts, keys.ab)
 };
 
+// Bounded (<= 32 probes) zero-allocation self-tail-call O(1) warm lookup
+// checking both digest and all 3 full key fields (lowers via TCO to an
+// iterative register loop with `0 -> 0 B` heap allocation).
 local uc_probe_o1_step(
-    keys: [int],
-    vals: [int],
-    mask: int,
-    target: int,
+    tbl: UnitFlatTable,
+    dg: int,
+    closure_hash: int,
+    target_profile_id: int,
+    rt_abi_hash: int,
     slot: int,
     steps: int,
 ) -> int =
     if steps >= 32 {
         -1
     } else {
-        local k = keys[slot] else #outOfBounds -> 0;
-        if k == 0 {
+        local d = tbl.digests[slot] else #outOfBounds -> 0;
+        if d == 0 {
             -1
-        } else if k == target {
-            vals[slot] else #outOfBounds -> -1
+        } else if d == dg
+            && (tbl.hashes[slot] else #outOfBounds -> 0) == closure_hash
+            && (tbl.targets[slot] else #outOfBounds -> 0) == target_profile_id
+            && (tbl.abis[slot] else #outOfBounds -> 0) == rt_abi_hash
+        {
+            tbl.vals[slot] else #outOfBounds -> -1
         } else {
-            uc_probe_o1_step(keys, vals, mask, target, bitAnd(slot + 1, mask), steps + 1)
+            uc_probe_o1_step(
+                tbl, dg, closure_hash, target_profile_id, rt_abi_hash,
+                bitAnd(slot + 1, tbl.mask), steps + 1,
+            )
         }
     };
 
-// Pure tail-recursive O(1) zero-allocation warm `UnitImage` cache lookup.
+// O(1) zero-allocation warm `UnitImage` lookup checking digest and all 3 key fields.
 unit_flat_table_lookup_o1(
-    keys: [int],
-    vals: [int],
-    mask: int,
+    tbl: UnitFlatTable,
     closure_hash: int,
     target_profile_id: int,
     rt_abi_hash: int,
 ) -> int = {
-    local k = uc_flat_key_digest(closure_hash, target_profile_id, rt_abi_hash);
-    uc_probe_o1_step(keys, vals, mask, k, bitAnd(k, mask), 0)
+    local dg = uc_flat_key_digest(closure_hash, target_profile_id, rt_abi_hash);
+    uc_probe_o1_step(tbl, dg, closure_hash, target_profile_id, rt_abi_hash, bitAnd(dg, tbl.mask), 0)
 };
 
-local uc_probe_batch_o1(
-    keys: [int],
-    vals: [int],
-    mask: int,
-    count: int,
-    rem: int,
-    acc: int,
-) -> int =
+local uc_probe_batch_o1(tbl: UnitFlatTable, count: int, rem: int, acc: int) -> int =
     if rem <= 0 {
         acc
     } else {
         local idx = ((rem * 37) mod count) else #divByZero -> 0;
-        local v = unit_flat_table_lookup_o1(keys, vals, mask, idx + 1, 10, 9001);
-        uc_probe_batch_o1(keys, vals, mask, count, rem - 1, acc + v)
+        local v = unit_flat_table_lookup_o1(tbl, idx + 1, 10, 9001);
+        uc_probe_batch_o1(tbl, count, rem - 1, acc + v)
     };
 
-// Executes 256 O(1) zero-allocation `UnitImage` lookups against a pre-built table
-// of `count` entries (`1,024 -> 8,192`).
-unit_cache_bench_o1_probe(keys: [int], vals: [int], mask: int, count: int) -> int =
-    uc_probe_batch_o1(keys, vals, mask, count, 256, 0);
-
-// Tuple-taking O(1) entry for zero-allocation warm-worker probing over a
-// pre-built `(keys, vals, mask)` handle.
-unit_cache_bench_o1_probe_tbl(tbl: ([int], [int], int), count: int) -> int =
-    uc_probe_batch_o1(tbl[0], tbl[1], tbl[2], count, 256, 0);
+// Executes 256 O(1) zero-allocation `UnitImage` lookups against a pre-built
+// table of `count` entries (`1,024 -> 8,192`, `0 -> 0 B` `ExpectZero`).
+unit_cache_bench_o1_probe_tbl(tbl: UnitFlatTable, count: int) -> int =
+    uc_probe_batch_o1(tbl, count, 256, 0);

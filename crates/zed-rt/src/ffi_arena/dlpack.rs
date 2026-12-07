@@ -242,6 +242,9 @@ pub enum DlPackError {
     /// Deleter was invoked on an unknown capsule ID.
     #[error("unknown DLPack capsule id {0}")]
     UnknownCapsule(u64),
+    /// Capsule slot table reached `u32::MAX - 1` capacity.
+    #[error("DLPack capsule slot table full")]
+    CapsuleTableFull,
     /// Deleter was invoked more than once on the same capsule (double-delete rejected).
     #[error("double delete rejected for DLPack capsule id {0}")]
     DoubleDelete(u64),

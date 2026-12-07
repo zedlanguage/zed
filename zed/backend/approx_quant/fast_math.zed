@@ -1,15 +1,16 @@
-// Opt-in non-matmul fast approximations: vectorizable Remez minimax polynomials,
-// PWL LUTs, and Newton-Raphson `rcp`/`rsqrt`/`exp`/`log`/`tanh`/`silu`/`gelu`
-// strictly guarded by explicit `@approx(relErr:, absErr:)` budgets and
-// `@cryptosafe` isolation (`R9-02b/approx-quant`, `design/04-05 §§4, 8.2`).
+// Opt-in non-matmul fast approximations: vectorizable Remez minimax polynomials
+// and Newton-Raphson `rcp`/`rsqrt`/`exp`/`log`/`tanh`/`silu`/`gelu` strictly
+// guarded by explicit `@approx(relErr:, absErr:)` budgets and `@cryptosafe`
+// isolation (`design/04-05 §§4, 8.2`).
 //
 // Op IDs: 1=rcp, 2=rsqrt, 3=exp, 4=log, 5=tanh, 6=silu, 7=gelu.
-// Tiers:  1=FastPwlLut (~1e-3), 2=RemezMid (~1e-6), 3=RemezHigh (~1e-11).
+// Tiers:  1=Fast (~5e-4..2e-3), 2=RemezMid (~5e-7..2e-6), 3=RemezHigh (~5e-11).
 
 struct FastMathCert {
     op_id: int = 1,
     tier: int = 2,
     strategy_tag: int = 1,
+    steps: int = 0,
     cert_max_rel_err: f64 = 0.0,
     cert_max_abs_err: f64 = 0.0,
     admitted: bool = false,
@@ -61,15 +62,19 @@ fast_math_cert_abs_err(op_id: int, tier: int) -> f64 | #invalidApprox {
     }
 }
 
-// Strategy tag: 1 = NewtonRaphson, 2 = RemezMinimaxPoly, 3 = PwlLut.
+// Required Newton-Raphson refinement steps to satisfy certified tier bounds (`2, 3, 4` for rcp/rsqrt).
+fast_math_steps_for(op_id: int, tier: int) -> int =
+    if (op_id == 1 || op_id == 2) && tier >= 1 && tier <= 3 { tier + 1 } else { 0 };
+
+// Strategy tag: 1 = NewtonRaphson, 2 = RemezMinimaxPoly.
 local fm_strategy_tag(op_id: int, tier: int) -> int =
-    if op_id <= 2 { 1 } else if tier == 1 { 3 } else { 2 };
+    if op_id <= 2 && tier >= 1 { 1 } else { 2 };
 
 // Fail-closed `@approx(relErr:, absErr:)` admission verifier:
 //   - Refuses unannotated lowering with `#silentPrecisionDowngrade`
 //   - Refuses `@cryptosafe` float approximations with `#cryptosafeViolation`
 //   - Refuses non-positive/NaN budgets or invalid op/tier with `#invalidApprox`
-//   - Refuses any candidate whose certified worst-case error exceeds user's budget (`#budgetExceeded`)
+//   - Refuses GELU tier >= 2 (tanh approx cannot certify <= 2e-6 vs erf) and any budget exceedance
 approx_admit_kernel(
     op_id: int,
     tier: int,
@@ -93,13 +98,17 @@ approx_admit_kernel(
         local cabs = fast_math_cert_abs_err(op_id, tier) else #invalidApprox -> -1.0;
         if crel < 0.0 || cabs < 0.0 {
             #invalidApprox
-        } else if crel > max_rel_budget || (max_abs_budget > 0.0 && cabs > max_abs_budget) {
+        } else if (op_id == 7 && tier >= 2)
+            || crel > max_rel_budget
+            || (max_abs_budget > 0.0 && cabs > max_abs_budget)
+        {
             #budgetExceeded
         } else {
             FastMathCert(
                 op_id: op_id,
                 tier: tier,
                 strategy_tag: fm_strategy_tag(op_id, tier),
+                steps: fast_math_steps_for(op_id, tier),
                 cert_max_rel_err: crel,
                 cert_max_abs_err: cabs,
                 admitted: true,
@@ -314,6 +323,27 @@ fast_gelu_approx(x: f64) -> f64 {
         // Hendrycks-Gimpel tanh approximation: `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
         local inner = 0.7978845608028654 * (x + 0.044715 * x * x * x);
         0.5 * x * (1.0 + fast_tanh_approx(inner))
+    }
+}
+
+// Evaluates an admitted `FastMathCert` at `x`, forwarding `cert.steps` to NR kernels.
+fast_math_eval(cert: FastMathCert, x: f64) -> f64 | #domainError | #invalidApprox {
+    if !cert.admitted || cert.op_id < 1 || cert.op_id > 7 {
+        #invalidApprox
+    } else if cert.op_id == 1 {
+        fast_rcp_nr(x, cert.steps)
+    } else if cert.op_id == 2 {
+        fast_rsqrt_nr(x, cert.steps)
+    } else if cert.op_id == 3 {
+        fast_exp_remez(x)
+    } else if cert.op_id == 4 {
+        fast_log_remez(x)
+    } else if cert.op_id == 5 {
+        fast_tanh_approx(x)
+    } else if cert.op_id == 6 {
+        fast_silu_approx(x)
+    } else {
+        fast_gelu_approx(x)
     }
 }
 

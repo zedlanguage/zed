@@ -33,12 +33,13 @@ type TestRes = Result<(), Box<dyn Error>>;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const MODULE_PATHS: [&str; 5] = [
+const MODULE_PATHS: [&str; 6] = [
     "zed/backend/dist_exec/unit_cache.zed",
     "zed/backend/dist_exec/closure_ship.zed",
     "zed/backend/dist_exec/verify_pipe.zed",
     "zed/backend/dist_exec/frontier_sched.zed",
     "zed/backend/dist_exec.zed",
+    "zed/backend/dist_exec/session_verify.zed",
 ];
 
 // Shared combined-bundle scaling driver verified both here (4-way parity) and
@@ -62,16 +63,20 @@ dist_bench_ship_and_verify(n: int) -> int = {
         offs' = offs.push(if has_child { tgts.len + 1 } else { tgts.len });
         i' = i + 1;
     };
-    local missing = ship_want_missing_ids(
+    local empty_m: [int] = [];
+    local missing = match ship_want_missing_ids(
         built.roots,
         built.hashes,
         built.offs,
         built.tgts,
         built.have,
-    );
+    ) {
+        #malformedClosureGraph -> empty_m,
+        ms -> ms,
+    };
     local st = loop {
         initial k = 0;
-        initial ok = true;
+        initial ok = missing.len > 0;
         initial total_bytes = 0;
         initial cache = unit_cache_new();
         while k < missing.len && ok;
@@ -88,6 +93,7 @@ dist_bench_ship_and_verify(n: int) -> int = {
             false,
             false,
             10,
+            9001,
             4,
             [3, 5, 8, 5, 9],
             [1, 0, 1, 0, 1],
@@ -99,7 +105,9 @@ dist_bench_ship_and_verify(n: int) -> int = {
         local vres = match ship_verify_frame_hash(frame) {
             #ok -> match ship_decode_closure_frame(frame) {
                 #corruptClosure -> -1,
-                dec -> {
+                dec -> if dec.target_hint != 10 || dec.abi_hash != 9001 {
+                    -10
+                } else {
                     local actual = dist_blake3_u8(dec.payload_bytes);
                     match verify_decoded_closure(
                         actual,
@@ -109,7 +117,7 @@ dist_bench_ship_and_verify(n: int) -> int = {
                         48,
                         dec.is_cryptosafe,
                         dec.has_secret,
-                        dec.target_hint,
+                        10,
                         dec.result_node,
                         dec.node_ops,
                         dec.node_reprs,
@@ -341,11 +349,19 @@ fn digest_words_le(bytes: &[u8; 32]) -> [u32; 8] {
 
 #[test]
 fn r9_dist_exec_all_five_modules_parse_format_loc_and_check_cleanly() -> TestRes {
-    for rel in MODULE_PATHS {
+    let mut prefix = String::new();
+    for (idx, rel) in MODULE_PATHS.iter().enumerate() {
         let src = read_zed_file(rel)?;
         let loc = src.lines().count();
         assert!(loc <= 500, "{rel} exceeds 500 LOC budget ({loc} lines)");
-        let _ = compile_checked_default(rel, &src)?;
+        if idx < 5 {
+            let _ = compile_checked_default(rel, &src)?;
+            prefix.push_str(&src);
+            prefix.push('\n');
+        } else {
+            let with_prefix = format!("{prefix}{src}\n");
+            let _ = compile_checked_default(rel, &with_prefix)?;
+        }
     }
     let combined = load_combined_source()?;
     let _ = compile_checked_default("dist_exec_combined.zed", &combined)?;
@@ -419,13 +435,14 @@ main() -> int = {{
         && unit_cache_contains(c_gc, k_keep);
 
     // O(1) flat open-addressed warm lookup table.
-    local tbl = unit_flat_table_build(64, 32);
-    local f_hit = unit_flat_table_lookup_o1(tbl[0], tbl[1], tbl[2], 17, 10, 9001);
-    local f_miss = unit_flat_table_lookup_o1(tbl[0], tbl[1], tbl[2], 999, 10, 9001);
-    local probe = unit_cache_bench_o1_probe_tbl(tbl, 32);
+    local flat_ok = match unit_flat_table_build(64, 32) {{
+        #tableFull -> false,
+        tbl -> unit_flat_table_lookup_o1(tbl, 17, 10, 9001) == 17
+            && unit_flat_table_lookup_o1(tbl, 999, 10, 9001) == -1
+            && unit_cache_bench_o1_probe_tbl(tbl, 32) > 0,
+    }};
 
-    if rej_tgt && rej_sz && rej_off && rej_cap && miss_ok && hit_ok && rocm_ok && gc_ok
-        && f_hit == 17 && f_miss == -1 && probe > 0
+    if rej_tgt && rej_sz && rej_off && rej_cap && miss_ok && hit_ok && rocm_ok && gc_ok && flat_ok
     {{ 1 }} else {{ 0 }}
 }};
 "#
@@ -480,10 +497,19 @@ main() -> int = {{
     local hashes = [100, 200, 300, 400];
     local offs = [0, 2, 3, 4, 4];
     local tgts = [1, 2, 3, 3];
-    local miss_cold = ship_want_missing_ids([0], hashes, offs, tgts, []);
-    local miss_partial = ship_want_missing_ids([0], hashes, offs, tgts, [200, 400]);
-    local miss_warm = ship_want_missing_ids([0], hashes, offs, tgts, [100, 200, 300, 400]);
-    local p1_ok = miss_cold.len == 4 && miss_partial.len == 2 && miss_warm.len == 0;
+    local p1_cold = match ship_want_missing_ids([0], hashes, offs, tgts, []) {{
+        #malformedClosureGraph -> false,
+        ms -> ms.len == 4,
+    }};
+    local p1_partial = match ship_want_missing_ids([0], hashes, offs, tgts, [200, 400]) {{
+        #malformedClosureGraph -> false,
+        ms -> ms.len == 2,
+    }};
+    local p1_warm = match ship_want_missing_ids([0], hashes, offs, tgts, [100, 200, 300, 400]) {{
+        #malformedClosureGraph -> false,
+        ms -> ms.len == 0,
+    }};
+    local p1_ok = p1_cold && p1_partial && p1_warm;
 
     // Phase-2 canonical codec_bin round-trip + tamper/corruption rejection.
     local frame = ship_encode_closure_frame(
@@ -491,6 +517,7 @@ main() -> int = {{
         false,
         false,
         10,
+        9001,
         2,
         [0, 0, 1],
         [0, 0, 0],
@@ -505,6 +532,7 @@ main() -> int = {{
         d -> d.node_count == 3
             && d.result_node == 2
             && d.grant_mask == 16
+            && d.abi_hash == 9001
             && !d.is_cryptosafe
             && !d.has_secret
             && d.cert_kind == 2
@@ -576,7 +604,7 @@ main() -> int = {{
     local in0_rc = [-1, 0, 0, 0, 0, 4];
     local in1_rc = [-1, -1, -1, -1, -1, -1];
     local cert_t1 = [3, 2, 0, 0, 0, 1, 1, 0, 0, 1, 1, 2];
-    local plen_rc = 28 + 6 * 16 + 12 * 4;
+    local plen_rc = 36 + 6 * 16 + 12 * 4;
 
     local pass_t1 = match verify_decoded_closure(
         h_ok, h_ok, plen_rc, 16, 48, false, false, 10, 5,
@@ -597,7 +625,7 @@ main() -> int = {{
     local in0_sc = [-1, -1, 0, 2];
     local in1_sc = [-1, -1, 1, -1];
     local cert_t2 = [2, 2, 2, 1, 1, 0, 1, -1];
-    local plen_sc = 28 + 4 * 16 + 8 * 4;
+    local plen_sc = 36 + 4 * 16 + 8 * 4;
     local pass_cpu_secret = match verify_decoded_closure(
         h_ok, h_ok, plen_sc, 8, 63, true, true, 1, 3,
         ops_sc, rep_sc, in0_sc, in1_sc, 2, cert_t2,
@@ -773,47 +801,71 @@ main() -> int = {{
 
 #[test]
 fn r9_dist_exec_facade_session_and_partition_invariance() -> TestRes {
+    let cship = read_zed_file("zed/backend/dist_exec/closure_ship.zed")?;
+    let vpipe = read_zed_file("zed/backend/dist_exec/verify_pipe.zed")?;
     let base = read_zed_file("zed/backend/dist_exec.zed")?;
+    let sver = read_zed_file("zed/backend/dist_exec/session_verify.zed")?;
     let src = format!(
-        r#"{base}
+        r#"{cship}
+{vpipe}
+{base}
+{sver}
 
 main() -> int = {{
-    // 1. Worker 2-phase session: cold miss ships bytes -> warm repeat ships 0 bytes -> explicit GC re-ships evicted only.
+    // 1. Worker 2-phase session: cold miss reports bytes (installed_count == 0) -> verified install -> warm hit -> GC re-ship.
     local w0 = match dist_worker_new(1, 10, 9001, 16) {{
         #invalidTarget -> DistWorkerState(
             worker_id: -1, target_profile_id: 1, rt_abi_hash: 0, allowed_caps: 0,
             cached_sizes: Map(), cached_count: 0, total_bytes_received: 0,
             warm_hits: 0, cold_misses: 0, gc_evictions: 0,
         ),
+        #invalidCaps -> DistWorkerState(
+            worker_id: -1, target_profile_id: 1, rt_abi_hash: 0, allowed_caps: 0,
+            cached_sizes: Map(), cached_count: 0, total_bytes_received: 0,
+            warm_hits: 0, cold_misses: 0, gc_evictions: 0,
+        ),
         st -> st,
     }};
+    local f1 = ship_encode_closure_frame(
+        16, false, false, 10, 9001, 3,
+        [0, 0, 1, 9], [0, 0, 0, 0], [-1, -1, 0, 2], [-1, -1, 1, -1],
+        2, [2, 1, 2, 1, 1, 0],
+    );
+    local f2 = ship_encode_closure_frame(
+        16, false, false, 10, 9001, 4,
+        [3, 5, 8, 5, 9], [1, 0, 1, 0, 1], [-1, 0, 0, 2, 2], [-1, -1, -1, -1, -1],
+        1, [3, 2, 0, 0, 0, 1, 1, 0, 0, 1, 1, 2],
+    );
+    local k1 = ship_closure_key(dist_blake3_u8(f1.slice(44, f1.len)));
+    local k2 = ship_closure_key(dist_blake3_u8(f2.slice(44, f2.len)));
     local cold_res = dist_worker_dispatch_session(
-        w0, [1001, 1002], [240, 360], [16, 16], [false, false], [false, false],
+        w0, [k1, k2], [240, 360], [16, 16], [false, false], [false, false], 9001,
     );
     local cold_ok = match cold_res {{
-        (w1, sum1) -> sum1.missing_count == 2
+        (w_c, sum1) -> sum1.missing_count == 2
             && sum1.bytes_shipped == 600
             && !sum1.warm_hit
-            && sum1.installed_count == 2
-            && w1.cached_count == 2,
+            && sum1.installed_count == 0
+            && w_c.cached_count == 0,
         _ -> false,
     }};
-    local w1 = match cold_res {{ (w, _) -> w, _ -> w0 }};
+    local w_i1 = match dist_worker_install_frame(w0, f1) {{ (w, _) -> w, _ -> w0 }};
+    local w1 = match dist_worker_install_frame(w_i1, f2) {{ (w, _) -> w, _ -> w_i1 }};
     local warm_res = dist_worker_dispatch_session(
-        w1, [1001, 1002], [240, 360], [16, 16], [false, false], [false, false],
+        w1, [k1, k2], [240, 360], [16, 16], [false, false], [false, false], 9001,
     );
     local warm_ok = match warm_res {{
         (w2, sum2) -> sum2.missing_count == 0
             && sum2.bytes_shipped == 0
             && sum2.warm_hit
             && w2.warm_hits == 1
-            && w2.total_bytes_received == 600,
+            && w1.cached_count == 2,
         _ -> false,
     }};
     local w2 = match warm_res {{ (w, _) -> w, _ -> w1 }};
-    local w_gc = dist_worker_gc_retain(w2, [1001]);
+    local w_gc = dist_worker_gc_retain(w2, [k1]);
     local gc_res = dist_worker_dispatch_session(
-        w_gc, [1001, 1002], [240, 360], [16, 16], [false, false], [false, false],
+        w_gc, [k1, k2], [240, 360], [16, 16], [false, false], [false, false], 9001,
     );
     local gc_re_ship_ok = match gc_res {{
         (_, sum3) -> w_gc.gc_evictions == 1 && sum3.missing_count == 1 && sum3.bytes_shipped == 360,
@@ -821,23 +873,23 @@ main() -> int = {{
     }};
 
     // 2. Policy rejections on worker dispatch: capability escalation & @cryptosafe/#secret offload denied.
-    local cap_rej = match dist_worker_dispatch_session(w0, [2001], [128], [32], [false], [false]) {{
+    local cap_rej = match dist_worker_dispatch_session(w0, [2001], [128], [32], [false], [false], 9001) {{
         #grantEscalationDenied -> true,
         _ -> false,
     }};
-    local sec_rej = match dist_worker_dispatch_session(w0, [2002], [128], [16], [true], [false]) {{
+    local sec_rej = match dist_worker_dispatch_session(w0, [2002], [128], [16], [true], [false], 9001) {{
         #secretExportDenied -> true,
         _ -> false,
     }};
 
-    // 3. Bit-exact cluster wave invariance across 1 == 2 == 4 == 8 devices.
+    // 3. Bit-exact cluster wave invariance across 1 == 2 == 4 == 8 devices + real device partials.
     local inv_ok = match dist_verify_partition_invariance(
         [11, 22, 33, 44, 55, 66, 77, 88],
         [0, 3, 6, 8],
     ) {{
         #partitionDivergence -> false,
         d -> d > 0,
-    }};
+    }} && dist_wave_device_partials([11, 22, 33, 44, 55, 66, 77, 88], 4).len == 4;
 
     if cold_ok && warm_ok && gc_re_ship_ok && cap_rej && sec_rej && inv_ok {{ 1 }} else {{ 0 }}
 }};
@@ -863,7 +915,7 @@ main() -> int = {{
 
     // End-to-end tampered frame fails closed at Check 1 (#hashMismatch).
     local valid_frame = ship_encode_closure_frame(
-        16, false, false, 10, 4,
+        16, false, false, 10, 9001, 4,
         [3, 5, 8, 5, 9], [1, 0, 1, 0, 1], [-1, 0, 0, 2, 2], [-1, -1, -1, -1, -1],
         1, [3, 2, 0, 0, 0, 1, 1, 0, 0, 1, 1, 2],
     );
@@ -872,7 +924,7 @@ main() -> int = {{
 
     // End-to-end signed secret closure to GPU fails closed at Check 5 (#secretExportDenied).
     local secret_frame = ship_encode_closure_frame(
-        16, true, true, 10, 3,
+        16, true, true, 10, 9001, 3,
         [0, 0, 1, 9], [0, 0, 0, 0], [-1, -1, 0, 2], [-1, -1, 1, -1],
         2, [2, 1, 2, 1, 1, 0],
     );
@@ -881,7 +933,7 @@ main() -> int = {{
             #corruptClosure -> false,
             dec -> match verify_decoded_closure(
                 dist_blake3_u8(dec.payload_bytes), dec.claimed_hash, dec.payload_bytes.len,
-                dec.grant_mask, 48, dec.is_cryptosafe, dec.has_secret, dec.target_hint,
+                dec.grant_mask, 48, dec.is_cryptosafe, dec.has_secret, 10,
                 dec.result_node, dec.node_ops, dec.node_reprs, dec.node_in0, dec.node_in1,
                 dec.cert_kind, dec.cert_words,
             ) {{

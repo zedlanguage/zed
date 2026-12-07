@@ -11,12 +11,14 @@
 #![forbid(unsafe_code)]
 
 mod analyze;
+mod bind_helpers;
 mod closure;
 mod collect;
 mod defaults;
 mod eval;
 mod eval_call;
 mod hof;
+mod hof_carry;
 mod lattice;
 mod sink_demand;
 mod sink_flow;
@@ -80,9 +82,9 @@ pub struct TaintSummary {
     pub domain_taint: TaintSet,
     /// Secret labels preserved across `@sanitizer` inside `@cryptosafe` scopes (`§7.1`).
     pub secret_taint: TaintSet,
-    /// Bitmask of callable parameter indices (`0..64`) flowing into the return value.
+    /// Bitmask of callable parameter indices (`0..63`, bit 63 saturates `>= 63`) flowing to return.
     pub param_to_return_mask: u64,
-    /// Bitmask of parameter indices (`0..64`) reaching a clean-only sink (callers must pass `#clean`).
+    /// Bitmask of parameter indices (`0..63`, bit 63 saturates `>= 63`) reaching a clean-only sink.
     pub param_sink_mask: u64,
     /// `true` iff this definition is an auditable `@sanitizer` boundary.
     pub is_sanitizer: bool,
@@ -122,7 +124,7 @@ impl TaintSummary {
     /// Returns `true` in `O(1)` iff parameter `idx` flows to the callable's return.
     #[must_use]
     pub const fn param_flows_to_return(&self, idx: usize) -> bool {
-        idx < 64 && ((self.param_to_return_mask >> idx) & 1) != 0
+        (self.param_to_return_mask & hof_carry::param_bit(idx)) != 0
     }
 
     /// Evaluates the call-site output taint when calling a function carrying `self`
@@ -170,10 +172,8 @@ impl TaintSummary {
     ) -> Self {
         let mut set = TaintSet::CLEAN;
         for &sym in &facts.taints {
-            if let Some(name) = interner.resolve(sym)
-                && let Ok(id) = lattice.register_label(name)
-            {
-                set = set.join(lattice.singleton(id));
+            if let Some(name) = interner.resolve(sym) {
+                set = set.join(lattice.label_set_or_top(name));
             }
         }
         let mut out = Self {
@@ -334,4 +334,20 @@ pub fn publish_taint_summaries_into_effects(
         sum.merge_into_fact_summary(&table.lattice, interner, &mut merged);
         let _ = effects.def_facts.insert(def, merged);
     }
+}
+
+fn tv_to_summary(tv: transfer::TaintVal, lattice: &TaintLattice) -> TaintSummary {
+    let mut sum = TaintSummary {
+        value_taint: tv.val,
+        domain_taint: tv.domain,
+        secret_taint: tv.secret,
+        param_to_return_mask: tv.param_mask,
+        param_sink_mask: 0,
+        is_sanitizer: false,
+        in_cryptosafe: false,
+        declared_return_taint: None,
+        digest: Digest::ZERO,
+    };
+    sum.digest = compute_taint_summary_digest(&sum, lattice);
+    sum
 }

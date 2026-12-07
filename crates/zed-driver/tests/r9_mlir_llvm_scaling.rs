@@ -1,23 +1,23 @@
 //! Hardware-PMU `1x -> 8x` dual-metric scaling benchmarks (`RetiredInstructions`
 //! and `CountingAllocator`) and negative controls for the compiled pure-Zed
-//! `R9-02b/mlir-llvm` backend modules:
-//! 1. `mlir_llvm.zed` — `O(N)` MLIR/LLVM lowering & validation (`MustAllocate`).
-//! 2. `layout_gpu.zed` — `O(N)` hierarchical GF(2) GPU swizzle tiling (`MustAllocate`).
-//! 3. `targets.zed` — `O(1)` exhaustive `TargetHooks` lookup (`ExpectZero`).
-//! 4. `device_abi.zed` — `O(1)` `DeviceTypeEncoder` + `DLPack` lookup (`ExpectZero`).
-//! 5. Negative controls proving `WorkLimitExceeded` and `UnexpectedAllocation`.
+//! MLIR/LLVM backend modules:
+//! 1. `mlir_llvm.zed` — `O(N)` textual MLIR IR emission (`MustAllocate`).
+//! 2. `mlir_llvm/llvm_text.zed` — `O(N)` textual LLVM IR emission (`MustAllocate`).
+//! 3. `layout_gpu.zed` — `O(N)` hierarchical GF(2) GPU swizzle tiling (`MustAllocate`).
+//! 4. `targets.zed` — `O(1)` exhaustive `TargetHooks` lookup (`ExpectZero`).
+//! 5. `device_abi.zed` — `O(1)` `DeviceTypeEncoder` + `DLPack` lookup (`ExpectZero`).
+//! 6. Negative controls proving `WorkLimitExceeded`, `UnexpectedAllocation`,
+//!    and `SublinearLimitExceeded`.
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
 use std::error::Error;
 use std::fs;
-use std::hint::black_box;
 use std::path::PathBuf;
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
-    ScalingReport, WorkExpectation, WorkMetric, check_scaling,
+    ScalingReport, WorkExpectation, WorkMetric, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
 use zed_driver::{CompileConfig, CompiledUnit, compile_source};
@@ -68,34 +68,39 @@ impl CompiledUnitJit {
 }
 
 struct BenchFixture {
-    ctx: RefCell<RtContext>,
+    ctx: RtContext,
     arg: OwnedWord,
 }
 
 impl BenchFixture {
     fn new(n: usize) -> Self {
         Self {
-            ctx: RefCell::new(RtContext::new(DEFAULT_STACK_LIMIT)),
+            ctx: RtContext::new(DEFAULT_STACK_LIMIT),
             arg: OwnedWord::int(n as i64),
         }
     }
 }
 
-fn invoke_and_release(jit: &JitModule, sym: SymId, fx: &BenchFixture) -> u64 {
-    let mut ctx = fx.ctx.borrow_mut();
+impl Drop for BenchFixture {
+    fn drop(&mut self) {
+        assert_eq!(self.ctx.heap.live_objects(), 0, "bench fixture heap leak");
+    }
+}
+
+fn invoke_and_release(jit: &JitModule, sym: SymId, mut fx: BenchFixture) -> (u64, BenchFixture) {
     let refs = [&fx.arg];
-    let res = jit.call_by_name_owned(sym, &mut ctx, &refs);
+    let res = jit.call_by_name_owned(sym, &mut fx.ctx, &refs);
     assert!(res.is_ok(), "JIT bench call failed");
-    if let Ok(out) = res {
-        let tag = out.as_ref(&ctx.heap).map_or(u64::MAX, |w| w.tag());
-        let rel = ctx.heap.release(out);
-        assert!(rel.is_ok(), "heap release failed");
-        let live = ctx.heap.live_objects();
+    let tag = if let Ok(out) = res {
+        let t = out.as_ref(&fx.ctx.heap).map_or(u64::MAX, |w| w.tag());
+        assert!(fx.ctx.heap.release(out).is_ok(), "heap release failed");
+        let live = fx.ctx.heap.live_objects();
         assert_eq!(live, 0, "heap leak during PMU scaling");
-        black_box(tag ^ live)
+        t ^ live
     } else {
         u64::MAX
-    }
+    };
+    (black_box(tag), fx)
 }
 
 fn assert_report(
@@ -134,72 +139,35 @@ fn assert_report(
     Ok(())
 }
 
-#[test]
-fn r9_mlir_llvm_pmu_scaling_and_negative_controls() -> TestRes {
-    let mlir = CompiledUnitJit::compile("zed/backend/mlir_llvm.zed")?;
-    let lay = CompiledUnitJit::compile("zed/backend/mlir_llvm/layout_gpu.zed")?;
-    let tgts = CompiledUnitJit::compile("zed/backend/mlir_llvm/targets.zed")?;
-    let abi = CompiledUnitJit::compile("zed/backend/mlir_llvm/device_abi.zed")?;
-
-    // 1. O(N) real textual MLIR IR emission via balanced rope join (`MustAllocate`, 256 -> 2048).
-    let sym_mlir = mlir.sym("mlir_bench_emit_text_linear")?;
-    let r_mlir = check_scaling(
-        "r9_mlir_emit_text_linear_256_to_2048",
-        256,
-        5,
-        BenchFixture::new,
-        |fx| invoke_and_release(&mlir.jit, sym_mlir, fx),
-    )?;
-    r_mlir.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
+fn run_linear_bench(
+    unit: &CompiledUnitJit,
+    fn_name: &str,
+    label: &str,
+) -> Result<ScalingReport, Box<dyn Error>> {
+    let sym = unit.sym(fn_name)?;
+    let rep = check_scaling_fresh(label, 256, 5, BenchFixture::new, |fx| {
+        invoke_and_release(&unit.jit, sym, fx)
+    })?;
+    rep.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
     assert_report(
-        &r_mlir,
+        &rep,
         BytesExpectation::MustAllocate,
         LINEAR_WORK_CAP,
         LINEAR_WORK_CAP,
     )?;
+    Ok(rep)
+}
 
-    // 2. O(N) hierarchical GF(2) GPU swizzle tile batch (`MustAllocate`, 256 -> 2048).
-    let sym_lay = lay.sym("layout_gpu_bench_linear")?;
-    let r_lay = check_scaling(
-        "r9_layout_gpu_swizzle_256_to_2048",
-        256,
-        5,
-        BenchFixture::new,
-        |fx| invoke_and_release(&lay.jit, sym_lay, fx),
-    )?;
-    r_lay.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
-    assert_report(
-        &r_lay,
-        BytesExpectation::MustAllocate,
-        LINEAR_WORK_CAP,
-        LINEAR_WORK_CAP,
-    )?;
+fn run_o1_bench(unit: &CompiledUnitJit, fn_name: &str, label: &str) -> TestRes {
+    let sym = unit.sym(fn_name)?;
+    let rep = check_scaling_fresh(label, 1000, 5, BenchFixture::new, |fx| {
+        invoke_and_release(&unit.jit, sym, fx)
+    })?;
+    rep.assert_work(WorkExpectation::Sublinear { max_ratio: O1_CAP })?;
+    assert_report(&rep, BytesExpectation::ExpectZero, O1_CAP, O1_CAP)
+}
 
-    // 3. O(1) exhaustive TargetHooks lookup (`ExpectZero`, 1000 -> 8000).
-    let sym_tgts = tgts.sym("targets_bench_o1_lookup")?;
-    let r_tgts = check_scaling(
-        "r9_targets_hooks_o1_1000_to_8000",
-        1000,
-        5,
-        BenchFixture::new,
-        |fx| invoke_and_release(&tgts.jit, sym_tgts, fx),
-    )?;
-    r_tgts.assert_work(WorkExpectation::Sublinear { max_ratio: O1_CAP })?;
-    assert_report(&r_tgts, BytesExpectation::ExpectZero, O1_CAP, O1_CAP)?;
-
-    // 4. O(1) DeviceTypeEncoder + DLPack lookup (`ExpectZero`, 1000 -> 8000).
-    let sym_abi = abi.sym("device_abi_bench_o1_lookup")?;
-    let r_abi = check_scaling(
-        "r9_device_abi_o1_1000_to_8000",
-        1000,
-        5,
-        BenchFixture::new,
-        |fx| invoke_and_release(&abi.jit, sym_abi, fx),
-    )?;
-    r_abi.assert_work(WorkExpectation::Sublinear { max_ratio: O1_CAP })?;
-    assert_report(&r_abi, BytesExpectation::ExpectZero, O1_CAP, O1_CAP)?;
-
-    // 5. Negative controls: quadratic -> WorkLimitExceeded; allocating -> UnexpectedAllocation.
+fn run_negative_controls(r_mlir: &ScalingReport) -> TestRes {
     let quad = check_scaling(
         "r9_mlir_neg_quadratic_64_to_512",
         64,
@@ -245,4 +213,40 @@ fn r9_mlir_llvm_pmu_scaling_and_negative_controls() -> TestRes {
         "expected SublinearLimitExceeded check to reject O(N) MLIR lowering"
     );
     Ok(())
+}
+
+#[test]
+fn r9_mlir_llvm_pmu_scaling_and_negative_controls() -> TestRes {
+    let mlir = CompiledUnitJit::compile("zed/backend/mlir_llvm.zed")?;
+    let llvm = CompiledUnitJit::compile("zed/backend/mlir_llvm/llvm_text.zed")?;
+    let lay = CompiledUnitJit::compile("zed/backend/mlir_llvm/layout_gpu.zed")?;
+    let tgts = CompiledUnitJit::compile("zed/backend/mlir_llvm/targets.zed")?;
+    let abi = CompiledUnitJit::compile("zed/backend/mlir_llvm/device_abi.zed")?;
+
+    let r_mlir = run_linear_bench(
+        &mlir,
+        "mlir_bench_emit_text_linear",
+        "r9_mlir_emit_text_linear_256_to_2048",
+    )?;
+    let _ = run_linear_bench(
+        &llvm,
+        "llvm_bench_emit_text_linear",
+        "r9_llvm_emit_text_linear_256_to_2048",
+    )?;
+    let _ = run_linear_bench(
+        &lay,
+        "layout_gpu_bench_linear",
+        "r9_layout_gpu_swizzle_256_to_2048",
+    )?;
+    run_o1_bench(
+        &tgts,
+        "targets_bench_o1_lookup",
+        "r9_targets_hooks_o1_1000_to_8000",
+    )?;
+    run_o1_bench(
+        &abi,
+        "device_abi_bench_o1_lookup",
+        "r9_device_abi_o1_1000_to_8000",
+    )?;
+    run_negative_controls(&r_mlir)
 }

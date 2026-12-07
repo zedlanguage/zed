@@ -11,12 +11,17 @@
 //!
 //! Zero environment cloning, zero quadratic re-pushing on deeply nested blocks.
 
+#![forbid(unsafe_code)]
+
 use zed_domains::ScalarDomain;
 use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::DefId;
+use zed_syntax::ast::ExprId;
 use zed_types::TypeId;
+
+use crate::effects::{DeadBranchEntry, DeadBranchTable};
 
 /// Snapshot handle returned by [`TrialTx::begin`] and consumed by
 /// [`TrialTx::commit`], [`TrialTx::rollback`], or [`TrialTx::rollback_narrowings`].
@@ -112,6 +117,13 @@ pub enum UndoEntry {
         /// Previous visible [`DefId`] (`None` if previously unbound).
         prev: Option<DefId>,
     },
+    /// Restores a speculatively recorded or cleared dead branch root on full rollback.
+    DeadBranch {
+        /// Dead branch root modified inside the rolled-back transaction.
+        expr: ExprId,
+        /// Previous recorded entry (`None` if freshly inserted, `Some` if cleared).
+        prev: Option<DeadBranchEntry>,
+    },
 }
 
 /// Mutable state tables governed by [`TrialTx`] rollback.
@@ -130,13 +142,28 @@ pub struct TxTables<'a> {
     pub scope_syms: &'a mut FastHashMap<SymId, DefId>,
     /// Whether the current narrowed branch is statically unreachable (`never`).
     pub unreachable: &'a mut bool,
+    /// Statically dead branch roots recorded during speculative checking.
+    pub dead_branches: &'a mut DeadBranchTable,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum SpecUndo {
-    DefType { def: DefId, prev: Option<TypeId> },
-    ExprType { expr: u32, prev: Option<TypeId> },
-    SelectedCall { expr: u32, prev: Option<DefId> },
+    DefType {
+        def: DefId,
+        prev: Option<TypeId>,
+    },
+    ExprType {
+        expr: u32,
+        prev: Option<TypeId>,
+    },
+    SelectedCall {
+        expr: u32,
+        prev: Option<DefId>,
+    },
+    DeadBranch {
+        expr: ExprId,
+        prev: Option<DeadBranchEntry>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -244,6 +271,9 @@ impl TrialTx {
                 self.spec_entries
                     .push(SpecUndo::SelectedCall { expr, prev });
             }
+            UndoEntry::DeadBranch { expr, prev } => {
+                self.spec_entries.push(SpecUndo::DeadBranch { expr, prev });
+            }
         }
     }
 
@@ -295,6 +325,7 @@ fn apply_spec_undo(entry: SpecUndo, tables: &mut TxTables<'_>) {
         SpecUndo::DefType { def, prev } => restore_dense(tables.def_types, def, prev),
         SpecUndo::ExprType { expr, prev } => restore_dense(tables.expr_types, expr, prev),
         SpecUndo::SelectedCall { expr, prev } => restore_dense(tables.selected_calls, expr, prev),
+        SpecUndo::DeadBranch { expr, prev } => tables.dead_branches.restore_root(expr, prev),
     }
 }
 

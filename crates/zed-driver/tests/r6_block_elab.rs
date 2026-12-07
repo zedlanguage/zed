@@ -925,21 +925,21 @@ fn guard_if_kfor_indexed_def_loop_tail_and_post_return_four_way_aot() -> TestRes
 err_int(fail: bool) -> int | #boom = if fail { #boom } else { 1 };
 form0_fail(fail: bool) { print(0); if fail { print(1); _ = err_int(true); }; }
 f1a(early: bool, fail: bool) -> int | #boom {
-  @doc("g") if early { return 99; } else { 0; };
+  @log if early { return 99; } else { 0; };
   42;
   _ = err_int(fail);
 }
 g1b(early: bool, fail: bool) -> int | #boom {
-  @doc("g") if early { return 99; } else { 0; };
+  @log if early { return 99; } else { 0; };
   42;
   form0_fail(fail)
 }
 h1c(early: bool) -> { a: int } {
-  @doc("g") if early { return { a = 99; }; } else { a = 0; };
+  @log if early { return { a = 99; }; } else { a = 0; };
   a = 42;
   print(a)
 }
-p4_f1(c: bool) -> int { 42; @doc("g") if c { return 99; } else { 0; }; }
+p4_f1(c: bool) -> int { 42; @log if c { return 99; } else { 0; }; }
 p4_f2_tail(x: int) -> { a: int } { if x == 1 { a = 42; if x == 2 { return { a = 99; }; } } else { a = 10; } }
 for_idx() -> int {
   local xs = for k in [1, 2] { local tbl[i in 0..<3] = i * 5 + k; tbl[2] };

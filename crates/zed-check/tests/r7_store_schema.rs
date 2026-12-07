@@ -735,12 +735,12 @@ fn schema_migration_rejects_breaking_and_lossy_changes_without_transform() -> Te
             .all(|d| d.code == E_STORE_MIGRATION_BREAKING)
     );
 
-    // 3. StrictLossless rejects explicit lossy drop/convert/non-injective PK rebuild,
-    //    while AllowExplicitLossy accepts them with `is_lossless == false`.
+    // 3. StrictLossless rejects explicit lossy drop/convert while AllowExplicitLossy accepts
+    //    them with `is_lossless == false`; RebuildPrimaryKey is rejected in BOTH modes because
+    //    the runtime migration runner forbids primary-key rebuilds.
     let mut v2_lossy = v1.clone();
     v2_lossy.version = 2;
     v2_lossy.columns.remove(3); // drop `note`
-    v2_lossy.columns[1].primary_key = true;
     v2_lossy.columns[0].field_type = StoreFieldType::Int32;
     let lossy_steps = vec![
         MigrationStep {
@@ -758,13 +758,6 @@ fn schema_migration_rejects_breaking_and_lossy_changes_without_transform() -> Te
                 to_col: interner.intern("id"),
                 lossless: false,
                 transform_name: interner.intern("clamp_id"),
-            },
-            span: sp(),
-        },
-        MigrationStep {
-            kind: MigrationTransformKind::RebuildPrimaryKey {
-                transform_name: interner.intern("rekey"),
-                injective: false,
             },
             span: sp(),
         },
@@ -795,12 +788,36 @@ fn schema_migration_rejects_breaking_and_lossy_changes_without_transform() -> Te
     let lossy_rep = check_schema_migration(&v1, &v2_lossy, &allow_lossy, &arena, &interner)
         .map_err(|d| format!("AllowExplicitLossy failed: {d:?}"))?;
     assert!(!lossy_rep.is_lossless);
-    assert!(
-        lossy_rep
-            .changes
-            .iter()
-            .any(|c| c.kind == MigrationChangeKind::PrimaryKeyRebuilt)
-    );
+
+    let mut v2_rekey = v1.clone();
+    v2_rekey.version = 2;
+    v2_rekey.columns[1].primary_key = true;
+    for (mode, injective) in [
+        (MigrationMode::StrictLossless, true),
+        (MigrationMode::AllowExplicitLossy, false),
+    ] {
+        let rekey_plan = MigrationPlan {
+            from_version: 1,
+            to_version: 2,
+            steps: vec![MigrationStep {
+                kind: MigrationTransformKind::RebuildPrimaryKey {
+                    transform_name: interner.intern("rekey"),
+                    injective,
+                },
+                span: sp(),
+            }],
+            mode,
+            span: sp(),
+        };
+        let rekey_errs = check_schema_migration(&v1, &v2_rekey, &rekey_plan, &arena, &interner)
+            .err()
+            .ok_or("expected RebuildPrimaryKey rejection")?;
+        assert!(
+            rekey_errs
+                .iter()
+                .any(|d| d.code == E_STORE_MIGRATION_BREAKING)
+        );
+    }
 
     // 4. Invalid plan step targets: duplicate rename, conflicting target writers, unknown cols, empty transform.
     let mut v2_same = v1.clone();

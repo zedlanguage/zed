@@ -11,7 +11,9 @@ use crate::c_abi::{
     classify_call_abi, compute_call_abi_digest, solve_all_layouts,
 };
 
-use super::plan::{BoundaryCheckKind, EXPORT_MANIFEST_HASH_DOMAIN, ExportedFnPlan, TypeNamePlan};
+use super::plan::{
+    BoundaryCheckKind, BoundaryCheckStep, EXPORT_MANIFEST_HASH_DOMAIN, ExportedFnPlan, TypeNamePlan,
+};
 use super::spec::{
     ExportFnSpec, ExportModuleSpec, ExportParamContract, ExportReturnMode, FfiExportError,
 };
@@ -192,6 +194,10 @@ fn hash_fn_plan(h: &mut Hasher, f: &ExportedFnPlan) {
     for c in &f.boundary_checks {
         h.write_u32(c.param_index);
         h.write_str(&c.param_name);
+        h.write_u64(c.field_path.len() as u64);
+        for seg in &c.field_path {
+            h.write_str(seg);
+        }
         hash_boundary_kind(h, &c.kind);
     }
     h.write_u64(f.spec.failure_atoms.len() as u64);
@@ -256,4 +262,68 @@ fn hash_boundary_kind(h: &mut Hasher, kind: &BoundaryCheckKind) {
             h.write_u32(*aligned);
         }
     }
+}
+
+/// Strictly iterative walk over by-value structs collecting nested UTF-8 string,
+/// slice, and tagged-union boundary checks (`design/05-06 §9.2(2)`).
+pub(super) fn collect_nested_struct_checks(
+    arena: &CTypeArena,
+    str_name: &str,
+    param_index: u32,
+    param_name: &str,
+    root_tid: CTypeId,
+    out: &mut Vec<BoundaryCheckStep>,
+) {
+    let mut stack: Vec<(CTypeId, Vec<String>)> = vec![(root_tid, Vec::new())];
+    while let Some((tid, path)) = stack.pop() {
+        match arena.get(tid) {
+            Some(CType::Struct(def)) if def.name == str_name => {
+                out.push(BoundaryCheckStep {
+                    param_index,
+                    param_name: param_name.to_owned(),
+                    field_path: path,
+                    kind: BoundaryCheckKind::Utf8AndTrailingNul,
+                });
+            }
+            Some(CType::Struct(def)) if is_slice_struct(arena, &def.fields) => {
+                out.push(BoundaryCheckStep {
+                    param_index,
+                    param_name: param_name.to_owned(),
+                    field_path: path,
+                    kind: BoundaryCheckKind::NonNullIfNonEmpty,
+                });
+            }
+            Some(CType::Struct(def)) => {
+                for field in def.fields.iter().rev() {
+                    let mut next_path = path.clone();
+                    next_path.push(field.name.clone());
+                    stack.push((field.ty, next_path));
+                }
+            }
+            Some(CType::TaggedUnion(tu)) => {
+                let valid_tags = tu.variants.iter().map(|v| v.tag).collect();
+                out.push(BoundaryCheckStep {
+                    param_index,
+                    param_name: param_name.to_owned(),
+                    field_path: path,
+                    kind: BoundaryCheckKind::ValidUnionTag { valid_tags },
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_slice_struct(arena: &CTypeArena, fields: &[CFieldDef]) -> bool {
+    if fields.len() != 2 {
+        return false;
+    }
+    let has_len = fields
+        .iter()
+        .any(|f| f.name == "len" && matches!(arena.get(f.ty), Some(CType::Prim(CPrim::SizeT))));
+    let has_ptr = fields.iter().any(|f| {
+        (f.name == "items" || f.name == "ptr")
+            && matches!(arena.get(f.ty), Some(CType::Pointer { .. }))
+    });
+    has_len && has_ptr
 }

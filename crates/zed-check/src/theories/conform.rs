@@ -35,6 +35,7 @@ pub(super) fn check_model_conformance_impl(
         model_impl_digest: model.impl_digest,
         theory_interface_digest: theory.interface_digest,
         type_args_digest: carrier_args_digest(model.carrier_name, interner),
+        law_proofs_digest: compute_law_proofs_digest(&model.law_proofs, interner),
     };
     let key_digest = cache_key.key_digest();
     if let Some(mut cached) = cache.get(&key_digest).copied() {
@@ -235,7 +236,7 @@ fn check_model_laws(
             failed_laws.insert(proof.law_name);
         }
     }
-    let mut min_grade = TheoryEvidenceGrade::Axiom;
+    let mut min_grade = TheoryEvidenceGrade::Proved;
     for law in &theory.laws {
         if failed_laws.contains(&law.name) {
             continue;
@@ -251,13 +252,13 @@ fn check_model_laws(
             });
             continue;
         };
-        if !proof.grade.is_proof_grade() {
+        if !proof.grade.is_proof_grade() || proof.grade == TheoryEvidenceGrade::Axiom {
             errs.push(TheoryError::UnprovedLaw {
                 model: mname.to_owned(),
                 theory: tname.to_owned(),
                 law: lname.to_owned(),
                 detail: format!(
-                    "achieved grade `{:?}` is below proof grade (requires CheckedExhaustive, Proved, or Axiom)",
+                    "achieved grade `{:?}` is rejected (requires CheckedExhaustive or Proved; models may not self-assert `Axiom` per 04-04:31)",
                     proof.grade
                 ),
                 span: proof.span,
@@ -340,5 +341,28 @@ fn carrier_args_digest(carrier_name: SymId, interner: &Interner) -> Digest {
     let mut h = Hasher::new(Domain::Type);
     h.write_str("zed.check.theories.carrier.v1");
     h.write_str(sym_str(interner, carrier_name));
+    h.finish()
+}
+
+fn compute_law_proofs_digest(proofs: &[ModelLawProof], interner: &Interner) -> Digest {
+    let mut sorted: Vec<(&str, &ModelLawProof)> = proofs
+        .iter()
+        .map(|p| (sym_str(interner, p.law_name), p))
+        .collect();
+    sorted.sort_unstable_by(|a, b| {
+        a.0.cmp(b.0)
+            .then_with(|| (a.1.grade as u8).cmp(&(b.1.grade as u8)))
+            .then_with(|| a.1.is_refuted.cmp(&b.1.is_refuted))
+            .then_with(|| a.1.witness_digest.cmp(&b.1.witness_digest))
+    });
+    let mut h = Hasher::new(Domain::Cert);
+    h.write_str("zed.check.theories.law_proofs.v1");
+    h.write_u64(sorted.len() as u64);
+    for (name, p) in sorted {
+        h.write_str(name);
+        h.write_u8(p.grade as u8);
+        h.write_u8(u8::from(p.is_refuted));
+        h.write_digest(p.witness_digest);
+    }
     h.finish()
 }

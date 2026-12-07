@@ -292,23 +292,19 @@ wasm_emit_zir_module(
         }
     };
 
-// Linear O(N) scaling benchmark: emit a valid WasmGC module with `n` ZIR ops.
+// Linear O(N) scaling benchmark: emit a valid WasmGC module through the real
+// `wasm_emit_zir_module` + `wasm_lower_one_zir_op` emitter for `n` ZIR ops.
 wasm_bench_emit_zir_ops(n: int) -> Vec(int) = {
-    local w = loop t {
-        initial out = [1, 1, 126, 66, 0];
+    local built = loop t {
+        initial ops: Vec(int) = [];
+        initial args: Vec(int) = [];
         while t < n;
-        local b0 = wasm_push_sleb64(out.push(66), (t mod 7) + 1).push(124);
-        out' = b0;
+        local op = if t == 0 { ZIR_OP_CONST_I64() } else { ZIR_OP_ADD_I64() };
+        ops' = ops.push(op);
+        args' = args.push((t mod 7) + 1);
     };
-    local body = w.out.push(11);
-    local sec_type = wasm_frame_section(1, [1, 96, 0, 1, 126]);
-    local sec_func = wasm_frame_section(3, [1, 0]);
-    local sec_exp = wasm_frame_section(7, [1, 5, 101, 110, 116, 114, 121, 0, 0]);
-    local sec_code = wasm_frame_section(10, wasm_concat_bytes(wasm_push_uleb32([1], body.len), body));
-    local m0 = wasm_concat_bytes([0, 97, 115, 109, 1, 0, 0, 0], sec_type);
-    local m1 = wasm_concat_bytes(m0, sec_func);
-    local m2 = wasm_concat_bytes(m1, sec_exp);
-    wasm_concat_bytes(m2, sec_code)
+    wasm_emit_zir_module(built.ops, built.args, WASM_TARGET_SCALAR(), false)
+        else (#invalidTarget | #invalidZirOp | #cryptosafeViolation) -> []
 };
 
 // O(1) ExpectZero scaling benchmark: exhaustive TargetHooks lookup (0 heap allocation).

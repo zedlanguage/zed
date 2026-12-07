@@ -76,11 +76,47 @@ impl DeadBranchTable {
         reason: DeadBranchReason,
         guard_expr: Option<ExprId>,
     ) {
-        self.entries.entry(branch).or_insert(DeadBranchEntry {
+        let _ = self.record_dead_branch_tracked(branch, reason, guard_expr);
+    }
+
+    /// Records a statically dead branch root and returns `true` iff it was freshly
+    /// inserted (not previously marked dead), for undo-log transaction tracking.
+    pub(crate) fn record_dead_branch_tracked(
+        &mut self,
+        branch: ExprId,
+        reason: DeadBranchReason,
+        guard_expr: Option<ExprId>,
+    ) -> bool {
+        if self.entries.contains_key(&branch) {
+            return false;
+        }
+        self.entries.insert(
             branch,
-            reason,
-            guard_expr,
-        });
+            DeadBranchEntry {
+                branch,
+                reason,
+                guard_expr,
+            },
+        );
+        true
+    }
+
+    /// Removes a previously recorded dead branch root and returns its prior entry
+    /// for undo-log restoration when a speculative branch becomes live on re-eval.
+    pub(crate) fn clear_dead_branch_tracked(&mut self, branch: ExprId) -> Option<DeadBranchEntry> {
+        self.entries.remove(&branch)
+    }
+
+    /// Restores a dead branch root entry during speculative transaction rollback.
+    pub(crate) fn restore_root(&mut self, branch: ExprId, prev: Option<DeadBranchEntry>) {
+        match prev {
+            Some(entry) => {
+                self.entries.insert(branch, entry);
+            }
+            None => {
+                self.entries.remove(&branch);
+            }
+        }
     }
 
     /// Returns `true` in `O(1)` iff `expr` is a statically dead branch root or
@@ -183,11 +219,9 @@ pub(crate) fn record_pruned_if_branch(
     let dead = (env.unreachable && !prev_unreach) || static_false;
     if dead {
         env.mark_unreachable();
-        env.effects.dead_branches.record_dead_branch(
-            branch,
-            DeadBranchReason::IfConditionPruned,
-            Some(cond),
-        );
+        env.record_dead_branch(branch, DeadBranchReason::IfConditionPruned, Some(cond));
+    } else if !env.unreachable {
+        env.clear_dead_branch(branch);
     }
     dead
 }
@@ -238,12 +272,12 @@ pub(crate) fn record_pruned_if_else_branch(
     if dead {
         env.mark_unreachable();
         if let Some(eb) = else_br {
-            env.effects.dead_branches.record_dead_branch(
-                eb,
-                DeadBranchReason::IfConditionPruned,
-                Some(cond),
-            );
+            env.record_dead_branch(eb, DeadBranchReason::IfConditionPruned, Some(cond));
         }
+    } else if !env.unreachable
+        && let Some(eb) = else_br
+    {
+        env.clear_dead_branch(eb);
     }
     dead
 }

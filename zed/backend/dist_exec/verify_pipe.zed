@@ -85,13 +85,13 @@ verify_wire_bounds(
         || node_count > 65536
         || cert_len < 1
         || cert_len > 65536
-        || payload_len < 28
+        || payload_len < 36
         || payload_len > 1048576
         || ops_len != node_count
         || reprs_len != node_count
         || in0_len != node_count
         || in1_len != node_count
-        || 28 + node_count * 16 + cert_len * 4 != payload_len
+        || 36 + node_count * 16 + cert_len * 4 != payload_len
     {
         #corruptClosure
     } else {
@@ -315,6 +315,8 @@ verify_trace_order_cert(cert_kind: int, cert_words: [int]) -> #ok | #invalidTrac
 
 // --- Check 5: Capability Grant Subset & `@cryptosafe`/`#secret` Non-Export Guard ---
 
+local vp_cryptosafe_target_ok(t: int) -> bool = (t >= 1 && t <= 6) || t == 8;
+
 verify_grants_and_secrecy(
     grant_mask: int,
     worker_allowed_caps: int,
@@ -330,7 +332,9 @@ verify_grants_and_secrecy(
         || bitAnd(grant_mask, worker_allowed_caps) != grant_mask
     {
         #grantEscalationDenied
-    } else if (is_cryptosafe || has_secret) && verify_target_is_remote_or_gpu(target_id) {
+    } else if (is_cryptosafe && !vp_cryptosafe_target_ok(target_id))
+        || (has_secret && verify_target_is_remote_or_gpu(target_id))
+    {
         #secretExportDenied
     } else {
         #ok

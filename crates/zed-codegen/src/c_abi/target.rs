@@ -10,7 +10,13 @@ use super::types::CPrim;
 pub enum CAbiTarget {
     /// x86-64 System V ABI (Linux / BSD / macOS LP64).
     SysVAmd64,
-    /// ARM64 AAPCS64 (Linux / macOS / BSD LP64).
+    /// ARM64 AAPCS64 (Linux / BSD LP64; Apple arm64 is not modeled).
+    ///
+    /// ```
+    /// use zed_codegen::c_abi::{CAbiTarget, CPrim, target_abi_spec};
+    /// let spec = target_abi_spec(CAbiTarget::Aarch64Aapcs64);
+    /// assert_eq!(spec.prim_layout(CPrim::LongDouble), Some((16, 16)));
+    /// ```
     Aarch64Aapcs64,
     /// Windows x64 ABI (LLP64, 32-byte home shadow space).
     Win64,

@@ -217,6 +217,10 @@ impl<'a> ArenaEncoder<'a> {
         let obj_tag = self.heap.inspect_obj_tag(word)?;
         match obj_tag {
             ObjTag::RopeLeaf | ObjTag::RopeConcat => {
+                let raw_w = self.heap.check_ref(word)?;
+                let byte_len = self.heap.rope_byte_len_inner(raw_w)?;
+                let extra = usize::try_from(byte_len.saturating_add(1)).unwrap_or(usize::MAX);
+                self.check_byte_budget(extra)?;
                 let s = self.heap.inspect_rope_to_string(word)?;
                 self.emit_str(heap_key, &s, emitted)
             }

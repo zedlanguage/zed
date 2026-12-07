@@ -24,15 +24,24 @@ pub(super) struct TopMeta {
     pub(super) type_aliases: FastHashMap<SymId, TypeId>,
 }
 
-pub(super) fn collect_top_meta(ast: &AstArena, top_decls: &[DeclId]) -> TopMeta {
-    let struct_table = UnitStructTable::from_top_decls(ast, top_decls);
+pub(super) fn collect_top_meta(
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    nested_types: &[DeclId],
+) -> TopMeta {
+    let all_decls: Vec<DeclId> = top_decls
+        .iter()
+        .chain(nested_types.iter())
+        .copied()
+        .collect();
+    let struct_table = UnitStructTable::from_top_decls(ast, &all_decls);
     let mut free_names = FastHashSet::default();
     let mut all_names = FastHashSet::default();
     let mut struct_field_order: FastHashMap<SymId, Vec<SymId>> = FastHashMap::default();
     let mut struct_default_fields: FastHashMap<SymId, Vec<SymId>> = FastHashMap::default();
     let mut imported_default_edges: Vec<((SymId, SymId), (SymId, SymId))> = Vec::new();
     let mut type_aliases: FastHashMap<SymId, TypeId> = FastHashMap::default();
-    for &raw_id in top_decls {
+    for &raw_id in &all_decls {
         let mut cur = raw_id;
         while let Some(Decl::Annotated { decl, .. }) = ast.decl(cur) {
             cur = *decl;

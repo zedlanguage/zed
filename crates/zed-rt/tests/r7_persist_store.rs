@@ -517,7 +517,12 @@ fn unique_constraints_mvcc_isolation_fault_injection_and_on_abort() -> TestRes {
         .ok_or("expected io error")?;
     assert!(matches!(err_io, PersistError::Io { .. }));
     assert_eq!(err_io.to_atom_word(), Word::atom(builtin_atom::IO_ERROR));
+    assert!(store.is_poisoned());
     assert!(store.get("u10").is_err());
+    let recovered_journal = store.into_memory_journal()?;
+    let mut store =
+        PersistStore::reopen_memory(recovered_journal, schema.clone(), PersistConfig::default())?;
+    assert!(!store.is_poisoned());
 
     // Step-2 onAbort(rollback), audit_unconsumed_txns, active-txn guard, and wrong-store check.
     let tx_leak = PersistTxn::begin(&mut store, &mut reg)?;
@@ -671,7 +676,7 @@ fn transactional_schema_migration_runner_all_transforms_and_rollback() -> TestRe
         Some(&StoreValue::Bytes(vec![1, 2, 3]))
     );
     assert_eq!(r1.get("tier"), Some(&StoreValue::Utf8("free".to_owned())));
-    assert_eq!(r1.get("extra"), Some(&StoreValue::Int(0)));
+    assert_eq!(r1.get("extra"), None);
 
     // v2 -> v3: adding a UNIQUE constraint on `tier` (both rows have "free") fails atomically
     // with `UniqueCollision` leaving v2 intact!
@@ -790,6 +795,10 @@ fn backend_io_faults_migration_step_validation_and_error_atoms() -> TestRes {
         j.inject_next_write_failure();
     }
     assert!(matches!(mem.checkpoint(), Err(PersistError::Io { .. })));
+    assert!(mem.is_poisoned());
+    let mem_j = mem.into_memory_journal()?;
+    let mut mem = PersistStore::reopen_memory(mem_j, v1.clone(), PersistConfig::default())?;
+    assert!(!mem.is_poisoned());
 
     // 3. Deterministic EISDIR FileJournal error paths (read_snapshot, read_wal, cleanup_stale_temps, write_atomic).
     let cfg = PersistConfig::default();

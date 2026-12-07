@@ -337,11 +337,11 @@ p_annot_wild(x: int) -> int | #divByZero = {
     7
 };
 p_annot_expr(x: int) -> int | #divByZero = {
-    @custom 1 div x;
+    @log 1 div x;
     8
 };
 p_annot_tup(x: int) -> int | #divByZero = {
-    @custom a, _ = (9, 1 div x);
+    @custom local a, _ = (9, 1 div x);
     a
 };
 main() -> int = (

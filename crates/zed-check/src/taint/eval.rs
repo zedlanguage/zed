@@ -7,9 +7,7 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{
-    BindTarget, Decl, DisplayExpr, Expr, ExprId, InitTarget, PatId, Stmt, StmtId, StringPart,
-};
+use zed_syntax::ast::{BindTarget, DisplayExpr, Expr, ExprId, PatId, StmtId, StringPart};
 
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 
@@ -36,7 +34,7 @@ enum EvalWork {
     },
 }
 
-impl TaintBuilder<'_> {
+impl<'a> TaintBuilder<'a> {
     pub(super) fn eval_expr_tree(
         &mut self,
         root: ExprId,
@@ -49,10 +47,26 @@ impl TaintBuilder<'_> {
         let mut stack = vec![EvalWork::Enter(root)];
         let mut kids = Vec::new();
         let mut param_paths: FastHashMap<DefId, (u64, Vec<SymId>)> = FastHashMap::default();
+        let mut local_by_name: FastHashMap<&'a str, Vec<DefId>> = FastHashMap::default();
+        for &d in locals.keys() {
+            if let Some(name) = self
+                .resolved
+                .def(d)
+                .and_then(|info| self.interner.resolve(info.name))
+            {
+                local_by_name.entry(name).or_default().push(d);
+            }
+        }
         while let Some(item) = stack.pop() {
             match item {
                 EvalWork::BindStmt(sid) => {
-                    self.bind_stmt_locals(sid, expr_vals, locals, &mut param_paths);
+                    self.bind_stmt_locals(
+                        sid,
+                        expr_vals,
+                        locals,
+                        &mut local_by_name,
+                        &mut param_paths,
+                    );
                 }
                 EvalWork::BindMatchArm { pat, src } => {
                     let tv = expr_vals.get(src.0).copied().unwrap_or(TaintVal::CLEAN);
@@ -60,7 +74,7 @@ impl TaintBuilder<'_> {
                     collect_pat_binders(self.ast, pat, &mut binders);
                     for (sym, sp) in binders {
                         if let Some(&d) = self.binder_defs.get(&(sym, sp)) {
-                            locals.insert(d, tv);
+                            self.insert_local_taint(d, tv, false, locals, &mut local_by_name);
                             self.record_local_capture_flow(d, tv);
                         }
                     }
@@ -76,7 +90,7 @@ impl TaintBuilder<'_> {
                         if let BindTarget::Name(sym) = b
                             && let Some(&d) = self.binder_defs.get(&(sym, span))
                         {
-                            locals.insert(d, tv);
+                            self.insert_local_taint(d, tv, false, locals, &mut local_by_name);
                             self.record_local_capture_flow(d, tv);
                         }
                     }
@@ -129,6 +143,7 @@ impl TaintBuilder<'_> {
                     stack.push(EvalWork::BindStmt(sid));
                     kids.clear();
                     push_stmt_body_exprs(self.ast, sid, kids);
+                    self.push_stmt_indexed_extras(sid, kids);
                     for &k in kids.iter().rev() {
                         stack.push(EvalWork::Enter(k));
                     }
@@ -194,116 +209,6 @@ impl TaintBuilder<'_> {
                 }
             }
             _ => {}
-        }
-    }
-
-    fn bind_stmt_locals(
-        &mut self,
-        sid: StmtId,
-        expr_vals: &DenseMap<u32, TaintVal>,
-        locals: &mut FastHashMap<DefId, TaintVal>,
-        param_paths: &mut FastHashMap<DefId, (u64, Vec<SymId>)>,
-    ) {
-        let sp = self.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
-        match self.ast.stmt(sid) {
-            Some(Stmt::Bind { targets, value, .. }) => {
-                let targets = targets.clone();
-                let value = *value;
-                self.bind_target_list(&targets, value, sp, None, expr_vals, locals, param_paths);
-            }
-            Some(Stmt::Initial { target, value, .. }) => {
-                let tv = expr_vals.get(value.0).copied().unwrap_or(TaintVal::CLEAN);
-                match target {
-                    InitTarget::Typed { name, .. } => {
-                        if let Some(&d) = self.binder_defs.get(&(*name, sp)) {
-                            locals.insert(d, tv);
-                            self.record_local_capture_flow(d, tv);
-                        }
-                    }
-                    InitTarget::Names(vs) => {
-                        let syms = vs.clone();
-                        for sym in syms {
-                            if let Some(&d) = self.binder_defs.get(&(sym, sp)) {
-                                locals.insert(d, tv);
-                                self.record_local_capture_flow(d, tv);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Some(Stmt::Push { target, value }) => {
-                let tv = expr_vals.get(value.0).copied().unwrap_or(TaintVal::CLEAN);
-                if let Some(&sym) = target.path.first() {
-                    self.propagate_primed_sym(sym, tv, locals);
-                }
-            }
-            Some(&Stmt::Decl(mut did)) => {
-                while let Some(Decl::Annotated { decl, .. }) = self.ast.decl(did) {
-                    did = *decl;
-                }
-                if let Some(Decl::Bind { targets, value, .. }) = self.ast.decl(did) {
-                    let dsp = self.ast.decl_span(did).unwrap_or(sp);
-                    let ddef = self.resolved.decl_def(did);
-                    let targets = targets.clone();
-                    let value = *value;
-                    self.bind_target_list(
-                        &targets,
-                        value,
-                        dsp,
-                        ddef,
-                        expr_vals,
-                        locals,
-                        param_paths,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "bind target handler updates local taint, capture flows, and parameter field-path aliases"
-    )]
-    fn bind_target_list(
-        &mut self,
-        targets: &[BindTarget],
-        value: ExprId,
-        sp: Span,
-        decl_def: Option<DefId>,
-        expr_vals: &DenseMap<u32, TaintVal>,
-        locals: &mut FastHashMap<DefId, TaintVal>,
-        param_paths: &mut FastHashMap<DefId, (u64, Vec<SymId>)>,
-    ) {
-        let tv = expr_vals.get(value.0).copied().unwrap_or(TaintVal::CLEAN);
-        for (idx, t) in targets.iter().enumerate() {
-            if let BindTarget::Name(sym) = t {
-                let def = if idx == 0 {
-                    decl_def.or_else(|| self.binder_defs.get(&(*sym, sp)).copied())
-                } else {
-                    self.binder_defs.get(&(*sym, sp)).copied()
-                };
-                if let Some(d) = def {
-                    if targets.len() == 1
-                        && let Some((pmask, path)) =
-                            self.extract_param_field_access(value, param_paths, expr_vals)
-                        && !path.is_empty()
-                    {
-                        param_paths.insert(d, (pmask, path));
-                    }
-                    // Declared `with taint(...)` facets on typed binds seed `def_var_taint`.
-                    let declared = self.def_var_taint.get(&d).copied();
-                    let tv = declared.map_or(tv, |v| tv.join(v.strip_param_masks()));
-                    if let Some(cur) = locals.get_mut(&d) {
-                        *cur = cur.join(tv);
-                    } else {
-                        locals.insert(d, tv);
-                    }
-                    self.record_local_capture_flow(d, tv);
-                }
-                self.propagate_primed_sym(*sym, tv, locals);
-            }
         }
     }
 

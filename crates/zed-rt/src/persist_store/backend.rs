@@ -33,6 +33,7 @@ pub struct MemoryJournal {
     wal_bytes: Vec<u8>,
     sync_count: u64,
     fail_next_write: bool,
+    fail_wal_reset_after_snapshot: bool,
 }
 
 impl MemoryJournal {
@@ -44,6 +45,7 @@ impl MemoryJournal {
             wal_bytes: Vec::new(),
             sync_count: 0,
             fail_next_write: false,
+            fail_wal_reset_after_snapshot: false,
         }
     }
 
@@ -68,6 +70,12 @@ impl MemoryJournal {
     /// Injects a single deterministic I/O failure on the next WAL or snapshot write.
     pub fn inject_next_write_failure(&mut self) {
         self.fail_next_write = true;
+    }
+
+    /// Injects a deterministic I/O failure after writing snapshot bytes but before
+    /// resetting the WAL (mirroring a crash/failure between the two atomic file renames).
+    pub fn inject_wal_reset_failure_after_snapshot(&mut self) {
+        self.fail_wal_reset_after_snapshot = true;
     }
 
     /// Flips all bits of `snapshot_bytes[offset]` for negative corruption testing.
@@ -190,8 +198,9 @@ impl FileJournal {
         )?;
         let prev_len = map_io(file.metadata(), "stat_wal", &path)?.len();
         if let Err(e) = file.write_all(frame).and_then(|()| file.sync_all()) {
-            let _ = file.set_len(prev_len);
-            return Err(io_err("append_wal", &path, &e));
+            let rb = file.set_len(prev_len).and_then(|()| file.sync_all());
+            let op = rollback_append_op(rb.is_ok());
+            return Err(io_err(op, &path, &e));
         }
         self.sync_count = self.sync_count.saturating_add(1);
         Ok(())
@@ -252,8 +261,17 @@ impl StorageBackend {
             Self::Memory(m) => {
                 m.take_injected_fault("write_snapshot")?;
                 m.snapshot_bytes = Some(snapshot);
-                m.wal_bytes = wal_header;
                 m.sync_count = m.sync_count.saturating_add(1);
+                if m.fail_wal_reset_after_snapshot {
+                    m.fail_wal_reset_after_snapshot = false;
+                    return Err(PersistError::Io {
+                        op: "write_wal_reset".to_owned(),
+                        path: "<memory>".to_owned(),
+                        detail: "injected deterministic WAL reset failure after snapshot"
+                            .to_owned(),
+                    });
+                }
+                m.wal_bytes = wal_header;
                 Ok(())
             }
             Self::File(f) => {
@@ -341,6 +359,14 @@ fn map_io<T>(res: std::io::Result<T>, op: &str, path: &Path) -> Result<T, Persis
     match res {
         Ok(v) => Ok(v),
         Err(e) => Err(io_err(op, path, &e)),
+    }
+}
+
+pub(super) const fn rollback_append_op(rollback_ok: bool) -> &'static str {
+    if rollback_ok {
+        "append_wal"
+    } else {
+        "append_wal_rollback_failed"
     }
 }
 

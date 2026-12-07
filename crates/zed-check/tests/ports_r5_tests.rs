@@ -879,7 +879,7 @@ main() -> int = f1() + f2();
     let annot_local_leak = r#"
 release_h(x: int) -> int = x;
 main() -> int {
-    @inline h = 42 with mustConsume(by: [release_h], else: "close");
+    @inline local h = 42 with mustConsume(by: [release_h], else: "close");
     _ = h;
     0
 }

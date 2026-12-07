@@ -443,7 +443,7 @@ main() -> (int, int, int) = {
             local rec_z = { z: };
             take_f(b:) + (rec.b)(3) + take_ov(ov_b:) + (rec_ov.ov_b)(2) + take_z(z:) + rec_z.z
         };
-        @pure z = 5;
+        @pure local z = 5;
         _ = zero_sib(z);
         local b(x: int) -> int = zero_sib(x) + k;
         local ov_b(x: int) -> int = x + k;

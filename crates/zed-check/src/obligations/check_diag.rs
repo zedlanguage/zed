@@ -7,11 +7,12 @@ use zed_diag::DiagDoc;
 use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, Expr, ExprId, Param, Stmt};
+use zed_syntax::ast::{AstArena, DeclId, Expr, ExprId, Param};
 
 use super::model::{
     CheckBuildPolicy, CheckBuildTier, SurfaceGrade, SurfaceObligationKind, SurfaceObligationRecord,
 };
+use super::nested_walk::{push_expr_children, waiver_for};
 use super::surface_eval::{SurfaceEvalOutcome, eval_surface_obligation};
 use super::surface_poly::check_exhaustive_expr;
 use super::surface_wf::{PropIssue, check_prop_well_formed};
@@ -107,72 +108,31 @@ impl Collector<'_> {
     }
 
     /// Scans nested expression annotations (`@invariant` on loops, `@exhaustive`
-    /// on `match`, `@ensure` on subexpressions) iteratively in `O(V + E)`.
-    pub(super) fn collect_nested_expr(&mut self, owner: &str, root: ExprId, params: &[Param]) {
+    /// on `match`, `@ensure` on subexpressions) and collects nested `Stmt::Decl`
+    /// items iteratively in `O(V + E)`.
+    pub(super) fn collect_nested_expr(
+        &mut self,
+        owner: &str,
+        root: ExprId,
+        params: &[Param],
+        found_decls: &mut Vec<DeclId>,
+    ) {
         let mut stack = vec![root];
         let mut counter = 0usize;
         while let Some(id) = stack.pop() {
             let Some(expr) = self.ast.expr(id) else {
                 continue;
             };
-            match expr {
-                Expr::Annotated {
-                    annots,
-                    expr: inner,
-                } => {
-                    self.collect_expr_annots(owner, annots, *inner, params, &mut counter);
-                    stack.push(*inner);
-                }
-                Expr::Block { stmts, tail } => {
-                    if let Some(t) = tail {
-                        stack.push(*t);
-                    }
-                    for &sid in stmts.iter().rev() {
-                        if let Some(
-                            Stmt::Expr(e)
-                            | Stmt::Bind { value: e, .. }
-                            | Stmt::Initial { value: e, .. }
-                            | Stmt::While(e)
-                            | Stmt::Until(e),
-                        ) = self.ast.stmt(sid)
-                        {
-                            stack.push(*e);
-                        }
-                    }
-                }
-                Expr::Loop { body, .. }
-                | Expr::For { body, .. }
-                | Expr::Lambda { body, .. }
-                | Expr::Unary { operand: body, .. } => stack.push(*body),
-                Expr::Binary { lhs, rhs, .. } => {
-                    stack.push(*rhs);
-                    stack.push(*lhs);
-                }
-                Expr::If {
-                    cond,
-                    then_branch,
-                    else_branch,
-                } => {
-                    if let Some(el) = else_branch {
-                        stack.push(*el);
-                    }
-                    stack.push(*then_branch);
-                    stack.push(*cond);
-                }
-                Expr::Match { scrutinee, arms } => {
-                    for arm in arms {
-                        stack.push(arm.body);
-                    }
-                    stack.push(*scrutinee);
-                }
-                Expr::Else { expr: inner, arms } => {
-                    for arm in arms {
-                        stack.push(arm.body);
-                    }
-                    stack.push(*inner);
-                }
-                _ => {}
+            if let Expr::Annotated {
+                annots,
+                expr: inner,
+            } = expr
+            {
+                self.collect_expr_annots(owner, annots, *inner, params, &mut counter);
+                stack.push(*inner);
+                continue;
             }
+            push_expr_children(self.ast, expr, &mut stack, found_decls);
         }
     }
 
@@ -184,45 +144,44 @@ impl Collector<'_> {
         params: &[Param],
         counter: &mut usize,
     ) {
-        let waiver_span = annots
-            .iter()
-            .find(|a| self.interner.resolve(a.name) == Some("assume"))
-            .map(|a| a.span);
         for annot in annots {
             let aname = self.interner.resolve(annot.name).unwrap_or("_");
             if aname == "invariant"
                 && let Some(eid) = annot.args.first().and_then(|a| a.value)
             {
                 *counter += 1;
+                let waiver = waiver_for(self.ast, self.interner, annots, "invariant");
                 self.process_prop(
                     format!("{owner}::loop_invariant#{counter}"),
                     SurfaceObligationKind::LoopInvariant,
                     annot.span,
                     eid,
                     params,
-                    waiver_span,
+                    waiver,
                 );
             } else if aname == "ensure"
                 && let Some(eid) = annot.args.first().and_then(|a| a.value)
             {
                 *counter += 1;
+                let waiver = waiver_for(self.ast, self.interner, annots, "ensure");
                 self.process_prop(
                     format!("{owner}::expr_ensure#{counter}"),
                     SurfaceObligationKind::Ensure,
                     annot.span,
                     eid,
                     params,
-                    waiver_span,
+                    waiver,
                 );
             } else if aname == "exhaustive" {
                 *counter += 1;
+                let waiver = waiver_for(self.ast, self.interner, annots, "exhaustive");
                 let outcome = check_exhaustive_expr(self.ast, inner);
                 self.record_outcome(
                     format!("{owner}::exhaustive#{counter}"),
                     SurfaceObligationKind::Exhaustive,
                     annot.span,
                     Some(inner),
-                    waiver_span,
+                    waiver,
                     outcome,
                 );
             }

@@ -17,6 +17,7 @@ use crate::effects::is_builtin_write_sink_name;
 pub mod check;
 pub mod layout;
 pub mod model;
+mod nested_decls;
 mod purity;
 mod recv;
 mod walk;

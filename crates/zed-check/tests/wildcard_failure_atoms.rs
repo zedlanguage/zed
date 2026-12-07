@@ -184,8 +184,8 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
         "p_diff(x: int | #_) -> int | #_ = { _ = x else #divByZero -> 0; 7 };\n",
         "p_tup(x: int | #_) -> int | #_ = { local a, _ = (3, x else #divByZero -> 0); a };\n",
         "p_annot_w(x: int) -> int | #divByZero = { @custom _ = 1 div x; 7 };\n",
-        "p_annot_e(x: int) -> int | #divByZero = { @custom 1 div x; 8 };\n",
-        "p_annot_t(x: int) -> int | #divByZero = { @custom a, _ = (9, 1 div x); a };\n",
+        "p_annot_e(x: int) -> int | #divByZero = { @log 1 div x; 8 };\n",
+        "p_annot_t(x: int) -> int | #divByZero = { @custom local a, _ = (9, 1 div x); a };\n",
         "main() -> int = (\n",
         "    (p_diff(#boom) else 10) + (p_diff(#divByZero) else 100)\n",
         "    + (p_tup(#boom) else 20) + (p_tup(#divByZero) else 200)\n",
@@ -237,8 +237,8 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
 
     let early_ret_src = concat!(
         "f1() -> int = { { return 11; }; _ = 99; };\n",
-        "f2() -> int = { @custom { return 22; }; 99 };\n",
-        "f3() -> int = { _ = 1 + 2; @custom (3 + 4); @custom _ = 5 + 6; 10 };\n",
+        "f2() -> int = { @log { return 22; }; 99 };\n",
+        "f3() -> int = { _ = 1 + 2; @log (3 + 4); @custom _ = 5 + 6; 10 };\n",
         "main() -> int = f1() + f2() + f3();\n",
     );
     assert_eq!(eval_kernel(early_ret_src)?, Some(Value::Int(Int::from(43))));

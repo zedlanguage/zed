@@ -26,6 +26,7 @@ const RLIMIT_CPU: c_int = 0;
 const RLIMIT_AS: c_int = 9;
 const O_CLOEXEC: c_int = 0x0008_0000;
 const O_PATH: c_int = 0x0020_0000;
+const ENOENT: i32 = 2;
 
 const SYS_LANDLOCK_CREATE_RULESET: c_long = 444;
 const SYS_LANDLOCK_ADD_RULE: c_long = 445;
@@ -184,7 +185,7 @@ pub(super) fn apply_child_sandbox(
     let landlock_enforced = check_sandbox_step(
         strict,
         "landlock",
-        apply_landlock_ruleset(&policy.landlock, landlock_abi_detected),
+        apply_landlock_ruleset(&policy.landlock, landlock_abi_detected, strict),
     )?;
     let seccomp_enforced = check_sandbox_step(
         strict,
@@ -343,6 +344,7 @@ pub(super) fn compute_path_access_mask(is_dir: bool, rule_access: u64, handled_f
 pub(super) fn apply_landlock_ruleset(
     plan: &CompiledLandlockPlan,
     detected_abi: u32,
+    strict: bool,
 ) -> io::Result<bool> {
     let Some((eff_abi, attr, attr_size)) = build_landlock_ruleset_attr(plan, detected_abi) else {
         return Ok(false);
@@ -366,7 +368,11 @@ pub(super) fn apply_landlock_ruleset(
     let rs_owned = unsafe { OwnedFd::from_raw_fd(rs_fd) };
     let rs_arg = c_long::from(rs_owned.as_raw_fd());
     for rule in &plan.path_rules {
-        add_landlock_path_rule(&rs_owned, rule, attr.handled_access_fs)?;
+        match add_landlock_path_rule(&rs_owned, rule, attr.handled_access_fs) {
+            Ok(()) => {}
+            Err(err) if !strict && err.raw_os_error() == Some(ENOENT) => {}
+            Err(err) => return Err(err),
+        }
     }
     if eff_abi >= 4 && attr.handled_access_net != 0 {
         for nr in &plan.net_port_rules {

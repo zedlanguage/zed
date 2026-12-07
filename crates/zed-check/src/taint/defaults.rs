@@ -15,6 +15,7 @@ use crate::erased::supplied_struct_fields;
 
 use super::TaintSummary;
 use super::analyze::{CallableMeta, ParamTaintInfo, TaintBuilder, TaintNodeKey};
+use super::hof_carry::OuterCaptures;
 use super::lattice::TaintSet;
 use super::sink_demand::map_call_arg_param_indices;
 use super::sinks::{TaintViolation, make_param_violation};
@@ -283,17 +284,9 @@ impl TaintBuilder<'_> {
             domain: sum.domain_taint,
             secret: sum.secret_taint,
             param_mask: 0,
-            outer_owner: None,
-            outer_pmask: 0,
+            outer: OuterCaptures::EMPTY,
         };
-        if let Some((cap_owner, cap_mask)) = self.node_captured_pmask.get(dnid).copied().flatten() {
-            if self.cur_eval_nid == Some(cap_owner) {
-                tv.param_mask |= cap_mask;
-            } else {
-                tv.outer_owner = Some(cap_owner);
-                tv.outer_pmask |= cap_mask;
-            }
-        }
+        self.apply_captured_outer(dnid, &mut tv);
         tv
     }
 
@@ -387,15 +380,14 @@ impl TaintBuilder<'_> {
         } else {
             TaintSet::CLEAN
         });
-        let (res_outer_owner, res_outer_pmask) = collect_mapped_outer_pmask(sum, &mapped_outer);
+        let res_outer = collect_mapped_outer_pmask(sum, &mapped_outer);
         (
             TaintVal {
                 val: res_t,
                 domain: sum.domain_taint,
                 secret: res_sec,
                 param_mask: res_pmask,
-                outer_owner: res_outer_owner,
-                outer_pmask: res_outer_pmask,
+                outer: res_outer,
             },
             mapped_taints,
         )
@@ -454,23 +446,12 @@ impl TaintBuilder<'_> {
     }
 }
 
-fn collect_mapped_outer_pmask(
-    sum: &TaintSummary,
-    mapped: &[(usize, TaintVal)],
-) -> (Option<u32>, u64) {
-    let mut owner: Option<u32> = None;
-    let mut pmask = 0u64;
+fn collect_mapped_outer_pmask(sum: &TaintSummary, mapped: &[(usize, TaintVal)]) -> OuterCaptures {
+    let mut out = OuterCaptures::EMPTY;
     for &(pidx, av) in mapped {
-        if sum.param_flows_to_return(pidx)
-            && let Some(o) = av.outer_owner
-        {
-            if owner == Some(o) {
-                pmask |= av.outer_pmask;
-            } else if owner.is_none() {
-                owner = Some(o);
-                pmask = av.outer_pmask;
-            }
+        if sum.param_flows_to_return(pidx) {
+            out = out.join(av.outer);
         }
     }
-    (owner, pmask)
+    out
 }

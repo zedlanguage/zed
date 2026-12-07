@@ -5,35 +5,45 @@
 #![forbid(unsafe_code)]
 
 use zed_intern::SymId;
-use zed_resolve::{DefId, Resolution};
+use zed_resolve::Resolution;
 use zed_span::Span;
-use zed_syntax::ast::{BindTarget, Decl, DeclId, Expr, ExprId, Param, Stmt, StmtId, TypeId};
+use zed_syntax::ast::{Decl, DeclId, Expr, ExprId, Param, Stmt, StmtId, TypeId};
 
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 use crate::struct_import::UnitStructTable;
 
 use super::analyze::{CallableMeta, TaintBuilder, TaintNodeKey};
+use super::hof_carry::push_indexed_extra_exprs;
 use super::lattice::TaintSet;
 use super::sinks::SanitizerAuditEntry;
 use super::transfer::{
-    DeclTaintAnnots, TaintVal, extract_ast_type_taint, extract_decl_taint_annots,
-    extract_secret_subset, is_domain_read_method, is_domain_taint_method, is_elem_transform_method,
-    is_taint_label_builtin_port,
+    DeclTaintAnnots, extract_ast_type_taint, extract_decl_taint_annots, is_domain_read_method,
+    is_domain_taint_method, is_elem_transform_method,
 };
 
 impl TaintBuilder<'_> {
     pub(super) fn collect_unit(&mut self, top_decls: &[DeclId]) {
         let struct_table = UnitStructTable::from_top_decls(self.ast, top_decls);
-        let mut decl_work: Vec<(DeclId, bool, bool)> =
-            top_decls.iter().rev().map(|&d| (d, false, true)).collect();
-        let mut expr_work: Vec<(ExprId, bool)> = Vec::new();
+        let mut decl_work: Vec<(DeclId, bool, bool, Option<u32>)> = top_decls
+            .iter()
+            .rev()
+            .map(|&d| (d, false, true, None))
+            .collect();
+        let mut expr_work: Vec<(ExprId, bool, Option<u32>)> = Vec::new();
         let mut kids = Vec::new();
         while !decl_work.is_empty() || !expr_work.is_empty() {
-            while let Some((did, in_cs, is_top)) = decl_work.pop() {
-                self.collect_decl(did, in_cs, is_top, &struct_table, &mut expr_work);
+            while let Some((did, in_cs, is_top, parent)) = decl_work.pop() {
+                self.collect_decl(did, in_cs, is_top, parent, &struct_table, &mut expr_work);
             }
-            while let Some((eid, in_cs)) = expr_work.pop() {
-                self.collect_expr(eid, in_cs, &mut decl_work, &mut expr_work, &mut kids);
+            while let Some((eid, in_cs, parent)) = expr_work.pop() {
+                self.collect_expr(
+                    eid,
+                    in_cs,
+                    parent,
+                    &mut decl_work,
+                    &mut expr_work,
+                    &mut kids,
+                );
             }
         }
     }
@@ -43,8 +53,9 @@ impl TaintBuilder<'_> {
         mut did: DeclId,
         mut in_cs: bool,
         is_top: bool,
+        parent: Option<u32>,
         struct_table: &UnitStructTable<'_>,
-        expr_work: &mut Vec<(ExprId, bool)>,
+        expr_work: &mut Vec<(ExprId, bool, Option<u32>)>,
     ) {
         let mut annots = Vec::new();
         while let Some(Decl::Annotated { annots: a, decl }) = self.ast.decl(did) {
@@ -59,48 +70,78 @@ impl TaintBuilder<'_> {
         };
         match decl {
             Decl::Function { .. } | Decl::Method { .. } | Decl::Signature { .. } => {
-                self.collect_callable_decl(did, decl, span, in_cs, meta, expr_work);
+                self.collect_callable_decl(did, decl, span, in_cs, parent, meta, expr_work);
             }
             Decl::Bind {
                 targets, ty, value, ..
             } => {
-                let decl_def = self.resolved.decl_def(did);
-                self.record_bind_meta(targets, *ty, *value, decl_def, span, meta.declared_taint);
-                if is_top {
-                    self.register_top_bind(did, targets, *value, decl_def, span, in_cs, meta);
-                }
-                expr_work.push((*value, in_cs));
+                self.collect_bind_decl(
+                    did, targets, *ty, *value, span, in_cs, is_top, parent, meta, expr_work,
+                );
             }
-            Decl::Expr(e) | Decl::IndexedDef { value: e, .. } => {
-                if is_top {
-                    self.register_top_expr(did, *e, Vec::new(), span, in_cs, meta);
-                }
-                expr_work.push((*e, in_cs));
+            Decl::IndexedDef {
+                name,
+                keys,
+                value,
+                boundaries,
+                ..
+            } => {
+                self.collect_indexed_decl(
+                    did, *name, keys, *value, boundaries, span, in_cs, is_top, parent, meta,
+                    expr_work,
+                );
+            }
+            Decl::Expr(e) => {
+                let owner = if is_top {
+                    Some(self.register_top_expr(did, *e, Vec::new(), span, in_cs, parent, meta))
+                } else {
+                    parent
+                };
+                expr_work.push((*e, in_cs, owner));
             }
             Decl::Struct { name, fields, .. } => {
-                self.collect_struct_decl(*name, fields, in_cs, struct_table, expr_work);
+                let mut raw_exprs = Vec::new();
+                self.collect_struct_decl(*name, fields, in_cs, struct_table, &mut raw_exprs);
+                for (e, cs) in raw_exprs {
+                    expr_work.push((e, cs, parent));
+                }
             }
             Decl::Push { target, value } => {
-                if is_top {
-                    self.register_top_expr(did, *value, target.keys.clone(), span, in_cs, meta);
-                }
-                expr_work.push((*value, in_cs));
+                let owner = if is_top {
+                    Some(self.register_top_expr(
+                        did,
+                        *value,
+                        target.keys.clone(),
+                        span,
+                        in_cs,
+                        parent,
+                        meta,
+                    ))
+                } else {
+                    parent
+                };
+                expr_work.push((*value, in_cs, owner));
                 for &k in &target.keys {
-                    expr_work.push((k, in_cs));
+                    expr_work.push((k, in_cs, owner));
                 }
             }
             _ => {}
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "callable decl collection registers function/method node and pushes defaults and body"
+    )]
     fn collect_callable_decl(
         &mut self,
         did: DeclId,
         decl: &Decl,
         span: Span,
         in_cs: bool,
+        parent: Option<u32>,
         meta: DeclTaintAnnots,
-        expr_work: &mut Vec<(ExprId, bool)>,
+        expr_work: &mut Vec<(ExprId, bool, Option<u32>)>,
     ) {
         match decl {
             Decl::Function {
@@ -118,7 +159,7 @@ impl TaintBuilder<'_> {
                 ..
             } => {
                 let is_method = matches!(decl, Decl::Method { .. });
-                self.register_fn(
+                let fn_nid = self.register_fn(
                     did,
                     *name,
                     span,
@@ -127,17 +168,30 @@ impl TaintBuilder<'_> {
                     Some(*body),
                     is_method,
                     in_cs,
+                    parent,
                     meta,
                 );
+                let child_parent = fn_nid.or(parent);
                 for p in params {
                     if let Some(d) = p.default {
-                        expr_work.push((d, in_cs));
+                        expr_work.push((d, in_cs, child_parent));
                     }
                 }
-                expr_work.push((*body, in_cs));
+                expr_work.push((*body, in_cs, child_parent));
             }
             Decl::Signature { name, ty, .. } => {
-                self.register_fn(did, *name, span, &[], Some(*ty), None, false, in_cs, meta);
+                let _ = self.register_fn(
+                    did,
+                    *name,
+                    span,
+                    &[],
+                    Some(*ty),
+                    None,
+                    false,
+                    in_cs,
+                    parent,
+                    meta,
+                );
             }
             _ => {}
         }
@@ -145,72 +199,7 @@ impl TaintBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "top-level bind registration captures AST target, def, span, cryptosafe flag, and annotations"
-    )]
-    fn register_top_bind(
-        &mut self,
-        did: DeclId,
-        targets: &[BindTarget],
-        value: ExprId,
-        decl_def: Option<DefId>,
-        span: Span,
-        in_cs: bool,
-        ann: DeclTaintAnnots,
-    ) {
-        let name = match targets.first() {
-            Some(BindTarget::Name(s)) => self.interner.resolve(*s).unwrap_or("<bind>").to_owned(),
-            _ => "<bind>".to_owned(),
-        };
-        let key = decl_def.map_or(TaintNodeKey::TopDecl(did), TaintNodeKey::Def);
-        let nid = self.intern_node(CallableMeta {
-            key,
-            name,
-            span,
-            body: Some(value),
-            extra_exprs: Vec::new(),
-            params: Vec::new(),
-            is_value_bind: true,
-            is_sanitizer: false,
-            in_cryptosafe: in_cs,
-            is_foreign_source: false,
-            declared_annot_taint: ann.declared_taint,
-            declared_ret_taint: None,
-            ret_span: span,
-        });
-        if let Some(d) = decl_def {
-            self.value_bind_nodes.insert(d, nid);
-        }
-    }
-
-    fn register_top_expr(
-        &mut self,
-        did: DeclId,
-        value: ExprId,
-        extra_exprs: Vec<ExprId>,
-        span: Span,
-        in_cs: bool,
-        ann: DeclTaintAnnots,
-    ) {
-        let _ = self.intern_node(CallableMeta {
-            key: TaintNodeKey::TopDecl(did),
-            name: "<top>".to_owned(),
-            span,
-            body: Some(value),
-            extra_exprs,
-            params: Vec::new(),
-            is_value_bind: false,
-            is_sanitizer: false,
-            in_cryptosafe: in_cs,
-            is_foreign_source: false,
-            declared_annot_taint: ann.declared_taint,
-            declared_ret_taint: None,
-            ret_span: span,
-        });
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "callable registration captures AST signature, span, method flag, cryptosafe flag, and annotations"
+        reason = "callable registration captures AST signature, span, method flag, cryptosafe flag, parent, and annotations"
     )]
     fn register_fn(
         &mut self,
@@ -222,31 +211,33 @@ impl TaintBuilder<'_> {
         body: Option<ExprId>,
         is_method: bool,
         in_cs: bool,
+        parent: Option<u32>,
         ann: DeclTaintAnnots,
-    ) {
-        let Some(def_id) = self.resolved.decl_def(did) else {
-            return;
-        };
+    ) -> Option<u32> {
+        let def_id = self.resolved.decl_def(did)?;
         let fn_name = self.interner.resolve(name).unwrap_or("fn").to_owned();
         let ret_taint = ret_ty
             .and_then(|rt| extract_ast_type_taint(self.ast, rt, self.interner, &mut self.lattice));
         let ret_span = ret_ty.and_then(|rt| self.ast.type_span(rt)).unwrap_or(span);
         let param_infos = self.build_param_infos(params, is_method, &fn_name, in_cs);
-        let nid = self.intern_node(CallableMeta {
-            key: TaintNodeKey::Def(def_id),
-            name: fn_name.clone(),
-            span,
-            body,
-            extra_exprs: Vec::new(),
-            params: param_infos,
-            is_value_bind: false,
-            is_sanitizer: ann.is_sanitizer,
-            in_cryptosafe: in_cs,
-            is_foreign_source: ann.is_foreign_source,
-            declared_annot_taint: ann.declared_taint,
-            declared_ret_taint: ret_taint,
-            ret_span,
-        });
+        let nid = self.intern_node_with_parent(
+            CallableMeta {
+                key: TaintNodeKey::Def(def_id),
+                name: fn_name.clone(),
+                span,
+                body,
+                extra_exprs: Vec::new(),
+                params: param_infos,
+                is_value_bind: false,
+                is_sanitizer: ann.is_sanitizer,
+                in_cryptosafe: in_cs,
+                is_foreign_source: ann.is_foreign_source,
+                declared_annot_taint: ann.declared_taint,
+                declared_ret_taint: ret_taint,
+                ret_span,
+            },
+            parent,
+        );
         if is_method {
             self.method_defs.entry(name).or_default().push(nid);
         } else {
@@ -265,53 +256,16 @@ impl TaintBuilder<'_> {
                 is_prelude: false,
             });
         }
-    }
-
-    fn record_bind_meta(
-        &mut self,
-        targets: &[BindTarget],
-        ty: Option<TypeId>,
-        value: ExprId,
-        decl_def: Option<DefId>,
-        span: Span,
-        annot_taint: Option<TaintSet>,
-    ) {
-        let Some(BindTarget::Name(sym)) = targets.first().copied() else {
-            return;
-        };
-        let Some(d) = decl_def.or_else(|| self.binder_defs.get(&(sym, span)).copied()) else {
-            return;
-        };
-        if targets.len() == 1 {
-            self.raw_alias_binds.push((d, value));
-        }
-        if is_taint_label_builtin_port(self.ast, value, self.interner) {
-            self.port_defs.insert(d);
-            self.def_var_taint
-                .insert(d, TaintVal::from_set(TaintSet::UNTRUSTED, TaintSet::CLEAN));
-        }
-        let mut t = annot_taint.unwrap_or(TaintSet::CLEAN);
-        if let Some(tid) = ty
-            && let Some(tt) =
-                extract_ast_type_taint(self.ast, tid, self.interner, &mut self.lattice)
-        {
-            t = t.join(tt);
-        }
-        if !t.is_clean() {
-            let sec = extract_secret_subset(t, &self.lattice);
-            self.def_var_taint
-                .entry(d)
-                .and_modify(|v| *v = v.join(TaintVal::from_set(t, sec)))
-                .or_insert_with(|| TaintVal::from_set(t, sec));
-        }
+        Some(nid)
     }
 
     fn collect_expr(
         &mut self,
         eid: ExprId,
         mut in_cs: bool,
-        decl_work: &mut Vec<(DeclId, bool, bool)>,
-        expr_work: &mut Vec<(ExprId, bool)>,
+        parent: Option<u32>,
+        decl_work: &mut Vec<(DeclId, bool, bool, Option<u32>)>,
+        expr_work: &mut Vec<(ExprId, bool, Option<u32>)>,
         kids: &mut Vec<ExprId>,
     ) {
         let Some(expr) = self.ast.expr(eid) else {
@@ -322,34 +276,37 @@ impl TaintBuilder<'_> {
             Expr::Lambda { params, body } => {
                 let span = self.ast.expr_span(eid).unwrap_or_else(Span::synthetic);
                 let pinfos = self.build_param_infos(params, false, "<lambda>", in_cs);
-                let _ = self.intern_node(CallableMeta {
-                    key: TaintNodeKey::Lambda(eid),
-                    name: "<lambda>".to_owned(),
-                    span,
-                    body: Some(*body),
-                    extra_exprs: Vec::new(),
-                    params: pinfos,
-                    is_value_bind: false,
-                    is_sanitizer: false,
-                    in_cryptosafe: in_cs,
-                    is_foreign_source: false,
-                    declared_annot_taint: None,
-                    declared_ret_taint: None,
-                    ret_span: span,
-                });
+                let lnid = self.intern_node_with_parent(
+                    CallableMeta {
+                        key: TaintNodeKey::Lambda(eid),
+                        name: "<lambda>".to_owned(),
+                        span,
+                        body: Some(*body),
+                        extra_exprs: Vec::new(),
+                        params: pinfos,
+                        is_value_bind: false,
+                        is_sanitizer: false,
+                        in_cryptosafe: in_cs,
+                        is_foreign_source: false,
+                        declared_annot_taint: None,
+                        declared_ret_taint: None,
+                        ret_span: span,
+                    },
+                    parent,
+                );
                 for p in params {
                     if let Some(d) = p.default {
-                        expr_work.push((d, in_cs));
+                        expr_work.push((d, in_cs, Some(lnid)));
                     }
                 }
-                expr_work.push((*body, in_cs));
+                expr_work.push((*body, in_cs, Some(lnid)));
             }
             Expr::Block { stmts, tail } => {
                 if let Some(t) = tail {
-                    expr_work.push((*t, in_cs));
+                    expr_work.push((*t, in_cs, parent));
                 }
                 for &sid in stmts {
-                    self.collect_stmt(sid, in_cs, decl_work, expr_work, kids);
+                    self.collect_stmt(sid, in_cs, parent, decl_work, expr_work, kids);
                 }
             }
             _ => {
@@ -362,7 +319,7 @@ impl TaintBuilder<'_> {
                 kids.clear();
                 push_non_block_children(expr, kids);
                 for &k in kids.iter() {
-                    expr_work.push((k, in_cs));
+                    expr_work.push((k, in_cs, parent));
                 }
             }
         }
@@ -382,12 +339,13 @@ impl TaintBuilder<'_> {
         &mut self,
         sid: StmtId,
         in_cs: bool,
-        decl_work: &mut Vec<(DeclId, bool, bool)>,
-        expr_work: &mut Vec<(ExprId, bool)>,
+        parent: Option<u32>,
+        decl_work: &mut Vec<(DeclId, bool, bool, Option<u32>)>,
+        expr_work: &mut Vec<(ExprId, bool, Option<u32>)>,
         kids: &mut Vec<ExprId>,
     ) {
         if let Some(Stmt::Decl(did)) = self.ast.stmt(sid) {
-            decl_work.push((*did, in_cs, false));
+            decl_work.push((*did, in_cs, false, parent));
             return;
         }
         if let Some(Stmt::Bind {
@@ -395,22 +353,37 @@ impl TaintBuilder<'_> {
         }) = self.ast.stmt(sid)
         {
             let sp = self.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
-            self.record_bind_meta(targets, *ty, *value, None, sp, None);
+            self.record_bind_meta(targets, *ty, *value, None, None, sp, None);
         }
         kids.clear();
         push_stmt_body_exprs(self.ast, sid, kids);
+        if let Some(Stmt::IndexedDef {
+            keys, boundaries, ..
+        }) = self.ast.stmt(sid)
+        {
+            push_indexed_extra_exprs(keys, boundaries, kids);
+        }
         for &k in kids.iter() {
-            expr_work.push((k, in_cs));
+            expr_work.push((k, in_cs, parent));
         }
     }
 
     pub(super) fn intern_node(&mut self, meta: CallableMeta) -> u32 {
+        self.intern_node_with_parent(meta, None)
+    }
+
+    pub(super) fn intern_node_with_parent(
+        &mut self,
+        meta: CallableMeta,
+        parent: Option<u32>,
+    ) -> u32 {
         if let Some(&id) = self.node_idx.get(&meta.key) {
             return id;
         }
         let id = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
         self.node_idx.insert(meta.key, id);
         self.nodes.push(meta);
+        self.node_parent.push(parent);
         id
     }
 

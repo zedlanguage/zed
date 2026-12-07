@@ -6,6 +6,7 @@
 
 use super::classify_targets::{
     RegAllocator, classify_param, classify_sysv_eightbytes, is_aggregate, is_sysv_x87_return,
+    is_wasm_single_scalar_agg,
 };
 use super::layout::LayoutCache;
 use super::target::{CAbiTarget, align_up_checked};
@@ -73,6 +74,18 @@ pub enum ParamPassing {
         size: u64,
         /// Alignment applied on stack.
         align: u64,
+    },
+    /// Passed split across remaining hardware argument registers and the start of the call stack
+    /// (RV32ILP32 `a7` + stack and Cortex-M AAPCS32 rule C.5).
+    SplitRegStack {
+        /// Register bank per leading hardware register slot.
+        classes: Vec<AbiRegClass>,
+        /// Zero-based hardware register indices carrying the leading words.
+        reg_indices: Vec<u8>,
+        /// Stack byte offset carrying the trailing bytes.
+        stack_offset: u64,
+        /// Trailing byte count placed on the stack.
+        stack_bytes: u64,
     },
     /// Direct WebAssembly scalar parameter.
     WasmScalar,
@@ -207,7 +220,7 @@ fn classify_return(
         CAbiTarget::Aarch64Aapcs64 => classify_aapcs64_return(arena.get(ret_id), &layout),
         CAbiTarget::Win64 => classify_win64_return(arena.get(ret_id), is_agg, &layout),
         CAbiTarget::Wasm32 => {
-            if is_agg {
+            if is_agg && !is_wasm_single_scalar_agg(arena, cache, ret_id) {
                 ReturnPassing::IndirectSret {
                     consumes_int_arg_reg: false,
                 }
@@ -284,6 +297,51 @@ fn classify_ilp32_return(is_agg: bool, size: u64, agg_fits_two_regs: bool) -> Re
     } else {
         ReturnPassing::IndirectSret {
             consumes_int_arg_reg: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::c_abi::{AbiStandard, CFieldDef, LayoutAttr};
+
+    #[test]
+    fn target_classifier_defensive_edges_fail_closed() {
+        let mut arena = CTypeArena::new();
+        let zst = arena.c_struct("Zst", vec![], LayoutAttr::DEFAULT);
+        let u32_ty = arena.prim(CPrim::U32);
+        let arr2 = arena.array(u32_ty, 2);
+        let wrap = arena.c_struct(
+            "Wrap",
+            vec![CFieldDef::new("x", u32_ty)],
+            LayoutAttr::DEFAULT,
+        );
+        let mut cache = LayoutCache::new(CAbiTarget::SysVAmd64, AbiStandard::C11);
+        let zst_lay = cache.solve_type(&arena, zst).ok().cloned();
+        let Some(zst_lay) = zst_lay else {
+            return;
+        };
+        let empty = LayoutCache::new(CAbiTarget::SysVAmd64, AbiStandard::C11);
+        let bogus = CTypeId(999);
+        assert!(!is_wasm_single_scalar_agg(&arena, &empty, bogus));
+        assert!(!is_wasm_single_scalar_agg(&arena, &cache, zst));
+        assert!(!is_wasm_single_scalar_agg(&arena, &empty, wrap));
+
+        let mut lay16 = zst_lay.clone();
+        lay16.size = 16;
+        lay16.is_zero_sized = false;
+        assert!(!is_sysv_x87_return(&arena, &empty, bogus, &lay16));
+        assert_eq!(
+            classify_sysv_eightbytes(&arena, &empty, bogus, &lay16),
+            vec![AbiRegClass::Memory]
+        );
+        let mut arr_cache = LayoutCache::new(CAbiTarget::SysVAmd64, AbiStandard::C11);
+        if let Ok(arr_lay) = arr_cache.solve_type(&arena, arr2).cloned() {
+            assert_eq!(
+                classify_sysv_eightbytes(&arena, &empty, arr2, &arr_lay),
+                vec![AbiRegClass::Memory]
+            );
         }
     }
 }

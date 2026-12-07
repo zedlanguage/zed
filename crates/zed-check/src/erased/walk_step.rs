@@ -6,18 +6,18 @@
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, Decl, DeclId, DisplayExpr, Expr, ExprId, FieldUpdate, InitTarget, Stmt, StmtId,
-    StringPart,
+    BindTarget, DisplayExpr, Expr, ExprId, FieldUpdate, InitTarget, Stmt, StmtId, StringPart,
 };
 
 use super::model::{ErasedRefusal, SpecContext};
+pub(super) use super::nested_decls::step_nested_decl;
 use super::walk::{
     CallableOrigin, RecvKind, WalkState, WalkTask, body_spec_context, check_empty_struct_default,
     check_field_read, check_impure_name_use, check_item_read, expr_callable_origin,
-    infer_receiver_kind, infer_receiver_struct, nested_decl_origin, push_annot_tasks,
-    push_call_arg, push_expr_with_target, push_index_keys, push_indexed_def_tasks,
-    push_push_stmt_tasks, push_scoped_params, resolve_type_kind, step_bind_targets, step_call,
-    step_method_call, step_record_fields, sym_str,
+    infer_receiver_kind, infer_receiver_struct, push_annot_tasks, push_call_arg,
+    push_expr_with_target, push_index_keys, push_indexed_def_tasks, push_push_stmt_tasks,
+    push_scoped_params, resolve_type_kind, step_bind_targets, step_call, step_method_call,
+    step_record_fields, sym_str,
 };
 
 pub(super) fn step_expr(
@@ -414,82 +414,4 @@ fn step_initial_stmt(
         }
     }
     push_expr_with_target(stack, value, ctx, init_struct);
-}
-
-pub(super) fn step_nested_decl(
-    state: &mut WalkState<'_>,
-    stack: &mut Vec<WalkTask>,
-    id: DeclId,
-    ctx: SpecContext,
-) {
-    let Some(decl) = state.ast.decl(id) else {
-        return;
-    };
-    let span = state.ast.decl_span(id).unwrap_or_else(Span::synthetic);
-    match decl {
-        Decl::Annotated { annots, decl } => {
-            let inner = body_spec_context(annots, state.interner).unwrap_or(ctx);
-            push_annot_tasks(stack, annots, state.interner, ctx);
-            stack.push(WalkTask::Decl(*decl, inner));
-        }
-        Decl::Bind {
-            targets, ty, value, ..
-        } => step_bind_targets(
-            state,
-            stack,
-            targets,
-            *ty,
-            *value,
-            ctx,
-            ctx.allows_erased_read(),
-        ),
-        Decl::Expr(value) => stack.push(WalkTask::Expr(*value, ctx)),
-        Decl::Push { target, value } => {
-            push_push_stmt_tasks(state, stack, target, *value, span, ctx);
-        }
-        Decl::IndexedDef {
-            name,
-            keys,
-            value,
-            boundaries,
-            ..
-        } => {
-            stack.push(WalkTask::BindLocal(
-                *name,
-                None,
-                ctx.allows_erased_read(),
-                CallableOrigin::KnownPure,
-            ));
-            push_indexed_def_tasks(stack, keys, *value, boundaries, ctx);
-        }
-        Decl::Function {
-            name,
-            params,
-            ret_ty,
-            body,
-            ..
-        }
-        | Decl::Method {
-            name,
-            params,
-            ret_ty,
-            body,
-            ..
-        } => {
-            let origin = nested_decl_origin(state, id);
-            let ret_struct = match ret_ty.and_then(|t| resolve_type_kind(state.ast, state.index, t))
-            {
-                Some(RecvKind::Struct(s)) => Some(s),
-                _ => None,
-            };
-            push_scoped_params(state, stack, params, *body, ctx, ret_struct);
-            stack.push(WalkTask::BindLocal(
-                *name,
-                None,
-                ctx.allows_erased_read(),
-                origin,
-            ));
-        }
-        _ => {}
-    }
 }

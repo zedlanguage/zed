@@ -55,7 +55,8 @@ gpu_bench_ozaki_and_error_batch(n: int) -> int =
             initial ok = true;
             initial acc = 0;
             while k < n && ok;
-            local alpha = (k mod 4) + 1;
+            local r3 = k mod 3;
+            local alpha = if r3 == 0 { 1 } else if r3 == 1 { 2 } else { 4 };
             local step = match ozaki_cert_verify_builtin(1, alpha) {
                 #targetBlocker -> -1,
                 #invalidTableShape -> -2,
@@ -391,29 +392,32 @@ fn r9_gpu_verify_ozaki_four_tables_and_ten_seeded_tamper_mutations() -> TestRes 
         r#"{base}
 
 main() -> int = {{
-    // 1. All 4 Ozaki II tables pass on Blackwell (1) & CDNA4 (3); INT8 passes on Hopper (2) & Metal (4).
+    // 1. Admitted Ozaki II tables (INT8/FP8/FP4) pass on Blackwell (1) & CDNA4 (3); FP6 (3) blocked; INT8 passes on Hopper (2) & Metal (4).
+    local valid_alphas = [1, 2, 4];
     local bw_ok = loop {{
-        initial a = 1;
+        initial idx = 0;
         initial ok = true;
-        while a <= 4 && ok;
+        while idx < 3 && ok;
+        local a = valid_alphas[idx] else #outOfBounds -> 1;
         ok' = match ozaki_cert_verify_builtin(1, a) {{
             #targetBlocker -> false, #invalidTableShape -> false, #nonCoprimeModuli -> false,
             #insufficientDynamicRange -> false, #invalidGarnerInverse -> false, #invalidBilinearCert -> false,
-            vc -> vc.alphabet_id == a && vc.cert_digest > 0,
+            vc -> vc.alphabet_id == a && vc.cert_digest > 0 && (a != 2 || vc.k_max == 32768),
         }};
-        a' = a + 1;
-    }}.ok;
+        idx' = idx + 1;
+    }}.ok && match ozaki_cert_verify_builtin(1, 3) {{ #targetBlocker -> true, _ -> false }};
     local cdna4_ok = loop {{
-        initial a = 1;
+        initial idx = 0;
         initial ok = true;
-        while a <= 4 && ok;
+        while idx < 3 && ok;
+        local a = valid_alphas[idx] else #outOfBounds -> 1;
         ok' = match ozaki_cert_verify_builtin(3, a) {{
             #targetBlocker -> false, #invalidTableShape -> false, #nonCoprimeModuli -> false,
             #insufficientDynamicRange -> false, #invalidGarnerInverse -> false, #invalidBilinearCert -> false,
             vc -> vc.accum_bits >= 24,
         }};
-        a' = a + 1;
-    }}.ok;
+        idx' = idx + 1;
+    }}.ok && match ozaki_cert_verify_builtin(3, 3) {{ #targetBlocker -> true, _ -> false }};
     local hopper_int8 = match ozaki_cert_verify_builtin(2, 1) {{
         #targetBlocker -> false, #invalidTableShape -> false, #nonCoprimeModuli -> false,
         #insufficientDynamicRange -> false, #invalidGarnerInverse -> false, #invalidBilinearCert -> false,
@@ -441,51 +445,48 @@ main() -> int = {{
 
     // M1: duplicate modulus
     local m_dup = m16.set(1, 251) else #outOfBounds -> m16;
-    local t1 = match ozaki_cert_verify_table(1, 2, m_dup, i16, 65536, 53, 2, 3, 1, u2, v2, w2) {{
+    local t1 = match ozaki_cert_verify_table(1, 2, m_dup, i16, 32768, 53, 2, 3, 1, u2, v2, w2) {{
         #nonCoprimeModuli -> true, _ -> false,
     }};
     // M2: non-coprime composite moduli within ceiling <= 251 (gcd(35, 21) == 7 != 1)
     local m_comp0 = m16.set(0, 21) else #outOfBounds -> m16;
     local m_comp = m_comp0.set(1, 35) else #outOfBounds -> m_comp0;
-    local t2 = match ozaki_cert_verify_table(1, 2, m_comp, i16, 65536, 53, 2, 3, 1, u2, v2, w2) {{
+    local t2 = match ozaki_cert_verify_table(1, 2, m_comp, i16, 32768, 53, 2, 3, 1, u2, v2, w2) {{
         #nonCoprimeModuli -> true, _ -> false,
     }};
-    // M3: modulus sharing factor with Toom-Cook scale=6 (168 divisible by 6)
+    // M3: modulus sharing factor with bilinear scale=6 (168 divisible by 6)
     local m_sc = m16.set(15, 168) else #outOfBounds -> m16;
-    local u3 = ozaki_cert_u_for(3);
-    local v3 = ozaki_cert_v_for(3);
-    local w3 = ozaki_cert_w_for(3);
-    local t3 = match ozaki_cert_verify_table(1, 3, m_sc, i16, 65536, 53, 3, 5, 6, u3, v3, w3) {{
+    local t3 = match ozaki_cert_verify_table(1, 1, m_sc, i16, 1024, 53, 1, 1, 6, [1], [1], [6]) {{
         #nonCoprimeModuli -> true, _ -> false,
     }};
     // M4: degenerate modulus m = 1
     local m_one = m16.set(0, 1) else #outOfBounds -> m16;
-    local t4 = match ozaki_cert_verify_table(1, 2, m_one, i16, 65536, 53, 2, 3, 1, u2, v2, w2) {{
+    local t4 = match ozaki_cert_verify_table(1, 2, m_one, i16, 32768, 53, 2, 3, 1, u2, v2, w2) {{
         #nonCoprimeModuli -> true, _ -> false,
     }};
     // M5: truncated moduli list (insufficient dynamic range P <= 2*K*2^106)
     local m_short = m16.slice(0, 8);
     local i_short = ozaki_cert_garner_invs(m_short);
-    local t5 = match ozaki_cert_verify_table(1, 2, m_short, i_short, 65536, 53, 2, 3, 1, u2, v2, w2) {{
+    local t5 = match ozaki_cert_verify_table(1, 2, m_short, i_short, 32768, 53, 2, 3, 1, u2, v2, w2) {{
         #insufficientDynamicRange -> true, _ -> false,
     }};
-    // M6: excess k_max overflowing product margin (fits FP32 accum 200000*64 < 2^24)
-    local t6 = match ozaki_cert_verify_table(1, 2, m16, i16, 200000, 53, 2, 3, 1, u2, v2, w2) {{
+    // M6: excess k_max overflowing product margin (fits INT32 accum 100000*127^2 < 2^31 - 1)
+    local t6 = match ozaki_cert_verify_table(1, 1, m16, i16, 100000, 53, 1, 1, 1, [1], [1], [1]) {{
         #insufficientDynamicRange -> true, _ -> false,
     }};
     // M7: tampered Garner inverse weight invs[3] + 1
     local i_bad3 = i16.set(3, (i16[3] else #outOfBounds -> 0) + 1) else #outOfBounds -> i16;
-    local t7 = match ozaki_cert_verify_table(1, 2, m16, i_bad3, 65536, 53, 2, 3, 1, u2, v2, w2) {{
+    local t7 = match ozaki_cert_verify_table(1, 2, m16, i_bad3, 32768, 53, 2, 3, 1, u2, v2, w2) {{
         #invalidGarnerInverse -> true, _ -> false,
     }};
     // M8: tampered base Garner inverse invs[0] = 2
     local i_bad0 = i16.set(0, 2) else #outOfBounds -> i16;
-    local t8 = match ozaki_cert_verify_table(1, 2, m16, i_bad0, 65536, 53, 2, 3, 1, u2, v2, w2) {{
+    local t8 = match ozaki_cert_verify_table(1, 2, m16, i_bad0, 32768, 53, 2, 3, 1, u2, v2, w2) {{
         #invalidGarnerInverse -> true, _ -> false,
     }};
     // M9: tampered U entry in Karatsuba bilinear form
     local u2_bad = u2.set(2, 2) else #outOfBounds -> u2;
-    local t9 = match ozaki_cert_verify_table(1, 2, m16, i16, 65536, 53, 2, 3, 1, u2_bad, v2, w2) {{
+    local t9 = match ozaki_cert_verify_table(1, 2, m16, i16, 32768, 53, 2, 3, 1, u2_bad, v2, w2) {{
         #invalidBilinearCert -> true, _ -> false,
     }};
     // M10: tampered W entry / wrong scale in FP4 subset rank-6 bilinear form
@@ -499,15 +500,15 @@ main() -> int = {{
     }};
 
     // M11: oversized modulus 2^125 rejected fail-closed (#invalidTableShape)
-    local t11 = match ozaki_cert_verify_table(1, 2, [shl(1, 125)], [1], 65536, 53, 2, 3, 1, u2, v2, w2) {{
+    local t11 = match ozaki_cert_verify_table(1, 2, [shl(1, 125)], [1], 32768, 53, 2, 3, 1, u2, v2, w2) {{
         #invalidTableShape -> true, _ -> false,
     }};
     // M12: FP4 with moduli <= 251 exceeding FP4 ceiling 83 rejected fail-closed (#invalidTableShape)
     local t12 = match ozaki_cert_verify_table(1, 4, m16, i16, 16384, 53, 3, 6, 1, u4, v4, ozaki_cert_w_for(4)) {{
         #invalidTableShape -> true, _ -> false,
     }};
-    // M13: hardware accumulator overflow (300000 * 8^2 = 19,200,000 > 2^24 - 1) -> #targetBlocker
-    local t13 = match ozaki_cert_verify_table(1, 2, m16, i16, 300000, 53, 2, 3, 1, u2, v2, w2) {{
+    // M13: hardware accumulator overflow (65536 * 16^2 = 16,777,216 > 2^24 - 1) -> #targetBlocker
+    local t13 = match ozaki_cert_verify_table(1, 2, m16, i16, 65536, 53, 2, 3, 1, u2, v2, w2) {{
         #targetBlocker -> true, _ -> false,
     }};
 
@@ -783,14 +784,14 @@ main() -> int = {{
     local dev_rej = match gpu_verify_pre_emission_check(cfg_bw with {{ num_devices = 3 }}) {{
         #invalidDeviceCount -> true, _ -> false,
     }};
-    local mat_ok = gpu_verify_sku_matrix_count() == 11;
+    local mat_ok = gpu_verify_sku_matrix_count() == 9;
     local f64_par = match gpu_verify_cross_device_f64_parity(
         [1.25, 2.5, 3.75, 4.125, 5.5, 6.25, 7.75, 8.5],
         [0, 3, 6, 8],
     ) {{
         #partitionDivergence -> false,
         bits -> bits > 0,
-    }};
+    }} && gpu_verify_wave_device_partials_f64([1.25, 2.5, 3.75, 4.125, 5.5, 6.25, 7.75, 8.5], 4).len == 4;
     // Malformed wave_offsets (empty, non-monotonic, non-zero start, out-of-bounds) fail closed.
     local wave_vals = [1.25, 2.5, 3.75, 4.125, 5.5, 6.25, 7.75, 8.5];
     local bad_offs = match gpu_verify_cross_device_f64_parity(wave_vals, []) {{ #partitionDivergence -> true, _ -> false }}
@@ -833,8 +834,12 @@ main() -> int = {{
     local invs = ozaki_compute_garner_invs(mods);
     local va = [1000003, -2000009, 3000017, 4000031];
     local vb = [5000011, 6000023, -7000027, 8000039];
-    local dot_i8 = ozaki_dot_int8_exact(va, vb, mods, invs) else #invalidOzakiTable -> -1;
-    local dot_fp8 = ozaki_dot_fp8_karatsuba_exact(va, vb, mods, invs) else #invalidOzakiTable -> -2;
+    local dot_i8 = ozaki_dot_int8_exact(va, vb, mods, invs)
+        else #invalidOzakiTable -> -1
+        else #ozakiInputOutOfRange -> -3;
+    local dot_fp8 = ozaki_dot_fp8_karatsuba_exact(va, vb, mods, invs)
+        else #invalidOzakiTable -> -2
+        else #ozakiInputOutOfRange -> -4;
     local expected_dot = 1000003 * 5000011 + (-2000009) * 6000023 + 3000017 * (-7000027) + 4000031 * 8000039;
     local oz_exact = dot_i8 == expected_dot && dot_fp8 == expected_dot;
 
@@ -865,7 +870,7 @@ main() -> int = {{
     local gpu_par = match gpu_verify_cross_device_f64_parity([1.5, 2.25, 3.5, 4.75], [0, 2, 4]) {{
         #partitionDivergence -> false,
         bits -> bits > 0,
-    }};
+    }} && gpu_verify_wave_device_partials_f64([1.5, 2.25, 3.5, 4.75], 4).len == 4;
 
     if cuda_fp8 && metal_f64_emu && sku_align && oz_exact && dist_par && gpu_par {{ 1 }} else {{ 0 }}
 }};

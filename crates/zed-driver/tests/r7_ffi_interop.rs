@@ -27,7 +27,7 @@ use zed_codegen::c_abi::{
 };
 use zed_codegen::ffi_export::{
     ExportFnSpec, ExportKind, ExportModuleSpec, ExportParam, ExportParamContract, ExportReturnMode,
-    emit_c_header, plan_c_exports,
+    emit_c_header, emit_c_wrappers, plan_c_exports,
 };
 use zed_rt::ffi_arena::{
     ARENA_HEADER_BYTES, ARENA_NODE_BYTES, DLDataType, DLDevice, DLPackVersion, DlPackError,
@@ -155,33 +155,54 @@ fn build_interop_spec(standard: AbiStandard) -> (CTypeArena, ExportModuleSpec) {
     let t_opaque = arena.opaque("InteropCtx");
     let t_ctx_ptr = arena.ptr(t_opaque, false, false);
     let t_const_u8 = arena.ptr(t_u8, true, true);
+    let t_const_i32 = arena.ptr(t_i32, true, true);
+    let t_int_set = arena.c_struct(
+        "InteropIntSet",
+        vec![
+            CFieldDef::new("len", t_usize),
+            CFieldDef::new("items", t_const_i32),
+        ],
+        LayoutAttr::DEFAULT,
+    );
 
     let spec = ExportModuleSpec {
         prefix: "zinterop".into(),
         version: "1.0.0".into(),
         target: host_c_abi_target(),
         standard,
-        exported_types: vec![t_tu],
+        exported_types: vec![t_tu, t_int_set],
         functions: vec![
             ExportFnSpec {
                 c_symbol: "zinterop_eval".into(),
                 zed_name: "eval".into(),
                 kind: ExportKind::C,
                 params: vec![
-                    ExportParam::plain("ctx", t_ctx_ptr),
                     ExportParam::plain("label", t_const_u8)
                         .with_contract(ExportParamContract::LentUtf8String),
+                    ExportParam::plain("keys", t_int_set)
+                        .with_contract(ExportParamContract::LentSet),
                     ExportParam::plain("choice", t_tu).with_contract(
                         ExportParamContract::LentTaggedUnion {
                             valid_tags: vec![0, 1],
                         },
                     ),
+                    ExportParam::plain("ctx", t_ctx_ptr),
                     ExportParam::plain("limit", t_usize).with_default(),
                 ],
                 ret_c_ty: t_i32,
                 ret_mode: ExportReturnMode::DirectValue,
                 monomorph_args: Vec::new(),
                 failure_atoms: vec!["badInput".into()],
+            },
+            ExportFnSpec {
+                c_symbol: "zinterop_subnormal".into(),
+                zed_name: "subnormal".into(),
+                kind: ExportKind::C,
+                params: vec![ExportParam::plain("x", t_f64)],
+                ret_c_ty: t_f64,
+                ret_mode: ExportReturnMode::DirectValue,
+                monomorph_args: Vec::new(),
+                failure_atoms: Vec::new(),
             },
             ExportFnSpec {
                 c_symbol: "zinterop_dag".into(),
@@ -215,78 +236,53 @@ fn build_interop_spec(standard: AbiStandard) -> (CTypeArena, ExportModuleSpec) {
 }
 
 const ASAN_C11_DRIVER: &str = r#"
-#include "zinterop_c11.h"
+#include "zinterop.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
 
-const char *zinterop_abi_hash(void) { return ZINTEROP_ABI_HASH; }
-
-struct zinterop_str zinterop_str_of(const char *cstr) {
-    struct zinterop_str s;
-    s.len = cstr ? strlen(cstr) : 0U;
-    s.ptr = cstr;
-    return s;
-}
-
-int zinterop_str_cmp(struct zinterop_str a, struct zinterop_str b) {
-    size_t n = a.len < b.len ? a.len : b.len;
-    if (n > 0U) {
-        int c = memcmp(a.ptr, b.ptr, n);
-        if (c != 0) return c;
-    }
-    return (a.len > b.len) - (a.len < b.len);
-}
-
-void zinterop_free(void *root) { free(root); }
-
-static struct zinterop_eval_result fake_entry_validate(
-    struct zinterop_str label,
-    const int32_t *set_keys,
-    size_t set_len,
-    const int32_t *map_keys,
-    const double *map_vals,
-    size_t map_len,
-    struct InteropChoice choice
+/* Compiled Zed implementation symbols called by generated zinterop.c wrappers. */
+struct zinterop_eval_result zinterop__impl_eval(
+    const uint8_t *label,
+    InteropIntSet keys,
+    InteropChoice choice,
+    struct InteropCtx *ctx,
+    const struct zinterop_eval_opts *opts
 ) {
+    (void)ctx;
+    (void)opts;
     struct zinterop_eval_result res;
     memset(&res, 0, sizeof(res));
-    if (label.len > 0U && (label.ptr == NULL || label.ptr[label.len] != '\0')) {
-        res.tag = zinterop_eval_result_invalidArgument;
-        res.invalid_param_index = 1U;
-        return res;
-    }
-    if (set_len > 0U && set_keys == NULL) {
-        res.tag = zinterop_eval_result_invalidArgument;
-        res.invalid_param_index = 2U;
-        return res;
-    }
-    for (size_t i = 1U; i < set_len; ++i) {
-        if (set_keys[i - 1U] >= set_keys[i]) {
-            res.tag = zinterop_eval_result_invalidArgument;
-            res.invalid_param_index = 2U;
-            return res;
-        }
-    }
-    if (map_len > 0U && (map_keys == NULL || map_vals == NULL)) {
-        res.tag = zinterop_eval_result_invalidArgument;
-        res.invalid_param_index = 3U;
-        return res;
-    }
-    for (size_t i = 1U; i < map_len; ++i) {
-        if (map_keys[i - 1U] >= map_keys[i]) {
-            res.tag = zinterop_eval_result_invalidArgument;
-            res.invalid_param_index = 3U;
-            return res;
-        }
-    }
-    if (choice.tag > 1U) {
-        res.tag = zinterop_eval_result_invalidArgument;
-        res.invalid_param_index = 4U;
-        return res;
-    }
     res.tag = zinterop_eval_result_ok;
-    res.value = (int32_t)(label.len + set_len + map_len + choice.tag);
+    res.value = (int32_t)(strlen((const char *)label) + keys.len + choice.tag);
+    return res;
+}
+
+struct zinterop_subnormal_result zinterop__impl_subnormal(double x) {
+    struct zinterop_subnormal_result res;
+    memset(&res, 0, sizeof(res));
+    volatile double one = 1.0;
+    res.tag = zinterop_subnormal_result_ok;
+    res.value = x * one;
+    return res;
+}
+
+struct zinterop_dag_result zinterop__impl_dag(struct InteropCtx *ctx) {
+    (void)ctx;
+    struct zinterop_dag_result res;
+    memset(&res, 0, sizeof(res));
+    res.tag = zinterop_dag_result_ok;
+    return res;
+}
+
+struct zinterop_tensor_result zinterop__impl_tensor(struct InteropCtx *holder) {
+    (void)holder;
+    struct zinterop_tensor_result res;
+    memset(&res, 0, sizeof(res));
+    res.tag = zinterop_tensor_result_ok;
     return res;
 }
 
@@ -327,33 +323,56 @@ int main(int argc, char **argv) {
     rec_b.id = 9001ULL;
     if (memcmp(&rec_a, &rec_b, sizeof(rec_a)) != 0) return 3;
 
-    /* 2. str/slice/Set/Map entry validation (valid + invalidArgument edge cases). */
+    /* 2. Generated helper + entry validation (UTF-8, ascending keys, union tag). */
     struct zinterop_str s1 = zinterop_str_of("alpha");
     struct zinterop_str s2 = zinterop_str_of("beta");
     if (zinterop_str_cmp(s1, s2) >= 0 || zinterop_str_cmp(s1, s1) != 0) return 4;
-    int32_t good_set[3] = {1, 4, 9};
-    int32_t bad_set[3] = {1, 9, 4};
-    int32_t map_k[2] = {10, 20};
-    double map_v[2] = {1.5, 2.5};
+    int32_t good_keys_arr[3] = {1, 4, 9};
+    int32_t bad_keys_arr[2] = {2, 1};
+    InteropIntSet good_set = {3U, good_keys_arr};
+    InteropIntSet bad_set = {2U, bad_keys_arr};
     struct InteropChoice ok_choice;
     memset(&ok_choice, 0, sizeof(ok_choice));
     ok_choice.tag = 1U;
     ok_choice.payload.rec = rec_a;
+    const uint8_t ok_lbl[] = "alpha";
+    const uint8_t bad_utf8[2] = {0xFFU, 0x00U};
+
     struct zinterop_eval_result r_ok =
-        fake_entry_validate(s1, good_set, 3U, map_k, map_v, 2U, ok_choice);
-    if (r_ok.tag != zinterop_eval_result_ok || r_ok.value != 11) return 5;
-    struct zinterop_eval_result r_bad_set =
-        fake_entry_validate(s1, bad_set, 3U, map_k, map_v, 2U, ok_choice);
-    if (r_bad_set.tag != zinterop_eval_result_invalidArgument || r_bad_set.invalid_param_index != 2U) {
+        zinterop_eval(ok_lbl, good_set, ok_choice, NULL, NULL);
+    if (r_ok.tag != zinterop_eval_result_ok || r_ok.value != 9) return 5;
+    struct zinterop_eval_result r_bad_utf8 =
+        zinterop_eval(bad_utf8, good_set, ok_choice, NULL, NULL);
+    if (r_bad_utf8.tag != zinterop_eval_result_invalidArgument
+        || r_bad_utf8.invalid_param_index != 1U) {
         return 6;
+    }
+    struct zinterop_eval_result r_bad_set =
+        zinterop_eval(ok_lbl, bad_set, ok_choice, NULL, NULL);
+    if (r_bad_set.tag != zinterop_eval_result_invalidArgument
+        || r_bad_set.invalid_param_index != 2U) {
+        return 7;
     }
     struct InteropChoice bad_choice = ok_choice;
     bad_choice.tag = 99U;
     struct zinterop_eval_result r_bad_tag =
-        fake_entry_validate(s1, good_set, 3U, map_k, map_v, 2U, bad_choice);
-    if (r_bad_tag.tag != zinterop_eval_result_invalidArgument || r_bad_tag.invalid_param_index != 4U) {
-        return 7;
+        zinterop_eval(ok_lbl, good_set, bad_choice, NULL, NULL);
+    if (r_bad_tag.tag != zinterop_eval_result_invalidArgument
+        || r_bad_tag.invalid_param_index != 3U) {
+        return 20;
     }
+
+    /* 2b. FP environment isolation across generated zinterop_subnormal wrapper. */
+#if defined(__x86_64__)
+    unsigned int orig_mxcsr = _mm_getcsr();
+    _mm_setcsr(orig_mxcsr | 0x8040U);
+    volatile double sub_in = 1e-310;
+    struct zinterop_subnormal_result r_fp = zinterop_subnormal(sub_in);
+    unsigned int after_mxcsr = _mm_getcsr();
+    _mm_setcsr(orig_mxcsr);
+    if (r_fp.tag != zinterop_subnormal_result_ok || !(r_fp.value > 0.0)) return 21;
+    if ((after_mxcsr & 0x8040U) != 0x8040U) return 22;
+#endif
 
     /* 3. Load real Rust-serialized O(N) shared-DAG FfiArenaBuf into ONE malloc block & O(1) free. */
     FILE *fp = fopen(argv[1], "rb");
@@ -437,11 +456,14 @@ int main(int argc, char **argv) {
 fn asan_ubsan_c11_and_cpp11_interop_harness_zero_errors() -> TestRes {
     let tmp = TempDirGuard::new("asan_ubsan")?;
 
-    // Emit real C11 header + serialize real depth-24 shared diamond DAG (`2^24` logical paths -> `25` nodes!).
+    // Emit real C11 header + generated C wrappers (`zinterop.c`) + depth-24 DAG.
     let (arena_c, spec_c) = build_interop_spec(AbiStandard::C11);
     let (cache_c, manifest_c) = plan_c_exports(&arena_c, &spec_c)?;
     let hdr_c = emit_c_header(&arena_c, &cache_c, &manifest_c)?;
-    fs::write(tmp.path().join("zinterop_c11.h"), &hdr_c)?;
+    let wrap_c = emit_c_wrappers(&arena_c, &cache_c, &manifest_c)?;
+    fs::write(tmp.path().join("zinterop.h"), &hdr_c)?;
+    let wrap_src = tmp.path().join("zinterop.c");
+    fs::write(&wrap_src, &wrap_c)?;
 
     let mut heap = RtHeap::new();
     let dag_root = build_shared_diamond_dag(&mut heap, 24)?;
@@ -471,7 +493,10 @@ fn asan_ubsan_c11_and_cpp11_interop_harness_zero_errors() -> TestRes {
             "-fsanitize=address,undefined",
             "-fno-omit-frame-pointer",
             "-g",
+            "-Wl,--no-undefined",
             c_src.to_str().ok_or("utf8")?,
+            wrap_src.to_str().ok_or("utf8")?,
+            "-lm",
             "-o",
             c_bin.to_str().ok_or("utf8")?,
         ])

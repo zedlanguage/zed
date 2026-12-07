@@ -25,7 +25,7 @@ use zed_benchkit::{
     WorkExpectation, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_rt::persist_store::{
-    PersistConfig, PersistError, PersistStore, PersistTxn, RuntimeMigrationPlan,
+    MemoryJournal, PersistConfig, PersistError, PersistStore, PersistTxn, RuntimeMigrationPlan,
     RuntimeMigrationStep, UniqueIndexDef, ValueTransform, VersionedSchema,
 };
 use zed_rt::{
@@ -359,5 +359,130 @@ fn r7_persist_store_pmu_scaling_and_negative_controls() -> TestRes {
     ) {
         return Err("expected SublinearLimitExceeded for sublinear negative control".into());
     }
+    Ok(())
+}
+
+fn run_overlapping_pipeline(
+    store: &mut PersistStore,
+    reg: &mut ResourceFinalizerRegistry<PersistStore>,
+    n: usize,
+) -> (u64, usize) {
+    let mut gens = 0u64;
+    if let Ok(mut cur_tx) = PersistTxn::begin(store, reg) {
+        for i in 0..n {
+            cur_tx.put(format!("p{i:06}"), make_row((i as i64) + 1));
+            if i >= 2 {
+                cur_tx.delete(format!("p{:06}", i - 2));
+            }
+            if let Ok(next_tx) = PersistTxn::begin(store, reg) {
+                if let Ok(g) = cur_tx.commit(store, reg) {
+                    gens = gens.wrapping_add(g);
+                }
+                cur_tx = next_tx;
+            }
+        }
+        let retained = store.stats().retained_mvcc_history;
+        let _ = cur_tx.rollback(store, reg);
+        return (gens, retained);
+    }
+    (gens, 0)
+}
+
+#[test]
+fn persist_overlapping_txn_churn_64_to_512() -> TestRes {
+    let rep = check_scaling_fresh(
+        "persist_overlapping_txn_churn_64_to_512",
+        64,
+        3,
+        |n| {
+            let store = bench_schema(1, false)
+                .and_then(|s| PersistStore::open_memory(s, PersistConfig::default()))
+                .ok();
+            let reg: ResourceFinalizerRegistry<PersistStore> = ResourceFinalizerRegistry::new();
+            (store, reg, n)
+        },
+        |(mut store_opt, mut reg, n)| {
+            let mut gens = 0u64;
+            if let Some(store) = store_opt.as_mut() {
+                let (g, retained) = run_overlapping_pipeline(store, &mut reg, n);
+                assert!(g > 0 && retained <= 8);
+                gens = g;
+            }
+            black_box((store_opt, reg, gens))
+        },
+    )?;
+    assert_linear(
+        &rep,
+        BytesExpectation::MustAllocate,
+        PREFERRED_RATIO,
+        PREFERRED_RATIO,
+    )?;
+
+    let measure_retained = |n: usize, hold_snapshot: bool| -> Result<usize, PersistError> {
+        let mut st = PersistStore::open_memory(bench_schema(1, false)?, PersistConfig::default())?;
+        let mut reg = ResourceFinalizerRegistry::new();
+        let held = if hold_snapshot {
+            Some(PersistTxn::begin(&mut st, &mut reg)?)
+        } else {
+            None
+        };
+        let (gens, retained) = run_overlapping_pipeline(&mut st, &mut reg, n);
+        assert!(gens > 0);
+        if let Some(h) = held {
+            h.rollback(&mut st, &mut reg)?;
+        }
+        Ok(retained)
+    };
+    let (h1, h8) = (measure_retained(64, false)?, measure_retained(512, false)?);
+    assert!((h8 as f64) / (h1.max(1) as f64) <= 1.5);
+    let (n1, n8) = (measure_retained(64, true)?, measure_retained(512, true)?);
+    assert!((n8 as f64) / (n1.max(1) as f64) > 1.5);
+    Ok(())
+}
+
+fn build_wal_journal(n_frames: usize) -> Option<(VersionedSchema, MemoryJournal)> {
+    let schema = bench_schema(1, false).ok()?;
+    let mut store = PersistStore::open_memory(schema.clone(), PersistConfig::default()).ok()?;
+    let mut reg = ResourceFinalizerRegistry::new();
+    for i in 0..n_frames {
+        let mut tx = PersistTxn::begin(&mut store, &mut reg).ok()?;
+        tx.put(format!("w{i:06}"), make_row((i as i64) + 1));
+        let _ = tx.commit(&mut store, &mut reg).ok()?;
+    }
+    let journal = store.into_memory_journal().ok()?;
+    Some((schema, journal))
+}
+
+#[test]
+fn persist_recover_wal_64_to_512_frames() -> TestRes {
+    let rep = check_scaling_fresh(
+        "persist_recover_wal_64_to_512_frames",
+        64,
+        3,
+        |n| (build_wal_journal(n), n),
+        |(built, n)| {
+            let mut gens = 0u64;
+            let reopened = built.and_then(|(schema, journal)| {
+                let st =
+                    PersistStore::reopen_memory(journal, schema, PersistConfig::default()).ok()?;
+                gens = st.generation();
+                assert_eq!(gens, n as u64);
+                Some(st)
+            });
+            assert!(gens > 0);
+            black_box((reopened, gens))
+        },
+    )?;
+    assert_linear(
+        &rep,
+        BytesExpectation::MustAllocate,
+        PREFERRED_RATIO,
+        PREFERRED_RATIO,
+    )?;
+    // Negative control: WAL replay MUST fail ExpectZero.
+    assert!(matches!(
+        rep.assert_bytes(BytesExpectation::ExpectZero),
+        Err(BenchError::UnexpectedAllocation { .. })
+    ));
     Ok(())
 }

@@ -306,11 +306,17 @@ pub(super) fn verify_soundness_law(
             ),
         });
     };
-    if law.grade() < Grade::Proved {
+    let grade_ok = match kind {
+        DecidesNormalizerKind::KernelReflect(_) => law.grade() >= Grade::Proved,
+        DecidesNormalizerKind::MonoidFlatten { .. }
+        | DecidesNormalizerKind::CommMonoidSort { .. }
+        | DecidesNormalizerKind::StagedKernelTerm { .. } => law.grade() == Grade::Proved,
+    };
+    if !grade_ok {
         return Err(DecidesError::SoundnessLawInvalid {
             name: name.to_owned(),
             detail: format!(
-                "soundness law {:?} has grade {:?}, requiring >= Grade::Proved",
+                "soundness law {:?} has grade {:?}, requiring == Grade::Proved for user normalizers",
                 sound.law_id,
                 law.grade()
             ),

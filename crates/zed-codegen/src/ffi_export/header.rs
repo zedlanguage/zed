@@ -16,6 +16,9 @@ use crate::c_abi::{
     emit_c_type_decl, emit_static_asserts,
 };
 
+use super::header_layout::{
+    emit_dlpack_sizeof_asserts, emit_wrapper_struct_asserts, format_json_fields,
+};
 use super::plan::{ExportManifest, ExportedFnPlan};
 use super::spec::{ExportReturnMode, FfiExportError};
 
@@ -34,11 +37,11 @@ pub fn emit_c_header(
     emit_header_prologue(&mut out, pfx, &upper, manifest);
     emit_canonical_helpers(&mut out, pfx, &upper, manifest);
     if manifest.uses_dlpack {
-        emit_dlpack_v1_decls(&mut out, manifest.standard);
+        emit_dlpack_v1_decls(&mut out, manifest.target, manifest.standard)?;
     }
     emit_exported_types(&mut out, arena, cache, manifest)?;
     for f in &manifest.functions {
-        emit_exported_fn(&mut out, arena, manifest, f);
+        emit_exported_fn(&mut out, arena, cache, manifest, f)?;
     }
     let _ = writeln!(out, "#ifdef __cplusplus");
     let _ = writeln!(out, "}}");
@@ -134,11 +137,16 @@ fn emit_canonical_helpers(out: &mut String, pfx: &str, upper: &str, manifest: &E
     let _ = writeln!(out);
 }
 
-fn emit_dlpack_v1_decls(out: &mut String, std: AbiStandard) {
+fn emit_dlpack_v1_decls(
+    out: &mut String,
+    target: crate::c_abi::CAbiTarget,
+    std: AbiStandard,
+) -> Result<(), FfiExportError> {
     let assert_kw = match std {
         AbiStandard::C11 => "_Static_assert",
         AbiStandard::Cpp11 => "static_assert",
     };
+    let _ = writeln!(out, "#ifndef DLPACK_MAJOR_VERSION");
     let _ = writeln!(out, "#define DLPACK_MAJOR_VERSION {DLPACK_MAJOR_VERSION}");
     let _ = writeln!(out, "#define DLPACK_MINOR_VERSION {DLPACK_MINOR_VERSION}");
     let _ = writeln!(
@@ -184,6 +192,7 @@ fn emit_dlpack_v1_decls(out: &mut String, std: AbiStandard) {
     let _ = writeln!(out, "    uint64_t flags;");
     let _ = writeln!(out, "    DLTensor dl_tensor;");
     let _ = writeln!(out, "}} DLManagedTensorVersioned;");
+    let _ = writeln!(out, "#endif /* DLPACK_MAJOR_VERSION */");
     let _ = writeln!(
         out,
         "{assert_kw}(sizeof(DLPackVersion) == 8, \"DLPackVersion size\");"
@@ -196,7 +205,9 @@ fn emit_dlpack_v1_decls(out: &mut String, std: AbiStandard) {
         out,
         "{assert_kw}(sizeof(DLDataType) == 4, \"DLDataType size\");"
     );
+    emit_dlpack_sizeof_asserts(out, target, std)?;
     let _ = writeln!(out);
+    Ok(())
 }
 
 fn emit_exported_types(
@@ -234,10 +245,13 @@ fn emit_exported_types(
     if emitted_fwd {
         let _ = writeln!(out);
     }
+    let str_tag = format!("{}_str", manifest.prefix);
     for entry in &manifest.type_plan.ordered_types {
-        let decl = emit_c_type_decl(arena, cache, entry.tid)?;
+        if entry.canonical_name != str_tag {
+            let decl = emit_c_type_decl(arena, cache, entry.tid)?;
+            out.push_str(&decl);
+        }
         let asserts = emit_static_asserts(arena, cache, entry.tid)?;
-        out.push_str(&decl);
         out.push_str(&asserts);
         let _ = writeln!(out);
     }
@@ -247,11 +261,14 @@ fn emit_exported_types(
 fn emit_exported_fn(
     out: &mut String,
     arena: &CTypeArena,
+    cache: &LayoutCache,
     manifest: &ExportManifest,
     plan: &ExportedFnPlan,
-) {
+) -> Result<(), FfiExportError> {
     emit_fn_opts_and_result(out, arena, manifest, plan);
+    emit_wrapper_struct_asserts(out, arena, cache, manifest, plan)?;
     emit_fn_prototype(out, arena, manifest, plan);
+    Ok(())
 }
 
 fn emit_fn_opts_and_result(
@@ -400,13 +417,15 @@ pub fn emit_abi_dump_json(
         let layout = cache
             .get(t.tid)
             .ok_or(crate::c_abi::CLayoutError::UnknownTypeId(t.tid))?;
+        let fields_json = format_json_fields(layout, escape_json);
         let _ = writeln!(
             out,
-            "    {{\"name\": \"{}\", \"size\": {}, \"align\": {}, \"padding_gaps\": {}, \"digest\": \"{}\"}}{comma}",
+            "    {{\"name\": \"{}\", \"size\": {}, \"align\": {}, \"padding_gaps\": {}, \"fields\": {}, \"digest\": \"{}\"}}{comma}",
             escape_json(&t.canonical_name),
             t.size,
             t.align,
             layout.padding_gaps.len(),
+            fields_json,
             t.abi_digest.to_hex()
         );
     }

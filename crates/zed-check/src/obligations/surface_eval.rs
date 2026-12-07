@@ -12,7 +12,7 @@ use super::model::{AlgebraicClaimKind, SurfaceGrade};
 use super::surface_poly::{
     ast_to_poly, build_param_intervals, check_interval_cmp, is_exact_int_type_name,
     is_exact_numeric_carrier, is_float_type_name, param_type_name, parse_int_sym, poly_sub,
-    poly_vars_bound, sample_poly_ne_zero, type_name,
+    poly_vars_bound, reflexive_safe, sample_poly_ne_zero, type_name,
 };
 
 /// Outcome of lightweight surface discharge on an AST proposition.
@@ -60,16 +60,16 @@ pub(super) fn eval_surface_obligation(
         target = rhs;
     }
 
-    let any_float = params
-        .iter()
-        .any(|p| param_type_name(ast, p, interner).is_some_and(is_float_type_name));
     let all_exact_int = params
         .iter()
         .all(|p| param_type_name(ast, p, interner).is_some_and(is_exact_int_type_name));
     let bound_raws: FastHashSet<u32> = params.iter().map(|p| p.name.raw()).collect();
 
     if let Some(Expr::Binary { op, lhs, rhs }) = ast.expr(target) {
-        if *op == BinOp::Eq && !any_float && ast_expr_eq(ast, *lhs, *rhs) {
+        if *op == BinOp::Eq
+            && reflexive_safe(ast, *lhs, params, interner)
+            && ast_expr_eq(ast, *lhs, *rhs)
+        {
             return SurfaceEvalOutcome::Proved(SurfaceGrade::Proved);
         }
         if all_exact_int

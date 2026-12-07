@@ -58,6 +58,8 @@ pub enum HfaBase {
     F32,
     /// 64-bit IEEE float (`double`).
     F64,
+    /// 128-bit IEEE quad-precision float (`long double` on Linux/BSD AAPCS64).
+    F128,
 }
 
 impl HfaBase {
@@ -68,6 +70,7 @@ impl HfaBase {
         match self {
             Self::F32 => 1,
             Self::F64 => 2,
+            Self::F128 => 3,
         }
     }
 }
@@ -364,6 +367,12 @@ fn compute_prim_layout(spec: TargetAbiSpec, prim: CPrim) -> Result<TypeLayout, C
             base: HfaBase::F64,
             count: 1,
         }),
+        CPrim::LongDouble if spec.target == CAbiTarget::Aarch64Aapcs64 && size == 16 => {
+            Some(HfaSummary {
+                base: HfaBase::F128,
+                count: 1,
+            })
+        }
         _ => None,
     };
     Ok(scalar_layout(size, align, hfa))

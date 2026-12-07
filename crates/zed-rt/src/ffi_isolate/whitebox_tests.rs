@@ -291,12 +291,15 @@ fn sys_sandbox_helpers_landlock_edges_and_seccomp_size_limit() {
     ));
 
     assert_eq!(
-        apply_landlock_ruleset(&make_ll_plan(0, 0, 0, 0, Vec::new()), 6).ok(),
+        apply_landlock_ruleset(&make_ll_plan(0, 0, 0, 0, Vec::new()), 6, true).ok(),
         Some(false)
     );
     if probe_landlock_abi() > 0 {
         let clamped_empty = make_ll_plan(1, 1u64 << 63, 0, 0, Vec::new());
-        assert_eq!(apply_landlock_ruleset(&clamped_empty, 1).ok(), Some(false));
+        assert_eq!(
+            apply_landlock_ruleset(&clamped_empty, 1, true).ok(),
+            Some(false)
+        );
         let nul_plan = make_ll_plan(
             1,
             1,
@@ -313,7 +316,27 @@ fn sys_sandbox_helpers_landlock_edges_and_seccomp_size_limit() {
                 },
             ],
         );
-        assert!(apply_landlock_ruleset(&nul_plan, 1).is_err());
+        assert!(apply_landlock_ruleset(&nul_plan, 1, true).is_err());
+        let enoent_then_nul = make_ll_plan(
+            1,
+            1,
+            0,
+            0,
+            vec![
+                LandlockPathRule {
+                    path: "/nonexistent_zed_whitebox_landlock_9999".to_owned(),
+                    access_fs: 1,
+                },
+                LandlockPathRule {
+                    path: "/bad\0path".to_owned(),
+                    access_fs: 1,
+                },
+            ],
+        );
+        // BestEffort skips ENOENT rule then hits the NUL path error without mutating the parent.
+        assert!(apply_landlock_ruleset(&enoent_then_nul, 1, false).is_err());
+        // Strict fails immediately on the missing path.
+        assert!(apply_landlock_ruleset(&enoent_then_nul, 1, true).is_err());
     }
     let insn = |code| BpfInsn {
         code,

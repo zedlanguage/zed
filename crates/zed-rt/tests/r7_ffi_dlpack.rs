@@ -332,7 +332,7 @@ fn dlpack_v1_export_deleter_drops_held_and_import() {
     let (imp_zc, m_zc) = reg
         .import_tensor(&mut heap, &foreign_ro, &[1, 2, 3, 4, 5, 6, 7, 8], true)
         .expect("import zc");
-    assert_eq!(m_zc, DlPackImportMode::ZeroCopyReadOnlyTransfer);
+    assert_eq!(m_zc, DlPackImportMode::CopiedImmutable);
     let (imp_cp, m_cp) = reg
         .import_tensor(&mut heap, &foreign_ro, &[1, 2, 3, 4, 5, 6, 7, 8], false)
         .expect("import copy");

@@ -391,6 +391,18 @@ fn hash_param_passing(h: &mut Hasher, passing: &ParamPassing) {
             h.write_u64(*size);
             h.write_u64(*align);
         }
+        ParamPassing::SplitRegStack {
+            classes,
+            reg_indices,
+            stack_offset,
+            stack_bytes,
+        } => {
+            h.write_tag(6);
+            h.write_slice(classes, |h, c| h.write_u8(c.tag()));
+            h.write_slice(reg_indices, |h, &r| h.write_u8(r));
+            h.write_u64(*stack_offset);
+            h.write_u64(*stack_bytes);
+        }
         ParamPassing::WasmScalar => h.write_tag(4),
         ParamPassing::ZeroSized => h.write_tag(5),
     }

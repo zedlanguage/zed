@@ -8,8 +8,12 @@
 
 #![forbid(unsafe_code)]
 
+mod emit_helpers;
+/// Self-contained ISO C11 entry-trampoline and canonical helper emitter.
+pub mod emit_wrapper;
 /// Self-contained ISO C11/C++11 `<prefix>.h` header and JSON ABI schema emitter.
 pub mod header;
+mod header_layout;
 /// Export ABI planning, boundary check synthesis, FP isolation, and BLAKE3 manifests.
 pub mod plan;
 mod plan_wrapper;
@@ -17,6 +21,7 @@ mod plan_wrapper;
 pub mod spec;
 pub(crate) mod spec_validate;
 
+pub use emit_wrapper::emit_c_wrappers;
 pub use header::{emit_abi_dump_json, emit_c_header};
 pub use plan::{
     BoundaryCheckKind, BoundaryCheckStep, EXPORT_MANIFEST_HASH_DOMAIN, ExportManifest,

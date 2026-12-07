@@ -61,7 +61,6 @@ type TestRes = Result<(), Box<dyn Error>>;
 fn sp(a: u32, b: u32) -> Span {
     Span::new(FileId(0), BytePos(a), BytePos(b))
 }
-
 fn check_src(src: &str) -> (Interner, zed_syntax::ParseOutput, TypedUnit) {
     let mut interner = Interner::new();
     let (parsed, _resolved, typed) = check_module_source(FileId(0), src, &mut interner);
@@ -855,7 +854,8 @@ f(grid: [[int]], bs: [Bucket], acc: [int]) = for i in 0..<4, j in 0..<4 where i 
         "f(acc: [int]) = for i in 0..<4 { _ = acc*.push(i); };\n",
         E_GEN_NON_DISJOINT_MUT,
     );
-    let _ = assert_ok("f() -> int = { @pure x: int = 1; @pure ok[i in 0..<3] = i; ok[0] + x };\n");
+    let _ =
+        assert_ok("f() = { @pure local x: int = 1; @pure local a[i in 0..<3] = i; a[0] + x };\n");
     let _ = assert_has_code(
         "f() -> int = { @checked local bad() = #err; bad() };\n",
         "E_UNHANDLED_FAILURE",

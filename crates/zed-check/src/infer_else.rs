@@ -1,6 +1,8 @@
 //! Iterative failure-atom `else` chains, `match` arm checking, and short-circuit
 //! `&&`/`||` narrowing steps for [`crate::infer::check_expr_iter`].
 
+#![forbid(unsafe_code)]
+
 use zed_syntax::ast::{BinOp, ElseArm, Expr, ExprId};
 use zed_types::{Carrier, TypeArena, TypeId, TypeNode, extract_atoms, is_subtype, without_atoms};
 
@@ -104,11 +106,9 @@ fn after_short_circuit_lhs(
     let rhs_unreachable = (env.unreachable && !prev_unreach) || short_circuited;
     if rhs_unreachable {
         env.mark_unreachable();
-        env.effects.dead_branches.record_dead_branch(
-            rhs,
-            DeadBranchReason::ShortCircuitPruned,
-            Some(lhs),
-        );
+        env.record_dead_branch(rhs, DeadBranchReason::ShortCircuitPruned, Some(lhs));
+    } else if !env.unreachable {
+        env.clear_dead_branch(rhs);
     }
     work.push(Step::FinishShortCircuit {
         id,
@@ -331,11 +331,9 @@ fn next_else_arm(
             _ => None,
         };
         env.mark_unreachable();
-        env.effects.dead_branches.record_dead_branch(
-            arm.body,
-            DeadBranchReason::ElseHandlerDisjoint,
-            base_expr,
-        );
+        env.record_dead_branch(arm.body, DeadBranchReason::ElseHandlerDisjoint, base_expr);
+    } else if !env.unreachable {
+        env.clear_dead_branch(arm.body);
     }
     let next_remaining = apply_else_arm_pat(
         env,

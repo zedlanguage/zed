@@ -12,61 +12,113 @@ use super::spec::{
     FfiExportError, MAX_DLPACK_RANK,
 };
 
-const RESERVED_C_CPP_KEYWORDS: &[&str] = &[
+pub(crate) const RESERVED_C_CPP_KEYWORDS: &[&str] = &[
+    "_Alignas",
+    "_Alignof",
+    "_Atomic",
+    "_Bool",
+    "_Complex",
+    "_Generic",
+    "_Imaginary",
+    "_Noreturn",
+    "_Static_assert",
+    "_Thread_local",
     "alignas",
     "alignof",
+    "and",
+    "and_eq",
+    "asm",
     "auto",
+    "bitand",
+    "bitor",
     "bool",
     "break",
     "case",
+    "catch",
     "char",
+    "char16_t",
+    "char32_t",
+    "char8_t",
     "class",
+    "co_await",
+    "co_return",
+    "co_yield",
+    "compl",
+    "concept",
     "const",
+    "const_cast",
+    "consteval",
+    "constexpr",
+    "constinit",
     "continue",
+    "decltype",
     "default",
+    "delete",
     "do",
     "double",
+    "dynamic_cast",
     "else",
     "enum",
+    "explicit",
+    "export",
     "extern",
     "false",
     "float",
     "for",
+    "friend",
     "goto",
     "if",
     "inline",
     "int",
     "long",
+    "mutable",
     "namespace",
     "new",
+    "noexcept",
+    "not",
+    "not_eq",
     "nullptr",
     "operator",
+    "or",
+    "or_eq",
     "private",
     "protected",
     "public",
     "register",
+    "reinterpret_cast",
+    "requires",
     "restrict",
     "return",
     "short",
     "signed",
     "sizeof",
     "static",
+    "static_assert",
+    "static_cast",
     "struct",
     "switch",
     "template",
     "this",
+    "thread_local",
+    "throw",
     "true",
+    "try",
     "typedef",
+    "typeid",
     "typename",
     "union",
     "unsigned",
+    "using",
     "virtual",
     "void",
     "volatile",
+    "wchar_t",
     "while",
+    "xor",
+    "xor_eq",
 ];
 
-/// Returns `true` iff `name` is a valid non-reserved ASCII C11/C++11 identifier.
+/// Returns `true` iff `name` is a valid non-reserved ASCII C11/C++23 identifier.
 #[must_use]
 pub fn is_valid_c_ident(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -74,6 +126,13 @@ pub fn is_valid_c_ident(name: &str) -> bool {
         return false;
     };
     if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    if first == b'_'
+        && bytes
+            .get(1)
+            .is_some_and(|&b| b == b'_' || b.is_ascii_uppercase())
+    {
         return false;
     }
     if !bytes
@@ -293,4 +352,24 @@ fn validate_return_mode(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RESERVED_C_CPP_KEYWORDS, is_valid_c_ident};
+
+    #[test]
+    fn reserved_keyword_table_is_strictly_sorted() {
+        for pair in RESERVED_C_CPP_KEYWORDS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "keyword list out of order: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert!(!is_valid_c_ident("delete"));
+        assert!(!is_valid_c_ident("_Foo"));
+        assert!(!is_valid_c_ident("__bar"));
+    }
 }

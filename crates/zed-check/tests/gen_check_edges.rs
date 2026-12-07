@@ -781,7 +781,7 @@ f(c: bool, flag: bool, v16: f16, vb: bf16, v32: f32, cell0: int, grid: [[int]], 
     @note x' = 1 + x;
     @note loc_idx[i in 0..<2] = i;
     @note out::log <- x;
-    @note 1 + 2;
+    @log 1 + 2;
     out::log <- x;
     ta, tb = (1, 2);
     cell*.bump(1);

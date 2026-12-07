@@ -359,8 +359,8 @@ main() -> int = {
     let rec_src = "\
 main() -> int = {
     @custom
-    n: int = 5;
-    @custom
+    local n: int = 5;
+    @log
     1 + 2;
     local fact(k: int) -> int = if k <= 1 { 1 } else { k * fact(k - 1) };
     fact(n)
@@ -569,7 +569,7 @@ main() -> Utf8String = {
 f(s: Utf8String) -> int = 1;
 main() -> int = {
     @custom
-    typed_v: int = 7;
+    local typed_v: int = 7;
     @checked
     clean_local(k: int) = k + 1;
     local f(a: int) -> int = a + typed_v + clean_local(0);
@@ -925,7 +925,7 @@ main() -> int = {
     for (label, src, expected) in [
         (
             "method_local_fn_capturing_this_and_stmt_separated_locals",
-            "struct Boxed { v: int }\nBoxed.compute() -> int = { local a() -> int = this.v + 1; type Alias = int; @pure c = 2; _ = c; local b(x: Alias) -> int = x + c; a() + b(3) };\nmain() -> int = Boxed(v: 10).compute();\n",
+            "struct Boxed { v: int }\nBoxed.compute() -> int = { local a() -> int = this.v + 1; type Alias = int; @pure local c = 2; _ = c; local b(x: Alias) -> int = x + c; a() + b(3) };\nmain() -> int = Boxed(v: 10).compute();\n",
             Value::Int(zed_num::Int::from(16)),
         ),
         (

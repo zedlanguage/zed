@@ -174,6 +174,23 @@ pub(super) fn ast_type_has_atom(
     false
 }
 
+pub(super) fn extract_bool_named_arg(
+    ast: &AstArena,
+    args: &[CallArg],
+    label: &str,
+    interner: &Interner,
+) -> Option<bool> {
+    for arg in args {
+        if arg.label.and_then(|s| interner.resolve(s)) == Some(label)
+            && let Some(eid) = arg.value
+            && let Some(Expr::Bool(b)) = ast.expr(eid)
+        {
+            return Some(*b);
+        }
+    }
+    None
+}
+
 pub(super) fn ast_type_is_ptr_or_handle(
     ast: &AstArena,
     tid: AstTypeId,
@@ -189,7 +206,9 @@ pub(super) fn ast_type_is_ptr_or_handle(
                 return true;
             }
             Some(AstType::Name(path))
-                if path.last().is_some_and(|s| opaque_structs.contains(s)) =>
+                if path.last().is_some_and(|s| {
+                    opaque_structs.contains(s) || interner.resolve(*s) == Some("Fd")
+                }) =>
             {
                 return true;
             }
@@ -437,7 +456,7 @@ fn eval_ast_name_type(
     {
         "bool" | "i8" | "u8" => Ok((1, 1)),
         "i16" | "u16" => Ok((2, 2)),
-        "i32" | "u32" | "f32" => Ok((4, 4)),
+        "i32" | "u32" | "f32" | "Fd" => Ok((4, 4)),
         "i64" | "u64" | "f64" => Ok((8, 8)),
         "isize" | "usize" => Ok((ctx.target.ptr_size(), ctx.target.ptr_align())),
         "int" => Err(unrep_ast(

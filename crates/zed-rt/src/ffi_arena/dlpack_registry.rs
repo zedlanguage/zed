@@ -25,21 +25,23 @@ struct PinnedCapsule {
 }
 
 #[derive(Debug)]
-enum CapsuleSlot {
-    Active(PinnedCapsule),
-    Released,
+struct SlotRecord {
+    generation: u32,
+    entry: Option<PinnedCapsule>,
 }
 
 /// Safe-Rust `O(1)` `held(by:)` refcount-pin registry for exported `DLPack` v1.0 capsules.
 ///
-/// Uses a dense 1-based slot table plus an intrusive per-holder LIFO list
-/// indexed by an `O(1)` deterministic holder table so export, `invoke_deleter`,
-/// `active_for_holder`, double-delete detection, and mutable-alias rejection all
-/// execute in `O(1)` time, while `drops_held_for_holder(h)` runs in strict `O(k)`
-/// time (`k` = active capsules for `h`) with zero extra allocations (`live_objects() == 0`).
+/// Uses a generational 1-based slot table with `O(1)` free-list reuse plus an
+/// intrusive per-holder LIFO list indexed by an `O(1)` deterministic holder table
+/// so export, `invoke_deleter`, `active_for_holder`, double-delete detection,
+/// stale-ID rejection, and mutable-alias rejection all execute in `O(1)` time,
+/// while `drops_held_for_holder(h)` runs in strict `O(k)` time with zero extra
+/// allocations (`live_objects() == 0`).
 #[derive(Debug)]
 pub struct HeldTensorRegistry {
-    slots: Vec<CapsuleSlot>,
+    slots: Vec<SlotRecord>,
+    free: Vec<u32>,
     holders: HolderMap,
     active_count: usize,
 }
@@ -56,9 +58,17 @@ impl HeldTensorRegistry {
     pub const fn new() -> Self {
         Self {
             slots: Vec::new(),
+            free: Vec::new(),
             holders: HolderMap::new(),
             active_count: 0,
         }
+    }
+
+    /// Returns the internal slot-table length for bounded-reuse diagnostics.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn slot_table_len(&self) -> usize {
+        self.slots.len()
     }
 
     /// Returns the number of currently pinned (unreleased) capsules in `O(1)`.
@@ -78,15 +88,21 @@ impl HeldTensorRegistry {
     pub fn is_released(&self, capsule_id: u64) -> bool {
         self.slot_index(capsule_id)
             .and_then(|idx| self.slots.get(idx))
-            .is_some_and(|slot| matches!(slot, CapsuleSlot::Released))
+            .is_some_and(|slot| slot.entry.is_none())
+    }
+
+    #[inline]
+    fn encode_capsule_id(generation: u32, idx: u32) -> u64 {
+        (u64::from(generation) << 32) | (u64::from(idx) + 1)
     }
 
     #[inline]
     fn slot_index(&self, capsule_id: u64) -> Option<usize> {
-        capsule_id
-            .checked_sub(1)
-            .and_then(|raw| usize::try_from(raw).ok())
-            .filter(|&idx| idx < self.slots.len())
+        let generation = (capsule_id >> 32) as u32;
+        let low = (capsule_id & 0xFFFF_FFFF) as u32;
+        let idx = usize::try_from(low.checked_sub(1)?).ok()?;
+        let slot = self.slots.get(idx)?;
+        (slot.generation == generation).then_some(idx)
     }
 
     /// Exports a live immutable `BytesSlice` tensor on `heap` as a read-only
@@ -120,12 +136,12 @@ impl HeldTensorRegistry {
                 actual: backing_len,
             });
         }
+        let (idx_u32, generation) = self.alloc_slot_id()?;
         let pinned_word = heap.retain_owned(backing)?;
-        let idx_u32 = self.slots.len() as u32;
         let prev_entry = self.holders.get(holder_id);
         let next_in_holder = prev_entry.map_or(NO_SLOT, |e| e.head);
         if next_in_holder != NO_SLOT
-            && let CapsuleSlot::Active(head_cap) = &mut self.slots[next_in_holder as usize]
+            && let Some(head_cap) = &mut self.slots[next_in_holder as usize].entry
         {
             head_cap.prev_in_holder = idx_u32;
         }
@@ -137,15 +153,19 @@ impl HeldTensorRegistry {
                 count: new_count,
             },
         );
-        self.slots.push(CapsuleSlot::Active(PinnedCapsule {
-            holder_id,
-            heap_id: heap.heap_id(),
-            pinned_word,
-            prev_in_holder: NO_SLOT,
-            next_in_holder,
-        }));
+        self.install_pinned_slot(
+            idx_u32,
+            generation,
+            PinnedCapsule {
+                holder_id,
+                heap_id: heap.heap_id(),
+                pinned_word,
+                prev_in_holder: NO_SLOT,
+                next_in_holder,
+            },
+        );
         self.active_count += 1;
-        let capsule_id = u64::from(idx_u32) + 1;
+        let capsule_id = Self::encode_capsule_id(generation, idx_u32);
         Ok(DLManagedTensorVersioned {
             version: DLPackVersion::V1_0,
             capsule_id,
@@ -163,6 +183,32 @@ impl HeldTensorRegistry {
         })
     }
 
+    fn alloc_slot_id(&mut self) -> Result<(u32, u32), DlPackError> {
+        if let Some(reused) = self.free.pop() {
+            let slot = &mut self.slots[reused as usize];
+            slot.generation = slot.generation.wrapping_add(1);
+            return Ok((reused, slot.generation));
+        }
+        let Ok(next) = u32::try_from(self.slots.len()) else {
+            return Err(DlPackError::CapsuleTableFull);
+        };
+        if next == NO_SLOT {
+            return Err(DlPackError::CapsuleTableFull);
+        }
+        Ok((next, 0))
+    }
+
+    fn install_pinned_slot(&mut self, idx_u32: u32, generation: u32, pinned: PinnedCapsule) {
+        if (idx_u32 as usize) < self.slots.len() {
+            self.slots[idx_u32 as usize].entry = Some(pinned);
+        } else {
+            self.slots.push(SlotRecord {
+                generation,
+                entry: Some(pinned),
+            });
+        }
+    }
+
     /// Invokes the deterministic one-shot deleter for `capsule_id` in `O(1)`,
     /// decrementing the pinned backing buffer's refcount on `heap`. Rejects
     /// double-delete and cross-heap misuse without leaking.
@@ -174,33 +220,32 @@ impl HeldTensorRegistry {
         let Some(idx) = self.slot_index(capsule_id) else {
             return Err(DlPackError::UnknownCapsule(capsule_id));
         };
-        match &self.slots[idx] {
-            CapsuleSlot::Released => return Err(DlPackError::DoubleDelete(capsule_id)),
-            CapsuleSlot::Active(entry) if entry.heap_id != heap.heap_id() => {
+        match &self.slots[idx].entry {
+            None => return Err(DlPackError::DoubleDelete(capsule_id)),
+            Some(entry) if entry.heap_id != heap.heap_id() => {
                 return Err(DlPackError::HeapMismatch(capsule_id));
             }
-            CapsuleSlot::Active(_) => {}
+            Some(_) => {}
         }
         self.unlink_and_release_slot(heap, idx);
         Ok(())
     }
 
     fn unlink_and_release_slot(&mut self, heap: &mut RtHeap, idx: usize) {
-        let CapsuleSlot::Active(pinned) =
-            std::mem::replace(&mut self.slots[idx], CapsuleSlot::Released)
-        else {
+        let Some(pinned) = self.slots[idx].entry.take() else {
             return;
         };
+        self.free.push(idx as u32);
         self.active_count -= 1;
         let prev = pinned.prev_in_holder;
         let next = pinned.next_in_holder;
         if prev != NO_SLOT
-            && let CapsuleSlot::Active(p) = &mut self.slots[prev as usize]
+            && let Some(p) = &mut self.slots[prev as usize].entry
         {
             p.next_in_holder = next;
         }
         if next != NO_SLOT
-            && let CapsuleSlot::Active(n) = &mut self.slots[next as usize]
+            && let Some(n) = &mut self.slots[next as usize].entry
         {
             n.prev_in_holder = prev;
         }
@@ -238,11 +283,15 @@ impl HeldTensorRegistry {
         };
         let mut cur = entry.head;
         while cur != NO_SLOT {
-            let CapsuleSlot::Active(p) = &self.slots[cur as usize] else {
+            let slot = &self.slots[cur as usize];
+            let Some(p) = &slot.entry else {
                 break;
             };
             if p.heap_id != heap.heap_id() {
-                return Err(DlPackError::HeapMismatch(u64::from(cur) + 1));
+                return Err(DlPackError::HeapMismatch(Self::encode_capsule_id(
+                    slot.generation,
+                    cur,
+                )));
             }
             cur = p.next_in_holder;
         }
@@ -250,11 +299,10 @@ impl HeldTensorRegistry {
         let mut cur = entry.head;
         let mut released_count = 0usize;
         while cur != NO_SLOT {
-            let CapsuleSlot::Active(pinned) =
-                std::mem::replace(&mut self.slots[cur as usize], CapsuleSlot::Released)
-            else {
+            let Some(pinned) = self.slots[cur as usize].entry.take() else {
                 break;
             };
+            self.free.push(cur);
             self.active_count -= 1;
             cur = pinned.next_in_holder;
             let _ = heap.release(pinned.pinned_word);
@@ -276,9 +324,9 @@ impl HeldTensorRegistry {
         let Some(idx) = self.slot_index(capsule.capsule_id) else {
             return Err(DlPackError::UnknownCapsule(capsule.capsule_id));
         };
-        match &self.slots[idx] {
-            CapsuleSlot::Active(_) => Err(DlPackError::MutableAliasRejected(capsule.capsule_id)),
-            CapsuleSlot::Released => Err(DlPackError::DoubleDelete(capsule.capsule_id)),
+        match &self.slots[idx].entry {
+            Some(_) => Err(DlPackError::MutableAliasRejected(capsule.capsule_id)),
+            None => Err(DlPackError::DoubleDelete(capsule.capsule_id)),
         }
     }
 
@@ -323,11 +371,8 @@ impl HeldTensorRegistry {
         let start = capsule.tensor.byte_offset as usize;
         let slice = &foreign_bytes[start..required];
         let owned = heap.alloc_bytes_owned(slice)?;
-        let mode = if capsule.is_read_only() && transfer_exclusive_immutable {
-            DlPackImportMode::ZeroCopyReadOnlyTransfer
-        } else {
-            DlPackImportMode::CopiedImmutable
-        };
+        let _ = transfer_exclusive_immutable;
+        let mode = DlPackImportMode::CopiedImmutable;
         Ok((owned, mode))
     }
 }

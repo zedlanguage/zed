@@ -2,8 +2,8 @@
 // classes (`INT8`, `FP8`, `FP6`, `FP4`) (`zed/backend/gpu_verify/ozaki_cert.zed`,
 // `design/04-05 §7`, `arXiv:2609.37693`):
 //   1. `INT8`  (alphabet 1): l=1, rank=1, D=1 (schoolbook), Q=16 primes <= 251, K_max=65536
-//   2. `FP8`   (alphabet 2): l=2, rank=3, D=1 (Karatsuba), Q=16 primes <= 251, K_max=65536
-//   3. `FP6`   (alphabet 3): l=3, rank=5, D=6 (Toom-Cook 3-way), Q=16 primes <= 251, K_max=65536
+//   2. `FP8`   (alphabet 2): l=2, rank=3, D=1 (Karatsuba), Q=16 primes <= 251, K_max=32768
+//   3. `FP6`   (alphabet 3): l=3, rank=5, D=6 (Toom-Cook 3-way), blocked pending operand re-derivation
 //   4. `FP4`   (alphabet 4): l=3, rank=6, D=1 (subset rank-6), Q=23 prime powers <= 83, K_max=16384
 // Includes hardware accumulator admission (blocking Hopper `sm_90` FP8/FP6/FP4
 // with `#targetBlocker` while admitting INT8 & Blackwell/CDNA4) and an O(1)
@@ -12,21 +12,11 @@
 local oc_get(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
 local oc_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
 
-local oc_fill_ints(n: int, v: int) -> [int] = loop {
-    initial i = 0;
-    initial out: [int] = [];
-    while i < n;
-    out' = out.push(v);
-    i' = i + 1;
-}.out;
+local oc_fill_ints(n: int, v: int) -> [int] =
+    loop { initial i = 0; initial out: [int] = []; while i < n; out' = out.push(v); i' = i + 1; }.out;
 
-local oc_pow2(k: int) -> int = loop {
-    initial i = 0;
-    initial p = 1;
-    while i < k;
-    p' = p * 2;
-    i' = i + 1;
-}.p;
+local oc_pow2(k: int) -> int =
+    loop { initial i = 0; initial p = 1; while i < k; p' = p * 2; i' = i + 1; }.p;
 
 // Iterative Euclidean GCD.
 ozaki_cert_gcd(a0: int, b0: int) -> int = {
@@ -93,7 +83,7 @@ ozaki_cert_moduli_for(alphabet_id: int) -> [int] =
     };
 
 ozaki_cert_kmax_for(alphabet_id: int) -> int =
-    if alphabet_id == 4 { 16384 } else { 65536 };
+    if alphabet_id == 4 { 16384 } else if alphabet_id == 2 { 32768 } else { 65536 };
 
 ozaki_cert_limbs_for(alphabet_id: int) -> int =
     if alphabet_id == 1 {
@@ -279,16 +269,70 @@ ozaki_cert_compute_digest(
 local oc_max_modulus_for(alphabet_id: int) -> int =
     if alphabet_id == 4 { 83 } else { 251 };
 
-local oc_max_limb_for(alphabet_id: int) -> int =
-    if alphabet_id == 1 {
-        127
-    } else if alphabet_id == 2 {
-        8
-    } else if alphabet_id == 3 {
-        4
-    } else {
-        2
+local oc_max_limb_for(a: int) -> int =
+    if a == 1 { 127 } else if a == 2 { 8 } else if a == 3 { 4 } else { 2 };
+
+local oc_max_exact_int_for(a: int) -> int =
+    if a == 1 { 127 } else if a == 2 { 16 } else if a == 3 { 7 } else { 4 };
+
+local oc_max_eval(dim_l: int, rank: int, fac: [int], max_limb: int) -> int = loop {
+    initial r = 0;
+    initial best = 0;
+    while r < rank;
+    local col_sum = loop {
+        initial i = 0;
+        initial acc = 0;
+        while i < dim_l;
+        local v = oc_get(fac, i * rank + r, 0);
+        acc' = acc + (if v < 0 { -v } else { v });
+        i' = i + 1;
+    }.acc;
+    local ev = col_sum * max_limb;
+    best' = if ev > best { ev } else { best };
+    r' = r + 1;
+}.best;
+
+local oc_check_moduli_and_invs(
+    moduli: [int],
+    garner_invs: [int],
+    max_m: int,
+    scale: int,
+) -> (int, int) = {
+    local q = moduli.len;
+    local chk = loop {
+        initial i = 0;
+        initial err = 0;
+        initial prod = 1;
+        while i < q && err == 0;
+        local mi = oc_get(moduli, i, 0);
+        local inv_i = oc_get(garner_invs, i, -1);
+        local cp_prev = loop {
+            initial j = 0;
+            initial cp = true;
+            while j < i && cp;
+            cp' = ozaki_cert_gcd(mi, oc_get(moduli, j, 0)) == 1;
+            j' = j + 1;
+        }.cp;
+        local scale_cp = mi >= 2 && ozaki_cert_gcd(mi, scale) == 1;
+        local inv_ok = if i == 0 {
+            inv_i == 1
+        } else {
+            mi >= 2 && inv_i > 0 && inv_i < mi && ((prod mod mi) * inv_i) mod mi == 1
+        };
+        err' = if mi > max_m {
+            3
+        } else if mi < 2 || !cp_prev || !scale_cp {
+            1
+        } else if !inv_ok {
+            2
+        } else {
+            0
+        };
+        prod' = if mi >= 2 { prod * mi } else { prod };
+        i' = i + 1;
     };
+    (chk.err, chk.prod)
+};
 
 ozaki_cert_verify_table(
     sku_id: int,
@@ -310,55 +354,26 @@ ozaki_cert_verify_table(
             local q = moduli.len;
             local max_m = oc_max_modulus_for(alphabet_id);
             local max_limb = oc_max_limb_for(alphabet_id);
+            local max_exact = oc_max_exact_int_for(alphabet_id);
             local accum_cap = oc_pow2(acc_bits) - 1;
             if q < 1 || garner_invs.len != q || k_max < 1 || retention_bits < 1 || scale < 1 {
                 #invalidTableShape
-            } else if k_max * max_limb * max_limb > accum_cap {
-                #targetBlocker
             } else if !ozaki_cert_verify_bilinear(dim_l, rank, scale, u_flat, v_flat, w_flat) {
                 #invalidBilinearCert
             } else {
-                local chk = loop {
-                    initial i = 0;
-                    initial err = 0;
-                    initial prod = 1;
-                    while i < q && err == 0;
-                    local mi = oc_get(moduli, i, 0);
-                    local inv_i = oc_get(garner_invs, i, -1);
-                    local cp_prev = loop {
-                        initial j = 0;
-                        initial cp = true;
-                        while j < i && cp;
-                        cp' = ozaki_cert_gcd(mi, oc_get(moduli, j, 0)) == 1;
-                        j' = j + 1;
-                    }.cp;
-                    local scale_cp = mi >= 2 && ozaki_cert_gcd(mi, scale) == 1;
-                    local inv_ok = if i == 0 {
-                        inv_i == 1
-                    } else {
-                        mi >= 2 && inv_i > 0 && inv_i < mi && ((prod mod mi) * inv_i) mod mi == 1
-                    };
-                    err' = if mi > max_m {
-                        3
-                    } else if mi < 2 || !cp_prev || !scale_cp {
-                        1
-                    } else if !inv_ok {
-                        2
-                    } else {
-                        0
-                    };
-                    prod' = if mi >= 2 { prod * mi } else { prod };
-                    i' = i + 1;
-                };
-                if chk.err == 3 {
-                    #invalidTableShape
-                } else if chk.err == 1 {
-                    #nonCoprimeModuli
-                } else if chk.err == 2 {
-                    #invalidGarnerInverse
+                local me_u = oc_max_eval(dim_l, rank, u_flat, max_limb);
+                local me_v = oc_max_eval(dim_l, rank, v_flat, max_limb);
+                if me_u > max_exact || me_v > max_exact || k_max * me_u * me_v > accum_cap {
+                    #targetBlocker
                 } else {
-                    local min_prod = 2 * k_max * oc_pow2(2 * retention_bits);
-                    if chk.prod <= min_prod {
+                    local chk = oc_check_moduli_and_invs(moduli, garner_invs, max_m, scale);
+                    if chk[0] == 3 {
+                        #invalidTableShape
+                    } else if chk[0] == 1 {
+                        #nonCoprimeModuli
+                    } else if chk[0] == 2 {
+                        #invalidGarnerInverse
+                    } else if chk[1] <= 2 * k_max * oc_pow2(2 * retention_bits) {
                         #insufficientDynamicRange
                     } else {
                         VerifiedOzakiCert(
