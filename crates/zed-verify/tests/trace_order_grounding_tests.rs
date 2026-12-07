@@ -353,7 +353,7 @@ fn witness_binding_rejects_const_scalar_cross_loop_and_cross_region_pooling() ->
         Err(TraceOrderError::UngroundedDisjointWrite { value, .. }) if value == va
     ));
 
-    // Patch-bound dynamic value IS accepted for Tier2DisjointWrite, while loop-free Add STILL fails Hyperplane!
+    // Patch-bound dynamic value MUST STILL be rejected for Tier2DisjointWrite (no patch shortcut)!
     let dyn_plan = PatchPlan::new(
         PatchOpKind::Patch,
         PatchTargetKind::Map,
@@ -368,9 +368,21 @@ fn witness_binding_rejects_const_scalar_cross_loop_and_cross_region_pooling() ->
     )
     .with_dynamic_delta(zed_zir::DynamicPatchSpec::new(va), &interner);
     m.patch_plans.push(dyn_plan);
-    let c_bad_hp = TraceOrderCert::new(
+    let c_bad_patch = TraceOrderCert::new(
         alpha_hash_module(&m, &interner)?,
         c_bad_dw.disjoint_witnesses.clone(),
+        c_bad_dw.hyperplane_witnesses.clone(),
+        vec![],
+    );
+    assert!(matches!(
+        verify_trace_order_cert(&m, &c_bad_patch, &interner),
+        Err(TraceOrderError::UngroundedDisjointWrite { value, .. }) if value == va
+    ));
+    // With `va` ranked Tier1Static, loop-free scalar `Add` `vc` STILL fails UngroundedHyperplane!
+    m.ddg_ranks[0].edge_rank = DdgEdgeRank::Tier1Static;
+    let c_bad_hp = TraceOrderCert::new(
+        alpha_hash_module(&m, &interner)?,
+        vec![],
         c_bad_dw.hyperplane_witnesses.clone(),
         vec![],
     );

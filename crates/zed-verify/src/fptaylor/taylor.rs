@@ -132,6 +132,16 @@ pub(crate) fn analyze_fptaylor_dag(dag: &FpTaylorDag) -> Result<FpTaylorReport, 
     })
 }
 
+fn float_max_finite(format: FpFormat) -> Option<Dyadic> {
+    match format {
+        FpFormat::F16 => Some(Dyadic::norm_lo(2047, 5)),
+        FpFormat::Bf16 => Some(Dyadic::norm_lo(255, 120)),
+        FpFormat::F32 => Some(Dyadic::norm_lo((1_i128 << 24) - 1, 104)),
+        FpFormat::F64 => Some(Dyadic::norm_lo((1_i128 << 53) - 1, 971)),
+        FpFormat::Exact | FpFormat::Fixed(_) => None,
+    }
+}
+
 fn check_fixed_node_ranges(
     dag: &FpTaylorDag,
     vals: &[DyadicInterval],
@@ -139,6 +149,17 @@ fn check_fixed_node_ranges(
     adjoints: &[DyadicInterval],
 ) -> Result<(), FpTaylorError> {
     for (idx, node) in dag.nodes.iter().enumerate() {
+        if let Some(max_fin) = float_max_finite(node.format) {
+            let pert_d = vals[idx].inflate(errs[idx]);
+            if pert_d.is_overflow() || pert_d.max_abs() > max_fin {
+                return Err(FpTaylorError::DomainViolation {
+                    op: "float_overflow",
+                    node: u32::try_from(idx).unwrap_or(u32::MAX),
+                    interval: pert_d.to_rat_interval(),
+                });
+            }
+            continue;
+        }
         let FpFormat::Fixed(fmt) = node.format else {
             continue;
         };

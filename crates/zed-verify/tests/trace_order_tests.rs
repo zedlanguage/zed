@@ -263,7 +263,30 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
     let (_, v_ten) = b.emit_const(body, ConstVal::Int(Int::from(10)), int_f.clone(), sp)?;
     let (theta_nid, v_loop, tvals) = emit_finite_for_theta(&mut b, body, v_zero, v_ten)?;
     let (_, v_add) = b.emit_prim(body, PrimOp::Add, &[v_zero, v_ten], int_f.clone(), sp)?;
-    let (_, v_sub) = b.emit_prim(body, PrimOp::ArrayMake, &[v_add, v_zero], any_f.clone(), sp)?;
+    let (_, v_k4) = b.emit_const(body, ConstVal::Int(Int::from(4)), int_f.clone(), sp)?;
+    let (_, v_k9) = b.emit_const(body, ConstVal::Int(Int::from(9)), int_f.clone(), sp)?;
+    let (_, v_m0) = b.emit_prim(body, PrimOp::MapMake, &[], any_f.clone(), sp)?;
+    let (_, v_m1) = b.emit_prim(
+        body,
+        PrimOp::MapSet,
+        &[v_m0, v_zero, v_add],
+        any_f.clone(),
+        sp,
+    )?;
+    let (_, v_m2) = b.emit_prim(
+        body,
+        PrimOp::MapSet,
+        &[v_m1, v_k4, v_add],
+        any_f.clone(),
+        sp,
+    )?;
+    let (_, v_sub) = b.emit_prim(
+        body,
+        PrimOp::MapSet,
+        &[v_m2, v_k9, v_add],
+        any_f.clone(),
+        sp,
+    )?;
     let (_, v_mul) = b.emit_prim(body, PrimOp::Mul, &[v_loop, v_ten], int_f.clone(), sp)?;
     let (_, v_flag) = b.emit_const(body, ConstVal::Bool(false), bool_f, sp)?;
 
@@ -347,9 +370,9 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
         ),
         ValueDdgRank::new(
             v_sub,
-            Some(v_add),
+            Some(v_m2),
             DdgEdgeRank::Tier2DisjointWrite { witness_id: 7 },
-            VersionRank::new(1, 1),
+            VersionRank::new(1, 3),
         ),
         ValueDdgRank::new(
             v_loop,
@@ -453,6 +476,21 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
             None,
             DdgEdgeRank::Tier2BranchInduced,
             VersionRank::new(1, 10),
+        ),
+        ValueDdgRank::new(v_k4, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 1)),
+        ValueDdgRank::new(v_k9, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 1)),
+        ValueDdgRank::new(v_m0, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 1)),
+        ValueDdgRank::new(
+            v_m1,
+            Some(v_add),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(1, 1),
+        ),
+        ValueDdgRank::new(
+            v_m2,
+            Some(v_m1),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(1, 2),
         ),
     ];
 
@@ -565,7 +603,7 @@ fn trace_order_cert_full_tiers_1_2_3_and_codec_roundtrip() -> TestRes {
     assert_eq!(decoded, fix.cert);
     let rep = verify_trace_order_cert(&fix.module, &decoded, &fix.interner)?;
     assert_eq!(rep.grade, Grade::Proved);
-    assert_eq!(rep.tier1_count, 9);
+    assert_eq!(rep.tier1_count, 14);
     assert_eq!(rep.tier2_count, 9);
     assert_eq!(rep.tier3_count, 4);
     assert_eq!(rep.verified_stream_plans, 1);

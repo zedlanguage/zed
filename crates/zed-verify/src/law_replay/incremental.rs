@@ -8,28 +8,29 @@ use zed_ds::Id;
 use zed_hash::{Digest, FxHashMap};
 use zed_intern::Interner;
 use zed_zir::hash::FuncDigestTrie;
-use zed_zir::{AliasClass, FuncId, NodeId, RegionId, ValueId, ZirModule, alpha_hash_func};
+use zed_zir::{
+    AliasClass, FuncId, NodeId, RegionId, ValueId, ZirModule, alpha_hash_func, alpha_hash_module,
+    validate_module,
+};
 
-use crate::cert::{DomainFactKind, LinearWitness, RewriteStep, StepJustification};
+use crate::cert::{DomainFactKind, LinearWitness, RewriteStep};
 use crate::cert_replay::CombinedReplayError;
-use crate::cert_validate::verify_linear_witness;
-use crate::domain_fact::verify_domain_fact_nodes;
 
 use super::btree_seq::{Fenwick, RegionNodeTree};
 use super::compact::compact_module;
+use super::incremental_commit::map_invalid_zir;
 use super::incremental_edits::{build_bfs_regions, build_use_and_call_tables, in_region_producer};
 use super::incremental_extract::extract_single_func_module;
 use super::incremental_hash::{
     finalize_region_digest, hash_node_and_outputs, hash_param_digest, is_order_sensitive,
     module_digest_from_trie,
 };
+use super::incremental_validate::{translate_matched_inc, verify_domain_fact_inc};
 use super::index::{ReplayBatch, ReplayIndex};
 use super::purity_cache::for_each_child_region;
 use super::{LawReplayContext, LawReplayError, check_linear_obligations, dispatch_law};
 
 const MAX_TIER1_EFFECTS: usize = 16;
-
-type MatchedTranslation = (Vec<u32>, Vec<NodeId>, Vec<usize>);
 
 /// Persistent mutable state threaded across multi-step certificate replay.
 pub(crate) struct IncrementalReplayState {
@@ -57,6 +58,8 @@ pub(crate) struct IncrementalReplayState {
     pub(super) region_unreached: Vec<BTreeMap<Digest, u32>>,
     pub(super) use_raw_ids: bool,
     pub(super) current_digest: Digest,
+    pub(super) digest_deferred: bool,
+    pub(super) tier3_commits: u32,
 }
 
 impl IncrementalReplayState {
@@ -114,6 +117,8 @@ impl IncrementalReplayState {
             region_unreached: vec![BTreeMap::new(); r_len],
             use_raw_ids,
             current_digest: before_hash,
+            digest_deferred: false,
+            tier3_commits: 0,
         };
         state.init_hashes(before_hash, interner);
         state
@@ -327,70 +332,7 @@ impl IncrementalReplayState {
         Some(digest)
     }
 
-    fn translate_matched(
-        &self,
-        matched: &[u32],
-        step_idx: usize,
-    ) -> Result<MatchedTranslation, LawReplayError> {
-        if matched.is_empty() {
-            return Err(LawReplayError::EmptyMatchedNodes { step: step_idx });
-        }
-        if !matched.windows(2).all(|w| w[0] < w[1]) {
-            return Err(LawReplayError::UnsortedMatchedNodes { step: step_idx });
-        }
-        if self.use_raw_ids {
-            let node_count = self.module.nodes.len();
-            let mut entries = Vec::with_capacity(matched.len());
-            for &id in matched {
-                if (id as usize) >= node_count {
-                    return Err(LawReplayError::MatchedNodeOutOfBounds {
-                        step: step_idx,
-                        node: id,
-                        node_count,
-                    });
-                }
-                let nid = NodeId(id);
-                let rid_key = self.module.nodes.get(nid).map_or(u32::MAX, |n| n.region.0);
-                let rank = self.node_tree.rank_of(nid).unwrap_or(usize::MAX);
-                entries.push((rid_key, rank, id, nid));
-            }
-            entries.sort_unstable_by_key(|&(rid_key, rank, id, _)| (rid_key, rank, id));
-            let mut compact = Vec::with_capacity(entries.len());
-            let mut nodes = Vec::with_capacity(entries.len());
-            let mut ranks = Vec::with_capacity(entries.len());
-            for (_, rank, id, nid) in entries {
-                compact.push(id);
-                nodes.push(nid);
-                ranks.push(rank);
-            }
-            return Ok((compact, nodes, ranks));
-        }
-        let node_count = self.fenwick.total();
-        let mut nodes = Vec::with_capacity(matched.len());
-        let mut ranks = Vec::with_capacity(matched.len());
-        for &compact in matched {
-            let Some((bfs_idx, offset)) = self.fenwick.find(compact as usize) else {
-                return Err(LawReplayError::MatchedNodeOutOfBounds {
-                    step: step_idx,
-                    node: compact,
-                    node_count,
-                });
-            };
-            let rid = self.bfs_regions[bfs_idx];
-            let Some(phys) = self.node_tree.nth(rid, offset) else {
-                return Err(LawReplayError::MatchedNodeOutOfBounds {
-                    step: step_idx,
-                    node: compact,
-                    node_count,
-                });
-            };
-            nodes.push(phys);
-            ranks.push(offset);
-        }
-        Ok((matched.to_vec(), nodes, ranks))
-    }
-
-    /// Replays one `StepJustification::Law` step incrementally in-place.
+    /// Replays one `StepJustification::Law` or `LawMulti` step incrementally in-place.
     pub(crate) fn apply_law_step(
         &mut self,
         step: &RewriteStep,
@@ -398,42 +340,77 @@ impl IncrementalReplayState {
         interner: &Interner,
         ctx: &LawReplayContext,
     ) -> Result<(), LawReplayError> {
-        let StepJustification::Law { law, side } = &step.justification else {
+        let Some((law, sides)) = step.justification.law_parts() else {
             return Err(LawReplayError::UnsupportedJustification {
                 step: step_idx,
                 rule: step.justification.rule(),
             });
         };
-        let (m_compact, m_nodes, m_ranks) = self.translate_matched(&step.matched, step_idx)?;
-        let side_conclusion = match side {
-            Some(lw) => Some(verify_linear_witness(lw).map_err(|source| {
-                LawReplayError::InvalidLinearWitness {
-                    step: step_idx,
-                    source,
-                }
-            })?),
-            None => None,
-        };
+        let (m_compact, m_nodes, m_ranks) = translate_matched_inc(
+            &self.module,
+            self.use_raw_ids,
+            &self.fenwick,
+            &self.bfs_regions,
+            &self.node_tree,
+            &step.matched,
+            step_idx,
+        )?;
 
         let mut batch = ReplayBatch::new(&self.module, m_compact, m_nodes, m_ranks);
-        dispatch_law(*law, &mut self.module, &self.idx, interner, ctx, &mut batch);
+        dispatch_law(law, &mut self.module, &self.idx, interner, ctx, &mut batch);
         if let Some(uncovered) = batch.first_uncovered() {
             return Err(LawReplayError::SideConditionFailed {
                 step: step_idx,
-                law: *law,
+                law,
                 node: uncovered,
             });
         }
-        check_linear_obligations(step_idx, *law, side.as_ref(), side_conclusion, &batch)?;
-        self.commit_batch(batch, *law, step_idx, interner)?;
+        check_linear_obligations(step_idx, law, sides, &batch)?;
+        self.commit_batch(batch, law, step_idx, interner)?;
         self.use_raw_ids = false;
-        if self.current_digest != step.after {
+        if !self.digest_deferred && self.current_digest != step.after {
             return Err(LawReplayError::ReplayHashMismatch {
                 step: step_idx,
-                law: *law,
+                law,
             });
         }
         Ok(())
+    }
+
+    /// Finalizes deferred-digest replay by compacting once, running full
+    /// `validate_module`, and checking `alpha_hash_module == expected`.
+    pub(crate) fn finish(
+        &mut self,
+        expected: Digest,
+        n_steps: usize,
+        interner: &Interner,
+    ) -> Result<(), LawReplayError> {
+        if !self.digest_deferred {
+            return Ok(());
+        }
+        let _ = self.finish_and_materialize(expected, n_steps, interner)?;
+        Ok(())
+    }
+
+    /// Finalizes any deferred digest and returns the dense compacted module.
+    pub(crate) fn finish_and_materialize(
+        &mut self,
+        expected: Digest,
+        n_steps: usize,
+        interner: &Interner,
+    ) -> Result<ZirModule, LawReplayError> {
+        let m = self.materialize_compacted();
+        if self.digest_deferred {
+            let err_step = n_steps.saturating_sub(1);
+            map_invalid_zir(validate_module(&m), err_step)?;
+            let actual = map_invalid_zir(alpha_hash_module(&m, interner), err_step)?;
+            if actual != expected {
+                return Err(LawReplayError::AfterHashMismatch { step: n_steps });
+            }
+            self.current_digest = actual;
+            self.digest_deferred = false;
+        }
+        Ok(m)
     }
 
     /// Verifies a `StepJustification::DomainFact` step in `O(|matched| log n)`.
@@ -444,44 +421,20 @@ impl IncrementalReplayState {
         witness: &LinearWitness,
         step_idx: usize,
     ) -> Result<(), CombinedReplayError> {
-        let bad = |reason| CombinedReplayError::InvalidDomainFactMatched {
-            step: step_idx,
-            reason,
-        };
-        if step.matched.is_empty() {
-            return Err(bad("domain-fact step has an empty matched node set"));
-        }
-        if !step.matched.windows(2).all(|w| w[0] < w[1]) {
-            return Err(bad(
-                "domain-fact matched node ids must be strictly ascending",
-            ));
-        }
-        let oob = "domain-fact matched node id is out of bounds";
-        let mut matched_nodes = Vec::with_capacity(step.matched.len());
-        if self.use_raw_ids {
-            let count = self.module.nodes.len();
-            for &id in &step.matched {
-                if (id as usize) >= count {
-                    return Err(bad(oob));
-                }
-                matched_nodes.push(NodeId(id));
-            }
-        } else {
-            for &compact in &step.matched {
-                let Some((bfs_idx, offset)) = self.fenwick.find(compact as usize) else {
-                    return Err(bad(oob));
-                };
-                let rid = self.bfs_regions[bfs_idx];
-                let Some(phys) = self.node_tree.nth(rid, offset) else {
-                    return Err(bad(oob));
-                };
-                matched_nodes.push(phys);
-            }
-        }
-        verify_domain_fact_nodes(&self.module, step, &matched_nodes, kind, witness, step_idx)
+        verify_domain_fact_inc(
+            &self.module,
+            self.use_raw_ids,
+            &self.fenwick,
+            &self.bfs_regions,
+            &self.node_tree,
+            step,
+            kind,
+            witness,
+            step_idx,
+        )
     }
 
-    /// Materializes a dense compacted `ZirModule` (used only when handing off to `Fusion`).
+    /// Materializes a dense compacted `ZirModule` (used when finishing or handing off to `Fusion`).
     pub(crate) fn materialize_compacted(&mut self) -> ZirModule {
         self.sync_all_dirty_regions();
         let mut empty = ReplayBatch::new(&self.module, Vec::new(), Vec::new(), Vec::new());

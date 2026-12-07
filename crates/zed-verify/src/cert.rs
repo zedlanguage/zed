@@ -185,12 +185,21 @@ pub struct FusionCert {
 /// Justification of one rewrite step (rule and witness kinds always agree).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum StepJustification {
-    /// Catalog law instance, optionally discharging a linear side condition.
+    /// Catalog law instance, optionally discharging a single linear side condition.
     Law {
         /// Applied law.
         law: AlgebraLawId,
         /// Optional linear side-condition witness.
         side: Option<LinearWitness>,
+    },
+    /// Catalog law instance discharging two or more distinct linear side
+    /// conditions (canonical form: `sides.len() >= 2`, strictly ascending by
+    /// [`crate::linear_witness_digest`]).
+    LawMulti {
+        /// Applied law.
+        law: AlgebraLawId,
+        /// Canonical strictly ascending distinct linear witnesses.
+        sides: Vec<LinearWitness>,
     },
     /// Domain-fact elision with its mandatory linear witness.
     DomainFact {
@@ -204,24 +213,66 @@ pub enum StepJustification {
 }
 
 impl StepJustification {
+    /// Constructs a canonical law justification from zero, one, or multiple
+    /// linear side-condition witnesses (sorted and deduplicated by digest).
+    #[must_use]
+    pub fn law_with_sides(law: AlgebraLawId, sides: Vec<LinearWitness>) -> Self {
+        let mut keyed: Vec<(zed_hash::Digest, LinearWitness)> = sides
+            .into_iter()
+            .map(|w| (crate::cert_codec::linear_witness_digest(&w), w))
+            .collect();
+        keyed.sort_unstable_by_key(|(d, _)| *d);
+        keyed.dedup_by_key(|(d, _)| *d);
+        let mut deduped: Vec<LinearWitness> = keyed.into_iter().map(|(_, w)| w).collect();
+        match deduped.len() {
+            0 => Self::Law { law, side: None },
+            1 => Self::Law {
+                law,
+                side: deduped.pop(),
+            },
+            _ => Self::LawMulti {
+                law,
+                sides: deduped,
+            },
+        }
+    }
+
     /// Returns the compact rule identifier of this justification.
     #[must_use]
     pub fn rule(&self) -> RewriteRule {
         match self {
-            Self::Law { law, .. } => RewriteRule::Law(*law),
+            Self::Law { law, .. } | Self::LawMulti { law, .. } => RewriteRule::Law(*law),
             Self::DomainFact { kind, .. } => RewriteRule::DomainFact(*kind),
             Self::Fusion(f) => RewriteRule::Fusion(f.builder),
         }
     }
 
-    /// Returns the embedded linear witness, if any.
+    /// Returns the law identifier and slice of linear side witnesses for `Law`
+    /// or `LawMulti` justifications, or `None` for non-law steps.
+    #[must_use]
+    pub fn law_parts(&self) -> Option<(AlgebraLawId, &[LinearWitness])> {
+        match self {
+            Self::Law { law, side } => Some((*law, side.as_slice())),
+            Self::LawMulti { law, sides } => Some((*law, sides.as_slice())),
+            Self::DomainFact { .. } | Self::Fusion(_) => None,
+        }
+    }
+
+    /// Returns all embedded linear witnesses carried by this justification.
+    #[must_use]
+    pub fn linear_witnesses(&self) -> &[LinearWitness] {
+        match self {
+            Self::Law { side, .. } => side.as_slice(),
+            Self::LawMulti { sides, .. } => sides.as_slice(),
+            Self::DomainFact { witness, .. } => std::slice::from_ref(witness),
+            Self::Fusion(_) => &[],
+        }
+    }
+
+    /// Returns the first embedded linear witness, if any.
     #[must_use]
     pub fn linear_witness(&self) -> Option<&LinearWitness> {
-        match self {
-            Self::Law { side, .. } => side.as_ref(),
-            Self::DomainFact { witness, .. } => Some(witness),
-            Self::Fusion(_) => None,
-        }
+        self.linear_witnesses().first()
     }
 }
 

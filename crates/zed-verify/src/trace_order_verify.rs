@@ -19,7 +19,8 @@ use crate::trace_order::{
     TraceOrderReport, WaveDelayWitness, check_version_rank_order,
 };
 use crate::trace_order_disjoint::{
-    collect_patch_bound_values, verify_and_index_disjoint, verify_disjoint_write_grounding,
+    RegionWriteKeys, index_region_keyed_writes, verify_and_index_disjoint,
+    verify_disjoint_write_grounding,
 };
 use crate::trace_order_scc::{verify_operand_rank_order, verify_recursive_scc_completeness};
 use crate::trace_order_stream::verify_all_stream_plans;
@@ -34,7 +35,7 @@ struct VerifiedCertIndices<'a> {
     gen_lags: FastHashMap<ValueId, GenLagWitness>,
     wave_delays: FastHashMap<ValueId, WaveDelayWitness>,
     term_sccs: FastHashMap<u32, &'a TerminationCert>,
-    patch_bound_vals: FastHashSet<ValueId>,
+    region_write_keys: RegionWriteKeys,
 }
 
 pub(crate) fn verify_trace_order_cert_impl(
@@ -62,7 +63,7 @@ pub(crate) fn verify_trace_order_cert_impl(
     let wave_delays = index_wave_delay_witnesses(module, &cert.wave_delay_witnesses)?;
     let term_sccs = index_termination_certs(&cert.termination_certs)?;
     verify_all_stream_plans(&module.stream_plans)?;
-    let patch_bound_vals = collect_patch_bound_values(module);
+    let region_write_keys = index_region_keyed_writes(module);
 
     let indices = VerifiedCertIndices {
         disjoint,
@@ -70,7 +71,7 @@ pub(crate) fn verify_trace_order_cert_impl(
         gen_lags,
         wave_delays,
         term_sccs,
-        patch_bound_vals,
+        region_write_keys,
     };
     let scan = verify_module_ddg_ranks(module, &indices)?;
     let (mut grade, scc_members) =
@@ -229,7 +230,7 @@ fn verify_rank_entry(
                 module,
                 entry.value,
                 witness,
-                &indices.patch_bound_vals,
+                &indices.region_write_keys,
             )?;
             counts.t2 += 1;
         }

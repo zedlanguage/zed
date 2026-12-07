@@ -145,11 +145,13 @@ fn build_validated_induction_subgoals(
         } => build_structural_subgoals(ctx, *var, base_val, step_expr),
         InductionHint::ParkFixpoint {
             state_var,
+            reach,
             bottom,
             step_expr,
-        } => build_reach_subgoals(ctx, *state_var, bottom, step_expr, None),
+        } => build_reach_subgoals(ctx, *state_var, *reach, bottom, step_expr, None),
         InductionHint::HoareLoop {
             state_var,
+            reach,
             init,
             guard,
             step_expr,
@@ -160,7 +162,7 @@ fn build_validated_induction_subgoals(
             } else {
                 guard.clone()
             };
-            build_reach_subgoals(ctx, *state_var, init, step_expr, Some(g))
+            build_reach_subgoals(ctx, *state_var, *reach, init, step_expr, Some(g))
         }
         InductionHint::Functional {
             var,
@@ -227,27 +229,34 @@ fn build_structural_subgoals(
 fn build_reach_subgoals(
     ctx: &IndCtx<'_>,
     state_var: SymId,
+    reach: SymId,
     init: &ProofExpr,
     step_expr: &ProofExpr,
     step_guard: Option<ProofExpr>,
 ) -> Option<(Vec<ProofExpr>, ProofExpr, Vec<ProofExpr>, ProofExpr)> {
-    if collect_vars(init).contains(&state_var) {
+    let reach_prem = ProofExpr::Call {
+        func: reach,
+        args: vec![ProofExpr::Var(state_var)],
+    };
+    if !ctx.premises.contains(&reach_prem) || collect_vars(init).contains(&state_var) {
         return None;
     }
     let (global, dep) = split_premises(ctx.premises, state_var);
+    let other_dep: Vec<ProofExpr> = dep.into_iter().filter(|p| *p != reach_prem).collect();
     let sb = single_subst(state_var, init.clone());
     let ss = single_subst(state_var, step_expr.clone());
     let mut sp = global;
+    sp.push(reach_prem);
     if let Some(g) = step_guard {
         sp.push(g);
     }
-    for p in &dep {
+    for p in &other_dep {
         sp.push(subst_expr(p, &ss));
     }
-    let ih = if dep.is_empty() || proves_all(ctx.binders, &sp, &dep, ctx.config) {
+    let ih = if other_dep.is_empty() || proves_all(ctx.binders, &sp, &other_dep, ctx.config) {
         ctx.goal.clone()
     } else {
-        combine_premises_goal(&dep, ctx.goal)
+        combine_premises_goal(&other_dep, ctx.goal)
     };
     sp.push(ih);
     Some((

@@ -244,6 +244,8 @@ pub enum InductionHint {
     ParkFixpoint {
         /// Loop state symbol.
         state_var: SymId,
+        /// Uninterpreted reachability predicate symbol; `reach(state_var)` must be a premise.
+        reach: SymId,
         /// Least element expression.
         bottom: ProofExpr,
         /// Monotone step expression in terms of `state_var`.
@@ -253,6 +255,8 @@ pub enum InductionHint {
     HoareLoop {
         /// Loop state symbol.
         state_var: SymId,
+        /// Uninterpreted reachability predicate symbol; `reach(state_var)` must be a premise.
+        reach: SymId,
         /// Loop initializer expression.
         init: ProofExpr,
         /// Loop guard expression (`while guard` or `until guard`).
@@ -285,6 +289,8 @@ pub struct DecisionClause {
 /// Ordered decision-list specification eligible for Rung 5 $O(n \log n)$ bypass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecisionListSpec {
+    /// Selection operator symbol matched against the obligation goal shape.
+    pub op: SymId,
     /// Ordered selection clauses.
     pub clauses: Vec<DecisionClause>,
     /// Claimed algebraic property over the decision list.

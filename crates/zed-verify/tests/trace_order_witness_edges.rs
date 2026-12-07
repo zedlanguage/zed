@@ -76,6 +76,16 @@ fn disjoint_write_bounds_patch_splice_and_call_grounding() -> TestRes {
         arr_f.clone(),
         s,
     )?;
+    let (_, k0) = b.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), s)?;
+    let (_, k1) = b.emit_const(body, ConstVal::Int(Int::one()), int_f.clone(), s)?;
+    let (_, v_arr1) = b.emit_prim(
+        body,
+        PrimOp::ArraySet,
+        &[v_arr, k0, ps[0]],
+        arr_f.clone(),
+        s,
+    )?;
+    let (_, v_arr2) = b.emit_prim(body, PrimOp::ArraySet, &[v_arr1, k1, ps[0]], arr_f, s)?;
     let (_, v_patch_post) =
         b.emit_prim(body, PrimOp::Add, &[ps[0], v_apply[0]], int_f.clone(), s)?;
     let (_, v_splice_post) =
@@ -141,47 +151,32 @@ fn disjoint_write_bounds_patch_splice_and_call_grounding() -> TestRes {
         &interner,
     ));
 
-    // 1. Valid `Apply` + `PatchPlan::post_version_edge` + `SplicePlan::post_version_edge` grounding.
-    let mut m_ok = base.clone();
-    m_ok.ddg_ranks = vec![
-        ValueDdgRank::new(
-            ps[0],
-            None,
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 0),
-        ),
-        ValueDdgRank::new(
-            v_apply[0],
-            None,
-            DdgEdgeRank::Tier2DisjointWrite { witness_id: 1 },
-            VersionRank::new(0, 1),
-        ),
-        ValueDdgRank::new(
-            v_patch_post,
-            Some(ps[0]),
-            DdgEdgeRank::Tier2DisjointWrite { witness_id: 2 },
-            VersionRank::new(0, 2),
-        ),
-        ValueDdgRank::new(
-            v_splice_post,
-            Some(v_patch_post),
-            DdgEdgeRank::Tier2DisjointWrite { witness_id: 3 },
-            VersionRank::new(0, 3),
-        ),
-    ];
+    // 1. Valid keyed-write grounding (`ArraySet` with distinct constant keys `[0, 1]`).
+    let t1 = |v, st| ValueDdgRank::new(v, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, st));
     let mk_dw = |witness_id, target_value, region| DisjointWriteWitness {
         witness_id,
         target_value,
         region,
         partition_keys: vec![0, 1],
     };
+    let mut m_ok = base.clone();
+    m_ok.ddg_ranks = vec![
+        t1(ps[0], 0),
+        t1(v_apply[0], 0),
+        t1(k0, 0),
+        t1(k1, 0),
+        t1(v_arr, 1),
+        t1(v_arr1, 2),
+        ValueDdgRank::new(
+            v_arr2,
+            Some(v_arr1),
+            DdgEdgeRank::Tier2DisjointWrite { witness_id: 1 },
+            VersionRank::new(0, 3),
+        ),
+    ];
     let c_ok = TraceOrderCert::new(
         alpha_hash_module(&m_ok, &interner)?,
-        vec![
-            mk_dw(1, v_apply[0], body),
-            mk_dw(2, v_patch_post, body),
-            mk_dw(3, v_splice_post, body),
-        ],
+        vec![mk_dw(1, v_arr2, body)],
         vec![],
         vec![],
     );
@@ -190,11 +185,11 @@ fn disjoint_write_bounds_patch_splice_and_call_grounding() -> TestRes {
         Grade::Proved
     );
 
-    // 2. Out-of-bounds `target_value`, mismatched `region`, and `RegionParam` rejection.
-    for bad_dw in [mk_dw(1, ValueId(999), body), mk_dw(1, v_apply[0], h_body)] {
+    // 2. Out-of-bounds `target_value` and mismatched `region` -> `InvalidDisjointWitness`.
+    for bad_dw in [mk_dw(1, ValueId(999), body), mk_dw(1, v_arr2, h_body)] {
         let mut m = base.clone();
         m.ddg_ranks = vec![ValueDdgRank::new(
-            v_apply[0],
+            v_arr2,
             None,
             DdgEdgeRank::Tier2DisjointWrite { witness_id: 1 },
             VersionRank::new(0, 1),
@@ -211,23 +206,26 @@ fn disjoint_write_bounds_patch_splice_and_call_grounding() -> TestRes {
         ));
     }
 
-    let mut m_param = base;
-    m_param.ddg_ranks = vec![ValueDdgRank::new(
-        ps[0],
-        None,
-        DdgEdgeRank::Tier2DisjointWrite { witness_id: 7 },
-        VersionRank::new(0, 0),
-    )];
-    let c_param = TraceOrderCert::new(
-        alpha_hash_module(&m_param, &interner)?,
-        vec![mk_dw(7, ps[0], body)],
-        vec![],
-        vec![],
-    );
-    assert!(matches!(
-        verify_trace_order_cert(&m_param, &c_param, &interner),
-        Err(TraceOrderError::UngroundedDisjointWrite { witness_id: 7, .. })
-    ));
+    // 3. `Apply`, `PatchPlan`, `SplicePlan`, and `RegionParam` MUST fail closed (`UngroundedDisjointWrite`).
+    for bad_val in [v_apply[0], v_patch_post, v_splice_post, ps[0]] {
+        let mut m = base.clone();
+        m.ddg_ranks = vec![ValueDdgRank::new(
+            bad_val,
+            None,
+            DdgEdgeRank::Tier2DisjointWrite { witness_id: 7 },
+            VersionRank::new(0, 0),
+        )];
+        let c = TraceOrderCert::new(
+            alpha_hash_module(&m, &interner)?,
+            vec![mk_dw(7, bad_val, body)],
+            vec![],
+            vec![],
+        );
+        assert!(matches!(
+            verify_trace_order_cert(&m, &c, &interner),
+            Err(TraceOrderError::UngroundedDisjointWrite { witness_id: 7, .. })
+        ));
+    }
     Ok(())
 }
 

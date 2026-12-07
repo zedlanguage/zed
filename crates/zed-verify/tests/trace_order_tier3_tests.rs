@@ -232,7 +232,30 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
     let (_, v_ten) = b.emit_const(body, ConstVal::Int(Int::from(10)), int_f.clone(), sp)?;
     let (theta_nid, v_loop, tvals) = emit_finite_for_theta(&mut b, body, v_zero, v_ten)?;
     let (_, v_add) = b.emit_prim(body, PrimOp::Add, &[v_zero, v_ten], int_f.clone(), sp)?;
-    let (_, v_sub) = b.emit_prim(body, PrimOp::ArrayMake, &[v_add, v_zero], any_f.clone(), sp)?;
+    let (_, v_k4) = b.emit_const(body, ConstVal::Int(Int::from(4)), int_f.clone(), sp)?;
+    let (_, v_k9) = b.emit_const(body, ConstVal::Int(Int::from(9)), int_f.clone(), sp)?;
+    let (_, v_m0) = b.emit_prim(body, PrimOp::MapMake, &[], any_f.clone(), sp)?;
+    let (_, v_m1) = b.emit_prim(
+        body,
+        PrimOp::MapSet,
+        &[v_m0, v_zero, v_add],
+        any_f.clone(),
+        sp,
+    )?;
+    let (_, v_m2) = b.emit_prim(
+        body,
+        PrimOp::MapSet,
+        &[v_m1, v_k4, v_add],
+        any_f.clone(),
+        sp,
+    )?;
+    let (_, v_sub) = b.emit_prim(
+        body,
+        PrimOp::MapSet,
+        &[v_m2, v_k9, v_add],
+        any_f.clone(),
+        sp,
+    )?;
     let (_, v_mul) = b.emit_prim(body, PrimOp::Mul, &[v_loop, v_ten], int_f.clone(), sp)?;
     let (_, v_flag) = b.emit_const(body, ConstVal::Bool(false), bool_f, sp)?;
 
@@ -289,84 +312,38 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
     let mut module = b.finish();
     module.frame_plans.push(valid_frame_plan(2, &interner)?);
     module.stream_plans.push(valid_scoped_stream_plan());
-    module.ddg_ranks = vec![
-        ValueDdgRank::new(
-            v_zero,
-            None,
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 0),
-        ),
-        ValueDdgRank::new(
-            v_ten,
-            Some(v_zero),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 1),
-        ),
-        ValueDdgRank::new(
-            v_t0,
-            Some(v_ten),
-            DdgEdgeRank::Tier2BranchInduced,
-            VersionRank::new(0, 2),
-        ),
-        ValueDdgRank::new(
-            v_add,
-            Some(v_ten),
-            DdgEdgeRank::Tier2VersionedRead { ver_epoch: 0 },
-            VersionRank::new(1, 0),
-        ),
-        ValueDdgRank::new(
-            v_sub,
-            Some(v_add),
-            DdgEdgeRank::Tier2DisjointWrite { witness_id: 7 },
-            VersionRank::new(1, 1),
-        ),
-        ValueDdgRank::new(
-            v_loop,
-            Some(v_sub),
-            DdgEdgeRank::Tier3GenLag {
-                min_lag: 1,
-                max_window: 2,
-            },
-            VersionRank::new(2, 0),
-        ),
-        ValueDdgRank::new(
-            v_mul,
-            Some(v_loop),
-            DdgEdgeRank::Tier3Hyperplane { schedule_id: 11 },
-            VersionRank::new(2, 1),
-        ),
-        ValueDdgRank::new(
-            v_rec[0],
-            Some(v_mul),
-            DdgEdgeRank::Tier3RecCall { scc_id: 42 },
-            VersionRank::new(2, 2),
-        ),
-        ValueDdgRank::new(
-            g_out[0],
-            Some(v_rec[0]),
-            DdgEdgeRank::Tier2BranchInduced,
-            VersionRank::new(2, 3),
-        ),
-        ValueDdgRank::new(
-            e_out[0],
-            Some(v_ten),
-            DdgEdgeRank::Tier2BranchInduced,
-            VersionRank::new(2, 4),
-        ),
-        ValueDdgRank::new(
-            v_fin,
-            Some(g_out[0]),
-            DdgEdgeRank::Tier3WaveDelay {
-                delta_scope: 0,
-                min_delay: 2,
-            },
-            VersionRank::new(3, 0),
-        ),
-    ];
     let (t1, br) = (DdgEdgeRank::Tier1Static, DdgEdgeRank::Tier2BranchInduced);
-    let extra = [
+    let vr = DdgEdgeRank::Tier2VersionedRead { ver_epoch: 0 };
+    let dw = DdgEdgeRank::Tier2DisjointWrite { witness_id: 7 };
+    let gl = DdgEdgeRank::Tier3GenLag {
+        min_lag: 1,
+        max_window: 2,
+    };
+    let hp = DdgEdgeRank::Tier3Hyperplane { schedule_id: 11 };
+    let rc = DdgEdgeRank::Tier3RecCall { scc_id: 42 };
+    let wd = DdgEdgeRank::Tier3WaveDelay {
+        delta_scope: 0,
+        min_delay: 2,
+    };
+    let ranks = [
+        (v_zero, None, t1, 0, 0),
+        (v_ten, Some(v_zero), t1, 0, 1),
+        (v_t0, Some(v_ten), br, 0, 2),
+        (v_add, Some(v_ten), vr, 1, 0),
+        (v_sub, Some(v_m2), dw, 1, 3),
+        (v_loop, Some(v_sub), gl, 2, 0),
+        (v_mul, Some(v_loop), hp, 2, 1),
+        (v_rec[0], Some(v_mul), rc, 2, 2),
+        (g_out[0], Some(v_rec[0]), br, 2, 3),
+        (e_out[0], Some(v_ten), br, 2, 4),
+        (v_fin, Some(g_out[0]), wd, 3, 0),
         (p[0], None, t1, 0, 0),
         (v_flag, None, t1, 0, 1),
+        (v_k4, None, t1, 0, 1),
+        (v_k9, None, t1, 0, 1),
+        (v_m0, None, t1, 0, 1),
+        (v_m1, Some(v_add), t1, 1, 1),
+        (v_m2, Some(v_m1), t1, 1, 2),
         (tvals[0], Some(v_zero), t1, 1, 2),
         (tvals[1], Some(v_ten), t1, 1, 3),
         (tvals[2], None, t1, 1, 4),
@@ -377,7 +354,7 @@ fn build_full_tier_fixture(fuel_bounded: bool) -> Result<FullTierFixture, Box<dy
         (eb_c, None, br, 1, 9),
         (eh_c, None, br, 1, 10),
     ];
-    for (v, s, e, ep, st) in extra {
+    for (v, s, e, ep, st) in ranks {
         module
             .ddg_ranks
             .push(ValueDdgRank::new(v, s, e, VersionRank::new(ep, st)));

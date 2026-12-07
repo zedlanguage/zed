@@ -204,11 +204,23 @@ impl CombinedStepAcc {
             .get_or_insert_with(|| IncrementalReplayState::new(base, step_before_hash, interner))
     }
 
-    fn materialize_for_fusion<'a>(&'a mut self, before: &'a ZirModule) -> &'a ZirModule {
+    fn materialize_for_fusion<'a>(
+        &'a mut self,
+        before: &'a ZirModule,
+        expected_before: ContentAddress,
+        step_idx: usize,
+        interner: &Interner,
+    ) -> Result<&'a ZirModule, CombinedReplayError> {
         if let Some(mut inc) = self.inc.take() {
-            self.current = Some(inc.materialize_compacted());
+            let mat = inc
+                .finish_and_materialize(expected_before, step_idx, interner)
+                .map_err(|source| CombinedReplayError::Law {
+                    step: step_idx.saturating_sub(1),
+                    source,
+                })?;
+            self.current = Some(mat);
         }
-        self.current.as_ref().unwrap_or(before)
+        Ok(self.current.as_ref().unwrap_or(before))
     }
 }
 
@@ -228,7 +240,7 @@ fn replay_combined_step(
     acc: &mut CombinedStepAcc,
 ) -> Result<(), CombinedReplayError> {
     match &step.justification {
-        StepJustification::Law { .. } => {
+        StepJustification::Law { .. } | StepJustification::LawMulti { .. } => {
             let inc = acc.ensure_incremental(before, step.before, interner);
             inc.apply_law_step(step, step_idx, interner, &ctx.law)
                 .map_err(|source| CombinedReplayError::Law {
@@ -250,7 +262,8 @@ fn replay_combined_step(
         }
         StepJustification::Fusion(fusion) if is_last => {
             let check_before_rc = !acc.cur_rc_audited;
-            let state_before = acc.materialize_for_fusion(before);
+            let state_before =
+                acc.materialize_for_fusion(before, step.before, step_idx, interner)?;
             let rep = verify_single_fusion_final(
                 state_before,
                 after,
@@ -271,7 +284,8 @@ fn replay_combined_step(
         }
         StepJustification::Fusion(fusion) => {
             let check_before_rc = !acc.cur_rc_audited;
-            let state_before = acc.materialize_for_fusion(before);
+            let state_before =
+                acc.materialize_for_fusion(before, step.before, step_idx, interner)?;
             let (next, rep) = replay_single_fusion_intermediate(
                 state_before,
                 step,
@@ -356,6 +370,13 @@ pub fn verify_combined_cert(
             &mut acc,
         )?;
     }
+    if let Some(inc) = acc.inc.as_mut() {
+        inc.finish(cert.final_addr, cert.steps.len(), interner)
+            .map_err(|source| CombinedReplayError::Law {
+                step: last_idx,
+                source,
+            })?;
+    }
     if !acc.cur_rc_audited {
         check_rc_balance_only(after, true).map_err(CombinedReplayError::RcOrSignature)?;
     }
@@ -383,7 +404,7 @@ fn replay_trace_step(
     }
     check_unique_aliases_only(next_state).map_err(CombinedReplayError::RcOrSignature)?;
     match &step.justification {
-        StepJustification::Law { .. } => {
+        StepJustification::Law { .. } | StepJustification::LawMulti { .. } => {
             let _ =
                 replay_step_inner(prev, step, step_idx, interner, &ctx.law).map_err(|source| {
                     CombinedReplayError::Law {

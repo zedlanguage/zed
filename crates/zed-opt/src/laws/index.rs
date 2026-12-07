@@ -1,8 +1,9 @@
 //! `O(V + E)` RVSDG analysis index and rewrite batch accumulator.
 
 use zed_ds::Id;
+use zed_hash::FxHashSet;
 use zed_span::Span;
-use zed_verify::{AlgebraLawId, LinearWitness};
+use zed_verify::{AlgebraLawId, LinearProblem, LinearWitness};
 use zed_zir::{
     AliasClass, ApplyTarget, ConstId, ConstVal, EdgeFact, IdSpan, Node, NodeId, NodeKind,
     NodeRemapInfo, PrimOp, Region, RegionId, RegionKind, ValueDef, ValueId, ValueKeyPath,
@@ -154,8 +155,8 @@ pub(crate) struct RewriteBatch {
     pub(crate) insert_before: Vec<(RegionId, NodeId, NodeId)>,
     pub(crate) matched: Vec<u32>,
     pub(crate) witnesses: Vec<LawWitness>,
-    pub(crate) side_witness: Option<LinearWitness>,
-    pub(crate) deferred_linear: bool,
+    pub(crate) side_witnesses: Vec<LinearWitness>,
+    pub(crate) side_seen: FxHashSet<LinearProblem>,
     pub(crate) remaining_budget: usize,
     pub(crate) budget_hit: bool,
     pub(crate) orig_node_count: usize,
@@ -169,26 +170,17 @@ impl RewriteBatch {
             insert_before: Vec::new(),
             matched: Vec::new(),
             witnesses: Vec::new(),
-            side_witness: None,
-            deferred_linear: false,
+            side_witnesses: Vec::new(),
+            side_seen: FxHashSet::default(),
             remaining_budget,
             budget_hit: false,
             orig_node_count: module.nodes.len(),
         }
     }
 
-    /// Returns `true` iff `lw` agrees with this batch's single step-level linear
-    /// witness (setting `deferred_linear` when a distinct obligation must be
-    /// emitted as a separate step so every step obligation is 100% discharged).
-    pub(crate) fn can_accept_linear(&mut self, lw: &LinearWitness) -> bool {
-        match &self.side_witness {
-            None => true,
-            Some(existing) if existing.problem == lw.problem => true,
-            Some(_) => {
-                self.deferred_linear = true;
-                false
-            }
-        }
+    /// Accepts any linear witness; distinct obligations are batched into `LawMulti`.
+    pub(crate) fn can_accept_linear(&mut self, _lw: &LinearWitness) -> bool {
+        true
     }
 
     pub(crate) const fn has_budget(&self) -> bool {
@@ -252,10 +244,10 @@ impl RewriteBatch {
         if nid.index() < self.orig_node_count {
             self.matched.push(nid.0);
         }
-        if self.side_witness.is_none()
-            && let Some(ref lw) = linear
+        if let Some(ref lw) = linear
+            && self.side_seen.insert(lw.problem.clone())
         {
-            self.side_witness = Some(lw.clone());
+            self.side_witnesses.push(lw.clone());
         }
         self.witnesses.push(LawWitness {
             law,

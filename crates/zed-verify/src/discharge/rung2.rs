@@ -284,7 +284,19 @@ fn try_poly_and_bilinear(ctx: &Rung2Ctx<'_>) -> Option<RungOutcome> {
             if is_const_nonneg(&goal_nonneg) {
                 return Some(proved_r2("poly_const_ineq", ctx.eff_premises, ctx.eff_goal));
             }
-            let nonneg_prems = collect_nonneg_premises(ctx.eff_premises, bound);
+            let nonneg_prems = match collect_nonneg_premises(ctx.eff_premises, bound) {
+                Ok(p) => p,
+                Err(predicted_work) => {
+                    return Some(RungOutcome::Refused(StructuralRefusal {
+                        rung: RungId::Rung2,
+                        class: RefusalClass::ExpansionWorkExceeded {
+                            predicted_work,
+                            limit: bound,
+                        },
+                        detail: "pairwise premise sums exceed expansion work bound W".to_owned(),
+                    }));
+                }
+            };
             if check_bilinear_discharge(&nonneg_prems, &goal_nonneg, bound) {
                 return Some(proved_r2(
                     "bilinear_premise",

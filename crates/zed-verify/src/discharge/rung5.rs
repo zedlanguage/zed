@@ -3,13 +3,14 @@
 
 #![forbid(unsafe_code)]
 
+use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::SymId;
 
 use crate::discharge::expr_util::RungOutcome;
 use crate::discharge::lattice::ObligationGrade;
 use crate::discharge::rung4_5::{discharge_subgoal, negate_cond, rung_cert};
 use crate::discharge::types::{
-    CounterexampleWitness, DecisionListClaim, DecisionListSpec, DischargeConfig, ObligationBinder,
+    DecisionClause, DecisionListClaim, DecisionListSpec, DischargeConfig, ObligationBinder,
     RefusalClass, RewriteLawSpec, RungId, StructuralRefusal,
 };
 use crate::proof_kernel::{BinOp, ProofExpr, UnOp, expr_digest};
@@ -87,6 +88,9 @@ pub(super) fn run_rung5(
 /// Decides associativity, commutativity, idempotence, and identity on an ordered
 /// decision list in `O(n log n)` by sorting clauses by `(key_rank, outcome)`.
 fn decide_ordered_decision_list(dl: &DecisionListSpec, goal: &ProofExpr) -> RungOutcome {
+    if !goal_matches_claim(goal, dl.op, dl.claim) {
+        return RungOutcome::Open;
+    }
     let mut sorted = dl.clauses.clone();
     sorted.sort_unstable_by_key(|c| (c.key_rank, c.outcome.raw()));
 
@@ -109,17 +113,131 @@ fn decide_ordered_decision_list(dl: &DecisionListSpec, goal: &ProofExpr) -> Rung
     if ok {
         RungOutcome::Proved {
             grade: ObligationGrade::Proved {
-                cert_digest: rung_cert("rung5_decision_list", goal, goal),
+                cert_digest: decision_list_cert_digest(dl.op, dl.claim, &sorted, goal),
             },
             witness: None,
         }
     } else {
-        RungOutcome::Refuted(CounterexampleWitness {
-            rung: RungId::Rung5,
-            bindings: Vec::new(),
-            shrink_steps: 0,
-            detail: "ordered decision-list tie conflict or identity violation".to_owned(),
-        })
+        RungOutcome::Open
+    }
+}
+
+fn decision_list_cert_digest(
+    op: SymId,
+    claim: DecisionListClaim,
+    sorted: &[DecisionClause],
+    goal: &ProofExpr,
+) -> Digest {
+    let mut h = Hasher::new(Domain::Cert);
+    h.write_str("zed.verify.discharge.rung5_decision_list.v2");
+    h.write_u32(op.raw());
+    match claim {
+        DecisionListClaim::Associative => h.write_u8(0),
+        DecisionListClaim::Commutative => h.write_u8(1),
+        DecisionListClaim::Idempotent => h.write_u8(2),
+        DecisionListClaim::Identity { identity_rank } => {
+            h.write_u8(3);
+            h.write_u64(identity_rank.cast_unsigned());
+        }
+    }
+    h.write_u64(sorted.len() as u64);
+    for c in sorted {
+        h.write_u64(c.key_rank.cast_unsigned());
+        h.write_u32(c.outcome.raw());
+    }
+    h.write_digest(expr_digest(goal));
+    h.finish()
+}
+
+fn as_bin_op_call(expr: &ProofExpr, op: SymId) -> Option<(&ProofExpr, &ProofExpr)> {
+    match expr {
+        ProofExpr::Call { func, args } if *func == op && args.len() == 2 => {
+            Some((&args[0], &args[1]))
+        }
+        _ => None,
+    }
+}
+
+fn match_identity_eq(expr: &ProofExpr, op: SymId) -> Option<(ProofExpr, SymId)> {
+    let (lhs, rhs) = as_eq(expr)?;
+    let (a, b) = as_bin_op_call(lhs, op)?;
+    let ProofExpr::Var(rv) = rhs else {
+        return None;
+    };
+    if matches!(b, ProofExpr::Var(bv) if bv == rv) && matches!(a, ProofExpr::Val(_)) {
+        return Some((a.clone(), *rv));
+    }
+    if matches!(a, ProofExpr::Var(av) if av == rv) && matches!(b, ProofExpr::Val(_)) {
+        return Some((b.clone(), *rv));
+    }
+    None
+}
+
+fn as_eq(expr: &ProofExpr) -> Option<(&ProofExpr, &ProofExpr)> {
+    match expr {
+        ProofExpr::Binary {
+            op: BinOp::Eq,
+            lhs,
+            rhs,
+        } => Some((lhs, rhs)),
+        _ => None,
+    }
+}
+
+fn goal_matches_claim(goal: &ProofExpr, op: SymId, claim: DecisionListClaim) -> bool {
+    match claim {
+        DecisionListClaim::Associative => {
+            let Some((lhs, rhs)) = as_eq(goal) else {
+                return false;
+            };
+            let (Some((l0, l1)), Some((r0, r1))) =
+                (as_bin_op_call(lhs, op), as_bin_op_call(rhs, op))
+            else {
+                return false;
+            };
+            let check = |ab: &ProofExpr, c: &ProofExpr, a: &ProofExpr, bc: &ProofExpr| -> bool {
+                matches!(
+                    (as_bin_op_call(ab, op), as_bin_op_call(bc, op), a, c),
+                    (
+                        Some((ProofExpr::Var(a1), ProofExpr::Var(b1))),
+                        Some((ProofExpr::Var(b2), ProofExpr::Var(c2))),
+                        ProofExpr::Var(a2),
+                        ProofExpr::Var(c1),
+                    ) if a1 == a2 && b1 == b2 && c1 == c2 && a1 != b1 && b1 != c1 && a1 != c1
+                )
+            };
+            check(l0, l1, r0, r1) || check(r0, r1, l0, l1)
+        }
+        DecisionListClaim::Commutative => as_eq(goal).is_some_and(|(lhs, rhs)| {
+            matches!(
+                (as_bin_op_call(lhs, op), as_bin_op_call(rhs, op)),
+                (
+                    Some((ProofExpr::Var(a1), ProofExpr::Var(b1))),
+                    Some((ProofExpr::Var(b2), ProofExpr::Var(a2))),
+                ) if a1 == a2 && b1 == b2 && a1 != b1
+            )
+        }),
+        DecisionListClaim::Idempotent => as_eq(goal).is_some_and(|(lhs, rhs)| {
+            let is_idem = |call: &ProofExpr, v: &ProofExpr| {
+                matches!(
+                    (as_bin_op_call(call, op), v),
+                    (Some((ProofExpr::Var(a), ProofExpr::Var(b))), ProofExpr::Var(c))
+                        if a == b && b == c
+                )
+            };
+            is_idem(lhs, rhs) || is_idem(rhs, lhs)
+        }),
+        DecisionListClaim::Identity { .. } => match goal {
+            ProofExpr::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+            } => matches!(
+                (match_identity_eq(lhs, op), match_identity_eq(rhs, op)),
+                (Some((e1, v1)), Some((e2, v2))) if e1 == e2 && v1 == v2
+            ),
+            _ => match_identity_eq(goal, op).is_some(),
+        },
     }
 }
 

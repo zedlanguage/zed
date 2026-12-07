@@ -281,3 +281,67 @@ fn cov_verify_groups_a2_b1_b2_with_bfs_compact_ids() -> Res {
     }
     Ok(())
 }
+
+#[test]
+fn deferred_child_impure_emit_flips_enclosing_gamma_pure_false() -> Res {
+    use super::incremental::IncrementalReplayState;
+    use super::index::{EmitSite, ReplayBatch};
+    use zed_ds::Id;
+    use zed_hash::Digest;
+    use zed_zir::{ApplyTarget, NodeKind};
+
+    let mut int = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (id_f, id_r, id_p) =
+        b.begin_function(int.intern("id"), &[ParamSpec::new(f_int())], false, sp())?;
+    b.set_region_results(id_r, &[id_p[0]])?;
+    let (fid, root, ps) = b.begin_function(
+        int.intern("main"),
+        &[ParamSpec::new(f_bool()), ParamSpec::new(f_int())],
+        true,
+        sp(),
+    )?;
+    b.set_entry(fid);
+    let (_, call_out) =
+        b.emit_apply(root, ApplyTarget::Direct(id_f), &[ps[1]], &[f_int()], sp())?;
+    let ((b0, _), (b1, _)) = (
+        b.create_region(RegionKind::GammaBranch, &[])?,
+        b.create_region(RegionKind::GammaBranch, &[])?,
+    );
+    let (gamma_n, _) = b.emit_gamma(root, ps[0], &[], &[b0, b1], &[f_int()], sp())?;
+    let (_, c0) = b.emit_const(b0, ConstVal::Int(Int::from(2)), f_int(), sp())?;
+    let (c1_n, c1) = b.emit_const(b0, ConstVal::Int(Int::from(3)), f_int(), sp())?;
+    b.set_region_results(b0, &[c1])?;
+    let (_, r1) = b.emit_const(b1, ConstVal::Int(Int::from(5)), f_int(), sp())?;
+    b.set_region_results(b1, &[r1])?;
+    b.set_region_results(root, &call_out)?;
+    let before = b.finish();
+    let mut st = IncrementalReplayState::new(&before, alpha_hash_module(&before, &int)?, &int);
+    assert!(st.idx.purity.node_pure[gamma_n.index()]);
+    let mut batch = ReplayBatch::new(&st.module, vec![c1_n.0], vec![c1_n], vec![0]);
+    batch.emit_node(
+        &mut st.module,
+        EmitSite::before(b0, c1_n, sp()),
+        NodeKind::Prim(PrimOp::Pow),
+        &[c0, c0],
+        &[f_int()],
+    );
+    st.commit_batch(batch, AlgebraLawId::DeadPruning, 0, &int)?;
+    assert_eq!((st.tier3_commits, st.digest_deferred), (0, true));
+    assert!(!st.idx.purity.region_pure_total[b0.index()]);
+    assert!(!st.idx.purity.node_pure[gamma_n.index()]);
+    let prune = RewriteStep {
+        before: Digest::ZERO,
+        after: Digest::ZERO,
+        matched: vec![gamma_n.0],
+        justification: StepJustification::Law {
+            law: AlgebraLawId::DeadPruning,
+            side: None,
+        },
+    };
+    assert!(
+        st.apply_law_step(&prune, 1, &int, &LawReplayContext::default())
+            .is_err()
+    );
+    Ok(())
+}

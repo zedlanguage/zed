@@ -962,12 +962,10 @@ fn jit_parity_load_param_and_combined_optimize_module() -> TestResult {
     validate_verify_cert(&opt.cert)?;
     assert!(opt.law_stats.rewrites_applied >= 1);
     assert!(opt.fuse_stats.fusions_applied >= 1);
-    assert!(
-        opt.cert
-            .steps
-            .iter()
-            .any(|s| matches!(s.justification, StepJustification::Law { .. }))
-    );
+    assert!(opt.cert.steps.iter().any(|s| matches!(
+        s.justification,
+        StepJustification::Law { .. } | StepJustification::LawMulti { .. }
+    )));
     assert!(
         opt.cert
             .steps

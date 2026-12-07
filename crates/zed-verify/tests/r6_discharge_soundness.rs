@@ -219,11 +219,13 @@ fn p0_2_rung4_induction_parametric_bmc_rung3_rung5_and_rung7_soundness() -> Test
         },
         InductionHint::ParkFixpoint {
             state_var: n,
+            reach: f,
             bottom: lit(0),
             step_expr: add(v(n), lit(1)),
         },
         InductionHint::HoareLoop {
             state_var: n,
+            reach: f,
             init: lit(0),
             guard: lt(v(n), lit(10)),
             step_expr: add(v(n), lit(1)),
@@ -351,13 +353,14 @@ fn p0_2_rung4_induction_parametric_bmc_rung3_rung5_and_rung7_soundness() -> Test
         Some(&RefusalClass::CyclicRewriteSystem)
     );
 
-    // P0-2C: Rung 5 `Identity { identity_rank: 2 }` with clause rank == 2 is REFUTED (tie conflict)!
+    // P0-2C / PB21-P0-2: Rung 5 `Identity { identity_rank: 2 }` with clause rank == 2 stays Open (never Proved or witness-free Refuted)!
     let mut dl_id_tie = DischargeRequest::soundness(
         "p0_2c_dl_id_tie",
         vec![ib(x)],
-        ProofExpr::call(g, vec![v(x)]),
+        ProofExpr::eq(ProofExpr::call(g, vec![lit(0), v(x)]), v(x)),
     );
     dl_id_tie.decision_list = Some(DecisionListSpec {
+        op: g,
         clauses: vec![
             DecisionClause {
                 key_rank: 1,
@@ -370,7 +373,8 @@ fn p0_2_rung4_induction_parametric_bmc_rung3_rung5_and_rung7_soundness() -> Test
         ],
         claim: DecisionListClaim::Identity { identity_rank: 2 },
     });
-    assert!(discharge_obligation(&dl_id_tie, &cfg).is_refuted());
+    let v_id_tie = discharge_obligation(&dl_id_tie, &cfg);
+    assert!(!v_id_tie.is_proved() && !v_id_tie.is_refuted());
 
     // P0-2C: Rung 7 empty finite domains do NOT fabricate bogus values or falsely refute!
     let no_r1 = DischargeConfig {

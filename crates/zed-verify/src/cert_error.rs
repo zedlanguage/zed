@@ -117,4 +117,11 @@ pub enum CertError {
         #[source]
         source: FarkasError,
     },
+    /// Step `step` carries non-canonical multi-side linear witnesses (fewer than
+    /// 2 entries or not strictly ascending by witness digest).
+    #[error("step {step} multi-side law witnesses are not canonical")]
+    NonCanonicalLawSides {
+        /// Step index.
+        step: usize,
+    },
 }

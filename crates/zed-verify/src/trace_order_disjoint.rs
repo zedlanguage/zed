@@ -3,36 +3,63 @@
 //! Tier-2 value- and region-bound [`DisjointWriteWitness`] grounding checks
 //! for [`crate::trace_order::verify_trace_order_cert`].
 
-use zed_hash::{FastHashMap, FastHashSet};
-use zed_zir::{DynamicPatchSpec, NodeKind, PrimOp, ValueId, ValueOrigin, ZirModule};
+use zed_hash::FastHashMap;
+use zed_zir::{ConstVal, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
 use crate::trace_order::{DisjointWriteWitness, TraceOrderError};
 
-/// Collects SSA value handles explicitly referenced by dynamic `PatchPlan` / `SplicePlan`
-/// specifications in `module`.
-pub(crate) fn collect_patch_bound_values(module: &ZirModule) -> FastHashSet<ValueId> {
-    let mut set = FastHashSet::default();
-    let specs = module
-        .patch_plans
-        .iter()
-        .filter_map(|p| p.dynamic_delta.as_ref())
-        .chain(
-            module
-                .splice_plans
-                .iter()
-                .filter_map(|sp| sp.inner.dynamic_delta.as_ref()),
-        );
-    for spec in specs {
-        record_dynamic_patch_spec(spec, &mut set);
+/// Per-region sorted constant write keys extracted directly from the ZIR module,
+/// or a fail-closed rejection reason when a region contains non-constant,
+/// unsupported, or colliding keyed writes.
+pub(crate) type RegionWriteKeys = FastHashMap<RegionId, Result<Vec<u64>, &'static str>>;
+
+/// Builds the module-wide keyed-write index in a single `O(|nodes|)` pass.
+pub(crate) fn index_region_keyed_writes(module: &ZirModule) -> RegionWriteKeys {
+    let mut map: RegionWriteKeys = FastHashMap::default();
+    for (nid, node) in module.nodes.iter_enumerated() {
+        let NodeKind::Prim(op) = node.kind else {
+            continue;
+        };
+        if op == PrimOp::WriteHoleSlot {
+            map.insert(node.region, Err("unsupported keyed write"));
+            continue;
+        }
+        if !is_keyed_write_prim(op) {
+            continue;
+        }
+        let key_opt = module
+            .node_inputs(nid)
+            .and_then(|ins| ins.get(1).copied())
+            .and_then(|kv| resolve_const_u64(module, kv));
+        let entry = map.entry(node.region).or_insert_with(|| Ok(Vec::new()));
+        match (entry, key_opt) {
+            (Ok(keys), Some(k)) => keys.push(k),
+            (e @ Ok(_), None) => *e = Err("non-constant write key"),
+            (Err(_), _) => {}
+        }
     }
-    set
+    for val in map.values_mut() {
+        if let Ok(keys) = val {
+            keys.sort_unstable();
+            if keys.windows(2).any(|w| w[0] == w[1]) {
+                *val = Err("write keys in region are not pairwise distinct");
+            }
+        }
+    }
+    map
 }
 
-fn record_dynamic_patch_spec(spec: &DynamicPatchSpec, set: &mut FastHashSet<ValueId>) {
-    set.insert(spec.delta_src);
-    if let Some(post) = spec.post_version_edge {
-        set.insert(post);
-    }
+fn resolve_const_u64(module: &ZirModule, vid: ValueId) -> Option<u64> {
+    let ValueOrigin::NodeOutput { node, .. } = module.values.get(vid)?.origin else {
+        return None;
+    };
+    let NodeKind::Const(cid) = module.nodes.get(node)?.kind else {
+        return None;
+    };
+    let ConstVal::Int(ref i) = *module.consts.get(cid)? else {
+        return None;
+    };
+    u64::try_from(i.to_i128()?).ok()
 }
 
 /// Validates and indexes [`DisjointWriteWitness`] records by unique `witness_id`.
@@ -78,13 +105,14 @@ pub(crate) fn verify_and_index_disjoint<'a>(
     Ok(map)
 }
 
-/// Validates that `value` is bound to `witness` AND originates from a structured
-/// collection/record/loop/patch write (never a bare `Const` or scalar arithmetic op).
+/// Validates that `value` matches `witness.target_value`, originates directly
+/// from a keyed collection write primitive, AND that the region's actual keyed
+/// writes use pairwise distinct constant keys equal to `witness.partition_keys`.
 pub(crate) fn verify_disjoint_write_grounding(
     module: &ZirModule,
     value: ValueId,
     witness: &DisjointWriteWitness,
-    patch_bound_vals: &FastHashSet<ValueId>,
+    region_write_keys: &RegionWriteKeys,
 ) -> Result<(), TraceOrderError> {
     if witness.target_value != value {
         return Err(TraceOrderError::UngroundedDisjointWrite {
@@ -93,55 +121,58 @@ pub(crate) fn verify_disjoint_write_grounding(
             detail: "witness target_value does not match annotated SSA value",
         });
     }
-    if patch_bound_vals.contains(&value) || is_structured_write_value(module, value) {
-        return Ok(());
+    let Some(reg_entry) = region_write_keys.get(&witness.region) else {
+        return Err(TraceOrderError::UngroundedDisjointWrite {
+            value,
+            witness_id: witness.witness_id,
+            detail: "region has no keyed writes",
+        });
+    };
+    if !is_keyed_write_value(module, value) {
+        return Err(TraceOrderError::UngroundedDisjointWrite {
+            value,
+            witness_id: witness.witness_id,
+            detail: "value does not originate from a keyed collection write primitive",
+        });
     }
-    Err(TraceOrderError::UngroundedDisjointWrite {
-        value,
-        witness_id: witness.witness_id,
-        detail: "value does not originate from a collection/loop/patch write construct",
-    })
+    let keys = match reg_entry {
+        Ok(ks) => ks,
+        Err(detail) => {
+            return Err(TraceOrderError::UngroundedDisjointWrite {
+                value,
+                witness_id: witness.witness_id,
+                detail,
+            });
+        }
+    };
+    if keys.as_slice() != witness.partition_keys.as_slice() {
+        return Err(TraceOrderError::UngroundedDisjointWrite {
+            value,
+            witness_id: witness.witness_id,
+            detail: "partition_keys do not equal the region's write keys",
+        });
+    }
+    Ok(())
 }
 
-fn is_structured_write_value(module: &ZirModule, value: ValueId) -> bool {
+fn is_keyed_write_value(module: &ZirModule, value: ValueId) -> bool {
     let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(value).map(|v| v.origin)
     else {
         return false;
     };
-    module.nodes.get(node).is_some_and(|n| match n.kind {
-        NodeKind::Theta { .. } | NodeKind::Apply { .. } | NodeKind::PortCall { .. } => true,
-        NodeKind::Prim(op) => is_collection_write_prim(op),
-        _ => false,
-    })
+    module
+        .nodes
+        .get(node)
+        .is_some_and(|n| matches!(n.kind, NodeKind::Prim(op) if is_keyed_write_prim(op)))
 }
 
-const fn is_collection_write_prim(op: PrimOp) -> bool {
+const fn is_keyed_write_prim(op: PrimOp) -> bool {
     matches!(
         op,
-        PrimOp::TupleMake
-            | PrimOp::ArrayMake
-            | PrimOp::ArrayPush
-            | PrimOp::ArraySet
-            | PrimOp::ArrayConcat
-            | PrimOp::RecordMake
-            | PrimOp::RecordWith(_)
-            | PrimOp::MapMake
+        PrimOp::ArraySet
             | PrimOp::MapSet
             | PrimOp::MapRemove
-            | PrimOp::SetMake
             | PrimOp::SetInsert
             | PrimOp::SetRemove
-            | PrimOp::SetUnion
-            | PrimOp::SetInter
-            | PrimOp::SetDiff
-            | PrimOp::SeqMake
-            | PrimOp::SeqConcat
-            | PrimOp::Reindex
-            | PrimOp::Group
-            | PrimOp::Discard
-            | PrimOp::MapInverse
-            | PrimOp::Join3
-            | PrimOp::JoinNWay
-            | PrimOp::WriteHoleSlot
     )
 }

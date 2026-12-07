@@ -378,8 +378,10 @@ fn discharge_rung3_rung4_rung5_rung6_and_rung7_shrink_coverage() -> TestRes {
         ProofExpr::binary(BinOp::And, ge(v(n), lit(0)), ge(v(n), lit(1))),
     ] {
         let mut h = DischargeRequest::soundness("r4_until", vec![ib(n)], ge(v(n), lit(0)));
+        h.premises = vec![ProofExpr::call(f, vec![v(n)])];
         h.induction_hint = Some(InductionHint::HoareLoop {
             state_var: n,
+            reach: f,
             init: lit(0),
             guard,
             step_expr: add(v(n), lit(1)),
@@ -397,10 +399,13 @@ fn discharge_rung3_rung4_rung5_rung6_and_rung7_shrink_coverage() -> TestRes {
     });
     assert!(discharge_obligation(&struct_1_plus, &cfg).is_proved());
 
+    let reach = interner.intern("reach");
     let mut park_bad_init =
         DischargeRequest::soundness("r4_park_bad", vec![ib(n)], ProofExpr::call(f, vec![v(n)]));
+    park_bad_init.premises = vec![ProofExpr::call(reach, vec![v(n)])];
     park_bad_init.induction_hint = Some(InductionHint::ParkFixpoint {
         state_var: n,
+        reach,
         bottom: v(n),
         step_expr: add(v(n), lit(1)),
     });

@@ -75,6 +75,12 @@ impl DischargeVerdict {
         if self.refutation.is_some() || matches!(self.rung8_verified, Some(Err(_))) {
             return TierAction::Reject;
         }
+        if matches!(
+            category,
+            ObligationCategory::Refuted | ObligationCategory::Hole
+        ) {
+            return TierAction::Reject;
+        }
         if let Some(waiver) = &self.waiver {
             if waiver.kind == WaiverKind::ForeignGranted {
                 return TierAction::Note;

@@ -233,5 +233,13 @@ fn write_step(w: &mut Writer, step: &RewriteStep) {
             w.tag(2);
             write_fusion(w, fusion);
         }
+        StepJustification::LawMulti { law, sides } => {
+            w.tag(3);
+            w.tag(law.number());
+            w.count(sides.len());
+            for linear in sides {
+                write_linear(w, linear);
+            }
+        }
     }
 }

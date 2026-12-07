@@ -1396,6 +1396,21 @@ theorem call_graph_well_founded (sccOrder innerRank : List Nat) :
       (callPairRank sccOrder innerRank v).lt (callPairRank sccOrder innerRank u)) :=
   InvImage.wf (callPairRank sccOrder innerRank) versionRank_lt_wf
 
+/-- Tier-2 grounded disjoint-write observation pairing claimed `partitionKeys`
+    against the module region's sorted constant write keys `regionWriteKeys`. -/
+structure DisjointWriteEntry where
+  partitionKeys   : List Nat
+  regionWriteKeys : List Nat
+  deriving DecidableEq, Repr
+
+/-- Executable grounded disjoint-write verifier matching `trace_order_disjoint.rs`:
+    both `partitionKeys` and `regionWriteKeys` must be strictly ascending (`len >= 2`)
+    and equal, rejecting colliding or mismatched region writes fail-closed. -/
+def verifyGroundedDisjointWrite (dw : DisjointWriteEntry) : Bool :=
+  verifyDisjointKeys dw.partitionKeys &&
+  verifyDisjointKeys dw.regionWriteKeys &&
+  decide (dw.partitionKeys = dw.regionWriteKeys)
+
 /-- Unified tiny-TCB certificate model spanning DDG Tiers 1, 2, and 3, synchronized
     1-to-1 with `crates/zed-verify/src/trace_order*.rs`.
     `moduleCallEdges` spans the unified `FuncId ∪ Lambda` call graph (direct calls,
@@ -1409,7 +1424,7 @@ structure TraceOrderCertModel where
   rankEdges             : List RankedDdgEdge
   operandEdges          : List RankedDdgEdge
   versionedReads        : List VersionedReadObs
-  disjointSets          : List (List Nat)
+  disjointSets          : List DisjointWriteEntry
   hyperplanes           : List HyperplaneSchedule
   recSccs               : List RecSccCert
   callSccOrder          : List Nat
@@ -1423,7 +1438,7 @@ def verifyTraceOrderCert (m : TraceOrderCertModel) : Bool :=
   (decide (m.nodeCount = 0) || decide (!m.versionRanks.isEmpty)) &&
   verifyRankEdges m.versionRanks (m.rankEdges ++ m.operandEdges) &&
   m.versionedReads.all (verifyVersionedRead m.versionRanks) &&
-  m.disjointSets.all verifyDisjointKeys &&
+  m.disjointSets.all verifyGroundedDisjointWrite &&
   m.hyperplanes.all verifyHyperplane &&
   m.recSccs.all verifyRecScc &&
   !m.hasUnresolvedIndirect &&
@@ -1445,10 +1460,13 @@ structure TraceOrderSound (m : TraceOrderCertModel) : Prop where
     ∀ r ∈ m.versionedReads,
       ∃ rs rd, m.versionRanks[r.src]? = some rs ∧ m.versionRanks[r.dst]? = some rd ∧
         r.verEpoch ≤ rd.epoch ∧ rs.epoch = r.verEpoch ∧ rs.lt rd
-  /-- Tier 2: every disjoint-write partition assigns strictly distinct keys to distinct writers. -/
+  /-- Tier 2: every disjoint-write partition equals the region's actual write keys
+      and assigns strictly distinct keys to distinct writers. -/
   tier2_disjoint_writes :
-    ∀ ks ∈ m.disjointSets, ∀ i j (hi : i < ks.length) (hj : j < ks.length),
-      i ≠ j → ks[i]'hi ≠ ks[j]'hj
+    ∀ dw ∈ m.disjointSets,
+      dw.partitionKeys = dw.regionWriteKeys ∧
+      ∀ i j (hi : i < dw.regionWriteKeys.length) (hj : j < dw.regionWriteKeys.length),
+        i ≠ j → dw.regionWriteKeys[i]'hi ≠ dw.regionWriteKeys[j]'hj
   /-- Tier 3A: every hyperplane wavefront schedule makes strictly positive progress along
       every non-empty dependence path (ruling out zero-displacement dependence cycles). -/
   tier3_hyperplane_progress :
@@ -1502,8 +1520,10 @@ theorem sound_trace_order_cert (m : TraceOrderCertModel)
         | some rd =>
             simp only [hSrc, hDst, Bool.and_eq_true, decide_eq_true_eq] at h
             exact ⟨rs, rd, rfl, rfl, h.1.1, h.1.2, (VersionRank.ltBool_eq_true_iff rs rd).mp h.2⟩
-  · intro ks hks i j hi hj hne
-    exact disjoint_keys_pairwise_ne ks ((List.all_eq_true.mp hDisj) ks hks) i j hi hj hne
+  · intro dw hdw
+    have h := (List.all_eq_true.mp hDisj) dw hdw
+    simp only [verifyGroundedDisjointWrite, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨h.2, fun i j hi hj hne => disjoint_keys_pairwise_ne dw.regionWriteKeys h.1.2 i j hi hj hne⟩
   · intro hp hhp ds hne hmem
     exact hyperplane_path_positive hp ((List.all_eq_true.mp hHyp) hp hhp) ds hne hmem
   · refine ⟨by simpa using hNoInd, ?_,
@@ -1531,7 +1551,7 @@ def t1Cert : TraceOrderCertModel :=
     rankEdges       := [⟨0, 1⟩, ⟨1, 2⟩, ⟨2, 3⟩]
     operandEdges    := [⟨0, 1⟩, ⟨1, 3⟩]
     versionedReads  := [⟨0, 2, 0⟩, ⟨2, 3, 1⟩]
-    disjointSets    := [[1, 3, 7]]
+    disjointSets    := [⟨[1, 3, 7], [1, 3, 7]⟩]
     hyperplanes     := [⟨[1, 1], [[1, 0], [0, 1], [1, 1]]⟩]
     recSccs         := [⟨[10, 5, 1], [⟨0, 1⟩, ⟨1, 2⟩]⟩]
     callSccOrder          := [1, 0, 0]
@@ -1559,10 +1579,19 @@ def t3FutureRead : TraceOrderCertModel :=
   { t1Cert with versionedReads := [⟨0, 1, 2⟩] }
 #guard verifyTraceOrderCert t3FutureRead = false
 
-/-- T4 (reject): Tier-2 disjoint-write witness with duplicate partition key. -/
+/-- T4 (reject): Tier-2 disjoint-write witness with duplicate partition key or
+    colliding/mismatched module region write keys. -/
 def t4DupDisjoint : TraceOrderCertModel :=
-  { t1Cert with disjointSets := [[1, 3, 3]] }
+  { t1Cert with disjointSets := [⟨[1, 3, 3], [1, 3, 3]⟩] }
 #guard verifyTraceOrderCert t4DupDisjoint = false
+
+def t4bMismatchedRegionWrites : TraceOrderCertModel :=
+  { t1Cert with disjointSets := [⟨[1, 3, 7], [1, 3, 9]⟩] }
+#guard verifyTraceOrderCert t4bMismatchedRegionWrites = false
+
+def t4cCollidingRegionWrites : TraceOrderCertModel :=
+  { t1Cert with disjointSets := [⟨[1, 3, 7], [1, 3, 3]⟩] }
+#guard verifyTraceOrderCert t4cCollidingRegionWrites = false
 
 /-- T5 (reject): Tier-3A hyperplane wavefront with orthogonal dependence (`n · d = 0`). -/
 def t5ZeroDot : TraceOrderCertModel :=

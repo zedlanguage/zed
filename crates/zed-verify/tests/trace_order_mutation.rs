@@ -43,6 +43,7 @@ struct Baseline {
     cert: TraceOrderCert,
     v_const: ValueId,
     v_rec_call: ValueId,
+    k9_node: NodeId,
 }
 
 fn nat_fact() -> EdgeFact {
@@ -207,13 +208,25 @@ fn build_baseline() -> Result<Baseline, Box<dyn Error>> {
     let (_, v_ten) = b.emit_const(body, ConstVal::Int(Int::from(10)), int_f.clone(), sp)?;
     let (theta_nid, v_loop, tvals) = emit_finite_for_theta(&mut b, body, v_zero, v_ten)?;
     let (_, v_add) = b.emit_prim(body, PrimOp::Add, &[v_zero, v_ten], int_f.clone(), sp)?;
-    let (_, v_sub) = b.emit_prim(
+    let any_f = EdgeFact::typed(ZirType::Unknown);
+    let (_, v_k4) = b.emit_const(body, ConstVal::Int(Int::from(4)), int_f.clone(), sp)?;
+    let (k9_node, v_k9) = b.emit_const(body, ConstVal::Int(Int::from(9)), int_f.clone(), sp)?;
+    let (_, v_m0) = b.emit_prim(body, PrimOp::MapMake, &[], any_f.clone(), sp)?;
+    let (_, v_m1) = b.emit_prim(
         body,
-        PrimOp::ArrayMake,
-        &[v_add, v_zero],
-        EdgeFact::typed(ZirType::Unknown),
+        PrimOp::MapSet,
+        &[v_m0, v_zero, v_add],
+        any_f.clone(),
         sp,
     )?;
+    let (_, v_m2) = b.emit_prim(
+        body,
+        PrimOp::MapSet,
+        &[v_m1, v_k4, v_add],
+        any_f.clone(),
+        sp,
+    )?;
+    let (_, v_sub) = b.emit_prim(body, PrimOp::MapSet, &[v_m2, v_k9, v_add], any_f, sp)?;
     let (_, v_mul) = b.emit_prim(body, PrimOp::Mul, &[v_loop, v_ten], int_f.clone(), sp)?;
     let (_, cond) = b.emit_prim(body, PrimOp::Le, &[p[0], v_zero], bool_f, sp)?;
 
@@ -296,10 +309,10 @@ fn build_baseline() -> Result<Baseline, Box<dyn Error>> {
         ),
         rk(
             v_sub,
-            Some(v_add),
+            Some(v_m2),
             DdgEdgeRank::Tier2DisjointWrite { witness_id: 7 },
             1,
-            1,
+            3,
         ),
         rk(
             v_loop,
@@ -356,6 +369,11 @@ fn build_baseline() -> Result<Baseline, Box<dyn Error>> {
         rk(c0, None, DdgEdgeRank::Tier2BranchInduced, 1, 10),
         rk(eb_c, None, DdgEdgeRank::Tier2BranchInduced, 1, 11),
         rk(eh_c, None, DdgEdgeRank::Tier2BranchInduced, 1, 12),
+        rk(v_k4, None, DdgEdgeRank::Tier1Static, 0, 1),
+        rk(v_k9, None, DdgEdgeRank::Tier1Static, 0, 1),
+        rk(v_m0, None, DdgEdgeRank::Tier1Static, 0, 1),
+        rk(v_m1, Some(v_add), DdgEdgeRank::Tier1Static, 1, 1),
+        rk(v_m2, Some(v_m1), DdgEdgeRank::Tier1Static, 1, 2),
     ];
 
     let tc = TerminationCert::new(TerminationSccCert {
@@ -409,6 +427,7 @@ fn build_baseline() -> Result<Baseline, Box<dyn Error>> {
         cert,
         v_const: v_zero,
         v_rec_call: v_other_call[0],
+        k9_node,
     })
 }
 
@@ -491,6 +510,14 @@ fn semantic_mutants() -> Vec<(&'static str, bool, MutantFn)> {
         }),
         ("A14_disjoint_write_duplicate_keys", true, |b| {
             b.cert.disjoint_witnesses[0].partition_keys = vec![0, 4, 4];
+        }),
+        ("A15_disjoint_keys_collide_in_module", true, |b| {
+            if let Some(zed_zir::NodeKind::Const(cid)) =
+                b.module.nodes.get(b.k9_node).map(|n| n.kind)
+                && let Some(slot) = b.module.consts.get_mut(cid)
+            {
+                *slot = ConstVal::Int(Int::from(4));
+            }
         }),
         // Group B: Tier 3 Generation, Hyperplane, RecCall, and Scoped Wave Mutants (25)
         ("B01_gen_lag_zero_min_lag", true, |b| {

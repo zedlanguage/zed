@@ -64,14 +64,15 @@ pub(crate) use self::incremental::IncrementalReplayState;
 pub(crate) use self::monoid::{in_half_open_range_problem, nonzero_int_problem};
 pub use error::{DEFAULT_MAX_UNFOLD_NODES, LawReplayContext, LawReplayError, PortCommutePolicy};
 
-use zed_hash::ContentAddress;
+use zed_hash::{ContentAddress, FxHashMap, FxHashSet};
 use zed_intern::Interner;
-use zed_zir::{NodeId, ZirError, ZirModule, alpha_hash_module, validate_module};
+use zed_zir::{NodeId, RegionId, ZirError, ZirModule, alpha_hash_module, validate_module};
 
 use crate::Grade;
-use crate::cert::{AlgebraLawId, LinearWitness, RewriteStep, StepJustification, VerifyCert};
+use crate::cert::{AlgebraLawId, LinearWitness, RewriteStep, VerifyCert};
 use crate::cert_validate::{validate_verify_cert, verify_linear_witness};
 use crate::farkas::FarkasConclusion;
+use crate::linear::LinearProblem;
 
 use self::compact::compact_module;
 use self::index::{ReplayBatch, ReplayIndex};
@@ -151,6 +152,7 @@ pub fn replay_law_cert(
     for (idx, step) in cert.steps.iter().enumerate() {
         state.apply_law_step(step, idx, interner, ctx)?;
     }
+    state.finish(cert.final_addr, cert.steps.len(), interner)?;
     Ok(Grade::Proved)
 }
 
@@ -204,37 +206,28 @@ pub(crate) fn replay_step_inner(
     interner: &Interner,
     ctx: &LawReplayContext,
 ) -> Result<ZirModule, LawReplayError> {
-    let StepJustification::Law { law, side } = &step.justification else {
+    let Some((law, sides)) = step.justification.law_parts() else {
         return Err(LawReplayError::UnsupportedJustification {
             step: step_idx,
             rule: step.justification.rule(),
         });
     };
     validate_matched_nodes(before, &step.matched, step_idx)?;
-    let side_conclusion = match side {
-        Some(lw) => Some(verify_linear_witness(lw).map_err(|source| {
-            LawReplayError::InvalidLinearWitness {
-                step: step_idx,
-                source,
-            }
-        })?),
-        None => None,
-    };
 
     let idx = ReplayIndex::build(before);
     let mut working = before.clone();
     let (m_compact, m_nodes, m_ranks) = order_raw_matched(before, &step.matched);
     let mut batch = ReplayBatch::new(before, m_compact, m_nodes, m_ranks);
-    dispatch_law(*law, &mut working, &idx, interner, ctx, &mut batch);
+    dispatch_law(law, &mut working, &idx, interner, ctx, &mut batch);
 
     if let Some(uncovered) = batch.first_uncovered() {
         return Err(LawReplayError::SideConditionFailed {
             step: step_idx,
-            law: *law,
+            law,
             node: uncovered,
         });
     }
-    check_linear_obligations(step_idx, *law, side.as_ref(), side_conclusion, &batch)?;
+    check_linear_obligations(step_idx, law, sides, &batch)?;
 
     let compacted = compact_module(&mut working, &mut batch);
     let replayed_hash = match validate_and_hash(&compacted, interner) {
@@ -249,31 +242,41 @@ pub(crate) fn replay_step_inner(
     if replayed_hash != step.after {
         return Err(LawReplayError::ReplayHashMismatch {
             step: step_idx,
-            law: *law,
+            law,
         });
     }
     Ok(compacted)
 }
 
 fn order_raw_matched(before: &ZirModule, matched: &[u32]) -> (Vec<u32>, Vec<NodeId>, Vec<usize>) {
-    let mut entries: Vec<(u32, usize, u32, NodeId)> = Vec::with_capacity(matched.len());
+    let mut want: FxHashMap<NodeId, usize> =
+        FxHashMap::with_capacity_and_hasher(matched.len(), Default::default());
+    for (idx, &id) in matched.iter().enumerate() {
+        want.insert(NodeId(id), idx);
+    }
+    let mut ranks_by_pos: Vec<(u32, usize)> = vec![(u32::MAX, usize::MAX); matched.len()];
+    let mut seen_regions: FxHashSet<RegionId> = FxHashSet::default();
     for &id in matched {
         let nid = NodeId(id);
-        let (rid_key, rank) = before
-            .nodes
-            .get(nid)
-            .and_then(|n| {
-                let pos = before
-                    .regions
-                    .get(n.region)?
-                    .nodes
-                    .iter()
-                    .position(|&x| x == nid)?;
-                Some((n.region.0, pos))
-            })
-            .unwrap_or((u32::MAX, usize::MAX));
-        entries.push((rid_key, rank, id, nid));
+        let Some(rid) = before.nodes.get(nid).map(|n| n.region) else {
+            continue;
+        };
+        if !seen_regions.insert(rid) {
+            continue;
+        }
+        if let Some(reg) = before.regions.get(rid) {
+            for (pos, &rnid) in reg.nodes.iter().enumerate() {
+                if let Some(&m_idx) = want.get(&rnid) {
+                    ranks_by_pos[m_idx] = (rid.0, pos);
+                }
+            }
+        }
     }
+    let mut entries: Vec<(u32, usize, u32, NodeId)> = matched
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| (ranks_by_pos[i].0, ranks_by_pos[i].1, id, NodeId(id)))
+        .collect();
     entries.sort_unstable_by_key(|&(rid_key, rank, id, _)| (rid_key, rank, id));
     let mut compact = Vec::with_capacity(entries.len());
     let mut nodes = Vec::with_capacity(entries.len());
@@ -313,12 +316,25 @@ fn validate_matched_nodes(
 fn check_linear_obligations(
     step_idx: usize,
     law: AlgebraLawId,
-    side: Option<&LinearWitness>,
-    conclusion: Option<FarkasConclusion>,
+    sides: &[LinearWitness],
     batch: &ReplayBatch,
 ) -> Result<(), LawReplayError> {
+    let mut side_problems: FxHashSet<&LinearProblem> = FxHashSet::default();
+    for lw in sides {
+        let conclusion =
+            verify_linear_witness(lw).map_err(|source| LawReplayError::InvalidLinearWitness {
+                step: step_idx,
+                source,
+            })?;
+        if conclusion != FarkasConclusion::EntailsGoal || !side_problems.insert(&lw.problem) {
+            return Err(LawReplayError::LinearWitnessMismatch {
+                step: step_idx,
+                law,
+            });
+        }
+    }
     if batch.required_linear.is_empty() {
-        if side.is_some() {
+        if !sides.is_empty() {
             return Err(LawReplayError::LinearWitnessMismatch {
                 step: step_idx,
                 law,
@@ -326,15 +342,14 @@ fn check_linear_obligations(
         }
         return Ok(());
     }
-    let Some(lw) = side else {
+    if sides.is_empty() {
         return Err(LawReplayError::MissingLinearWitness {
             step: step_idx,
             law,
         });
-    };
-    let matches_all = conclusion == Some(FarkasConclusion::EntailsGoal)
-        && batch.required_linear.iter().all(|req| req == &lw.problem);
-    if !matches_all {
+    }
+    let req_set: FxHashSet<&LinearProblem> = batch.required_linear.iter().collect();
+    if req_set != side_problems {
         return Err(LawReplayError::LinearWitnessMismatch {
             step: step_idx,
             law,
@@ -389,5 +404,37 @@ fn dispatch_law(
         L::OrderReversalDualFold => {
             group_d4::replay_order_reversal_dual_fold(module, idx, ctx, batch);
         }
+    }
+}
+
+#[cfg(test)]
+mod p0_tests {
+    use super::order_raw_matched;
+    use zed_intern::Interner;
+    use zed_num::Int;
+    use zed_span::Span;
+    use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, NodeId, ZirType};
+
+    #[test]
+    fn order_raw_matched_respects_reversed_region_node_order() -> Result<(), zed_zir::ZirError> {
+        let mut interner = Interner::new();
+        let sp = Span::synthetic();
+        let f_int = EdgeFact::typed(ZirType::Int);
+        let mut b = ModuleBuilder::new();
+        let (fid, root, _) = b.begin_function(interner.intern("rev"), &[], true, sp)?;
+        b.set_entry(fid);
+        let (_, v0) = b.emit_const(root, ConstVal::Int(Int::from(0)), f_int.clone(), sp)?;
+        let (_, _v1) = b.emit_const(root, ConstVal::Int(Int::from(1)), f_int.clone(), sp)?;
+        let (_, _v2) = b.emit_const(root, ConstVal::Int(Int::from(2)), f_int, sp)?;
+        b.set_region_results(root, &[v0])?;
+        let mut m = b.finish();
+        if let Some(reg) = m.regions.get_mut(root) {
+            reg.nodes.reverse();
+        }
+        let (compact, nodes, ranks) = order_raw_matched(&m, &[0, 1, 2]);
+        assert_eq!(compact, vec![2, 1, 0]);
+        assert_eq!(nodes, vec![NodeId(2), NodeId(1), NodeId(0)]);
+        assert_eq!(ranks, vec![0, 1, 2]);
+        Ok(())
     }
 }

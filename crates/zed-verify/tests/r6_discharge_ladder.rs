@@ -70,6 +70,10 @@ fn run(
     discharge_obligation(&DischargeRequest::soundness(n, bs, g), c)
 }
 
+fn intern_many<const N: usize>(i: &mut Interner, names: [&str; N]) -> [SymId; N] {
+    names.map(|s| i.intern(s))
+}
+
 #[test]
 fn obligation_grade_lattice_and_monotonic_three_tier_policy_table() -> TestRes {
     let d1 = tag_digest("d1");
@@ -102,15 +106,19 @@ fn obligation_grade_lattice_and_monotonic_three_tier_policy_table() -> TestRes {
     ] {
         assert_eq!((g.is_proof_grade(), g.label()), (ok, lbl));
     }
-    assert_eq!(u.partial_cmp_lattice(&o), Some(Ordering::Less));
-    assert_eq!(o.partial_cmp_lattice(&b), Some(Ordering::Less));
-    assert_eq!(b.partial_cmp_lattice(&ce), Some(Ordering::Less));
-    assert_eq!(b.partial_cmp_lattice(&pr), Some(Ordering::Less));
-    assert_eq!(ce.partial_cmp_lattice(&pr), None);
-    assert_eq!(ce.partial_cmp_lattice(&ce), Some(Ordering::Equal));
-    assert_eq!(ce.partial_cmp_lattice(&ax), Some(Ordering::Less));
-    assert_eq!(pr.partial_cmp_lattice(&ax), Some(Ordering::Less));
-    assert_eq!(ax.partial_cmp_lattice(&u), Some(Ordering::Greater));
+    for (a, b_g, exp) in [
+        (&u, &o, Some(Ordering::Less)),
+        (&o, &b, Some(Ordering::Less)),
+        (&b, &ce, Some(Ordering::Less)),
+        (&b, &pr, Some(Ordering::Less)),
+        (&ce, &pr, None),
+        (&ce, &ce, Some(Ordering::Equal)),
+        (&ce, &ax, Some(Ordering::Less)),
+        (&pr, &ax, Some(Ordering::Less)),
+        (&ax, &u, Some(Ordering::Greater)),
+    ] {
+        assert_eq!(a.partial_cmp_lattice(b_g), exp);
+    }
     assert_eq!(
         (
             ax.to_kernel_grade(),
@@ -216,30 +224,19 @@ fn obligation_grade_lattice_and_monotonic_three_tier_policy_table() -> TestRes {
 #[test]
 fn rung1_exhaustive_parametric_naturality_and_mixed_binders() -> TestRes {
     let mut interner = Interner::new();
-    let a = interner.intern("a");
-    let b = interner.intern("b");
-    let x = interner.intern("x");
-    let y = interner.intern("y");
-    let t_var = interner.intern("T");
-    let ok_atom = interner.intern("ok");
-    let err_atom = interner.intern("err");
+    let [a, b, x, y, t_var, ok_atom, err_atom] =
+        intern_many(&mut interner, ["a", "b", "x", "y", "T", "ok", "err"]);
     let cfg = DischargeConfig::default();
 
     // 1. Ground true & false.
-    let v_true = discharge_obligation(
-        &DischargeRequest::soundness("ground_true", Vec::new(), ProofExpr::bool_lit(true)),
-        &cfg,
-    );
+    let v_true = run("ground_true", Vec::new(), ProofExpr::bool_lit(true), &cfg);
     assert!(
         v_true.is_proved()
             && v_true.achieved_rung == Some(RungId::Rung1)
             && v_true.witness_term.is_some()
     );
 
-    let v_false = discharge_obligation(
-        &DischargeRequest::soundness("ground_false", Vec::new(), ProofExpr::bool_lit(false)),
-        &cfg,
-    );
+    let v_false = run("ground_false", Vec::new(), ProofExpr::bool_lit(false), &cfg);
     assert!(v_false.is_refuted() && v_false.rungs_attempted == vec![RungId::Rung1]);
 
     // 2. Finite bool + atoms + int range + tuple product.
@@ -368,21 +365,9 @@ fn rung1_exhaustive_parametric_naturality_and_mixed_binders() -> TestRes {
 #[test]
 fn rung2_factor_preserving_anti_blowup_stirling_bilinear_anf_and_lattice() -> TestRes {
     let mut interner = Interner::new();
-    let (x, y, w, h) = (
-        interner.intern("x"),
-        interner.intern("y"),
-        interner.intern("w"),
-        interner.intern("h"),
-    );
-    let (a, b, c) = (
-        interner.intern("a"),
-        interner.intern("b"),
-        interner.intern("c"),
-    );
-    let (pow_sym, min_sym, foo_sym) = (
-        interner.intern("pow"),
-        interner.intern("min"),
-        interner.intern("foo"),
+    let [x, y, w, h, a, b, c, pow_sym, min_sym, foo_sym] = intern_many(
+        &mut interner,
+        ["x", "y", "w", "h", "a", "b", "c", "pow", "min", "foo"],
     );
     let cfg = DischargeConfig {
         op_syms: OperatorSyms {
@@ -423,10 +408,9 @@ fn rung2_factor_preserving_anti_blowup_stirling_bilinear_anf_and_lattice() -> Te
     ));
 
     // 3. Falling-factorial Stirling residue test:
-    assert_eq!(stirling_second_kind(0, 0), Int::one());
-    assert_eq!(stirling_second_kind(4, 0), Int::zero());
-    assert_eq!(stirling_second_kind(4, 2), Int::from(7));
-    assert_eq!(stirling_second_kind(5, 3), Int::from(25));
+    for (n, k, exp) in [(0, 0, 1), (4, 0, 0), (4, 2, 7), (5, 3, 25)] {
+        assert_eq!(stirling_second_kind(n, k), Int::from(exp));
+    }
 
     let x3 = mul(v(x), mul(v(x), v(x)));
     let v_st = run(
@@ -541,14 +525,8 @@ fn rung2_factor_preserving_anti_blowup_stirling_bilinear_anf_and_lattice() -> Te
 #[test]
 fn rungs_3_to_9_rewrites_induction_splits_bmc_shrinker_mandatory_rung8_and_waivers() -> TestRes {
     let mut interner = Interner::new();
-    let x = interner.intern("x");
-    let y = interner.intern("y");
-    let s = interner.intern("s");
-    let f = interner.intern("f");
-    let g = interner.intern("g");
-    let p_fn = interner.intern("p");
-    let o1 = interner.intern("o1");
-    let o2 = interner.intern("o2");
+    let [x, y, s, f, g, p_fn, o1, o2] =
+        intern_many(&mut interner, ["x", "y", "s", "f", "g", "p", "o1", "o2"]);
     let cfg = DischargeConfig::default();
 
     // Rung 3: weakly term-acyclic rewrite `f(g(x)) -> g(x)` + AC sorting discharges `f(g(x + y)) == g(y + x)`!
@@ -594,8 +572,10 @@ fn rungs_3_to_9_rewrites_induction_splits_bmc_shrinker_mandatory_rung8_and_waive
 
     // Rung 4: Hoare loop, Park fixpoint, and Structural induction (plus base-case refutation).
     let mut r4_hoare = DischargeRequest::soundness("hoare_loop_inv", vec![ib(s)], ge(v(s), lit(0)));
+    r4_hoare.premises = vec![ProofExpr::call(f, vec![v(s)])];
     r4_hoare.induction_hint = Some(InductionHint::HoareLoop {
         state_var: s,
+        reach: f,
         init: lit(0),
         guard: lt(v(s), lit(10)),
         step_expr: add(v(s), lit(1)),
@@ -605,14 +585,16 @@ fn rungs_3_to_9_rewrites_induction_splits_bmc_shrinker_mandatory_rung8_and_waive
     assert!(v_r4.is_proved() && v_r4.achieved_rung == Some(RungId::Rung4));
 
     let mut r4_park = DischargeRequest::soundness("park_inv", vec![ib(s)], ge(v(s), lit(0)));
+    r4_park.premises = vec![ProofExpr::call(f, vec![v(s)])];
     r4_park.induction_hint = Some(InductionHint::ParkFixpoint {
         state_var: s,
+        reach: f,
         bottom: lit(0),
         step_expr: add(v(s), lit(2)),
     });
     assert!(discharge_obligation(&r4_park, &cfg).is_proved());
 
-    let mut r4_bad_base = r4_hoare.clone();
+    let mut r4_bad_base = DischargeRequest::soundness("bad_base", vec![ib(s)], ge(v(s), lit(0)));
     r4_bad_base.induction_hint = Some(InductionHint::Structural {
         var: s,
         base_val: ProofVal::Int(Int::from(-1)),
@@ -620,14 +602,18 @@ fn rungs_3_to_9_rewrites_induction_splits_bmc_shrinker_mandatory_rung8_and_waive
     });
     assert!(discharge_obligation(&r4_bad_base, &cfg).is_refuted());
 
-    // Rung 5: Ordered decision-list bypass (commutative proved vs tie-conflict refuted + identity).
+    // Rung 5: Ordered decision-list bypass (commutative proved vs tie-conflict stays Open).
     let dc = |r, o| DecisionClause {
         key_rank: r,
         outcome: o,
     };
-    let mut dl_req =
-        DischargeRequest::soundness("dl_comm_ok", vec![ib(x)], ProofExpr::call(p_fn, vec![v(x)]));
+    let dl_comm_goal = ProofExpr::eq(
+        ProofExpr::call(p_fn, vec![v(x), v(y)]),
+        ProofExpr::call(p_fn, vec![v(y), v(x)]),
+    );
+    let mut dl_req = DischargeRequest::soundness("dl_comm_ok", vec![ib(x), ib(y)], dl_comm_goal);
     dl_req.decision_list = Some(DecisionListSpec {
+        op: p_fn,
         clauses: vec![dc(1, o1), dc(2, o2)],
         claim: DecisionListClaim::Commutative,
     });
@@ -636,10 +622,12 @@ fn rungs_3_to_9_rewrites_induction_splits_bmc_shrinker_mandatory_rung8_and_waive
 
     let mut dl_tie = dl_req.clone();
     dl_tie.decision_list = Some(DecisionListSpec {
+        op: p_fn,
         clauses: vec![dc(1, o1), dc(1, o2)],
         claim: DecisionListClaim::Commutative,
     });
-    assert!(discharge_obligation(&dl_tie, &cfg).is_refuted());
+    let v_dl_tie = discharge_obligation(&dl_tie, &cfg);
+    assert!(!v_dl_tie.is_proved() && !v_dl_tie.is_refuted());
 
     // Rung 5 non-explosive conditional split: proves when both halves close, HALTS when both stay open!
     let split_ok = DischargeRequest::soundness(
@@ -861,14 +849,7 @@ fn rungs_3_to_9_rewrites_induction_splits_bmc_shrinker_mandatory_rung8_and_waive
 #[test]
 fn edge_paths_eval_subst_blowup_stirling_and_induction() -> TestRes {
     let mut interner = Interner::new();
-    let (x, y, z, max_sym, f, o1) = (
-        interner.intern("x"),
-        interner.intern("y"),
-        interner.intern("z"),
-        interner.intern("max"),
-        interner.intern("f"),
-        interner.intern("o1"),
-    );
+    let [x, y, z, max_sym, f, o1] = intern_many(&mut interner, ["x", "y", "z", "max", "f", "o1"]);
     let cfg = DischargeConfig {
         op_syms: OperatorSyms {
             pow: None,
@@ -960,14 +941,28 @@ fn edge_paths_eval_subst_blowup_stirling_and_induction() -> TestRes {
     });
     assert!(discharge_obligation(&fn_ind, &cfg).is_proved());
 
-    for claim in [
-        DecisionListClaim::Idempotent,
-        DecisionListClaim::Associative,
-        DecisionListClaim::Identity { identity_rank: 5 },
-    ] {
-        let mut req =
-            DischargeRequest::soundness("dl_claim", vec![ib(x)], ProofExpr::call(f, vec![v(x)]));
+    let fc = |a, b| ProofExpr::call(f, vec![a, b]);
+    let dl_cases = [
+        (
+            DecisionListClaim::Idempotent,
+            vec![ib(x)],
+            ProofExpr::eq(fc(v(x), v(x)), v(x)),
+        ),
+        (
+            DecisionListClaim::Associative,
+            vec![ib(x), ib(y), ib(z)],
+            ProofExpr::eq(fc(fc(v(x), v(y)), v(z)), fc(v(x), fc(v(y), v(z)))),
+        ),
+        (
+            DecisionListClaim::Identity { identity_rank: 5 },
+            vec![ib(x)],
+            ProofExpr::eq(fc(lit(0), v(x)), v(x)),
+        ),
+    ];
+    for (claim, bds, goal) in dl_cases {
+        let mut req = DischargeRequest::soundness("dl_claim", bds, goal);
         req.decision_list = Some(DecisionListSpec {
+            op: f,
             clauses: vec![DecisionClause {
                 key_rank: 1,
                 outcome: o1,

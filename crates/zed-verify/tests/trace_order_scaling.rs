@@ -54,7 +54,20 @@ fn build_scaling_fixture(n: usize) -> FixtureRes {
         b.emit_theta(body, tb, &[prev], std::slice::from_ref(&int_f), sp)?;
     let v_loop = theta_outs[0];
 
-    let mut ranks = Vec::with_capacity(n * 4 + 10);
+    let (_, mut m_cur) = b.emit_prim(
+        body,
+        PrimOp::MapMake,
+        &[],
+        EdgeFact::typed(ZirType::Unknown),
+        sp,
+    )?;
+    let mut ranks = Vec::with_capacity(n * 5 + 12);
+    ranks.push(ValueDdgRank::new(
+        m_cur,
+        None,
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 0),
+    ));
     ranks.push(ValueDdgRank::new(
         prev,
         None,
@@ -115,26 +128,39 @@ fn build_scaling_fixture(n: usize) -> FixtureRes {
             VersionRank::new(ep + 1, 0),
         ));
 
+        let (_, k_i) = b.emit_const(body, ConstVal::Int(Int::from(i as i64)), int_f.clone(), sp)?;
+        ranks.push(ValueDdgRank::new(
+            k_i,
+            None,
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(ep, 1),
+        ));
         let (_, v_dw) = b.emit_prim(
             body,
-            PrimOp::ArrayMake,
-            &[v_rd, one],
+            PrimOp::MapSet,
+            &[m_cur, k_i, v_rd],
             EdgeFact::typed(ZirType::Unknown),
             sp,
         )?;
+        m_cur = v_dw;
         let wid = i as u32;
+        let dw_rank = if i + 1 == n {
+            disjoints.push(DisjointWriteWitness {
+                witness_id: 0,
+                target_value: v_dw,
+                region: body,
+                partition_keys: (0..n as u64).collect(),
+            });
+            DdgEdgeRank::Tier2DisjointWrite { witness_id: 0 }
+        } else {
+            DdgEdgeRank::Tier1Static
+        };
         ranks.push(ValueDdgRank::new(
             v_dw,
             Some(v_rd),
-            DdgEdgeRank::Tier2DisjointWrite { witness_id: wid },
+            dw_rank,
             VersionRank::new(ep + 1, 1),
         ));
-        disjoints.push(DisjointWriteWitness {
-            witness_id: wid,
-            target_value: v_dw,
-            region: body,
-            partition_keys: vec![ep * 2, ep * 2 + 1],
-        });
 
         let (_, v_t3) = b.emit_prim(body, PrimOp::Add, &[v_loop, v_rd], int_f.clone(), sp)?;
         let edge_rank = match i % 3 {

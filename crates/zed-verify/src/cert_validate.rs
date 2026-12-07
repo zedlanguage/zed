@@ -1,6 +1,7 @@
 //! Structural validation and linear-witness replay for [`VerifyCert`].
 
-use crate::cert::{FusionCert, LinearWitness, VerifyCert};
+use crate::cert::{FusionCert, LinearWitness, StepJustification, VerifyCert};
+use crate::cert_codec::linear_witness_digest;
 use crate::cert_error::CertError;
 use crate::farkas::{FarkasConclusion, FarkasError, check_farkas_structure, verify_farkas};
 
@@ -24,7 +25,16 @@ pub fn validate_verify_cert(cert: &VerifyCert) -> Result<(), CertError> {
         if !strictly_ascending(&step.matched) {
             return Err(CertError::UnsortedMatchedNodes { step: index });
         }
-        if let Some(linear) = step.justification.linear_witness() {
+        if let StepJustification::LawMulti { sides, .. } = &step.justification {
+            let canonical = sides.len() >= 2
+                && sides
+                    .windows(2)
+                    .all(|w| linear_witness_digest(&w[0]) < linear_witness_digest(&w[1]));
+            if !canonical {
+                return Err(CertError::NonCanonicalLawSides { step: index });
+            }
+        }
+        for linear in step.justification.linear_witnesses() {
             check_farkas_structure(&linear.problem, &linear.cert).map_err(|source| {
                 CertError::Linear {
                     step: index,
@@ -32,7 +42,7 @@ pub fn validate_verify_cert(cert: &VerifyCert) -> Result<(), CertError> {
                 }
             })?;
         }
-        if let crate::cert::StepJustification::Fusion(fusion) = &step.justification {
+        if let StepJustification::Fusion(fusion) = &step.justification {
             check_fusion(index, fusion)?;
         }
     }
@@ -51,7 +61,7 @@ pub fn replay_linear_witnesses(cert: &VerifyCert) -> Result<usize, CertError> {
     validate_verify_cert(cert)?;
     let mut replayed = 0usize;
     for (index, step) in cert.steps.iter().enumerate() {
-        if let Some(linear) = step.justification.linear_witness() {
+        for linear in step.justification.linear_witnesses() {
             verify_linear_witness(linear).map_err(|source| CertError::Linear {
                 step: index,
                 source,

@@ -46,9 +46,9 @@ fn cov_incremental_init_fallbacks_and_all_three_commit_tiers() -> Res {
         map_invalid_zir::<()>(
             Err(ZirError::FuncOutOfBounds {
                 func: FuncId(0),
-                count: 0,
+                count: 0
             }),
-            0,
+            0
         )
         .is_err()
     );
@@ -389,38 +389,30 @@ fn cov_incremental_init_fallbacks_and_all_three_commit_tiers() -> Res {
             assert!(!stf2.func_tier1_ok[0]);
         }
 
+        let dp = AlgebraLawId::DeadPruning;
         let mut st_dead = IncrementalReplayState::new(&m0, h0, &interner);
         let mut b_dead = ReplayBatch::new(&st_dead.module, vec![c0_n.0], vec![c0_n], vec![0]);
         b_dead.mark_dead(c0_n);
-        assert!(
-            st_dead
-                .commit_batch(b_dead, AlgebraLawId::DeadPruning, 0, &interner)
-                .is_err()
-        );
+        assert!(st_dead.commit_batch(b_dead, dp, 0, &interner).is_err());
 
         let mut st_bt = IncrementalReplayState::new(&m0, h0, &interner);
         let mut b_bt = ReplayBatch::new(&st_bt.module, vec![bt_dead.0], vec![bt_dead], vec![0]);
         b_bt.mark_dead(bt_dead);
-        st_bt.commit_batch(b_bt, AlgebraLawId::DeadPruning, 0, &interner)?;
+        st_bt.commit_batch(b_bt, dp, 0, &interner)?;
 
         let mut st_gam = IncrementalReplayState::new(&m0, h0, &interner);
         let mut b_gam = ReplayBatch::new(&st_gam.module, vec![gn.0], vec![gn], vec![0]);
         b_gam.substitute(g[0], p0[1]);
         b_gam.mark_dead(gn);
-        st_gam.commit_batch(b_gam, AlgebraLawId::DeadPruning, 0, &interner)?;
+        st_gam.commit_batch(b_gam, dp, 0, &interner)?;
 
         let mut st_t3 = IncrementalReplayState::new(&m0, h0, &interner);
-        let mut b_t3 = ReplayBatch::new(
-            &st_t3.module,
-            vec![unr_use.0, f1_c.0],
-            vec![unr_use, f1_c],
-            vec![0, 1],
-        );
+        let m_ids = vec![unr_use.0, f1_c.0];
+        let mut b_t3 = ReplayBatch::new(&st_t3.module, m_ids, vec![unr_use, f1_c], vec![0, 1]);
         b_t3.mark_dead(unr_use);
         b_t3.mark_dead(f1_c);
-        st_t3.commit_batch(b_t3, AlgebraLawId::DeadPruning, 0, &interner)?;
+        st_t3.commit_batch(b_t3, dp, 0, &interner)?;
     }
-
     let cert_empty = VerifyCert {
         initial: h0,
         final_addr: h0,
@@ -433,5 +425,74 @@ fn cov_incremental_init_fallbacks_and_all_three_commit_tiers() -> Res {
         &interner,
         &LawReplayContext::strict(),
     )?;
+    Ok(())
+}
+
+#[test]
+fn deferred_tier_direct_call_and_parbool_zero_tier3_commits() -> Res {
+    let p_int = [ParamSpec::new(f_int())];
+    for use_parbool in [false, true] {
+        let mut int = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let (root, out) = if use_parbool {
+            let (fid, root, _) = b.begin_function(int.intern("pb"), &[], true, sp())?;
+            b.set_entry(fid);
+            let (b0, _) = b.create_region(RegionKind::ParBoolBranch, &[])?;
+            let (b1, _) = b.create_region(RegionKind::ParBoolBranch, &[])?;
+            let (_, pv) = b.emit_par_bool(
+                root,
+                zed_zir::ParBoolOp::And,
+                false,
+                &[],
+                &[b0, b1],
+                f_bool(),
+                sp(),
+            )?;
+            for (br, val) in [(b0, true), (b1, false)] {
+                let (_, tv) = b.emit_const(br, ConstVal::Bool(val), f_bool(), sp())?;
+                b.set_region_results(br, &[tv])?;
+            }
+            (root, pv)
+        } else {
+            let (id_f, id_r, id_p) = b.begin_function(int.intern("id"), &p_int, false, sp())?;
+            b.set_region_results(id_r, &[id_p[0]])?;
+            let (fid, root, ps) = b.begin_function(int.intern("main"), &p_int, true, sp())?;
+            b.set_entry(fid);
+            (
+                root,
+                b.emit_apply(root, ApplyTarget::Direct(id_f), &[ps[0]], &[f_int()], sp())?
+                    .1[0],
+            )
+        };
+        let mut dead = Vec::new();
+        for k in 2i64..=4 {
+            dead.push(
+                b.emit_const(root, ConstVal::Int(Int::from(k)), f_int(), sp())?
+                    .0
+                    .0,
+            );
+        }
+        b.set_region_results(root, &[out])?;
+        let before = b.finish();
+        let mut st = IncrementalReplayState::new(&before, alpha_hash_module(&before, &int)?, &int);
+        let ctx = LawReplayContext::default();
+        for (i, &id) in dead.iter().rev().enumerate() {
+            let cid = if i > 0 && use_parbool { id - 2 } else { id };
+            let step = RewriteStep {
+                before: Digest::ZERO,
+                after: Digest::ZERO,
+                matched: vec![cid],
+                justification: StepJustification::Law {
+                    law: AlgebraLawId::DeadPruning,
+                    side: None,
+                },
+            };
+            st.apply_law_step(&step, i, &int, &ctx)?;
+        }
+        assert_eq!((st.tier3_commits, st.digest_deferred), (0, true));
+        let exp = alpha_hash_module(&st.materialize_compacted(), &int)?;
+        st.finish(exp, dead.len(), &int)?;
+        assert!(!st.digest_deferred);
+    }
     Ok(())
 }

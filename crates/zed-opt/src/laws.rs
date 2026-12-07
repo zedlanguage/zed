@@ -381,47 +381,37 @@ fn run_single_law(
     witnesses: &mut Vec<LawWitness>,
     stats: &mut LawStats,
 ) -> Result<bool, OptError> {
-    let mut any_changed = false;
-    loop {
-        let mut batch = RewriteBatch::new(module, *remaining_budget);
-        dispatch_law(law, module, idx, interner, config, &mut batch);
-        if batch.budget_hit {
-            stats.budget_exhausted = true;
-        }
-        if batch.matched.is_empty() {
-            return Ok(any_changed);
-        }
-        let deferred = batch.deferred_linear;
-        let applied = batch.witnesses.len();
-        *remaining_budget = batch.remaining_budget;
-        let compacted = compact_module(module, &mut batch)?;
-        validate_module(&compacted)?;
-        let after = alpha_hash_module(&compacted, interner)?;
-
-        batch.matched.sort_unstable();
-        batch.matched.dedup();
-        steps.push(VerifyRewriteStep {
-            before: *cursor,
-            after,
-            matched: batch.matched,
-            justification: StepJustification::Law {
-                law,
-                side: batch.side_witness,
-            },
-        });
-        *cursor = after;
-        *module = compacted;
-        *idx = ModuleIndex::build(module);
-        witnesses.extend(batch.witnesses);
-        stats.rewrites_applied += applied;
-        let slot = usize::from(law.number() - 1);
-        stats.per_law[slot] =
-            stats.per_law[slot].saturating_add(u32::try_from(applied).unwrap_or(u32::MAX));
-        any_changed = true;
-        if !deferred || *remaining_budget == 0 {
-            return Ok(true);
-        }
+    let mut batch = RewriteBatch::new(module, *remaining_budget);
+    dispatch_law(law, module, idx, interner, config, &mut batch);
+    if batch.budget_hit {
+        stats.budget_exhausted = true;
     }
+    if batch.matched.is_empty() {
+        return Ok(false);
+    }
+    let applied = batch.witnesses.len();
+    *remaining_budget = batch.remaining_budget;
+    let compacted = compact_module(module, &mut batch)?;
+    validate_module(&compacted)?;
+    let after = alpha_hash_module(&compacted, interner)?;
+
+    batch.matched.sort_unstable();
+    batch.matched.dedup();
+    steps.push(VerifyRewriteStep {
+        before: *cursor,
+        after,
+        matched: batch.matched,
+        justification: StepJustification::law_with_sides(law, batch.side_witnesses),
+    });
+    *cursor = after;
+    *module = compacted;
+    *idx = ModuleIndex::build(module);
+    witnesses.extend(batch.witnesses);
+    stats.rewrites_applied += applied;
+    let slot = usize::from(law.number() - 1);
+    stats.per_law[slot] =
+        stats.per_law[slot].saturating_add(u32::try_from(applied).unwrap_or(u32::MAX));
+    Ok(true)
 }
 
 fn dispatch_law(

@@ -450,36 +450,35 @@ main() = {
         s,
     )?;
     let (_, v_rd) = tb.emit_prim(body, PrimOp::Add, &[v0, gout[0]], int_f.clone(), s)?;
-    let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
-    let (_, v_wr) = tb.emit_prim(body, PrimOp::ArrayMake, &[v_rd, eout[0]], arr_f, s)?;
-    tb.set_region_results(body, &[v_wr])?;
-    let mut tmod = tb.finish();
+    let map_f = EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)));
+    let (_, mut v_wr) = tb.emit_prim(body, PrimOp::MapMake, &[], map_f.clone(), s)?;
     let rk = |v, src, edge, ep, st| ValueDdgRank::new(v, src, edge, VersionRank::new(ep, st));
-    let br = DdgEdgeRank::Tier2BranchInduced;
-    tmod.ddg_ranks = vec![
-        rk(v0, None, DdgEdgeRank::Tier1Static, 0, 0),
-        rk(vf, None, DdgEdgeRank::Tier1Static, 0, 1),
+    let (br, t1) = (DdgEdgeRank::Tier2BranchInduced, DdgEdgeRank::Tier1Static);
+    let vr = DdgEdgeRank::Tier2VersionedRead { ver_epoch: 0 };
+    let dw = DdgEdgeRank::Tier2DisjointWrite { witness_id: 5 };
+    let mut ranks = vec![
+        rk(v0, None, t1, 0, 0),
+        rk(vf, None, t1, 0, 1),
         rk(c0, None, br, 0, 2),
         rk(c1, None, br, 0, 3),
         rk(ec, None, br, 0, 4),
         rk(hc, None, br, 0, 5),
         rk(gout[0], Some(v0), br, 0, 6),
         rk(eout[0], Some(v0), br, 0, 7),
-        rk(
-            v_rd,
-            Some(v0),
-            DdgEdgeRank::Tier2VersionedRead { ver_epoch: 0 },
-            1,
-            0,
-        ),
-        rk(
-            v_wr,
-            Some(v_rd),
-            DdgEdgeRank::Tier2DisjointWrite { witness_id: 5 },
-            1,
-            1,
-        ),
+        rk(v_rd, Some(v0), vr, 1, 0),
+        rk(v_wr, None, t1, 1, 1),
     ];
+    for (idx, (k, val)) in [(0, v_rd), (2, eout[0]), (4, v_rd)].into_iter().enumerate() {
+        let (_, kv) = tb.emit_const(body, ConstVal::Int(Int::from(k)), int_f.clone(), s)?;
+        let (_, nxt) = tb.emit_prim(body, PrimOp::MapSet, &[v_wr, kv, val], map_f.clone(), s)?;
+        ranks.push(rk(kv, None, t1, 1, 1));
+        let edge = if idx == 2 { dw } else { t1 };
+        ranks.push(rk(nxt, Some(v_wr), edge, 1, (idx as u64) + 2));
+        v_wr = nxt;
+    }
+    tb.set_region_results(body, &[v_wr])?;
+    let mut tmod = tb.finish();
+    tmod.ddg_ranks = ranks;
     let t_cert = TraceOrderCert::new(
         alpha_hash_module(&tmod, &ti)?,
         vec![DisjointWriteWitness {
@@ -494,7 +493,7 @@ main() = {
     let t_rep = verify_trace_order_cert(&tmod, &t_cert, &ti)?;
     assert_eq!(
         (t_rep.grade, t_rep.tier1_count, t_rep.tier2_count),
-        (Grade::Proved, 2, 8)
+        (Grade::Proved, 8, 8)
     );
 
     // 6. Full 4-way differential parity for Tier 2 dynamic branching, `else` handlers,

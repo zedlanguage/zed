@@ -22,9 +22,7 @@ use super::incremental_extract::extract_single_func_module;
 use super::incremental_hash::{
     finalize_region_digest, hash_node_and_outputs, is_order_sensitive, module_digest_from_trie,
 };
-use super::incremental_validate::{
-    validate_def_dominates_node, validate_def_dominates_result, validate_emitted_node_local,
-};
+use super::incremental_validate::{validate_deferred_edits_inc, validate_tier1_edits_inc};
 use super::index::ReplayBatch;
 use super::purity_cache::ReplayPurityCache;
 
@@ -43,6 +41,9 @@ impl IncrementalReplayState {
             }
             if let Some(touched_funcs) = self.eligible_tier2(&batch) {
                 return self.commit_tier2(batch, &touched_funcs, step_idx, interner);
+            }
+            if let Some(touched_funcs) = self.eligible_deferred(&batch) {
+                return self.commit_deferred(batch, &touched_funcs, step_idx);
             }
         }
         self.commit_tier3(batch, step_idx, interner)
@@ -167,10 +168,24 @@ impl IncrementalReplayState {
     }
 
     fn eligible_tier2(&self, batch: &ReplayBatch) -> Option<Vec<FuncId>> {
-        if !self.all_func_digests_valid
-            || batch.alias_downgraded
+        if !self.all_func_digests_valid || self.module.funcs.len() <= 1 {
+            return None;
+        }
+        self.eligible_in_place_funcs(batch, false)
+    }
+
+    fn eligible_deferred(&self, batch: &ReplayBatch) -> Option<Vec<FuncId>> {
+        self.eligible_in_place_funcs(batch, true)
+    }
+
+    fn eligible_in_place_funcs(
+        &self,
+        batch: &ReplayBatch,
+        check_remaps: bool,
+    ) -> Option<Vec<FuncId>> {
+        if batch.alias_downgraded
             || !batch.created_regions.is_empty()
-            || self.module.funcs.len() <= 1
+            || (check_remaps && self.module.remaps.len() != batch.orig_remaps_len)
             || self.batch_may_create_multi_use_unique(batch)
         {
             return None;
@@ -182,7 +197,6 @@ impl IncrementalReplayState {
         }
         let mut funcs = Vec::new();
         let mut add_rid = |rid: RegionId| -> Option<()> {
-            // `all_func_digests_valid` already guarantees zero direct calls.
             let fid = self.region_owner_func.get(rid.index()).copied().flatten()?;
             if !funcs.contains(&fid) {
                 funcs.push(fid);
@@ -209,7 +223,9 @@ impl IncrementalReplayState {
         let dirty_nodes = map_invalid_zir(self.apply_in_place_edits(&batch, true), step_idx)?;
         self.refresh_tier1_purity(&dirty_nodes);
         map_invalid_zir(
-            self.validate_tier1_edits(
+            validate_tier1_edits_inc(
+                &self.module,
+                &self.node_tree,
                 &batch.emitted_nodes,
                 &dirty_nodes,
                 &emitted_set,
@@ -227,38 +243,6 @@ impl IncrementalReplayState {
         )?;
         self.current_digest =
             module_digest_from_trie(&self.module, &self.func_digests, &self.func_trie);
-        Ok(())
-    }
-
-    fn validate_tier1_edits(
-        &self,
-        emitted: &[NodeId],
-        dirty_nodes: &[NodeId],
-        emitted_set: &FxHashSet<NodeId>,
-        touched_rids: &[RegionId],
-    ) -> Result<(), ZirError> {
-        for &nid in emitted {
-            let rid = self.module.nodes.get(nid).map_or(RegionId(0), |n| n.region);
-            validate_emitted_node_local(&self.module, &self.node_tree, rid, nid)?;
-        }
-        for &c in dirty_nodes {
-            if !emitted_set.contains(&c) && self.node_tree.is_live(c) {
-                let rid = self.module.nodes.get(c).map_or(RegionId(0), |n| n.region);
-                for &inp in self.module.node_inputs(c).unwrap_or(&[]) {
-                    validate_def_dominates_node(&self.module, &self.node_tree, rid, c, inp)?;
-                }
-            }
-        }
-        for &rid in touched_rids {
-            for &rv in self
-                .module
-                .regions
-                .get(rid)
-                .map_or(&[][..], |r| r.results.as_slice())
-            {
-                validate_def_dominates_result(&self.module, &self.node_tree, rid, rv)?;
-            }
-        }
         Ok(())
     }
 
@@ -385,23 +369,74 @@ impl IncrementalReplayState {
             if let Some(f) = self.module.funcs.get(fid) {
                 self.func_trie.update(f.exported, old_d, new_d);
             }
-            if let Some(root) = self.module.funcs.get(fid).map(|f| f.body) {
-                if self.region_nodes_dirty[root.index()] {
-                    let nodes = self.node_tree.collect_region(root);
-                    if let Some(reg) = self.module.regions.get_mut(root) {
-                        reg.nodes = nodes;
-                    }
-                    self.region_nodes_dirty[root.index()] = false;
-                }
-                let mut purity =
-                    std::mem::replace(&mut self.idx.purity, ReplayPurityCache::empty());
-                purity.refresh_func(&self.module, &self.idx, root);
-                self.idx.purity = purity;
-            }
+            self.refresh_func_purity(fid);
         }
         self.current_digest =
             module_digest_from_trie(&self.module, &self.func_digests, &self.func_trie);
         Ok(())
+    }
+
+    fn refresh_func_purity(&mut self, fid: FuncId) {
+        if let Some(root) = self.module.funcs.get(fid).map(|f| f.body) {
+            if self.region_nodes_dirty[root.index()] {
+                let nodes = self.node_tree.collect_region(root);
+                if let Some(reg) = self.module.regions.get_mut(root) {
+                    reg.nodes = nodes;
+                }
+                self.region_nodes_dirty[root.index()] = false;
+            }
+            let mut purity = std::mem::replace(&mut self.idx.purity, ReplayPurityCache::empty());
+            purity.refresh_func(&self.module, &self.idx, root);
+            self.idx.purity = purity;
+        }
+    }
+
+    fn commit_deferred(
+        &mut self,
+        batch: ReplayBatch,
+        touched_funcs: &[FuncId],
+        step_idx: usize,
+    ) -> Result<(), LawReplayError> {
+        let all_simple = batch.emitted_nodes.iter().all(|&nid| {
+            self.module
+                .nodes
+                .get(nid)
+                .is_some_and(|n| matches!(n.kind, NodeKind::Const(_) | NodeKind::Prim(_)))
+        });
+        let dirty_nodes = map_invalid_zir(self.apply_in_place_edits(&batch, false), step_idx)?;
+        let all_top_level = batch
+            .emitted_nodes
+            .iter()
+            .chain(batch.dead_order.iter())
+            .chain(dirty_nodes.iter())
+            .all(|&nid| self.node_in_function_region(nid));
+        if all_simple && all_top_level {
+            self.refresh_tier1_purity(&dirty_nodes);
+        } else {
+            for &fid in touched_funcs {
+                self.refresh_func_purity(fid);
+            }
+        }
+        map_invalid_zir(
+            validate_deferred_edits_inc(
+                &self.module,
+                &self.node_tree,
+                &dirty_nodes,
+                &batch.subst_order,
+            ),
+            step_idx,
+        )?;
+        self.all_func_digests_valid = false;
+        self.digest_deferred = true;
+        Ok(())
+    }
+
+    fn node_in_function_region(&self, nid: NodeId) -> bool {
+        self.module
+            .nodes
+            .get(nid)
+            .and_then(|n| self.module.regions.get(n.region))
+            .is_some_and(|r| r.kind == RegionKind::Function)
     }
 
     fn commit_tier3(
@@ -410,11 +445,13 @@ impl IncrementalReplayState {
         step_idx: usize,
         interner: &Interner,
     ) -> Result<(), LawReplayError> {
+        let prev_t3 = self.tier3_commits;
         self.sync_all_dirty_regions();
         let compacted = compact_module(&mut self.module, &mut batch);
         map_invalid_zir(validate_module(&compacted), step_idx)?;
         let after = map_invalid_zir(alpha_hash_module(&compacted, interner), step_idx)?;
         *self = Self::from_owned(compacted, after, interner, false);
+        self.tier3_commits = prev_t3.saturating_add(1);
         Ok(())
     }
 }

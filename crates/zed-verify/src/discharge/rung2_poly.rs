@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zed_intern::SymId;
 use zed_num::Int;
@@ -200,8 +200,12 @@ pub(super) fn cmp_to_nonneg(
     }
 }
 
-/// Collects linear `p >= 0` premises plus single-round pairwise linear sums.
-pub(super) fn collect_nonneg_premises(premises: &[ProofExpr], limit: u64) -> Vec<SparsePoly> {
+/// Collects linear `p >= 0` premises plus single-round pairwise linear sums,
+/// failing closed with `Err(predicted_pairs)` when pairwise work exceeds `limit`.
+pub(super) fn collect_nonneg_premises(
+    premises: &[ProofExpr],
+    limit: u64,
+) -> Result<Vec<SparsePoly>, u64> {
     let mut out = Vec::new();
     for p in premises {
         if let ProofExpr::Binary { op, lhs, rhs } = p
@@ -214,6 +218,10 @@ pub(super) fn collect_nonneg_premises(premises: &[ProofExpr], limit: u64) -> Vec
         }
     }
     let base_len = out.len();
+    let pairs = (base_len as u64).saturating_mul((base_len as u64).saturating_sub(1)) / 2;
+    if pairs > limit {
+        return Err(pairs);
+    }
     for i in 0..base_len {
         for j in (i + 1)..base_len {
             if let Some(sum) = poly_add(&out[i], &out[j], limit)
@@ -225,6 +233,7 @@ pub(super) fn collect_nonneg_premises(premises: &[ProofExpr], limit: u64) -> Vec
         }
     }
     // Sound weakening: if `e - c >= 0` with `c > 0`, then `e >= c > 0` so `e >= 0`.
+    let mut seen: BTreeSet<SparsePoly> = out.iter().cloned().collect();
     let sum_len = out.len();
     for i in 0..sum_len {
         if let Some(c) = out[i].get(&Vec::new())
@@ -232,12 +241,12 @@ pub(super) fn collect_nonneg_premises(premises: &[ProofExpr], limit: u64) -> Vec
         {
             let mut weakened = out[i].clone();
             weakened.remove(&Vec::new());
-            if !weakened.is_empty() && !out.contains(&weakened) {
+            if !weakened.is_empty() && seen.insert(weakened.clone()) {
                 out.push(weakened);
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Single-round bilinear premise multiplication `p >= 0, q >= 0 => p * q >= 0`,

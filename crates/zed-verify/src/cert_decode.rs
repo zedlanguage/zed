@@ -130,7 +130,7 @@ fn read_fusion(r: &mut Reader<'_>) -> Result<FusionCert, CertError> {
     })
 }
 
-fn read_justification(r: &mut Reader<'_>) -> Result<StepJustification, CertError> {
+fn read_justification(r: &mut Reader<'_>, step_idx: usize) -> Result<StepJustification, CertError> {
     let offset = r.offset();
     match r.byte()? {
         0 => {
@@ -154,15 +154,34 @@ fn read_justification(r: &mut Reader<'_>) -> Result<StepJustification, CertError
             Ok(StepJustification::DomainFact { kind, witness })
         }
         2 => Ok(StepJustification::Fusion(read_fusion(r)?)),
+        3 => {
+            let law = read_tag(r, AlgebraLawId::from_number)?;
+            let count = r.count_min(4)?;
+            if count < 2 {
+                return Err(CertError::NonCanonicalLawSides { step: step_idx });
+            }
+            let mut sides = Vec::with_capacity(count);
+            let mut prev_digest: Option<zed_hash::Digest> = None;
+            for _ in 0..count {
+                let lw = read_linear_witness(r)?;
+                let digest = crate::cert_codec::linear_witness_digest(&lw);
+                if prev_digest.is_some_and(|p| p >= digest) {
+                    return Err(CertError::NonCanonicalLawSides { step: step_idx });
+                }
+                prev_digest = Some(digest);
+                sides.push(lw);
+            }
+            Ok(StepJustification::LawMulti { law, sides })
+        }
         tag => Err(CertError::InvalidTag { offset, tag }),
     }
 }
 
-fn read_step(r: &mut Reader<'_>) -> Result<RewriteStep, CertError> {
+fn read_step(r: &mut Reader<'_>, step_idx: usize) -> Result<RewriteStep, CertError> {
     let before = r.digest()?;
     let after = r.digest()?;
     let matched = read_ids(r)?;
-    let justification = read_justification(r)?;
+    let justification = read_justification(r, step_idx)?;
     Ok(RewriteStep {
         before,
         after,
@@ -176,8 +195,8 @@ pub(crate) fn read_verify_cert(r: &mut Reader<'_>) -> Result<VerifyCert, CertErr
     let final_addr = r.digest()?;
     let n = r.count_min(66)?;
     let mut steps = Vec::with_capacity(n);
-    for _ in 0..n {
-        steps.push(read_step(r)?);
+    for idx in 0..n {
+        steps.push(read_step(r, idx)?);
     }
     Ok(VerifyCert {
         initial,

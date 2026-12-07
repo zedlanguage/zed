@@ -84,10 +84,17 @@ fn build_discharge_batch(n: usize) -> BatchInput {
                 // Rung 5 ordered decision-list bypass
                 let mut req = DischargeRequest::soundness(
                     format!("d_{i}"),
-                    vec![ObligationBinder::new(x, BinderDomain::Int)],
-                    ProofExpr::call(p_fn, vec![ProofExpr::var(x)]),
+                    vec![
+                        ObligationBinder::new(x, BinderDomain::Int),
+                        ObligationBinder::new(y, BinderDomain::Int),
+                    ],
+                    ProofExpr::eq(
+                        ProofExpr::call(p_fn, vec![ProofExpr::var(x), ProofExpr::var(y)]),
+                        ProofExpr::call(p_fn, vec![ProofExpr::var(y), ProofExpr::var(x)]),
+                    ),
                 );
                 req.decision_list = Some(DecisionListSpec {
+                    op: p_fn,
                     clauses: vec![
                         DecisionClause {
                             key_rank: 1,

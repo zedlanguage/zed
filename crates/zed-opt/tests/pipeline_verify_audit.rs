@@ -203,7 +203,7 @@ fn assert_real_cert_mutations_rejected(
             accepted += 1;
         }
         match &step.justification {
-            StepJustification::Law { law, .. } => {
+            StepJustification::Law { law, .. } | StepJustification::LawMulti { law, .. } => {
                 let wrong = if *law == AlgebraLawId::IdentityReindex {
                     AlgebraLawId::DeadPruning
                 } else {
