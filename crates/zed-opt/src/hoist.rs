@@ -1,0 +1,24 @@
+//! Soft-Reactive Trap-Safe RVSDG Hoisting Pass (`design/05-07 §§4–5`).
+//!
+//! Strictly iterative `O(V + E)` RVSDG loop-invariant and `InitOnce` hoisting
+//! over canonical [`zed_zir::ZirModule`]:
+//! - Lifts pure, invariant subgraphs (`Const`, `Prim`) out of nested `Theta`
+//!   loops into dominating ancestor regions while preserving `validate_module`,
+//!   `plan_module_rc`, and Cranelift JIT / AOT execution semantics.
+//! - Independently re-verifies purity, `@cryptosafe`/`#secret` ceilings,
+//!   conditional region guards, and trap-safety before moving any node.
+//! - Never unguardedly hoists fallible operations (`Div`/`Mod`/`ArrayGet`/...)
+//!   out of unproven zero-trip loops (refusing fail-closed or retaining behind
+//!   lazy-init guard semantics when `lazy_guarded` is requested).
+
+#![forbid(unsafe_code)]
+
+mod model;
+mod pass;
+mod region;
+
+pub use model::{
+    DOM_HOIST_REPORT_V1, HoistDirective, HoistError, HoistKind, HoistOutcome, HoistPlan,
+    HoistRefusal, HoistRefusalReason, HoistReport, HoistWitness,
+};
+pub use pass::hoist_invariant_subgraphs;

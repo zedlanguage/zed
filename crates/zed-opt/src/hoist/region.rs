@@ -1,0 +1,279 @@
+//! Iterative RVSDG region tree construction, `Theta` invariant parameter mapping,
+//! per-region topological sorting, fallibility classification, and report hashing.
+
+#![forbid(unsafe_code)]
+
+use zed_ds::{DiGraphBuilder, Id, NodeId as DsNodeId, topo_sort};
+use zed_hash::{Digest, Domain, FastHashMap, Hasher};
+use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId, ValueOrigin, ZirModule};
+
+use super::model::{DOM_HOIST_REPORT_V1, HoistRefusal, HoistWitness};
+
+pub(super) struct RegionTree {
+    pub(super) parent_region: Vec<Option<RegionId>>,
+    pub(super) owner_node: Vec<Option<NodeId>>,
+    pub(super) loop_depth: Vec<u16>,
+    pub(super) in_cond: Vec<bool>,
+    pub(super) in_crypto: Vec<bool>,
+    pub(super) preorder: Vec<RegionId>,
+}
+
+struct WalkFrame {
+    rid: RegionId,
+    parent: Option<RegionId>,
+    owner: Option<NodeId>,
+    depth: u16,
+    cond: bool,
+    crypto: bool,
+}
+
+/// Builds the iterative RVSDG region hierarchy and outermost-first preorder list.
+pub(super) fn build_region_tree(module: &ZirModule) -> RegionTree {
+    let r_len = module.regions.len();
+    let mut parent_region = vec![None; r_len];
+    let mut owner_node = vec![None; r_len];
+    let mut loop_depth = vec![0u16; r_len];
+    let mut in_cond = vec![false; r_len];
+    let mut in_crypto = vec![false; r_len];
+    let mut preorder = Vec::with_capacity(r_len);
+
+    let mut stack: Vec<WalkFrame> = Vec::new();
+    for (_, func) in module.funcs.iter_enumerated() {
+        stack.push(WalkFrame {
+            rid: func.body,
+            parent: None,
+            owner: None,
+            depth: 0,
+            cond: false,
+            crypto: false,
+        });
+    }
+    while let Some(fr) = stack.pop() {
+        let Some(reg) = module.regions.get(fr.rid) else {
+            continue;
+        };
+        let my_depth = if reg.kind == RegionKind::ThetaBody {
+            fr.depth.saturating_add(1)
+        } else {
+            fr.depth
+        };
+        let my_cond = fr.cond
+            || matches!(
+                reg.kind,
+                RegionKind::GammaBranch
+                    | RegionKind::ElseBody
+                    | RegionKind::ElseHandler
+                    | RegionKind::ParBoolBranch
+                    | RegionKind::ParForkBranch
+            );
+        parent_region[fr.rid.index()] = fr.parent;
+        owner_node[fr.rid.index()] = fr.owner;
+        loop_depth[fr.rid.index()] = my_depth;
+        in_cond[fr.rid.index()] = my_cond;
+        in_crypto[fr.rid.index()] = fr.crypto;
+        preorder.push(fr.rid);
+
+        for &nid in &reg.nodes {
+            if let Some(node) = module.nodes.get(nid) {
+                push_children(
+                    module, fr.rid, nid, node.kind, my_depth, my_cond, fr.crypto, &mut stack,
+                );
+            }
+        }
+    }
+    RegionTree {
+        parent_region,
+        owner_node,
+        loop_depth,
+        in_cond,
+        in_crypto,
+        preorder,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pushes child RVSDG regions onto iterative tree-building worklist"
+)]
+fn push_children(
+    module: &ZirModule,
+    parent: RegionId,
+    nid: NodeId,
+    kind: NodeKind,
+    depth: u16,
+    cond: bool,
+    crypto: bool,
+    stack: &mut Vec<WalkFrame>,
+) {
+    let mut push = |rid, c_crypto| {
+        stack.push(WalkFrame {
+            rid,
+            parent: Some(parent),
+            owner: Some(nid),
+            depth,
+            cond,
+            crypto: c_crypto,
+        });
+    };
+    match kind {
+        NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => push(body, crypto),
+        NodeKind::Gamma { branches }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
+            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                push(br, crypto);
+            }
+        }
+        NodeKind::ParBool {
+            full_scan,
+            branches,
+            ..
+        } => {
+            let c_crypto = crypto || full_scan;
+            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                push(br, c_crypto);
+            }
+        }
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            push(body, crypto);
+            for arm in module.else_arms(arms).unwrap_or(&[]) {
+                push(arm.handler, crypto);
+            }
+            if let Some(def) = default_arm {
+                push(def, crypto);
+            }
+        }
+        NodeKind::Const(_)
+        | NodeKind::Prim(_)
+        | NodeKind::Apply { .. }
+        | NodeKind::PortCall { .. }
+        | NodeKind::LoadParam { .. }
+        | NodeKind::Return => {}
+    }
+}
+
+/// Maps each loop-invariant `Theta` body parameter (`results[k + 1] == params[k]`)
+/// directly to its corresponding outer `Theta` input value.
+pub(super) fn build_theta_invariant_param_map(module: &ZirModule) -> FastHashMap<ValueId, ValueId> {
+    let mut map = FastHashMap::default();
+    for (nid, node) in module.nodes.iter_enumerated() {
+        if let NodeKind::Theta { body } = node.kind
+            && let Some(breg) = module.regions.get(body)
+        {
+            let inputs = module.node_inputs(nid).unwrap_or(&[]);
+            for (slot, &pvid) in breg.params.iter().enumerate() {
+                if breg.results.get(slot + 1).copied() == Some(pvid)
+                    && let Some(&outer_v) = inputs.get(slot)
+                {
+                    map.insert(pvid, outer_v);
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Computes intra-region topological node orders in linear `O(V + E)` time.
+pub(super) fn compute_region_topo_orders(module: &ZirModule) -> Vec<Vec<NodeId>> {
+    let mut local_pos = vec![u32::MAX; module.nodes.len()];
+    for (_, reg) in module.regions.iter_enumerated() {
+        for (i, &nid) in reg.nodes.iter().enumerate() {
+            local_pos[nid.index()] = i as u32;
+        }
+    }
+    let mut orders = Vec::with_capacity(module.regions.len());
+    for (rid, reg) in module.regions.iter_enumerated() {
+        let mut gb = DiGraphBuilder::with_nodes(reg.nodes.len());
+        for (u_pos, &nid) in reg.nodes.iter().enumerate() {
+            for &inp in module.node_inputs(nid).unwrap_or(&[]) {
+                if let Some(def) = module.values.get(inp)
+                    && def.region == rid
+                    && let ValueOrigin::NodeOutput { node: src, .. } = def.origin
+                {
+                    let sp = local_pos[src.index()];
+                    if sp != u32::MAX {
+                        gb.add_edge(DsNodeId(sp), DsNodeId(u_pos as u32));
+                    }
+                }
+            }
+        }
+        let sorted = topo_sort(&gb.build()).unwrap_or_default();
+        if sorted.len() == reg.nodes.len() {
+            orders.push(sorted.into_iter().map(|d| reg.nodes[d.index()]).collect());
+        } else {
+            orders.push(reg.nodes.clone());
+        }
+    }
+    orders
+}
+
+/// Returns `true` when `ancestor` dominates (is equal to or encloses) `descendant`.
+pub(super) fn region_dominates(
+    ancestor: RegionId,
+    descendant: RegionId,
+    tree: &RegionTree,
+) -> bool {
+    let mut cur = Some(descendant);
+    while let Some(r) = cur {
+        if r == ancestor {
+            return true;
+        }
+        cur = tree.parent_region[r.index()];
+    }
+    false
+}
+
+/// Returns `true` when `kind` can emit a runtime failure atom if executed speculatively.
+pub(super) const fn is_fallible_kind(kind: NodeKind) -> bool {
+    match kind {
+        NodeKind::Prim(op) => matches!(
+            op,
+            PrimOp::Div
+                | PrimOp::Mod
+                | PrimOp::ArrayGet
+                | PrimOp::ArrayPop
+                | PrimOp::ArraySet
+                | PrimOp::MapGet
+                | PrimOp::BytesGet
+                | PrimOp::RangeGet
+                | PrimOp::MapInverse
+                | PrimOp::WriteHoleSlot
+        ),
+        _ => false,
+    }
+}
+
+/// Computes the canonical domain-separated BLAKE3 digest for a hoisting report.
+pub(super) fn compute_hoist_digest(
+    witnesses: &[HoistWitness],
+    lazy_guarded: &[NodeId],
+    refusals: &[HoistRefusal],
+) -> Digest {
+    let mut h = Hasher::new(Domain::Cert);
+    h.write_str(DOM_HOIST_REPORT_V1);
+    h.write_u64(witnesses.len() as u64);
+    for w in witnesses {
+        h.write_u64(u64::from(w.node.0));
+        h.write_u64(u64::from(w.from_region.0));
+        h.write_u64(u64::from(w.to_region.0));
+        h.write_u64(u64::from(w.from_depth));
+        h.write_u64(u64::from(w.to_depth));
+        h.write_u64(w.remapped_inputs as u64);
+    }
+    h.write_u64(lazy_guarded.len() as u64);
+    for &n in lazy_guarded {
+        h.write_u64(u64::from(n.0));
+    }
+    h.write_u64(refusals.len() as u64);
+    for r in refusals {
+        h.write_u64(u64::from(r.node.0));
+        h.write_tag(r.reason as u8);
+    }
+    h.finish()
+}

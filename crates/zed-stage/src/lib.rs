@@ -27,6 +27,7 @@ pub mod pe_barrier;
 pub mod pipeline;
 mod pipeline_pe;
 mod purity;
+pub mod reactive;
 pub mod rec_effects;
 mod rec_effects_affine;
 mod rec_effects_ast;

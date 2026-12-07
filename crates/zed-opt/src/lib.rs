@@ -28,6 +28,8 @@ pub mod fold_plan_zir;
 mod fold_plan_zir_map;
 /// Weld builder loop and map-filter-fold fusion engine with `FusionCert` emission.
 pub mod fuse;
+/// Soft-reactive trap-safe RVSDG hoisting pass lifting `InitOnce` and `LoopInvariant` subgraphs (`R9-01c/reactive-engine`).
+pub mod hoist;
 /// 28-law algebraic RVSDG rewrite engine with `zed-verify` certificate emission.
 pub mod laws;
 /// Newtonian semiring fixpoint acceleration and selective-superior best-first solvers (`R7-02a/cost-extract`).
