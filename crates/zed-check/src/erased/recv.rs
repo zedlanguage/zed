@@ -7,7 +7,9 @@ use zed_intern::SymId;
 use zed_syntax::ast::{AstArena, Expr, ExprId, Pat, PatId, Type, TypeId};
 
 use super::model::SpecContext;
-use super::walk::{CallableOrigin, ErasedIndex, WalkState, WalkTask, check_field_read};
+use super::walk::{
+    CallableOrigin, ErasedIndex, WalkState, WalkTask, check_field_read, type_contains_arrow,
+};
 
 /// Known receiver shape tracked through variables, struct fields, arrays, and calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,6 +313,7 @@ pub(super) fn step_pat(
     id: PatId,
     ctx: SpecContext,
     scrut_kind: Option<RecvKind>,
+    scrut_origin: CallableOrigin,
 ) {
     let Some(pat) = state.ast.pat(id) else {
         return;
@@ -320,32 +323,33 @@ pub(super) fn step_pat(
         _ => None,
     };
     match pat {
-        Pat::Name(sym) => stack.push(WalkTask::BindLocal(
-            *sym,
-            scrut_kind,
-            false,
-            CallableOrigin::UnknownParam,
-        )),
+        Pat::Name(sym) => stack.push(WalkTask::BindLocal(*sym, scrut_kind, false, scrut_origin)),
         Pat::Is {
             binder: Some(sym),
             ty,
         } => {
             let k = resolve_type_kind(state.ast, state.index, *ty);
-            stack.push(WalkTask::BindLocal(
-                *sym,
-                k,
-                false,
-                CallableOrigin::UnknownParam,
-            ));
+            let orig = if type_contains_arrow(state.ast, state.index, *ty) {
+                if scrut_origin == CallableOrigin::UnknownParam {
+                    CallableOrigin::UnknownFn
+                } else {
+                    scrut_origin
+                }
+            } else {
+                CallableOrigin::UnknownParam
+            };
+            stack.push(WalkTask::BindLocal(*sym, k, false, orig));
         }
         Pat::Ctor { path, fields } => {
             let ctor_sym = path.last().copied().or(scrut_struct);
-            step_pat_fields(state, stack, fields, ctx, ctor_sym, true);
+            step_pat_fields(state, stack, fields, ctx, ctor_sym, true, scrut_origin);
         }
-        Pat::Record(fields) => step_pat_fields(state, stack, fields, ctx, scrut_struct, false),
+        Pat::Record(fields) => {
+            step_pat_fields(state, stack, fields, ctx, scrut_struct, false, scrut_origin);
+        }
         Pat::Tuple(items) | Pat::Or(items) => {
             for &p in items {
-                stack.push(WalkTask::Pat(p, ctx, None));
+                stack.push(WalkTask::Pat(p, ctx, None, scrut_origin));
             }
         }
         Pat::List { items, rest } => {
@@ -354,28 +358,39 @@ pub(super) fn step_pat(
                 _ => None,
             };
             for &p in items {
-                stack.push(WalkTask::Pat(p, ctx, elem_kind));
+                stack.push(WalkTask::Pat(p, ctx, elem_kind, scrut_origin));
             }
             if let Some(sym) = rest {
-                stack.push(WalkTask::BindLocal(
-                    *sym,
-                    scrut_kind,
-                    false,
-                    CallableOrigin::UnknownParam,
-                ));
+                stack.push(WalkTask::BindLocal(*sym, scrut_kind, false, scrut_origin));
             }
         }
         Pat::Atom {
             fields, positional, ..
         } => {
             for f in fields {
-                push_pat_field_binder(stack, f.name, f.pat, ctx, None);
+                push_pat_field_binder(stack, f.name, f.pat, ctx, None, scrut_origin);
             }
             for &p in positional {
-                stack.push(WalkTask::Pat(p, ctx, None));
+                stack.push(WalkTask::Pat(p, ctx, None, scrut_origin));
             }
         }
         _ => {}
+    }
+}
+
+fn pat_field_origin(
+    state: &WalkState<'_>,
+    owner: Option<SymId>,
+    field: SymId,
+    scrut_origin: CallableOrigin,
+) -> CallableOrigin {
+    if let Some(s) = owner
+        && state.index.struct_declared_fields.contains(&(s, field))
+        && !state.index.arrow_fields.contains(&(s, field))
+    {
+        CallableOrigin::UnknownParam
+    } else {
+        scrut_origin
     }
 }
 
@@ -386,6 +401,7 @@ fn step_pat_fields(
     ctx: SpecContext,
     owner: Option<SymId>,
     lookup_field_kind: bool,
+    scrut_origin: CallableOrigin,
 ) {
     let recv = owner.map(RecvKind::Struct);
     for f in fields {
@@ -395,7 +411,8 @@ fn step_pat_fields(
         } else {
             None
         };
-        push_pat_field_binder(stack, f.name, f.pat, ctx, fk);
+        let fo = pat_field_origin(state, owner, f.name, scrut_origin);
+        push_pat_field_binder(stack, f.name, f.pat, ctx, fk, fo);
     }
 }
 
@@ -405,14 +422,10 @@ fn push_pat_field_binder(
     pat: Option<PatId>,
     ctx: SpecContext,
     kind: Option<RecvKind>,
+    origin: CallableOrigin,
 ) {
     match pat {
-        Some(sub) => stack.push(WalkTask::Pat(sub, ctx, kind)),
-        None => stack.push(WalkTask::BindLocal(
-            name,
-            kind,
-            false,
-            CallableOrigin::UnknownParam,
-        )),
+        Some(sub) => stack.push(WalkTask::Pat(sub, ctx, kind, origin)),
+        None => stack.push(WalkTask::BindLocal(name, kind, false, origin)),
     }
 }

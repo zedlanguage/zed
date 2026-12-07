@@ -8,20 +8,22 @@ use zed_ds::DenseMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
-use zed_syntax::ast::{CallArg, Expr, ExprId, Stmt};
+use zed_syntax::ast::{CallArg, DisplayExpr, Expr, ExprId, Stmt};
 
-use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
 use super::sink_demand::map_call_arg_param_indices;
-use super::sink_flow::{merge_strings, merge_u32s, push_unique_str, push_unique_u32};
 use super::sink_nested::ExprFlowVal;
 use super::sinks::TaintViolation;
 use super::transfer::TaintVal;
+use super::{
+    TaintSummary, merge_path_entries, merge_strings, merge_u32s, push_unique_str, push_unique_u32,
+};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct MappedArgSlot {
     pub(super) expr: Option<ExprId>,
     pub(super) pun_def: Option<DefId>,
+    pub(super) src_path: Vec<SymId>,
     pub(super) val: TaintVal,
     pub(super) span: Span,
 }
@@ -44,7 +46,7 @@ impl TaintBuilder<'_> {
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
         let operands = self.collect_unresolved_operands(call_eid, receiver, args, arg_vals);
-        for (i, &op) in operands.iter().enumerate() {
+        for (i, op) in operands.iter().enumerate() {
             let mut sink_names = Vec::new();
             self.collect_slot_sinks(op, &mut sink_names);
             for sink_name in &sink_names {
@@ -92,6 +94,7 @@ impl TaintBuilder<'_> {
             operands.push(MappedArgSlot {
                 expr: Some(recv_expr),
                 pun_def: None,
+                src_path: Vec::new(),
                 val: recv_val,
                 span: sp,
             });
@@ -102,6 +105,7 @@ impl TaintBuilder<'_> {
             operands.push(MappedArgSlot {
                 expr: arg.value,
                 pun_def,
+                src_path: Vec::new(),
                 val: av,
                 span: arg.span,
             });
@@ -123,7 +127,7 @@ impl TaintBuilder<'_> {
         if !rule.demands_clean_arg(0, None) {
             return;
         }
-        for (j, &other) in operands.iter().enumerate() {
+        for (j, other) in operands.iter().enumerate() {
             if j == sink_idx {
                 continue;
             }
@@ -146,7 +150,7 @@ impl TaintBuilder<'_> {
             _ => None,
         };
         let pcount = self.nodes[tid].params.len();
-        for (j, &other) in operands.iter().enumerate() {
+        for (j, other) in operands.iter().enumerate() {
             if j == fn_idx {
                 continue;
             }
@@ -167,7 +171,7 @@ impl TaintBuilder<'_> {
         }
     }
 
-    pub(super) fn collect_slot_sinks(&self, slot: MappedArgSlot, out: &mut Vec<String>) {
+    pub(super) fn collect_slot_sinks(&self, slot: &MappedArgSlot, out: &mut Vec<String>) {
         if let Some(e) = slot.expr {
             self.collect_expr_sinks(e, false, out);
         } else if let Some(d) = slot.pun_def {
@@ -175,7 +179,7 @@ impl TaintBuilder<'_> {
         }
     }
 
-    pub(super) fn collect_slot_fn_targets(&self, slot: MappedArgSlot, out: &mut Vec<u32>) {
+    pub(super) fn collect_slot_fn_targets(&self, slot: &MappedArgSlot, out: &mut Vec<u32>) {
         if let Some(e) = slot.expr {
             self.resolve_call_nodes(e, Some(e), out);
             self.collect_expr_fn_targets(e, out);
@@ -258,13 +262,23 @@ impl TaintBuilder<'_> {
             | Expr::Index {
                 receiver: inner, ..
             } => stack.push(*inner),
-            Expr::Array(items) | Expr::Tuple(items) => stack.extend(items.iter().copied()),
+            Expr::Array(items) | Expr::Tuple(items) | Expr::Display(DisplayExpr::Set(items)) => {
+                stack.extend(items.iter().copied());
+            }
+            Expr::Display(DisplayExpr::Map(pairs)) => {
+                for &(k, v) in pairs {
+                    stack.push(k);
+                    stack.push(v);
+                }
+            }
+            Expr::For { body, .. } => stack.push(*body),
             _ => {}
         }
     }
 
     /// Maps receiver, explicit/punned arguments, and omitted parameter defaults
-    /// onto canonical callee parameter indices (`0..slot_count`).
+    /// onto canonical callee parameter indices (`0..slot_count`), returning both
+    /// mapped slots and `supplied` flags so omitted defaults can be dispatched.
     #[expect(
         clippy::too_many_arguments,
         reason = "slot builder maps receiver, explicit/punned call args, and omitted defaults onto callee slots"
@@ -279,7 +293,7 @@ impl TaintBuilder<'_> {
         param_offset: usize,
         recv_span: Span,
         summaries: &[TaintSummary],
-    ) -> Vec<MappedArgSlot> {
+    ) -> (Vec<MappedArgSlot>, Vec<bool>) {
         let meta = &self.nodes[callee_nid];
         let call_span = self.ast.expr_span(call_eid).unwrap_or(recv_span);
         let param_indices = map_call_arg_param_indices(meta, args, param_offset);
@@ -290,6 +304,7 @@ impl TaintBuilder<'_> {
             MappedArgSlot {
                 expr: None,
                 pun_def: None,
+                src_path: Vec::new(),
                 val: TaintVal::CLEAN,
                 span: call_span,
             };
@@ -300,6 +315,7 @@ impl TaintBuilder<'_> {
             slots[idx] = MappedArgSlot {
                 expr: if idx == 0 { receiver_expr } else { None },
                 pun_def: None,
+                src_path: Vec::new(),
                 val: arg_vals[idx],
                 span: recv_span,
             };
@@ -313,25 +329,119 @@ impl TaintBuilder<'_> {
                 slots[pidx] = MappedArgSlot {
                     expr: arg.value,
                     pun_def: resolve_pun_def(self.resolved, call_eid, pos, arg),
+                    src_path: Vec::new(),
                     val: av,
                     span: arg.span,
                 };
             }
         }
+        self.fill_omitted_default_slots(callee_nid, &supplied, call_span, summaries, &mut slots);
+        (slots, supplied)
+    }
+
+    fn fill_omitted_default_slots(
+        &self,
+        callee_nid: usize,
+        supplied: &[bool],
+        call_span: Span,
+        summaries: &[TaintSummary],
+        slots: &mut [MappedArgSlot],
+    ) {
+        let meta = &self.nodes[callee_nid];
+        let mut prev_vals: Vec<TaintVal> = slots.iter().map(|s| s.val).collect();
         for (pidx, p) in meta.params.iter().enumerate() {
-            if pidx < slot_count
+            if pidx < slots.len()
                 && !supplied[pidx]
                 && let Some(dnid) = p.default_nid
             {
-                slots[pidx] = MappedArgSlot {
+                let dtv =
+                    self.eval_omitted_param_default(dnid as usize, summaries, &prev_vals[..pidx]);
+                prev_vals[pidx] = dtv;
+                let mut slot = MappedArgSlot {
                     expr: p.default_expr,
                     pun_def: None,
-                    val: self.default_node_val(dnid as usize, summaries),
+                    src_path: Vec::new(),
+                    val: dtv,
                     span: call_span,
                 };
+                if let Some(flows) = self.flows.fn_ret_param_flows.get(&dnid)
+                    && let Some(rf) = flows
+                        .iter()
+                        .find(|rf| rf.dst_path.is_empty() && rf.param_idx < pidx)
+                {
+                    let src = &slots[rf.param_idx];
+                    let mut combined_path = src.src_path.clone();
+                    combined_path.extend_from_slice(&rf.src_path);
+                    slot.expr = src.expr;
+                    slot.pun_def = src.pun_def;
+                    slot.src_path = combined_path;
+                    slot.span = src.span;
+                }
+                slots[pidx] = slot;
             }
         }
-        slots
+    }
+
+    pub(super) fn flow_from_fn_returns(&self, cnids: &[u32]) -> ExprFlowVal {
+        let mut out = ExprFlowVal::default();
+        for &cnid in cnids {
+            if let Some(s) = self.flows.fn_ret_sinks.get(&cnid) {
+                merge_strings(&mut out.sinks, s);
+            }
+            if let Some(f) = self.flows.fn_ret_fns.get(&cnid) {
+                merge_u32s(&mut out.fns, f);
+            }
+            if let Some(fs) = self.flows.fn_ret_field_sinks.get(&cnid) {
+                merge_path_entries(&mut out.field_sinks, fs);
+            }
+            if let Some(ff) = self.flows.fn_ret_field_fns.get(&cnid) {
+                merge_path_entries(&mut out.field_fns, ff);
+            }
+        }
+        out
+    }
+
+    /// Collects all fn node IDs reachable directly or inside nested struct
+    /// fields of `eid` (for Phase-2 call-graph edge wiring).
+    pub(super) fn collect_expr_all_fn_nids(&self, eid: ExprId, out: &mut Vec<u32>) {
+        let flow = self.eval_expr_flow(eid);
+        merge_u32s(out, &flow.fns);
+        for (_, fv) in &flow.field_fns {
+            merge_u32s(out, fv);
+        }
+    }
+
+    /// Collects sinks and callable node IDs at exact `slot.src_path + field_path` inside `slot`.
+    pub(super) fn collect_slot_path_flows(
+        &self,
+        slot: &MappedArgSlot,
+        field_path: &[SymId],
+        sinks_out: &mut Vec<String>,
+        fns_out: &mut Vec<u32>,
+    ) {
+        let flow = if let Some(e) = slot.expr {
+            self.eval_expr_flow(e)
+        } else if let Some(d) = slot.pun_def {
+            self.flow_for_def(d)
+        } else {
+            return;
+        };
+        let mut combined = slot.src_path.clone();
+        combined.extend_from_slice(field_path);
+        for (_, sv) in flow
+            .field_sinks
+            .iter()
+            .filter(|(p, _)| p.as_slice() == combined.as_slice())
+        {
+            merge_strings(sinks_out, sv);
+        }
+        for (_, fv) in flow
+            .field_fns
+            .iter()
+            .filter(|(p, _)| p.as_slice() == combined.as_slice())
+        {
+            merge_u32s(fns_out, fv);
+        }
     }
 }
 
@@ -369,117 +479,4 @@ pub(super) fn expr_may_name_direct_sink(
         }),
         _ => false,
     }
-}
-
-pub(super) fn project_flow_field(
-    rv: ExprFlowVal,
-    field: SymId,
-    allow_fallback: bool,
-) -> ExprFlowVal {
-    let had_fields = !rv.field_sinks.is_empty() || !rv.field_fns.is_empty();
-    let mut out = project_flow_by_path(&rv, &[field]);
-    if !had_fields && allow_fallback {
-        out.sinks = rv.sinks;
-        out.fns = rv.fns;
-    }
-    out
-}
-
-pub(super) fn finish_flow_with(paths: &[Vec<SymId>], vals: &mut Vec<ExprFlowVal>) -> ExprFlowVal {
-    let total = 1 + paths.len();
-    let start = vals.len().saturating_sub(total);
-    let mut drained = vals.drain(start..);
-    let base = drained.next().unwrap_or_default();
-    let mut out = ExprFlowVal {
-        sinks: Vec::new(),
-        fns: Vec::new(),
-        field_sinks: base
-            .field_sinks
-            .into_iter()
-            .filter(|(p, _)| !paths.iter().any(|up| !up.is_empty() && p.starts_with(up)))
-            .collect(),
-        field_fns: base
-            .field_fns
-            .into_iter()
-            .filter(|(p, _)| !paths.iter().any(|up| !up.is_empty() && p.starts_with(up)))
-            .collect(),
-    };
-    for (upath, uval) in paths.iter().zip(drained) {
-        out.attach_under_path(upath, &uval);
-    }
-    out
-}
-
-pub(super) fn project_flow_by_path(flow: &ExprFlowVal, path: &[SymId]) -> ExprFlowVal {
-    if path.is_empty() {
-        return ExprFlowVal {
-            sinks: flow.sinks.clone(),
-            fns: flow.fns.clone(),
-            field_sinks: flow.field_sinks.clone(),
-            field_fns: flow.field_fns.clone(),
-        };
-    }
-    let mut out = ExprFlowVal::default();
-    project_entries_by_path(
-        &flow.field_sinks,
-        path,
-        &mut out.sinks,
-        &mut out.field_sinks,
-    );
-    project_entries_by_path(&flow.field_fns, path, &mut out.fns, &mut out.field_fns);
-    out
-}
-
-fn project_entries_by_path<T: PartialEq + Clone>(
-    src: &[(Vec<SymId>, Vec<T>)],
-    path: &[SymId],
-    direct_out: &mut Vec<T>,
-    sub_out: &mut Vec<(Vec<SymId>, Vec<T>)>,
-) {
-    for (p, vals) in src {
-        if p.as_slice() == path {
-            merge_unique(direct_out, vals);
-        } else if p.starts_with(path) {
-            merge_path_one(sub_out, &p[path.len()..], vals);
-        }
-    }
-}
-
-pub(super) fn merge_unique<T: PartialEq + Clone>(dst: &mut Vec<T>, src: &[T]) -> bool {
-    let mut changed = false;
-    for item in src {
-        if !dst.contains(item) {
-            dst.push(item.clone());
-            changed = true;
-        }
-    }
-    changed
-}
-
-pub(super) fn merge_path_one<T: PartialEq + Clone>(
-    dst: &mut Vec<(Vec<SymId>, Vec<T>)>,
-    path: &[SymId],
-    vals: &[T],
-) -> bool {
-    if let Some((_, cur)) = dst.iter_mut().find(|(p, _)| p.as_slice() == path) {
-        return merge_unique(cur, vals);
-    }
-    let mut v = Vec::new();
-    merge_unique(&mut v, vals);
-    if !v.is_empty() {
-        dst.push((path.to_vec(), v));
-        return true;
-    }
-    false
-}
-
-pub(super) fn merge_path_entries<T: PartialEq + Clone>(
-    dst: &mut Vec<(Vec<SymId>, Vec<T>)>,
-    src: &[(Vec<SymId>, Vec<T>)],
-) -> bool {
-    let mut changed = false;
-    for (p, vals) in src {
-        changed |= merge_path_one(dst, p, vals);
-    }
-    changed
 }

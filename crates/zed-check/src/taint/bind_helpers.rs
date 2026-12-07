@@ -9,12 +9,14 @@ use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, BoundaryItem, Decl, DeclId, ExprId, IndexKey, InitTarget, Stmt, StmtId, TypeId,
+    BindTarget, BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, Stmt, StmtId,
+    TypeId,
 };
 
 use super::analyze::{CallableMeta, TaintBuilder, TaintNodeKey};
 use super::hof_carry::push_indexed_extra_exprs;
 use super::lattice::TaintSet;
+use super::param_flow::ParamPathBind;
 use super::transfer::{
     DeclTaintAnnots, TaintVal, extract_ast_type_taint, extract_secret_subset,
     is_taint_label_builtin_port,
@@ -50,6 +52,7 @@ impl<'a> TaintBuilder<'a> {
             decl_def,
             span,
             meta.declared_taint,
+            parent,
         );
         let owner = if is_top {
             let nid = self.register_top_bind(
@@ -206,6 +209,7 @@ impl<'a> TaintBuilder<'a> {
         decl_def: Option<DefId>,
         span: Span,
         annot_taint: Option<TaintSet>,
+        owner_nid: Option<u32>,
     ) {
         let mut defs: Vec<DefId> = decl_id
             .map(|did| self.resolved.decl_all_defs(did).to_vec())
@@ -227,9 +231,7 @@ impl<'a> TaintBuilder<'a> {
         if defs.is_empty() {
             return;
         }
-        if targets.len() == 1 {
-            self.raw_alias_binds.push((defs[0], value));
-        }
+        self.push_alias_binds(targets, &defs, value, owner_nid);
         let is_port = is_taint_label_builtin_port(self.ast, value, self.interner);
         let mut t = annot_taint.unwrap_or(TaintSet::CLEAN);
         if let Some(tid) = ty
@@ -251,6 +253,32 @@ impl<'a> TaintBuilder<'a> {
                     .and_modify(|v| *v = v.join(TaintVal::from_set(t, sec)))
                     .or_insert_with(|| TaintVal::from_set(t, sec));
             }
+        }
+    }
+
+    fn push_alias_binds(
+        &mut self,
+        targets: &[BindTarget],
+        defs: &[DefId],
+        value: ExprId,
+        owner_nid: Option<u32>,
+    ) {
+        if let Some(Expr::Tuple(es)) = self.ast.expr(self.peel_tail_expr(value))
+            && es.len() == targets.len()
+        {
+            let mut di = 0usize;
+            for (ti, t) in targets.iter().enumerate() {
+                if matches!(t, BindTarget::Name(_)) {
+                    if let Some(&d) = defs.get(di) {
+                        self.raw_alias_binds.push((d, es[ti], owner_nid));
+                    }
+                    di += 1;
+                }
+            }
+            return;
+        }
+        for &d in defs {
+            self.raw_alias_binds.push((d, value, owner_nid));
         }
     }
 
@@ -276,49 +304,13 @@ impl<'a> TaintBuilder<'a> {
         }
     }
 
-    pub(super) fn push_stmt_indexed_extras(&self, sid: StmtId, kids: &mut Vec<ExprId>) {
-        match self.ast.stmt(sid) {
-            Some(Stmt::IndexedDef {
-                keys, boundaries, ..
-            }) => push_indexed_extra_exprs(keys, boundaries, kids),
-            Some(&Stmt::Decl(mut did)) => {
-                while let Some(Decl::Annotated { decl, .. }) = self.ast.decl(did) {
-                    did = *decl;
-                }
-                if let Some(Decl::IndexedDef {
-                    keys, boundaries, ..
-                }) = self.ast.decl(did)
-                {
-                    push_indexed_extra_exprs(keys, boundaries, kids);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn eval_indexed_local_val(
-        &self,
-        keys: &[IndexKey],
-        value: ExprId,
-        boundaries: &[BoundaryItem],
-        expr_vals: &DenseMap<u32, TaintVal>,
-    ) -> TaintVal {
-        let mut tv = self.live_val(value, expr_vals);
-        let mut extras = Vec::new();
-        push_indexed_extra_exprs(keys, boundaries, &mut extras);
-        for ex in extras {
-            tv = tv.join(self.live_val(ex, expr_vals));
-        }
-        tv
-    }
-
     pub(super) fn bind_stmt_locals(
         &mut self,
         sid: StmtId,
         expr_vals: &DenseMap<u32, TaintVal>,
         locals: &mut FastHashMap<DefId, TaintVal>,
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
-        param_paths: &mut FastHashMap<DefId, (u64, Vec<SymId>)>,
+        param_paths: &mut FastHashMap<DefId, ParamPathBind>,
     ) {
         let sp = self.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
         match self.ast.stmt(sid) {
@@ -390,7 +382,7 @@ impl<'a> TaintBuilder<'a> {
         expr_vals: &DenseMap<u32, TaintVal>,
         locals: &mut FastHashMap<DefId, TaintVal>,
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
-        param_paths: &mut FastHashMap<DefId, (u64, Vec<SymId>)>,
+        param_paths: &mut FastHashMap<DefId, ParamPathBind>,
     ) {
         while let Some(Decl::Annotated { decl, .. }) = self.ast.decl(did) {
             did = *decl;
@@ -446,24 +438,28 @@ impl<'a> TaintBuilder<'a> {
         expr_vals: &DenseMap<u32, TaintVal>,
         locals: &mut FastHashMap<DefId, TaintVal>,
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
-        param_paths: &mut FastHashMap<DefId, (u64, Vec<SymId>)>,
+        param_paths: &mut FastHashMap<DefId, ParamPathBind>,
     ) {
         let tv = expr_vals.get(value.0).copied().unwrap_or(TaintVal::CLEAN);
+        let tuple_elems: Option<Vec<ExprId>> = match self.ast.expr(self.peel_tail_expr(value)) {
+            Some(Expr::Tuple(es)) if es.len() == targets.len() => Some(es.clone()),
+            _ => None,
+        };
         let mut named_idx = 0usize;
-        for t in targets {
+        for (ti, t) in targets.iter().enumerate() {
             if let BindTarget::Name(sym) = t {
                 let def = decl_defs
                     .get(named_idx)
                     .copied()
                     .or_else(|| self.binder_defs.get(&(*sym, sp)).copied());
                 named_idx += 1;
+                let rhs_expr = tuple_elems.as_ref().map_or(value, |es| es[ti]);
                 if let Some(d) = def {
-                    if targets.len() == 1
-                        && let Some((pmask, path)) =
-                            self.extract_param_field_access(value, param_paths, expr_vals)
-                        && !path.is_empty()
+                    if (targets.len() == 1 || tuple_elems.is_some())
+                        && let Some(bind) =
+                            self.extract_param_path_bind(rhs_expr, param_paths, expr_vals)
                     {
-                        param_paths.insert(d, (pmask, path));
+                        param_paths.insert(d, bind);
                     }
                     let declared = self.def_var_taint.get(&d).copied();
                     let tv = declared.map_or(tv, |v| tv.join(v.strip_param_masks()));

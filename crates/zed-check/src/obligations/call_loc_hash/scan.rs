@@ -9,14 +9,16 @@ use zed_syntax::ast::{
     AstArena, BindTarget, CallArg, Decl, DeclId, ExprId, PushTarget, StructField,
 };
 
-use crate::erased::{is_builtin_impure_name, supplied_struct_fields};
+use crate::erased::{
+    collect_nested_struct_and_type_decls, is_builtin_impure_name, supplied_struct_fields,
+};
 use crate::struct_import::UnitStructTable;
 
 use super::super::call_loc_hash_ast::{has_annot, is_diagnostic_name, peel_annots};
 use super::env::{CALL_LOCATION_IDENT, DiagFnIndex, sym_str};
 use super::scan_step::{
-    ScanTask, push_annot_arg_tasks, push_fn_tasks, push_indexed_tasks, record_nested_capture,
-    run_scan, scan_owned_expr,
+    ScanTask, propagate_owner_set, push_annot_arg_tasks, push_fn_tasks, push_indexed_tasks,
+    record_nested_capture, run_scan, scan_owned_expr,
 };
 
 type ImportedDefaultEdge = ((SymId, SymId), (SymId, SymId));
@@ -42,10 +44,16 @@ pub(in super::super) fn collect_diag_fn_index(
     top_decls: &[DeclId],
     interner: &Interner,
 ) -> DiagFnIndex {
-    let struct_table = UnitStructTable::from_top_decls(ast, top_decls);
+    let nested_types = collect_nested_struct_and_type_decls(ast, top_decls);
+    let all_struct_decls: Vec<DeclId> = top_decls
+        .iter()
+        .chain(nested_types.iter())
+        .copied()
+        .collect();
+    let struct_table = UnitStructTable::from_top_decls(ast, &all_struct_decls);
     let mut top = TopClass::default();
     let mut imported_default_edges: Vec<ImportedDefaultEdge> = Vec::new();
-    for &did in top_decls {
+    for &did in &all_struct_decls {
         classify_top_decl(
             ast,
             did,
@@ -180,7 +188,9 @@ fn classify_top_decl(
                 if let BindTarget::Name(sym) = t {
                     top.all_top_callables.insert(*sym);
                     top.user_top_free_names.insert(*sym);
-                    if !is_diag {
+                    if is_diag {
+                        top.diag_fns.insert(*sym);
+                    } else {
                         top.non_diag_top.insert(*sym);
                         top.plain_top.insert(*sym);
                     }
@@ -194,7 +204,7 @@ fn classify_top_decl(
             let mut order = Vec::with_capacity(flat.len());
             for ff in flat {
                 order.push(ff.name);
-                if ff.from_import && ff.default.is_some() {
+                if ff.default.is_some() && ff.owner_struct != *name {
                     imported_default_edges.push(((ff.owner_struct, ff.name), (*name, ff.name)));
                 }
             }
@@ -212,22 +222,6 @@ fn classify_top_decl(
             }
         }
         _ => {}
-    }
-}
-
-fn propagate_owner_set(
-    set: &mut FastHashSet<FnOwner>,
-    callers_of: &FastHashMap<FnOwner, Vec<FnOwner>>,
-) {
-    let mut work: Vec<FnOwner> = set.iter().copied().collect();
-    while let Some(callee) = work.pop() {
-        if let Some(callers) = callers_of.get(&callee) {
-            for &caller in callers {
-                if set.insert(caller) {
-                    work.push(caller);
-                }
-            }
-        }
     }
 }
 
@@ -449,24 +443,7 @@ fn scan_top_decl(
             return;
         }
         Some(Decl::Struct { name, fields, .. }) => {
-            for f in fields {
-                if let StructField::Typed {
-                    name: fname,
-                    default: Some(def),
-                    ..
-                } = f
-                {
-                    scan_owned_expr(
-                        sc,
-                        FnOwner::StructDefault(*name, *fname),
-                        false,
-                        &[],
-                        *def,
-                        stack,
-                        kids,
-                    );
-                }
-            }
+            scan_top_struct_defaults(sc, *name, fields, stack, kids);
             return;
         }
         Some(Decl::Expr(value)) => {
@@ -482,8 +459,40 @@ fn scan_top_decl(
             push_annot_arg_tasks(stack, &annots);
             push_indexed_tasks(stack, keys, *value, boundaries);
         }
+        Some(Decl::Push { target, value }) => {
+            push_annot_arg_tasks(stack, &annots);
+            stack.extend(target.keys.iter().copied().map(ScanTask::Expr));
+            stack.push(ScanTask::Expr(*value));
+        }
         _ => return,
     }
     run_scan(sc, stack, kids);
     sc.frames.clear();
+}
+
+fn scan_top_struct_defaults(
+    sc: &mut UnitScan<'_>,
+    name: SymId,
+    fields: &[StructField],
+    stack: &mut Vec<ScanTask>,
+    kids: &mut Vec<ExprId>,
+) {
+    for f in fields {
+        if let StructField::Typed {
+            name: fname,
+            default: Some(def),
+            ..
+        } = f
+        {
+            scan_owned_expr(
+                sc,
+                FnOwner::StructDefault(name, *fname),
+                false,
+                &[],
+                *def,
+                stack,
+                kids,
+            );
+        }
+    }
 }

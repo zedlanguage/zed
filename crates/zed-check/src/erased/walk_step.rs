@@ -204,11 +204,12 @@ fn step_expr_control(
             stack.push(WalkTask::Expr(*cond, ctx));
         }
         Expr::Else { expr, arms } => {
+            let base_origin = expr_callable_origin(state, *expr);
             for arm in arms.iter().rev() {
                 stack.push(WalkTask::PopScope);
                 push_expr_with_target(stack, arm.body, ctx, target);
                 if let Some(pat) = arm.pat {
-                    stack.push(WalkTask::Pat(pat, ctx, None));
+                    stack.push(WalkTask::Pat(pat, ctx, None, base_origin));
                 }
                 stack.push(WalkTask::EnterScope);
             }
@@ -216,13 +217,14 @@ fn step_expr_control(
         }
         Expr::Match { scrutinee, arms } => {
             let scrut_kind = infer_receiver_kind(state, *scrutinee);
+            let scrut_origin = expr_callable_origin(state, *scrutinee);
             for arm in arms.iter().rev() {
                 stack.push(WalkTask::PopScope);
                 push_expr_with_target(stack, arm.body, ctx, target);
                 if let Some(g) = arm.guard {
                     stack.push(WalkTask::Expr(g, ctx));
                 }
-                stack.push(WalkTask::Pat(arm.pat, ctx, scrut_kind));
+                stack.push(WalkTask::Pat(arm.pat, ctx, scrut_kind, scrut_origin));
                 stack.push(WalkTask::EnterScope);
             }
             stack.push(WalkTask::Expr(*scrutinee, ctx));
@@ -269,20 +271,9 @@ fn step_for_expr(
         stack.push(WalkTask::Expr(g, ctx));
     }
     for g in gens.iter().rev() {
-        if g.binders.len() == 1
-            && let BindTarget::Name(sym) = g.binders[0]
-        {
-            stack.push(WalkTask::BindForElem(sym, g.iter));
-        } else {
-            for b in &g.binders {
-                if let BindTarget::Name(sym) = b {
-                    stack.push(WalkTask::BindLocal(
-                        *sym,
-                        None,
-                        false,
-                        CallableOrigin::UnknownParam,
-                    ));
-                }
+        for b in &g.binders {
+            if let BindTarget::Name(sym) = b {
+                stack.push(WalkTask::BindForElem(*sym, g.iter));
             }
         }
         stack.push(WalkTask::Expr(g.iter, ctx));

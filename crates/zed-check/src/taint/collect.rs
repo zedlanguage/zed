@@ -23,7 +23,13 @@ use super::transfer::{
 
 impl TaintBuilder<'_> {
     pub(super) fn collect_unit(&mut self, top_decls: &[DeclId]) {
-        let struct_table = UnitStructTable::from_top_decls(self.ast, top_decls);
+        let nested_types = crate::erased::collect_nested_struct_and_type_decls(self.ast, top_decls);
+        let all_struct_decls: Vec<DeclId> = top_decls
+            .iter()
+            .chain(nested_types.iter())
+            .copied()
+            .collect();
+        let struct_table = UnitStructTable::from_top_decls(self.ast, &all_struct_decls);
         let mut decl_work: Vec<(DeclId, bool, bool, Option<u32>)> = top_decls
             .iter()
             .rev()
@@ -314,7 +320,7 @@ impl TaintBuilder<'_> {
                     expr,
                     Expr::Match { .. } | Expr::Else { .. } | Expr::For { .. }
                 ) {
-                    self.collect_pat_flow_binds(expr);
+                    self.collect_pat_flow_binds(expr, parent);
                 }
                 kids.clear();
                 push_non_block_children(expr, kids);
@@ -353,7 +359,7 @@ impl TaintBuilder<'_> {
         }) = self.ast.stmt(sid)
         {
             let sp = self.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
-            self.record_bind_meta(targets, *ty, *value, None, None, sp, None);
+            self.record_bind_meta(targets, *ty, *value, None, None, sp, None, parent);
         }
         kids.clear();
         push_stmt_body_exprs(self.ast, sid, kids);

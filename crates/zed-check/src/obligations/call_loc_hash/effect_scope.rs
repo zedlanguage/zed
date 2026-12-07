@@ -5,13 +5,14 @@
 
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::{
-    AstArena, BindTarget, CallArg, Decl, DeclId, Expr, ExprId, InitTarget, Param, Pat, PatId, Stmt,
-    StmtId,
+    AstArena, BindTarget, CallArg, Expr, ExprId, InitTarget, Param, Pat, PatId, Stmt, StmtId,
 };
 
-use super::super::call_loc_hash_ast::{has_annot, peel_annots};
+use crate::struct_import::assign_param_call_args;
+
 use super::effect::{EffFrame, classify_local_rhs_callable};
 use super::env::{ScopedDiagEnv, is_diag_push_target, is_primed_loop_push};
+use super::nested::{collect_indexed_exprs, step_scoped_decl_stmt};
 
 #[expect(
     clippy::too_many_arguments,
@@ -228,14 +229,12 @@ fn push_iife_frames(
             eval_kids.push(v);
         }
     }
+    let assigned = assign_param_call_args(params, args);
     for (idx, p) in params.iter().enumerate() {
         if let Some(d) = p.default {
             eval_kids.push(d);
         }
-        let matched = args
-            .iter()
-            .find(|a| a.label == Some(p.name))
-            .or_else(|| args.get(idx).filter(|a| a.label.is_none()));
+        let matched = assigned[idx];
         let (is_imp, is_unk) = if let Some(arg) = matched {
             if let Some(v) = arg.value {
                 classify_local_rhs_callable(ast, interner, env, v)
@@ -312,30 +311,19 @@ pub(super) fn step_scoped_stmt(
                     frames.push(EffFrame::BindLocalFlags(*sym, imp, unk));
                 }
             }
-            frames.push(EffFrame::Eval {
-                eid: *value,
-                check_control,
-                in_loop,
-            });
+            push_eval(frames, *value, check_control, in_loop);
         }
         Some(Stmt::Initial { target, value, .. }) => {
-            let (imp, unk) = classify_local_rhs_callable(ast, interner, env, *value);
-            match target {
-                InitTarget::Typed { name, .. } => {
-                    frames.push(EffFrame::BindLocalFlags(*name, imp, unk));
-                }
-                InitTarget::Names(ns) => {
-                    for &n in ns {
-                        frames.push(EffFrame::BindLocalFlags(n, imp, unk));
-                    }
-                }
-                InitTarget::FrameBoundary { .. } | InitTarget::Indexed { .. } => {}
-            }
-            frames.push(EffFrame::Eval {
-                eid: *value,
+            step_initial_stmt(
+                ast,
+                interner,
+                env,
+                target,
+                *value,
                 check_control,
                 in_loop,
-            });
+                frames,
+            );
         }
         Some(Stmt::Push { target, value }) => {
             if !is_primed_loop_push(target, interner) && !is_diag_push_target(target, env, interner)
@@ -348,11 +336,19 @@ pub(super) fn step_scoped_stmt(
             push_stmt_expr_list(&es, check_control, in_loop, frames, vals);
         }
         Some(Stmt::Expr(e) | Stmt::While(e) | Stmt::Until(e)) => {
-            frames.push(EffFrame::Eval {
-                eid: *e,
-                check_control,
-                in_loop,
-            });
+            push_eval(frames, *e, check_control, in_loop);
+        }
+        Some(Stmt::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => {
+            frames.push(EffFrame::BindLocalFlags(*name, false, false));
+            let mut es = Vec::new();
+            collect_indexed_exprs(keys, *value, boundaries, &mut es);
+            push_stmt_expr_list(&es, check_control, in_loop, frames, vals);
         }
         Some(Stmt::Decl(did)) => {
             step_scoped_decl_stmt(
@@ -372,60 +368,32 @@ pub(super) fn step_scoped_stmt(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "nested declaration statement handler checks annotations, updates local env, and queues exprs"
+    reason = "initial statement helper classifies rhs callable and queues init bindings"
 )]
-fn step_scoped_decl_stmt(
+fn step_initial_stmt(
     ast: &AstArena,
     interner: &Interner,
     env: &mut ScopedDiagEnv<'_>,
-    did: DeclId,
+    target: &InitTarget,
+    value: ExprId,
     check_control: bool,
     in_loop: bool,
     frames: &mut Vec<EffFrame>,
-    vals: &mut Vec<bool>,
 ) {
-    let (annots, inner) = peel_annots(ast, did);
-    let mut annot_exprs: Vec<ExprId> = annots
-        .iter()
-        .flat_map(|a| a.args.iter().filter_map(|arg| arg.value))
-        .collect();
-    match ast.decl(inner) {
-        Some(Decl::Push { target, value }) => {
-            if !is_primed_loop_push(target, interner) && !is_diag_push_target(target, env, interner)
-            {
-                vals.push(true);
-                return;
+    let (imp, unk) = classify_local_rhs_callable(ast, interner, env, value);
+    match target {
+        InitTarget::Typed { name, .. } => frames.push(EffFrame::BindLocalFlags(*name, imp, unk)),
+        InitTarget::Names(ns) => {
+            for &n in ns {
+                frames.push(EffFrame::BindLocalFlags(n, imp, unk));
             }
-            annot_exprs.extend(target.keys.iter().copied());
-            annot_exprs.push(*value);
-            push_stmt_expr_list(&annot_exprs, check_control, in_loop, frames, vals);
         }
-        Some(Decl::Function { name, .. } | Decl::Method { name, .. }) => {
-            let is_diag =
-                has_annot(&annots, interner, "diagnostic") || has_annot(&annots, interner, "log");
-            let (_, is_impure) = env.eval_nested_fn_flags(interner, inner, is_diag);
-            env.set_local_diag(*name, is_diag, false, is_impure);
-            push_stmt_expr_list(&annot_exprs, check_control, in_loop, frames, vals);
-        }
-        Some(Decl::Bind { targets, value, .. }) => {
-            let (imp, unk) = classify_local_rhs_callable(ast, interner, env, *value);
-            for t in targets {
-                if let BindTarget::Name(sym) = t {
-                    frames.push(EffFrame::BindLocalFlags(*sym, imp, unk));
-                }
-            }
-            annot_exprs.push(*value);
-            push_stmt_expr_list(&annot_exprs, check_control, in_loop, frames, vals);
-        }
-        Some(Decl::Expr(e)) => {
-            annot_exprs.push(*e);
-            push_stmt_expr_list(&annot_exprs, check_control, in_loop, frames, vals);
-        }
-        _ => push_stmt_expr_list(&annot_exprs, check_control, in_loop, frames, vals),
+        InitTarget::FrameBoundary { .. } | InitTarget::Indexed { .. } => {}
     }
+    push_eval(frames, value, check_control, in_loop);
 }
 
-fn push_stmt_expr_list(
+pub(super) fn push_stmt_expr_list(
     es: &[ExprId],
     check_control: bool,
     in_loop: bool,

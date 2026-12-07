@@ -31,6 +31,7 @@ pub use model::{
     ErasedFieldSpec, ErasedInterfacePredicate, ErasedInterfaceSpec, ErasedLayoutField,
     ErasedLayoutPlan, ErasedProviderSpec, ErasedRefusal, SpecContext,
 };
+pub(crate) use nested_decls::collect_nested_struct_and_type_decls;
 
 /// Returns `true` iff `sym` names an external-effect built-in (`readsExternal`
 /// or `writesExternal`) forbidden inside `@erased` specification expressions

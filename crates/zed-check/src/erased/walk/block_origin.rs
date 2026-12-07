@@ -7,15 +7,15 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_syntax::ast::{
     AstArena, BindTarget, CallArg, Decl, DeclId, Expr, ExprId, InitTarget, RecordField, Stmt,
-    StmtId, Type, TypeId,
+    StmtId,
 };
 
+use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 use crate::erased::supplied_struct_fields;
 
-use super::origin::{
-    CallableOrigin, OriginFrame, nested_decl_origin, push_type_args, type_contains_arrow,
-};
-use super::{ErasedIndex, WalkState};
+use super::super::nested_decls::collect_callable_pat_binders;
+use super::origin::{CallableOrigin, OriginFrame, nested_decl_origin};
+use super::{ErasedIndex, WalkState, infer_receiver_struct};
 
 #[derive(Clone, Copy)]
 enum BlockLocal {
@@ -228,6 +228,25 @@ fn record_block_decl_local(
     }
 }
 
+fn is_scalar_origin_expr(expr: Option<&Expr>) -> bool {
+    matches!(
+        expr,
+        Some(
+            Expr::Int(_)
+                | Expr::Rat(_)
+                | Expr::Float(_)
+                | Expr::String(_)
+                | Expr::Bool(_)
+                | Expr::Atom(_)
+                | Expr::Unary { .. }
+                | Expr::Binary { .. }
+                | Expr::Range { .. }
+                | Expr::Is { .. }
+                | Expr::StringInterp { .. }
+        )
+    )
+}
+
 fn resolve_block_val(
     state: &WalkState<'_>,
     mut cur: ExprId,
@@ -249,23 +268,7 @@ fn resolve_block_val(
         }
         break;
     }
-    let is_scalar = matches!(
-        state.ast.expr(cur),
-        Some(
-            Expr::Int(_)
-                | Expr::Rat(_)
-                | Expr::Float(_)
-                | Expr::String(_)
-                | Expr::Bool(_)
-                | Expr::Atom(_)
-                | Expr::Unary { .. }
-                | Expr::Binary { .. }
-                | Expr::Range { .. }
-                | Expr::Is { .. }
-                | Expr::StringInterp { .. }
-        )
-    );
-    if is_scalar {
+    if is_scalar_origin_expr(state.ast.expr(cur)) {
         return CallableOrigin::KnownPure;
     }
     kids.push(cur);
@@ -360,97 +363,11 @@ pub(super) fn has_omitted_record_impure_arrow_default(
     })
 }
 
-/// Resolves chained top-level function type aliases and arrow-bearing struct
-/// types in `O(V + E)` via reverse-dependency worklist, regardless of
-/// declaration order, and populates per-field arrow metadata.
-pub(in super::super) fn resolve_fn_type_aliases(
-    ast: &AstArena,
-    index: &mut ErasedIndex,
-    aliases: &[(SymId, TypeId)],
-    struct_fields: &[(SymId, SymId, TypeId)],
-) {
-    let mut rev_deps: FastHashMap<SymId, Vec<SymId>> = FastHashMap::default();
-    let mut work: Vec<SymId> = Vec::new();
-    let mut direct_refs: Vec<SymId> = Vec::new();
-    for &(owner, ty_id) in aliases {
-        direct_refs.clear();
-        if collect_type_arrow_deps(ast, ty_id, &mut direct_refs) {
-            if index.fn_type_aliases.insert(owner) {
-                work.push(owner);
-            }
-        } else {
-            for &dep in &direct_refs {
-                rev_deps.entry(dep).or_default().push(owner);
-            }
-        }
-    }
-    for &(struct_name, field_name, field_ty) in struct_fields {
-        index
-            .struct_declared_fields
-            .insert((struct_name, field_name));
-        direct_refs.clear();
-        if collect_type_arrow_deps(ast, field_ty, &mut direct_refs) {
-            if index.fn_type_aliases.insert(struct_name) {
-                work.push(struct_name);
-            }
-        } else {
-            for &dep in &direct_refs {
-                rev_deps.entry(dep).or_default().push(struct_name);
-            }
-        }
-    }
-    while let Some(sym) = work.pop() {
-        if let Some(dependents) = rev_deps.get(&sym) {
-            for &dep in dependents {
-                if index.fn_type_aliases.insert(dep) {
-                    work.push(dep);
-                }
-            }
-        }
-    }
-    for &(struct_name, field_name, field_ty) in struct_fields {
-        if type_contains_arrow(ast, index, field_ty) {
-            index.arrow_fields.insert((struct_name, field_name));
-        }
-    }
-}
-
-fn collect_type_arrow_deps(ast: &AstArena, root: TypeId, refs: &mut Vec<SymId>) -> bool {
-    let mut stack = vec![root];
-    while let Some(tid) = stack.pop() {
-        let Some(ty) = ast.ty(tid) else {
-            continue;
-        };
-        match ty {
-            Type::Arrow { .. } => return true,
-            Type::Name(path) => refs.extend(path.last().copied()),
-            Type::Apply { path, args } => {
-                refs.extend(path.last().copied());
-                push_type_args(args, &mut stack);
-            }
-            Type::AtomApply { args, .. } => push_type_args(args, &mut stack),
-            Type::Array(inner) | Type::Not(inner) | Type::Range { base: inner, .. } => {
-                stack.push(*inner);
-            }
-            Type::Tuple(items) | Type::And(items) | Type::Or(items) => {
-                stack.extend(items.iter().copied());
-            }
-            Type::Record(fields) => {
-                for f in fields {
-                    stack.push(f.ty);
-                }
-            }
-            Type::Diff { base, without } => {
-                stack.push(*base);
-                stack.push(*without);
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-pub(super) fn step_branch_origin(expr: &Expr, kids: &mut Vec<ExprId>) -> CallableOrigin {
+pub(super) fn step_branch_origin(
+    state: &WalkState<'_>,
+    expr: &Expr,
+    kids: &mut Vec<ExprId>,
+) -> CallableOrigin {
     match expr {
         Expr::If {
             then_branch,
@@ -462,7 +379,25 @@ pub(super) fn step_branch_origin(expr: &Expr, kids: &mut Vec<ExprId>) -> Callabl
                 kids.push(*el);
             }
         }
-        Expr::Match { arms, .. } => kids.extend(arms.iter().map(|a| a.body)),
+        Expr::Match { scrutinee, arms } => {
+            let scrut_struct = infer_receiver_struct(state, *scrutinee);
+            let mut need_scrut = false;
+            let mut binders = Vec::new();
+            for arm in arms {
+                kids.push(arm.body);
+                if need_scrut || is_scalar_origin_expr(state.ast.expr(arm.body)) {
+                    continue;
+                }
+                binders.clear();
+                collect_callable_pat_binders(state, arm.pat, scrut_struct, &mut binders);
+                if !binders.is_empty() && expr_references_any_sym(state.ast, arm.body, &binders) {
+                    need_scrut = true;
+                }
+            }
+            if need_scrut {
+                kids.push(*scrutinee);
+            }
+        }
         Expr::Else { expr: inner, arms } => {
             kids.push(*inner);
             kids.extend(arms.iter().map(|a| a.body));
@@ -474,4 +409,57 @@ pub(super) fn step_branch_origin(expr: &Expr, kids: &mut Vec<ExprId>) -> Callabl
         _ => {}
     }
     CallableOrigin::KnownPure
+}
+
+fn expr_references_any_sym(ast: &AstArena, root: ExprId, syms: &[SymId]) -> bool {
+    const MAX_SCAN: usize = 64;
+    let mut stack = vec![root];
+    let mut kids = Vec::new();
+    let mut steps = 0usize;
+    while let Some(eid) = stack.pop() {
+        if steps >= MAX_SCAN {
+            return true;
+        }
+        steps += 1;
+        let Some(expr) = ast.expr(eid) else {
+            continue;
+        };
+        match expr {
+            Expr::Name(s) if syms.contains(s) => return true,
+            Expr::Call { args, .. }
+            | Expr::MethodCall { args, .. }
+            | Expr::MutMethodCall { args, .. }
+                if args
+                    .iter()
+                    .any(|a| a.value.is_none() && a.label.is_some_and(|l| syms.contains(&l))) =>
+            {
+                return true;
+            }
+            Expr::Record(fs)
+                if fs
+                    .iter()
+                    .any(|f| f.value.is_none() && syms.contains(&f.name)) =>
+            {
+                return true;
+            }
+            Expr::Block { stmts, tail } => {
+                if let Some(t) = tail {
+                    stack.push(*t);
+                }
+                for &sid in stmts {
+                    push_stmt_body_exprs(ast, sid, &mut stack);
+                }
+                continue;
+            }
+            Expr::Lambda { body, .. } => {
+                stack.push(*body);
+                continue;
+            }
+            _ => {}
+        }
+        kids.clear();
+        push_non_block_children(expr, &mut kids);
+        stack.extend(kids.iter().copied());
+    }
+    false
 }

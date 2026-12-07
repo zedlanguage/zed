@@ -57,7 +57,7 @@ pub(super) fn collect_top_meta(
                     order.push(ff.name);
                     if ff.default.is_some() {
                         defaults.push(ff.name);
-                        if ff.from_import {
+                        if ff.owner_struct != *name {
                             imported_default_edges
                                 .push(((ff.owner_struct, ff.name), (*name, ff.name)));
                         }

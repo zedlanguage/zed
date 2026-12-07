@@ -12,7 +12,7 @@ use crate::struct_import::{FlattenedStructField, UnitStructTable};
 
 use super::layout::{build_erased_layout_plan, estimate_runtime_type_bytes, render_type_brief};
 use super::model::{ErasedFieldSpec, ErasedLayoutPlan, ErasedRefusal, SpecContext};
-use super::nested_decls::collect_nested_struct_and_type_decls;
+use super::nested_decls::{collect_nested_struct_and_type_decls, propagate_transitive_erased};
 use super::purity::analyze_unit_purity;
 use super::walk::{
     CallableOrigin, ErasedIndex, RecvKind, WalkState, audit_struct_defaults, body_spec_context,
@@ -149,6 +149,7 @@ fn collect_unit_index(
             refusals,
         );
     }
+    propagate_transitive_erased(&struct_table, &struct_order, &mut own_erased);
     for (struct_name, flat_fields) in &struct_order {
         finalize_struct_erased(
             ast,
@@ -283,11 +284,7 @@ fn finalize_struct_erased(
     let mut typed_inputs: Vec<(SymId, bool, bool, u64)> = Vec::with_capacity(flat_fields.len());
     for ff in flat_fields {
         pending_struct_fields.push((struct_name, ff.name, ff.ty));
-        let owner_is_erased = ff.from_import
-            && own_erased
-                .get(&ff.owner_struct)
-                .is_some_and(|s| s.contains(&ff.name));
-        let is_erased = owner_is_erased || self_erased.is_some_and(|s| s.contains(&ff.name));
+        let is_erased = self_erased.is_some_and(|s| s.contains(&ff.name));
         if is_erased {
             index.erased_fields.insert((struct_name, ff.name));
             index

@@ -7,13 +7,13 @@ use zed_diag::DiagDoc;
 use zed_intern::{Interner, SymId};
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{BoundaryItem, DeclId, Expr, ExprId, IndexKey};
+use zed_syntax::ast::{BoundaryItem, DeclId, DisplayExpr, Expr, ExprId, IndexKey};
 
 use super::analyze::TaintBuilder;
 use super::lattice::TaintSet;
 use super::sink_unresolved::MappedArgSlot;
 use super::sink_val::ParamFnCallArg;
-use super::sinks::{TaintViolation, TaintViolationKind};
+use super::sinks::{TaintViolation, TaintViolationKind, make_sink_violation};
 use super::transfer::{TaintVal, is_domain_taint_method};
 use super::{E_TAINT_INVALID_FACET, TaintSummary};
 
@@ -281,7 +281,7 @@ pub(super) fn gather_call_arg(
     let mut span = default_span;
     for p in 0..63 {
         if (arg.param_mask >> p) & 1 != 0
-            && let Some(&slot) = slots.get(p)
+            && let Some(slot) = slots.get(p)
         {
             tv = tv.join(slot.val);
             if expr.is_none() {
@@ -291,7 +291,7 @@ pub(super) fn gather_call_arg(
         }
     }
     if (arg.param_mask >> 63) & 1 != 0 && slots.len() > 63 {
-        for &slot in &slots[63..] {
+        for slot in &slots[63..] {
             tv = tv.join(slot.val);
             if expr.is_none() {
                 expr = slot.expr;
@@ -319,7 +319,7 @@ pub(super) fn is_non_flow_leaf(expr: Option<&Expr>) -> bool {
                 | Expr::StringInterp { .. }
                 | Expr::Is { .. }
                 | Expr::ParBool { .. }
-                | Expr::Display(_)
+                | Expr::Display(DisplayExpr::Empty)
                 | Expr::Error
         )
     )
@@ -419,6 +419,50 @@ impl TaintBuilder<'_> {
             }
             cur = self.node_parent.get(idx).copied().flatten();
             steps += 1;
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "sink callback checker validates clean argument slots and preserves receiver taint"
+    )]
+    pub(super) fn eval_hof_sink_cb(
+        &mut self,
+        name: &str,
+        span: Span,
+        recv_val: TaintVal,
+        extra_val: TaintVal,
+        cb_arg_taints: &[TaintSet],
+        carried_secret: TaintSet,
+        violations: Option<&mut Vec<TaintViolation>>,
+    ) -> TaintVal {
+        if let Some(sink) = self.config.find_sink(name, false).cloned() {
+            if (0..cb_arg_taints.len()).any(|s| sink.demands_clean_arg(s, None)) {
+                self.record_sink_demand(recv_val);
+                self.record_sink_demand(extra_val);
+            }
+            if let Some(vs) = violations {
+                for (slot, &actual) in cb_arg_taints.iter().enumerate() {
+                    if sink.demands_clean_arg(slot, None)
+                        && !self.lattice.le(actual, TaintSet::CLEAN)
+                    {
+                        vs.push(make_sink_violation(
+                            &sink,
+                            slot,
+                            actual,
+                            span,
+                            &self.lattice,
+                        ));
+                    }
+                }
+            }
+        }
+        TaintVal {
+            val: recv_val.val.join(extra_val.effective()),
+            domain: recv_val.domain.join(extra_val.domain),
+            secret: carried_secret,
+            param_mask: recv_val.param_mask | extra_val.param_mask,
+            outer: recv_val.outer.join(extra_val.outer),
         }
     }
 }

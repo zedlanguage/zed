@@ -213,8 +213,21 @@ impl<'a> TaintBuilder<'a> {
                     self.resolve_method_nodes(eid, *method, callees);
                     (args, 1, Some(*receiver))
                 }
-                Expr::InfixCall { .. } => {
+                Expr::InfixCall { op, lhs, rhs } => {
                     self.resolve_call_nodes(eid, None, callees);
+                    if callees.is_empty()
+                        && let Some(cands) = self.fn_defs.get(op)
+                    {
+                        callees.extend(cands.iter().copied());
+                    }
+                    for &side in &[*lhs, *rhs] {
+                        let mut side_fns = Vec::new();
+                        self.resolve_call_nodes(side, Some(side), &mut side_fns);
+                        self.collect_expr_all_fn_nids(side, &mut side_fns);
+                        for c in side_fns {
+                            gb.add_edge(caller, DsNodeId(c));
+                        }
+                    }
                     (&[], 0, None)
                 }
                 Expr::Name(_) => {
@@ -234,10 +247,21 @@ impl<'a> TaintBuilder<'a> {
         if let Some(rv) = recv_expr {
             callees.clear();
             self.collect_expr_all_fn_nids(rv, callees);
-            for &c in callees.iter() {
-                gb.add_edge(caller, DsNodeId(c));
-            }
+            callees
+                .iter()
+                .for_each(|&c| gb.add_edge(caller, DsNodeId(c)));
         }
+        self.wire_call_arg_edges(eid, args, caller, gb, callees);
+    }
+
+    fn wire_call_arg_edges(
+        &self,
+        eid: ExprId,
+        args: &[zed_syntax::ast::CallArg],
+        caller: DsNodeId,
+        gb: &mut DiGraphBuilder,
+        callees: &mut Vec<u32>,
+    ) {
         for (idx, a) in args.iter().enumerate() {
             callees.clear();
             if let Some(v) = a.value {
@@ -248,14 +272,13 @@ impl<'a> TaintBuilder<'a> {
             {
                 self.collect_def_fn_targets(*d, callees);
                 if let Some(ff) = self.flows.local_field_fns.get(d) {
-                    for (_, fv) in ff {
-                        callees.extend(fv.iter().copied());
-                    }
+                    ff.iter()
+                        .for_each(|(_, fv)| callees.extend(fv.iter().copied()));
                 }
             }
-            for &c in callees.iter() {
-                gb.add_edge(caller, DsNodeId(c));
-            }
+            callees
+                .iter()
+                .for_each(|&c| gb.add_edge(caller, DsNodeId(c)));
         }
     }
 
@@ -419,12 +442,18 @@ impl<'a> TaintBuilder<'a> {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "call-site sink check validates explicit args and omitted parameter defaults"
+    )]
     pub(super) fn check_call_sinks(
         &mut self,
         callee: ExprId,
         targets: &[u32],
         args: &[CallArg],
         arg_vals: &[TaintVal],
+        call_span: zed_span::Span,
+        summaries: &[TaintSummary],
         expr_vals: &DenseMap<u32, TaintVal>,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
@@ -438,6 +467,8 @@ impl<'a> TaintBuilder<'a> {
                     decl_nid,
                     args,
                     arg_vals,
+                    call_span,
+                    summaries,
                     expr_vals,
                     violations.as_deref_mut(),
                 );

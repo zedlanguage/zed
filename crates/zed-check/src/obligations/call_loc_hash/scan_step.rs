@@ -2,11 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_syntax::ast::{
     BindTarget, BoundaryItem, CallArg, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, Param,
-    PatId, Stmt, StmtId,
+    PatId, Stmt, StmtId, StructField,
 };
 
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
@@ -14,6 +14,7 @@ use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 use super::super::call_loc_hash_ast::{has_annot, peel_annots};
 use super::effect_scope::for_each_pat_binder;
 use super::env::{is_hof_combinator_name, is_primed_loop_push, is_pure_non_callable_expr, sym_str};
+use super::nested::{arg_expr_has_unknown_callback, is_hof_cb_arg_pos};
 use super::scan::{FnOwner, LocalKind, OwnerFrame, UnitScan};
 
 pub(super) enum ScanTask {
@@ -23,6 +24,7 @@ pub(super) enum ScanTask {
     BindLocal(zed_intern::SymId, LocalKind),
     EnterScope,
     PopScope,
+    PushOwner(FnOwner, bool),
     PopFrame,
 }
 
@@ -92,6 +94,13 @@ pub(super) fn run_scan(sc: &mut UnitScan<'_>, stack: &mut Vec<ScanTask>, kids: &
         match task {
             ScanTask::EnterScope => sc.enter_scope(),
             ScanTask::PopScope => sc.pop_scope(),
+            ScanTask::PushOwner(owner, can_observe_loc) => {
+                sc.frames.push(OwnerFrame {
+                    owner,
+                    can_observe_loc,
+                    bind_depth: sc.scope_depth,
+                });
+            }
             ScanTask::PopFrame => {
                 sc.frames.pop();
             }
@@ -258,7 +267,7 @@ fn step_expr_scoped(expr: &Expr, stack: &mut Vec<ScanTask>) -> bool {
     true
 }
 
-fn args_have_unknown_callable(sc: &UnitScan<'_>, hof_name: &str, args: &[CallArg]) -> bool {
+fn args_have_unknown_callable(sc: &mut UnitScan<'_>, hof_name: &str, args: &[CallArg]) -> bool {
     let last_idx = args.len().saturating_sub(1);
     for (i, a) in args.iter().enumerate() {
         let Some(v) = a.value else {
@@ -267,65 +276,9 @@ fn args_have_unknown_callable(sc: &UnitScan<'_>, hof_name: &str, args: &[CallArg
             }
             continue;
         };
-        let is_cb =
-            super::super::call_loc_walk::is_hof_cb_arg_pos(sc.interner, hof_name, a, i, last_idx);
+        let is_cb = is_hof_cb_arg_pos(sc.interner, hof_name, a, i, last_idx);
         if arg_expr_has_unknown_callback(sc, v, is_cb) {
             return true;
-        }
-    }
-    false
-}
-
-fn arg_expr_has_unknown_callback(sc: &UnitScan<'_>, root: ExprId, is_cb_pos: bool) -> bool {
-    let mut stack = vec![root];
-    while let Some(eid) = stack.pop() {
-        match sc.ast.expr(eid) {
-            Some(Expr::Name(s)) if sc.is_local_unknown_callable(*s) => return true,
-            Some(Expr::If {
-                then_branch,
-                else_branch,
-                ..
-            }) => {
-                stack.push(*then_branch);
-                if let Some(el) = else_branch {
-                    stack.push(*el);
-                }
-            }
-            Some(Expr::Match { arms, .. }) => {
-                for arm in arms {
-                    stack.push(arm.body);
-                }
-            }
-            Some(Expr::Else { expr, arms }) => {
-                stack.push(*expr);
-                for arm in arms {
-                    stack.push(arm.body);
-                }
-            }
-            Some(Expr::Block { stmts, tail }) => {
-                if !stmts.is_empty() {
-                    return true;
-                }
-                if let Some(t) = tail {
-                    stack.push(*t);
-                }
-            }
-            Some(Expr::Annotated { expr, .. } | Expr::WithFacet { base: expr, .. }) => {
-                stack.push(*expr);
-            }
-            Some(e)
-                if is_pure_non_callable_expr(e)
-                    || matches!(
-                        e,
-                        Expr::Name(_)
-                            | Expr::Lambda { .. }
-                            | Expr::Array(_)
-                            | Expr::Tuple(_)
-                            | Expr::Record(_)
-                            | Expr::Display(_)
-                    ) => {}
-            _ if is_cb_pos => return true,
-            _ => {}
         }
     }
     false
@@ -423,6 +376,22 @@ fn step_nested_decl(sc: &mut UnitScan<'_>, did: DeclId, stack: &mut Vec<ScanTask
             }
             stack.push(ScanTask::Expr(*value));
         }
+        Some(Decl::Struct { name, fields, .. }) => {
+            for f in fields.iter().rev() {
+                if let StructField::Typed {
+                    name: fn_,
+                    default: Some(d),
+                    ..
+                } = f
+                {
+                    stack.extend([
+                        ScanTask::PopFrame,
+                        ScanTask::Expr(*d),
+                        ScanTask::PushOwner(FnOwner::StructDefault(*name, *fn_), false),
+                    ]);
+                }
+            }
+        }
         Some(Decl::IndexedDef {
             name,
             keys,
@@ -497,4 +466,20 @@ pub(super) fn scan_owned_expr(
     stack.push(ScanTask::Expr(expr));
     run_scan(sc, stack, kids);
     sc.frames.clear();
+}
+
+pub(super) fn propagate_owner_set(
+    set: &mut FastHashSet<FnOwner>,
+    callers_of: &FastHashMap<FnOwner, Vec<FnOwner>>,
+) {
+    let mut work: Vec<FnOwner> = set.iter().copied().collect();
+    while let Some(callee) = work.pop() {
+        if let Some(callers) = callers_of.get(&callee) {
+            for &caller in callers {
+                if set.insert(caller) {
+                    work.push(caller);
+                }
+            }
+        }
+    }
 }

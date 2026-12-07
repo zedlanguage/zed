@@ -288,7 +288,7 @@ pub(super) enum WalkTask {
     Expr(ExprId, SpecContext),
     TargetExpr(ExprId, SpecContext, SymId),
     Stmt(StmtId, SpecContext),
-    Pat(PatId, SpecContext, Option<RecvKind>),
+    Pat(PatId, SpecContext, Option<RecvKind>, CallableOrigin),
     Decl(DeclId, SpecContext),
     BindLocal(SymId, Option<RecvKind>, bool, CallableOrigin),
     BindForElem(SymId, ExprId),
@@ -413,7 +413,9 @@ fn run_worklist(state: &mut WalkState<'_>, stack: &mut Vec<WalkTask>) {
                 step_expr(state, stack, id, ctx, Some(target));
             }
             WalkTask::Stmt(id, ctx) => step_stmt(state, stack, id, ctx),
-            WalkTask::Pat(id, ctx, recv_kind) => step_pat(state, stack, id, ctx, recv_kind),
+            WalkTask::Pat(id, ctx, recv_kind, origin) => {
+                step_pat(state, stack, id, ctx, recv_kind, origin);
+            }
             WalkTask::Decl(id, ctx) => step_nested_decl(state, stack, id, ctx),
             WalkTask::BindLocal(sym, struct_ty, is_erased, origin) => {
                 state.bind_local(sym, struct_ty, is_erased, origin);

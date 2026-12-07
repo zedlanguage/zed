@@ -8,7 +8,7 @@ use zed_syntax::ast::{
     AstArena, CallArg, DeclId, DisplayExpr, Expr, ExprId, Param, Type, TypeArg, TypeId,
 };
 
-pub(in super::super) use super::block_origin::resolve_fn_type_aliases;
+pub(in super::super) use super::super::nested_decls::resolve_fn_type_aliases;
 use super::block_origin::{
     has_omitted_record_impure_arrow_default, has_unsupplied_impure_arrow_default,
     push_origin_children, step_block_origin, step_branch_origin, step_loop_origin, step_ret_origin,
@@ -94,7 +94,7 @@ pub(in super::super) fn type_contains_arrow(
     false
 }
 
-pub(super) fn push_type_args(args: &[TypeArg], stack: &mut Vec<TypeId>) {
+pub(in super::super) fn push_type_args(args: &[TypeArg], stack: &mut Vec<TypeId>) {
     for a in args {
         stack.push(a.ty);
     }
@@ -260,7 +260,7 @@ fn step_expr_origin(
             }
         }
         Expr::If { .. } | Expr::Match { .. } | Expr::Else { .. } | Expr::For { .. } => {
-            step_branch_origin(expr, kids)
+            step_branch_origin(state, expr, kids)
         }
         Expr::Block { stmts, tail } => step_block_origin(state, stmts, *tail, kids, ret_kids),
         Expr::Array(items) | Expr::Tuple(items) => {

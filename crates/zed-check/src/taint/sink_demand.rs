@@ -8,19 +8,18 @@
 
 #![forbid(unsafe_code)]
 
-use zed_diag::DiagDoc;
 use zed_ds::DenseMap;
-use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId};
 
+use super::TaintSummary;
 use super::analyze::{CallableMeta, TaintBuilder, TaintNodeKey};
 use super::hof_carry::param_bit;
-use super::lattice::{TaintLattice, TaintSet};
-use super::sinks::{TaintSinkRule, TaintViolation, TaintViolationKind, make_sink_violation};
+use super::lattice::TaintSet;
+use super::param_flow::{make_param_sink_violation, map_sink_call_arg_slots};
+use super::sinks::{TaintSinkRule, TaintViolation, make_sink_violation};
 use super::transfer::TaintVal;
-use super::{E_TAINT_PARAM_VIOLATION, TaintSummary};
 
 impl TaintBuilder<'_> {
     /// Records that every parameter bit carried by `tv` reaches a clean-only sink,
@@ -42,17 +41,32 @@ impl TaintBuilder<'_> {
     }
 
     /// Records parameter demands for every clean-demanding slot of `rule` and, when
-    /// `violations` is present, reports every tainted argument reaching such a slot.
+    /// `violations` is present, reports every tainted argument reaching such a slot
+    /// (including omitted declared parameter defaults, `O-B6`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "sink call check inspects explicit args and omitted parameter defaults with span and summaries"
+    )]
     pub(super) fn check_sink_call(
         &mut self,
         rule: &TaintSinkRule,
         decl_nid: Option<usize>,
         args: &[CallArg],
         arg_vals: &[TaintVal],
+        call_span: Span,
+        summaries: &[TaintSummary],
         expr_vals: &DenseMap<u32, TaintVal>,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
         let labels: Vec<Option<SymId>> = args.iter().map(|a| a.label).collect();
+        let decl_meta_is_method = decl_nid
+            .and_then(|i| self.nodes.get(i))
+            .is_some_and(is_method_meta);
+        let skip = usize::from(decl_meta_is_method);
+        let param_len = decl_nid
+            .and_then(|i| self.nodes.get(i))
+            .map_or(0, |m| m.params.len());
+        let mut supplied_vals: Vec<Option<TaintVal>> = vec![None; param_len];
         let slots = map_sink_or_meta_slots(
             decl_nid.and_then(|i| self.nodes.get(i)),
             rule,
@@ -62,21 +76,35 @@ impl TaintBuilder<'_> {
         );
         for (pos, arg) in args.iter().enumerate() {
             let slot = slots[pos];
+            let av = arg_vals.get(pos).copied().unwrap_or(TaintVal::CLEAN);
+            if slot + skip < supplied_vals.len() {
+                supplied_vals[slot + skip] = Some(av);
+            }
             let decl_meta = decl_nid.and_then(|i| self.nodes.get(i));
             if !sink_slot_demands_clean(rule, decl_meta, self.interner, slot, arg.label, 0) {
                 continue;
             }
-            let av = arg_vals.get(pos).copied().unwrap_or(TaintVal::CLEAN);
             let (tv, span) = self.sink_slot_val(rule, arg.value, av, arg.span, expr_vals);
             self.record_and_report_sink(rule, slot, tv, span, violations.as_deref_mut());
         }
+        self.check_omitted_sink_defaults(
+            rule,
+            decl_nid,
+            &supplied_vals,
+            skip,
+            0,
+            call_span,
+            summaries,
+            violations,
+        );
     }
 
     /// Checks a method-syntax sink invocation, distinguishing handle-receiver
-    /// methods (`db.query(sql, params)`) from UFCS free-function sinks (`u.sqlQuery()`).
+    /// methods (`db.query(sql, params)`) and custom `Decl::Method` sinks (`C-B4`)
+    /// from UFCS free-function sinks (`u.sqlQuery()`).
     #[expect(
         clippy::too_many_arguments,
-        reason = "method sink check evaluates receiver and argument slots with span and violation tracking"
+        reason = "method sink check evaluates receiver, explicit args, and omitted defaults with summaries"
     )]
     pub(super) fn check_method_sink_call(
         &mut self,
@@ -86,46 +114,68 @@ impl TaintBuilder<'_> {
         recv_val: TaintVal,
         args: &[CallArg],
         arg_vals: &[TaintVal],
+        call_span: Span,
+        summaries: &[TaintSummary],
         expr_vals: &DenseMap<u32, TaintVal>,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
-        let ufcs_free = !rule.is_handle_receiver_method()
-            || args.iter().all(|a| {
-                a.label
-                    .and_then(|s| self.interner.resolve(s))
-                    .is_some_and(|l| !rule.clean_arg_labels.iter().any(|c| c == l))
-            });
+        let is_decl_method = decl_nid
+            .and_then(|i| self.nodes.get(i))
+            .is_some_and(is_method_meta);
+        let ufcs_free = self.is_ufcs_free_method_sink(rule, is_decl_method, args);
         if ufcs_free && rule.demands_clean_arg(0, None) {
             let recv_sp = self.ast.expr_span(receiver).unwrap_or_else(Span::synthetic);
             let (tv, span) = self.sink_slot_val(rule, Some(receiver), recv_val, recv_sp, expr_vals);
             self.record_and_report_sink(rule, 0, tv, span, violations.as_deref_mut());
         }
         let slot_offset = usize::from(ufcs_free);
+        let skip = usize::from(slot_offset != 0 || is_decl_method);
+        let decl_meta = decl_nid.and_then(|i| self.nodes.get(i));
+        let mut supplied_vals = vec![None; decl_meta.map_or(0, |m| m.params.len())];
+        if !supplied_vals.is_empty() && (is_decl_method || ufcs_free) {
+            supplied_vals[0] = Some(recv_val);
+        }
         let labels: Vec<Option<SymId>> = args.iter().map(|a| a.label).collect();
-        let slots = map_sink_or_meta_slots(
-            decl_nid.and_then(|i| self.nodes.get(i)),
-            rule,
-            self.interner,
-            &labels,
-            slot_offset,
-        );
+        let slots = map_sink_or_meta_slots(decl_meta, rule, self.interner, &labels, slot_offset);
         for (pos, arg) in args.iter().enumerate() {
             let slot = slots[pos];
-            let decl_meta = decl_nid.and_then(|i| self.nodes.get(i));
-            if !sink_slot_demands_clean(
-                rule,
-                decl_meta,
-                self.interner,
-                slot,
-                arg.label,
-                slot_offset,
-            ) {
-                continue;
-            }
             let av = arg_vals.get(pos).copied().unwrap_or(TaintVal::CLEAN);
-            let (tv, span) = self.sink_slot_val(rule, arg.value, av, arg.span, expr_vals);
-            self.record_and_report_sink(rule, slot, tv, span, violations.as_deref_mut());
+            let pidx = slot + usize::from(slot_offset == 0 && is_decl_method);
+            if pidx < supplied_vals.len() {
+                supplied_vals[pidx] = Some(av);
+            }
+            let decl_meta = decl_nid.and_then(|i| self.nodes.get(i));
+            if sink_slot_demands_clean(rule, decl_meta, self.interner, slot, arg.label, slot_offset)
+            {
+                let (tv, span) = self.sink_slot_val(rule, arg.value, av, arg.span, expr_vals);
+                self.record_and_report_sink(rule, slot, tv, span, violations.as_deref_mut());
+            }
         }
+        self.check_omitted_sink_defaults(
+            rule,
+            decl_nid,
+            &supplied_vals,
+            skip,
+            slot_offset,
+            call_span,
+            summaries,
+            violations,
+        );
+    }
+
+    fn is_ufcs_free_method_sink(
+        &self,
+        rule: &TaintSinkRule,
+        is_decl_method: bool,
+        args: &[CallArg],
+    ) -> bool {
+        !is_decl_method
+            && (!rule.is_handle_receiver_method()
+                || args.iter().all(|a| {
+                    a.label
+                        .and_then(|s| self.interner.resolve(s))
+                        .is_some_and(|l| !rule.clean_arg_labels.iter().any(|c| c == l))
+                }))
     }
 
     pub(super) fn sink_slot_val(
@@ -189,60 +239,94 @@ impl TaintBuilder<'_> {
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
         let mask = sum.param_sink_mask;
-        if mask == 0 {
+        let has_default_demands = self.nodes[nid].params.iter().any(|p| {
+            p.default_nid
+                .is_some_and(|d| summaries[d as usize].param_sink_mask != 0)
+        });
+        if mask == 0 && !has_default_demands {
             return;
         }
         let report = !matches!(self.nodes[nid].key, TaintNodeKey::Lambda(_));
-        let mut supplied = vec![false; self.nodes[nid].params.len()];
-        let mut slots: Vec<(usize, TaintVal, Span)> = Vec::new();
+        let pcount = self.nodes[nid].params.len();
+        let mut supplied = vec![false; pcount];
+        let mut slot_vals = vec![TaintVal::CLEAN; pcount];
+        let mut slot_spans = vec![call_span; pcount];
+        let mut extra_slots: Vec<(usize, TaintVal, Span)> = Vec::new();
         for (idx, &tv) in arg_vals.iter().enumerate().take(param_offset) {
-            if idx < supplied.len() {
+            if idx < pcount {
                 supplied[idx] = true;
+                slot_vals[idx] = slot_vals[idx].join(tv);
+                slot_spans[idx] = recv_span;
+            } else {
+                extra_slots.push((idx, tv, recv_span));
             }
-            slots.push((idx, tv, recv_span));
         }
         let param_indices = map_call_arg_param_indices(&self.nodes[nid], args, param_offset);
         for (pos, arg) in args.iter().enumerate() {
             let pidx = param_indices[pos];
-            if pidx < supplied.len() {
-                supplied[pidx] = true;
-            }
             if let Some(&tv) = arg_vals.get(pos + param_offset) {
-                slots.push((pidx, tv, arg.span));
+                if pidx < pcount {
+                    supplied[pidx] = true;
+                    slot_vals[pidx] = slot_vals[pidx].join(tv);
+                    slot_spans[pidx] = arg.span;
+                } else {
+                    extra_slots.push((pidx, tv, arg.span));
+                }
             }
         }
-        for (pidx, p) in self.nodes[nid].params.iter().enumerate() {
+        let mut combined_mask = mask;
+        for pidx in 0..pcount {
             if !supplied[pidx]
-                && let Some(dnid) = p.default_nid
+                && let Some(dnid) = self.nodes[nid].params[pidx].default_nid
             {
-                slots.push((
-                    pidx,
-                    self.default_node_val(dnid as usize, summaries),
-                    call_span,
-                ));
+                let dtv =
+                    self.eval_omitted_param_default(dnid as usize, summaries, &slot_vals[..pidx]);
+                slot_vals[pidx] = dtv;
+                combined_mask |= summaries[dnid as usize].param_sink_mask;
             }
         }
-        for (pidx, tv, span) in slots {
-            if mask & param_bit(pidx) == 0 {
-                continue;
-            }
-            self.record_sink_demand(tv);
-            let actual = tv.effective();
-            if report
-                && let Some(vs) = violations.as_deref_mut()
-                && !self.lattice.le(actual, TaintSet::CLEAN)
-            {
-                let meta = &self.nodes[nid];
-                let param_span = meta.params.get(pidx).map_or(meta.span, |p| p.span);
-                vs.push(make_param_sink_violation(
-                    &meta.name,
+        let all_slots = (0..pcount)
+            .map(|i| (i, slot_vals[i], slot_spans[i]))
+            .chain(extra_slots);
+        for (pidx, tv, span) in all_slots {
+            if combined_mask & param_bit(pidx) != 0 {
+                self.report_callee_param_sink_slot(
+                    nid,
                     pidx,
-                    actual,
+                    tv,
                     span,
-                    param_span,
-                    &self.lattice,
-                ));
+                    report,
+                    violations.as_deref_mut(),
+                );
             }
+        }
+    }
+
+    fn report_callee_param_sink_slot(
+        &mut self,
+        nid: usize,
+        pidx: usize,
+        tv: TaintVal,
+        span: Span,
+        report: bool,
+        violations: Option<&mut Vec<TaintViolation>>,
+    ) {
+        self.record_sink_demand(tv);
+        let actual = tv.effective();
+        if report
+            && let Some(vs) = violations
+            && !self.lattice.le(actual, TaintSet::CLEAN)
+        {
+            let meta = &self.nodes[nid];
+            let param_span = meta.params.get(pidx).map_or(meta.span, |p| p.span);
+            vs.push(make_param_sink_violation(
+                &meta.name,
+                pidx,
+                actual,
+                span,
+                param_span,
+                &self.lattice,
+            ));
         }
     }
 
@@ -285,37 +369,6 @@ impl TaintBuilder<'_> {
                 ));
             }
         }
-    }
-}
-
-pub(super) fn make_param_sink_violation(
-    callee_name: &str,
-    param_idx: usize,
-    actual: TaintSet,
-    arg_span: Span,
-    param_span: Span,
-    lattice: &TaintLattice,
-) -> TaintViolation {
-    let actual_str = lattice.format_set(actual);
-    let diag = DiagDoc::error(
-        E_TAINT_PARAM_VIOLATION,
-        arg_span,
-        format!(
-            "call to `{callee_name}` parameter {param_idx} flows into a clean-only sink and expects `taint(#clean)`, but argument carries `taint({actual_str})`"
-        ),
-    )
-    .with_secondary_label(param_span, "parameter reaches a clean-only sink inside this callee")
-    .with_note("sanitize the argument through a `@sanitizer` function before passing it");
-    TaintViolation {
-        kind: TaintViolationKind::Param {
-            callee_name: callee_name.to_owned(),
-            param_idx,
-        },
-        actual,
-        expected_max: TaintSet::CLEAN,
-        span: arg_span,
-        boundary_span: Some(param_span),
-        diag,
     }
 }
 
@@ -376,7 +429,7 @@ pub(super) fn map_labels_to_meta_indices(
     out
 }
 
-fn is_method_meta(meta: &CallableMeta) -> bool {
+pub(super) fn is_method_meta(meta: &CallableMeta) -> bool {
     meta.params
         .first()
         .is_some_and(|p| p.name == SymId(u32::MAX))
@@ -429,54 +482,4 @@ pub(super) fn map_sink_or_meta_slots(
         return map_labels_to_meta_indices(meta, labels, slot_offset);
     }
     map_sink_call_arg_slots(rule, interner, labels, slot_offset)
-}
-
-fn map_sink_call_arg_slots(
-    rule: &TaintSinkRule,
-    interner: &Interner,
-    labels: &[Option<SymId>],
-    slot_offset: usize,
-) -> Vec<usize> {
-    let mut claimed_clean: FastHashSet<usize> = FastHashSet::default();
-    let mut seen_non_clean_label = false;
-    for lbl_opt in labels {
-        if let Some(lbl) = lbl_opt.and_then(|s| interner.resolve(s)) {
-            if rule.clean_arg_labels.iter().any(|c| c == lbl)
-                && let Some(&slot) = rule
-                    .clean_arg_slots
-                    .iter()
-                    .find(|&&s| s >= slot_offset && !claimed_clean.contains(&s))
-            {
-                claimed_clean.insert(slot);
-            } else {
-                seen_non_clean_label = true;
-            }
-        }
-    }
-    let first_unclaimed_clean = rule
-        .clean_arg_slots
-        .iter()
-        .copied()
-        .find(|&s| s >= slot_offset && !claimed_clean.contains(&s));
-    let mut out = Vec::with_capacity(labels.len());
-    let mut next_pos = slot_offset;
-    for (pos, lbl_opt) in labels.iter().enumerate() {
-        if lbl_opt.is_some() {
-            out.push(pos + slot_offset);
-        } else {
-            while claimed_clean.contains(&next_pos) {
-                next_pos += 1;
-            }
-            if seen_non_clean_label
-                && let Some(clean_slot) = first_unclaimed_clean
-                && !rule.demands_clean_arg(next_pos, None)
-            {
-                out.push(clean_slot);
-            } else {
-                out.push(next_pos);
-            }
-            next_pos += 1;
-        }
-    }
-    out
 }

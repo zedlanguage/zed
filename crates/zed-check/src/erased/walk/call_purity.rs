@@ -9,6 +9,8 @@ use zed_syntax::ast::{
     Annot, BindTarget, CallArg, Expr, ExprId, Param, RecordField, StructField, TypeId,
 };
 
+use crate::struct_import::assign_param_call_args;
+
 use super::super::model::{ErasedRefusal, SpecContext};
 use super::origin::{
     CallableOrigin, expr_callable_origin, param_origin, record_target_has_impure_default,
@@ -117,13 +119,11 @@ fn step_iife_call(
     stack.push(WalkTask::SetFnCtx(state.fn_ctx, state.fn_ret_struct));
     stack.push(WalkTask::PopScope);
     stack.push(WalkTask::Expr(body, ctx));
+    let assigned = assign_param_call_args(params, args);
     for (idx, p) in params.iter().enumerate() {
         let p_kind =
             p.ty.and_then(|t| resolve_type_kind(state.ast, state.index, t));
-        let matched = args
-            .iter()
-            .find(|a| a.label == Some(p.name))
-            .or_else(|| args.get(idx).filter(|a| a.label.is_none()));
+        let matched = assigned[idx];
         let origin = if let Some(arg) = matched {
             if let Some(v) = arg.value {
                 expr_callable_origin(state, v)

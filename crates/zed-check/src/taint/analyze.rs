@@ -76,7 +76,7 @@ pub(super) struct TaintBuilder<'a> {
     pub(super) def_reader_seen: FastHashSet<(DefId, usize)>,
     pub(super) node_captured_pmask: Vec<OuterCaptures>,
     pub(super) lambda_param_taint: FastHashMap<(ExprId, usize), TaintSet>,
-    pub(super) raw_alias_binds: Vec<(DefId, ExprId)>,
+    pub(super) raw_alias_binds: Vec<(DefId, ExprId, Option<u32>)>,
     pub(super) local_fn_aliases: FastHashMap<DefId, Vec<u32>>,
     pub(super) flows: SinkFlowState,
     pub(super) value_bind_nodes: FastHashMap<DefId, u32>,
@@ -365,10 +365,12 @@ impl<'a> TaintBuilder<'a> {
                 let tv = TaintVal::from_set(base, sec).with_param_bit(idx);
                 locals.insert(d, tv);
                 if self.record_flows {
-                    self.record_def_outer_capture(
-                        d,
-                        OuterCaptures::single(nid as u32, param_bit(idx)),
-                    );
+                    if !matches!(self.nodes[nid].key, TaintNodeKey::ParamDefault(_)) {
+                        self.record_def_outer_capture(
+                            d,
+                            OuterCaptures::single(nid as u32, param_bit(idx)),
+                        );
+                    }
                     if !base.is_clean() {
                         self.record_def_var_taint(d, tv.strip_param_masks());
                     }

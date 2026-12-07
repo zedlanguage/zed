@@ -10,9 +10,9 @@ use zed_syntax::ast::{AstArena, CallArg, Expr, ExprId, PatId, StmtId};
 
 use crate::effects::push_non_block_children;
 
-use super::super::call_loc_walk::is_hof_cb_arg_pos;
 use super::effect_scope::{bind_pat_unknown, push_scoped_expr_frames, step_scoped_stmt};
 use super::env::{ScopedDiagEnv, is_hof_combinator_name, is_pure_non_callable_expr, sym_str};
+use super::nested::{expr_is_effectful_callback, is_hof_cb_arg_pos};
 
 pub(super) enum EffFrame {
     Eval {
@@ -316,7 +316,7 @@ fn check_hof_args_common(
     for (i, arg) in args.iter().enumerate() {
         if let Some(v) = arg.value {
             let is_cb = is_hof_cb_arg_pos(interner, hof_name, arg, i, last_idx);
-            if hof_callback_expr_effectful(
+            if expr_is_effectful_callback(
                 ast,
                 interner,
                 env,
@@ -336,77 +336,7 @@ fn check_hof_args_common(
     false
 }
 
-fn hof_callback_expr_effectful(
-    ast: &AstArena,
-    interner: &Interner,
-    env: &mut ScopedDiagEnv<'_>,
-    root: ExprId,
-    strict: bool,
-    is_cb_pos: bool,
-    mut kids: Option<&mut Vec<(ExprId, bool, bool)>>,
-) -> bool {
-    let mut stack = vec![root];
-    while let Some(eid) = stack.pop() {
-        match ast.expr(eid) {
-            Some(Expr::Name(s)) if env.is_effectful_callee(interner, *s, strict) => return true,
-            Some(Expr::Name(_)) => {}
-            Some(Expr::Lambda { params, body }) => {
-                if let Some(k) = kids.as_deref_mut() {
-                    if params.is_empty() {
-                        k.push((*body, false, false));
-                    } else if eval_lambda_body_effect(ast, interner, env, params, *body) {
-                        return true;
-                    }
-                } else if eval_lambda_body_effect(ast, interner, env, params, *body) {
-                    return true;
-                }
-            }
-            Some(Expr::If {
-                then_branch,
-                else_branch,
-                ..
-            }) => {
-                stack.push(*then_branch);
-                if let Some(el) = else_branch {
-                    stack.push(*el);
-                }
-            }
-            Some(Expr::Match { arms, .. }) => {
-                for arm in arms {
-                    stack.push(arm.body);
-                }
-            }
-            Some(Expr::Else { expr, arms }) => {
-                stack.push(*expr);
-                for arm in arms {
-                    stack.push(arm.body);
-                }
-            }
-            Some(Expr::Block { stmts, tail }) => {
-                if !stmts.is_empty() {
-                    return true;
-                }
-                if let Some(t) = tail {
-                    stack.push(*t);
-                }
-            }
-            Some(Expr::Annotated { expr, .. } | Expr::WithFacet { base: expr, .. }) => {
-                stack.push(*expr);
-            }
-            Some(e)
-                if is_pure_non_callable_expr(e)
-                    || matches!(
-                        e,
-                        Expr::Array(_) | Expr::Tuple(_) | Expr::Record(_) | Expr::Display(_)
-                    ) => {}
-            _ if is_cb_pos => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-fn eval_lambda_body_effect(
+pub(super) fn eval_lambda_body_effect(
     ast: &AstArena,
     interner: &Interner,
     env: &mut ScopedDiagEnv<'_>,
@@ -483,4 +413,26 @@ fn step_eff_expr(
         kids.push((e, check_control, in_loop));
     }
     false
+}
+
+/// Returns `true` iff calling named `sym` with `args` has a diagnostic-region
+/// effect (direct effectful callee or HOF combinator with an effectful callback).
+pub(crate) fn call_has_diag_effect(
+    ast: &AstArena,
+    interner: &Interner,
+    env: &mut ScopedDiagEnv<'_>,
+    sym: SymId,
+    args: &[CallArg],
+    use_call_arity: bool,
+) -> bool {
+    let direct = if use_call_arity {
+        env.is_effectful_call(interner, sym, args, false)
+    } else {
+        env.is_effectful_callee(interner, sym, false)
+    };
+    if direct {
+        return true;
+    }
+    let name = sym_str(interner, sym);
+    is_hof_combinator_name(name) && hof_args_have_effectful_callback(ast, interner, env, name, args)
 }

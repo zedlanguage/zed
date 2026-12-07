@@ -6,7 +6,7 @@
 use zed_span::Span;
 use zed_syntax::ast::{
     BindTarget, Decl, DeclId, DisplayExpr, Expr, IndexKey, InitTarget, PatId, Stmt, StmtId,
-    StringPart,
+    StringPart, StructField,
 };
 
 use super::call_loc::{Task, UseRole, WalkCtx, push_annot_tasks, push_arg, seed_param_defaults};
@@ -349,23 +349,23 @@ pub(super) fn step_nested_decl(
             }
         }
         Some(Decl::Push { target, value }) => {
-            let is_primed = is_primed_loop_push(target, ctx.interner);
-            let is_diag_port = is_diag_push_target(target, &ctx.env, ctx.interner);
-            if ctx.in_diag_region && !is_primed && !is_diag_port {
-                ctx.record_diag_effect(
-                    span,
-                    "non-diagnostic external port write inside `@diagnostic` region",
-                );
+            step_push_stmt(ctx, stack, target, *value, span, role)
+        }
+        Some(Decl::Struct { fields, .. }) => step_nested_struct_decl(ctx, stack, fields),
+        Some(Decl::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => {
+            stack.push(Task::BindLocal(*name, false, false, false));
+            for b in boundaries {
+                stack.push(Task::Expr(b.value, UseRole::PureValue));
+                push_index_keys(stack, &b.keys);
             }
-            for &k in &target.keys {
-                stack.push(Task::Expr(k, UseRole::PureValue));
-            }
-            let val_role = if is_diag_port {
-                UseRole::DiagnosticSink
-            } else {
-                UseRole::PureValue
-            };
-            stack.push(Task::Expr(*value, val_role));
+            stack.push(Task::Expr(*value, UseRole::PureValue));
+            push_index_keys(stack, keys);
         }
         Some(
             Decl::Function {
@@ -376,6 +376,34 @@ pub(super) fn step_nested_decl(
             },
         ) => step_nested_fn_decl(ctx, stack, &annots, inner_id, *name, params, *body),
         _ => {}
+    }
+}
+
+fn step_nested_struct_decl(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, fields: &[StructField]) {
+    let mut any = false;
+    for f in fields {
+        if let StructField::Typed {
+            default: Some(def), ..
+        } = f
+        {
+            if !any {
+                stack.push(Task::RestoreFlags(
+                    ctx.in_diagnostic_fn,
+                    ctx.in_memoized,
+                    ctx.in_diag_region,
+                    ctx.in_nested_callable,
+                    ctx.diag_loop_depth,
+                ));
+                any = true;
+            }
+            stack.push(Task::Expr(*def, UseRole::PureValue));
+        }
+    }
+    if any {
+        ctx.in_diagnostic_fn = false;
+        ctx.in_diag_region = false;
+        ctx.in_nested_callable = true;
+        ctx.diag_loop_depth = 0;
     }
 }
 
@@ -454,32 +482,11 @@ pub(super) fn untaint_pattern(ctx: &mut WalkCtx<'_>, root: PatId) {
     });
 }
 
-fn push_index_keys(stack: &mut Vec<Task>, keys: &[IndexKey]) {
+pub(super) fn push_index_keys(stack: &mut Vec<Task>, keys: &[IndexKey]) {
     for k in keys {
         match k {
             IndexKey::Bound { iter, .. } => stack.push(Task::Expr(*iter, UseRole::PureValue)),
             IndexKey::Expr { expr, .. } => stack.push(Task::Expr(*expr, UseRole::PureValue)),
         }
-    }
-}
-
-/// Returns `true` when argument `idx` of HOF `hof_name` occupies callback
-/// position (covering both 2-callback `rekey`/`reindex` and tail callbacks).
-pub(super) fn is_hof_cb_arg_pos(
-    interner: &zed_intern::Interner,
-    hof_name: &str,
-    arg: &zed_syntax::ast::CallArg,
-    idx: usize,
-    last_idx: usize,
-) -> bool {
-    let Some(lbl) = arg.label.and_then(|s| interner.resolve(s)) else {
-        return matches!(hof_name, "rekey" | "reindex") || idx == last_idx;
-    };
-    match lbl {
-        "f" | "fn" | "cb" | "callback" | "func" | "pred" | "predicate" | "mapper" | "reducer"
-        | "key" | "val" | "value" | "keyFn" | "valFn" | "by" | "cmp" | "compare" | "op"
-        | "step" | "action" | "handler" => true,
-        "init" | "initial" | "acc" | "seed" | "default" | "start" | "count" | "n" => false,
-        _ => matches!(hof_name, "rekey" | "reindex") || idx == last_idx,
     }
 }

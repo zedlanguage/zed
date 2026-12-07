@@ -5,14 +5,18 @@
 
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
-use zed_syntax::ast::{Annot, AstArena, BinOp, CallArg, Decl, DeclId, Expr, ExprId, PatId, StmtId};
-
-use super::call_loc_hash::effect::hof_args_have_effectful_callback;
-use super::call_loc_hash::{
-    ScopedDiagEnv, collect_diag_fn_index, has_annot, is_diag_push_target, is_hof_combinator_name,
-    is_primed_loop_push, peel_annots, sym_str,
+use zed_syntax::ast::{
+    Annot, AstArena, BinOp, CallArg, Decl, DeclId, Expr, ExprId, PatId, StmtId, StructField,
 };
-use super::call_loc_walk::{step_expr_compound, step_nested_decl, step_stmt, untaint_pattern};
+
+use super::call_loc_hash::effect::call_has_diag_effect;
+use super::call_loc_hash::{
+    ScopedDiagEnv, collect_diag_fn_index, has_annot, is_diag_push_target, is_primed_loop_push,
+    peel_annots, sym_str,
+};
+use super::call_loc_walk::{
+    push_index_keys, step_expr_compound, step_nested_decl, step_stmt, untaint_pattern,
+};
 use super::model::{CallLocationEscapeKind, CallLocationViolation};
 
 /// Result of scanning a compilation unit for `callLocation` usage.
@@ -70,49 +74,50 @@ impl WalkCtx<'_> {
         matches!(self.ast.expr(expr_id), Some(Expr::Name(s)) if self.is_call_location_sym(*s))
     }
 
+    fn push_violation(&mut self, span: Span, kind: CallLocationEscapeKind, detail: &str) {
+        self.violations.push(CallLocationViolation {
+            span,
+            kind,
+            detail: detail.to_owned(),
+        });
+    }
+
     pub(super) fn record_observation(&mut self, span: Span, role: UseRole) {
-        if self.in_memoized {
-            self.violations.push(CallLocationViolation {
-                span,
-                kind: CallLocationEscapeKind::MemoizedKey,
-                detail: "observed inside `@memoized` function or cache key".to_owned(),
-            });
-            return;
-        }
-        match role {
-            UseRole::DiagnosticSink => self.valid_uses += 1,
-            UseRole::Comparison => self.violations.push(CallLocationViolation {
-                span,
-                kind: CallLocationEscapeKind::EqualityOrComparison,
-                detail: "cannot participate in structural equality or ordering".to_owned(),
-            }),
-            UseRole::ReturnValue => {
-                if self.in_diagnostic_fn {
+        use CallLocationEscapeKind as K;
+        let (kind, msg) = if self.in_memoized {
+            (
+                K::MemoizedKey,
+                "observed inside `@memoized` function or cache key",
+            )
+        } else {
+            match role {
+                UseRole::DiagnosticSink => {
                     self.valid_uses += 1;
-                } else {
-                    self.violations.push(CallLocationViolation {
-                        span,
-                        kind: CallLocationEscapeKind::PureValueReturn,
-                        detail: "cannot be returned from a pure runtime function".to_owned(),
-                    });
+                    return;
                 }
+                UseRole::ReturnValue if self.in_diagnostic_fn => {
+                    self.valid_uses += 1;
+                    return;
+                }
+                UseRole::Comparison => (
+                    K::EqualityOrComparison,
+                    "cannot participate in structural equality or ordering",
+                ),
+                UseRole::ReturnValue => (
+                    K::PureValueReturn,
+                    "cannot be returned from a pure runtime function",
+                ),
+                UseRole::PureValue | UseRole::Statement => (
+                    K::PureComputation,
+                    "cannot be observed in pure runtime computation",
+                ),
             }
-            UseRole::PureValue | UseRole::Statement => {
-                self.violations.push(CallLocationViolation {
-                    span,
-                    kind: CallLocationEscapeKind::PureComputation,
-                    detail: "cannot be observed in pure runtime computation".to_owned(),
-                })
-            }
-        }
+        };
+        self.push_violation(span, kind, msg);
     }
 
     pub(super) fn record_diag_effect(&mut self, span: Span, detail: &str) {
-        self.violations.push(CallLocationViolation {
-            span,
-            kind: CallLocationEscapeKind::PureComputation,
-            detail: detail.to_owned(),
-        });
+        self.push_violation(span, CallLocationEscapeKind::PureComputation, detail);
     }
 }
 
@@ -197,23 +202,53 @@ fn seed_decl_root(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, inner_id: DeclId
                     "non-diagnostic external port write inside `@diagnostic` declaration",
                 );
             }
-            for &k in &target.keys {
-                stack.push(Task::Expr(k, UseRole::PureValue));
-            }
-            let val_role = if is_diag_port {
-                UseRole::DiagnosticSink
-            } else {
-                UseRole::PureValue
-            };
-            stack.push(Task::Expr(*value, val_role));
+            stack.extend(
+                target
+                    .keys
+                    .iter()
+                    .map(|&k| Task::Expr(k, UseRole::PureValue)),
+            );
+            stack.push(Task::Expr(
+                *value,
+                if is_diag_port {
+                    UseRole::DiagnosticSink
+                } else {
+                    UseRole::PureValue
+                },
+            ));
         }
         Some(Decl::IndexedDef {
-            value, boundaries, ..
+            keys,
+            value,
+            boundaries,
+            ..
         }) => {
             for b in boundaries {
                 stack.push(Task::Expr(b.value, UseRole::PureValue));
+                push_index_keys(stack, &b.keys);
             }
             stack.push(Task::Expr(*value, UseRole::PureValue));
+            push_index_keys(stack, keys);
+        }
+        Some(Decl::Struct { fields, .. }) => {
+            for f in fields {
+                if let StructField::Typed {
+                    default: Some(def), ..
+                } = f
+                {
+                    stack.push(Task::Expr(*def, UseRole::PureValue));
+                }
+            }
+        }
+        Some(Decl::Expr(value)) => {
+            stack.push(Task::Expr(
+                *value,
+                if ctx.in_diagnostic_fn {
+                    UseRole::DiagnosticSink
+                } else {
+                    UseRole::Statement
+                },
+            ));
         }
         _ => {}
     }
@@ -296,18 +331,18 @@ fn step_expr(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: ExprId, role: Use
             }
         }
         Expr::Binary { op, lhs, rhs } => {
-            let child_role = if matches!(
+            let is_cmp = matches!(
                 op,
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-            ) {
+            );
+            let child_role = if is_cmp {
                 UseRole::Comparison
             } else if role == UseRole::DiagnosticSink {
                 UseRole::DiagnosticSink
             } else {
                 UseRole::PureValue
             };
-            stack.push(Task::Expr(*rhs, child_role));
-            stack.push(Task::Expr(*lhs, child_role));
+            stack.extend([Task::Expr(*rhs, child_role), Task::Expr(*lhs, child_role)]);
         }
         Expr::InfixCall { op, lhs, rhs } => {
             if ctx.in_diag_region && ctx.env.is_effectful_callee(ctx.interner, *op, false) {
@@ -317,22 +352,28 @@ fn step_expr(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: ExprId, role: Use
                 ctx.record_observation(span, role);
             }
             let child_role = sink_arg_role(ctx, *op, role);
-            let enter_diag = child_role == UseRole::DiagnosticSink && !ctx.in_diag_region;
-            if enter_diag {
-                stack.push(Task::SetDiagRegion(false));
-            }
-            stack.push(Task::Expr(*rhs, child_role));
-            stack.push(Task::Expr(*lhs, child_role));
-            if enter_diag {
-                stack.push(Task::SetDiagRegion(true));
-            }
+            let synth = [
+                CallArg {
+                    label: None,
+                    value: Some(*rhs),
+                    span,
+                },
+                CallArg {
+                    label: None,
+                    value: Some(*lhs),
+                    span,
+                },
+            ];
+            push_call_args_in_role(ctx, stack, None, &synth, child_role);
         }
         Expr::Call { callee, args } => step_call_expr(ctx, stack, *callee, args, span, role),
         Expr::MethodCall {
             receiver,
             method,
             args,
-        } => step_method_call_expr(ctx, stack, *receiver, *method, args, span, role),
+        } => {
+            step_method_call_expr(ctx, stack, *receiver, *method, args, span, role);
+        }
         Expr::MutMethodCall { receiver, args, .. } => {
             if ctx.in_diag_region {
                 ctx.record_diag_effect(
@@ -340,9 +381,8 @@ fn step_expr(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: ExprId, role: Use
                     "non-diagnostic mutating call inside `@diagnostic` region",
                 );
             }
-            for arg in args {
-                push_arg(ctx, stack, arg, UseRole::PureValue);
-            }
+            args.iter()
+                .for_each(|a| push_arg(ctx, stack, a, UseRole::PureValue));
             stack.push(Task::Expr(*receiver, UseRole::PureValue));
         }
         _ => step_expr_compound(ctx, stack, expr, role),
@@ -358,17 +398,8 @@ fn step_method_call_expr(
     span: Span,
     role: UseRole,
 ) {
-    let mname = sym_str(ctx.interner, method);
     if ctx.in_diag_region
-        && (ctx.env.is_effectful_callee(ctx.interner, method, false)
-            || (is_hof_combinator_name(mname)
-                && hof_args_have_effectful_callback(
-                    ctx.ast,
-                    ctx.interner,
-                    &mut ctx.env,
-                    mname,
-                    args,
-                )))
+        && call_has_diag_effect(ctx.ast, ctx.interner, &mut ctx.env, method, args, false)
     {
         ctx.record_diag_effect(span, "effectful call inside `@diagnostic` region");
     }
@@ -376,14 +407,24 @@ fn step_method_call_expr(
         ctx.record_observation(span, role);
     }
     let arg_role = sink_arg_role(ctx, method, role);
+    push_call_args_in_role(ctx, stack, Some(receiver), args, arg_role);
+}
+
+fn push_call_args_in_role(
+    ctx: &mut WalkCtx<'_>,
+    stack: &mut Vec<Task>,
+    receiver: Option<ExprId>,
+    args: &[CallArg],
+    arg_role: UseRole,
+) {
     let enter_diag = arg_role == UseRole::DiagnosticSink && !ctx.in_diag_region;
     if enter_diag {
         stack.push(Task::SetDiagRegion(false));
     }
-    for arg in args {
-        push_arg(ctx, stack, arg, arg_role);
+    args.iter().for_each(|a| push_arg(ctx, stack, a, arg_role));
+    if let Some(r) = receiver {
+        stack.push(Task::Expr(r, arg_role));
     }
-    stack.push(Task::Expr(receiver, arg_role));
     if enter_diag {
         stack.push(Task::SetDiagRegion(true));
     }
@@ -398,17 +439,8 @@ fn step_call_expr(
     role: UseRole,
 ) {
     if let Some(Expr::Name(sym)) = ctx.ast.expr(callee) {
-        let cname = sym_str(ctx.interner, *sym);
         if ctx.in_diag_region
-            && (ctx.env.is_effectful_call(ctx.interner, *sym, args, false)
-                || (is_hof_combinator_name(cname)
-                    && hof_args_have_effectful_callback(
-                        ctx.ast,
-                        ctx.interner,
-                        &mut ctx.env,
-                        cname,
-                        args,
-                    )))
+            && call_has_diag_effect(ctx.ast, ctx.interner, &mut ctx.env, *sym, args, true)
         {
             ctx.record_diag_effect(span, "effectful call inside `@diagnostic` region");
         }
@@ -418,16 +450,7 @@ fn step_call_expr(
             ctx.record_observation(span, role);
         }
         let arg_role = sink_arg_role(ctx, *sym, role);
-        let enter_diag = arg_role == UseRole::DiagnosticSink && !ctx.in_diag_region;
-        if enter_diag {
-            stack.push(Task::SetDiagRegion(false));
-        }
-        for arg in args {
-            push_arg(ctx, stack, arg, arg_role);
-        }
-        if enter_diag {
-            stack.push(Task::SetDiagRegion(true));
-        }
+        push_call_args_in_role(ctx, stack, None, args, arg_role);
     } else {
         if ctx.in_diag_region && !matches!(ctx.ast.expr(callee), Some(Expr::Lambda { .. })) {
             ctx.record_diag_effect(
@@ -435,9 +458,8 @@ fn step_call_expr(
                 "indirect call with unknown effect inside `@diagnostic` region",
             );
         }
-        for arg in args {
-            push_arg(ctx, stack, arg, UseRole::PureValue);
-        }
+        args.iter()
+            .for_each(|a| push_arg(ctx, stack, a, UseRole::PureValue));
         stack.push(Task::Expr(callee, UseRole::PureValue));
     }
 }
@@ -467,9 +489,9 @@ pub(super) fn push_annot_tasks(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, ann
         if enter_diag {
             stack.push(Task::SetDiagRegion(false));
         }
-        for arg in &a.args {
-            push_arg(ctx, stack, arg, role);
-        }
+        a.args
+            .iter()
+            .for_each(|arg| push_arg(ctx, stack, arg, role));
         if enter_diag {
             stack.push(Task::SetDiagRegion(true));
         }

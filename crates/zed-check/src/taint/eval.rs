@@ -4,15 +4,19 @@
 
 use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
-use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{BindTarget, DisplayExpr, Expr, ExprId, PatId, StmtId, StringPart};
+use zed_syntax::ast::{
+    BindTarget, BoundaryItem, Decl, DisplayExpr, Expr, ExprId, IndexKey, PatId, Stmt, StmtId,
+    StringPart,
+};
 
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 
 use super::TaintSummary;
 use super::analyze::TaintBuilder;
+use super::hof_carry::push_indexed_extra_exprs;
+use super::param_flow::ParamPathBind;
 use super::sinks::TaintViolation;
 use super::transfer::{
     TaintVal, apply_read_facet_taint, apply_with_facet_taint, collect_pat_binders,
@@ -46,7 +50,7 @@ impl<'a> TaintBuilder<'a> {
     ) -> TaintVal {
         let mut stack = vec![EvalWork::Enter(root)];
         let mut kids = Vec::new();
-        let mut param_paths: FastHashMap<DefId, (u64, Vec<SymId>)> = FastHashMap::default();
+        let mut param_paths: FastHashMap<DefId, ParamPathBind> = FastHashMap::default();
         let mut local_by_name: FastHashMap<&'a str, Vec<DefId>> = FastHashMap::default();
         for &d in locals.keys() {
             if let Some(name) = self
@@ -222,7 +226,7 @@ impl<'a> TaintBuilder<'a> {
         in_cs: bool,
         summaries: &[TaintSummary],
         locals: &FastHashMap<DefId, TaintVal>,
-        param_paths: &FastHashMap<DefId, (u64, Vec<SymId>)>,
+        param_paths: &FastHashMap<DefId, ParamPathBind>,
         expr_vals: &DenseMap<u32, TaintVal>,
         violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
@@ -272,7 +276,15 @@ impl<'a> TaintBuilder<'a> {
                 violations,
             ),
             Expr::InfixCall { op, lhs, rhs } => self.eval_infix_taint(
-                eid, *op, *lhs, *rhs, in_cs, summaries, expr_vals, violations,
+                eid,
+                *op,
+                *lhs,
+                *rhs,
+                in_cs,
+                summaries,
+                param_paths,
+                expr_vals,
+                violations,
             ),
             Expr::WithFacet { base, facet, args } => {
                 let tv = self.live_val(*base, expr_vals);
@@ -370,5 +382,41 @@ impl<'a> TaintBuilder<'a> {
         } else {
             expr_vals.get(id.0).copied().unwrap_or(TaintVal::CLEAN)
         }
+    }
+
+    pub(super) fn push_stmt_indexed_extras(&self, sid: StmtId, kids: &mut Vec<ExprId>) {
+        match self.ast.stmt(sid) {
+            Some(Stmt::IndexedDef {
+                keys, boundaries, ..
+            }) => push_indexed_extra_exprs(keys, boundaries, kids),
+            Some(&Stmt::Decl(mut did)) => {
+                while let Some(Decl::Annotated { decl, .. }) = self.ast.decl(did) {
+                    did = *decl;
+                }
+                if let Some(Decl::IndexedDef {
+                    keys, boundaries, ..
+                }) = self.ast.decl(did)
+                {
+                    push_indexed_extra_exprs(keys, boundaries, kids);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn eval_indexed_local_val(
+        &self,
+        keys: &[IndexKey],
+        value: ExprId,
+        boundaries: &[BoundaryItem],
+        expr_vals: &DenseMap<u32, TaintVal>,
+    ) -> TaintVal {
+        let mut tv = self.live_val(value, expr_vals);
+        let mut extras = Vec::new();
+        push_indexed_extra_exprs(keys, boundaries, &mut extras);
+        for ex in extras {
+            tv = tv.join(self.live_val(ex, expr_vals));
+        }
+        tv
     }
 }

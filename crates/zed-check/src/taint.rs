@@ -17,9 +17,12 @@ mod collect;
 mod defaults;
 mod eval;
 mod eval_call;
+mod field_flow;
 mod hof;
 mod hof_carry;
+mod hof_dispatch;
 mod lattice;
+mod param_flow;
 mod sink_demand;
 mod sink_flow;
 mod sink_nested;
@@ -350,4 +353,71 @@ fn tv_to_summary(tv: transfer::TaintVal, lattice: &TaintLattice) -> TaintSummary
     };
     sum.digest = compute_taint_summary_digest(&sum, lattice);
     sum
+}
+
+fn push_unique_str(out: &mut Vec<String>, name: &str) {
+    if !out.iter().any(|s| s == name) {
+        out.push(name.to_owned());
+    }
+}
+
+fn merge_strings(dst: &mut Vec<String>, src: &[String]) -> bool {
+    let before = dst.len();
+    for s in src {
+        push_unique_str(dst, s);
+    }
+    dst.len() != before
+}
+
+fn push_unique_u32(out: &mut Vec<u32>, val: u32) {
+    if !out.contains(&val) {
+        out.push(val);
+    }
+}
+
+fn merge_u32s(dst: &mut Vec<u32>, src: &[u32]) -> bool {
+    let before = dst.len();
+    for &v in src {
+        push_unique_u32(dst, v);
+    }
+    dst.len() != before
+}
+
+fn merge_unique<T: PartialEq + Clone>(dst: &mut Vec<T>, src: &[T]) -> bool {
+    let mut changed = false;
+    for item in src {
+        if !dst.contains(item) {
+            dst.push(item.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn merge_path_one<T: PartialEq + Clone>(
+    dst: &mut Vec<(Vec<SymId>, Vec<T>)>,
+    path: &[SymId],
+    vals: &[T],
+) -> bool {
+    if let Some((_, cur)) = dst.iter_mut().find(|(p, _)| p.as_slice() == path) {
+        return merge_unique(cur, vals);
+    }
+    let mut v = Vec::new();
+    merge_unique(&mut v, vals);
+    if !v.is_empty() {
+        dst.push((path.to_vec(), v));
+        return true;
+    }
+    false
+}
+
+fn merge_path_entries<T: PartialEq + Clone>(
+    dst: &mut Vec<(Vec<SymId>, Vec<T>)>,
+    src: &[(Vec<SymId>, Vec<T>)],
+) -> bool {
+    let mut changed = false;
+    for (p, vals) in src {
+        changed |= merge_path_one(dst, p, vals);
+    }
+    changed
 }

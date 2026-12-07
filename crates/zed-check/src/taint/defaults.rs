@@ -15,8 +15,9 @@ use crate::erased::supplied_struct_fields;
 
 use super::TaintSummary;
 use super::analyze::{CallableMeta, ParamTaintInfo, TaintBuilder, TaintNodeKey};
-use super::hof_carry::OuterCaptures;
+use super::hof_carry::{OuterCaptures, param_bit};
 use super::lattice::TaintSet;
+use super::param_flow::ParamPathBind;
 use super::sink_demand::map_call_arg_param_indices;
 use super::sinks::{TaintViolation, make_param_violation};
 use super::transfer::{TaintVal, extract_ast_type_taint, extract_secret_subset};
@@ -50,7 +51,23 @@ impl TaintBuilder<'_> {
                 self.def_var_taint.insert(d, TaintVal::from_set(t, sec));
             }
             let default_nid = p.default.map(|def_e| {
-                self.intern_param_default_node(def_e, owner_name, p.name, declared, p.span, in_cs)
+                let prev_params: Vec<ParamTaintInfo> = out
+                    .iter()
+                    .map(|pp| ParamTaintInfo {
+                        default_expr: None,
+                        default_nid: None,
+                        ..*pp
+                    })
+                    .collect();
+                self.intern_param_default_node(
+                    def_e,
+                    owner_name,
+                    p.name,
+                    declared,
+                    p.span,
+                    in_cs,
+                    prev_params,
+                )
             });
             out.push(ParamTaintInfo {
                 name: p.name,
@@ -131,6 +148,10 @@ impl TaintBuilder<'_> {
     /// Interns a synthetic callable node for a parameter default expression so
     /// direct sink/param violations inside the default are checked and callers
     /// omitting the parameter inherit its computed [`TaintSummary`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "param default node captures sibling preceding params, declared taint, span, and cryptosafe context"
+    )]
     pub(super) fn intern_param_default_node(
         &mut self,
         def_expr: ExprId,
@@ -139,6 +160,7 @@ impl TaintBuilder<'_> {
         declared_taint: Option<TaintSet>,
         param_span: Span,
         in_cs: bool,
+        preceding_params: Vec<ParamTaintInfo>,
     ) -> u32 {
         let pname = self.interner.resolve(param_name).unwrap_or("param");
         let name = format!("{owner_name}::{pname}");
@@ -149,7 +171,7 @@ impl TaintBuilder<'_> {
             span,
             body: Some(def_expr),
             extra_exprs: Vec::new(),
-            params: Vec::new(),
+            params: preceding_params,
             is_value_bind: false,
             is_sanitizer: false,
             in_cryptosafe: in_cs,
@@ -337,13 +359,11 @@ impl TaintBuilder<'_> {
         let max_idx = param_indices.iter().copied().max().map_or(0, |m| m + 1);
         let slot_count = meta.params.len().max(arg_vals.len()).max(max_idx);
         let mut supplied = vec![false; slot_count];
-        let mut mapped_taints = vec![TaintSet::CLEAN; slot_count];
-        let mut mapped_pmasks = vec![0u64; slot_count];
+        let mut slot_vals = vec![TaintVal::CLEAN; slot_count];
         let mut mapped_outer: Vec<(usize, TaintVal)> = Vec::new();
         for idx in 0..param_offset.min(arg_vals.len()) {
             supplied[idx] = true;
-            mapped_taints[idx] = mapped_taints[idx].join(arg_vals[idx].effective());
-            mapped_pmasks[idx] |= arg_vals[idx].param_mask;
+            slot_vals[idx] = slot_vals[idx].join(arg_vals[idx]);
             mapped_outer.push((idx, arg_vals[idx]));
         }
         for (pos, &pidx) in param_indices.iter().enumerate() {
@@ -351,8 +371,7 @@ impl TaintBuilder<'_> {
                 && pidx < slot_count
             {
                 supplied[pidx] = true;
-                mapped_taints[pidx] = mapped_taints[pidx].join(av.effective());
-                mapped_pmasks[pidx] |= av.param_mask;
+                slot_vals[pidx] = slot_vals[pidx].join(av);
                 mapped_outer.push((pidx, av));
             }
         }
@@ -361,18 +380,19 @@ impl TaintBuilder<'_> {
                 && !supplied[pidx]
                 && let Some(dnid) = p.default_nid
             {
-                let dtv = self.default_node_val(dnid as usize, summaries);
-                mapped_taints[pidx] = mapped_taints[pidx].join(dtv.effective());
-                mapped_pmasks[pidx] |= dtv.param_mask;
+                let dtv =
+                    self.eval_omitted_param_default(dnid as usize, summaries, &slot_vals[..pidx]);
+                slot_vals[pidx] = slot_vals[pidx].join(dtv);
                 all_in_secret = all_in_secret.join(dtv.secret);
                 mapped_outer.push((pidx, dtv));
             }
         }
+        let mapped_taints: Vec<TaintSet> = slot_vals.iter().map(|v| v.effective()).collect();
         let res_t = sum.apply_to_args(&mapped_taints);
         let mut res_pmask = 0u64;
-        for (idx, &pm) in mapped_pmasks.iter().enumerate() {
+        for (idx, sv) in slot_vals.iter().enumerate() {
             if sum.param_flows_to_return(idx) {
-                res_pmask |= pm;
+                res_pmask |= sv.param_mask;
             }
         }
         let res_sec = sum.secret_taint.join(if sum.param_to_return_mask != 0 {
@@ -405,7 +425,7 @@ impl TaintBuilder<'_> {
         arg_vals: &[TaintVal],
         joined_args: TaintVal,
         summaries: &[TaintSummary],
-        param_paths: &FastHashMap<DefId, (u64, Vec<SymId>)>,
+        param_paths: &FastHashMap<DefId, ParamPathBind>,
         expr_vals: &DenseMap<u32, TaintVal>,
         violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
@@ -414,6 +434,14 @@ impl TaintBuilder<'_> {
             self.extract_param_field_access(callee, param_paths, expr_vals)
         {
             self.record_param_fn_call(pmask, fpath, args, arg_vals);
+        } else if let Some(cur_nid) = self.cur_eval_nid
+            && let Some(r) = self
+                .eval_expr_flow_in(callee, Some(cur_nid))
+                .param_refs
+                .into_iter()
+                .find(|r| r.owner_nid == cur_nid)
+        {
+            self.record_param_fn_call(param_bit(r.param_idx), r.src_path, args, arg_vals);
         } else {
             self.record_param_fn_call(callee_val.param_mask, Vec::new(), args, arg_vals);
         }
