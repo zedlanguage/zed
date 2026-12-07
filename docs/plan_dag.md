@@ -5,29 +5,21 @@ viewed live by [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mista
 verified for acyclicity, level monotonicity, status consistency, and
 transitive reduction by `cargo run -p xtask -- check-dag`.
 
-Current wave: Wave 18l (8/10 Rings R0–R7 100% COMPLETE + R8-00 & R8-01 100% COMPLETE + R8-02 4/5 DONE [286/347] — FINAL R8-02/rust-retire active -> CLOSES RING R8 100%!! SEVEN R9 macro goals 100% sealed on main: R9-00b, R9-01a, R9-01b, R9-01c, R9-02a, R9-02b, R9-02c!! R9-03 3/5 sealed! R9-00/libzed-vfs, R9-03/port-codecs-vfs-parity R2 + off-DAG R6-R5-W1 & R7-R1-W1..W4 ALL ACTIVE!)
+Current wave: Wave 19a (`9/10` Rings `R0`–`R8` 100% COMPLETE!! `62/73` macro goals, `290/347` sub-tasks Done — tagged `rust-bootstrap-v0.1` & `zed0-v0.1`; `7` R9 macro goals 100% sealed on `main` awaiting `R9-00` closure; `R9-00/libzed-vfs` Round 2 & FINAL `R9-03/full-parallel-fixpoint` active!)
 
 ## Status
 
-### Wave 15b Active — `7/10` Rings (`R0`–`R6` 100% Complete!!), `54/69` Macro Goals, `253/320` Tasks Done (`R7-01/mix-eval`, `R7-03a/c-layout`, `R7-02a/egraph-cert` Done; `R7-02a/egraph-scale` Verifying in `slot-integ` -> unlocks `R7-02b`!; `R7-01/interleave-sched` & `R7-03a/{foreign-call, dag-export}` Active; off-DAG `R4` R12 running & `R6-R1-T1` Gate-2 PASS / `T2,T3` Active!)
+### Wave 19a Active — `9/10` Architectural Rings (`R0`–`R8`) 100% Complete (`62/73` Goals, `290/347` Tasks Done)
 
-- **Rings `R0`–`R3` (`37/63` macro goals) + Ring-`R4` foundations (`R4-01a/gen-ast`, `R4-02a/mu-types`) sealed and pushed (`f483117a2`, `b9cd12ec4` — full 22-crate workspace + `ZED_BENCH_REQUIRE_PMU=1` + `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` PASS):**
-  - **`R3-03a1` (`fold-rt`, `2d3c1e281`) Done:** canonical balanced-tree and compensated float fold planner/runtime in `crates/zed-opt`.
-  - **`R3-03b1` (`cert-schema` + `farkas-cert`, `3f48e2f36`) Done:** self-contained `zed-verify` certificate IR, 3-opcode Farkas/Gomory-Chvatal linear contradiction verifier (zero `zed-domains`/`zed-opt` dep), and machine-checked Lean 4 `--trust=0` soundness proof (`verify/lean/ZedVerify.lean`).
-  - **`R3-04` (`share-ana` `cd087ec1e`, `heartbeat` `3f3a3ce1b`, `par-fold` `1f455a10b`) Done:** static thread-escape share analysis, lock-free Chase–Lev + heartbeat promotion scheduler, and canonical-tree parallel reductions in `crates/zed-rt`.
-  - **`R3-02b2` (`seq-order`, `scan-comb`, `join-3reg`, `join-codegen`, `eb14d3cbf`) 100% Done:** persistent `WB(3, 2)` `PamSeq`, `O(1)` shared-subtree structural `pmap_struct_diff`, stable-key `Seq` order lattice, prefix scan lowering / combiner synthesis, 3-region binary/n-way PAM joins & range-algebra domains, native Cranelift JIT/AOT lowering.
-  - **`R3-03a2` (`laws-28` + `weld-fuse` `f2433d801`) 100% Done:** 28-law deterministic iterative RVSDG algebraic rewrite engine + all-5-builder vertical/horizontal Weld fusion pass emitting `VerifyCert`s and `FusionCert`s.
-  - **`R3-03b2` (`law-replay` `7c191813b`, `fuse-check` `71e621eab`, `mutation-audit` `dba44a1a3`) 100% Done:** independent tiny-TCB 28-law replay, Weld fusion equivalence + Perceus RC audit, unified snapshot-free `verify_combined_cert`, and `320` adversarial certificate mutations with `0` false accepts.
-  - **`R4-01a/gen-ast` + `R4-02a/mu-types` (`f483117a2`) Done:** full generation/loop AST (`loop [t]`, `initial [with carryForward]`, `frames[-k]`, `while`/`until`/`break`, `*.`, `with bound(n)`) in `zed-syntax` and contractive regular recursive `TypeNode::Mu`/`MuVar` + coinductive semantic subtyping/emptiness in `zed-types`.
-  - **Retroactive sealed enhancements (`adf271b1c`, `f76bc43af`, `246b03ab4`, `1cfa07225`) Done:** Witness Catalog Entry 10 GF(2) bit-swizzle + `is_affine` guard, `zed-benchkit` `black_box`/`keep` + `ThroughputReport`, opt-in `Severity::Remark` (`--remarks`/`--deny-warnings`), per-function CLIF/`vcode` inspection (`zedc inspect`), and finite `BilinearCert` / Ozaki II / complexity-floor design updates.
-- **Active code-creation frontier (on-DAG, Ring `R5` Wave 12c):**
-  - **Ring `R4` 100% COMPLETE (`R4-01a` `22046a2a6`, `R4-02a` `492e32d4c`, `R4-01b` `8264ce536`, `R4-02b` sealed — `5/10` Rings `R0`–`R4`, `41/63` macro goals, `185/287` tasks Done!):** generations, loops, `::frames` windows, `.patch`/`.splice`, wavefront skewing, `mu`-types, structural termination + tiny-TCB `TerminationCert`, whole-loop/TRMC/`REFCOUNT_FRAME` Perceus reuse, zero-alloc intrusive `DropQueue`, recursive deforestation/TRMC/stream fusion + tiny-TCB `RecFuseCert`, and the full `R4` corpus + 100k-node constant-stack `.fold` + `#31` tiny typechecker self-hosting canary are all sealed!
-  - **Ring `R5` active (`43/64` macro goals, `194/292` tasks Done: `R5-02a` 100% Done [`zset`, `delay-op` `714823a96`, `stream-fuse` `4d391b103`]; `R5-01a` 100% Done [`port-types` `53002740a`, `resilience` `b674c38ac`, `net-proc` `d75f68b9c`, `test-doubles` `c6dc9241b`, `port-audit` + DDG `F-20` sealed] — unlocking `R5-01b` codecs!; `R5-03/ddg-rt-wave` `dd651c686` Done!):** signed integer-weight Z-set deltas, DBSP `Z^-1` delay & wave epoch scheduler, verified push-pull stream fusion, capability ports, store/resilience combinators + `O(1)` persistent AVL snapshot `StoreTxn`, sandboxed fs/net/proc/Threefish/log hosts, deterministic test doubles + `ZEDRLOG3` wave-boundary replay, and `d`-D hyperplane wavefronts / scoped Naiad cycles.
-- **Active background cross-review & regression backfills (off-DAG, never blocking forward code creation):**
-  - **`R0–R3-02h` Round-6 `3/3` sealed (`R6-CONV-ZIR` `30b66c17a`, `R6-CONV-DRV` `91cafdb37`, `R6-CONV-CHK` `de0f95fe6`); Round-7 4-reviewer convergence audit adjudicated (`META7.md`), `R7-CONV-DRV` (`338c9b231`) & `R7-CONV-CHK` sealed, `R7-CONV-ZIR` & `R7-CONV-XTASK` queued behind `R4-R1-T6a`.**
-  - **`R3` Round-2 `3/3` + `R3R2-20` sealed (`3cf3a5238`, `d8e0ef4a3`, `087dc5d87`, `de0f95fe6`); Round-3 4-reviewer convergence audit running at `de0f95fe6`.**
-  - **`R4` Round-1 multi-reviewer cross-review (`5/7` tracks sealed: `T3b`, `T1`, `T2`, `T5a`, `T3a`; `T4` active, `T5b`/`T6` queued next):** running concurrently with Ring `R5` code creation (N-1 pipelining).
-  - **Audit Regression Backfills (`12/12` 100% Sealed: `BF-1`..`BF-4-A311`):** all `121` historical audit regression test & hardware-PMU scaling gaps closed under Standing Rule `#1077`!
+- **Ring `R8` (`R8-00`, `R8-01`, `R8-02`) 100% Sealed & Tagged (`rust-bootstrap-v0.1`, `zed0-v0.1` at `96d04e552`):**
+  - Hermetic `stage1 -> stage2 == stage3` bit-for-bit fixpoint (`< 1 MB` stripped ELF, `0` compiler symbols, `0` path leaks), Wheeler Diverse Double-Compiling + Trusting-Trust + `TraceOrderCert` `Grade::Proved` + post-link ELF64/x86-64 TCB audit, `70/70` equivalence + 1-to-16 core apples-to-apples baseline, `BOOTSTRAP.md`, and `zed/bootstrap/manifest.zed` all sealed on `main`.
+- **Active Critical Path in Ring `R9`:**
+  - **`R9-00/libzed-vfs` (`Active [spec-architect]`):** Round 2 closing 3 P0 audit findings (`RAR5` header/end/size/crypt, `ZIP`/`TAR` polyglot & sniff, spill-FD accounting). Sealing unlocks `zedc-rebind` -> `post-extract-reverify` -> closes `R9-00` (`6/6`) and cascades `Done:` across all `7` already-sealed `R9` macro goals (`R9-00b`, `R9-01a`, `R9-01b`, `R9-01c`, `R9-02a`, `R9-02b`, `R9-02c`)!
+  - **`R9-03/full-parallel-fixpoint` (`Active [audit-frontend]`):** Final `R9-03` sub-task (`4/5` already sealed on `main`: `rust-vs-zed-inventory`, `port-fmt-reactive`, `port-live-evolve-effects`, `port-codecs-vfs-parity`). Sealing closes `R9-03` (`5/5`) and unlocks `R9-04` (default-local `x = e` / dot-exposed `.x = e` syntax) -> `R9-05` (cross-language benchmark suite)!
+- **Off-DAG Cross-Review & Full-Tree Audit Blitz (Never Blocking Forward Tasks):**
+  - **`R6-R5-W1` (`96d04e552`), `R7-R1-W3` (`15b3b2c2a`), `R7-R1-W4` (`69542bcba`) sealed & pushed.**
+  - **`R7-R1-W1`** (`@ddg-architect`) in Round 2 closing 2 P0 `grammar_mix` findings; **`R7-R1-W2`** (`@w-intern-hash`) active.
+  - **Full-Tree Multi-Vendor Static Audit Blitz:** `96/96` primary + adversarial verification reports completed across all `48` slices (`A01`–`A24`, `V01`–`V24`, `B01`–`B24`, `VB01`–`VB24`); remediation blueprints and cross-vendor sweeps running in parallel.
 
 ## How to read it
 
@@ -734,3 +726,26 @@ Completed **Ring `R7` macro-goal `R7-02b` 100%** (`58/69` macro goals, `266/320`
 ### R8-02 — 2026-12-07T04:24:00Z
 
 Completed **Ring `R8` 100% (`9/10` architectural rings `R0`–`R8` Complete!! `62/73` macro goals, `290/347` sub-tasks Done)** by sealing `R8-02/rust-retire` (`BOOTSTRAP.md`, `zed/bootstrap/manifest.zed`, `r8_rust_retire{,_scaling}.rs`) alongside `R9-03/port-codecs-vfs-parity` (20 pure-Zed runtime codec/VFS modules) and off-DAG `R6-R5-W1` (`META5.md` `R6-R5-U1..U5`) in Batch 43, tagging `rust-bootstrap-v0.1` and `zed0-v0.1`: (1) `stage1-build` (`9eb9c41e2`, real 6-unit stripped `stage1` ELF `996,624 B < 1 MB`, `0` compiler syms, `0` host rpaths, hermetic `PATH=/nonexistent`); (2) `stage2-3-fix` (`9baf99126`, chained hermetic native `stage1 935,808 B -> stage2 == stage3 936,176 B < 1 MB` bit-for-bit fixpoint `ELF_BLAKE3=43752f5f...`, `0` path leaks); (3) `ddc-audit` (`a1338e2c7`, real Wheeler DDC `s1A != s1B -> s2A == s2B 937,824 B < 1 MB`, Trusting-Trust Trojan caught, `TraceOrderCert Grade::Proved`, post-link ELF64 `W^X` + instruction-boundary x86-64 verifier rejecting all 8 shellcode bypasses, `31/31` corpus parity); (4) `equiv-scale-bench` (`50f9171f9`, `70/70` full 256-bit equivalence, 64-program apples-to-apples 1c parity `0.99x` / Rust 16c `9.96x` / Self 16c `5.01x`, `998 KB < 1 MB` hermetic ELF); and (5) `rust-retire` (`zed/bootstrap/manifest.zed` + `BOOTSTRAP.md`, `10/10` bootstrap composition + `TraceOrderCert Grade::Proved` `T1=805`, live disk digests sealed in hermetic `zed0_seal` stripped ELF `598,296 B < 1 MB`, strict RFC-8259 `zed.bootstrap.zed0.v1` JSON, pinned PMU `8.00x / 8.00x B` linear & `1.00x / 0 -> 0 B ExpectZero` `O(1)`), unblocking `R9-00` (`3/6` immediately promoted to `Done:`) and `R9-03/full-parallel-fixpoint`!
+
+
+## Task status log
+
+### R8-02/rust-retire — 2026-12-07T04:24Z [Done]
+
+Sealed `BOOTSTRAP.md`, `zed/bootstrap/manifest.zed`, `r8_rust_retire.rs`, and `r8_rust_retire_scaling.rs` in commit `96d04e552` (Batch 43), tagged and pushed `rust-bootstrap-v0.1` and `zed0-v0.1`. Passed 10/10 bootstrap composition, `TraceOrderCert Grade::Proved` (`T1=805`), live disk-digest hermetic `zed0_seal` stripped ELF (`598,296 B < 1 MB`, `0` compiler symbols, `live_objects() == 0`), strict RFC-8259 JSON manifest validation, and pinned PMU scaling (`8.00x / 8.00x B` linear, `1.00x / 0 -> 0 B` `ExpectZero` `O(1)`), closing Ring `R8` 100%.
+
+### R9-03/port-codecs-vfs-parity — 2026-12-07T04:24Z [Verifying]
+
+Sealed 20 pure-Zed modules under `zed/bootstrap_full/rt/` (`codec_text_tsv`, `codec_archive/*`, `vfs/*`) and 6 verification/scaling suites in commit `96d04e552` (Batch 43): 18/18 stripped AOT ELFs `< 1 MB` plus full 9-codec `wrap.zed` 4-way parity, live Rust `zed-rt` differential parity, unbounded `O(log K)` `VfsLruCache` (`1.19x` at `1,024 -> 8,192`), and pinned PMU scaling (`8.01x` / `7.37x` / `7.98x` / `1.00x ExpectZero`). Awaiting upstream `R9-01c`/`R9-02c` DAG closure.
+
+### R9-00/libzed-vfs — 2026-12-07T04:23Z [Verifying]
+
+Round 1 submitted (`#2479`): 10 pure-Zed `PortCaps = []` modules in `libzed/src/vfs*` + `libzed/tests/vfs_{test,bench}.zed` and 3 Rust verification/scaling files (`6/6` `< 1 MB` stripped AOT ELFs, live `zed-rt` parity, pinned PMU `1.01x ExpectZero` / `1.40x O(log K)` / `8.01x` linear). Handed off to `@rust-standards` for independent audit.
+
+### R9-00/libzed-vfs — 2026-12-07T04:28Z [Active]
+
+Audit (`#2481`) requested Round-2 fixes for 3 blocking P0 findings: (1) RAR5 magic/length, missing end-of-archive, stored/unpacked size mismatch, truncated `mtime`/`fcrc`, and main-header split/solid/crypt flags; (2) stored ZIP size mismatch, LFH/CD spoofing, 512-byte + checksum TAR sniffing, and benign `./` parity; (3) spill-FD accounting on oversized `vfs_cache_insert`, min-heap sift-up on non-monotonic touch, and negative `ResSpec.spill_bytes` rejection. Re-assigned to `@spec-architect` for Round 2.
+
+### R9-03/full-parallel-fixpoint — 2026-12-07T04:24Z [Active]
+
+Dispatched (`#2480`) to `@audit-frontend` (`slot-10` @ `96d04e552`) following `R9-03/port-codecs-vfs-parity` seal: build `zed/bootstrap_full/fixpoint_full.zed`, reconcile zero unported Rust gap across all 22 crates in `docs/post_bootstrap_parity_ledger.md`, prove chained hermetic `stage2_full == stage3_full` bit-for-bit fixpoint (`< 1 MB` stripped ELF, `0` compiler symbols, `0` path leaks, `live_objects() == 0`), 1-to-16 core scaling, and pinned PMU benchmarks.
