@@ -369,22 +369,18 @@ pub(super) fn dup2_pair_into(src0: RawFd, dst0: RawFd, src1: RawFd, dst1: RawFd)
     check_rc_unit(rc as isize)
 }
 
-pub(super) fn run_pre_exec_fd_setup(pg_rc: c_int, fds: [RawFd; 2]) -> io::Result<()> {
-    check_rc_unit(pg_rc as isize)?;
-    dup2_pair_into(fds[0], ISOLATE_IPC_RX_FD, fds[1], ISOLATE_IPC_TX_FD)
-}
-
-/// Installs async-signal-safe `pre_exec` isolation: `setpgid(0, 0)` and
-/// collision-free `dup2` of relocated (`>= 10`) IPC pipes onto fds `3` and `4`.
+/// Installs async-signal-safe `pre_exec` isolation: `setpgid(0, 0)`, collision-free
+/// `dup2` of relocated (`>= 10`) IPC pipes onto fds `3` and `4`, and `CLOEXEC`
+/// hygiene on every descriptor `>= 5`.
 pub(super) fn configure_child_pre_exec(cmd: &mut Command, req_r: RawFd, resp_w: RawFd) {
     let fds = [req_r, resp_w];
     #[expect(
         unsafe_code,
-        reason = "CommandExt::pre_exec runs strictly async-signal-safe setpgid and dup2"
+        reason = "CommandExt::pre_exec runs strictly async-signal-safe setpgid, dup2, and close_range"
     )]
-    // SAFETY: Runs strictly async-signal-safe `setpgid` + `dup2` on relocated fds `>= 10`.
+    // SAFETY: Runs strictly async-signal-safe `setpgid` + `dup2` + `close_range(CLOEXEC)` on fds `>= 5`.
     unsafe {
-        cmd.pre_exec(move || run_pre_exec_fd_setup(setpgid(0, 0), fds));
+        cmd.pre_exec(move || super::sys_fd_hygiene::run_child_ipc_pre_exec(setpgid(0, 0), fds));
     }
 }
 

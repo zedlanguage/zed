@@ -176,6 +176,11 @@ pub(super) fn apply_child_sandbox(
     )?;
 
     let landlock_abi_detected = probe_landlock_abi();
+    verify_landlock_net_abi(
+        strict,
+        !policy.landlock.net_port_rules.is_empty(),
+        landlock_abi_detected,
+    )?;
     let landlock_enforced = check_sandbox_step(
         strict,
         "landlock",
@@ -243,6 +248,19 @@ pub(super) fn verify_sandbox_preconditions(
         no_new_privs_applied,
         "no_new_privs",
         "PR_SET_NO_NEW_PRIVS failed",
+    )
+}
+
+pub(super) fn verify_landlock_net_abi(
+    strict: bool,
+    has_net_port_rules: bool,
+    detected_abi: u32,
+) -> Result<(), IsolateFailure> {
+    require_if_strict(
+        strict && has_net_port_rules,
+        detected_abi >= 4,
+        "landlock",
+        "Landlock ABI < 4 cannot enforce net_port_rules under Strict mode",
     )
 }
 

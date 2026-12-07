@@ -294,6 +294,40 @@ fn classify_cortex_m_param(
     })
 }
 
+/// Returns `true` iff `root` has System V AMD64 psABI §3.2.3 return class `X87` / `X87UP`
+/// (`long double` scalar or single-leaf `long double` wrapper `<= 16` bytes), returned in `st(0)`.
+pub(super) fn is_sysv_x87_return(
+    arena: &CTypeArena,
+    cache: &LayoutCache,
+    root: CTypeId,
+    root_layout: &TypeLayout,
+) -> bool {
+    if root_layout.size != 16 || root_layout.has_unaligned_field {
+        return false;
+    }
+    let mut stack = vec![root];
+    let mut saw_x87 = false;
+    while let Some(tid) = stack.pop() {
+        let (Some(ty), Some(lay)) = (arena.get(tid), cache.get(tid)) else {
+            return false;
+        };
+        if lay.is_zero_sized {
+            continue;
+        }
+        match ty {
+            CType::Prim(CPrim::LongDouble) => saw_x87 = true,
+            CType::Struct(_) | CType::Union(_) => {
+                for f in &lay.fields {
+                    stack.push(f.ty);
+                }
+            }
+            CType::Array { elem, len } if *len == 1 => stack.push(*elem),
+            _ => return false,
+        }
+    }
+    saw_x87
+}
+
 /// Strictly iterative System V AMD64 eightbyte classifier (`<= 16` bytes -> 1..=2 eightbytes).
 pub(super) fn classify_sysv_eightbytes(
     arena: &CTypeArena,
@@ -338,7 +372,19 @@ pub(super) fn classify_sysv_eightbytes(
             }
             CType::Struct(_) | CType::Union(_) => {
                 for f in &lay.fields {
-                    stack.push((f.ty, base_off + f.offset));
+                    if let Some(bf) = f.bit_field {
+                        let start_bit = (base_off + f.offset) * 8 + u64::from(bf.bit_offset);
+                        let end_byte = (start_bit + u64::from(bf.bit_width)).div_ceil(8);
+                        let start_byte = start_bit / 8;
+                        mark_eightbytes(
+                            &mut classes,
+                            start_byte,
+                            end_byte.saturating_sub(start_byte),
+                            AbiRegClass::Integer,
+                        );
+                    } else {
+                        stack.push((f.ty, base_off + f.offset));
+                    }
                 }
             }
             CType::TaggedUnion(_) => {

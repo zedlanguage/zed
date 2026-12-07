@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use super::classify_targets::{
-    RegAllocator, classify_param, classify_sysv_eightbytes, is_aggregate,
+    RegAllocator, classify_param, classify_sysv_eightbytes, is_aggregate, is_sysv_x87_return,
 };
 use super::layout::LayoutCache;
 use super::target::{CAbiTarget, align_up_checked};
@@ -97,6 +97,8 @@ pub enum ReturnPassing {
     },
     /// Direct WebAssembly scalar return value.
     WasmScalar,
+    /// Returned on the x87 FPU stack in `st(0)` (System V AMD64 `long double`; never consumes `%rdi`).
+    X87St0,
 }
 
 /// Solved ABI plan for one parameter.
@@ -189,13 +191,17 @@ fn classify_return(
     let is_agg = is_aggregate(arena.get(ret_id));
     Ok(match cache.spec().target {
         CAbiTarget::SysVAmd64 => {
-            let classes = classify_sysv_eightbytes(arena, cache, ret_id, &layout);
-            if classes.contains(&AbiRegClass::Memory) {
-                ReturnPassing::IndirectSret {
-                    consumes_int_arg_reg: true,
-                }
+            if is_sysv_x87_return(arena, cache, ret_id, &layout) {
+                ReturnPassing::X87St0
             } else {
-                ReturnPassing::DirectRegs { classes }
+                let classes = classify_sysv_eightbytes(arena, cache, ret_id, &layout);
+                if classes.contains(&AbiRegClass::Memory) {
+                    ReturnPassing::IndirectSret {
+                        consumes_int_arg_reg: true,
+                    }
+                } else {
+                    ReturnPassing::DirectRegs { classes }
+                }
             }
         }
         CAbiTarget::Aarch64Aapcs64 => classify_aapcs64_return(arena.get(ret_id), &layout),

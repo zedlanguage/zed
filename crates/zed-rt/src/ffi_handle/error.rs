@@ -68,6 +68,16 @@ pub enum FfiHandleError {
         /// Missing or inactive dependency handle.
         dependency: HandleId,
     },
+    /// Registering a `HeldBuffer` with `keeps(...)` would form a transitive stop-release cycle.
+    #[error(
+        "held buffer with holder {holder} cannot transitively keep {dependency} (stop-release dependency cycle)"
+    )]
+    DependencyCycle {
+        /// Owning holder handle that must release before the held buffer.
+        holder: HandleId,
+        /// `keeps(...)` dependency that transitively reaches `holder`.
+        dependency: HandleId,
+    },
     /// Attempted to consume a handle while active dependents or held buffers still reference it.
     #[error("cannot consume handle {id} while {active_dependents} dependent(s) remain live")]
     HasActiveDependents {

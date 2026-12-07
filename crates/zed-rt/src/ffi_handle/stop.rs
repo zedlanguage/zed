@@ -92,7 +92,35 @@ impl FfiHandleRegistry {
             });
         }
 
+        // Defense-in-depth: `register_inner` enforces DAG acyclicity, so all live handles
+        // must be released; if any residual cycle ever survived, release pinned words so
+        // `heap.live_objects() == 0` holds and fail closed.
+        self.drain_residual_stop_cycle(heap)?;
         Ok(())
+    }
+
+    fn drain_residual_stop_cycle(
+        &mut self,
+        mut heap: Option<&mut RtHeap>,
+    ) -> Result<(), FfiHandleError> {
+        if self.live_count == 0 {
+            return Ok(());
+        }
+        let mut residual_id = None;
+        for idx in 0..self.slots.len() {
+            if self.slots[idx].state == HandleState::Live {
+                let id = HandleId::new(idx as u32, self.slots[idx].generation);
+                if residual_id.is_none() {
+                    residual_id = Some(id);
+                }
+                let _ = self.finalize_slot(idx, id, HandleState::StopReleased, heap.as_deref_mut());
+            }
+        }
+        let id = residual_id.unwrap_or(HandleId::new(0, 0));
+        Err(FfiHandleError::DependencyCycle {
+            holder: id,
+            dependency: id,
+        })
     }
 
     /// Convenience wrapper allocating a [`StopReleaseReport`] of exact live

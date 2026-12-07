@@ -324,7 +324,7 @@ struct Wire {
     assert_eq!((wire_s.size, wire_s.align), (32, 8));
     assert_eq!(wire_s.runtime_fields[0].1, 0);
     assert_eq!(wire_s.runtime_fields[1].1, 0);
-    assert_eq!(wire_s.runtime_fields[2].1, 0);
+    assert_eq!(wire_s.runtime_fields[2].1, 1); // bit 12 -> byte 1, bit 4
     assert_eq!(wire_s.runtime_fields[3].1, 16);
     assert_eq!(wire_s.runtime_fields[4].1, 24);
 
@@ -478,26 +478,37 @@ fn p0_4_handle_flow_one_sided_branch_outer_unless_and_unknown_handle() {
     let mut interner = Interner::new();
     let file_sym = interner.intern("CFile");
     let fclose_sym = interner.intern("fclose");
+    let try_close_sym = interner.intern("tryClose");
     let io_err = interner.intern("ioError");
 
     let contract = FfiHandleContract {
         handle_name: file_sym,
         must_consume: Some(MustConsumeDecl {
             resource_tag: file_sym,
-            consumers: vec![fclose_sym],
+            consumers: vec![fclose_sym, try_close_sym],
             else_msg: "close CFile".to_owned(),
             on_abort: None,
             decl_span: sp(),
         }),
         release_fn: None,
-        finalizers: vec![FfiFinalizerSpec {
-            name: fclose_sym,
-            handle_param_consumes: true,
-            consumes_unless: Some(io_err),
-            failure_atoms: vec![io_err],
-            has_lost_atom: true,
-            span: sp(),
-        }],
+        finalizers: vec![
+            FfiFinalizerSpec {
+                name: fclose_sym,
+                handle_param_consumes: true,
+                consumes_unless: None,
+                failure_atoms: vec![io_err],
+                has_lost_atom: true,
+                span: sp(),
+            },
+            FfiFinalizerSpec {
+                name: try_close_sym,
+                handle_param_consumes: true,
+                consumes_unless: Some(io_err),
+                failure_atoms: vec![io_err],
+                has_lost_atom: true,
+                span: sp(),
+            },
+        ],
         decl_span: sp(),
     };
     let acq = |id| HandleFlowOp::Acquire {
@@ -548,7 +559,7 @@ fn p0_4_handle_flow_one_sided_branch_outer_unless_and_unknown_handle() {
         acq(2),
         HandleFlowOp::ConsumeUnless {
             handle_id: 1,
-            finalizer: fclose_sym,
+            finalizer: try_close_sym,
             handled_atoms: vec![io_err],
             on_retained: vec![con(2), con(1)],
             span: sp(),
@@ -584,7 +595,7 @@ fn p0_4_handle_flow_one_sided_branch_outer_unless_and_unknown_handle() {
         },
         HandleFlowOp::ConsumeUnless {
             handle_id: 3,
-            finalizer: fclose_sym,
+            finalizer: try_close_sym,
             handled_atoms: vec![io_err],
             on_retained: vec![acq(21), acq(20), con(4), con(10), con(3)],
             span: sp(),

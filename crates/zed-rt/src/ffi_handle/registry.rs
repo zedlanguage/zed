@@ -198,34 +198,11 @@ impl FfiHandleRegistry {
         if self.free_slots.is_empty() && u32::try_from(self.slots.len()).is_err() {
             return Err((FfiHandleError::CapacityOverflow, pinned_word));
         }
-
-        let held_holder = match spec.kind {
-            HandleKind::HeldBuffer { holder, .. } => {
-                if !self.is_live(holder) {
-                    return Err((
-                        FfiHandleError::InactiveDependency { dependency: holder },
-                        pinned_word,
-                    ));
-                }
-                Some(holder)
-            }
-            _ => None,
+        let (held_holder, unique_keeps) = match self.validate_register_deps(&spec.kind, spec.keeps)
+        {
+            Ok(res) => res,
+            Err(err) => return Err((err, pinned_word)),
         };
-
-        let mut unique_keeps = spec.keeps;
-        if let Some(holder) = held_holder {
-            unique_keeps.retain(|&dep| dep != holder);
-        }
-        unique_keeps.sort_unstable();
-        unique_keeps.dedup();
-        for &dep in &unique_keeps {
-            if !self.is_live(dep) {
-                return Err((
-                    FfiHandleError::InactiveDependency { dependency: dep },
-                    pinned_word,
-                ));
-            }
-        }
 
         if pinned_word.is_some() {
             self.pinned_word_count += 1;
@@ -248,6 +225,43 @@ impl FfiHandleRegistry {
         self.live_count += 1;
         self.total_registered += 1;
         Ok(id)
+    }
+
+    fn validate_register_deps(
+        &self,
+        kind: &HandleKind,
+        keeps: Vec<HandleId>,
+    ) -> Result<(Option<HandleId>, Vec<HandleId>), FfiHandleError> {
+        let held_holder = match *kind {
+            HandleKind::HeldBuffer { holder, .. } => {
+                if !self.is_live(holder) {
+                    return Err(FfiHandleError::InactiveDependency { dependency: holder });
+                }
+                Some(holder)
+            }
+            _ => None,
+        };
+        let mut unique_keeps = keeps;
+        if let Some(holder) = held_holder {
+            unique_keeps.retain(|&dep| dep != holder);
+        }
+        unique_keeps.sort_unstable();
+        unique_keeps.dedup();
+        for &dep in &unique_keeps {
+            if !self.is_live(dep) {
+                return Err(FfiHandleError::InactiveDependency { dependency: dep });
+            }
+        }
+        if let Some(holder) = held_holder
+            && !unique_keeps.is_empty()
+            && let Some(cyclic_dep) = self.find_cycle_reaching_holder(holder, &unique_keeps)
+        {
+            return Err(FfiHandleError::DependencyCycle {
+                holder,
+                dependency: cyclic_dep,
+            });
+        }
+        Ok((held_holder, unique_keeps))
     }
 
     fn allocate_slot_checked(
@@ -320,6 +334,39 @@ impl FfiHandleRegistry {
             self.slots[n as usize].prev_held_sibling = prev;
         }
         self.slots[holder_slot as usize].active_held_children -= 1;
+    }
+
+    fn find_cycle_reaching_holder(
+        &self,
+        holder: HandleId,
+        unique_keeps: &[HandleId],
+    ) -> Option<HandleId> {
+        let target_slot = holder.slot;
+        let mut visited = vec![false; self.slots.len()];
+        let mut stack: Vec<u32> = Vec::new();
+        for &dep in unique_keeps {
+            stack.clear();
+            stack.push(dep.slot);
+            while let Some(cur) = stack.pop() {
+                if cur == target_slot {
+                    return Some(dep);
+                }
+                let idx = cur as usize;
+                if visited[idx] || self.slots[idx].state != HandleState::Live {
+                    continue;
+                }
+                visited[idx] = true;
+                for &k in &self.slots[idx].keeps {
+                    stack.push(k.slot);
+                }
+                let mut child = self.slots[idx].first_held_child;
+                while let Some(c) = child {
+                    stack.push(c);
+                    child = self.slots[c as usize].next_held_sibling;
+                }
+            }
+        }
+        None
     }
 
     fn reserve_stop_scratch(&mut self) {

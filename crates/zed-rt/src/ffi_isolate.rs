@@ -33,6 +33,10 @@ mod sandbox_wire;
 mod seccomp;
 mod server;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod sys_fd_hygiene;
+#[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+mod sys_fd_hygiene_tests;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod sys_linux;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod sys_sandbox;
@@ -57,7 +61,7 @@ pub use sandbox::{
     CompiledSandboxPolicy, CompiledSeccompFilter, LANDLOCK_HASH_DOMAIN, LANDLOCK_MAX_ABI,
     LandlockNetRule, LandlockPathRule, POLICY_HASH_DOMAIN, SECCOMP_HASH_DOMAIN, SECCOMP_RET_ALLOW,
     SECCOMP_RET_ERRNO_EACCES, SECCOMP_RET_ERRNO_EPERM, SECCOMP_RET_KILL_PROCESS, SeccompArch,
-    compile_landlock_plan, compile_sandbox_policy, compile_seccomp_filter,
+    X32_SYSCALL_BIT, compile_landlock_plan, compile_sandbox_policy, compile_seccomp_filter,
     decode_sandbox_policy_bytes, encode_sandbox_policy_bytes, verify_and_eval_seccomp_bpf,
 };
 pub use worker::{

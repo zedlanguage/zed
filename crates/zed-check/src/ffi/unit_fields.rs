@@ -13,14 +13,8 @@ use zed_syntax::ast::{
 
 use super::model::{FfiTargetAbi, FfiViolation};
 use super::represent::align_up_checked;
+use super::struct_layout::StructLayoutCursor;
 use super::unit_helpers::ParsedStructAnnots;
-
-#[derive(Clone, Copy)]
-pub(super) struct AstActiveBitUnit {
-    pub(super) offset: u64,
-    pub(super) unit_bytes: u64,
-    pub(super) used_bits: u8,
-}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct AstFieldLayoutFacets {
@@ -30,9 +24,7 @@ pub(super) struct AstFieldLayoutFacets {
 }
 
 pub(super) struct AstStructAccum {
-    pub(super) cur_offset: u64,
-    pub(super) max_align: u64,
-    pub(super) active_bf: Option<AstActiveBitUnit>,
+    pub(super) cursor: StructLayoutCursor,
     pub(super) runtime_fields: Vec<(SymId, u64, u64, u64)>,
     pub(super) erased_fields: Vec<SymId>,
     pub(super) seen_fields: zed_hash::FastHashSet<SymId>,
@@ -176,7 +168,7 @@ pub(super) fn place_ast_field_with_facets(
         Some(p) => nat_al.min(u64::from(p)),
         None => nat_al,
     };
-    acc.max_align = acc.max_align.max(eff_al);
+    acc.cursor.max_align = acc.cursor.max_align.max(eff_al);
 
     if let Some(bit_w) = facets.bit_width {
         validate_and_place_ast_bitfield(
@@ -191,9 +183,8 @@ pub(super) fn place_ast_field_with_facets(
         return;
     }
 
-    acc.active_bf = None;
     let Some(off) = resolve_ast_normal_offset(
-        acc.cur_offset,
+        acc.cursor.cur_offset,
         eff_al,
         facets.explicit_offset,
         meta,
@@ -208,7 +199,7 @@ pub(super) fn place_ast_field_with_facets(
         });
         return;
     };
-    acc.cur_offset = end;
+    acc.cursor.advance_normal(end);
     acc.runtime_fields.push((fname, off, f_sz, eff_al));
 }
 
@@ -300,7 +291,6 @@ fn resolve_ast_normal_offset(
 
 #[derive(Clone, Copy)]
 pub(super) struct AstPlaceMeta<'a> {
-    pub(super) target: FfiTargetAbi,
     pub(super) pack: Option<u32>,
     pub(super) bitfield_max_bits: Option<u8>,
     pub(super) ctx: &'a str,
@@ -315,36 +305,11 @@ fn place_ast_bitfield(
     meta: AstPlaceMeta<'_>,
     violations: &mut Vec<FfiViolation>,
 ) {
-    let can_pack = acc.active_bf.is_some_and(|u| {
-        let same_size_ok = !meta.target.msvc_bitfield_rules() || u.unit_bytes == unit_bytes;
-        let cap_bits = u16::try_from(u.unit_bytes.saturating_mul(8)).unwrap_or(u16::MAX);
-        same_size_ok && u16::from(u.used_bits) + u16::from(bit_w) <= cap_bits
-    });
-    if can_pack && let Some(unit) = acc.active_bf.as_mut() {
-        unit.used_bits = unit.used_bits.saturating_add(bit_w);
-        acc.runtime_fields
-            .push((fname, unit.offset, unit_bytes, eff_al));
-        return;
+    match acc
+        .cursor
+        .place_bit_field(bit_w, unit_bytes, eff_al, meta.ctx, meta.span)
+    {
+        Ok(off) => acc.runtime_fields.push((fname, off, unit_bytes, eff_al)),
+        Err(v) => violations.push(v),
     }
-    let Some(off) = align_up_checked(acc.cur_offset, eff_al) else {
-        violations.push(FfiViolation::SizeOverflow {
-            span: meta.span,
-            detail: format!("offset overflow before {}", meta.ctx),
-        });
-        return;
-    };
-    let Some(end) = off.checked_add(unit_bytes) else {
-        violations.push(FfiViolation::SizeOverflow {
-            span: meta.span,
-            detail: format!("size overflow after {}", meta.ctx),
-        });
-        return;
-    };
-    acc.cur_offset = end;
-    acc.active_bf = Some(AstActiveBitUnit {
-        offset: off,
-        unit_bytes,
-        used_bits: bit_w,
-    });
-    acc.runtime_fields.push((fname, off, unit_bytes, eff_al));
 }

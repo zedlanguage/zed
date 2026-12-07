@@ -28,9 +28,12 @@ pub const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
 
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
+const BPF_JMP_JGE_K: u16 = 0x35;
 const BPF_RET_K: u16 = 0x06;
 const SECCOMP_DATA_NR_OFFSET: u32 = 0;
 const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
+/// Linux `x86_64` x32 ABI syscall marker bit (`__X32_SYSCALL_BIT`).
+pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
 /// Target CPU architecture for seccomp-bpf syscall numbers and `AUDIT_ARCH_*` checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -83,27 +86,48 @@ impl SeccompArch {
         }
     }
 
-    const fn ptrace_denied_nrs(self) -> &'static [u32] {
+    const fn base_allowed_nrs(self) -> &'static [u32] {
         match self {
-            // ptrace, process_vm_readv, process_vm_writev
-            Self::X86_64 => &[101, 310, 311],
-            Self::Aarch64 => &[117, 270, 271],
+            // Strictly minimal Linux x86_64 allowlist (memory, IPC pipes, signals,
+            // clock, Landlock-gated file ops, exit); default-denies ptrace, io_uring,
+            // bpf, userfaultfd, kcmp, pidfd_*, mount/unshare, prctl, and all others.
+            Self::X86_64 => &[
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 24,
+                25, 28, 32, 33, 35, 39, 60, 63, 72, 73, 74, 75, 77, 79, 89, 96, 97, 99, 102, 104,
+                107, 108, 131, 186, 202, 204, 217, 218, 228, 230, 231, 234, 257, 258, 262, 263,
+                264, 267, 269, 271, 273, 290, 292, 293, 302, 316, 318, 332, 334, 439,
+            ],
+            // Matching strictly minimal Linux aarch64 allowlist.
+            Self::Aarch64 => &[
+                17, 19, 23, 24, 25, 29, 32, 34, 35, 38, 46, 48, 56, 57, 59, 61, 62, 63, 64, 65, 66,
+                67, 68, 73, 78, 79, 80, 82, 83, 93, 94, 96, 98, 99, 101, 113, 115, 123, 124, 131,
+                132, 134, 135, 139, 160, 163, 169, 172, 174, 175, 176, 177, 178, 179, 214, 215,
+                216, 222, 226, 233, 261, 276, 278, 291, 293, 439,
+            ],
         }
     }
 
-    const fn process_denied_nrs(self) -> &'static [u32] {
+    const fn process_allowed_nrs(self) -> &'static [u32] {
         match self {
-            // clone, fork, vfork, execve, execveat, clone3
-            Self::X86_64 => &[56, 57, 58, 59, 322, 435],
-            // clone, execve, execveat, clone3
-            Self::Aarch64 => &[220, 221, 281, 435],
+            // clone, fork, vfork, execve, wait4, waitid, execveat, clone3
+            Self::X86_64 => &[56, 57, 58, 59, 61, 247, 322, 435],
+            // waitid, clone, execve, wait4, execveat, clone3
+            Self::Aarch64 => &[95, 220, 221, 260, 281, 435],
         }
     }
 
-    const fn network_denied_nrs(self) -> &'static [u32] {
+    const fn network_nrs(self) -> &'static [u32] {
         match self {
-            Self::X86_64 => &[41, 42, 43, 44, 45, 49, 50, 288],
-            Self::Aarch64 => &[198, 200, 201, 202, 203, 206, 207, 242],
+            // socket, connect, accept, sendto, recvfrom, sendmsg, recvmsg, shutdown, bind,
+            // listen, getsockname, getpeername, socketpair, setsockopt, getsockopt,
+            // accept4, recvmmsg, sendmmsg
+            Self::X86_64 => &[
+                41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 288, 299, 307,
+            ],
+            Self::Aarch64 => &[
+                198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 242,
+                243, 269,
+            ],
         }
     }
 }
@@ -112,7 +136,7 @@ impl SeccompArch {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BpfInsn {
-    /// BPF opcode (`BPF_LD | BPF_W | BPF_ABS`, `BPF_JMP | BPF_JEQ | BPF_K`, `BPF_RET | BPF_K`).
+    /// BPF opcode (`BPF_LD_W_ABS`, `BPF_JMP_JEQ_K`, `BPF_JMP_JGE_K`, `BPF_RET_K`).
     pub code: u16,
     /// Relative jump offset on true branch.
     pub jt: u8,
@@ -137,38 +161,55 @@ pub struct CompiledSeccompFilter {
     pub digest: [u8; 32],
 }
 
-/// Compiles a deterministic, kernel-valid `seccomp-bpf` filter enforcing `arch`,
-/// anti-ptrace, and `config.restrict` process/network denials.
+/// Compiles a deterministic, kernel-valid strict-allowlist `seccomp-bpf` filter
+/// enforcing `arch`, `x32` ABI rejection (`SECCOMP_RET_KILL_PROCESS` on `x86_64`),
+/// `EACCES` network syscall denial when `!config.restrict.allow_network`, and
+/// default `SECCOMP_RET_ERRNO_EPERM` for every non-allowlisted syscall.
 pub fn compile_seccomp_filter(
     config: &IsolateConfig,
     arch: SeccompArch,
 ) -> Result<CompiledSeccompFilter, IsolateFailure> {
     config.validate()?;
-    let mut deny_eperm: Vec<u32> = arch.ptrace_denied_nrs().to_vec();
-    if !config.restrict.allow_processes {
-        deny_eperm.extend_from_slice(arch.process_denied_nrs());
+    let mut allow_nrs: Vec<u32> = arch.base_allowed_nrs().to_vec();
+    if config.restrict.allow_processes {
+        allow_nrs.extend_from_slice(arch.process_allowed_nrs());
     }
-    deny_eperm.sort_unstable();
-    deny_eperm.dedup();
+    let deny_eacces: &[u32] = if config.restrict.allow_network {
+        allow_nrs.extend_from_slice(arch.network_nrs());
+        &[]
+    } else {
+        arch.network_nrs()
+    };
+    allow_nrs.sort_unstable();
+    allow_nrs.dedup();
 
-    let mut deny_eacces: Vec<u32> = Vec::new();
-    if !config.restrict.allow_network {
-        deny_eacces.extend_from_slice(arch.network_denied_nrs());
-        deny_eacces.sort_unstable();
-        deny_eacces.dedup();
-    }
+    let has_x32_guard = arch == SeccompArch::X86_64;
+    let has_eacces = !deny_eacces.is_empty();
+    let prefix = 4 + usize::from(has_x32_guard);
+    let eperm_idx = prefix + deny_eacces.len() + allow_nrs.len();
+    let allow_idx = eperm_idx + 1;
+    let eacces_idx = allow_idx + 1;
+    let kill_idx = eacces_idx + usize::from(has_eacces);
+    let total_len = kill_idx + usize::from(has_x32_guard);
 
-    let allow_idx = 4 + deny_eperm.len() + deny_eacces.len();
-    let mut insns = Vec::with_capacity(allow_idx + 3);
+    let mut insns = Vec::with_capacity(total_len);
     insns.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH_OFFSET));
     insns.push(bpf_jump(BPF_JMP_JEQ_K, arch.audit_arch(), 1, 0));
     insns.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS));
     insns.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET));
-    push_deny_jumps(&mut insns, &deny_eperm, allow_idx + 1)?;
-    push_deny_jumps(&mut insns, &deny_eacces, allow_idx + 2)?;
-    insns.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    if has_x32_guard {
+        push_cond_jump(&mut insns, BPF_JMP_JGE_K, X32_SYSCALL_BIT, kill_idx)?;
+    }
+    push_deny_jumps(&mut insns, deny_eacces, eacces_idx)?;
+    push_deny_jumps(&mut insns, &allow_nrs, allow_idx)?;
     insns.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO_EPERM));
-    insns.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO_EACCES));
+    insns.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    if has_eacces {
+        insns.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO_EACCES));
+    }
+    if has_x32_guard {
+        insns.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS));
+    }
 
     let digest = hash_seccomp_filter(arch, &insns);
     Ok(CompiledSeccompFilter {
@@ -207,7 +248,7 @@ pub(super) fn verify_seccomp_bpf_program(insns: &[BpfInsn]) -> Result<(), Isolat
                     });
                 }
             }
-            BPF_JMP_JEQ_K => {
+            BPF_JMP_JEQ_K | BPF_JMP_JGE_K => {
                 let t_dst = idx + 1 + usize::from(ins.jt);
                 let f_dst = idx + 1 + usize::from(ins.jf);
                 if t_dst >= len || f_dst >= len {
@@ -267,6 +308,14 @@ pub fn verify_and_eval_seccomp_bpf(
                 };
                 pc += 1 + jump;
             }
+            BPF_JMP_JGE_K => {
+                let jump = if acc >= ins.k {
+                    usize::from(ins.jt)
+                } else {
+                    usize::from(ins.jf)
+                };
+                pc += 1 + jump;
+            }
             _ => return Ok(ins.k),
         }
     }
@@ -298,21 +347,31 @@ const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> BpfInsn {
     BpfInsn { code, jt, jf, k }
 }
 
+fn push_cond_jump(
+    insns: &mut Vec<BpfInsn>,
+    code: u16,
+    k: u32,
+    target_idx: usize,
+) -> Result<(), IsolateFailure> {
+    let dist = target_idx
+        .checked_sub(insns.len() + 1)
+        .and_then(|d| u8::try_from(d).ok());
+    let Some(delta) = dist else {
+        return Err(IsolateFailure::ProtocolError {
+            detail: "seccomp BPF jump offset exceeds u8 range".to_owned(),
+        });
+    };
+    insns.push(bpf_jump(code, k, delta, 0));
+    Ok(())
+}
+
 pub(super) fn push_deny_jumps(
     insns: &mut Vec<BpfInsn>,
     nrs: &[u32],
     target_idx: usize,
 ) -> Result<(), IsolateFailure> {
     for &nr in nrs {
-        let dist = target_idx
-            .checked_sub(insns.len() + 1)
-            .and_then(|d| u8::try_from(d).ok());
-        let Some(delta) = dist else {
-            return Err(IsolateFailure::ProtocolError {
-                detail: "seccomp BPF jump offset exceeds u8 range".to_owned(),
-            });
-        };
-        insns.push(bpf_jump(BPF_JMP_JEQ_K, nr, delta, 0));
+        push_cond_jump(insns, BPF_JMP_JEQ_K, nr, target_idx)?;
     }
     Ok(())
 }

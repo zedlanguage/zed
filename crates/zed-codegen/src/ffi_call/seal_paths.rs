@@ -85,13 +85,14 @@ fn audit_wl_subtokens(wl_rest: &str, full_arg: &str) -> Result<(), FfiCallError>
 fn audit_pending_value(kind: ValueKind, val: &str, full_arg: &str) -> Result<(), FfiCallError> {
     match kind {
         ValueKind::Path => {
-            if val.is_empty() {
+            let cleaned = val.strip_prefix(':').unwrap_or(val);
+            if cleaned.is_empty() {
                 return Err(FfiCallError::HostPathLeak {
                     arg: full_arg.to_owned(),
                     reason: "empty linker path flag value forbidden",
                 });
             }
-            check_host_path_token(val, full_arg)
+            check_host_path_token(cleaned, full_arg)
         }
         ValueKind::RpathList => audit_rpath_list(val, full_arg),
     }
@@ -104,9 +105,28 @@ fn audit_single_token<'a>(
     pending_flag: &mut &'a str,
     inside_wl: bool,
 ) -> Result<(), FfiCallError> {
+    if tok.starts_with('@') {
+        return Err(FfiCallError::HostPathLeak {
+            arg: full_arg.to_owned(),
+            reason: "linker response file `@...` forbidden in sealed link plan",
+        });
+    }
     if matches!(
         tok,
-        "-L" | "--library-path" | "--sysroot" | "-B" | "-dynamic-linker" | "--dynamic-linker"
+        "-L" | "--library-path"
+            | "-l"
+            | "--library"
+            | "--sysroot"
+            | "-isysroot"
+            | "-syslibroot"
+            | "-B"
+            | "-F"
+            | "-T"
+            | "--script"
+            | "--version-script"
+            | "--dynamic-list"
+            | "-dynamic-linker"
+            | "--dynamic-linker"
     ) {
         *pending = PendingArg::Value(ValueKind::Path);
         *pending_flag = tok;
@@ -120,26 +140,17 @@ fn audit_single_token<'a>(
         *pending_flag = tok;
         return Ok(());
     }
-    for prefix in ["-rpath=", "--rpath=", "-rpath-link=", "--rpath-link="] {
-        if let Some(rest) = tok.strip_prefix(prefix) {
-            return audit_rpath_list(rest, full_arg);
+    if let Some((flag, val)) = tok.split_once('=') {
+        if matches!(flag, "-rpath" | "--rpath" | "-rpath-link" | "--rpath-link") {
+            return audit_rpath_list(val, full_arg);
         }
+        return audit_pending_value(ValueKind::Path, val, full_arg);
     }
-    for prefix in [
-        "--library-path=",
-        "--sysroot=",
-        "-dynamic-linker=",
-        "--dynamic-linker=",
-    ] {
-        if let Some(rest) = tok.strip_prefix(prefix) {
-            return audit_pending_value(ValueKind::Path, rest, full_arg);
+    for short_path in ["-L", "-B", "-F", "-T", "-l:"] {
+        if let Some(rest) = tok.strip_prefix(short_path) {
+            let trimmed = rest.strip_prefix('=').unwrap_or(rest);
+            return audit_pending_value(ValueKind::Path, trimmed, full_arg);
         }
-    }
-    if let Some(rest) = tok.strip_prefix("-L") {
-        return audit_pending_value(ValueKind::Path, rest, full_arg);
-    }
-    if let Some(rest) = tok.strip_prefix("-B") {
-        return audit_pending_value(ValueKind::Path, rest, full_arg);
     }
     if let Some(rest) = tok.strip_prefix("-R") {
         return audit_rpath_list(rest, full_arg);
@@ -196,6 +207,12 @@ pub(super) fn audit_rpath_list(raw: &str, full_arg: &str) -> Result<(), FfiCallE
                 });
             }
             continue;
+        }
+        if !segment.starts_with('/') {
+            return Err(FfiCallError::HostPathLeak {
+                arg: full_arg.to_owned(),
+                reason: "relative rpath segment (CWD search) forbidden",
+            });
         }
         check_host_path_token(segment, full_arg)?;
     }

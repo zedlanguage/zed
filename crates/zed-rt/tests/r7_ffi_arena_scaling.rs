@@ -4,27 +4,31 @@
 
 #![forbid(unsafe_code)]
 
+use std::error::Error;
+
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, WorkExpectation, black_box, check_scaling,
     check_scaling_allocating, check_scaling_fresh,
 };
 use zed_rt::ffi_arena::{
-    DLDataType, DLDevice, FfiArenaBuf, FfiArenaLimits, HeldTensorRegistry, decode_dag_arena,
-    encode_dag_arena,
+    DLDataType, DLDevice, DLManagedTensorVersioned, FfiArenaBuf, FfiArenaLimits,
+    HeldTensorRegistry, decode_dag_arena, encode_dag_arena,
 };
 use zed_rt::{OwnedWord, RtHeap};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
 
+type BenchRes = Result<(), Box<dyn Error>>;
+
 struct OwnedGuard {
     heap: RtHeap,
-    words: Vec<OwnedWord>,
+    word: Option<OwnedWord>,
 }
 
 impl Drop for OwnedGuard {
     fn drop(&mut self) {
-        for w in self.words.drain(..) {
+        if let Some(w) = self.word.take() {
             let _ = self.heap.release(w);
         }
     }
@@ -44,26 +48,41 @@ fn build_diamond_dag(depth: usize) -> Result<OwnedGuard, String> {
     }
     Ok(OwnedGuard {
         heap,
-        words: vec![cur],
+        word: Some(cur),
     })
 }
 
 #[test]
-fn scale_diamond_dag_encode_1x_8x() {
+fn scale_diamond_dag_encode_1x_8x() -> BenchRes {
     let report = check_scaling_allocating(
         "r7_ffi_arena_diamond_encode",
         256,
         5,
-        |n| build_diamond_dag(n).expect("build diamond"),
-        |guard| {
-            let wref = guard.words[0].as_ref(&guard.heap).expect("ref");
-            encode_dag_arena(&guard.heap, wref, &FfiArenaLimits::DEFAULT).expect("encode")
+        |n| {
+            let res = build_diamond_dag(n);
+            assert!(res.is_ok(), "build diamond failed: {:?}", res.err());
+            res.unwrap_or_else(|_| OwnedGuard {
+                heap: RtHeap::new(),
+                word: None,
+            })
         },
-    )
-    .expect("diamond encode scaling must pass");
-    report
-        .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
-        .expect("linear work");
+        |guard| {
+            let Some(word) = guard.word.as_ref() else {
+                assert!(guard.word.is_some(), "missing diamond root");
+                return 0usize;
+            };
+            let wref = word.as_ref(&guard.heap);
+            assert!(wref.is_ok(), "word ref failed");
+            if let Ok(r) = wref {
+                let enc = encode_dag_arena(&guard.heap, r, &FfiArenaLimits::DEFAULT);
+                assert!(enc.is_ok(), "encode failed: {enc:?}");
+                black_box(enc.map_or(0, |b| b.as_bytes().len()))
+            } else {
+                0
+            }
+        },
+    )?;
+    report.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
     eprintln!(
         "PASS {}: metric={:?} work={:.2}x ({} -> {}) bytes={:?} ({} -> {})",
         report.name,
@@ -80,41 +99,41 @@ fn scale_diamond_dag_encode_1x_8x() {
         "preferred work ceiling <= 9.0x exceeded: {:.2}x",
         report.work_ratio
     );
+    Ok(())
 }
 
 #[test]
-fn scale_diamond_dag_decode_1x_8x() {
+fn scale_diamond_dag_decode_1x_8x() -> BenchRes {
     let report = check_scaling_fresh(
         "r7_ffi_arena_diamond_decode",
         256,
         5,
         |n| {
-            let guard = build_diamond_dag(n).expect("build diamond");
-            let wref = guard.words[0].as_ref(&guard.heap).expect("ref");
-            let buf =
-                encode_dag_arena(&guard.heap, wref, &FfiArenaLimits::DEFAULT).expect("encode");
-            drop(guard);
+            let guard = build_diamond_dag(n).ok();
+            assert!(guard.is_some(), "build diamond failed");
+            let buf = guard.and_then(|g| {
+                let r = g.word.as_ref()?.as_ref(&g.heap).ok()?;
+                encode_dag_arena(&g.heap, r, &FfiArenaLimits::DEFAULT).ok()
+            });
+            assert!(buf.is_some(), "encode diamond failed");
             (buf, RtHeap::new())
         },
         |(buf, mut dst)| {
-            let decoded = decode_dag_arena(&mut dst, buf.as_bytes(), &FfiArenaLimits::DEFAULT)
-                .expect("decode");
-            (
+            let decoded = buf.as_ref().and_then(|b| {
+                decode_dag_arena(&mut dst, b.as_bytes(), &FfiArenaLimits::DEFAULT).ok()
+            });
+            assert!(decoded.is_some(), "decode diamond failed");
+            black_box((
                 buf,
                 OwnedGuard {
                     heap: dst,
-                    words: vec![decoded],
+                    word: decoded,
                 },
-            )
+            ))
         },
-    )
-    .expect("diamond decode scaling must pass");
-    report
-        .assert_bytes(BytesExpectation::MustAllocate)
-        .expect("must allocate");
-    report
-        .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
-        .expect("linear work");
+    )?;
+    report.assert_bytes(BytesExpectation::MustAllocate)?;
+    report.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
     eprintln!(
         "PASS {}: metric={:?} work={:.2}x ({} -> {}) bytes={:?} ({} -> {})",
         report.name,
@@ -131,20 +150,29 @@ fn scale_diamond_dag_decode_1x_8x() {
         "preferred work ceiling <= 9.0x exceeded: {:.2}x",
         report.work_ratio
     );
+    Ok(())
 }
 
 #[test]
-fn scale_arena_node_o1_lookup_1x_8x() {
+fn scale_arena_node_o1_lookup_1x_8x() -> BenchRes {
     let report = check_scaling(
         "r7_ffi_arena_node_o1_lookup",
         256,
         5,
         |n| {
-            let guard = build_diamond_dag(n).expect("build diamond");
-            let wref = guard.words[0].as_ref(&guard.heap).expect("ref");
-            encode_dag_arena(&guard.heap, wref, &FfiArenaLimits::DEFAULT).expect("encode")
+            let guard = build_diamond_dag(n).ok();
+            let buf = guard.and_then(|g| {
+                let r = g.word.as_ref()?.as_ref(&g.heap).ok()?;
+                encode_dag_arena(&g.heap, r, &FfiArenaLimits::DEFAULT).ok()
+            });
+            assert!(buf.is_some(), "encode lookup fixture failed");
+            buf
         },
-        |buf: &FfiArenaBuf| {
+        |buf_opt: &Option<FfiArenaBuf>| {
+            let Some(buf) = buf_opt.as_ref() else {
+                assert!(buf_opt.is_some(), "missing lookup buf");
+                return 0u64;
+            };
             let count = buf.stats().node_count;
             let mut acc = 0u64;
             for i in 0..256u32 {
@@ -153,16 +181,11 @@ fn scale_arena_node_o1_lookup_1x_8x() {
                     acc = acc.wrapping_add(node.data_a ^ u64::from(node.meta));
                 }
             }
-            acc
+            black_box(acc)
         },
-    )
-    .expect("O(1) node lookup scaling must pass");
-    report
-        .assert_bytes(BytesExpectation::ExpectZero)
-        .expect("zero allocation");
-    report
-        .assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })
-        .expect("O(1) work ratio <= 1.5x");
+    )?;
+    report.assert_bytes(BytesExpectation::ExpectZero)?;
+    report.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
     eprintln!(
         "PASS {}: metric={:?} work={:.2}x ({} -> {}) bytes={} -> {}",
         report.name,
@@ -173,13 +196,16 @@ fn scale_arena_node_o1_lookup_1x_8x() {
         report.bytes_small,
         report.bytes_large
     );
+    Ok(())
 }
 
 #[test]
-fn scale_dlpack_export_and_drops_held_1x_8x() {
+fn scale_dlpack_export_and_drops_held_1x_8x() -> BenchRes {
     struct DlSetup {
         heap: RtHeap,
         backing: OwnedWord,
+        reg: HeldTensorRegistry,
+        caps: Vec<DLManagedTensorVersioned>,
         count: usize,
     }
     impl Drop for DlSetup {
@@ -195,46 +221,42 @@ fn scale_dlpack_export_and_drops_held_1x_8x() {
         5,
         |n| {
             let mut heap = RtHeap::new();
-            let backing = heap.alloc_bytes_owned(&[0u8; 64]).expect("backing");
+            let backing = heap.alloc_bytes_owned(&[0u8; 64]);
+            assert!(backing.is_ok(), "alloc backing failed");
             DlSetup {
                 heap,
-                backing,
+                backing: backing.unwrap_or_else(|_| OwnedWord::unit()),
+                reg: HeldTensorRegistry::new(),
+                caps: Vec::with_capacity(n),
                 count: n,
             }
         },
         |mut s| {
-            let mut reg = HeldTensorRegistry::new();
-            let mut caps = Vec::with_capacity(s.count);
             let mut last_id = 0u64;
             for _ in 0..s.count {
-                let cap = reg
-                    .export_tensor(
-                        &mut s.heap,
-                        &s.backing,
-                        42,
-                        DLDevice::CPU,
-                        DLDataType::F32,
-                        &[4, 4],
-                        None,
-                        0,
-                    )
-                    .expect("export");
-                last_id ^= cap.capsule_id;
-                caps.push(cap);
+                let cap = s.reg.export_tensor(
+                    &mut s.heap,
+                    &s.backing,
+                    42,
+                    DLDevice::CPU,
+                    DLDataType::F32,
+                    &[4, 4],
+                    None,
+                    0,
+                );
+                assert!(cap.is_ok(), "export failed: {cap:?}");
+                if let Ok(c) = cap {
+                    last_id ^= c.capsule_id;
+                    s.caps.push(c);
+                }
             }
-            let released = reg
-                .drops_held_for_holder(&mut s.heap, 42)
-                .expect("drops_held");
-            (s, reg, caps, released, last_id)
+            let released = s.reg.drops_held_for_holder(&mut s.heap, 42);
+            assert!(released.is_ok(), "drops_held failed: {released:?}");
+            black_box((s, released, last_id))
         },
-    )
-    .expect("DLPack batch scaling must pass");
-    report
-        .assert_bytes(BytesExpectation::MustAllocate)
-        .expect("must allocate");
-    report
-        .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
-        .expect("linear work");
+    )?;
+    report.assert_bytes(BytesExpectation::MustAllocate)?;
+    report.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
     eprintln!(
         "PASS {}: metric={:?} work={:.2}x ({} -> {}) bytes={:?} ({} -> {})",
         report.name,
@@ -251,13 +273,16 @@ fn scale_dlpack_export_and_drops_held_1x_8x() {
         "preferred work ceiling <= 9.0x exceeded: {:.2}x",
         report.work_ratio
     );
+    Ok(())
 }
 
 #[test]
-fn scale_dlpack_multi_holder_drops_held_1x_8x() {
+fn scale_dlpack_multi_holder_drops_held_1x_8x() -> BenchRes {
     struct MultiHolderSetup {
         heap: RtHeap,
         backing: OwnedWord,
+        reg: HeldTensorRegistry,
+        caps: Vec<DLManagedTensorVersioned>,
         count: usize,
     }
     impl Drop for MultiHolderSetup {
@@ -273,45 +298,42 @@ fn scale_dlpack_multi_holder_drops_held_1x_8x() {
         5,
         |n| {
             let mut heap = RtHeap::new();
-            let backing = heap.alloc_bytes_owned(&[0u8; 64]).expect("backing");
+            let backing = heap.alloc_bytes_owned(&[0u8; 64]);
+            assert!(backing.is_ok(), "alloc backing failed");
             MultiHolderSetup {
                 heap,
-                backing,
+                backing: backing.unwrap_or_else(|_| OwnedWord::unit()),
+                reg: HeldTensorRegistry::new(),
+                caps: Vec::with_capacity(n),
                 count: n,
             }
         },
         |mut s| {
-            let mut reg = HeldTensorRegistry::new();
-            let mut caps = Vec::with_capacity(s.count);
             let mut total_released = 0usize;
             for holder_id in 0..s.count as u64 {
-                let cap = reg
-                    .export_tensor(
-                        &mut s.heap,
-                        &s.backing,
-                        holder_id,
-                        DLDevice::CPU,
-                        DLDataType::F32,
-                        &[4, 4],
-                        None,
-                        0,
-                    )
-                    .expect("export");
-                caps.push(cap);
-                total_released += reg
-                    .drops_held_for_holder(&mut s.heap, holder_id)
-                    .expect("drops_held");
+                let cap = s.reg.export_tensor(
+                    &mut s.heap,
+                    &s.backing,
+                    holder_id,
+                    DLDevice::CPU,
+                    DLDataType::F32,
+                    &[4, 4],
+                    None,
+                    0,
+                );
+                assert!(cap.is_ok(), "export failed: {cap:?}");
+                if let Ok(c) = cap {
+                    s.caps.push(c);
+                }
+                let rel = s.reg.drops_held_for_holder(&mut s.heap, holder_id);
+                assert!(rel.is_ok(), "drops_held failed: {rel:?}");
+                total_released += rel.unwrap_or(0);
             }
-            (s, reg, caps, total_released)
+            black_box((s, total_released))
         },
-    )
-    .expect("DLPack multi-holder drops_held scaling must pass");
-    report
-        .assert_bytes(BytesExpectation::MustAllocate)
-        .expect("must allocate");
-    report
-        .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
-        .expect("linear work");
+    )?;
+    report.assert_bytes(BytesExpectation::MustAllocate)?;
+    report.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
     eprintln!(
         "PASS {}: metric={:?} work={:.2}x ({} -> {}) bytes={:?} ({} -> {})",
         report.name,
@@ -328,6 +350,7 @@ fn scale_dlpack_multi_holder_drops_held_1x_8x() {
         "preferred work ceiling <= 9.0x exceeded: {:.2}x",
         report.work_ratio
     );
+    Ok(())
 }
 
 #[test]
@@ -344,7 +367,7 @@ fn negative_control_quadratic_rejected() {
                     acc = acc.wrapping_add(black_box((i ^ j) as u64));
                 }
             }
-            acc
+            black_box(acc)
         },
     );
     assert!(
@@ -354,15 +377,14 @@ fn negative_control_quadratic_rejected() {
 }
 
 #[test]
-fn negative_control_expect_zero_catches_allocation() {
+fn negative_control_expect_zero_catches_allocation() -> BenchRes {
     let report = check_scaling(
         "r7_ffi_arena_neg_expect_zero",
         64,
         3,
         |n| n,
-        |&n| vec![1u64; n],
-    )
-    .expect("linear vec allocation passes work ratio");
+        |&n| black_box(vec![1u64; n]),
+    )?;
     assert!(
         matches!(
             report.assert_bytes(BytesExpectation::ExpectZero),
@@ -370,4 +392,5 @@ fn negative_control_expect_zero_catches_allocation() {
         ),
         "ExpectZero must reject allocating workload"
     );
+    Ok(())
 }

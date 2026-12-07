@@ -13,7 +13,8 @@ pub use super::sandbox_wire::{decode_sandbox_policy_bytes, encode_sandbox_policy
 pub use super::seccomp::{
     AUDIT_ARCH_AARCH64, AUDIT_ARCH_X86_64, BPF_MAX_INSNS, BpfInsn, CompiledSeccompFilter,
     SECCOMP_HASH_DOMAIN, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO_EACCES, SECCOMP_RET_ERRNO_EPERM,
-    SECCOMP_RET_KILL_PROCESS, SeccompArch, compile_seccomp_filter, verify_and_eval_seccomp_bpf,
+    SECCOMP_RET_KILL_PROCESS, SeccompArch, X32_SYSCALL_BIT, compile_seccomp_filter,
+    verify_and_eval_seccomp_bpf,
 };
 
 /// Framed BLAKE3 domain tag for [`CompiledLandlockPlan`].
@@ -204,18 +205,30 @@ pub fn compile_landlock_plan(
 /// Compiles the full [`CompiledSandboxPolicy`] for `config` and `detected_landlock_abi`.
 ///
 /// Under [`SandboxEnforcement::Strict`], fails closed with [`IsolateFailure::SandboxViolation`]
-/// when `detected_landlock_abi == 0`.
+/// when `detected_landlock_abi == 0` or when `allowed_tcp_ports` requires Landlock ABI `>= 4`.
 pub fn compile_sandbox_policy(
     config: &IsolateConfig,
     detected_landlock_abi: u32,
 ) -> Result<CompiledSandboxPolicy, IsolateFailure> {
-    if config.restrict.enforcement == SandboxEnforcement::Strict && detected_landlock_abi == 0 {
-        return Err(IsolateFailure::SandboxViolation {
-            mechanism: "landlock",
-            detail: "Landlock LSM unavailable in kernel (abi 0) under Strict enforcement"
-                .to_owned(),
-            atom: FailureAtom::Lost,
-        });
+    config.validate()?;
+    if config.restrict.enforcement == SandboxEnforcement::Strict {
+        if detected_landlock_abi == 0 {
+            return Err(IsolateFailure::SandboxViolation {
+                mechanism: "landlock",
+                detail: "Landlock LSM unavailable in kernel (abi 0) under Strict enforcement"
+                    .to_owned(),
+                atom: FailureAtom::Lost,
+            });
+        }
+        if !config.restrict.allowed_tcp_ports.is_empty() && detected_landlock_abi < 4 {
+            return Err(IsolateFailure::SandboxViolation {
+                mechanism: "landlock",
+                detail: format!(
+                    "Landlock ABI {detected_landlock_abi} (< 4) cannot enforce allowed_tcp_ports under Strict enforcement"
+                ),
+                atom: FailureAtom::Lost,
+            });
+        }
     }
     let landlock = compile_landlock_plan(config, detected_landlock_abi)?;
     let seccomp = compile_seccomp_filter(config, SeccompArch::host())?;

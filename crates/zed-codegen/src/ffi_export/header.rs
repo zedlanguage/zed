@@ -205,10 +205,33 @@ fn emit_exported_types(
     cache: &LayoutCache,
     manifest: &ExportManifest,
 ) -> Result<(), FfiExportError> {
+    let mut emitted_fwd = false;
     for opaque in &manifest.type_plan.opaque_names {
         let _ = writeln!(out, "struct {opaque};");
+        emitted_fwd = true;
     }
-    if !manifest.type_plan.opaque_names.is_empty() {
+    for entry in &manifest.type_plan.ordered_types {
+        match arena.get(entry.tid) {
+            Some(CType::Struct(_) | CType::TaggedUnion(_)) => {
+                let _ = writeln!(
+                    out,
+                    "typedef struct {} {};",
+                    entry.canonical_name, entry.canonical_name
+                );
+                emitted_fwd = true;
+            }
+            Some(CType::Union(_)) => {
+                let _ = writeln!(
+                    out,
+                    "typedef union {} {};",
+                    entry.canonical_name, entry.canonical_name
+                );
+                emitted_fwd = true;
+            }
+            _ => {}
+        }
+    }
+    if emitted_fwd {
         let _ = writeln!(out);
     }
     for entry in &manifest.type_plan.ordered_types {

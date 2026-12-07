@@ -195,7 +195,7 @@ impl<'a> FlowChecker<'a> {
                 finalizer,
                 handled_atoms,
                 span,
-            } => self.apply_consume(*handle_id, *finalizer, handled_atoms, *span),
+            } => self.apply_consume(*handle_id, *finalizer, handled_atoms, false, *span),
             HandleFlowOp::ConsumeUnless {
                 handle_id,
                 finalizer,
@@ -204,7 +204,7 @@ impl<'a> FlowChecker<'a> {
                 span,
             } => {
                 let before = self.state.clone();
-                self.apply_consume(*handle_id, *finalizer, handled_atoms, *span);
+                self.apply_consume(*handle_id, *finalizer, handled_atoms, true, *span);
                 let after_ok = std::mem::replace(&mut self.state, before);
                 frames.push(FlowFrame::CheckRetainedExit {
                     saved_after_ok: after_ok,
@@ -237,6 +237,12 @@ impl<'a> FlowChecker<'a> {
 
     fn apply_acquire(&mut self, handle_id: u32, contract_idx: usize, span: Span) {
         if contract_idx >= self.contracts.len() {
+            self.push_unknown_handle_err(
+                span,
+                format!(
+                    "out-of-bounds handle contract index `{contract_idx}` for linear foreign handle `#{handle_id}`"
+                ),
+            );
             return;
         }
         if let Some(prev) = self.state.get(&handle_id)
@@ -291,10 +297,9 @@ impl<'a> FlowChecker<'a> {
             .iter()
             .filter(|(id, ok_h)| {
                 **id != handle_id
-                    && self
-                        .state
-                        .get(*id)
-                        .is_some_and(|ret_h| ret_h.consumed != ok_h.consumed)
+                    && self.state.get(*id).is_some_and(|ret_h| {
+                        ret_h.consumed != ok_h.consumed || ret_h.contract_idx != ok_h.contract_idx
+                    })
             })
             .map(|(&id, ok_h)| (id, ok_h.contract_idx))
             .collect();
@@ -314,6 +319,13 @@ impl<'a> FlowChecker<'a> {
         let mut drop_one_sided: Vec<u32> = Vec::new();
         for (&hid, then_h) in &then_state {
             match self.state.get(&hid) {
+                Some(else_h) if then_h.contract_idx != else_h.contract_idx => {
+                    mismatches.push((
+                        hid,
+                        then_h.contract_idx,
+                        "branches disagree on linear foreign handle contract type",
+                    ));
+                }
                 Some(else_h) if then_h.consumed != else_h.consumed => {
                     mismatches.push((
                         hid,
@@ -355,6 +367,7 @@ impl<'a> FlowChecker<'a> {
         handle_id: u32,
         finalizer: SymId,
         handled_atoms: &[SymId],
+        is_consume_unless: bool,
         span: Span,
     ) {
         let Some(&h) = self.state.get(&handle_id) else {
@@ -388,29 +401,68 @@ impl<'a> FlowChecker<'a> {
             return;
         }
         if let Some(fin) = contract.finalizers.iter().find(|f| f.name == finalizer) {
-            let missing: Vec<&str> = fin
-                .failure_atoms
-                .iter()
-                .filter(|a| !handled_atoms.contains(a))
-                .map(|&a| self.interner.resolve(a).unwrap_or("error"))
-                .collect();
-            if !missing.is_empty() {
-                let joined = missing
-                    .iter()
-                    .map(|m| format!("#{m}"))
-                    .collect::<Vec<_>>()
-                    .join(" | ");
+            self.check_finalizer_contract(
+                h.contract_idx,
+                fname,
+                fin,
+                handled_atoms,
+                is_consume_unless,
+                span,
+            );
+        }
+        if let Some(slot) = self.state.get_mut(&handle_id) {
+            slot.consumed = true;
+        }
+    }
+
+    fn check_finalizer_contract(
+        &mut self,
+        contract_idx: usize,
+        fname: &str,
+        fin: &super::handles::FfiFinalizerSpec,
+        handled_atoms: &[SymId],
+        is_consume_unless: bool,
+        span: Span,
+    ) {
+        if let Some(unless_atom) = fin.consumes_unless {
+            let u_name = self.interner.resolve(unless_atom).unwrap_or("error");
+            if !is_consume_unless {
                 self.push_err(
-                    h.contract_idx,
+                    contract_idx,
                     span,
                     &format!(
-                        "fallible C finalizer `{fname}` failure atom(s) {joined} must be handled"
+                        "conditional finalizer `{fname}` declares `consumes(unless: #{u_name})` and requires `ConsumeUnless` fallback handling"
+                    ),
+                );
+            } else if !handled_atoms.contains(&unless_atom)
+                && !fin.failure_atoms.contains(&unless_atom)
+            {
+                self.push_err(
+                    contract_idx,
+                    span,
+                    &format!(
+                        "conditional finalizer `{fname}` `consumes(unless: #{u_name})` atom must be handled"
                     ),
                 );
             }
         }
-        if let Some(slot) = self.state.get_mut(&handle_id) {
-            slot.consumed = true;
+        let missing: Vec<&str> = fin
+            .failure_atoms
+            .iter()
+            .filter(|a| !handled_atoms.contains(a))
+            .map(|&a| self.interner.resolve(a).unwrap_or("error"))
+            .collect();
+        if !missing.is_empty() {
+            let joined = missing
+                .iter()
+                .map(|m| format!("#{m}"))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            self.push_err(
+                contract_idx,
+                span,
+                &format!("fallible C finalizer `{fname}` failure atom(s) {joined} must be handled"),
+            );
         }
     }
 

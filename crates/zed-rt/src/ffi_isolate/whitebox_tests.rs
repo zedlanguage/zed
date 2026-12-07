@@ -20,17 +20,19 @@ use super::sandbox::{
 };
 use super::seccomp::push_deny_jumps;
 use super::server::{WorkerDispatchResult, run_child_worker_over};
+use super::sys_fd_hygiene::run_pre_exec_fd_setup;
 use super::sys_linux::{
     NonblockStep, WaitTermination, apply_nonblock_step, check_rc_bool, check_rc_unit,
     create_cloexec_pipe, create_sealed_memfd, create_worker_ipc_pipes, dup_fd_above_ipc,
     dup2_pair_into, kill_pgroup, pgroup_alive, populate_and_seal_memfd, read_exact_timeout,
-    remaining_poll_ms, run_pre_exec_fd_setup, seal_memfd, set_fd_nonblocking, trigger_fault_signal,
-    wait_pid_status, write_all_raw, write_all_timeout,
+    remaining_poll_ms, seal_memfd, set_fd_nonblocking, trigger_fault_signal, wait_pid_status,
+    write_all_raw, write_all_timeout,
 };
 use super::sys_sandbox::{
     apply_landlock_ruleset, apply_one_rlimit, apply_seccomp_filter, build_landlock_ruleset_attr,
     check_sandbox_step, clamp_landlock_abi, compute_path_access_mask, finalize_sandbox_report,
-    landlock_attr_size, probe_landlock_abi, require_if_strict, verify_sandbox_preconditions,
+    landlock_attr_size, probe_landlock_abi, require_if_strict, verify_landlock_net_abi,
+    verify_sandbox_preconditions,
 };
 use super::worker::require_open_pipe;
 use super::worker_launch::{
@@ -75,6 +77,7 @@ fn make_report(abi: u32, ll: bool, sc: bool) -> SandboxReport {
 
 #[test]
 fn sys_linux_pipes_timeouts_nonblock_and_signal_probe() {
+    let _fd_lock = super::sys_fd_hygiene::TEST_FD_LOCK.lock();
     assert!(check_rc_unit(0).is_ok() && check_rc_unit(-1).is_err());
     assert!(check_rc_bool(0).ok() == Some(true) && check_rc_bool(-1).is_err());
     assert!(create_worker_ipc_pipes().is_ok());
@@ -83,17 +86,17 @@ fn sys_linux_pipes_timeouts_nonblock_and_signal_probe() {
     assert!(trigger_fault_signal(-1).is_err());
     assert!(write_all_raw(-1, b"x").is_err() && populate_and_seal_memfd(-1, b"x").is_err());
     assert!(dup2_pair_into(-1, -1, -1, -1).is_err());
-    assert!(run_pre_exec_fd_setup(-1, [-1, -1]).is_err());
-    assert!(run_pre_exec_fd_setup(0, [-1, -1]).is_err());
+    assert!(run_pre_exec_fd_setup(-1, [-1, -1], [3, 4], 5).is_err());
+    assert!(run_pre_exec_fd_setup(0, [-1, -1], [3, 4], 5).is_err());
     if let Ok((a_r, a_w)) = create_cloexec_pipe()
         && let Ok((b_r, b_w)) = create_cloexec_pipe()
     {
         assert!(
-            dup2_pair_into(
-                a_r.as_raw_fd(),
-                b_r.as_raw_fd(),
-                a_w.as_raw_fd(),
-                b_w.as_raw_fd()
+            run_pre_exec_fd_setup(
+                0,
+                [a_r.as_raw_fd(), a_w.as_raw_fd()],
+                [b_r.as_raw_fd(), b_w.as_raw_fd()],
+                1_000_000
             )
             .is_ok()
         );
@@ -269,6 +272,9 @@ fn sys_sandbox_helpers_landlock_edges_and_seccomp_size_limit() {
     }
 
     assert!(require_if_strict(false, false, "m", "d").is_ok());
+    assert!(verify_landlock_net_abi(true, true, 3).is_err());
+    assert!(verify_landlock_net_abi(true, true, 4).is_ok());
+    assert!(verify_landlock_net_abi(false, true, 3).is_ok());
     assert!(require_if_strict(true, true, "m", "d").is_ok());
     assert!(matches!(
         require_if_strict(true, false, "m", "d"),

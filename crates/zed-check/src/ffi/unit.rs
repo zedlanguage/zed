@@ -15,6 +15,7 @@ use zed_syntax::ast::{Annot, AstArena, Decl, DeclId, StructField};
 use super::FFI_STRUCT_HASH_DOMAIN;
 use super::model::{FfiTargetAbi, FfiViolation};
 use super::represent::align_up_checked;
+use super::struct_layout::StructLayoutCursor;
 use super::unit_decls::{audit_export_decl, audit_foreign_decl};
 use super::unit_fields::{
     AstPlaceMeta, AstStructAccum, ast_bitfield_max_bits, collect_struct_deps,
@@ -260,9 +261,7 @@ fn audit_foreign_struct(
         return;
     }
     let mut acc = AstStructAccum {
-        cur_offset: 0,
-        max_align: 1,
-        active_bf: None,
+        cursor: StructLayoutCursor::new(st.target, parsed.pack),
         runtime_fields: Vec::new(),
         erased_fields: Vec::new(),
         seen_fields: FastHashSet::default(),
@@ -339,7 +338,6 @@ fn audit_ast_struct_field(
             size_align,
             facets,
             AstPlaceMeta {
-                target: st.target,
                 pack: parsed.pack,
                 bitfield_max_bits,
                 ctx: &ctx,
@@ -360,12 +358,15 @@ fn finalize_ast_struct(
     acc: AstStructAccum,
 ) {
     let is_opaque = acc.runtime_fields.is_empty() && acc.erased_fields.is_empty();
-    let final_align = acc.max_align.max(u64::from(parsed.min_align.unwrap_or(1)));
+    let final_align = acc
+        .cursor
+        .max_align
+        .max(u64::from(parsed.min_align.unwrap_or(1)));
     let total_size = if is_opaque {
         st.opaque_structs.insert(name);
         0
     } else {
-        let Some(sz) = align_up_checked(acc.cur_offset, final_align) else {
+        let Some(sz) = align_up_checked(acc.cursor.cur_offset, final_align) else {
             st.violations.push(FfiViolation::SizeOverflow {
                 span,
                 detail: format!("total size overflow on `@foreign struct {sname}`"),

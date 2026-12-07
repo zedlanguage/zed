@@ -21,10 +21,12 @@ struct BitFieldReq {
     unit_bytes: u64,
     eff_align: u64,
     natural_align: u64,
+    pack: Option<u32>,
 }
 
 struct StructBuilder {
     cur_offset: u64,
+    cur_bit: u64,
     max_align: u64,
     padding_gaps: Vec<PaddingGap>,
     fields_out: Vec<FieldLayout>,
@@ -38,6 +40,7 @@ impl StructBuilder {
     fn new(cap: usize) -> Self {
         Self {
             cur_offset: 0,
+            cur_bit: 0,
             max_align: 1,
             padding_gaps: Vec::new(),
             fields_out: Vec::with_capacity(cap),
@@ -173,6 +176,7 @@ fn place_struct_field(
             unit_bytes: f_layout.size,
             eff_align,
             natural_align,
+            pack: def.attr.pack,
         };
         return place_bit_field(spec, arena, field, req, st);
     }
@@ -187,12 +191,14 @@ fn place_struct_field(
     }
     st.hfa_ok = merge_hfa(&mut st.hfa_state, f_layout.hfa, st.hfa_ok);
 
-    st.cur_offset =
+    let next_off =
         placed
             .checked_add(f_layout.size)
             .ok_or_else(|| CLayoutError::OffsetOverflow {
                 field: field.name.clone(),
             })?;
+    st.cur_offset = next_off;
+    st.cur_bit = next_off.saturating_mul(8);
     st.fields_out.push(FieldLayout {
         name: field.name.clone(),
         ty: field.ty,
@@ -247,10 +253,82 @@ fn place_bit_field(
     st: &mut StructBuilder,
 ) -> Result<(), CLayoutError> {
     validate_bit_field_req(spec, arena, field, req.bit_w)?;
+    if spec.msvc_bitfield_rules {
+        place_msvc_bit_field(field, req, st)
+    } else {
+        place_sysv_bit_field(field, req, st)
+    }
+}
+
+fn place_sysv_bit_field(
+    field: &CFieldDef,
+    req: BitFieldReq,
+    st: &mut StructBuilder,
+) -> Result<(), CLayoutError> {
+    let unit_bits = req.unit_bytes * 8;
+    let align_bits = req.eff_align * 8;
+    let bit_w = u64::from(req.bit_w);
+    let prev_byte_end = st.cur_offset;
+
+    // Under SysV AMD64 / AAPCS64 (GCC/Clang), `#pragma pack(p)` packs bit-fields
+    // strictly bit-adjacent; unpacked bit-fields align up to `align_bits` whenever
+    // placing `bit_w` bits at `cur_bit` would straddle a natural storage unit.
+    let start_bit = if req.pack.is_some() {
+        st.cur_bit
+    } else if (st.cur_bit % align_bits) + bit_w > unit_bits {
+        align_up_checked(st.cur_bit, align_bits).ok_or_else(|| CLayoutError::OffsetOverflow {
+            field: field.name.clone(),
+        })?
+    } else {
+        st.cur_bit
+    };
+
+    let field_byte_off = start_bit / 8;
+    let bit_in_byte = (start_bit % 8) as u8;
+    if field_byte_off > prev_byte_end {
+        st.padding_gaps.push(PaddingGap {
+            offset: prev_byte_end,
+            size: field_byte_off - prev_byte_end,
+        });
+    }
+    let nat_bits = req.natural_align * 8;
+    if req.pack.is_some()
+        && (req.eff_align < req.natural_align || (start_bit % nat_bits) + bit_w > unit_bits)
+    {
+        st.has_unaligned = true;
+    }
+
+    let end_bit = start_bit
+        .checked_add(bit_w)
+        .ok_or_else(|| CLayoutError::OffsetOverflow {
+            field: field.name.clone(),
+        })?;
+    st.cur_bit = end_bit;
+    st.cur_offset = end_bit.div_ceil(8);
+    st.fields_out.push(FieldLayout {
+        name: field.name.clone(),
+        ty: field.ty,
+        offset: field_byte_off,
+        size: req.unit_bytes,
+        align: req.eff_align,
+        bit_field: Some(BitFieldPlacement {
+            bit_offset: bit_in_byte,
+            bit_width: req.bit_w,
+            storage_unit_bytes: req.unit_bytes,
+        }),
+        endian: field.endian,
+    });
+    Ok(())
+}
+
+fn place_msvc_bit_field(
+    field: &CFieldDef,
+    req: BitFieldReq,
+    st: &mut StructBuilder,
+) -> Result<(), CLayoutError> {
     let can_pack = st.active_bf.is_some_and(|u| {
-        let same_size_ok = !spec.msvc_bitfield_rules || u.unit_bytes == req.unit_bytes;
         let unit_cap = u8::try_from(u.unit_bytes.saturating_mul(8)).unwrap_or(128);
-        same_size_ok && u.used_bits.saturating_add(req.bit_w) <= unit_cap
+        u.unit_bytes == req.unit_bytes && u.used_bits.saturating_add(req.bit_w) <= unit_cap
     });
 
     if can_pack && let Some(unit) = st.active_bf.as_mut() {
@@ -292,6 +370,7 @@ fn place_bit_field(
         });
     };
     st.cur_offset = next_off;
+    st.cur_bit = next_off.saturating_mul(8);
     st.active_bf = Some(ActiveBitUnit {
         offset: placed,
         unit_bytes: req.unit_bytes,

@@ -363,6 +363,7 @@ fn hash_return_passing(h: &mut Hasher, ret: &ReturnPassing) {
             h.write_bool(*consumes_int_arg_reg);
         }
         ReturnPassing::WasmScalar => h.write_tag(4),
+        ReturnPassing::X87St0 => h.write_tag(5),
     }
 }
 

@@ -506,24 +506,35 @@ fn linear_must_consume_handles_and_fallible_c_finalizers() {
         assert!(!e.to_diag().headline.is_empty());
     }
 
+    let try_close_sym = interner.intern("tryClose");
     let valid_contract = FfiHandleContract {
         handle_name: file_sym,
         must_consume: Some(MustConsumeDecl {
             resource_tag: file_sym,
-            consumers: vec![fclose_sym],
+            consumers: vec![fclose_sym, try_close_sym],
             else_msg: "call fclose(file) and handle #ioError".to_owned(),
             on_abort: Some(abort_sym),
             decl_span: sp(),
         }),
         release_fn: None,
-        finalizers: vec![FfiFinalizerSpec {
-            name: fclose_sym,
-            handle_param_consumes: true,
-            consumes_unless: Some(io_err),
-            failure_atoms: vec![io_err],
-            has_lost_atom: true,
-            span: sp(),
-        }],
+        finalizers: vec![
+            FfiFinalizerSpec {
+                name: fclose_sym,
+                handle_param_consumes: true,
+                consumes_unless: None,
+                failure_atoms: vec![io_err],
+                has_lost_atom: true,
+                span: sp(),
+            },
+            FfiFinalizerSpec {
+                name: try_close_sym,
+                handle_param_consumes: true,
+                consumes_unless: Some(io_err),
+                failure_atoms: vec![io_err],
+                has_lost_atom: true,
+                span: sp(),
+            },
+        ],
         decl_span: sp(),
     };
     assert!(verify_ffi_handle_contract(&valid_contract, &interner).is_empty());
@@ -576,7 +587,7 @@ fn linear_must_consume_handles_and_fallible_c_finalizers() {
         acq(1),
         HandleFlowOp::ConsumeUnless {
             handle_id: 1,
-            finalizer: fclose_sym,
+            finalizer: try_close_sym,
             handled_atoms: vec![io_err],
             on_retained: vec![con(1, fclose_sym, vec![io_err])],
             span: sp(),
@@ -590,7 +601,7 @@ fn linear_must_consume_handles_and_fallible_c_finalizers() {
         acq(1),
         HandleFlowOp::ConsumeUnless {
             handle_id: 1,
-            finalizer: fclose_sym,
+            finalizer: try_close_sym,
             handled_atoms: vec![io_err],
             on_retained: vec![],
             span: sp(),
@@ -627,7 +638,7 @@ fn linear_must_consume_handles_and_fallible_c_finalizers() {
         acq(1),
         HandleFlowOp::ConsumeUnless {
             handle_id: 1,
-            finalizer: fclose_sym,
+            finalizer: try_close_sym,
             handled_atoms: vec![io_err],
             on_retained: vec![acq(9), con(1, fclose_sym, vec![io_err])],
             span: sp(),

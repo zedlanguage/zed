@@ -60,10 +60,116 @@ struct ActiveBitUnit {
     used_bits: u8,
 }
 
-struct StructLayoutCursor {
-    cur_offset: u64,
-    max_align: u64,
+/// Shared bit-accurate C11/C++11 struct layout cursor (`SysV/AAPCS64` bit-cursor + `Win64` MSVC
+/// storage-unit rules), reused by both [`verify_ffi_struct`] and AST unit field auditing.
+#[derive(Clone, Copy)]
+pub(super) struct StructLayoutCursor {
+    target: FfiTargetAbi,
+    pack: Option<u32>,
+    pub(super) cur_offset: u64,
+    pub(super) cur_bit: u64,
+    pub(super) max_align: u64,
     active_bf: Option<ActiveBitUnit>,
+}
+
+impl StructLayoutCursor {
+    pub(super) const fn new(target: FfiTargetAbi, pack: Option<u32>) -> Self {
+        Self {
+            target,
+            pack,
+            cur_offset: 0,
+            cur_bit: 0,
+            max_align: 1,
+            active_bf: None,
+        }
+    }
+
+    pub(super) fn advance_normal(&mut self, end_offset: u64) {
+        self.active_bf = None;
+        self.cur_offset = end_offset;
+        self.cur_bit = end_offset.saturating_mul(8);
+    }
+
+    pub(super) fn place_bit_field(
+        &mut self,
+        bit_w: u8,
+        unit_bytes: u64,
+        eff_align: u64,
+        ctx: &str,
+        span: zed_span::Span,
+    ) -> Result<u64, FfiViolation> {
+        if self.target.msvc_bitfield_rules() {
+            self.place_msvc_bit_field(bit_w, unit_bytes, eff_align, ctx, span)
+        } else {
+            self.place_sysv_bit_field(bit_w, unit_bytes, eff_align, ctx, span)
+        }
+    }
+
+    fn place_sysv_bit_field(
+        &mut self,
+        bit_w: u8,
+        unit_bytes: u64,
+        eff_align: u64,
+        ctx: &str,
+        span: zed_span::Span,
+    ) -> Result<u64, FfiViolation> {
+        let ovf = || FfiViolation::SizeOverflow {
+            span,
+            detail: format!("bit-field offset overflow on {ctx}"),
+        };
+        let unit_bits = unit_bytes.checked_mul(8).ok_or_else(ovf)?;
+        let align_bits = eff_align.checked_mul(8).ok_or_else(ovf)?;
+        let w = u64::from(bit_w);
+        let start_bit = if self.pack.is_some() {
+            self.cur_bit
+        } else if (self.cur_bit % align_bits) + w > unit_bits {
+            align_up_checked(self.cur_bit, align_bits).ok_or_else(ovf)?
+        } else {
+            self.cur_bit
+        };
+        let end_bit = start_bit.checked_add(w).ok_or_else(ovf)?;
+        self.cur_bit = end_bit;
+        self.cur_offset = end_bit.div_ceil(8);
+        Ok(start_bit / 8)
+    }
+
+    fn place_msvc_bit_field(
+        &mut self,
+        bit_w: u8,
+        unit_bytes: u64,
+        eff_align: u64,
+        ctx: &str,
+        span: zed_span::Span,
+    ) -> Result<u64, FfiViolation> {
+        let can_pack = self.active_bf.is_some_and(|u| {
+            let cap_bits = u16::try_from(u.unit_bytes.saturating_mul(8)).unwrap_or(u16::MAX);
+            u.unit_bytes == unit_bytes && u16::from(u.used_bits) + u16::from(bit_w) <= cap_bits
+        });
+        if can_pack && let Some(unit) = self.active_bf.as_mut() {
+            unit.used_bits = unit.used_bits.saturating_add(bit_w);
+            return Ok(unit.offset);
+        }
+        let Some(off) = align_up_checked(self.cur_offset, eff_align) else {
+            return Err(FfiViolation::SizeOverflow {
+                span,
+                detail: format!("offset overflow before {ctx}"),
+            });
+        };
+        let Some(end) = off.checked_add(unit_bytes) else {
+            return Err(FfiViolation::SizeOverflow {
+                span,
+                detail: format!("size overflow after {ctx}"),
+            });
+        };
+        self.cur_offset = end;
+        self.cur_bit = end.saturating_mul(8);
+        self.active_bf = Some(ActiveBitUnit {
+            offset: off,
+            unit_bytes,
+            used_bits: bit_w,
+        });
+        Ok(off)
+    }
 }
 
 /// Verifies an [`FfiStructSpec`], stripping all `@erased` ghost fields to `0`
@@ -81,11 +187,7 @@ pub fn verify_ffi_struct(
         return Err(violations);
     }
 
-    let mut cursor = StructLayoutCursor {
-        cur_offset: 0,
-        max_align: 1,
-        active_bf: None,
-    };
+    let mut cursor = StructLayoutCursor::new(target, spec.pack);
     let (runtime_fields, erased_fields, plan_inputs) = collect_ffi_struct_fields(
         spec,
         sname,
@@ -265,17 +367,8 @@ fn place_ffi_runtime_field(
     cursor.max_align = cursor.max_align.max(eff_align);
 
     let offset = if let Some(bit_w) = field.bit_width {
-        place_ffi_bit_field(
-            target,
-            bit_w,
-            summary.size,
-            eff_align,
-            &ctx,
-            field.span,
-            cursor,
-        )?
+        cursor.place_bit_field(bit_w, summary.size, eff_align, &ctx, field.span)?
     } else {
-        cursor.active_bf = None;
         let off = compute_field_offset(field, cursor.cur_offset, eff_align, &ctx)?;
         let Some(end) = off.checked_add(summary.size) else {
             return Err(FfiViolation::SizeOverflow {
@@ -283,7 +376,7 @@ fn place_ffi_runtime_field(
                 detail: format!("size overflow after {ctx}"),
             });
         };
-        cursor.cur_offset = end;
+        cursor.advance_normal(end);
         off
     };
     Ok(FfiRuntimeField {
@@ -294,45 +387,6 @@ fn place_ffi_runtime_field(
         kind: summary.kind,
         bit_width: field.bit_width,
     })
-}
-
-fn place_ffi_bit_field(
-    target: FfiTargetAbi,
-    bit_w: u8,
-    unit_bytes: u64,
-    eff_align: u64,
-    ctx: &str,
-    span: zed_span::Span,
-    cursor: &mut StructLayoutCursor,
-) -> Result<u64, FfiViolation> {
-    let can_pack = cursor.active_bf.is_some_and(|u| {
-        let same_size_ok = !target.msvc_bitfield_rules() || u.unit_bytes == unit_bytes;
-        let cap_bits = u16::try_from(u.unit_bytes.saturating_mul(8)).unwrap_or(u16::MAX);
-        same_size_ok && u16::from(u.used_bits) + u16::from(bit_w) <= cap_bits
-    });
-    if can_pack && let Some(unit) = cursor.active_bf.as_mut() {
-        unit.used_bits = unit.used_bits.saturating_add(bit_w);
-        return Ok(unit.offset);
-    }
-    let Some(off) = align_up_checked(cursor.cur_offset, eff_align) else {
-        return Err(FfiViolation::SizeOverflow {
-            span,
-            detail: format!("offset overflow before {ctx}"),
-        });
-    };
-    let Some(end) = off.checked_add(unit_bytes) else {
-        return Err(FfiViolation::SizeOverflow {
-            span,
-            detail: format!("size overflow after {ctx}"),
-        });
-    };
-    cursor.cur_offset = end;
-    cursor.active_bf = Some(ActiveBitUnit {
-        offset: off,
-        unit_bytes,
-        used_bits: bit_w,
-    });
-    Ok(off)
 }
 
 fn validate_field_bit_width(

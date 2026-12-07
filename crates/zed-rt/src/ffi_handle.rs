@@ -16,6 +16,8 @@ pub mod error;
 pub mod registry;
 /// Zero-allocation DAG-postorder Step-2 stop-release unwinding and BLAKE3 digests.
 pub mod stop;
+#[cfg(test)]
+mod stop_tests;
 /// Core FFI handle descriptors, failure atoms, return-code mappings, and reports.
 pub mod types;
 

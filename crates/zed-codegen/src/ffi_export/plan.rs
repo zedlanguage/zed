@@ -276,20 +276,26 @@ fn collect_reachable_types(
     arena: &CTypeArena,
     spec: &ExportModuleSpec,
 ) -> Result<(Vec<CTypeId>, Vec<CTypeId>), FfiExportError> {
-    let mut roots: Vec<CTypeId> = spec.exported_types.clone();
+    let mut pending_roots: Vec<CTypeId> = spec.exported_types.clone();
     for f in &spec.functions {
         for p in &f.params {
-            roots.push(p.c_ty);
+            pending_roots.push(p.c_ty);
         }
-        roots.push(f.ret_c_ty);
+        pending_roots.push(f.ret_c_ty);
     }
 
     let mut state: FastHashMap<CTypeId, u8> = FastHashMap::default();
     let mut order: Vec<CTypeId> = Vec::new();
     let mut opaque_tids: Vec<CTypeId> = Vec::new();
     let mut stack: Vec<(CTypeId, bool)> = Vec::new();
+    let mut root_cursor = 0usize;
 
-    for root in roots {
+    // Expand strictly by-value dependencies before emitting a type, queuing pointer and
+    // function-pointer pointees as deferred roots so mutual/cyclic pointer graphs never
+    // invert value-embedding order (`B { A a; }` always follows `A { const B *b; }`).
+    while root_cursor < pending_roots.len() {
+        let root = pending_roots[root_cursor];
+        root_cursor += 1;
         if state.contains_key(&root) {
             continue;
         }
@@ -312,7 +318,7 @@ fn collect_reachable_types(
             let ty = arena.get(tid).ok_or(CLayoutError::UnknownTypeId(tid))?;
             state.insert(tid, 1);
             stack.push((tid, true));
-            push_direct_type_deps(ty, &mut stack);
+            push_value_and_deferred_deps(ty, &mut stack, &mut pending_roots);
         }
     }
     Ok((order, opaque_tids))
@@ -325,20 +331,8 @@ fn build_type_name_plan(
 ) -> Result<TypeNamePlan, FfiExportError> {
     let (order, opaque_tids) = collect_reachable_types(arena, spec)?;
     let mut plan = TypeNamePlan::default();
-    let mut seen_names: FastHashSet<String> = FastHashSet::default();
-    for tid in opaque_tids {
-        if let Some(CType::Opaque { name }) = arena.get(tid) {
-            if !is_valid_c_ident(name) {
-                return Err(FfiExportError::InvalidIdentifier {
-                    role: "type_name",
-                    name: name.clone(),
-                });
-            }
-            if seen_names.insert(name.clone()) {
-                plan.opaque_names.push(name.clone());
-            }
-        }
-    }
+    let mut concrete_names: FastHashSet<String> = FastHashSet::default();
+    let mut concrete_struct_names: FastHashSet<String> = FastHashSet::default();
     for tid in order {
         let ty = arena.get(tid).ok_or(CLayoutError::UnknownTypeId(tid))?;
         let layout = cache.get(tid).ok_or(CLayoutError::UnknownTypeId(tid))?;
@@ -349,8 +343,11 @@ fn build_type_name_plan(
                 name: raw_name.to_owned(),
             });
         }
-        if !seen_names.insert(raw_name.to_owned()) {
+        if !concrete_names.insert(raw_name.to_owned()) {
             return Err(FfiExportError::DuplicateTypeName(raw_name.to_owned()));
+        }
+        if matches!(ty, CType::Struct(_) | CType::TaggedUnion(_)) {
+            concrete_struct_names.insert(raw_name.to_owned());
         }
         let abi_digest = compute_type_abi_digest(arena, cache, tid)?;
         plan.name_by_tid.insert(tid, raw_name.to_owned());
@@ -361,6 +358,26 @@ fn build_type_name_plan(
             size: layout.size,
             align: layout.align,
         });
+    }
+    let mut seen_opaques: FastHashSet<String> = FastHashSet::default();
+    for tid in opaque_tids {
+        if let Some(CType::Opaque { name }) = arena.get(tid) {
+            if !is_valid_c_ident(name) {
+                return Err(FfiExportError::InvalidIdentifier {
+                    role: "type_name",
+                    name: name.clone(),
+                });
+            }
+            if concrete_struct_names.contains(name) {
+                continue;
+            }
+            if concrete_names.contains(name) {
+                return Err(FfiExportError::DuplicateTypeName(name.clone()));
+            }
+            if seen_opaques.insert(name.clone()) {
+                plan.opaque_names.push(name.clone());
+            }
+        }
     }
     Ok(plan)
 }
@@ -382,15 +399,19 @@ fn composite_name(ty: &CType) -> Option<&str> {
     }
 }
 
-fn push_direct_type_deps(ty: &CType, stack: &mut Vec<(CTypeId, bool)>) {
+fn push_value_and_deferred_deps(
+    ty: &CType,
+    stack: &mut Vec<(CTypeId, bool)>,
+    deferred_roots: &mut Vec<CTypeId>,
+) {
     match ty {
         CType::Array { elem, .. } => stack.push((*elem, false)),
-        CType::Pointer { pointee, .. } => stack.push((*pointee, false)),
+        CType::Pointer { pointee, .. } => deferred_roots.push(*pointee),
         CType::FnPtr(sig) => {
-            stack.push((sig.ret, false));
-            for &p in sig.params.iter().rev() {
-                stack.push((p, false));
+            for &p in &sig.params {
+                deferred_roots.push(p);
             }
+            deferred_roots.push(sig.ret);
         }
         CType::Struct(d) => {
             for f in d.fields.iter().rev() {
