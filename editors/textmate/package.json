@@ -1,0 +1,36 @@
+{
+  "name": "zed-language",
+  "displayName": "Zed Language",
+  "description": "TextMate syntax highlighting grammar and language configuration for the Zed programming language.",
+  "version": "0.1.0",
+  "publisher": "zed-lang",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "zed",
+        "aliases": [
+          "Zed",
+          "zed"
+        ],
+        "extensions": [
+          ".zed"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "zed",
+        "scopeName": "source.zed",
+        "path": "./zed.tmLanguage.json"
+      }
+    ]
+  }
+}
