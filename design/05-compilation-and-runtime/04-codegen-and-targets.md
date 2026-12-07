@@ -198,6 +198,20 @@ Every backend (`cranelift`, `pure-zed` x86-64/AArch64, `wami`, `mlir-llvm`, `gpu
 2. **`@cryptosafe` / `#secret` constant-time gating:** Each `NativeInst` entry declares `const_time_safe: bool`. Inside `@cryptosafe` or on `#secret`-tainted operands, ONLY instructions verified `const_time_safe == true` AND present in the active target's DOIT / DIT / `Zkt` whitelist (§6.3) may fire; any variable-latency instruction (e.g., `fsqrt`, non-DOIT ops) is forbidden and falls back or fails closed per §6.
 3. **Zero binary bloat via IR tree-shaking (§3.5 / `R9-04b`):** When every live call site of an `@intrinsic` function is lowered to `NativeInst` on the active target, its pure-Zed fallback body becomes unreachable and is automatically pruned from `ResidualZir` and the stripped standalone AOT ELF.
 
+### 5b.4 Multi-Target / Runtime Feature-Dispatched Binaries (Multi-Versioning)
+
+**Normative:** `zedc` supports compiling a single portable **multi-target binary** (`--cpu-tiers <tier1,tier2,...>` or `--target-features multi`) spanning heterogeneous microarchitectures within an ISA family — for example:
+- **x86-64 (Intel & AMD):** `baseline` (SSE2) + `v3` (AVX2, FMA3, BMI1/BMI2, POPCNT, LZCNT/ABM) + `v4` (AVX-512F/BW/VL, AES-NI, SHA, VPCLMULQDQ), dispatched strictly by **ISA feature bits** (never CPU vendor strings) so Intel and AMD processors transparently select every instruction they support.
+- **ARM / AArch64:** ARMv7 `softfp` (no FPU, integer/CORDIC fallback) + `vfpv4-neon` (hardware FPU + NEON); AArch64 `baseline` (ASIMD) + `crypto` (CRC32, AES, SHA2, PMULL, DOTPROD, FP16) + `sve2`.
+- **RISC-V:** `rv64imac` (no FPU) + `rv64gc_zbb_zkt` (hardware F/D FPU + bitmanip + constant-time `Zkt`).
+
+Normative compilation and runtime dispatch rules:
+
+1. **Selective multi-versioning (minimal binary size):** Only functions whose lowered code actually differs across the requested feature tiers (because they invoke an `@intrinsic`, hardware FP/CORDIC switch, or target-dependent SIMD vectorization) are emitted as per-tier variants (`fn__tier0`, `fn__tier1`, ...); tier-invariant functions are emitted **once**.
+2. **One-time startup hardware probing (zero hot-path cost):** At process startup (before `main`, or via ELF `STT_GNU_IFUNC` where supported), the minimal AOT runtime probes host hardware capabilities exactly once (`CPUID` + `XGETBV(0)` on x86-64; `getauxval(AT_HWCAP/AT_HWCAP2)` on Linux ARM/RISC-V; `ID_AA64ISAR0_EL1`/board config on bare-metal `#mcu`) into an immutable startup feature mask, and resolves each multi-versioned dispatch table slot in descending tier priority (`(host_mask & tier.req_mask) == tier.req_mask`), always ending in the universal `baseline` fallback.
+3. **Cross-tier bit-identical equivalence & deterministic testing:** Every tier variant **MUST** be bit-identical to the pure-Zed `zed-kernel` specification (except under explicit `@approx`). Both the 4-way differential oracle and test harness support deterministic feature-mask injection (`CpuFeatureOverride`) to verify **every** compiled tier (e.g., baseline, Intel AVX2/FMA, AMD BMI2/SHA, soft-FP ARM without FPU, and FPU+NEON ARM) bit-for-bit on a single build host.
+4. **`@cryptosafe` & tree-shaking safety:** Feature dispatch reads solely public CPU capability bits once at startup (never `#secret` data), and a `@cryptosafe` function selects an accelerated tier **only** when that tier's hardware DIT/DOIT/`Zkt` contract is also active; otherwise it selects the verified constant-time baseline tier. The IR tree-shaker retains a pure-Zed `@intrinsic` fallback body if and only if at least one compiled tier in the output binary still invokes `FallbackToZedBody`.
+
 ---
 
 ## 6. `@cryptosafe` Constant-Time Lowering and Security Verification
