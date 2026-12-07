@@ -1,13 +1,13 @@
 // Self-hosted Layer-3 tiny-TCB sealed verifier (`zed/compiler/verify.zed`),
-// bound onto external `libzed.ds`, `libzed.graph`, and `libzed.num`:
+// bound onto external `libzed.core.ds`, `libzed.algo.graph`, and `libzed.math.num`:
 // 1. `TraceOrderCert` Tiers 1-3 (hyperplane `n . d_k >= 1`, scoped `Delta(C) > 0` via `libzed.graph.tarjan_scc`)
 // 2. 3-opcode Farkas / Gomory-Chvatal exact-integer contradiction replayer (`libzed.num.floor_div`)
 // 3. `BilinearCert` exact sparse tensor identity replayer (`D * T = sum_r U * V * W`)
 // 4. E-graph / rewrite certificate replay verifier with law-flag & `Wipe`/IEEE-float guards
 
-import libzed.ds as lds;
-import libzed.graph as lg;
-import libzed.num as lnum;
+import libzed.core.ds as lds;
+import libzed.algo.graph as lg;
+import libzed.math.num as lnum;
 
 struct TraceOrderCheckResult { status: int, tier1_count: int, tier2_count: int, tier3_count: int }
 struct FarkasCheckResult { status: int, steps_replayed: int, cited_goal: bool }

@@ -1,9 +1,9 @@
 // Self-hosted driver `@cost(#required)` compiler-pass scaling validator,
 // structured `DriverDiag` aggregation, RFC-8259 JSON escaping, and `P13(2)`
 // opt-in `Severity::Remark` channel (`zed/compiler/driver/cost.zed`), bound
-// onto external `libzed.text`.
+// onto external `libzed.text.text`.
 
-import libzed.text as lt;
+import libzed.text.text as lt;
 
 // --- `@cost(#required)` Compiler Scaling Classes & Contract Validator ---
 
@@ -185,7 +185,7 @@ drv_diag_bag_push(bag: DriverDiagBag, d: DriverDiag) -> DriverDiagBag = DriverDi
 drv_diag_bag_is_fatal(bag: DriverDiagBag, deny_warnings: bool) -> bool =
     bag.error_count > 0 || (deny_warnings && bag.warning_count > 0);
 
-// --- Decimal & Full RFC-8259 JSON Escaping Helpers (Delegated to `libzed.text`) ---
+// --- Decimal & Full RFC-8259 JSON Escaping Helpers (Delegated to `libzed.text.text`) ---
 
 // Unified byte renderer (`json_esc=true` => full RFC-8259 JSON escaping; `false` => plain text).
 local cost_render_bytes(s: Bytes, json_esc: bool) -> Utf8String =

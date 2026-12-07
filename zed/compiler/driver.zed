@@ -1,9 +1,9 @@
 // Self-hosted compiler driver configuration, 5-layer stage pipeline
 // (`L0 -> L1 -> L2 -> L3 -> RT/Codegen`), deterministic exit-code policy
 // preserving `P13(2)` remark exclusion, and plain/JSON result rendering
-// (`zed/compiler/driver.zed`), bound onto external `libzed.text`.
+// (`zed/compiler/driver.zed`), bound onto external `libzed.text.text`.
 
-import libzed.text as lt;
+import libzed.text.text as lt;
 
 // --- Driver Configuration & Validation ---
 

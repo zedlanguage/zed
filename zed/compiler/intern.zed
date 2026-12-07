@@ -1,11 +1,11 @@
 // Self-hosted Layer-0 string interner, dense SymMap/SymSet, rolling hashes,
 // and distance-1/2 SymSpell typo suggestions (`zed/compiler/intern.zed`), bound
-// directly onto external `libzed.brand` and `libzed.intern`.
+// directly onto external `libzed.core.brand` and `libzed.core.intern`.
 
-import libzed.brand as lb;
-import libzed.brand.{SymIdx};
-import libzed.intern as li;
-import libzed.intern.{RollingHash, SpellingEntry, StringInterner, SymMap, SymSet};
+import libzed.core.brand as lb;
+import libzed.core.brand.{SymIdx};
+import libzed.core.intern as li;
+import libzed.core.intern.{RollingHash, SpellingEntry, StringInterner, SymMap, SymSet};
 
 // --- Branded Symbol Handles & Interner ---
 

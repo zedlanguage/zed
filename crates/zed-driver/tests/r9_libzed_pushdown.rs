@@ -37,14 +37,14 @@ use zed_syntax::{format_module, parse_module};
 type TestRes = Result<(), Box<dyn Error>>;
 
 const PUSHDOWN_MODULES: [&str; 8] = [
-    "incremental",
-    "peg",
-    "fixpoint",
-    "egraph",
-    "tensor_ad",
-    "cache",
-    "diff_patch",
-    "json_rpc",
+    "algo/incremental",
+    "algo/peg",
+    "algo/fixpoint",
+    "algo/egraph",
+    "math/tensor_ad",
+    "sys/cache",
+    "algo/diff_patch",
+    "proto/json_rpc",
 ];
 
 const PUSHDOWN_TESTS: [&str; 2] = ["pushdown_test", "pushdown_bench"];
@@ -290,7 +290,10 @@ fn r9_pushdown_modules_loc_format_zero_compiler_deps_pure_caps_and_hygiene() -> 
                 );
                 if *is_src {
                     assert!(
-                        !trimmed.contains("src.fs")
+                        !trimmed.contains("src.sys.fs")
+                            && !trimmed.contains("src.sys.proc")
+                            && !trimmed.contains("src.text.log")
+                            && !trimmed.contains("src.fs")
                             && !trimmed.contains("src.proc")
                             && !trimmed.contains("src.log"),
                         "{rel}: pure pushdown module must not import capability I/O `{trimmed}`"
@@ -323,17 +326,20 @@ fn r9_pushdown_modules_loc_format_zero_compiler_deps_pure_caps_and_hygiene() -> 
     );
     let manifest = ws.manifest.as_ref().ok_or("missing zed.manifest")?;
     for m in PUSHDOWN_MODULES {
-        let caps = manifest.granted_for_unit(&["src".to_owned(), m.to_owned()]);
+        let mut segs = vec!["src".to_owned()];
+        segs.extend(m.split('/').map(str::to_owned));
+        let caps = manifest.granted_for_unit(&segs);
         assert!(
             caps.is_empty(),
-            "push-down module `src.{m}` must have PortCaps = [], found {caps:?}"
+            "push-down module `{}` must have PortCaps = [], found {caps:?}",
+            segs.join(".")
         );
     }
     for m in PUSHDOWN_MODULES {
         let linked =
             link_entry_with_main(&libzed.join(format!("src/{m}.zed")), "main() -> int = 1;\n")?;
         let unit = compile_source(
-            &format!("standalone_{m}.zed"),
+            &format!("standalone_{}.zed", m.replace('/', "_")),
             &linked,
             CompileConfig::default(),
         )?;
@@ -383,7 +389,7 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
     let libzed = discover_libzed_root()?;
     let checks: [(&str, &str, &str); 8] = [
         (
-            "incremental",
+            "algo/incremental",
             r#"main() -> int = {
     local d = inc_dag_build(3, [0, 1], [1, 2], [20, 0, 0], [0, 4, 1], [0, 10, 5], [3, 0, 0], [false, false, true]);
     match d {
@@ -398,7 +404,7 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
             "int:214",
         ),
         (
-            "peg",
+            "algo/peg",
             r#"main() -> int =
     match peg_compile_rules([peg_op_range(), peg_op_lit(), peg_op_seq(), peg_op_star(), peg_op_seq()], [48, 43, 1, 2, 0], [57, 0, 0, 0, 3]) {
         #invalidGrammar -> -1,
@@ -411,7 +417,7 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
             "int:153",
         ),
         (
-            "fixpoint",
+            "algo/fixpoint",
             r#"main() -> int = {
     local s = scalar_from_range_mod(1, 10, 0, 3);
     local u0 = utvpi_new(2);
@@ -427,7 +433,7 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
             "int:111",
         ),
         (
-            "egraph",
+            "algo/egraph",
             r#"main() -> int = {
     local eg0 = eg_new(16);
     local rx = eg_add_node(eg0, eg_op_var(), -1, -1, 7);
@@ -444,7 +450,7 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
             "int:107",
         ),
         (
-            "tensor_ad",
+            "math/tensor_ad",
             r#"main() -> int = {
     local sw = if swizzle_verify_bijective(SwizzleSpec(bits: 2, base: 2, shift: 2), 64) { 100 } else { 0 };
     local ix = ad_tape_input(ad_tape_new(), 3.0);
@@ -460,7 +466,7 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
             "int:146",
         ),
         (
-            "cache",
+            "sys/cache",
             r#"main() -> int = {
     local c1 = flat_cache_insert(flat_cache_new(8), 11, 22, 77);
     local hit = flat_cache_get_o1(c1, 11, 22);
@@ -473,7 +479,7 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
             "int:187",
         ),
         (
-            "diff_patch",
+            "algo/diff_patch",
             r#"main() -> int = {
     local sd = match semantic_diff_snapshots([1, 2], [10, 20], [1, 3], [10, 30]) {
         #unsortedSnapshot -> 0, r -> r.added * 100 + r.removed * 10 + r.unchanged
@@ -488,7 +494,7 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
             "int:1113",
         ),
         (
-            "json_rpc",
+            "proto/json_rpc",
             r#"main() -> int = {
     local body = [123, 34, 97, 34, 58, 49, 125];
     local fr = rpc_encode_frame(body);
@@ -507,7 +513,8 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
     let mut summary = Vec::new();
     for (pkg, main_src, want) in checks {
         let linked = link_entry_with_main(&libzed.join(format!("src/{pkg}.zed")), main_src)?;
-        let sz = verify_4way_and_elf(pkg, &linked, want)?;
+        let tag = pkg.replace('/', "_");
+        let sz = verify_4way_and_elf(&tag, &linked, want)?;
         summary.push(format!("{pkg}={sz} B"));
     }
     println!(

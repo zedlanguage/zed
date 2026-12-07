@@ -1,13 +1,13 @@
 // Self-hosted Layer-3 staging engine (`zed/compiler/stage.zed`), bound directly
-// onto external `libzed.ds`, `libzed.graph`, and `libzed.incremental`:
+// onto external `libzed.core.ds`, `libzed.algo.graph`, and `libzed.algo.incremental`:
 // - Fact-level interleaved `CompileDag` scheduler with zero-duplication `peDirty` barrier
 // - `O(V + E)` Tarjan Wait-SCC deadlock detector (`libzed.graph.tarjan_scc`)
 // - Iterative BTA binding-time propagation (`libzed.incremental.stratum_join`)
 // - Memoized `mix` partial evaluator under explicit `StageLimits(max_work, max_mem)`
 
-import libzed.ds as lds;
-import libzed.graph as lg;
-import libzed.incremental as linc;
+import libzed.core.ds as lds;
+import libzed.algo.graph as lg;
+import libzed.algo.incremental as linc;
 
 struct StageLimits { max_work: int, max_mem: int }
 
@@ -231,7 +231,7 @@ tarjan_wait_scc(n: int, edge_off: Vec(int), edge_dst: Vec(int)) -> TarjanWaitRes
     )
 };
 
-// --- 3. Iterative BTA binding-time propagation (`libzed.incremental`) ---
+// --- 3. Iterative BTA binding-time propagation (`libzed.algo.incremental`) ---
 
 bta_join(a: int, b: int) -> int = linc.stratum_join(a, b);
 

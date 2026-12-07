@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! End-to-end verification of the pure-Zed `libzed::vfs` container-agnostic
-//! VFS and universal `PerceusResource` suite (`libzed/src/vfs.zed`,
+//! VFS and universal `PerceusResource` suite (`libzed/src/vfs/core.zed`,
 //! `libzed/src/vfs/{slice,policy,cache,zip_view,tar_view,container,resource}.zed`,
 //! and `libzed/tests/{vfs_test,vfs_bench}.zed`).
 //!
@@ -23,7 +23,7 @@
 //! 5. Full 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT ==
 //!    stripped AOT ELF < 1 MB`, `0` compiler symbols defined & undefined, `0`
 //!    debug bytes, `0` host rpaths, `max_check_executions <= 1`) plus 3-way
-//!    parity on the full `src/vfs.zed` facade.
+//!    parity on the full `src/vfs/core.zed` facade.
 
 #[path = "r9_libzed_vfs/fixtures.rs"]
 mod fixtures;
@@ -73,7 +73,7 @@ const VFS_SRC_FILES: [&str; 9] = [
     "src/vfs/rar_view.zed",
     "src/vfs/container.zed",
     "src/vfs/resource.zed",
-    "src/vfs.zed",
+    "src/vfs/core.zed",
 ];
 
 const VFS_TEST_FILES: [&str; 2] = ["tests/vfs_test.zed", "tests/vfs_bench.zed"];
@@ -235,7 +235,10 @@ fn audit_zed_file(libzed: &Path, rel: &str, is_src: bool) -> TestRes {
             );
             if is_src {
                 assert!(
-                    !trimmed.contains("src.fs")
+                    !trimmed.contains("src.sys.fs")
+                        && !trimmed.contains("src.sys.proc")
+                        && !trimmed.contains("src.text.log")
+                        && !trimmed.contains("src.fs")
                         && !trimmed.contains("src.proc")
                         && !trimmed.contains("src.log"),
                     "{rel}: pure VFS module must not import capability I/O `{trimmed}`"

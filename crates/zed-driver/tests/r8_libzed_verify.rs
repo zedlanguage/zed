@@ -36,8 +36,20 @@ use zed_rt::RtContext;
 type TestRes = Result<(), Box<dyn Error>>;
 
 const LIBZED_SRC_MODULES: &[&str] = &[
-    "brand", "cli", "codec", "diag", "ds", "fs", "graph", "hash", "intern", "log", "num",
-    "parallel", "proc", "text",
+    "core/brand",
+    "sys/cli",
+    "codec/base",
+    "text/diag",
+    "core/ds",
+    "sys/fs",
+    "algo/graph",
+    "core/hash",
+    "core/intern",
+    "text/log",
+    "math/num",
+    "sys/parallel",
+    "sys/proc",
+    "text/text",
 ];
 
 const LIBZED_TEST_SUITES: &[&str] = &[
@@ -311,29 +323,53 @@ fn r8_libzed_manifest_inventory_and_public_hygiene() -> TestRes {
     assert_eq!(manifest.compiler.as_deref(), Some("0.1.0"));
     assert_eq!(manifest.cprefix.as_deref(), Some("libzed"));
 
-    let fs_caps = manifest.granted_for_unit(&["src".to_owned(), "fs".to_owned()]);
+    let fs_caps = manifest.granted_for_unit(&["src".to_owned(), "sys".to_owned(), "fs".to_owned()]);
     assert!(fs_caps.contains(&Capability::Named("fs".to_owned())));
     assert_eq!(fs_caps.len(), 1);
 
-    let proc_caps = manifest.granted_for_unit(&["src".to_owned(), "proc".to_owned()]);
+    let proc_caps =
+        manifest.granted_for_unit(&["src".to_owned(), "sys".to_owned(), "proc".to_owned()]);
     assert!(proc_caps.contains(&Capability::Named("proc".to_owned())));
     assert!(proc_caps.contains(&Capability::Named("env".to_owned())));
     assert_eq!(proc_caps.len(), 2);
 
-    let log_caps = manifest.granted_for_unit(&["src".to_owned(), "log".to_owned()]);
+    let log_caps =
+        manifest.granted_for_unit(&["src".to_owned(), "text".to_owned(), "log".to_owned()]);
     assert!(log_caps.contains(&Capability::Named("stdio".to_owned())));
     assert!(log_caps.contains(&Capability::Named("clock".to_owned())));
     assert_eq!(log_caps.len(), 2);
 
-    for &pure_mod in &[
-        "brand", "cli", "codec", "diag", "ds", "graph", "hash", "intern", "num", "parallel", "text",
+    for &(dom, pure_mod) in &[
+        ("core", "brand"),
+        ("sys", "cli"),
+        ("codec", "base"),
+        ("text", "diag"),
+        ("core", "ds"),
+        ("algo", "graph"),
+        ("core", "hash"),
+        ("core", "intern"),
+        ("math", "num"),
+        ("sys", "parallel"),
+        ("text", "text"),
     ] {
-        let caps = manifest.granted_for_unit(&["src".to_owned(), pure_mod.to_owned()]);
+        let caps =
+            manifest.granted_for_unit(&["src".to_owned(), dom.to_owned(), pure_mod.to_owned()]);
         assert!(
             caps.is_empty(),
-            "pure module src.{pure_mod} must have zero capability grants, found {caps:?}"
+            "pure module src.{dom}.{pure_mod} must have zero capability grants, found {caps:?}"
         );
     }
+    // Zero flat top-level `.zed` modules remain directly in `libzed/src/`.
+    let flat_top: Vec<_> = fs::read_dir(root.join("src"))?
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.path().is_file() && e.path().extension().and_then(|x| x.to_str()) == Some("zed")
+        })
+        .collect();
+    assert!(
+        flat_top.is_empty(),
+        "expected zero flat top-level libzed/src/*.zed files, found {flat_top:?}"
+    );
 
     let manifest_doc = fs::read_to_string(root.join("docs/bootstrap_manifest.md"))?;
     for &crate_name in ALL_22_RUST_CRATES {
@@ -438,7 +474,7 @@ fn r8_libzed_4way_differential_parity_all_14_modules_and_elf_audit() -> TestRes 
     // 1. `brand` + `ds` (nominal indices, flat arenas, dense map, 60-bit bitset, union-find, radix sort clamp).
     let brand_ds_sz = verify_group_4way_and_elf(
         "r8_libzed_brand_ds",
-        &root.join("src/ds.zed"),
+        &root.join("src/core/ds.zed"),
         "main() -> (bool, bool, bool, bool) = {\n    local ar = int_arena_push(int_arena_new(), 77);\n    local bs = bitset_set(bitset_new(128), 61);\n    local uf = uf_union(uf_new(4), 0, 2);\n    local rp = radix_sort_pairs([20, 10, 30], [1, 2]);\n    ((int_arena_get(ar[0], ar[1]) else #outOfBounds -> 0) == 77, bitset_test(bs, 61) && bitset_count(bs) == 1, uf_connected(uf[0], 0, 2), rp[0].len == 2 && rp[1].len == 2)\n};\n",
         "tuple:(bool:true,bool:true,bool:true,bool:true)",
         &oracle_cfg,
@@ -447,7 +483,7 @@ fn r8_libzed_4way_differential_parity_all_14_modules_and_elf_audit() -> TestRes 
     // 2. `graph` (CSR, Tarjan SCC, Bourdoncle WTO, Cooper-Harvey-Kennedy dominators + DF dedup, shortest cycle).
     let graph_sz = verify_group_4way_and_elf(
         "r8_libzed_graph",
-        &root.join("src/graph.zed"),
+        &root.join("src/algo/graph.zed"),
         "main() -> (int, int, int, int) = {\n    local cyc = digraph_from_edges(4, [0, 1, 2, 2], [1, 2, 1, 3]);\n    local scc = tarjan_scc(cyc);\n    local wto = bourdoncle_wto(cyc, 0);\n    local dia = digraph_from_edges(6, [0, 0, 1, 1, 3, 4, 2], [1, 2, 3, 4, 5, 5, 5]);\n    local dom = compute_dominators(dia, 0);\n    (scc.comp_count, wto.len, dom_frontier(dom, 1).len, shortest_cycle(cyc).len)\n};\n",
         "tuple:(int:3,int:5,int:1,int:2)",
         &oracle_cfg,
@@ -456,7 +492,7 @@ fn r8_libzed_4way_differential_parity_all_14_modules_and_elf_audit() -> TestRes 
     // 3. `num` (exact gcd/pow_mod negative-exp fail-closed, total f64 order -0.0 < +0.0, broadcast [0]x[1]->[0]).
     let num_sz = verify_group_4way_and_elf(
         "r8_libzed_num",
-        &root.join("src/num.zed"),
+        &root.join("src/math/num.zed"),
         "main() -> (int, bool, bool, bool) = {\n    local neg_ok = match pow_mod(2, -1, 7) { #negativeExponent -> true, _ -> false };\n    local zero_ok = match broadcast_shapes(shape_new([0]), shape_new([1])) { #shapeMismatch -> false, sh -> sh.dims.len == 1 && (sh.dims[0] else #outOfBounds -> -1) == 0 };\n    local ord_ok = match f64_total_cmp(-0.0, 0.0) { #lt -> true, _ -> false };\n    (gcd(48, 18), neg_ok, zero_ok, ord_ok)\n};\n",
         "tuple:(int:6,bool:true,bool:true,bool:true)",
         &oracle_cfg,
@@ -465,7 +501,7 @@ fn r8_libzed_4way_differential_parity_all_14_modules_and_elf_audit() -> TestRes 
     // 4. `hash` (official BLAKE3-256 vectors, domain separation, SplitMix64, FNV-1a, length-prefixed int).
     let hash_sz = verify_group_4way_and_elf(
         "r8_libzed_hash",
-        &root.join("src/hash.zed"),
+        &root.join("src/core/hash.zed"),
         "main() -> (Utf8String, Utf8String, bool, bool) = {\n    local ha = hasher_finalize(hasher_write_int(hasher_new(#ast), 0));\n    local hb = hasher_finalize(hasher_write_int(hasher_new(#ast), shl(1, 64)));\n    local p1 = prng_next(prng_new(42));\n    local p2 = prng_next(prng_new(42));\n    (blake3_hex_u8([]), blake3_hex_u8([97, 98, 99]), !digest_eq(ha, hb), p1[1] == p2[1])\n};\n",
         "tuple:(str:\"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262\",str:\"6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85\",bool:true,bool:true)",
         &oracle_cfg,
@@ -474,7 +510,7 @@ fn r8_libzed_4way_differential_parity_all_14_modules_and_elf_audit() -> TestRes 
     // 5. `text` (RFC 3629 continuation guard, cross-file span_merge guard, O(log L) LineIndex).
     let text_sz = verify_group_4way_and_elf(
         "r8_libzed_text",
-        &root.join("src/text.zed"),
+        &root.join("src/text/text.zed"),
         "main() -> (bool, int, int) = {\n    local r0 = source_map_add(source_map_new(), \"a.zed\", [97, 10, 98, 10, 99]);\n    local r1 = source_map_add(r0[0], \"b.zed\", [120]);\n    local m = span_merge(span_new(r0[1], 2, 5), span_new(r1[1], 1, 9));\n    local li = line_index_build([97, 10, 98, 10, 99]);\n    (utf8_is_cont(191) && !utf8_is_cont(192), span_len(m), line_index_col_at(li, [97, 10, 98, 10, 99], 3).line)\n};\n",
         "tuple:(bool:true,int:3,int:2)",
         &oracle_cfg,
@@ -483,7 +519,7 @@ fn r8_libzed_4way_differential_parity_all_14_modules_and_elf_audit() -> TestRes 
     // 6. `codec` (framed binary, hex, Base64, RFC 8259 JSON incl. surrogate rejection).
     let codec_sz = verify_group_4way_and_elf(
         "r8_libzed_codec",
-        &root.join("src/codec.zed"),
+        &root.join("src/codec/base.zed"),
         "main() -> (Utf8String, Utf8String, bool) = (hex_encode_u8([0, 171, 205]), base64_encode_u8([77]), json_escape_u8([233, 55296, 57343]) == \"\\\\u00e9\\\\ufffd\\\\ufffd\");\n",
         "tuple:(str:\"00abcd\",str:\"TQ==\",bool:true)",
         &oracle_cfg,
@@ -492,7 +528,7 @@ fn r8_libzed_4way_differential_parity_all_14_modules_and_elf_audit() -> TestRes 
     // 7. `intern` (arena string interner, SymSpell suggestions, bounded Damerau-Levenshtein).
     let intern_sz = verify_group_4way_and_elf(
         "r8_libzed_intern",
-        &root.join("src/intern.zed"),
+        &root.join("src/core/intern.zed"),
         "main() -> (bool, int, int) = {\n    local r = interner_intern(interner_new(), \"compiler\");\n    local sp = spelling_insert(spelling_new(), r[1], [99, 111, 109, 112, 105, 108, 101, 114]);\n    local q = spelling_suggest(sp, [99, 111, 109, 112, 112, 105, 108, 101, 114], 1, 2);\n    ((interner_resolve(r[0], r[1]) else #outOfBounds -> \"\") == \"compiler\", q.len, damerau_levenshtein([97, 98], [98, 97], 2))\n};\n",
         "tuple:(bool:true,int:1,int:1)",
         &oracle_cfg,
@@ -501,7 +537,7 @@ fn r8_libzed_4way_differential_parity_all_14_modules_and_elf_audit() -> TestRes 
     // 8. `cli` (deterministic CLI parser + typo flag suggestion).
     let cli_sz = verify_group_4way_and_elf(
         "r8_libzed_cli",
-        &root.join("src/cli.zed"),
+        &root.join("src/sys/cli.zed"),
         "main() -> (bool, Utf8String) = {\n    local spec = CommandSpec(name: \"tool\", summary: \"CLI\", flags: [FlagSpec(long_name: \"verbose\", short_name: \"v\", kind: #boolFlag, help: \"v\")], subcommands: [\"check\"]);\n    local ok = match parse_cli(spec, [\"check\", \"--verbose\", \"a.zed\"]) { #unknownFlag(_, _) -> false, #missingValue(_) -> false, #unexpectedValue(_) -> false, #unknownCommand(_, _) -> false, p -> p.command == \"check\" && cli_has_flag(p, \"verbose\") };\n    (ok, suggest_flag_u8([[45, 45, 118, 101, 114, 98, 111, 115, 101]], [45, 45, 118, 101, 114, 98, 115, 111, 101]))\n};\n",
         "tuple:(bool:true,str:\"--verbose\")",
         &oracle_cfg,
@@ -510,7 +546,7 @@ fn r8_libzed_4way_differential_parity_all_14_modules_and_elf_audit() -> TestRes 
     // 9. `diag` (O(K+E) radix-sorted point-insertion fix planner + lone-surrogate sanitizer).
     let diag_sz = verify_group_4way_and_elf(
         "r8_libzed_diag",
-        &root.join("src/diag.zed"),
+        &root.join("src/text/diag.zed"),
         "main() -> (int, int, bool) = {\n    local d0 = empty_doc();\n    local sp0 = d0.primary_span;\n    local d1 = d0 with { code = \"A\", repairs = [RepairOption(title: \"r1\", safety: #machineSafe, edits: [TextEdit(span: sp0, replacement: \";\")])] };\n    local d2 = d0 with { code = \"B\", repairs = [RepairOption(title: \"r2\", safety: #machineSafe, edits: [TextEdit(span: sp0, replacement: \",\")])] };\n    local bag = diag_bag_push(diag_bag_push(diag_bag_new(), d1), d2);\n    local plan = build_fix_plan(bag, #machineSafe);\n    (plan.entries.len, plan.skipped_overlapping, sanitize_u8([131070, 55296, 57343]) == \"\\\\u{1fffe}\\\\u{fffd}\\\\u{fffd}\")\n};\n",
         "tuple:(int:1,int:1,bool:true)",
         &oracle_cfg,
@@ -546,7 +582,7 @@ fn r8_libzed_4way_differential_parity_all_14_modules_and_elf_audit() -> TestRes 
 fn r8_libzed_hash_exact_parity_against_rust_zed_hash() -> TestRes {
     let root = discover_libzed_root()?;
     let linked = link_libzed_entry_with_main(
-        &root.join("src/hash.zed"),
+        &root.join("src/core/hash.zed"),
         r#"
 probe_sm42_s1_hi() -> int = shr(prng_next(prng_new(42))[1], 32);
 probe_sm42_s1_lo() -> int = bitAnd(prng_next(prng_new(42))[1], 4294967295);

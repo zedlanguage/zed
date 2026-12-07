@@ -1,14 +1,14 @@
 // Self-hosted driver BLAKE3-256 content digests, `@hash`/`zed.pins` lockfile
 // verification, and O(V + E) transitive capability-grant hooks
-// (`zed/compiler/driver/pins.zed`), bound directly onto external `libzed.hash`
-// and `libzed.ds`.
+// (`zed/compiler/driver/pins.zed`), bound directly onto external `libzed.core.hash`
+// and `libzed.core.ds`.
 
-import libzed.ds as lds;
-import libzed.hash as lh;
+import libzed.core.ds as lds;
+import libzed.core.hash as lh;
 
 local pin_u32_mask() -> int = 4294967295;
 
-// --- BLAKE3-256 Content Hashing (Delegated to `libzed.hash`) ---
+// --- BLAKE3-256 Content Hashing (Delegated to `libzed.core.hash`) ---
 
 b3_hash_bytes(data: [int]) -> [int] = lh.blake3_u8(data).words;
 

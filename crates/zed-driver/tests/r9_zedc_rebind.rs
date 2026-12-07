@@ -14,8 +14,9 @@
 //!    defined and undefined, `0` host rpaths, `0` debug bytes,
 //!    `max_check_executions <= 1`, `live_objects() == 0`) across rebound
 //!    compiler modules composed directly with external `libzed` (including
-//!    `libzed.vfs`, `libzed.codec.archive`, `libzed.cache`, `libzed.egraph`,
-//!    `libzed.incremental`, `libzed.graph`, and `libzed.hash`).
+//!    `libzed.vfs.core`, `libzed.codec.archive`, `libzed.sys.cache`,
+//!    `libzed.algo.egraph`, `libzed.algo.incremental`, `libzed.algo.graph`,
+//!    and `libzed.core.hash`).
 
 #![forbid(unsafe_code)]
 
@@ -262,48 +263,52 @@ fn verify_single_compiler_file(rel: &str) -> TestRes {
 const DEDUP_CHECKS: [(&str, &str, &str); 10] = [
     (
         "zed/compiler/hash.zed",
-        "import libzed.hash",
+        "import libzed.core.hash",
         "b3_compress(",
     ),
     (
         "zed/compiler/driver/pins.zed",
-        "import libzed.hash",
+        "import libzed.core.hash",
         "pin_b3_compress(",
     ),
     (
         "zed/compiler/driver/cost.zed",
-        "import libzed.text",
+        "import libzed.text.text",
         "cost_ascii_lo(",
     ),
     (
         "zed/compiler/ds.zed",
-        "import libzed.ds",
+        "import libzed.core.ds",
         "local uf_find_loop(",
     ),
     (
         "zed/compiler/span.zed",
-        "import libzed.text",
+        "import libzed.text.text",
         "line_starts(",
     ),
-    ("zed/compiler/num.zed", "import libzed.num", "egcd_loop("),
+    (
+        "zed/compiler/num.zed",
+        "import libzed.math.num",
+        "egcd_loop(",
+    ),
     (
         "zed/compiler/diag.zed",
-        "import libzed.diag",
+        "import libzed.text.diag",
         "diag_json_escape(",
     ),
     (
         "zed/compiler/resolve.zed",
-        "import libzed.graph",
+        "import libzed.algo.graph",
         "dfs_post_csr(",
     ),
     (
         "zed/compiler/driver/graph.zed",
-        "import libzed.graph",
+        "import libzed.algo.graph",
         "grp_build_adjs(",
     ),
     (
         "zed/compiler/verify.zed",
-        "import libzed.graph",
+        "import libzed.algo.graph",
         "stream_tarjan_has_cycle_at_depth(",
     ),
 ];
@@ -393,7 +398,7 @@ fn r9_zedc_rebind_workspace_ext_security_symlink_traversal_and_grants() -> TestR
         "symlink escape outside package root must fail closed"
     );
 
-    // 2. External `libzed.fs` capability grant denial under `PortCaps = []`.
+    // 2. External `libzed.sys.fs` capability grant denial under `PortCaps = []`.
     let denied_pkg = TempDirGuard::new("fs_denied")?;
     fs::write(
         denied_pkg.path().join("zed.manifest"),
@@ -402,29 +407,50 @@ fn r9_zedc_rebind_workspace_ext_security_symlink_traversal_and_grants() -> TestR
     let denied_main = denied_pkg.path().join("main.zed");
     fs::write(
         &denied_main,
-        "import libzed.fs as lfs;\nmain() -> int = match lfs.normalize_path_u8([47, 97, 47, 98]) { #pathTraversal -> -1, p -> p.len };\n",
+        "import libzed.sys.fs as lfs;\nmain() -> int = match lfs.normalize_path_u8([47, 97, 47, 98]) { #pathTraversal -> -1, p -> p.len };\n",
     )?;
     let denied_ws = load_workspace_from_file(&denied_main, &PackageConfig::default())?;
     assert!(
         denied_ws.has_errors(),
-        "importing libzed.fs under PortCaps = [] must fail closed with grant violation"
+        "importing libzed.sys.fs under PortCaps = [] must fail closed with grant violation"
     );
 
-    // 3. Explicit least-privilege grant for `libzed.src.fs: fs;` succeeds and executes cleanly.
+    // 3. Stale flat `libzed.ds` import must fail closed with clear diagnostic (no flat-path shim).
+    let flat_main = denied_pkg.path().join("flat_stale.zed");
+    fs::write(
+        &flat_main,
+        "import libzed.ds as lds;\nmain() -> int = lds.uf_new(2).parent.len;\n",
+    )?;
+    let flat_ws = load_workspace_from_file(&flat_main, &PackageConfig::default())?;
+    assert!(
+        flat_ws.has_errors(),
+        "flat libzed.ds import must fail closed"
+    );
+    let flat_rendered = render_diagnostics(
+        flat_ws.diagnostics.as_slice(),
+        &flat_ws.sources,
+        DiagFormat::Plain,
+    );
+    assert!(
+        flat_rendered.contains("domain-qualified"),
+        "expected domain-qualified guidance in:\n{flat_rendered}"
+    );
+
+    // 4. Explicit least-privilege grant for `libzed.src.sys.fs: fs;` succeeds and executes cleanly.
     let granted_pkg = TempDirGuard::new("fs_granted")?;
     fs::write(
         granted_pkg.path().join("zed.manifest"),
-        "version = \"0.1.0\";\ngrants = \"libzed.src.fs: fs;\";\n",
+        "version = \"0.1.0\";\ngrants = \"libzed.src.sys.fs: fs;\";\n",
     )?;
     let granted_main = granted_pkg.path().join("main.zed");
     fs::write(
         &granted_main,
-        "import libzed.fs as lfs;\nmain() -> int = match lfs.normalize_path_u8([47, 97, 47, 98]) { #pathTraversal -> -1, p -> p.len };\n",
+        "import libzed.sys.fs as lfs;\nmain() -> int = match lfs.normalize_path_u8([47, 97, 47, 98]) { #pathTraversal -> -1, p -> p.len };\n",
     )?;
     let granted_ws = load_workspace_from_file(&granted_main, &PackageConfig::default())?;
     assert!(
         !granted_ws.has_errors(),
-        "explicitly granted libzed.src.fs should load cleanly:\n{}",
+        "explicitly granted libzed.src.sys.fs should load cleanly:\n{}",
         render_diagnostics(
             granted_ws.diagnostics.as_slice(),
             &granted_ws.sources,
@@ -470,9 +496,9 @@ import hash.{blake3_u8, digest_to_hex};
 import diag.{DiagDoc, diag_span, render_diag_json};
 import resolve.{detect_import_cycles};
 import stage.{bta_join};
-import libzed.cache as lcache;
-import libzed.egraph as leg;
-import libzed.vfs as lvfs;
+import libzed.sys.cache as lcache;
+import libzed.algo.egraph as leg;
+import libzed.vfs.core as lvfs;
 import libzed.codec.archive as larch;
 
 main() -> (int, int, int, int, int, int, int, int) = {

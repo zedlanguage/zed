@@ -1,9 +1,9 @@
 // Self-hosted Layer-0 exact unbounded integer arithmetic, canonical rationals,
 // exact gcd/lcm/crt, interval helpers, and IEEE 754 totalOrder (`zed/compiler/num.zed`),
-// bound directly onto external `libzed.num`.
+// bound directly onto external `libzed.math.num`.
 
-import libzed.num as ln;
-import libzed.num.{Bound, EgcdResult, IntInterval, Rat};
+import libzed.math.num as ln;
+import libzed.math.num.{Bound, EgcdResult, IntInterval, Rat};
 
 CrtResult(rem: int, modulus: int) -> ln.CrtResult = ln.CrtResult(rem: rem, modulus: modulus);
 

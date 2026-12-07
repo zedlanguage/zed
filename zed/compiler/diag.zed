@@ -1,14 +1,14 @@
 // Self-hosted Layer-0 structured diagnostics, closed repair menus, O(K + E)
 // non-overlapping fix plans, sanitization, and plain / ANSI / JSON renderers
-// (`zed/compiler/diag.zed`), bound directly onto external `libzed.diag`,
-// `libzed.codec`, `libzed.text`, and `libzed.brand`.
+// (`zed/compiler/diag.zed`), bound directly onto external `libzed.text.diag`,
+// `libzed.codec.base`, `libzed.text.text`, and `libzed.core.brand`.
 
-import libzed.brand as lb;
-import libzed.codec as lc;
-import libzed.diag as ld;
-import libzed.diag.{DiagBag, FixPlan, FixPlanEntry, RepairSafety, Severity};
-import libzed.text as lt;
-import libzed.text.{Span};
+import libzed.core.brand as lb;
+import libzed.codec.base as lc;
+import libzed.text.diag as ld;
+import libzed.text.diag.{DiagBag, FixPlan, FixPlanEntry, RepairSafety, Severity};
+import libzed.text.text as lt;
+import libzed.text.text.{Span};
 
 // --- Type Aliases & Compatible Surface Constructors ---
 

@@ -1,10 +1,10 @@
 // Self-hosted Layer-1 Zed domains module: exact interval, stride/congruence
 // (with Extended Euclidean / CRT meet), reduced product, canonical finite-set,
 // and rational unit/shape domain lattices (`zed/compiler/domains.zed`), bound
-// directly onto external `libzed.num` and `libzed.fixpoint`.
+// directly onto external `libzed.math.num` and `libzed.algo.fixpoint`.
 
-import libzed.fixpoint as lfp;
-import libzed.num as ln;
+import libzed.algo.fixpoint as lfp;
+import libzed.math.num as ln;
 
 // --- 1. Exact Interval Lattice (backed by `libzed.num.IntInterval`) ---
 
@@ -155,7 +155,7 @@ local fset_meet_loop(a: [int], b: [int], ia: int, ib: int, acc: [int]) -> [int] 
 fset_join(a: [int], b: [int]) -> [int] = fset_union_loop(a, b, 0, 0, []);
 fset_meet(a: [int], b: [int]) -> [int] = fset_meet_loop(a, b, 0, 0, []);
 
-// --- 4. Exact Rational Units & Tensor Shape Broadcast (`libzed.num`) ---
+// --- 4. Exact Rational Units & Tensor Shape Broadcast (`libzed.math.num`) ---
 
 type RatExp = ln.Rat;
 

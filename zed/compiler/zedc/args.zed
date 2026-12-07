@@ -1,9 +1,9 @@
 // Self-hosted CLI argument normalizer, exhaustive wildcard-free subcommand
 // parser, flag allowlist validator, and O(1) zero-allocation dispatcher
 // matching Rust `crates/zedc` (`zed/compiler/zedc/args.zed`), bound onto
-// external `libzed.text`.
+// external `libzed.text.text`.
 
-import libzed.text as lt;
+import libzed.text.text as lt;
 
 // --- Compact CLI Token Decoder & Table Lookup ---
 

@@ -1,9 +1,9 @@
 // Self-hosted Layer-1 Zed ZIR module: canonical RVSDG ZirModule, Region, Node,
 // alpha-invariant structural hashing, O(V + E) structural validator, and
 // Perceus RC liveness / borrow / insert / reuse / balance verifier
-// (`zed/compiler/zir.zed`), bound onto external `libzed.ds`.
+// (`zed/compiler/zir.zed`), bound onto external `libzed.core.ds`.
 
-import libzed.ds as lds;
+import libzed.core.ds as lds;
 
 // --- ZIR node kinds ---
 zir_const() -> int = 1;

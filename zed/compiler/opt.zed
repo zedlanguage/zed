@@ -1,11 +1,11 @@
 // Self-hosted Layer-3 e-graph optimizer (`zed/compiler/opt.zed`), bound directly
-// onto external `libzed.ds`:
+// onto external `libzed.core.ds`:
 // - Flat-arena union-find with path compression & canonical smaller-root tie-breaking
 // - Congruence-closure e-graph with commutative canonicalization & hashcons rebuild
 // - Algebraic rewrite laws with `@cryptosafe`/`Wipe` and IEEE `FloatAdd` protection
 // - Proof-certificate emission, Knuth-Dijkstra acyclic extraction, & affine loop fusion
 
-import libzed.ds as lds;
+import libzed.core.ds as lds;
 
 struct UfUnionOut {
     parent: Vec(int),

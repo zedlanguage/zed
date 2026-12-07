@@ -1,11 +1,11 @@
 // Minimal Cranelift C-ABI FFI codegen shim in pure Zed (`zed/compiler/clif_shim.zed`),
-// bound directly onto external `libzed.num`:
+// bound directly onto external `libzed.math.num`:
 // 1. Typed IR-to-CLIF opcode command buffer validator and fixed-width 32-byte serializer
 // 2. 16-byte `Word` ABI calling-convention mapper (`ValRepr` -> CLIF register & spill plan)
 // 3. `zed_rt_*` runtime symbol table manifest (20 core runtime C-ABI entries)
 // 4. Deterministic ELF64 object / stripped standalone entry-shim layout plan builder
 
-import libzed.num as lnum;
+import libzed.math.num as lnum;
 
 // --- 1. Typed IR-to-CLIF Opcode Command Buffer Serializer ---
 

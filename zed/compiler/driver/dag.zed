@@ -1,9 +1,9 @@
 // Self-hosted incremental `CompileDag` dirty-cone workspace pipeline
 // (`L0 -> L1 -> L2 -> L3 -> RT/Codegen`), glitch-free `(topo_rank, unit_id)`
 // binary-heap wave propagation (`max_check_exec <= 1`), and O(1) Adapton early
-// cutoff (`zed/compiler/driver/dag.zed`), bound onto external `libzed.ds`.
+// cutoff (`zed/compiler/driver/dag.zed`), bound onto external `libzed.core.ds`.
 
-import libzed.ds as lds;
+import libzed.core.ds as lds;
 
 // --- Compact Perceus-Friendly Array Helpers ---
 

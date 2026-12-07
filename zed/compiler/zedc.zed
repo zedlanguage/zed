@@ -1,9 +1,9 @@
 // Self-hosted `zedc` CLI frontend dispatcher, offline diagnostic rule explainer,
 // 7-target compatibility & readiness matrix, and exact plain/RFC-8259 JSON
 // renderer matching Rust `crates/zedc` (`zed/compiler/zedc.zed`), bound directly
-// onto external `libzed.text`.
+// onto external `libzed.text.text`.
 
-import libzed.text as lt;
+import libzed.text.text as lt;
 
 // --- Helpers: Decimal, Hex64 & Full RFC-8259 JSON Escaping ---
 

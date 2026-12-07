@@ -42,7 +42,7 @@ use zed_syntax::{format_module, parse_module};
 use zed_zir::FuncId;
 
 const SELF_COMPILER_UNITS: &str = "zed/compiler/check.zed zed/compiler/clif_shim.zed zed/compiler/diag.zed zed/compiler/domains.zed zed/compiler/driver.zed zed/compiler/driver/cost.zed zed/compiler/driver/dag.zed zed/compiler/driver/graph.zed zed/compiler/driver/pins.zed zed/compiler/ds.zed zed/compiler/hash.zed zed/compiler/intern.zed zed/compiler/kernel.zed zed/compiler/num.zed zed/compiler/opt.zed zed/compiler/resolve.zed zed/compiler/span.zed zed/compiler/stage.zed zed/compiler/syntax.zed zed/compiler/types.zed zed/compiler/verify.zed zed/compiler/zedc.zed zed/compiler/zedc/args.zed zed/compiler/zir.zed zed/rt/libzed.zed";
-const LIBZED_CORE_FILES: &str = "brand.zed cli.zed codec.zed diag.zed ds.zed fs.zed graph.zed hash.zed intern.zed log.zed num.zed parallel.zed proc.zed text.zed";
+const LIBZED_CORE_FILES: &str = "core/brand.zed sys/cli.zed codec/base.zed text/diag.zed core/ds.zed sys/fs.zed algo/graph.zed core/hash.zed core/intern.zed text/log.zed math/num.zed sys/parallel.zed sys/proc.zed text/text.zed";
 const CORE_SCHEDULE: [usize; 5] = [1, 2, 4, 8, 16];
 
 const ORACLE_FACT: &str =

@@ -1,10 +1,10 @@
 // Self-hosted Layer-2 lexical name resolver, multi-unit import table,
 // O(V + E) CSR import-DAG cycle detector & transitive capability grant checker
-// (backed by `libzed.ds` and `libzed.graph`), and UFCS / overload resolver
+// (backed by `libzed.core.ds` and `libzed.algo.graph`), and UFCS / overload resolver
 // (`zed/compiler/resolve.zed`).
 
-import libzed.ds as lds;
-import libzed.graph as lg;
+import libzed.core.ds as lds;
+import libzed.algo.graph as lg;
 
 // --- Lexical Scope Stack with Amortized O(1) Undo Trail ---
 
@@ -128,7 +128,7 @@ import_into_scope(env: LexEnv, tbl: UnitTable, target_unit: int, syms: [int]) ->
     if sim.err_code != 0 { #importFailed((sim.err_sym, sim.err_code)) } else { #importOk(sim.cur) }
 };
 
-// --- O(V + E) Acyclic Import-DAG Cycle Detector (`libzed.graph`) ---
+// --- O(V + E) Acyclic Import-DAG Cycle Detector (`libzed.algo.graph`) ---
 
 type ImportDagRes = #acyclic([int]) | #importCycle([int]);
 

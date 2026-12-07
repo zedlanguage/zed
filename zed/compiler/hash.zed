@@ -1,9 +1,9 @@
 // Self-hosted Layer-0 cryptographic BLAKE3-256 hashing, domain-separated framed
 // hashing, FNV-1a 64-bit, SplitMix64 PRNG, and deterministic DetHash
-// (`zed/compiler/hash.zed`), bound directly onto external `libzed.hash`.
+// (`zed/compiler/hash.zed`), bound directly onto external `libzed.core.hash`.
 
-import libzed.hash as lh;
-import libzed.hash.{Digest256, FramedHasher, HashDomain, SplitMix64};
+import libzed.core.hash as lh;
+import libzed.core.hash.{Digest256, FramedHasher, HashDomain, SplitMix64};
 
 // --- BLAKE3-256 Digests & Domain-Separated Framed Hasher ---
 

@@ -1,11 +1,11 @@
 // Self-hosted Layer-0 source spans, UTF-8 boundary helpers, O(log L) line/column
 // index, and immutable source map (`zed/compiler/span.zed`), bound directly onto
-// external `libzed.brand` and `libzed.text`.
+// external `libzed.core.brand` and `libzed.text.text`.
 
-import libzed.brand as lb;
-import libzed.brand.{ByteOff, FileIdx, LineIdx};
-import libzed.text as lt;
-import libzed.text.{LineIndex, SourceMap, Span};
+import libzed.core.brand as lb;
+import libzed.core.brand.{ByteOff, FileIdx, LineIdx};
+import libzed.text.text as lt;
+import libzed.text.text.{LineIndex, SourceMap, Span};
 
 // --- Brand Aliases & Constructors ---
 

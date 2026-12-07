@@ -68,21 +68,8 @@ use zed_syntax::ast_eq::check_modules_structurally_equal;
 use zed_syntax::corpus::{EXPECTED_CORPUS_COUNT, load_corpus};
 use zed_syntax::parse_module;
 
-const EXPECTED_CORE_MODS: [&str; 14] = [
-    "brand", "cli", "codec", "diag", "ds", "fs", "graph", "hash", "intern", "log", "num",
-    "parallel", "proc", "text",
-];
-
-const EXPECTED_PUSHDOWN_MODS: [&str; 8] = [
-    "incremental",
-    "peg",
-    "fixpoint",
-    "egraph",
-    "tensor_ad",
-    "cache",
-    "diff_patch",
-    "json_rpc",
-];
+const EXPECTED_CORE_MODS: &str = "core/brand sys/cli codec/base text/diag core/ds sys/fs algo/graph core/hash core/intern text/log math/num sys/parallel sys/proc text/text";
+const EXPECTED_PUSHDOWN_MODS: &str = "algo/incremental algo/peg algo/fixpoint algo/egraph math/tensor_ad sys/cache algo/diff_patch proto/json_rpc";
 
 struct AuditHandle {
     tag: u64,
@@ -667,38 +654,51 @@ fn collect_live_corpus_and_pushdown() -> Result<LiveCorpusPushdown, Box<dyn std:
     let ref_doc = read_rel("docs/reference_software.md")?;
     assert!(ref_doc.contains("FrankenTorch") && ref_doc.contains("libzed"));
     let libzed = discover_libzed_root()?;
+    let lz_src = libzed.join("src");
     let mut present_stems = FastHashSet::default();
     let mut compiler_leaks = 0_i64;
-    for entry in fs::read_dir(libzed.join("src"))? {
-        let p = entry?.path();
-        if p.is_file()
-            && p.extension().and_then(|e| e.to_str()) == Some("zed")
-            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-        {
-            present_stems.insert(stem.to_owned());
-            let body = fs::read_to_string(&p)?;
-            let mut interner = Interner::new();
-            let parsed = parse_module(FileId(0), &body, &mut interner);
-            assert!(
-                parsed.errors.is_empty(),
-                "libzed/src/{stem}.zed parse errors: {:?}",
-                parsed.errors
-            );
-            if body.lines().any(|l| {
-                let t = l.trim_start();
-                t.starts_with("import zed.compiler") || t.starts_with("import zed.backend")
-            }) {
-                compiler_leaks += 1;
+    let mut dirs = vec![lz_src.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let p = entry?.path();
+            if p.is_dir() {
+                dirs.push(p);
+                continue;
+            }
+            if p.is_file()
+                && p.extension().and_then(|e| e.to_str()) == Some("zed")
+                && let Ok(rel) = p.strip_prefix(&lz_src)
+                && let Some(stem) = rel
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .strip_suffix(".zed")
+            {
+                assert!(stem.contains('/'), "unexpected flat libzed/src/{stem}.zed");
+                present_stems.insert(stem.to_owned());
+                let body = fs::read_to_string(&p)?;
+                let mut interner = Interner::new();
+                let parsed = parse_module(FileId(0), &body, &mut interner);
+                assert!(
+                    parsed.errors.is_empty(),
+                    "libzed/src/{stem}.zed: {:?}",
+                    parsed.errors
+                );
+                if body.lines().any(|l| {
+                    let t = l.trim_start();
+                    t.starts_with("import zed.compiler") || t.starts_with("import zed.backend")
+                }) {
+                    compiler_leaks += 1;
+                }
             }
         }
     }
     let core_present = EXPECTED_CORE_MODS
-        .iter()
-        .filter(|&&m| present_stems.contains(m))
+        .split_whitespace()
+        .filter(|m| present_stems.contains(*m))
         .count() as i64;
     let pushdown_present = EXPECTED_PUSHDOWN_MODS
-        .iter()
-        .filter(|&&m| present_stems.contains(m))
+        .split_whitespace()
+        .filter(|m| present_stems.contains(*m))
         .count() as i64;
     assert_eq!(core_present, 14);
     assert_eq!(pushdown_present, 8);

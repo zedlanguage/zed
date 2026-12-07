@@ -23,14 +23,14 @@ use zed_hash::FastHashSet;
 type TestRes = Result<(), Box<dyn Error>>;
 
 const REQUIRED_PUSHDOWN_PACKAGES: [&str; 8] = [
-    "incremental",
-    "peg",
-    "fixpoint",
-    "egraph",
-    "tensor_ad",
-    "cache",
-    "diff_patch",
-    "json_rpc",
+    "algo/incremental",
+    "algo/peg",
+    "algo/fixpoint",
+    "algo/egraph",
+    "math/tensor_ad",
+    "sys/cache",
+    "algo/diff_patch",
+    "proto/json_rpc",
 ];
 
 const EXPECTED_COMPILER_MODULES: [&str; 17] = [
@@ -54,6 +54,23 @@ const EXPECTED_COMPILER_MODULES: [&str; 17] = [
 ];
 
 const EXPECTED_R8_BOOTSTRAP_MODULES: [&str; 14] = [
+    "core/brand",
+    "sys/cli",
+    "codec/base",
+    "text/diag",
+    "core/ds",
+    "sys/fs",
+    "algo/graph",
+    "core/hash",
+    "core/intern",
+    "text/log",
+    "math/num",
+    "sys/parallel",
+    "sys/proc",
+    "text/text",
+];
+
+const EXPECTED_R8_DEP_NAMES: [&str; 14] = [
     "brand", "cli", "codec", "diag", "ds", "fs", "graph", "hash", "intern", "log", "num",
     "parallel", "proc", "text",
 ];
@@ -84,19 +101,27 @@ fn discover_libzed_root() -> Result<PathBuf, Box<dyn Error>> {
     Err("libzed root not found: set ZED_LIBZED_DIR or place `libzed/` beside workspace".into())
 }
 
-fn list_zed_stems(dir: &Path) -> Result<Vec<String>, Box<dyn Error>> {
-    let mut stems = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_file()
-            && path.extension().and_then(|e| e.to_str()) == Some("zed")
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        {
-            stems.push(stem.to_owned());
+fn list_zed_rel_stems(root: &Path) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("zed")
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if let Some(stem) = rel_str.strip_suffix(".zed") {
+                    out.push(stem.to_owned());
+                }
+            }
         }
     }
-    stems.sort();
-    Ok(stems)
+    out.sort();
+    Ok(out)
 }
 
 fn parse_comma_usize(raw: &str) -> Result<usize, Box<dyn Error>> {
@@ -202,7 +227,7 @@ fn r9_extract_plan_covers_all_compiler_runtime_and_reference_software() -> TestR
     //    (forward-compatible with future additions such as `driver.zed`/`zedc.zed`)
     //    and reconcile Section 2 baseline audit arithmetic without locking live disk LOC
     //    (so `R8-02` and `R9-00/zedc-rebind` can freely modify/shrink `zed/compiler/*.zed`).
-    let on_disk_compiler = list_zed_stems(&root.join("zed/compiler"))?;
+    let on_disk_compiler = list_zed_rel_stems(&root.join("zed/compiler"))?;
     let on_disk_compiler_set: FastHashSet<&str> =
         on_disk_compiler.iter().map(String::as_str).collect();
     for &stem in &EXPECTED_COMPILER_MODULES {
@@ -322,17 +347,22 @@ fn r9_extract_plan_pushdown_packages_disjoint_pure_and_reconciled() -> TestRes {
     // 1. Verify all 14 R8-00 bootstrap core modules exist on disk (subset check,
     //    forward-compatible when `R9-00/libzed-pushdown` adds the 8 new packages to `libzed/src/`)
     //    and verify zero overlap against the fixed 14-module R8-00 core & `zed/prelude/*.zed`.
-    let r8_on_disk = list_zed_stems(&libzed.join("src"))?;
+    let r8_on_disk = list_zed_rel_stems(&libzed.join("src"))?;
     let r8_on_disk_set: FastHashSet<&str> = r8_on_disk.iter().map(String::as_str).collect();
+    assert!(
+        r8_on_disk.iter().all(|rel| rel.contains('/')),
+        "expected zero flat top-level libzed/src/*.zed modules, found {r8_on_disk:?}"
+    );
     for &core_mod in &EXPECTED_R8_BOOTSTRAP_MODULES {
         assert!(
             r8_on_disk_set.contains(core_mod),
             "R8-00 bootstrap core module `libzed/src/{core_mod}.zed` missing on disk"
         );
     }
-    let prelude_stems = list_zed_stems(&root.join("zed/prelude"))?;
+    let prelude_stems = list_zed_rel_stems(&root.join("zed/prelude"))?;
 
     let expected_r8_set: FastHashSet<&str> = EXPECTED_R8_BOOTSTRAP_MODULES.into_iter().collect();
+    let expected_dep_set: FastHashSet<&str> = EXPECTED_R8_DEP_NAMES.into_iter().collect();
     let prelude_set: FastHashSet<&str> = prelude_stems.iter().map(String::as_str).collect();
     let mut seen_r9 = FastHashSet::default();
     for pkg in REQUIRED_PUSHDOWN_PACKAGES {
@@ -341,9 +371,10 @@ fn r9_extract_plan_pushdown_packages_disjoint_pure_and_reconciled() -> TestRes {
             !expected_r8_set.contains(pkg),
             "R9-00 package `{pkg}` overlaps existing R8-00 module `libzed/src/{pkg}.zed`"
         );
+        let leaf = pkg.rsplit('/').next().unwrap_or(pkg);
         assert!(
-            !prelude_set.contains(pkg),
-            "R9-00 package `{pkg}` overlaps embedded `zed/prelude/{pkg}.zed`"
+            !prelude_set.contains(leaf),
+            "R9-00 package `{pkg}` overlaps embedded `zed/prelude/{leaf}.zed`"
         );
         let full_path = format!("libzed/src/{pkg}.zed");
         assert!(
@@ -376,7 +407,7 @@ fn r9_extract_plan_pushdown_packages_disjoint_pure_and_reconciled() -> TestRes {
         );
         for dep in deps.split(',').map(str::trim) {
             assert!(
-                expected_r8_set.contains(dep),
+                expected_dep_set.contains(dep),
                 "package `{pkg_path}` dependency `{dep}` is not in R8-00 bootstrap core"
             );
         }
@@ -429,9 +460,9 @@ fn r9_extract_plan_public_hygiene_and_manifest_integrity() -> TestRes {
 
     // Confirm `bootstrap_manifest.md` and `zed.manifest` remain clean and unmodified.
     let manifest = fs::read_to_string(libzed.join("zed.manifest"))?;
-    assert!(
-        manifest.contains("grants = \"src.fs: fs; src.proc: proc, env; src.log: stdio, clock;\"")
-    );
+    assert!(manifest.contains(
+        "grants = \"src.sys.fs: fs; src.sys.proc: proc, env; src.text.log: stdio, clock;\""
+    ));
     let bootstrap = fs::read_to_string(libzed.join("docs/bootstrap_manifest.md"))?;
     assert!(bootstrap.contains("R8-00/libzed-audit"));
     if let Some(hit) = find_hygiene_violation(&bootstrap) {

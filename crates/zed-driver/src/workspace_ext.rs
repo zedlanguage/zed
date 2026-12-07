@@ -22,8 +22,9 @@ use crate::workspace_loader::{LoadedUnit, LoadedWorkspace};
 /// Logical package prefix identifying the external standard library package.
 pub const LIBZED_PKG_NAME: &str = "libzed";
 
-/// Canonicalizes an import segment path so `libzed.<mod>` and internal
-/// `src.<mod>` imports inside `libzed` converge on `libzed.src.<mod>`.
+/// Canonicalizes an import segment path so `libzed.<domain>.<mod>` and internal
+/// `src.<domain>.<mod>` imports inside `libzed` converge on
+/// `libzed.src.<domain>.<mod>`.
 #[must_use]
 pub(crate) fn canonicalize_import_segs(
     cur_unit_path: &[String],
@@ -118,7 +119,7 @@ pub(crate) fn resolve_dep_unit_file_with_env(
         return None;
     }
     let (base_root, rel_segs) = if dep_segs[0] == LIBZED_PKG_NAME {
-        if dep_segs.len() < 2 {
+        if dep_segs.len() < 4 || dep_segs[1] != "src" {
             return None;
         }
         (
@@ -136,13 +137,18 @@ pub(crate) fn resolve_dep_unit_file_with_env(
 #[must_use]
 pub(crate) fn expected_dep_display(package_root: &Path, dep_segs: &[String]) -> String {
     if dep_segs.first().map(String::as_str) == Some(LIBZED_PKG_NAME) && dep_segs.len() >= 2 {
-        let root = match discover_libzed_root(package_root) {
-            Some(r) => r,
-            None => PathBuf::from(LIBZED_PKG_NAME),
-        };
-        return resolve_unit_file(&root, &dep_segs[1..])
+        let root =
+            discover_libzed_root(package_root).unwrap_or_else(|| PathBuf::from(LIBZED_PKG_NAME));
+        let path = resolve_unit_file(&root, &dep_segs[1..])
             .display()
             .to_string();
+        if dep_segs.len() == 3 && dep_segs[1] == "src" {
+            return format!(
+                "{path}; flat `libzed.{}` paths are unsupported, use domain-qualified `libzed.<domain>.<mod>`",
+                dep_segs[2]
+            );
+        }
+        return path;
     }
     resolve_unit_file(package_root, dep_segs)
         .display()
@@ -150,7 +156,7 @@ pub(crate) fn expected_dep_display(package_root: &Path, dep_segs: &[String]) -> 
 }
 
 /// Prefixes grant target paths inside an external package manifest with `dep_key`
-/// so manifest rules like `src.fs: fs` align with loaded unit paths `libzed.src.fs`.
+/// so manifest rules like `src.sys.fs: fs` align with `libzed.src.sys.fs`.
 #[must_use]
 pub(crate) fn prefix_external_manifest(
     dep_key: &str,

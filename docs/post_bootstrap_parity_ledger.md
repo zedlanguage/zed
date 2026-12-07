@@ -26,14 +26,14 @@ Pure-Zed codebase footprint at `9cd3ca082`:
 | `zed-benchkit` | 6 | 2152 | 0 | 0 | 0 | 6 | Host-only Linux perf_event_open PMU scaling harness |
 | `zed-check` | 581 | 215815 | 513 | 63 | 5 | 0 | `zed/compiler/check.zed`, `zed/bootstrap_full/compiler/{check_r6_backpatch,idempotent,theories_store}.zed` |
 | `zed-codegen` | 188 | 67156 | 188 | 0 | 0 | 0 | `zed/compiler/clif_shim.zed`, `zed/backend/{native_x64,native_arm64}.zed` |
-| `zed-diag` | 15 | 4055 | 15 | 0 | 0 | 0 | `zed/compiler/diag.zed`, `libzed/src/diag.zed` |
+| `zed-diag` | 15 | 4055 | 15 | 0 | 0 | 0 | `zed/compiler/diag.zed`, `libzed/src/text/diag.zed` |
 | `zed-domains` | 67 | 20560 | 67 | 0 | 0 | 0 | `zed/compiler/domains.zed` |
 | `zed-driver` | 117 | 47097 | 79 | 10 | 28 | 0 | `zed/compiler/driver.zed`, `zed/bootstrap_full/compiler/{live_eval,live_patch,rpc_split}.zed`, `zed/bootstrap_full/fixpoint_full.zed` |
-| `zed-ds` | 10 | 2387 | 10 | 0 | 0 | 0 | `zed/compiler/ds.zed`, `libzed/src/ds.zed` |
-| `zed-hash` | 7 | 1114 | 7 | 0 | 0 | 0 | `zed/compiler/hash.zed`, `libzed/src/hash.zed` |
-| `zed-intern` | 12 | 3398 | 12 | 0 | 0 | 0 | `zed/compiler/intern.zed`, `libzed/src/intern.zed` |
+| `zed-ds` | 10 | 2387 | 10 | 0 | 0 | 0 | `zed/compiler/ds.zed`, `libzed/src/core/ds.zed` |
+| `zed-hash` | 7 | 1114 | 7 | 0 | 0 | 0 | `zed/compiler/hash.zed`, `libzed/src/core/hash.zed` |
+| `zed-intern` | 12 | 3398 | 12 | 0 | 0 | 0 | `zed/compiler/intern.zed`, `libzed/src/core/intern.zed` |
 | `zed-kernel` | 56 | 20239 | 56 | 0 | 0 | 0 | `zed/compiler/kernel.zed` |
-| `zed-num` | 11 | 3255 | 11 | 0 | 0 | 0 | `zed/compiler/num.zed`, `libzed/src/num.zed` |
+| `zed-num` | 11 | 3255 | 11 | 0 | 0 | 0 | `zed/compiler/num.zed`, `libzed/src/math/num.zed` |
 | `zed-opt` | 184 | 61691 | 180 | 4 | 0 | 0 | `zed/compiler/opt.zed`, `zed/bootstrap_full/compiler/hoist.zed` |
 | `zed-resolve` | 33 | 13626 | 33 | 0 | 0 | 0 | `zed/compiler/resolve.zed` |
 | `zed-rt` | 306 | 104202 | 240 | 28 | 38 | 0 | `zed/rt/libzed.zed`, `zed/bootstrap_full/rt/{reactive_dag,retained_port,resource,codec_text_tsv,codec_archive,vfs,persist_store}.zed` |
@@ -131,7 +131,7 @@ These `84` Rust files landed in `7fc1e943a` (`R7-03b/{user-grammar,persist-store
 2. **`R9-03/port-codecs-vfs-parity`:**
    - `crates/zed-rt/src/codec_text.rs` + `crates/zed-rt/src/codec_text/tsv.rs` (`R9-02c/data-formats` -> `zed/bootstrap_full/rt/codec_text_tsv.zed`): 3-mode Postel TSV codec and prelude alignment;
    - `crates/zed-rt/src/codec_archive.rs` + `codec_archive/*` (`R9-02c/archive-codecs` -> `zed/bootstrap_full/rt/codec_archive.zed` + `libzed/src/codec/`): `gzip`/DEFLATE, `bzip2`, `xz`/LZMA2, `tar`/`.tar.*`, `zip`, `rar` v4/v5, anti-zip-bomb & anti-traversal guards;
-   - `crates/zed-rt/src/vfs.rs` + `vfs/*` (`R9-02c/vfs-core` -> `zed/bootstrap_full/rt/vfs.zed` + `libzed/src/vfs.zed`): zero-copy nested stored-blob `VfsSlice`, transient memory cache, `TempDirCap` spill with `open_fds == 0` / `live_spill_files == 0` Perceus unlink, and `NestedInflationAllowance`.
+   - `crates/zed-rt/src/vfs.rs` + `vfs/*` (`R9-02c/vfs-core` -> `zed/bootstrap_full/rt/vfs.zed` + `libzed/src/vfs/core.zed`): zero-copy nested stored-blob `VfsSlice`, transient memory cache, `TempDirCap` spill with `open_fds == 0` / `live_spill_files == 0` Perceus unlink, and `NestedInflationAllowance`.
 
 ### 2.5 `HOST_ONLY_INFRA` Justification (Strictly Minimized — `3 / 22` Crates, `26` Files)
 
@@ -962,21 +962,21 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-codegen` | `crates/zed-codegen/src/tree_shake_cg.rs` | 328 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed | `R7-R1-W2/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/trmc_validate.rs` | 362 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/trmc_validate/flow.rs` | 347 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
-| `zed-diag` | `crates/zed-diag/src/diag_catalog.rs` | 148 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/diag.zed | `R8-01/sealed` |
-| `zed-diag` | `crates/zed-diag/src/diag_catalog_part1.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/diag.zed | `R8-01/sealed` |
-| `zed-diag` | `crates/zed-diag/src/diag_catalog_part2.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/diag.zed | `R8-01/sealed` |
-| `zed-diag` | `crates/zed-diag/src/fix_plan.rs` | 176 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/diag.zed | `R8-01/sealed` |
-| `zed-diag` | `crates/zed-diag/src/lib.rs` | 40 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/diag.zed | `R8-01/sealed` |
-| `zed-diag` | `crates/zed-diag/src/model.rs` | 413 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/diag.zed | `R8-01/sealed` |
-| `zed-diag` | `crates/zed-diag/src/render_events.rs` | 161 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/diag.zed | `R8-01/sealed` |
-| `zed-diag` | `crates/zed-diag/src/render_json.rs` | 176 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/diag.zed | `R8-01/sealed` |
-| `zed-diag` | `crates/zed-diag/src/render_sections.rs` | 190 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/diag.zed | `R8-01/sealed` |
-| `zed-diag` | `crates/zed-diag/src/render_text.rs` | 407 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/diag.zed | `R8-01/sealed` |
-| `zed-diag` | `crates/zed-diag/src/repair.rs` | 295 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/diag.zed | `R8-01/sealed` |
-| `zed-diag` | `crates/zed-diag/src/sanitize.rs` | 208 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/diag.zed | `R8-01/sealed` |
-| `zed-diag` | `crates/zed-diag/src/target_blocker.rs` | 164 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/diag.zed | `R8-01/sealed` |
-| `zed-diag` | `crates/zed-diag/src/tests.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/diag.zed | `R8-01/sealed` |
-| `zed-diag` | `crates/zed-diag/src/unicode_width.rs` | 189 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/diag.zed | `R8-01/sealed` |
+| `zed-diag` | `crates/zed-diag/src/diag_catalog.rs` | 148 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/text/diag.zed | `R8-01/sealed` |
+| `zed-diag` | `crates/zed-diag/src/diag_catalog_part1.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/text/diag.zed | `R8-01/sealed` |
+| `zed-diag` | `crates/zed-diag/src/diag_catalog_part2.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/text/diag.zed | `R8-01/sealed` |
+| `zed-diag` | `crates/zed-diag/src/fix_plan.rs` | 176 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/text/diag.zed | `R8-01/sealed` |
+| `zed-diag` | `crates/zed-diag/src/lib.rs` | 40 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/text/diag.zed | `R8-01/sealed` |
+| `zed-diag` | `crates/zed-diag/src/model.rs` | 413 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/text/diag.zed | `R8-01/sealed` |
+| `zed-diag` | `crates/zed-diag/src/render_events.rs` | 161 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/text/diag.zed | `R8-01/sealed` |
+| `zed-diag` | `crates/zed-diag/src/render_json.rs` | 176 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/text/diag.zed | `R8-01/sealed` |
+| `zed-diag` | `crates/zed-diag/src/render_sections.rs` | 190 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/text/diag.zed | `R8-01/sealed` |
+| `zed-diag` | `crates/zed-diag/src/render_text.rs` | 407 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/text/diag.zed | `R8-01/sealed` |
+| `zed-diag` | `crates/zed-diag/src/repair.rs` | 295 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/text/diag.zed | `R8-01/sealed` |
+| `zed-diag` | `crates/zed-diag/src/sanitize.rs` | 208 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/text/diag.zed | `R8-01/sealed` |
+| `zed-diag` | `crates/zed-diag/src/target_blocker.rs` | 164 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/text/diag.zed | `R8-01/sealed` |
+| `zed-diag` | `crates/zed-diag/src/tests.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/text/diag.zed | `R8-01/sealed` |
+| `zed-diag` | `crates/zed-diag/src/unicode_width.rs` | 189 | `PARITY_COMPLETE_R8_01` | zed/compiler/diag.zed + libzed/src/text/diag.zed | `R8-01/sealed` |
 | `zed-domains` | `crates/zed-domains/src/acyclic_lin.rs` | 305 | `PARITY_COMPLETE_R8_01` | zed/compiler/domains.zed | `R8-01/sealed` |
 | `zed-domains` | `crates/zed-domains/src/acyclic_lin_tree.rs` | 399 | `PARITY_COMPLETE_R8_01` | zed/compiler/domains.zed | `R8-01/sealed` |
 | `zed-domains` | `crates/zed-domains/src/bound.rs` | 128 | `PARITY_COMPLETE_R8_01` | zed/compiler/domains.zed | `R8-01/sealed` |
@@ -1161,35 +1161,35 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-driver` | `crates/zed-driver/src/workspace_ext_tests.rs` | 370 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
 | `zed-driver` | `crates/zed-driver/src/workspace_fs.rs` | 376 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/workspace_loader.rs` | 484 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
-| `zed-ds` | `crates/zed-ds/src/arena.rs` | 330 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/ds.zed | `R8-01/sealed` |
-| `zed-ds` | `crates/zed-ds/src/bitset.rs` | 190 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/ds.zed | `R8-01/sealed` |
-| `zed-ds` | `crates/zed-ds/src/dom.rs` | 475 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/ds.zed | `R8-01/sealed` |
-| `zed-ds` | `crates/zed-ds/src/graph.rs` | 353 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/ds.zed | `R8-01/sealed` |
-| `zed-ds` | `crates/zed-ds/src/id.rs` | 67 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/ds.zed | `R8-01/sealed` |
-| `zed-ds` | `crates/zed-ds/src/lib.rs` | 63 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/ds.zed | `R8-01/sealed` |
-| `zed-ds` | `crates/zed-ds/src/radix.rs` | 104 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/ds.zed | `R8-01/sealed` |
-| `zed-ds` | `crates/zed-ds/src/scc.rs` | 120 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/ds.zed | `R8-01/sealed` |
-| `zed-ds` | `crates/zed-ds/src/union_find.rs` | 219 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/ds.zed | `R8-01/sealed` |
-| `zed-ds` | `crates/zed-ds/src/wto.rs` | 466 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/ds.zed | `R8-01/sealed` |
-| `zed-hash` | `crates/zed-hash/src/det.rs` | 328 | `PARITY_COMPLETE_R8_01` | zed/compiler/hash.zed + libzed/src/hash.zed | `R8-01/sealed` |
-| `zed-hash` | `crates/zed-hash/src/digest.rs` | 191 | `PARITY_COMPLETE_R8_01` | zed/compiler/hash.zed + libzed/src/hash.zed | `R8-01/sealed` |
-| `zed-hash` | `crates/zed-hash/src/domain.rs` | 91 | `PARITY_COMPLETE_R8_01` | zed/compiler/hash.zed + libzed/src/hash.zed | `R8-01/sealed` |
-| `zed-hash` | `crates/zed-hash/src/error.rs` | 40 | `PARITY_COMPLETE_R8_01` | zed/compiler/hash.zed + libzed/src/hash.zed | `R8-01/sealed` |
-| `zed-hash` | `crates/zed-hash/src/hasher.rs` | 355 | `PARITY_COMPLETE_R8_01` | zed/compiler/hash.zed + libzed/src/hash.zed | `R8-01/sealed` |
-| `zed-hash` | `crates/zed-hash/src/lib.rs` | 32 | `PARITY_COMPLETE_R8_01` | zed/compiler/hash.zed + libzed/src/hash.zed | `R8-01/sealed` |
-| `zed-hash` | `crates/zed-hash/src/util.rs` | 77 | `PARITY_COMPLETE_R8_01` | zed/compiler/hash.zed + libzed/src/hash.zed | `R8-01/sealed` |
-| `zed-intern` | `crates/zed-intern/src/error.rs` | 36 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/intern.zed | `R8-01/sealed` |
-| `zed-intern` | `crates/zed-intern/src/interner.rs` | 362 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/intern.zed | `R8-01/sealed` |
-| `zed-intern` | `crates/zed-intern/src/lib.rs` | 27 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/intern.zed | `R8-01/sealed` |
-| `zed-intern` | `crates/zed-intern/src/rolling.rs` | 341 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/intern.zed | `R8-01/sealed` |
-| `zed-intern` | `crates/zed-intern/src/spelling/buckets.rs` | 467 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/intern.zed | `R8-01/sealed` |
-| `zed-intern` | `crates/zed-intern/src/spelling/mod.rs` | 301 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/intern.zed | `R8-01/sealed` |
-| `zed-intern` | `crates/zed-intern/src/spelling/query.rs` | 301 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/intern.zed | `R8-01/sealed` |
-| `zed-intern` | `crates/zed-intern/src/spelling/rank.rs` | 236 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/intern.zed | `R8-01/sealed` |
-| `zed-intern` | `crates/zed-intern/src/spelling/scope.rs` | 131 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/intern.zed | `R8-01/sealed` |
-| `zed-intern` | `crates/zed-intern/src/spelling/tests.rs` | 417 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/intern.zed | `R8-01/sealed` |
-| `zed-intern` | `crates/zed-intern/src/sym_map.rs` | 404 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/intern.zed | `R8-01/sealed` |
-| `zed-intern` | `crates/zed-intern/src/sym_set.rs` | 375 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/intern.zed | `R8-01/sealed` |
+| `zed-ds` | `crates/zed-ds/src/arena.rs` | 330 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/core/ds.zed | `R8-01/sealed` |
+| `zed-ds` | `crates/zed-ds/src/bitset.rs` | 190 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/core/ds.zed | `R8-01/sealed` |
+| `zed-ds` | `crates/zed-ds/src/dom.rs` | 475 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/core/ds.zed | `R8-01/sealed` |
+| `zed-ds` | `crates/zed-ds/src/graph.rs` | 353 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/core/ds.zed | `R8-01/sealed` |
+| `zed-ds` | `crates/zed-ds/src/id.rs` | 67 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/core/ds.zed | `R8-01/sealed` |
+| `zed-ds` | `crates/zed-ds/src/lib.rs` | 63 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/core/ds.zed | `R8-01/sealed` |
+| `zed-ds` | `crates/zed-ds/src/radix.rs` | 104 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/core/ds.zed | `R8-01/sealed` |
+| `zed-ds` | `crates/zed-ds/src/scc.rs` | 120 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/core/ds.zed | `R8-01/sealed` |
+| `zed-ds` | `crates/zed-ds/src/union_find.rs` | 219 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/core/ds.zed | `R8-01/sealed` |
+| `zed-ds` | `crates/zed-ds/src/wto.rs` | 466 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/core/ds.zed | `R8-01/sealed` |
+| `zed-hash` | `crates/zed-hash/src/det.rs` | 328 | `PARITY_COMPLETE_R8_01` | zed/compiler/hash.zed + libzed/src/core/hash.zed | `R8-01/sealed` |
+| `zed-hash` | `crates/zed-hash/src/digest.rs` | 191 | `PARITY_COMPLETE_R8_01` | zed/compiler/hash.zed + libzed/src/core/hash.zed | `R8-01/sealed` |
+| `zed-hash` | `crates/zed-hash/src/domain.rs` | 91 | `PARITY_COMPLETE_R8_01` | zed/compiler/hash.zed + libzed/src/core/hash.zed | `R8-01/sealed` |
+| `zed-hash` | `crates/zed-hash/src/error.rs` | 40 | `PARITY_COMPLETE_R8_01` | zed/compiler/hash.zed + libzed/src/core/hash.zed | `R8-01/sealed` |
+| `zed-hash` | `crates/zed-hash/src/hasher.rs` | 355 | `PARITY_COMPLETE_R8_01` | zed/compiler/hash.zed + libzed/src/core/hash.zed | `R8-01/sealed` |
+| `zed-hash` | `crates/zed-hash/src/lib.rs` | 32 | `PARITY_COMPLETE_R8_01` | zed/compiler/hash.zed + libzed/src/core/hash.zed | `R8-01/sealed` |
+| `zed-hash` | `crates/zed-hash/src/util.rs` | 77 | `PARITY_COMPLETE_R8_01` | zed/compiler/hash.zed + libzed/src/core/hash.zed | `R8-01/sealed` |
+| `zed-intern` | `crates/zed-intern/src/error.rs` | 36 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/core/intern.zed | `R8-01/sealed` |
+| `zed-intern` | `crates/zed-intern/src/interner.rs` | 362 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/core/intern.zed | `R8-01/sealed` |
+| `zed-intern` | `crates/zed-intern/src/lib.rs` | 27 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/core/intern.zed | `R8-01/sealed` |
+| `zed-intern` | `crates/zed-intern/src/rolling.rs` | 341 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/core/intern.zed | `R8-01/sealed` |
+| `zed-intern` | `crates/zed-intern/src/spelling/buckets.rs` | 467 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/core/intern.zed | `R8-01/sealed` |
+| `zed-intern` | `crates/zed-intern/src/spelling/mod.rs` | 301 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/core/intern.zed | `R8-01/sealed` |
+| `zed-intern` | `crates/zed-intern/src/spelling/query.rs` | 301 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/core/intern.zed | `R8-01/sealed` |
+| `zed-intern` | `crates/zed-intern/src/spelling/rank.rs` | 236 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/core/intern.zed | `R8-01/sealed` |
+| `zed-intern` | `crates/zed-intern/src/spelling/scope.rs` | 131 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/core/intern.zed | `R8-01/sealed` |
+| `zed-intern` | `crates/zed-intern/src/spelling/tests.rs` | 417 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/core/intern.zed | `R8-01/sealed` |
+| `zed-intern` | `crates/zed-intern/src/sym_map.rs` | 404 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/core/intern.zed | `R8-01/sealed` |
+| `zed-intern` | `crates/zed-intern/src/sym_set.rs` | 375 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/core/intern.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/analysis.rs` | 376 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/analysis_ports.rs` | 157 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/coll_prims.rs` | 314 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
@@ -1246,201 +1246,201 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-kernel` | `crates/zed-kernel/src/value_ord.rs` | 322 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/value_ord_traits.rs` | 316 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/value_traits.rs` | 362 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
-| `zed-num` | `crates/zed-num/src/arith.rs` | 282 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/num.zed | `R8-01/sealed` |
-| `zed-num` | `crates/zed-num/src/float.rs` | 343 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/num.zed | `R8-01/sealed` |
-| `zed-num` | `crates/zed-num/src/float/pow.rs` | 259 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/num.zed | `R8-01/sealed` |
-| `zed-num` | `crates/zed-num/src/float16.rs` | 464 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/num.zed | `R8-01/sealed` |
-| `zed-num` | `crates/zed-num/src/int.rs` | 480 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/num.zed | `R8-01/sealed` |
-| `zed-num` | `crates/zed-num/src/int/convert.rs` | 258 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/num.zed | `R8-01/sealed` |
-| `zed-num` | `crates/zed-num/src/lib.rs` | 66 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/num.zed | `R8-01/sealed` |
-| `zed-num` | `crates/zed-num/src/radix.rs` | 93 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/num.zed | `R8-01/sealed` |
-| `zed-num` | `crates/zed-num/src/rat.rs` | 420 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/num.zed | `R8-01/sealed` |
-| `zed-num` | `crates/zed-num/src/rat/float_conv.rs` | 433 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/num.zed | `R8-01/sealed` |
-| `zed-num` | `crates/zed-num/src/rat/sort.rs` | 157 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/num.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/ad_opt.rs` | 394 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/ad_opt/cleanup.rs` | 403 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/ad_opt/rebuild.rs` | 483 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/ad_opt/rebuild_par.rs` | 181 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/ad_opt/revolve.rs` | 385 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/bilinear_lower.rs` | 38 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/bilinear_lower/lower.rs` | 344 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
+| `zed-num` | `crates/zed-num/src/arith.rs` | 282 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/math/num.zed | `R8-01/sealed` |
+| `zed-num` | `crates/zed-num/src/float.rs` | 343 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/math/num.zed | `R8-01/sealed` |
+| `zed-num` | `crates/zed-num/src/float/pow.rs` | 259 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/math/num.zed | `R8-01/sealed` |
+| `zed-num` | `crates/zed-num/src/float16.rs` | 464 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/math/num.zed | `R8-01/sealed` |
+| `zed-num` | `crates/zed-num/src/int.rs` | 480 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/math/num.zed | `R8-01/sealed` |
+| `zed-num` | `crates/zed-num/src/int/convert.rs` | 258 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/math/num.zed | `R8-01/sealed` |
+| `zed-num` | `crates/zed-num/src/lib.rs` | 66 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/math/num.zed | `R8-01/sealed` |
+| `zed-num` | `crates/zed-num/src/radix.rs` | 93 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/math/num.zed | `R8-01/sealed` |
+| `zed-num` | `crates/zed-num/src/rat.rs` | 420 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/math/num.zed | `R8-01/sealed` |
+| `zed-num` | `crates/zed-num/src/rat/float_conv.rs` | 433 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/math/num.zed | `R8-01/sealed` |
+| `zed-num` | `crates/zed-num/src/rat/sort.rs` | 157 | `PARITY_COMPLETE_R8_01` | zed/compiler/num.zed + libzed/src/math/num.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/ad_opt.rs` | 394 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/ad_opt/cleanup.rs` | 403 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/ad_opt/rebuild.rs` | 483 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/ad_opt/rebuild_par.rs` | 181 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/ad_opt/revolve.rs` | 385 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/bilinear_lower.rs` | 38 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/bilinear_lower/lower.rs` | 344 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/bilinear_lower/strassen_rec.rs` | 208 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed | `R7-R1-W2/sealed` |
-| `zed-opt` | `crates/zed-opt/src/bilinear_lower/templates.rs` | 387 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/bilinear_lower/types.rs` | 341 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/converge.rs` | 145 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/converge/analyze.rs` | 377 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/converge/analyze_indexed.rs` | 436 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/converge/analyze_lens.rs` | 249 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/converge/analyze_loop.rs` | 428 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/converge/analyze_loop_break.rs` | 254 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/converge/analyze_parent.rs` | 352 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/converge/analyze_safety.rs` | 351 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/converge/analyze_tail.rs` | 175 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/converge/cert.rs` | 326 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/converge/emit.rs` | 433 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph.rs` | 81 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/acyclicity.rs` | 375 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/analysis.rs` | 189 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/cert.rs` | 167 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/cert/convert.rs` | 464 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/cert/emit.rs` | 418 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/cert/emit_extracted.rs` | 307 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/cert/emit_steps.rs` | 374 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/cert/lca.rs` | 260 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/cert/witness.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/cert/witness_ac.rs` | 394 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/cert/witness_fold.rs` | 273 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/core.rs` | 457 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/ematch.rs` | 365 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/ematch_vm.rs` | 362 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/extract.rs` | 29 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/extract/dag.rs` | 276 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/extract/knuth.rs` | 388 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/extract/model.rs` | 422 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/fold.rs` | 476 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/hash.rs` | 409 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/node.rs` | 455 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/pat.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/proof.rs` | 202 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/rebuild.rs` | 344 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/rules.rs` | 172 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/rules_catalog.rs` | 383 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/scheduler.rs` | 488 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/zir_bridge.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/zir_bridge/emit.rs` | 297 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fold_plan.rs` | 452 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fold_plan_exact.rs` | 247 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fold_plan_exec.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fold_plan_f32.rs` | 183 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fold_plan_zir.rs` | 293 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fold_plan_zir_map.rs` | 181 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse.rs` | 366 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/analyze.rs` | 442 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/analyze_high.rs` | 186 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/analyze_loop.rs` | 423 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/analyze_roles.rs` | 483 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/emit_common.rs` | 426 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/emit_horizontal.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/emit_stages.rs` | 420 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/emit_stages_ext.rs` | 306 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/emit_terminal.rs` | 291 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/emit_vertical.rs` | 448 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/emit_vertical_high.rs` | 345 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/guards.rs` | 474 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/prune.rs` | 278 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/types.rs` | 232 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/bilinear_lower/templates.rs` | 387 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/bilinear_lower/types.rs` | 341 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/converge.rs` | 145 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/converge/analyze.rs` | 377 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/converge/analyze_indexed.rs` | 436 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/converge/analyze_lens.rs` | 249 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/converge/analyze_loop.rs` | 428 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/converge/analyze_loop_break.rs` | 254 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/converge/analyze_parent.rs` | 352 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/converge/analyze_safety.rs` | 351 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/converge/analyze_tail.rs` | 175 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/converge/cert.rs` | 326 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/converge/emit.rs` | 433 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph.rs` | 81 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/acyclicity.rs` | 375 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/analysis.rs` | 189 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/cert.rs` | 167 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/cert/convert.rs` | 464 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/cert/emit.rs` | 418 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/cert/emit_extracted.rs` | 307 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/cert/emit_steps.rs` | 374 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/cert/lca.rs` | 260 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/cert/witness.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/cert/witness_ac.rs` | 394 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/cert/witness_fold.rs` | 273 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/core.rs` | 457 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/ematch.rs` | 365 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/ematch_vm.rs` | 362 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/extract.rs` | 29 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/extract/dag.rs` | 276 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/extract/knuth.rs` | 388 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/extract/model.rs` | 422 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/fold.rs` | 476 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/hash.rs` | 409 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/node.rs` | 455 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/pat.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/proof.rs` | 202 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/rebuild.rs` | 344 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/rules.rs` | 172 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/rules_catalog.rs` | 383 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/scheduler.rs` | 488 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/zir_bridge.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/zir_bridge/emit.rs` | 297 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fold_plan.rs` | 452 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fold_plan_exact.rs` | 247 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fold_plan_exec.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fold_plan_f32.rs` | 183 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fold_plan_zir.rs` | 293 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fold_plan_zir_map.rs` | 181 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse.rs` | 366 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/analyze.rs` | 442 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/analyze_high.rs` | 186 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/analyze_loop.rs` | 423 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/analyze_roles.rs` | 483 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/emit_common.rs` | 426 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/emit_horizontal.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/emit_stages.rs` | 420 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/emit_stages_ext.rs` | 306 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/emit_terminal.rs` | 291 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/emit_vertical.rs` | 448 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/emit_vertical_high.rs` | 345 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/guards.rs` | 474 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/prune.rs` | 278 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/types.rs` | 232 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/hoist.rs` | 24 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/hoist.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-opt` | `crates/zed-opt/src/hoist/model.rs` | 143 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/hoist.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-opt` | `crates/zed-opt/src/hoist/pass.rs` | 374 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/hoist.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-opt` | `crates/zed-opt/src/hoist/region.rs` | 269 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/hoist.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-opt` | `crates/zed-opt/src/laws.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/clone.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/compact.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/compact_plans.rs` | 165 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_a1.rs` | 461 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_a2.rs` | 474 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_a3.rs` | 179 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_b1.rs` | 456 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_b1_scan.rs` | 288 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_b2.rs` | 490 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_c1.rs` | 425 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_c1b.rs` | 443 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_c2.rs` | 453 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_d1.rs` | 478 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_d1b.rs` | 203 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_d2.rs` | 284 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_d2_port.rs` | 280 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_d3.rs` | 316 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_d3_group.rs` | 263 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_d4.rs` | 459 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_d4b.rs` | 137 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/guards.rs` | 274 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/index.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/linear.rs` | 402 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/purity_cache.rs` | 468 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/lib.rs` | 389 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/newton_fix.rs` | 37 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/newton_fix/poly.rs` | 341 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/newton_fix/semiring.rs` | 381 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/newton_fix/solver.rs` | 469 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/clone.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/compact.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/compact_plans.rs` | 165 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_a1.rs` | 461 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_a2.rs` | 474 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_a3.rs` | 179 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_b1.rs` | 456 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_b1_scan.rs` | 288 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_b2.rs` | 490 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_c1.rs` | 425 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_c1b.rs` | 443 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_c2.rs` | 453 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_d1.rs` | 478 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_d1b.rs` | 203 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_d2.rs` | 284 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_d2_port.rs` | 280 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_d3.rs` | 316 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_d3_group.rs` | 263 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_d4.rs` | 459 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_d4b.rs` | 137 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/guards.rs` | 274 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/index.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/linear.rs` | 402 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/purity_cache.rs` | 468 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/lib.rs` | 389 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/newton_fix.rs` | 37 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/newton_fix/poly.rs` | 341 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/newton_fix/semiring.rs` | 381 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/newton_fix/solver.rs` | 469 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/newton_fix/tropical_exact.rs` | 321 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed | `R7-R1-W2/sealed` |
-| `zed-opt` | `crates/zed-opt/src/par_fork_plan.rs` | 411 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/par_fork_plan/dag_coarsen.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/par_fork_plan/quantum.rs` | 425 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/par_fork_plan/spec_admit.rs` | 402 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/placement.rs` | 24 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/placement/metrics.rs` | 237 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/placement/model.rs` | 491 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/placement/solver.rs` | 408 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/par_fork_plan.rs` | 411 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/par_fork_plan/dag_coarsen.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/par_fork_plan/quantum.rs` | 425 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/par_fork_plan/spec_admit.rs` | 402 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/placement.rs` | 24 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/placement/metrics.rs` | 237 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/placement/model.rs` | 491 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/placement/solver.rs` | 408 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/placement/taint.rs` | 279 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed | `R7-R1-W2/sealed` |
-| `zed-opt` | `crates/zed-opt/src/placement/verify.rs` | 284 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/proof_catalog.rs` | 30 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/proof_catalog/catalog.rs` | 417 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/proof_catalog/ddg_unlock.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/proof_catalog/ddg_unlock_types.rs` | 153 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/proof_catalog/niche.rs` | 132 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/proof_catalog/types.rs` | 182 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/r3_cov_opt2_tests.rs` | 470 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/r3_cov_opt3_tests.rs` | 364 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/r3_cov_opt4_tests.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/r3_cov_opt5_tests.rs` | 373 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/r3_cov_opt_tests.rs` | 406 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rec_fuse.rs` | 424 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rec_fuse_analyze.rs` | 417 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rec_fuse_analyze_effects.rs` | 481 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rec_fuse_analyze_rec.rs` | 396 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rec_fuse_analyze_reindex.rs` | 212 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rec_fuse_analyze_stream.rs` | 415 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rec_fuse_batch.rs` | 389 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rec_fuse_builder.rs` | 282 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rec_fuse_eval.rs` | 434 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rec_fuse_lower.rs` | 384 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rec_fuse_lower_dispatch.rs` | 223 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rec_fuse_lower_emit.rs` | 212 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rec_fuse_lower_stream.rs` | 199 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rec_fuse_lower_trmc.rs` | 375 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/reuse.rs` | 322 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/reuse_parity.rs` | 219 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rpc_cut.rs` | 22 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rpc_cut/model.rs` | 356 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rpc_cut/solver.rs` | 490 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/rpc_cut/zir_bridge.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/strategy.rs` | 44 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/strategy/catalog.rs` | 329 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/strategy/catalog_core.rs` | 326 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/strategy/catalog_loop.rs` | 331 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/strategy/complexity_floor.rs` | 317 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/strategy/opt_plan.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/strategy/opt_plan_data.rs` | 357 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/strategy/policy.rs` | 232 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/strategy/types.rs` | 369 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/strategy/validate.rs` | 322 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/stream_fuse.rs` | 168 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/stream_fuse_cert.rs` | 52 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/stream_fuse_cse.rs` | 184 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/stream_fuse_eval.rs` | 488 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/stream_fuse_eval_ops.rs` | 488 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/stream_fuse_lower.rs` | 449 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic.rs` | 383 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/arena.rs` | 412 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/arena_ops.rs` | 225 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/assumptions.rs` | 195 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/bool_anf.rs` | 316 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/bool_nf.rs` | 395 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/bool_nnf.rs` | 160 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/deriv.rs` | 404 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/poly.rs` | 406 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/poly_expand.rs` | 424 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/poly_mono.rs` | 157 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/simplify.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/simplify_rules.rs` | 377 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/zir.rs` | 230 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/zir_lower.rs` | 256 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/vectorize.rs` | 29 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/vectorize/loop_plan.rs` | 470 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/vectorize/slp_plan.rs` | 441 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/vectorize/transforms.rs` | 383 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/vectorize/types.rs` | 414 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/placement/verify.rs` | 284 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/proof_catalog.rs` | 30 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/proof_catalog/catalog.rs` | 417 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/proof_catalog/ddg_unlock.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/proof_catalog/ddg_unlock_types.rs` | 153 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/proof_catalog/niche.rs` | 132 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/proof_catalog/types.rs` | 182 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/r3_cov_opt2_tests.rs` | 470 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/r3_cov_opt3_tests.rs` | 364 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/r3_cov_opt4_tests.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/r3_cov_opt5_tests.rs` | 373 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/r3_cov_opt_tests.rs` | 406 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rec_fuse.rs` | 424 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rec_fuse_analyze.rs` | 417 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rec_fuse_analyze_effects.rs` | 481 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rec_fuse_analyze_rec.rs` | 396 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rec_fuse_analyze_reindex.rs` | 212 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rec_fuse_analyze_stream.rs` | 415 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rec_fuse_batch.rs` | 389 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rec_fuse_builder.rs` | 282 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rec_fuse_eval.rs` | 434 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rec_fuse_lower.rs` | 384 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rec_fuse_lower_dispatch.rs` | 223 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rec_fuse_lower_emit.rs` | 212 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rec_fuse_lower_stream.rs` | 199 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rec_fuse_lower_trmc.rs` | 375 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/reuse.rs` | 322 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/reuse_parity.rs` | 219 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rpc_cut.rs` | 22 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rpc_cut/model.rs` | 356 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rpc_cut/solver.rs` | 490 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/rpc_cut/zir_bridge.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/strategy.rs` | 44 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/strategy/catalog.rs` | 329 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/strategy/catalog_core.rs` | 326 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/strategy/catalog_loop.rs` | 331 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/strategy/complexity_floor.rs` | 317 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/strategy/opt_plan.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/strategy/opt_plan_data.rs` | 357 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/strategy/policy.rs` | 232 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/strategy/types.rs` | 369 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/strategy/validate.rs` | 322 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/stream_fuse.rs` | 168 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/stream_fuse_cert.rs` | 52 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/stream_fuse_cse.rs` | 184 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/stream_fuse_eval.rs` | 488 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/stream_fuse_eval_ops.rs` | 488 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/stream_fuse_lower.rs` | 449 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic.rs` | 383 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/arena.rs` | 412 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/arena_ops.rs` | 225 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/assumptions.rs` | 195 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/bool_anf.rs` | 316 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/bool_nf.rs` | 395 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/bool_nnf.rs` | 160 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/deriv.rs` | 404 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/poly.rs` | 406 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/poly_expand.rs` | 424 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/poly_mono.rs` | 157 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/simplify.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/simplify_rules.rs` | 377 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/zir.rs` | 230 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/zir_lower.rs` | 256 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/vectorize.rs` | 29 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/vectorize/loop_plan.rs` | 470 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/vectorize/slp_plan.rs` | 441 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/vectorize/transforms.rs` | 383 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/vectorize/types.rs` | 414 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/cycles.rs` | 231 | `PARITY_COMPLETE_R8_01` | zed/compiler/resolve.zed | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/export_hash.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/resolve.zed | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/export_hash_expr.rs` | 446 | `PARITY_COMPLETE_R8_01` | zed/compiler/resolve.zed | `R8-01/sealed` |
@@ -1784,22 +1784,22 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-span` | `crates/zed-span/src/line_index.rs` | 324 | `PARITY_COMPLETE_R8_01` | zed/compiler/span.zed | `R8-01/sealed` |
 | `zed-span` | `crates/zed-span/src/source.rs` | 224 | `PARITY_COMPLETE_R8_01` | zed/compiler/span.zed | `R8-01/sealed` |
 | `zed-span` | `crates/zed-span/src/tests.rs` | 301 | `PARITY_COMPLETE_R8_01` | zed/compiler/span.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/ast_walk.rs` | 329 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/bta.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/bta/digest.rs` | 326 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/bta/hints.rs` | 265 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/bta/reach.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/bta/reach_par.rs` | 99 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/bta/reach_wire.rs` | 479 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/bta/shape.rs` | 295 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/bta/staged.rs` | 240 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/bta/subterm.rs` | 298 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/bta/trick.rs` | 475 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/bta/trick_domain.rs` | 205 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/dag.rs` | 410 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/dag_build.rs` | 462 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/dag_build_if.rs` | 251 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/dag_cycle.rs` | 250 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/ast_walk.rs` | 329 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/bta.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/bta/digest.rs` | 326 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/bta/hints.rs` | 265 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/bta/reach.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/bta/reach_par.rs` | 99 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/bta/reach_wire.rs` | 479 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/bta/shape.rs` | 295 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/bta/staged.rs` | 240 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/bta/subterm.rs` | 298 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/bta/trick.rs` | 475 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/bta/trick_domain.rs` | 205 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/dag.rs` | 410 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/dag_build.rs` | 462 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/dag_build_if.rs` | 251 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/dag_cycle.rs` | 250 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/decides.rs` | 146 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/stage_r7_ext.zed | `R9-03/full-parallel-fixpoint [Ported]` |
 | `zed-stage` | `crates/zed-stage/src/decides/bridge.rs` | 449 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/stage_r7_ext.zed | `R9-03/full-parallel-fixpoint [Ported]` |
 | `zed-stage` | `crates/zed-stage/src/decides/kernel_exec.rs` | 319 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/stage_r7_ext.zed | `R9-03/full-parallel-fixpoint [Ported]` |
@@ -1808,16 +1808,16 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-stage` | `crates/zed-stage/src/decides/phase.rs` | 287 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/stage_r7_ext.zed | `R9-03/full-parallel-fixpoint [Ported]` |
 | `zed-stage` | `crates/zed-stage/src/decides/registry.rs` | 446 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/stage_r7_ext.zed | `R9-03/full-parallel-fixpoint [Ported]` |
 | `zed-stage` | `crates/zed-stage/src/decides/runner.rs` | 350 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/stage_r7_ext.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-stage` | `crates/zed-stage/src/eval_cache.rs` | 330 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/eval_memo.rs` | 253 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/eval_ops.rs` | 488 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/eval_r1.rs` | 487 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/eval_r1_call.rs` | 490 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/fact_wave.rs` | 457 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/fact_wave/cutoff.rs` | 462 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/fact_wave/dag_wave.rs` | 400 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/fact_wave/scc_linear.rs` | 219 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/fact_wave/solve.rs` | 372 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/eval_cache.rs` | 330 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/eval_memo.rs` | 253 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/eval_ops.rs` | 488 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/eval_r1.rs` | 487 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/eval_r1_call.rs` | 490 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/fact_wave.rs` | 457 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/fact_wave/cutoff.rs` | 462 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/fact_wave/dag_wave.rs` | 400 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/fact_wave/scc_linear.rs` | 219 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/fact_wave/solve.rs` | 372 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/grammar_mix.rs` | 318 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/stage_r7_ext.zed | `R9-03/full-parallel-fixpoint [Ported]` |
 | `zed-stage` | `crates/zed-stage/src/grammar_mix/digest.rs` | 257 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/stage_r7_ext.zed | `R9-03/full-parallel-fixpoint [Ported]` |
 | `zed-stage` | `crates/zed-stage/src/grammar_mix/lower.rs` | 385 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/stage_r7_ext.zed | `R9-03/full-parallel-fixpoint [Ported]` |
@@ -1826,37 +1826,37 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-stage` | `crates/zed-stage/src/grammar_mix/lower_scan_bin.rs` | 442 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/stage_r7_ext.zed | `R9-03/full-parallel-fixpoint [Ported]` |
 | `zed-stage` | `crates/zed-stage/src/grammar_mix/lower_scan_leaf.rs` | 490 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/stage_r7_ext.zed | `R9-03/full-parallel-fixpoint [Ported]` |
 | `zed-stage` | `crates/zed-stage/src/grammar_mix/lower_scan_loop.rs` | 416 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/stage_r7_ext.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-stage` | `crates/zed-stage/src/interleave.rs` | 167 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/interleave/cone_batch.rs` | 347 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/interleave/driver.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/interleave/residual_query.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/interleave/waiter.rs` | 390 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/interleave/waiter_ops.rs` | 440 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/lib.rs` | 340 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/memo.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/dce.rs` | 455 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/dce_live.rs` | 381 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/dce_par.rs` | 221 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/engine.rs` | 400 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/env.rs` | 467 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/equiv.rs` | 487 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/equiv_domain.rs` | 380 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/eval_kernel.rs` | 473 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/eval_zir.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/local_hash.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/prim_fold.rs` | 415 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/rewrite.rs` | 358 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/rewrite_match.rs` | 453 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/spec_call.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/structured.rs` | 437 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/structured_par.rs` | 450 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R7-R1-W1/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/theta_unroll.rs` | 373 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/mix/trick_emit.rs` | 476 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/pe_barrier.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/pipeline.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/pipeline_pe.rs` | 299 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/purity.rs` | 207 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/interleave.rs` | 167 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/interleave/cone_batch.rs` | 347 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/interleave/driver.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/interleave/residual_query.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/interleave/waiter.rs` | 390 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/interleave/waiter_ops.rs` | 440 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/lib.rs` | 340 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/memo.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/dce.rs` | 455 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/dce_live.rs` | 381 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/dce_par.rs` | 221 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/engine.rs` | 400 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/env.rs` | 467 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/equiv.rs` | 487 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/equiv_domain.rs` | 380 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/eval_kernel.rs` | 473 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/eval_zir.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/local_hash.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/prim_fold.rs` | 415 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/rewrite.rs` | 358 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/rewrite_match.rs` | 453 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/spec_call.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/structured.rs` | 437 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/structured_par.rs` | 450 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R7-R1-W1/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/theta_unroll.rs` | 373 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/mix/trick_emit.rs` | 476 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/pe_barrier.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/pipeline.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/pipeline_pe.rs` | 299 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/purity.rs` | 207 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/reactive.rs` | 33 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-stage` | `crates/zed-stage/src/reactive/cost.rs` | 451 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-stage` | `crates/zed-stage/src/reactive/effects.rs` | 104 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed | `R7-R1-W2/sealed` |
@@ -1867,75 +1867,75 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-stage` | `crates/zed-stage/src/reactive/planner.rs` | 467 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-stage` | `crates/zed-stage/src/reactive/seed.rs` | 314 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-stage` | `crates/zed-stage/src/reactive/tests_effects.rs` | 43 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed | `R7-R1-W2/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rec_effects.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rec_effects_affine.rs` | 225 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rec_effects_ast.rs` | 422 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rec_effects_ast_scan.rs` | 436 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rec_effects_cert.rs` | 427 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rec_effects_guards.rs` | 428 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rec_effects_proof.rs` | 372 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rec_effects_pub.rs` | 449 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rec_effects_pub/zir_reverify.rs` | 149 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rec_effects_witness.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/residual.rs` | 226 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/residual_fold.rs` | 491 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/residual_nodes.rs` | 374 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/residual_regions.rs` | 448 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/residual_rewrite.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/residual_topo.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rt_compile.rs` | 35 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rt_compile/admit.rs` | 382 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rt_compile/admit_facts.rs` | 202 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R7-R1-W1/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rt_compile/cache.rs` | 466 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rt_compile/futamura.rs` | 293 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rt_compile/policy.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/rt_compile/project.rs` | 415 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec.rs` | 483 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec/const_eval.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec/crypto.rs` | 479 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec/engine.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec/eval.rs` | 478 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec/eval_call.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec/eval_ctrl.rs` | 421 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec/eval_facts.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec/mask.rs` | 452 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec/mask_flow.rs` | 171 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec/solve.rs` | 394 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec_dedup.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec_dedup/emit.rs` | 475 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec_dedup/emit_copy.rs` | 494 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec_dedup/fold.rs` | 354 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec_dedup/fold_driver.rs` | 304 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec_dedup/fold_else.rs` | 262 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec_dedup/fold_ops.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec_dedup/fold_regions.rs` | 480 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec_dedup/hash.rs` | 458 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec_dedup/hash_plan.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec_dedup/meta.rs` | 444 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec_dedup/rec_cert.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec_dedup/rec_cert_proj.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/stage_guard.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rec_effects.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rec_effects_affine.rs` | 225 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rec_effects_ast.rs` | 422 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rec_effects_ast_scan.rs` | 436 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rec_effects_cert.rs` | 427 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rec_effects_guards.rs` | 428 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rec_effects_proof.rs` | 372 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rec_effects_pub.rs` | 449 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rec_effects_pub/zir_reverify.rs` | 149 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rec_effects_witness.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/residual.rs` | 226 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/residual_fold.rs` | 491 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/residual_nodes.rs` | 374 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/residual_regions.rs` | 448 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/residual_rewrite.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/residual_topo.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rt_compile.rs` | 35 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rt_compile/admit.rs` | 382 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rt_compile/admit_facts.rs` | 202 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R7-R1-W1/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rt_compile/cache.rs` | 466 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rt_compile/futamura.rs` | 293 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rt_compile/policy.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/rt_compile/project.rs` | 415 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec.rs` | 483 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec/const_eval.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec/crypto.rs` | 479 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec/engine.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec/eval.rs` | 478 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec/eval_call.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec/eval_ctrl.rs` | 421 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec/eval_facts.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec/mask.rs` | 452 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec/mask_flow.rs` | 171 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec/solve.rs` | 394 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec_dedup.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec_dedup/emit.rs` | 475 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec_dedup/emit_copy.rs` | 494 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec_dedup/fold.rs` | 354 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec_dedup/fold_driver.rs` | 304 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec_dedup/fold_else.rs` | 262 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec_dedup/fold_ops.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec_dedup/fold_regions.rs` | 480 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec_dedup/hash.rs` | 458 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec_dedup/hash_plan.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec_dedup/meta.rs` | 444 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec_dedup/rec_cert.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec_dedup/rec_cert_proj.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/stage_guard.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/tree_shake.rs` | 386 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed | `R7-R1-W2/sealed` |
-| `zed-stage` | `crates/zed-stage/src/unit_env.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/unit_env_prune.rs` | 456 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/ast/decl.rs` | 282 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/ast/expr.rs` | 491 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/ast/gen.rs` | 309 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/ast/gen_walk.rs` | 478 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/ast/gen_walk_expr.rs` | 219 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/ast/mod.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/ast/ty_pat.rs` | 255 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/unit_env.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/unit_env_prune.rs` | 456 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/ast/decl.rs` | 282 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/ast/expr.rs` | 491 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/ast/gen.rs` | 309 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/ast/gen_walk.rs` | 478 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/ast/gen_walk_expr.rs` | 219 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/ast/mod.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/ast/ty_pat.rs` | 255 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/ast_eq.rs` | 208 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/ast_eq/decl.rs` | 426 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/ast_eq/expr.rs` | 324 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/ast_eq/expr_ctrl.rs` | 187 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/ast_eq/stmt.rs` | 197 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/ast_eq/ty_pat.rs` | 283 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/compat.rs` | 151 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/corpus.rs` | 414 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/diag.rs` | 276 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/diag_convert.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/error.rs` | 279 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/compat.rs` | 151 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/corpus.rs` | 414 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/diag.rs` | 276 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/diag_convert.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/error.rs` | 279 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/format/canon.rs` | 490 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/format/canon_decl.rs` | 457 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/format/canon_error.rs` | 70 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed | `R7-R1-W2/sealed` |
@@ -1953,64 +1953,64 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-syntax` | `crates/zed-syntax/src/format/prec.rs` | 427 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/format/trivia.rs` | 286 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/format/ty_pat.rs` | 411 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/lexer/literal.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/lexer/mod.rs` | 478 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/lexer/nfc.rs` | 284 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/lexer/nfc_tables.rs` | 364 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/lexer/string_decode.rs` | 337 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/lexer/string_rules.rs` | 427 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/lib.rs` | 54 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/parser/decl.rs` | 469 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/parser/display.rs` | 379 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/parser/display_lookahead.rs` | 197 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/parser/expr.rs` | 461 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/parser/expr_postfix.rs` | 357 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/parser/expr_primary.rs` | 465 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/parser/gen.rs` | 418 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/lexer/literal.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/lexer/mod.rs` | 478 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/lexer/nfc.rs` | 284 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/lexer/nfc_tables.rs` | 364 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/lexer/string_decode.rs` | 337 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/lexer/string_rules.rs` | 427 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/lib.rs` | 54 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/parser/decl.rs` | 469 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/parser/display.rs` | 379 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/parser/display_lookahead.rs` | 197 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/parser/expr.rs` | 461 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/parser/expr_postfix.rs` | 357 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/parser/expr_primary.rs` | 465 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/parser/gen.rs` | 418 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/parser/grammar_block.rs` | 226 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/parser/mod.rs` | 395 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/parser/param_arg.rs` | 264 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/parser/pat.rs` | 325 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/parser/recover.rs` | 165 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/parser/stmt.rs` | 469 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/parser/ty.rs` | 494 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/parser/ty_ext.rs` | 175 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/peg/compile.rs` | 408 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/peg/engine.rs` | 417 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/peg/memo.rs` | 173 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/peg/mod.rs` | 207 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/peg/parse.rs` | 384 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/peg/tree.rs` | 159 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/peg/verify.rs` | 333 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/peg/verify_expr.rs` | 252 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/token.rs` | 397 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar.rs` | 151 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/binary.rs` | 477 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/binary_bits.rs` | 311 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/binary_encode.rs` | 374 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/binary_validate.rs` | 462 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/charset.rs` | 186 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/compile.rs` | 323 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/compile_binary.rs` | 327 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/compile_lower.rs` | 337 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/engine.rs` | 448 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/engine_leaf.rs` | 259 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/engine_memo.rs` | 188 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/engine_recover.rs` | 109 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/engine_resume.rs` | 382 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/error.rs` | 277 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/ir.rs` | 398 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/memo.rs` | 248 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/parse_facets.rs` | 277 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/parse_spec.rs` | 429 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/print.rs` | 469 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/value.rs` | 478 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/verify.rs` | 377 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/verify_binary.rs` | 461 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/verify_binary_width.rs` | 277 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/verify_disjoint.rs` | 498 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/verify_lr.rs` | 242 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/user_grammar/verify_sets.rs` | 189 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/parser/mod.rs` | 395 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/parser/param_arg.rs` | 264 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/parser/pat.rs` | 325 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/parser/recover.rs` | 165 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/parser/stmt.rs` | 469 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/parser/ty.rs` | 494 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/parser/ty_ext.rs` | 175 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/peg/compile.rs` | 408 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/peg/engine.rs` | 417 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/peg/memo.rs` | 173 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/peg/mod.rs` | 207 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/peg/parse.rs` | 384 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/peg/tree.rs` | 159 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/peg/verify.rs` | 333 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/peg/verify_expr.rs` | 252 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/token.rs` | 397 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar.rs` | 151 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/binary.rs` | 477 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/binary_bits.rs` | 311 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/binary_encode.rs` | 374 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/binary_validate.rs` | 462 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/charset.rs` | 186 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/compile.rs` | 323 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/compile_binary.rs` | 327 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/compile_lower.rs` | 337 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/engine.rs` | 448 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/engine_leaf.rs` | 259 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/engine_memo.rs` | 188 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/engine_recover.rs` | 109 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/engine_resume.rs` | 382 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/error.rs` | 277 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/ir.rs` | 398 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/memo.rs` | 248 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/parse_facets.rs` | 277 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/parse_spec.rs` | 429 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/print.rs` | 469 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/value.rs` | 478 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/verify.rs` | 377 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/verify_binary.rs` | 461 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/verify_binary_width.rs` | 277 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/verify_disjoint.rs` | 498 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/verify_lr.rs` | 242 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/user_grammar/verify_sets.rs` | 189 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/user_grammar.zed + libzed/src/algo/peg.zed | `R9-03/full-parallel-fixpoint [Ported]` |
 | `zed-types` | `crates/zed-types/src/arena.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/arena_ops.rs` | 454 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/arena_repr.rs` | 376 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |

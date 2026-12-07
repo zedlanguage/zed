@@ -1,10 +1,10 @@
 // Self-hosted multi-unit import graph analyzer (`zed/compiler/driver/graph.zed`),
-// bound directly onto external `libzed.ds` and `libzed.graph`:
+// bound directly onto external `libzed.core.ds` and `libzed.algo.graph`:
 // O(V + E) bottom-up topological compilation order (`dep` strictly before `importer`)
 // and exact iterative O(V + E) Kosaraju SCC cycle witness over `libzed.graph.DiGraph`.
 
-import libzed.ds as lds;
-import libzed.graph as lg;
+import libzed.core.ds as lds;
+import libzed.algo.graph as lg;
 
 struct TopoGraph {
     num_units: int,

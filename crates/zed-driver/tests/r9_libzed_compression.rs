@@ -281,7 +281,10 @@ fn r9_codec_modules_loc_format_zero_compiler_deps_pure_caps_and_hygiene() -> Tes
                 );
                 if *is_src {
                     assert!(
-                        !trimmed.contains("src.fs")
+                        !trimmed.contains("src.sys.fs")
+                            && !trimmed.contains("src.sys.proc")
+                            && !trimmed.contains("src.text.log")
+                            && !trimmed.contains("src.fs")
                             && !trimmed.contains("src.proc")
                             && !trimmed.contains("src.log"),
                         "{rel}: pure codec module must not import capability I/O `{trimmed}`"

@@ -1,8 +1,8 @@
 // Self-hosted Layer-1 Zed syntax module: byte-level lexer, flat-arena AstArena,
 // Pratt expression + statement/declaration parser, and canonical round-trip
-// formatter (`zed/compiler/syntax.zed`), bound onto external `libzed.text`.
+// formatter (`zed/compiler/syntax.zed`), bound onto external `libzed.text.text`.
 
-import libzed.text as lt;
+import libzed.text.text as lt;
 
 // --- Token & AST tags ---
 tok_eof() -> int = 0;

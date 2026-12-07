@@ -34,7 +34,7 @@ const BOOTSTRAP_FILES: [&str; 6] = [
     "zed/bootstrap/fixpoint.zed",
 ];
 
-const LIBZED_CORE_FILES: &str = "brand.zed cli.zed codec.zed diag.zed ds.zed fs.zed graph.zed hash.zed intern.zed log.zed num.zed parallel.zed proc.zed text.zed";
+const LIBZED_CORE_FILES: &str = "core/brand.zed sys/cli.zed codec/base.zed text/diag.zed core/ds.zed sys/fs.zed algo/graph.zed core/hash.zed core/intern.zed text/log.zed math/num.zed sys/parallel.zed sys/proc.zed text/text.zed";
 
 struct TempDirGuard(PathBuf);
 
