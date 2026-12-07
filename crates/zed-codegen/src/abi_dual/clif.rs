@@ -112,6 +112,21 @@ fn emit_niche_unpack_body(
             (tag_v, pay_v)
         }
         DualNicheKind::UnboxedSingleton if plan.register_bytes == 16 => (params[0], params[1]),
+        DualNicheKind::UnboxedSingleton | DualNicheKind::UnboxedScalar if plan.scalar_is_f32 => {
+            let promoted = fb.ins().fpromote(types::F64, params[0]);
+            let bits = fb.ins().bitcast(types::I64, MachMemFlags::new(), promoted);
+            let t_val = fb.ins().iconst(types::I64, tag::F64 as i64);
+            (t_val, bits)
+        }
+        DualNicheKind::UnboxedSingleton
+            if plan.scalar_word_tag == tag::ATOM && plan.singleton_wrapper_tag != 0 =>
+        {
+            let t_val = fb.ins().iconst(types::I64, tag::ATOM as i64);
+            let pay_val = fb
+                .ins()
+                .iconst(types::I64, i64::from(plan.singleton_wrapper_tag));
+            (t_val, pay_val)
+        }
         DualNicheKind::UnboxedSingleton | DualNicheKind::UnboxedScalar => {
             let raw = params[0];
             let t_val = fb.ins().iconst(types::I64, plan.scalar_word_tag as i64);
@@ -144,6 +159,7 @@ pub fn emit_niche_boundary_clif(
             sig.params.push(AbiParam::new(types::I64));
             sig.params.push(AbiParam::new(types::I64));
         }
+        _ if plan.scalar_is_f32 => sig.params.push(AbiParam::new(types::F32)),
         _ => sig.params.push(AbiParam::new(types::I64)),
     }
     sig.returns.push(AbiParam::new(types::I64));
@@ -203,6 +219,10 @@ fn dual_stub_signature(strategy: LoweringStrategy, plan: &DualNichePlan) -> Sign
                 sig.params.push(AbiParam::new(types::I64));
                 sig.returns.push(AbiParam::new(types::I64));
                 sig.returns.push(AbiParam::new(types::I64));
+            }
+            _ if plan.scalar_is_f32 => {
+                sig.params.push(AbiParam::new(types::F32));
+                sig.returns.push(AbiParam::new(types::F32));
             }
             _ => {
                 sig.params.push(AbiParam::new(types::I64));

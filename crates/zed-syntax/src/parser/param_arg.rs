@@ -150,6 +150,22 @@ impl Parser<'_> {
         while !self.at(TokenKind::RParen) && !self.at_eof() {
             let err_before = self.errors.len();
             let arg_start = self.current().span;
+            if self.peek() == TokenKind::DotDotDot {
+                let tok = self.bump();
+                if !args.is_empty() && self.at(TokenKind::RParen) {
+                    args.push(CallArg {
+                        label: None,
+                        value: None,
+                        span: tok.span,
+                    });
+                    break;
+                }
+                self.error_unexpected("argument", tok);
+                if !self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
+                    break;
+                }
+                continue;
+            }
             let (label, value, dir) = if let Some(sym) = self.take_call_arg_label() {
                 self.bump(); // `:`
                 let val = if matches!(self.peek(), TokenKind::Comma | TokenKind::RParen) {
@@ -231,6 +247,18 @@ impl Parser<'_> {
         for &(arg_idx, dir) in dirs {
             self.arena
                 .set_annot_arg_sort_dir(decl, annot_idx, arg_idx, dir);
+        }
+    }
+
+    pub(crate) fn attach_annot_expr_sort_dirs(
+        &mut self,
+        expr: ExprId,
+        annot_idx: u32,
+        dirs: &[(u32, SortDir)],
+    ) {
+        for &(arg_idx, dir) in dirs {
+            self.arena
+                .set_annot_expr_arg_sort_dir(expr, annot_idx, arg_idx, dir);
         }
     }
 }

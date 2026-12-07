@@ -46,10 +46,21 @@ fn emit_lut16_acc(
     ]
 }
 
-fn emit_scalar_lut16_lookup(b: &mut FunctionBuilder<'_>, lut_ptr: Value, nib: Value) -> Value {
-    let p_lo = b.ins().iadd(lut_ptr, nib);
-    let lo_b = b.ins().load(types::I8, quant_unaligned_mem(), p_lo, 0);
-    let hi_b = b.ins().load(types::I8, quant_unaligned_mem(), p_lo, 16);
+/// Constant-time register-resident 16-entry LUT lookup via `I8X16` `swizzle`
+/// (`PSHUFB`/`VPERMB`/`TBL`), eliminating secret-dependent memory indexing in
+/// `< 16`-row remainder tails under `@cryptosafe` and normal modes alike.
+fn emit_ct_lut16_lookup(b: &mut FunctionBuilder<'_>, lut_ptr: Value, nib_i8: Value) -> Value {
+    let lut_lo = b
+        .ins()
+        .load(types::I8X16, quant_unaligned_mem(), lut_ptr, 0);
+    let lut_hi = b
+        .ins()
+        .load(types::I8X16, quant_unaligned_mem(), lut_ptr, 16);
+    let idx_v = b.ins().splat(types::I8X16, nib_i8);
+    let v_lo = b.ins().swizzle(lut_lo, idx_v);
+    let v_hi = b.ins().swizzle(lut_hi, idx_v);
+    let lo_b = b.ins().extractlane(v_lo, 0);
+    let hi_b = b.ins().extractlane(v_hi, 0);
     let lo = b.ins().uextend(types::I32, lo_b);
     let hi_u = b.ins().uextend(types::I32, hi_b);
     let hi = b.ins().ishl_imm_s(hi_u, 8);
@@ -198,11 +209,10 @@ fn emit_matvec_scalar_row_finish(
     let w_off = b.ins().iadd(p_rows, r_idx);
     let pw_o = b.ins().iadd(w_ptr, w_off);
     let raw_o = b.ins().load(types::I8, quant_unaligned_mem(), pw_o, 0);
-    let wb_o = b.ins().uextend(types::I64, raw_o);
-    let n_o = b.ins().band_imm_s(wb_o, 0x0F);
+    let n_o = b.ins().band_imm_s(raw_o, 0x0F);
     let lut_off = b.ins().ishl_imm_s(n_pairs, 6);
     let lut_o = b.ins().iadd(lut_ptr, lut_off);
-    let vo = emit_scalar_lut16_lookup(b, lut_o, n_o);
+    let vo = emit_ct_lut16_lookup(b, lut_o, n_o);
     let acc_o = b.ins().iadd(acc, vo);
     b.ins().jump(store_blk, &[acc_o.into()]);
 
@@ -244,15 +254,14 @@ fn emit_matvec_scalar_row(
     let w_off = b.ins().iadd(p_rows, r_idx);
     let pw = b.ins().iadd(w_ptr, w_off);
     let raw = b.ins().load(types::I8, quant_unaligned_mem(), pw, 0);
-    let wb = b.ins().uextend(types::I64, raw);
-    let n_lo = b.ins().band_imm_s(wb, 0x0F);
-    let wb_hi = b.ins().ushr_imm_s(wb, 4);
-    let n_hi = b.ins().band_imm_s(wb_hi, 0x0F);
+    let n_lo = b.ins().band_imm_s(raw, 0x0F);
+    let raw_hi = b.ins().ushr_imm_s(raw, 4);
+    let n_hi = b.ins().band_imm_s(raw_hi, 0x0F);
     let lut_off = b.ins().ishl_imm_s(p, 6);
     let lut0 = b.ins().iadd(lut_ptr, lut_off);
     let lut1 = b.ins().iadd_imm_s(lut0, 32);
-    let v0 = emit_scalar_lut16_lookup(b, lut0, n_lo);
-    let v1 = emit_scalar_lut16_lookup(b, lut1, n_hi);
+    let v0 = emit_ct_lut16_lookup(b, lut0, n_lo);
+    let v1 = emit_ct_lut16_lookup(b, lut1, n_hi);
     let acc0 = b.ins().iadd(acc, v0);
     let acc_next = b.ins().iadd(acc0, v1);
     let next_p = b.ins().iadd_imm_s(p, 1);

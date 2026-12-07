@@ -10,7 +10,6 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::Module;
 use zed_ds::Id;
-use zed_rt::tag;
 use zed_span::Span;
 use zed_zir::{ForkMode, IdSpan, JoinMode, NodeId, RegionId, ValueId};
 
@@ -22,7 +21,7 @@ use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx, lower_region};
 use crate::ssa_lower_frame::drop_frame_scope_slots;
 use crate::tail_lower::{append_merge_params, jump_with_results, unpack_block_results};
 
-use super::inline::emit_par_fork_inline;
+use super::inline::{emit_par_fork_inline, emit_parallel_out_join, emit_zero_init_word_slot};
 use super::{ParForkLaneMeta, ParForkMeta};
 
 pub(super) fn define_one_par_fork_thunk<M: Module>(
@@ -369,6 +368,7 @@ fn emit_par_fork_all_call<M: Module>(
         (k * 16) as u32,
         3,
     ));
+    emit_zero_init_word_slot(&mut fl.builder, out_slot, k);
     let out_ptr = fl.builder.ins().stack_addr(types::I64, out_slot, 0);
     let run_fn = fl
         .mctx
@@ -382,26 +382,5 @@ fn emit_par_fork_all_call<M: Module>(
         let r = fl.builder.inst_results(call);
         (r[0], r[1])
     };
-    let is_err = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::NotEqual, st, tag::UNIT as i64);
-    let mf = MachMemFlags::trusted();
-    let mut vals = Vec::with_capacity(outputs.len());
-    for (idx, &ovid) in outputs.iter().enumerate() {
-        let off = (idx * 16) as i32;
-        let wt = fl.builder.ins().load(types::I64, mf, out_ptr, off);
-        let wp = fl.builder.ins().load(types::I64, mf, out_ptr, off + 8);
-        let (ft, fp) = if idx == 0 {
-            (
-                fl.builder.ins().select(is_err, st, wt),
-                fl.builder.ins().select(is_err, sp, wp),
-            )
-        } else {
-            (wt, wp)
-        };
-        let repr = fl.mctx.opt.repr(ovid);
-        vals.push(unbox_from_word(&mut fl.builder, repr, ft, fp));
-    }
-    Ok(vals)
+    emit_parallel_out_join(fl, (st, sp), out_ptr, outputs)
 }

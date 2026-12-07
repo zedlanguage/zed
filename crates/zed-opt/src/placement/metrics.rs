@@ -7,6 +7,7 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{CostHint, NodeId, NodeKind, ValueId, ValueOrigin, ZirModule, ZirType};
 
 use super::model::PlacementConfig;
+use super::taint::propagate_secret_taint;
 use crate::proof_catalog::DdgUnlockReport;
 
 pub(super) struct DdgCsr {
@@ -151,7 +152,7 @@ pub(super) fn compute_antichains_and_ranks(
     let mut in_deg = csr.in_deg.clone();
     let mut topo_order = Vec::with_capacity(n);
     let mut levels = vec![0u32; n];
-    let mut secret = vec![false; n];
+    let mut secret = propagate_secret_taint(module, config);
     let mut work_us = vec![0u64; n];
     let mut transfer_bytes = vec![0u64; n];
     for (idx, r) in module.ddg_ranks.iter().enumerate() {
@@ -161,9 +162,6 @@ pub(super) fn compute_antichains_and_ranks(
         let (w, b) = estimate_work_and_transfer(module, r.value, config);
         work_us[idx] = w;
         transfer_bytes[idx] = b;
-        secret[idx] = config.cryptosafe_mode
-            || config.secret_values.contains(&r.value)
-            || value_is_par_bool(module, r.value) == Some(true);
     }
 
     let mut head = 0usize;

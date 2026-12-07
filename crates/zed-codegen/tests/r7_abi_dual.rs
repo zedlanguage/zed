@@ -230,15 +230,14 @@ fn dual_profiles_boundaries_and_safe_niche_classification() -> TestRes {
         DualNicheKind::StandardWord
     );
     let many_atoms: Vec<ZirType> = (0..35u32).map(mk_atom).collect();
-    assert_eq!(
-        classify_dual_niche(
-            &ZirType::Union(many_atoms),
-            None,
-            DualNicheContext::default()
-        )
-        .kind,
-        DualNicheKind::StandardWord
+    let many_plan = classify_dual_niche(
+        &ZirType::Union(many_atoms),
+        None,
+        DualNicheContext::default(),
     );
+    assert_eq!(many_plan.kind, DualNicheKind::UnboxedScalar);
+    assert_eq!(many_plan.register_bytes, 8);
+    assert_eq!(many_plan.scalar_word_tag, tag::ATOM);
     assert_eq!(
         classify_dual_niche(
             &ZirType::Union(vec![ZirType::Int, ZirType::Str]),

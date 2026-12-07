@@ -298,24 +298,33 @@ fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
             if sat.is_heap_ptr() {
                 let hdr_ptr =
                     std::ptr::with_exposed_provenance_mut::<RcHeader>(sat.payload_bits() as usize);
-                (*hdr_ptr).refcount = u64::MAX;
+                (*hdr_ptr)
+                    .refcount
+                    .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
                 assert_eq!(zed_rt_inc_rc_checked(ctx, sat), Word::unit());
                 zed_rt_dec_rc(ctx, sat);
                 assert_eq!((*ctx).heap.refcount(sat)?, u64::MAX);
                 assert_eq!((*ctx).heap.live_objects(), 1);
 
-                (*hdr_ptr).refcount = zed_rt::RC_COUNT_MASK;
+                (*hdr_ptr)
+                    .refcount
+                    .store(zed_rt::RC_COUNT_MASK, std::sync::atomic::Ordering::Relaxed);
                 assert_eq!(
                     zed_rt_inc_rc_checked(ctx, sat),
                     Word::atom(builtin_atom::TYPE_MISMATCH)
                 );
-                (*hdr_ptr).refcount = zed_rt::RC_ATOMIC_BIT | (zed_rt::RC_COUNT_MASK - 1);
+                (*hdr_ptr).refcount.store(
+                    zed_rt::RC_ATOMIC_BIT | (zed_rt::RC_COUNT_MASK - 1),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 assert_eq!(
                     zed_rt_inc_rc_checked(ctx, sat),
                     Word::atom(builtin_atom::TYPE_MISMATCH)
                 );
 
-                (*hdr_ptr).refcount = 1;
+                (*hdr_ptr)
+                    .refcount
+                    .store(1, std::sync::atomic::Ordering::Relaxed);
                 zed_rt_dec_rc(ctx, sat);
             }
             assert_eq!(zed_rt_ctx_try_free(ctx), 0);

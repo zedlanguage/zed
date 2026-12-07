@@ -30,6 +30,7 @@ pub mod bytes;
 pub mod cancel_group;
 pub mod cancel_group_abi;
 mod cancel_group_clone;
+mod cancel_group_clone_mat;
 mod cancel_group_par;
 pub mod codec_archive;
 pub mod codec_bin;

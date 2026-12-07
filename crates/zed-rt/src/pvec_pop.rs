@@ -51,7 +51,7 @@ impl RtHeap {
             return Err(RtError::OutOfBounds { index: 0, len: 0 });
         }
         let tup_ptr = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::Tuple,
             aux: 0,
             flags: 0,
@@ -305,7 +305,7 @@ impl RtHeap {
         new_len: usize,
     ) -> Result<Word, RtError> {
         let fresh = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::PVecNode,
             aux: 0,
             flags: 0,

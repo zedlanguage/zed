@@ -343,7 +343,9 @@ fn owned_word_and_word_ref_full_container_lifecycle_and_cross_heap_isolation() -
     )]
     // SAFETY: `probe` is a live heap object exclusively owned by `heap_a`.
     unsafe {
-        (*probe_ptr).refcount = 0;
+        (*probe_ptr)
+            .refcount
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
     let Err(corrupt_err) = heap_a.release(probe) else {
         return Err("expected zero-refcount release to fail".into());
@@ -357,7 +359,9 @@ fn owned_word_and_word_ref_full_container_lifecycle_and_cross_heap_isolation() -
     )]
     // SAFETY: `recovered_probe` is the unmodified live heap object returned by `ReleaseError`.
     unsafe {
-        (*probe_ptr).refcount = 1;
+        (*probe_ptr)
+            .refcount
+            .store(1, std::sync::atomic::Ordering::Relaxed);
     }
     heap_a.release(recovered_probe)?;
     assert_eq!(heap_a.live_objects(), live_before - 1);
@@ -386,7 +390,12 @@ fn owned_word_and_word_ref_full_container_lifecycle_and_cross_heap_isolation() -
     )]
     // SAFETY: `bad_cap_ptr` remained live after non-destructive `release` failure.
     unsafe {
-        assert_eq!((*bad_cap_ptr).refcount, 1);
+        assert_eq!(
+            (*bad_cap_ptr)
+                .refcount
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
         (*bad_cap_ptr).cap = 1;
     }
     let (recovered_cap, _) = cap_err.into_parts();
@@ -421,7 +430,12 @@ fn owned_word_and_word_ref_full_container_lifecycle_and_cross_heap_isolation() -
     )]
     // SAFETY: `bad_atomic_ptr` remained live with exclusive ownership in this test.
     unsafe {
-        assert_eq!((*bad_atomic_ptr).refcount, zed_rt::RC_ATOMIC_BIT | 1);
+        assert_eq!(
+            (*bad_atomic_ptr)
+                .refcount
+                .load(std::sync::atomic::Ordering::Relaxed),
+            zed_rt::RC_ATOMIC_BIT | 1
+        );
         (*bad_atomic_ptr).cap = 1;
     }
     let (recovered_atomic, _) = atomic_cap_err.into_parts();

@@ -21,7 +21,7 @@ type TestRes = Result<(), Box<dyn Error>>;
 #[test]
 fn opt_strategy_four_modes_and_cross_catalog_links() -> TestRes {
     const {
-        assert!(OPT_STAGE_COUNT == 15);
+        assert!(OPT_STAGE_COUNT == 16);
         assert!(MAX_COLLECTION_LOG2 == 48);
         assert!(!OPT_STRATEGY_CATALOG_DOMAIN.is_empty());
         assert!(!OPT_STRATEGY_PLAN_DOMAIN.is_empty());
@@ -108,6 +108,8 @@ fn opt_strategy_four_modes_and_cross_catalog_links() -> TestRes {
     // Cryptosafe omits ParFork and SpeculativeSelect completely.
     assert!(r9_pure_zed_pipeline().len() < r7_egraph_speed_pipeline().len());
     assert!(zed_debug_opt_pipeline().len() < r9_pure_zed_pipeline().len());
+    assert!(!zed_cryptosafe_opt_pipeline().contains(&OptStageId::BoundaryUnswitchTiling));
+    assert!(zed_cryptosafe_opt_pipeline().contains(&OptStageId::FastDivInvariantHoist));
     assert!(!zed_cryptosafe_opt_pipeline().contains(&OptStageId::ParForkAndDagSchedulePlan));
     assert!(!zed_cryptosafe_opt_pipeline().contains(&OptStageId::SpeculativeSelectPlan));
 

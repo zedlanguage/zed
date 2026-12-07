@@ -4,13 +4,10 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use zed_ds::{DenseMap, NodeId};
-use zed_hash::FastHashSet;
 use zed_span::Span;
 
-use crate::grants::{
-    DeclNode, GrantCheckCtx, GrantViolation, UnitGrantInput, dep_allows, unit_needs_grant,
-};
-use crate::grants_graph::{FallbackCaps, ReachedCallDag, reconstruct_chain};
+use crate::grants::{DeclNode, GrantCheckCtx, GrantViolation, UnitGrantInput, unit_needs_grant};
+use crate::grants_graph::{CapGrantors, FallbackCaps, ReachedCallDag};
 use crate::manifest::Capability;
 use crate::model::{DefId, UnitId};
 
@@ -38,7 +35,7 @@ pub(crate) fn pick_denier_for_pkg(
     None
 }
 
-fn hit_key<'a>(
+pub(crate) fn hit_key<'a>(
     h: DenierHit,
     inputs: &[UnitGrantInput<'_>],
     unit_paths: &'a [String],
@@ -286,85 +283,6 @@ fn sort_unit_pair(pair: &mut [Option<usize>; 2], inputs: &[UnitGrantInput<'_>], 
     }
 }
 
-pub(crate) fn collect_mentioned_prefixes<'a>(
-    inputs: &'a [UnitGrantInput<'a>],
-    all_manifest_units: &[bool],
-    cap: &Capability,
-) -> FastHashSet<&'a [String]> {
-    let mut mentioned = FastHashSet::default();
-    for (u, inp) in inputs.iter().enumerate() {
-        if all_manifest_units[u]
-            && let Some(pm) = inp.own_manifest
-        {
-            for entry in &pm.grants {
-                if entry.capabilities.contains(cap) {
-                    mentioned.insert(entry.target.as_slice());
-                }
-            }
-        }
-    }
-    mentioned
-}
-
-pub(crate) fn unit_prefix_signature<'a>(
-    unit_path: &'a [String],
-    mentioned: &FastHashSet<&[String]>,
-) -> Vec<&'a [String]> {
-    let mut sig = Vec::new();
-    for len in 1..=unit_path.len() {
-        let pref = &unit_path[..len];
-        if mentioned.contains(pref) {
-            sig.push(pref);
-        }
-    }
-    sig
-}
-
-pub(crate) fn reconstruct_dp_chain(
-    target_def: DefId,
-    denying_pkg_id: u32,
-    state: &[DenierPair],
-    def_to_idx: &DenseMap<DefId, u32>,
-    parents: &DenseMap<DefId, Option<DefId>>,
-    decl_nodes: &DenseMap<DefId, DeclNode>,
-    inputs: &[UnitGrantInput<'_>],
-) -> Vec<String> {
-    let mut suffix_rev = Vec::new();
-    let mut cur = target_def;
-    let mut anc_def = target_def;
-    let mut steps = 0usize;
-    while steps <= state.len() {
-        let Some(&ridx) = def_to_idx.get(cur) else {
-            break;
-        };
-        let Some(hit) = state[ridx as usize]
-            .iter()
-            .flatten()
-            .find(|h| inputs[h.unit_idx].package_id == denying_pkg_id)
-            .copied()
-        else {
-            break;
-        };
-        anc_def = hit.anc_def;
-        if cur == hit.anc_def {
-            break;
-        }
-        if let Some(node) = decl_nodes.get(cur) {
-            suffix_rev.push(node.qualified_name.clone());
-        }
-        let Some(prev) = hit.via_pred else {
-            break;
-        };
-        cur = prev;
-        steps += 1;
-    }
-    let mut chain = reconstruct_chain(anc_def, parents, decl_nodes);
-    for name in suffix_rev.into_iter().rev() {
-        chain.push(name);
-    }
-    chain
-}
-
 pub(crate) fn check_fallback_caps(
     entry_unit: UnitId,
     ctx: &GrantCheckCtx<'_>,
@@ -432,23 +350,34 @@ fn resolve_fallback_cap_entries(
     entries: Vec<(usize, &str, Span)>,
     violations: &mut Vec<GrantViolation>,
 ) {
-    type PrefixSig<'a> = Vec<&'a [String]>;
-    let mentioned = collect_mentioned_prefixes(ctx.inputs, &ctx.all_manifest_units, cap);
-    let mut buckets: BTreeMap<PrefixSig<'_>, Vec<(usize, &str, Span)>> = BTreeMap::new();
+    let grantors = CapGrantors::from_pkg_manifests(&ctx.pkg_manifests, cap);
+    let mut buckets: BTreeMap<Vec<u32>, Vec<(usize, &str, Span)>> = BTreeMap::new();
     for item in entries {
         buckets
-            .entry(unit_prefix_signature(ctx.inputs[item.0].path, &mentioned))
+            .entry(grantors.allow_key(ctx.inputs[item.0].path))
             .or_default()
             .push(item);
     }
+    if buckets.len() > ctx.pkg_indices.len() {
+        let all_items: Vec<(usize, &str, Span)> = buckets.into_values().flatten().collect();
+        resolve_fallback_per_pkg(ctx, cap, &all_items, violations);
+        return;
+    }
     for bucket in buckets.into_values() {
         let rep_path = ctx.inputs[bucket[0].0].path;
-        let unit_denies: Vec<bool> = (0..ctx.inputs.len())
-            .map(|u| ctx.all_manifest_units[u] && !dep_allows(ctx, u, rep_path, cap))
+        let pkg_denies: Vec<bool> = ctx
+            .pkg_indices
+            .iter()
+            .map(|idx| !idx.allows(rep_path, cap))
             .collect();
-        if !unit_denies.iter().any(|&d| d) {
+        if !pkg_denies.iter().any(|&d| d) {
             continue;
         }
+        let unit_denies: Vec<bool> = ctx
+            .unit_pkg
+            .iter()
+            .map(|p| p.is_some_and(|slot| pkg_denies[slot]))
+            .collect();
         let u_state = propagate_deniers_unit(
             ctx.dag,
             &unit_denies,
@@ -466,18 +395,83 @@ fn resolve_fallback_cap_entries(
                 .find(|&&d| ctx.inputs[d].package_id != inp.package_id)
                 .copied();
             if let Some(d_idx) = denying {
-                let unit_path = &ctx.unit_paths[u_idx];
-                violations.push(GrantViolation {
-                    unit: inp.unit,
-                    unit_path: unit_path.clone(),
-                    capability: cap.clone(),
-                    decl_name: decl_name.to_owned(),
-                    call_chain: vec![format!("{unit_path}.{decl_name}")],
-                    span,
-                    denying_package: Some(ctx.unit_paths[d_idx].clone()),
-                    suggested_grant_line: ctx.active_root.format_grant_addition(unit_path, cap),
-                });
+                push_fallback_violation(ctx, u_idx, cap, decl_name, span, d_idx, violations);
             }
         }
     }
+}
+
+fn resolve_fallback_per_pkg(
+    ctx: &GrantCheckCtx<'_>,
+    cap: &Capability,
+    entries: &[(usize, &str, Span)],
+    violations: &mut Vec<GrantViolation>,
+) {
+    let mut best_denier: Vec<Option<usize>> = vec![None; entries.len()];
+    for (p_slot, idx) in ctx.pkg_indices.iter().enumerate() {
+        let any_denied = entries
+            .iter()
+            .any(|&(u_idx, _, _)| !idx.allows(ctx.inputs[u_idx].path, cap));
+        if !any_denied {
+            continue;
+        }
+        let unit_denies: Vec<bool> = ctx.unit_pkg.iter().map(|&p| p == Some(p_slot)).collect();
+        let u_state = propagate_deniers_unit(
+            ctx.dag,
+            &unit_denies,
+            ctx.unit_index,
+            ctx.inputs,
+            &ctx.unit_paths,
+        );
+        for (i, &(u_idx, _, _)) in entries.iter().enumerate() {
+            let inp = &ctx.inputs[u_idx];
+            if idx.allows(inp.path, cap) {
+                continue;
+            }
+            if let Some(d_idx) = u_state
+                .get(inp.unit.index())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .find(|&&d| ctx.inputs[d].package_id != inp.package_id)
+                .copied()
+            {
+                let d_k = (ctx.unit_paths[d_idx].as_str(), ctx.inputs[d_idx].package_id);
+                let replace = best_denier[i].is_none_or(|cur| {
+                    d_k < (ctx.unit_paths[cur].as_str(), ctx.inputs[cur].package_id)
+                });
+                if replace {
+                    best_denier[i] = Some(d_idx);
+                }
+            }
+        }
+    }
+    for (i, &(u_idx, decl_name, span)) in entries.iter().enumerate() {
+        if let Some(d_idx) = best_denier[i] {
+            push_fallback_violation(ctx, u_idx, cap, decl_name, span, d_idx, violations);
+        }
+    }
+}
+
+fn push_fallback_violation(
+    ctx: &GrantCheckCtx<'_>,
+    u_idx: usize,
+    cap: &Capability,
+    decl_name: &str,
+    span: Span,
+    d_idx: usize,
+    violations: &mut Vec<GrantViolation>,
+) {
+    let inp = &ctx.inputs[u_idx];
+    let unit_path = &ctx.unit_paths[u_idx];
+    violations.push(GrantViolation {
+        unit: inp.unit,
+        unit_path: unit_path.clone(),
+        capability: cap.clone(),
+        decl_name: decl_name.to_owned(),
+        call_chain: vec![format!("{unit_path}.{decl_name}")],
+        span,
+        denying_package: Some(ctx.unit_paths[d_idx].clone()),
+        suggested_grant_line: ctx.active_root.format_grant_addition(unit_path, cap),
+    });
 }

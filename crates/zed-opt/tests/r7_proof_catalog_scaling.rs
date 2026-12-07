@@ -24,7 +24,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, check_scaling,
 };
 use zed_hash::Digest;
-use zed_intern::SymId;
+use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_opt::proof_catalog::{
     ALL_OPTIMIZATION_UNLOCKS, NicheContext, analyze_ddg_proof_unlocks, classify_niche_unboxing,
@@ -34,9 +34,10 @@ use zed_opt::strategy::ALL_CLASSICAL_PASSES;
 use zed_span::Span;
 use zed_verify::{DisjointWriteWitness, HyperplaneWitness, TraceOrderCert};
 use zed_zir::{
-    DdgEdgeRank, DomainSummary, FrameAccessKind, FrameAccessSite, FrameBoundsProof,
-    FrameVarWindowSpec, FrameWindowPlan, IntInterval, RegionId, ThetaRetentionSpec,
-    ThetaStepCountSpec, ValueDdgRank, ValueId, VersionRank, ZirModule, ZirType,
+    ConstVal, DdgEdgeRank, DomainSummary, EdgeFact, FrameAccessKind, FrameAccessSite,
+    FrameBoundsProof, FrameVarWindowSpec, FrameWindowPlan, IntInterval, ModuleBuilder, ParamSpec,
+    RegionKind, ThetaRetentionSpec, ThetaStepCountSpec, ValueDdgRank, VersionRank, ZirModule,
+    ZirType,
 };
 
 #[global_allocator]
@@ -50,25 +51,93 @@ struct DdgBenchFixture {
 }
 
 fn build_ddg_bench_fixture(n: usize) -> DdgBenchFixture {
-    let mut module = ZirModule::new();
-    module.ddg_ranks.reserve(n);
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let Ok((region, params)) = b.create_region(
+        RegionKind::Function,
+        &[ParamSpec {
+            fact: EdgeFact::typed(ZirType::Int),
+            name: None,
+        }],
+    ) else {
+        return DdgBenchFixture {
+            module: ZirModule::new(),
+            cert: TraceOrderCert::new(Digest::ZERO, Vec::new(), Vec::new(), Vec::new()),
+        };
+    };
+    let root_param = params[0];
+    let mut ranks = Vec::with_capacity(n);
     let mut disjoint_witnesses = Vec::with_capacity(n / 4 + 1);
     let mut hp_witnesses = Vec::with_capacity(n / 8 + 1);
     let mut sites = Vec::with_capacity(n / 4 + 1);
+    let mut prev_val = root_param;
 
+    let mut step = 1u64;
     for i in 0..n {
-        let vid = ValueId(u32::try_from(i).unwrap_or(u32::MAX));
-        let src = if i == 0 {
-            None
+        let vid = if i == 0 {
+            root_param
+        } else if i % 8 == 7 || i % 4 == 2 {
+            let Ok((body, body_params)) = b.create_region(
+                RegionKind::ThetaBody,
+                &[ParamSpec {
+                    fact: EdgeFact::typed(ZirType::Int),
+                    name: None,
+                }],
+            ) else {
+                break;
+            };
+            let Ok((_, cond)) = b.emit_const(
+                body,
+                ConstVal::Bool(false),
+                EdgeFact::typed(ZirType::Bool),
+                Span::synthetic(),
+            ) else {
+                break;
+            };
+            let _ = b.set_region_results(body, &[cond, body_params[0]]);
+            let Ok((_, outs)) = b.emit_theta(
+                region,
+                body,
+                &[root_param],
+                &[EdgeFact::typed(ZirType::Int)],
+                Span::synthetic(),
+            ) else {
+                break;
+            };
+            step += 1;
+            ranks.push(ValueDdgRank::new(
+                body_params[0],
+                None,
+                DdgEdgeRank::Tier1Static,
+                VersionRank::new(0, step),
+            ));
+            ranks.push(ValueDdgRank::new(
+                cond,
+                None,
+                DdgEdgeRank::Tier1Static,
+                VersionRank::new(0, step),
+            ));
+            outs[0]
         } else {
-            Some(ValueId(u32::try_from(i - 1).unwrap_or(u32::MAX)))
+            let Ok((_, v)) = b.emit_const(
+                region,
+                ConstVal::Int(Int::from(i as i64)),
+                EdgeFact::typed(ZirType::Int),
+                Span::synthetic(),
+            ) else {
+                break;
+            };
+            v
         };
+        let src = if i == 0 { None } else { Some(prev_val) };
+        prev_val = vid;
+
         let rank = if i % 8 == 7 {
             let sid = u32::try_from(i / 8).unwrap_or(u32::MAX);
             hp_witnesses.push(HyperplaneWitness {
                 schedule_id: sid,
                 target_value: vid,
-                region: RegionId(0),
+                region,
                 normal: vec![1, 1],
                 deps: vec![vec![1, 0], vec![0, 1]],
             });
@@ -78,19 +147,15 @@ fn build_ddg_bench_fixture(n: usize) -> DdgBenchFixture {
             disjoint_witnesses.push(DisjointWriteWitness {
                 witness_id: wid,
                 target_value: vid,
-                region: RegionId(0),
+                region,
                 partition_keys: vec![0, 1],
             });
             DdgEdgeRank::Tier2DisjointWrite { witness_id: wid }
         } else {
             DdgEdgeRank::Tier1Static
         };
-        module.ddg_ranks.push(ValueDdgRank::new(
-            vid,
-            src,
-            rank,
-            VersionRank::new(0, (i as u64) + 1),
-        ));
+        step += 1;
+        ranks.push(ValueDdgRank::new(vid, src, rank, VersionRank::new(0, step)));
         if i % 4 == 0 {
             sites.push(FrameAccessSite {
                 var_slot: 0,
@@ -102,6 +167,17 @@ fn build_ddg_bench_fixture(n: usize) -> DdgBenchFixture {
         }
     }
 
+    let _ = b.set_region_results(region, &[prev_val]);
+    if let Ok(fid) = b.add_function(
+        interner.intern("bench_ddg"),
+        region,
+        true,
+        Span::synthetic(),
+    ) {
+        b.set_entry(fid);
+    }
+    let mut module = b.finish();
+    module.ddg_ranks = ranks;
     module.frame_plans.push(FrameWindowPlan {
         vars: vec![FrameVarWindowSpec {
             slot: 0,

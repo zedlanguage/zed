@@ -364,7 +364,7 @@ fn covers_export_hash_extended_ast_types_patterns_and_errors() {
 
     let mut interner = StringInterner::new();
     let src = r#"
-local op_mix(a: int, b: int) -> int = a + b;
+local op_mix(positional a: int, positional b: int) -> int = a + b;
 struct Base(positional T) { x: T }
 struct Derived { import Base(int), y: int = 1 }
 type Wrapped = Base(int);
@@ -404,7 +404,7 @@ _ = print("wild-bind");
 
     // Rename local infix helper & match binders — export digest must stay identical.
     let src_renamed = r#"
-local helper_renamed(p: int, q: int) -> int = p + q;
+local helper_renamed(positional p: int, positional q: int) -> int = p + q;
 struct Base(positional T) { x: T }
 struct Derived { import Base(int), y: int = 1 }
 type Wrapped = Base(int);

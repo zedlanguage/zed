@@ -5,7 +5,7 @@
 
 use zed_hash::FastHashMap;
 use zed_verify::egraph_verify::{
-    CertJustification, CertLawFlags, CertNode, CertStep, CertTermId, EGraphCert,
+    CertJustification, CertLawFlags, CertNode, CertSort, CertStep, CertTermId, EGraphCert,
     TraceOrderPreservationWitness,
 };
 
@@ -153,6 +153,7 @@ pub(crate) struct CertEmitter<'a> {
     max_steps: usize,
     active_flags: CertLawFlags,
     extra_secret_vars: Vec<u32>,
+    var_sorts: Vec<(u32, CertSort)>,
 }
 
 impl<'a> CertEmitter<'a> {
@@ -161,6 +162,9 @@ impl<'a> CertEmitter<'a> {
         rule_map: FastHashMap<u32, &'a EGraphRewriteRule>,
         cfg: &CertEmitConfig,
     ) -> Self {
+        let mut var_sorts = cfg.var_sorts.clone();
+        var_sorts.sort_by_key(|&(v, _)| v);
+        var_sorts.dedup_by_key(|(v, _)| *v);
         Self {
             eg,
             lca: ProofTreeIndex::build(eg),
@@ -172,6 +176,7 @@ impl<'a> CertEmitter<'a> {
             max_steps: cfg.max_steps,
             active_flags: cfg.active_flags,
             extra_secret_vars: cfg.extra_secret_vars.clone(),
+            var_sorts,
         }
     }
 
@@ -399,6 +404,7 @@ impl<'a> CertEmitter<'a> {
             .with_secrets(secret_vars, secret_roots)
             .with_active_flags(self.active_flags)
             .with_trace_preservation(trace_preservation)
+            .with_var_sorts(self.var_sorts)
     }
 }
 

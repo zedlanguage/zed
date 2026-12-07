@@ -18,6 +18,7 @@ mod ir_pwl_newton;
 mod ir_remez;
 mod model;
 mod plan;
+mod plan_pwl;
 mod reference;
 mod types;
 
@@ -31,7 +32,8 @@ pub use exec::{
     exec_bilinear_i64_jit,
 };
 pub use model::{ApproxCodegenInspection, ApproxMathError, ApproxMathOp, ApproxMathPlan, PwlTable};
-pub use plan::{plan_bilinear_kernel, select_newton_plan, select_remez_plan, synthesize_pwl_lut};
+pub use plan::{plan_bilinear_kernel, select_newton_plan, select_remez_plan};
+pub use plan_pwl::synthesize_pwl_lut;
 pub use reference::{
     eval_approx_func_exact, eval_de_groote_quat_i64_ref, eval_gauss_complex_i64_ref,
     eval_karatsuba_2limb_i64_ref, eval_newton_func_exact, eval_strassen_2x2_f32_ref,

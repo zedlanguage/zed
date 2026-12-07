@@ -17,6 +17,7 @@
 
 /// Checked-in `BilinearCert` replay lowering and `FPTaylor` float Strassen verification.
 pub mod lower;
+mod strassen_rec;
 /// Checked-in exact-integer `BilinearCert` scheme templates.
 pub mod templates;
 /// Carrier descriptors, lowering policies, decisions, and fail-closed errors.
@@ -24,7 +25,7 @@ pub mod types;
 
 pub use lower::{
     build_strassen_winograd_entry_dag, verify_and_lower_bilinear, verify_custom_bilinear_cert,
-    verify_float_strassen_fptaylor,
+    verify_float_strassen_fptaylor, verify_float_strassen_fptaylor_for_size,
 };
 pub use templates::{
     checked_in_template_cert, de_groote_quat_8mul_cert, eval_bilinear_cert_exact,

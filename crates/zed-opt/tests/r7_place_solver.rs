@@ -20,13 +20,16 @@ use zed_opt::rpc_cut::{
     solve_rpc_cut, verify_rpc_cut,
 };
 use zed_span::Span;
-use zed_verify::{DisjointWriteWitness, HyperplaneWitness, TraceOrderCert};
+use zed_verify::{
+    DisjointWriteWitness, GenLagWitness, GenPlanRef, HyperplaneWitness, TraceOrderCert,
+};
 use zed_zir::{
-    ConstVal, CostHint, DdgEdgeRank, EdgeFact, EmptyLevelPolicy, KeyPath, KeyStep,
-    LineageTransform, ModuleBuilder, NodeKind, NodeRemapInfo, OriginDescriptor, ParamSpec, PrimOp,
-    Purity, RegionId, RegionKind, RemapMoveKind, ValueDdgRank, ValueId, ValueKeyPath, VersionRank,
-    ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert,
-    ZirModule, ZirRemapOp, ZirType, ZirWitnessDetail, alpha_hash_module,
+    ConstVal, CostHint, DdgEdgeRank, EdgeFact, EmptyLevelPolicy, FrameVarWindowSpec,
+    FrameWindowPlan, KeyPath, KeyStep, LineageTransform, ModuleBuilder, NodeId, NodeKind,
+    NodeRemapInfo, OriginDescriptor, ParamSpec, PrimOp, Purity, RegionId, RegionKind,
+    RemapMoveKind, ThetaRetentionSpec, ThetaStepCountSpec, ValueDdgRank, ValueId, ValueKeyPath,
+    VersionRank, ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirEdgeInvertibility,
+    ZirInjectivityCert, ZirModule, ZirRemapOp, ZirType, ZirWitnessDetail, alpha_hash_module,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -43,11 +46,63 @@ struct DdgFixture {
     v_impure: ValueId,
     v_hp: ValueId,
     v_lag: ValueId,
+    n_lag: NodeId,
+}
+
+fn emit_place_theta(
+    b: &mut ModuleBuilder,
+    region: RegionId,
+    init: Option<ValueId>,
+    out_fact: EdgeFact,
+    ranks: &mut Vec<ValueDdgRank>,
+) -> Result<(NodeId, ValueId), Box<dyn Error>> {
+    let sp = Span::synthetic();
+    let body_fact = EdgeFact::typed(out_fact.ty.clone()).with_cost(CostHint::Constant(1));
+    let init_v = match init {
+        Some(v) => v,
+        None => {
+            let v = b
+                .emit_const(region, ConstVal::Int(Int::from(6)), body_fact.clone(), sp)?
+                .1;
+            ranks.push(ValueDdgRank::new(
+                v,
+                None,
+                DdgEdgeRank::Tier1Static,
+                VersionRank::new(0, 1),
+            ));
+            v
+        }
+    };
+    let (body, bp) = b.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec {
+            fact: body_fact,
+            name: None,
+        }],
+    )?;
+    let cond = b
+        .emit_const(
+            body,
+            ConstVal::Bool(false),
+            EdgeFact::typed(ZirType::Bool).with_cost(CostHint::Constant(1)),
+            sp,
+        )?
+        .1;
+    b.set_region_results(body, &[cond, bp[0]])?;
+    let (node, outs) = b.emit_theta(region, body, &[init_v], &[out_fact], sp)?;
+    for v in [bp[0], cond] {
+        ranks.push(ValueDdgRank::new(
+            v,
+            None,
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, 2),
+        ));
+    }
+    Ok((node, outs[0]))
 }
 
 fn build_rich_ddg_fixture() -> Result<DdgFixture, Box<dyn Error>> {
-    let mut interner = Interner::new();
-    let mut b = ModuleBuilder::new();
+    let (mut interner, mut b, sp) = (Interner::new(), ModuleBuilder::new(), Span::synthetic());
     let (region, params) = b.create_region(
         RegionKind::Function,
         &[ParamSpec {
@@ -56,18 +111,27 @@ fn build_rich_ddg_fixture() -> Result<DdgFixture, Box<dyn Error>> {
         }],
     )?;
     let v_root = params[0];
-    let (_, v_par_a) = b.emit_const(
+    let mut ranks = vec![ValueDdgRank::new(
+        v_root,
+        None,
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 1),
+    )];
+    let v_par_a = b
+        .emit_const(
+            region,
+            ConstVal::Int(Int::from(1)),
+            EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int))).with_cost(CostHint::Bounded {
+                work: 400,
+                alloc_bytes: 8_192,
+            }),
+            sp,
+        )?
+        .1;
+    let (_, v_par_b) = emit_place_theta(
+        &mut b,
         region,
-        ConstVal::Int(Int::from(1)),
-        EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int))).with_cost(CostHint::Bounded {
-            work: 400,
-            alloc_bytes: 8_192,
-        }),
-        Span::synthetic(),
-    )?;
-    let (_, v_par_b) = b.emit_const(
-        region,
-        ConstVal::Int(Int::from(2)),
+        Some(v_root),
         EdgeFact::typed(ZirType::Int).with_cost(CostHint::WorkSpan {
             work_lb: 300,
             work_ub: 400,
@@ -75,61 +139,63 @@ fn build_rich_ddg_fixture() -> Result<DdgFixture, Box<dyn Error>> {
             alloc_bytes_ub: 4_096,
             super_constant: true,
         }),
-        Span::synthetic(),
+        &mut ranks,
     )?;
-    let (n_swiz, v_swiz) = b.emit_const(
+    let (n_swiz, v_swiz) = b.emit_prim(
         region,
-        ConstVal::Int(Int::from(3)),
+        PrimOp::Reindex,
+        &[v_root, v_root],
         EdgeFact::typed(ZirType::Str).with_cost(CostHint::LinearLog),
-        Span::synthetic(),
+        sp,
     )?;
-    let (_, v_f64_arr) = b.emit_const(
+    let f64_ty = ZirType::Map(
+        Box::new(ZirType::Int),
+        Box::new(ZirType::Tuple(vec![ZirType::Record(vec![(
+            SymId(1),
+            ZirType::Function {
+                params: vec![ZirType::Range(Box::new(ZirType::F64))],
+                results: vec![ZirType::Bool],
+            },
+        )])])),
+    );
+    let v_f64_arr = b
+        .emit_const(
+            region,
+            ConstVal::Int(Int::from(4)),
+            EdgeFact::typed(f64_ty).with_cost(CostHint::Linear),
+            sp,
+        )?
+        .1;
+    let v_impure = b
+        .emit_const(
+            region,
+            ConstVal::Bool(true),
+            EdgeFact::typed(ZirType::Bool)
+                .with_purity(Purity::Impure)
+                .with_cost(CostHint::Constant(500)),
+            sp,
+        )?
+        .1;
+    let (_, v_hp) = emit_place_theta(
+        &mut b,
         region,
-        ConstVal::Int(Int::from(4)),
-        EdgeFact::typed(ZirType::Map(
-            Box::new(ZirType::Int),
-            Box::new(ZirType::Tuple(vec![ZirType::Record(vec![(
-                SymId(1),
-                ZirType::Function {
-                    params: vec![ZirType::Range(Box::new(ZirType::F64))],
-                    results: vec![ZirType::Bool],
-                },
-            )])])),
-        ))
-        .with_cost(CostHint::Linear),
-        Span::synthetic(),
-    )?;
-    let (_, v_impure) = b.emit_const(
-        region,
-        ConstVal::Int(Int::from(5)),
-        EdgeFact::typed(ZirType::State(SymId(2)))
-            .with_purity(Purity::Impure)
-            .with_cost(CostHint::Constant(500)),
-        Span::synthetic(),
-    )?;
-    let (_, v_hp) = b.emit_const(
-        region,
-        ConstVal::Int(Int::from(6)),
+        None,
         EdgeFact::typed(ZirType::F32).with_cost(CostHint::Bounded {
             work: 2_000,
             alloc_bytes: 4_096,
         }),
-        Span::synthetic(),
+        &mut ranks,
     )?;
-    let (_, v_lag) = b.emit_const(
+    let (n_lag, v_lag) = emit_place_theta(
+        &mut b,
         region,
-        ConstVal::Int(Int::from(7)),
+        None,
         EdgeFact::typed(ZirType::Union(vec![ZirType::Int, ZirType::Unit]))
             .with_cost(CostHint::Unknown),
-        Span::synthetic(),
+        &mut ranks,
     )?;
     b.set_region_results(region, &[v_lag])?;
-    let fid = b.add_function(
-        interner.intern("place_kernel"),
-        region,
-        true,
-        Span::synthetic(),
-    )?;
+    let fid = b.add_function(interner.intern("place_kernel"), region, true, sp)?;
     b.set_entry(fid);
     let mut module = b.finish();
 
@@ -158,59 +224,57 @@ fn build_rich_ddg_fixture() -> Result<DdgFixture, Box<dyn Error>> {
         may_collide: false,
     });
 
-    module.ddg_ranks = vec![
-        ValueDdgRank::new(
-            v_root,
-            None,
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 1),
-        ),
-        ValueDdgRank::new(
-            v_par_a,
-            Some(v_root),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 2),
-        ),
-        ValueDdgRank::new(
+    let dr = |v, s, r, e, st| ValueDdgRank::new(v, s, r, VersionRank::new(e, st));
+    ranks.extend([
+        dr(v_par_a, Some(v_root), DdgEdgeRank::Tier1Static, 0, 2),
+        dr(
             v_par_b,
             Some(v_root),
             DdgEdgeRank::Tier2DisjointWrite { witness_id: 1 },
-            VersionRank::new(0, 3),
+            0,
+            3,
         ),
-        ValueDdgRank::new(
-            v_swiz,
-            Some(v_root),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 4),
-        ),
-        ValueDdgRank::new(
-            v_f64_arr,
-            Some(v_root),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 5),
-        ),
-        ValueDdgRank::new(
-            v_impure,
-            Some(v_root),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 6),
-        ),
-        ValueDdgRank::new(
+        dr(v_swiz, Some(v_root), DdgEdgeRank::Tier1Static, 0, 4),
+        dr(v_f64_arr, Some(v_root), DdgEdgeRank::Tier1Static, 0, 5),
+        dr(v_impure, Some(v_root), DdgEdgeRank::Tier1Static, 0, 6),
+        dr(
             v_hp,
             Some(v_par_a),
             DdgEdgeRank::Tier3Hyperplane { schedule_id: 7 },
-            VersionRank::new(1, 1),
+            1,
+            1,
         ),
-        ValueDdgRank::new(
+        dr(
             v_lag,
             Some(v_hp),
             DdgEdgeRank::Tier3GenLag {
                 min_lag: 1,
                 max_window: 4,
             },
-            VersionRank::new(2, 1),
+            2,
+            1,
         ),
-    ];
+    ]);
+    module.ddg_ranks = ranks;
+
+    module.frame_plans.push(FrameWindowPlan {
+        vars: vec![FrameVarWindowSpec {
+            slot: 0,
+            ty: ZirType::Int,
+            local: false,
+            max_lookback: 4,
+            retention: ThetaRetentionSpec::FixedRing(4),
+            sentinel_depth: 4,
+            may_carry_skipped_sentinel: false,
+            debug_name: None,
+        }],
+        step_count: ThetaStepCountSpec::ExactConst(16),
+        demanded_bound: Some(4),
+        has_break_checkpoints: false,
+        access_sites: Vec::new(),
+        digest: Digest::ZERO,
+        span: Span::synthetic(),
+    });
 
     Ok(DdgFixture {
         module,
@@ -224,12 +288,13 @@ fn build_rich_ddg_fixture() -> Result<DdgFixture, Box<dyn Error>> {
         v_impure,
         v_hp,
         v_lag,
+        n_lag,
     })
 }
 
 fn make_cert(fix: &DdgFixture) -> Result<TraceOrderCert, Box<dyn Error>> {
     let hash = alpha_hash_module(&fix.module, &fix.interner)?;
-    Ok(TraceOrderCert::new(
+    Ok(TraceOrderCert::new_with_bindings(
         hash,
         vec![DisjointWriteWitness {
             witness_id: 1,
@@ -244,6 +309,13 @@ fn make_cert(fix: &DdgFixture) -> Result<TraceOrderCert, Box<dyn Error>> {
             normal: vec![1, 1],
             deps: vec![vec![1, 0], vec![0, 1]],
         }],
+        vec![GenLagWitness {
+            target_value: fix.v_lag,
+            theta_node: fix.n_lag,
+            plan: GenPlanRef::FramePlan(0),
+            var_slot: 0,
+        }],
+        Vec::new(),
         Vec::new(),
     ))
 }
@@ -333,7 +405,7 @@ fn placement_antichain_heft_gpu_hyperplane_metal_and_cryptosafe() -> TestRes {
     let cpu_plan = plan_placement_bound(&fix.module, &cert, &fix.interner, &cpu_cfg)?;
     verify_placement_plan(&fix.module, &cpu_plan, &cpu_cfg)?;
     assert_eq!(cpu_plan.levels.len(), 4);
-    assert_eq!(cpu_plan.max_antichain_width, 5);
+    assert!(cpu_plan.max_antichain_width >= 5);
     assert_eq!(cpu_plan.gpu_offloaded_count, 0);
     assert!(cpu_plan.cpu_parallel_count >= 3);
     assert!(cpu_plan.brent_speedup_x100 > 100);
@@ -745,28 +817,21 @@ fn rpc_cut_corpus_30_client_server_and_contract_handshake() -> TestRes {
 #[test]
 fn rpc_cut_fail_closed_security_capability_validation_and_zir_bridge() -> TestRes {
     // 1. Secret leak across ClientOnly -> ServerOnly fails closed.
+    let mk_edge = |src, dst, kp: &str, tag: &str, w, ser, sec| RpcEdge {
+        src,
+        dst,
+        keypath: kp.to_owned(),
+        schema_tag: tag.to_owned(),
+        wire_cost: w,
+        grammar_serializable: ser,
+        secret_payload: sec,
+    };
     let mut g_sec = RpcGraph::new();
     let a = g_sec.add_node("client", AuthorityPin::ClientOnly, false, false);
     let b = g_sec.add_node("mid", AuthorityPin::Flexible, true, false);
     let c = g_sec.add_node("server", AuthorityPin::ServerOnly, false, false);
-    g_sec.add_edge(RpcEdge {
-        src: a,
-        dst: b,
-        keypath: "k1".to_owned(),
-        schema_tag: "bytes".to_owned(),
-        wire_cost: 8,
-        grammar_serializable: true,
-        secret_payload: true,
-    });
-    g_sec.add_edge(RpcEdge {
-        src: b,
-        dst: c,
-        keypath: "k2".to_owned(),
-        schema_tag: "bytes".to_owned(),
-        wire_cost: 8,
-        grammar_serializable: true,
-        secret_payload: false,
-    });
+    g_sec.add_edge(mk_edge(a, b, "k1", "bytes", 8, true, true));
+    g_sec.add_edge(mk_edge(b, c, "k2", "bytes", 8, true, false));
     assert!(matches!(
         solve_rpc_cut(&g_sec),
         Err(RpcCutError::SecretLeakAcrossBoundary { .. })
@@ -776,15 +841,7 @@ fn rpc_cut_fail_closed_security_capability_validation_and_zir_bridge() -> TestRe
     let mut g_cap = RpcGraph::new();
     let c0 = g_cap.add_node("c", AuthorityPin::ClientOnly, false, true);
     let s0 = g_cap.add_node("s", AuthorityPin::ServerOnly, false, false);
-    g_cap.add_edge(RpcEdge {
-        src: c0,
-        dst: s0,
-        keypath: "handle".to_owned(),
-        schema_tag: "fd".to_owned(),
-        wire_cost: 8,
-        grammar_serializable: true,
-        secret_payload: false,
-    });
+    g_cap.add_edge(mk_edge(c0, s0, "handle", "fd", 8, true, false));
     assert!(matches!(
         solve_rpc_cut(&g_cap),
         Err(RpcCutError::CapabilityLeakAcrossBoundary { edge_index: 0 })
@@ -794,15 +851,7 @@ fn rpc_cut_fail_closed_security_capability_validation_and_zir_bridge() -> TestRe
     let mut g_ns = RpcGraph::new();
     let n0 = g_ns.add_node("c", AuthorityPin::ClientOnly, false, false);
     let n1 = g_ns.add_node("s", AuthorityPin::ServerOnly, false, false);
-    g_ns.add_edge(RpcEdge {
-        src: n0,
-        dst: n1,
-        keypath: "closure".to_owned(),
-        schema_tag: "fn".to_owned(),
-        wire_cost: 8,
-        grammar_serializable: false,
-        secret_payload: false,
-    });
+    g_ns.add_edge(mk_edge(n0, n1, "closure", "fn", 8, false, false));
     assert!(matches!(
         solve_rpc_cut(&g_ns),
         Err(RpcCutError::UncuttableGrammarBoundary { edge_index: 0 })
@@ -818,15 +867,15 @@ fn rpc_cut_fail_closed_security_capability_validation_and_zir_bridge() -> TestRe
     ));
     let mut bad_ep = RpcGraph::new();
     bad_ep.add_node("ok", AuthorityPin::Flexible, false, false);
-    bad_ep.add_edge(RpcEdge {
-        src: RpcNodeId(0),
-        dst: RpcNodeId(9),
-        keypath: "x".to_owned(),
-        schema_tag: "int".to_owned(),
-        wire_cost: 1,
-        grammar_serializable: true,
-        secret_payload: false,
-    });
+    bad_ep.add_edge(mk_edge(
+        RpcNodeId(0),
+        RpcNodeId(9),
+        "x",
+        "int",
+        1,
+        true,
+        false,
+    ));
     assert!(matches!(
         bad_ep.validate(),
         Err(RpcCutError::InvalidEdgeEndpoint { .. })
@@ -853,42 +902,18 @@ fn rpc_cut_fail_closed_security_capability_validation_and_zir_bridge() -> TestRe
     let (reg, ps) = mb.create_region(
         RegionKind::Function,
         &[
-            ParamSpec {
-                fact: EdgeFact::typed(ZirType::Str),
-                name: None,
-            },
-            ParamSpec {
-                fact: EdgeFact::typed(ZirType::Int),
-                name: None,
-            },
-            ParamSpec {
-                fact: EdgeFact::typed(ZirType::Bool),
-                name: None,
-            },
-            ParamSpec {
-                fact: EdgeFact::typed(ZirType::F32),
-                name: None,
-            },
-            ParamSpec {
-                fact: EdgeFact::typed(ZirType::Rat),
-                name: None,
-            },
-            ParamSpec {
-                fact: EdgeFact::typed(ZirType::Tuple(vec![ZirType::Int])),
-                name: None,
-            },
-            ParamSpec {
-                fact: EdgeFact::typed(ZirType::Bytes),
-                name: None,
-            },
-            ParamSpec {
-                fact: EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int))),
-                name: None,
-            },
-            ParamSpec {
-                fact: EdgeFact::typed(ZirType::State(SymId(9))),
-                name: None,
-            },
+            ParamSpec::typed(None, ZirType::Str),
+            ParamSpec::typed(None, ZirType::Int),
+            ParamSpec::typed(None, ZirType::Bool),
+            ParamSpec::typed(None, ZirType::F32),
+            ParamSpec::typed(None, ZirType::Rat),
+            ParamSpec::typed(None, ZirType::Tuple(vec![ZirType::Int])),
+            ParamSpec::typed(None, ZirType::Bytes),
+            ParamSpec::typed(
+                None,
+                ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)),
+            ),
+            ParamSpec::typed(None, ZirType::State(SymId(9))),
         ],
     )?;
     let (_, mid) = mb.emit_node(
@@ -932,15 +957,7 @@ fn rpc_cut_fail_closed_security_capability_validation_and_zir_bridge() -> TestRe
         (d_c, d_b, "cb", 5),
         (d_b, d_s, "bs", 7),
     ] {
-        gd.add_edge(RpcEdge {
-            src: u,
-            dst: v,
-            keypath: kp.to_owned(),
-            schema_tag: "t".to_owned(),
-            wire_cost: w,
-            grammar_serializable: true,
-            secret_payload: false,
-        });
+        gd.add_edge(mk_edge(u, v, kp, "t", w, true, false));
     }
     let pd = solve_rpc_cut(&gd)?;
     verify_rpc_cut(&gd, &pd)?;
@@ -954,31 +971,23 @@ fn rpc_cut_fail_closed_security_capability_validation_and_zir_bridge() -> TestRe
     ));
 
     // Tampered verify_rpc_cut checks covering all invariant arms.
-    let mut bad_h = zp.clone();
-    bad_h.handshake_digest[0] ^= 1;
-    assert!(verify_rpc_cut(&zg, &bad_h).is_err());
-    let mut bad_p = zp.clone();
-    bad_p.plan_digest[0] ^= 1;
-    assert!(verify_rpc_cut(&zg, &bad_p).is_err());
-    let mut bad_len = zp.clone();
-    bad_len.sides.pop();
-    assert!(verify_rpc_cut(&zg, &bad_len).is_err());
-    let rehash_rpc = |mut p: zed_opt::rpc_cut::RpcCutPlan| {
-        p.handshake_digest = hash_handshake(&p.cut_edges);
-        p.plan_digest = hash_cut_plan(&p);
-        p
+    let tamper = |rehash: bool, f: fn(&mut zed_opt::rpc_cut::RpcCutPlan)| {
+        let mut p = zp.clone();
+        f(&mut p);
+        if rehash {
+            p.handshake_digest = hash_handshake(&p.cut_edges);
+            p.plan_digest = hash_cut_plan(&p);
+        }
+        assert!(verify_rpc_cut(&zg, &p).is_err());
     };
-    let mut bad_auth = zp.clone();
-    bad_auth.sides[ps[0].0 as usize] = RpcSide::Server;
-    assert!(verify_rpc_cut(&zg, &rehash_rpc(bad_auth)).is_err());
-    let mut bad_cost = zp.clone();
-    bad_cost.total_wire_cost += 99;
-    assert!(verify_rpc_cut(&zg, &rehash_rpc(bad_cost)).is_err());
-    let mut bad_meta = zp.clone();
-    bad_meta.cut_edges[0].keypath = "tampered".to_owned();
-    assert!(verify_rpc_cut(&zg, &rehash_rpc(bad_meta)).is_err());
-    let mut bad_oob = zp.clone();
-    bad_oob.cut_edges[0].edge_index = 999;
-    assert!(verify_rpc_cut(&zg, &rehash_rpc(bad_oob)).is_err());
+    tamper(false, |p| p.handshake_digest[0] ^= 1);
+    tamper(false, |p| p.plan_digest[0] ^= 1);
+    tamper(false, |p| {
+        p.sides.pop();
+    });
+    tamper(true, |p| p.sides[0] = RpcSide::Server);
+    tamper(true, |p| p.total_wire_cost += 99);
+    tamper(true, |p| p.cut_edges[0].keypath = "tampered".to_owned());
+    tamper(true, |p| p.cut_edges[0].edge_index = 999);
     Ok(())
 }

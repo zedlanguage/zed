@@ -75,6 +75,7 @@ pub struct AstArena {
     type_facets: Vec<(TypeId, Vec<TypeFacet>)>,
     call_arg_sort_dirs: Vec<((ExprId, u32), SortDir)>,
     annot_arg_sort_dirs: Vec<((DeclId, u32, u32), SortDir)>,
+    annot_expr_arg_sort_dirs: Vec<((ExprId, u32, u32), SortDir)>,
     expr_param_pats: Vec<((ExprId, u32), PatId)>,
     decl_param_pats: Vec<((DeclId, u32), PatId)>,
 }
@@ -105,6 +106,7 @@ impl AstArena {
             type_facets: Vec::new(),
             call_arg_sort_dirs: Vec::new(),
             annot_arg_sort_dirs: Vec::new(),
+            annot_expr_arg_sort_dirs: Vec::new(),
             expr_param_pats: Vec::new(),
             decl_param_pats: Vec::new(),
         }
@@ -372,6 +374,35 @@ impl AstArena {
             .binary_search_by_key(&(decl, annot_idx, arg_idx), |&(k, _)| k)
             .ok()
             .map(|idx| self.annot_arg_sort_dirs[idx].1)
+    }
+
+    /// Attaches a [`SortDir`] (`asc` / `desc`) to argument `arg_idx` of annotation `annot_idx` on expression `expr`.
+    pub fn set_annot_expr_arg_sort_dir(
+        &mut self,
+        expr: ExprId,
+        annot_idx: u32,
+        arg_idx: u32,
+        dir: SortDir,
+    ) {
+        insert_sorted_kv(
+            &mut self.annot_expr_arg_sort_dirs,
+            (expr, annot_idx, arg_idx),
+            dir,
+        );
+    }
+
+    /// Returns the [`SortDir`] attached to argument `arg_idx` of annotation `annot_idx` on expression `expr`, if any.
+    #[must_use]
+    pub fn annot_expr_arg_sort_dir(
+        &self,
+        expr: ExprId,
+        annot_idx: u32,
+        arg_idx: u32,
+    ) -> Option<SortDir> {
+        self.annot_expr_arg_sort_dirs
+            .binary_search_by_key(&(expr, annot_idx, arg_idx), |&(k, _)| k)
+            .ok()
+            .map(|idx| self.annot_expr_arg_sort_dirs[idx].1)
     }
 
     /// Attaches a tuple-destructuring parameter [`PatId`] to parameter `param_idx` of lambda `expr`.

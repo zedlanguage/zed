@@ -252,4 +252,43 @@ pub enum EGraphVerifyError {
         /// Pre-rewrite value handle.
         before_value: ValueId,
     },
+    /// `var_sorts` table was unsorted or contained duplicate variable entries.
+    #[error("var_sorts annotation table is not strictly ascending and unique")]
+    NonCanonicalVarSortTable,
+    /// Cross-carrier sort mismatch inside a term, rewrite step, or proof endpoint.
+    #[error("step {step}: carrier sort mismatch between ({lhs}, {rhs})")]
+    SortMismatch {
+        /// Failing step index (or `0` during arena validation).
+        step: usize,
+        /// Left or offending term.
+        lhs: CertTermId,
+        /// Right or peer term.
+        rhs: CertTermId,
+    },
+    /// Annihilating or operand-discarding rewrite attempted to erase a potentially faulting term.
+    #[error("step {step}: non-total operand erasure violation between ({lhs}, {rhs})")]
+    TotalityViolation {
+        /// Failing step index.
+        step: usize,
+        /// Left term.
+        lhs: CertTermId,
+        /// Right term.
+        rhs: CertTermId,
+    },
+    /// Float cancellation rewrite applied to a potentially NaN or infinite operand.
+    #[error("step {step}: non-finite float cancellation violation between ({lhs}, {rhs})")]
+    NonFiniteFloatViolation {
+        /// Failing step index.
+        step: usize,
+        /// Left term.
+        lhs: CertTermId,
+        /// Right term.
+        rhs: CertTermId,
+    },
+    /// `before_module` / `after_module` did not structurally match `cert.initial_root` / `cert.final_root`.
+    #[error("e-graph certificate module binding mismatch: {reason}")]
+    ModuleBindingMismatch {
+        /// Human-readable cause.
+        reason: &'static str,
+    },
 }

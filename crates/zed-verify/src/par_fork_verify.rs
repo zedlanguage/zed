@@ -13,16 +13,33 @@
 
 #![forbid(unsafe_code)]
 
+mod crypto;
+mod spec;
+
 use thiserror::Error;
 use zed_ds::DenseMap;
-use zed_hash::FastHashMap;
+use zed_hash::FastHashSet;
 use zed_zir::{
-    ApplyTarget, DagInputSource, DagSchedulePlan, ForkMode, FuncId, JoinMode, NodeId, NodeKind,
-    ParForkPlan, PortOp, PrimOp, RcPlanError, RegionId, ShareError, ShareRoots, ValueId,
-    VersionRank, ZirError, ZirModule, analyze_share, plan_module_rc,
-    validate_dag_acyclic_and_transitive_reduced, validate_module, verify_rc_balance,
-    verify_share_plan,
+    DagInputSource, DagSchedulePlan, ForkMode, FuncId, JoinMode, NodeId, NodeKind, ParForkPlan,
+    RcPlanError, RegionId, ShareError, ShareRoots, ValueId, VersionRank, ZirError, ZirModule,
+    analyze_share, plan_module_rc, validate_dag_acyclic_and_transitive_reduced, validate_module,
+    verify_rc_balance, verify_share_plan,
 };
+
+use self::crypto::DerivedCryptosafe;
+use self::spec::verify_speculative_arms;
+
+/// Independent caller-supplied `@cryptosafe` / `#secret` verification policy
+/// enforced even when untrusted attached [`ParForkPlan::cryptosafe`] is `false`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParForkVerifyPolicy {
+    /// Functions statically marked `@cryptosafe`.
+    pub cryptosafe_funcs: FastHashSet<FuncId>,
+    /// Regions statically inside `@cryptosafe` scope.
+    pub cryptosafe_regions: FastHashSet<RegionId>,
+    /// Values statically tainted `#secret`.
+    pub secret_values: FastHashSet<ValueId>,
+}
 
 /// Typed failure returned by [`verify_par_fork_module`].
 #[derive(Debug, Error)]
@@ -104,9 +121,21 @@ pub fn verify_par_fork_module(
     module: &ZirModule,
     share_roots: &ShareRoots,
 ) -> Result<ParForkVerifyReport, ParForkVerifyError> {
+    verify_par_fork_module_with_policy(module, share_roots, &ParForkVerifyPolicy::default())
+}
+
+/// Independently certifies all five `R7-02b` static invariants on `module`
+/// while additionally enforcing caller-supplied `@cryptosafe` / `#secret`
+/// scopes independently of self-reported [`ParForkPlan::cryptosafe`] flags.
+pub fn verify_par_fork_module_with_policy(
+    module: &ZirModule,
+    share_roots: &ShareRoots,
+    policy: &ParForkVerifyPolicy,
+) -> Result<ParForkVerifyReport, ParForkVerifyError> {
     let mut report = ParForkVerifyReport::default();
     let plan_by_node = index_par_fork_plans(module)?;
     let rank_by_val = build_rank_map(module);
+    let derived_cs = DerivedCryptosafe::compute(module, policy);
     for (nid, node) in module.nodes.iter_enumerated() {
         match node.kind {
             NodeKind::ParFork {
@@ -126,13 +155,14 @@ pub fn verify_par_fork_module(
                     nid,
                     (join_mode, fork_mode, spec_arm_mask, branches),
                     plan,
+                    &derived_cs,
                     &mut report,
                 )?;
             }
             NodeKind::DagSchedule {
                 fork_mode,
+                chunks,
                 schedule_idx,
-                ..
             } => {
                 let s_idx = schedule_idx as usize;
                 let Some(plan) = module.dag_schedule_plan(schedule_idx) else {
@@ -143,10 +173,13 @@ pub fn verify_par_fork_module(
                 };
                 verify_dag_schedule_node(
                     module,
+                    nid,
                     s_idx,
                     fork_mode,
+                    chunks,
                     plan,
                     &rank_by_val,
+                    &derived_cs,
                     &mut report,
                 )?;
             }
@@ -180,6 +213,7 @@ fn verify_par_fork_node(
     nid: NodeId,
     spec: (JoinMode, ForkMode, u32, zed_zir::IdSpan),
     plan: &ParForkPlan,
+    derived_cs: &DerivedCryptosafe,
     report: &mut ParForkVerifyReport,
 ) -> Result<(), ParForkVerifyError> {
     let (join_mode, fork_mode, spec_arm_mask, branches) = spec;
@@ -189,7 +223,9 @@ fn verify_par_fork_node(
     } else {
         report.parallel_fork_count += 1;
     }
-    if plan.cryptosafe {
+    let br_ids = module.par_fork_branches(branches).unwrap_or(&[]);
+    let is_cryptosafe = plan.cryptosafe || derived_cs.node_is_cryptosafe(module, nid, br_ids);
+    if is_cryptosafe {
         if matches!(join_mode, JoinMode::SpeculativeSelect) {
             return Err(ParForkVerifyError::CryptosafeViolation {
                 node: nid,
@@ -218,77 +254,6 @@ fn verify_par_fork_node(
     Ok(())
 }
 
-enum SpecFrame {
-    Region(RegionId),
-    EnterFunc(FuncId, NodeId),
-    LeaveFunc(FuncId),
-}
-
-fn verify_speculative_arms(
-    module: &ZirModule,
-    nid: NodeId,
-    spec_arm_mask: u32,
-    branches: zed_zir::IdSpan,
-) -> Result<(), ParForkVerifyError> {
-    let br_ids = module.par_fork_branches(branches).unwrap_or(&[]);
-    let mut stack: Vec<SpecFrame> = Vec::new();
-    let mut colors: FastHashMap<FuncId, u8> = FastHashMap::default();
-    for (arm_idx, &br_id) in br_ids.iter().skip(1).enumerate() {
-        if arm_idx >= 32 || (spec_arm_mask & (1u32 << arm_idx)) == 0 {
-            continue;
-        }
-        stack.clear();
-        colors.clear();
-        stack.push(SpecFrame::Region(br_id));
-        while let Some(frame) = stack.pop() {
-            match frame {
-                SpecFrame::LeaveFunc(fid) => {
-                    colors.insert(fid, 2);
-                }
-                SpecFrame::EnterFunc(fid, call_nid) => match colors.get(&fid).copied().unwrap_or(0)
-                {
-                    1 => {
-                        return Err(spec_arm_err(
-                            nid,
-                            br_id,
-                            call_nid,
-                            "recursive call cycle forbidden in speculative arm",
-                        ));
-                    }
-                    2 => {}
-                    _ => {
-                        let Some(f) = module.funcs.get(fid) else {
-                            return Err(spec_arm_err(
-                                nid,
-                                br_id,
-                                call_nid,
-                                "missing direct callee in speculative arm",
-                            ));
-                        };
-                        colors.insert(fid, 1);
-                        stack.push(SpecFrame::LeaveFunc(fid));
-                        stack.push(SpecFrame::Region(f.body));
-                    }
-                },
-                SpecFrame::Region(rid) => {
-                    let Some(reg) = module.regions.get(rid) else {
-                        continue;
-                    };
-                    for &inner_id in &reg.nodes {
-                        let Some(inner) = module.nodes.get(inner_id) else {
-                            continue;
-                        };
-                        check_speculative_inner_node(
-                            module, nid, br_id, inner_id, inner.kind, &mut stack,
-                        )?;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 fn index_par_fork_plans(
     module: &ZirModule,
 ) -> Result<DenseMap<NodeId, &ParForkPlan>, ParForkVerifyError> {
@@ -306,111 +271,19 @@ fn index_par_fork_plans(
     Ok(map)
 }
 
-fn spec_arm_err(
-    node: NodeId,
-    branch: RegionId,
-    inner: NodeId,
-    reason: &'static str,
-) -> ParForkVerifyError {
-    ParForkVerifyError::SpeculativeArmViolation {
-        node,
-        branch,
-        inner,
-        reason,
-    }
-}
-
-fn check_speculative_inner_node(
-    module: &ZirModule,
-    fork_nid: NodeId,
-    arm_br: RegionId,
-    inner_id: NodeId,
-    kind: NodeKind,
-    stack: &mut Vec<SpecFrame>,
-) -> Result<(), ParForkVerifyError> {
-    let err = |reason| spec_arm_err(fork_nid, arm_br, inner_id, reason);
-    match kind {
-        NodeKind::PortCall { op, .. } => Err(err(if matches!(op, PortOp::Read) {
-            "order-dependent port read forbidden in speculative arm"
-        } else {
-            "unbuffered observable port write forbidden in speculative arm"
-        })),
-        NodeKind::Theta { .. } => Err(err("unbounded Theta loop forbidden in speculative arm")),
-        NodeKind::Apply {
-            target: ApplyTarget::Indirect,
-        } => Err(err("indirect call forbidden in speculative arm")),
-        NodeKind::Apply {
-            target: ApplyTarget::Direct(fid),
-        } => {
-            stack.push(SpecFrame::EnterFunc(fid, inner_id));
-            Ok(())
-        }
-        NodeKind::Prim(PrimOp::Div | PrimOp::Mod) => {
-            let divisor_safe = module
-                .node_inputs(inner_id)
-                .and_then(|ins| ins.get(1).copied())
-                .is_some_and(|d| crate::domain_fact::proved_nonzero_int_value(module, d).is_some());
-            if !divisor_safe {
-                return Err(err(
-                    "partial div/mod requires guard-independent non-zero divisor proof",
-                ));
-            }
-            Ok(())
-        }
-        NodeKind::Prim(PrimOp::ArrayGet) => Err(err(
-            "unchecked ArrayGet requires guard-independent bounds proof",
-        )),
-        NodeKind::Gamma { .. }
-        | NodeKind::ParBool { .. }
-        | NodeKind::ParFork { .. }
-        | NodeKind::DagSchedule { .. }
-        | NodeKind::ElseHandle { .. }
-        | NodeKind::Lambda { .. } => {
-            push_nested_spec_regions(module, kind, stack);
-            Ok(())
-        }
-        NodeKind::Const(_) | NodeKind::Prim(_) | NodeKind::LoadParam { .. } | NodeKind::Return => {
-            Ok(())
-        }
-    }
-}
-
-fn push_nested_spec_regions(module: &ZirModule, kind: NodeKind, stack: &mut Vec<SpecFrame>) {
-    match kind {
-        NodeKind::Gamma { branches }
-        | NodeKind::ParBool { branches, .. }
-        | NodeKind::ParFork { branches, .. }
-        | NodeKind::DagSchedule {
-            chunks: branches, ..
-        } => {
-            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                stack.push(SpecFrame::Region(br));
-            }
-        }
-        NodeKind::ElseHandle {
-            body,
-            arms,
-            default_arm,
-        } => {
-            stack.push(SpecFrame::Region(body));
-            for arm in module.else_arms(arms).unwrap_or(&[]) {
-                stack.push(SpecFrame::Region(arm.handler));
-            }
-            if let Some(def) = default_arm {
-                stack.push(SpecFrame::Region(def));
-            }
-        }
-        NodeKind::Lambda { body, .. } => stack.push(SpecFrame::Region(body)),
-        _ => {}
-    }
-}
-
+#[expect(
+    clippy::too_many_arguments,
+    reason = "DagSchedule verification threads module, node id, index, mode, chunks, plan, ranks, cryptosafe analysis, and report"
+)]
 fn verify_dag_schedule_node(
     module: &ZirModule,
+    nid: NodeId,
     schedule_idx: usize,
     fork_mode: ForkMode,
+    chunks: zed_zir::IdSpan,
     plan: &DagSchedulePlan,
     rank_by_val: &DenseMap<ValueId, VersionRank>,
+    derived_cs: &DerivedCryptosafe,
     report: &mut ParForkVerifyReport,
 ) -> Result<(), ParForkVerifyError> {
     report.dag_schedule_count += 1;
@@ -418,6 +291,14 @@ fn verify_dag_schedule_node(
         report.inline_fork_count += 1;
     } else {
         report.parallel_fork_count += 1;
+    }
+    let ch_ids = module.dag_schedule_chunks(chunks).unwrap_or(&[]);
+    if matches!(fork_mode, ForkMode::Guarded) && derived_cs.node_is_cryptosafe(module, nid, ch_ids)
+    {
+        return Err(ParForkVerifyError::CryptosafeViolation {
+            node: nid,
+            reason: "dynamic ForkGuard on DagSchedule forbidden inside @cryptosafe",
+        });
     }
     let n = plan.chunks.len();
     let _reach = validate_dag_acyclic_and_transitive_reduced(schedule_idx, n, &plan.edges)?;
@@ -446,31 +327,30 @@ fn verify_dag_trace_order(
     rank_by_val: &DenseMap<ValueId, VersionRank>,
 ) -> Result<(), ParForkVerifyError> {
     for meta in &plan.chunks {
-        let Some(dst_reg) = module.regions.get(meta.region) else {
-            continue;
-        };
-        for (&src, &dst_param) in meta.input_sources.iter().zip(&dst_reg.params) {
-            if let DagInputSource::ChunkOutput { chunk, result_idx } = src
-                && let Some(&dr) = rank_by_val.get(dst_param)
-            {
-                let Some(sr) = plan
-                    .chunks
-                    .get(chunk as usize)
-                    .and_then(|c| module.regions.get(c.region))
-                    .and_then(|r| r.results.get(result_idx as usize))
-                    .and_then(|&v| rank_by_val.get(v))
-                    .copied()
-                else {
-                    return Err(ParForkVerifyError::DagOrderViolation {
-                        schedule_idx,
-                        reason: "ranked chunk input missing ranked producer VersionRank",
-                    });
-                };
-                if !sr.strictly_precedes(dr) {
-                    return Err(ParForkVerifyError::DagOrderViolation {
-                        schedule_idx,
-                        reason: "inter-chunk edge violates acyclic VersionRank trace order",
-                    });
+        if let Some(dst_reg) = module.regions.get(meta.region) {
+            for (&src, &dst_param) in meta.input_sources.iter().zip(&dst_reg.params) {
+                if let DagInputSource::ChunkOutput { chunk, result_idx } = src
+                    && let Some(&dr) = rank_by_val.get(dst_param)
+                {
+                    let Some(sr) = plan
+                        .chunks
+                        .get(chunk as usize)
+                        .and_then(|c| module.regions.get(c.region))
+                        .and_then(|r| r.results.get(result_idx as usize))
+                        .and_then(|&v| rank_by_val.get(v))
+                        .copied()
+                    else {
+                        return Err(ParForkVerifyError::DagOrderViolation {
+                            schedule_idx,
+                            reason: "ranked chunk input missing ranked producer VersionRank",
+                        });
+                    };
+                    if !sr.strictly_precedes(dr) {
+                        return Err(ParForkVerifyError::DagOrderViolation {
+                            schedule_idx,
+                            reason: "inter-chunk edge violates acyclic VersionRank trace order",
+                        });
+                    }
                 }
             }
         }

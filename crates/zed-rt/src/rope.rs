@@ -55,7 +55,7 @@ impl RtHeap {
         let len_u32 = len_to_u32(bytes.len())?;
         let chars_u32 = len_to_u32(count_utf8_chars(bytes))?;
         let ptr = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::RopeLeaf,
             aux: 0,
             flags: 0,
@@ -447,7 +447,7 @@ impl RtHeap {
         let len_u32 = len_to_u32(len)?;
         let chars_u32 = len_to_u32(chars)?;
         let dst = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::RopeLeaf,
             aux: 0,
             flags: 0,

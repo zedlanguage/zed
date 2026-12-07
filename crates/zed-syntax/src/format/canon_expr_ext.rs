@@ -52,7 +52,7 @@ impl CanonFmt<'_> {
                 }
                 self.push_expr(*body, PREC_LAMBDA, false);
             }
-            Expr::Annotated { annots, expr } => self.expand_annotated_expr(annots, *expr),
+            Expr::Annotated { annots, expr } => self.expand_annotated_expr(id, annots, *expr),
             Expr::OpFunc(op) => {
                 self.push_char('(');
                 self.push_static(op.as_str());

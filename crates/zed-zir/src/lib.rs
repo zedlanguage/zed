@@ -68,6 +68,8 @@ pub mod keypath_lineage;
 mod keypath_text;
 /// Hierarchical mixed static/dynamic `(Shape, Stride)` layout descriptors, GF(2) swizzle algebra, and Witness Catalog certification (`R6-02a/layout-facet`).
 pub mod layout;
+/// Authoritative fail-closed safe domain and pointer niche unboxing classifier (`design/05-01 §3.1`).
+pub mod niche;
 /// Flat N-ary parallel temporal short-circuit boolean (`&&&` / `|||`) ZIR support (`R6-00b`).
 pub mod par_bool;
 /// Structured parallel fork-join, speculative select (`ParFork`), and coarsened `DagSchedule` ZIR metadata (`R7-02b`).
@@ -235,6 +237,11 @@ pub use layout::{
     eval_layout_linear_index, eval_layout_offset, flatten_leaves, logical_divide, remap_transpose,
     solve_layout_gf2_stack, tile, verify_grid_bijection_equiv, verify_grid_injective, width_mask,
     zipped_divide,
+};
+pub use niche::{
+    CANON_F64_NAN_BITS, CanonicalNicheContext, CanonicalNicheKind, CanonicalNichePlan,
+    CanonicalScalarKind, MAX_INLINE_NICHE_ATOMS, MAX_NICHED_PTR_ATOMS, classify_canonical_niche,
+    int_domain_fits_bounds, is_guaranteed_heap_rc, is_sealed_monomorphic_niche_type,
 };
 pub use par_bool::collect_branch_outer_captures;
 pub use par_fork::{

@@ -104,23 +104,21 @@ fn unboxed_scalar_atom_union_validation_and_niche_witness_coverage() -> TestRes 
         Err(AbiDualError::InvalidNicheRaw(_))
     ));
 
-    // 2. Nested union exceeding MAX_INLINE_NICHE_ATOMS (32) fails closed to StandardWord.
+    // 2. Nested payloadless bare-atom union exceeding 32 atoms spills iteratively and stays UnboxedScalar (8 B).
     let nested_big = ZirType::Union(vec![
         ZirType::Union((0..20u32).map(mk_atom).collect()),
         ZirType::Union((20..36u32).map(mk_atom).collect()),
     ]);
-    assert_eq!(
-        classify_dual_niche(&nested_big, None, DualNicheContext::default()).kind,
-        DualNicheKind::StandardWord
-    );
-    // 32 distinct atoms plus a 33rd nested arm fails closed cleanly.
+    let big_plan = classify_dual_niche(&nested_big, None, DualNicheContext::default());
+    assert_eq!(big_plan.kind, DualNicheKind::UnboxedScalar);
+    assert_eq!(big_plan.register_bytes, 8);
+    // 32 distinct atoms plus a 33rd nested arm stays UnboxedScalar (8 B) as well.
     let mut sub_atoms: Vec<ZirType> = (0..32u32).map(mk_atom).collect();
     sub_atoms.push(mk_atom(32));
     let nested_33 = ZirType::Union(vec![ZirType::Union(sub_atoms)]);
-    assert_eq!(
-        classify_dual_niche(&nested_33, None, DualNicheContext::default()).kind,
-        DualNicheKind::StandardWord
-    );
+    let plan_33 = classify_dual_niche(&nested_33, None, DualNicheContext::default());
+    assert_eq!(plan_33.kind, DualNicheKind::UnboxedScalar);
+    assert_eq!(plan_33.register_bytes, 8);
 
     // 3. Direct scalar & bounded signed Int classification + seal_result_row coverage.
     let dom_signed =

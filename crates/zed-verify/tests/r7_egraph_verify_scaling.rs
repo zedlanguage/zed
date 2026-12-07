@@ -160,7 +160,11 @@ fn build_trace_fixture(n: usize) -> Result<TraceFixture, Box<dyn Error>> {
         .map(|(i, &av)| VersionPreservationEntry {
             after_value: av,
             before_value: b_vals[i],
-            expected_rank: VersionRank::new(0, i as u64),
+            expected_rank: if i == 0 {
+                VersionRank::new(0, 0)
+            } else {
+                VersionRank::new(1, (i - 1) as u64)
+            },
         })
         .collect();
     let witness = TraceOrderPreservationWitness {
@@ -184,7 +188,7 @@ fn build_trace_fixture(n: usize) -> Result<TraceFixture, Box<dyn Error>> {
 fn build_ranked_chain(
     interner: &mut Interner,
     n: usize,
-    extra_tail: bool,
+    with_add_zero: bool,
 ) -> Result<(ZirModule, TraceOrderCert, Vec<ValueId>), Box<dyn Error>> {
     let mut b = ModuleBuilder::new();
     let sp = Span::synthetic();
@@ -195,9 +199,8 @@ fn build_ranked_chain(
         false,
         sp,
     )?;
-    let (_, v_zero) = b.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), sp)?;
     let mut vals = Vec::with_capacity(n + 2);
-    let mut ddg = Vec::with_capacity(n + 3);
+    let mut ddg = Vec::with_capacity(n + 4);
     vals.push(params[0]);
     ddg.push(ValueDdgRank::new(
         params[0],
@@ -205,34 +208,34 @@ fn build_ranked_chain(
         DdgEdgeRank::Tier1Static,
         VersionRank::new(0, 0),
     ));
-    vals.push(v_zero);
-    ddg.push(ValueDdgRank::new(
-        v_zero,
-        Some(params[0]),
-        DdgEdgeRank::Tier1Static,
-        VersionRank::new(0, 1),
-    ));
     let mut cur = params[0];
-    for i in 2..n {
-        let (_, next) = b.emit_prim(body, PrimOp::Add, &[cur, v_zero], int_f.clone(), sp)?;
+    if with_add_zero {
+        let (_, v_zero) = b.emit_const(body, ConstVal::Int(Int::zero()), int_f.clone(), sp)?;
+        ddg.push(ValueDdgRank::new(
+            v_zero,
+            Some(params[0]),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, 1),
+        ));
+        let (_, v_add) = b.emit_prim(body, PrimOp::Add, &[params[0], v_zero], int_f.clone(), sp)?;
+        ddg.push(ValueDdgRank::new(
+            v_add,
+            Some(v_zero),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, 2),
+        ));
+        cur = v_add;
+    }
+    for i in 0..n {
+        let (_, next) = b.emit_prim(body, PrimOp::Neg, &[cur], int_f.clone(), sp)?;
         vals.push(next);
         ddg.push(ValueDdgRank::new(
             next,
             Some(cur),
             DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, i as u64),
+            VersionRank::new(1, i as u64),
         ));
         cur = next;
-    }
-    if extra_tail {
-        let (_, tail) = b.emit_prim(body, PrimOp::Add, &[cur, v_zero], int_f, sp)?;
-        ddg.push(ValueDdgRank::new(
-            tail,
-            Some(cur),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, n as u64),
-        ));
-        cur = tail;
     }
     b.set_region_results(body, &[cur])?;
     let mut module = b.finish();

@@ -482,13 +482,17 @@ fn wide_indexed_retire_corrupt_drop_and_immortal_rc() -> TestResult {
         h_bad.dec_rc(bad_leaf)?;
         let bad_ptr =
             std::ptr::with_exposed_provenance_mut::<RcHeader>(bad_leaf.payload_bits() as usize);
-        (*bad_ptr).refcount = 0;
+        (*bad_ptr)
+            .refcount
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         assert!(matches!(
             h_bad.dec_rc_with_telemetry(parent),
             Err(RtError::RefCount { .. })
         ));
         assert_eq!(h_bad.live_objects(), 1);
-        (*bad_ptr).refcount = 1;
+        (*bad_ptr)
+            .refcount
+            .store(1, std::sync::atomic::Ordering::Relaxed);
         h_bad.dec_rc(bad_leaf)?;
         assert_eq!(h_bad.live_objects(), 0);
 
@@ -502,7 +506,9 @@ fn wide_indexed_retire_corrupt_drop_and_immortal_rc() -> TestResult {
         let imm = h_imm.alloc_tuple(&[Word::int(42)])?;
         let imm_ptr =
             std::ptr::with_exposed_provenance_mut::<RcHeader>(imm.payload_bits() as usize);
-        (*imm_ptr).refcount = RC_FRAME_IMMORTAL;
+        (*imm_ptr)
+            .refcount
+            .store(RC_FRAME_IMMORTAL, std::sync::atomic::Ordering::Relaxed);
         assert!(!h_imm.is_atomic_rc(imm)?);
         assert_eq!(h_imm.refcount(imm)?, RC_FRAME_IMMORTAL);
         h_imm.inc_rc(imm)?;
@@ -512,7 +518,9 @@ fn wide_indexed_retire_corrupt_drop_and_immortal_rc() -> TestResult {
         h_imm.promote_rc_atomic(imm)?;
         assert!(!h_imm.is_atomic_rc(imm)?);
         assert_eq!(h_imm.refcount(imm)?, RC_FRAME_IMMORTAL);
-        (*imm_ptr).refcount = 1;
+        (*imm_ptr)
+            .refcount
+            .store(1, std::sync::atomic::Ordering::Relaxed);
         h_imm.dec_rc(imm)?;
         assert_eq!(h_imm.live_objects(), 0);
     }

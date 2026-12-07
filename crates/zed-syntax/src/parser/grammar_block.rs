@@ -135,17 +135,58 @@ impl Parser<'_> {
             return;
         };
         if let Some(close_pos) = self.find_matching_paren(open_pos) {
-            let start = open_tok.span.start.0 as usize;
-            let end = self
-                .tokens
-                .get(close_pos)
-                .map_or(open_tok.span.end.0 as usize, |t| t.span.end.0 as usize);
-            if let Some(raw) = self.source.get(start..end) {
-                buf.push_str(raw);
-            }
+            self.push_facet_tokens(buf, open_pos, close_pos);
             self.pos = close_pos + 1;
         } else {
             self.expect_close("(", open_tok.span, TokenKind::RParen);
+        }
+    }
+
+    fn push_facet_tokens(&self, buf: &mut String, open_pos: usize, close_pos: usize) {
+        let mut prev_kind: Option<TokenKind> = None;
+        let mut prev2_kind: Option<TokenKind> = None;
+        for idx in open_pos..=close_pos {
+            let Some(tok) = self.tokens.get(idx) else {
+                break;
+            };
+            let cur = tok.kind;
+            if let Some(prev) = prev_kind {
+                let tight_after_prev = matches!(
+                    prev,
+                    TokenKind::LParen
+                        | TokenKind::LBracket
+                        | TokenKind::Dot
+                        | TokenKind::ColonColon
+                ) || (prev == TokenKind::Minus
+                    && matches!(
+                        prev2_kind,
+                        Some(
+                            TokenKind::LParen
+                                | TokenKind::LBracket
+                                | TokenKind::Comma
+                                | TokenKind::Colon
+                        )
+                    ));
+                let tight_before_cur = matches!(
+                    cur,
+                    TokenKind::RParen
+                        | TokenKind::RBracket
+                        | TokenKind::Comma
+                        | TokenKind::Dot
+                        | TokenKind::Colon
+                        | TokenKind::ColonColon
+                );
+                if !tight_after_prev && !tight_before_cur {
+                    buf.push(' ');
+                }
+            }
+            let s = tok.span.start.0 as usize;
+            let e = tok.span.end.0 as usize;
+            if let Some(raw) = self.source.get(s..e) {
+                buf.push_str(raw);
+            }
+            prev2_kind = prev_kind;
+            prev_kind = Some(cur);
         }
     }
 

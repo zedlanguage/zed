@@ -14,6 +14,7 @@ use super::MAX_CERT_PRESERVED_VERSIONS;
 use super::error::{EGraphTraceVerifyReport, EGraphVerifyError};
 use super::policy::VerifyPolicy;
 use super::replay::verify_egraph_cert;
+use super::trace_bind::verify_module_cert_binding;
 use super::types::{EGraphCert, TraceOrderPreservationWitness};
 
 /// Independently verifies `cert`, both `before_trace` (against `before_module`)
@@ -57,6 +58,7 @@ pub fn verify_egraph_cert_with_trace_order(
 
     check_trace_digests(witness, &before_rep, &after_rep)?;
     verify_preserved_versions(witness, before_module, after_module)?;
+    verify_module_cert_binding(cert, &egraph, before_module, after_module)?;
 
     let grade = if matches!(before_rep.grade, Grade::Checked)
         || matches!(after_rep.grade, Grade::Checked)

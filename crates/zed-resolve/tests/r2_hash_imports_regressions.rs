@@ -421,7 +421,7 @@ pub_fmt(positional v: int, positional tag: Utf8String) -> Utf8String = {
         zed_resolve::scan_unit_direct_capabilities(&g_parsed.arena, &g_parsed.top_decls, &g_int);
     assert!(
         caps.iter().any(|(d, u)| d == "run"
-            && u.capability == zed_resolve::Capability::Named("clock".to_owned())),
+            && u.capability == zed_resolve::Capability::Port("Clock".to_owned())),
         "expected clock capability detected inside interpolation hole: {caps:?}"
     );
 

@@ -40,7 +40,7 @@ impl RtHeap {
         self.validate_words(items)?;
         let len_u32 = len_to_u32(items.len())?;
         let ptr = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag,
             aux: 0,
             flags: 0,
@@ -137,7 +137,7 @@ impl RtHeap {
         let len_u32 = len_to_u32(slice_len)?;
         let src_ptr = Self::ptr_of(arr)?;
         let fresh = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::Array,
             aux: 0,
             flags: 0,
@@ -161,7 +161,7 @@ impl RtHeap {
     ) -> Result<Word, RtError> {
         self.validate_words(&[payload])?;
         let ptr = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::AtomPayload,
             aux: 0,
             flags: 0,
@@ -201,7 +201,7 @@ impl RtHeap {
         let res = self.try_reuse_or_alloc(
             old,
             RcHeader {
-                refcount: 1,
+                refcount: std::sync::atomic::AtomicU64::new(1),
                 tag: ObjTag::AtomPayload,
                 aux: 0,
                 flags: 0,
@@ -227,7 +227,7 @@ impl RtHeap {
         self.validate_words(captures)?;
         let len_u32 = len_to_u32(captures.len())?;
         let ptr = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::Closure,
             aux: 0,
             flags: arity,
@@ -271,7 +271,7 @@ impl RtHeap {
         };
         let len_u32 = len_to_u32(trimmed_len)?;
         let ptr = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::BigInt,
             aux: sign_code,
             flags: 0,

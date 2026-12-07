@@ -79,7 +79,7 @@ impl RtHeap {
         self.validate_record_fields(&canon)?;
         let len_u32 = len_to_u32(canon.len())?;
         let ptr = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::Record,
             aux: 0,
             flags: 0,
@@ -108,7 +108,7 @@ impl RtHeap {
         let res = self.try_reuse_or_alloc(
             old,
             RcHeader {
-                refcount: 1,
+                refcount: std::sync::atomic::AtomicU64::new(1),
                 tag: ObjTag::Record,
                 aux: 0,
                 flags: 0,
@@ -172,7 +172,10 @@ impl RtHeap {
                     actual: hdr.tag,
                 });
             }
-            (hdr.len as usize, hdr.refcount == 1)
+            (
+                hdr.len as usize,
+                hdr.refcount.load(std::sync::atomic::Ordering::Relaxed) == 1,
+            )
         };
         if !new_val.is_scalar() {
             self.header_inner(new_val)?;
@@ -209,7 +212,7 @@ impl RtHeap {
     ) -> Result<Word, RtError> {
         let len_u32 = len_to_u32(len)?;
         let fresh = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::Record,
             aux: 0,
             flags: 0,
@@ -243,7 +246,7 @@ impl RtHeap {
     ) -> Result<Word, RtError> {
         let new_len_u32 = len_to_u32(len.saturating_add(1))?;
         let fresh = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::Record,
             aux: 0,
             flags: 0,

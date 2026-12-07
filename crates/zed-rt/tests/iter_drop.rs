@@ -115,7 +115,9 @@ fn acyclic_leaf_tags_bypass_intrusive_queue_with_zero_depth() {
         let immortal = heap.alloc_bigint(1, &[123]).unwrap();
         let imm_ptr =
             std::ptr::with_exposed_provenance_mut::<RcHeader>(immortal.payload_bits() as usize);
-        (*imm_ptr).refcount = u64::MAX;
+        (*imm_ptr)
+            .refcount
+            .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
             heap.dec_rc_with_telemetry(immortal).unwrap().freed_objects,
             0
@@ -127,7 +129,9 @@ fn acyclic_leaf_tags_bypass_intrusive_queue_with_zero_depth() {
             0
         );
         // Restore refcount to 1 and free cleanly so test leaks 0 bytes.
-        (*imm_ptr).refcount = 1;
+        (*imm_ptr)
+            .refcount
+            .store(1, std::sync::atomic::Ordering::Relaxed);
         heap.dec_rc(immortal).unwrap();
 
         assert_eq!(heap.live_objects(), 0);
@@ -620,7 +624,9 @@ fn double_free_zero_rc_detected_across_eager_and_retire_paths() {
         // 1. Direct zero-RC root rejected by dec_rc, dec_rc_atomic, and retire_word.
         let z = heap.alloc_bigint(1, &[11]).unwrap();
         let z_ptr = std::ptr::with_exposed_provenance_mut::<RcHeader>(z.payload_bits() as usize);
-        (*z_ptr).refcount = 0;
+        (*z_ptr)
+            .refcount
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         assert!(matches!(heap.dec_rc(z), Err(RtError::RefCount { .. })));
         assert!(matches!(
             heap.dec_rc_atomic(z),
@@ -630,7 +636,9 @@ fn double_free_zero_rc_detected_across_eager_and_retire_paths() {
             rq.retire_word(&mut heap, z),
             Err(RtError::RefCount { .. })
         ));
-        (*z_ptr).refcount = 1;
+        (*z_ptr)
+            .refcount
+            .store(1, std::sync::atomic::Ordering::Relaxed);
         heap.dec_rc(z).unwrap();
 
         // 2. Corrupted zero-RC child inside Inline container (`AtomPayload`) via drop_with_quantum.
@@ -638,12 +646,16 @@ fn double_free_zero_rc_detected_across_eager_and_retire_paths() {
         let a1 = heap.alloc_atom_payload(1, c1).unwrap();
         heap.dec_rc(c1).unwrap();
         let c1_ptr = std::ptr::with_exposed_provenance_mut::<RcHeader>(c1.payload_bits() as usize);
-        (*c1_ptr).refcount = 0;
+        (*c1_ptr)
+            .refcount
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         assert!(matches!(
             rq.drop_with_quantum(&mut heap, a1, 4),
             Err(RtError::RefCount { .. })
         ));
-        (*c1_ptr).refcount = 1;
+        (*c1_ptr)
+            .refcount
+            .store(1, std::sync::atomic::Ordering::Relaxed);
         heap.dec_rc(c1).unwrap();
 
         // 3. Corrupted zero-RC child inside Indexed container (`Tuple`) via drain_until_under_budget
@@ -652,30 +664,42 @@ fn double_free_zero_rc_detected_across_eager_and_retire_paths() {
         let t2 = heap.alloc_tuple(&[c2]).unwrap();
         heap.dec_rc(c2).unwrap();
         let c2_ptr = std::ptr::with_exposed_provenance_mut::<RcHeader>(c2.payload_bits() as usize);
-        (*c2_ptr).refcount = 0;
+        (*c2_ptr)
+            .refcount
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         rq.retire_word(&mut heap, t2).unwrap();
         assert!(matches!(
             rq.drain_until_under_budget(&mut heap, 0),
             Err(RtError::RefCount { .. })
         ));
         let t2_ptr = std::ptr::with_exposed_provenance_mut::<RcHeader>(t2.payload_bits() as usize);
-        (*t2_ptr).refcount = 1;
-        (*c2_ptr).refcount = 1;
+        (*t2_ptr)
+            .refcount
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        (*c2_ptr)
+            .refcount
+            .store(1, std::sync::atomic::Ordering::Relaxed);
         heap.dec_rc(t2).unwrap();
 
         let c3 = heap.alloc_bigint(1, &[23]).unwrap();
         let t3 = heap.alloc_tuple(&[c3]).unwrap();
         heap.dec_rc(c3).unwrap();
         let c3_ptr = std::ptr::with_exposed_provenance_mut::<RcHeader>(c3.payload_bits() as usize);
-        (*c3_ptr).refcount = 0;
+        (*c3_ptr)
+            .refcount
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         rq.retire_word(&mut heap, t3).unwrap();
         assert!(matches!(
             rq.drain_all(&mut heap),
             Err(RtError::RefCount { .. })
         ));
         let t3_ptr = std::ptr::with_exposed_provenance_mut::<RcHeader>(t3.payload_bits() as usize);
-        (*t3_ptr).refcount = 1;
-        (*c3_ptr).refcount = 1;
+        (*t3_ptr)
+            .refcount
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        (*c3_ptr)
+            .refcount
+            .store(1, std::sync::atomic::Ordering::Relaxed);
         heap.dec_rc(t3).unwrap();
 
         assert_eq!(heap.live_objects(), 0);

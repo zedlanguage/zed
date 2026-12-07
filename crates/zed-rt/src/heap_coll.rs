@@ -136,7 +136,10 @@ impl RtHeap {
     /// Returns `true` iff the validated live heap allocation at `ptr` has `refcount == 1`.
     #[inline]
     pub(crate) fn is_unique_ptr(&self, ptr: NonNull<RcHeader>) -> bool {
-        self.header_ref(ptr).refcount == 1
+        self.header_ref(ptr)
+            .refcount
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 1
     }
 
     /// Borrows the initialized [`Word`] slice of a validated [`ObjTag::PVecNode`].

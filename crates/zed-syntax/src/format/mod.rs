@@ -334,6 +334,8 @@ impl<'a> Fmt<'a> {
                 }
             } else if let Some(val) = arg.value {
                 self.push_expr(val, PREC_LAMBDA, ind, false);
+            } else if arg.is_rest() {
+                self.push_str("...");
             }
         }
         self.push_char(')');

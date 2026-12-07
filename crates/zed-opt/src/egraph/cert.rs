@@ -22,7 +22,9 @@ pub mod witness_fold;
 
 use thiserror::Error;
 use zed_intern::Interner;
-use zed_verify::egraph_verify::{CertLawFlags, TraceOrderPreservationWitness, VerifiedCustomRule};
+use zed_verify::egraph_verify::{
+    CertLawFlags, CertSort, TraceOrderPreservationWitness, VerifiedCustomRule,
+};
 use zed_verify::trace_order::{TraceOrderCert, TraceOrderError};
 use zed_zir::{ValueId, ZirModule};
 
@@ -43,6 +45,8 @@ pub struct CertEmitConfig {
     pub active_flags: CertLawFlags,
     /// Optional extra `@cryptosafe` secret `Var(u32)` indices to include.
     pub extra_secret_vars: Vec<u32>,
+    /// Optional sorted `(var_id, CertSort)` declarations attached to emitted certificates.
+    pub var_sorts: Vec<(u32, CertSort)>,
     /// Maximum proof steps permitted in one emitted certificate before failing closed.
     pub max_steps: usize,
     /// Maximum terms permitted in one emitted certificate before failing closed.
@@ -54,6 +58,7 @@ impl Default for CertEmitConfig {
         Self {
             active_flags: CertLawFlags::EXACT_DEFAULT,
             extra_secret_vars: Vec::new(),
+            var_sorts: Vec::new(),
             max_steps: zed_verify::egraph_verify::MAX_CERT_STEPS,
             max_terms: zed_verify::egraph_verify::MAX_CERT_TERMS,
         }

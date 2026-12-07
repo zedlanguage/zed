@@ -95,7 +95,7 @@ impl RtHeap {
             _ => (0, 0u8),
         };
         let ptr = match self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::PamSeqNode,
             aux: 0,
             flags: 0,

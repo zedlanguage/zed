@@ -78,6 +78,7 @@ pub use bilinear_lower::{
     checked_in_template_cert, de_groote_quat_8mul_cert, eval_bilinear_cert_exact,
     gauss_complex_cert, karatsuba_2limb_cert, strassen_winograd_2x2_cert, toom_cook_3way_cert,
     verify_and_lower_bilinear, verify_custom_bilinear_cert, verify_float_strassen_fptaylor,
+    verify_float_strassen_fptaylor_for_size,
 };
 pub use converge::{
     CONVERGE_CERT_TAG, ConvergeCert, ConvergeConfig, ConvergeError, ConvergeKind, ConvergeResult,

@@ -118,7 +118,10 @@ pub use linear::{
     Combine, FarkasCert, FarkasStep, LinearCert, LinearIneq, LinearProblem, LinearTerm, RowDefect,
     VarDomain,
 };
-pub use par_fork_verify::{ParForkVerifyError, ParForkVerifyReport, verify_par_fork_module};
+pub use par_fork_verify::{
+    ParForkVerifyError, ParForkVerifyPolicy, ParForkVerifyReport, verify_par_fork_module,
+    verify_par_fork_module_with_policy,
+};
 pub use proof_kernel::{
     BinOp, CaseArm, CaseDomain, ChainKind, EvalBinding, EvalDomain, KIND_PROOF_TERM, LawContext,
     LawId, MAX_CASE_ARMS, MAX_EVAL_POINTS, PROOF_TERM_HASH_TAG, PathStep, ProofError, ProofExpr,

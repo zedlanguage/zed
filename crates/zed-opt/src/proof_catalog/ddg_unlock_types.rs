@@ -80,7 +80,7 @@ pub enum DdgUnlockError {
         /// Exact rejection reason.
         reason: &'static str,
     },
-    /// A [`zed_verify::DisjointWriteWitness`] failed partition-key or region checks.
+    /// A [`zed_verify::DisjointWriteWitness`] failed partition-key, region, or `Theta` grounding checks.
     #[error("invalid disjoint-write witness {witness_id}: {reason}")]
     InvalidDisjointWriteWitness {
         /// Offending disjoint-write witness identifier.
@@ -88,6 +88,9 @@ pub enum DdgUnlockError {
         /// Exact rejection reason.
         reason: &'static str,
     },
+    /// Supplied [`zed_verify::TraceOrderCert`] failed full `zed-verify` grounding verification.
+    #[error("TraceOrderCert verification failed: {0}")]
+    TraceOrderVerificationFailed(#[from] zed_verify::TraceOrderError),
 }
 
 /// Certified `d`-D hyperplane wavefront tiling unlock derived from a verified

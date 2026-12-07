@@ -41,6 +41,21 @@ pub trait IdempotentSemiring: Clone + Eq + fmt::Debug {
     fn leq(&self, other: &Self) -> bool {
         self.add(other) == *other
     }
+
+    /// Optional exact signed-tropical `i128` decoding hook (`TropicalI64` only).
+    ///
+    /// Returns `Some(None)` for `NegInf`, `Some(Some(w))` for `Finite(w)`, or
+    /// `None` for non-signed-tropical semirings (and `Inf` / `zero()`).
+    #[inline]
+    fn tropical_signed_i128(&self) -> Option<Option<i128>> {
+        None
+    }
+
+    /// Optional signed-tropical encoder from exact `i128` (`None` encodes `NegInf`).
+    #[inline]
+    fn from_tropical_signed_i128(_val: Option<i128>) -> Option<Self> {
+        None
+    }
 }
 
 /// Selective (`a ⊕ b ∈ {a, b}`) and superior (`a ⊗ b ⊑ a, b`) idempotent semiring
@@ -190,7 +205,11 @@ impl IdempotentSemiring for TropicalI64 {
         match (*self, *other) {
             (Self::Inf, _) | (_, Self::Inf) => Self::Inf,
             (Self::NegInf, _) | (_, Self::NegInf) => Self::NegInf,
-            (Self::Finite(a), Self::Finite(b)) => Self::Finite(a.saturating_add(b)),
+            (Self::Finite(a), Self::Finite(b)) => match a.checked_add(b) {
+                Some(sum) => Self::Finite(sum),
+                None if a < 0 => Self::NegInf,
+                None => Self::Inf,
+            },
         }
     }
 
@@ -201,6 +220,25 @@ impl IdempotentSemiring for TropicalI64 {
             Self::Finite(w) if w < 0 => Self::NegInf,
             Self::Finite(_) | Self::Inf => Self::Finite(0),
         }
+    }
+
+    #[inline]
+    fn tropical_signed_i128(&self) -> Option<Option<i128>> {
+        match *self {
+            Self::NegInf => Some(None),
+            Self::Finite(w) => Some(Some(i128::from(w))),
+            Self::Inf => None,
+        }
+    }
+
+    #[inline]
+    fn from_tropical_signed_i128(val: Option<i128>) -> Option<Self> {
+        Some(match val {
+            None => Self::NegInf,
+            Some(w) if w < i128::from(i64::MIN) => Self::NegInf,
+            Some(w) if w > i128::from(i64::MAX) => Self::Inf,
+            Some(w) => Self::Finite(w as i64),
+        })
     }
 }
 

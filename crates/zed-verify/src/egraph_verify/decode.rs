@@ -17,7 +17,7 @@ use crate::cert_error::CertError;
 use crate::codec::Reader;
 
 use super::error::EGraphVerifyError;
-use super::term::{CertAcOp, CertBinOp, CertNode, CertTermId, CertUnaryOp};
+use super::term::{CertAcOp, CertBinOp, CertNode, CertSort, CertTermId, CertUnaryOp};
 use super::types::{
     CertJustification, CertLawFlags, CertRewriteSafety, CertStep, EGraphCert,
     TraceOrderPreservationWitness, VersionPreservationEntry,
@@ -104,6 +104,19 @@ fn read_cert_body(r: &mut Reader<'_>) -> Result<EGraphCert, EGraphVerifyError> {
         }
     };
 
+    let vs_count = read_capped_count(r, 2, MAX_CERT_TERMS, "var_sorts")?;
+    let mut var_sorts = Vec::with_capacity(vs_count);
+    for _ in 0..vs_count {
+        let var_id = r.u32v()?;
+        let s_off = r.offset();
+        let s_tag = r.byte()?;
+        let sort = CertSort::from_tag(s_tag).ok_or(CertError::InvalidTag {
+            tag: s_tag,
+            offset: s_off,
+        })?;
+        var_sorts.push((var_id, sort));
+    }
+
     Ok(EGraphCert {
         terms,
         initial_root,
@@ -113,6 +126,7 @@ fn read_cert_body(r: &mut Reader<'_>) -> Result<EGraphCert, EGraphVerifyError> {
         active_flags,
         steps,
         trace_preservation,
+        var_sorts,
         cert_digest: Digest::ZERO,
     })
 }

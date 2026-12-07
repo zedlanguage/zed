@@ -38,12 +38,26 @@ impl EqCtx<'_> {
             })
     }
 
-    pub(super) fn push_plain_annots(&mut self, a1: &[Annot], a2: &[Annot]) -> bool {
+    pub(super) fn push_expr_annots(
+        &mut self,
+        e1: ExprId,
+        e2: ExprId,
+        a1: &[Annot],
+        a2: &[Annot],
+    ) -> bool {
         a1.len() == a2.len()
-            && a1.iter().zip(a2).all(|(x, y)| {
+            && a1.iter().zip(a2).enumerate().all(|(ai, (x, y))| {
+                let annot_idx = u32::try_from(ai).unwrap_or(u32::MAX);
                 self.sym_eq(x.name, y.name)
                     && x.has_parens == y.has_parens
-                    && self.push_call_args_plain(&x.args, &y.args)
+                    && x.args.len() == y.args.len()
+                    && x.args.iter().zip(&y.args).enumerate().all(|(i, (u, v))| {
+                        let arg_idx = u32::try_from(i).unwrap_or(u32::MAX);
+                        self.opt_sym_eq(u.label, v.label)
+                            && self.a.annot_expr_arg_sort_dir(e1, annot_idx, arg_idx)
+                                == self.b.annot_expr_arg_sort_dir(e2, annot_idx, arg_idx)
+                            && self.push_opt_expr(u.value, v.value)
+                    })
             })
     }
 

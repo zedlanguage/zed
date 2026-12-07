@@ -105,7 +105,7 @@ impl RtHeap {
         };
         let total_len = len_l + len_r;
         let ptr = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::RopeLeaf,
             aux: 0,
             flags: 0,
@@ -136,7 +136,7 @@ impl RtHeap {
             return Err(RtError::OutOfMemory { bytes: usize::MAX });
         };
         let ptr = match self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::RopeConcat,
             aux: height,
             flags: 0,

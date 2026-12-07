@@ -10,6 +10,7 @@
 //! `zed-intern`, `zed-num`, `zed-zir`) — never on `zed-opt`, `zed-domains`,
 //! `zed-check`, `zed-stage`, `zed-codegen`, or `zed-kernel`.
 
+mod analysis;
 pub mod codec;
 pub mod custom_rules;
 pub mod decode;
@@ -19,8 +20,10 @@ pub mod policy;
 pub mod replay;
 pub mod rules;
 pub mod term;
+mod trace_bind;
 pub mod trace_preserve;
 pub mod types;
+mod uf;
 
 /// Binary certificate kind discriminant for [`EGraphCert`] (`KIND_*` table).
 pub const KIND_EGRAPH_CERT: u8 = 12;
@@ -55,7 +58,9 @@ pub use decode::decode_egraph_cert;
 pub use error::{EGraphTraceVerifyReport, EGraphVerifyError, EGraphVerifyReport};
 pub use policy::{CertPat, CertPatNode, VerifiedCustomRule, VerifyPolicy};
 pub use replay::verify_egraph_cert;
-pub use term::{CertAcOp, CertBinOp, CertNode, CertTermId, CertUnaryOp};
+pub use term::{
+    CertAcOp, CertBinOp, CertNode, CertSort, CertTermId, CertUnaryOp, SecretTaint, TotalityFact,
+};
 pub use trace_preserve::verify_egraph_cert_with_trace_order;
 pub use types::{
     CertJustification, CertLawFlags, CertRewriteSafety, CertRuleGuard, CertStep, EGraphCert,

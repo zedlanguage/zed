@@ -456,7 +456,7 @@ impl RtHeap {
             return Ok(old);
         }
         let fresh = match self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: expected,
             aux: 0,
             flags: 0,

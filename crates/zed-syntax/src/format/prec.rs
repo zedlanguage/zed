@@ -1,6 +1,6 @@
 //! Iterative precedence, head-safety, and open-`if` analysis helpers for [`super::Fmt`].
 
-use crate::ast::{Annot, AstArena, BinOp, Expr, ExprId, ParBoolOp, UnaryOp};
+use crate::ast::{Annot, AstArena, BinOp, Decl, DeclId, Expr, ExprId, ParBoolOp, UnaryOp};
 
 use super::{
     Fmt, PREC_ADD, PREC_AND, PREC_ATOM, PREC_ELSE, PREC_EQ, PREC_INFIX, PREC_LAMBDA, PREC_MUL,
@@ -262,20 +262,130 @@ impl Fmt<'_> {
         }
     }
 
-    pub(super) fn expand_annotated_expr(&mut self, annots: &[Annot], expr: ExprId, ind: usize) {
-        for a in annots {
+    pub(super) fn expand_annotated_expr(
+        &mut self,
+        id: ExprId,
+        annots: &[Annot],
+        expr: ExprId,
+        ind: usize,
+    ) {
+        for (ai, a) in annots.iter().enumerate() {
+            let annot_idx = u32::try_from(ai).unwrap_or(u32::MAX);
             self.push_char('@');
             self.push_sym(a.name);
             if a.has_parens || !a.args.is_empty() {
-                self.push_call_args_with(&a.args, ind, |_, _| None);
+                self.push_call_args_with(&a.args, ind, |arena, arg_idx| {
+                    arena.annot_expr_arg_sort_dir(id, annot_idx, arg_idx)
+                });
             }
             self.push_char(' ');
         }
-        self.push_expr(expr, PREC_OR, ind, false);
+        if annot_operand_needs_parens(self.arena, annots, expr) {
+            self.push_char('(');
+            self.push_expr(expr, PREC_LAMBDA, ind, false);
+            self.push_char(')');
+        } else {
+            self.push_expr(expr, PREC_OR, ind, false);
+        }
     }
 
     pub(super) fn binary_lhs_min_prec(&self, op: BinOp, lhs: ExprId, base_lp: u8) -> u8 {
         binary_lhs_min_prec_of(self.arena, op, lhs, base_lp)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExprLead {
+    Minus,
+    LParen,
+    Other,
+}
+
+pub(super) fn leading_token_of(arena: &AstArena, mut id: ExprId, mut min_prec: u8) -> ExprLead {
+    loop {
+        if expr_prec_of(arena, id) < min_prec {
+            return ExprLead::LParen;
+        }
+        match arena.expr(id) {
+            Some(Expr::Unary {
+                op: UnaryOp::Neg, ..
+            }) => return ExprLead::Minus,
+            Some(Expr::Tuple(_) | Expr::OpFunc(_)) => return ExprLead::LParen,
+            Some(Expr::Binary { op, lhs, .. }) => {
+                let (base_lp, _) = bin_prec_bounds(*op);
+                min_prec = binary_lhs_min_prec_of(arena, *op, *lhs, base_lp);
+                id = *lhs;
+            }
+            Some(Expr::InfixCall { lhs, .. }) => {
+                if infix_operand_needs_parens(arena, *lhs, true) {
+                    return ExprLead::LParen;
+                }
+                min_prec = PREC_INFIX;
+                id = *lhs;
+            }
+            Some(Expr::ParBool { op, operands }) => {
+                let Some(&first) = operands.first() else {
+                    return ExprLead::Other;
+                };
+                min_prec = par_bool_prec(*op) + 1;
+                id = first;
+            }
+            Some(
+                Expr::Call { callee: lhs, .. }
+                | Expr::MethodCall { receiver: lhs, .. }
+                | Expr::MutMethodCall { receiver: lhs, .. }
+                | Expr::Field { receiver: lhs, .. }
+                | Expr::SafeField { receiver: lhs, .. }
+                | Expr::ReadFacet { receiver: lhs, .. }
+                | Expr::Index { receiver: lhs, .. },
+            ) => {
+                min_prec = PREC_POSTFIX;
+                id = *lhs;
+            }
+            Some(Expr::Is { expr: lhs, .. }) => {
+                min_prec = PREC_REL + 1;
+                id = *lhs;
+            }
+            Some(Expr::Range { start: lhs, .. }) => {
+                min_prec = PREC_RANGE + 1;
+                id = *lhs;
+            }
+            Some(Expr::With { base: lhs, .. } | Expr::WithFacet { base: lhs, .. }) => {
+                min_prec = PREC_REDUCE;
+                id = *lhs;
+            }
+            Some(Expr::Else { expr: lhs, .. }) => {
+                min_prec = PREC_ELSE + 1;
+                id = *lhs;
+            }
+            _ => return ExprLead::Other,
+        }
+    }
+}
+
+pub(super) fn annot_operand_needs_parens(arena: &AstArena, annots: &[Annot], expr: ExprId) -> bool {
+    let Some(last) = annots.last() else {
+        return false;
+    };
+    let last_has_parens = last.has_parens || !last.args.is_empty();
+    let lead = leading_token_of(arena, expr, PREC_OR);
+    (last_has_parens && lead == ExprLead::Minus) || (!last_has_parens && lead == ExprLead::LParen)
+}
+
+pub(super) fn annot_decl_expr_needs_parens(
+    arena: &AstArena,
+    annots: &[Annot],
+    decl: DeclId,
+) -> Option<ExprId> {
+    let Some(Decl::Expr(expr)) = arena.decl(decl) else {
+        return None;
+    };
+    let last = annots.last()?;
+    let last_has_parens = last.has_parens || !last.args.is_empty();
+    if last_has_parens && leading_token_of(arena, *expr, PREC_LAMBDA) == ExprLead::Minus {
+        Some(*expr)
+    } else {
+        None
     }
 }
 

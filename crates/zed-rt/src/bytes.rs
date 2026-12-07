@@ -41,7 +41,7 @@ impl RtHeap {
     fn alloc_bytes_buf(&mut self, data: &[u8]) -> Result<Word, RtError> {
         let len_u32 = len_to_u32(data.len())?;
         let ptr = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::BytesBuf,
             aux: 0,
             flags: 0,
@@ -55,7 +55,7 @@ impl RtHeap {
 
     fn alloc_bytes_slice_raw(&mut self, body: BytesSliceBody) -> Result<Word, RtError> {
         let ptr = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::BytesSlice,
             aux: 0,
             flags: 0,
@@ -214,7 +214,7 @@ impl RtHeap {
             .ok_or(RtError::OutOfMemory { bytes: usize::MAX })?;
         let len_u32 = len_to_u32(total)?;
         let dst = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::BytesBuf,
             aux: 0,
             flags: 0,

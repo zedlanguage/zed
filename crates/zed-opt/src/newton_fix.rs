@@ -27,6 +27,7 @@ pub mod poly;
 pub mod semiring;
 /// Tarjan-SCC Newtonian, Knuth–Dijkstra, and reference Kleene fixpoint solvers.
 pub mod solver;
+mod tropical_exact;
 
 pub use poly::{NewtonConfig, NewtonError, NewtonReport, PolyExpr, PolySystem, PolyTerm, PolyVar};
 pub use semiring::{

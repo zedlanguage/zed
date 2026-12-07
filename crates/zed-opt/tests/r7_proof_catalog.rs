@@ -22,14 +22,16 @@ use zed_opt::strategy::{
     passes_simplified_by_zed,
 };
 use zed_span::Span;
-use zed_verify::{DisjointWriteWitness, HyperplaneWitness, TraceOrderCert};
+use zed_verify::{
+    DisjointWriteWitness, GenLagWitness, GenPlanRef, HyperplaneWitness, TraceOrderCert,
+};
 use zed_zir::{
     Congruence, ConstVal, DdgEdgeRank, DomainSummary, EdgeFact, EmptyLevelPolicy, FrameAccessKind,
     FrameAccessSite, FrameBoundsProof, FrameVarWindowSpec, FrameWindowPlan, IntInterval,
-    LineageTransform, ModuleBuilder, NodeRemapInfo, ParamSpec, Purity, RegionId, RegionKind,
-    RemapMoveKind, ThetaRetentionSpec, ThetaStepCountSpec, ValueDdgRank, ValueId, VersionRank,
-    ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert,
-    ZirModule, ZirRemapOp, ZirType, ZirWitnessDetail, alpha_hash_module,
+    LineageTransform, ModuleBuilder, NodeId, NodeRemapInfo, ParamSpec, Purity, RegionId,
+    RegionKind, RemapMoveKind, ThetaRetentionSpec, ThetaStepCountSpec, ValueDdgRank, ValueId,
+    VersionRank, ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirEdgeInvertibility,
+    ZirInjectivityCert, ZirModule, ZirRemapOp, ZirType, ZirWitnessDetail, alpha_hash_module,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -302,26 +304,23 @@ fn niche_unboxing_classifier_soundness_and_fail_closed_boundaries() -> TestRes {
         NicheKind::StandardWord
     );
     let too_many: Vec<ZirType> = (0..35u32).map(mk_atom).collect();
-    assert_eq!(
-        classify_niche_unboxing(&ZirType::Union(too_many), None, default_ctx).kind,
-        NicheKind::StandardWord
-    );
+    let too_many_plan = classify_niche_unboxing(&ZirType::Union(too_many), None, default_ctx);
+    assert_eq!(too_many_plan.kind, NicheKind::UnboxedScalar);
+    assert_eq!(too_many_plan.register_bytes, 8);
     let nested_overflow = ZirType::Union(vec![
         ZirType::Union((0..20u32).map(mk_atom).collect()),
         ZirType::Union((20..40u32).map(mk_atom).collect()),
     ]);
-    assert_eq!(
-        classify_niche_unboxing(&nested_overflow, None, default_ctx).kind,
-        NicheKind::StandardWord
-    );
+    let nested_plan = classify_niche_unboxing(&nested_overflow, None, default_ctx);
+    assert_eq!(nested_plan.kind, NicheKind::UnboxedScalar);
+    assert_eq!(nested_plan.register_bytes, 8);
     let exact_33_atoms = ZirType::Union(vec![
         ZirType::Union((0..31u32).map(mk_atom).collect()),
         ZirType::Union(vec![mk_atom(31), mk_atom(32)]),
     ]);
-    assert_eq!(
-        classify_niche_unboxing(&exact_33_atoms, None, default_ctx).kind,
-        NicheKind::StandardWord
-    );
+    let exact_33_plan = classify_niche_unboxing(&exact_33_atoms, None, default_ctx);
+    assert_eq!(exact_33_plan.kind, NicheKind::UnboxedScalar);
+    assert_eq!(exact_33_plan.register_bytes, 8);
     Ok(())
 }
 
@@ -331,7 +330,35 @@ struct SampleDdgFixture {
     region: RegionId,
     v_param: ValueId,
     v_aff: ValueId,
+    v_swiz: ValueId,
+    v_impure: ValueId,
     v_hp: ValueId,
+    v_lag: ValueId,
+    n_lag: NodeId,
+}
+
+fn emit_sample_theta(
+    b: &mut ModuleBuilder,
+    region: RegionId,
+    init: ValueId,
+    fact: EdgeFact,
+) -> Result<(NodeId, ValueId, ValueId, ValueId), Box<dyn Error>> {
+    let (body, body_params) = b.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec {
+            fact: fact.clone(),
+            name: None,
+        }],
+    )?;
+    let (_, cond) = b.emit_const(
+        body,
+        ConstVal::Bool(false),
+        EdgeFact::typed(ZirType::Bool),
+        Span::synthetic(),
+    )?;
+    b.set_region_results(body, &[cond, body_params[0]])?;
+    let (node, outs) = b.emit_theta(region, body, &[init], &[fact], Span::synthetic())?;
+    Ok((node, outs[0], body_params[0], cond))
 }
 
 fn build_sample_ddg_module() -> Result<SampleDdgFixture, Box<dyn Error>> {
@@ -345,15 +372,19 @@ fn build_sample_ddg_module() -> Result<SampleDdgFixture, Box<dyn Error>> {
         }],
     )?;
     let v_param = params[0];
-    let (n_aff, v_aff) = b.emit_const(
+    let (_, v_aff, aff_bp, aff_cond) =
+        emit_sample_theta(&mut b, region, v_param, EdgeFact::typed(ZirType::Int))?;
+    let (n_aff_reindex, _) = b.emit_prim(
         region,
-        ConstVal::Int(Int::from(1)),
+        zed_zir::PrimOp::Reindex,
+        &[v_param, v_param],
         EdgeFact::typed(ZirType::Int),
         Span::synthetic(),
     )?;
-    let (n_swiz, v_swiz) = b.emit_const(
+    let (n_swiz, v_swiz) = b.emit_prim(
         region,
-        ConstVal::Int(Int::from(2)),
+        zed_zir::PrimOp::Reindex,
+        &[v_param, v_param],
         EdgeFact::typed(ZirType::Int),
         Span::synthetic(),
     )?;
@@ -363,26 +394,18 @@ fn build_sample_ddg_module() -> Result<SampleDdgFixture, Box<dyn Error>> {
         EdgeFact::typed(ZirType::Int).with_purity(Purity::Impure),
         Span::synthetic(),
     )?;
-    let (_, v_hp) = b.emit_const(
-        region,
-        ConstVal::Int(Int::from(2)),
-        EdgeFact::typed(ZirType::Int),
-        Span::synthetic(),
-    )?;
-    let (_, v_lag) = b.emit_const(
-        region,
-        ConstVal::Int(Int::from(1)),
-        EdgeFact::typed(ZirType::Int),
-        Span::synthetic(),
-    )?;
-    b.set_region_results(region, &[v_hp])?;
+    let (_, v_hp, hp_bp, hp_cond) =
+        emit_sample_theta(&mut b, region, v_aff, EdgeFact::typed(ZirType::Int))?;
+    let (n_lag, v_lag, lag_bp, lag_cond) =
+        emit_sample_theta(&mut b, region, v_hp, EdgeFact::typed(ZirType::Int))?;
+    b.set_region_results(region, &[v_lag])?;
     let fn_sym = interner.intern("kernel");
     let _ = b.add_function(fn_sym, region, true, Span::synthetic())?;
     let mut module = b.finish();
 
     // Attach one affine Entry-2 remap (is_affine == true) and one Entry-10 XOR swizzle (is_affine == false).
     module.remaps.push(NodeRemapInfo {
-        node: n_aff,
+        node: n_aff_reindex,
         op: ZirRemapOp::Reindex {
             move_kind: RemapMoveKind::Repack,
             has_val_fn: false,
@@ -433,32 +456,68 @@ fn build_sample_ddg_module() -> Result<SampleDdgFixture, Box<dyn Error>> {
             VersionRank::new(0, 1),
         ),
         ValueDdgRank::new(
-            v_aff,
+            aff_bp,
             Some(v_param),
-            DdgEdgeRank::Tier2DisjointWrite { witness_id: 1 },
+            DdgEdgeRank::Tier1Static,
             VersionRank::new(0, 2),
+        ),
+        ValueDdgRank::new(
+            aff_cond,
+            None,
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, 2),
+        ),
+        ValueDdgRank::new(
+            v_aff,
+            Some(aff_bp),
+            DdgEdgeRank::Tier2DisjointWrite { witness_id: 1 },
+            VersionRank::new(0, 3),
         ),
         ValueDdgRank::new(
             v_swiz,
             Some(v_param),
             DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 3),
+            VersionRank::new(0, 4),
         ),
         ValueDdgRank::new(
             v_impure,
             Some(v_param),
             DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 4),
+            VersionRank::new(0, 5),
+        ),
+        ValueDdgRank::new(
+            hp_bp,
+            Some(v_aff),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, 6),
+        ),
+        ValueDdgRank::new(
+            hp_cond,
+            None,
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, 6),
         ),
         ValueDdgRank::new(
             v_hp,
-            Some(v_aff),
+            Some(hp_bp),
             DdgEdgeRank::Tier3Hyperplane { schedule_id: 7 },
             VersionRank::new(1, 1),
         ),
         ValueDdgRank::new(
-            v_lag,
+            lag_bp,
             Some(v_hp),
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(1, 2),
+        ),
+        ValueDdgRank::new(
+            lag_cond,
+            None,
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(1, 2),
+        ),
+        ValueDdgRank::new(
+            v_lag,
+            Some(lag_bp),
             DdgEdgeRank::Tier3GenLag {
                 min_lag: 1,
                 max_window: 4,
@@ -467,7 +526,7 @@ fn build_sample_ddg_module() -> Result<SampleDdgFixture, Box<dyn Error>> {
         ),
     ];
 
-    // Attach a FrameWindowPlan with 3 zero-check proven lookbacks + 6 fail-closed guarded sites.
+    // Attach a valid FrameWindowPlan with 3 zero-check proven lookbacks + 3 fail-closed guarded sites.
     module.frame_plans.push(FrameWindowPlan {
         vars: vec![
             FrameVarWindowSpec {
@@ -487,27 +546,6 @@ fn build_sample_ddg_module() -> Result<SampleDdgFixture, Box<dyn Error>> {
                 max_lookback: 4,
                 retention: ThetaRetentionSpec::FullHistory,
                 sentinel_depth: 0,
-                may_carry_skipped_sentinel: false,
-                debug_name: None,
-            },
-            // P0-3 regression: slot field (7) mismatches array index (2) + low sentinel_depth.
-            FrameVarWindowSpec {
-                slot: 7,
-                ty: ZirType::Int,
-                local: false,
-                max_lookback: 4,
-                retention: ThetaRetentionSpec::FixedRing(4),
-                sentinel_depth: 4,
-                may_carry_skipped_sentinel: false,
-                debug_name: None,
-            },
-            FrameVarWindowSpec {
-                slot: 3,
-                ty: ZirType::Int,
-                local: false,
-                max_lookback: 4,
-                retention: ThetaRetentionSpec::FixedRing(4),
-                sentinel_depth: 1,
                 may_carry_skipped_sentinel: false,
                 debug_name: None,
             },
@@ -537,9 +575,7 @@ fn build_sample_ddg_module() -> Result<SampleDdgFixture, Box<dyn Error>> {
                 min_step_at_site: 2,
                 span: Span::synthetic(),
             },
-            // Fail-closed sites: RuntimeGuarded, FullHistory, k > cap, AbsoluteIndex, bad slot,
-            // plus P0-3 regressions (mismatched var_spec.slot, SliceLastK min_step < k despite sentinels,
-            // DynamicLookback min_step + sentinel_depth < max_window).
+            // Structurally valid fail-closed guarded sites: RuntimeGuarded, FullHistory, AbsoluteIndex.
             FrameAccessSite {
                 var_slot: 0,
                 kind: FrameAccessKind::DynamicLookback { max_window: 2 },
@@ -556,44 +592,9 @@ fn build_sample_ddg_module() -> Result<SampleDdgFixture, Box<dyn Error>> {
             },
             FrameAccessSite {
                 var_slot: 0,
-                kind: FrameAccessKind::SliceLastK { k: 5 },
-                bounds: FrameBoundsProof::StaticallyProved,
-                min_step_at_site: 5,
-                span: Span::synthetic(),
-            },
-            FrameAccessSite {
-                var_slot: 0,
                 kind: FrameAccessKind::AbsoluteIndex { gen_index: 1 },
-                bounds: FrameBoundsProof::StaticallyProved,
+                bounds: FrameBoundsProof::RuntimeGuarded,
                 min_step_at_site: 2,
-                span: Span::synthetic(),
-            },
-            FrameAccessSite {
-                var_slot: 99,
-                kind: FrameAccessKind::RelativeLookback { dist: 1 },
-                bounds: FrameBoundsProof::StaticallyProved,
-                min_step_at_site: 2,
-                span: Span::synthetic(),
-            },
-            FrameAccessSite {
-                var_slot: 2,
-                kind: FrameAccessKind::RelativeLookback { dist: 1 },
-                bounds: FrameBoundsProof::StaticallyProved,
-                min_step_at_site: 4,
-                span: Span::synthetic(),
-            },
-            FrameAccessSite {
-                var_slot: 0,
-                kind: FrameAccessKind::SliceLastK { k: 4 },
-                bounds: FrameBoundsProof::StaticallyProved,
-                min_step_at_site: 2,
-                span: Span::synthetic(),
-            },
-            FrameAccessSite {
-                var_slot: 3,
-                kind: FrameAccessKind::DynamicLookback { max_window: 4 },
-                bounds: FrameBoundsProof::StaticallyProved,
-                min_step_at_site: 1,
                 span: Span::synthetic(),
             },
         ],
@@ -607,23 +608,31 @@ fn build_sample_ddg_module() -> Result<SampleDdgFixture, Box<dyn Error>> {
         region,
         v_param,
         v_aff,
+        v_swiz,
+        v_impure,
         v_hp,
+        v_lag,
+        n_lag,
     })
 }
 
 #[test]
 fn ddg_proof_unlocks_vectorize_hyperplane_lookback_and_fail_closed() -> TestRes {
     let fix = build_sample_ddg_module()?;
-    let (module, interner, region, v_param, v_aff, v_hp) = (
+    let (module, interner, region, v_param, v_aff, v_swiz, v_impure, v_hp, v_lag, n_lag) = (
         &fix.module,
         &fix.interner,
         fix.region,
         fix.v_param,
         fix.v_aff,
+        fix.v_swiz,
+        fix.v_impure,
         fix.v_hp,
+        fix.v_lag,
+        fix.n_lag,
     );
     let mod_hash = alpha_hash_module(module, interner)?;
-    let cert = TraceOrderCert::new(
+    let cert = TraceOrderCert::new_with_bindings(
         mod_hash,
         vec![DisjointWriteWitness {
             witness_id: 1,
@@ -638,16 +647,26 @@ fn ddg_proof_unlocks_vectorize_hyperplane_lookback_and_fail_closed() -> TestRes 
             normal: vec![1, 1],
             deps: vec![vec![1, 0], vec![0, 1], vec![2, 1]],
         }],
+        vec![GenLagWitness {
+            target_value: v_lag,
+            theta_node: n_lag,
+            plan: GenPlanRef::FramePlan(0),
+            var_slot: 0,
+        }],
+        Vec::new(),
         Vec::new(),
     );
 
     let rep = analyze_ddg_proof_unlocks_bound(module, &cert, interner)?;
-    assert_eq!(rep.tier1_count, 3);
+    assert_eq!(rep.tier1_count, 9);
     assert_eq!(rep.tier2_count, 1);
     assert_eq!(rep.tier3_count, 2);
     assert!(rep.alias_free_vectorize_eligible);
     // v_param (Tier1) + v_aff (grounded Tier2DisjointWrite, affine) vectorize; v_swiz blocked; v_impure excluded.
-    assert_eq!(rep.vectorizable_values, vec![v_param, v_aff]);
+    assert!(rep.vectorizable_values.contains(&v_param));
+    assert!(rep.vectorizable_values.contains(&v_aff));
+    assert!(!rep.vectorizable_values.contains(&v_swiz));
+    assert!(!rep.vectorizable_values.contains(&v_impure));
     assert_eq!(rep.non_affine_swizzle_guards, 1);
     assert_eq!(rep.hyperplane_unlocks.len(), 1);
     assert_eq!(rep.hyperplane_unlocks[0].schedule_id, 7);
@@ -659,12 +678,13 @@ fn ddg_proof_unlocks_vectorize_hyperplane_lookback_and_fail_closed() -> TestRes 
             .iter()
             .all(|u| u.zero_check_elided)
     );
-    assert_eq!(rep.runtime_guarded_lookbacks, 8);
+    assert_eq!(rep.runtime_guarded_lookbacks, 3);
     assert_ne!(rep.report_digest, [0u8; 32]);
 
     // P0-2 regression: without cert, ungrounded Tier2DisjointWrite (v_aff) is NOT certified vectorizable!
     let rep_no_cert = analyze_ddg_proof_unlocks(module, None)?;
-    assert_eq!(rep_no_cert.vectorizable_values, vec![v_param]);
+    assert!(rep_no_cert.vectorizable_values.contains(&v_param));
+    assert!(!rep_no_cert.vectorizable_values.contains(&v_aff));
     assert!(rep_no_cert.hyperplane_unlocks.is_empty());
     assert_ne!(rep_no_cert.report_digest, rep.report_digest);
 

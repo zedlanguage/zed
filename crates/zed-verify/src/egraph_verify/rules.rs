@@ -6,11 +6,12 @@
 
 use zed_num::{CanonF64, Int};
 
+use super::analysis::unify_sorts;
 use super::custom_rules::{CustomMatchOutcome, match_custom_rule};
 use super::error::EGraphVerifyError;
 use super::eval::{StepVerifyCtx, check_step_safety};
 use super::policy::VerifyPolicy;
-use super::term::{CertAcOp, CertBinOp, CertNode, CertTermId, CertUnaryOp};
+use super::term::{CertAcOp, CertBinOp, CertNode, CertSort, CertTermId, CertUnaryOp, TotalityFact};
 use super::types::{CertLawFlags, CertRewriteSafety, CertRuleGuard};
 
 /// Step metadata bundled for [`verify_rule_step`].
@@ -50,7 +51,7 @@ pub(crate) fn verify_rule_step(
     } else {
         (args.rhs, args.lhs)
     };
-    if let Some(spec) = builtin_rule_meta(args.rule_id) {
+    if let Some(spec) = builtin_rule_meta(args.rule_id, args.forward) {
         verify_rule_guards(ctx, args, spec)?;
         if !match_builtin_rule(ctx.terms, args.rule_id, src, dst) {
             return Err(EGraphVerifyError::RuleMismatch {
@@ -60,6 +61,7 @@ pub(crate) fn verify_rule_step(
                 rhs: args.rhs,
             });
         }
+        verify_builtin_carrier_totality_and_finiteness(ctx, args, src)?;
         if discarded_builtin_wipe(ctx.terms, &ctx.ta.has_wipe, args.rule_id, src) {
             return Err(EGraphVerifyError::WipeElisionViolation {
                 step: args.step_idx,
@@ -115,16 +117,85 @@ fn discarded_builtin_wipe(
     }
 }
 
-fn builtin_rule_meta(rule_id: u32) -> Option<RuleMeta> {
+fn verify_builtin_carrier_totality_and_finiteness(
+    ctx: StepVerifyCtx<'_>,
+    args: RuleStepArgs,
+    src: CertTermId,
+) -> Result<(), EGraphVerifyError> {
+    let required_sort = match args.rule_id {
+        1..=10 | 16 | 100 => Some(CertSort::Int),
+        11 | 12 => Some(CertSort::Bool),
+        17..=19 => Some(CertSort::F64),
+        _ => None,
+    };
+    if let Some(req) = required_sort {
+        let ls = ctx.uf.class_sort(args.lhs);
+        let rs = ctx.uf.class_sort(args.rhs);
+        if unify_sorts(ls, req).is_none() || unify_sorts(rs, req).is_none() {
+            return Err(EGraphVerifyError::SortMismatch {
+                step: args.step_idx,
+                lhs: args.lhs,
+                rhs: args.rhs,
+            });
+        }
+    }
+    let discarded_may_fault = match (args.rule_id, &ctx.terms[src.0 as usize]) {
+        (3 | 12, CertNode::AcMulti(_, xs)) if xs.len() == 2 => {
+            ctx.ta.totality[xs[0].0 as usize] == TotalityFact::MayFault
+                || ctx.ta.totality[xs[1].0 as usize] == TotalityFact::MayFault
+        }
+        (4 | 19, CertNode::Binary(CertBinOp::Sub, a, _)) => {
+            ctx.ta.totality[a.0 as usize] == TotalityFact::MayFault
+        }
+        (10, CertNode::AcMulti(CertAcOp::BitXor, xs)) if xs.len() == 2 => {
+            ctx.ta.totality[xs[0].0 as usize] == TotalityFact::MayFault
+        }
+        (13, CertNode::CtSelect { cond, .. }) => {
+            ctx.ta.totality[cond.0 as usize] == TotalityFact::MayFault
+        }
+        (14, CertNode::CtSelect { else_val, .. }) => {
+            ctx.ta.totality[else_val.0 as usize] == TotalityFact::MayFault
+        }
+        (15, CertNode::CtSelect { then_val, .. }) => {
+            ctx.ta.totality[then_val.0 as usize] == TotalityFact::MayFault
+        }
+        _ => false,
+    };
+    if discarded_may_fault {
+        return Err(EGraphVerifyError::TotalityViolation {
+            step: args.step_idx,
+            lhs: args.lhs,
+            rhs: args.rhs,
+        });
+    }
+    if args.rule_id == 19
+        && let CertNode::Binary(CertBinOp::Sub, a, _) = ctx.terms[src.0 as usize]
+        && ctx.ta.may_be_nan_or_inf[a.0 as usize]
+    {
+        return Err(EGraphVerifyError::NonFiniteFloatViolation {
+            step: args.step_idx,
+            lhs: args.lhs,
+            rhs: args.rhs,
+        });
+    }
+    Ok(())
+}
+
+fn builtin_rule_meta(rule_id: u32, forward: bool) -> Option<RuleMeta> {
     let int_f = Some(CertLawFlags::EXACT_INTEGER_BIT);
     let bit_f = Some(CertLawFlags::EXACT_BOOLEAN_BITWISE_BIT);
     let flt_f = Some(CertLawFlags::APPROX_OR_REALS_BIT);
     let dist_f = Some(CertLawFlags::DISTRIBUTIVE_BIT);
     let (safety, guard, required_flag_bit) = match rule_id {
-        1 | 2 | 4 | 5 | 6 | 7 | 16 => (
+        1 | 2 | 4 | 5 | 6 | 7 => (
             CertRewriteSafety::SecretSafe,
             CertRuleGuard::NonFloatClass,
             int_f,
+        ),
+        16 => (
+            CertRewriteSafety::SecretSafe,
+            CertRuleGuard::NonFloatClass,
+            if forward { int_f } else { dist_f },
         ),
         3 => (
             CertRewriteSafety::PublicOnly,
@@ -175,9 +246,11 @@ fn verify_rule_guards(
     } else {
         meta.safety
     };
-    check_step_safety(ctx.ta, args.step_idx, args.lhs, args.rhs, effective_safety)?;
-    let any_float =
-        ctx.ta.float_tainted[args.lhs.0 as usize] || ctx.ta.float_tainted[args.rhs.0 as usize];
+    check_step_safety(ctx, args.step_idx, args.lhs, args.rhs, effective_safety)?;
+    let any_float = ctx.ta.float_tainted[args.lhs.0 as usize]
+        || ctx.ta.float_tainted[args.rhs.0 as usize]
+        || ctx.uf.class_float(args.lhs)
+        || ctx.uf.class_float(args.rhs);
     let any_wipe = ctx.ta.has_wipe[args.lhs.0 as usize] || ctx.ta.has_wipe[args.rhs.0 as usize];
     match meta.guard {
         CertRuleGuard::Always => Ok(()),

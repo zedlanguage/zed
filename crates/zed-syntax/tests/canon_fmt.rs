@@ -296,6 +296,15 @@ foo(x: int) -> int { // enter foo\r\n\
     );
     assert!(out.contains("  // trailing dangling inside block\n}"));
     assert!(out.ends_with("/* trailing file block comment */\n"));
+
+    // Bare CR (`\r`) line breaks normalize identically to CRLF and LF (`design/02-01 §1`).
+    let cr_src = src.replace("\r\n", "\r");
+    let cr_out = assert_canon_idempotent("comments_and_blanks_bare_cr", &cr_src)?;
+    assert_eq!(cr_out, out);
+
+    let cr_doc = assert_canon_idempotent("doc_comment_bare_cr", "a = 1;\r/// doc for b\rb = 2;\r")?;
+    let lf_doc = assert_canon_idempotent("doc_comment_lf", "a = 1;\n/// doc for b\nb = 2;\n")?;
+    assert_eq!(cr_doc, lf_doc);
     Ok(())
 }
 

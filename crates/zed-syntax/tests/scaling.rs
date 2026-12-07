@@ -4,12 +4,12 @@
 
 use std::fmt::Write;
 use std::fs;
-use std::hint::black_box;
 use std::path::Path;
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
-    ScalingReport, WorkExpectation, assert_bytes_ratio, assert_work_expectation, check_scaling,
+    ScalingReport, WorkExpectation, assert_bytes_ratio, assert_work_expectation, black_box,
+    check_scaling, keep,
 };
 use zed_intern::Interner;
 use zed_span::FileId;
@@ -667,4 +667,93 @@ fn zed_syntax_scaling_suite() {
         matches!(quad_ctrl, Err(BenchError::WorkLimitExceeded { .. })),
         "negative control must reject O(n^2) workload with WorkLimitExceeded, got: {quad_ctrl:?}"
     );
+}
+
+#[test]
+fn zed_syntax_decode_unterminated_unicode_escape_scaling() -> Result<(), Box<dyn std::error::Error>>
+{
+    let rep = check_scaling(
+        "zed_syntax_decode_unterminated_unicode_escape",
+        2_000,
+        3,
+        |n| format!("\"{}\"", "\\u{".repeat(n)),
+        |raw| {
+            let decoded = decode_string_literal(black_box(raw));
+            assert!(decoded.is_some());
+            keep(&decoded);
+            decoded
+        },
+    )?;
+    report_and_assert(&rep);
+    Ok(())
+}
+
+#[test]
+fn zed_syntax_parse_interp_unterminated_unicode_escape_scaling()
+-> Result<(), Box<dyn std::error::Error>> {
+    let rep = check_scaling(
+        "zed_syntax_parse_interp_unterminated_unicode_escape",
+        2_000,
+        3,
+        |n| format!("x = \"${{a}}{}\";\n", "\\u{".repeat(n)),
+        |src| {
+            let mut interner = Interner::new();
+            let out = parse_module(FileId(0), black_box(src), &mut interner);
+            assert!(!out.errors.is_empty());
+            keep(&out);
+            (out, interner)
+        },
+    )?;
+    report_and_assert(&rep);
+    Ok(())
+}
+
+#[test]
+fn zed_syntax_recover_unmatched_openers_scaling() -> Result<(), Box<dyn std::error::Error>> {
+    let rep = check_scaling(
+        "zed_syntax_recover_unmatched_openers",
+        500,
+        3,
+        |n| {
+            let mut src = String::with_capacity(n * 20);
+            for i in 0..n {
+                let _ = writeln!(src, "f{i} = 1 2 (;");
+            }
+            (src, n)
+        },
+        |(src, n)| {
+            let mut interner = Interner::new();
+            let out = parse_module(FileId(0), black_box(src), &mut interner);
+            assert_eq!(out.top_decls.len(), *n);
+            keep(&out);
+            (out, interner)
+        },
+    )?;
+    report_and_assert(&rep);
+    Ok(())
+}
+
+#[test]
+fn zed_syntax_annot_expr_args_scaling() -> Result<(), Box<dyn std::error::Error>> {
+    let rep = check_scaling(
+        "zed_syntax_annot_expr_args",
+        1_000,
+        3,
+        |n| {
+            let mut src = String::with_capacity(n * 48);
+            for i in 0..n {
+                let _ = writeln!(src, "x{i} = @a(k: {i}) @b (y + {i}) * 2;");
+            }
+            src
+        },
+        |src| {
+            let mut interner = Interner::new();
+            let out = parse_module(FileId(0), black_box(src), &mut interner);
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            keep(&out);
+            (out, interner)
+        },
+    )?;
+    report_and_assert(&rep);
+    Ok(())
 }

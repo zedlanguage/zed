@@ -225,6 +225,9 @@ pub struct DualNichePlan {
     pub singleton_wrapper_tag: u32,
     /// Expected payload `zed_rt::tag` for [`DualNicheKind::UnboxedSingleton`] / [`DualNicheKind::UnboxedScalar`].
     pub scalar_word_tag: u64,
+    /// `true` iff the unboxed scalar register carries IEEE `f32` and requires
+    /// `fpromote(types::F64, val)` before boxing into a `tag::F64` runtime `Word`.
+    pub scalar_is_f32: bool,
 }
 
 impl DualNichePlan {
@@ -387,6 +390,9 @@ pub fn hash_dual_plan(plan: &DualLoweringPlan) -> [u8; 32] {
             h.write_tag(sr.niche_plan.kind.tag());
             h.write_u8(sr.niche_plan.register_bytes);
             h.write_bool(sr.niche_plan.abi_boundary_materializes_word);
+            h.write_u32(sr.niche_plan.singleton_wrapper_tag);
+            h.write_u64(sr.niche_plan.scalar_word_tag);
+            h.write_bool(sr.niche_plan.scalar_is_f32);
             h.write_u8(sr.niche_plan.inline_atom_len);
             for &a in sr.niche_plan.atoms() {
                 h.write_u32(a);
@@ -402,6 +408,9 @@ pub fn hash_dual_plan(plan: &DualLoweringPlan) -> [u8; 32] {
         h.write_tag(v.niche.kind.tag());
         h.write_u8(v.niche.register_bytes);
         h.write_bool(v.niche.abi_boundary_materializes_word);
+        h.write_u32(v.niche.singleton_wrapper_tag);
+        h.write_u64(v.niche.scalar_word_tag);
+        h.write_bool(v.niche.scalar_is_f32);
         h.write_u8(v.niche.inline_atom_len);
         for &a in v.niche.atoms() {
             h.write_u32(a);

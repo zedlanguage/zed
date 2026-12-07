@@ -255,11 +255,11 @@ main() -> int = mid.call_leaf() + shadow_test();
         Capability::Store("postgres".to_owned()),
         Capability::Port("Socket".to_owned()),
         Capability::Named("stdio".to_owned()),
-        Capability::Named("fs".to_owned()),
-        Capability::Named("clock".to_owned()),
-        Capability::Named("rand".to_owned()),
-        Capability::Named("net".to_owned()),
-        Capability::Named("proc".to_owned()),
+        Capability::Port("Files".to_owned()),
+        Capability::Port("Clock".to_owned()),
+        Capability::Port("Random".to_owned()),
+        Capability::Port("Socket".to_owned()),
+        Capability::Port("Process".to_owned()),
         Capability::Named("env".to_owned()),
         Capability::Port("MainArgs".to_owned()),
     ] {
@@ -386,9 +386,27 @@ main() -> int = mid.call_leaf() + shadow_test();
     );
     assert!(v_ok.is_empty(), "expected 0 violations, got {v_ok:?}");
 
-    // Prelude unit is exempt from capability grant checks.
+    // Dependency unit marked `is_prelude` is STILL checked (cannot bypass grants via prelude);
+    // root-package prelude unit (`is_dependency: false`) is exempt under `AllNonPrelude`.
+    let mut inputs_dep_prel = inputs_no_mid;
+    inputs_dep_prel[0].is_prelude = true;
+    let v_dep_prel = check_package_grants(
+        root_id,
+        None,
+        GrantPolicy::AllNonPrelude,
+        &graph,
+        &ws,
+        &inputs_dep_prel,
+        &interner,
+    );
+    assert!(
+        !v_dep_prel.is_empty(),
+        "dependency unit imported by prelude must not bypass grants"
+    );
+
     let mut inputs_prelude = inputs_no_mid;
     inputs_prelude[0].is_prelude = true;
+    inputs_prelude[0].is_dependency = false;
     let v_prel = check_package_grants(
         root_id,
         None,
@@ -461,11 +479,11 @@ pub_api(b: Box) -> int {
     );
     assert!(
         lv.iter()
-            .any(|v| v.capability == Capability::Named("net".to_owned()))
+            .any(|v| v.capability == Capability::Port("Socket".to_owned()))
     );
     assert!(
         lv.iter()
-            .any(|v| v.capability == Capability::Named("clock".to_owned()))
+            .any(|v| v.capability == Capability::Port("Clock".to_owned()))
     );
     assert!(
         lv.iter()

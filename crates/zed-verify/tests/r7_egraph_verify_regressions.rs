@@ -745,9 +745,9 @@ fn rules_and_eval_all_mismatch_and_guard_branches() -> TestRes {
         CertNode::Var(1),                                         // 1: y
         CertNode::ConstInt(Int::zero()),                          // 2: 0
         CertNode::ConstInt(Int::from(2)),                         // 3: 2
-        CertNode::Unary(CertUnaryOp::Not, t(0)),                  // 4: !x
+        CertNode::Unary(CertUnaryOp::BitNot, t(0)),               // 4: ~x
         CertNode::Unary(CertUnaryOp::Neg, t(0)),                  // 5: -x
-        CertNode::Unary(CertUnaryOp::Neg, t(4)),                  // 6: -(!x)
+        CertNode::Unary(CertUnaryOp::Neg, t(4)),                  // 6: -(~x)
         CertNode::Unary(CertUnaryOp::Abs, t(0)),                  // 7: abs(x)
         CertNode::Unary(CertUnaryOp::Abs, t(7)),                  // 8: abs(abs(x))
         CertNode::Unary(CertUnaryOp::Abs, t(0)),                  // 9: dup abs(x)
@@ -846,26 +846,32 @@ fn rules_and_eval_all_mismatch_and_guard_branches() -> TestRes {
     ));
 
     let inv_fold_terms = vec![
-        CertNode::Var(0),
-        CertNode::ConstInt(Int::from(2)),
-        CertNode::ConstBool(true),
-        CertNode::ConstBool(false),
-        CertNode::Unary(CertUnaryOp::Neg, t(0)),
-        CertNode::Unary(CertUnaryOp::Abs, t(0)),
-        CertNode::Unary(CertUnaryOp::Not, t(0)),
-        CertNode::Binary(CertBinOp::Sub, t(0), t(1)),
-        CertNode::Binary(CertBinOp::Sub, t(1), t(0)),
-        CertNode::AcMulti(CertAcOp::Add, vec![t(0), t(1)]),
-        CertNode::AcMulti(CertAcOp::Mul, vec![t(0), t(1)]),
-        CertNode::AcMulti(CertAcOp::And, vec![t(0), t(2)]),
-        CertNode::AcMulti(CertAcOp::Or, vec![t(0), t(3)]),
-        CertNode::AcMulti(CertAcOp::BitAnd, vec![t(1), t(1)]),
+        CertNode::Var(0),                                      // 0: x (Int)
+        CertNode::ConstInt(Int::from(2)),                      // 1: 2
+        CertNode::ConstBool(true),                             // 2: true
+        CertNode::ConstBool(false),                            // 3: false
+        CertNode::Var(1),                                      // 4: b (Bool)
+        CertNode::Unary(CertUnaryOp::Neg, t(0)),               // 5: -x
+        CertNode::Unary(CertUnaryOp::Abs, t(0)),               // 6: abs(x)
+        CertNode::Unary(CertUnaryOp::Not, t(4)),               // 7: !b
+        CertNode::Binary(CertBinOp::Sub, t(0), t(1)),          // 8: x - 2
+        CertNode::Binary(CertBinOp::Sub, t(1), t(0)),          // 9: 2 - x
+        CertNode::AcMulti(CertAcOp::Add, vec![t(0), t(1)]),    // 10: x + 2
+        CertNode::AcMulti(CertAcOp::Mul, vec![t(0), t(1)]),    // 11: x * 2
+        CertNode::AcMulti(CertAcOp::And, vec![t(4), t(2)]),    // 12: b && true
+        CertNode::AcMulti(CertAcOp::Or, vec![t(4), t(3)]),     // 13: b || false
+        CertNode::AcMulti(CertAcOp::BitAnd, vec![t(1), t(1)]), // 14: 2 & 2
     ];
-    for src in 4..=13u32 {
+    for src in 5..=14u32 {
+        let rhs = if matches!(src, 7 | 12 | 13) {
+            t(2)
+        } else {
+            t(1)
+        };
         let inv = step_cert(
             inv_fold_terms.clone(),
             t(src),
-            t(1),
+            rhs,
             CertJustification::ConstantFold {
                 forward: true,
                 safety: CertRewriteSafety::SecretSafe,

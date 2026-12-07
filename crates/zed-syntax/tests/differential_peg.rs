@@ -46,9 +46,14 @@ impl TokenPeg {
         Self { rule_idx, bodies }
     }
 
-    fn matches_full(&self, top_rule: &str, source: &str, tokens: &[Token]) -> bool {
+    fn matches_full_with_trace(
+        &self,
+        top_rule: &str,
+        source: &str,
+        tokens: &[Token],
+    ) -> (bool, Vec<(String, usize)>) {
         let Some(&top_id) = self.rule_idx.get(top_rule) else {
-            return false;
+            return (false, Vec::new());
         };
         let mut run = TokenRun {
             peg: self,
@@ -56,12 +61,18 @@ impl TokenPeg {
             tokens,
             memo: BTreeMap::new(),
             pos_ver: BTreeMap::new(),
+            choice_trace: Vec::new(),
         };
         let eof_pos = tokens.len().saturating_sub(1);
-        match run.match_rule(top_id, 0, false) {
+        let ok = match run.match_rule(top_id, 0, false) {
             Some(end) => end == eof_pos || end == tokens.len(),
             None => false,
-        }
+        };
+        (ok, run.choice_trace)
+    }
+
+    fn matches_full(&self, top_rule: &str, source: &str, tokens: &[Token]) -> bool {
+        self.matches_full_with_trace(top_rule, source, tokens).0
     }
 }
 
@@ -90,6 +101,7 @@ struct TokenRun<'a> {
     tokens: &'a [Token],
     memo: BTreeMap<(usize, usize, bool), TokMemo>,
     pos_ver: BTreeMap<(usize, bool), u32>,
+    choice_trace: Vec<(String, usize)>,
 }
 
 impl TokenRun<'_> {
@@ -115,8 +127,21 @@ impl TokenRun<'_> {
             slot.in_rec = true;
         }
         let body = self.peg.bodies[rule].clone();
+        let track_annot = self.peg.rule_idx.get("AnnotExpr").copied() == Some(rule);
         loop {
-            let res = self.eval(&body, pos, in_head);
+            let res = if track_annot && let PegExpr::Choice(xs) = &body {
+                let mut hit = None;
+                for (alt_idx, x) in xs.iter().enumerate() {
+                    if let Some(end) = self.eval(x, pos, in_head) {
+                        self.choice_trace.push(("AnnotExpr".to_owned(), alt_idx));
+                        hit = Some(end);
+                        break;
+                    }
+                }
+                hit
+            } else {
+                self.eval(&body, pos, in_head)
+            };
             let res_i = res.map_or(-1, |e| e as i32);
             let prev = self.memo[&key];
             if prev.end_pos != -2 && res_i <= prev.end_pos {
@@ -323,7 +348,13 @@ fn differential_syntax_peg_vs_parser_on_expressions_patterns_and_modules() {
         ("for x in xs { a = x }", true),
         ("x -> { a = x }", true),
         ("e else #a -> { a = 0 }", true),
+        ("f(a, ...)", true),
+        ("@timeout(d) -x", true),
+        ("@f (a + b) * c", true),
+        ("@timeout(d) x", true),
         // Negative cases — both syntax.peg (L1..L7) and parse_expr MUST reject!
+        ("f(...)", false),
+        ("f(a, ..., b)", false),
         ("if { x = 1; x } { 1 } else { 2 }", false),
         ("if { a = 1 } { 2 } else { 3 }", false),
         ("if { local a = 1 } { 2 } else { 3 }", false),
@@ -366,6 +397,48 @@ fn differential_syntax_peg_vs_parser_on_expressions_patterns_and_modules() {
         assert_eq!(
             parser_ok, peg_ok,
             "differential mismatch on expr `{src}`: syntax.peg={peg_ok}, parse_expr={parser_ok} ({errs:?})"
+        );
+    }
+
+    // Verify `AnnotExpr` alternative-index parity between `syntax.peg` and `parse_expr`:
+    // alt 0 = `ANNOT '(' ... ')' !'-' Or` (`has_parens == true`), alt 1 = `ANNOT Or` (`has_parens == false`).
+    for (src, expect_alt, expect_has_parens) in [
+        ("@timeout(d) -x", 1usize, false),
+        ("@f (a + b) * c", 1usize, false),
+        ("@timeout(d) x", 0usize, true),
+    ] {
+        let lex_res = lex(FileId(0), src, &mut interner);
+        assert!(
+            lex_res.is_ok(),
+            "lex annot case failed on `{src}`: {lex_res:?}"
+        );
+        let Ok(toks) = lex_res else {
+            continue;
+        };
+        let (peg_ok, trace) = peg.matches_full_with_trace("Expr", src, &toks);
+        assert!(peg_ok, "syntax.peg rejected `{src}`");
+        let peg_alt = trace
+            .iter()
+            .rev()
+            .find(|(r, _)| r == "AnnotExpr")
+            .map(|(_, idx)| *idx);
+        assert_eq!(
+            peg_alt,
+            Some(expect_alt),
+            "syntax.peg AnnotExpr alt mismatch on `{src}`: {trace:?}"
+        );
+        let (arena, eid, errs) = parse_expr(FileId(0), src, &mut interner);
+        assert!(errs.is_empty(), "parse_expr failed on `{src}`: {errs:?}");
+        let has_parens = match arena.expr(eid) {
+            Some(zed_syntax::ast::Expr::Annotated { annots, .. }) => {
+                annots.first().map(|a| a.has_parens)
+            }
+            _ => None,
+        };
+        assert_eq!(
+            has_parens,
+            Some(expect_has_parens),
+            "parser has_parens mismatch on `{src}`"
         );
     }
 

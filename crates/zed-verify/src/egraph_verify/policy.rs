@@ -5,7 +5,7 @@
 
 use zed_num::{CanonF32, CanonF64, Int, Rat};
 
-use super::term::{CertAcOp, CertBinOp, CertUnaryOp};
+use super::term::{CertAcOp, CertBinOp, CertSort, CertUnaryOp};
 use super::types::{CertLawFlags, CertRewriteSafety, CertRuleGuard};
 
 /// Pattern node inside a caller-authorized [`VerifiedCustomRule`].
@@ -84,6 +84,8 @@ pub struct VerifyPolicy {
     pub permitted_flags: CertLawFlags,
     /// Caller-mandated `@cryptosafe` secret `Var(u32)` indices that untrusted certs cannot strip.
     pub required_secret_vars: Vec<u32>,
+    /// Caller-mandated `(var_id, CertSort)` carrier sorts that untrusted certs cannot weaken.
+    pub required_var_sorts: Vec<(u32, CertSort)>,
     /// Additional caller-verified `Grade::Proved` rules (never read from untrusted certs).
     pub custom_rules: Vec<VerifiedCustomRule>,
 }
@@ -95,6 +97,7 @@ impl VerifyPolicy {
         Self {
             permitted_flags: CertLawFlags::EXACT_DEFAULT,
             required_secret_vars: Vec::new(),
+            required_var_sorts: Vec::new(),
             custom_rules: Vec::new(),
         }
     }
@@ -121,6 +124,13 @@ impl VerifyPolicy {
     #[must_use]
     pub fn with_secret_vars(mut self, secret_vars: Vec<u32>) -> Self {
         self.required_secret_vars = secret_vars;
+        self
+    }
+
+    /// Builder mandating carrier sorts for `Var(u32)` indices independently of cert tables.
+    #[must_use]
+    pub fn with_var_sorts(mut self, var_sorts: Vec<(u32, CertSort)>) -> Self {
+        self.required_var_sorts = var_sorts;
         self
     }
 

@@ -10,7 +10,7 @@
 //!   an `Acquire` fence before deallocation.
 
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::iter_drop::DropTelemetry;
@@ -112,14 +112,26 @@ impl RtHeap {
     }
 
     #[inline]
+    pub(crate) fn header_flags_raw(ptr: NonNull<RcHeader>) -> u16 {
+        #[expect(
+            unsafe_code,
+            reason = "reading immutable flags field at offset 10 via raw field pointer without forming &RcHeader"
+        )]
+        // SAFETY: `ptr` points to a live `RcHeader`; `flags` is immutable after allocation.
+        unsafe {
+            std::ptr::addr_of!((*ptr.as_ptr()).flags).read()
+        }
+    }
+
+    #[inline]
     pub(crate) fn rc_load_raw(ptr: NonNull<RcHeader>) -> u64 {
         #[expect(
             unsafe_code,
-            reason = "atomic Relaxed load of aligned 8-byte RcHeader::refcount field"
+            reason = "atomic Relaxed load of aligned 8-byte RcHeader::refcount AtomicU64"
         )]
-        // SAFETY: `ptr` is 8-byte aligned and points to a live `RcHeader` whose first field is `u64`.
+        // SAFETY: `ptr` points to a live `RcHeader` whose first field is `AtomicU64`.
         unsafe {
-            AtomicU64::from_ptr(&raw mut (*ptr.as_ptr()).refcount).load(Ordering::Relaxed)
+            (*ptr.as_ptr()).refcount.load(Ordering::Relaxed)
         }
     }
 
@@ -160,9 +172,10 @@ impl RtHeap {
                 unsafe_code,
                 reason = "setting RC_ATOMIC_BIT on live RcHeader::refcount via AtomicU64 Release store"
             )]
-            // SAFETY: `ptr` is a live 8-byte-aligned `RcHeader` owned exclusively under `&mut self`.
+            // SAFETY: `ptr` is a live `RcHeader` owned exclusively under `&mut self`.
             unsafe {
-                AtomicU64::from_ptr(&raw mut (*ptr.as_ptr()).refcount)
+                (*ptr.as_ptr())
+                    .refcount
                     .fetch_or(RC_ATOMIC_BIT, Ordering::Release);
             }
             let tag = Self::header_tag_raw(ptr);
@@ -182,7 +195,7 @@ impl RtHeap {
             reason = "lock-free Relaxed atomic CAS increment on live RcHeader::refcount"
         )]
         // SAFETY: Caller holds a live reference so `ptr` remains live for this atomic CAS.
-        let atomic = unsafe { AtomicU64::from_ptr(&raw mut (*ptr.as_ptr()).refcount) };
+        let atomic = unsafe { &(*ptr.as_ptr()).refcount };
         let mut cur = atomic.load(Ordering::Relaxed);
         loop {
             if cur == RC_FRAME_IMMORTAL {

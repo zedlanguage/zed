@@ -73,7 +73,15 @@ fn emit_pwl_lane(
     table_ptr: Value,
     table: &PwlTable,
 ) -> Value {
-    let v_lo = ctx.fconst(b, table.lo);
+    let (lo_hi, lo_lo) = match ctx.float_kind {
+        ApproxFloatKind::F32 => {
+            let hi = f64::from(table.lo as f32);
+            let lo = f64::from((table.lo - hi) as f32);
+            (hi, lo)
+        }
+        ApproxFloatKind::F64 => (table.lo, 0.0),
+    };
+    let v_lo_hi = ctx.fconst(b, lo_hi);
     let v_inv = ctx.fconst(b, table.inv_step);
     let zero_f = ctx.fconst(b, 0.0);
     let one_f = ctx.fconst(b, 1.0);
@@ -83,7 +91,13 @@ fn emit_pwl_lane(
     let one_i = ctx.iconst(b, 1);
     let max_i = ctx.iconst(b, u64::from(table.segments - 1));
 
-    let dx = b.ins().fsub(x, v_lo);
+    let dx_hi = b.ins().fsub(x, v_lo_hi);
+    let dx = if lo_lo != 0.0 {
+        let v_lo_lo = ctx.fconst(b, lo_lo);
+        b.ins().fsub(dx_hi, v_lo_lo)
+    } else {
+        dx_hi
+    };
     let raw_t = b.ins().fmul(dx, v_inv);
     let t0 = ctx.select_fcmp(b, FloatCC::GreaterThanOrEqual, raw_t, zero_f, raw_t, zero_f);
     let t = ctx.select_fcmp(b, FloatCC::LessThanOrEqual, t0, v_max_t, t0, v_max_t);

@@ -1,9 +1,10 @@
-//! Static `const` [`OptStageDescriptor`] definitions for all 15 exhaustive
+//! Static `const` [`OptStageDescriptor`] definitions for all 16 exhaustive
 //! [`OptStageId`] stages (`0` heap allocation, wildcard-free `O(1)` lookup).
 
 #![forbid(unsafe_code)]
 
-use super::opt_plan::{OptPhase, OptStageDescriptor, OptStageId, OptStrategyMode};
+use super::catalog::pass_entry;
+use super::opt_plan::{ALL_OPT_STAGES, OptPhase, OptStageDescriptor, OptStageId, OptStrategyMode};
 use super::types::{ClassicalPassId, PassComplexity};
 use crate::proof_catalog::OptimizationUnlockId;
 
@@ -81,7 +82,7 @@ const S_NEWTON: OptStageDescriptor = OptStageDescriptor {
     name: "newton_semiring_fixpoint",
     complexity: PassComplexity::ONLogN,
     debug_safe: false,
-    cryptosafe_safe: true,
+    cryptosafe_safe: false,
     requires_stages: REQ_TIER1,
     linked_classical_passes: &[ClassicalPassId::LoopIdiomRecognize],
     linked_proof_unlocks: &[OptimizationUnlockId::CalmBarrierElimination],
@@ -151,18 +152,26 @@ const S_SIMD: OptStageDescriptor = OptStageDescriptor {
     linked_proof_unlocks: &[OptimizationUnlockId::AliasFreeVectorization],
 };
 const S_FASTDIV: OptStageDescriptor = OptStageDescriptor {
-    id: OptStageId::FastDivAndBoundaryUnswitch,
+    id: OptStageId::FastDivInvariantHoist,
     phase: OptPhase::SimdQuantApprox,
-    name: "fast_div_and_boundary_unswitch",
+    name: "fast_div_invariant_hoist",
     complexity: PassComplexity::ON,
     debug_safe: false,
     cryptosafe_safe: true,
     requires_stages: REQ_TRAP,
-    linked_classical_passes: &[
-        ClassicalPassId::StrengthReductionFastDiv,
-        ClassicalPassId::LoopUnswitch,
-    ],
+    linked_classical_passes: &[ClassicalPassId::StrengthReductionFastDiv],
     linked_proof_unlocks: &[OptimizationUnlockId::FastDivInvariantHoist],
+};
+const S_UNSWITCH: OptStageDescriptor = OptStageDescriptor {
+    id: OptStageId::BoundaryUnswitchTiling,
+    phase: OptPhase::SimdQuantApprox,
+    name: "boundary_unswitch_tiling",
+    complexity: PassComplexity::ON,
+    debug_safe: false,
+    cryptosafe_safe: false,
+    requires_stages: REQ_TRAP,
+    linked_classical_passes: &[ClassicalPassId::LoopUnswitch],
+    linked_proof_unlocks: &[OptimizationUnlockId::BoundsCheckElisionOrSingleBranch],
 };
 const S_PARFORK: OptStageDescriptor = OptStageDescriptor {
     id: OptStageId::ParForkAndDagSchedulePlan,
@@ -231,7 +240,8 @@ pub const fn opt_stage_descriptor(id: OptStageId) -> &'static OptStageDescriptor
         OptStageId::DdgHyperplaneAndLookback => &S_DDG,
         OptStageId::TrapAndBoundsElision => &S_TRAP,
         OptStageId::EvlSimdAndQuantLower => &S_SIMD,
-        OptStageId::FastDivAndBoundaryUnswitch => &S_FASTDIV,
+        OptStageId::FastDivInvariantHoist => &S_FASTDIV,
+        OptStageId::BoundaryUnswitchTiling => &S_UNSWITCH,
         OptStageId::ParForkAndDagSchedulePlan => &S_PARFORK,
         OptStageId::SpeculativeSelectPlan => &S_SPEC,
         OptStageId::PureZedSsaLinearScanPrep => &S_PUREZED,
@@ -239,7 +249,7 @@ pub const fn opt_stage_descriptor(id: OptStageId) -> &'static OptStageDescriptor
     }
 }
 
-const R7_SPEED_STAGES: [OptStageId; 14] = [
+const R7_SPEED_STAGES: [OptStageId; 15] = [
     OptStageId::Tier1LinearCanonicalizer,
     OptStageId::WeldBuilderFusion,
     OptStageId::BijectiveLayoutDeforest,
@@ -250,18 +260,20 @@ const R7_SPEED_STAGES: [OptStageId; 14] = [
     OptStageId::DdgHyperplaneAndLookback,
     OptStageId::TrapAndBoundsElision,
     OptStageId::EvlSimdAndQuantLower,
-    OptStageId::FastDivAndBoundaryUnswitch,
+    OptStageId::FastDivInvariantHoist,
+    OptStageId::BoundaryUnswitchTiling,
     OptStageId::ParForkAndDagSchedulePlan,
     OptStageId::SpeculativeSelectPlan,
     OptStageId::ZedVerifyCertEmit,
 ];
 
-const R9_PURE_ZED_STAGES: [OptStageId; 8] = [
+const R9_PURE_ZED_STAGES: [OptStageId; 9] = [
     OptStageId::Tier1LinearCanonicalizer,
     OptStageId::WeldBuilderFusion,
     OptStageId::SafeNicheUnboxing,
     OptStageId::TrapAndBoundsElision,
-    OptStageId::FastDivAndBoundaryUnswitch,
+    OptStageId::FastDivInvariantHoist,
+    OptStageId::BoundaryUnswitchTiling,
     OptStageId::ParForkAndDagSchedulePlan,
     OptStageId::PureZedSsaLinearScanPrep,
     OptStageId::ZedVerifyCertEmit,
@@ -274,7 +286,7 @@ const DEBUG_STAGES: [OptStageId; 4] = [
     OptStageId::ZedVerifyCertEmit,
 ];
 
-const CRYPTOSAFE_STAGES: [OptStageId; 9] = [
+const CRYPTOSAFE_STAGES: [OptStageId; 10] = [
     OptStageId::Tier1LinearCanonicalizer,
     OptStageId::WeldBuilderFusion,
     OptStageId::Tier2AcEGraphSaturation,
@@ -282,9 +294,27 @@ const CRYPTOSAFE_STAGES: [OptStageId; 9] = [
     OptStageId::SafeNicheUnboxing,
     OptStageId::TrapAndBoundsElision,
     OptStageId::EvlSimdAndQuantLower,
+    OptStageId::FastDivInvariantHoist,
     OptStageId::PureZedSsaLinearScanPrep,
     OptStageId::ZedVerifyCertEmit,
 ];
+
+// Compile-time soundness invariant: every `@cryptosafe`-safe optimization stage
+// must link ONLY classical passes that are themselves `@cryptosafe`-safe.
+const _: () = {
+    let mut i = 0;
+    while i < ALL_OPT_STAGES.len() {
+        let stage = opt_stage_descriptor(ALL_OPT_STAGES[i]);
+        if stage.cryptosafe_safe {
+            let mut j = 0;
+            while j < stage.linked_classical_passes.len() {
+                assert!(pass_entry(stage.linked_classical_passes[j]).cryptosafe_safe);
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+};
 
 /// Canonical `R7` E-Graph / full speed optimization pipeline.
 #[inline]

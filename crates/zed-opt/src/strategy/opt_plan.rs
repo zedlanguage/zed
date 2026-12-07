@@ -97,7 +97,7 @@ impl OptPhase {
     }
 }
 
-/// Exhaustive 15 concrete optimization stages in Zed's optimal per-phase plan.
+/// Exhaustive 16 concrete optimization stages in Zed's optimal per-phase plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OptStageId {
     /// Tier-1 `O(V + E)` constant folding, projection cleanup, and canonical arg ordering.
@@ -120,8 +120,10 @@ pub enum OptStageId {
     TrapAndBoundsElision,
     /// EVL predicated-tail SIMD vectorization, `Quant(i4)`/`Fixed(m,n)`/`@approx` lowering.
     EvlSimdAndQuantLower,
-    /// Loop-invariant positive `FastDiv` hoisting & 3-region boundary-unswitched tiling.
-    FastDivAndBoundaryUnswitch,
+    /// Loop-invariant positive `FastDiv` magic-multiplier hoisting (`@cryptosafe`-safe).
+    FastDivInvariantHoist,
+    /// 3-region boundary-unswitched loop tiling (disallowed inside `@cryptosafe` regions).
+    BoundaryUnswitchTiling,
     /// Static `ParFork` operand/call splitting & coarsened `DagSchedule` planning.
     ParForkAndDagSchedulePlan,
     /// Four-condition `JoinMode::SpeculativeSelect` planning (`design/05-05 §3.5(3)`).
@@ -133,9 +135,9 @@ pub enum OptStageId {
 }
 
 /// Total number of concrete [`OptStageId`] stages.
-pub const OPT_STAGE_COUNT: usize = 15;
+pub const OPT_STAGE_COUNT: usize = 16;
 
-/// Exhaustive ordered list of all 15 [`OptStageId`] stages.
+/// Exhaustive ordered list of all 16 [`OptStageId`] stages.
 pub const ALL_OPT_STAGES: [OptStageId; OPT_STAGE_COUNT] = [
     OptStageId::Tier1LinearCanonicalizer,
     OptStageId::WeldBuilderFusion,
@@ -147,7 +149,8 @@ pub const ALL_OPT_STAGES: [OptStageId; OPT_STAGE_COUNT] = [
     OptStageId::DdgHyperplaneAndLookback,
     OptStageId::TrapAndBoundsElision,
     OptStageId::EvlSimdAndQuantLower,
-    OptStageId::FastDivAndBoundaryUnswitch,
+    OptStageId::FastDivInvariantHoist,
+    OptStageId::BoundaryUnswitchTiling,
     OptStageId::ParForkAndDagSchedulePlan,
     OptStageId::SpeculativeSelectPlan,
     OptStageId::PureZedSsaLinearScanPrep,
@@ -170,11 +173,12 @@ impl OptStageId {
             Self::DdgHyperplaneAndLookback => 7,
             Self::TrapAndBoundsElision => 8,
             Self::EvlSimdAndQuantLower => 9,
-            Self::FastDivAndBoundaryUnswitch => 10,
-            Self::ParForkAndDagSchedulePlan => 11,
-            Self::SpeculativeSelectPlan => 12,
-            Self::PureZedSsaLinearScanPrep => 13,
-            Self::ZedVerifyCertEmit => 14,
+            Self::FastDivInvariantHoist => 10,
+            Self::BoundaryUnswitchTiling => 11,
+            Self::ParForkAndDagSchedulePlan => 12,
+            Self::SpeculativeSelectPlan => 13,
+            Self::PureZedSsaLinearScanPrep => 14,
+            Self::ZedVerifyCertEmit => 15,
         }
     }
 
@@ -416,7 +420,7 @@ pub fn validate_opt_strategy_plan(
     })
 }
 
-/// Computes the deterministic canonical BLAKE3 digest binding all 15
+/// Computes the deterministic canonical BLAKE3 digest binding all 16
 /// [`OptStageDescriptor`]s, all 4 mode pipelines, [`CANONICAL_OPT_COMPLEXITY_FLOOR`],
 /// [`survey_digest`], and [`proof_catalog_digest`].
 #[must_use]

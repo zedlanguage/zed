@@ -487,13 +487,28 @@ pub(super) fn verify_multi_spelling_convergence_and_proof_replay() -> TestRes {
         &DefaultCostModel::default(),
         ExtractConfig::default(),
     )?;
-    let prov: Vec<_> = before_mod
+    let tr_after_src = "f(x: int) -> int = x;\nmain() -> int = f(42);\n";
+    let u_after = compile_source(
+        "corpus31_trace_eg_after.zed",
+        tr_after_src,
+        CompileConfig::default(),
+    )?;
+    let after_mod = &u_after.elaborated().ok_or("elab after")?.module;
+    let after_trace = u_after
+        .pre_spec_trace_order_cert
+        .as_ref()
+        .ok_or("missing after pre_spec_trace_order_cert")?;
+    let prov: Vec<_> = after_mod
         .ddg_ranks
         .iter()
-        .map(|r| (r.value, r.value))
+        .filter_map(|ar| {
+            before_mod
+                .ddg_ranks
+                .iter()
+                .find(|br| br.version_rank == ar.version_rank)
+                .map(|br| (ar.value, br.value))
+        })
         .collect();
-    let after_mod = before_mod.clone();
-    let after_trace = before_trace.clone();
     let tr_cert = emit_egraph_cert_with_trace_order(
         &eg,
         root,
@@ -503,8 +518,8 @@ pub(super) fn verify_multi_spelling_convergence_and_proof_replay() -> TestRes {
         &TraceOrderContext {
             before_module: before_mod,
             before_trace,
-            after_module: &after_mod,
-            after_trace: &after_trace,
+            after_module: after_mod,
+            after_trace,
             value_provenance: &prov,
             interner: &u_tr.interner,
         },
@@ -514,8 +529,8 @@ pub(super) fn verify_multi_spelling_convergence_and_proof_replay() -> TestRes {
         &VerifyPolicy::strict_default(),
         before_mod,
         before_trace,
-        &after_mod,
-        &after_trace,
+        after_mod,
+        after_trace,
         &u_tr.interner,
     )?;
     assert_eq!(tr_rep.grade, Grade::Proved);

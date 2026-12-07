@@ -50,7 +50,7 @@ impl SourceTrivia {
         let bytes = source.as_bytes();
         let mut newlines = Vec::with_capacity(bytes.len() / 32 + 1);
         for (i, &b) in bytes.iter().enumerate() {
-            if b == b'\n' {
+            if b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n')) {
                 newlines.push(u32::try_from(i).unwrap_or(u32::MAX));
             }
         }
@@ -123,7 +123,7 @@ fn scan_gap(
 
     while pos < gap_end {
         let b = bytes[pos];
-        if b == b'\n' {
+        if b == b'\n' || (b == b'\r' && bytes.get(pos + 1) != Some(&b'\n')) {
             nl_since_last += 1;
             pos += 1;
             continue;
@@ -222,12 +222,16 @@ fn push_comment(out: &mut Vec<TriviaComment>, first_idx: usize, comment: TriviaC
 
 fn normalize_comment_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    for (idx, line) in raw.split('\n').enumerate() {
+    let norm = if raw.as_bytes().contains(&b'\r') {
+        std::borrow::Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    for (idx, line) in norm.split('\n').enumerate() {
         if idx > 0 {
             out.push('\n');
         }
-        let clean = line.strip_suffix('\r').unwrap_or(line);
-        out.push_str(clean.trim_end_matches([' ', '\t']));
+        out.push_str(line.trim_end_matches([' ', '\t']));
     }
     out
 }

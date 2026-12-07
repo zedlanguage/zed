@@ -11,6 +11,11 @@ use thiserror::Error;
 use zed_hash::{Digest, Domain, FastHashMap, Hasher};
 use zed_span::{BytePos, FileId, Span};
 
+/// Structured error returned when parsing a [`PinKind`] token fails.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("invalid pin kind `{0}`")]
+pub struct InvalidPinKind(pub String);
+
 /// Kind tag for a line in `zed.pins`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PinKind {
@@ -40,13 +45,13 @@ impl PinKind {
     }
 
     /// Parses a pin kind token (preserving unknown alphanumeric tokens verbatim).
-    pub fn parse(raw: &str) -> Result<Self, String> {
+    pub fn parse(raw: &str) -> Result<Self, InvalidPinKind> {
         if raw.is_empty()
             || !raw
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
-            return Err(format!("invalid pin kind `{raw}`"));
+            return Err(InvalidPinKind(raw.to_owned()));
         }
         Ok(match raw {
             "unit" => Self::Unit,
@@ -382,8 +387,8 @@ fn parse_pin_line<'a>(
     }
     let kind = match PinKind::parse(kind_raw) {
         Ok(k) => k,
-        Err(detail) => {
-            errors.push(malformed_line_err(line_no, line_span, &detail));
+        Err(err) => {
+            errors.push(malformed_line_err(line_no, line_span, &err.to_string()));
             return;
         }
     };

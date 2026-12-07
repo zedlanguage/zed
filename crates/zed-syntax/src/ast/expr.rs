@@ -158,15 +158,24 @@ impl SortDir {
     }
 }
 
-/// Positional or named argument in a call expression.
+/// Positional, named, or trailing rest (`...`) argument in a call expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallArg {
     /// Optional argument label (`name: value` or shorthand `name:`).
     pub label: Option<SymId>,
-    /// Argument expression (for `name:` shorthand, `None`).
+    /// Argument expression (`None` for `name:` shorthand, bare `asc`/`desc`, or trailing `...` rest marker).
     pub value: Option<ExprId>,
     /// Span covering the argument.
     pub span: Span,
+}
+
+impl CallArg {
+    /// Returns `true` when this argument carries neither a label nor a value expression
+    /// (used for trailing `...` rest arguments when no [`SortDir`] is attached in the arena).
+    #[must_use]
+    pub const fn is_rest(&self) -> bool {
+        self.label.is_none() && self.value.is_none()
+    }
 }
 
 /// Field entry inside a record display `{ x: 1, y: }`.

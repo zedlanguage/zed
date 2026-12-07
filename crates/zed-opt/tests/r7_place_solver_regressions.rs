@@ -104,9 +104,10 @@ fn par_bool_placement_cryptosafe_full_scan_and_verifier_tamper_guards() -> TestR
         }),
         Span::synthetic(),
     )?;
-    let (n_swiz, v_swiz) = b.emit_const(
+    let (n_swiz, v_swiz) = b.emit_prim(
         reg,
-        ConstVal::Int(Int::from(11)),
+        PrimOp::Reindex,
+        &[params[0], params[0]],
         EdgeFact::typed(ZirType::Int).with_cost(CostHint::Bounded {
             work: 4_000,
             alloc_bytes: 64,
@@ -163,6 +164,10 @@ fn par_bool_placement_cryptosafe_full_scan_and_verifier_tamper_guards() -> TestR
             DdgEdgeRank::Tier1Static,
             VersionRank::new(0, 1),
         ),
+        ValueDdgRank::new(ca, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 1)),
+        ValueDdgRank::new(cb, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 1)),
+        ValueDdgRank::new(cc, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 1)),
+        ValueDdgRank::new(cd, None, DdgEdgeRank::Tier1Static, VersionRank::new(0, 1)),
         ValueDdgRank::new(
             v_pb_secret,
             Some(params[0]),

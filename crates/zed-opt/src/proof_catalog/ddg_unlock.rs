@@ -14,10 +14,12 @@
 use zed_ds::{DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::{FastHashMap, FastHashSet, Hasher};
 use zed_intern::Interner;
-use zed_verify::{DisjointWriteWitness, HyperplaneWitness, TraceOrderCert};
+use zed_verify::{
+    DisjointWriteWitness, HyperplaneWitness, TraceOrderCert, verify_trace_order_cert,
+};
 use zed_zir::{
-    DdgEdgeRank, FrameAccessKind, FrameBoundsProof, NodeId, Purity, ValueId, ValueOrigin,
-    ZirModule, alpha_hash_module,
+    DdgEdgeRank, FrameAccessKind, FrameBoundsProof, NodeId, NodeKind, Purity, RegionKind, ValueId,
+    ValueOrigin, ZirModule, alpha_hash_module, validate_module,
 };
 
 pub use super::ddg_unlock_types::{
@@ -25,16 +27,51 @@ pub use super::ddg_unlock_types::{
     HyperplaneWavefrontUnlock,
 };
 
+fn is_theta_grounded_value(module: &ZirModule, value: ValueId) -> bool {
+    let Some(vdef) = module.values.get(value) else {
+        return false;
+    };
+    let ValueOrigin::NodeOutput { node, .. } = vdef.origin else {
+        return false;
+    };
+    let Some(n) = module.nodes.get(node) else {
+        return false;
+    };
+    if matches!(
+        n.kind,
+        NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return
+    ) {
+        return false;
+    }
+    if matches!(n.kind, NodeKind::Theta { .. }) {
+        return true;
+    }
+    module
+        .regions
+        .get(vdef.region)
+        .is_some_and(|reg| reg.kind == RegionKind::ThetaBody)
+}
+
 fn verify_hyperplane_witness(
     module: &ZirModule,
     w: &HyperplaneWitness,
 ) -> Result<i128, DdgUnlockError> {
-    if let Some(vdef) = module.values.get(w.target_value)
-        && vdef.region != w.region
-    {
+    let Some(vdef) = module.values.get(w.target_value) else {
+        return Err(DdgUnlockError::InvalidHyperplaneSchedule {
+            schedule_id: w.schedule_id,
+            reason: "target value out of bounds",
+        });
+    };
+    if vdef.region != w.region {
         return Err(DdgUnlockError::InvalidHyperplaneSchedule {
             schedule_id: w.schedule_id,
             reason: "target value region mismatch",
+        });
+    }
+    if !is_theta_grounded_value(module, w.target_value) {
+        return Err(DdgUnlockError::InvalidHyperplaneSchedule {
+            schedule_id: w.schedule_id,
+            reason: "hyperplane target value is not produced by a Theta loop",
         });
     }
     let d = w.normal.len();
@@ -83,12 +120,22 @@ fn validate_disjoint_witness(
     module: &ZirModule,
     w: &DisjointWriteWitness,
 ) -> Result<(), DdgUnlockError> {
-    if let Some(vdef) = module.values.get(w.target_value)
-        && vdef.region != w.region
-    {
+    let Some(vdef) = module.values.get(w.target_value) else {
+        return Err(DdgUnlockError::InvalidDisjointWriteWitness {
+            witness_id: w.witness_id,
+            reason: "target value out of bounds",
+        });
+    };
+    if vdef.region != w.region {
         return Err(DdgUnlockError::InvalidDisjointWriteWitness {
             witness_id: w.witness_id,
             reason: "target value region mismatch",
+        });
+    }
+    if !is_theta_grounded_value(module, w.target_value) {
+        return Err(DdgUnlockError::InvalidDisjointWriteWitness {
+            witness_id: w.witness_id,
+            reason: "disjoint write target value is not produced by a Theta loop",
         });
     }
     if w.partition_keys.len() < 2 {
@@ -263,6 +310,11 @@ fn collect_bounded_lookbacks(module: &ZirModule) -> (Vec<BoundedLookbackUnlock>,
     let mut unlocks = Vec::new();
     let mut guarded = 0usize;
     for (plan_idx, plan) in module.frame_plans.iter().enumerate() {
+        let guaranteed_min_steps = if plan.has_break_checkpoints {
+            0
+        } else {
+            plan.step_count.min_steps()
+        };
         for (site_idx, site) in plan.access_sites.iter().enumerate() {
             let Some(var_spec) = plan.vars.get(site.var_slot as usize) else {
                 guarded += 1;
@@ -272,8 +324,11 @@ fn collect_bounded_lookbacks(module: &ZirModule) -> (Vec<BoundedLookbackUnlock>,
                 guarded += 1;
                 continue;
             };
-            if var_spec.slot != site.var_slot
+            if plan.has_break_checkpoints
+                || var_spec.may_carry_skipped_sentinel
+                || var_spec.slot != site.var_slot
                 || site.bounds != FrameBoundsProof::StaticallyProved
+                || site.min_step_at_site > guaranteed_min_steps
                 || cap == 0
             {
                 guarded += 1;
@@ -395,6 +450,7 @@ pub fn analyze_ddg_proof_unlocks(
     }
 
     let active_hyperplanes = check_ddg_rank_dag(module)?;
+    validate_module(module)?;
     let grounded_disjoint = collect_grounded_disjoint_witnesses(module, cert)?;
     let scan = classify_ddg_ranks(module, &grounded_disjoint);
     let hyperplane_unlocks = collect_hyperplane_unlocks(module, cert, &active_hyperplanes)?;
@@ -435,5 +491,6 @@ pub fn analyze_ddg_proof_unlocks_bound(
             actual: cert.module_alpha_hash,
         });
     }
+    let _ = verify_trace_order_cert(module, cert, interner)?;
     analyze_ddg_proof_unlocks(module, Some(cert))
 }

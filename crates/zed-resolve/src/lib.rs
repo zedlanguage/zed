@@ -60,25 +60,27 @@ pub use grants::{
     DirectCapabilityUse, GrantPolicy, GrantViolation, UnitGrantInput, check_package_grants,
     scan_unit_direct_capabilities,
 };
+pub use grants_caps::builtin_call_capability;
 pub use imports::{extract_all_imports_from_ast, extract_imports_from_ast, verify_acyclic_imports};
 pub use lookup::{
     ResolvedUnit, ResolvedWorkspace, UnitResolution, WorkspaceUnitInput, resolve_unit,
     resolve_unit_with_graph, resolve_workspace, resolve_workspace_with_prelude,
 };
 pub use manifest::{
-    Capability, GrantEntry, LibraryEntry, MANIFEST_KEYS, ManifestError, PackageManifest,
-    parse_manifest,
+    Capability, CapabilityParseError, GrantEntry, LibraryEntry, MANIFEST_KEYS, ManifestError,
+    PackageManifest, parse_manifest,
 };
 pub use manifest_parse::{
-    is_valid_zed_name, parse_dotted_name, parse_grants_str, unescape_zed_string,
+    GrantsParseError, PathParseError, is_valid_zed_name, parse_dotted_name, parse_grants_str,
+    unescape_zed_string,
 };
 pub use model::{
     BindingId, CandidateSlice, DefId, DefInfo, DefKind, Namespace, OverloadSet, OverloadSetId,
     Resolution, ResolveError, Scope, ScopeId, ScopeKind, TypoSuggestion, UnitId, Visibility,
 };
 pub use pins::{
-    ByteEntryKind, PackageByteEntry, PinEntry, PinFile, PinIndex, PinKind, PinMismatch,
-    PinParseError, PinSource, hash_package_byte_entries, parse_strict_lowercase_hex,
+    ByteEntryKind, InvalidPinKind, PackageByteEntry, PinEntry, PinFile, PinIndex, PinKind,
+    PinMismatch, PinParseError, PinSource, hash_package_byte_entries, parse_strict_lowercase_hex,
 };
 pub use prelude::{
     EMBEDDED_PRELUDE_TYPE_NAMES, OverloadInterner, PreludeConfig, STANDARD_PRELUDE_FUNCS,

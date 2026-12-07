@@ -72,7 +72,7 @@ impl Fmt<'_> {
             Expr::For { gens, guard, body } => self.expand_for(gens, *guard, *body, ind),
             Expr::Loop { step_var, body } => self.expand_loop(*step_var, *body, ind),
             Expr::ParBool { op, operands } => self.expand_par_bool(*op, operands, ind),
-            Expr::Annotated { annots, expr } => self.expand_annotated_expr(annots, *expr, ind),
+            Expr::Annotated { annots, expr } => self.expand_annotated_expr(id, annots, *expr, ind),
             Expr::OpFunc(op) => {
                 self.push_char('(');
                 self.push_str(op.as_str());

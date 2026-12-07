@@ -34,15 +34,22 @@ pub unsafe extern "C" fn zed_rt_par_fork_all(
     env_len: usize,
     out_ptr: *mut Word,
 ) -> Word {
+    if lane_count > 0 {
+        if out_ptr.is_null() {
+            return Word::atom(builtin_atom::TYPE_MISMATCH);
+        }
+        // SAFETY: Caller guarantees `out_ptr` is writable for `lane_count` `Word`s;
+        // pre-filling with `Word::unit()` prevents uninitialized reads on any early error/cancel exit.
+        unsafe {
+            std::slice::from_raw_parts_mut(out_ptr, lane_count).fill(Word::unit());
+        }
+    }
     // SAFETY: Caller guarantees valid C-ABI slices and writable `out_ptr`.
     let (Some(lanes), Some(env)) = (unsafe { slice_from_raw(lanes_ptr, lane_count) }, unsafe {
         slice_from_raw(env_ptr, env_len)
     }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    if lane_count > 0 && out_ptr.is_null() {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    }
     // SAFETY: Caller guarantees exclusively owned non-null `ctx`.
     let (cancelled, has_fuel) = match unsafe { ctx_ref(ctx.cast_const()) } {
         Some(c) => (c.is_cancelled(), !c.fuel.is_empty()),
@@ -59,14 +66,18 @@ pub unsafe extern "C" fn zed_rt_par_fork_all(
     let Some(parent) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    // SAFETY: `out_ptr` is non-null and writable for `lane_count` `Word`s.
-    let out_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr, lane_count) };
+    let out_slice = if lane_count == 0 {
+        &mut [][..]
+    } else {
+        // SAFETY: `out_ptr` is non-null and writable for `lane_count` `Word`s.
+        unsafe { std::slice::from_raw_parts_mut(out_ptr, lane_count) }
+    };
     run_all_parallel(parent, lanes, env, out_slice)
 }
 
 /// Executes a compiled `JoinMode::SpeculativeSelect` `ParFork` node (`lanes[0]`
 /// = condition thunk returning `Bool` or `Int` arm index; `lanes[1..]` = arm
-/// thunks) with spare-worker gating, heap headroom cap, live winner promotion,
+/// thunks) with spare-worker admission, heap headroom cap, live winner promotion,
 /// buffered non-taken failure suppression, and exact Perceus cleanup.
 ///
 /// # Safety

@@ -214,7 +214,7 @@ fn target_specs_unswitched_tiling_bounds_and_register_tile() -> TestRes {
         BoundsCheckPlan::SingleUnsignedCmp { known_len: None }
     );
 
-    // Register tiling planner gated by layout.is_affine() == true.
+    // Register tiling planner admitted when layout.is_affine() == true.
     let dims = [
         LayoutDim::Static(Int::from(64i64)),
         LayoutDim::Static(Int::from(64i64)),
@@ -783,9 +783,15 @@ fn slp_pack_planner_packs_isomorphic_lanes_and_respects_guards() -> TestRes {
             name: None,
         });
     }
+    let bounded_i64 = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+        IntInterval::closed(Int::from(-1_000i64), Int::from(1_000i64)),
+    ));
+    let bounded_prod = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+        IntInterval::closed(Int::from(-2_000_000i64), Int::from(2_000_000i64)),
+    ));
     for _ in 0..8 {
         param_specs.push(ParamSpec {
-            fact: EdgeFact::typed(ZirType::Int),
+            fact: bounded_i64.clone(),
             name: None,
         });
     }
@@ -835,7 +841,7 @@ fn slp_pack_planner_packs_isomorphic_lanes_and_respects_guards() -> TestRes {
             r,
             NodeKind::Prim(PrimOp::BitXor),
             &[params[24 + 2 * i], params[24 + 2 * i + 1]],
-            &[EdgeFact::typed(ZirType::Int)],
+            std::slice::from_ref(&bounded_i64),
             Span::synthetic(),
         )?;
         i64_xors.push(outs[0]);
@@ -844,27 +850,42 @@ fn slp_pack_planner_packs_isomorphic_lanes_and_respects_guards() -> TestRes {
         r,
         NodeKind::Prim(PrimOp::BitAnd),
         &[i64_xors[0], i64_xors[1]],
-        &[EdgeFact::typed(ZirType::Int)],
+        std::slice::from_ref(&bounded_i64),
         Span::synthetic(),
     )?;
 
     // Exercise all remaining SlpPackOp variants + non-packable ops (Const, Div, Reindex).
-    for (op, ty, a, b_in) in [
-        (PrimOp::Mul, ZirType::F64, params[0], params[1]),
-        (PrimOp::Add, ZirType::F32, params[8], params[9]),
-        (PrimOp::Sub, ZirType::F32, params[8], params[9]),
-        (PrimOp::Add, ZirType::Int, params[24], params[25]),
-        (PrimOp::Sub, ZirType::Int, params[24], params[25]),
-        (PrimOp::Mul, ZirType::Int, params[24], params[25]),
-        (PrimOp::BitAnd, ZirType::Int, params[24], params[25]),
-        (PrimOp::BitOr, ZirType::Int, params[24], params[25]),
+    for (op, fact, a, b_in) in [
+        (
+            PrimOp::Mul,
+            EdgeFact::typed(ZirType::F64),
+            params[0],
+            params[1],
+        ),
+        (
+            PrimOp::Add,
+            EdgeFact::typed(ZirType::F32),
+            params[8],
+            params[9],
+        ),
+        (
+            PrimOp::Sub,
+            EdgeFact::typed(ZirType::F32),
+            params[8],
+            params[9],
+        ),
+        (PrimOp::Add, bounded_prod.clone(), params[24], params[25]),
+        (PrimOp::Sub, bounded_prod.clone(), params[24], params[25]),
+        (PrimOp::Mul, bounded_prod.clone(), params[24], params[25]),
+        (PrimOp::BitAnd, bounded_i64.clone(), params[24], params[25]),
+        (PrimOp::BitOr, bounded_i64.clone(), params[24], params[25]),
     ] {
         for _ in 0..2 {
             let _ = b.emit_node(
                 r,
                 NodeKind::Prim(op),
                 &[a, b_in],
-                &[EdgeFact::typed(ty.clone())],
+                std::slice::from_ref(&fact),
                 Span::synthetic(),
             )?;
         }

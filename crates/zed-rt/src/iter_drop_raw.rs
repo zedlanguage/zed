@@ -3,7 +3,7 @@
 
 use std::alloc::{Layout, dealloc};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::sync::atomic::{Ordering, fence};
 
 use crate::heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap};
 use crate::heap_atomic::{check_rc_live, rc_count_of, rc_is_atomic};
@@ -303,11 +303,8 @@ pub(crate) fn dec_header_atomic_raw(
         unsafe_code,
         reason = "AcqRel atomic decrement on live RcHeader::refcount"
     )]
-    // SAFETY: Caller transferred one live reference to `ptr`; `refcount` is an 8-byte
-    // aligned `u64` at offset 0 of `RcHeader`.
-    let prev = unsafe {
-        AtomicU64::from_ptr(&raw mut (*ptr.as_ptr()).refcount).fetch_sub(1, Ordering::AcqRel)
-    };
+    // SAFETY: Caller transferred one live reference to `ptr`; `refcount` is an `AtomicU64`.
+    let prev = unsafe { (*ptr.as_ptr()).refcount.fetch_sub(1, Ordering::AcqRel) };
     if rc_count_of(prev) != 1 {
         return Ok(None);
     }
@@ -322,8 +319,7 @@ pub(crate) fn dec_header_atomic_raw(
             // SAFETY: `prev` count was `1` and the `Acquire` fence established exclusive
             // ownership; restoring `prev` preserves the live handle for caller recovery.
             unsafe {
-                AtomicU64::from_ptr(&raw mut (*ptr.as_ptr()).refcount)
-                    .store(prev, Ordering::Release);
+                (*ptr.as_ptr()).refcount.store(prev, Ordering::Release);
             }
             return Err(err);
         }
@@ -335,7 +331,7 @@ pub(crate) fn dec_header_atomic_raw(
     // SAFETY: `prev` count was `1` and the `Acquire` fence synchronized all prior reads
     // across worker threads, granting exclusive ownership of `ptr`.
     unsafe {
-        AtomicU64::from_ptr(&raw mut (*ptr.as_ptr()).refcount).store(0, Ordering::Relaxed);
+        (*ptr.as_ptr()).refcount.store(0, Ordering::Relaxed);
     }
     Ok(Some((tag, layout)))
 }
@@ -360,7 +356,7 @@ pub(crate) fn dec_header_mut_raw(
         )]
         // SAFETY: Exclusive `&mut RtHeap` guarantees zero concurrent accesses to non-atomic `ptr`.
         unsafe {
-            (*ptr.as_ptr()).refcount = raw - 1;
+            (*ptr.as_ptr()).refcount.store(raw - 1, Ordering::Relaxed);
         }
         return Ok(None);
     }
@@ -371,7 +367,7 @@ pub(crate) fn dec_header_mut_raw(
     )]
     // SAFETY: Exclusive `&mut RtHeap` guarantees zero live aliases once `raw == 1` dies.
     unsafe {
-        (*ptr.as_ptr()).refcount = 0;
+        (*ptr.as_ptr()).refcount.store(0, Ordering::Relaxed);
     }
     Ok(Some((tag, layout)))
 }

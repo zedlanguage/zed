@@ -2,10 +2,10 @@
 
 use zed_span::Span;
 
-use crate::ast::{Expr, ExprId, FieldUpdate, ParBoolOp};
+use crate::ast::{Annot, Expr, ExprId, FieldUpdate, ParBoolOp, SortDir};
 use crate::parser::Parser;
 use crate::parser::expr::par_bool_op;
-use crate::token::{SyntaxError, TokenKind};
+use crate::token::{Keyword, SyntaxError, TokenKind};
 
 impl Parser<'_> {
     pub(crate) fn parse_with_tail(&mut self, start: Span, base: ExprId) -> ExprId {
@@ -249,14 +249,109 @@ impl Parser<'_> {
             return self.arena.alloc_expr(Expr::Error, start);
         }
         let mut annots = Vec::new();
+        let mut annot_dirs = Vec::new();
         while matches!(self.peek(), TokenKind::Annot(_)) {
-            let (a, _) = self.parse_annot();
+            let (a, dirs) = self.parse_expr_annot(in_head, false);
             annots.push(a);
+            annot_dirs.push(dirs);
         }
         let expr = self.parse_pratt(or_bp, in_head);
         self.leave_depth();
         let span = start.merge(self.prev_span());
-        self.arena
-            .alloc_expr(Expr::Annotated { annots, expr }, span)
+        let id = self
+            .arena
+            .alloc_expr(Expr::Annotated { annots, expr }, span);
+        for (idx, dirs) in annot_dirs.iter().enumerate() {
+            self.attach_annot_expr_sort_dirs(id, u32::try_from(idx).unwrap_or(u32::MAX), dirs);
+        }
+        id
     }
+
+    pub(crate) fn parse_expr_annot(
+        &mut self,
+        in_head: bool,
+        allow_decl_or_semi: bool,
+    ) -> (Annot, Vec<(u32, SortDir)>) {
+        if self.peek_at(1) == TokenKind::LParen
+            && !self.annot_parens_are_args(in_head, allow_decl_or_semi)
+        {
+            let tok = self.bump();
+            let name = match tok.kind {
+                TokenKind::Annot(sym) => sym,
+                _ => self.interner.intern("_"),
+            };
+            return (
+                Annot {
+                    name,
+                    args: Vec::new(),
+                    has_parens: false,
+                    span: tok.span,
+                },
+                Vec::new(),
+            );
+        }
+        self.parse_annot()
+    }
+
+    fn annot_parens_are_args(&self, in_head: bool, allow_decl_or_semi: bool) -> bool {
+        let Some(close) = self.find_matching_paren(self.pos + 1) else {
+            return true;
+        };
+        match self
+            .tokens
+            .get(close + 1)
+            .map_or(TokenKind::Eof, |t| t.kind)
+        {
+            TokenKind::LBrace => {
+                if !in_head {
+                    return true;
+                }
+                let Some(brace_close) = self.find_matching_paren(close + 1) else {
+                    return false;
+                };
+                let after_brace = self
+                    .tokens
+                    .get(brace_close + 1)
+                    .map_or(TokenKind::Eof, |t| t.kind);
+                after_brace == TokenKind::LBrace
+                    || matches!(
+                        after_brace,
+                        TokenKind::Ident(s) if self.interner.resolve(s) == Some("where")
+                    )
+            }
+            TokenKind::Semi
+            | TokenKind::Underscore
+            | TokenKind::Kw(Keyword::Local | Keyword::Import | Keyword::Struct | Keyword::Type)
+                if allow_decl_or_semi =>
+            {
+                true
+            }
+            k => can_start_annot_operand(k),
+        }
+    }
+}
+
+const fn can_start_annot_operand(k: TokenKind) -> bool {
+    matches!(
+        k,
+        TokenKind::IntLit
+            | TokenKind::RatLit
+            | TokenKind::FloatLit
+            | TokenKind::StringLit
+            | TokenKind::Atom(_)
+            | TokenKind::Ident(_)
+            | TokenKind::LParen
+            | TokenKind::LBracket
+            | TokenKind::Annot(_)
+            | TokenKind::Bang
+            | TokenKind::Kw(
+                Keyword::True
+                    | Keyword::False
+                    | Keyword::This
+                    | Keyword::If
+                    | Keyword::Match
+                    | Keyword::For
+                    | Keyword::Loop,
+            )
+    )
 }

@@ -11,6 +11,8 @@ use zed_verify::fptaylor::{
 };
 use zed_verify::{BilinearCert, BilinearReport, RingScope, verify_bilinear_cert};
 
+use super::strassen_rec::{check_recursive_budget, recursive_strassen_error_bounds};
+
 use super::templates::{checked_in_template_cert, strassen_winograd_2x2_cert};
 use super::types::{
     AlgebraicCarrier, BILINEAR_LOWER_DOMAIN, BilinearLowerError, BilinearLoweringDecision,
@@ -121,14 +123,29 @@ fn certify_strassen_entry(
     Ok((cert, report.total_abs_error, report.total_rel_error))
 }
 
-/// Independently verifies `@approx` float Strassen–Winograd by replaying both
-/// the exact `BilinearCert` and 4 `zed-verify::fptaylor` DAG error-bound proofs
-/// (`c0..c3`), failing closed on `@cryptosafe`, `< u` budgets, or budget overflow.
+/// Independently verifies `@approx` float Strassen–Winograd for a single `2x2`
+/// scalar tile (`problem_size = 2`) by replaying both the exact `BilinearCert`
+/// and 4 `zed-verify::fptaylor` DAG error-bound proofs (`c0..c3`).
 pub fn verify_float_strassen_fptaylor(
     spec: &FloatStrassenSpec,
     policy: &BilinearLoweringPolicy,
 ) -> Result<FloatStrassenCertBundle, BilinearLowerError> {
+    verify_float_strassen_fptaylor_for_size(spec, 2, policy)
+}
+
+/// Independently verifies `@approx` float Strassen–Winograd for an arbitrary
+/// `problem_size x problem_size` matrix multiplication (`2 <= problem_size <= 2^48`)
+/// by replaying the `BilinearCert` + 4 `2x2` `FPTaylor` DAG proofs AND certifying
+/// the exact rational multi-level recursive Winograd error bound against `spec.budget`.
+pub fn verify_float_strassen_fptaylor_for_size(
+    spec: &FloatStrassenSpec,
+    problem_size: u64,
+    policy: &BilinearLoweringPolicy,
+) -> Result<FloatStrassenCertBundle, BilinearLowerError> {
     policy.validate()?;
+    if problem_size == 0 || problem_size > MAX_ZED_COLLECTION_LEN {
+        return Err(BilinearLowerError::InvalidProblemSize { size: problem_size });
+    }
     if policy.is_cryptosafe {
         return Err(BilinearLowerError::CryptosafeApproxForbidden);
     }
@@ -156,9 +173,25 @@ pub fn verify_float_strassen_fptaylor(
         };
     }
 
+    if problem_size > 2 {
+        let (rec_abs, rec_rel) = recursive_strassen_error_bounds(
+            spec,
+            problem_size,
+            policy.strassen_crossover_n,
+            &max_abs,
+        )?;
+        check_recursive_budget(spec, &rec_abs, rec_rel.as_ref())?;
+        max_abs = rec_abs;
+        max_rel = rec_rel;
+    }
+
     let entry_certs = [c0, c1, c2, c3];
     let mut h = Hasher::with_domain(FLOAT_STRASSEN_DOMAIN);
     h.write_u8(u8::from(matches!(spec.format, FpFormat::F64)));
+    if problem_size > 2 {
+        h.write_u64(problem_size);
+        h.write_u64(policy.strassen_crossover_n);
+    }
     h.write_bytes(breport.cert_digest.as_bytes());
     for c in &entry_certs {
         h.write_bytes(c.dag_digest.as_bytes());
@@ -275,7 +308,7 @@ pub fn verify_and_lower_bilinear(
     }
 
     if let AlgebraicCarrier::ApproxFloat(spec) = carrier {
-        let bundle = verify_float_strassen_fptaylor(spec, policy)?;
+        let bundle = verify_float_strassen_fptaylor_for_size(spec, problem_size, policy)?;
         let cert_digest = bundle.bilinear_cert_digest;
         let decision_digest = digest_lower_decision(
             scheme,

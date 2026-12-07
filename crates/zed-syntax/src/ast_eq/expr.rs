@@ -131,7 +131,7 @@ impl EqCtx<'_> {
                 }),
             ) => {
                 self.work.push(EqTask::Expr(*sub1, *sub2));
-                self.push_plain_annots(a1, a2)
+                self.push_expr_annots(e1, e2, a1, a2)
             }
             (
                 Some(Expr::Is {

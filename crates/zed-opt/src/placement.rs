@@ -12,6 +12,7 @@
 mod metrics;
 mod model;
 mod solver;
+mod taint;
 mod verify;
 
 pub use model::{

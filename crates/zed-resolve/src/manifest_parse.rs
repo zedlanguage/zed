@@ -3,12 +3,48 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use thiserror::Error;
 use zed_intern::{SpellingIndex, StringInterner};
 use zed_span::Span;
+use zed_syntax::decode_string_literal;
 
 use crate::manifest::{
-    Capability, GrantEntry, LibraryEntry, MANIFEST_KEYS, ManifestError, PackageManifest,
+    Capability, CapabilityParseError, GrantEntry, LibraryEntry, MANIFEST_KEYS, ManifestError,
+    PackageManifest,
 };
+
+/// Structured error returned when validating a dotted unit path (`a.b.c`).
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum PathParseError {
+    /// Unit path string was empty or whitespace-only.
+    #[error("empty unit path")]
+    Empty,
+    /// One dot-separated segment was not a valid Zed identifier.
+    #[error("invalid unit path segment `{segment}` in `{path}`")]
+    InvalidSegment {
+        /// Rejected segment text.
+        segment: String,
+        /// Full trimmed path string.
+        path: String,
+    },
+}
+
+/// Structured error returned when parsing a manifest `grants` specification.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum GrantsParseError {
+    /// Grant entry lacked a `:` target/capability separator.
+    #[error("missing `:` in grant entry `{0}`")]
+    MissingColon(String),
+    /// Grant entry had an invalid target unit path.
+    #[error(transparent)]
+    Path(#[from] PathParseError),
+    /// Grant entry contained an invalid capability token.
+    #[error(transparent)]
+    Capability(#[from] CapabilityParseError),
+    /// Grant entry listed zero capabilities after `:`.
+    #[error("grant entry for `{0}` lists no capabilities")]
+    NoCapabilities(String),
+}
 
 pub(crate) fn apply_manifest_field(
     manifest: &mut PackageManifest,
@@ -27,7 +63,10 @@ pub(crate) fn apply_manifest_field(
         },
         "grants" => match parse_grants_str(value, span) {
             Ok(entries) => manifest.grants = entries,
-            Err(detail) => errors.push(ManifestError::InvalidGrant { detail, span }),
+            Err(err) => errors.push(ManifestError::InvalidGrant {
+                detail: err.to_string(),
+                span,
+            }),
         },
         "compiler" => manifest.compiler = Some(value.to_owned()),
         "version" => manifest.version = Some(value.to_owned()),
@@ -54,7 +93,7 @@ pub(crate) fn apply_manifest_field(
 }
 
 /// Parses a `grants = "pkg.a: stdio, foreign(c); pkg.b: fs;"` string.
-pub fn parse_grants_str(input: &str, span: Span) -> Result<Vec<GrantEntry>, String> {
+pub fn parse_grants_str(input: &str, span: Span) -> Result<Vec<GrantEntry>, GrantsParseError> {
     let mut entries = Vec::new();
     for raw_entry in input.split(';') {
         let entry = raw_entry.trim();
@@ -62,7 +101,7 @@ pub fn parse_grants_str(input: &str, span: Span) -> Result<Vec<GrantEntry>, Stri
             continue;
         }
         let Some((lhs, rhs)) = entry.split_once(':') else {
-            return Err(format!("missing `:` in grant entry `{entry}`"));
+            return Err(GrantsParseError::MissingColon(entry.to_owned()));
         };
         let target = parse_dotted_name(lhs.trim())?;
         let mut capabilities = BTreeSet::new();
@@ -71,10 +110,7 @@ pub fn parse_grants_str(input: &str, span: Span) -> Result<Vec<GrantEntry>, Stri
             capabilities.insert(cap);
         }
         if capabilities.is_empty() {
-            return Err(format!(
-                "grant entry for `{}` lists no capabilities",
-                lhs.trim()
-            ));
+            return Err(GrantsParseError::NoCapabilities(lhs.trim().to_owned()));
         }
         entries.push(GrantEntry {
             target,
@@ -146,15 +182,18 @@ fn parse_libraries_str(input: &str, span: Span) -> Result<Vec<LibraryEntry>, Str
 }
 
 /// Validates a dotted unit path string (`geometry.shapes`).
-pub fn parse_dotted_name(raw: &str) -> Result<Vec<String>, String> {
+pub fn parse_dotted_name(raw: &str) -> Result<Vec<String>, PathParseError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("empty unit path".to_owned());
+        return Err(PathParseError::Empty);
     }
     let mut segs = Vec::new();
     for part in trimmed.split('.') {
         if !is_valid_zed_name(part) {
-            return Err(format!("invalid unit path segment `{part}` in `{trimmed}`"));
+            return Err(PathParseError::InvalidSegment {
+                segment: part.to_owned(),
+                path: trimmed.to_owned(),
+            });
         }
         segs.push(part.to_owned());
     }
@@ -172,32 +211,16 @@ pub fn is_valid_zed_name(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Unquotes and unescapes a lexed Zed string literal token (`"..."`).
+/// Unquotes and unescapes a lexed Zed string literal token (`"..."` or `"""..."""`),
+/// delegating escape and triple-quote dedent decoding to [`zed_syntax::decode_string_literal`].
 pub fn unescape_zed_string(raw: &str) -> Result<String, String> {
-    let inner = raw
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .ok_or_else(|| format!("malformed string literal `{raw}`"))?;
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some('\\') => out.push('\\'),
-            Some('"') => out.push('"'),
-            Some(other) => {
-                return Err(format!("unsupported escape `\\{other}` in string literal"));
-            }
-            None => return Err("unterminated escape sequence in string literal".to_owned()),
-        }
+    let is_triple = raw.len() >= 6 && raw.starts_with("\"\"\"") && raw.ends_with("\"\"\"");
+    let is_quoted = raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"');
+    if !is_triple && !is_quoted {
+        return Err(format!("malformed string literal `{raw}`"));
     }
-    Ok(out)
+    decode_string_literal(raw)
+        .ok_or_else(|| "unterminated escape sequence in string literal".to_owned())
 }
 
 fn is_valid_cprefix(s: &str) -> bool {

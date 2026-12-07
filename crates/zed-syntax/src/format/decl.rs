@@ -7,6 +7,7 @@ use crate::ast::{
     StructField, TestCase, TypeId, TypeParamDecl,
 };
 
+use super::prec::annot_decl_expr_needs_parens;
 use super::{Fmt, PREC_ELSE, PREC_LAMBDA, PREC_OR, TPREC_BOUNDS};
 
 impl Fmt<'_> {
@@ -59,7 +60,13 @@ impl Fmt<'_> {
                     self.push_char('\n');
                     self.push_indent(ind);
                 }
-                self.push_decl(*decl, ind);
+                if let Some(expr) = annot_decl_expr_needs_parens(self.arena, annots, *decl) {
+                    self.push_char('(');
+                    self.push_expr(expr, PREC_LAMBDA, ind, false);
+                    self.push_str(");");
+                } else {
+                    self.push_decl(*decl, ind);
+                }
             }
             Decl::UnitAnnot(a) => {
                 self.push_annot(id, 0, a, ind);

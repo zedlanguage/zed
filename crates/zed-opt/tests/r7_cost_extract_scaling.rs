@@ -36,7 +36,7 @@ use zed_opt::egraph::{
 };
 use zed_opt::newton_fix::{
     IdempotentSemiring, MinMaxBottleneck, NewtonConfig, PolySystem, PolyTerm, PolyVar,
-    SelectiveSuperiorSemiring, TropicalU64, solve_newton, solve_selective_superior,
+    SelectiveSuperiorSemiring, TropicalI64, TropicalU64, solve_newton, solve_selective_superior,
 };
 
 #[global_allocator]
@@ -171,6 +171,39 @@ fn build_bounded_scc_poly_system(n: usize) -> Result<PolySystem<TropicalU64>, Bo
     Ok(sys)
 }
 
+fn build_bounded_scc_tropical_i64(n: usize) -> Result<PolySystem<TropicalI64>, Box<dyn Error>> {
+    let blocks = n / 4;
+    let total = blocks * 4;
+    let mut sys = PolySystem::with_vars(total);
+    for blk in 0..blocks {
+        let base = (blk * 4) as u32;
+        if blk == 0 {
+            sys.push_term(PolyVar(base), PolyTerm::constant(TropicalI64::Finite(1)))?;
+        } else {
+            let prev = PolyVar(base - 1);
+            sys.push_term(
+                PolyVar(base),
+                PolyTerm::new(TropicalI64::Finite(1), vec![prev]),
+            )?;
+        }
+        // Mixed signed weights with positive cycle sum (-1 + 2 + 2 + 2 = +5).
+        let weights = [-1i64, 2, 2, 2];
+        for (k, &w) in weights.iter().enumerate() {
+            let cur = PolyVar(base + k as u32);
+            let next = PolyVar(base + ((k as u32 + 1) % 4));
+            sys.push_term(next, PolyTerm::new(TropicalI64::Finite(w), vec![cur]))?;
+        }
+        sys.push_term(
+            PolyVar(base + 3),
+            PolyTerm::new(
+                TropicalI64::Finite(1),
+                vec![PolyVar(base), PolyVar(base + 1)],
+            ),
+        )?;
+    }
+    Ok(sys)
+}
+
 #[test]
 fn r7_cost_extract_pmu_scaling_suite() -> BenchRes {
     let model = DefaultCostModel::default();
@@ -199,6 +232,10 @@ fn r7_cost_extract_pmu_scaling_suite() -> BenchRes {
     let (pn, prep) = solve_newton(&probe_sys, ncfg)?;
     let pd = solve_selective_superior(&probe_sys)?;
     assert!(prep.converged && pn == pd && pn.len() == 16);
+
+    let probe_i64 = build_bounded_scc_tropical_i64(16)?;
+    let (pi64, pi64_rep) = solve_newton(&probe_i64, ncfg)?;
+    assert!(pi64_rep.converged && pi64.len() == 16 && pi64_rep.scc_count == 4);
 
     // 1. Knuth-Dijkstra acyclic extraction (borrowed &ExtractFixture, zero drop noise).
     let r_acyc = check_scaling(
@@ -262,6 +299,27 @@ fn r7_cost_extract_pmu_scaling_suite() -> BenchRes {
         },
     )?;
     assert_linear(&r_newton, BytesExpectation::MustAllocate)?;
+
+    // 3b. Signed TropicalI64 Newtonian SCC fixpoint solver (single O(V + E) Trop128 lift).
+    let r_newton_i64 = check_scaling(
+        "newton_fix_tropical_i64_bounded_scc_128_to_1024",
+        128,
+        8,
+        |n| {
+            let res = build_bounded_scc_tropical_i64(n);
+            assert!(res.is_ok());
+            res
+        },
+        |sys| {
+            let Ok(s) = sys else {
+                return None;
+            };
+            let out = solve_newton(s, ncfg);
+            assert!(out.is_ok());
+            black_box(out.ok())
+        },
+    )?;
+    assert_linear(&r_newton_i64, BytesExpectation::MustAllocate)?;
 
     // 4. Knuth-Dijkstra selective-superior solver (borrowed &PolySystem, zero drop noise).
     let r_sel = check_scaling(

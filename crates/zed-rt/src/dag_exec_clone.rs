@@ -9,6 +9,11 @@ use crate::word::Word;
 enum DupStep<'a> {
     Visit(&'a ClonedWord),
     Atom(u32),
+    Closure {
+        fn_ptr: usize,
+        arity: u16,
+        cap_count: usize,
+    },
     Tuple(usize),
     Array(usize),
     Record(Vec<u32>),
@@ -45,6 +50,19 @@ fn visit_dup_word<'a>(w: &'a ClonedWord, stack: &mut Vec<DupStep<'a>>, vals: &mu
             stack.push(DupStep::Atom(*atom_id));
             stack.push(DupStep::Visit(payload));
         }
+        ClonedWord::Closure {
+            fn_ptr,
+            arity,
+            captures,
+        } => push_dup_seq(
+            captures,
+            DupStep::Closure {
+                fn_ptr: *fn_ptr,
+                arity: *arity,
+                cap_count: captures.len(),
+            },
+            stack,
+        ),
         ClonedWord::Tuple(xs) => push_dup_seq(xs, DupStep::Tuple(xs.len()), stack),
         ClonedWord::Array(xs) => push_dup_seq(xs, DupStep::Array(xs.len()), stack),
         ClonedWord::PVec(xs) => push_dup_seq(xs, DupStep::PVec(xs.len()), stack),
@@ -83,6 +101,18 @@ fn finish_dup_step(step: DupStep<'_>, vals: &mut Vec<ClonedWord>) {
                     payload: Box::new(p),
                 });
             }
+        }
+        DupStep::Closure {
+            fn_ptr,
+            arity,
+            cap_count,
+        } => {
+            let captures = take_n(vals, cap_count);
+            vals.push(ClonedWord::Closure {
+                fn_ptr,
+                arity,
+                captures,
+            });
         }
         DupStep::Tuple(n) => {
             let items = take_n(vals, n);
@@ -148,6 +178,14 @@ mod tests {
             ClonedWord::AtomPayload {
                 atom_id: 9,
                 payload: Box::new(ClonedWord::Scalar(Word::bool(true))),
+            },
+            ClonedWord::Closure {
+                fn_ptr: 0x1234,
+                arity: 2,
+                captures: vec![
+                    ClonedWord::Scalar(Word::int(11)),
+                    ClonedWord::Rope("cap".to_owned()),
+                ],
             },
             ClonedWord::Array(vec![ClonedWord::Scalar(Word::int(5))]),
             ClonedWord::Record(vec![(1, ClonedWord::Scalar(Word::int(6)))]),

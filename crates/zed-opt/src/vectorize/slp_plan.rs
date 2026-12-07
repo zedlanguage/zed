@@ -10,9 +10,10 @@
 #![forbid(unsafe_code)]
 
 use zed_hash::{FastHashMap, FastHashSet, Hasher};
+use zed_num::Int;
 use zed_zir::{
-    NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
-    validate_module,
+    DomainSummary, EdgeFact, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ValueOrigin,
+    ZirModule, ZirType, validate_module,
 };
 
 use super::types::{SLP_PLAN_DOMAIN, SimdElemKind, SimdTargetSpec, VecError};
@@ -232,13 +233,107 @@ fn compute_region_topo_depths(module: &ZirModule, rid: RegionId, nodes: &[NodeId
     depths
 }
 
-fn inputs_match_elem_type(module: &ZirModule, nid: NodeId, ty: &ZirType) -> bool {
-    module.node_inputs(nid).is_some_and(|ins| {
+fn exact_i64_bounds(dom: &DomainSummary) -> Option<(Int, Int)> {
+    if dom.is_bottom {
+        return None;
+    }
+    let i64_lo = Int::from(i64::MIN);
+    let i64_hi = Int::from(i64::MAX);
+    if let Some(iv) = &dom.interval
+        && let (Some(lo), Some(hi)) = (&iv.lo, &iv.hi)
+        && lo <= hi
+        && *lo >= i64_lo
+        && *hi <= i64_hi
+    {
+        return Some((lo.clone(), hi.clone()));
+    }
+    if let Some(cong) = &dom.congruence
+        && cong.modulus.is_zero()
+        && cong.rem >= i64_lo
+        && cong.rem <= i64_hi
+    {
+        return Some((cong.rem.clone(), cong.rem.clone()));
+    }
+    if let Some(vals) = &dom.finite_set
+        && let (Some(lo), Some(hi)) = (vals.iter().min(), vals.iter().max())
+        && *lo >= i64_lo
+        && *hi <= i64_hi
+    {
+        return Some((lo.clone(), hi.clone()));
+    }
+    None
+}
+
+fn int_op_proved_no_i64_overflow(
+    module: &ZirModule,
+    nid: NodeId,
+    op: PrimOp,
+    out_fact: &EdgeFact,
+) -> bool {
+    if out_fact
+        .domain
+        .as_ref()
+        .and_then(exact_i64_bounds)
+        .is_none()
+    {
+        return false;
+    }
+    let Some([a, b]) = module.node_inputs(nid) else {
+        return false;
+    };
+    let Some((a_lo, a_hi)) = module
+        .edge_fact(*a)
+        .and_then(|f| f.domain.as_ref())
+        .and_then(exact_i64_bounds)
+    else {
+        return false;
+    };
+    let Some((b_lo, b_hi)) = module
+        .edge_fact(*b)
+        .and_then(|f| f.domain.as_ref())
+        .and_then(exact_i64_bounds)
+    else {
+        return false;
+    };
+    let i64_lo = Int::from(i64::MIN);
+    let i64_hi = Int::from(i64::MAX);
+    match op {
+        PrimOp::Add => a_lo.add(&b_lo) >= i64_lo && a_hi.add(&b_hi) <= i64_hi,
+        PrimOp::Sub => a_lo.sub(&b_hi) >= i64_lo && a_hi.sub(&b_lo) <= i64_hi,
+        PrimOp::Mul => {
+            let corners = [
+                a_lo.mul(&b_lo),
+                a_lo.mul(&b_hi),
+                a_hi.mul(&b_lo),
+                a_hi.mul(&b_hi),
+            ];
+            corners.iter().all(|c| *c >= i64_lo && *c <= i64_hi)
+        }
+        PrimOp::BitAnd | PrimOp::BitOr | PrimOp::BitXor => true,
+        _ => false,
+    }
+}
+
+fn inputs_match_elem_type(
+    module: &ZirModule,
+    nid: NodeId,
+    op: PrimOp,
+    out_fact: &EdgeFact,
+) -> bool {
+    let ty_ok = module.node_inputs(nid).is_some_and(|ins| {
         ins.len() == 2
             && ins
                 .iter()
-                .all(|&iv| module.edge_fact(iv).is_some_and(|f| &f.ty == ty))
-    })
+                .all(|&iv| module.edge_fact(iv).is_some_and(|f| f.ty == out_fact.ty))
+    });
+    if !ty_ok {
+        return false;
+    }
+    if out_fact.ty == ZirType::Int {
+        int_op_proved_no_i64_overflow(module, nid, op, out_fact)
+    } else {
+        true
+    }
 }
 
 fn pack_single_region(
@@ -263,7 +358,7 @@ fn pack_single_region(
             && let Some(&[out_vid]) = module.node_outputs(nid)
             && let Some(fact) = module.edge_fact(out_vid)
             && let Some(slp_op) = classify_slp_op(prim, &fact.ty)
-            && inputs_match_elem_type(module, nid, &fact.ty)
+            && inputs_match_elem_type(module, nid, prim, fact)
         {
             let elem = slp_op.elem();
             if non_affine_nodes.contains(&nid)

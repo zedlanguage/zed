@@ -17,36 +17,112 @@ use crate::manifest::{Capability, PackageManifest};
 use crate::model::{DefId, UnitId};
 
 /// Lookup-only `O(depth)` prefix grant index over a [`PackageManifest`] (never iterated).
+/// Capabilities are stored and queried under [`Capability::canonical`] so legacy aliases
+/// (`clock`, `fs`, `proc`, `net`, `rand`) match canonical `port(...)` specifications.
 pub(crate) struct ManifestGrantIndex<'a> {
-    by_prefix: FastHashMap<&'a [String], FastHashSet<&'a Capability>>,
+    by_prefix: FastHashMap<&'a [String], FastHashSet<Capability>>,
 }
 
 impl<'a> ManifestGrantIndex<'a> {
     pub(crate) fn from_manifest(pm: &'a PackageManifest) -> Self {
-        let mut by_prefix: FastHashMap<&'a [String], FastHashSet<&'a Capability>> =
+        let mut by_prefix: FastHashMap<&'a [String], FastHashSet<Capability>> =
             FastHashMap::default();
         by_prefix.reserve(pm.grants.len());
         for entry in &pm.grants {
             let set = by_prefix.entry(entry.target.as_slice()).or_default();
             for cap in &entry.capabilities {
-                set.insert(cap);
+                set.insert(cap.canonical());
             }
         }
         Self { by_prefix }
     }
 
     pub(crate) fn allows(&self, unit_path: &[String], cap: &Capability) -> bool {
+        let canon = cap.canonical();
         for len in 1..=unit_path.len() {
             if self
                 .by_prefix
                 .get(&unit_path[..len])
-                .is_some_and(|caps| caps.contains(cap))
+                .is_some_and(|caps| caps.contains(&canon))
             {
                 return true;
             }
         }
         false
     }
+}
+
+/// Per-capability prefix index mapping granted target paths to the distinct package
+/// slots that authorize `cap`, built once per capability in `O(Σ grants)`.
+pub(crate) struct CapGrantors<'a> {
+    by_prefix: FastHashMap<&'a [String], Vec<u32>>,
+}
+
+impl<'a> CapGrantors<'a> {
+    pub(crate) fn from_pkg_manifests(
+        pkg_manifests: &[&'a PackageManifest],
+        cap: &Capability,
+    ) -> Self {
+        let canon = cap.canonical();
+        let mut by_prefix: FastHashMap<&'a [String], Vec<u32>> = FastHashMap::default();
+        for (pkg_slot, pm) in pkg_manifests.iter().enumerate() {
+            let slot_u32 = u32::try_from(pkg_slot).unwrap_or(u32::MAX);
+            for entry in &pm.grants {
+                if entry.capabilities.iter().any(|c| c.canonical() == canon) {
+                    let list = by_prefix.entry(entry.target.as_slice()).or_default();
+                    if list.last().copied() != Some(slot_u32) {
+                        list.push(slot_u32);
+                    }
+                }
+            }
+        }
+        Self { by_prefix }
+    }
+
+    /// Returns the sorted, deduplicated list of package slots that allow `(path, cap)`.
+    pub(crate) fn allow_key(&self, path: &[String]) -> Vec<u32> {
+        let mut allowed = Vec::new();
+        for len in 1..=path.len() {
+            if let Some(pkgs) = self.by_prefix.get(&path[..len]) {
+                allowed.extend_from_slice(pkgs);
+            }
+        }
+        allowed.sort_unstable();
+        allowed.dedup();
+        allowed
+    }
+}
+
+pub(crate) type PkgManifestIndex<'a> = (
+    Vec<&'a PackageManifest>,
+    Vec<ManifestGrantIndex<'a>>,
+    Vec<Option<usize>>,
+);
+
+/// Deduplicates distinct dependency [`PackageManifest`] instances by identity and
+/// indexes each manifest exactly once in `O(Σ distinct grants)`.
+pub(crate) fn index_pkg_manifests<'a>(inputs: &[UnitGrantInput<'a>]) -> PkgManifestIndex<'a> {
+    let mut pkg_map: FastHashMap<usize, usize> = FastHashMap::default();
+    let mut pkg_manifests: Vec<&'a PackageManifest> = Vec::new();
+    let mut pkg_indices: Vec<ManifestGrantIndex<'a>> = Vec::new();
+    let mut unit_pkg: Vec<Option<usize>> = Vec::with_capacity(inputs.len());
+    for inp in inputs {
+        if inp.is_dependency
+            && let Some(pm) = inp.own_manifest
+        {
+            let key = std::ptr::from_ref(pm) as usize;
+            let slot = *pkg_map.entry(key).or_insert_with(|| {
+                let idx = pkg_manifests.len();
+                pkg_manifests.push(pm);
+                pkg_indices.push(ManifestGrantIndex::from_manifest(pm));
+                idx
+            });
+            unit_pkg.push(Some(slot));
+        } else {
+            unit_pkg.push(None);
+        }
+    }
+    (pkg_manifests, pkg_indices, unit_pkg)
 }
 
 pub(crate) type FallbackCaps = Vec<Vec<(String, DirectCapabilityUse)>>;
@@ -309,4 +385,49 @@ pub(crate) fn reconstruct_chain(
     }
     rev.reverse();
     rev
+}
+
+pub(crate) fn reconstruct_dp_chain(
+    target_def: DefId,
+    denying_pkg_id: u32,
+    state: &[crate::grants_dp::DenierPair],
+    def_to_idx: &DenseMap<DefId, u32>,
+    parents: &DenseMap<DefId, Option<DefId>>,
+    decl_nodes: &DenseMap<DefId, DeclNode>,
+    inputs: &[UnitGrantInput<'_>],
+) -> Vec<String> {
+    let mut suffix_rev = Vec::new();
+    let mut cur = target_def;
+    let mut anc_def = target_def;
+    let mut steps = 0usize;
+    while steps <= state.len() {
+        let Some(&ridx) = def_to_idx.get(cur) else {
+            break;
+        };
+        let Some(hit) = state[ridx as usize]
+            .iter()
+            .flatten()
+            .find(|h| inputs[h.unit_idx].package_id == denying_pkg_id)
+            .copied()
+        else {
+            break;
+        };
+        anc_def = hit.anc_def;
+        if cur == hit.anc_def {
+            break;
+        }
+        if let Some(node) = decl_nodes.get(cur) {
+            suffix_rev.push(node.qualified_name.clone());
+        }
+        let Some(prev) = hit.via_pred else {
+            break;
+        };
+        cur = prev;
+        steps += 1;
+    }
+    let mut chain = reconstruct_chain(anc_def, parents, decl_nodes);
+    for name in suffix_rev.into_iter().rev() {
+        chain.push(name);
+    }
+    chain
 }

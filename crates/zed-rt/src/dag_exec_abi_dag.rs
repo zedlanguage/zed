@@ -84,31 +84,30 @@ pub unsafe extern "C" fn zed_rt_dag_schedule_run(
     out_ptr: *mut Word,
     out_len: usize,
 ) -> Word {
-    if desc_ptr.is_null() || (out_len > 0 && out_ptr.is_null()) {
+    if out_len > 0 && out_ptr.is_null() {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     }
-    // SAFETY: Caller guarantees valid `desc_ptr`.
-    let desc = unsafe { &*desc_ptr };
-    // SAFETY: Caller guarantees `env_ptr` points to `env_len` readable `Word`s.
-    let Some(env) = (unsafe { slice_from_raw(env_ptr, env_len) }) else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    // SAFETY: Caller guarantees `ctx` is an exclusive valid `RtContext` pointer.
-    let Some(parent) = (unsafe { ctx_mut(ctx) }) else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
     let out_slice = if out_len == 0 {
         &mut [][..]
     } else {
-        // SAFETY: `out_ptr` validated non-null above with capacity `out_len`.
-        unsafe { std::slice::from_raw_parts_mut(out_ptr, out_len) }
+        // SAFETY: `out_ptr` is non-null with capacity `out_len`; pre-zeroing avoids uninit reads.
+        let s = unsafe { std::slice::from_raw_parts_mut(out_ptr, out_len) };
+        s.fill(Word::unit());
+        s
+    };
+    if desc_ptr.is_null() {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    }
+    // SAFETY: Caller guarantees valid `desc_ptr`, `env_ptr[..env_len]`, and exclusive `ctx`.
+    let (desc, Some(env), Some(parent)) =
+        (unsafe { (&*desc_ptr, slice_from_raw(env_ptr, env_len), ctx_mut(ctx)) })
+    else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
     if parent.is_cancelled() {
-        out_slice.fill(Word::unit());
         return Word::atom(PAR_BOOL_CANCELLED_ATOM);
     }
     if desc.out_count != out_len {
-        out_slice.fill(Word::unit());
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     }
     // SAFETY: `desc` sub-arrays are validated for bounds inside `run_dag_desc`.

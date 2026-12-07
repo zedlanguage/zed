@@ -74,7 +74,7 @@ impl RtHeap {
 
     pub(crate) fn alloc_pvec_root_raw(&mut self, body: PVecRootBody) -> Result<Word, RtError> {
         let ptr = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::PVecRoot,
             aux: 0,
             flags: 0,
@@ -91,7 +91,7 @@ impl RtHeap {
     pub(crate) fn alloc_pvec_node(&mut self, items: &[Word]) -> Result<Word, RtError> {
         let len_u32 = items.len() as u32;
         let ptr = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::PVecNode,
             aux: 0,
             flags: 0,
@@ -369,7 +369,7 @@ impl RtHeap {
     ) -> Result<Word, RtError> {
         let len = self.header_ref(src_ptr).len as usize;
         let fresh = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::PVecNode,
             aux: 0,
             flags: 0,

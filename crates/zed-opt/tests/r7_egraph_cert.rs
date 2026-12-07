@@ -669,6 +669,7 @@ fn emit_with_trace_order_and_all_emit_errors_fail_closed() -> TestRes {
         extra_secret_vars: Vec::new(),
         max_steps: 0,
         max_terms: 100,
+        ..CertEmitConfig::default()
     };
     assert!(matches!(
         emit_egraph_cert_for_extracted(&eg, add, &ext, &rules, &tiny_cfg),

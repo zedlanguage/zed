@@ -5,11 +5,10 @@
 //! test threads cannot contaminate [`CountingAllocator`]'s process-wide counter.
 
 use std::fmt::Write as _;
-use std::hint::black_box;
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
-    ScalingReport, WorkExpectation, check_scaling,
+    ScalingReport, WorkExpectation, black_box, check_scaling, check_scaling_fresh, keep,
 };
 use zed_intern::StringInterner;
 use zed_resolve::{
@@ -680,6 +679,90 @@ fn bench_alternating_block_and_outer_ufcs() -> Result<(), BenchError> {
     })
 }
 
+fn bench_resolve_workspace_chain() -> Result<(), BenchError> {
+    let report = check_scaling_fresh(
+        "zed_resolve_workspace_chain",
+        128,
+        3,
+        |n| {
+            let (mut interner, mut graph) = (StringInterner::new(), UnitGraph::new());
+            let prelude = PreludeConfig::standard(&mut interner);
+            let mut units = Vec::with_capacity(n);
+            for i in 0..n {
+                let name = format!("w{i:04}");
+                let uid = graph.add_unit(vec![interner.intern(&name)]);
+                let src = if i == 0 {
+                    "val() -> int = 1;\n".to_owned()
+                } else {
+                    let prev = i - 1;
+                    format!("import w{prev:04};\nval() -> int = w{prev:04}.val() + 1;\n")
+                };
+                let parsed = parse_module(FileId(i as u32), &src, &mut interner);
+                assert!(parsed.errors.is_empty());
+                units.push((uid, parsed));
+            }
+            (interner, graph, units, prelude)
+        },
+        |(interner, mut graph, units, prelude)| {
+            let inputs: Vec<_> = units
+                .iter()
+                .map(|(unit, p)| WorkspaceUnitInput {
+                    unit: *unit,
+                    arena: &p.arena,
+                    top_decls: &p.top_decls,
+                })
+                .collect();
+            let resolved = resolve_workspace(
+                black_box(&mut graph),
+                black_box(&inputs),
+                black_box(&interner),
+                black_box(&prelude),
+            );
+            assert!(resolved.errors.is_empty());
+            keep(&resolved);
+            (resolved, (interner, graph, units, prelude))
+        },
+    )?;
+    assert_scaling(&report)
+}
+
+fn bench_canonical_import_cycles_ring() -> Result<(), BenchError> {
+    let report = check_scaling(
+        "zed_resolve_canonical_import_cycles_ring",
+        128,
+        3,
+        |n| {
+            let (mut interner, mut graph) = (StringInterner::new(), UnitGraph::new());
+            let mut syms = Vec::with_capacity(n);
+            let mut uids = Vec::with_capacity(n);
+            for i in 0..n {
+                let sym = interner.intern(&format!("c{i:04}"));
+                syms.push(sym);
+                uids.push(graph.add_unit(vec![sym]));
+            }
+            for i in 0..n {
+                graph.add_import(
+                    uids[i],
+                    ImportSpec {
+                        path: vec![syms[(i + 1) % n]],
+                        target: ImportTarget::Unit { alias: None },
+                        pin: None,
+                        span: Span::synthetic(),
+                    },
+                );
+            }
+            (interner, graph)
+        },
+        |(interner, graph)| {
+            let cycles = canonical_import_cycles(black_box(graph), black_box(interner));
+            assert_eq!(cycles.len(), 1);
+            keep(&cycles);
+            cycles
+        },
+    )?;
+    assert_scaling(&report)
+}
+
 fn bench_quadratic_negative_control() -> Result<(), BenchError> {
     let res = check_scaling(
         "zed_resolve_quadratic_negative_control",
@@ -722,6 +805,8 @@ fn zed_resolve_scaling_suite() -> Result<(), BenchError> {
     bench_alternating_block_and_outer_ufcs()?;
     bench_wide_multi_target_bind()?;
     bench_nested_local_decl_reads()?;
+    bench_resolve_workspace_chain()?;
+    bench_canonical_import_cycles_ring()?;
     bench_quadratic_negative_control()?;
     Ok(())
 }

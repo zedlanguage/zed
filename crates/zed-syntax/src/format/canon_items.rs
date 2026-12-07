@@ -148,7 +148,8 @@ impl CanonFmt<'_> {
                 }
                 self.push_drain_leading(arg.span.start.0, false, prev_end, true);
                 let idx = u32::try_from(i).unwrap_or(u32::MAX);
-                if let Some(dir) = dir_at(self.arena, idx) {
+                let sort_dir = dir_at(self.arena, idx);
+                if let Some(dir) = sort_dir {
                     self.push_static(dir.as_str());
                     if let Some(val) = arg.value {
                         self.push_char(' ');
@@ -163,10 +164,12 @@ impl CanonFmt<'_> {
                     }
                 } else if let Some(val) = arg.value {
                     self.push_expr(val, PREC_LAMBDA, false);
+                } else if arg.is_rest() {
+                    self.push_static("...");
                 }
                 if i + 1 < args.len() {
                     self.push_char(',');
-                } else {
+                } else if sort_dir.is_some() || !arg.is_rest() {
                     self.push_trailing_comma();
                 }
                 self.push_drain_trailing(arg.span.end.0, next_bound, false);
@@ -306,16 +309,25 @@ impl CanonFmt<'_> {
         self.push_expr(body, PREC_LAMBDA, false);
     }
 
-    pub(super) fn expand_annotated_expr(&mut self, annots: &[Annot], expr: ExprId) {
-        for a in annots {
+    pub(super) fn expand_annotated_expr(&mut self, id: ExprId, annots: &[Annot], expr: ExprId) {
+        for (ai, a) in annots.iter().enumerate() {
+            let annot_idx = u32::try_from(ai).unwrap_or(u32::MAX);
             self.push_char('@');
             self.push_sym(a.name);
             if a.has_parens || !a.args.is_empty() {
-                self.push_call_args_with(&a.args, a.span.end.0, |_, _| None);
+                self.push_call_args_with(&a.args, a.span.end.0, |arena, arg_idx| {
+                    arena.annot_expr_arg_sort_dir(id, annot_idx, arg_idx)
+                });
             }
             self.push_char(' ');
         }
-        self.push_expr(expr, PREC_OR, false);
+        if super::prec::annot_operand_needs_parens(self.arena, annots, expr) {
+            self.push_char('(');
+            self.push_expr(expr, PREC_LAMBDA, false);
+            self.push_char(')');
+        } else {
+            self.push_expr(expr, PREC_OR, false);
+        }
     }
 
     pub(super) fn expand_string_interp(&mut self, parts: &[StringPart]) {

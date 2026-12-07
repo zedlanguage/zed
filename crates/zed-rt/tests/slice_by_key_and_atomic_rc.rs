@@ -324,7 +324,13 @@ fn atomic_rc_multiworker_shared_collections_and_c_abi() -> TestRes {
         assert!(heap.is_atomic_rc(pam_seq)?);
         assert!(!heap.is_unique(pvec));
         assert_eq!(heap.refcount(pvec)?, 1);
-        assert_ne!(heap.header(pvec)?.refcount & RC_ATOMIC_BIT, 0);
+        assert_ne!(
+            heap.header(pvec)?
+                .refcount
+                .load(std::sync::atomic::Ordering::Relaxed)
+                & RC_ATOMIC_BIT,
+            0
+        );
 
         // Concurrent 4-worker + 8-worker HeartbeatScheduler stress over SharedHeapView
         for workers in [4, 8] {
@@ -805,7 +811,7 @@ fn shared_heap_view_and_atomic_rc_edge_cases() -> TestRes {
         assert!(!rc_is_atomic(u64::MAX));
         assert_eq!(rc_count_of(u64::MAX), u64::MAX);
         let mut immortal = Box::new(RcHeader {
-            refcount: u64::MAX,
+            refcount: std::sync::atomic::AtomicU64::new(u64::MAX),
             tag: ObjTag::Tuple,
             aux: 0,
             flags: 0,
@@ -829,11 +835,14 @@ fn shared_heap_view_and_atomic_rc_edge_cases() -> TestRes {
         imm_view.inc_rc_atomic(imm_word)?;
         imm_view.dec_rc_atomic(imm_word)?;
         assert_eq!(imm_view.refcount(imm_word)?, u64::MAX);
-        assert_eq!(immortal.refcount, u64::MAX);
+        assert_eq!(
+            immortal.refcount.load(std::sync::atomic::Ordering::Relaxed),
+            u64::MAX
+        );
 
         // True overflow (non-atomic RC_COUNT_MASK and atomic RC_COUNT_MASK - 1) MUST still error.
         let mut local_ov = Box::new(RcHeader {
-            refcount: zed_rt::RC_COUNT_MASK,
+            refcount: std::sync::atomic::AtomicU64::new(zed_rt::RC_COUNT_MASK),
             tag: ObjTag::Tuple,
             aux: 0,
             flags: 0,
@@ -849,10 +858,15 @@ fn shared_heap_view_and_atomic_rc_edge_cases() -> TestRes {
             heap.inc_rc(local_ov_word),
             Err(RtError::RefCount { .. })
         ));
-        assert_eq!(local_ov.refcount, zed_rt::RC_COUNT_MASK);
+        assert_eq!(
+            local_ov.refcount.load(std::sync::atomic::Ordering::Relaxed),
+            zed_rt::RC_COUNT_MASK
+        );
 
         let mut atomic_ov = Box::new(RcHeader {
-            refcount: RC_ATOMIC_BIT | (zed_rt::RC_COUNT_MASK - 1),
+            refcount: std::sync::atomic::AtomicU64::new(
+                RC_ATOMIC_BIT | (zed_rt::RC_COUNT_MASK - 1),
+            ),
             tag: ObjTag::Tuple,
             aux: 0,
             flags: 0,
@@ -873,7 +887,9 @@ fn shared_heap_view_and_atomic_rc_edge_cases() -> TestRes {
             Err(RtError::RefCount { .. })
         ));
         assert_eq!(
-            atomic_ov.refcount,
+            atomic_ov
+                .refcount
+                .load(std::sync::atomic::Ordering::Relaxed),
             RC_ATOMIC_BIT | (zed_rt::RC_COUNT_MASK - 1)
         );
         assert!(!heap.is_unique(Word::int(7)));
@@ -886,7 +902,7 @@ fn shared_heap_view_and_atomic_rc_edge_cases() -> TestRes {
 
         // Zero-RC header triggers checked RefCount error
         let mut zero_hdr = Box::new(RcHeader {
-            refcount: 0,
+            refcount: std::sync::atomic::AtomicU64::new(0),
             tag: ObjTag::Tuple,
             aux: 0,
             flags: 0,

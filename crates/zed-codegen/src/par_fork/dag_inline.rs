@@ -15,7 +15,7 @@ use crate::ssa_ctrl::bind_region_params;
 use crate::ssa_lower::{FuncLowerCtx, lower_region};
 use crate::tail_lower::{append_merge_params, jump_with_results, unpack_block_results};
 
-use super::inline::{emit_dec_word_atomic, emit_is_failure_word};
+use super::inline::{emit_broadcast_err_outputs, emit_dec_word_atomic, emit_is_failure_word};
 
 pub(super) fn emit_dag_inline<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
@@ -58,7 +58,15 @@ pub(super) fn emit_dag_inline<M: Module>(
             .regions
             .get(meta.region)
             .map_or_else(Vec::new, |r| r.results.clone());
-        emit_dag_chunk_fail_guards(fl, &c_res, &completed, &chunk_outs, merge_blk, &out_reprs);
+        emit_dag_chunk_fail_guards(
+            fl,
+            &c_res,
+            &completed,
+            &chunk_outs,
+            outputs,
+            merge_blk,
+            &out_reprs,
+        );
         chunk_outs[ci] = c_res;
         chunk_res_vids[ci] = rvids;
         completed.push(ci);
@@ -75,6 +83,7 @@ fn emit_dag_chunk_fail_guards<M: Module>(
     c_res: &[SsaVal],
     completed: &[usize],
     chunk_outs: &[Vec<SsaVal>],
+    outputs: &[ValueId],
     merge_blk: cranelift_codegen::ir::Block,
     out_reprs: &[ValRepr],
 ) {
@@ -98,11 +107,7 @@ fn emit_dag_chunk_fail_guards<M: Module>(
                 emit_dec_word_atomic(fl, pt, pp);
             }
         }
-        let mut err_outs = vec![SsaVal::Unit; out_reprs.len()];
-        if !err_outs.is_empty() {
-            err_outs[0] = SsaVal::Word(wt, wp);
-        }
-        jump_with_results(&mut fl.builder, merge_blk, &err_outs, out_reprs);
+        emit_broadcast_err_outputs(fl, (wt, wp), outputs, merge_blk, out_reprs);
         fl.builder.switch_to_block(ok_blk);
         fl.builder.seal_block(ok_blk);
     }

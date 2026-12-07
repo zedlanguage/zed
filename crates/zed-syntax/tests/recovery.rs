@@ -290,6 +290,31 @@ fn multi_error_stress_collects_all_200_independent_errors_in_one_pass() {
 }
 
 #[test]
+fn unmatched_opener_in_recovery_does_not_swallow_following_decls() {
+    let src = "f = 1 2 (;\ng = 3;\nh = 4;\n";
+    let mut interner = Interner::new();
+    let parsed = parse_module(FileId(0), src, &mut interner);
+    assert!(!parsed.errors.is_empty());
+    assert_eq!(
+        parsed.top_decls.len(),
+        3,
+        "unmatched `(` must not swallow subsequent decls: {:?}",
+        parsed.errors
+    );
+    let name_of = |idx: usize| -> Option<&str> {
+        match parsed.arena.decl(parsed.top_decls[idx]) {
+            Some(Decl::Bind { targets, .. }) => match targets.first() {
+                Some(zed_syntax::ast::BindTarget::Name(sym)) => interner.resolve(*sym),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    assert_eq!(name_of(1), Some("g"));
+    assert_eq!(name_of(2), Some("h"));
+}
+
+#[test]
 fn recovers_edge_cases_nested_skip_missing_arrows_and_op_funcs() {
     let src = "\
 ops = [(+), (-), (*), (/), (^), (++), (div), (mod), (&&), (||), (==), (!=), (<=), (<), (>=), (>)];

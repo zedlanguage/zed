@@ -36,7 +36,7 @@ fn retire_queue_rejects_cross_heap_access_in_safe_rust_without_ub_or_stats_corru
     let hdr = heap_a
         .inspect_header(bytes.as_ref(&heap_a).unwrap())
         .unwrap();
-    assert_eq!(hdr.refcount, 2);
+    assert_eq!(hdr.refcount.load(std::sync::atomic::Ordering::Relaxed), 2);
 
     assert!(matches!(
         rq.drain_all(&mut heap_b),
@@ -98,7 +98,7 @@ fn retire_queue_rejects_cross_heap_access_in_safe_rust_without_ub_or_stats_corru
     }
 
     // `hdr` on `heap_a` stayed untouched with refcount == 2 and zero aliasing UB!
-    assert_eq!(hdr.refcount, 2);
+    assert_eq!(hdr.refcount.load(std::sync::atomic::Ordering::Relaxed), 2);
     assert_eq!(heap_a.stats(), stats_a_before);
     assert_eq!(heap_b.stats(), stats_b_before);
 

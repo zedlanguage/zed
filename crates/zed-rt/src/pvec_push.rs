@@ -296,7 +296,7 @@ impl RtHeap {
     ) -> Result<Word, RtError> {
         let len = self.header_ref(src_ptr).len as usize;
         let fresh = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::PVecNode,
             aux: 0,
             flags: 0,

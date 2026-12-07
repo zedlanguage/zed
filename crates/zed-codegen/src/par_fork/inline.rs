@@ -5,14 +5,14 @@
 #![forbid(unsafe_code)]
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{BlockArg, InstBuilder, Value, types};
+use cranelift_codegen::ir::{BlockArg, InstBuilder, MachMemFlags, StackSlot, Value, types};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 use zed_rt::{builtin_atom, tag};
-use zed_zir::{IdSpan, JoinMode, ParBoolOp, RegionId, ValueId};
+use zed_zir::{EdgeFact, IdSpan, JoinMode, ParBoolOp, RegionId, ValueId};
 
 use crate::CodegenError;
-use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
+use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr, unbox_from_word};
 use crate::ssa_ctrl::bind_region_params;
 use crate::ssa_lower::{FuncLowerCtx, lower_region};
 use crate::tail_lower::{append_merge_params, jump_with_results, unpack_block_results};
@@ -79,14 +79,7 @@ fn emit_inline_all<M: Module>(
         fl.builder.ins().brif(is_err, err_blk, &[], ok_blk, &[]);
         fl.builder.switch_to_block(err_blk);
         fl.builder.seal_block(err_blk);
-        emit_inline_all_err_exit(
-            fl,
-            &done_vals,
-            (wt, wp),
-            outputs.len(),
-            merge_blk,
-            &out_reprs,
-        );
+        emit_inline_all_err_exit(fl, &done_vals, (wt, wp), outputs, merge_blk, &out_reprs);
         fl.builder.switch_to_block(ok_blk);
         fl.builder.seal_block(ok_blk);
         let ovid = outputs.get(idx).copied().unwrap_or(ValueId(0));
@@ -103,18 +96,107 @@ fn emit_inline_all_err_exit<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     done_vals: &[(ValueId, SsaVal)],
     err_word: (Value, Value),
-    out_len: usize,
+    outputs: &[ValueId],
     merge_blk: cranelift_codegen::ir::Block,
     out_reprs: &[ValRepr],
 ) {
     for &(prev_vid, prev_val) in done_vals {
         emit_inline_drop_if_rc(fl, prev_vid, prev_val);
     }
-    let mut err_outs = vec![SsaVal::Unit; out_len];
-    if !err_outs.is_empty() {
-        err_outs[0] = SsaVal::Word(err_word.0, err_word.1);
+    emit_broadcast_err_outputs(fl, err_word, outputs, merge_blk, out_reprs);
+}
+
+pub(super) fn emit_inc_word_atomic<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    wt: Value,
+    wp: Value,
+) {
+    let sym = fl.mctx.share.rc_inc_for_flag(&fl.mctx.rt, true);
+    let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
+    fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
+}
+
+/// Broadcasts winning failure word `err_word` across EVERY output slot of a
+/// multi-output `ParFork::All` or `DagSchedule`, adjusting atomic RC refcounts
+/// for heap-allocated `AtomPayload` failures to preserve exact Perceus balance.
+pub(super) fn emit_broadcast_err_outputs<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    err_word: (Value, Value),
+    outputs: &[ValueId],
+    merge_blk: cranelift_codegen::ir::Block,
+    out_reprs: &[ValRepr],
+) {
+    if outputs.is_empty() {
+        emit_dec_word_atomic(fl, err_word.0, err_word.1);
+    } else {
+        let rc_slots = outputs
+            .iter()
+            .filter(|&&ovid| fl.mctx.zir.edge_fact(ovid).is_none_or(EdgeFact::needs_rc))
+            .count();
+        for _ in 1..rc_slots {
+            emit_inc_word_atomic(fl, err_word.0, err_word.1);
+        }
     }
+    let err_outs = vec![SsaVal::Word(err_word.0, err_word.1); outputs.len()];
     jump_with_results(&mut fl.builder, merge_blk, &err_outs, out_reprs);
+}
+
+/// Zero-initializes `slot_count` `Word` slots in `out_slot` with `Word::unit()`.
+pub(super) fn emit_zero_init_word_slot(
+    builder: &mut FunctionBuilder<'_>,
+    out_slot: StackSlot,
+    slot_count: usize,
+) {
+    let ut = builder.ins().iconst(types::I64, tag::UNIT as i64);
+    let up = builder.ins().iconst(types::I64, 0);
+    for idx in 0..slot_count {
+        let off = (idx * 16) as i32;
+        builder.ins().stack_store(types::I64, ut, out_slot, off);
+        builder.ins().stack_store(types::I64, up, out_slot, off + 8);
+    }
+}
+
+/// Branches on parallel runtime status `(st, sp)`: on failure (`st != UNIT`)
+/// broadcasts `(st, sp)` across ALL `outputs[0..k]` without reading `out_ptr`;
+/// on success loads every `Word` from `out_ptr[0..k]`.
+pub(super) fn emit_parallel_out_join<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    status: (Value, Value),
+    out_ptr: Value,
+    outputs: &[ValueId],
+) -> Result<Vec<SsaVal>, CodegenError> {
+    let (st, sp) = status;
+    let is_err = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, st, tag::UNIT as i64);
+    let out_reprs: Vec<ValRepr> = outputs.iter().map(|&v| fl.mctx.opt.repr(v)).collect();
+    let err_blk = fl.builder.create_block();
+    let ok_blk = fl.builder.create_block();
+    let merge_blk = fl.builder.create_block();
+    append_merge_params(&mut fl.builder, merge_blk, &out_reprs);
+    fl.builder.ins().brif(is_err, err_blk, &[], ok_blk, &[]);
+
+    fl.builder.switch_to_block(err_blk);
+    fl.builder.seal_block(err_blk);
+    emit_broadcast_err_outputs(fl, (st, sp), outputs, merge_blk, &out_reprs);
+
+    fl.builder.switch_to_block(ok_blk);
+    fl.builder.seal_block(ok_blk);
+    let mf = MachMemFlags::trusted();
+    let mut ok_vals = Vec::with_capacity(outputs.len());
+    for (idx, &ovid) in outputs.iter().enumerate() {
+        let off = (idx * 16) as i32;
+        let wt = fl.builder.ins().load(types::I64, mf, out_ptr, off);
+        let wp = fl.builder.ins().load(types::I64, mf, out_ptr, off + 8);
+        let repr = fl.mctx.opt.repr(ovid);
+        ok_vals.push(unbox_from_word(&mut fl.builder, repr, wt, wp));
+    }
+    jump_with_results(&mut fl.builder, merge_blk, &ok_vals, &out_reprs);
+
+    fl.builder.switch_to_block(merge_blk);
+    fl.builder.seal_block(merge_blk);
+    unpack_block_results(&fl.builder, merge_blk, &out_reprs)
 }
 
 pub(super) fn emit_is_failure_word<M: Module>(

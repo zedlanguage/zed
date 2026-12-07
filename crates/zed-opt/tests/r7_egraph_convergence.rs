@@ -640,3 +640,46 @@ fn converge_trace_order_preservation() -> TestRes {
     ));
     Ok(())
 }
+
+#[test]
+fn u07_zir_bridge_rejects_negative_modulus_trap_erasure() -> TestRes {
+    let mut interner = Interner::new();
+    let (m_neg, f_neg) = make_zir_fn(&mut interner, "mod_neg", &[ZirType::Int], |b, r, p| {
+        let sp = Span::synthetic();
+        let int_f = EdgeFact::typed(ZirType::Int);
+        let neg2 = b
+            .emit_const(r, ConstVal::Int(Int::from(-2)), int_f.clone(), sp)?
+            .1;
+        let zero = b
+            .emit_const(r, ConstVal::Int(Int::zero()), int_f.clone(), sp)?
+            .1;
+        let rem = b
+            .emit_prim(r, PrimOp::Mod, &[p[0], neg2], int_f.clone(), sp)?
+            .1;
+        Ok(b.emit_prim(r, PrimOp::Mul, &[rem, zero], int_f, sp)?.1)
+    })?;
+    assert!(
+        converge_zir_func(&m_neg, f_neg, &ZirConvergeConfig::default(), &interner).is_err(),
+        "negative-divisor Mod must NOT lower into total ENode::Binary(Mod) where *0 erases #divByZero"
+    );
+
+    // Positive divisor Mod remains total and lowers cleanly.
+    let (m_pos, f_pos) = make_zir_fn(&mut interner, "mod_pos", &[ZirType::Int], |b, r, p| {
+        let sp = Span::synthetic();
+        let int_f = EdgeFact::typed(ZirType::Int);
+        let pos2 = b
+            .emit_const(r, ConstVal::Int(Int::from(2)), int_f.clone(), sp)?
+            .1;
+        let zero = b
+            .emit_const(r, ConstVal::Int(Int::zero()), int_f.clone(), sp)?
+            .1;
+        let rem = b
+            .emit_prim(r, PrimOp::Mod, &[p[0], pos2], int_f.clone(), sp)?
+            .1;
+        Ok(b.emit_prim(r, PrimOp::Mul, &[rem, zero], int_f, sp)?.1)
+    })?;
+    let res = converge_zir_func(&m_pos, f_pos, &ZirConvergeConfig::default(), &interner)?;
+    let vrep = verify_egraph_cert(&res.cert, &VerifyPolicy::strict_default())?;
+    assert_eq!(vrep.grade, Grade::Proved);
+    Ok(())
+}

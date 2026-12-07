@@ -61,8 +61,10 @@ pub enum ObjTag {
 #[repr(C)]
 #[derive(Debug)]
 pub struct RcHeader {
-    /// Exact reference count (`>= 1` while live, `0` when deallocated).
-    pub refcount: u64,
+    /// Exact reference count (`>= 1` while live, `0` when deallocated), stored
+    /// in an [`AtomicU64`] (`UnsafeCell<u64>`) so concurrent atomic RC updates
+    /// never alias a plain non-atomic `u64` behind `&RcHeader`.
+    pub refcount: AtomicU64,
     /// Object payload discriminant.
     pub tag: ObjTag,
     /// Auxiliary tag-specific metadata (rope AVL height or `BigInt` sign).
@@ -331,7 +333,7 @@ impl RtHeap {
         if word.is_scalar() {
             return Ok(());
         }
-        let mut ptr = Self::ptr_of(word)?;
+        let ptr = Self::ptr_of(word)?;
         let raw = Self::rc_load_raw(ptr);
         if raw == RC_FRAME_IMMORTAL {
             return Ok(());
@@ -344,14 +346,15 @@ impl RtHeap {
             reason = "updating non-atomic refcount field of a live RtHeap object under &mut self"
         )]
         // SAFETY: `&mut self` grants exclusive access and `raw` is not in atomic mode.
-        let hdr = unsafe { ptr.as_mut() };
-        check_rc_live(hdr.refcount, "incremented object with zero refcount")?;
-        if hdr.refcount >= RC_COUNT_MASK {
+        let hdr = unsafe { ptr.as_ref() };
+        let rc = hdr.refcount.load(Ordering::Relaxed);
+        check_rc_live(rc, "incremented object with zero refcount")?;
+        if rc >= RC_COUNT_MASK {
             return Err(RtError::RefCount {
                 reason: "reference count overflowed u64::MAX",
             });
         }
-        hdr.refcount += 1;
+        hdr.refcount.store(rc + 1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -423,15 +426,15 @@ impl RtHeap {
             // SAFETY: `old_ptr` is a live allocation owned by `&mut self`.
             let (can_reuse, old_tag) = unsafe {
                 let r = old_ptr.as_ref();
-                let same =
-                    r.refcount == 1 && object_layout(r.tag, r.cap).ok() == Some(target_layout);
+                let same = r.refcount.load(Ordering::Relaxed) == 1
+                    && object_layout(r.tag, r.cap).ok() == Some(target_layout);
                 (same, r.tag)
             };
             if can_reuse {
                 let mut queue = IntrusiveDropQueue::new();
                 self.release_children_for_reuse(old_ptr, old_tag, &mut queue)?;
-                let mut hdr = new_hdr;
-                hdr.refcount = 1;
+                let hdr = new_hdr;
+                hdr.refcount.store(1, Ordering::Relaxed);
                 #[expect(
                     unsafe_code,
                     reason = "re-initializing uniquely owned RcHeader in place during Perceus reuse"

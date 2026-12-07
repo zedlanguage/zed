@@ -250,7 +250,7 @@ main() -> int = dep.ufcs_print("hi") + dep.infix_print("a", "b") + helper.print(
     assert!(
         scanned
             .iter()
-            .any(|(n, u)| n == "Config" && u.capability == Capability::Named("clock".to_owned()))
+            .any(|(n, u)| n == "Config" && u.capability == Capability::Port("Clock".to_owned()))
     );
 
     // Workspace check 1: UFCS + infix `print` require `dep: stdio;`!
@@ -359,14 +359,14 @@ main() -> int = dep.ufcs_print("hi") + dep.infix_print("a", "b") + helper.print(
         &interner,
     );
     assert!(
-        v3.iter()
-            .any(|v| v.decl_name == "Config"
-                && v.capability == Capability::Named("clock".to_owned())),
+        v3.iter().any(
+            |v| v.decl_name == "Config" && v.capability == Capability::Port("Clock".to_owned())
+        ),
         "missed Config default now(): {v3:?}"
     );
     assert!(
         v3.iter().any(|v| v.decl_name == "clock_helper"
-            && v.capability == Capability::Named("clock".to_owned())),
+            && v.capability == Capability::Port("Clock".to_owned())),
         "missed Config -> clock_helper call edge: {v3:?}"
     );
 }
@@ -481,7 +481,7 @@ fn s3_28_forward_dp_handles_cyclic_calls_and_multi_unit_packages() {
     assert_eq!(viols.len(), 2, "expected clock + fs violations: {viols:?}");
     let clock_v = viols
         .iter()
-        .find(|v| v.capability == Capability::Named("clock".to_owned()))
+        .find(|v| v.capability == Capability::Port("Clock".to_owned()))
         .expect("clock violation");
     assert_eq!(clock_v.denying_package.as_deref(), Some("p_b_a"));
     let expected_chain = ["main", "p_b_z.go", "p_b_a.go", "leaf.ping", "leaf.pong"];

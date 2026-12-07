@@ -164,7 +164,7 @@ impl RtHeap {
 
     fn alloc_range_raw(&mut self, body: RangeBody) -> Result<Word, RtError> {
         let ptr = self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::Range,
             aux: 0,
             flags: 0,

@@ -7,22 +7,17 @@ use zed_hash::FastHashMap;
 use zed_num::Int;
 
 use super::MAX_CERT_ARITY;
+use super::analysis::{EClassUnionFind, TermAnalysis, unify_sorts};
 use super::error::EGraphVerifyError;
-use super::term::{CertAcOp, CertBinOp, CertNode, CertTermId, CertUnaryOp};
+use super::term::{CertAcOp, CertBinOp, CertNode, CertSort, CertTermId, CertUnaryOp, TotalityFact};
 use super::types::{CertLawFlags, CertRewriteSafety};
-
-/// Monotone bottom-up derived per-term taint & structural metadata.
-pub(crate) struct TermAnalysis {
-    pub(crate) secret: Vec<bool>,
-    pub(crate) float_tainted: Vec<bool>,
-    pub(crate) has_wipe: Vec<bool>,
-}
 
 /// Shared read-only verification context passed to atomic step checkers.
 #[derive(Clone, Copy)]
 pub(crate) struct StepVerifyCtx<'a> {
     pub(crate) terms: &'a [CertNode],
     pub(crate) ta: &'a TermAnalysis,
+    pub(crate) uf: &'a EClassUnionFind,
     pub(crate) flags: CertLawFlags,
 }
 
@@ -36,7 +31,11 @@ pub(crate) fn verify_constant_fold_step(
     claimed_safety: CertRewriteSafety,
 ) -> Result<(), EGraphVerifyError> {
     let (src, dst) = if forward { (lhs, rhs) } else { (rhs, lhs) };
-    if ctx.ta.float_tainted[src.0 as usize] || ctx.ta.float_tainted[dst.0 as usize] {
+    if ctx.ta.float_tainted[src.0 as usize]
+        || ctx.ta.float_tainted[dst.0 as usize]
+        || ctx.uf.class_float(src)
+        || ctx.uf.class_float(dst)
+    {
         return Err(EGraphVerifyError::FloatTaintViolation {
             step: step_idx,
             lhs,
@@ -50,15 +49,8 @@ pub(crate) fn verify_constant_fold_step(
             rhs,
         });
     }
-    let Some((expected_node, derived_safety)) =
-        eval_exact_fold_or_annihilate(ctx.terms, src, ctx.flags)
-    else {
-        return Err(EGraphVerifyError::InvalidConstantFold {
-            step: step_idx,
-            lhs,
-            rhs,
-        });
-    };
+    let (expected_node, derived_safety) =
+        eval_exact_fold_or_annihilate(ctx, step_idx, lhs, rhs, src)?;
     if ctx.terms[dst.0 as usize] != expected_node {
         return Err(EGraphVerifyError::InvalidConstantFold {
             step: step_idx,
@@ -71,7 +63,7 @@ pub(crate) fn verify_constant_fold_step(
     } else {
         derived_safety
     };
-    check_step_safety(ctx.ta, step_idx, lhs, rhs, effective_safety)
+    check_step_safety(ctx, step_idx, lhs, rhs, effective_safety)
 }
 
 /// Independently verifies one [`super::CertJustification::AcCanonicalize`] step:
@@ -91,7 +83,10 @@ pub(crate) fn verify_ac_canonicalize_step(
             rhs,
         });
     }
-    let either_float = ctx.ta.float_tainted[src.0 as usize] || ctx.ta.float_tainted[dst.0 as usize];
+    let either_float = ctx.ta.float_tainted[src.0 as usize]
+        || ctx.ta.float_tainted[dst.0 as usize]
+        || ctx.uf.class_float(src)
+        || ctx.uf.class_float(dst);
     if either_float && !ctx.flags.contains_bits(CertLawFlags::APPROX_OR_REALS_BIT) {
         if is_exact_binary_float_swap(ctx.terms, src, dst) {
             return Ok(());
@@ -150,14 +145,17 @@ fn is_exact_binary_float_swap(terms: &[CertNode], src: CertTermId, dst: CertTerm
 }
 
 pub(crate) fn check_step_safety(
-    ta: &TermAnalysis,
+    ctx: StepVerifyCtx<'_>,
     step_idx: usize,
     lhs: CertTermId,
     rhs: CertTermId,
     safety: CertRewriteSafety,
 ) -> Result<(), EGraphVerifyError> {
-    let either_secret = ta.secret[lhs.0 as usize] || ta.secret[rhs.0 as usize];
-    let either_wipe = ta.has_wipe[lhs.0 as usize] || ta.has_wipe[rhs.0 as usize];
+    let either_secret = ctx.ta.secret[lhs.0 as usize].is_secret()
+        || ctx.ta.secret[rhs.0 as usize].is_secret()
+        || ctx.uf.term_or_direct_children_secret(ctx.terms, lhs)
+        || ctx.uf.term_or_direct_children_secret(ctx.terms, rhs);
+    let either_wipe = ctx.ta.has_wipe[lhs.0 as usize] || ctx.ta.has_wipe[rhs.0 as usize];
     match safety {
         CertRewriteSafety::SecretSafe => Ok(()),
         CertRewriteSafety::PublicOnly if either_secret => Err(EGraphVerifyError::SecretViolation {
@@ -178,10 +176,18 @@ pub(crate) fn check_step_safety(
 }
 
 fn eval_exact_fold_or_annihilate(
-    terms: &[CertNode],
+    ctx: StepVerifyCtx<'_>,
+    step_idx: usize,
+    lhs: CertTermId,
+    rhs: CertTermId,
     src: CertTermId,
-    flags: CertLawFlags,
-) -> Option<(CertNode, CertRewriteSafety)> {
+) -> Result<(CertNode, CertRewriteSafety), EGraphVerifyError> {
+    let terms = ctx.terms;
+    let invalid = || EGraphVerifyError::InvalidConstantFold {
+        step: step_idx,
+        lhs,
+        rhs,
+    };
     let int_of = |c: CertTermId| match &terms[c.0 as usize] {
         CertNode::ConstInt(v) => Some(v),
         _ => None,
@@ -191,94 +197,175 @@ fn eval_exact_fold_or_annihilate(
         _ => None,
     };
     match &terms[src.0 as usize] {
-        CertNode::Unary(CertUnaryOp::Neg, a) => Some((
-            CertNode::ConstInt(int_of(*a)?.neg()),
+        CertNode::Unary(CertUnaryOp::Neg, a) => Ok((
+            CertNode::ConstInt(int_of(*a).ok_or_else(invalid)?.neg()),
             CertRewriteSafety::SecretSafe,
         )),
-        CertNode::Unary(CertUnaryOp::Abs, a) => Some((
-            CertNode::ConstInt(int_of(*a)?.abs()),
+        CertNode::Unary(CertUnaryOp::Abs, a) => Ok((
+            CertNode::ConstInt(int_of(*a).ok_or_else(invalid)?.abs()),
             CertRewriteSafety::SecretSafe,
         )),
-        CertNode::Unary(CertUnaryOp::Not, a) => Some((
-            CertNode::ConstBool(!bool_of(*a)?),
+        CertNode::Unary(CertUnaryOp::Not, a) => Ok((
+            CertNode::ConstBool(!bool_of(*a).ok_or_else(invalid)?),
             CertRewriteSafety::SecretSafe,
         )),
-        CertNode::Binary(CertBinOp::Sub, a, b) => Some((
-            CertNode::ConstInt(int_of(*a)?.sub(int_of(*b)?)),
+        CertNode::Binary(CertBinOp::Sub, a, b) => Ok((
+            CertNode::ConstInt(
+                int_of(*a)
+                    .ok_or_else(invalid)?
+                    .sub(int_of(*b).ok_or_else(invalid)?),
+            ),
             CertRewriteSafety::SecretSafe,
         )),
         CertNode::AcMulti(op, args) if !args.is_empty() => {
-            eval_ac_fold_or_annihilate(*op, args, flags, &int_of, &bool_of)
+            eval_ac_fold_or_annihilate(ctx, step_idx, lhs, rhs, *op, args, &int_of, &bool_of)
         }
-        _ => None,
+        _ => Err(invalid()),
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "AC constant fold requires context, step coordinates, operator, args, and literal extractors"
+)]
 fn eval_ac_fold_or_annihilate<'a>(
+    ctx: StepVerifyCtx<'a>,
+    step_idx: usize,
+    lhs: CertTermId,
+    rhs: CertTermId,
     op: CertAcOp,
     args: &[CertTermId],
-    flags: CertLawFlags,
     int_of: &impl Fn(CertTermId) -> Option<&'a Int>,
     bool_of: &impl Fn(CertTermId) -> Option<bool>,
-) -> Option<(CertNode, CertRewriteSafety)> {
+) -> Result<(CertNode, CertRewriteSafety), EGraphVerifyError> {
+    let invalid = || EGraphVerifyError::InvalidConstantFold {
+        step: step_idx,
+        lhs,
+        rhs,
+    };
+    let all_total = args
+        .iter()
+        .all(|&a| ctx.ta.totality[a.0 as usize] == TotalityFact::Total);
     match op {
         CertAcOp::Add => {
             let mut acc = Int::zero();
             for &a in args {
-                acc = acc.add(int_of(a)?);
+                acc = acc.add(int_of(a).ok_or_else(invalid)?);
             }
-            Some((CertNode::ConstInt(acc), CertRewriteSafety::SecretSafe))
+            Ok((CertNode::ConstInt(acc), CertRewriteSafety::SecretSafe))
         }
-        CertAcOp::Mul => {
-            let mut acc = Int::one();
-            let mut all_const = true;
-            let mut has_zero = false;
-            for &a in args {
-                if let Some(v) = int_of(a) {
-                    has_zero |= v.is_zero();
-                    acc = acc.mul(v);
-                } else {
-                    all_const = false;
-                }
-            }
-            if all_const {
-                return Some((CertNode::ConstInt(acc), CertRewriteSafety::SecretSafe));
-            }
-            if has_zero && flags.contains_bits(CertLawFlags::EXACT_INTEGER_BIT) {
-                return Some((
-                    CertNode::ConstInt(Int::zero()),
-                    CertRewriteSafety::PublicOnly,
-                ));
-            }
-            None
-        }
+        CertAcOp::Mul => eval_ac_mul(ctx, step_idx, lhs, rhs, args, all_total, int_of),
         CertAcOp::And | CertAcOp::Or => {
-            let is_and = op == CertAcOp::And;
-            let annihilator = !is_and;
-            let mut acc = is_and;
-            let mut all_const = true;
-            let mut has_ann = false;
-            for &a in args {
-                if let Some(b) = bool_of(a) {
-                    has_ann |= b == annihilator;
-                    acc = if is_and { acc && b } else { acc || b };
-                } else {
-                    all_const = false;
-                }
-            }
-            if all_const {
-                return Some((CertNode::ConstBool(acc), CertRewriteSafety::SecretSafe));
-            }
-            if has_ann && flags.contains_bits(CertLawFlags::EXACT_BOOLEAN_BITWISE_BIT) {
-                return Some((
-                    CertNode::ConstBool(annihilator),
-                    CertRewriteSafety::PublicOnly,
-                ));
-            }
-            None
+            eval_ac_bool(ctx, step_idx, lhs, rhs, op, args, all_total, bool_of)
         }
-        _ => None,
+        _ => Err(invalid()),
     }
+}
+
+fn eval_ac_mul<'a>(
+    ctx: StepVerifyCtx<'a>,
+    step_idx: usize,
+    lhs: CertTermId,
+    rhs: CertTermId,
+    args: &[CertTermId],
+    all_total: bool,
+    int_of: &impl Fn(CertTermId) -> Option<&'a Int>,
+) -> Result<(CertNode, CertRewriteSafety), EGraphVerifyError> {
+    let mut acc = Int::one();
+    let mut all_const = true;
+    let mut has_zero = false;
+    for &a in args {
+        if let Some(v) = int_of(a) {
+            has_zero |= v.is_zero();
+            acc = acc.mul(v);
+        } else {
+            all_const = false;
+        }
+    }
+    if all_const {
+        return Ok((CertNode::ConstInt(acc), CertRewriteSafety::SecretSafe));
+    }
+    if has_zero && ctx.flags.contains_bits(CertLawFlags::EXACT_INTEGER_BIT) {
+        if !all_total {
+            return Err(EGraphVerifyError::TotalityViolation {
+                step: step_idx,
+                lhs,
+                rhs,
+            });
+        }
+        if unify_sorts(ctx.ta.sort[lhs.0 as usize], CertSort::Int).is_none()
+            || unify_sorts(ctx.ta.sort[rhs.0 as usize], CertSort::Int).is_none()
+        {
+            return Err(EGraphVerifyError::SortMismatch {
+                step: step_idx,
+                lhs,
+                rhs,
+            });
+        }
+        return Ok((
+            CertNode::ConstInt(Int::zero()),
+            CertRewriteSafety::PublicOnly,
+        ));
+    }
+    Err(EGraphVerifyError::InvalidConstantFold {
+        step: step_idx,
+        lhs,
+        rhs,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "boolean AC fold requires context, step coordinates, operator, totality, and literal extractor"
+)]
+fn eval_ac_bool(
+    ctx: StepVerifyCtx<'_>,
+    step_idx: usize,
+    lhs: CertTermId,
+    rhs: CertTermId,
+    op: CertAcOp,
+    args: &[CertTermId],
+    all_total: bool,
+    bool_of: &impl Fn(CertTermId) -> Option<bool>,
+) -> Result<(CertNode, CertRewriteSafety), EGraphVerifyError> {
+    let is_and = op == CertAcOp::And;
+    let annihilator = !is_and;
+    let mut acc = is_and;
+    let mut all_const = true;
+    let mut has_ann = false;
+    for &a in args {
+        if let Some(b) = bool_of(a) {
+            has_ann |= b == annihilator;
+            acc = if is_and { acc && b } else { acc || b };
+        } else {
+            all_const = false;
+        }
+    }
+    if all_const {
+        return Ok((CertNode::ConstBool(acc), CertRewriteSafety::SecretSafe));
+    }
+    if has_ann
+        && ctx
+            .flags
+            .contains_bits(CertLawFlags::EXACT_BOOLEAN_BITWISE_BIT)
+    {
+        if !all_total {
+            return Err(EGraphVerifyError::TotalityViolation {
+                step: step_idx,
+                lhs,
+                rhs,
+            });
+        }
+        return Ok((
+            CertNode::ConstBool(annihilator),
+            CertRewriteSafety::PublicOnly,
+        ));
+    }
+    Err(EGraphVerifyError::InvalidConstantFold {
+        step: step_idx,
+        lhs,
+        rhs,
+    })
 }
 
 fn collect_ac_leaves(

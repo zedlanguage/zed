@@ -214,7 +214,10 @@ fn check_unique_pvec_node(c: &RtContext, node: Word, slot: usize) -> Result<(), 
     )]
     // SAFETY: `node` passed `c.heap.header` above as a live heap object in `c.heap`.
     let is_atomic = unsafe { c.heap.is_atomic_rc(node) };
-    if hdr.tag != ObjTag::PVecNode || hdr.refcount != 1 || is_atomic != Ok(false) {
+    if hdr.tag != ObjTag::PVecNode
+        || hdr.refcount.load(std::sync::atomic::Ordering::Relaxed) != 1
+        || is_atomic != Ok(false)
+    {
         return Err(HoleErr::TypeMismatch);
     }
     if slot >= hdr.len as usize {
@@ -363,7 +366,15 @@ mod tests {
         );
         assert!(call_write(&mut ctx, &atoms, ap, Word::int(0), Word::int(5)).is_unit());
         dec_test_word(&mut ctx, ap);
+        assert_eq!(ctx.heap.live_objects(), 0);
+        Ok(())
+    }
 
+    #[test]
+    fn write_hole_slot_pvec_radix32_and_shared_reject() -> Result<(), &'static str> {
+        let mut interner = zed_intern::Interner::new();
+        let atoms = AtomTable::from_interner(&mut interner);
+        let mut ctx = RtContext::default();
         // Deep 70-element radix-32 PVecRoot (`shift == 5`): internal node, tail, OOB, and shared node.
         let pv = alloc_test_cell(&mut ctx, true, &vec![Word::unit(); 70]).ok_or("alloc pvec")?;
         assert_eq!(

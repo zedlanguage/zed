@@ -10,6 +10,7 @@ use zed_ds::{DiGraphBuilder, NodeId, tarjan_scc};
 
 use super::poly::{NewtonConfig, NewtonError, NewtonReport, PolySystem, PolyVar};
 use super::semiring::{IdempotentSemiring, SelectiveSuperiorSemiring};
+use super::tropical_exact::{solve_kleene_naive_tropical_i128, solve_newton_tropical_i128};
 
 /// Computes the exact Kleene star closure `A* = I ⊕ A ⊕ A^2 ⊕ ...` of a flat
 /// row-major `dim × dim` matrix over any closed [`IdempotentSemiring`] in
@@ -94,6 +95,9 @@ pub fn solve_newton<S: IdempotentSemiring>(
 
     let (graph, has_self_loop) = build_dep_graph(sys);
     let scc = tarjan_scc(&graph);
+    if S::from_tropical_signed_i128(None).is_some() {
+        return solve_newton_tropical_i128(sys, &scc.components, &has_self_loop, config);
+    }
 
     let mut values = vec![S::zero(); n];
     let mut global_to_local = vec![u32::MAX; n];
@@ -194,7 +198,6 @@ fn solve_newton_scc<S: IdempotentSemiring>(
         sys.eval_jacobian_block(comp_vars, global_to_local, values, &mut jac);
         kleene_star_matrix_valid(&mut jac, c);
 
-        let mut changed = false;
         for i in 0..c {
             let mut acc = values[comp_vars[i]].clone();
             let row_off = i * c;
@@ -205,16 +208,10 @@ fn solve_newton_scc<S: IdempotentSemiring>(
                 let prod = jac[row_off + j].mul(&f_vals[j]);
                 acc = acc.add(&prod);
             }
-            if acc != values[comp_vars[i]] {
-                changed = true;
-            }
             next_vals[i] = acc;
         }
         for (i, &u) in comp_vars.iter().enumerate() {
             values[u] = next_vals[i].clone();
-        }
-        if !changed {
-            return (rounds, true);
         }
     }
     let at_fixpoint = comp_vars
@@ -268,12 +265,13 @@ impl IndexedMinHeap {
     }
 
     fn pop<S: SelectiveSuperiorSemiring>(&mut self, best: &[S]) -> Option<usize> {
-        let top = *self.heap.first()?;
-        self.pos[top] = usize::MAX;
         let last = self.heap.pop()?;
         if self.heap.is_empty() {
-            return Some(top);
+            self.pos[last] = usize::MAX;
+            return Some(last);
         }
+        let top = self.heap[0];
+        self.pos[top] = usize::MAX;
         let len = self.heap.len();
         let mut idx = 0;
         loop {
@@ -311,23 +309,20 @@ struct SelectiveWaiters {
 }
 
 fn for_each_unique_var(vars: &[PolyVar], scratch: &mut Vec<usize>, mut f: impl FnMut(usize)) {
-    match vars {
-        [] => {}
-        [a] => f(a.0 as usize),
-        [a, b] => {
-            f(a.0 as usize);
-            if b != a {
-                f(b.0 as usize);
-            }
+    if vars.len() == 1 {
+        f(vars[0].0 as usize);
+    } else if vars.len() == 2 {
+        f(vars[0].0 as usize);
+        if vars[1] != vars[0] {
+            f(vars[1].0 as usize);
         }
-        _ => {
-            scratch.clear();
-            scratch.extend(vars.iter().map(|v| v.0 as usize));
-            scratch.sort_unstable();
-            scratch.dedup();
-            for &v in scratch.iter() {
-                f(v);
-            }
+    } else {
+        scratch.clear();
+        scratch.extend(vars.iter().map(|v| v.0 as usize));
+        scratch.sort_unstable();
+        scratch.dedup();
+        for &v in scratch.iter() {
+            f(v);
         }
     }
 }
@@ -440,6 +435,9 @@ pub fn solve_kleene_naive<S: IdempotentSemiring>(
     }
     sys.validate()?;
     let n = sys.num_vars();
+    if S::from_tropical_signed_i128(None).is_some() {
+        return Ok(solve_kleene_naive_tropical_i128(sys, max_rounds));
+    }
     let mut values = vec![S::zero(); n];
     let mut rounds = 0usize;
     while rounds < max_rounds {

@@ -477,7 +477,8 @@ fn schedule_callable_hash(
     // Match `walk_aux::step_bind_param`: each param's type and default resolve
     // BEFORE introducing that param's own alpha slot.
     for p in params.iter().rev() {
-        let public_name = public_interface && (!p.positional || params.len() == 1);
+        let public_name = (!p.positional && (public_interface || params.len() >= 2))
+            || (public_interface && params.len() == 1);
         work.push(HashWork::BindParam {
             name: p.name,
             public_name,

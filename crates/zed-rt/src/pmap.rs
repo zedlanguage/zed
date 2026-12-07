@@ -49,7 +49,7 @@ impl RtHeap {
         owned_root: Word,
     ) -> Result<Word, RtError> {
         let ptr = match self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag,
             aux: 0,
             flags: 0,
@@ -106,7 +106,7 @@ impl RtHeap {
         let (ls, lh) = self.pmap_node_meta(left);
         let (rs, rh) = self.pmap_node_meta(right);
         let ptr = match self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::PMapNode,
             aux: 0,
             flags: 0,

@@ -104,7 +104,7 @@ impl RtHeap {
         let nodes = 1 + ln + rn;
         let elems = le + chunk.len + re;
         let ptr = match self.alloc_raw(RcHeader {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::Tuple,
             aux: 0,
             flags: 0,

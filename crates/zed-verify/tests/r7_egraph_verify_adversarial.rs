@@ -474,27 +474,28 @@ fn adversarial_replay_congruence_chain_secret_and_wipe_attacks() -> TestRes {
             CertNode::AcMulti(CertAcOp::Add, vec![t(0), t(1)]),
             CertNode::Binary(CertBinOp::Sub, t(2), t(0)),
             CertNode::Binary(CertBinOp::Sub, t(0), t(0)),
+            CertNode::Var(1),
             CertNode::CtSelect {
-                cond: t(0),
+                cond: t(5),
                 then_val: t(3),
                 else_val: t(0),
             },
             CertNode::CtSelect {
-                cond: t(0),
+                cond: t(5),
                 then_val: t(4),
                 else_val: t(0),
             },
             CertNode::Op {
                 tag: 5,
-                args: vec![t(5)],
+                args: vec![t(6)],
             },
             CertNode::Op {
                 tag: 5,
-                args: vec![t(6)],
+                args: vec![t(7)],
             },
         ],
-        t(7),
         t(8),
+        t(9),
         vec![
             CertStep {
                 lhs: t(2),
@@ -513,15 +514,15 @@ fn adversarial_replay_congruence_chain_secret_and_wipe_attacks() -> TestRes {
                 },
             },
             CertStep {
-                lhs: t(5),
-                rhs: t(6),
+                lhs: t(6),
+                rhs: t(7),
                 justification: CertJustification::Congruence {
                     child_proofs: vec![SELF_EQUAL_STEP, 1, SELF_EQUAL_STEP],
                 },
             },
             CertStep {
-                lhs: t(7),
-                rhs: t(8),
+                lhs: t(8),
+                rhs: t(9),
                 justification: CertJustification::Congruence {
                     child_proofs: vec![2],
                 },

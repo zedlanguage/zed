@@ -7,6 +7,100 @@ use std::fmt;
 use zed_ds::Id;
 use zed_num::{CanonF32, CanonF64, Int, Rat};
 
+/// Carrier sort attached to every node and variable in an [`super::EGraphCert`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum CertSort {
+    /// Exact unbounded integer carrier.
+    Int = 1,
+    /// Exact canonical rational carrier.
+    Rat = 2,
+    /// IEEE 754 `f64` carrier.
+    F64 = 3,
+    /// IEEE 754 `f32` carrier.
+    F32 = 4,
+    /// Boolean carrier.
+    Bool = 5,
+    /// Unconstrained or custom-operator carrier (compatible with one concrete sort).
+    Opaque = 6,
+}
+
+impl CertSort {
+    /// Decodes a canonical tag byte into [`CertSort`].
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::Int),
+            2 => Some(Self::Rat),
+            3 => Some(Self::F64),
+            4 => Some(Self::F32),
+            5 => Some(Self::Bool),
+            6 => Some(Self::Opaque),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` iff this sort is an IEEE floating-point carrier (`F64` or `F32`).
+    #[must_use]
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F64 | Self::F32)
+    }
+
+    /// Returns `true` iff this sort is a numeric carrier (`Int`, `Rat`, `F64`, `F32`).
+    #[must_use]
+    pub const fn is_numeric(self) -> bool {
+        matches!(self, Self::Int | Self::Rat | Self::F64 | Self::F32)
+    }
+}
+
+/// Static fault/trap totality classification for a [`CertNode`] term.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum TotalityFact {
+    /// Guaranteed total (cannot produce a runtime failure atom such as `#divByZero`).
+    Total = 0,
+    /// May produce a failure atom; cannot be silently discarded by annihilating laws.
+    MayFault = 1,
+}
+
+impl TotalityFact {
+    /// Monotone join of two totality facts (`MayFault` dominates `Total`).
+    #[must_use]
+    pub const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Total, Self::Total) => Self::Total,
+            _ => Self::MayFault,
+        }
+    }
+}
+
+/// Monotone `@cryptosafe` secret-taint lattice value for a term or e-class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum SecretTaint {
+    /// Public data (eligible for `PublicOnly` rewrites).
+    Public = 0,
+    /// Secret-tainted data (restricted to `SecretSafe` DIT-preserving rewrites).
+    Secret = 1,
+}
+
+impl SecretTaint {
+    /// Monotone join of two secret-taint facts (`Secret` dominates `Public`).
+    #[must_use]
+    pub const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Public, Self::Public) => Self::Public,
+            _ => Self::Secret,
+        }
+    }
+
+    /// Returns `true` iff this taint is [`Self::Secret`].
+    #[must_use]
+    pub const fn is_secret(self) -> bool {
+        matches!(self, Self::Secret)
+    }
+}
+
 /// Compact `Copy` handle into [`super::EGraphCert::terms`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CertTermId(pub u32);

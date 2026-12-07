@@ -6,7 +6,7 @@
 use zed_hash::FastHashMap;
 use zed_zir::{
     ConstVal, ForkMode, FuncId, NodeId, NodeKind, PortOp, PrimOp, RegionId, ValueOrigin,
-    WorkQuantum, ZirModule,
+    WorkQuantum, ZirModule, ZirType,
 };
 
 use super::{ForkPlanConfig, quantum::classify_fork_mode};
@@ -202,17 +202,7 @@ fn check_spec_node(
             stack.push(AuditFrame::EnterFunc(fid));
             Ok(())
         }
-        NodeKind::Prim(PrimOp::Div | PrimOp::Mod) => {
-            let safe = module
-                .node_inputs(nid)
-                .and_then(|ins| ins.get(1).copied())
-                .is_some_and(|v| value_statically_nonzero(module, v));
-            if !safe {
-                return Err(SpecArmReject::GuardDependentTrapHazard);
-            }
-            Ok(())
-        }
-        NodeKind::Prim(PrimOp::ArrayGet) => Err(SpecArmReject::GuardDependentTrapHazard),
+        NodeKind::Prim(op) => check_spec_prim(module, nid, op),
         NodeKind::Gamma { branches }
         | NodeKind::ParBool { branches, .. }
         | NodeKind::ParFork { branches, .. }
@@ -242,10 +232,153 @@ fn check_spec_node(
             stack.push(AuditFrame::Region(body));
             Ok(())
         }
-        NodeKind::Const(_) | NodeKind::Prim(_) | NodeKind::LoadParam { .. } | NodeKind::Return => {
-            Ok(())
-        }
+        NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return => Ok(()),
     }
+}
+
+const fn is_pure_total_spec_prim(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::Add
+            | PrimOp::Sub
+            | PrimOp::Mul
+            | PrimOp::Neg
+            | PrimOp::Abs
+            | PrimOp::Eq
+            | PrimOp::Ne
+            | PrimOp::Lt
+            | PrimOp::Le
+            | PrimOp::Gt
+            | PrimOp::Ge
+            | PrimOp::And
+            | PrimOp::Or
+            | PrimOp::Not
+            | PrimOp::Xor
+            | PrimOp::BitAnd
+            | PrimOp::BitOr
+            | PrimOp::BitXor
+            | PrimOp::BitNot
+            | PrimOp::TupleMake
+            | PrimOp::ArrayMake
+            | PrimOp::ArrayLen
+            | PrimOp::ArrayPush
+            | PrimOp::ArrayConcat
+            | PrimOp::AtomWrap(_)
+            | PrimOp::AtomIs(_)
+            | PrimOp::IsAnyAtom
+            | PrimOp::RecordMake
+            | PrimOp::MapMake
+            | PrimOp::MapSet
+            | PrimOp::MapRemove
+            | PrimOp::MapLen
+            | PrimOp::MapContains
+            | PrimOp::MapKeys
+            | PrimOp::MapValues
+            | PrimOp::MapImage
+            | PrimOp::SetMake
+            | PrimOp::SetInsert
+            | PrimOp::SetRemove
+            | PrimOp::SetContains
+            | PrimOp::SetLen
+            | PrimOp::SetUnion
+            | PrimOp::SetInter
+            | PrimOp::SetDiff
+            | PrimOp::BytesMake
+            | PrimOp::BytesLen
+            | PrimOp::BytesConcat
+            | PrimOp::RangeMake { .. }
+            | PrimOp::RangeMakeOpen
+            | PrimOp::RangeLen
+            | PrimOp::RangeContains
+            | PrimOp::SeqMake
+            | PrimOp::SeqConcat
+            | PrimOp::SeqOrderedValues
+    )
+}
+
+const fn is_impure_or_callback_spec_prim(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::BoxAllocZeroed
+            | PrimOp::WriteHoleSlot
+            | PrimOp::Reindex
+            | PrimOp::Group
+            | PrimOp::Discard
+            | PrimOp::SeqSliceByKey
+            | PrimOp::SeqSort
+            | PrimOp::SeqChunkBy
+            | PrimOp::PrefixScan
+            | PrimOp::Join3
+    )
+}
+
+/// Fail-closed allowlist of pure, total, non-mutating, non-callback [`PrimOp`]s
+/// permitted inside `JoinMode::SpeculativeSelect` arms (`design/05-05 §3.5(3)`).
+fn check_spec_prim(module: &ZirModule, nid: NodeId, op: PrimOp) -> Result<(), SpecArmReject> {
+    if is_pure_total_spec_prim(op) {
+        return Ok(());
+    }
+    if is_impure_or_callback_spec_prim(op) {
+        return Err(SpecArmReject::ImpureOrUnbounded);
+    }
+    match op {
+        PrimOp::Div => {
+            let safe = module
+                .node_inputs(nid)
+                .and_then(|ins| ins.get(1).copied())
+                .is_some_and(|v| value_statically_nonzero(module, v));
+            safe.then_some(())
+                .ok_or(SpecArmReject::GuardDependentTrapHazard)
+        }
+        PrimOp::Mod => {
+            let safe = module
+                .node_inputs(nid)
+                .and_then(|ins| ins.get(1).copied())
+                .is_some_and(|v| value_statically_positive(module, v));
+            safe.then_some(())
+                .ok_or(SpecArmReject::GuardDependentTrapHazard)
+        }
+        PrimOp::TupleGet(idx) => {
+            let safe = module
+                .node_inputs(nid)
+                .and_then(|ins| ins.first().copied())
+                .and_then(|v| module.edge_fact(v))
+                .is_some_and(|f| matches!(&f.ty, ZirType::Tuple(es) if (idx as usize) < es.len()));
+            safe.then_some(())
+                .ok_or(SpecArmReject::GuardDependentTrapHazard)
+        }
+        PrimOp::RecordGet(field) | PrimOp::RecordWith(field) => {
+            let safe = module
+                .node_inputs(nid)
+                .and_then(|ins| ins.first().copied())
+                .and_then(|v| module.edge_fact(v))
+                .is_some_and(
+                    |f| matches!(&f.ty, ZirType::Record(fs) if fs.iter().any(|(k, _)| *k == field)),
+                );
+            safe.then_some(())
+                .ok_or(SpecArmReject::GuardDependentTrapHazard)
+        }
+        _ => Err(SpecArmReject::GuardDependentTrapHazard),
+    }
+}
+
+fn value_statically_positive(module: &ZirModule, vid: zed_zir::ValueId) -> bool {
+    if let Some(fact) = module.edge_fact(vid)
+        && let Some(dom) = &fact.domain
+        && let Some(iv) = &dom.interval
+        && iv.lo.as_ref().is_some_and(|l| l.is_positive())
+    {
+        return true;
+    }
+    if let Some(def) = module.values.get(vid)
+        && let ValueOrigin::NodeOutput { node, .. } = def.origin
+        && let Some(n) = module.nodes.get(node)
+        && let NodeKind::Const(cid) = n.kind
+        && let Some(ConstVal::Int(i)) = module.const_val(cid)
+    {
+        return i.is_positive();
+    }
+    false
 }
 
 fn value_statically_nonzero(module: &ZirModule, vid: zed_zir::ValueId) -> bool {

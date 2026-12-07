@@ -11,7 +11,7 @@ use crate::grants::DirectCapabilityUse;
 use crate::grants_caps::{
     are_all_user_defs, builtin_call_capability, check_push_target_cap, collect_annot_caps,
     decl_display_name, facet_port_capability, is_shadowed_by_user, port_member_capability,
-    receiver_is_ambient_port, record_resolution_callees, unwrap_decl_annots,
+    receiver_is_ambient_port, record_resolution_callees, record_with_facet_cap, unwrap_decl_annots,
 };
 use crate::lookup::{ResolvedWorkspace, UnitResolution};
 use crate::model::DefId;
@@ -250,6 +250,9 @@ fn step_scan_expr(
             maybe_record_builtin_cap(*sym, shadowed_by_user, span, ctx.interner, caps);
         }
         Expr::Call { callee: base, args } | Expr::WithFacet { base, args, .. } => {
+            if let Expr::WithFacet { facet, .. } = expr {
+                record_with_facet_cap(ctx.arena, *facet, args, span, ctx.interner, caps);
+            }
             scan_call_args(ctx, id, args, caps, callees, work);
             work.push(ScanWork::Expr(*base));
         }

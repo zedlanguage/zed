@@ -109,6 +109,11 @@ pub(crate) fn compute_local_helper_hashes(
     resolved
 }
 
+/// Maximum SCC size using full rename-invariant 1-WL + rooted traversal.
+/// Above this threshold (`RUST_STANDARDS.md §4`), SCC members receive fixed
+/// canonical slots sorted by identifier name so hashing remains `O(n log n)`.
+const MAX_CANON_SCC: usize = 16;
+
 fn hash_local_scc(comp: &[NodeId], ctx: &SccHashCtx<'_>, resolved: &mut BTreeMap<SymId, Digest>) {
     if comp.len() == 1 {
         let u = comp[0].index();
@@ -123,6 +128,23 @@ fn hash_local_scc(comp: &[NodeId], ctx: &SccHashCtx<'_>, resolved: &mut BTreeMap
         };
         let digest = hash_local_decl_group(ctx.arena, &ctx.local_decls[u], ctx.interner, &env);
         resolved.insert(sym, digest);
+        return;
+    }
+
+    if comp.len() > MAX_CANON_SCC {
+        let mut by_name: Vec<(&str, SymId)> = comp
+            .iter()
+            .map(|&n| {
+                let sym = ctx.local_syms[n.index()];
+                (ctx.interner.resolve_or_empty(sym), sym)
+            })
+            .collect();
+        by_name.sort_unstable();
+        let mut slots = BTreeMap::new();
+        for (rank, &(_, sym)) in by_name.iter().enumerate() {
+            slots.insert(sym, u32::try_from(rank).unwrap_or(u32::MAX));
+        }
+        finalize_unique_scc(comp, &slots, ctx, resolved);
         return;
     }
 

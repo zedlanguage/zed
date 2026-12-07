@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::{DenseMap, Id};
+use zed_ds::{BitSet, DenseMap, Id};
 
 use crate::ddg_rank::VersionRank;
 use crate::error::ZirError;
@@ -263,13 +263,31 @@ pub(crate) fn check_dag_schedule_arity(
     validate_dag_schedule_plan(module, schedule_idx as usize, plan, ch_ids, outer_len)
 }
 
-/// Validates all attached [`ParForkPlan`] and [`DagSchedulePlan`] entries in `module`.
+/// Validates all attached [`ParForkPlan`] and [`DagSchedulePlan`] entries in `module`,
+/// enforcing 1-to-1 completeness between `NodeKind::ParFork` nodes and `par_fork_plans`.
 pub(crate) fn check_par_fork_and_dag_plans(
     module: &ZirModule,
     rank_by_val: &DenseMap<ValueId, VersionRank>,
 ) -> Result<(), ZirError> {
+    let mut plan_seen = BitSet::with_capacity(module.nodes.len());
     for (index, plan) in module.par_fork_plans.iter().enumerate() {
         validate_par_fork_plan(module, index, plan)?;
+        if !plan_seen.insert(plan.node.index()) {
+            return Err(plan_err(
+                "par_fork_plan",
+                index,
+                "duplicate ParForkPlan for same ParFork node",
+            ));
+        }
+    }
+    for (nid, node) in module.nodes.iter_enumerated() {
+        if matches!(node.kind, NodeKind::ParFork { .. }) && !plan_seen.contains(nid.index()) {
+            return Err(plan_err(
+                "par_fork_plan",
+                nid.index(),
+                "ParFork node missing attached ParForkPlan",
+            ));
+        }
     }
     for (index, plan) in module.dag_schedules.iter().enumerate() {
         let Some(node) = module.nodes.get(plan.node) else {

@@ -191,6 +191,11 @@ fn write_cert_body(w: &mut Writer, cert: &EGraphCert) {
             write_trace_witness(w, tw);
         }
     }
+    w.count(cert.var_sorts.len());
+    for &(v, sort) in &cert.var_sorts {
+        w.u32v(v);
+        w.tag(sort as u8);
+    }
 }
 
 fn write_node(w: &mut Writer, node: &CertNode) {

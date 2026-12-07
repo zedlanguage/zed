@@ -102,6 +102,28 @@ fn iadd_isub_imul(
     b.ins().imul(sa, sb)
 }
 
+/// Overflow-free exact floor `(x + y) / 2` in signed 64-bit two's complement
+/// (`(x & y) + ((x ^ y) >> 1)`, Hacker's Delight 2-5).
+fn emit_half_sum_i64(b: &mut FunctionBuilder<'_>, x: Value, y: Value) -> Value {
+    let both = b.ins().band(x, y);
+    let diff = b.ins().bxor(x, y);
+    let half_diff = b.ins().sshr_imm_s(diff, 1);
+    b.ins().iadd(both, half_diff)
+}
+
+/// Overflow-free exact floor `(x - y) / 2` in signed 64-bit two's complement
+/// (`((x >> 1) - (y >> 1)) + (((x & 1) - (y & 1)) >> 1)`).
+fn emit_half_diff_i64(b: &mut FunctionBuilder<'_>, x: Value, y: Value) -> Value {
+    let qx = b.ins().sshr_imm_s(x, 1);
+    let qy = b.ins().sshr_imm_s(y, 1);
+    let qdiff = b.ins().isub(qx, qy);
+    let rx = b.ins().band_imm_s(x, 1);
+    let ry = b.ins().band_imm_s(y, 1);
+    let rdiff = b.ins().isub(rx, ry);
+    let rcorr = b.ins().sshr_imm_s(rdiff, 1);
+    b.ins().iadd(qdiff, rcorr)
+}
+
 fn emit_de_groote_quat_i64_body(b: &mut FunctionBuilder<'_>, pa: Value, pb: Value, po: Value) {
     let a0 = load_elem(b, types::I64, pa, 0);
     let a1 = load_elem(b, types::I64, pa, 8);
@@ -112,7 +134,7 @@ fn emit_de_groote_quat_i64_body(b: &mut FunctionBuilder<'_>, pa: Value, pb: Valu
     let b2 = load_elem(b, types::I64, pb, 16);
     let b3 = load_elem(b, types::I64, pb, 24);
 
-    // 8 multiplications + exact >> 1 (matching DeGrooteQuat8Mul BilinearCert, D = 2).
+    // 8 multiplications + overflow-free exact / 2 (matching DeGrooteQuat8Mul BilinearCert, D = 2).
     let m0 = iadd_imul(b, a0, a1, b0, b1);
     let m1 = isub_isub_imul(b, a3, a2, b2, b3);
     let m2 = isub_iadd_imul(b, a0, a1, b2, b3);
@@ -122,14 +144,10 @@ fn emit_de_groote_quat_i64_body(b: &mut FunctionBuilder<'_>, pa: Value, pb: Valu
     let m6 = iadd_isub_imul(b, a0, a2, b0, b3);
     let m7 = isub_iadd_imul(b, a0, a2, b0, b3);
 
-    let s45 = b.ins().iadd(m4, m5);
-    let d45 = b.ins().isub(m4, m5);
-    let s67 = b.ins().iadd(m6, m7);
-    let d67 = b.ins().isub(m6, m7);
-    let ef_p = b.ins().sshr_imm_s(s45, 1);
-    let ef_m = b.ins().sshr_imm_s(d45, 1);
-    let gh_p = b.ins().sshr_imm_s(s67, 1);
-    let gh_m = b.ins().sshr_imm_s(d67, 1);
+    let ef_p = emit_half_sum_i64(b, m4, m5);
+    let ef_m = emit_half_diff_i64(b, m4, m5);
+    let gh_p = emit_half_sum_i64(b, m6, m7);
+    let gh_m = emit_half_diff_i64(b, m6, m7);
 
     let t0 = b.ins().isub(m1, ef_p);
     let c0 = b.ins().iadd(t0, gh_p);

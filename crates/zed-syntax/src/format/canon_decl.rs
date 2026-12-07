@@ -6,12 +6,12 @@
 use zed_intern::SymId;
 
 use crate::ast::{
-    BindTarget, Decl, DeclId, Expr, ExprId, ImportKind, PushTarget, Stmt, StmtId, StructField,
-    TestCase, TypeId, TypeParamDecl,
+    Annot, BindTarget, Decl, DeclId, Expr, ExprId, ImportKind, PushTarget, Stmt, StmtId,
+    StructField, TestCase, TypeId, TypeParamDecl,
 };
 
 use super::canon::{BuildTask, CanonFmt};
-use super::prec::starts_with_block_of;
+use super::prec::{annot_decl_expr_needs_parens, starts_with_block_of};
 use super::{PREC_ELSE, PREC_LAMBDA, PREC_OR, TPREC_BOUNDS};
 
 impl CanonFmt<'_> {
@@ -84,17 +84,7 @@ impl CanonFmt<'_> {
             Decl::Annotated {
                 annots,
                 decl: inner,
-            } => {
-                for (idx, a) in annots.iter().enumerate() {
-                    self.push_drain_leading(a.span.start.0, false, None, false);
-                    self.push_annot(id, u32::try_from(idx).unwrap_or(u32::MAX), a);
-                    self.push_hard_line();
-                }
-                if let Some(inner_sp) = self.arena.decl_span(*inner) {
-                    self.push_drain_leading(inner_sp.start.0, false, None, false);
-                }
-                self.push_decl(*inner);
-            }
+            } => self.expand_annotated_decl(id, annots, *inner),
             Decl::UnitAnnot(a) => {
                 self.push_annot(id, 0, a);
                 self.push_char(';');
@@ -110,6 +100,24 @@ impl CanonFmt<'_> {
             }
             Decl::Expr(e) => self.push_expr_stmt(*e),
             Decl::Error => self.push_static("/* error */"),
+        }
+    }
+
+    fn expand_annotated_decl(&mut self, id: DeclId, annots: &[Annot], inner: DeclId) {
+        for (idx, a) in annots.iter().enumerate() {
+            self.push_drain_leading(a.span.start.0, false, None, false);
+            self.push_annot(id, u32::try_from(idx).unwrap_or(u32::MAX), a);
+            self.push_hard_line();
+        }
+        if let Some(inner_sp) = self.arena.decl_span(inner) {
+            self.push_drain_leading(inner_sp.start.0, false, None, false);
+        }
+        if let Some(expr) = annot_decl_expr_needs_parens(self.arena, annots, inner) {
+            self.push_char('(');
+            self.push_expr(expr, PREC_LAMBDA, false);
+            self.push_static(");");
+        } else {
+            self.push_decl(inner);
         }
     }
 

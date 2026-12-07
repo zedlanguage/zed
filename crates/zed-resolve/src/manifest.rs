@@ -29,7 +29,33 @@ pub const MANIFEST_KEYS: &[&str] = &[
     "version",
 ];
 
+/// Structured error returned when parsing a [`Capability`] token fails.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum CapabilityParseError {
+    /// Capability token was empty or whitespace-only.
+    #[error("empty capability token")]
+    Empty,
+    /// Parameterized capability (`foreign(...)`, `store(...)`, `port(...)`) had an invalid argument.
+    #[error("invalid `{kind}(...)` argument `{arg}`")]
+    InvalidArg {
+        /// Capability kind (`"foreign"`, `"store"`, or `"port"`).
+        kind: &'static str,
+        /// Rejected argument text.
+        arg: String,
+    },
+    /// Token did not match a valid Zed identifier or parameterized capability form.
+    #[error(
+        "invalid capability `{0}`; expected `stdio`, `fs`, `clock`, or `foreign(lib)` / `store(backend)` / `port(Kind)`"
+    )]
+    Invalid(String),
+}
+
 /// Explicit capability granted to a unit or package in `zed.manifest`.
+///
+/// Legacy short names (`clock`, `rand`, `proc`, `net`, `fs`) are accepted in
+/// manifests and treated as equivalent to their canonical specification port
+/// forms (`port(Clock)`, `port(Random)`, `port(Process)`, `port(Socket)`,
+/// `port(Files)`) via [`Capability::canonical`] during grant authorization.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Capability {
     /// Named host/runtime capability (`stdio`, `fs`, `clock`, `net`, `env`, `rand`, `proc`).
@@ -44,10 +70,10 @@ pub enum Capability {
 
 impl Capability {
     /// Parses a single capability token from a `grants` manifest entry.
-    pub fn parse(raw: &str) -> Result<Self, String> {
+    pub fn parse(raw: &str) -> Result<Self, CapabilityParseError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err("empty capability token".to_owned());
+            return Err(CapabilityParseError::Empty);
         }
         if let Some(arg) = strip_call_arg(trimmed, "foreign") {
             validate_cap_arg("foreign", arg)?;
@@ -64,9 +90,24 @@ impl Capability {
         if is_valid_zed_name(trimmed) {
             return Ok(Self::Named(trimmed.to_owned()));
         }
-        Err(format!(
-            "invalid capability `{trimmed}`; expected `stdio`, `fs`, `clock`, or `foreign(lib)` / `store(backend)` / `port(Kind)`"
-        ))
+        Err(CapabilityParseError::Invalid(trimmed.to_owned()))
+    }
+
+    /// Maps legacy short capability aliases (`clock`, `rand`, `proc`, `net`, `fs`)
+    /// to their canonical specification [`Capability::Port`] forms for grant matching.
+    #[must_use]
+    pub fn canonical(&self) -> Self {
+        match self {
+            Self::Named(name) => match name.as_str() {
+                "clock" => Self::Port("Clock".to_owned()),
+                "rand" => Self::Port("Random".to_owned()),
+                "proc" => Self::Port("Process".to_owned()),
+                "net" => Self::Port("Socket".to_owned()),
+                "fs" => Self::Port("Files".to_owned()),
+                _ => self.clone(),
+            },
+            _ => self.clone(),
+        }
     }
 }
 
@@ -387,10 +428,13 @@ fn strip_call_arg<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
-fn validate_cap_arg(kind: &str, arg: &str) -> Result<(), String> {
+fn validate_cap_arg(kind: &'static str, arg: &str) -> Result<(), CapabilityParseError> {
     if is_valid_zed_name(arg) {
         Ok(())
     } else {
-        Err(format!("invalid `{kind}(...)` argument `{arg}`"))
+        Err(CapabilityParseError::InvalidArg {
+            kind,
+            arg: arg.to_owned(),
+        })
     }
 }

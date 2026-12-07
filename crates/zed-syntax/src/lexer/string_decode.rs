@@ -313,18 +313,19 @@ pub(crate) fn decode_escapes(inner: &str) -> Option<String> {
 fn decode_unicode_escape(chars: &mut std::str::Chars<'_>, out: &mut String) {
     let saved = chars.clone();
     if chars.next() == Some('{') {
-        let mut hex = String::new();
-        let mut closed = false;
-        for c in chars.by_ref() {
-            if c == '}' {
-                closed = true;
+        let mut code = 0u32;
+        let mut digits = 0u8;
+        while digits < 6 {
+            let mut look = chars.clone();
+            let Some(d) = look.next().and_then(|c| c.to_digit(16)) else {
                 break;
-            }
-            hex.push(c);
+            };
+            code = code * 16 + d;
+            digits += 1;
+            *chars = look;
         }
-        if closed
-            && (1..=6).contains(&hex.len())
-            && let Ok(code) = u32::from_str_radix(&hex, 16)
+        if digits > 0
+            && chars.next() == Some('}')
             && let Some(decoded) = char::from_u32(code)
         {
             out.push(decoded);

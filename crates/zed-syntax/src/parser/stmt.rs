@@ -72,7 +72,7 @@ impl Parser<'_> {
     }
 
     fn parse_annotated_block_item(&mut self, start: zed_span::Span) -> BlockItem {
-        let (first, first_dirs) = self.parse_annot();
+        let (first, first_dirs) = self.parse_expr_annot(false, true);
         if self.eat(TokenKind::Semi).is_some() {
             let span = start.merge(self.prev_span());
             let id = self.arena.alloc_decl(Decl::UnitAnnot(first), span);
@@ -82,7 +82,7 @@ impl Parser<'_> {
         let mut annots = vec![first];
         let mut annot_dirs = vec![first_dirs];
         while matches!(self.peek(), TokenKind::Annot(_)) {
-            let (a, dirs) = self.parse_annot();
+            let (a, dirs) = self.parse_expr_annot(false, true);
             annots.push(a);
             annot_dirs.push(dirs);
         }
@@ -131,6 +131,9 @@ impl Parser<'_> {
         let wrapped = self
             .arena
             .alloc_expr(Expr::Annotated { annots, expr }, span);
+        for (idx, dirs) in annot_dirs.iter().enumerate() {
+            self.attach_annot_expr_sort_dirs(wrapped, u32::try_from(idx).unwrap_or(u32::MAX), dirs);
+        }
         if self.at(TokenKind::RBrace) || self.at_eof() {
             BlockItem::Tail(wrapped)
         } else {

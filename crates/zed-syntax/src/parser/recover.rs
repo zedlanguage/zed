@@ -9,19 +9,14 @@ impl Parser<'_> {
         start == 0 || matches!(self.source.as_bytes().get(start - 1), Some(b'\n' | b'\r'))
     }
 
-    fn advance_balanced_delim(&mut self, k: TokenKind, depth: &mut usize) -> bool {
-        match k {
-            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
-                if let Some(m) = self.find_matching_paren(self.pos) {
-                    self.pos = m + 1;
-                    return true;
-                }
-                *depth += 1;
-            }
-            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
-                *depth = depth.saturating_sub(1);
-            }
-            _ => {}
+    fn advance_balanced_delim(&mut self, k: TokenKind) -> bool {
+        if matches!(
+            k,
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace
+        ) && let Some(m) = self.find_matching_paren(self.pos)
+        {
+            self.pos = m + 1;
+            return true;
         }
         false
     }
@@ -30,34 +25,31 @@ impl Parser<'_> {
     /// boundary (`;` consumed, or before `}` / annotation / declaration keyword /
     /// column-1 top-level item token), jumping matched delimiter groups in `O(1)`.
     pub(crate) fn sync_to_decl(&mut self) {
-        let mut depth = 0usize;
         while !self.at_eof() {
             let k = self.peek();
-            if depth == 0 {
-                if k == TokenKind::Semi {
-                    self.bump();
-                    return;
-                }
-                if matches!(
-                    k,
-                    TokenKind::RBrace
-                        | TokenKind::Annot(_)
-                        | TokenKind::Kw(
-                            Keyword::Import | Keyword::Struct | Keyword::Type | Keyword::Local,
-                        )
-                ) {
-                    return;
-                }
-                if self.is_at_col1(self.current())
-                    && !matches!(
-                        k,
-                        TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
-                    )
-                {
-                    return;
-                }
+            if k == TokenKind::Semi {
+                self.bump();
+                return;
             }
-            if !self.advance_balanced_delim(k, &mut depth) {
+            if matches!(
+                k,
+                TokenKind::RBrace
+                    | TokenKind::Annot(_)
+                    | TokenKind::Kw(
+                        Keyword::Import | Keyword::Struct | Keyword::Type | Keyword::Local,
+                    )
+            ) {
+                return;
+            }
+            if self.is_at_col1(self.current())
+                && !matches!(
+                    k,
+                    TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
+                )
+            {
+                return;
+            }
+            if !self.advance_balanced_delim(k) {
                 self.bump();
             }
         }
@@ -66,25 +58,22 @@ impl Parser<'_> {
     /// Strict `O(1)`-per-skipped-token synchronization to the next statement
     /// boundary inside a block, jumping matched delimiter groups in `O(1)`.
     pub(crate) fn sync_to_stmt(&mut self) {
-        let mut depth = 0usize;
         while !self.at_eof() {
             let k = self.peek();
-            if depth == 0 {
-                if k == TokenKind::Semi {
-                    self.bump();
-                    return;
-                }
-                if matches!(
-                    k,
-                    TokenKind::RBrace
-                        | TokenKind::Kw(
-                            Keyword::Initial | Keyword::While | Keyword::Until | Keyword::Break
-                        )
-                ) {
-                    return;
-                }
+            if k == TokenKind::Semi {
+                self.bump();
+                return;
             }
-            if !self.advance_balanced_delim(k, &mut depth) {
+            if matches!(
+                k,
+                TokenKind::RBrace
+                    | TokenKind::Kw(
+                        Keyword::Initial | Keyword::While | Keyword::Until | Keyword::Break
+                    )
+            ) {
+                return;
+            }
+            if !self.advance_balanced_delim(k) {
                 self.bump();
             }
         }
@@ -97,22 +86,19 @@ impl Parser<'_> {
     /// the next item, or `false` when the closing delimiter, `}`, `;` (for non-brace
     /// lists), or EOF is reached without consuming it.
     pub(crate) fn sync_to_delim_item(&mut self, close: TokenKind) -> bool {
-        let mut depth = 0usize;
         while !self.at_eof() {
             let k = self.peek();
-            if depth == 0 {
-                if k == TokenKind::Comma {
-                    self.bump();
-                    return true;
-                }
-                if k == close || k == TokenKind::RBrace {
-                    return false;
-                }
-                if k == TokenKind::Semi && close != TokenKind::RBrace {
-                    return false;
-                }
+            if k == TokenKind::Comma {
+                self.bump();
+                return true;
             }
-            if !self.advance_balanced_delim(k, &mut depth) {
+            if k == close || k == TokenKind::RBrace {
+                return false;
+            }
+            if k == TokenKind::Semi && close != TokenKind::RBrace {
+                return false;
+            }
+            if !self.advance_balanced_delim(k) {
                 self.bump();
             }
         }

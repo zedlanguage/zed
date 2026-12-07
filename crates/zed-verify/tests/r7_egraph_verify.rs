@@ -330,7 +330,12 @@ fn all_twenty_builtin_rules_verify_forward_and_reverse() -> TestRes {
         assert_eq!(rep.grade, Grade::Proved);
         assert_eq!(rep.verified_steps, 1);
 
-        let rev = single_rule_cert(terms, rhs, lhs, rule_id, false, safety, flags);
+        let rev_flags = if rule_id == 16 {
+            flags.with_bits(CertLawFlags::DISTRIBUTIVE_BIT)
+        } else {
+            flags
+        };
+        let rev = single_rule_cert(terms, rhs, lhs, rule_id, false, safety, rev_flags);
         let rep_rev = verify_egraph_cert(&rev, &policy_all)?;
         assert_eq!(rep_rev.grade, Grade::Proved);
     }
@@ -339,7 +344,7 @@ fn all_twenty_builtin_rules_verify_forward_and_reverse() -> TestRes {
     let non_flt_on_flt = single_rule_cert(
         vec![
             CertNode::ConstF64(CanonF64::new(3.0)),
-            CertNode::ConstInt(Int::zero()),
+            CertNode::ConstF64(CanonF64::new(0.0)),
             CertNode::AcMulti(CertAcOp::Add, vec![t(0), t(1)]),
         ],
         2,

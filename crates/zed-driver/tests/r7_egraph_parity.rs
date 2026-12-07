@@ -461,13 +461,28 @@ fn cryptosafe_secret_and_strict_ieee_float_isolation_4way_parity() -> TestRes {
         ExtractConfig::default(),
     )?;
 
-    let prov: Vec<_> = before_mod
+    let after_src = "f(x: int) -> int = x;\nmain() -> int = f(42);\n";
+    let u_after = compile_source(
+        "egraph_trace_after.zed",
+        after_src,
+        CompileConfig::default(),
+    )?;
+    let after_mod = &u_after.elaborated().ok_or("missing after elab")?.module;
+    let after_trace = u_after
+        .pre_spec_trace_order_cert
+        .as_ref()
+        .ok_or("missing after trace_order_cert")?;
+    let prov: Vec<_> = after_mod
         .ddg_ranks
         .iter()
-        .map(|r| (r.value, r.value))
+        .filter_map(|ar| {
+            before_mod
+                .ddg_ranks
+                .iter()
+                .find(|br| br.version_rank == ar.version_rank)
+                .map(|br| (ar.value, br.value))
+        })
         .collect();
-    let after_mod = before_mod.clone();
-    let after_trace = before_trace.clone();
     assert_eq!(
         alpha_hash_module(before_mod, &u_tr.interner)?,
         before_trace.module_alpha_hash
@@ -475,8 +490,8 @@ fn cryptosafe_secret_and_strict_ieee_float_isolation_4way_parity() -> TestRes {
     let tctx = TraceOrderContext {
         before_module: before_mod,
         before_trace,
-        after_module: &after_mod,
-        after_trace: &after_trace,
+        after_module: after_mod,
+        after_trace,
         value_provenance: &prov,
         interner: &u_tr.interner,
     };
@@ -493,8 +508,8 @@ fn cryptosafe_secret_and_strict_ieee_float_isolation_4way_parity() -> TestRes {
         &policy,
         before_mod,
         before_trace,
-        &after_mod,
-        &after_trace,
+        after_mod,
+        after_trace,
         &u_tr.interner,
     )?;
     assert_eq!(tr_rep.grade, Grade::Proved);

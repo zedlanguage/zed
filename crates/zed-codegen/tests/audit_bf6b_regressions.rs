@@ -78,7 +78,13 @@ fn a6_02_owned_param_retain_rolls_back_when_later_arg_fails_validation() -> Test
         let mut rt = RtContext::default();
         let s = rt.heap.alloc_rope_str("owned-rollback-test")?;
         assert_eq!(rt.heap.live_objects(), 1);
-        assert_eq!(rt.heap.header(s)?.refcount, 1);
+        assert_eq!(
+            rt.heap
+                .header(s)?
+                .refcount
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
 
         // Out-of-domain int on arg 1 must fail validation AND roll back arg 0's retain.
         let err_dom = jit.call_func(fid, &mut rt, &[s, Word::int(99)]);
@@ -87,7 +93,10 @@ fn a6_02_owned_param_retain_rolls_back_when_later_arg_fails_validation() -> Test
             "expected domain validation Runtime error, got {err_dom:?}"
         );
         assert_eq!(
-            rt.heap.header(s)?.refcount,
+            rt.heap
+                .header(s)?
+                .refcount
+                .load(std::sync::atomic::Ordering::Relaxed),
             1,
             "retain on Owned pv[0] must roll back on arg 1 domain failure"
         );
@@ -99,7 +108,10 @@ fn a6_02_owned_param_retain_rolls_back_when_later_arg_fails_validation() -> Test
             "expected type validation Runtime error, got {err_ty:?}"
         );
         assert_eq!(
-            rt.heap.header(s)?.refcount,
+            rt.heap
+                .header(s)?
+                .refcount
+                .load(std::sync::atomic::Ordering::Relaxed),
             1,
             "retain on Owned pv[0] must roll back on arg 1 type failure"
         );

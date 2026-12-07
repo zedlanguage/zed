@@ -16,12 +16,13 @@ use zed_span::Span;
 use zed_syntax::ast::{AstArena, DeclId};
 
 use crate::grants_dp::{
-    DenierPair, check_fallback_caps, collect_mentioned_prefixes, pick_denier_for_pkg,
-    propagate_deniers_decl, reconstruct_dp_chain, unit_prefix_signature,
+    DenierHit, DenierPair, check_fallback_caps, hit_key, pick_denier_for_pkg,
+    propagate_deniers_decl,
 };
 use crate::grants_graph::{
-    ManifestGrantIndex, ReachedCallDag, bfs_reached_parents, build_decl_graph,
-    build_reached_call_dag, collect_entry_roots, reconstruct_chain,
+    CapGrantors, ManifestGrantIndex, ReachedCallDag, bfs_reached_parents, build_decl_graph,
+    build_reached_call_dag, collect_entry_roots, index_pkg_manifests, reconstruct_chain,
+    reconstruct_dp_chain,
 };
 use crate::lookup::ResolvedWorkspace;
 use crate::manifest::{Capability, PackageManifest};
@@ -106,7 +107,9 @@ pub(crate) struct GrantCheckCtx<'a> {
     pub(crate) policy: GrantPolicy,
     pub(crate) active_root: &'a PackageManifest,
     pub(crate) root_idx: ManifestGrantIndex<'a>,
-    pub(crate) dep_indices: Vec<Option<ManifestGrantIndex<'a>>>,
+    pub(crate) pkg_manifests: Vec<&'a PackageManifest>,
+    pub(crate) pkg_indices: Vec<ManifestGrantIndex<'a>>,
+    pub(crate) unit_pkg: Vec<Option<usize>>,
     pub(crate) all_manifest_units: Vec<bool>,
     pub(crate) unit_paths: Vec<String>,
     pub(crate) reached_parents: &'a DenseMap<DefId, Option<DefId>>,
@@ -141,23 +144,17 @@ pub fn check_package_grants(
 
     let empty_manifest = PackageManifest::default();
     let active_root = root_manifest.unwrap_or(&empty_manifest);
-    let dep_indices: Vec<Option<ManifestGrantIndex<'_>>> = inputs
-        .iter()
-        .map(|i| {
-            (i.is_dependency)
-                .then_some(i.own_manifest)
-                .flatten()
-                .map(ManifestGrantIndex::from_manifest)
-        })
-        .collect();
-    let all_manifest_units: Vec<bool> = dep_indices.iter().map(Option::is_some).collect();
+    let (pkg_manifests, pkg_indices, unit_pkg) = index_pkg_manifests(inputs);
+    let all_manifest_units: Vec<bool> = unit_pkg.iter().map(Option::is_some).collect();
     let unit_paths: Vec<String> = inputs.iter().map(|i| i.path.join(".")).collect();
 
     let ctx = GrantCheckCtx {
         policy,
         active_root,
         root_idx: ManifestGrantIndex::from_manifest(active_root),
-        dep_indices,
+        pkg_manifests,
+        pkg_indices,
+        unit_pkg,
         all_manifest_units,
         unit_paths,
         reached_parents: &reached_parents,
@@ -188,8 +185,6 @@ pub fn check_package_grants(
         .dedup_by(|a, b| a.unit == b.unit && a.span == b.span && a.capability == b.capability);
     violations
 }
-
-type PrefixSig<'a> = Vec<&'a [String]>;
 
 struct PendingDeclCap {
     def_id: DefId,
@@ -253,8 +248,8 @@ fn resolve_cap_targets_with_dp(
     global_anc: &[DenierPair],
     violations: &mut Vec<GrantViolation>,
 ) {
-    let mentioned = collect_mentioned_prefixes(ctx.inputs, &ctx.all_manifest_units, cap);
-    let mut buckets: BTreeMap<PrefixSig<'_>, Vec<&PendingDeclCap>> = BTreeMap::new();
+    let grantors = CapGrantors::from_pkg_manifests(&ctx.pkg_manifests, cap);
+    let mut buckets: BTreeMap<Vec<u32>, Vec<&PendingDeclCap>> = BTreeMap::new();
 
     for entry in targets {
         let Some(&ridx) = ctx.dag.def_to_idx.get(entry.def_id) else {
@@ -279,19 +274,85 @@ fn resolve_cap_targets_with_dp(
             continue;
         }
         buckets
-            .entry(unit_prefix_signature(inp.path, &mentioned))
+            .entry(grantors.allow_key(inp.path))
             .or_default()
             .push(entry);
     }
 
+    if buckets.len() > ctx.pkg_indices.len() {
+        let remaining: Vec<&PendingDeclCap> = buckets.into_values().flatten().collect();
+        resolve_cap_targets_per_pkg(ctx, cap, &remaining, violations);
+        return;
+    }
+
     for bucket_targets in buckets.into_values() {
-        let rep_path = ctx.inputs[bucket_targets[0].unit_idx].path;
-        let unit_denies: Vec<bool> = (0..ctx.inputs.len())
-            .map(|u| ctx.all_manifest_units[u] && !dep_allows(ctx, u, rep_path, cap))
-            .collect();
-        if !unit_denies.iter().any(|&d| d) {
+        resolve_cap_bucket(ctx, cap, &bucket_targets, violations);
+    }
+}
+
+fn resolve_cap_bucket(
+    ctx: &GrantCheckCtx<'_>,
+    cap: &Capability,
+    bucket_targets: &[&PendingDeclCap],
+    violations: &mut Vec<GrantViolation>,
+) {
+    let rep_path = ctx.inputs[bucket_targets[0].unit_idx].path;
+    let pkg_denies: Vec<bool> = ctx
+        .pkg_indices
+        .iter()
+        .map(|idx| !idx.allows(rep_path, cap))
+        .collect();
+    if !pkg_denies.iter().any(|&d| d) {
+        return;
+    }
+    let unit_denies: Vec<bool> = ctx
+        .unit_pkg
+        .iter()
+        .map(|p| p.is_some_and(|slot| pkg_denies[slot]))
+        .collect();
+    let state = propagate_deniers_decl(
+        ctx.dag,
+        &unit_denies,
+        ctx.decl_nodes,
+        ctx.inputs,
+        &ctx.unit_paths,
+    );
+    for &entry in bucket_targets {
+        if let Some(&ridx) = ctx.dag.def_to_idx.get(entry.def_id)
+            && let Some(hit) = pick_denier_for_pkg(
+                &state[ridx as usize],
+                ctx.inputs[entry.unit_idx].package_id,
+                ctx.inputs,
+            )
+        {
+            emit_dp_violation(
+                ctx,
+                entry.def_id,
+                cap,
+                &entry.spans,
+                hit.unit_idx,
+                &state,
+                violations,
+            );
+        }
+    }
+}
+
+fn resolve_cap_targets_per_pkg(
+    ctx: &GrantCheckCtx<'_>,
+    cap: &Capability,
+    targets: &[&PendingDeclCap],
+    violations: &mut Vec<GrantViolation>,
+) {
+    let mut best_witness: Vec<Option<(DenierHit, Vec<String>)>> = vec![None; targets.len()];
+    for (p_slot, idx) in ctx.pkg_indices.iter().enumerate() {
+        let any_denied = targets
+            .iter()
+            .any(|e| !idx.allows(ctx.inputs[e.unit_idx].path, cap));
+        if !any_denied {
             continue;
         }
+        let unit_denies: Vec<bool> = ctx.unit_pkg.iter().map(|&p| p == Some(p_slot)).collect();
         let state = propagate_deniers_decl(
             ctx.dag,
             &unit_denies,
@@ -299,24 +360,47 @@ fn resolve_cap_targets_with_dp(
             ctx.inputs,
             &ctx.unit_paths,
         );
-        for entry in bucket_targets {
-            if let Some(&ridx) = ctx.dag.def_to_idx.get(entry.def_id)
-                && let Some(hit) = pick_denier_for_pkg(
-                    &state[ridx as usize],
-                    ctx.inputs[entry.unit_idx].package_id,
-                    ctx.inputs,
-                )
-            {
-                emit_dp_violation(
-                    ctx,
-                    entry.def_id,
-                    cap,
-                    &entry.spans,
-                    hit.unit_idx,
-                    &state,
-                    violations,
-                );
+        for (i, entry) in targets.iter().enumerate() {
+            let inp = &ctx.inputs[entry.unit_idx];
+            if idx.allows(inp.path, cap) {
+                continue;
             }
+            if let Some(&ridx) = ctx.dag.def_to_idx.get(entry.def_id)
+                && let Some(hit) =
+                    pick_denier_for_pkg(&state[ridx as usize], inp.package_id, ctx.inputs)
+            {
+                let replace = best_witness[i].as_ref().is_none_or(|(cur, _)| {
+                    hit_key(hit, ctx.inputs, &ctx.unit_paths)
+                        < hit_key(*cur, ctx.inputs, &ctx.unit_paths)
+                });
+                if replace {
+                    let chain = reconstruct_dp_chain(
+                        entry.def_id,
+                        ctx.inputs[hit.unit_idx].package_id,
+                        &state,
+                        &ctx.dag.def_to_idx,
+                        ctx.reached_parents,
+                        ctx.decl_nodes,
+                        ctx.inputs,
+                    );
+                    best_witness[i] = Some((hit, chain));
+                }
+            }
+        }
+    }
+    for (i, entry) in targets.iter().enumerate() {
+        if let Some((hit, chain)) = best_witness[i].take()
+            && let Some(node) = ctx.decl_nodes.get(entry.def_id)
+        {
+            push_decl_violations(
+                ctx,
+                node,
+                cap,
+                &entry.spans,
+                chain,
+                Some(ctx.unit_paths[hit.unit_idx].clone()),
+                violations,
+            );
         }
     }
 }
@@ -385,13 +469,11 @@ pub(crate) fn dep_allows(
     target_path: &[String],
     cap: &Capability,
 ) -> bool {
-    ctx.dep_indices[dep_u_idx]
-        .as_ref()
-        .is_some_and(|idx| idx.allows(target_path, cap))
+    ctx.unit_pkg[dep_u_idx].is_some_and(|p| ctx.pkg_indices[p].allows(target_path, cap))
 }
 
 pub(crate) fn unit_needs_grant(inp: &UnitGrantInput<'_>, policy: GrantPolicy) -> bool {
-    if inp.is_prelude {
+    if inp.is_prelude && !inp.is_dependency {
         return false;
     }
     match policy {

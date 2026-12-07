@@ -3,20 +3,17 @@
 //! Step-by-step independent equational proof replayer for [`super::EGraphCert`]
 //! (`R7-02a/egraph-cert`).
 
-use zed_hash::FastHashSet;
-
 use crate::Grade;
 
+use super::analysis::{EClassUnionFind, analyze_and_validate_terms, unify_sorts};
 use super::codec::compute_term_dag_digest;
 use super::error::{EGraphVerifyError, EGraphVerifyReport};
-use super::eval::{
-    StepVerifyCtx, TermAnalysis, verify_ac_canonicalize_step, verify_constant_fold_step,
-};
+use super::eval::{StepVerifyCtx, verify_ac_canonicalize_step, verify_constant_fold_step};
 use super::policy::VerifyPolicy;
 use super::rules::{RuleStepArgs, verify_rule_step};
-use super::term::{CertNode, CertTermId, CertUnaryOp};
+use super::term::{CertNode, CertTermId};
 use super::types::{CertJustification, CertStep, EGraphCert};
-use super::{MAX_CERT_ARITY, MAX_CERT_CHAIN_LEN, MAX_CERT_STEPS, MAX_CERT_TERMS, SELF_EQUAL_STEP};
+use super::{MAX_CERT_CHAIN_LEN, MAX_CERT_STEPS, MAX_CERT_TERMS, SELF_EQUAL_STEP};
 
 /// Independently verifies `cert` under `policy` in strictly iterative `O(|cert|)` time.
 pub fn verify_egraph_cert(
@@ -39,16 +36,8 @@ pub fn verify_egraph_cert(
         });
     }
 
-    let ctx = StepVerifyCtx {
-        terms: &cert.terms,
-        ta: &ta,
-        flags: cert.active_flags,
-    };
-    let mut proved: Vec<(CertTermId, CertTermId)> = Vec::with_capacity(cert.steps.len());
-    for (idx, step) in cert.steps.iter().enumerate() {
-        verify_single_step(ctx, policy, idx, step, &proved)?;
-        proved.push((step.lhs, step.rhs));
-    }
+    let mut uf = EClassUnionFind::from_analysis(&ta);
+    let proved = replay_cert_steps(cert, policy, &ta, &mut uf)?;
 
     verify_endpoints(cert, &proved)?;
 
@@ -71,10 +60,41 @@ pub fn verify_egraph_cert(
         initial_term_digest,
         final_term_digest,
         verified_steps: cert.steps.len(),
-        root_is_secret: ta.secret[init_i] || ta.secret[fin_i],
+        root_is_secret: uf.class_secret(cert.initial_root).is_secret()
+            || uf.class_secret(cert.final_root).is_secret(),
         root_has_wipe: ta.has_wipe[init_i] && ta.has_wipe[fin_i],
-        root_is_float: ta.float_tainted[init_i] || ta.float_tainted[fin_i],
+        root_is_float: uf.class_float(cert.initial_root) || uf.class_float(cert.final_root),
     })
+}
+
+fn replay_cert_steps(
+    cert: &EGraphCert,
+    policy: &VerifyPolicy,
+    ta: &super::analysis::TermAnalysis,
+    uf: &mut EClassUnionFind,
+) -> Result<Vec<(CertTermId, CertTermId)>, EGraphVerifyError> {
+    let mut proved: Vec<(CertTermId, CertTermId)> = Vec::with_capacity(cert.steps.len());
+    for (idx, step) in cert.steps.iter().enumerate() {
+        check_term_id(step.lhs, cert.terms.len())?;
+        check_term_id(step.rhs, cert.terms.len())?;
+        if unify_sorts(uf.class_sort(step.lhs), uf.class_sort(step.rhs)).is_none() {
+            return Err(EGraphVerifyError::SortMismatch {
+                step: idx,
+                lhs: step.lhs,
+                rhs: step.rhs,
+            });
+        }
+        let ctx = StepVerifyCtx {
+            terms: &cert.terms,
+            ta,
+            uf,
+            flags: cert.active_flags,
+        };
+        verify_single_step(ctx, policy, idx, step, &proved)?;
+        uf.union_checked(idx, step.lhs, step.rhs)?;
+        proved.push((step.lhs, step.rhs));
+    }
+    Ok(proved)
 }
 
 fn check_limits_and_policy(
@@ -101,94 +121,6 @@ fn check_limits_and_policy(
         return Err(EGraphVerifyError::UnauthorizedLawFlags {
             requested: req,
             permitted: perm,
-        });
-    }
-    Ok(())
-}
-
-fn validate_secret_tables(
-    cert: &EGraphCert,
-    policy: &VerifyPolicy,
-) -> Result<FastHashSet<u32>, EGraphVerifyError> {
-    if cert.terms.is_empty() {
-        return Err(EGraphVerifyError::InvalidTermId {
-            term: cert.initial_root,
-            term_count: 0,
-        });
-    }
-    if !cert.secret_vars.windows(2).all(|w| w[0] < w[1]) {
-        return Err(EGraphVerifyError::NonCanonicalSecretTable {
-            table: "secret_vars",
-        });
-    }
-    if !cert.secret_roots.windows(2).all(|w| w[0] < w[1]) {
-        return Err(EGraphVerifyError::NonCanonicalSecretTable {
-            table: "secret_roots",
-        });
-    }
-    for &sr in &cert.secret_roots {
-        check_term_id(sr, cert.terms.len())?;
-    }
-    let mut secret_vars: FastHashSet<u32> = cert.secret_vars.iter().copied().collect();
-    secret_vars.extend(policy.required_secret_vars.iter().copied());
-    Ok(secret_vars)
-}
-
-fn analyze_and_validate_terms(
-    cert: &EGraphCert,
-    policy: &VerifyPolicy,
-) -> Result<TermAnalysis, EGraphVerifyError> {
-    let secret_var_set = validate_secret_tables(cert, policy)?;
-    let n = cert.terms.len();
-    let mut secret = vec![false; n];
-    for &sr in &cert.secret_roots {
-        secret[sr.0 as usize] = true;
-    }
-    let mut float_tainted = vec![false; n];
-    let mut has_wipe = vec![false; n];
-
-    for (idx, node) in cert.terms.iter().enumerate() {
-        validate_node_arity(idx, node)?;
-        let mut child_bad = false;
-        let mut c_sec =
-            secret[idx] || matches!(node, CertNode::Var(v) if secret_var_set.contains(v));
-        let mut c_flt = matches!(node, CertNode::ConstF64(_) | CertNode::ConstF32(_));
-        let mut c_wipe = matches!(node, CertNode::Unary(CertUnaryOp::Wipe, _));
-        node.for_each_child(|c| {
-            let ci = c.0 as usize;
-            if ci >= idx {
-                child_bad = true;
-            } else {
-                c_sec |= secret[ci];
-                c_flt |= float_tainted[ci];
-                c_wipe |= has_wipe[ci];
-            }
-        });
-        if child_bad {
-            return Err(EGraphVerifyError::MalformedTermArena {
-                term: CertTermId(idx as u32),
-            });
-        }
-        secret[idx] = c_sec;
-        float_tainted[idx] = c_flt;
-        has_wipe[idx] = c_wipe;
-    }
-    Ok(TermAnalysis {
-        secret,
-        float_tainted,
-        has_wipe,
-    })
-}
-
-fn validate_node_arity(idx: usize, node: &CertNode) -> Result<(), EGraphVerifyError> {
-    let bad = match node {
-        CertNode::AcMulti(_, args) => args.is_empty() || args.len() > MAX_CERT_ARITY,
-        CertNode::Op { args, .. } => args.len() > MAX_CERT_ARITY,
-        _ => false,
-    };
-    if bad {
-        return Err(EGraphVerifyError::MalformedTermArena {
-            term: CertTermId(idx as u32),
         });
     }
     Ok(())

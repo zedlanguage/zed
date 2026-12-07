@@ -3,7 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     InstBuilder, MachMemFlags, SourceLoc, StackSlotData, StackSlotKind, Value, types,
 };
@@ -25,6 +24,7 @@ use crate::tail_lower::{append_merge_params, jump_with_results, unpack_block_res
 
 use super::DagChunkThunkMeta;
 use super::dag_inline::emit_dag_inline;
+use super::inline::{emit_parallel_out_join, emit_zero_init_word_slot};
 use super::lower::eval_guard_bool;
 
 const _: () = assert!(std::mem::size_of::<RtDagScheduleDesc>() == 120);
@@ -246,11 +246,13 @@ fn emit_dag_parallel<M: Module>(
 
     let desc_ptr = build_stack_dag_desc(fl, plan, &meta)?;
     let out_len = outputs.len();
+    let slot_count = out_len.max(1);
     let out_slot = fl.builder.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
-        (out_len.max(1) * 16) as u32,
+        (slot_count * 16) as u32,
         3,
     ));
+    emit_zero_init_word_slot(&mut fl.builder, out_slot, slot_count);
     let out_ptr = fl.builder.ins().stack_addr(types::I64, out_slot, 0);
     let out_len_v = fl.builder.ins().iconst(types::I64, out_len as i64);
     let run_fn = fl
@@ -265,29 +267,7 @@ fn emit_dag_parallel<M: Module>(
         let r = fl.builder.inst_results(call);
         (r[0], r[1])
     };
-    let is_err = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::NotEqual, st, tag::UNIT as i64);
-
-    let mf = MachMemFlags::trusted();
-    let mut vals = Vec::with_capacity(out_len);
-    for (idx, &ovid) in outputs.iter().enumerate() {
-        let off = (idx * 16) as i32;
-        let wt = fl.builder.ins().load(types::I64, mf, out_ptr, off);
-        let wp = fl.builder.ins().load(types::I64, mf, out_ptr, off + 8);
-        let (ft, fp) = if idx == 0 {
-            (
-                fl.builder.ins().select(is_err, st, wt),
-                fl.builder.ins().select(is_err, sp, wp),
-            )
-        } else {
-            (wt, wp)
-        };
-        let repr = fl.mctx.opt.repr(ovid);
-        vals.push(unbox_from_word(&mut fl.builder, repr, ft, fp));
-    }
-    Ok(vals)
+    emit_parallel_out_join(fl, (st, sp), out_ptr, outputs)
 }
 
 struct FlatDagInputs {

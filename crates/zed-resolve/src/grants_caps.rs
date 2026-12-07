@@ -3,13 +3,15 @@
 
 use zed_intern::{StringInterner, SymId};
 use zed_span::Span;
-use zed_syntax::ast::{Annot, AstArena, BindTarget, Decl, DeclId, Expr, ExprId};
+use zed_syntax::ast::{Annot, AstArena, BindTarget, CallArg, Decl, DeclId, Expr, ExprId};
+use zed_syntax::decode_string_literal;
 
 use crate::grants::DirectCapabilityUse;
 use crate::lookup::{ResolvedWorkspace, UnitResolution};
 use crate::manifest::Capability;
-use crate::manifest_parse::unescape_zed_string;
 use crate::model::{DefKind, Resolution};
+
+const UNDECODABLE_CAP_ARG: &str = "<undecodable>";
 
 pub(crate) fn collect_annot_caps(
     annot: &Annot,
@@ -18,28 +20,64 @@ pub(crate) fn collect_annot_caps(
     caps: &mut Vec<DirectCapabilityUse>,
 ) {
     let name = interner.resolve_or_empty(annot.name);
-    let first_str = annot
+    let first_expr = annot
         .args
         .first()
         .and_then(|a| a.value)
-        .and_then(|eid| arena.expr(eid))
-        .and_then(|expr| match expr {
-            Expr::String(sym) => unescape_zed_string(interner.resolve_or_empty(*sym)).ok(),
-            _ => None,
-        });
-    let cap = match (name, first_str) {
-        ("foreign", Some(lib)) => Some(Capability::Foreign(lib)),
-        ("store", Some(backend)) => Some(Capability::Store(backend)),
-        ("port", Some(kind)) => Some(Capability::Port(kind)),
-        ("capability" | "requires", Some(raw)) => Capability::parse(&raw).ok(),
+        .and_then(|eid| arena.expr(eid));
+    let decoded = match first_expr {
+        Some(Expr::String(sym)) => decode_string_literal(interner.resolve_or_empty(*sym)),
         _ => None,
     };
-    if let Some(capability) = cap {
-        caps.push(DirectCapabilityUse {
-            capability,
-            span: annot.span,
-        });
+    let fail_closed = || UNDECODABLE_CAP_ARG.to_owned();
+    let capability = match (name, decoded) {
+        ("foreign", d) => Capability::Foreign(d.unwrap_or_else(fail_closed)),
+        ("store", d) => Capability::Store(d.unwrap_or_else(fail_closed)),
+        ("port", d) => Capability::Port(d.unwrap_or_else(fail_closed)),
+        ("capability" | "requires", d) => d
+            .and_then(|raw| Capability::parse(&raw).ok())
+            .unwrap_or_else(|| Capability::Named(fail_closed())),
+        _ => return,
+    };
+    caps.push(DirectCapabilityUse {
+        capability,
+        span: annot.span,
+    });
+}
+
+/// Records `store(<backend>)` capability demand on `with store(...)` facet expressions
+/// (`design/03-06 §§6.8, 6.10`), failing closed to `<unknown>` if the backend is dynamic.
+pub(crate) fn record_with_facet_cap(
+    arena: &AstArena,
+    facet: SymId,
+    args: &[CallArg],
+    span: Span,
+    interner: &StringInterner,
+    caps: &mut Vec<DirectCapabilityUse>,
+) {
+    if interner.resolve_or_empty(facet) != "store" {
+        return;
     }
+    let backend = args
+        .first()
+        .and_then(|a| a.value)
+        .and_then(|e| arena.expr(e))
+        .and_then(|expr| match expr {
+            Expr::Call { callee, .. } => match arena.expr(*callee) {
+                Some(Expr::Name(sym)) => Some(*sym),
+                _ => None,
+            },
+            Expr::Name(sym) => Some(*sym),
+            _ => None,
+        })
+        .map_or_else(
+            || "<unknown>".to_owned(),
+            |sym| interner.resolve_or_empty(sym).to_owned(),
+        );
+    caps.push(DirectCapabilityUse {
+        capability: Capability::Store(backend),
+        span,
+    });
 }
 
 pub(crate) fn check_push_target_cap(
@@ -91,33 +129,37 @@ pub(crate) fn receiver_is_ambient_port(
 pub(crate) fn port_member_capability(name: &str) -> Option<Capability> {
     match name {
         "stdout" | "stderr" | "stdin" => Some(Capability::Named("stdio".to_owned())),
-        "files" | "fs" => Some(Capability::Named("fs".to_owned())),
-        "socket" | "net" => Some(Capability::Named("net".to_owned())),
+        "files" | "fs" => Some(Capability::Port("Files".to_owned())),
+        "socket" | "net" => Some(Capability::Port("Socket".to_owned())),
         _ => None,
     }
 }
 
 pub(crate) fn facet_port_capability(facet: &str) -> Option<Capability> {
     match facet {
-        "files" => Some(Capability::Named("fs".to_owned())),
+        "files" => Some(Capability::Port("Files".to_owned())),
         "args" => Some(Capability::Port("MainArgs".to_owned())),
         _ => None,
     }
 }
 
-pub(crate) fn builtin_call_capability(name: &str) -> Option<Capability> {
+/// Returns the ambient capability required by a direct call to builtin `name`, if any
+/// (`design/03-06 §6.10`).
+#[must_use]
+pub fn builtin_call_capability(name: &str) -> Option<Capability> {
     match name {
-        "print" | "println" | "eprintln" | "readLine" => {
+        "print" | "println" | "eprint" | "eprintln" | "readLine" => {
             Some(Capability::Named("stdio".to_owned()))
         }
-        "readFile" | "writeFile" | "openFile" => Some(Capability::Named("fs".to_owned())),
-        "now" | "wallTime" | "monotonicNow" | "systemZone" | "sleep" => {
-            Some(Capability::Named("clock".to_owned()))
+        "readFile" | "writeFile" | "openFile" | "deleteFile" | "removeFile" | "mkdir" | "rmdir"
+        | "readDir" => Some(Capability::Port("Files".to_owned())),
+        "now" | "wallTime" | "monotonicNow" | "systemZone" | "sleep" | "clock" => {
+            Some(Capability::Port("Clock".to_owned()))
         }
-        "randomBytes" => Some(Capability::Named("rand".to_owned())),
-        "connect" | "listen" => Some(Capability::Named("net".to_owned())),
-        "spawn" | "osSpawn" => Some(Capability::Named("proc".to_owned())),
-        "getEnv" => Some(Capability::Named("env".to_owned())),
+        "randomBytes" => Some(Capability::Port("Random".to_owned())),
+        "connect" | "listen" => Some(Capability::Port("Socket".to_owned())),
+        "spawn" | "run" | "osSpawn" => Some(Capability::Port("Process".to_owned())),
+        "getEnv" | "envVar" => Some(Capability::Named("env".to_owned())),
         _ => None,
     }
 }

@@ -7,7 +7,7 @@ use zed_hash::Digest;
 use zed_zir::{ValueId, VersionRank};
 
 use super::codec::compute_egraph_cert_digest;
-use super::term::{CertNode, CertTermId};
+use super::term::{CertNode, CertSort, CertTermId};
 
 /// `@cryptosafe` safety classification attached to a rewrite justification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -197,6 +197,8 @@ pub struct EGraphCert {
     pub steps: Vec<CertStep>,
     /// Optional ZIR `TraceOrderCert` exact-version & trace-acyclicity preservation witness.
     pub trace_preservation: Option<TraceOrderPreservationWitness>,
+    /// Strictly ascending, unique `(var_id, CertSort)` carrier declarations for `CertNode::Var`.
+    pub var_sorts: Vec<(u32, CertSort)>,
     /// Framed `Domain::Cert` BLAKE3-256 digest over the canonical encoding of all payload fields.
     pub cert_digest: Digest,
 }
@@ -220,10 +222,19 @@ impl EGraphCert {
             active_flags: CertLawFlags::EXACT_DEFAULT,
             steps,
             trace_preservation: None,
+            var_sorts: Vec::new(),
             cert_digest: Digest::ZERO,
         };
         cert.restamp_digest();
         cert
+    }
+
+    /// Attaches canonical sorted `(var_id, CertSort)` declarations and re-stamps [`Self::cert_digest`].
+    #[must_use]
+    pub fn with_var_sorts(mut self, var_sorts: Vec<(u32, CertSort)>) -> Self {
+        self.var_sorts = var_sorts;
+        self.restamp_digest();
+        self
     }
 
     /// Sets `@cryptosafe` secret variable and root annotations and re-stamps [`Self::cert_digest`].

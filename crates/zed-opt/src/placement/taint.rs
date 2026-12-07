@@ -1,0 +1,279 @@
+//! Strictly iterative `O(V + E)` monotone `#secret` boolean lattice taint
+//! propagation over all ZIR node operands, structured child regions, and
+//! `ddg_ranks` edges (`design/05-05 §3.1`).
+
+#![forbid(unsafe_code)]
+
+use zed_ds::Id;
+use zed_zir::{Node, NodeId, NodeKind, RegionId, ValueId, ZirModule};
+
+use super::model::PlacementConfig;
+
+#[inline]
+fn push_checked(edges: &mut Vec<(usize, usize)>, u: usize, v: usize, limit: usize) {
+    if u < limit && v < limit {
+        edges.push((u, v));
+    }
+}
+
+fn push_standard_node_edges(
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+    node_v: usize,
+    total: usize,
+    edges: &mut Vec<(usize, usize)>,
+) {
+    for &inp in inputs {
+        push_checked(edges, inp.index(), node_v, total);
+    }
+    for &out in outputs {
+        push_checked(edges, node_v, out.index(), total);
+    }
+}
+
+fn push_gamma_branch_edges(
+    module: &ZirModule,
+    br_id: RegionId,
+    node_v: usize,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+    total: usize,
+    edges: &mut Vec<(usize, usize)>,
+) {
+    if let Some(reg) = module.regions.get(br_id) {
+        for &p in &reg.params {
+            push_checked(edges, node_v, p.index(), total);
+        }
+        for (&inp, &p) in inputs.iter().skip(1).zip(reg.params.iter()) {
+            push_checked(edges, inp.index(), p.index(), total);
+        }
+        for (&res, &out) in reg.results.iter().zip(outputs.iter()) {
+            push_checked(edges, res.index(), out.index(), total);
+        }
+    }
+}
+
+fn push_theta_edges(
+    module: &ZirModule,
+    body_id: RegionId,
+    node_v: usize,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+    total: usize,
+    edges: &mut Vec<(usize, usize)>,
+) {
+    if let Some(reg) = module.regions.get(body_id) {
+        for (&inp, &p) in inputs.iter().zip(reg.params.iter()) {
+            push_checked(edges, inp.index(), p.index(), total);
+        }
+        for &cond in reg.results.iter().take(1) {
+            push_checked(edges, cond.index(), node_v, total);
+        }
+        for &p in &reg.params {
+            push_checked(edges, node_v, p.index(), total);
+        }
+        for &out in outputs {
+            push_checked(edges, node_v, out.index(), total);
+        }
+        for (&res, &p) in reg.results.iter().skip(1).zip(reg.params.iter()) {
+            push_checked(edges, res.index(), p.index(), total);
+        }
+        for (&res, &out) in reg.results.iter().skip(1).zip(outputs.iter()) {
+            push_checked(edges, res.index(), out.index(), total);
+        }
+    }
+}
+
+fn push_region_results_to_node(
+    module: &ZirModule,
+    reg_id: RegionId,
+    node_v: usize,
+    total: usize,
+    edges: &mut Vec<(usize, usize)>,
+) {
+    if let Some(reg) = module.regions.get(reg_id) {
+        for &res in &reg.results {
+            push_checked(edges, res.index(), node_v, total);
+        }
+    }
+}
+
+fn push_region_io_edges(
+    module: &ZirModule,
+    reg_id: RegionId,
+    node_v: usize,
+    inputs: &[ValueId],
+    total: usize,
+    edges: &mut Vec<(usize, usize)>,
+) {
+    if let Some(reg) = module.regions.get(reg_id) {
+        for (&inp, &p) in inputs.iter().zip(reg.params.iter()) {
+            push_checked(edges, inp.index(), p.index(), total);
+        }
+        for &res in &reg.results {
+            push_checked(edges, res.index(), node_v, total);
+        }
+    }
+}
+
+fn push_val_node_edges(
+    module: &ZirModule,
+    nid: NodeId,
+    node: &Node,
+    num_vals: usize,
+    edges: &mut Vec<(usize, usize)>,
+) {
+    let total = num_vals + module.nodes.len();
+    let node_v = num_vals + nid.index();
+    let inputs = module.node_inputs(nid).unwrap_or(&[]);
+    let outputs = module.node_outputs(nid).unwrap_or(&[]);
+    match node.kind {
+        NodeKind::Gamma { branches } => {
+            for &pred in inputs.iter().take(1) {
+                push_checked(edges, pred.index(), node_v, total);
+            }
+            for &out in outputs {
+                push_checked(edges, node_v, out.index(), total);
+            }
+            for &br_id in module.gamma_branches(branches).unwrap_or(&[]) {
+                push_gamma_branch_edges(module, br_id, node_v, inputs, outputs, total, edges);
+            }
+        }
+        NodeKind::Theta { body } => {
+            push_theta_edges(module, body, node_v, inputs, outputs, total, edges);
+        }
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            push_standard_node_edges(inputs, outputs, node_v, total, edges);
+            push_region_io_edges(module, body, node_v, inputs, total, edges);
+            for arm in module.else_arms(arms).unwrap_or(&[]) {
+                push_region_results_to_node(module, arm.handler, node_v, total, edges);
+            }
+            if let Some(def_reg) = default_arm {
+                push_region_results_to_node(module, def_reg, node_v, total, edges);
+            }
+        }
+        NodeKind::ParBool { branches, .. } | NodeKind::ParFork { branches, .. } => {
+            push_standard_node_edges(inputs, outputs, node_v, total, edges);
+            for &br_id in module.gamma_branches(branches).unwrap_or(&[]) {
+                push_region_io_edges(module, br_id, node_v, inputs, total, edges);
+            }
+        }
+        NodeKind::DagSchedule { chunks, .. } => {
+            push_standard_node_edges(inputs, outputs, node_v, total, edges);
+            for &ch_id in module.gamma_branches(chunks).unwrap_or(&[]) {
+                push_region_io_edges(module, ch_id, node_v, inputs, total, edges);
+            }
+        }
+        _ => push_standard_node_edges(inputs, outputs, node_v, total, edges),
+    }
+}
+
+fn solve_taint_bfs(total: usize, edges: &[(usize, usize)], seeds: &[usize]) -> Vec<bool> {
+    let mut out_deg = vec![0usize; total];
+    for &(u, _) in edges {
+        out_deg[u] += 1;
+    }
+    let mut offsets = Vec::with_capacity(total + 1);
+    let mut acc = 0usize;
+    offsets.push(0);
+    for &d in &out_deg {
+        acc += d;
+        offsets.push(acc);
+    }
+    let mut cursor = offsets[..total].to_vec();
+    let mut succs = vec![0usize; acc];
+    for &(u, v) in edges {
+        succs[cursor[u]] = v;
+        cursor[u] += 1;
+    }
+
+    let mut tainted = vec![false; total];
+    let mut queue = Vec::with_capacity(seeds.len());
+    for &s in seeds {
+        if s < total && !tainted[s] {
+            tainted[s] = true;
+            queue.push(s);
+        }
+    }
+    let mut head = 0usize;
+    while head < queue.len() {
+        let u = queue[head];
+        head += 1;
+        for &v in &succs[offsets[u]..offsets[u + 1]] {
+            if !tainted[v] {
+                tainted[v] = true;
+                queue.push(v);
+            }
+        }
+    }
+    tainted
+}
+
+/// Computes the exact least fixed point of the monotone `#secret` boolean
+/// taint lattice across ALL ZIR node operands, structured child regions, and
+/// `ddg_ranks` edges in strictly iterative `O(V + E)` time.
+pub(super) fn propagate_secret_taint(module: &ZirModule, config: &PlacementConfig) -> Vec<bool> {
+    let n_ranks = module.ddg_ranks.len();
+    if config.cryptosafe_mode {
+        return vec![true; n_ranks];
+    }
+    let has_full_scan_pb = module.nodes.iter_enumerated().any(|(_, n)| {
+        matches!(
+            n.kind,
+            NodeKind::ParBool {
+                full_scan: true,
+                ..
+            }
+        )
+    });
+    if config.secret_values.is_empty() && !has_full_scan_pb {
+        return vec![false; n_ranks];
+    }
+
+    let num_vals = module.values.len();
+    let total = num_vals + module.nodes.len();
+    let mut edges: Vec<(usize, usize)> = Vec::with_capacity(num_vals * 2 + n_ranks);
+    for (nid, node) in module.nodes.iter_enumerated() {
+        push_val_node_edges(module, nid, node, num_vals, &mut edges);
+    }
+    for r in &module.ddg_ranks {
+        if let Some(src) = r.source
+            && src.index() < num_vals
+            && r.value.index() < num_vals
+        {
+            edges.push((src.index(), r.value.index()));
+        }
+    }
+
+    let mut seeds = Vec::new();
+    for &sv in &config.secret_values {
+        if sv.index() < num_vals {
+            seeds.push(sv.index());
+        }
+    }
+    for (nid, node) in module.nodes.iter_enumerated() {
+        if matches!(
+            node.kind,
+            NodeKind::ParBool {
+                full_scan: true,
+                ..
+            }
+        ) {
+            seeds.push(num_vals + nid.index());
+        }
+    }
+
+    let tainted = solve_taint_bfs(total, &edges, &seeds);
+    module
+        .ddg_ranks
+        .iter()
+        .map(|r| {
+            config.secret_values.contains(&r.value)
+                || (r.value.index() < num_vals && tainted[r.value.index()])
+        })
+        .collect()
+}

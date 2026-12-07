@@ -23,7 +23,7 @@ use thiserror::Error;
 use zed_hash::{Digest, FastHashMap};
 use zed_intern::Interner;
 use zed_num::Int;
-use zed_verify::egraph_verify::EGraphCert;
+use zed_verify::egraph_verify::{CertSort, EGraphCert};
 use zed_zir::{
     ConstVal, FuncDef, FuncId, NodeKind, PrimOp, Purity, Region, ValueId, ZirError, ZirModule,
     ZirType,
@@ -385,7 +385,7 @@ fn lower_int_prim(
         (PrimOp::Div, &[a, b], ScalarTy::Int) if rhs_const.is_some_and(|k| !k.is_zero()) => {
             Ok(ENode::Binary(EBinOp::Div, a, b))
         }
-        (PrimOp::Mod, &[a, b], ScalarTy::Int) if rhs_const.is_some_and(|k| !k.is_zero()) => {
+        (PrimOp::Mod, &[a, b], ScalarTy::Int) if rhs_const.is_some_and(Int::is_positive) => {
             Ok(ENode::Binary(EBinOp::Mod, a, b))
         }
         (PrimOp::Shr, &[a, b], ScalarTy::Int) if rhs_const.is_some_and(|k| *k >= Int::zero()) => {
@@ -445,6 +445,23 @@ pub fn converge_zir_func(
     cert_cfg.extra_secret_vars.extend(&cfg.secret_params);
     cert_cfg.extra_secret_vars.sort_unstable();
     cert_cfg.extra_secret_vars.dedup();
+    if cert_cfg.var_sorts.is_empty() {
+        cert_cfg.var_sorts = param_types
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ty)| {
+                let s = match ty {
+                    ZirType::Int => CertSort::Int,
+                    ZirType::Rat => CertSort::Rat,
+                    ZirType::F64 => CertSort::F64,
+                    ZirType::F32 => CertSort::F32,
+                    ZirType::Bool => CertSort::Bool,
+                    _ => return None,
+                };
+                u32::try_from(i).ok().map(|v| (v, s))
+            })
+            .collect();
+    }
     let cert = emit_egraph_cert_for_extracted(&eg, root, &extracted, &rules, &cert_cfg)?;
 
     let (canonical_module, canonical_digest) =

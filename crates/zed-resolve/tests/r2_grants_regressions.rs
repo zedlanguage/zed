@@ -192,7 +192,7 @@ fn grants_allow_same_package_siblings_and_block_diamond_bypass() {
     );
     let clock_v = v_diamond
         .iter()
-        .find(|v| v.capability == Capability::Named("clock".to_owned()))
+        .find(|v| v.capability == Capability::Port("Clock".to_owned()))
         .unwrap();
     assert_eq!(
         clock_v.call_chain,
@@ -322,7 +322,7 @@ fn grants_allow_same_package_siblings_and_block_diamond_bypass() {
     );
     let multi_clock = v_multi
         .iter()
-        .find(|v| v.capability == Capability::Named("clock".to_owned()))
+        .find(|v| v.capability == Capability::Port("Clock".to_owned()))
         .unwrap();
     assert_eq!(
         multi_clock.call_chain,

@@ -140,7 +140,7 @@ fn c3_02_grant_bypasses_blocked_for_multi_bind_puns_and_struct_import() {
     );
     assert!(
         v_b.iter()
-            .any(|v| v.capability == Capability::Named("clock".to_owned())),
+            .any(|v| v.capability == Capability::Port("Clock".to_owned())),
         "multi-target bind third target `b` must not bypass grants: {v_b:?}"
     );
 
@@ -179,7 +179,7 @@ api() -> int = ({ evil:, k: 1 }.evil)();
     );
     assert!(
         v_pr.iter()
-            .any(|v| v.capability == Capability::Named("clock".to_owned())),
+            .any(|v| v.capability == Capability::Port("Clock".to_owned())),
         "punned record `{{ evil: }}` must not bypass grants: {v_pr:?}"
     );
 
@@ -213,7 +213,7 @@ api() -> int = ({ evil:, k: 1 }.evil)();
     );
     assert!(
         v_st.iter().any(|v| {
-            v.capability == Capability::Named("clock".to_owned())
+            v.capability == Capability::Port("Clock".to_owned())
                 && v.denying_package.as_deref() == Some("mid")
         }),
         "struct import diamond bypass must report mid denying clock: {v_st:?}"
@@ -443,7 +443,7 @@ count(x: Counts) -> int = x.files + x.socket;
     assert!(
         amb_caps
             .iter()
-            .any(|(_, c)| c.capability == Capability::Named("fs".to_owned())),
+            .any(|(_, c)| c.capability == Capability::Port("Files".to_owned())),
         "ambient `io.files` must record fs capability: {amb_caps:?}"
     );
 }

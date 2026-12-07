@@ -13,6 +13,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_benchkit::{
@@ -128,7 +129,7 @@ fn bench_pun_direct_calls_128_to_1024() -> Result<(), BenchError> {
         128,
         3,
         build_pun_wide_overload_workspace,
-        |ws| ws.as_ref().map(link_workspace_to_source),
+        |ws| black_box(black_box(ws).as_ref().map(link_workspace_to_source)),
     )?;
     assert_linear_scaling(&report);
     Ok(())
@@ -170,7 +171,7 @@ fn bench_errs_norm_nested_64_to_512() -> Result<(), BenchError> {
         64,
         3,
         build_nested_non_identity_errs,
-        |canon| normalize_errs_set_canonical(canon, 9),
+        |canon| black_box(normalize_errs_set_canonical(black_box(canon), 9)),
     )?;
     assert_linear_scaling(&r_non_id);
 
@@ -184,7 +185,7 @@ fn bench_errs_norm_nested_64_to_512() -> Result<(), BenchError> {
         64,
         3,
         build_nested_identity_errs,
-        |canon| normalize_errs_set_canonical(canon, 9),
+        |canon| black_box(normalize_errs_set_canonical(black_box(canon), 9)),
     )?;
     assert_linear_scaling(&r_id);
     Ok(())
@@ -281,16 +282,17 @@ fn bench_wire_norm_nested_multi_arg_atom_64_to_512() -> Result<(), BenchError> {
         3,
         build_nested_multi_arg_atom_case,
         |case| {
+            let c = black_box(case);
             let res = verify_kernel_wire_parity_typed(
-                case.errs_id,
-                &case.k_canon,
-                &case.p_canon,
+                c.errs_id,
+                &c.k_canon,
+                &c.p_canon,
                 false,
-                Some(case.ret_ty),
-                &case.arena,
+                Some(c.ret_ty),
+                &c.arena,
             );
             assert!(res.is_ok(), "nested multi-arg atom parity failed: {res:?}");
-            res
+            black_box(res)
         },
     )?;
     assert_linear_scaling(&report);
@@ -310,6 +312,7 @@ fn r7_conv_drv_pmu_scaling_suite() -> Result<(), BenchError> {
         3,
         |n| (0..n).map(|i| i as u64).collect::<Vec<u64>>(),
         |xs| {
+            let xs = black_box(xs);
             let mut acc = 0u64;
             let mut out = Vec::with_capacity(xs.len());
             for &a in xs {
@@ -320,7 +323,7 @@ fn r7_conv_drv_pmu_scaling_suite() -> Result<(), BenchError> {
                 out.push(sum);
                 acc = acc.wrapping_add(sum);
             }
-            (acc, out)
+            black_box((acc, out))
         },
     );
     assert!(
@@ -334,7 +337,7 @@ fn r7_conv_drv_pmu_scaling_suite() -> Result<(), BenchError> {
         64,
         3,
         build_nested_identity_errs,
-        |canon| normalize_errs_set_canonical(canon, 9),
+        |canon| black_box(normalize_errs_set_canonical(black_box(canon), 9)),
     )?;
     let neg_alloc = neg_alloc_rep.assert_bytes(BytesExpectation::ExpectZero);
     assert!(
