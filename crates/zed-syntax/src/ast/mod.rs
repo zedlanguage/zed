@@ -5,9 +5,11 @@
 //! `Drop` stack overflows by construction.
 
 mod decl;
+mod dot_assign;
 mod expr;
 #[path = "gen.rs"]
 mod gen_ast;
+mod gen_dot;
 mod gen_walk;
 mod gen_walk_expr;
 mod ty_pat;
@@ -18,6 +20,7 @@ use zed_span::Span;
 pub use decl::{
     Annot, BindTarget, Decl, ImportKind, PushTarget, Stmt, StructField, TestCase, TypeParamDecl,
 };
+pub use dot_assign::{BindDestructShape, DotBindMeta, IfStyle, RecDestructField, SyntaxMode};
 pub use expr::{
     BinOp, CallArg, DisplayExpr, ElseArm, Expr, FieldUpdate, ForGen, MatchArm, ParBoolOp, Param,
     RangeKind, RecordField, SortDir, StringPart, UnaryOp,
@@ -27,6 +30,7 @@ pub use gen_ast::{
     InitialInfo, LoopKind, LoopSyntaxSummary, StepLocalInfo, StopKind, StopSite,
     analyze_loop_syntax, extract_mut_root_var, is_primed_name, primed_base_name,
 };
+pub use gen_dot::{DotLoopSyntaxSummary, analyze_loop_syntax_ext};
 pub use ty_pat::{
     ArrowParam, Pat, PatField, ShapeDim, Type, TypeArg, TypeBound, TypeFacet, TypeField,
 };
@@ -78,6 +82,7 @@ pub struct AstArena {
     annot_expr_arg_sort_dirs: Vec<((ExprId, u32, u32), SortDir)>,
     expr_param_pats: Vec<((ExprId, u32), PatId)>,
     decl_param_pats: Vec<((DeclId, u32), PatId)>,
+    dot_assign: dot_assign::DotAssignTables,
 }
 
 impl AstArena {
@@ -109,6 +114,7 @@ impl AstArena {
             annot_expr_arg_sort_dirs: Vec::new(),
             expr_param_pats: Vec::new(),
             decl_param_pats: Vec::new(),
+            dot_assign: dot_assign::DotAssignTables::new(),
         }
     }
 

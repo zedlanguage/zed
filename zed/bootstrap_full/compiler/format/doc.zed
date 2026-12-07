@@ -1,4 +1,4 @@
-// Pure-Zed Canonical Wadler-Lindig 100-Column Layout Engine
+// Pure-Zed Canonical Wadler-Lindig 110-Column Layout Engine
 // (`zed/bootstrap_full/compiler/format/doc.zed`).
 //
 // Direct iterative flat-arena port of `crates/zed-syntax/src/format/doc.rs`:
@@ -27,7 +27,7 @@ struct FdocRender {
     trailing_nl: int,
 }
 
-local fdoc_canon_width() -> int = 100;
+local fdoc_canon_width() -> int = 110;
 local fdoc_canon_indent() -> int = 2;
 local fdoc_broken() -> int = -1;
 
@@ -383,7 +383,7 @@ fdoc_render(ar: FdocArena, root: int, max_width: int) -> Vec(int) = {
     fdoc_finalize(lp.rs.out)
 };
 
-// Linear O(N) scaling driver rendering N grouped statements at CANON_LINE_WIDTH = 100.
+// Linear O(N) scaling driver rendering N grouped statements at CANON_LINE_WIDTH = 110.
 fdoc_bench_layout(n: int) -> int = {
     local a0 = fdoc_new_arena();
     local r_fn = fdoc_text_bytes(a0, [102, 40, 120, 41, 32, 61, 32, 123]);

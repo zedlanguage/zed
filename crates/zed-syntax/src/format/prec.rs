@@ -1,6 +1,6 @@
 //! Iterative precedence, head-safety, and open-`if` analysis helpers for [`super::Fmt`].
 
-use crate::ast::{Annot, AstArena, BinOp, Decl, DeclId, Expr, ExprId, ParBoolOp, UnaryOp};
+use crate::ast::{Annot, AstArena, BinOp, Decl, DeclId, Expr, ExprId, IfStyle, ParBoolOp, UnaryOp};
 
 use super::{
     Fmt, PREC_ADD, PREC_AND, PREC_ATOM, PREC_ELSE, PREC_EQ, PREC_INFIX, PREC_LAMBDA, PREC_MUL,
@@ -132,6 +132,7 @@ pub(super) fn expr_prec_of(arena: &AstArena, id: ExprId) -> u8 {
         Some(Expr::Binary { op, .. }) => bin_prec(*op),
         Some(Expr::ParBool { op, .. }) => par_bool_prec(*op),
         Some(Expr::Annotated { .. }) => PREC_OR,
+        Some(Expr::If { .. }) if arena.if_style(id) == IfStyle::ThenElse => PREC_OR,
         Some(Expr::Is { .. }) => PREC_REL,
         Some(Expr::With { .. } | Expr::WithFacet { .. }) => PREC_REDUCE,
         Some(Expr::Range { .. }) => PREC_RANGE,
@@ -208,25 +209,24 @@ pub(super) fn ends_with_open_if_of(arena: &AstArena, mut id: ExprId) -> bool {
 }
 
 pub(super) fn binary_lhs_min_prec_of(arena: &AstArena, op: BinOp, lhs: ExprId, base_lp: u8) -> u8 {
-    if matches!(
-        (op, arena.expr(lhs)),
+    match (op, arena.expr(lhs)) {
         (
             BinOp::And,
             Some(Expr::ParBool {
-                op: ParBoolOp::And,
-                ..
-            })
-        ) | (
+                op: ParBoolOp::And, ..
+            }),
+        )
+        | (
             BinOp::Or,
             Some(Expr::ParBool {
-                op: ParBoolOp::Or,
-                ..
-            })
-        ) | (BinOp::Or, Some(Expr::Annotated { .. }))
-    ) {
-        base_lp + 1
-    } else {
-        base_lp
+                op: ParBoolOp::Or, ..
+            }),
+        )
+        | (BinOp::Or, Some(Expr::Annotated { .. })) => base_lp + 1,
+        (BinOp::Or, Some(Expr::If { .. })) if arena.if_style(lhs) == IfStyle::ThenElse => {
+            base_lp + 1
+        }
+        _ => base_lp,
     }
 }
 

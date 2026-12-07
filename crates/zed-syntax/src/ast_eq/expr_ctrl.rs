@@ -61,7 +61,7 @@ impl EqCtx<'_> {
             ) => {
                 self.work.push(EqTask::Expr(*c1, *c2));
                 self.work.push(EqTask::Expr(*t1, *t2));
-                self.push_opt_expr(*el1, *el2)
+                self.a.if_style(e1) == self.b.if_style(e2) && self.push_opt_expr(*el1, *el2)
             }
             (
                 Some(Expr::Else {

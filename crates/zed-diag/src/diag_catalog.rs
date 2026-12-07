@@ -5,12 +5,31 @@ use std::fmt::Write as _;
 
 use crate::diag_catalog_part1::RULES_PART1;
 use crate::diag_catalog_part2::RULES_PART2;
+use crate::diag_catalog_part3::RULES_PART3;
 use crate::model::Severity;
 use crate::render_json::write_json_str;
 use crate::repair::RepairSafety;
 use crate::sanitize::push_sanitized_inline;
 
-const TOTAL_RULES: usize = RULES_PART1.len() + RULES_PART2.len();
+const TOTAL_RULES: usize = RULES_PART1.len() + RULES_PART2.len() + RULES_PART3.len();
+
+const fn str_gt(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let len = if ab.len() < bb.len() {
+        ab.len()
+    } else {
+        bb.len()
+    };
+    let mut i = 0;
+    while i < len {
+        if ab[i] != bb[i] {
+            return ab[i] > bb[i];
+        }
+        i += 1;
+    }
+    ab.len() > bb.len()
+}
 
 const fn concat_rules() -> [RuleExplain; TOTAL_RULES] {
     let mut out = [RULES_PART1[0]; TOTAL_RULES];
@@ -23,6 +42,23 @@ const fn concat_rules() -> [RuleExplain; TOTAL_RULES] {
     while j < RULES_PART2.len() {
         out[RULES_PART1.len() + j] = RULES_PART2[j];
         j += 1;
+    }
+    let mut m = 0;
+    while m < RULES_PART3.len() {
+        out[RULES_PART1.len() + RULES_PART2.len() + m] = RULES_PART3[m];
+        m += 1;
+    }
+    // Const insertion sort guarantees strict ASCII ordering for `binary_search_by_key`.
+    let mut k = 1;
+    while k < TOTAL_RULES {
+        let key = out[k];
+        let mut p = k;
+        while p > 0 && str_gt(out[p - 1].code, key.code) {
+            out[p] = out[p - 1];
+            p -= 1;
+        }
+        out[p] = key;
+        k += 1;
     }
     out
 }
@@ -144,5 +180,8 @@ mod tests {
     fn concat_rules_matches_static_catalog() {
         let built = concat_rules();
         assert_eq!(built.as_slice(), all_rules());
+        assert!(str_gt("E_AB", "E_A"));
+        assert!(!str_gt("E_A", "E_AB"));
+        assert!(!str_gt("E_A", "E_A"));
     }
 }

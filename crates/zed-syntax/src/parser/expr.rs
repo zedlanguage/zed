@@ -9,7 +9,7 @@ use crate::parser::Parser;
 use crate::token::{Keyword, SyntaxError, TokenKind};
 
 /// Operator binding powers (higher binds tighter).
-const BP_OR: u8 = 2;
+pub(crate) const BP_OR: u8 = 2;
 const BP_AND: u8 = 4;
 const BP_EQ: u8 = 6;
 const BP_REL: u8 = 8;

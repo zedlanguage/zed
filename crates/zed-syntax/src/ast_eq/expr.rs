@@ -19,8 +19,23 @@ impl EqCtx<'_> {
                 let idx = u32::try_from(i).unwrap_or(u32::MAX);
                 self.opt_sym_eq(x.label, y.label)
                     && self.a.call_arg_sort_dir(e1, idx) == self.b.call_arg_sort_dir(e2, idx)
-                    && self.push_opt_expr(x.value, y.value)
+                    && self.push_call_arg_val(x, y)
             })
+    }
+
+    fn push_call_arg_val(&mut self, x: &CallArg, y: &CallArg) -> bool {
+        if self.allow_arg_pun_equiv {
+            match (x.label, x.value, y.label, y.value) {
+                (Some(lx), Some(vx), Some(_), None) => {
+                    return matches!(self.a.expr(vx), Some(Expr::Name(nx)) if self.ia.resolve(lx) == self.ia.resolve(*nx));
+                }
+                (Some(_), None, Some(ly), Some(vy)) => {
+                    return matches!(self.b.expr(vy), Some(Expr::Name(ny)) if self.ib.resolve(ly) == self.ib.resolve(*ny));
+                }
+                _ => {}
+            }
+        }
+        self.push_opt_expr(x.value, y.value)
     }
 
     fn push_expr_slice(&mut self, xs: &[ExprId], ys: &[ExprId]) -> bool {

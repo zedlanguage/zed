@@ -1,6 +1,6 @@
-//! Opinionated non-configurable 100-column canonical Zed formatter with
+//! Opinionated non-configurable 110-column canonical Zed formatter with
 //! lossless comment trivia preservation and fail-closed structural AST
-//! equality verification (`R9-01b/canon-fmt`, `design/02-03 §§4–7`).
+//! equality verification (`design/02-03 §§4–7`).
 //!
 //! Uses a strictly iterative 2-stack AST-to-Doc builder (`O(1)` call stack,
 //! linear `O(n)` bottom-up [`DocArena`] allocation) feeding [`DocArena::render`].
@@ -10,14 +10,15 @@
 use zed_intern::{Interner, SymId};
 use zed_span::FileId;
 
-use crate::ast::{AstArena, DeclId, ExprId, PatId, StmtId, TypeId};
+use crate::ast::{AstArena, DeclId, ExprId, PatId, StmtId, SyntaxMode, TypeId};
 use crate::ast_eq::check_modules_structurally_equal;
 use crate::lexer::lex_recovering;
 use crate::parser::parse_module;
 
 pub use super::canon_error::CanonicalFormatError;
-use super::doc::{CANON_INDENT_WIDTH, CANON_LINE_WIDTH, DocArena, DocId};
-use super::trivia::{SourceTrivia, comment_anchors, comment_anchors_from_trivia};
+use super::doc::{CANON_INDENT_WIDTH, DocArena, DocId};
+use super::dot_assign::FormatOptions;
+use super::trivia::{SourceTrivia, comment_anchors};
 
 /// Verified output of [`format_source_canonical`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,66 +29,33 @@ pub struct CanonicalFormatOutput {
     pub changed: bool,
 }
 
-/// Formats a Zed source string with the non-configurable 100-column canonical
+/// Formats a Zed source string with the non-configurable 110-column canonical
 /// formatter, preserving all comment trivia, and proves fail-closed structural
 /// AST equality by re-parsing the formatted output into a fresh `(AstArena, Interner)`.
 pub fn format_source_canonical(
     file: FileId,
     source: &str,
 ) -> Result<CanonicalFormatOutput, CanonicalFormatError> {
-    let mut orig_interner = Interner::new();
-    let lexed = lex_recovering(file, source, &mut orig_interner);
-    if !lexed.errors.is_empty() {
-        return Err(CanonicalFormatError::ParseFailed(lexed.errors));
-    }
-    let trivia = SourceTrivia::extract(source, &lexed.tokens);
-    let parsed = parse_module(file, source, &mut orig_interner);
-    if !parsed.errors.is_empty() {
-        return Err(CanonicalFormatError::ParseFailed(parsed.errors));
-    }
-
-    let formatted = build_and_render(&parsed.arena, &orig_interner, &parsed.top_decls, &trivia);
-
-    // Fail-closed structural AST equality proof in a completely fresh arena + interner.
-    let mut new_interner = Interner::new();
-    let reparsed = parse_module(file, &formatted, &mut new_interner);
-    if !reparsed.errors.is_empty() {
-        return Err(CanonicalFormatError::ReparseFailed {
-            formatted,
-            errors: reparsed.errors,
-        });
-    }
-    if let Err(mismatch) = check_modules_structurally_equal(
-        &parsed.arena,
-        &orig_interner,
-        &parsed.top_decls,
-        &reparsed.arena,
-        &new_interner,
-        &reparsed.top_decls,
-    ) {
-        return Err(CanonicalFormatError::AstMismatch {
-            formatted,
-            mismatch,
-        });
-    }
-
-    let relexed = lex_recovering(file, &formatted, &mut new_interner);
-    let orig_anchors = comment_anchors_from_trivia(&trivia, &lexed.tokens);
-    let new_anchors = comment_anchors(&formatted, &relexed.tokens);
-    if let Some(index) = first_anchor_mismatch(&orig_anchors, &new_anchors) {
-        return Err(CanonicalFormatError::CommentRelocated { formatted, index });
-    }
-
-    let changed = formatted != source;
-    Ok(CanonicalFormatOutput { formatted, changed })
+    super::canon_dot_assign::format_source_canonical_with_options(
+        file,
+        source,
+        FormatOptions::legacy(),
+    )
 }
 
 /// Formats a parsed module directly from `(AstArena, Interner, &[DeclId])` with
-/// 100-column Wadler–Lindig wrapping and zero raw-source slicing.
+/// 110-column Wadler–Lindig wrapping and zero raw-source slicing.
 #[must_use]
 pub fn format_module_canonical(arena: &AstArena, interner: &Interner, decls: &[DeclId]) -> String {
     let empty_trivia = SourceTrivia::default();
-    build_and_render(arena, interner, decls, &empty_trivia)
+    build_and_render_with_options(
+        arena,
+        interner,
+        decls,
+        &empty_trivia,
+        FormatOptions::for_mode(arena.syntax_mode()),
+    )
+    .0
 }
 
 /// Independently verifies that `original` and `formatted` both parse cleanly and
@@ -135,7 +103,7 @@ pub fn verify_formatted_ast_equality(
     Ok(())
 }
 
-fn first_anchor_mismatch(lhs: &[(u32, String)], rhs: &[(u32, String)]) -> Option<usize> {
+pub(super) fn first_anchor_mismatch(lhs: &[(u32, String)], rhs: &[(u32, String)]) -> Option<usize> {
     for (idx, (a, b)) in lhs.iter().zip(rhs.iter()).enumerate() {
         if a != b {
             return Some(idx);
@@ -148,17 +116,19 @@ fn first_anchor_mismatch(lhs: &[(u32, String)], rhs: &[(u32, String)]) -> Option
     }
 }
 
-fn build_and_render(
+pub(super) fn build_and_render_with_options(
     arena: &AstArena,
     interner: &Interner,
     decls: &[DeclId],
     trivia: &SourceTrivia,
-) -> String {
-    let mut builder = CanonFmt::new(arena, interner, trivia);
+    options: FormatOptions,
+) -> (String, Vec<u32>) {
+    let mut builder = CanonFmt::new(arena, interner, trivia, options.mode);
     builder.expand_module(decls);
     builder.run();
     let root = builder.finish_root();
-    builder.docs.render(root, CANON_LINE_WIDTH)
+    let rendered = builder.docs.render(root, options.line_width);
+    (rendered, builder.punned_val_starts)
 }
 
 #[derive(Clone, Copy)]
@@ -216,22 +186,31 @@ pub(super) struct CanonFmt<'a> {
     pub(super) arena: &'a AstArena,
     pub(super) interner: &'a Interner,
     pub(super) trivia: &'a SourceTrivia,
+    pub(super) mode: SyntaxMode,
     pub(super) docs: DocArena,
     pub(super) tasks: Vec<BuildTask>,
     frames: Vec<Vec<DocId>>,
     pub(super) comment_cursor: usize,
+    pub(super) punned_val_starts: Vec<u32>,
 }
 
 impl<'a> CanonFmt<'a> {
-    fn new(arena: &'a AstArena, interner: &'a Interner, trivia: &'a SourceTrivia) -> Self {
+    fn new(
+        arena: &'a AstArena,
+        interner: &'a Interner,
+        trivia: &'a SourceTrivia,
+        mode: SyntaxMode,
+    ) -> Self {
         Self {
             arena,
             interner,
             trivia,
+            mode,
             docs: DocArena::new(),
             tasks: Vec::with_capacity(128),
             frames: vec![Vec::with_capacity(32)],
             comment_cursor: 0,
+            punned_val_starts: Vec::new(),
         }
     }
 

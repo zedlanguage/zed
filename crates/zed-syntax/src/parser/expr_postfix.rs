@@ -319,7 +319,9 @@ impl Parser<'_> {
                         TokenKind::Ident(s) if self.interner.resolve(s) == Some("where")
                     )
             }
+            TokenKind::Ident(s) if in_head && self.interner.resolve(s) == Some("then") => false,
             TokenKind::Semi
+            | TokenKind::Dot
             | TokenKind::Underscore
             | TokenKind::Kw(Keyword::Local | Keyword::Import | Keyword::Struct | Keyword::Type)
                 if allow_decl_or_semi =>

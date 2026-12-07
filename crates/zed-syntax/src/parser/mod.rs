@@ -7,12 +7,15 @@
 mod decl;
 mod display;
 mod display_lookahead;
+mod dot_bind;
+mod dot_destruct;
 mod expr;
 mod expr_postfix;
 mod expr_primary;
 #[path = "gen.rs"]
 mod gen_parse;
 mod grammar_block;
+mod if_expr;
 mod param_arg;
 mod pat;
 mod recover;
@@ -24,7 +27,7 @@ mod ty_range;
 use zed_intern::{Interner, SymId};
 use zed_span::{FileId, Span};
 
-use crate::ast::{AstArena, DeclId, ExprId, PatId, TypeId};
+use crate::ast::{AstArena, DeclId, ExprId, PatId, SyntaxMode, TypeId};
 use crate::lexer::lex_recovering;
 use crate::token::{Keyword, SyntaxError, Token, TokenKind};
 
@@ -39,11 +42,23 @@ pub struct ParseOutput {
     pub errors: Vec<SyntaxError>,
 }
 
-/// Parses a complete Zed compilation unit with full linear error recovery.
+/// Parses a complete Zed compilation unit with full linear error recovery
+/// under default [`SyntaxMode::Legacy`].
 #[must_use]
 pub fn parse_module(file: FileId, source: &str, interner: &mut Interner) -> ParseOutput {
+    parse_module_with_mode(file, source, interner, SyntaxMode::Legacy)
+}
+
+/// Parses a complete Zed compilation unit under an explicit [`SyntaxMode`].
+#[must_use]
+pub fn parse_module_with_mode(
+    file: FileId,
+    source: &str,
+    interner: &mut Interner,
+    mode: SyntaxMode,
+) -> ParseOutput {
     let lexed = lex_recovering(file, source, interner);
-    let mut parser = Parser::new(source, &lexed.tokens, interner, lexed.errors);
+    let mut parser = Parser::new_with_mode(source, &lexed.tokens, interner, lexed.errors, mode);
     let mut top_decls = Vec::new();
     while !parser.at_eof() {
         let before = parser.pos;
@@ -60,15 +75,26 @@ pub fn parse_module(file: FileId, source: &str, interner: &mut Interner) -> Pars
     }
 }
 
-/// Parses a single Zed expression.
+/// Parses a single Zed expression under default [`SyntaxMode::Legacy`].
 #[must_use]
 pub fn parse_expr(
     file: FileId,
     source: &str,
     interner: &mut Interner,
 ) -> (AstArena, ExprId, Vec<SyntaxError>) {
+    parse_expr_with_mode(file, source, interner, SyntaxMode::Legacy)
+}
+
+/// Parses a single Zed expression under an explicit [`SyntaxMode`].
+#[must_use]
+pub fn parse_expr_with_mode(
+    file: FileId,
+    source: &str,
+    interner: &mut Interner,
+    mode: SyntaxMode,
+) -> (AstArena, ExprId, Vec<SyntaxError>) {
     let lexed = lex_recovering(file, source, interner);
-    let mut parser = Parser::new(source, &lexed.tokens, interner, lexed.errors);
+    let mut parser = Parser::new_with_mode(source, &lexed.tokens, interner, lexed.errors, mode);
     let expr_id = parser.parse_expr();
     if !parser.at_eof() {
         let tok = parser.current();
@@ -130,6 +156,9 @@ pub(crate) struct Parser<'a> {
     pub(crate) errors: Vec<SyntaxError>,
     pub(crate) interp_plan: InterpPlan,
     pub(crate) interp_cursor: usize,
+    pub(crate) mode: SyntaxMode,
+    pub(crate) in_block_depth: u32,
+    pub(crate) loop_frames: Vec<dot_bind::LoopFrame>,
     last_error_pos: Option<usize>,
     depth: u32,
 }
@@ -141,7 +170,20 @@ impl<'a> Parser<'a> {
         interner: &'a mut Interner,
         errors: Vec<SyntaxError>,
     ) -> Self {
-        Self::new_at_depth(source, tokens, interner, errors, 0)
+        Self::new_with_mode(source, tokens, interner, errors, SyntaxMode::Legacy)
+    }
+
+    fn new_with_mode(
+        source: &'a str,
+        tokens: &'a [Token],
+        interner: &'a mut Interner,
+        errors: Vec<SyntaxError>,
+        mode: SyntaxMode,
+    ) -> Self {
+        let mut p = Self::new_at_depth(source, tokens, interner, errors, 0);
+        p.mode = mode;
+        p.arena.set_syntax_mode(mode);
+        p
     }
 
     pub(crate) fn new_at_depth(
@@ -163,6 +205,7 @@ impl<'a> Parser<'a> {
         depth: u32,
     ) -> Self {
         let matching_close = precompute_matching_close(tokens);
+        let mode = arena.syntax_mode();
         Self {
             source,
             tokens,
@@ -173,6 +216,9 @@ impl<'a> Parser<'a> {
             errors,
             interp_plan: Vec::new(),
             interp_cursor: 0,
+            mode,
+            in_block_depth: 0,
+            loop_frames: Vec::new(),
             last_error_pos: None,
             depth,
         }

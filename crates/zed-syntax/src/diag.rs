@@ -152,6 +152,16 @@ impl SyntaxRepair {
         }
     }
 
+    /// Creates a multi-edit repair option (defaulting to [`SyntaxRepairSafety::FormatOnly`]).
+    #[must_use]
+    pub fn multi(title: impl Into<String>, edits: Vec<SyntaxEdit>) -> Self {
+        Self {
+            title: title.into(),
+            edits,
+            safety: SyntaxRepairSafety::FormatOnly,
+        }
+    }
+
     /// Attaches an explicit [`SyntaxRepairSafety`] classification to this syntax repair.
     #[must_use]
     pub const fn with_safety(mut self, safety: SyntaxRepairSafety) -> Self {

@@ -22,7 +22,10 @@ use std::fmt;
 
 use zed_intern::{Interner, SymId};
 
-use crate::ast::{AstArena, CallArg, DeclId, ExprId, PatId, StmtId, TypeId};
+use crate::ast::{
+    AstArena, BindDestructShape, BindTarget, CallArg, DeclId, DotBindMeta, ExprId, PatId, StmtId,
+    SyntaxMode, TypeId,
+};
 
 /// Concrete structural discrepancy discovered by [`check_modules_structurally_equal`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +58,7 @@ pub(super) struct EqCtx<'a> {
     pub(super) ia: &'a Interner,
     pub(super) b: &'a AstArena,
     pub(super) ib: &'a Interner,
+    pub(super) allow_arg_pun_equiv: bool,
     pub(super) work: Vec<EqTask>,
 }
 
@@ -65,12 +69,70 @@ impl<'a> EqCtx<'a> {
         b: &'a AstArena,
         ib: &'a Interner,
     ) -> Self {
+        Self::with_pun_equiv(a, ia, b, ib, false)
+    }
+
+    pub(super) fn with_pun_equiv(
+        a: &'a AstArena,
+        ia: &'a Interner,
+        b: &'a AstArena,
+        ib: &'a Interner,
+        allow_arg_pun_equiv: bool,
+    ) -> Self {
         Self {
             a,
             ia,
             b,
             ib,
+            allow_arg_pun_equiv,
             work: Vec::new(),
+        }
+    }
+
+    pub(super) fn dot_meta_eq(&self, m1: Option<&DotBindMeta>, m2: Option<&DotBindMeta>) -> bool {
+        match (m1, m2) {
+            (None, None) => true,
+            (Some(x), Some(y)) => {
+                let ack_ok = match (x.ack_target, y.ack_target) {
+                    (None, None) => true,
+                    (Some((s1, e1)), Some((s2, e2))) => e1 == e2 && self.sym_eq(s1, s2),
+                    _ => false,
+                };
+                let shape_ok = match (&x.destruct, &y.destruct) {
+                    (BindDestructShape::Plain, BindDestructShape::Plain) => true,
+                    (
+                        BindDestructShape::Tuple { whole_exposed: w1 },
+                        BindDestructShape::Tuple { whole_exposed: w2 },
+                    ) => w1 == w2,
+                    (
+                        BindDestructShape::Record {
+                            whole_exposed: w1,
+                            fields: f1,
+                        },
+                        BindDestructShape::Record {
+                            whole_exposed: w2,
+                            fields: f2,
+                        },
+                    ) => {
+                        w1 == w2
+                            && f1.len() == f2.len()
+                            && f1.iter().zip(f2).all(|(u, v)| {
+                                let t_ok = match (u.target, v.target) {
+                                    (BindTarget::Name(a), BindTarget::Name(b)) => self.sym_eq(a, b),
+                                    (BindTarget::Wild, BindTarget::Wild) => true,
+                                    _ => false,
+                                };
+                                u.exposed == v.exposed
+                                    && u.renamed == v.renamed
+                                    && self.sym_eq(u.field, v.field)
+                                    && t_ok
+                            })
+                    }
+                    _ => false,
+                };
+                x.exposed_targets == y.exposed_targets && ack_ok && shape_ok
+            }
+            _ => false,
         }
     }
 
@@ -164,13 +226,30 @@ pub fn check_modules_structurally_equal(
     ib: &Interner,
     db: &[DeclId],
 ) -> Result<(), AstMismatch> {
+    check_modules_structurally_equal_with_mode(a, ia, da, b, ib, db, SyntaxMode::Legacy)
+}
+
+/// Checks structural AST equality between two parsed modules under `mode`.
+///
+/// Under [`SyntaxMode::DotAssign`], redundant same-name named arguments
+/// (`name: name`) are treated as structurally equivalent to their canonical
+/// punned form (`name:`).
+pub fn check_modules_structurally_equal_with_mode(
+    a: &AstArena,
+    ia: &Interner,
+    da: &[DeclId],
+    b: &AstArena,
+    ib: &Interner,
+    db: &[DeclId],
+    mode: SyntaxMode,
+) -> Result<(), AstMismatch> {
     if da.len() != db.len() {
         return Err(mismatch(
             "module",
             format!("top-level declaration count {} != {}", da.len(), db.len()),
         ));
     }
-    let mut ctx = EqCtx::new(a, ia, b, ib);
+    let mut ctx = EqCtx::with_pun_equiv(a, ia, b, ib, mode == SyntaxMode::DotAssign);
     for (&d1, &d2) in da.iter().zip(db) {
         ctx.work.push(EqTask::Decl(d1, d2));
         ctx.run()?;

@@ -30,6 +30,9 @@ impl Parser<'_> {
             let span = self.arena.decl_span(decl).unwrap_or(start);
             return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Decl(decl), span));
         }
+        if let Some(stmt) = self.try_parse_dot_block_stmt(start, allow_omit_semi) {
+            return BlockItem::Stmt(stmt);
+        }
         if self.looks_like_indexed_def_at(self.pos) {
             return BlockItem::Stmt(self.parse_indexed_def_stmt(start));
         }
@@ -62,6 +65,9 @@ impl Parser<'_> {
             BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Expr(expr), span))
         } else if self.at(TokenKind::RBrace) || self.at_eof() {
             BlockItem::Tail(expr)
+        } else if self.try_recover_missing_semi_dot_bind(expr) {
+            let span = start.merge(self.prev_span());
+            BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Expr(expr), span))
         } else {
             let found = self.current();
             self.error_unexpected("`;` or `}`", found);
@@ -93,6 +99,7 @@ impl Parser<'_> {
             || self.looks_like_function_decl()
             || self.looks_like_indexed_def_at(self.pos)
             || self.looks_like_push()
+            || self.looks_like_dot_decl_item()
             || self.looks_like_binding()
             || self.looks_like_signature();
         if is_non_expr_decl {
@@ -179,6 +186,17 @@ impl Parser<'_> {
         start: zed_span::Span,
         allow_omit_semi: bool,
     ) -> crate::ast::StmtId {
+        if self.is_dot_assign() {
+            let local_span = self.bump().span;
+            self.emit_retired_local(local_span);
+            return match self.parse_block_item(allow_omit_semi) {
+                BlockItem::Stmt(s) => s,
+                BlockItem::Tail(e) => {
+                    let sp = self.arena.expr_span(e).unwrap_or(start);
+                    self.arena.alloc_stmt(Stmt::Expr(e), sp)
+                }
+            };
+        }
         if self.peek_at(1) == TokenKind::Kw(Keyword::Initial) {
             let local_span = self.bump().span;
             self.emit_local_initial_error(local_span);
@@ -311,33 +329,7 @@ impl Parser<'_> {
     }
 
     pub(crate) fn looks_like_push(&self) -> bool {
-        if !matches!(self.peek(), TokenKind::Ident(_)) {
-            return false;
-        }
-        let mut i = self.pos + 1;
-        while self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::Dot)
-            && matches!(
-                self.tokens.get(i + 1).map(|t| t.kind),
-                Some(TokenKind::Ident(_))
-            )
-        {
-            i += 2;
-        }
-        if self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::ColonColon)
-            && matches!(
-                self.tokens.get(i + 1).map(|t| t.kind),
-                Some(TokenKind::Ident(_))
-            )
-        {
-            i += 2;
-        }
-        while self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::LBracket) {
-            let Some(close) = self.find_matching_paren(i) else {
-                return false;
-            };
-            i = close + 1;
-        }
-        self.tokens.get(i).map(|t| t.kind) == Some(TokenKind::LeftArrow)
+        self.looks_like_push_from(self.pos)
     }
 
     pub(crate) fn looks_like_binding(&self) -> bool {

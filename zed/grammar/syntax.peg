@@ -1,5 +1,37 @@
-Unit          = Item* END                                                          L1
+Unit          = UnitItem* END                                                      L1
 Name          = IDENT                                                              L1
+
+UnitItem      = !(Annot ';') UnitAnnotated                                         L2
+              | UnitAnnot                                                          L7
+              | UnitDecl                                                           L1
+UnitAnnotated = Annot+ UnitDecl                                                    L2
+              | ANNOT+ UnitDecl                                                    L2
+              | (Annot &ANNOT)* ANNOT UnitDecl                                     L2
+UnitDecl      = ~UnitLocal                                                         L2
+              | ~Import                                                            L2
+              | ~Struct                                                            L2
+              | ~TypeDecl                                                          L2
+              | ~Interface                                                         L10
+              | ~Law                                                               L15
+              | ~Function                                                          L1
+              | ~Method                                                            L2
+              | ~UnitIndexedDef                                                    L6
+              | ~UnitPush                                                          L1
+              | ~UnitBinding                                                       L1
+              | ~Signature                                                         L7
+              | ~IfStmt                                                            L1
+              | ~ExprStmt                                                          L1
+UnitLocal     = 'local' UnitDecl                                                   L2
+UnitIndexedDef = Name ('[' nest(IndexKey) ']')+ '=' Expr Boundary? ';'             L6
+UnitPush      = ~UnitAckPush                                                       L7
+              | ~KeyedPush                                                         L7
+              | ~WholePush                                                         L1
+UnitAckPush   = Name '=' PushTarget ('[' nest(Expr) ']')* '<-' Expr ';'            L7
+UnitBinding   = Name ':' Type '=' Expr ';'                                         L1
+              | '(' nest(Target (',' Target)+ ','?) ')' (':' Type)? '=' !'=' Expr ';' L2
+              | '{' nest(UnitRecField % ',' ','?) '}' (':' Type)? '=' !'=' Expr ';' L2
+              | Target % ',' '=' !'=' Expr ';'                                     L1
+UnitRecField  = Name ':' Target | Name                                             L2
 
 Item          = !(Annot ';') Annotated                                             L2
               | UnitAnnot                                                          L7
@@ -12,7 +44,7 @@ Annot         = ANNOT ('(' nest(AnnotArgs?) ')')?                               
 AnnotArgs     = (NamedArg | AnnotArg | PosArg) % ',' (',' '...' | ','?)            L2
 AnnotArg      = Annot &(',' | ')')                                                 L2
 
-Decl          = ~Local                                                             L2
+Decl          = ~RetiredLocal                                                      L2
               | ~Initial                                                           L6
               | ~Import                                                            L2
               | ~Struct                                                            L2
@@ -32,12 +64,13 @@ Decl          = ~Local                                                          
               | ~Signature                                                         L7
               | ~IfStmt                                                            L1
               | ~ExprStmt                                                          L1
-Local         = 'local' Decl                                                       L2
+RetiredLocal  = 'local' Decl                                                       L2
 Initial       = 'initial' InitTarget '=' Expr Carry? ';'                           L6
 Carry         = 'with' 'carryForward'                                              L6
-InitTarget    = Name ':' Type                                                      L6
-              | Name ('[' nest(IndexKey) ']')+                                     L6
-              | Name % ','                                                       L6
+InitTarget    = '.'? Name ':' Type                                                 L6
+              | '.'? Name ('[' nest(IndexKey) ']')+                                L6
+              | InitBindElem % ','                                                 L6
+InitBindElem  = '.'? Name                                                          L6
 Return        = 'return' Expr % ',' ';'                                            L1
 Emit          = 'emit' Expr ';'                                                    L4
 While         = 'while' Expr ';'                                                   L6
@@ -90,24 +123,33 @@ PortName      = 'main' '::' Name                                                
 TestCase      = Expr12 '->' Expr12                                                 L1
 Proof         = 'proof' Block                                                      L15
 
-IndexedDef    = Name ('[' nest(IndexKey) ']')+ '=' Expr Boundary? ';'              L6
+IndexedDef    = '.'? Name ('[' nest(IndexKey) ']')+ '=' Expr Boundary? ';'         L6
 IndexKey      = Name 'in' Expr                                                     L6
               | Expr                                                               L6
 Push          = ~AckPush                                                           L7
               | ~KeyedPush                                                         L7
               | ~WholePush                                                         L1
-AckPush       = Name '=' PushTarget ('[' nest(Expr) ']')* '<-' Expr ';'            L7
+AckPush       = '.'? Name '=' PushTarget ('[' nest(Expr) ']')* '<-' Expr ';'       L7
 KeyedPush     = PushTarget ('[' nest(Expr) ']')+ '<-' Expr ';'                     L7
 WholePush     = PushTarget '<-' Expr ';'                                           L1
 PushTarget    = Name ('.' Name)* ('::' Name)?                                      L1
 Binding       = ~TypedBinding                                                      L1
+              | ~RecordDestructBind                                                L2
+              | ~TupleDestructBind                                                 L2
               | ~PlainBinding                                                      L1
-TypedBinding  = Name ':' Type '=' Expr ';'                                         L1
-PlainBinding  = Target % ',' '=' Expr ';'                                          L1
+TypedBinding  = '.'? Name ':' Type '=' Expr ';'                                    L1
+TupleDestructBind  = '.'? '(' nest(BindTarget (',' BindTarget)+ ','?) ')' (':' Type)? '=' !'=' Expr ';' L2
+RecordDestructBind = '.'? '{' nest(RecBindField % ',' ','?) '}' (':' Type)? '=' !'=' Expr ';' L2
+PlainBinding  = BindTarget % ',' '=' !'=' Expr ';'                                 L1
 SingleBind    = 'local' ~BareBind                                                  L2
               | ~BareBind                                                          L1
-BareBind      = Name ':' Type '=' Expr                                             L1
-              | Target % ',' '=' Expr                                              L1
+BareBind      = '.'? Name ':' Type '=' !'=' Expr                                   L1
+              | '.'? '(' nest(BindTarget (',' BindTarget)+ ','?) ')' (':' Type)? '=' !'=' Expr L2
+              | '.'? '{' nest(RecBindField % ',' ','?) '}' (':' Type)? '=' !'=' Expr L2
+              | BindTarget % ',' '=' !'=' Expr                                     L1
+BindTarget    = '.' Name | Name | WILD                                             L1
+RecBindField  = Name ':' BindTarget                                                L2
+              | '.'? Name                                                          L2
 Target        = Name | WILD                                                        L1
 Boundary      = 'with' BoundaryItem % ','                                          L6
 BoundaryItem  = Name ('[' nest(IndexKey) ']')+ '=' Expr                            L6
@@ -166,7 +208,7 @@ Prefix        = ('-' | '!') Prefix                                              
               | ~Power                                                             L1
 AnnotExpr     = ANNOT '(' nest(AnnotArgs?) ')' !'-' Or &AnnotEnd                   L7
               | ANNOT Or &AnnotEnd                                                 L7
-AnnotEnd      = ')' | ']' | '}' | ',' | ';' | 'else' | '{' | END                   L7
+AnnotEnd      = ')' | ']' | '}' | ',' | ';' | 'then' | 'else' | '{' | END          L7
 Power         = Postfix '^' Prefix                                                L1
               | ~Postfix                                                           L1
 Postfix       = Postfix Suffix                                                     L1
@@ -234,7 +276,11 @@ Display       = '{' nest((Name ':' (Lambda | Expr12)?) % ',' ','?) '}'          
               | '{' nest(Entry % ',' ','?) '}'                                     L1
 Entry         = Expr12 '->' Expr12                                                 L1
               | Expr12                                                             L1
-If            = 'if' head(Expr12) Block 'else' (If | Block)                        L1
+If            = ~IfThenElse                                                        L1
+              | ~IfBlock                                                           L1
+IfThenElse    = 'if' head(Expr12) 'then' IfExprArm ('else' 'if' head(Expr12) 'then' IfExprArm)* 'else' IfExprArm L1
+IfExprArm     = !(&('{' (Item | SingleBind))) Or                                   L1
+IfBlock       = 'if' head(Expr12) Block ('else' 'if' head(Expr12) Block)* 'else' Block L1
 Match         = 'match' head(Expr12) '{' nest(Arm % ',' ','?) '}'                  L2
 Arm           = Pattern ('where' Expr12)? '->' (Block | !'{' Expr)                 L2
 For           = 'for' Generator MoreGen* ('where' head(Expr12))? Block             L3

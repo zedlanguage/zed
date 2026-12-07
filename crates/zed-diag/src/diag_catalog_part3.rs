@@ -1,0 +1,183 @@
+//! Offline diagnostic rule catalog (part 3): default-local and dot-exposed
+//! block semantics, brace-less `if..then..else`, path-sensitive loop
+//! single-mutation lattice, and unused computed-value diagnostics.
+
+#![forbid(unsafe_code)]
+
+use crate::diag_catalog::RuleExplain;
+use crate::model::Severity;
+use crate::repair::RepairSafety;
+
+const ERR: Severity = Severity::Error;
+const WARN: Severity = Severity::Warning;
+const FMT: RepairSafety = RepairSafety::FormatOnly;
+const PRES: RepairSafety = RepairSafety::BehaviorPreserving;
+const LOCAL: RepairSafety = RepairSafety::LocalControlOrFallback;
+
+const SPEC_1_2: &str =
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §1.2";
+const SPEC_1_3: &str =
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §1.3";
+const SPEC_1_6: &str =
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §1.6";
+const SPEC_2_1: &str =
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §2.1";
+const SPEC_3_4: &str =
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §3.4";
+const SPEC_4_2: &str =
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §4.2";
+const SPEC_4_4: &str =
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §4.4";
+
+pub(crate) const RULES_PART3: &[RuleExplain] = &[
+    RuleExplain {
+        code: "E_BLOCK_BARE_WITH_EXPOSED",
+        title: "Block mixes dot-exposed field bindings with a bare return expression",
+        severity: ERR,
+        summary: "A block may either expose record fields via leading `.` (Form 2) or return a bare expression (Form 3), never both in the same block.",
+        spec_ref: SPEC_2_1,
+        bad_example: "f() { .x = 1; x + 2 }",
+        good_example: "f() { x = 1; x + 2 }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_BRANCH_EXPOSED_MISMATCH",
+        title: "Conditional or `match` branches expose different dot-exposed field sets",
+        severity: ERR,
+        summary: "Every reachable Form 2 branch of an `if..else` or `match` must expose the exact same set of dot-prefixed field names, and a one-armed `if` cannot expose fields.",
+        spec_ref: SPEC_4_2,
+        bad_example: "if c { .a = 1; .b = 2; } else { .a = 3; }",
+        good_example: "if c { .a = 1; .b = 2; } else { .a = 3; .b = 0; }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_DOT_EXPOSED_UNBOUND_BLOCK",
+        title: "Dot-exposed binding inside an unbound or non-bindable block context",
+        severity: ERR,
+        summary: "Leading `.` exposure is only allowed inside a Form 2 block whose record value is bound or consumed; statement-position blocks, `for` statements, and `return`-diverging blocks cannot export fields.",
+        spec_ref: SPEC_2_1,
+        bad_example: "f() { { .x = 1; }; 0 }",
+        good_example: "f() { r = { .x = 1; }; r.x }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_DOT_ON_STATE_UPDATE",
+        title: "Leading `.` on a next-state update (`x'`) or frame boundary",
+        severity: ERR,
+        summary: "Exposure of a loop-carried variable is declared on `initial .x = ...;`, not on nested or `initial`-backed next-state updates `.x' = ...;` or `::frames[-k]` boundaries.",
+        spec_ref: SPEC_1_2,
+        bad_example: "loop i { initial x = 0; while i < 4; .x' = x + 1; }",
+        good_example: "loop i { initial .x = 0; while i < 4; x' = x + 1; }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_DOT_WILDCARD",
+        title: "Leading `.` cannot be applied to wildcard `_`",
+        severity: ERR,
+        summary: "A wildcard target `_` discards its value and cannot be exposed as a named record field via `._`.",
+        spec_ref: SPEC_1_2,
+        bad_example: "f() { ._ = compute(); }",
+        good_example: "f() { _ = compute(); }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_DUPLICATE_NEXT_STATE_ASSIGN",
+        title: "Loop-carried variable assigned more than once on a reachable iteration path",
+        severity: ERR,
+        summary: "Each reachable control-flow path through a single loop iteration may assign `x' = ...` at most once per loop-carried variable.",
+        spec_ref: SPEC_3_4,
+        bad_example: "loop i { initial .x = 0; while i < 4; x' = x + 1; x' = x + 2; }",
+        good_example: "loop i { initial .x = 0; while i < 4; x' = x + 2; }",
+        typical_safety: LOCAL,
+    },
+    RuleExplain {
+        code: "E_EMPTY_DOT_EXPOSURE",
+        title: "Whole-group dot exposure contains only wildcards",
+        severity: ERR,
+        summary: "Whole-group dot shorthand `.(_, _)` or `.{ a: _ }` must expose at least one named binding.",
+        spec_ref: SPEC_1_2,
+        bad_example: "f(p) { .(_, _) = p; }",
+        good_example: "f(p) { (_, _) = p; }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_IF_THEN_MISSING_ELSE",
+        title: "Brace-less `if ... then` expression requires a matching `else` branch",
+        severity: ERR,
+        summary: "An expression-form `if cond then expr1 else expr2` always produces a value and cannot omit `else`; use braced `if cond { ... };` for one-armed effect statements.",
+        spec_ref: SPEC_1_6,
+        bad_example: "f(c: bool) { if c then log(); }",
+        good_example: "f(c: bool) { if c { log(); }; }",
+        typical_safety: LOCAL,
+    },
+    RuleExplain {
+        code: "E_LEADING_DOT_EXPR",
+        title: "Leading `.` is only valid on block-binding LHS targets, not expressions",
+        severity: ERR,
+        summary: "Dot exposure `.x` marks a block-level binding as an exported field; reading that variable inside the same block uses the un-dotted name `x`.",
+        spec_ref: SPEC_1_2,
+        bad_example: "f() { .x = 1; .y = .x + 1; }",
+        good_example: "f() { .x = 1; .y = x + 1; }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_MIXED_IF_BRANCH_FORM",
+        title: "Mixed brace-less `then` and braced block branches in `if..else` chain",
+        severity: ERR,
+        summary: "Within any `if..else` expression or `else if` chain, either every branch uses brace-less `then <expr>` or every branch uses braced `{ ... }` blocks.",
+        spec_ref: SPEC_1_6,
+        bad_example: "f(c: bool) -> int = if c then 1 else { x = 1; x };",
+        good_example: "f(c: bool) -> int = if c then 1 else 2;",
+        typical_safety: FMT,
+    },
+    RuleExplain {
+        code: "E_REDUNDANT_DOT_EXPOSURE",
+        title: "Redundant inner `.` inside whole-group dot-exposed destructuring",
+        severity: ERR,
+        summary: "Whole-group shorthand `.(a, b)` or `.{ a, b }` already exposes every named target; inner `.` markers must be omitted or the outer `.` removed.",
+        spec_ref: SPEC_1_2,
+        bad_example: "f(p) { .(.a, b) = p; }",
+        good_example: "f(p) { .(a, b) = p; }",
+        typical_safety: FMT,
+    },
+    RuleExplain {
+        code: "E_RETIRED_LOCAL_BINDING",
+        title: "Retired `local` keyword inside a block body",
+        severity: ERR,
+        summary: "Bindings inside blocks are local by default and `local` is retired inside blocks (retained only at unit top-level and on private struct fields).",
+        spec_ref: SPEC_1_3,
+        bad_example: "f() -> int { local x = 1; x + 1 }",
+        good_example: "f() -> int { x = 1; x + 1 }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_TOP_LEVEL_DOT_BINDING",
+        title: "Leading `.` exposure is not permitted at unit top-level",
+        severity: ERR,
+        summary: "Unit top-level declarations are public by default (opt-out with `local`); leading `.` exposure applies only inside block and loop bodies.",
+        spec_ref: SPEC_1_3,
+        bad_example: ".CONST = 42;",
+        good_example: "CONST = 42;",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "W_REDUNDANT_SELF_NEXT_ASSIGN",
+        title: "Redundant no-op loop self-assignment `x' = x;`",
+        severity: WARN,
+        summary: "Unwritten loop-carried variables automatically carry forward across iterations; writing `x' = x;` on an unshadowed loop variable is redundant and can be removed.",
+        spec_ref: SPEC_3_4,
+        bad_example: "loop i { initial .x = 0; while i < 4; if i == 0 { x' = 1; } else { x' = x; }; }",
+        good_example: "loop i { initial .x = 0; while i < 4; if i == 0 { x' = 1; }; }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "W_UNUSED_VALUE",
+        title: "Computed value is never read or exposed",
+        severity: WARN,
+        summary: "A local binding or non-`Empty` expression statement produces a value that has no reachable downstream consumer; expose it with `.`, read it, or discard explicitly with `_ = ...;`.",
+        spec_ref: SPEC_4_4,
+        bad_example: "f(x: int) -> int { tmp = x + 1; x }",
+        good_example: "f(x: int) -> int { _ = x + 1; x }",
+        typical_safety: PRES,
+    },
+];

@@ -1,11 +1,14 @@
 //! Generation `loop`, `initial`/`with carryForward`, `while`/`until`/`break`,
 //! `IndexedDef`, `*.` mutating call, and `with facet(...)` parsing.
 
+use std::collections::BTreeMap;
+
 use zed_intern::SymId;
 use zed_span::Span;
 
 use crate::ast::{BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, Stmt, StmtId};
 use crate::parser::Parser;
+use crate::parser::dot_bind::LoopFrame;
 use crate::token::{Keyword, SyntaxError, TokenKind};
 
 impl Parser<'_> {
@@ -34,7 +37,10 @@ impl Parser<'_> {
         let body = if !self.at(TokenKind::LBrace) && self.errors.len() > err_before {
             self.arena.alloc_expr(Expr::Error, self.current().span)
         } else {
-            self.parse_body_block(true)
+            self.push_loop_frame();
+            let b = self.parse_body_block(true);
+            self.pop_and_finalize_loop_frame();
+            b
         };
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::Loop { step_var, body }, span)
@@ -97,11 +103,22 @@ impl Parser<'_> {
     /// Parses `initial target = value [with carryForward];` (`syntax.peg:36-40`, `design/03-04 §4.1`).
     pub(crate) fn parse_initial_stmt(&mut self, start: Span) -> StmtId {
         self.bump(); // `initial`
-        let Some(target) = self.parse_init_target() else {
-            self.sync_to_stmt();
-            return self
-                .arena
-                .alloc_stmt(Stmt::Error, start.merge(self.prev_span()));
+        let (target, dot_exposed) = if self.is_dot_assign() {
+            let Some((t, exp)) = self.parse_dot_init_target() else {
+                self.sync_to_stmt();
+                return self
+                    .arena
+                    .alloc_stmt(Stmt::Error, start.merge(self.prev_span()));
+            };
+            (t, Some(exp))
+        } else {
+            let Some(t) = self.parse_init_target() else {
+                self.sync_to_stmt();
+                return self
+                    .arena
+                    .alloc_stmt(Stmt::Error, start.merge(self.prev_span()));
+            };
+            (t, None)
         };
         if self.expect(TokenKind::Eq).is_none() {
             self.sync_to_stmt();
@@ -115,14 +132,19 @@ impl Parser<'_> {
             self.sync_to_stmt();
         }
         let span = start.merge(self.prev_span());
-        self.arena.alloc_stmt(
+        let id = self.arena.alloc_stmt(
             Stmt::Initial {
                 target,
                 value,
                 carry_forward,
             },
             span,
-        )
+        );
+        if let Some(exposed) = dot_exposed {
+            self.arena
+                .set_stmt_dot_meta(id, crate::ast::DotBindMeta::plain(exposed));
+        }
+        id
     }
 
     fn parse_init_target(&mut self) -> Option<InitTarget> {
@@ -354,6 +376,17 @@ impl Parser<'_> {
         (name, keys, value, boundaries)
     }
 
+    pub(crate) fn parse_required_index_keys_pub(
+        &mut self,
+        expected: &'static str,
+    ) -> Vec<IndexKey> {
+        self.parse_required_index_keys(expected)
+    }
+
+    pub(crate) fn parse_index_keys_pub(&mut self) -> Vec<IndexKey> {
+        self.parse_index_keys()
+    }
+
     fn parse_required_index_keys(&mut self, expected: &'static str) -> Vec<IndexKey> {
         if !self.at(TokenKind::LBracket) {
             let found = self.current();
@@ -414,5 +447,50 @@ impl Parser<'_> {
             }
         }
         items
+    }
+
+    /// Pushes a loop frame onto `self.loop_frames` (kept out-of-line for minimal stack frames).
+    #[inline(never)]
+    pub(crate) fn push_loop_frame(&mut self) {
+        if self.is_dot_assign() {
+            self.loop_frames.push(LoopFrame {
+                block_depth: self.in_block_depth + 1,
+                inits: BTreeMap::new(),
+                pending_primed_dots: Vec::new(),
+            });
+        }
+    }
+
+    /// Pops and validates the active loop frame (kept out-of-line for minimal stack frames).
+    #[inline(never)]
+    pub(crate) fn pop_and_finalize_loop_frame(&mut self) {
+        if self.is_dot_assign()
+            && let Some(frame) = self.loop_frames.pop()
+        {
+            self.finalize_loop_frame(frame);
+        }
+    }
+
+    fn finalize_loop_frame(&mut self, frame: LoopFrame) {
+        for (base_sym, dot_span, full_span) in frame.pending_primed_dots {
+            if let Some(&init_sp) = frame.inits.get(&base_sym) {
+                let name = self.interner.resolve(base_sym).unwrap_or("_").to_owned();
+                let init_at = Span::new(init_sp.file, init_sp.start, init_sp.start);
+                self.push_error(SyntaxError::DotOnStateUpdate {
+                    dot_span,
+                    name,
+                    init_name_start: Some(init_at),
+                    span: full_span,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn record_loop_init(&mut self, sym: SymId, name_span: Span) {
+        if let Some(frame) = self.loop_frames.last_mut()
+            && frame.block_depth == self.in_block_depth
+        {
+            frame.inits.entry(sym).or_insert(name_span);
+        }
     }
 }

@@ -87,10 +87,19 @@ impl Parser<'_> {
         let start = self.current().span;
         let local_tok = self.eat_kw(Keyword::Local);
         let local = local_tok.is_some();
+        if let Some(tok) = local_tok
+            && self.is_dot_assign()
+            && self.in_block_depth > 0
+        {
+            self.emit_retired_local(tok.span);
+        }
+        self.consume_top_level_leading_dot();
 
         match self.peek() {
             TokenKind::Kw(Keyword::Initial) if local => {
-                if let Some(tok) = local_tok {
+                if let Some(tok) = local_tok
+                    && !self.is_dot_assign()
+                {
                     self.emit_local_initial_error(tok.span);
                 }
                 let _ = self.parse_initial_stmt(start);
@@ -102,11 +111,27 @@ impl Parser<'_> {
             TokenKind::Kw(Keyword::Type) => self.parse_type_alias(start, local),
             _ if self.looks_like_method_decl() => self.parse_method(start, local),
             _ if self.looks_like_function_decl() => self.parse_function(start, local),
+            _ if self.in_block_depth > 0 && self.looks_like_dot_indexed_def_at(self.pos) => {
+                self.parse_dot_indexed_def_decl(start)
+            }
             _ if self.looks_like_indexed_def_at(self.pos) => {
                 self.parse_indexed_def_decl(start, local)
             }
+            _ if self.looks_like_ack_push_at(self.pos) => self.parse_ack_push_decl(start),
             _ if self.looks_like_push() => self.parse_push_decl(start),
+            _ if self.looks_like_tuple_destruct_at(self.pos) => {
+                self.parse_tuple_destruct_decl(start, local)
+            }
+            _ if self.looks_like_record_destruct_at(self.pos) => {
+                self.parse_record_destruct_decl(start, local)
+            }
+            _ if self.in_block_depth > 0 && self.looks_like_dot_binding_at(self.pos) => {
+                self.parse_dot_binding_decl(start, local)
+            }
             _ if self.looks_like_binding() => self.parse_binding_decl(start, local),
+            _ if self.looks_like_dot_binding_at(self.pos) => {
+                self.parse_dot_binding_decl(start, local)
+            }
             _ if self.looks_like_signature() => self.parse_signature_decl(start, local),
             _ => {
                 let decl_pos = self.pos;

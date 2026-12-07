@@ -359,6 +359,7 @@ impl Parser<'_> {
         }
         let mut stmts = Vec::new();
         let mut tail = None;
+        self.in_block_depth += 1;
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             let before = self.pos;
             match self.parse_block_item(stmts.is_empty()) {
@@ -372,6 +373,7 @@ impl Parser<'_> {
                 self.bump();
             }
         }
+        self.in_block_depth = self.in_block_depth.saturating_sub(1);
         self.expect_close("{", start, TokenKind::RBrace);
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::Block { stmts, tail }, span)

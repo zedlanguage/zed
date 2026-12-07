@@ -3,9 +3,9 @@
 
 use zed_intern::SymId;
 
-use crate::ast::{BoundaryItem, CallArg, ExprId, IndexKey, InitTarget};
+use crate::ast::{BoundaryItem, CallArg, ExprId, IndexKey};
 
-use super::{Fmt, PREC_LAMBDA, PREC_POSTFIX, PREC_REDUCE, TPREC_BOUNDS};
+use super::{Fmt, PREC_LAMBDA, PREC_POSTFIX, PREC_REDUCE};
 
 impl Fmt<'_> {
     pub(super) fn expand_loop(&mut self, step_var: Option<SymId>, body: ExprId, ind: usize) {
@@ -43,54 +43,6 @@ impl Fmt<'_> {
         self.push_str(" with ");
         self.push_sym(facet);
         self.push_expr_call_args(id, args, ind);
-    }
-
-    pub(super) fn expand_initial(
-        &mut self,
-        target: &InitTarget,
-        value: ExprId,
-        carry_forward: bool,
-        ind: usize,
-    ) {
-        self.push_str("initial ");
-        match target {
-            InitTarget::Typed { name, ty } => {
-                self.push_sym(*name);
-                self.push_str(": ");
-                self.push_ty(*ty, TPREC_BOUNDS);
-            }
-            InitTarget::Names(names) => {
-                for (i, &name) in names.iter().enumerate() {
-                    if i > 0 {
-                        self.push_str(", ");
-                    }
-                    self.push_sym(name);
-                }
-            }
-            InitTarget::FrameBoundary {
-                loop_name,
-                facet,
-                keys,
-                field,
-            } => {
-                self.push_sym(*loop_name);
-                self.push_str("::");
-                self.push_sym(*facet);
-                self.push_index_keys(keys, ind);
-                self.push_char('.');
-                self.push_sym(*field);
-            }
-            InitTarget::Indexed { name, keys } => {
-                self.push_sym(*name);
-                self.push_index_keys(keys, ind);
-            }
-        }
-        self.push_str(" = ");
-        self.push_expr(value, PREC_LAMBDA, ind, false);
-        if carry_forward {
-            self.push_str(" with carryForward");
-        }
-        self.push_char(';');
     }
 
     pub(super) fn push_indexed_def(

@@ -8,6 +8,7 @@
 
 mod canon;
 mod canon_decl;
+mod canon_dot_assign;
 mod canon_error;
 mod canon_expr;
 mod canon_expr_ext;
@@ -17,6 +18,7 @@ mod canon_trivia;
 mod canon_ty_pat;
 mod decl;
 pub mod doc;
+mod dot_assign;
 mod expr;
 #[path = "gen.rs"]
 mod gen_fmt;
@@ -28,13 +30,20 @@ pub use canon::{
     CanonicalFormatError, CanonicalFormatOutput, format_module_canonical, format_source_canonical,
     verify_formatted_ast_equality,
 };
+pub use canon_dot_assign::{
+    format_module_canonical_with_mode, format_source_canonical_with_mode,
+    format_source_canonical_with_options,
+};
 pub use doc::{CANON_INDENT_WIDTH, CANON_LINE_WIDTH, DocArena, DocId};
+pub use dot_assign::{
+    FormatOptions, format_expr_with_mode, format_module_with_mode, format_stmt_with_mode,
+};
 pub use prec::infix_operand_needs_parens;
 
 use zed_intern::{Interner, SymId};
 
 use crate::ast::{
-    AstArena, CallArg, DeclId, ExprId, Param, PatId, SortDir, StmtId, TypeArg, TypeId,
+    AstArena, CallArg, DeclId, ExprId, Param, PatId, SortDir, StmtId, SyntaxMode, TypeArg, TypeId,
 };
 
 pub(super) const PREC_LAMBDA: u8 = 0;
@@ -144,21 +153,31 @@ pub(super) enum FmtTask {
 pub(super) struct Fmt<'a> {
     pub(super) arena: &'a AstArena,
     pub(super) interner: &'a Interner,
+    pub(super) mode: SyntaxMode,
     pub(super) out: String,
     pub(super) work: Vec<FmtTask>,
 }
 
 impl<'a> Fmt<'a> {
     fn new(arena: &'a AstArena, interner: &'a Interner) -> Self {
+        Self::new_with_mode(arena, interner, arena.syntax_mode())
+    }
+
+    pub(super) fn new_with_mode(
+        arena: &'a AstArena,
+        interner: &'a Interner,
+        mode: SyntaxMode,
+    ) -> Self {
         Self {
             arena,
             interner,
+            mode,
             out: String::new(),
             work: Vec::new(),
         }
     }
 
-    fn run(&mut self) {
+    pub(super) fn run(&mut self) {
         while let Some(task) = self.work.pop() {
             let base = self.work.len();
             match task {
@@ -331,7 +350,10 @@ impl<'a> Fmt<'a> {
             } else if let Some(label) = arg.label {
                 self.push_sym(label);
                 self.push_char(':');
-                if let Some(val) = arg.value {
+                if let Some(val) = arg.value
+                    && !(self.mode == SyntaxMode::DotAssign
+                        && dot_assign::can_pun_call_arg(self.arena, self.interner, label, val))
+                {
                     self.push_char(' ');
                     self.push_expr(val, PREC_LAMBDA, ind, false);
                 }

@@ -211,6 +211,122 @@ pub enum SyntaxError {
         /// Span from end of `break` through end of the stray value for clean deletion repair.
         delete_span: Span,
     },
+    /// Retired `local` keyword inside a block body under default-local syntax.
+    #[error("`local` is retired inside block bodies (bindings are local by default)")]
+    RetiredLocalBinding {
+        /// Span of the `local` keyword.
+        local_span: Span,
+        /// Span covering `local ` for clean deletion repair.
+        delete_span: Span,
+        /// Primary error span.
+        span: Span,
+    },
+    /// Leading `.` exposure used on a unit top-level declaration.
+    #[error("leading `.` exposure is not permitted at unit top-level")]
+    TopLevelDotBinding {
+        /// Span of the leading `.` token.
+        dot_span: Span,
+        /// Primary error span.
+        span: Span,
+    },
+    /// Leading `.` applied to wildcard `_`.
+    #[error("wildcard `_` cannot be dot-exposed (`._`)")]
+    DotWildcard {
+        /// Span of the leading `.` token.
+        dot_span: Span,
+        /// Span covering `._`.
+        span: Span,
+    },
+    /// Redundant inner `.` inside whole-group dot-exposed destructuring.
+    #[error("redundant inner `.` inside whole-group dot-exposed destructuring")]
+    RedundantDotExposure {
+        /// Span of the outer whole-group `.`.
+        outer_dot_span: Span,
+        /// Span of the redundant inner `.`.
+        inner_dot_span: Span,
+        /// Primary error span.
+        span: Span,
+    },
+    /// Whole-group dot shorthand exposing zero named targets (`.(_, _)` or `.{ a: _ }`).
+    #[error("whole-group dot exposure contains only wildcards")]
+    EmptyDotExposure {
+        /// Span of the leading `.` token.
+        dot_span: Span,
+        /// Span covering the destructuring LHS.
+        span: Span,
+    },
+    /// Leading `.` used in expression position instead of a block-binding LHS.
+    #[error("leading `.` is only valid on block-binding LHS targets, not expressions")]
+    LeadingDotExpr {
+        /// Span of the leading `.` token.
+        dot_span: Span,
+        /// Primary error span.
+        span: Span,
+    },
+    /// Leading `.` applied to a next-state update (`.x'`) or frame boundary.
+    #[error("leading `.` is not allowed on next-state update `{name}'` or frame boundary")]
+    DotOnStateUpdate {
+        /// Span of the leading `.` token.
+        dot_span: Span,
+        /// Un-primed variable name.
+        name: String,
+        /// Optional zero-width insertion span before the matching `initial <name>`.
+        init_name_start: Option<Span>,
+        /// Primary error span.
+        span: Span,
+    },
+    /// Mixed brace-less `then <expr>` and braced `{ ... }` branches in one `if..else` chain.
+    #[error("cannot mix brace-less `then` and braced `{{ ... }}` branches in an `if..else` chain")]
+    MixedIfBranchForm {
+        /// Primary error span.
+        span: Span,
+        /// Structured verified repair metadata.
+        repair: MixedIfRepair,
+    },
+    /// Brace-less `if cond then expr` omits its required `else` branch.
+    #[error("brace-less `if ... then` expression requires a matching `else` branch")]
+    IfThenMissingElse {
+        /// Zero-width span at the end of the `then` branch for inserting ` else ...`.
+        insert_else_at: Span,
+        /// Span from `then` up to the start of the branch expression.
+        then_to_body_open: Span,
+        /// Zero-width span at the end of the branch expression.
+        body_end: Span,
+        /// Primary error span.
+        span: Span,
+    },
+    /// Missing `;` before `.x = expr;` after a preceding expression statement.
+    #[error("unexpected `=` after member access; missing `;` before dot-exposed binding")]
+    MissingSemiBeforeDotBind {
+        /// Zero-width span immediately before `.`.
+        dot_start: Span,
+        /// Span of the `=` token.
+        eq_span: Span,
+        /// Primary error span.
+        span: Span,
+    },
+}
+
+/// Repair strategy metadata for [`SyntaxError::MixedIfBranchForm`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MixedIfRepair {
+    /// Wrap a bare expression `else` arm in `{ ... }` to match braced block form.
+    WrapExprInBraces {
+        /// Zero-width span at the start of the bare expression arm.
+        arm_start: Span,
+        /// Zero-width span at the end of the bare expression arm.
+        arm_end: Span,
+    },
+    /// Remove `then ` to convert a mixed branch to braced block form.
+    SwitchThenToBlock {
+        /// Span covering `then` (and optional trailing space).
+        then_delete_span: Span,
+    },
+    /// Insert `then ` before a block arm in a brace-less `if..then..else` chain.
+    InsertThenBeforeBlock {
+        /// Zero-width span at the opening `{` of the block arm.
+        block_start: Span,
+    },
 }
 
 impl SyntaxError {
@@ -241,7 +357,17 @@ impl SyntaxError {
             | Self::WildcardInInitial { span }
             | Self::LocalInitial { span, .. }
             | Self::CarryForwardOnKeyedInitial { span, .. }
-            | Self::BreakWithValue { span, .. } => *span,
+            | Self::BreakWithValue { span, .. }
+            | Self::RetiredLocalBinding { span, .. }
+            | Self::TopLevelDotBinding { span, .. }
+            | Self::DotWildcard { span, .. }
+            | Self::RedundantDotExposure { span, .. }
+            | Self::EmptyDotExposure { span, .. }
+            | Self::LeadingDotExpr { span, .. }
+            | Self::DotOnStateUpdate { span, .. }
+            | Self::MixedIfBranchForm { span, .. }
+            | Self::IfThenMissingElse { span, .. }
+            | Self::MissingSemiBeforeDotBind { span, .. } => *span,
         }
     }
 }

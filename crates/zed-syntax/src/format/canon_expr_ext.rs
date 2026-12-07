@@ -8,7 +8,7 @@ use crate::ast::{
     DisplayExpr, ElseArm, Expr, ExprId, FieldUpdate, MatchArm, Param, RecordField, StmtId,
 };
 
-use super::canon::{BuildTask, CanonFmt};
+use super::canon::CanonFmt;
 use super::prec::{ends_with_open_if_of, expr_prec_of, needs_brace_body_parens_of};
 use super::{PREC_ELSE, PREC_LAMBDA, PREC_OR, PREC_REDUCE};
 
@@ -33,7 +33,7 @@ impl CanonFmt<'_> {
                 cond,
                 then_branch,
                 else_branch,
-            } => self.expand_if(*cond, *then_branch, *else_branch),
+            } => self.expand_if_with_style(id, *cond, *then_branch, *else_branch),
             Expr::Else { expr: base, arms } => self.expand_else(*base, arms),
             Expr::Match { scrutinee, arms } => self.expand_match(*scrutinee, arms, span_end),
             Expr::With { base, updates } => self.expand_with(*base, updates, span_end),
@@ -322,23 +322,6 @@ impl CanonFmt<'_> {
         }
         self.push_static(" -> ");
         self.push_arrow_body(body, PREC_LAMBDA);
-    }
-
-    fn expand_if(&mut self, cond: ExprId, then_branch: ExprId, else_branch: Option<ExprId>) {
-        self.push_static("if ");
-        self.push_expr(cond, PREC_ELSE, true);
-        self.push_char(' ');
-        self.push_expr(then_branch, PREC_LAMBDA, false);
-        if let Some(eb) = else_branch {
-            let then_end = self.expr_end(then_branch);
-            let else_start = self.expr_start(eb);
-            self.tasks.push(BuildTask::DrainIfElseComments {
-                then_end,
-                else_start,
-            });
-            self.push_static("else ");
-            self.push_expr(eb, PREC_LAMBDA, false);
-        }
     }
 
     fn expand_else(&mut self, base: ExprId, arms: &[ElseArm]) {

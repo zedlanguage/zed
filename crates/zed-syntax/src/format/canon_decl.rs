@@ -6,8 +6,8 @@
 use zed_intern::SymId;
 
 use crate::ast::{
-    Annot, BindTarget, Decl, DeclId, Expr, ExprId, ImportKind, PushTarget, Stmt, StmtId,
-    StructField, TestCase, TypeId, TypeParamDecl,
+    Annot, Decl, DeclId, Expr, ExprId, ImportKind, PushTarget, Stmt, StmtId, StructField, TestCase,
+    TypeParamDecl,
 };
 
 use super::canon::{BuildTask, CanonFmt};
@@ -72,15 +72,15 @@ impl CanonFmt<'_> {
                 targets,
                 ty,
                 value,
-            } => self.push_bind(*local, targets, *ty, *value),
+            } => self.push_decl_bind_aware(id, *local, targets, *ty, *value),
             Decl::IndexedDef {
                 local,
                 name,
                 keys,
                 value,
                 boundaries,
-            } => self.push_indexed_def(*local, *name, keys, *value, boundaries),
-            Decl::Push { target, value } => self.push_push(target, *value),
+            } => self.push_decl_indexed_aware(id, *local, *name, keys, *value, boundaries),
+            Decl::Push { target, value } => self.push_decl_push_aware(id, target, *value),
             Decl::Annotated {
                 annots,
                 decl: inner,
@@ -181,12 +181,12 @@ impl CanonFmt<'_> {
                 targets,
                 ty,
                 value,
-            } => self.push_bind(*local, targets, *ty, *value),
+            } => self.push_stmt_bind_aware(id, *local, targets, *ty, *value),
             Stmt::Initial {
                 target,
                 value,
                 carry_forward,
-            } => self.expand_initial(target, *value, *carry_forward),
+            } => self.push_stmt_initial_aware(id, target, *value, *carry_forward),
             Stmt::While(cond) => {
                 self.push_static("while ");
                 self.push_expr(*cond, PREC_LAMBDA, false);
@@ -203,7 +203,7 @@ impl CanonFmt<'_> {
                 keys,
                 value,
                 boundaries,
-            } => self.push_indexed_def(false, *name, keys, *value, boundaries),
+            } => self.push_stmt_indexed_aware(id, *name, keys, *value, boundaries),
             Stmt::Return(vals) => {
                 self.push_static("return");
                 for (i, &v) in vals.iter().enumerate() {
@@ -212,7 +212,7 @@ impl CanonFmt<'_> {
                 }
                 self.push_char(';');
             }
-            Stmt::Push { target, value } => self.push_push(target, *value),
+            Stmt::Push { target, value } => self.push_stmt_push_aware(id, target, *value),
             Stmt::Expr(e) => self.push_expr_stmt(*e),
             Stmt::Decl(d) => self.push_decl(*d),
             Stmt::Error => self.push_static("/* error */;"),
@@ -351,35 +351,7 @@ impl CanonFmt<'_> {
         }
     }
 
-    fn push_bind(
-        &mut self,
-        local: bool,
-        targets: &[BindTarget],
-        ty: Option<TypeId>,
-        value: ExprId,
-    ) {
-        if local {
-            self.push_static("local ");
-        }
-        for (i, t) in targets.iter().enumerate() {
-            if i > 0 {
-                self.push_static(", ");
-            }
-            match *t {
-                BindTarget::Name(sym) => self.push_sym(sym),
-                BindTarget::Wild => self.push_char('_'),
-            }
-        }
-        if let Some(t) = ty {
-            self.push_static(": ");
-            self.push_ty(t, TPREC_BOUNDS);
-        }
-        self.push_static(" = ");
-        self.push_expr(value, PREC_LAMBDA, false);
-        self.push_char(';');
-    }
-
-    fn push_push(&mut self, target: &PushTarget, value: ExprId) {
+    pub(super) fn push_push_inner(&mut self, target: &PushTarget, value: ExprId) {
         self.push_path(&target.path);
         if let Some(port) = target.port {
             self.push_static("::");

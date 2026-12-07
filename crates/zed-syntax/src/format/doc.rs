@@ -1,5 +1,5 @@
-//! Flat-arena strictly iterative `O(n)` Wadler–Lindig 100-column layout engine
-//! (`R9-01b/canon-fmt`, `design/02-03 §6`).
+//! Flat-arena strictly iterative `O(n)` Wadler–Lindig 110-column layout engine
+//! (`design/02-03 §6`).
 //!
 //! Zero recursive `Box<Doc>` trees: all documents live in a flat `Vec<DocNode>`
 //! with `Copy` [`DocId`] handles. Because child [`DocId`]s are allocated before
@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 /// Opinionated non-configurable target line width in Unicode scalar columns (`design/02-03 §6`).
-pub const CANON_LINE_WIDTH: usize = 100;
+pub const CANON_LINE_WIDTH: usize = 110;
 
 /// Opinionated non-configurable block/continuation indentation width (`design/02-03 §§4, 6`).
 pub const CANON_INDENT_WIDTH: usize = 2;

@@ -62,7 +62,7 @@ impl Fmt<'_> {
                 cond,
                 then_branch,
                 else_branch,
-            } => self.expand_if(*cond, *then_branch, *else_branch, ind),
+            } => self.expand_if_with_style(id, *cond, *then_branch, *else_branch, ind),
             Expr::Else { expr: base, arms } => self.expand_else(*base, arms, ind),
             Expr::Match { scrutinee, arms } => self.expand_match(*scrutinee, arms, ind),
             Expr::With { base, updates } => self.expand_with(*base, updates, ind),
@@ -320,23 +320,6 @@ impl Fmt<'_> {
         }
         self.push_str(" -> ");
         self.push_arrow_body(body, PREC_LAMBDA, ind);
-    }
-
-    fn expand_if(
-        &mut self,
-        cond: ExprId,
-        then_branch: ExprId,
-        else_branch: Option<ExprId>,
-        ind: usize,
-    ) {
-        self.push_str("if ");
-        self.push_expr(cond, PREC_ELSE, ind, true);
-        self.push_char(' ');
-        self.push_expr(then_branch, PREC_LAMBDA, ind, false);
-        if let Some(eb) = else_branch {
-            self.push_str(" else ");
-            self.push_expr(eb, PREC_LAMBDA, ind, false);
-        }
     }
 
     fn expand_else(&mut self, base: ExprId, arms: &[ElseArm], ind: usize) {

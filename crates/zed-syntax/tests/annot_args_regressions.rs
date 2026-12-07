@@ -339,7 +339,7 @@ fn block_annotated_wildcards_negated_expr_stmts_and_bare_asc_trailing_comma() ->
     }
 
     // Verify bare `asc` at the end of a wrapped multiline call still receives a trailing comma.
-    let long_call = "r = very_long_sort_function_name(first_argument_value, second_argument_value, third_argument_value, asc);\n";
+    let long_call = "r = very_long_sort_function_name(first_argument_value, second_argument_value, third_argument_value, fourth_argument_value, asc);\n";
     let canon = format_source_canonical(FileId(690), long_call)?;
     assert!(
         canon.formatted.contains("asc,\n"),

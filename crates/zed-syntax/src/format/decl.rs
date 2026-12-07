@@ -3,8 +3,8 @@
 use zed_intern::SymId;
 
 use crate::ast::{
-    Annot, BindTarget, Decl, DeclId, Expr, ExprId, ImportKind, PushTarget, Stmt, StmtId,
-    StructField, TestCase, TypeId, TypeParamDecl,
+    Annot, Decl, DeclId, Expr, ExprId, ImportKind, PushTarget, Stmt, StmtId, StructField, TestCase,
+    TypeParamDecl,
 };
 
 use super::prec::annot_decl_expr_needs_parens;
@@ -45,15 +45,9 @@ impl Fmt<'_> {
                 targets,
                 ty,
                 value,
-            } => self.push_bind(*local, targets, *ty, *value, ind),
-            Decl::IndexedDef {
-                local,
-                name,
-                keys,
-                value,
-                boundaries,
-            } => self.push_indexed_def(*local, *name, keys, *value, boundaries, ind),
-            Decl::Push { target, value } => self.push_push(target, *value, ind),
+            } => self.push_decl_bind_aware(id, *local, targets, *ty, *value, ind),
+            Decl::IndexedDef { .. } => self.push_decl_indexed_aware(id, ind),
+            Decl::Push { target, value } => self.push_decl_push_aware(id, target, *value, ind),
             Decl::Annotated { annots, decl } => {
                 for (idx, a) in annots.iter().enumerate() {
                     self.push_annot(id, u32::try_from(idx).unwrap_or(u32::MAX), a, ind);
@@ -145,12 +139,12 @@ impl Fmt<'_> {
                 targets,
                 ty,
                 value,
-            } => self.push_bind(*local, targets, *ty, *value, ind),
+            } => self.push_stmt_bind_aware(id, *local, targets, *ty, *value, ind),
             Stmt::Initial {
                 target,
                 value,
                 carry_forward,
-            } => self.expand_initial(target, *value, *carry_forward, ind),
+            } => self.push_stmt_initial_aware(id, target, *value, *carry_forward, ind),
             Stmt::While(cond) => {
                 self.push_str("while ");
                 self.push_expr(*cond, PREC_LAMBDA, ind, false);
@@ -167,7 +161,7 @@ impl Fmt<'_> {
                 keys,
                 value,
                 boundaries,
-            } => self.push_indexed_def(false, *name, keys, *value, boundaries, ind),
+            } => self.push_stmt_indexed_aware(id, *name, keys, *value, boundaries, ind),
             Stmt::Return(vals) => {
                 self.push_str("return");
                 for (i, &v) in vals.iter().enumerate() {
@@ -176,7 +170,7 @@ impl Fmt<'_> {
                 }
                 self.push_char(';');
             }
-            Stmt::Push { target, value } => self.push_push(target, *value, ind),
+            Stmt::Push { target, value } => self.push_stmt_push_aware(id, target, *value, ind),
             Stmt::Expr(e) => self.push_expr_stmt(*e, ind),
             Stmt::Decl(d) => self.push_decl(*d, ind),
             Stmt::Error => self.out.push_str("/* error */;"),
@@ -193,18 +187,6 @@ impl Fmt<'_> {
             self.push_char('[');
             self.push_expr(key, PREC_LAMBDA, ind, false);
             self.push_char(']');
-        }
-    }
-
-    fn push_targets(&mut self, targets: &[BindTarget]) {
-        for (i, t) in targets.iter().enumerate() {
-            if i > 0 {
-                self.push_str(", ");
-            }
-            match *t {
-                BindTarget::Name(sym) => self.push_sym(sym),
-                BindTarget::Wild => self.push_char('_'),
-            }
         }
     }
 
@@ -225,28 +207,7 @@ impl Fmt<'_> {
         self.push_char(')');
     }
 
-    fn push_bind(
-        &mut self,
-        local: bool,
-        targets: &[BindTarget],
-        ty: Option<TypeId>,
-        value: ExprId,
-        ind: usize,
-    ) {
-        if local {
-            self.push_str("local ");
-        }
-        self.push_targets(targets);
-        if let Some(t) = ty {
-            self.push_str(": ");
-            self.push_ty(t, TPREC_BOUNDS);
-        }
-        self.push_str(" = ");
-        self.push_expr(value, PREC_LAMBDA, ind, false);
-        self.push_char(';');
-    }
-
-    fn push_push(&mut self, target: &PushTarget, value: ExprId, ind: usize) {
+    pub(super) fn push_push_inner(&mut self, target: &PushTarget, value: ExprId, ind: usize) {
         self.push_target(target, ind);
         self.push_str(" <- ");
         self.push_expr(value, PREC_LAMBDA, ind, false);

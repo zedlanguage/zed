@@ -267,15 +267,33 @@ pub(crate) fn comment_anchors_from_trivia(
     trivia: &SourceTrivia,
     tokens: &[Token],
 ) -> Vec<(u32, String)> {
+    comment_anchors_excluding(trivia, tokens, &[])
+}
+
+#[must_use]
+pub(crate) fn comment_anchors_excluding(
+    trivia: &SourceTrivia,
+    tokens: &[Token],
+    excluded_tok_starts: &[u32],
+) -> Vec<(u32, String)> {
     let mut out = Vec::with_capacity(trivia.comments.len());
     let mut tok_idx = 0usize;
+    let mut excl_idx = 0usize;
     let mut anchor: u32 = 0;
     for comment in &trivia.comments {
         while let Some(tok) = tokens.get(tok_idx) {
             if tok.kind == TokenKind::Eof || tok.span.start.as_usize() >= comment.start as usize {
                 break;
             }
-            if is_anchor_token(tok.kind) {
+            let start = tok.span.start.0;
+            while excluded_tok_starts
+                .get(excl_idx)
+                .is_some_and(|&s| s < start)
+            {
+                excl_idx += 1;
+            }
+            let excluded = excluded_tok_starts.get(excl_idx) == Some(&start);
+            if !excluded && is_anchor_token(tok.kind) {
                 anchor = anchor.saturating_add(1);
             }
             tok_idx += 1;

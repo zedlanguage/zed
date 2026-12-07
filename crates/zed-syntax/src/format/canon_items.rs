@@ -7,11 +7,12 @@
 use zed_intern::SymId;
 
 use crate::ast::{
-    Annot, AstArena, BindTarget, BoundaryItem, CallArg, DeclId, ExprId, ForGen, IndexKey,
-    InitTarget, Param, PatId, SortDir, StringPart, TypeArg, TypeParamDecl,
+    Annot, AstArena, BindTarget, BoundaryItem, CallArg, DeclId, ExprId, ForGen, IndexKey, Param,
+    PatId, SortDir, StringPart, SyntaxMode, TypeArg, TypeParamDecl,
 };
 
 use super::canon::CanonFmt;
+use super::dot_assign::can_pun_call_arg;
 use super::{PREC_ELSE, PREC_LAMBDA, PREC_OR, TPREC_BOUNDS};
 
 impl CanonFmt<'_> {
@@ -159,8 +160,17 @@ impl CanonFmt<'_> {
                     self.push_sym(label);
                     self.push_char(':');
                     if let Some(val) = arg.value {
-                        self.push_char(' ');
-                        self.push_expr(val, PREC_LAMBDA, false);
+                        let pun = self.mode == SyntaxMode::DotAssign
+                            && !self.has_comments_in(arg.span.start.0, arg.span.end.0)
+                            && can_pun_call_arg(self.arena, self.interner, label, val);
+                        if pun {
+                            if let Some(sp) = self.arena.expr_span(val) {
+                                self.punned_val_starts.push(sp.start.0);
+                            }
+                        } else {
+                            self.push_char(' ');
+                            self.push_expr(val, PREC_LAMBDA, false);
+                        }
                     }
                 } else if let Some(val) = arg.value {
                     self.push_expr(val, PREC_LAMBDA, false);
@@ -181,53 +191,6 @@ impl CanonFmt<'_> {
         }
         self.push_char(')');
         self.end_group();
-    }
-
-    pub(super) fn expand_initial(
-        &mut self,
-        target: &InitTarget,
-        value: ExprId,
-        carry_forward: bool,
-    ) {
-        self.push_static("initial ");
-        match target {
-            InitTarget::Typed { name, ty } => {
-                self.push_sym(*name);
-                self.push_static(": ");
-                self.push_ty(*ty, TPREC_BOUNDS);
-            }
-            InitTarget::Names(names) => {
-                for (i, &name) in names.iter().enumerate() {
-                    if i > 0 {
-                        self.push_static(", ");
-                    }
-                    self.push_sym(name);
-                }
-            }
-            InitTarget::FrameBoundary {
-                loop_name,
-                facet,
-                keys,
-                field,
-            } => {
-                self.push_sym(*loop_name);
-                self.push_static("::");
-                self.push_sym(*facet);
-                self.push_index_keys(keys);
-                self.push_char('.');
-                self.push_sym(*field);
-            }
-            InitTarget::Indexed { name, keys } => {
-                self.push_sym(*name);
-                self.push_index_keys(keys);
-            }
-        }
-        self.push_static(" = ");
-        self.push_expr(value, PREC_LAMBDA, false);
-        if carry_forward {
-            self.push_static(" with carryForward");
-        }
-        self.push_char(';');
     }
 
     pub(super) fn push_indexed_def(
@@ -264,6 +227,10 @@ impl CanonFmt<'_> {
         }
         self.push_char(';');
         self.end_group();
+    }
+
+    pub(super) fn push_index_keys_pub(&mut self, keys: &[IndexKey]) {
+        self.push_index_keys(keys);
     }
 
     fn push_index_keys(&mut self, keys: &[IndexKey]) {

@@ -171,74 +171,76 @@ impl EqCtx<'_> {
     }
 
     pub(super) fn step_decl(&mut self, d1: DeclId, d2: DeclId) -> Result<(), AstMismatch> {
-        let ok = match (self.a.decl(d1), self.b.decl(d2)) {
-            (
-                Some(Decl::Import {
-                    path: p1,
-                    kind: k1,
-                    pin: n1,
-                }),
-                Some(Decl::Import {
-                    path: p2,
-                    kind: k2,
-                    pin: n2,
-                }),
-            ) => {
-                let kind_ok = match (k1, k2) {
-                    (ImportKind::Unit { alias: a1 }, ImportKind::Unit { alias: a2 }) => {
-                        self.opt_sym_eq(*a1, *a2)
-                    }
-                    (
-                        ImportKind::Selective { names: ns1 },
-                        ImportKind::Selective { names: ns2 },
-                    ) => self.sym_slice_eq(ns1, ns2),
-                    _ => false,
-                };
-                self.sym_slice_eq(p1, p2)
-                    && kind_ok
-                    && self.opt_sym_eq(*n1, *n2)
-                    && self.opt_sym_eq(self.a.import_pin_annot(d1), self.b.import_pin_annot(d2))
-            }
-            (
-                Some(Decl::Struct {
-                    local: l1,
-                    name: n1,
-                    type_params: tp1,
-                    fields: f1,
-                }),
-                Some(Decl::Struct {
-                    local: l2,
-                    name: n2,
-                    type_params: tp2,
-                    fields: f2,
-                }),
-            ) => {
-                l1 == l2
-                    && self.sym_eq(*n1, *n2)
-                    && self.push_type_param_decls(tp1, tp2)
-                    && f1.len() == f2.len()
-                    && f1.iter().zip(f2).all(|(x, y)| self.push_struct_field(x, y))
-                    && self.opt_sym_eq(self.a.struct_grammar(d1), self.b.struct_grammar(d2))
-            }
-            (
-                Some(Decl::TypeAlias {
-                    local: l1,
-                    name: n1,
-                    type_params: tp1,
-                    ty: t1,
-                }),
-                Some(Decl::TypeAlias {
-                    local: l2,
-                    name: n2,
-                    type_params: tp2,
-                    ty: t2,
-                }),
-            ) => {
-                self.work.push(EqTask::Type(*t1, *t2));
-                l1 == l2 && self.sym_eq(*n1, *n2) && self.push_type_param_decls(tp1, tp2)
-            }
-            (x, y) => self.step_decl_callable(d1, d2, x, y),
-        };
+        let meta_ok = self.dot_meta_eq(self.a.decl_dot_meta(d1), self.b.decl_dot_meta(d2));
+        let ok = meta_ok
+            && match (self.a.decl(d1), self.b.decl(d2)) {
+                (
+                    Some(Decl::Import {
+                        path: p1,
+                        kind: k1,
+                        pin: n1,
+                    }),
+                    Some(Decl::Import {
+                        path: p2,
+                        kind: k2,
+                        pin: n2,
+                    }),
+                ) => {
+                    let kind_ok = match (k1, k2) {
+                        (ImportKind::Unit { alias: a1 }, ImportKind::Unit { alias: a2 }) => {
+                            self.opt_sym_eq(*a1, *a2)
+                        }
+                        (
+                            ImportKind::Selective { names: ns1 },
+                            ImportKind::Selective { names: ns2 },
+                        ) => self.sym_slice_eq(ns1, ns2),
+                        _ => false,
+                    };
+                    self.sym_slice_eq(p1, p2)
+                        && kind_ok
+                        && self.opt_sym_eq(*n1, *n2)
+                        && self.opt_sym_eq(self.a.import_pin_annot(d1), self.b.import_pin_annot(d2))
+                }
+                (
+                    Some(Decl::Struct {
+                        local: l1,
+                        name: n1,
+                        type_params: tp1,
+                        fields: f1,
+                    }),
+                    Some(Decl::Struct {
+                        local: l2,
+                        name: n2,
+                        type_params: tp2,
+                        fields: f2,
+                    }),
+                ) => {
+                    l1 == l2
+                        && self.sym_eq(*n1, *n2)
+                        && self.push_type_param_decls(tp1, tp2)
+                        && f1.len() == f2.len()
+                        && f1.iter().zip(f2).all(|(x, y)| self.push_struct_field(x, y))
+                        && self.opt_sym_eq(self.a.struct_grammar(d1), self.b.struct_grammar(d2))
+                }
+                (
+                    Some(Decl::TypeAlias {
+                        local: l1,
+                        name: n1,
+                        type_params: tp1,
+                        ty: t1,
+                    }),
+                    Some(Decl::TypeAlias {
+                        local: l2,
+                        name: n2,
+                        type_params: tp2,
+                        ty: t2,
+                    }),
+                ) => {
+                    self.work.push(EqTask::Type(*t1, *t2));
+                    l1 == l2 && self.sym_eq(*n1, *n2) && self.push_type_param_decls(tp1, tp2)
+                }
+                (x, y) => self.step_decl_callable(d1, d2, x, y),
+            };
         if ok {
             Ok(())
         } else {

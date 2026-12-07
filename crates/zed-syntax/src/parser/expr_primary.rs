@@ -51,10 +51,11 @@ impl Parser<'_> {
             TokenKind::LParen => self.parse_paren_or_tuple_expr(),
             TokenKind::LBracket => self.parse_array_expr(),
             TokenKind::LBrace => self.parse_expr_brace(in_head),
-            TokenKind::Kw(Keyword::If) => self.parse_if_expr(),
+            TokenKind::Kw(Keyword::If) => self.parse_if_expr_unified(),
             TokenKind::Kw(Keyword::Match) => self.parse_match_expr(),
             TokenKind::Kw(Keyword::For) => self.parse_for_expr(),
             TokenKind::Kw(Keyword::Loop) => self.parse_loop_expr(),
+            TokenKind::Dot if self.is_dot_assign() => self.parse_leading_dot_expr_recovery(in_head),
             _ => {
                 self.error_unexpected("expression", tok);
                 self.arena.alloc_expr(Expr::Error, tok.span)
@@ -114,59 +115,6 @@ impl Parser<'_> {
         self.leave_depth();
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::Array(items), span)
-    }
-
-    fn parse_if_expr(&mut self) -> ExprId {
-        let mut chain: Vec<(zed_span::Span, ExprId, ExprId)> = Vec::new();
-        let mut final_else: Option<ExprId> = None;
-        loop {
-            let start = self.bump().span; // `if`
-            let err_before = self.errors.len();
-            let cond = self.parse_head_expr();
-            self.recover_before_block(err_before);
-            let then_branch = if !self.at(TokenKind::LBrace) && self.errors.len() > err_before {
-                self.arena.alloc_expr(Expr::Error, self.current().span)
-            } else {
-                self.parse_body_block(true)
-            };
-            chain.push((start, cond, then_branch));
-            if self.at_kw(Keyword::Else)
-                && matches!(
-                    self.peek_at(1),
-                    TokenKind::Kw(Keyword::If) | TokenKind::LBrace
-                )
-            {
-                self.bump(); // `else`
-                if self.at_kw(Keyword::If) {
-                    continue;
-                }
-                final_else = Some(self.parse_body_block(true));
-            }
-            break;
-        }
-        let end_span = self.prev_span();
-        let Some((last_start, last_cond, last_then)) = chain.pop() else {
-            return self.arena.alloc_expr(Expr::Error, end_span);
-        };
-        let mut cur = self.arena.alloc_expr(
-            Expr::If {
-                cond: last_cond,
-                then_branch: last_then,
-                else_branch: final_else,
-            },
-            last_start.merge(end_span),
-        );
-        while let Some((start, cond, then_branch)) = chain.pop() {
-            cur = self.arena.alloc_expr(
-                Expr::If {
-                    cond,
-                    then_branch,
-                    else_branch: Some(cur),
-                },
-                start.merge(end_span),
-            );
-        }
-        cur
     }
 
     fn parse_match_expr(&mut self) -> ExprId {

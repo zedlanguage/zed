@@ -95,48 +95,50 @@ impl EqCtx<'_> {
     }
 
     pub(super) fn step_stmt(&mut self, s1: StmtId, s2: StmtId) -> Result<(), AstMismatch> {
-        let ok = match (self.a.stmt(s1), self.b.stmt(s2)) {
-            (
-                Some(Stmt::Bind {
-                    local: l1,
-                    targets: t1,
-                    ty: ty1,
-                    value: v1,
-                }),
-                Some(Stmt::Bind {
-                    local: l2,
-                    targets: t2,
-                    ty: ty2,
-                    value: v2,
-                }),
-            ) => {
-                self.work.push(EqTask::Expr(*v1, *v2));
-                l1 == l2 && self.push_bind_targets(t1, t2) && self.push_opt_ty(*ty1, *ty2)
-            }
-            (
-                Some(Stmt::Initial {
-                    target: t1,
-                    value: v1,
-                    carry_forward: cf1,
-                }),
-                Some(Stmt::Initial {
-                    target: t2,
-                    value: v2,
-                    carry_forward: cf2,
-                }),
-            ) => {
-                self.work.push(EqTask::Expr(*v1, *v2));
-                cf1 == cf2 && self.push_init_target(t1, t2)
-            }
-            (Some(Stmt::While(e1)), Some(Stmt::While(e2)))
-            | (Some(Stmt::Until(e1)), Some(Stmt::Until(e2)))
-            | (Some(Stmt::Expr(e1)), Some(Stmt::Expr(e2))) => {
-                self.work.push(EqTask::Expr(*e1, *e2));
-                true
-            }
-            (Some(Stmt::Break), Some(Stmt::Break)) => true,
-            (x, y) => self.step_stmt_rest(x, y),
-        };
+        let meta_ok = self.dot_meta_eq(self.a.stmt_dot_meta(s1), self.b.stmt_dot_meta(s2));
+        let ok = meta_ok
+            && match (self.a.stmt(s1), self.b.stmt(s2)) {
+                (
+                    Some(Stmt::Bind {
+                        local: l1,
+                        targets: t1,
+                        ty: ty1,
+                        value: v1,
+                    }),
+                    Some(Stmt::Bind {
+                        local: l2,
+                        targets: t2,
+                        ty: ty2,
+                        value: v2,
+                    }),
+                ) => {
+                    self.work.push(EqTask::Expr(*v1, *v2));
+                    l1 == l2 && self.push_bind_targets(t1, t2) && self.push_opt_ty(*ty1, *ty2)
+                }
+                (
+                    Some(Stmt::Initial {
+                        target: t1,
+                        value: v1,
+                        carry_forward: cf1,
+                    }),
+                    Some(Stmt::Initial {
+                        target: t2,
+                        value: v2,
+                        carry_forward: cf2,
+                    }),
+                ) => {
+                    self.work.push(EqTask::Expr(*v1, *v2));
+                    cf1 == cf2 && self.push_init_target(t1, t2)
+                }
+                (Some(Stmt::While(e1)), Some(Stmt::While(e2)))
+                | (Some(Stmt::Until(e1)), Some(Stmt::Until(e2)))
+                | (Some(Stmt::Expr(e1)), Some(Stmt::Expr(e2))) => {
+                    self.work.push(EqTask::Expr(*e1, *e2));
+                    true
+                }
+                (Some(Stmt::Break), Some(Stmt::Break)) => true,
+                (x, y) => self.step_stmt_rest(x, y),
+            };
         if ok {
             Ok(())
         } else {

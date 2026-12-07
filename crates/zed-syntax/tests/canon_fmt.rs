@@ -169,7 +169,7 @@ fn corpus_and_prelude_all_files_pass_ast_eq_and_idempotence() -> TestRes {
 
 #[test]
 fn line_width_wrapping_and_diff_clean_trailing_commas() -> TestRes {
-    assert_eq!(CANON_LINE_WIDTH, 100);
+    assert_eq!(CANON_LINE_WIDTH, 110);
     assert_eq!(CANON_INDENT_WIDTH, 2);
 
     // 1. Short containers stay single-line without trailing commas (except 1-tuples).
@@ -181,7 +181,7 @@ fn line_width_wrapping_and_diff_clean_trailing_commas() -> TestRes {
     assert!(fmt_short.contains("(a,)"));
     assert!(fmt_short.contains("{ x: a, y: b }"));
 
-    // 2. Long struct (> 100 cols) breaks with 2-space indent + trailing comma.
+    // 2. Long struct (> 110 cols) breaks with 2-space indent + trailing comma.
     let long_struct = "struct VeryLongConfigurationRecord { alpha_field_name: int, beta_field_name: int, gamma_field_name: int, delta_field_name: int = 42 }\n";
     let fmt_struct = assert_canon_idempotent("long_struct", long_struct)?;
     assert!(
@@ -196,18 +196,18 @@ fn line_width_wrapping_and_diff_clean_trailing_commas() -> TestRes {
     // 3. Long function params, call args, arrays, tuples, records, match, with, test, imports.
     let long_all = "\
 import alpha.beta.gamma.{first_symbol, second_symbol, third_symbol, fourth_symbol, fifth_symbol, sixth_symbol};\n\
-compute(first_param_name: int, second_param_name: int, third_param_name: int, fourth_param_name: int) -> int {\n\
+compute(first_param_name: int, second_param_name: int, third_param_name: int, fourth_param_name: int, fifth_param_name: int) -> int {\n\
   arr = [1000000001, 1000000002, 1000000003, 1000000004, 1000000005, 1000000006, 1000000007, 1000000008, 1000000009];\n\
   tup = (first_param_name + 100, second_param_name + 200, third_param_name + 300, fourth_param_name + 400, 500);\n\
   rec = { alpha_key: first_param_name, beta_key: second_param_name, gamma_key: third_param_name, delta_key: fourth_param_name };\n\
   upd = rec with { alpha_key = first_param_name + 1, beta_key = second_param_name + 2, gamma_key = third_param_name + 3 };\n\
   res = match first_param_name { 0 -> second_param_name + third_param_name + fourth_param_name, 1 -> second_param_name * 2, _ -> third_param_name + 99 };\n\
   call_res = helper(alpha: first_param_name, beta: second_param_name, gamma: third_param_name, delta: fourth_param_name, eps: res);\n\
-  call_res + arr[0] + tup[0] + upd.alpha_key\n\
+  call_res + arr[0] + tup[0] + upd.alpha_key + fifth_param_name\n\
 } test { (1000, 2000, 3000, 4000) -> 10000, (5000, 6000, 7000, 8000) -> 26000, (9000, 10000, 11000, 12000) -> 42000 }\n";
     let fmt_long = assert_canon_idempotent("long_all", long_all)?;
     assert!(fmt_long.contains("  sixth_symbol,\n}"));
-    assert!(fmt_long.contains("  fourth_param_name: int,\n) -> int {"));
+    assert!(fmt_long.contains("  fifth_param_name: int,\n) -> int {"));
     assert!(fmt_long.contains("  1000000009,\n  ];"));
     assert!(fmt_long.contains("  500,\n  );"));
     assert!(fmt_long.contains("  delta_key: fourth_param_name,\n  };"));
@@ -220,7 +220,7 @@ compute(first_param_name: int, second_param_name: int, third_param_name: int, fo
 
 #[test]
 fn fluent_chains_and_leading_operator_alignment() -> TestRes {
-    // Fluent method chain: inline when <= 100 cols, aligned `.method(...)` at +2 when > 100 cols.
+    // Fluent method chain: inline when <= 110 cols, aligned `.method(...)` at +2 when > 110 cols.
     let chains = "\
 short_chain(xs) = xs.filter(x -> x > 0).map(x -> x + 1);\n\
 long_chain(input_items) = input_items.filter(item -> item > 0).map(item -> item * 2 + 1).filter(item -> item < 1000).fold(0, (acc, item) -> acc + item);\n\

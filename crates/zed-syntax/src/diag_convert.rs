@@ -92,7 +92,8 @@ pub fn syntax_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
                 vec![fix],
             )
         }
-        _ => gen_error_to_diag(err),
+        _ => crate::diag_dot_assign::dot_assign_error_to_diag(err)
+            .unwrap_or_else(|| gen_error_to_diag(err)),
     }
 }
 
