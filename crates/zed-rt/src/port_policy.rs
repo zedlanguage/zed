@@ -149,6 +149,15 @@ pub enum PolicyError {
     /// Peer router received an empty peer list.
     #[error("peer list must contain at least one endpoint")]
     NoPeers,
+    /// `retry` or `hedge` was attempted on a non-idempotent external write
+    /// without an explicit idempotency-key witness (`design/05-09 §4.1`).
+    #[error("non-idempotent `{policy_kind}` refused: {detail}")]
+    NonIdempotentRetry {
+        /// Policy name (`"retry"` or `"hedge"`).
+        policy_kind: &'static str,
+        /// Human-readable reason for rejecting the non-idempotent write.
+        detail: String,
+    },
 }
 
 impl PolicyError {
@@ -179,7 +188,8 @@ impl PolicyError {
             | Self::Full { .. }
             | Self::RateLimited { .. }
             | Self::InvalidConfig { .. }
-            | Self::NoPeers => false,
+            | Self::NoPeers
+            | Self::NonIdempotentRetry { .. } => false,
         }
     }
 
@@ -187,7 +197,9 @@ impl PolicyError {
     #[must_use]
     pub const fn to_atom_word(&self) -> Word {
         match self {
-            Self::ContractMismatch { .. } => Word::atom(builtin_atom::CONTRACT_MISMATCH),
+            Self::ContractMismatch { .. } | Self::NonIdempotentRetry { .. } => {
+                Word::atom(builtin_atom::CONTRACT_MISMATCH)
+            }
             Self::BreakerOpen { .. } => Word::atom(builtin_atom::BREAKER_OPEN),
             Self::Timeout { .. } => Word::atom(builtin_atom::TIMEOUT),
             Self::Full { .. } | Self::RateLimited { .. } => Word::atom(builtin_atom::FULL),
@@ -390,6 +402,69 @@ impl CircuitBreaker {
                     opened_at_ns: now_ns,
                 };
             }
+        }
+    }
+}
+
+/// Runtime `idempotentWrite` policy descriptor enforced by `retry` and `hedge`
+/// combinators (`design/05-09 §§2, 4.1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WriteIdempotencyPolicy {
+    /// `true` iff the wrapped operation mutates external state (`writesExternal`).
+    pub writes_external: bool,
+    /// `true` iff repeated execution with identical inputs satisfies `1 == 2`.
+    pub idempotent_write: bool,
+    /// `true` iff the caller supplied an explicit deduplicating idempotency-key witness.
+    pub has_idempotency_key: bool,
+}
+
+impl WriteIdempotencyPolicy {
+    /// Pure or read-only operation (`writesExternal == false`, vacuously retry-safe).
+    pub const PURE: Self = Self {
+        writes_external: false,
+        idempotent_write: true,
+        has_idempotency_key: false,
+    };
+
+    /// Idempotent external write (`writesExternal == true, idempotentWrite == true`).
+    pub const IDEMPOTENT_WRITE: Self = Self {
+        writes_external: true,
+        idempotent_write: true,
+        has_idempotency_key: false,
+    };
+
+    /// Non-idempotent external write (`writesExternal == true, idempotentWrite == false`).
+    pub const NON_IDEMPOTENT_WRITE: Self = Self {
+        writes_external: true,
+        idempotent_write: false,
+        has_idempotency_key: false,
+    };
+
+    /// Attaches an explicit deduplicating idempotency-key witness to this policy.
+    #[must_use]
+    pub const fn with_idempotency_key(mut self) -> Self {
+        self.has_idempotency_key = true;
+        self
+    }
+
+    /// Returns `true` in `O(1)` (zero allocation) iff `retry` / `hedge` is permitted.
+    #[must_use]
+    pub const fn allows_retry_or_hedge(self) -> bool {
+        !self.writes_external || self.idempotent_write || self.has_idempotency_key
+    }
+
+    /// Validates `retry` or `hedge` legality, failing closed with
+    /// [`PolicyError::NonIdempotentRetry`] on non-idempotent writes lacking a key witness.
+    pub fn check_policy(self, policy_kind: &'static str) -> Result<(), PolicyError> {
+        if self.allows_retry_or_hedge() {
+            Ok(())
+        } else {
+            Err(PolicyError::NonIdempotentRetry {
+                policy_kind,
+                detail: format!(
+                    "`{policy_kind}` requires `idempotentWrite == true` or an explicit idempotency-key witness on `writesExternal` operations"
+                ),
+            })
         }
     }
 }

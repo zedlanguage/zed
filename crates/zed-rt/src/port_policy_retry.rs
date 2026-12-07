@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::port_policy::{Deadline, PolicyClock, PolicyError, splitmix64};
+use crate::port_policy::{Deadline, PolicyClock, PolicyError, WriteIdempotencyPolicy, splitmix64};
 use crate::port_types::CommitStrength;
 
 /// Deterministic bounded retry backoff schedule (`design/05-05 §6.2`).
@@ -135,6 +135,27 @@ impl RetryPolicy {
             });
         }
         Ok(())
+    }
+
+    /// Verifies that `policy` satisfies `design/05-09 §4.1` (`!writes_external`,
+    /// `idempotent_write == true`, or explicit idempotency-key witness).
+    pub fn validate_idempotency(self, policy: WriteIdempotencyPolicy) -> Result<(), PolicyError> {
+        policy.check_policy("retry")
+    }
+
+    /// Executes `op` with deterministic retry after enforcing [`WriteIdempotencyPolicy`].
+    ///
+    /// Fails closed with [`PolicyError::NonIdempotentRetry`] before attempt 0
+    /// whenever `writes_external && !idempotent_write && !has_idempotency_key`.
+    pub fn execute_checked<T, C: PolicyClock>(
+        self,
+        policy: WriteIdempotencyPolicy,
+        clock: &mut C,
+        deadline: Option<Deadline>,
+        op: impl FnMut(u32, &mut C) -> Result<T, PolicyError>,
+    ) -> Result<RetryOutcome<T>, PolicyError> {
+        self.validate_idempotency(policy)?;
+        self.execute(CommitStrength::Idempotent, clock, deadline, op)
     }
 
     /// Executes `op` with deterministic retry and backoff over `clock`.
@@ -272,6 +293,32 @@ impl HedgePolicy {
             });
         }
         Ok(())
+    }
+
+    /// Verifies that `policy` satisfies `design/05-09 §4.1` for tail-latency hedging.
+    pub fn validate_idempotency(self, policy: WriteIdempotencyPolicy) -> Result<(), PolicyError> {
+        policy.check_policy("hedge")
+    }
+
+    /// Races primary and optional secondary hedged calls after enforcing
+    /// [`WriteIdempotencyPolicy`], failing closed with [`PolicyError::NonIdempotentRetry`]
+    /// on non-idempotent external writes lacking a key witness.
+    pub fn execute_raced_checked<T, C: PolicyClock>(
+        self,
+        policy: WriteIdempotencyPolicy,
+        clock: &mut C,
+        deadline: Option<Deadline>,
+        primary: impl FnOnce() -> HedgeLegResult<T>,
+        secondary: impl FnOnce() -> HedgeLegResult<T>,
+    ) -> Result<HedgeOutcome<T>, PolicyError> {
+        self.validate_idempotency(policy)?;
+        self.execute_raced(
+            CommitStrength::Idempotent,
+            clock,
+            deadline,
+            primary,
+            secondary,
+        )
     }
 
     /// Races primary and optional secondary hedged calls deterministically over `clock`.

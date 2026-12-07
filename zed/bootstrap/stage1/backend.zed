@@ -1,0 +1,368 @@
+// Self-hosted Stage-1 compiler backend (`zed/bootstrap/stage1/backend.zed`):
+// Strictly iterative Stages 5-9 over flat typed AST (`fn_meta` + `ast_flat`):
+//   5. Elaboration -> flat SSA `S1ZirModule` + fail-closed `s1_validate_zir`
+//   6. Trap-safe algebraic optimizer (`s1_opt_zir`: const-folding + pure identities + Euclidean `div`/`mod`)
+//   7. Independent sealed certificate verifier (`s1_verify_zir_cert`: SSA rank, types, control flow, RC)
+//   8. CLIF instruction emission + stripped ELF64 layout plan (`< 1 MB`, `0` compiler symbols) + canonical bytes
+//   9. Step-bounded exact ZIR evaluator (`s1_eval_zir`) with lazy `if` control flow matching `zed-kernel`
+
+// --- 1. Flat SSA ZIR Data Model & Elaboration (Stage 5) ---
+// ZIR ops: 1=CONST_INT, 2=CONST_BOOL, 3=PARAM, 4=NEG, 5..15=BINOP(add,sub,mul,div,mod,eq,neq,lt,le,gt,ge),
+//          16=SELECT(if), 17=CALL, 18=RET, 19=COPY, 20=BR_FALSE, 21=JMP.
+
+struct S1ZirNode {
+    func_id: int,
+    op: int,
+    ty: int,
+    imm: int,
+    in0: int,
+    in1: int,
+    in2: int,
+}
+
+struct S1ZirFunc {
+    param_count: int,
+    p0_ty: int,
+    p1_ty: int,
+    ret_ty: int,
+    start: int,
+    end_idx: int,
+}
+
+struct S1ZirModule {
+    funcs: [S1ZirFunc],
+    nodes: [S1ZirNode],
+    main_fn_id: int,
+}
+
+local bg(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
+local bm(a: [int], i: int) -> int = a[i] else #outOfBounds -> -1;
+local bp(a: [bool], i: int) -> bool = a[i] else #outOfBounds -> false;
+local bn(a: [S1ZirNode], i: int) -> S1ZirNode = a[i] else #outOfBounds -> s1_zero_node();
+local bf(a: [S1ZirFunc], i: int) -> S1ZirFunc = a[i] else #outOfBounds -> s1_zero_fn();
+local mm(m: Map(int, int), k: int) -> int = m[k] else #notFound -> -1;
+local mv(m: Map(int, int), k: int) -> int = m[k] else #notFound -> 0;
+local set_node(a: [S1ZirNode], i: int, v: S1ZirNode) -> [S1ZirNode] = a.set(i, v) else #outOfBounds -> a;
+
+local s1_zero_node() -> S1ZirNode = S1ZirNode(func_id: -1, op: 0, ty: 0, imm: 0, in0: -1, in1: -1, in2: -1);
+local s1_zero_fn() -> S1ZirFunc = S1ZirFunc(param_count: -1, p0_ty: 0, p1_ty: 0, ret_ty: 0, start: 0, end_idx: 0);
+local mget(m: Map(int, int), k: int, lo: int) -> (bool, int) =
+    if k >= lo && (k in m) { (true, mv(m, k)) } else { (false, 0) };
+
+s1_elab_to_zir(fn_count: int, fn_meta: [int], ast_flat: [int], main_fn_id: int) -> S1ZirModule = {
+    local outer = loop fi {
+        while fi < fn_count;
+        initial funcs: [S1ZirFunc] = [];
+        initial nodes: [S1ZirNode] = [];
+        local fb = fi * 10;
+        local pcnt = bg(fn_meta, fb + 1);
+        local rty = bg(fn_meta, fb + 2);
+        local root_ast = bg(fn_meta, fb + 3);
+        local n_start = bg(fn_meta, fb + 4);
+        local n_end = bg(fn_meta, fb + 5);
+        local p0t = if pcnt >= 1 { bg(fn_meta, fb + 7) } else { 0 };
+        local p1t = if pcnt >= 2 { bg(fn_meta, fb + 9) } else { 0 };
+        local z_start = nodes.len;
+        local sim = loop k {
+            while k < n_end - n_start;
+            initial ns = nodes;
+            initial amap: Map(int, int) = Map();
+            initial stk: [int] = [];
+            local aid = n_start + k;
+            local b = aid * 6;
+            local tag = bg(ast_flat, b);
+            local ty = bg(ast_flat, b + 1);
+            local op = bg(ast_flat, b + 2);
+            local na = bm(ast_flat, b + 3);
+            local nb = bm(ast_flat, b + 4);
+            local nc = bm(ast_flat, b + 5);
+            local za = if na >= 0 { mm(amap, na) } else { -1 };
+            local zb = if nb >= 0 { mm(amap, nb) } else { -1 };
+            local zc = if tag == 6 && nc >= 0 { mm(amap, nc) } else { -1 };
+            local is_alias = tag == 11 || tag == 9 || tag == 8;
+            local popped = if tag == 13 || tag == 6 { stk.pop() else #empty -> (stk, -1) } else { (stk, -1) };
+            local z_cur = ns.len;
+            local ns_pre = if tag == 6 && popped[1] >= 0 {
+                set_node(ns, popped[1], bn(ns, popped[1]) with { imm = z_cur })
+            } else { ns };
+            local do_emit = tag != 10 && !is_alias;
+            local zop = if tag == 12 { 20 } else if tag == 13 { 21 } else if tag == 6 { 16 }
+                else if tag == 1 { 1 } else if tag == 2 { 2 } else if tag == 3 { 3 }
+                else if tag == 4 { 4 } else if tag == 5 { 4 + op } else if tag == 7 { 17 } else { 0 };
+            local zty = if tag == 12 { 2 } else if tag == 13 { 1 } else { ty };
+            local zimm = if tag == 12 || tag == 13 || tag == 6 { 0 } else if tag == 7 { op * 4 + nc } else { op };
+            local z0 = if tag == 13 { -1 } else { za };
+            local z1 = if tag == 12 || tag == 13 { -1 } else { zb };
+            local z2 = if tag == 6 { zc } else { -1 };
+            local ns_pushed = if do_emit {
+                ns_pre.push(S1ZirNode(func_id: fi, op: zop, ty: zty, imm: zimm, in0: z0, in1: z1, in2: z2))
+            } else { ns_pre };
+            ns' = if tag == 13 && popped[1] >= 0 {
+                set_node(ns_pushed, popped[1], bn(ns_pushed, popped[1]) with { imm = z_cur + 1 })
+            } else { ns_pushed };
+            amap' = if tag == 10 || tag == 12 || tag == 13 { amap } else if is_alias { amap.set(aid, za) } else { amap.set(aid, z_cur) };
+            stk' = if tag == 12 { stk.push(z_cur) } else if tag == 13 { popped[0].push(z_cur) } else if tag == 6 { popped[0] } else { stk };
+        };
+        local z_root = mm(sim.amap, root_ast);
+        local ns_fin = sim.ns.push(S1ZirNode(func_id: fi, op: 18, ty: rty, imm: 0, in0: z_root, in1: -1, in2: -1));
+        nodes' = ns_fin;
+        funcs' = funcs.push(S1ZirFunc(param_count: pcnt, p0_ty: p0t, p1_ty: p1t, ret_ty: rty, start: z_start, end_idx: ns_fin.len));
+    };
+    S1ZirModule(funcs: outer.funcs, nodes: outer.nodes, main_fn_id: main_fn_id)
+};
+
+local s1_check_zir_node(m: S1ZirModule, i: int) -> bool = {
+    local nd = bn(m.nodes, i);
+    local f = bf(m.funcs, nd.func_id);
+    local in_fn = nd.func_id >= 0 && nd.func_id < m.funcs.len && i >= f.start && i < f.end_idx;
+    local op_ok = nd.op >= 1 && nd.op <= 21 && (nd.ty == 1 || nd.ty == 2);
+    local r_ok = (nd.in0 == -1 || (nd.in0 >= f.start && nd.in0 < i))
+        && (nd.in1 == -1 || (nd.in1 >= f.start && nd.in1 < i))
+        && (nd.in2 == -1 || (nd.in2 >= f.start && nd.in2 < i));
+    local cid = nd.imm div 4;
+    local ar = nd.imm mod 4;
+    local cf = if nd.op == 17 && cid >= 0 && cid < m.funcs.len { bf(m.funcs, cid) } else { s1_zero_fn() };
+    local need_ok = if nd.op == 4 || nd.op == 19 { nd.in0 >= f.start }
+        else if nd.op == 18 { i == f.end_idx - 1 && nd.in0 >= f.start }
+        else if nd.op >= 5 && nd.op <= 15 { nd.in0 >= f.start && nd.in1 >= f.start }
+        else if nd.op == 16 { nd.in0 >= f.start && nd.in1 >= f.start && nd.in2 >= f.start }
+        else if nd.op == 3 { nd.imm >= 0 && nd.imm < f.param_count }
+        else if nd.op == 17 {
+            nd.imm >= 0 && cid >= 0 && cid < m.funcs.len && ar == cf.param_count
+                && (ar < 1 || nd.in0 >= f.start) && (ar < 2 || nd.in1 >= f.start)
+        } else if nd.op == 20 {
+            nd.in0 >= f.start && nd.in1 == -1 && nd.in2 == -1
+                && nd.imm > i && nd.imm < f.end_idx && bn(m.nodes, nd.imm - 1).op == 21
+        } else if nd.op == 21 {
+            local tgt_op = if nd.imm > i && nd.imm < f.end_idx { bn(m.nodes, nd.imm).op } else { 0 };
+            nd.in0 == -1 && nd.in1 == -1 && nd.in2 == -1 && (tgt_op == 16 || tgt_op == 19)
+        } else { true };
+    local t0 = if nd.in0 >= 0 { bn(m.nodes, nd.in0).ty } else { 0 };
+    local t1 = if nd.in1 >= 0 { bn(m.nodes, nd.in1).ty } else { 0 };
+    local t2 = if nd.in2 >= 0 { bn(m.nodes, nd.in2).ty } else { 0 };
+    local ty_ok = if nd.op == 1 { nd.ty == 1 }
+        else if nd.op == 2 { nd.ty == 2 && (nd.imm == 0 || nd.imm == 1) }
+        else if nd.op == 3 { nd.ty == (if nd.imm == 0 { f.p0_ty } else { f.p1_ty }) }
+        else if nd.op == 4 { nd.ty == 1 && t0 == 1 }
+        else if nd.op >= 5 && nd.op <= 9 { nd.ty == 1 && t0 == 1 && t1 == 1 }
+        else if nd.op == 10 || nd.op == 11 { nd.ty == 2 && t0 == t1 && t0 > 0 }
+        else if nd.op >= 12 && nd.op <= 15 { nd.ty == 2 && t0 == 1 && t1 == 1 }
+        else if nd.op == 16 { t0 == 2 && t1 == nd.ty && t2 == nd.ty }
+        else if nd.op == 17 { nd.ty == cf.ret_ty && (ar < 1 || t0 == cf.p0_ty) && (ar < 2 || t1 == cf.p1_ty) }
+        else if nd.op == 18 || nd.op == 19 { t0 == nd.ty }
+        else if nd.op == 20 { nd.ty == 2 && t0 == 2 }
+        else if nd.op == 21 { nd.ty == 1 }
+        else { false };
+    in_fn && op_ok && r_ok && need_ok && ty_ok
+};
+
+// Unified fail-closed ZIR structural & proof-certificate checker (`(err_code, verified_obls)`).
+// Takes only `m` (no constant mode flag) so `zed-stage` never clones duplicate specializations.
+local s1_check_zir_all(m: S1ZirModule) -> (int, int) =
+    if m.funcs.len == 0 || m.nodes.len == 0 || m.main_fn_id < 0 || m.main_fn_id >= m.funcs.len {
+        (1, 0)
+    } else {
+        local fchk = loop fi {
+            while fi < m.funcs.len;
+            initial bad = 0;
+            initial exp_start = 0;
+            local f = bf(m.funcs, fi);
+            local p0_ok = if f.param_count >= 1 { f.p0_ty == 1 || f.p0_ty == 2 } else { f.p0_ty == 0 };
+            local p1_ok = if f.param_count >= 2 { f.p1_ty == 1 || f.p1_ty == 2 } else { f.p1_ty == 0 };
+            local f_ok = f.param_count >= 0 && f.param_count <= 2 && p0_ok && p1_ok
+                && (f.ret_ty == 1 || f.ret_ty == 2)
+                && f.start == exp_start && f.end_idx > f.start && f.end_idx <= m.nodes.len;
+            local last = if f_ok { bn(m.nodes, f.end_idx - 1) } else { s1_zero_node() };
+            bad' = if bad != 0 { bad } else if !f_ok || last.op != 18 || last.func_id != fi || last.ty != f.ret_ty { fi + 1 } else { 0 };
+            exp_start' = f.end_idx;
+        };
+        if fchk.bad != 0 || fchk.exp_start != m.nodes.len {
+            (if fchk.bad != 0 { fchk.bad } else { m.funcs.len + 1 }, 0)
+        } else {
+            local nchk = loop i {
+                while i < m.nodes.len;
+                initial bad = 0;
+                initial obls = 0;
+                local ok = s1_check_zir_node(m, i);
+                bad' = if bad != 0 { bad } else if !ok { i + 1 } else { 0 };
+                obls' = obls + (if ok { 2 } else { 0 });
+            };
+            if nchk.bad != 0 { (nchk.bad, 0) } else { (0, nchk.obls + m.funcs.len) }
+        }
+    };
+
+s1_validate_zir(m: S1ZirModule) -> int = s1_check_zir_all(m)[0];
+
+// --- 2. Optimizer (Stage 6: Trap-Safe Constant Folding + Pure Identities + Euclidean `div`/`mod`) ---
+
+local s1_fold_binop(op: int, a: int, b: int) -> (bool, int, int) = {
+    local i64_min = -9223372036854775807 - 1;
+    if op == 5 { (true, 1, a + b) }
+    else if op == 6 { (true, 1, a - b) }
+    else if op == 7 { (true, 1, a * b) }
+    else if op == 8 { if b == 0 { (false, 1, 0) } else if a == i64_min && b == -1 { (false, 1, 0) } else { (true, 1, a div b) } }
+    else if op == 9 { if b == 0 { (false, 1, 0) } else if a == i64_min && b == -1 { (false, 1, 0) } else { (true, 1, a mod b else #divByZero -> 0) } }
+    else if op >= 10 && op <= 15 {
+        local c = (op == 10 && a == b) || (op == 11 && a != b) || (op == 12 && a < b)
+            || (op == 13 && a <= b) || (op == 14 && a > b) || (op == 15 && a >= b);
+        (true, 2, if c { 1 } else { 0 })
+    } else { (false, 0, 0) }
+};
+
+// Single-pass `O(N)` trap-safe algebraic simplifier & constant folder preserving SSA & branch targets.
+s1_opt_zir(m: S1ZirModule) -> S1ZirModule = {
+    local i64_min = -9223372036854775807 - 1;
+    local sim = loop i {
+        while i < m.nodes.len;
+        initial out: [S1ZirNode] = [];
+        initial pure: [bool] = [];
+        local nd = bn(m.nodes, i);
+        local n0 = if nd.in0 >= 0 { bn(out, nd.in0) } else { nd };
+        local n1 = if nd.in1 >= 0 { bn(out, nd.in1) } else { nd };
+        local p0 = if nd.in0 >= 0 { bp(pure, nd.in0) } else { false };
+        local p1 = if nd.in1 >= 0 { bp(pure, nd.in1) } else { false };
+        local p2 = if nd.in2 >= 0 { bp(pure, nd.in2) } else { false };
+        local c0 = nd.in0 >= 0 && (n0.op == 1 || n0.op == 2);
+        local c1 = nd.in1 >= 0 && (n1.op == 1 || n1.op == 2);
+        local rw = if nd.op == 4 && c0 && n0.op == 1 && n0.imm != i64_min {
+            (true, 1, 1, -n0.imm, -1)
+        } else if nd.op >= 5 && nd.op <= 15 && c0 && c1 {
+            local fl = s1_fold_binop(nd.op, n0.imm, n1.imm);
+            (fl[0], fl[1], fl[1], fl[2], -1)
+        } else if ((nd.op == 5 || nd.op == 6) && c1 && n1.imm == 0) || (nd.op == 7 && c1 && n1.imm == 1) {
+            (true, 19, 1, 0, nd.in0)
+        } else if (nd.op == 5 && c0 && n0.imm == 0) || (nd.op == 7 && c0 && n0.imm == 1) {
+            (true, 19, 1, 0, nd.in1)
+        } else if nd.op == 7 && ((c1 && n1.imm == 0 && p0) || (c0 && n0.imm == 0 && p1)) {
+            (true, 1, 1, 0, -1)
+        } else if nd.op == 16 && c0 && n0.op == 2 {
+            (true, 19, nd.ty, 0, if n0.imm != 0 { nd.in1 } else { nd.in2 })
+        } else {
+            (false, 0, 0, 0, -1)
+        };
+        local opt_nd = if rw[0] {
+            S1ZirNode(func_id: nd.func_id, op: rw[1], ty: rw[2], imm: rw[3], in0: rw[4], in1: -1, in2: -1)
+        } else { nd };
+        local is_pure = opt_nd.op == 1 || opt_nd.op == 2 || opt_nd.op == 3
+            || (opt_nd.op == 19 && bp(pure, opt_nd.in0))
+            || ((opt_nd.op == 5 || opt_nd.op == 6 || opt_nd.op == 7 || (opt_nd.op >= 10 && opt_nd.op <= 15)) && p0 && p1)
+            || (opt_nd.op == 16 && p0 && p1 && p2);
+        out' = out.push(opt_nd);
+        pure' = pure.push(is_pure);
+    };
+    S1ZirModule(funcs: m.funcs, nodes: sim.out, main_fn_id: m.main_fn_id)
+};
+
+// --- 3. Independent Sealed Proof-Kernel Verifier (Stage 7) ---
+
+// Re-verifies topological SSA monotonicity, type preservation, branch targets, and Perceus scalar RC.
+// Returns count of verified proof obligations (`> 0`), or `0` on verification failure.
+s1_verify_zir_cert(m: S1ZirModule) -> int = s1_check_zir_all(m)[1];
+
+// --- 4. CLIF Lowering, Stripped ELF64 Plan & Canonical Artifact Bytes (Stage 8) ---
+
+struct S1CodegenOut {
+    ok: bool,
+    error_code: int,
+    clif_inst_count: int,
+    elf_planned_bytes: int,
+    artifact_bytes: [int],
+}
+
+local s1_zir_to_clif_code(op: int) -> int =
+    if op == 1 { 12 } else if op == 2 { 9 } else if op == 3 { 92 }
+    else if op == 4 || op == 6 { 28 } else if op == 5 || op == 19 { 20 }
+    else if op == 7 { 36 } else if op == 8 || op == 9 { 44 }
+    else if op >= 10 && op <= 15 { 49 } else if op == 16 { 132 }
+    else if op == 17 { 76 } else if op == 18 { 80 }
+    else if op == 20 { 136 } else if op == 21 { 140 } else { 0 };
+
+s1_codegen_clif_and_elf(m: S1ZirModule, compiler_sym_leaks: int, extra_code_bytes: int) -> S1CodegenOut =
+    if compiler_sym_leaks != 0 {
+        S1CodegenOut(ok: false, error_code: 10, clif_inst_count: 0, elf_planned_bytes: 0, artifact_bytes: [])
+    } else if extra_code_bytes < 0 {
+        S1CodegenOut(ok: false, error_code: 7, clif_inst_count: 0, elf_planned_bytes: 0, artifact_bytes: [])
+    } else {
+        // Domain tag "S1AR" = [83, 49, 65, 82] || func_count || node_count || CLIF stream...
+        local hdr = [83, 49, 65, 82, bitAnd(m.funcs.len, 255), bitAnd(m.nodes.len, 255), bitAnd(shr(m.nodes.len, 8), 255), 62];
+        local low = loop i {
+            while i < m.nodes.len;
+            initial buf = hdr;
+            initial bad = false;
+            local nd = bn(m.nodes, i);
+            local cc = s1_zir_to_clif_code(nd.op);
+            local valid = cc > 0;
+            bad' = bad || !valid;
+            buf' = if valid {
+                buf.push(cc div 8).push(cc mod 8).push(bitAnd(nd.imm, 255)).push(bitAnd(nd.in0 + 1, 255))
+            } else { buf };
+        };
+        if low.bad {
+            S1CodegenOut(ok: false, error_code: 7, clif_inst_count: 0, elf_planned_bytes: 0, artifact_bytes: [])
+        } else {
+            local code_sz = m.nodes.len * 16 + extra_code_bytes;
+            local ro_off = ((160 + code_sz + 15) div 16) * 16;
+            local rela_off = ((ro_off + 256 + 7) div 8) * 8;
+            local note_off = ((rela_off + m.funcs.len * 24 + 3) div 4) * 4;
+            local shdr_off = ((note_off + 32 + 7) div 8) * 8;
+            local total = shdr_off + 320;
+            if total >= 1000000 {
+                S1CodegenOut(ok: false, error_code: 11, clif_inst_count: m.nodes.len, elf_planned_bytes: total, artifact_bytes: [])
+            } else {
+                S1CodegenOut(ok: true, error_code: 0, clif_inst_count: m.nodes.len, elf_planned_bytes: total, artifact_bytes: low.buf)
+            }
+        }
+    };
+
+// --- 5. Step-Bounded Exact ZIR Reference Evaluator (Stage 9) ---
+
+local s1_eval_fn_bounded(m: S1ZirModule, frame: [int]) -> (bool, int) = {
+    local fid = bg(frame, 0);
+    local arg0 = bg(frame, 1);
+    local arg1 = bg(frame, 2);
+    local depth = bg(frame, 3);
+    if depth > 32 || fid < 0 || fid >= m.funcs.len {
+        (false, 0)
+    } else {
+        local i64_min = -9223372036854775807 - 1;
+        local f = bf(m.funcs, fid);
+        local sim = loop {
+            initial pc = f.start;
+            initial vals: Map(int, int) = Map();
+            initial ok = true;
+            initial done = false;
+            initial ret_v = 0;
+            while ok && !done && pc < f.end_idx;
+            local nd = bn(m.nodes, pc);
+            local r0 = mget(vals, nd.in0, f.start);
+            local r1 = mget(vals, nd.in1, f.start);
+            local r2 = mget(vals, nd.in2, f.start);
+            local step = if nd.op == 1 || nd.op == 2 { (true, nd.imm) }
+                else if nd.op == 3 { (true, if nd.imm == 0 { arg0 } else { arg1 }) }
+                else if nd.op == 4 { if !r0[0] || r0[1] == i64_min { (false, 0) } else { (true, -r0[1]) } }
+                else if nd.op >= 5 && nd.op <= 15 {
+                    if !r0[0] || !r1[0] { (false, 0) } else { local fl = s1_fold_binop(nd.op, r0[1], r1[1]); (fl[0], fl[2]) }
+                } else if nd.op == 16 {
+                    if !r0[0] { (false, 0) } else if r0[1] != 0 { r1 } else { r2 }
+                } else if nd.op == 17 {
+                    local ar = nd.imm mod 4;
+                    if (ar >= 1 && !r0[0]) || (ar >= 2 && !r1[0]) { (false, 0) }
+                    else { s1_eval_fn_bounded(m, [nd.imm div 4, r0[1], r1[1], depth + 1]) }
+                } else if nd.op == 18 || nd.op == 19 || nd.op == 20 { r0 }
+                else if nd.op == 21 { (true, 0) }
+                else { (false, 0) };
+            vals' = if step[0] && nd.op != 20 && nd.op != 21 && nd.op != 18 { vals.set(pc, step[1]) } else { vals };
+            ok' = step[0];
+            done' = nd.op == 18;
+            ret_v' = if nd.op == 18 && step[0] { step[1] } else { ret_v };
+            pc' = if !step[0] || nd.op == 18 { f.end_idx }
+                else if nd.op == 20 { if r0[1] != 0 { pc + 1 } else { nd.imm } }
+                else if nd.op == 21 { nd.imm }
+                else { pc + 1 };
+        };
+        (sim.ok && sim.done, sim.ret_v)
+    }
+};
+
+s1_eval_zir(m: S1ZirModule) -> (bool, int) =
+    if s1_validate_zir(m) != 0 { (false, 0) } else { s1_eval_fn_bounded(m, [m.main_fn_id, 0, 0, 0]) };

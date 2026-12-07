@@ -133,6 +133,7 @@ pub mod replay;
 mod replay_codec;
 mod replay_err;
 mod replay_record;
+pub mod resource;
 pub mod retained_port;
 pub mod rope;
 mod rope_balance;
@@ -287,6 +288,7 @@ pub use port_policy::{
     ConcurrencyBound, ConcurrencyOutcome, Deadline, HedgeLegResult, HedgeOutcome, HedgePolicy,
     HedgeWinner, InFlightCoalescer, ManualClock, PeerAssignMode, PeerRouter, PolicyClock,
     PolicyError, QueuePushOutcome, RateLimiter, RetryOutcome, RetryPolicy, TimeoutPolicy,
+    WriteIdempotencyPolicy,
 };
 pub use port_types::{
     CommitStrength, CommutesClass, FailureAction, IoReason, IoReasonFault, OverflowPolicy, PortAck,
@@ -300,6 +302,11 @@ pub use ports::{
 pub use range::RangeIter;
 pub use record::RecordField;
 pub use replay::{RecordingHost, ReplayEvent, ReplayHost, ReplayLog};
+pub use resource::{
+    ErasedManagedHandle, ErasedResourceNode, FailureAtom, ManagedResource, ManagedResourceId,
+    ResourceAccessError, ResourceDropQueueStats, ResourceEvent, ResourceEventKind,
+    ResourceHookMeta, ResourceRegistry, ResourceSpec, ResourceTracker, drop_queue_stats,
+};
 pub use seq::{
     OrderTag, Seq, SeqChunk, SeqError, SeqIter, SeqRevIter, SortStrategy, decide_sort_strategy,
 };

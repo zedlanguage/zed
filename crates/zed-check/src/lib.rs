@@ -149,6 +149,25 @@ pub use descent::{
     LexRankLevel, LexRankSlot, SizeChangeEdge, SizeChangeGraph, SizeRel, TerminationProofKind,
     TerminationTable,
 };
+pub use effects::idempotent::{
+    E_IDEMPOTENT_CONCURRENT_CONFLICT, E_IDEMPOTENT_SPECULATION, E_IDEMPOTENT_ZERO_TRIP_HOIST,
+    E_NON_IDEMPOTENT_HEDGE, E_NON_IDEMPOTENT_RETRY, EffectOpNode, IdempotencyReason,
+    IdempotentWriteSummary, WriteIdempotency, compose_effect_sequence,
+};
+pub use effects::idempotent_ast::{
+    analyze_unit_idempotent_writes, has_idempotent_write_annot, is_builtin_idempotent_write_name,
+    is_known_non_idempotent_write_name,
+};
+pub use effects::idempotent_ops::{
+    ConcurrentWriteSite, DceDecision, LoopWritePlan, RecoveryCert, ResiliencePolicyKind,
+    SpeculationKind, certify_recovery_or_cleanup_sequence, check_concurrent_idempotent_writes,
+    check_dce_cannot_elide_idempotent_write, check_loop_hoist_eligibility,
+    check_retry_or_hedge_idempotency, check_speculation_rejects_idempotent_write,
+};
+pub use effects::idempotent_plan::{
+    CoalescePlan, CoalesceStep, FrameWriteRecord, LivePatchTierDecision, RewindRejectReason,
+    can_promote_idempotent_rewind, plan_adjacent_write_coalescing,
+};
 pub use effects::{EffectTable, ExternalEffects, analyze_unit_effects};
 pub use elab::{
     ElabError, ElaboratedAsInto, ElaboratedUnit, KernelOracle, elaborate_checked,

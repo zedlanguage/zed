@@ -23,6 +23,10 @@ mod demand_cone_state;
 mod direct;
 mod facts;
 mod graph;
+pub mod idempotent;
+pub mod idempotent_ast;
+pub mod idempotent_ops;
+pub mod idempotent_plan;
 mod par_bool_diag;
 mod params;
 mod port_policy;
@@ -42,6 +46,10 @@ use crate::ports::PortDirection;
 
 pub use self::dead_branch::{DeadBranchEntry, DeadBranchReason, DeadBranchTable};
 pub use self::facts::{EffectFact, FactSummary};
+pub use self::idempotent::{
+    IdempotencyReason, IdempotentWriteSummary, WriteIdempotency, compose_effect_sequence,
+};
+pub use self::idempotent_ast::analyze_unit_idempotent_writes;
 
 pub(crate) use self::dead_branch::{
     expr_type_contradicts_pol, is_else_arm_dead, record_pruned_if_branch,
@@ -49,9 +57,29 @@ pub(crate) use self::dead_branch::{
 };
 pub(crate) use self::demand_cone::check_unit_demand_cones;
 pub(crate) use self::direct::{is_builtin_or_unresolved_callee, is_builtin_write_sink_name};
-pub(crate) use self::graph::infer_unit_effects;
 pub(crate) use self::par_bool_diag::finish_par_bool;
 pub(crate) use self::walk::{push_non_block_children, push_stmt_body_exprs};
+
+pub(crate) fn infer_unit_effects(
+    env: &mut TypeEnv,
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+) {
+    graph::infer_unit_effects(env, ast, top_decls, resolved, interner);
+    env.effects.def_idempotency = idempotent_ast::analyze_unit_idempotent_writes(
+        ast,
+        top_decls,
+        resolved,
+        &env.effects,
+        interner,
+    );
+}
+
+static PURE_IDEMPOTENT_SUMMARY: IdempotentWriteSummary = IdempotentWriteSummary::pure();
+static UNKNOWN_NON_IDEMPOTENT_SUMMARY: IdempotentWriteSummary =
+    IdempotentWriteSummary::unknown_non_idempotent();
 
 static EMPTY_FACT_SUMMARY: FactSummary = FactSummary {
     effects: ExternalEffects::PURE,
@@ -166,6 +194,8 @@ pub struct EffectTable {
     pub def_facts: DenseMap<DefId, FactSummary>,
     /// Unified live fact summary per `Expr::Lambda` (`ExprId.0 -> FactSummary`).
     pub lambda_facts: DenseMap<u32, FactSummary>,
+    /// Per-definition `idempotentWrite` summary (`DefId -> IdempotentWriteSummary`).
+    pub def_idempotency: DenseMap<DefId, IdempotentWriteSummary>,
     /// Path-sensitive statically dead branches (`design/05-02 §2.5`).
     pub dead_branches: DeadBranchTable,
     /// `@cryptosafe` `Expr::ParBool` nodes with secret-dependent operands that
@@ -301,6 +331,24 @@ impl EffectTable {
         self.cryptosafe_full_scan_par_bools.contains(&expr)
     }
 
+    /// Returns `def::idempotentWrite` in `O(1)` (`design/05-09 §2`).
+    #[must_use]
+    pub fn def_idempotent_write(&self, def: DefId) -> bool {
+        self.def_idempotency_summary(def).idempotent_write
+    }
+
+    /// Returns the inferred [`IdempotentWriteSummary`] for `def` in `O(1)`.
+    #[must_use]
+    pub fn def_idempotency_summary(&self, def: DefId) -> &IdempotentWriteSummary {
+        if let Some(summary) = self.def_idempotency.get(def) {
+            summary
+        } else if self.def_effects(def).writes_external {
+            &UNKNOWN_NON_IDEMPOTENT_SUMMARY
+        } else {
+            &PURE_IDEMPOTENT_SUMMARY
+        }
+    }
+
     /// Returns the unit-wide [`DeadBranchTable`].
     #[must_use]
     pub fn dead_branches(&self) -> &DeadBranchTable {
@@ -411,6 +459,18 @@ impl TypedUnit {
     #[must_use]
     pub fn is_cryptosafe_full_scan_par_bool(&self, expr: ExprId) -> bool {
         self.effects.is_cryptosafe_full_scan_par_bool(expr)
+    }
+
+    /// Queries `def::idempotentWrite` in `O(1)` (`design/05-09 §2`).
+    #[must_use]
+    pub fn def_idempotent_write(&self, def: DefId) -> bool {
+        self.effects.def_idempotent_write(def)
+    }
+
+    /// Returns the inferred [`IdempotentWriteSummary`] for `def` in `O(1)`.
+    #[must_use]
+    pub fn def_idempotency_summary(&self, def: DefId) -> &IdempotentWriteSummary {
+        self.effects.def_idempotency_summary(def)
     }
 
     /// Returns the unit-wide [`DeadBranchTable`] (`design/05-02 §2.5`).

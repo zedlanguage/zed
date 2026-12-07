@@ -1,0 +1,83 @@
+// Self-hosted Stage-1 `Stage1BuildManifest`, TCB `scope`/`premises` report,
+// contract verifier, and strict RFC-8259 JSON serializer (`zed/bootstrap/stage1/report.zed`).
+
+local s1_hex_nibble(n: int) -> Utf8String = match n {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7",
+    8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
+};
+
+s1_int_to_dec(n: int) -> Utf8String =
+    if n == 0 { "0" }
+    else if n == -9223372036854775807 - 1 { "-9223372036854775808" }
+    else if n < 0 { "-" ++ s1_int_to_dec(-n) }
+    else if n < 10 { s1_hex_nibble(n) }
+    else { s1_int_to_dec(n div 10) ++ s1_hex_nibble(n mod 10) };
+
+// Full RFC-8259 JSON string escaper over raw `Bytes` (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, `\u00XX`).
+s1_json_escape_bytes(s: Bytes) -> Utf8String = {
+    local sim = loop i {
+        while i < s.len;
+        initial out = "";
+        local b = s[i] else #outOfBounds -> 0;
+        local seg = if b == 34 { "\\\"" }
+            else if b == 92 { "\\\\" }
+            else if b == 8 { "\\b" }
+            else if b == 12 { "\\f" }
+            else if b == 10 { "\\n" }
+            else if b == 13 { "\\r" }
+            else if b == 9 { "\\t" }
+            else if b >= 48 && b <= 57 { s1_hex_nibble(b - 48) }
+            else if b >= 97 && b <= 102 { s1_hex_nibble(b - 87) }
+            else { "\\u00" ++ s1_hex_nibble(bitAnd(shr(b, 4), 15)) ++ s1_hex_nibble(bitAnd(b, 15)) };
+        out' = out ++ seg;
+    };
+    sim.out
+};
+
+s1_error_tag(code: int) -> Utf8String =
+    if code == 0 { "OK" } else { "E_STAGE1_" ++ s1_int_to_dec(code) };
+
+struct Stage1BuildManifest {
+    ok: bool,
+    error_code: int,
+    error_detail: Bytes,
+    unit_count: int,
+    libzed_core_count: int,
+    manifest_digest_hex: Bytes,
+    artifact_digest_hex: Bytes,
+    eval_result: int,
+    zir_node_count: int,
+    clif_inst_count: int,
+    elf_planned_bytes: int,
+    compiler_sym_leaks: int,
+    tcb_verified_obligations: int,
+    tcb_premises_count: int,
+}
+
+// Fail-closed contract verifier for an emitted `Stage1BuildManifest`.
+s1_verify_manifest_contract(m: Stage1BuildManifest) -> bool =
+    m.ok && m.error_code == 0 && m.unit_count >= 25 && m.libzed_core_count >= 14
+        && m.manifest_digest_hex.len == 64 && m.artifact_digest_hex.len == 64
+        && m.zir_node_count > 0 && m.clif_inst_count > 0
+        && m.elf_planned_bytes > 0 && m.elf_planned_bytes < 1000000
+        && m.compiler_sym_leaks == 0 && m.tcb_verified_obligations > 0 && m.tcb_premises_count >= 0;
+
+// Renders canonical RFC-8259 `zed.stage1.manifest.v1` JSON (all `Bytes` fields strictly escaped).
+s1_render_manifest_json(m: Stage1BuildManifest) -> Utf8String =
+    "{\"schema\":\"zed.stage1.manifest.v1\",\"ok\":" ++ (if m.ok { "true" } else { "false" })
+        ++ ",\"error_code\":" ++ s1_int_to_dec(m.error_code)
+        ++ ",\"error_tag\":\"" ++ s1_error_tag(m.error_code)
+        ++ "\",\"error_detail\":\"" ++ s1_json_escape_bytes(m.error_detail)
+        ++ "\",\"unit_count\":" ++ s1_int_to_dec(m.unit_count)
+        ++ ",\"libzed_core_count\":" ++ s1_int_to_dec(m.libzed_core_count)
+        ++ ",\"manifest_digest\":\"" ++ s1_json_escape_bytes(m.manifest_digest_hex)
+        ++ "\",\"artifact_digest\":\"" ++ s1_json_escape_bytes(m.artifact_digest_hex)
+        ++ "\",\"eval_result\":" ++ s1_int_to_dec(m.eval_result)
+        ++ ",\"zir_nodes\":" ++ s1_int_to_dec(m.zir_node_count)
+        ++ ",\"clif_insts\":" ++ s1_int_to_dec(m.clif_inst_count)
+        ++ ",\"elf_planned_bytes\":" ++ s1_int_to_dec(m.elf_planned_bytes)
+        ++ ",\"compiler_sym_leaks\":" ++ s1_int_to_dec(m.compiler_sym_leaks)
+        ++ ",\"tcb\":{\"scope\":{\"verified_obligations\":" ++ s1_int_to_dec(m.tcb_verified_obligations)
+        ++ ",\"covered_units\":" ++ s1_int_to_dec(m.unit_count)
+        ++ "},\"premises\":{\"count\":" ++ s1_int_to_dec(m.tcb_premises_count)
+        ++ ",\"assumptions\":[\"os_kernel\",\"dynamic_loader\",\"cpu_isa\",\"pinned_clif_shim\"]}}}";
