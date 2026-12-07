@@ -35,6 +35,7 @@ pub mod dirty_cone;
 pub mod format_tree;
 pub mod interleave_rt;
 pub mod live_eval;
+pub mod live_patch;
 pub mod oracle;
 pub mod oracle_opt;
 mod oracle_port;

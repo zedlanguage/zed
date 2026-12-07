@@ -5,9 +5,11 @@
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
-use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, ExprId, Param, PushTarget};
+use zed_syntax::ast::{
+    AstArena, BindTarget, CallArg, Decl, DeclId, ExprId, Param, PushTarget, StructField,
+};
 
-use crate::erased::is_builtin_impure_name;
+use crate::erased::{is_builtin_impure_name, supplied_struct_fields};
 
 use super::super::call_loc_hash_ast::{has_annot, is_diagnostic_name, peel_annots};
 use super::env::{CALL_LOCATION_IDENT, DiagFnIndex, sym_str};
@@ -17,6 +19,7 @@ use super::scan_step::{ScanTask, push_fn_tasks, push_indexed_tasks, run_scan};
 pub(super) enum FnOwner {
     Top(SymId),
     Nested(DeclId),
+    StructDefault(SymId, SymId),
 }
 
 pub(super) struct OwnerFrame {
@@ -59,12 +62,15 @@ struct TopClass {
     all_top_callables: FastHashSet<SymId>,
     user_top_free_names: FastHashSet<SymId>,
     top_can_observe_loc: FastHashSet<SymId>,
+    struct_names: FastHashSet<SymId>,
+    struct_field_order: FastHashMap<SymId, Vec<SymId>>,
 }
 
 fn build_index(scanner: UnitScan<'_>) -> DiagFnIndex {
     let top = scanner.top;
     let mut effectful_fns = FastHashSet::default();
     let mut nested_effectful = FastHashSet::default();
+    let mut impure_struct_defaults: FastHashMap<SymId, FastHashSet<SymId>> = FastHashMap::default();
     for owner in scanner.effectful_owners {
         match owner {
             FnOwner::Top(sym) => {
@@ -72,6 +78,9 @@ fn build_index(scanner: UnitScan<'_>) -> DiagFnIndex {
             }
             FnOwner::Nested(did) => {
                 nested_effectful.insert(did);
+            }
+            FnOwner::StructDefault(s, f) => {
+                impure_struct_defaults.entry(s).or_default().insert(f);
             }
         }
     }
@@ -85,6 +94,7 @@ fn build_index(scanner: UnitScan<'_>) -> DiagFnIndex {
             FnOwner::Nested(did) => {
                 nested_observes_call_loc.insert(did);
             }
+            FnOwner::StructDefault(_, _) => {}
         }
     }
     let impure_diag_fns = top
@@ -100,6 +110,9 @@ fn build_index(scanner: UnitScan<'_>) -> DiagFnIndex {
         plain_top: top.plain_top,
         all_top_fns: top.all_top_fns,
         user_top_free_names: top.user_top_free_names,
+        struct_names: top.struct_names,
+        struct_field_order: top.struct_field_order,
+        impure_struct_defaults,
         effectful_fns,
         impure_diag_fns,
         diag_observes_call_loc,
@@ -145,11 +158,23 @@ fn classify_top_decl(ast: &AstArena, did: DeclId, interner: &Interner, top: &mut
                 }
             }
         }
-        Some(
-            Decl::Struct { name, .. }
-            | Decl::IndexedDef { name, .. }
-            | Decl::Signature { name, .. },
-        ) => {
+        Some(Decl::Struct { name, fields, .. }) => {
+            top.user_top_free_names.insert(*name);
+            top.struct_names.insert(*name);
+            let order: Vec<SymId> = fields
+                .iter()
+                .filter_map(|f| match f {
+                    StructField::Typed { name: fname, .. } => Some(*fname),
+                    StructField::Import { .. } => None,
+                })
+                .collect();
+            top.struct_field_order.insert(*name, order);
+            if !is_diag {
+                top.non_diag_top.insert(*name);
+                top.plain_top.insert(*name);
+            }
+        }
+        Some(Decl::IndexedDef { name, .. } | Decl::Signature { name, .. }) => {
             top.user_top_free_names.insert(*name);
             if !is_diag {
                 top.non_diag_top.insert(*name);
@@ -272,6 +297,28 @@ impl<'a> UnitScan<'a> {
         )
     }
 
+    pub(super) fn is_top_struct(&self, sym: SymId) -> bool {
+        !self.local_depth.contains_key(&sym) && self.top.struct_names.contains(&sym)
+    }
+
+    pub(super) fn record_struct_ctor_call(&mut self, sym: SymId, args: &[CallArg]) {
+        let Some(top_frame) = self.frames.last() else {
+            return;
+        };
+        let owner = top_frame.owner;
+        if let Some(order) = self.top.struct_field_order.get(&sym) {
+            let supplied = supplied_struct_fields(order, args);
+            for &fname in order {
+                if !supplied.contains(&fname) {
+                    self.all_callers_of
+                        .entry(FnOwner::StructDefault(sym, fname))
+                        .or_default()
+                        .push(owner);
+                }
+            }
+        }
+    }
+
     pub(super) fn is_top_diag_port(&self, target: &PushTarget) -> bool {
         let ok = |s: SymId| {
             !self.top.non_diag_top.contains(&s)
@@ -387,6 +434,10 @@ fn scan_top_decl(
             }
             return;
         }
+        Some(Decl::Struct { name, fields, .. }) => {
+            scan_struct_defaults(sc, *name, fields, stack, kids);
+            return;
+        }
         Some(Decl::Expr(value)) => stack.push(ScanTask::Expr(*value)),
         Some(Decl::IndexedDef {
             keys,
@@ -398,6 +449,34 @@ fn scan_top_decl(
     }
     run_scan(sc, stack, kids);
     sc.frames.clear();
+}
+
+fn scan_struct_defaults(
+    sc: &mut UnitScan<'_>,
+    name: SymId,
+    fields: &[StructField],
+    stack: &mut Vec<ScanTask>,
+    kids: &mut Vec<ExprId>,
+) {
+    for f in fields {
+        if let StructField::Typed {
+            name: fname,
+            default: Some(def),
+            ..
+        } = f
+        {
+            stack.clear();
+            sc.frames.clear();
+            sc.frames.push(OwnerFrame {
+                owner: FnOwner::StructDefault(name, *fname),
+                can_observe_loc: false,
+                bind_depth: 1,
+            });
+            stack.push(ScanTask::Expr(*def));
+            run_scan(sc, stack, kids);
+            sc.frames.clear();
+        }
+    }
 }
 
 pub(super) fn param_defaults_push(stack: &mut Vec<ScanTask>, params: &[Param]) {

@@ -6,15 +6,15 @@
 
 use zed_ds::DenseMap;
 use zed_intern::SymId;
-use zed_resolve::Resolution;
 use zed_span::Span;
-use zed_syntax::ast::{CallArg, Expr, ExprId};
+use zed_syntax::ast::{CallArg, ExprId};
 
 use crate::effects::is_builtin_or_unresolved_callee;
 
 use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
 use super::lattice::TaintSet;
+use super::sink_unresolved::resolve_pun_def;
 use super::sinks::{TaintViolation, make_param_violation, make_sink_violation};
 use super::transfer::{TaintVal, extract_secret_subset, is_domain_taint_method};
 
@@ -25,15 +25,16 @@ impl TaintBuilder<'_> {
     )]
     pub(super) fn eval_collection_hof(
         &mut self,
+        call_eid: ExprId,
         mname: &str,
         recv_val: TaintVal,
         args: &[CallArg],
         arg_vals: &[TaintVal],
         in_cs: bool,
         summaries: &[TaintSummary],
-        violations: Option<&mut Vec<TaintViolation>>,
+        mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
-        let (cb_idx, cb_target) = self.find_hof_callback(args);
+        let (cb_idx, cb_targets) = self.collect_hof_callbacks(call_eid, args);
         let extra_val = arg_vals
             .iter()
             .enumerate()
@@ -42,37 +43,45 @@ impl TaintBuilder<'_> {
         let cb_arg_taints = hof_callback_arg_taints(mname, recv_val.val, extra_val.effective());
         let carried_secret = recv_val.secret.join(extra_val.secret);
 
-        let Some(target) = cb_target else {
+        if cb_targets.is_empty() {
             return arg_vals.iter().copied().fold(recv_val, TaintVal::join);
-        };
-        match target {
-            HofCallback::Sink { name, span } => self.eval_hof_sink_cb(
-                &name,
-                span,
-                recv_val,
-                extra_val,
-                &cb_arg_taints,
-                carried_secret,
-                violations,
-            ),
-            HofCallback::Node {
-                nid,
-                lam_eid,
-                arg_span,
-            } => self.eval_hof_node_cb(
-                mname,
-                nid,
-                lam_eid,
-                arg_span,
-                recv_val,
-                extra_val,
-                &cb_arg_taints,
-                carried_secret,
-                in_cs,
-                summaries,
-                violations,
-            ),
         }
+        let mut joined: Option<TaintVal> = None;
+        for target in cb_targets {
+            let res = match target {
+                HofCallback::Sink { name, span } => self.eval_hof_sink_cb(
+                    &name,
+                    span,
+                    recv_val,
+                    extra_val,
+                    &cb_arg_taints,
+                    carried_secret,
+                    violations.as_deref_mut(),
+                ),
+                HofCallback::Node {
+                    nid,
+                    lam_eid,
+                    arg_span,
+                } => self.eval_hof_node_cb(
+                    mname,
+                    nid,
+                    lam_eid,
+                    arg_span,
+                    recv_val,
+                    extra_val,
+                    &cb_arg_taints,
+                    carried_secret,
+                    in_cs,
+                    summaries,
+                    violations.as_deref_mut(),
+                ),
+            };
+            joined = Some(match joined {
+                None => res,
+                Some(acc) => acc.join(res),
+            });
+        }
+        joined.unwrap_or(recv_val)
     }
 
     #[expect(
@@ -155,9 +164,7 @@ impl TaintBuilder<'_> {
                 violations.is_some(),
             );
         }
-        if lam_eid.is_none()
-            && let Some(vs) = violations
-        {
+        if let Some(vs) = violations {
             self.check_hof_fn_param_bounds(nid, cb_arg_taints, arg_span, vs);
         }
         let cb_out_taint = cb.apply_to_args(cb_arg_taints);
@@ -264,7 +271,7 @@ impl TaintBuilder<'_> {
         if let Some(name) = self.interner.resolve(op) {
             if let Some(sink) = self.config.find_sink(name, false).cloned() {
                 let vs = violations.as_deref_mut();
-                self.check_sink_call(&sink, &synth_args, &arg_vals, expr_vals, vs);
+                self.check_sink_call(&sink, None, &synth_args, &arg_vals, expr_vals, vs);
             }
             if is_builtin_or_unresolved_callee(self.resolved, eid)
                 && self.config.is_prelude_sanitizer(name)
@@ -288,6 +295,7 @@ impl TaintBuilder<'_> {
             return lhs_val.join(rhs_val);
         }
         self.apply_resolved_callees(
+            eid,
             &targets,
             None,
             &synth_args,
@@ -301,62 +309,50 @@ impl TaintBuilder<'_> {
         )
     }
 
-    fn find_hof_callback(&self, args: &[CallArg]) -> (Option<usize>, Option<HofCallback>) {
+    fn collect_hof_callbacks(
+        &self,
+        call_eid: ExprId,
+        args: &[CallArg],
+    ) -> (Option<usize>, Vec<HofCallback>) {
         for (idx, arg) in args.iter().enumerate() {
-            let Some(v) = arg.value else {
+            let mut sinks = Vec::new();
+            let mut fn_nodes = Vec::new();
+            if let Some(v) = arg.value {
+                self.collect_expr_sinks(v, false, &mut sinks);
+                self.collect_expr_fn_targets(v, &mut fn_nodes);
+            } else if let Some(d) = resolve_pun_def(self.resolved, call_eid, idx, arg) {
+                self.collect_def_sinks(d, &mut sinks);
+                self.collect_def_fn_targets(d, &mut fn_nodes);
+            } else {
                 continue;
-            };
-            if let Some(sink_name) = self.lookup_sink_for_callee(v, false) {
-                return (
-                    Some(idx),
-                    Some(HofCallback::Sink {
-                        name: sink_name,
-                        span: arg.span,
-                    }),
-                );
             }
-            if let Some(Expr::Lambda { .. }) = self.ast.expr(v)
-                && let Some(&lnid) = self.node_idx.get(&TaintNodeKey::Lambda(v))
-            {
-                return (
-                    Some(idx),
-                    Some(HofCallback::Node {
-                        nid: lnid as usize,
-                        lam_eid: Some(v),
-                        arg_span: arg.span,
-                    }),
-                );
+            let mut targets = Vec::new();
+            for name in &sinks {
+                targets.push(HofCallback::Sink {
+                    name: name.clone(),
+                    span: arg.span,
+                });
             }
-            if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(v) {
-                if let Some(&dnid) = self.node_idx.get(&TaintNodeKey::Def(*d)) {
-                    return (
-                        Some(idx),
-                        Some(HofCallback::Node {
-                            nid: dnid as usize,
-                            lam_eid: None,
-                            arg_span: arg.span,
-                        }),
-                    );
+            for nid in fn_nodes {
+                let meta = &self.nodes[nid as usize];
+                if sinks.iter().any(|s| s == &meta.name) {
+                    continue;
                 }
-                if let Some(aliased) = self.local_fn_aliases.get(d)
-                    && let Some(&nid) = aliased.first()
-                {
-                    let lam_eid = match self.nodes[nid as usize].key {
-                        TaintNodeKey::Lambda(e) => Some(e),
-                        TaintNodeKey::Def(_) | TaintNodeKey::TopDecl(_) => None,
-                    };
-                    return (
-                        Some(idx),
-                        Some(HofCallback::Node {
-                            nid: nid as usize,
-                            lam_eid,
-                            arg_span: arg.span,
-                        }),
-                    );
-                }
+                let lam_eid = match meta.key {
+                    TaintNodeKey::Lambda(e) => Some(e),
+                    TaintNodeKey::Def(_) | TaintNodeKey::TopDecl(_) => None,
+                };
+                targets.push(HofCallback::Node {
+                    nid: nid as usize,
+                    lam_eid,
+                    arg_span: arg.span,
+                });
+            }
+            if !targets.is_empty() {
+                return (Some(idx), targets);
             }
         }
-        (None, None)
+        (None, Vec::new())
     }
 
     fn check_hof_fn_param_bounds(

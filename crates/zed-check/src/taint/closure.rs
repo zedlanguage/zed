@@ -9,73 +9,20 @@ use zed_ds::{DenseMap, DiGraph, DiGraphBuilder, NodeId as DsNodeId};
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
-use zed_syntax::ast::{Expr, ExprId};
+use zed_syntax::ast::{BindTarget, Decl, Expr, ExprId, Stmt, StmtId};
 
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 
 use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
 use super::lattice::TaintSet;
-use super::sink_val::expr_may_name_direct_sink;
 use super::transfer::TaintVal;
 
 impl TaintBuilder<'_> {
-    /// Resolves all Phase-1 local/top-level callable and sink alias chains to fixed point
+    /// Resolves all Phase-1 local/top-level callable and sink value flows to fixed point
     /// BEFORE call-graph edge wiring (`P0-B2`).
     pub(super) fn resolve_collected_aliases(&mut self) {
-        let raw = self.raw_alias_binds.clone();
-        loop {
-            let mut changed = false;
-            for &(def_id, value) in &raw {
-                changed |= self.try_resolve_single_alias(def_id, value);
-            }
-            if !changed {
-                break;
-            }
-        }
-    }
-
-    fn try_resolve_single_alias(
-        &mut self,
-        def_id: zed_resolve::DefId,
-        value: zed_syntax::ast::ExprId,
-    ) -> bool {
-        let Some(expr) = self.ast.expr(value) else {
-            return false;
-        };
-        match expr {
-            Expr::Lambda { .. } => {
-                if let Some(&lnid) = self.node_idx.get(&TaintNodeKey::Lambda(value)) {
-                    return insert_fn_alias(&mut self.local_fn_aliases, def_id, &[lnid]);
-                }
-            }
-            Expr::Name(sym) => {
-                let mut changed = false;
-                if let Some(Resolution::Single(target_def)) = self.resolved.expr_resolution(value) {
-                    if let Some(&nid) = self.node_idx.get(&TaintNodeKey::Def(*target_def))
-                        && !self.nodes[nid as usize].is_value_bind
-                    {
-                        changed |= insert_fn_alias(&mut self.local_fn_aliases, def_id, &[nid]);
-                    } else if let Some(aliased) = self.local_fn_aliases.get(target_def).cloned() {
-                        changed |= insert_fn_alias(&mut self.local_fn_aliases, def_id, &aliased);
-                    }
-                    if let Some(sink_name) = self.local_sink_aliases.get(target_def).cloned() {
-                        changed |=
-                            insert_sink_alias(&mut self.local_sink_aliases, def_id, sink_name);
-                    }
-                }
-                if expr_may_name_direct_sink(self.resolved, value)
-                    && let Some(name) = self.interner.resolve(*sym)
-                    && self.config.find_sink(name, false).is_some()
-                {
-                    changed |=
-                        insert_sink_alias(&mut self.local_sink_aliases, def_id, name.to_owned());
-                }
-                return changed;
-            }
-            _ => {}
-        }
-        false
+        self.resolve_all_sink_and_fn_flows();
     }
 
     /// Exact monotone worklist solver for a cyclic SCC (zero arbitrary iteration cutoff, `P0-2E`).
@@ -228,6 +175,9 @@ impl TaintBuilder<'_> {
         let args: &[zed_syntax::ast::CallArg] = match expr {
             Expr::Call { callee, args } => {
                 self.resolve_call_nodes(eid, Some(*callee), callees);
+                if callees.is_empty() {
+                    self.collect_expr_fn_targets(*callee, callees);
+                }
                 args
             }
             Expr::MethodCall { method, args, .. } | Expr::MutMethodCall { method, args, .. } => {
@@ -251,37 +201,23 @@ impl TaintBuilder<'_> {
         for &c in callees.iter() {
             gb.add_edge(caller, DsNodeId(c));
         }
-        for a in args {
+        for (idx, a) in args.iter().enumerate() {
+            callees.clear();
             if let Some(v) = a.value {
-                callees.clear();
                 self.resolve_call_nodes(v, Some(v), callees);
-                for &c in callees.iter() {
-                    gb.add_edge(caller, DsNodeId(c));
-                }
+                self.collect_expr_fn_targets(v, callees);
+            } else if let Some(Resolution::Single(d)) =
+                self.resolved.call_arg_pun_resolution(eid, idx)
+            {
+                self.collect_def_fn_targets(*d, callees);
+            }
+            for &c in callees.iter() {
+                gb.add_edge(caller, DsNodeId(c));
             }
         }
     }
 
-    pub(super) fn record_alias_binding(&mut self, binder_def: DefId, value: ExprId) {
-        let _ = self.try_resolve_single_alias(binder_def, value);
-    }
-
-    pub(super) fn lookup_sink_for_callee(&self, callee: ExprId, is_method: bool) -> Option<String> {
-        if let Some(Expr::Name(sym)) = self.ast.expr(callee) {
-            if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(callee)
-                && let Some(alias) = self.local_sink_aliases.get(d)
-            {
-                return Some(alias.clone());
-            }
-            if expr_may_name_direct_sink(self.resolved, callee)
-                && let Some(name) = self.interner.resolve(*sym)
-                && self.config.find_sink(name, is_method).is_some()
-            {
-                return Some(name.to_owned());
-            }
-        }
-        None
-    }
+    pub(super) fn record_alias_binding(&mut self, _binder_def: DefId, _value: ExprId) {}
 
     pub(super) fn record_def_var_taint(&mut self, def_id: DefId, tv: TaintVal) {
         let prev = self
@@ -401,34 +337,63 @@ impl TaintBuilder<'_> {
             }
         }
     }
-}
 
-fn insert_fn_alias(
-    map: &mut FastHashMap<zed_resolve::DefId, Vec<u32>>,
-    def_id: zed_resolve::DefId,
-    targets: &[u32],
-) -> bool {
-    let entry = map.entry(def_id).or_default();
-    let mut changed = false;
-    for &t in targets {
-        if !entry.contains(&t) {
-            entry.push(t);
-            changed = true;
+    pub(super) fn stmt_block_taint(
+        &self,
+        sid: StmtId,
+        no_tail: bool,
+        expr_vals: &DenseMap<u32, TaintVal>,
+    ) -> TaintVal {
+        let get = |id: ExprId| self.live_val(id, expr_vals);
+        match self.ast.stmt(sid) {
+            Some(Stmt::Return(vs)) => vs.iter().fold(TaintVal::CLEAN, |acc, &v| acc.join(get(v))),
+            Some(Stmt::While(c) | Stmt::Until(c)) => {
+                let mut cv = get(*c);
+                cv.domain = cv.domain.join(cv.val);
+                cv
+            }
+            Some(Stmt::Initial { value, .. }) if no_tail => get(*value),
+            Some(Stmt::Bind {
+                local,
+                targets,
+                value,
+                ..
+            }) if (!*local && no_tail) || self.targets_have_prime(targets) => get(*value),
+            Some(Stmt::Push { target, value })
+                if target
+                    .path
+                    .iter()
+                    .any(|&s| self.interner.resolve(s).is_some_and(|n| n.ends_with('\''))) =>
+            {
+                get(*value)
+            }
+            Some(&Stmt::Decl(mut did)) => {
+                while let Some(Decl::Annotated { decl, .. }) = self.ast.decl(did) {
+                    did = *decl;
+                }
+                match self.ast.decl(did) {
+                    Some(Decl::Bind {
+                        local,
+                        targets,
+                        value,
+                        ..
+                    }) if (!*local && no_tail) || self.targets_have_prime(targets) => get(*value),
+                    _ => TaintVal::CLEAN,
+                }
+            }
+            _ => TaintVal::CLEAN,
         }
     }
-    changed
-}
 
-fn insert_sink_alias(
-    map: &mut FastHashMap<zed_resolve::DefId, String>,
-    def_id: zed_resolve::DefId,
-    sink_name: String,
-) -> bool {
-    if map.get(&def_id).is_some_and(|cur| cur == &sink_name) {
-        return false;
+    fn targets_have_prime(&self, targets: &[BindTarget]) -> bool {
+        targets.iter().any(|t| {
+            matches!(
+                t,
+                BindTarget::Name(s)
+                    if self.interner.resolve(*s).is_some_and(|n| n.ends_with('\''))
+            )
+        })
     }
-    map.insert(def_id, sink_name);
-    true
 }
 
 pub(super) fn join_summary(prev: &TaintSummary, next: &TaintSummary) -> TaintSummary {

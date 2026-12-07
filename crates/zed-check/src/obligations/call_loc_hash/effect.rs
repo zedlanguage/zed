@@ -180,24 +180,41 @@ fn eval_non_diag_effect(
     vals.pop().unwrap_or(false)
 }
 
+/// Returns `true` when argument `idx` of a HOF call occupies callback position
+/// (either explicitly labeled as a callback parameter or unlabeled at the tail),
+/// keeping explicitly data-labeled args (e.g. `init: s.init`) non-callback.
+pub(super) fn is_hof_cb_arg_pos(
+    interner: &Interner,
+    arg: &CallArg,
+    idx: usize,
+    last_idx: usize,
+) -> bool {
+    let Some(lbl) = arg.label.and_then(|s| interner.resolve(s)) else {
+        return idx == last_idx;
+    };
+    match lbl {
+        "f" | "fn" | "cb" | "callback" | "func" | "pred" | "predicate" | "mapper" | "reducer"
+        | "key" | "by" | "cmp" | "compare" | "op" | "step" | "action" | "handler" => true,
+        "init" | "initial" | "acc" | "seed" | "default" | "start" | "count" | "n" => false,
+        _ => idx == last_idx,
+    }
+}
+
 /// Checks whether any argument to a HOF call passes an effectful or unknown
-/// callable (including effectful lambdas) for the `call_loc` walker.
+/// callable (including lambdas, conditional/match/block callbacks, and
+/// callback-position field/index/call expressions) for the `call_loc` walker.
 pub(in super::super) fn hof_args_have_effectful_callback(
     ast: &AstArena,
     interner: &Interner,
     env: &ScopedDiagEnv<'_>,
     args: &[CallArg],
 ) -> bool {
-    for arg in args {
+    let last_idx = args.len().saturating_sub(1);
+    for (i, arg) in args.iter().enumerate() {
         if let Some(v) = arg.value {
-            match ast.expr(v) {
-                Some(Expr::Name(s)) if env.is_effectful_callee(interner, *s, false) => return true,
-                Some(Expr::Lambda { body, .. })
-                    if eval_non_diag_effect(ast, interner, env, None, *body, false) =>
-                {
-                    return true;
-                }
-                _ => {}
+            let is_cb = is_hof_cb_arg_pos(interner, arg, i, last_idx);
+            if hof_callback_expr_effectful(ast, interner, env, v, false, is_cb, None) {
+                return true;
             }
         } else if let Some(lbl) = arg.label
             && env.is_effectful_callee(interner, lbl, false)
@@ -215,17 +232,94 @@ fn check_hof_args_iter(
     args: &[CallArg],
     kids: &mut Vec<(ExprId, bool, bool)>,
 ) -> bool {
-    for arg in args {
+    let last_idx = args.len().saturating_sub(1);
+    for (i, arg) in args.iter().enumerate() {
         if let Some(v) = arg.value {
-            match ast.expr(v) {
-                Some(Expr::Name(s)) if env.is_effectful_callee(interner, *s, true) => return true,
-                Some(Expr::Lambda { body, .. }) => kids.push((*body, false, false)),
-                _ => {}
+            let is_cb = is_hof_cb_arg_pos(interner, arg, i, last_idx);
+            if hof_callback_expr_effectful(ast, interner, env, v, true, is_cb, Some(kids)) {
+                return true;
             }
         } else if let Some(lbl) = arg.label
             && env.is_effectful_callee(interner, lbl, true)
         {
             return true;
+        }
+    }
+    false
+}
+
+fn hof_callback_expr_effectful(
+    ast: &AstArena,
+    interner: &Interner,
+    env: &ScopedDiagEnv<'_>,
+    root: ExprId,
+    strict: bool,
+    is_cb_pos: bool,
+    mut kids: Option<&mut Vec<(ExprId, bool, bool)>>,
+) -> bool {
+    let mut stack = vec![root];
+    while let Some(eid) = stack.pop() {
+        match ast.expr(eid) {
+            Some(Expr::Name(s)) if env.is_effectful_callee(interner, *s, strict) => return true,
+            Some(Expr::Name(_)) => {}
+            Some(Expr::Lambda { body, .. }) => {
+                if let Some(k) = kids.as_deref_mut() {
+                    k.push((*body, false, false));
+                } else if eval_non_diag_effect(ast, interner, env, None, *body, false) {
+                    return true;
+                }
+            }
+            Some(Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            }) => {
+                stack.push(*then_branch);
+                if let Some(el) = else_branch {
+                    stack.push(*el);
+                }
+            }
+            Some(Expr::Match { arms, .. }) => {
+                for arm in arms {
+                    stack.push(arm.body);
+                }
+            }
+            Some(Expr::Else { expr, arms }) => {
+                stack.push(*expr);
+                for arm in arms {
+                    stack.push(arm.body);
+                }
+            }
+            Some(Expr::Block { stmts, tail }) => {
+                if !stmts.is_empty() {
+                    return true;
+                }
+                if let Some(t) = tail {
+                    stack.push(*t);
+                }
+            }
+            Some(Expr::Annotated { expr, .. } | Expr::WithFacet { base: expr, .. }) => {
+                stack.push(*expr);
+            }
+            Some(
+                Expr::Int(_)
+                | Expr::Rat(_)
+                | Expr::Float(_)
+                | Expr::String(_)
+                | Expr::Bool(_)
+                | Expr::Atom(_)
+                | Expr::Range { .. }
+                | Expr::StringInterp { .. }
+                | Expr::Is { .. }
+                | Expr::Unary { .. }
+                | Expr::Binary { .. }
+                | Expr::Array(_)
+                | Expr::Tuple(_)
+                | Expr::Record(_)
+                | Expr::Display(_),
+            ) => {}
+            _ if is_cb_pos => return true,
+            _ => {}
         }
     }
     false
@@ -252,7 +346,7 @@ fn step_eff_expr(
         }
         Expr::Call { callee, args } => match ast.expr(*callee) {
             Some(Expr::Name(s)) => {
-                if env.is_effectful_callee(interner, *s, true) {
+                if env.is_effectful_call(interner, *s, args, true) {
                     return true;
                 }
                 if is_hof_combinator_name(sym_str(interner, *s))

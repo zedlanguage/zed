@@ -106,7 +106,9 @@ fn step_expr(
         Expr::Call { callee, args } => {
             match sc.ast.expr(*callee) {
                 Some(Expr::Name(s)) => {
-                    if sc.is_local_unknown_callable(*s)
+                    if sc.is_top_struct(*s) {
+                        sc.record_struct_ctor_call(*s, args);
+                    } else if sc.is_local_unknown_callable(*s)
                         || (is_hof_combinator_name(sym_str(sc.interner, *s))
                             && args_have_unknown_callable(sc, args))
                     {
@@ -225,15 +227,83 @@ fn step_expr_scoped(expr: &Expr, stack: &mut Vec<ScanTask>) -> bool {
 }
 
 fn args_have_unknown_callable(sc: &UnitScan<'_>, args: &[CallArg]) -> bool {
-    args.iter().any(|a| {
-        a.value
-            .and_then(|v| match sc.ast.expr(v) {
-                Some(Expr::Name(s)) => Some(*s),
-                _ => None,
-            })
-            .or_else(|| a.value.is_none().then_some(a.label).flatten())
-            .is_some_and(|s| sc.is_local_unknown_callable(s))
-    })
+    let last_idx = args.len().saturating_sub(1);
+    for (i, a) in args.iter().enumerate() {
+        let Some(v) = a.value else {
+            if a.label.is_some_and(|s| sc.is_local_unknown_callable(s)) {
+                return true;
+            }
+            continue;
+        };
+        let is_cb = super::effect::is_hof_cb_arg_pos(sc.interner, a, i, last_idx);
+        if arg_expr_has_unknown_callback(sc, v, is_cb) {
+            return true;
+        }
+    }
+    false
+}
+
+fn arg_expr_has_unknown_callback(sc: &UnitScan<'_>, root: ExprId, is_cb_pos: bool) -> bool {
+    let mut stack = vec![root];
+    while let Some(eid) = stack.pop() {
+        match sc.ast.expr(eid) {
+            Some(Expr::Name(s)) if sc.is_local_unknown_callable(*s) => return true,
+            Some(Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            }) => {
+                stack.push(*then_branch);
+                if let Some(el) = else_branch {
+                    stack.push(*el);
+                }
+            }
+            Some(Expr::Match { arms, .. }) => {
+                for arm in arms {
+                    stack.push(arm.body);
+                }
+            }
+            Some(Expr::Else { expr, arms }) => {
+                stack.push(*expr);
+                for arm in arms {
+                    stack.push(arm.body);
+                }
+            }
+            Some(Expr::Block { stmts, tail }) => {
+                if !stmts.is_empty() {
+                    return true;
+                }
+                if let Some(t) = tail {
+                    stack.push(*t);
+                }
+            }
+            Some(Expr::Annotated { expr, .. } | Expr::WithFacet { base: expr, .. }) => {
+                stack.push(*expr);
+            }
+            Some(
+                Expr::Name(_)
+                | Expr::Lambda { .. }
+                | Expr::Int(_)
+                | Expr::Rat(_)
+                | Expr::Float(_)
+                | Expr::String(_)
+                | Expr::Bool(_)
+                | Expr::Atom(_)
+                | Expr::Range { .. }
+                | Expr::StringInterp { .. }
+                | Expr::Is { .. }
+                | Expr::Unary { .. }
+                | Expr::Binary { .. }
+                | Expr::Array(_)
+                | Expr::Tuple(_)
+                | Expr::Record(_)
+                | Expr::Display(_),
+            ) => {}
+            _ if is_cb_pos => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn step_stmt(

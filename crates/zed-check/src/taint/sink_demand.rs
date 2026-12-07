@@ -11,7 +11,7 @@
 use zed_diag::DiagDoc;
 use zed_ds::DenseMap;
 use zed_hash::FastHashSet;
-use zed_intern::Interner;
+use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId};
 
@@ -40,12 +40,15 @@ impl TaintBuilder<'_> {
     pub(super) fn check_sink_call(
         &mut self,
         rule: &TaintSinkRule,
+        decl_nid: Option<usize>,
         args: &[CallArg],
         arg_vals: &[TaintVal],
         expr_vals: &DenseMap<u32, TaintVal>,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
-        let slots = map_sink_call_arg_slots(rule, self.interner, args, 0);
+        let labels: Vec<Option<SymId>> = args.iter().map(|a| a.label).collect();
+        let decl_meta = decl_nid.and_then(|i| self.nodes.get(i));
+        let slots = map_sink_or_meta_slots(decl_meta, rule, self.interner, &labels, 0);
         for (pos, arg) in args.iter().enumerate() {
             let slot = slots[pos];
             let lbl = arg.label.and_then(|s| self.interner.resolve(s));
@@ -67,6 +70,7 @@ impl TaintBuilder<'_> {
     pub(super) fn check_method_sink_call(
         &mut self,
         rule: &TaintSinkRule,
+        decl_nid: Option<usize>,
         receiver: ExprId,
         recv_val: TaintVal,
         args: &[CallArg],
@@ -86,7 +90,9 @@ impl TaintBuilder<'_> {
             self.record_and_report_sink(rule, 0, tv, span, violations.as_deref_mut());
         }
         let slot_offset = usize::from(ufcs_free);
-        let slots = map_sink_call_arg_slots(rule, self.interner, args, slot_offset);
+        let labels: Vec<Option<SymId>> = args.iter().map(|a| a.label).collect();
+        let decl_meta = decl_nid.and_then(|i| self.nodes.get(i));
+        let slots = map_sink_or_meta_slots(decl_meta, rule, self.interner, &labels, slot_offset);
         for (pos, arg) in args.iter().enumerate() {
             let slot = slots[pos];
             let lbl = arg.label.and_then(|s| self.interner.resolve(s));
@@ -278,20 +284,31 @@ pub(super) fn map_call_arg_param_indices(
     args: &[CallArg],
     param_offset: usize,
 ) -> Vec<usize> {
-    let slot_cap = meta.params.len().max(args.len() + param_offset);
+    let labels: Vec<Option<SymId>> = args.iter().map(|a| a.label).collect();
+    map_labels_to_meta_indices(meta, &labels, param_offset)
+}
+
+/// Maps argument label sequence `labels` onto `meta`'s parameter slots matching
+/// `crate::calls::assign_arg_slots` (named arguments first, then lowest unbound).
+pub(super) fn map_labels_to_meta_indices(
+    meta: &CallableMeta,
+    labels: &[Option<SymId>],
+    param_offset: usize,
+) -> Vec<usize> {
+    let slot_cap = meta.params.len().max(labels.len() + param_offset);
     let mut assigned = vec![false; slot_cap];
     for slot in assigned.iter_mut().take(param_offset.min(slot_cap)) {
         *slot = true;
     }
-    let mut out = vec![usize::MAX; args.len()];
-    for (pos, arg) in args.iter().enumerate() {
-        if let Some(lbl) = arg.label
+    let mut out = vec![usize::MAX; labels.len()];
+    for (pos, lbl_opt) in labels.iter().enumerate() {
+        if let Some(lbl) = lbl_opt
             && let Some(idx) = meta
                 .params
                 .iter()
                 .enumerate()
                 .skip(param_offset)
-                .find_map(|(i, p)| (p.name == lbl).then_some(i))
+                .find_map(|(i, p)| (p.name == *lbl).then_some(i))
         {
             out[pos] = idx;
             if idx < assigned.len() {
@@ -316,37 +333,66 @@ pub(super) fn map_call_arg_param_indices(
     out
 }
 
-/// Maps each explicit `CallArg` at a `TaintSinkRule` call site to its canonical
-/// positional slot, skipping clean slots already claimed by clean-labeled args
-/// while preserving slot 0 for unlabeled args preceded by non-clean labels.
-pub(super) fn map_sink_call_arg_slots(
+/// Maps sink-call argument labels to canonical slots using the sink's declared
+/// parameter list when present (`assign_arg_slots`), falling back to a fail-closed
+/// mapping for undeclared built-in/custom sinks.
+pub(super) fn map_sink_or_meta_slots(
+    decl_meta: Option<&CallableMeta>,
     rule: &TaintSinkRule,
     interner: &Interner,
-    args: &[CallArg],
+    labels: &[Option<SymId>],
+    slot_offset: usize,
+) -> Vec<usize> {
+    if let Some(meta) = decl_meta {
+        return map_labels_to_meta_indices(meta, labels, slot_offset);
+    }
+    map_sink_call_arg_slots(rule, interner, labels, slot_offset)
+}
+
+fn map_sink_call_arg_slots(
+    rule: &TaintSinkRule,
+    interner: &Interner,
+    labels: &[Option<SymId>],
     slot_offset: usize,
 ) -> Vec<usize> {
     let mut claimed_clean: FastHashSet<usize> = FastHashSet::default();
-    for arg in args {
-        if let Some(lbl) = arg.label.and_then(|s| interner.resolve(s))
-            && rule.clean_arg_labels.iter().any(|c| c == lbl)
-            && let Some(&slot) = rule
-                .clean_arg_slots
-                .iter()
-                .find(|&&s| s >= slot_offset && !claimed_clean.contains(&s))
-        {
-            claimed_clean.insert(slot);
+    let mut seen_non_clean_label = false;
+    for lbl_opt in labels {
+        if let Some(lbl) = lbl_opt.and_then(|s| interner.resolve(s)) {
+            if rule.clean_arg_labels.iter().any(|c| c == lbl)
+                && let Some(&slot) = rule
+                    .clean_arg_slots
+                    .iter()
+                    .find(|&&s| s >= slot_offset && !claimed_clean.contains(&s))
+            {
+                claimed_clean.insert(slot);
+            } else {
+                seen_non_clean_label = true;
+            }
         }
     }
-    let mut out = Vec::with_capacity(args.len());
+    let first_unclaimed_clean = rule
+        .clean_arg_slots
+        .iter()
+        .copied()
+        .find(|&s| s >= slot_offset && !claimed_clean.contains(&s));
+    let mut out = Vec::with_capacity(labels.len());
     let mut next_pos = slot_offset;
-    for (pos, arg) in args.iter().enumerate() {
-        if arg.label.is_some() {
+    for (pos, lbl_opt) in labels.iter().enumerate() {
+        if lbl_opt.is_some() {
             out.push(pos + slot_offset);
         } else {
             while claimed_clean.contains(&next_pos) {
                 next_pos += 1;
             }
-            out.push(next_pos);
+            if seen_non_clean_label
+                && let Some(clean_slot) = first_unclaimed_clean
+                && !rule.demands_clean_arg(next_pos, None)
+            {
+                out.push(clean_slot);
+            } else {
+                out.push(next_pos);
+            }
             next_pos += 1;
         }
     }

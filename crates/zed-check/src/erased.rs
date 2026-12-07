@@ -75,7 +75,7 @@ pub(crate) fn is_builtin_impure_name(interner: &Interner, sym: SymId) -> bool {
 
 /// Returns the set of struct fields explicitly supplied by `args`, applying
 /// canonical named-before-positional slot assignment against `field_order`.
-pub(super) fn supplied_struct_fields(
+pub(crate) fn supplied_struct_fields(
     field_order: &[SymId],
     args: &[CallArg],
 ) -> FastHashSet<SymId> {

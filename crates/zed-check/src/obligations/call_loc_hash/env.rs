@@ -10,9 +10,9 @@
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
-use zed_syntax::ast::{AstArena, DeclId, Expr, ExprId, PushTarget};
+use zed_syntax::ast::{AstArena, CallArg, DeclId, Expr, ExprId, PushTarget};
 
-use crate::erased::is_builtin_impure_name;
+use crate::erased::{is_builtin_impure_name, supplied_struct_fields};
 
 use super::super::call_loc_hash_ast::is_diagnostic_name;
 
@@ -107,6 +107,9 @@ pub(in super::super) struct DiagFnIndex {
     pub(in super::super) plain_top: FastHashSet<SymId>,
     pub(in super::super) all_top_fns: FastHashSet<SymId>,
     pub(in super::super) user_top_free_names: FastHashSet<SymId>,
+    pub(in super::super) struct_names: FastHashSet<SymId>,
+    pub(in super::super) struct_field_order: FastHashMap<SymId, Vec<SymId>>,
+    pub(in super::super) impure_struct_defaults: FastHashMap<SymId, FastHashSet<SymId>>,
     pub(in super::super) effectful_fns: FastHashSet<SymId>,
     pub(in super::super) impure_diag_fns: FastHashSet<SymId>,
     pub(in super::super) diag_observes_call_loc: FastHashSet<SymId>,
@@ -142,6 +145,24 @@ impl DiagFnIndex {
     /// `callLocation`.
     pub(in super::super) fn is_top_leaking_diag(&self, sym: SymId) -> bool {
         !self.plain_top.contains(&sym) && self.diag_observes_call_loc.contains(&sym)
+    }
+
+    /// Returns `true` iff calling struct constructor `sym(args...)` leaves any
+    /// effectful struct field default omitted.
+    pub(in super::super) fn has_omitted_ctor_impure_default(
+        &self,
+        sym: SymId,
+        args: &[CallArg],
+    ) -> bool {
+        let Some(impure_fields) = self.impure_struct_defaults.get(&sym) else {
+            return false;
+        };
+        let order = self
+            .struct_field_order
+            .get(&sym)
+            .map_or(&[][..], Vec::as_slice);
+        let supplied = supplied_struct_fields(order, args);
+        impure_fields.iter().any(|f| !supplied.contains(f))
     }
 }
 
@@ -348,6 +369,21 @@ impl<'a> ScopedDiagEnv<'a> {
             return false;
         }
         true
+    }
+
+    /// Call-site effect query matching [`Self::is_effectful_callee`] while
+    /// checking unshadowed struct constructors against omitted impure defaults.
+    pub(in super::super) fn is_effectful_call(
+        &self,
+        interner: &Interner,
+        sym: SymId,
+        args: &[CallArg],
+        strict_unknown: bool,
+    ) -> bool {
+        if !self.local_diag.contains_key(&sym) && self.diag_index.struct_names.contains(&sym) {
+            return self.diag_index.has_omitted_ctor_impure_default(sym, args);
+        }
+        self.is_effectful_callee(interner, sym, strict_unknown)
     }
 
     /// Evaluates `(leaks_loc, is_impure)` for a pre-indexed nested function in

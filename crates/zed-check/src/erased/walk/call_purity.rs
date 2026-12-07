@@ -10,7 +10,10 @@ use zed_syntax::ast::{
 };
 
 use super::super::model::{ErasedRefusal, SpecContext};
-use super::origin::{CallableOrigin, expr_callable_origin, param_origin, type_contains_arrow};
+use super::origin::{
+    CallableOrigin, expr_callable_origin, param_origin, record_target_has_impure_default,
+    type_contains_arrow,
+};
 use super::{
     RecvKind, WalkState, WalkTask, check_item_read, infer_receiver_kind, resolve_type_kind,
     sym_str, walk_expr_with_target,
@@ -381,7 +384,11 @@ pub(in super::super) fn step_bind_targets(
         _ => None,
     };
     let single_kind = explicit_kind.or_else(|| infer_receiver_kind(state, value));
-    let raw_origin = expr_callable_origin(state, value);
+    let raw_origin = if record_target_has_impure_default(state, explicit_struct, value) {
+        CallableOrigin::Impure
+    } else {
+        expr_callable_origin(state, value)
+    };
     let rhs_origin = if raw_origin == CallableOrigin::UnknownParam
         && ty.is_some_and(|t| type_contains_arrow(state.ast, state.index, t))
     {

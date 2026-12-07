@@ -392,7 +392,7 @@ fn step_call_expr(
 ) {
     if let Some(Expr::Name(sym)) = ctx.ast.expr(callee) {
         if ctx.in_diag_region
-            && (ctx.env.is_effectful_callee(ctx.interner, *sym, false)
+            && (ctx.env.is_effectful_call(ctx.interner, *sym, args, false)
                 || (is_hof_combinator_name(sym_str(ctx.interner, *sym))
                     && hof_args_have_effectful_callback(ctx.ast, ctx.interner, &ctx.env, args)))
         {

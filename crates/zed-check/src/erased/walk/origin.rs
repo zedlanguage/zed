@@ -4,7 +4,11 @@
 #![forbid(unsafe_code)]
 
 use zed_intern::SymId;
-use zed_syntax::ast::{AstArena, CallArg, DeclId, Expr, ExprId, Param, Type, TypeArg, TypeId};
+use zed_syntax::ast::{
+    AstArena, CallArg, DeclId, Expr, ExprId, Param, RecordField, Type, TypeArg, TypeId,
+};
+
+use crate::erased::supplied_struct_fields;
 
 pub(in super::super) use super::block_origin::resolve_fn_type_aliases;
 use super::block_origin::{push_origin_children, step_block_origin, step_ret_origin};
@@ -375,7 +379,11 @@ fn step_call_origin(
             let is_ctor =
                 !state.var_structs.contains_key(sym) && state.index.struct_names.contains(sym);
             let mut res = if is_ctor {
-                CallableOrigin::KnownPure
+                if has_unsupplied_impure_arrow_default(state.index, *sym, args) {
+                    CallableOrigin::Impure
+                } else {
+                    CallableOrigin::KnownPure
+                }
             } else {
                 state
                     .callable_origin_of_name(*sym)
@@ -404,4 +412,62 @@ fn push_arg_exprs(args: &[CallArg], kids: &mut Vec<ExprId>) {
             kids.push(v);
         }
     }
+}
+
+pub(super) fn record_target_has_impure_default(
+    state: &WalkState<'_>,
+    explicit_struct: Option<SymId>,
+    value: ExprId,
+) -> bool {
+    explicit_struct.is_some_and(|s| match state.ast.expr(value) {
+        Some(Expr::Record(fields)) => {
+            has_omitted_record_impure_arrow_default(state.index, s, fields)
+        }
+        Some(Expr::Display(zed_syntax::ast::DisplayExpr::Empty)) => {
+            has_omitted_record_impure_arrow_default(state.index, s, &[])
+        }
+        Some(Expr::Block { stmts, tail: None }) if stmts.is_empty() => {
+            has_omitted_record_impure_arrow_default(state.index, s, &[])
+        }
+        _ => false,
+    })
+}
+
+fn has_unsupplied_impure_arrow_default(
+    index: &ErasedIndex,
+    struct_sym: SymId,
+    args: &[CallArg],
+) -> bool {
+    let Some(impure) = index.impure_struct_defaults.get(&struct_sym) else {
+        return false;
+    };
+    let order = index
+        .struct_field_order
+        .get(&struct_sym)
+        .map_or(&[][..], Vec::as_slice);
+    let supplied = supplied_struct_fields(order, args);
+    order.iter().any(|f| {
+        impure.contains(f)
+            && !supplied.contains(f)
+            && index.arrow_fields.contains(&(struct_sym, *f))
+    })
+}
+
+fn has_omitted_record_impure_arrow_default(
+    index: &ErasedIndex,
+    struct_sym: SymId,
+    fields: &[RecordField],
+) -> bool {
+    let Some(impure) = index.impure_struct_defaults.get(&struct_sym) else {
+        return false;
+    };
+    let order = index
+        .struct_field_order
+        .get(&struct_sym)
+        .map_or(&[][..], Vec::as_slice);
+    order.iter().any(|f| {
+        impure.contains(f)
+            && !fields.iter().any(|rf| rf.name == *f)
+            && index.arrow_fields.contains(&(struct_sym, *f))
+    })
 }

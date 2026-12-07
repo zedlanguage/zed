@@ -8,7 +8,7 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, DefKind};
 use zed_span::Span;
-use zed_syntax::ast::{BindTarget, CallArg, Decl, Expr, ExprId, Stmt, StmtId};
+use zed_syntax::ast::{CallArg, Expr, ExprId};
 
 use crate::effects::is_builtin_or_unresolved_callee;
 
@@ -45,6 +45,9 @@ impl TaintBuilder<'_> {
             .fold(TaintVal::CLEAN, TaintVal::join);
         let mut targets = Vec::new();
         self.resolve_call_nodes(call_eid, Some(callee), &mut targets);
+        if targets.is_empty() {
+            self.collect_expr_fn_targets(callee, &mut targets);
+        }
 
         if targets.is_empty()
             && let Some(Expr::Name(sym)) = self.ast.expr(callee)
@@ -64,19 +67,31 @@ impl TaintBuilder<'_> {
             return TaintVal::from_set(TaintSet::CLEAN, sec);
         }
 
-        if let Some(sink_name) = self.lookup_sink_for_callee(callee, false)
-            && let Some(sink) = self.config.find_sink(&sink_name, false).cloned()
-        {
-            self.check_sink_call(&sink, args, &arg_vals, expr_vals, violations.as_deref_mut());
+        let mut sink_names = Vec::new();
+        self.collect_expr_sinks(callee, false, &mut sink_names);
+        for sink_name in &sink_names {
+            if let Some(sink) = self.config.find_sink(sink_name, false).cloned() {
+                let decl_nid = self.find_sink_decl_nid(&targets, sink_name);
+                self.check_sink_call(
+                    &sink,
+                    decl_nid,
+                    args,
+                    &arg_vals,
+                    expr_vals,
+                    violations.as_deref_mut(),
+                );
+            }
         }
 
         if targets.is_empty() {
             let callee_val = self.live_val(callee, expr_vals);
             self.record_param_fn_call(callee_val, args, &arg_vals);
             self.check_unresolved_hof_sink_args(
+                call_eid,
                 None,
                 args,
                 &arg_vals,
+                summaries,
                 expr_vals,
                 violations.as_deref_mut(),
             );
@@ -85,7 +100,8 @@ impl TaintBuilder<'_> {
 
         let sp = Span::synthetic();
         self.apply_resolved_callees(
-            &targets, None, args, &arg_vals, 0, sp, in_cs, summaries, expr_vals, violations,
+            call_eid, &targets, None, args, &arg_vals, 0, sp, in_cs, summaries, expr_vals,
+            violations,
         )
     }
 
@@ -118,8 +134,10 @@ impl TaintBuilder<'_> {
         if !self.is_user_run_method(mname, call_eid)
             && let Some(sink) = self.config.find_sink(mname, true).cloned()
         {
+            let decl_nid = self.find_sink_decl_nid(&targets, mname);
             self.check_method_sink_call(
                 &sink,
+                decl_nid,
                 receiver,
                 recv_val,
                 args,
@@ -135,6 +153,7 @@ impl TaintBuilder<'_> {
             full_args.extend(arg_vals);
             let recv_sp = self.ast.expr_span(receiver).unwrap_or_else(Span::synthetic);
             return self.apply_resolved_callees(
+                call_eid,
                 &targets,
                 Some(receiver),
                 args,
@@ -149,7 +168,8 @@ impl TaintBuilder<'_> {
         }
 
         self.eval_unresolved_method_taint(
-            mname, receiver, recv_val, args, &arg_vals, in_cs, summaries, expr_vals, violations,
+            call_eid, mname, receiver, recv_val, args, &arg_vals, in_cs, summaries, expr_vals,
+            violations,
         )
     }
 
@@ -159,6 +179,7 @@ impl TaintBuilder<'_> {
     )]
     fn eval_unresolved_method_taint(
         &mut self,
+        call_eid: ExprId,
         mname: &str,
         receiver: ExprId,
         recv_val: TaintVal,
@@ -186,14 +207,16 @@ impl TaintBuilder<'_> {
 
         if is_domain_taint_method(mname) || is_elem_transform_method(mname) {
             return self.eval_collection_hof(
-                mname, recv_val, args, arg_vals, in_cs, summaries, violations,
+                call_eid, mname, recv_val, args, arg_vals, in_cs, summaries, violations,
             );
         }
 
         self.check_unresolved_hof_sink_args(
+            call_eid,
             Some((receiver, recv_val)),
             args,
             arg_vals,
+            summaries,
             expr_vals,
             violations,
         );
@@ -219,6 +242,7 @@ impl TaintBuilder<'_> {
     )]
     pub(super) fn apply_resolved_callees(
         &mut self,
+        call_eid: ExprId,
         targets: &[u32],
         receiver_expr: Option<ExprId>,
         args: &[CallArg],
@@ -251,6 +275,7 @@ impl TaintBuilder<'_> {
                 violations.as_deref_mut(),
             );
             self.apply_callee_param_fn_calls(
+                call_eid,
                 nid,
                 receiver_expr,
                 args,
@@ -427,62 +452,5 @@ impl TaintBuilder<'_> {
             call_count: 1,
             is_prelude: true,
         });
-    }
-
-    pub(super) fn stmt_block_taint(
-        &self,
-        sid: StmtId,
-        no_tail: bool,
-        expr_vals: &DenseMap<u32, TaintVal>,
-    ) -> TaintVal {
-        let get = |id: ExprId| self.live_val(id, expr_vals);
-        match self.ast.stmt(sid) {
-            Some(Stmt::Return(vs)) => vs.iter().fold(TaintVal::CLEAN, |acc, &v| acc.join(get(v))),
-            Some(Stmt::While(c) | Stmt::Until(c)) => {
-                let mut cv = get(*c);
-                cv.domain = cv.domain.join(cv.val);
-                cv
-            }
-            Some(Stmt::Initial { value, .. }) if no_tail => get(*value),
-            Some(Stmt::Bind {
-                local,
-                targets,
-                value,
-                ..
-            }) if (!*local && no_tail) || self.targets_have_prime(targets) => get(*value),
-            Some(Stmt::Push { target, value })
-                if target
-                    .path
-                    .iter()
-                    .any(|&s| self.interner.resolve(s).is_some_and(|n| n.ends_with('\''))) =>
-            {
-                get(*value)
-            }
-            Some(&Stmt::Decl(mut did)) => {
-                while let Some(Decl::Annotated { decl, .. }) = self.ast.decl(did) {
-                    did = *decl;
-                }
-                match self.ast.decl(did) {
-                    Some(Decl::Bind {
-                        local,
-                        targets,
-                        value,
-                        ..
-                    }) if (!*local && no_tail) || self.targets_have_prime(targets) => get(*value),
-                    _ => TaintVal::CLEAN,
-                }
-            }
-            _ => TaintVal::CLEAN,
-        }
-    }
-
-    fn targets_have_prime(&self, targets: &[BindTarget]) -> bool {
-        targets.iter().any(|t| {
-            matches!(
-                t,
-                BindTarget::Name(s)
-                    if self.interner.resolve(*s).is_some_and(|n| n.ends_with('\''))
-            )
-        })
     }
 }

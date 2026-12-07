@@ -15,7 +15,8 @@ use zed_syntax::ast::{AstArena, DeclId, ExprId};
 use crate::effects::EffectTable;
 
 use super::lattice::{TaintLattice, TaintSet};
-use super::sink_val::ParamFnCallSite;
+use super::sink_flow::SinkFlowState;
+use super::sink_val::ParamFnCall;
 use super::sinks::{SanitizerAuditEntry, TaintConfig, TaintViolation, make_return_violation};
 use super::transfer::{TaintVal, extract_secret_subset, untrusted_id};
 use super::{TaintSummary, TaintTable, compute_taint_summary_digest};
@@ -70,7 +71,7 @@ pub(super) struct TaintBuilder<'a> {
     pub(super) lambda_param_taint: FastHashMap<(ExprId, usize), TaintSet>,
     pub(super) raw_alias_binds: Vec<(DefId, ExprId)>,
     pub(super) local_fn_aliases: FastHashMap<DefId, Vec<u32>>,
-    pub(super) local_sink_aliases: FastHashMap<DefId, String>,
+    pub(super) flows: SinkFlowState,
     pub(super) value_bind_nodes: FastHashMap<DefId, u32>,
     pub(super) method_defs: FastHashMap<SymId, Vec<u32>>,
     pub(super) fn_defs: FastHashMap<SymId, Vec<u32>>,
@@ -82,7 +83,7 @@ pub(super) struct TaintBuilder<'a> {
     pub(super) dirty_nodes: Vec<usize>,
     pub(super) cur_sink_pmask: u64,
     pub(super) node_sink_pmask: Vec<u64>,
-    pub(super) node_param_fn_calls: Vec<Vec<ParamFnCallSite>>,
+    pub(super) node_param_fn_calls: Vec<Vec<ParamFnCall>>,
 }
 
 /// Runs dead-branch-excluded `O(|AST| + V + E)` taint analysis over a unit using
@@ -175,7 +176,7 @@ impl<'a> TaintBuilder<'a> {
             lambda_param_taint: FastHashMap::default(),
             raw_alias_binds: Vec::new(),
             local_fn_aliases: FastHashMap::default(),
-            local_sink_aliases: FastHashMap::default(),
+            flows: SinkFlowState::default(),
             value_bind_nodes: FastHashMap::default(),
             method_defs: FastHashMap::default(),
             fn_defs: FastHashMap::default(),

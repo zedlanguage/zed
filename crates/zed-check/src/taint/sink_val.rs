@@ -1,13 +1,9 @@
-//! Canonical named-before-positional call-argument slot mapping and
-//! interprocedural higher-order sink/callable parameter flow (`design/04-04 §6.1`).
+//! Interprocedural higher-order function parameter-call recording and canonical
+//! contract dispatch (`design/04-04 §6.1`).
 //!
-//! Ensures:
-//! - Mixed named and positional arguments bind labeled slots first and fill
-//!   remaining unbound parameter slots left-to-right (matching `crate::calls`),
-//!   preventing `sqlQuery(params: p, u)` or `run_sql(params: p, u)` bypasses.
-//! - User-defined higher-order functions (`apply(f, x) = f(x)`, `f.apply(x)`,
-//!   transitive `apply2(g, y) = apply(g, y)`) propagate clean-sink and
-//!   parameter-bound demands when invoked with builtin or custom sinks.
+//! Preserves argument labels on recorded parameter-function calls (`f(tag: "t", x)`,
+//! `x.f(...)`) so canonical named-before-positional slot assignment executes
+//! against each caller's concrete sink, user wrapper, or lambda declaration.
 
 #![forbid(unsafe_code)]
 
@@ -17,29 +13,29 @@ use zed_span::Span;
 use zed_syntax::ast::{CallArg, ExprId};
 
 use super::TaintSummary;
-use super::analyze::{CallableMeta, TaintBuilder, TaintNodeKey};
+use super::analyze::{TaintBuilder, TaintNodeKey};
 use super::lattice::TaintSet;
-use super::sink_demand::{make_param_sink_violation, map_call_arg_param_indices};
-use super::sinks::{TaintSinkRule, TaintViolation, make_param_violation};
+use super::sink_demand::{
+    make_param_sink_violation, map_labels_to_meta_indices, map_sink_or_meta_slots,
+};
+use super::sink_unresolved::{MappedArgSlot, build_mapped_slots};
+use super::sinks::{TaintViolation, make_param_violation};
 use super::transfer::TaintVal;
 
-/// Records that a callable invokes its parameter `fn_param` with argument slot
-/// `arg_slot` / label `arg_label` carrying data from caller parameters in
-/// `arg_param_mask` and direct taint `arg_taint`.
+/// Single argument inside a recorded call through a function-typed parameter.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ParamFnCallSite {
-    pub(super) fn_param: usize,
-    pub(super) arg_slot: usize,
-    pub(super) arg_label: Option<SymId>,
-    pub(super) arg_param_mask: u64,
-    pub(super) arg_taint: TaintSet,
+pub(super) struct ParamFnCallArg {
+    pub(super) label: Option<SymId>,
+    pub(super) param_mask: u64,
+    pub(super) taint: TaintSet,
 }
 
-#[derive(Clone, Copy)]
-struct MappedArgSlot {
-    expr: Option<ExprId>,
-    val: TaintVal,
-    span: Span,
+/// Records that a callable invokes its parameter `fn_param` with argument list
+/// `args`, preserving labels for canonical slot assignment at caller sites.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ParamFnCall {
+    pub(super) fn_param: usize,
+    pub(super) args: Vec<ParamFnCallArg>,
 }
 
 impl TaintBuilder<'_> {
@@ -56,35 +52,25 @@ impl TaintBuilder<'_> {
         let Some(cur_nid) = self.cur_eval_nid else {
             return;
         };
-        let mut next_pos = 0usize;
-        let mut arg_slots = Vec::with_capacity(args.len());
-        for (pos, arg) in args.iter().enumerate() {
-            let slot = if arg.label.is_none() {
-                let s = next_pos;
-                next_pos += 1;
-                s
-            } else {
-                pos
-            };
-            arg_slots.push((
-                slot,
-                arg.label,
-                arg_vals.get(pos).copied().unwrap_or(TaintVal::CLEAN),
-            ));
-        }
+        let call_args: Vec<ParamFnCallArg> = args
+            .iter()
+            .enumerate()
+            .map(|(pos, arg)| {
+                let av = arg_vals.get(pos).copied().unwrap_or(TaintVal::CLEAN);
+                ParamFnCallArg {
+                    label: arg.label,
+                    param_mask: av.param_mask,
+                    taint: av.effective(),
+                }
+            })
+            .collect();
         for fn_param in 0..64 {
-            if (callee_val.param_mask >> fn_param) & 1 == 0 {
-                continue;
-            }
-            for &(arg_slot, arg_label, av) in &arg_slots {
-                self.push_param_fn_site(
+            if (callee_val.param_mask >> fn_param) & 1 != 0 {
+                self.push_param_fn_call(
                     cur_nid as usize,
-                    ParamFnCallSite {
+                    ParamFnCall {
                         fn_param,
-                        arg_slot,
-                        arg_label,
-                        arg_param_mask: av.param_mask,
-                        arg_taint: av.effective(),
+                        args: call_args.clone(),
                     },
                 );
             }
@@ -108,7 +94,7 @@ impl TaintBuilder<'_> {
             })
     }
 
-    /// Records UFCS method calls where the method name matches a parameter (`x.f()`).
+    /// Records UFCS method calls where the method name matches a parameter (`x.f(...)`).
     pub(super) fn record_param_ufcs_call(
         &mut self,
         method: SymId,
@@ -129,55 +115,46 @@ impl TaintBuilder<'_> {
         else {
             return;
         };
-        self.push_param_fn_site(
+        let mut call_args = Vec::with_capacity(args.len() + 1);
+        call_args.push(ParamFnCallArg {
+            label: None,
+            param_mask: recv_val.param_mask,
+            taint: recv_val.effective(),
+        });
+        for (pos, arg) in args.iter().enumerate() {
+            let av = arg_vals.get(pos).copied().unwrap_or(TaintVal::CLEAN);
+            call_args.push(ParamFnCallArg {
+                label: arg.label,
+                param_mask: av.param_mask,
+                taint: av.effective(),
+            });
+        }
+        self.push_param_fn_call(
             cur_nid as usize,
-            ParamFnCallSite {
+            ParamFnCall {
                 fn_param,
-                arg_slot: 0,
-                arg_label: None,
-                arg_param_mask: recv_val.param_mask,
-                arg_taint: recv_val.effective(),
+                args: call_args,
             },
         );
-        let mut next_pos = 1usize;
-        for (pos, arg) in args.iter().enumerate() {
-            let slot = if arg.label.is_none() {
-                let s = next_pos;
-                next_pos += 1;
-                s
-            } else {
-                pos + 1
-            };
-            let av = arg_vals.get(pos).copied().unwrap_or(TaintVal::CLEAN);
-            self.push_param_fn_site(
-                cur_nid as usize,
-                ParamFnCallSite {
-                    fn_param,
-                    arg_slot: slot,
-                    arg_label: arg.label,
-                    arg_param_mask: av.param_mask,
-                    arg_taint: av.effective(),
-                },
-            );
-        }
     }
 
-    fn push_param_fn_site(&mut self, nid: usize, site: ParamFnCallSite) {
+    fn push_param_fn_call(&mut self, nid: usize, call: ParamFnCall) {
         if let Some(list) = self.node_param_fn_calls.get_mut(nid)
-            && !list.contains(&site)
+            && !list.contains(&call)
         {
-            list.push(site);
+            list.push(call);
         }
     }
 
-    /// Applies `ParamFnCallSite` contracts of callee `callee_nid` when the caller
-    /// passes a sink, sink alias, function-typed parameter, or demanding callable.
+    /// Applies recorded [`ParamFnCall`] contracts of callee `callee_nid` when the
+    /// caller supplies a sink, sink value, lambda, function-typed param, or callable.
     #[expect(
         clippy::too_many_arguments,
         reason = "HOF sink dispatch maps receiver/args onto callee parameter-call sites and reports violations"
     )]
     pub(super) fn apply_callee_param_fn_calls(
         &mut self,
+        call_eid: ExprId,
         callee_nid: usize,
         receiver_expr: Option<ExprId>,
         args: &[CallArg],
@@ -197,45 +174,53 @@ impl TaintBuilder<'_> {
         }
         let slots = build_mapped_slots(
             &self.nodes[callee_nid],
+            self.resolved,
+            call_eid,
             receiver_expr,
             args,
             arg_vals,
             param_offset,
             recv_span,
         );
-        let sites = self.node_param_fn_calls[callee_nid].clone();
-        for site in sites {
-            let Some(&fn_slot) = slots.get(site.fn_param) else {
+        let calls = self.node_param_fn_calls[callee_nid].clone();
+        for call in calls {
+            let Some(&fn_slot) = slots.get(call.fn_param) else {
                 continue;
             };
-            let (data_tv, data_expr, data_span) = gather_site_data_arg(&site, &slots, fn_slot.span);
-            if let Some(fe) = fn_slot.expr
-                && let Some(sink_name) = self.lookup_sink_for_callee(fe, false)
-                && let Some(rule) = self.config.find_sink(&sink_name, false).cloned()
-            {
-                let lbl = site.arg_label.and_then(|s| self.interner.resolve(s));
-                if rule.demands_clean_arg(site.arg_slot, lbl) {
-                    let (tv, sp) =
-                        self.sink_slot_val(&rule, data_expr, data_tv, data_span, expr_vals);
-                    self.record_and_report_sink(
-                        &rule,
-                        site.arg_slot,
-                        tv,
-                        sp,
-                        violations.as_deref_mut(),
-                    );
-                }
-                continue;
+            let resolved_args: Vec<(Option<SymId>, TaintVal, Option<ExprId>, Span)> = call
+                .args
+                .iter()
+                .map(|a| gather_call_arg(a, &slots, fn_slot.span))
+                .collect();
+            let labels: Vec<Option<SymId>> = resolved_args.iter().map(|a| a.0).collect();
+
+            let mut sink_names = Vec::new();
+            self.collect_slot_sinks(fn_slot, &mut sink_names);
+            for sink_name in &sink_names {
+                self.check_hof_sink_call(
+                    sink_name,
+                    &labels,
+                    &resolved_args,
+                    expr_vals,
+                    violations.as_deref_mut(),
+                );
             }
             if self.record_flows && fn_slot.val.param_mask != 0 {
-                self.forward_param_fn_site(fn_slot.val.param_mask, &site, data_tv);
+                self.forward_param_fn_call(fn_slot.val.param_mask, &resolved_args);
             }
-            if let Some(fe) = fn_slot.expr {
-                self.check_hof_passed_fn_contract(
-                    fe,
-                    site.arg_slot,
-                    data_tv,
-                    data_span,
+            let mut fn_nodes = Vec::new();
+            self.collect_slot_fn_targets(fn_slot, &mut fn_nodes);
+            for target_nid in fn_nodes {
+                if sink_names
+                    .iter()
+                    .any(|s| s == &self.nodes[target_nid as usize].name)
+                {
+                    continue;
+                }
+                self.check_hof_target_contract(
+                    target_nid as usize,
+                    &labels,
+                    &resolved_args,
                     summaries,
                     violations.as_deref_mut(),
                 );
@@ -243,181 +228,154 @@ impl TaintBuilder<'_> {
         }
     }
 
-    fn forward_param_fn_site(&mut self, fn_pmask: u64, site: &ParamFnCallSite, data_tv: TaintVal) {
+    fn check_hof_sink_call(
+        &mut self,
+        sink_name: &str,
+        labels: &[Option<SymId>],
+        resolved_args: &[(Option<SymId>, TaintVal, Option<ExprId>, Span)],
+        expr_vals: &DenseMap<u32, TaintVal>,
+        mut violations: Option<&mut Vec<TaintViolation>>,
+    ) {
+        let Some(rule) = self.config.find_sink(sink_name, false).cloned() else {
+            return;
+        };
+        let decl_meta = self
+            .find_sink_decl_nid_by_name(sink_name)
+            .and_then(|i| self.nodes.get(i));
+        let slot_indices = map_sink_or_meta_slots(decl_meta, &rule, self.interner, labels, 0);
+        for (k, &(lbl_opt, data_tv, data_expr, data_span)) in resolved_args.iter().enumerate() {
+            let slot = slot_indices[k];
+            let lbl = lbl_opt.and_then(|s| self.interner.resolve(s));
+            if rule.demands_clean_arg(slot, lbl) {
+                let (tv, sp) = self.sink_slot_val(&rule, data_expr, data_tv, data_span, expr_vals);
+                self.record_and_report_sink(&rule, slot, tv, sp, violations.as_deref_mut());
+            }
+        }
+    }
+
+    fn forward_param_fn_call(
+        &mut self,
+        fn_pmask: u64,
+        resolved_args: &[(Option<SymId>, TaintVal, Option<ExprId>, Span)],
+    ) {
         let Some(cur_nid) = self.cur_eval_nid else {
             return;
         };
+        let fwd_args: Vec<ParamFnCallArg> = resolved_args
+            .iter()
+            .map(|&(label, tv, _, _)| ParamFnCallArg {
+                label,
+                param_mask: tv.param_mask,
+                taint: tv.effective(),
+            })
+            .collect();
         for caller_fn_param in 0..64 {
             if (fn_pmask >> caller_fn_param) & 1 != 0 {
-                self.push_param_fn_site(
+                self.push_param_fn_call(
                     cur_nid as usize,
-                    ParamFnCallSite {
+                    ParamFnCall {
                         fn_param: caller_fn_param,
-                        arg_slot: site.arg_slot,
-                        arg_label: site.arg_label,
-                        arg_param_mask: data_tv.param_mask,
-                        arg_taint: data_tv.effective(),
+                        args: fwd_args.clone(),
                     },
                 );
             }
         }
     }
 
-    fn check_hof_passed_fn_contract(
+    fn check_hof_target_contract(
         &mut self,
-        fn_expr: ExprId,
-        arg_slot: usize,
-        data_tv: TaintVal,
-        data_span: Span,
+        tid: usize,
+        labels: &[Option<SymId>],
+        resolved_args: &[(Option<SymId>, TaintVal, Option<ExprId>, Span)],
         summaries: &[TaintSummary],
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
-        let mut fn_nodes = Vec::new();
-        self.resolve_call_nodes(fn_expr, Some(fn_expr), &mut fn_nodes);
-        for target_nid in fn_nodes {
-            let tid = target_nid as usize;
-            let sum = summaries[tid];
-            if arg_slot < 64 && (sum.param_sink_mask >> arg_slot) & 1 != 0 {
-                self.record_sink_demand(data_tv);
-                let actual = data_tv.effective();
-                if !matches!(self.nodes[tid].key, TaintNodeKey::Lambda(_))
-                    && let Some(vs) = violations.as_deref_mut()
-                    && !self.lattice.le(actual, TaintSet::CLEAN)
-                {
-                    let meta = &self.nodes[tid];
-                    let pspan = meta.params.get(arg_slot).map_or(meta.span, |p| p.span);
-                    vs.push(make_param_sink_violation(
-                        &meta.name,
-                        arg_slot,
-                        actual,
-                        data_span,
-                        pspan,
-                        &self.lattice,
-                    ));
-                }
+        let slot_indices = map_labels_to_meta_indices(&self.nodes[tid], labels, 0);
+        let sum = summaries[tid];
+        let lam_eid = match self.nodes[tid].key {
+            TaintNodeKey::Lambda(e) => Some(e),
+            TaintNodeKey::Def(_) | TaintNodeKey::TopDecl(_) => None,
+        };
+        for (k, &(_, data_tv, _, data_span)) in resolved_args.iter().enumerate() {
+            let pidx = slot_indices[k];
+            if let Some(le) = lam_eid {
+                self.record_lambda_param_taint(le, pidx, data_tv.effective());
             }
-            if let Some(vs) = violations.as_deref_mut()
-                && !matches!(self.nodes[tid].key, TaintNodeKey::Lambda(_))
-                && let Some(param) = self.nodes[tid].params.get(arg_slot)
-                && let Some(max_t) = param.declared_taint
-            {
-                let actual = data_tv.effective();
-                if !self.lattice.le(actual, max_t) {
-                    vs.push(make_param_violation(
-                        &self.nodes[tid].name,
-                        arg_slot,
-                        actual,
-                        max_t,
-                        data_span,
-                        param.span,
-                        &self.lattice,
-                    ));
-                }
-            }
+            self.check_target_param_slot(
+                tid,
+                &sum,
+                lam_eid.is_some(),
+                pidx,
+                data_tv,
+                data_span,
+                violations.as_deref_mut(),
+            );
         }
     }
 
-    /// Fail-closed default when an unresolved/external HOF receives a sink
-    /// function value alongside tainted arguments (e.g. `ext_apply(mysink, u)`
-    /// or UFCS `mysink.ext_apply(u)` / `u.ext_apply(mysink)`).
-    pub(super) fn check_unresolved_hof_sink_args(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "HOF parameter slot check enforces sink demands and declared taint bounds"
+    )]
+    pub(super) fn check_target_param_slot(
         &mut self,
-        receiver: Option<(ExprId, TaintVal)>,
-        args: &[CallArg],
-        arg_vals: &[TaintVal],
-        expr_vals: &DenseMap<u32, TaintVal>,
+        tid: usize,
+        sum: &TaintSummary,
+        is_lambda: bool,
+        pidx: usize,
+        data_tv: TaintVal,
+        data_span: Span,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
-        let mut operands: Vec<(Option<ExprId>, TaintVal, Span)> =
-            Vec::with_capacity(args.len() + usize::from(receiver.is_some()));
-        if let Some((recv_expr, recv_val)) = receiver {
-            let sp = self
-                .ast
-                .expr_span(recv_expr)
-                .unwrap_or_else(Span::synthetic);
-            operands.push((Some(recv_expr), recv_val, sp));
-        }
-        for (i, arg) in args.iter().enumerate() {
-            let av = arg_vals.get(i).copied().unwrap_or(TaintVal::CLEAN);
-            operands.push((arg.value, av, arg.span));
-        }
-        let mut sink_arg: Option<(usize, TaintSinkRule)> = None;
-        for (i, &(expr, _, _)) in operands.iter().enumerate() {
-            if let Some(v) = expr
-                && let Some(name) = self.lookup_sink_for_callee(v, false)
-                && let Some(rule) = self.config.find_sink(&name, false).cloned()
+        if pidx < 64 && (sum.param_sink_mask >> pidx) & 1 != 0 {
+            self.record_sink_demand(data_tv);
+            let actual = data_tv.effective();
+            if !is_lambda
+                && let Some(vs) = violations.as_deref_mut()
+                && !self.lattice.le(actual, TaintSet::CLEAN)
             {
-                sink_arg = Some((i, rule));
-                break;
+                let meta = &self.nodes[tid];
+                let pspan = meta.params.get(pidx).map_or(meta.span, |p| p.span);
+                vs.push(make_param_sink_violation(
+                    &meta.name,
+                    pidx,
+                    actual,
+                    data_span,
+                    pspan,
+                    &self.lattice,
+                ));
             }
         }
-        let Some((sink_idx, rule)) = sink_arg else {
-            return;
-        };
-        if !rule.demands_clean_arg(0, None) {
-            return;
-        }
-        for (j, &(expr, av, span)) in operands.iter().enumerate() {
-            if j == sink_idx {
-                continue;
-            }
-            let (tv, sp) = self.sink_slot_val(&rule, expr, av, span, expr_vals);
-            self.record_and_report_sink(&rule, 0, tv, sp, violations.as_deref_mut());
-        }
-    }
-}
-
-fn build_mapped_slots(
-    meta: &CallableMeta,
-    receiver_expr: Option<ExprId>,
-    args: &[CallArg],
-    arg_vals: &[TaintVal],
-    param_offset: usize,
-    recv_span: Span,
-) -> Vec<MappedArgSlot> {
-    let param_indices = map_call_arg_param_indices(meta, args, param_offset);
-    let max_idx = param_indices.iter().copied().max().map_or(0, |m| m + 1);
-    let slot_count = meta.params.len().max(arg_vals.len()).max(max_idx);
-    let mut slots = vec![
-        MappedArgSlot {
-            expr: None,
-            val: TaintVal::CLEAN,
-            span: recv_span,
-        };
-        slot_count
-    ];
-    for idx in 0..param_offset.min(arg_vals.len()) {
-        slots[idx] = MappedArgSlot {
-            expr: if idx == 0 { receiver_expr } else { None },
-            val: arg_vals[idx],
-            span: recv_span,
-        };
-    }
-    for (pos, arg) in args.iter().enumerate() {
-        let pidx = param_indices[pos];
-        if pidx < slot_count
-            && let Some(&av) = arg_vals.get(pos + param_offset)
+        if let Some(vs) = violations
+            && let Some(param) = self.nodes[tid].params.get(pidx)
+            && let Some(max_t) = param.declared_taint
         {
-            slots[pidx] = MappedArgSlot {
-                expr: arg.value,
-                val: av,
-                span: arg.span,
-            };
+            let actual = data_tv.effective();
+            if !self.lattice.le(actual, max_t) {
+                vs.push(make_param_violation(
+                    &self.nodes[tid].name,
+                    pidx,
+                    actual,
+                    max_t,
+                    data_span,
+                    param.span,
+                    &self.lattice,
+                ));
+            }
         }
     }
-    slots
 }
 
-fn gather_site_data_arg(
-    site: &ParamFnCallSite,
+fn gather_call_arg(
+    arg: &ParamFnCallArg,
     slots: &[MappedArgSlot],
     default_span: Span,
-) -> (TaintVal, Option<ExprId>, Span) {
-    let mut tv = TaintVal::from_set(site.arg_taint, TaintSet::CLEAN);
+) -> (Option<SymId>, TaintVal, Option<ExprId>, Span) {
+    let mut tv = TaintVal::from_set(arg.taint, TaintSet::CLEAN);
     let mut expr = None;
     let mut span = default_span;
     for p in 0..64 {
-        if (site.arg_param_mask >> p) & 1 != 0
+        if (arg.param_mask >> p) & 1 != 0
             && let Some(&slot) = slots.get(p)
         {
             tv = tv.join(slot.val);
@@ -427,26 +385,5 @@ fn gather_site_data_arg(
             }
         }
     }
-    (tv, expr, span)
-}
-
-/// Returns `true` iff `expr` can refer to a sink function (either a built-in /
-/// unresolved name or a resolved function/method/prelude definition, never a
-/// shadowed non-alias local variable).
-pub(super) fn expr_may_name_direct_sink(
-    resolved: &zed_resolve::ResolvedUnit,
-    expr: ExprId,
-) -> bool {
-    match resolved.expr_resolution(expr) {
-        None | Some(zed_resolve::Resolution::Error) => true,
-        Some(zed_resolve::Resolution::Single(def_id)) => resolved.def(*def_id).is_some_and(|d| {
-            matches!(
-                d.kind,
-                zed_resolve::DefKind::Func
-                    | zed_resolve::DefKind::Method { .. }
-                    | zed_resolve::DefKind::Prelude { .. }
-            )
-        }),
-        _ => false,
-    }
+    (arg.label, tv, expr, span)
 }

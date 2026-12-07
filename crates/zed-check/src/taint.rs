@@ -18,6 +18,8 @@ mod eval_call;
 mod hof;
 mod lattice;
 mod sink_demand;
+mod sink_flow;
+mod sink_unresolved;
 mod sink_val;
 mod sinks;
 mod transfer;

@@ -74,6 +74,9 @@ impl TaintBuilder<'_> {
                 }
                 expr_work.push((*e, in_cs));
             }
+            Decl::Struct { name, fields, .. } => {
+                self.collect_struct_decl(*name, fields, in_cs, expr_work);
+            }
             Decl::Push { target, value } => {
                 if is_top {
                     self.register_top_expr(did, *value, target.keys.clone(), span, in_cs, meta);
