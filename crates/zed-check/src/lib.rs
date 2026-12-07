@@ -88,6 +88,7 @@ mod remap_topdown;
 pub mod repairs;
 pub mod scan;
 pub mod store_schema;
+mod struct_import;
 pub mod taint;
 pub mod tensor;
 pub mod theories;

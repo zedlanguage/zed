@@ -9,13 +9,14 @@ use zed_ds::{DenseMap, DiGraph, DiGraphBuilder, NodeId as DsNodeId};
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
-use zed_syntax::ast::{BindTarget, Decl, Expr, ExprId, Stmt, StmtId};
+use zed_syntax::ast::{BindTarget, CallArg, Decl, Expr, ExprId, Stmt, StmtId};
 
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 
 use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
 use super::lattice::TaintSet;
+use super::sinks::TaintViolation;
 use super::transfer::TaintVal;
 
 impl TaintBuilder<'_> {
@@ -96,6 +97,12 @@ impl TaintBuilder<'_> {
             in_q[nid] = true;
             queue.push_back(nid);
         }
+        for (nid, m) in self.nodes.iter().enumerate() {
+            if matches!(m.key, TaintNodeKey::ParamDefault(_)) && !in_q[nid] {
+                in_q[nid] = true;
+                queue.push_back(nid);
+            }
+        }
         self.dirty_nodes.clear();
         let mut scratch_exprs = DenseMap::new();
         while let Some(nid) = queue.pop_front() {
@@ -172,52 +179,76 @@ impl TaintBuilder<'_> {
         callees: &mut Vec<u32>,
     ) {
         callees.clear();
-        let args: &[zed_syntax::ast::CallArg] = match expr {
-            Expr::Call { callee, args } => {
-                self.resolve_call_nodes(eid, Some(*callee), callees);
-                if callees.is_empty() {
-                    self.collect_expr_fn_targets(*callee, callees);
+        let (args, param_offset, recv_expr): (&[zed_syntax::ast::CallArg], usize, Option<ExprId>) =
+            match expr {
+                Expr::Call { callee, args } => {
+                    self.resolve_call_nodes(eid, Some(*callee), callees);
+                    if callees.is_empty() {
+                        self.collect_expr_fn_targets(*callee, callees);
+                    }
+                    if callees.is_empty() {
+                        self.wire_omitted_struct_default_edges(*callee, args, caller, gb);
+                    }
+                    (args, 0, None)
                 }
-                args
-            }
-            Expr::MethodCall { method, args, .. } | Expr::MutMethodCall { method, args, .. } => {
-                self.resolve_method_nodes(eid, *method, callees);
-                args
-            }
-            Expr::InfixCall { .. } => {
-                self.resolve_call_nodes(eid, None, callees);
-                &[]
-            }
-            Expr::Name(_) => {
-                if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(eid)
-                    && let Some(&vnid) = self.value_bind_nodes.get(d)
-                {
-                    gb.add_edge(caller, DsNodeId(vnid));
+                Expr::MethodCall {
+                    receiver,
+                    method,
+                    args,
                 }
-                return;
-            }
-            _ => return,
-        };
+                | Expr::MutMethodCall {
+                    receiver,
+                    method,
+                    args,
+                } => {
+                    self.resolve_method_nodes(eid, *method, callees);
+                    (args, 1, Some(*receiver))
+                }
+                Expr::InfixCall { .. } => {
+                    self.resolve_call_nodes(eid, None, callees);
+                    (&[], 0, None)
+                }
+                Expr::Name(_) => {
+                    if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(eid)
+                        && let Some(&vnid) = self.value_bind_nodes.get(d)
+                    {
+                        gb.add_edge(caller, DsNodeId(vnid));
+                    }
+                    return;
+                }
+                _ => return,
+            };
         for &c in callees.iter() {
             gb.add_edge(caller, DsNodeId(c));
+            self.wire_omitted_param_default_edges(c as usize, args, param_offset, caller, gb);
+        }
+        if let Some(rv) = recv_expr {
+            callees.clear();
+            self.collect_expr_all_fn_nids(rv, callees);
+            for &c in callees.iter() {
+                gb.add_edge(caller, DsNodeId(c));
+            }
         }
         for (idx, a) in args.iter().enumerate() {
             callees.clear();
             if let Some(v) = a.value {
                 self.resolve_call_nodes(v, Some(v), callees);
-                self.collect_expr_fn_targets(v, callees);
+                self.collect_expr_all_fn_nids(v, callees);
             } else if let Some(Resolution::Single(d)) =
                 self.resolved.call_arg_pun_resolution(eid, idx)
             {
                 self.collect_def_fn_targets(*d, callees);
+                if let Some(ff) = self.flows.local_field_fns.get(d) {
+                    for (_, fv) in ff {
+                        callees.extend(fv.iter().copied());
+                    }
+                }
             }
             for &c in callees.iter() {
                 gb.add_edge(caller, DsNodeId(c));
             }
         }
     }
-
-    pub(super) fn record_alias_binding(&mut self, _binder_def: DefId, _value: ExprId) {}
 
     pub(super) fn record_def_var_taint(&mut self, def_id: DefId, tv: TaintVal) {
         let prev = self
@@ -393,6 +424,32 @@ impl TaintBuilder<'_> {
                     if self.interner.resolve(*s).is_some_and(|n| n.ends_with('\''))
             )
         })
+    }
+
+    pub(super) fn check_call_sinks(
+        &mut self,
+        callee: ExprId,
+        targets: &[u32],
+        args: &[CallArg],
+        arg_vals: &[TaintVal],
+        expr_vals: &DenseMap<u32, TaintVal>,
+        mut violations: Option<&mut Vec<TaintViolation>>,
+    ) {
+        let mut sink_names = Vec::new();
+        self.collect_expr_sinks(callee, false, &mut sink_names);
+        for sink_name in &sink_names {
+            if let Some(sink) = self.config.find_sink(sink_name, false).cloned() {
+                let decl_nid = self.find_sink_decl_nid(targets, sink_name);
+                self.check_sink_call(
+                    &sink,
+                    decl_nid,
+                    args,
+                    arg_vals,
+                    expr_vals,
+                    violations.as_deref_mut(),
+                );
+            }
+        }
     }
 }
 

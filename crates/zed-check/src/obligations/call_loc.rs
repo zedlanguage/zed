@@ -161,7 +161,7 @@ pub(super) fn check_call_locations(
         };
 
         let mut stack = Vec::new();
-        push_annot_tasks(&mut stack, &annots, interner);
+        push_annot_tasks(&mut ctx, &mut stack, &annots);
         seed_decl_root(&mut ctx, &mut stack, inner_id);
         run_walk(&mut ctx, &mut stack);
         valid_uses += ctx.valid_uses;
@@ -358,10 +358,17 @@ fn step_method_call_expr(
     span: Span,
     role: UseRole,
 ) {
+    let mname = sym_str(ctx.interner, method);
     if ctx.in_diag_region
         && (ctx.env.is_effectful_callee(ctx.interner, method, false)
-            || (is_hof_combinator_name(sym_str(ctx.interner, method))
-                && hof_args_have_effectful_callback(ctx.ast, ctx.interner, &ctx.env, args)))
+            || (is_hof_combinator_name(mname)
+                && hof_args_have_effectful_callback(
+                    ctx.ast,
+                    ctx.interner,
+                    &mut ctx.env,
+                    mname,
+                    args,
+                )))
     {
         ctx.record_diag_effect(span, "effectful call inside `@diagnostic` region");
     }
@@ -391,10 +398,17 @@ fn step_call_expr(
     role: UseRole,
 ) {
     if let Some(Expr::Name(sym)) = ctx.ast.expr(callee) {
+        let cname = sym_str(ctx.interner, *sym);
         if ctx.in_diag_region
             && (ctx.env.is_effectful_call(ctx.interner, *sym, args, false)
-                || (is_hof_combinator_name(sym_str(ctx.interner, *sym))
-                    && hof_args_have_effectful_callback(ctx.ast, ctx.interner, &ctx.env, args)))
+                || (is_hof_combinator_name(cname)
+                    && hof_args_have_effectful_callback(
+                        ctx.ast,
+                        ctx.interner,
+                        &mut ctx.env,
+                        cname,
+                        args,
+                    )))
         {
             ctx.record_diag_effect(span, "effectful call inside `@diagnostic` region");
         }
@@ -439,18 +453,25 @@ pub(super) fn push_arg(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, arg: &CallA
     }
 }
 
-pub(super) fn push_annot_tasks(stack: &mut Vec<Task>, annots: &[Annot], interner: &Interner) {
+pub(super) fn push_annot_tasks(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, annots: &[Annot]) {
+    let prev_diag = ctx.in_diag_region;
     for a in annots {
-        let name = sym_str(interner, a.name);
-        let role = if matches!(name, "ensure" | "invariant" | "law" | "log" | "diagnostic") {
+        let name = sym_str(ctx.interner, a.name);
+        let is_diag_annot = matches!(name, "log" | "diagnostic");
+        let role = if is_diag_annot || matches!(name, "ensure" | "invariant" | "law") {
             UseRole::DiagnosticSink
         } else {
             UseRole::PureValue
         };
+        let enter_diag = is_diag_annot && !prev_diag;
+        if enter_diag {
+            stack.push(Task::SetDiagRegion(false));
+        }
         for arg in &a.args {
-            if let Some(v) = arg.value {
-                stack.push(Task::Expr(v, role));
-            }
+            push_arg(ctx, stack, arg, role);
+        }
+        if enter_diag {
+            stack.push(Task::SetDiagRegion(true));
         }
     }
 }

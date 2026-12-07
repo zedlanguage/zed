@@ -1,0 +1,417 @@
+// Self-hosted pure-Zed RAR4 (`Rar!\x1a\x07\x00`) & RAR5 (`Rar!\x1a\x07\x01\x00`)
+// container parser and canonical RAR5 stored encoder,
+// wire-compatible with `crates/zed-rt/src/codec_archive/rar.rs`.
+//
+// Enforces header CRC-16/CRC-32, strict 10-byte vints, encrypted/split/solid/LHD_LARGE
+// rejection, mandatory end-of-archive blocks (`0x7b` / `htype=5`), ZipSlip, and limits.
+
+arc_rar_err_ok() -> int = 0;
+arc_rar_err_corrupt() -> int = 1;
+arc_rar_err_truncated() -> int = 2;
+arc_rar_err_checksum() -> int = 3;
+arc_rar_err_output_limit() -> int = 4;
+arc_rar_err_ratio() -> int = 5;
+arc_rar_err_entry_limit() -> int = 6;
+arc_rar_err_unsafe_path() -> int = 7;
+arc_rar_err_encrypted() -> int = 8;
+arc_rar_err_unsupported() -> int = 9;
+
+struct ArcRarEntry { path: Vec(int), kind: int, data: Vec(int) }
+struct ArcRarRes { err: int, entries: Vec(ArcRarEntry) }
+struct ArcRarVint { err: int, pos: int, val: int }
+
+local rr_get(v: Vec(int), i: int, fb: int) -> int =
+    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+
+local rr_slice(v: Vec(int), s: int, e: int) -> Vec(int) =
+    loop i { while i < e - s; initial o: Vec(int) = []; o' = o.push(rr_get(v, s + i, 0)); }.o;
+
+local rr_append(a: Vec(int), b: Vec(int)) -> Vec(int) =
+    loop i { while i < b.len; initial o = a; o' = o.push(rr_get(b, i, 0)); }.o;
+
+local rr_u16(d: Vec(int), off: int) -> int = rr_get(d, off, 0) + rr_get(d, off + 1, 0) * 256;
+
+local rr_u32(d: Vec(int), off: int) -> int =
+    rr_get(d, off, 0) + rr_get(d, off + 1, 0) * 256 + rr_get(d, off + 2, 0) * 65536 + rr_get(d, off + 3, 0) * 16777216;
+
+local rr_push_u32(o: Vec(int), v: int) -> Vec(int) =
+    o.push(bitAnd(v, 255)).push(bitAnd(v div 256, 255)).push(bitAnd(v div 65536, 255)).push(bitAnd(v div 16777216, 255));
+
+local rr_pow128(k: int) -> int =
+    loop i { while i < k; initial p = 1; p' = p * 128; }.p;
+
+local rr_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int =
+    if out_len < 0 || out_len > max_out { arc_rar_err_output_limit() }
+    else if max_ratio > 0 && out_len > 16384 {
+        local d = if in_len > 0 { in_len } else { 1 };
+        local cap_d = 9223372036854775807 div max_ratio;
+        if d <= cap_d && out_len > d * max_ratio { arc_rar_err_ratio() } else { 0 }
+    } else { 0 };
+
+local rr_crc32_range(data: Vec(int), s: int, e: int) -> int = {
+    local tbl = loop i {
+        while i < 256;
+        initial t: Vec(int) = [];
+        local c = loop j {
+            while j < 8;
+            initial v = i;
+            v' = if bitAnd(v, 1) != 0 { bitXor(3988292384, v div 2) } else { v div 2 };
+        }.v;
+        t' = t.push(c);
+    }.t;
+    local raw = loop i {
+        while i < e - s;
+        initial crc = 4294967295;
+        local idx = bitAnd(bitXor(crc, rr_get(data, s + i, 0)), 255);
+        crc' = bitXor(rr_get(tbl, idx, 0), crc div 256);
+    }.crc;
+    bitXor(raw, 4294967295)
+};
+
+local rr_is_alpha(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+
+local rr_normalize_path(raw: Vec(int)) -> (int, Vec(int)) = {
+    local bad0 = raw.len == 0 || rr_get(raw, 0, 0) == 47
+        || (raw.len >= 2 && rr_is_alpha(rr_get(raw, 0, 0)) && rr_get(raw, 1, 0) == 58);
+    local bad_ch = loop i {
+        while i < raw.len;
+        initial b = bad0;
+        local c = rr_get(raw, i, 0);
+        b' = b || c == 0 || c == 92;
+    }.b;
+    if bad_ch { (arc_rar_err_unsafe_path(), []) } else {
+        local lp = loop {
+            initial pos = 0; initial out: Vec(int) = []; initial parts = 0; initial err = 0;
+            while pos < raw.len && err == 0;
+            local nxt = loop { initial k = pos; while k < raw.len && rr_get(raw, k, 0) != 47; k' = k + 1; }.k;
+            local slen = nxt - pos;
+            local is_dot = slen == 1 && rr_get(raw, pos, 0) == 46;
+            local is_dd = slen == 2 && rr_get(raw, pos, 0) == 46 && rr_get(raw, pos + 1, 0) == 46;
+            if is_dd { pos' = raw.len; out' = out; parts' = parts; err' = arc_rar_err_unsafe_path(); }
+            else if slen == 0 || is_dot { pos' = nxt + 1; out' = out; parts' = parts; err' = 0; }
+            else {
+                local o1 = if parts > 0 { out.push(47) } else { out };
+                local o2 = loop k { while k < slen; initial t = o1; t' = t.push(rr_get(raw, pos + k, 0)); }.t;
+                pos' = nxt + 1; out' = o2; parts' = parts + 1; err' = 0;
+            }
+        };
+        if lp.err != 0 || lp.parts == 0 { (arc_rar_err_unsafe_path(), []) } else { (0, lp.out) }
+    }
+};
+
+// --- 1. RAR5 Vint, Extra-Area Encryption Check & File Entry Decoder ---
+
+local rr_read_vint(data: Vec(int), pos0: int, lim: int) -> ArcRarVint = {
+    local lp = loop k {
+        while k < 10;
+        initial p = pos0; initial acc = 0; initial done = false; initial err = 0;
+        if done || err != 0 {
+            p' = p; acc' = acc; done' = done; err' = err;
+        } else if p >= lim {
+            p' = p; acc' = acc; done' = true; err' = arc_rar_err_truncated();
+        } else {
+            local b = rr_get(data, p, 0);
+            if k == 9 {
+                if b >= 1 {
+                    p' = p + 1; acc' = acc; done' = true; err' = arc_rar_err_corrupt();
+                } else {
+                    p' = p + 1; acc' = acc; done' = true; err' = 0;
+                }
+            } else {
+                p' = p + 1; acc' = acc + bitAnd(b, 127) * rr_pow128(k);
+                done' = bitAnd(b, 128) == 0; err' = 0;
+            }
+        }
+    };
+    local fe = if lp.err != 0 { lp.err } else if !lp.done { arc_rar_err_corrupt() } else { 0 };
+    ArcRarVint(err: fe, pos: lp.p, val: lp.acc)
+};
+
+local rr_write_vint(out: Vec(int), val0: int) -> Vec(int) = {
+    local lp = loop {
+        initial v = val0; initial o = out;
+        while v >= 128;
+        o' = o.push(bitAnd(v, 127) + 128); v' = v div 128;
+    };
+    lp.o.push(lp.v)
+};
+
+local rr_extra_check_enc(data: Vec(int), s: int, e: int) -> int = {
+    local lp = loop {
+        initial p = s; initial err = 0;
+        while p < e && err == 0;
+        local sz = rr_read_vint(data, p, e);
+        if sz.err != 0 {
+            p' = e; err' = sz.err;
+        } else if sz.val < 0 || sz.pos > e || sz.val > e - sz.pos {
+            p' = e; err' = arc_rar_err_truncated();
+        } else {
+            local rec_e = sz.pos + sz.val;
+            local rtype = rr_read_vint(data, sz.pos, rec_e);
+            if rtype.err != 0 { p' = e; err' = rtype.err; }
+            else if rtype.val == 1 { p' = e; err' = arc_rar_err_encrypted(); }
+            else { p' = rec_e; err' = 0; }
+        }
+    };
+    lp.err
+};
+
+struct ArcRar5FileRes { err: int, entry: ArcRarEntry, add_uncomp: int }
+
+local rr_parse_rar5_file(
+    data: Vec(int), hpos0: int, hdr_end: int, extra_sz: int, p_s: int, p_e: int,
+    tot_u: int, max_out: int, max_ratio: int,
+) -> ArcRar5FileRes = {
+    local empty_e = ArcRarEntry(path: [], kind: 0, data: []);
+    local v_ff = rr_read_vint(data, hpos0, hdr_end);
+    local v_unp = if v_ff.err == 0 { rr_read_vint(data, v_ff.pos, hdr_end) } else { v_ff };
+    local v_att = if v_unp.err == 0 { rr_read_vint(data, v_unp.pos, hdr_end) } else { v_unp };
+    local has_mt = bitAnd(v_ff.val, 2) != 0;
+    local has_crc = bitAnd(v_ff.val, 4) != 0;
+    local p1 = if v_att.err == 0 && has_mt { v_att.pos + 4 } else { v_att.pos };
+    local mt_err = if v_att.err != 0 { v_att.err } else if has_mt && p1 > hdr_end { arc_rar_err_truncated() } else { 0 };
+    local fcrc = if mt_err == 0 && has_crc && p1 + 4 <= hdr_end { rr_u32(data, p1) } else { 0 };
+    local p2 = if mt_err == 0 && has_crc { p1 + 4 } else { p1 };
+    local crc_err = if mt_err != 0 { mt_err } else if has_crc && p2 > hdr_end { arc_rar_err_truncated() } else { 0 };
+    local v_ci = if crc_err == 0 { rr_read_vint(data, p2, hdr_end) } else { ArcRarVint(err: crc_err, pos: p2, val: 0) };
+    local v_os = if v_ci.err == 0 { rr_read_vint(data, v_ci.pos, hdr_end) } else { v_ci };
+    local v_nl = if v_os.err == 0 { rr_read_vint(data, v_os.pos, hdr_end) } else { v_os };
+    local extra_s = hdr_end - extra_sz;
+    if v_nl.err != 0 {
+        ArcRar5FileRes(err: v_nl.err, entry: empty_e, add_uncomp: 0)
+    } else if v_nl.val < 0 || v_nl.pos > extra_s || v_nl.val > extra_s - v_nl.pos {
+        ArcRar5FileRes(err: arc_rar_err_corrupt(), entry: empty_e, add_uncomp: 0)
+    } else {
+        local name_e = v_nl.pos + v_nl.val;
+        local ex_err = if extra_sz > 0 { rr_extra_check_enc(data, extra_s, hdr_end) } else { 0 };
+        local np = rr_normalize_path(rr_slice(data, v_nl.pos, name_e));
+        local is_dir = bitAnd(v_ff.val, 1) != 0;
+        local method = bitAnd(v_ci.val div 128, 7);
+        if ex_err != 0 || np[0] != 0 {
+            ArcRar5FileRes(err: if ex_err != 0 { ex_err } else { np[0] }, entry: empty_e, add_uncomp: 0)
+        } else if is_dir {
+            ArcRar5FileRes(err: 0, entry: ArcRarEntry(path: np[1], kind: 1, data: []), add_uncomp: 0)
+        } else if method != 0 {
+            ArcRar5FileRes(err: arc_rar_err_unsupported(), entry: empty_e, add_uncomp: 0)
+        } else if p_e - p_s != v_unp.val {
+            ArcRar5FileRes(err: arc_rar_err_corrupt(), entry: empty_e, add_uncomp: 0)
+        } else {
+            local ce = rr_check_out(data.len, tot_u + v_unp.val, max_out, max_ratio);
+            if ce != 0 {
+                ArcRar5FileRes(err: ce, entry: empty_e, add_uncomp: 0)
+            } else if has_crc && rr_crc32_range(data, p_s, p_e) != fcrc {
+                ArcRar5FileRes(err: arc_rar_err_checksum(), entry: empty_e, add_uncomp: 0)
+            } else {
+                ArcRar5FileRes(err: 0, entry: ArcRarEntry(path: np[1], kind: 0, data: rr_slice(data, p_s, p_e)), add_uncomp: v_unp.val)
+            }
+        }
+    }
+};
+
+// --- 2. RAR5 & RAR4 Stream Decoders (Requiring Mandatory End-of-Archive) ---
+
+local rr_decode_rar5(data: Vec(int), max_out: int, max_entries: int, max_ratio: int) -> ArcRarRes = {
+    local empty: Vec(ArcRarEntry) = [];
+    local lp = loop {
+        initial pos = 8; initial out = empty; initial tot = 0; initial saw_end = false; initial err = 0;
+        while pos < data.len && !saw_end && err == 0;
+        if pos + 4 > data.len {
+            pos' = data.len; out' = out; tot' = tot; saw_end' = false; err' = arc_rar_err_truncated();
+        } else {
+            local exp_crc = rr_u32(data, pos);
+            local cs = pos + 4;
+            local vsz = rr_read_vint(data, cs, data.len);
+            if vsz.err != 0 || vsz.val < 0 || vsz.pos > data.len || vsz.val > data.len - vsz.pos {
+                pos' = data.len; out' = out; tot' = tot; saw_end' = false;
+                err' = if vsz.err != 0 { vsz.err } else { arc_rar_err_truncated() };
+            } else {
+                local hend = vsz.pos + vsz.val;
+                if rr_crc32_range(data, cs, hend) != exp_crc {
+                    pos' = data.len; out' = out; tot' = tot; saw_end' = false; err' = arc_rar_err_checksum();
+                } else {
+                    local vt = rr_read_vint(data, vsz.pos, hend);
+                    local vf = if vt.err == 0 { rr_read_vint(data, vt.pos, hend) } else { vt };
+                    local ve = if vf.err == 0 && bitAnd(vf.val, 1) != 0 { rr_read_vint(data, vf.pos, hend) } else { ArcRarVint(err: vf.err, pos: vf.pos, val: 0) };
+                    local vd = if ve.err == 0 && bitAnd(vf.val, 2) != 0 { rr_read_vint(data, ve.pos, hend) } else { ArcRarVint(err: ve.err, pos: ve.pos, val: 0) };
+                    if vd.err != 0 || ve.val < 0 || vd.val < 0 || vd.pos > hend || ve.val > hend - vd.pos || vd.val > data.len - hend {
+                        local e0 = if vd.err != 0 { vd.err } else if ve.val < 0 || vd.pos > hend || ve.val > hend - vd.pos { arc_rar_err_corrupt() } else { arc_rar_err_truncated() };
+                        pos' = data.len; out' = out; tot' = tot; saw_end' = false; err' = e0;
+                    } else {
+                        local dend = hend + vd.val;
+                        if vt.val == 4 {
+                            pos' = dend; out' = out; tot' = tot; saw_end' = false; err' = arc_rar_err_encrypted();
+                        } else if vt.val == 5 {
+                            pos' = dend; out' = out; tot' = tot; saw_end' = true; err' = 0;
+                        } else if vt.val == 2 {
+                            if out.len + 1 > max_entries {
+                                pos' = dend; out' = out; tot' = tot; saw_end' = false; err' = arc_rar_err_entry_limit();
+                            } else {
+                                local fr = rr_parse_rar5_file(data, vd.pos, hend, ve.val, hend, dend, tot, max_out, max_ratio);
+                                pos' = dend; out' = if fr.err == 0 { out.push(fr.entry) } else { out };
+                                tot' = tot + fr.add_uncomp; saw_end' = false; err' = fr.err;
+                            }
+                        } else {
+                            pos' = dend; out' = out; tot' = tot; saw_end' = false; err' = 0;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    local ferr = if lp.err != 0 { lp.err } else if !lp.saw_end { arc_rar_err_truncated() } else { 0 };
+    ArcRarRes(err: ferr, entries: if ferr == 0 { lp.out } else { empty })
+};
+
+local rr_parse_rar4_file(
+    data: Vec(int), pos: int, hflags: int, hsize: int, tot_u: int, max_out: int, max_ratio: int,
+) -> (int, ArcRarEntry, int, int) = {
+    local empty_e = ArcRarEntry(path: [], kind: 0, data: []);
+    if bitAnd(hflags, 4) != 0 {
+        (arc_rar_err_encrypted(), empty_e, 0, pos)
+    } else if bitAnd(hflags, 275) != 0 || hsize < 32 {
+        (if bitAnd(hflags, 275) != 0 { arc_rar_err_unsupported() } else { arc_rar_err_corrupt() }, empty_e, 0, pos)
+    } else {
+        local p_sz = rr_u32(data, pos + 7);
+        local u_sz = rr_u32(data, pos + 11);
+        local fcrc = rr_u32(data, pos + 16);
+        local meth = rr_get(data, pos + 25, 0);
+        local nlen = rr_u16(data, pos + 26);
+        local ds = pos + hsize;
+        if 32 + nlen > hsize {
+            (arc_rar_err_corrupt(), empty_e, 0, pos)
+        } else if ds > data.len || p_sz > data.len - ds {
+            (arc_rar_err_truncated(), empty_e, 0, pos)
+        } else {
+            local de = ds + p_sz;
+            local np = rr_normalize_path(rr_slice(data, pos + 32, pos + 32 + nlen));
+            local is_dir = bitAnd(hflags, 224) == 224;
+            if np[0] != 0 {
+                (np[0], empty_e, 0, de)
+            } else if is_dir {
+                (0, ArcRarEntry(path: np[1], kind: 1, data: []), 0, de)
+            } else if meth != 48 {
+                (arc_rar_err_unsupported(), empty_e, 0, de)
+            } else if p_sz != u_sz {
+                (arc_rar_err_corrupt(), empty_e, 0, de)
+            } else {
+                local ce = rr_check_out(data.len, tot_u + u_sz, max_out, max_ratio);
+                if ce != 0 {
+                    (ce, empty_e, 0, de)
+                } else if rr_crc32_range(data, ds, de) != fcrc {
+                    (arc_rar_err_checksum(), empty_e, 0, de)
+                } else {
+                    (0, ArcRarEntry(path: np[1], kind: 0, data: rr_slice(data, ds, de)), u_sz, de)
+                }
+            }
+        }
+    }
+};
+
+local rr_decode_rar4(data: Vec(int), max_out: int, max_entries: int, max_ratio: int) -> ArcRarRes = {
+    local empty: Vec(ArcRarEntry) = [];
+    local lp = loop {
+        initial pos = 7; initial out = empty; initial tot = 0; initial saw_end = false; initial err = 0;
+        while pos < data.len && !saw_end && err == 0;
+        if pos + 7 > data.len {
+            pos' = data.len; out' = out; tot' = tot; saw_end' = false; err' = arc_rar_err_truncated();
+        } else {
+            local exp_crc = rr_u16(data, pos);
+            local htype = rr_get(data, pos + 2, 0);
+            local hflags = rr_u16(data, pos + 3);
+            local hsize = rr_u16(data, pos + 5);
+            if hsize < 7 || pos + hsize > data.len {
+                pos' = data.len; out' = out; tot' = tot; saw_end' = false; err' = arc_rar_err_truncated();
+            } else if bitAnd(rr_crc32_range(data, pos + 2, pos + hsize), 65535) != exp_crc {
+                pos' = data.len; out' = out; tot' = tot; saw_end' = false; err' = arc_rar_err_checksum();
+            } else if htype == 115 {
+                local bad_m = if bitAnd(hflags, 128) != 0 { arc_rar_err_encrypted() }
+                    else if bitAnd(hflags, 9) != 0 { arc_rar_err_unsupported() } else { 0 };
+                pos' = pos + hsize; out' = out; tot' = tot; saw_end' = false; err' = bad_m;
+            } else if htype == 123 {
+                pos' = pos + hsize; out' = out; tot' = tot; saw_end' = true; err' = 0;
+            } else if htype == 116 {
+                if out.len + 1 > max_entries {
+                    pos' = data.len; out' = out; tot' = tot; saw_end' = false; err' = arc_rar_err_entry_limit();
+                } else {
+                    local fr = rr_parse_rar4_file(data, pos, hflags, hsize, tot, max_out, max_ratio);
+                    pos' = fr[3]; out' = if fr[0] == 0 { out.push(fr[1]) } else { out };
+                    tot' = tot + fr[2]; saw_end' = false; err' = fr[0];
+                }
+            } else {
+                local is_long = bitAnd(hflags, 32768) != 0;
+                if is_long && hsize < 11 {
+                    pos' = data.len; out' = out; tot' = tot; saw_end' = false; err' = arc_rar_err_corrupt();
+                } else {
+                    local add = if is_long { rr_u32(data, pos + 7) } else { 0 };
+                    local base_e = pos + hsize;
+                    if add > data.len - base_e {
+                        pos' = data.len; out' = out; tot' = tot; saw_end' = false; err' = arc_rar_err_truncated();
+                    } else {
+                        pos' = base_e + add; out' = out; tot' = tot; saw_end' = false; err' = 0;
+                    }
+                }
+            }
+        }
+    };
+    local ferr = if lp.err != 0 { lp.err } else if !lp.saw_end { arc_rar_err_truncated() } else { 0 };
+    ArcRarRes(err: ferr, entries: if ferr == 0 { lp.out } else { empty })
+};
+
+arc_rar_decode(data: Vec(int), max_out: int, max_entries: int, max_ratio: int) -> ArcRarRes = {
+    local is_base = data.len >= 7 && rr_get(data, 0, 0) == 82 && rr_get(data, 1, 0) == 97
+        && rr_get(data, 2, 0) == 114 && rr_get(data, 3, 0) == 33 && rr_get(data, 4, 0) == 26 && rr_get(data, 5, 0) == 7;
+    if is_base && data.len >= 8 && rr_get(data, 6, 0) == 1 && rr_get(data, 7, 0) == 0 {
+        rr_decode_rar5(data, max_out, max_entries, max_ratio)
+    } else if is_base && rr_get(data, 6, 0) == 0 {
+        rr_decode_rar4(data, max_out, max_entries, max_ratio)
+    } else {
+        ArcRarRes(err: arc_rar_err_corrupt(), entries: [])
+    }
+};
+
+// --- 3. Canonical RAR5 Stored Encoder ---
+
+local rr_push_rar5_block(out: Vec(int), htype: int, hflags: int, body: Vec(int), pl: Vec(int)) -> Vec(int) = {
+    local i1 = rr_write_vint(rr_write_vint([], htype), hflags);
+    local i2 = if bitAnd(hflags, 2) != 0 { rr_write_vint(i1, pl.len) } else { i1 };
+    local inner = rr_append(i2, body);
+    local sized = rr_append(rr_write_vint([], inner.len), inner);
+    local crc = rr_crc32_range(sized, 0, sized.len);
+    rr_append(rr_append(rr_push_u32(out, crc), sized), pl)
+};
+
+arc_rar5_encode_stored(paths: Vec(Vec(int)), kinds: Vec(int), payloads: Vec(Vec(int))) -> (int, Vec(int)) = {
+    local empty: Vec(int) = [];
+    local o0 = rr_push_rar5_block([82, 97, 114, 33, 26, 7, 1, 0], 1, 0, [0], empty);
+    local lp = loop i {
+        while i < paths.len;
+        initial out = o0; initial err = 0;
+        if err != 0 {
+            out' = out; err' = err;
+        } else {
+            local rp = paths[i] else #outOfBounds -> empty;
+            local k = rr_get(kinds, i, 0);
+            local np = rr_normalize_path(rp);
+            if np[0] != 0 {
+                out' = out; err' = np[0];
+            } else {
+                local pl = if k == 0 { payloads[i] else #outOfBounds -> empty } else { empty };
+                local fflags = if k == 1 { 1 } else { 4 };
+                local b1 = rr_write_vint(rr_write_vint(rr_write_vint([], fflags), pl.len), 0);
+                local b2 = if k == 0 { rr_push_u32(b1, rr_crc32_range(pl, 0, pl.len)) } else { b1 };
+                local b3 = rr_append(rr_write_vint(rr_write_vint(rr_write_vint(b2, 0), 1), np[1].len), np[1]);
+                local hflags = if k == 1 { 0 } else { 2 };
+                out' = rr_push_rar5_block(out, 2, hflags, b3, pl); err' = 0;
+            }
+        }
+    };
+    if lp.err != 0 { (lp.err, empty) } else { (0, rr_push_rar5_block(lp.out, 5, 0, [0], empty)) }
+};
+
+arc_rar_self_check() -> int = {
+    local p = [100, 111, 99, 115, 47, 97, 46, 116, 120, 116];
+    local d = [114, 97, 114, 53, 33];
+    local enc = arc_rar5_encode_stored([p], [0], [d]);
+    local dec = arc_rar_decode(enc[1], 65536, 16, 100);
+    if enc[0] == 0 && dec.err == 0 && dec.entries.len == 1 { 42 } else { 0 }
+};

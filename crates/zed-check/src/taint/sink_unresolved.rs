@@ -1,20 +1,20 @@
 //! Unresolved/external higher-order sink/wrapper dispatch, canonical
-//! receiver/argument slot mapping (including punned arguments), and direct
-//! sink-callee guards (`design/04-04 §6.1`).
+//! receiver/argument slot mapping (including punned arguments and omitted
+//! defaults), and direct sink-callee guards (`design/04-04 §6.1`).
 
 #![forbid(unsafe_code)]
 
 use zed_ds::DenseMap;
-use zed_hash::FastHashSet;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId, Stmt};
 
 use super::TaintSummary;
-use super::analyze::{CallableMeta, TaintBuilder, TaintNodeKey};
+use super::analyze::{TaintBuilder, TaintNodeKey};
 use super::sink_demand::map_call_arg_param_indices;
 use super::sink_flow::{merge_strings, merge_u32s, push_unique_str, push_unique_u32};
+use super::sink_nested::ExprFlowVal;
 use super::sinks::TaintViolation;
 use super::transfer::TaintVal;
 
@@ -143,7 +143,7 @@ impl TaintBuilder<'_> {
         let sum = summaries[tid];
         let lam_eid = match self.nodes[tid].key {
             TaintNodeKey::Lambda(e) => Some(e),
-            TaintNodeKey::Def(_) | TaintNodeKey::TopDecl(_) => None,
+            _ => None,
         };
         let pcount = self.nodes[tid].params.len();
         for (j, &other) in operands.iter().enumerate() {
@@ -184,80 +184,17 @@ impl TaintBuilder<'_> {
         }
     }
 
-    /// Collects every sink name that `root` may evaluate to (direct name, local/top
-    /// alias, conditional/match/block/array/index/field/call-return).
-    pub(super) fn collect_expr_sinks(&self, root: ExprId, is_method: bool, out: &mut Vec<String>) {
-        let mut stack = vec![root];
-        let mut visited: FastHashSet<ExprId> = FastHashSet::default();
-        while let Some(eid) = stack.pop() {
-            if !visited.insert(eid) || self.effects.is_branch_dead(eid) {
-                continue;
-            }
-            let Some(expr) = self.ast.expr(eid) else {
-                continue;
-            };
-            match expr {
-                Expr::Name(sym) => {
-                    if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(eid) {
-                        self.collect_def_sinks(*d, out);
-                    }
-                    if expr_may_name_direct_sink(self.resolved, eid)
-                        && let Some(name) = self.interner.resolve(*sym)
-                        && self.config.find_sink(name, is_method).is_some()
-                    {
-                        push_unique_str(out, name);
-                    }
-                }
-                Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
-                    self.collect_field_sinks(*receiver, *field, out, &mut stack);
-                }
-                Expr::Call { callee, .. } => {
-                    if let Some(Resolution::Single(fn_d)) = self.resolved.expr_resolution(*callee)
-                        && let Some(ret) = self.flows.fn_ret_sinks.get(fn_d)
-                    {
-                        merge_strings(out, ret);
-                    }
-                }
-                _ => self.push_flow_children(expr, &mut stack),
-            }
-        }
+    /// Collects every sink name that `root` may evaluate to (direct name, alias,
+    /// nested struct/record/`with`/pattern, lambda/method/curried return).
+    pub(super) fn collect_expr_sinks(&self, root: ExprId, _is_method: bool, out: &mut Vec<String>) {
+        let flow = self.eval_expr_flow(root);
+        merge_strings(out, &flow.sinks);
     }
 
     /// Collects every callable node ID (`Def` or `Lambda`) that `root` may evaluate to.
     pub(super) fn collect_expr_fn_targets(&self, root: ExprId, out: &mut Vec<u32>) {
-        let mut stack = vec![root];
-        let mut visited: FastHashSet<ExprId> = FastHashSet::default();
-        while let Some(eid) = stack.pop() {
-            if !visited.insert(eid) || self.effects.is_branch_dead(eid) {
-                continue;
-            }
-            let Some(expr) = self.ast.expr(eid) else {
-                continue;
-            };
-            match expr {
-                Expr::Lambda { .. } => {
-                    if let Some(&lnid) = self.node_idx.get(&TaintNodeKey::Lambda(eid)) {
-                        push_unique_u32(out, lnid);
-                    }
-                }
-                Expr::Name(_) => {
-                    if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(eid) {
-                        self.collect_def_fn_targets(*d, out);
-                    }
-                }
-                Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
-                    self.collect_field_fns(*receiver, *field, out, &mut stack);
-                }
-                Expr::Call { callee, .. } => {
-                    if let Some(Resolution::Single(fn_d)) = self.resolved.expr_resolution(*callee)
-                        && let Some(ret) = self.flows.fn_ret_fns.get(fn_d)
-                    {
-                        merge_u32s(out, ret);
-                    }
-                }
-                _ => self.push_flow_children(expr, &mut stack),
-            }
-        }
+        let flow = self.eval_expr_flow(root);
+        merge_u32s(out, &flow.fns);
     }
 
     pub(super) fn collect_def_sinks(&self, def_id: DefId, out: &mut Vec<String>) {
@@ -287,58 +224,6 @@ impl TaintBuilder<'_> {
         if let Some(aliases) = self.local_fn_aliases.get(&def_id) {
             merge_u32s(out, aliases);
         }
-    }
-
-    fn collect_field_sinks(
-        &self,
-        receiver: ExprId,
-        field: SymId,
-        out: &mut Vec<String>,
-        stack: &mut Vec<ExprId>,
-    ) {
-        let peeled = self.peel_tail_expr(receiver);
-        if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(peeled)
-            && let Some(entries) = self.flows.local_field_sinks.get(d)
-            && let Some((_, sv)) = entries.iter().find(|(f, _)| *f == field)
-        {
-            merge_strings(out, sv);
-            return;
-        }
-        if let Some((fs, _)) = self.extract_struct_expr_fields(peeled) {
-            for (fname, sv) in fs {
-                if fname == field {
-                    merge_strings(out, &sv);
-                }
-            }
-            return;
-        }
-        stack.push(receiver);
-    }
-
-    fn collect_field_fns(
-        &self,
-        receiver: ExprId,
-        field: SymId,
-        out: &mut Vec<u32>,
-        stack: &mut Vec<ExprId>,
-    ) {
-        let peeled = self.peel_tail_expr(receiver);
-        if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(peeled)
-            && let Some(entries) = self.flows.local_field_fns.get(d)
-            && let Some((_, fv)) = entries.iter().find(|(f, _)| *f == field)
-        {
-            merge_u32s(out, fv);
-            return;
-        }
-        if let Some((_, ff)) = self.extract_struct_expr_fields(peeled) {
-            for (fname, fv) in ff {
-                if fname == field {
-                    merge_u32s(out, &fv);
-                }
-            }
-            return;
-        }
-        stack.push(receiver);
     }
 
     pub(super) fn push_flow_children(&self, expr: &Expr, stack: &mut Vec<ExprId>) {
@@ -377,56 +262,77 @@ impl TaintBuilder<'_> {
             _ => {}
         }
     }
-}
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "slot builder maps receiver and explicit/punned call arguments onto canonical callee parameter indices"
-)]
-pub(super) fn build_mapped_slots(
-    meta: &CallableMeta,
-    resolved: &zed_resolve::ResolvedUnit,
-    call_eid: ExprId,
-    receiver_expr: Option<ExprId>,
-    args: &[CallArg],
-    arg_vals: &[TaintVal],
-    param_offset: usize,
-    recv_span: Span,
-) -> Vec<MappedArgSlot> {
-    let param_indices = map_call_arg_param_indices(meta, args, param_offset);
-    let max_idx = param_indices.iter().copied().max().map_or(0, |m| m + 1);
-    let slot_count = meta.params.len().max(arg_vals.len()).max(max_idx);
-    let mut slots = vec![
-        MappedArgSlot {
-            expr: None,
-            pun_def: None,
-            val: TaintVal::CLEAN,
-            span: recv_span,
-        };
-        slot_count
-    ];
-    for idx in 0..param_offset.min(arg_vals.len()) {
-        slots[idx] = MappedArgSlot {
-            expr: if idx == 0 { receiver_expr } else { None },
-            pun_def: None,
-            val: arg_vals[idx],
-            span: recv_span,
-        };
-    }
-    for (pos, arg) in args.iter().enumerate() {
-        let pidx = param_indices[pos];
-        if pidx < slot_count
-            && let Some(&av) = arg_vals.get(pos + param_offset)
-        {
-            slots[pidx] = MappedArgSlot {
-                expr: arg.value,
-                pun_def: resolve_pun_def(resolved, call_eid, pos, arg),
-                val: av,
-                span: arg.span,
+    /// Maps receiver, explicit/punned arguments, and omitted parameter defaults
+    /// onto canonical callee parameter indices (`0..slot_count`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "slot builder maps receiver, explicit/punned call args, and omitted defaults onto callee slots"
+    )]
+    pub(super) fn build_mapped_slots(
+        &self,
+        callee_nid: usize,
+        call_eid: ExprId,
+        receiver_expr: Option<ExprId>,
+        args: &[CallArg],
+        arg_vals: &[TaintVal],
+        param_offset: usize,
+        recv_span: Span,
+        summaries: &[TaintSummary],
+    ) -> Vec<MappedArgSlot> {
+        let meta = &self.nodes[callee_nid];
+        let call_span = self.ast.expr_span(call_eid).unwrap_or(recv_span);
+        let param_indices = map_call_arg_param_indices(meta, args, param_offset);
+        let max_idx = param_indices.iter().copied().max().map_or(0, |m| m + 1);
+        let slot_count = meta.params.len().max(arg_vals.len()).max(max_idx);
+        let mut supplied = vec![false; slot_count];
+        let mut slots = vec![
+            MappedArgSlot {
+                expr: None,
+                pun_def: None,
+                val: TaintVal::CLEAN,
+                span: call_span,
+            };
+            slot_count
+        ];
+        for idx in 0..param_offset.min(arg_vals.len()) {
+            supplied[idx] = true;
+            slots[idx] = MappedArgSlot {
+                expr: if idx == 0 { receiver_expr } else { None },
+                pun_def: None,
+                val: arg_vals[idx],
+                span: recv_span,
             };
         }
+        for (pos, arg) in args.iter().enumerate() {
+            let pidx = param_indices[pos];
+            if pidx < slot_count
+                && let Some(&av) = arg_vals.get(pos + param_offset)
+            {
+                supplied[pidx] = true;
+                slots[pidx] = MappedArgSlot {
+                    expr: arg.value,
+                    pun_def: resolve_pun_def(self.resolved, call_eid, pos, arg),
+                    val: av,
+                    span: arg.span,
+                };
+            }
+        }
+        for (pidx, p) in meta.params.iter().enumerate() {
+            if pidx < slot_count
+                && !supplied[pidx]
+                && let Some(dnid) = p.default_nid
+            {
+                slots[pidx] = MappedArgSlot {
+                    expr: p.default_expr,
+                    pun_def: None,
+                    val: self.default_node_val(dnid as usize, summaries),
+                    span: call_span,
+                };
+            }
+        }
+        slots
     }
-    slots
 }
 
 pub(super) fn resolve_pun_def(
@@ -463,4 +369,117 @@ pub(super) fn expr_may_name_direct_sink(
         }),
         _ => false,
     }
+}
+
+pub(super) fn project_flow_field(
+    rv: ExprFlowVal,
+    field: SymId,
+    allow_fallback: bool,
+) -> ExprFlowVal {
+    let had_fields = !rv.field_sinks.is_empty() || !rv.field_fns.is_empty();
+    let mut out = project_flow_by_path(&rv, &[field]);
+    if !had_fields && allow_fallback {
+        out.sinks = rv.sinks;
+        out.fns = rv.fns;
+    }
+    out
+}
+
+pub(super) fn finish_flow_with(paths: &[Vec<SymId>], vals: &mut Vec<ExprFlowVal>) -> ExprFlowVal {
+    let total = 1 + paths.len();
+    let start = vals.len().saturating_sub(total);
+    let mut drained = vals.drain(start..);
+    let base = drained.next().unwrap_or_default();
+    let mut out = ExprFlowVal {
+        sinks: Vec::new(),
+        fns: Vec::new(),
+        field_sinks: base
+            .field_sinks
+            .into_iter()
+            .filter(|(p, _)| !paths.iter().any(|up| !up.is_empty() && p.starts_with(up)))
+            .collect(),
+        field_fns: base
+            .field_fns
+            .into_iter()
+            .filter(|(p, _)| !paths.iter().any(|up| !up.is_empty() && p.starts_with(up)))
+            .collect(),
+    };
+    for (upath, uval) in paths.iter().zip(drained) {
+        out.attach_under_path(upath, &uval);
+    }
+    out
+}
+
+pub(super) fn project_flow_by_path(flow: &ExprFlowVal, path: &[SymId]) -> ExprFlowVal {
+    if path.is_empty() {
+        return ExprFlowVal {
+            sinks: flow.sinks.clone(),
+            fns: flow.fns.clone(),
+            field_sinks: flow.field_sinks.clone(),
+            field_fns: flow.field_fns.clone(),
+        };
+    }
+    let mut out = ExprFlowVal::default();
+    project_entries_by_path(
+        &flow.field_sinks,
+        path,
+        &mut out.sinks,
+        &mut out.field_sinks,
+    );
+    project_entries_by_path(&flow.field_fns, path, &mut out.fns, &mut out.field_fns);
+    out
+}
+
+fn project_entries_by_path<T: PartialEq + Clone>(
+    src: &[(Vec<SymId>, Vec<T>)],
+    path: &[SymId],
+    direct_out: &mut Vec<T>,
+    sub_out: &mut Vec<(Vec<SymId>, Vec<T>)>,
+) {
+    for (p, vals) in src {
+        if p.as_slice() == path {
+            merge_unique(direct_out, vals);
+        } else if p.starts_with(path) {
+            merge_path_one(sub_out, &p[path.len()..], vals);
+        }
+    }
+}
+
+pub(super) fn merge_unique<T: PartialEq + Clone>(dst: &mut Vec<T>, src: &[T]) -> bool {
+    let mut changed = false;
+    for item in src {
+        if !dst.contains(item) {
+            dst.push(item.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub(super) fn merge_path_one<T: PartialEq + Clone>(
+    dst: &mut Vec<(Vec<SymId>, Vec<T>)>,
+    path: &[SymId],
+    vals: &[T],
+) -> bool {
+    if let Some((_, cur)) = dst.iter_mut().find(|(p, _)| p.as_slice() == path) {
+        return merge_unique(cur, vals);
+    }
+    let mut v = Vec::new();
+    merge_unique(&mut v, vals);
+    if !v.is_empty() {
+        dst.push((path.to_vec(), v));
+        return true;
+    }
+    false
+}
+
+pub(super) fn merge_path_entries<T: PartialEq + Clone>(
+    dst: &mut Vec<(Vec<SymId>, Vec<T>)>,
+    src: &[(Vec<SymId>, Vec<T>)],
+) -> bool {
+    let mut changed = false;
+    for (p, vals) in src {
+        changed |= merge_path_one(dst, p, vals);
+    }
+    changed
 }

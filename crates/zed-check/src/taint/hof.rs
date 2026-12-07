@@ -34,11 +34,11 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
-        let (cb_idx, cb_targets) = self.collect_hof_callbacks(call_eid, args);
+        let (cb_indices, cb_targets) = self.collect_hof_callbacks(call_eid, args);
         let extra_val = arg_vals
             .iter()
             .enumerate()
-            .filter(|&(i, _)| Some(i) != cb_idx)
+            .filter(|&(i, _)| !cb_indices.contains(&i))
             .fold(TaintVal::CLEAN, |acc, (_, &v)| acc.join(v));
         let cb_arg_taints = hof_callback_arg_taints(mname, recv_val.val, extra_val.effective());
         let carried_secret = recv_val.secret.join(extra_val.secret);
@@ -47,7 +47,8 @@ impl TaintBuilder<'_> {
             return arg_vals.iter().copied().fold(recv_val, TaintVal::join);
         }
         let mut joined: Option<TaintVal> = None;
-        for target in cb_targets {
+        for (arg_pos, target) in cb_targets {
+            let arg_label = args.get(arg_pos).and_then(|a| a.label);
             let res = match target {
                 HofCallback::Sink { name, span } => self.eval_hof_sink_cb(
                     &name,
@@ -64,6 +65,8 @@ impl TaintBuilder<'_> {
                     arg_span,
                 } => self.eval_hof_node_cb(
                     mname,
+                    arg_pos,
+                    arg_label,
                     nid,
                     lam_eid,
                     arg_span,
@@ -131,6 +134,8 @@ impl TaintBuilder<'_> {
     fn eval_hof_node_cb(
         &mut self,
         mname: &str,
+        arg_pos: usize,
+        arg_label: Option<SymId>,
         nid: usize,
         lam_eid: Option<ExprId>,
         arg_span: Span,
@@ -180,20 +185,68 @@ impl TaintBuilder<'_> {
             }
         }
         if is_domain_taint_method(mname) {
-            return TaintVal {
-                val: recv_val.val,
-                domain: recv_val.domain.join(cb_out_taint).join(cb.domain_taint),
-                secret: carried_secret.join(cb.secret_taint),
-                param_mask: recv_val.param_mask | cb_pmask,
+            return self.finish_domain_hof_val(
+                mname,
+                arg_pos,
+                arg_label,
+                recv_val,
+                &cb,
+                cb_out_taint,
+                carried_secret,
+                cb_pmask,
                 outer_owner,
                 outer_pmask,
-            };
+            );
         }
         TaintVal {
             val: cb_out_taint,
             domain: recv_val.domain.join(cb.domain_taint).join(extra_val.domain),
             secret: carried_secret.join(cb.secret_taint),
             param_mask: cb_pmask,
+            outer_owner,
+            outer_pmask,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "domain-taint combinator joins callback output into domain or value slot for rekey/reindex"
+    )]
+    fn finish_domain_hof_val(
+        &self,
+        mname: &str,
+        arg_pos: usize,
+        arg_label: Option<SymId>,
+        recv_val: TaintVal,
+        cb: &TaintSummary,
+        cb_out_taint: TaintSet,
+        carried_secret: TaintSet,
+        cb_pmask: u64,
+        outer_owner: Option<u32>,
+        outer_pmask: u64,
+    ) -> TaintVal {
+        let is_rekey_val_cb = matches!(mname, "rekey" | "reindex")
+            && match arg_label.and_then(|s| self.interner.resolve(s)) {
+                Some("val" | "value" | "valFn") => true,
+                Some("key" | "keyFn") => false,
+                _ => arg_pos > 0,
+            };
+        let (val, domain) = if is_rekey_val_cb {
+            (
+                recv_val.val.join(cb_out_taint),
+                recv_val.domain.join(cb.domain_taint),
+            )
+        } else {
+            (
+                recv_val.val,
+                recv_val.domain.join(cb_out_taint).join(cb.domain_taint),
+            )
+        };
+        TaintVal {
+            val,
+            domain,
+            secret: carried_secret.join(cb.secret_taint),
+            param_mask: recv_val.param_mask | cb_pmask,
             outer_owner,
             outer_pmask,
         }
@@ -294,6 +347,7 @@ impl TaintBuilder<'_> {
         if targets.is_empty() {
             return lhs_val.join(rhs_val);
         }
+        let empty_paths = zed_hash::FastHashMap::default();
         self.apply_resolved_callees(
             eid,
             &targets,
@@ -304,6 +358,7 @@ impl TaintBuilder<'_> {
             Span::synthetic(),
             in_cs,
             summaries,
+            &empty_paths,
             expr_vals,
             violations,
         )
@@ -313,7 +368,9 @@ impl TaintBuilder<'_> {
         &self,
         call_eid: ExprId,
         args: &[CallArg],
-    ) -> (Option<usize>, Vec<HofCallback>) {
+    ) -> (Vec<usize>, Vec<(usize, HofCallback)>) {
+        let mut cb_indices = Vec::new();
+        let mut all_targets = Vec::new();
         for (idx, arg) in args.iter().enumerate() {
             let mut sinks = Vec::new();
             let mut fn_nodes = Vec::new();
@@ -326,12 +383,15 @@ impl TaintBuilder<'_> {
             } else {
                 continue;
             }
-            let mut targets = Vec::new();
+            let before = all_targets.len();
             for name in &sinks {
-                targets.push(HofCallback::Sink {
-                    name: name.clone(),
-                    span: arg.span,
-                });
+                all_targets.push((
+                    idx,
+                    HofCallback::Sink {
+                        name: name.clone(),
+                        span: arg.span,
+                    },
+                ));
             }
             for nid in fn_nodes {
                 let meta = &self.nodes[nid as usize];
@@ -340,19 +400,22 @@ impl TaintBuilder<'_> {
                 }
                 let lam_eid = match meta.key {
                     TaintNodeKey::Lambda(e) => Some(e),
-                    TaintNodeKey::Def(_) | TaintNodeKey::TopDecl(_) => None,
+                    _ => None,
                 };
-                targets.push(HofCallback::Node {
-                    nid: nid as usize,
-                    lam_eid,
-                    arg_span: arg.span,
-                });
+                all_targets.push((
+                    idx,
+                    HofCallback::Node {
+                        nid: nid as usize,
+                        lam_eid,
+                        arg_span: arg.span,
+                    },
+                ));
             }
-            if !targets.is_empty() {
-                return (Some(idx), targets);
+            if all_targets.len() > before {
+                cb_indices.push(idx);
             }
         }
-        (None, Vec::new())
+        (cb_indices, all_targets)
     }
 
     fn check_hof_fn_param_bounds(
@@ -399,10 +462,9 @@ enum HofCallback {
 
 fn hof_callback_arg_taints(mname: &str, recv: TaintSet, extra: TaintSet) -> Vec<TaintSet> {
     match mname {
-        "fold" | "foldl" | "scan" => vec![extra, recv],
-        "foldr" => vec![recv, extra],
-        "reduce" => vec![recv, recv],
-        _ => vec![recv],
+        "fold" | "foldl" | "scan" => vec![extra, recv, recv],
+        "foldr" => vec![recv, extra, recv.join(extra)],
+        _ => vec![recv, recv],
     }
 }
 
@@ -412,33 +474,26 @@ fn hof_callback_pmask(
     recv_val: TaintVal,
     extra_val: TaintVal,
 ) -> u64 {
+    let pick = |flag: bool, mask: u64| if flag { mask } else { 0 };
     match mname {
         "fold" | "foldl" | "scan" => {
-            let mut m = 0u64;
-            if cb.param_flows_to_return(0) {
-                m |= extra_val.param_mask;
-            }
-            if cb.param_flows_to_return(1) {
-                m |= recv_val.param_mask;
-            }
-            m
+            pick(cb.param_flows_to_return(0), extra_val.param_mask)
+                | pick(
+                    cb.param_flows_to_return(1) || cb.param_flows_to_return(2),
+                    recv_val.param_mask,
+                )
         }
         "foldr" => {
-            let mut m = 0u64;
-            if cb.param_flows_to_return(0) {
-                m |= recv_val.param_mask;
-            }
-            if cb.param_flows_to_return(1) {
-                m |= extra_val.param_mask;
-            }
-            m
+            pick(cb.param_flows_to_return(0), recv_val.param_mask)
+                | pick(cb.param_flows_to_return(1), extra_val.param_mask)
+                | pick(
+                    cb.param_flows_to_return(2),
+                    recv_val.param_mask | extra_val.param_mask,
+                )
         }
-        _ => {
-            if cb.param_flows_to_return(0) || cb.param_flows_to_return(1) {
-                recv_val.param_mask
-            } else {
-                0
-            }
-        }
+        _ => pick(
+            cb.param_flows_to_return(0) || cb.param_flows_to_return(1),
+            recv_val.param_mask,
+        ),
     }
 }

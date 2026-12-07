@@ -8,17 +8,21 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::DenseMap;
+use zed_hash::FastHashMap;
 use zed_intern::SymId;
+use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{CallArg, ExprId};
+use zed_syntax::ast::{CallArg, Expr, ExprId};
 
 use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
 use super::lattice::TaintSet;
 use super::sink_demand::{
     make_param_sink_violation, map_labels_to_meta_indices, map_sink_or_meta_slots,
+    sink_slot_demands_clean,
 };
-use super::sink_unresolved::{MappedArgSlot, build_mapped_slots};
+use super::sink_nested::MAX_FIELD_PATH_DEPTH;
+use super::sink_unresolved::MappedArgSlot;
 use super::sinks::{TaintViolation, make_param_violation};
 use super::transfer::TaintVal;
 
@@ -30,23 +34,28 @@ pub(super) struct ParamFnCallArg {
     pub(super) taint: TaintSet,
 }
 
-/// Records that a callable invokes its parameter `fn_param` with argument list
-/// `args`, preserving labels for canonical slot assignment at caller sites.
+/// Records that a callable invokes its parameter `fn_param` (directly when
+/// `field_path` is empty, or via nested struct fields `(h.f)` / `(o.inner.f)`
+/// when non-empty) with argument list `args`, preserving labels for canonical
+/// slot assignment at caller sites (`O-B6`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ParamFnCall {
     pub(super) fn_param: usize,
+    pub(super) field_path: Vec<SymId>,
     pub(super) args: Vec<ParamFnCallArg>,
 }
 
 impl TaintBuilder<'_> {
-    /// Records direct calls through a parameter value (`f(x)` or `{ local g = f; g(x) }`).
+    /// Records direct or struct-field calls through a parameter value
+    /// (`f(x)`, `(h.f)(x)`, `{ local cb = h.f; cb(x) }`).
     pub(super) fn record_param_fn_call(
         &mut self,
-        callee_val: TaintVal,
+        callee_pmask: u64,
+        field_path: Vec<SymId>,
         args: &[CallArg],
         arg_vals: &[TaintVal],
     ) {
-        if !self.record_flows || callee_val.param_mask == 0 {
+        if !self.record_flows || callee_pmask == 0 {
             return;
         }
         let Some(cur_nid) = self.cur_eval_nid else {
@@ -65,11 +74,12 @@ impl TaintBuilder<'_> {
             })
             .collect();
         for fn_param in 0..64 {
-            if (callee_val.param_mask >> fn_param) & 1 != 0 {
+            if (callee_pmask >> fn_param) & 1 != 0 {
                 self.push_param_fn_call(
                     cur_nid as usize,
                     ParamFnCall {
                         fn_param,
+                        field_path: field_path.clone(),
                         args: call_args.clone(),
                     },
                 );
@@ -133,6 +143,7 @@ impl TaintBuilder<'_> {
             cur_nid as usize,
             ParamFnCall {
                 fn_param,
+                field_path: Vec::new(),
                 args: call_args,
             },
         );
@@ -162,6 +173,7 @@ impl TaintBuilder<'_> {
         param_offset: usize,
         recv_span: Span,
         summaries: &[TaintSummary],
+        param_paths: &FastHashMap<DefId, (u64, Vec<SymId>)>,
         expr_vals: &DenseMap<u32, TaintVal>,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
@@ -172,59 +184,114 @@ impl TaintBuilder<'_> {
         {
             return;
         }
-        let slots = build_mapped_slots(
-            &self.nodes[callee_nid],
-            self.resolved,
+        let slots = self.build_mapped_slots(
+            callee_nid,
             call_eid,
             receiver_expr,
             args,
             arg_vals,
             param_offset,
             recv_span,
+            summaries,
         );
         let calls = self.node_param_fn_calls[callee_nid].clone();
         for call in calls {
-            let Some(&fn_slot) = slots.get(call.fn_param) else {
-                continue;
-            };
-            let resolved_args: Vec<(Option<SymId>, TaintVal, Option<ExprId>, Span)> = call
-                .args
-                .iter()
-                .map(|a| gather_call_arg(a, &slots, fn_slot.span))
-                .collect();
-            let labels: Vec<Option<SymId>> = resolved_args.iter().map(|a| a.0).collect();
+            self.dispatch_param_fn_call(
+                &call,
+                &slots,
+                summaries,
+                param_paths,
+                expr_vals,
+                violations.as_deref_mut(),
+            );
+        }
+    }
 
-            let mut sink_names = Vec::new();
+    fn dispatch_param_fn_call(
+        &mut self,
+        call: &ParamFnCall,
+        slots: &[MappedArgSlot],
+        summaries: &[TaintSummary],
+        param_paths: &FastHashMap<DefId, (u64, Vec<SymId>)>,
+        expr_vals: &DenseMap<u32, TaintVal>,
+        mut violations: Option<&mut Vec<TaintViolation>>,
+    ) {
+        let Some(&fn_slot) = slots.get(call.fn_param) else {
+            return;
+        };
+        let resolved_args: Vec<(Option<SymId>, TaintVal, Option<ExprId>, Span)> = call
+            .args
+            .iter()
+            .map(|a| gather_call_arg(a, slots, fn_slot.span))
+            .collect();
+        let labels: Vec<Option<SymId>> = resolved_args.iter().map(|a| a.0).collect();
+
+        let mut sink_names = Vec::new();
+        let mut fn_nodes = Vec::new();
+        if call.field_path.is_empty() {
             self.collect_slot_sinks(fn_slot, &mut sink_names);
-            for sink_name in &sink_names {
-                self.check_hof_sink_call(
-                    sink_name,
-                    &labels,
-                    &resolved_args,
-                    expr_vals,
-                    violations.as_deref_mut(),
-                );
-            }
-            if self.record_flows && fn_slot.val.param_mask != 0 {
-                self.forward_param_fn_call(fn_slot.val.param_mask, &resolved_args);
-            }
-            let mut fn_nodes = Vec::new();
             self.collect_slot_fn_targets(fn_slot, &mut fn_nodes);
-            for target_nid in fn_nodes {
-                if sink_names
-                    .iter()
-                    .any(|s| s == &self.nodes[target_nid as usize].name)
-                {
-                    continue;
-                }
-                self.check_hof_target_contract(
-                    target_nid as usize,
-                    &labels,
-                    &resolved_args,
-                    summaries,
-                    violations.as_deref_mut(),
-                );
+        } else {
+            self.collect_slot_path_flows(fn_slot, &call.field_path, &mut sink_names, &mut fn_nodes);
+        }
+        for sink_name in &sink_names {
+            self.check_hof_sink_call(
+                sink_name,
+                &labels,
+                &resolved_args,
+                expr_vals,
+                violations.as_deref_mut(),
+            );
+        }
+        if self.record_flows {
+            self.maybe_forward_slot_call(
+                fn_slot,
+                &call.field_path,
+                &resolved_args,
+                param_paths,
+                expr_vals,
+            );
+        }
+        for target_nid in fn_nodes {
+            if sink_names
+                .iter()
+                .any(|s| s == &self.nodes[target_nid as usize].name)
+            {
+                continue;
             }
+            self.check_hof_target_contract(
+                target_nid as usize,
+                &labels,
+                &resolved_args,
+                summaries,
+                violations.as_deref_mut(),
+            );
+        }
+    }
+
+    fn maybe_forward_slot_call(
+        &mut self,
+        fn_slot: MappedArgSlot,
+        callee_path: &[SymId],
+        resolved_args: &[(Option<SymId>, TaintVal, Option<ExprId>, Span)],
+        param_paths: &FastHashMap<DefId, (u64, Vec<SymId>)>,
+        expr_vals: &DenseMap<u32, TaintVal>,
+    ) {
+        let access = if let Some(e) = fn_slot.expr {
+            self.extract_param_field_access(e, param_paths, expr_vals)
+        } else if let Some(d) = fn_slot.pun_def {
+            param_paths.get(&d).cloned().or_else(|| {
+                (fn_slot.val.param_mask != 0).then_some((fn_slot.val.param_mask, Vec::new()))
+            })
+        } else {
+            (fn_slot.val.param_mask != 0).then_some((fn_slot.val.param_mask, Vec::new()))
+        };
+        if let Some((pmask, mut prefix)) = access
+            && pmask != 0
+            && prefix.len() + callee_path.len() <= MAX_FIELD_PATH_DEPTH
+        {
+            prefix.extend_from_slice(callee_path);
+            self.forward_param_fn_call(pmask, prefix, resolved_args);
         }
     }
 
@@ -239,14 +306,18 @@ impl TaintBuilder<'_> {
         let Some(rule) = self.config.find_sink(sink_name, false).cloned() else {
             return;
         };
-        let decl_meta = self
-            .find_sink_decl_nid_by_name(sink_name)
-            .and_then(|i| self.nodes.get(i));
-        let slot_indices = map_sink_or_meta_slots(decl_meta, &rule, self.interner, labels, 0);
+        let decl_nid = self.find_sink_decl_nid_by_name(sink_name);
+        let slot_indices = map_sink_or_meta_slots(
+            decl_nid.and_then(|i| self.nodes.get(i)),
+            &rule,
+            self.interner,
+            labels,
+            0,
+        );
         for (k, &(lbl_opt, data_tv, data_expr, data_span)) in resolved_args.iter().enumerate() {
             let slot = slot_indices[k];
-            let lbl = lbl_opt.and_then(|s| self.interner.resolve(s));
-            if rule.demands_clean_arg(slot, lbl) {
+            let decl_meta = decl_nid.and_then(|i| self.nodes.get(i));
+            if sink_slot_demands_clean(&rule, decl_meta, self.interner, slot, lbl_opt, 0) {
                 let (tv, sp) = self.sink_slot_val(&rule, data_expr, data_tv, data_span, expr_vals);
                 self.record_and_report_sink(&rule, slot, tv, sp, violations.as_deref_mut());
             }
@@ -256,6 +327,7 @@ impl TaintBuilder<'_> {
     fn forward_param_fn_call(
         &mut self,
         fn_pmask: u64,
+        field_path: Vec<SymId>,
         resolved_args: &[(Option<SymId>, TaintVal, Option<ExprId>, Span)],
     ) {
         let Some(cur_nid) = self.cur_eval_nid else {
@@ -275,6 +347,7 @@ impl TaintBuilder<'_> {
                     cur_nid as usize,
                     ParamFnCall {
                         fn_param: caller_fn_param,
+                        field_path: field_path.clone(),
                         args: fwd_args.clone(),
                     },
                 );
@@ -294,7 +367,7 @@ impl TaintBuilder<'_> {
         let sum = summaries[tid];
         let lam_eid = match self.nodes[tid].key {
             TaintNodeKey::Lambda(e) => Some(e),
-            TaintNodeKey::Def(_) | TaintNodeKey::TopDecl(_) => None,
+            _ => None,
         };
         for (k, &(_, data_tv, _, data_span)) in resolved_args.iter().enumerate() {
             let pidx = slot_indices[k];
@@ -386,4 +459,27 @@ fn gather_call_arg(
         }
     }
     (arg.label, tv, expr, span)
+}
+
+pub(super) fn is_non_flow_leaf(expr: Option<&Expr>) -> bool {
+    matches!(
+        expr,
+        None | Some(
+            Expr::Int(_)
+                | Expr::Rat(_)
+                | Expr::Float(_)
+                | Expr::String(_)
+                | Expr::Bool(_)
+                | Expr::Atom(_)
+                | Expr::This
+                | Expr::Unary { .. }
+                | Expr::Binary { .. }
+                | Expr::Range { .. }
+                | Expr::StringInterp { .. }
+                | Expr::Is { .. }
+                | Expr::ParBool { .. }
+                | Expr::Display(_)
+                | Expr::Error
+        )
+    )
 }

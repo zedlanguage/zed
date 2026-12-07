@@ -1,0 +1,379 @@
+// Self-hosted pure-Zed `.xz` Stream Format v1.0.4 framing codec
+//, matching `crates/zed-rt/src/codec_archive/xz.rs`.
+//
+// Enforces:
+// - Multi-stream & 4-byte zero stream padding, header/block/index/footer CRC-32s
+// - Exact Block Header optional Compressed/Uncompressed Size VLIs & zero header/block/index padding
+// - Exact Check verification (`None=0x00`, `CRC32=0x01`, `CRC64=0x04`, `SHA256=0x0a`)
+// - Canonical `.xz` encoder (`CRC-64` check + LZMA2 filter `0x21`, 100% compatible with Rust `xz_decode`).
+
+arc_xz_err_ok() -> int = 0;
+arc_xz_err_corrupt() -> int = 1;
+arc_xz_err_truncated() -> int = 2;
+arc_xz_err_checksum() -> int = 3;
+arc_xz_err_output_limit() -> int = 4;
+arc_xz_err_ratio() -> int = 5;
+arc_xz_err_unsupported() -> int = 6;
+
+struct ArcXzVli { err: int, val: int, next: int }
+struct ArcXzCrc64 { lo: int, hi: int }
+struct ArcXzBlkHdr { err: int, hdr_size: int, has_comp: bool, dec_comp: int, has_uncomp: bool, dec_uncomp: int }
+struct ArcXzOut { err: int, out: Vec(int) }
+
+local xz_get(v: Vec(int), i: int, fb: int) -> int =
+    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+
+local xz_u32_le(data: Vec(int), off: int) -> int =
+    xz_get(data, off, 0) + xz_get(data, off + 1, 0) * 256
+        + xz_get(data, off + 2, 0) * 65536 + xz_get(data, off + 3, 0) * 16777216;
+
+local xz_push_u32(out: Vec(int), v: int) -> Vec(int) =
+    out.push(bitAnd(v, 255)).push(bitAnd(v div 256, 255))
+        .push(bitAnd(v div 65536, 255)).push(bitAnd(v div 16777216, 255));
+
+local xz_slice(data: Vec(int), start: int, len: int) -> Vec(int) =
+    loop i { while i < len; initial o: Vec(int) = []; o' = o.push(xz_get(data, start + i, 0)); }.o;
+
+local xz_pow128(k: int) -> int = loop i { while i < k; initial p = 1; p' = p * 128; }.p;
+
+local xz_crc32(data: Vec(int)) -> int = {
+    local tbl = loop i {
+        while i < 256;
+        initial t: Vec(int) = [];
+        local c = loop j {
+            while j < 8;
+            initial v = i;
+            v' = if bitAnd(v, 1) != 0 { bitXor(3988292384, v div 2) } else { v div 2 };
+        }.v;
+        t' = t.push(c);
+    }.t;
+    local raw = loop i {
+        while i < data.len;
+        initial crc = 4294967295;
+        local idx = bitAnd(bitXor(crc, xz_get(data, i, 0)), 255);
+        crc' = bitXor(xz_get(tbl, idx, 0), crc div 256);
+    }.crc;
+    bitXor(raw, 4294967295)
+};
+
+local xz_crc64(data: Vec(int)) -> ArcXzCrc64 = {
+    local tbl = loop i {
+        while i < 256;
+        initial tlo: Vec(int) = []; initial thi: Vec(int) = [];
+        local c = loop j {
+            while j < 8;
+            initial lo = i; initial hi = 0;
+            local odd = bitAnd(lo, 1) != 0;
+            local nlo = (lo div 2) + bitAnd(hi, 1) * 2147483648;
+            local nhi = hi div 2;
+            lo' = if odd { bitXor(nlo, 3615952706) } else { nlo };
+            hi' = if odd { bitXor(nhi, 3379320725) } else { nhi };
+        };
+        tlo' = tlo.push(c.lo); thi' = thi.push(c.hi);
+    };
+    local fin = loop i {
+        while i < data.len;
+        initial lo = 4294967295; initial hi = 4294967295;
+        local idx = bitAnd(bitXor(lo, xz_get(data, i, 0)), 255);
+        local slo = (lo div 256) + bitAnd(hi, 255) * 16777216;
+        local shi = hi div 256;
+        lo' = bitXor(xz_get(tbl.tlo, idx, 0), slo);
+        hi' = bitXor(xz_get(tbl.thi, idx, 0), shi);
+    };
+    ArcXzCrc64(lo: bitXor(fin.lo, 4294967295), hi: bitXor(fin.hi, 4294967295))
+};
+
+arc_xz_decode_vli(data: Vec(int), pos: int, end_pos: int) -> ArcXzVli = {
+    local lp = loop k {
+        while k < 9;
+        initial p = pos; initial acc = 0; initial done = false; initial err = 0;
+        if done || err != 0 { p' = p; acc' = acc; done' = done; err' = err; }
+        else if p >= end_pos { p' = p; acc' = acc; done' = true; err' = arc_xz_err_truncated(); }
+        else {
+            local b = xz_get(data, p, 0);
+            local na = acc + bitAnd(b, 127) * xz_pow128(k);
+            p' = p + 1; acc' = na; done' = bitAnd(b, 128) == 0; err' = 0;
+        }
+    };
+    local ferr = if lp.err != 0 { lp.err } else if !lp.done { arc_xz_err_corrupt() } else { 0 };
+    ArcXzVli(err: ferr, val: lp.acc, next: lp.p)
+};
+
+arc_xz_encode_vli(val: int, out0: Vec(int)) -> Vec(int) = {
+    local lp = loop {
+        initial v = val; initial o = out0;
+        while v >= 128;
+        o' = o.push(bitAnd(v, 127) + 128);
+        v' = v div 128;
+    };
+    lp.o.push(lp.v)
+};
+
+local xz_check_zero_pad(data: Vec(int), start: int, len: int) -> int =
+    if start + len > data.len { arc_xz_err_truncated() }
+    else {
+        local ok = loop i { while i < len; initial z = true; z' = z && xz_get(data, start + i, 1) == 0; }.z;
+        if ok { 0 } else { arc_xz_err_corrupt() }
+    };
+
+local xz_rotr32(x: int, p: int, q: int) -> int =
+    ((x div p) else #divByZero -> 0) + bitAnd(x, p - 1) * q;
+
+local xz_u32_be(d: Vec(int), off: int) -> int =
+    xz_get(d, off, 0) * 16777216 + xz_get(d, off + 1, 0) * 65536
+        + xz_get(d, off + 2, 0) * 256 + xz_get(d, off + 3, 0);
+
+local xz_sha256_k() -> Vec(int) = [
+    1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+    3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+    3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+    2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+    666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+    2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+    430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+    1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298,
+];
+
+local xz_sha256_compress(st: Vec(int), blk: Vec(int), off: int, ks: Vec(int)) -> Vec(int) = {
+    local w0 = loop i {
+        while i < 16;
+        initial w: Vec(int) = [];
+        w' = w.push(xz_u32_be(blk, off + i * 4));
+    }.w;
+    local w = loop i {
+        while i < 48;
+        initial cur = w0;
+        local ix = i + 16;
+        local a15 = xz_get(cur, ix - 15, 0);
+        local a2 = xz_get(cur, ix - 2, 0);
+        local s0 = bitXor(bitXor(xz_rotr32(a15, 128, 33554432), xz_rotr32(a15, 262144, 16384)), a15 div 8);
+        local s1 = bitXor(bitXor(xz_rotr32(a2, 131072, 32768), xz_rotr32(a2, 524288, 8192)), a2 div 1024);
+        cur' = cur.push(bitAnd(xz_get(cur, ix - 16, 0) + s0 + xz_get(cur, ix - 7, 0) + s1, 4294967295));
+    }.cur;
+    local r = loop i {
+        while i < 64;
+        initial a = xz_get(st, 0, 0); initial b = xz_get(st, 1, 0);
+        initial c = xz_get(st, 2, 0); initial d = xz_get(st, 3, 0);
+        initial e = xz_get(st, 4, 0); initial f = xz_get(st, 5, 0);
+        initial g = xz_get(st, 6, 0); initial h = xz_get(st, 7, 0);
+        local s1 = bitXor(bitXor(xz_rotr32(e, 64, 67108864), xz_rotr32(e, 2048, 2097152)), xz_rotr32(e, 33554432, 128));
+        local ch = bitXor(bitAnd(e, f), bitAnd(bitXor(e, 4294967295), g));
+        local t1 = bitAnd(h + s1 + ch + xz_get(ks, i, 0) + xz_get(w, i, 0), 4294967295);
+        local s0 = bitXor(bitXor(xz_rotr32(a, 4, 1073741824), xz_rotr32(a, 8192, 524288)), xz_rotr32(a, 4194304, 1024));
+        local maj = bitXor(bitXor(bitAnd(a, b), bitAnd(a, c)), bitAnd(b, c));
+        local t2 = bitAnd(s0 + maj, 4294967295);
+        h' = g; g' = f; f' = e; e' = bitAnd(d + t1, 4294967295);
+        d' = c; c' = b; b' = a; a' = bitAnd(t1 + t2, 4294967295);
+    };
+    [
+        bitAnd(xz_get(st, 0, 0) + r.a, 4294967295), bitAnd(xz_get(st, 1, 0) + r.b, 4294967295),
+        bitAnd(xz_get(st, 2, 0) + r.c, 4294967295), bitAnd(xz_get(st, 3, 0) + r.d, 4294967295),
+        bitAnd(xz_get(st, 4, 0) + r.e, 4294967295), bitAnd(xz_get(st, 5, 0) + r.f, 4294967295),
+        bitAnd(xz_get(st, 6, 0) + r.g, 4294967295), bitAnd(xz_get(st, 7, 0) + r.h, 4294967295),
+    ]
+};
+
+arc_xz_sha256(data: Vec(int)) -> Vec(int) = {
+    local ks = xz_sha256_k();
+    local st0 = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225];
+    local nblk = data.len div 64;
+    local st1 = loop b {
+        while b < nblk;
+        initial s = st0;
+        s' = xz_sha256_compress(s, data, b * 64, ks);
+    }.s;
+    local rem_s = nblk * 64;
+    local rem_l = data.len - rem_s;
+    local tlen = if rem_l >= 56 { 128 } else { 64 };
+    local bits = data.len * 8;
+    local tail = loop i {
+        while i < tlen;
+        initial o: Vec(int) = [];
+        local v = if i < rem_l { xz_get(data, rem_s + i, 0) }
+            else if i == rem_l { 128 }
+            else if i >= tlen - 8 {
+                local sh = tlen - 1 - i;
+                local dv = loop k { while k < sh; initial p = 1; p' = p * 256; }.p;
+                bitAnd((bits div dv) else #divByZero -> 0, 255)
+            } else { 0 };
+        o' = o.push(v);
+    }.o;
+    local st2 = xz_sha256_compress(st1, tail, 0, ks);
+    local stf = if tlen == 128 { xz_sha256_compress(st2, tail, 64, ks) } else { st2 };
+    loop i {
+        while i < 8;
+        initial o: Vec(int) = [];
+        local w = xz_get(stf, i, 0);
+        o' = o.push(bitAnd(w div 16777216, 255)).push(bitAnd(w div 65536, 255))
+            .push(bitAnd(w div 256, 255)).push(bitAnd(w, 255));
+    }.o
+};
+
+arc_xz_check_size(chk_type: int) -> int =
+    if chk_type == 0 { 0 } else if chk_type == 1 { 4 } else if chk_type == 4 { 8 }
+    else if chk_type == 10 { 32 } else { -1 };
+
+arc_xz_verify_check(chk_type: int, payload: Vec(int), data: Vec(int), c_start: int) -> int = {
+    local csz = arc_xz_check_size(chk_type);
+    if csz < 0 { arc_xz_err_unsupported() }
+    else if c_start < 0 || c_start > data.len || csz > data.len - c_start { arc_xz_err_truncated() }
+    else if chk_type == 0 { 0 }
+    else if chk_type == 1 {
+        if xz_crc32(payload) == xz_u32_le(data, c_start) { 0 } else { arc_xz_err_checksum() }
+    } else if chk_type == 4 {
+        local c64 = xz_crc64(payload);
+        if c64.lo == xz_u32_le(data, c_start) && c64.hi == xz_u32_le(data, c_start + 4) { 0 }
+        else { arc_xz_err_checksum() }
+    } else {
+        local h = arc_xz_sha256(payload);
+        local eq = loop i { while i < 32; initial ok = true; ok' = ok && xz_get(h, i, -1) == xz_get(data, c_start + i, -2); }.ok;
+        if eq { 0 } else { arc_xz_err_checksum() }
+    }
+};
+
+arc_xz_parse_block_hdr(data: Vec(int), start: int) -> ArcXzBlkHdr = {
+    local hsz = (xz_get(data, start, 0) + 1) * 4;
+    if start + hsz > data.len || hsz < 8 {
+        ArcXzBlkHdr(err: arc_xz_err_truncated(), hdr_size: 0, has_comp: false, dec_comp: 0, has_uncomp: false, dec_uncomp: 0)
+    } else if xz_crc32(xz_slice(data, start, hsz - 4)) != xz_u32_le(data, start + hsz - 4) {
+        ArcXzBlkHdr(err: arc_xz_err_checksum(), hdr_size: 0, has_comp: false, dec_comp: 0, has_uncomp: false, dec_uncomp: 0)
+    } else {
+        local flg = xz_get(data, start + 1, 0);
+        local n_filt = bitAnd(flg, 3) + 1;
+        local hdr_lim = start + hsz - 4;
+        if bitAnd(flg, 60) != 0 {
+            ArcXzBlkHdr(err: arc_xz_err_corrupt(), hdr_size: 0, has_comp: false, dec_comp: 0, has_uncomp: false, dec_uncomp: 0)
+        } else if n_filt != 1 {
+            ArcXzBlkHdr(err: arc_xz_err_unsupported(), hdr_size: 0, has_comp: false, dec_comp: 0, has_uncomp: false, dec_uncomp: 0)
+        } else {
+            local has_c = bitAnd(flg, 64) != 0;
+            local has_u = bitAnd(flg, 128) != 0;
+            local vc = if has_c { arc_xz_decode_vli(data, start + 2, hdr_lim) } else { ArcXzVli(err: 0, val: 0, next: start + 2) };
+            local vu = if vc.err == 0 && has_u { arc_xz_decode_vli(data, vc.next, hdr_lim) } else { ArcXzVli(err: vc.err, val: 0, next: vc.next) };
+            local vf = if vu.err == 0 { arc_xz_decode_vli(data, vu.next, hdr_lim) } else { ArcXzVli(err: vu.err, val: 0, next: vu.next) };
+            local vp = if vf.err == 0 { arc_xz_decode_vli(data, vf.next, hdr_lim) } else { ArcXzVli(err: vf.err, val: 0, next: vf.next) };
+            if vp.err != 0 {
+                ArcXzBlkHdr(err: vp.err, hdr_size: 0, has_comp: false, dec_comp: 0, has_uncomp: false, dec_uncomp: 0)
+            } else if vf.val != 33 || vp.val != 1 || vp.next + 1 > hdr_lim {
+                ArcXzBlkHdr(err: arc_xz_err_unsupported(), hdr_size: 0, has_comp: false, dec_comp: 0, has_uncomp: false, dec_uncomp: 0)
+            } else if xz_get(data, vp.next, 99) > 40 {
+                ArcXzBlkHdr(err: arc_xz_err_corrupt(), hdr_size: 0, has_comp: false, dec_comp: 0, has_uncomp: false, dec_uncomp: 0)
+            } else {
+                local pe = xz_check_zero_pad(data, vp.next + 1, hdr_lim - (vp.next + 1));
+                ArcXzBlkHdr(err: pe, hdr_size: hsz, has_comp: has_c, dec_comp: vc.val, has_uncomp: has_u, dec_uncomp: vu.val)
+            }
+        }
+    }
+};
+
+arc_xz_verify_index_footer(data: Vec(int), idx_start: int, f0: int, f1: int, rec_unpad: Vec(int), rec_uncomp: Vec(int)) -> (int, int) = {
+    local rcnt = arc_xz_decode_vli(data, idx_start + 1, data.len);
+    if rcnt.err != 0 { (rcnt.err, idx_start) }
+    else if rcnt.val != rec_unpad.len { (arc_xz_err_corrupt(), idx_start) }
+    else {
+        local lp = loop i {
+            while i < rec_unpad.len;
+            initial p = rcnt.next; initial err = 0;
+            local v1 = if err == 0 { arc_xz_decode_vli(data, p, data.len) } else { ArcXzVli(err: err, val: 0, next: p) };
+            local v2 = if v1.err == 0 { arc_xz_decode_vli(data, v1.next, data.len) } else { ArcXzVli(err: v1.err, val: 0, next: v1.next) };
+            local bad = v2.err == 0 && (v1.val != xz_get(rec_unpad, i, -1) || v2.val != xz_get(rec_uncomp, i, -1));
+            p' = v2.next; err' = if v2.err != 0 { v2.err } else if bad { arc_xz_err_corrupt() } else { 0 };
+        };
+        if lp.err != 0 { (lp.err, lp.p) }
+        else {
+            local pad = bitAnd(4 - bitAnd(lp.p - idx_start, 3), 3);
+            local pe = xz_check_zero_pad(data, lp.p, pad);
+            local crc_p = lp.p + pad;
+            local ft_p = crc_p + 4;
+            if pe != 0 { (pe, crc_p) }
+            else if ft_p + 12 > data.len { (arc_xz_err_truncated(), ft_p) }
+            else if xz_crc32(xz_slice(data, idx_start, crc_p - idx_start)) != xz_u32_le(data, crc_p) { (arc_xz_err_checksum(), crc_p) }
+            else if xz_get(data, ft_p + 10, 0) != 89 || xz_get(data, ft_p + 11, 0) != 90 { (arc_xz_err_corrupt(), ft_p) }
+            else if xz_crc32(xz_slice(data, ft_p + 4, 6)) != xz_u32_le(data, ft_p) { (arc_xz_err_checksum(), ft_p) }
+            else {
+                local bsz = (xz_u32_le(data, ft_p + 4) + 1) * 4;
+                if bsz != ft_p - idx_start || xz_get(data, ft_p + 8, -1) != f0 || xz_get(data, ft_p + 9, -1) != f1 {
+                    (arc_xz_err_corrupt(), ft_p)
+                } else { (0, ft_p + 12) }
+            }
+        }
+    }
+};
+
+// Standalone uncompressed-LZMA2 `.xz` decoder (full range-coded `.xz` composes with `lzma2.zed`).
+local xz_decode_uncomp_lzma2(data: Vec(int), start: int, max_out: int) -> (int, int, Vec(int)) = {
+    local empty: Vec(int) = [];
+    local lp = loop {
+        initial p = start; initial need_r = true; initial o = empty; initial done = false; initial err = 0;
+        while !done && err == 0;
+        if p >= data.len { p' = p; need_r' = need_r; o' = o; done' = true; err' = arc_xz_err_truncated(); }
+        else {
+            local c = xz_get(data, p, 0);
+            if c == 0 { p' = p + 1; need_r' = need_r; o' = o; done' = true; err' = 0; }
+            else if (c == 1 || c == 2) && !(c == 2 && need_r) && p + 3 <= data.len {
+                local ulen = xz_get(data, p + 1, 0) * 256 + xz_get(data, p + 2, 0) + 1;
+                local uend = p + 3 + ulen;
+                local ce = if uend > data.len { arc_xz_err_truncated() } else if o.len + ulen > max_out { arc_xz_err_output_limit() } else { 0 };
+                p' = uend; need_r' = false;
+                o' = if ce == 0 { loop k { while k < ulen; initial d = o; d' = d.push(xz_get(data, p + 3 + k, 0)); }.d } else { o };
+                done' = ce != 0; err' = ce;
+            } else { p' = p + 1; need_r' = need_r; o' = o; done' = true; err' = arc_xz_err_unsupported(); }
+        }
+    };
+    (lp.err, lp.p - start, lp.o)
+};
+
+arc_xz_encode(raw: Vec(int)) -> Vec(int) = {
+    local flags = [0, 4];
+    local out0 = xz_push_u32([253, 55, 122, 88, 90, 0, 0, 4], xz_crc32(flags));
+    local body_st = if raw.len == 0 {
+        (out0, [], [])
+    } else {
+        local lz = loop {
+            initial off = 0; initial o: Vec(int) = []; initial first = true;
+            while off < raw.len;
+            local end = if off + 65536 < raw.len { off + 65536 } else { raw.len };
+            local clen = end - off;
+            local c1 = o.push(if first { 1 } else { 2 }).push((clen - 1) div 256).push(bitAnd(clen - 1, 255));
+            o' = loop k { while k < clen; initial d = c1; d' = d.push(xz_get(raw, off + k, 0)); }.d;
+            off' = end; first' = false;
+        }.o.push(0);
+        local bh0 = [2, 0, 33, 1, 22, 0, 0, 0];
+        local bh = xz_push_u32(bh0, xz_crc32(bh0));
+        local o1 = loop i { while i < bh.len; initial o = out0; o' = o.push(xz_get(bh, i, 0)); }.o;
+        local o2 = loop i { while i < lz.len; initial o = o1; o' = o.push(xz_get(lz, i, 0)); }.o;
+        local pad = bitAnd(4 - bitAnd(lz.len, 3), 3);
+        local o3 = loop i { while i < pad; initial o = o2; o' = o.push(0); }.o;
+        local c64 = xz_crc64(raw);
+        local o4 = xz_push_u32(xz_push_u32(o3, c64.lo), c64.hi);
+        (o4, [12 + lz.len + 8], [raw.len])
+    };
+    local idx_s = body_st[0].len;
+    local ix0 = arc_xz_encode_vli(body_st[1].len, body_st[0].push(0));
+    local ix1 = loop i {
+        while i < body_st[1].len;
+        initial o = ix0;
+        o' = arc_xz_encode_vli(xz_get(body_st[2], i, 0), arc_xz_encode_vli(xz_get(body_st[1], i, 0), o));
+    }.o;
+    local ipad = bitAnd(4 - bitAnd(ix1.len - idx_s, 3), 3);
+    local ix2 = loop i { while i < ipad; initial o = ix1; o' = o.push(0); }.o;
+    local ix3 = xz_push_u32(ix2, xz_crc32(xz_slice(ix2, idx_s, ix2.len - idx_s)));
+    local back = ((ix3.len - idx_s) div 4) - 1;
+    local fbody = xz_push_u32([], back).push(0).push(4);
+    local fin = xz_push_u32(ix3, xz_crc32(fbody));
+    (loop i { while i < fbody.len; initial o = fin; o' = o.push(xz_get(fbody, i, 0)); }.o).push(89).push(90)
+};
+
+arc_xz_self_check() -> int = {
+    local msg = [120, 122, 32, 118, 49, 46, 48, 46, 52, 32, 99, 114, 99, 54, 52];
+    local enc = arc_xz_encode(msg);
+    local hdr = arc_xz_parse_block_hdr(enc, 12);
+    local dec = xz_decode_uncomp_lzma2(enc, 12 + hdr.hdr_size, 4096);
+    local pad = bitAnd(4 - bitAnd(dec[1], 3), 3);
+    local cs = 12 + hdr.hdr_size + dec[1] + pad;
+    local chk = arc_xz_verify_check(4, dec[2], enc, cs);
+    local idx = arc_xz_verify_index_footer(enc, cs + 8, 0, 4, [hdr.hdr_size + dec[1] + 8], [dec[2].len]);
+    local sha = arc_xz_sha256([97, 98, 99]);
+    local sha_ok = sha.len == 32 && xz_get(sha, 0, 0) == 186 && xz_get(sha, 1, 0) == 120 && xz_get(sha, 31, 0) == 173;
+    if hdr.err == 0 && dec[0] == 0 && dec[2].len == msg.len && chk == 0 && idx[0] == 0 && idx[1] == enc.len && sha_ok { 42 } else { 0 }
+};

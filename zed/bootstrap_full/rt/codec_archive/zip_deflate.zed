@@ -1,0 +1,73 @@
+// Self-hosted pure-Zed composed PKZIP Stored + RFC 1951 DEFLATE decoder,
+// composing `codec_archive/zip.zed` with `codec_archive/crc_deflate.zed`,
+// matching `crates/zed-rt/src/codec_archive/zip.rs`.
+
+local zd_get(v: Vec(int), i: int, fb: int) -> int =
+    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+
+local zd_slice(v: Vec(int), s: int, e: int) -> Vec(int) =
+    loop i { while i < e - s; initial o: Vec(int) = []; o' = o.push(zd_get(v, s + i, 0)); }.o;
+
+local zd_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int =
+    if out_len < 0 || out_len > max_out { arc_zip_err_output_limit() }
+    else if max_ratio > 0 && out_len > 16384 {
+        local d = if in_len > 0 { in_len } else { 1 };
+        local cap_d = 9223372036854775807 div max_ratio;
+        if d <= cap_d && out_len > d * max_ratio { arc_zip_err_ratio() } else { 0 }
+    } else { 0 };
+
+// Decodes both Stored (method 0) and DEFLATE (method 8) ZIP entries with
+// fail-closed CRC-32, exact size match, and cumulative anti-zip-bomb limits.
+arc_zip_decode(data: Vec(int), max_out: int, max_entries: int, max_ratio: int) -> ArcZipRes = {
+    local empty: Vec(ArcZipEntry) = [];
+    local empty_b: Vec(int) = [];
+    local p = arc_zip_parse_entries(data, max_out, max_entries, max_ratio);
+    if p.err != 0 {
+        ArcZipRes(err: p.err, entries: empty)
+    } else {
+        local empty_m = ArcZipMeta(path: empty_b, kind: 0, method: 0, crc32: 0, data_start: 0, comp_size: 0, uncomp_size: 0);
+        local lp = loop i {
+            while i < p.entries.len;
+            initial out = empty; initial tot = 0; initial err = 0;
+            if err != 0 {
+                out' = out; tot' = tot; err' = err;
+            } else {
+                local m = p.entries[i] else #outOfBounds -> empty_m;
+                if m.kind == 1 {
+                    out' = out.push(ArcZipEntry(path: m.path, kind: 1, data: empty_b)); tot' = tot; err' = 0;
+                } else {
+                    local rem = max_out - tot;
+                    local lim = if rem < m.uncomp_size { rem } else { m.uncomp_size };
+                    local dec = if m.method == 0 {
+                        if m.comp_size != m.uncomp_size { (arc_zip_err_corrupt(), empty_b) }
+                        else { (0, zd_slice(data, m.data_start, m.data_start + m.comp_size)) }
+                    } else if m.method == 8 {
+                        local inf = arc_cd_inflate_slice(data, m.data_start, m.data_start + m.comp_size, lim, max_ratio);
+                        (inf.err, inf.out)
+                    } else { (arc_zip_err_unsupported(), empty_b) };
+                    if dec[0] != 0 {
+                        out' = out; tot' = tot; err' = dec[0];
+                    } else if dec[1].len != m.uncomp_size {
+                        out' = out; tot' = tot; err' = arc_zip_err_corrupt();
+                    } else if arc_cd_crc32_ieee(dec[1]) != m.crc32 {
+                        out' = out; tot' = tot; err' = arc_zip_err_checksum();
+                    } else {
+                        local nt = tot + dec[1].len;
+                        local re = zd_check_out(data.len, nt, max_out, max_ratio);
+                        out' = if re == 0 { out.push(ArcZipEntry(path: m.path, kind: 0, data: dec[1])) } else { out };
+                        tot' = nt; err' = re;
+                    }
+                }
+            }
+        };
+        ArcZipRes(err: lp.err, entries: if lp.err == 0 { lp.out } else { empty })
+    }
+};
+
+arc_zip_deflate_self_check() -> int = {
+    local p = [100, 47, 102, 46, 116, 120, 116];
+    local defl = [1, 9, 0, 246, 255, 49, 50, 51, 52, 53, 54, 55, 56, 57];
+    local enc = arc_zip_encode_with_payloads([p], [0], [8], [9], [3421780262], [defl]);
+    local dec = arc_zip_decode(enc[1], 65536, 16, 100);
+    if enc[0] == 0 && dec.err == 0 && dec.entries.len == 1 { 42 } else { 0 }
+};

@@ -26,6 +26,8 @@ pub(super) enum TaintNodeKey {
     Def(DefId),
     Lambda(ExprId),
     TopDecl(DeclId),
+    ParamDefault(ExprId),
+    StructFieldDefault(SymId, SymId),
 }
 
 pub(super) struct CallableMeta {
@@ -49,6 +51,8 @@ pub(super) struct ParamTaintInfo {
     pub(super) name: SymId,
     pub(super) def_id: Option<DefId>,
     pub(super) declared_taint: Option<TaintSet>,
+    pub(super) default_expr: Option<ExprId>,
+    pub(super) default_nid: Option<u32>,
     pub(super) span: Span,
 }
 
@@ -330,7 +334,7 @@ impl<'a> TaintBuilder<'a> {
         let mut locals = FastHashMap::default();
         let lam_eid = match self.nodes[nid].key {
             TaintNodeKey::Lambda(e) => Some(e),
-            TaintNodeKey::Def(_) | TaintNodeKey::TopDecl(_) => None,
+            _ => None,
         };
         let params: Vec<ParamTaintInfo> = self.nodes[nid].params.clone();
         for (idx, p) in params.iter().enumerate() {
@@ -364,7 +368,7 @@ impl<'a> TaintBuilder<'a> {
         violations: &mut Vec<TaintViolation>,
     ) {
         for nid in 0..self.nodes.len() {
-            if let TaintNodeKey::Lambda(e) = self.nodes[nid].key
+            if let TaintNodeKey::Lambda(e) | TaintNodeKey::ParamDefault(e) = self.nodes[nid].key
                 && self.effects.is_branch_dead(e)
             {
                 continue;
@@ -402,6 +406,13 @@ impl<'a> TaintBuilder<'a> {
             }
             self.cur_eval_nid = prev_nid;
             let meta = &self.nodes[nid];
+            if matches!(
+                meta.key,
+                TaintNodeKey::ParamDefault(_) | TaintNodeKey::StructFieldDefault(_, _)
+            ) {
+                self.check_default_declared_bound(nid, body_val, violations);
+                continue;
+            }
             if let Some(b) = body
                 && !meta.is_sanitizer
                 && let Some(max_ret) = meta.declared_ret_taint
@@ -441,7 +452,9 @@ impl<'a> TaintBuilder<'a> {
                 TaintNodeKey::Lambda(e) => {
                     let _ = lambda_summaries.insert(e.0, sum);
                 }
-                TaintNodeKey::TopDecl(_) => {}
+                TaintNodeKey::TopDecl(_)
+                | TaintNodeKey::ParamDefault(_)
+                | TaintNodeKey::StructFieldDefault(_, _) => {}
             }
         }
         for (&def_id, &tv) in &self.def_var_taint {

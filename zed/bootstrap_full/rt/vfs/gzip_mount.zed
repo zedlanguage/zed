@@ -1,0 +1,34 @@
+// Self-hosted pure-Zed composed VFS `.tar.gz` opener, composing
+// `codec_archive/crc_deflate.zed`, `vfs/slice.zed`, and `vfs.zed`,
+// matching `crates/zed-rt/src/vfs/gzip_view.rs`.
+
+// Opens `target` inside a gzip-wrapped `.tar.gz` `VfsSlice` under inflation limits.
+vfs_open_tar_gz_entry(
+    root: VfsSlice, target: Vec(int), max_out: int, max_entries: int, max_ratio: int,
+) -> (int, VfsSlice) =
+    if root.closed {
+        (vfs_err_closed(), root)
+    } else if vfs_detect_slice_format(root) != vfs_fmt_gzip() {
+        (vfs_err_unsupported(), root)
+    } else {
+        local rd = vfs_slice_read_exact(root, 0, root.len);
+        if rd[0] != 0 {
+            (rd[0], root)
+        } else {
+            local gz = arc_cd_gzip_decode(rd[1], max_out, max_ratio);
+            if gz.err != 0 {
+                (vfs_err_corrupt(), root)
+            } else {
+                local tar_slice = vfs_slice_from_bytes(gz.out, root.backing_id * 31 + 7);
+                vfs_tar_open_entry(tar_slice, target, max_entries)
+            }
+        }
+    };
+
+vfs_gzip_mount_self_check() -> int = {
+    local bad = vfs_slice_from_bytes([1, 2, 3, 4], 5);
+    local r_bad = vfs_open_tar_gz_entry(bad, [97], 65536, 16, 100);
+    local gz_empty = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 1, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0];
+    local r_nf = vfs_open_tar_gz_entry(vfs_slice_from_bytes(gz_empty, 6), [97], 65536, 16, 100);
+    if r_bad[0] == vfs_err_unsupported() && r_nf[0] == vfs_err_not_found() { 42 } else { 0 }
+};

@@ -1,0 +1,205 @@
+// Self-hosted pure-Zed container-agnostic Perceus VFS Stored ZIP view &
+// nested `!/` chain resolver (composing with `vfs/slice.zed` & `vfs/tar_view.zed`),
+// matching `crates/zed-rt/src/vfs/{container,zip_parse,zip_view}.rs`.
+
+local vf_get(v: Vec(int), i: int, fb: int) -> int =
+    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+
+local vf_slice_vec(v: Vec(int), s: int, e: int) -> Vec(int) =
+    loop i { while i < e - s; initial o: Vec(int) = []; o' = o.push(vf_get(v, s + i, 0)); }.o;
+
+local vf_vec_eq(a: Vec(int), b: Vec(int)) -> bool =
+    if a.len != b.len { false } else {
+        loop i { while i < a.len; initial eq = true; eq' = eq && vf_get(a, i, -1) == vf_get(b, i, -2); }.eq
+    };
+
+local vf_u16(s: VfsSlice, rel: int) -> int =
+    vf_get(s.data, s.offset + rel, 0) + vf_get(s.data, s.offset + rel + 1, 0) * 256;
+
+local vf_u32(s: VfsSlice, rel: int) -> int =
+    vf_get(s.data, s.offset + rel, 0) + vf_get(s.data, s.offset + rel + 1, 0) * 256
+    + vf_get(s.data, s.offset + rel + 2, 0) * 65536 + vf_get(s.data, s.offset + rel + 3, 0) * 16777216;
+
+local vf_u64_safe(s: VfsSlice, rel: int) -> (bool, int) = {
+    local b7 = vf_get(s.data, s.offset + rel + 7, 128);
+    if b7 >= 128 { (false, 0) } else {
+        local lo = vf_u32(s, rel);
+        local hi = vf_get(s.data, s.offset + rel + 4, 0) + vf_get(s.data, s.offset + rel + 5, 0) * 256
+            + vf_get(s.data, s.offset + rel + 6, 0) * 65536 + b7 * 16777216;
+        (true, hi * 4294967296 + lo)
+    }
+};
+
+// --- 1. Zero-Copy Stored ZIP Container View Directly Over `VfsSlice` ---
+
+local vf_zip_z64_extra(s: VfsSlice, ex_s: int, ex_e: int, u0: int, c0: int, o0: int) -> (int, int, int, int) = {
+    local lp = loop {
+        initial p = ex_s; initial nu = u0 == 4294967295; initial nc = c0 == 4294967295; initial no = o0 == 4294967295;
+        initial u = u0; initial c = c0; initial o = o0; initial done = false; initial err = 0;
+        while p + 4 <= ex_e && !done && err == 0;
+        local tag = vf_u16(s, p); local sz = vf_u16(s, p + 2);
+        local bs = p + 4; local be = bs + sz;
+        if be > ex_e { p' = ex_e; nu' = nu; nc' = nc; no' = no; u' = u; c' = c; o' = o; done' = true; err' = vfs_err_truncated(); }
+        else if tag == 1 {
+            local ru = if nu && bs + 8 <= be { vf_u64_safe(s, bs) } else { (true, u) };
+            local p1 = if nu && bs + 8 <= be { bs + 8 } else { bs };
+            local rc = if nc && p1 + 8 <= be { vf_u64_safe(s, p1) } else { (true, c) };
+            local p2 = if nc && p1 + 8 <= be { p1 + 8 } else { p1 };
+            local ro = if no && p2 + 8 <= be { vf_u64_safe(s, p2) } else { (true, o) };
+            local ok = ru[0] && rc[0] && ro[0];
+            p' = be; nu' = nu && bs + 8 > be; nc' = nc && p1 + 8 > be; no' = no && p2 + 8 > be;
+            u' = ru[1]; c' = rc[1]; o' = ro[1]; done' = true; err' = if ok { 0 } else { vfs_err_corrupt() };
+        } else {
+            p' = be; nu' = nu; nc' = nc; no' = no; u' = u; c' = c; o' = o; done' = false; err' = 0;
+        }
+    };
+    local fe = if lp.err != 0 { lp.err } else if lp.nu || lp.nc || lp.no { vfs_err_corrupt() } else { 0 };
+    (fe, lp.u, lp.c, lp.o)
+};
+
+local vf_zip_locate_eocd(s: VfsSlice) -> (int, int, int, int, int) =
+    if s.len < 22 { (vfs_err_truncated(), 0, 0, 0, 0) }
+    else {
+        local min_s = if s.len > 65557 { s.len - 65557 } else { 0 };
+        local eocd = loop {
+            initial p = s.len - 22; initial found = -1;
+            while p >= min_s && found < 0;
+            found' = if vf_u32(s, p) == 101010256 && p + 22 + vf_u16(s, p + 20) == s.len { p } else { -1 };
+            p' = p - 1;
+        }.found;
+        if eocd < 0 { (vfs_err_corrupt(), 0, 0, 0, 0) }
+        else {
+            local ce0 = vf_u16(s, eocd + 10);
+            local cs0 = vf_u32(s, eocd + 12);
+            local co0 = vf_u32(s, eocd + 16);
+            if eocd >= 20 && vf_u32(s, eocd - 20) == 117853008 {
+                local zoff = vf_u64_safe(s, eocd - 12);
+                if !zoff[0] || zoff[1] < 0 || zoff[1] > s.len || 56 > s.len - zoff[1] || vf_u32(s, zoff[1]) != 101075792 {
+                    (vfs_err_corrupt(), eocd, 0, 0, 0)
+                } else {
+                    local e64 = vf_u64_safe(s, zoff[1] + 32);
+                    local s64 = vf_u64_safe(s, zoff[1] + 40);
+                    local o64 = vf_u64_safe(s, zoff[1] + 48);
+                    if !e64[0] || !s64[0] || !o64[0] { (vfs_err_corrupt(), eocd, 0, 0, 0) }
+                    else { (0, eocd, e64[1], s64[1], o64[1]) }
+                }
+            } else if ce0 == 65535 || cs0 == 4294967295 || co0 == 4294967295 {
+                (vfs_err_corrupt(), eocd, 0, 0, 0)
+            } else {
+                (0, eocd, ce0, cs0, co0)
+            }
+        }
+    };
+
+local vf_zip_open_match(s: VfsSlice, is_dir: bool, gp_cd: int, meth: int, z64: (int, int, int, int)) -> (int, VfsSlice) =
+    if is_dir { (vfs_err_not_a_file(), s) }
+    else if bitAnd(gp_cd, 65) != 0 { (vfs_err_encrypted(), s) }
+    else if meth != 0 { (vfs_err_unsupported(), s) }
+    else {
+        local loff = z64[3];
+        if z64[2] != z64[1] || loff < 0 || loff > s.len || 30 > s.len - loff || vf_u32(s, loff) != 67324752 {
+            (vfs_err_corrupt(), s)
+        } else if bitAnd(vf_u16(s, loff + 6), 65) != 0 {
+            (vfs_err_encrypted(), s)
+        } else {
+            local hdr_ex = 30 + vf_u16(s, loff + 26) + vf_u16(s, loff + 28);
+            if hdr_ex > s.len - loff || z64[1] < 0 || z64[1] > s.len - (loff + hdr_ex) {
+                (vfs_err_corrupt(), s)
+            } else {
+                vfs_slice_subslice(s, loff + hdr_ex, z64[1])
+            }
+        }
+    };
+
+vfs_zip_open_stored_entry(s: VfsSlice, raw_target: Vec(int), max_entries: int) -> (int, VfsSlice) = {
+    local nt = vfs_normalize_entry_path(raw_target);
+    if s.closed { (vfs_err_closed(), s) }
+    else if nt[0] != 0 { (nt[0], s) }
+    else {
+        local eo = vf_zip_locate_eocd(s);
+        if eo[0] != 0 { (eo[0], s) }
+        else if eo[2] < 0 || eo[2] > max_entries { (vfs_err_budget_entries(), s) }
+        else if eo[3] < 0 || eo[4] < 0 || eo[4] > eo[1] || eo[3] > eo[1] - eo[4] { (vfs_err_corrupt(), s) }
+        else {
+            local cd_end = eo[4] + eo[3];
+            local lp = loop i {
+                while i < eo[2];
+                initial pos = eo[4]; initial cnt = 0; initial found = false; initial out_s = s; initial err = 0;
+                if found || err != 0 {
+                    pos' = pos; cnt' = cnt; found' = found; out_s' = out_s; err' = err;
+                } else if pos + 46 > cd_end || vf_u32(s, pos) != 33639248 {
+                    pos' = cd_end; cnt' = cnt; found' = false; out_s' = out_s; err' = vfs_err_corrupt();
+                } else {
+                    local gp_cd = vf_u16(s, pos + 8);
+                    local meth = vf_u16(s, pos + 10);
+                    local nlen = vf_u16(s, pos + 28);
+                    local elen = vf_u16(s, pos + 30);
+                    local clen = vf_u16(s, pos + 32);
+                    local ns = pos + 46; local ne = ns + nlen; local ee = ne + elen; local nxt = ee + clen;
+                    if nxt > cd_end {
+                        pos' = cd_end; cnt' = cnt; found' = false; out_s' = out_s; err' = vfs_err_truncated();
+                    } else {
+                        local z64 = vf_zip_z64_extra(s, ne, ee, vf_u32(s, pos + 24), vf_u32(s, pos + 20), vf_u32(s, pos + 42));
+                        local raw_n = vf_slice_vec(s.data, s.offset + ns, s.offset + ne);
+                        local is_dir = raw_n.len > 0 && vf_get(raw_n, raw_n.len - 1, 0) == 47;
+                        local np = vfs_normalize_path(raw_n);
+                        if z64[0] != 0 || np[0] != 0 {
+                            pos' = nxt; cnt' = cnt; found' = false; out_s' = out_s; err' = if z64[0] != 0 { z64[0] } else { np[0] };
+                        } else if np[1].len == 0 {
+                            pos' = nxt; cnt' = cnt; found' = false; out_s' = out_s; err' = 0;
+                        } else if cnt + 1 > max_entries {
+                            pos' = cd_end; cnt' = cnt; found' = false; out_s' = out_s; err' = vfs_err_budget_entries();
+                        } else if vf_vec_eq(np[1], nt[1]) {
+                            local m = vf_zip_open_match(s, is_dir, gp_cd, meth, z64);
+                            pos' = nxt; cnt' = cnt + 1; found' = m[0] == 0; out_s' = m[1]; err' = m[0];
+                        } else {
+                            pos' = nxt; cnt' = cnt + 1; found' = false; out_s' = out_s; err' = 0;
+                        }
+                    }
+                }
+            };
+            if lp.err != 0 { (lp.err, s) } else if !lp.found { (vfs_err_not_found(), s) } else { (0, lp.out_s) }
+        }
+    }
+};
+
+// --- 2. Iterative Zero-Copy Nested `!/` Chain Resolver ---
+
+vfs_resolve_nested_stored(root: VfsSlice, chain_spec: Vec(int), max_depth: int, max_entries: int) -> VfsMountRes = {
+    local sp = vfs_split_chain(chain_spec);
+    if sp[0] != 0 {
+        VfsMountRes(err: sp[0], slice: root, zero_copy_hops: 0)
+    } else if sp[1].len > max_depth {
+        VfsMountRes(err: vfs_err_budget_depth(), slice: root, zero_copy_hops: 0)
+    } else {
+        local empty_v: Vec(int) = [];
+        local lp = loop i {
+            while i < sp[1].len;
+            initial cur = root; initial hops = 0; initial err = 0;
+            if err != 0 {
+                cur' = cur; hops' = hops; err' = err;
+            } else {
+                local seg = sp[1][i] else #outOfBounds -> empty_v;
+                local fmt = vfs_detect_slice_format(cur);
+                local step = if fmt == vfs_fmt_zip() {
+                    vfs_zip_open_stored_entry(cur, seg, max_entries)
+                } else if fmt == vfs_fmt_tar() {
+                    vfs_tar_open_entry(cur, seg, max_entries)
+                } else {
+                    (vfs_err_unsupported(), cur)
+                };
+                cur' = step[1]; hops' = if step[0] == 0 { hops + 1 } else { hops }; err' = step[0];
+            }
+        };
+        VfsMountRes(err: lp.err, slice: lp.cur, zero_copy_hops: lp.hops)
+    }
+};
+
+vfs_self_check() -> int = {
+    local base = vfs_slice_self_check();
+    local gz_s = vfs_slice_from_bytes([31, 139, 8, 0], 2);
+    local short_tar = loop i { while i < 300; initial o: Vec(int) = []; o' = o.push(if i == 257 { 117 } else if i == 258 { 115 } else if i == 259 { 116 } else if i == 260 { 97 } else if i == 261 { 114 } else { 0 }); }.o;
+    if base == 42 && vfs_detect_slice_format(gz_s) == vfs_fmt_gzip()
+        && vfs_detect_slice_format(vfs_slice_from_bytes(short_tar, 3)) == vfs_fmt_unknown()
+    { 42 } else { 0 }
+};

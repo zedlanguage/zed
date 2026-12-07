@@ -5,12 +5,13 @@
 
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, Decl, DeclId, DisplayExpr, Expr, IndexKey, InitTarget, Pat, PatId, Stmt, StmtId,
+    BindTarget, Decl, DeclId, DisplayExpr, Expr, IndexKey, InitTarget, PatId, Stmt, StmtId,
     StringPart,
 };
 
 use super::call_loc::{Task, UseRole, WalkCtx, push_annot_tasks, push_arg, seed_param_defaults};
 use super::call_loc_hash::effect::classify_local_rhs_callable;
+use super::call_loc_hash::effect_scope::for_each_pat_binder;
 use super::call_loc_hash::{
     expr_is_tainted, has_annot, is_diag_push_target, is_primed_loop_push, peel_annots,
 };
@@ -102,7 +103,6 @@ fn step_expr_ctrl(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, expr: &Expr, rol
             annots,
             expr: inner,
         } => {
-            push_annot_tasks(stack, annots, ctx.interner);
             // `@log` grants `DiagnosticSink` ONLY in discarded statement position
             // or inside an existing diagnostic sink, never in value position.
             let enter_diag =
@@ -120,6 +120,7 @@ fn step_expr_ctrl(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, expr: &Expr, rol
             if set_region {
                 stack.push(Task::SetDiagRegion(true));
             }
+            push_annot_tasks(ctx, stack, annots);
         }
         Expr::Unary { operand, .. }
         | Expr::Field {
@@ -229,7 +230,7 @@ pub(super) fn step_stmt(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: StmtId
         Stmt::Initial { target, value, .. } => {
             let rhs_tainted = expr_is_tainted(ctx.ast, *value, ctx.interner, &ctx.env.tainted);
             let (is_impure, is_unk) =
-                classify_local_rhs_callable(ctx.ast, ctx.interner, &ctx.env, *value);
+                classify_local_rhs_callable(ctx.ast, ctx.interner, &mut ctx.env, *value);
             match target {
                 InitTarget::Typed { name, .. } => {
                     stack.push(Task::BindLocal(*name, rhs_tainted, is_impure, is_unk));
@@ -325,7 +326,7 @@ pub(super) fn step_nested_decl(
 ) {
     let (annots, inner_id) = peel_annots(ctx.ast, id);
     let span = ctx.ast.decl_span(inner_id).unwrap_or_else(Span::synthetic);
-    push_annot_tasks(stack, &annots, ctx.interner);
+    push_annot_tasks(ctx, stack, &annots);
     match ctx.ast.decl(inner_id) {
         Some(Decl::Bind { targets, value, .. }) => {
             bind_targets_and_rhs(ctx, stack, targets, *value);
@@ -431,7 +432,8 @@ fn bind_targets_and_rhs(
     value: zed_syntax::ast::ExprId,
 ) {
     let rhs_tainted = expr_is_tainted(ctx.ast, value, ctx.interner, &ctx.env.tainted);
-    let (is_impure, is_unk) = classify_local_rhs_callable(ctx.ast, ctx.interner, &ctx.env, value);
+    let (is_impure, is_unk) =
+        classify_local_rhs_callable(ctx.ast, ctx.interner, &mut ctx.env, value);
     let is_direct_alias = matches!(ctx.ast.expr(value), Some(Expr::Name(_))) && rhs_tainted;
     for t in targets {
         if let BindTarget::Name(sym) = t {
@@ -447,45 +449,9 @@ fn bind_targets_and_rhs(
 }
 
 pub(super) fn untaint_pattern(ctx: &mut WalkCtx<'_>, root: PatId) {
-    let mut stack = vec![root];
-    while let Some(pid) = stack.pop() {
-        let Some(pat) = ctx.ast.pat(pid) else {
-            continue;
-        };
-        match pat {
-            Pat::Name(sym)
-            | Pat::Is {
-                binder: Some(sym), ..
-            } => ctx.env.set_local_var(*sym, false, false, true),
-            Pat::Tuple(ps) | Pat::Or(ps) => stack.extend(ps.iter().copied()),
-            Pat::Atom {
-                fields, positional, ..
-            } => {
-                stack.extend(positional.iter().copied());
-                for f in fields {
-                    match f.pat {
-                        Some(p) => stack.push(p),
-                        None => ctx.env.set_local_var(f.name, false, false, true),
-                    }
-                }
-            }
-            Pat::Ctor { fields, .. } | Pat::Record(fields) => {
-                for f in fields {
-                    match f.pat {
-                        Some(p) => stack.push(p),
-                        None => ctx.env.set_local_var(f.name, false, false, true),
-                    }
-                }
-            }
-            Pat::List { items, rest } => {
-                stack.extend(items.iter().copied());
-                if let Some(r) = rest {
-                    ctx.env.set_local_var(*r, false, false, true);
-                }
-            }
-            _ => {}
-        }
-    }
+    for_each_pat_binder(ctx.ast, root, |sym| {
+        ctx.env.set_local_var(sym, false, false, true);
+    });
 }
 
 fn push_index_keys(stack: &mut Vec<Task>, keys: &[IndexKey]) {
@@ -494,5 +460,26 @@ fn push_index_keys(stack: &mut Vec<Task>, keys: &[IndexKey]) {
             IndexKey::Bound { iter, .. } => stack.push(Task::Expr(*iter, UseRole::PureValue)),
             IndexKey::Expr { expr, .. } => stack.push(Task::Expr(*expr, UseRole::PureValue)),
         }
+    }
+}
+
+/// Returns `true` when argument `idx` of HOF `hof_name` occupies callback
+/// position (covering both 2-callback `rekey`/`reindex` and tail callbacks).
+pub(super) fn is_hof_cb_arg_pos(
+    interner: &zed_intern::Interner,
+    hof_name: &str,
+    arg: &zed_syntax::ast::CallArg,
+    idx: usize,
+    last_idx: usize,
+) -> bool {
+    let Some(lbl) = arg.label.and_then(|s| interner.resolve(s)) else {
+        return matches!(hof_name, "rekey" | "reindex") || idx == last_idx;
+    };
+    match lbl {
+        "f" | "fn" | "cb" | "callback" | "func" | "pred" | "predicate" | "mapper" | "reducer"
+        | "key" | "val" | "value" | "keyFn" | "valFn" | "by" | "cmp" | "compare" | "op"
+        | "step" | "action" | "handler" => true,
+        "init" | "initial" | "acc" | "seed" | "default" | "start" | "count" | "n" => false,
+        _ => matches!(hof_name, "rekey" | "reindex") || idx == last_idx,
     }
 }

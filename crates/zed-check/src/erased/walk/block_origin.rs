@@ -6,8 +6,11 @@
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_syntax::ast::{
-    AstArena, BindTarget, Decl, DeclId, Expr, ExprId, InitTarget, Stmt, StmtId, Type, TypeId,
+    AstArena, BindTarget, CallArg, Decl, DeclId, Expr, ExprId, InitTarget, RecordField, Stmt,
+    StmtId, Type, TypeId,
 };
+
+use crate::erased::supplied_struct_fields;
 
 use super::origin::{
     CallableOrigin, OriginFrame, nested_decl_origin, push_type_args, type_contains_arrow,
@@ -278,6 +281,85 @@ fn resolve_block_val(
     res
 }
 
+/// Classifies the state/result callable origin of an `Expr::Loop` body by
+/// collecting initializers, bindings, primed pushes, returns, and tail exprs.
+pub(super) fn step_loop_origin(
+    state: &WalkState<'_>,
+    body: ExprId,
+    kids: &mut Vec<ExprId>,
+) -> CallableOrigin {
+    let Some(Expr::Block { stmts, tail }) = state.ast.expr(body) else {
+        kids.push(body);
+        return CallableOrigin::KnownPure;
+    };
+    let mut res = CallableOrigin::KnownPure;
+    for &sid in stmts {
+        match state.ast.stmt(sid) {
+            Some(
+                Stmt::Initial { value, .. } | Stmt::Bind { value, .. } | Stmt::Push { value, .. },
+            ) => kids.push(*value),
+            Some(Stmt::Return(vals)) => kids.extend(vals.iter().copied()),
+            Some(Stmt::Decl(did)) => {
+                let mut cur = *did;
+                while let Some(Decl::Annotated { decl, .. }) = state.ast.decl(cur) {
+                    cur = *decl;
+                }
+                match state.ast.decl(cur) {
+                    Some(Decl::Bind { value, .. } | Decl::Push { value, .. }) => kids.push(*value),
+                    Some(Decl::Function { .. } | Decl::Method { .. }) => {
+                        res = res.join(nested_decl_origin(state, cur));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = tail {
+        kids.push(*t);
+    }
+    res
+}
+
+pub(super) fn has_unsupplied_impure_arrow_default(
+    index: &ErasedIndex,
+    struct_sym: SymId,
+    args: &[CallArg],
+) -> bool {
+    let Some(impure) = index.impure_struct_defaults.get(&struct_sym) else {
+        return false;
+    };
+    let order = index
+        .struct_field_order
+        .get(&struct_sym)
+        .map_or(&[][..], Vec::as_slice);
+    let supplied = supplied_struct_fields(order, args);
+    order.iter().any(|f| {
+        impure.contains(f)
+            && !supplied.contains(f)
+            && index.arrow_fields.contains(&(struct_sym, *f))
+    })
+}
+
+pub(super) fn has_omitted_record_impure_arrow_default(
+    index: &ErasedIndex,
+    struct_sym: SymId,
+    fields: &[RecordField],
+) -> bool {
+    let Some(impure) = index.impure_struct_defaults.get(&struct_sym) else {
+        return false;
+    };
+    let order = index
+        .struct_field_order
+        .get(&struct_sym)
+        .map_or(&[][..], Vec::as_slice);
+    order.iter().any(|f| {
+        impure.contains(f)
+            && !fields.iter().any(|rf| rf.name == *f)
+            && index.arrow_fields.contains(&(struct_sym, *f))
+    })
+}
+
 /// Resolves chained top-level function type aliases and arrow-bearing struct
 /// types in `O(V + E)` via reverse-dependency worklist, regardless of
 /// declaration order, and populates per-field arrow metadata.
@@ -366,4 +448,30 @@ fn collect_type_arrow_deps(ast: &AstArena, root: TypeId, refs: &mut Vec<SymId>) 
         }
     }
     false
+}
+
+pub(super) fn step_branch_origin(expr: &Expr, kids: &mut Vec<ExprId>) -> CallableOrigin {
+    match expr {
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            kids.push(*then_branch);
+            if let Some(el) = else_branch {
+                kids.push(*el);
+            }
+        }
+        Expr::Match { arms, .. } => kids.extend(arms.iter().map(|a| a.body)),
+        Expr::Else { expr: inner, arms } => {
+            kids.push(*inner);
+            kids.extend(arms.iter().map(|a| a.body));
+        }
+        Expr::For { gens, body, .. } => {
+            kids.extend(gens.iter().map(|g| g.iter));
+            kids.push(*body);
+        }
+        _ => {}
+    }
+    CallableOrigin::KnownPure
 }

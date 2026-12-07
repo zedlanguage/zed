@@ -1,0 +1,372 @@
+// Self-hosted Zed0 reproducible release-chain seal & verification manifest (`zed/bootstrap/manifest.zed`):
+// 1. Full 256-bit (4x64-bit limb) digest comparison, non-zero guard, and lowercase hex encoding
+// 2. Monotonic release tag parser & validator (`rust-bootstrap-v<M>.<m>`, `zed0-v<M>.<m>`)
+// 3. Fail-closed Zed0 chain seal verifier (`bm_verify_zed0_seal`) & linear append-only chain audit
+// 4. Pure `O(1)` zero-allocation 256-bit SoA seal index & slot verifier (`bm_o1_verify_seal_slot`)
+// 5. Strict RFC-8259 `zed.bootstrap.zed0.v1` JSON manifest serializer (`bm_render_zed0_manifest_json`)
+
+local bm_g(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
+local bm_gb(s: Bytes, i: int) -> int = s[i] else #outOfBounds -> 0;
+
+// --- 1. Full 256-Bit (4x64-Bit Limb) Digest Primitives ---
+
+struct BmDigest256 {
+    d0: int,
+    d1: int,
+    d2: int,
+    d3: int,
+}
+
+bm_dig_eq(a: BmDigest256, b: BmDigest256) -> bool =
+    a.d0 == b.d0 && a.d1 == b.d1 && a.d2 == b.d2 && a.d3 == b.d3;
+
+bm_dig_nonzero(d: BmDigest256) -> bool =
+    d.d0 != 0 || d.d1 != 0 || d.d2 != 0 || d.d3 != 0;
+
+local bm_hex_nib(n: int) -> Utf8String = match n {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7",
+    8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
+};
+
+local bm_limb_to_hex16(v: int) -> Utf8String = {
+    local sim = loop i {
+        while i < 8;
+        initial out = "";
+        local byte_v = bitAnd(shr(v, i * 8), 255);
+        out' = out ++ bm_hex_nib(bitAnd(shr(byte_v, 4), 15)) ++ bm_hex_nib(bitAnd(byte_v, 15));
+    };
+    sim.out
+};
+
+bm_dig_to_hex(d: BmDigest256) -> Utf8String =
+    bm_limb_to_hex16(d.d0) ++ bm_limb_to_hex16(d.d1)
+        ++ bm_limb_to_hex16(d.d2) ++ bm_limb_to_hex16(d.d3);
+
+// Overflow-free 31-bit deterministic mixer for 256-bit seal composition.
+local bm_mix(a: int, b: int) -> int = {
+    local xa = bitAnd(a, 2147483647);
+    local xb = bitAnd(b, 2147483647);
+    local m0 = bitXor(xa * 131 + xb, shr(xa, 7));
+    local m1 = bitXor(m0, shr(xb, 11));
+    bitAnd(m1, 2147483647) + shl(bitAnd(bitXor(shr(a, 31), shr(b, 17)), 2147483647), 31)
+};
+
+bm_seal_combine(a: BmDigest256, b: BmDigest256) -> BmDigest256 = BmDigest256(
+    d0: bm_mix(a.d0, b.d1),
+    d1: bm_mix(a.d1, b.d2),
+    d2: bm_mix(a.d2, b.d3),
+    d3: bm_mix(a.d3, b.d0),
+);
+
+// --- 2. Release Tag Format & Monotonicity Validator ---
+
+local bm_prefix_eq(s: Bytes, pat: [int]) -> bool =
+    if s.len < pat.len { false }
+    else {
+        local sim = loop i {
+            while i < pat.len;
+            initial ok = true;
+            ok' = ok && bm_gb(s, i) == bm_g(pat, i);
+        };
+        sim.ok
+    };
+
+local bm_parse_ver_tail(s: Bytes, start: int) -> (bool, int, int) =
+    if start >= s.len || s.len - start > 15 { (false, 0, 0) }
+    else {
+        local sim = loop {
+            initial i = start;
+            initial phase = 0;
+            initial maj = 0;
+            initial minv = 0;
+            initial maj_d = 0;
+            initial min_d = 0;
+            initial ok = true;
+            while i < s.len && ok;
+            local b = bm_gb(s, i);
+            local is_dig = b >= 48 && b <= 57;
+            local is_dot = b == 46;
+            ok' = if phase == 0 {
+                (is_dig && maj_d < 5) || (is_dot && maj_d > 0)
+            } else {
+                is_dig && min_d < 5
+            };
+            phase' = if phase == 0 && is_dot { 1 } else { phase };
+            maj' = if phase == 0 && is_dig { maj * 10 + (b - 48) } else { maj };
+            maj_d' = if phase == 0 && is_dig { maj_d + 1 } else { maj_d };
+            minv' = if phase == 1 && is_dig { minv * 10 + (b - 48) } else { minv };
+            min_d' = if phase == 1 && is_dig { min_d + 1 } else { min_d };
+            i' = i + 1;
+        };
+        (sim.ok && sim.phase == 1 && sim.maj_d > 0 && sim.min_d > 0, sim.maj, sim.minv)
+    };
+
+// Validates `rust-bootstrap-v<M>.<m>` and `zed0-v<M>.<m>` tag formats and version monotonicity.
+bm_valid_chain_tags(rust_tag: Bytes, zed0_tag: Bytes) -> bool = {
+    local rust_pat = [114, 117, 115, 116, 45, 98, 111, 111, 116, 115, 116, 114, 97, 112, 45, 118];
+    local zed0_pat = [122, 101, 100, 48, 45, 118];
+    if !bm_prefix_eq(rust_tag, rust_pat) || !bm_prefix_eq(zed0_tag, zed0_pat) { false }
+    else {
+        local rv = bm_parse_ver_tail(rust_tag, 16);
+        local zv = bm_parse_ver_tail(zed0_tag, 6);
+        rv[0] && zv[0] && (zv[1] > rv[1] || (zv[1] == rv[1] && zv[2] >= rv[2]))
+    }
+};
+
+// --- 3. Zed0 Release-Chain Seal & Linear Append-Only Chain Verifier ---
+
+struct Zed0ChainLink {
+    stage_id: int,
+    elf_bytes: int,
+    elf_digest: BmDigest256,
+    artifact_digest: BmDigest256,
+    parent_digest: BmDigest256,
+    compiler_syms: int,
+    host_rpaths: int,
+    debug_bytes: int,
+    hermetic_ok: bool,
+}
+
+struct Zed0ReleaseBundle {
+    rust_tag: Bytes,
+    zed0_tag: Bytes,
+    stage0_digest: BmDigest256,
+    stage1: Zed0ChainLink,
+    stage2: Zed0ChainLink,
+    stage3: Zed0ChainLink,
+    ddc_stage1_a: BmDigest256,
+    ddc_stage1_b: BmDigest256,
+    ddc_stage2_a: BmDigest256,
+    ddc_stage2_b: BmDigest256,
+    trojan_detected: bool,
+    trace_order_proved: bool,
+    postlink_tcb_routines: int,
+    compiler_units: int,
+    libzed_core_count: int,
+    corpus_passed: int,
+    equiv_divergences: int,
+    scale_1c_us: int,
+    scale_16c_us: int,
+    scale_digest_invariant: bool,
+    rust_retired: bool,
+}
+
+struct Zed0SealVerdict {
+    ok: bool,
+    error_code: int,
+    fixpoint_equal: bool,
+    ddc_equal: bool,
+    chain_linked: bool,
+    hygiene_clean: bool,
+    tags_valid: bool,
+    rust_retired: bool,
+    stage2_elf_bytes: int,
+    compiler_units: int,
+    libzed_core_count: int,
+    corpus_passed: int,
+    postlink_tcb_routines: int,
+    seal_digest: BmDigest256,
+    stage0_digest: BmDigest256,
+    stage1_digest: BmDigest256,
+    stage2_digest: BmDigest256,
+    stage3_digest: BmDigest256,
+    ddc_stage2_b_digest: BmDigest256,
+    rust_tag: Bytes,
+    zed0_tag: Bytes,
+}
+
+local bm_link_hygiene_ok(l: Zed0ChainLink) -> bool =
+    l.elf_bytes > 0 && l.elf_bytes < 1048576
+        && l.compiler_syms == 0 && l.host_rpaths == 0
+        && l.debug_bytes == 0 && l.hermetic_ok;
+
+local bm_link_digs_ok(l: Zed0ChainLink) -> bool =
+    bm_dig_nonzero(l.elf_digest) && bm_dig_nonzero(l.artifact_digest) && bm_dig_nonzero(l.parent_digest);
+
+// Fail-closed Zed0 release-chain seal verifier:
+// 0=OK, 1=invalid/non-monotonic tags, 2=broken parent chain or zero digest,
+// 3=binary/hermetic hygiene violation, 4=stage2!=stage3 fixpoint broken,
+// 5=Wheeler DDC or Trusting-Trust check failed, 6=TraceOrderCert/post-link audit failed,
+// 7=70/70 compiler+libzed+corpus equivalence failed, 8=1-to-16c scaling invalid,
+// 9=rust_retired flag not sealed.
+bm_verify_zed0_seal(b: Zed0ReleaseBundle) -> Zed0SealVerdict = {
+    local tags_ok = bm_valid_chain_tags(b.rust_tag, b.zed0_tag);
+    local linked = bm_dig_nonzero(b.stage0_digest)
+        && bm_link_digs_ok(b.stage1) && bm_link_digs_ok(b.stage2) && bm_link_digs_ok(b.stage3)
+        && b.stage1.stage_id == 1 && b.stage2.stage_id == 2 && b.stage3.stage_id == 3
+        && bm_dig_eq(b.stage1.parent_digest, b.stage0_digest)
+        && bm_dig_eq(b.stage2.parent_digest, b.stage1.elf_digest)
+        && bm_dig_eq(b.stage3.parent_digest, b.stage2.elf_digest);
+    local hyg = bm_link_hygiene_ok(b.stage1) && bm_link_hygiene_ok(b.stage2) && bm_link_hygiene_ok(b.stage3);
+    local fp_eq = bm_dig_eq(b.stage2.elf_digest, b.stage3.elf_digest)
+        && b.stage2.elf_bytes == b.stage3.elf_bytes
+        && bm_dig_eq(b.stage2.artifact_digest, b.stage3.artifact_digest);
+    local ddc_eq = bm_dig_nonzero(b.ddc_stage1_a) && bm_dig_nonzero(b.ddc_stage1_b)
+        && !bm_dig_eq(b.ddc_stage1_a, b.ddc_stage1_b)
+        && bm_dig_eq(b.ddc_stage2_a, b.ddc_stage2_b)
+        && bm_dig_eq(b.ddc_stage2_a, b.stage2.elf_digest)
+        && !b.trojan_detected;
+    local tcb_ok = b.trace_order_proved && b.postlink_tcb_routines > 0;
+    local cov_ok = b.compiler_units == 25 && b.libzed_core_count == 14
+        && b.corpus_passed == 31 && b.equiv_divergences == 0;
+    local scale_ok = b.scale_1c_us > 0 && b.scale_16c_us > 0 && b.scale_digest_invariant;
+    local ec = if !tags_ok { 1 }
+        else if !linked { 2 }
+        else if !hyg { 3 }
+        else if !fp_eq { 4 }
+        else if !ddc_eq { 5 }
+        else if !tcb_ok { 6 }
+        else if !cov_ok { 7 }
+        else if !scale_ok { 8 }
+        else if !b.rust_retired { 9 }
+        else { 0 };
+    local s01 = bm_seal_combine(b.stage0_digest, b.stage1.elf_digest);
+    local s23 = bm_seal_combine(b.stage2.elf_digest, b.stage3.elf_digest);
+    local seal = bm_seal_combine(bm_seal_combine(s01, s23), b.ddc_stage2_b);
+    Zed0SealVerdict(
+        ok: ec == 0, error_code: ec, fixpoint_equal: fp_eq, ddc_equal: ddc_eq,
+        chain_linked: linked, hygiene_clean: hyg, tags_valid: tags_ok,
+        rust_retired: b.rust_retired, stage2_elf_bytes: b.stage2.elf_bytes,
+        compiler_units: b.compiler_units, libzed_core_count: b.libzed_core_count,
+        corpus_passed: b.corpus_passed, postlink_tcb_routines: b.postlink_tcb_routines,
+        seal_digest: seal, stage0_digest: b.stage0_digest, stage1_digest: b.stage1.elf_digest,
+        stage2_digest: b.stage2.elf_digest, stage3_digest: b.stage3.elf_digest,
+        ddc_stage2_b_digest: b.ddc_stage2_b, rust_tag: b.rust_tag, zed0_tag: b.zed0_tag,
+    )
+};
+
+// Strictly linear O(n) append-only release-chain verifier anchored to `anchor`.
+bm_verify_chain_batch(links: [Zed0ChainLink], anchor: BmDigest256) -> (bool, int, BmDigest256) =
+    if links.len <= 0 || !bm_dig_nonzero(anchor) { (false, 1, anchor) }
+    else {
+        local zero = BmDigest256(d0: 0, d1: 0, d2: 0, d3: 0);
+        local dflt = Zed0ChainLink(
+            stage_id: 0, elf_bytes: 0, elf_digest: zero, artifact_digest: zero,
+            parent_digest: zero, compiler_syms: 1, host_rpaths: 1, debug_bytes: 1, hermetic_ok: false,
+        );
+        local sim = loop i {
+            while i < links.len;
+            initial ok = true;
+            initial ec = 0;
+            initial prev = anchor;
+            initial acc = anchor;
+            local cur = links[i] else #outOfBounds -> dflt;
+            local step_ok = bm_link_digs_ok(cur) && bm_link_hygiene_ok(cur)
+                && cur.stage_id == i + 1 && bm_dig_eq(cur.parent_digest, prev);
+            ok' = ok && step_ok;
+            ec' = if ec == 0 && !step_ok { i + 2 } else { ec };
+            prev' = cur.elf_digest;
+            acc' = bm_seal_combine(acc, cur.elf_digest);
+        };
+        (sim.ok, sim.ec, sim.acc)
+    };
+
+// --- 4. Pure `O(1)` Zero-Allocation 256-Bit Release-Chain Seal Index ---
+
+struct BmSealIndex {
+    count: int,
+    w0: [int],
+    w1: [int],
+    w2: [int],
+    w3: [int],
+    elf_bytes: [int],
+}
+
+bm_build_seal_index(n: int) -> BmSealIndex = {
+    local sim = loop i {
+        while i < n;
+        initial a0: [int] = [];
+        initial a1: [int] = [];
+        initial a2: [int] = [];
+        initial a3: [int] = [];
+        initial eb: [int] = [];
+        local x = bitAnd((i + 1) * 2654435761, 4294967295);
+        a0' = a0.push(bitXor(x, 1779033703));
+        a1' = a1.push(bitXor(x * 3, 3144134277));
+        a2' = a2.push(bitXor(x * 5, 1013904242));
+        a3' = a3.push(bitXor(x * 7, 2773480762));
+        eb' = eb.push(900000 + (i mod 256) * 64);
+    };
+    BmSealIndex(count: n, w0: sim.a0, w1: sim.a1, w2: sim.a2, w3: sim.a3, elf_bytes: sim.eb)
+};
+
+// Pure `O(1)` zero-allocation full-256-bit seal slot verifier.
+// Returns `0` on exact 256-bit digest + ELF byte match, `1` on mismatch, `-1` on OOB.
+bm_o1_verify_seal_slot(tbl: BmSealIndex, idx: int, exp: BmDigest256, exp_bytes: int) -> int =
+    if idx < 0 || idx >= tbl.count { -1 }
+    else if bm_g(tbl.w0, idx) == exp.d0
+        && bm_g(tbl.w1, idx) == exp.d1
+        && bm_g(tbl.w2, idx) == exp.d2
+        && bm_g(tbl.w3, idx) == exp.d3
+        && bm_g(tbl.elf_bytes, idx) == exp_bytes { 0 }
+    else { 1 };
+
+// --- 5. Strict RFC-8259 `zed.bootstrap.zed0.v1` JSON Manifest Serializer ---
+
+bm_int_to_dec(n: int) -> Utf8String =
+    if n == 0 { "0" }
+    else if n == -9223372036854775807 - 1 { "-9223372036854775808" }
+    else {
+        local neg = n < 0;
+        local sim = loop {
+            initial rem = if neg { -n } else { n };
+            initial out = "";
+            while rem > 0;
+            out' = bm_hex_nib(rem mod 10) ++ out;
+            rem' = rem div 10;
+        };
+        if neg { "-" ++ sim.out } else { sim.out }
+    };
+
+local bm_bool_str(v: bool) -> Utf8String = if v { "true" } else { "false" };
+
+local bm_safe_ascii(b: int) -> Utf8String = match b {
+    45 -> "-", 46 -> ".", 47 -> "/", 58 -> ":", 95 -> "_",
+    97 -> "a", 98 -> "b", 99 -> "c", 100 -> "d", 101 -> "e", 102 -> "f", 103 -> "g",
+    104 -> "h", 105 -> "i", 106 -> "j", 107 -> "k", 108 -> "l", 109 -> "m", 110 -> "n",
+    111 -> "o", 112 -> "p", 113 -> "q", 114 -> "r", 115 -> "s", 116 -> "t", 117 -> "u",
+    118 -> "v", 119 -> "w", 120 -> "x", 121 -> "y", 122 -> "z",
+    _ -> "\\u00" ++ bm_hex_nib(bitAnd(shr(b, 4), 15)) ++ bm_hex_nib(bitAnd(b, 15)),
+};
+
+bm_json_escape_bytes(s: Bytes) -> Utf8String = {
+    local sim = loop i {
+        while i < s.len;
+        initial out = "";
+        local b = bm_gb(s, i);
+        local seg = if b == 34 { "\\\"" }
+            else if b == 92 { "\\\\" }
+            else if b == 8 { "\\b" }
+            else if b == 12 { "\\f" }
+            else if b == 10 { "\\n" }
+            else if b == 13 { "\\r" }
+            else if b == 9 { "\\t" }
+            else if b >= 48 && b <= 57 { bm_hex_nib(b - 48) }
+            else { bm_safe_ascii(b) };
+        out' = out ++ seg;
+    };
+    sim.out
+};
+
+bm_render_zed0_manifest_json(v: Zed0SealVerdict) -> Utf8String =
+    "{\"schema\":\"zed.bootstrap.zed0.v1\",\"ok\":" ++ bm_bool_str(v.ok)
+        ++ ",\"error_code\":" ++ bm_int_to_dec(v.error_code)
+        ++ ",\"tags\":{\"rust_bootstrap\":\"" ++ bm_json_escape_bytes(v.rust_tag)
+        ++ "\",\"zed0\":\"" ++ bm_json_escape_bytes(v.zed0_tag) ++ "\"}"
+        ++ ",\"chain\":{\"stage0_digest\":\"" ++ bm_dig_to_hex(v.stage0_digest)
+        ++ "\",\"stage1_digest\":\"" ++ bm_dig_to_hex(v.stage1_digest)
+        ++ "\",\"stage2_digest\":\"" ++ bm_dig_to_hex(v.stage2_digest)
+        ++ "\",\"stage3_digest\":\"" ++ bm_dig_to_hex(v.stage3_digest)
+        ++ "\",\"ddc_stage2_b_digest\":\"" ++ bm_dig_to_hex(v.ddc_stage2_b_digest)
+        ++ "\",\"seal_digest\":\"" ++ bm_dig_to_hex(v.seal_digest)
+        ++ "\",\"stage2_elf_bytes\":" ++ bm_int_to_dec(v.stage2_elf_bytes) ++ "}"
+        ++ ",\"verdicts\":{\"fixpoint_equal\":" ++ bm_bool_str(v.fixpoint_equal)
+        ++ ",\"ddc_equal\":" ++ bm_bool_str(v.ddc_equal)
+        ++ ",\"chain_linked\":" ++ bm_bool_str(v.chain_linked)
+        ++ ",\"hygiene_clean\":" ++ bm_bool_str(v.hygiene_clean)
+        ++ ",\"tags_valid\":" ++ bm_bool_str(v.tags_valid)
+        ++ ",\"rust_retired\":" ++ bm_bool_str(v.rust_retired) ++ "}"
+        ++ ",\"coverage\":{\"compiler_units\":" ++ bm_int_to_dec(v.compiler_units)
+        ++ ",\"libzed_core_count\":" ++ bm_int_to_dec(v.libzed_core_count)
+        ++ ",\"corpus_passed\":" ++ bm_int_to_dec(v.corpus_passed)
+        ++ ",\"postlink_tcb_routines\":" ++ bm_int_to_dec(v.postlink_tcb_routines) ++ "}}";

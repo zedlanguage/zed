@@ -1,0 +1,213 @@
+// Self-hosted pure-Zed canonical `bzip2` (`BZh9`) encoder
+//, wire-compatible with
+// `crates/zed-rt/src/codec_archive/bzip2_enc.rs` and `bzip2.zed`.
+//
+// Uses deterministic RLE1, prefix-doubling cyclic BWT, MTF + RUNA/RUNB,
+// complete canonical Huffman codes (Kraft sum = 1), and MSB-first CRC-32.
+
+struct ArcBzeBw { out: Vec(int), buf: int, bits: int }
+
+local bze_get(v: Vec(int), i: int, fb: int) -> int =
+    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+
+local bze_set(v: Vec(int), i: int, val: int) -> Vec(int) =
+    v.set(i, val) else #outOfBounds -> v;
+
+local bze_fill(n: int, val: int) -> Vec(int) =
+    loop i { while i < n; initial o: Vec(int) = []; o' = o.push(val); }.o;
+
+local bze_pow2(n: int) -> int =
+    loop i { while i < n; initial p = 1; p' = p * 2; }.p;
+
+local bze_rotl1_u32(v: int) -> int =
+    bitAnd(v * 2, 4294967295) + (v div 2147483648);
+
+local bze_crc32(data: Vec(int)) -> int = {
+    local tbl = loop i {
+        while i < 256;
+        initial t: Vec(int) = [];
+        local c = loop j {
+            while j < 8;
+            initial v = i * 16777216;
+            local top = bitAnd(v, 2147483648) != 0;
+            local sh = bitAnd(v * 2, 4294967295);
+            v' = if top { bitXor(sh, 79764919) } else { sh };
+        }.v;
+        t' = t.push(c);
+    }.t;
+    local raw = loop i {
+        while i < data.len;
+        initial crc = 4294967295;
+        local idx = bitAnd(bitXor(crc div 16777216, bze_get(data, i, 0)), 255);
+        crc' = bitXor(bitAnd(crc * 256, 4294967295), bze_get(tbl, idx, 0));
+    }.crc;
+    bitXor(raw, 4294967295)
+};
+
+local bze_mtf_move_front(mtf: Vec(int), idx: int) -> Vec(int) = {
+    local val = bze_get(mtf, idx, 0);
+    loop i {
+        while i < mtf.len;
+        initial o: Vec(int) = [];
+        local v = if i == 0 { val } else if i <= idx { bze_get(mtf, i - 1, 0) } else { bze_get(mtf, i, 0) };
+        o' = o.push(v);
+    }.o
+};
+
+local bze_bw_put(bw: ArcBzeBw, val: int, n: int) -> ArcBzeBw = {
+    local shift = bze_pow2(n);
+    local b1 = bw.buf * shift + bitAnd(val, shift - 1);
+    local c1 = bw.bits + n;
+    local fl = loop {
+        initial o = bw.out; initial b = b1; initial c = c1;
+        while c >= 8;
+        local nc = c - 8;
+        local divv = bze_pow2(nc);
+        o' = o.push(bitAnd((b div divv) else #divByZero -> 0, 255));
+        b' = bitAnd(b, divv - 1); c' = nc;
+    };
+    ArcBzeBw(out: fl.o, buf: fl.b, bits: fl.c)
+};
+
+local bze_bw_u32(bw: ArcBzeBw, v: int) -> ArcBzeBw =
+    bze_bw_put(bze_bw_put(bw, v div 65536, 16), bitAnd(v, 65535), 16);
+
+local bze_rle1_enc(raw: Vec(int)) -> Vec(int) =
+    loop {
+        initial i = 0; initial o: Vec(int) = [];
+        while i < raw.len;
+        local b = bze_get(raw, i, 0);
+        local run = loop { initial r = 1; while i + r < raw.len && bze_get(raw, i + r, -1) == b && r < 259; r' = r + 1; }.r;
+        o' = if run >= 4 { o.push(b).push(b).push(b).push(b).push(run - 4) }
+            else { loop k { while k < run; initial t = o; t' = t.push(b); }.t };
+        i' = i + run;
+    }.o;
+
+local bze_wrap(x: int, n: int) -> int =
+    (x mod n) else #divByZero -> 0;
+
+local bze_bwt_fwd(blk: Vec(int)) -> (Vec(int), int) =
+    if blk.len <= 1 { (blk, 0) }
+    else {
+        local n = blk.len;
+        local sa0 = loop i { while i < n; initial o: Vec(int) = []; o' = o.push(i); }.o;
+        local lp = loop {
+            initial sa = sa0; initial rank = blk; initial max_r = 256; initial k = 1;
+            while k < n;
+            local p1 = loop i { while i < n; initial c = bze_fill(max_r, 0); local r2 = bze_get(rank, bze_wrap(bze_get(sa, i, 0) + k, n), 0); c' = bze_set(c, r2, bze_get(c, r2, 0) + 1); }.c;
+            local o1 = loop i { while i < max_r; initial o = bze_fill(max_r, 0); initial s = 0; o' = bze_set(o, i, s); s' = s + bze_get(p1, i, 0); }.o;
+            local tsa = loop i { while i < n; initial c = o1; initial d = bze_fill(n, 0); local idx = bze_get(sa, i, 0); local r2 = bze_get(rank, bze_wrap(idx + k, n), 0); local sl = bze_get(c, r2, 0); d' = bze_set(d, sl, idx); c' = bze_set(c, r2, sl + 1); }.d;
+            local p2 = loop i { while i < n; initial c = bze_fill(max_r, 0); local r1 = bze_get(rank, bze_get(tsa, i, 0), 0); c' = bze_set(c, r1, bze_get(c, r1, 0) + 1); }.c;
+            local o2 = loop i { while i < max_r; initial o = bze_fill(max_r, 0); initial s = 0; o' = bze_set(o, i, s); s' = s + bze_get(p2, i, 0); }.o;
+            local nsa = loop i { while i < n; initial c = o2; initial d = bze_fill(n, 0); local idx = bze_get(tsa, i, 0); local r1 = bze_get(rank, idx, 0); local sl = bze_get(c, r1, 0); d' = bze_set(d, sl, idx); c' = bze_set(c, r1, sl + 1); }.d;
+            local nr = loop i {
+                while i < n;
+                initial tr = bze_fill(n, 0); initial cls = 1;
+                local b_i = bze_get(nsa, i, 0);
+                local a_i = if i > 0 { bze_get(nsa, i - 1, 0) } else { b_i };
+                local diff = i > 0 && (bze_get(rank, a_i, 0) != bze_get(rank, b_i, 0) || bze_get(rank, bze_wrap(a_i + k, n), 0) != bze_get(rank, bze_wrap(b_i + k, n), 0));
+                local nc = cls + if diff { 1 } else { 0 };
+                tr' = bze_set(tr, b_i, nc - 1); cls' = nc;
+            };
+            sa' = nsa; rank' = nr.tr; max_r' = nr.cls; k' = if nr.cls == n { n } else { k * 2 };
+        };
+        local fin = loop i {
+            while i < n;
+            initial o: Vec(int) = []; initial op = 0;
+            local s = bze_get(lp.sa, i, 0);
+            op' = if s == 0 { i } else { op };
+            o' = o.push(bze_get(blk, if s == 0 { n - 1 } else { s - 1 }, 0));
+        };
+        (fin.o, fin.op)
+    };
+
+local bze_write_block(bw0: ArcBzeBw, raw: Vec(int)) -> (ArcBzeBw, int) = {
+    local bcrc = bze_crc32(raw);
+    local bwt_pair = bze_bwt_fwd(bze_rle1_enc(raw));
+    local bwt = bwt_pair[0];
+    local in_u = loop i { while i < bwt.len; initial u = bze_fill(256, 0); u' = bze_set(u, bze_get(bwt, i, 0), 1); }.u;
+    local mtf0 = loop i { while i < 256; initial o: Vec(int) = []; o' = if bze_get(in_u, i, 0) == 1 { o.push(i) } else { o }; }.o;
+    local alpha = mtf0.len + 2;
+    local m_st = loop i {
+        while i < bwt.len;
+        initial mtf = mtf0; initial syms: Vec(int) = []; initial zr = 0;
+        local b = bze_get(bwt, i, 0);
+        local idx = loop { initial k = 0; while k < mtf.len && bze_get(mtf, k, -1) != b; k' = k + 1; }.k;
+        if idx == 0 { mtf' = mtf; syms' = syms; zr' = zr + 1; }
+        else {
+            local fl = loop { initial r = zr; initial o = syms; while r > 0; local r1 = r - 1; o' = o.push(bitAnd(r1, 1)); r' = r1 div 2; }.o;
+            mtf' = bze_mtf_move_front(mtf, idx); syms' = fl.push(idx + 1); zr' = 0;
+        }
+    };
+    local syms_f = (loop { initial r = m_st.zr; initial o = m_st.syms; while r > 0; local r1 = r - 1; o' = o.push(bitAnd(r1, 1)); r' = r1 div 2; }.o).push(alpha - 1);
+    local k_bits = loop { initial k = 1; while bze_pow2(k) < alpha; k' = k + 1; }.k;
+    local n_short = bze_pow2(k_bits) - alpha;
+    local lens = loop s { while s < alpha; initial o: Vec(int) = []; o' = o.push(if s < n_short { k_bits - 1 } else { k_bits }); }.o;
+    local codes = loop s {
+        while s < alpha;
+        initial o: Vec(int) = []; initial c = 0; initial pl = bze_get(lens, 0, k_bits);
+        local cl = bze_get(lens, s, k_bits);
+        local nc = if cl > pl { c * bze_pow2(cl - pl) } else { c };
+        o' = o.push(nc); c' = nc + 1; pl' = cl;
+    }.o;
+    local bw1 = bze_bw_put(bze_bw_put(bze_bw_u32(bze_bw_put(bze_bw_put(bw0, 3227993, 24), 2511705, 24), bcrc), 0, 1), bwt_pair[1], 24);
+    local l1 = loop g { while g < 16; initial m = 0; local any = loop b { while b < 16; initial h = false; h' = h || bze_get(in_u, g * 16 + b, 0) == 1; }.h; m' = m * 2 + if any { 1 } else { 0 }; }.m;
+    local bw2 = loop g {
+        while g < 16;
+        initial bw = bze_bw_put(bw1, l1, 16);
+        local any = bitAnd((l1 div bze_pow2(15 - g)) else #divByZero -> 0, 1) != 0;
+        local l2 = loop b { while b < 16; initial m = 0; m' = m * 2 + bze_get(in_u, g * 16 + b, 0); }.m;
+        bw' = if any { bze_bw_put(bw, l2, 16) } else { bw };
+    }.bw;
+    local n_sel = (syms_f.len + 49) div 50;
+    local bw3 = loop i { while i < n_sel; initial bw = bze_bw_put(bze_bw_put(bw2, 2, 3), n_sel, 15); bw' = bze_bw_put(bw, 0, 1); }.bw;
+    local bw4 = loop t {
+        while t < 2;
+        initial bw = bw3;
+        local c0 = bze_get(lens, 0, 1);
+        bw' = loop s {
+            while s < alpha;
+            initial b_i = bze_bw_put(bw, c0, 5); initial cur = c0;
+            local tgt = bze_get(lens, s, 1);
+            local mv = loop {
+                initial b_m = b_i; initial cv = cur;
+                while cv != tgt;
+                b_m' = bze_bw_put(bze_bw_put(b_m, 1, 1), if cv < tgt { 0 } else { 1 }, 1);
+                cv' = if cv < tgt { cv + 1 } else { cv - 1 };
+            };
+            b_i' = bze_bw_put(mv.b_m, 0, 1); cur' = mv.cv;
+        }.b_i;
+    }.bw;
+    local bw5 = loop i {
+        while i < syms_f.len;
+        initial bw = bw4;
+        local sym = bze_get(syms_f, i, 0);
+        bw' = bze_bw_put(bw, bze_get(codes, sym, 0), bze_get(lens, sym, 1));
+    }.bw;
+    (bw5, bcrc)
+};
+
+arc_bze_encode(raw: Vec(int)) -> Vec(int) = {
+    local bw0 = ArcBzeBw(out: [66, 90, 104, 57], buf: 0, bits: 0);
+    local st = if raw.len == 0 {
+        (bw0, 0)
+    } else {
+        local lp = loop {
+            initial off = 0; initial bw = bw0; initial comb = 0;
+            while off < raw.len;
+            local end = if off + 4096 < raw.len { off + 4096 } else { raw.len };
+            local chunk = loop k { while k < end - off; initial o: Vec(int) = []; o' = o.push(bze_get(raw, off + k, 0)); }.o;
+            local wr = bze_write_block(bw, chunk);
+            bw' = wr[0]; comb' = bitXor(bze_rotl1_u32(comb), wr[1]); off' = end;
+        };
+        (lp.bw, lp.comb)
+    };
+    local fin = bze_bw_u32(bze_bw_put(bze_bw_put(st[0], 1536581, 24), 3690640, 24), st[1]);
+    if fin.bits > 0 { fin.out.push(bitAnd(fin.buf * bze_pow2(8 - fin.bits), 255)) } else { fin.out }
+};
+
+arc_bze_self_check() -> int = {
+    local e0 = arc_bze_encode([]);
+    local e1 = arc_bze_encode([98, 122, 105, 112, 50, 32, 97, 97, 97, 97, 97]);
+    if e0.len == 14 && bze_get(e0, 0, 0) == 66 && bze_get(e0, 3, 0) == 57 && e1.len > 20 { 42 } else { 0 }
+};

@@ -4,6 +4,7 @@
 
 use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
+use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{
@@ -14,7 +15,6 @@ use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 
 use super::TaintSummary;
 use super::analyze::TaintBuilder;
-use super::lattice::TaintSet;
 use super::sinks::TaintViolation;
 use super::transfer::{
     TaintVal, apply_read_facet_taint, apply_with_facet_taint, collect_pat_binders,
@@ -48,9 +48,12 @@ impl TaintBuilder<'_> {
     ) -> TaintVal {
         let mut stack = vec![EvalWork::Enter(root)];
         let mut kids = Vec::new();
+        let mut param_paths: FastHashMap<DefId, (u64, Vec<SymId>)> = FastHashMap::default();
         while let Some(item) = stack.pop() {
             match item {
-                EvalWork::BindStmt(sid) => self.bind_stmt_locals(sid, expr_vals, locals),
+                EvalWork::BindStmt(sid) => {
+                    self.bind_stmt_locals(sid, expr_vals, locals, &mut param_paths);
+                }
                 EvalWork::BindMatchArm { pat, src } => {
                     let tv = expr_vals.get(src.0).copied().unwrap_or(TaintVal::CLEAN);
                     let mut binders = Vec::new();
@@ -61,6 +64,7 @@ impl TaintBuilder<'_> {
                             self.record_local_capture_flow(d, tv);
                         }
                     }
+                    self.bind_match_param_paths(pat, src, &mut param_paths, expr_vals);
                 }
                 EvalWork::BindForGen {
                     binders,
@@ -86,6 +90,7 @@ impl TaintBuilder<'_> {
                         in_cs,
                         summaries,
                         locals,
+                        &param_paths,
                         expr_vals,
                         violations.as_deref_mut(),
                     );
@@ -197,13 +202,14 @@ impl TaintBuilder<'_> {
         sid: StmtId,
         expr_vals: &DenseMap<u32, TaintVal>,
         locals: &mut FastHashMap<DefId, TaintVal>,
+        param_paths: &mut FastHashMap<DefId, (u64, Vec<SymId>)>,
     ) {
         let sp = self.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
         match self.ast.stmt(sid) {
             Some(Stmt::Bind { targets, value, .. }) => {
                 let targets = targets.clone();
                 let value = *value;
-                self.bind_target_list(&targets, value, sp, None, expr_vals, locals);
+                self.bind_target_list(&targets, value, sp, None, expr_vals, locals, param_paths);
             }
             Some(Stmt::Initial { target, value, .. }) => {
                 let tv = expr_vals.get(value.0).copied().unwrap_or(TaintVal::CLEAN);
@@ -241,13 +247,25 @@ impl TaintBuilder<'_> {
                     let ddef = self.resolved.decl_def(did);
                     let targets = targets.clone();
                     let value = *value;
-                    self.bind_target_list(&targets, value, dsp, ddef, expr_vals, locals);
+                    self.bind_target_list(
+                        &targets,
+                        value,
+                        dsp,
+                        ddef,
+                        expr_vals,
+                        locals,
+                        param_paths,
+                    );
                 }
             }
             _ => {}
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "bind target handler updates local taint, capture flows, and parameter field-path aliases"
+    )]
     fn bind_target_list(
         &mut self,
         targets: &[BindTarget],
@@ -256,6 +274,7 @@ impl TaintBuilder<'_> {
         decl_def: Option<DefId>,
         expr_vals: &DenseMap<u32, TaintVal>,
         locals: &mut FastHashMap<DefId, TaintVal>,
+        param_paths: &mut FastHashMap<DefId, (u64, Vec<SymId>)>,
     ) {
         let tv = expr_vals.get(value.0).copied().unwrap_or(TaintVal::CLEAN);
         for (idx, t) in targets.iter().enumerate() {
@@ -266,16 +285,21 @@ impl TaintBuilder<'_> {
                     self.binder_defs.get(&(*sym, sp)).copied()
                 };
                 if let Some(d) = def {
-                    if targets.len() == 1 {
-                        self.record_alias_binding(d, value);
+                    if targets.len() == 1
+                        && let Some((pmask, path)) =
+                            self.extract_param_field_access(value, param_paths, expr_vals)
+                        && !path.is_empty()
+                    {
+                        param_paths.insert(d, (pmask, path));
                     }
                     // Declared `with taint(...)` facets on typed binds seed `def_var_taint`.
                     let declared = self.def_var_taint.get(&d).copied();
                     let tv = declared.map_or(tv, |v| tv.join(v.strip_param_masks()));
-                    locals
-                        .entry(d)
-                        .and_modify(|cur| *cur = cur.join(tv))
-                        .or_insert(tv);
+                    if let Some(cur) = locals.get_mut(&d) {
+                        *cur = cur.join(tv);
+                    } else {
+                        locals.insert(d, tv);
+                    }
                     self.record_local_capture_flow(d, tv);
                 }
                 self.propagate_primed_sym(*sym, tv, locals);
@@ -283,12 +307,17 @@ impl TaintBuilder<'_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "expression finish evaluates calls, methods, facets, and non-call forms with local state"
+    )]
     fn finish_expr(
         &mut self,
         eid: ExprId,
         in_cs: bool,
         summaries: &[TaintSummary],
         locals: &FastHashMap<DefId, TaintVal>,
+        param_paths: &FastHashMap<DefId, (u64, Vec<SymId>)>,
         expr_vals: &DenseMap<u32, TaintVal>,
         violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
@@ -306,7 +335,15 @@ impl TaintBuilder<'_> {
         let base_val = TaintVal::from_set(src_t, extract_secret_subset(src_t, &self.lattice));
         let computed = match expr {
             Expr::Call { callee, args } => self.eval_call_taint(
-                eid, *callee, args, in_cs, summaries, locals, expr_vals, violations,
+                eid,
+                *callee,
+                args,
+                in_cs,
+                summaries,
+                locals,
+                param_paths,
+                expr_vals,
+                violations,
             ),
             Expr::MethodCall {
                 receiver,
@@ -318,7 +355,16 @@ impl TaintBuilder<'_> {
                 method,
                 args,
             } => self.eval_method_taint(
-                eid, *receiver, *method, args, in_cs, summaries, locals, expr_vals, violations,
+                eid,
+                *receiver,
+                *method,
+                args,
+                in_cs,
+                summaries,
+                locals,
+                param_paths,
+                expr_vals,
+                violations,
             ),
             Expr::InfixCall { op, lhs, rhs } => self.eval_infix_taint(
                 eid, *op, *lhs, *rhs, in_cs, summaries, expr_vals, violations,
@@ -409,66 +455,6 @@ impl TaintBuilder<'_> {
             | Expr::Else { .. }
             | Expr::For { .. }
             | Expr::Block { .. } => self.eval_control_taint(expr, expr_vals),
-            _ => TaintVal::CLEAN,
-        }
-    }
-
-    fn eval_record_taint(
-        &mut self,
-        eid: ExprId,
-        fs: &[zed_syntax::ast::RecordField],
-        locals: &FastHashMap<DefId, TaintVal>,
-        expr_vals: &DenseMap<u32, TaintVal>,
-    ) -> TaintVal {
-        let mut acc = TaintVal::CLEAN;
-        for (idx, f) in fs.iter().enumerate() {
-            let fv = if let Some(v) = f.value {
-                self.live_val(v, expr_vals)
-            } else {
-                let res = self.resolved.record_field_pun_resolution(eid, idx).copied();
-                self.lookup_resolution_taint(res.as_ref(), locals)
-            };
-            acc = acc.join(fv);
-        }
-        acc
-    }
-
-    fn eval_control_taint(&self, expr: &Expr, expr_vals: &DenseMap<u32, TaintVal>) -> TaintVal {
-        let get = |id: ExprId| self.live_val(id, expr_vals);
-        match expr {
-            Expr::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                let out = get(*cond).join(get(*then_branch));
-                else_branch.map_or(out, |eb| out.join(get(eb)))
-            }
-            Expr::Match { scrutinee, arms } => arms.iter().fold(get(*scrutinee), |acc, arm| {
-                let g = arm.guard.map_or(TaintVal::CLEAN, get);
-                acc.join(g).join(get(arm.body))
-            }),
-            Expr::Else { expr: base, arms } => arms
-                .iter()
-                .fold(get(*base), |acc, arm| acc.join(get(arm.body))),
-            Expr::For { gens, guard, body } => {
-                let mut dom = gens
-                    .iter()
-                    .fold(TaintSet::CLEAN, |acc, g| acc.join(get(g.iter).domain));
-                if let Some(g) = guard {
-                    dom = dom.join(get(*g).effective());
-                }
-                let mut res = get(*body);
-                res.domain = res.domain.join(dom);
-                res
-            }
-            Expr::Block { stmts, tail } => {
-                let mut out = tail.map_or(TaintVal::CLEAN, get);
-                for &sid in stmts {
-                    out = out.join(self.stmt_block_taint(sid, tail.is_none(), expr_vals));
-                }
-                out
-            }
             _ => TaintVal::CLEAN,
         }
     }

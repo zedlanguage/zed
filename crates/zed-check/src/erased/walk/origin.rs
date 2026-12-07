@@ -5,13 +5,14 @@
 
 use zed_intern::SymId;
 use zed_syntax::ast::{
-    AstArena, CallArg, DeclId, Expr, ExprId, Param, RecordField, Type, TypeArg, TypeId,
+    AstArena, CallArg, DeclId, DisplayExpr, Expr, ExprId, Param, Type, TypeArg, TypeId,
 };
 
-use crate::erased::supplied_struct_fields;
-
 pub(in super::super) use super::block_origin::resolve_fn_type_aliases;
-use super::block_origin::{push_origin_children, step_block_origin, step_ret_origin};
+use super::block_origin::{
+    has_omitted_record_impure_arrow_default, has_unsupplied_impure_arrow_default,
+    push_origin_children, step_block_origin, step_branch_origin, step_loop_origin, step_ret_origin,
+};
 use super::{ErasedIndex, RecvKind, WalkState};
 
 /// Static effect origin tracked per local binding and expression inside `@erased`.
@@ -250,6 +251,7 @@ fn step_expr_origin(
 ) -> CallableOrigin {
     match expr {
         Expr::Name(sym) => state.callable_origin_of_name(*sym),
+        Expr::This => CallableOrigin::UnknownParam,
         Expr::Lambda { .. } => {
             if state.index.impure_exprs.contains(&eid) {
                 CallableOrigin::Impure
@@ -257,80 +259,23 @@ fn step_expr_origin(
                 captured_vars_origin(state, state.index.expr_captured_vars.get(&eid))
             }
         }
-        Expr::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            kids.push(*then_branch);
-            if let Some(el) = else_branch {
-                kids.push(*el);
-            }
-            CallableOrigin::KnownPure
-        }
-        Expr::Match { arms, .. } => {
-            for arm in arms {
-                kids.push(arm.body);
-            }
-            CallableOrigin::KnownPure
-        }
-        Expr::Else { expr: inner, arms } => {
-            kids.push(*inner);
-            for arm in arms {
-                kids.push(arm.body);
-            }
-            CallableOrigin::KnownPure
+        Expr::If { .. } | Expr::Match { .. } | Expr::Else { .. } | Expr::For { .. } => {
+            step_branch_origin(expr, kids)
         }
         Expr::Block { stmts, tail } => step_block_origin(state, stmts, *tail, kids, ret_kids),
-        _ => step_expr_origin_compound(state, expr, kids),
-    }
-}
-
-fn step_expr_origin_compound(
-    state: &WalkState<'_>,
-    expr: &Expr,
-    kids: &mut Vec<ExprId>,
-) -> CallableOrigin {
-    match expr {
         Expr::Array(items) | Expr::Tuple(items) => {
             kids.extend(items.iter().copied());
             CallableOrigin::KnownPure
         }
-        Expr::Record(fields) => {
-            let mut res = CallableOrigin::KnownPure;
-            for f in fields {
-                if let Some(v) = f.value {
-                    kids.push(v);
-                } else {
-                    res = res.join(state.callable_origin_of_name(f.name));
-                }
-            }
-            res
-        }
+        Expr::Record(fields) => step_record_origin(state, fields, kids),
+        Expr::Display(disp) => step_display_origin(disp, kids),
         Expr::With { base, updates } => {
             kids.push(*base);
-            for u in updates {
-                kids.push(u.value);
-            }
+            kids.extend(updates.iter().map(|u| u.value));
             CallableOrigin::KnownPure
         }
         Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
-            let recv_struct = match state.ast.expr(*receiver) {
-                Some(Expr::Name(sym)) => match state.var_structs.get(sym).copied().flatten() {
-                    Some(RecvKind::Struct(s)) => Some(s),
-                    _ => None,
-                },
-                Some(Expr::This) => state.this_struct,
-                _ => None,
-            };
-            if let Some(s) = recv_struct
-                && state.index.struct_declared_fields.contains(&(s, *field))
-                && !state.index.arrow_fields.contains(&(s, *field))
-            {
-                return CallableOrigin::UnknownParam;
-            }
-            kids.push(*receiver);
-            CallableOrigin::KnownPure
+            step_field_origin(state, *receiver, *field, kids)
         }
         Expr::Index { receiver, .. }
         | Expr::Annotated { expr: receiver, .. }
@@ -339,21 +284,112 @@ fn step_expr_origin_compound(
             CallableOrigin::KnownPure
         }
         Expr::Call { callee, args } => step_call_origin(state, *callee, args, kids),
+        Expr::InfixCall { op, lhs, rhs } => step_infix_origin(state, *op, *lhs, *rhs, kids),
         Expr::MethodCall {
             receiver,
             method,
             args,
-        } => {
-            if state.is_impure_method_call(*method) {
-                return CallableOrigin::Impure;
-            }
-            kids.push(*receiver);
-            push_arg_exprs(args, kids);
-            CallableOrigin::UnknownParam
-        }
+        } => step_method_origin(state, *receiver, *method, args, kids),
         Expr::MutMethodCall { .. } => CallableOrigin::Impure,
-        _ => CallableOrigin::KnownPure,
+        Expr::Loop { body, .. } => step_loop_origin(state, *body, kids),
+        Expr::Int(_)
+        | Expr::Rat(_)
+        | Expr::Float(_)
+        | Expr::String(_)
+        | Expr::StringInterp { .. }
+        | Expr::Bool(_)
+        | Expr::Atom(_)
+        | Expr::Unary { .. }
+        | Expr::Binary { .. }
+        | Expr::Is { .. }
+        | Expr::Range { .. }
+        | Expr::ParBool { .. }
+        | Expr::ReadFacet { .. }
+        | Expr::OpFunc(_)
+        | Expr::Error => CallableOrigin::KnownPure,
     }
+}
+
+fn step_infix_origin(
+    state: &WalkState<'_>,
+    op: SymId,
+    lhs: ExprId,
+    rhs: ExprId,
+    kids: &mut Vec<ExprId>,
+) -> CallableOrigin {
+    kids.push(lhs);
+    kids.push(rhs);
+    state
+        .callable_origin_of_name(op)
+        .join(CallableOrigin::UnknownParam)
+}
+
+fn step_method_origin(
+    state: &WalkState<'_>,
+    receiver: ExprId,
+    method: SymId,
+    args: &[CallArg],
+    kids: &mut Vec<ExprId>,
+) -> CallableOrigin {
+    if state.is_impure_method_call(method) {
+        return CallableOrigin::Impure;
+    }
+    kids.push(receiver);
+    collect_arg_origins(state, args, kids).join(CallableOrigin::UnknownParam)
+}
+
+fn step_record_origin(
+    state: &WalkState<'_>,
+    fields: &[zed_syntax::ast::RecordField],
+    kids: &mut Vec<ExprId>,
+) -> CallableOrigin {
+    let mut res = CallableOrigin::KnownPure;
+    for f in fields {
+        if let Some(v) = f.value {
+            kids.push(v);
+        } else {
+            res = res.join(state.callable_origin_of_name(f.name));
+        }
+    }
+    res
+}
+
+fn step_display_origin(disp: &DisplayExpr, kids: &mut Vec<ExprId>) -> CallableOrigin {
+    match disp {
+        DisplayExpr::Empty => {}
+        DisplayExpr::Set(items) => kids.extend(items.iter().copied()),
+        DisplayExpr::Map(pairs) => {
+            for &(k, v) in pairs {
+                kids.push(k);
+                kids.push(v);
+            }
+        }
+    }
+    CallableOrigin::KnownPure
+}
+
+fn step_field_origin(
+    state: &WalkState<'_>,
+    receiver: ExprId,
+    field: SymId,
+    kids: &mut Vec<ExprId>,
+) -> CallableOrigin {
+    let recv_struct = match state.ast.expr(receiver) {
+        Some(Expr::Name(sym)) => match state.var_structs.get(sym).copied().flatten() {
+            Some(RecvKind::Struct(s)) => Some(s),
+            _ => None,
+        },
+        Some(Expr::This) => state.this_struct,
+        _ => None,
+    };
+    if let Some(s) = recv_struct
+        && state.index.struct_declared_fields.contains(&(s, field))
+        && !state.index.arrow_fields.contains(&(s, field))
+    {
+        return CallableOrigin::UnknownParam;
+    }
+    kids.push(receiver);
+    CallableOrigin::KnownPure
 }
 
 fn step_call_origin(
@@ -372,13 +408,14 @@ fn step_call_origin(
                 kids.push(*body);
                 return cap;
             }
-            push_arg_exprs(args, kids);
-            cap.join(CallableOrigin::UnknownParam)
+            collect_arg_origins(state, args, kids)
+                .join(cap)
+                .join(CallableOrigin::UnknownParam)
         }
         Some(Expr::Name(sym)) => {
             let is_ctor =
                 !state.var_structs.contains_key(sym) && state.index.struct_names.contains(sym);
-            let mut res = if is_ctor {
+            let base = if is_ctor {
                 if has_unsupplied_impure_arrow_default(state.index, *sym, args) {
                     CallableOrigin::Impure
                 } else {
@@ -389,29 +426,29 @@ fn step_call_origin(
                     .callable_origin_of_name(*sym)
                     .join(CallableOrigin::UnknownParam)
             };
-            for a in args {
-                if let Some(v) = a.value {
-                    kids.push(v);
-                } else if let Some(lbl) = a.label {
-                    res = res.join(state.callable_origin_of_name(lbl));
-                }
-            }
-            res
+            base.join(collect_arg_origins(state, args, kids))
         }
         _ => {
             kids.push(callee);
-            push_arg_exprs(args, kids);
-            CallableOrigin::UnknownParam
+            collect_arg_origins(state, args, kids).join(CallableOrigin::UnknownParam)
         }
     }
 }
 
-fn push_arg_exprs(args: &[CallArg], kids: &mut Vec<ExprId>) {
+pub(super) fn collect_arg_origins(
+    state: &WalkState<'_>,
+    args: &[CallArg],
+    kids: &mut Vec<ExprId>,
+) -> CallableOrigin {
+    let mut res = CallableOrigin::KnownPure;
     for a in args {
         if let Some(v) = a.value {
             kids.push(v);
+        } else if let Some(lbl) = a.label {
+            res = res.join(state.callable_origin_of_name(lbl));
         }
     }
+    res
 }
 
 pub(super) fn record_target_has_impure_default(
@@ -423,51 +460,12 @@ pub(super) fn record_target_has_impure_default(
         Some(Expr::Record(fields)) => {
             has_omitted_record_impure_arrow_default(state.index, s, fields)
         }
-        Some(Expr::Display(zed_syntax::ast::DisplayExpr::Empty)) => {
+        Some(Expr::Display(DisplayExpr::Empty)) => {
             has_omitted_record_impure_arrow_default(state.index, s, &[])
         }
         Some(Expr::Block { stmts, tail: None }) if stmts.is_empty() => {
             has_omitted_record_impure_arrow_default(state.index, s, &[])
         }
         _ => false,
-    })
-}
-
-fn has_unsupplied_impure_arrow_default(
-    index: &ErasedIndex,
-    struct_sym: SymId,
-    args: &[CallArg],
-) -> bool {
-    let Some(impure) = index.impure_struct_defaults.get(&struct_sym) else {
-        return false;
-    };
-    let order = index
-        .struct_field_order
-        .get(&struct_sym)
-        .map_or(&[][..], Vec::as_slice);
-    let supplied = supplied_struct_fields(order, args);
-    order.iter().any(|f| {
-        impure.contains(f)
-            && !supplied.contains(f)
-            && index.arrow_fields.contains(&(struct_sym, *f))
-    })
-}
-
-fn has_omitted_record_impure_arrow_default(
-    index: &ErasedIndex,
-    struct_sym: SymId,
-    fields: &[RecordField],
-) -> bool {
-    let Some(impure) = index.impure_struct_defaults.get(&struct_sym) else {
-        return false;
-    };
-    let order = index
-        .struct_field_order
-        .get(&struct_sym)
-        .map_or(&[][..], Vec::as_slice);
-    order.iter().any(|f| {
-        impure.contains(f)
-            && !fields.iter().any(|rf| rf.name == *f)
-            && index.arrow_fields.contains(&(struct_sym, *f))
     })
 }

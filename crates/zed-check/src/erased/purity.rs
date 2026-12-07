@@ -327,6 +327,14 @@ pub(super) fn analyze_unit_purity(
         scope_depth: 0,
     };
 
+    for ((owner_s, owner_f), (sub_s, sub_f)) in meta.imported_default_edges {
+        scanner
+            .callers_of
+            .entry(WorkKey::StructDefault(owner_s, owner_f))
+            .or_default()
+            .push(OwnerRef::StructDefault(sub_s, sub_f));
+    }
+
     let mut stack = Vec::new();
     let mut kids = Vec::new();
     for &raw_id in top_decls {

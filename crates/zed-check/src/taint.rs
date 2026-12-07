@@ -13,12 +13,14 @@
 mod analyze;
 mod closure;
 mod collect;
+mod defaults;
 mod eval;
 mod eval_call;
 mod hof;
 mod lattice;
 mod sink_demand;
 mod sink_flow;
+mod sink_nested;
 mod sink_unresolved;
 mod sink_val;
 mod sinks;

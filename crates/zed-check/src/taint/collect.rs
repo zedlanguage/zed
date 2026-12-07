@@ -10,8 +10,9 @@ use zed_span::Span;
 use zed_syntax::ast::{BindTarget, Decl, DeclId, Expr, ExprId, Param, Stmt, StmtId, TypeId};
 
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
+use crate::struct_import::UnitStructTable;
 
-use super::analyze::{CallableMeta, ParamTaintInfo, TaintBuilder, TaintNodeKey};
+use super::analyze::{CallableMeta, TaintBuilder, TaintNodeKey};
 use super::lattice::TaintSet;
 use super::sinks::SanitizerAuditEntry;
 use super::transfer::{
@@ -22,13 +23,14 @@ use super::transfer::{
 
 impl TaintBuilder<'_> {
     pub(super) fn collect_unit(&mut self, top_decls: &[DeclId]) {
+        let struct_table = UnitStructTable::from_top_decls(self.ast, top_decls);
         let mut decl_work: Vec<(DeclId, bool, bool)> =
             top_decls.iter().rev().map(|&d| (d, false, true)).collect();
         let mut expr_work: Vec<(ExprId, bool)> = Vec::new();
         let mut kids = Vec::new();
         while !decl_work.is_empty() || !expr_work.is_empty() {
             while let Some((did, in_cs, is_top)) = decl_work.pop() {
-                self.collect_decl(did, in_cs, is_top, &mut expr_work);
+                self.collect_decl(did, in_cs, is_top, &struct_table, &mut expr_work);
             }
             while let Some((eid, in_cs)) = expr_work.pop() {
                 self.collect_expr(eid, in_cs, &mut decl_work, &mut expr_work, &mut kids);
@@ -41,6 +43,7 @@ impl TaintBuilder<'_> {
         mut did: DeclId,
         mut in_cs: bool,
         is_top: bool,
+        struct_table: &UnitStructTable<'_>,
         expr_work: &mut Vec<(ExprId, bool)>,
     ) {
         let mut annots = Vec::new();
@@ -75,7 +78,7 @@ impl TaintBuilder<'_> {
                 expr_work.push((*e, in_cs));
             }
             Decl::Struct { name, fields, .. } => {
-                self.collect_struct_decl(*name, fields, in_cs, expr_work);
+                self.collect_struct_decl(*name, fields, in_cs, struct_table, expr_work);
             }
             Decl::Push { target, value } => {
                 if is_top {
@@ -228,7 +231,7 @@ impl TaintBuilder<'_> {
         let ret_taint = ret_ty
             .and_then(|rt| extract_ast_type_taint(self.ast, rt, self.interner, &mut self.lattice));
         let ret_span = ret_ty.and_then(|rt| self.ast.type_span(rt)).unwrap_or(span);
-        let param_infos = self.build_param_infos(params, is_method);
+        let param_infos = self.build_param_infos(params, is_method, &fn_name, in_cs);
         let nid = self.intern_node(CallableMeta {
             key: TaintNodeKey::Def(def_id),
             name: fn_name.clone(),
@@ -262,35 +265,6 @@ impl TaintBuilder<'_> {
                 is_prelude: false,
             });
         }
-    }
-
-    fn build_param_infos(&mut self, params: &[Param], is_method: bool) -> Vec<ParamTaintInfo> {
-        let mut out = Vec::with_capacity(params.len() + usize::from(is_method));
-        if is_method {
-            out.push(ParamTaintInfo {
-                name: SymId(u32::MAX),
-                def_id: None,
-                declared_taint: None,
-                span: Span::synthetic(),
-            });
-        }
-        for p in params {
-            let def_id = self.binder_defs.get(&(p.name, p.span)).copied();
-            let declared = p.ty.and_then(|tid| {
-                extract_ast_type_taint(self.ast, tid, self.interner, &mut self.lattice)
-            });
-            if let (Some(d), Some(t)) = (def_id, declared) {
-                let sec = extract_secret_subset(t, &self.lattice);
-                self.def_var_taint.insert(d, TaintVal::from_set(t, sec));
-            }
-            out.push(ParamTaintInfo {
-                name: p.name,
-                def_id,
-                declared_taint: declared,
-                span: p.span,
-            });
-        }
-        out
     }
 
     fn record_bind_meta(
@@ -347,7 +321,7 @@ impl TaintBuilder<'_> {
         match expr {
             Expr::Lambda { params, body } => {
                 let span = self.ast.expr_span(eid).unwrap_or_else(Span::synthetic);
-                let pinfos = self.build_param_infos(params, false);
+                let pinfos = self.build_param_infos(params, false, "<lambda>", in_cs);
                 let _ = self.intern_node(CallableMeta {
                     key: TaintNodeKey::Lambda(eid),
                     name: "<lambda>".to_owned(),
@@ -379,6 +353,12 @@ impl TaintBuilder<'_> {
                 }
             }
             _ => {
+                if matches!(
+                    expr,
+                    Expr::Match { .. } | Expr::Else { .. } | Expr::For { .. }
+                ) {
+                    self.collect_pat_flow_binds(expr);
+                }
                 kids.clear();
                 push_non_block_children(expr, kids);
                 for &k in kids.iter() {
@@ -424,7 +404,7 @@ impl TaintBuilder<'_> {
         }
     }
 
-    fn intern_node(&mut self, meta: CallableMeta) -> u32 {
+    pub(super) fn intern_node(&mut self, meta: CallableMeta) -> u32 {
         if let Some(&id) = self.node_idx.get(&meta.key) {
             return id;
         }

@@ -373,6 +373,8 @@ pub(super) fn is_domain_taint_method(name: &str) -> bool {
         "where"
             | "filter"
             | "rekey"
+            | "reindex"
+            | "group"
             | "groupBy"
             | "keyBy"
             | "classes"

@@ -6,9 +6,9 @@ use zed_diag::DiagDoc;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
-use zed_syntax::ast::{
-    Annot, AstArena, BindTarget, Decl, DeclId, Expr, Param, StructField, TypeId,
-};
+use zed_syntax::ast::{Annot, AstArena, BindTarget, Decl, DeclId, Expr, Param, TypeId};
+
+use crate::struct_import::{FlattenedStructField, UnitStructTable};
 
 use super::layout::{build_erased_layout_plan, estimate_runtime_type_bytes, render_type_brief};
 use super::model::{ErasedFieldSpec, ErasedLayoutPlan, ErasedRefusal, SpecContext};
@@ -125,17 +125,34 @@ fn collect_unit_index(
     refusals: &mut Vec<ErasedRefusal>,
 ) {
     let mut pending = PendingKinds::default();
+    let struct_table = UnitStructTable::from_top_decls(ast, top_decls);
+    let mut struct_order: Vec<(SymId, Vec<FlattenedStructField>)> = Vec::new();
+    let mut own_erased: FastHashMap<SymId, FastHashSet<SymId>> = FastHashMap::default();
     for &decl_id in top_decls {
         index_top_decl(
             ast,
             interner,
             decl_id,
+            &struct_table,
             index,
             &mut pending,
-            layouts,
-            erased_fields,
+            &mut struct_order,
+            &mut own_erased,
             erased_decls,
             refusals,
+        );
+    }
+    for (struct_name, flat_fields) in &struct_order {
+        finalize_struct_erased(
+            ast,
+            interner,
+            *struct_name,
+            flat_fields,
+            &own_erased,
+            index,
+            &mut pending.struct_fields,
+            layouts,
+            erased_fields,
         );
     }
 
@@ -174,10 +191,11 @@ fn index_top_decl(
     ast: &AstArena,
     interner: &Interner,
     decl_id: DeclId,
+    struct_table: &UnitStructTable<'_>,
     index: &mut ErasedIndex,
     pending: &mut PendingKinds,
-    layouts: &mut Vec<ErasedLayoutPlan>,
-    erased_fields: &mut Vec<ErasedFieldSpec>,
+    struct_order: &mut Vec<(SymId, Vec<FlattenedStructField>)>,
+    own_erased: &mut FastHashMap<SymId, FastHashSet<SymId>>,
     erased_decls: &mut Vec<(SymId, Span)>,
     refusals: &mut Vec<ErasedRefusal>,
 ) {
@@ -186,20 +204,20 @@ fn index_top_decl(
     let is_spec_decl = body_spec_context(&annots, interner).is_some();
     let is_erased = has_erased_annot(&annots, interner);
     match ast.decl(inner_id) {
-        Some(Decl::Struct { name, fields, .. }) => {
+        Some(Decl::Struct { name, .. }) => {
             index.struct_names.insert(*name);
-            collect_struct_erased(
+            let flat = struct_table.expand_fields(*name);
+            let declared: FastHashSet<SymId> = flat.iter().map(|f| f.name).collect();
+            let erased_set = parse_struct_erased_fields(
                 ast,
                 interner,
                 *name,
-                fields,
-                &annots,
-                index,
-                &mut pending.struct_fields,
-                layouts,
-                erased_fields,
+                struct_table.annots(*name),
+                &declared,
                 refusals,
             );
+            own_erased.insert(*name, erased_set);
+            struct_order.push((*name, flat));
         }
         Some(Decl::TypeAlias { name, ty, .. }) => pending.type_aliases.push((*name, *ty)),
         Some(Decl::Function { name, ret_ty, .. }) => {
@@ -241,67 +259,45 @@ fn index_top_decl(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "single pass-1 struct collector updates index, layout plans, specs, and refusals together"
+    reason = "finalizes flattened struct erased sets, layout plans, and field specs in one pass"
 )]
-fn collect_struct_erased(
+fn finalize_struct_erased(
     ast: &AstArena,
     interner: &Interner,
     struct_name: SymId,
-    fields: &[StructField],
-    annots: &[Annot],
+    flat_fields: &[FlattenedStructField],
+    own_erased: &FastHashMap<SymId, FastHashSet<SymId>>,
     index: &mut ErasedIndex,
     pending_struct_fields: &mut Vec<(SymId, SymId, TypeId)>,
     layouts: &mut Vec<ErasedLayoutPlan>,
     erased_specs: &mut Vec<ErasedFieldSpec>,
-    refusals: &mut Vec<ErasedRefusal>,
 ) {
-    let mut declared_fields: FastHashSet<SymId> = FastHashSet::default();
-    for f in fields {
-        if let StructField::Typed { name, .. } = f {
-            declared_fields.insert(*name);
-        }
-    }
-    let erased_set = parse_struct_erased_fields(
-        ast,
-        interner,
-        struct_name,
-        annots,
-        &declared_fields,
-        refusals,
-    );
-
-    let mut typed_inputs: Vec<(SymId, bool, bool, u64)> = Vec::new();
-    for f in fields {
-        let StructField::Typed {
-            local,
-            name,
-            ty,
-            span,
-            ..
-        } = f
-        else {
-            continue;
-        };
-        pending_struct_fields.push((struct_name, *name, *ty));
-        let is_erased = erased_set.contains(name);
+    let self_erased = own_erased.get(&struct_name);
+    let mut typed_inputs: Vec<(SymId, bool, bool, u64)> = Vec::with_capacity(flat_fields.len());
+    for ff in flat_fields {
+        pending_struct_fields.push((struct_name, ff.name, ff.ty));
+        let owner_is_erased = ff.from_import
+            && own_erased
+                .get(&ff.owner_struct)
+                .is_some_and(|s| s.contains(&ff.name));
+        let is_erased = owner_is_erased || self_erased.is_some_and(|s| s.contains(&ff.name));
         if is_erased {
-            index.erased_fields.insert((struct_name, *name));
+            index.erased_fields.insert((struct_name, ff.name));
             index
                 .erased_field_any_owner
-                .entry(*name)
+                .entry(ff.name)
                 .or_insert(struct_name);
             erased_specs.push(ErasedFieldSpec {
                 struct_name,
-                field_name: *name,
-                is_local: *local,
-                ty_name: render_type_brief(ast, *ty, interner),
-                span: *span,
+                field_name: ff.name,
+                is_local: ff.local,
+                ty_name: render_type_brief(ast, ff.ty, interner),
+                span: ff.span,
             });
         }
-        let runtime_size = estimate_runtime_type_bytes(ast, *ty, interner);
-        typed_inputs.push((*name, is_erased, *local, runtime_size));
+        let runtime_size = estimate_runtime_type_bytes(ast, ff.ty, interner);
+        typed_inputs.push((ff.name, is_erased, ff.local, runtime_size));
     }
-
     layouts.push(build_erased_layout_plan(
         struct_name,
         &typed_inputs,

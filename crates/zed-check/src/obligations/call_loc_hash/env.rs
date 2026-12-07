@@ -42,10 +42,14 @@ pub(in super::super) fn is_hof_combinator_name(name: &str) -> bool {
             | "all"
             | "find"
             | "sortBy"
+            | "group"
             | "groupBy"
             | "keyBy"
             | "rekey"
+            | "reindex"
             | "remap"
+            | "discard"
+            | "discardTopDown"
             | "zipWith"
     )
 }
@@ -203,6 +207,16 @@ impl<'a> ScopedDiagEnv<'a> {
 
     pub(in super::super) const fn diag_epoch(&self) -> u64 {
         self.diag_epoch
+    }
+
+    pub(in super::super) fn scope_depth(&self) -> usize {
+        self.diag_marks.len()
+    }
+
+    pub(in super::super) fn pop_scopes_to(&mut self, depth: usize) {
+        while self.diag_marks.len() > depth {
+            self.pop_scope();
+        }
     }
 
     pub(in super::super) fn push_scope(&mut self) {
@@ -460,4 +474,21 @@ pub(in super::super) fn expr_is_tainted(
         }
     }
     false
+}
+
+pub(super) const fn is_pure_non_callable_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Int(_)
+            | Expr::Rat(_)
+            | Expr::Float(_)
+            | Expr::String(_)
+            | Expr::Bool(_)
+            | Expr::Atom(_)
+            | Expr::Range { .. }
+            | Expr::StringInterp { .. }
+            | Expr::Is { .. }
+            | Expr::Unary { .. }
+            | Expr::Binary { .. }
+    )
 }

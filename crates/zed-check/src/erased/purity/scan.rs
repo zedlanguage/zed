@@ -7,10 +7,11 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_syntax::ast::{
     AstArena, BindTarget, BoundaryItem, CallArg, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget,
-    Param, Pat, PatId, Stmt, StmtId, StructField, TypeId,
+    Param, Pat, PatId, Stmt, StmtId, TypeId,
 };
 
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
+use crate::struct_import::UnitStructTable;
 
 use super::{ActiveFrame, OwnerRef, PurityScanner, ScanTask, is_primed_loop_push};
 
@@ -19,14 +20,17 @@ pub(super) struct TopMeta {
     pub(super) all_names: FastHashSet<SymId>,
     pub(super) struct_field_order: FastHashMap<SymId, Vec<SymId>>,
     pub(super) struct_default_fields: FastHashMap<SymId, Vec<SymId>>,
+    pub(super) imported_default_edges: Vec<((SymId, SymId), (SymId, SymId))>,
     pub(super) type_aliases: FastHashMap<SymId, TypeId>,
 }
 
 pub(super) fn collect_top_meta(ast: &AstArena, top_decls: &[DeclId]) -> TopMeta {
+    let struct_table = UnitStructTable::from_top_decls(ast, top_decls);
     let mut free_names = FastHashSet::default();
     let mut all_names = FastHashSet::default();
     let mut struct_field_order: FastHashMap<SymId, Vec<SymId>> = FastHashMap::default();
     let mut struct_default_fields: FastHashMap<SymId, Vec<SymId>> = FastHashMap::default();
+    let mut imported_default_edges: Vec<((SymId, SymId), (SymId, SymId))> = Vec::new();
     let mut type_aliases: FastHashMap<SymId, TypeId> = FastHashMap::default();
     for &raw_id in top_decls {
         let mut cur = raw_id;
@@ -34,21 +38,19 @@ pub(super) fn collect_top_meta(ast: &AstArena, top_decls: &[DeclId]) -> TopMeta 
             cur = *decl;
         }
         match ast.decl(cur) {
-            Some(Decl::Struct { name, fields, .. }) => {
+            Some(Decl::Struct { name, .. }) => {
                 free_names.insert(*name);
                 all_names.insert(*name);
-                let mut order = Vec::new();
+                let flat = struct_table.expand_fields(*name);
+                let mut order = Vec::with_capacity(flat.len());
                 let mut defaults = Vec::new();
-                for f in fields {
-                    if let StructField::Typed {
-                        name: fname,
-                        default,
-                        ..
-                    } = f
-                    {
-                        order.push(*fname);
-                        if default.is_some() {
-                            defaults.push(*fname);
+                for ff in flat {
+                    order.push(ff.name);
+                    if ff.default.is_some() {
+                        defaults.push(ff.name);
+                        if ff.from_import {
+                            imported_default_edges
+                                .push(((ff.owner_struct, ff.name), (*name, ff.name)));
                         }
                     }
                 }
@@ -83,6 +85,7 @@ pub(super) fn collect_top_meta(ast: &AstArena, top_decls: &[DeclId]) -> TopMeta 
         all_names,
         struct_field_order,
         struct_default_fields,
+        imported_default_edges,
         type_aliases,
     }
 }

@@ -15,11 +15,10 @@ use crate::effects::is_builtin_or_unresolved_callee;
 use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
 use super::lattice::TaintSet;
-use super::sink_demand::{apply_single_callee_mapped, map_call_arg_param_indices};
+use super::sink_demand::map_call_arg_param_indices;
 use super::sinks::{SanitizerAuditEntry, TaintViolation, make_param_violation};
 use super::transfer::{
-    TaintVal, extract_secret_subset, is_domain_read_method, is_domain_taint_method,
-    is_elem_transform_method,
+    TaintVal, is_domain_read_method, is_domain_taint_method, is_elem_transform_method,
 };
 
 impl TaintBuilder<'_> {
@@ -35,6 +34,7 @@ impl TaintBuilder<'_> {
         in_cs: bool,
         summaries: &[TaintSummary],
         locals: &FastHashMap<DefId, TaintVal>,
+        param_paths: &FastHashMap<DefId, (u64, Vec<SymId>)>,
         expr_vals: &DenseMap<u32, TaintVal>,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
@@ -50,57 +50,53 @@ impl TaintBuilder<'_> {
         }
 
         if targets.is_empty()
-            && let Some(Expr::Name(sym)) = self.ast.expr(callee)
-            && is_builtin_or_unresolved_callee(self.resolved, callee)
-            && let Some(name) = self.interner.resolve(*sym)
-            && self.config.is_prelude_sanitizer(name)
+            && let Some(val) = self.try_prelude_sanitizer(
+                call_eid,
+                callee,
+                joined_args,
+                in_cs,
+                violations.is_some(),
+            )
         {
-            if violations.is_some() {
-                let span = self.ast.expr_span(call_eid).unwrap_or_else(Span::synthetic);
-                self.record_prelude_sanitizer_use(name, span, joined_args.effective());
-            }
-            let sec = if in_cs && self.config.strict_cryptosafe_secrets {
-                joined_args.secret
-            } else {
-                TaintSet::CLEAN
-            };
-            return TaintVal::from_set(TaintSet::CLEAN, sec);
+            return val;
         }
 
-        let mut sink_names = Vec::new();
-        self.collect_expr_sinks(callee, false, &mut sink_names);
-        for sink_name in &sink_names {
-            if let Some(sink) = self.config.find_sink(sink_name, false).cloned() {
-                let decl_nid = self.find_sink_decl_nid(&targets, sink_name);
-                self.check_sink_call(
-                    &sink,
-                    decl_nid,
-                    args,
-                    &arg_vals,
-                    expr_vals,
-                    violations.as_deref_mut(),
-                );
-            }
-        }
+        self.check_call_sinks(
+            callee,
+            &targets,
+            args,
+            &arg_vals,
+            expr_vals,
+            violations.as_deref_mut(),
+        );
 
         if targets.is_empty() {
-            let callee_val = self.live_val(callee, expr_vals);
-            self.record_param_fn_call(callee_val, args, &arg_vals);
-            self.check_unresolved_hof_sink_args(
+            return self.eval_unresolved_call_taint(
                 call_eid,
-                None,
+                callee,
                 args,
                 &arg_vals,
+                joined_args,
                 summaries,
+                param_paths,
                 expr_vals,
-                violations.as_deref_mut(),
+                violations,
             );
-            return callee_val.join(joined_args);
         }
 
         let sp = Span::synthetic();
         self.apply_resolved_callees(
-            call_eid, &targets, None, args, &arg_vals, 0, sp, in_cs, summaries, expr_vals,
+            call_eid,
+            &targets,
+            None,
+            args,
+            &arg_vals,
+            0,
+            sp,
+            in_cs,
+            summaries,
+            param_paths,
+            expr_vals,
             violations,
         )
     }
@@ -118,6 +114,7 @@ impl TaintBuilder<'_> {
         in_cs: bool,
         summaries: &[TaintSummary],
         locals: &FastHashMap<DefId, TaintVal>,
+        param_paths: &FastHashMap<DefId, (u64, Vec<SymId>)>,
         expr_vals: &DenseMap<u32, TaintVal>,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
@@ -162,6 +159,7 @@ impl TaintBuilder<'_> {
                 recv_sp,
                 in_cs,
                 summaries,
+                param_paths,
                 expr_vals,
                 violations,
             );
@@ -251,10 +249,12 @@ impl TaintBuilder<'_> {
         recv_span: Span,
         in_cs: bool,
         summaries: &[TaintSummary],
+        param_paths: &FastHashMap<DefId, (u64, Vec<SymId>)>,
         expr_vals: &DenseMap<u32, TaintVal>,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let mut out = TaintVal::CLEAN;
+        let call_span = self.ast.expr_span(call_eid).unwrap_or(recv_span);
         let all_in_taint = arg_vals
             .iter()
             .fold(TaintSet::CLEAN, |acc, v| acc.join(v.effective()));
@@ -272,6 +272,8 @@ impl TaintBuilder<'_> {
                 arg_vals,
                 param_offset,
                 recv_span,
+                call_span,
+                summaries,
                 violations.as_deref_mut(),
             );
             self.apply_callee_param_fn_calls(
@@ -283,37 +285,67 @@ impl TaintBuilder<'_> {
                 param_offset,
                 recv_span,
                 summaries,
+                param_paths,
                 expr_vals,
                 violations.as_deref_mut(),
             );
             if sum.is_sanitizer {
-                if violations.is_some() {
-                    self.record_user_sanitizer_use(nid, all_in_taint);
-                }
-                let out_t = sum.declared_return_taint.unwrap_or(TaintSet::CLEAN);
-                let sec = if in_cs && self.config.strict_cryptosafe_secrets {
-                    all_in_secret.join(sum.secret_taint)
-                } else {
-                    extract_secret_subset(out_t, &self.lattice)
-                };
-                out = out.join(TaintVal::from_set(out_t, sec));
+                out = out.join(self.apply_sanitizer_callee(
+                    nid,
+                    &sum,
+                    all_in_taint,
+                    all_in_secret,
+                    in_cs,
+                    violations.is_some(),
+                ));
                 continue;
             }
             if let Some(vs) = violations.as_deref_mut() {
                 self.check_callee_param_bounds(nid, args, arg_vals, param_offset, recv_span, vs);
             }
-            let (mut call_val, mapped_taints) = apply_single_callee_mapped(
-                &self.nodes[nid],
+            let (mut call_val, mapped_taints) = self.apply_single_callee_mapped(
+                nid,
                 &sum,
                 args,
                 arg_vals,
                 param_offset,
                 all_in_secret,
+                summaries,
             );
             self.apply_captured_and_lambda_flows(nid, &mut call_val, &mapped_taints);
             out = out.join(call_val);
         }
         out
+    }
+
+    fn try_prelude_sanitizer(
+        &mut self,
+        call_eid: ExprId,
+        callee: ExprId,
+        joined_args: TaintVal,
+        in_cs: bool,
+        record_use: bool,
+    ) -> Option<TaintVal> {
+        let Some(Expr::Name(sym)) = self.ast.expr(callee) else {
+            return None;
+        };
+        if !is_builtin_or_unresolved_callee(self.resolved, callee) {
+            return None;
+        }
+        let name = self.interner.resolve(*sym)?;
+        if !self.config.is_prelude_sanitizer(name) {
+            return None;
+        }
+        if record_use {
+            let span = self.ast.expr_span(call_eid).unwrap_or_else(Span::synthetic);
+            self.record_prelude_sanitizer_use(name, span, joined_args.effective());
+        }
+        let sec = if in_cs && self.config.strict_cryptosafe_secrets {
+            joined_args.secret
+        } else {
+            TaintSet::CLEAN
+        };
+        Some(TaintVal::from_set(TaintSet::CLEAN, sec))
     }
 
     fn apply_captured_and_lambda_flows(
