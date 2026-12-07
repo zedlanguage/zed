@@ -1,0 +1,350 @@
+// Self-hosted Full-Tree Parallel Rust-vs-Zed Parity & Hermetic Fixpoint Verifier
+// (`zed/bootstrap_full/fixpoint_full.zed`).
+// 1. Full 256-bit (4x64-bit limb) digest comparison, non-zero check & lowercase hex
+// 2. Complete 22-crate zero-gap parity & chained `stage2_full == stage3_full` seal verifier
+// 3. Strictly linear O(n) parallel-tree parity batch audit (`fpf_verify_parity_batch`)
+// 4. Pure `O(1)` zero-allocation 256-bit parity slot verifier (`fp_o1_verify_parity_slot`)
+// 5. Strict RFC-8259 `zed.bootstrap.full_parallel.v1` JSON renderer (`fp_render_full_fixpoint_json`)
+
+local fpf_g(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
+local fpf_gb(s: Bytes, i: int) -> int = s[i] else #outOfBounds -> 0;
+
+// --- 1. Full 256-Bit (4x64-Bit Limb) Digest Primitives ---
+
+struct FpfDigest256 {
+    d0: int,
+    d1: int,
+    d2: int,
+    d3: int,
+}
+
+fpf_dig_eq(a: FpfDigest256, b: FpfDigest256) -> bool =
+    a.d0 == b.d0 && a.d1 == b.d1 && a.d2 == b.d2 && a.d3 == b.d3;
+
+fpf_dig_nonzero(d: FpfDigest256) -> bool =
+    d.d0 != 0 || d.d1 != 0 || d.d2 != 0 || d.d3 != 0;
+
+local fpf_hex_nib(n: int) -> Utf8String = match n {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7",
+    8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
+};
+
+local fpf_limb_to_hex16(v: int) -> Utf8String = {
+    local sim = loop i {
+        while i < 8;
+        initial out = "";
+        local bv = bitAnd(shr(v, i * 8), 255);
+        out' = out ++ fpf_hex_nib(bitAnd(shr(bv, 4), 15)) ++ fpf_hex_nib(bitAnd(bv, 15));
+    };
+    sim.out
+};
+
+fpf_dig_to_hex(d: FpfDigest256) -> Utf8String =
+    fpf_limb_to_hex16(d.d0) ++ fpf_limb_to_hex16(d.d1)
+        ++ fpf_limb_to_hex16(d.d2) ++ fpf_limb_to_hex16(d.d3);
+
+// Overflow-free 31-bit deterministic mixer (< 2^62).
+local fpf_mix(a: int, b: int) -> int = {
+    local xa = bitAnd(a, 2147483647);
+    local xb = bitAnd(b, 2147483647);
+    local m0 = bitXor(xa * 131 + xb, shr(xa, 7));
+    local m1 = bitXor(m0, shr(xb, 11));
+    bitAnd(m1, 2147483647) + shl(bitAnd(bitXor(shr(a, 31), shr(b, 17)), 2147483647), 31)
+};
+
+fpf_seal_combine(a: FpfDigest256, b: FpfDigest256) -> FpfDigest256 = FpfDigest256(
+    d0: fpf_mix(a.d0, b.d1),
+    d1: fpf_mix(a.d1, b.d2),
+    d2: fpf_mix(a.d2, b.d3),
+    d3: fpf_mix(a.d3, b.d0),
+);
+
+// --- 2. Full-Tree Parity & Hermetic Stage2_Full == Stage3_Full Seal Verifier ---
+
+// Bitmask constants:
+// - 4194303 = (1 << 22) - 1 (all 22 Rust crates accounted)
+// - 4095    = (1 << 12) - 1 (all 12 post-R8-01 subsystems: format, reactive, hoist,
+//             reactive_dag, retained_port, live_eval, live_patch, idempotent, resource,
+//             codec_text_tsv, codec_archive, vfs)
+// - 31      = (1 << 5) - 1  (all 5 R7-03b reconciled pure-Zed modules)
+fpf_all_22_crates_mask() -> int = 4194303;
+fpf_all_12_subsystems_mask() -> int = 4095;
+fpf_all_5_r7_mask() -> int = 31;
+
+struct FpfStageLink {
+    stage_id: int,
+    elf_bytes: int,
+    elf_digest: FpfDigest256,
+    artifact_digest: FpfDigest256,
+    parent_digest: FpfDigest256,
+    compiler_syms: int,
+    host_rpaths: int,
+    debug_bytes: int,
+    path_leaks: int,
+    live_objects: int,
+    hermetic_ok: bool,
+}
+
+struct FpfFullBundle {
+    crate_mask: int,
+    rust_prod_files: int,
+    zed_total_files: int,
+    libzed_files: int,
+    unported_rust_gap: int,
+    post_r8_subsystem_mask: int,
+    r7_reconciled_mask: int,
+    r6_backpatch_ported: bool,
+    rust_tree_digest: FpfDigest256,
+    zed_tree_digest: FpfDigest256,
+    stage0_digest: FpfDigest256,
+    stage1_full: FpfStageLink,
+    stage2_full: FpfStageLink,
+    stage3_full: FpfStageLink,
+    cross_dir_digest: FpfDigest256,
+    corpus_passed: int,
+    scale_1c_us: int,
+    scale_16c_us: int,
+    scale_digest_invariant: bool,
+}
+
+struct FpfFullVerdict {
+    ok: bool,
+    error_code: int,
+    all_22_crates_accounted: bool,
+    zero_unported_gap: bool,
+    post_r8_01_subsystems_ported: bool,
+    chain_linked: bool,
+    hygiene_clean: bool,
+    fixpoint_equal: bool,
+    path_invariant: bool,
+    corpus_complete: bool,
+    scaling_valid: bool,
+    rust_prod_files: int,
+    zed_total_files: int,
+    libzed_files: int,
+    stage2_elf_bytes: int,
+    corpus_passed: int,
+    scale_1c_us: int,
+    scale_16c_us: int,
+    rust_tree_digest: FpfDigest256,
+    zed_tree_digest: FpfDigest256,
+    stage0_digest: FpfDigest256,
+    stage1_digest: FpfDigest256,
+    stage2_digest: FpfDigest256,
+    stage3_digest: FpfDigest256,
+    seal_digest: FpfDigest256,
+}
+
+local fpf_stage_hygiene_ok(s: FpfStageLink) -> bool =
+    s.elf_bytes > 0 && s.elf_bytes < 1048576
+        && s.compiler_syms == 0 && s.host_rpaths == 0
+        && s.debug_bytes == 0 && s.path_leaks == 0
+        && s.live_objects == 0 && s.hermetic_ok;
+
+local fpf_stage_digs_ok(s: FpfStageLink) -> bool =
+    fpf_dig_nonzero(s.elf_digest) && fpf_dig_nonzero(s.artifact_digest) && fpf_dig_nonzero(s.parent_digest);
+
+// Fail-closed full-tree parallel parity & hermetic fixpoint seal verifier:
+// 0=OK, 1=missing crate in 22-crate mask or zero tree digest,
+// 2=unported_rust_gap != 0, 3=post-R8-01 subsystems or R7/R6 ports incomplete,
+// 4=broken parent chain or stage1==stage2, 5=ELF/hermetic/path/live_objects hygiene failure,
+// 6=stage2_full != stage3_full bit-for-bit fixpoint mismatch,
+// 7=cross-directory path invariance mismatch, 8=corpus < 31, 9=scaling invalid.
+fpf_verify_full_fixpoint(b: FpfFullBundle) -> FpfFullVerdict = {
+    local crates_ok = bitAnd(b.crate_mask, fpf_all_22_crates_mask()) == fpf_all_22_crates_mask()
+        && b.rust_prod_files >= 2200 && b.zed_total_files >= 250 && b.libzed_files >= 37
+        && fpf_dig_nonzero(b.rust_tree_digest) && fpf_dig_nonzero(b.zed_tree_digest);
+    local gap_ok = b.unported_rust_gap == 0;
+    local subs_ok = bitAnd(b.post_r8_subsystem_mask, fpf_all_12_subsystems_mask()) == fpf_all_12_subsystems_mask()
+        && bitAnd(b.r7_reconciled_mask, fpf_all_5_r7_mask()) == fpf_all_5_r7_mask()
+        && b.r6_backpatch_ported;
+    local linked = fpf_dig_nonzero(b.stage0_digest)
+        && fpf_stage_digs_ok(b.stage1_full) && fpf_stage_digs_ok(b.stage2_full) && fpf_stage_digs_ok(b.stage3_full)
+        && b.stage1_full.stage_id == 1 && b.stage2_full.stage_id == 2 && b.stage3_full.stage_id == 3
+        && fpf_dig_eq(b.stage1_full.parent_digest, b.stage0_digest)
+        && fpf_dig_eq(b.stage2_full.parent_digest, b.stage1_full.elf_digest)
+        && fpf_dig_eq(b.stage3_full.parent_digest, b.stage2_full.elf_digest)
+        && !fpf_dig_eq(b.stage1_full.elf_digest, b.stage2_full.elf_digest);
+    local hyg = fpf_stage_hygiene_ok(b.stage1_full)
+        && fpf_stage_hygiene_ok(b.stage2_full)
+        && fpf_stage_hygiene_ok(b.stage3_full);
+    local fp_eq = fpf_dig_eq(b.stage2_full.elf_digest, b.stage3_full.elf_digest)
+        && b.stage2_full.elf_bytes == b.stage3_full.elf_bytes
+        && fpf_dig_eq(b.stage2_full.artifact_digest, b.stage3_full.artifact_digest);
+    local path_ok = fpf_dig_nonzero(b.cross_dir_digest)
+        && fpf_dig_eq(b.cross_dir_digest, b.stage2_full.elf_digest);
+    local corp_ok = b.corpus_passed == 31;
+    local scale_ok = b.scale_1c_us > 0 && b.scale_16c_us > 0 && b.scale_digest_invariant;
+    local ec = if !crates_ok { 1 }
+        else if !gap_ok { 2 }
+        else if !subs_ok { 3 }
+        else if !linked { 4 }
+        else if !hyg { 5 }
+        else if !fp_eq { 6 }
+        else if !path_ok { 7 }
+        else if !corp_ok { 8 }
+        else if !scale_ok { 9 }
+        else { 0 };
+    local s_trees = fpf_seal_combine(b.rust_tree_digest, b.zed_tree_digest);
+    local s_01 = fpf_seal_combine(b.stage0_digest, b.stage1_full.elf_digest);
+    local s_23 = fpf_seal_combine(b.stage2_full.elf_digest, b.stage3_full.elf_digest);
+    local seal = fpf_seal_combine(fpf_seal_combine(s_trees, s_01), fpf_seal_combine(s_23, b.cross_dir_digest));
+    FpfFullVerdict(
+        ok: ec == 0, error_code: ec, all_22_crates_accounted: crates_ok,
+        zero_unported_gap: gap_ok, post_r8_01_subsystems_ported: subs_ok,
+        chain_linked: linked, hygiene_clean: hyg, fixpoint_equal: fp_eq,
+        path_invariant: path_ok, corpus_complete: corp_ok, scaling_valid: scale_ok,
+        rust_prod_files: b.rust_prod_files, zed_total_files: b.zed_total_files,
+        libzed_files: b.libzed_files, stage2_elf_bytes: b.stage2_full.elf_bytes,
+        corpus_passed: b.corpus_passed, scale_1c_us: b.scale_1c_us, scale_16c_us: b.scale_16c_us,
+        rust_tree_digest: b.rust_tree_digest, zed_tree_digest: b.zed_tree_digest,
+        stage0_digest: b.stage0_digest, stage1_digest: b.stage1_full.elf_digest,
+        stage2_digest: b.stage2_full.elf_digest, stage3_digest: b.stage3_full.elf_digest,
+        seal_digest: seal,
+    )
+};
+
+// --- 3. Strictly Linear O(n) Parallel-Tree Parity Batch Verifier ---
+
+struct FpfParityRecord {
+    crate_id: int,
+    rust_digest: FpfDigest256,
+    zed_digest: FpfDigest256,
+    ported_ok: bool,
+    gap_count: int,
+}
+
+fpf_verify_parity_batch(recs: [FpfParityRecord], anchor: FpfDigest256) -> (bool, int, FpfDigest256) =
+    if recs.len <= 0 || !fpf_dig_nonzero(anchor) { (false, 1, anchor) }
+    else {
+        local zero = FpfDigest256(d0: 0, d1: 0, d2: 0, d3: 0);
+        local dflt = FpfParityRecord(crate_id: -1, rust_digest: zero, zed_digest: zero, ported_ok: false, gap_count: 1);
+        local lp = loop i {
+            while i < recs.len;
+            initial ok = true;
+            initial ec = 0;
+            initial acc = anchor;
+            local r = recs[i] else #outOfBounds -> dflt;
+            local step_ok = r.crate_id >= 0 && r.crate_id < 22
+                && fpf_dig_nonzero(r.rust_digest) && fpf_dig_nonzero(r.zed_digest)
+                && r.ported_ok && r.gap_count == 0;
+            ok' = ok && step_ok;
+            ec' = if ec == 0 && !step_ok { i + 2 } else { ec };
+            acc' = fpf_seal_combine(acc, fpf_seal_combine(r.rust_digest, r.zed_digest));
+        };
+        (lp.ok, lp.ec, lp.acc)
+    };
+
+// --- 4. Pure `O(1)` Zero-Allocation 256-Bit Parallel-Tree Parity Slot Lookup ---
+
+struct FpfParityIndex {
+    count: int,
+    w0: [int],
+    w1: [int],
+    w2: [int],
+    w3: [int],
+    crate_ids: [int],
+}
+
+fpf_build_parity_index(n: int) -> FpfParityIndex = {
+    local lp = loop i {
+        while i < n;
+        initial a0: [int] = [];
+        initial a1: [int] = [];
+        initial a2: [int] = [];
+        initial a3: [int] = [];
+        initial cs: [int] = [];
+        local x = bitAnd((i + 1) * 2654435761, 4294967295);
+        a0' = a0.push(bitXor(x, 1779033703));
+        a1' = a1.push(bitXor(x * 3, 3144134277));
+        a2' = a2.push(bitXor(x * 5, 1013904242));
+        a3' = a3.push(bitXor(x * 7, 2773480762));
+        cs' = cs.push(i mod 22);
+    };
+    FpfParityIndex(count: n, w0: lp.a0, w1: lp.a1, w2: lp.a2, w3: lp.a3, crate_ids: lp.cs)
+};
+
+// Pure `O(1)` zero-allocation full-256-bit parity slot verifier.
+// Returns `0` on exact 256-bit digest + crate_id match, `1` on mismatch, `-1` on OOB.
+fp_o1_verify_parity_slot(tbl: FpfParityIndex, idx: int, exp: FpfDigest256, exp_crate_id: int) -> int =
+    if idx < 0 || idx >= tbl.count { -1 }
+    else if fpf_g(tbl.w0, idx) == exp.d0
+        && fpf_g(tbl.w1, idx) == exp.d1
+        && fpf_g(tbl.w2, idx) == exp.d2
+        && fpf_g(tbl.w3, idx) == exp.d3
+        && fpf_g(tbl.crate_ids, idx) == exp_crate_id { 0 }
+    else { 1 };
+
+// --- 5. Strict RFC-8259 `zed.bootstrap.full_parallel.v1` JSON Renderer ---
+
+fpf_int_to_dec(n: int) -> Utf8String =
+    if n == 0 { "0" }
+    else if n == -9223372036854775807 - 1 { "-9223372036854775808" }
+    else {
+        local neg = n < 0;
+        local lp = loop {
+            initial rem = if neg { 0 - n } else { n };
+            initial out = "";
+            while rem > 0;
+            out' = fpf_hex_nib(rem mod 10) ++ out;
+            rem' = rem div 10;
+        };
+        if neg { "-" ++ lp.out } else { lp.out }
+    };
+
+local fpf_bool_str(v: bool) -> Utf8String = if v { "true" } else { "false" };
+
+local fpf_safe_ascii(b: int) -> Utf8String = match b {
+    45 -> "-", 46 -> ".", 47 -> "/", 58 -> ":", 95 -> "_",
+    97 -> "a", 98 -> "b", 99 -> "c", 100 -> "d", 101 -> "e", 102 -> "f", 103 -> "g",
+    104 -> "h", 105 -> "i", 106 -> "j", 107 -> "k", 108 -> "l", 109 -> "m", 110 -> "n",
+    111 -> "o", 112 -> "p", 113 -> "q", 114 -> "r", 115 -> "s", 116 -> "t", 117 -> "u",
+    118 -> "v", 119 -> "w", 120 -> "x", 121 -> "y", 122 -> "z",
+    _ -> "\\u00" ++ fpf_hex_nib(bitAnd(shr(b, 4), 15)) ++ fpf_hex_nib(bitAnd(b, 15)),
+};
+
+fpf_json_escape_bytes(s: Bytes) -> Utf8String = {
+    local lp = loop i {
+        while i < s.len;
+        initial out = "";
+        local b = fpf_gb(s, i);
+        local seg = if b == 34 { "\\\"" }
+            else if b == 92 { "\\\\" }
+            else if b == 8 { "\\b" }
+            else if b == 12 { "\\f" }
+            else if b == 10 { "\\n" }
+            else if b == 13 { "\\r" }
+            else if b == 9 { "\\t" }
+            else if b >= 48 && b <= 57 { fpf_hex_nib(b - 48) }
+            else { fpf_safe_ascii(b) };
+        out' = out ++ seg;
+    };
+    lp.out
+};
+
+fp_render_full_fixpoint_json(v: FpfFullVerdict) -> Utf8String =
+    "{\"schema\":\"zed.bootstrap.full_parallel.v1\",\"ok\":" ++ fpf_bool_str(v.ok)
+        ++ ",\"error_code\":" ++ fpf_int_to_dec(v.error_code)
+        ++ ",\"parity\":{\"all_22_crates_accounted\":" ++ fpf_bool_str(v.all_22_crates_accounted)
+        ++ ",\"zero_unported_gap\":" ++ fpf_bool_str(v.zero_unported_gap)
+        ++ ",\"post_r8_01_subsystems_ported\":" ++ fpf_bool_str(v.post_r8_01_subsystems_ported)
+        ++ ",\"rust_prod_files\":" ++ fpf_int_to_dec(v.rust_prod_files)
+        ++ ",\"zed_total_files\":" ++ fpf_int_to_dec(v.zed_total_files)
+        ++ ",\"libzed_files\":" ++ fpf_int_to_dec(v.libzed_files)
+        ++ ",\"rust_tree_digest\":\"" ++ fpf_dig_to_hex(v.rust_tree_digest)
+        ++ "\",\"zed_tree_digest\":\"" ++ fpf_dig_to_hex(v.zed_tree_digest) ++ "\"}"
+        ++ ",\"chain\":{\"stage0_digest\":\"" ++ fpf_dig_to_hex(v.stage0_digest)
+        ++ "\",\"stage1_digest\":\"" ++ fpf_dig_to_hex(v.stage1_digest)
+        ++ "\",\"stage2_digest\":\"" ++ fpf_dig_to_hex(v.stage2_digest)
+        ++ "\",\"stage3_digest\":\"" ++ fpf_dig_to_hex(v.stage3_digest)
+        ++ "\",\"seal_digest\":\"" ++ fpf_dig_to_hex(v.seal_digest)
+        ++ "\",\"stage2_elf_bytes\":" ++ fpf_int_to_dec(v.stage2_elf_bytes) ++ "}"
+        ++ ",\"verdicts\":{\"chain_linked\":" ++ fpf_bool_str(v.chain_linked)
+        ++ ",\"hygiene_clean\":" ++ fpf_bool_str(v.hygiene_clean)
+        ++ ",\"fixpoint_equal\":" ++ fpf_bool_str(v.fixpoint_equal)
+        ++ ",\"path_invariant\":" ++ fpf_bool_str(v.path_invariant)
+        ++ ",\"corpus_complete\":" ++ fpf_bool_str(v.corpus_complete)
+        ++ ",\"scaling_valid\":" ++ fpf_bool_str(v.scaling_valid) ++ "}"
+        ++ ",\"scaling\":{\"corpus_passed\":" ++ fpf_int_to_dec(v.corpus_passed)
+        ++ ",\"scale_1c_us\":" ++ fpf_int_to_dec(v.scale_1c_us)
+        ++ ",\"scale_16c_us\":" ++ fpf_int_to_dec(v.scale_16c_us) ++ "}}";

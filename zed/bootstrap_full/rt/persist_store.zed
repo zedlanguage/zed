@@ -1,0 +1,118 @@
+// Pure-Zed R7-03b Persistent Store WAL, Crash Recovery & Tombstone Compaction
+// (`zed/bootstrap_full/rt/persist_store.zed`).
+// Reconciles `crates/zed-rt/src/persist_store*`.
+
+local ps7_g(a: [int], i: int, dflt: int) -> int = a[i] else #outOfBounds -> dflt;
+
+// WAL operation: op 0=Insert(key, val), 1=Delete(key), 2=CheckpointCompact.
+struct Ps7WalFrame {
+    tx_id: int,
+    op: int,
+    key: int,
+    val: int,
+    committed: bool,
+}
+
+struct Ps7StoreState {
+    keys: [int],
+    vals: [int],
+    alive: [int],
+    live_count: int,
+    tombstones: int,
+    err: int,
+}
+
+local ps7_find_key(keys: [int], k: int) -> int = {
+    local lp = loop i {
+        while i < keys.len;
+        initial found = -1;
+        found' = if found < 0 && ps7_g(keys, i, -1) == k { i } else { found };
+    };
+    lp.found
+};
+
+// Physically compacts dead tombstones out of `(keys, vals, alive)`, retaining only `alive[j] == 1`.
+local ps7_compact_live(ks: [int], vs: [int], al: [int]) -> ([int], [int], [int]) = {
+    local lp = loop i {
+        while i < ks.len;
+        initial nks: [int] = [];
+        initial nvs: [int] = [];
+        initial nal: [int] = [];
+        local keep = ps7_g(al, i, 0) == 1;
+        nks' = if keep { nks.push(ps7_g(ks, i, 0)) } else { nks };
+        nvs' = if keep { nvs.push(ps7_g(vs, i, 0)) } else { nvs };
+        nal' = if keep { nal.push(1) } else { nal };
+    };
+    (lp.nks, lp.nvs, lp.nal)
+};
+
+// Replays a WAL stream enforcing primary-key uniqueness on Insert, atomic skip
+// of uncommitted frames, physical tombstone compaction on CheckpointCompact,
+// and fail-closed rejection of unknown operations.
+// Error codes: 0=OK, 1=duplicate live PK, 2=delete missing key, 3=invalid key, 4=unknown op.
+ps7_replay_wal(frames: [Ps7WalFrame]) -> Ps7StoreState = {
+    local dflt = Ps7WalFrame(tx_id: 0, op: 0, key: -1, val: 0, committed: false);
+    local lp = loop i {
+        while i < frames.len;
+        initial ks: [int] = [];
+        initial vs: [int] = [];
+        initial al: [int] = [];
+        initial live = 0;
+        initial tombs = 0;
+        initial err = 0;
+        local f = frames[i] else #outOfBounds -> dflt;
+        local act = err == 0 && f.committed;
+        local bad_op = f.op < 0 || f.op > 2;
+        local idx = if act && !bad_op && f.op != 2 { ps7_find_key(ks, f.key) } else { -1 };
+        local is_alive = idx >= 0 && ps7_g(al, idx, 0) == 1;
+        local step_err = if !act { 0 }
+            else if bad_op { 4 }
+            else if f.op == 2 { 0 }
+            else if f.key < 0 { 3 }
+            else if f.op == 0 && is_alive { 1 }
+            else if f.op == 1 && !is_alive { 2 }
+            else { 0 };
+        local ok_s = act && step_err == 0;
+        local ins_new = ok_s && f.op == 0 && idx < 0;
+        local ins_rev = ok_s && f.op == 0 && idx >= 0;
+        local del_hit = ok_s && f.op == 1 && idx >= 0;
+        local do_cmp = ok_s && f.op == 2;
+        local comp = if do_cmp { ps7_compact_live(ks, vs, al) } else { (ks, vs, al) };
+        err' = if err == 0 { step_err } else { err };
+        ks' = if do_cmp { comp[0] } else if ins_new { ks.push(f.key) } else { ks };
+        vs' = if do_cmp { comp[1] }
+            else if ins_new { vs.push(f.val) }
+            else if ins_rev { vs.set(idx, f.val) else #outOfBounds -> vs }
+            else { vs };
+        al' = if do_cmp { comp[2] }
+            else if ins_new { al.push(1) }
+            else if ins_rev { al.set(idx, 1) else #outOfBounds -> al }
+            else if del_hit { al.set(idx, 0) else #outOfBounds -> al }
+            else { al };
+        live' = if ins_new || ins_rev { live + 1 } else if del_hit { live - 1 } else { live };
+        tombs' = if do_cmp { 0 }
+            else if del_hit { tombs + 1 }
+            else if ins_rev && tombs > 0 { tombs - 1 }
+            else { tombs };
+    };
+    Ps7StoreState(keys: lp.ks, vals: lp.vs, alive: lp.al, live_count: lp.live, tombstones: lp.tombs, err: lp.err)
+};
+
+ps7_self_check() -> int = {
+    local f0 = Ps7WalFrame(tx_id: 1, op: 0, key: 10, val: 100, committed: true);
+    local f1 = Ps7WalFrame(tx_id: 2, op: 0, key: 20, val: 200, committed: true);
+    local f_un = Ps7WalFrame(tx_id: 3, op: 0, key: 10, val: 999, committed: false);
+    local f2 = Ps7WalFrame(tx_id: 4, op: 1, key: 10, val: 0, committed: true);
+    local f3 = Ps7WalFrame(tx_id: 5, op: 2, key: 0, val: 0, committed: true);
+    local f_dup = Ps7WalFrame(tx_id: 6, op: 0, key: 20, val: 300, committed: true);
+    local f_badop = Ps7WalFrame(tx_id: 8, op: 99, key: 30, val: 0, committed: true);
+    local r_ok = ps7_replay_wal([f0, f1, f_un, f2, f3]);
+    local r_dup = ps7_replay_wal([f0, f1, f_dup]);
+    local r_miss = ps7_replay_wal([f0, Ps7WalFrame(tx_id: 7, op: 1, key: 99, val: 0, committed: true)]);
+    local r_badop = ps7_replay_wal([f0, f_badop]);
+    local ok = r_ok.err == 0 && r_ok.live_count == 1 && r_ok.tombstones == 0
+        && r_ok.keys.len == 1 && r_ok.vals.len == 1 && r_ok.alive.len == 1
+        && ps7_g(r_ok.keys, 0, -1) == 20 && ps7_g(r_ok.vals, 0, -1) == 200
+        && r_dup.err == 1 && r_miss.err == 2 && r_badop.err == 4;
+    if ok { 1 } else { 0 }
+};

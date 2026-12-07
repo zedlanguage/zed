@@ -1,0 +1,103 @@
+// Pure-Zed R7-03b Algebraic Theories & Persistent Store Schema Verifier
+// (`zed/bootstrap_full/compiler/theories_store.zed`).
+// Reconciles `crates/zed-check/src/{theories,store_schema}*`.
+
+// Law kinds 0..=9 correspond to Associative, Commutative, Identity, Inverse,
+// Idempotent, Distributive, Reflexive, Antisymmetric, Transitive, Total.
+struct Ts7LawProof {
+    law_id: int,
+    law_kind: int,
+    arity: int,
+    is_refuted: bool,
+    shape_valid: bool,
+}
+
+struct Ts7MigrationStep {
+    op_kind: int,
+    col_id: int,
+    is_pk_col: bool,
+    in_target_schema: bool,
+    has_replacement: bool,
+}
+
+local ts7_min_arity(kind: int) -> int = match kind {
+    0 -> 3, 1 -> 2, 2 -> 1, 3 -> 1, 4 -> 1,
+    5 -> 3, 6 -> 1, 7 -> 2, 8 -> 3, 9 -> 2,
+    _ -> -1,
+};
+
+// Fail-closed algebraic theory model verifier:
+// 0=OK, 1=empty proof list, 2=refuted law present, 3=invalid law kind/shape/arity,
+// 4=duplicate law_id (prevents overwriting a refutation or forging duplicates).
+ts7_verify_theory_model(proofs: [Ts7LawProof]) -> int =
+    if proofs.len <= 0 || proofs.len > 60 { 1 }
+    else {
+        local dflt = Ts7LawProof(law_id: -1, law_kind: -1, arity: 0, is_refuted: false, shape_valid: false);
+        local lp = loop i {
+            while i < proofs.len;
+            initial err = 0;
+            initial seen_mask = 0;
+            local p = proofs[i] else #outOfBounds -> dflt;
+            local min_a = ts7_min_arity(p.law_kind);
+            local bad_id = p.law_id < 0 || p.law_id >= 60;
+            local bit = if bad_id { 0 } else { shl(1, abs(p.law_id)) };
+            local is_dup = !bad_id && bitAnd(seen_mask, bit) != 0;
+            local step_err = if p.is_refuted { 2 }
+                else if bad_id || min_a < 0 || !p.shape_valid || p.arity < min_a { 3 }
+                else if is_dup { 4 }
+                else { 0 };
+            err' = if err == 0 { step_err } else { err };
+            seen_mask' = bitOr(seen_mask, bit);
+        };
+        lp.err
+    };
+
+// Fail-closed store schema & migration safety verifier (`op_kind`: 0=Add, 1=Drop, 2=Alter):
+// 0=OK, 1=missing primary key, 2=DropColumn on PK column forbidden,
+// 3=DropColumn still present in target schema without replacement,
+// 4=duplicate or invalid col_id, 5=unknown op_kind.
+ts7_verify_migration(pk_cols_mask: int, steps: [Ts7MigrationStep]) -> int =
+    if pk_cols_mask <= 0 { 1 }
+    else {
+        local dflt = Ts7MigrationStep(op_kind: 0, col_id: -1, is_pk_col: false, in_target_schema: false, has_replacement: false);
+        local lp = loop i {
+            while i < steps.len;
+            initial err = 0;
+            initial seen_cols = 0;
+            local s = steps[i] else #outOfBounds -> dflt;
+            local bad_c = s.col_id < 0 || s.col_id >= 60;
+            local bad_op = s.op_kind < 0 || s.op_kind > 2;
+            local bit = if bad_c { 0 } else { shl(1, abs(s.col_id)) };
+            local is_dup = !bad_c && bitAnd(seen_cols, bit) != 0;
+            local step_err = if bad_op { 5 }
+                else if bad_c || is_dup { 4 }
+                else if s.op_kind == 1 && (s.is_pk_col || bitAnd(pk_cols_mask, bit) != 0) { 2 }
+                else if s.op_kind == 1 && s.in_target_schema && !s.has_replacement { 3 }
+                else { 0 };
+            err' = if err == 0 { step_err } else { err };
+            seen_cols' = bitOr(seen_cols, bit);
+        };
+        lp.err
+    };
+
+ts7_self_check() -> int = {
+    local l0 = Ts7LawProof(law_id: 0, law_kind: 0, arity: 3, is_refuted: false, shape_valid: true);
+    local l1 = Ts7LawProof(law_id: 1, law_kind: 1, arity: 2, is_refuted: false, shape_valid: true);
+    local l_ref = Ts7LawProof(law_id: 2, law_kind: 2, arity: 1, is_refuted: true, shape_valid: true);
+    local l_bad = Ts7LawProof(law_id: 3, law_kind: 0, arity: 2, is_refuted: false, shape_valid: true);
+    local s_add = Ts7MigrationStep(op_kind: 0, col_id: 2, is_pk_col: false, in_target_schema: true, has_replacement: false);
+    local s_drp = Ts7MigrationStep(op_kind: 1, col_id: 3, is_pk_col: false, in_target_schema: false, has_replacement: false);
+    local s_pk = Ts7MigrationStep(op_kind: 1, col_id: 0, is_pk_col: true, in_target_schema: false, has_replacement: false);
+    local s_rem = Ts7MigrationStep(op_kind: 1, col_id: 4, is_pk_col: false, in_target_schema: true, has_replacement: false);
+    local s_unk = Ts7MigrationStep(op_kind: 99, col_id: 5, is_pk_col: false, in_target_schema: false, has_replacement: false);
+    local ok = ts7_verify_theory_model([l0, l1]) == 0
+        && ts7_verify_theory_model([l0, l_ref]) == 2
+        && ts7_verify_theory_model([l_bad]) == 3
+        && ts7_verify_theory_model([l0, l0]) == 4
+        && ts7_verify_migration(1, [s_add, s_drp]) == 0
+        && ts7_verify_migration(0, [s_add]) == 1
+        && ts7_verify_migration(1, [s_pk]) == 2
+        && ts7_verify_migration(1, [s_rem]) == 3
+        && ts7_verify_migration(1, [s_unk]) == 5;
+    if ok { 1 } else { 0 }
+};
